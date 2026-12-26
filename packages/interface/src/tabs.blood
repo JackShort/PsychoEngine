@@ -1,0 +1,60 @@
+/// Tab lists, derived tab/tabpanel props, and directional spatial focus helpers.
+/// Matches `crates/interface/src/tabs.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_TABS: u64 = 512u64
+
+pub struct TabEntry {
+    pub value: std.json.Value
+    pub label: str
+}
+
+pub fn TabEntry.clone_te(e: TabEntry) -> TabEntry {
+    TabEntry { value: e.value.clone(), label: e.label.clone() }
+}
+
+pub struct TabList {
+    pub entries: Vec<TabEntry>
+    pub selected: Option<u64>
+}
+
+pub fn TabList.clone_tl(t: TabList) -> TabList {
+    let es = Vec.with_capacity<TabEntry>(t.entries.len())
+    for i in 0u64..t.entries.len() { es.push(t.entries[i].clone_te()) }
+    TabList { entries: move es, selected: t.selected }
+}
+
+priv fn collect_tabs_rec(element: Piece, strings: Fields, mut out: Vec<TabEntry>) {
+    for i in 0u64..element.children.len() {
+        let child = element.children[i]
+        match child.tag {
+            .Some(t) => {
+                if t == "tab" {
+                    let label = piece_caption(child, strings)
+                    let val = if j_has(child.props, "value") { j_get(child.props, "value") } else { j_str(label) }
+                    out.push(TabEntry { value: val, label })
+                } else if t != "tabs" {
+                    collect_tabs_rec(child, strings, mut out)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn TabList.read(element: Piece, strings: Fields) -> TabList fails { UiError } {
+    let entries = Vec.new<TabEntry>()
+    collect_tabs_rec(element, strings, mut entries)
+    if entries.len() > MAX_TABS {
+        fail UiError.LimitExceeded("tabs holds at most ${fmt_u64(MAX_TABS)} tabs")
+    }
+    let selected: Option<u64> = if j_has(element.props, "value") {
+        let target = j_get(element.props, "value")
+        let found: Option<u64> = .None
+        for i in 0u64..entries.len() {
+            if j_canonical_eq(entries[i].value, target) { found = .Some(i); break }
+        }
+        found
+    } else { .None }
+    TabList { entries: move entries, selected }
+}

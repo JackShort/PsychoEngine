@@ -1,0 +1,378 @@
+/// `card-turn`: Lets tests use the graphics card a few at a time.
+///
+/// Direct port of `crates/card-turn/src/lib.rs` (`f51dca77f`):
+/// - One process of the whole computer has the card at a time via an advisory file lock
+///   (`psychoengine-tests-graphics-card.lock` over `std.sys.Fs`).
+/// - At most `MOST` (4) tests of that process hold GPU adapters at a time via a weighted
+///   counting semaphore (`Turns`) with patience timeout and RAII `defer` return.
+/// - Helper threads working for a test that already holds a turn call `ThreadTurn.lent()`
+///   so they do not deadlock waiting for their parent's turn.
+/// - Child test processes inherit the parent's computer-wide turn via `PARENT_ENV`.
+///
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace card_turn
+
+/// Tests of one process that may have devices at the same time.
+pub const MOST: u64 = 4u64
+
+/// How long a test waits while no other gives its turn back (900 seconds).
+pub const PATIENCE_SECS: u64 = 900u64
+
+/// Patience expressed in milliseconds (`900_000 ms`).
+pub const PATIENCE_MS: u64 = 900_000u64
+
+/// Tells a child of a test that its parent already holds the computer-wide card lock.
+pub const PARENT_ENV: str = "PSYCHOENGINE_TEST_HAS_CARD"
+
+/// Lock filename placed in the temporary directory to serialize processes on the GPU.
+pub const LOCK_FILE_NAME: str = "psychoengine-tests-graphics-card.lock"
+
+/// Error raised by `card-turn` operations.
+@derive(Eq, Show)
+pub enum CardTurnError {
+    /// No other test gave a turn back within the patience window.
+    Timeout { patience_ms: u64, message: str }
+    /// A test asked for all turns after already acquiring a single turn.
+    InvalidOrder { message: str }
+    /// Failed to acquire the cross-process graphics card advisory file lock.
+    LockFailed { path: str, reason: str }
+}
+
+/// Weighted turn-taking gate limiting concurrent GPU tests within one process.
+///
+/// Mirrors Rust `Turns`: tracks free permits (up to `most`), a monotonic `given` counter
+/// incremented whenever turns are returned (resetting the patience window while forward
+/// progress happens), and `patience_ms` for self-wait deadlock detection.
+pub struct Turns {
+    priv sem: std.sync.Semaphore
+    priv given: std.sync.Atomic<u64>
+    pub most: u64
+    pub patience_ms: u64
+}
+
+/// Creates a new turn-taking gate with `most` slots and `patience_ms` wait budget.
+pub fn Turns.new(most: u64, patience_ms: u64) -> Turns {
+    Turns {
+        sem: std.sync.Semaphore.new(most)
+        given: std.sync.Atomic.new<u64>(0u64)
+        most
+        patience_ms
+    }
+}
+
+/// Default process-wide turn-taking gate (`MOST = 4`, `PATIENCE_MS = 900_000`).
+pub fn Turns.standard() -> Turns {
+    Turns.new(MOST, PATIENCE_MS)
+}
+
+/// Number of currently available GPU test slots.
+@inline
+pub fn Turns.available(t: Turns) -> u64 {
+    t.sem.available_permits()
+}
+
+/// Number of times turns have been returned (monotonic progress counter).
+@inline
+pub fn Turns.returns_count(t: Turns) -> u64 {
+    t.given.load(std.sync.Ordering.Acquire)
+}
+
+/// Wait until `count` turns are available and claim them.
+///
+/// Whenever another test returns a turn while waiting, the patience budget resets.
+/// If no progress occurs for `patience_ms`, fails with `CardTurnError.Timeout` explaining
+/// that a helper thread started by a test should call `card_turn.lent()`.
+pub fn Turns.take(t: Turns, count: u64) fails { CardTurnError } {
+    if count == 0u64 { return }
+    if count > t.most {
+        fail CardTurnError.InvalidOrder {
+            message: "requested ${count} GPU turns, exceeding capacity ${t.most}"
+        }
+    }
+    if t.sem.try_acquire(count) { return }
+
+    let slice_ms: u64 = if t.patience_ms < 50u64 {
+        if t.patience_ms == 0u64 { 1u64 } else { t.patience_ms }
+    } else {
+        50u64
+    }
+    let seen_given: u64 = t.given.load(std.sync.Ordering.Acquire)
+    let waited_ms: u64 = 0u64
+    loop {
+        let cur_given: u64 = t.given.load(std.sync.Ordering.Acquire)
+        if cur_given != seen_given {
+            seen_given = cur_given
+            waited_ms = 0u64
+        }
+        if t.patience_ms == 0u64 || waited_ms >= t.patience_ms {
+            fail CardTurnError.Timeout {
+                patience_ms: t.patience_ms
+                message: "no test gave the graphics card back for ${t.patience_ms} ms. A thread that a test started may wait for the turn of the test itself. It should call card_turn.lent()."
+            }
+        }
+        let rem_ms: u64 = t.patience_ms - waited_ms
+        let step_ms: u64 = if rem_ms < slice_ms { rem_ms } else { slice_ms }
+        let dur = std.time.Duration { ns: (step_ms * 1_000_000u64).to_i64() }
+        if t.sem.acquire_timeout(count, dur) {
+            return
+        }
+        let after_given: u64 = t.given.load(std.sync.Ordering.Acquire)
+        if after_given != seen_given {
+            seen_given = after_given
+            waited_ms = 0u64
+        } else {
+            waited_ms = waited_ms + step_ms
+        }
+    }
+}
+
+/// Return `count` turns back to the gate and advance the progress counter.
+pub fn Turns.give(t: Turns, count: u64) {
+    if count == 0u64 { return }
+    let _ = t.given.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    t.sem.release(count)
+}
+
+/// Acquire `count` turns, run `body`, and always return them on normal exit, early return, or `fail`.
+pub fn Turns.with_turn<R>(t: Turns, count: u64, body: || -> R from { body } fails E) -> R fails { CardTurnError, E } {
+    t.take(count)?
+    defer { t.give(count) }
+    body()?
+}
+
+/// Acquire a single turn and run `body`, returning it via `defer`.
+pub fn Turns.with_one<R>(t: Turns, body: || -> R from { body } fails E) -> R fails { CardTurnError, E } {
+    t.with_turn<R>(1u64, body)?
+}
+
+/// Acquire all turns (`t.most`) exclusively and run `body`, returning them via `defer`.
+pub fn Turns.with_all<R>(t: Turns, body: || -> R from { body } fails E) -> R fails { CardTurnError, E } {
+    t.with_turn<R>(t.most, body)?
+}
+
+/// Per-thread / per-task turn state, mirroring Rust's thread-local `MINE: Turn`.
+///
+/// Tracks whether this thread already holds a turn (and how many slots) or was marked `lent()`
+/// by a parent test that already owns a turn.
+@derive(Copy, Eq, Show)
+pub struct ThreadTurn {
+    priv active: bool
+    priv count: u64
+    priv is_lent: bool
+}
+
+/// Fresh thread turn state holding no slots.
+pub fn ThreadTurn.new() -> ThreadTurn {
+    ThreadTurn { active: false, count: 0u64, is_lent: false }
+}
+
+/// Whether this thread currently holds or borrows a card turn.
+@inline
+pub fn ThreadTurn.has_turn(tt: ThreadTurn) -> bool {
+    tt.active
+}
+
+/// Number of permits owned directly by this thread (`0` when lent or idle).
+@inline
+pub fn ThreadTurn.owned_count(tt: ThreadTurn) -> u64 {
+    tt.count
+}
+
+/// Mark that this thread works for a test that already has its turn and waits for it.
+/// Mirrors `card_turn::lent()`. Subsequent `take` calls become no-ops.
+pub fn ThreadTurn.lent(mut tt: ThreadTurn) {
+    if !tt.active {
+        tt.active = true
+        tt.is_lent = true
+        tt.count = 0u64
+    }
+}
+
+/// Claim `count` turns from `turns` if this thread does not already hold or borrow one.
+/// Asking for `1` again costs nothing; asking for `> 1` after already acquiring `1` fails
+/// with `CardTurnError.InvalidOrder` (matching Rust `assert!(count == 1 || self.count == count)`).
+pub fn ThreadTurn.acquire(mut tt: ThreadTurn, turns: Turns, count: u64) fails { CardTurnError } {
+    if !tt.active {
+        turns.take(count)?
+        tt.active = true
+        tt.count = count
+        tt.is_lent = false
+    } else if count != 1u64 && tt.count != count {
+        fail CardTurnError.InvalidOrder {
+            message: "a test asks for the whole card before it opens any device"
+        }
+    }
+}
+
+/// Wait for a single turn at the card. Asking again costs nothing.
+pub fn ThreadTurn.take(mut tt: ThreadTurn, turns: Turns) fails { CardTurnError } {
+    tt.acquire(turns, 1u64)?
+}
+
+/// Wait until no other test of this process has the card, and keep them all out.
+/// Must come before any other `take` call of the test.
+pub fn ThreadTurn.take_all(mut tt: ThreadTurn, turns: Turns) fails { CardTurnError } {
+    tt.acquire(turns, turns.most)?
+}
+
+/// Release any directly owned permits back to `turns` (no-op if `lent` or idle).
+pub fn ThreadTurn.release(mut tt: ThreadTurn, turns: Turns) {
+    if tt.active && !tt.is_lent && tt.count > 0u64 {
+        turns.give(tt.count)
+    }
+    tt.active = false
+    tt.count = 0u64
+    tt.is_lent = false
+}
+
+/// Returns the `(key, value)` environment variable pair that tells a child test process
+/// its parent already holds the computer-wide GPU lock (`take_for`).
+pub fn child_env_pair() -> (str, str) {
+    (PARENT_ENV, "1")
+}
+
+/// Returns `true` if `parent_env_value` indicates a parent process already holds the lock.
+pub fn parent_has_card(parent_env_value: Option<str>) -> bool {
+    match parent_env_value {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+/// Linear handle representing a held cross-process advisory file lock on the graphics card.
+///
+/// Must be released via `CardLock.release(move lock)` (linear ownership prevents accidental leaks).
+pub linear struct CardLock {
+    priv fd: Option<std.os.Fd>
+    pub path: str
+    pub held: bool
+}
+
+priv fn close_best_effort(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn unlock_best_effort(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Acquire the cross-process advisory file lock at `path`, matching `crates/card-turn/src/lib.rs::hold`.
+///
+/// - When `parent_holds_card` is `true` (`PSYCHOENGINE_TEST_HAS_CARD` set), returns an unlocked
+///   pass-through handle immediately so child test processes do not deadlock on their parent.
+/// - Otherwise opens `path` (`ReadWriteCreate`, falling back to `Read` for another user's read-only
+///   lock file), attempts a non-blocking exclusive lock, and falls back to a blocking exclusive
+///   lock when another process currently holds it.
+/// - Tolerates filesystems where locking is unsupported (`ENOTSUP` / `EOPNOTSUPP`), returning `held: false`.
+pub fn hold_lock(path: str, parent_holds_card: bool) -> CardLock needs { std.sys.Fs } fails { CardTurnError } {
+    if parent_holds_card {
+        return CardLock { fd: .None, path: path.clone(), held: false }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        std.sys.IoError { .. } => try {
+            std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        } catch {
+            e => fail CardTurnError.LockFailed { path: path.clone(), reason: "open failed: ${e}" }
+        }
+    }
+    let got_nb: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock => false
+            .Other { code } => {
+                // Network filesystems without advisory locks (`ENOTSUP` / `EOPNOTSUPP`).
+                if code == 45i32 || code == 95i32 || code == 102i32 {
+                    let _ = close_best_effort(move fd)
+                    return CardLock { fd: .None, path: path.clone(), held: false }
+                }
+                let _ = close_best_effort(move fd)
+                fail CardTurnError.LockFailed { path: path.clone(), reason: "try_lock failed (errno ${code})" }
+            }
+            _ => {
+                let _ = close_best_effort(move fd)
+                fail CardTurnError.LockFailed { path: path.clone(), reason: "try_lock failed" }
+            }
+        }
+    }
+    if !got_nb {
+        try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .Other { code } => {
+                    if code == 45i32 || code == 95i32 || code == 102i32 {
+                        let _ = close_best_effort(move fd)
+                        return CardLock { fd: .None, path: path.clone(), held: false }
+                    }
+                    let _ = close_best_effort(move fd)
+                    fail CardTurnError.LockFailed { path: path.clone(), reason: "lock failed (errno ${code})" }
+                }
+                _ => {
+                    let _ = close_best_effort(move fd)
+                    fail CardTurnError.LockFailed { path: path.clone(), reason: "lock failed" }
+                }
+            }
+        }
+    }
+    CardLock { fd: .Some(move fd), path: path.clone(), held: true }
+}
+
+/// Non-blocking probe testing whether `path` is currently locked by another holder.
+/// Returns `true` if the lock is currently contended (`WouldBlock`), `false` if free.
+pub fn is_lock_held(path: str) -> bool needs { std.sys.Fs } fails { CardTurnError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail CardTurnError.LockFailed { path: path.clone(), reason: "open failed: ${e}" }
+    }
+    let contended: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        let _ = unlock_best_effort(fd)
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock => true
+            _ => false
+        }
+    }
+    let _ = close_best_effort(move fd)
+    contended
+}
+
+/// Release the advisory file lock and close its underlying descriptor.
+pub fn CardLock.release(move lock: CardLock) needs { std.sys.Fs } {
+    let CardLock { fd, path: _, held: _ } = move lock
+    match move fd {
+        .Some(f) => {
+            let _ = unlock_best_effort(f)
+            let _ = close_best_effort(move f)
+        }
+        .None => {}
+    }
+}
+
+/// Acquire the cross-process lock at `path`, run `body`, and release it via `defer`.
+pub fn with_computer_lock<R>(
+    path: str,
+    parent_holds_card: bool,
+    body: |bool| -> R from { body } fails E,
+) -> R needs { std.sys.Fs } fails { CardTurnError, E } {
+    let lock = hold_lock(path, parent_holds_card)?
+    let held = lock.held
+    defer { CardLock.release(move lock) }
+    body(held)?
+}

@@ -1,0 +1,463 @@
+/// Stable formation slot identities, custom role-aware slot assignment, and narrow-gate
+/// approach, passage, and regroup lane scheduling.
+/// 1:1 port of `plugins/crowds/src/formation.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+@deterministic
+priv fn formation_delta(g: Group, slot: u32, offsets: [Offset], gi: u32) -> [f32; 3] {
+    let k = u32_sat_sub(slot, 1u32)
+    let c = u32_max(g.columns, 1u32)
+    let n = u32_max(g.count, 1u32).to_f32()
+    let span = (c - 1u32).to_f32() * 0.5f32
+    let dx = g.spacing[0u64]
+    let dz = g.spacing[1u64]
+    let local_offset = if g.shape == 0u32 {
+        ZERO
+    } else if g.shape >= 1u32 && g.shape <= 3u32 {
+        [((k % c).to_f32() - span) * dx, 0.0f32, -((k / c).to_f32()) * dz]
+    } else if g.shape == 4u32 || g.shape == 5u32 {
+        let angle = if g.shape == 4u32 {
+            k.to_f32() * pe_math.TAU_F32 / n
+        } else {
+            let denom = pe_math.f32_max(n - 1.0f32, 1.0f32)
+            g.arc * (k.to_f32() / denom - 0.5f32)
+        }
+        [sin_f32(angle) * g.radius, 0.0f32, cos_f32(angle) * g.radius]
+    } else if g.shape == 6u32 {
+        let d = ((k + 1u32) / 2u32).to_f32()
+        [if k % 2u32 == 0u32 { d * dx } else { -d * dx }, 0.0f32, -d * dz]
+    } else if g.shape == 7u32 {
+        // Seeded sunflower disc rotated as a whole so central clearances survive rerolls.
+        let angle = k.to_f32() * 2.399_963_1f32 + noise(g.seed) * pe_math.TAU_F32
+        let d = sqrt_f32(k.to_f32() / n) * g.radius
+        [sin_f32(angle) * d, 0.0f32, cos_f32(angle) * d]
+    } else {
+        let found = ZERO
+        for i in 0u64..offsets.len() {
+            if offsets[i].group == gi && offsets[i].slot == slot {
+                found = offsets[i].point
+                break
+            }
+        }
+        found
+    }
+    local(local_offset, g.heading)
+}
+
+/// Set or overwrite a page of custom local XYZ formation offsets and optional roles.
+@deterministic
+pub fn formation_set_offsets(
+    mut state: CrowdsState,
+    gi: u64,
+    first: u64,
+    count: u64,
+    points: [[f32; 3]],
+    roles: [u32],
+) -> Ack {
+    if gi == 0u64 || gi > state.max_groups { return ack_err(4u32, gi.to_u32()) }
+    if first == 0u64 || count == 0u64 || first + count > state.max_members + 1u64 {
+        return ack_err(6u32, state.max_members.to_u32())
+    }
+    if points.len() < count { return ack_err(4u32, count.to_u32()) }
+    state.ensure_group(gi)
+    let min_sep = pe_math.f32_max(2.0f32 * state.groups[gi].largest, 0.001f32)
+    let found = Vec.filled<Option<u64>>(count, .None)
+    let added: u64 = 0u64
+    for j in 0u64..count {
+        for k in 0u64..j {
+            if v_length(v_sub(points[k], points[j])) < min_sep {
+                return ack_err(8u32, (first + j).to_u32())
+            }
+        }
+        for idx in 0u64..state.offsets.len() {
+            let x = state.offsets[idx]
+            if x.group != gi.to_u32() { continue }
+            let slot = x.slot.to_u64()
+            if slot == first + j { found[j] = .Some(idx) }
+            if (slot < first || slot >= first + count) && v_length(v_sub(points[j], x.point)) < min_sep {
+                return ack_err(8u32, (first + j).to_u32())
+            }
+        }
+        if found[j] is .None { added += 1u64 }
+    }
+    let max_offsets = state.max_members * 2u64
+    if state.offsets.len() + added > max_offsets {
+        return ack_err(6u32, u64_min(max_offsets, U32_MAX.to_u64()).to_u32())
+    }
+    for j in 0u64..count {
+        let role = if j < roles.len() { roles[j] } else { 0u32 }
+        let off = Offset {
+            group: gi.to_u32()
+            role
+            slot: (first + j).to_u32()
+            point: points[j]
+        }
+        match found[j] {
+            .Some(idx) => { state.offsets[idx] = off }
+            .None => { state.offsets.push(off) }
+        }
+    }
+    ack_ok(count.to_u32())
+}
+
+@deterministic
+priv fn formation_assign(mut state: CrowdsState, gi: u64) -> Ack {
+    let g = state.groups[gi]
+    let max_slot: u64 = 0u64
+    for i in 0u64..state.offsets.len() {
+        let row = state.offsets[i]
+        if row.group == gi.to_u32() {
+            max_slot = u64_max(max_slot, row.slot.to_u64())
+        }
+    }
+    max_slot = u64_min(max_slot, state.max_members)
+    let seat_cap = max_slot + 1u64
+    let seats = Vec.filled<[f32; 3]>(seat_cap, ZERO)
+    let roles = Vec.filled<u32>(seat_cap, 0u32)
+    let used = Vec.filled<bool>(seat_cap, false)
+    let count: u64 = 0u64
+    for i in 0u64..state.offsets.len() {
+        let row = state.offsets[i]
+        if row.group == gi.to_u32() {
+            let j = row.slot.to_u64()
+            if j > 0u64 && j < seat_cap {
+                roles[j] = row.role
+                seats[j] = v_add(g.goal, local(row.point, g.heading))
+                used[j] = true
+                count = u64_max(count, j)
+            }
+        }
+    }
+    if count < g.count.to_u64() { return ack_err(9u32, count.to_u32()) }
+    let available: u32 = 0u32
+    for j in 0u64..seat_cap { if used[j] { available += 1u32 } }
+    if available < g.count { return ack_err(9u32, available) }
+
+    let choices = Vec.filled<u32>(state.members.len(), 0u32)
+    let changed: u32 = 0u32
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx]
+        let m = state.members[id.to_u64()]
+        if m.group != gi.to_u32() || m.enabled == 0u32 { continue }
+        let best: f32 = F32_MAX
+        let chosen: u64 = 0u64
+        let visited: u64 = 0u64
+        let start = u32_sat_sub(m.slot, 1u32).to_u64()
+        for k in 0u64..count {
+            let j = (start + k) % count + 1u64
+            if !used[j] { continue }
+            let cost = v_length(v_sub(m.pos, seats[j]))
+            if j != m.slot.to_u64() { cost = cost + g.switch_cost }
+            if roles[j] != 0u32 && roles[j] != m.role { cost = cost + 50_000.0f32 }
+            if cost < best {
+                best = cost
+                chosen = j
+            }
+            visited += 1u64
+            if visited >= 16u64 { break }
+        }
+        if chosen == 0u64 { return ack_err(9u32, id) }
+        used[chosen] = false
+        choices[id.to_u64()] = chosen.to_u32()
+        if m.slot.to_u64() != chosen { changed += 1u32 }
+    }
+    let vacancy = available - g.count
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx].to_u64()
+        let j = choices[id]
+        if j != 0u32 && state.members[id].slot != j {
+            state.members[id].slot = j
+        }
+    }
+    state.groups[gi].vacant = vacancy
+    state.groups[gi].reassigned = changed
+    ack_ok(changed)
+}
+
+@deterministic
+pub fn formation_edit(
+    mut state: CrowdsState,
+    gi: u64,
+    shape: u32,
+    columns: u32,
+    spacing: [f32; 2],
+    facing: [f32; 2],
+    radius: f32,
+    arc: f32,
+    leader: u32,
+    policy: u32,
+    quorum: f32,
+    adaptive: bool,
+    switch_cost: f32,
+) -> Ack {
+    if gi == 0u64 || gi > state.max_groups { return ack_err(4u32, gi.to_u32()) }
+    state.ensure_group(gi)
+    let dir = v_unit([facing[0u64], 0.0f32, facing[1u64]])
+    if v_length(dir) < 0.99f32 { return ack_err(4u32, gi.to_u32()) }
+    let g = state.groups[gi]
+    g.shape = shape
+    g.heading = dir
+    g.spacing = spacing
+    g.leader = leader
+    g.radius = radius
+    g.arc = arc
+    g.policy = policy
+    g.quorum = quorum
+    g.adaptive = if adaptive { 1u32 } else { 0u32 }
+    g.switch_cost = switch_cost
+    g.changed = state.tick
+    g.columns = if g.shape == 2u32 {
+        u32_max(g.count, 1u32)
+    } else if g.shape == 3u32 {
+        1u32
+    } else {
+        u32_max(columns, 1u32)
+    }
+    let min_sep = 2.0f32 * g.largest
+    if g.shape >= 1u32 && g.shape <= 3u32
+        && ((g.columns > 1u32 && g.spacing[0u64] < min_sep)
+            || (g.count > g.columns && g.spacing[1u64] < min_sep))
+    {
+        return ack_err(8u32, g.columns)
+    }
+    let old = state.groups[gi]
+    state.groups[gi] = g
+    if g.shape == 8u32 || g.shape == 9u32 {
+        let ares = formation_assign(mut state, gi)
+        if ares is .Err { code, detail } {
+            state.groups[gi] = old
+            return ack_err(code, detail)
+        }
+    }
+    state.recensus()
+    ack_ok(g.columns)
+}
+
+@deterministic
+pub fn formation_edit_gate(
+    mut state: CrowdsState,
+    gi: u64,
+    id: u32,
+    center: [f32; 3],
+    width: f32,
+    thickness: f32,
+    approach: f32,
+    clearance: f32,
+    pitch: f32,
+    open: bool,
+    enabled: bool,
+) -> Ack {
+    if gi == 0u64 || gi > state.max_groups { return ack_err(4u32, gi.to_u32()) }
+    state.ensure_group(gi)
+    state.groups[gi].gate = Gate {
+        id: if enabled { id } else { 0u32 }
+        center
+        width
+        thickness
+        approach
+        clearance
+        pitch
+        open: if open { 1u32 } else { 0u32 }
+        columns: 1u32
+    }
+    state.recensus()
+    ack_ok(state.groups[gi].gate.columns)
+}
+
+@deterministic
+pub fn formation_destination(state: CrowdsState, id: u64) -> [f32; 3] {
+    let m = state.members[id]
+    let g = state.groups[m.group.to_u64()]
+    if m.personal != 0u32 { return m.goal }
+    v_add(g.goal, formation_delta(g, m.slot, state.offsets.view_of(), m.group))
+}
+
+@derive(Copy, Eq, Show)
+priv struct LaneEntry {
+    pub group: u32
+    pub lane: u32
+    pub row: u32
+    pub distance: u32
+    pub id: u32
+}
+
+@deterministic
+priv fn lane_entry_less(a: LaneEntry, b: LaneEntry) -> bool {
+    if a.group != b.group { return a.group < b.group }
+    if a.lane != b.lane { return a.lane < b.lane }
+    if a.row != b.row { return a.row < b.row }
+    if a.distance != b.distance { return a.distance < b.distance }
+    a.id < b.id
+}
+
+@deterministic
+priv fn sort_lane_entries(mut xs: Vec<LaneEntry>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && lane_entry_less(xs[j], xs[j - 1u64]) {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Derive one predecessor per gate lane when roster, gate, or order changes.
+/// Central columns alternate lanes across successive rows.
+@deterministic
+pub fn formation_schedule(mut state: CrowdsState) {
+    let sorted = Vec.with_capacity<LaneEntry>(state.ids.len())
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx]
+        let ii = id.to_u64()
+        let g = state.groups[state.members[ii].group.to_u64()]
+        let gate = g.gate
+        state.members[ii].ahead = 0u32
+        state.members[ii].lane = 0u32
+        if g.active == 0u32
+            || gate.id == 0u32
+            || gate.columns == 0u32
+            || state.members[ii].enabled == 0u32
+            || state.members[ii].personal != 0u32
+            || 2.0f32 * (state.members[ii].radius + gate.clearance) > gate.width
+        {
+            continue
+        }
+        let c = u32_max(g.columns, 1u32)
+        let index = u32_sat_sub(state.members[ii].slot, 1u32)
+        let row = index / c
+        let col = index % c
+        let scaled = (2u32 * col + 1u32) * gate.columns
+        let lane = scaled / (2u32 * c) + 1u32
+        if scaled % (2u32 * c) == 0u32 && row % 2u32 == 0u32 {
+            lane -= 1u32
+        }
+        let distance = u32_abs_diff(2u32 * col + 1u32, c)
+        state.members[ii].lane = lane
+        sorted.push(LaneEntry {
+            group: state.members[ii].group
+            lane
+            row
+            distance
+            id
+        })
+    }
+    sort_lane_entries(mut sorted)
+    let last: u64 = 0u64
+    for i in 0u64..sorted.len() {
+        let id = sorted[i].id.to_u64()
+        if last != 0u64
+            && state.members[last].group == state.members[id].group
+            && state.members[last].lane == state.members[id].lane
+        {
+            state.members[id].ahead = last.to_u32()
+        }
+        last = id
+    }
+}
+
+@deterministic
+pub fn formation_aim(mut state: CrowdsState, id: u64, dest: [f32; 3]) -> ([f32; 3], u32) {
+    let gi = state.members[id].group.to_u64()
+    let g = state.groups[gi]
+    let gate = g.gate
+    let heading = g.heading
+    if gate.id == 0u32 { return (dest, STATUS_MOVING) }
+    let m_pos = state.members[id].pos
+    let m_radius = state.members[id].radius
+    let m_lane = state.members[id].lane
+    let m_ahead = state.members[id].ahead
+    let m_crossed = state.members[id].crossed
+    if state.members[id].personal != 0u32 { return (dest, STATUS_MOVING) }
+
+    let right = side(heading)
+    let offset = v_sub(m_pos, gate.center)
+    let along = v_dot(heading, offset)
+    let x = v_dot(right, offset)
+    if m_lane == 0u32 || gate.columns == 0u32 {
+        let half_width = 0.5f32 * u32_sat_sub(g.columns, 1u32).to_f32() * g.spacing[0u64]
+        if g.policy == 1u32 && std.f32.abs(x) + 0.05f32 >= half_width && along < -gate.thickness {
+            let bay = pe_math.f32_max(
+                half_width + m_radius + g.largest + g.spacing[0u64] * 0.5f32,
+                gate.width * 0.5f32 + m_radius,
+            )
+            let gap = pe_math.f32_max(bay - std.f32.abs(x), 0.0f32)
+            let shift = (if x < 0.0f32 { -1.0f32 } else { 1.0f32 }) * gap
+            return (v_add(m_pos, v_mul(right, shift)), STATUS_OVERSIZE)
+        }
+        return (m_pos, STATUS_OVERSIZE)
+    }
+
+    let half = gate.thickness * 0.5f32 + g.largest + gate.clearance
+    let stage = half + gate.approach
+    let clearance = half + 0.2f32
+    let fully_out = along >= clearance
+    let hit: u32 = 0u32
+    let status: u32 = STATUS_MOVING
+    let target = dest
+    let columns = g.columns
+    let crossed: bool = false
+    if along < stage {
+        let lateral = v_dot(v_sub(dest, gate.center), right)
+        let lane_x = gate.width * ((m_lane.to_f32() - 0.5f32) / gate.columns.to_f32() - 0.5f32)
+        let pitch = pe_math.f32_max(gate.pitch, 2.0f32 * (g.largest + gate.clearance))
+        let desired = v_dot(v_sub(dest, gate.center), heading)
+        let travel = pe_math.f32_clamp(g.limits[0u64] * 0.9f32, 0.65f32, 2.5f32)
+        let look = pe_math.f32_min(along + travel, desired)
+        if !fully_out {
+            if m_ahead != 0u32 {
+                let ahead_pos = state.members[m_ahead.to_u64()].pos
+                let front = v_dot(v_sub(ahead_pos, gate.center), heading)
+                if front < clearance + pitch && front - pitch < look {
+                    look = pe_math.f32_min(look, pe_math.f32_max(front - pitch, along))
+                    if look - along < 0.07f32 {
+                        hit = m_ahead
+                        status = STATUS_YIELDING
+                    }
+                }
+            }
+            if gate.open == 0u32 && along < -half {
+                look = pe_math.f32_min(look, pe_math.f32_max(-half - 0.24f32, along))
+                status = STATUS_CLOSED
+            }
+            if g.adaptive == 0u32 && g.columns > gate.columns && along < -half {
+                look = pe_math.f32_min(look, pe_math.f32_max(-half - 0.24f32, along))
+                status = STATUS_CLOSED
+            }
+            let tolerance = pe_math.f32_max((gate.width / gate.columns.to_f32()) * 0.5f32 - m_radius, 0.03f32) * 0.85f32
+            if along < -half && std.f32.abs(x - lane_x) > tolerance {
+                look = pe_math.f32_min(look, pe_math.f32_max(-half - 0.2f32, along))
+            }
+            if status == STATUS_MOVING {
+                status = if along < -clearance { STATUS_APPROACH } else { STATUS_PASSAGE }
+            }
+        } else {
+            status = STATUS_REGROUP
+        }
+        // Expand from measured rear clearance, never from predicted lead.
+        let a = if fully_out {
+            smooth((along - clearance + 0.28f32) / (gate.approach * 0.7f32))
+        } else {
+            smooth((-look - clearance - 0.6f32) / pe_math.f32_max(gate.approach - 0.6f32, 0.7f32))
+        }
+        let at = lane_x * (1.0f32 - a) + lateral * a
+        target = v_add(gate.center, v_add(v_mul(heading, look), v_mul(right, at)))
+        target[1u64] = m_pos[1u64]
+        if along >= -stage && a < 0.995f32 {
+            columns = gate.columns
+        }
+    }
+    if fully_out && m_crossed == 0u32 { crossed = true }
+    state.members[id].hit = hit
+    state.members[id].columns = columns
+    if crossed {
+        state.members[id].crossed = state.tick
+        let lane = state.members[id].lane
+        state.groups[gi].crossings = state.groups[gi].crossings + 1u32
+        state.emit_event(id, 2u32, gate.id, lane)
+    }
+    (target, status)
+}

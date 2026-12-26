@@ -1,0 +1,901 @@
+/// Real persistent SQLite 3 WAL revision store matching `packages/engine/src/storage.sql`
+/// and `crates/engine/src/store.rs` 1:1.
+///
+/// Uses `std.sys.Process` (`std.sys.spawn_stdin`) to drive the host `sqlite3` engine in batch
+/// transactional mode (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL|FULL; PRAGMA foreign_keys=ON;`)
+/// with 100% hex-encoded TEXT/BLOB literals (`CAST(X'...' AS TEXT)` / `X'...'`) and `hex(...)`
+/// projections for binary-exact, SQL-injection-proof persistence with zero extra C-FFI shims.
+namespace engine
+
+/// Complete `storage.sql` DDL verbatim plus additive `branch_stacks` table for linear undo/redo.
+pub const SQLITE_STORAGE_SCHEMA_SQL: str = "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA foreign_keys=ON;\nCREATE TABLE IF NOT EXISTS trees(\n    digest TEXT PRIMARY KEY, bytes BLOB NOT NULL\n);\nCREATE TABLE IF NOT EXISTS revisions(\n    sequence INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, tree TEXT NOT NULL REFERENCES trees(digest),\n    parent TEXT REFERENCES revisions(id), merged TEXT REFERENCES revisions(id),\n    actor TEXT NOT NULL, message TEXT NOT NULL, created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS branches(\n    name TEXT PRIMARY KEY, head TEXT NOT NULL REFERENCES revisions(id), owner TEXT\n);\nCREATE TABLE IF NOT EXISTS sessions(\n    id TEXT PRIMARY KEY, actor TEXT NOT NULL, branch TEXT NOT NULL REFERENCES branches(name),\n    grants TEXT NOT NULL, opened INTEGER NOT NULL, closed INTEGER\n);\nCREATE TABLE IF NOT EXISTS receipts(\n    actor TEXT NOT NULL, operation TEXT NOT NULL, request_key TEXT NOT NULL, input TEXT NOT NULL,\n    result TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(actor,operation,request_key)\n);\nCREATE TABLE IF NOT EXISTS events(\n    sequence INTEGER PRIMARY KEY, kind TEXT NOT NULL, who TEXT NOT NULL,\n    data TEXT NOT NULL, created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS checkout(\n    id INTEGER PRIMARY KEY CHECK (id=1), revision TEXT NOT NULL REFERENCES revisions(id), files TEXT NOT NULL,\n    pending_revision TEXT REFERENCES revisions(id), pending_files TEXT\n);\nCREATE TABLE IF NOT EXISTS runs(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), revision TEXT NOT NULL REFERENCES revisions(id),\n    data BLOB NOT NULL, stopped INTEGER\n);\nCREATE TABLE IF NOT EXISTS artifacts(\n    id TEXT PRIMARY KEY, digest TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,\n    revision TEXT REFERENCES revisions(id), pinned INTEGER NOT NULL DEFAULT 0, metadata TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS builds(\n    id TEXT NOT NULL, revision TEXT NOT NULL REFERENCES revisions(id), path TEXT NOT NULL, created INTEGER NOT NULL,\n    PRIMARY KEY(id,revision)\n);\nCREATE TABLE IF NOT EXISTS jobs(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), revision TEXT NOT NULL REFERENCES revisions(id),\n    operation TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL,\n    created INTEGER NOT NULL, updated INTEGER NOT NULL, lease TEXT, result TEXT\n);\nCREATE TABLE IF NOT EXISTS programs(\n    actor TEXT NOT NULL, task TEXT NOT NULL, input TEXT NOT NULL, context TEXT NOT NULL, result TEXT,\n    PRIMARY KEY(actor,task)\n);\nCREATE TABLE IF NOT EXISTS stages(\n    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), tree TEXT NOT NULL REFERENCES trees(digest),\n    base TEXT NOT NULL REFERENCES revisions(id), merged TEXT REFERENCES revisions(id), created INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS program_calls(\n    actor TEXT NOT NULL, task TEXT NOT NULL, ordinal INTEGER NOT NULL, input TEXT NOT NULL,\n    result TEXT NOT NULL, PRIMARY KEY(actor,task,ordinal)\n);\nCREATE TABLE IF NOT EXISTS build_seals(\n    id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL, inputs TEXT NOT NULL, result TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS branch_stacks(\n    branch TEXT PRIMARY KEY REFERENCES branches(name), undo_json TEXT NOT NULL, redo_json TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS preview_players(\n    channel TEXT PRIMARY KEY, player TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS development_checks(\n    game TEXT NOT NULL, build TEXT NOT NULL, PRIMARY KEY(game, build)\n) WITHOUT ROWID;\nCREATE TABLE IF NOT EXISTS development_drafts(\n    id TEXT PRIMARY KEY, revision TEXT NOT NULL, base TEXT NOT NULL, seal TEXT NOT NULL, created INTEGER NOT NULL\n);\nPRAGMA user_version=3;\n"
+
+pub const SQLITE_STORE_USER_VERSION: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+pub enum SqliteSyncMode {
+    Normal
+    Full
+}
+
+pub fn SqliteSyncMode.as_pragma(m: SqliteSyncMode) -> str {
+    match m { .Normal => "NORMAL", .Full => "FULL" }
+}
+
+// ---------------------------------------------------------------------------
+// Hex Encoding / Decoding for Binary-Exact, Injection-Proof SQL Literals
+// ---------------------------------------------------------------------------
+
+priv fn hex_encode_bytes(data: [u8]) -> str {
+    let digits: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 15u8).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn hex_decode_bytes(hex: str) -> Result<Vec<u8>, EngineFault> {
+    let b: [u8] = hex
+    if (b.len() & 1u64) != 0u64 {
+        return .Err(EngineFault.new("sqlite_decode", "odd-length hex column from SQLite"))
+    }
+    let out = Vec.with_capacity<u8>(b.len() / 2u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let .Some(hi) = hex_nibble(b[i]) else {
+            return .Err(EngineFault.new("sqlite_decode", "invalid hex digit from SQLite"))
+        }
+        let .Some(lo) = hex_nibble(b[i + 1u64]) else {
+            return .Err(EngineFault.new("sqlite_decode", "invalid hex digit from SQLite"))
+        }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Ok(move out)
+}
+
+priv fn hex_decode_str(hex: str) -> Result<str, EngineFault> {
+    let bytes = hex_decode_bytes(hex)?
+    .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn sql_text(s: str) -> str {
+    let b: [u8] = s
+    if b.len() == 0u64 { return "''" }
+    "CAST(X'${hex_encode_bytes(b)}' AS TEXT)"
+}
+
+priv fn sql_blob(data: [u8]) -> str {
+    "X'${hex_encode_bytes(data)}'"
+}
+
+priv fn sql_opt_text(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => sql_text(s)
+        .None => "NULL"
+    }
+}
+
+priv fn decode_opt_hex_str(cell: str) -> Result<Option<str>, EngineFault> {
+    if cell == "-" { return .Ok(.None) }
+    if cell == "" { return .Ok(.Some("")) }
+    .Ok(.Some(hex_decode_str(cell)?))
+}
+
+// ---------------------------------------------------------------------------
+// Host `sqlite3` Discovery & Linear-Safe Transactional Stdin Runner
+// ---------------------------------------------------------------------------
+
+pub fn discover_sqlite3_bin() -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PE_SQLITE3_BIN") is .Some(custom) {
+        if custom.len() > 0u64 && (std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }) {
+            return .Ok(custom)
+        }
+    }
+    if std.sys.which("sqlite3", std.sys.WhichMode.AllowScripts) is .Some(found) {
+        return .Ok(found)
+    }
+    let fallbacks: [str; 3] = ["/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3", "/usr/local/bin/sqlite3"]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(fallbacks[i]) catch { std.sys.IoError { .. } => false }) {
+            return .Ok(fallbacks[i].clone())
+        }
+    }
+    .Err(EngineFault.new("missing_sqlite3", "sqlite3 binary not found on PATH or standard locations"))
+}
+
+/// Runs `sql_script` against `db_path` by piping it into `sqlite3 -bail -batch -list -noheader -separator '|'`.
+pub fn sqlite3_exec_script(
+    sqlite_bin: str,
+    db_path: str,
+    sql_script: str,
+) -> Result<str, EngineFault> needs { std.sys.Process } {
+    let cmd = std.sys.command(sqlite_bin)
+    std.sys.arg(mut cmd, "-bail")
+    std.sys.arg(mut cmd, "-batch")
+    std.sys.arg(mut cmd, "-list")
+    std.sys.arg(mut cmd, "-noheader")
+    std.sys.arg(mut cmd, "-separator")
+    std.sys.arg(mut cmd, "|")
+    std.sys.arg(mut cmd, db_path)
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("sqlite_spawn", "failed to spawn sqlite3 at '${sqlite_bin}'"))
+    }
+    let payload: [u8] = sql_script
+    let write_failed = (try child.write_all(payload)).is_err()
+    if write_failed {
+        child.abort()
+        return .Err(EngineFault.new("sqlite_io", "failed writing SQL batch to sqlite3 stdin"))
+    }
+    let out = child.close() catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("sqlite_io", "failed waiting for sqlite3"))
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                let err_msg = out.stderr.trim()
+                let detail = if err_msg.len() > 0u64 { err_msg } else { "sqlite3 exited with code ${code}" }
+                return .Err(EngineFault.new("sqlite_error", detail))
+            }
+        }
+        _ => return .Err(EngineFault.new("sqlite_error", "sqlite3 terminated abnormally"))
+    }
+    .Ok(out.stdout)
+}
+
+priv fn parse_nonempty_lines(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = raw.split("\n")
+    for i in 0u64..lines.len() {
+        let l = lines[i].trim()
+        if l.len() > 0u64 {
+            out.push(l)
+        }
+    }
+    out
+}
+
+priv fn split_pipe_cols(line: str) -> Vec<str> {
+    let parts = line.split("|")
+    let out = Vec.with_capacity<str>(parts.len())
+    for i in 0u64..parts.len() {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+priv fn parse_u64_or(s: str, def: u64) -> u64 {
+    std.num.parse_u64(s.trim()) catch { std.Malformed => def, std.Overflow => def }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent ACID SQLite WAL Revision Store (`SqliteProjectStore`)
+// ---------------------------------------------------------------------------
+
+pub struct SqliteWalCheckpoint {
+    pub busy: u64
+    pub log_frames: u64
+    pub checkpointed_frames: u64
+}
+
+pub struct SqliteStatus {
+    pub db_path: str
+    pub journal_mode: str
+    pub sync_mode: str
+    pub user_version: u32
+    pub integrity_ok: bool
+    pub trees_count: u64
+    pub revisions_count: u64
+    pub branches_count: u64
+    pub sessions_count: u64
+    pub receipts_count: u64
+    pub events_count: u64
+}
+
+pub fn SqliteStatus.to_json(st: SqliteStatus) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"dbPath\":")
+    jb.push_str(st.db_path)
+    jb.push_raw(",\"journalMode\":")
+    jb.push_str(st.journal_mode)
+    jb.push_raw(",\"syncMode\":")
+    jb.push_str(st.sync_mode)
+    jb.push_raw(",\"userVersion\":")
+    jb.push_u64(st.user_version.to_u64())
+    jb.push_raw(",\"integrityOk\":")
+    jb.push_bool(st.integrity_ok)
+    jb.push_raw(",\"trees\":")
+    jb.push_u64(st.trees_count)
+    jb.push_raw(",\"revisions\":")
+    jb.push_u64(st.revisions_count)
+    jb.push_raw(",\"branches\":")
+    jb.push_u64(st.branches_count)
+    jb.push_raw(",\"sessions\":")
+    jb.push_u64(st.sessions_count)
+    jb.push_raw(",\"receipts\":")
+    jb.push_u64(st.receipts_count)
+    jb.push_raw(",\"events\":")
+    jb.push_u64(st.events_count)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Real SQLite WAL-backed project revision store synchronized with `ProjectStore`.
+pub struct SqliteProjectStore {
+    pub root: str
+    pub db_path: str
+    pub sqlite_bin: str
+    pub journal_mode: str
+    pub sync_mode: SqliteSyncMode
+    pub user_version: u32
+    pub store: ProjectStore
+}
+
+priv fn sqlite_preamble(sync_mode: SqliteSyncMode) -> str {
+    ".timeout 12000\nPRAGMA foreign_keys=ON;\nPRAGMA synchronous=${sync_mode.as_pragma()};\n"
+}
+
+priv fn str_list_to_json(items: [str]) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_str_list(items)
+    jb.into_str()
+}
+
+priv fn parse_str_list_json(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return move out }
+    if parsed is .List { items } {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } {
+                out.push(value.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn append_full_store_sync_sql(mut sql: std.bytes.Bytes, st: ProjectStore) -> Result<(), EngineFault> {
+    // 1. Immutable content-addressed tree blobs (`trees`)
+    for i in 0u64..st.pieces.manifests.len() {
+        if st.pieces.manifests.key_at(i) is .Some(digest) {
+            let tree_json = st.pieces.get(digest)?
+            let tb: [u8] = tree_json
+            sql.push_str("INSERT OR IGNORE INTO trees(digest,bytes) VALUES(")
+            sql.push_str(sql_text(digest.to_owned()))
+            sql.push_str(",")
+            sql.push_str(sql_blob(tb))
+            sql.push_str(");\n")
+        }
+    }
+
+    // 2. Revisions in topological creation order (`revisions`)
+    for i in 0u64..st.revision_order.len() {
+        let rid = st.revision_order[i]
+        if st.revisions.get_view(rid) is .Some(rev) {
+            sql.push_str("INSERT OR IGNORE INTO revisions(sequence,id,tree,parent,merged,actor,message,created) VALUES(")
+            sql.push_u64(rev.sequence)
+            sql.push_str(",")
+            sql.push_str(sql_text(rev.id))
+            sql.push_str(",")
+            sql.push_str(sql_text(rev.tree))
+            sql.push_str(",")
+            sql.push_str(sql_opt_text(rev.parent))
+            sql.push_str(",")
+            sql.push_str(sql_opt_text(rev.merged))
+            sql.push_str(",")
+            sql.push_str(sql_text(rev.actor))
+            sql.push_str(",")
+            sql.push_str(sql_text(rev.message))
+            sql.push_str(",")
+            sql.push_u64(rev.created)
+            sql.push_str(");\n")
+        }
+    }
+
+    // 3. Branches + undo/redo stacks (`branches`, `branch_stacks`)
+    for i in 0u64..st.branches.len() {
+        if st.branches.val_at_view(i) is .Some(b) {
+            sql.push_str("INSERT INTO branches(name,head,owner) VALUES(")
+            sql.push_str(sql_text(b.name))
+            sql.push_str(",")
+            sql.push_str(sql_text(b.head))
+            sql.push_str(",")
+            sql.push_str(sql_opt_text(b.owner))
+            sql.push_str(") ON CONFLICT(name) DO UPDATE SET head=excluded.head, owner=excluded.owner;\n")
+
+            let undo_j = str_list_to_json(b.undo_stack.view_of())
+            let redo_j = str_list_to_json(b.redo_stack.view_of())
+            sql.push_str("INSERT INTO branch_stacks(branch,undo_json,redo_json) VALUES(")
+            sql.push_str(sql_text(b.name))
+            sql.push_str(",")
+            sql.push_str(sql_text(undo_j))
+            sql.push_str(",")
+            sql.push_str(sql_text(redo_j))
+            sql.push_str(") ON CONFLICT(branch) DO UPDATE SET undo_json=excluded.undo_json, redo_json=excluded.redo_json;\n")
+        }
+    }
+
+    // 4. Checkout pointer (`checkout`)
+    let chk_rev = if st.checkout_revision.len() > 0u64 {
+        st.checkout_revision.clone()
+    } else {
+        match st.branch_head("main") { .Ok(h) => h, .Err(_) => "r_0" }
+    }
+    let files_jb = JsonOut.with_capacity(128u64)
+    files_jb.push_byte(123u8)
+    for i in 0u64..st.checkout_files.len() {
+        if i > 0u64 { files_jb.push_byte(44u8) }
+        if st.checkout_files.key_at(i) is .Some(k) && st.checkout_files.val_at_view(i) is .Some(v) {
+            files_jb.push_str(k.to_owned())
+            files_jb.push_byte(58u8)
+            files_jb.push_str(v.to_owned())
+        }
+    }
+    files_jb.push_byte(125u8)
+    let files_json = files_jb.into_str()
+    sql.push_str("INSERT INTO checkout(id,revision,files) VALUES(1,")
+    sql.push_str(sql_text(chk_rev))
+    sql.push_str(",")
+    sql.push_str(sql_text(files_json))
+    sql.push_str(") ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, files=excluded.files;\n")
+
+    // 5. Sessions (`sessions`)
+    for i in 0u64..st.sessions.len() {
+        if st.sessions.val_at_view(i) is .Some(s) {
+            let g_names = grant_set_names(s.grants)
+            let g_json = str_list_to_json(g_names.view_of())
+            sql.push_str("INSERT INTO sessions(id,actor,branch,grants,opened,closed) VALUES(")
+            sql.push_str(sql_text(s.id))
+            sql.push_str(",")
+            sql.push_str(sql_text(s.actor))
+            sql.push_str(",")
+            sql.push_str(sql_text(s.branch))
+            sql.push_str(",")
+            sql.push_str(sql_text(g_json))
+            sql.push_str(",")
+            sql.push_u64(s.opened)
+            sql.push_str(",")
+            if s.active { sql.push_str("NULL") } else { sql.push_u64(st.clock_tick) }
+            sql.push_str(") ON CONFLICT(id) DO UPDATE SET closed=excluded.closed;\n")
+        }
+    }
+
+    // 6. Active Stages (`stages`) — sync exact current staged set
+    sql.push_str("DELETE FROM stages;\n")
+    for i in 0u64..st.stages.len() {
+        if st.stages.val_at_view(i) is .Some(sr) {
+            sql.push_str("INSERT INTO stages(id,session,tree,base,merged,created) VALUES(")
+            sql.push_str(sql_text(sr.id))
+            sql.push_str(",")
+            sql.push_str(sql_text(sr.session))
+            sql.push_str(",")
+            sql.push_str(sql_text(sr.tree))
+            sql.push_str(",")
+            sql.push_str(sql_text(sr.base))
+            sql.push_str(",")
+            sql.push_str(sql_opt_text(sr.merged))
+            sql.push_str(",")
+            sql.push_u64(sr.created)
+            sql.push_str(");\n")
+        }
+    }
+
+    // 7. Idempotency receipts (`receipts`) — composite key format `"actor\nop\nrequest_key"` (matching store.blood)
+    for i in 0u64..st.receipts.len() {
+        if st.receipts.key_at(i) is .Some(ckey_v) && st.receipts.val_at_view(i) is .Some(rec) {
+            let ckey = ckey_v.to_owned()
+            let parts = ckey.split("\n")
+            if parts.len() >= 3u64 {
+                let r_actor = parts[0u64]
+                let r_op = parts[1u64]
+                let r_key = parts[2u64]
+                sql.push_str("INSERT OR IGNORE INTO receipts(actor,operation,request_key,input,result,created) VALUES(")
+                sql.push_str(sql_text(r_actor))
+                sql.push_str(",")
+                sql.push_str(sql_text(r_op))
+                sql.push_str(",")
+                sql.push_str(sql_text(r_key))
+                sql.push_str(",")
+                sql.push_str(sql_text(rec.input_hash))
+                sql.push_str(",")
+                sql.push_str(sql_text(rec.result_json))
+                sql.push_str(",")
+                sql.push_u64(rec.created)
+                sql.push_str(");\n")
+            }
+        }
+    }
+
+    // 8. Audit event log (`events`)
+    for i in 0u64..st.events.len() {
+        let ev = st.events[i]
+        sql.push_str("INSERT OR IGNORE INTO events(sequence,kind,who,data,created) VALUES(")
+        sql.push_u64(ev.sequence)
+        sql.push_str(",")
+        sql.push_str(sql_text(ev.kind))
+        sql.push_str(",")
+        sql.push_str(sql_text(ev.actor))
+        sql.push_str(",")
+        sql.push_str(sql_text(ev.data_json))
+        sql.push_str(",")
+        sql.push_u64(ev.time)
+        sql.push_str(");\n")
+    }
+    .Ok(())
+}
+
+/// Loads every persisted table from `<root>/.engine/journal.sqlite` into a verified `ProjectStore`.
+priv fn load_project_store_from_sqlite(
+    sqlite_bin: str,
+    db_path: str,
+    root: str,
+    sync_mode: SqliteSyncMode,
+) -> Result<ProjectStore, EngineFault> needs { std.sys.Process } {
+    let query = "${sqlite_preamble(sync_mode)}SELECT 'T', hex(digest), hex(bytes) FROM trees ORDER BY digest;\nSELECT 'R', sequence, hex(id), hex(tree), coalesce(hex(parent),'-'), coalesce(hex(merged),'-'), hex(actor), hex(message), created FROM revisions ORDER BY sequence ASC;\nSELECT 'B', hex(name), hex(head), coalesce(hex(owner),'-') FROM branches ORDER BY name ASC;\nSELECT 'K', hex(branch), hex(undo_json), hex(redo_json) FROM branch_stacks ORDER BY branch ASC;\nSELECT 'S', hex(id), hex(actor), hex(branch), hex(grants), opened, coalesce(closed, -1) FROM sessions ORDER BY opened ASC, id ASC;\nSELECT 'G', hex(id), hex(session), hex(tree), hex(base), coalesce(hex(merged),'-'), created FROM stages ORDER BY created ASC, id ASC;\nSELECT 'P', hex(actor), hex(operation), hex(request_key), hex(input), hex(result), created FROM receipts ORDER BY created ASC;\nSELECT 'E', sequence, hex(kind), hex(who), hex(data), created FROM events ORDER BY sequence ASC;\nSELECT 'C', hex(revision), hex(files) FROM checkout WHERE id=1;\n"
+
+    let out = sqlite3_exec_script(sqlite_bin, db_path, query)?
+    let lines = parse_nonempty_lines(out)
+
+    let pieces = PieceStore.new()
+    let revisions = pe_codec.SortedMap.new<Revision>()
+    let revision_order = Vec.new<str>()
+    let branches = pe_codec.SortedMap.new<Branch>()
+    let sessions = pe_codec.SortedMap.new<Session>()
+    let stages = pe_codec.SortedMap.new<StageRecord>()
+    let receipts = pe_codec.SortedMap.new<IdempotencyReceipt>()
+    let events = Vec.new<StoreEvent>()
+    let checkout_revision = "r_0"
+    let checkout_files = pe_codec.SortedMap.new<str>()
+    let max_seq: u64 = 0u64
+    let max_clock: u64 = 1u64
+
+    for i in 0u64..lines.len() {
+        let cols = split_pipe_cols(lines[i])
+        if cols.len() == 0u64 { continue }
+        let tag = cols[0u64]
+
+        if tag == "T" && cols.len() >= 3u64 {
+            let expected_digest = hex_decode_str(cols[1u64])?
+            let tree_text = hex_decode_str(cols[2u64])?
+            let actual_digest = pieces.put(tree_text)
+            if actual_digest != expected_digest {
+                return .Err(EngineFault.new("store_corrupt", "SQLite tree BLAKE3 mismatch for '${expected_digest}'"))
+            }
+        } else if tag == "R" && cols.len() >= 9u64 {
+            let seq = parse_u64_or(cols[1u64], 1u64)
+            let rid = hex_decode_str(cols[2u64])?
+            let tree = hex_decode_str(cols[3u64])?
+            let parent = decode_opt_hex_str(cols[4u64])?
+            let merged = decode_opt_hex_str(cols[5u64])?
+            let actor = hex_decode_str(cols[6u64])?
+            let message = hex_decode_str(cols[7u64])?
+            let created = parse_u64_or(cols[8u64], 1u64)
+            if seq > max_seq { max_seq = seq }
+            if created > max_clock { max_clock = created }
+            let _ = revisions.insert(rid.clone(), Revision {
+                sequence: seq
+                id: rid.clone()
+                tree
+                parent
+                merged
+                actor
+                message
+                created
+            })
+            revision_order.push(rid)
+        } else if tag == "B" && cols.len() >= 4u64 {
+            let name = hex_decode_str(cols[1u64])?
+            let head = hex_decode_str(cols[2u64])?
+            let owner = decode_opt_hex_str(cols[3u64])?
+            let _ = branches.insert(name.clone(), Branch {
+                name
+                head
+                owner
+                undo_stack: Vec.new<str>()
+                redo_stack: Vec.new<str>()
+            })
+        } else if tag == "K" && cols.len() >= 4u64 {
+            let bname = hex_decode_str(cols[1u64])?
+            let undo_j = hex_decode_str(cols[2u64])?
+            let redo_j = hex_decode_str(cols[3u64])?
+            if branches.get_view(bname) is .Some(bv) {
+                let b = bv.clone_branch()
+                b.undo_stack = parse_str_list_json(undo_j)
+                b.redo_stack = parse_str_list_json(redo_j)
+                let _ = branches.insert(bname, move b)
+            }
+        } else if tag == "S" && cols.len() >= 7u64 {
+            let sid = hex_decode_str(cols[1u64])?
+            let s_actor = hex_decode_str(cols[2u64])?
+            let s_branch = hex_decode_str(cols[3u64])?
+            let g_json = hex_decode_str(cols[4u64])?
+            let opened = parse_u64_or(cols[5u64], 1u64)
+            let closed_raw = cols[6u64].trim()
+            let active = closed_raw == "-1"
+            let g_names = parse_str_list_json(g_json)
+            let grants = match parse_grant_set(g_names.view_of()) {
+                .Ok(gs) => gs
+                .Err(_) => pe_plugin.GrantSet.empty().with(.Read)
+            }
+            if opened > max_clock { max_clock = opened }
+            let _ = sessions.insert(sid.clone(), Session {
+                id: sid
+                actor: s_actor
+                branch: s_branch
+                grants
+                opened
+                active
+            })
+        } else if tag == "G" && cols.len() >= 7u64 {
+            let st_id = hex_decode_str(cols[1u64])?
+            let st_sess = hex_decode_str(cols[2u64])?
+            let st_tree = hex_decode_str(cols[3u64])?
+            let st_base = hex_decode_str(cols[4u64])?
+            let st_merged = decode_opt_hex_str(cols[5u64])?
+            let st_created = parse_u64_or(cols[6u64], 1u64)
+            if st_created > max_clock { max_clock = st_created }
+            let _ = stages.insert(st_id.clone(), StageRecord {
+                id: st_id
+                session: st_sess
+                tree: st_tree
+                base: st_base
+                merged: st_merged
+                created: st_created
+            })
+        } else if tag == "P" && cols.len() >= 7u64 {
+            let r_actor = hex_decode_str(cols[1u64])?
+            let r_op = hex_decode_str(cols[2u64])?
+            let r_key = hex_decode_str(cols[3u64])?
+            let r_in = hex_decode_str(cols[4u64])?
+            let r_res = hex_decode_str(cols[5u64])?
+            let r_created = parse_u64_or(cols[6u64], 1u64)
+            let ckey = "${r_actor}\n${r_op}\n${r_key}"
+            let _ = receipts.insert(ckey, IdempotencyReceipt {
+                input_hash: r_in
+                result_json: r_res
+                created: r_created
+            })
+        } else if tag == "E" && cols.len() >= 6u64 {
+            let eseq = parse_u64_or(cols[1u64], 1u64)
+            let ekind = hex_decode_str(cols[2u64])?
+            let ewho = hex_decode_str(cols[3u64])?
+            let edata = hex_decode_str(cols[4u64])?
+            let etime = parse_u64_or(cols[5u64], 1u64)
+            if etime > max_clock { max_clock = etime }
+            events.push(StoreEvent {
+                sequence: eseq
+                kind: ekind
+                actor: ewho
+                data_json: edata
+                time: etime
+            })
+        } else if tag == "C" && cols.len() >= 3u64 {
+            checkout_revision = hex_decode_str(cols[1u64])?
+            let fjson = hex_decode_str(cols[2u64])?
+            if parse_json_obj(fjson) is .Ok(.Object { keys, values }) {
+                for j in 0u64..keys.len() {
+                    if values[j] is .Str { value } {
+                        let _ = checkout_files.insert(keys[j].clone(), value.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let next_token = revision_order.len() + sessions.len() + stages.len() + branches.len() + 1u64
+    .Ok(ProjectStore {
+        root_label: root.clone()
+        pieces: move pieces
+        revisions: move revisions
+        revision_order: move revision_order
+        branches: move branches
+        sessions: move sessions
+        stages: move stages
+        receipts: move receipts
+        events: move events
+        next_seq: max_seq + 1u64
+        next_token
+        clock_tick: max_clock + 1u64
+        checkout_revision
+        checkout_files: move checkout_files
+        saved_checkpoint: .None
+        rollback_count: 0u64
+    })
+}
+
+/// Opens or initializes `<root>/.engine/journal.sqlite` in real SQLite WAL mode (`storage.sql`).
+pub fn SqliteProjectStore.open(
+    root: str,
+    initial: Option<Project>,
+    actor: str,
+    sync_mode: SqliteSyncMode,
+) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sqlite_bin = discover_sqlite3_bin()?
+    let eng_dir = "${root}/.engine"
+    if (try std.sys.Fs.make_dir_all(eng_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to create '${eng_dir}'"))
+    }
+    let db_path = "${eng_dir}/journal.sqlite"
+
+    // Apply storage.sql DDL + WAL pragmas and inspect journal_mode / user_version / checkout presence
+    let init_sql = ".timeout 12000\n${SQLITE_STORAGE_SCHEMA_SQL}PRAGMA synchronous=${sync_mode.as_pragma()};\nSELECT 'M', lower((SELECT journal_mode FROM pragma_journal_mode));\nSELECT 'V', user_version FROM pragma_user_version;\nSELECT 'H', exists(SELECT 1 FROM checkout);\n"
+    let init_out = sqlite3_exec_script(sqlite_bin, db_path, init_sql)?
+    let lines = parse_nonempty_lines(init_out)
+
+    let jmode = "unknown"
+    let uver: u32 = 0u32
+    let has_checkout = false
+    for i in 0u64..lines.len() {
+        let cols = split_pipe_cols(lines[i])
+        if cols.len() >= 2u64 {
+            if cols[0u64] == "M" { jmode = cols[1u64].trim() }
+            else if cols[0u64] == "V" { uver = parse_u64_or(cols[1u64], 0u64).to_u32() }
+            else if cols[0u64] == "H" { has_checkout = cols[1u64].trim() == "1" }
+        }
+    }
+    if jmode != "wal" {
+        return .Err(EngineFault.new("sqlite_wal_failed", "expected SQLite WAL mode, got '${jmode}'"))
+    }
+
+    if !has_checkout {
+        let proj = match initial {
+            .Some(p) => p.clone_project()
+            .None => {
+                if (std.sys.Fs.exists("${root}/game.json") catch { std.sys.IoError { .. } => false }) {
+                    read_project_dir(root)?
+                } else {
+                    Project.blank("project", "PsychoEngine Project")
+                }
+            }
+        }
+        let mem = ProjectStore.open_in_memory(root, proj, actor)
+        let sql = std.bytes.Bytes.with_capacity(2048u64)
+        sql.push_str(sqlite_preamble(sync_mode))
+        sql.push_str("BEGIN IMMEDIATE;\n")
+        append_full_store_sync_sql(mut sql, mem)?
+        sql.push_str("COMMIT;\n")
+        let _ = sqlite3_exec_script(sqlite_bin, db_path, sql.into_str_lossy())?
+        return .Ok(SqliteProjectStore {
+            root: root.clone()
+            db_path
+            sqlite_bin
+            journal_mode: jmode
+            sync_mode
+            user_version: uver
+            store: move mem
+        })
+    }
+
+    let loaded = load_project_store_from_sqlite(sqlite_bin, db_path, root, sync_mode)?
+    .Ok(SqliteProjectStore {
+        root: root.clone()
+        db_path
+        sqlite_bin
+        journal_mode: jmode
+        sync_mode
+        user_version: uver
+        store: move loaded
+    })
+}
+
+/// Flushes current `ProjectStore` state into SQLite WAL inside a single ACID `BEGIN IMMEDIATE` transaction.
+pub fn SqliteProjectStore.sync_store(mut db: SqliteProjectStore) -> Result<(), EngineFault> needs { std.sys.Process } {
+    let sql = std.bytes.Bytes.with_capacity(2048u64)
+    sql.push_str(sqlite_preamble(db.sync_mode))
+    sql.push_str("BEGIN IMMEDIATE;\n")
+    append_full_store_sync_sql(mut sql, db.store)?
+    sql.push_str("COMMIT;\n")
+    let _ = sqlite3_exec_script(db.sqlite_bin, db.db_path, sql.into_str_lossy())?
+    .Ok(())
+}
+
+/// Syncs an external `ProjectStore` (e.g. from `EngineService`) into this SQLite WAL database atomically.
+pub fn SqliteProjectStore.sync_from_external(db: SqliteProjectStore, st: ProjectStore) -> Result<(), EngineFault> needs { std.sys.Process } {
+    let sql = std.bytes.Bytes.with_capacity(2048u64)
+    sql.push_str(sqlite_preamble(db.sync_mode))
+    sql.push_str("BEGIN IMMEDIATE;\n")
+    append_full_store_sync_sql(mut sql, st)?
+    sql.push_str("COMMIT;\n")
+    let _ = sqlite3_exec_script(db.sqlite_bin, db.db_path, sql.into_str_lossy())?
+    .Ok(())
+}
+
+/// Opens a session and persists it durably to SQLite WAL.
+pub fn SqliteProjectStore.open_session(
+    mut db: SqliteProjectStore,
+    actor: str,
+    branch_opt: Option<str>,
+    from_branch: str,
+    requested_grants: pe_plugin.GrantSet,
+    allowed_grants: pe_plugin.GrantSet,
+) -> Result<(Session, str), EngineFault> needs { std.sys.Process } {
+    let (sess, info) = db.store.open_session(actor, branch_opt, from_branch, requested_grants, allowed_grants)?
+    db.sync_store()?
+    .Ok((move sess, info))
+}
+
+/// Commits a validated project revision with compare-and-swap against SQLite WAL.
+pub fn SqliteProjectStore.commit_tree(
+    mut db: SqliteProjectStore,
+    sess: Session,
+    expected_base: str,
+    merged: Option<str>,
+    next_project: Project,
+    message: str,
+) -> Result<Revision, EngineFault> needs { std.sys.Process } {
+    // Verify live on-disk head before advancing in-memory + SQLite atomically
+    let head_q = "${sqlite_preamble(db.sync_mode)}SELECT 'H', hex(head) FROM branches WHERE name=${sql_text(sess.branch)};\n"
+    let head_out = sqlite3_exec_script(db.sqlite_bin, db.db_path, head_q)?
+    let hlines = parse_nonempty_lines(head_out)
+    let disk_head_opt: Option<str> = .None
+    for i in 0u64..hlines.len() {
+        let cols = split_pipe_cols(hlines[i])
+        if cols.len() >= 2u64 && cols[0u64] == "H" {
+            disk_head_opt = .Some(hex_decode_str(cols[1u64])?)
+            break
+        }
+    }
+    let .Some(disk_head) = disk_head_opt else {
+        return .Err(EngineFault.new("unknown_branch", "branch '${sess.branch}' not found in SQLite"))
+    }
+    if disk_head != expected_base {
+        return .Err(EngineFault.with_detail(
+            "revision_conflict",
+            "The target branch advanced on disk",
+            "{\"base\":\"${expected_base}\",\"head\":\"${disk_head}\",\"retry\":\"read_then_rebase\"}",
+        ))
+    }
+    let rev = db.store.commit_tree(sess, expected_base, merged, next_project, message)?
+    db.sync_store()?
+    .Ok(move rev)
+}
+
+/// Forks a branch and persists it atomically to SQLite WAL.
+pub fn SqliteProjectStore.fork_branch(
+    mut db: SqliteProjectStore,
+    sess: Session,
+    name: str,
+    revision_opt: Option<str>,
+    shared: bool,
+) -> Result<str, EngineFault> needs { std.sys.Process } {
+    let out = db.store.fork_branch(sess, name, revision_opt, shared)?
+    db.sync_store()?
+    .Ok(out)
+}
+
+/// Stages a validated candidate project and persists it to SQLite WAL.
+pub fn SqliteProjectStore.stage_tree(
+    mut db: SqliteProjectStore,
+    sess: Session,
+    expected_base: str,
+    next_project: Project,
+) -> Result<StageRecord, EngineFault> needs { std.sys.Process } {
+    let rec = db.store.stage_tree(sess, expected_base, next_project)?
+    db.sync_store()?
+    .Ok(move rec)
+}
+
+/// Commits a staged transaction and persists the revision + stage deletion atomically to SQLite WAL.
+pub fn SqliteProjectStore.commit_stage(
+    mut db: SqliteProjectStore,
+    sess: Session,
+    stage_id: str,
+    message: str,
+) -> Result<Revision, EngineFault> needs { std.sys.Process } {
+    let rev = db.store.commit_stage(sess, stage_id, message)?
+    db.sync_store()?
+    .Ok(move rev)
+}
+
+/// Three-way semantic branch merge persisted atomically to SQLite WAL.
+pub fn SqliteProjectStore.merge_branch(
+    mut db: SqliteProjectStore,
+    sess: Session,
+    from_branch: str,
+    message: str,
+) -> Result<(Revision, str), EngineFault> needs { std.sys.Process } {
+    let (rev, common) = db.store.merge_branch(sess, from_branch, message)?
+    db.sync_store()?
+    .Ok((move rev, common))
+}
+
+/// Branch undo persisted atomically to SQLite WAL.
+pub fn SqliteProjectStore.undo(mut db: SqliteProjectStore, sess: Session) -> Result<str, EngineFault> needs { std.sys.Process } {
+    let head = db.store.undo(sess)?
+    db.sync_store()?
+    .Ok(head)
+}
+
+/// Branch redo persisted atomically to SQLite WAL.
+pub fn SqliteProjectStore.redo(mut db: SqliteProjectStore, sess: Session) -> Result<str, EngineFault> needs { std.sys.Process } {
+    let head = db.store.redo(sess)?
+    db.sync_store()?
+    .Ok(head)
+}
+
+/// Persists an idempotency receipt into SQLite WAL.
+pub fn SqliteProjectStore.save_receipt(
+    mut db: SqliteProjectStore,
+    actor: str,
+    op: str,
+    key: str,
+    input_hash: str,
+    result_json: str,
+) -> Result<(), EngineFault> needs { std.sys.Process } {
+    db.store.save_receipt(actor, op, key, input_hash, result_json)
+    db.sync_store()
+}
+
+/// Executes an explicit `PRAGMA wal_checkpoint(TRUNCATE)` for clean shutdown or backup.
+pub fn SqliteProjectStore.wal_checkpoint(db: SqliteProjectStore) -> Result<SqliteWalCheckpoint, EngineFault> needs { std.sys.Process } {
+    let out = sqlite3_exec_script(db.sqlite_bin, db.db_path, ".timeout 12000\nPRAGMA wal_checkpoint(TRUNCATE);\n")?
+    let lines = parse_nonempty_lines(out)
+    if lines.len() == 0u64 {
+        return .Ok(SqliteWalCheckpoint { busy: 0u64, log_frames: 0u64, checkpointed_frames: 0u64 })
+    }
+    let cols = split_pipe_cols(lines[0u64])
+    let busy = if cols.len() > 0u64 { parse_u64_or(cols[0u64], 0u64) } else { 0u64 }
+    let log_f = if cols.len() > 1u64 { parse_u64_or(cols[1u64], 0u64) } else { 0u64 }
+    let chk_f = if cols.len() > 2u64 { parse_u64_or(cols[2u64], 0u64) } else { 0u64 }
+    .Ok(SqliteWalCheckpoint { busy, log_frames: log_f, checkpointed_frames: chk_f })
+}
+
+/// Verifies `PRAGMA integrity_check`, `journal_mode`, `user_version`, and row counts live on disk.
+pub fn SqliteProjectStore.status(db: SqliteProjectStore) -> Result<SqliteStatus, EngineFault> needs { std.sys.Process } {
+    let q = ".timeout 12000\nSELECT 'I', integrity_check FROM pragma_integrity_check LIMIT 1;\nSELECT 'M', lower(journal_mode) FROM pragma_journal_mode;\nSELECT 'V', user_version FROM pragma_user_version;\nSELECT 'N', (SELECT count(*) FROM trees), (SELECT count(*) FROM revisions), (SELECT count(*) FROM branches), (SELECT count(*) FROM sessions), (SELECT count(*) FROM receipts), (SELECT count(*) FROM events);\n"
+    let out = sqlite3_exec_script(db.sqlite_bin, db.db_path, q)?
+    let lines = parse_nonempty_lines(out)
+
+    let ok = false
+    let jmode = db.journal_mode.clone()
+    let uver = db.user_version
+    let trees: u64 = 0u64
+    let revs: u64 = 0u64
+    let brs: u64 = 0u64
+    let sess: u64 = 0u64
+    let recs: u64 = 0u64
+    let evs: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let cols = split_pipe_cols(lines[i])
+        if cols.len() < 2u64 { continue }
+        if cols[0u64] == "I" { ok = cols[1u64].trim() == "ok" }
+        else if cols[0u64] == "M" { jmode = cols[1u64].trim() }
+        else if cols[0u64] == "V" { uver = parse_u64_or(cols[1u64], 0u64).to_u32() }
+        else if cols[0u64] == "N" && cols.len() >= 7u64 {
+            trees = parse_u64_or(cols[1u64], 0u64)
+            revs = parse_u64_or(cols[2u64], 0u64)
+            brs = parse_u64_or(cols[3u64], 0u64)
+            sess = parse_u64_or(cols[4u64], 0u64)
+            recs = parse_u64_or(cols[5u64], 0u64)
+            evs = parse_u64_or(cols[6u64], 0u64)
+        }
+    }
+    .Ok(SqliteStatus {
+        db_path: db.db_path.clone()
+        journal_mode: jmode
+        sync_mode: db.sync_mode.as_pragma()
+        user_version: uver
+        integrity_ok: ok
+        trees_count: trees
+        revisions_count: revs
+        branches_count: brs
+        sessions_count: sess
+        receipts_count: recs
+        events_count: evs
+    })
+}

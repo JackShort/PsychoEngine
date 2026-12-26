@@ -1,0 +1,280 @@
+/// Desktop distribution target matrix, binary header identification (Mach-O 64 / ELF64 / PE32+),
+/// Windows reserved device sanitization, authoring-only marker audit, and desktop bundle assembly
+/// matching `crates/engine/src/desktop.rs`.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum TargetOs {
+    Macos
+    Windows
+    Linux
+}
+
+@derive(Copy, Eq, Show)
+pub struct DesktopTarget {
+    pub os: TargetOs
+    pub arm64: bool
+}
+
+pub fn DesktopTarget.host() -> DesktopTarget {
+    let os_code = std.os.target_os()
+    if os_code == 1u8 {
+        DesktopTarget { os: .Macos, arm64: true }
+    } else if os_code == 2u8 {
+        DesktopTarget { os: .Windows, arm64: false }
+    } else {
+        DesktopTarget { os: .Linux, arm64: false }
+    }
+}
+
+pub fn DesktopTarget.label(t: DesktopTarget) -> str {
+    let os_s = match t.os { .Macos => "macos", .Windows => "windows", .Linux => "linux" }
+    let arch_s = if t.arm64 { "arm64" } else { "x64" }
+    "${os_s}-${arch_s}"
+}
+
+pub fn DesktopTarget.parse(text: str) -> Result<DesktopTarget, EngineFault> {
+    if text == "native" { return .Ok(DesktopTarget.host()) }
+    let .Some((os_s, arch_s)) = split_once_byte(text, 45u8) else {
+        return .Err(EngineFault.new("invalid_target", "no desktop target '${text}'"))
+    }
+    let os = if os_s == "macos" { TargetOs.Macos }
+        else if os_s == "windows" { TargetOs.Windows }
+        else if os_s == "linux" { TargetOs.Linux }
+        else { return .Err(EngineFault.new("invalid_target", "unknown OS '${os_s}'")) }
+    let arm64 = if arch_s == "arm64" || arch_s == "aarch64" { true }
+        else if arch_s == "x64" || arch_s == "x86_64" { false }
+        else { return .Err(EngineFault.new("invalid_target", "unknown arch '${arch_s}'")) }
+    .Ok(DesktopTarget { os, arm64 })
+}
+
+/// Checks Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
+pub fn is_windows_reserved_name(name: str) -> bool {
+    let stem = match split_once_byte(name, 46u8) { .Some((s, _)) => ascii_lower(s), .None => ascii_lower(name) }
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+    let b: [u8] = stem
+    if b.len() == 4u64 {
+        let prefix = std.text.from_utf8_lossy(b[0u64..3u64])
+        let d = b[3u64]
+        if (prefix == "com" || prefix == "lpt") && d >= 49u8 && d <= 57u8 { return true }
+    }
+    false
+}
+
+/// Computes the safe executable filename for a project on target `t` (`desktop.rs::executable`).
+pub fn DesktopTarget.executable_name(t: DesktopTarget, project_id: str) -> str {
+    match t.os {
+        .Windows => {
+            if is_windows_reserved_name(project_id) {
+                "${project_id}-game.exe"
+            } else {
+                "${project_id}.exe"
+            }
+        }
+        .Macos | .Linux => project_id.clone()
+    }
+}
+
+priv fn u16_at_le(data: [u8], at: u64) -> Option<u16> {
+    if at + 2u64 > data.len() { return .None }
+    .Some(data[at].to_u16() | (data[at + 1u64].to_u16() << 8u16))
+}
+
+priv fn u32_at_le(data: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > data.len() { return .None }
+    .Some(
+        data[at].to_u32()
+            | (data[at + 1u64].to_u32() << 8u32)
+            | (data[at + 2u64].to_u32() << 16u32)
+            | (data[at + 3u64].to_u32() << 24u32),
+    )
+}
+
+/// Identifies the platform and executable/library kind strictly from the binary header
+/// (Mach-O 64-bit `0xfeedfacf`, ELF64 `\x7fELF\x02\x01`, or PE32+ `MZ` / `PE\0\0` / `0x20b`),
+/// matching `desktop.rs::identify` 1:1.
+pub fn identify_binary(data: [u8]) -> Option<(DesktopTarget, bool)> {
+    let magic32 = u32_at_le(data, 0u64)?
+    // Mach-O 64-bit (little endian)
+    if magic32 == 0xfeed_facfu32 {
+        let cpu = u32_at_le(data, 4u64)?
+        let kind = u32_at_le(data, 12u64)?
+        if kind != 2u32 && kind != 6u32 { return .None }
+        let is_lib = kind == 6u32
+        if cpu == 0x0100_000cu32 { return .Some((DesktopTarget { os: .Macos, arm64: true }, is_lib)) }
+        if cpu == 0x0100_0007u32 { return .Some((DesktopTarget { os: .Macos, arm64: false }, is_lib)) }
+        return .None
+    }
+    // ELF 64-bit little endian
+    if data.len() >= 20u64
+        && data[0u64] == 0x7fu8 && data[1u64] == 69u8 && data[2u64] == 76u8 && data[3u64] == 70u8
+        && data[4u64] == 2u8 && data[5u64] == 1u8
+    {
+        let e_type = u16_at_le(data, 16u64)?
+        let e_mach = u16_at_le(data, 18u64)?
+        if e_type == 2u16 || e_type == 3u16 {
+            if e_mach == 62u16 { return .Some((DesktopTarget { os: .Linux, arm64: false }, false)) }
+            if e_mach == 183u16 { return .Some((DesktopTarget { os: .Linux, arm64: true }, false)) }
+        }
+        return .None
+    }
+    // PE32+ (Windows x64 / arm64)
+    if data.len() >= 64u64 && data[0u64] == 77u8 && data[1u64] == 90u8 {
+        let pe_off = u32_at_le(data, 60u64)?.to_u64()
+        if pe_off + 26u64 > data.len() { return .None }
+        if data[pe_off] != 80u8 || data[pe_off + 1u64] != 69u8 || data[pe_off + 2u64] != 0u8 || data[pe_off + 3u64] != 0u8 {
+            return .None
+        }
+        let opt_magic = u16_at_le(data, pe_off + 24u64)?
+        let flags = u16_at_le(data, pe_off + 22u64)?
+        if opt_magic != 0x020bu16 || (flags & 2u16) == 0u16 { return .None }
+        let is_dll = (flags & 0x2000u16) != 0u16
+        let machine = u16_at_le(data, pe_off + 4u64)?
+        if machine == 0x8664u16 { return .Some((DesktopTarget { os: .Windows, arm64: false }, is_dll)) }
+        if machine == 0xaa64u16 { return .Some((DesktopTarget { os: .Windows, arm64: true }, is_dll)) }
+    }
+    .None
+}
+
+pub struct AuthoringMarkers {
+    pub has_path_tracer: bool
+    pub authoring_tools: Vec<str>
+}
+
+pub fn AuthoringMarkers.is_clean(m: AuthoringMarkers) -> bool {
+    !m.has_path_tracer && m.authoring_tools.is_empty()
+}
+
+/// Scans a shipping player binary for forbidden authoring-only markers (`fn path_trace(` or
+/// `pe-authoring-only: NAME`), matching `desktop.rs::Authoring::of`.
+pub fn scan_authoring_markers(program: [u8]) -> AuthoringMarkers {
+    let text = std.text.from_utf8_lossy(program)
+    let has_tracer = text.contains("fn path_trace(")
+    let tools = Vec.new<str>()
+    let mark: [u8] = "pe-authoring-only: "
+    let mlen = mark.len()
+    let n = program.len()
+    let i: u64 = 0u64
+    while i + mlen <= n {
+        if program[i] == mark[0u64] {
+            let matched = true
+            for k in 1u64..mlen {
+                if program[i + k] != mark[k] { matched = false; break }
+            }
+            if matched {
+                let start = i + mlen
+                let end = start
+                while end < n && (end - start) < 64u64 {
+                    let c = program[end]
+                    let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8
+                    if !ok { break }
+                    end += 1u64
+                }
+                if end > start {
+                    let tname = std.text.from_utf8_lossy(program[start..end])
+                    let dup = false
+                    for j in 0u64..tools.len() { if tools[j] == tname { dup = true; break } }
+                    if !dup { tools.push(tname) }
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    pe_codec.sort_strings(mut tools)
+    AuthoringMarkers { has_path_tracer: has_tracer, authoring_tools: move tools }
+}
+
+/// Checks whether a compiled player binary carries the matching script-engine mark
+/// (`origin/main` commits `d36e4a569` / `039a9500c`), distinguishing unmarked legacy players
+/// from players built against a different engine version.
+pub fn player_script_misfit(player: [u8], expected_mark: str) -> Option<str> {
+    let text = std.text.from_utf8_lossy(player)
+    if text.contains(expected_mark) {
+        return .None
+    }
+    if text.contains("pe-script-modules:") {
+        return .Some("and this engine were built from different versions, so the player can't run the scripts of a game")
+    }
+    .Some("is from before players named the scripts that they run, so nothing says whether it can run a game")
+}
+
+/// Explains script-engine version mismatch errors with actionable rebuild commands
+/// (`origin/main` `preview.rs::other_scripts`).
+pub fn explain_script_mismatch(err_text: str, is_native_backend: bool) -> Option<str> {
+    let hit = err_text.contains("Incompatible module bytes")
+        || err_text.contains("Unsupported module bytecode")
+        || err_text.contains("another version of the engine")
+    if !hit { return .None }
+    if is_native_backend {
+        return .Some("The native player and this engine were built from different versions, so the player can't run the scripts of this game. Build both from the same source. For the engine run ./scripts/build.sh. For the player run ./scripts/native.sh. Check PSYCHOENGINE_PLAYER_BIN too, if it is set")
+    }
+    .Some("The web player in target/client and this engine were built from different versions, so the player can't run the scripts of this game. Build both with ./scripts/build.sh, then make a new build with build.create")
+}
+
+pub struct DesktopPackage {
+    pub target: DesktopTarget
+    pub executable: str
+    pub build_id: str
+    pub archive_format: str
+    pub archive_bytes: Vec<u8>
+    pub archive_sha256: str
+    pub file_count: u64
+}
+
+/// Assembles a shipping desktop package (verifying target binary header + zero authoring markers,
+/// bundling world/notices/player executable into deterministic ZIP for Windows/macOS or USTAR TAR for Linux).
+pub fn assemble_desktop_bundle(
+    p: Project,
+    target: DesktopTarget,
+    player_binary: [u8],
+) -> Result<DesktopPackage, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let .Some((detected, is_lib)) = identify_binary(player_binary) else {
+        return .Err(EngineFault.new("invalid_player", "player binary header is not a valid Mach-O 64, ELF64, or PE32+ executable"))
+    }
+    if is_lib || detected != target {
+        return .Err(EngineFault.new("target_mismatch", "player binary targets ${detected.label()}, requested ${target.label()}"))
+    }
+    let markers = scan_authoring_markers(player_binary)
+    if !markers.is_clean() {
+        return .Err(EngineFault.new("authoring_leak", "refusing to ship player containing authoring-only code"))
+    }
+
+    let opts = ExportOptions {
+        compressed_only: false
+        max_file_bytes: .None
+        originals_only: true
+        enable_brotli: false
+    }
+    let bundle = pack_project_bundle(p, pe_codec.SortedMap.new<Vec<u8>>(), opts)?
+    let exe_name = target.executable_name(p.game.id)
+    let pkg_files = pe_codec.SortedMap.new<Vec<u8>>()
+
+    let bin_copy = Vec.with_capacity<u8>(player_binary.len())
+    bin_copy.push_bytes(player_binary)
+    let _ = pkg_files.insert(exe_name.clone(), move bin_copy)
+
+    for i in 0u64..bundle.files.len() {
+        if bundle.files.key_at(i) is .Some(k) && bundle.files.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let _ = pkg_files.insert("data/${k.to_owned()}", move copy)
+        }
+    }
+    let file_count = pkg_files.len()
+    let (fmt, archive_bytes) = match target.os {
+        .Linux => ("tar", write_tar_archive(pkg_files)?)
+        .Macos | .Windows => ("zip", write_zip_archive(pkg_files))
+    }
+    let sha = pe_codec.sha256(archive_bytes.view_of())
+    .Ok(DesktopPackage {
+        target
+        executable: exe_name
+        build_id: bundle.build_id
+        archive_format: fmt
+        archive_bytes: move archive_bytes
+        archive_sha256: sha
+        file_count
+    })
+}

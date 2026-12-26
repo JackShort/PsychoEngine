@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manifest-driven test tier runner for PsychoEngine."""
+"""Manifest-driven test tier runner for Pure-Venom PsychoEngine."""
 import argparse
 import fnmatch
 import json
@@ -10,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.dont_write_bytecode = True
+import release_env
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "tests" / "manifest.json"
@@ -49,12 +52,12 @@ def command_for(name, meta):
     return None
 
 
-def run(cmd, env, timeout):
+def run(cmd, env, timeout, cwd=ROOT):
     """Exit code, error output and full output of one test. One that takes too long has failed, the rest still run."""
     try:
         proc = subprocess.run(
             cmd,
-            cwd=ROOT,
+            cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -67,19 +70,41 @@ def run(cmd, env, timeout):
     return code, err or out, out + "\n" + err
 
 
+def run_venom_tier(args, base_env):
+    db_dir = Path(base_env.get("VENOM_DB") or ROOT / "target/venom-db")
+    db_dir.mkdir(parents=True, exist_ok=True)
+    targets = ["packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop"]
+    cmd = [base_env["VENOM_BIN"], "test", "--release", "--db", str(db_dir), *targets]
+    for pat in args.filter:
+        cmd.extend(["-k", pat])
+    if args.dry_run:
+        print(" ".join(cmd))
+        return True
+    t0 = time.monotonic()
+    code, out, _ = run(cmd, base_env, max(args.timeout, 600), cwd=ROOT)
+    dt = time.monotonic() - t0
+    if code == 0:
+        print(f"PASS [venom] workspace ({dt:.2f}s)")
+        return True
+    print(f"FAIL [venom] workspace (rc={code}, {dt:.2f}s)", file=sys.stderr)
+    for line in out.strip().splitlines()[-20:]:
+        print(f"  | {line}", file=sys.stderr)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--tier",
         action="append",
-        choices=["unit-node", "unit-py", "e2e", "runtime", "plugins", "helper"],
+        choices=["venom", "unit-node", "unit-py", "e2e", "runtime", "plugins", "helper"],
         help="Tier(s) to list or execute (may be repeated).",
     )
     parser.add_argument(
         "--filter",
         action="append",
         default=[],
-        help="Substring or glob filter on filename (may be repeated).",
+        help="Substring or glob filter on filename or Venom test name (may be repeated).",
     )
     parser.add_argument("--list", action="store_true", help="List matching tests and exit.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
@@ -87,15 +112,20 @@ def main():
     parser.add_argument("--timeout", type=int, default=180, help="Per-test timeout in seconds.")
     args = parser.parse_args()
 
-    manifest = load_manifest()
     tiers = args.tier or ["unit-node", "unit-py"]
-    entries = select_entries(manifest, tiers, args.filter)
+    run_venom = "venom" in tiers
+    manifest_tiers = [t for t in tiers if t != "venom"]
+
+    manifest = load_manifest()
+    entries = select_entries(manifest, manifest_tiers, args.filter) if manifest_tiers else []
 
     if args.list:
+        if run_venom:
+            print(f"{'venom':12s} {'blood/{packages,plugins,ffi,targets}':42s} requires=venom")
         for name, meta in entries:
             req = ",".join(meta["requires"]) or "-"
             print(f"{meta['tier']:12s} {name:42s} requires={req}")
-        print(f"Total: {len(entries)}")
+        print(f"Total: {len(entries) + int(run_venom)}")
         return 0
 
     skipped = [name for name, meta in entries if meta["tier"] in NOT_TESTS]
@@ -106,46 +136,59 @@ def main():
     if by_hand:
         entries = [e for e in entries if e[0] not in by_hand]
         print(f"Need arguments, not run: {', '.join(by_hand)}", file=sys.stderr)
-    if not entries:
+    if not entries and not run_venom:
         print("No tests matched selection.", file=sys.stderr)
         return 2
 
+    base_env = release_env.tool_environment(os.environ)
     passed = partly = 0
     failed = []
     start_all = time.monotonic()
 
-    with tempfile.TemporaryDirectory(dir=ROOT / "target" if (ROOT / "target").is_dir() else None, prefix="pe-run-tests-") as tmp:
-        for name, meta in entries:
-            cmd = command_for(name, meta)
-            if cmd is None:
-                continue
-            if args.dry_run:
-                print(" ".join(cmd))
-                continue
-            state_dir = Path(tmp) / (name.replace("/", "_").replace(".", "_") + "-state")
-            state_dir.mkdir(parents=True, exist_ok=True)
-            env = {
-                **os.environ,
-                "ENGINE_STATE": str(state_dir),
-                "PYTHONDONTWRITEBYTECODE": "1",
-            }
-            t0 = time.monotonic()
-            code, out, everything = run(cmd, env, args.timeout)
-            dt = time.monotonic() - t0
-            if code == 0:
-                passed += 1
-                left_out = SKIPPED.findall(everything)
-                partly += bool(left_out)
-                print(f"PASS [{meta['tier']}] tests/{name} ({dt:.2f}s)")
-                for line in left_out:
-                    print(f"  | {line}")
-            else:
-                failed.append(name)
-                print(f"FAIL [{meta['tier']}] tests/{name} (rc={code}, {dt:.2f}s)", file=sys.stderr)
-                for line in out.strip().splitlines()[-15:]:
-                    print(f"  | {line}", file=sys.stderr)
-                if args.fail_fast:
-                    break
+    if run_venom:
+        if run_venom_tier(args, base_env):
+            passed += 1
+        else:
+            failed.append("venom:blood")
+            if args.fail_fast:
+                entries = []
+
+    if entries:
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "target" if (ROOT / "target").is_dir() else None,
+            prefix="pe-run-tests-",
+        ) as tmp:
+            for name, meta in entries:
+                cmd = command_for(name, meta)
+                if cmd is None:
+                    continue
+                if args.dry_run:
+                    print(" ".join(cmd))
+                    continue
+                state_dir = Path(tmp) / (name.replace("/", "_").replace(".", "_") + "-state")
+                state_dir.mkdir(parents=True, exist_ok=True)
+                env = {
+                    **base_env,
+                    "ENGINE_STATE": str(state_dir),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                t0 = time.monotonic()
+                code, out, everything = run(cmd, env, args.timeout)
+                dt = time.monotonic() - t0
+                if code == 0:
+                    passed += 1
+                    left_out = SKIPPED.findall(everything)
+                    partly += bool(left_out)
+                    print(f"PASS [{meta['tier']}] tests/{name} ({dt:.2f}s)")
+                    for line in left_out:
+                        print(f"  | {line}")
+                else:
+                    failed.append(name)
+                    print(f"FAIL [{meta['tier']}] tests/{name} (rc={code}, {dt:.2f}s)", file=sys.stderr)
+                    for line in out.strip().splitlines()[-15:]:
+                        print(f"  | {line}", file=sys.stderr)
+                    if args.fail_fast:
+                        break
 
     if args.dry_run:
         return 0

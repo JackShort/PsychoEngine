@@ -1,0 +1,116 @@
+/// Deterministic wire encodings (`WIRE_FORMAT`), MIME table, pure-Venom RFC 1952 Gzip
+/// (`std.compress.gzip`), and isolated native Brotli compression/decompression via
+/// `pe.ffi.codecs.CodecsRaw` matching `crates/engine/src/pack_wire.rs`.
+namespace engine
+
+pub const WIRE_FORMAT: str = "static-v7-gzip-sha-br11-module-environment2"
+pub const WIRE_V6: str = "static-v6-gzip-sha-br10-independent-environment2"
+pub const WIRE_V5: str = "static-v5-gzip-sha-br10-player-geometry-ui-environment2"
+pub const WIRE_V4: str = "static-v4-gzip-sha-br8-environment2"
+pub const MAX_DIRECT_BROTLI: u64 = 512u64 * 1024u64 * 1024u64
+pub const NOTICES_FILENAME: str = "THIRD-PARTY-NOTICES.txt"
+
+pub fn needs_gzip_digest(wire_version: str) -> bool {
+    wire_version == WIRE_FORMAT || wire_version == WIRE_V6 || wire_version == WIRE_V5 || wire_version == WIRE_V4
+}
+
+pub fn mime_for_path(name: str) -> str {
+    let ext = match rsplit_once_byte(name, 46u8) {
+        .Some((_, e)) => ascii_lower(e)
+        .None => ""
+    }
+    if ext == "html" { return "text/html; charset=utf-8" }
+    if ext == "js" || ext == "mjs" { return "text/javascript; charset=utf-8" }
+    if ext == "json" { return "application/json" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "woff2" { return "font/woff2" }
+    if ext == "png" { return "image/png" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "txt" { return "text/plain; charset=utf-8" }
+    if ext == "wav" { return "audio/wav" }
+    if ext == "ogg" { return "audio/ogg" }
+    "application/octet-stream"
+}
+
+/// Whether `name` (`bytes` long) qualifies for standalone Brotli transfer (`pack_wire.rs::standalone`).
+pub fn is_standalone_brotli(name: str, bytes: u64) -> bool {
+    if bytes < 32768u64 || bytes > MAX_DIRECT_BROTLI { return false }
+    let ext = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => e, .None => "" }
+    if ext == "wasm" || ext == "act" || ext == "mesh" || ext == "pui" || ext == "sky" || ext == "mat" || ext == "venom" {
+        return true
+    }
+    let leaf = match rsplit_once_byte(name, 47u8) { .Some((_, l)) => l, .None => name.clone() }
+    leaf == "scenery.json" || leaf == "levels.json"
+}
+
+pub fn is_direct_brotli(name: str, bytes: u64, gzip_bytes: u64, br_bytes: u64) -> bool {
+    let margin: u64 = if bytes <= 2_097_152u64 && bytes >= br_bytes && (bytes - br_bytes) >= 32768u64 {
+        1024u64
+    } else {
+        8192u64
+    }
+    is_standalone_brotli(name, bytes) && gzip_bytes >= br_bytes && (gzip_bytes - br_bytes) >= margin
+}
+
+/// Pure-Venom RFC 1952 Gzip compression at level 6 (`pack.rs::gz`).
+pub fn gzip_compress_bytes(src: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress_level(src, 6u8)
+}
+
+/// Pure-Venom RFC 1952 Gzip decompression with strict 64 MiB output cap.
+pub fn gzip_decompress_bytes(src: [u8], max_out: u64) -> Result<Vec<u8>, EngineFault> {
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out })
+    let out = Vec.new<u8>()
+    let _ = dec.push_bounded(src, max_out, mut out) catch {
+        _ => return .Err(EngineFault.new("corrupt_gzip", "failed to decompress gzip stream"))
+    }
+    let _ = dec.finish_bounded(max_out, mut out) catch {
+        _ => return .Err(EngineFault.new("corrupt_gzip", "truncated gzip stream"))
+    }
+    .Ok(move out)
+}
+
+/// Compresses `src` using native Brotli via `pe.ffi.codecs.CodecsRaw` (`libbrotli` or macOS
+/// Apple `<compression.h>` `COMPRESSION_BROTLI`).
+pub fn brotli_compress_bytes(src: [u8], quality: u32) -> Result<Vec<u8>, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let cap = src.len() + (src.len() >> 2u64) + 1024u64
+    let dst = Vec.filled<u8>(cap, 0u8)
+    let res = pe.ffi.codecs.PeBrotliResult {
+        written_bytes: 0u64
+        status: -1i32
+        backend: 0u32
+        quality_used: 0u32
+        _pad: 0u32
+    }
+    pe.ffi.codecs.CodecsRaw.brotli_compress(src, mut dst.items.slice_mut(0u64, cap), quality, mut res)
+    if res.status != pe.ffi.codecs.CODEC_OK {
+        return .Err(EngineFault.new("brotli_error", "Brotli compression failed (status ${res.status})"))
+    }
+    let out = Vec.with_capacity<u8>(res.written_bytes)
+    out.push_bytes(dst.items.slice(0u64, res.written_bytes))
+    .Ok(move out)
+}
+
+/// Decompresses a Brotli stream into an exact expected byte length via `pe.ffi.codecs.CodecsRaw`.
+pub fn brotli_decompress_bytes(src: [u8], expected_len: u64) -> Result<Vec<u8>, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let cap = if expected_len == 0u64 { 64u64 } else { expected_len + 64u64 }
+    let dst = Vec.filled<u8>(cap, 0u8)
+    let res = pe.ffi.codecs.PeBrotliResult {
+        written_bytes: 0u64
+        status: -1i32
+        backend: 0u32
+        quality_used: 0u32
+        _pad: 0u32
+    }
+    pe.ffi.codecs.CodecsRaw.brotli_decompress(src, mut dst.items.slice_mut(0u64, cap), mut res)
+    if res.status != pe.ffi.codecs.CODEC_OK || res.written_bytes != expected_len {
+        return .Err(EngineFault.new(
+            "brotli_error",
+            "Brotli decompression mismatch (status ${res.status}, got ${res.written_bytes}, expected ${expected_len})",
+        ))
+    }
+    let out = Vec.with_capacity<u8>(res.written_bytes)
+    out.push_bytes(dst.items.slice(0u64, res.written_bytes))
+    .Ok(move out)
+}

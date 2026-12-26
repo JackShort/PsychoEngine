@@ -161,11 +161,17 @@ def check(engine, offices, entities):
     with workplace(None, "large-scene-") as out:
         state = make(engine, out, offices, entities)
         pages = lambda files: {(name.split("/")[-1], digest) for name, digest in files.items() if "/scenery/" in name and not name.endswith("/foundation.mesh")}
-        before = pages(build(engine, out, state, "first")[1])
+        # What stays loaded of each office is a file of its own.
+        resident = lambda files: {name.split("/")[-1]: digest for name, digest in files.items() if "/scenery/foundation" in name and name.endswith(".mesh")}
+        first = build(engine, out, state, "first")[1]
+        before, stays = pages(first), resident(first)
+        assert len(stays) == offices+1, stays
         # The first model needs more pages than before, and those after it keep theirs.
         change(engine, out, state, 0, triangles=300_000)
         result, files = build(engine, out, state, "after-change")
         taken = result["reuse"]["linkedFiles"]
+        now = resident(files)
+        assert len(now) == offices+1 and len(now.items() & stays.items()) == offices, (stays, now)
         assert 0 < taken < result["files"], result["reuse"]
         kept = len(before & pages(files))
         assert taken >= kept > (offices-1)/offices*.9*len(before), (kept, len(before), result["reuse"])

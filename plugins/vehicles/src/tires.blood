@@ -1,0 +1,274 @@
+/// Drivetrain distribution, selective ABS/TC/ESC braking, arcade handling aids,
+/// and the 5-pass damped implicit combined-slip tire impulse solver.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/tires.rs` (`f51dca77f`).
+namespace pe_vehicles
+
+@deterministic
+@inline
+priv fn tire_relative(car: Motion, road: Motion, w: Wheel) -> (f32, f32) {
+    let v = car.at(w.point).sub(road.at(w.point))
+    (v.dot(w.fwd), v.dot(w.right))
+}
+
+/// Optional arcade lateral-damping force and yaw-tracking torque to apply to the chassis.
+@derive(Copy, Eq, Show)
+pub struct ArcadeWrench {
+    pub has_force: bool
+    pub force: pe_math.Vec3
+    pub has_torque: bool
+    pub torque: pe_math.Vec3
+}
+
+pub fn ArcadeWrench.none() -> ArcadeWrench {
+    ArcadeWrench {
+        has_force: false, force: pe_math.Vec3.zero(),
+        has_torque: false, torque: pe_math.Vec3.zero(),
+    }
+}
+
+@deterministic
+priv fn tires_drive(
+    car: Motion,
+    mut ws: [Wheel],
+    roads: [Road],
+    mut entry: VehicleEntry,
+    ground: GroundView,
+    roles: [[f32; 4]],
+    frame: StepFrame,
+    mut out: StepReport,
+) -> ArcadeWrench {
+    let vc = entry.vehicle.count.to_u64()
+    let count = if vc < ws.len() { vc } else { ws.len() }
+    if count == 0u64 { return ArcadeWrench.none() }
+    let dt = frame.dt
+    let brake = entry.vehicle.controls[2u64]
+    let park = entry.vehicle.controls[3u64]
+    let shaft = 0.0f32
+    let rotor = 0.0f32
+    let weights: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let coupling = entry.vehicle.coupling
+    for i in 0u64..count {
+        let w = ws[i]
+        for j in 0u64..3u64 {
+            weights[j] = weights[j] + f32_max(roles[i][j + 1u64], 0.0f32)
+        }
+        let driven = f32_max(roles[i][1u64], 0.0f32)
+        shaft = shaft + w.omega * driven
+        if driven > 0.0f32 {
+            rotor = rotor + w.inertia
+            coupling = f32_min(coupling, 0.72f32 * w.inertia / dt)
+        }
+    }
+    shaft = shaft / f32_max(weights[0u64], 1.0e-6f32)
+
+    let axle = power_run(mut entry, frame.tick, shaft, rotor, dt, mut out)
+    let torques = power_transfer(entry, ground, roles, axle, ws, weights[0u64], dt)
+
+    let lo = entry.vehicle.mounts[0u64][2u64]
+    let hi = entry.vehicle.mounts[0u64][2u64]
+    for i in 0u64..count {
+        let mz = entry.vehicle.mounts[i][2u64]
+        lo = f32_min(lo, mz)
+        hi = f32_max(hi, mz)
+    }
+    let (s, cos) = sin_cos_f32(out.rack)
+    let max_yaw = 9.81f32 / f32_max(std.f32.abs(out.speed), 1.0f32)
+    let aim = f32_clamp(-s * out.speed / (cos * f32_max(hi - lo, 0.3f32)), -max_yaw, max_yaw)
+    let error = aim - out.yaw
+    let intervention = f32_clamp(std.f32.abs(error) - 0.09f32, 0.0f32, 1.0f32)
+        * entry.vehicle.stability
+        * f32_clamp(std.f32.abs(out.speed) - 1.0f32, 0.0f32, 1.0f32)
+    out.assisted[2u64] = intervention
+
+    let arcade_wrench = ArcadeWrench.none()
+    if axle.model == 3u32 && out.contacts > 0u32 {
+        let (lateral, yaw) = match entry.drive {
+            .Some(d) => (d.config.lateral_aid, d.config.yaw_aid)
+            .None => (0.0f32, 0.0f32)
+        }
+        let force_mag = f32_clamp(-3.0f32 * out.lateral, -8.0f32, 8.0f32) * lateral / car.inv_mass
+        arcade_wrench.has_force = true
+        arcade_wrench.force = car.axes.x_axis().scale(force_mag)
+        arcade_wrench.has_torque = true
+        arcade_wrench.torque = car.axes.y_axis().scale(f32_clamp(3.0f32 * error, -4.0f32, 4.0f32) * yaw / car.inv_mass)
+        out.assisted[3u64] = f32_max(lateral, yaw)
+    }
+
+    let brake_torque = entry.vehicle.brake_torque
+    let park_torque = entry.vehicle.park_torque
+    let traction_cfg = entry.vehicle.traction
+    let abs_cfg = entry.vehicle.abs
+    let w0_den = f32_max(weights[0u64], 1.0e-6f32)
+    let w1_den = f32_max(weights[1u64], 1.0e-6f32)
+    let w2_den = f32_max(weights[2u64], 1.0e-6f32)
+
+    for i in 0u64..count {
+        let w = ws[i]
+        let role = roles[i]
+        let driven = f32_max(role[1u64], 0.0f32)
+        let applied = torques[i]
+        let service = brake_torque * f32_max(brake, 0.0f32) * f32_max(role[2u64], 0.0f32) / w1_den
+        let parking = park_torque * f32_max(park, 0.0f32) * f32_max(role[3u64], 0.0f32) / w2_den
+        if w.load > 0.0f32 {
+            let (u, _v) = tire_relative(car, roads[w.road].motion, w)
+            if entry.vehicle.mounts[i][0u64] * error * out.speed < 0.0f32 {
+                service = service + brake_torque * intervention * f32_max(role[2u64], 0.0f32) / w1_den
+            }
+            let requested = applied
+            let braking = service
+            let free_speed = f32_max(std.f32.abs(u), 0.75f32) / w.radius
+            let available = w.limit * w.radius
+            let headroom = (1.12f32 * free_speed - w.omega * signum_f32(applied)) * w.inertia / dt
+            let controlled = f32_min(std.f32.abs(applied), f32_max(0.97f32 * available + headroom, 0.0f32))
+            applied = applied + traction_cfg * (controlled * signum_f32(applied) - applied)
+            let abs_blend = abs_cfg * f32_clamp(std.f32.abs(u) - 1.0f32, 0.0f32, 1.0f32)
+            let unlocked = (w.omega * signum_f32(u) - 0.88f32 * free_speed) * w.inertia / dt
+            service = service + abs_blend * (f32_min(service, f32_max(0.93f32 * available + unlocked, 0.0f32)) - service)
+            let abs_ratio = 1.0f32 - service / f32_max(braking, 1.0e-6f32)
+            let tc_ratio = 1.0f32 - std.f32.abs(applied) / f32_max(std.f32.abs(requested), 1.0e-6f32)
+            out.aids[i] = [
+                if braking > 1.0e-6f32 { f32_max(abs_ratio, 0.0f32) } else { 0.0f32 },
+                if std.f32.abs(requested) > 1.0e-6f32 { f32_max(tc_ratio, 0.0f32) } else { 0.0f32 },
+            ]
+            out.assisted[0u64] = f32_max(out.assisted[0u64], out.aids[i][0u64])
+            out.assisted[1u64] = f32_max(out.assisted[1u64], out.aids[i][1u64])
+        }
+        w.drive = applied + (if axle.model == 0u32 { coupling * driven / w0_den * (shaft - w.omega) } else { 0.0f32 })
+        w.brake = service + parking + w.resistance
+        out.kw = out.kw + w.omega * applied * 0.001f32
+        w.omega = w.omega + w.drive * dt / w.inertia
+        ws[i] = w
+    }
+
+    if axle.model != 0u32 {
+        power_record(mut entry, ground, ws)
+    }
+    arcade_wrench
+}
+
+@deterministic
+priv fn tires_prepare(car: Motion, road: Motion, mut w: Wheel, rubber: [f32; 4], dt: f32) {
+    let (u, v) = tire_relative(car, road, w)
+    let speed = f32_max(sqrt_f32(u * u + v * v), 0.02f32)
+    let flex = speed / f32_max(w.load * dt, 1.0e-5f32)
+    w.cx = flex / f32_max(rubber[2u64], 0.01f32)
+    w.cy = flex / f32_max(rubber[3u64], 0.01f32)
+    w.xx = car.inverse(w.point, w.fwd, w.fwd) + road.inverse(w.point, w.fwd, w.fwd)
+    w.yy = car.inverse(w.point, w.right, w.right) + road.inverse(w.point, w.right, w.right)
+}
+
+@deterministic
+priv fn tires_patch(car: Motion, road: Motion, mut w: Wheel, dt: f32) -> pe_math.Vec3 {
+    let (u, v) = tire_relative(car, road, w)
+    let u0 = u - w.xx * w.jx
+    let v0 = v - w.yy * w.jy
+    let ky = w.yy + w.cy
+    let kx = f32_max(w.xx + w.cx, 1.0e-9f32)
+    let locked = -u0 / kx
+    let residual = approach(
+        w.omega - locked * w.radius / w.inertia,
+        0.0f32,
+        dt * w.brake / w.inertia,
+    )
+    let jx = locked + residual * w.radius / (kx + w.radius * w.radius / w.inertia)
+    let jy = -v0 / ky
+    let magnitude = sqrt_f32(jx * jx + jy * jy)
+    if magnitude > w.limit * dt {
+        let scale = w.limit * dt / magnitude
+        jx = jx * scale
+        jy = jy * scale
+    }
+    let dx = (jx - w.jx) * 0.8f32
+    let dy = (jy - w.jy) * 0.8f32
+    w.jx = w.jx + dx
+    w.jy = w.jy + dy
+    w.fwd.scale(dx).add(w.right.scale(dy))
+}
+
+@deterministic
+pub fn tires_solve(
+    mut car: Motion,
+    mut ws: [Wheel],
+    mut roads: [Road],
+    mut entry: VehicleEntry,
+    ground: GroundView,
+    roles: [[f32; 4]],
+    frame: StepFrame,
+    mut out: StepReport,
+) -> ArcadeWrench {
+    let vc = entry.vehicle.count.to_u64()
+    let count = if vc < ws.len() { vc } else { ws.len() }
+    if count == 0u64 { return ArcadeWrench.none() }
+    let dt = frame.dt
+    let arcade = tires_drive(car, mut ws, roads, mut entry, ground, roles, frame, mut out)
+
+    for i in 0u64..count {
+        let w = ws[i]
+        if w.load > 0.0f32 {
+            let j = w.normal.scale(w.load * dt)
+            car.impulse(j, w.point)
+            if roads[w.road].motion.inv_mass > 0.0f32 {
+                let rm = roads[w.road].motion
+                rm.impulse(j.neg(), w.point)
+                roads[w.road].motion = rm
+            }
+        }
+    }
+    for i in 0u64..count {
+        let w = ws[i]
+        if w.limit > 0.0f32 {
+            tires_prepare(car, roads[w.road].motion, mut w, entry.vehicle.rubber[i], dt)
+            ws[i] = w
+        }
+    }
+
+    // Damped symmetric axle-pair passes prevent traversal order from steering the chassis.
+    let axles = (count + 1u64) / 2u64
+    for pass in 0u64..5u64 {
+        for pair in 0u64..axles {
+            let start = 2u64 * (if (pass & 1u64) == 0u64 { pair } else { axles - 1u64 - pair })
+            let end = if start + 2u64 < count { start + 2u64 } else { count }
+            let delta: [pe_math.Vec3; 2] = [pe_math.Vec3.zero(), pe_math.Vec3.zero()]
+            for k in start..end {
+                let w = ws[k]
+                if w.limit > 0.0f32 {
+                    delta[k - start] = tires_patch(car, roads[w.road].motion, mut w, dt)
+                    ws[k] = w
+                }
+            }
+            for k in start..end {
+                let w = ws[k]
+                if w.limit <= 0.0f32 { continue }
+                let d_vec = delta[k - start]
+                car.impulse(d_vec, w.point)
+                if roads[w.road].motion.inv_mass > 0.0f32 {
+                    let rm = roads[w.road].motion
+                    rm.impulse(d_vec.neg(), w.point)
+                    roads[w.road].motion = rm
+                }
+            }
+        }
+    }
+
+    for i in 0u64..count {
+        let w = ws[i]
+        let before = w.omega - w.jx * w.radius / w.inertia
+        let spin = approach(before, 0.0f32, dt * w.brake / w.inertia)
+        out.wheels[i][2u64] = spin
+        out.wheels[i][3u64] = rem_tau_f32(w.phase + spin * dt)
+        let fx = w.jx / dt
+        let fy = w.jy / dt
+        let utilization = if w.limit > 0.0f32 { sqrt_f32(fx * fx + fy * fy) / w.limit } else { 0.0f32 }
+        out.forces[i] = [fx, fy, w.load, w.limit]
+        out.torques[i] = [w.drive, (before - spin) * w.inertia / dt, w.resistance, utilization]
+        if w.load > 0.0f32 {
+            let (u, v) = tire_relative(car, roads[w.road].motion, w)
+            let rim = spin * w.radius
+            let ratio = (rim - u) / f32_max(f32_max(std.f32.abs(u), std.f32.abs(rim)), 0.5f32)
+            out.slip[i] = [ratio, angle_f32(v, f32_max(std.f32.abs(u), 0.3f32)), u, v]
+        }
+    }
+
+    arcade
+}

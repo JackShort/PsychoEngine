@@ -1,0 +1,588 @@
+/// Opt-in description of the detailed, presentation-only 3D GPU fluid simulation
+/// (fire, smoke, water, mud). 1:1 port of `plugins/fluids/src/detail.rs` (`f51dca77f`).
+/// The committed coarse solver stays the sole gameplay authority; this module fits brick
+/// dimensions, manages emitter nozzles, packs the compact 80-row per-region GPU specification
+/// and 32x32 terrain ground heights (via deterministic `std.sync.SimPool.par_chunks_mut`).
+namespace pe_fluids
+
+pub const DETAIL_ROWS: u64 = 80u64
+pub const DETAIL_GRID: u64 = 32u64
+pub const DETAIL_BYTES: u32 = GPU_DETAIL_CHANNEL_BYTES
+pub const DETAIL_ATLAS_W: u32 = 512u32
+pub const DETAIL_ATLAS_H: u32 = 640u32
+/// Cumulative particle counters wrap here. f32 stays exact below 2^24.
+priv const DETAIL_WRAP: f64 = 1_048_576.0
+
+/// Normalize a requested detailed brick pool size to a multiple of 64 within `[MIN, MAX]`.
+@deterministic
+pub fn normalize_bricks(raw: u32) -> u32 {
+    let clamped = clamp_u32(raw, MIN_DETAIL_BRICKS, MAX_DETAIL_BRICKS)
+    min_u32(sat_mul_u32(div_ceil_u32(clamped, 64u32), 64u32), MAX_DETAIL_BRICKS)
+}
+
+/// Normalize a requested detailed particle pool size to a multiple of 2048 within `[MIN, MAX]`.
+@deterministic
+pub fn normalize_particles(raw: u32) -> u32 {
+    let clamped = clamp_u32(raw, MIN_DETAIL_PARTICLES, MAX_DETAIL_PARTICLES)
+    min_u32(sat_mul_u32(div_ceil_u32(clamped, 2_048u32), 2_048u32), MAX_DETAIL_PARTICLES)
+}
+
+/// Compute the detailed 2D texture atlas height for a given brick pool capacity.
+@deterministic
+pub fn atlas_height_for_bricks(bricks: u32) -> u32 {
+    if bricks <= DEFAULT_DETAIL_BRICKS {
+        DETAIL_ATLAS_H
+    } else if bricks <= 2_048u32 {
+        let scaled = div_ceil_u32(sat_mul_u32(bricks, DETAIL_ATLAS_H), DEFAULT_DETAIL_BRICKS)
+        sat_mul_u32(div_ceil_u32(scaled, 64u32), 64u32)
+    } else {
+        min_u32(sat_mul_u32(div_ceil_u32(bricks, 64u32), 64u32), 16_384u32)
+    }
+}
+
+/// Compute the detailed 2D texture atlas height for a given brick pool capacity and active slot count.
+@deterministic
+pub fn atlas_height_for_bricks_and_slots(bricks: u32, slots: u32) -> u32 {
+    let base = atlas_height_for_bricks(bricks)
+    let min_for_slots = sat_mul_u32(div_ceil_u32(sat_mul_u32(max_u32(slots, 2u32), 16u32), 64u32), 64u32)
+    min_u32(max_u32(base, min_for_slots), 16_384u32)
+}
+
+/// Compute the brick-glow texture height (`2 * half`) for a given brick pool capacity.
+@deterministic
+pub fn glow_height_for_bricks(bricks: u32) -> u32 {
+    let half = max_u32(div_ceil_u32(bricks, 32u32), 16u32)
+    sat_mul_u32(div_ceil_u32(sat_mul_u32(half, 2u32), 32u32), 32u32)
+}
+
+/// Compute the brick-glow texture height for a given brick pool capacity and active slot count.
+@deterministic
+pub fn glow_height_for_bricks_and_slots(bricks: u32, slots: u32) -> u32 {
+    let s = max_u32(slots, 2u32)
+    if s <= 2u32 {
+        return glow_height_for_bricks(bricks)
+    }
+    let per_slot = max_u32(div_ceil_u32(div_ceil_u32(bricks, s), 32u32), 16u32)
+    sat_mul_u32(div_ceil_u32(sat_mul_u32(s, per_slot), 32u32), 32u32)
+}
+
+@derive(Eq, Show)
+pub struct Nozzle {
+    pub id: u32
+    pub geo: Geom
+}
+
+pub fn Nozzle.clone_val(n: Nozzle) -> Nozzle {
+    Nozzle { id: n.id, geo: n.geo.clone_val() }
+}
+
+@derive(Eq, Show)
+pub struct Detail {
+    pub enabled: bool
+    pub share: u32
+    pub generation: u32
+    /// 0 = none, 1 = dirty (needs ground upload), 2 = clean.
+    pub ground: u32
+    pub follow: f32
+    pub shadow: f32
+    pub turbulence: f32
+    pub fuel: f32
+    pub ignition: f32
+    pub burn: f32
+    pub chill: f32
+    pub lift: f32
+    pub release: f32
+    pub expansion: f32
+    pub soot: f32
+    pub kelvin: f32
+    pub cohesion: f32
+    pub yields: f32
+    pub splash: f32
+    pub foam: f32
+    pub capacity: f32
+    pub bricks: u32
+    pub particles: u32
+    pub atlas_height: u32
+    pub glow_height: u32
+    pub dims: [[u32; 3]; 2]
+    pub nozzles: Vec<Nozzle>
+}
+
+pub fn Detail.default() -> Detail {
+    Detail {
+        enabled: false
+        share: 0u32
+        generation: 0u32
+        ground: 0u32
+        follow: 0.0f32
+        shadow: 0.0f32
+        turbulence: 0.0f32
+        fuel: 0.0f32
+        ignition: 0.0f32
+        burn: 0.0f32
+        chill: 0.0f32
+        lift: 0.0f32
+        release: 0.0f32
+        expansion: 0.0f32
+        soot: 0.0f32
+        kelvin: 0.0f32
+        cohesion: 0.0f32
+        yields: 0.0f32
+        splash: 0.0f32
+        foam: 0.0f32
+        capacity: 0.0f32
+        bricks: DEFAULT_DETAIL_BRICKS
+        particles: DEFAULT_DETAIL_PARTICLES
+        atlas_height: DETAIL_ATLAS_H
+        glow_height: 32u32
+        dims: [[0u32, 0u32, 0u32], [0u32, 0u32, 0u32]]
+        nozzles: Vec.new<Nozzle>()
+    }
+}
+
+pub fn Detail.clone_val(d: Detail) -> Detail {
+    let nz = Vec.with_capacity<Nozzle>(d.nozzles.len())
+    for i in 0u64..d.nozzles.len() { nz.push(d.nozzles[i].clone_val()) }
+    Detail {
+        enabled: d.enabled
+        share: d.share
+        generation: d.generation
+        ground: d.ground
+        follow: d.follow
+        shadow: d.shadow
+        turbulence: d.turbulence
+        fuel: d.fuel
+        ignition: d.ignition
+        burn: d.burn
+        chill: d.chill
+        lift: d.lift
+        release: d.release
+        expansion: d.expansion
+        soot: d.soot
+        kelvin: d.kelvin
+        cohesion: d.cohesion
+        yields: d.yields
+        splash: d.splash
+        foam: d.foam
+        capacity: d.capacity
+        bricks: d.bricks
+        particles: d.particles
+        atlas_height: d.atlas_height
+        glow_height: d.glow_height
+        dims: d.dims
+        nozzles: move nz
+    }
+}
+
+@inline pub fn Detail.on(d: Detail) -> bool { d.enabled }
+
+@deterministic
+pub fn Detail.bricks_for(d: Detail, q: u64) -> u32 {
+    let full = if d.bricks == 0u32 { DEFAULT_DETAIL_BRICKS } else { d.bricks }
+    if q == 0u64 { full } else { max_u32(full / 4u32, 32u32) }
+}
+
+@deterministic
+pub fn Detail.particles_for(d: Detail, q: u64) -> u32 {
+    let full = if d.particles == 0u32 { DEFAULT_DETAIL_PARTICLES } else { d.particles }
+    if q == 0u64 { full } else { max_u32(full / 4u32, 256u32) }
+}
+
+/// Choose brick counts for nearly cubic cells. A liquid also needs cells
+/// large enough for the particle pool to hold its volume at eight a cell.
+@deterministic
+pub fn detail_fit(size: [f32; 3], bricks: u32, particles: u32, volume: f32, rows: u32) -> [u32; 3] {
+    let whole = size[0u64] * size[1u64] * size[2u64]
+    let h = max_f32(
+        cbrt_f32(whole / (512.0f32 * bricks.to_f32())),
+        cbrt_f32(8.0f32 * volume / particles.to_f32()),
+    )
+    let n: [u32; 3] = [1u32, 1u32, 1u32]
+    for _iter in 0u32..96u32 {
+        for k in 0u64..3u64 {
+            let v = size[k] / (8.0f32 * h) + 0.5f32
+            let u: u32 = if v <= 0.0f32 { 0u32 } else if v >= 4_294_967_295.0f32 { 16u32 } else { v.to_u32() }
+            n[k] = clamp_u32(u, 1u32, 16u32)
+        }
+        let columns = DETAIL_ATLAS_W / (8u32 * n[0u64])
+        let gas = div_ceil_u32(8u32 * n[2u64], columns) * 8u32 * n[1u64]
+        let fine = div_ceil_u32(4u32 * n[2u64], columns) * 16u32 * n[1u64]
+        let cell = whole / (512u32 * n[0u64] * n[1u64] * n[2u64]).to_f32()
+        let is_min = n[0u64] == 1u32 && n[1u64] == 1u32 && n[2u64] == 1u32
+        let full = cell * particles.to_f32() >= 7.999f32 * volume || is_min
+        if n[0u64] * n[1u64] * n[2u64] <= bricks && gas <= rows && fine <= rows && full {
+            break
+        }
+        h = h * 1.03f32
+    }
+    n
+}
+
+@deterministic
+pub fn Detail.from_config(
+    cfg: DetailConfig,
+    domain: Domain,
+    contained: f64,
+    prev: Option<Detail>,
+    pool_bricks: u32,
+    pool_particles: u32,
+) -> Detail {
+    let old_gen: u32 = match prev { .Some(o) => o.generation, .None => 0u32 }
+    let old_nozzles = match prev {
+        .Some(o) => {
+            let nz = Vec.with_capacity<Nozzle>(o.nozzles.len())
+            for i in 0u64..o.nozzles.len() { nz.push(o.nozzles[i].clone_val()) }
+            move nz
+        }
+        .None => Vec.new<Nozzle>()
+    }
+    let req_b = match cfg.bricks { .Some(b) => max_u32(b, pool_bricks), .None => pool_bricks }
+    let req_p = match cfg.particles { .Some(p) => max_u32(p, pool_particles), .None => pool_particles }
+    let bricks = normalize_bricks(req_b)
+    let particles = normalize_particles(req_p)
+    let atlas_height = atlas_height_for_bricks(bricks)
+    let glow_height = glow_height_for_bricks(bricks)
+    if !cfg.enabled {
+        let out = Detail.default()
+        out.generation = old_gen
+        out.bricks = bricks
+        out.particles = particles
+        out.atlas_height = atlas_height
+        out.glow_height = glow_height
+        return out
+    }
+    let volume = if domain.solver >= SOLVER_SHALLOW {
+        max_f32(cfg.capacity, 1.15f32 * contained.to_f32())
+    } else {
+        0.0f32
+    }
+    let bricks_pair: [u32; 2] = [bricks, max_u32(bricks / 4u32, 32u32)]
+    let particles_pair: [u32; 2] = [particles, max_u32(particles / 4u32, 256u32)]
+    let share = max_u32(cfg.share, 1u32)
+    let dims: [[u32; 3]; 2] = [[0u32, 0u32, 0u32], [0u32, 0u32, 0u32]]
+    for q in 0u64..2u64 {
+        dims[q] = detail_fit(
+            domain.size,
+            max_u32(bricks_pair[q] / share, 1u32),
+            max_u32(particles_pair[q] / share, 64u32),
+            volume,
+            max_u32(atlas_height / share, 16u32),
+        )
+    }
+    let same = match prev {
+        .Some(o) => {
+            o.enabled
+                && o.share == cfg.share
+                && o.dims == dims
+                && o.bricks == bricks
+                && o.particles == particles
+        }
+        .None => false
+    }
+    Detail {
+        enabled: true
+        share: cfg.share
+        generation: if same { old_gen } else { (old_gen % 65_536u32) + 1u32 }
+        ground: if domain.solver == SOLVER_SHALLOW { 1u32 } else { 0u32 }
+        follow: cfg.follow
+        shadow: cfg.shadow
+        turbulence: cfg.turbulence
+        fuel: cfg.fuel_ratio
+        ignition: cfg.ignition
+        burn: cfg.burn_rate
+        chill: cfg.cooling_gain
+        lift: cfg.buoyancy_gain
+        release: cfg.heat_release
+        expansion: cfg.expansion
+        soot: cfg.soot
+        kelvin: cfg.flame_k
+        cohesion: cfg.cohesion
+        yields: cfg.yield_stress
+        splash: cfg.splash
+        foam: cfg.foam
+        capacity: volume
+        bricks
+        particles
+        atlas_height
+        glow_height
+        dims
+        nozzles: move old_nozzles
+    }
+}
+
+@deterministic
+priv fn local_q(a: Domain, q: [f32; 4]) -> [f32; 4] {
+    let iq = inv_quat(a.q)
+    let x = iq[0u64]; let y = iq[1u64]; let z = iq[2u64]; let w = iq[3u64]
+    let i = q[0u64]; let j = q[1u64]; let k = q[2u64]; let s = q[3u64]
+    [
+        w * i + x * s + y * k - z * j,
+        w * j - x * k + y * s + z * i,
+        w * k + x * j - y * i + z * s,
+        w * s - x * i - y * j - z * k,
+    ]
+}
+
+/// Pack one detailed region into its 80-row GPU `spec` packet.
+@deterministic
+pub fn describe_region(
+    mut r: [[f32; 4]; 80],
+    reg: FluidRegion,
+    slot: u64,
+    active_detail_count: u64,
+    pool_bricks: u32,
+    pool_particles: u32,
+    atlas_height: u32,
+    glow_height: u32,
+    t: u32,
+    world: Option<WorldAccess>,
+) {
+    let a = reg.domain
+    let m = reg.mat
+    let d = reg.detail
+    let liquid = a.solver >= SOLVER_SHALLOW
+    let inv_aq = inv_quat(a.q)
+    let eff_share: u32 = if active_detail_count <= 1u64 {
+        max_u32(d.share, 1u32)
+    } else {
+        active_detail_count.to_u32()
+    }
+    let bricks_pair: [u32; 2] = [
+        pool_bricks,
+        min_u32(max_u32(max_u32(pool_bricks / 4u32, 32u32), eff_share), pool_bricks),
+    ]
+    let particles_pair: [u32; 2] = [pool_particles, max_u32(pool_particles / 4u32, 256u32)]
+    let atlas_h = max_u32(atlas_height, DETAIL_ATLAS_H)
+    let glow_h = max_u32(glow_height, 32u32)
+
+    for row_i in 0u64..80u64 {
+        r[row_i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    r[0u64] = [
+        a.id.to_f32(),
+        1.0f32 + (if liquid { 1.0f32 } else { 0.0f32 }),
+        d.generation.to_f32(),
+        t.to_f32(),
+    ]
+    r[1u64] = pack(a.center, eff_share.to_f32())
+    r[2u64] = a.q
+    r[3u64] = pack(a.size, a.solver.to_f32())
+
+    let unit_vol: [f64; 2] = [0.0, 0.0]
+    let size_prod = a.size[0u64].to_f64() * a.size[1u64].to_f64() * a.size[2u64].to_f64()
+    for q in 0u64..2u64 {
+        let bricks_slot = max_u32(bricks_pair[q] / eff_share, 1u32)
+        let particles_slot = max_u32(particles_pair[q] / eff_share, 64u32)
+        let n = if eff_share == d.share
+            && pool_bricks == d.bricks
+            && pool_particles == d.particles
+            && atlas_h == d.atlas_height
+        {
+            d.dims[q]
+        } else {
+            detail_fit(
+                a.size,
+                bricks_slot,
+                particles_slot,
+                d.capacity,
+                max_u32(atlas_h / eff_share, 16u32),
+            )
+        }
+        let base = sat_mul_u32(slot.to_u32(), bricks_slot)
+        r[4u64 + q] = [
+            8.0f32 * n[0u64].to_f32(),
+            8.0f32 * n[1u64].to_f32(),
+            8.0f32 * n[2u64].to_f32(),
+            base.to_f32(),
+        ]
+        let denom_u32 = max_u32(4096u32 * n[0u64] * n[1u64] * n[2u64], 1u32)
+        unit_vol[q] = size_prod / denom_u32.to_f64()
+    }
+    let wind = reg.boundary.provider != 0u32 && reg.boundary.provider < 3u32
+    r[6u64] = pack(a.gravity, d.follow)
+    r[7u64] = pack(rot(inv_aq, reg.boundary.wind), if wind { 1.0f32 } else { 0.0f32 })
+    r[8u64] = [m.buoyancy * d.lift, m.vorticity, m.dissipation, m.cooling * d.chill]
+    r[9u64] = [d.burn, d.release, d.expansion, d.soot]
+    r[10u64] = [d.ignition, d.turbulence, d.kelvin, d.shadow]
+    r[11u64] = [m.viscosity, d.yields / max_f32(m.density, 1.0e-6f32), d.cohesion, d.splash]
+    r[12u64] = [
+        unit_vol[0u64].to_f32(),
+        unit_vol[1u64].to_f32(),
+        d.foam,
+        if liquid { reg.ledger.contained.to_f32() } else { 0.0f32 },
+    ]
+    r[13u64] = pack(m.tint, m.extinction)
+    r[14u64] = pack(m.absorption, m.emission)
+    let drag = if a.solver == SOLVER_SHALLOW { 0.0f32 } else { m.drag }
+    r[15u64] = [m.ior, m.roughness, m.scattering, drag]
+    r[16u64] = [a.open.to_f32(), d.fuel, d.ground.to_f32(), a.limit]
+
+    // Pack up to 4 sources (sorted by stable ID).
+    let n_src = min_u64(reg.sources.len(), 4u64)
+    for i in 0u64..n_src {
+        let s = reg.sources[i]
+        let base_row = 17u64 + 5u64 * i
+        let g = s.geo
+        for ni in 0u64..d.nozzles.len() {
+            if d.nozzles[ni].id == s.id {
+                g = d.nozzles[ni].geo
+                break
+            }
+        }
+        let ramp = if s.ramp == 0u32 {
+            1.0f32
+        } else {
+            sat((sat_sub_u32(t, s.start) + 1u32).to_f32() / s.ramp.to_f32())
+        }
+        let on = s.active && !g.missing
+        let total = if s.drain { s.removed } else { s.admitted }
+        let shape = if s.drain { -1.0f32 } else { g.shape.to_f32() }
+        r[base_row] = pack(a.local(g.center), shape)
+        let half = if g.shape == 1u32 || g.shape == 4u32 {
+            let speed = max_f32(sqrt_f32(v_dot(g.velocity, g.velocity)), 0.3f32)
+            let widest = min_f32(min_f32(a.size[0u64], a.size[1u64]), a.size[2u64])
+            let hval = clamp_f32(0.5f32 * sqrt_f32(s.rate / speed), 0.005f32, 0.2f32 * widest)
+            [hval, hval, hval]
+        } else {
+            g.half
+        }
+        r[base_row + 1u64] = pack(half, if on { s.rate * ramp } else { 0.0f32 })
+        r[base_row + 2u64] = local_q(a, g.q)
+        r[base_row + 3u64] = pack(rot(inv_aq, g.velocity), s.heat)
+        let n0 = total / max_f64(unit_vol[0u64], 1.0e-12)
+        let c0 = (n0 - DETAIL_WRAP * (n0 / DETAIL_WRAP).to_u64().to_f64()).to_u64().to_f32()
+        let n1 = total / max_f64(unit_vol[1u64], 1.0e-12)
+        let c1 = (n1 - DETAIL_WRAP * (n1 / DETAIL_WRAP).to_u64().to_f64()).to_u64().to_f32()
+        r[base_row + 4u64] = [c0, c1, s.concentration, s.id.to_f32()]
+    }
+
+    // Pack up to 4 colliders.
+    let n_col = min_u64(reg.colliders.len(), 4u64)
+    for i in 0u64..n_col {
+        let s = reg.colliders[i]
+        let base_row = 37u64 + 5u64 * i
+        let spin = match (s.geo.target, world) {
+            (.Some(target), .Some(w)) => match w.body_of(target) {
+                .Some(b) => b.angular_velocity
+                .None => ZERO
+            }
+            _ => ZERO
+        }
+        let live = if s.geo.missing { 0.0f32 } else { s.geo.shape.to_f32() }
+        r[base_row] = pack(a.local(s.geo.center), live)
+        r[base_row + 1u64] = pack(s.geo.half, 0.0f32)
+        r[base_row + 2u64] = local_q(a, s.geo.q)
+        r[base_row + 3u64] = pack(rot(inv_aq, s.geo.velocity), 0.0f32)
+        r[base_row + 4u64] = pack(rot(inv_aq, spin), 0.0f32)
+    }
+
+    // Pack up to 4 fields.
+    let n_fld = min_u64(reg.fields.len(), 4u64)
+    for i in 0u64..n_fld {
+        let f = reg.fields[i]
+        let base_row = 57u64 + 4u64 * i
+        let live = active_window(t, f.start, f.end)
+        r[base_row] = pack(f.center, if live { f.kind.to_f32() } else { 0.0f32 })
+        r[base_row + 1u64] = pack(f.half, f.k)
+        r[base_row + 2u64] = pack(f.axis, f.fall)
+        r[base_row + 3u64] = pack(f.vector, f.oper.to_f32())
+    }
+
+    // Row 79 carries the configured detail pool dimensions for the WGSL shaders.
+    r[79u64] = [
+        pool_bricks.to_f32(),
+        pool_particles.to_f32(),
+        atlas_h.to_f32(),
+        glow_h.to_f32(),
+    ]
+}
+
+/// Move the places in the rows of `describe_region`.
+@deterministic
+pub fn shift_detail_region(mut rows: [[f32; 4]; 80], fields: u64, delta: [f32; 3]) {
+    rows[1u64][0u64] = rows[1u64][0u64] + delta[0u64]
+    rows[1u64][1u64] = rows[1u64][1u64] + delta[1u64]
+    rows[1u64][2u64] = rows[1u64][2u64] + delta[2u64]
+    let n = min_u64(fields, 4u64)
+    for i in 0u64..n {
+        let k = 57u64 + 4u64 * i
+        rows[k][0u64] = rows[k][0u64] + delta[0u64]
+        rows[k][1u64] = rows[k][1u64] + delta[1u64]
+        rows[k][2u64] = rows[k][2u64] + delta[2u64]
+    }
+}
+
+/// Sample the 32x32 local bed height grid for a shallow detailed region.
+/// Uses deterministic `std.sync.SimPool.par_chunks_mut` across 4-row chunks (bit-exact across 1/2/4/8 threads!).
+@deterministic
+pub fn sample_ground(a: Domain, terrain: Option<TerrainView>) -> [f32; 1024] {
+    let heights: [f32; 1024] = [0.0f32; 1024]
+    if a.solver != SOLVER_SHALLOW {
+        return heights
+    }
+    let out = Vec.filled<f32>(1024u64, 0.0f32)
+    let has_t = terrain is .Some(_)
+    let t_val = match terrain { .Some(tv) => tv, .None => TerrainView.void_dry() }
+    let chunk_rows: u64 = 4u64
+    let chunk_len: u64 = chunk_rows * DETAIL_GRID
+    std.sync.SimPool.par_chunks_mut<f32>(mut out.items.slice_mut(0u64, 1024u64), chunk_len, |chunk_idx, mut dst| {
+        let z0 = chunk_idx * chunk_rows
+        for dz in 0u64..chunk_rows {
+            let z = z0 + dz
+            if z >= DETAIL_GRID { break }
+            let pz = a.size[2u64] * z.to_f32() / (DETAIL_GRID - 1u64).to_f32()
+            for x in 0u64..DETAIL_GRID {
+                let px = a.size[0u64] * x.to_f32() / (DETAIL_GRID - 1u64).to_f32()
+                let p: [f32; 3] = [px, 0.0f32, pz]
+                let h = if a.terrain {
+                    if has_t {
+                        match a.ground_bed(t_val, p) { .Some(b) => b, .None => 0.0f32 }
+                    } else {
+                        0.0f32
+                    }
+                } else {
+                    p[0u64] * a.slope[0u64] + p[2u64] * a.slope[2u64]
+                        - a.size[0u64] * min_f32(a.slope[0u64], 0.0f32)
+                        - a.size[2u64] * min_f32(a.slope[2u64], 0.0f32)
+                }
+                dst[dz * DETAIL_GRID + x] = h
+            }
+        }
+    })
+    for i in 0u64..1024u64 {
+        heights[i] = out[i]
+    }
+    heights
+}
+
+/// Dynamic container holding detailed GPU packets for all active detailed regions (1..=64).
+pub struct DetailPackets {
+    pub spec: Vec<[[f32; 4]; 80]>
+    pub ground: Vec<[f32; 1024]>
+    pub region_ids: Vec<u32>
+    pub ground_generation: u32
+}
+
+pub fn DetailPackets.default() -> DetailPackets {
+    DetailPackets {
+        spec: Vec.new<[[f32; 4]; 80]>()
+        ground: Vec.new<[f32; 1024]>()
+        region_ids: Vec.new<u32>()
+        ground_generation: 0u32
+    }
+}
+
+pub fn DetailPackets.clone_val(p: DetailPackets) -> DetailPackets {
+    let sp = Vec.with_capacity<[[f32; 4]; 80]>(p.spec.len())
+    for i in 0u64..p.spec.len() { sp.push(p.spec[i]) }
+    let gr = Vec.with_capacity<[f32; 1024]>(p.ground.len())
+    for i in 0u64..p.ground.len() { gr.push(p.ground[i]) }
+    let ids = Vec.with_capacity<u32>(p.region_ids.len())
+    for i in 0u64..p.region_ids.len() { ids.push(p.region_ids[i]) }
+    DetailPackets {
+        spec: move sp
+        ground: move gr
+        region_ids: move ids
+        ground_generation: p.ground_generation
+    }
+}

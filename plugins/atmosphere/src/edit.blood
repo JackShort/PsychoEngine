@@ -1,0 +1,1346 @@
+/// Atomic validated commands, field descriptors, smooth transitions, and
+/// config/entity-component/preset ingestion into the GPU storm packet.
+///
+/// 1:1 deterministic port of `plugins/atmosphere/src/edit.rs` (`f51dca77f`).
+namespace pe_atmosphere
+
+@derive(Copy, Eq, Show)
+pub struct Ack {
+    pub code: u32
+    pub field: u32
+    pub limit: u32
+}
+
+@inline pub fn ack_ok() -> Ack { Ack { code: 0u32, field: 0u32, limit: 0u32 } }
+@inline pub fn Ack.is_ok(a: Ack) -> bool { a.code == 0u32 }
+@inline pub fn Ack.is_err(a: Ack) -> bool { a.code != 0u32 }
+
+pub const ERR_UNINIT: u32 = 1u32
+pub const BAD: u32        = 2u32
+pub const MISSING: u32    = 3u32
+pub const FULL: u32       = 4u32
+pub const DUP: u32        = 5u32
+pub const TICK_ERR: u32   = 6u32
+pub const UNSUP: u32      = 7u32
+
+pub fn ack_err(code: u32, s: str, limit: u32) -> Ack {
+    Ack { code, field: field_key(s), limit }
+}
+
+pub fn ack_err_key(code: u32, k: u32, limit: u32) -> Ack {
+    Ack { code, field: k, limit }
+}
+
+pub fn receipt_json(res: Ack) -> std.json.Value {
+    let m = JObj.new()
+    m.put("accepted", jbool(res.code == 0u32))
+    m.put("code", ju32(res.code))
+    m.put("field", ju32(res.field))
+    m.put("limit", ju32(res.limit))
+    m.build()
+}
+
+pub const FT_FLOAT: u32 = 0u32
+pub const FT_VEC: u32   = 1u32
+pub const FT_QUAT: u32  = 2u32
+pub const FT_UINT: u32  = 3u32
+pub const FT_INT: u32   = 4u32
+pub const FT_BOOL: u32  = 5u32
+
+@derive(Eq, Show)
+pub struct FieldDef {
+    pub name: str
+    pub k: u32
+    pub r: u64
+    pub c: u64
+    pub t: u32
+    pub lo: f32
+    pub hi: f32
+    pub default: [f32; 4]
+}
+
+priv fn fdef(name: str, r: u64, c: u64, t: u32, lo: f32, hi: f32, default: [f32; 4]) -> FieldDef {
+    FieldDef { name: name.clone(), k: field_key(name), r, c, t, lo, hi, default }
+}
+
+pub fn region_fields() -> Vec<FieldDef> {
+    let z: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out = Vec.with_capacity<FieldDef>(19u64)
+    out.push(fdef("density",    9u64, 0u64, FT_FLOAT,     0.0f32,      4.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("extinction", 9u64, 1u64, FT_FLOAT,     0.0f32,      1.0f32, z))
+    out.push(fdef("wind",       4u64, 0u64, FT_VEC,    -120.0f32,    120.0f32, z))
+    out.push(fdef("coverage",   8u64, 3u64, FT_FLOAT,     0.0f32,      1.0f32, z))
+    out.push(fdef("rain",       8u64, 0u64, FT_FLOAT,     0.0f32,      1.0f32, z))
+    out.push(fdef("snow",       8u64, 1u64, FT_FLOAT,     0.0f32,      1.0f32, z))
+    out.push(fdef("direct",     9u64, 2u64, FT_FLOAT,     0.0f32,      4.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("ambient",    9u64, 3u64, FT_FLOAT,     0.0f32,      4.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("hail",       8u64, 2u64, FT_FLOAT,     0.0f32,      1.0f32, z))
+    out.push(fdef("gust",       5u64, 0u64, FT_VEC,    -120.0f32,    120.0f32, z))
+    out.push(fdef("turbulence", 5u64, 3u64, FT_FLOAT,     0.0f32,    120.0f32, z))
+    out.push(fdef("scale",      6u64, 0u64, FT_FLOAT,     0.1f32, 100_000.0f32, [50.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("period",     4u64, 3u64, FT_FLOAT,    0.05f32,   3600.0f32, [6.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("center",     1u64, 0u64, FT_VEC,  -100_000.0f32, 100_000.0f32, z))
+    out.push(fdef("radii",      2u64, 0u64, FT_VEC,     0.001f32, 100_000.0f32, [50.0f32, 50.0f32, 50.0f32, 0.0f32]))
+    out.push(fdef("shape",      0u64, 1u64, FT_UINT,      1.0f32,      3.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("rotation",   3u64, 0u64, FT_QUAT,     -1.0f32,      1.0f32, [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    out.push(fdef("priority",   0u64, 3u64, FT_INT,   -32768.0f32,  32767.0f32, z))
+    out.push(fdef("fade",       1u64, 3u64, FT_FLOAT,     0.0f32, 100_000.0f32, z))
+    out
+}
+
+pub fn cloud_fields() -> Vec<FieldDef> {
+    let z: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out = Vec.with_capacity<FieldDef>(14u64)
+    out.push(fdef("center",      1u64, 0u64, FT_VEC,   -100_000.0f32, 100_000.0f32, z))
+    out.push(fdef("extent",      2u64, 0u64, FT_VEC,      0.001f32, 100_000.0f32, [100.0f32, 40.0f32, 100.0f32, 0.0f32]))
+    out.push(fdef("shape",       0u64, 1u64, FT_UINT,       1.0f32,      4.0f32, [3.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("seed",        5u64, 1u64, FT_UINT,       0.0f32, U24.to_f32(), [9.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("coverage",    1u64, 3u64, FT_FLOAT,      0.0f32,      1.0f32, [0.85f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("density",     2u64, 3u64, FT_FLOAT,      0.0f32,      4.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("anvil",       3u64, 0u64, FT_FLOAT,      0.0f32,      1.0f32, z))
+    out.push(fdef("erosion",     3u64, 1u64, FT_FLOAT,      0.0f32,      1.0f32, [0.25f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("softness",    3u64, 2u64, FT_FLOAT,      0.0f32,      1.0f32, [0.2f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("deformation", 3u64, 3u64, FT_FLOAT,      0.0f32,      1.0f32, [0.1f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("drift",       4u64, 0u64, FT_VEC,     -120.0f32,    120.0f32, z))
+    out.push(fdef("shadow",      4u64, 3u64, FT_FLOAT,      0.0f32,      1.0f32, [0.55f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("procedural",  5u64, 0u64, FT_BOOL,       0.0f32,      1.0f32, z))
+    out.push(fdef("layer",       0u64, 3u64, FT_UINT,       1.0f32,      2.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out
+}
+
+pub fn surface_fields() -> Vec<FieldDef> {
+    let z: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out = Vec.with_capacity<FieldDef>(7u64)
+    out.push(fdef("center",    0u64, 0u64, FT_VEC,   -100_000.0f32, 100_000.0f32, z))
+    out.push(fdef("radii",     1u64, 0u64, FT_VEC,      0.001f32, 100_000.0f32, [50.0f32, 50.0f32, 50.0f32, 0.0f32]))
+    out.push(fdef("rotation",  2u64, 0u64, FT_QUAT,      -1.0f32,      1.0f32, [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    out.push(fdef("wetness",   3u64, 0u64, FT_FLOAT,      0.0f32,      1.0f32, z))
+    out.push(fdef("standing",  3u64, 1u64, FT_FLOAT,      0.0f32,      1.0f32, z))
+    out.push(fdef("snowCover", 3u64, 2u64, FT_FLOAT,      0.0f32,      1.0f32, z))
+    out.push(fdef("shelter",   1u64, 3u64, FT_BOOL,       0.0f32,      1.0f32, z))
+    out
+}
+
+pub fn flow_fields() -> Vec<FieldDef> {
+    let z: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out = Vec.with_capacity<FieldDef>(5u64)
+    out.push(fdef("axis",    7u64, 0u64, FT_VEC,    -1.0f32,      1.0f32, [0.0f32, 1.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("radius",  6u64, 3u64, FT_FLOAT, 0.001f32, 100_000.0f32, [50.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("radial",  6u64, 1u64, FT_FLOAT, -120.0f32,    120.0f32, z))
+    out.push(fdef("swirl",   6u64, 2u64, FT_FLOAT, -120.0f32,    120.0f32, z))
+    out.push(fdef("falloff", 7u64, 3u64, FT_FLOAT,  0.05f32,     20.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out
+}
+
+pub fn precip_fields() -> Vec<FieldDef> {
+    let out = Vec.with_capacity<FieldDef>(5u64)
+    out.push(fdef("size",     10u64, 0u64, FT_VEC,   0.0001f32,   2.0f32, [0.025f32, 0.05f32, 0.04f32, 0.0f32]))
+    out.push(fdef("speed",    11u64, 0u64, FT_VEC,     0.01f32, 200.0f32, [8.0f32, 2.0f32, 12.0f32, 0.0f32]))
+    out.push(fdef("response", 12u64, 0u64, FT_VEC,      0.0f32,   4.0f32, [0.8f32, 1.0f32, 0.35f32, 0.0f32]))
+    out.push(fdef("impact",   10u64, 3u64, FT_FLOAT,    0.0f32,   1.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out.push(fdef("splash",   11u64, 3u64, FT_FLOAT,    0.0f32,   1.0f32, [1.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    out
+}
+
+pub fn fields_for_group(g: u64) -> Vec<FieldDef> {
+    if g == REGION { region_fields() }
+    else if g == CLOUD { cloud_fields() }
+    else { surface_fields() }
+}
+
+// ============================================================================
+// JSON Argument Readers
+// ============================================================================
+
+pub fn arg_u32(args: std.json.Value, name: str, def: u32) -> u32 {
+    let .Some(v) = jget(args, name) else { return def }
+    if v.as_bool() is .Some(b) { return if b { 1u32 } else { 0u32 } }
+    if v.as_u64() is .Some(u) {
+        return if u > 4_294_967_295u64 { 4_294_967_295u32 } else { u.to_u32() }
+    }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 0.0 {
+            return if f > 4294967295.0 { 4_294_967_295u32 } else { f.to_u32() }
+        }
+    }
+    def
+}
+
+pub fn arg_bool(args: std.json.Value, name: str, def: bool) -> bool {
+    let .Some(v) = jget(args, name) else { return def }
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_f64() is .Some(f) { return f != 0.0 }
+    def
+}
+
+pub fn arg_vec3(args: std.json.Value, name: str, def: [f32; 3]) -> [f32; 3] {
+    let .Some(v) = jget(args, name) else { return def }
+    match v {
+        .List { items } => {
+            if items.len() < 3u64 { return def }
+            let out = def
+            for i in 0u64..3u64 {
+                if items[i].as_f64() is .Some(f) { out[i] = f.to_f32() }
+            }
+            out
+        }
+        _ => def
+    }
+}
+
+priv fn read_checked_f32(args: std.json.Value, name: str, def: f32, lo: f32, hi: f32) -> Result<f32, Ack> {
+    let lim = if hi > 0.0f32 { hi.to_u32() } else { 0u32 }
+    let v: f32 = match jget(args, name) {
+        .None => def
+        .Some(val) => {
+            if val.is_null() { def }
+            else {
+                let .Some(x) = val.as_f64() else { return .Err(ack_err(BAD, name, lim)) }
+                x.to_f32()
+            }
+        }
+    }
+    if !std.f32.is_finite(v) || v < lo || v > hi {
+        return .Err(ack_err(BAD, name, lim))
+    }
+    .Ok(v)
+}
+
+priv fn read_checked_u32(args: std.json.Value, name: str, def: u32, lo: u32, hi: u32) -> Result<u32, Ack> {
+    let v: u32 = match jget(args, name) {
+        .None => def
+        .Some(val) => {
+            if val.is_null() { def }
+            else if val.as_bool() is .Some(b) { if b { 1u32 } else { 0u32 } }
+            else if val.as_u64() is .Some(u) {
+                if u > 4_294_967_295u64 { return .Err(ack_err(BAD, name, hi)) }
+                u.to_u32()
+            } else if val.as_f64() is .Some(f) {
+                if !std.f64.is_finite(f) || f < 0.0 || std.f64.floor(f) != f || f > 4294967295.0 {
+                    return .Err(ack_err(BAD, name, hi))
+                }
+                f.to_u32()
+            } else {
+                return .Err(ack_err(BAD, name, hi))
+            }
+        }
+    }
+    if v < lo || v > hi { return .Err(ack_err(BAD, name, hi)) }
+    .Ok(v)
+}
+
+priv fn read_checked_vec3(args: std.json.Value, name: str, def: [f32; 3], lo: f32, hi: f32) -> Result<[f32; 3], Ack> {
+    let lim = if hi > 0.0f32 { hi.to_u32() } else { 0u32 }
+    let v: [f32; 3] = match jget(args, name) {
+        .None => def
+        .Some(val) => {
+            if val.is_null() { def }
+            else {
+                match val {
+                    .List { items } => {
+                        if items.len() != 3u64 { return .Err(ack_err(BAD, name, lim)) }
+                        let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                        for i in 0u64..3u64 {
+                            let .Some(x) = items[i].as_f64() else { return .Err(ack_err(BAD, name, lim)) }
+                            out[i] = x.to_f32()
+                        }
+                        out
+                    }
+                    _ => return .Err(ack_err(BAD, name, lim))
+                }
+            }
+        }
+    }
+    if !valid_vec3(v, lo, hi) { return .Err(ack_err(BAD, name, lim)) }
+    .Ok(v)
+}
+
+@deterministic
+pub fn FieldDef.get_val(d: FieldDef, r: [[f32; 4]]) -> [f32; 3] {
+    if d.t == FT_VEC { xyz(r[d.r]) } else { [r[d.r][d.c], 0.0f32, 0.0f32] }
+}
+
+@deterministic
+pub fn FieldDef.write_val(d: FieldDef, mut r: [[f32; 4]], v: [f32; 3]) {
+    if d.t == FT_VEC {
+        r[d.r][0u64] = v[0u64]
+        r[d.r][1u64] = v[1u64]
+        r[d.r][2u64] = v[2u64]
+    } else {
+        r[d.r][d.c] = v[0u64]
+    }
+}
+
+pub fn FieldDef.patch_from_json(d: FieldDef, mut r: [[f32; 4]], args: std.json.Value) -> Ack {
+    if d.t == FT_QUAT {
+        let q: [f32; 4] = match jget(args, d.name) {
+            .None => d.default
+            .Some(val) => {
+                if val.is_null() { d.default }
+                else {
+                    match val {
+                        .List { items } => {
+                            if items.len() != 4u64 { return ack_err_key(BAD, d.k, 1u32) }
+                            let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                            for i in 0u64..4u64 {
+                                let .Some(x) = items[i].as_f64() else { return ack_err_key(BAD, d.k, 1u32) }
+                                out[i] = x.to_f32()
+                            }
+                            out
+                        }
+                        _ => return ack_err_key(BAD, d.k, 1u32)
+                    }
+                }
+            }
+        }
+        if !valid_unit_quat(q) { return ack_err_key(BAD, d.k, 1u32) }
+        r[d.r] = q
+        return ack_ok()
+    }
+    if d.t == FT_VEC {
+        match read_checked_vec3(args, d.name, xyz(d.default), d.lo, d.hi) {
+            .Ok(v) => { d.write_val(mut r, v); return ack_ok() }
+            .Err(a) => return a
+        }
+    }
+    if d.t == FT_INT {
+        let hi_u = d.hi.to_u32()
+        let v: i32 = match jget(args, d.name) {
+            .None => d.default[0u64].to_i32()
+            .Some(val) => {
+                if val.is_null() { d.default[0u64].to_i32() }
+                else if val.as_i64() is .Some(i) {
+                    if i < d.lo.to_i64() || i > d.hi.to_i64() { return ack_err_key(BAD, d.k, hi_u) }
+                    i.to_i32()
+                } else if val.as_f64() is .Some(f) {
+                    if !std.f64.is_finite(f) || std.f64.floor(f) != f || f < d.lo.to_f64() || f > d.hi.to_f64() {
+                        return ack_err_key(BAD, d.k, hi_u)
+                    }
+                    f.to_i32()
+                } else {
+                    return ack_err_key(BAD, d.k, hi_u)
+                }
+            }
+        }
+        r[d.r][d.c] = v.to_f32()
+        return ack_ok()
+    }
+    if d.t == FT_UINT {
+        match read_checked_u32(args, d.name, d.default[0u64].to_u32(), d.lo.to_u32(), d.hi.to_u32()) {
+            .Ok(v) => { r[d.r][d.c] = v.to_f32(); return ack_ok() }
+            .Err(a) => return a
+        }
+    }
+    if d.t == FT_BOOL {
+        let b: bool = match jget(args, d.name) {
+            .None => d.default[0u64] != 0.0f32
+            .Some(val) => {
+                if val.is_null() { d.default[0u64] != 0.0f32 }
+                else if val.as_bool() is .Some(bv) { bv }
+                else if val.as_u64() is .Some(u) {
+                    if u == 0u64 { false } else if u == 1u64 { true } else { return ack_err_key(BAD, d.k, 1u32) }
+                } else {
+                    return ack_err_key(BAD, d.k, 1u32)
+                }
+            }
+        }
+        r[d.r][d.c] = if b { 1.0f32 } else { 0.0f32 }
+        return ack_ok()
+    }
+    match read_checked_f32(args, d.name, d.default[0u64], d.lo, d.hi) {
+        .Ok(v) => { r[d.r][d.c] = v; ack_ok() }
+        .Err(a) => a
+    }
+}
+
+pub fn FieldDef.inspect_to_obj(d: FieldDef, r: [[f32; 4]], mut m: JObj) {
+    let v = r[d.r][d.c]
+    if d.t == FT_QUAT { m.put(d.name, jvec4(r[d.r])) }
+    else if d.t == FT_VEC { m.put(d.name, jvec3(xyz(r[d.r]))) }
+    else if d.t == FT_INT { m.put(d.name, ji32(v.to_i32())) }
+    else if d.t == FT_UINT { m.put(d.name, ju32(v.to_u32())) }
+    else if d.t == FT_BOOL { m.put(d.name, jbool(v != 0.0f32)) }
+    else { m.put(d.name, jf32(v)) }
+}
+
+priv const ROT_IDENTITY: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+priv const REBUILD_BITS: u32 = 2u32 | 4u32 | 8u32 | 64u32 | 128u32 | 4096u32
+
+@deterministic
+priv fn default_precip_rows(mut r: [[f32; 4]]) {
+    r[10u64] = [0.025f32, 0.05f32, 0.04f32, 1.0f32]
+    r[11u64] = [8.0f32, 2.0f32, 12.0f32, 1.0f32]
+    r[12u64] = [0.8f32, 1.0f32, 0.35f32, 0.0f32]
+}
+
+@deterministic
+pub fn init_row(g: u64, mut r: [[f32; 4]], item_id: u32) {
+    for i in 0u64..r.len() { r[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+    r[0u64][id_at(g)] = item_id.to_f32()
+    if g == REGION {
+        r[0u64][1u64] = if item_id == 0u32 { 0.0f32 } else { 1.0f32 }
+        r[2u64] = [50.0f32, 50.0f32, 50.0f32, 0.0f32]
+        r[3u64] = ROT_IDENTITY
+        r[4u64][3u64] = 6.0f32
+        r[6u64] = [50.0f32, 0.0f32, 0.0f32, 50.0f32]
+        r[7u64] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+        r[9u64] = [1.0f32, 0.0f32, 1.0f32, 1.0f32]
+        default_precip_rows(mut r)
+    } else if g == CLOUD {
+        r[0u64][1u64] = 3.0f32
+        r[0u64][3u64] = 1.0f32
+        r[1u64][3u64] = 0.85f32
+        r[2u64] = [100.0f32, 40.0f32, 100.0f32, 1.0f32]
+        r[3u64] = [0.0f32, 0.25f32, 0.2f32, 0.1f32]
+        r[4u64][3u64] = 0.55f32
+        r[5u64][1u64] = 9.0f32
+    } else {
+        r[1u64] = [50.0f32, 50.0f32, 50.0f32, 0.0f32]
+        r[2u64] = ROT_IDENTITY
+    }
+}
+
+priv fn valid_row(g: u64, r: [[f32; 4]]) -> Ack {
+    if g == REGION {
+        if v3_shortest(xyz(r[2u64])) < 0.001f32 { return ack_err(BAD, "radii", 0u32) }
+        let f = if r[0u64][1u64] == 2.0f32 { r[2u64][0u64] } else { v3_shortest(xyz(r[2u64])) }
+        if r[1u64][3u64] > f { return ack_err(BAD, "fade", f.to_u32()) }
+    } else if g == CLOUD {
+        if v3_shortest(xyz(r[2u64])) < 0.001f32 { return ack_err(BAD, "extent", 0u32) }
+    } else {
+        if v3_shortest(xyz(r[1u64])) < 0.001f32 { return ack_err(BAD, "radii", 0u32) }
+    }
+    ack_ok()
+}
+
+@deterministic
+priv fn row_order(g: u64, r: [[f32; 4]]) -> (i32, u32) {
+    let priority: i32 = if g == REGION {
+        r[0u64][3u64].to_i32()
+    } else if g == EVENT {
+        r[1u64][0u64].to_i32()
+    } else {
+        0i32
+    }
+    (priority, r[0u64][id_at(g)].to_u32())
+}
+
+@deterministic
+@inline
+priv fn order_lt(a: (i32, u32), b: (i32, u32)) -> bool {
+    if a.0 != b.0 { a.0 < b.0 } else { a.1 < b.1 }
+}
+
+// ============================================================================
+// Transitions (`Tween`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Tween {
+    pub field: u32
+    pub g: u32
+    pub id: u32
+    pub start: u32
+    pub end: u32
+    pub switch: u32
+    pub ease: u32
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+}
+
+pub fn Tween.default() -> Tween {
+    Tween {
+        field: 0u32, g: 0u32, id: 0u32, start: 0u32, end: 0u32,
+        switch: 0u32, ease: 0u32,
+        from: [0.0f32, 0.0f32, 0.0f32], to: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+@deterministic
+pub fn Tween.value(t: Tween, tick: u32) -> [f32; 3] {
+    if t.switch != 0u32 {
+        return if tick >= t.switch { t.to } else { t.from }
+    }
+    if tick >= t.end || t.end <= t.start {
+        return t.to
+    }
+    let elapsed = if tick > t.start { tick - t.start } else { 0u32 }
+    let f = elapsed.to_f32() / (t.end - t.start).to_f32()
+    let u = if t.ease != 0u32 { smooth(f) } else { f }
+    v3_add(t.from, v3_scale(v3_sub(t.to, t.from), u))
+}
+
+@deterministic
+priv fn row_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+@deterministic
+priv fn v3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+// ============================================================================
+// AtmosphereState Mutation & Command Methods
+// ============================================================================
+
+pub fn AtmosphereState.configure_raw(
+    mut s: AtmosphereState,
+    seed: u32,
+    center: [f32; 3],
+    span: [f32; 3],
+    resolution: [u32; 3],
+    fade: f32,
+    lanes: u32,
+    axis: [f32; 3],
+    effects: u32,
+    flash_gain: f32,
+    layers: u32,
+) -> Ack {
+    if seed > U24 { return ack_err(BAD, "seed", U24) }
+    if !valid_vec3(center, -100_000.0f32, 100_000.0f32) { return ack_err(BAD, "center", 100_000u32) }
+    if !valid_vec3(span, 0.01f32, 200_000.0f32) { return ack_err(BAD, "span", 200_000u32) }
+    let res_total: u64 = resolution[0u64].to_u64() * resolution[1u64].to_u64() * resolution[2u64].to_u64()
+    if resolution[0u64] < 1u32 || resolution[0u64] > MAX_GRID_AXIS
+        || resolution[1u64] < 1u32 || resolution[1u64] > MAX_GRID_AXIS
+        || resolution[2u64] < 1u32 || resolution[2u64] > MAX_GRID_AXIS
+        || res_total > MAX_GRID_CELLS.to_u64()
+    {
+        return ack_err(BAD, "resolution", MAX_GRID_CELLS)
+    }
+    let half_short = v3_shortest(span) * 0.5f32
+    if !std.f32.is_finite(fade) || fade < 0.0f32 || fade > half_short {
+        let lim = if half_short > 0.0f32 { half_short.to_u32() } else { 0u32 }
+        return ack_err(BAD, "fade", lim)
+    }
+    for i in 0u64..3u64 {
+        let lo = center[i] - span[i] * 0.5f32
+        let hi = center[i] + span[i] * 0.5f32
+        if hi > 100_000.0f32 || lo < -100_000.0f32 || (hi - lo) < 0.01f32 || fade > (hi - lo) * 0.5f32 {
+            return ack_err(BAD, "span", 100_000u32)
+        }
+    }
+    if lanes < 1u32 || lanes > LANE_ALL { return ack_err(BAD, "lanes", LANE_ALL) }
+    if !valid_vec3(axis, -1.0f32, 1.0f32) { return ack_err(BAD, "windAxis", 1u32) }
+    let l = v3_length(axis)
+    if (lanes & 4u32) != 0u32 && l < 0.00001f32 { return ack_err(BAD, "windAxis", 1u32) }
+    if effects > EFFECT_ALL { return ack_err(BAD, "effects", EFFECT_ALL) }
+    if !std.f32.is_finite(flash_gain) || flash_gain < 0.0f32 || flash_gain > 1.0f32 {
+        return ack_err(BAD, "flashGain", 1u32)
+    }
+    if layers < 1u32 || layers > 2u32 { return ack_err(BAD, "layers", 2u32) }
+
+    let rev = s.revision
+    let prev_lights = s.light_count
+    let bw = s.baseline_weather
+    let optics = s.optics
+    let sky_clouds = s.sky_clouds
+    s = AtmosphereState.default()
+    s.baseline_weather = bw
+    s.optics = optics
+    s.sky_clouds = sky_clouds
+    s.light_count = prev_lights
+    s.revision = rev
+    s.initialized = true
+    s.active = true
+    s.dirty = true
+    s.p[0u64] = row(center, 0.0f32)
+    s.p[1u64] = row(span, seed.to_f32())
+    s.p[5u64] = row([resolution[0u64].to_f32(), resolution[1u64].to_f32(), resolution[2u64].to_f32()], fade)
+    s.requested = resolution
+    s.resolution = resolution
+    s.mask = lanes
+    s.axis = if l > 0.0f32 { v3_scale(axis, 1.0f32 / l) } else { [0.0f32, 0.0f32, 0.0f32] }
+    s.n[REGION] = 1u32
+    let global_slice = s.p.items.slice_mut(12u64, 25u64)
+    init_row(REGION, mut global_slice, 0u32)
+    s.p[14u64][3u64] = s.feature(0u32, 0u32).to_f32()
+    s.p[3u64] = [effects.to_f32(), flash_gain, 0.0f32, layers.to_f32()]
+    ack_ok()
+}
+
+priv fn AtmosphereState.configure_cmd(mut s: AtmosphereState, args: std.json.Value) -> Ack {
+    let seed = match read_checked_u32(args, "seed", 73u32, 0u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    let center = match read_checked_vec3(args, "center", [0.0f32, 40.0f32, 0.0f32], -100_000.0f32, 100_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let span = match read_checked_vec3(args, "span", [800.0f32, 240.0f32, 600.0f32], 0.01f32, 200_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let res_f = match read_checked_vec3(args, "resolution", [7.0f32, 5.0f32, 7.0f32], 1.0f32, MAX_GRID_AXIS.to_f32()) { .Ok(v) => v, .Err(a) => return a }
+    let res_u: [u32; 3] = [res_f[0u64].to_u32(), res_f[1u64].to_u32(), res_f[2u64].to_u32()]
+    if res_u[0u64].to_f32() != res_f[0u64] || res_u[1u64].to_f32() != res_f[1u64] || res_u[2u64].to_f32() != res_f[2u64] {
+        return ack_err(BAD, "resolution", MAX_GRID_CELLS)
+    }
+    let fade = match read_checked_f32(args, "fade", 0.0f32, 0.0f32, 100_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let lanes = match read_checked_u32(args, "lanes", 251u32, 1u32, 255u32) { .Ok(v) => v, .Err(a) => return a }
+    let axis = match read_checked_vec3(args, "windAxis", [0.0f32, 0.0f32, 0.0f32], -1.0f32, 1.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let effects = match read_checked_u32(args, "effects", 63u32, 0u32, 63u32) { .Ok(v) => v, .Err(a) => return a }
+    let flash_gain = match read_checked_f32(args, "flashGain", 1.0f32, 0.0f32, 1.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let layers = match read_checked_u32(args, "layers", 1u32, 1u32, 2u32) { .Ok(v) => v, .Err(a) => return a }
+    s.configure_raw(seed, center, span, res_u, fade, lanes, axis, effects, flash_gain, layers)
+}
+
+priv fn AtmosphereState.effects_cmd(mut s: AtmosphereState, args: std.json.Value) -> Ack {
+    let effects = match read_checked_u32(args, "effects", 63u32, 0u32, 63u32) { .Ok(v) => v, .Err(a) => return a }
+    let flash_gain = match read_checked_f32(args, "flashGain", 1.0f32, 0.0f32, 1.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let layers = match read_checked_u32(args, "layers", 1u32, 1u32, 2u32) { .Ok(v) => v, .Err(a) => return a }
+    s.p[3u64] = [effects.to_f32(), flash_gain, s.p[3u64][2u64], layers.to_f32()]
+    ack_ok()
+}
+
+@deterministic
+pub fn AtmosphereState.delete_row(mut s: AtmosphereState, g: u64, i: u64) {
+    let len = s.n[g].to_u64()
+    let dst = packet_at(s.p.view_of(), g, i)
+    let src = packet_at(s.p.view_of(), g, i + 1u64)
+    let end = packet_at(s.p.view_of(), g, len)
+    let last = packet_at(s.p.view_of(), g, len - 1u64)
+    let shift_count = end - src
+    for k in 0u64..shift_count {
+        s.p[dst + k] = s.p[src + k]
+    }
+    for k in last..end {
+        s.p[k] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    s.n[g] -= 1u32
+}
+
+@deterministic
+pub fn AtmosphereState.insert_row(mut s: AtmosphereState, g: u64, r: [[f32; 4]]) {
+    let len = s.n[g].to_u64()
+    s.ensure_group_capacity(g, len + 1u64)
+    let ord = row_order(g, r)
+    let i: u64 = if g == REGION { 1u64 } else { 0u64 }
+    let stride = STRIDE[g]
+    while i < len {
+        let base = packet_at(s.p.view_of(), g, i)
+        if !order_lt(row_order(g, s.p.view_of()[base..base + stride]), ord) { break }
+        i += 1u64
+    }
+    let start = packet_at(s.p.view_of(), g, i)
+    let end = packet_at(s.p.view_of(), g, len)
+    let dst = packet_at(s.p.view_of(), g, i + 1u64)
+    let shift_count = end - start
+    // Copy backwards for overlap safety
+    let k: u64 = shift_count
+    while k > 0u64 {
+        k -= 1u64
+        s.p[dst + k] = s.p[start + k]
+    }
+    for m in 0u64..stride {
+        s.p[start + m] = r[m]
+    }
+    s.n[g] += 1u32
+}
+
+@deterministic
+pub fn AtmosphereState.cancel(mut s: AtmosphereState, g: u64, item_id: u32, mask: u32) {
+    for i in 0u64..s.transitions.len() {
+        let t = s.transitions[i]
+        if t.id == item_id && t.g == g.to_u32() && (t.field & mask) != 0u32 {
+            s.transitions[i] = Tween.default()
+        }
+    }
+}
+
+priv fn AtmosphereState.remove_cmd(mut s: AtmosphereState, g: u64, args: std.json.Value) -> Ack {
+    let k = match read_checked_u32(args, "id", 0u32, 1u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    let .Some(i) = s.find(g, k) else { return ack_err(MISSING, "id", k) }
+    s.delete_row(g, i)
+    s.cancel(g, k, 4_294_967_295u32)
+    s.detach(g, k)
+    ack_ok()
+}
+
+priv fn AtmosphereState.path_valid(s: AtmosphereState, g: u64, k: u32, selected: u32, r: [[f32; 4]]) -> Ack {
+    let vr = valid_row(g, r)
+    if vr.is_err() { return vr }
+    if g != REGION { return ack_ok() }
+    let only_sphere = r[0u64][1u64] == 2.0f32
+    let fade = r[1u64][3u64]
+    let radii = xyz(r[2u64])
+    for ti in 0u64..s.transitions.len() {
+        let t = s.transitions[ti]
+        if t.id != k || t.g != 0u32 || (t.field & selected) != 0u32 { continue }
+        if t.field == 16384u32 {
+            for j in 0u64..3u64 { radii[j] = pe_math.f32_min(radii[j], t.to[j]) }
+        } else if t.field == 32768u32 {
+            only_sphere = only_sphere && (t.to[0u64] == 2.0f32)
+        } else if t.field == 262144u32 {
+            fade = pe_math.f32_max(fade, t.to[0u64])
+        }
+    }
+    let bound = if only_sphere { radii[0u64] } else { v3_shortest(radii) }
+    if fade > bound { return ack_err(BAD, "fade", bound.to_u32()) }
+    ack_ok()
+}
+
+priv fn AtmosphereState.patch_cmd(mut s: AtmosphereState, g: u64, args: std.json.Value, current_tick: u32) -> Ack {
+    let min_id: u32 = if g == REGION { 0u32 } else { 1u32 }
+    let k = match read_checked_u32(args, "id", 0u32, min_id, U24) { .Ok(v) => v, .Err(a) => return a }
+    let max_mask: u32 = if g == REGION { RBIT_LOCAL_MAX } else if g == CLOUD { 16_383u32 } else { 127u32 }
+    let m = match read_checked_u32(args, "mask", 0u32, 0u32, max_mask) { .Ok(v) => v, .Err(a) => return a }
+    let clear: u32 = if g == REGION {
+        match read_checked_u32(args, "clear", 0u32, 0u32, RBIT_GLOBAL_MAX) { .Ok(v) => v, .Err(a) => return a }
+    } else { 0u32 }
+    if (k == 0u32 && m > RBIT_GLOBAL_MAX) || (m & clear) != 0u32 {
+        return ack_err(BAD, "mask", RBIT_GLOBAL_MAX)
+    }
+    let ctrl = s.controlled(g, k)
+    if (ctrl & m) != 0u32 { return ack_err(BAD, "target", ctrl) }
+    let prev = s.find(g, k)
+    if prev is .None && clear != 0u32 { return ack_err(MISSING, "id", k) }
+    let cap_limit: u64 = CAP + (if g == REGION { 1u64 } else { 0u64 })
+    if prev is .None && s.n[g].to_u64() >= cap_limit { return ack_err(FULL, "id", CAP.to_u32()) }
+
+    let stride = STRIDE[g]
+    let cand = Vec.filled<[f32; 4]>(stride, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    match prev {
+        .Some(i) => {
+            let start = packet_at(s.p.view_of(), g, i)
+            for idx in 0u64..stride { cand[idx] = s.p[start + idx] }
+        }
+        .None => {
+            let cs = cand.items.slice_mut(0u64, stride)
+            init_row(g, mut cs, k)
+        }
+    }
+    let fdefs = fields_for_group(g)
+    let changed: u32 = 0u32
+    for i in 0u64..fdefs.len() {
+        let bit = 1u32 << i.to_u32()
+        if (bit & m) != 0u32 {
+            let d = fdefs[i]
+            let before = cand[d.r]
+            let cs = cand.items.slice_mut(0u64, stride)
+            let pr = d.patch_from_json(mut cs, args)
+            if pr.is_err() { return pr }
+            if !row_eq(cand[d.r], before) { changed = changed | bit }
+        }
+    }
+    if g == REGION {
+        let prev_mask = cand[0u64][2u64].to_u32()
+        cand[0u64][2u64] = (((prev_mask | m) & RBIT_GLOBAL_MAX) & (clear ^ 4_294_967_295u32)).to_f32()
+        cand[2u64][3u64] = s.feature(k, 0u32).to_f32()
+        if clear != 0u32 {
+            let base = Vec.filled<[f32; 4]>(13u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            let bs = base.items.slice_mut(0u64, 13u64)
+            init_row(REGION, mut bs, k)
+            let cs = cand.items.slice_mut(0u64, stride)
+            for i in 0u64..fdefs.len() {
+                if (clear & (1u32 << i.to_u32())) != 0u32 {
+                    fdefs[i].write_val(mut cs, fdefs[i].get_val(base.view_of()))
+                }
+            }
+        }
+    }
+    let pv_ack = s.path_valid(g, k, m, cand.view_of())
+    if pv_ack.is_err() { return pv_ack }
+    if g == CLOUD {
+        cand[0u64][2u64] = s.feature(k, cand[5u64][1u64].to_u32()).to_f32()
+        if (m & 1u32) != 0u32 || prev is .None {
+            cand[5u64][3u64] = current_tick.to_f32()
+        }
+        if prev is .None || (changed & REBUILD_BITS) != 0u32 {
+            if s.rebuilds < 4_294_967_295u32 { s.rebuilds += 1u32 }
+            cand[5u64][2u64] = cand[5u64][2u64] + 1.0f32
+        }
+    }
+    s.cancel(g, k, m | clear)
+    if k == 0u32 {
+        for idx in 0u64..13u64 { s.p[12u64 + idx] = cand[idx] }
+    } else {
+        if prev is .Some(i) { s.delete_row(g, i) }
+        s.insert_row(g, cand.view_of())
+    }
+    ack_ok()
+}
+
+priv fn AtmosphereState.profile_cmd(mut s: AtmosphereState, is_flow: bool, args: std.json.Value) -> Ack {
+    let min_id: u32 = if is_flow { 1u32 } else { 0u32 }
+    let k = match read_checked_u32(args, "id", 0u32, min_id, U24) { .Ok(v) => v, .Err(a) => return a }
+    let .Some(i) = s.find(REGION, k) else { return ack_err(MISSING, "id", k) }
+    let b = packet_at(s.p.view_of(), REGION, i)
+    let r = Vec.with_capacity<[f32; 4]>(13u64)
+    for idx in 0u64..13u64 { r.push(s.p[b + idx]) }
+    let fdefs = if is_flow { flow_fields() } else { precip_fields() }
+    for fi in 0u64..fdefs.len() {
+        let rs = r.items.slice_mut(0u64, 13u64)
+        let pr = fdefs[fi].patch_from_json(mut rs, args)
+        if pr.is_err() { return pr }
+    }
+    if is_flow {
+        let a = xyz(r[7u64])
+        let l = v3_length(a)
+        if l < 0.00001f32 { return ack_err(BAD, "axis", 1u32) }
+        if r[6u64][3u64] < 0.001f32 { return ack_err(BAD, "radius", 0u32) }
+        r[7u64] = row(v3_scale(a, 1.0f32 / l), r[7u64][3u64])
+    } else {
+        r[12u64][3u64] = 1.0f32
+    }
+    for idx in 0u64..13u64 { s.p[b + idx] = r[idx] }
+    ack_ok()
+}
+
+priv fn AtmosphereState.transition_cmd(mut s: AtmosphereState, args: std.json.Value, now: u32) -> Ack {
+    let is_cloud = arg_bool(args, "cloud", false)
+    let g: u64 = if is_cloud { 1u64 } else { 0u64 }
+    let min_id: u32 = if is_cloud { 1u32 } else { 0u32 }
+    let k = match read_checked_u32(args, "id", 0u32, min_id, U24) { .Ok(v) => v, .Err(a) => return a }
+    let .Some(i) = s.find(g, k) else { return ack_err(MISSING, "id", k) }
+    let f = match read_checked_u32(args, "field", 0u32, 1u32, 4_294_967_295u32) { .Ok(v) => v, .Err(a) => return a }
+    let ctrl = s.controlled(g, k)
+    if (ctrl & f) != 0u32 { return ack_err(BAD, "target", ctrl) }
+    let is_pow2 = f != 0u32 && (f & (f - 1u32)) == 0u32
+    let idx = std.u32.trailing_zeros(f).to_u64()
+    let fdefs = fields_for_group(g)
+    if !is_pow2 || idx >= fdefs.len() || (k == 0u32 && f > 4096u32) {
+        return ack_err(UNSUP, "field", f)
+    }
+    let d = fdefs[idx]
+    if d.t == FT_QUAT { return ack_err(UNSUP, "rotation", 4u32) }
+    let target: [f32; 3] = match jget(args, "value") {
+        .Some(v) => {
+            if d.t != FT_VEC && v.as_f64() is .Some(n) {
+                [n.to_f32(), 0.0f32, 0.0f32]
+            } else if d.t == FT_BOOL && v.as_bool() is .Some(bv) {
+                [if bv { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32]
+            } else {
+                arg_vec3(args, "value", [0.0f32, 0.0f32, 0.0f32])
+            }
+        }
+        .None => [0.0f32, 0.0f32, 0.0f32]
+    }
+    let dim: u64 = if d.t == FT_VEC { 3u64 } else { 1u64 }
+    for di in 0u64..dim {
+        let tv = target[di]
+        if !std.f32.is_finite(tv) || tv < d.lo || tv > d.hi
+            || (d.t >= FT_UINT && tv != tv.to_i32().to_f32())
+        {
+            return ack_err_key(BAD, d.k, d.hi.to_u32())
+        }
+    }
+    let duration = match read_checked_u32(args, "duration", 0u32, 0u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    let end_u64 = now.to_u64() + duration.to_u64()
+    let end: u32 = if end_u64 > 4_294_967_295u64 { 4_294_967_295u32 } else { end_u64.to_u32() }
+    let sw_req = match read_checked_u32(args, "switchTick", 0u32, 0u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    if end > U24 || (sw_req != 0u32 && (sw_req < now || sw_req > end || d.t < FT_UINT)) {
+        return ack_err(TICK_ERR, "switchTick", end)
+    }
+    let b = packet_at(s.p.view_of(), g, i)
+    let stride = STRIDE[g]
+    let trial = Vec.with_capacity<[f32; 4]>(stride)
+    for idx2 in 0u64..stride { trial.push(s.p[b + idx2]) }
+    let ts = trial.items.slice_mut(0u64, stride)
+    d.write_val(mut ts, target)
+    let pv_ack = s.path_valid(g, k, f, trial.view_of())
+    if pv_ack.is_err() { return pv_ack }
+
+    let from = d.get_val(s.p.view_of()[b..b + stride])
+    let slot: Option<u64> = .None
+    for j in 0u64..s.transitions.len() {
+        let t = s.transitions[j]
+        if t.field == f && t.g == g.to_u32() && t.id == k {
+            from = t.value(now)
+            slot = .Some(j)
+            break
+        }
+        if t.field == 0u32 || t.end < now {
+            slot = .Some(j)
+        }
+    }
+    let sw: u32 = if d.t < FT_UINT { 0u32 } else if sw_req == 0u32 { end } else { sw_req }
+    let easing = match read_checked_u32(args, "easing", 0u32, 0u32, 1u32) { .Ok(v) => v, .Err(a) => return a }
+    let tween = Tween {
+        field: f, g: g.to_u32(), id: k, start: now, end, switch: sw, ease: easing, from, to: target,
+    }
+    match slot {
+        .Some(si) => { s.transitions[si] = tween }
+        .None => {
+            if s.transitions.len() < CAP {
+                s.transitions.push(tween)
+            } else {
+                return ack_err(FULL, "duration", CAP.to_u32())
+            }
+        }
+    }
+    ack_ok()
+}
+
+@deterministic
+pub fn AtmosphereState.advance(mut s: AtmosphereState, tick: u32) {
+    let cloud_n = s.n[CLOUD].to_u64()
+    let anchored = Vec.filled<bool>(cloud_n, false)
+    let rfields = region_fields()
+    let cfields = cloud_fields()
+    for j in 0u64..s.transitions.len() {
+        let t = s.transitions[j]
+        if t.field == 0u32 { continue }
+        let g = t.g.to_u64()
+        if s.find(g, t.id) is .Some(i) {
+            let b = packet_at(s.p.view_of(), g, i)
+            let fidx = std.u32.trailing_zeros(t.field).to_u64()
+            let d = if g == REGION { rfields[fidx] } else { cfields[fidx] }
+            let stride = STRIDE[g]
+            let value = t.value(tick)
+            let cur_val = d.get_val(s.p.view_of()[b..b + stride])
+            if g == CLOUD {
+                if (t.field & REBUILD_BITS) != 0u32 && !v3_eq(cur_val, value) {
+                    s.p[b + 5u64][2u64] = s.p[b + 5u64][2u64] + 1.0f32
+                    if s.rebuilds < 4_294_967_295u32 { s.rebuilds += 1u32 }
+                }
+                if t.field == 1u32 && i < anchored.len() {
+                    anchored[i] = true
+                }
+            } else if t.field <= 4096u32 {
+                s.p[b][2u64] = (s.p[b][2u64].to_u32() | t.field).to_f32()
+            }
+            let r_slice = s.p.items.slice_mut(b, b + stride)
+            d.write_val(mut r_slice, value)
+            if g == CLOUD && t.field == 8u32 {
+                s.p[b][2u64] = s.feature(t.id, value[0u64].to_u32()).to_f32()
+            }
+            if g == REGION && t.field == 131_072u32 {
+                let tmp = Vec.with_capacity<[f32; 4]>(13u64)
+                for idx in 0u64..13u64 { tmp.push(s.p[b + idx]) }
+                s.delete_row(g, i)
+                s.insert_row(g, tmp.view_of())
+            }
+            s.dirty = true
+        }
+        if tick >= t.end {
+            s.transitions[j] = Tween.default()
+        }
+    }
+    for j in 0u64..s.n[CLOUD].to_u64() {
+        let b = packet_at(s.p.view_of(), CLOUD, j)
+        let drift = xyz(s.p[b + 4u64])
+        let zero_drift = drift[0u64] == 0.0f32 && drift[1u64] == 0.0f32 && drift[2u64] == 0.0f32
+        if s.controlled(CLOUD, s.p[b][0u64].to_u32()) == 0u32
+            && !anchored[j]
+            && !zero_drift
+            && tick.to_f32() != s.p[b + 5u64][3u64]
+        {
+            let x = v3_add(xyz(s.p[b + 1u64]), v3_scale(drift, 1.0f32 / 60.0f32))
+            s.p[b + 1u64] = row(x, s.p[b + 1u64][3u64])
+            s.dirty = true
+        }
+    }
+}
+
+@deterministic
+priv fn strike_event_id(base: u32, tag: u32) -> f32 {
+    let v = field_hash(base ^ tag) & U24
+    (if v < 1u32 { 1u32 } else { v }).to_f32()
+}
+
+pub fn AtmosphereState.strike_raw(
+    mut s: AtmosphereState,
+    k: u32,
+    start_req: u32,
+    point: [f32; 3],
+    height: f32,
+    intensity: f32,
+    attack: u32,
+    decay: u32,
+    seed: u32,
+    listener: [f32; 3],
+    speed: f32,
+    cue: u32,
+    lumens: f32,
+    light_radius: f32,
+    now: u32,
+) -> Ack {
+    if k == 0u32 || k > U24 { return ack_err(BAD, "id", U24) }
+    if s.find(EVENT, k) is .Some(_) { return ack_err(DUP, "id", k) }
+    let start = if start_req == 0u32 { now } else { start_req }
+    if start < now || start > U24 { return ack_err(TICK_ERR, "startTick", now) }
+    if !valid_vec3(point, -100_000.0f32, 100_000.0f32) { return ack_err(BAD, "point", 100_000u32) }
+    if lumens > 0.0f32 && (std.f32.abs(point[0u64]) > 10_000.0f32 || std.f32.abs(point[1u64]) > 10_000.0f32 || std.f32.abs(point[2u64]) > 10_000.0f32) {
+        return ack_err(BAD, "point", 10_000u32)
+    }
+    let distance = v3_length(v3_sub(listener, point))
+    let delay_ticks = (distance * 60.0f32 / speed + 0.5f32).to_u32()
+    let thunder_u64 = start.to_u64() + delay_ticks.to_u64()
+    if thunder_u64 > U24.to_u64() { return ack_err(TICK_ERR, "listener", U24) }
+    let thunder = thunder_u64.to_u32()
+    let base = s.feature(k, seed)
+    let r: [[f32; 4]; 5] = [
+        row(point, k.to_f32()),
+        [start.to_f32(), seed.to_f32(), height, 0.0f32],
+        [intensity, attack.to_f32(), decay.to_f32(), thunder.to_f32()],
+        [strike_event_id(base, 0u32), strike_event_id(base, 8u32), strike_event_id(base, 9u32), cue.to_f32()],
+        [base.to_f32(), lumens, light_radius, 0.0f32],
+    ]
+    if s.n[EVENT].to_u64() >= CAP {
+        let ev_len = s.n[EVENT].to_u64()
+        let expire: Option<u64> = .None
+        for i in 0u64..ev_len {
+            let b = packet_at(s.p.view_of(), EVENT, i)
+            let r2 = s.p[b + 2u64]
+            let done_t = pe_math.f32_max(s.p[b + 1u64][0u64] + r2[1u64] + r2[2u64], r2[3u64])
+            if done_t < now.to_f32() {
+                expire = .Some(i)
+                break
+            }
+        }
+        match expire {
+            .Some(idx) => s.delete_row(EVENT, idx)
+            .None => return ack_err(FULL, "id", CAP.to_u32())
+        }
+    }
+    s.insert_row(EVENT, r)
+    ack_ok()
+}
+
+priv fn AtmosphereState.strike_cmd(mut s: AtmosphereState, args: std.json.Value, now: u32) -> Ack {
+    let k = match read_checked_u32(args, "id", 0u32, 1u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    let start = match read_checked_u32(args, "startTick", 0u32, 0u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    let point = match read_checked_vec3(args, "point", [0.0f32, 0.0f32, 0.0f32], -100_000.0f32, 100_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let height = match read_checked_f32(args, "height", 80.0f32, 0.01f32, 100_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let intensity = match read_checked_f32(args, "intensity", 1.0f32, 0.0f32, 1.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let attack = match read_checked_u32(args, "attack", 1u32, 0u32, 3600u32) { .Ok(v) => v, .Err(a) => return a }
+    let decay = match read_checked_u32(args, "decay", 15u32, 1u32, 3600u32) { .Ok(v) => v, .Err(a) => return a }
+    let seed = match read_checked_u32(args, "seed", 9u32, 0u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    let listener = match read_checked_vec3(args, "listener", [0.0f32, 0.0f32, 0.0f32], -100_000.0f32, 100_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let speed = match read_checked_f32(args, "speed", 343.0f32, 1.0f32, 10_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let cue = match read_checked_u32(args, "cue", 0u32, 0u32, U24) { .Ok(v) => v, .Err(a) => return a }
+    let lumens = match read_checked_f32(args, "lightLumens", 0.0f32, 0.0f32, 200_000.0f32) { .Ok(v) => v, .Err(a) => return a }
+    let radius = match read_checked_f32(args, "lightRadius", 32.0f32, 0.1f32, 100.0f32) { .Ok(v) => v, .Err(a) => return a }
+    s.strike_raw(k, start, point, height, intensity, attack, decay, seed, listener, speed, cue, lumens, radius, now)
+}
+
+/// Execute any of the 14 Psychoscript commands and return the receipt JSON.
+pub fn AtmosphereState.execute_command(
+    mut s: AtmosphereState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    poses: PoseTable,
+) -> std.json.Value {
+    let res = s.dispatch_command(method, args, tick, poses)
+    if res.is_ok() {
+        if s.revision < 4_294_967_295u32 { s.revision += 1u32 }
+        s.dirty = true
+    }
+    receipt_json(res)
+}
+
+pub fn AtmosphereState.dispatch_command(
+    mut s: AtmosphereState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    poses: PoseTable,
+) -> Ack {
+    if method == "configure" { return s.configure_cmd(args) }
+    if !s.initialized { return ack_err(ERR_UNINIT, "configure", 0u32) }
+    if method == "attach" { return s.attach_cmd(args, poses) }
+    if method == "enabled" { s.active = arg_bool(args, "active", false); return ack_ok() }
+    if method == "effects" { return s.effects_cmd(args) }
+    if method == "setRegion" { return s.patch_cmd(REGION, args, tick) }
+    if method == "setCloud" { return s.patch_cmd(CLOUD, args, tick) }
+    if method == "setSurface" { return s.patch_cmd(SURFACE, args, tick) }
+    if method == "removeRegion" { return s.remove_cmd(REGION, args) }
+    if method == "removeCloud" { return s.remove_cmd(CLOUD, args) }
+    if method == "removeSurface" { return s.remove_cmd(SURFACE, args) }
+    if method == "setFlow" { return s.profile_cmd(true, args) }
+    if method == "setPrecip" { return s.profile_cmd(false, args) }
+    if method == "transition" { return s.transition_cmd(args, tick) }
+    if method == "strike" { return s.strike_cmd(args, tick) }
+    ack_err(UNSUP, "method", 0u32)
+}
+
+// ============================================================================
+// Declarative Config, Entity Component & Preset Ingestion
+// ============================================================================
+
+@deterministic
+pub fn AtmosphereState.apply_global_region(mut s: AtmosphereState, g: GlobalRegionConfig) {
+    let b = packet_at(s.p.view_of(), REGION, 0u64)
+    let mask = s.p[b][2u64].to_u32()
+    if g.density is .Some(v)    { s.p[b + 9u64][0u64] = v; mask = mask | RBIT_DENSITY }
+    if g.extinction is .Some(v) { s.p[b + 9u64][1u64] = v; mask = mask | RBIT_EXTINCTION }
+    if g.wind is .Some(v) {
+        s.p[b + 4u64][0u64] = v[0u64]; s.p[b + 4u64][1u64] = v[1u64]; s.p[b + 4u64][2u64] = v[2u64]
+        mask = mask | RBIT_WIND
+    }
+    if g.coverage is .Some(v)   { s.p[b + 8u64][3u64] = v; mask = mask | RBIT_COVERAGE }
+    if g.rain is .Some(v)       { s.p[b + 8u64][0u64] = v; mask = mask | RBIT_RAIN }
+    if g.snow is .Some(v)       { s.p[b + 8u64][1u64] = v; mask = mask | RBIT_SNOW }
+    if g.direct is .Some(v)     { s.p[b + 9u64][2u64] = v; mask = mask | RBIT_DIRECT }
+    if g.ambient is .Some(v)    { s.p[b + 9u64][3u64] = v; mask = mask | RBIT_AMBIENT }
+    if g.hail is .Some(v)       { s.p[b + 8u64][2u64] = v; mask = mask | RBIT_HAIL }
+    if g.gust is .Some(v) {
+        s.p[b + 5u64][0u64] = v[0u64]; s.p[b + 5u64][1u64] = v[1u64]; s.p[b + 5u64][2u64] = v[2u64]
+        mask = mask | RBIT_GUST
+    }
+    if g.turbulence is .Some(v) { s.p[b + 5u64][3u64] = v; mask = mask | RBIT_TURBULENCE }
+    if g.scale is .Some(v)      { s.p[b + 6u64][0u64] = v; mask = mask | RBIT_SCALE }
+    if g.period is .Some(v)     { s.p[b + 4u64][3u64] = v; mask = mask | RBIT_PERIOD }
+    s.p[b][2u64] = mask.to_f32()
+    if g.precip is .Some(p) { s.apply_precip_to_row(b, p) }
+}
+
+@deterministic
+priv fn AtmosphereState.apply_flow_to_row(mut s: AtmosphereState, b: u64, f: FlowConfig) {
+    let l = v3_length(f.axis)
+    let axis = if l >= 0.00001f32 { v3_scale(f.axis, 1.0f32 / l) } else { [0.0f32, 1.0f32, 0.0f32] }
+    s.p[b + 6u64][1u64] = f.radial
+    s.p[b + 6u64][2u64] = f.swirl
+    s.p[b + 6u64][3u64] = f.radius
+    s.p[b + 7u64] = row(axis, f.falloff)
+}
+
+@deterministic
+priv fn AtmosphereState.apply_precip_to_row(mut s: AtmosphereState, b: u64, p: PrecipConfig) {
+    s.p[b + 10u64] = row(p.size, p.impact)
+    s.p[b + 11u64] = row(p.speed, p.splash)
+    s.p[b + 12u64] = row(p.response, 1.0f32)
+}
+
+pub fn AtmosphereState.apply_region_config(mut s: AtmosphereState, cfg: RegionConfig) fails { AtmosphereError } {
+    if s.n[REGION].to_u64() >= CAP + 1u64 && s.find(REGION, cfg.id) is .None {
+        fail atmo_err("atmosphere supports at most 1000000 local regions")
+    }
+    let r = Vec.filled<[f32; 4]>(13u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let rs = r.items.slice_mut(0u64, 13u64)
+    init_row(REGION, mut rs, cfg.id)
+    r[0u64][1u64] = cfg.shape.to_f32()
+    r[0u64][3u64] = cfg.priority.to_f32()
+    r[1u64] = row(cfg.center, cfg.fade)
+    r[2u64] = row(cfg.radii, s.feature(cfg.id, 0u32).to_f32())
+    r[3u64] = cfg.rotation
+    let mask: u32 = 0u32
+    if cfg.density is .Some(v)    { r[9u64][0u64] = v; mask = mask | RBIT_DENSITY }
+    if cfg.extinction is .Some(v) { r[9u64][1u64] = v; mask = mask | RBIT_EXTINCTION }
+    if cfg.wind is .Some(v) {
+        r[4u64][0u64] = v[0u64]; r[4u64][1u64] = v[1u64]; r[4u64][2u64] = v[2u64]
+        mask = mask | RBIT_WIND
+    }
+    if cfg.coverage is .Some(v)   { r[8u64][3u64] = v; mask = mask | RBIT_COVERAGE }
+    if cfg.rain is .Some(v)       { r[8u64][0u64] = v; mask = mask | RBIT_RAIN }
+    if cfg.snow is .Some(v)       { r[8u64][1u64] = v; mask = mask | RBIT_SNOW }
+    if cfg.direct is .Some(v)     { r[9u64][2u64] = v; mask = mask | RBIT_DIRECT }
+    if cfg.ambient is .Some(v)    { r[9u64][3u64] = v; mask = mask | RBIT_AMBIENT }
+    if cfg.hail is .Some(v)       { r[8u64][2u64] = v; mask = mask | RBIT_HAIL }
+    if cfg.gust is .Some(v) {
+        r[5u64][0u64] = v[0u64]; r[5u64][1u64] = v[1u64]; r[5u64][2u64] = v[2u64]
+        mask = mask | RBIT_GUST
+    }
+    if cfg.turbulence is .Some(v) { r[5u64][3u64] = v; mask = mask | RBIT_TURBULENCE }
+    if cfg.scale is .Some(v)      { r[6u64][0u64] = v; mask = mask | RBIT_SCALE }
+    if cfg.period is .Some(v)     { r[4u64][3u64] = v; mask = mask | RBIT_PERIOD }
+    r[0u64][2u64] = mask.to_f32()
+    if s.find(REGION, cfg.id) is .Some(prev) { s.delete_row(REGION, prev) }
+    s.insert_row(REGION, r.view_of())
+    if s.find(REGION, cfg.id) is .Some(slot) {
+        let b = packet_at(s.p.view_of(), REGION, slot)
+        if cfg.flow is .Some(f) { s.apply_flow_to_row(b, f) }
+        if cfg.precip is .Some(p) { s.apply_precip_to_row(b, p) }
+    }
+    if cfg.attach is .Some(target) {
+        let _ = s.attach_direct(REGION, cfg.id, .Some(target.clone()), cfg.attach_offset, AttachFlags { orient: cfg.attach_orient, available: true })
+    }
+}
+
+pub fn AtmosphereState.apply_cloud_config(mut s: AtmosphereState, cfg: CloudConfig) fails { AtmosphereError } {
+    if s.n[CLOUD].to_u64() >= CAP && s.find(CLOUD, cfg.id) is .None {
+        fail atmo_err("atmosphere supports at most 1000000 cloud volumes")
+    }
+    let r = Vec.filled<[f32; 4]>(6u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let rs = r.items.slice_mut(0u64, 6u64)
+    init_row(CLOUD, mut rs, cfg.id)
+    r[0u64][1u64] = cfg.shape.to_f32()
+    r[0u64][2u64] = s.feature(cfg.id, cfg.seed).to_f32()
+    r[0u64][3u64] = cfg.layer.to_f32()
+    r[1u64] = row(cfg.center, cfg.coverage)
+    r[2u64] = row(cfg.extent, cfg.density)
+    r[3u64] = [cfg.anvil, cfg.erosion, cfg.softness, cfg.deformation]
+    r[4u64] = row(cfg.drift, cfg.shadow)
+    r[5u64] = [if cfg.procedural { 1.0f32 } else { 0.0f32 }, cfg.seed.to_f32(), 1.0f32, 0.0f32]
+    if s.find(CLOUD, cfg.id) is .Some(prev) { s.delete_row(CLOUD, prev) }
+    s.insert_row(CLOUD, r.view_of())
+    if s.rebuilds < 4_294_967_295u32 { s.rebuilds += 1u32 }
+    if cfg.attach is .Some(target) {
+        let _ = s.attach_direct(CLOUD, cfg.id, .Some(target.clone()), cfg.attach_offset, AttachFlags { orient: false, available: true })
+    }
+}
+
+pub fn AtmosphereState.apply_surface_config(mut s: AtmosphereState, cfg: SurfaceConfig) fails { AtmosphereError } {
+    if s.n[SURFACE].to_u64() >= CAP && s.find(SURFACE, cfg.id) is .None {
+        fail atmo_err("atmosphere supports at most 1000000 surface receivers")
+    }
+    let r = Vec.filled<[f32; 4]>(4u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let rs = r.items.slice_mut(0u64, 4u64)
+    init_row(SURFACE, mut rs, cfg.id)
+    r[0u64] = row(cfg.center, cfg.id.to_f32())
+    r[1u64] = row(cfg.radii, if cfg.shelter { 1.0f32 } else { 0.0f32 })
+    r[2u64] = cfg.rotation
+    r[3u64] = [cfg.wetness, cfg.standing, cfg.snow_cover, 0.0f32]
+    if s.find(SURFACE, cfg.id) is .Some(prev) { s.delete_row(SURFACE, prev) }
+    s.insert_row(SURFACE, r.view_of())
+    if cfg.attach is .Some(target) {
+        let _ = s.attach_direct(SURFACE, cfg.id, .Some(target.clone()), cfg.attach_offset, AttachFlags { orient: cfg.attach_orient, available: true })
+    }
+}
+
+pub fn AtmosphereState.apply_strike_config(mut s: AtmosphereState, cfg: StrikeConfig) fails { AtmosphereError } {
+    let ack = s.strike_raw(
+        cfg.id, cfg.start_tick, cfg.point, cfg.height, cfg.intensity, cfg.attack,
+        cfg.decay, cfg.seed, cfg.listener, cfg.speed, cfg.cue, cfg.light_lumens,
+        cfg.light_radius, 0u32,
+    )
+    if ack.is_err() {
+        fail atmo_err("invalid atmosphere strike")
+    }
+}
+
+priv fn compute_mask(obj: std.json.Value, defs: Vec<FieldDef>) -> u32 {
+    let mask: u32 = 0u32
+    for i in 0u64..defs.len() {
+        if jhas(obj, defs[i].name) {
+            mask = mask | (1u32 << i.to_u32())
+        }
+    }
+    mask
+}
+
+/// Load a built-in embedded preset (`"harbour"` or `"mountain"`) directly into state.
+pub fn AtmosphereState.apply_builtin_preset(mut s: AtmosphereState, name: str) fails { AtmosphereError } {
+    let raw = if name == "harbour" {
+        PRESET_HARBOUR
+    } else if name == "mountain" {
+        PRESET_MOUNTAIN
+    } else {
+        fail atmo_err("unknown atmosphere preset (expected harbour or mountain)")
+    }
+    let doc = parse_json_str(raw)?
+    let poses = PoseTable.new()
+    if jget(doc, "configure") is .Some(cfg) {
+        let ack = s.dispatch_command("configure", cfg, 0u32, poses)
+        if ack.is_err() { fail atmo_err("preset configure rejected") }
+    }
+    if jget(doc, "region") is .Some(reg) {
+        if arg_bool(reg, "active", true) {
+            let r = jclone(reg)
+            let mask = compute_mask(r, region_fields())
+            jset(mut r, "mask", ju32(mask))
+            let _ = s.dispatch_command("setRegion", r, 0u32, poses)
+            let rid = jget(reg, "id") ?? ju32(1u32)
+            if jget(doc, "precip") is .Some(precip) {
+                let p = jclone(precip)
+                jset(mut p, "id", jclone(rid))
+                let _ = s.dispatch_command("setPrecip", p, 0u32, poses)
+            }
+            if jget(doc, "flow") is .Some(fl) {
+                let f = jclone(fl)
+                jset(mut f, "id", jclone(rid))
+                let _ = s.dispatch_command("setFlow", f, 0u32, poses)
+            }
+        }
+    }
+    let cloud_keys: [str; 2] = ["cloud", "upper"]
+    for ci in 0u64..2u64 {
+        if jget(doc, cloud_keys[ci]) is .Some(cl) {
+            if arg_bool(cl, "active", true) {
+                let c = jclone(cl)
+                let mask = compute_mask(c, cloud_fields())
+                jset(mut c, "mask", ju32(mask))
+                let _ = s.dispatch_command("setCloud", c, 0u32, poses)
+            }
+        }
+    }
+    let surf_keys: [str; 3] = ["open", "shed", "covered"]
+    for si in 0u64..3u64 {
+        if jget(doc, surf_keys[si]) is .Some(sf) {
+            let sv = jclone(sf)
+            let mask = compute_mask(sv, surface_fields())
+            jset(mut sv, "mask", ju32(mask))
+            let _ = s.dispatch_command("setSurface", sv, 0u32, poses)
+        }
+    }
+}
+
+pub fn AtmosphereState.apply_config_and_entities(
+    mut s: AtmosphereState,
+    cfg: AtmosphereConfig,
+    project: AtmosphereProjectView,
+) fails { AtmosphereError } {
+    s.optics = cfg.optics
+    s.sky_clouds = cfg.sky_clouds
+    let ack = s.configure_raw(
+        cfg.seed, cfg.center, cfg.span, cfg.resolution, cfg.fade, cfg.lanes,
+        cfg.wind_axis, cfg.effects, cfg.flash_gain, cfg.layers,
+    )
+    if ack.is_err() { fail atmo_err("atmosphere.configure failed") }
+    s.active = cfg.active
+
+    if cfg.preset is .Some(pname) {
+        s.apply_builtin_preset(pname)?
+        s.active = cfg.active
+        s.p[3u64] = [cfg.effects.to_f32(), cfg.flash_gain, 0.0f32, cfg.layers.to_f32()]
+    }
+    if cfg.global is .Some(g) { s.apply_global_region(g) }
+    for i in 0u64..cfg.regions.len() { s.apply_region_config(cfg.regions[i])? }
+    for i in 0u64..cfg.clouds.len() { s.apply_cloud_config(cfg.clouds[i])? }
+    for i in 0u64..cfg.surfaces.len() { s.apply_surface_config(cfg.surfaces[i])? }
+    for i in 0u64..cfg.strikes.len() { s.apply_strike_config(cfg.strikes[i])? }
+
+    for i in 0u64..project.entities.len() {
+        let ent = project.entities[i]
+        let t0 = ent.translation
+        let t1 = ent.rotation
+        if ent.weather_region is .Some(comp) {
+            comp.validate()?
+            let center = v3_add(t0, if comp.orient { rotate_by(comp.offset, t1) } else { comp.offset })
+            let rcfg = RegionConfig {
+                id: comp.id, center, radii: comp.radii,
+                rotation: if comp.orient { t1 } else { ROT_IDENTITY },
+                shape: comp.shape, priority: comp.priority, fade: comp.fade,
+                density: comp.density, extinction: comp.extinction, wind: comp.wind,
+                coverage: comp.coverage, rain: comp.rain, snow: comp.snow, direct: comp.direct,
+                ambient: comp.ambient, hail: comp.hail, gust: comp.gust,
+                turbulence: comp.turbulence, scale: comp.scale, period: comp.period,
+                flow: comp.flow, precip: comp.precip,
+                attach: if comp.follow { .Some(ent.id.clone()) } else { .None },
+                attach_offset: comp.offset, attach_orient: comp.orient,
+            }
+            s.apply_region_config(rcfg)?
+        }
+        if ent.cloud_volume is .Some(comp) {
+            comp.validate()?
+            let ccfg = CloudConfig {
+                id: comp.id, center: v3_add(t0, comp.offset), extent: comp.extent,
+                shape: comp.shape, seed: comp.seed, coverage: comp.coverage,
+                density: comp.density, anvil: comp.anvil, erosion: comp.erosion,
+                softness: comp.softness, deformation: comp.deformation, drift: comp.drift,
+                shadow: comp.shadow, procedural: comp.procedural, layer: comp.layer,
+                attach: if comp.follow { .Some(ent.id.clone()) } else { .None },
+                attach_offset: comp.offset,
+            }
+            s.apply_cloud_config(ccfg)?
+        }
+        if ent.surface_receiver is .Some(comp) {
+            comp.validate()?
+            let center = v3_add(t0, if comp.orient { rotate_by(comp.offset, t1) } else { comp.offset })
+            let scfg = SurfaceConfig {
+                id: comp.id, center, radii: comp.radii,
+                rotation: if comp.orient { t1 } else { ROT_IDENTITY },
+                wetness: comp.wetness, standing: comp.standing, snow_cover: comp.snow_cover,
+                shelter: comp.shelter,
+                attach: if comp.follow { .Some(ent.id.clone()) } else { .None },
+                attach_offset: comp.offset, attach_orient: comp.orient,
+            }
+            s.apply_surface_config(scfg)?
+        }
+        if ent.lightning_anchor is .Some(comp) {
+            comp.validate()?
+            let ecfg = StrikeConfig {
+                id: comp.id, start_tick: comp.start_tick, point: v3_add(t0, comp.offset),
+                height: comp.height, intensity: comp.intensity, attack: comp.attack,
+                decay: comp.decay, seed: comp.seed, listener: [0.0f32, 0.0f32, 0.0f32],
+                speed: comp.speed, cue: comp.cue, light_lumens: comp.light_lumens,
+                light_radius: comp.light_radius,
+            }
+            s.apply_strike_config(ecfg)?
+        }
+    }
+}

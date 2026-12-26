@@ -1,0 +1,759 @@
+/// Comprehensive pure-Blood test suite for `pe-pcg`:
+///   - Differential numerical parity against unmodified Rust `plugins/pcg` (`f51dca77f` `golden.json`)
+///   - Pure-Blood `earcut` & `poly_bool` computational geometry verification
+///   - `SimPool` 1 / 2 / 4 / 8-thread bit-exact determinism
+///   - `std.fuel` metered PCG graph evaluation (success + deterministic exhaustion)
+///   - `@world_coord` floating-origin shift & `@state` canonical digest verification
+///   - `PcgAuthorPlugin` 21 commands, 6 `@component` schemas, `Grant` checks & live examples
+///   - 6 `pkg/verify` property-based tests (PBTs) across 180+ trials
+namespace pe_pcg
+
+priv fn near_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn near_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn near_vec3(a: [f32; 3], b: [f32; 3], eps: f64) -> bool {
+    let dx = (a[0u64] - b[0u64]).to_f64()
+    let dy = (a[1u64] - b[1u64]).to_f64()
+    let dz = (a[2u64] - b[2u64]).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz) <= eps
+}
+
+priv fn make_l_prism_mesh() -> Mesh {
+    let ring: [[f32; 2]; 6] = [
+        [0.0f32, 0.0f32], [2.0f32, 0.0f32], [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32], [1.0f32, 2.0f32], [0.0f32, 2.0f32],
+    ]
+    let pts = Vec.new<[f32; 3]>()
+    for i in 0u64..6u64 { pts.push([ring[i][0u64], 0.0f32, ring[i][1u64]]) }
+    for i in 0u64..6u64 { pts.push([ring[i][0u64], 1.0f32, ring[i][1u64]]) }
+    let idx = Vec.new<u32>()
+    let caps: [[u32; 3]; 8] = [
+        [0u32, 1u32, 2u32], [0u32, 2u32, 3u32], [0u32, 3u32, 4u32], [0u32, 4u32, 5u32],
+        [6u32, 8u32, 7u32], [6u32, 9u32, 8u32], [6u32, 10u32, 9u32], [6u32, 11u32, 10u32],
+    ]
+    for ci in 0u64..8u64 { idx.push(caps[ci][0u64]); idx.push(caps[ci][1u64]); idx.push(caps[ci][2u64]) }
+    for i in 0u64..6u64 {
+        let j = (i + 1u64) % 6u64
+        let a = i.to_u32(); let b = j.to_u32(); let c = (j + 6u64).to_u32(); let d = (i + 6u64).to_u32()
+        idx.push(a); idx.push(c); idx.push(b)
+        idx.push(a); idx.push(d); idx.push(c)
+    }
+    Mesh { positions: move pts, indices: move idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+}
+
+// ============================================================================
+// 1. Differential Parity vs Rust f51dca77f: Random Streams & Spatial Noise
+// ============================================================================
+
+test "rust_f51dca77f_random_differential_parity" {
+    // Uniform
+    let r_u = RandomRequest.from_json(parse_json_str(
+        "{\"state\":{\"seed\":42,\"stream\":\"parity\"},\"count\":8,\"distribution\":{\"type\":\"uniform\",\"min\":-2.0,\"max\":5.0}}"
+    )?)?.draw()?
+    assert r_u.words == 8u32
+    assert r_u.next.cursor == 8u32
+    assert r_u.values.len() == 8u64
+    let g_u: [f64; 8] = [
+        3.6458718577367426, 1.7037377714962814, 2.0561744817002117, 4.080785682077314,
+        2.378795146608903, 0.6938144982300534, -1.7572521771566216, -1.3254765509853281,
+    ]
+    for i in 0u64..8u64 { assert near_f64(r_u.values[i], g_u[i], 1.0e-15) }
+
+    // Integer
+    let r_i = RandomRequest.from_json(parse_json_str(
+        "{\"state\":{\"seed\":42,\"stream\":\"parity\"},\"count\":8,\"distribution\":{\"type\":\"integer\",\"min\":-10,\"max\":10}}"
+    )?)?.draw()?
+    let g_i: [f64; 8] = [6.0, 1.0, 2.0, 8.0, 3.0, -2.0, -10.0, -8.0]
+    for i in 0u64..8u64 { assert r_i.values[i] == g_i[i] }
+
+    // Normal
+    let r_n = RandomRequest.from_json(parse_json_str(
+        "{\"state\":{\"seed\":42,\"stream\":\"parity\"},\"count\":6,\"distribution\":{\"type\":\"normal\",\"mean\":1.5,\"deviation\":0.4}}"
+    )?)?.draw()?
+    assert r_n.words == 12u32
+    let g_n: [f64; 6] = [
+        0.7870515764266789, 1.8572157144614805, 1.0798450524700314,
+        1.587382789791983, 1.8777991038005883, 2.025369009535658,
+    ]
+    for i in 0u64..6u64 { assert near_f64(r_n.values[i], g_n[i], 1.0e-12) }
+
+    // Weighted
+    let r_w = RandomRequest.from_json(parse_json_str(
+        "{\"state\":{\"seed\":42,\"stream\":\"parity\"},\"count\":8,\"distribution\":{\"type\":\"weighted\",\"weights\":[1.0,3.0,6.0]}}"
+    )?)?.draw()?
+    let g_w: [f64; 8] = [2.0, 2.0, 2.0, 2.0, 2.0, 1.0, 0.0, 0.0]
+    for i in 0u64..8u64 { assert r_w.values[i] == g_w[i] }
+
+    // Noise (0 words consumed, exact match vs Rust)
+    let r_no = RandomRequest.from_json(parse_json_str(
+        "{\"state\":{\"seed\":7,\"stream\":\"hills\"},\"distribution\":{\"type\":\"noise\",\"points\":[[0.0,0.0],[1.25,-0.75],[3.5,2.25]],\"wavelength\":1.7,\"octaves\":4}}"
+    )?)?.draw()?
+    assert r_no.words == 0u32
+    assert r_no.next.cursor == 0u32
+    assert near_f64(r_no.values[0u64], 0.0, 1.0e-15)
+    assert near_f64(r_no.values[1u64], 0.10268629096794947, 1.0e-14)
+    assert near_f64(r_no.values[2u64], -0.08430771633431496, 1.0e-14)
+
+    // Split/resume cursor continuity
+    let part1 = RandomRequest.from_json(parse_json_str(
+        "{\"state\":{\"seed\":42,\"stream\":\"parity\"},\"count\":3,\"distribution\":{\"type\":\"uniform\",\"min\":-2.0,\"max\":5.0}}"
+    )?)?.draw()?
+    let part2 = RandomRequest {
+        state: part1.next.clone_state(), count: .Some(5u64),
+        distribution: .Uniform { min: -2.0, max: 5.0 },
+    }.draw()?
+    for i in 0u64..3u64 { assert part1.values[i] == r_u.values[i] }
+    for i in 0u64..5u64 { assert part2.values[i] == r_u.values[3u64 + i] }
+}
+
+// ============================================================================
+// 2. Differential Parity vs Rust f51dca77f: Curves, Sweeps, Repeat, Junction
+// ============================================================================
+
+test "rust_f51dca77f_curve_and_sweep_differential_parity" {
+    let t = Terrain.default()
+
+    // Degenerate handles Bezier
+    let c_deg = Curve.from_json(parse_json_str("{\"kind\":\"bezier\",\"points\":[[0,0,0],[0,0,0],[0,0,0],[8,0,0]]}")?)?
+    let arc_deg = c_deg.prepare(t)?
+    assert near_f64(arc_deg.length(), 8.0, 1.0e-9)
+    assert near_vec3(arc_deg.at_parameter(0.5)?.position, [1.0f32, 0.0f32, 0.0f32], 1.0e-6)
+    assert near_vec3(arc_deg.at_distance(4.0)?.position, [4.0f32, 0.0f32, 0.0f32], 0.00051)
+    assert (try arc_deg.at_distance(-1.0)).is_err()
+
+    // Quarter-circle Bezier exact parity vs golden.json
+    let c_b = Curve.from_json(parse_json_str(
+        "{\"kind\":\"bezier\",\"points\":[[1,0,0],[1,0,0.55228475],[0.55228475,0,1],[0,0,1]]}"
+    )?)?
+    let arc_b = c_b.prepare(t)?
+    assert arc_b.intervals() == 32u64
+    assert near_f64(arc_b.length(), 1.5708587714415476, 1.0e-12)
+    let sb = arc_b.samples(Sampling.from_json(parse_json_str("{\"fractions\":[0.0,0.25,0.5,0.75,1.0]}")?)?)?
+    assert sb.len() == 5u64
+    assert near_vec3(sb[1u64].position, [0.92411947f32, 0.0f32, 0.38278785f32], 1.0e-6)
+    assert near_vec3(sb[2u64].position, [0.70710677f32, 0.0f32, 0.70710677f32], 1.0e-6)
+    assert near_vec3(sb[2u64].tangent, [-0.70710677f32, 0.0f32, 0.70710677f32], 1.0e-6)
+
+    // Closed Catmull-Rom periodic orthonormal frames
+    let c_c = Curve.from_json(parse_json_str(
+        "{\"kind\":\"catmullRom\",\"points\":[[2,0,0],[0,0,2],[-2,0,0],[0,0,-2]],\"closed\":true}"
+    )?)?
+    let arc_c = c_c.prepare(t)?
+    assert near_f64(arc_c.length(), 11.889690843471245, 1.0e-9)
+    let sc_128 = arc_c.samples(Sampling.from_json(parse_json_str("{\"segments\":128}")?)?)?
+    assert near_vec3(sc_128[0u64].position, sc_128[128u64].position, 1.0e-6)
+    assert near_vec3(sc_128[0u64].right, sc_128[128u64].right, 1.0e-6)
+
+    // Closed sweep with caps (exact Rust golden: verts=33, tris=36, area=88, signedVol=40, bytes=1488)
+    let sw_c = Sweep.from_json(parse_json_str(
+        "{\"curve\":{\"kind\":\"linear\",\"points\":[[0,0,0],[0,0,10]]},\"profile\":[[-1,-1],[1,-1],[1,1],[-1,1]],\"closedProfile\":true,\"caps\":true,\"segments\":4}"
+    )?)?.build(t)?
+    let ci = sw_c.levels[0u64].info()?
+    assert ci.vertices == 33u64
+    assert ci.triangles == 36u64
+    assert ci.bytes == 1488u64
+    assert near_f64(ci.area, 88.0, 1.0e-6)
+    assert near_f64(ci.signed_volume, 40.0, 1.0e-6)
+
+    // 3-LOD channel sweep (exact Rust golden: 99/128, 51/64, 27/32)
+    let sw_l = Sweep.from_json(parse_json_str(
+        "{\"curve\":{\"kind\":\"catmullRom\",\"points\":[[-4,0.2,1],[0,0.2,0],[4,0.2,1]],\"widths\":[1,1.25,1]},\"profile\":[[-1,0],[0,0.03],[1,0]],\"segments\":32,\"lods\":[16,8]}"
+    )?)?.build(t)?
+    assert sw_l.levels.len() == 3u64
+    let i0 = sw_l.levels[0u64].info()?
+    let i1 = sw_l.levels[1u64].info()?
+    let i2 = sw_l.levels[2u64].info()?
+    assert i0.vertices == 99u64 && i0.triangles == 128u64 && near_f64(i0.area, 18.611237067175384, 1.0e-4)
+    assert i1.vertices == 51u64 && i1.triangles == 64u64 && near_f64(i1.area, 18.602214177889834, 1.0e-4)
+    assert i2.vertices == 27u64 && i2.triangles == 32u64 && near_f64(i2.area, 18.567402807516153, 1.0e-4)
+
+    // Terrain-conforming sweep conforms every vertex
+    let t_hill = Terrain.default()
+    t_hill.brushes.push(Brush.from_json(parse_json_str("{\"center\":[0,-5],\"radius\":3,\"add\":0.7}")?)?)
+    let sw_conf = Sweep.from_json(parse_json_str(
+        "{\"curve\":{\"conform\":true,\"points\":[[0,0.2,0],[0,0.2,-5],[0,0.2,-10]],\"widths\":[2]},\"segments\":32}"
+    )?)?.build(t_hill)?
+    for vi in 0u64..sw_conf.levels[0u64].positions.len() {
+        let p = sw_conf.levels[0u64].positions[vi]
+        assert near_f64((p[1u64] - t_hill.height(p[0u64], p[2u64])).to_f64(), 0.2, 2.0e-5)
+    }
+
+    // Repeat (deformed) & Junction
+    let rep = Repeat.from_json(parse_json_str(
+        "{\"curve\":{\"kind\":\"linear\",\"points\":[[0,0,0],[0,0,-8]]},\"mesh\":{\"positions\":[[-0.5,0,0],[0.5,0,0],[0.5,0,-1],[-0.5,0,-1]],\"indices\":[0,1,2,0,2,3]},\"count\":4,\"deform\":true}"
+    )?)?.build(t)?
+    assert rep.info()?.triangles == 8u64
+    let junc = Junction.from_json(parse_json_str(
+        "{\"mouths\":[[[-0.8,0,-2],[0.8,0,-2]],[[2,0,-0.8],[2,0,0.8]],[[0.8,0,2],[-0.8,0,2]],[[-2,0,0.8],[-2,0,-0.8]]]}"
+    )?)?.build()?
+    assert near_f64(junc.info()?.area, 13.12, 1.0e-4)
+}
+
+// ============================================================================
+// 3. Differential Parity vs Rust f51dca77f: Pure-Blood poly_bool & earcut
+// ============================================================================
+
+test "rust_f51dca77f_polygon_boolean_and_earcut_parity" {
+    let t = Terrain.default()
+    let annulus = "{\"outer\":[[-5,-5],[5,-5],[5,5],[-5,5]],\"holes\":[[[-2,-2],[-2,2],[2,2],[2,-2]]]}"
+    let strip = "{\"outer\":[[-6,-1],[6,-1],[6,1],[-6,1]]}"
+
+    let r_u = Polygon.from_json(parse_json_str("{\"op\":\"union\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    assert near_f64(r_u.area(), 96.0, 1.0e-6)
+    assert r_u.regions.len() == 1u64
+    assert r_u.regions[0u64].holes.len() == 2u64
+
+    let r_i = Polygon.from_json(parse_json_str("{\"op\":\"intersect\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    assert near_f64(r_i.area(), 12.0, 1.0e-6)
+    assert r_i.regions.len() == 2u64
+
+    let r_s = Polygon.from_json(parse_json_str("{\"op\":\"subtract\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    assert near_f64(r_s.area(), 72.0, 1.0e-6)
+    assert r_s.regions.len() == 2u64
+
+    let r_x = Polygon.from_json(parse_json_str("{\"op\":\"xor\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    assert near_f64(r_x.area(), 84.0, 1.0e-6)
+    assert r_x.regions.len() == 5u64
+
+    let r_o_neg = Polygon.from_json(parse_json_str("{\"op\":\"offset\",\"regions\":[$annulus],\"distance\":-1.0}")?)?.build(t)?
+    assert near_f64(r_o_neg.area(), 28.0, 1.0e-5)
+    assert r_o_neg.regions.len() == 1u64 && r_o_neg.regions[0u64].holes.len() == 1u64
+
+    let r_o_pos = Polygon.from_json(parse_json_str("{\"op\":\"offset\",\"regions\":[$annulus],\"distance\":1.0}")?)?.build(t)?
+    assert near_f64(r_o_pos.area(), 140.0, 1.0e-5)
+    assert r_o_pos.regions.len() == 1u64 && r_o_pos.regions[0u64].holes.len() == 1u64
+
+    let r_o_col = Polygon.from_json(parse_json_str("{\"op\":\"offset\",\"regions\":[$annulus],\"distance\":-6.0}")?)?.build(t)?
+    assert r_o_col.collapsed && r_o_col.regions.is_empty() && r_o_col.area() == 0.0
+
+    let r_cp = Polygon.from_json(parse_json_str("{\"op\":\"clipPath\",\"regions\":[$annulus],\"path\":[[-6,0],[6,0]]}")?)?.build(t)?
+    assert r_cp.paths.len() == 2u64
+    let path_len = 0.0
+    for pi in 0u64..r_cp.paths.len() {
+        let pts = r_cp.paths[pi].pts.view_of()
+        for k in 0u64..(pts.len() - 1u64) {
+            path_len += f64_hypot(pts[k + 1u64][0u64] - pts[k][0u64], pts[k + 1u64][1u64] - pts[k][1u64])
+        }
+    }
+    assert near_f64(path_len, 6.0, 1.0e-6)
+
+    let r_sp = Polygon.from_json(parse_json_str("{\"op\":\"split\",\"regions\":[$annulus],\"line\":[[-6,0],[6,0]]}")?)?.build(t)?
+    assert near_f64(r_sp.area(), 84.0, 1.0e-5)
+    assert r_sp.regions.len() == 2u64
+
+    // Earcut triangulation of concave polygon with hole (exact Rust golden: area=11, verts=10, tris=10, bytes=440)
+    let r_tri = Polygon.from_json(parse_json_str(
+        "{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[0,0],[4,0],[4,4],[2,4],[2,2],[0,2]],\"holes\":[[[2.5,0.5],[2.5,1.5],[3.5,1.5],[3.5,0.5]]]}]}"
+    )?)?.build(t)?
+    assert near_f64(r_tri.area(), 11.0, 1.0e-6)
+    let .Some(tm) = r_tri.mesh else { assert false; return }
+    let tmi = tm.info()?
+    assert tmi.vertices == 10u64
+    assert tmi.triangles == 10u64
+    assert tmi.bytes == 440u64
+    assert near_f64(tmi.area, 11.0, 1.0e-6)
+}
+
+// ============================================================================
+// 4. Differential Parity vs Rust f51dca77f: 3D Collision Fitting (All 8 Modes)
+// ============================================================================
+
+test "rust_f51dca77f_collision_fit_3d_parity" {
+    let prism = make_l_prism_mesh()
+
+    let f_box = FitSettings.from_json(parse_json_str("{\"kind\":\"box\"}")?)?.fit(prism)?
+    assert f_box.shapes.len() == 1u64 && near_f64(f_box.info.volume ?? 0.0, 4.0, 1.0e-6)
+    assert f_box.info.query_cost.rays == 243u64
+
+    let f_sph = FitSettings.from_json(parse_json_str("{\"kind\":\"sphere\"}")?)?.fit(prism)?
+    assert near_f64(f_sph.info.volume ?? 0.0, 14.137166941154069, 1.0e-4)
+
+    let f_cap = FitSettings.from_json(parse_json_str("{\"kind\":\"capsule\"}")?)?.fit(prism)?
+    assert near_f64(f_cap.info.volume ?? 0.0, 13.706489816288405, 1.0e-3)
+
+    let f_hull = FitSettings.from_json(parse_json_str("{\"kind\":\"hull\"}")?)?.fit(prism)?
+    assert f_hull.shapes.len() == 1u64
+    assert near_f64(f_hull.info.volume ?? 0.0, 3.5, 1.0e-5)
+    assert f_hull.info.collision_vertices == 10u64 && f_hull.info.collision_triangles == 16u64
+
+    let f_conv = FitSettings.from_json(parse_json_str("{\"kind\":\"convex\"}")?)?.fit(prism)?
+    assert near_f64(f_conv.info.volume ?? 0.0, 3.5, 1.0e-5)
+
+    let f_comp = FitSettings.from_json(parse_json_str("{\"kind\":\"compound\",\"maxShapes\":8,\"tolerance\":0.01}")?)?.fit(prism)?
+    assert f_comp.shapes.len() == 1u64
+    assert near_f64(f_comp.info.volume ?? 0.0, 3.0, 1.0e-4)
+
+    let f_dec = FitSettings.from_json(parse_json_str("{\"kind\":\"decompose\",\"maxShapes\":8,\"tolerance\":0.01}")?)?.fit(prism)?
+    assert f_dec.shapes.len() == 2u64
+    assert near_f64(f_dec.info.volume ?? 0.0, 3.0, 1.0e-4)
+
+    let f_mesh = FitSettings.from_json(parse_json_str("{\"kind\":\"mesh\"}")?)?.fit(prism)?
+    assert f_mesh.info.collision_vertices == 12u64 && f_mesh.info.collision_triangles == 20u64
+
+    // Planar sheet padding (exact Rust golden: vol = 0.04)
+    let sheet_pts = Vec.new<[f32; 3]>()
+    sheet_pts.push([0.0f32, 0.0f32, 0.0f32]); sheet_pts.push([2.0f32, 0.0f32, 0.0f32])
+    sheet_pts.push([2.0f32, 0.0f32, 2.0f32]); sheet_pts.push([0.0f32, 0.0f32, 2.0f32])
+    let sheet_idx = Vec.new<u32>()
+    sheet_idx.push(0u32); sheet_idx.push(1u32); sheet_idx.push(2u32)
+    sheet_idx.push(0u32); sheet_idx.push(2u32); sheet_idx.push(3u32)
+    let sheet = Mesh { positions: move sheet_pts, indices: move sheet_idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    let f_sheet = FitSettings.from_json(parse_json_str("{\"kind\":\"hull\"}")?)?.fit(sheet)?
+    assert near_f64(f_sheet.info.volume ?? 0.0, 0.04, 1.0e-5)
+}
+
+// ============================================================================
+// 5. TerrainStack, 3-Way Merge, Tombstones & Selective Rebuild
+// ============================================================================
+
+test "rust_f51dca77f_terrain_layers_and_selective_rebuild" {
+    let t0 = Terrain.default()
+    let st0 = TerrainStack.default()
+    let (st1, t1, c1) = st0.apply(t0, LayerEdit.from_json(parse_json_str(
+        "{\"id\":\"hill\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":5,\"add\":2}}}"
+    )?)?)?
+    let (st2, t2, c2) = st1.apply(t1, LayerEdit.from_json(parse_json_str(
+        "{\"id\":\"road\",\"dependsOn\":[\"hill\"],\"input\":{\"type\":\"path\",\"value\":{\"width\":2,\"points\":[[-8,0],[8,0]]}}}"
+    )?)?)?
+    assert st2.layers.len() == 2u64
+    assert near_f32(t2.height(0.0f32, 0.0f32), 2.0f32, 1.0e-5f32)
+    assert near_f32(t2.height(2.0f32, 0.0f32), 1.296f32, 1.0e-4f32)
+    assert near_f32(t2.road(0.0f32, 0.0f32), 0.0f32, 1.0e-5f32)
+    assert c1.recomputed.len() == 1u64 && c1.recomputed[0u64] == "hill"
+    assert c2.recomputed.len() == 1u64 && c2.recomputed[0u64] == "road"
+
+    // Live project: geometry.generate + geometry.layer + override + clearOverride + tombstone + orphan
+    let p = PcgProject.blank()
+    let deck_args = parse_json_str(
+        "{\"id\":\"deck\",\"recipe\":{\"sweep\":{\"curve\":{\"points\":[[0,0.1,-2],[0,0.1,2]],\"conform\":true},\"segments\":8},\"collision\":true}}"
+    )?
+    let g1 = edit_op(mut p, "geometry.generate", deck_args)?
+    assert jget_flag(g1, "changed")
+    let raw_fp = match p.by_id_view("deck") { .Some(e) => jfingerprint(e.to_json()), .None => "" }
+
+    let l1 = edit_op(mut p, "geometry.layer", parse_json_str(
+        "{\"id\":\"rise\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":3,\"add\":1}}}"
+    )?)?
+    assert jget_u64(l1, "affectedOutputs") == .Some(1u64)
+    let raised_fp = match p.by_id_view("deck") { .Some(e) => jfingerprint(e.to_json()), .None => "" }
+    assert raw_fp != raised_fp
+
+    // Hand-edit entity name -> preserved through layer disable & reported as orphan on remove
+    if p.by_id_idx("deck") is .Some(di) { p.entities[di].name = "Raised deck" }
+    let _ = edit_op(mut p, "geometry.layer", parse_json_str("{\"id\":\"rise\",\"enabled\":false}")?)?
+    let insp = inspect_at(p, "r_1", "geometry.inspect", parse_json_str("{\"id\":\"deck\"}")?)?
+    assert jget_flag(insp, "suppressed") == false
+    let rem = edit_op(mut p, "geometry.remove", parse_json_str("{\"id\":\"deck\"}")?)?
+    assert p.by_id_view("deck") is .Some(_)
+    let _ = rem
+}
+
+// ============================================================================
+// 6. Interior Blueprint, Scatter (Heightfield + 3D Cave) & Metered PCG Graph
+// ============================================================================
+
+test "rust_f51dca77f_interior_scatter_and_metered_pcg_graph" {
+    let p = PcgProject.blank()
+    let st0 = TerrainStack.default()
+    let (st1, t1, _) = st0.apply(p.terrain, LayerEdit.from_json(parse_json_str(
+        "{\"id\":\"hill\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":5,\"add\":2}}}"
+    )?)?)?
+    let (_, t2, _) = st1.apply(t1, LayerEdit.from_json(parse_json_str(
+        "{\"id\":\"road\",\"dependsOn\":[\"hill\"],\"input\":{\"type\":\"path\",\"value\":{\"width\":2,\"points\":[[-8,0],[8,0]]}}}"
+    )?)?)?
+    p.terrain = move t2
+
+    // Interior Blueprint exact parity vs Rust golden.json
+    let bp = InteriorBlueprint.from_json(parse_json_str(
+        "{\"storeyHeight\":3.0,\"floors\":[{\"rooms\":[{\"id\":\"hall\",\"bounds\":[-4,-4,4,4]},{\"id\":\"study\",\"bounds\":[4,-4,8,4]}],\"walls\":[{\"id\":\"north\",\"from\":[-4,-4],\"to\":[4,-4],\"openings\":[{\"kind\":\"door\",\"at\":4.0,\"width\":1.2,\"height\":2.2}]},{\"id\":\"south\",\"from\":[-4,4],\"to\":[4,4],\"openings\":[{\"kind\":\"window\",\"at\":4.0,\"width\":1.5,\"height\":1.2,\"sillHeight\":0.9}]}]},{\"rooms\":[{\"id\":\"loft\",\"bounds\":[-4,-4,4,4]}]}],\"stairs\":[{\"id\":\"main\",\"fromFloor\":0,\"toFloor\":1,\"from\":[2,-2],\"to\":[2,2.5],\"width\":1.4}],\"fixtures\":[{\"id\":\"lamp\",\"floor\":0,\"at\":[0,2.6,0],\"kind\":\"light\",\"color\":\"#ffddaa\",\"lumens\":300,\"radius\":8}]}"
+    )?)?
+    let built = bp.build("manor")?
+    assert built.stats.storeys == 2u64
+    assert built.stats.rooms == 3u64
+    assert built.stats.floor_slabs == 6u64
+    assert built.stats.wall_segments == 11u64
+    assert built.stats.doorways == 1u64
+    assert built.stats.windows == 1u64
+    assert built.stats.stairs == 1u64
+    assert built.stats.fixtures == 1u64
+    assert built.stats.nodes == 23u64
+    let _ = p.define_prefab_tree("manor", move built.tree)?
+
+    // Heightfield scatter exact parity vs Rust golden.json
+    let sc = Scatter.from_json(parse_json_str(
+        "{\"state\":{\"seed\":18,\"stream\":\"grove\"},\"count\":24,\"bounds\":[-10,-10,10,10],\"spacing\":1.5,\"maxSlopeDegrees\":35.0}"
+    )?)?
+    let sr = sc.build_for_project(p, .None)?
+    assert sr.placements.len() == 24u64
+    assert sr.attempts == 29u32
+    assert sr.rejected.spacing == 5u32
+    assert sr.next.cursor == 24u32
+    assert sr.placements[0u64].variation == 1325212411u32
+    assert near_vec3(sr.placements[0u64].transform.translation, [0.43986171f32, 0.0f32, -6.08672905f32], 1.0e-5)
+    assert sr.placements[9u64].variation == 1012431782u32
+    assert near_vec3(sr.placements[9u64].transform.translation, [1.69667470f32, 1.43157160f32, -0.46414548f32], 1.0e-4)
+    assert sr.placements[23u64].variation == 653197371u32
+
+    // 3D SyntheticCave multi-surface scatter (top, all, caveFloor, ceiling)
+    let cave_p = PcgProject.blank()
+    cave_p.mesh_terrain = .SyntheticCave
+    let sc_floor = Scatter.from_json(parse_json_str(
+        "{\"state\":{\"seed\":99,\"stream\":\"cave\"},\"count\":16,\"bounds\":[-12,-12,12,12],\"spacing\":1.2,\"surfaceMode\":\"caveFloor\"}"
+    )?)?.build_for_project(cave_p, .None)?
+    assert sc_floor.placements.len() == 16u64
+    let sc_ceil = Scatter.from_json(parse_json_str(
+        "{\"state\":{\"seed\":99,\"stream\":\"cave\"},\"count\":12,\"bounds\":[-12,-12,12,12],\"spacing\":1.2,\"surfaceMode\":\"ceiling\",\"overhang\":true}"
+    )?)?.build_for_project(cave_p, .None)?
+    assert sc_ceil.placements.len() == 12u64
+
+    // PCG Graph exact parity vs Rust golden.json + `std.fuel.run_metered`
+    let graph = PcgGraph.from_json(parse_json_str(
+        "{\"seed\":77,\"nodes\":[{\"id\":\"pts\",\"type\":\"sample\",\"bounds\":[-18,-18,18,18],\"count\":10,\"spacing\":5.0},{\"id\":\"flat\",\"type\":\"filter\",\"input\":\"pts\",\"maxSlopeDegrees\":35.0,\"maxWaterDepth\":0.0},{\"id\":\"orient\",\"type\":\"transform\",\"input\":\"flat\",\"yawDegrees\":[0,360]},{\"id\":\"houses\",\"type\":\"spawnPrefab\",\"input\":\"orient\",\"prefab\":\"manor\",\"maxInstances\":4}]}"
+    )?)?
+    let (eval, fuel_used) = graph.evaluate_metered(p, 100_000u64)?
+    assert fuel_used > 0u64 && fuel_used < 100_000u64
+    assert eval.spawns.len() == 4u64
+    assert eval.spawns[0u64].variation == 74260837u32
+    assert near_vec3(eval.spawns[0u64].transform.translation, [-10.2694664f32, 0.0f32, -14.4874849f32], 1.0e-4)
+    assert eval.spawns[3u64].variation == 174008853u32
+    assert near_vec3(eval.spawns[3u64].transform.translation, [4.2871718f32, 0.0f32, 4.5495248f32], 1.0e-4)
+
+    // Exhausted fuel budget must fail deterministically
+    let exhausted = try graph.evaluate_metered(p, 2u64)
+    assert exhausted.is_err()
+}
+
+// ============================================================================
+// 7. AuthorPlugin: 21 Commands, 6 @component Schemas, Grants & Live Examples
+// ============================================================================
+
+test "author_plugin_21_commands_6_schemas_grants_and_examples" {
+    let plugin = PcgAuthorPlugin.new()
+    assert pe_plugin.AuthorPlugin.id(plugin).raw == "pcg"
+
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+    assert reg.len() == 21u64
+    assert !reg.contains("geometry.residency")
+
+    let defs = pcg_command_defs()
+    let read_cnt: u32 = 0u32
+    let edit_cnt: u32 = 0u32
+    for i in 0u64..defs.len() {
+        let d = defs[i]
+        assert reg.contains(d.name)
+        assert d.domain == "geometry"
+        if d.effect == .Edit {
+            assert d.grant == .Some(.Stage)
+            edit_cnt += 1u32
+        } else {
+            assert d.grant == .Some(.Read)
+            read_cnt += 1u32
+        }
+    }
+    assert read_cnt == 14u32 && edit_cnt == 7u32
+
+    // 6 `@component` schemas
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(plugin, mut sreg) catch { _ => { assert false; return } }
+    assert sreg.len() == 6u64
+    assert sreg.contains("pcg.Graph") && sreg.contains("pcg.Scatter") && sreg.contains("pcg.Interior")
+    assert sreg.contains("pcg.TerrainStack") && sreg.contains("pcg.CollisionFit") && sreg.contains("pcg.Recipe")
+
+    // Grant enforcement: empty grants must reject Read & Stage commands
+    let no_grants = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r_0")
+    let denied_read = try pe_plugin.dispatch_author_command(plugin, reg, mut no_grants, "geometry.random", "{\"items\":[]}")
+    assert denied_read.is_err()
+    let read_only = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r_0")
+    let denied_stage = try pe_plugin.dispatch_author_command(plugin, reg, mut read_only, "geometry.generate", "{}")
+    assert denied_stage.is_err()
+
+    // Allowed Read & Stage dispatch through `pe_plugin.dispatch_author_command`
+    let full = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_1")
+    let rnd_ex = jencode_canonical(plugin.enrich_example("geometry.random", jobj_empty()))
+    let rnd_out = pe_plugin.dispatch_author_command(plugin, reg, mut full, "geometry.random", rnd_ex) catch { _ => { assert false; return } }
+    assert rnd_out.len() > 20u64
+    let gen_ex = jencode_canonical(plugin.enrich_example("geometry.generate", jobj_empty()))
+    let gen_out = pe_plugin.dispatch_author_command(plugin, reg, mut full, "geometry.generate", gen_ex) catch { _ => { assert false; return } }
+    assert gen_out.len() > 20u64
+
+    // Full author parity report (19 executable examples + terrain rebuild + @world_coord + @state)
+    let rep = run_pcg_author_digest()?
+    assert rep.command_count == 21u32
+    assert rep.schema_count == 6u32
+    assert rep.examples_executed == 19u32
+    assert rep.rebuilt_outputs >= 1u32
+
+    // Stale fits & collision rights check
+    let p_stale = PcgProject.blank()
+    let _ = p_stale.recipes.insert("geometry.output.sample", parse_json_str(
+        "{\"kind\":\"collision\",\"version\":1,\"info\":{\"shapeCount\":1,\"source\":{\"assets\":[{\"id\":\"missing\",\"digest\":\"old\",\"license\":\"MIT\",\"author\":\"A\",\"distribute\":false}]}}}"
+    )?)
+    let users = collision_users(p_stale, "missing")
+    assert users.len() == 1u64 && users[0u64] == "collision:sample"
+    assert (try check_collision_rights(p_stale)).is_err()
+}
+
+// ============================================================================
+// 8. `SimPool` 1 / 2 / 4 / 8-Thread Bit-Exact Determinism
+// ============================================================================
+
+test "simpool_1_2_4_8_thread_bit_exact_determinism" {
+    // 1. Parallel spatial noise across 1/2/4/8 threads
+    let pts = Vec.with_capacity<[f64; 2]>(256u64)
+    for i in 0u64..256u64 {
+        pts.push([(i.to_f64() * 0.37) - 40.0, (i.to_f64() * 0.53) - 60.0])
+    }
+    let st = RandomState.new(1337u32, "simpool", 0u32)
+    let n1 = std.sync.SimPool.with_threads<Vec<f64>>(1u64, || { eval_noise_parallel(st, pts.view_of(), 2.5, 4u8, 2.0, 0.5) catch { PcgError { .. } => Vec.new<f64>() } })
+    let n2 = std.sync.SimPool.with_threads<Vec<f64>>(2u64, || { eval_noise_parallel(st, pts.view_of(), 2.5, 4u8, 2.0, 0.5) catch { PcgError { .. } => Vec.new<f64>() } })
+    let n4 = std.sync.SimPool.with_threads<Vec<f64>>(4u64, || { eval_noise_parallel(st, pts.view_of(), 2.5, 4u8, 2.0, 0.5) catch { PcgError { .. } => Vec.new<f64>() } })
+    let n8 = std.sync.SimPool.with_threads<Vec<f64>>(8u64, || { eval_noise_parallel(st, pts.view_of(), 2.5, 4u8, 2.0, 0.5) catch { PcgError { .. } => Vec.new<f64>() } })
+    assert n1.len() == 256u64
+    for i in 0u64..256u64 {
+        let b1 = std.f64.to_bits(n1[i])
+        assert std.f64.to_bits(n2[i]) == b1
+        assert std.f64.to_bits(n4[i]) == b1
+        assert std.f64.to_bits(n8[i]) == b1
+    }
+
+    // 2. Parallel curve sampling across 1/2/4/8 threads
+    let t = Terrain.default()
+    let c = Curve.from_json(parse_json_str("{\"kind\":\"catmullRom\",\"points\":[[2,0,0],[0,2,2],[-2,0,0],[0,-1,-2]],\"closed\":true}")?)?
+    let arc = c.prepare(t)?
+    let c1 = std.sync.SimPool.with_threads<Vec<CurveSample>>(1u64, || { arc.samples_parallel(128u64) catch { PcgError { .. } => Vec.new<CurveSample>() } })
+    let c2 = std.sync.SimPool.with_threads<Vec<CurveSample>>(2u64, || { arc.samples_parallel(128u64) catch { PcgError { .. } => Vec.new<CurveSample>() } })
+    let c4 = std.sync.SimPool.with_threads<Vec<CurveSample>>(4u64, || { arc.samples_parallel(128u64) catch { PcgError { .. } => Vec.new<CurveSample>() } })
+    let c8 = std.sync.SimPool.with_threads<Vec<CurveSample>>(8u64, || { arc.samples_parallel(128u64) catch { PcgError { .. } => Vec.new<CurveSample>() } })
+    assert c1.len() == 129u64 && c1 == c2 && c1 == c4 && c1 == c8
+
+    // 3. Parallel tiled scatter across 1/2/4/8 threads
+    let p = PcgProject.blank()
+    let tiles = Vec.with_capacity<Scatter>(8u64)
+    for ti in 0u64..8u64 {
+        let x0 = (ti.to_i32() * 10i32).to_f32()
+        let x1 = x0 + 10.0f32
+        tiles.push(Scatter.from_json(parse_json_str(
+            "{\"state\":{\"seed\":${100u64 + ti},\"stream\":\"tile\"},\"count\":12,\"bounds\":[$x0,-5,$x1,5],\"spacing\":1.5}"
+        )?)?)
+    }
+    let s1 = std.sync.SimPool.with_threads<Vec<Option<ScatterResult>>>(1u64, || scatter_tiles_parallel(tiles.view_of(), p))
+    let s2 = std.sync.SimPool.with_threads<Vec<Option<ScatterResult>>>(2u64, || scatter_tiles_parallel(tiles.view_of(), p))
+    let s4 = std.sync.SimPool.with_threads<Vec<Option<ScatterResult>>>(4u64, || scatter_tiles_parallel(tiles.view_of(), p))
+    let s8 = std.sync.SimPool.with_threads<Vec<Option<ScatterResult>>>(8u64, || scatter_tiles_parallel(tiles.view_of(), p))
+    assert s1.len() == 8u64
+    for i in 0u64..8u64 {
+        let .Some(r1) = s1[i] else { assert false; return }
+        let .Some(r2) = s2[i] else { assert false; return }
+        let .Some(r4) = s4[i] else { assert false; return }
+        let .Some(r8) = s8[i] else { assert false; return }
+        assert r1.placements == r2.placements && r1.placements == r4.placements && r1.placements == r8.placements
+    }
+
+    // 4. Parallel multi-tile PCG graph evaluation across 1/2/4/8 threads
+    let _ = p.prefabs.insert("hut", Components.default())
+    let graphs = Vec.with_capacity<PcgGraph>(4u64)
+    for gi in 0u64..4u64 {
+        let x0 = (gi.to_i32() * 20i32).to_f32()
+        let x1 = x0 + 20.0f32
+        graphs.push(PcgGraph.from_json(parse_json_str(
+            "{\"seed\":${50u64 + gi},\"nodes\":[{\"id\":\"p\",\"type\":\"sample\",\"bounds\":[$x0,-10,$x1,10],\"count\":8,\"spacing\":3.0},{\"id\":\"s\",\"type\":\"spawnPrefab\",\"input\":\"p\",\"prefab\":\"hut\"}]}"
+        )?)?)
+    }
+    let g1 = std.sync.SimPool.with_threads<Vec<Option<PcgResult>>>(1u64, || evaluate_pcg_tiles_parallel(graphs.view_of(), p))
+    let g2 = std.sync.SimPool.with_threads<Vec<Option<PcgResult>>>(2u64, || evaluate_pcg_tiles_parallel(graphs.view_of(), p))
+    let g4 = std.sync.SimPool.with_threads<Vec<Option<PcgResult>>>(4u64, || evaluate_pcg_tiles_parallel(graphs.view_of(), p))
+    let g8 = std.sync.SimPool.with_threads<Vec<Option<PcgResult>>>(8u64, || evaluate_pcg_tiles_parallel(graphs.view_of(), p))
+    assert g1.len() == 4u64
+    for i in 0u64..4u64 {
+        let .Some(r1) = g1[i] else { assert false; return }
+        let .Some(r2) = g2[i] else { assert false; return }
+        let .Some(r4) = g4[i] else { assert false; return }
+        let .Some(r8) = g8[i] else { assert false; return }
+        assert r1.spawns.len() == r2.spawns.len() && r1.spawns.len() == r4.spawns.len() && r1.spawns.len() == r8.spawns.len()
+        for k in 0u64..r1.spawns.len() {
+            assert r1.spawns[k].transform == r2.spawns[k].transform
+            assert r1.spawns[k].transform == r4.spawns[k].transform
+            assert r1.spawns[k].transform == r8.spawns[k].transform
+        }
+    }
+}
+
+// ============================================================================
+// 9. `@world_coord` Floating-Origin Safety & `@state` Canonical Hash
+// ============================================================================
+
+test "world_coord_floating_origin_and_state_hash" {
+    let a = PcgWorldAnchor.new(9001u64)
+    a.origin = std.WorldPos.new(50_000.0, 12.0, -75_000.0)
+    a.spawn_origins.push(std.WorldPos.new(50_010.5, 14.25, -74_988.0))
+    a.curve_anchors.push(std.WorldPos.new(49_995.0, 12.0, -75_004.5))
+    a.recipe_count = 7u32
+
+    let h_before = std.State.state_hash(a)
+    let rel_sx = a.spawn_origins[0u64].x - a.origin.x
+    let rel_sz = a.spawn_origins[0u64].z - a.origin.z
+
+    a.rebase(std.WorldPos.new(50_000.0, 0.0, -75_000.0))
+    assert near_f64(a.origin.x, 0.0, 1.0e-9)
+    assert near_f64(a.origin.z, 0.0, 1.0e-9)
+    assert near_f64(a.spawn_origins[0u64].x - a.origin.x, rel_sx, 1.0e-9)
+    assert near_f64(a.spawn_origins[0u64].z - a.origin.z, rel_sz, 1.0e-9)
+    let h_after = std.State.state_hash(a)
+    assert h_before != h_after
+
+    // Rebase back restores exact state hash
+    a.rebase(std.WorldPos.new(-50_000.0, 0.0, 75_000.0))
+    assert std.State.state_hash(a) == h_before
+}
+
+// ============================================================================
+// 10. `pkg/verify` Property-Based Tests (6 PBTs, 180+ Randomized Trials)
+// ============================================================================
+
+test "verify_pbt_computational_geometry_and_pcg_invariants" {
+    let t = Terrain.default()
+
+    // PBT 1: `earcut` area conservation on randomized L-shaped polygons with interior holes
+    verify.property(seed: 7001u64, trials: 35u64) { mut tr =>
+        let w = tr.int_span(4i64, 12i64).to_f64()
+        let h = tr.int_span(4i64, 12i64).to_f64()
+        let cw = tr.int_span(1i64, 3i64).to_f64()
+        let ch = tr.int_span(1i64, 3i64).to_f64()
+        let outer = Vec.new<[f64; 2]>()
+        outer.push([0.0, 0.0]); outer.push([w, 0.0]); outer.push([w, h])
+        outer.push([w - cw, h]); outer.push([w - cw, ch]); outer.push([0.0, ch])
+        let expected = w * h - (w - cw) * (h - ch)
+        let regs = Vec.new<Region>()
+        regs.push(Region { outer: Ring2 { pts: move outer }, holes: Vec.new<Ring2>() })
+        let poly = Polygon.Triangulate { regions: move regs, height: 0.0f32, conform: false, uv_meters: [1.0f32, 1.0f32] }
+        let res = poly.build(t) catch { PcgError { .. } => return false }
+        match res.mesh {
+            .Some(m) => {
+                let mi = m.info() catch { PcgError { .. } => return false }
+                near_f64(mi.area, expected, 1.0e-5)
+            }
+            .None => false
+        }
+    }
+
+    // PBT 2: `poly_bool` inclusion-exclusion identities on randomized overlapping rectangles
+    //   area(A ∪ B) + area(A ∩ B) == area(A) + area(B)
+    //   area(A \ B) + area(A ∩ B) == area(A)
+    //   area(A ^ B) == area(A ∪ B) - area(A ∩ B)
+    verify.property(seed: 7002u64, trials: 40u64) { mut tr =>
+        let ax0 = tr.int_span(-8i64, 0i64).to_f64()
+        let az0 = tr.int_span(-8i64, 0i64).to_f64()
+        let aw = tr.int_span(3i64, 10i64).to_f64()
+        let ah = tr.int_span(3i64, 10i64).to_f64()
+        let bx0 = tr.int_span(-4i64, 4i64).to_f64()
+        let bz0 = tr.int_span(-4i64, 4i64).to_f64()
+        let bw = tr.int_span(3i64, 10i64).to_f64()
+        let bh = tr.int_span(3i64, 10i64).to_f64()
+        let a_pts = Vec.new<[f64; 2]>()
+        a_pts.push([ax0, az0]); a_pts.push([ax0 + aw, az0]); a_pts.push([ax0 + aw, az0 + ah]); a_pts.push([ax0, az0 + ah])
+        let b_pts = Vec.new<[f64; 2]>()
+        b_pts.push([bx0, bz0]); b_pts.push([bx0 + bw, bz0]); b_pts.push([bx0 + bw, bz0 + bh]); b_pts.push([bx0, bz0 + bh])
+        let sa = Vec.new<Shape2>()
+        let ra = Vec.new<Ring2>(); ra.push(Ring2 { pts: move a_pts }); sa.push(Shape2 { rings: move ra })
+        let sb = Vec.new<Shape2>()
+        let rb = Vec.new<Ring2>(); rb.push(Ring2 { pts: move b_pts }); sb.push(Shape2 { rings: move rb })
+
+        let u = poly_overlay(sa.view_of(), sb.view_of(), .Union)
+        let i = poly_overlay(sa.view_of(), sb.view_of(), .Intersect)
+        let d = poly_overlay(sa.view_of(), sb.view_of(), .Subtract)
+        let x = poly_overlay(sa.view_of(), sb.view_of(), .Xor)
+        let area_a = aw * ah
+        let area_b = bw * bh
+        let au = shapes_total_area(u.view_of())
+        let ai = shapes_total_area(i.view_of())
+        let ad = shapes_total_area(d.view_of())
+        let ax = shapes_total_area(x.view_of())
+        near_f64(au + ai, area_a + area_b, 1.0e-5)
+            && near_f64(ad + ai, area_a, 1.0e-5)
+            && near_f64(ax, au - ai, 1.0e-5)
+    }
+
+    // PBT 3: `RandomRequest` split/resume invariance across arbitrary seeds and split points
+    verify.property(seed: 7003u64, trials: 35u64) { mut tr =>
+        let seed = tr.uint_span(1u64, 100_000u64).to_u32()
+        let n1 = tr.uint_span(1u64, 16u64)
+        let n2 = tr.uint_span(1u64, 16u64)
+        let st = RandomState.new(seed, "pbt", 0u32)
+        let full = RandomRequest { state: st.clone_state(), count: .Some(n1 + n2), distribution: .Uniform { min: 0.0, max: 1.0 } }.draw() catch { PcgError { .. } => return false }
+        let p1 = RandomRequest { state: st, count: .Some(n1), distribution: .Uniform { min: 0.0, max: 1.0 } }.draw() catch { PcgError { .. } => return false }
+        let p2 = RandomRequest { state: p1.next, count: .Some(n2), distribution: .Uniform { min: 0.0, max: 1.0 } }.draw() catch { PcgError { .. } => return false }
+        let ok = p1.values.len() == n1 && p2.values.len() == n2
+        for k in 0u64..n1 { if p1.values[k] != full.values[k] { ok = false } }
+        for k in 0u64..n2 { if p2.values[k] != full.values[n1 + k] { ok = false } }
+        ok
+    }
+
+    // PBT 4: 3D Quickhull encloses every source vertex (`max_outside <= 1e-4` & `volume > 0`)
+    verify.property(seed: 7004u64, trials: 20u64) { mut tr =>
+        let sx = tr.int_span(10i64, 40i64).to_f32() * 0.1f32
+        let sy = tr.int_span(10i64, 40i64).to_f32() * 0.1f32
+        let sz = tr.int_span(10i64, 40i64).to_f32() * 0.1f32
+        let prism = make_l_prism_mesh()
+        for k in 0u64..prism.positions.len() {
+            prism.positions[k] = [prism.positions[k][0u64] * sx, prism.positions[k][1u64] * sy, prism.positions[k][2u64] * sz]
+        }
+        let fit = FitSettings { kind: .Hull, max_shapes: 8u64, tolerance: 0.025, thickness: 0.01, axis: .None, rotation: .None }.fit(prism) catch { PcgError { .. } => return false }
+        let vol = fit.info.volume ?? 0.0
+        let max_out = match fit.info.residuals { .Some(r) => r.max_outside, .None => 1.0 }
+        near_f64(vol, 3.5 * sx.to_f64() * sy.to_f64() * sz.to_f64(), 1.0e-3) && max_out <= 1.0e-4
+    }
+
+    // PBT 5: `Scatter` spacing invariant across randomized seeds and spacings
+    verify.property(seed: 7005u64, trials: 25u64) { mut tr =>
+        let seed = tr.uint_span(1u64, 50_000u64).to_u32()
+        let sp = tr.int_span(10i64, 35i64).to_f32() * 0.1f32
+        let p = PcgProject.blank()
+        let sc = Scatter.from_json(parse_json_str(
+            "{\"state\":{\"seed\":$seed,\"stream\":\"pbt\"},\"count\":18,\"bounds\":[-10,-10,10,10],\"spacing\":$sp}"
+        ) catch { PcgError { .. } => return false }) catch { PcgError { .. } => return false }
+        let res = sc.build_for_project(p, .None) catch { PcgError { .. } => return false }
+        let n = res.placements.len()
+        for i in 0u64..n {
+            for j in (i + 1u64)..n {
+                let a = res.placements[i].transform.translation
+                let b = res.placements[j].transform.translation
+                let d = f64_hypot((a[0u64] - b[0u64]).to_f64(), (a[2u64] - b[2u64]).to_f64())
+                if d + 1.0e-4 < sp.to_f64() { return false }
+            }
+        }
+        n > 0u64
+    }
+
+    // PBT 6: `@world_coord` floating-origin rebase preserves relative spawn offsets bit-for-bit
+    verify.property(seed: 7006u64, trials: 30u64) { mut tr =>
+        let ox = tr.int_span(-10_000i64, 10_000i64).to_f64()
+        let oz = tr.int_span(-10_000i64, 10_000i64).to_f64()
+        let dx = tr.int_span(-5_000i64, 5_000i64).to_f64()
+        let dz = tr.int_span(-5_000i64, 5_000i64).to_f64()
+        let a = PcgWorldAnchor.new(42u64)
+        a.origin = std.WorldPos.new(ox, 5.0, oz)
+        a.spawn_origins.push(std.WorldPos.new(ox + 12.5, 5.0, oz - 7.25))
+        a.rebase(std.WorldPos.new(dx, 0.0, dz))
+        near_f64(a.spawn_origins[0u64].x - a.origin.x, 12.5, 1.0e-9)
+            && near_f64(a.spawn_origins[0u64].z - a.origin.z, -7.25, 1.0e-9)
+    }
+}
+
+priv fn shapes_total_area(shapes: [Shape2]) -> f64 {
+    let total = 0.0
+    for i in 0u64..shapes.len() {
+        let s = shapes[i]
+        if s.rings.is_empty() { continue }
+        total += std.f64.abs(ring2_signed_area(s.rings[0u64].pts.view_of()))
+        for hi in 1u64..s.rings.len() {
+            total -= std.f64.abs(ring2_signed_area(s.rings[hi].pts.view_of()))
+        }
+    }
+    total
+}

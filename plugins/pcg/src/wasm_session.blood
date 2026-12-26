@@ -1,0 +1,322 @@
+/// Pure-Blood linear-memory parity entrypoints for Native ARM64 == Wasm32 verification
+/// (zero `@export`, zero FFI; invoked directly by both native parity CLI and scratch Wasm32 cdylib).
+namespace pe_pcg
+
+@derive(Eq)
+pub struct PcgGeomDigestReport {
+    pub blake3_hex: str
+    pub union_area: f64
+    pub intersect_area: f64
+    pub subtract_area: f64
+    pub xor_area: f64
+    pub tri_area: f64
+    pub sweep_volume: f64
+    pub hull_volume: f64
+    pub decomp_parts: u32
+    pub noise_checksum: f64
+}
+
+@derive(Eq)
+pub struct PcgPipelineDigestReport {
+    pub blake3_hex: str
+    pub terrain_layers: u32
+    pub interior_nodes: u32
+    pub scatter_accepted: u32
+    pub cave_accepted: u32
+    pub pcg_spawns: u32
+    pub fuel_consumed: u64
+}
+
+@derive(Eq)
+pub struct PcgAuthorDigestReport {
+    pub blake3_hex: str
+    pub command_count: u32
+    pub schema_count: u32
+    pub examples_executed: u32
+    pub rebuilt_outputs: u32
+    pub anchor_hash: str
+}
+
+/// Scenario 1: Core Computational Geometry, Randomness, Curves, Sweeps, Polygons & 3D Collision Fitting.
+@deterministic
+pub fn run_pcg_geom_digest() -> PcgGeomDigestReport fails { PcgError } {
+    let t = Terrain.default()
+    let hasher = pe_codec.Blake3Hasher.new()
+
+    // 1. Randomness (Uniform, Integer, Normal, Weighted, Noise)
+    let r_unif = RandomRequest.from_json(parse_json_str("{\"state\":{\"seed\":42,\"stream\":\"parity\"},\"count\":8,\"distribution\":{\"type\":\"uniform\",\"min\":-2.0,\"max\":5.0}}")?)?.draw()?
+    let r_norm = RandomRequest.from_json(parse_json_str("{\"state\":{\"seed\":42,\"stream\":\"parity\"},\"count\":6,\"distribution\":{\"type\":\"normal\",\"mean\":1.5,\"deviation\":0.4}}")?)?.draw()?
+    let r_noise = RandomRequest.from_json(parse_json_str("{\"state\":{\"seed\":7,\"stream\":\"hills\"},\"distribution\":{\"type\":\"noise\",\"points\":[[0,0],[1.25,-0.75],[3.5,2.25]],\"wavelength\":1.7,\"octaves\":4}}")?)?.draw()?
+    hasher.update_str(jencode_canonical(r_unif.to_json()))
+    hasher.update_str(jencode_canonical(r_norm.to_json()))
+    hasher.update_str(jencode_canonical(r_noise.to_json()))
+    let noise_sum = 0.0
+    for i in 0u64..r_noise.values.len() { noise_sum += r_noise.values[i] }
+
+    // 2. Curves (quarter-circle Bezier + closed Catmull-Rom)
+    let c_bez = Curve.from_json(parse_json_str("{\"kind\":\"bezier\",\"points\":[[1,0,0],[1,0,0.55228475],[0.55228475,0,1],[0,0,1]]}")?)?
+    let arc_b = c_bez.prepare(t)?
+    let samp_b = arc_b.samples(Sampling.from_json(parse_json_str("{\"fractions\":[0,0.25,0.5,0.75,1]}")?)?)?
+    for i in 0u64..samp_b.len() { hasher.update_str(jencode_canonical(samp_b[i].to_json())) }
+
+    // 3. Closed sweep with caps (volume = 40, area = 88)
+    let sw = Sweep.from_json(parse_json_str("{\"curve\":{\"kind\":\"linear\",\"points\":[[0,0,0],[0,0,10]]},\"profile\":[[-1,-1],[1,-1],[1,1],[-1,1]],\"closedProfile\":true,\"caps\":true,\"segments\":4}")?)?
+    let swept = sw.build(t)?
+    let sw_info = swept.levels[0u64].info()?
+    hasher.update_str(swept.levels[0u64].digest())
+
+    // 4. 2D Polygon Boolean Ops + Offset + Triangulation (earcut + poly_bool)
+    let annulus = "{\"outer\":[[-5,-5],[5,-5],[5,5],[-5,5]],\"holes\":[[[-2,-2],[-2,2],[2,2],[2,-2]]]}"
+    let strip = "{\"outer\":[[-6,-1],[6,-1],[6,1],[-6,1]]}"
+    let p_union = Polygon.from_json(parse_json_str("{\"op\":\"union\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    let p_inter = Polygon.from_json(parse_json_str("{\"op\":\"intersect\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    let p_sub = Polygon.from_json(parse_json_str("{\"op\":\"subtract\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    let p_xor = Polygon.from_json(parse_json_str("{\"op\":\"xor\",\"regions\":[$annulus],\"other\":[$strip]}")?)?.build(t)?
+    let p_off = Polygon.from_json(parse_json_str("{\"op\":\"offset\",\"regions\":[$annulus],\"distance\":-1.0}")?)?.build(t)?
+    let p_tri = Polygon.from_json(parse_json_str("{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[0,0],[4,0],[4,4],[2,4],[2,2],[0,2]],\"holes\":[[[2.5,0.5],[2.5,1.5],[3.5,1.5],[3.5,0.5]]]}]}")?)?.build(t)?
+    hasher.update_str(pe_codec.fmt_f64_shortest(p_union.area()))
+    hasher.update_str(pe_codec.fmt_f64_shortest(p_inter.area()))
+    hasher.update_str(pe_codec.fmt_f64_shortest(p_sub.area()))
+    hasher.update_str(pe_codec.fmt_f64_shortest(p_xor.area()))
+    hasher.update_str(pe_codec.fmt_f64_shortest(p_off.area()))
+    if p_tri.mesh is .Some(tm) { hasher.update_str(tm.digest()) }
+
+    // 5. 3D Collision Fitting (L-prism Hull + Decompose)
+    let l_poly = Polygon.from_json(parse_json_str("{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[0,0],[2,0],[2,1],[1,1],[1,2],[0,2]]}]}")?)?.build(t)?
+    let l_mesh = l_poly.mesh ?? Mesh.default()
+    // Build closed 3D L-shaped prism of height 1 (volume = 3.0, hull volume = 3.5)
+    let prism_pts = Vec.new<[f32; 3]>()
+    let prism_idx = Vec.new<u32>()
+    let ring: [[f32; 2]; 6] = [[0.0f32, 0.0f32], [2.0f32, 0.0f32], [2.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 2.0f32], [0.0f32, 2.0f32]]
+    for i in 0u64..6u64 { prism_pts.push([ring[i][0u64], 0.0f32, ring[i][1u64]]) }
+    for i in 0u64..6u64 { prism_pts.push([ring[i][0u64], 1.0f32, ring[i][1u64]]) }
+    // Bottom & top caps (2 rectangles: [0,1,2,3] + [0,3,4,5])
+    let caps: [[u32; 3]; 8] = [
+        [0u32, 1u32, 2u32], [0u32, 2u32, 3u32], [0u32, 3u32, 4u32], [0u32, 4u32, 5u32],
+        [6u32, 8u32, 7u32], [6u32, 9u32, 8u32], [6u32, 10u32, 9u32], [6u32, 11u32, 10u32],
+    ]
+    for ci in 0u64..8u64 {
+        prism_idx.push(caps[ci][0u64]); prism_idx.push(caps[ci][1u64]); prism_idx.push(caps[ci][2u64])
+    }
+    for i in 0u64..6u64 {
+        let j = (i + 1u64) % 6u64
+        let a = i.to_u32(); let b = j.to_u32(); let c = (j + 6u64).to_u32(); let d = (i + 6u64).to_u32()
+        prism_idx.push(a); prism_idx.push(c); prism_idx.push(b)
+        prism_idx.push(a); prism_idx.push(d); prism_idx.push(c)
+    }
+    let prism = Mesh { positions: move prism_pts, indices: move prism_idx, normals: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>() }
+    let _ = l_mesh
+    let fit_hull = FitSettings.from_json(parse_json_str("{\"kind\":\"hull\"}")?)?.fit(prism)?
+    let fit_decomp = FitSettings.from_json(parse_json_str("{\"kind\":\"decompose\",\"maxShapes\":8,\"tolerance\":0.01}")?)?.fit(prism)?
+    hasher.update_str(jencode_canonical(fit_hull.info.to_json()))
+    hasher.update_str(jencode_canonical(fit_decomp.info.to_json()))
+
+    PcgGeomDigestReport {
+        blake3_hex: hasher.finish_hex()
+        union_area: p_union.area()
+        intersect_area: p_inter.area()
+        subtract_area: p_sub.area()
+        xor_area: p_xor.area()
+        tri_area: p_tri.area()
+        sweep_volume: sw_info.signed_volume
+        hull_volume: fit_hull.info.volume ?? 0.0
+        decomp_parts: fit_decomp.shapes.len().to_u32()
+        noise_checksum: noise_sum
+    }
+}
+
+/// Scenario 2: Terrain Layer Stack, Multi-Storey Interior, 3D Cave & Heightfield Scatter, and Metered PCG Graph.
+@deterministic
+pub fn run_pcg_pipeline_digest() -> PcgPipelineDigestReport fails { PcgError } {
+    let hasher = pe_codec.Blake3Hasher.new()
+    let p = PcgProject.blank()
+
+    // 1. TerrainStack: brush + path + curvePath
+    let st = TerrainStack.default()
+    let (st1, t1, c1) = st.apply(p.terrain, LayerEdit.from_json(parse_json_str("{\"id\":\"hill\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":5,\"add\":2}}}")?)?)?
+    let (st2, t2, c2) = st1.apply(t1, LayerEdit.from_json(parse_json_str("{\"id\":\"road\",\"dependsOn\":[\"hill\"],\"input\":{\"type\":\"path\",\"value\":{\"width\":2,\"points\":[[-8,0],[8,0]]}}}")?)?)?
+    p.terrain = move t2
+    hasher.update_str(jencode_canonical(st2.to_json()))
+    hasher.update_str(jencode_canonical(c1.to_json()))
+    hasher.update_str(jencode_canonical(c2.to_json()))
+
+    // 2. Multi-storey Interior Blueprint (2 storeys, stairwell cutout, doors, windows, stairs, fixture)
+    let bp = InteriorBlueprint.from_json(parse_json_str("{\"storeyHeight\":3.0,\"floors\":[{\"rooms\":[{\"id\":\"hall\",\"bounds\":[-4,-4,4,4]},{\"id\":\"study\",\"bounds\":[4,-4,8,4]}],\"walls\":[{\"id\":\"north\",\"from\":[-4,-4],\"to\":[4,-4],\"openings\":[{\"kind\":\"door\",\"at\":4.0,\"width\":1.2,\"height\":2.2}]},{\"id\":\"south\",\"from\":[-4,4],\"to\":[4,4],\"openings\":[{\"kind\":\"window\",\"at\":4.0,\"width\":1.5,\"height\":1.2,\"sillHeight\":0.9}]}]},{\"rooms\":[{\"id\":\"loft\",\"bounds\":[-4,-4,4,4]}]}],\"stairs\":[{\"id\":\"main\",\"fromFloor\":0,\"toFloor\":1,\"from\":[2,-2],\"to\":[2,2.5],\"width\":1.4}],\"fixtures\":[{\"id\":\"lamp\",\"floor\":0,\"at\":[0,2.6,0],\"kind\":\"light\",\"color\":\"#ffddaa\",\"lumens\":300,\"radius\":8}]}")?)?
+    let built = bp.build("manor")?
+    let _ = p.define_prefab_tree("manor", move built.tree)?
+    hasher.update_str(jencode_canonical(built.stats.to_json()))
+
+    // 3. Heightfield scatter + 3D SyntheticCave scatter
+    let sc = Scatter.from_json(parse_json_str("{\"state\":{\"seed\":18,\"stream\":\"grove\"},\"count\":24,\"bounds\":[-10,-10,10,10],\"spacing\":1.5,\"maxSlopeDegrees\":35.0}")?)?
+    let sc_res = sc.build_for_project(p, .None)?
+    for i in 0u64..sc_res.placements.len() { hasher.update_str(jencode_canonical(sc_res.placements[i].to_json())) }
+
+    let cave_p = PcgProject.blank()
+    cave_p.mesh_terrain = .SyntheticCave
+    let cave_sc = Scatter.from_json(parse_json_str("{\"state\":{\"seed\":99,\"stream\":\"cave\"},\"count\":16,\"bounds\":[-12,-12,12,12],\"spacing\":1.2,\"surfaceMode\":\"caveFloor\"}")?)?
+    let cave_res = cave_sc.build_for_project(cave_p, .None)?
+    for i in 0u64..cave_res.placements.len() { hasher.update_str(jencode_canonical(cave_res.placements[i].to_json())) }
+
+    // 4. Composable PCG Graph with `std.fuel` metering
+    let graph = PcgGraph.from_json(parse_json_str("{\"seed\":77,\"nodes\":[{\"id\":\"pts\",\"type\":\"sample\",\"bounds\":[-18,-18,18,18],\"count\":10,\"spacing\":5.0},{\"id\":\"flat\",\"type\":\"filter\",\"input\":\"pts\",\"maxSlopeDegrees\":35.0,\"maxWaterDepth\":0.0},{\"id\":\"orient\",\"type\":\"transform\",\"input\":\"flat\",\"yawDegrees\":[0,360]},{\"id\":\"houses\",\"type\":\"spawnPrefab\",\"input\":\"orient\",\"prefab\":\"manor\",\"maxInstances\":4}]}")?)?
+    let (eval, fuel_used) = graph.evaluate_metered(p, 100_000u64)?
+    for i in 0u64..eval.spawns.len() {
+        hasher.update_str(jencode_canonical(eval.spawns[i].transform.to_json()))
+        hasher.update_u32_le(eval.spawns[i].slot)
+        hasher.update_u32_le(eval.spawns[i].variation)
+    }
+
+    PcgPipelineDigestReport {
+        blake3_hex: hasher.finish_hex()
+        terrain_layers: st2.layers.len().to_u32()
+        interior_nodes: built.stats.nodes.to_u32()
+        scatter_accepted: sc_res.placements.len().to_u32()
+        cave_accepted: cave_res.placements.len().to_u32()
+        pcg_spawns: eval.spawns.len().to_u32()
+        fuel_consumed: fuel_used
+    }
+}
+
+/// Scenario 3: AuthorPlugin (21 commands, 6 `@component` schemas, `Grant` checks, examples, 3-way merge, `@world_coord` & `@state`).
+@deterministic
+pub fn run_pcg_author_digest() -> PcgAuthorDigestReport fails { PcgError } {
+    let hasher = pe_codec.Blake3Hasher.new()
+    let plugin = PcgAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch {
+        _ => fail pcg_err("register_commands failed")
+    }
+    pe_plugin.AuthorPlugin.register_schemas(plugin, mut sreg) catch {
+        _ => fail pcg_err("register_schemas failed")
+    }
+
+    // Execute executable examples against a live PcgProject (mirrors `author.rs` test)
+    let p = PcgProject.blank()
+    let defs = pcg_command_defs()
+    let exec_count: u32 = 0u32
+    for i in 0u64..defs.len() {
+        let d = defs[i]
+        hasher.update_str(d.name)
+        if d.name == "geometry.remove" || d.name == "geometry.inspect" { continue }
+        let ex = plugin.enrich_example(d.name, jobj_empty())
+        let res = if d.name == "geometry.fit" {
+            fit_op(mut p, ex)?
+        } else if d.effect == .Edit {
+            edit_op(mut p, d.name, ex)?
+        } else {
+            inspect_at(p, "r_parity", d.name, ex)?
+        }
+        hasher.update_str(jencode_canonical(res))
+        exec_count += 1u32
+    }
+
+    // Terrain before/after rebuild hook
+    let before_opt = plugin.before_terrain_edit(p, "terrain.configure", parse_json_str("{\"value\":{\"form\":\"flat\",\"elevation\":2.0}}")?)
+    let rebuilt: u32 = 0u32
+    if before_opt is .Some(before_v) {
+        p.terrain.elevation = 2.0f32
+        let after_v = plugin.after_terrain_edit(mut p, "terrain.configure", parse_json_str("{\"value\":{\"form\":\"flat\",\"elevation\":2.0}}")?, before_v)?
+        rebuilt = (jget_u64(after_v, "affectedOutputs") ?? 0u64).to_u32()
+        hasher.update_str(jencode_canonical(after_v))
+    }
+
+    // `@world_coord` floating-origin shift + `@state` canonical digest
+    let anchor = PcgWorldAnchor.new(2026u64)
+    anchor.origin = std.WorldPos.new(1000.0, 12.5, -2000.0)
+    anchor.spawn_origins.push(std.WorldPos.new(1005.0, 12.5, -1990.0))
+    anchor.curve_anchors.push(std.WorldPos.new(996.0, 12.7, -1999.0))
+    anchor.recipe_count = exec_count
+    anchor.rebase(std.WorldPos.new(1000.0, 0.0, -2000.0))
+    let st_hash = std.State.state_hash(anchor)
+    let st_buf = Vec.with_capacity<u8>(32u64)
+    for bi in 0u64..32u64 { st_buf.push(st_hash[bi]) }
+    let ah = pe_codec.Blake3Hasher.new()
+    ah.update(st_buf.view_of())
+    let anchor_hash = ah.finish_hex()
+    hasher.update_str(anchor_hash)
+
+    PcgAuthorDigestReport {
+        blake3_hex: hasher.finish_hex()
+        command_count: reg.len().to_u32()
+        schema_count: sreg.len().to_u32()
+        examples_executed: exec_count
+        rebuilt_outputs: rebuilt
+        anchor_hash
+    }
+}
+
+priv fn write_hex_slice(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    let n = min_u64(hb.len(), out_hex.len())
+    for i in 0u64..n { out_hex[i] = hb[i] }
+    n.to_u32()
+}
+
+/// Linear-memory parity entrypoint 1: Geometry / Polygon / Earcut / Sweep / 3D Fit.
+/// Writes 64-byte BLAKE3 hex to `out_hex` and 10 u32/f32-bit metrics to `out_metrics`:
+/// `[union_area_f32bits, intersect_area_f32bits, subtract_area_f32bits, xor_area_f32bits,
+///   tri_area_f32bits, sweep_vol_f32bits, hull_vol_f32bits, decomp_parts,
+///   noise_sum_f32bits, ok_flag]`.
+@deterministic
+pub fn run_pcg_geom_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    match try run_pcg_geom_digest() {
+        .Ok(r) => {
+            if out_metrics.len() >= 10u64 {
+                out_metrics[0u64] = std.f32.to_bits(r.union_area.to_f32())
+                out_metrics[1u64] = std.f32.to_bits(r.intersect_area.to_f32())
+                out_metrics[2u64] = std.f32.to_bits(r.subtract_area.to_f32())
+                out_metrics[3u64] = std.f32.to_bits(r.xor_area.to_f32())
+                out_metrics[4u64] = std.f32.to_bits(r.tri_area.to_f32())
+                out_metrics[5u64] = std.f32.to_bits(r.sweep_volume.to_f32())
+                out_metrics[6u64] = std.f32.to_bits(r.hull_volume.to_f32())
+                out_metrics[7u64] = r.decomp_parts
+                out_metrics[8u64] = std.f32.to_bits(r.noise_checksum.to_f32())
+                out_metrics[9u64] = 1u32
+            }
+            write_hex_slice(r.blake3_hex, mut out_hex)
+        }
+        .Err(_) => 0u32
+    }
+}
+
+/// Linear-memory parity entrypoint 2: TerrainStack + Interior + Scatter + 3D Cave + Metered PCG Graph.
+/// Writes 64-byte BLAKE3 hex to `out_hex` and 6 u32 metrics to `out_metrics`:
+/// `[terrain_layers, interior_nodes, scatter_accepted, cave_accepted, pcg_spawns, fuel_consumed_u32]`.
+@deterministic
+pub fn run_pcg_pipeline_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    match try run_pcg_pipeline_digest() {
+        .Ok(r) => {
+            if out_metrics.len() >= 6u64 {
+                out_metrics[0u64] = r.terrain_layers
+                out_metrics[1u64] = r.interior_nodes
+                out_metrics[2u64] = r.scatter_accepted
+                out_metrics[3u64] = r.cave_accepted
+                out_metrics[4u64] = r.pcg_spawns
+                out_metrics[5u64] = r.fuel_consumed.to_u32()
+            }
+            write_hex_slice(r.blake3_hex, mut out_hex)
+        }
+        .Err(_) => 0u32
+    }
+}
+
+/// Linear-memory parity entrypoint 3: AuthorPlugin (21 cmds, 6 `@component` schemas, 19 examples,
+/// terrain before/after rebuild, `@world_coord` rebase, `@state` BLAKE3 hash).
+/// Writes 64-byte BLAKE3 hex to `out_hex` and 4 u32 metrics to `out_metrics`:
+/// `[command_count, schema_count, examples_executed, rebuilt_outputs]`.
+@deterministic
+pub fn run_pcg_author_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    match try run_pcg_author_digest() {
+        .Ok(r) => {
+            if out_metrics.len() >= 4u64 {
+                out_metrics[0u64] = r.command_count
+                out_metrics[1u64] = r.schema_count
+                out_metrics[2u64] = r.examples_executed
+                out_metrics[3u64] = r.rebuilt_outputs
+            }
+            write_hex_slice(r.blake3_hex, mut out_hex)
+        }
+        .Err(_) => 0u32
+    }
+}

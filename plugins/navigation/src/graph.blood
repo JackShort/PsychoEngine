@@ -1,0 +1,936 @@
+/// Span connectivity, greedy coplanar convex polygon merging, portal extraction,
+/// ballistic jump/drop/climb traversal generation, iterative Kosaraju SCC region
+/// analysis, and visual inspection overlay.
+/// 1:1 port of `graph.rs`, `hop.rs`, `regions.rs`, and `overlay.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub const HOP_LIFT: f32 = 0.05f32
+pub const HOP_LAUNCH: f32 = 2.0f32
+pub const HOP_LAG: f32 = 0.75f32
+pub const MAX_HOPS: u64 = 65536u64
+pub const OVERLAY_MOST_DOTS: u64 = 10000u64
+
+// ============================================================================
+// Graph Helpers (`graph.rs`)
+// ============================================================================
+
+@deterministic
+@inline
+pub fn profile_stride(p: Profile) -> f32 {
+    pe_math.f32_clamp(p.radius * 0.1f32, 0.05f32, 0.25f32)
+}
+
+@deterministic
+@inline
+pub fn mm_dist(a: [f32; 3], b: [f32; 3]) -> u32 {
+    let d = pe_math.Vec3.from_array(a).sub(pe_math.Vec3.from_array(b)).length()
+    round_f32_ties_away(d * 1000.0f32).to_u32()
+}
+
+@deterministic
+@inline
+pub fn span_plane_height(s: SpanPlace, x: f32, z: f32) -> f32 {
+    let u = s.at[0u64]
+    let y = s.at[1u64]
+    let v = s.at[2u64]
+    let nx = s.normal[0u64]
+    let ny = s.normal[1u64]
+    let nz = s.normal[2u64]
+    y - ((x - u) * nx + (z - v) * nz) / ny
+}
+
+@deterministic
+@inline
+pub fn SpanPlace.steps_to(a: SpanPlace, b: SpanPlace) -> bool {
+    std.f32.abs(span_plane_height(a, b.at[0u64], b.at[2u64]) - b.at[1u64]) > 0.05f32
+}
+
+/// Checks whether segment `[a, b]` crosses the aperture reserved by `link`.
+@deterministic
+pub fn NavLink.crosses(l: NavLink, a: [f32; 3], b: [f32; 3], radius: f32) -> bool {
+    let m = horiz_vec2(l.from).add(horiz_vec2(l.to)).scale(0.5f32)
+    let y = (l.from[1u64] + l.to[1u64]) * 0.5f32
+    if pe_math.f32_min(std.f32.abs(a[1u64] - y), std.f32.abs(b[1u64] - y)) > 1.0f32 {
+        return false
+    }
+    let n = horiz_vec2(l.to).sub(horiz_vec2(l.from)).normalize_or_zero()
+    let va = horiz_vec2(a).sub(m)
+    let vb = horiz_vec2(b).sub(m)
+    let u = n.dot(va)
+    let v = n.dot(vb)
+    if (u < 0.0f32) == (v < 0.0f32) {
+        return false
+    }
+    let w = va.lerp(vb, u / (u - v))
+    w.length() <= l.width * 0.5f32 + radius
+}
+
+@deterministic
+pub fn step_tread(p: Profile, a: [f32; 3], b: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let (low, high) = if a[1u64] < b[1u64] { (a, b) } else { (b, a) }
+    let diff = pe_math.Vec3.new(low[0u64] - high[0u64], 0.0f32, low[2u64] - high[2u64]).normalize_or_zero()
+    let front = pe_math.Vec3.from_array(low).add(diff.scale(p.radius)).to_array()
+    (low, high, front)
+}
+
+@deterministic
+pub fn graph_walk_check(
+    index: NavQueryIndex,
+    terrain: NavTerrain,
+    p: Profile,
+    ignore: Option<str>,
+    ends: [[f32; 3]; 2],
+) -> bool {
+    let half = (p.height + p.padding + 0.003f32) * 0.5f32
+    let e0: [f32; 3] = [ends[0u64][0u64], ends[0u64][1u64] + half, ends[0u64][2u64]]
+    let e1: [f32; 3] = [ends[1u64][0u64], ends[1u64][1u64] + half, ends[1u64][2u64]]
+    index.walk_capsule(
+        terrain,
+        p.radius,
+        half - p.radius,
+        p.layer,
+        p.mask,
+        p.terrain,
+        [e0, e1],
+        profile_stride(p),
+        p.controller([0.0f32, 0.0f32, 0.0f32]),
+        ignore,
+    )
+}
+
+/// Joins spans `a` and `b` in whichever directions are open (`graph.rs::edges`).
+@deterministic
+pub fn add_span_edges(
+    a: u32,
+    b: u32,
+    mut layer: NavLayer,
+    sides: Option<[u32; 2]>,
+    open: [bool; 2],
+) -> bool {
+    if (!open[0u64] && !open[1u64]) || (sides is .Some(_) && !(open[0u64] && open[1u64])) {
+        return false
+    }
+    let raw_cost = mm_dist(layer.spans[a.to_u64()].at, layer.spans[b.to_u64()].at)
+    let cost = if raw_cost < 1u32 { 1u32 } else { raw_cost }
+    if open[0u64] {
+        layer.spans[a.to_u64()].edges.push(NavEdge { to: b, cost, link: .None, sides })
+        layer.stats.connections += 1u64
+    }
+    if open[1u64] {
+        layer.spans[b.to_u64()].edges.push(NavEdge { to: a, cost, link: .None, sides })
+        layer.stats.connections += 1u64
+    }
+    true
+}
+
+@deterministic
+pub fn BakeContext.clear_passage(ctx: BakeContext, p: Profile, a: [f32; 3], b: [f32; 3], is_step: bool) -> [bool; 2] {
+    if ctx.empty { return [true, true] }
+    let filter = p.filter(.None)
+    let (low, _high, front) = step_tread(p, a, b)
+    let (r_up, hh_up, l_up) = p.crown_capsule(p.step_height)
+    if bake_free(ctx.index, r_up, hh_up, l_up, filter, a, b)
+        && (!is_step || bake_free(ctx.index, r_up, hh_up, l_up, filter, front, low))
+    {
+        return [true, true]
+    }
+    let (r_dn, hh_dn, l_dn) = p.crown_capsule(-p.step_height)
+    if !bake_free(ctx.index, r_dn, hh_dn, l_dn, filter, a, b) {
+        return [false, false]
+    }
+    if std.f32.abs(a[1u64] - b[1u64]) < 0.005f32
+        && bake_free(ctx.index, p.radius, 0.0f32, p.radius + 0.005f32, filter, a, b)
+    {
+        let (rs, hhs, ls) = p.shape_capsule()
+        let ok = bake_free(ctx.index, rs, hhs, ls, filter, a, b)
+        return [ok, ok]
+    }
+    [
+        graph_walk_check(ctx.index, ctx.terrain, p, .None, [a, b]),
+        graph_walk_check(ctx.index, ctx.terrain, p, .None, [b, a]),
+    ]
+}
+
+@deterministic
+pub fn BakeContext.connect_spans(ctx: BakeContext, p: Profile, a: SpanPlace, b: SpanPlace, links: [NavLink]) -> [bool; 2] {
+    let dy = std.f32.abs(a.at[1u64] - b.at[1u64])
+    if dy > p.step_height + 0.004f32 {
+        let n = p.floor_normal()
+        let level_discont = (a.normal[1u64] >= 0.99999f32 || b.normal[1u64] >= 0.99999f32)
+            && std.f32.abs(span_plane_height(a, b.at[0u64], b.at[2u64]) - b.at[1u64]) > p.step_height + 0.004f32
+            && std.f32.abs(span_plane_height(b, a.at[0u64], a.at[2u64]) - a.at[1u64]) > p.step_height + 0.004f32
+        let steep = dy * n > horiz_dist(a.at, b.at) * std.f32.sqrt(pe_math.f32_max(1.0f32 - n * n, 0.0f32)) + 0.003f32
+        if level_discont || steep {
+            return [false, false]
+        }
+    }
+    for i in 0u64..links.len() {
+        let l = links[i]
+        if !l.kind.hop() && l.crosses(a.at, b.at, p.radius) {
+            return [false, false]
+        }
+    }
+    let samples = pe_math.f32_clamp(std.f32.ceil(horiz_dist(a.at, b.at) / 0.32f32), 2.0f32, 20.0f32).to_u64()
+    let sup_depth = pe_math.f32_max(p.step_height, 0.08f32) + 0.08f32
+    for i in 1u64..samples {
+        let u = i.to_f32() / samples.to_f32()
+        let pt = point_lerp(a.at, b.at, u)
+        if ctx.grade(p, pt) { continue }
+        if ctx.empty || bake_support(ctx.index, ctx.terrain, p, pt, sup_depth, .None) is .None {
+            return [false, false]
+        }
+    }
+    ctx.clear_passage(p, a.at, b.at, a.steps_to(b))
+}
+
+@deterministic
+priv fn BakeContext.inspect_link(ctx: BakeContext, p: Profile, link: NavLink, a: [f32; 3], b: [f32; 3]) -> Option<str> {
+    if link.ride is .Some(ride) {
+        if (!ctx.empty && bake_blocked(ctx.index, p, a, ride.board, .None) is .Some(_))
+            || (!ctx.empty && bake_blocked(ctx.index, p, ride.exit, b, .None) is .Some(_))
+        {
+            return .Some("staticClearance")
+        }
+    } else {
+        let closed = if link.kind is .Platform {
+            !ctx.empty && bake_blocked(ctx.index, p, a, b, .None) is .Some(_)
+        } else {
+            let open = ctx.clear_passage(p, a, b, true)
+            !open[0u64] || (link.bidirectional && !open[1u64])
+        }
+        if closed { return .Some("staticClearance") }
+        if !(link.kind is .Platform) {
+            let n = std.f32.ceil(horiz_dist(a, b) / 0.19f32).to_u64()
+            let sup_depth = pe_math.f32_max(p.step_height, 0.08f32) + 0.08f32
+            for i in 1u64..n {
+                let at = point_lerp(a, b, i.to_f32() / n.to_f32())
+                if !ctx.grade(p, at) && bake_support(ctx.index, ctx.terrain, p, at, sup_depth, .None) is .None {
+                    return .Some("unsupportedPassage")
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Airborne & Climbing Traversal Courses (`hop.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HopForm {
+    Arc { time: f32, launch: f32 }
+    Rise
+    Descend
+    Fall
+}
+
+@derive(Copy, Eq, Show)
+pub struct HopCourse {
+    pub form: HopForm
+    pub a: [f32; 3]
+    pub b: [f32; 3]
+    pub first: u32
+    pub second: u32
+    pub gravity: f32
+}
+
+@deterministic
+priv fn hop_tick_count(length: f32, speed: f32) -> u32 {
+    let c = std.f32.ceil(length * SIM_HZ / speed).to_u32()
+    if c < 1u32 { 1u32 } else { c }
+}
+
+@deterministic
+pub fn HopCourse.new(t: Traversal, kind: LinkKind, a: [f32; 3], b: [f32; 3]) -> HopCourse fails { NavError } {
+    let g = t.gravity
+    let rise = b[1u64] - a[1u64]
+    let across = horiz_dist(a, b)
+    match kind {
+        .Jump => {
+            let over = std.f32.sqrt(2.0f32 * pe_math.f32_max(rise, 0.0f32) / g) + 0.12f32
+            let off = (HOP_LAUNCH + std.f32.sqrt(HOP_LAUNCH * HOP_LAUNCH + 2.0f32 * g * pe_math.f32_max(-rise, 0.0f32))) / g
+            let time = pe_math.f32_max(pe_math.f32_max(across / t.air_speed, over), off)
+            let launch = rise / time + 0.5f32 * g * time
+            HopCourse { form: .Arc { time, launch }, a, b, first: std.f32.ceil(time * SIM_HZ).to_u32(), second: 0u32, gravity: g }
+        }
+        .Drop => {
+            if rise >= -0.01f32 { fail nav_err("dropRises") }
+            HopCourse {
+                form: .Fall
+                a, b
+                first: hop_tick_count(across, t.air_speed)
+                second: std.f32.ceil(std.f32.sqrt(2.0f32 * (-rise) / g) * SIM_HZ).to_u32()
+                gravity: g
+            }
+        }
+        .Climb | .Ladder => {
+            if rise > 0.01f32 {
+                HopCourse {
+                    form: .Rise
+                    a, b
+                    first: hop_tick_count(rise + HOP_LIFT, t.climb_speed)
+                    second: hop_tick_count(across, t.climb_speed)
+                    gravity: g
+                }
+            } else if rise < -0.01f32 {
+                HopCourse {
+                    form: .Descend
+                    a, b
+                    first: hop_tick_count(across, t.climb_speed)
+                    second: hop_tick_count(-rise + HOP_LIFT, t.climb_speed)
+                    gravity: g
+                }
+            } else {
+                fail nav_err("levelClimb")
+            }
+        }
+        _ => fail nav_err("notTraversal")
+    }
+}
+
+@deterministic @inline pub fn HopCourse.ticks(c: HopCourse) -> u32 { c.first + c.second }
+
+@deterministic
+priv fn part_ratio(i: u32, n: u32) -> f32 {
+    let m = if i < n { i } else { n }
+    let d = if n < 1u32 { 1u32 } else { n }
+    m.to_f32() / d.to_f32()
+}
+
+@deterministic
+pub fn HopCourse.at(c: HopCourse, k: u32) -> [f32; 3] {
+    let a = c.a
+    let b = c.b
+    if k >= c.ticks() {
+        return match c.form {
+            .Rise => [b[0u64], b[1u64] + HOP_LIFT, b[2u64]]
+            _ => b
+        }
+    }
+    let late = if k > c.first { k - c.first } else { 0u32 }
+    match c.form {
+        .Arc { time, launch } => {
+            let u = part_ratio(k, c.first)
+            let s = time * u
+            [a[0u64] + (b[0u64] - a[0u64]) * u, a[1u64] + launch * s - 0.5f32 * c.gravity * s * s, a[2u64] + (b[2u64] - a[2u64]) * u]
+        }
+        .Rise => {
+            let top = b[1u64] + HOP_LIFT
+            if k <= c.first {
+                [a[0u64], a[1u64] + (top - a[1u64]) * part_ratio(k, c.first), a[2u64]]
+            } else {
+                let u = part_ratio(late, c.second)
+                [a[0u64] + (b[0u64] - a[0u64]) * u, top, a[2u64] + (b[2u64] - a[2u64]) * u]
+            }
+        }
+        .Descend => {
+            let top = a[1u64] + HOP_LIFT
+            if k <= c.first {
+                let u = part_ratio(k, c.first)
+                [a[0u64] + (b[0u64] - a[0u64]) * u, a[1u64] + HOP_LIFT * u, a[2u64] + (b[2u64] - a[2u64]) * u]
+            } else {
+                [b[0u64], top + (b[1u64] - top) * part_ratio(late, c.second), b[2u64]]
+            }
+        }
+        .Fall => {
+            if k <= c.first {
+                let u = part_ratio(k, c.first)
+                [a[0u64] + (b[0u64] - a[0u64]) * u, a[1u64], a[2u64] + (b[2u64] - a[2u64]) * u]
+            } else {
+                let s = late.to_f32() / SIM_HZ
+                [b[0u64], pe_math.f32_max(a[1u64] - 0.5f32 * c.gravity * s * s, b[1u64]), b[2u64]]
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn HopCourse.path(c: HopCourse) -> Vec<[f32; 3]> {
+    let n = c.ticks()
+    let out = Vec.new<[f32; 3]>()
+    match c.form {
+        .Arc { .. } => {
+            let pieces = if n < 2u32 { 2u32 } else if n > 8u32 { 8u32 } else { n }
+            for i in 0u32..=pieces { out.push(c.at(n * i / pieces)) }
+        }
+        .Rise => {
+            out.push(c.a)
+            out.push(c.at(c.first))
+            out.push(c.at(n))
+            out.push(c.b)
+        }
+        _ => {
+            out.push(c.a)
+            out.push(c.at(c.first))
+            out.push(c.b)
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn HopCourse.length(c: HopCourse) -> f32 {
+    let pts = c.path()
+    let sum = 0.0f32
+    for i in 1u64..pts.len() {
+        sum = sum + pe_math.Vec3.from_array(pts[i]).sub(pe_math.Vec3.from_array(pts[i - 1u64])).length()
+    }
+    sum
+}
+
+@deterministic
+pub fn hop_controller(p: Profile, displacement: [f32; 3]) -> CharacterMove {
+    CharacterMove {
+        displacement
+        step_height: 0.0f32
+        snap_distance: 0.0f32
+        max_slope_degrees: p.max_slope_degrees
+        carry: false
+    }
+}
+
+@deterministic
+pub fn hop_fall(p: Profile, k: u32) -> CharacterMove {
+    let drop = pe_math.f32_min(p.traversal.gravity * (k.to_f32() - 0.5f32) / (SIM_HZ * SIM_HZ), 0.5f32)
+    hop_controller(p, [0.0f32, -drop, 0.0f32])
+}
+
+@deterministic
+pub fn hop_cost_mm(t: Traversal, link: NavLink, c: HopCourse) -> u32 {
+    let extra = t.penalty(link.kind, c.a, c.b) + link.extra_cost
+    let d_straight = mm_dist(c.a, c.b)
+    let d_path = round_f32_ties_away(c.length() * 1000.0f32).to_u32()
+    let base = if d_straight > d_path { d_straight } else { d_path }
+    let base1 = if base < 1u32 { 1u32 } else { base }
+    base1 + round_f32_ties_away(extra * 1000.0f32).to_u32()
+}
+
+@deterministic
+pub fn BakeContext.check_course(ctx: BakeContext, p: Profile, c: HopCourse) -> Option<str> {
+    let ground = ctx.ground && p.terrain && !(ctx.terrain.form is .Void)
+    let pts = c.path()
+    for i in 1u64..pts.len() {
+        let a = pts[i - 1u64]
+        let b = pts[i]
+        if ground {
+            let pieces = pe_math.f32_max(std.f32.ceil(horiz_dist(a, b) / 0.25f32), 1.0f32).to_u32()
+            for k in 1u32..pieces {
+                let q = point_lerp(a, b, k.to_f32() / pieces.to_f32())
+                if ctx.terrain.between(pe_math.Vec3.from_array(a), pe_math.Vec3.from_array(q), 0.01f32) {
+                    return .Some("terrainClearance")
+                }
+            }
+        }
+        if !ctx.empty && bake_blocked(ctx.index, p, a, b, .None) is .Some(_) {
+            return .Some("staticClearance")
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn BakeContext.inspect_hop(ctx: BakeContext, p: Profile, link: NavLink, a: [f32; 3], b: [f32; 3]) -> Result<u32, str> {
+    let fwd = match try HopCourse.new(p.traversal, link.kind, a, b) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e.message)
+    }
+    if ctx.check_course(p, fwd) is .Some(reason) { return .Err(reason) }
+    if link.bidirectional {
+        let back = match try HopCourse.new(p.traversal, link.kind, b, a) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e.message)
+        }
+        if ctx.check_course(p, back) is .Some(reason) { return .Err(reason) }
+    }
+    .Ok(hop_cost_mm(p.traversal, link, fwd))
+}
+
+@deterministic
+pub fn generated_hop_link(kind: LinkKind, from: u32, to: u32, a: [f32; 3], b: [f32; 3], width: f32) -> NavLink {
+    let tag = kind.tag()
+    NavLink {
+        id: "${tag}-${from}-${to}"
+        kind
+        from: a
+        to: b
+        body: .None
+        ride: .None
+        width
+        bidirectional: false
+        extra_cost: 0.0f32
+    }
+}
+
+// ============================================================================
+// Layer Connectivity, Authored & Generated Links, Greedy Polygon Merging
+// ============================================================================
+
+@deterministic
+pub fn NavLayer.link_at(l: NavLayer, config: WalkConfig, index: u16) -> NavLink {
+    let i = index.to_u64()
+    if i < config.links.len() {
+        config.links[i].clone_link()
+    } else {
+        l.hops[i - config.links.len()].clone_link()
+    }
+}
+
+@deterministic
+pub fn NavLayer.joined(l: NavLayer, from: u32, to: u32) -> bool {
+    let edges = l.spans[from.to_u64()].edges
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.to == to && e.link is .None && e.sides is .None { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn NavLayer.through(l: NavLayer, a: u32, b: u32, column: u64) -> Option<u32> {
+    let cvec = l.columns[column]
+    for i in 0u64..cvec.len() {
+        let side = cvec[i]
+        if l.joined(a, side) && l.joined(side, a) && l.joined(side, b) && l.joined(b, side) {
+            return .Some(side)
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn NavLayer.joined_to_col(l: NavLayer, from: u32, column: u64) -> bool {
+    let edges = l.spans[from.to_u64()].edges
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.link is .None && l.spans[e.to.to_u64()].column == column { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn NavLayer.hop_scan(l: NavLayer, axis: u64) -> (i32, i32) {
+    let pitch = l.grid.spacing[axis]
+    let near = pe_math.f32_max(std.f32.ceil(1.5f32 / pitch), 1.0f32).to_i32()
+    let jump_c = std.f32.floor(l.profile.traversal.jump_distance / pitch).to_i32()
+    (near, if jump_c > near { jump_c } else { near })
+}
+
+@deterministic
+pub fn NavLayer.offer_hops_from(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, from: u32) -> bool {
+    let t = layer.profile.traversal
+    if !t.generates() || layer.spans[from.to_u64()].dead() { return true }
+    let step = layer.profile.step_height + 0.004f32
+    let width = 2.0f32 * (layer.profile.radius + layer.profile.padding)
+    let base = config.links.len()
+    let col = layer.spans[from.to_u64()].column
+    let a = layer.spans[from.to_u64()].at
+    let dirs: [[i32; 2]; 4] = [[1i32, 0i32], [-1i32, 0i32], [0i32, 1i32], [0i32, -1i32]]
+    for di in 0u64..4u64 {
+        let dx = dirs[di][0u64]
+        let dz = dirs[di][1u64]
+        let .Some(next) = layer.grid.offset(col, dx, dz) else { continue }
+        if layer.joined_to_col(from, next) { continue }
+        let axis: u64 = if dx != 0i32 { 0u64 } else { 1u64 }
+        let pitch = layer.grid.spacing[axis]
+        let (near, far) = layer.hop_scan(axis)
+        let found: [bool; 3] = [false, false, false]
+        let k: i32 = 1i32
+        while k <= far {
+            let .Some(tcol) = layer.grid.offset(col, dx * k, dz * k) else { break }
+            let nslots = layer.columns[tcol].len()
+            for slot in 0u64..nslots {
+                let to = layer.columns[tcol][slot]
+                let b = layer.spans[to.to_u64()].at
+                let rise = b[1u64] - a[1u64]
+                let reach = k.to_f32() * pitch
+                let leap = t.jump_distance > 0.0f32
+                    && reach <= t.jump_distance + 0.001f32
+                    && rise <= pe_math.f32_max(t.jump_height, step)
+                    && -rise <= pe_math.f32_max(t.drop_height, step)
+                let matched = false
+                let which: u64 = 0u64
+                let kind: LinkKind = .Jump
+                if rise < -step && k <= near && -rise <= t.drop_height {
+                    matched = true; which = 0u64; kind = .Drop
+                } else if rise > step && k <= near && rise <= t.climb_height {
+                    matched = true; which = 1u64; kind = .Climb
+                } else if leap && (k > 1i32 || std.f32.abs(rise) > step) {
+                    matched = true; which = 2u64; kind = .Jump
+                }
+                if !matched || found[which] { continue }
+                let link = generated_hop_link(kind, from, to, a, b, width)
+                let cost = match ctx.inspect_hop(layer.profile, link, a, b) {
+                    .Ok(c) => c
+                    .Err(_) => {
+                        layer.stats.rejected += 1u64
+                        continue
+                    }
+                }
+                let slot_idx: u64 = match sorted_u16_pop_first(mut layer.spare_hops) {
+                    .Some(s) => s.to_u64()
+                    .None => {
+                        if layer.hops.len() >= MAX_HOPS || base + layer.hops.len() > 65535u64 {
+                            layer.stats.truncated = true
+                            return false
+                        }
+                        layer.hops.push(link.clone_link())
+                        layer.links.push(.Resolved { pair: [from, to] })
+                        layer.hops.len() - 1u64
+                    }
+                }
+                found[which] = true
+                layer.hops[slot_idx] = move link
+                layer.links[base + slot_idx] = .Resolved { pair: [from, to] }
+                layer.spans[from.to_u64()].edges.push(NavEdge {
+                    to
+                    cost
+                    link: .Some((base + slot_idx).to_u16())
+                    sides: .None
+                })
+                layer.stats.connections += 1u64
+                layer.stats.traversals += 1u64
+            }
+            k += 1i32
+        }
+    }
+    true
+}
+
+@deterministic
+pub fn NavLayer.attach_link(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, i: u64) -> LinkResolution {
+    let link = config.links[i]
+    let pair_res = layer.links_in_scope(link)
+    if pair_res is .Resolved { pair } {
+        let a = pair[0u64]
+        let b = pair[1u64]
+        let start = layer.spans[a.to_u64()].at
+        let end = layer.spans[b.to_u64()].at
+        if link.kind.hop() {
+            match ctx.inspect_hop(layer.profile, link, start, end) {
+                .Err(reason) => return .Failed { reason }
+                .Ok(cost) => {
+                    let edge = NavEdge { to: b, cost, link: .Some(i.to_u16()), sides: .None }
+                    layer.spans[a.to_u64()].edges.push(edge)
+                    layer.stats.connections += 1u64
+                    if link.bidirectional {
+                        layer.spans[b.to_u64()].edges.push(NavEdge { to: a, cost, link: .Some(i.to_u16()), sides: .None })
+                        layer.stats.connections += 1u64
+                    }
+                }
+            }
+        } else {
+            if ctx.inspect_link(layer.profile, link, start, end) is .Some(reason) {
+                return .Failed { reason }
+            }
+            let d = match link.ride {
+                .Some(r) => mm_dist(start, r.board) + mm_dist(r.board, r.exit) + mm_dist(r.exit, end)
+                .None => mm_dist(start, end)
+            }
+            let raw = mm_dist(start, end)
+            let best_d = if d > raw { d } else { raw }
+            let base = if best_d < 1u32 { 1u32 } else { best_d }
+            let cost = base + round_f32_ties_away(link.extra_cost * 1000.0f32).to_u32()
+            let edge = NavEdge { to: b, cost, link: .Some(i.to_u16()), sides: .None }
+            layer.spans[a.to_u64()].edges.push(edge)
+            layer.stats.connections += 1u64
+            if link.bidirectional {
+                layer.spans[b.to_u64()].edges.push(NavEdge { to: a, cost, link: .Some(i.to_u16()), sides: .None })
+                layer.stats.connections += 1u64
+            }
+        }
+    }
+    pair_res
+}
+
+@deterministic
+priv fn edge_less(a: NavEdge, b: NavEdge) -> bool {
+    if a.to != b.to { return a.to < b.to }
+    match (a.link, b.link) {
+        (.None, .Some(_)) => true
+        (.Some(_), .None) => false
+        (.None, .None) => false
+        (.Some(x), .Some(y)) => x < y
+    }
+}
+
+@deterministic
+pub fn NavLayer.sort_edges(mut layer: NavLayer) {
+    for si in 0u64..layer.spans.len() {
+        let n = layer.spans[si].edges.len()
+        for i in 1u64..n {
+            let j = i
+            while j > 0u64 && edge_less(layer.spans[si].edges[j], layer.spans[si].edges[j - 1u64]) {
+                layer.spans[si].edges.swap(j, j - 1u64)
+                j -= 1u64
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn NavLayer.connect_all(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig) {
+    let dirs: [[i32; 2]; 4] = [[1i32, 0i32], [0i32, 1i32], [1i32, 1i32], [-1i32, 1i32]]
+    let nspans = layer.spans.len()
+    for di in 0u64..4u64 {
+        let dx = dirs[di][0u64]
+        let dz = dirs[di][1u64]
+        for i in 0u64..nspans {
+            let col = layer.spans[i].column
+            let .Some(next) = layer.grid.offset(col, dx, dz) else { continue }
+            let ncol = layer.columns[next].len()
+            for j in 0u64..ncol {
+                let a = i.to_u32()
+                let b = layer.columns[next][j]
+                let sides: Option<[u32; 2]> = if dx != 0i32 && dz != 0i32 {
+                    let .Some(cx) = layer.grid.offset(col, dx, 0i32) else { continue }
+                    let .Some(cz) = layer.grid.offset(col, 0i32, dz) else { continue }
+                    let .Some(sx) = layer.through(a, b, cx) else { continue }
+                    let .Some(sz) = layer.through(a, b, cz) else { continue }
+                    .Some([sx, sz])
+                } else {
+                    .None
+                }
+                let open = ctx.connect_spans(layer.profile, layer.span_place(a), layer.span_place(b), config.links.view_of())
+                let _ = add_span_edges(a, b, mut layer, sides, open)
+            }
+        }
+    }
+    for i in 0u64..config.links.len() {
+        let pair = layer.attach_link(ctx, config, i)
+        layer.links.push(move pair)
+    }
+    if layer.profile.traversal.generates() {
+        for from in 0u64..layer.spans.len() {
+            if !layer.offer_hops_from(ctx, config, from.to_u32()) { break }
+        }
+    }
+    layer.sort_edges()
+}
+
+// ============================================================================
+// Greedy Coplanar Convex Rectangle Polygon Merging & Portals (`graph.rs::compute_merge`)
+// ============================================================================
+
+@deterministic
+priv fn compatible_poly(anchor: SpanPlace, other: SpanPlace) -> bool {
+    anchor.support == other.support
+        && pe_math.Vec3.from_array(anchor.normal).dot(pe_math.Vec3.from_array(other.normal)) > 0.99999f32
+        && std.f32.abs(span_plane_height(anchor, other.at[0u64], other.at[2u64]) - other.at[1u64]) <= 0.002f32
+}
+
+@deterministic
+priv fn extend_poly(l: NavLayer, anchor: SpanPlace, from: u32, dx: i32, dz: i32, polys: [u32]) -> Option<u32> {
+    let .Some(col) = l.grid.offset(l.column_of(from), dx, dz) else { return .None }
+    let edges = l.spans[from.to_u64()].edges
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.link is .None && e.sides is .None {
+            let n = e.to
+            if polys[n.to_u64()] == NO_POLY && l.column_of(n) == col && compatible_poly(anchor, l.span_place(n)) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn NavLayer.merge(mut layer: NavLayer) {
+    if !layer.profile.medium.is_walk() { return }
+    let dx = layer.grid.spacing[0u64]
+    let dz = layer.grid.spacing[1u64]
+    let nspans = layer.spans.len()
+    let order = Vec.with_capacity<u32>(nspans)
+    for c in 0u64..layer.grid.count() {
+        for ci in 0u64..layer.columns[c].len() { order.push(layer.columns[c][ci]) }
+    }
+    let place = Vec.filled<u32>(nspans, NO_POLY)
+    for at in 0u64..order.len() { place[order[at].to_u64()] = at.to_u32() }
+    let polys = Vec.filled<u32>(nspans, NO_POLY)
+    let polygons = Vec.new<NavPolygon>()
+    for oi in 0u64..order.len() {
+        let first = order[oi]
+        if polys[first.to_u64()] != NO_POLY { continue }
+        let anchor = layer.span_place(first)
+        let cells = Vec.new<u32>()
+        cells.push(first)
+        while extend_poly(layer, anchor, cells[cells.len() - 1u64], 1i32, 0i32, polys.view_of()) is .Some(next) {
+            cells.push(next)
+        }
+        let w = cells.len()
+        let tail = Vec.with_capacity<u32>(w)
+        while true {
+            tail.clear()
+            let row_start = cells.len() - w
+            let ok = for k in 0u64..w {
+                let above = cells[row_start + k]
+                let .Some(next) = extend_poly(layer, anchor, above, 0i32, 1i32, polys.view_of()) else {
+                    break false
+                }
+                if !tail.is_empty() && !layer.joined(tail[tail.len() - 1u64], next) {
+                    break false
+                }
+                tail.push(next)
+            } else { true }
+            if !ok { break }
+            for k in 0u64..tail.len() { cells.push(tail[k]) }
+        }
+        let last = layer.at(cells[cells.len() - 1u64])
+        let l_x = anchor.at[0u64] - dx * 0.5f32
+        let n_z = anchor.at[2u64] - dz * 0.5f32
+        let r_x = last[0u64] + dx * 0.5f32
+        let b_z = last[2u64] + dz * 0.5f32
+        let corners: [[f32; 3]; 4] = [
+            [l_x, span_plane_height(anchor, l_x, n_z), n_z],
+            [l_x, span_plane_height(anchor, l_x, b_z), b_z],
+            [r_x, span_plane_height(anchor, r_x, b_z), b_z],
+            [r_x, span_plane_height(anchor, r_x, n_z), n_z],
+        ]
+        let pid = polygons.len().to_u32()
+        polygons.push(NavPolygon {
+            id: pid
+            corners
+            cells: cells.len()
+            normal: anchor.normal
+            support: anchor.support.clone()
+            neighbors: Vec.new<u32>()
+        })
+        for ci in 0u64..cells.len() { polys[cells[ci].to_u64()] = pid }
+    }
+    let portals = Vec.new<NavPortal>()
+    for oi in 0u64..order.len() {
+        let i = order[oi]
+        let a_poly = polys[i.to_u64()]
+        // Collect plain neighbors sorted by `place`
+        let plain = Vec.new<u32>()
+        let edges = layer.spans[i.to_u64()].edges
+        for ei in 0u64..edges.len() {
+            let e = edges[ei]
+            if e.link is .None && e.sides is .None { plain.push(e.to) }
+        }
+        for pi in 1u64..plain.len() {
+            let j = pi
+            while j > 0u64 && place[plain[j].to_u64()] < place[plain[j - 1u64].to_u64()] {
+                plain.swap(j, j - 1u64)
+                j -= 1u64
+            }
+        }
+        for pi in 0u64..plain.len() {
+            let to = plain[pi]
+            let b_poly = polys[to.to_u64()]
+            if a_poly == b_poly { continue }
+            let back = layer.joined(to, i)
+            if back && place[to.to_u64()] <= place[i.to_u64()] { continue }
+            let pa = pe_math.Vec3.from_array(layer.at(i))
+            let pb = pe_math.Vec3.from_array(layer.at(to))
+            let mid = pa.add(pb).scale(0.5f32)
+            let same_col_x = (layer.column_of(i) % layer.grid.width) == (layer.column_of(to) % layer.grid.width)
+            let side = if same_col_x { pe_math.Vec3.new(dx * 0.5f32, 0.0f32, 0.0f32) } else { pe_math.Vec3.new(0.0f32, 0.0f32, dz * 0.5f32) }
+            portals.push(NavPortal {
+                polygons: [a_poly, b_poly]
+                spans: [i, to]
+                points: [mid.sub(side).to_array(), mid.add(side).to_array()]
+            })
+            let _ = sorted_u32_insert(mut polygons[a_poly.to_u64()].neighbors, b_poly)
+            if back {
+                let _ = sorted_u32_insert(mut polygons[b_poly.to_u64()].neighbors, a_poly)
+            }
+        }
+    }
+    for i in 0u64..nspans { layer.spans[i].poly = polys[i] }
+    layer.polygons = move polygons
+    layer.portals = move portals
+    layer.stats.portals = layer.portals.len()
+}
+
+// ============================================================================
+// Iterative Kosaraju Strongly Connected Regions (`regions.rs`)
+// ============================================================================
+
+pub struct RegionRow {
+    pub id: u64
+    pub example: [f32; 3]
+    pub cells: u64
+    pub horizontal_area: f32
+    pub bounds: [f32; 6]
+    pub outgoing: Vec<u32>
+    pub incoming: Vec<u32>
+    pub reachable: Option<bool>
+}
+
+pub struct RegionsReport {
+    pub profile: str
+    pub mesh_revision: str
+    pub navigation_revision: str
+    pub total: u64
+    pub free_cells: u64
+    pub blocked_cells: u64
+    pub start_region: Option<u64>
+    pub reachable_cells: Option<u64>
+    pub rows: Vec<RegionRow>
+}
+
+/// Iterative Kosaraju SCC decomposition over a directed live adjacency graph (`regions.rs`).
+@deterministic
+pub fn kosaraju_scc(n: u64, blocked: [bool], outgoing: [Vec<u64>], incoming: [Vec<u64>]) -> Vec<Option<u64>> {
+    let order = Vec.with_capacity<u64>(n)
+    let visited = Vec.with_capacity<bool>(n)
+    for i in 0u64..n { visited.push(blocked[i]) }
+    let frame_node = Vec.new<u64>()
+    let frame_idx = Vec.new<u64>()
+    for first in 0u64..n {
+        if visited[first] { continue }
+        visited[first] = true
+        frame_node.push(first)
+        frame_idx.push(0u64)
+        while !frame_node.is_empty() {
+            let top = frame_node.len() - 1u64
+            let u = frame_node[top]
+            let k = frame_idx[top]
+            if k < outgoing[u].len() {
+                frame_idx[top] = k + 1u64
+                let nxt = outgoing[u][k]
+                if !visited[nxt] {
+                    visited[nxt] = true
+                    frame_node.push(nxt)
+                    frame_idx.push(0u64)
+                }
+            } else {
+                order.push(u)
+                frame_node.truncate(top)
+                frame_idx.truncate(top)
+            }
+        }
+    }
+    let ids = Vec.filled<Option<u64>>(n, .None)
+    let work = Vec.new<u64>()
+    let members = Vec.new<u64>()
+    let oi = order.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let first = order[oi]
+        if ids[first] is .Some(_) { continue }
+        work.push(first)
+        ids[first] = .Some(first)
+        let lowest = first
+        while !work.is_empty() {
+            let last = work.len() - 1u64
+            let u = work[last]
+            work.truncate(last)
+            members.push(u)
+            if u < lowest { lowest = u }
+            for pi in 0u64..incoming[u].len() {
+                let prev = incoming[u][pi]
+                if ids[prev] is .None {
+                    ids[prev] = .Some(first)
+                    work.push(prev)
+                }
+            }
+        }
+        for mi in 0u64..members.len() { ids[members[mi]] = .Some(lowest) }
+        members.clear()
+    }
+    ids
+}

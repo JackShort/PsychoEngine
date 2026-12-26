@@ -1,4 +1,4 @@
-"""End-to-end CLI, MCP, and Psychoscript verification for Area 2 NPC AI:
+"""End-to-end CLI, MCP, and Venom script verification for Area 2 NPC AI:
 declarative policies (`npc.policy.*`, `Policy` component, auto-trace),
 scored spatial queries (`type: "spots"`, `npc.spots`), and entity-owned
 claimable spots / 3D navmesh squad slots (`Spot` component, `claimSpot`)."""

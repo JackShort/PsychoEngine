@@ -1,0 +1,707 @@
+/// VIR1 portable register bytecode format, validator, and deterministic CPU interpreter.
+/// 1:1 port of `plugins/vfx/src/modules/runtime.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+pub const VIR_MAX_OPS: u64 = 96u64
+pub const VIR_HEADER: u64 = 4u64
+pub const VIR_WORDS: u64 = 1024u64
+pub const VIR_FORMAT: u32 = 0x3152_4956u32 // "VIR1"
+pub const VIR_BOOL: u32 = 5u32
+
+// VIR1 opcodes (1..=45)
+pub const VIR_OP_LITERAL: u32   = 1u32
+pub const VIR_OP_GET: u32       = 2u32
+pub const VIR_OP_PUT: u32       = 3u32
+pub const VIR_OP_PARAM: u32     = 4u32
+pub const VIR_OP_SWIZZLE: u32   = 5u32
+pub const VIR_OP_PACK: u32      = 6u32
+pub const VIR_OP_BROADCAST: u32 = 7u32
+pub const VIR_OP_ADD: u32       = 8u32
+pub const VIR_OP_SUB: u32       = 9u32
+pub const VIR_OP_MUL: u32       = 10u32
+pub const VIR_OP_DIV: u32       = 11u32
+pub const VIR_OP_MIN: u32       = 12u32
+pub const VIR_OP_MAX: u32       = 13u32
+pub const VIR_OP_MIX: u32       = 14u32
+pub const VIR_OP_CLAMP: u32     = 15u32
+pub const VIR_OP_NEG: u32       = 16u32
+pub const VIR_OP_ABS: u32       = 17u32
+pub const VIR_OP_SATURATE: u32  = 18u32
+pub const VIR_OP_SQRT: u32      = 19u32
+pub const VIR_OP_FLOOR: u32     = 20u32
+pub const VIR_OP_FRACT: u32     = 21u32
+pub const VIR_OP_CEIL: u32      = 22u32
+pub const VIR_OP_SIGN: u32      = 23u32
+pub const VIR_OP_SIN: u32       = 24u32
+pub const VIR_OP_COS: u32       = 25u32
+pub const VIR_OP_DOT: u32       = 26u32
+pub const VIR_OP_LENGTH: u32    = 27u32
+pub const VIR_OP_NORMALIZE: u32 = 28u32
+pub const VIR_OP_CROSS: u32     = 29u32
+pub const VIR_OP_LESS: u32      = 30u32
+pub const VIR_OP_GREATER: u32   = 31u32
+pub const VIR_OP_EQ: u32        = 32u32
+pub const VIR_OP_LE: u32        = 33u32
+pub const VIR_OP_GE: u32        = 34u32
+pub const VIR_OP_NE: u32        = 35u32
+pub const VIR_OP_NOT: u32       = 36u32
+pub const VIR_OP_AND: u32       = 37u32
+pub const VIR_OP_OR: u32        = 38u32
+pub const VIR_OP_SELECT: u32    = 39u32
+pub const VIR_OP_CURVE: u32     = 40u32
+pub const VIR_OP_GRADIENT: u32  = 41u32
+pub const VIR_OP_TEXTURE: u32   = 42u32
+pub const VIR_OP_FIELD: u32     = 43u32
+pub const VIR_OP_STEP: u32      = 44u32
+pub const VIR_OP_SMOOTH: u32    = 45u32
+
+// VIR1 particle field IDs
+pub const VIR_FIELD_DT: u32             = 0u32
+pub const VIR_FIELD_AGE: u32            = 1u32
+pub const VIR_FIELD_LIFE: u32           = 2u32
+pub const VIR_FIELD_NORMALIZED: u32     = 3u32
+pub const VIR_FIELD_ORDINAL: u32        = 4u32
+pub const VIR_FIELD_POSITION: u32       = 5u32
+pub const VIR_FIELD_PREVIOUS: u32       = 6u32
+pub const VIR_FIELD_VELOCITY: u32       = 7u32
+pub const VIR_FIELD_SIZE: u32           = 8u32
+pub const VIR_FIELD_ROTATION: u32       = 9u32
+pub const VIR_FIELD_TINT: u32           = 10u32
+pub const VIR_FIELD_BIRTH_RANDOM: u32   = 11u32
+pub const VIR_FIELD_CUSTOM: u32         = 16u32
+pub const VIR_FIELD_EVENT_POSITION: u32 = 20u32
+pub const VIR_FIELD_EVENT_NORMAL: u32   = 21u32
+pub const VIR_FIELD_EVENT_VELOCITY: u32 = 22u32
+pub const VIR_FIELD_EVENT_TINT: u32     = 23u32
+pub const VIR_FIELD_EVENT_KIND: u32     = 24u32
+pub const VIR_FIELD_EVENT_INDEX: u32    = 25u32
+pub const VIR_FIELD_EVENT_COUNT: u32    = 26u32
+pub const VIR_FIELD_EVENT_PARENT: u32   = 27u32
+pub const VIR_FIELD_EVENT_TICK: u32     = 28u32
+pub const VIR_FIELD_EVENT_ORDINAL: u32  = 29u32
+
+/// Fixed 1024-word (4096-byte) VIR1 register program stored in a heap `Vec<u32>` to keep stack frames compact.
+@derive(Eq, Show)
+pub struct VirProgram {
+    pub words: Vec<u32>
+}
+
+pub fn VirProgram.default() -> VirProgram {
+    VirProgram { words: Vec.filled<u32>(VIR_WORDS, 0u32) }
+}
+
+pub fn VirProgram.duplicate(p: VirProgram) -> VirProgram {
+    let out = Vec.with_capacity<u32>(p.words.len())
+    for i in 0u64..p.words.len() { out.push(p.words[i]) }
+    VirProgram { words: move out }
+}
+
+/// Core particle payload passed through VIR1 programs (`ir::Particle`).
+@derive(Copy, Eq, Show)
+pub struct VirParticle {
+    pub position: [f32; 3]
+    pub previous: [f32; 3]
+    pub velocity: [f32; 3]
+    pub age: f32
+    pub life: f32
+    pub size: f32
+    pub rotation: f32
+    pub tint: [f32; 4]
+    pub attrs: [f32; 4]
+}
+
+pub fn VirParticle.default() -> VirParticle {
+    VirParticle {
+        position: [0.0f32, 0.0f32, 0.0f32]
+        previous: [0.0f32, 0.0f32, 0.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        age: 0.0f32
+        life: 0.0f32
+        size: 0.0f32
+        rotation: 0.0f32
+        tint: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        attrs: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// Six `vec4` event context rows for `particleEvent` VIR1 programs.
+@derive(Copy, Eq, Show)
+pub struct VirEventInputs {
+    pub rows: [[f32; 4]; 6]
+}
+
+pub fn VirEventInputs.default() -> VirEventInputs {
+    VirEventInputs {
+        rows: [
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        ]
+    }
+}
+
+/// Decoded VIR1 instruction referencing payload slice `[payload_start..payload_end]` inside `program.words`.
+@derive(Copy, Eq, Show)
+pub struct VirInst {
+    pub op: u32
+    pub ty: u32
+    pub arg: u32
+    pub ids: [u64; 4]
+    pub payload_start: u64
+    pub payload_end: u64
+}
+
+@deterministic
+@inline
+pub fn vir_lanes(ty: u32) -> u64 {
+    if ty == VIR_BOOL { 1u64 } else { ty.to_u64() }
+}
+
+@deterministic
+@inline
+priv fn vir_f(v: u32) -> f32 {
+    std.f32.from_bits(v)
+}
+
+@deterministic
+pub fn vir_decode(program: VirProgram, mut pc: u64) -> Option<VirInst> {
+    let n = program.words.len()
+    if pc + 3u64 > n { return .None }
+    let h0 = program.words[pc]
+    let h1 = program.words[pc + 1u64]
+    let h2 = program.words[pc + 2u64]
+    let plen = if h2 < 1025u32 { h2.to_u64() } else { 1025u64 }
+    let start = pc + 3u64
+    let end = start + plen
+    if end > n { return .None }
+    pc = end
+    .Some(VirInst {
+        op: h0 & 255u32
+        ty: (h0 >> 8u32) & 255u32
+        arg: h0 >> 16u32
+        ids: [
+            (h1 & 255u32).to_u64(),
+            ((h1 >> 8u32) & 255u32).to_u64(),
+            ((h1 >> 16u32) & 255u32).to_u64(),
+            ((h1 >> 24u32) & 255u32).to_u64(),
+        ]
+        payload_start: start
+        payload_end: end
+    })
+}
+
+@deterministic
+priv fn vir_attr_valid(arg: u32, ty: u32, write: bool) -> bool {
+    if arg == VIR_FIELD_DT || arg == VIR_FIELD_AGE || arg == VIR_FIELD_NORMALIZED || arg == VIR_FIELD_ORDINAL {
+        return !write && ty == 1u32
+    }
+    if arg == VIR_FIELD_LIFE || arg == VIR_FIELD_SIZE || arg == VIR_FIELD_ROTATION {
+        return ty == 1u32
+    }
+    if arg == VIR_FIELD_PREVIOUS { return !write && ty == 3u32 }
+    if arg == VIR_FIELD_BIRTH_RANDOM { return !write && ty == 4u32 }
+    if arg == VIR_FIELD_POSITION || arg == VIR_FIELD_VELOCITY { return ty == 3u32 }
+    if arg == VIR_FIELD_TINT { return ty == 4u32 }
+    if arg >= VIR_FIELD_CUSTOM && arg <= 19u32 {
+        return (arg - VIR_FIELD_CUSTOM) + vir_lanes(ty).to_u32() <= 4u32
+    }
+    if arg >= VIR_FIELD_EVENT_POSITION && arg <= VIR_FIELD_EVENT_VELOCITY {
+        return !write && ty == 3u32
+    }
+    if arg == VIR_FIELD_EVENT_TINT { return !write && ty == 4u32 }
+    if arg >= VIR_FIELD_EVENT_KIND && arg <= VIR_FIELD_EVENT_ORDINAL {
+        return !write && ty == 1u32
+    }
+    false
+}
+
+@deterministic
+pub fn vir_validate(program: VirProgram) -> bool {
+    let ev = false
+    vir_validate_inputs(program, mut ev)
+}
+
+@deterministic
+pub fn vir_validate_inputs(program: VirProgram, mut event: bool) -> bool {
+    event = false
+    if program.words.len() < VIR_WORDS { return false }
+    let count = program.words[1u64].to_u64()
+    if program.words[0u64] != VIR_FORMAT
+        || count < 1u64 || count > VIR_MAX_OPS
+        || program.words[2u64].to_u64() > program.words.len()
+        || program.words[3u64] < 1u32 || program.words[3u64] > 12u32
+    {
+        return false
+    }
+    let types = [0u32; 96]
+    let pc: u64 = VIR_HEADER
+    let written: u32 = 0u32
+    let outputs: u32 = 0u32
+    for i in 0u64..count {
+        let .Some(ins) = vir_decode(program, mut pc) else { return false }
+        let op = ins.op
+        let ty = ins.ty
+        let arg = ins.arg
+        if ty < 1u32 || ty > VIR_BOOL { return false }
+        for k in 0u64..4u64 {
+            if ins.ids[k] >= VIR_MAX_OPS { return false }
+        }
+        let n = vir_lanes(ty)
+        let a = types[ins.ids[0u64]]
+        let b = types[ins.ids[1u64]]
+        let c = types[ins.ids[2u64]]
+        let numeric = ty <= 4u32
+        let dlen = ins.payload_end - ins.payload_start
+        let has_payload_op = op == VIR_OP_LITERAL || op == VIR_OP_PARAM || op == VIR_OP_PUT
+            || op == VIR_OP_CURVE || op == VIR_OP_GRADIENT || op == VIR_OP_TEXTURE || op == VIR_OP_FIELD
+        if !has_payload_op && dlen != 0u64 { return false }
+        let has_arg_op = op == VIR_OP_GET || op == VIR_OP_PUT || op == VIR_OP_PARAM || op == VIR_OP_SWIZZLE
+            || op == VIR_OP_CURVE || op == VIR_OP_GRADIENT || op == VIR_OP_TEXTURE || op == VIR_OP_FIELD
+            || op == VIR_OP_DOT || op == VIR_OP_LENGTH
+        if !has_arg_op && arg != 0u32 { return false }
+        for k in ins.payload_start..ins.payload_end {
+            if !std.f32.is_finite(vir_f(program.words[k])) { return false }
+        }
+        let ok: bool = false
+        if op == VIR_OP_LITERAL || op == VIR_OP_PARAM {
+            let p0 = if dlen > 0u64 { vir_f(program.words[ins.payload_start]) } else { 0.0f32 }
+            ok = dlen == n && arg < 16u32 && (numeric || p0 == 1.0f32 || p0 == 0.0f32)
+        } else if op == VIR_OP_GET {
+            if arg >= VIR_FIELD_EVENT_POSITION { event = true }
+            ok = vir_attr_valid(arg, ty, false)
+        } else if op == VIR_OP_PUT {
+            if !vir_attr_valid(arg, ty, true) || a != ty || dlen != 2u64 * n { return false }
+            let mask: u32 = if arg >= VIR_FIELD_CUSTOM {
+                ((1u32 << n.to_u32()) - 1u32) << arg
+            } else {
+                1u32 << arg
+            }
+            if (written & mask) != 0u32 { return false }
+            written = written | mask
+            outputs += 1u32
+            let bounds_ok = true
+            for k in 0u64..n {
+                if vir_f(program.words[ins.payload_start + k]) > vir_f(program.words[ins.payload_start + n + k]) {
+                    bounds_ok = false
+                }
+            }
+            ok = bounds_ok
+        } else if op == VIR_OP_SWIZZLE {
+            let lanes_ok = numeric && a >= 2u32 && a <= 4u32
+            if lanes_ok {
+                for k in 0u64..n {
+                    if ((arg >> (2u32 * k.to_u32())) & 3u32) >= a { lanes_ok = false }
+                }
+            }
+            ok = lanes_ok
+        } else if op == VIR_OP_PACK {
+            let p_ok = numeric && ty >= 2u32 && ty <= 4u32
+            if p_ok {
+                for k in 0u64..n {
+                    if types[ins.ids[k]] != 1u32 { p_ok = false }
+                }
+            }
+            ok = p_ok
+        } else if op == VIR_OP_BROADCAST {
+            ok = a == 1u32 && ty >= 2u32 && ty <= 4u32
+        } else if op == VIR_OP_ADD || op == VIR_OP_SUB || op == VIR_OP_MUL || op == VIR_OP_DIV
+            || op == VIR_OP_MIN || op == VIR_OP_MAX || op == VIR_OP_STEP
+        {
+            ok = numeric && a == ty && b == ty
+        } else if op == VIR_OP_MIX || op == VIR_OP_CLAMP || op == VIR_OP_SMOOTH {
+            ok = numeric && a == ty && b == ty && c == ty
+        } else if op == VIR_OP_NEG || op == VIR_OP_ABS || op == VIR_OP_SATURATE || op == VIR_OP_SQRT
+            || op == VIR_OP_FLOOR || op == VIR_OP_FRACT || op == VIR_OP_CEIL || op == VIR_OP_SIGN
+            || op == VIR_OP_SIN || op == VIR_OP_COS
+        {
+            ok = numeric && a == ty
+        } else if op == VIR_OP_DOT {
+            ok = ty == 1u32 && a == arg && a == b && a >= 2u32 && a <= 4u32
+        } else if op == VIR_OP_LENGTH {
+            ok = ty == 1u32 && a == arg && a >= 2u32 && a <= 4u32
+        } else if op == VIR_OP_NORMALIZE {
+            ok = a == ty && a >= 2u32 && a <= 4u32
+        } else if op == VIR_OP_CROSS {
+            ok = ty == 3u32 && a == 3u32 && b == 3u32
+        } else if op == VIR_OP_LESS || op == VIR_OP_GREATER || op == VIR_OP_LE || op == VIR_OP_GE {
+            ok = ty == VIR_BOOL && a == 1u32 && b == 1u32
+        } else if op == VIR_OP_EQ || op == VIR_OP_NE {
+            ok = ty == VIR_BOOL && (a == 1u32 || a == VIR_BOOL) && b == a
+        } else if op == VIR_OP_NOT {
+            ok = ty == VIR_BOOL && a == VIR_BOOL
+        } else if op == VIR_OP_AND || op == VIR_OP_OR {
+            ok = ty == VIR_BOOL && a == VIR_BOOL && b == VIR_BOOL
+        } else if op == VIR_OP_SELECT {
+            ok = a == VIR_BOOL && b == ty && c == ty
+        } else if op == VIR_OP_CURVE || op == VIR_OP_GRADIENT {
+            let stride = n + 1u64
+            let kcount = dlen / stride
+            let expect_ty: u32 = if op == VIR_OP_CURVE { 1u32 } else { 4u32 }
+            let c_ok = arg < 6u32 && a == 1u32 && ty == expect_ty
+                && kcount >= 2u64 && kcount <= 16u64 && kcount * stride == dlen
+            if c_ok {
+                for j in 1u64..kcount {
+                    let prev_t = vir_f(program.words[ins.payload_start + (j - 1u64) * stride])
+                    let cur_t = vir_f(program.words[ins.payload_start + j * stride])
+                    if !(cur_t > prev_t) { c_ok = false }
+                }
+            }
+            ok = c_ok
+        } else if op == VIR_OP_TEXTURE || op == VIR_OP_FIELD {
+            if dlen < 3u64 || arg > 1u32 { return false }
+            let d0 = vir_f(program.words[ins.payload_start])
+            let d1 = vir_f(program.words[ins.payload_start + 1u64])
+            let d2 = vir_f(program.words[ins.payload_start + 2u64])
+            let dims_ok = d0 >= 1.0f32 && d0 <= 64.0f32 && d0.to_u32().to_f32() == d0
+                && d1 >= 1.0f32 && d1 <= 64.0f32 && d1.to_u32().to_f32() == d1
+                && d2 >= 1.0f32 && d2 <= 64.0f32 && d2.to_u32().to_f32() == d2
+            if !dims_ok { return false }
+            let cells = (d0 * d1 * d2).to_u64()
+            let shape_ok = if op == VIR_OP_TEXTURE {
+                a == 2u32 && ty == 4u32 && d2 == 1.0f32
+            } else {
+                a == 3u32 && ty == 3u32
+            }
+            ok = cells <= 128u64 && dlen == 3u64 + n * cells && shape_ok
+        }
+        if !ok { return false }
+        types[i] = ty
+    }
+    outputs == program.words[3u64] && pc == program.words[2u64].to_u64()
+}
+
+// ============================================================================
+// Pure-Scalar Deterministic Math Kernels (Bit-Exact with `modules/runtime.rs`)
+// ============================================================================
+
+@deterministic
+priv fn vir_floor(x: f32) -> f32 {
+    if std.f32.abs(x) >= 8_388_608.0f32 { return x }
+    let y = x.to_i32().to_f32()
+    if y > x { y - 1.0f32 } else { y }
+}
+
+@deterministic
+priv fn vir_root(x: f32) -> f32 {
+    if x <= 0.0f32 { return 0.0f32 }
+    let y = std.f32.from_bits((std.f32.to_bits(x) >> 1u32) + 0x1fc0_0000u32)
+    for _ in 0u32..4u32 {
+        y = (y + x / y) * 0.5f32
+    }
+    y
+}
+
+@deterministic
+priv fn vir_sine(x: f32) -> f32 {
+    let pi: f32 = 3.14159265358979323846f32
+    let half_pi: f32 = 1.57079632679489661923f32
+    let tau: f32 = 6.28318530717958647692f32
+    let t = x - tau * vir_floor(x / tau + 0.5f32)
+    if t > half_pi {
+        t = pi - t
+    } else if t < -half_pi {
+        t = -pi - t
+    }
+    let a = t * t
+    t * (1.0f32 + a * (-1.0f32 / 6.0f32 + a * (1.0f32 / 120.0f32 + a * (-1.0f32 / 5040.0f32 + a * (1.0f32 / 362880.0f32 - a / 39916800.0f32)))))
+}
+
+@deterministic
+@inline
+priv fn vir_divide(x: f32, y: f32) -> f32 {
+    if std.f32.abs(y) < 1.0e-12f32 { 0.0f32 } else { x / y }
+}
+
+@deterministic
+@inline
+priv fn vir_mix(x: f32, y: f32, t: f32) -> f32 {
+    x + (y - x) * t
+}
+
+@deterministic
+priv fn vir_curve(words: [u32], ins: VirInst, x_in: f32) -> [f32; 4] {
+    let base = ins.payload_start
+    let dlen = ins.payload_end - base
+    let n = vir_lanes(ins.ty)
+    let stride = n + 1u64
+    let count = dlen / stride
+    let lo = vir_f(words[base])
+    let hi = vir_f(words[base + (count - 1u64) * stride])
+    let x = x_in
+    if ins.arg >= 2u32 {
+        let a = (x - lo) / (hi - lo)
+        let r = if ins.arg >= 4u32 {
+            1.0f32 - std.f32.abs((a - 2.0f32 * vir_floor(a * 0.5f32)) - 1.0f32)
+        } else {
+            a - vir_floor(a)
+        }
+        x = vir_mix(lo, hi, r)
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < count && x >= vir_f(words[base + (i + 1u64) * stride]) {
+        i += 1u64
+    }
+    let a_off = i * stride
+    let b_off = if (ins.arg & 1u32) != 0u32 || i + 1u64 == count { a_off } else { a_off + stride }
+    let u = if a_off == b_off {
+        0.0f32
+    } else {
+        pe_math.f32_clamp((x - vir_f(words[base + a_off])) / (vir_f(words[base + b_off]) - vir_f(words[base + a_off])), 0.0f32, 1.0f32)
+    }
+    let out = [0.0f32; 4]
+    for k in 0u64..n {
+        out[k] = vir_mix(vir_f(words[base + a_off + k + 1u64]), vir_f(words[base + b_off + k + 1u64]), u)
+    }
+    out
+}
+
+@deterministic
+priv fn vir_grid(words: [u32], ins: VirInst, coord: [f32; 4]) -> [f32; 4] {
+    let base = ins.payload_start
+    let n = vir_lanes(ins.ty)
+    let d0 = vir_f(words[base]).to_u64()
+    let d1 = vir_f(words[base + 1u64]).to_u64()
+    let d2 = vir_f(words[base + 2u64]).to_u64()
+    let dims = [d0, d1, d2]
+    let lo = [0u64; 3]
+    let hi = [0u64; 3]
+    let frac = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let q = pe_math.f32_clamp(coord[i], 0.0f32, 1.0f32) * (dims[i] - 1u64).to_f32()
+        let k = (q + if ins.arg == 1u32 { 0.5f32 } else { 0.0f32 }).to_u64()
+        lo[i] = if k < dims[i] - 1u64 { k } else { dims[i] - 1u64 }
+        hi[i] = if lo[i] + 1u64 < dims[i] - 1u64 { lo[i] + 1u64 } else { dims[i] - 1u64 }
+        frac[i] = if ins.arg == 1u32 { 0.0f32 } else { q - lo[i].to_f32() }
+    }
+    let out = [0.0f32; 4]
+    for k in 0u64..n {
+        let b00 = base + 3u64 + k + n * d0 * (lo[1u64] + d1 * lo[2u64])
+        let b10 = base + 3u64 + k + n * d0 * (hi[1u64] + d1 * lo[2u64])
+        let b01 = base + 3u64 + k + n * d0 * (lo[1u64] + d1 * hi[2u64])
+        let b11 = base + 3u64 + k + n * d0 * (hi[1u64] + d1 * hi[2u64])
+        let r00 = vir_mix(vir_f(words[b00 + n * lo[0u64]]), vir_f(words[b00 + n * hi[0u64]]), frac[0u64])
+        let r10 = vir_mix(vir_f(words[b10 + n * lo[0u64]]), vir_f(words[b10 + n * hi[0u64]]), frac[0u64])
+        let r01 = vir_mix(vir_f(words[b01 + n * lo[0u64]]), vir_f(words[b01 + n * hi[0u64]]), frac[0u64])
+        let r11 = vir_mix(vir_f(words[b11 + n * lo[0u64]]), vir_f(words[b11 + n * hi[0u64]]), frac[0u64])
+        let p0 = vir_mix(r00, r10, frac[1u64])
+        let p1 = vir_mix(r01, r11, frac[1u64])
+        out[k] = vir_mix(p0, p1, frac[2u64])
+    }
+    out
+}
+
+@deterministic
+priv fn vir_get(p: VirParticle, ins: VirInst, dt: f32, ordinal: u32) -> [f32; 4] {
+    if ins.arg == VIR_FIELD_DT { return [dt, 0.0f32, 0.0f32, 0.0f32] }
+    if ins.arg == VIR_FIELD_AGE { return [p.age, 0.0f32, 0.0f32, 0.0f32] }
+    if ins.arg == VIR_FIELD_LIFE { return [p.life, 0.0f32, 0.0f32, 0.0f32] }
+    if ins.arg == VIR_FIELD_NORMALIZED {
+        return [pe_math.f32_clamp(vir_divide(p.age, p.life), 0.0f32, 1.0f32), 0.0f32, 0.0f32, 0.0f32]
+    }
+    if ins.arg == VIR_FIELD_ORDINAL { return [(ordinal & 0x00ff_ffffu32).to_f32(), 0.0f32, 0.0f32, 0.0f32] }
+    if ins.arg == VIR_FIELD_POSITION { return [p.position[0u64], p.position[1u64], p.position[2u64], 0.0f32] }
+    if ins.arg == VIR_FIELD_PREVIOUS { return [p.previous[0u64], p.previous[1u64], p.previous[2u64], 0.0f32] }
+    if ins.arg == VIR_FIELD_VELOCITY { return [p.velocity[0u64], p.velocity[1u64], p.velocity[2u64], 0.0f32] }
+    if ins.arg == VIR_FIELD_SIZE { return [p.size, 0.0f32, 0.0f32, 0.0f32] }
+    if ins.arg == VIR_FIELD_ROTATION { return [p.rotation, 0.0f32, 0.0f32, 0.0f32] }
+    if ins.arg == VIR_FIELD_TINT { return p.tint }
+    let start = (ins.arg - VIR_FIELD_CUSTOM).to_u64()
+    let out = [0.0f32; 4]
+    let n = vir_lanes(ins.ty)
+    for k in 0u64..n { out[k] = p.attrs[start + k] }
+    out
+}
+
+@deterministic
+priv fn vir_put(mut p: VirParticle, words: [u32], ins: VirInst, v_in: [f32; 4]) -> [f32; 4] {
+    let n = vir_lanes(ins.ty)
+    let v = v_in
+    for k in 0u64..n {
+        let lo = vir_f(words[ins.payload_start + k])
+        let hi = vir_f(words[ins.payload_start + n + k])
+        v[k] = pe_math.f32_clamp(v[k], lo, hi)
+    }
+    if ins.arg == VIR_FIELD_LIFE { p.life = v[0u64] }
+    else if ins.arg == VIR_FIELD_POSITION { p.position = [v[0u64], v[1u64], v[2u64]] }
+    else if ins.arg == VIR_FIELD_VELOCITY { p.velocity = [v[0u64], v[1u64], v[2u64]] }
+    else if ins.arg == VIR_FIELD_SIZE { p.size = v[0u64] }
+    else if ins.arg == VIR_FIELD_ROTATION { p.rotation = v[0u64] }
+    else if ins.arg == VIR_FIELD_TINT { p.tint = v }
+    else {
+        let start = (ins.arg - VIR_FIELD_CUSTOM).to_u64()
+        for k in 0u64..n { p.attrs[start + k] = v[k] }
+    }
+    v
+}
+
+@deterministic
+priv fn vir_dot(a: [f32; 4], b: [f32; 4], n: u64) -> f32 {
+    let sum: f32 = 0.0f32
+    for k in 0u64..n { sum = sum + a[k] * b[k] }
+    sum
+}
+
+@deterministic
+priv fn vir_math_scalar(op: u32, x: f32, y: f32, z: f32) -> f32 {
+    if op == VIR_OP_MIN { return pe_math.f32_min(x, y) }
+    if op == VIR_OP_MAX { return pe_math.f32_max(x, y) }
+    if op == VIR_OP_MIX { return vir_mix(x, y, z) }
+    if op == VIR_OP_CLAMP { return pe_math.f32_min(pe_math.f32_max(x, y), z) }
+    if op == VIR_OP_STEP { return if y >= x { 1.0f32 } else { 0.0f32 } }
+    if op == VIR_OP_SMOOTH {
+        let t = pe_math.f32_clamp(vir_divide(z - x, y - x), 0.0f32, 1.0f32)
+        return t * t * (3.0f32 - 2.0f32 * t)
+    }
+    if op == VIR_OP_NEG { return -x }
+    if op == VIR_OP_ABS { return std.f32.abs(x) }
+    if op == VIR_OP_SATURATE { return pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+    if op == VIR_OP_SQRT { return vir_root(x) }
+    if op == VIR_OP_FLOOR { return vir_floor(x) }
+    if op == VIR_OP_FRACT { return x - vir_floor(x) }
+    if op == VIR_OP_CEIL { return -vir_floor(-x) }
+    if op == VIR_OP_SIGN { return if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 } }
+    if op == VIR_OP_SIN { return vir_sine(x) }
+    if op == VIR_OP_COS { return vir_sine(x + 1.57079632679489661923f32) }
+    let cond: bool = match op {
+        VIR_OP_LESS => x < y
+        VIR_OP_GREATER => x > y
+        VIR_OP_EQ => x == y
+        VIR_OP_NE => x != y
+        VIR_OP_LE => x <= y
+        VIR_OP_GE => x >= y
+        VIR_OP_AND => x != 0.0f32 && y != 0.0f32
+        VIR_OP_OR => x != 0.0f32 || y != 0.0f32
+        VIR_OP_NOT => x == 0.0f32
+        _ => false
+    }
+    if cond { 1.0f32 } else { 0.0f32 }
+}
+
+@deterministic
+pub fn vir_evaluate(program: VirProgram, mut p: VirParticle, dt: f32) -> bool {
+    let empty: [[f32; 4]; 0] = []
+    vir_validate(program) && vir_evaluate_bound(program, mut p, dt, 0u32, empty)
+}
+
+@deterministic
+pub fn vir_evaluate_bound(
+    program: VirProgram,
+    mut p: VirParticle,
+    dt: f32,
+    ordinal: u32,
+    params: [[f32; 4]],
+) -> bool {
+    vir_evaluate_input(program, mut p, dt, ordinal, params, [0.0f32; 4], .None)
+}
+
+@deterministic
+pub fn vir_evaluate_input(
+    program: VirProgram,
+    mut p: VirParticle,
+    dt: f32,
+    ordinal: u32,
+    params: [[f32; 4]],
+    birth_random: [f32; 4],
+    event: Option<VirEventInputs>,
+) -> bool {
+    if program.words.len() < VIR_WORDS || program.words[0u64] != VIR_FORMAT || !std.f32.is_finite(dt) || dt < 0.0f32 {
+        return false
+    }
+    let words = program.words.view_of()
+    let pc: u64 = VIR_HEADER
+    let regs = [[0.0f32; 4]; 96]
+    let candidate = p
+    let count = words[1u64].to_u64()
+    for i in 0u64..count {
+        let .Some(ins) = vir_decode(program, mut pc) else { return false }
+        let n = vir_lanes(ins.ty)
+        let v = [0.0f32; 4]
+        if ins.op == VIR_OP_LITERAL || ins.op == VIR_OP_PARAM {
+            if ins.op == VIR_OP_PARAM && ins.arg.to_u64() < params.len() {
+                let pv = params[ins.arg.to_u64()]
+                for k in 0u64..n { v[k] = pv[k] }
+            } else {
+                for k in 0u64..n { v[k] = vir_f(words[ins.payload_start + k]) }
+            }
+        } else if ins.op == VIR_OP_GET {
+            if ins.arg == VIR_FIELD_BIRTH_RANDOM {
+                v = birth_random
+            } else if ins.arg >= VIR_FIELD_EVENT_POSITION {
+                let .Some(ev) = event else { return false }
+                if ins.arg <= VIR_FIELD_EVENT_TINT {
+                    v = ev.rows[(ins.arg - VIR_FIELD_EVENT_POSITION).to_u64()]
+                } else {
+                    let idx = (ins.arg - VIR_FIELD_EVENT_KIND).to_u64()
+                    v = [ev.rows[4u64 + idx / 4u64][idx % 4u64], 0.0f32, 0.0f32, 0.0f32]
+                }
+            } else {
+                v = vir_get(p, ins, dt, ordinal)
+            }
+        } else if ins.op == VIR_OP_PUT {
+            v = vir_put(mut candidate, words, ins, regs[ins.ids[0u64]])
+        } else if ins.op == VIR_OP_BROADCAST {
+            let s = regs[ins.ids[0u64]][0u64]
+            v = [s, s, s, s]
+        } else if ins.op == VIR_OP_ADD || ins.op == VIR_OP_SUB || ins.op == VIR_OP_MUL || ins.op == VIR_OP_DIV {
+            let a = regs[ins.ids[0u64]]
+            let b = regs[ins.ids[1u64]]
+            for k in 0u64..n {
+                v[k] = if ins.op == VIR_OP_ADD { a[k] + b[k] }
+                    else if ins.op == VIR_OP_SUB { a[k] - b[k] }
+                    else if ins.op == VIR_OP_MUL { a[k] * b[k] }
+                    else { vir_divide(a[k], b[k]) }
+            }
+        } else if ins.op == VIR_OP_SWIZZLE {
+            let a = regs[ins.ids[0u64]]
+            for k in 0u64..4u64 {
+                v[k] = a[((ins.arg >> (2u32 * k.to_u32())) & 3u32).to_u64()]
+            }
+        } else if ins.op == VIR_OP_PACK {
+            v = [
+                regs[ins.ids[0u64]][0u64],
+                regs[ins.ids[1u64]][0u64],
+                regs[ins.ids[2u64]][0u64],
+                regs[ins.ids[3u64]][0u64],
+            ]
+        } else if ins.op == VIR_OP_DOT {
+            v = [vir_dot(regs[ins.ids[0u64]], regs[ins.ids[1u64]], ins.arg.to_u64()), 0.0f32, 0.0f32, 0.0f32]
+        } else if ins.op == VIR_OP_LENGTH {
+            let a = regs[ins.ids[0u64]]
+            v = [vir_root(vir_dot(a, a, ins.arg.to_u64())), 0.0f32, 0.0f32, 0.0f32]
+        } else if ins.op == VIR_OP_NORMALIZE {
+            let a = regs[ins.ids[0u64]]
+            let norm = vir_root(vir_dot(a, a, n))
+            for k in 0u64..4u64 { v[k] = vir_divide(a[k], norm) }
+        } else if ins.op == VIR_OP_CROSS {
+            let a = regs[ins.ids[0u64]]
+            let b = regs[ins.ids[1u64]]
+            v = [
+                a[1u64] * b[2u64] - a[2u64] * b[1u64],
+                a[2u64] * b[0u64] - a[0u64] * b[2u64],
+                a[0u64] * b[1u64] - a[1u64] * b[0u64],
+                0.0f32,
+            ]
+        } else if ins.op == VIR_OP_SELECT {
+            v = if regs[ins.ids[0u64]][0u64] != 0.0f32 { regs[ins.ids[1u64]] } else { regs[ins.ids[2u64]] }
+        } else if ins.op == VIR_OP_CURVE || ins.op == VIR_OP_GRADIENT {
+            v = vir_curve(words, ins, regs[ins.ids[0u64]][0u64])
+        } else if ins.op == VIR_OP_TEXTURE || ins.op == VIR_OP_FIELD {
+            v = vir_grid(words, ins, regs[ins.ids[0u64]])
+        } else {
+            let a = regs[ins.ids[0u64]]
+            let b = regs[ins.ids[1u64]]
+            let c = regs[ins.ids[2u64]]
+            for k in 0u64..n { v[k] = vir_math_scalar(ins.op, a[k], b[k], c[k]) }
+        }
+        for k in 0u64..n {
+            if !std.f32.is_finite(v[k]) { return false }
+        }
+        regs[i] = v
+    }
+    p = candidate
+    true
+}

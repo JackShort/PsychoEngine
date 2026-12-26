@@ -1,0 +1,402 @@
+/// Pipelined in-order film frame/pass writer & progress tracker (`origin/main` commits
+/// `ce2ffd8c2` & `4c9585faf`, 1:1 pure-Blood port of `plugins/cinema/src/writer.rs` & `progress.rs`).
+///
+/// Runs frame encoding, file writing, pass staging, and atomic receipt sealing in strict
+/// submission order beside the drawing of the next pass (`at most 2 passes in flight`).
+/// After any failure or worker panic, no further writes or frame commits occur so a frame
+/// receipt never references a partial file; cancelling cleanly keeps already-drawn frames.
+///
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+/// Pixels produced by one rendered film pass (`writer.rs::Pixels`).
+pub enum PassPixels {
+    /// Linear light or AOV values (`RGBA32F`).
+    Linear { data: Vec<[f32; 4]> }
+    /// Interface overlay layer (`RGBA8`).
+    Layer { data: Vec<[u8; 4]> }
+}
+
+/// One completed render pass handed over to `FilmWriter` (`writer.rs::Drawn`).
+pub struct DrawnPass {
+    pub name: str
+    pub images: Vec<str>
+    pub schedule: str
+    pub report: std.json.Value
+    pub pixels: PassPixels
+    /// Optional interface image path to composite over this pass.
+    pub over: Option<str>
+}
+
+/// Result produced by a pass encoder callback (`writer.rs::Make`).
+pub enum WriterMakeResult {
+    /// Encoded image bytes to write.
+    Bytes { data: Vec<u8> }
+    /// Normal I/O or validation error (decorated with `frame XXXXXX, pass <name>: ...`).
+    Error { message: str }
+    /// Simulated or caught worker panic (surfaced as `the film writer stopped: <reason>`, `4c9585faf`).
+    Panic { reason: str }
+}
+
+/// Aggregate statistics & sealed frame receipts accumulated by `FilmWriter` (`writer.rs::Done`).
+pub struct WriterDone {
+    pub receipts: pe_codec.SortedMap<std.json.Value>
+    pub frames: u64
+    pub not_traced: Vec<str>
+    pub peak_wasm: u64
+    pub peak_gpu: u64
+}
+
+pub fn WriterDone.new() -> WriterDone {
+    WriterDone {
+        receipts: pe_codec.SortedMap.new<std.json.Value>()
+        frames: 0u64
+        not_traced: Vec.new<str>()
+        peak_wasm: 0u64
+        peak_gpu: 0u64
+    }
+}
+
+pub fn WriterDone.add(mut d: WriterDone, frame: u32, move receipt: std.json.Value, report: std.json.Value) {
+    if jget(report, "pathTrace") is .Some(pt) {
+        if jget(pt, "notTraced") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value } {
+                    let has = for k in 0u64..d.not_traced.len() {
+                        if d.not_traced[k] == value { break true }
+                    } else { false }
+                    if !has { d.not_traced.push(value.clone()) }
+                }
+            }
+        }
+    }
+    let gpu_b = match jget(report, "gpuBytes") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let wasm_b = match jget(report, "wasmBytes") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    if gpu_b > d.peak_gpu { d.peak_gpu = gpu_b }
+    if wasm_b > d.peak_wasm { d.peak_wasm = wasm_b }
+    let _ = d.receipts.insert("${frame}", move receipt)
+    d.frames += 1u64
+}
+
+/// Incremental progress tracker (`ce2ffd8c2`, `progress.rs::Tracker::count`).
+pub struct FilmProgressTracker {
+    pub plan_id: str
+    pub completed: u64
+    pub total: u64
+    pub stage: str
+    pub active_pass: Option<str>
+    pub pulses: u64
+}
+
+pub fn FilmProgressTracker.new(plan_id: str, total: u64) -> FilmProgressTracker {
+    FilmProgressTracker {
+        plan_id: plan_id.clone()
+        completed: 0u64
+        total
+        stage: "start"
+        active_pass: .None
+        pulses: 0u64
+    }
+}
+
+/// Updates committed frame count while keeping the currently drawing pass untouched (`ce2ffd8c2`).
+pub fn FilmProgressTracker.count(mut tr: FilmProgressTracker, frames: u64) {
+    tr.completed = frames
+    tr.pulses += 1u64
+}
+
+/// In-flight frame staging state held by `FilmWriter` (`progress::Frame`).
+pub struct StagedFrame {
+    pub frame: u32
+    pub sample: std.json.Value
+    pub start_secs: f64
+    pub files: pe_codec.SortedMap<ExportArtifact>
+    pub schedules: pe_codec.SortedMap<str>
+    pub reports: pe_codec.SortedMap<std.json.Value>
+    pub staged_passes: Vec<str>
+}
+
+pub fn StagedFrame.new(frame: u32, move sample: std.json.Value, start_secs: f64) -> StagedFrame {
+    StagedFrame {
+        frame
+        sample: move sample
+        start_secs
+        files: pe_codec.SortedMap.new<ExportArtifact>()
+        schedules: pe_codec.SortedMap.new<str>()
+        reports: pe_codec.SortedMap.new<std.json.Value>()
+        staged_passes: Vec.new<str>()
+    }
+}
+
+pub fn StagedFrame.has_staged_pass(f: StagedFrame, pass_name: str) -> bool {
+    for i in 0u64..f.staged_passes.len() {
+        if f.staged_passes[i] == pass_name { return true }
+    }
+    false
+}
+
+/// Queued item in `FilmWriter`'s ordered handoff queue.
+priv enum WriterTask {
+    BeginFrame { frame: u32, sample: std.json.Value, start_secs: f64 }
+    WritePass { drawn: DrawnPass }
+    CommitFrame { now_secs: f64 }
+}
+
+/// Ordered pipelined frame/pass writer (`ce2ffd8c2` & `4c9585faf`, `plugins/cinema/src/writer.rs`).
+pub struct FilmWriter {
+    pub plan_id: str
+    pub fps: [u32; 2]
+    pub failed: bool
+    pub failure_error: Option<str>
+    pub done: WriterDone
+    /// Committed frame records (`frames/XXXXXX.json` -> parsed JSON receipt + row).
+    pub committed_frames: pe_codec.SortedMap<std.json.Value>
+    /// Pending staged pass state for frames that have not yet been committed (`pending/XXXXXX.json`).
+    pub pending_frames: pe_codec.SortedMap<StagedFrame>
+    /// Written binary files keyed by relative path.
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    priv queue: Vec<WriterTask>
+    priv active: Option<StagedFrame>
+    priv last_commit_secs: Option<f64>
+    priv waiting: u64
+}
+
+pub fn FilmWriter.new(plan_id: str, fps: [u32; 2]) -> FilmWriter {
+    FilmWriter {
+        plan_id: plan_id.clone()
+        fps
+        failed: false
+        failure_error: .None
+        done: WriterDone.new()
+        committed_frames: pe_codec.SortedMap.new<std.json.Value>()
+        pending_frames: pe_codec.SortedMap.new<StagedFrame>()
+        files: pe_codec.SortedMap.new<Vec<u8>>()
+        queue: Vec.new<WriterTask>()
+        active: .None
+        last_commit_secs: .None
+        waiting: 0u64
+    }
+}
+
+/// Canonical frame receipt path matching `records::frame_path`.
+pub fn writer_frame_path(frame: u32) -> str {
+    "frames/${pad_u32(frame, 6u64)}.json"
+}
+
+/// Canonical pending frame path matching `pending/XXXXXX.json`.
+pub fn writer_pending_path(frame: u32) -> str {
+    "pending/${pad_u32(frame, 6u64)}.json"
+}
+
+/// Formats a writer worker panic error matching `4c9585faf` (`writer.rs::why`).
+pub fn format_writer_panic(reason: str) -> str {
+    let text = if reason.is_empty() { "no reason given" } else { reason }
+    "the film writer stopped: ${text}"
+}
+
+priv fn clone_staged(f: StagedFrame) -> StagedFrame {
+    let files = pe_codec.SortedMap.new<ExportArtifact>()
+    for i in 0u64..f.files.len() {
+        if f.files.key_at(i) is .Some(k) && f.files.val_at_view(i) is .Some(v) {
+            let _ = files.insert(k.to_owned(), ExportArtifact {
+                path: v.path.clone(), bytes_len: v.bytes_len, sha256: v.sha256.clone(), blake3: v.blake3.clone()
+            })
+        }
+    }
+    let sched = pe_codec.SortedMap.new<str>()
+    for i in 0u64..f.schedules.len() {
+        if f.schedules.key_at(i) is .Some(k) && f.schedules.val_at_view(i) is .Some(v) {
+            let _ = sched.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let reps = pe_codec.SortedMap.new<std.json.Value>()
+    for i in 0u64..f.reports.len() {
+        if f.reports.key_at(i) is .Some(k) && f.reports.val_at_view(i) is .Some(v) {
+            let _ = reps.insert(k.to_owned(), jclone(v))
+        }
+    }
+    let sp = Vec.with_capacity<str>(f.staged_passes.len())
+    for i in 0u64..f.staged_passes.len() { sp.push(f.staged_passes[i].clone()) }
+    StagedFrame {
+        frame: f.frame, sample: jclone(f.sample), start_secs: f.start_secs,
+        files: move files, schedules: move sched, reports: move reps, staged_passes: move sp
+    }
+}
+
+/// Begins a new frame in the ordered write pipeline (`writer.rs::Writer::frame`).
+pub fn FilmWriter.begin_frame(mut w: FilmWriter, frame: u32, move sample: std.json.Value, start_secs: f64) {
+    w.queue.push(.BeginFrame { frame, sample: move sample, start_secs })
+}
+
+/// Executes one queued task in strict submission order (`writer.rs::Hand::work`).
+priv fn FilmWriter.step_one(
+    mut w: FilmWriter,
+    make: |u32, str, mut DrawnPass, std.json.Value| -> WriterMakeResult from { make },
+) fails { CinemaError } {
+    if w.queue.is_empty() {
+        return
+    }
+    if w.failed {
+        let msg = w.failure_error ?? "film writer failed"
+        fail cin_err(msg)
+    }
+    // Pop front task in FIFO order
+    let .Ok(task) = try w.queue.remove(0u64) else { return }
+    match move task {
+        .BeginFrame { frame, sample, start_secs } => {
+            let st = StagedFrame.new(frame, move sample, start_secs)
+            w.active = .Some(move st)
+        }
+        .WritePass { drawn } => {
+            if w.waiting > 0u64 { w.waiting -= 1u64 }
+            let taken_a = move w.active
+            w.active = .None
+            let .Some(cur) = move taken_a else {
+                w.failed = true
+                w.failure_error = .Some("a pass without a frame")
+                fail cin_err("a pass without a frame")
+            }
+            let frame = cur.frame
+            let f6 = pad_u32(frame, 6u64)
+            let pass_name = drawn.name.clone()
+            for ii in 0u64..drawn.images.len() {
+                let img = drawn.images[ii].clone()
+                match make(frame, img, mut drawn, jclone(cur.sample)) {
+                    .Bytes { data } => {
+                        let art_rec = ExportArtifact {
+                            path: img.clone()
+                            bytes_len: data.len()
+                            sha256: pe_codec.sha256(data.view_of())
+                            blake3: pe_codec.digest(data.view_of())
+                        }
+                        let _ = w.files.insert(img.clone(), move data)
+                        let _ = cur.files.insert(img, move art_rec)
+                    }
+                    .Error { message } => {
+                        let full = "frame ${f6}, pass ${pass_name}: ${message}"
+                        w.failed = true
+                        w.failure_error = .Some(full.clone())
+                        // Keep previously staged passes intact in pending_frames!
+                        let _ = w.pending_frames.insert(writer_pending_path(frame), move cur)
+                        fail cin_err(full)
+                    }
+                    .Panic { reason } => {
+                        let full = format_writer_panic(reason)
+                        w.failed = true
+                        w.failure_error = .Some(full.clone())
+                        let _ = w.pending_frames.insert(writer_pending_path(frame), move cur)
+                        fail cin_err(full)
+                    }
+                }
+            }
+            let _ = cur.schedules.insert(pass_name.clone(), drawn.schedule.clone())
+            let _ = cur.reports.insert(pass_name.clone(), jclone(drawn.report))
+            cur.staged_passes.push(pass_name)
+            // Persist checkpoint snapshot after every completed pass
+            let _ = w.pending_frames.insert(writer_pending_path(frame), clone_staged(cur))
+            w.active = .Some(move cur)
+        }
+        .CommitFrame { now_secs } => {
+            if w.waiting > 0u64 { w.waiting -= 1u64 }
+            let taken_c = move w.active
+            w.active = .None
+            let .Some(cur) = move taken_c else {
+                w.failed = true
+                w.failure_error = .Some("no frame to commit")
+                fail cin_err("no frame to commit")
+            }
+            let frame = cur.frame
+            // Non-overlapping frame timing: count from max(last_commit, start) (`ce2ffd8c2`).
+            let eff_start = match w.last_commit_secs {
+                .Some(last) => if last > cur.start_secs { last } else { cur.start_secs }
+                .None => cur.start_secs
+            }
+            let elapsed = if now_secs >= eff_start { now_secs - eff_start } else { 0.0 }
+            let tc = timecode(frame, w.fps)
+            let files_obj = JObj.new()
+            for i in 0u64..cur.files.len() {
+                if cur.files.key_at(i) is .Some(k) && cur.files.val_at_view(i) is .Some(v) {
+                    let fo = JObj.new()
+                    fo.put("bytes", ju64(v.bytes_len))
+                    fo.put("sha256", jstr(v.sha256))
+                    files_obj.put(k.to_owned(), fo.build())
+                }
+            }
+            let sched_obj = JObj.new()
+            for i in 0u64..cur.schedules.len() {
+                if cur.schedules.key_at(i) is .Some(k) && cur.schedules.val_at_view(i) is .Some(v) {
+                    sched_obj.put(k.to_owned(), jstr(v.to_owned()))
+                }
+            }
+            let files_json = jencode_canonical(files_obj.build())
+            let sched_json = jencode_canonical(sched_obj.build())
+            let sample_json = jencode_canonical(cur.sample)
+            let sig = seal_frame_receipt(ReceiptSealInput {
+                plan_id: w.plan_id.clone(), frame, files_json, schedule_json: sched_json, sample_json, timecode: tc.clone()
+            })
+            let row = JObj.new()
+            row.put("frame", ju32(frame))
+            row.put("timecode", jstr(tc))
+            row.put("seconds", jf64(elapsed))
+            row.put("signature", jstr(sig))
+            let built_row = row.build()
+            let beauty_rep = match cur.reports.get_view("beauty") {
+                .Some(r) => jclone(r)
+                .None => jobj_empty()
+            }
+            let _ = w.committed_frames.insert(writer_frame_path(frame), jclone(built_row))
+            let _ = w.pending_frames.remove(writer_pending_path(frame))
+            w.done.add(frame, move built_row, beauty_rep)
+            w.last_commit_secs = .Some(now_secs)
+        }
+    }
+}
+
+/// Drains all queued work up to the current point, checking `check(done_frames)` after every step (`writer.rs::rest`).
+pub fn FilmWriter.rest(
+    mut w: FilmWriter,
+    make: |u32, str, mut DrawnPass, std.json.Value| -> WriterMakeResult from { make },
+    check: |u64| -> Result<(), CinemaError> from { check },
+) fails { CinemaError } {
+    while !w.queue.is_empty() {
+        w.step_one(make)?
+        match check(w.done.frames) {
+            .Ok(()) => {}
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Hands a completed pass to the writer, waiting for the prior pass so at most two are in memory (`writer.rs::pass`).
+pub fn FilmWriter.pass(
+    mut w: FilmWriter,
+    move drawn: DrawnPass,
+    make: |u32, str, mut DrawnPass, std.json.Value| -> WriterMakeResult from { make },
+    check: |u64| -> Result<(), CinemaError> from { check },
+) fails { CinemaError } {
+    w.rest(make, check)?
+    w.waiting += 1u64
+    w.queue.push(.WritePass { drawn: move drawn })
+}
+
+/// Queues frame commit (`writer.rs::commit`).
+pub fn FilmWriter.commit(mut w: FilmWriter, now_secs: f64) {
+    w.waiting += 1u64
+    w.queue.push(.CommitFrame { now_secs })
+}
+
+/// Flushes any remaining queued frames that were already handed over before stopping (`writer.rs::Drop`).
+/// On failure (`w.failed == true`), stops immediately without committing incomplete frames.
+pub fn FilmWriter.close(
+    mut w: FilmWriter,
+    make: |u32, str, mut DrawnPass, std.json.Value| -> WriterMakeResult from { make },
+) {
+    if w.failed {
+        w.queue.clear()
+        return
+    }
+    while !w.queue.is_empty() {
+        let res = try w.step_one(make)
+        if res.is_err() { break }
+    }
+}

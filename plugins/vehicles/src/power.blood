@@ -1,0 +1,323 @@
+/// Powertrain solver: fixed electric (model 0), combustion engine + clutch +
+/// gearbox (model 1), geared electric (model 2), and arcade (model 3), plus
+/// open / locked / limited-slip axle differentials.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/power.rs` (`f51dca77f`).
+namespace pe_vehicles
+
+priv const RPM_RAD_S: f32 = 30.0f32 / pe_math.PI_F32
+
+@deterministic
+pub fn power_valid(entry: VehicleEntry) -> bool {
+    let .Some(d) = entry.drive else { return true }
+    let n = d.config.gear_count.to_i32()
+    if d.config.gear > n || d.config.pending_gear > n { return false }
+    if d.config.up_rpm <= d.config.down_rpm { return false }
+    if d.config.model == 1u32 {
+        if d.config.curve.len() < 2u64 { return false }
+        for i in 1u64..d.config.curve.len() {
+            if d.config.curve[i][0u64] <= d.config.curve[i - 1u64][0u64] { return false }
+        }
+        if d.config.idle_rpm >= d.config.redline { return false }
+    }
+    if d.config.ratios.len() < d.config.gear_count.to_u64() { return false }
+    true
+}
+
+pub fn power_reset(mut entry: VehicleEntry) {
+    let d_opt = std.mem.replace(mut entry.drive, Option<DriveEntry>.None)
+    if d_opt is .Some(d) {
+        d.runtime.remaining = 0u32
+        d.runtime.next_shift = 0u32
+        d.runtime.phase = 0.0f32
+        d.runtime.crank = 0.0f32
+        d.config.pending_gear = d.config.gear
+        entry.drive = .Some(move d)
+    }
+}
+
+/// Initiate a manual or automatic gear shift (returns status code `0`, `1`, `6`, or `8`).
+pub fn power_shift(mut entry: VehicleEntry, tick: u32, gear: i32) -> u32 {
+    let d_opt = std.mem.replace(mut entry.drive, Option<DriveEntry>.None)
+    let .Some(d) = d_opt else { return 1u32 }
+    if gear < -1i32 || gear > d.config.gear_count.to_i32() {
+        entry.drive = .Some(move d)
+        return 6u32
+    }
+    if d.runtime.remaining > 0u32 {
+        entry.drive = .Some(move d)
+        return 8u32
+    }
+    if gear == d.config.gear {
+        entry.drive = .Some(move d)
+        return 0u32
+    }
+    let steps = d.config.shift_ticks
+    d.config.pending_gear = gear
+    d.runtime.remaining = steps
+    let sum: u64 = tick.to_u64() + steps.to_u64() + d.config.lockout.to_u64()
+    d.runtime.next_shift = if sum > 0xffff_ffffu64 { 0xffff_ffffu32 } else { sum.to_u32() }
+    let commit_now = steps == 0u32
+    if commit_now { d.config.gear = gear }
+    entry.drive = .Some(move d)
+    if commit_now {
+        push_event(mut entry, EVENT_GEAR_COMMITTED, (gear + 1i32).to_u32(), tick)
+    }
+    0u32
+}
+
+@deterministic
+priv fn combustion_torque(rpm: f32, curve: [[f32; 2]]) -> f32 {
+    if curve.len() == 0u64 { return 0.0f32 }
+    if rpm <= curve[0u64][0u64] { return curve[0u64][1u64] }
+    for i in 1u64..curve.len() {
+        let a = curve[i - 1u64][0u64]
+        let va = curve[i - 1u64][1u64]
+        let b = curve[i][0u64]
+        let vb = curve[i][1u64]
+        if rpm <= b {
+            return va + (rpm - a) / (b - a) * (vb - va)
+        }
+    }
+    curve[curve.len() - 1u64][1u64]
+}
+
+@deterministic
+priv fn electric_torque(entry: VehicleEntry, shaft: f32, ratio: f32, mut out: StepReport) -> f32 {
+    let speed = std.f32.abs(shaft * ratio)
+    out.rpm = speed * RPM_RAD_S
+    let taper = f32_clamp((1.0f32 - out.rpm / entry.vehicle.rpm_limit) * 12.0f32, 0.0f32, 1.0f32)
+    f32_min(entry.vehicle.power_kw * 1000.0f32 / f32_max(speed, 0.01f32), entry.vehicle.motor_torque)
+        * taper
+        * entry.vehicle.controls[0u64]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Axle {
+    pub model: u32
+    pub torque: f32
+    pub differential: u32
+    pub bias: f32
+}
+
+@deterministic
+pub fn power_run(
+    mut entry: VehicleEntry,
+    tick: u32,
+    shaft: f32,
+    rotor: f32,
+    dt: f32,
+    mut out: StepReport,
+) -> Axle {
+    if entry.drive.is_none() {
+        let ratio = entry.vehicle.reduction
+        let eff = entry.vehicle.efficiency
+        let torque = electric_torque(entry, shaft, ratio, mut out) * ratio * eff
+        return Axle { model: 0u32, torque, differential: 0u32, bias: 1.0f32 }
+    }
+
+    let eff = entry.vehicle.efficiency
+    let controls_throttle = entry.vehicle.controls[0u64]
+    let motor_torque_cfg = entry.vehicle.motor_torque
+    let power_kw_cfg = entry.vehicle.power_kw
+    let rpm_limit_cfg = entry.vehicle.rpm_limit
+    let reduction_cfg = entry.vehicle.reduction
+
+    let commit_gear = Option<i32>.None
+    let auto_next = Option<i32>.None
+
+    let d_opt = std.mem.replace(mut entry.drive, Option<DriveEntry>.None)
+    let .Some(d) = d_opt else {
+        return Axle { model: 0u32, torque: 0.0f32, differential: 0u32, bias: 1.0f32 }
+    }
+
+    let model = d.config.model
+    let gear = d.config.gear
+    let remaining = d.runtime.remaining
+    let clutch = d.config.clutch
+    let phase = 0.0f32
+
+    if remaining > 0u32 {
+        let total = if d.config.shift_ticks > 1u32 { d.config.shift_ticks } else { 1u32 }
+        phase = 1.0f32 - (remaining - 1u32).to_f32() / total.to_f32()
+        remaining = remaining - 1u32
+        clutch = 0.0f32
+        if remaining == 0u32 {
+            gear = d.config.pending_gear
+            d.config.gear = gear
+            commit_gear = .Some(gear)
+        }
+        d.runtime.remaining = remaining
+    }
+
+    let final_drive = d.config.final_drive
+    let gear_ratio = if gear == -1i32 {
+        -d.config.reverse
+    } else if gear == 0i32 {
+        0.0f32
+    } else {
+        let idx = (gear - 1i32).to_u64()
+        if idx < d.config.ratios.len() { d.config.ratios[idx] } else { 1.0f32 }
+    }
+    let ratio = final_drive * gear_ratio
+    if gear == 0i32 { clutch = 0.0f32 }
+
+    let throttle = f32_max(controls_throttle, 0.0f32)
+    let slip = 0.0f32
+    let motor = 0.0f32
+    let torque = 0.0f32
+
+    if model == 1u32 {
+        let idle = d.config.idle_rpm / RPM_RAD_S
+        let limit = d.config.redline / RPM_RAD_S
+        let inertia = d.config.inertia
+        let crank = f32_max(d.runtime.crank, idle)
+        let mapped = combustion_torque(crank * RPM_RAD_S, d.config.curve.view_of())
+        let braking = d.config.engine_brake * (1.0f32 - throttle) * f32_clamp((crank - idle) / idle, 0.0f32, 1.0f32)
+        motor = mapped * throttle * f32_clamp(10.0f32 * (1.0f32 - crank / limit), 0.0f32, 1.0f32) - braking
+        let free = crank + motor * dt / inertia
+        let driven = shaft * ratio
+        slip = free - driven
+        clutch = clutch * f32_min(
+            f32_max(std.f32.abs(driven / idle), throttle * 0.47f32) + f32_max(crank / idle - 1.0f32, 0.0f32) * 0.4f32,
+            1.0f32,
+        )
+        let cap = d.config.capacity * clutch
+        let coupled = f32_clamp(
+            slip / (dt * (1.0f32 / inertia + ratio * ratio / f32_max(rotor, 0.001f32))),
+            -cap,
+            cap,
+        )
+        let speed = f32_clamp(free - dt * coupled / inertia, idle, limit * 1.2f32)
+        d.runtime.crank = norm_f32(speed)
+        out.rpm = speed * RPM_RAD_S
+        torque = coupled * ratio * eff
+    } else if model == 2u32 {
+        let speed = std.f32.abs(shaft * ratio)
+        out.rpm = speed * RPM_RAD_S
+        let taper = f32_clamp((1.0f32 - out.rpm / rpm_limit_cfg) * 12.0f32, 0.0f32, 1.0f32)
+        motor = f32_min(power_kw_cfg * 1000.0f32 / f32_max(speed, 0.01f32), motor_torque_cfg)
+            * taper
+            * controls_throttle
+        torque = motor * ratio * clutch * eff
+    } else {
+        let normalized = f32_min(std.f32.abs(out.speed) / d.config.top_speed, 1.0f32)
+        motor = 0.0f32
+        torque = throttle * motor_torque_cfg * reduction_cfg
+            * (1.0f32 - normalized * normalized) * signum_f32(ratio) * clutch
+    }
+
+    if model != 3u32 && gear > 0i32 && d.config.automatic && remaining == 0u32 && tick >= d.runtime.next_shift {
+        let next = if out.rpm >= d.config.up_rpm && gear < d.config.gear_count.to_i32() {
+            gear + 1i32
+        } else if out.rpm <= d.config.down_rpm && gear > 1i32 {
+            gear - 1i32
+        } else {
+            gear
+        }
+        if next != gear { auto_next = .Some(next) }
+    }
+
+    d.runtime.slip = norm_f32(slip)
+    d.runtime.shaft = norm_f32(shaft)
+    d.runtime.engine_torque = norm_f32(motor)
+    d.runtime.engagement = norm_f32(clutch)
+    d.runtime.phase = norm_f32(phase)
+
+    let axle = Axle { model, torque, differential: d.config.differential, bias: d.config.bias }
+    entry.drive = .Some(move d)
+
+    if commit_gear is .Some(g) {
+        push_event(mut entry, EVENT_GEAR_COMMITTED, (g + 1i32).to_u32(), tick)
+    }
+    if auto_next is .Some(next) {
+        let _ = power_shift(mut entry, tick, next)
+    }
+    axle
+}
+
+@deterministic
+pub fn power_transfer(
+    entry: VehicleEntry,
+    ground: GroundView,
+    roles: [[f32; 4]],
+    axle: Axle,
+    ws: [Wheel],
+    total: f32,
+    dt: f32,
+) -> Vec<f32> {
+    let vc = entry.vehicle.count.to_u64()
+    let count = if vc < ws.len() { vc } else { ws.len() }
+    let torques = Vec.filled<f32>(count, 0.0f32)
+    let denom = f32_max(total, 1.0e-6f32)
+    for i in 0u64..count {
+        torques[i] = axle.torque * f32_max(roles[i][1u64], 0.0f32) / denom * ground.drive[i]
+    }
+    if axle.model == 0u32 || axle.differential == 0u32 {
+        return torques
+    }
+    let max_axle = 0u64
+    for i in 0u64..count {
+        let a_idx = ground.axle[i].to_u64()
+        if a_idx > max_axle { max_axle = a_idx }
+    }
+    for group in 1u64..=max_axle {
+        let first: i64 = -1i64
+        let second: i64 = -1i64
+        for i in 0u64..count {
+            if ground.axle[i].to_u64() == group && roles[i][1u64] > 0.0f32 {
+                if first < 0i64 { first = i.to_i64() }
+                else if second < 0i64 { second = i.to_i64(); break }
+            }
+        }
+        if first < 0i64 || second < 0i64 { continue }
+        let a = first.to_u64()
+        let b = second.to_u64()
+        let delta = ws[b].omega - ws[a].omega
+        let inertia = 1.0f32 / (1.0f32 / ws[a].inertia + 1.0f32 / ws[b].inertia)
+        let locked = 0.88f32 * delta * inertia / dt
+        let capacity = (std.f32.abs(torques[a]) + std.f32.abs(torques[b])) * 0.5f32
+            * (axle.bias - 1.0f32) / (axle.bias + 1.0f32)
+        let shift = if axle.differential == 1u32 {
+            locked
+        } else {
+            let cap_lim = f32_min(capacity, std.f32.abs(locked))
+            f32_clamp(delta * entry.vehicle.coupling, -cap_lim, cap_lim)
+        }
+        torques[a] = torques[a] + shift
+        torques[b] = torques[b] - shift
+    }
+    torques
+}
+
+@deterministic
+pub fn power_record(mut entry: VehicleEntry, ground: GroundView, ws: [Wheel]) {
+    let vc = entry.vehicle.count.to_u64()
+    let count = if vc < ws.len() { vc } else { ws.len() }
+    let max_axle = 0u64
+    for i in 0u64..count {
+        let a_idx = ground.axle[i].to_u64()
+        if a_idx > max_axle { max_axle = a_idx }
+    }
+    let axle_slots = if max_axle > DEFAULT_AXLES { max_axle } else { DEFAULT_AXLES }
+    let pairs = Vec.filled<[f32; 4]>(axle_slots, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let torque = 0.0f32
+    for i in 0u64..count {
+        let w = ws[i]
+        let group = ground.axle[i]
+        torque = torque + w.drive
+        if group == 0u32 { continue }
+        let row_idx = group.to_u64() - 1u64
+        let k: u64 = if entry.vehicle.mounts[i][0u64] < 0.0f32 { 0u64 } else { 1u64 }
+        pairs[row_idx][k] = w.drive
+        pairs[row_idx][k + 2u64] = w.omega
+    }
+    let d_opt = std.mem.replace(mut entry.drive, Option<DriveEntry>.None)
+    if d_opt is .Some(d) {
+        d.runtime.axle_torque = norm_f32(torque)
+        let norm_pairs = Vec.with_capacity<[f32; 4]>(pairs.len())
+        for i in 0u64..pairs.len() { norm_pairs.push(norm_q(pairs[i])) }
+        d.runtime.axles = move norm_pairs
+        entry.drive = .Some(move d)
+    }
+}

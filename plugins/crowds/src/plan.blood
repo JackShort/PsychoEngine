@@ -1,0 +1,889 @@
+/// Reverse Dijkstra flow-field planner over sparse directed corridor graphs
+/// and walk navigation surface import.
+/// 1:1 port of `plugins/crowds/src/plan.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+pub const INF: f32 = 1.0e20f32
+
+@derive(Copy, Eq, Show)
+pub struct NavProfileInfo {
+    pub profile: u32
+    pub tick: u32
+    pub flags: u32
+    pub cell_count: u32
+    pub edge_count: u32
+    pub link_count: u32
+    pub radius: f32
+    pub body_height: f32
+    pub clearance_radius: f32
+    pub static_revision: [u32; 8]
+    pub live_revision: [u32; 8]
+}
+
+pub fn NavProfileInfo.default() -> NavProfileInfo {
+    NavProfileInfo {
+        profile: 0u32, tick: 0u32, flags: 0u32
+        cell_count: 0u32, edge_count: 0u32, link_count: 0u32
+        radius: 0.0f32, body_height: 0.0f32, clearance_radius: 0.0f32
+        static_revision: [0u32; 8], live_revision: [0u32; 8]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NavNode {
+    pub pos: [f32; 3]
+    pub floor: u32
+    pub head: u32
+    pub valid: u32
+}
+
+pub fn NavNode.default() -> NavNode {
+    NavNode { pos: ZERO, floor: 0u32, head: 0u32, valid: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NavEdge {
+    pub from: u32
+    pub to: u32
+    pub cost: f32
+    pub width: f32
+    pub flags: u32
+    pub open: u32
+    pub next: u32
+    pub link: u32
+    pub blocker: u32
+    pub attributes: u32
+}
+
+pub fn NavEdge.default() -> NavEdge {
+    NavEdge {
+        from: 0u32, to: 0u32, cost: 0.0f32, width: 0.0f32
+        flags: 0u32, open: 0u32, next: 0u32, link: 0u32
+        blocker: 0u32, attributes: 0u32
+    }
+}
+
+pub struct FlowField {
+    pub goal: u32
+    pub profile: u32
+    pub region_id: u32
+    pub policy: u32
+    pub allow: u32
+    pub radius: f32
+    pub budget: u32
+    pub interval: u32
+    pub smoothing: f32
+    pub penalty: f32
+    pub threshold: f32
+    pub start: u32
+    pub status: u32
+    pub revision: u32
+    pub hits: u32
+    pub invalidations: u32
+    pub expansions: u32
+    pub work: u32
+    pub visits: u32
+    pub dist: Vec<f32>
+    pub link: Vec<u32>
+    pub done: Vec<u8>
+    pub density: Vec<f32>
+    pub prior: Vec<u32>
+}
+
+pub fn FlowField.new(node_count: u64) -> FlowField {
+    let len = node_count + 1u64
+    FlowField {
+        goal: 0u32, profile: 0u32, region_id: 0u32, policy: 0u32, allow: 0u32
+        radius: 0.0f32, budget: 8u32, interval: 0u32, smoothing: 0.4f32
+        penalty: 0.0f32, threshold: 0.12f32, start: 0u32, status: 0u32
+        revision: 0u32, hits: 0u32, invalidations: 0u32, expansions: 0u32
+        work: 0u32, visits: 0u32
+        dist: Vec.filled<f32>(len, INF)
+        link: Vec.filled<u32>(len, 0u32)
+        done: Vec.filled<u8>(len, 0u8)
+        density: Vec.filled<f32>(len, 0.0f32)
+        prior: Vec.filled<u32>(len, 0u32)
+    }
+}
+
+pub fn FlowField.empty() -> FlowField { FlowField.new(0u64) }
+
+pub fn FlowField.ensure_nodes(mut f: FlowField, node_count: u64) {
+    let len = node_count + 1u64
+    while f.dist.len() < len {
+        f.dist.push(INF)
+        f.link.push(0u32)
+        f.done.push(0u8)
+        f.density.push(0.0f32)
+        f.prior.push(0u32)
+    }
+}
+
+@deterministic
+pub fn FlowField.reset(mut f: FlowField, tick: u32, revision: u32, stale: bool, node_count: u64) {
+    f.ensure_nodes(node_count)
+    for i in 0u64..f.dist.len() { f.dist[i] = INF }
+    if f.goal.to_u64() < f.dist.len() {
+        f.dist[f.goal.to_u64()] = 0.0f32
+    }
+    for i in 0u64..f.link.len() { f.link[i] = 0u32 }
+    for i in 0u64..f.done.len() { f.done[i] = 0u8 }
+    f.work = 0u32
+    f.visits = 0u32
+    f.revision = revision
+    f.status = if stale { STATUS_INVALIDATED } else { STATUS_PLANNING }
+    f.start = tick
+    if stale { f.invalidations = f.invalidations + 1u32 }
+}
+
+/// Portable descriptor for an imported engine walk navigation surface profile (matching `stage.walk`).
+pub struct WalkSurfaceLinkView {
+    pub id: str
+    pub width: f32
+    pub kind: str
+    pub open: bool
+    pub blocker_body: Option<str>
+}
+
+pub struct WalkSurfaceEdgeView {
+    pub to: u32
+    pub cost_mm: u32
+    pub diagonal: bool
+    pub link: Option<u32>
+}
+
+pub struct WalkSurfaceCellView {
+    pub foot: [f32; 3]
+    pub support: Option<str>
+    pub removed: bool
+    pub blocked: bool
+    pub edges: Vec<WalkSurfaceEdgeView>
+}
+
+pub struct WalkSurfaceProfileView {
+    pub name: str
+    pub radius: f32
+    pub height: f32
+    pub padding: f32
+    pub terrain: bool
+    pub has_wade_depth: bool
+    pub is_walk_medium: bool
+    pub mesh_revision_hex: str
+    pub nav_revision_hex: str
+    pub links: Vec<WalkSurfaceLinkView>
+    pub cells: Vec<WalkSurfaceCellView>
+}
+
+pub struct Planner {
+    pub max_nodes: u64
+    pub max_edges: u64
+    pub max_fields: u64
+    pub expansions_per_tick: u32
+    pub n: u32
+    pub e: u32
+    pub revision: u32
+    pub cursor: u32
+    pub nav: NavProfileInfo
+    pub available: u32
+    pub blocked: u32
+    pub accepted: u32
+    pub nodes: Vec<NavNode>
+    pub edges: Vec<NavEdge>
+    pub fields: Vec<FlowField>
+    pub alias: Vec<u32>
+}
+
+pub fn Planner.with_capacities(
+    max_nodes: u64,
+    max_edges: u64,
+    max_fields: u64,
+    expansions_per_tick: u32,
+) -> Planner {
+    let nodes = Vec.with_capacity<NavNode>(1u64)
+    nodes.push(NavNode.default())
+    let edges = Vec.with_capacity<NavEdge>(1u64)
+    edges.push(NavEdge.default())
+    let fields = Vec.with_capacity<FlowField>(1u64)
+    fields.push(FlowField.empty())
+    let alias = Vec.with_capacity<u32>(1u64)
+    alias.push(0u32)
+    Planner {
+        max_nodes: u64_max(max_nodes, 1u64)
+        max_edges: u64_max(max_edges, 1u64)
+        max_fields: u64_max(max_fields, 1u64)
+        expansions_per_tick: u32_max(expansions_per_tick, 1u32)
+        n: 0u32
+        e: 0u32
+        revision: 0u32
+        cursor: 0u32
+        nav: NavProfileInfo.default()
+        available: 0u32
+        blocked: 0u32
+        accepted: 0u32
+        nodes: move nodes
+        edges: move edges
+        fields: move fields
+        alias: move alias
+    }
+}
+
+pub fn Planner.default() -> Planner {
+    Planner.with_capacities(DEFAULT_MAX_NODES, DEFAULT_MAX_EDGES, DEFAULT_MAX_FIELDS, 24u32)
+}
+
+@deterministic
+pub fn Planner.compatible(pl: Planner, id: u64, profile: u32) -> bool {
+    if id == 0u64 || id >= pl.alias.len() { return false }
+    let k = pl.alias[id].to_u64()
+    k > 0u64 && k < pl.fields.len() && pl.fields[k].profile == profile
+}
+
+@deterministic
+pub fn Planner.invalidate(mut pl: Planner, tick: u32, link: u32, reopen: bool) {
+    pl.revision = pl.revision + 1u32
+    let node_count = pl.n.to_u64()
+    for k in 1u64..pl.fields.len() {
+        if pl.fields[k].goal == 0u32 { continue }
+        let uses_link: bool = false
+        if link != 0u32 {
+            for j in 0u64..pl.fields[k].link.len() {
+                if pl.fields[k].link[j] == link { uses_link = true; break }
+            }
+        }
+        if link == 0u32 || reopen || pl.fields[k].status != STATUS_MOVING || uses_link {
+            pl.fields[k].reset(tick, pl.revision, true, node_count)
+        } else {
+            pl.fields[k].revision = pl.revision
+        }
+    }
+}
+
+@deterministic
+pub fn Planner.set_nodes(
+    mut pl: Planner,
+    first: u64,
+    count: u64,
+    points: [[f32; 3]],
+    floors: [u32],
+    tick: u32,
+) -> Ack {
+    if pl.nav.profile != 0u32 { return ack_err(18u32, pl.nav.profile) }
+    if first == 0u64 || count == 0u64 || first + count > pl.max_nodes + 1u64 {
+        return ack_err(6u32, pl.max_nodes.to_u32())
+    }
+    if points.len() < count { return ack_err(4u32, count.to_u32()) }
+    let needed = first + count
+    while pl.nodes.len() < needed { pl.nodes.push(NavNode.default()) }
+    for j in 0u64..count {
+        let fl = if j < floors.len() { floors[j] } else { 0u32 }
+        let prev = pl.nodes[first + j]
+        pl.nodes[first + j] = NavNode { pos: points[j], floor: fl, head: prev.head, valid: 1u32 }
+    }
+    pl.n = u32_max(pl.n, (first + count - 1u64).to_u32())
+    pl.invalidate(tick, 0u32, false)
+    ack_ok(pl.revision)
+}
+
+@deterministic
+priv fn valid_node_ref(pl: Planner, v: f32) -> bool {
+    if !std.f32.is_finite(v) || v <= 0.0f32 || v > pl.max_nodes.to_f32() { return false }
+    let idx = v.to_u64()
+    idx.to_f32() == v && idx < pl.nodes.len() && pl.nodes[idx].valid != 0u32
+}
+
+@deterministic
+pub fn Planner.set_links(
+    mut pl: Planner,
+    first: u64,
+    count: u64,
+    rows: [[f32; 4]],
+    masks: [u32],
+    tick: u32,
+) -> Ack {
+    if pl.nav.profile != 0u32 { return ack_err(18u32, pl.nav.profile) }
+    if first == 0u64 || count == 0u64 || first + count > pl.max_edges + 1u64 {
+        return ack_err(6u32, pl.max_edges.to_u32())
+    }
+    if rows.len() < count { return ack_err(4u32, count.to_u32()) }
+    for j in 0u64..count {
+        let a = rows[j][0u64]
+        let b = rows[j][1u64]
+        let cost = rows[j][2u64]
+        let width = rows[j][3u64]
+        if !valid_node_ref(pl, a) || !valid_node_ref(pl, b) || a == b
+            || !std.f32.is_finite(cost) || !std.f32.is_finite(width)
+            || cost <= 0.0f32 || width <= 0.0f32 || cost > 100_000.0f32
+        {
+            return ack_err(7u32, (first + j).to_u32())
+        }
+    }
+    let needed = first + count
+    while pl.edges.len() < needed { pl.edges.push(NavEdge.default()) }
+    for j in 0u64..count {
+        let a = rows[j][0u64].to_u32()
+        let b = rows[j][1u64].to_u32()
+        let cost = rows[j][2u64]
+        let width = rows[j][3u64]
+        let fl = if j < masks.len() { masks[j] } else { 0u32 }
+        pl.edges[first + j] = NavEdge {
+            from: a, to: b, cost, width, flags: fl, open: 1u32
+            next: 0u32, link: 0u32, blocker: 0u32, attributes: 0u32
+        }
+    }
+    pl.e = u32_max(pl.e, (first + count - 1u64).to_u32())
+    let node_hi = if pl.nodes.len() > 0u64 { u64_min(pl.n.to_u64(), pl.nodes.len() - 1u64) } else { 0u64 }
+    for i in 0u64..(node_hi + 1u64) { pl.nodes[i].head = 0u32 }
+    let i: u64 = pl.e.to_u64()
+    while i >= 1u64 {
+        let to = pl.edges[i].to
+        if to != 0u32 {
+            let to_idx = to.to_u64()
+            pl.edges[i].next = pl.nodes[to_idx].head
+            pl.nodes[to_idx].head = i.to_u32()
+        }
+        i -= 1u64
+    }
+    pl.invalidate(tick, 0u32, false)
+    ack_ok(pl.revision)
+}
+
+@deterministic
+pub fn Planner.set_link_open(mut pl: Planner, id: u64, open: bool, tick: u32) -> Ack {
+    if pl.nav.profile != 0u32 { return ack_err(18u32, pl.nav.profile) }
+    if id == 0u64 || id >= pl.edges.len() || pl.edges[id].from == 0u32 {
+        return ack_err(7u32, id.to_u32())
+    }
+    let open_u: u32 = if open { 1u32 } else { 0u32 }
+    if open_u != pl.edges[id].open {
+        pl.edges[id].open = open_u
+        pl.invalidate(tick, id.to_u32(), open)
+    }
+    ack_ok(pl.revision)
+}
+
+@deterministic
+pub fn Planner.configure_flow_field(
+    mut pl: Planner,
+    id: u64,
+    goal: u64,
+    profile: u32,
+    radius: f32,
+    region_id: u32,
+    policy: u32,
+    allow: u32,
+    budget: u32,
+    interval: u32,
+    smoothing: f32,
+    penalty: f32,
+    threshold: f32,
+    tick: u32,
+) -> Ack {
+    if id == 0u64 || id > pl.max_fields { return ack_err(6u32, pl.max_fields.to_u32()) }
+    if goal == 0u64 || goal >= pl.nodes.len() || pl.nodes[goal].valid == 0u32 {
+        return ack_err(7u32, goal.to_u32())
+    }
+    if pl.nav.profile != 0u32 && (pl.nav.profile != profile || radius > pl.nav.radius + 0.0001f32) {
+        return ack_err(5u32, pl.nav.profile)
+    }
+    while pl.alias.len() <= id { pl.alias.push(0u32) }
+    for k in 1u64..pl.fields.len() {
+        let f = pl.fields[k]
+        if f.goal == goal.to_u32()
+            && f.profile == profile
+            && f.region_id == region_id
+            && f.policy == policy
+            && f.radius == radius
+            && f.allow == allow
+            && f.interval == interval
+            && f.smoothing == smoothing
+            && f.penalty == penalty
+            && f.threshold == threshold
+        {
+            pl.fields[k].hits = pl.fields[k].hits + 1u32
+            pl.alias[id] = k.to_u32()
+            return ack_ok(k.to_u32())
+        }
+    }
+    let free_slot: Option<u64> = .None
+    for k in 1u64..pl.fields.len() {
+        let in_use: bool = false
+        for i in 1u64..pl.alias.len() {
+            if i != id && pl.alias[i] == k.to_u32() { in_use = true; break }
+        }
+        if !in_use { free_slot = .Some(k); break }
+    }
+    let k = match free_slot {
+        .Some(slot) => slot
+        .None => {
+            if pl.fields.len() <= pl.max_fields {
+                pl.fields.push(FlowField.new(pl.n.to_u64()))
+                pl.fields.len() - 1u64
+            } else {
+                return ack_err(6u32, pl.max_fields.to_u32())
+            }
+        }
+    }
+    pl.alias[id] = k.to_u32()
+    let node_count = pl.n.to_u64()
+    pl.fields[k].ensure_nodes(node_count)
+    pl.fields[k].goal = goal.to_u32()
+    pl.fields[k].profile = profile
+    pl.fields[k].region_id = region_id
+    pl.fields[k].policy = policy
+    pl.fields[k].allow = allow
+    pl.fields[k].radius = radius
+    pl.fields[k].budget = u32_max(budget, 1u32)
+    pl.fields[k].interval = interval
+    pl.fields[k].smoothing = smoothing
+    pl.fields[k].penalty = penalty
+    pl.fields[k].threshold = threshold
+    pl.fields[k].hits = 0u32
+    pl.fields[k].invalidations = 0u32
+    pl.fields[k].expansions = 0u32
+    for j in 0u64..pl.fields[k].prior.len() { pl.fields[k].prior[j] = 0u32 }
+    for j in 0u64..pl.fields[k].density.len() { pl.fields[k].density[j] = 0.0f32 }
+    pl.fields[k].reset(tick, pl.revision, false, node_count)
+    ack_ok(k.to_u32())
+}
+
+@deterministic
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    .None
+}
+
+@deterministic
+pub fn parse_revision_words(hex_str: str) -> [u32; 8] {
+    let bytes: [u8] = hex_str
+    if bytes.len() != 64u64 { return [0u32; 8] }
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let .Some(hi) = hex_nibble(bytes[i * 2u64]) else { return [0u32; 8] }
+        let .Some(lo) = hex_nibble(bytes[i * 2u64 + 1u64]) else { return [0u32; 8] }
+        raw[i] = ((hi << 4u32) | lo).to_u8()
+    }
+    let words: [u32; 8] = [0u32; 8]
+    for w in 0u64..8u64 {
+        let b = w * 4u64
+        words[w] = raw[b].to_u32()
+            | (raw[b + 1u64].to_u32() << 8u32)
+            | (raw[b + 2u64].to_u32() << 16u32)
+            | (raw[b + 3u64].to_u32() << 24u32)
+    }
+    words
+}
+
+/// Import a baked or live walk navigation surface profile into the planner (`plan.rs::import_surface`).
+@deterministic
+pub fn Planner.import_surface_profile(
+    mut pl: Planner,
+    prof: WalkSurfaceProfileView,
+    tick: u32,
+    ignore: Option<str>,
+    baked: bool,
+) -> Ack {
+    if baked {
+        if ignore is .Some(ign) { return ack_err(4u32, fnv1a_key(ign)) }
+    }
+    let token = fnv1a_key(prof.name)
+    if pl.n != 0u32 && pl.nav.profile != token {
+        return ack_err(18u32, pl.nav.profile)
+    }
+    let static_rev = parse_revision_words(prof.mesh_revision_hex)
+    let live_rev = if baked { [0u32; 8] } else { parse_revision_words(prof.nav_revision_hex) }
+    let total_cells = prof.cells.len()
+    if total_cells > pl.max_nodes { return ack_err(6u32, total_cells.to_u32()) }
+    let total_edges: u64 = 0u64
+    for i in 0u64..total_cells { total_edges += prof.cells[i].edges.len() }
+    if total_edges > pl.max_edges { return ack_err(6u32, total_edges.to_u32()) }
+
+    let flags: u32 = if baked { 0u32 } else { NAV_LIVE }
+    if prof.terrain { flags = flags | NAV_TERRAIN }
+    if prof.has_wade_depth { flags = flags | NAV_WADE }
+    if !prof.is_walk_medium { flags = flags | NAV_VOLUME }
+    let clearance_radius = prof.radius + prof.padding
+
+    let new_nav = NavProfileInfo {
+        profile: token
+        tick
+        flags
+        cell_count: total_cells.to_u32()
+        edge_count: total_edges.to_u32()
+        link_count: prof.links.len().to_u32()
+        radius: prof.radius
+        body_height: prof.height
+        clearance_radius
+        static_revision: static_rev
+        live_revision: live_rev
+    }
+    if pl.nav.profile == token
+        && pl.nav.static_revision == static_rev
+        && pl.nav.live_revision == live_rev
+    {
+        pl.nav = new_nav
+        return ack_ok(token)
+    }
+
+    pl.n = total_cells.to_u32()
+    pl.e = total_edges.to_u32()
+    pl.nav = new_nav
+    pl.nodes = Vec.filled<NavNode>(total_cells + 1u64, NavNode.default())
+    pl.edges = Vec.filled<NavEdge>(total_edges + 1u64, NavEdge.default())
+    pl.available = 0u32
+    pl.blocked = 0u32
+    pl.accepted = 0u32
+
+    for i in 0u64..total_cells {
+        let row = prof.cells[i]
+        let blocked_live = !baked && row.blocked
+        let free = !row.removed && !blocked_live
+        if free { pl.available = pl.available + 1u32 }
+        let support = match row.support { .Some(s) => fnv1a_key(s), .None => 0u32 }
+        pl.nodes[i + 1u64] = NavNode {
+            pos: row.foot
+            floor: support
+            head: 0u32
+            valid: if free { 1u32 } else { 0u32 }
+        }
+    }
+
+    let edge_idx: u64 = 0u64
+    for i in 0u64..total_cells {
+        let from = (i + 1u64).to_u32()
+        let row = prof.cells[i]
+        for ei in 0u64..row.edges.len() {
+            let ed = row.edges[ei]
+            edge_idx += 1u64
+            let to = ed.to + 1u32
+            let cost_mm = u32_max(ed.cost_mm, 1u32).to_f32()
+            let width = clearance_radius * 2.0f32
+            let e_flags: u32 = if baked { 0u32 } else { NAV_LIVE }
+            if ed.diagonal { e_flags = e_flags | NAV_DIAGONAL }
+            let link_key: u32 = 0u32
+            let blocker_key: u32 = 0u32
+            let edge_blocked: bool = false
+            if ed.link is .Some(lk) {
+                e_flags = e_flags | NAV_LINK
+                let lki = lk.to_u64()
+                if lki < prof.links.len() {
+                    let meta = prof.links[lki]
+                    width = meta.width
+                    link_key = fnv1a_key(meta.id)
+                    let hop = meta.kind == "jump" || meta.kind == "drop" || meta.kind == "climb" || meta.kind == "ladder"
+                    if hop {
+                        e_flags = e_flags | NAV_UNAVAILABLE | NAV_BLOCKED
+                        edge_blocked = true
+                    } else if !baked && !meta.open {
+                        e_flags = e_flags | NAV_BLOCKED
+                        blocker_key = match meta.blocker_body { .Some(b) => fnv1a_key(b), .None => 0u32 }
+                        edge_blocked = true
+                    }
+                } else {
+                    e_flags = e_flags | NAV_UNAVAILABLE | NAV_BLOCKED
+                    edge_blocked = true
+                }
+            }
+            let free = !edge_blocked
+                && pl.nodes[from.to_u64()].valid != 0u32
+                && to.to_u64() <= total_cells
+                && pl.nodes[to.to_u64()].valid != 0u32
+            if !free { e_flags = e_flags | NAV_BLOCKED }
+            if free { pl.accepted = pl.accepted + 1u32 } else { pl.blocked = pl.blocked + 1u32 }
+            let to_idx = u64_min(to.to_u64(), pl.nodes.len() - 1u64)
+            pl.edges[edge_idx] = NavEdge {
+                from, to
+                cost: cost_mm * 0.001f32
+                width
+                flags: 0u32
+                open: if free { 1u32 } else { 0u32 }
+                next: pl.nodes[to_idx].head
+                link: link_key
+                blocker: blocker_key
+                attributes: e_flags
+            }
+            pl.nodes[to_idx].head = edge_idx.to_u32()
+        }
+    }
+    pl.e = edge_idx.to_u32()
+    pl.nav.edge_count = pl.e
+    pl.invalidate(tick, 0u32, true)
+    ack_ok(token)
+}
+
+@deterministic
+priv fn Planner.expand(mut pl: Planner, k: u64) {
+    let node_count = pl.n.to_u64()
+    pl.fields[k].ensure_nodes(node_count)
+    let best: f32 = INF
+    let v: u64 = 0u64
+    for j in 1u64..(node_count + 1u64) {
+        if pl.fields[k].done[j] == 0u8 && pl.fields[k].dist[j] < best {
+            best = pl.fields[k].dist[j]
+            v = j
+        }
+    }
+    if v == 0u64 {
+        pl.fields[k].status = STATUS_MOVING
+        return
+    }
+    pl.fields[k].done[v] = 1u8
+    pl.fields[k].visits = pl.fields[k].visits + 1u32
+    pl.fields[k].expansions = pl.fields[k].expansions + 1u32
+    pl.fields[k].work = pl.fields[k].work + 1u32
+    let p_radius = pl.fields[k].radius
+    let p_allow = pl.fields[k].allow
+    let p_penalty = pl.fields[k].penalty
+    let p_threshold = pl.fields[k].threshold
+    let p_dens_v = pl.fields[k].density[v]
+    let link = pl.nodes[v].head
+    while link != 0u32 {
+        let edge = pl.edges[link.to_u64()]
+        let j = edge.from.to_u64()
+        if edge.open != 0u32
+            && edge.width >= 2.0f32 * p_radius
+            && (edge.flags & (p_allow ^ U32_MAX)) == 0u32
+            && pl.fields[k].done[j] == 0u8
+        {
+            let extra = pe_math.f32_min(p_penalty * p_dens_v, p_penalty)
+            let change = if pl.fields[k].prior[j] != 0u32 && pl.fields[k].prior[j] != link {
+                p_threshold
+            } else {
+                0.0f32
+            }
+            let candidate = best + edge.cost + extra + change
+            if candidate < pl.fields[k].dist[j]
+                || (candidate == pl.fields[k].dist[j] && link < pl.fields[k].link[j])
+            {
+                pl.fields[k].dist[j] = candidate
+                pl.fields[k].link[j] = link
+            }
+        }
+        link = edge.next
+    }
+}
+
+@deterministic
+pub fn Planner.advance(mut pl: Planner, tick: u32, members: [Member], ids: [u32]) {
+    let pending: u64 = 0u64
+    let node_count = pl.n.to_u64()
+    for k in 1u64..pl.fields.len() {
+        pl.fields[k].work = 0u32
+        if pl.fields[k].goal == 0u32 { continue }
+        let gidx = pl.fields[k].goal.to_u64()
+        if (gidx >= pl.nodes.len() || pl.nodes[gidx].valid == 0u32) && tick > pl.fields[k].start {
+            pl.fields[k].status = STATUS_UNREACHABLE
+            continue
+        }
+        if pl.fields[k].status == STATUS_INVALIDATED && tick > pl.fields[k].start {
+            pl.fields[k].status = STATUS_PLANNING
+        }
+        if pl.fields[k].status == STATUS_MOVING
+            && pl.fields[k].interval != 0u32
+            && u32_sat_sub(tick, pl.fields[k].start) >= pl.fields[k].interval
+        {
+            pl.fields[k].ensure_nodes(node_count)
+            let qty = Vec.filled<u32>(node_count + 1u64, 0u32)
+            for idx in 0u64..ids.len() {
+                let m = members[ids[idx].to_u64()]
+                if m.enabled != 0u32
+                    && m.field.to_u64() < pl.alias.len()
+                    && pl.alias[m.field.to_u64()] == k.to_u32()
+                    && m.cell.to_u64() < qty.len()
+                {
+                    qty[m.cell.to_u64()] = qty[m.cell.to_u64()] + 1u32
+                }
+            }
+            let sm = pl.fields[k].smoothing
+            for j in 0u64..qty.len() {
+                pl.fields[k].density[j] = pl.fields[k].density[j]
+                    + sm * (qty[j].to_f32() / 4.0f32 - pl.fields[k].density[j])
+            }
+            for j in 0u64..pl.fields[k].link.len() {
+                pl.fields[k].prior[j] = pl.fields[k].link[j]
+            }
+            pl.fields[k].reset(tick, pl.revision, false, node_count)
+        }
+        if pl.fields[k].status == STATUS_PLANNING { pending += 1u64 }
+    }
+    let remaining = pl.expansions_per_tick
+    let active_f: u32 = if pl.fields.len() > 1u64 { (pl.fields.len() - 1u64).to_u32() } else { 0u32 }
+    while remaining > 0u32 && pending > 0u64 && active_f > 0u32 {
+        pl.cursor = pl.cursor % active_f + 1u32
+        let k = pl.cursor.to_u64()
+        if pl.fields[k].status != STATUS_PLANNING || pl.fields[k].work >= pl.fields[k].budget {
+            continue
+        }
+        pl.expand(k)
+        remaining -= 1u32
+        if pl.fields[k].status != STATUS_PLANNING || pl.fields[k].work >= pl.fields[k].budget {
+            pending -= 1u64
+        }
+    }
+}
+
+@deterministic
+pub fn Planner.route(pl: Planner, mut m: Member, g: Group, dest: [f32; 3]) -> ([f32; 3], u32) {
+    let field_slot = if g.field.to_u64() < pl.alias.len() { pl.alias[g.field.to_u64()].to_u64() } else { 0u64 }
+    m.field = g.field
+    if field_slot == 0u64 || field_slot >= pl.fields.len() {
+        m.next = 0u32
+        return (m.pos, STATUS_INVALIDATED)
+    }
+    let p = pl.fields[field_slot]
+    if p.status == STATUS_INVALIDATED || p.goal == 0u32 {
+        m.next = 0u32
+        return (m.pos, STATUS_INVALIDATED)
+    }
+    if p.radius < m.radius - 0.0001f32 || p.profile != g.profile {
+        m.next = 0u32
+        return (m.pos, STATUS_OVERSIZE)
+    }
+    if p.goal.to_u64() >= pl.nodes.len()
+        || pl.nodes[p.goal.to_u64()].valid == 0u32
+        || (m.cell != 0u32 && (m.cell.to_u64() >= pl.nodes.len() || pl.nodes[m.cell.to_u64()].valid == 0u32))
+    {
+        m.next = 0u32
+        return (m.pos, STATUS_UNREACHABLE)
+    }
+    if m.cell == 0u32 {
+        let best: f32 = INF
+        for j in 1u64..(pl.n.to_u64() + 1u64) {
+            if pl.nodes[j].valid == 0u32 { continue }
+            let d = v_sub(pl.nodes[j].pos, m.pos)
+            let score = v_dot(d, d)
+            if score < best {
+                m.cell = j.to_u32()
+                best = score
+            }
+        }
+    }
+    if m.next != 0u32 {
+        let d = v_sub(pl.nodes[m.next.to_u64()].pos, m.pos)
+        let tol = pe_math.f32_max(g.limits[3u64], 0.12f32)
+        if v_length(if g.volume != 0u32 { d } else { flat(d) }) <= tol {
+            m.cell = m.next
+            m.next = 0u32
+        }
+    }
+    let j = m.cell.to_u64()
+    if j == 0u64 || j >= p.done.len() || p.done[j] == 0u8 {
+        m.next = 0u32
+        return (m.pos, if p.status == STATUS_MOVING { STATUS_UNREACHABLE } else { STATUS_PLANNING })
+    }
+    if m.cell == p.goal {
+        m.next = 0u32
+        return (dest, STATUS_MOVING)
+    }
+    let edge = pl.edges[p.link[j].to_u64()]
+    if edge.open == 0u32 || edge.from != m.cell {
+        m.next = 0u32
+        return (m.pos, STATUS_INVALIDATED)
+    }
+    m.next = edge.to
+    let pos = pl.nodes[edge.to.to_u64()].pos
+    let delta = v_sub(pos, m.pos)
+    m.remaining = v_length(if g.volume != 0u32 { delta } else { flat(delta) }) + p.dist[edge.to.to_u64()]
+    (pos, STATUS_MOVING)
+}
+
+pub fn Planner.query_surface_info(pl: Planner) -> std.json.Value {
+    let p = pl.nav
+    let o = JObj.new()
+    o.put("tick", ju32(p.tick))
+    o.put("profile", ju32(p.profile))
+    o.put("cells", ju32(p.cell_count))
+    o.put("edges", ju32(p.edge_count))
+    o.put("links", ju32(p.link_count))
+    o.put("accepted", ju32(pl.accepted))
+    o.put("available", ju32(pl.available))
+    o.put("blocked", ju32(pl.blocked))
+    o.put("revision", ju32(pl.revision))
+    o.put("radius", jf32(p.radius))
+    o.put("height", jf32(p.body_height))
+    o.put("staticRevision", ju32_slice(p.static_revision))
+    o.put("liveRevision", ju32_slice(p.live_revision))
+    o.build()
+}
+
+pub fn Planner.query_edge(pl: Planner, id: u64) -> std.json.Value {
+    let edge = if id < pl.edges.len() { pl.edges[id] } else { NavEdge.default() }
+    let o = JObj.new()
+    o.put("source", ju32(edge.from))
+    o.put("target", ju32(edge.to))
+    o.put("open", jbool(edge.open != 0u32))
+    o.put("cost", jf32(edge.cost))
+    o.put("width", jf32(edge.width))
+    o.put("link", ju32(edge.link))
+    o.put("blocker", ju32(edge.blocker))
+    o.put("flags", ju32(edge.attributes))
+    o.build()
+}
+
+pub fn Planner.query_flow_cell(pl: Planner, field_handle: u64, id: u64) -> std.json.Value {
+    let k = if field_handle < pl.alias.len() { pl.alias[field_handle].to_u64() } else { 0u64 }
+    let pk = if k < pl.fields.len() { k } else { 0u64 }
+    let p = pl.fields[pk]
+    let done = id < p.done.len() && p.done[id] != 0u8
+    let status = if done {
+        if id.to_u32() == p.goal { STATUS_ARRIVED } else { STATUS_MOVING }
+    } else if p.status == STATUS_MOVING {
+        STATUS_UNREACHABLE
+    } else {
+        p.status
+    }
+    let link_id = if done { p.link[id] } else { 0u32 }
+    let next = if done && link_id.to_u64() < pl.edges.len() { pl.edges[link_id.to_u64()].to } else { 0u32 }
+    let node = if id < pl.nodes.len() { pl.nodes[id] } else { NavNode.default() }
+    let dir = if next != 0u32 && next.to_u64() < pl.nodes.len() {
+        v_unit(v_sub(pl.nodes[next.to_u64()].pos, node.pos))
+    } else {
+        ZERO
+    }
+    let dens = if id < p.density.len() { p.density[id] } else { 0.0f32 }
+    let o = JObj.new()
+    o.put("status", ju32(status))
+    o.put("revision", ju32(p.revision))
+    o.put("distance", jf32(if done { p.dist[id] } else { -1.0f32 }))
+    o.put("next", ju32(next))
+    o.put("link", ju32(link_id))
+    o.put("direction", jvec3(dir))
+    o.put("floor", ju32(node.floor))
+    o.put("settled", jbool(done))
+    o.put("density", jf32(dens))
+    o.put("point", jvec3(node.pos))
+    o.build()
+}
+
+pub fn Planner.query_planner(pl: Planner, field_handle: u64, groups: [Group], tick: u32) -> std.json.Value {
+    let k = if field_handle < pl.alias.len() { pl.alias[field_handle].to_u64() } else { 0u64 }
+    let pk = if k < pl.fields.len() { k } else { 0u64 }
+    let p = pl.fields[pk]
+    let waiting: u32 = 0u32
+    for fi in 1u64..pl.fields.len() {
+        let st = pl.fields[fi].status
+        if st == STATUS_PLANNING || st == STATUS_INVALIDATED { waiting += 1u32 }
+    }
+    let shared: u32 = 0u32
+    for gi in 1u64..groups.len() {
+        let g = groups[gi]
+        if g.active != 0u32 && g.field.to_u64() < pl.alias.len() && pl.alias[g.field.to_u64()] == k.to_u32() {
+            shared += 1u32
+        }
+    }
+    let o = JObj.new()
+    o.put("status", ju32(p.status))
+    o.put("revision", ju32(p.revision))
+    o.put("field", ju32(k.to_u32()))
+    o.put("age", ju32(if p.status == STATUS_MOVING { 0u32 } else { u32_sat_sub(tick, p.start) }))
+    o.put("hits", ju32(p.hits))
+    o.put("expansions", ju32(p.expansions))
+    o.put("invalidations", ju32(p.invalidations))
+    o.put("work", ju32(p.work))
+    o.put("goal", ju32(p.goal))
+    o.put("waiting", ju32(waiting))
+    o.put("shared", ju32(shared))
+    o.build()
+}

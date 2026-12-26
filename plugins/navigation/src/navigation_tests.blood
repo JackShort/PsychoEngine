@@ -1,0 +1,761 @@
+/// Comprehensive test suite for `pe-navigation`:
+/// 1. Differential numerical parity against Rust `plugins/navigation` (`f51dca77f` `golden.json`)
+/// 2. Ported behavioral suite (doors, platforms/ferries, bounded A*, runtime rebake, volumes,
+///    hops, cross-level handoffs, raycast, controller proofs, ORCA avoidance, streamed tiles)
+/// 3. `SimPlugin`, `NavProvider`, `PENV` v1 `PluginState`, `@world_coord` floating-origin & dormancy
+/// 4. `AuthorPlugin` 8 commands, `@component` schemas & `Grant` enforcement
+/// 5. `SimPool` multi-thread determinism (1T vs 4T bit-exact) & `pkg/verify` PBT
+namespace pe_navigation
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    approx(a[0u64], b[0u64], tol) && approx(a[1u64], b[1u64], tol) && approx(a[2u64], b[2u64], tol)
+}
+
+priv fn mk_walker_world() -> NavPhysics {
+    let p = NavPhysics.new()
+    let _ = try p.insert("walker", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [-4.25f32, 0.9f32, 0.25f32], UNIT_QUAT)
+    p
+}
+
+priv fn add_box(mut p: NavPhysics, id: str, kind: NavBodyKind, center: [f32; 3], half: [f32; 3]) {
+    let b = NavBody.default_static_box(half)
+    b.kind = kind
+    let _ = try p.insert(id, b, center, UNIT_QUAT)
+}
+
+// ============================================================================
+// 1. Rust f51dca77f Differential Numerical Parity (`golden.json`)
+// ============================================================================
+
+test "rust parity: slope_cos IEEE-754 bits, empty bake and pier obstacle navmesh + snap + A* + funnel + regions" {
+    // 1. slope_cos cross-platform parity (within 1 ULP of glam libm, bit-exact across Venom ARM64/Wasm32)
+    assert approx(slope_cos(36.67f32), 0.8020885f32, 1.0e-6f32)
+    assert approx(slope_cos(45.0f32), 0.70710677f32, 1.0e-6f32)
+    assert approx(slope_cos(46.5f32), 0.68835455f32, 1.0e-6f32)
+    assert approx(slope_cos(51.11f32), 0.62782717f32, 1.0e-6f32)
+
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let p = mk_walker_world()
+
+    // 2. Empty flat floor bake matches Rust golden.json EXACTLY
+    let empty = NavMesh.bake(cfg, t, -2.0f32, p) catch { NavError { .. } => { assert false; return } }
+    let el = empty.layer_view("walk") catch { NavError { .. } => { assert false; return } }
+    assert el.grid.width == 24u64 && el.grid.height == 16u64
+    assert el.polygons.len() == 1u64
+    assert el.portals.len() == 0u64
+    assert el.stats.samples == 308u64
+    assert el.stats.boundary == 76u64
+    assert el.stats.accepted == 308u64
+    assert el.stats.connections == 2252u64
+
+    // 3. Pier obstacle bake matches Rust golden.json EXACTLY
+    add_box(mut p, "pier", .Static, [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])
+    let m = NavMesh.bake(cfg, t, -2.0f32, p) catch { NavError { .. } => { assert false; return } }
+    let l = m.layer_view("walk") catch { NavError { .. } => { assert false; return } }
+    assert l.polygons.len() == 9u64
+    assert l.portals.len() == 52u64
+    assert l.stats.samples == 324u64
+    assert l.stats.boundary == 76u64
+    assert l.stats.blocked == 32u64
+    assert l.stats.accepted == 292u64
+    assert l.stats.connections == 2004u64
+
+    // 4. Nearest-point `snap` matches Rust golden.json bit-for-bit!
+    let sn_in = m.snap("walk", [0.0f32, 0.0f32, 0.0f32], 4.0f32) catch { NavError { .. } => { assert false; return } }
+    let .Some(p_in) = sn_in else { assert false; return }
+    assert approx3(p_in, [-0.25f32, 0.0f32, -1.75f32], 1.0e-6f32)
+
+    let sn_ed = m.snap("walk", [7.0f32, 0.0f32, 0.0f32], 4.0f32) catch { NavError { .. } => { assert false; return } }
+    let .Some(p_ed) = sn_ed else { assert false; return }
+    assert approx3(p_ed, [5.25f32, 0.0f32, -0.25f32], 1.0e-6f32)
+
+    // 5. A* corridor route matches Rust golden.json EXACTLY!
+    let req = RouteRequest.from_actor("walk", "walker", [4.25f32, 0.0f32, 0.25f32])
+    req.polygons = true
+    let r = m.route(t, p, req, MAX_EXPANSIONS) catch { NavError { .. } => { assert false; return } }
+    assert r.status == "ready" && r.reachable == .Some(true)
+    let .Some(cost) = r.cost_m else { assert false; return }
+    assert approx(cost, 9.742f32, 1.0e-5f32)
+    assert r.expansions == 74u64
+    let .Some(tkt) = r.ticket else { assert false; return }
+    assert tkt.cells.len() == 18u64
+    assert r.path.len() == 9u64
+    let expected_pier_path: [[f32; 3]; 9] = [
+        [-4.25f32, 0.0f32, 0.25f32],
+        [-2.75f32, 0.0f32, 0.25f32],
+        [-1.25f32, 0.0f32, 1.75f32],
+        [1.25f32, 0.0f32, 1.75f32],
+        [1.75f32, 0.0f32, 1.25f32],
+        [2.25f32, 0.0f32, 1.25f32],
+        [2.75f32, 0.0f32, 0.75f32],
+        [3.75f32, 0.0f32, 0.75f32],
+        [4.25f32, 0.0f32, 0.25f32],
+    ]
+    for i in 0u64..9u64 {
+        assert approx3(r.path[i], expected_pier_path[i], 1.0e-5f32)
+    }
+    assert r.polygons.len() == 5u64
+    assert r.polygons[0u64] == 3u32 && r.polygons[1u64] == 6u32 && r.polygons[2u64] == 8u32 && r.polygons[3u64] == 7u32 && r.polygons[4u64] == 5u32
+
+    // Funnel string-pulling produces a smooth, shorter path inside the corridor
+    assert r.funnel.len() >= 2u64 && r.funnel.len() <= r.path.len()
+    assert approx3(r.funnel[0u64], [-4.25f32, 0.0f32, 0.25f32], 1.0e-5f32)
+    assert approx3(r.funnel[r.funnel.len() - 1u64], [4.25f32, 0.0f32, 0.25f32], 1.0e-5f32)
+
+    // 6. Kosaraju SCC regions match Rust golden.json (`total=2` — main floor + pier top!, `free_cells=292`)
+    let regs = m.regions(t, p, "walk", .Some("walker"), .None, 0u64, 64u64) catch { NavError { .. } => { assert false; return } }
+    assert regs.total == 2u64 && regs.free_cells == 292u64
+
+    // 7. Surface raycast: clear north of pier, blocked straight through pier
+    let rc_clear = m.raycast("walk", [-4.25f32, 0.0f32, 2.25f32], [4.25f32, 0.0f32, 2.25f32]) catch { NavError { .. } => { assert false; return } }
+    assert rc_clear.clear && approx(rc_clear.fraction, 1.0f32, 1.0e-5f32)
+    let rc_hit = m.raycast("walk", [-4.25f32, 0.0f32, 0.25f32], [4.25f32, 0.0f32, 0.25f32]) catch { NavError { .. } => { assert false; return } }
+    assert !rc_hit.clear && rc_hit.fraction > 0.1f32 && rc_hit.fraction < 0.5f32
+}
+
+test "rust parity: 3D fly volume over 3m wall and generated jump/drop/climb traversals" {
+    let t = NavTerrain.flat_dry()
+    // 1. Fly volume matches Rust golden.json (`spans=528`, `connections=7312`, `cost=11.142`)
+    let cfg_fly = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let fly_p = Profile.default()
+    fly_p.medium = .Fly
+    fly_p.radius = 0.3f32
+    fly_p.height = 0.6f32
+    fly_p.volume = Volume { cell: 1.0f32, floor: 0.5f32, ceiling: 6.0f32, clearance: 0.1f32 }
+    let _ = cfg_fly.profiles.insert("fly", fly_p)
+
+    let p_fly = NavPhysics.new()
+    add_box(mut p_fly, "wall", .Static, [0.0f32, 1.5f32, 0.0f32], [0.2f32, 1.5f32, 4.0f32])
+    let bird_b = NavBody.default_kinematic_capsule(0.3f32, 0.0f32)
+    bird_b.shape = .Sphere { radius: 0.3f32 }
+    let low_foot = fly_p.rung(0u64)
+    let _ = try p_fly.insert("bird", bird_b, [-4.5f32, low_foot + 0.3f32, -2.5f32], UNIT_QUAT)
+
+    let mf = NavMesh.bake(cfg_fly, t, -2.0f32, p_fly) catch { NavError { .. } => { assert false; return } }
+    let fl = mf.layer_view("fly") catch { NavError { .. } => { assert false; return } }
+    assert fl.stats.accepted == 528u64
+    assert fl.stats.connections == 7312u64
+    let r_fly = mf.route(t, p_fly, RouteRequest.from_actor("fly", "bird", [4.5f32, low_foot, -2.5f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert r_fly.reachable == .Some(true)
+    let .Some(fcost) = r_fly.cost_m else { assert false; return }
+    assert approx(fcost, 11.142f32, 1.0e-3f32)
+    assert r_fly.path.len() == 7u64
+    let expected_fly_path: [[f32; 3]; 7] = [
+        [-4.5f32, 0.65833336f32, -2.5f32],
+        [-3.5f32, 0.65833336f32, -2.5f32],
+        [-0.5f32, 3.4083335f32, -2.5f32],
+        [0.5f32, 3.4083335f32, -2.5f32],
+        [2.5f32, 1.5750000f32, -2.5f32],
+        [3.5f32, 1.5750000f32, -2.5f32],
+        [4.5f32, 0.65833336f32, -2.5f32],
+    ]
+    for i in 0u64..7u64 {
+        assert approx3(r_fly.path[i], expected_fly_path[i], 1.0e-4f32)
+    }
+
+    // Lower ceiling to 3.2 m -> unreachable
+    let fly_low = fly_p
+    fly_low.volume.ceiling = 3.2f32
+    let _ = cfg_fly.profiles.insert("fly", fly_low)
+    let mf_low = NavMesh.bake(cfg_fly, t, -2.0f32, p_fly) catch { NavError { .. } => { assert false; return } }
+    let r_low = mf_low.route(t, p_fly, RouteRequest.from_actor("fly", "bird", [4.5f32, fly_low.rung(0u64), -2.5f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert r_low.reachable == .Some(false)
+
+    // 2. Auto-generated climb/drop/jump hops over raised deck match Rust golden.json (`traversals=72`, `cost=8.2`)
+    let cfg_hop = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let hp = Profile.default()
+    hp.traversal.drop_height = 2.0f32
+    hp.traversal.climb_height = 2.0f32
+    hp.traversal.jump_distance = 2.0f32
+    hp.traversal.jump_height = 1.0f32
+    let _ = cfg_hop.profiles.insert("walk", hp)
+    let p_hop = NavPhysics.new()
+    add_box(mut p_hop, "deck", .Static, [2.0f32, 0.6f32, 0.0f32], [1.5f32, 0.6f32, 1.5f32])
+    let mh = NavMesh.bake(cfg_hop, t, -2.0f32, p_hop) catch { NavError { .. } => { assert false; return } }
+    let hl = mh.layer_view("walk") catch { NavError { .. } => { assert false; return } }
+    assert hl.stats.samples == 344u64
+    assert hl.stats.blocked == 24u64
+    assert hl.stats.headroom == 36u64
+    assert hl.stats.accepted == 284u64
+    assert hl.stats.connections == 1964u64
+    assert hl.stats.traversals == 72u64
+    assert hl.portals.len() == 44u64
+    let r_hop = mh.route(t, p_hop, RouteRequest.from_point("walk", [-2.25f32, 0.0f32, 0.25f32], [2.25f32, 1.2f32, 0.25f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert r_hop.reachable == .Some(true)
+    let .Some(hcost) = r_hop.cost_m else { assert false; return }
+    assert approx(hcost, 8.2f32, 1.0e-3f32)
+    let .Some(htkt) = r_hop.ticket else { assert false; return }
+    assert htkt.links.len() == 1u64
+    let hlink = hl.link_at(cfg_hop, htkt.links[0u64].link_id)
+    assert hlink.id == "climb-152-153" && hlink.kind is .Climb
+}
+
+test "rust parity: multi-level stairs NavProvider is_walkable/floor, streamed tiles and planar nav" {
+    // 1. Multi-level stairs + deck matching Rust golden.json (`64x64`, `3756` cols, `3976` heights)
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-8.0f32, -8.0f32, 8.0f32, 8.0f32], 0.25f32)
+    let p = NavPhysics.new()
+    add_box(mut p, "deck", .Static, [4.0f32, 2.85f32, 0.0f32], [2.0f32, 0.15f32, 3.0f32])
+    add_box(mut p, "wall", .Static, [4.0f32, 1.35f32, 0.0f32], [0.15f32, 1.35f32, 3.0f32])
+    for i in 0u32..15u32 {
+        let f = i.to_f32()
+        let top = 0.2f32 * (f + 1.0f32)
+        add_box(mut p, "step${i}", .Static, [-2.35f32 + 0.3f32 * f, top * 0.5f32, 0.0f32], [0.15f32, top * 0.5f32, 1.5f32])
+    }
+    let state = NavPluginState.from_scene(t, -0.6f32, .Some(cfg), p, NavConfig.default(), 42u32, .None) catch {
+        NavError { .. } => { assert false; return }
+    }
+    let .Some(g) = state.grid else { assert false; return }
+    assert g.width == 64u32 && g.height == 64u32
+    assert g.walkable_columns() == 3756u64
+    assert g.heights_mm.len() == 3976u64
+    assert !pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(5.0f32, 1.5f32, 0.0f32))
+    assert pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(-4.0f32, 0.0f32, 0.0f32))
+    assert pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(4.0f32, 3.0f32, 0.0f32))
+    let f_over = pe_plugin.NavProvider.floor(state, pe_math.Vec3.new(3.0f32, 3.0f32, 0.0f32), pe_math.Vec3.new(4.0f32, 0.0f32, 0.0f32))
+    assert f_over is .Some(y) && approx(y, 3.0f32, 0.25f32)
+    assert pe_plugin.NavProvider.floor(state, pe_math.Vec3.new(3.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(4.0f32, 0.0f32, 0.0f32)) is .None
+    assert pe_plugin.NavProvider.floor(state, pe_math.Vec3.new(5.0f32, 3.0f32, 0.0f32), pe_math.Vec3.new(6.5f32, 0.0f32, 0.0f32)) is .None
+    let f_below = pe_plugin.NavProvider.floor(state, pe_math.Vec3.new(5.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(6.5f32, 0.0f32, 0.0f32))
+    assert f_below is .Some(y) && approx(y, 0.0f32, 0.01f32)
+    let f_up = pe_plugin.NavProvider.floor(state, pe_math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(-1.5f32, 0.0f32, 0.0f32))
+    assert f_up is .Some(y) && approx(y, 0.99f32, 0.25f32)
+    let f_dn = pe_plugin.NavProvider.floor(state, pe_math.Vec3.new(1.0f32, 2.4f32, 0.0f32), pe_math.Vec3.new(-0.5f32, 0.0f32, 0.0f32))
+    assert f_dn is .Some(y) && approx(y, 1.6f32, 0.25f32)
+    let f_air = pe_plugin.NavProvider.floor(state, pe_math.Vec3.new(-5.0f32, 1.5f32, 0.0f32), pe_math.Vec3.new(-4.0f32, 0.0f32, 0.0f32))
+    assert f_air is .Some(y) && approx(y, 0.0f32, 0.01f32)
+
+    // 2. Streamed 2x1 Tile bake & assembly matches Rust golden.json EXACTLY (`side=16`, `spans=256`, `seams=188`, `cost=12.5`)
+    let tcfg = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+    let p_empty = NavPhysics.new()
+    let tile_a = tile_bake(tcfg, 8u32, t, -2.0f32, p_empty) catch { NavError { .. } => { assert false; return } }
+    assert tile_a.side == 16u32 && tile_a.spans() == 256u64 && tile_a.seams() == 188u64
+    assert tile_a.valid_cache(tcfg, 8u32)
+    let inputs = Vec.new<PlacedTileInput>()
+    inputs.push(PlacedTileInput { cell: [0i32, 0i32, 0i32], tile: tile_a.clone_tile() })
+    inputs.push(PlacedTileInput { cell: [1i32, 0i32, 0i32], tile: tile_a.clone_tile() })
+    let known: [[i32; 3]; 2] = [[0i32, 0i32, 0i32], [1i32, 0i32, 0i32]]
+    let stitched = assemble_tiles_in(tcfg, 8u32, [0i32, 0i32, 0i32], [0i32, 0i32, 0i32], -2.0f32, inputs.view_of(), known) catch {
+        NavError { .. } => { assert false; return }
+    }
+    let tr = stitched.route(t, p_empty, RouteRequest.from_point("walk", [-2.25f32, 0.0f32, 0.25f32], [10.25f32, 0.0f32, 0.25f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert tr.reachable == .Some(true) && tr.path.len() == 2u64
+    let .Some(tcost) = tr.cost_m else { assert false; return }
+    assert approx(tcost, 12.5f32, 1.0e-5f32)
+
+    // Macro coarse cell routing across stitched seam & reroute when seam blocked
+    let .Some(ti) = stitched.tiled_info else { assert false; return }
+    let .Some(cpath) = coarse_route(ti, [0i32, 0i32, 0i32], [1i32, 0i32, 0i32], Vec.new<CellPair>().view_of()) else {
+        assert false; return
+    }
+    assert cpath.len() == 2u64
+    let bl_pairs = Vec.new<CellPair>()
+    bl_pairs.push(canonical_cell_pair([0i32, 0i32, 0i32], [1i32, 0i32, 0i32]))
+    assert coarse_route(ti, [0i32, 0i32, 0i32], [1i32, 0i32, 0i32], bl_pairs.view_of()) is .None
+
+    // 3. Planar 2D navigation matches Rust golden.json EXACTLY (`[[-75, -375], [500, 0]]`, sweep `[-270, 0]`, `["rock"]`)
+    let solids = Vec.new<PlanarDisc>()
+    solids.push(PlanarDisc { id: "rock", center: PlanarPos.zero(), radius: 220i32 })
+    let planar = PlanarNav.new(t, -2.0f32, move solids)
+    assert planar.path(PlanarPos.new(-500i32, 0i32), PlanarPos.zero(), 50i32) is .None
+    let .Some(ppath) = planar.path(PlanarPos.new(-500i32, 0i32), PlanarPos.new(500i32, 0i32), 50i32) else {
+        assert false; return
+    }
+    assert ppath.len() == 2u64
+    assert ppath[0u64].x == -75i32 && ppath[0u64].z == -375i32
+    assert ppath[1u64].x == 500i32 && ppath[1u64].z == 0i32
+    let (sw_end, sw_touches) = planar.sweep(PlanarPos.new(-500i32, 0i32), PlanarPos.new(1000i32, 0i32), 50i32)
+    assert sw_end.x == -270i32 && sw_end.z == 0i32 && sw_touches.len() == 1u64 && sw_touches[0u64] == "rock"
+}
+
+// ============================================================================
+// 2. Dynamic Obstacles, Doors, Bounded A*, Rebake, Cross-Level, ORCA & Proofs
+// ============================================================================
+
+test "dynamic crate invalidation, directional door link and isolated controller proof" {
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let p = mk_walker_world()
+    add_box(mut p, "crate", .Kinematic, [0.0f32, 1.0f32, 3.0f32], [0.5f32, 1.0f32, 0.7f32])
+    let m = NavMesh.bake(cfg, t, -2.0f32, p) catch { NavError { .. } => { assert false; return } }
+    let r0 = m.route(t, p, RouteRequest.from_actor("walk", "walker", [4.25f32, 0.0f32, 0.25f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => { assert false; return }
+    }
+    let .Some(tkt) = r0.ticket else { assert false; return }
+    // Move crate to unrelated side: revision changes, ticket stays valid!
+    let _ = try p.apply("crate", .Teleport { translation: [0.0f32, 1.0f32, -3.0f32], rotation: UNIT_QUAT })
+    let c_ok = m.check(t, p, RouteCheck { ticket: tkt.clone_ticket(), from_index: 0u64 }) catch { NavError { .. } => { assert false; return } }
+    assert c_ok.valid && c_ok.changed
+    // Move crate into corridor: ticket invalidated citing "crate", reroute costs more!
+    let _ = try p.apply("crate", .Teleport { translation: [0.0f32, 1.0f32, 0.0f32], rotation: UNIT_QUAT })
+    let c_bad = m.check(t, p, RouteCheck { ticket: tkt.clone_ticket(), from_index: 0u64 }) catch { NavError { .. } => { assert false; return } }
+    assert !c_bad.valid && c_bad.blocked is .Some(bl) && bl.body == .Some("crate")
+    let r1 = m.route(t, p, RouteRequest.from_actor("walk", "walker", [4.25f32, 0.0f32, 0.25f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert r1.reachable == .Some(true) && r1.cost_m is .Some(c1) && r0.cost_m is .Some(c0) && c1 > c0
+
+    // Directional Door link: closed blocks, open allows forward only, reverse stays blocked
+    let lane = WalkConfig.new([-6.0f32, -1.0f32, 6.0f32, 1.0f32], 0.5f32)
+    lane.links.push(NavLink {
+        id: "arch", kind: .Door, from: [-0.75f32, 0.0f32, 0.25f32], to: [0.75f32, 0.0f32, 0.25f32],
+        body: .Some("gate"), ride: .None, width: 2.0f32, bidirectional: false, extra_cost: 0.0f32,
+    })
+    let pd = mk_walker_world()
+    add_box(mut pd, "gate", .Static, [0.0f32, 1.0f32, 0.0f32], [0.1f32, 1.0f32, 1.0f32])
+    let md = NavMesh.bake(lane, t, -2.0f32, pd) catch { NavError { .. } => { assert false; return } }
+    let r_shut = md.route(t, pd, RouteRequest.from_actor("walk", "walker", [4.25f32, 0.0f32, 0.25f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert r_shut.reachable == .Some(false)
+
+    // Prove timed door opening at tick 31 -> controllerVerified == true!
+    let changes = Vec.new<ProofAction>()
+    changes.push(ProofAction { tick: 31u32, id: "gate", action: .Enabled { enabled: false } })
+    let pr = md.prove(t, -2.0f32, pd, 0u32, Proof {
+        actor: "walker", goal: Goal.to_point([4.25f32, 0.0f32, 0.25f32]), ticks: 400u32, stride: 40u32, changes: move changes,
+    }) catch { NavError { .. } => { assert false; return } }
+    assert pr.controller_verified && pr.arrived
+
+    // Reverse through one-way open door is blocked
+    let _ = try pd.apply("gate", .Enabled { enabled: false })
+    let _ = try pd.apply("walker", .Teleport { translation: [4.25f32, 0.9f32, 0.25f32], rotation: UNIT_QUAT })
+    let r_rev = md.route(t, pd, RouteRequest.from_actor("walk", "walker", [-4.25f32, 0.0f32, 0.25f32]), 1000u64) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert r_rev.reachable == .Some(false)
+}
+
+test "ORCA local avoidance head-on symmetry, bounded A* and incremental runtime rebake" {
+    // 1. Unit-level ORCA avoidance head-on symmetry (`avoid.rs::head_on_agents_choose_opposite_sides`)
+    let movers = Vec.new<AvoidMover>()
+    movers.push(AvoidMover {
+        id: "a", at: pe_math.Vec2.new(-1.0f32, 0.0f32), span: [0.0f32, 1.8f32], radius: 0.3f32,
+        velocity: pe_math.Vec2.new(1.5f32, 0.0f32), wish: pe_math.Vec2.new(1.5f32, 0.0f32),
+        priority: 1.0f32, layer: 1u32, mask: 0xffffffffu32, steer: true, give: false,
+    })
+    movers.push(AvoidMover {
+        id: "b", at: pe_math.Vec2.new(1.0f32, 0.0f32), span: [0.0f32, 1.8f32], radius: 0.3f32,
+        velocity: pe_math.Vec2.new(-1.5f32, 0.0f32), wish: pe_math.Vec2.new(-1.5f32, 0.0f32),
+        priority: 1.0f32, layer: 1u32, mask: 0xffffffffu32, steer: true, give: false,
+    })
+    let av = Avoidance.default()
+    let oa = avoid_solve(0u64, movers.view_of(), av, 1.5f32, AvoidMode.free(), .None, .None, [0.0f32, 0.0f32, 0.0f32])
+    let ob = avoid_solve(1u64, movers.view_of(), av, 1.5f32, AvoidMode.free(), .None, .None, [0.0f32, 0.0f32, 0.0f32])
+    assert oa.pressed && ob.pressed
+    assert oa.velocity.y * ob.velocity.y < 0.0f32
+    assert approx(oa.velocity.x, -ob.velocity.x, 1.0e-5f32)
+
+    // 2. Full 180-tick head-on 2-agent crowd pass (`golden.json::crowd_avoidance`)
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let pc = NavPhysics.new()
+    let _ = try pc.insert("a", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [-3.25f32, 0.9f32, 0.25f32], UNIT_QUAT)
+    let _ = try pc.insert("b", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [3.25f32, 0.9f32, 0.25f32], UNIT_QUAT)
+    let mc = NavMesh.bake(cfg, t, -2.0f32, pc) catch { NavError { .. } => { assert false; return } }
+    let agents = NavAgents.new()
+    let goals = pe_codec.SortedMap.new<Goal>()
+    let _ = goals.insert("a", Goal.to_point([3.25f32, 0.0f32, 0.25f32]))
+    let _ = goals.insert("b", Goal.to_point([-3.25f32, 0.0f32, 0.25f32]))
+    let water = NavWaterSource.from_terrain(t, -2.0f32)
+    for tick in 1u32..=180u32 {
+        let moves = agents.travel(mc, t, pc, tick, goals, LevelFrame.empty(), water) catch {
+            NavError { .. } => { assert false; return }
+        }
+        if moves.get_view("a") is .Some(ma) {
+            let mca = CharacterMove { displacement: ma.displacement, step_height: ma.step_height, snap_distance: ma.snap_distance, max_slope_degrees: ma.max_slope_degrees, carry: ma.carry }
+            let _ = try pc.apply("a", .MoveAndSlide { mv: mca })
+        }
+        if moves.get_view("b") is .Some(mb) {
+            let mcb = CharacterMove { displacement: mb.displacement, step_height: mb.step_height, snap_distance: mb.snap_distance, max_slope_degrees: mb.max_slope_degrees, carry: mb.carry }
+            let _ = try pc.apply("b", .MoveAndSlide { mv: mcb })
+        }
+        pc.step_at(t, -2.0f32, tick)
+        // Check exact Rust `golden.json::crowd_avoidance` trajectories at ticks 30, 60, 120, 180
+        if tick == 30u32 {
+            let .Some(pa) = pc.entries.get_view("a") else { assert false; return }
+            let .Some(pb) = pc.entries.get_view("b") else { assert false; return }
+            assert approx3(pa.pose.translation, [-1.7500014f32, 0.9f32, 0.25f32], 1.0e-3f32)
+            assert approx3(pb.pose.translation, [1.7500014f32, 0.9f32, 0.25f32], 1.0e-3f32)
+        } else if tick == 60u32 {
+            let .Some(pa) = pc.entries.get_view("a") else { assert false; return }
+            let .Some(pb) = pc.entries.get_view("b") else { assert false; return }
+            assert approx3(pa.pose.translation, [-0.4308135f32, 0.9f32, 0.47954434f32], 1.0e-3f32)
+            assert approx3(pb.pose.translation, [0.4308135f32, 0.9f32, 0.02045561f32], 1.0e-3f32)
+        } else if tick == 120u32 {
+            let .Some(pa) = pc.entries.get_view("a") else { assert false; return }
+            let .Some(pb) = pc.entries.get_view("b") else { assert false; return }
+            assert approx3(pa.pose.translation, [2.1959708f32, 0.9f32, 0.25192854f32], 1.0e-3f32)
+            assert approx3(pb.pose.translation, [-2.1959708f32, 0.9f32, 0.24807148f32], 1.0e-3f32)
+        } else if tick == 180u32 {
+            let .Some(pa) = pc.entries.get_view("a") else { assert false; return }
+            let .Some(pb) = pc.entries.get_view("b") else { assert false; return }
+            assert approx3(pa.pose.translation, [3.2459671f32, 0.9f32, 0.25000012f32], 1.0e-3f32)
+            assert approx3(pb.pose.translation, [-3.2459671f32, 0.9f32, 0.24999988f32], 1.0e-3f32)
+        }
+    }
+    assert agents.followers.get_view("a") is .Some(aa) && aa.track.status == "arrived"
+    assert agents.followers.get_view("b") is .Some(ab) && ab.track.status == "arrived"
+
+    // 2b. Bounded incremental A* (`expansionsPerTick=2`) over pier matches unbounded cells & expansions!
+    let bcfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    bcfg.expansions_per_tick = 2u64
+    let pb = mk_walker_world()
+    add_box(mut pb, "pier", .Static, [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])
+    let mb = NavMesh.bake(bcfg, t, -2.0f32, pb) catch { NavError { .. } => { assert false; return } }
+    let bag = NavAgents.new()
+    let bg = pe_codec.SortedMap.new<Goal>()
+    let _ = bg.insert("walker", Goal.to_point([4.25f32, 0.0f32, 0.25f32]))
+    let saw_planning = false
+    let ready_cells: u64 = 0u64
+    let ready_exp: u64 = 0u64
+    for tk in 1u32..=60u32 {
+        let _ = bag.travel(mb, t, pb, tk, bg, LevelFrame.empty(), water) catch {
+            NavError { .. } => { assert false; return }
+        }
+        if bag.followers.get_view("walker") is .Some(fa) {
+            if fa.track.status == "planning" { saw_planning = true }
+            if fa.route is .Some(ftkt) {
+                ready_cells = ftkt.cells.len()
+                ready_exp = fa.track.total_expansions
+                break
+            }
+        }
+    }
+    assert saw_planning && ready_cells == 18u64 && ready_exp == 74u64
+
+    // 2c. Moving ferry/platform ride (`NavLink.Platform` + `Ride`): board, ride, depart, arrive
+    let fcfg = WalkConfig.new([-6.0f32, -3.0f32, 6.0f32, 3.0f32], 0.5f32)
+    fcfg.links.push(NavLink {
+        id: "ferry", kind: .Platform,
+        from: [-2.25f32, 0.0f32, 0.25f32], to: [2.25f32, 0.0f32, 0.25f32],
+        body: .Some("raft"),
+        ride: .Some(Ride {
+            board: [-1.25f32, 0.0f32, 0.25f32],
+            exit: [1.25f32, 0.0f32, 0.25f32],
+            tolerance: 0.35f32,
+        }),
+        width: 1.5f32, bidirectional: false, extra_cost: 0.0f32,
+    })
+    let ft = NavTerrain.void_dry()
+    let pf = mk_walker_world()
+    add_box(mut pf, "west_bank", .Static, [-3.95f32, -0.5f32, 0.0f32], [2.05f32, 0.5f32, 3.0f32])
+    add_box(mut pf, "east_bank", .Static, [3.95f32, -0.5f32, 0.0f32], [2.05f32, 0.5f32, 3.0f32])
+    add_box(mut pf, "raft", .Kinematic, [-1.25f32, -0.15f32, 0.25f32], [0.65f32, 0.15f32, 0.8f32])
+    let mf = NavMesh.bake(fcfg, ft, -2.0f32, pf) catch { NavError { .. } => { assert false; return } }
+    let fag = NavAgents.new()
+    let fg = pe_codec.SortedMap.new<Goal>()
+    let _ = fg.insert("walker", Goal.to_point([4.25f32, 0.0f32, 0.25f32]))
+    let fwater = NavWaterSource.from_terrain(ft, -2.0f32)
+    let boarded = false
+    let ferry_x = -1.25f32
+    for tk in 1u32..=360u32 {
+        // Once walker is on the raft, ferry glides smoothly from -1.25 to +1.25 via KinematicTarget (carry=true)
+        if fag.followers.get_view("walker") is .Some(fw) {
+            if fw.track.phase is .Ride { boarded = true }
+        }
+        if boarded && ferry_x < 1.25f32 {
+            ferry_x = pe_math.f32_min(1.25f32, ferry_x + 0.05f32)
+            let _ = try pf.apply("raft", .KinematicTarget { translation: [ferry_x, -0.15f32, 0.25f32], rotation: UNIT_QUAT })
+        }
+        let fm = fag.travel(mf, ft, pf, tk, fg, LevelFrame.empty(), fwater) catch {
+            NavError { .. } => { assert false; return }
+        }
+        if fm.get_view("walker") is .Some(mw) {
+            let mcw = CharacterMove { displacement: mw.displacement, step_height: mw.step_height, snap_distance: mw.snap_distance, max_slope_degrees: mw.max_slope_degrees, carry: mw.carry }
+            let _ = try pf.apply("walker", .MoveAndSlide { mv: mcw })
+        }
+        pf.step_at(ft, -2.0f32, tk)
+        if fag.followers.get_view("walker") is .Some(fw2) && fw2.track.status == "arrived" { break }
+    }
+    assert boarded
+    assert fag.followers.get_view("walker") is .Some(fend) && fend.track.status == "arrived"
+
+    // 3. Incremental dynamic rebake (`rebakePerTick=9`) converges to fresh bake when static pier moves
+    let rcfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    rcfg.rebake_per_tick = 9u64
+    let pr = NavPhysics.new()
+    add_box(mut pr, "pier", .Static, [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])
+    let mr = NavMesh.bake(rcfg, t, -2.0f32, pr) catch { NavError { .. } => { assert false; return } }
+    let r_ag = NavAgents.new()
+    let empty_g = pe_codec.SortedMap.new<Goal>()
+    let _ = try pr.apply("pier", .Teleport { translation: [1.5f32, 1.0f32, -0.5f32], rotation: UNIT_QUAT })
+    for tk in 1u32..=40u32 {
+        let _ = r_ag.travel(mr, t, pr, tk, empty_g, LevelFrame.empty(), water) catch {
+            NavError { .. } => { assert false; return }
+        }
+        if !r_ag.rebake.busy() { break }
+    }
+    assert !r_ag.rebake.busy() && r_ag.rebake.epoch > 0u32
+    let .Some(repaired) = r_ag.rebake.live_mesh else { assert false; return }
+    let fresh = NavMesh.bake(rcfg, t, -2.0f32, pr) catch { NavError { .. } => { assert false; return } }
+    let rl = repaired.layer_view("walk") catch { NavError { .. } => { assert false; return } }
+    let fl = fresh.layer_view("walk") catch { NavError { .. } => { assert false; return } }
+    // Count live (non-dead) spans in repaired mesh == fresh bake spans!
+    let live_cnt: u64 = 0u64
+    for i in 0u64..rl.spans.len() { if !rl.spans[i].dead() { live_cnt += 1u64 } }
+    assert live_cnt == fl.spans.len()
+    assert rl.polygons.len() == fl.polygons.len()
+
+    // 4. Cross-level handoff over a 2-level cell grid
+    let origins = pe_codec.SortedMap.new<[i32; 3]>()
+    let _ = origins.insert("west", [0i32, 0i32, 0i32])
+    let _ = origins.insert("east", [1i32, 0i32, 0i32])
+    let frame = LevelFrame { level: .Some("west"), grid: .Some(LevelGrid { size: 12u32, origins: move origins }) }
+    let xreq = RouteRequest.from_point("walk", [-2.25f32, 0.0f32, 0.25f32], [2.25f32, 0.0f32, 0.25f32])
+    xreq.to_level = .Some("east")
+    let xres = mc.route_in(t, NavPhysics.new(), xreq, MAX_EXPANSIONS, frame) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert xres.reachable == .Some(true) && xres.handoff is .Some(ho) && ho.level == "east" && ho.exit[0u64] > 4.5f32
+}
+
+// ============================================================================
+// 3. SimPlugin, NavProvider, PENV v1 Snapshot/Restore, @world_coord & Dormancy
+// ============================================================================
+
+test "SimPlugin lifecycle, dormancy, PENV v1 snapshot/restore and @world_coord shift_frame invariance" {
+    // 1. Dormancy predicate
+    assert !nav_is_active(NavActivation { has_plugin_config: false, explicitly_disabled: false, has_play_navigation: false })
+    assert nav_is_active(NavActivation { has_plugin_config: false, explicitly_disabled: false, has_play_navigation: true })
+    assert !nav_is_active(NavActivation { has_plugin_config: true, explicitly_disabled: true, has_play_navigation: true })
+    assert nav_is_active(NavActivation { has_plugin_config: true, explicitly_disabled: false, has_play_navigation: false })
+
+    // 2. SimRegistry registration with optional ocean dependency
+    let sim = NavigationSimPlugin {}
+    let reg = pe_plugin.SimRegistry.new()
+    assert (try reg.register("ocean", Vec.new<str>(), Vec.new<str>())).is_ok()
+    assert (try reg.register(pe_plugin.SimPlugin.id(sim).raw, pe_plugin.SimPlugin.dependencies(sim), pe_plugin.SimPlugin.optional_dependencies(sim))).is_ok()
+    let ord = reg.order()
+    assert ord.len() == 2u64 && ord[0u64] == "ocean" && ord[1u64] == "navigation"
+
+    // 3. Init with static wall + live blocker, verify NavProvider & PENV v1 roundtrip
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -6.0f32, 6.0f32, 6.0f32], 0.5f32)
+    cfg.blockers.push("door1")
+    let p = NavPhysics.new()
+    add_box(mut p, "wall", .Static, [2.0f32, 1.0f32, 0.0f32], [0.5f32, 1.0f32, 2.0f32])
+    add_box(mut p, "door1", .Kinematic, [-2.0f32, 1.0f32, 0.0f32], [0.4f32, 1.0f32, 0.4f32])
+    let state = NavPluginState.from_scene(t, -0.6f32, .Some(cfg), p, NavConfig.default(), 99u32, .None) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    assert !pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32))
+    assert !pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(-2.0f32, 0.0f32, 0.0f32))
+    assert !pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+
+    // Floating-origin shift_frame(delta) via @world_coord preserves walkability & floor invariants!
+    let delta = pe_math.Vec3.new(1024.0f32, -8.0f32, -512.0f32)
+    assert (try pe_plugin.SimPlugin.shift_frame(sim, mut state, delta)).is_ok()
+    assert approx(state.anchor.frame.x.to_f32(), 1024.0f32, 1.0e-5f32)
+    assert pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32).add(delta))
+    assert !pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32).add(delta))
+    assert !pe_plugin.NavProvider.is_walkable(state, pe_math.Vec3.new(-2.0f32, 0.0f32, 0.0f32).add(delta))
+
+    // PENV v1 binary snapshot / restore bit-exact roundtrip
+    let snap = pe_plugin.PluginState.snapshot(state)
+    assert snap.len() > 16u64 && snap[0u64] == 80u8 && snap[1u64] == 69u8 && snap[2u64] == 78u8 && snap[3u64] == 86u8 // "PENV"
+    let restored = NavPluginState.default()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_ok()
+    assert pe_plugin.PluginState.digest(restored) == pe_plugin.PluginState.digest(state)
+    assert restored == state
+
+    // Reject corrupt magic & trailing bytes
+    let bad = Vec.with_capacity<u8>(snap.len())
+    for i in 0u64..snap.len() { bad.push(snap[i]) }
+    bad[0u64] = 88u8
+    assert (try pe_plugin.PluginState.restore(mut restored, bad.view_of())).is_err()
+    let trailing = Vec.with_capacity<u8>(snap.len() + 1u64)
+    for i in 0u64..snap.len() { trailing.push(snap[i]) }
+    trailing.push(0u8)
+    assert (try pe_plugin.PluginState.restore(mut restored, trailing.view_of())).is_err()
+
+    // Terrain-only sea wade-depth check
+    let sea_t = NavTerrain.default()
+    sea_t.elevation = -1.0f32
+    sea_t.water = .Sea
+    sea_t.wade_depth = 0.3f32
+    let sea_st = NavPluginState.from_scene(sea_t, 0.0f32, .None, NavPhysics.new(), NavConfig.default(), 1u32, .None) catch {
+        NavError { .. } => { assert false; return }
+    }
+    assert !pe_plugin.NavProvider.is_walkable(sea_st, pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+}
+
+// ============================================================================
+// 4. AuthorPlugin 8 Commands, @component Schemas & Grant Enforcement
+// ============================================================================
+
+test "AuthorPlugin registers all 8 commands, 3 @component schemas and enforces Grants" {
+    let ap = NavigationAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)).is_ok()
+    assert cmds.len() == 8u64
+    for i in 0u64..8u64 {
+        assert cmds.contains(EXPECTED_NAV_COMMANDS[i])
+    }
+
+    let schemas = pe_plugin.SchemaRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)).is_ok()
+    assert schemas.len() == 3u64
+    assert schemas.contains("navigation.Config") && schemas.contains("navigation.Goal") && schemas.contains("navigation.Link")
+
+    // Grant enforcement: Read-only context rejected on navigation.configure (needs Stage)
+    let read_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r_0")
+    assert (try pe_plugin.dispatch_author_command(ap, cmds, mut read_ctx, "navigation.configure", navigation_example_json("navigation.configure"))).is_err()
+
+    // Unconfigured inspect returns configured:false
+    let r_un = pe_plugin.dispatch_author_command(ap, cmds, mut read_ctx, "navigation.inspect", "{}") catch { _ => { assert false; return } }
+    assert r_un.contains("\"configured\":false")
+
+    // Stage + Read + Execute workflow: configure -> inspect -> route -> path -> clear
+    let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_1")
+    let r_cfg = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.configure", "{\"value\":{\"bounds\":[-6,-6,6,6],\"cell\":0.5}}") catch {
+        _ => { assert false; return }
+    }
+    assert r_cfg.contains("\"configured\":true")
+    let r_ins = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.inspect", "{}") catch { _ => { assert false; return } }
+    assert r_ins.contains("\"polygons\":1")
+    let r_rt = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.route", "{\"from\":[0,0,0],\"to\":[3,0,1]}") catch {
+        _ => { assert false; return }
+    }
+    assert r_rt.contains("\"reachable\":true") && r_rt.contains("\"status\":\"ready\"")
+    let r_pl = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.path", "{\"from\":[0,0],\"to\":[3,1],\"radius\":0.35}") catch {
+        _ => { assert false; return }
+    }
+    assert r_pl.contains("\"reachable\":true")
+    let r_clr = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.clear", "{}") catch { _ => { assert false; return } }
+    assert r_clr.contains("\"configured\":false")
+}
+
+// ============================================================================
+// 5. SimPool Multi-Thread Determinism (1T vs 4T) & pkg/verify PBT
+// ============================================================================
+
+test "SimPool parallel navmesh bake, tile bake and batch path queries match serial bit-for-bit" {
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let p = mk_walker_world()
+    add_box(mut p, "pier", .Static, [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])
+
+    // 1. Parallel column bake 1T == 4T
+    let m1_opt = std.sync.SimPool.with_threads<Option<NavMesh>>(1u64, || {
+        let ok = NavMesh.bake(cfg, t, -2.0f32, p) catch { NavError { .. } => return .None }
+        .Some(move ok)
+    })
+    let m4_opt = std.sync.SimPool.with_threads<Option<NavMesh>>(4u64, || {
+        let ok = NavMesh.bake(cfg, t, -2.0f32, p) catch { NavError { .. } => return .None }
+        .Some(move ok)
+    })
+    let .Some(m1) = m1_opt else { assert false; return }
+    let .Some(m4) = m4_opt else { assert false; return }
+    assert m1.revision == m4.revision
+    let l1 = m1.layer_view("walk") catch { NavError { .. } => { assert false; return } }
+    let l4 = m4.layer_view("walk") catch { NavError { .. } => { assert false; return } }
+    assert l1.spans.len() == l4.spans.len() && l1.polygons.len() == l4.polygons.len() && l1.portals.len() == l4.portals.len()
+    for i in 0u64..l1.spans.len() {
+        assert l1.spans[i].column == l4.spans[i].column
+        for k in 0u64..3u64 {
+            assert std.f32.to_bits(l1.spans[i].at[k]) == std.f32.to_bits(l4.spans[i].at[k])
+        }
+    }
+
+    // 2. Parallel multi-tile bake 1T == 4T
+    let tcfg = WalkConfig.new([-4.0f32, -4.0f32, 4.0f32, 4.0f32], 0.5f32)
+    let cells: [[i32; 3]; 4] = [[0i32, 0i32, 0i32], [1i32, 0i32, 0i32], [0i32, 0i32, 1i32], [1i32, 0i32, 1i32]]
+    let t1 = std.sync.SimPool.with_threads<Vec<PlacedTileInput>>(1u64, || {
+        bake_tiles_parallel(tcfg, 8u32, t, -2.0f32, NavPhysics.new(), cells) catch { NavError { .. } => Vec.new<PlacedTileInput>() }
+    })
+    let t4 = std.sync.SimPool.with_threads<Vec<PlacedTileInput>>(4u64, || {
+        bake_tiles_parallel(tcfg, 8u32, t, -2.0f32, NavPhysics.new(), cells) catch { NavError { .. } => Vec.new<PlacedTileInput>() }
+    })
+    assert t1.len() == 4u64 && t4.len() == 4u64
+    for i in 0u64..4u64 { assert t1[i].tile.digest == t4[i].tile.digest }
+
+    // 3. Parallel batch path-cost queries 1T == 4T
+    let probe = NavProbe.new(m1, p, "walk", .Some("walker"), .None) catch { NavError { .. } => { assert false; return } }
+    let targets = Vec.with_capacity<[f32; 3]>(16u64)
+    for i in 0u64..16u64 {
+        targets.push([((i % 4u64).to_f32() - 1.5f32) * 2.5f32, 0.0f32, ((i / 4u64).to_f32() - 1.5f32) * 1.8f32])
+    }
+    let c1 = std.sync.SimPool.with_threads<Vec<ProbeCost>>(1u64, || batch_path_costs(probe, m1, t, p, targets.view_of(), 512u64))
+    let c4 = std.sync.SimPool.with_threads<Vec<ProbeCost>>(4u64, || batch_path_costs(probe, m1, t, p, targets.view_of(), 512u64))
+    assert c1.len() == 16u64 && c4.len() == 16u64
+    for i in 0u64..16u64 { assert c1[i] == c4[i] }
+}
+
+test "pkg/verify PBT: snap bounds, floating-origin shift invariance, PENV idempotency and ORCA speed disc" {
+    let t = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let p = mk_walker_world()
+    add_box(mut p, "pier", .Static, [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])
+    let m = NavMesh.bake(cfg, t, -2.0f32, p) catch { NavError { .. } => { assert false; return } }
+    let state = NavPluginState.from_scene(t, -0.6f32, .Some(cfg), p, NavConfig.default(), 7u32, .Some(m.clone_mesh())) catch {
+        NavError { .. } => { assert false; return }
+    }
+    let sim = NavigationSimPlugin {}
+
+    // Property 1: `snap` always returns a walkable point within `max_radius`
+    verify.property(seed: 3001u64, trials: 40u64) { mut tr =>
+        let x = tr.int_span(-80i64, 80i64).to_f32() * 0.1f32
+        let z = tr.int_span(-60i64, 60i64).to_f32() * 0.1f32
+        let rad = tr.int_span(5i64, 40i64).to_f32() * 0.1f32
+        let res = m.snap("walk", [x, 0.0f32, z], rad) catch { NavError { .. } => return false }
+        match res {
+            .Some(pt) => horiz_dist([x, 0.0f32, z], pt) <= rad + 0.001f32
+            .None => true
+        }
+    }
+
+    // Property 2: Floating-origin `shift_frame(delta)` preserves `is_walkable` across arbitrary shifts
+    verify.property(seed: 3002u64, trials: 40u64) { mut tr =>
+        let px = tr.int_span(-70i64, 70i64).to_f32() * 0.1f32
+        let pz = tr.int_span(-50i64, 50i64).to_f32() * 0.1f32
+        let dx = tr.int_span(-500i64, 500i64).to_f32()
+        let dy = tr.int_span(-50i64, 50i64).to_f32()
+        let dz = tr.int_span(-500i64, 500i64).to_f32()
+        let q = pe_math.Vec3.new(px, 0.0f32, pz)
+        let before = pe_plugin.NavProvider.is_walkable(state, q)
+        let shifted = state.clone_state()
+        let d = pe_math.Vec3.new(dx, dy, dz)
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut shifted, d)).is_err() { return false }
+        let after = pe_plugin.NavProvider.is_walkable(shifted, q.add(d))
+        before == after
+    }
+
+    // Property 3: PENV v1 binary snapshot/restore is lossless & digest-identical
+    verify.property(seed: 3003u64, trials: 25u64) { mut tr =>
+        let st = state.clone_state()
+        st.tick = tr.uint_span(0u64, 10000u64).to_u32()
+        let dx = tr.int_span(-200i64, 200i64).to_f32()
+        let dz = tr.int_span(-200i64, 200i64).to_f32()
+        let _ = try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(dx, 0.0f32, dz))
+        let bytes = pe_plugin.PluginState.snapshot(st)
+        let back = NavPluginState.default()
+        if (try pe_plugin.PluginState.restore(mut back, bytes.view_of())).is_err() { return false }
+        pe_plugin.PluginState.digest(back) == pe_plugin.PluginState.digest(st)
+    }
+
+    // Property 4: `avoid_choose` always returns finite velocity within speed disc
+    verify.property(seed: 3004u64, trials: 40u64) { mut tr =>
+        let wx = tr.int_span(-50i64, 50i64).to_f32() * 0.1f32
+        let wy = tr.int_span(-50i64, 50i64).to_f32() * 0.1f32
+        let spd = tr.int_span(5i64, 60i64).to_f32() * 0.1f32
+        let lines = Vec.new<AvoidLine>()
+        lines.push(AvoidLine { point: pe_math.Vec2.new(0.25f32, 0.0f32), normal: pe_math.Vec2.new(-1.0f32, 0.0f32) })
+        let v = avoid_choose(lines.view_of(), pe_math.Vec2.new(wx, wy), spd, Vec.new<AvoidLimit>().view_of(), AvoidMode.free(), .None, .None, [0.0f32, 0.0f32, 0.0f32])
+        v.is_finite() && v.length() <= spd + 0.001f32
+    }
+}

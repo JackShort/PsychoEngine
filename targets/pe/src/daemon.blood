@@ -1,0 +1,1145 @@
+/// Real resident Unix-domain socket daemon (`pe serve --socket <sock>` / `pe --socket <sock> <cmd>` /
+/// `pe __resident <sock>` / `pe __stay`) + multiplexed local HTTP/1.1 binary-safe preview server
+/// (`pe serve --http <port>`) over `std.sys.Unix`, `std.sys.Net`, and `std.sys.Poll` (`kqueue`/`epoll`).
+///
+/// Matches `origin/main` `crates/engine/src/transport/{unix,resident,protocol}.rs` and supports:
+/// - Owner-only (`0600`) Unix socket binding with stale-socket detection & cleanup + PID lockfile
+/// - Concurrent Unix-socket + HTTP/1.1 client multiplexing in one non-blocking `Poll` reactor
+/// - Framed daemon envelopes (`api: 1`), direct JSON-RPC 2.0 MCP calls, CLI forwarding (`daemon.cli`),
+///   live `/api/status`, `/api/mcp`, `/api/rpc`, `/api/shutdown`, and binary `.wasm`/`.js`/`.mjs` serving
+/// - Optional live SQLite WAL persistence (`engine.SqliteProjectStore`) synced on mutations & checkpointed on shutdown.
+namespace pe
+
+priv const POLL_TOKEN_UNIX_LISTENER: u64 = 1u64
+priv const POLL_TOKEN_HTTP_LISTENER: u64 = 2u64
+priv const POLL_TOKEN_CLIENT_BASE: u64 = 100u64
+
+@derive(Copy, Eq, Show)
+priv enum DaemonClientKind {
+    Unix
+    Http
+}
+
+priv struct DaemonClient {
+    pub token: u64
+    pub fd_raw: i32
+    pub kind: DaemonClientKind
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub tx_off: u64
+    pub close_after_tx: bool
+    pub closed: bool
+}
+
+pub struct DaemonOptions {
+    pub socket_path: Option<str>
+    pub http_port: Option<u16>
+    pub serve_dir: str
+    pub repo_root: str
+    pub project_dir: Option<str>
+    pub once: bool
+    pub self_test: bool
+    pub quiet: bool
+}
+
+pub struct DaemonRunReport {
+    pub socket_path: Option<str>
+    pub http_port: Option<u16>
+    pub requests_served: u64
+    pub unix_requests: u64
+    pub http_requests: u64
+    pub sqlite_wal: bool
+    pub shutdown_clean: bool
+}
+
+pub fn DaemonRunReport.to_json(r: DaemonRunReport) -> str {
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"ok\":")
+    jb.push_bool(r.shutdown_clean)
+    jb.push_raw(",\"socket\":")
+    match r.socket_path { .Some(s) => jb.push_str(s), .None => jb.push_raw("null") }
+    jb.push_raw(",\"port\":")
+    match r.http_port { .Some(p) => jb.push_u64(p.to_u64()), .None => jb.push_raw("null") }
+    jb.push_raw(",\"requestsServed\":")
+    jb.push_u64(r.requests_served)
+    jb.push_raw(",\"unixRequests\":")
+    jb.push_u64(r.unix_requests)
+    jb.push_raw(",\"httpRequests\":")
+    jb.push_u64(r.http_requests)
+    jb.push_raw(",\"sqliteWal\":")
+    jb.push_bool(r.sqlite_wal)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Linear-Safe Raw Socket Wrappers for Non-Blocking Poll Client Table
+// ---------------------------------------------------------------------------
+
+priv fn raw_fd_recv(raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let res = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+priv fn raw_fd_send_from(raw: i32, tx: std.bytes.Bytes, from: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let res = try std.sys.Net.send_from(fd, tx, from)
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+priv fn raw_fd_close_quiet(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unix Socket Binding (0600 Owner-Only), Stale Cleanup & PID Lockfile
+// ---------------------------------------------------------------------------
+
+pub fn daemon_pid_path(sock_path: str) -> str {
+    "${sock_path}.pid"
+}
+
+/// Validates and binds a Unix-domain stream socket at `sock_path` with atomic `0o600` permissions:
+/// - Rejects relative paths (matching `crates/engine/src/transport/unix.rs`)
+/// - Refuses to clobber a live listening daemon (`socket_in_use`)
+/// - Cleans up stale socket files from crashed processes before binding
+/// - Writes `<sock_path>.pid` lockfile.
+pub fn bind_unix_daemon_socket(sock_path: str) -> Result<std.os.Fd, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process } {
+    if !sock_path.starts_with("/") {
+        return .Err(engine.EngineFault.new("invalid_socket", "socket path must be absolute: '${sock_path}'"))
+    }
+    if sock_path.len() >= 100u64 {
+        return .Err(engine.EngineFault.new("invalid_socket", "socket path exceeds 99 bytes (macOS sun_path limit)"))
+    }
+
+    // Check if an entry already exists at sock_path: live daemon -> refuse; stale -> remove!
+    if (std.sys.Fs.exists(sock_path) catch { std.sys.IoError { .. } => false }) {
+        let probe_res = try std.sys.Unix.connect(sock_path)
+        match move probe_res {
+            .Ok(live_fd) => {
+                std.sys.Net.close_quiet(move live_fd)
+                return .Err(engine.EngineFault.new("socket_in_use", "a live daemon is already listening on '${sock_path}'"))
+            }
+            .Err(_) => {
+                let _ = try std.sys.Fs.remove(sock_path)
+                let _ = try std.sys.Fs.remove(daemon_pid_path(sock_path))
+            }
+        }
+    }
+
+    if engine.rsplit_once_byte(sock_path, 47u8) is .Some((par, _)) {
+        if par.len() > 0u64 {
+            if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                return .Err(engine.EngineFault.new("io_error", "failed creating socket parent dir '${par}'"))
+            }
+        }
+    }
+
+    let listener = std.sys.Unix.listen_with_mode(sock_path, 64i32, 0o600u32) catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("socket_bind_failed", "could not bind Unix socket '${sock_path}'"))
+    }
+    let pid = std.sys.Process.pid()
+    let _ = try std.sys.Fs.write(daemon_pid_path(sock_path), std.bytes.of_str("${pid}\n"))
+    .Ok(move listener)
+}
+
+priv fn cleanup_unix_daemon_files(sock_path: Option<str>) needs { std.sys.Fs } {
+    if sock_path is .Some(sp) {
+        let _ = try std.sys.Fs.remove(sp)
+        let _ = try std.sys.Fs.remove(daemon_pid_path(sp))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Resident Request Dispatch (Unix Socket Envelopes, MCP, CLI & HTTP/1.1)
+// ---------------------------------------------------------------------------
+
+priv fn build_daemon_status_json(
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    svc: engine.EngineService,
+    reg_summary: PluginRegistrationSummary,
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    requests_served: u64,
+    active_conns: u64,
+) -> str needs { std.sys.Process } {
+    let head_rev = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "r_0" }
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"ok\":true,\"ready\":true,\"pid\":")
+    jb.push_u64(std.sys.Process.pid().to_u64())
+    jb.push_raw(",\"engine\":")
+    jb.push_str(engine.ENGINE_VERSION)
+    jb.push_raw(",\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"schema\":")
+    jb.push_str(engine.registry_schema_digest())
+    jb.push_raw(",\"socket\":")
+    match opts.socket_path { .Some(s) => jb.push_str(s), .None => jb.push_raw("null") }
+    jb.push_raw(",\"http\":")
+    match actual_http_port {
+        .Some(p) => jb.push_str("http://127.0.0.1:${p}")
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"port\":")
+    match actual_http_port { .Some(p) => jb.push_u64(p.to_u64()), .None => jb.push_raw("null") }
+    jb.push_raw(",\"dir\":")
+    jb.push_str(opts.serve_dir)
+    jb.push_raw(",\"activePlugins\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"pluginCommands\":")
+    jb.push_u64(reg_summary.total_commands)
+    jb.push_raw(",\"headRevision\":")
+    jb.push_str(head_rev)
+    jb.push_raw(",\"requestsServed\":")
+    jb.push_u64(requests_served)
+    jb.push_raw(",\"activeConnections\":")
+    jb.push_u64(active_conns)
+    jb.push_raw(",\"sqliteWal\":")
+    match sqlite_db {
+        .Some(db) => {
+            jb.push_bool(true)
+            jb.push_raw(",\"journalMode\":")
+            jb.push_str(db.journal_mode)
+            jb.push_raw(",\"dbPath\":")
+            jb.push_str(db.db_path)
+        }
+        .None => jb.push_bool(false)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn execute_resident_cli_op(
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    argv: [str],
+) -> (u8, Option<str>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if argv.len() == 0u64 || argv[0u64] == "--help" || argv[0u64] == "-h" || argv[0u64] == "help" {
+        return (0u8, .None, .Some(CLI_HELP))
+    }
+    let op = argv[0u64]
+
+    if op == "--version" || op == "-V" || op == "version" {
+        let jb = engine.JsonOut.with_capacity(384u64)
+        jb.push_raw("{\"name\":\"PsychoEngine\",\"version\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"engine\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"dispatcherProtocol\":")
+        jb.push_u64(DISPATCHER_PROTOCOL.to_u64())
+        jb.push_raw(",\"schema\":")
+        jb.push_str(engine.registry_schema_digest())
+        jb.push_raw(",\"compiledPlugins\":")
+        jb.push_u64(COMPILED_PLUGIN_COUNT)
+        jb.push_raw(",\"activePlugins\":")
+        jb.push_u64(reg_summary.total_plugins)
+        jb.push_raw(",\"pluginCommands\":")
+        jb.push_u64(reg_summary.total_commands)
+        jb.push_raw(",\"pluginSchemas\":")
+        jb.push_u64(reg_summary.total_schemas)
+        jb.push_raw(",\"builtinCommands\":")
+        jb.push_u64(engine.builtin_commands().len())
+        jb.push_raw(",\"resident\":true,\"language\":\"Venom\"}")
+        return (0u8, .Some(jb.into_str()), .None)
+    }
+
+    if op == "plugins" || op == "--plugins" {
+        let sub = if argv.len() > 1u64 && !argv[1u64].starts_with("-") { argv[1u64] } else { "list" }
+        let include_cmds = sub == "commands" || has_flag(argv, "--commands")
+        return (0u8, .Some(reg_summary.to_json(include_cmds)), .None)
+    }
+
+    if op == "api" {
+        let bcmds = engine.builtin_commands()
+        let pnames = svc.plugins.commands_names()
+        let jb = engine.JsonOut.with_capacity(2048u64)
+        jb.push_raw("{\"schema\":")
+        jb.push_str(engine.registry_schema_digest())
+        jb.push_raw(",\"engine\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"builtinCount\":")
+        jb.push_u64(bcmds.len())
+        jb.push_raw(",\"pluginCount\":")
+        jb.push_u64(reg_summary.total_plugins)
+        jb.push_raw(",\"pluginCommandCount\":")
+        jb.push_u64(pnames.len())
+        jb.push_raw(",\"pluginSchemaCount\":")
+        jb.push_u64(reg_summary.total_schemas)
+        jb.push_raw(",\"playerCache\":")
+        jb.push_str(engine.WIRE_FORMAT)
+        jb.push_raw(",\"pluginCommands\":")
+        jb.push_str_list(pnames.view_of())
+        jb.push_byte(125u8)
+        return (0u8, .Some(jb.into_str()), .None)
+    }
+
+    if op == "verify" && has_flag(argv, "--echo") {
+        return match run_echo_verify_suite() {
+            .Ok(rep) => (if rep.verdict == "pass" { 0u8 } else { 1u8 }, .Some(rep.to_json()), .None)
+            .Err(f) => (1u8, .Some(f.to_envelope_json("verify")), .None)
+        }
+    }
+
+    if op == "mcp" && has_flag(argv, "--self-test") {
+        return match run_mcp_self_test(mut svc, bundle, reg_summary, []) {
+            .Ok(j) => (0u8, .Some(j), .None)
+            .Err(f) => (1u8, .Some(f.to_envelope_json("mcp")), .None)
+        }
+    }
+
+    if op == "doctor" {
+        let home = resolve_home_dir()
+        let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "pe" }
+        return (0u8, .Some(run_doctor(home, exe, reg_summary)), .None)
+    }
+
+    // Direct engine or compiled plugin command
+    let payload_json = build_direct_args_json(op, argv)
+    let res: Result<str, engine.EngineFault> = if svc.plugins.commands.contains(op) {
+        let ctx = pe_plugin.AuthorCtx.new(svc.allowed_grants, "r_0")
+        let p_res = try pe_plugin.dispatch_author_command<StockPluginBundle>(bundle, svc.plugins.commands, mut ctx, op, payload_json)
+        match p_res {
+            .Ok(s) => .Ok(s)
+            .Err(pe_plugin.PluginError.GrantDenied { required, command }) => .Err(engine.EngineFault.new("capability_denied", "grant '${required}' required for '${command}'"))
+            .Err(_) => .Err(engine.EngineFault.new("plugin_error", "plugin command '${op}' failed"))
+        }
+    } else {
+        svc.call(op, payload_json)
+    }
+    match res {
+        .Ok(val) => (0u8, .Some(val), .None)
+        .Err(f) => (1u8, .Some(f.to_envelope_json(op)), .None)
+    }
+}
+
+/// Handles one framed Unix-socket or `/api/rpc` request against the resident daemon.
+/// Returns `(response_json_opt, should_shutdown)`.
+priv fn dispatch_daemon_message(
+    raw_line: str,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    mut svc: engine.EngineService,
+    mut mcp: engine.McpServer,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    requests_served: u64,
+    active_conns: u64,
+) -> (Option<str>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let trimmed = raw_line.trim()
+    if trimmed.len() == 0u64 { return (.None, false) }
+
+    // 1. Direct JSON-RPC 2.0 MCP message (single request or batch array)
+    if trimmed.starts_with("[") || trimmed.contains("\"jsonrpc\"") {
+        let reply = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), trimmed)
+        if sqlite_db is .Some(db) {
+            let _ = db.sync_from_external(svc.store)
+        }
+        return (reply, false)
+    }
+
+    // 2. Versioned daemon protocol envelope (`{"api":1,"id":...,"actor":...,"op":...,"args":...}`)
+    let req = match engine.parse_json_obj(trimmed) {
+        .Ok(v) => move v
+        .Err(_) => return (.Some("{\"error\":\"invalid envelope\"}"), false)
+    }
+    let schema = engine.registry_schema_digest()
+    let id_json = match engine.j_field_json(req, "id") { .Some(s) => s, .None => "null" }
+    let op_name = match engine.j_opt_str(req, "op") { .Some(o) => o, .None => "" }
+    let args_json = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+
+    if op_name == engine.DAEMON_SHUTDOWN_OP || op_name == "shutdown" {
+        let res = "{\"ok\":true,\"shuttingDown\":true,\"requestsServed\":${requests_served}}"
+        let out = "{\"api\":${engine.ENGINE_API},\"id\":${id_json},\"actor\":\"${svc.actor}\",\"schema\":\"${schema}\",\"result\":${res}}"
+        return (.Some(out), true)
+    }
+
+    if op_name == engine.DAEMON_STATUS_OP || op_name == "status" {
+        let st = build_daemon_status_json(opts, actual_http_port, svc, reg_summary, sqlite_db, requests_served, active_conns)
+        let out = "{\"api\":${engine.ENGINE_API},\"id\":${id_json},\"actor\":\"${svc.actor}\",\"schema\":\"${schema}\",\"result\":${st}}"
+        return (.Some(out), false)
+    }
+
+    if op_name == engine.DAEMON_CLI_OP {
+        let argv = match engine.parse_json_obj(args_json) {
+            .Ok(av) => engine.j_opt_str_list(av, "argv")
+            .Err(_) => Vec.new<str>()
+        }
+        let (code, j_opt, t_opt) = execute_resident_cli_op(mut svc, bundle, reg_summary, argv.view_of())
+        let jb = engine.JsonOut.with_capacity(512u64)
+        jb.push_raw("{\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":")
+        jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"schema\":")
+        jb.push_str(schema)
+        jb.push_raw(",\"result\":{\"exitCode\":")
+        jb.push_u64(code.to_u64())
+        jb.push_raw(",\"json\":")
+        match j_opt { .Some(j) => jb.push_raw(j), .None => jb.push_raw("null") }
+        jb.push_raw(",\"text\":")
+        match t_opt { .Some(t) => jb.push_str(t), .None => jb.push_raw("null") }
+        jb.push_raw("}}")
+        if sqlite_db is .Some(db) {
+            let _ = db.sync_from_external(svc.store)
+        }
+        return (.Some(jb.into_str()), false)
+    }
+
+    // Plugin command via daemon envelope
+    if svc.plugins.commands.contains(op_name) {
+        let pres = svc.call_plugin<StockPluginBundle>(bundle, op_name, args_json)
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"id\":")
+        jb.push_raw(id_json)
+        jb.push_raw(",\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"schema\":")
+        jb.push_str(schema)
+        match pres {
+            .Ok(r) => { jb.push_raw(",\"result\":"); jb.push_raw(r) }
+            .Err(f) => { jb.push_raw(",\"error\":"); jb.push_raw(f.to_envelope_json(op_name)) }
+        }
+        jb.push_byte(125u8)
+        return (.Some(jb.into_str()), false)
+    }
+
+    // Built-in engine service op
+    let reply = engine.handle_daemon_envelope(mut svc, trimmed)
+    if sqlite_db is .Some(db) {
+        let _ = db.sync_from_external(svc.store)
+    }
+    (.Some(reply), false)
+}
+
+/// Resolves a static HTTP preview path cleanly across `serve_dir`, `target/client`, and `repo_root`.
+priv fn resolve_static_preview_file(serve_dir: str, repo_root: str, clean_rel: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str; 4] = [
+        "${serve_dir}/${clean_rel}",
+        "${serve_dir}/target/client/${clean_rel}",
+        "${repo_root}/target/client/${clean_rel}",
+        "${repo_root}/${clean_rel}",
+    ]
+    for i in 0u64..4u64 {
+        let p = candidates[i]
+        if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
+            let is_dir = match (try std.sys.Fs.stat(p)) {
+                .Ok(st) => st.kind is std.sys.FileKind.Dir
+                .Err(_) => false
+            }
+            if !is_dir {
+                return .Some(p.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Handles one complete HTTP/1.1 preview/API request and returns `(wire_bytes, should_shutdown)`.
+priv fn dispatch_http_request(
+    req: engine.HttpRequest,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    mut svc: engine.EngineService,
+    mut mcp: engine.McpServer,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    requests_served: u64,
+    active_conns: u64,
+) -> (std.bytes.Bytes, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let head_only = req.method == "HEAD"
+    let clean_path = engine.strip_http_query(req.path)
+
+    // 1. Live JSON API endpoints
+    if clean_path == "/api/status" {
+        let body = build_daemon_status_json(opts, actual_http_port, svc, reg_summary, sqlite_db, requests_served, active_conns)
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", body)
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    if clean_path == "/api/mcp" {
+        if req.method != "POST" {
+            let resp = engine.http_text_response(405u32, "Method Not Allowed", "application/json", "{\"error\":\"use POST /api/mcp\"}")
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+        let reply = match mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), req.body) {
+            .Some(r) => r
+            .None => "{\"ok\":true,\"notification\":true}"
+        }
+        if sqlite_db is .Some(db) {
+            let _ = db.sync_from_external(svc.store)
+        }
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", reply)
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    if clean_path == "/api/rpc" {
+        if req.method != "POST" {
+            let resp = engine.http_text_response(405u32, "Method Not Allowed", "application/json", "{\"error\":\"use POST /api/rpc\"}")
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+        let (reply_opt, stop) = dispatch_daemon_message(
+            req.body, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary, sqlite_db, requests_served, active_conns,
+        )
+        let body = match reply_opt { .Some(r) => r, .None => "{}" }
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", body)
+        return (engine.encode_http_binary_response(resp, head_only), stop)
+    }
+
+    if clean_path == "/api/shutdown" && req.method == "POST" {
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"shuttingDown\":true}")
+        return (engine.encode_http_binary_response(resp, head_only), true)
+    }
+
+    // 2. Binary-safe static asset & bundle serving (`.wasm`, `.js`, `.mjs`, `.html`, `.json`, `.png`, ...)
+    if req.method != "GET" && req.method != "HEAD" {
+        let resp = engine.http_text_response(405u32, "Method Not Allowed", "text/plain", "method not allowed")
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    let rel = if clean_path == "/" {
+        "index.html"
+    } else if clean_path.starts_with("/") {
+        let pb: [u8] = clean_path
+        std.text.from_utf8_lossy(pb[1u64..pb.len()])
+    } else {
+        clean_path.clone()
+    }
+    if rel.contains("..") || rel.contains("\\") {
+        let resp = engine.http_text_response(403u32, "Forbidden", "text/plain", "forbidden")
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    let found_opt = resolve_static_preview_file(opts.serve_dir, opts.repo_root, rel)
+    let .Some(full_path) = found_opt else {
+        if clean_path == "/" {
+            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>PsychoEngine Preview</title></head><body><h1>PsychoEngine Venom Preview Server</h1><ul><li><a href=\"/api/status\">/api/status</a></li><li><a href=\"/player.js\">/player.js</a></li><li><a href=\"/player_bg.wasm\">/player_bg.wasm</a></li></ul></body></html>\n"
+            let resp = engine.http_text_response(200u32, "OK", "text/html; charset=utf-8", html)
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+        let resp = engine.http_text_response(404u32, "Not Found", "text/plain", "not found: ${rel}")
+        return (engine.encode_http_binary_response(resp, head_only), false)
+    }
+
+    let raw_bytes = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => {
+            let resp = engine.http_text_response(500u32, "Internal Server Error", "text/plain", "read error")
+            return (engine.encode_http_binary_response(resp, head_only), false)
+        }
+    }
+    let mime = engine.mime_type_for_path(rel)
+    let resp = engine.HttpBinaryResponse {
+        status: 200u32
+        reason: "OK"
+        content_type: mime
+        extra_headers: ""
+        body: move raw_bytes
+    }
+    (engine.encode_http_binary_response(resp, head_only), false)
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Multiplexed Reactor (`std.sys.Poll` over Unix + HTTP Sockets)
+// ---------------------------------------------------------------------------
+
+priv fn close_and_deregister_client(mut poller: std.sys.Poller, mut c: DaemonClient, mut slots: engine.ConnectionSlots)
+needs { std.sys.Poll, std.sys.Net } {
+    if !c.closed {
+        let _ = try std.sys.Poll.deregister(mut poller, c.fd_raw)
+        raw_fd_close_quiet(c.fd_raw)
+        c.fd_raw = -1i32
+        c.closed = true
+        slots.release()
+    }
+}
+
+priv fn update_client_interest(mut poller: std.sys.Poller, c: DaemonClient) needs { std.sys.Poll } {
+    if c.closed || c.fd_raw < 0i32 { return }
+    let has_tx = c.tx_off < c.tx.len()
+    let interest = if has_tx {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let _ = try std.sys.Poll.modify(mut poller, c.fd_raw, std.sys.Token { raw: c.token }, interest)
+}
+
+priv fn flush_client_tx(mut poller: std.sys.Poller, mut c: DaemonClient, mut slots: engine.ConnectionSlots)
+needs { std.sys.Poll, std.sys.Net } {
+    while !c.closed && c.tx_off < c.tx.len() {
+        let sent_res = raw_fd_send_from(c.fd_raw, c.tx, c.tx_off)
+        match sent_res {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                c.tx_off += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => {
+                close_and_deregister_client(mut poller, mut c, mut slots)
+                return
+            }
+        }
+    }
+    if !c.closed && c.tx_off >= c.tx.len() {
+        c.tx.clear()
+        c.tx_off = 0u64
+        if c.close_after_tx {
+            close_and_deregister_client(mut poller, mut c, mut slots)
+        } else {
+            update_client_interest(mut poller, c)
+        }
+    } else if !c.closed {
+        update_client_interest(mut poller, c)
+    }
+}
+
+/// Runs the live resident daemon multiplexing a Unix domain socket (`--socket`) and/or
+/// local HTTP/1.1 preview server (`--http` / `--port`) in a single non-blocking `std.sys.Poll` loop.
+pub fn run_resident_daemon(
+    opts: DaemonOptions,
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+) -> Result<DaemonRunReport, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if (opts.socket_path is .None) && (opts.http_port is .None) {
+        return .Err(engine.EngineFault.new("invalid_request", "specify --socket <path> and/or --http <port>"))
+    }
+
+    // Optional real SQLite WAL store backing the resident daemon
+    let sqlite_db: Option<engine.SqliteProjectStore> = match opts.project_dir {
+        .Some(pdir) => {
+            let db = engine.SqliteProjectStore.open(pdir, .None, svc.actor, .Normal)?
+            svc.store = db.store.clone_store()
+            .Some(move db)
+        }
+        .None => .None
+    }
+
+    // Open poller
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("poll_error", "failed to open kernel poller"))
+    }
+
+    // Bind Unix socket listener (if requested)
+    let unix_raw: i32 = -1i32
+    if opts.socket_path is .Some(sp) {
+        let ufd = match bind_unix_daemon_socket(sp) {
+            .Ok(f) => move f
+            .Err(e) => {
+                let _ = try std.sys.Poll.close(mut poller)
+                return .Err(e)
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(ufd, true)
+        unix_raw = std.os.into_raw(move ufd)
+        if (try std.sys.Poll.register(mut poller, unix_raw, std.sys.Token { raw: POLL_TOKEN_UNIX_LISTENER }, std.sys.Interest.of(.Readable))).is_err() {
+            raw_fd_close_quiet(unix_raw)
+            cleanup_unix_daemon_files(opts.socket_path)
+            let _ = try std.sys.Poll.close(mut poller)
+            return .Err(engine.EngineFault.new("poll_error", "failed registering Unix listener"))
+        }
+    }
+
+    // Bind HTTP/1.1 TCP listener (if requested)
+    let http_raw: i32 = -1i32
+    let actual_http_port: Option<u16> = .None
+    if opts.http_port is .Some(req_port) {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, req_port)
+        let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32, v6_only: .None }
+        let hfd_res = try std.sys.Net.listen(addr, lopts)
+        match move hfd_res {
+            .Ok(hfd) => {
+                let bound = std.sys.Net.local_port(hfd) catch { std.sys.IoError { .. } => req_port }
+                actual_http_port = .Some(bound)
+                let _ = try std.sys.Net.set_nonblocking(hfd, true)
+                http_raw = std.os.into_raw(move hfd)
+                if (try std.sys.Poll.register(mut poller, http_raw, std.sys.Token { raw: POLL_TOKEN_HTTP_LISTENER }, std.sys.Interest.of(.Readable))).is_err() {
+                    raw_fd_close_quiet(http_raw)
+                    raw_fd_close_quiet(unix_raw)
+                    cleanup_unix_daemon_files(opts.socket_path)
+                    let _ = try std.sys.Poll.close(mut poller)
+                    return .Err(engine.EngineFault.new("poll_error", "failed registering HTTP listener"))
+                }
+            }
+            .Err(_) => {
+                raw_fd_close_quiet(unix_raw)
+                cleanup_unix_daemon_files(opts.socket_path)
+                let _ = try std.sys.Poll.close(mut poller)
+                return .Err(engine.EngineFault.new("net_error", "failed to bind 127.0.0.1:${req_port}"))
+            }
+        }
+    }
+
+    let mcp = engine.McpServer.new([], .None)
+    let slots = engine.ConnectionSlots.new(engine.TRANSPORT_MAX_CONNECTIONS)
+    let clients = Vec.new<DaemonClient>()
+    let next_token: u64 = POLL_TOKEN_CLIENT_BASE
+    let requests_served: u64 = 0u64
+    let unix_requests: u64 = 0u64
+    let http_requests: u64 = 0u64
+    let shutdown_requested = false
+    let shutdown_drain_ticks: u64 = 0u64
+
+    // Announce ready JSON line to stdout (unbuffered syscall write)
+    if !opts.quiet {
+        let ready_line = build_daemon_status_json(opts, actual_http_port, svc, reg_summary, sqlite_db, 0u64, 0u64)
+        let _ = try std.sys.Stdio.write_out("${ready_line}\n")
+    }
+
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+
+    loop {
+        if shutdown_requested {
+            let pending_tx = false
+            for i in 0u64..clients.len() {
+                if !clients[i].closed && clients[i].tx_off < clients[i].tx.len() {
+                    pending_tx = true
+                    break
+                }
+            }
+            if !pending_tx || shutdown_drain_ticks >= 40u64 {
+                break
+            }
+            shutdown_drain_ticks += 1u64
+        }
+
+        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { 250_000_000u64 }
+        let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+
+        for ei in 0u64..nev {
+            let ev = events[ei]
+            let tok = ev.token.raw
+
+            // 1. Accept incoming Unix socket connections
+            if tok == POLL_TOKEN_UNIX_LISTENER && unix_raw >= 0i32 && !shutdown_requested {
+                loop {
+                    let lfd = std.os.from_raw(unix_raw)
+                    let acc = try std.sys.Net.accept_nonblocking(lfd)
+                    let _ = std.os.into_raw(move lfd)
+                    match move acc {
+                        .Ok(cfd) => {
+                            if !slots.try_acquire() {
+                                std.sys.Net.close_quiet(move cfd)
+                                break
+                            }
+                            let c_raw = std.os.into_raw(move cfd)
+                            let c_tok = next_token
+                            next_token += 1u64
+                            if (try std.sys.Poll.register(mut poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
+                                clients.push(DaemonClient {
+                                    token: c_tok
+                                    fd_raw: c_raw
+                                    kind: .Unix
+                                    rx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx_off: 0u64
+                                    close_after_tx: false
+                                    closed: false
+                                })
+                            } else {
+                                raw_fd_close_quiet(c_raw)
+                                slots.release()
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                continue
+            }
+
+            // 2. Accept incoming HTTP/1.1 TCP connections
+            if tok == POLL_TOKEN_HTTP_LISTENER && http_raw >= 0i32 && !shutdown_requested {
+                loop {
+                    let lfd = std.os.from_raw(http_raw)
+                    let acc = try std.sys.Net.accept_nonblocking(lfd)
+                    let _ = std.os.into_raw(move lfd)
+                    match move acc {
+                        .Ok(cfd) => {
+                            if !slots.try_acquire() {
+                                std.sys.Net.close_quiet(move cfd)
+                                break
+                            }
+                            let c_raw = std.os.into_raw(move cfd)
+                            let c_tok = next_token
+                            next_token += 1u64
+                            if (try std.sys.Poll.register(mut poller, c_raw, std.sys.Token { raw: c_tok }, std.sys.Interest.of(.Readable))).is_ok() {
+                                clients.push(DaemonClient {
+                                    token: c_tok
+                                    fd_raw: c_raw
+                                    kind: .Http
+                                    rx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx: std.bytes.Bytes.with_capacity(4096u64)
+                                    tx_off: 0u64
+                                    close_after_tx: true
+                                    closed: false
+                                })
+                            } else {
+                                raw_fd_close_quiet(c_raw)
+                                slots.release()
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                continue
+            }
+
+            // 3. Handle ready client connection
+            let cidx_opt: Option<u64> = .None
+            for ci in 0u64..clients.len() {
+                if !clients[ci].closed && clients[ci].token == tok {
+                    cidx_opt = .Some(ci)
+                    break
+                }
+            }
+            let .Some(ci) = cidx_opt else { continue }
+
+            if ev.writable {
+                flush_client_tx(mut poller, mut clients[ci], mut slots)
+            }
+            if clients[ci].closed { continue }
+
+            if ev.readable || ev.hangup || ev.error {
+                let eof = false
+                loop {
+                    let got = raw_fd_recv(clients[ci].fd_raw, mut clients[ci].rx, 65536u64)
+                    match got {
+                        .Ok(0u64) => { eof = true; break }
+                        .Ok(_) => {
+                            if clients[ci].rx.len() > engine.TRANSPORT_REQUEST_LIMIT {
+                                close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                                break
+                            }
+                        }
+                        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+                        .Err(_) => {
+                            close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                            break
+                        }
+                    }
+                }
+                if clients[ci].closed { continue }
+
+                match clients[ci].kind {
+                    .Unix => {
+                        // Process every complete newline-delimited JSON line in rx
+                        loop {
+                            let line_opt = match engine.decode_framed_line(clients[ci].rx.view_of()) {
+                                .Ok(x) => x
+                                .Err(f) => {
+                                    let err_env = f.to_envelope_json("transport")
+                                    clients[ci].tx.push_str("${err_env}\n")
+                                    clients[ci].rx.clear()
+                                    break
+                                }
+                            }
+                            let .Some((line, consumed)) = line_opt else { break }
+                            let rem = clients[ci].rx.len() - consumed
+                            if rem == 0u64 {
+                                clients[ci].rx.clear()
+                            } else {
+                                let tail = std.bytes.Bytes.with_capacity(rem)
+                                tail.push_bytes(clients[ci].rx.view_of()[consumed..clients[ci].rx.len()])
+                                clients[ci].rx = move tail
+                            }
+                            requests_served += 1u64
+                            unix_requests += 1u64
+                            let (reply_opt, stop) = dispatch_daemon_message(
+                                line, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary,
+                                sqlite_db, requests_served, slots.active,
+                            )
+                            if reply_opt is .Some(rep) {
+                                clients[ci].tx.push_str(rep)
+                                clients[ci].tx.push_byte(10u8)
+                            }
+                            if stop {
+                                shutdown_requested = true
+                                clients[ci].close_after_tx = true
+                            }
+                            if opts.once {
+                                shutdown_requested = true
+                                clients[ci].close_after_tx = true
+                            }
+                        }
+                        if clients[ci].tx_off < clients[ci].tx.len() {
+                            flush_client_tx(mut poller, mut clients[ci], mut slots)
+                        }
+                        if !clients[ci].closed && eof && clients[ci].tx_off >= clients[ci].tx.len() {
+                            close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                        }
+                    }
+                    .Http => {
+                        match engine.try_parse_complete_http_request(clients[ci].rx.view_of()) {
+                            .Ok(.Some(http_req)) => {
+                                clients[ci].rx.clear()
+                                requests_served += 1u64
+                                http_requests += 1u64
+                                let (wire, stop) = dispatch_http_request(
+                                    http_req, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary,
+                                    sqlite_db, requests_served, slots.active,
+                                )
+                                clients[ci].tx = move wire
+                                clients[ci].tx_off = 0u64
+                                clients[ci].close_after_tx = true
+                                if stop || opts.once { shutdown_requested = true }
+                                flush_client_tx(mut poller, mut clients[ci], mut slots)
+                            }
+                            .Ok(.None) => {
+                                if eof {
+                                    close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+                                }
+                            }
+                            .Err(f) => {
+                                let resp = engine.http_text_response(400u32, "Bad Request", "text/plain", f.message)
+                                clients[ci].tx = engine.encode_http_binary_response(resp, false)
+                                clients[ci].tx_off = 0u64
+                                clients[ci].close_after_tx = true
+                                flush_client_tx(mut poller, mut clients[ci], mut slots)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact closed clients occasionally
+        if clients.len() > 32u64 {
+            let live = Vec.with_capacity<DaemonClient>(clients.len())
+            for ci in 0u64..clients.len() {
+                if !clients[ci].closed {
+                    live.push(DaemonClient {
+                        token: clients[ci].token
+                        fd_raw: clients[ci].fd_raw
+                        kind: clients[ci].kind
+                        rx: clients[ci].rx.clone()
+                        tx: clients[ci].tx.clone()
+                        tx_off: clients[ci].tx_off
+                        close_after_tx: clients[ci].close_after_tx
+                        closed: false
+                    })
+                }
+            }
+            clients = move live
+        }
+    }
+
+    // Graceful cleanup: close all clients, listeners, poller, unlink socket+pid, checkpoint SQLite WAL!
+    for ci in 0u64..clients.len() {
+        close_and_deregister_client(mut poller, mut clients[ci], mut slots)
+    }
+    if unix_raw >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut poller, unix_raw)
+        raw_fd_close_quiet(unix_raw)
+    }
+    if http_raw >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut poller, http_raw)
+        raw_fd_close_quiet(http_raw)
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    cleanup_unix_daemon_files(opts.socket_path)
+
+    let has_wal = false
+    if sqlite_db is .Some(db) {
+        has_wal = true
+        let _ = db.sync_from_external(svc.store)
+        let _ = db.wal_checkpoint()
+    }
+
+    .Ok(DaemonRunReport {
+        socket_path: match opts.socket_path { .Some(s) => .Some(s.clone()), .None => .None }
+        http_port: actual_http_port
+        requests_served
+        unix_requests
+        http_requests
+        sqlite_wal: has_wal
+        shutdown_clean: true
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live Unix Socket Client (`pe --socket <sock> <cmd>` & `pe __stay`)
+// ---------------------------------------------------------------------------
+
+/// Sends one framed JSON line over a live Unix-domain socket and returns the framed JSON reply.
+pub fn unix_socket_exchange(sock_path: str, request_json: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Unix, std.sys.Net } {
+    let framed = engine.encode_framed_line(request_json)?
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("socket_connect_failed", "could not connect to daemon socket '${sock_path}'"))
+    }
+    if (try std.sys.Net.send(fd, framed.view_of())).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(engine.EngineFault.new("socket_io", "failed writing request to '${sock_path}'"))
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        match engine.decode_framed_line(rx.view_of()) {
+            .Ok(.Some((line, _))) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Ok(line)
+            }
+            .Ok(.None) => {}
+            .Err(f) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(f)
+            }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536u64) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(engine.EngineFault.new("socket_io", "failed reading reply from '${sock_path}'"))
+            }
+        }
+        if n == 0u64 {
+            std.sys.Net.close_quiet(move fd)
+            if rx.len() > 0u64 {
+                return .Ok(std.text.from_utf8_lossy(rx.view_of()).trim())
+            }
+            return .Err(engine.EngineFault.new("socket_eof", "daemon closed connection before replying"))
+        }
+    }
+}
+
+/// Forwards a `pe --socket <sock> <cmd>` invocation to a live resident Unix-socket daemon.
+pub fn forward_cli_over_socket(
+    sock_path: str,
+    actor: str,
+    args: [str],
+    pretty: bool,
+) -> CliOutcome needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false }
+    }
+    let op = args[0u64]
+
+    // 1. Live shutdown / status commands
+    if op == "shutdown" || op == engine.DAEMON_SHUTDOWN_OP {
+        let env_json = engine.encode_daemon_request_envelope("cli-shutdown", actor, engine.DAEMON_SHUTDOWN_OP, "{}")
+        return match unix_socket_exchange(sock_path, env_json) {
+            .Ok(reply) => CliOutcome { exit_code: 0u8, output_json: .Some(reply), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("shutdown")), output_text: .None, pretty }
+        }
+    }
+    if op == "status" || op == engine.DAEMON_STATUS_OP {
+        let env_json = engine.encode_daemon_request_envelope("cli-status", actor, engine.DAEMON_STATUS_OP, "{}")
+        return match unix_socket_exchange(sock_path, env_json) {
+            .Ok(reply) => CliOutcome { exit_code: 0u8, output_json: .Some(reply), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("status")), output_text: .None, pretty }
+        }
+    }
+
+    // 2. Live MCP stdio-to-Unix-socket bridge (`pe --socket <sock> mcp`)
+    if op == "mcp" && !has_flag(args, "--self-test") {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let pending = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            buf.clear()
+            let got = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => break }
+            if got == 0u64 { break }
+            pending.push_bytes(buf.view_of())
+            loop {
+                let line_opt = match engine.decode_framed_line(pending.view_of()) {
+                    .Ok(x) => x
+                    .Err(_) => { pending.clear(); break }
+                }
+                let .Some((line, consumed)) = line_opt else { break }
+                let rem = pending.len() - consumed
+                if rem == 0u64 { pending.clear() } else {
+                    let tail = std.bytes.Bytes.with_capacity(rem)
+                    tail.push_bytes(pending.view_of()[consumed..pending.len()])
+                    pending = move tail
+                }
+                let trimmed = line.trim()
+                if trimmed.len() == 0u64 { continue }
+                match unix_socket_exchange(sock_path, trimmed) {
+                    .Ok(reply) => {
+                        let _ = try std.sys.Stdio.write_out("${reply}\n")
+                    }
+                    .Err(f) => {
+                        let err_j = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"${f.message}\"}}\n"
+                        let _ = try std.sys.Stdio.write_out(err_j)
+                    }
+                }
+            }
+        }
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty: false }
+    }
+
+    // 3. Direct CLI command forwarding via `daemon.cli`
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"argv\":")
+    jb.push_str_list(args)
+    jb.push_byte(125u8)
+    let env_json = engine.encode_daemon_request_envelope("cli-1", actor, engine.DAEMON_CLI_OP, jb.into_str())
+    let raw_reply = match unix_socket_exchange(sock_path, env_json) {
+        .Ok(r) => r
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
+    let rv = match engine.parse_json_obj(raw_reply) {
+        .Ok(v) => move v
+        .Err(_) => return CliOutcome { exit_code: 0u8, output_json: .Some(raw_reply), output_text: .None, pretty }
+    }
+    if rv.get_view("result") is .Some(res_obj) {
+        let code = match engine.j_opt_u64(res_obj, "exitCode", 0u64) { .Ok(n) => n.to_u8(), .Err(_) => 0u8 }
+        let txt = engine.j_opt_str(res_obj, "text")
+        let j_out: Option<str> = match res_obj.get_view("json") {
+            .Some(.Null) | .None => Option.None
+            .Some(inner) => Option.Some(std.json.encode<std.json.Value>(inner))
+        }
+        return CliOutcome { exit_code: code, output_json: j_out, output_text: txt, pretty }
+    }
+    CliOutcome { exit_code: 1u8, output_json: .Some(raw_reply), output_text: .None, pretty }
+}
+
+/// Deterministic resident socket address for `pe __stay` (`origin/main` commit `15a492278`).
+pub fn compute_resident_socket_address(home: str) -> str {
+    let key = engine.short_digest(pe_codec.digest_str("pe-resident:${engine.ENGINE_VERSION}:${home}"), 16u64)
+    "/tmp/pe-res-${key}.sock"
+}
+
+/// Implements `pe __stay` (`origin/main` `transport/resident.rs::offer`), reporting the resident
+/// Unix socket address and reusable request envelope template (or `null` when `ENGINE_SOCKET`
+/// is set or `ENGINE_RESIDENT=0`).
+pub fn resident_stay_offer_json(home: str, actor: str, grants: pe_plugin.GrantSet) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ENGINE_SOCKET") is .Some(s) {
+        if s.len() > 0u64 { return "null" }
+    }
+    if std.sys.Env.var("ENGINE_RESIDENT") is .Some(w) {
+        if w == "0" { return "null" }
+    }
+    let addr = compute_resident_socket_address(home)
+    let gnames = engine.grant_set_names(grants)
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"address\":")
+    jb.push_str(addr)
+    jb.push_raw(",\"request\":{\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":\"run\",\"schema\":")
+    jb.push_str(engine.registry_schema_digest())
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"grants\":")
+    jb.push_str_list(gnames.view_of())
+    jb.push_raw(",\"root\":")
+    jb.push_str(home)
+    jb.push_raw("}}")
+    jb.into_str()
+}

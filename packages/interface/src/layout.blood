@@ -1,0 +1,2318 @@
+/// CSS style computation (`compute_style`) and pure-Blood `@deterministic`
+/// Flexbox / Grid / Block layout solver replacing `taffy`.
+/// Matches `crates/interface/src/layout.rs` (`f51dca77f`) and CSS Box/Flexbox/Grid semantics.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Paint & Typography Style Types (`crates/interface/src/layout.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct TextStyle {
+    pub size: f32
+    pub line: f32
+    pub letter: f32
+    pub family: str
+    pub weight: u16
+    pub wrap: bool
+    pub editable: bool
+    pub rtl: bool
+    pub align: str
+    pub lang: str
+}
+
+pub fn TextStyle.default() -> TextStyle {
+    TextStyle {
+        size: 16.0f32
+        line: 20.8f32
+        letter: 0.0f32
+        family: "system"
+        weight: 400u16
+        wrap: true
+        editable: false
+        rtl: false
+        align: "start"
+        lang: ""
+    }
+}
+
+pub fn TextStyle.clone_ts(t: TextStyle) -> TextStyle {
+    TextStyle {
+        size: t.size
+        line: t.line
+        letter: t.letter
+        family: t.family.clone()
+        weight: t.weight
+        wrap: t.wrap
+        editable: t.editable
+        rtl: t.rtl
+        align: t.align.clone()
+        lang: t.lang.clone()
+    }
+}
+
+pub fn TextStyle.eq_ts(a: TextStyle, b: TextStyle) -> bool {
+    std.f32.to_bits(a.size) == std.f32.to_bits(b.size)
+        && std.f32.to_bits(a.line) == std.f32.to_bits(b.line)
+        && std.f32.to_bits(a.letter) == std.f32.to_bits(b.letter)
+        && a.family == b.family
+        && a.weight == b.weight
+        && a.wrap == b.wrap
+        && a.editable == b.editable
+        && a.rtl == b.rtl
+        && a.align == b.align
+        && a.lang == b.lang
+}
+
+pub fn TextStyle.alignment(t: TextStyle) -> f32 {
+    if t.align == "center" { 0.5f32 }
+    else if t.align == "right" { 1.0f32 }
+    else if t.align == "left" { 0.0f32 }
+    else if t.align == "end" { if t.rtl { 0.0f32 } else { 1.0f32 } }
+    else { if t.rtl { 1.0f32 } else { 0.0f32 } }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Gradient {
+    pub degrees: f32
+    pub end: [f32; 4]
+    pub stops: [f32; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shadow {
+    pub offset: [f32; 2]
+    pub blur: f32
+    pub color: [f32; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub translate_x: f32
+    pub translate_x_pct: bool
+    pub translate_y: f32
+    pub translate_y_pct: bool
+    pub pivot: [f32; 2]
+    pub scale: [f32; 2]
+    pub radians: f32
+}
+
+pub fn Transform.default() -> Transform {
+    Transform {
+        translate_x: 0.0f32
+        translate_x_pct: false
+        translate_y: 0.0f32
+        translate_y_pct: false
+        pivot: [0.5f32, 0.5f32]
+        scale: [1.0f32, 1.0f32]
+        radians: 0.0f32
+    }
+}
+
+pub struct Paint {
+    pub text: TextStyle
+    pub color: [f32; 4]
+    pub bg: [f32; 4]
+    pub gradient: Option<Gradient>
+    pub border: [f32; 4]
+    pub border_width: f32
+    pub radius: f32
+    pub alpha: f32
+    pub transform: Transform
+    pub visible: bool
+    pub interactive: bool
+    pub layer: i32
+    pub shadow: Option<Shadow>
+    pub clip: bool
+    pub scrollable: bool
+}
+
+pub fn Paint.default() -> Paint {
+    Paint {
+        text: TextStyle.default()
+        color: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        bg: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        gradient: .None
+        border: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        border_width: 0.0f32
+        radius: 0.0f32
+        alpha: 1.0f32
+        transform: Transform.default()
+        visible: true
+        interactive: true
+        layer: 0i32
+        shadow: .None
+        clip: false
+        scrollable: false
+    }
+}
+
+pub fn Paint.clone_p(p: Paint) -> Paint {
+    Paint {
+        text: p.text.clone_ts()
+        color: p.color
+        bg: p.bg
+        gradient: p.gradient
+        border: p.border
+        border_width: p.border_width
+        radius: p.radius
+        alpha: p.alpha
+        transform: p.transform
+        visible: p.visible
+        interactive: p.interactive
+        layer: p.layer
+        shadow: p.shadow
+        clip: p.clip
+        scrollable: p.scrollable
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Box Layout Style Types (Pure-Blood Taffy Replacement)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Display {
+    Flex
+    Grid
+    Block
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Position {
+    Relative
+    Absolute
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlexDirection {
+    Row
+    RowReverse
+    Column
+    ColumnReverse
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlexWrap {
+    NoWrap
+    Wrap
+    WrapReverse
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlignItems {
+    Auto
+    Start
+    End
+    Center
+    Stretch
+    Baseline
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlignContent {
+    Normal
+    Start
+    End
+    Center
+    Stretch
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+}
+
+@derive(Copy, Eq, Show)
+pub enum Overflow {
+    Visible
+    Hidden
+    Scroll
+}
+
+@derive(Copy, Eq, Show)
+pub enum LengthVal {
+    Px(f32)
+    Pct(f32)
+}
+
+@inline
+pub fn LengthVal.resolve(v: LengthVal, basis: f32) -> f32 {
+    match v {
+        .Px(x) => x
+        .Pct(p) => p * basis
+    }
+}
+
+@inline
+pub fn LengthVal.resolve_opt(v: LengthVal, basis: Option<f32>) -> f32 {
+    match v {
+        .Px(x) => x
+        .Pct(p) => match basis { .Some(b) => p * b, .None => 0.0f32 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dim {
+    Auto
+    Px(f32)
+    Pct(f32)
+}
+
+@inline
+pub fn Dim.resolve(d: Dim, basis: Option<f32>) -> Option<f32> {
+    match d {
+        .Auto => .None
+        .Px(x) => .Some(x)
+        .Pct(p) => match basis { .Some(b) => .Some(p * b), .None => .None }
+    }
+}
+
+@inline
+pub fn Dim.resolve_or_zero(d: Dim, basis: Option<f32>) -> f32 {
+    match d.resolve(basis) {
+        .Some(v) => v
+        .None => 0.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EdgesLen {
+    pub top: LengthVal
+    pub right: LengthVal
+    pub bottom: LengthVal
+    pub left: LengthVal
+}
+
+pub fn EdgesLen.zero() -> EdgesLen {
+    EdgesLen { top: .Px(0.0f32), right: .Px(0.0f32), bottom: .Px(0.0f32), left: .Px(0.0f32) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EdgesDim {
+    pub top: Dim
+    pub right: Dim
+    pub bottom: Dim
+    pub left: Dim
+}
+
+pub fn EdgesDim.zero() -> EdgesDim {
+    EdgesDim { top: .Px(0.0f32), right: .Px(0.0f32), bottom: .Px(0.0f32), left: .Px(0.0f32) }
+}
+
+pub fn EdgesDim.auto_all() -> EdgesDim {
+    EdgesDim { top: .Auto, right: .Auto, bottom: .Auto, left: .Auto }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResolvedEdges {
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+    pub left: f32
+}
+
+pub fn ResolvedEdges.zero() -> ResolvedEdges {
+    ResolvedEdges { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
+}
+
+@inline
+pub fn ResolvedEdges.horiz(e: ResolvedEdges) -> f32 { e.left + e.right }
+
+@inline
+pub fn ResolvedEdges.vert(e: ResolvedEdges) -> f32 { e.top + e.bottom }
+
+@derive(Copy, Eq, Show)
+pub enum GridTrack {
+    Auto
+    Px(f32)
+    Pct(f32)
+    Fr(f32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum GridPlacement {
+    Auto
+    Line(i16)
+    Span(u16)
+}
+
+pub struct BoxStyle {
+    pub display: Display
+    pub position: Position
+    pub inset: EdgesDim
+    pub margin: EdgesDim
+    pub padding: EdgesLen
+    pub border: EdgesLen
+    pub width: Dim
+    pub height: Dim
+    pub min_width: Dim
+    pub min_height: Dim
+    pub max_width: Dim
+    pub max_height: Dim
+    pub aspect_ratio: Option<f32>
+    pub gap_col: LengthVal
+    pub gap_row: LengthVal
+    pub flex_direction: FlexDirection
+    pub flex_wrap: FlexWrap
+    pub flex_grow: f32
+    pub flex_shrink: f32
+    pub flex_basis: Dim
+    pub align_items: AlignItems
+    pub align_self: AlignItems
+    pub justify_items: AlignItems
+    pub justify_self: AlignItems
+    pub align_content: AlignContent
+    pub justify_content: AlignContent
+    pub grid_template_columns: Vec<GridTrack>
+    pub grid_template_rows: Vec<GridTrack>
+    pub grid_column_start: GridPlacement
+    pub grid_column_end: GridPlacement
+    pub grid_row_start: GridPlacement
+    pub grid_row_end: GridPlacement
+    pub overflow_x: Overflow
+    pub overflow_y: Overflow
+}
+
+pub fn BoxStyle.default() -> BoxStyle {
+    BoxStyle {
+        display: .Flex
+        position: .Relative
+        inset: EdgesDim.auto_all()
+        margin: EdgesDim.zero()
+        padding: EdgesLen.zero()
+        border: EdgesLen.zero()
+        width: .Auto
+        height: .Auto
+        min_width: .Auto
+        min_height: .Auto
+        max_width: .Auto
+        max_height: .Auto
+        aspect_ratio: .None
+        gap_col: .Px(0.0f32)
+        gap_row: .Px(0.0f32)
+        flex_direction: .Row
+        flex_wrap: .NoWrap
+        flex_grow: 0.0f32
+        flex_shrink: 1.0f32
+        flex_basis: .Auto
+        align_items: .Auto
+        align_self: .Auto
+        justify_items: .Auto
+        justify_self: .Auto
+        align_content: .Normal
+        justify_content: .Normal
+        grid_template_columns: Vec.new<GridTrack>()
+        grid_template_rows: Vec.new<GridTrack>()
+        grid_column_start: .Auto
+        grid_column_end: .Auto
+        grid_row_start: .Auto
+        grid_row_end: .Auto
+        overflow_x: .Visible
+        overflow_y: .Visible
+    }
+}
+
+pub fn BoxStyle.clone_bs(s: BoxStyle) -> BoxStyle {
+    let cols = Vec.with_capacity<GridTrack>(s.grid_template_columns.len())
+    for i in 0u64..s.grid_template_columns.len() { cols.push(s.grid_template_columns[i]) }
+    let rows = Vec.with_capacity<GridTrack>(s.grid_template_rows.len())
+    for i in 0u64..s.grid_template_rows.len() { rows.push(s.grid_template_rows[i]) }
+    BoxStyle {
+        display: s.display
+        position: s.position
+        inset: s.inset
+        margin: s.margin
+        padding: s.padding
+        border: s.border
+        width: s.width
+        height: s.height
+        min_width: s.min_width
+        min_height: s.min_height
+        max_width: s.max_width
+        max_height: s.max_height
+        aspect_ratio: s.aspect_ratio
+        gap_col: s.gap_col
+        gap_row: s.gap_row
+        flex_direction: s.flex_direction
+        flex_wrap: s.flex_wrap
+        flex_grow: s.flex_grow
+        flex_shrink: s.flex_shrink
+        flex_basis: s.flex_basis
+        align_items: s.align_items
+        align_self: s.align_self
+        justify_items: s.justify_items
+        justify_self: s.justify_self
+        align_content: s.align_content
+        justify_content: s.justify_content
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+        grid_column_start: s.grid_column_start
+        grid_column_end: s.grid_column_end
+        grid_row_start: s.grid_row_start
+        grid_row_end: s.grid_row_end
+        overflow_x: s.overflow_x
+        overflow_y: s.overflow_y
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSS Declaration -> (BoxStyle, Paint) Parser (`compute_style`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_align_items(v: str) -> AlignItems fails { UiError } {
+    if v == "center" { .Center }
+    else if v == "stretch" { .Stretch }
+    else if v == "start" || v == "flex-start" { .Start }
+    else if v == "end" || v == "flex-end" { .End }
+    else if v == "baseline" { .Baseline }
+    else if v == "auto" { .Auto }
+    else { fail UiError.Invalid("invalid item alignment ${v}") }
+}
+
+priv fn parse_align_content(v: str) -> AlignContent fails { UiError } {
+    if v == "center" { .Center }
+    else if v == "stretch" { .Stretch }
+    else if v == "start" || v == "flex-start" { .Start }
+    else if v == "end" || v == "flex-end" { .End }
+    else if v == "space-between" { .SpaceBetween }
+    else if v == "space-around" { .SpaceAround }
+    else if v == "space-evenly" { .SpaceEvenly }
+    else if v == "normal" { .Normal }
+    else { fail UiError.Invalid("invalid content alignment ${v}") }
+}
+
+priv fn parse_grid_placement(v: str) -> GridPlacement fails { UiError } {
+    let t = str_trim(v)
+    if t == "auto" { return .Auto }
+    if str_strip_prefix(t, "span ") is .Some(s) {
+        let num = match parse_u64_strict(str_trim(s)) {
+            .Some(n) => if n >= 1u64 && n <= 256u64 { n.to_u16() } else { fail UiError.Invalid("expected span 1..256") }
+            .None => fail UiError.Invalid("expected span 1..256")
+        }
+        return .Span(num)
+    }
+    let line_n = match parse_i64_strict(t) {
+        .Some(n) => {
+            let abs_n = if n < 0i64 { -n } else { n }
+            if n != 0i64 && abs_n <= 256i64 { n.to_i16() } else { fail UiError.Invalid("expected grid line -256..256") }
+        }
+        .None => fail UiError.Invalid("expected grid line -256..256")
+    }
+    .Line(line_n)
+}
+
+priv fn parse_grid_line_pair(v: str) -> (GridPlacement, GridPlacement) fails { UiError } {
+    match str_split_once_byte(v, 47u8) { // '/'
+        .Some((a, b)) => (parse_grid_placement(a)?, parse_grid_placement(b)?)
+        .None => (parse_grid_placement(v)?, .Auto)
+    }
+}
+
+priv fn parse_gradient_stop(v: str, default_place: f32) -> ([f32; 4], f32) fails { UiError } {
+    let parts = str_split_ws(v)
+    if parts.len() == 0u64 { fail UiError.Invalid("missing gradient stop color") }
+    if parts.len() == 1u64 {
+        return (css_color(parts[0u64])?, default_place)
+    }
+    let tone = parts[0u64]
+    let at_s = parts[1u64]
+    let pct_str = match str_strip_suffix(at_s, "%") {
+        .Some(s) => s
+        .None => fail UiError.Invalid("Place a gradient color from 0% to 100%, got ${at_s}")
+    }
+    let at = css_number(pct_str) catch {
+        _ => fail UiError.Invalid("Place a gradient color from 0% to 100%, got ${at_s}")
+    }
+    if at < 0.0f32 || at > 100.0f32 {
+        fail UiError.Invalid("Place a gradient color from 0% to 100%, got ${at_s}")
+    }
+    (css_color(tone)?, at / 100.0f32)
+}
+
+priv struct UnitCtx {
+    size: [f32; 2]
+    em: f32
+}
+
+priv fn UnitCtx.px(u: UnitCtx, v: str) -> f32 fails { UiError } {
+    if str_strip_suffix(v, "px") is .Some(s) { return f32_clamp(css_number(s)?, -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "vw") is .Some(s) { return f32_clamp(css_number(s)? * (u.size[0u64] / 100.0f32), -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "vh") is .Some(s) { return f32_clamp(css_number(s)? * (u.size[1u64] / 100.0f32), -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "rem") is .Some(s) { return f32_clamp(css_number(s)? * 16.0f32, -1.0e9f32, 1.0e9f32) }
+    if str_strip_suffix(v, "em") is .Some(s) { return f32_clamp(css_number(s)? * u.em, -1.0e9f32, 1.0e9f32) }
+    css_number(v)?
+}
+
+priv fn UnitCtx.val(u: UnitCtx, v: str) -> (f32, bool) fails { UiError } {
+    if str_strip_suffix(v, "%") is .Some(s) {
+        (css_number(s)? / 100.0f32, true)
+    } else {
+        (u.px(v)?, false)
+    }
+}
+
+priv fn UnitCtx.len_val(u: UnitCtx, v: str) -> LengthVal fails { UiError } {
+    let (x, pct) = u.val(v)?
+    if pct { .Pct(x) } else { .Px(x) }
+}
+
+priv fn UnitCtx.dim(u: UnitCtx, v: str) -> Dim fails { UiError } {
+    if v == "auto" { return .Auto }
+    let (x, pct) = u.val(v)?
+    if pct { .Pct(x) } else { .Px(x) }
+}
+
+priv fn UnitCtx.tracks(u: UnitCtx, v: str) -> Vec<GridTrack> fails { UiError } {
+    let count: u64 = 1u64
+    let track_src = v.clone()
+    if str_strip_prefix(v, "repeat(") is .Some(s1) {
+        if str_strip_suffix(s1, ")") is .Some(rep) {
+            let (n_s, t_s) = match str_split_once_byte(rep, 44u8) {
+                .Some(pair) => pair
+                .None => fail UiError.Invalid("expected repeat(count, tracks)")
+            }
+            let n = match parse_u64_strict(str_trim(n_s)) {
+                .Some(k) => if k >= 1u64 && k <= 1024u64 { k } else { fail UiError.Invalid("repeat needs 1 to 1024 tracks") }
+                .None => fail UiError.Invalid("repeat needs 1 to 1024 tracks")
+            }
+            count = n
+            track_src = t_s
+        }
+    }
+    let tokens = str_split_ws(track_src)
+    let tracks = Vec.new<GridTrack>()
+    for _rep in 0u64..count {
+        for ti in 0u64..tokens.len() {
+            if tracks.len() >= 1024u64 { fail UiError.LimitExceeded("grid track limit") }
+            let tok = tokens[ti]
+            if str_strip_suffix(tok, "fr") is .Some(rel) {
+                tracks.push(.Fr(f32_max(css_number(rel)?, 0.0f32)))
+            } else {
+                match u.dim(tok)? {
+                    .Auto => tracks.push(.Auto)
+                    .Px(x) => tracks.push(.Px(x))
+                    .Pct(p) => tracks.push(.Pct(p))
+                }
+            }
+        }
+    }
+    if tracks.len() == 0u64 { fail UiError.Invalid("empty grid tracks") }
+    tracks
+}
+
+priv fn UnitCtx.transform(u: UnitCtx, src: str, origin: str) -> Transform fails { UiError } {
+    let tr = Transform.default()
+    let ow = str_split_ws(origin)
+    for i in 0u64..ow.len() {
+        if i > 1u64 { fail UiError.Invalid("expected x y pivot") }
+        let w = ow[i]
+        tr.pivot[i] = if w == "left" || w == "top" { 0.0f32 }
+            else if w == "center" { 0.5f32 }
+            else if w == "bottom" || w == "right" { 1.0f32 }
+            else {
+                match str_strip_suffix(w, "%") {
+                    .Some(s) => css_number(s)? / 100.0f32
+                    .None => fail UiError.Invalid("pivot expects percentages")
+                }
+            }
+    }
+    if src == "none" { return tr }
+    let items = str_split_byte(src, 41u8) // ')'
+    for ii in 0u64..items.len() {
+        let item = str_trim(items[ii])
+        if item.len() == 0u64 { continue }
+        let (key_raw, args_raw) = match str_split_once_byte(item, 40u8) { // '('
+            .Some(pair) => pair
+            .None => fail UiError.Invalid("expected transform function")
+        }
+        let key = str_trim(key_raw)
+        let args = str_split_byte(args_raw, 44u8)
+        let x = if args.len() > 0u64 { str_trim(args[0u64]) } else { "" }
+        if key == "translateX" {
+            let (vx, px) = u.val(x)?
+            tr.translate_x = vx
+            tr.translate_x_pct = px
+        } else if key == "translateY" {
+            let (vy, py) = u.val(x)?
+            tr.translate_y = vy
+            tr.translate_y_pct = py
+        } else if key == "translate" {
+            let y = if args.len() > 1u64 { str_trim(args[1u64]) } else { "0" }
+            let (vx, px) = u.val(x)?
+            let (vy, py) = u.val(y)?
+            tr.translate_x = vx
+            tr.translate_x_pct = px
+            tr.translate_y = vy
+            tr.translate_y_pct = py
+        } else if key == "scale" {
+            let y = if args.len() > 1u64 { str_trim(args[1u64]) } else { x.clone() }
+            tr.scale[0u64] = f32_clamp(css_number(x)?, 0.0f32, 64.0f32)
+            tr.scale[1u64] = f32_clamp(css_number(y)?, 0.0f32, 64.0f32)
+        } else if key == "rotate" {
+            let deg_s = match str_strip_suffix(x, "deg") {
+                .Some(s) => s
+                .None => fail UiError.Invalid("expected angle in degrees")
+            }
+            tr.radians = css_number(deg_s)? * pe_math.PI_F32 / 180.0f32
+        } else {
+            fail UiError.Unsupported("unsupported transform ${key}")
+        }
+    }
+    tr
+}
+
+priv fn expand_four_sides(props: Fields, key: str, fallback: str) -> [str; 4] fails { UiError } {
+    let raw = fields_get_or(props, key, fallback)
+    let ws = str_split_ws(raw)
+    let out: [str; 4] = if ws.len() == 1u64 {
+        [ws[0u64].clone(), ws[0u64].clone(), ws[0u64].clone(), ws[0u64].clone()]
+    } else if ws.len() == 2u64 {
+        [ws[0u64].clone(), ws[1u64].clone(), ws[0u64].clone(), ws[1u64].clone()]
+    } else if ws.len() == 3u64 {
+        [ws[0u64].clone(), ws[1u64].clone(), ws[2u64].clone(), ws[1u64].clone()]
+    } else if ws.len() == 4u64 {
+        [ws[0u64].clone(), ws[1u64].clone(), ws[2u64].clone(), ws[3u64].clone()]
+    } else {
+        fail UiError.Invalid("expected 1 to 4 lengths in ${key}")
+    }
+    let dirs: [str; 4] = ["top", "right", "bottom", "left"]
+    for i in 0u64..4u64 {
+        let side_key = if key == "inset" { dirs[i].clone() } else { "${key}-${dirs[i]}" }
+        if props.get_cloned(side_key) is .Some(v) {
+            out[i] = v
+        }
+    }
+    out
+}
+
+/// Computes `(BoxStyle, Paint)` from resolved CSS declarations, viewport, and tag.
+pub fn compute_style(props: Fields, v: Viewport, tag: str) -> (BoxStyle, Paint) fails { UiError } {
+    let u = UnitCtx { size: v.logical(), em: 16.0f32 }
+    let font_size_s = fields_get_or(props, "font-size", "16px")
+    let size = f32_clamp(u.px(font_size_s)? * v.text_scale, 3.0f32, 1024.0f32)
+    u.em = size
+    let lh_s = fields_get_or(props, "line-height", "1.3")
+    let line = if str_ends_with(lh_s, "px") || str_ends_with(lh_s, "em") {
+        u.px(lh_s)?
+    } else {
+        css_number(lh_s)? * size
+    }
+    let dir_s = fields_get_or(props, "direction", "auto")
+    let rtl = if dir_s == "auto" { v.rtl() }
+        else if dir_s == "ltr" { false }
+        else if dir_s == "rtl" { true }
+        else { fail UiError.Invalid("direction accepts auto, ltr or rtl") }
+    let weight_s = fields_get_or(props, "font-weight", "400")
+    let weight: u16 = if weight_s == "bold" { 700u16 }
+        else if weight_s == "normal" { 400u16 }
+        else {
+            match parse_u64_strict(weight_s) {
+                .Some(w) => if w <= 65535u64 { w.to_u16() } else { fail UiError.Invalid("expected font weight") }
+                .None => fail UiError.Invalid("expected font weight")
+            }
+        }
+    let default_align = if tag == "button" { "center" } else { "start" }
+    let text = TextStyle {
+        size
+        line: f32_clamp(line, 1.0f32, 2048.0f32)
+        letter: u.px(fields_get_or(props, "letter-spacing", "0"))?
+        family: str_trim_quotes(fields_get_or(props, "font-family", "system"))
+        weight
+        wrap: tag != "input" && fields_get_or(props, "white-space", "normal") != "nowrap"
+        editable: tag == "input" || tag == "textarea"
+        rtl
+        align: fields_get_or(props, "text-align", default_align)
+        lang: v.locale.clone()
+    }
+
+    let s = BoxStyle.default()
+    let disp = fields_get_or(props, "display", "flex")
+    s.display = if disp == "flex" { .Flex }
+        else if disp == "grid" { .Grid }
+        else if disp == "block" { .Block }
+        else if disp == "none" { .None }
+        else { fail UiError.Unsupported("unsupported display ${disp}") }
+    let pos = fields_get_or(props, "position", "relative")
+    s.position = if pos == "relative" { .Relative }
+        else if pos == "absolute" { .Absolute }
+        else { fail UiError.Unsupported("unsupported position ${pos}") }
+
+    let inset_s = expand_four_sides(props, "inset", "auto")?
+    s.inset = EdgesDim {
+        top: u.dim(inset_s[0u64])?
+        right: u.dim(inset_s[1u64])?
+        bottom: u.dim(inset_s[2u64])?
+        left: u.dim(inset_s[3u64])?
+    }
+    let margin_s = expand_four_sides(props, "margin", "0")?
+    s.margin = EdgesDim {
+        top: u.dim(margin_s[0u64])?
+        right: u.dim(margin_s[1u64])?
+        bottom: u.dim(margin_s[2u64])?
+        left: u.dim(margin_s[3u64])?
+    }
+    let padding_s = expand_four_sides(props, "padding", "0")?
+    s.padding = EdgesLen {
+        top: u.len_val(padding_s[0u64])?
+        right: u.len_val(padding_s[1u64])?
+        bottom: u.len_val(padding_s[2u64])?
+        left: u.len_val(padding_s[3u64])?
+    }
+
+    s.width = u.dim(fields_get_or(props, "width", "auto"))?
+    s.height = u.dim(fields_get_or(props, "height", "auto"))?
+    s.min_width = u.dim(fields_get_or(props, "min-width", "auto"))?
+    s.min_height = u.dim(fields_get_or(props, "min-height", "auto"))?
+    s.max_width = u.dim(fields_get_or(props, "max-width", "auto"))?
+    s.max_height = u.dim(fields_get_or(props, "max-height", "auto"))?
+    if props.get_cloned("aspect-ratio") is .Some(ar) {
+        s.aspect_ratio = .Some(f32_max(css_number(ar)?, 0.0001f32))
+    }
+
+    let gap_ws = str_split_ws(fields_get_or(props, "gap", "0"))
+    let row_g = if gap_ws.len() > 0u64 { gap_ws[0u64].clone() } else { "0" }
+    let col_g = if gap_ws.len() > 1u64 { gap_ws[1u64].clone() } else { row_g.clone() }
+    s.gap_col = u.len_val(fields_get_or(props, "column-gap", col_g))?
+    s.gap_row = u.len_val(fields_get_or(props, "row-gap", row_g))?
+
+    let fd = fields_get_or(props, "flex-direction", "row")
+    s.flex_direction = if fd == "row" { if rtl { .RowReverse } else { .Row } }
+        else if fd == "row-reverse" { if rtl { .Row } else { .RowReverse } }
+        else if fd == "column" { .Column }
+        else if fd == "column-reverse" { .ColumnReverse }
+        else { fail UiError.Unsupported("unsupported flex direction ${fd}") }
+
+    let fw = fields_get_or(props, "flex-wrap", "nowrap")
+    s.flex_wrap = if fw == "wrap" { .Wrap }
+        else if fw == "wrap-reverse" { .WrapReverse }
+        else if fw == "nowrap" { .NoWrap }
+        else { fail UiError.Invalid("invalid flex-wrap") }
+
+    if props.get_cloned("flex") is .Some(flex_s) {
+        if flex_s == "auto" { s.flex_grow = 1.0f32 }
+        else if flex_s == "none" { s.flex_shrink = 0.0f32 }
+        else {
+            let parts = str_split_ws(flex_s)
+            if parts.len() == 0u64 { fail UiError.Invalid("invalid flex") }
+            s.flex_grow = f32_max(css_number(parts[0u64])?, 0.0f32)
+            s.flex_shrink = if parts.len() > 1u64 { f32_max(css_number(parts[1u64])?, 0.0f32) } else { 1.0f32 }
+            s.flex_basis = if parts.len() > 2u64 { u.dim(parts[2u64])? } else { .Pct(0.0f32) }
+        }
+    }
+    if props.get_cloned("flex-grow") is .Some(g) { s.flex_grow = f32_max(css_number(g)?, 0.0f32) }
+    if props.get_cloned("flex-shrink") is .Some(g) { s.flex_shrink = f32_max(css_number(g)?, 0.0f32) }
+    if props.get_cloned("flex-basis") is .Some(g) { s.flex_basis = u.dim(g)? }
+
+    s.align_items = parse_align_items(fields_get_or(props, "align-items", "auto"))?
+    s.align_self = parse_align_items(fields_get_or(props, "align-self", "auto"))?
+    s.justify_items = parse_align_items(fields_get_or(props, "justify-items", "auto"))?
+    s.justify_self = parse_align_items(fields_get_or(props, "justify-self", "auto"))?
+    s.align_content = parse_align_content(fields_get_or(props, "align-content", "normal"))?
+    s.justify_content = parse_align_content(fields_get_or(props, "justify-content", "normal"))?
+
+    if props.get_cloned("grid-template-rows") is .Some(t) { s.grid_template_rows = u.tracks(t)? }
+    if props.get_cloned("grid-template-columns") is .Some(t) { s.grid_template_columns = u.tracks(t)? }
+    let (gr_s, gr_e) = parse_grid_line_pair(fields_get_or(props, "grid-row", "auto"))?
+    s.grid_row_start = gr_s
+    s.grid_row_end = gr_e
+    let (gc_s, gc_e) = parse_grid_line_pair(fields_get_or(props, "grid-column", "auto"))?
+    s.grid_column_start = gc_s
+    s.grid_column_end = gc_e
+
+    let default_ov = if tag == "textarea" { "auto" } else { "visible" }
+    let ov_s = fields_get_or(props, "overflow", default_ov)
+    let ov = if ov_s == "hidden" || ov_s == "clip" { Overflow.Hidden }
+        else if ov_s == "visible" { Overflow.Visible }
+        else if ov_s == "auto" || ov_s == "scroll" { Overflow.Scroll }
+        else { fail UiError.Invalid("invalid overflow") }
+    s.overflow_x = ov
+    s.overflow_y = ov
+
+    let border_ws = str_split_ws(fields_get_or(props, "border", "0 solid transparent"))
+    let bw_tok = if border_ws.len() > 0u64 { border_ws[0u64] } else { "0" }
+    let bw_fallback = if bw_tok == "none" { "0" } else { bw_tok }
+    let border_width = f32_max(u.px(fields_get_or(props, "border-width", bw_fallback))?, 0.0f32)
+    let color_tag = if border_ws.len() > 1u64 { border_ws[1u64] } else { "transparent" }
+    let border_color_fallback = if color_tag == "solid" {
+        if border_ws.len() > 2u64 { border_ws[2u64] } else { "transparent" }
+    } else {
+        color_tag
+    }
+    s.border = EdgesLen {
+        top: .Px(border_width)
+        right: .Px(border_width)
+        bottom: .Px(border_width)
+        left: .Px(border_width)
+    }
+
+    let shadow: Option<Shadow> = match props.get_cloned("text-shadow") {
+        .Some(sh) => {
+            if sh == "none" { .None }
+            else {
+                let args = str_split_ws(sh)
+                let (sx, sy, sb, sc) = if args.len() == 3u64 {
+                    (args[0u64].clone(), args[1u64].clone(), "0", args[2u64].clone())
+                } else if args.len() == 4u64 {
+                    (args[0u64].clone(), args[1u64].clone(), args[2u64].clone(), args[3u64].clone())
+                } else {
+                    fail UiError.Invalid("Expected text-shadow: x y color, or x y blur color")
+                }
+                let blur = u.px(sb)?
+                if blur < 0.0f32 { fail UiError.Invalid("The blur of a text shadow cannot be negative") }
+                .Some(Shadow { offset: [u.px(sx)?, u.px(sy)?], blur, color: css_color(sc)? })
+            }
+        }
+        .None => .None
+    }
+
+    let background = match props.get_cloned("background-color") {
+        .Some(bg_c) => bg_c
+        .None => fields_get_or(props, "background", "transparent")
+    }
+    let (bg, gradient) = match str_strip_prefix(background, "linear-gradient(") {
+        .Some(s1) => match str_strip_suffix(s1, ")") {
+            .Some(parts_s) => {
+                let raw_fields = str_split_byte(parts_s, 44u8)
+                let gf = Vec.with_capacity<str>(raw_fields.len())
+                for gi in 0u64..raw_fields.len() { gf.push(str_trim(raw_fields[gi])) }
+                let (degrees, s_end0, s_end1) = if gf.len() == 2u64 {
+                    (180.0f32, gf[0u64].clone(), gf[1u64].clone())
+                } else if gf.len() == 3u64 {
+                    let ang_s = gf[0u64]
+                    let deg = if ang_s == "to top" { 0.0f32 }
+                        else if ang_s == "to right" { 90.0f32 }
+                        else if ang_s == "to bottom" { 180.0f32 }
+                        else if ang_s == "to left" { 270.0f32 }
+                        else {
+                            match str_strip_suffix(ang_s, "deg") {
+                                .Some(ds) => css_number(ds)?
+                                .None => fail UiError.Invalid("Use a side or an angle in degrees for a linear gradient")
+                            }
+                        }
+                    (deg, gf[1u64].clone(), gf[2u64].clone())
+                } else {
+                    fail UiError.Invalid("Expected linear-gradient(direction, color, color) with two colors, each with an optional position such as 40%")
+                }
+                let (start_c, from) = parse_gradient_stop(s_end0, 0.0f32)?
+                let (end_c, to) = parse_gradient_stop(s_end1, 1.0f32)?
+                let stops: [f32; 2] = [from, f32_max(to, from)]
+                (start_c, Option<Gradient>.Some(Gradient { degrees: f32_rem_euclid(degrees, 360.0f32), end: end_c, stops }))
+            }
+            .None => (css_color(background)?, Option<Gradient>.None)
+        }
+        .None => (css_color(background)?, Option<Gradient>.None)
+    }
+
+    let paint = Paint {
+        text
+        color: css_color(fields_get_or(props, "color", "white"))?
+        bg
+        gradient
+        border: css_color(fields_get_or(props, "border-color", border_color_fallback))?
+        border_width
+        radius: f32_max(u.px(fields_get_or(props, "border-radius", "0"))?, 0.0f32)
+        alpha: f32_clamp(css_number(fields_get_or(props, "opacity", "1"))?, 0.0f32, 1.0f32)
+        transform: u.transform(
+            fields_get_or(props, "transform", "none"),
+            fields_get_or(props, "transform-origin", "50% 50%"),
+        )?
+        visible: s.display != .None && fields_get_or(props, "visibility", "visible") != "hidden"
+        interactive: fields_get_or(props, "pointer-events", "auto") != "none"
+        layer: css_number(fields_get_or(props, "z-index", "0"))?.to_i32()
+        shadow
+        clip: ov != .Visible
+        scrollable: ov == .Scroll
+    }
+    (s, paint)
+}
+
+// ===========================================================================
+// Pure-Blood Deterministic Flexbox / Grid / Block Layout Engine
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AvailableSpace {
+    Definite(f32)
+    MinContent
+    MaxContent
+}
+
+@inline
+pub fn AvailableSpace.as_opt(a: AvailableSpace) -> Option<f32> {
+    match a {
+        .Definite(v) => .Some(v)
+        .MinContent | .MaxContent => .None
+    }
+}
+
+@inline
+pub fn AvailableSpace.max_cap(a: AvailableSpace) -> f32 {
+    match a {
+        .Definite(v) => v
+        .MinContent => 0.0f32
+        .MaxContent => F32_INF
+    }
+}
+
+/// Computed box result for one node (matching `taffy::Layout`).
+@derive(Copy, Eq, Show)
+pub struct LayoutBox {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub content_width: f32
+    pub content_height: f32
+    pub padding: ResolvedEdges
+    pub border: ResolvedEdges
+}
+
+pub fn LayoutBox.zero() -> LayoutBox {
+    LayoutBox {
+        x: 0.0f32
+        y: 0.0f32
+        width: 0.0f32
+        height: 0.0f32
+        content_width: 0.0f32
+        content_height: 0.0f32
+        padding: ResolvedEdges.zero()
+        border: ResolvedEdges.zero()
+    }
+}
+
+pub struct LayoutNode {
+    pub style: BoxStyle
+    pub children: Vec<u64>
+    pub layout: LayoutBox
+    pub has_measure: bool
+    pub intrinsic_min: [f32; 2]
+    pub intrinsic_max: [f32; 2]
+}
+
+pub struct LayoutTree {
+    pub nodes: Vec<LayoutNode>
+}
+
+pub fn LayoutTree.new() -> LayoutTree {
+    LayoutTree { nodes: Vec.new<LayoutNode>() }
+}
+
+pub fn LayoutTree.add_node(mut tree: LayoutTree, move style: BoxStyle) -> u64 {
+    let id = tree.nodes.len()
+    tree.nodes.push(LayoutNode {
+        style
+        children: Vec.new<u64>()
+        layout: LayoutBox.zero()
+        has_measure: false
+        intrinsic_min: [0.0f32, 0.0f32]
+        intrinsic_max: [0.0f32, 0.0f32]
+    })
+    id
+}
+
+pub fn LayoutTree.set_style(mut tree: LayoutTree, id: u64, move style: BoxStyle) {
+    tree.nodes[id].style = move style
+}
+
+pub fn LayoutTree.set_children(mut tree: LayoutTree, id: u64, move children: Vec<u64>) {
+    tree.nodes[id].children = move children
+}
+
+pub fn LayoutTree.set_intrinsic(mut tree: LayoutTree, id: u64, min_sz: [f32; 2], max_sz: [f32; 2]) {
+    tree.nodes[id].has_measure = true
+    tree.nodes[id].intrinsic_min = min_sz
+    tree.nodes[id].intrinsic_max = max_sz
+}
+
+/// Optional leaf-measurement hook (`id`, `known_w`, `known_h`, `avail_w`, `avail_h`) -> `[w, h]`.
+pub trait MeasureCallback {
+    fn measure(mut m: Self, id: u64, known_w: Option<f32>, known_h: Option<f32>, avail_w: AvailableSpace, avail_h: AvailableSpace) -> [f32; 2]
+}
+
+/// Default no-op measurer using pre-stored `intrinsic_min`/`intrinsic_max` on `LayoutNode`.
+pub struct NoopMeasurer {}
+
+impl MeasureCallback for NoopMeasurer {
+    fn measure(mut _m: Self, _id: u64, known_w: Option<f32>, known_h: Option<f32>, _avail_w: AvailableSpace, _avail_h: AvailableSpace) -> [f32; 2] {
+        [
+            match known_w { .Some(w) => w, .None => 0.0f32 },
+            match known_h { .Some(h) => h, .None => 0.0f32 },
+        ]
+    }
+}
+
+@deterministic
+priv fn resolve_edges_len(e: EdgesLen, parent_w: Option<f32>) -> ResolvedEdges {
+    ResolvedEdges {
+        top: f32_max(e.top.resolve_opt(parent_w), 0.0f32)
+        right: f32_max(e.right.resolve_opt(parent_w), 0.0f32)
+        bottom: f32_max(e.bottom.resolve_opt(parent_w), 0.0f32)
+        left: f32_max(e.left.resolve_opt(parent_w), 0.0f32)
+    }
+}
+
+@deterministic
+priv fn clamp_size(v: f32, min_v: Option<f32>, max_v: Option<f32>, floor: f32) -> f32 {
+    let out = v
+    if max_v is .Some(mx) { out = f32_min(out, mx) }
+    if min_v is .Some(mn) { out = f32_max(out, mn) }
+    f32_max(out, floor)
+}
+
+@deterministic
+priv fn apply_aspect_ratio(
+    w_opt: Option<f32>,
+    h_opt: Option<f32>,
+    ar_opt: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    match ar_opt {
+        .None => (w_opt, h_opt)
+        .Some(ar) => {
+            if ar <= 0.0f32 { return (w_opt, h_opt) }
+            match (w_opt, h_opt) {
+                (.Some(w), .None) => (.Some(w), .Some(w / ar))
+                (.None, .Some(h)) => (.Some(h * ar), .Some(h))
+                other => other
+            }
+        }
+    }
+}
+
+priv struct FlexItem {
+    id: u64
+    base_main: f32
+    hyp_main: f32
+    target_main: f32
+    min_main: f32
+    max_main: f32
+    margin_main_start: f32
+    margin_main_end: f32
+    margin_main_start_auto: bool
+    margin_main_end_auto: bool
+    margin_cross_start: f32
+    margin_cross_end: f32
+    margin_cross_start_auto: bool
+    margin_cross_end_auto: bool
+    grow: f32
+    shrink: f32
+    frozen: bool
+    cross_size: f32
+    cross_auto: bool
+    align_self: AlignItems
+    main_pos: f32
+    cross_pos: f32
+}
+
+priv struct FlexLine {
+    start: u64
+    end: u64
+    cross_size: f32
+    cross_pos: f32
+}
+
+priv fn effective_align(self_a: AlignItems, container_a: AlignItems) -> AlignItems {
+    if self_a != .Auto { self_a }
+    else if container_a != .Auto { container_a }
+    else { .Stretch }
+}
+
+priv fn distribute_axis(
+    mode: AlignContent,
+    free: f32,
+    count: u64,
+    gap: f32,
+) -> (f32, f32) {
+    // Returns (initial_offset, step_gap)
+    if count == 0u64 { return (0.0f32, gap) }
+    let pos_free = f32_max(free, 0.0f32)
+    match mode {
+        .Normal | .Start | .Stretch => (0.0f32, gap)
+        .End => (free, gap)
+        .Center => (free * 0.5f32, gap)
+        .SpaceBetween => {
+            if count > 1u64 && pos_free > 0.0f32 {
+                (0.0f32, gap + pos_free / (count - 1u64).to_f32())
+            } else {
+                (0.0f32, gap)
+            }
+        }
+        .SpaceAround => {
+            if pos_free > 0.0f32 {
+                let extra = pos_free / count.to_f32()
+                (extra * 0.5f32, gap + extra)
+            } else {
+                (free * 0.5f32, gap)
+            }
+        }
+        .SpaceEvenly => {
+            if pos_free > 0.0f32 {
+                let extra = pos_free / (count + 1u64).to_f32()
+                (extra, gap + extra)
+            } else {
+                (free * 0.5f32, gap)
+            }
+        }
+    }
+}
+
+/// Solves layout for the subtree rooted at `root` inside `(avail_w, avail_h)`.
+pub fn LayoutTree.compute<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    root: u64,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+    mut measurer: M,
+) {
+    let _ = layout_node<M>(mut tree, root, .None, .None, avail_w, avail_h, avail_w.as_opt(), avail_h.as_opt(), true, mut measurer)
+    tree.nodes[root].layout.x = 0.0f32
+    tree.nodes[root].layout.y = 0.0f32
+}
+
+priv fn zero_subtree(mut tree: LayoutTree, id: u64) {
+    tree.nodes[id].layout = LayoutBox.zero()
+    let n = tree.nodes[id].children.len()
+    for i in 0u64..n {
+        let cid = tree.nodes[id].children[i]
+        zero_subtree(mut tree, cid)
+    }
+}
+
+priv fn layout_node<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    id: u64,
+    known_w: Option<f32>,
+    known_h: Option<f32>,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+    parent_w: Option<f32>,
+    parent_h: Option<f32>,
+    perform_layout: bool,
+    mut measurer: M,
+) -> (f32, f32) {
+    let disp = tree.nodes[id].style.display
+    if disp == .None {
+        if perform_layout { zero_subtree(mut tree, id) }
+        return (0.0f32, 0.0f32)
+    }
+
+    let padding = resolve_edges_len(tree.nodes[id].style.padding, parent_w)
+    let border = resolve_edges_len(tree.nodes[id].style.border, parent_w)
+    let pb_h = padding.horiz() + border.horiz()
+    let pb_v = padding.vert() + border.vert()
+
+    let style_w = tree.nodes[id].style.width.resolve(parent_w)
+    let style_h = tree.nodes[id].style.height.resolve(parent_h)
+    let min_w = tree.nodes[id].style.min_width.resolve(parent_w)
+    let max_w = tree.nodes[id].style.max_width.resolve(parent_w)
+    let min_h = tree.nodes[id].style.min_height.resolve(parent_h)
+    let max_h = tree.nodes[id].style.max_height.resolve(parent_h)
+
+    let kw0: Option<f32> = match known_w { .Some(w) => .Some(w), .None => style_w }
+    let kh0: Option<f32> = match known_h { .Some(h) => .Some(h), .None => style_h }
+    let (kw1, kh1) = apply_aspect_ratio(kw0, kh0, tree.nodes[id].style.aspect_ratio)
+    let eff_w: Option<f32> = match kw1 { .Some(w) => .Some(clamp_size(w, min_w, max_w, pb_h)), .None => .None }
+    let eff_h: Option<f32> = match kh1 { .Some(h) => .Some(clamp_size(h, min_h, max_h, pb_v)), .None => .None }
+
+    let num_children = tree.nodes[id].children.len()
+
+    // Leaf node (text, rich text, image, or empty box)
+    if num_children == 0u64 {
+        let inner_kw: Option<f32> = match eff_w { .Some(w) => .Some(f32_max(w - pb_h, 0.0f32)), .None => .None }
+        let inner_kh: Option<f32> = match eff_h { .Some(h) => .Some(f32_max(h - pb_v, 0.0f32)), .None => .None }
+        let inner_aw = match eff_w {
+            .Some(w) => AvailableSpace.Definite(f32_max(w - pb_h, 0.0f32))
+            .None => match avail_w {
+                .Definite(w) => {
+                    let cap = match max_w { .Some(mx) => f32_min(w, mx), .None => w }
+                    AvailableSpace.Definite(f32_max(cap - pb_h, 0.0f32))
+                }
+                other => other
+            }
+        }
+        let inner_ah = match eff_h {
+            .Some(h) => AvailableSpace.Definite(f32_max(h - pb_v, 0.0f32))
+            .None => match avail_h {
+                .Definite(h) => {
+                    let cap = match max_h { .Some(mx) => f32_min(h, mx), .None => h }
+                    AvailableSpace.Definite(f32_max(cap - pb_v, 0.0f32))
+                }
+                other => other
+            }
+        }
+        let measured = if tree.nodes[id].has_measure {
+            let imin = tree.nodes[id].intrinsic_min
+            let imax = tree.nodes[id].intrinsic_max
+            let mw = match inner_kw {
+                .Some(w) => w
+                .None => match inner_aw {
+                    .MinContent => imin[0u64]
+                    .MaxContent => imax[0u64]
+                    .Definite(cap) => f32_min(imax[0u64], f32_max(imin[0u64], cap))
+                }
+            }
+            let mh = match inner_kh { .Some(h) => h, .None => imax[1u64] }
+            [mw, mh]
+        } else {
+            measurer.measure(id, inner_kw, inner_kh, inner_aw, inner_ah)
+        }
+        let w = match eff_w {
+            .Some(v) => v
+            .None => clamp_size(measured[0u64] + pb_h, min_w, max_w, pb_h)
+        }
+        let h = match eff_h {
+            .Some(v) => v
+            .None => {
+                let raw_h = match tree.nodes[id].style.aspect_ratio {
+                    .Some(ar) => if ar > 0.0f32 && measured[1u64] == 0.0f32 { w / ar } else { measured[1u64] + pb_v }
+                    .None => measured[1u64] + pb_v
+                }
+                clamp_size(raw_h, min_h, max_h, pb_v)
+            }
+        }
+        if perform_layout {
+            tree.nodes[id].layout.width = w
+            tree.nodes[id].layout.height = h
+            tree.nodes[id].layout.content_width = measured[0u64] + padding.horiz() + border.left
+            tree.nodes[id].layout.content_height = measured[1u64] + padding.vert() + border.top
+            tree.nodes[id].layout.padding = padding
+            tree.nodes[id].layout.border = border
+        }
+        return (w, h)
+    }
+
+    // Container node: dispatch to Flex / Grid / Block
+    let (final_w, final_h, content_w, content_h) = match disp {
+        .Flex => layout_flex<M>(mut tree, id, eff_w, eff_h, avail_w, avail_h, min_w, max_w, min_h, max_h, padding, border, perform_layout, mut measurer)
+        .Grid => layout_grid<M>(mut tree, id, eff_w, eff_h, avail_w, avail_h, min_w, max_w, min_h, max_h, padding, border, perform_layout, mut measurer)
+        .Block => layout_block<M>(mut tree, id, eff_w, eff_h, avail_w, avail_h, min_w, max_w, min_h, max_h, padding, border, perform_layout, mut measurer)
+        .None => (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+
+    // Layout out-of-flow (`position: absolute`) children relative to final container box
+    if perform_layout {
+        layout_absolute_children<M>(mut tree, id, final_w, final_h, padding, border, mut measurer)
+        tree.nodes[id].layout.width = final_w
+        tree.nodes[id].layout.height = final_h
+        tree.nodes[id].layout.content_width = content_w
+        tree.nodes[id].layout.content_height = content_h
+        tree.nodes[id].layout.padding = padding
+        tree.nodes[id].layout.border = border
+    }
+    (final_w, final_h)
+}
+
+priv fn layout_absolute_children<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    parent_id: u64,
+    parent_w: f32,
+    parent_h: f32,
+    padding: ResolvedEdges,
+    border: ResolvedEdges,
+    mut measurer: M,
+) {
+    let cb_x = border.left
+    let cb_y = border.top
+    let cb_w = f32_max(parent_w - border.horiz(), 0.0f32)
+    let cb_h = f32_max(parent_h - border.vert(), 0.0f32)
+    let n = tree.nodes[parent_id].children.len()
+    for i in 0u64..n {
+        let cid = tree.nodes[parent_id].children[i]
+        if tree.nodes[cid].style.position != .Absolute { continue }
+        if tree.nodes[cid].style.display == .None {
+            zero_subtree(mut tree, cid)
+            continue
+        }
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cb_w))
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cb_w))
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cb_w))
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(cb_w))
+
+        let il = tree.nodes[cid].style.inset.left.resolve(.Some(cb_w))
+        let ir = tree.nodes[cid].style.inset.right.resolve(.Some(cb_w))
+        let it = tree.nodes[cid].style.inset.top.resolve(.Some(cb_h))
+        let ib = tree.nodes[cid].style.inset.bottom.resolve(.Some(cb_h))
+
+        let style_w = tree.nodes[cid].style.width.resolve(.Some(cb_w))
+        let style_h = tree.nodes[cid].style.height.resolve(.Some(cb_h))
+
+        let kw: Option<f32> = match style_w {
+            .Some(w) => .Some(w)
+            .None => match (il, ir) {
+                (.Some(l), .Some(r)) => .Some(f32_max(cb_w - l - r - ml - mr, 0.0f32))
+                _ => .None
+            }
+        }
+        let kh: Option<f32> = match style_h {
+            .Some(h) => .Some(h)
+            .None => match (it, ib) {
+                (.Some(t), .Some(b)) => .Some(f32_max(cb_h - t - b - mt - mb, 0.0f32))
+                _ => .None
+            }
+        }
+        let (cw, ch) = layout_node<M>(
+            mut tree,
+            cid,
+            kw,
+            kh,
+            AvailableSpace.Definite(cb_w),
+            AvailableSpace.Definite(cb_h),
+            .Some(cb_w),
+            .Some(cb_h),
+            true,
+            mut measurer,
+        )
+        let cx = match il {
+            .Some(l) => cb_x + l + ml
+            .None => match ir {
+                .Some(r) => cb_x + cb_w - r - mr - cw
+                .None => cb_x + padding.left + ml
+            }
+        }
+        let cy = match it {
+            .Some(t) => cb_y + t + mt
+            .None => match ib {
+                .Some(b) => cb_y + cb_h - b - mb - ch
+                .None => cb_y + padding.top + mt
+            }
+        }
+        tree.nodes[cid].layout.x = cx
+        tree.nodes[cid].layout.y = cy
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flexbox Solver (`display: flex`)
+// ---------------------------------------------------------------------------
+
+priv fn layout_flex<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    id: u64,
+    eff_w: Option<f32>,
+    eff_h: Option<f32>,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+    min_w: Option<f32>,
+    max_w: Option<f32>,
+    min_h: Option<f32>,
+    max_h: Option<f32>,
+    padding: ResolvedEdges,
+    border: ResolvedEdges,
+    perform_layout: bool,
+    mut measurer: M,
+) -> (f32, f32, f32, f32) {
+    let pb_h = padding.horiz() + border.horiz()
+    let pb_v = padding.vert() + border.vert()
+    let fd = tree.nodes[id].style.flex_direction
+    let fw = tree.nodes[id].style.flex_wrap
+    let is_row = fd == .Row || fd == .RowReverse
+    let is_rev = fd == .RowReverse || fd == .ColumnReverse
+    let align_items = tree.nodes[id].style.align_items
+    let justify_content = tree.nodes[id].style.justify_content
+    let align_content = tree.nodes[id].style.align_content
+
+    let def_inner_w: Option<f32> = match eff_w { .Some(w) => .Some(f32_max(w - pb_h, 0.0f32)), .None => .None }
+    let def_inner_h: Option<f32> = match eff_h { .Some(h) => .Some(f32_max(h - pb_v, 0.0f32)), .None => .None }
+
+    let avail_inner_w = match def_inner_w {
+        .Some(w) => AvailableSpace.Definite(w)
+        .None => match avail_w {
+            .Definite(w) => {
+                let cap = match max_w { .Some(mx) => f32_min(w, mx), .None => w }
+                AvailableSpace.Definite(f32_max(cap - pb_h, 0.0f32))
+            }
+            other => other
+        }
+    }
+    let avail_inner_h = match def_inner_h {
+        .Some(h) => AvailableSpace.Definite(h)
+        .None => match avail_h {
+            .Definite(h) => {
+                let cap = match max_h { .Some(mx) => f32_min(h, mx), .None => h }
+                AvailableSpace.Definite(f32_max(cap - pb_v, 0.0f32))
+            }
+            other => other
+        }
+    }
+
+    let gap_x = f32_max(tree.nodes[id].style.gap_col.resolve_opt(def_inner_w), 0.0f32)
+    let gap_y = f32_max(tree.nodes[id].style.gap_row.resolve_opt(def_inner_h), 0.0f32)
+    let main_gap = if is_row { gap_x } else { gap_y }
+    let cross_gap = if is_row { gap_y } else { gap_x }
+
+    let def_main = if is_row { def_inner_w } else { def_inner_h }
+    let def_cross = if is_row { def_inner_h } else { def_inner_w }
+    let avail_main_opt = if is_row { avail_inner_w.as_opt() } else { avail_inner_h.as_opt() }
+    let wrap_limit: Option<f32> = match def_main { .Some(m) => .Some(m), .None => avail_main_opt }
+
+    // 1. Collect in-flow items and compute flex base & hypothetical main sizes
+    let items = Vec.new<FlexItem>()
+    let num_children = tree.nodes[id].children.len()
+    for ci in 0u64..num_children {
+        let cid = tree.nodes[id].children[ci]
+        if tree.nodes[cid].style.display == .None {
+            if perform_layout { zero_subtree(mut tree, cid) }
+            continue
+        }
+        if tree.nodes[cid].style.position == .Absolute { continue }
+
+        let ml_auto = tree.nodes[cid].style.margin.left == .Auto
+        let mr_auto = tree.nodes[cid].style.margin.right == .Auto
+        let mt_auto = tree.nodes[cid].style.margin.top == .Auto
+        let mb_auto = tree.nodes[cid].style.margin.bottom == .Auto
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(def_inner_w)
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(def_inner_w)
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(def_inner_w)
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(def_inner_w)
+
+        let c_pb_h = resolve_edges_len(tree.nodes[cid].style.padding, def_inner_w).horiz()
+            + resolve_edges_len(tree.nodes[cid].style.border, def_inner_w).horiz()
+        let c_pb_v = resolve_edges_len(tree.nodes[cid].style.padding, def_inner_w).vert()
+            + resolve_edges_len(tree.nodes[cid].style.border, def_inner_w).vert()
+        let c_pb_main = if is_row { c_pb_h } else { c_pb_v }
+
+        let c_min_main = match (if is_row { tree.nodes[cid].style.min_width.resolve(def_inner_w) } else { tree.nodes[cid].style.min_height.resolve(def_inner_h) }) {
+            .Some(v) => f32_max(v, c_pb_main)
+            .None => c_pb_main
+        }
+        let c_max_main = match (if is_row { tree.nodes[cid].style.max_width.resolve(def_inner_w) } else { tree.nodes[cid].style.max_height.resolve(def_inner_h) }) {
+            .Some(v) => v
+            .None => F32_INF
+        }
+
+        let basis_opt = tree.nodes[cid].style.flex_basis.resolve(def_main)
+        let style_main_opt = if is_row {
+            tree.nodes[cid].style.width.resolve(def_inner_w)
+        } else {
+            tree.nodes[cid].style.height.resolve(def_inner_h)
+        }
+        let style_cross_opt = if is_row {
+            tree.nodes[cid].style.height.resolve(def_inner_h)
+        } else {
+            tree.nodes[cid].style.width.resolve(def_inner_w)
+        }
+        let eff_a = effective_align(tree.nodes[cid].style.align_self, align_items)
+
+        let base_main = match basis_opt {
+            .Some(b) => b
+            .None => match style_main_opt {
+                .Some(m) => m
+                .None => {
+                    // Measure intrinsic main size
+                    let probe_aw = if is_row {
+                        if fw == .NoWrap { AvailableSpace.MaxContent } else { avail_inner_w }
+                    } else {
+                        match style_cross_opt {
+                            .Some(cw) => AvailableSpace.Definite(cw)
+                            .None => match def_inner_w {
+                                .Some(w) => if eff_a == .Stretch { AvailableSpace.Definite(f32_max(w - ml - mr, 0.0f32)) } else { AvailableSpace.Definite(f32_max(w - ml - mr, 0.0f32)) }
+                                .None => avail_inner_w
+                            }
+                        }
+                    }
+                    let probe_ah = if is_row {
+                        match style_cross_opt {
+                            .Some(ch) => AvailableSpace.Definite(ch)
+                            .None => avail_inner_h
+                        }
+                    } else {
+                        AvailableSpace.MaxContent
+                    }
+                    let probe_kw: Option<f32> = if !is_row {
+                        match style_cross_opt {
+                            .Some(cw) => .Some(cw)
+                            .None => if eff_a == .Stretch && !ml_auto && !mr_auto {
+                                match def_inner_w { .Some(w) => .Some(f32_max(w - ml - mr, 0.0f32)), .None => .None }
+                            } else { .None }
+                        }
+                    } else { .None }
+                    let saved_min_w = tree.nodes[cid].style.min_width
+                    let saved_max_w = tree.nodes[cid].style.max_width
+                    let saved_min_h = tree.nodes[cid].style.min_height
+                    let saved_max_h = tree.nodes[cid].style.max_height
+                    if is_row {
+                        tree.nodes[cid].style.min_width = .Auto
+                        tree.nodes[cid].style.max_width = .Auto
+                    } else {
+                        tree.nodes[cid].style.min_height = .Auto
+                        tree.nodes[cid].style.max_height = .Auto
+                    }
+                    let (mw, mh) = layout_node<M>(mut tree, cid, probe_kw, .None, probe_aw, probe_ah, def_inner_w, def_inner_h, false, mut measurer)
+                    tree.nodes[cid].style.min_width = saved_min_w
+                    tree.nodes[cid].style.max_width = saved_max_w
+                    tree.nodes[cid].style.min_height = saved_min_h
+                    tree.nodes[cid].style.max_height = saved_max_h
+                    if is_row { mw } else { mh }
+                }
+            }
+        }
+        let hyp_main = f32_clamp(base_main, c_min_main, c_max_main)
+
+        items.push(FlexItem {
+            id: cid
+            base_main
+            hyp_main
+            target_main: hyp_main
+            min_main: c_min_main
+            max_main: c_max_main
+            margin_main_start: if is_row { ml } else { mt }
+            margin_main_end: if is_row { mr } else { mb }
+            margin_main_start_auto: if is_row { ml_auto } else { mt_auto }
+            margin_main_end_auto: if is_row { mr_auto } else { mb_auto }
+            margin_cross_start: if is_row { mt } else { ml }
+            margin_cross_end: if is_row { mb } else { mr }
+            margin_cross_start_auto: if is_row { mt_auto } else { ml_auto }
+            margin_cross_end_auto: if is_row { mb_auto } else { mr_auto }
+            grow: tree.nodes[cid].style.flex_grow
+            shrink: tree.nodes[cid].style.flex_shrink
+            frozen: false
+            cross_size: 0.0f32
+            cross_auto: style_cross_opt is .None
+            align_self: eff_a
+            main_pos: 0.0f32
+            cross_pos: 0.0f32
+        })
+    }
+
+    // 2. Break items into flex lines
+    let lines = Vec.new<FlexLine>()
+    if items.len() > 0u64 {
+        if fw == .NoWrap {
+            lines.push(FlexLine { start: 0u64, end: items.len(), cross_size: 0.0f32, cross_pos: 0.0f32 })
+        } else {
+            let lim = match wrap_limit { .Some(m) => m, .None => F32_INF }
+            let line_start: u64 = 0u64
+            let line_main = 0.0f32
+            for idx in 0u64..items.len() {
+                let outer = items[idx].hyp_main + items[idx].margin_main_start + items[idx].margin_main_end
+                let add = if idx == line_start { outer } else { main_gap + outer }
+                if idx > line_start && line_main + add > lim + 0.01f32 {
+                    lines.push(FlexLine { start: line_start, end: idx, cross_size: 0.0f32, cross_pos: 0.0f32 })
+                    line_start = idx
+                    line_main = outer
+                } else {
+                    line_main += add
+                }
+            }
+            lines.push(FlexLine { start: line_start, end: items.len(), cross_size: 0.0f32, cross_pos: 0.0f32 })
+        }
+    }
+
+    // 3. Resolve flexible lengths per line (CSS Flexbox 9.7)
+    let max_line_main = 0.0f32
+    for li in 0u64..lines.len() {
+        let s = lines[li].start
+        let e = lines[li].end
+        let count = e - s
+        let total_gaps = if count > 1u64 { main_gap * (count - 1u64).to_f32() } else { 0.0f32 }
+        let hyp_sum = total_gaps
+        for idx in s..e {
+            hyp_sum += items[idx].hyp_main + items[idx].margin_main_start + items[idx].margin_main_end
+        }
+        let target_line_main = match def_main {
+            .Some(m) => m
+            .None => match avail_main_opt {
+                .Some(am) => if hyp_sum > am { am } else { hyp_sum }
+                .None => hyp_sum
+            }
+        }
+        let growing = hyp_sum < target_line_main
+
+        for idx in s..e {
+            let freeze = if growing {
+                items[idx].grow == 0.0f32 || items[idx].base_main > items[idx].hyp_main
+            } else {
+                items[idx].shrink == 0.0f32 || items[idx].base_main < items[idx].hyp_main
+            }
+            items[idx].frozen = freeze
+            items[idx].target_main = if freeze { items[idx].hyp_main } else { items[idx].base_main }
+        }
+
+        let initial_free = target_line_main - total_gaps
+        for idx in s..e {
+            let sz = if items[idx].frozen { items[idx].target_main } else { items[idx].base_main }
+            initial_free -= sz + items[idx].margin_main_start + items[idx].margin_main_end
+        }
+
+        for _iter in 0u64..16u64 {
+            let unfrozen: u64 = 0u64
+            let rem_free = target_line_main - total_gaps
+            let factor_sum = 0.0f32
+            for idx in s..e {
+                let sz = if items[idx].frozen { items[idx].target_main } else { items[idx].base_main }
+                rem_free -= sz + items[idx].margin_main_start + items[idx].margin_main_end
+                if !items[idx].frozen {
+                    unfrozen += 1u64
+                    factor_sum += if growing { items[idx].grow } else { items[idx].shrink }
+                }
+            }
+            if unfrozen == 0u64 { break }
+            if factor_sum < 1.0f32 {
+                let scaled = initial_free * factor_sum
+                if std.f32.abs(scaled) < std.f32.abs(rem_free) { rem_free = scaled }
+            }
+            let total_violation = 0.0f32
+            if growing && rem_free > 0.0f32 {
+                let sum_g = 0.0f32
+                for idx in s..e { if !items[idx].frozen { sum_g += items[idx].grow } }
+                if sum_g > 0.0f32 {
+                    for idx in s..e {
+                        if !items[idx].frozen {
+                            let raw = items[idx].base_main + rem_free * (items[idx].grow / sum_g)
+                            let clamped = f32_clamp(raw, items[idx].min_main, items[idx].max_main)
+                            items[idx].target_main = clamped
+                            total_violation += clamped - raw
+                        }
+                    }
+                }
+            } else if !growing && rem_free < 0.0f32 {
+                let sum_s = 0.0f32
+                for idx in s..e {
+                    if !items[idx].frozen {
+                        sum_s += items[idx].shrink * f32_max(items[idx].base_main, 0.0f32)
+                    }
+                }
+                if sum_s > 0.0f32 {
+                    for idx in s..e {
+                        if !items[idx].frozen {
+                            let ratio = (items[idx].shrink * f32_max(items[idx].base_main, 0.0f32)) / sum_s
+                            let raw = items[idx].base_main + rem_free * ratio
+                            let clamped = f32_clamp(raw, items[idx].min_main, items[idx].max_main)
+                            items[idx].target_main = clamped
+                            total_violation += clamped - raw
+                        }
+                    }
+                } else {
+                    for idx in s..e {
+                        if !items[idx].frozen {
+                            items[idx].target_main = items[idx].hyp_main
+                            items[idx].frozen = true
+                        }
+                    }
+                    break
+                }
+            } else {
+                for idx in s..e {
+                    if !items[idx].frozen {
+                        items[idx].target_main = f32_clamp(items[idx].base_main, items[idx].min_main, items[idx].max_main)
+                        items[idx].frozen = true
+                    }
+                }
+                break
+            }
+
+            if std.f32.abs(total_violation) < 1.0e-4f32 {
+                for idx in s..e { items[idx].frozen = true }
+                break
+            }
+            for idx in s..e {
+                if !items[idx].frozen {
+                    if total_violation > 0.0f32 && items[idx].target_main <= items[idx].min_main + 1.0e-4f32 {
+                        items[idx].frozen = true
+                    } else if total_violation < 0.0f32 && items[idx].target_main >= items[idx].max_main - 1.0e-4f32 {
+                        items[idx].frozen = true
+                    }
+                }
+            }
+        }
+
+        let used_main = total_gaps
+        for idx in s..e {
+            used_main += items[idx].target_main + items[idx].margin_main_start + items[idx].margin_main_end
+        }
+        max_line_main = f32_max(max_line_main, used_main)
+    }
+
+    // 4. Determine cross size of each item and each line
+    let total_cross = 0.0f32
+    for li in 0u64..lines.len() {
+        let s = lines[li].start
+        let e = lines[li].end
+        let line_cross = 0.0f32
+        for idx in s..e {
+            let cid = items[idx].id
+            let kw: Option<f32> = if is_row { .Some(items[idx].target_main) } else { .None }
+            let kh: Option<f32> = if !is_row { .Some(items[idx].target_main) } else { .None }
+            let (cw, ch) = layout_node<M>(mut tree, cid, kw, kh, avail_inner_w, avail_inner_h, def_inner_w, def_inner_h, false, mut measurer)
+            let c_sz = if is_row { ch } else { cw }
+            items[idx].cross_size = c_sz
+            let outer_cross = c_sz + items[idx].margin_cross_start + items[idx].margin_cross_end
+            line_cross = f32_max(line_cross, outer_cross)
+        }
+        if lines.len() == 1u64 {
+            if def_cross is .Some(dc) {
+                line_cross = dc
+            }
+        }
+        lines[li].cross_size = line_cross
+        total_cross += line_cross
+    }
+    if lines.len() > 1u64 {
+        total_cross += cross_gap * (lines.len() - 1u64).to_f32()
+    }
+
+    // 5. Final container dimensions
+    let resolved_inner_main = match def_main { .Some(m) => m, .None => max_line_main }
+    let resolved_inner_cross = match def_cross { .Some(c) => c, .None => total_cross }
+    let final_w = match eff_w {
+        .Some(w) => w
+        .None => clamp_size((if is_row { resolved_inner_main } else { resolved_inner_cross }) + pb_h, min_w, max_w, pb_h)
+    }
+    let final_h = match eff_h {
+        .Some(h) => h
+        .None => clamp_size((if is_row { resolved_inner_cross } else { resolved_inner_main }) + pb_v, min_h, max_h, pb_v)
+    }
+    if !perform_layout {
+        return (final_w, final_h, final_w, final_h)
+    }
+
+    let inner_w = f32_max(final_w - pb_h, 0.0f32)
+    let inner_h = f32_max(final_h - pb_v, 0.0f32)
+    let inner_main = if is_row { inner_w } else { inner_h }
+    let inner_cross = if is_row { inner_h } else { inner_w }
+
+    // 6. Align-content (cross-axis line distribution)
+    let free_cross = inner_cross - total_cross
+    if (align_content == .Stretch || align_content == .Normal) && free_cross > 0.0f32 && lines.len() > 0u64 {
+        let extra = free_cross / lines.len().to_f32()
+        for li in 0u64..lines.len() {
+            lines[li].cross_size += extra
+        }
+        free_cross = 0.0f32
+    }
+    let (cross_start_off, cross_step_gap) = distribute_axis(align_content, free_cross, lines.len(), cross_gap)
+    let cur_cross = cross_start_off
+    if fw == .WrapReverse {
+        let li_i: i64 = lines.len().to_i64() - 1i64
+        while li_i >= 0i64 {
+            let li = li_i.to_u64()
+            lines[li].cross_pos = cur_cross
+            cur_cross += lines[li].cross_size + cross_step_gap
+            li_i -= 1i64
+        }
+    } else {
+        for li in 0u64..lines.len() {
+            lines[li].cross_pos = cur_cross
+            cur_cross += lines[li].cross_size + cross_step_gap
+        }
+    }
+
+    // 7. Stretch items & position each line's items, then perform final recursive layout
+    let content_max_x = padding.left + border.left
+    let content_max_y = padding.top + border.top
+    for li in 0u64..lines.len() {
+        let s = lines[li].start
+        let e = lines[li].end
+        let count = e - s
+        let line_cross = lines[li].cross_size
+        let line_cross_pos = lines[li].cross_pos
+        let total_gaps = if count > 1u64 { main_gap * (count - 1u64).to_f32() } else { 0.0f32 }
+        let used = total_gaps
+        let auto_margins: u64 = 0u64
+        for idx in s..e {
+            used += items[idx].target_main + items[idx].margin_main_start + items[idx].margin_main_end
+            if items[idx].margin_main_start_auto { auto_margins += 1u64 }
+            if items[idx].margin_main_end_auto { auto_margins += 1u64 }
+        }
+        let free_main = inner_main - used
+        let (main_off, step_gap) = if auto_margins > 0u64 && free_main > 0.0f32 {
+            let per = free_main / auto_margins.to_f32()
+            for idx in s..e {
+                if items[idx].margin_main_start_auto { items[idx].margin_main_start = per }
+                if items[idx].margin_main_end_auto { items[idx].margin_main_end = per }
+            }
+            (0.0f32, main_gap)
+        } else {
+            distribute_axis(justify_content, free_main, count, main_gap)
+        }
+
+        let cur_main = main_off
+        for k in 0u64..count {
+            let idx = if is_rev { e - 1u64 - k } else { s + k }
+            let m_start = if is_rev { items[idx].margin_main_end } else { items[idx].margin_main_start }
+            let m_end = if is_rev { items[idx].margin_main_start } else { items[idx].margin_main_end }
+            items[idx].main_pos = cur_main + m_start
+            cur_main += m_start + items[idx].target_main + m_end
+            if k + 1u64 < count { cur_main += step_gap }
+
+            // Stretch cross size if applicable
+            let cid = items[idx].id
+            let stretched_cross = if items[idx].cross_auto
+                && items[idx].align_self == .Stretch
+                && !items[idx].margin_cross_start_auto
+                && !items[idx].margin_cross_end_auto
+            {
+                let c_min = if is_row { tree.nodes[cid].style.min_height.resolve(.Some(inner_h)) } else { tree.nodes[cid].style.min_width.resolve(.Some(inner_w)) }
+                let c_max = if is_row { tree.nodes[cid].style.max_height.resolve(.Some(inner_h)) } else { tree.nodes[cid].style.max_width.resolve(.Some(inner_w)) }
+                clamp_size(line_cross - items[idx].margin_cross_start - items[idx].margin_cross_end, c_min, c_max, 0.0f32)
+            } else {
+                items[idx].cross_size
+            }
+            let kw = if is_row { Option<f32>.Some(items[idx].target_main) } else { Option<f32>.Some(stretched_cross) }
+            let kh = if is_row { Option<f32>.Some(stretched_cross) } else { Option<f32>.Some(items[idx].target_main) }
+            let (final_cw, final_ch) = layout_node<M>(
+                mut tree,
+                cid,
+                kw,
+                kh,
+                AvailableSpace.Definite(inner_w),
+                AvailableSpace.Definite(inner_h),
+                .Some(inner_w),
+                .Some(inner_h),
+                true,
+                mut measurer,
+            )
+            let actual_cross = if is_row { final_ch } else { final_cw }
+            let free_item_cross = line_cross - actual_cross - items[idx].margin_cross_start - items[idx].margin_cross_end
+            let cross_off = if items[idx].margin_cross_start_auto && items[idx].margin_cross_end_auto && free_item_cross > 0.0f32 {
+                items[idx].margin_cross_start + free_item_cross * 0.5f32
+            } else if items[idx].margin_cross_start_auto && free_item_cross > 0.0f32 {
+                items[idx].margin_cross_start + free_item_cross
+            } else if items[idx].margin_cross_end_auto {
+                items[idx].margin_cross_start
+            } else {
+                match items[idx].align_self {
+                    .End => items[idx].margin_cross_start + free_item_cross
+                    .Center => items[idx].margin_cross_start + free_item_cross * 0.5f32
+                    _ => items[idx].margin_cross_start
+                }
+            }
+            let cx = border.left + padding.left + (if is_row { items[idx].main_pos } else { line_cross_pos + cross_off })
+            let cy = border.top + padding.top + (if is_row { line_cross_pos + cross_off } else { items[idx].main_pos })
+            tree.nodes[cid].layout.x = cx
+            tree.nodes[cid].layout.y = cy
+
+            let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(inner_w))
+            let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(inner_w))
+            content_max_x = f32_max(content_max_x, cx + final_cw + mr)
+            content_max_y = f32_max(content_max_y, cy + final_ch + mb)
+        }
+    }
+    (final_w, final_h, content_max_x + padding.right, content_max_y + padding.bottom)
+}
+
+// ---------------------------------------------------------------------------
+// Block Solver (`display: block`)
+// ---------------------------------------------------------------------------
+
+priv fn layout_block<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    id: u64,
+    eff_w: Option<f32>,
+    eff_h: Option<f32>,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+    min_w: Option<f32>,
+    max_w: Option<f32>,
+    min_h: Option<f32>,
+    max_h: Option<f32>,
+    padding: ResolvedEdges,
+    border: ResolvedEdges,
+    perform_layout: bool,
+    mut measurer: M,
+) -> (f32, f32, f32, f32) {
+    let pb_h = padding.horiz() + border.horiz()
+    let pb_v = padding.vert() + border.vert()
+    let def_inner_w: Option<f32> = match eff_w {
+        .Some(w) => .Some(f32_max(w - pb_h, 0.0f32))
+        .None => match avail_w {
+            .Definite(w) => .Some(f32_max(w - pb_h, 0.0f32))
+            _ => .None
+        }
+    }
+    let def_inner_h: Option<f32> = match eff_h { .Some(h) => .Some(f32_max(h - pb_v, 0.0f32)), .None => .None }
+
+    let cur_y = 0.0f32
+    let max_x = 0.0f32
+    let n = tree.nodes[id].children.len()
+    for ci in 0u64..n {
+        let cid = tree.nodes[id].children[ci]
+        if tree.nodes[cid].style.display == .None {
+            if perform_layout { zero_subtree(mut tree, cid) }
+            continue
+        }
+        if tree.nodes[cid].style.position == .Absolute { continue }
+        let ml_auto = tree.nodes[cid].style.margin.left == .Auto
+        let mr_auto = tree.nodes[cid].style.margin.right == .Auto
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(def_inner_w)
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(def_inner_w)
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(def_inner_w)
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(def_inner_w)
+
+        let child_style_w = tree.nodes[cid].style.width.resolve(def_inner_w)
+        let kw: Option<f32> = match child_style_w {
+            .Some(w) => .Some(w)
+            .None => match def_inner_w {
+                .Some(iw) => .Some(f32_max(iw - ml - mr, 0.0f32))
+                .None => .None
+            }
+        }
+        let aw = match def_inner_w { .Some(iw) => AvailableSpace.Definite(f32_max(iw - ml - mr, 0.0f32)), .None => avail_w }
+        let (cw, ch) = layout_node<M>(mut tree, cid, kw, .None, aw, avail_h, def_inner_w, def_inner_h, perform_layout, mut measurer)
+        if perform_layout {
+            let iw = match def_inner_w { .Some(v) => v, .None => cw + ml + mr }
+            let free = f32_max(iw - cw - ml - mr, 0.0f32)
+            let x_off = if ml_auto && mr_auto { free * 0.5f32 }
+                else if ml_auto { free }
+                else { ml }
+            tree.nodes[cid].layout.x = border.left + padding.left + x_off
+            tree.nodes[cid].layout.y = border.top + padding.top + cur_y + mt
+        }
+        max_x = f32_max(max_x, cw + ml + mr)
+        cur_y += mt + ch + mb
+    }
+    let final_w = match eff_w { .Some(w) => w, .None => clamp_size(max_x + pb_h, min_w, max_w, pb_h) }
+    let final_h = match eff_h { .Some(h) => h, .None => clamp_size(cur_y + pb_v, min_h, max_h, pb_v) }
+    (final_w, final_h, border.left + padding.left + max_x + padding.right, border.top + padding.top + cur_y + padding.bottom)
+}
+
+// ---------------------------------------------------------------------------
+// Grid Solver (`display: grid`)
+// ---------------------------------------------------------------------------
+
+priv struct GridItem {
+    id: u64
+    col_start: u64
+    col_end: u64
+    row_start: u64
+    row_end: u64
+}
+
+priv fn resolve_grid_span(start: GridPlacement, end: GridPlacement, explicit_count: u64) -> (Option<u64>, u64) {
+    let span: u64 = 1u64
+    let pos: Option<u64> = .None
+    match start {
+        .Line(n) => {
+            let idx = if n > 0i16 {
+                (n - 1i16).to_u64()
+            } else {
+                let total = explicit_count.to_i64() + 1i64 + n.to_i64()
+                if total < 0i64 { 0u64 } else { total.to_u64() }
+            }
+            pos = .Some(idx)
+        }
+        .Span(k) => { span = k.to_u64() }
+        .Auto => {}
+    }
+    match end {
+        .Line(n) => {
+            let e_idx = if n > 0i16 {
+                (n - 1i16).to_u64()
+            } else {
+                let total = explicit_count.to_i64() + 1i64 + n.to_i64()
+                if total < 0i64 { 0u64 } else { total.to_u64() }
+            }
+            match pos {
+                .Some(s_idx) => {
+                    if e_idx > s_idx { span = e_idx - s_idx } else { span = 1u64 }
+                }
+                .None => {
+                    if e_idx >= span { pos = .Some(e_idx - span) } else { pos = .Some(0u64) }
+                }
+            }
+        }
+        .Span(k) => { span = k.to_u64() }
+        .Auto => {}
+    }
+    (pos, if span == 0u64 { 1u64 } else { span })
+}
+
+priv fn grid_cell_free(occ: Vec<bool>, cols: u64, r0: u64, r1: u64, c0: u64, c1: u64) -> bool {
+    for r in r0..r1 {
+        for c in c0..c1 {
+            let idx = r * cols + c
+            if idx < occ.len() && occ[idx] { return false }
+        }
+    }
+    true
+}
+
+priv fn grid_mark_occ(mut occ: Vec<bool>, cols: u64, r0: u64, r1: u64, c0: u64, c1: u64) {
+    let needed = r1 * cols
+    while occ.len() < needed { occ.push(false) }
+    for r in r0..r1 {
+        for c in c0..c1 {
+            occ[r * cols + c] = true
+        }
+    }
+}
+
+priv fn layout_grid<M: MeasureCallback>(
+    mut tree: LayoutTree,
+    id: u64,
+    eff_w: Option<f32>,
+    eff_h: Option<f32>,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+    min_w: Option<f32>,
+    max_w: Option<f32>,
+    min_h: Option<f32>,
+    max_h: Option<f32>,
+    padding: ResolvedEdges,
+    border: ResolvedEdges,
+    perform_layout: bool,
+    mut measurer: M,
+) -> (f32, f32, f32, f32) {
+    let pb_h = padding.horiz() + border.horiz()
+    let pb_v = padding.vert() + border.vert()
+    let def_inner_w: Option<f32> = match eff_w { .Some(w) => .Some(f32_max(w - pb_h, 0.0f32)), .None => .None }
+    let def_inner_h: Option<f32> = match eff_h { .Some(h) => .Some(f32_max(h - pb_v, 0.0f32)), .None => .None }
+    let gap_c = f32_max(tree.nodes[id].style.gap_col.resolve_opt(def_inner_w), 0.0f32)
+    let gap_r = f32_max(tree.nodes[id].style.gap_row.resolve_opt(def_inner_h), 0.0f32)
+
+    let exp_cols = tree.nodes[id].style.grid_template_columns.len()
+    let exp_rows = tree.nodes[id].style.grid_template_rows.len()
+    let num_cols: u64 = if exp_cols > 0u64 { exp_cols } else { 1u64 }
+    let num_rows: u64 = exp_rows
+
+    // Collect in-flow items & compute grid cell placement
+    let items = Vec.new<GridItem>()
+    let n = tree.nodes[id].children.len()
+    // First determine max column count needed by explicit placements
+    for ci in 0u64..n {
+        let cid = tree.nodes[id].children[ci]
+        if tree.nodes[cid].style.display == .None || tree.nodes[cid].style.position == .Absolute { continue }
+        let (c_pos, c_span) = resolve_grid_span(tree.nodes[cid].style.grid_column_start, tree.nodes[cid].style.grid_column_end, num_cols)
+        let needed_c = match c_pos { .Some(c) => c + c_span, .None => c_span }
+        if needed_c > num_cols { num_cols = needed_c }
+    }
+
+    let occ = Vec.new<bool>()
+    let cursor_r: u64 = 0u64
+    let cursor_c: u64 = 0u64
+    for ci in 0u64..n {
+        let cid = tree.nodes[id].children[ci]
+        if tree.nodes[cid].style.display == .None {
+            if perform_layout { zero_subtree(mut tree, cid) }
+            continue
+        }
+        if tree.nodes[cid].style.position == .Absolute { continue }
+        let (c_pos, c_span) = resolve_grid_span(tree.nodes[cid].style.grid_column_start, tree.nodes[cid].style.grid_column_end, num_cols)
+        let (r_pos, r_span) = resolve_grid_span(tree.nodes[cid].style.grid_row_start, tree.nodes[cid].style.grid_row_end, u64_max(num_rows, 1u64))
+
+        let (rs, cs) = match (r_pos, c_pos) {
+            (.Some(r), .Some(c)) => (r, c)
+            (.Some(r), .None) => {
+                let c: u64 = 0u64
+                while c + c_span <= num_cols && !grid_cell_free(occ, num_cols, r, r + r_span, c, c + c_span) {
+                    c += 1u64
+                }
+                if c + c_span > num_cols { c = 0u64 }
+                (r, c)
+            }
+            (.None, .Some(c)) => {
+                let r: u64 = 0u64
+                while !grid_cell_free(occ, num_cols, r, r + r_span, c, c + c_span) {
+                    r += 1u64
+                }
+                (r, c)
+            }
+            (.None, .None) => {
+                let r = cursor_r
+                let c = cursor_c
+                loop {
+                    if c + c_span > num_cols {
+                        c = 0u64
+                        r += 1u64
+                    }
+                    if grid_cell_free(occ, num_cols, r, r + r_span, c, c + c_span) {
+                        break
+                    }
+                    c += 1u64
+                }
+                cursor_r = r
+                cursor_c = c + c_span
+                if cursor_c >= num_cols {
+                    cursor_c = 0u64
+                    cursor_r += 1u64
+                }
+                (r, c)
+            }
+        }
+        grid_mark_occ(mut occ, num_cols, rs, rs + r_span, cs, cs + c_span)
+        if rs + r_span > num_rows { num_rows = rs + r_span }
+        items.push(GridItem { id: cid, col_start: cs, col_end: cs + c_span, row_start: rs, row_end: rs + r_span })
+    }
+    if num_rows == 0u64 { num_rows = 1u64 }
+
+    // Track specifications (extend explicit templates with Auto)
+    let col_specs = Vec.with_capacity<GridTrack>(num_cols)
+    for c in 0u64..num_cols {
+        if c < exp_cols { col_specs.push(tree.nodes[id].style.grid_template_columns[c]) }
+        else { col_specs.push(.Auto) }
+    }
+    let row_specs = Vec.with_capacity<GridTrack>(num_rows)
+    for r in 0u64..num_rows {
+        if r < exp_rows { row_specs.push(tree.nodes[id].style.grid_template_rows[r]) }
+        else { row_specs.push(.Auto) }
+    }
+
+    // 1. Size columns
+    let col_sizes = Vec.filled<f32>(num_cols, 0.0f32)
+    let col_fr_sum = 0.0f32
+    let col_fixed_sum = if num_cols > 1u64 { gap_c * (num_cols - 1u64).to_f32() } else { 0.0f32 }
+    for c in 0u64..num_cols {
+        match col_specs[c] {
+            .Px(px) => { col_sizes[c] = f32_max(px, 0.0f32); col_fixed_sum += col_sizes[c] }
+            .Pct(p) => {
+                let sz = match def_inner_w { .Some(w) => f32_max(p * w, 0.0f32), .None => 0.0f32 }
+                col_sizes[c] = sz
+                col_fixed_sum += sz
+            }
+            .Fr(f) => { col_fr_sum += f }
+            .Auto => {}
+        }
+    }
+    // Intrinsic column widths from single-column items on Auto tracks
+    for ii in 0u64..items.len() {
+        let it = items[ii]
+        if it.col_end - it.col_start == 1u64 && col_specs[it.col_start] == .Auto {
+            let cid = it.id
+            let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(def_inner_w)
+            let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(def_inner_w)
+            let (cw, _) = layout_node<M>(mut tree, cid, .None, .None, AvailableSpace.MaxContent, avail_h, def_inner_w, def_inner_h, false, mut measurer)
+            col_sizes[it.col_start] = f32_max(col_sizes[it.col_start], cw + ml + mr)
+        }
+    }
+    for c in 0u64..num_cols {
+        if col_specs[c] == .Auto { col_fixed_sum += col_sizes[c] }
+    }
+    if col_fr_sum > 0.0f32 {
+        let avail_col_w = match def_inner_w { .Some(w) => w, .None => match avail_w { .Definite(w) => f32_max(w - pb_h, 0.0f32), _ => col_fixed_sum } }
+        let rem = f32_max(avail_col_w - col_fixed_sum, 0.0f32)
+        for c in 0u64..num_cols {
+            if col_specs[c] is .Fr(f) {
+                col_sizes[c] = rem * (f / col_fr_sum)
+            }
+        }
+    }
+
+    // Compute column x offsets
+    let col_pos = Vec.filled<f32>(num_cols, 0.0f32)
+    let total_col_w = 0.0f32
+    for c in 0u64..num_cols {
+        col_pos[c] = total_col_w
+        total_col_w += col_sizes[c]
+        if c + 1u64 < num_cols { total_col_w += gap_c }
+    }
+
+    // 2. Size rows (using resolved column span widths!)
+    let row_sizes = Vec.filled<f32>(num_rows, 0.0f32)
+    let row_fr_sum = 0.0f32
+    let row_fixed_sum = if num_rows > 1u64 { gap_r * (num_rows - 1u64).to_f32() } else { 0.0f32 }
+    for r in 0u64..num_rows {
+        match row_specs[r] {
+            .Px(px) => { row_sizes[r] = f32_max(px, 0.0f32); row_fixed_sum += row_sizes[r] }
+            .Pct(p) => {
+                let sz = match def_inner_h { .Some(h) => f32_max(p * h, 0.0f32), .None => 0.0f32 }
+                row_sizes[r] = sz
+                row_fixed_sum += sz
+            }
+            .Fr(f) => { row_fr_sum += f }
+            .Auto => {}
+        }
+    }
+    for ii in 0u64..items.len() {
+        let it = items[ii]
+        if it.row_end - it.row_start == 1u64 && row_specs[it.row_start] == .Auto {
+            let cid = it.id
+            let cell_w = col_pos[it.col_end - 1u64] + col_sizes[it.col_end - 1u64] - col_pos[it.col_start]
+            let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cell_w))
+            let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cell_w))
+            let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cell_w))
+            let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(cell_w))
+            let j_eff = effective_align(tree.nodes[cid].style.justify_self, tree.nodes[id].style.justify_items)
+            let kw: Option<f32> = match tree.nodes[cid].style.width.resolve(.Some(cell_w)) {
+                .Some(w) => .Some(w)
+                .None => if j_eff == .Stretch { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
+            }
+            let (_, ch) = layout_node<M>(mut tree, cid, kw, .None, AvailableSpace.Definite(f32_max(cell_w - ml - mr, 0.0f32)), avail_h, .Some(cell_w), def_inner_h, false, mut measurer)
+            row_sizes[it.row_start] = f32_max(row_sizes[it.row_start], ch + mt + mb)
+        }
+    }
+    for r in 0u64..num_rows {
+        if row_specs[r] == .Auto { row_fixed_sum += row_sizes[r] }
+    }
+    if row_fr_sum > 0.0f32 {
+        let avail_row_h = match def_inner_h { .Some(h) => h, .None => match avail_h { .Definite(h) => f32_max(h - pb_v, 0.0f32), _ => row_fixed_sum } }
+        let rem = f32_max(avail_row_h - row_fixed_sum, 0.0f32)
+        for r in 0u64..num_rows {
+            if row_specs[r] is .Fr(f) {
+                row_sizes[r] = rem * (f / row_fr_sum)
+            }
+        }
+    }
+
+    let row_pos = Vec.filled<f32>(num_rows, 0.0f32)
+    let total_row_h = 0.0f32
+    for r in 0u64..num_rows {
+        row_pos[r] = total_row_h
+        total_row_h += row_sizes[r]
+        if r + 1u64 < num_rows { total_row_h += gap_r }
+    }
+
+    let final_w = match eff_w { .Some(w) => w, .None => clamp_size(total_col_w + pb_h, min_w, max_w, pb_h) }
+    let final_h = match eff_h { .Some(h) => h, .None => clamp_size(total_row_h + pb_v, min_h, max_h, pb_v) }
+    if !perform_layout {
+        return (final_w, final_h, final_w, final_h)
+    }
+
+    let inner_w = f32_max(final_w - pb_h, 0.0f32)
+    let inner_h = f32_max(final_h - pb_v, 0.0f32)
+    let (jc_off, _) = distribute_axis(tree.nodes[id].style.justify_content, inner_w - total_col_w, 1u64, 0.0f32)
+    let (ac_off, _) = distribute_axis(tree.nodes[id].style.align_content, inner_h - total_row_h, 1u64, 0.0f32)
+    let content_max_x = border.left + padding.left
+    let content_max_y = border.top + padding.top
+
+    for ii in 0u64..items.len() {
+        let it = items[ii]
+        let cid = it.id
+        let cell_x = col_pos[it.col_start]
+        let cell_y = row_pos[it.row_start]
+        let cell_w = col_pos[it.col_end - 1u64] + col_sizes[it.col_end - 1u64] - cell_x
+        let cell_h = row_pos[it.row_end - 1u64] + row_sizes[it.row_end - 1u64] - cell_y
+
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cell_w))
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cell_w))
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cell_w))
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(cell_w))
+
+        let j_eff = effective_align(tree.nodes[cid].style.justify_self, tree.nodes[id].style.justify_items)
+        let a_eff = effective_align(tree.nodes[cid].style.align_self, tree.nodes[id].style.align_items)
+        let kw: Option<f32> = match tree.nodes[cid].style.width.resolve(.Some(cell_w)) {
+            .Some(w) => .Some(w)
+            .None => if j_eff == .Stretch { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
+        }
+        let kh: Option<f32> = match tree.nodes[cid].style.height.resolve(.Some(cell_h)) {
+            .Some(h) => .Some(h)
+            .None => if a_eff == .Stretch { .Some(f32_max(cell_h - mt - mb, 0.0f32)) } else { .None }
+        }
+        let (cw, ch) = layout_node<M>(
+            mut tree,
+            cid,
+            kw,
+            kh,
+            AvailableSpace.Definite(f32_max(cell_w - ml - mr, 0.0f32)),
+            AvailableSpace.Definite(f32_max(cell_h - mt - mb, 0.0f32)),
+            .Some(cell_w),
+            .Some(cell_h),
+            true,
+            mut measurer,
+        )
+        let dx = match j_eff {
+            .End => f32_max(cell_w - cw - ml - mr, 0.0f32)
+            .Center => f32_max(cell_w - cw - ml - mr, 0.0f32) * 0.5f32
+            _ => 0.0f32
+        }
+        let dy = match a_eff {
+            .End => f32_max(cell_h - ch - mt - mb, 0.0f32)
+            .Center => f32_max(cell_h - ch - mt - mb, 0.0f32) * 0.5f32
+            _ => 0.0f32
+        }
+        let cx = border.left + padding.left + jc_off + cell_x + ml + dx
+        let cy = border.top + padding.top + ac_off + cell_y + mt + dy
+        tree.nodes[cid].layout.x = cx
+        tree.nodes[cid].layout.y = cy
+        content_max_x = f32_max(content_max_x, cx + cw + mr)
+        content_max_y = f32_max(content_max_y, cy + ch + mb)
+    }
+    (final_w, final_h, content_max_x + padding.right, content_max_y + padding.bottom)
+}

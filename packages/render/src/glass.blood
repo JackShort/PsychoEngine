@@ -1,0 +1,737 @@
+/// Glass single transmittance, frosted glass haze & dual-Gaussian blur mip chain,
+/// back-to-front solid-glass and multi-body glass sorting (including streamed cell pages),
+/// and polished sky/ground reflections with terrain relief packed behind `cluster_words`.
+///
+/// 1:1 pure-Venom port of `origin/main` (`8cb8a1e02`) commits:
+/// - `fd4a51ac2`: Count what glass holds back once, and let polished glass through
+/// - `8554a6668`: Give frosted glass its true haze and blur
+/// - `6d5377764`: Draw panes and solids of glass from back to front
+/// - `b9a85792b`: Draw glass of several bodies in streamed cells from back to front
+/// - `8038fade8`: Let polished surfaces mirror the sky and the ground
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 1. WGSL Lockstep Constants (`main.wgsl`, `trace.wgsl`, `visual.rs`, `relief.rs`)
+// ---------------------------------------------------------------------------
+
+/// `custom_mat.z` flag bits locked to `shaders/main.wgsl` & `visual.rs`.
+pub const OBJ_FLAG_NO_DECALS: u32  = 16_777_216u32 // 1 << 24
+pub const OBJ_FLAG_FAR_FACES: u32  = 33_554_432u32 // 1 << 25
+pub const OBJ_FLAG_NEAR_FACES: u32 = 67_108_864u32 // 1 << 26
+
+/// Thin pane marker offset in `Object.response.w` (`visual.rs::PANE`).
+pub const GLASS_PANE_OFFSET: f32  = 0.375f32
+/// Minimum projected pixel size for splitting multi-body glass pieces (`visual.rs::BODY_PX`).
+pub const GLASS_BODY_PX: f32      = 24.0f32
+/// Maximum connected bodies drawn separately per glass piece (`art::visual::bodies::MOST`).
+pub const GLASS_MAX_BODIES: u64   = 32u64
+/// Maximum triangles examined for connected-body splitting (`art::visual::bodies::TRIANGLES`).
+pub const GLASS_MAX_TRIANGLES: u64 = 20_000u64
+
+/// Exact word offset where terrain relief samples begin inside `cluster_words`
+/// (`lighting/relief.rs::FIRST`, locked to `shaders/trace.wgsl::FLOOR_WORDS = 474304u`).
+pub const DECAL_LINK_WORDS: u64    = 2016u64 * 2u64
+pub const DECAL_TOTAL_WORDS: u64   = DECAL_GRID_WORDS + DECAL_MAX * DECAL_ROW_WORDS + DECAL_LINK_WORDS
+pub const CLUSTER_TOTAL_WORDS: u64 = CLUSTER_MAX_CELLS + CLUSTER_POOL
+pub const FLOOR_WORDS_OFFSET: u32  = (CLUSTER_TOTAL_WORDS + DECAL_TOTAL_WORDS + SHADOW_OVERFLOW_WORDS).to_u32()
+pub const FLOOR_CELLS: u32         = 16_641u32 // 129 * 129
+pub const FLOOR_OPEN_GROUND: f32   = 65_536.0f32
+pub const MIRRORED_GROUND_REACH: f32 = 400.0f32
+pub const OPEN_SKY_LIMITS: [f32; 2]    = [0.1f32, 0.4f32]
+pub const OPEN_UNSEEN_LIMITS: [f32; 2] = [0.5f32, 0.9f32]
+
+// ---------------------------------------------------------------------------
+// 2. Single-Transmittance Glass & Frosted Haze / Blur (`fd4a51ac2`, `8554a6668`)
+//    Locked to `shaders/main.wgsl::{coating, pane_haze, pane_share, pane_alpha, pane_glow}`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CoatingParams {
+    pub family: u32
+    pub weight: f32
+    pub rough: f32
+    pub reflectance: f32
+}
+
+/// Decodes packed coating bits (`main.wgsl::coating`).
+@deterministic
+pub fn decode_coating(bits: u32) -> CoatingParams {
+    let ior = 1.0f32 + 1.5f32 * ((bits >> 25u32) & 127u32).to_f32() / 127.0f32
+    let r0 = (ior - 1.0f32) / (ior + 1.0f32)
+    CoatingParams {
+        family: (bits >> 8u32) & 7u32
+        weight: ((bits >> 11u32) & 127u32).to_f32() / 127.0f32
+        rough: ((bits >> 18u32) & 127u32).to_f32() / 127.0f32
+        reflectance: r0 * r0
+    }
+}
+
+/// Share of light internally scattered as matte haze per rough glass face (`main.wgsl::pane_haze`, `8554a6668`).
+@deterministic
+pub fn pane_haze(rough: f32, nov: f32) -> f32 {
+    let r2 = rough * rough
+    let q = r2 / pe_math.f32_max(nov, 0.2f32)
+    let x = q * q
+    0.22f32 * x / (x + 0.28f32)
+}
+
+/// Per-face opacity share (`main.wgsl::pane_share`, `fd4a51ac2` / `8554a6668`).
+@deterministic
+pub fn pane_share(layer: CoatingParams, nov: f32, lost: f32) -> f32 {
+    let one_m = 1.0f32 - pe_math.f32_clamp(nov, 0.0f32, 1.0f32)
+    let p5 = one_m * one_m * one_m * one_m * one_m
+    let fresnel = layer.reflectance + (1.0f32 - layer.reflectance) * p5
+    1.0f32 - layer.weight * (1.0f32 - fresnel) * (1.0f32 - lost)
+}
+
+/// How opaque one face of glass is: Fresnel reflection plus rough-glass haze (`main.wgsl::pane_alpha`).
+@deterministic
+pub fn pane_alpha(layer: CoatingParams, nov: f32) -> f32 {
+    pane_share(layer, nov, pane_haze(layer.rough, nov))
+}
+
+/// Share of self-emission shown by a glass face (`main.wgsl::pane_glow`, `path_surface.wgsl`, `8554a6668`).
+@deterministic
+pub fn pane_glow(layer: CoatingParams, nov: f32) -> f32 {
+    pane_share(layer, nov, 0.055f32 + 0.19f32 * layer.rough)
+}
+
+/// Single-transmittance face accounting (`fd4a51ac2`, `8554a6668`, `main.wgsl::see_through`).
+@derive(Copy, Eq, Show)
+pub struct GlassFaceResult {
+    pub near_alpha: f32
+    pub far_alpha: f32
+    pub combined_cover: f32
+    pub hidden_behind: f32
+    pub haze_share: f32
+}
+
+/// Evaluates front and back face opacity for a glass pane so matte body light is counted
+/// only once (`fd4a51ac2`) and frosted blur hides underlying crisp reflections/GI (`8554a6668`).
+@deterministic
+pub fn eval_glass_single_transmittance(
+    layer: CoatingParams,
+    open_alpha: f32,
+    nov: f32,
+    blur_soft: f32,
+) -> GlassFaceResult {
+    let p_near = pane_alpha(layer, nov)
+    let clear_back = CoatingParams {
+        family: 2u32, weight: 1.0f32, rough: layer.rough, reflectance: layer.reflectance
+    }
+    let near_alpha = open_alpha * p_near
+    let far_alpha = open_alpha * pane_alpha(clear_back, nov)
+    let combined_cover = 1.0f32 - (1.0f32 - near_alpha) * (1.0f32 - far_alpha)
+    let s = pe_math.f32_clamp(blur_soft, 0.0f32, 1.0f32)
+    let hidden_behind = combined_cover + (1.0f32 - combined_cover) * s
+    GlassFaceResult {
+        near_alpha
+        far_alpha
+        combined_cover
+        hidden_behind
+        haze_share: pane_haze(layer.rough, nov)
+    }
+}
+
+/// Computes the refraction mip chain level count (`render.rs::Targets::scene_copy`, `8554a6668`).
+/// Down to a few texels so frosted glass blurs cleanly across the picture.
+@deterministic
+pub fn refraction_scene_mip_levels(width: u32, height: u32) -> u32 {
+    let small = if width < height { width } else { height }
+    if small <= 2u32 { return 1u32 }
+    let lg = 0u32
+    let v = small
+    while v > 1u32 {
+        v = v >> 1u32
+        lg += 1u32
+    }
+    if lg > 2u32 { lg - 1u32 } else { 1u32 }
+}
+
+/// Dual-Gaussian frosted blur radii and sample split (`main.wgsl::refraction`, `8554a6668`).
+@derive(Copy, Eq, Show)
+pub struct FrostedBlurSplit {
+    pub inner_sigma_px: f32
+    pub outer_sigma_px: f32
+    pub inner_taps: u32
+    pub outer_taps: u32
+    pub soft: f32
+}
+
+@deterministic
+pub fn frosted_blur_split(rough: f32, focal_px: f32, beyond_share: f32, frame_h: f32, reads: u32) -> FrostedBlurSplit {
+    let grain = rough * rough
+    let widest = 0.835f32 * grain / (1.0f32 + 0.85f32 * grain * grain) * focal_px
+    let max_spread = 0.25f32 * frame_h
+    let middle = pe_math.f32_min(widest * pe_math.f32_clamp(beyond_share, 0.0f32, 1.0f32), max_spread)
+    if middle <= 0.4f32 {
+        return FrostedBlurSplit { inner_sigma_px: 0.0f32, outer_sigma_px: 0.0f32, inner_taps: 1u32, outer_taps: 0u32, soft: 0.0f32 }
+    }
+    let raw_wide = (5u32 * reads + 7u32) / 8u32
+    let wide = if raw_wide < 4u32 { 4u32 } else if raw_wide > 8u32 { 8u32 } else { raw_wide }
+    let inner = if reads > wide { reads - wide } else { 1u32 }
+    let t = pe_math.f32_clamp((middle - 0.4f32) / 2.6f32, 0.0f32, 1.0f32)
+    let soft = t * t * (3.0f32 - 2.0f32 * t)
+    FrostedBlurSplit {
+        inner_sigma_px: 0.65f32 * middle
+        outer_sigma_px: 1.80f32 * middle
+        inner_taps: inner
+        outer_taps: wide
+        soft
+    }
+}
+
+/// `pe-gpu-abi` pipelines for frosted glass mip-chain generation (`scene_first` + `scene_level`, `8554a6668`).
+pub struct RefractionMipPipelines {
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub first_pipe: pe_gpu_abi.RenderPipeline
+    pub level_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn RefractionMipPipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+) -> RefractionMipPipelines fails { pe_gpu_abi.AbiError } {
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32
+            visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+            kind: pe_gpu_abi.RES_BUFFER
+            aux: 0u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id
+            offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32()
+        },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(REFRACTION_MIP_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_refraction_mips", wgsl)?
+    let desc = gpu.RenderPipelineDesc {
+        color_format: .Rgba16Float
+        depth_format: .None
+        vertex_stride: 0u32
+        cull: .None
+        depth_write: false
+        depth_compare: .Always
+        alpha_blend: false
+        samples: 1u32
+    }
+    let first_pipe = device.create_render_pipeline(pipe_layout.id, sm, "fullscreen", "scene_first", desc, true)?
+    let level_pipe = device.create_render_pipeline(pipe_layout.id, sm, "fullscreen", "scene_level", desc, true)?
+    RefractionMipPipelines { bgl, pipe_layout, bg, first_pipe, level_pipe }
+}
+
+/// Encodes `scene_first` (level 1, writing mean depth into alpha) followed by `scene_level`
+/// (levels `2..levels`) for frosted glass refraction (`render.rs::prepare_refraction`, `8554a6668`).
+pub fn encode_refraction_scene_levels(
+    rp: RefractionMipPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    level_views: [u32],
+    width: u32,
+    height: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    let lw = width
+    let lh = height
+    for k in 0u64..level_views.len() {
+        lw = if lw > 1u32 { lw / 2u32 } else { 1u32 }
+        lh = if lh > 1u32 { lh / 2u32 } else { 1u32 }
+        enc.begin_render_pass("refraction_scene_level", pe_gpu_abi.RenderPassDesc {
+            color_view: level_views[k]
+            color_load: .Clear
+            clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+            depth_view: 0u32
+            depth_load: .Load
+            depth_clear: 0.0f32
+        })
+        enc.set_render_pipeline(if k == 0u64 { rp.first_pipe } else { rp.level_pipe })
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, rp.bg, no_dyn)
+        enc.set_viewport(0.0f32, 0.0f32, lw.to_f32(), lh.to_f32(), 0.0f32, 1.0f32)
+        enc.draw(3u32, 1u32, 0u32, 0u32)
+        enc.end_render_pass()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Connected Glass Body Splitting & Back-to-Front Sorting (`6d5377764`, `b9a85792b`)
+//    Port of `crates/art/src/visual/bodies.rs` & `crates/render/src/{visual,visual_pages}.rs`
+// ---------------------------------------------------------------------------
+
+/// One connected body within a glass piece (`art::visual::bodies::Body`).
+@derive(Copy, Eq, Show)
+pub struct GlassBody {
+    pub middle: pe_math.Vec3
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+    pub first: u32
+    pub count: u32
+    pub depth_m: f32
+    pub is_thin_pane: bool
+}
+
+priv fn uf_find(mut up: Vec<u32>, start: u32) -> u32 {
+    let i = start
+    while up[i.to_u64()] != i {
+        let p = up[i.to_u64()]
+        up[i.to_u64()] = up[p.to_u64()]
+        i = up[i.to_u64()]
+    }
+    i
+}
+
+@deterministic
+priv fn quant_key(p: pe_math.Vec3, lo: pe_math.Vec3, inv_cell: f32) -> (i32, i32, i32) {
+    let q = |v: f32| -> i32 {
+        let fl = std.f32.floor(v)
+        if v - fl >= 0.5f32 { (fl + 1.0f32).to_i32() } else { fl.to_i32() }
+    }
+    (q((p.x - lo.x) * inv_cell), q((p.y - lo.y) * inv_cell), q((p.z - lo.z) * inv_cell))
+}
+
+@deterministic
+priv fn aabb_contains(outer_lo: pe_math.Vec3, outer_hi: pe_math.Vec3, inner_lo: pe_math.Vec3, inner_hi: pe_math.Vec3) -> bool {
+    outer_lo.x <= inner_lo.x && outer_lo.y <= inner_lo.y && outer_lo.z <= inner_lo.z
+        && outer_hi.x >= inner_hi.x && outer_hi.y >= inner_hi.y && outer_hi.z >= inner_hi.z
+}
+
+priv struct RawBodyGroup {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+    pub tris: Vec<u32>
+}
+
+/// Splits a glass mesh into connected bodies (`art::visual::bodies::split`, `6d5377764` + `b9a85792b`).
+/// Returns `(bodies, reordered_indices)`: `reordered_indices` is empty when every body already
+/// occupies one contiguous index run (e.g., cooked streamed cell pages!).
+/// Returns `None` when triangle count exceeds `GLASS_MAX_TRIANGLES` or bodies exceed `GLASS_MAX_BODIES`.
+pub fn split_glass_bodies(
+    positions: [pe_math.Vec3],
+    indices: [u32],
+) -> Option<(Vec<GlassBody>, Vec<u32>)> {
+    let tri_count = indices.len() / 3u64
+    if tri_count == 0u64 || tri_count > GLASS_MAX_TRIANGLES || (indices.len() % 3u64) != 0u64 {
+        return .None
+    }
+    for i in 0u64..indices.len() {
+        if indices[i].to_u64() >= positions.len() { return .None }
+    }
+    let all_lo = positions[indices[0u64].to_u64()]
+    let all_hi = all_lo
+    for i in 1u64..indices.len() {
+        let p = positions[indices[i].to_u64()]
+        all_lo = pe_math.Vec3.new(pe_math.f32_min(all_lo.x, p.x), pe_math.f32_min(all_lo.y, p.y), pe_math.f32_min(all_lo.z, p.z))
+        all_hi = pe_math.Vec3.new(pe_math.f32_max(all_hi.x, p.x), pe_math.f32_max(all_hi.y, p.y), pe_math.f32_max(all_hi.z, p.z))
+    }
+    let ext = all_hi.sub(all_lo)
+    let max_e = pe_math.f32_max(ext.x, pe_math.f32_max(ext.y, ext.z))
+    let cell = pe_math.f32_max(max_e * 1.0e-6f32, 1.0e-9f32)
+    let inv_cell = 1.0f32 / cell
+
+    let up = Vec.with_capacity<u32>(tri_count)
+    for t in 0u64..tri_count { up.push(t.to_u32()) }
+    let seen = std.BTreeMap.new<(i32, i32, i32), u32>()
+    for i in 0u64..indices.len() {
+        let tri = (i / 3u64).to_u32()
+        let p = positions[indices[i].to_u64()]
+        let k = quant_key(p, all_lo, inv_cell)
+        match seen.get_cloned(k) {
+            .Some(first) => {
+                let ra = uf_find(mut up, first)
+                let rb = uf_find(mut up, tri)
+                if ra < rb { up[rb.to_u64()] = ra } else if rb < ra { up[ra.to_u64()] = rb }
+            }
+            .None => {
+                seen.insert(k, tri)
+            }
+        }
+    }
+
+    // Group triangles by canonical union-find root.
+    let root_to_group = std.BTreeMap.new<u32, u64>()
+    let groups = Vec.with_capacity<RawBodyGroup>(16u64)
+    for t in 0u64..tri_count {
+        let r = uf_find(mut up, t.to_u32())
+        let p0 = positions[indices[t * 3u64].to_u64()]
+        let p1 = positions[indices[t * 3u64 + 1u64].to_u64()]
+        let p2 = positions[indices[t * 3u64 + 2u64].to_u64()]
+        let tlo = pe_math.Vec3.new(
+            pe_math.f32_min(p0.x, pe_math.f32_min(p1.x, p2.x)),
+            pe_math.f32_min(p0.y, pe_math.f32_min(p1.y, p2.y)),
+            pe_math.f32_min(p0.z, pe_math.f32_min(p1.z, p2.z)),
+        )
+        let thi = pe_math.Vec3.new(
+            pe_math.f32_max(p0.x, pe_math.f32_max(p1.x, p2.x)),
+            pe_math.f32_max(p0.y, pe_math.f32_max(p1.y, p2.y)),
+            pe_math.f32_max(p0.z, pe_math.f32_max(p1.z, p2.z)),
+        )
+        match root_to_group.get_cloned(r) {
+            .Some(gi) => {
+                groups[gi].lo = pe_math.Vec3.new(pe_math.f32_min(groups[gi].lo.x, tlo.x), pe_math.f32_min(groups[gi].lo.y, tlo.y), pe_math.f32_min(groups[gi].lo.z, tlo.z))
+                groups[gi].hi = pe_math.Vec3.new(pe_math.f32_max(groups[gi].hi.x, thi.x), pe_math.f32_max(groups[gi].hi.y, thi.y), pe_math.f32_max(groups[gi].hi.z, thi.z))
+                groups[gi].tris.push(t.to_u32())
+            }
+            .None => {
+                if groups.len() >= GLASS_MAX_BODIES * 2u64 { return .None }
+                let gi = groups.len()
+                root_to_group.insert(r, gi)
+                let tv = Vec.with_capacity<u32>(16u64)
+                tv.push(t.to_u32())
+                groups.push(RawBodyGroup { lo: tlo, hi: thi, tris: move tv })
+            }
+        }
+    }
+
+    // Order widest first so outer shells absorb nested inner shells (e.g. bottle interior).
+    let order_idx = Vec.with_capacity<u64>(groups.len())
+    for i in 0u64..groups.len() { order_idx.push(i) }
+    let diag2 = |gi: u64| -> f32 {
+        let d = groups[gi].hi.sub(groups[gi].lo)
+        d.dot(d)
+    }
+    let si = 1u64
+    while si < order_idx.len() {
+        let key = order_idx[si]
+        let kd = diag2(key)
+        let sj = si
+        while sj > 0u64 && kd > diag2(order_idx[sj - 1u64]) {
+            order_idx[sj] = order_idx[sj - 1u64]
+            sj -= 1u64
+        }
+        order_idx[sj] = key
+        si += 1u64
+    }
+
+    let whole = Vec.with_capacity<RawBodyGroup>(groups.len())
+    for oi in 0u64..order_idx.len() {
+        let gi = order_idx[oi]
+        let glo = groups[gi].lo
+        let ghi = groups[gi].hi
+        let parent_opt: Option<u64> = .None
+        for wi in 0u64..whole.len() {
+            if aabb_contains(whole[wi].lo, whole[wi].hi, glo, ghi) {
+                parent_opt = .Some(wi)
+                break
+            }
+        }
+        match parent_opt {
+            .Some(wi) => {
+                for k in 0u64..groups[gi].tris.len() {
+                    whole[wi].tris.push(groups[gi].tris[k])
+                }
+            }
+            .None => {
+                let tv = Vec.with_capacity<u32>(groups[gi].tris.len())
+                for k in 0u64..groups[gi].tris.len() { tv.push(groups[gi].tris[k]) }
+                whole.push(RawBodyGroup { lo: glo, hi: ghi, tris: move tv })
+            }
+        }
+    }
+    if whole.len() > GLASS_MAX_BODIES { return .None }
+
+    // Check if every body already sits in one contiguous triangle run (`b9a85792b`).
+    let placed = true
+    for wi in 0u64..whole.len() {
+        let ts = whole[wi].tris.view_of()
+        if ts.is_empty() { placed = false; break }
+        let lo_t = ts[0u64]
+        let hi_t = ts[0u64]
+        for k in 1u64..ts.len() {
+            if ts[k] < lo_t { lo_t = ts[k] }
+            if ts[k] > hi_t { hi_t = ts[k] }
+        }
+        if (hi_t - lo_t + 1u32).to_u64() != ts.len() {
+            placed = false
+            break
+        }
+    }
+
+    let order = Vec.with_capacity<u32>(if placed { 0u64 } else { indices.len() })
+    let bodies = Vec.with_capacity<GlassBody>(whole.len())
+    for wi in 0u64..whole.len() {
+        let tn = whole[wi].tris.len()
+        let ts = Vec.with_capacity<u32>(tn)
+        for k in 0u64..tn { ts.push(whole[wi].tris[k]) }
+        if placed {
+            let ti = 1u64
+            while ti < ts.len() {
+                let k = ts[ti]
+                let tj = ti
+                while tj > 0u64 && k < ts[tj - 1u64] { ts[tj] = ts[tj - 1u64]; tj -= 1u64 }
+                ts[tj] = k
+                ti += 1u64
+            }
+        }
+        let first_idx: u32 = if placed { ts[0u64] * 3u32 } else { order.len().to_u32() }
+        let count = (ts.len() * 3u64).to_u32()
+        if !placed {
+            for k in 0u64..ts.len() {
+                let b = ts[k].to_u64() * 3u64
+                order.push(indices[b])
+                order.push(indices[b + 1u64])
+                order.push(indices[b + 2u64])
+            }
+        }
+        let b_ext = whole[wi].hi.sub(whole[wi].lo)
+        let min_d = pe_math.f32_min(b_ext.x, pe_math.f32_min(b_ext.y, b_ext.z))
+        let max_d = pe_math.f32_max(b_ext.x, pe_math.f32_max(b_ext.y, b_ext.z))
+        let thin = min_d > 0.0f32 && min_d <= 0.06f32 && max_d >= min_d * 4.0f32
+        bodies.push(GlassBody {
+            middle: whole[wi].lo.add(whole[wi].hi).scale(0.5f32)
+            lo: whole[wi].lo
+            hi: whole[wi].hi
+            first: first_idx
+            count
+            depth_m: min_d
+            is_thin_pane: thin
+        })
+    }
+    .Some((move bodies, move order))
+}
+
+/// Arranges a glass mesh's indices in place so each connected body lies in one contiguous run
+/// (`art::visual::bodies::arrange`, `b9a85792b`) for streamed cell page compatibility.
+pub fn arrange_glass_bodies(positions: [pe_math.Vec3], mut indices: Vec<u32>) -> bool {
+    let .Some((_, order)) = split_glass_bodies(positions, indices.view_of()) else { return false }
+    if order.is_empty() { return false }
+    for i in 0u64..order.len() {
+        indices[i] = order[i]
+    }
+    true
+}
+
+/// Evaluates streamed cell page glass bodies (`visual_pages.rs`, `b9a85792b`):
+/// keeps bodies when already arranged into contiguous runs; clears them if interleaved.
+pub fn place_streamed_glass_page(positions: [pe_math.Vec3], indices: [u32]) -> Vec<GlassBody> {
+    let .Some((bodies, order)) = split_glass_bodies(positions, indices) else {
+        return Vec.new<GlassBody>()
+    }
+    if !order.is_empty() {
+        return Vec.new<GlassBody>()
+    }
+    bodies
+}
+
+/// Returns `true` for a closed piece of solid glass whose far faces must draw before its near faces
+/// (`visual.rs::solid_glass`, `6d5377764`).
+@deterministic
+pub fn is_solid_glass(response_w: f32, custom_master: u32) -> bool {
+    let glass = response_w - (if response_w > 0.5f32 { 1.0f32 } else { 0.0f32 })
+    custom_master == 0u32 && glass > 0.0f32 && glass < GLASS_PANE_OFFSET
+}
+
+/// Decides whether a multi-body glass piece is large enough on screen to draw each body
+/// independently sorted back-to-front (`visual.rs::apart`, `6d5377764`).
+@deterministic
+pub fn should_split_glass_bodies(body_count: u64, radius: f32, distance_m: f32, focal_px: f32) -> bool {
+    if body_count <= 1u64 { return false }
+    let wide = 2.0f32 * radius * focal_px / pe_math.f32_max(distance_m - radius, 0.05f32)
+    wide > GLASS_BODY_PX * std.f32.sqrt(body_count.to_f32())
+}
+
+/// One pending transparent/glass submission before back-to-front sorting (`visual.rs::Pending`).
+@derive(Copy, Eq, Show)
+pub struct TransparentPending {
+    pub start_index: u32
+    pub index_count: u32
+    pub distance_sq: f32
+    pub object_index: u32
+    pub custom_master: u32
+    pub solid_two_sided: bool
+}
+
+/// Compiled transparent instance emission carrying `FAR_FACES` / `NEAR_FACES` bit flags (`6d5377764`).
+@derive(Copy, Eq, Show)
+pub struct TransparentInstanceRef {
+    pub object_index: u32
+    pub face_flag: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TransparentDraw {
+    pub start_index: u32
+    pub index_count: u32
+    pub first_instance: u32
+    pub instance_count: u32
+    pub custom_master: u32
+}
+
+/// Sorts transparent & glass draws strictly back-to-front (descending `distance_sq`).
+/// Closed solid glass emits two consecutive instances (`OBJ_FLAG_FAR_FACES` then `OBJ_FLAG_NEAR_FACES`)
+/// and coalesces consecutive draws sharing `(start_index, custom_master)` (`visual.rs::Batch::compile`).
+pub fn compile_transparent_batch(pending: [TransparentPending]) -> (Vec<TransparentDraw>, Vec<TransparentInstanceRef>) {
+    let n = pending.len()
+    let sorted = Vec.with_capacity<TransparentPending>(n)
+    for i in 0u64..n { sorted.push(pending[i]) }
+    let i = 1u64
+    while i < n {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 && key.distance_sq > sorted[j - 1u64].distance_sq {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = key
+        i += 1u64
+    }
+    let draws = Vec.with_capacity<TransparentDraw>(n)
+    let insts = Vec.with_capacity<TransparentInstanceRef>(n * 2u64)
+    for k in 0u64..n {
+        let item = sorted[k]
+        let first_inst = insts.len().to_u32()
+        if item.solid_two_sided {
+            insts.push(TransparentInstanceRef { object_index: item.object_index, face_flag: OBJ_FLAG_FAR_FACES })
+            insts.push(TransparentInstanceRef { object_index: item.object_index, face_flag: OBJ_FLAG_NEAR_FACES })
+        } else {
+            insts.push(TransparentInstanceRef { object_index: item.object_index, face_flag: 0u32 })
+        }
+        let end_inst = insts.len().to_u32()
+        let dlen = draws.len()
+        if dlen > 0u64
+            && draws[dlen - 1u64].start_index == item.start_index
+            && draws[dlen - 1u64].custom_master == item.custom_master
+        {
+            draws[dlen - 1u64].instance_count = end_inst - draws[dlen - 1u64].first_instance
+        } else {
+            draws.push(TransparentDraw {
+                start_index: item.start_index
+                index_count: item.index_count
+                first_instance: first_inst
+                instance_count: end_inst - first_inst
+                custom_master: item.custom_master
+            })
+        }
+    }
+    (move draws, move insts)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Polished Sky & Ground Reflections + Terrain Relief Packing (`8038fade8`)
+//    Locked to `shaders/trace.wgsl`, `shaders/glossy.wgsl`, `lighting/relief.rs`
+// ---------------------------------------------------------------------------
+
+/// Fraction of sky open along `way` by comparing probe radiance `near` against
+/// unobstructed diffuse environment light (`trace.wgsl::sky_open`, `8038fade8`).
+@deterministic
+pub fn sky_open_factor(near: pe_math.Vec3, env_diffuse: pe_math.Vec3, limits: [f32; 2]) -> f32 {
+    let fr = near.x / pe_math.f32_max(env_diffuse.x, 1.0e-6f32)
+    let fg = near.y / pe_math.f32_max(env_diffuse.y, 1.0e-6f32)
+    let fb = near.z / pe_math.f32_max(env_diffuse.z, 1.0e-6f32)
+    let lo = pe_math.f32_min(fr, pe_math.f32_min(fg, fb))
+    let t = pe_math.f32_clamp((lo - limits[0u64]) / pe_math.f32_max(limits[1u64] - limits[0u64], 1.0e-6f32), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Past-ray open sky light blending probe light and sky lobe (`trace.wgsl::open_light`, `8038fade8`).
+@deterministic
+pub fn open_reflection_light(
+    way: pe_math.Vec3,
+    near: pe_math.Vec3,
+    env_diffuse: pe_math.Vec3,
+    sky_color: pe_math.Vec3,
+    no_ground: bool,
+) -> pe_math.Vec3 {
+    if !no_ground && way.y <= 0.0f32 {
+        return near
+    }
+    let open = sky_open_factor(near, env_diffuse, OPEN_SKY_LIMITS)
+    near.add(sky_color.sub(near).scale(open))
+}
+
+/// Evaluates the share of a reflection covered by box probes at `p` (`glossy.wgsl::boxes_cover`, `8038fade8`).
+@deterministic
+pub fn reflection_boxes_cover(boxes: [ReflectionBox], p: pe_math.Vec3) -> f32 {
+    let total = 0.0f32
+    for j in 0u64..boxes.len() {
+        let cf = std.simd.f32x4.to_array(boxes[j].center_fade)
+        let eg = std.simd.f32x4.to_array(boxes[j].extent_gain)
+        let bx = eg[0u64] - std.f32.abs(p.x - cf[0u64])
+        let by = eg[1u64] - std.f32.abs(p.y - cf[1u64])
+        let bz = eg[2u64] - std.f32.abs(p.z - cf[2u64])
+        let wall = pe_math.f32_min(bx, pe_math.f32_min(by, bz))
+        if wall > 0.0f32 {
+            let fade = pe_math.f32_max(cf[3u64], 1.0e-6f32)
+            let t = pe_math.f32_clamp(wall / fade, 0.0f32, 1.0f32)
+            let sm = t * t * (3.0f32 - 2.0f32 * t)
+            total += sm * eg[3u64]
+        }
+    }
+    pe_math.f32_min(1.0f32, total)
+}
+
+/// Combines mesh ray hit vs ground ray hit (`trace.wgsl::mirrored`, `8038fade8`).
+@derive(Copy, Eq, Show)
+pub struct MirroredHit {
+    pub t: f32
+    pub share: f32
+    pub rgb: pe_math.Vec3
+}
+
+@deterministic
+pub fn mirrored_ray_combine(
+    hit_t: f32,
+    reach: f32,
+    hit_front: bool,
+    hit_rgb: pe_math.Vec3,
+    ground_t: f32,
+    ground_rgb: pe_math.Vec3,
+) -> MirroredHit {
+    let near = pe_math.f32_min(reach, ground_t)
+    let fade_dist = |d: f32, lim: f32| -> f32 {
+        let u = pe_math.f32_clamp((d - 0.75f32 * lim) / pe_math.f32_max(0.25f32 * lim, 1.0e-6f32), 0.0f32, 1.0f32)
+        1.0f32 - u * u * (3.0f32 - 2.0f32 * u)
+    }
+    if hit_t >= near {
+        let share = if ground_t < MIRRORED_GROUND_REACH { fade_dist(ground_t, MIRRORED_GROUND_REACH) } else { 0.0f32 }
+        return MirroredHit { t: ground_t, share, rgb: ground_rgb.scale(share) }
+    }
+    let share = fade_dist(hit_t, reach)
+    if !hit_front {
+        return MirroredHit { t: hit_t, share, rgb: pe_math.Vec3.zero() }
+    }
+    MirroredHit { t: hit_t, share, rgb: hit_rgb.scale(share) }
+}
+
+/// Terrain relief height/share layout packed behind `cluster_words` at `FLOOR_WORDS_OFFSET`
+/// (`lighting/relief.rs` + `trace.wgsl`, `8038fade8`).
+pub struct TerrainReliefBuffer {
+    pub near_origin: [f32; 2]
+    pub wide_origin: [f32; 2]
+    pub dirty: bool
+    pub word_offset: u32
+}
+
+pub fn TerrainReliefBuffer.new() -> TerrainReliefBuffer {
+    TerrainReliefBuffer {
+        near_origin: [0.0f32, 0.0f32]
+        wide_origin: [0.0f32, 0.0f32]
+        dirty: true
+        word_offset: FLOOR_WORDS_OFFSET
+    }
+}
+
+/// Invalidates both relief squares so the next update re-uploads them into `cluster_words` (`8038fade8`).
+pub fn TerrainReliefBuffer.forget(mut r: TerrainReliefBuffer) {
+    r.near_origin = [1.0e30f32, 1.0e30f32]
+    r.wide_origin = [1.0e30f32, 1.0e30f32]
+    r.dirty = true
+}
+
+/// Decodes a relief sample height restoring the `FLOOR_OPEN_GROUND` hole marker (`trace.wgsl::floor_sample`).
+@deterministic
+pub fn decode_floor_height(raw_y: f32) -> (f32, bool) {
+    if raw_y < -32_768.0f32 {
+        (raw_y + FLOOR_OPEN_GROUND, true)
+    } else {
+        (raw_y, false)
+    }
+}

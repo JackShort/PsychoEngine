@@ -1,0 +1,227 @@
+/// Stereo 48 kHz edit-clock clips, cue markers, and forward sample loops.
+/// 1:1 port of `plugins/audio/src/sound.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const CUES: u64 = 4096u64
+pub const LOOPS: u64 = 512u64
+
+@derive(Eq, Show)
+pub struct Marker {
+    pub frame: u64
+    pub name: str
+}
+
+pub fn Marker.clone_m(m: Marker) -> Marker {
+    Marker { frame: m.frame, name: m.name.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SampleLoop {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct Marks {
+    pub markers: Vec<Marker>
+    pub loops: Vec<SampleLoop>
+}
+
+pub fn Marks.empty() -> Marks {
+    Marks {
+        markers: Vec.new<Marker>()
+        loops: Vec.new<SampleLoop>()
+    }
+}
+
+pub fn Marks.clone_marks(m: Marks) -> Marks {
+    let ms = Vec.with_capacity<Marker>(m.markers.len())
+    for i in 0u64..m.markers.len() { ms.push(m.markers[i].clone_m()) }
+    let ls = Vec.with_capacity<SampleLoop>(m.loops.len())
+    for i in 0u64..m.loops.len() { ls.push(m.loops[i]) }
+    Marks { markers: move ms, loops: move ls }
+}
+
+/// Exact integer frame scaling with half-up rounding (`(x * to + from / 2) / from`).
+@deterministic @inline
+pub fn scaled(x: u64, from: u64, to: u64) -> u64 {
+    (x * to + (from / 2u64)) / from
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 32u8 || c == 127u8 { return true }
+        // UTF-8 C1 control characters U+0080..=U+009F are encoded as 0xC2 0x80..0x9F
+        if c == 0xc2u8 && i + 1u64 < b.len() && b[i + 1u64] >= 0x80u8 && b[i + 1u64] <= 0x9fu8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Marks.validate(mut m: Marks, n: u64) fails { AudioError } {
+    if m.markers.len() > CUES || m.loops.len() > LOOPS {
+        fail audio_err("marker or loop budget exceeded")
+    }
+    for i in 0u64..m.markers.len() {
+        let mk = m.markers[i]
+        let name_bytes: [u8] = mk.name
+        if mk.frame >= n || mk.name.trim().is_empty() || name_bytes.len() > 96u64 || has_control_char(mk.name) {
+            fail audio_err("invalid marker name or frame")
+        }
+    }
+    for i in 0u64..m.loops.len() {
+        let r = m.loops[i]
+        if r.end > n || sat_sub_u64(r.end, r.start) < 2u64 {
+            fail audio_err("invalid loop range")
+        }
+    }
+    // Sort markers by (frame, name)
+    let i: u64 = 1u64
+    while i < m.markers.len() {
+        let j = i
+        while j > 0u64 {
+            let a = m.markers[j - 1u64]
+            let b = m.markers[j]
+            let gt = a.frame > b.frame
+                || (a.frame == b.frame && pe_codec.cmp_str_bytes(a.name, b.name) is .Greater)
+            if gt {
+                m.markers.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+    // Sort loops by (start, end)
+    let k: u64 = 1u64
+    while k < m.loops.len() {
+        let j = k
+        while j > 0u64 {
+            let a = m.loops[j - 1u64]
+            let b = m.loops[j]
+            let gt = a.start > b.start || (a.start == b.start && a.end > b.end)
+            if gt {
+                m.loops.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        k += 1u64
+    }
+}
+
+pub fn Marks.scale(m: Marks, from: u64, to: u64) -> Marks {
+    let ms = Vec.with_capacity<Marker>(m.markers.len())
+    for i in 0u64..m.markers.len() {
+        let mk = m.markers[i]
+        let f = scaled(mk.frame, from, to)
+        let clamped = if f >= to { to - 1u64 } else { f }
+        ms.push(Marker { frame: clamped, name: mk.name.clone() })
+    }
+    let ls = Vec.with_capacity<SampleLoop>(m.loops.len())
+    for i in 0u64..m.loops.len() {
+        let r = m.loops[i]
+        let s = scaled(r.start, from, to)
+        let e = scaled(r.end, from, to)
+        if sat_sub_u64(e, s) >= 2u64 {
+            ls.push(SampleLoop { start: s, end: e })
+        }
+    }
+    Marks { markers: move ms, loops: move ls }
+}
+
+pub fn Marks.slice(m: Marks, start: u64, end: u64) -> Marks {
+    let ms = Vec.new<Marker>()
+    for i in 0u64..m.markers.len() {
+        let mk = m.markers[i]
+        if mk.frame >= start && mk.frame < end {
+            ms.push(Marker { frame: mk.frame - start, name: mk.name.clone() })
+        }
+    }
+    let ls = Vec.new<SampleLoop>()
+    for i in 0u64..m.loops.len() {
+        let l = m.loops[i]
+        let s = sat_sub_u64(l.start, start)
+        let e_min = if l.end < end { l.end } else { end }
+        let e = sat_sub_u64(e_min, start)
+        if sat_sub_u64(e, s) >= 2u64 {
+            ls.push(SampleLoop { start: s, end: e })
+        }
+    }
+    Marks { markers: move ms, loops: move ls }
+}
+
+pub fn Marks.extend(mut m: Marks, other: Marks, at: u64) fails { AudioError } {
+    if m.markers.len() + other.markers.len() > CUES || m.loops.len() + other.loops.len() > LOOPS {
+        fail audio_err("merged marker or loop budget exceeded")
+    }
+    for i in 0u64..other.markers.len() {
+        let mk = other.markers[i]
+        m.markers.push(Marker { frame: mk.frame + at, name: mk.name.clone() })
+    }
+    for i in 0u64..other.loops.len() {
+        let l = other.loops[i]
+        m.loops.push(SampleLoop { start: l.start + at, end: l.end + at })
+    }
+}
+
+pub fn Marks.reverse(mut m: Marks, frames: u64) {
+    for i in 0u64..m.markers.len() {
+        let mk = m.markers[i]
+        m.markers[i] = Marker { frame: frames - 1u64 - mk.frame, name: mk.name.clone() }
+    }
+    for i in 0u64..m.loops.len() {
+        let l = m.loops[i]
+        m.loops[i] = SampleLoop { start: frames - l.end, end: frames - l.start }
+    }
+}
+
+pub struct Clip {
+    pub data: Vec<[f32; 2]>
+    pub marks: Marks
+}
+
+pub fn Clip.new(move data: Vec<[f32; 2]>, move marks: Marks) -> Clip {
+    Clip { data: move data, marks: move marks }
+}
+
+pub fn Clip.empty() -> Clip {
+    Clip { data: Vec.new<[f32; 2]>(), marks: Marks.empty() }
+}
+
+pub fn Clip.clone_clip(c: Clip) -> Clip {
+    let out = Vec.with_capacity<[f32; 2]>(c.data.len())
+    for i in 0u64..c.data.len() { out.push(c.data[i]) }
+    Clip { data: move out, marks: c.marks.clone_marks() }
+}
+
+@inline pub fn Clip.len(c: Clip) -> u64 { c.data.len() }
+@inline pub fn Clip.is_empty(c: Clip) -> bool { c.data.is_empty() }
+
+pub fn Clip.slice(c: Clip, start: u64, end: u64) -> Clip {
+    let n = end - start
+    let out = Vec.with_capacity<[f32; 2]>(n)
+    for i in start..end { out.push(c.data[i]) }
+    Clip { data: move out, marks: c.marks.slice(start, end) }
+}
+
+pub fn Clip.check(mut c: Clip, n: u64) fails { AudioError } {
+    if c.data.len() != n || c.data.is_empty() {
+        fail audio_err("edit length did not match plan")
+    }
+    c.marks.validate(n)?
+    for i in 0u64..c.data.len() {
+        let f = c.data[i]
+        if !std.f32.is_finite(f[0u64]) || std.f32.abs(f[0u64]) > 1.0e6f32
+            || !std.f32.is_finite(f[1u64]) || std.f32.abs(f[1u64]) > 1.0e6f32
+        {
+            fail audio_err("nonfinite or excessive working level")
+        }
+    }
+}

@@ -1,0 +1,1651 @@
+/// PsychoEngine Pure-Venom CLI & MCP host dispatcher porting `crates/pe/src/lib.rs`.
+///
+/// Supports `--version`, `doctor`, `plugins`, `mcp` (live JSON-RPC 2.0 stdio & `--self-test`
+/// over all 21 compiled `AuthorPlugin`s), `run <script.venom>` (Baku-style `pe-script`),
+/// `verify` (`--echo` 4/4 G12 routes + bundle verifier), `pack`, `build --custom` (native
+/// Venom `--plugins=...` pruning), `fork`, `serve` (loopback HTTP/1.1), `api`, `versions`/
+/// `pin`/`unpin`/`rollback`/`skill`, and direct `engine` & plugin command invocation.
+namespace pe
+
+pub const CLI_HELP: str = "PsychoEngine · pure-Venom agent-first game engine CLI & MCP host\n\n  pe --version                         Report Venom engine, API, schema & plugin summary\n  pe doctor                            Verify Venom toolchain, plugins, checkout freshness & skill\n  pe plugins list [--plugins=IDS]      List active compiled plugins, commands & schemas\n  pe mcp [--self-test] [--plugins=IDS] Run JSON-RPC 2.0 MCP server over stdio (or live self-test)\n  pe run <script.venom> [--input JSON] Compile & run confined .venom script via pe-script cdylib\n  pe verify --echo                     Run all 4 deterministic G12 EchoGame routes (6485c8558934857e)\n  pe verify [--hosted] <dir>           Verify a packed web bundle manifest & sidecars\n  pe pack [project] --output <dir>     Pack deterministic BLAKE3-deduped web bundle (+ optional --zip)\n  pe build --custom --target <web|desktop|pe> --output <dir> [--plugins=IDS]\n                                       Emit minimal plugin-pruned Venom target manifest\n  pe fork <init|status|verify|pin|rollback|remap> --path <dir>\n                                       Manage project-local engine fork snapshots & pins\n  pe serve [dir] [--socket <path>] [--http <port>|--port 4178] [--project <dir>]\n                                       Run resident Unix-socket daemon & local HTTP/1.1 preview server\n  pe --socket <path> <cmd>             Forward CLI/MCP/status/shutdown command to live resident daemon\n  pe api                               Export full built-in + plugin command & component schemas\n  pe guide [topic]                     Return authoring workflow guide\n  pe guide model --text                Print the text of a guide instead of JSON\n  pe search <query>                    Search built-in and plugin commands\n  pe describe <name>                   Inspect JSON schema for a command or patch op\n\nGlobal flags: --socket <path>, --pretty, --json, --plugins=<id1,id2,...>, --actor NAME, --grants read,stage,...\n"
+
+// ---------------------------------------------------------------------------
+// Hex64 Formatter & G12 EchoGame Verification Suite (`pe verify --echo`)
+// ---------------------------------------------------------------------------
+
+pub const ECHO_GOLDEN_DIGEST64: str = "6485c8558934857e"
+
+pub fn hex_u64(v: u64) -> str {
+    let digits: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    let shift: i32 = 60i32
+    while shift >= 0i32 {
+        let nib = ((v >> shift.to_u64()) & 15u64)
+        buf.push_byte(digits[nib])
+        shift -= 4i32
+    }
+    buf.into_str_lossy()
+}
+
+pub struct EchoVerifySummary {
+    pub verdict: str
+    pub routes_passed: u64
+    pub total_routes: u64
+    pub switches_digest64: str
+    pub switches_blake3: str
+    pub golden_matched: bool
+    pub end_tick: u32
+    pub won: bool
+    pub spawns: u64
+    pub cancels: u64
+    pub snapshot_seek_fork_ok: bool
+    pub budget_rollback_ok: bool
+    pub hot_reload_ok: bool
+}
+
+pub fn EchoVerifySummary.to_json(s: EchoVerifySummary) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"verdict\":")
+    jb.push_str(s.verdict)
+    jb.push_raw(",\"routesPassed\":")
+    jb.push_u64(s.routes_passed)
+    jb.push_raw(",\"totalRoutes\":")
+    jb.push_u64(s.total_routes)
+    jb.push_raw(",\"switchesDigest64\":")
+    jb.push_str(s.switches_digest64)
+    jb.push_raw(",\"switchesBlake3\":")
+    jb.push_str(s.switches_blake3)
+    jb.push_raw(",\"goldenExpected\":")
+    jb.push_str(ECHO_GOLDEN_DIGEST64)
+    jb.push_raw(",\"goldenMatched\":")
+    jb.push_bool(s.golden_matched)
+    jb.push_raw(",\"endTick\":")
+    jb.push_u64(s.end_tick.to_u64())
+    jb.push_raw(",\"won\":")
+    jb.push_bool(s.won)
+    jb.push_raw(",\"spawns\":")
+    jb.push_u64(s.spawns)
+    jb.push_raw(",\"cancels\":")
+    jb.push_u64(s.cancels)
+    jb.push_raw(",\"snapshotSeekForkOk\":")
+    jb.push_bool(s.snapshot_seek_fork_ok)
+    jb.push_raw(",\"budgetRollbackOk\":")
+    jb.push_bool(s.budget_rollback_ok)
+    jb.push_raw(",\"hotReloadOk\":")
+    jb.push_bool(s.hot_reload_ok)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Runs all 4 deterministic G12 `world.EchoGame` routes (`switches`, `release-early`,
+/// `same-switch`, `reuse`) plus snapshot/restore/seek/fork, `StepBudget` atomic rollback,
+/// and `Run.hot_reload`, proving bit-exact parity with golden `6485c8558934857e`.
+pub fn run_echo_verify_suite() -> Result<EchoVerifySummary, engine.EngineFault> {
+    let routes_ok: u64 = 0u64
+
+    // Route 1: switches + tick-88 snapshot/restore/seek/fork + StepBudget rollback + hot_reload
+    let arc1 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run1 = match world.Run.new(world.SimState.new(move arc1, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-switches") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = match run1.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.input(world.Command.input("m61", 61u32, 0u8, "{}")) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.step_n(88u32) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let mid_digest = run1.digest()
+    let snap = run1.save_snapshot()
+
+    // Cooperative StepBudget exhaustion atomic rollback at tick 88
+    run1.step_budget = 5u64
+    let budget_failed = run1.step() is .Err(_)
+    let budget_rollback_ok = budget_failed && run1.state.tick == 88u32 && run1.digest() == mid_digest
+    run1.step_budget = world.DEFAULT_GAMEPLAY_MAX_STEPS
+
+    // Baku-style ScriptAbiTag hot_reload at tick 88
+    let v2_ok = run1.hot_reload(world.EchoGame.with_revision(2u32, run1.module.layout_schema)) is .Ok(())
+    let bad_rejected = run1.hot_reload(world.EchoGame.with_revision(3u32, "incompatible.schema")) is .Err(_)
+    let hot_reload_ok = v2_ok && bad_rejected && run1.digest() == mid_digest
+
+    // Counterfactual fork at tick 60 diverging from main timeline
+    let forked = match run1.fork(60u32) { .Ok(f) => move f, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = forked.input(world.Command.input("div", 61u32, 0u8, "{\"moveX\":-1}"))
+    let _ = forked.step_n(72u32)
+    let fork_diverged = forked.state.result is .None
+
+    // Complete Route 1 on main timeline
+    let _ = match run1.step_n(72u32) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let won = match run1.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
+    let end_tick = run1.state.tick
+    let d64 = hex_u64(run1.state.digest_u64())
+    let b3 = run1.digest()
+    let spawns = run1.count_events("entity.spawn")
+    let cancels = run1.count_events("timer.cancelled")
+    if won && end_tick < 160u32 && run1.module.state.open && spawns == 1u64 && cancels == 1u64 {
+        routes_ok += 1u64
+    }
+
+    // Verify restore_snapshot + seek(34) + step_n(54) reproduces tick-88 mid_digest bit-exact
+    let restore_d = match run1.restore_snapshot(snap) { .Ok(d) => d, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.seek(34u32) { .Ok(d) => d, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let _ = match run1.step_n(54u32) { .Ok(t) => t, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let snapshot_seek_fork_ok = fork_diverged && restore_d == mid_digest && run1.digest() == mid_digest
+
+    // Route 2: release-early
+    let arc2 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run2 = match world.Run.new(world.SimState.new(move arc2, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-release-early") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = run2.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}"))
+    let _ = run2.input(world.Command.input("m22", 22u32, 0u8, "{}"))
+    let _ = run2.step_n(145u32)
+    if (run2.state.result is .None) && !run2.module.state.open && run2.count_events("entity.destroy") == 1u64 {
+        routes_ok += 1u64
+    }
+
+    // Route 3: same-switch
+    let arc3 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run3 = match world.Run.new(world.SimState.new(move arc3, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-same-switch") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = run3.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}"))
+    let _ = run3.input(world.Command.input("m28", 28u32, 0u8, "{}"))
+    let _ = run3.step_n(106u32)
+    if (run3.state.result is .None) && run3.count_events("game.dissolve") == 1u64 {
+        routes_ok += 1u64
+    }
+
+    // Route 4: reuse
+    let arc4 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e)) }
+    let run4 = match world.Run.new(world.SimState.new(move arc4, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-reuse") {
+        .Ok(r) => move r, .Err(e) => return .Err(engine.EngineFault.new("sim_error", e))
+    }
+    let _ = run4.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}"))
+    let _ = run4.input(world.Command.input("m28", 28u32, 0u8, "{}"))
+    let _ = run4.input(world.Command.input("m115", 115u32, 0u8, "{\"moveX\":1,\"record\":1}"))
+    let _ = run4.input(world.Command.input("m175", 175u32, 0u8, "{}"))
+    let _ = run4.step_n(220u32)
+    if run4.count_events("entity.spawn") == 2u64 && run4.module.state.stale {
+        routes_ok += 1u64
+    }
+
+    let golden_matched = d64 == ECHO_GOLDEN_DIGEST64
+    let all_ok = routes_ok == 4u64 && golden_matched && snapshot_seek_fork_ok && budget_rollback_ok && hot_reload_ok
+    .Ok(EchoVerifySummary {
+        verdict: if all_ok { "pass" } else { "fail" }
+        routes_passed: routes_ok
+        total_routes: 4u64
+        switches_digest64: d64
+        switches_blake3: b3
+        golden_matched
+        end_tick
+        won
+        spawns
+        cancels
+        snapshot_seek_fork_ok
+        budget_rollback_ok
+        hot_reload_ok
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live MCP Self-Test & Stdio JSON-RPC 2.0 Loop (`pe mcp`)
+// ---------------------------------------------------------------------------
+
+priv fn extract_session_from_mcp_reply(reply_json: str) -> Option<str> {
+    let v = match engine.parse_json_obj(reply_json) { .Ok(x) => move x, .Err(_) => return .None }
+    match v.get_view("result") {
+        .Some(rv) => match rv.get_view("structuredContent") {
+            .Some(sc) => engine.j_opt_str(sc, "session")
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn count_mcp_tools(reply_json: str) -> (u64, Vec<str>) {
+    let names = Vec.new<str>()
+    let v = match engine.parse_json_obj(reply_json) { .Ok(x) => move x, .Err(_) => return (0u64, move names) }
+    if v.get_view("result") is .Some(rv) {
+        if rv.get_view("tools") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if engine.j_opt_str(items[i], "name") is .Some(n) {
+                    names.push(n)
+                }
+            }
+        }
+    }
+    (names.len(), move names)
+}
+
+/// Runs a complete live JSON-RPC 2.0 MCP self-test exercising `initialize`, `tools/list`
+/// (verifying every registered plugin command is surfaced!), `tools/call` dispatching into real
+/// compiled plugins, `Grant` denial & authorization, and `resources/read`.
+pub fn run_mcp_self_test(
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    domains: [str],
+) -> Result<str, engine.EngineFault> {
+    let mcp = engine.McpServer.new(domains, .None)
+
+    // 1. initialize
+    let init_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "initialize returned no response"))
+    }
+    let init_ok = init_resp.contains("\"protocolVersion\":\"2025-11-25\"") && init_resp.contains("\"psychoengine\"")
+
+    // 2. tools/list — verify EVERY registered plugin command is exposed!
+    let list_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "tools/list returned no response"))
+    }
+    let (mcp_tools_count, tool_names) = count_mcp_tools(list_resp)
+    let tool_set = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..tool_names.len() {
+        let _ = tool_set.insert(tool_names[i].clone(), true)
+    }
+    let missing_cmds: u64 = 0u64
+    let reg_cmds = svc.plugins.commands_names()
+    for i in 0u64..reg_cmds.len() {
+        let expected_mcp = reg_cmds[i].replace(".", "_")
+        if !tool_set.contains(expected_mcp) {
+            missing_cmds += 1u64
+        }
+    }
+    let all_exposed = missing_cmds == 0u64 && reg_cmds.len() == reg_summary.total_commands
+
+    // 3. Open READ-ONLY session + FULL session via tools/call
+    let ro_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "session_open(read) returned no response"))
+    }
+    let .Some(ro_sid) = extract_session_from_mcp_reply(ro_resp) else {
+        return .Err(engine.EngineFault.new("mcp_error", "failed to extract read-only session id"))
+    }
+
+    let full_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+    ) {
+        .Some(r) => r
+        .None => return .Err(engine.EngineFault.new("mcp_error", "session_open(full) returned no response"))
+    }
+    let .Some(full_sid) = extract_session_from_mcp_reply(full_resp) else {
+        return .Err(engine.EngineFault.new("mcp_error", "failed to extract full session id"))
+    }
+
+    // 4. Live tools/call dispatch into real enabled compiled plugins!
+    let dispatched = Vec.new<str>()
+    let dispatches_ok = true
+    let next_id: u64 = 10u64
+
+    if bundle.filter.has(IDX_OCEAN) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"ocean_describe\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("ocean.describe")
+    }
+    if bundle.filter.has(IDX_ATMOSPHERE) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"atmosphere_describe\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("atmosphere.describe")
+    }
+    if bundle.filter.has(IDX_NAVIGATION) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_inspect\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("navigation.inspect")
+    }
+    if bundle.filter.has(IDX_VFX) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"vfx_describe\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") { dispatches_ok = false }
+        dispatched.push("vfx.describe")
+    }
+    if bundle.filter.has(IDX_MODELER) {
+        let r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":${next_id},\"method\":\"tools/call\",\"params\":{\"name\":\"model_inspect\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        next_id += 1u64
+        if !r.contains("\"isError\":false") || !r.contains("\"plugin\":\"modeler\"") { dispatches_ok = false }
+        dispatched.push("model.inspect")
+    }
+
+    // 5. Grant enforcement verification: Stage-gated plugin command MUST fail on read-only session!
+    let grant_denied_ok = true
+    let grant_allowed_ok = true
+    if bundle.filter.has(IDX_NAVIGATION) {
+        let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
+
+        let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"session\":\"${full_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_allowed_ok = allowed.contains("\"isError\":false")
+    } else if bundle.filter.has(IDX_OCEAN) {
+        let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
+
+        let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+            mut svc,
+            .Some(bundle),
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"session\":\"${full_sid}\"}}}",
+        ) { .Some(x) => x, .None => "" }
+        grant_allowed_ok = allowed.contains("\"isError\":false")
+    }
+
+    // 6. resources/read
+    let res_resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://guide/scripts\"}}",
+    ) { .Some(x) => x, .None => "" }
+    let resources_ok = res_resp.contains("Psychoscript is retired")
+
+    let all_pass = init_ok && all_exposed && dispatches_ok && grant_denied_ok && grant_allowed_ok && resources_ok
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"ok\":")
+    jb.push_bool(all_pass)
+    jb.push_raw(",\"protocol\":")
+    jb.push_str(mcp.protocol)
+    jb.push_raw(",\"pluginsRegistered\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"pluginCommandsRegistered\":")
+    jb.push_u64(reg_summary.total_commands)
+    jb.push_raw(",\"pluginSchemasRegistered\":")
+    jb.push_u64(reg_summary.total_schemas)
+    jb.push_raw(",\"mcpToolsCount\":")
+    jb.push_u64(mcp_tools_count)
+    jb.push_raw(",\"allPluginCommandsExposed\":")
+    jb.push_bool(all_exposed)
+    jb.push_raw(",\"missingCommands\":")
+    jb.push_u64(missing_cmds)
+    jb.push_raw(",\"dispatched\":")
+    jb.push_str_list(dispatched.view_of())
+    jb.push_raw(",\"dispatchesOk\":")
+    jb.push_bool(dispatches_ok)
+    jb.push_raw(",\"grantDeniedOnReadOnly\":")
+    jb.push_bool(grant_denied_ok)
+    jb.push_raw(",\"grantAllowedOnStage\":")
+    jb.push_bool(grant_allowed_ok)
+    jb.push_raw(",\"resourcesOk\":")
+    jb.push_bool(resources_ok)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Runs the live newline-delimited JSON-RPC 2.0 MCP server over `stdin` / `stdout`.
+pub fn run_mcp_stdio(
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    domains: [str],
+    initial_session: Option<str>,
+) -> Result<(), engine.EngineFault> needs { std.sys.Stdio } {
+    let mcp = engine.McpServer.new(domains, initial_session)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+
+    loop {
+        buf.clear()
+        let got = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0u64 { break }
+        pending.push_bytes(buf.view_of())
+        loop {
+            let line_opt = match engine.decode_framed_line(pending.view_of()) {
+                .Ok(x) => x
+                .Err(f) => {
+                    let err_out = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"${f.message}\"}}\n"
+                    std.sys.Stdio.write_out(err_out) catch { std.sys.IoError { .. } => return .Ok(()) }
+                    pending.clear()
+                    break
+                }
+            }
+            let .Some((line, consumed)) = line_opt else { break }
+            // Compact remaining bytes in pending
+            let rem_len = pending.len() - consumed
+            if rem_len == 0u64 {
+                pending.clear()
+            } else {
+                let tail = std.bytes.Bytes.with_capacity(rem_len)
+                tail.push_bytes(pending.view_of()[consumed..pending.len()])
+                pending = move tail
+            }
+            let trimmed = line.trim()
+            if trimmed.len() == 0u64 { continue }
+            if mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), trimmed) is .Some(reply) {
+                let wire = "${reply}\n"
+                if (try std.sys.Stdio.write_out(wire)).is_err() {
+                    return .Ok(())
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Packed Web Bundle Verifier & Local HTTP/1.1 Server (`pe pack`, `pe verify`, `pe serve`)
+// ---------------------------------------------------------------------------
+
+/// Verifies a packed web bundle directory on disk (`manifest.json`, `index.html`, all file
+/// SHA-256 + BLAKE3 digests, sidecars, and optional `--hosted` profile/size limits).
+pub fn verify_bundle_dir_on_disk(
+    dir: str,
+    hosted: bool,
+    profile: str,
+    max_file_bytes: Option<u64>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let opts = if hosted {
+        engine.ExportOptions.from_profile(profile, false, max_file_bytes)?
+    } else {
+        engine.ExportOptions.default()
+    }
+    let manifest_raw = std.sys.Fs.read_text("${dir}/manifest.json") catch {
+        _ => return .Err(engine.EngineFault.new("verify_failed", "missing manifest.json in '${dir}'"))
+    }
+    let manifest_bytes = std.bytes.of_str(manifest_raw)
+    let manifest_sha = pe_codec.sha256(manifest_bytes.view_of())
+    let mv = engine.parse_json_obj(manifest_raw)?
+    let build_id = engine.j_req_str(mv, "build")?
+    let index_txt = std.sys.Fs.read_text("${dir}/index.html") catch {
+        _ => return .Err(engine.EngineFault.new("verify_failed", "missing index.html in '${dir}'"))
+    }
+    let expected_link = "<link rel=\"license\" href=\"app-${build_id}/${engine.NOTICES_FILENAME}\">"
+    if !index_txt.contains(expected_link) {
+        return .Err(engine.EngineFault.new("verify_failed", "index.html missing THIRD-PARTY-NOTICES license link"))
+    }
+    let verified_files: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    if mv.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let fv = values[i]
+            let rel_path = engine.j_req_str(fv, "path")?
+            let expected_sha = engine.j_req_str(fv, "sha256")?
+            let expected_b3 = engine.j_req_str(fv, "blake3")?
+            let expected_len = engine.j_opt_u64(fv, "bytes", 0u64)?
+            let full = "${dir}/${rel_path}"
+            let raw = std.sys.Fs.read(full) catch {
+                _ => return .Err(engine.EngineFault.new("verify_failed", "missing bundle file '${rel_path}'"))
+            }
+            if raw.len() != expected_len {
+                return .Err(engine.EngineFault.new("verify_failed", "byte length mismatch for '${rel_path}'"))
+            }
+            if opts.max_file_bytes is .Some(lim) {
+                if raw.len() > lim {
+                    return .Err(engine.EngineFault.new("size_limit", "file '${rel_path}' (${raw.len()} B) exceeds limit (${lim} B)"))
+                }
+            }
+            if pe_codec.sha256(raw.view_of()) != expected_sha || pe_codec.digest(raw.view_of()) != expected_b3 {
+                return .Err(engine.EngineFault.new("verify_failed", "digest mismatch for '${rel_path}'"))
+            }
+            verified_files += 1u64
+            total_bytes += raw.len()
+        }
+    }
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"verified\":true,\"dir\":")
+    jb.push_str(dir)
+    jb.push_raw(",\"build\":")
+    jb.push_str(build_id)
+    jb.push_raw(",\"manifestSha256\":")
+    jb.push_str(manifest_sha)
+    jb.push_raw(",\"files\":")
+    jb.push_u64(verified_files)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(total_bytes)
+    jb.push_raw(",\"hosted\":")
+    jb.push_bool(hosted)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Packs a project (or blank demo project) into `output_dir` with live Brotli + Gzip + BLAKE3
+/// dedup + optional deterministic PKZIP archive, then verifies every emitted file.
+pub fn run_pack_command(
+    project_dir: Option<str>,
+    output_dir: str,
+    profile: str,
+    compressed_only: bool,
+    zip_out: Option<str>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let proj = match project_dir {
+        .Some(pdir) => engine.read_project_dir(pdir)?
+        .None => engine.Project.blank("pe-bundle", "PsychoEngine Bundle")
+    }
+    let opts = engine.ExportOptions.from_profile(profile, compressed_only, .None)?
+    let extra = pe_codec.SortedMap.new<Vec<u8>>()
+    let bundle = engine.pack_project_bundle(proj, extra, opts)?
+    let verified = engine.verify_packed_bundle(bundle)?
+
+    if (try std.sys.Fs.make_dir_all(output_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to create output dir '${output_dir}'"))
+    }
+    for i in 0u64..bundle.files.len() {
+        if bundle.files.key_at(i) is .Some(rel_v) && bundle.files.val_at_view(i) is .Some(data_v) {
+            let full = "${output_dir}/${rel_v.to_owned()}"
+            if engine.rsplit_once_byte(full, 47u8) is .Some((par, _)) {
+                if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                    return .Err(engine.EngineFault.new("io_error", "failed to create '${par}'"))
+                }
+            }
+            let copy = Vec.with_capacity<u8>(data_v.len())
+            copy.push_bytes(data_v.view_of())
+            if (try std.sys.Fs.write(full, copy)).is_err() {
+                return .Err(engine.EngineFault.new("io_error", "failed to write '${full}'"))
+            }
+        }
+    }
+
+    let zip_bytes: u64 = 0u64
+    if zip_out is .Some(zpath) {
+        let zdata = engine.write_zip_archive(bundle.files)
+        zip_bytes = zdata.len()
+        if (try std.sys.Fs.write(zpath, zdata)).is_err() {
+            return .Err(engine.EngineFault.new("io_error", "failed to write zip '${zpath}'"))
+        }
+    }
+
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"ok\":true,\"build\":")
+    jb.push_str(bundle.build_id)
+    jb.push_raw(",\"project\":")
+    jb.push_str(bundle.project_id)
+    jb.push_raw(",\"output\":")
+    jb.push_str(output_dir)
+    jb.push_raw(",\"wire\":")
+    jb.push_str(bundle.wire_format)
+    jb.push_raw(",\"manifestSha256\":")
+    jb.push_str(bundle.manifest_sha256)
+    jb.push_raw(",\"verifiedEntries\":")
+    jb.push_u64(verified)
+    jb.push_raw(",\"emittedFiles\":")
+    jb.push_u64(bundle.files.len())
+    if zip_out is .Some(zp) {
+        jb.push_raw(",\"zip\":")
+        jb.push_str(zp)
+        jb.push_raw(",\"zipBytes\":")
+        jb.push_u64(zip_bytes)
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+pub struct ServeOptions {
+    pub dir: str
+    pub port: u16
+    pub once: bool
+    pub self_test: bool
+}
+
+/// Serves a static folder over local loopback HTTP/1.1 via `std.sys.Net`.
+/// In `--self-test` mode, binds an ephemeral loopback port (`0`), connects to itself, executes
+/// a live HTTP/1.1 `GET /manifest.json` (or `/index.html`) request, verifies `200 OK`, and exits!
+pub fn run_serve_command(
+    opts_in: ServeOptions,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let dir = opts_in.dir
+    let bind_port: u16 = if opts_in.self_test { 0u16 } else { opts_in.port }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, bind_port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32, v6_only: .None }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => return .Err(engine.EngineFault.new("net_error", "failed to bind 127.0.0.1:${bind_port}"))
+    }
+    let actual_port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => bind_port }
+
+    if opts_in.self_test {
+        // Connect loopback client to verify listener + HTTP/1.1 framing end-to-end
+        let dial_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, actual_port)
+        let client = std.sys.Net.connect(dial_addr, .None) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test loopback connect failed"))
+            }
+        }
+        let target_path = if (std.sys.Fs.exists("${dir}/manifest.json") catch { std.sys.IoError { .. } => false }) { "/manifest.json" } else { "/index.html" }
+        let req_wire = "GET ${target_path} HTTP/1.1\r\nHost: 127.0.0.1:${actual_port}\r\n\r\n"
+        std.sys.Net.send(client, req_wire) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test client send failed"))
+            }
+        }
+
+        let peer = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test accept failed"))
+            }
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = std.sys.Net.recv(peer, mut req_buf) catch { std.sys.IoError { .. } => 0u64 }
+        let resp_wire = serve_one_http_request(dir, std.text.from_utf8_lossy(req_buf.view_of()))
+        std.sys.Net.send(peer, resp_wire.view_of()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move peer)
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                return .Err(engine.EngineFault.new("net_error", "self-test server send failed"))
+            }
+        }
+        std.sys.Net.close_quiet(move peer)
+
+        let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Net.recv(client, mut resp_buf) catch { std.sys.IoError { .. } => 0u64 }
+        let resp_txt = std.text.from_utf8_lossy(resp_buf.view_of())
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move listener)
+
+        let ok200 = resp_txt.starts_with("HTTP/1.1 200 OK")
+        return .Ok("{\"ok\":${if ok200 { "true" } else { "false" }},\"url\":\"http://127.0.0.1:${actual_port}\",\"path\":\"${target_path}\",\"status\":${if ok200 { "200" } else { "404" }},\"bytes\":${resp_txt.len()}}")
+    }
+
+    std.sys.Stdio.write_out("{\"serving\":\"http://127.0.0.1:${actual_port}\",\"dir\":\"${dir}\"}\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("pe serve: stdout write failed")
+    }
+    let served: u64 = 0u64
+    loop {
+        let peer = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Net.recv(peer, mut req_buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0u64 {
+            let wire = serve_one_http_request(dir, std.text.from_utf8_lossy(req_buf.view_of()))
+            std.sys.Net.send(peer, wire.view_of()) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("pe serve: peer write failed")
+            }
+        }
+        std.sys.Net.close_quiet(move peer)
+        served += 1u64
+        if opts_in.once { break }
+    }
+    std.sys.Net.close_quiet(move listener)
+    .Ok("{\"ok\":true,\"served\":${served},\"port\":${actual_port}}")
+}
+
+priv fn serve_one_http_request(dir: str, raw_http: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let req = match engine.parse_http_request(raw_http) {
+        .Ok(r) => move r
+        .Err(_) => return engine.encode_http_binary_response(
+            engine.http_text_response(400u32, "Bad Request", "text/plain", "bad request"),
+            false,
+        )
+    }
+    let clean_path = engine.strip_http_query(req.path)
+    let clean = if clean_path == "/" { "index.html" } else if clean_path.starts_with("/") {
+        let pb: [u8] = clean_path
+        std.text.from_utf8_lossy(pb[1u64..pb.len()])
+    } else {
+        clean_path
+    }
+    if clean.contains("..") || clean.contains("\\") {
+        return engine.encode_http_binary_response(
+            engine.http_text_response(403u32, "Forbidden", "text/plain", "forbidden"),
+            false,
+        )
+    }
+    let full = "${dir}/${clean}"
+    let body = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => return engine.encode_http_binary_response(
+            engine.http_text_response(404u32, "Not Found", "text/plain", "not found"),
+            false,
+        )
+    }
+    let mime = engine.mime_type_for_path(clean)
+    engine.encode_http_binary_response(engine.HttpBinaryResponse {
+        status: 200u32
+        reason: "OK"
+        content_type: mime
+        extra_headers: ""
+        body: move body
+    }, req.method == "HEAD")
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level CLI Execution Router (`execute_cli`)
+// ---------------------------------------------------------------------------
+
+pub struct CliOutcome {
+    pub exit_code: u8
+    pub output_json: Option<str>
+    pub output_text: Option<str>
+    pub pretty: bool
+}
+
+priv fn parse_global_plugins_flag(args: [str]) -> Result<(Option<str>, Vec<str>), engine.EngineFault> {
+    let plugins_csv: Option<str> = .None
+    let rest = Vec.with_capacity<str>(args.len())
+    let i: u64 = 0u64
+    let is_build_custom = is_custom_build_invocation(args)
+    while i < args.len() {
+        let a = args[i]
+        if !is_build_custom && a.starts_with("--plugins=") {
+            let ab: [u8] = a
+            plugins_csv = .Some(std.text.from_utf8_lossy(ab[10u64..ab.len()]))
+            i += 1u64
+            continue
+        }
+        if !is_build_custom && a == "--plugins" && i + 1u64 < args.len() {
+            plugins_csv = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        rest.push(a.clone())
+        i += 1u64
+    }
+    .Ok((plugins_csv, move rest))
+}
+
+priv fn extract_flag_value(args: [str], flag: str) -> Option<str> {
+    let eq_prefix = "--${flag}="
+    let exact = "--${flag}"
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with(eq_prefix) {
+            let ab: [u8] = a
+            return .Some(std.text.from_utf8_lossy(ab[eq_prefix.len()..ab.len()]))
+        }
+        if a == exact && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn resolve_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ENGINE_HOME") is .Some(h) {
+        if h.len() > 0u64 { return h }
+    }
+    if std.sys.Env.var("PWD") is .Some(cwd) {
+        if cwd.len() > 0u64 { return cwd }
+    }
+    "."
+}
+
+priv fn format_json_output(raw: str, pretty: bool) -> str {
+    if !pretty { return raw.clone() }
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
+}
+
+priv struct LeadingCliFlags {
+    socket: Option<str>
+    actor: Option<str>
+    session: Option<str>
+    grants: Option<str>
+    rest: Vec<str>
+}
+
+priv fn strip_leading_cli_flags(args: [str]) -> LeadingCliFlags {
+    let sock: Option<str> = .None
+    let actor: Option<str> = .None
+    let session: Option<str> = .None
+    let grants: Option<str> = .None
+    let rest = Vec.with_capacity<str>(args.len())
+    let i: u64 = 0u64
+    let saw_op = false
+    while i < args.len() {
+        let a = args[i]
+        if !saw_op {
+            if a == "--json" || a == "--pretty" || a == "--direct" || a == "--no-output-schema" {
+                i += 1u64
+                continue
+            }
+            if (sock is .None) && a.starts_with("--socket=") {
+                let ab: [u8] = a
+                sock = .Some(std.text.from_utf8_lossy(ab[9u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (sock is .None) && a == "--socket" && i + 1u64 < args.len() {
+                sock = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if (actor is .None) && a.starts_with("--actor=") {
+                let ab: [u8] = a
+                actor = .Some(std.text.from_utf8_lossy(ab[8u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (actor is .None) && a == "--actor" && i + 1u64 < args.len() {
+                actor = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if (session is .None) && a.starts_with("--session=") {
+                let ab: [u8] = a
+                session = .Some(std.text.from_utf8_lossy(ab[10u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (session is .None) && a == "--session" && i + 1u64 < args.len() {
+                session = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if (grants is .None) && a.starts_with("--grants=") {
+                let ab: [u8] = a
+                grants = .Some(std.text.from_utf8_lossy(ab[9u64..ab.len()]))
+                i += 1u64
+                continue
+            }
+            if (grants is .None) && a == "--grants" && i + 1u64 < args.len() {
+                grants = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            saw_op = true
+        }
+        rest.push(a.clone())
+        i += 1u64
+    }
+    LeadingCliFlags { socket: sock, actor, session, grants, rest: move rest }
+}
+
+priv fn inject_session_into_json(payload: str, session_opt: Option<str>) -> str {
+    let .Some(sid) = session_opt else { return payload.clone() }
+    let trimmed = payload.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") || trimmed.contains("\"session\"") {
+        return payload.clone()
+    }
+    let inner_b: [u8] = trimmed
+    let inner = std.text.from_utf8_lossy(inner_b[1u64..(inner_b.len() - 1u64)]).trim()
+    let jb = engine.JsonOut.with_capacity(trimmed.len() + sid.len() + 24u64)
+    jb.push_raw("{\"session\":")
+    jb.push_str(sid)
+    if inner.len() > 0u64 {
+        jb.push_byte(44u8)
+        jb.push_raw(inner)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Executes one CLI command against a freshly assembled `engine.EngineService` populated with
+/// the selected compiled Tier 1 plugins (`--plugins=...` or all 22 stock plugins by default),
+/// or forwards live over `--socket <path>` to a resident Unix-domain socket daemon.
+pub fn execute_cli(raw_args: [str]) -> CliOutcome
+needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw,
+} {
+    let pretty = has_flag(raw_args, "--pretty")
+    let (plugins_csv_opt, after_plugins) = match parse_global_plugins_flag(raw_args) {
+        .Ok(x) => move x
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("cli")), output_text: .None, pretty }
+    }
+    let lead = strip_leading_cli_flags(after_plugins.view_of())
+    let socket_opt = lead.socket
+    let lead_actor = lead.actor
+    let lead_session = lead.session
+    let lead_grants = lead.grants
+    let args = lead.rest
+
+    // Empty args or --help
+    if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" || args[0u64] == "help" {
+        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CLI_HELP), pretty: false }
+    }
+
+    let op = args[0u64]
+
+    // If `--socket <path>` (or ENGINE_SOCKET for non-serve commands) is supplied, forward live!
+    let target_socket: Option<str> = match socket_opt {
+        .Some(s) => .Some(s)
+        .None => if op != "serve" && op != "__resident" && op != "__stay" {
+            match std.sys.Env.var("ENGINE_SOCKET") {
+                .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+    if target_socket is .Some(sp) {
+        if op != "serve" && op != "__resident" {
+            let actor_fwd = match lead_actor {
+                .Some(a) => a.clone()
+                .None => match extract_flag_value(args.view_of(), "actor") { .Some(a) => a, .None => "local" }
+            }
+            return forward_cli_over_socket(sp, actor_fwd, args.view_of(), pretty)
+        }
+    }
+
+    // Parse optional --plugins=... filter (defaults to all 22 compiled stock plugins)
+    let filter = match plugins_csv_opt {
+        .Some(csv) => match PluginFilter.parse_csv(csv, .Pe, true) {
+            .Ok(f) => f
+            .Err(fault) => return CliOutcome { exit_code: 1u8, output_json: .Some(fault.to_envelope_json(op)), output_text: .None, pretty }
+        }
+        .None => PluginFilter.all_compiled()
+    }
+
+    // Parse optional --actor & --grants narrowing
+    let actor = match lead_actor {
+        .Some(a) => a
+        .None => match extract_flag_value(args.view_of(), "actor") { .Some(a) => a, .None => "local" }
+    }
+    let grants_csv_opt: Option<str> = match lead_grants {
+        .Some(g) => .Some(g)
+        .None => extract_flag_value(args.view_of(), "grants")
+    }
+    let grants = match grants_csv_opt {
+        .Some(gcsv) => {
+            let parts = gcsv.split(",")
+            let cleaned = Vec.new<str>()
+            for i in 0u64..parts.len() {
+                let t = parts[i].trim()
+                if t.len() > 0u64 { cleaned.push(t) }
+            }
+            match engine.parse_grant_set(cleaned.view_of()) {
+                .Ok(gs) => gs
+                .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+            }
+        }
+        .None => pe_plugin.GrantSet.all()
+    }
+
+    // Assemble EngineService + register all selected Tier 1 compiled AuthorPlugins
+    let home = resolve_home_dir()
+    let svc = engine.EngineService.with_actor_and_grants(actor, grants, home, engine.Project.blank("pe-session", "PsychoEngine"))
+    let reg_summary = match register_stock_plugins(mut svc.plugins, filter) {
+        .Ok(s) => move s
+        .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
+    let bundle = StockPluginBundle.new(filter)
+
+    // 1. --version / -V / version
+    if op == "--version" || op == "-V" || op == "version" {
+        let jb = engine.JsonOut.with_capacity(384u64)
+        jb.push_raw("{\"name\":\"PsychoEngine\",\"version\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"engine\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"api\":")
+        jb.push_u64(engine.ENGINE_API.to_u64())
+        jb.push_raw(",\"dispatcherProtocol\":")
+        jb.push_u64(DISPATCHER_PROTOCOL.to_u64())
+        jb.push_raw(",\"schema\":")
+        jb.push_str(engine.registry_schema_digest())
+        jb.push_raw(",\"compiledPlugins\":")
+        jb.push_u64(COMPILED_PLUGIN_COUNT)
+        jb.push_raw(",\"activePlugins\":")
+        jb.push_u64(reg_summary.total_plugins)
+        jb.push_raw(",\"pluginCommands\":")
+        jb.push_u64(reg_summary.total_commands)
+        jb.push_raw(",\"pluginSchemas\":")
+        jb.push_u64(reg_summary.total_schemas)
+        jb.push_raw(",\"builtinCommands\":")
+        jb.push_u64(engine.builtin_commands().len())
+        jb.push_raw(",\"language\":\"Venom\"}")
+        return CliOutcome { exit_code: 0u8, output_json: .Some(jb.into_str()), output_text: .None, pretty }
+    }
+
+    // 2. doctor
+    if op == "doctor" {
+        let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "pe" }
+        let _route = match select_version_route(raw_args, |_op, _p| -> Result<str, engine.EngineFault> { .Ok("{}") }) {
+            .Ok(s) => move s
+            .Err(_) => VersionSelection.empty()
+        }
+        let out = run_doctor(home, exe, reg_summary)
+        return CliOutcome { exit_code: 0u8, output_json: .Some(out), output_text: .None, pretty }
+    }
+
+    // 3. plugins [list|commands|schemas]
+    if op == "plugins" || op == "--plugins" {
+        let sub = if args.len() > 1u64 && !args[1u64].starts_with("-") { args[1u64] } else { "list" }
+        let include_cmds = sub == "commands" || has_flag(args.view_of(), "--commands")
+        return CliOutcome {
+            exit_code: 0u8
+            output_json: .Some(reg_summary.to_json(include_cmds))
+            output_text: .None
+            pretty
+        }
+    }
+
+    // 4. api
+    if op == "api" {
+        let bcmds = engine.builtin_commands()
+        let pnames = svc.plugins.commands_names()
+        let jb = engine.JsonOut.with_capacity(2048u64)
+        jb.push_raw("{\"schema\":")
+        jb.push_str(engine.registry_schema_digest())
+        jb.push_raw(",\"engine\":")
+        jb.push_str(engine.ENGINE_VERSION)
+        jb.push_raw(",\"builtinCount\":")
+        jb.push_u64(bcmds.len())
+        jb.push_raw(",\"pluginCount\":")
+        jb.push_u64(reg_summary.total_plugins)
+        jb.push_raw(",\"pluginCommandCount\":")
+        jb.push_u64(pnames.len())
+        jb.push_raw(",\"pluginSchemaCount\":")
+        jb.push_u64(reg_summary.total_schemas)
+        jb.push_raw(",\"playerCache\":")
+        jb.push_str(engine.WIRE_FORMAT)
+        jb.push_raw(",\"pluginCommands\":")
+        jb.push_str_list(pnames.view_of())
+        jb.push_byte(125u8)
+        return CliOutcome { exit_code: 0u8, output_json: .Some(jb.into_str()), output_text: .None, pretty }
+    }
+
+    // 5. mcp [--self-test] [--tools a,b] [--session ID]
+    if op == "mcp" {
+        let domains = Vec.new<str>()
+        if extract_flag_value(args.view_of(), "tools") is .Some(tcsv) {
+            let parts = tcsv.split(",")
+            for i in 0u64..parts.len() {
+                let d = parts[i].trim()
+                if d.len() > 0u64 { domains.push(d) }
+            }
+        }
+        if has_flag(args.view_of(), "--self-test") {
+            return match run_mcp_self_test(mut svc, bundle, reg_summary, domains.view_of()) {
+                .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+                .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mcp")), output_text: .None, pretty }
+            }
+        }
+        let sess_opt = extract_flag_value(args.view_of(), "session")
+        return match run_mcp_stdio(mut svc, bundle, domains.view_of(), sess_opt) {
+            .Ok(()) => CliOutcome { exit_code: 0u8, output_json: .None, output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("mcp")), output_text: .None, pretty }
+        }
+    }
+
+    // 6. run <script.venom> (Baku-style pe-script cdylib compile + execute + BLAKE3 cache!)
+    if op == "run" {
+        let sargs = ScriptRunArgs.defaults()
+        if extract_flag_value(args.view_of(), "input") is .Some(v) { sargs.input_json = v }
+        if extract_flag_value(args.view_of(), "state") is .Some(v) { sargs.initial_state = v }
+        if extract_flag_value(args.view_of(), "eval") is .Some(v) { sargs.eval_source = .Some(v) }
+        if extract_flag_value(args.view_of(), "module-id") is .Some(v) { sargs.module_id = v }
+        if extract_flag_value(args.view_of(), "state-schema") is .Some(v) { sargs.state_schema = v }
+        if extract_flag_value(args.view_of(), "state-type") is .Some(v) { sargs.state_type = .Some(v) }
+        if extract_flag_value(args.view_of(), "cache-dir") is .Some(v) { sargs.cache_dir = v }
+        if extract_flag_value(args.view_of(), "venom-bin") is .Some(v) { sargs.compiler_bin = v }
+        if extract_flag_value(args.view_of(), "std-store") is .Some(v) { sargs.std_store = v }
+        sargs.verify_cache_hit = has_flag(args.view_of(), "--verify-cache-hit")
+        if extract_flag_value(args.view_of(), "max-steps") is .Some(ms) {
+            let parsed_opt: Option<u64> = try std.num.parse_u64(ms)
+            if parsed_opt is .Some(n) { sargs.max_steps = n }
+        }
+        // First non-flag positional arg after `run` is the .venom script path
+        let idx: u64 = 1u64
+        while idx < args.len() {
+            let tok = args[idx]
+            if tok.starts_with("--") {
+                if !tok.contains("=") && tok != "--pretty" && tok != "--json" && tok != "--verify-cache-hit" {
+                    idx += 2u64
+                } else {
+                    idx += 1u64
+                }
+                continue
+            }
+            sargs.script_path = .Some(tok.clone())
+            break
+        }
+        return match execute_venom_script_run(sargs, mut svc.store) {
+            .Ok(out) => CliOutcome { exit_code: 0u8, output_json: .Some(out.to_json()), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("run")), output_text: .None, pretty }
+        }
+    }
+
+    // 7. verify [--echo | --hosted] [dir]
+    if op == "verify" {
+        if has_flag(args.view_of(), "--echo") {
+            return match run_echo_verify_suite() {
+                .Ok(rep) => {
+                    let code: u8 = if rep.verdict == "pass" { 0u8 } else { 1u8 }
+                    CliOutcome { exit_code: code, output_json: .Some(rep.to_json()), output_text: .None, pretty }
+                }
+                .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("verify")), output_text: .None, pretty }
+            }
+        }
+        let hosted = has_flag(args.view_of(), "--hosted")
+        let profile = match extract_flag_value(args.view_of(), "profile") { .Some(p) => p, .None => "portable" }
+        let max_bytes: Option<u64> = match extract_flag_value(args.view_of(), "max-file-bytes") {
+            .Some(s) => try std.num.parse_u64(s)
+            .None => .None
+        }
+        let target_dir = match extract_flag_value(args.view_of(), "path") {
+            .Some(p) => p
+            .None => {
+                let found = "dist/web"
+                for i in 1u64..args.len() {
+                    if !args[i].starts_with("-") { found = args[i].clone(); break }
+                }
+                found
+            }
+        }
+        return match verify_bundle_dir_on_disk(target_dir, hosted, profile, max_bytes) {
+            .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("verify")), output_text: .None, pretty }
+        }
+    }
+
+    // 8. pack [project_dir] --output <DIR> [--profile ...] [--compressed-only] [--zip FILE.zip]
+    if op == "pack" {
+        let out_dir = match extract_flag_value(args.view_of(), "output") { .Some(o) => o, .None => "dist/web" }
+        let profile = match extract_flag_value(args.view_of(), "profile") { .Some(p) => p, .None => "portable" }
+        let comp_only = has_flag(args.view_of(), "--compressed-only")
+        let zip_out = extract_flag_value(args.view_of(), "zip")
+        let proj_dir: Option<str> = if has_flag(args.view_of(), "--blank") {
+            .None
+        } else {
+            extract_flag_value(args.view_of(), "project")
+        }
+        return match run_pack_command(proj_dir, out_dir, profile, comp_only, zip_out) {
+            .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("pack")), output_text: .None, pretty }
+        }
+    }
+
+    // 9. build --custom / build.custom (native Venom plugin-pruning builder!)
+    if is_custom_build_invocation(args.view_of()) {
+        if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
+            return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some(CUSTOM_BUILD_HELP), pretty: false }
+        }
+        let target_raw = match extract_flag_value(args.view_of(), "target") { .Some(t) => t, .None => "pe" }
+        let target = match BuildTarget.parse(target_raw) {
+            .Ok(t) => t
+            .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+        }
+        let out_dir = match extract_flag_value(args.view_of(), "output") { .Some(o) => o, .None => "" }
+        let proj_dir = extract_flag_value(args.view_of(), "project")
+        let sel: PluginSelection = if has_flag(args.view_of(), "--no-plugins") {
+            .None
+        } else if has_flag(args.view_of(), "--all-plugins") {
+            .All
+        } else if extract_flag_value(args.view_of(), "plugins") is .Some(csv) {
+            let parts = csv.split(",")
+            let ids = Vec.new<str>()
+            for i in 0u64..parts.len() {
+                let t = parts[i].trim()
+                if t.len() > 0u64 { ids.push(t) }
+            }
+            .Explicit { ids: move ids }
+        } else {
+            .Auto
+        }
+        let third_party = Vec.new<ThirdPartyPlugin>()
+        let idx: u64 = 1u64
+        while idx < args.len() {
+            let a = args[idx]
+            if a.starts_with("--add-plugin=") {
+                let ab: [u8] = a
+                let spec = std.text.from_utf8_lossy(ab[13u64..ab.len()])
+                match parse_third_party_plugin(spec) {
+                    .Ok(tp) => third_party.push(move tp)
+                    .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+                }
+            } else if a == "--add-plugin" && idx + 1u64 < args.len() {
+                match parse_third_party_plugin(args[idx + 1u64]) {
+                    .Ok(tp) => third_party.push(move tp)
+                    .Err(f) => return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+                }
+                idx += 1u64
+            }
+            idx += 1u64
+        }
+        let req = CustomBuildRequest {
+            target
+            output_dir: out_dir
+            project_dir: proj_dir
+            selection: move sel
+            third_party: move third_party
+            compile: has_flag(args.view_of(), "--compile")
+            release: has_flag(args.view_of(), "--release")
+            force: has_flag(args.view_of(), "--force")
+        }
+        return match execute_custom_build(req) {
+            .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
+        }
+    }
+
+    // 10. fork <init|status|verify|pin|rollback|remap>
+    if op == "fork" || op.starts_with("fork.") {
+        let sub = if op == "fork" {
+            if args.len() > 1u64 { args[1u64].clone() } else { "" }
+        } else {
+            let ob: [u8] = op
+            std.text.from_utf8_lossy(ob[5u64..ob.len()])
+        }
+        let path_opt = extract_flag_value(args.view_of(), "path")
+        let res: Result<str, engine.EngineFault> = if sub == "init" {
+            match (path_opt, extract_flag_value(args.view_of(), "project")) {
+                (.Some(fdir), .Some(pdir)) => {
+                    let up = match extract_flag_value(args.view_of(), "upstream") { .Some(u) => u, .None => home.clone() }
+                    let pname = match extract_flag_value(args.view_of(), "name") { .Some(n) => n, .None => "fork-game" }
+                    match ForkWorkspace.init(ForkInitParams {
+                        fork_dir: fdir
+                        upstream_src_dir: up
+                        project_dir: pdir
+                        project_name: pname
+                    }) {
+                        .Ok(ws) => ws.status_json()
+                        .Err(e) => .Err(e)
+                    }
+                }
+                _ => .Err(engine.EngineFault.new("invalid_request", "fork init requires --path <DIR> --project <DIR>"))
+            }
+        } else if sub == "status" {
+            match path_opt {
+                .Some(fdir) => match ForkWorkspace.open(fdir) { .Ok(ws) => ws.status_json(), .Err(e) => .Err(e) }
+                .None => .Err(engine.EngineFault.new("invalid_request", "fork status requires --path <DIR>"))
+            }
+        } else if sub == "record-revision" {
+            match (path_opt, extract_flag_value(args.view_of(), "build")) {
+                (.Some(fdir), .Some(bid)) => match ForkWorkspace.open(fdir) {
+                    .Ok(ws) => match hash_directory_tree("${ws.dir}/edit", false) {
+                        .Ok(ed) => match ws.record_revision(seal_file_tree(ed), bid) {
+                            .Ok(id) => .Ok("{\"id\":\"${id}\"}")
+                            .Err(e) => .Err(e)
+                        }
+                        .Err(e) => .Err(e)
+                    }
+                    .Err(e) => .Err(e)
+                }
+                _ => .Err(engine.EngineFault.new("invalid_request", "fork record-revision requires --path <DIR> --build <ID>"))
+            }
+        } else if sub == "qualify" {
+            match (path_opt, extract_flag_value(args.view_of(), "reference"), extract_flag_value(args.view_of(), "candidate")) {
+                (.Some(fdir), .Some(ref_id), .Some(cand_id)) => match ForkWorkspace.open(fdir) {
+                    .Ok(ws) => {
+                        let data_j = match extract_flag_value(args.view_of(), "delta") { .Some(s) => s, .None => "{}" }
+                        let trials_j = match extract_flag_value(args.view_of(), "trials") { .Some(s) => s, .None => "[]" }
+                        let lim_opt: Option<f64> = match extract_flag_value(args.view_of(), "max-regression") {
+                            .Some(s) => match engine.parse_json_obj("{\"maxRegression\":${s}}") {
+                                .Ok(v) => match parse_max_regression(v) { .Ok(l) => l, .Err(_) => .None }
+                                .Err(_) => .None
+                            }
+                            .None => .None
+                        }
+                        let judged: JudgeTime = match (engine.parse_json_obj(data_j), try std.json.Value.parse(trials_j)) {
+                            (.Ok(dv), .Ok(tv)) => judge_abba_timing(dv, tv, lim_opt)
+                            _ => .Within
+                        }
+                        let within = judged.within_opt()
+                        let eligible = within == .Some(true)
+                        match ws.record_qualification(ref_id, cand_id, eligible, within) {
+                            .Ok(pid) => .Ok("{\"proof\":\"${pid}\",\"eligible\":${if eligible { "true" } else { "false" }}}")
+                            .Err(e) => .Err(e)
+                        }
+                    }
+                    .Err(e) => .Err(e)
+                }
+                _ => .Err(engine.EngineFault.new("invalid_request", "fork qualify requires --path <DIR> --reference <64-hex> --candidate <64-hex>"))
+            }
+        } else if sub == "verify" {
+            match (path_opt, extract_flag_value(args.view_of(), "id")) {
+                (.Some(fdir), .Some(id)) => match ForkWorkspace.open(fdir) {
+                    .Ok(ws) => match ws.verify_revision(id) {
+                        .Ok(v) => .Ok(std.json.encode<std.json.Value>(v))
+                        .Err(e) => .Err(e)
+                    }
+                    .Err(e) => .Err(e)
+                }
+                _ => .Err(engine.EngineFault.new("invalid_request", "fork verify requires --path <DIR> --id <64-hex>"))
+            }
+        } else if sub == "pin" || sub == "rollback" {
+            let gen_val: u64 = match extract_flag_value(args.view_of(), "generation") {
+                .Some(g) => std.num.parse_u64(g) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+                .None => 0u64
+            }
+            match path_opt {
+                .Some(fdir) => match ForkWorkspace.open(fdir) {
+                    .Ok(ws) => match ws.select_pin(
+                        gen_val,
+                        extract_flag_value(args.view_of(), "id"),
+                        extract_flag_value(args.view_of(), "proof"),
+                        sub == "rollback",
+                    ) {
+                        .Ok(st) => .Ok(st.to_json())
+                        .Err(e) => .Err(e)
+                    }
+                    .Err(e) => .Err(e)
+                }
+                .None => .Err(engine.EngineFault.new("invalid_request", "fork ${sub} requires --path <DIR>"))
+            }
+        } else if sub == "remap" {
+            let cache = match path_opt { .Some(p) => "${p}/cache", .None => "/tmp/pe-fork/cache" }
+            match build_remap_rules(cache, std.sys.Env.var("HOME"), std.sys.Env.var("BLOOD_STD_STORE")) {
+                .Ok(rules) => {
+                    if extract_flag_value(args.view_of(), "verify-artifact") is .Some(art_path) {
+                        let raw_b = std.sys.Fs.read(art_path) catch {
+                            std.sys.IoError { .. } => return CliOutcome {
+                                exit_code: 1u8
+                                output_json: .Some(engine.EngineFault.new("io_error", "failed to read '${art_path}'").to_envelope_json("fork.remap"))
+                                output_text: .None
+                                pretty
+                            }
+                        }
+                        if verify_no_leaked_paths(rules.view_of(), raw_b.view_of()) is .Err(e) {
+                            return CliOutcome { exit_code: 1u8, output_json: .Some(e.to_envelope_json("fork.remap")), output_text: .None, pretty }
+                        }
+                    }
+                    let flags = encode_remap_flags(rules.view_of())
+                    let jb = engine.JsonOut.with_capacity(256u64)
+                    jb.push_raw("{\"count\":")
+                    jb.push_u64(rules.len())
+                    jb.push_raw(",\"encoded\":")
+                    jb.push_str(flags)
+                    jb.push_byte(125u8)
+                    .Ok(jb.into_str())
+                }
+                .Err(e) => .Err(e)
+            }
+        } else {
+            .Err(engine.EngineFault.new("invalid_request", "choose fork init, status, record-revision, qualify, verify, pin, rollback, or remap"))
+        }
+        return match res {
+            .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("fork.${sub}")), output_text: .None, pretty }
+        }
+    }
+
+    // 11. serve [dir] [--socket <path>] [--http <port> | --port <port>] [--project <dir>] [--once] [--self-test]
+    if op == "serve" {
+        let sock_opt = extract_flag_value(args.view_of(), "socket")
+        let http_flag = extract_flag_value(args.view_of(), "http")
+        let port_flag = extract_flag_value(args.view_of(), "port")
+        let proj_opt = extract_flag_value(args.view_of(), "project")
+        let serve_dir = match extract_flag_value(args.view_of(), "path") {
+            .Some(d) => d
+            .None => match extract_flag_value(args.view_of(), "dir") {
+                .Some(d) => d
+                .None => {
+                    let found = "."
+                    let idx: u64 = 1u64
+                    while idx < args.len() {
+                        let tok = args[idx]
+                        if tok.starts_with("--") {
+                            if !tok.contains("=") && tok != "--once" && tok != "--self-test" && tok != "--pretty" && tok != "--json" && tok != "--quiet" {
+                                idx += 2u64
+                            } else {
+                                idx += 1u64
+                            }
+                            continue
+                        }
+                        found = tok.clone()
+                        break
+                    }
+                    found
+                }
+            }
+        }
+        if has_flag(args.view_of(), "--self-test") && (sock_opt is .None) {
+            let p_u64: u64 = match http_flag {
+                .Some(s) => std.num.parse_u64(s) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+                .None => match port_flag {
+                    .Some(s) => std.num.parse_u64(s) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+                    .None => 0u64
+                }
+            }
+            return match run_serve_command(ServeOptions {
+                dir: serve_dir
+                port: p_u64.to_u16()
+                once: true
+                self_test: true
+            }) {
+                .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+                .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("serve")), output_text: .None, pretty }
+            }
+        }
+
+        let http_port_opt: Option<u16> = match http_flag {
+            .Some(s) => .Some((std.num.parse_u64(s) catch { std.Malformed => 0u64, std.Overflow => 0u64 }).to_u16())
+            .None => match port_flag {
+                .Some(s) => .Some((std.num.parse_u64(s) catch { std.Malformed => 4178u64, std.Overflow => 4178u64 }).to_u16())
+                .None => if sock_opt is .None { .Some(4178u16) } else { .None }
+            }
+        }
+        return match run_resident_daemon(DaemonOptions {
+            socket_path: sock_opt
+            http_port: http_port_opt
+            serve_dir
+            repo_root: home.clone()
+            project_dir: proj_opt
+            once: has_flag(args.view_of(), "--once")
+            self_test: has_flag(args.view_of(), "--self-test")
+            quiet: has_flag(args.view_of(), "--quiet")
+        }, mut svc, bundle, reg_summary) {
+            .Ok(rep) => CliOutcome { exit_code: 0u8, output_json: .Some(rep.to_json()), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("serve")), output_text: .None, pretty }
+        }
+    }
+
+    // 11a. Resident helper subcommands (`__resident <sock>` & `__stay`, `origin/main` `15a492278`)
+    if op == "__resident" {
+        let sock = if args.len() > 1u64 { args[1u64].clone() } else { compute_resident_socket_address(home) }
+        return match run_resident_daemon(DaemonOptions {
+            socket_path: .Some(sock)
+            http_port: .None
+            serve_dir: home.clone()
+            repo_root: home.clone()
+            project_dir: extract_flag_value(args.view_of(), "project")
+            once: has_flag(args.view_of(), "--once")
+            self_test: false
+            quiet: true
+        }, mut svc, bundle, reg_summary) {
+            .Ok(rep) => CliOutcome { exit_code: 0u8, output_json: .Some(rep.to_json()), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("__resident")), output_text: .None, pretty }
+        }
+    }
+    if op == "__stay" {
+        let offer = resident_stay_offer_json(home, actor, grants)
+        return CliOutcome { exit_code: 0u8, output_json: .Some(offer), output_text: .None, pretty }
+    }
+
+    // 11b. Installation management (`pin`, `unpin`, `versions`, `rollback`)
+    if op == "pin" || op == "unpin" || op == "versions" || op == "rollback" {
+        let prefix = match std.sys.Env.var("PSYCHOENGINE_HOME") { .Some(p) => p, .None => home.clone() }
+        let res: Result<str, engine.EngineFault> = if op == "pin" {
+            let ver_arg = if args.len() > 1u64 { args[1u64] } else { "" }
+            match write_pin_file(home, ver_arg) {
+                .Ok(v) => .Ok("{\"project\":\"${home}\",\"pin\":\"${v}\"}")
+                .Err(e) => .Err(e)
+            }
+        } else if op == "unpin" {
+            match remove_pin_file(home) {
+                .Ok(()) => .Ok("{\"project\":\"${home}\",\"pin\":null}")
+                .Err(e) => .Err(e)
+            }
+        } else if op == "versions" {
+            match read_active_record(prefix) {
+                .Ok(rec) => {
+                    let prev_j = match rec.previous { .Some(p) => "\"${p}\"", .None => "null" }
+                    .Ok("{\"active\":\"${rec.current}\",\"previous\":${prev_j}}")
+                }
+                .Err(e) => .Err(e)
+            }
+        } else {
+            match rollback_installation(prefix, engine.ENGINE_VERSION) {
+                .Ok(rec) => {
+                    let prev_j = match rec.previous { .Some(p) => "\"${p}\"", .None => "null" }
+                    .Ok("{\"active\":\"${rec.current}\",\"previous\":${prev_j}}")
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        return match res {
+            .Ok(j) => CliOutcome { exit_code: 0u8, output_json: .Some(j), output_text: .None, pretty }
+            .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+        }
+    }
+
+    // 12. skill
+    if op == "skill" {
+        let candidates: [str; 3] = [
+            "${home}/skills/psychoengine/SKILL.md",
+            "${home}/.agents/skills/psychoengine/SKILL.md",
+            "${home}/packages/engine/skills/psychoengine/SKILL.md",
+        ]
+        for i in 0u64..3u64 {
+            if (std.sys.Fs.exists(candidates[i]) catch { std.sys.IoError { .. } => false }) {
+                let jb = engine.JsonOut.with_capacity(128u64)
+                jb.push_raw("{\"name\":\"psychoengine\",\"path\":")
+                jb.push_str(candidates[i])
+                jb.push_byte(125u8)
+                return CliOutcome { exit_code: 0u8, output_json: .Some(jb.into_str()), output_text: .None, pretty }
+            }
+        }
+        let f = engine.EngineFault.new("not_found", "the psychoengine skill is missing")
+        return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("skill")), output_text: .None, pretty }
+    }
+
+    // 13. Built-in catalog & direct engine or plugin command invocation
+    let payload_json = inject_session_into_json(build_direct_args_json(op, args.view_of()), lead_session)
+    let guide_text_only = op == "guide" && has_flag(args.view_of(), "--text")
+    let direct_res: Result<str, engine.EngineFault> = if op == "guide" && try_modeler_guide_json(payload_json, bundle.filter) is .Some(mg) {
+        .Ok(mg)
+    } else if svc.plugins.commands.contains(op) {
+        let ctx = pe_plugin.AuthorCtx.new(grants, "r_0")
+        let p_res = try pe_plugin.dispatch_author_command<StockPluginBundle>(bundle, svc.plugins.commands, mut ctx, op, payload_json)
+        match p_res {
+            .Ok(s) => .Ok(s)
+            .Err(pe_plugin.PluginError.GrantDenied { required, command }) => .Err(engine.EngineFault.new("capability_denied", "grant '${required}' required for '${command}'"))
+            .Err(_) => .Err(engine.EngineFault.new("plugin_error", "plugin command '${op}' failed"))
+        }
+    } else {
+        svc.call(op, payload_json)
+    }
+
+    match direct_res {
+        .Ok(val) => {
+            if guide_text_only {
+                // A command's description has no guide text of its own (`crates/pe/src/lib.rs`, `913ba58a0`).
+                if engine.parse_json_obj(val) is .Ok(gv) {
+                    if engine.j_opt_str(gv, "guide") is .Some(txt) {
+                        return CliOutcome { exit_code: 0u8, output_json: .None, output_text: .Some("${txt}\n"), pretty: false }
+                    }
+                }
+            }
+            CliOutcome { exit_code: 0u8, output_json: .Some(val), output_text: .None, pretty }
+        }
+        .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
+}
+
+priv fn try_modeler_guide_json(payload_json: str, filter: PluginFilter) -> Option<str> {
+    if !filter.has(IDX_MODELER) { return .None }
+    let .Ok(v) = engine.parse_json_obj(payload_json) else { return .None }
+    let .Some(topic) = engine.j_opt_str(v, "topic") else { return .None }
+    let txt_opt: Option<str> = if topic == "model" {
+        .Some("# Procedural Modeler & Scene Lint\n\n${pe_modeler.GUIDE_BRICK_NOTE}\n\n${pe_modeler.GUIDE_LINT_TOPIC}")
+    } else {
+        pe_modeler.guide_topic(topic)
+    }
+    let .Some(txt) = txt_opt else { return .None }
+    let jb = engine.JsonOut.with_capacity(txt.len() + 128u64)
+    jb.push_raw("{\"topic\":")
+    jb.push_str(topic)
+    jb.push_raw(",\"guide\":")
+    jb.push_str(txt)
+    jb.push_raw(",\"sections\":[\"model\",\"model materials\",\"model lint\"]}")
+    .Some(jb.into_str())
+}
+
+priv fn build_direct_args_json(op: str, args: [str]) -> str {
+    // Inline JSON object takes precedence
+    for i in 1u64..args.len() {
+        if args[i].starts_with("{") { return args[i].clone() }
+    }
+    if op == "guide" {
+        let topic: str = "start"
+        for i in 1u64..args.len() {
+            let a = args[i]
+            if !a.starts_with("-") {
+                topic = a.clone()
+                break
+            }
+        }
+        let jb = engine.JsonOut.with_capacity(64u64)
+        jb.push_raw("{\"topic\":"); jb.push_str(topic); jb.push_byte(125u8)
+        return jb.into_str()
+    }
+    if op == "search" {
+        let q = if args.len() > 1u64 && !args[1u64].starts_with("-") { args[1u64] } else { "" }
+        let jb = engine.JsonOut.with_capacity(64u64)
+        jb.push_raw("{\"query\":"); jb.push_str(q); jb.push_byte(125u8)
+        return jb.into_str()
+    }
+    if op == "describe" {
+        let n = if args.len() > 1u64 && !args[1u64].starts_with("-") { args[1u64] } else { "" }
+        let jb = engine.JsonOut.with_capacity(64u64)
+        jb.push_raw("{\"name\":"); jb.push_str(n); jb.push_byte(125u8)
+        return jb.into_str()
+    }
+    "{}"
+}
+
+/// Top-level launcher writing stdout and returning process exit code (`0` on success, `1` on error).
+pub fn launch(raw_args: [str]) -> u8
+needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw,
+} {
+    let outcome = execute_cli(raw_args)
+    if outcome.output_text is .Some(txt) {
+        std.sys.Stdio.write_out(txt) catch { std.sys.IoError { .. } => return 1u8 }
+    } else if outcome.output_json is .Some(raw_j) {
+        let formatted = format_json_output(raw_j, outcome.pretty)
+        std.sys.Stdio.write_out("${formatted}\n") catch { std.sys.IoError { .. } => return 1u8 }
+    }
+    outcome.exit_code
+}

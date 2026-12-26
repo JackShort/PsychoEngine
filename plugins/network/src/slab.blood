@@ -1,0 +1,684 @@
+/// Quantize-once shared dirty tick slab (`O(dirty objects)` per tick).
+/// 1:1 port of `plugins/network/src/slab.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_network
+
+pub const BIT_POS: u16        = 1u16 << 0u16
+pub const BIT_ROT: u16        = 1u16 << 1u16
+pub const BIT_SCALE: u16      = 1u16 << 2u16
+pub const BIT_VIS: u16        = 1u16 << 3u16
+pub const BIT_ANIM: u16       = 1u16 << 4u16
+pub const BIT_STYLE: u16      = 1u16 << 5u16
+pub const BIT_PARENT: u16     = 1u16 << 6u16
+pub const BIT_COMPONENTS: u16 = 1u16 << 7u16
+/// Wire-only flag combined with `BIT_POS`: encodes mm delta relative to the peer's baseline.
+pub const BIT_POS_DELTA: u16  = 1u16 << 8u16
+
+pub const PIECES_COMPONENT_KEY: str = "_pieces"
+
+/// Replicated actor pose (`at` + `rotation`) with deterministic slerp/lerp blending.
+@derive(Copy, Eq, Show)
+pub struct ActorPose {
+    pub at: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub fn ActorPose.identity() -> ActorPose {
+    ActorPose { at: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+@deterministic
+pub fn ActorPose.blend(a: ActorPose, to: ActorPose, t: f32) -> ActorPose {
+    let qa = pe_math.Quat.from_array(a.rotation).normalize_or_identity()
+    let qb = pe_math.Quat.from_array(to.rotation).normalize_or_identity()
+    let pa = pe_math.Vec3.from_array(a.at)
+    let pb = pe_math.Vec3.from_array(to.at)
+    let pt = pa.lerp(pb, t)
+    let rq = qa.slerp(qb, t)
+    ActorPose { at: pt.to_array(), rotation: rq.to_array() }
+}
+
+/// Stable deterministic numeric NetID registry (`1..`).
+pub struct EntityTable {
+    priv by_name: pe_codec.SortedMap<u32>
+    priv by_id: Vec<str>
+}
+
+pub fn EntityTable.new() -> EntityTable {
+    EntityTable {
+        by_name: pe_codec.SortedMap.new<u32>()
+        by_id: Vec.new<str>()
+    }
+}
+
+pub fn EntityTable.len(t: EntityTable) -> u64 { t.by_id.len() }
+
+pub fn EntityTable.intern(mut t: EntityTable, name: str) -> u32 {
+    if t.by_name.get_view(name) is .Some(id) {
+        return id.to_owned()
+    }
+    let id = t.by_id.len().to_u32() + 1u32
+    t.by_id.push(name.clone())
+    let _ = t.by_name.insert(name.clone(), id)
+    id
+}
+
+pub fn EntityTable.get_id(t: EntityTable, name: str) -> Option<u32> {
+    match t.by_name.get_view(name) {
+        .Some(id) => .Some(id.to_owned())
+        .None => .None
+    }
+}
+
+pub fn EntityTable.get_name(t: EntityTable, net_id: u32) -> Option<str> {
+    if net_id == 0u32 { return .None }
+    let idx = (net_id - 1u32).to_u64()
+    if idx >= t.by_id.len() { return .None }
+    .Some(t.by_id[idx].clone())
+}
+
+/// Sorted component key-value pair (canonical serialized JSON string value).
+@derive(Eq, Show)
+pub struct ComponentEntry {
+    pub key: str
+    pub json_val: str
+}
+
+pub fn ComponentEntry.duplicate(c: ComponentEntry) -> ComponentEntry {
+    ComponentEntry { key: c.key.clone(), json_val: c.json_val.clone() }
+}
+
+/// Sorted map of entity component JSON values (`key -> canonical JSON string`).
+pub struct ComponentMap {
+    pub entries: pe_codec.SortedMap<str>
+}
+
+pub fn ComponentMap.new() -> ComponentMap {
+    ComponentMap { entries: pe_codec.SortedMap.new<str>() }
+}
+
+pub fn ComponentMap.is_empty(m: ComponentMap) -> bool { m.entries.is_empty() }
+pub fn ComponentMap.len(m: ComponentMap) -> u64 { m.entries.len() }
+
+pub fn ComponentMap.insert(mut m: ComponentMap, key: str, json_val: str) {
+    let _ = m.entries.insert(key.clone(), json_val.clone())
+}
+
+pub fn ComponentMap.remove(mut m: ComponentMap, key: str) {
+    let _ = m.entries.remove(key)
+}
+
+pub fn ComponentMap.get(m: ComponentMap, key: str) -> Option<str> {
+    match m.entries.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn ComponentMap.duplicate(m: ComponentMap) -> ComponentMap {
+    let out = ComponentMap.new()
+    for i in 0u64..m.entries.len() {
+        if m.entries.key_at(i) is .Some(k) && m.entries.val_at_view(i) is .Some(v) {
+            out.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    out
+}
+
+pub fn ComponentMap.equals(a: ComponentMap, b: ComponentMap) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    for i in 0u64..a.entries.len() {
+        let .Some(ka) = a.entries.key_at(i) else { return false }
+        let .Some(kb) = b.entries.key_at(i) else { return false }
+        if ka != kb { return false }
+        let .Some(va) = a.entries.val_at_view(i) else { return false }
+        let .Some(vb) = b.entries.val_at_view(i) else { return false }
+        if va != vb { return false }
+    }
+    true
+}
+
+/// Encodes `ComponentMap` as a canonical sorted JSON object byte string (exact match to Rust `serde_json::to_vec(&BTreeMap)`).
+pub fn ComponentMap.to_json_str(m: ComponentMap) -> str {
+    let out = Vec.new<u8>()
+    out.push(123u8) // '{'
+    for i in 0u64..m.entries.len() {
+        if i > 0u64 { out.push(44u8) } // ','
+        if m.entries.key_at(i) is .Some(k) && m.entries.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k)
+            out.push(58u8) // ':'
+            let vb: [u8] = v
+            push_bytes(mut out, vb)
+        }
+    }
+    out.push(125u8) // '}'
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn ComponentMap.to_json_bytes(m: ComponentMap) -> Vec<u8> {
+    let s = m.to_json_str()
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    push_bytes(mut out, b)
+    out
+}
+
+/// Parses a JSON object string into a `ComponentMap` with sorted keys and canonical serialized values.
+pub fn ComponentMap.from_json_bytes(raw: [u8]) -> ComponentMap fails { NetworkError } {
+    let text = utf8_from_slice(raw)?
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail net_err("malformed components JSON")
+    }
+    let out = ComponentMap.new()
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                out.insert(keys[i], canonical_json_value(values[i]))
+            }
+        }
+        _ => fail net_err("expected JSON object for components")
+    }
+    out
+}
+
+/// Pre-quantized snapshot of one entity, computed once per tick by `TickSlab`.
+pub struct QuantizedEntity {
+    pub net_id: u32
+    pub id: str
+    pub pos: [i32; 3]
+    pub rot: u32
+    pub scale: [i32; 3]
+    pub visible: bool
+    pub clip: str
+    pub seconds_ms: u32
+    pub tint: [u8; 3]
+    pub emission: u16
+    pub opacity: u8
+    pub parent_net_id: u32
+    pub parent_id: Option<str>
+    pub components: ComponentMap
+    pub state_hash: u64
+    pub last_changed_tick: u32
+    pub sleeping: bool
+    pub slab_offset: u32
+    pub slab_len: u32
+}
+
+pub fn QuantizedEntity.duplicate(e: QuantizedEntity) -> QuantizedEntity {
+    QuantizedEntity {
+        net_id: e.net_id
+        id: e.id.clone()
+        pos: e.pos
+        rot: e.rot
+        scale: e.scale
+        visible: e.visible
+        clip: e.clip.clone()
+        seconds_ms: e.seconds_ms
+        tint: e.tint
+        emission: e.emission
+        opacity: e.opacity
+        parent_net_id: e.parent_net_id
+        parent_id: match e.parent_id { .Some(s) => .Some(s.clone()), .None => .None }
+        components: e.components.duplicate()
+        state_hash: e.state_hash
+        last_changed_tick: e.last_changed_tick
+        sleeping: e.sleeping
+        slab_offset: e.slab_offset
+        slab_len: e.slab_len
+    }
+}
+
+@deterministic
+pub fn QuantizedEntity.world_pos(e: QuantizedEntity) -> [f32; 3] {
+    dequantize_pos(e.pos)
+}
+
+@deterministic
+pub fn QuantizedEntity.world_rot(e: QuantizedEntity) -> [f32; 4] {
+    unpack_quat_smallest_three(e.rot)
+}
+
+@deterministic
+pub fn QuantizedEntity.actor(e: QuantizedEntity) -> ActorPose {
+    ActorPose { at: e.world_pos(), rotation: e.world_rot() }
+}
+
+/// Computes bitmask of fields that differ from an optional previous quantized baseline.
+/// Pure integer / equality work — zero float re-quantization (exact match to `slab.rs::diff_mask`).
+@deterministic
+pub fn QuantizedEntity.diff_mask(e: QuantizedEntity, prev: Option<view QuantizedEntity>) -> u16 {
+    let .Some(p) = prev else {
+        let m: u16 = BIT_POS | BIT_ROT | BIT_VIS
+        if e.scale[0u64] != 1000i32 || e.scale[1u64] != 1000i32 || e.scale[2u64] != 1000i32 {
+            m = m | BIT_SCALE
+        }
+        if !e.clip.is_empty() || e.seconds_ms != 0u32 {
+            m = m | BIT_ANIM
+        }
+        if e.tint[0u64] != 255u8 || e.tint[1u64] != 255u8 || e.tint[2u64] != 255u8
+            || e.emission != 256u16 || e.opacity != 255u8
+        {
+            m = m | BIT_STYLE
+        }
+        if e.parent_net_id != 0u32 {
+            m = m | BIT_PARENT
+        }
+        if !e.components.is_empty() {
+            m = m | BIT_COMPONENTS
+        }
+        return m
+    }
+    let mask: u16 = 0u16
+    if e.pos[0u64] != p.pos[0u64] || e.pos[1u64] != p.pos[1u64] || e.pos[2u64] != p.pos[2u64] {
+        mask = mask | BIT_POS
+    }
+    if e.rot != p.rot { mask = mask | BIT_ROT }
+    if e.scale[0u64] != p.scale[0u64] || e.scale[1u64] != p.scale[1u64] || e.scale[2u64] != p.scale[2u64] {
+        mask = mask | BIT_SCALE
+    }
+    if e.visible != p.visible { mask = mask | BIT_VIS }
+    if e.clip != p.clip || e.seconds_ms != p.seconds_ms { mask = mask | BIT_ANIM }
+    if e.tint[0u64] != p.tint[0u64] || e.tint[1u64] != p.tint[1u64] || e.tint[2u64] != p.tint[2u64]
+        || e.emission != p.emission || e.opacity != p.opacity
+    {
+        mask = mask | BIT_STYLE
+    }
+    if e.parent_net_id != p.parent_net_id { mask = mask | BIT_PARENT }
+    if !e.components.equals(p.components) { mask = mask | BIT_COMPONENTS }
+    mask
+}
+
+/// Deterministic BLAKE3 state hash matching `slab.rs::QuantizedEntity::compute_hash` byte-for-byte.
+pub fn QuantizedEntity.compute_hash(e: QuantizedEntity) -> u64 {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(e.net_id)
+    h.update_u32_le(e.pos[0u64].to_u32())
+    h.update_u32_le(e.pos[1u64].to_u32())
+    h.update_u32_le(e.pos[2u64].to_u32())
+    h.update_u32_le(e.rot)
+    h.update_u32_le(e.scale[0u64].to_u32())
+    h.update_u32_le(e.scale[1u64].to_u32())
+    h.update_u32_le(e.scale[2u64].to_u32())
+    let vb: [u8; 1] = [if e.visible { 1u8 } else { 0u8 }]
+    h.update(vb)
+    h.update_str(e.clip)
+    h.update_u32_le(e.seconds_ms)
+    h.update(e.tint)
+    let eb: [u8; 2] = [(e.emission & 0xffu16).to_u8(), ((e.emission >> 8u16) & 0xffu16).to_u8()]
+    h.update(eb)
+    let ob: [u8; 1] = [e.opacity]
+    h.update(ob)
+    h.update_u32_le(e.parent_net_id)
+    if !e.components.is_empty() {
+        let cb = e.components.to_json_bytes()
+        h.update(cb.view_of())
+    }
+    let dig = h.finish_bytes()
+    u64_from_le_bytes_at(dig, 0u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DirtySlot {
+    pub net_id: u32
+    pub changed_mask: u16
+    pub offset: u32
+    pub len: u32
+}
+
+/// Input entity pose snapshot fed into `TickSlab.capture`.
+pub struct SlabSourceEntity {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub visible: bool
+    pub clip: str
+    pub seconds: f32
+    pub tint: [f32; 3]
+    pub emission: f32
+    pub opacity: f32
+    pub parent_id: Option<str>
+    pub components: ComponentMap
+    pub sleeping: bool
+}
+
+pub fn SlabSourceEntity.simple(id: str, translation: [f32; 3], rotation: [f32; 4]) -> SlabSourceEntity {
+    SlabSourceEntity {
+        id: id.clone()
+        translation
+        rotation
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        visible: true
+        clip: ""
+        seconds: 0.0f32
+        tint: [1.0f32, 1.0f32, 1.0f32]
+        emission: 1.0f32
+        opacity: 1.0f32
+        parent_id: .None
+        components: ComponentMap.new()
+        sleeping: false
+    }
+}
+
+/// Read-only border ghost mirrored from an adjacent shard (`plugins/network/src/shard.rs::GhostEntity`).
+pub struct GhostEntity {
+    pub entity_id: str
+    pub source_shard: str
+    pub tick: u32
+    pub world_pos: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub visible: bool
+    pub velocity: [f32; 3]
+    pub components: ComponentMap
+    pub read_only: bool
+}
+
+pub fn GhostEntity.duplicate(g: GhostEntity) -> GhostEntity {
+    GhostEntity {
+        entity_id: g.entity_id.clone()
+        source_shard: g.source_shard.clone()
+        tick: g.tick
+        world_pos: g.world_pos
+        rotation: g.rotation
+        scale: g.scale
+        visible: g.visible
+        velocity: g.velocity
+        components: g.components.duplicate()
+        read_only: g.read_only
+    }
+}
+
+/// Quantize-once shared dirty buffer rebuilt once per authoritative tick (`O(dirty objects)`).
+pub struct TickSlab {
+    pub tick: u32
+    pub table: EntityTable
+    pub bytes: Vec<u8>
+    /// Current quantized entities kept strictly sorted by `net_id`.
+    pub current: Vec<QuantizedEntity>
+    pub dirty: Vec<DirtySlot>
+    pub removed: Vec<u32>
+    pub total_quantizations: u64
+    pub last_tick_dirty: u64
+    pub parents: pe_codec.SortedMap<str>
+}
+
+pub fn TickSlab.new() -> TickSlab {
+    TickSlab {
+        tick: 0u32
+        table: EntityTable.new()
+        bytes: Vec.new<u8>()
+        current: Vec.new<QuantizedEntity>()
+        dirty: Vec.new<DirtySlot>()
+        removed: Vec.new<u32>()
+        total_quantizations: 0u64
+        last_tick_dirty: 0u64
+        parents: pe_codec.SortedMap.new<str>()
+    }
+}
+
+/// Binary-search lookup by `net_id` in sorted `TickSlab.current`.
+pub fn TickSlab.find_index(s: TickSlab, net_id: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = s.current.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let id = s.current[mid].net_id
+        if id == net_id { return .Some(mid) }
+        if id < net_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn TickSlab.get_view(s: TickSlab, net_id: u32) -> Option<view QuantizedEntity> {
+    let .Some(idx) = s.find_index(net_id) else { return .None }
+    .Some(s.current[idx])
+}
+
+pub fn TickSlab.upsert_entity(mut s: TickSlab, move ent: QuantizedEntity) {
+    let target = ent.net_id
+    let lo: u64 = 0u64
+    let hi: u64 = s.current.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let id = s.current[mid].net_id
+        if id == target {
+            s.current[mid] = move ent
+            return
+        }
+        if id < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    s.current.push(move ent)
+    let pos = s.current.len() - 1u64
+    while pos > lo {
+        s.current.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
+pub fn TickSlab.remove_entity(mut s: TickSlab, net_id: u32) -> bool {
+    let .Some(idx) = s.find_index(net_id) else { return false }
+    let i = idx
+    while i + 1u64 < s.current.len() {
+        s.current.swap(i, i + 1u64)
+        i += 1u64
+    }
+    s.current.truncate(s.current.len() - 1u64)
+    true
+}
+
+priv fn write_quantized_core(mut out: Vec<u8>, ent: QuantizedEntity, mask: u16) {
+    if (mask & BIT_POS) != 0u16 {
+        push_u32_le(mut out, ent.pos[0u64].to_u32())
+        push_u32_le(mut out, ent.pos[1u64].to_u32())
+        push_u32_le(mut out, ent.pos[2u64].to_u32())
+    }
+    if (mask & BIT_ROT) != 0u16 {
+        push_u32_le(mut out, ent.rot)
+    }
+    if (mask & BIT_SCALE) != 0u16 {
+        push_u32_le(mut out, ent.scale[0u64].to_u32())
+        push_u32_le(mut out, ent.scale[1u64].to_u32())
+        push_u32_le(mut out, ent.scale[2u64].to_u32())
+    }
+    if (mask & BIT_VIS) != 0u16 {
+        out.push(if ent.visible { 1u8 } else { 0u8 })
+    }
+    if (mask & BIT_STYLE) != 0u16 {
+        out.push(ent.tint[0u64]); out.push(ent.tint[1u64]); out.push(ent.tint[2u64])
+        out.push((ent.emission & 0xffu16).to_u8())
+        out.push(((ent.emission >> 8u16) & 0xffu16).to_u8())
+        out.push(ent.opacity)
+    }
+    if (mask & BIT_PARENT) != 0u16 {
+        push_u32_le(mut out, ent.parent_net_id)
+    }
+}
+
+/// Quantize all dirty entities ONCE for `tick` into the shared flat buffer (`O(dirty)`).
+pub fn TickSlab.capture(mut s: TickSlab, tick: u32, sources: [SlabSourceEntity]) {
+    s.tick = tick
+    s.bytes.clear()
+    s.dirty.clear()
+    s.removed.clear()
+    s.last_tick_dirty = 0u64
+
+    // Sort source indices lexicographically by entity id for deterministic NetID interning.
+    let order = Vec.with_capacity<u64>(sources.len())
+    for i in 0u64..sources.len() { order.push(i) }
+    let i: u64 = 1u64
+    while i < order.len() {
+        let j = i
+        while j > 0u64 && pe_codec.cmp_str_bytes(sources[order[j - 1u64]].id, sources[order[j]].id) is .Greater {
+            order.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    // Intern all live IDs + parents deterministically.
+    for k in 0u64..order.len() {
+        let src = sources[order[k]]
+        let _ = s.table.intern(src.id)
+        if src.parent_id is .Some(p) {
+            let _ = s.table.intern(p)
+            let _ = s.parents.insert(src.id.clone(), p.clone())
+        } else if s.parents.get_view(src.id) is .Some(p) {
+            let p_own = p.to_owned()
+            let _ = s.table.intern(p_own)
+        }
+    }
+
+    let seen = Vec.with_capacity<u32>(order.len())
+    for k in 0u64..order.len() {
+        let src = sources[order[k]]
+        let net_id = s.table.intern(src.id)
+        seen.push(net_id)
+
+        let parent_id: Option<str> = match src.parent_id {
+            .Some(p) => .Some(p.clone())
+            .None => match s.parents.get_view(src.id) { .Some(p) => .Some(p.to_owned()), .None => .None }
+        }
+        let parent_net_id: u32 = match parent_id {
+            .Some(p) => s.table.get_id(p).unwrap_or(0u32)
+            .None => 0u32
+        }
+
+        let q_ent = QuantizedEntity {
+            net_id
+            id: src.id.clone()
+            pos: quantize_pos(src.translation)
+            rot: pack_quat_smallest_three(src.rotation)
+            scale: quantize_scale(src.scale)
+            visible: src.visible
+            clip: src.clip.clone()
+            seconds_ms: if !src.clip.is_empty() { quantize_seconds(src.seconds) } else { 0u32 }
+            tint: quantize_tint(src.tint)
+            emission: quantize_emission(src.emission)
+            opacity: quantize_opacity(src.opacity)
+            parent_net_id
+            parent_id: move parent_id
+            components: src.components.duplicate()
+            state_hash: 0u64
+            last_changed_tick: tick
+            sleeping: src.sleeping
+            slab_offset: 0u32
+            slab_len: 0u32
+        }
+        q_ent.state_hash = q_ent.compute_hash()
+
+        let existing_idx = s.find_index(net_id)
+        let changed_mask: u16 = match existing_idx {
+            .Some(idx) => q_ent.diff_mask(.Some(s.current[idx]))
+            .None => q_ent.diff_mask(.None)
+        }
+
+        if changed_mask != 0u16 {
+            let offset = s.bytes.len().to_u32()
+            write_quantized_core(mut s.bytes, q_ent, changed_mask)
+            let len = s.bytes.len().to_u32() - offset
+            q_ent.slab_offset = offset
+            q_ent.slab_len = len
+            q_ent.last_changed_tick = tick
+            q_ent.sleeping = false
+            s.dirty.push(DirtySlot { net_id, changed_mask, offset, len })
+            s.upsert_entity(move q_ent)
+            s.total_quantizations += 1u64
+            s.last_tick_dirty += 1u64
+        } else if existing_idx is .Some(idx) {
+            s.current[idx].sleeping = src.sleeping
+            s.current[idx].slab_offset = 0u32
+            s.current[idx].slab_len = 0u32
+        }
+    }
+
+    // Track entities that vanished on this tick.
+    let vanished = Vec.new<u32>()
+    for idx in 0u64..s.current.len() {
+        let nid = s.current[idx].net_id
+        let found = for si in 0u64..seen.len() {
+            if seen[si] == nid { break true }
+        } else { false }
+        if !found { vanished.push(nid) }
+    }
+    for vi in 0u64..vanished.len() {
+        let nid = vanished[vi]
+        let _ = s.remove_entity(nid)
+        s.removed.push(nid)
+    }
+}
+
+/// Merges read-only border ghosts into `s.current` for entity IDs not locally authoritative.
+pub fn TickSlab.capture_ghosts(mut s: TickSlab, ghosts: [GhostEntity]) {
+    if ghosts.is_empty() { return }
+    let order = Vec.with_capacity<u64>(ghosts.len())
+    for i in 0u64..ghosts.len() { order.push(i) }
+    let i: u64 = 1u64
+    while i < order.len() {
+        let j = i
+        while j > 0u64 && pe_codec.cmp_str_bytes(ghosts[order[j - 1u64]].entity_id, ghosts[order[j]].entity_id) is .Greater {
+            order.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    for k in 0u64..order.len() {
+        let g = ghosts[order[k]]
+        let net_id = s.table.intern(g.entity_id)
+        if s.find_index(net_id) is .Some(_) { continue }
+        // Strip from `removed` if transitioned from authoritative to ghost.
+        let kept_rem = Vec.with_capacity<u32>(s.removed.len())
+        for ri in 0u64..s.removed.len() {
+            if s.removed[ri] != net_id { kept_rem.push(s.removed[ri]) }
+        }
+        s.removed = move kept_rem
+        let comps = g.components.duplicate()
+        comps.insert("_ghost", "{\"readOnly\":true,\"sourceShard\":\"${g.source_shard}\",\"tick\":${g.tick}}")
+        let q_ent = QuantizedEntity {
+            net_id
+            id: g.entity_id.clone()
+            pos: quantize_pos(g.world_pos)
+            rot: pack_quat_smallest_three(g.rotation)
+            scale: quantize_scale(g.scale)
+            visible: g.visible
+            clip: ""
+            seconds_ms: 0u32
+            tint: [255u8, 255u8, 255u8]
+            emission: 256u16
+            opacity: 255u8
+            parent_net_id: 0u32
+            parent_id: .None
+            components: move comps
+            state_hash: 0u64
+            last_changed_tick: s.tick
+            sleeping: false
+            slab_offset: 0u32
+            slab_len: 0u32
+        }
+        q_ent.state_hash = q_ent.compute_hash()
+        s.upsert_entity(move q_ent)
+    }
+}
+
+/// True if `net_id` has been unchanged for at least `dormancy_ticks`.
+pub fn TickSlab.is_dormant(s: TickSlab, net_id: u32, dormancy_ticks: u32) -> bool {
+    if dormancy_ticks == 0u32 { return false }
+    let .Some(ent) = s.get_view(net_id) else { return false }
+    let age = if s.tick >= ent.last_changed_tick { s.tick - ent.last_changed_tick } else { 0u32 }
+    age >= dormancy_ticks
+}
+
+/// Shifts every quantized entity position in `TickSlab` by floating-origin `delta` metres.
+pub fn TickSlab.shift_frame(mut s: TickSlab, delta: pe_math.Vec3) {
+    let d_mm = quantize_pos(delta.to_array())
+    for i in 0u64..s.current.len() {
+        for a in 0u64..3u64 {
+            let sum = s.current[i].pos[a].to_i64() + d_mm[a].to_i64()
+            let clamped = if sum < -2_000_000_000i64 { -2_000_000_000i64 }
+                else if sum > 2_000_000_000i64 { 2_000_000_000i64 }
+                else { sum }
+            s.current[i].pos[a] = clamped.to_i32()
+        }
+        s.current[i].state_hash = s.current[i].compute_hash()
+    }
+}

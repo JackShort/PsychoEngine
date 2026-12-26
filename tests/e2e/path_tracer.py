@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, root, with_libraries  # noqa: E402
 from output_switch import png as read_png  # noqa: E402
 
-FIXTURE = root / "tests/fixtures/path-tracer.psy"
+FIXTURE = root / "tests/fixtures/path-tracer.venom"
 SIZE = [480, 270]
 # From `node tests/fixtures/path_tracer_reference.mjs 3`, three million paths a
 # spot: red, green and blue, up to one scale for the whole room.
@@ -79,7 +79,7 @@ class Studio:
             shutil.copy(stock / file, folder / "assets" / file)
             c("asset.import", path=str(folder / "assets" / file), base=c("session.attach")["revision"], **asset,
               requestKey="asset/" + asset["id"])
-        given = dict(gameplay=with_libraries(FIXTURE.with_suffix(".game.psy")), modules={},
+        given = dict(gameplay=with_libraries(FIXTURE.with_suffix(".game.venom")), modules={},
                      data=json.loads(FIXTURE.with_suffix(".data.json").read_text()))
         self.revision = c("script.run", source=with_libraries(FIXTURE), input=given, requestKey="assemble")["result"]["revision"]
         self.shots = 0

@@ -1,0 +1,627 @@
+/// World-space 3D UI panels (`surface={...}`) and curved/planar diegetic WebXR headset panels.
+/// Matches `crates/interface/src/panel.rs` (`f51dca77f`).
+namespace interface
+
+pub const DIEGETIC_ID: str = "__diegetic"
+pub const MAX_PANELS: u64 = 256u64
+pub const MAX_CURVE_SEGMENTS: u8 = 64u8
+
+/// Configuration for projecting screen-space portable UI onto a diegetic 3D
+/// curved or planar panel in stereo/WebXR sessions.
+pub struct Diegetic {
+    pub space: str
+    pub center: [f32; 3]
+    pub orientation: [f32; 4]
+    pub width: f32
+    pub height: f32
+    pub curvature_radius: f32
+    pub segments: u8
+    pub depth: str
+    pub two_sided: bool
+    pub floor_offset: f32
+}
+
+pub fn Diegetic.planar(center: [f32; 3], orientation: [f32; 4], width: f32, height: f32) -> Diegetic {
+    Diegetic {
+        space: "world"
+        center
+        orientation
+        width
+        height
+        curvature_radius: 0.0f32
+        segments: 1u8
+        depth: "always"
+        two_sided: true
+        floor_offset: 0.0f32
+    }
+}
+
+pub fn Diegetic.curved(
+    center: [f32; 3],
+    orientation: [f32; 4],
+    width: f32,
+    height: f32,
+    curvature_radius: f32,
+    segments: u8,
+) -> Diegetic {
+    let d = Diegetic.planar(center, orientation, width, height)
+    d.curvature_radius = curvature_radius
+    d.segments = segments
+    d
+}
+
+pub fn Diegetic.clone_d(d: Diegetic) -> Diegetic {
+    Diegetic {
+        space: d.space.clone()
+        center: d.center
+        orientation: d.orientation
+        width: d.width
+        height: d.height
+        curvature_radius: d.curvature_radius
+        segments: d.segments
+        depth: d.depth.clone()
+        two_sided: d.two_sided
+        floor_offset: d.floor_offset
+    }
+}
+
+pub fn Diegetic.eq_d(a: Diegetic, b: Diegetic) -> bool {
+    a.space == b.space
+        && std.f32.to_bits(a.center[0u64]) == std.f32.to_bits(b.center[0u64])
+        && std.f32.to_bits(a.center[1u64]) == std.f32.to_bits(b.center[1u64])
+        && std.f32.to_bits(a.center[2u64]) == std.f32.to_bits(b.center[2u64])
+        && std.f32.to_bits(a.orientation[0u64]) == std.f32.to_bits(b.orientation[0u64])
+        && std.f32.to_bits(a.orientation[1u64]) == std.f32.to_bits(b.orientation[1u64])
+        && std.f32.to_bits(a.orientation[2u64]) == std.f32.to_bits(b.orientation[2u64])
+        && std.f32.to_bits(a.orientation[3u64]) == std.f32.to_bits(b.orientation[3u64])
+        && std.f32.to_bits(a.width) == std.f32.to_bits(b.width)
+        && std.f32.to_bits(a.height) == std.f32.to_bits(b.height)
+        && std.f32.to_bits(a.curvature_radius) == std.f32.to_bits(b.curvature_radius)
+        && a.segments == b.segments
+        && a.depth == b.depth
+        && a.two_sided == b.two_sided
+        && std.f32.to_bits(a.floor_offset) == std.f32.to_bits(b.floor_offset)
+}
+
+pub fn Diegetic.validate(d: Diegetic) fails { UiError } {
+    if d.space != "world" && d.space != "xr" {
+        fail UiError.Invalid("diegetic.space must be world or xr")
+    }
+    for i in 0u64..3u64 {
+        let c = d.center[i]
+        if !std.f32.is_finite(c) || std.f32.abs(c) > 1.0e6f32 {
+            fail UiError.Invalid("diegetic.center must be finite within 1e6 m")
+        }
+    }
+    let q = pe_math.Quat.from_array(d.orientation)
+    if !q.is_finite() || std.f32.abs(q.length_squared() - 1.0f32) > 0.05f32 {
+        fail UiError.Invalid("diegetic.orientation must be a unit quaternion")
+    }
+    if !std.f32.is_finite(d.width) || !std.f32.is_finite(d.height)
+        || d.width < 0.01f32 || d.width > 500.0f32
+        || d.height < 0.01f32 || d.height > 500.0f32
+    {
+        fail UiError.Invalid("diegetic width and height must be in 0.01..=500 m")
+    }
+    if !std.f32.is_finite(d.curvature_radius) || d.curvature_radius < 0.0f32 || d.curvature_radius > 1000.0f32 {
+        fail UiError.Invalid("diegetic.curvatureRadius must be in 0..=1000 m")
+    }
+    if d.segments > MAX_CURVE_SEGMENTS {
+        fail UiError.Invalid("diegetic.segments must be at most ${fmt_u64(MAX_CURVE_SEGMENTS.to_u64())}")
+    }
+    if d.depth != "always" && d.depth != "scene" {
+        fail UiError.Invalid("diegetic.depth must be always or scene")
+    }
+    if !std.f32.is_finite(d.floor_offset) || d.floor_offset < -100.0f32 || d.floor_offset > 100.0f32 {
+        fail UiError.Invalid("diegetic.floorOffset must be finite within +-100 m")
+    }
+}
+
+/// Deterministic 3D ray intersection with a world-space or diegetic UI surface.
+pub struct RaySurfaceHit {
+    pub id: str
+    pub distance: f32
+    pub point: pe_math.Vec3
+    pub uv: pe_math.Vec2
+    pub local: pe_math.Vec2
+    pub depth_test: bool
+    pub ignore: Option<str>
+    pub mask: u32
+}
+
+pub fn RaySurfaceHit.clone_hit(h: RaySurfaceHit) -> RaySurfaceHit {
+    RaySurfaceHit {
+        id: h.id.clone()
+        distance: h.distance
+        point: h.point
+        uv: h.uv
+        local: h.local
+        depth_test: h.depth_test
+        ignore: match h.ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        mask: h.mask
+    }
+}
+
+pub fn RaySurfaceHit.detail(h: RaySurfaceHit) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", j_str(h.id))
+    o.push("uv", j_f32_arr2(h.uv.to_array()))
+    o.push("local", j_f32_arr2(h.local.to_array()))
+    o.push("point", j_f32_arr3(h.point.to_array()))
+    o.push("distance", j_f32(h.distance))
+    o.finish()
+}
+
+/// Projected 3D UI quad panel (single world surface or one strip of a curved diegetic panel).
+pub struct Panel {
+    pub id: str
+    pub index: u64
+    pub size: pe_math.Vec2
+    pub origin: pe_math.Vec3
+    pub right: pe_math.Vec3
+    pub down: pe_math.Vec3
+    pub x_range: [f32; 2]
+    pub columns: [pe_math.Vec4; 3]
+    pub forward: pe_math.Mat3
+    pub inverse: pe_math.Mat3
+    pub outer: Box2
+    pub depth: Option<f32>
+    pub depth_test: bool
+    pub two_sided: bool
+    pub diegetic: bool
+    pub ignore: Option<str>
+    pub mask: u32
+    pub hidden: Option<str>
+}
+
+pub fn Panel.clone_panel(p: Panel) -> Panel {
+    Panel {
+        id: p.id.clone()
+        index: p.index
+        size: p.size
+        origin: p.origin
+        right: p.right
+        down: p.down
+        x_range: p.x_range
+        columns: p.columns
+        forward: p.forward
+        inverse: p.inverse
+        outer: p.outer
+        depth: p.depth
+        depth_test: p.depth_test
+        two_sided: p.two_sided
+        diegetic: p.diegetic
+        ignore: match p.ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        mask: p.mask
+        hidden: match p.hidden { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+priv fn panel_pixel_col(a: pe_math.Vec4, w: f32, h: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new((a.w + a.x) * w * 0.5f32, (a.w - a.y) * h * 0.5f32, a.w)
+}
+
+pub fn Panel.from_geometry(
+    id: str,
+    index: u64,
+    origin: pe_math.Vec3,
+    right: pe_math.Vec3,
+    down: pe_math.Vec3,
+    size_in: pe_math.Vec2,
+    x_range: [f32; 2],
+    outer: Box2,
+    viewport: [f32; 2],
+    matrix: Option<[f32; 16]>,
+    depth_test: bool,
+    two_sided: bool,
+    diegetic: bool,
+    ignore: Option<str>,
+    mask: u32,
+) -> Panel {
+    let size = size_in.max(pe_math.Vec2.splat(0.0001f32))
+    let vp_arr = match matrix { .Some(m) => m, .None => [0.0f32; 16] }
+    let vp = pe_math.Mat4.from_cols_array(vp_arr)
+    let u = vp.mul_vec4(right.scale(1.0f32 / size.x).extend(0.0f32))
+    let v = vp.mul_vec4(down.scale(1.0f32 / size.y).extend(0.0f32))
+    let c = vp.mul_vec4(origin.extend(1.0f32))
+    let w = viewport[0u64]
+    let h = viewport[1u64]
+    let forward = pe_math.Mat3.from_cols(panel_pixel_col(u, w, h), panel_pixel_col(v, w, h), panel_pixel_col(c, w, h))
+    let corners: [pe_math.Vec4; 4] = [
+        c.add(u.scale(x_range[0u64])),
+        c.add(u.scale(x_range[1u64])),
+        c.add(u.scale(x_range[0u64])).add(v.scale(size.y)),
+        c.add(u.scale(x_range[1u64])).add(v.scale(size.y)),
+    ]
+    let det = forward.determinant()
+    let any_near = false
+    let all_far = true
+    for ci in 0u64..4u64 {
+        let p = corners[ci]
+        if !p.is_finite() || p.w <= 1.0e-5f32 || p.z < 0.0f32 { any_near = true }
+        if p.z <= p.w { all_far = false }
+    }
+    let hidden: Option<str> = if matrix is .None { .Some("no camera") }
+        else if size.x * size.y <= 1.0e-6f32 { .Some("empty layout") }
+        else if any_near { .Some("near plane") }
+        else if all_far { .Some("far plane") }
+        else if !std.f32.is_finite(det) || std.f32.abs(det) < 1.0e-8f32 { .Some("edge on") }
+        else if !two_sided && det < 0.0f32 { .Some("back face") }
+        else { .None }
+    let inverse = if hidden is .None { forward.inverse() } else { pe_math.Mat3.zero() }
+    let mid = c.add(u.scale((x_range[0u64] + x_range[1u64]) * 0.5f32)).add(v.scale(size.y * 0.5f32))
+    let depth: Option<f32> = if depth_test && (hidden is .None) { .Some(mid.z / mid.w) } else { .None }
+
+    Panel {
+        id: id.clone()
+        index
+        size
+        origin
+        right
+        down
+        x_range
+        columns: [u, v, c]
+        forward
+        inverse
+        outer
+        depth
+        depth_test
+        two_sided
+        diegetic
+        ignore: match ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        mask
+        hidden
+    }
+}
+
+priv fn parse_vec3_json(v: std.json.Value) -> Option<pe_math.Vec3> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { return .None }
+            let x = match items.get(0u64).as_f64() { .Some(n) => n.to_f32(), .None => return .None }
+            let y = match items.get(1u64).as_f64() { .Some(n) => n.to_f32(), .None => return .None }
+            let z = match items.get(2u64).as_f64() { .Some(n) => n.to_f32(), .None => return .None }
+            .Some(pe_math.Vec3.new(x, y, z))
+        }
+        _ => .None
+    }
+}
+
+pub fn Panel.build(
+    id: str,
+    index: u64,
+    props: std.json.Value,
+    local: Box2,
+    outer: Box2,
+    viewport: [f32; 2],
+    matrix: Option<[f32; 16]>,
+) -> Panel fails { UiError } {
+    if index >= MAX_PANELS {
+        fail UiError.LimitExceeded("a view supports up to ${fmt_u64(MAX_PANELS)} world surfaces")
+    }
+    let spec = j_get(props, "surface")
+    let origin = match parse_vec3_json(j_get(spec, "origin")) {
+        .Some(v) => v
+        .None => fail UiError.Invalid("surface expects origin, right and down vectors")
+    }
+    let right = match parse_vec3_json(j_get(spec, "right")) {
+        .Some(v) => v
+        .None => fail UiError.Invalid("surface expects origin, right and down vectors")
+    }
+    let down = match parse_vec3_json(j_get(spec, "down")) {
+        .Some(v) => v
+        .None => fail UiError.Invalid("surface expects origin, right and down vectors")
+    }
+    let two_sided = j_get_flag(spec, "twoSided")
+    let ignore = j_get_str(spec, "ignore")
+    if ignore is .Some(ig) {
+        if !valid_id(ig) { fail UiError.Invalid("surface.ignore must name one body") }
+    }
+    let mask = match j_get_u64(spec, "mask") { .Some(m) => m.to_u32(), .None => 0xffff_ffffu32 }
+    if !origin.is_finite() || !right.is_finite() || !down.is_finite()
+        || origin.abs().max_element() > 1.0e6f32
+        || right.abs().max_element() > 1.0e6f32
+        || down.abs().max_element() > 1.0e6f32
+        || right.length() < 1.0e-5f32
+        || down.length() < 1.0e-5f32
+        || right.normalize().cross(down.normalize()).length() < 1.0e-4f32
+    {
+        fail UiError.Invalid("surface needs two independent, finite nonzero spans")
+    }
+    let test_depth = match j_get_str(props, "depth") {
+        .None => true
+        .Some(d) => {
+            if d == "scene" { true }
+            else if d == "always" { false }
+            else { fail UiError.Invalid("depth accepts scene or always") }
+        }
+    }
+    let panel = Panel.from_geometry(
+        id, index, origin, right, down, local.size(), [0.0f32, f32_max(local.width, 0.0001f32)],
+        outer, viewport, matrix, test_depth, two_sided, false, ignore, mask,
+    )
+    if local.area() <= 0.0f32 && (matrix is .Some(_)) {
+        panel.hidden = .Some("empty layout")
+        panel.inverse = pe_math.Mat3.zero()
+        panel.depth = .None
+    }
+    panel
+}
+
+pub fn Panel.reproject(p: Panel, viewport: [f32; 2], outer: Box2, matrix: Option<[f32; 16]>) -> Panel {
+    let was_empty = match p.hidden { .Some(s) => s == "empty layout", .None => false }
+    let out = Panel.from_geometry(
+        p.id, p.index, p.origin, p.right, p.down, p.size, p.x_range,
+        outer, viewport, matrix, p.depth_test, p.two_sided, p.diegetic,
+        match p.ignore { .Some(s) => .Some(s.clone()), .None => .None }, p.mask,
+    )
+    if was_empty {
+        out.hidden = .Some("empty layout")
+        out.inverse = pe_math.Mat3.zero()
+        out.depth = .None
+    }
+    out
+}
+
+pub fn Panel.ray_hit(p: Panel, origin: pe_math.Vec3, dir: pe_math.Vec3) -> Option<RaySurfaceHit> {
+    if p.hidden is .Some(reason) {
+        if reason == "empty layout" { return .None }
+    }
+    let normal_raw = p.down.cross(p.right)
+    let len_sq = normal_raw.length_squared()
+    if !std.f32.is_finite(len_sq) || len_sq < 1.0e-12f32 { return .None }
+    let normal = normal_raw.scale(1.0f32 / std.f32.sqrt(len_sq))
+    let denom = dir.dot(normal)
+    if !p.two_sided && denom >= -1.0e-6f32 { return .None }
+    if std.f32.abs(denom) < 1.0e-6f32 { return .None }
+    let t = p.origin.sub(origin).dot(normal) / denom
+    if !std.f32.is_finite(t) || t <= 1.0e-4f32 { return .None }
+    let point = origin.add(dir.scale(t))
+    let rel = point.sub(p.origin)
+    let rr = p.right.dot(p.right)
+    let rd = p.right.dot(p.down)
+    let dd = p.down.dot(p.down)
+    let det = rr * dd - rd * rd
+    if !std.f32.is_finite(det) || std.f32.abs(det) < 1.0e-12f32 { return .None }
+    let br = rel.dot(p.right)
+    let bd = rel.dot(p.down)
+    let u = (dd * br - rd * bd) / det
+    let v = (rr * bd - rd * br) / det
+    if u < 0.0f32 || u > 1.0f32 || v < 0.0f32 || v > 1.0f32 { return .None }
+    let local = pe_math.Vec2.new(
+        f32_min(u * p.size.x, f32_max(p.size.x - 1.0e-4f32, 0.0f32)),
+        f32_min(v * p.size.y, f32_max(p.size.y - 1.0e-4f32, 0.0f32)),
+    )
+    .Some(RaySurfaceHit {
+        id: p.id.clone()
+        distance: t
+        point
+        uv: pe_math.Vec2.new(u, v)
+        local
+        depth_test: p.depth_test
+        ignore: match p.ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        mask: p.mask
+    })
+}
+
+priv fn panel_map(m: pe_math.Mat3, p: pe_math.Vec2) -> Option<pe_math.Vec2> {
+    let q = m.mul_vec3(p.extend(1.0f32))
+    if !q.is_finite() || q.z <= 1.0e-8f32 { return .None }
+    let pt = pe_math.Vec2.new(q.x / q.z, q.y / q.z)
+    if pt.is_finite() && f32_max(std.f32.abs(pt.x), std.f32.abs(pt.y)) < 1.0e8f32 {
+        .Some(pt)
+    } else {
+        .None
+    }
+}
+
+pub fn Panel.project(p: Panel, pt: pe_math.Vec2) -> Option<pe_math.Vec2> {
+    if p.hidden is .Some(_) { return .None }
+    panel_map(p.forward, pt)
+}
+
+pub fn Panel.unproject(p: Panel, pt: pe_math.Vec2) -> Option<pe_math.Vec2> {
+    if !p.outer.contains(pt) { return .None }
+    let local = match panel_map(p.inverse, pt) { .Some(v) => v, .None => return .None }
+    if local.x >= 0.0f32 && local.y >= 0.0f32 && local.x < p.size.x && local.y < p.size.y {
+        .Some(local)
+    } else {
+        .None
+    }
+}
+
+pub fn Panel.extent(p: Panel) -> Box2 {
+    Box2.from_min(pe_math.Vec2.zero(), p.size)
+}
+
+pub fn Panel.corners(p: Panel, b: Box2, transform: Affine2) -> Option<[[f32; 2]; 4]> {
+    let lo = b.lo()
+    let hi = b.hi()
+    let pts: [pe_math.Vec2; 4] = [lo, pe_math.Vec2.new(hi.x, lo.y), hi, pe_math.Vec2.new(lo.x, hi.y)]
+    let screen: [[f32; 2]; 4] = [[0.0f32; 2]; 4]
+    for i in 0u64..4u64 {
+        match p.project(transform.transform_point2(pts[i])) {
+            .Some(q) => { screen[i] = q.to_array() }
+            .None => return .None
+        }
+    }
+    .Some(screen)
+}
+
+pub fn Panel.bounds(p: Panel, b: Box2, transform: Affine2) -> Box2 {
+    let cs = match p.corners(b, transform) { .Some(c) => c, .None => return Box2.zero() }
+    let lo = pe_math.Vec2.splat(F32_INF)
+    let hi = pe_math.Vec2.splat(-F32_INF)
+    for i in 0u64..4u64 {
+        let pt = pe_math.Vec2.from_array(cs[i])
+        lo = lo.min(pt)
+        hi = hi.max(pt)
+    }
+    Box2.from_min(lo, hi)
+}
+
+pub fn Panel.pick(p: Panel, pt: pe_math.Vec2) -> Option<(std.json.Value, pe_math.Vec3)> {
+    let local = match p.unproject(pt) { .Some(l) => l, .None => return .None }
+    let uv = pe_math.Vec2.new(local.x / p.size.x, local.y / p.size.y)
+    let point = p.origin.add(p.right.scale(uv.x)).add(p.down.scale(uv.y))
+    let o = std.json.object()
+    o.push("id", j_str(p.id))
+    o.push("uv", j_f32_arr2(uv.to_array()))
+    o.push("local", j_f32_arr2(local.to_array()))
+    o.push("point", j_f32_arr3(point.to_array()))
+    .Some((o.finish(), point))
+}
+
+/// Packs this surface's camera projection and outer clip into one tail `Draw` record
+/// matching `crates/render/src/shaders/ui-surface.wgsl`.
+pub fn Panel.uniform_rows(p: Panel) -> [[f32; 4]; 8] {
+    let packed: [[f32; 4]; 8] = [[0.0f32; 4]; 8]
+    packed[0u64] = p.columns[0u64].to_array()
+    packed[1u64] = p.columns[1u64].to_array()
+    packed[2u64] = p.columns[2u64].to_array()
+    packed[3u64] = p.outer.coords()
+    packed[4u64][0u64] = if p.depth_test { 1.0f32 } else { 0.0f32 }
+    packed
+}
+
+// ---------------------------------------------------------------------------
+// Diegetic Surface (Planar or Curved Cylindrical Multi-Strip XR Panel)
+// ---------------------------------------------------------------------------
+
+pub struct DiegeticSurface {
+    pub spec: Diegetic
+    pub size: pe_math.Vec2
+    pub strips: Vec<Panel>
+    pub bands: Vec<[f32; 2]>
+    pub radius: f32
+}
+
+pub fn Diegetic.build_surface(
+    d: Diegetic,
+    size_in: pe_math.Vec2,
+    outer: Box2,
+    viewport: [f32; 2],
+    matrix: Option<[f32; 16]>,
+) -> DiegeticSurface fails { UiError } {
+    d.validate()?
+    let size = size_in.max(pe_math.Vec2.splat(0.0001f32))
+    let q = pe_math.Quat.from_array(d.orientation).normalize()
+    let right_dir = q.mul_vec3(pe_math.Vec3.unit_x())
+    let up_dir = q.mul_vec3(pe_math.Vec3.unit_y())
+    let back_dir = q.mul_vec3(pe_math.Vec3.unit_z())
+    let center = pe_math.Vec3.from_array(d.center)
+    let depth_test = d.depth == "scene"
+
+    let curved = d.curvature_radius > 0.0f32 && d.segments >= 2u8
+    if !curved {
+        let origin = center.sub(right_dir.scale(d.width * 0.5f32)).add(up_dir.scale(d.height * 0.5f32))
+        let right = right_dir.scale(d.width)
+        let down = up_dir.scale(-d.height)
+        let p = Panel.from_geometry(
+            DIEGETIC_ID, 0u64, origin, right, down, size, [0.0f32, size.x],
+            outer, viewport, matrix, depth_test, d.two_sided, true, .None, 0xffff_ffffu32,
+        )
+        let strips = Vec.with_capacity<Panel>(1u64)
+        strips.push(move p)
+        let bands = Vec.with_capacity<[f32; 2]>(1u64)
+        bands.push([0.0f32, size.x])
+        return DiegeticSurface { spec: d.clone_d(), size, strips: move strips, bands: move bands, radius: 0.0f32 }
+    }
+
+    let r = f32_max(d.curvature_radius, d.width * 0.55f32)
+    let cyl_center = center.add(back_dir.scale(r))
+    let n = u64_min(u64_max(d.segments.to_u64(), 2u64), MAX_CURVE_SEGMENTS.to_u64())
+    let strips = Vec.with_capacity<Panel>(n)
+    let bands = Vec.with_capacity<[f32; 2]>(n)
+    for k in 0u64..n {
+        let u0 = k.to_f32() / n.to_f32()
+        let u1 = (k + 1u64).to_f32() / n.to_f32()
+        let x0 = u0 * size.x
+        let x1 = u1 * size.x
+        let th0 = (u0 - 0.5f32) * (d.width / r)
+        let th1 = (u1 - 0.5f32) * (d.width / r)
+        let (s0, c0) = std.f32.sin_cos(th0)
+        let (s1, c1) = std.f32.sin_cos(th1)
+        let a = cyl_center.add(right_dir.scale(r * s0)).sub(back_dir.scale(r * c0)).add(up_dir.scale(0.5f32 * d.height))
+        let b = cyl_center.add(right_dir.scale(r * s1)).sub(back_dir.scale(r * c1)).add(up_dir.scale(0.5f32 * d.height))
+        let c = cyl_center.add(right_dir.scale(r * s0)).sub(back_dir.scale(r * c0)).add(up_dir.scale(-0.5f32 * d.height))
+        let chord = b.sub(a)
+        let down = c.sub(a)
+        let dx = f32_max(x1 - x0, 1.0e-5f32)
+        let scale = size.x / dx
+        let origin = a.sub(chord.scale(x0 / dx))
+        let right = chord.scale(scale)
+        strips.push(Panel.from_geometry(
+            DIEGETIC_ID, k, origin, right, down, size, [x0, x1],
+            outer, viewport, matrix, depth_test, d.two_sided, true, .None, 0xffff_ffffu32,
+        ))
+        bands.push([x0, x1])
+    }
+    DiegeticSurface { spec: d.clone_d(), size, strips: move strips, bands: move bands, radius: r }
+}
+
+pub fn DiegeticSurface.any_visible(ds: DiegeticSurface) -> bool {
+    for i in 0u64..ds.strips.len() {
+        if ds.strips[i].hidden is .None { return true }
+    }
+    false
+}
+
+/// Exact 3D ray intersection against the planar or curved cylindrical headset panel.
+pub fn DiegeticSurface.ray_hit(ds: DiegeticSurface, origin: pe_math.Vec3, dir: pe_math.Vec3) -> Option<RaySurfaceHit> {
+    if ds.radius <= 0.0f32 {
+        if ds.strips.len() == 0u64 { return .None }
+        return ds.strips[0u64].ray_hit(origin, dir)
+    }
+    let q = pe_math.Quat.from_array(ds.spec.orientation).normalize()
+    let right_dir = q.mul_vec3(pe_math.Vec3.unit_x())
+    let up_dir = q.mul_vec3(pe_math.Vec3.unit_y())
+    let back_dir = q.mul_vec3(pe_math.Vec3.unit_z())
+    let center = pe_math.Vec3.from_array(ds.spec.center)
+    let r = ds.radius
+    let w = ds.spec.width
+    let h = ds.spec.height
+    let half_angle = (w * 0.5f32) / r
+    let cyl_center = center.add(back_dir.scale(r))
+
+    let rel = origin.sub(cyl_center)
+    let o = pe_math.Vec3.new(rel.dot(right_dir), rel.dot(up_dir), rel.dot(back_dir))
+    let d = pe_math.Vec3.new(dir.dot(right_dir), dir.dot(up_dir), dir.dot(back_dir))
+    let a = d.x * d.x + d.z * d.z
+    if a <= 1.0e-10f32 { return .None }
+    let b = o.x * d.x + o.z * d.z
+    let c = o.x * o.x + o.z * o.z - r * r
+    let disc = b * b - a * c
+    if disc < 0.0f32 { return .None }
+    let s = std.f32.sqrt(disc)
+    let roots: [f32; 2] = [(-b - s) / a, (-b + s) / a]
+    for ri in 0u64..2u64 {
+        let t = roots[ri]
+        if !std.f32.is_finite(t) || t <= 1.0e-4f32 { continue }
+        let hx = o.x + d.x * t
+        let hy = o.y + d.y * t
+        let hz = o.z + d.z * t
+        let theta = std.f32.atan2(hx, -hz)
+        if std.f32.abs(theta) > half_angle + 1.0e-5f32 || std.f32.abs(hy) > h * 0.5f32 + 1.0e-5f32 {
+            continue
+        }
+        let (st, ct) = std.f32.sin_cos(theta)
+        let inward_dot = d.x * (-st) + d.z * ct
+        if !ds.spec.two_sided && inward_dot >= -1.0e-6f32 { continue }
+        let u = f32_clamp(0.5f32 + (theta * r) / w, 0.0f32, 1.0f32)
+        let v = f32_clamp(0.5f32 - hy / h, 0.0f32, 1.0f32)
+        let local = pe_math.Vec2.new(u * ds.size.x, v * ds.size.y)
+        let point = origin.add(dir.scale(t))
+        return .Some(RaySurfaceHit {
+            id: DIEGETIC_ID.clone()
+            distance: t
+            point
+            uv: pe_math.Vec2.new(u, v)
+            local
+            depth_test: ds.spec.depth == "scene"
+            ignore: .None
+            mask: 0xffff_ffffu32
+        })
+    }
+    .None
+}

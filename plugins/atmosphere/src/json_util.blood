@@ -1,0 +1,274 @@
+/// Ergonomic pure-Blood JSON value builders, cloning, equality, and typed readers
+/// over `std.json.Value` used across `schema`, `edit`, `inspect`, and `author`.
+namespace pe_atmosphere
+
+pub fn jnull() -> std.json.Value { std.json.Value.Null }
+pub fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn ju32(v: u32) -> std.json.Value { std.json.Value.from_u64(v.to_u64()) }
+pub fn ju64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+pub fn ji32(v: i32) -> std.json.Value { std.json.Value.from_i64(v.to_i64()) }
+pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn jf32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f32_shortest(if v == 0.0f32 { 0.0f32 } else { v })
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jf64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f64_shortest(if v == 0.0 { 0.0 } else { v })
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jvec2(v: [f32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    items.push(jf32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec4(v: [f32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    items.push(jf32(v[2u64]))
+    items.push(jf32(v[3u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju32x3(v: [u32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ju32(v[0u64]))
+    items.push(ju32(v[1u64]))
+    items.push(ju32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju32x2(v: [u32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ju32(v[0u64]))
+    items.push(ju32(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jobj_empty() -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+/// Deep clone of a `std.json.Value`.
+pub fn jclone(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value }
+        .Number { value } => std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                out.push(jclone(items[i]))
+            }
+            std.json.Value.List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                vs.push(jclone(values[i]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+/// Lookup an object field by key (returns a deep clone if present).
+pub fn jget(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            // Last-key-wins matching RFC 8259 / serde_json
+            let found_idx: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found_idx = i.to_i64() }
+            }
+            if found_idx >= 0i64 { .Some(jclone(values[found_idx.to_u64()])) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn jhas(obj: std.json.Value, key: str) -> bool {
+    match obj {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Insert or replace `key` in a `std.json.Value.Object` (no-op if `obj` is not an Object).
+pub fn jset(mut obj: std.json.Value, key: str, move val: std.json.Value) {
+    let cur = std.mem.replace(mut obj, std.json.Value.Null)
+    match move cur {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found_idx: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key {
+                    found_idx = i.to_i64()
+                    break
+                }
+            }
+            if found_idx >= 0i64 {
+                values[found_idx.to_u64()] = move val
+            } else {
+                keys.push(key.clone())
+                values.push(move val)
+            }
+            obj = std.json.Value.Object { keys: move keys, values: move values }
+        }
+        other => {
+            obj = move other
+        }
+    }
+}
+
+/// Remove `key` from a `std.json.Value.Object` (returns true if removed).
+pub fn jremove(mut obj: std.json.Value, key: str) -> bool {
+    let cur = std.mem.replace(mut obj, std.json.Value.Null)
+    match move cur {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let removed = false
+            let nk = Vec.with_capacity<str>(n)
+            let nv = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                if keys[i] == key {
+                    removed = true
+                } else {
+                    nk.push(keys[i].clone())
+                    nv.push(jclone(values[i]))
+                }
+            }
+            obj = std.json.Value.Object { keys: move nk.items, values: move nv.items }
+            removed
+        }
+        other => {
+            obj = move other
+            false
+        }
+    }
+}
+
+/// Numeric-aware JSON equality (matches Rust `author.rs::json_equal`).
+pub fn jequal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Number { .. }, .Number { .. }) => {
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(x), .Some(y)) => x == y
+                _ => false
+            }
+        }
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !jequal(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            let na = if ak.len() < av.len() { ak.len() } else { av.len() }
+            let nb = if bk.len() < bv.len() { bk.len() } else { bv.len() }
+            if na != nb { return false }
+            for i in 0u64..na {
+                let .Some(bv_item) = jget(b, ak[i]) else { return false }
+                if !jequal(av[i], bv_item) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Canonical compact JSON encoding with sorted object keys.
+pub fn jencode_canonical(v: std.json.Value) -> str {
+    let raw = std.json.Value.encode(v)
+    pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+}
+
+/// Helper struct for building a JSON object cleanly.
+pub struct JObj {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn JObj.new() -> JObj {
+    JObj { keys: Vec.with_capacity<str>(16u64), values: Vec.with_capacity<std.json.Value>(16u64) }
+}
+
+pub fn JObj.put(mut o: JObj, key: str, move val: std.json.Value) {
+    for i in 0u64..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = move val
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(move val)
+}
+
+pub fn JObj.build(move o: JObj) -> std.json.Value {
+    std.json.Value.Object { keys: move o.keys.items, values: move o.values.items }
+}
+
+/// Parses a JSON string or returns an `AtmosphereError`.
+pub fn parse_json_str(text: str) -> std.json.Value fails { AtmosphereError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail atmo_err("invalid JSON document")
+    }
+}
+
+/// Checks if a `std.json.Value` is a finite integer value in `[lo, hi]`, tolerating `.0` floats.
+pub fn j_as_u64_exact(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(u) { return .Some(u) }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 0.0 && f <= 9007199254740991.0 && std.f64.floor(f) == f {
+            return .Some(f.to_u64())
+        }
+    }
+    .None
+}
+
+pub fn j_as_i64_exact(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(i) { return .Some(i) }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= -9007199254740991.0 && f <= 9007199254740991.0 && std.f64.floor(f) == f {
+            return .Some(f.to_i64())
+        }
+    }
+    .None
+}

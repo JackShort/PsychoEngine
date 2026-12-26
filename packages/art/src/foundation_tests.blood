@@ -1,0 +1,412 @@
+/// Exact 1:1 port of `crates/art/src/scene/foundation/tests.rs` and `crates/art/src/visual/pack.rs` tests
+/// verifying per-model content-addressed foundation files, bit-identical reconstruction, model-named
+/// corruption/missing refusal, and `VIZ6` packed vertex groups.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Helpers matching `crates/art/src/scene/foundation/tests.rs`
+// ---------------------------------------------------------------------------
+
+priv fn test_model(n: u32, seed: u32) -> VisualStream {
+    let verts = Vec.with_capacity<ModelVertex>(n.to_u64())
+    for i in 0u32..n {
+        let v = ModelVertex.new(
+            pe_math.Vec3.new(i.to_f32() * 0.25f32, seed.to_f32(), (i % 7u32).to_f32()),
+            pe_math.Vec3.unit_y(),
+            pe_math.Vec2.new(0.5f32, 0.25f32),
+        )
+        v.color = [(i % 251u32).to_u8(), (seed & 255u32).to_u8(), 3u8, 255u8]
+        verts.push(v)
+    }
+    let icount = (n / 3u32) * 3u32
+    let inds = Vec.with_capacity<u32>(icount.to_u64())
+    let ii = icount
+    while ii > 0u32 {
+        ii -= 1u32
+        inds.push(ii)
+    }
+    let klen = (seed % 3u32).to_u64()
+    let keys = Vec.with_capacity<VisualKey>(klen)
+    for _ in 0u64..klen { keys.push(VisualKey { time: seed.to_f32(), value: [0.0f32; 4] }) }
+    let plen = (seed % 4u32).to_u64()
+    let packed = Vec.with_capacity<u32>(plen)
+    for _ in 0u64..plen { packed.push(seed) }
+    let dlen = (seed % 5u32).to_u64()
+    let deltas = Vec.with_capacity<MorphDelta>(dlen)
+    let s16 = (seed & 0x7fffu32).to_i16()
+    for _ in 0u64..dlen { deltas.push(MorphDelta { position: [s16, s16, s16], normal: [0i16; 3] }) }
+    let tcount = (n / 6u32) * 3u32
+    let traced = Vec.with_capacity<u32>(tcount.to_u64())
+    for i in 0u32..tcount { traced.push(i) }
+
+    VisualStream {
+        vertices: move verts
+        indices: move inds
+        keys: move keys
+        packed: move packed
+        deltas: move deltas
+        traced: move traced
+        groups: Vec.new<u32>()
+        triangles: Vec.new<u32>()
+    }
+}
+
+priv fn test_scene(models: [(u32, u32, bool)]) -> (VisualStream, Vec<FoundationShare>) {
+    let all = VisualStream.new()
+    let shares = Vec.new<FoundationShare>()
+    for slot in 0u64..models.len() {
+        let (n, seed, large) = models[slot]
+        let m = test_model(n, seed)
+        if large { foundation_pad(mut all) }
+        let from: [u32; 6] = [
+            all.vertices.len().to_u32(),
+            all.indices.len().to_u32(),
+            all.keys.len().to_u32(),
+            all.packed.len().to_u32(),
+            all.deltas.len().to_u32(),
+            all.traced.len().to_u32(),
+        ]
+        for i in 0u64..m.indices.len() { all.indices.push(m.indices[i] + from[0u64]) }
+        for i in 0u64..m.traced.len() { all.traced.push(m.traced[i] + from[0u64]) }
+        for i in 0u64..m.vertices.len() { all.vertices.push(m.vertices[i]) }
+        for i in 0u64..m.keys.len() { all.keys.push(m.keys[i]) }
+        for i in 0u64..m.packed.len() { all.packed.push(m.packed[i]) }
+        for i in 0u64..m.deltas.len() { all.deltas.push(m.deltas[i]) }
+        if large {
+            foundation_pad(mut all)
+            let to: [u32; 6] = [
+                all.vertices.len().to_u32(),
+                all.indices.len().to_u32(),
+                all.keys.len().to_u32(),
+                all.packed.len().to_u32(),
+                all.deltas.len().to_u32(),
+                all.traced.len().to_u32(),
+            ]
+            shares.push(FoundationShare { slot: slot.to_u32(), from, to })
+        }
+    }
+    all.pack()
+    (move all, move shares)
+}
+
+priv fn test_files(models: [(u32, u32, bool)]) -> (ScenePage, Vec<u8>, Vec<Vec<u8>>) {
+    let (visuals, shares) = test_scene(models)
+    let g = Geometry.new()
+    g.visuals = move visuals
+    g.mesh.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.one(), surface_mat(0xabcdefu32, MAT_ROCK))
+    let sources = Vec.with_capacity<str>(models.len())
+    for slot in 0u64..models.len() { sources.push("model-${slot}") }
+    g.encode_foundation(shares.view_of(), sources.view_of())
+}
+
+priv fn test_joined(base: [u8], parts: [Vec<u8>]) -> Vec<u8> {
+    let total = base.len()
+    for i in 0u64..parts.len() { total += parts[i].len() }
+    let out = Vec.with_capacity<u8>(total)
+    push_slice(mut out, base)
+    for i in 0u64..parts.len() { push_slice(mut out, parts[i].view_of()) }
+    out
+}
+
+priv fn stream_wire_bytes(s: VisualStream) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.byte_len())
+    s.write(mut out)
+    out
+}
+
+priv fn stream_raw_vertices(s: VisualStream) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.vertices.len() * MODEL_VERTEX_BYTES)
+    for i in 0u64..s.vertices.len() { push_model_vertex_le(mut out, s.vertices[i]) }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn art_error_msg(e: ArtError) -> str {
+    match e {
+        .InvalidData(m) => m.clone()
+        .InvalidFormat(m) => m.clone()
+        .InvalidDimensions(m) => m.clone()
+        .Truncated(m) => m.clone()
+        .Unsupported(m) => m.clone()
+        .LimitExceeded(m) => m.clone()
+    }
+}
+
+priv fn city_models() -> [(u32, u32, bool); 7] {
+    [
+        (30u32, 1u32, false),
+        (2_500u32, 2u32, true),
+        (3_000u32, 11u32, true),
+        (1_700u32, 4u32, false),
+        (90u32, 5u32, false),
+        (1_024u32, 7u32, true),
+        (33u32, 6u32, false),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 1. Foundation Parity Tests (`crates/art/src/scene/foundation/tests.rs`)
+// ---------------------------------------------------------------------------
+
+test "foundation: files_of_a_foundation_are_the_one_file_again" {
+    let city = city_models()
+    let ranges: [[u64; 2]; 6] = [
+        [0u64, 7u64],
+        [1u64, 3u64],
+        [0u64, 2u64],
+        [5u64, 7u64],
+        [1u64, 2u64],
+        [3u64, 5u64],
+    ]
+    for ri in 0u64..6u64 {
+        let sub = Vec.new<(u32, u32, bool)>()
+        for k in ranges[ri][0u64]..ranges[ri][1u64] { sub.push(city[k]) }
+        let (page, base, parts) = test_files(sub.view_of())
+        let (whole, shares) = test_scene(sub.view_of())
+        assert page.parts.len() == shares.len() && parts.len() == shares.len()
+        for pi in 1u64..page.parts.len() {
+            assert page.parts[pi - 1u64].name < page.parts[pi].name
+        }
+        assert page.visual_vertices == whole.vertices.len().to_u32()
+        assert page.visual_indices == whole.indices.len().to_u32()
+        assert page.visual_blocks == whole.blocks().to_u32()
+
+        let joined = test_joined(base.view_of(), parts.view_of())
+        let read = Geometry.decode(page, joined.view_of())?
+        assert bytes_eq(stream_wire_bytes(read.visuals).view_of(), stream_wire_bytes(whole).view_of())
+        assert bytes_eq(stream_raw_vertices(read.visuals).view_of(), stream_raw_vertices(whole).view_of())
+        assert read.mesh.indices.len() == 36u64
+        let expected_fixed = 20u64 + read.mesh.verts.len() * 32u64 + 36u64 * 4u64
+        assert Geometry.fixed_bytes(base.view_of()) == .Some(expected_fixed)
+    }
+}
+
+test "foundation: a_changed_model_leaves_the_files_of_the_others" {
+    let city = city_models()
+    let (b_page, b_base, _b_parts) = test_files(city)
+    let changed = city
+    // Model 1 grows by more than a vertex group, shifting every subsequent model's offsets.
+    changed[1u64] = (5_000u32, 9u32, true)
+    let (a_page, a_base, _a_parts) = test_files(changed)
+
+    let new_parts = Vec.new<u64>()
+    for i in 0u64..a_page.parts.len() {
+        let found = false
+        for j in 0u64..b_page.parts.len() {
+            if a_page.parts[i].name == b_page.parts[j].name { found = true; break }
+        }
+        if !found { new_parts.push(i) }
+    }
+    assert new_parts.len() == 1u64
+    assert a_page.parts[new_parts[0u64]].models.len() == 1u64
+    assert a_page.parts[new_parts[0u64]].models[0u64] == "model-1"
+    // foundation.mesh itself is bit-identical!
+    assert bytes_eq(b_base.view_of(), a_base.view_of())
+
+    // Two models with identical contents share one file.
+    changed[2u64] = changed[1u64]
+    let (t_page, t_base, t_parts) = test_files(changed)
+    assert t_page.parts.len() == 2u64 && t_parts.len() == 2u64
+    let shared_ok = false
+    for i in 0u64..t_page.parts.len() {
+        let p = t_page.parts[i]
+        if p.models.len() == 2u64 && p.models[0u64] == "model-1" && p.models[1u64] == "model-2" && p.at.len() == 2u64 {
+            shared_ok = true
+        }
+    }
+    assert shared_ok
+    let (tw, _) = test_scene(changed)
+    let t_joined = test_joined(t_base.view_of(), t_parts.view_of())
+    let t_read = Geometry.decode(t_page, t_joined.view_of())?
+    assert bytes_eq(stream_raw_vertices(t_read.visuals).view_of(), stream_raw_vertices(tw).view_of())
+}
+
+test "foundation: many_models_with_the_same_contents_share_one_file" {
+    let models: [(u32, u32, bool); 9] = [(3_000u32, 11u32, true); 9]
+    let (page, base, parts) = test_files(models)
+    assert parts.len() == 1u64 && page.parts.len() == 1u64 && page.parts[0u64].at.len() == 9u64
+    let joined = test_joined(base.view_of(), parts.view_of())
+    let read = Geometry.decode(page, joined.view_of())?
+    let (whole, _) = test_scene(models)
+    assert bytes_eq(stream_raw_vertices(read.visuals).view_of(), stream_raw_vertices(whole).view_of())
+}
+
+test "foundation: a_damaged_or_missing_file_names_its_model" {
+    let city = city_models()
+    let (page, base, parts) = test_files(city)
+    let whole = test_joined(base.view_of(), parts.view_of())
+
+    let at = base.len()
+    for pi in 0u64..page.parts.len() {
+        let part = page.parts[pi]
+        let damaged = Vec.with_capacity<u8>(whole.len())
+        push_slice(mut damaged, whole.view_of())
+        damaged[at + 100u64] = damaged[at + 100u64] ^ 1u8
+        match try Geometry.decode(page, damaged.view_of()) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                let msg = art_error_msg(e)
+                assert msg.contains(part.models[0u64]) && msg.contains(part.name)
+            }
+        }
+        at += part.bytes
+    }
+
+    // Missing all parts or truncated by 1 byte fails with invalid geometry page 0
+    match try Geometry.decode(page, base.view_of()) {
+        .Ok(_) => assert false
+        .Err(e) => assert art_error_msg(e).contains("invalid geometry page 0")
+    }
+    match try Geometry.decode(page, whole.items.slice(0u64, whole.len() - 1u64)) {
+        .Ok(_) => assert false
+        .Err(e) => assert art_error_msg(e).contains("invalid geometry page 0")
+    }
+
+    // Corrupt part placement offsets must all be refused
+    let bad_offsets: [(u64, u32); 5] = [
+        (0u64, 1u32),
+        (0u64, 1u32 << 30u32),
+        (1u64, 1u32 << 30u32),
+        (2u64, 0xffff_ffffu32),
+        (5u64, 1u32 << 20u32),
+    ]
+    for bi in 0u64..5u64 {
+        let (k, by) = bad_offsets[bi]
+        let bad_page = page.clone_page()
+        let pl = bad_page.parts[0u64].at[0u64]
+        pl[k] = std.u32.wrapping_add(pl[k], by)
+        bad_page.parts[0u64].at[0u64] = pl
+        assert (try Geometry.decode(bad_page, whole.view_of())).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Packed Vertex Group Tests (`crates/art/src/visual/pack.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn test_cloud(n: u64) -> Vec<ModelVertex> {
+    let state: u32 = 7u32
+    let out = Vec.with_capacity<ModelVertex>(n)
+    for i in 0u64..n {
+        let next_f = || -> f32 {
+            state = std.u32.wrapping_add(std.u32.wrapping_mul(state, 1664525u32), 1013904223u32)
+            (state >> 8u32).to_f32() / 16777216.0f32
+        }
+        let nx = next_f() * 2.0f32 - 1.0f32
+        let ny = next_f() * 2.0f32 - 1.0f32
+        let nz = next_f() * 2.0f32 - 1.0f32
+        let nv = vec3_normalize_or(pe_math.Vec3.new(nx, ny, nz), pe_math.Vec3.unit_y())
+        let ortho = if std.f32.abs(nv.x) > std.f32.abs(nv.z) {
+            pe_math.Vec3.new(-nv.y, nv.x, 0.0f32).normalize()
+        } else {
+            pe_math.Vec3.new(0.0f32, -nv.z, nv.y).normalize()
+        }
+        let px = next_f() * 40.0f32 - 7.0f32
+        let py = next_f() * 9.0f32
+        let pz = next_f() * -31.0f32
+        let u = next_f() * 3.0f32
+        let vv = next_f() - 0.5f32
+        let v = ModelVertex.new(pe_math.Vec3.new(px, py, pz), nv, pe_math.Vec2.new(u, vv))
+        v.color = [(next_f() * 255.0f32).to_u8(), (next_f() * 255.0f32).to_u8(), (next_f() * 255.0f32).to_u8(), (next_f() * 255.0f32).to_u8()]
+        v.normal[3u64] = (next_f() * 250.0f32 - 125.0f32).to_i8()
+        let sign: f32 = if (i % 3u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        v.tangent = [
+            std.f32.round(ortho.x * 127.0f32).to_i8(),
+            std.f32.round(ortho.y * 127.0f32).to_i8(),
+            std.f32.round(ortho.z * 127.0f32).to_i8(),
+            std.f32.round(sign * 127.0f32).to_i8(),
+        ]
+        v.joints = [(i & 0xffffu64).to_u16(), 300u16, 2u16, 65535u16]
+        v.weights = [100u8, 80u8, 50u8, 25u8]
+        out.push(v)
+    }
+    out
+}
+
+priv fn unpack_all_words(words: [u32]) -> Vec<ModelVertex> {
+    let out = Vec.new<ModelVertex>()
+    let hs = pack_heads(words)
+    for i in 0u64..hs.len() { hs[i].unpack(words, mut out) }
+    out
+}
+
+test "visual_pack: vertices, pages, streams, and damaged group refusal" {
+    let all = test_cloud(2_500u64)
+    let words = pack_vertices(all.view_of())
+    assert (words.len() % VISUAL_PACK_BLOCK) == 0u64
+    assert (words.len() / VISUAL_PACK_BLOCK) <= pack_most_blocks(all.len())
+    let back = unpack_all_words(words.view_of())
+    assert back.len() == all.len()
+    let hs = pack_heads(words.view_of())
+    assert hs.len() == 3u64 && hs[0u64].first == 0u32 && hs[1u64].first == 1024u32 && hs[2u64].first == 2048u32
+    for i in 0u64..all.len() {
+        let a = all[i]; let b = back[i]
+        let dp = pe_math.Vec3.from_array(a.pos).sub(pe_math.Vec3.from_array(b.pos)).length()
+        assert dp < 40.0f32 / 262144.0f32 * 2.0f32
+        let du = pe_math.Vec2.from_array(a.uv).sub(pe_math.Vec2.from_array(b.uv)).length()
+        assert du < 2e-5f32
+        assert a.normal == b.normal && a.color == b.color && a.joints == b.joints && a.weights == b.weights
+    }
+    // Idempotency after first unpack
+    let again = unpack_all_words(pack_vertices(back.view_of()).view_of())
+    for i in 0u64..back.len() {
+        assert back[i].pos == again[i].pos && back[i].uv == again[i].uv && back[i].color == again[i].color
+    }
+
+    // Flat wall compresses to < 6 bytes/vertex
+    let wall = Vec.with_capacity<ModelVertex>(1024u64)
+    for i in 0u64..1024u64 {
+        let v = ModelVertex.new(
+            pe_math.Vec3.new((i % 32u64).to_f32() * 0.13f32, (i / 32u64).to_f32() * 0.11f32, 12.0f32),
+            pe_math.Vec3.unit_z(),
+            pe_math.Vec2.new(0.0f32, 2.5f32),
+        )
+        v.color = [(120u64 + (i % 9u64)).to_u8(), 90u8, 80u8, 255u8]
+        wall.push(v)
+    }
+    pack_snap(mut wall)
+    assert pack_vertices(wall.view_of()).len() * 4u64 < 1024u64 * 6u64
+
+    // Packed stream roundtrip + claiming more vertices than held is refused
+    let fixed = VisualStream.new()
+    fixed.vertices = test_cloud(1_500u64)
+    let fi = 1_500u32
+    while fi > 0u32 { fi -= 1u32; fixed.indices.push(fi) }
+    for _ in 0u64..3u64 { fixed.keys.push(VisualKey.zeroed()) }
+    let plain_len = fixed.byte_len()
+    let page_s = fixed.clone_stream()
+    fixed.pack()
+    page_s.pack_page()
+
+    let fbytes = stream_wire_bytes(fixed)
+    assert fbytes.len() == fixed.byte_len() && fbytes.len() < plain_len
+    let fback = VisualStream.read(fbytes.view_of())?
+    assert bytes_eq(stream_raw_vertices(fback).view_of(), stream_raw_vertices(fixed).view_of())
+    assert fback.keys.len() == 3u64
+
+    let pbytes = stream_wire_bytes(page_s)
+    assert pbytes.len() == page_s.byte_len() && pbytes.len() < plain_len
+    let pback = VisualStream.read(pbytes.view_of())?
+    assert pback.vertices.len() == page_s.vertices.len()
+    // Inflated vertex count in header is refused cleanly without OOM
+    let bad_p = Vec.with_capacity<u8>(pbytes.len())
+    push_slice(mut bad_p, pbytes.view_of())
+    write_u32_le(mut bad_p.items.slice_mut(0u64, bad_p.len()), 4u64, VISUAL_ADDRESS_LIMIT.to_u32())
+    match try VisualStream.read(bad_p.view_of()) {
+        .Ok(_) => assert false
+        .Err(e) => assert art_error_msg(e) == "incomplete vertex groups"
+    }
+
+    // Catalog address validation accepts group-padded large models and rejects overlap
+    let m0 = CatalogModelRange { mesh_id: pe_codec.digest_str("m0"), page: .None, vertex_base: 0u32, vertex_count: 30u32, detail_vertex_count: 0u32, first_index: 0u32 }
+    let m1 = CatalogModelRange { mesh_id: pe_codec.digest_str("m1"), page: .None, vertex_base: 1024u32, vertex_count: 2500u32, detail_vertex_count: 0u32, first_index: 30u32 }
+    let (cs, _) = test_scene([(30u32, 1u32, false), (2500u32, 2u32, true)])
+    assert (try validate_catalog_addresses([m0, m1], cs)).is_ok()
+}

@@ -1,0 +1,458 @@
+/// Coarse-to-fine variational optical flow (Horn & Schunck 1981) for motion-compensated
+/// particle sheet frame blending matching `plugins/fluid-studio/src/author/motion.rs` (`f51dca77f`) 1:1.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+priv const MOTION_ALIKE: f32 = 0.5f32
+priv const MOTION_TIMES: u64 = 4u64
+priv const MOTION_ROUNDS: u64 = 40u64
+priv const MOTION_LEAST: u64 = 12u64
+
+priv struct MotionMap {
+    pub w: u64
+    pub h: u64
+    pub at: Vec<[f32; 4]>
+}
+
+/// Optical flow vector field in normalized picture shares `[dx, dy]` (right, down).
+pub struct MotionField {
+    pub w: u64
+    pub h: u64
+    pub at: Vec<[f32; 2]>
+}
+
+pub fn MotionField.empty() -> MotionField {
+    MotionField { w: 0u64, h: 0u64, at: Vec.new<[f32; 2]>() }
+}
+
+pub fn MotionField.clone_f(f: MotionField) -> MotionField {
+    let at = Vec.with_capacity<[f32; 2]>(f.at.len())
+    for i in 0u64..f.at.len() { at.push(f.at[i]) }
+    MotionField { w: f.w, h: f.h, at: move at }
+}
+
+@deterministic
+priv fn sample4(w: u64, h: u64, at: [[f32; 4]], x_in: f32, y_in: f32) -> [f32; 4] {
+    let x = pe_math.f32_clamp(x_in, 0.0f32, (w - 1u64).to_f32())
+    let y = pe_math.f32_clamp(y_in, 0.0f32, (h - 1u64).to_f32())
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let u = x - i.to_f32()
+    let v = y - j.to_f32()
+    let i1 = if i + 1u64 < w { i + 1u64 } else { w - 1u64 }
+    let j1 = if j + 1u64 < h { j + 1u64 } else { h - 1u64 }
+    let a = at[j * w + i]
+    let b = at[j * w + i1]
+    let c = at[j1 * w + i]
+    let d = at[j1 * w + i1]
+    let out: [f32; 4] = [0.0f32; 4]
+    for k in 0u64..4u64 {
+        out[k] = (a[k] * (1.0f32 - u) + b[k] * u) * (1.0f32 - v) + (c[k] * (1.0f32 - u) + d[k] * u) * v
+    }
+    out
+}
+
+@deterministic
+priv fn sample2(w: u64, h: u64, at: [[f32; 2]], x_in: f32, y_in: f32) -> [f32; 2] {
+    let x = pe_math.f32_clamp(x_in, 0.0f32, (w - 1u64).to_f32())
+    let y = pe_math.f32_clamp(y_in, 0.0f32, (h - 1u64).to_f32())
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let u = x - i.to_f32()
+    let v = y - j.to_f32()
+    let i1 = if i + 1u64 < w { i + 1u64 } else { w - 1u64 }
+    let j1 = if j + 1u64 < h { j + 1u64 } else { h - 1u64 }
+    let a = at[j * w + i]
+    let b = at[j * w + i1]
+    let c = at[j1 * w + i]
+    let d = at[j1 * w + i1]
+    [
+        (a[0u64] * (1.0f32 - u) + b[0u64] * u) * (1.0f32 - v) + (c[0u64] * (1.0f32 - u) + d[0u64] * u) * v,
+        (a[1u64] * (1.0f32 - u) + b[1u64] * u) * (1.0f32 - v) + (c[1u64] * (1.0f32 - u) + d[1u64] * u) * v,
+    ]
+}
+
+@deterministic
+priv fn motion_turned(p: [f32; 2], w: u64, h: u64, by: f32, foot: f32) -> [f32; 2] {
+    let cx = w.to_f32() * 0.5f32
+    let cy = h.to_f32() * (1.0f32 - foot)
+    [(p[0u64] - cx) * by + cx, (p[1u64] - cy) * by + cy]
+}
+
+@deterministic
+priv fn MotionMap.from_plane(p: Plane) -> MotionMap {
+    let at = Vec.with_capacity<[f32; 4]>(p.texels.len())
+    for i in 0u64..p.texels.len() {
+        let t = p.texels[i]
+        let light = 0.32f32 * t[3u64] + 1.07f32 * t[4u64] + 0.11f32 * t[5u64]
+        at.push([
+            t[2u64],
+            std.f32.sqrt(pe_math.f32_max(t[0u64], 0.0f32)),
+            std.f32.sqrt(pe_math.f32_max(t[1u64], 0.0f32)),
+            1.5f32 * std.f32.sqrt(pe_math.f32_max(light / (1.0f32 + light), 0.0f32)),
+        ])
+    }
+    MotionMap { w: p.width.to_u64(), h: p.height.to_u64(), at: move at }
+}
+
+@deterministic
+priv fn MotionMap.through(m: MotionMap, by: f32, foot: f32) -> MotionMap {
+    let n = m.w * m.h
+    let at = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let tp = motion_turned([(i % m.w).to_f32() + 0.5f32, (i / m.w).to_f32() + 0.5f32], m.w, m.h, by, foot)
+        at.push(sample4(m.w, m.h, m.at.view_of(), tp[0u64] - 0.5f32, tp[1u64] - 0.5f32))
+    }
+    MotionMap { w: m.w, h: m.h, at: move at }
+}
+
+@deterministic
+priv fn smooth_axis(w: u64, h: u64, at: [[f32; 4]], dx: u64, dy: u64) -> Vec<[f32; 4]> {
+    let n = w * h
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let x = i % w
+        let y = i / w
+        let xm = if x >= dx { x - dx } else { 0u64 }
+        let ym = if y >= dy { y - dy } else { 0u64 }
+        let xp = if x + dx < w { x + dx } else { w - 1u64 }
+        let yp = if y + dy < h { y + dy } else { h - 1u64 }
+        let a = at[ym * w + xm]
+        let b = at[yp * w + xp]
+        let c = at[i]
+        out.push([
+            0.25f32 * (a[0u64] + b[0u64]) + 0.5f32 * c[0u64],
+            0.25f32 * (a[1u64] + b[1u64]) + 0.5f32 * c[1u64],
+            0.25f32 * (a[2u64] + b[2u64]) + 0.5f32 * c[2u64],
+            0.25f32 * (a[3u64] + b[3u64]) + 0.5f32 * c[3u64],
+        ])
+    }
+    out
+}
+
+@deterministic
+priv fn MotionMap.half(m: MotionMap) -> MotionMap {
+    let sx = smooth_axis(m.w, m.h, m.at.view_of(), 1u64, 0u64)
+    let s = smooth_axis(m.w, m.h, sx.view_of(), 0u64, 1u64)
+    let to_w = if m.w / 2u64 > 1u64 { m.w / 2u64 } else { 1u64 }
+    let to_h = if m.h / 2u64 > 1u64 { m.h / 2u64 } else { 1u64 }
+    let at = Vec.with_capacity<[f32; 4]>(to_w * to_h)
+    for i in 0u64..(to_w * to_h) {
+        at.push(sample4(m.w, m.h, s.view_of(), (i % to_w).to_f32() * 2.0f32 + 0.5f32, (i / to_w).to_f32() * 2.0f32 + 0.5f32))
+    }
+    MotionMap { w: to_w, h: to_h, at: move at }
+}
+
+@deterministic
+pub fn MotionField.get(f: MotionField, p: [f32; 2]) -> [f32; 2] {
+    sample2(f.w, f.h, f.at.view_of(), p[0u64] * f.w.to_f32() - 0.5f32, p[1u64] * f.h.to_f32() - 0.5f32)
+}
+
+@deterministic
+pub fn MotionField.sound(f: MotionField) -> bool {
+    if f.at.len() == 0u64 { return false }
+    for i in 0u64..f.at.len() {
+        if !std.f32.is_finite(f.at[i][0u64]) || !std.f32.is_finite(f.at[i][1u64]) { return false }
+    }
+    true
+}
+
+priv struct MotionPair {
+    pub a: MotionMap
+    pub b: MotionMap
+}
+
+/// Coarse-to-fine symmetric Horn-Schunck optical flow with SOR relaxation (`author/motion.rs::follow`).
+@deterministic
+priv fn motion_follow(move a: MotionMap, move b: MotionMap) -> MotionField {
+    let levels = Vec.new<MotionPair>()
+    levels.push(MotionPair { a: move a, b: move b })
+    while true {
+        let last = levels.len() - 1u64
+        let min_dim = if levels[last].a.w < levels[last].a.h { levels[last].a.w } else { levels[last].a.h }
+        if min_dim < 2u64 * MOTION_LEAST { break }
+        let na = levels[last].a.half()
+        let nb = levels[last].b.half()
+        levels.push(MotionPair { a: move na, b: move nb })
+    }
+
+    let out = MotionField.empty()
+    let li = levels.len()
+    while li > 0u64 {
+        li -= 1u64
+        let ma = levels[li].a
+        let mb = levels[li].b
+        let w = ma.w
+        let h = ma.h
+        let n = w * h
+        let wf = w.to_f32()
+        let hf = h.to_f32()
+        let v = Vec.with_capacity<[f32; 2]>(n)
+        for i in 0u64..n {
+            if out.at.len() == 0u64 {
+                v.push([0.0f32, 0.0f32])
+            } else {
+                let s = out.get([((i % w).to_f32() + 0.5f32) / wf, ((i / w).to_f32() + 0.5f32) / hf])
+                v.push([s[0u64] * wf, s[1u64] * hf])
+            }
+        }
+
+        let m = MOTION_ALIKE * MOTION_ALIKE
+        for _iter in 0u64..MOTION_TIMES {
+            let from = Vec.with_capacity<[f32; 4]>(n)
+            let to = Vec.with_capacity<[f32; 4]>(n)
+            for i in 0u64..n {
+                let ix = (i % w).to_f32()
+                let iy = (i / w).to_f32()
+                from.push(sample4(w, h, ma.at.view_of(), ix - 0.5f32 * v[i][0u64], iy - 0.5f32 * v[i][1u64]))
+                to.push(sample4(w, h, mb.at.view_of(), ix + 0.5f32 * v[i][0u64], iy + 0.5f32 * v[i][1u64]))
+            }
+            let slopes = Vec.with_capacity<[f32; 5]>(n)
+            for i in 0u64..n {
+                let x = i % w
+                let y = i / w
+                let l = y * w + (if x > 0u64 { x - 1u64 } else { 0u64 })
+                let r = y * w + (if x + 1u64 < w { x + 1u64 } else { w - 1u64 })
+                let t = (if y > 0u64 { y - 1u64 } else { 0u64 }) * w + x
+                let d = (if y + 1u64 < h { y + 1u64 } else { h - 1u64 }) * w + x
+                let o: [f32; 5] = [0.0f32; 5]
+                for k in 0u64..4u64 {
+                    let gx = 0.25f32 * (from[r][k] - from[l][k] + to[r][k] - to[l][k])
+                    let gy = 0.25f32 * (from[d][k] - from[t][k] + to[d][k] - to[t][k])
+                    let rest = to[i][k] - from[i][k] - gx * v[i][0u64] - gy * v[i][1u64]
+                    o[0u64] += gx * gx
+                    o[1u64] += gx * gy
+                    o[2u64] += gy * gy
+                    o[3u64] += gx * rest
+                    o[4u64] += gy * rest
+                }
+                slopes.push(o)
+            }
+            for _round in 0u64..MOTION_ROUNDS {
+                for i in 0u64..n {
+                    let x = i % w
+                    let y = i / w
+                    let l = y * w + (if x > 0u64 { x - 1u64 } else { 0u64 })
+                    let r = y * w + (if x + 1u64 < w { x + 1u64 } else { w - 1u64 })
+                    let t = (if y > 0u64 { y - 1u64 } else { 0u64 }) * w + x
+                    let d = (if y + 1u64 < h { y + 1u64 } else { h - 1u64 }) * w + x
+                    let mean0 = (v[l][0u64] + v[r][0u64] + v[t][0u64] + v[d][0u64]) * 0.25f32
+                    let mean1 = (v[l][1u64] + v[r][1u64] + v[t][1u64] + v[d][1u64]) * 0.25f32
+                    let sl = slopes[i]
+                    let p = m * mean0 - sl[3u64]
+                    let q = m * mean1 - sl[4u64]
+                    let all_d = (sl[0u64] + m) * (sl[2u64] + m) - sl[1u64] * sl[1u64]
+                    let to0 = ((sl[2u64] + m) * p - sl[1u64] * q) / all_d
+                    let to1 = ((sl[0u64] + m) * q - sl[1u64] * p) / all_d
+                    v[i][0u64] += 1.6f32 * (to0 - v[i][0u64])
+                    v[i][1u64] += 1.6f32 * (to1 - v[i][1u64])
+                }
+            }
+        }
+
+        let norm = Vec.with_capacity<[f32; 2]>(n)
+        for i in 0u64..n {
+            norm.push([v[i][0u64] / wf, v[i][1u64] / hf])
+        }
+        out = MotionField { w, h, at: move norm }
+    }
+    out
+}
+
+/// Computes optical flow fields for every frame pair `(a, b)` using per-frame zoom `shares`.
+@deterministic
+pub fn motion_between(planes: [Plane], pairs: [[u64; 2]], foot: f32, shares: [f32]) -> Vec<MotionField> {
+    let maps = Vec.with_capacity<MotionMap>(planes.len())
+    for i in 0u64..planes.len() {
+        maps.push(MotionMap.from_plane(planes[i]).half())
+    }
+    let out = Vec.with_capacity<MotionField>(pairs.len())
+    for i in 0u64..pairs.len() {
+        let a = pairs[i][0u64]
+        let b = pairs[i][1u64]
+        let ma = maps[a].through(1.0f32, foot)
+        let mb = maps[b].through(shares[a] / shares[b], foot)
+        out.push(motion_follow(move ma, move mb))
+    }
+    out
+}
+
+@deterministic
+pub fn motion_farthest(fields: [MotionField]) -> f32 {
+    let far: f32 = 0.0f32
+    for fi in 0u64..fields.len() {
+        let f = fields[fi]
+        for i in 0u64..f.at.len() {
+            far = pe_math.f32_max(far, std.f32.abs(f.at[i][0u64]))
+            far = pe_math.f32_max(far, std.f32.abs(f.at[i][1u64]))
+        }
+    }
+    pe_math.f32_clamp(std.f32.ceil(far * 1.0e4f32) / 1.0e4f32, 1.0e-4f32, 1.0f32)
+}
+
+/// Packs optical flow fields into RG8-in-RGBA8 atlas texels (128 = zero motion).
+@deterministic
+pub fn motion_texels(fields: [MotionField], columns: u32, cell_sz: [u32; 2], edge: u32, farthest: f32) -> Vec<u8> {
+    let total = edge.to_u64() * edge.to_u64()
+    let out = Vec.with_capacity<u8>(total * 4u64)
+    for _ in 0u64..total {
+        out.push(128u8); out.push(128u8); out.push(255u8); out.push(255u8)
+    }
+    let w = cell_sz[0u64]
+    let h = cell_sz[1u64]
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    for n in 0u64..fields.len() {
+        let nu = n.to_u32()
+        let x0 = (nu % columns) * w
+        let y0 = (nu / columns) * h
+        let f = fields[n]
+        for i in 0u32..(w * h) {
+            let m = f.get([((i % w).to_f32() + 0.5f32) / wf, ((i / w).to_f32() + 0.5f32) / hf])
+            let at = 4u64 * ((y0 + i / w) * edge + x0 + i % w).to_u64()
+            out[at] = std.f32.round(128.0f32 + 127.0f32 * pe_math.f32_clamp(m[0u64] / farthest, -1.0f32, 1.0f32)).to_u8()
+            out[at + 1u64] = std.f32.round(128.0f32 + 127.0f32 * pe_math.f32_clamp(m[1u64] / farthest, -1.0f32, 1.0f32)).to_u8()
+        }
+    }
+    out
+}
+
+/// Software evaluator for particle-sheet frame blending (`author/motion.rs::Blend`).
+@deterministic
+pub fn blend_under_way(
+    sheet: FilmSheet,
+    grid: [u32; 2],
+    fire: Fire,
+    smoke: [f32; 3],
+    foot: f32,
+    ab: [u64; 2],
+    part: f32,
+    shares: [f32; 3],
+    field: Option<MotionField>,
+) -> Vec<[u8; 3]> {
+    let w = (sheet.edge / grid[0u64]).to_u64()
+    let h = (sheet.edge / grid[1u64]).to_u64()
+    let edge = sheet.edge.to_u64()
+    let cols = grid[0u64].to_u64()
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let first = shares[0u64]
+    let middle = shares[1u64]
+    let last = shares[2u64]
+    let day = StudioScene.day()
+    let out = Vec.with_capacity<[u8; 3]>(w * h)
+
+    for i in 0u64..(w * h) {
+        let p = [(i % w).to_f32() + 0.5f32, (i / w).to_f32() + 0.5f32]
+        let at = motion_turned(p, w, h, middle / first, foot)
+        let to = motion_turned(p, w, h, middle / last, foot)
+        if field is .Some(f) {
+            let m = f.get([at[0u64] / wf, at[1u64] / hf])
+            at[0u64] -= part * m[0u64] * wf
+            to[0u64] += (1.0f32 - part) * m[0u64] * wf * first / last
+            at[1u64] -= part * m[1u64] * hf
+            to[1u64] += (1.0f32 - part) * m[1u64] * hf * first / last
+        }
+        let x = sample_sheet_cell(sheet, edge, cols, w, h, ab[0u64], at)
+        let y = sample_sheet_cell(sheet, edge, cols, w, h, ab[1u64], to)
+        let t0 = x[0u64] + part * (y[0u64] - x[0u64])
+        let t1 = x[1u64] + part * (y[1u64] - x[1u64])
+        let t2 = x[2u64] + part * (y[2u64] - x[2u64])
+        let t3 = x[3u64] + part * (y[3u64] - x[3u64])
+        let t4 = x[4u64] + part * (y[4u64] - x[4u64])
+        let g = fire.glow(t3)
+        let sh = film_share(t4)
+        out.push(film_screen(day.show(t0, t1, t2, [g[0u64] * sh, g[1u64] * sh, g[2u64] * sh], smoke)))
+    }
+    out
+}
+
+@deterministic
+priv fn sample_sheet_cell(
+    sheet: FilmSheet,
+    edge: u64,
+    cols: u64,
+    w: u64,
+    h: u64,
+    n: u64,
+    p: [f32; 2],
+) -> [f32; 5] {
+    let x0 = (n % cols) * w
+    let y0 = (n / cols) * h
+    let x = pe_math.f32_clamp(p[0u64] - 0.5f32, 0.0f32, (w - 1u64).to_f32())
+    let y = pe_math.f32_clamp(p[1u64] - 0.5f32, 0.0f32, (h - 1u64).to_f32())
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let u = x - i.to_f32()
+    let v = y - j.to_f32()
+    let i1 = if i + 1u64 < w { i + 1u64 } else { w - 1u64 }
+    let j1 = if j + 1u64 < h { j + 1u64 } else { h - 1u64 }
+    let idxs: [[u64; 2]; 4] = [[i, j], [i1, j], [i, j1], [i1, j1]]
+    let ws: [f32; 4] = [(1.0f32 - u) * (1.0f32 - v), u * (1.0f32 - v), (1.0f32 - u) * v, u * v]
+    let sum: [f32; 5] = [0.0f32; 5]
+    for q in 0u64..4u64 {
+        let at = (y0 + idxs[q][1u64]) * edge + x0 + idxs[q][0u64]
+        let wt = ws[q] / 255.0f32
+        sum[0u64] += wt * sheet.rgba[4u64 * at].to_f32()
+        sum[1u64] += wt * sheet.rgba[4u64 * at + 2u64].to_f32()
+        sum[2u64] += wt * sheet.rgba[4u64 * at + 3u64].to_f32()
+        sum[3u64] += wt * sheet.heat[at].to_f32()
+        sum[4u64] += wt * sheet.bright[at].to_f32()
+    }
+    [sum[0u64] * sum[0u64], sum[1u64] * sum[1u64], sum[2u64], sum[3u64], sum[4u64]]
+}
+
+/// Measures average RGB error (in 0..255 screen steps) of plain cross-fade vs motion-warped blending.
+@deterministic
+pub fn blend_errors(
+    sheet: FilmSheet,
+    grid: [u32; 2],
+    fire: Fire,
+    smoke: [f32; 3],
+    foot: f32,
+    planes: [Plane],
+    frames: [u32],
+    looped: bool,
+    shares: [f32],
+) -> [f32; 2] {
+    let count = planes.len()
+    let pairs = Vec.new<[u64; 2]>()
+    let limit = if looped { count } else if count > 1u64 { count - 1u64 } else { 0u64 }
+    let idx: u64 = 1u64
+    while idx < limit {
+        let next = if looped { (idx + 1u64) % count } else { idx + 1u64 }
+        pairs.push([idx - 1u64, next])
+        idx += 2u64
+    }
+    if pairs.len() == 0u64 { return [0.0f32, 0.0f32] }
+    let fields = motion_between(planes, pairs.view_of(), foot, shares)
+    let out: [f32; 2] = [0.0f32, 0.0f32]
+    for pi in 0u64..pairs.len() {
+        let a = pairs[pi][0u64]
+        let b = pairs[pi][1u64]
+        let mid = a + 1u64
+        let first_f = frames[a].to_f32()
+        let mid_f = frames[mid].to_f32()
+        let last_f = frames[b].to_f32()
+        let part = if last_f > first_f { (mid_f - first_f) / (last_f - first_f) } else { 0.5f32 }
+        let drawn = blend_under_way(sheet, grid, fire, smoke, foot, [mid, mid], 0.0f32, [shares[mid], shares[mid], shares[mid]], .None)
+        let seen0 = blend_under_way(sheet, grid, fire, smoke, foot, [a, b], part, [shares[a], shares[mid], shares[b]], .None)
+        let fcp = fields[pi].clone_f()
+        let seen1 = blend_under_way(sheet, grid, fire, smoke, foot, [a, b], part, [shares[a], shares[mid], shares[b]], .Some(move fcp))
+        let diff0: u64 = 0u64
+        let diff1: u64 = 0u64
+        for k in 0u64..drawn.len() {
+            for c in 0u64..3u64 {
+                let d = drawn[k][c].to_i32()
+                let s0 = seen0[k][c].to_i32()
+                let s1 = seen1[k][c].to_i32()
+                diff0 += (if d > s0 { d - s0 } else { s0 - d }).to_u64()
+                diff1 += (if d > s1 { d - s1 } else { s1 - d }).to_u64()
+            }
+        }
+        let denom = (3u64 * drawn.len() * pairs.len()).to_f32()
+        out[0u64] += diff0.to_f32() / denom
+        out[1u64] += diff1.to_f32() / denom
+    }
+    out
+}

@@ -13,7 +13,7 @@ or the acceleration structures fail on purpose. Each run must connect, report no
 that the probe rays take the walk and why, and draw the walk's image. Needs `./scripts/build.sh`
 and `scripts/native.sh`.
 
-    python3 scripts/author.py tests/fixtures/bench-courtyard.psy --out target/bench-courtyard
+    python3 scripts/author.py tests/fixtures/bench-courtyard.venom --out target/bench-courtyard
     python3 tests/e2e/ray_queries.py target/bench-courtyard target/v030-showcase
 """
 import json

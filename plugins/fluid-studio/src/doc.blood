@@ -1,0 +1,514 @@
+/// Plain-data simulation recipe document (`Doc`, `Gas`, `Burning`, `Noise`, `Shape`, `Model`,
+/// `Body`, `Key`, `Source`, `Collider`, `Force`, `ForceKind`, `Repeat`, `Detail`, `Stage`, `Look`)
+/// with deterministic cubic Hermite spline path interpolation and ZYX Euler rotations.
+/// 1:1 port of `plugins/fluid-studio/src/doc.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+@derive(Copy, Eq, Show)
+pub struct Gas {
+    pub lift: f32
+    pub weight: f32
+    pub fade: f32
+    pub cool: f32
+    pub swirl: f32
+    pub drag: f32
+    pub clear: f32
+}
+
+pub fn Gas.default() -> Gas {
+    Gas { lift: 1.0f32, weight: 0.0f32, fade: 0.0f32, cool: 0.1f32, swirl: 1.0f32, drag: 0.0f32, clear: 0.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Burning {
+    pub rate: f32
+    pub ignition: f32
+    pub heat: f32
+    pub soot: f32
+    pub expand: f32
+    pub flame: f32
+    pub glow: f32
+    pub smother: f32
+}
+
+pub fn Burning.default() -> Burning {
+    Burning {
+        rate: 6.0f32, ignition: 300.0f32, heat: 1700.0f32, soot: 0.2f32,
+        expand: 1.0f32, flame: 0.25f32, glow: 2500.0f32, smother: 0.7f32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Noise {
+    pub strength: f32
+    pub scale: f32
+    pub speed: f32
+    pub settle: f32
+}
+
+@derive(Eq, Show)
+pub struct ModelSpec {
+    pub name: str
+    pub parts: Vec<str>
+    pub scale: [f32; 3]
+    pub clip: Option<str>
+    pub pace: f32
+    pub once: bool
+    pub hollow: bool
+    pub layer: Option<f32>
+    pub file: str
+    pub low: [f32; 3]
+    pub high: [f32; 3]
+    pub thick_raw: Option<f32>
+}
+
+pub fn ModelSpec.default(name: str) -> ModelSpec {
+    ModelSpec {
+        name: name.clone()
+        parts: Vec.new<str>()
+        scale: [1.0f32; 3]
+        clip: .None
+        pace: 1.0f32
+        once: false
+        hollow: false
+        layer: .None
+        file: ""
+        low: [0.0f32; 3]
+        high: [0.0f32; 3]
+        thick_raw: .None
+    }
+}
+
+pub fn ModelSpec.clone_m(m: ModelSpec) -> ModelSpec {
+    let ps = Vec.with_capacity<str>(m.parts.len())
+    for i in 0u64..m.parts.len() { ps.push(m.parts[i].clone()) }
+    ModelSpec {
+        name: m.name.clone()
+        parts: move ps
+        scale: m.scale
+        clip: match m.clip { .Some(c) => .Some(c.clone()), .None => .None }
+        pace: m.pace
+        once: m.once
+        hollow: m.hollow
+        layer: m.layer
+        file: m.file.clone()
+        low: m.low
+        high: m.high
+        thick_raw: m.thick_raw
+    }
+}
+
+@deterministic
+pub fn ModelSpec.size(m: ModelSpec) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(m.high).sub(pe_math.Vec3.from_array(m.low)).mul(pe_math.Vec3.from_array(m.scale))
+}
+
+@deterministic
+pub fn ModelSpec.layer_m(m: ModelSpec, cell: f32) -> f32 {
+    let l = match m.layer { .Some(v) => v, .None => 0.0f32 }
+    pe_math.f32_max(l, 2.0f32 * cell)
+}
+
+@deterministic
+pub fn ModelSpec.thick(m: ModelSpec) -> f32 {
+    let .Some(t) = m.thick_raw else { return 0.0f32 }
+    let ms = pe_math.f32_min(pe_math.f32_min(m.scale[0u64], m.scale[1u64]), m.scale[2u64])
+    t * ms
+}
+
+@derive(Eq, Show)
+pub enum Shape {
+    Sphere { radius: f32 }
+    Box { size: [f32; 3] }
+    Capsule { radius: f32, height: f32 }
+    Ring { radius: f32, thick: f32 }
+    Cone { radius: f32, top: f32, height: f32 }
+    Model(ModelSpec)
+}
+
+pub fn Shape.clone_s(s: Shape) -> Shape {
+    match s {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { size } => .Box { size }
+        .Capsule { radius, height } => .Capsule { radius, height }
+        .Ring { radius, thick } => .Ring { radius, thick }
+        .Cone { radius, top, height } => .Cone { radius, top, height }
+        .Model(m) => .Model(m.clone_m())
+    }
+}
+
+/// Radius of a bounding sphere around the shape's center (matching `doc.rs::Shape::reach`).
+@deterministic
+pub fn Shape.reach(s: Shape) -> f32 {
+    match s {
+        .Sphere { radius } => radius
+        .Box { size } => pe_math.Vec3.from_array(size).length() * 0.5f32
+        .Capsule { radius, height } => radius + height * 0.5f32
+        .Ring { radius, thick } => radius + thick
+        .Cone { radius, top, height } => {
+            let r = pe_math.f32_max(radius, top)
+            std.f32.sqrt(r * r + height * height * 0.25f32)
+        }
+        .Model(m) => {
+            let lo = pe_math.Vec3.from_array(m.low).abs()
+            let hi = pe_math.Vec3.from_array(m.high).abs()
+            lo.max(hi).mul(pe_math.Vec3.from_array(m.scale)).length()
+        }
+    }
+}
+
+/// Minimum thickness of a shape for cell-resolution validation (`recipe.rs::thin`).
+@deterministic
+pub fn Shape.thin(s: Shape) -> f32 {
+    match s {
+        .Sphere { radius } => radius * 2.0f32
+        .Capsule { radius, .. } => radius * 2.0f32
+        .Box { size } => pe_math.f32_min(pe_math.f32_min(size[0u64], size[1u64]), size[2u64])
+        .Ring { thick, .. } => thick * 2.0f32
+        .Cone { radius, top, height } => pe_math.f32_min(pe_math.f32_max(radius, top) * 2.0f32, height)
+        .Model(_) => 1.0e30f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub time: f32
+    pub at: [f32; 3]
+}
+
+@derive(Eq, Show)
+pub struct Body {
+    pub shape: Shape
+    pub at: [f32; 3]
+    pub turn: [f32; 3]
+    pub path: Vec<Key>
+}
+
+pub fn Body.new(move shape: Shape) -> Body {
+    Body { shape: move shape, at: [0.0f32; 3], turn: [0.0f32; 3], path: Vec.new<Key>() }
+}
+
+pub fn Body.clone_b(b: Body) -> Body {
+    let ks = Vec.with_capacity<Key>(b.path.len())
+    for i in 0u64..b.path.len() { ks.push(b.path[i]) }
+    Body { shape: b.shape.clone_s(), at: b.at, turn: b.turn, path: move ks }
+}
+
+pub fn Body.at_pos(b: Body, x: f32, y: f32, z: f32) -> Body {
+    let out = b.clone_b()
+    out.at = [x, y, z]
+    out
+}
+
+pub fn Body.turn_deg(b: Body, x: f32, y: f32, z: f32) -> Body {
+    let out = b.clone_b()
+    out.turn = [x, y, z]
+    out
+}
+
+pub fn Body.with_path(b: Body, move path: Vec<Key>) -> Body {
+    let out = b.clone_b()
+    out.path = move path
+    out
+}
+
+/// Intrinsic ZYX Euler rotation matching `glam::Quat::from_euler(EulerRot::ZYX, z, y, x)`.
+@deterministic
+pub fn Body.rotation(b: Body) -> pe_math.Quat {
+    let deg = pe_math.PI_F32 / 180.0f32
+    let qz = pe_math.Quat.from_rotation_z(b.turn[2u64] * deg)
+    let qy = pe_math.Quat.from_rotation_y(b.turn[1u64] * deg)
+    let qx = pe_math.Quat.from_rotation_x(b.turn[0u64] * deg)
+    qz.mul_quat(qy).mul_quat(qx)
+}
+
+/// Smooth cubic Hermite spline position and velocity along `path` at `time`,
+/// matching `plugins/fluid-studio/src/doc.rs::Body::place` 1:1.
+@deterministic
+pub fn Body.place(b: Body, time: f32) -> (pe_math.Vec3, pe_math.Vec3) {
+    let base = pe_math.Vec3.from_array(b.at)
+    let n = b.path.len()
+    if n == 0u64 { return (base, pe_math.Vec3.zero()) }
+    let first = b.path[0u64]
+    let last = b.path[n - 1u64]
+    if time <= first.time || n == 1u64 {
+        return (base.add(pe_math.Vec3.from_array(first.at)), pe_math.Vec3.zero())
+    }
+    if time >= last.time {
+        return (base.add(pe_math.Vec3.from_array(last.at)), pe_math.Vec3.zero())
+    }
+    let idx: u64 = 0u64
+    for j in 0u64..n {
+        if b.path[j].time <= time { idx = j }
+    }
+    if idx > n - 2u64 { idx = n - 2u64 }
+
+    let p = pe_math.Vec3.from_array(b.path[idx].at)
+    let q = pe_math.Vec3.from_array(b.path[idx + 1u64].at)
+    let span = pe_math.f32_max(b.path[idx + 1u64].time - b.path[idx].time, 1.0e-6f32)
+    let t = (time - b.path[idx].time) / span
+
+    let a0 = if idx > 0u64 { idx - 1u64 } else { 0u64 }
+    let b0 = if idx + 1u64 < n { idx + 1u64 } else { n - 1u64 }
+    let slope0 = pe_math.Vec3.from_array(b.path[b0].at)
+        .sub(pe_math.Vec3.from_array(b.path[a0].at))
+        .scale(1.0f32 / pe_math.f32_max(b.path[b0].time - b.path[a0].time, 1.0e-6f32))
+
+    let a1 = idx
+    let b1 = if idx + 2u64 < n { idx + 2u64 } else { n - 1u64 }
+    let slope1 = pe_math.Vec3.from_array(b.path[b1].at)
+        .sub(pe_math.Vec3.from_array(b.path[a1].at))
+        .scale(1.0f32 / pe_math.f32_max(b.path[b1].time - b.path[a1].time, 1.0e-6f32))
+
+    let m = slope0.scale(span)
+    let nv = slope1.scale(span)
+    let t2 = t * t
+    let t3 = t2 * t
+
+    let here = p.scale(2.0f32 * t3 - 3.0f32 * t2 + 1.0f32)
+        .add(m.scale(t3 - 2.0f32 * t2 + t))
+        .add(q.scale(3.0f32 * t2 - 2.0f32 * t3))
+        .add(nv.scale(t3 - t2))
+
+    let speed = p.scale(6.0f32 * t2 - 6.0f32 * t)
+        .add(m.scale(3.0f32 * t2 - 4.0f32 * t + 1.0f32))
+        .add(q.scale(6.0f32 * t - 6.0f32 * t2))
+        .add(nv.scale(3.0f32 * t2 - 2.0f32 * t))
+        .scale(1.0f32 / span)
+
+    (base.add(here), speed)
+}
+
+/// Extent `[min, max]` of `b` projected along direction `d` at `t = 0`.
+@deterministic
+pub fn Body.along(b: Body, d: pe_math.Vec3) -> (f32, f32) {
+    let (at, _v) = b.place(0.0f32)
+    let (middle, half) = match b.shape {
+        .Model(m) => {
+            let sc = pe_math.Vec3.from_array(m.scale)
+            let lo = pe_math.Vec3.from_array(m.low).mul(sc)
+            let hi = pe_math.Vec3.from_array(m.high).mul(sc)
+            (lo.add(hi).scale(0.5f32), hi.sub(lo).scale(0.5f32))
+        }
+        .Box { size } => (pe_math.Vec3.zero(), pe_math.Vec3.from_array(size).scale(0.5f32))
+        _ => {
+            let mid = at.dot(d)
+            let r = b.shape.reach()
+            return (mid - r, mid + r)
+        }
+    }
+    let turned = b.rotation().conjugate().mul_vec3(d)
+    let mid = at.dot(d) + middle.dot(turned)
+    let r = half.abs().dot(turned.abs())
+    (mid - r, mid + r)
+}
+
+@derive(Eq, Show)
+pub struct Source {
+    pub name: str
+    pub body: Body
+    pub smoke: f32
+    pub heat: f32
+    pub fuel: f32
+    pub add: bool
+    pub velocity: [f32; 3]
+    pub spread: f32
+    pub pressure: f32
+    pub start: f32
+    pub stop: Option<f32>
+    pub rough: f32
+    pub grain: f32
+    pub flicker: f32
+}
+
+pub fn Source.clone_src(s: Source) -> Source {
+    Source {
+        name: s.name.clone(), body: s.body.clone_b(), smoke: s.smoke, heat: s.heat, fuel: s.fuel,
+        add: s.add, velocity: s.velocity, spread: s.spread, pressure: s.pressure,
+        start: s.start, stop: s.stop, rough: s.rough, grain: s.grain, flicker: s.flicker,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Collider {
+    pub name: str
+    pub body: Body
+}
+
+pub fn Collider.clone_col(c: Collider) -> Collider {
+    Collider { name: c.name.clone(), body: c.body.clone_b() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForceKind {
+    Push
+    Vortex
+    Attract
+    Drag
+    Shock
+}
+
+@derive(Copy, Eq, Show)
+pub struct Force {
+    pub kind: ForceKind
+    pub at: [f32; 3]
+    pub axis: [f32; 3]
+    pub strength: f32
+    pub radius: f32
+    pub start: f32
+    pub stop: Option<f32>
+    pub speed: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Repeat {
+    pub seconds: f32
+    pub blend: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Detail {
+    pub size: f32
+    pub depth: f32
+    pub rough: f32
+    pub crisp: f32
+    pub licks: f32
+    pub cracks: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Day
+    Dusk
+    Night
+}
+
+@derive(Copy, Eq, Show)
+pub struct Look {
+    pub smoke: [f32; 3]
+    pub density: f32
+    pub glow: f32
+    pub warmer: f32
+    pub stage: Option<Stage>
+    pub exposure: f32
+}
+
+pub fn Look.default() -> Look {
+    Look { smoke: [0.82f32; 3], density: 12.0f32, glow: 1.0f32, warmer: 0.0f32, stage: .None, exposure: 1.0f32 }
+}
+
+/// Complete fluid simulation specification (`plugins/fluid-studio/src/doc.rs::Doc`).
+pub struct Doc {
+    pub cell: f32
+    pub seconds: f32
+    pub fps: f32
+    pub seed: u32
+    pub warm: f32
+    pub memory: Option<u32>
+    pub air: f32
+    pub ground: Option<f32>
+    pub wind: [f32; 3]
+    pub gas: Gas
+    pub burning: Burning
+    pub turbulence: Noise
+    pub breakup: Noise
+    pub sources: Vec<Source>
+    pub colliders: Vec<Collider>
+    pub forces: Vec<Force>
+    pub repeat: Option<Repeat>
+    pub detail: Option<Detail>
+    pub look: Look
+}
+
+pub fn Doc.default() -> Doc {
+    Doc {
+        cell: 0.02f32
+        seconds: 4.0f32
+        fps: 24.0f32
+        seed: 1u32
+        warm: 0.0f32
+        memory: .None
+        air: 293.0f32
+        ground: .None
+        wind: [0.0f32; 3]
+        gas: Gas.default()
+        burning: Burning.default()
+        turbulence: Noise { strength: 0.0f32, scale: 0.2f32, speed: 1.0f32, settle: 0.0f32 }
+        breakup: Noise { strength: 0.0f32, scale: 0.05f32, speed: 2.0f32, settle: 0.0f32 }
+        sources: Vec.new<Source>()
+        colliders: Vec.new<Collider>()
+        forces: Vec.new<Force>()
+        repeat: .None
+        detail: .None
+        look: Look.default()
+    }
+}
+
+pub fn Doc.clone_doc(d: Doc) -> Doc {
+    let srcs = Vec.with_capacity<Source>(d.sources.len())
+    for i in 0u64..d.sources.len() { srcs.push(d.sources[i].clone_src()) }
+    let cols = Vec.with_capacity<Collider>(d.colliders.len())
+    for i in 0u64..d.colliders.len() { cols.push(d.colliders[i].clone_col()) }
+    let frcs = Vec.with_capacity<Force>(d.forces.len())
+    for i in 0u64..d.forces.len() { frcs.push(d.forces[i]) }
+    Doc {
+        cell: d.cell, seconds: d.seconds, fps: d.fps, seed: d.seed, warm: d.warm,
+        memory: d.memory, air: d.air, ground: d.ground, wind: d.wind,
+        gas: d.gas, burning: d.burning, turbulence: d.turbulence, breakup: d.breakup,
+        sources: move srcs, colliders: move cols, forces: move frcs,
+        repeat: d.repeat, detail: d.detail, look: d.look,
+    }
+}
+
+@deterministic
+pub fn Doc.frames(d: Doc) -> u32 {
+    let secs = match d.repeat { .Some(r) => r.seconds, .None => d.seconds }
+    let n = std.f32.floor(secs * d.fps + 0.5f32).to_u32()
+    if n < 1u32 { 1u32 } else { n }
+}
+
+@deterministic
+pub fn Doc.warm_frames(d: Doc) -> u32 {
+    std.f32.floor(d.warm * d.fps + 0.5f32).to_u32()
+}
+
+@deterministic
+pub fn Doc.burns(d: Doc) -> bool {
+    for i in 0u64..d.sources.len() {
+        if d.sources[i].fuel > 0.0f32 { return true }
+    }
+    false
+}
+
+/// Deterministic canonical digest of the simulation-affecting fields of `Doc`
+/// (excluding `look`, matching `author/tool.rs::place`).
+@deterministic
+pub fn Doc.sim_key(d: Doc) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_f32_le(d.cell)
+    h.update_f32_le(d.seconds)
+    h.update_f32_le(d.fps)
+    h.update_u32_le(d.seed)
+    h.update_f32_le(d.warm)
+    h.update_f32_le(d.air)
+    h.update_f32_le(match d.ground { .Some(g) => g, .None => -1.0e30f32 })
+    for k in 0u64..3u64 { h.update_f32_le(d.wind[k]) }
+    h.update_f32_le(d.gas.lift); h.update_f32_le(d.gas.weight); h.update_f32_le(d.gas.fade)
+    h.update_f32_le(d.gas.cool); h.update_f32_le(d.gas.swirl); h.update_f32_le(d.gas.drag); h.update_f32_le(d.gas.clear)
+    h.update_f32_le(d.burning.rate); h.update_f32_le(d.burning.ignition); h.update_f32_le(d.burning.heat)
+    h.update_f32_le(d.burning.soot); h.update_f32_le(d.burning.expand); h.update_f32_le(d.burning.flame)
+    h.update_f32_le(d.burning.glow); h.update_f32_le(d.burning.smother)
+    h.update_u64_le(d.sources.len())
+    for i in 0u64..d.sources.len() {
+        let s = d.sources[i]
+        h.update_str(s.name)
+        h.update_f32_le(s.smoke); h.update_f32_le(s.heat); h.update_f32_le(s.fuel)
+        for k in 0u64..3u64 { h.update_f32_le(s.body.at[k]); h.update_f32_le(s.velocity[k]) }
+    }
+    h.update_u64_le(d.colliders.len())
+    h.update_u64_le(d.forces.len())
+    h.update_u32_le(if d.detail is .Some(_) { 1u32 } else { 0u32 })
+    let hex = h.finish_hex()
+    hex[0u64..24u64].clone()
+}

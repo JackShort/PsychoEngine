@@ -1,0 +1,724 @@
+/// `Doc`: flat, serializable recipe document IR (operations DAG, parts, joints, sockets,
+/// decals, colliders, materials, clips, rig, budget, and finish settings).
+/// 1:1 port of `plugins/modeler/src/kernel/doc.rs` (`f51dca77f`).
+namespace pe_modeler
+
+pub const DOC_VERSION: u32 = 1u32
+pub const HOME_MARK: str = "#home"
+pub const MAX_DOC_NODES: u64 = 50_000u64
+pub const MAX_DOC_PARTS: u64 = 4_096u64
+pub const MAX_NAME_LEN: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    X
+    Y
+    Z
+}
+
+@inline
+@deterministic
+pub fn Axis.vector(a: Axis) -> DVec3 {
+    match a {
+        .X => DVec3.X
+        .Y => DVec3.Y
+        .Z => DVec3.Z
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Relief {
+    Soft
+    Ridged
+    Plates
+}
+
+@derive(Copy, Eq, Show)
+pub enum JointKind {
+    Hinge
+    Slider
+    Spin
+    Ball
+    Screw
+}
+
+pub fn JointKind.name(k: JointKind) -> str {
+    match k {
+        .Hinge => "hinge"
+        .Slider => "slider"
+        .Spin => "spin"
+        .Ball => "ball"
+        .Screw => "screw"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sign {
+    Stripe
+    Hazard
+    Arrow
+    Warning
+    Circle
+    Panel
+    Screw
+    Vent
+}
+
+@inline
+@deterministic
+pub fn Sign.aspect(s: Sign) -> f32 {
+    match s {
+        .Stripe | .Hazard => 6.0f32
+        .Arrow => 0.6f32
+        .Panel | .Vent => 1.5f32
+        _ => 1.0f32
+    }
+}
+
+@inline
+@deterministic
+pub fn Sign.default_depth(s: Sign, width: f32, height: f32) -> f32 {
+    let small = if width < height { width } else { height }
+    match s {
+        .Panel => pe_math.f32_clamp(small * 0.02f32, 0.0003f32, 0.002f32)
+        .Screw => small * 0.09f32
+        .Vent => pe_math.f32_clamp(small * 0.08f32, 0.0005f32, 0.01f32)
+        _ => 0.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColliderKind {
+    Auto
+    Box
+    Sphere
+    Capsule
+    Hull
+    Hulls
+    None
+}
+
+// ============================================================================
+// Profiles, Paths, Sections, Anchors, EdgeQueries, Layouts
+// ============================================================================
+
+pub enum Segment2 {
+    Line { end: [f64; 2], name: Option<str> }
+    Arc { through: [f64; 2], end: [f64; 2], name: Option<str> }
+    Curve { controls: Vec<[f64; 2]>, end: [f64; 2], name: Option<str> }
+}
+
+pub enum Profile {
+    Rect { size: [f64; 2], round: f64 }
+    Circle { radius: f64, segments: Option<u32> }
+    Ellipse { radii: [f64; 2], segments: Option<u32> }
+    Ngon { sides: u32, radius: f64, round: f64 }
+    Star { points: u32, outer: f64, inner: f64 }
+    Slot { length: f64, width: f64 }
+    Gear { teeth: u32, radius: f64, depth: f64, bore: f64 }
+    Polygon { points: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>> }
+    Outline { start: [f64; 2], segments: Vec<Segment2> }
+    Offset { of: Vec<Profile>, by: f64, round: bool }
+    Rounded { of: Vec<Profile>, radius: f64 }
+    Moved { of: Vec<Profile>, by: [f64; 2], rotate: f64, scale: f64, stretch: [f64; 2] }
+    Union { items: Vec<Profile> }
+    Cut { from: Vec<Profile>, tools: Vec<Profile> }
+    Intersect { items: Vec<Profile> }
+}
+
+pub enum Path3 {
+    Line { points: Vec<[f64; 3]>, closed: bool, round: f64 }
+    Spline { points: Vec<[f64; 3]>, closed: bool }
+    Helix { radius: f64, pitch: f64, turns: f64, axis: Axis }
+}
+
+pub struct LoftSection {
+    pub profile: Profile
+    pub at: [f64; 3]
+    pub rotate: [f64; 3]
+    pub scale: f64
+}
+
+pub struct Anchor {
+    pub of: Option<u32>
+    pub at: str
+    pub uv: Option<[f64; 2]>
+    pub point: Option<[f64; 3]>
+    pub normal: Option<[f64; 3]>
+    pub home: Option<u32>
+}
+
+pub fn Anchor.at_face(of: Option<u32>, at: str) -> Anchor {
+    Anchor { of, at: at.clone(), uv: .None, point: .None, normal: .None, home: .None }
+}
+
+pub fn Anchor.at_point(point: [f64; 3], normal: [f64; 3]) -> Anchor {
+    Anchor { of: .None, at: "", uv: .None, point: .Some(point), normal: .Some(normal), home: .None }
+}
+
+pub fn Anchor.clone_anchor(a: Anchor) -> Anchor {
+    Anchor { of: a.of, at: a.at.clone(), uv: a.uv, point: a.point, normal: a.normal, home: a.home }
+}
+
+pub struct EdgeRule {
+    pub between: Option<[str; 2]>
+    pub of: Option<str>
+    pub convex: Option<bool>
+    pub axis: Option<Axis>
+    pub angle: Option<[f64; 2]>
+    pub longer: Option<f64>
+    pub min: Option<[f64; 3]>
+    pub max: Option<[f64; 3]>
+    pub not_query: Vec<EdgeQuery>
+}
+
+pub fn EdgeRule.empty() -> EdgeRule {
+    EdgeRule {
+        between: .None, of: .None, convex: .None, axis: .None,
+        angle: .None, longer: .None, min: .None, max: .None,
+        not_query: Vec.new<EdgeQuery>(),
+    }
+}
+
+pub enum EdgeQuery {
+    Word(str)
+    Any(Vec<EdgeQuery>)
+    Rule(EdgeRule)
+}
+
+@derive(Eq, Show)
+pub struct PlaceItem {
+    pub move_by: [f64; 3]
+    pub rotate: [f64; 3]
+    pub scale: [f64; 3]
+}
+
+pub fn PlaceItem.identity() -> PlaceItem {
+    PlaceItem { move_by: [0.0, 0.0, 0.0], rotate: [0.0, 0.0, 0.0], scale: [1.0, 1.0, 1.0] }
+}
+
+pub enum ArrayLayout {
+    Line { count: u32, step: [f64; 3] }
+    Ring { count: u32, axis: Axis, center: [f64; 3], angle: f64 }
+    Grid { counts: [u32; 3], step: [f64; 3], centered: bool }
+    Places { places: Vec<PlaceItem> }
+}
+
+// ============================================================================
+// Operations DAG (`Op`, `Node`)
+// ============================================================================
+
+pub enum Op {
+    // Primitives
+    Box { size: [f64; 3], round: f64, segments: Option<u32> }
+    Cylinder { radius: f64, top: Option<f64>, height: f64, axis: Axis, segments: Option<u32> }
+    Tube { radius: f64, wall: f64, height: f64, axis: Axis, segments: Option<u32> }
+    Sphere { radius: f64, segments: Option<u32> }
+    Capsule { radius: f64, height: f64, axis: Axis, segments: Option<u32> }
+    Torus { radius: f64, tube: f64, axis: Axis, segments: Option<u32> }
+    Wedge { size: [f64; 3], lip: f64 }
+    Ellipsoid { radii: [f64; 3], segments: Option<u32> }
+    Rock { size: [f64; 3], seed: u32, rough: f64, faces: u32 }
+    Mesh { points: Vec<[f64; 3]>, faces: Vec<Vec<u32>>, names: Vec<str>, crease: Option<f64> }
+
+    // Swept / Profiled solids
+    Extrude { profile: Profile, height: f64, axis: Axis, taper: f64, twist: f64, segments: Option<u32> }
+    Revolve { profile: Profile, axis: Axis, angle: f64, segments: Option<u32> }
+    Sweep { profile: Profile, path: Path3, scale: Vec<f64>, twist: f64, segments: Option<u32> }
+    Loft { sections: Vec<LoftSection>, smooth: bool, segments: Option<u32> }
+
+    // CSG & Convex Hull
+    Union { items: Vec<u32> }
+    Cut { from: u32, tools: Vec<u32>, label: Option<str> }
+    Intersect { items: Vec<u32> }
+    Hull { items: Vec<u32> }
+    Slice { of: u32, point: [f64; 3], normal: [f64; 3], label: Option<str> }
+
+    // Modifiers
+    Bevel { of: u32, edges: EdgeQuery, width: f64, segments: Option<u32>, shape: Option<f64>, fit: Option<f64> }
+    Shell { of: u32, wall: f64, open: Vec<str> }
+    Bend { of: u32, axis: Axis, angle: f64, toward: Option<[f64; 3]>, hold: f64 }
+    Twist { of: u32, axis: Axis, angle: f64 }
+    Taper { of: u32, axis: Axis, scale: f64 }
+    Subdivide { of: u32, levels: u32, keep: Option<EdgeQuery>, hold: Option<f64> }
+    Reduce { of: u32, triangles: u32 }
+    Displace { of: u32, by: f64, size: f64, relief: Relief, seed: u32, detail: Option<u32>, stretch: [f64; 3] }
+
+    // Placement & Symmetry
+    Transform { of: u32, move_by: [f64; 3], rotate: [f64; 3], scale: [f64; 3], pivot: [f64; 3] }
+    Place { of: u32, from: Anchor, to: Anchor, gap: f64, offset: [f64; 2], spin: f64, face: bool, contact: bool, tilt: bool }
+    Mirror { of: u32, axis: Axis, at: f64, both: bool }
+    Array { of: u32, layout: ArrayLayout }
+
+    // Surface naming, painting, anchors
+    Paint { of: u32, material: u32, surfaces: Option<str>, bare: bool, grain: Option<Axis> }
+    Rename { of: u32, surfaces: Option<str>, name: str }
+    Mark { of: u32, name: str, point: [f64; 3], normal: [f64; 3] }
+}
+
+pub struct Node {
+    pub op: Op
+    pub line: Option<u32>
+}
+
+/// Every upstream node index referenced by `op`.
+@deterministic
+pub fn Op.inputs(op: Op) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    match op {
+        .Union { items } | .Intersect { items } | .Hull { items } => {
+            for i in 0u64..items.len() { out.push(items[i]) }
+        }
+        .Cut { from, tools, .. } => {
+            out.push(from)
+            for i in 0u64..tools.len() { out.push(tools[i]) }
+        }
+        .Place { of, from, to, .. } => {
+            out.push(of)
+            if from.of is .Some(r) { out.push(r) }
+            if from.home is .Some(r) { out.push(r) }
+            if to.of is .Some(r) { out.push(r) }
+            if to.home is .Some(r) { out.push(r) }
+        }
+        .Slice { of, .. } | .Bevel { of, .. } | .Shell { of, .. }
+        | .Bend { of, .. } | .Twist { of, .. } | .Taper { of, .. }
+        | .Subdivide { of, .. } | .Reduce { of, .. } | .Displace { of, .. }
+        | .Transform { of, .. } | .Mirror { of, .. } | .Array { of, .. }
+        | .Paint { of, .. } | .Rename { of, .. } | .Mark { of, .. } => {
+            out.push(of)
+        }
+        _ => {}
+    }
+    out
+}
+
+// ============================================================================
+// Parts, Joints, Sockets, Decals, Colliders, Materials, Clips, Rig, Budget
+// ============================================================================
+
+pub struct DocParam {
+    pub name: str
+    pub value: f64
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub about: str
+}
+
+pub struct DocJoint {
+    pub kind: JointKind
+    pub axis: [f64; 3]
+    pub pivot: Anchor
+    pub limits: Option<[f64; 2]>
+    pub pitch: Option<f64>
+    pub follows: Option<DocFollows> = .None
+}
+
+pub struct DocSocket {
+    pub name: str
+    pub anchor: Anchor
+    pub accepts: Vec<str>
+}
+
+pub struct DocDecal {
+    pub anchor: Anchor
+    pub text: Option<str>
+    pub sign: Option<Sign>
+    pub size: [f64; 2]
+    pub offset: [f64; 2]
+    pub angle: f64
+    pub depth: Option<f64>
+    pub color: Option<[f32; 3]>
+    pub glow: Option<[f32; 3]>
+    pub strength: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocCollider {
+    pub kind: ColliderKind
+    pub node: Option<u32>
+}
+
+pub struct DocPart {
+    pub name: str
+    pub node: u32
+    pub parent: Option<str>
+    pub material: Option<u32>
+    pub joint: Option<DocJoint>
+    pub sockets: Vec<DocSocket>
+    pub decals: Vec<DocDecal>
+    pub colliders: Vec<DocCollider>
+    pub touches: Vec<str>
+    pub mass: Option<f64>
+    pub reach: Option<DocReach> = .None
+}
+
+pub struct DocMaterial {
+    pub name: str
+    pub preset: Option<str>
+    pub color: [f32; 3]
+    pub roughness: f32
+    pub metal: f32
+    pub wear: f32
+    pub scale: f32
+    pub seed: u32
+    pub shading: Option<Shading>
+    pub anisotropy: Option<Anisotropy>
+    pub shared: Option<str>
+    pub dirt: f32 = 0.15f32
+    pub mortar: Option<[f32; 3]> = .None
+    pub relief: Option<str> = .None
+}
+
+/// Convert sRGB `[0, 1]` component to linear light.
+@inline
+@deterministic
+pub fn srgb_to_linear_f32(x: f32) -> f32 {
+    if x <= 0.04045f32 { x / 12.92f32 } else { std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+/// Convert 24-bit sRGB hex (`0xRRGGBB`) to linear RGB `[f32; 3]`.
+@deterministic
+pub fn hex_u32_to_linear(rgb: u32) -> [f32; 3] {
+    [
+        srgb_to_linear_f32(((rgb >> 16u32) & 255u32).to_f32() / 255.0f32),
+        srgb_to_linear_f32(((rgb >> 8u32) & 255u32).to_f32() / 255.0f32),
+        srgb_to_linear_f32((rgb & 255u32).to_f32() / 255.0f32),
+    ]
+}
+
+@deterministic
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+/// Parse `"#rrggbb"` (or `"rrggbb"`) hex color string into linear RGB `[f32; 3]`.
+@deterministic
+pub fn parse_hex_color(s: str) -> Option<[f32; 3]> {
+    let bytes: [u8] = s
+    let off: u64 = if !bytes.is_empty() && bytes[0u64] == 35u8 { 1u64 } else { 0u64 }
+    if bytes.len() - off != 6u64 { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..6u64 {
+        let .Some(nib) = hex_nibble(bytes[off + i]) else { return .None }
+        v = (v << 4u32) | nib
+    }
+    .Some(hex_u32_to_linear(v))
+}
+
+pub fn DocMaterial.named(name: str, preset: str, color: [f32; 3], roughness: f32, metal: f32) -> DocMaterial {
+    DocMaterial {
+        name: name.clone()
+        preset: if preset.is_empty() { .None } else { .Some(preset.clone()) }
+        color
+        roughness
+        metal
+        wear: 0.15f32
+        scale: 1.0f32
+        seed: 1u32
+        shading: .None
+        anisotropy: .None
+        shared: .None
+        dirt: 0.15f32
+        mortar: .None
+        relief: .None
+    }
+}
+
+/// Brick material constructor with default terracotta color (`0x8f4f3c`), roughness `0.9`,
+/// optional `mortar` joint color, `wear`, and `dirt` (`f8c75d449`).
+pub fn DocMaterial.brick(name: str, wear: f32, dirt: f32, mortar: Option<[f32; 3]>) -> DocMaterial {
+    DocMaterial {
+        name: name.clone()
+        preset: .Some("brick")
+        color: hex_u32_to_linear(0x8f4f3cu32)
+        roughness: 0.9f32
+        metal: 0.0f32
+        wear
+        scale: 1.0f32
+        seed: 1u32
+        shading: .None
+        anisotropy: .None
+        shared: .None
+        dirt
+        mortar
+        relief: .None
+    }
+}
+
+pub fn DocMaterial.clone_mat(m: DocMaterial) -> DocMaterial {
+    let sh: Option<Shading> = match m.shading {
+        .Some(s) => .Some(s.clone_shading())
+        .None => .None
+    }
+    DocMaterial {
+        name: m.name.clone()
+        preset: match m.preset { .Some(p) => Option<str>.Some(p.clone()), .None => Option<str>.None }
+        color: m.color
+        roughness: m.roughness
+        metal: m.metal
+        wear: m.wear
+        scale: m.scale
+        seed: m.seed
+        shading: move sh
+        anisotropy: m.anisotropy
+        shared: match m.shared { .Some(s) => Option<str>.Some(s.clone()), .None => Option<str>.None }
+        dirt: m.dirt
+        mortar: m.mortar
+        relief: match m.relief { .Some(r) => Option<str>.Some(r.clone()), .None => Option<str>.None }
+    }
+}
+
+pub fn DocMaterial.family(m: DocMaterial) -> ShadingFamily {
+    if m.shading is .Some(s) { return s.family }
+    if m.preset is .Some(p) {
+        if p == "glass" { return .Glass }
+    }
+    .Standard
+}
+
+pub fn DocMaterial.check(m: DocMaterial) fails { Fault } {
+    if m.name.is_empty() || m.name.len > MAX_NAME_LEN {
+        fail Fault.new("bad_name", "Material name `${brief(m.name, 64u64)}` is empty or too long.")
+            .with_fix("Use a short name like \"steel\" or \"oak\".")
+    }
+    if m.shared is .Some(sid) {
+        if sid.is_empty() {
+            fail Fault.new("shared_material", "Material `${m.name}` has an empty shared material ID.")
+        }
+    }
+    if m.mortar is .Some(_) {
+        let is_brick = match m.preset {
+            .Some(p) => p == "brick"
+            .None => false
+        }
+        if !is_brick {
+            fail Fault.new(
+                "unknown_option",
+                "Material `${m.name}`: mortar is the colour between bricks, for the preset \"brick\" only.",
+            ).with_fix("material(\"wall\", \"brick\", { mortar: \"#6b6258\" })")
+        }
+    }
+    if m.shading is .Some(sh) {
+        sh.check(m.name)?
+    }
+    if m.anisotropy is .Some(an) {
+        an.check(m.name, m.family())?
+    }
+}
+
+pub struct DocPoseKey {
+    pub time: f64
+    pub value: Option<f64>
+    pub move_by: Option<[f64; 3]>
+    pub rotate: Option<[f64; 3]>
+    pub scale: Option<[f64; 3]>
+    pub ease: str
+}
+
+pub struct DocTrack {
+    pub part: str
+    pub keys: Vec<DocPoseKey>
+}
+
+pub struct DocClip {
+    pub name: str
+    pub seconds: f64
+    pub looping: bool
+    pub tracks: Vec<DocTrack>
+}
+
+pub struct DocBone {
+    pub name: str
+    pub parent: Option<str>
+    pub head: [f64; 3]
+    pub tail: [f64; 3]
+    pub radius: Option<f64>
+}
+
+pub struct DocRig {
+    pub bones: Vec<DocBone>
+    pub skin: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocBudget {
+    pub triangles: Option<u32>
+    pub materials: Option<u32>
+    pub size: Option<[f64; 3]>
+    pub held: Option<bool>
+}
+
+pub fn DocBudget.empty() -> DocBudget {
+    DocBudget { triangles: .None, materials: .None, size: .None, held: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocFinishSettings {
+    pub atlas: u32
+    pub bake: bool
+    pub masks: bool
+}
+
+pub fn DocFinishSettings.default() -> DocFinishSettings {
+    DocFinishSettings { atlas: 256u32, bake: true, masks: false }
+}
+
+pub struct Doc {
+    pub version: u32
+    pub name: str
+    pub params: Vec<DocParam>
+    pub nodes: Vec<Node>
+    pub parts: Vec<DocPart>
+    pub materials: Vec<DocMaterial>
+    pub clips: Vec<DocClip>
+    pub rig: Option<DocRig>
+    pub budget: DocBudget
+    pub finish: DocFinishSettings
+}
+
+pub fn Doc.empty(name: str) -> Doc {
+    Doc {
+        version: DOC_VERSION
+        name: name.clone()
+        params: Vec.new<DocParam>()
+        nodes: Vec.new<Node>()
+        parts: Vec.new<DocPart>()
+        materials: Vec.new<DocMaterial>()
+        clips: Vec.new<DocClip>()
+        rig: .None
+        budget: DocBudget.empty()
+        finish: DocFinishSettings.default()
+    }
+}
+
+pub fn Doc.is_held(doc: Doc) -> bool {
+    if doc.budget.held is .Some(h) { return h }
+    for pi in 0u64..doc.parts.len() {
+        let socks = doc.parts[pi].sockets.view_of()
+        for si in 0u64..socks.len() {
+            let acc = socks[si].accepts.view_of()
+            for ai in 0u64..acc.len() {
+                if acc[ai] == "hand" { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Strictly verify document invariants before evaluation (mirrors `recipe/verify.rs`):
+/// - DAG ordering (`input < node_index`, zero forward/self references)
+/// - Valid part, collider, socket, joint, and material references
+/// - Bounded names, node counts, part counts, and masses
+@deterministic
+pub fn verify_doc(doc: Doc) fails { Fault } {
+    if doc.version != DOC_VERSION {
+        fail Fault.new("recipe_internal", "Unsupported document version ${doc.version}.")
+    }
+    if doc.nodes.len() > MAX_DOC_NODES {
+        fail Fault.new("too_many_nodes", "Document has ${doc.nodes.len()} nodes (limit ${MAX_DOC_NODES}).")
+    }
+    if doc.parts.len() > MAX_DOC_PARTS {
+        fail Fault.new("too_many_parts", "Document has ${doc.parts.len()} parts (limit ${MAX_DOC_PARTS}).")
+    }
+    let n_nodes = doc.nodes.len()
+    for i in 0u64..n_nodes {
+        let ins = doc.nodes[i].op.inputs()
+        for k in 0u64..ins.len() {
+            if ins[k].to_u64() >= i {
+                fail Fault.new(
+                    "recipe_internal",
+                    "Node ${i} references node ${ins[k]}, which is not an earlier node.",
+                ).with_line(doc.nodes[i].line)
+            }
+        }
+    }
+    for mi in 0u64..doc.materials.len() {
+        doc.materials[mi].check()?
+    }
+    let part_names = std.BTreeSet.new<str>()
+    for pi in 0u64..doc.parts.len() {
+        let pname = doc.parts[pi].name
+        if pname.is_empty() || pname.len > MAX_NAME_LEN {
+            fail Fault.new("bad_name", "Part name `${brief(pname, 64u64)}` is empty or longer than ${MAX_NAME_LEN} bytes.")
+                .with_fix("Use a concise identifier like \"body\" or \"lid\".")
+        }
+        if part_names.contains(pname) {
+            fail Fault.new("duplicate_part", "Part `${pname}` is declared more than once.")
+                .with_fix("Give each part a unique name.")
+        }
+        let _ = part_names.insert(pname.clone())
+        if doc.parts[pi].node.to_u64() >= n_nodes {
+            fail Fault.new("recipe_internal", "Part `${pname}` references missing node ${doc.parts[pi].node}.")
+        }
+        if doc.parts[pi].material is .Some(m) {
+            if m.to_u64() >= doc.materials.len() {
+                fail Fault.new("unknown_material", "Part `${pname}` references missing material index ${m}.")
+            }
+        }
+        if doc.parts[pi].mass is .Some(kg) {
+            if !std.f64.is_finite(kg) || kg < 0.001 || kg > 1.0e6 {
+                fail Fault.new("out_of_range", "Part `${pname}` mass ${kg} kg must be between 0.001 and 1e6.")
+            }
+        }
+        let cols = doc.parts[pi].colliders.view_of()
+        for ci in 0u64..cols.len() {
+            if cols[ci].node is .Some(cn) {
+                if cn.to_u64() >= n_nodes {
+                    fail Fault.new("recipe_internal", "Part `${pname}` collider references missing node ${cn}.")
+                }
+            }
+        }
+        let socks = doc.parts[pi].sockets.view_of()
+        for si in 0u64..socks.len() {
+            if socks[si].anchor.of is .Some(r) {
+                if r.to_u64() >= n_nodes {
+                    fail Fault.new("recipe_internal", "Socket `${socks[si].name}` references missing node ${r}.")
+                }
+            }
+            if socks[si].anchor.home is .Some(r) {
+                if r.to_u64() >= n_nodes {
+                    fail Fault.new("recipe_internal", "Socket `${socks[si].name}` home references missing node ${r}.")
+                }
+            }
+        }
+    }
+    // Verify parent and `touches` references exist.
+    for pi in 0u64..doc.parts.len() {
+        let pname = doc.parts[pi].name
+        if doc.parts[pi].parent is .Some(par) {
+            if !part_names.contains(par) {
+                fail Fault.new("unknown_part", "Part `${pname}` names parent `${brief(par, 64u64)}` which does not exist.")
+            }
+        }
+        let touches = doc.parts[pi].touches.view_of()
+        for ti in 0u64..touches.len() {
+            if !part_names.contains(touches[ti]) {
+                fail Fault.new("unknown_part", "Part `${pname}` touches unknown part `${brief(touches[ti], 64u64)}`.")
+            }
+        }
+        if doc.parts[pi].reach is .Some(dr) {
+            if doc.parts[pi].joint is .Some(_) {
+                fail Fault.new("reach_joint", "Part `${pname}` cannot have both a joint and a reach.")
+            }
+            if doc.parts[pi].parent is .None {
+                fail Fault.new("reach_parent", "Part `${pname}` reaches and must name a parent part.")
+            }
+            if !part_names.contains(dr.on) {
+                fail Fault.new("unknown_part", "Part `${pname}` reaches to unknown part `${brief(dr.on, 64u64)}`.")
+            }
+            if dr.from.of is .Some(r) {
+                if r.to_u64() >= n_nodes {
+                    fail Fault.new("recipe_internal", "Reach `from` on `${pname}` references missing node ${r}.")
+                }
+            }
+            if dr.to.of is .Some(r) {
+                if r.to_u64() >= n_nodes {
+                    fail Fault.new("recipe_internal", "Reach `to` on `${pname}` references missing node ${r}.")
+                }
+            }
+        }
+    }
+}

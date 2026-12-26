@@ -1,0 +1,186 @@
+// Pure-Venom gameplay script for Low Signal (`caps: []`, `@deterministic`).
+// First-person kinematic walk, flashlight boost & battery drain, breaker repair objectives,
+// NPC wraith perception/memory/banish loop, flickering corridor bulbs, and flood-door escape.
+
+@derive(Copy, Eq, Show)
+pub struct WalkMotion {
+    pub yaw: f32
+    pub pitch: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub facing: f32
+    pub phase: f32
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[${v.x},${v.y},${v.z}]")
+}
+
+priv fn push_quat(mut out: std.bytes.Bytes, q: Quat) {
+    out.push_str("[${q.x},${q.y},${q.z},${q.w}]")
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let m = WalkMotion {
+        yaw: (cs.f64_or("yaw", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        pitch: (cs.f64_or("pitch", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        vx: (cs.f64_or("vx", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        vy: (cs.f64_or("vy", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        vz: (cs.f64_or("vz", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        facing: (cs.f64_or("facing", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        phase: (cs.f64_or("phase", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    }
+
+    let links = cs.u64_or("links", 0u64) catch { _ => 0u64 }
+    let energy = (cs.f64_or("energy", 1.0f64) catch { _ => 1.0f64 }).to_f32()
+    let door = cs.u64_or("door", 0u64) catch { _ => 0u64 }
+    let banish = cs.u64_or("banish", 0u64) catch { _ => 0u64 }
+    let contact = cs.u64_or("contact", 0u64) catch { _ => 0u64 }
+    let notice = cs.u64_or("notice", 0u64) catch { _ => 0u64 }
+    let repelled = cs.u64_or("repelled", 0u64) catch { _ => 0u64 }
+
+    let tick = ci.u64_or("tick", 1u64) catch { _ => 1u64 }
+    let dt = (ci.f64_or("dt", 0.0166667f64) catch { _ => 0.0166667f64 }).to_f32()
+    let look_x = (ci.f64_or("lookX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let look_y = (ci.f64_or("lookY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let move_x = (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let move_y = (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let quiet = ci.bool_or("quiet", false) catch { _ => false }
+    let use_btn = ci.bool_or("use", false) catch { _ => false }
+    let boost_in = ci.bool_or("boost", false) catch { _ => false }
+    let grounded = ci.bool_or("grounded", true) catch { _ => true }
+    let visible = ci.bool_or("wraithVisible", false) catch { _ => false }
+
+    let p = Vec3.new(
+        (ci.f64_or("px", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (ci.f64_or("py", 0.86f64) catch { _ => 0.86f64 }).to_f32(),
+        (ci.f64_or("pz", 10.0f64) catch { _ => 10.0f64 }).to_f32(),
+    )
+    let wraith_p = Vec3.new(
+        (ci.f64_or("wx", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (ci.f64_or("wy", 0.018f64) catch { _ => 0.018f64 }).to_f32(),
+        (ci.f64_or("wz", -8.0f64) catch { _ => -8.0f64 }).to_f32(),
+    )
+
+    // Walk controller (matches examples/programs/lib/walk.venom)
+    m.yaw += look_x * dt * 2.25f32
+    m.pitch = clamp_f32(m.pitch + look_y * dt * 1.33f32, -1.19f32, 1.14f32)
+    let (sy, cy) = std.f32.sin_cos(m.yaw)
+    let (sp, cp) = std.f32.sin_cos(m.pitch)
+    let in_len = Vec2.new(move_x, move_y).length()
+    let norm_div = if in_len > 1.0f32 { in_len } else { 1.0f32 }
+    let walk_speed = if quiet { 1.78f32 } else { 3.84f32 }
+    let gain = if door > 0u64 { 0.0f32 } else { walk_speed / norm_div }
+    let approach = 1.0f32 - std.f32.exp(-19.0f32 * dt)
+    m.vx = m.vx * (1.0f32 - approach) + (cy * move_x + sy * move_y) * gain * approach
+    m.vz = m.vz * (1.0f32 - approach) + (sy * move_x - cy * move_y) * gain * approach
+    let horiz_speed = Vec2.new(m.vx, m.vz).length()
+    if horiz_speed < 0.008f32 {
+        m.vx = 0.0f32
+        m.vz = 0.0f32
+    }
+    m.vy = if grounded { 0.0f32 } else { clamp_f32(m.vy - dt * 19.0f32, -19.0f32, 19.0f32) }
+    let disp = Vec3.new(m.vx * dt, m.vy * dt, m.vz * dt)
+    m.facing = m.yaw
+    let player_rot = Quat.from_rotation_y(-m.facing)
+    let forward = Vec3.new(sy * cp, sp, -cy * cp)
+    let eye_pos = Vec3.new(p.x, p.y + 0.76f32, p.z)
+    let cam_target = eye_pos + forward * 3.0f32
+
+    let goal = if links == 0u64 { Vec3.new(1.79f32, 1.97f32, 4.0f32) }
+        else if links == 1u64 { Vec3.new(-1.79f32, 1.97f32, -6.0f32) }
+        else { Vec3.new(0.0f32, 1.8f32, -16.1f32) }
+    let range = (goal.xz - p.xz).length()
+    let near = range < (if links < 2u64 { 2.65f32 } else { 2.46f32 })
+
+    let delta_xz = wraith_p.xz - p.xz
+    let d = delta_xz.length()
+    let denom = if d > 0.01f32 { d } else { 0.01f32 }
+    let aiming = (delta_xz.x * forward.x + delta_xz.y * forward.z) / denom > 0.81f32
+    let boost = boost_in && energy > 0.006f32 && door == 0u64
+    let drain = if boost { -0.325f32 } else if boost_in { 0.0f32 } else { 0.229f32 }
+    energy = clamp_f32(energy + dt * drain, 0.0f32, 1.0f32)
+
+    if banish > 0u64 { banish -= 1u64 }
+    if notice > 0u64 { notice -= 1u64 }
+    if near && use_btn && door == 0u64 {
+        if links < 2u64 {
+            links += 1u64
+            notice = 38u64
+        } else {
+            door = 1u64
+        }
+    }
+
+    if door == 0u64 && boost && aiming && d < 8.2f32 && banish == 0u64 {
+        contact += 1u64
+        if contact == 18u64 {
+            banish = 274u64
+            contact = 0u64
+            repelled += 1u64
+        }
+    } else if contact > 0u64 {
+        contact -= 1u64
+    }
+
+    let hiding = banish > 0u64 || door > 0u64
+    let stage = if hiding { "retreat" } else if visible { "pursue" } else { "listen" }
+    let lamp_pos = Vec3.new(eye_pos.x + 0.17f32 * cy, eye_pos.y - 0.183f32, eye_pos.z + 0.17f32 * sy)
+    let lamp_lumens = if boost { 196.0f32 } else { 78.0f32 }
+    let wraith_op = if banish > 255u64 { (banish - 255u64).to_f32() / 19.0f32 } else if banish > 0u64 { 0.0f32 } else { 1.0f32 }
+    let wraith_lift = if banish > 243u64 { (banish - 243u64).to_f32() * 0.017f32 } else { 0.0f32 }
+    let wraith_out = Vec3.new(wraith_p.x, 0.018f32 + wraith_lift, wraith_p.z)
+
+    let finished = false
+    let won = false
+    if door > 0u64 {
+        door += 1u64
+        if door == 64u64 {
+            finished = true
+            won = true
+        }
+    } else if banish == 0u64 && d < 0.89f32 {
+        finished = true
+        won = false
+    }
+
+    let task = if door > 0u64 { "Evacuating" }
+        else if notice > 0u64 { "Circuit restored" }
+        else if links < 2u64 { "Reset both breakers" }
+        else { "Open the flood door" }
+
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("{\"state\":{\"yaw\":${m.yaw},\"pitch\":${m.pitch},\"vx\":${m.vx},\"vy\":${m.vy},\"vz\":${m.vz},\"facing\":${m.facing},\"phase\":${m.phase},\"links\":${links},\"energy\":${energy},\"door\":${door},\"banish\":${banish},\"contact\":${contact},\"notice\":${notice},\"repelled\":${repelled},\"stage\":\"${stage}\",\"distance\":${d}},")
+    out.push_str("\"camera\":{\"eye\":")
+    push_vec3(mut out, eye_pos)
+    out.push_str(",\"target\":")
+    push_vec3(mut out, cam_target)
+    out.push_str(",\"fov\":66,\"cut\":${tick == 1u64}},")
+    out.push_str("\"actors\":{\"player\":{\"rotation\":")
+    push_quat(mut out, player_rot)
+    out.push_str(",\"actions\":[{\"type\":\"moveAndSlide\",\"value\":{\"displacement\":")
+    push_vec3(mut out, disp)
+    out.push_str(",\"stepHeight\":0.23,\"snapDistance\":0.12}}]},\"lamp\":{\"translation\":")
+    push_vec3(mut out, lamp_pos)
+    out.push_str(",\"light\":{\"lumens\":${lamp_lumens}}},\"wraith\":{\"translation\":")
+    push_vec3(mut out, wraith_out)
+    out.push_str(",\"visible\":${wraith_op > 0.001f32},\"opacity\":${wraith_op},\"emission\":${1.0f32 + contact.to_f32() * 0.37f32}}},")
+    out.push_str("\"finish\":")
+    if finished {
+        let reason = if won { "You got the flood door open. Outside, the radio picks up a voice." } else { "It found you. Hold the beam on it before it reaches you. Move quietly to draw less attention." }
+        out.push_str("{\"win\":${won},\"reason\":\"${reason}\"}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"ui\":{\"task\":\"${task}\",\"near\":${near},\"danger\":${door == 0u64 && banish == 0u64 && d < 7.6f32},\"aiming\":${aiming},\"boost\":${boost},\"signal\":${std.f32.round(energy * 100.0f32).to_i64()}}}")
+    .Ok(out.into_str_lossy())
+}

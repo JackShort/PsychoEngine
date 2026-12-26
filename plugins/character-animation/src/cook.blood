@@ -1,0 +1,1529 @@
+/// Pure, bounded native character-animation cooker for `rig`, `speech`, `motion`, and
+/// `attention` documents (`describe`, `create`, `edit`, `validate`, `compile`, `probe`).
+/// 1:1 port of `plugins/character-animation/src/cook/{mod,rig,motion,speech,attention}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+pub const COOK_MAX_DOC: u64 = 16777216u64
+pub const COOK_MAX_SAMPLES: u64 = 67108864u64
+pub const COOK_JSON_MIME: str = "application/json"
+pub const COOK_MOTION_INPUTS: [str; 7] = [
+    "samples", "samples2", "samples3", "samples4", "samples5", "samples6", "samples7",
+]
+
+@derive(Eq)
+pub struct CookProduct {
+    pub id: str
+    pub mime: str
+    pub data: str
+}
+
+pub struct CookReply {
+    pub report_json: str
+    pub products: Vec<CookProduct>
+}
+
+pub fn CookReply.find_product(r: CookReply, id: str) -> Option<str> {
+    for i in 0u64..r.products.len() {
+        if r.products[i].id == id { return .Some(r.products[i].data.clone()) }
+    }
+    .None
+}
+
+// ============================================================================
+// JSON Document Helpers for Cooker (canonical tidy / merge / replace / serialize)
+// ============================================================================
+
+priv fn cook_need(ok: bool, path: str, why: str) fails { AnimError } {
+    if !ok { fail anim_err("${path}: ${why}") }
+}
+
+priv fn cook_is_motion_input(k: str) -> bool {
+    for i in 0u64..7u64 { if COOK_MOTION_INPUTS[i] == k { return true } }
+    false
+}
+
+priv fn cook_keys_allowed(v: std.json.Value, path: str, allowed: [str]) fails { AnimError } {
+    let .Object { keys, .. } = v else { fail anim_err("${path}: expected an object") }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let ok = for j in 0u64..allowed.len() {
+            if allowed[j] == k { break true }
+        } else { false }
+        if !ok { fail anim_err("${path}.${k}: unsupported field") }
+    }
+}
+
+priv fn cook_array_len(v: std.json.Value, path: str, min: u64, max: u64) -> u64 fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${path}: expected an array") }
+    cook_need(items.len() >= min && items.len() <= max, path, "expected ${min}..${max} elements")?
+    items.len()
+}
+
+priv fn cook_name(v: std.json.Value, path: str) -> str fails { AnimError } {
+    let s = match v { .Str { value } => value.clone(), _ => "" }
+    let bytes: [u8] = s
+    let has_ctrl = for i in 0u64..bytes.len() {
+        if bytes[i] < 32u8 || bytes[i] == 127u8 { break true }
+    } else { false }
+    let bad_kw = s == "__proto__" || s == "constructor" || s == "prototype"
+    cook_need(!s.trim().is_empty() && bytes.len() <= 128u64 && !has_ctrl && !bad_kw, path, "expected a name of 1..128 bytes")?
+    s
+}
+
+priv fn cook_id(v: std.json.Value, path: str) -> str fails { AnimError } {
+    let s = cook_name(v, path)?
+    let bytes: [u8] = s
+    let ok = bytes.len() <= 80u64 && pe_plugin.valid_id(s)
+    cook_need(ok, path, "expected a short actor or asset ID")?
+    s
+}
+
+priv fn cook_num(v: std.json.Value, path: str, lo: f64, hi: f64) -> f64 fails { AnimError } {
+    let n = json_parse_f64(v, path) catch { AnimError { .. } => fail anim_err("${path}: expected a number in [${json_fmt_f64(lo)}, ${json_fmt_f64(hi)}]") }
+    if !std.f64.is_finite(n) || n < lo || n > hi {
+        fail anim_err("${path}: expected a number in [${json_fmt_f64(lo)}, ${json_fmt_f64(hi)}]")
+    }
+    n
+}
+
+priv fn cook_uint(v: std.json.Value, path: str, lo: u64, hi: u64) -> u64 fails { AnimError } {
+    let n = cook_num(v, path, lo.to_f64(), hi.to_f64())?
+    cook_need(std.f64.floor(n) == n, path, "expected an integer")?
+    n.to_u64()
+}
+
+priv fn cook_flag(v: std.json.Value, key: str) -> bool fails { AnimError } {
+    match json_get(v, key) {
+        .Some(.Bool { value }) => value
+        .Some(_) => fail anim_err("${key}: expected a boolean")
+        .None => false
+    }
+}
+
+priv fn cook_scalar(v: std.json.Value, key: str, def: f64, lo: f64, hi: f64) -> f64 fails { AnimError } {
+    match json_get(v, key) {
+        .Some(a) => cook_num(a, key, lo, hi)?
+        .None => def
+    }
+}
+
+priv fn cook_count(v: std.json.Value, key: str, def: u64, lo: u64, hi: u64) -> u64 fails { AnimError } {
+    match json_get(v, key) {
+        .Some(a) => cook_uint(a, key, lo, hi)?
+        .None => def
+    }
+}
+
+priv fn cook_vec2(v: std.json.Value, path: str, lo: f64, hi: f64) -> [f64; 2] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${path}: expected an array") }
+    cook_need(items.len() == 2u64, path, "expected 2 elements")?
+    [cook_num(items[0u64], path, lo, hi)?, cook_num(items[1u64], path, lo, hi)?]
+}
+
+priv fn cook_vec3(v: std.json.Value, path: str, lo: f64, hi: f64) -> [f64; 3] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${path}: expected an array") }
+    cook_need(items.len() == 3u64, path, "expected 3 elements")?
+    [cook_num(items[0u64], path, lo, hi)?, cook_num(items[1u64], path, lo, hi)?, cook_num(items[2u64], path, lo, hi)?]
+}
+
+priv fn cook_vec4(v: std.json.Value, path: str, lo: f64, hi: f64) -> [f64; 4] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${path}: expected an array") }
+    cook_need(items.len() == 4u64, path, "expected 4 elements")?
+    [
+        cook_num(items[0u64], path, lo, hi)?, cook_num(items[1u64], path, lo, hi)?,
+        cook_num(items[2u64], path, lo, hi)?, cook_num(items[3u64], path, lo, hi)?,
+    ]
+}
+
+priv fn cook_vec2_or(v: std.json.Value, key: str, def: [f64; 2], lo: f64, hi: f64) -> [f64; 2] fails { AnimError } {
+    match json_get(v, key) { .Some(a) => cook_vec2(a, key, lo, hi)?, .None => def }
+}
+
+priv fn cook_vec3_or(v: std.json.Value, key: str, def: [f64; 3], lo: f64, hi: f64) -> [f64; 3] fails { AnimError } {
+    match json_get(v, key) { .Some(a) => cook_vec3(a, key, lo, hi)?, .None => def }
+}
+
+priv fn cook_vec4_or(v: std.json.Value, key: str, def: [f64; 4], lo: f64, hi: f64) -> [f64; 4] fails { AnimError } {
+    match json_get(v, key) { .Some(a) => cook_vec4(a, key, lo, hi)?, .None => def }
+}
+
+priv fn cook_norm3(v: [f64; 3]) -> f64 {
+    std.f64.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64])
+}
+
+priv fn cook_norm4(v: [f64; 4]) -> f64 {
+    std.f64.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64] + v[3u64] * v[3u64])
+}
+
+priv fn cook_quat(v: std.json.Value, key: str) -> [f64; 4] fails { AnimError } {
+    let q = cook_vec4_or(v, key, [0.0, 0.0, 0.0, 1.0], -1.0, 1.0)?
+    cook_need(std.f64.abs(cook_norm4(q) - 1.0) < 0.001, key, "expected unit quaternion [x,y,z,w]")?
+    q
+}
+
+priv fn cook_unique_names(v: std.json.Value, path: str, min: u64, max: u64) -> Vec<str> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${path}: expected an array") }
+    cook_need(items.len() >= min && items.len() <= max, path, "expected ${min}..${max} elements")?
+    let seen = pe_codec.SortedMap.new<bool>()
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() {
+        let s = cook_name(items[i], path)?
+        cook_need(!seen.contains(s), path, "duplicate name")?
+        let _ = seen.insert(s.clone(), true)
+        out.push(move s)
+    }
+    out
+}
+
+priv fn cook_actor_name(label: str) -> str {
+    if label == "Performer" { "StandIn" } else { "Performer" }
+}
+
+priv fn cook_fmt_v4_f64(v: [f64; 4]) -> str {
+    "[${json_fmt_f64(v[0u64])},${json_fmt_f64(v[1u64])},${json_fmt_f64(v[2u64])},${json_fmt_f64(v[3u64])}]"
+}
+
+priv fn cook_fmt_v4_f64_slice(xs: [[f64; 4]]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 36u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(cook_fmt_v4_f64(xs[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn cook_fmt_str_slice(xs: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 12u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(json_esc(xs[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Canonical tidy + compact JSON serializer normalizing integer-valued floats (matching `cook/mod.rs::tidy`).
+priv fn cook_push_tidy_json(mut b: std.bytes.Bytes, v: std.json.Value, depth: u64) fails { AnimError } {
+    cook_need(depth <= 20u64, "document", "maximum nesting depth is 20")?
+    match v {
+        .Null => b.push_str("null")
+        .Bool { value } => b.push_str(if value { "true" } else { "false" })
+        .Str { value } => b.push_str(json_esc(value))
+        .Number { value } => {
+            let x = std.num.parse_f64(value.text) catch {
+                std.Malformed => fail anim_err("document: invalid number")
+            }
+            if !std.f64.is_finite(x) { fail anim_err("document: non-finite number") }
+            if std.f64.floor(x) == x && std.f64.abs(x) <= 9007199254740991.0 {
+                let iv = x.to_i64()
+                b.push_i64(iv)
+            } else {
+                b.push_str(json_fmt_f64(x))
+            }
+        }
+        .List { items } => {
+            b.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(44u8) }
+                cook_push_tidy_json(mut b, items[i], depth + 1u64)?
+            }
+            b.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let m = pe_codec.SortedMap.with_capacity<std.json.Value>(keys.len())
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let kb: [u8] = k
+                let bad_kw = k == "__proto__" || k == "constructor" || k == "prototype"
+                cook_need(kb.len() <= 128u64 && !bad_kw, "document", "invalid field name")?
+                let _ = m.insert(k.clone(), values[i].clone())
+            }
+            b.push_byte(123u8)
+            for i in 0u64..m.len() {
+                if i > 0u64 { b.push_byte(44u8) }
+                if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(val) {
+                    b.push_str(json_esc(k))
+                    b.push_byte(58u8)
+                    cook_push_tidy_json(mut b, val.clone(), depth + 1u64)?
+                }
+            }
+            b.push_byte(125u8)
+        }
+    }
+}
+
+pub fn cook_canonical_json(v: std.json.Value) -> str fails { AnimError } {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    cook_push_tidy_json(mut b, v, 0u64)?
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn cook_merge_json(dst: std.json.Value, src: std.json.Value, depth: u64) -> std.json.Value fails { AnimError } {
+    cook_need(depth <= 20u64, "patch", "maximum nesting depth is 20")?
+    let .Object { keys: sk, values: sv } = src else { fail anim_err("patch: expected an object") }
+    let map = pe_codec.SortedMap.new<std.json.Value>()
+    if dst is .Object { keys: dk, values: dv } {
+        for i in 0u64..dk.len() { let _ = map.insert(dk[i].clone(), dv[i].clone()) }
+    }
+    for i in 0u64..sk.len() {
+        let k = sk[i]
+        let v = sv[i]
+        if v is .Null {
+            let _ = map.remove(k)
+        } else if v is .Object { .. } {
+            let cur = match map.remove(k) { .Some(old) => old, .None => std.json.Value.Null }
+            let merged = cook_merge_json(cur, v, depth + 1u64)?
+            let _ = map.insert(k.clone(), move merged)
+        } else {
+            let _ = map.insert(k.clone(), v.clone())
+        }
+    }
+    let out_k = std.buf.new<str>()
+    let out_v = std.buf.new<std.json.Value>()
+    let keys_snap = Vec.with_capacity<str>(map.len())
+    for i in 0u64..map.len() {
+        if map.key_at(i) is .Some(k) { keys_snap.push(k.to_owned()) }
+    }
+    for i in 0u64..keys_snap.len() {
+        let k = keys_snap[i]
+        if map.remove(k) is .Some(val) {
+            out_k.push(k.clone())
+            out_v.push(move val)
+        }
+    }
+    std.json.Value.Object { keys: move out_k, values: move out_v }
+}
+
+priv fn cook_replace_at(
+    cur: std.json.Value,
+    path: [std.json.Value],
+    idx: u64,
+    new_val: std.json.Value,
+) -> std.json.Value fails { AnimError } {
+    if idx >= path.len() { return new_val.clone() }
+    let part = path[idx]
+    match part {
+        .Str { value: key } => {
+            let .Object { keys, values } = cur else { fail anim_err("replace.path: target does not exist") }
+            let found = false
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            for i in 0u64..keys.len() {
+                nk.push(keys[i].clone())
+                if keys[i] == key {
+                    found = true
+                    let child = cook_replace_at(values[i], path, idx + 1u64, new_val)?
+                    nv.push(move child)
+                } else {
+                    nv.push(values[i].clone())
+                }
+            }
+            if !found { fail anim_err("replace.path: target does not exist") }
+            std.json.Value.Object { keys: move nk, values: move nv }
+        }
+        _ => {
+            let elem_i = cook_uint(part, "replace.path", 0u64, 65535u64)?
+            let .List { items } = cur else { fail anim_err("replace.path: target does not exist") }
+            if elem_i >= items.len() { fail anim_err("replace.path: target does not exist") }
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                if i == elem_i {
+                    let child = cook_replace_at(items[i], path, idx + 1u64, new_val)?
+                    out.push(move child)
+                } else {
+                    out.push(items[i].clone())
+                }
+            }
+            std.json.Value.List { items: move out }
+        }
+    }
+}
+
+// ============================================================================
+// Presets (`guide`, `limb`, `dialogue`, `cycles`, `attention`)
+// ============================================================================
+
+pub fn cook_preset_json(name: str) -> str fails { AnimError } {
+    if name == "guide" {
+        return "{\"version\":1,\"kind\":\"rig\",\"id\":\"guide\",\"joints\":[{\"name\":\"hip\",\"position\":[0,0.9,0],\"radius\":0.2},{\"name\":\"spine\",\"position\":[0,1.055,0],\"parent\":\"hip\"},{\"name\":\"neck\",\"position\":[0,1.437,0],\"parent\":\"spine\"},{\"name\":\"head\",\"position\":[0,1.6,0],\"tip\":[0,1.946,0],\"parent\":\"neck\"},{\"name\":\"arm.L\",\"position\":[0.312,1.358,0],\"parent\":\"spine\"},{\"name\":\"elbow.L\",\"position\":[0.384,1.11,0.018],\"parent\":\"arm.L\"},{\"name\":\"wrist.L\",\"position\":[0.401,0.873,0.042],\"tip\":[0.401,0.79,0.058],\"parent\":\"elbow.L\"},{\"name\":\"thigh.L\",\"position\":[0.14,0.864,0],\"parent\":\"hip\"},{\"name\":\"knee.L\",\"position\":[0.145,0.487,0.03],\"parent\":\"thigh.L\"},{\"name\":\"ankle.L\",\"position\":[0.149,0.13,0],\"tip\":[0.149,0.094,0.184],\"parent\":\"knee.L\"},{\"name\":\"arm.R\",\"position\":[-0.312,1.358,0],\"parent\":\"spine\"},{\"name\":\"elbow.R\",\"position\":[-0.384,1.11,0.018],\"parent\":\"arm.R\"},{\"name\":\"wrist.R\",\"position\":[-0.401,0.873,0.042],\"tip\":[-0.401,0.79,0.058],\"parent\":\"elbow.R\"},{\"name\":\"thigh.R\",\"position\":[-0.14,0.864,0],\"parent\":\"hip\"},{\"name\":\"knee.R\",\"position\":[-0.145,0.487,0.03],\"parent\":\"thigh.R\"},{\"name\":\"ankle.R\",\"position\":[-0.149,0.13,0],\"tip\":[-0.149,0.094,0.184],\"parent\":\"knee.R\"}],\"spine\":\"spine\",\"chains\":[{\"id\":\"soleL\",\"nodes\":[\"thigh.L\",\"knee.L\",\"ankle.L\"],\"kind\":\"support\",\"tip\":[0,-0.13,0.072],\"bend\":[0,0,1],\"swing\":1.33},{\"id\":\"soleR\",\"nodes\":[\"thigh.R\",\"knee.R\",\"ankle.R\"],\"kind\":\"support\",\"tip\":[0,-0.13,0.072],\"bend\":[0,0,1],\"swing\":1.33},{\"id\":\"palmL\",\"nodes\":[\"arm.L\",\"elbow.L\",\"wrist.L\"],\"kind\":\"palm\",\"tip\":[0,-0.04,0.03],\"bend\":[0.4,-0.85,-0.42],\"swing\":2.3},{\"id\":\"palmR\",\"nodes\":[\"arm.R\",\"elbow.R\",\"wrist.R\"],\"kind\":\"palm\",\"tip\":[0,-0.04,0.03],\"bend\":[-0.4,-0.85,-0.42],\"swing\":2.3}],\"roles\":{\"eyes\":\"eye\",\"face\":\"head\",\"seat\":\"hip\"},\"pairs\":[[\"arm.L\",\"arm.R\"],[\"elbow.L\",\"elbow.R\"],[\"wrist.L\",\"wrist.R\"],[\"thigh.L\",\"thigh.R\"],[\"knee.L\",\"knee.R\"],[\"ankle.L\",\"ankle.R\"]],\"optional\":[\"eyes\"],\"grips\":{\"round\":[0.81,0.84,0.92,0.75,0.73]},\"sockets\":{\"chin\":{\"node\":\"head\",\"offset\":[0,0.03,0.18]}}}"
+    }
+    if name == "limb" {
+        return "{\"id\":\"arm\",\"kind\":\"rig\",\"version\":1,\"joints\":[{\"name\":\"base\",\"position\":[0,1,0]},{\"name\":\"hinge\",\"parent\":\"base\",\"position\":[0.28,1.08,0]},{\"name\":\"tip\",\"parent\":\"hinge\",\"position\":[0.56,1,0]}],\"chains\":[{\"id\":\"handle\",\"kind\":\"point\",\"nodes\":[\"base\",\"hinge\",\"tip\"],\"bend\":[0,1,0]}]}"
+    }
+    if name == "dialogue" {
+        return "{\"id\":\"hello\",\"version\":1,\"kind\":\"speech\",\"duration\":1.25,\"fps\":60,\"cues\":[[0.16,\"MBP\",0.135],[0.32,\"AA\",0.19],[0.51,\"TL\",0.13,0.9],[0.69,\"OO\",0.18],[0.85,\"MBP\",0.105],[1.02,\"EE\",0.15]]}"
+    }
+    if name == "cycles" {
+        let b = std.bytes.Bytes.with_capacity(4096u64)
+        b.push_str("{\"id\":\"steps\",\"kind\":\"motion\",\"version\":1,\"features\":[\"left\",\"right\"],\"contacts\":[\"left\",\"right\"],\"clips\":[{\"name\":\"wait\",\"action\":1},{\"name\":\"walk\",\"action\":2}],\"fallback\":\"wait\",\"required\":[1,2],\"rows\":{")
+        for ci in 0u64..2u64 {
+            if ci > 0u64 { b.push_byte(44u8) }
+            let cname = if ci == 0u64 { "wait" } else { "walk" }
+            let speed = if ci == 0u64 { 0.0 } else { 1.25 }
+            b.push_str("\"${cname}\":[")
+            for i in 0u64..=16u64 {
+                if i > 0u64 { b.push_byte(44u8) }
+                let t = i.to_f64() / 16.0
+                let (phase, swing) = std.f64.sin_cos(t * TAU_F64)
+                let left = if speed > 0.0 && phase > 0.0 { phase * 0.1 } else { 0.0 }
+                let right = if speed > 0.0 && (-phase) > 0.0 { (-phase) * 0.1 } else { 0.0 }
+                let z = swing * speed * 0.16
+                let cts = if speed == 0.0 || i % 8u64 == 0u64 { "[\"left\",\"right\"]" } else if i < 8u64 { "[\"right\"]" } else { "[\"left\"]" }
+                b.push_str("{\"seconds\":${json_fmt_f64(t)},\"looping\":true,\"path\":[0,${json_fmt_f64(speed * t)},0],\"points\":{\"left\":[0.15,${json_fmt_f64(left)},${json_fmt_f64(z)}],\"right\":[-0.15,${json_fmt_f64(right)},${json_fmt_f64(-z)}]},\"contacts\":${cts}}")
+            }
+            b.push_byte(93u8)
+        }
+        b.push_str("}}")
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if name == "attention" {
+        return "{\"version\":1,\"kind\":\"attention\",\"id\":\"watch\",\"part\":\"Visual\",\"actors\":[\"lead\",\"peer\",\"extra\"],\"cadences\":[1,2,5],\"profiles\":{\"body\":{\"joint\":\"neck\",\"tip\":\"head\",\"options\":{\"point\":[2,1.6,4],\"limits\":[0.52,0.29],\"response\":[12,2.7],\"noise\":0.016,\"weight\":0.85}}},\"plan\":{\"owner\":\"lead\",\"point\":[1,1.6,4],\"keep\":[\"lead\"],\"slots\":2,\"changes\":1,\"interval\":12,\"fade\":8,\"margin\":1.25}}"
+    }
+    fail anim_err("preset: choose guide, limb, dialogue, cycles or attention")
+}
+
+// ============================================================================
+// 1. Rig Cooker (`cook/rig.rs`)
+// ============================================================================
+
+priv fn rig_visit(i: u64, parents: [Option<u64>], mut marks: [u8], mut order: Vec<u64>) fails { AnimError } {
+    if marks[i] == 2u8 { return }
+    cook_need(marks[i] != 1u8, "joints.parent", "cyclic chain")?
+    marks[i] = 1u8
+    if parents[i] is .Some(p) { rig_visit(p, parents, mut marks, mut order)? }
+    marks[i] = 2u8
+    order.push(i)
+}
+
+priv fn rig_point(values: [f64; 3], scale: f64, w: f64, path: str) -> [f64; 4] fails { AnimError } {
+    let out: [f64; 4] = [values[0u64] * scale, values[1u64] * scale, values[2u64] * scale, w]
+    for i in 0u64..4u64 {
+        cook_need(std.f64.abs(out[i]) <= 10000.0, path, "scaled coordinates exceed Rig range")?
+    }
+    out
+}
+
+priv fn rig_dir(v: [f64; 3], path: str) -> [f64; 3] fails { AnimError } {
+    cook_need(cook_norm3(v) > 1.0e-6, path, "expected a nonzero direction")?
+    v
+}
+
+priv fn rig_dist(a: [f64; 4], b: [f64; 4]) -> f64 {
+    cook_norm3([a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]])
+}
+
+priv fn cook_rig(v: std.json.Value, label: str, compile: bool, probe: Option<std.json.Value>) -> CookReply fails { AnimError } {
+    let allowed_rig: [str; 17] = [
+        "id", "version", "kind", "joints", "scale", "spine", "chains", "control", "pairs",
+        "roles", "optional", "digits", "grips", "sockets", "morphs", "springs", "colliders",
+    ]
+    cook_keys_allowed(v, "rig", allowed_rig)?
+    let scale = cook_scalar(v, "scale", 1.0, 1.0e-8, 10000.0)?
+    let control = cook_vec4_or(v, "control", [0.18, 0.31, 0.2, 0.84], 0.0, 10.0)?
+    let .Some(joints_val) = json_get(v, "joints") else { fail anim_err("joints: expected an array") }
+    let .List { items: joints } = joints_val else { fail anim_err("joints: expected an array") }
+    let n = joints.len()
+    cook_need(n >= 1u64 && n <= MAX_RIG_JOINTS, "joints", "expected 1..${MAX_RIG_JOINTS} elements")?
+
+    let source = pe_codec.SortedMap.new<u64>()
+    let j_allowed: [str; 7] = ["name", "position", "parent", "axis", "orientation", "radius", "tip"]
+    for i in 0u64..n {
+        cook_keys_allowed(joints[i], "joints[${i}]", j_allowed)?
+        let .Some(nv) = json_get(joints[i], "name") else { fail anim_err("joints.name: expected a name") }
+        let k = cook_name(nv, "joints.name")?
+        cook_need(!source.contains(k), "joints.name", "ambiguous name")?
+        let _ = source.insert(move k, i)
+    }
+    let parents = Vec.with_capacity<Option<u64>>(n)
+    for i in 0u64..n {
+        let p_opt: Option<u64> = match json_get(joints[i], "parent") {
+            .None => .None
+            .Some(.Null) => .None
+            .Some(.Number { value }) => {
+                let x = std.num.parse_f64(value.text) catch { std.Malformed => fail anim_err("joints.parent: invalid number") }
+                if x == -1.0 { .None } else {
+                    if x < 0.0 || x > (n - 1u64).to_f64() || std.f64.floor(x) != x {
+                        fail anim_err("joints.parent: index out of range")
+                    }
+                    .Some(x.to_u64())
+                }
+            }
+            .Some(pv) => {
+                let pname = cook_name(pv, "joints.parent")?
+                if source.get_view(pname) is .Some(pidx) { .Some(pidx + 0u64) }
+                else { fail anim_err("joints.parent: unknown joint") }
+            }
+        }
+        parents.push(p_opt)
+    }
+    let order = Vec.with_capacity<u64>(n)
+    let marks = Vec.filled<u8>(n, 0u8)
+    for i in 0u64..n { rig_visit(i, parents.view_of(), mut marks.items.slice_mut(0u64, n), mut order)? }
+    let names = Vec.with_capacity<str>(n)
+    let name_to_pos = pe_codec.SortedMap.new<u64>()
+    let orig_to_pos = Vec.filled<u64>(n, 0u64)
+    for k in 0u64..n {
+        let idx = order[k]
+        let .Some(.Str { value: jname }) = json_get(joints[idx], "name") else { fail anim_err("joints.name missing") }
+        names.push(jname.clone())
+        let _ = name_to_pos.insert(jname.clone(), k)
+        orig_to_pos[idx] = k
+    }
+    let spine: u64 = match json_get(v, "spine") {
+        .None => 0u64
+        .Some(.Null) => 0u64
+        .Some(sv) => {
+            let sname = cook_name(sv, "spine")?
+            if name_to_pos.get_view(sname) is .Some(pos) { pos + 0u64 } else { fail anim_err("spine: missing joint ${sname}") }
+        }
+    }
+    let optional = match json_get(v, "optional") {
+        .Some(ov) => cook_unique_names(ov, "optional", 0u64, MAX_RIG_JOINTS)?
+        .None => Vec.new<str>()
+    }
+    let skipped = Vec.new<str>()
+    let roles_map = pe_codec.SortedMap.new<u64>()
+    if json_get(v, "roles") is .Some(rv) {
+        let .Object { keys: rk, values: rvals } = rv else { fail anim_err("roles: expected an object") }
+        cook_need(rk.len() <= MAX_RIG_JOINTS, "roles", "exceeds maximum entries")?
+        for i in 0u64..rk.len() {
+            let rkey = rk[i]
+            let jname = cook_name(rvals[i], "roles")?
+            if str_vec_contains(optional.view_of(), rkey) && !source.contains(jname) {
+                skipped.push(rkey.clone())
+            } else if name_to_pos.get_view(jname) is .Some(pos) {
+                let _ = roles_map.insert(rkey.clone(), pos + 0u64)
+            } else {
+                fail anim_err("roles: missing joint ${jname}")
+            }
+        }
+    }
+
+    let bind = Vec.filled<[f64; 4]>(n, [0.0; 4])
+    let axis = Vec.filled<[f64; 4]>(n, [0.0; 4])
+    let limits = Vec.filled<[f64; 4]>(n, [0.0, 0.0, -1.0, 0.62])
+    let frame = Vec.filled<[f64; 4]>(n, [0.0, 0.0, 0.0, 1.0])
+    let mirror = Vec.with_capacity<u64>(n)
+    for k in 0u64..n { mirror.push(k) }
+
+    for k in 0u64..n {
+        let idx = order[k]
+        let j = joints[idx]
+        let jpath = "joints[${idx}]"
+        if json_get(j, "tip") is .Some(tv) {
+            let _ = rig_point(cook_vec3(tv, "joints.tip", -1.0e9, 1.0e9)?, scale, 0.0, "joints.tip")?
+        }
+        let parent_1: u64 = match parents[idx] { .None => 0u64, .Some(p) => orig_to_pos[p] + 1u64 }
+        let .Some(pos_v) = json_get(j, "position") else { fail anim_err("${jpath}.position: required") }
+        bind[k] = rig_point(cook_vec3(pos_v, "${jpath}.position", -1.0e9, 1.0e9)?, scale, parent_1.to_f64(), jpath)?
+        let ax = rig_dir(cook_vec3_or(j, "axis", [0.0, 1.0, 0.0], -10000.0, 10000.0)?, jpath)?
+        let rad = cook_scalar(j, "radius", 0.025, 0.0, 1.0e9)? * scale
+        axis[k] = rig_point(ax, 1.0, rad, jpath)?
+        frame[k] = cook_quat(j, "orientation")?
+    }
+
+    if json_get(v, "pairs") is .Some(pv) {
+        let .List { items: pitems } = pv else { fail anim_err("pairs: expected an array") }
+        cook_need(pitems.len() <= MAX_RIG_JOINTS / 2u64, "pairs", "exceeds limit")?
+        for i in 0u64..pitems.len() {
+            let .List { items: pn } = pitems[i] else { fail anim_err("pairs: expected 2-element array") }
+            cook_need(pn.len() == 2u64, "pairs", "expected 2 elements")?
+            let na = cook_name(pn[0u64], "pairs")?; let nb = cook_name(pn[1u64], "pairs")?
+            let .Some(av) = name_to_pos.get_view(na) else { fail anim_err("pairs: missing joint ${na}") }
+            let .Some(bv) = name_to_pos.get_view(nb) else { fail anim_err("pairs: missing joint ${nb}") }
+            let a = av + 0u64; let b = bv + 0u64
+            cook_need(a != b && mirror[a] == a && mirror[b] == b, "pairs", "ambiguous symmetry")?
+            mirror.swap(a, b)
+        }
+    }
+
+    let occupied = Vec.filled<bool>(n, false)
+    let seen_ids = pe_codec.SortedMap.new<bool>()
+    let effectors = pe_codec.SortedMap.new<u64>()
+    let bounds_map = pe_codec.SortedMap.new<[f64; 2]>()
+    let chains = Vec.new<[f64; 4]>()
+    let poles = Vec.new<[f64; 4]>()
+    let tips = Vec.new<[f64; 4]>()
+    let plant: u32 = 0u32
+
+    let .Some(ch_val) = json_get(v, "chains") else { fail anim_err("chains: expected an array") }
+    let .List { items: ch_items } = ch_val else { fail anim_err("chains: expected an array") }
+    cook_need(ch_items.len() <= MAX_RIG_CHAINS, "chains", "exceeds ${MAX_RIG_CHAINS}")?
+    let ch_allowed: [str; 10] = ["id", "kind", "nodes", "optional", "bend", "tip", "tolerance", "flex", "swing", "stiffness"]
+    for i in 0u64..ch_items.len() {
+        let q = ch_items[i]
+        let cpath = "chains[${i}]"
+        cook_keys_allowed(q, cpath, ch_allowed)?
+        let .Some(idv) = json_get(q, "id") else { fail anim_err("chains.id: required") }
+        let key = cook_name(idv, "chains.id")?
+        cook_need(!seen_ids.contains(key), cpath, "duplicate effector")?
+        let _ = seen_ids.insert(key.clone(), true)
+        let .Some(nv) = json_get(q, "nodes") else { fail anim_err("chains.nodes: required") }
+        let refs = cook_unique_names(nv, "chains.nodes", 3u64, 3u64)?
+        let .Some(kv) = json_get(q, "kind") else { fail anim_err("chains.kind: required") }
+        let kstr = cook_name(kv, "chains.kind")?
+        let kind: u64 = if kstr == "point" { 0u64 } else if kstr == "support" { 1u64 } else if kstr == "palm" { 2u64 }
+            else { fail anim_err("${cpath}.kind: expected point, support or palm") }
+        let .Some(bv) = json_get(q, "bend") else { fail anim_err("chains.bend: required") }
+        let bend = rig_dir(cook_vec3(bv, "chains.bend", -10000.0, 10000.0)?, "chains.bend")?
+        let tip = rig_point(cook_vec3_or(q, "tip", [0.0; 3], -1.0e9, 1.0e9)?, scale, cook_scalar(q, "tolerance", 0.01, 0.0001, 10.0)?, "chains.tip")?
+        let flex = cook_vec2_or(q, "flex", [0.0, 2.91], 0.0, PI_F64)?
+        cook_need(flex[0u64] < flex[1u64], cpath, "flex requires low < high")?
+        let swing = cook_scalar(q, "swing", PI_F64, 0.0, PI_F64)?
+        let stiffness = cook_scalar(q, "stiffness", 0.62, 0.0, 1.0)?
+        if cook_flag(q, "optional")? && (!source.contains(refs[0u64]) || !source.contains(refs[1u64]) || !source.contains(refs[2u64])) {
+            skipped.push(key.clone())
+            continue
+        }
+        let .Some(av) = name_to_pos.get_view(refs[0u64]) else { fail anim_err("${cpath}: missing joint") }
+        let .Some(bvv) = name_to_pos.get_view(refs[1u64]) else { fail anim_err("${cpath}: missing joint") }
+        let .Some(cv) = name_to_pos.get_view(refs[2u64]) else { fail anim_err("${cpath}: missing joint") }
+        let a = av + 0u64; let b = bvv + 0u64; let c = cv + 0u64
+        cook_need(bind[b][3u64].to_u64() == a + 1u64 && bind[c][3u64].to_u64() == b + 1u64, cpath, "requires direct parent links")?
+        cook_need(!occupied[a] && !occupied[b] && !occupied[c], cpath, "ambiguous actuator ownership")?
+        occupied[a] = true; occupied[b] = true; occupied[c] = true
+        let x = rig_dist(bind[a], bind[b])
+        let y = rig_dist(bind[b], bind[c])
+        cook_need(pe_math.f64_min(x, y) > 0.0005, cpath, "degenerate segment")?
+        let short_r = std.f64.sqrt(pe_math.f64_max(x * x + y * y + 2.0 * x * y * std.f64.cos(flex[1u64]), 0.0))
+        let long_r = std.f64.sqrt(pe_math.f64_max(x * x + y * y + 2.0 * x * y * std.f64.cos(flex[0u64]), 0.0))
+        cook_need(long_r <= 10000.0, cpath, "reach exceeds Rig range")?
+        limits[b][0u64] = short_r
+        limits[b][1u64] = long_r
+        limits[a][2u64] = std.f64.cos(swing)
+        limits[a][3u64] = stiffness
+        let slot = effectors.len()
+        let _ = effectors.insert(key.clone(), slot)
+        let _ = bounds_map.insert(key.clone(), [short_r, long_r])
+        if kind == 1u64 && slot < 32u64 { plant = plant | (1u32 << slot.to_u32()) }
+        chains.push([a.to_f64(), b.to_f64(), c.to_f64(), kind.to_f64()])
+        tips.push(tip)
+        poles.push(rig_point(bend, 1.0, 0.0, cpath)?)
+    }
+
+    let digits = Vec.new<[f64; 4]>()
+    if json_get(v, "digits") is .Some(dv) {
+        let .List { items: ditems } = dv else { fail anim_err("digits: expected an array") }
+        cook_need(ditems.len() <= MAX_RIG_DIGITS, "digits", "exceeds limit")?
+        let d_allowed: [str; 5] = ["joint", "hand", "finger", "axis", "curl"]
+        for i in 0u64..ditems.len() {
+            let d = ditems[i]
+            cook_keys_allowed(d, "digits", d_allowed)?
+            let .Some(jv) = json_get(d, "joint") else { fail anim_err("digits.joint: required") }
+            let .Some(hv) = json_get(d, "hand") else { fail anim_err("digits.hand: required") }
+            let .Some(fv) = json_get(d, "finger") else { fail anim_err("digits.finger: required") }
+            let jname = cook_name(jv, "digits.joint")?
+            let hname = cook_name(hv, "digits.hand")?
+            let .Some(jpos) = name_to_pos.get_view(jname) else { fail anim_err("digits.joint: missing") }
+            let .Some(kpos) = effectors.get_view(hname) else { fail anim_err("digits.hand: unknown effector") }
+            let j = jpos + 0u64; let k = kpos + 0u64
+            let finger = cook_uint(fv, "digits.finger", 0u64, 4u64)?
+            cook_need(chains[k][3u64] == 2.0 && !occupied[j], "digits", "expected a free joint owned by a palm")?
+            occupied[j] = true
+            let at = bind[j][3u64].to_u64()
+            let palm = chains[k][2u64].to_u64() + 1u64
+            while at > 0u64 && at != palm { at = bind[at - 1u64][3u64].to_u64() }
+            cook_need(at == palm, "digits.joint", "joint must descend from this palm")?
+            let dax = rig_dir(cook_vec3_or(d, "axis", [1.0, 0.0, 0.0], -10000.0, 10000.0)?, "digits.axis")?
+            axis[j][0u64] = dax[0u64]; axis[j][1u64] = dax[1u64]; axis[j][2u64] = dax[2u64]
+            digits.push([(j + 1u64).to_f64(), k.to_f64(), finger.to_f64(), cook_scalar(d, "curl", 1.3, -PI_F64, PI_F64)?])
+        }
+    }
+
+    let springs = Vec.new<[f64; 4]>()
+    if json_get(v, "springs") is .Some(sv) {
+        let .List { items: sitems } = sv else { fail anim_err("springs: expected an array") }
+        cook_need(sitems.len() <= MAX_RIG_SPRINGS, "springs", "exceeds limit")?
+        let s_allowed: [str; 5] = ["joint", "swing", "k", "damping", "gravity"]
+        for i in 0u64..sitems.len() {
+            let s = sitems[i]
+            cook_keys_allowed(s, "springs", s_allowed)?
+            let .Some(jv) = json_get(s, "joint") else { fail anim_err("springs.joint: required") }
+            let jname = cook_name(jv, "springs.joint")?
+            let .Some(jpos) = name_to_pos.get_view(jname) else { fail anim_err("springs.joint: missing") }
+            let j = jpos + 0u64
+            cook_need(bind[j][3u64] > 0.0 && !occupied[j], "springs", "spring needs a free child")?
+            occupied[j] = true
+            limits[j][2u64] = std.f64.cos(cook_scalar(s, "swing", 0.7, 0.0, PI_F64)?)
+            springs.push([
+                (j + 1u64).to_f64(),
+                cook_scalar(s, "k", 75.0, 0.0, 10000.0)?,
+                cook_scalar(s, "damping", 7.0, 0.0, 10000.0)?,
+                cook_scalar(s, "gravity", 0.33, -10000.0, 10000.0)?,
+            ])
+        }
+    }
+
+    let colliders = Vec.new<[f64; 4]>()
+    if json_get(v, "colliders") is .Some(cv) {
+        let .List { items: citems } = cv else { fail anim_err("colliders: expected an array") }
+        cook_need(citems.len() <= MAX_RIG_COLLIDERS, "colliders", "exceeds limit")?
+        let c_allowed: [str; 2] = ["joint", "radius"]
+        for i in 0u64..citems.len() {
+            let c = citems[i]
+            cook_keys_allowed(c, "colliders", c_allowed)?
+            let .Some(jv) = json_get(c, "joint") else { fail anim_err("colliders.joint: required") }
+            let .Some(rv) = json_get(c, "radius") else { fail anim_err("colliders.radius: required") }
+            let jname = cook_name(jv, "colliders.joint")?
+            let .Some(jpos) = name_to_pos.get_view(jname) else { fail anim_err("colliders.joint: missing") }
+            let j = jpos + 0u64
+            let rad = cook_num(rv, "colliders.radius", 1.0e-8, 10000.0 / scale)? * scale
+            colliders.push([(j + 1u64).to_f64(), rad, 0.0, 0.0])
+        }
+    }
+
+    // Validate optional grips, sockets, morphs
+    if json_get(v, "grips") is .Some(gv) {
+        let .Object { keys: gk, values: gvals } = gv else { fail anim_err("grips: expected an object") }
+        for i in 0u64..gk.len() {
+            let .List { items: gi } = gvals[i] else { fail anim_err("grips: expected 5-element array") }
+            cook_need(gi.len() == 5u64, gk[i], "expected 5 elements")?
+            for k in 0u64..5u64 { let _ = cook_num(gi[k], gk[i], 0.0, 1.0)? }
+        }
+    }
+    if json_get(v, "sockets") is .Some(skv) {
+        let .Object { keys: skk, values: skvals } = skv else { fail anim_err("sockets: expected an object") }
+        let sk_allowed: [str; 3] = ["node", "offset", "orientation"]
+        for i in 0u64..skk.len() {
+            cook_keys_allowed(skvals[i], skk[i], sk_allowed)?
+            let .Some(nv) = json_get(skvals[i], "node") else { fail anim_err("sockets.node: required") }
+            let jname = cook_name(nv, skk[i])?
+            cook_need(name_to_pos.contains(jname), skk[i], "missing joint ${jname}")?
+            let _ = cook_vec3_or(skvals[i], "offset", [0.0; 3], -10000.0, 10000.0)?
+            let _ = cook_quat(skvals[i], "orientation")?
+        }
+    }
+
+    // Build effectors JSON & roles JSON
+    let eff_b = std.bytes.Bytes.with_capacity(64u64)
+    eff_b.push_byte(123u8)
+    for i in 0u64..effectors.len() {
+        if i > 0u64 { eff_b.push_byte(44u8) }
+        if effectors.key_at(i) is .Some(ek) && effectors.val_at_view(i) is .Some(ev) {
+            eff_b.push_str("${json_esc(ek)}:${ev + 0u64}")
+        }
+    }
+    eff_b.push_byte(125u8)
+    let eff_json = std.text.from_utf8_lossy(eff_b.view_of())
+
+    let rol_b = std.bytes.Bytes.with_capacity(64u64)
+    rol_b.push_byte(123u8)
+    for i in 0u64..roles_map.len() {
+        if i > 0u64 { rol_b.push_byte(44u8) }
+        if roles_map.key_at(i) is .Some(rk) && roles_map.val_at_view(i) is .Some(rv) {
+            rol_b.push_str("${json_esc(rk)}:${rv + 0u64}")
+        }
+    }
+    rol_b.push_byte(125u8)
+    let rol_json = std.text.from_utf8_lossy(rol_b.view_of())
+
+    let mir_b = std.bytes.Bytes.with_capacity(n * 4u64 + 2u64)
+    mir_b.push_byte(91u8)
+    for i in 0u64..n { if i > 0u64 { mir_b.push_byte(44u8) }; mir_b.push_u64(mirror[i]) }
+    mir_b.push_byte(93u8)
+    let mir_json = std.text.from_utf8_lossy(mir_b.view_of())
+
+    let products = Vec.new<CookProduct>()
+    let extra_slot = ""
+    if compile || probe.is_some() {
+        let count = effectors.len()
+        let rig_json = "{\"version\":1,\"joints\":${n},\"count\":${count},\"spine\":${spine},\"bind\":${cook_fmt_v4_f64_slice(bind.view_of())},\"axis\":${cook_fmt_v4_f64_slice(axis.view_of())},\"frame\":${cook_fmt_v4_f64_slice(frame.view_of())},\"mirror\":${mir_json},\"limits\":${cook_fmt_v4_f64_slice(limits.view_of())},\"chains\":${cook_fmt_v4_f64_slice(chains.view_of())},\"tips\":${cook_fmt_v4_f64_slice(tips.view_of())},\"poles\":${cook_fmt_v4_f64_slice(poles.view_of())},\"digits\":${cook_fmt_v4_f64_slice(digits.view_of())},\"springs\":${cook_fmt_v4_f64_slice(springs.view_of())},\"colliders\":${cook_fmt_v4_f64_slice(colliders.view_of())},\"control\":${cook_fmt_v4_f64(control)}}"
+        let item_json = "{\"id\":${json_esc(label)},\"components\":{\"Rig\":${rig_json}}}"
+        if compile {
+            let prof_core = "{\"name\":${json_esc(label)},\"version\":1,\"units\":[\"metre\",\"radian\",\"second\"],\"scale\":${json_fmt_f64(scale)},\"joints\":${cook_fmt_str_slice(names.view_of())},\"effectors\":${eff_json},\"roles\":${rol_json},\"skipped\":${cook_fmt_str_slice(skipped.view_of())},\"rig\":${rig_json}}"
+            let pdigest = pe_codec.sha256_str(prof_core)
+            let prof_json = "{\"name\":${json_esc(label)},\"version\":1,\"units\":[\"metre\",\"radian\",\"second\"],\"scale\":${json_fmt_f64(scale)},\"joints\":${cook_fmt_str_slice(names.view_of())},\"effectors\":${eff_json},\"roles\":${rol_json},\"skipped\":${cook_fmt_str_slice(skipped.view_of())},\"rig\":${rig_json},\"digest\":${json_esc(pdigest)}}"
+            products.push(CookProduct { id: "profile", mime: COOK_JSON_MIME, data: move prof_json })
+            products.push(CookProduct { id: "entities", mime: COOK_JSON_MIME, data: "[${item_json}]" })
+        }
+        if probe is .Some(pargs) {
+            let p_allowed: [str; 3] = ["source", "effector", "target"]
+            cook_keys_allowed(pargs, "args", p_allowed)?
+            let act = cook_actor_name(label)
+            let entities = "[${item_json},{\"id\":${json_esc(act)},\"components\":{\"Posture\":{\"rig\":${json_esc(label)},\"plantMask\":0}}}]"
+            let calls = if count > 0u64 {
+                let slot: u64 = match json_get(pargs, "effector") {
+                    .Some(ev) => {
+                        let ename = cook_name(ev, "effector")?
+                        if effectors.get_view(ename) is .Some(s) { s + 0u64 } else { fail anim_err("effector: unknown active chain") }
+                    }
+                    .None => 0u64
+                }
+                let end = bind[chains[slot][2u64].to_u64()]
+                let tip = tips[slot]
+                let def_t: [f64; 3] = [end[0u64] + tip[0u64], end[1u64] + tip[1u64], end[2u64] + tip[2u64]]
+                let target = cook_vec3_or(pargs, "target", def_t, -100000.0, 100000.0)?
+                extra_slot = ",\"slot\":${slot}"
+                "[{\"tick\":1,\"method\":\"reach\",\"args\":{\"actor\":${json_esc(act)},\"slot\":${slot},\"id\":1,\"space\":1,\"point\":[${json_fmt_f64(target[0u64])},${json_fmt_f64(target[1u64])},${json_fmt_f64(target[2u64])}],\"orientation\":[0,0,0,1],\"weight\":1,\"tolerance\":${json_fmt_f64(tip[3u64])},\"fadeTicks\":2}},{\"tick\":6,\"method\":\"constraint\",\"args\":{\"actor\":${json_esc(act)},\"slot\":${slot}}}]"
+            } else {
+                cook_need(!json_has(pargs, "effector") && !json_has(pargs, "target"), "probe", "no active chains")?
+                "[{\"tick\":6,\"method\":\"joint\",\"args\":{\"actor\":${json_esc(act)},\"index\":${spine}}}]"
+            }
+            products.push(CookProduct { id: "case", mime: COOK_JSON_MIME, data: "{\"seed\":1978,\"ticks\":6,\"entities\":${entities},\"calls\":${calls}}" })
+        }
+    }
+    let report = "{\"jointCount\":${n},\"order\":${cook_fmt_str_slice(names.view_of())},\"roles\":${rol_json},\"effectors\":${eff_json},\"plantMask\":${plant},\"skipped\":${cook_fmt_str_slice(skipped.view_of())},\"scale\":${json_fmt_f64(scale)},\"digits\":${digits.len()},\"springs\":${springs.len()},\"colliders\":${colliders.len()}${extra_slot}}"
+    CookReply { report_json: move report, products: move products }
+}
+
+// ============================================================================
+// 2. Speech Cooker (`cook/speech.rs`)
+// ============================================================================
+
+priv fn cook_viseme(label: str) -> [f64; 4] fails { AnimError } {
+    if label == "rest" { return [0.0, 0.0, 0.0, 0.0] }
+    if label == "AA" { return [0.94, 0.05, 0.12, 0.0] }
+    if label == "AE" { return [0.69, 0.03, 0.63, 0.0] }
+    if label == "EE" { return [0.40, 0.02, 0.89, 0.0] }
+    if label == "OH" { return [0.64, 0.88, 0.02, 0.0] }
+    if label == "OO" { return [0.26, 0.98, 0.04, 0.0] }
+    if label == "MBP" { return [0.0, 0.0, 0.0, 1.0] }
+    if label == "FV" { return [0.17, 0.05, 0.19, 0.52] }
+    if label == "TL" { return [0.34, 0.06, 0.23, 0.08] }
+    if label == "SZ" { return [0.14, 0.22, 0.48, 0.18] }
+    fail anim_err("cues.label: unsupported viseme ${label}")
+}
+
+@derive(Copy)
+priv struct SpeechFrame {
+    mouth: [f64; 4]
+    weights: f64
+    seal: f64
+    strongest: f64
+    cue: u64
+    overlap: u64
+}
+
+priv fn SpeechFrame.zero() -> SpeechFrame {
+    SpeechFrame { mouth: [0.0; 4], weights: 0.0, seal: 0.0, strongest: 0.0, cue: 0u64, overlap: 0u64 }
+}
+
+priv fn parse_hex_u32_prefix(hex: str) -> u32 {
+    let b: [u8] = hex
+    let lim = if b.len() < 8u64 { b.len() } else { 8u64 }
+    let out: u32 = 0u32
+    for i in 0u64..lim {
+        let c = b[i]
+        let nib: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+            else { 0u32 }
+        out = (out << 4u32) | nib
+    }
+    out
+}
+
+priv fn fmt_pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn cook_speech(v: std.json.Value, label: str, compile: bool, probe: Option<std.json.Value>, sha: str) -> CookReply fails { AnimError } {
+    let s_allowed: [str; 6] = ["id", "version", "kind", "duration", "fps", "cues"]
+    cook_keys_allowed(v, "speech", s_allowed)?
+    let .Some(fv) = json_get(v, "fps") else { fail anim_err("fps: required") }
+    let rate = cook_uint(fv, "fps", 10u64, 120u64)?
+    let fps = rate.to_f64()
+    let .Some(dv) = json_get(v, "duration") else { fail anim_err("duration: required") }
+    let duration = cook_num(dv, "duration", 0.0001, 86400.0)?
+    let n = std.f64.ceil(duration * fps).to_u64() + 1u64
+    cook_need(n <= MAX_UTTERANCE_FRAMES, "duration", "exceeds ${MAX_UTTERANCE_FRAMES} frames")?
+    let .Some(cv) = json_get(v, "cues") else { fail anim_err("cues: required") }
+    let .List { items: cues } = cv else { fail anim_err("cues: expected an array") }
+    cook_need(cues.len() >= 1u64 && cues.len() <= 65536u64, "cues", "expected 1..65536 cues")?
+
+    let frames = Vec.filled<SpeechFrame>(n, SpeechFrame.zero())
+    let work: u64 = 0u64
+    let last: f64 = 0.0
+    let first_centre: f64 = 0.0
+    for index in 0u64..cues.len() {
+        let cpath = "cues[${index}]"
+        let .List { items: crow } = cues[index] else { fail anim_err("${cpath}: expected array") }
+        cook_need(crow.len() >= 3u64 && crow.len() <= 4u64, cpath, "expected 3..4 elements")?
+        let centre = cook_num(crow[0u64], "${cpath}.centre", 0.0, duration)?
+        if index == 0u64 { first_centre = centre }
+        cook_need(centre >= last, cpath, "out of order cue centres")?
+        last = centre
+        let symbol = cook_name(crow[1u64], "${cpath}.label")?
+        let shape = cook_viseme(symbol)?
+        let radius = cook_num(crow[2u64], "${cpath}.radius", 0.0001, 86400.0)?
+        let gain = if crow.len() > 3u64 { cook_num(crow[3u64], "${cpath}.gain", 0.0, 1.0)? } else { 1.0 }
+        let lead = if symbol == "OH" || symbol == "OO" || symbol == "MBP" { radius * 1.34 } else { radius }
+        let start_f = std.f64.floor((centre - lead) * fps)
+        let start: u64 = if start_f <= 0.0 { 0u64 } else { start_f.to_u64() }
+        let stop_raw = std.f64.ceil((centre + radius) * fps).to_u64() + 1u64
+        let stop = if stop_raw < n { stop_raw } else { n }
+        if stop > start { work += stop - start }
+        cook_need(work <= 8388608u64, cpath, "cue overlap budget exceeded")?
+        let closure = symbol == "MBP"
+        for f_idx in start..stop {
+            let dt = f_idx.to_f64() / fps - centre
+            let r = if dt < 0.0 { lead } else { radius }
+            let w = pe_math.f64_clamp(1.0 - std.f64.abs(dt) / r, 0.0, 1.0)
+            let sw = w * w * (3.0 - 2.0 * w)
+            if sw > 0.0 {
+                let fr = frames[f_idx]
+                fr.weights = fr.weights + sw
+                fr.overlap += 1u64
+                for k in 0u64..4u64 { fr.mouth[k] = fr.mouth[k] + sw * (shape[k] * gain) }
+                if closure { fr.seal = pe_math.f64_max(fr.seal, sw * gain) }
+                if sw >= fr.strongest { fr.cue = index + 1u64; fr.strongest = sw }
+                frames[f_idx] = fr
+            }
+        }
+    }
+
+    let peak: [f64; 4] = [0.0; 4]
+    let voiced: u64 = 0u64
+    let max_ov: u64 = 0u64
+    let closures: u64 = 0u64
+    for i in 0u64..n {
+        let fr = frames[i]
+        let denom = pe_math.f64_max(fr.weights, 1.0)
+        for k in 0u64..4u64 { fr.mouth[k] = fr.mouth[k] / denom }
+        fr.mouth[3u64] = pe_math.f64_max(fr.mouth[3u64], fr.seal)
+        for k in 0u64..3u64 { fr.mouth[k] = fr.mouth[k] * (1.0 - fr.seal) }
+        for k in 0u64..4u64 { peak[k] = pe_math.f64_max(peak[k], fr.mouth[k]) }
+        if fr.overlap > max_ov { max_ov = fr.overlap }
+        if fr.mouth[3u64] >= 0.9 { closures += 1u64 }
+        if fr.cue != 0u64 { voiced += 1u64 }
+        frames[i] = fr
+    }
+    let page_count = (n + 63u64) / 64u64
+    cook_need(page_count <= MAX_UTTERANCE_PAGES, "duration", "utterance exceeds ${MAX_UTTERANCE_PAGES} pages")?
+
+    let preview_str = ""
+    let products = Vec.new<CookProduct>()
+    if compile || probe.is_some() {
+        let has_sel = false
+        let sel_a: u64 = 0u64
+        let sel_b: u64 = 0u64
+        let who_json = ""
+        let calls_json = ""
+        if probe is .Some(pargs) {
+            let pa: [str; 2] = ["source", "time"]
+            cook_keys_allowed(pargs, "args", pa)?
+            let time = cook_scalar(pargs, "time", first_centre, 0.0, duration)?
+            let pos = time.to_f32() * rate.to_f32()
+            let a_raw = pos.to_u64()
+            let a = if a_raw < n - 1u64 { a_raw } else { n - 1u64 }
+            let b = if a + 1u64 < n - 1u64 { a + 1u64 } else { n - 1u64 }
+            let t = (pos - a.to_f32()).to_f64()
+            let mouth: [f64; 4] = [
+                frames[a].mouth[0u64] + t * (frames[b].mouth[0u64] - frames[a].mouth[0u64]),
+                frames[a].mouth[1u64] + t * (frames[b].mouth[1u64] - frames[a].mouth[1u64]),
+                frames[a].mouth[2u64] + t * (frames[b].mouth[2u64] - frames[a].mouth[2u64]),
+                frames[a].mouth[3u64] + t * (frames[b].mouth[3u64] - frames[a].mouth[3u64]),
+            ]
+            let cue = if t < 0.5 { frames[a].cue } else { frames[b].cue }
+            let act = cook_actor_name(label)
+            preview_str = ",\"preview\":{\"time\":${json_fmt_f64(time)},\"frame\":${a},\"cue\":${cue},\"mouth\":${cook_fmt_v4_f64(mouth)}}"
+            who_json = "{\"id\":${json_esc(act)},\"components\":{\"Dialogue\":{\"line\":${json_esc(label)},\"requested\":2,\"allowed\":2,\"channels\":15,\"source\":${json_fmt_f64(time)},\"manual\":true}}}"
+            calls_json = "[{\"tick\":2,\"method\":\"face\",\"args\":{\"actor\":${json_esc(act)}}}]"
+            has_sel = true; sel_a = a / 64u64; sel_b = b / 64u64
+        }
+        let page_names = Vec.with_capacity<Option<str>>(page_count)
+        for _ in 0u64..page_count { page_names.push(.None) }
+        let page_ents = Vec.new<str>()
+        for page in 0u64..page_count {
+            if has_sel && page != sel_a && page != sel_b { continue }
+            let key = "${label}Page${fmt_pad3(page)}"
+            let data = Vec.filled<[f64; 4]>(256u64, [0.0; 4])
+            let base = page * 64u64
+            let end = if base + 64u64 < n { base + 64u64 } else { n }
+            for k in 0u64..(end - base) {
+                let fr = frames[base + k]
+                data[k * 4u64] = fr.mouth
+                data[k * 4u64 + 2u64] = [0.0, 0.0, fr.cue.to_f64(), (base + k).to_f64() / fps]
+            }
+            page_names[page] = .Some(key.clone())
+            page_ents.push("{\"id\":${json_esc(key)},\"components\":{\"SpeechPage\":{\"frames\":${cook_fmt_v4_f64_slice(data.view_of())}}}}")
+        }
+        let track = parse_hex_u32_prefix(sha)
+        let utt_ent = "{\"id\":${json_esc(label)},\"components\":{\"Utterance\":{\"pages\":${json_fmt_opt_str_slice(page_names.view_of())},\"size\":${n},\"fps\":${rate},\"quality\":2,\"track\":${track}}}}"
+        let eb = std.bytes.Bytes.with_capacity(512u64)
+        eb.push_byte(91u8)
+        eb.push_str(utt_ent)
+        for i in 0u64..page_ents.len() { eb.push_byte(44u8); eb.push_str(page_ents[i]) }
+        if !compile { eb.push_byte(44u8); eb.push_str(who_json) }
+        eb.push_byte(93u8)
+        let ent_json = std.text.from_utf8_lossy(eb.view_of())
+        if compile {
+            products.push(CookProduct { id: "entities", mime: COOK_JSON_MIME, data: move ent_json })
+        } else {
+            products.push(CookProduct { id: "case", mime: COOK_JSON_MIME, data: "{\"seed\":1978,\"ticks\":2,\"entities\":${ent_json},\"calls\":${calls_json}}" })
+        }
+    }
+    let report = "{\"fps\":${rate},\"duration\":${json_fmt_f64(duration)},\"frames\":${n},\"pages\":${page_count},\"quality\":2,\"channels\":[\"jaw\",\"round\",\"spread\",\"seal\"],\"peak\":${cook_fmt_v4_f64(peak)},\"overlap\":${max_ov},\"coveredFrames\":${voiced},\"closureFrames\":${closures},\"windowSamples\":${work}${preview_str}}"
+    CookReply { report_json: move report, products: move products }
+}
+
+// ============================================================================
+// 3. Motion Cooker (`cook/motion.rs`)
+// ============================================================================
+
+priv struct MotionDesc {
+    name: str
+    style: u64
+    action: u64
+    mirror: bool
+    curve: Vec<[f64; 2]>
+}
+
+priv struct MotionCyclePt {
+    time: f64
+    path: [f64; 3]
+    landmarks: Vec<[f64; 3]>
+    mask: u64
+}
+
+priv fn motion_turn2(x: f64, z: f64, yaw: f64) -> [f64; 2] {
+    let (s, c) = std.f64.sin_cos(yaw)
+    [c * x + s * z, c * z - s * x]
+}
+
+priv fn motion_forecast(pts: [MotionCyclePt], n: u64, looping: bool, duration: f64, step: f64, i: u64, dt: f64) -> [f64; 3] {
+    let cur = pts[i]
+    let end = cur.time + dt
+    let loops: u64 = if looping { std.f64.floor(end / duration).to_u64() } else { 0u64 }
+    let at = pe_math.f64_clamp((end - loops.to_f64() * duration) / step, 0.0, n.to_f64())
+    let j_raw = at.to_u64()
+    let j = if j_raw < n - 1u64 { j_raw } else { n - 1u64 }
+    let stride_x = pts[n].path[0u64]; let stride_z = pts[n].path[1u64]; let turning = pts[n].path[2u64]
+    let x = 0.0; let z = 0.0; let yaw = 0.0
+    for _ in 0u64..loops {
+        let d = motion_turn2(stride_x, stride_z, yaw)
+        x = x + d[0u64]; z = z + d[1u64]; yaw = yaw + turning
+    }
+    let a = pts[j].path; let b = pts[j + 1u64].path
+    let frac = at - j.to_f64()
+    let u = a[0u64] + (b[0u64] - a[0u64]) * frac
+    let vv = a[1u64] + (b[1u64] - a[1u64]) * frac
+    let r = a[2u64] + (b[2u64] - a[2u64]) * frac
+    let d2 = motion_turn2(u, vv, yaw)
+    let p = cur.path[0u64]; let q = cur.path[1u64]; let h = cur.path[2u64]
+    let s = motion_turn2(x + d2[0u64] - p, z + d2[1u64] - q, -h)
+    [s[0u64], s[1u64], yaw + r - h]
+}
+
+priv fn cook_motion(
+    v: std.json.Value,
+    label: str,
+    compile: bool,
+    probe: Option<std.json.Value>,
+    files: pe_codec.SortedMap<str>,
+    editing: bool,
+) -> CookReply fails { AnimError } {
+    let m_allowed: [str; 12] = ["id", "version", "kind", "features", "contacts", "clips", "fallback", "required", "rows", "asset", "digest", "contactBounds"]
+    cook_keys_allowed(v, "motion", m_allowed)?
+    let .Some(fv) = json_get(v, "features") else { fail anim_err("features: required") }
+    let features = cook_unique_names(fv, "features", 1u64, MAX_LIBRARY_POINTS)?
+    let contacts = match json_get(v, "contacts") {
+        .Some(cv) => cook_unique_names(cv, "contacts", 0u64, MAX_RIG_CHAINS)?
+        .None => Vec.new<str>()
+    }
+    let bounded = cook_flag(v, "contactBounds")?
+    let .Some(cl_val) = json_get(v, "clips") else { fail anim_err("clips: required") }
+    let .List { items: cl_items } = cl_val else { fail anim_err("clips: expected an array") }
+    cook_need(cl_items.len() >= 1u64 && cl_items.len() <= MAX_LIBRARY_PAGES, "clips", "expected 1..${MAX_LIBRARY_PAGES}")?
+
+    let clips = pe_codec.SortedMap.new<MotionDesc>()
+    let c_allowed: [str; 6] = ["name", "style", "action", "distance", "mirror", "contacts"]
+    for i in 0u64..cl_items.len() {
+        let cl = cl_items[i]
+        cook_keys_allowed(cl, "clip", c_allowed)?
+        let .Some(nv) = json_get(cl, "name") else { fail anim_err("clip.name: required") }
+        let cname = cook_name(nv, "clip.name")?
+        cook_need(!clips.contains(cname), "clips", "duplicate name")?
+        let curve = Vec.new<[f64; 2]>()
+        if json_get(cl, "distance") is .Some(dv) {
+            let .List { items: ditems } = dv else { fail anim_err("distance: expected array") }
+            cook_need(ditems.len() >= 2u64 && ditems.len() <= 4096u64, "distance", "expected 2..4096")?
+            let prev_t = -1.0
+            for di in 0u64..ditems.len() {
+                let pt = cook_vec2(ditems[di], "distance point", -10000.0, 10000.0)?
+                cook_need(pt[0u64] > prev_t && (di != 0u64 || pt[0u64] == 0.0) && pt[0u64] <= 86400.0, "distance", "times must begin at zero and increase")?
+                curve.push(pt)
+                prev_t = pt[0u64]
+            }
+        }
+        let desc = MotionDesc {
+            name: cname.clone(),
+            style: cook_count(cl, "style", 1u64, 1u64, 10000u64)?,
+            action: cook_count(cl, "action", 1u64, 1u64, 10000u64)?,
+            mirror: cook_flag(cl, "mirror")?,
+            curve: move curve,
+        }
+        let _ = clips.insert(move cname, move desc)
+    }
+
+    let names = Vec.with_capacity<str>(clips.len() + 1u64)
+    names.push("")
+    let ckeys = clips.keys_cloned()
+    for i in 0u64..ckeys.len() { names.push(ckeys[i].clone()) }
+    let .Some(fbv) = json_get(v, "fallback") else { fail anim_err("fallback: required") }
+    let fb_name = cook_name(fbv, "fallback")?
+    let fallback: u64 = 0u64
+    for i in 1u64..names.len() { if names[i] == fb_name { fallback = i; break } }
+    cook_need(fallback != 0u64, "fallback", "missing clip")?
+
+    let has_external = for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(fk) && fk != "source" { break true }
+    } else { false }
+    let rows_val_opt = json_get(v, "rows")
+    if rows_val_opt.is_none() && editing && !has_external {
+        let rep = "{\"clips\":${cook_fmt_str_slice(names.view_of())},\"features\":${cook_fmt_str_slice(features.view_of())},\"contacts\":${cook_fmt_str_slice(contacts.view_of())},\"fallback\":${fallback},\"requiresSamples\":true,\"validated\":\"descriptors only\"}"
+        return CookReply { report_json: move rep, products: Vec.new<CookProduct>() }
+    }
+    let .Some(rows_obj) = rows_val_opt else { fail anim_err("files.samples: supply model motion rows") }
+    cook_need(!has_external, "rows", "choose inline or external samples")?
+    let .Object { keys: rk, .. } = rows_obj else { fail anim_err("rows: expected an object") }
+    cook_need(rk.len() == clips.len(), "rows", "clip set mismatch")?
+
+    let stride = sample_stride(features.len())
+    let vel_row_base = 4u64 + vel_block_offset(features.len())
+    let tags = Vec.new<[f64; 4]>()
+    let common_vec = Vec.new<u32>()
+    let format = Vec.new<[f64; 4]>()
+    let centroid = Vec.new<[f64; 4]>()
+    let span = Vec.new<[f64; 4]>()
+    let page_names = Vec.new<Option<str>>()
+    let page_entities = Vec.new<str>()
+    let page_count: u64 = 0u64
+    let total_samples: u64 = 0u64
+    let row_allowed: [str; 8] = ["clip", "frame", "kind", "looping", "seconds", "path", "points", "contacts"]
+
+    for clip_i in 0u64..ckeys.len() {
+        let cname = ckeys[clip_i]
+        let .Some(meta) = clips.get_view(cname) else { continue }
+        let .Some(track_v) = json_get(rows_obj, cname) else { fail anim_err("rows: missing clip ${cname}") }
+        let .List { items: ritems } = track_v else { fail anim_err("${cname}: expected array") }
+        cook_need(ritems.len() >= 2u64 && ritems.len() <= 65537u64, cname, "expected 2..65537 rows")?
+        let .Some(.Bool { value: looping }) = json_get(ritems[0u64], "looping") else { fail anim_err("rows.looping: expected a boolean") }
+        let n = ritems.len() - 1u64
+        let .Some(dur_v) = json_get(ritems[n], "seconds") else { fail anim_err("duration: required") }
+        let duration = cook_num(dur_v, "duration", 0.04, 86400.0)?
+        let step = duration / n.to_f64()
+        let freq = 1.0 / step
+        cook_need(freq >= 0.01 && freq <= 120.00001, cname, "unsupported sample frequency")?
+
+        let pts = Vec.with_capacity<MotionCyclePt>(ritems.len())
+        let prev_t = -1.0
+        for ri in 0u64..ritems.len() {
+            let rrow = ritems[ri]
+            cook_keys_allowed(rrow, "${cname}[${ri}]", row_allowed)?
+            let .Some(tv) = json_get(rrow, "seconds") else { fail anim_err("seconds: required") }
+            let time = cook_num(tv, cname, 0.0, 86400.0)?
+            let .Some(.Bool { value: lp }) = json_get(rrow, "looping") else { fail anim_err("looping: required") }
+            cook_need(time > prev_t && std.f64.abs(time - ri.to_f64() * step) <= 0.0001 && lp == looping, cname, "require ordered uniform samples")?
+            prev_t = time
+            let .Some(pv) = json_get(rrow, "path") else { fail anim_err("row.path: required") }
+            let p3 = cook_vec3(pv, "row.path", -10000.0, 10000.0)?
+            let .Some(pts_obj) = json_get(rrow, "points") else { fail anim_err("row.points: required") }
+            let lms = Vec.with_capacity<[f64; 3]>(features.len())
+            for fi in 0u64..features.len() {
+                let .Some(lv) = json_get(pts_obj, features[fi]) else { fail anim_err("missing feature ${features[fi]}") }
+                lms.push(cook_vec3(lv, features[fi], -10000.0, 10000.0)?)
+            }
+            let mask: u64 = 0u64
+            if json_get(rrow, "contacts") is .Some(.List { items: citems }) {
+                for ci in 0u64..citems.len() {
+                    let cn = cook_name(citems[ci], "row.contacts")?
+                    for cj in 0u64..contacts.len() {
+                        if contacts[cj] == cn && cj < 24u64 { mask = mask | (1u64 << cj) }
+                    }
+                }
+            }
+            pts.push(MotionCyclePt { time, path: p3, landmarks: move lms, mask })
+        }
+
+        let sample_n = if looping { n } else { n + 1u64 }
+        cook_need(page_count + ((sample_n + 15u64) / 16u64) <= MAX_LIBRARY_PAGES, "clips", "library exceeds page cap")?
+        let end_p = pts[n].path
+        let samples = Vec.with_capacity<Vec<[f64; 4]>>(sample_n)
+        let sec_count: u64 = 1u64
+        let sign = 0.0
+        let prev_m = 0.0
+        for si in 0u64..sample_n {
+            let r = pts[si]
+            let early = motion_forecast(pts.view_of(), n, looping, duration, step, si, 0.2)
+            let mid = motion_forecast(pts.view_of(), n, looping, duration, step, si, 0.4)
+            let late = motion_forecast(pts.view_of(), n, looping, duration, step, si, 0.7)
+            let vel = motion_forecast(pts.view_of(), n, looping, duration, step, si, step)
+            let metric = std.f64.sqrt((end_p[0u64] - r.path[0u64]) * (end_p[0u64] - r.path[0u64]) + (end_p[1u64] - r.path[1u64]) * (end_p[1u64] - r.path[1u64]))
+            let dm = metric - prev_m
+            if si > 0u64 && std.f64.abs(dm) > 0.00001 {
+                if sign * dm < 0.0 { sec_count += 1u64 }
+                sign = dm
+            }
+            prev_m = metric
+            let samp = Vec.filled<[f64; 4]>(stride, [0.0; 4])
+            samp[0u64] = [r.time, duration, r.mask.to_f64(), metric]
+            let (sl, cl) = std.f64.sin_cos(late[2u64])
+            samp[1u64] = [vel[0u64] / step, vel[1u64] / step, sl, cl]
+            samp[2u64] = [early[0u64], early[1u64], mid[0u64], mid[1u64]]
+            samp[3u64] = [late[0u64], late[1u64], sec_count.to_f64(), late[2u64]]
+            let a_i = if looping { (si + n - 1u64) % n } else if si > 0u64 { si - 1u64 } else { 0u64 }
+            let b_i = if looping { (si + 1u64) % n } else if si + 1u64 < n { si + 1u64 } else { n }
+            let dt_s = if looping { 2.0 * step } else { (b_i - a_i).to_f64() * step }
+            for k in 0u64..features.len() {
+                let pr = pts[a_i].landmarks[k]; let nx = pts[b_i].landmarks[k]; let cur_l = r.landmarks[k]
+                samp[k + 4u64] = [cur_l[0u64], cur_l[1u64], cur_l[2u64], (nx[1u64] - pr[1u64]) / dt_s]
+                samp[vel_row_base + k / 2u64][(k % 2u64) * 2u64] = (nx[0u64] - pr[0u64]) / dt_s
+                samp[vel_row_base + k / 2u64][(k % 2u64) * 2u64 + 1u64] = (nx[2u64] - pr[2u64]) / dt_s
+            }
+            samples.push(move samp)
+        }
+        total_samples += samples.len()
+
+        let part: u64 = 0u64
+        let offset: u64 = 0u64
+        while offset < samples.len() {
+            let chunk_end = if offset + 16u64 < samples.len() { offset + 16u64 } else { samples.len() }
+            let clen = chunk_end - offset
+            let pid = "${label}${fmt_pad3(page_count)}"
+            let pmask: u64 = (if looping { 4096u64 } else { 0u64 }) | (if meta.mirror { 8192u64 } else { 0u64 })
+            let low: f64 = 1.0e30
+            let high: f64 = -1.0e30
+            let page_common: u64 = samples[offset][0u64][2u64].to_u64()
+            let pcen: [f64; 4] = [0.0; 4]
+            for s_i in offset..chunk_end {
+                let msk = samples[s_i][0u64][2u64].to_u64()
+                page_common = page_common & msk
+                pmask = pmask | msk
+                low = pe_math.f64_min(low, samples[s_i][0u64][3u64])
+                high = pe_math.f64_max(high, samples[s_i][0u64][3u64])
+                for k in 0u64..4u64 { pcen[k] = pcen[k] + samples[s_i][1u64][k] }
+            }
+            for k in 0u64..4u64 { pcen[k] = pcen[k] / clen.to_f64() }
+            common_vec.push(page_common.to_u32())
+            centroid.push(pcen)
+            tags.push([(clip_i + 1u64).to_f64(), meta.style.to_f64(), meta.action.to_f64(), pmask.to_f64()])
+            span.push([low, high, samples[offset][3u64][2u64], samples[chunk_end - 1u64][3u64][2u64]])
+            format.push([clen.to_f64(), (part * 16u64).to_f64(), pe_math.f64_min(1.0 / step, 120.0), sample_n.to_f64()])
+            if compile || probe.is_some() {
+                let data = Vec.with_capacity<[f64; 4]>(16u64 * stride)
+                for s_i in offset..chunk_end {
+                    for r_i in 0u64..stride { data.push(samples[s_i][r_i]) }
+                }
+                let need_data = 16u64 * stride
+                if data.len() < need_data {
+                    data.reserve(need_data - data.len())
+                    while data.len() < need_data { data.push([0.0; 4]) }
+                }
+                page_names.push(.Some(pid.clone()))
+                page_entities.push("{\"id\":${json_esc(pid)},\"components\":{\"MotionPage\":{\"samples\":${cook_fmt_v4_f64_slice(data.view_of())}}}}")
+            } else {
+                page_names.push(.None)
+            }
+            page_count += 1u64
+            part += 1u64
+            offset = chunk_end
+        }
+    }
+
+    let page_bytes = 16u64 * stride * 16u64
+    let ci_bytes = if bounded { 4u64 * page_count } else { 0u64 }
+    let comp_bytes = page_bytes * page_count + 4u64 * (17u64 * page_count + 7u64) + ci_bytes
+    let ci_rep = if bounded { ",\"contactIndexBytes\":${ci_bytes}" } else { "" }
+    let report = "{\"clips\":${cook_fmt_str_slice(names.view_of())},\"features\":${cook_fmt_str_slice(features.view_of())},\"contacts\":${cook_fmt_str_slice(contacts.view_of())},\"fallback\":${fallback},\"pages\":${page_count},\"samples\":${total_samples},\"componentBytes\":${comp_bytes}${ci_rep}}"
+
+    let products = Vec.new<CookProduct>()
+    if compile || probe.is_some() {
+        let lib_comp = "\"Library\":{\"count\":${page_count},\"points\":${features.len()},\"tags\":${cook_fmt_v4_f64_slice(tags.view_of())},\"format\":${cook_fmt_v4_f64_slice(format.view_of())},\"centroid\":${cook_fmt_v4_f64_slice(centroid.view_of())},\"span\":${cook_fmt_v4_f64_slice(span.view_of())},\"pages\":${json_fmt_opt_str_slice(page_names.view_of())},\"fallback\":${fallback}}"
+        let ci_part = if bounded { ",\"ContactIndex\":{\"common\":${json_fmt_u32_slice(common_vec.view_of())}}" } else { "" }
+        let lib_ent = "{\"id\":${json_esc(label)},\"components\":{${lib_comp}${ci_part}}}"
+        let eb = std.bytes.Bytes.with_capacity(1024u64)
+        eb.push_byte(91u8)
+        eb.push_str(lib_ent)
+        for i in 0u64..page_entities.len() { eb.push_byte(44u8); eb.push_str(page_entities[i]) }
+        if probe is .Some(pargs) {
+            let pa: [str; 11] = ["source", "velocity", "facing", "style", "action", "mandatory", "pages", "distance", "segment", "path", "slope"]
+            cook_keys_allowed(pargs, "args", pa)?
+            let vel = cook_vec2_or(pargs, "velocity", [0.0, 1.25], -10000.0, 10000.0)?
+            let fac = cook_vec2_or(pargs, "facing", [0.0, 1.0], -1.0, 1.0)?
+            cook_need(std.f64.sqrt(fac[0u64] * fac[0u64] + fac[1u64] * fac[1u64]) > 0.0001, "facing", "zero direction")?
+            let sty = cook_count(pargs, "style", 0u64, 0u64, 10000u64)?
+            let act_id = cook_count(pargs, "action", 0u64, 0u64, 10000u64)?
+            let msk = cook_count(pargs, "mandatory", 0u64, 0u64, 16777215u64)?
+            let pgs = cook_count(pargs, "pages", 2u64, 1u64, 4u64)?
+            let seg = cook_count(pargs, "segment", 0u64, 0u64, 65536u64)?
+            let dst = cook_scalar(pargs, "distance", 0.0, -10000.0, 10000.0)?
+            let slp = cook_vec2_or(pargs, "slope", [0.0, 0.0], -100.0, 100.0)?
+            let act = cook_actor_name(label)
+            let inp = "[[${json_fmt_f64(vel[0u64])},${json_fmt_f64(vel[1u64])},${json_fmt_f64(fac[0u64])},${json_fmt_f64(fac[1u64])}],[${json_fmt_f64(0.2 * vel[0u64])},${json_fmt_f64(0.2 * vel[1u64])},${json_fmt_f64(0.4 * vel[0u64])},${json_fmt_f64(0.4 * vel[1u64])}],[${json_fmt_f64(0.7 * vel[0u64])},${json_fmt_f64(0.7 * vel[1u64])},0,${if json_has(pargs, "distance") { 1u64 } else { 0u64 }}],[${sty},${act_id},${msk},${json_fmt_f64(dst)}],[${pgs},5,0.18,0],[${json_fmt_f64(slp[0u64])},${json_fmt_f64(slp[1u64])},${seg},0]]"
+            eb.push_str(",{\"id\":${json_esc(act)},\"components\":{\"Mover\":{\"library\":${json_esc(label)},\"input\":${inp}},\"MotionDetails\":{}}}]")
+            let ents = std.text.from_utf8_lossy(eb.view_of())
+            let calls = "[{\"tick\":1,\"method\":\"match\",\"args\":{\"actor\":${json_esc(act)}}}]"
+            products.push(CookProduct { id: "case", mime: COOK_JSON_MIME, data: "{\"seed\":1978,\"ticks\":1,\"entities\":${ents},\"calls\":${calls}}" })
+        } else {
+            eb.push_byte(93u8)
+            products.push(CookProduct { id: "entities", mime: COOK_JSON_MIME, data: std.text.from_utf8_lossy(eb.view_of()) })
+        }
+    }
+    CookReply { report_json: move report, products: move products }
+}
+
+// ============================================================================
+// 4. Attention Cooker (`cook/attention.rs`)
+// ============================================================================
+
+priv fn cook_attention(v: std.json.Value, compile: bool, probe: Option<std.json.Value>) -> CookReply fails { AnimError } {
+    let a_allowed: [str; 9] = ["version", "kind", "id", "profiles", "actors", "part", "cadences", "plan", "shared"]
+    cook_keys_allowed(v, "attention", a_allowed)?
+    if probe is .Some(pargs) {
+        let pa: [str; 1] = ["source"]
+        cook_keys_allowed(pargs, "args", pa)?
+    }
+    let shared = cook_flag(v, "shared")?
+    if shared { cook_need(json_has(v, "plan"), "shared", "requires an attention plan")? }
+    let .Some(profs_val) = json_get(v, "profiles") else { fail anim_err("profiles: expected an object") }
+    let .Object { keys: pk, values: pvals } = profs_val else { fail anim_err("profiles: expected an object") }
+    cook_need(pk.len() >= 1u64 && pk.len() <= 4096u64, "profiles", "expected 1..4096 asset entries")?
+    let prof_allowed: [str; 3] = ["joint", "tip", "options"]
+    let opt_allowed: [str; 8] = ["basis", "point", "target", "limits", "response", "noise", "weight", "capture"]
+    for i in 0u64..pk.len() {
+        cook_need(pe_plugin.valid_id(pk[i]), "asset", "invalid asset id")?
+        cook_keys_allowed(pvals[i], pk[i], prof_allowed)?
+        let .Some(jv) = json_get(pvals[i], "joint") else { fail anim_err("profiles.joint: required") }
+        let _ = cook_name(jv, "profiles.joint")?
+        if json_get(pvals[i], "tip") is .Some(tv) { let _ = cook_name(tv, "profiles.tip")? }
+        if json_get(pvals[i], "options") is .Some(ov) {
+            cook_keys_allowed(ov, "options", opt_allowed)?
+            let _ = cook_quat(ov, "basis")?
+            let _ = cook_vec3_or(ov, "point", [0.0; 3], -100000.0, 100000.0)?
+            if json_get(ov, "target") is .Some(tg) { let _ = cook_id(tg, "target")? }
+            let _ = cook_vec2_or(ov, "limits", [0.52, 0.29], 0.0, 1.5)?
+            let _ = cook_vec2_or(ov, "response", [12.0, 2.7], 0.05, 35.0)?
+            let _ = cook_scalar(ov, "noise", 0.016, 0.0, 0.25)?
+            let _ = cook_scalar(ov, "weight", 1.0, 0.0, 1.0)?
+            let _ = cook_flag(ov, "capture")?
+        }
+    }
+    let selection = match json_get(v, "actors") {
+        .Some(av) => {
+            let list = cook_unique_names(av, "actors", 1u64, 4096u64)?
+            for i in 0u64..list.len() { cook_need(pe_plugin.valid_id(list[i]), "actors", "invalid actor id")? }
+            list
+        }
+        .None => Vec.new<str>()
+    }
+    let limit = if selection.is_empty() { 4096u64 } else { selection.len() }
+    let steady = limit
+    let fade_ub = limit
+    let plan_extra = ""
+    if json_get(v, "plan") is .Some(plan) {
+        let pl_allowed: [str; 12] = ["owner", "anchor", "point", "keep", "slots", "changes", "interval", "fade", "margin", "radius", "pairs", "headingHistory"]
+        cook_keys_allowed(plan, "plan", pl_allowed)?
+        let .Some(owv) = json_get(plan, "owner") else { fail anim_err("plan.owner: required") }
+        let owner = cook_id(owv, "plan.owner")?
+        if json_get(plan, "anchor") is .Some(anc) { let _ = cook_id(anc, "plan.anchor")? }
+        let _ = cook_vec3_or(plan, "point", [0.0; 3], -100000.0, 100000.0)?
+        let slots = cook_count(plan, "slots", 12u64, 1u64, MAX_ATTENTION_SLOTS)?
+        let changes = cook_count(plan, "changes", 3u64, 1u64, MAX_ATTENTION_CHANGES)?
+        let interval = cook_count(plan, "interval", 12u64, 1u64, 240u64)?
+        let fade = cook_count(plan, "fade", 8u64, 1u64, 120u64)?
+        let _ = cook_scalar(plan, "margin", 1.25, 0.0, 100.0)?
+        let keep_lim = if slots < MAX_ATTENTION_KEEP { slots } else { MAX_ATTENTION_KEEP }
+        let keep = match json_get(plan, "keep") {
+            .Some(kv) => {
+                let kl = cook_unique_names(kv, "plan.keep", 0u64, keep_lim)?
+                for i in 0u64..kl.len() { cook_need(pe_plugin.valid_id(kl[i]), "plan.keep", "invalid actor id")? }
+                kl
+            }
+            .None => Vec.new<str>()
+        }
+        if !selection.is_empty() {
+            cook_need(str_vec_contains(selection.view_of(), owner), "plan", "owner and reserved actors must be selected")?
+            for i in 0u64..keep.len() {
+                cook_need(str_vec_contains(selection.view_of(), keep[i]), "plan", "owner and reserved actors must be selected")?
+            }
+        }
+        let _ = cook_flag(plan, "headingHistory")?
+        let radius = cook_scalar(plan, "radius", 0.0, 0.0, 100000.0)?
+        let pairs_len: u64 = 0u64
+        let reserved = keep.len()
+        if json_get(plan, "pairs") is .Some(prv) {
+            let .List { items: pitems } = prv else { fail anim_err("plan.pairs: expected array") }
+            cook_need(pitems.len() <= 2048u64, "plan.pairs", "exceeds limit")?
+            pairs_len = pitems.len()
+            cook_need(pairs_len == 0u64 || (slots >= 2u64 && changes >= 2u64), "plan.pairs", "pairs require at least two slots and two changes")?
+            let paired = pe_codec.SortedMap.new<bool>()
+            for i in 0u64..pitems.len() {
+                let .List { items: pair } = pitems[i] else { fail anim_err("plan.pairs: expected 2-element array") }
+                cook_need(pair.len() == 2u64, "plan.pairs", "expected 2 elements")?
+                let forced: u64 = 0u64
+                for k in 0u64..2u64 {
+                    let pname = cook_id(pair[k], "plan.pairs")?
+                    cook_need(selection.is_empty() || str_vec_contains(selection.view_of(), pname), "plan.pairs", "every actor must be selected")?
+                    cook_need(!paired.contains(pname), "plan.pairs", "each actor belongs to at most one pair")?
+                    let _ = paired.insert(pname.clone(), true)
+                    if str_vec_contains(keep.view_of(), pname) { forced += 1u64 }
+                }
+                if forced == 1u64 { reserved += 1u64 }
+            }
+        }
+        cook_need(reserved <= slots, "plan.keep", "reserved partners exceed slots")?
+        let rank_every = if interval > fade { interval } else { fade }
+        steady = if slots < limit { slots } else { limit }
+        let rem = slots - reserved
+        let ch_min = if changes < rem { changes } else { rem }
+        fade_ub = if slots + ch_min < limit { slots + ch_min } else { limit }
+        plan_extra = ",\"pairs\":${pairs_len},\"radiusM\":${json_fmt_f64(radius)},\"rankEveryTicks\":${rank_every},\"reserved\":${reserved}"
+    }
+    let products = Vec.new<CookProduct>()
+    if compile || probe.is_some() {
+        let req = cook_merge_json(v, std.json.Value.parse("{\"id\":null,\"kind\":null,\"version\":null,\"apply\":false}") catch { std.json.Bad { .. } => std.json.Value.Null }, 0u64)?
+        products.push(CookProduct { id: "request", mime: COOK_JSON_MIME, data: cook_canonical_json(req)? })
+    }
+    let report = "{\"assets\":${pk.len()},\"selected\":${selection.len()},\"resolveAtPreview\":${if selection.is_empty() { "true" } else { "false" }},\"shared\":${if shared { "true" } else { "false" }},\"staticChecksOnly\":true,\"steadyUpperBound\":${steady},\"fadeUpperBound\":${fade_ub}${plan_extra}}"
+    CookReply { report_json: move report, products: move products }
+}
+
+// ============================================================================
+// Top-Level Cooker Dispatcher (`cook/mod.rs::handle`)
+// ============================================================================
+
+pub fn cook_describe_json() -> str {
+    "{\"ok\":true,\"version\":1,\"id\":\"${PLUGIN_ID}\",\"presets\":{\"guide\":\"16-joint biped with paired feet and palms\",\"limb\":\"three-node point chain\",\"dialogue\":\"overlapping visemes\",\"cycles\":\"two fitted landmark tracks\",\"attention\":\"weighted gaze with a reserved slot\"},\"methods\":{\"describe\":{},\"create\":{},\"edit\":{},\"validate\":{},\"compile\":{},\"probe\":{}},\"documents\":{\"rig\":{\"maxJoints\":${MAX_RIG_JOINTS},\"maxChains\":${MAX_RIG_CHAINS}},\"speech\":{\"maxFrames\":${MAX_UTTERANCE_FRAMES}},\"motion\":{\"maxPages\":${MAX_LIBRARY_PAGES}},\"attention\":{\"maxSlots\":${MAX_ATTENTION_SLOTS}}}}"
+}
+
+pub fn cook_handle(
+    method: str,
+    args_json: str,
+    files: pe_codec.SortedMap<str>,
+) -> CookReply fails { AnimError } {
+    let args = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+        std.json.Bad { .. } => fail anim_err("args: invalid JSON")
+    }
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(fk) {
+            cook_need(fk == "source" || cook_is_motion_input(fk), "files", "expected source, samples, samples2 through samples7")?
+        }
+    }
+    if method == "describe" {
+        let empty_a: [str; 0] = []
+        cook_keys_allowed(args, "args", empty_a)?
+        cook_need(files.is_empty(), "files", "describe takes no files")?
+        return CookReply { report_json: cook_describe_json(), products: Vec.new<CookProduct>() }
+    }
+    if method == "create" {
+        let a: [str; 4] = ["source", "preset", "id", "patch"]
+        cook_keys_allowed(args, "args", a)?
+    } else if method == "edit" {
+        let a: [str; 4] = ["source", "expectedSha256", "patch", "replace"]
+        cook_keys_allowed(args, "args", a)?
+    } else if method == "validate" || method == "compile" {
+        let a: [str; 1] = ["source"]
+        cook_keys_allowed(args, "args", a)?
+    } else if method == "probe" {
+        let a14: [str; 14] = ["source", "effector", "target", "time", "velocity", "facing", "style", "action", "mandatory", "pages", "distance", "segment", "path", "slope"]
+        cook_keys_allowed(args, "args", a14)?
+    } else {
+        fail anim_err("unknown authoring method")
+    }
+
+    let inline = json_get(args, "source")
+    let supplied: Option<str> = if files.get_view("source") is .Some(s) { .Some(s.to_owned()) } else { .None }
+    cook_need(inline.is_none() || supplied.is_none(), "source", "supply exactly one source")?
+
+    let src = match supplied {
+        .Some(raw) => {
+            let rb: [u8] = raw
+            cook_need(rb.len() <= COOK_MAX_DOC, "source", "input exceeds byte limit")?
+            std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail anim_err("source: invalid JSON") }
+        }
+        .None => match inline {
+            .Some(iv) => iv
+            .None => if method == "create" {
+                let .Some(pv) = json_get(args, "preset") else { fail anim_err("preset: required") }
+                let pname = cook_name(pv, "preset")?
+                let pjson = cook_preset_json(pname)?
+                std.json.Value.parse(pjson) catch { std.json.Bad { .. } => fail anim_err("preset: parse error") }
+            } else {
+                fail anim_err("files.source is required")
+            }
+        }
+    }
+    let canon_before = cook_canonical_json(src)?
+    let sha_before = pe_codec.sha256_str(canon_before)
+
+    if method == "create" {
+        cook_need(!json_has(args, "preset") || (inline.is_none() && supplied.is_none()), "create", "choose preset or source")?
+        if json_get(args, "id") is .Some(idv) {
+            let id_json = cook_canonical_json(idv)?
+            let id_patch = std.json.Value.parse("{\"id\":${id_json}}") catch { std.json.Bad { .. } => std.json.Value.Null }
+            src = cook_merge_json(src, id_patch, 0u64)?
+        }
+    }
+    if method == "edit" {
+        cook_need(json_has(args, "patch") || json_has(args, "replace"), "edit", "supply patch or replace")?
+        if json_get(args, "expectedSha256") is .Some(ev) {
+            let exp = match ev { .Str { value } => value.clone(), _ => "" }
+            cook_need(exp == sha_before, "expectedSha256", "stale source")?
+        }
+    }
+    if method == "create" || method == "edit" {
+        if json_get(args, "patch") is .Some(pv) {
+            src = cook_merge_json(src, pv, 0u64)?
+        }
+        if json_get(args, "replace") is .Some(rv) {
+            let .List { items: ritems } = rv else { fail anim_err("replace: expected array") }
+            cook_need(ritems.len() <= 4096u64, "replace", "exceeds limit")?
+            let ra: [str; 2] = ["path", "value"]
+            for i in 0u64..ritems.len() {
+                cook_keys_allowed(ritems[i], "replace", ra)?
+                let .Some(.List { items: path_items }) = json_get(ritems[i], "path") else { fail anim_err("replace.path: required array") }
+                cook_need(path_items.len() >= 1u64 && path_items.len() <= 16u64, "replace.path", "expected 1..16 elements")?
+                let .Some(new_val) = json_get(ritems[i], "value") else { fail anim_err("replace.value is required") }
+                src = cook_replace_at(src, path_items.view_of(), 0u64, new_val)?
+            }
+        }
+    }
+
+    let ver = match json_get(src, "version") { .Some(vv) => cook_uint(vv, "version", 1u64, 1u64)?, .None => fail anim_err("version: expected version 1") }
+    let _ = ver
+    let .Some(id_val) = json_get(src, "id") else { fail anim_err("id: required") }
+    let label = cook_id(id_val, "id")?
+    let .Some(kind_val) = json_get(src, "kind") else { fail anim_err("kind: required") }
+    let kind = cook_name(kind_val, "kind")?
+    let doc_json = cook_canonical_json(src)?
+    let doc_bytes: [u8] = doc_json
+    cook_need(doc_bytes.len() <= COOK_MAX_DOC, "source", "document exceeds byte limit")?
+    let sha = pe_codec.sha256_str(doc_json)
+    let probe_opt: Option<std.json.Value> = if method == "probe" { .Some(args) } else { .None }
+    let do_compile = method == "compile"
+    let editing = method == "create" || method == "edit"
+
+    let reply = if kind == "rig" {
+        cook_rig(src, label, do_compile, probe_opt)?
+    } else if kind == "speech" {
+        cook_speech(src, label, do_compile, probe_opt, sha)?
+    } else if kind == "motion" {
+        cook_motion(src, label, do_compile, probe_opt, files, editing)?
+    } else if kind == "attention" {
+        cook_attention(src, do_compile, probe_opt)?
+    } else {
+        fail anim_err("kind: choose rig, speech, motion or attention")
+    }
+
+    let out_products = Vec.with_capacity<CookProduct>(reply.products.len() + 1u64)
+    if do_compile || editing {
+        out_products.push(CookProduct { id: "source", mime: COOK_JSON_MIME, data: doc_json })
+    }
+    for i in 0u64..reply.products.len() {
+        out_products.push(CookProduct {
+            id: reply.products[i].id.clone(),
+            mime: reply.products[i].mime.clone(),
+            data: reply.products[i].data.clone(),
+        })
+    }
+    // Inject sourceSha256, id, kind, version, method into report JSON object
+    let rb: [u8] = reply.report_json
+    let prefix = if rb.len() >= 2u64 { std.text.from_utf8_lossy(rb[0u64..(rb.len() - 1u64)]) } else { "{" }
+    let full_report = "${prefix},\"sourceSha256\":${json_esc(sha)},\"id\":${json_esc(label)},\"kind\":${json_esc(kind)},\"version\":1,\"method\":${json_esc(method)}}"
+    CookReply { report_json: move full_report, products: move out_products }
+}

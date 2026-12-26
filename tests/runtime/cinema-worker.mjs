@@ -61,20 +61,29 @@ const server=http.createServer(async(req,res)=>{
   try{
     const fail=()=>{res.writeHead(404);res.end()}
     if(!req.url.startsWith('/'+key+'/'))return fail()
-    const name=req.url.slice(key.length+2)
+    const [name,query]=req.url.slice(key.length+2).split('?')
     res.setHeader('Cache-Control','no-store')
     res.setHeader('Cross-Origin-Resource-Policy','same-origin')
     if(req.method==='POST'&&name==='readback'&&sink&&req.headers.origin===origin){
       const total=Number(req.headers['content-length'])
-      if(!Number.isSafeInteger(total)||total<=0||total>16777216||sink.offset+total>sink.limit)throw Error('invalid capture stripe')
-      const before=sink.offset
+      // Stripes that name their place can arrive together, the others follow each other.
+      const into=sink
+      const from=query===undefined?into.offset:Number(/^at=(\d+)$/.exec(query)?.[1])
+      const end=from+total
+      if(!Number.isSafeInteger(total)||total<=0||total>16777216||!(end<=into.limit)||
+        into.stripes.some(([a,b])=>from<b&&a<end))throw Error('invalid capture stripe')
+      into.stripes.push([from,end])
+      let at=from
       for await(const data of req){
-        if(sink.offset+data.length>before+total)throw Error('oversized capture stripe')
+        // The file is closed as soon as another stripe failed.
+        if(sink!==into)throw Error('late capture stripe')
+        if(at+data.length>end)throw Error('oversized capture stripe')
         let n=0
-        while(n<data.length)n+=fs.writeSync(sink.fd,data,n,data.length-n)
-        sink.offset+=data.length
+        while(n<data.length)n+=fs.writeSync(into.fd,data,n,data.length-n,at+n)
+        at+=data.length
+        into.offset+=data.length
       }
-      if(before+total!==sink.offset)throw Error('partial GPU capture')
+      if(at!==end)throw Error('partial GPU capture')
       step()
       res.writeHead(204);res.end();return
     }
@@ -157,7 +166,7 @@ try{
       const pixels=setup.width*setup.height
       const limit=msg.op==='masks'?pixels*4*msg.tags.length:msg.op==='interface'?pixels*4:msg.op==='plane'?pixels*16:msg.samples*8
       requireSpace(Math.max(limit*2,setup.width*setup.height*64))
-      sink={fd:fs.openSync(output,'w',0o600),limit,offset:0}
+      sink={fd:fs.openSync(output,'w',0o600),limit,offset:0,stripes:[]}
       steps=0;told=Date.now()
       try{
         report=await page.evaluate(async msg=>window.film[msg.op](msg),msg)

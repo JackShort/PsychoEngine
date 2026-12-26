@@ -1,0 +1,2150 @@
+/// Unified schema for `pe-cinema`: sequence documents, shots, keyframes/curves/layers,
+/// color grading (`Grade`/`Transform`/`Optics`), camera clip planes (`ClipPlanes`),
+/// horizon stabilization (`StabilizationControl`), framing fit (`FramingFit`), subject bindings,
+/// shot lights (`LightFixture`/`LightCue`), actor pose tracks (`PoseTrack`), audio cues & markers,
+/// portable scene representation (`CinemaScene`), and Venom v3 `@component` / `@state` /
+/// `@world_coord` compiler-checked derives.
+///
+/// 1:1 pure-Blood port of `plugins/cinema/src/{timeline,clip,stabilize,framing,lights,acting/controls}.rs`
+/// and `crates/world/src/{grading,sequence/*}.rs` (`HEAD f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+pub const CINEMA_HZ: u32 = 60u32
+pub const AUDIO_RATE: u64 = 48000u64
+pub const AUDIO_TICK_SAMPLES: u32 = 800u32
+pub const MAX_PLAY_TICKS: u32 = 2_160_000u32
+pub const MAX_DAMPING_FRAMES: u32 = 24u32
+pub const MAX_PARAMS: u64 = 64u64
+pub const MAX_FIXTURES_REALTIME: u64 = 16u64
+pub const MAX_CUES_REALTIME: u64 = 32u64
+pub const CHECKPOINT_STEP: u32 = 120u32
+pub const CHECKPOINT_LIMIT: u64 = 2_147_483_648u64          // 2 GiB
+pub const CHECKPOINT_SHARE: u64 = 1_610_612_736u64          // 1.5 GiB
+pub const MAX_MOVING_SAMPLES: u64 = 44_739_242u64           // (1 << 30) / 24 bytes
+pub const LEAD_TICKS: u32 = 480u32
+pub const STRETCH_TICKS: u32 = 1800u32
+pub const FILM_KNEE: f32 = 0.48f32
+pub const NEUTRAL_KNEE: f32 = 0.72f32
+pub const MAX_HEADROOM: f32 = 64.0f32
+
+pub const COMP_CAMERA_RIG: str = "cinema.CameraRig"
+pub const COMP_CLIP_PLANES: str = "cinema.ClipPlanes"
+pub const COMP_STABILIZATION: str = "cinema.Stabilization"
+pub const COMP_GRADE: str = "cinema.Grade"
+pub const COMP_LIGHT_FIXTURE: str = "cinema.LightFixture"
+
+pub fn known_bus(name: str) -> bool {
+    name == "master" || name == "music" || name == "sfx" || name == "ambience" || name == "voice" || name == "ui"
+}
+
+pub fn known_sub_bus(name: str) -> bool {
+    name == "music" || name == "sfx" || name == "ambience" || name == "voice" || name == "ui"
+}
+
+pub fn all_buses() -> [str; 6] {
+    ["master", "music", "sfx", "ambience", "voice", "ui"]
+}
+
+pub fn known_socket(name: str) -> bool {
+    name == "root" || name == "center" || name == "top"
+}
+
+@deterministic
+pub fn default_crop() -> [f64; 4] { [0.0, 0.0, 1.0, 1.0] }
+
+@deterministic
+pub fn default_safe() -> [f64; 4] { [0.05, 0.05, 0.95, 0.95] }
+
+@deterministic
+pub fn valid_rect(r: [f64; 4]) -> bool {
+    let l = r[0u64]
+    let t = r[1u64]
+    let ri = r[2u64]
+    let b = r[3u64]
+    std.f64.is_finite(l) && std.f64.is_finite(t) && std.f64.is_finite(ri) && std.f64.is_finite(b)
+        && l >= 0.0 && t >= 0.0 && ri <= 1.0 && b <= 1.0 && l < ri && t < b
+}
+
+@deterministic
+pub fn crop_midpoint(r: [f64; 4]) -> pe_math.DVec2 {
+    let l = r[0u64]
+    let t = r[1u64]
+    let ri = r[2u64]
+    let b = r[3u64]
+    pe_math.DVec2 { x: (0.5 - l) / (ri - l), y: (0.5 - t) / (b - t) }
+}
+
+// ============================================================================
+// Venom v3 `@world_coord`, `@state`, and `@component` Compiler-Checked Derives
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed cinema frames.
+/// `@derive(std.WorldCoord)` synthesizes `std.WorldCoord.shift_frame(mut anchor, delta)`
+/// shifting every `std.WorldPos` field so no camera keyframe, rig, target, light,
+/// or dolly rail coordinate can be missed on floating-origin rebase.
+/// `@derive(std.State)` synthesizes canonical binary `snapshot`/`restore`/`state_hash`.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct CinemaWorldAnchor {
+    pub frame: std.WorldPos
+    pub camera_eye: std.WorldPos
+    pub camera_target: std.WorldPos
+    pub keyframe_eyes: Vec<std.WorldPos>
+    pub keyframe_targets: Vec<std.WorldPos>
+    pub light_positions: Vec<std.WorldPos>
+    pub light_targets: Vec<std.WorldPos>
+    pub rail_waypoints: Vec<std.WorldPos>
+}
+
+pub fn CinemaWorldAnchor.zero() -> CinemaWorldAnchor {
+    CinemaWorldAnchor {
+        frame: std.WorldPos.zero()
+        camera_eye: std.WorldPos.zero()
+        camera_target: std.WorldPos.zero()
+        keyframe_eyes: Vec.new<std.WorldPos>()
+        keyframe_targets: Vec.new<std.WorldPos>()
+        light_positions: Vec.new<std.WorldPos>()
+        light_targets: Vec.new<std.WorldPos>()
+        rail_waypoints: Vec.new<std.WorldPos>()
+    }
+}
+
+pub fn CinemaWorldAnchor.clone_anchor(a: CinemaWorldAnchor) -> CinemaWorldAnchor {
+    let ke = Vec.with_capacity<std.WorldPos>(a.keyframe_eyes.len())
+    for i in 0u64..a.keyframe_eyes.len() { ke.push(a.keyframe_eyes[i]) }
+    let kt = Vec.with_capacity<std.WorldPos>(a.keyframe_targets.len())
+    for i in 0u64..a.keyframe_targets.len() { kt.push(a.keyframe_targets[i]) }
+    let lp = Vec.with_capacity<std.WorldPos>(a.light_positions.len())
+    for i in 0u64..a.light_positions.len() { lp.push(a.light_positions[i]) }
+    let lt = Vec.with_capacity<std.WorldPos>(a.light_targets.len())
+    for i in 0u64..a.light_targets.len() { lt.push(a.light_targets[i]) }
+    let rw = Vec.with_capacity<std.WorldPos>(a.rail_waypoints.len())
+    for i in 0u64..a.rail_waypoints.len() { rw.push(a.rail_waypoints[i]) }
+    CinemaWorldAnchor {
+        frame: a.frame
+        camera_eye: a.camera_eye
+        camera_target: a.camera_target
+        keyframe_eyes: move ke
+        keyframe_targets: move kt
+        light_positions: move lp
+        light_targets: move lt
+        rail_waypoints: move rw
+    }
+}
+
+/// Compiler-checked `@component` & `@world_coord` descriptor for `cinema.CameraRig`.
+@derive(Eq, Show, std.Component, std.WorldCoord)
+pub struct CinemaCameraRigMeta {
+    pub eye: std.WorldPos
+    pub target: std.WorldPos
+    pub focal_mm: f32
+    pub sensor_mm: f32
+    pub aperture: f32
+    pub focus_meters: f32
+    pub shutter_deg: f32
+    pub roll_rad: f32
+}
+
+/// Compiler-checked `@component` descriptor for `cinema.ClipPlanes`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct CinemaClipPlanesMeta {
+    pub near_meters: f32
+    pub far_meters: f32
+    pub enabled: bool
+}
+
+/// Compiler-checked `@component` descriptor for `cinema.Stabilization`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct CinemaStabilizationMeta {
+    pub version: u32
+    pub transport_mode: bool
+    pub up_x: f32
+    pub up_y: f32
+    pub up_z: f32
+}
+
+/// Compiler-checked `@component` descriptor for `cinema.Grade`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct CinemaGradeMeta {
+    pub curve_code: u32
+    pub stops: f32
+    pub contrast: f32
+    pub saturation: f32
+    pub gamma: f32
+    pub vignette: f32
+    pub bloom: f32
+    pub bloom_threshold: f32
+    pub sharpen: f32
+    pub grain: f32
+}
+
+/// Compiler-checked `@component` & `@world_coord` descriptor for `cinema.LightFixture`.
+@derive(Eq, Show, std.Component, std.WorldCoord)
+pub struct CinemaLightMeta {
+    pub position: std.WorldPos
+    pub target: std.WorldPos
+    pub lumens: f32
+    pub radius: f32
+    pub scattering: f32
+    pub inner_deg: f32
+    pub outer_deg: f32
+    pub camera_relative: bool
+}
+
+// ============================================================================
+// Curves, Keyframes, Layers & Tracks (`timeline.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CurveMode {
+    Hold
+    Linear
+    Cubic
+}
+
+pub fn CurveMode.name(m: CurveMode) -> str {
+    match m {
+        .Hold => "hold"
+        .Linear => "linear"
+        .Cubic => "cubic"
+    }
+}
+
+pub fn CurveMode.from_str(s: str) -> CurveMode fails { CinemaError } {
+    if s == "hold" || s == "step" { return .Hold }
+    if s == "linear" { return .Linear }
+    if s == "cubic" { return .Cubic }
+    fail cin_err("unknown interpolation mode ${s}")
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackNumber {
+    Scalar { v: f64 }
+    Pair { v: [f64; 2] }
+    Vector { v: [f64; 3] }
+    Rotation { v: [f64; 4] }
+}
+
+@deterministic
+@inline
+pub fn TrackNumber.dim(n: TrackNumber) -> u8 {
+    match n {
+        .Scalar { .. } => 1u8
+        .Pair { .. } => 2u8
+        .Vector { .. } => 3u8
+        .Rotation { .. } => 4u8
+    }
+}
+
+@deterministic
+@inline
+pub fn TrackNumber.unpack(n: TrackNumber) -> DVec4 {
+    match n {
+        .Scalar { v } => DVec4.splat(v)
+        .Pair { v } => DVec4 { x: v[0u64], y: v[1u64], z: 0.0, w: 0.0 }
+        .Vector { v } => DVec4 { x: v[0u64], y: v[1u64], z: v[2u64], w: 0.0 }
+        .Rotation { v } => DVec4.from_array(v)
+    }
+}
+
+pub fn TrackNumber.to_json(n: TrackNumber) -> std.json.Value {
+    match n {
+        .Scalar { v } => jf64(v)
+        .Pair { v } => jvec2_f64(v)
+        .Vector { v } => jvec3_f64(v)
+        .Rotation { v } => jvec4_f64(v)
+    }
+}
+
+pub fn TrackNumber.from_json(val: std.json.Value) -> TrackNumber fails { CinemaError } {
+    match val {
+        .Number { .. } => {
+            let .Some(x) = val.as_f64() else { fail cin_err("invalid numeric track value") }
+            TrackNumber.Scalar { v: x }
+        }
+        .List { items } => {
+            let n = items.len()
+            if n == 2u64 {
+                let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+                let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+                return TrackNumber.Pair { v: [a, b] }
+            }
+            if n == 3u64 {
+                let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+                let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+                let c = items[2u64].as_f64().unwrap_or(std.f64.NAN)
+                return TrackNumber.Vector { v: [a, b, c] }
+            }
+            if n == 4u64 {
+                let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+                let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+                let c = items[2u64].as_f64().unwrap_or(std.f64.NAN)
+                let d = items[3u64].as_f64().unwrap_or(std.f64.NAN)
+                return TrackNumber.Rotation { v: [a, b, c, d] }
+            }
+            fail cin_err("track vector must have 2, 3, or 4 components")
+        }
+        _ => fail cin_err("expected number or numeric array for track value")
+    }
+}
+
+@derive(Eq, Show)
+pub struct Key {
+    pub frame: u32
+    pub value: TrackNumber
+    pub interpolation: Option<CurveMode>
+    pub in_tangent: Option<TrackNumber>
+    pub out_tangent: Option<TrackNumber>
+}
+
+pub fn Key.simple(frame: u32, value: TrackNumber) -> Key {
+    Key { frame, value, interpolation: .None, in_tangent: .None, out_tangent: .None }
+}
+
+pub fn Key.clone_key(k: Key) -> Key {
+    Key { frame: k.frame, value: k.value, interpolation: k.interpolation, in_tangent: k.in_tangent, out_tangent: k.out_tangent }
+}
+
+pub fn Key.to_json(k: Key) -> std.json.Value {
+    let o = JObj.new()
+    o.put("frame", ju32(k.frame))
+    o.put("value", k.value.to_json())
+    if k.interpolation is .Some(m) { o.put("interpolation", jstr(m.name())) }
+    if k.in_tangent is .Some(t) { o.put("inTangent", t.to_json()) }
+    if k.out_tangent is .Some(t) { o.put("outTangent", t.to_json()) }
+    o.build()
+}
+
+pub fn Key.from_json(v: std.json.Value) -> Key fails { CinemaError } {
+    check_unknown_fields(v, ["frame", "value", "interpolation", "inTangent", "outTangent"], "key")?
+    let frame = jread_u32(v, "frame", 0u32, "key")?
+    if !jhas(v, "frame") { fail cin_err("key missing frame") }
+    let .Some(val_j) = jget(v, "value") else { fail cin_err("key missing value") }
+    let value = TrackNumber.from_json(val_j)?
+    let interpolation: Option<CurveMode> = match jread_opt_str(v, "interpolation", "key")? {
+        .Some(s) => .Some(CurveMode.from_str(s)?)
+        .None => .None
+    }
+    let in_tangent: Option<TrackNumber> = match jget(v, "inTangent") {
+        .Some(.Null) | .None => .None
+        .Some(tv) => .Some(TrackNumber.from_json(tv)?)
+    }
+    let out_tangent: Option<TrackNumber> = match jget(v, "outTangent") {
+        .Some(.Null) | .None => .None
+        .Some(tv) => .Some(TrackNumber.from_json(tv)?)
+    }
+    Key { frame, value, interpolation, in_tangent, out_tangent }
+}
+
+@derive(Eq, Show)
+pub struct AdditiveLayer {
+    pub weight: f64
+    pub interpolation: CurveMode
+    pub keys: Vec<Key>
+}
+
+pub fn AdditiveLayer.clone_layer(l: AdditiveLayer) -> AdditiveLayer {
+    let ks = Vec.with_capacity<Key>(l.keys.len())
+    for i in 0u64..l.keys.len() { ks.push(l.keys[i].clone_key()) }
+    AdditiveLayer { weight: l.weight, interpolation: l.interpolation, keys: move ks }
+}
+
+pub fn AdditiveLayer.from_json(v: std.json.Value) -> AdditiveLayer fails { CinemaError } {
+    check_unknown_fields(v, ["weight", "interpolation", "keys"], "additiveLayer")?
+    if !jhas(v, "weight") { fail cin_err("additive layer missing weight") }
+    let weight = jread_f64(v, "weight", 0.0, "additiveLayer")?
+    let interpolation: CurveMode = match jread_opt_str(v, "interpolation", "additiveLayer")? {
+        .Some(s) => CurveMode.from_str(s)?
+        .None => .Linear
+    }
+    let .Some(kj) = jget(v, "keys") else { fail cin_err("additive layer missing keys") }
+    let keys = Vec.new<Key>()
+    match kj {
+        .List { items } => {
+            for i in 0u64..items.len() { keys.push(Key.from_json(items[i])?) }
+        }
+        _ => fail cin_err("additive layer keys must be an array")
+    }
+    AdditiveLayer { weight, interpolation, keys: move keys }
+}
+
+@derive(Eq, Show)
+pub struct Curve {
+    pub interpolation: CurveMode
+    pub keys: Vec<Key>
+    pub additive: Vec<AdditiveLayer>
+}
+
+pub fn Curve.clone_curve(c: Curve) -> Curve {
+    let ks = Vec.with_capacity<Key>(c.keys.len())
+    for i in 0u64..c.keys.len() { ks.push(c.keys[i].clone_key()) }
+    let ads = Vec.with_capacity<AdditiveLayer>(c.additive.len())
+    for i in 0u64..c.additive.len() { ads.push(c.additive[i].clone_layer()) }
+    Curve { interpolation: c.interpolation, keys: move ks, additive: move ads }
+}
+
+pub fn Curve.to_json(c: Curve) -> std.json.Value {
+    let o = JObj.new()
+    o.put("interpolation", jstr(c.interpolation.name()))
+    let ks = Vec.with_capacity<std.json.Value>(c.keys.len())
+    for i in 0u64..c.keys.len() { ks.push(c.keys[i].to_json()) }
+    o.put("keys", jlist(move ks))
+    if !c.additive.is_empty() {
+        let ads = Vec.with_capacity<std.json.Value>(c.additive.len())
+        for i in 0u64..c.additive.len() {
+            let lo = JObj.new()
+            lo.put("weight", jf64(c.additive[i].weight))
+            lo.put("interpolation", jstr(c.additive[i].interpolation.name()))
+            let lks = Vec.with_capacity<std.json.Value>(c.additive[i].keys.len())
+            for j in 0u64..c.additive[i].keys.len() { lks.push(c.additive[i].keys[j].to_json()) }
+            lo.put("keys", jlist(move lks))
+            ads.push(lo.build())
+        }
+        o.put("additive", jlist(move ads))
+    }
+    o.build()
+}
+
+pub fn Curve.from_json(v: std.json.Value) -> Curve fails { CinemaError } {
+    check_unknown_fields(v, ["interpolation", "keys", "additive"], "curve")?
+    let interpolation: CurveMode = match jread_opt_str(v, "interpolation", "curve")? {
+        .Some(s) => CurveMode.from_str(s)?
+        .None => .Linear
+    }
+    let .Some(kj) = jget(v, "keys") else { fail cin_err("curve missing keys") }
+    let keys = Vec.new<Key>()
+    match kj {
+        .List { items } => {
+            for i in 0u64..items.len() { keys.push(Key.from_json(items[i])?) }
+        }
+        _ => fail cin_err("curve keys must be an array")
+    }
+    let additive = Vec.new<AdditiveLayer>()
+    if jget(v, "additive") is .Some(aj) {
+        match aj {
+            .Null => {}
+            .List { items } => {
+                for i in 0u64..items.len() { additive.push(AdditiveLayer.from_json(items[i])?) }
+            }
+            _ => fail cin_err("curve additive must be an array")
+        }
+    }
+    Curve { interpolation, keys: move keys, additive: move additive }
+}
+
+@derive(Eq, Show)
+pub enum Track {
+    Constant { value: TrackNumber }
+    Animated { curve: Curve }
+}
+
+pub fn Track.clone_track(t: Track) -> Track {
+    match t {
+        .Constant { value } => Track.Constant { value }
+        .Animated { curve } => Track.Animated { curve: curve.clone_curve() }
+    }
+}
+
+pub fn Track.to_json(t: Track) -> std.json.Value {
+    match t {
+        .Constant { value } => value.to_json()
+        .Animated { curve } => curve.to_json()
+    }
+}
+
+pub fn Track.from_json(v: std.json.Value) -> Track fails { CinemaError } {
+    match v {
+        .Object { .. } => Track.Animated { curve: Curve.from_json(v)? }
+        _ => Track.Constant { value: TrackNumber.from_json(v)? }
+    }
+}
+
+/// Shift all 3D world-space keyframe values in a track by `delta` metres (floating-origin rebase).
+/// Tangents are derivatives and remain invariant under translation.
+@deterministic
+pub fn Track.shift_world_in_place(mut t: Track, delta: pe_math.DVec3) {
+    let cur = std.mem.replace(mut t, Track.Constant { value: TrackNumber.Scalar { v: 0.0 } })
+    match move cur {
+        .Constant { value } => {
+            let shifted = match value {
+                .Vector { v } => TrackNumber.Vector { v: [v[0u64] + delta.x, v[1u64] + delta.y, v[2u64] + delta.z] }
+                other => other
+            }
+            t = Track.Constant { value: shifted }
+        }
+        .Animated { curve } => {
+            for i in 0u64..curve.keys.len() {
+                match curve.keys[i].value {
+                    .Vector { v } => {
+                        curve.keys[i].value = TrackNumber.Vector { v: [v[0u64] + delta.x, v[1u64] + delta.y, v[2u64] + delta.z] }
+                    }
+                    _ => {}
+                }
+            }
+            t = Track.Animated { curve: move curve }
+        }
+    }
+}
+
+// ============================================================================
+// Color Grading & Display Transform (`crates/world/src/grading.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum GradeCurve {
+    Film
+    Neutral
+    Linear
+}
+
+pub fn GradeCurve.name(c: GradeCurve) -> str {
+    match c {
+        .Film => "film"
+        .Neutral => "neutral"
+        .Linear => "linear"
+    }
+}
+
+pub fn GradeCurve.from_str(s: str) -> GradeCurve fails { CinemaError } {
+    if s == "film" { return .Film }
+    if s == "neutral" { return .Neutral }
+    if s == "linear" { return .Linear }
+    fail cin_err("unknown grade curve ${s}")
+}
+
+@derive(Copy, Eq, Show)
+pub struct AutoExposure {
+    pub key: f32
+    pub min_exposure: f32
+    pub max_exposure: f32
+    pub speed: f32
+}
+
+@deterministic
+pub fn AutoExposure.default() -> AutoExposure {
+    AutoExposure { key: 0.18f32, min_exposure: 0.25f32, max_exposure: 4.0f32, speed: 2.2f32 }
+}
+
+pub fn AutoExposure.validate(ae: AutoExposure) fails { CinemaError } {
+    check_f32_range("autoExposure.key", ae.key, 0.02f32, 1.0f32)?
+    check_f32_range("autoExposure.minExposure", ae.min_exposure, 0.01f32, 16.0f32)?
+    check_f32_range("autoExposure.maxExposure", ae.max_exposure, 0.01f32, 64.0f32)?
+    if ae.min_exposure > ae.max_exposure {
+        fail cin_err("autoExposure.minExposure must not exceed maxExposure")
+    }
+    check_f32_range("autoExposure.speed", ae.speed, 0.05f32, 30.0f32)?
+}
+
+@deterministic
+pub fn AutoExposure.blend(a: AutoExposure, b: AutoExposure, t: f32) -> AutoExposure {
+    let omt = 1.0f32 - t
+    AutoExposure {
+        key: a.key * omt + b.key * t
+        min_exposure: a.min_exposure * omt + b.min_exposure * t
+        max_exposure: a.max_exposure * omt + b.max_exposure * t
+        speed: a.speed * omt + b.speed * t
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionBlur {
+    pub shutter_angle: f32
+    pub max_radius_px: f32
+}
+
+@deterministic
+pub fn MotionBlur.default() -> MotionBlur {
+    MotionBlur { shutter_angle: 180.0f32, max_radius_px: 24.0f32 }
+}
+
+pub fn MotionBlur.validate(mb: MotionBlur) fails { CinemaError } {
+    check_f32_range("motionBlur.shutterAngle", mb.shutter_angle, 0.0f32, 360.0f32)?
+    check_f32_range("motionBlur.maxRadiusPx", mb.max_radius_px, 0.0f32, 64.0f32)?
+}
+
+@deterministic
+pub fn MotionBlur.blend(a: MotionBlur, b: MotionBlur, t: f32) -> MotionBlur {
+    let omt = 1.0f32 - t
+    MotionBlur {
+        shutter_angle: a.shutter_angle * omt + b.shutter_angle * t
+        max_radius_px: a.max_radius_px * omt + b.max_radius_px * t
+    }
+}
+
+@derive(Eq, Show)
+pub struct Grade {
+    pub curve: GradeCurve
+    pub stops: f32
+    pub white_balance: [f32; 3]
+    pub contrast: f32
+    pub saturation: f32
+    pub lift: [f32; 3]
+    pub gain: [f32; 3]
+    pub gamma: f32
+    pub vignette: f32
+    pub bloom: f32
+    pub bloom_threshold: f32
+    pub sharpen: f32
+    pub grain: f32
+    pub auto_exposure: Option<AutoExposure>
+    pub motion_blur: Option<MotionBlur>
+}
+
+@deterministic
+pub fn Grade.default() -> Grade {
+    Grade {
+        curve: .Film
+        stops: 0.0f32
+        white_balance: [1.0f32, 1.0f32, 1.0f32]
+        contrast: 1.0f32
+        saturation: 1.0f32
+        lift: [0.0f32, 0.0f32, 0.0f32]
+        gain: [1.0f32, 1.0f32, 1.0f32]
+        gamma: 1.0f32
+        vignette: 1.0f32
+        bloom: 0.129f32
+        bloom_threshold: 0.884f32
+        sharpen: 0.234f32
+        grain: 1.0f32
+        auto_exposure: .None
+        motion_blur: .None
+    }
+}
+
+priv fn check_f32_range(field: str, v: f32, lo: f32, hi: f32) fails { CinemaError } {
+    if !std.f32.is_finite(v) || v < lo || v > hi {
+        fail cin_err("${field} must be finite in [${lo}, ${hi}]")
+    }
+}
+
+pub fn Grade.validate(g: Grade) fails { CinemaError } {
+    for i in 0u64..3u64 {
+        check_f32_range("whiteBalance", g.white_balance[i], 0.05f32, 8.0f32)?
+        check_f32_range("gain", g.gain[i], 0.0f32, 8.0f32)?
+        check_f32_range("lift", g.lift[i], -1.0f32, 1.0f32)?
+    }
+    check_f32_range("stops", g.stops, -10.0f32, 10.0f32)?
+    check_f32_range("contrast", g.contrast, 0.0f32, 3.0f32)?
+    check_f32_range("saturation", g.saturation, 0.0f32, 3.0f32)?
+    check_f32_range("gamma", g.gamma, 0.2f32, 5.0f32)?
+    check_f32_range("vignette", g.vignette, 0.0f32, 4.0f32)?
+    check_f32_range("bloom", g.bloom, 0.0f32, 4.0f32)?
+    check_f32_range("bloomThreshold", g.bloom_threshold, 0.0f32, 256.0f32)?
+    check_f32_range("sharpen", g.sharpen, 0.0f32, 1.0f32)?
+    check_f32_range("grain", g.grain, 0.0f32, 16.0f32)?
+    if g.auto_exposure is .Some(ae) { ae.validate()? }
+    if g.motion_blur is .Some(mb) { mb.validate()? }
+}
+
+@deterministic
+pub fn Grade.clone_grade(g: Grade) -> Grade {
+    Grade {
+        curve: g.curve, stops: g.stops, white_balance: g.white_balance, contrast: g.contrast,
+        saturation: g.saturation, lift: g.lift, gain: g.gain, gamma: g.gamma,
+        vignette: g.vignette, bloom: g.bloom, bloom_threshold: g.bloom_threshold,
+        sharpen: g.sharpen, grain: g.grain, auto_exposure: g.auto_exposure, motion_blur: g.motion_blur
+    }
+}
+
+@deterministic
+pub fn Grade.blend(a: Grade, b: Grade, t: f32) -> Grade {
+    if a == b || t <= 0.0f32 { return a.clone_grade() }
+    if a.curve != b.curve || t >= 1.0f32 { return b.clone_grade() }
+    let omt = 1.0f32 - t
+    let ae: Option<AutoExposure> = match (a.auto_exposure, b.auto_exposure) {
+        (.Some(x), .Some(y)) => .Some(AutoExposure.blend(x, y, t))
+        (x, y) => if t < 0.5f32 { x } else { y }
+    }
+    let mb: Option<MotionBlur> = match (a.motion_blur, b.motion_blur) {
+        (.Some(x), .Some(y)) => .Some(MotionBlur.blend(x, y, t))
+        (x, y) => if t < 0.5f32 { x } else { y }
+    }
+    Grade {
+        curve: a.curve
+        stops: a.stops * omt + b.stops * t
+        white_balance: [
+            a.white_balance[0u64] * omt + b.white_balance[0u64] * t,
+            a.white_balance[1u64] * omt + b.white_balance[1u64] * t,
+            a.white_balance[2u64] * omt + b.white_balance[2u64] * t,
+        ]
+        contrast: a.contrast * omt + b.contrast * t
+        saturation: a.saturation * omt + b.saturation * t
+        lift: [
+            a.lift[0u64] * omt + b.lift[0u64] * t,
+            a.lift[1u64] * omt + b.lift[1u64] * t,
+            a.lift[2u64] * omt + b.lift[2u64] * t,
+        ]
+        gain: [
+            a.gain[0u64] * omt + b.gain[0u64] * t,
+            a.gain[1u64] * omt + b.gain[1u64] * t,
+            a.gain[2u64] * omt + b.gain[2u64] * t,
+        ]
+        gamma: a.gamma * omt + b.gamma * t
+        vignette: a.vignette * omt + b.vignette * t
+        bloom: a.bloom * omt + b.bloom * t
+        bloom_threshold: a.bloom_threshold * omt + b.bloom_threshold * t
+        sharpen: a.sharpen * omt + b.sharpen * t
+        grain: a.grain * omt + b.grain * t
+        auto_exposure: ae
+        motion_blur: mb
+    }
+}
+
+pub fn Grade.to_json(g: Grade) -> std.json.Value {
+    let o = JObj.new()
+    o.put("curve", jstr(g.curve.name()))
+    o.put("stops", jf32(g.stops))
+    o.put("whiteBalance", jvec3_f32(g.white_balance))
+    o.put("contrast", jf32(g.contrast))
+    o.put("saturation", jf32(g.saturation))
+    o.put("lift", jvec3_f32(g.lift))
+    o.put("gain", jvec3_f32(g.gain))
+    o.put("gamma", jf32(g.gamma))
+    o.put("vignette", jf32(g.vignette))
+    o.put("bloom", jf32(g.bloom))
+    o.put("bloomThreshold", jf32(g.bloom_threshold))
+    o.put("sharpen", jf32(g.sharpen))
+    o.put("grain", jf32(g.grain))
+    if g.auto_exposure is .Some(ae) {
+        let ao = JObj.new()
+        ao.put("key", jf32(ae.key))
+        ao.put("minExposure", jf32(ae.min_exposure))
+        ao.put("maxExposure", jf32(ae.max_exposure))
+        ao.put("speed", jf32(ae.speed))
+        o.put("autoExposure", ao.build())
+    }
+    if g.motion_blur is .Some(mb) {
+        let mo = JObj.new()
+        mo.put("shutterAngle", jf32(mb.shutter_angle))
+        mo.put("maxRadiusPx", jf32(mb.max_radius_px))
+        o.put("motionBlur", mo.build())
+    }
+    o.build()
+}
+
+pub fn Grade.from_json(v: std.json.Value) -> Grade fails { CinemaError } {
+    check_unknown_fields(v, [
+        "curve", "stops", "whiteBalance", "contrast", "saturation",
+        "lift", "gain", "gamma", "vignette", "bloom", "bloomThreshold",
+        "sharpen", "grain", "autoExposure", "motionBlur",
+    ], "grade")?
+    let base = Grade.default()
+    let curve = match jread_opt_str(v, "curve", "grade")? {
+        .Some(s) => GradeCurve.from_str(s)?
+        .None => base.curve
+    }
+    let ae: Option<AutoExposure> = match jget(v, "autoExposure") {
+        .None | .Some(.Null) => .None
+        .Some(av) => {
+            check_unknown_fields(av, ["key", "minExposure", "maxExposure", "speed"], "grade.autoExposure")?
+            let d = AutoExposure.default()
+            .Some(AutoExposure {
+                key: jread_f32(av, "key", d.key, "grade.autoExposure")?
+                min_exposure: jread_f32(av, "minExposure", d.min_exposure, "grade.autoExposure")?
+                max_exposure: jread_f32(av, "maxExposure", d.max_exposure, "grade.autoExposure")?
+                speed: jread_f32(av, "speed", d.speed, "grade.autoExposure")?
+            })
+        }
+    }
+    let mb: Option<MotionBlur> = match jget(v, "motionBlur") {
+        .None | .Some(.Null) => .None
+        .Some(mv) => {
+            check_unknown_fields(mv, ["shutterAngle", "maxRadiusPx"], "grade.motionBlur")?
+            let d = MotionBlur.default()
+            .Some(MotionBlur {
+                shutter_angle: jread_f32(mv, "shutterAngle", d.shutter_angle, "grade.motionBlur")?
+                max_radius_px: jread_f32(mv, "maxRadiusPx", d.max_radius_px, "grade.motionBlur")?
+            })
+        }
+    }
+    Grade {
+        curve
+        stops: jread_f32(v, "stops", base.stops, "grade")?
+        white_balance: jread_vec3_f32(v, "whiteBalance", base.white_balance, "grade")?
+        contrast: jread_f32(v, "contrast", base.contrast, "grade")?
+        saturation: jread_f32(v, "saturation", base.saturation, "grade")?
+        lift: jread_vec3_f32(v, "lift", base.lift, "grade")?
+        gain: jread_vec3_f32(v, "gain", base.gain, "grade")?
+        gamma: jread_f32(v, "gamma", base.gamma, "grade")?
+        vignette: jread_f32(v, "vignette", base.vignette, "grade")?
+        bloom: jread_f32(v, "bloom", base.bloom, "grade")?
+        bloom_threshold: jread_f32(v, "bloomThreshold", base.bloom_threshold, "grade")?
+        sharpen: jread_f32(v, "sharpen", base.sharpen, "grade")?
+        grain: jread_f32(v, "grain", base.grain, "grade")?
+        auto_exposure: ae
+        motion_blur: mb
+    }
+}
+
+@derive(Eq, Show)
+pub struct GradeTransform {
+    pub params: [pe_math.Vec4; 5]
+}
+
+@deterministic
+pub fn GradeTransform.clone_tr(tr: GradeTransform) -> GradeTransform {
+    GradeTransform { params: tr.params }
+}
+
+@deterministic
+@inline
+pub fn luma_f32(rgb: pe_math.Vec3) -> f32 {
+    rgb.dot(pe_math.Vec3 { x: 0.2126f32, y: 0.7152f32, z: 0.0722f32 })
+}
+
+@deterministic
+@inline
+pub fn srgb_extended(v_in: f32) -> f32 {
+    let v = pe_math.f32_max(v_in, 0.0f32)
+    if v <= 0.0031308f32 {
+        12.92f32 * v
+    } else {
+        1.055f32 * f32_powf(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+@deterministic
+@inline
+pub fn srgb_f32(v: f32) -> f32 {
+    srgb_extended(pe_math.f32_clamp(v, 0.0f32, 1.0f32))
+}
+
+@deterministic
+@inline
+pub fn film_highlight(raw: f32, headroom: f32) -> f32 {
+    let e = pe_math.f32_max(raw - FILM_KNEE, 0.0f32)
+    let t = e / (e + 0.5f32 * headroom)
+    t * t
+}
+
+@deterministic
+pub fn Grade.compile(g: Grade) -> GradeTransform {
+    let film = g.curve == .Film
+    let code = match g.curve {
+        .Film => 0.0f32
+        .Neutral => 1.0f32
+        .Linear => 2.0f32
+    }
+    let gain_mul = if film {
+        pe_math.Vec3 { x: 1.014f32, y: 1.006f32, z: 0.987f32 }
+    } else {
+        pe_math.Vec3.one()
+    }
+    let gain = pe_math.Vec3.from_array(g.gain).mul(gain_mul)
+    let lift_add = if film {
+        pe_math.Vec3 { x: 0.002f32, y: 0.004f32, z: 0.009f32 }
+    } else {
+        pe_math.Vec3.zero()
+    }
+    let lift = pe_math.Vec3.from_array(g.lift).add(lift_add)
+    let exp_factor = f32_exp2(g.stops) * (if film { 0.87f32 } else { 1.0f32 })
+    let balance = pe_math.Vec3.from_array(g.white_balance).scale(exp_factor)
+    let saturation = g.saturation * (if film { 1.018f32 } else { 1.0f32 })
+    let ae_flag = if g.auto_exposure is .Some(_) { 1.0f32 } else { 0.0f32 }
+    GradeTransform {
+        params: [
+            balance.extend(code),
+            gain.extend(saturation),
+            lift.extend(1.0f32 / g.gamma),
+            pe_math.Vec4 { x: g.vignette, y: g.sharpen, z: g.bloom, w: g.bloom_threshold },
+            pe_math.Vec4 { x: g.grain, y: g.contrast, z: ae_flag, w: 0.0f32 },
+        ]
+    }
+}
+
+@deterministic
+pub fn GradeTransform.with_headroom(tr: GradeTransform, headroom: f32) -> GradeTransform {
+    let p = tr.params
+    p[4u64].w = if headroom > 1.0f32 { pe_math.f32_min(headroom, MAX_HEADROOM) } else { 0.0f32 }
+    GradeTransform { params: p }
+}
+
+/// Exact port of `crates/world/src/grading.rs::Transform::apply`.
+@deterministic
+pub fn GradeTransform.apply(tr: GradeTransform, hdr: pe_math.Vec3, exposure: f32, r2: f32) -> pe_math.Vec3 {
+    let balance = tr.params[0u64]
+    let gain = tr.params[1u64]
+    let lift = tr.params[2u64]
+    let opt = tr.params[3u64]
+    let fin = tr.params[4u64]
+    let vignette = 1.0f32 - opt.x * (0.654f32 * r2 * r2 + 0.11f32 * r2)
+    let raw = hdr.scale(exposure * vignette).mul(balance.truncate()).max(pe_math.Vec3.zero())
+    let hdr_out = fin.w > 1.0f32
+    let peak_out = if hdr_out { fin.w } else { 1.0f32 }
+    let mapped = if balance.w == 0.0f32 {
+        let num = raw.mul(raw.scale(2.51f32).add(pe_math.Vec3.splat(0.03f32)))
+        let den = raw.mul(raw.scale(2.43f32).add(pe_math.Vec3.splat(0.59f32))).add(pe_math.Vec3.splat(0.14f32))
+        let film = num.div(den)
+        if hdr_out {
+            let hl = pe_math.Vec3 {
+                x: film_highlight(raw.x, fin.w)
+                y: film_highlight(raw.y, fin.w)
+                z: film_highlight(raw.z, fin.w)
+            }
+            film.min(pe_math.Vec3.one()).add(hl.scale(fin.w - 1.0f32))
+        } else {
+            film.max(pe_math.Vec3.zero()).min(pe_math.Vec3.one())
+        }
+    } else if balance.w == 1.0f32 {
+        let peak = raw.max_element()
+        if peak > NEUTRAL_KNEE {
+            let room = peak_out - NEUTRAL_KNEE
+            let cap = peak_out - room * room / (peak - (2.0f32 * NEUTRAL_KNEE - peak_out))
+            let over = peak - cap
+            let fade = over / (over + 3.0f32)
+            raw.scale(cap / peak).lerp(pe_math.Vec3.splat(cap), fade)
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
+    if fin.y != 1.0f32 {
+        let c18 = pe_math.Vec3.splat(0.18f32)
+        mapped = mapped.sub(c18).scale(fin.y).add(c18)
+    }
+    let display = pe_math.Vec3.splat(luma_f32(mapped)).lerp(mapped, gain.w)
+    display = display.mul(gain.truncate()).add(lift.truncate()).max(pe_math.Vec3.zero())
+    if hdr_out {
+        display = display.min(pe_math.Vec3.splat(peak_out))
+        if lift.w != 1.0f32 {
+            display = pe_math.Vec3 {
+                x: if display.x > 1.0f32 { display.x } else { f32_powf(display.x, lift.w) }
+                y: if display.y > 1.0f32 { display.y } else { f32_powf(display.y, lift.w) }
+                z: if display.z > 1.0f32 { display.z } else { f32_powf(display.z, lift.w) }
+            }
+        }
+    } else if lift.w != 1.0f32 {
+        display = pe_math.Vec3 {
+            x: f32_powf(display.x, lift.w)
+            y: f32_powf(display.y, lift.w)
+            z: f32_powf(display.z, lift.w)
+        }
+    }
+    display
+}
+
+@derive(Copy, Eq, Show)
+pub struct Optics {
+    pub focus_meters: f32
+    pub aperture: f32
+    pub sensor_height_mm: f32
+    pub max_radius_px: f32
+    pub blades: u32
+    pub shutter_angle: f32
+}
+
+@deterministic
+pub fn Optics.default() -> Optics {
+    Optics { focus_meters: 10.0f32, aperture: 4.0f32, sensor_height_mm: 24.0f32, max_radius_px: 10.0f32, blades: 0u32, shutter_angle: 0.0f32 }
+}
+
+// ============================================================================
+// Camera Clip Planes (`clip.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ClipPlanes {
+    pub near: f64
+    pub far: f64
+    pub enabled: bool
+}
+
+@deterministic
+pub fn ClipPlanes.default() -> ClipPlanes {
+    ClipPlanes { near: 0.07, far: 490.0, enabled: false }
+}
+
+@deterministic
+pub fn ClipPlanes.checked(near: f64, far: f64) -> ClipPlanes fails { CinemaError } {
+    if !std.f64.is_finite(near) || !std.f64.is_finite(far)
+        || near < 0.01 || far > 1e7 || far < near * 1.0001 {
+        fail cin_err("nearMeters and farMeters require 0.01 <= near < far <= 10000000 and a separation of at least 0.01% of near")
+    }
+    if far > 1e9 * near {
+        fail cin_err("farMeters / nearMeters exceeds 1000000000. Increase the near plane or shorten the shot's depth range")
+    }
+    ClipPlanes { near, far, enabled: true }
+}
+
+@deterministic
+@inline
+pub fn ClipPlanes.minimum_focus(p: ClipPlanes) -> f64 {
+    pe_math.f64_min(p.near, 0.07)
+}
+
+pub fn ClipPlanes.describe(p: ClipPlanes, mut row: std.json.Value, focus: f64) {
+    if p.enabled {
+        jset(mut row, "nearMeters", jf64(p.near))
+        jset(mut row, "farMeters", jf64(p.far))
+        jset(mut row, "focusOutsideClip", jbool(focus < p.near || focus > p.far))
+    }
+}
+
+pub fn ClipPlanes.wire(p: ClipPlanes, mut row: std.json.Value) {
+    if p.enabled {
+        jset(mut row, "filmClip", jvec2_f64([p.near, p.far]))
+    }
+}
+
+// ============================================================================
+// Horizon Stabilization (`stabilize.rs` & `world/src/sequence/steady.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SteadyMode {
+    Transport
+    WorldUp
+}
+
+pub fn SteadyMode.name(m: SteadyMode) -> str {
+    match m {
+        .Transport => "transport"
+        .WorldUp => "worldUp"
+    }
+}
+
+pub fn SteadyMode.from_str(s: str) -> SteadyMode fails { CinemaError } {
+    if s == "transport" { return .Transport }
+    if s == "worldUp" { return .WorldUp }
+    fail cin_err("stabilization.mode must be transport or worldUp")
+}
+
+@derive(Copy, Eq)
+pub struct StabilizationControl {
+    pub version: u32
+    pub mode: SteadyMode
+    pub up: Option<[f64; 3]>
+}
+
+@deterministic
+pub fn steady_pole(forward: pe_math.DVec3) -> pe_math.DVec3 {
+    if std.f64.abs(forward.y) > 0.99995 {
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    } else {
+        pe_math.DVec3.unit_y()
+    }
+}
+
+@deterministic
+pub fn steady_carry(from: pe_math.DVec3, right: pe_math.DVec3, forward: pe_math.DVec3) -> pe_math.DVec3 fails { CinemaError } {
+    let denom = 1.0 + from.dot(forward)
+    if denom > 1e-8 {
+        let r = right.sub(from.add(forward).scale(right.dot(forward) / denom))
+        let proj = r.sub(forward.scale(r.dot(forward)))
+        let .Some(norm) = dvec3_try_normalize(proj) else {
+            fail cin_err("degenerate stabilization basis")
+        }
+        return norm
+    }
+    fail cin_err("ambiguous stabilization reversal. Add an intermediate look direction or a cut")
+}
+
+pub fn StabilizationControl.check(c: StabilizationControl, turned: bool) fails { CinemaError } {
+    if c.version != 1u32 { fail cin_err("stabilization.version must be 1") }
+    if turned { fail cin_err("stabilization controls a look-at shot. Use tracks.roll to bank or remove tracks.rotation") }
+    if c.up is .Some(axis) {
+        if dvec3_try_normalize(pe_math.DVec3.from_array(axis)) is .None {
+            fail cin_err("stabilization.up must be a finite nonzero world vector")
+        }
+    }
+}
+
+@deterministic
+pub fn StabilizationControl.seed(c: StabilizationControl, forward: pe_math.DVec3) -> pe_math.DVec3 fails { CinemaError } {
+    let up = match c.up {
+        .Some(axis) => pe_math.DVec3.from_array(axis).normalize()
+        .None => if c.mode == .Transport { steady_pole(forward) } else { pe_math.DVec3.unit_y() }
+    }
+    let right = forward.cross(up)
+    if right.length_squared() > 1e-10 {
+        return right.normalize()
+    }
+    fail cin_err("stabilization.up parallel to view. Set a different up vector or use transport before reaching the pole")
+}
+
+pub fn StabilizationControl.from_json(v: std.json.Value) -> StabilizationControl fails { CinemaError } {
+    check_unknown_fields(v, ["version", "mode", "up"], "stabilization")?
+    let version = jread_u32(v, "version", 0u32, "stabilization")?
+    let mode_s = jread_req_str(v, "mode", "stabilization")?
+    let mode = SteadyMode.from_str(mode_s)?
+    let up: Option<[f64; 3]> = if jhas(v, "up") {
+        match jget(v, "up") {
+            .Some(.Null) | .None => .None
+            _ => .Some(jread_vec3_f64(v, "up", [0.0, 1.0, 0.0], "stabilization")?)
+        }
+    } else { .None }
+    StabilizationControl { version, mode, up }
+}
+
+pub fn StabilizationControl.to_json(c: StabilizationControl) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(c.version))
+    o.put("mode", jstr(c.mode.name()))
+    if c.up is .Some(u) { o.put("up", jvec3_f64(u)) }
+    o.build()
+}
+
+// ============================================================================
+// Framing Fit & Subject Bindings (`framing.rs`)
+// ============================================================================
+
+@derive(Eq)
+pub struct FramingFit {
+    pub subjects: [str; 2]
+    pub safe: [f64; 4]
+    pub offsets: [f64; 3]
+    pub lens_mm: Option<[f64; 2]>
+    pub locks: Vec<str>
+    pub damping_frames: u32
+}
+
+pub fn FramingFit.clone_fit(f: FramingFit) -> FramingFit {
+    let ls = Vec.with_capacity<str>(f.locks.len())
+    for i in 0u64..f.locks.len() { ls.push(f.locks[i].clone()) }
+    FramingFit {
+        subjects: [f.subjects[0u64].clone(), f.subjects[1u64].clone()]
+        safe: f.safe
+        offsets: f.offsets
+        lens_mm: f.lens_mm
+        locks: move ls
+        damping_frames: f.damping_frames
+    }
+}
+
+pub fn FramingFit.locked(f: FramingFit, key: str) -> bool {
+    for i in 0u64..f.locks.len() {
+        if f.locks[i] == key { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn FramingFit.limits(f: FramingFit) -> pe_math.DVec3 {
+    if f.locked("eye") || f.locked("target") { return pe_math.DVec3.zero() }
+    pe_math.DVec3 {
+        x: if f.locked("truck") { 0.0 } else { f.offsets[0u64] }
+        y: if f.locked("pedestal") { 0.0 } else { f.offsets[1u64] }
+        z: if f.locked("dolly") { 0.0 } else { f.offsets[2u64] }
+    }
+}
+
+pub fn FramingFit.check(f: FramingFit) fails { CinemaError } {
+    if f.subjects[0u64] == f.subjects[1u64] { fail cin_err("two distinct subjects required") }
+    if !valid_rect(f.safe) { fail cin_err("safe must be normalized [left,top,right,bottom]") }
+    for i in 0u64..3u64 {
+        let v = f.offsets[i]
+        if !std.f64.is_finite(v) || v < 0.0 || v > 1000.0 {
+            fail cin_err("offsets must be positive camera limits in metres")
+        }
+    }
+    if f.damping_frames > MAX_DAMPING_FRAMES {
+        fail cin_err("dampingFrames may average 0–24 preceding film poses")
+    }
+    for i in 0u64..f.locks.len() {
+        let k = f.locks[i]
+        let ok = k == "eye" || k == "target" || k == "orientation" || k == "lens"
+            || k == "focalMm" || k == "truck" || k == "pedestal" || k == "dolly"
+        if !ok { fail cin_err("unknown lock ${k}") }
+    }
+    if f.lens_mm is .Some(lr) {
+        let lo = lr[0u64]
+        let hi = lr[1u64]
+        if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) || lo < 1.0 || hi > 1000.0 || lo > hi {
+            fail cin_err("invalid permitted lens range")
+        }
+    }
+}
+
+pub fn FramingFit.from_json(v: std.json.Value) -> FramingFit fails { CinemaError } {
+    check_unknown_fields(v, ["subjects", "safe", "offsets", "maxOffset", "lensMm", "locks", "dampingFrames"], "framing")?
+    let .Some(sv) = jread_str_vec(v, "subjects", "framing")? else { fail cin_err("framing missing subjects") }
+    if sv.len() != 2u64 { fail cin_err("framing.subjects must have exactly 2 subject IDs") }
+    let safe = jread_vec4_f64(v, "safe", default_safe(), "framing")?
+    let offsets: [f64; 3] = if jhas(v, "offsets") {
+        jread_vec3_f64(v, "offsets", [4.0, 3.0, 12.0], "framing")?
+    } else if jhas(v, "maxOffset") {
+        jread_vec3_f64(v, "maxOffset", [4.0, 3.0, 12.0], "framing")?
+    } else {
+        [4.0, 3.0, 12.0]
+    }
+    let lens_mm: Option<[f64; 2]> = if jhas(v, "lensMm") {
+        match jget(v, "lensMm") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec2_f64(v, "lensMm", [20.0, 80.0], "framing")?)
+        }
+    } else { .None }
+    let locks = match jread_str_vec(v, "locks", "framing")? {
+        .Some(xs) => move xs
+        .None => Vec.new<str>()
+    }
+    let damping_frames = jread_u32(v, "dampingFrames", 0u32, "framing")?
+    FramingFit {
+        subjects: [sv[0u64].clone(), sv[1u64].clone()]
+        safe, offsets, lens_mm, locks: move locks, damping_frames
+    }
+}
+
+pub fn FramingFit.to_json(f: FramingFit) -> std.json.Value {
+    let o = JObj.new()
+    let subs = Vec.with_capacity<std.json.Value>(2u64)
+    subs.push(jstr(f.subjects[0u64]))
+    subs.push(jstr(f.subjects[1u64]))
+    o.put("subjects", jlist(move subs))
+    o.put("safe", jvec4_f64(f.safe))
+    o.put("offsets", jvec3_f64(f.offsets))
+    if f.lens_mm is .Some(lr) { o.put("lensMm", jvec2_f64(lr)) }
+    if !f.locks.is_empty() {
+        let ls = Vec.with_capacity<std.json.Value>(f.locks.len())
+        for i in 0u64..f.locks.len() { ls.push(jstr(f.locks[i])) }
+        o.put("locks", jlist(move ls))
+    }
+    o.put("dampingFrames", ju32(f.damping_frames))
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct RigAttachment {
+    pub part: str
+    pub node: Option<str>
+    pub role: Option<str>
+    pub socket: Option<str>
+}
+
+pub fn RigAttachment.clone_rig(r: RigAttachment) -> RigAttachment {
+    RigAttachment {
+        part: r.part.clone()
+        node: match r.node { .Some(s) => .Some(s.clone()), .None => .None }
+        role: match r.role { .Some(s) => .Some(s.clone()), .None => .None }
+        socket: match r.socket { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub fn RigAttachment.check(r: RigAttachment) fails { CinemaError } {
+    let count: u32 = 0u32
+    if r.node is .Some(s) {
+        count += 1u32
+        if s.is_empty() || s.len() > 256u64 { fail cin_err("rig requires non-empty node <= 256 bytes") }
+    }
+    if r.role is .Some(s) {
+        count += 1u32
+        if s.is_empty() || s.len() > 256u64 { fail cin_err("rig requires non-empty role <= 256 bytes") }
+    }
+    if r.socket is .Some(s) {
+        count += 1u32
+        if s.is_empty() || s.len() > 256u64 { fail cin_err("rig requires non-empty socket <= 256 bytes") }
+    }
+    if count != 1u32 { fail cin_err("rig requires exactly one node, role or socket") }
+    if r.part.len() > 320u64 { fail cin_err("oversized Visual part address") }
+}
+
+pub fn RigAttachment.from_json(v: std.json.Value) -> RigAttachment fails { CinemaError } {
+    check_unknown_fields(v, ["part", "node", "role", "socket"], "rig")?
+    RigAttachment {
+        part: jread_str(v, "part", "Visual", "rig")?
+        node: jread_opt_str(v, "node", "rig")?
+        role: jread_opt_str(v, "role", "rig")?
+        socket: jread_opt_str(v, "socket", "rig")?
+    }
+}
+
+pub fn RigAttachment.to_json(r: RigAttachment) -> std.json.Value {
+    let o = JObj.new()
+    o.put("part", jstr(r.part))
+    if r.node is .Some(s) { o.put("node", jstr(s)) }
+    if r.role is .Some(s) { o.put("role", jstr(s)) }
+    if r.socket is .Some(s) { o.put("socket", jstr(s)) }
+    o.build()
+}
+
+@derive(Eq)
+pub struct Binding {
+    pub rig: Option<RigAttachment>
+    pub entity: str
+    pub socket: Option<str>
+    pub offset: [f64; 3]
+    pub center: Option<[f64; 3]>
+    pub size: Option<[f64; 3]>
+    pub screen: Option<[f64; 2]>
+    pub part: Option<str>
+}
+
+pub fn Binding.for_entity(entity: str) -> Binding {
+    Binding {
+        rig: .None, entity: entity.clone(), socket: .None,
+        offset: [0.0, 0.0, 0.0], center: .None, size: .None, screen: .None, part: .None
+    }
+}
+
+pub fn Binding.clone_binding(b: Binding) -> Binding {
+    Binding {
+        rig: match b.rig { .Some(r) => .Some(r.clone_rig()), .None => .None }
+        entity: b.entity.clone()
+        socket: match b.socket { .Some(s) => .Some(s.clone()), .None => .None }
+        offset: b.offset
+        center: b.center
+        size: b.size
+        screen: b.screen
+        part: match b.part { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub fn Binding.check(b: Binding, name: str) fails { CinemaError } {
+    if !pe_plugin.valid_id(name) || !pe_plugin.valid_id(b.entity) {
+        fail cin_err("invalid binding ${name}")
+    }
+    if b.rig is .Some(rig) {
+        if b.socket is .Some(_) || b.part is .Some(_) {
+            fail cin_err("binding ${name} must choose rig or an estimated socket/part")
+        }
+        rig.check()?
+    }
+    if b.socket is .Some(s) {
+        if !known_socket(s) { fail cin_err("unknown anchor socket on ${name}") }
+    }
+    if b.part is .Some(p) {
+        if p != "full" { fail cin_err("invalid part on ${name}") }
+    }
+    for i in 0u64..3u64 {
+        if !std.f64.is_finite(b.offset[i]) || std.f64.abs(b.offset[i]) > 1000.0 {
+            fail cin_err("invalid binding offset on ${name}")
+        }
+    }
+    if b.center is .Some(c) {
+        for i in 0u64..3u64 {
+            if !std.f64.is_finite(c[i]) || std.f64.abs(c[i]) > 1000.0 {
+                fail cin_err("invalid binding center on ${name}")
+            }
+        }
+    }
+    if b.size is .Some(sz) {
+        for i in 0u64..3u64 {
+            if !std.f64.is_finite(sz[i]) || sz[i] < 0.001 || sz[i] > 2000.0 {
+                fail cin_err("invalid size on ${name}")
+            }
+        }
+    }
+    if b.screen is .Some(sc) {
+        for i in 0u64..2u64 {
+            if !std.f64.is_finite(sc[i]) || sc[i] < 0.0 || sc[i] > 1.0 {
+                fail cin_err("screen anchor on ${name} must use normalized coordinates")
+            }
+        }
+    }
+}
+
+pub fn Binding.from_json(v: std.json.Value) -> Binding fails { CinemaError } {
+    check_unknown_fields(v, ["rig", "entity", "socket", "offset", "center", "size", "screen", "part"], "binding")?
+    let entity = jread_req_str(v, "entity", "binding")?
+    let rig: Option<RigAttachment> = match jget(v, "rig") {
+        .None | .Some(.Null) => .None
+        .Some(rv) => .Some(RigAttachment.from_json(rv)?)
+    }
+    let center: Option<[f64; 3]> = if jhas(v, "center") {
+        match jget(v, "center") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec3_f64(v, "center", [0.0, 0.0, 0.0], "binding")?)
+        }
+    } else { .None }
+    let size: Option<[f64; 3]> = if jhas(v, "size") {
+        match jget(v, "size") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec3_f64(v, "size", [1.0, 1.0, 1.0], "binding")?)
+        }
+    } else { .None }
+    let screen: Option<[f64; 2]> = if jhas(v, "screen") {
+        match jget(v, "screen") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_vec2_f64(v, "screen", [0.5, 0.5], "binding")?)
+        }
+    } else { .None }
+    Binding {
+        rig, entity,
+        socket: jread_opt_str(v, "socket", "binding")?
+        offset: jread_vec3_f64(v, "offset", [0.0, 0.0, 0.0], "binding")?
+        center, size, screen,
+        part: jread_opt_str(v, "part", "binding")?
+    }
+}
+
+pub fn Binding.to_json(b: Binding) -> std.json.Value {
+    let o = JObj.new()
+    if b.rig is .Some(r) { o.put("rig", r.to_json()) }
+    o.put("entity", jstr(b.entity))
+    if b.socket is .Some(s) { o.put("socket", jstr(s)) }
+    o.put("offset", jvec3_f64(b.offset))
+    if b.center is .Some(c) { o.put("center", jvec3_f64(c)) }
+    if b.size is .Some(sz) { o.put("size", jvec3_f64(sz)) }
+    if b.screen is .Some(sc) { o.put("screen", jvec2_f64(sc)) }
+    if b.part is .Some(p) { o.put("part", jstr(p)) }
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct SubjectShape {
+    pub entity: str
+    pub socket: str
+    pub source: str
+    pub center: pe_math.DVec3
+    pub half: pe_math.DVec3
+    pub anchor: pe_math.DVec3
+    pub tags: Vec<u32>
+    pub desired: [f64; 2]
+}
+
+@deterministic
+pub fn SubjectShape.points(s: SubjectShape, pose: Pose) -> [pe_math.DVec3; 8] {
+    let raw = Box3 { lo: s.center.sub(s.half), hi: s.center.add(s.half) }.points()
+    [
+        pose.transform(raw[0u64]), pose.transform(raw[1u64]),
+        pose.transform(raw[2u64]), pose.transform(raw[3u64]),
+        pose.transform(raw[4u64]), pose.transform(raw[5u64]),
+        pose.transform(raw[6u64]), pose.transform(raw[7u64]),
+    ]
+}
+
+// ============================================================================
+// Shot Lights (`lights.rs` & `world/src/sequence/lights.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SpotCone {
+    pub direction: [f32; 3]
+    pub inner: f32
+    pub outer: f32
+}
+
+@deterministic
+pub fn SpotCone.valid(s: SpotCone) -> bool {
+    let d = pe_math.Vec3.from_array(s.direction)
+    d.is_finite() && std.f32.abs(d.length() - 1.0f32) < 0.01f32
+        && std.f32.is_finite(s.inner) && std.f32.is_finite(s.outer)
+        && s.inner >= 0.0f32 && s.outer <= 89.0f32 && s.outer >= s.inner + 0.09999f32
+}
+
+pub fn SpotCone.to_json(s: SpotCone) -> std.json.Value {
+    let o = JObj.new()
+    o.put("direction", jvec3_f32(s.direction))
+    o.put("inner", jf32(s.inner))
+    o.put("outer", jf32(s.outer))
+    o.build()
+}
+
+@derive(Eq)
+pub enum LightCue {
+    Dim { id: str, source: str, dimmer: f32 }
+    Add {
+        id: str
+        position: [f32; 3]
+        camera_relative: bool
+        linear_rgb: [f32; 3]
+        lumens: f32
+        radius: f32
+        scattering: f32
+        spot: Option<SpotCone>
+        target: Option<[f32; 3]>
+    }
+}
+
+pub fn LightCue.id(c: LightCue) -> str {
+    match c {
+        .Dim { id, .. } => id.clone()
+        .Add { id, .. } => id.clone()
+    }
+}
+
+pub fn LightCue.clone_cue(c: LightCue) -> LightCue {
+    match c {
+        .Dim { id, source, dimmer } => LightCue.Dim { id: id.clone(), source: source.clone(), dimmer }
+        .Add { id, position, camera_relative, linear_rgb, lumens, radius, scattering, spot, target } =>
+            LightCue.Add { id: id.clone(), position, camera_relative, linear_rgb, lumens, radius, scattering, spot, target }
+    }
+}
+
+pub fn LightCue.to_json(c: LightCue) -> std.json.Value {
+    match c {
+        .Dim { id, source, dimmer } => {
+            let o = JObj.new()
+            o.put("mode", jstr("dim"))
+            o.put("id", jstr(id))
+            o.put("source", jstr(source))
+            o.put("dimmer", jf32(dimmer))
+            o.build()
+        }
+        .Add { id, position, linear_rgb, lumens, radius, scattering, spot, .. } => {
+            let o = JObj.new()
+            o.put("mode", jstr("add"))
+            o.put("id", jstr(id))
+            o.put("position", jvec3_f32(position))
+            o.put("linearRgb", jvec3_f32(linear_rgb))
+            o.put("lumens", jf32(lumens))
+            o.put("radius", jf32(radius))
+            o.put("scattering", jf32(scattering))
+            o.put("spot", match spot { .Some(sp) => sp.to_json(), .None => jnull() })
+            o.build()
+        }
+    }
+}
+
+pub struct LightFixture {
+    pub source: Option<str>
+    pub color: Option<str>
+    pub follow: Option<str>
+    pub look_at: Option<str>
+    pub camera_relative: bool
+    pub local: bool
+    pub tracks: pe_codec.SortedMap<Track>
+}
+
+pub fn LightFixture.clone_fixture(f: LightFixture) -> LightFixture {
+    let ts = pe_codec.SortedMap.with_capacity<Track>(f.tracks.len())
+    for i in 0u64..f.tracks.len() {
+        if f.tracks.key_at(i) is .Some(k) && f.tracks.val_at_view(i) is .Some(v) {
+            let _ = ts.insert(k.to_owned(), v.clone_track())
+        }
+    }
+    LightFixture {
+        source: match f.source { .Some(s) => .Some(s.clone()), .None => .None }
+        color: match f.color { .Some(s) => .Some(s.clone()), .None => .None }
+        follow: match f.follow { .Some(s) => .Some(s.clone()), .None => .None }
+        look_at: match f.look_at { .Some(s) => .Some(s.clone()), .None => .None }
+        camera_relative: f.camera_relative
+        local: f.local
+        tracks: move ts
+    }
+}
+
+pub fn LightFixture.is_spot(f: LightFixture) -> bool {
+    f.look_at is .Some(_) || f.tracks.contains("target")
+}
+
+pub fn LightFixture.from_json(v: std.json.Value) -> LightFixture fails { CinemaError } {
+    check_unknown_fields(v, ["source", "color", "follow", "lookAt", "cameraRelative", "local", "tracks"], "light")?
+    let tracks = pe_codec.SortedMap.new<Track>()
+    if jget(v, "tracks") is .Some(tj) {
+        match tj {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = tracks.insert(keys[i].clone(), Track.from_json(values[i])?)
+                }
+            }
+            _ => fail cin_err("light.tracks must be an object")
+        }
+    }
+    LightFixture {
+        source: jread_opt_str(v, "source", "light")?
+        color: jread_opt_str(v, "color", "light")?
+        follow: jread_opt_str(v, "follow", "light")?
+        look_at: jread_opt_str(v, "lookAt", "light")?
+        camera_relative: jread_bool(v, "cameraRelative", false, "light")?
+        local: jread_bool(v, "local", false, "light")?
+        tracks: move tracks
+    }
+}
+
+pub fn LightFixture.to_json(f: LightFixture) -> std.json.Value {
+    let o = JObj.new()
+    if f.source is .Some(s) { o.put("source", jstr(s)) }
+    if f.color is .Some(s) { o.put("color", jstr(s)) }
+    if f.follow is .Some(s) { o.put("follow", jstr(s)) }
+    if f.look_at is .Some(s) { o.put("lookAt", jstr(s)) }
+    o.put("cameraRelative", jbool(f.camera_relative))
+    o.put("local", jbool(f.local))
+    let to = JObj.new()
+    for i in 0u64..f.tracks.len() {
+        if f.tracks.key_at(i) is .Some(tk) && f.tracks.val_at_view(i) is .Some(tv) {
+            to.put(tk.to_owned(), tv.to_json())
+        }
+    }
+    o.put("tracks", to.build())
+    o.build()
+}
+
+// ============================================================================
+// Actor Pose Controls (`acting/controls.rs`)
+// ============================================================================
+
+pub struct PoseLayer {
+    pub clip: str
+    pub mask: Option<str>
+    pub seconds: Option<Track>
+    pub weight: Option<Track>
+    pub looping: bool
+    pub additive: bool
+}
+
+pub fn PoseLayer.clone_pl(l: PoseLayer) -> PoseLayer {
+    PoseLayer {
+        clip: l.clip.clone()
+        mask: match l.mask { .Some(s) => .Some(s.clone()), .None => .None }
+        seconds: match l.seconds { .Some(t) => .Some(t.clone_track()), .None => .None }
+        weight: match l.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+        looping: l.looping, additive: l.additive
+    }
+}
+
+pub struct PoseJoint {
+    pub node: str
+    pub translation: Option<Track>
+    pub rotation: Option<Track>
+    pub scale: Option<Track>
+    pub weight: Option<Track>
+    pub additive: bool
+    pub after_ik: bool
+}
+
+pub fn PoseJoint.clone_pj(j: PoseJoint) -> PoseJoint {
+    PoseJoint {
+        node: j.node.clone()
+        translation: match j.translation { .Some(t) => .Some(t.clone_track()), .None => .None }
+        rotation: match j.rotation { .Some(t) => .Some(t.clone_track()), .None => .None }
+        scale: match j.scale { .Some(t) => .Some(t.clone_track()), .None => .None }
+        weight: match j.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+        additive: j.additive, after_ik: j.after_ik
+    }
+}
+
+pub struct PoseLook {
+    pub node: str
+    pub target: Track
+    pub axis: Option<[f32; 3]>
+    pub limit: Option<f32>
+    pub weight: Option<Track>
+}
+
+pub fn PoseLook.clone_plook(l: PoseLook) -> PoseLook {
+    PoseLook {
+        node: l.node.clone(), target: l.target.clone_track(), axis: l.axis, limit: l.limit,
+        weight: match l.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+    }
+}
+
+pub struct PoseIk {
+    pub root: str
+    pub joint: str
+    pub end: str
+    pub target: Track
+    pub pole: Option<Track>
+    pub weight: Option<Track>
+}
+
+pub fn PoseIk.clone_pik(k: PoseIk) -> PoseIk {
+    PoseIk {
+        root: k.root.clone(), joint: k.joint.clone(), end: k.end.clone(),
+        target: k.target.clone_track(),
+        pole: match k.pole { .Some(t) => .Some(t.clone_track()), .None => .None }
+        weight: match k.weight { .Some(t) => .Some(t.clone_track()), .None => .None }
+    }
+}
+
+pub struct PoseMorph {
+    pub node: str
+    pub target: str
+    pub weight: Track
+    pub mix: Option<Track>
+}
+
+pub fn PoseMorph.clone_pm(m: PoseMorph) -> PoseMorph {
+    PoseMorph {
+        node: m.node.clone(), target: m.target.clone(), weight: m.weight.clone_track(),
+        mix: match m.mix { .Some(t) => .Some(t.clone_track()), .None => .None }
+    }
+}
+
+pub struct PoseTrack {
+    pub part: str
+    pub inherit: bool
+    pub layers: Vec<PoseLayer>
+    pub joints: Vec<PoseJoint>
+    pub look: Vec<PoseLook>
+    pub ik: Vec<PoseIk>
+    pub morphs: Vec<PoseMorph>
+}
+
+pub fn PoseTrack.clone_pt(p: PoseTrack) -> PoseTrack {
+    let ls = Vec.with_capacity<PoseLayer>(p.layers.len())
+    for i in 0u64..p.layers.len() { ls.push(p.layers[i].clone_pl()) }
+    let js = Vec.with_capacity<PoseJoint>(p.joints.len())
+    for i in 0u64..p.joints.len() { js.push(p.joints[i].clone_pj()) }
+    let lks = Vec.with_capacity<PoseLook>(p.look.len())
+    for i in 0u64..p.look.len() { lks.push(p.look[i].clone_plook()) }
+    let iks = Vec.with_capacity<PoseIk>(p.ik.len())
+    for i in 0u64..p.ik.len() { iks.push(p.ik[i].clone_pik()) }
+    let ms = Vec.with_capacity<PoseMorph>(p.morphs.len())
+    for i in 0u64..p.morphs.len() { ms.push(p.morphs[i].clone_pm()) }
+    PoseTrack { part: p.part.clone(), inherit: p.inherit, layers: move ls, joints: move js, look: move lks, ik: move iks, morphs: move ms }
+}
+
+pub fn PoseTrack.has_animation(p: PoseTrack) -> bool {
+    !p.inherit || !p.layers.is_empty() || !p.look.is_empty() || !p.ik.is_empty() || !p.morphs.is_empty()
+}
+
+pub struct ActorOverride {
+    pub pose: Option<PoseTrack>
+    pub clip: Option<str>
+    pub tracks: pe_codec.SortedMap<Track>
+}
+
+pub fn ActorOverride.clone_actor(a: ActorOverride) -> ActorOverride {
+    let ts = pe_codec.SortedMap.with_capacity<Track>(a.tracks.len())
+    for i in 0u64..a.tracks.len() {
+        if a.tracks.key_at(i) is .Some(k) && a.tracks.val_at_view(i) is .Some(v) {
+            let _ = ts.insert(k.to_owned(), v.clone_track())
+        }
+    }
+    ActorOverride {
+        pose: match a.pose { .Some(p) => .Some(p.clone_pt()), .None => .None }
+        clip: match a.clip { .Some(c) => .Some(c.clone()), .None => .None }
+        tracks: move ts
+    }
+}
+
+// ============================================================================
+// Sequence, Shot, Marker, AudioCue (`timeline.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Marker {
+    pub frame: u32
+    pub label: str
+}
+
+pub fn Marker.clone_marker(m: Marker) -> Marker { Marker { frame: m.frame, label: m.label.clone() } }
+
+@derive(Eq)
+pub struct AudioCue {
+    pub frame: u32
+    pub offset_samples: Option<u32>
+    pub cue: str
+    pub gain: f64
+    pub pitch: f64
+    pub bus: Option<str>
+    pub at: Option<[f32; 3]>
+    pub caption: Option<str>
+}
+
+pub fn AudioCue.clone_cue(c: AudioCue) -> AudioCue {
+    AudioCue {
+        frame: c.frame, offset_samples: c.offset_samples, cue: c.cue.clone(),
+        gain: c.gain, pitch: c.pitch,
+        bus: match c.bus { .Some(b) => .Some(b.clone()), .None => .None }
+        at: c.at,
+        caption: match c.caption { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub struct Shot {
+    pub id: str
+    pub range: [u32; 2]
+    pub camera: Option<str>
+    pub grade: Option<Grade>
+    pub follow: Option<str>
+    pub look_at: Option<str>
+    pub focus_on: Option<str>
+    pub focus_from: Option<str>
+    pub damping_frames: u32
+    pub stabilization: Option<StabilizationControl>
+    pub local: bool
+    pub start_tick: Option<f64>
+    pub speed: f64
+    pub mute_events: bool
+    pub dissolve: u32
+    pub tracks: pe_codec.SortedMap<Track>
+    pub actors: pe_codec.SortedMap<ActorOverride>
+    pub lights: pe_codec.SortedMap<LightFixture>
+    pub params: pe_codec.SortedMap<Track>
+    pub framing: Option<FramingFit>
+}
+
+pub fn Shot.new(id: str, start: u32, end: u32) -> Shot {
+    Shot {
+        id: id.clone(), range: [start, end], camera: .None, grade: .None,
+        follow: .None, look_at: .None, focus_on: .None, focus_from: .None,
+        damping_frames: 0u32, stabilization: .None, local: false, start_tick: .None,
+        speed: 1.0, mute_events: false, dissolve: 0u32,
+        tracks: pe_codec.SortedMap.new<Track>(),
+        actors: pe_codec.SortedMap.new<ActorOverride>(),
+        lights: pe_codec.SortedMap.new<LightFixture>(),
+        params: pe_codec.SortedMap.new<Track>(),
+        framing: .None,
+    }
+}
+
+pub fn Shot.clone_shot(s: Shot) -> Shot {
+    let tracks = pe_codec.SortedMap.with_capacity<Track>(s.tracks.len())
+    for i in 0u64..s.tracks.len() {
+        if s.tracks.key_at(i) is .Some(k) && s.tracks.val_at_view(i) is .Some(v) {
+            let _ = tracks.insert(k.to_owned(), v.clone_track())
+        }
+    }
+    let actors = pe_codec.SortedMap.with_capacity<ActorOverride>(s.actors.len())
+    for i in 0u64..s.actors.len() {
+        if s.actors.key_at(i) is .Some(k) && s.actors.val_at_view(i) is .Some(v) {
+            let _ = actors.insert(k.to_owned(), v.clone_actor())
+        }
+    }
+    let lights = pe_codec.SortedMap.with_capacity<LightFixture>(s.lights.len())
+    for i in 0u64..s.lights.len() {
+        if s.lights.key_at(i) is .Some(k) && s.lights.val_at_view(i) is .Some(v) {
+            let _ = lights.insert(k.to_owned(), v.clone_fixture())
+        }
+    }
+    let params = pe_codec.SortedMap.with_capacity<Track>(s.params.len())
+    for i in 0u64..s.params.len() {
+        if s.params.key_at(i) is .Some(k) && s.params.val_at_view(i) is .Some(v) {
+            let _ = params.insert(k.to_owned(), v.clone_track())
+        }
+    }
+    Shot {
+        id: s.id.clone(), range: s.range,
+        camera: match s.camera { .Some(c) => .Some(c.clone()), .None => .None }
+        grade: match s.grade { .Some(g) => .Some(g.clone_grade()), .None => .None }
+        follow: match s.follow { .Some(c) => .Some(c.clone()), .None => .None }
+        look_at: match s.look_at { .Some(c) => .Some(c.clone()), .None => .None }
+        focus_on: match s.focus_on { .Some(c) => .Some(c.clone()), .None => .None }
+        focus_from: match s.focus_from { .Some(c) => .Some(c.clone()), .None => .None }
+        damping_frames: s.damping_frames, stabilization: s.stabilization, local: s.local,
+        start_tick: s.start_tick, speed: s.speed, mute_events: s.mute_events, dissolve: s.dissolve,
+        tracks: move tracks, actors: move actors, lights: move lights, params: move params,
+        framing: match s.framing { .Some(f) => .Some(f.clone_fit()), .None => .None }
+    }
+}
+
+pub struct Sequence {
+    pub version: u32
+    pub title: str
+    pub fps: [u32; 2]
+    pub sensor_mm: f64
+    pub crop: [f64; 4]
+    pub aspect: Option<[u32; 2]>
+    pub shutter: f64
+    pub aperture: f64
+    pub start_tick: f64
+    pub shots: Vec<Shot>
+    pub bindings: pe_codec.SortedMap<Binding>
+    pub cues: Vec<AudioCue>
+    pub audio_json: str
+    pub markers: Vec<Marker>
+}
+
+pub fn Sequence.new(title: str) -> Sequence {
+    Sequence {
+        version: 1u32, title: title.clone(), fps: [24u32, 1u32],
+        sensor_mm: 36.0, crop: default_crop(), aspect: .None,
+        shutter: 180.0, aperture: 4.0, start_tick: 0.0,
+        shots: Vec.new<Shot>(), bindings: pe_codec.SortedMap.new<Binding>(),
+        cues: Vec.new<AudioCue>(), audio_json: "null", markers: Vec.new<Marker>()
+    }
+}
+
+pub fn Sequence.clone_seq(s: Sequence) -> Sequence {
+    let shots = Vec.with_capacity<Shot>(s.shots.len())
+    for i in 0u64..s.shots.len() { shots.push(s.shots[i].clone_shot()) }
+    let bindings = pe_codec.SortedMap.with_capacity<Binding>(s.bindings.len())
+    for i in 0u64..s.bindings.len() {
+        if s.bindings.key_at(i) is .Some(k) && s.bindings.val_at_view(i) is .Some(v) {
+            let _ = bindings.insert(k.to_owned(), v.clone_binding())
+        }
+    }
+    let cues = Vec.with_capacity<AudioCue>(s.cues.len())
+    for i in 0u64..s.cues.len() { cues.push(s.cues[i].clone_cue()) }
+    let markers = Vec.with_capacity<Marker>(s.markers.len())
+    for i in 0u64..s.markers.len() { markers.push(s.markers[i].clone_marker()) }
+    Sequence {
+        version: s.version, title: s.title.clone(), fps: s.fps,
+        sensor_mm: s.sensor_mm, crop: s.crop, aspect: s.aspect,
+        shutter: s.shutter, aperture: s.aperture, start_tick: s.start_tick,
+        shots: move shots, bindings: move bindings, cues: move cues,
+        audio_json: s.audio_json.clone(), markers: move markers
+    }
+}
+
+// ============================================================================
+// Portable Pure-Blood Scene Adapter (`CinemaScene`)
+// Decouples `pe-cinema` cleanly from `packages/world` and `packages/engine`.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TerrainForm {
+    Void
+    Flat { elevation: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CinemaTerrain {
+    pub form: TerrainForm
+}
+
+@deterministic
+pub fn CinemaTerrain.void_dry() -> CinemaTerrain { CinemaTerrain { form: .Void } }
+
+@deterministic
+pub fn CinemaTerrain.flat(elevation: f32) -> CinemaTerrain { CinemaTerrain { form: .Flat { elevation } } }
+
+@deterministic
+pub fn CinemaTerrain.has_ground(t: CinemaTerrain) -> bool {
+    match t.form {
+        .Void => false
+        .Flat { .. } => true
+    }
+}
+
+@deterministic
+pub fn CinemaTerrain.height(t: CinemaTerrain, _x: f32, _z: f32) -> f32 {
+    match t.form {
+        .Void => 0.0f32
+        .Flat { elevation } => elevation
+    }
+}
+
+@deterministic
+pub fn CinemaTerrain.hole(_t: CinemaTerrain, _x: f32, _z: f32) -> bool { false }
+
+@deterministic
+pub fn CinemaTerrain.under_facing(_t: CinemaTerrain, _eye: pe_math.Vec3, _target: pe_math.Vec3) -> bool { false }
+
+@derive(Copy, Eq, Show)
+pub struct CinemaWeather {
+    pub sun: [f32; 3]
+    pub sun_strength: f32
+    pub exposure: f32
+    pub fog: f32
+    pub wind: f32
+    pub rain: f32
+}
+
+@deterministic
+pub fn CinemaWeather.default() -> CinemaWeather {
+    CinemaWeather {
+        sun: [-0.64f32, 0.59f32, -0.49f32]
+        sun_strength: 3.6f32
+        exposure: 1.05f32
+        fog: 0.7f32
+        wind: 1.0f32
+        rain: 0.0f32
+    }
+}
+
+@derive(Eq, Show)
+pub struct SceneCameraComponent {
+    pub target: [f32; 3]
+    pub fov: f32
+    pub grade: Option<Grade>
+    pub optics: Option<Optics>
+}
+
+pub fn SceneCameraComponent.clone_cam(c: SceneCameraComponent) -> SceneCameraComponent {
+    SceneCameraComponent {
+        target: c.target, fov: c.fov,
+        grade: match c.grade { .Some(g) => .Some(g.clone_grade()), .None => .None }
+        optics: c.optics
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParamSpec {
+    pub dim: u8
+    pub min_val: f64
+    pub max_val: f64
+    pub allows_sequence: bool
+}
+
+pub struct SceneEntity {
+    pub id: str
+    pub parent: Option<str>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub camera: Option<SceneCameraComponent>
+    pub has_light: bool
+    pub has_driver: bool
+    pub has_body: bool
+    pub body_sensor: bool
+    pub local_bounds: Option<Box3>
+    pub bounds_source: str
+}
+
+pub fn SceneEntity.default_entity(id: str) -> SceneEntity {
+    SceneEntity {
+        id: id.clone(), parent: .None,
+        translation: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        camera: .None, has_light: false, has_driver: false, has_body: false,
+        body_sensor: false, local_bounds: .None, bounds_source: "anchor"
+    }
+}
+
+pub fn SceneEntity.clone_entity(e: SceneEntity) -> SceneEntity {
+    SceneEntity {
+        id: e.id.clone()
+        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        translation: e.translation, rotation: e.rotation, scale: e.scale,
+        camera: match e.camera { .Some(c) => .Some(c.clone_cam()), .None => .None }, has_light: e.has_light, has_driver: e.has_driver,
+        has_body: e.has_body, body_sensor: e.body_sensor,
+        local_bounds: e.local_bounds, bounds_source: e.bounds_source.clone()
+    }
+}
+
+pub struct CinemaScene {
+    pub name: str
+    pub tick_limit: u32
+    pub has_play: bool
+    pub terrain: CinemaTerrain
+    pub weather: CinemaWeather
+    pub default_grade: Grade
+    pub entities: Vec<SceneEntity>
+    pub params: pe_codec.SortedMap<ParamSpec>
+}
+
+pub fn CinemaScene.blank() -> CinemaScene {
+    let cam = SceneEntity.default_entity("camera")
+    cam.translation = [0.0f32, 2.0f32, 6.0f32]
+    cam.camera = .Some(SceneCameraComponent {
+        target: [0.0f32, 1.0f32, 0.0f32]
+        fov: 55.0f32
+        grade: .None
+        optics: .None
+    })
+    let ents = Vec.with_capacity<SceneEntity>(4u64)
+    ents.push(move cam)
+    CinemaScene {
+        name: "blank"
+        tick_limit: 36_000u32
+        has_play: true
+        terrain: CinemaTerrain.flat(0.0f32)
+        weather: CinemaWeather.default()
+        default_grade: Grade.default()
+        entities: move ents
+        params: pe_codec.SortedMap.new<ParamSpec>()
+    }
+}
+
+pub fn CinemaScene.clone_scene(s: CinemaScene) -> CinemaScene {
+    let ents = Vec.with_capacity<SceneEntity>(s.entities.len())
+    for i in 0u64..s.entities.len() { ents.push(s.entities[i].clone_entity()) }
+    let ps = pe_codec.SortedMap.with_capacity<ParamSpec>(s.params.len())
+    for i in 0u64..s.params.len() {
+        if s.params.key_at(i) is .Some(k) && s.params.val_at_view(i) is .Some(v) {
+            let spec = ParamSpec { dim: v.dim, min_val: v.min_val, max_val: v.max_val, allows_sequence: v.allows_sequence }
+            let _ = ps.insert(k.to_owned(), spec)
+        }
+    }
+    CinemaScene {
+        name: s.name.clone(), tick_limit: s.tick_limit, has_play: s.has_play,
+        terrain: s.terrain, weather: s.weather, default_grade: s.default_grade.clone_grade(),
+        entities: move ents, params: move ps
+    }
+}
+
+pub fn CinemaScene.find_entity_index(s: CinemaScene, id: str) -> Option<u64> {
+    for i in 0u64..s.entities.len() {
+        if s.entities[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+pub fn CinemaScene.entity_world_matrix(s: CinemaScene, entity_idx: u64) -> DMat4 {
+    let m = DMat4.identity()
+    let cur_idx = entity_idx
+    let steps: u64 = 0u64
+    let max_steps = s.entities.len() + 1u64
+    while steps < max_steps {
+        let e = s.entities[cur_idx]
+        let tr = DMat4.from_scale_rotation_translation(
+            pe_math.Vec3.from_array(e.scale).as_dvec3(),
+            pe_math.Quat.from_array(e.rotation).as_dquat().normalize(),
+            pe_math.Vec3.from_array(e.translation).as_dvec3(),
+        )
+        m = tr.mul_mat4(m)
+        if e.parent is .Some(pid) {
+            if s.find_entity_index(pid) is .Some(pidx) {
+                cur_idx = pidx
+                steps += 1u64
+                continue
+            }
+        }
+        break
+    }
+    m
+}
+
+@deterministic
+pub fn CinemaScene.resolve_shape(s: CinemaScene, b: Binding) -> SubjectShape fails { CinemaError } {
+    let .Some(root_idx) = s.find_entity_index(b.entity) else {
+        fail cin_err("binding has no scene root: ${b.entity}")
+    }
+    let bounds = Box3.empty()
+    let source: str = "anchor"
+    let tags = Vec.new<u32>()
+    let max_steps = s.entities.len() + 1u64
+    for i in 0u64..s.entities.len() {
+        let child = s.entities[i]
+        let m = DMat4.identity()
+        let cur_idx = i
+        let steps: u64 = 0u64
+        while steps < max_steps {
+            let cur = s.entities[cur_idx]
+            if cur.id == b.entity {
+                if child.local_bounds is .Some(lb) {
+                    tags.push(2000u32 + i.to_u32())
+                    source = child.bounds_source.clone()
+                    let pts = lb.points()
+                    for pi in 0u64..8u64 {
+                        bounds.add(m.transform_point3(pts[pi]))
+                    }
+                }
+                break
+            }
+            if cur.has_driver || cur.has_body { break }
+            if cur.parent is .Some(pid) {
+                if s.find_entity_index(pid) is .Some(pidx) {
+                    let tr = DMat4.from_scale_rotation_translation(
+                        pe_math.Vec3.from_array(cur.scale).as_dvec3(),
+                        pe_math.Quat.from_array(cur.rotation).as_dquat().normalize(),
+                        pe_math.Vec3.from_array(cur.translation).as_dvec3(),
+                    )
+                    m = tr.mul_mat4(m)
+                    cur_idx = pidx
+                    steps += 1u64
+                    continue
+                }
+            }
+            break
+        }
+    }
+    let _ = root_idx
+    let has_b = bounds.lo.is_finite()
+    let middle = if has_b { bounds.center() } else { pe_math.DVec3.zero() }
+    let extent = if has_b { bounds.size().max(pe_math.DVec3.splat(0.001)) } else { pe_math.DVec3.zero() }
+    if b.size is .Some(_) { source = "authored" }
+    let center = match b.center {
+        .Some(c) => pe_math.DVec3.from_array(c)
+        .None => middle
+    }
+    let half = match b.size {
+        .Some(sz) => pe_math.DVec3.from_array(sz).scale(0.5)
+        .None => extent.scale(0.5)
+    }
+    let sock_name = match b.socket { .Some(sn) => sn.clone(), .None => "root" }
+    let sock_pt = if sock_name == "center" {
+        center
+    } else if sock_name == "top" {
+        center.add(pe_math.DVec3 { x: 0.0, y: half.y, z: 0.0 })
+    } else {
+        pe_math.DVec3.zero()
+    }
+    let anchor = sock_pt.add(pe_math.DVec3.from_array(b.offset))
+    SubjectShape {
+        entity: b.entity.clone()
+        socket: sock_name
+        source
+        center
+        half
+        anchor
+        tags: move tags
+        desired: match b.screen { .Some(sc) => sc, .None => [0.5, 0.5] }
+    }
+}

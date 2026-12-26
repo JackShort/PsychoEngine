@@ -1,0 +1,565 @@
+/// Export budget enforcement, GLB parcel inspection receipts (triangles, vertices,
+/// byte breakdown, mesh faults, UV layout & texel density), texture halving for
+/// `maxTexture`, and MikkTSpace-style vertex tangent generation.
+///
+/// 1:1 pure-Venom port of `origin/main` (`ef1625765`) commits:
+/// - `plugins/modeler/src/export/budget.rs`
+/// - `plugins/modeler/src/kernel/parcel/{mod,receipt,images,tangents}.rs`
+namespace pe_modeler
+
+pub const PARCEL_NARROW_TRI: f64    = 1.0e-6
+pub const PARCEL_CLOSE_M: f64       = 2.0e-5
+pub const PARCEL_CLOSE_SHARE: f64   = 2.0e-6
+pub const PARCEL_MAX_TEXTURE: u32   = 16_384u32
+pub const PARCEL_TOP_COSTS: u64     = 5u64
+
+// ---------------------------------------------------------------------------
+// 1. Export Budget & Actionable Over-Budget Fault Reporting (`export/budget.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ExportBudget {
+    pub max_triangles: Option<u64>
+    pub max_vertices: Option<u64>
+    pub max_bytes: Option<u64>
+    pub max_materials: Option<u64>
+    pub max_bones: Option<u64>
+    pub max_texture: Option<u32>
+}
+
+pub fn ExportBudget.unlimited() -> ExportBudget {
+    ExportBudget {
+        max_triangles: .None
+        max_vertices: .None
+        max_bytes: .None
+        max_materials: .None
+        max_bones: .None
+        max_texture: .None
+    }
+}
+
+pub fn ExportBudget.validate(b: ExportBudget) fails { Fault } {
+    if b.max_texture is .Some(edge) {
+        if edge < 1u32 || edge > PARCEL_MAX_TEXTURE {
+            fail Fault.new(
+                "bad_budget",
+                "maxTexture must be between 1 and ${PARCEL_MAX_TEXTURE} texels, not ${edge}.",
+            ).with_fix("budget: { triangles: 20000, bytes: 2000000, maxTexture: 1024 }")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Parcel Receipt Structures (`kernel/parcel/receipt.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct PartExportCost {
+    pub name: str
+    pub triangles: u64
+    pub vertices: u64
+    pub bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct ParcelImageInfo {
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub bytes: u64
+}
+
+pub struct ParcelBytes {
+    pub all: u64
+    pub geometry: u64
+    pub levels: u64
+    pub textures: u64
+    pub animation: u64
+    pub other: u64
+    pub images: Vec<ParcelImageInfo>
+}
+
+pub struct ParcelMeshFaults {
+    /// Degenerate zero-area triangles.
+    pub flat: u64
+    /// Boundary edges belonging to only 1 face.
+    pub open: u64
+    /// Non-manifold edges shared by > 2 faces.
+    pub crowded: u64
+    /// Coplanar same-facing duplicate triangles that z-fight.
+    pub doubled: u64
+    pub worst_flat: Option<str>
+    pub worst_open: Option<str>
+    pub worst_crowded: Option<str>
+    pub worst_doubled: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParcelUvLayout {
+    pub outside: u64
+    pub shared_ratio: f64
+}
+
+@derive(Eq, Show)
+pub struct ParcelTexels {
+    pub least: f64
+    pub middle: f64
+    pub most: f64
+    pub coarsest: str
+}
+
+pub struct ParcelReceipt {
+    pub triangles: u64
+    pub vertices: u64
+    pub stored_triangles: u64
+    pub stored_vertices: u64
+    pub min: [f64; 3]
+    pub max: [f64; 3]
+    pub materials: u64
+    pub bones: u64
+    pub bytes: ParcelBytes
+    pub mesh: ParcelMeshFaults
+    pub uv: Option<ParcelUvLayout>
+    pub texels: Option<ParcelTexels>
+    pub parts: Vec<PartExportCost>
+}
+
+@deterministic
+priv fn round4_p(x: f64) -> f64 {
+    let s = x * 10000.0
+    let fl = std.f64.floor(s)
+    let r = if s - fl >= 0.5 { fl + 1.0 } else { fl }
+    let q = r / 10000.0
+    if q == 0.0 { 0.0 } else { q }
+}
+
+@deterministic
+priv fn tri_is_flat(a: DVec3, b: DVec3, c: DVec3) -> bool {
+    let e0 = unwrap.dvec3_distance_squared(a, b)
+    let e1 = unwrap.dvec3_distance_squared(b, c)
+    let e2 = unwrap.dvec3_distance_squared(c, a)
+    let long = unwrap.f64_max(e0, unwrap.f64_max(e1, e2))
+    let area2 = DVec3.length(DVec3.cross(b - a, c - a))
+    !(area2 > long * PARCEL_NARROW_TRI)
+}
+
+@deterministic
+priv fn quant_pt_key(p: DVec3, tol: f64) -> (i64, i64, i64) {
+    let inv = 1.0 / unwrap.f64_max(tol, 1.0e-9)
+    let q = |v: f64| -> i64 {
+        let s = v * inv
+        let fl = std.f64.floor(s)
+        if s - fl >= 0.5 { (fl + 1.0).to_i64() } else { fl.to_i64() }
+    }
+    (q(p.x), q(p.y), q(p.z))
+}
+
+@deterministic
+priv fn edge_pair_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// Computes a full `ParcelReceipt` inspecting geometry, byte breakdown, mesh faults
+/// (`flat`, `open`, `crowded`, `doubled`), UV bounds, and texel density (`ef1625765`).
+pub fn inspect_model_receipt(
+    model: Model,
+    finish: Option<FinishMaps>,
+    glb_bytes_len: u64,
+) -> ParcelReceipt {
+    let world = model.world_rest()
+    let total_tris = 0u64
+    let total_verts = 0u64
+    let geom_bytes = 0u64
+    let parts_costs = Vec.with_capacity<PartExportCost>(model.parts.len())
+
+    let flat_total = 0u64
+    let open_total = 0u64
+    let crowded_total = 0u64
+    let doubled_total = 0u64
+    let best_flat = 0u64; let worst_flat: Option<str> = .None
+    let best_open = 0u64; let worst_open: Option<str> = .None
+    let best_crowded = 0u64; let worst_crowded: Option<str> = .None
+    let best_doubled = 0u64; let worst_doubled: Option<str> = .None
+
+    let b_opt = model.bounds()
+    let min_b: [f64; 3] = match b_opt { .Some(b) => [round4_p(b.min.x), round4_p(b.min.y), round4_p(b.min.z)], .None => [0.0f64, 0.0, 0.0] }
+    let max_b: [f64; 3] = match b_opt { .Some(b) => [round4_p(b.max.x), round4_p(b.max.y), round4_p(b.max.z)], .None => [0.0f64, 0.0, 0.0] }
+    let diag = match b_opt { .Some(b) => DVec3.length(b.size()), .None => 0.0 }
+    let dup_tol = PARCEL_CLOSE_M + diag * PARCEL_CLOSE_SHARE
+
+    // Coplanar duplicate triangle hash buckets (quantized centroid + normal)
+    let seen_tris = std.BTreeMap.new<str, u64>()
+    let uv_outside = 0u64
+    let texel_samples = Vec.new<(f64, f64)>() // (weight = 3D area, texels_per_m)
+
+    for pi in 0u64..model.parts.len() {
+        let part = model.parts[pi]
+        let s = part.solid
+        let nt = s.triangles.len()
+        let nv = nt * 3u64
+        // Unshared GLB attributes: pos(12) + norm(12) + idx(4) + optional uv(8)
+        let has_uv = match finish {
+            .Some(fm) => pi < fm.layout.uvs.len() && fm.layout.uvs[pi].len() == nt
+            .None => false
+        }
+        let stride = if has_uv { 36u64 } else { 28u64 }
+        let p_bytes = nv * stride
+        total_tris += nt
+        total_verts += nv
+        geom_bytes += p_bytes
+        parts_costs.push(PartExportCost {
+            name: part.name.clone()
+            triangles: nt
+            vertices: nv
+            bytes: p_bytes
+        })
+
+        // Edge topology + flat/doubled face inspection
+        let edge_counts = std.BTreeMap.new<(u32, u32), u32>()
+        let p_flat = 0u64
+        let p_doubled = 0u64
+        let xf = world[pi]
+        for t in 0u64..nt {
+            let tri = s.triangles[t]
+            let a = xf.transform_point3(s.points[tri[0u64].to_u64()])
+            let b = xf.transform_point3(s.points[tri[1u64].to_u64()])
+            let c = xf.transform_point3(s.points[tri[2u64].to_u64()])
+            if tri_is_flat(a, b, c) {
+                p_flat += 1u64
+            } else {
+                let cen = (a + b + c) * (1.0 / 3.0)
+                let n = unwrap.dvec3_normalize_or(DVec3.cross(b - a, c - a), DVec3.Y)
+                let ck = quant_pt_key(cen, dup_tol)
+                let nk = quant_pt_key(n, 0.05)
+                let tkey = "${ck.0}:${ck.1}:${ck.2}:${nk.0}:${nk.1}:${nk.2}"
+                match seen_tris.get_cloned(tkey) {
+                    .Some(_) => { p_doubled += 1u64 }
+                    .None => { seen_tris.insert(move tkey, pi) }
+                }
+            }
+            let es: [(u32, u32); 3] = [
+                edge_pair_key(tri[0u64], tri[1u64]),
+                edge_pair_key(tri[1u64], tri[2u64]),
+                edge_pair_key(tri[2u64], tri[0u64]),
+            ]
+            for ei in 0u64..3u64 {
+                let prev = match edge_counts.get_cloned(es[ei]) { .Some(v) => v, .None => 0u32 }
+                edge_counts.insert(es[ei], prev + 1u32)
+            }
+
+            // UV bounds & texel density sampling
+            if has_uv {
+                if finish is .Some(fm) {
+                    let uvs = fm.layout.uvs[pi][t]
+                    let out_b = false
+                    for k in 0u64..3u64 {
+                        let u = uvs[k][0u64]; let v = uvs[k][1u64]
+                        if u < -1.0e-4f32 || u > 1.0001f32 || v < -1.0e-4f32 || v > 1.0001f32 {
+                            out_b = true
+                        }
+                    }
+                    if out_b { uv_outside += 1u64 }
+                    let uv_d: [[f64; 2]; 3] = [
+                        [uvs[0u64][0u64].to_f64(), uvs[0u64][1u64].to_f64()],
+                        [uvs[1u64][0u64].to_f64(), uvs[1u64][1u64].to_f64()],
+                        [uvs[2u64][0u64].to_f64(), uvs[2u64][1u64].to_f64()],
+                    ]
+                    let edge_f = fm.size.to_f64()
+                    if lint_grain([a, b, c], uv_d, [edge_f, edge_f]) is .Some(g) {
+                        texel_samples.push((g.area, g.texels))
+                    }
+                }
+            }
+        }
+        let p_open = 0u64
+        let p_crowded = 0u64
+        edge_counts.for_each { _ek, cnt =>
+            if cnt == 1u32 { p_open += 1u64 }
+            else if cnt > 2u32 { p_crowded += 1u64 }
+        }
+        flat_total += p_flat
+        open_total += p_open
+        crowded_total += p_crowded
+        doubled_total += p_doubled
+        if p_flat > best_flat { best_flat = p_flat; worst_flat = .Some(part.name.clone()) }
+        if p_open > best_open { best_open = p_open; worst_open = .Some(part.name.clone()) }
+        if p_crowded > best_crowded { best_crowded = p_crowded; worst_crowded = .Some(part.name.clone()) }
+        if p_doubled > best_doubled { best_doubled = p_doubled; worst_doubled = .Some(part.name.clone()) }
+    }
+
+    // Sort part costs descending by triangle count, then name ascending
+    let si = 1u64
+    while si < parts_costs.len() {
+        let key_t = parts_costs[si].triangles
+        let key_n = parts_costs[si].name.clone()
+        let key_v = parts_costs[si].vertices
+        let key_b = parts_costs[si].bytes
+        let sj = si
+        while sj > 0u64 && (key_t > parts_costs[sj - 1u64].triangles || (key_t == parts_costs[sj - 1u64].triangles && key_n < parts_costs[sj - 1u64].name)) {
+            let prev = parts_costs[sj - 1u64]
+            parts_costs[sj] = PartExportCost { name: prev.name.clone(), triangles: prev.triangles, vertices: prev.vertices, bytes: prev.bytes }
+            sj -= 1u64
+        }
+        parts_costs[sj] = PartExportCost { name: move key_n, triangles: key_t, vertices: key_v, bytes: key_b }
+        si += 1u64
+    }
+
+    // Texture byte accounting
+    let images = Vec.new<ParcelImageInfo>()
+    let tex_bytes = 0u64
+    if finish is .Some(fm) {
+        let c_len = match try fm.color_png() { .Ok(v) => v.len(), .Err(_) => 0u64 }
+        let n_len = match try fm.normal_png() { .Ok(v) => v.len(), .Err(_) => 0u64 }
+        let o_len = match try fm.orm_png() { .Ok(v) => v.len(), .Err(_) => 0u64 }
+        tex_bytes = c_len + n_len + o_len
+        images.push(ParcelImageInfo { name: "color", width: fm.size, height: fm.size, bytes: c_len })
+        images.push(ParcelImageInfo { name: "normal", width: fm.size, height: fm.size, bytes: n_len })
+        images.push(ParcelImageInfo { name: "orm", width: fm.size, height: fm.size, bytes: o_len })
+    }
+
+    // Animation byte estimate
+    let anim_bytes = 0u64
+    for ci in 0u64..model.clips.len() {
+        for ti in 0u64..model.clips[ci].tracks.len() {
+            anim_bytes += model.clips[ci].tracks[ti].keys.len() * 44u64
+        }
+    }
+    let all_bytes = if glb_bytes_len > 0u64 { glb_bytes_len } else { geom_bytes + tex_bytes + anim_bytes }
+    let known_b = geom_bytes + tex_bytes + anim_bytes
+    let other_bytes = if all_bytes > known_b { all_bytes - known_b } else { 0u64 }
+
+    // Quantile texels per metre (5%, 50%, 95%)
+    let uv_opt: Option<ParcelUvLayout> = if finish is .Some(_) {
+        .Some(ParcelUvLayout { outside: uv_outside, shared_ratio: 0.0 })
+    } else {
+        .None
+    }
+    let texels_opt: Option<ParcelTexels> = if !texel_samples.is_empty() {
+        let ts = texel_samples
+        let ti = 1u64
+        while ti < ts.len() {
+            let key = ts[ti]
+            let tj = ti
+            while tj > 0u64 && key.1 < ts[tj - 1u64].1 { ts[tj] = ts[tj - 1u64]; tj -= 1u64 }
+            ts[tj] = key
+            ti += 1u64
+        }
+        let total_w = 0.0
+        for k in 0u64..ts.len() { total_w += ts[k].0 }
+        let at_q = |q: f64| -> f64 {
+            let target = total_w * q
+            let acc = 0.0
+            for k in 0u64..ts.len() {
+                acc += ts[k].0
+                if acc >= target { return round4_p(ts[k].1) }
+            }
+            round4_p(ts[ts.len() - 1u64].1)
+        }
+        let coarsest_mat = if !model.materials.is_empty() { model.materials[0u64].name.clone() } else { "default" }
+        .Some(ParcelTexels {
+            least: at_q(0.05)
+            middle: at_q(0.50)
+            most: at_q(0.95)
+            coarsest: move coarsest_mat
+        })
+    } else {
+        .None
+    }
+
+    let mat_count = if model.materials.is_empty() { 1u64 } else { model.materials.len() }
+    let bone_count = match model.skeleton { .Some(sk) => sk.bones.len(), .None => 0u64 }
+
+    ParcelReceipt {
+        triangles: total_tris
+        vertices: total_verts
+        stored_triangles: total_tris
+        stored_vertices: total_verts
+        min: min_b
+        max: max_b
+        materials: mat_count
+        bones: bone_count
+        bytes: ParcelBytes {
+            all: all_bytes
+            geometry: geom_bytes
+            levels: 0u64
+            textures: tex_bytes
+            animation: anim_bytes
+            other: other_bytes
+            images: move images
+        }
+        mesh: ParcelMeshFaults {
+            flat: flat_total
+            open: open_total
+            crowded: crowded_total
+            doubled: doubled_total
+            worst_flat: move worst_flat
+            worst_open: move worst_open
+            worst_crowded: move worst_crowded
+            worst_doubled: move worst_doubled
+        }
+        uv: uv_opt
+        texels: move texels_opt
+        parts: move parts_costs
+    }
+}
+
+/// Checks a `ParcelReceipt` against an `ExportBudget` (`export/budget.rs::hold`, `ef1625765`).
+/// Fails with `Fault { code: "over_budget" }` naming every exceeded limit and actionable fixes!
+pub fn ExportBudget.check_receipt(b: ExportBudget, r: ParcelReceipt, compressed: bool) fails { Fault } {
+    b.validate()?
+    let msgs = Vec.new<str>()
+    let fixes = Vec.new<str>()
+    let tri_over = false
+    let byte_over = false
+    if b.max_triangles is .Some(lim) {
+        if r.triangles > lim {
+            tri_over = true
+            msgs.push("${r.triangles} triangles, ${r.triangles - lim} more than ${lim}")
+        }
+    }
+    if b.max_vertices is .Some(lim) {
+        if r.vertices > lim {
+            tri_over = true
+            msgs.push("${r.vertices} vertices, ${r.vertices - lim} more than ${lim}")
+        }
+    }
+    if b.max_bytes is .Some(lim) {
+        if r.bytes.all > lim {
+            byte_over = true
+            msgs.push("${r.bytes.all} bytes, ${r.bytes.all - lim} more than ${lim}")
+        }
+    }
+    if b.max_materials is .Some(lim) {
+        if r.materials > lim {
+            msgs.push("${r.materials} materials, ${r.materials - lim} more than ${lim}")
+            fixes.push("Give parts that look alike the same material.")
+        }
+    }
+    if b.max_bones is .Some(lim) {
+        if r.bones > lim {
+            msgs.push("${r.bones} bones, ${r.bones - lim} more than ${lim}")
+            fixes.push("Leave out bones that move little, such as single finger joints.")
+        }
+    }
+    if msgs.is_empty() { return }
+
+    if tri_over {
+        let top_part = if !r.parts.is_empty() { " (costliest: `${r.parts[0u64].name}` with ${r.parts[0u64].triangles} tris)" } else { "" }
+        fixes.push("Make the costliest parts simpler${top_part}, or generate LOD levels and export `level: 1`.")
+    }
+    if byte_over {
+        if r.bytes.textures >= r.bytes.geometry && !r.bytes.images.is_empty() {
+            let max_e = 0u32
+            for i in 0u64..r.bytes.images.len() {
+                let e = if r.bytes.images[i].width > r.bytes.images[i].height { r.bytes.images[i].width } else { r.bytes.images[i].height }
+                if e > max_e { max_e = e }
+            }
+            if max_e > 1u32 {
+                fixes.push("Set `maxTexture: ${max_e / 2u32}` to halve image dimensions in the exported file.")
+            }
+        }
+        if !compressed && (r.bytes.geometry + r.bytes.levels + r.bytes.animation) * 4u64 > r.bytes.all {
+            fixes.push("Enable `compress: true` to pack meshes and animation tracks.")
+        }
+    }
+    let joined_msg = join_strs(msgs.view_of(), ", and ")
+    let joined_fix = if fixes.is_empty() { "Leave out what nobody sees." } else { join_strs(fixes.view_of(), " ") }
+    fail Fault.new("over_budget", "The file would hold ${joined_msg}. It was not written.")
+        .with_fix(joined_fix)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Texture Halving (`maxTexture`) & Vertex Tangent Generation (`tangents.rs`)
+// ---------------------------------------------------------------------------
+
+/// Box-filter halves an RGBA8 image dimension-by-dimension (`export/budget.rs` `maxTexture`, `ef1625765`).
+@deterministic
+pub fn downscale_rgba8_half(rgba: [u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    let nw = if width > 1u32 { width / 2u32 } else { 1u32 }
+    let nh = if height > 1u32 { height / 2u32 } else { 1u32 }
+    let out = Vec.filled<u8>(nw.to_u64() * nh.to_u64() * 4u64, 0u8)
+    for y in 0u32..nh {
+        let sy0 = (y * 2u32).to_u64()
+        let sy1 = if sy0 + 1u64 < height.to_u64() { sy0 + 1u64 } else { sy0 }
+        for x in 0u32..nw {
+            let sx0 = (x * 2u32).to_u64()
+            let sx1 = if sx0 + 1u64 < width.to_u64() { sx0 + 1u64 } else { sx0 }
+            let dst = (y.to_u64() * nw.to_u64() + x.to_u64()) * 4u64
+            let i00 = (sy0 * width.to_u64() + sx0) * 4u64
+            let i10 = (sy0 * width.to_u64() + sx1) * 4u64
+            let i01 = (sy1 * width.to_u64() + sx0) * 4u64
+            let i11 = (sy1 * width.to_u64() + sx1) * 4u64
+            for ch in 0u64..4u64 {
+                let sum = rgba[i00 + ch].to_u32() + rgba[i10 + ch].to_u32() + rgba[i01 + ch].to_u32() + rgba[i11 + ch].to_u32()
+                out[dst + ch] = ((sum + 2u32) / 4u32).to_u8()
+            }
+        }
+    }
+    (move out, nw, nh)
+}
+
+/// Repeatedly halves an RGBA8 image until `max(width, height) <= max_edge` (`ef1625765`).
+@deterministic
+pub fn cap_rgba8_max_texture(rgba: [u8], width: u32, height: u32, max_edge: u32) -> (Vec<u8>, u32, u32) {
+    let cur = Vec.with_capacity<u8>(rgba.len())
+    for i in 0u64..rgba.len() { cur.push(rgba[i]) }
+    let w = width
+    let h = height
+    let cap = if max_edge < 1u32 { 1u32 } else { max_edge }
+    while (w > cap || h > cap) && (w > 1u32 || h > 1u32) {
+        let (next, nw, nh) = downscale_rgba8_half(cur.view_of(), w, h)
+        cur = move next
+        w = nw
+        h = nh
+    }
+    (move cur, w, h)
+}
+
+/// Computes per-triangle-corner `VEC4` tangent `(tx, ty, tz, sign)` matching
+/// `kernel/parcel/tangents.rs` (`ef1625765`), with deterministic orthonormal fallback
+/// where UV gradients are degenerate.
+@deterministic
+pub fn compute_solid_tangents(solid: Solid, tri_uvs: [[[f32; 2]; 3]]) -> Vec<[f32; 4]> {
+    let nt = solid.triangles.len()
+    let out = Vec.with_capacity<[f32; 4]>(nt * 3u64)
+    for t in 0u64..nt {
+        let c = solid.corners(t)
+        let n = solid.normal(t)
+        let e1 = c[1u64] - c[0u64]
+        let e2 = c[2u64] - c[0u64]
+        let tan4: [f32; 4] = if t < tri_uvs.len() {
+            let uvs = tri_uvs[t]
+            let du1 = (uvs[1u64][0u64] - uvs[0u64][0u64]).to_f64()
+            let dv1 = (uvs[1u64][1u64] - uvs[0u64][1u64]).to_f64()
+            let du2 = (uvs[2u64][0u64] - uvs[0u64][0u64]).to_f64()
+            let dv2 = (uvs[2u64][1u64] - uvs[0u64][1u64]).to_f64()
+            let det = du1 * dv2 - dv1 * du2
+            if std.f64.abs(det) > 1.0e-12 {
+                let r = 1.0 / det
+                let tx = (e1 * dv2 - e2 * dv1) * r
+                let bx = (e2 * du1 - e1 * du2) * r
+                // Gram-Schmidt orthogonalize tangent against face normal
+                let ortho = tx - n * DVec3.dot(n, tx)
+                let ol = DVec3.length(ortho)
+                if ol > 1.0e-12 {
+                    let tn = ortho * (1.0 / ol)
+                    let hand: f32 = if DVec3.dot(DVec3.cross(n, tn), bx) < 0.0 { -1.0f32 } else { 1.0f32 }
+                    [tn.x.to_f32(), tn.y.to_f32(), tn.z.to_f32(), hand]
+                } else {
+                    let (ax, _, _) = basis_mat(n)
+                    [ax.x.to_f32(), ax.y.to_f32(), ax.z.to_f32(), 1.0f32]
+                }
+            } else {
+                let (ax, _, _) = basis_mat(n)
+                [ax.x.to_f32(), ax.y.to_f32(), ax.z.to_f32(), 1.0f32]
+            }
+        } else {
+            let (ax, _, _) = basis_mat(n)
+            [ax.x.to_f32(), ax.y.to_f32(), ax.z.to_f32(), 1.0f32]
+        }
+        out.push(tan4)
+        out.push(tan4)
+        out.push(tan4)
+    }
+    out
+}

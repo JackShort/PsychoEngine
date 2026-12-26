@@ -1,0 +1,421 @@
+/// Deterministic texel & L1 Spherical Harmonics air-probe radiance integrator,
+/// firefly clamping, edge-preserving bilateral denoiser, and UV-chart margin dilation.
+/// Uses `pe_math.Half` (`f16`) and `pack_rgb9e5` for bit-exact cross-platform output.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_light_baker
+
+@derive(Copy, Eq, Show)
+pub struct BakeEmitter {
+    pub pos: pe_math.Vec3
+    pub color: pe_math.Vec3
+    pub power: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BakeEnvironment {
+    pub sky_zenith: pe_math.Vec3
+    pub sky_horizon: pe_math.Vec3
+    pub ground_albedo: pe_math.Vec3
+    pub sun_dir: pe_math.Vec3
+    pub sun_strength: f32
+}
+
+pub fn BakeEnvironment.default() -> BakeEnvironment {
+    BakeEnvironment {
+        sky_zenith: pe_math.Vec3.new(0.22f32, 0.38f32, 0.72f32)
+        sky_horizon: pe_math.Vec3.new(0.55f32, 0.62f32, 0.70f32)
+        ground_albedo: pe_math.Vec3.new(0.18f32, 0.16f32, 0.14f32)
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.85f32, 0.33f32).normalize()
+        sun_strength: 3.0f32
+    }
+}
+
+/// Deterministic PCG-style hash for stratified hemisphere sampling (bit-exact native == Wasm32).
+@overflow(wrap)
+@deterministic
+@inline
+priv fn sample_hash(x_in: u32) -> u32 {
+    let x = x_in
+    x = x ^ (x >> 16u32)
+    x = x * 0x7feb_352du32
+    x = x ^ (x >> 15u32)
+    x = x * 0x846c_a68bu32
+    x ^ (x >> 16u32)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn hash_unit(seed: u32, a: u32, b: u32) -> f32 {
+    let h = sample_hash(seed ^ sample_hash(a * 374761393u32 + b * 668265263u32 + 1u32))
+    (h >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Cosine-weighted hemisphere sample in tangent frame around `normal`.
+@deterministic
+priv fn cosine_hemisphere(normal: pe_math.Vec3, u1: f32, u2: f32) -> pe_math.Vec3 {
+    let r = std.f32.sqrt(pe_math.f32_clamp(u1, 0.0f32, 1.0f32))
+    let phi = pe_math.TAU_F32 * u2
+    let (sp, cp) = std.f32.sin_cos(phi)
+    let lx = r * cp
+    let ly = r * sp
+    let lz = std.f32.sqrt(pe_math.f32_max(1.0f32 - u1, 0.0f32))
+    let up = if std.f32.abs(normal.y) < 0.99f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+    let t = up.cross(normal).normalize()
+    let b = normal.cross(t)
+    t.scale(lx).add(b.scale(ly)).add(normal.scale(lz)).normalize()
+}
+
+/// Uniform sphere sample for 4π L1 SH probe integration.
+@deterministic
+priv fn uniform_sphere(u1: f32, u2: f32) -> pe_math.Vec3 {
+    let z = 1.0f32 - 2.0f32 * pe_math.f32_clamp(u1, 0.0f32, 1.0f32)
+    let r = std.f32.sqrt(pe_math.f32_max(1.0f32 - z * z, 0.0f32))
+    let phi = pe_math.TAU_F32 * u2
+    let (sp, cp) = std.f32.sin_cos(phi)
+    pe_math.Vec3.new(r * cp, z, r * sp)
+}
+
+/// Evaluates deterministic sky + bounce + emissive radiance arriving from direction `dir` at `pos`.
+@deterministic
+pub fn eval_incoming_radiance(
+    pos: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    env: BakeEnvironment,
+    emitters: [BakeEmitter],
+    bounces: u32,
+) -> pe_math.Vec3 {
+    let rad = if dir.y >= 0.0f32 {
+        let t = pe_math.f32_clamp(dir.y, 0.0f32, 1.0f32)
+        env.sky_horizon.lerp(env.sky_zenith, t)
+    } else {
+        // Indirect ground bounce scaled by bounce depth
+        let bounce_gain = if bounces == 0u32 { 0.0f32 } else { 1.0f32 - 1.0f32 / (bounces.to_f32() + 1.0f32) }
+        env.ground_albedo.scale(bounce_gain * (0.35f32 + 0.65f32 * pe_math.f32_max(env.sun_dir.y, 0.0f32)))
+    }
+    // Add glowing emissive surfaces along the ray cone
+    for i in 0u64..emitters.len() {
+        let em = emitters[i]
+        let to_em = em.pos.sub(pos)
+        let d2 = to_em.length_squared()
+        if d2 > 1.0e-4f32 {
+            let ldir = to_em.scale(1.0f32 / std.f32.sqrt(d2))
+            let align = pe_math.f32_max(dir.dot(ldir), 0.0f32)
+            let cone = align * align * align * align
+            let atten = em.power / (4.0f32 * pe_math.PI_F32 * (d2 + 0.25f32))
+            rad = rad.add(em.color.scale(atten * cone))
+        }
+    }
+    rad
+}
+
+/// Applies optional firefly clamping, returning `(clamped_rgb, dropped_luminance)`.
+@deterministic
+priv fn clamp_radiance(c: pe_math.Vec3, clamp_max: Option<f32>) -> (pe_math.Vec3, f32) {
+    let .Some(cap) = clamp_max else { return (c, 0.0f32) }
+    let peak = pe_math.f32_max(pe_math.f32_max(c.x, c.y), c.z)
+    if peak <= cap || peak <= 1.0e-9f32 {
+        return (c, 0.0f32)
+    }
+    let scale = cap / peak
+    let clamped = c.scale(scale)
+    let lum_before = 0.2126f32 * c.x + 0.7152f32 * c.y + 0.0722f32 * c.z
+    let lum_after = lum_before * scale
+    (clamped, lum_before - lum_after)
+}
+
+// ============================================================================
+// L1 Spherical Harmonics Air Probe Integration (`f16` via `pe_math.Half`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ShL1 {
+    pub c0: pe_math.Vec3
+    pub cx: pe_math.Vec3
+    pub cy: pe_math.Vec3
+    pub cz: pe_math.Vec3
+}
+
+pub fn ShL1.zero() -> ShL1 {
+    ShL1 {
+        c0: pe_math.Vec3.zero()
+        cx: pe_math.Vec3.zero()
+        cy: pe_math.Vec3.zero()
+        cz: pe_math.Vec3.zero()
+    }
+}
+
+/// Integrates L1 Spherical Harmonics (`Y00, Y1x, Y1y, Y1z`) at probe position `pos`
+/// and packs into the 16-word `AirProbeGpu` format (using `pe_math.Half`).
+@deterministic
+pub fn integrate_air_probe(
+    pos: pe_math.Vec3,
+    valid: bool,
+    wall_dists: [f32; 6], // [+x, +y, +z, -x, -y, -z]
+    env: BakeEnvironment,
+    emitters: [BakeEmitter],
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    probe_index: u32,
+) -> [u32; 16] {
+    let sh = ShL1.zero()
+    let n = if samples < 4u32 { 4u32 } else { samples }
+    if valid {
+        let inv_n = 1.0f32 / n.to_f32()
+        for s in 0u32..n {
+            let u1 = (s.to_f32() + hash_unit(seed, probe_index, s * 2u32)) * inv_n
+            let u2 = hash_unit(seed ^ 0x9e37_79b9u32, probe_index, s * 2u32 + 1u32)
+            let dir = uniform_sphere(u1, u2)
+            let raw = eval_incoming_radiance(pos, dir, env, emitters, bounces)
+            let (rad, _drop) = clamp_radiance(raw, clamp_max)
+            sh.c0 = sh.c0.add(rad)
+            sh.cx = sh.cx.add(rad.scale(dir.x))
+            sh.cy = sh.cy.add(rad.scale(dir.y))
+            sh.cz = sh.cz.add(rad.scale(dir.z))
+        }
+        sh.c0 = sh.c0.scale(inv_n)
+        sh.cx = sh.cx.scale(inv_n * 3.0f32)
+        sh.cy = sh.cy.scale(inv_n * 3.0f32)
+        sh.cz = sh.cz.scale(inv_n * 3.0f32)
+    }
+    let words: [u32; 16] = [0u32; 16]
+    words[0u64] = std.f32.to_bits(pos.x)
+    words[1u64] = std.f32.to_bits(pos.y)
+    words[2u64] = std.f32.to_bits(pos.z)
+    words[3u64] = if valid { 1u32 } else { 0u32 }
+    // Pack SH L0 & L1 coefficients as `f16` pairs into words 4..=9
+    words[4u64] = pack_f16x2(sh.c0.x, sh.c0.y)
+    words[5u64] = pack_f16x2(sh.c0.z, sh.cx.x)
+    words[6u64] = pack_f16x2(sh.cx.y, sh.cx.z)
+    words[7u64] = pack_f16x2(sh.cy.x, sh.cy.y)
+    words[8u64] = pack_f16x2(sh.cy.z, sh.cz.x)
+    words[9u64] = pack_f16x2(sh.cz.y, sh.cz.z)
+    // Pack 6-axis wall distances as `f16` pairs into words 10..=12 (matching `worst.rs::spots`!)
+    words[10u64] = pack_f16x2(wall_dists[0u64], wall_dists[1u64])
+    words[11u64] = pack_f16x2(wall_dists[2u64], wall_dists[3u64])
+    words[12u64] = pack_f16x2(wall_dists[4u64], wall_dists[5u64])
+    words[13u64] = pack_rgb9e5([sh.c0.x, sh.c0.y, sh.c0.z])
+    words[14u64] = 0u32
+    words[15u64] = 0u32
+    words
+}
+
+/// Evaluates directional irradiance from a packed 16-word `AirProbeGpu` along `normal`.
+@deterministic
+pub fn eval_probe_sh(words: [u32; 16], normal: pe_math.Vec3) -> pe_math.Vec3 {
+    let w4 = unpack_f16x2(words[4u64])
+    let w5 = unpack_f16x2(words[5u64])
+    let w6 = unpack_f16x2(words[6u64])
+    let w7 = unpack_f16x2(words[7u64])
+    let w8 = unpack_f16x2(words[8u64])
+    let w9 = unpack_f16x2(words[9u64])
+    let c0 = pe_math.Vec3.new(w4[0u64], w4[1u64], w5[0u64])
+    let cx = pe_math.Vec3.new(w5[1u64], w6[0u64], w6[1u64])
+    let cy = pe_math.Vec3.new(w7[0u64], w7[1u64], w8[0u64])
+    let cz = pe_math.Vec3.new(w8[1u64], w9[0u64], w9[1u64])
+    let n = normal.normalize_or_zero()
+    let r = c0.add(cx.scale(n.x * 0.5f32)).add(cy.scale(n.y * 0.5f32)).add(cz.scale(n.z * 0.5f32))
+    pe_math.Vec3.new(pe_math.f32_max(r.x, 0.0f32), pe_math.f32_max(r.y, 0.0f32), pe_math.f32_max(r.z, 0.0f32))
+}
+
+// ============================================================================
+// Texel Chart Radiance Accumulation, Bilateral Denoising & Margin Dilation
+// ============================================================================
+
+pub struct ChartBakeResult {
+    pub texels: Vec<u32>
+    pub noise: f32
+    pub dropped: f32
+}
+
+/// Deterministic lightmap chart baking with stratified hemisphere tracing, firefly clamping,
+/// bilateral edge-preserving denoising (`smooth` rounds), UV-chart margin dilation, and
+/// `rgb9e5ufloat` packing (2-layer shared or 4-layer directional).
+@deterministic
+pub fn bake_chart(
+    size: [u32; 2],
+    origin: pe_math.Vec3,
+    axis_u: pe_math.Vec3,
+    axis_v: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    layers: u32,
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    smooth_rounds: u32,
+    margin: u32,
+    seed: u32,
+    env: BakeEnvironment,
+    emitters: [BakeEmitter],
+) -> ChartBakeResult {
+    let w = size[0u64].to_u64()
+    let h = size[1u64].to_u64()
+    let count = w * h
+    let n_samp = if samples < 4u32 { 4u32 } else { samples }
+    let inv_n = 1.0f32 / n_samp.to_f32()
+
+    let base_rgb = Vec.filled<[f32; 3]>(count, [0.0f32; 3])
+    let dir_vec = Vec.filled<[f32; 3]>(count, [0.5f32, 0.5f32, 1.0f32])
+    let mask = Vec.filled<bool>(count, true)
+
+    let total_lum: f64 = 0.0
+    let dropped_lum: f64 = 0.0
+    let var_sum: f64 = 0.0
+
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let idx = y * w + x
+            let u = (x.to_f32() + 0.5f32) / w.to_f32()
+            let v = (y.to_f32() + 0.5f32) / h.to_f32()
+            let pos = origin.add(axis_u.scale(u)).add(axis_v.scale(v))
+            let sum_c = pe_math.Vec3.zero()
+            let sum_d = pe_math.Vec3.zero()
+            let lum_acc: f64 = 0.0
+            let lum_sq: f64 = 0.0
+
+            for s in 0u32..n_samp {
+                let r1 = (s.to_f32() + hash_unit(seed, idx.to_u32(), s * 2u32)) * inv_n
+                let r2 = hash_unit(seed ^ 0x517cc1b7u32, idx.to_u32(), s * 2u32 + 1u32)
+                let d = cosine_hemisphere(normal, r1, r2)
+                let raw = eval_incoming_radiance(pos, d, env, emitters, bounces)
+                let (clamped, drop) = clamp_radiance(raw, clamp_max)
+                let lum = (0.2126f32 * clamped.x + 0.7152f32 * clamped.y + 0.0722f32 * clamped.z).to_f64()
+                total_lum += lum + drop.to_f64()
+                dropped_lum += drop.to_f64()
+                lum_acc += lum
+                lum_sq += lum * lum
+                sum_c = sum_c.add(clamped)
+                sum_d = sum_d.add(d.scale(pe_math.f32_max(lum.to_f32(), 1.0e-4f32)))
+            }
+            let mean_c = sum_c.scale(inv_n)
+            base_rgb[idx] = [mean_c.x, mean_c.y, mean_c.z]
+            let dom_dir = sum_d.normalize_or_zero()
+            dir_vec[idx] = [dom_dir.x * 0.5f32 + 0.5f32, dom_dir.y * 0.5f32 + 0.5f32, dom_dir.z * 0.5f32 + 0.5f32]
+
+            let mean_l = lum_acc * inv_n.to_f64()
+            let var_l = pe_math.f64_max(lum_sq * inv_n.to_f64() - mean_l * mean_l, 0.0)
+            var_sum += std.f64.sqrt(var_l * inv_n.to_f64())
+        }
+    }
+
+    // Bilateral edge-preserving denoising (`smooth_rounds`)
+    let denoised = denoise_chart(base_rgb.view_of(), w, h, smooth_rounds)
+    // Margin dilation over border ring (preserves valid texels, fills invalid bleed slots)
+    let dilated = dilate_chart(denoised.view_of(), mask.view_of(), w, h, margin)
+
+    let lay = if layers == 2u32 { 2u64 } else { 4u64 }
+    let out = Vec.with_capacity<u32>(count * lay)
+    // Layer 0: base irradiance (`rgb9e5ufloat`)
+    for i in 0u64..count { out.push(pack_rgb9e5(dilated[i])) }
+    // Layer 1: dominant direction / luminance-weighted directional term
+    for i in 0u64..count { out.push(pack_rgb9e5(dir_vec[i])) }
+    if lay == 4u64 {
+        // Layers 2 & 3: per-channel directional moments (G & B directional balance)
+        for i in 0u64..count {
+            let c = dilated[i]
+            out.push(pack_rgb9e5([c[0u64] * dir_vec[i][0u64], c[1u64] * dir_vec[i][1u64], c[2u64] * dir_vec[i][2u64]]))
+        }
+        for i in 0u64..count {
+            let c = dilated[i]
+            out.push(pack_rgb9e5([c[0u64] * 0.5f32, c[1u64] * 0.5f32, c[2u64] * 0.5f32]))
+        }
+    }
+
+    let noise = if count > 0u64 { (var_sum / count.to_f64()).to_f32() } else { 0.0f32 }
+    let dropped = if total_lum > 1.0e-9 { (dropped_lum / total_lum).to_f32() } else { 0.0f32 }
+    ChartBakeResult { texels: move out, noise, dropped }
+}
+
+/// Edge-preserving 3×3 bilateral denoiser matching `smooth` rounds.
+@deterministic
+pub fn denoise_chart(src: [[f32; 3]], w: u64, h: u64, rounds: u32) -> Vec<[f32; 3]> {
+    let cur = Vec.with_capacity<[f32; 3]>(src.len())
+    for i in 0u64..src.len() { cur.push(src[i]) }
+    if rounds == 0u32 || w == 0u64 || h == 0u64 { return cur }
+    let next = Vec.filled<[f32; 3]>(src.len(), [0.0f32; 3])
+    for _r in 0u32..rounds {
+        for y in 0u64..h {
+            for x in 0u64..w {
+                let c0 = cur[y * w + x]
+                let acc: [f32; 3] = [0.0f32; 3]
+                let wsum: f32 = 0.0f32
+                let y0 = if y > 0u64 { y - 1u64 } else { 0u64 }
+                let y1 = if y + 1u64 < h { y + 1u64 } else { h - 1u64 }
+                let x0 = if x > 0u64 { x - 1u64 } else { 0u64 }
+                let x1 = if x + 1u64 < w { x + 1u64 } else { w - 1u64 }
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let cn = cur[ny * w + nx]
+                        let dr = cn[0u64] - c0[0u64]
+                        let dg = cn[1u64] - c0[1u64]
+                        let db = cn[2u64] - c0[2u64]
+                        let diff2 = dr * dr + dg * dg + db * db
+                        let spatial: f32 = if nx == x && ny == y { 1.0f32 } else if nx == x || ny == y { 0.5f32 } else { 0.25f32 }
+                        let range_w = 1.0f32 / (1.0f32 + diff2 * 8.0f32)
+                        let wt = spatial * range_w
+                        acc[0u64] += cn[0u64] * wt
+                        acc[1u64] += cn[1u64] * wt
+                        acc[2u64] += cn[2u64] * wt
+                        wsum += wt
+                    }
+                }
+                let inv = if wsum > 1.0e-9f32 { 1.0f32 / wsum } else { 1.0f32 }
+                next[y * w + x] = [acc[0u64] * inv, acc[1u64] * inv, acc[2u64] * inv]
+            }
+        }
+        for i in 0u64..cur.len() { cur[i] = next[i] }
+    }
+    cur
+}
+
+/// Dilates valid texels into invalid margin texels up to `margin` steps so bilinear filtering never samples dark seams.
+@deterministic
+pub fn dilate_chart(src: [[f32; 3]], valid_in: [bool], w: u64, h: u64, margin: u32) -> Vec<[f32; 3]> {
+    let cur = Vec.with_capacity<[f32; 3]>(src.len())
+    let val = Vec.with_capacity<bool>(valid_in.len())
+    for i in 0u64..src.len() { cur.push(src[i]) }
+    for i in 0u64..valid_in.len() { val.push(valid_in[i]) }
+    if margin == 0u32 || w == 0u64 || h == 0u64 { return cur }
+    let next_c = Vec.filled<[f32; 3]>(src.len(), [0.0f32; 3])
+    let next_v = Vec.filled<bool>(valid_in.len(), false)
+    for _step in 0u32..margin {
+        for i in 0u64..cur.len() {
+            next_c[i] = cur[i]
+            next_v[i] = val[i]
+        }
+        for y in 0u64..h {
+            for x in 0u64..w {
+                let idx = y * w + x
+                if val[idx] { continue }
+                let sum: [f32; 3] = [0.0f32; 3]
+                let n: f32 = 0.0f32
+                let y0 = if y > 0u64 { y - 1u64 } else { 0u64 }
+                let y1 = if y + 1u64 < h { y + 1u64 } else { h - 1u64 }
+                let x0 = if x > 0u64 { x - 1u64 } else { 0u64 }
+                let x1 = if x + 1u64 < w { x + 1u64 } else { w - 1u64 }
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let nidx = ny * w + nx
+                        if val[nidx] {
+                            sum[0u64] += cur[nidx][0u64]
+                            sum[1u64] += cur[nidx][1u64]
+                            sum[2u64] += cur[nidx][2u64]
+                            n += 1.0f32
+                        }
+                    }
+                }
+                if n > 0.0f32 {
+                    next_c[idx] = [sum[0u64] / n, sum[1u64] / n, sum[2u64] / n]
+                    next_v[idx] = true
+                }
+            }
+        }
+        for i in 0u64..cur.len() {
+            cur[i] = next_c[i]
+            val[i] = next_v[i]
+        }
+    }
+    cur
+}

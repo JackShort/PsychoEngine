@@ -1,0 +1,606 @@
+/// History of freely propagating pressure dipoles for water queries and incident hull loads.
+/// 1:1 bit-exact port of `plugins/ocean/src/trail.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, `--fp-strict`).
+namespace pe_ocean
+
+priv const TRAIL_GROUP: u32 = 15u32
+priv const TRAIL_HISTORY_TICKS: u8 = 225u8
+priv const TRAIL_DT: f32 = 1.0f32 / 60.0f32
+priv const TRAIL_CENTROID_ALLOWANCE: f32 = 6.0f32 * (1.0f32 / 60.0f32)
+priv const TRAIL_END_AGE: f32 = 225.0f32 * (1.0f32 / 60.0f32) - 6.0f32 * (1.0f32 / 60.0f32)
+priv const TRAIL_FADE_SECONDS: f32 = 0.52f32
+priv const TRAIL_C: f32 = 2.657668f32 // sqrt(9.81 * 0.72)
+
+/// Set of dipole indices intersecting a receiving hull or buoyant piece.
+@derive(Eq, Show)
+pub struct DipoleSet {
+    pub indices: Vec<u64>
+}
+
+pub fn DipoleSet.empty() -> DipoleSet {
+    DipoleSet { indices: Vec.new<u64>() }
+}
+
+@inline
+pub fn DipoleSet.is_empty(d: DipoleSet) -> bool {
+    d.indices.is_empty()
+}
+
+/// Deterministic non-zero 64-bit FNV-1a owner key derived from an entity ID string.
+@deterministic
+@overflow(wrap)
+pub fn owner_key(id: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let bytes: [u8] = id
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x00000100000001b3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Dipole {
+    pub x: f32
+    pub z: f32
+    pub fx: f32
+    pub fz: f32
+    pub half: f32
+    pub beam: f32
+    pub impulse: f32
+    pub age: f32
+    pub variance: f32
+    pub owner: u64
+}
+
+pub fn Dipole.empty() -> Dipole {
+    Dipole {
+        x: 0.0f32, z: 0.0f32, fx: 0.0f32, fz: 0.0f32,
+        half: 0.0f32, beam: 0.0f32, impulse: 0.0f32, age: 0.0f32,
+        variance: 0.0f32, owner: 0u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DipoleFactors {
+    pub ends: [[f32; 4]; 2]
+}
+
+pub fn DipoleFactors.zero() -> DipoleFactors {
+    DipoleFactors { ends: [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 2] }
+}
+
+@deterministic
+priv fn Dipole.merge(mut d: Dipole, other: Dipole) {
+    if d.impulse == 0.0f32 {
+        d = other
+        return
+    }
+    let dx = other.x - d.x
+    let dz = other.z - d.z
+    let along = dx * d.fx + dz * d.fz
+    d.impulse = d.impulse + other.impulse
+    let mix_k = other.impulse / d.impulse
+    d.variance = d.variance + (other.variance - d.variance) * mix_k + mix_k * (1.0f32 - mix_k) * along * along
+    d.x = d.x + mix_k * dx
+    d.z = d.z + mix_k * dz
+    d.age = d.age + mix_k * (other.age - d.age)
+    let b = bearing(d.fx + mix_k * (other.fx - d.fx), d.fz + mix_k * (other.fz - d.fz))
+    d.fx = b[0u64]
+    d.fz = b[1u64]
+}
+
+@deterministic
+priv fn calc_end_factor(half: f32, beam: f32, variance: f32, age: f32, base: f32, p: f32) -> [f32; 4] {
+    let w0 = half / base
+    let width = sqrt_f32(w0 * w0 + 2.0f32 * variance)
+    let tau = (TRAIL_C / sqrt_f32(width * beam)) * age
+    let scale = p * w0 / width
+    let flow = -9.81f32 * scale * age * age / (1.0f32 + 0.25f32 * tau * tau)
+    [width, scale, tau, flow]
+}
+
+@deterministic
+priv fn Dipole.coefficients(d: Dipole, fade: f32) -> DipoleFactors {
+    let w = d.impulse * fade * (1.0f32 / 32767.0f32)
+    DipoleFactors {
+        ends: [
+            calc_end_factor(d.half, d.beam, d.variance, d.age, 3.6055512f32, w),
+            calc_end_factor(d.half, d.beam, d.variance, d.age, 3.0f32, 0.72f32 * w),
+        ]
+    }
+}
+
+@deterministic
+priv fn Dipole.add(d: Dipole, x: f32, z: f32, factors: DipoleFactors, mut sum: [f32; 6]) {
+    let time = d.age
+    let dx = x - d.x
+    let dz = z - d.z
+    let cutoff = d.half * 1.6f32 + 2.8f32 * d.beam + 3.4f32 * time
+    if dx * dx + dz * dz >= cutoff * cutoff { return }
+    let along = (d.fx * dx + d.fz * dz) / d.half
+    let across = (d.fx * dz - d.fz * dx) / d.beam
+    let us: [f32; 2] = [along - 0.72f32, along + 0.81f32]
+    for end_idx in 0u64..2u64 {
+        let u = us[end_idx]
+        let f_end = factors.ends[end_idx]
+        let width = f_end[0u64]
+        let weight = f_end[1u64]
+        let tau = f_end[2u64]
+        let flow = f_end[3u64]
+        let a = u * d.half / width
+        let b = across
+        let rr = a * a + b * b
+        if tau >= 7.0f32 || rr >= (tau + 2.7f32) * (tau + 2.7f32) || rr >= 88.36f32 {
+            continue
+        }
+        let r = sqrt_f32(rr)
+        let j = (tau * 5.0f32).to_u64()
+        let i = (r * 5.0f32).to_u64()
+        if j >= 35u64 || i >= 47u64 {
+            continue
+        }
+        let s = tau * 5.0f32 - j.to_f32()
+        let f = r * 5.0f32 - i.to_f32()
+        let inv = 1.0f32 / std.f32.max(rr, 1.0e-6f32)
+        let angle = (b * b) * inv
+        let k = j * 48u64 + i
+
+        let p0 = PROP_MEAN[k * 2u64].to_f32()
+        let q0 = PROP_MEAN[k * 2u64 + 1u64].to_f32()
+        let b0 = q0 - p0
+        let a0 = p0 + angle * b0
+
+        let p1 = PROP_MEAN[(k + 1u64) * 2u64].to_f32()
+        let q1 = PROP_MEAN[(k + 1u64) * 2u64 + 1u64].to_f32()
+        let b1 = q1 - p1
+        let a1 = p1 + angle * b1
+
+        let p2 = PROP_MEAN[(k + 48u64) * 2u64].to_f32()
+        let q2 = PROP_MEAN[(k + 48u64) * 2u64 + 1u64].to_f32()
+        let b2 = q2 - p2
+        let a2 = p2 + angle * b2
+
+        let p3 = PROP_MEAN[(k + 49u64) * 2u64].to_f32()
+        let q3 = PROP_MEAN[(k + 49u64) * 2u64 + 1u64].to_f32()
+        let b3 = q3 - p3
+        let a3 = p3 + angle * b3
+
+        let h0 = a0 + f * (a1 - a0)
+        let h1 = a2 + f * (a3 - a2)
+        let value = h0 + s * (h1 - h0)
+        let dr = 5.0f32 * (a1 - a0 + s * (a3 - a2 - a1 + a0)) / std.f32.max(r, 1.0e-4f32)
+        let delta0 = b0 + f * (b1 - b0)
+        let delta1 = b2 + f * (b3 - b2)
+        let dq = 2.0f32 * (delta0 + s * (delta1 - delta0)) * inv
+        let da = a * (dr - angle * dq) / width
+        let db = b * (dr + (1.0f32 - angle) * dq) / d.beam
+        sum[0u64] = sum[0u64] + weight * time * value
+        sum[1u64] = sum[1u64] + weight * ((1.0f32 - 0.31f32 * time) * value + 5.0f32 * tau * (h1 - h0))
+        sum[2u64] = sum[2u64] + weight * time * (da * d.fx - db * d.fz)
+        sum[3u64] = sum[3u64] + weight * time * (da * d.fz + db * d.fx)
+
+        // Momentum lane 0 (radial)
+        let m00 = PROP_MOMENTUM[k * 2u64].to_f32()
+        let m01 = PROP_MOMENTUM[(k + 1u64) * 2u64].to_f32()
+        let m02 = PROP_MOMENTUM[(k + 48u64) * 2u64].to_f32()
+        let m03 = PROP_MOMENTUM[(k + 49u64) * 2u64].to_f32()
+        let radial = (m00 + f * (m01 - m00)) + s * ((m02 + f * (m03 - m02)) - (m00 + f * (m01 - m00)))
+        // Momentum lane 1 (phase)
+        let m10 = PROP_MOMENTUM[k * 2u64 + 1u64].to_f32()
+        let m11 = PROP_MOMENTUM[(k + 1u64) * 2u64 + 1u64].to_f32()
+        let m12 = PROP_MOMENTUM[(k + 48u64) * 2u64 + 1u64].to_f32()
+        let m13 = PROP_MOMENTUM[(k + 49u64) * 2u64 + 1u64].to_f32()
+        let phase_v = angle * ((m10 + f * (m11 - m10)) + s * ((m12 + f * (m13 - m12)) - (m10 + f * (m11 - m10))))
+        let ua = flow * a * (radial + phase_v) / width
+        let ub = flow * b * (3.0f32 * radial + phase_v) / d.beam
+        sum[4u64] = sum[4u64] + (ua * d.fx - ub * d.fz)
+        sum[5u64] = sum[5u64] + (ua * d.fz + ub * d.fx)
+    }
+}
+
+@derive(Eq, Show)
+pub struct TrailState {
+    pub packets: Vec<Dipole>
+    pub oldest: Vec<u8>
+    pub active_count: u64
+}
+
+pub fn TrailState.empty() -> TrailState {
+    TrailState {
+        packets: Vec.new<Dipole>()
+        oldest: Vec.new<u8>()
+        active_count: 0u64
+    }
+}
+
+pub fn TrailState.clear(mut t: TrailState) {
+    t.packets.clear()
+    t.oldest.clear()
+    t.active_count = 0u64
+}
+
+/// Shifts all dipole XZ centers on floating-origin frame shift.
+@deterministic
+pub fn TrailState.shift(mut t: TrailState, dx: f32, dz: f32) {
+    for i in 0u64..t.packets.len() {
+        let p = t.packets[i]
+        if p.impulse > 0.0f32 {
+            p.x = p.x - dx
+            p.z = p.z - dz
+            t.packets[i] = p
+        }
+    }
+}
+
+priv fn insert_dipole_at(mut xs: Vec<Dipole>, idx: u64, val: Dipole) {
+    xs.push(val)
+    let i = xs.len() - 1u64
+    while i > idx {
+        xs[i] = xs[i - 1u64]
+        i -= 1u64
+    }
+    xs[idx] = val
+}
+
+priv fn insert_u8_at(mut xs: Vec<u8>, idx: u64, val: u8) {
+    xs.push(val)
+    let i = xs.len() - 1u64
+    while i > idx {
+        xs[i] = xs[i - 1u64]
+        i -= 1u64
+    }
+    xs[idx] = val
+}
+
+priv fn remove_range_dipoles(mut xs: Vec<Dipole>, start: u64, end: u64) {
+    if end <= start || start >= xs.len() { return }
+    let clamped_end = if end > xs.len() { xs.len() } else { end }
+    let count = clamped_end - start
+    let n = xs.len()
+    let i = clamped_end
+    while i < n {
+        xs[i - count] = xs[i]
+        i += 1u64
+    }
+    xs.truncate(n - count)
+}
+
+priv fn remove_range_u8(mut xs: Vec<u8>, start: u64, end: u64) {
+    if end <= start || start >= xs.len() { return }
+    let clamped_end = if end > xs.len() { xs.len() } else { end }
+    let count = clamped_end - start
+    let n = xs.len()
+    let i = clamped_end
+    while i < n {
+        xs[i - count] = xs[i]
+        i += 1u64
+    }
+    xs.truncate(n - count)
+}
+
+@deterministic
+priv fn TrailState.record(mut t: TrailState, current: Dipole, age: u8, owners: [u64]) {
+    let hist_start = t.active_count
+    let max_history = (if owners.len() > 4u64 { owners.len() } else { 4u64 }) * 3u64
+    let hist_len = if t.packets.len() > hist_start { t.packets.len() - hist_start } else { 0u64 }
+    if hist_len < max_history {
+        insert_dipole_at(mut t.packets, hist_start, current)
+        insert_u8_at(mut t.oldest, hist_start, age)
+        return
+    }
+    let total = t.packets.len()
+    let sentinel: u64 = 0xffffffffffffffffu64
+    let preceding = Vec.filled<u64>(owners.len(), sentinel)
+    let best: f32 = 3.40282347e38f32
+    let index = total - 1u64
+    let into = sentinel
+    let i = hist_start
+    while i < total {
+        let p = t.packets[i]
+        if p.impulse == 0.0f32 {
+            index = i
+            into = sentinel
+            break
+        }
+        let lane: u64 = for li in 0u64..owners.len() {
+            if owners[li] == p.owner { break li }
+        } else { sentinel }
+        if lane != sentinel {
+            let j = preceding[lane]
+            if j != sentinel {
+                let q = t.packets[j]
+                let distance = std.f32.abs(p.x - q.x) + std.f32.abs(p.z - q.z)
+                let cost = (std.f32.abs(p.age - q.age) + 0.04f32 * distance) / (0.6f32 + p.age)
+                if cost < best && q.fx * p.fx + q.fz * p.fz > 0.4f32 && distance < 2.0f32 * p.half {
+                    best = cost
+                    index = i
+                    into = j
+                }
+            }
+            preceding[lane] = i
+        }
+        i += 1u64
+    }
+    if into != sentinel {
+        let old = t.packets[index]
+        let dst = t.packets[into]
+        dst.merge(old)
+        t.packets[into] = dst
+        if t.oldest[index] > t.oldest[into] {
+            t.oldest[into] = t.oldest[index]
+        }
+    }
+    let k = index
+    while k > hist_start {
+        t.packets[k] = t.packets[k - 1u64]
+        t.oldest[k] = t.oldest[k - 1u64]
+        k -= 1u64
+    }
+    t.packets[hist_start] = current
+    t.oldest[hist_start] = age
+}
+
+@deterministic
+pub fn TrailState.step(mut t: TrailState, sea: [[f32; 4]], tick: u32, owners: [u64]) {
+    let cx = sea[1u64][2u64]
+    let cz = sea[1u64][3u64]
+    for i in 0u64..t.packets.len() {
+        let p = t.packets[i]
+        if p.impulse > 0.0f32 {
+            p.age = p.age + TRAIL_DT
+            let prev_old = t.oldest[i]
+            let next_old: u8 = if prev_old < 255u8 { prev_old + 1u8 } else { 255u8 }
+            t.oldest[i] = next_old
+            p.x = p.x + cx * TRAIL_DT
+            p.z = p.z + cz * TRAIL_DT
+            if p.age > TRAIL_END_AGE || next_old >= TRAIL_HISTORY_TICKS {
+                t.packets[i] = Dipole.empty()
+                t.oldest[i] = 0u8
+            } else {
+                t.packets[i] = p
+            }
+        }
+    }
+    // Compact expired history slots after active_count
+    let write = t.active_count
+    let read = t.active_count
+    while read < t.packets.len() {
+        if t.packets[read].impulse > 0.0f32 {
+            if write != read {
+                t.packets[write] = t.packets[read]
+                t.oldest[write] = t.oldest[read]
+            }
+            write += 1u64
+        }
+        read += 1u64
+    }
+    t.packets.truncate(write)
+    t.oldest.truncate(write)
+
+    let tick_m1 = if tick > 0u32 { tick - 1u32 } else { 0u32 }
+    for i in 0u64..t.active_count {
+        let p = t.packets[i]
+        let owner_matches = i < owners.len() && p.owner == owners[i]
+        if (tick_m1 % TRAIL_GROUP) == 0u32 || !owner_matches {
+            let age = t.oldest[i]
+            t.packets[i] = Dipole.empty()
+            t.oldest[i] = 0u8
+            if p.impulse > 0.0f32 {
+                t.record(p, age, owners)
+            }
+        }
+    }
+
+    if owners.len() > t.active_count {
+        let add = owners.len() - t.active_count
+        for _ in 0u64..add {
+            insert_dipole_at(mut t.packets, t.active_count, Dipole.empty())
+            insert_u8_at(mut t.oldest, t.active_count, 0u8)
+        }
+        t.active_count = owners.len()
+    } else if owners.len() < t.active_count {
+        remove_range_dipoles(mut t.packets, owners.len(), t.active_count)
+        remove_range_u8(mut t.oldest, owners.len(), t.active_count)
+        t.active_count = owners.len()
+    }
+
+    if (sea[4u64][1u64].to_u32() & 4u32) == 0u32 { return }
+    let hull_off: u64 = if sea.len() > 6u64 { sea[6u64][0u64].to_u64() } else { 6u64 }
+    let sea_hulls = sea[5u64][0u64].to_u64()
+    let active_hulls = if sea_hulls < owners.len() { sea_hulls } else { owners.len() }
+    for i in 0u64..active_hulls {
+        let base = hull_off + 4u64 * i
+        if base + 3u64 >= sea.len() { break }
+        let row0 = sea[base]
+        let row1 = sea[base + 1u64]
+        let row2 = sea[base + 2u64]
+        let row3 = sea[base + 3u64]
+        let x = row0[0u64]
+        let z = row0[2u64]
+        let l = row0[3u64]
+        let velx = row1[0u64]
+        let velz = row1[2u64]
+        let b = row1[3u64]
+        let fx_raw = row2[0u64]
+        let fz_raw = row2[2u64]
+        let force = std.f32.min(row3[3u64], 3.0f32)
+        if force <= 0.001f32 || !shelf_covers(sea, x, z) { continue }
+        let u = velx - cx
+        let v = velz - cz
+        let half = std.f32.max(l, 0.65f32)
+        let br = bearing(fx_raw, fz_raw)
+        let fx = br[0u64]
+        let fz = br[1u64]
+        let sign: f32 = if u * fx + v * fz < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let impulse = TRAIL_DT * force * 0.34f32 * std.f32.min(u * u + v * v, 256.0f32) / half
+        if impulse < 1.0e-8f32 { continue }
+        let p = t.packets[i]
+        if p.impulse > 0.0f32
+            && (std.f32.max(std.f32.abs(x - p.x), std.f32.abs(z - p.z)) > half
+                || p.fx * fx * sign + p.fz * fz * sign < 0.0f32)
+        {
+            p = Dipole.empty()
+            t.oldest[i] = 0u8
+        }
+        p.merge(Dipole {
+            x
+            z
+            fx: sign * fx
+            fz: sign * fz
+            half
+            beam: std.f32.max(b, 0.42f32)
+            impulse
+            age: TRAIL_DT * 0.5f32
+            variance: 0.0f32
+            owner: owners[i]
+        })
+        t.packets[i] = p
+    }
+}
+
+@deterministic
+priv fn trail_apply(mut s: WaveSample, release: f32, sum: [f32; 6]) {
+    if sum[0u64] == 0.0f32 && sum[1u64] == 0.0f32 && sum[2u64] == 0.0f32
+        && sum[3u64] == 0.0f32 && sum[4u64] == 0.0f32 && sum[5u64] == 0.0f32
+    {
+        return
+    }
+    s.height = s.height + pe_math.f32_clamp(sum[0u64], -0.9f32, 0.9f32) * release
+    s.velocity[1u64] = s.velocity[1u64] + pe_math.f32_clamp(sum[1u64], -6.0f32, 6.0f32) * release
+    let scale = release * (TRAIL_C / std.f32.max(sqrt_f32(sum[4u64] * sum[4u64] + sum[5u64] * sum[5u64]), TRAIL_C))
+    s.velocity[0u64] = s.velocity[0u64] + sum[4u64] * scale
+    s.velocity[2u64] = s.velocity[2u64] + sum[5u64] * scale
+    let a = s.normal[0u64] - pe_math.f32_clamp(sum[2u64], -2.0f32, 2.0f32) * release * s.normal[1u64]
+    let b = s.normal[2u64] - pe_math.f32_clamp(sum[3u64], -2.0f32, 2.0f32) * release * s.normal[1u64]
+    let ny = s.normal[1u64]
+    let inv = 1.0f32 / std.f32.max(sqrt_f32(a * a + b * b + ny * ny), 1.0e-5f32)
+    s.normal = [a * inv, ny * inv, b * inv]
+}
+
+@deterministic
+pub fn trail_exposed(sea: [[f32; 4]], x: f32, z: f32, h: f32) -> f32 {
+    let fraction = 1.0f32
+    let hull_off: u64 = if sea.len() > 6u64 { sea[6u64][0u64].to_u64() } else { 6u64 }
+    let active_hulls = sea[5u64][0u64].to_u64()
+    for i in 0u64..active_hulls {
+        let j = hull_off + 4u64 * i
+        if j + 3u64 >= sea.len() { break }
+        if sea[j + 3u64][3u64] <= 0.001f32 { continue }
+        let hx = sea[j][0u64]
+        let y = sea[j][1u64]
+        let hz = sea[j][2u64]
+        let l = sea[j][3u64]
+        let vx = sea[j + 1u64][0u64]
+        let vz = sea[j + 1u64][2u64]
+        let b = sea[j + 1u64][3u64]
+        let fx = sea[j + 2u64][0u64]
+        let fy = sea[j + 2u64][1u64]
+        let fz = sea[j + 2u64][2u64]
+        let t = sea[j + 2u64][3u64]
+        let ux = sea[j + 3u64][0u64]
+        let uy = sea[j + 3u64][1u64]
+        let uz = sea[j + 3u64][2u64]
+        let dx = x - hx
+        let dy = h - y
+        let dz = z - hz
+        let lmax = std.f32.max(l, 0.65f32)
+        let u = (dx * fx + dy * fy + dz * fz) / lmax
+        let up = dx * ux + dy * uy + dz * uz
+        let right = dx * (fy * uz - fz * uy) + dy * (fz * ux - fx * uz) + dz * (fx * uy - fy * ux)
+        let entry = pe_math.f32_clamp(u, 0.0f32, 1.0f32)
+        let trim = pe_math.f32_clamp(1.0f32 + 0.2f32 * up / std.f32.max(t, 0.25f32), 0.72f32, 1.06f32)
+        let u2 = std.f32.min(u * u, 1.0f32)
+        let width = std.f32.max(b, 0.42f32) * trim * std.f32.max(1.0f32 - 0.25f32 * u2 - 0.63f32 * entry * entry * entry * entry, 0.12f32)
+        let side = std.f32.abs(right) - width
+        let heel = (std.f32.abs(u) - 1.0f32) * lmax
+        let du = vx - sea[1u64][2u64]
+        let dv = vz - sea[1u64][3u64]
+        let range = 0.75f32 + std.f32.min(0.22f32 * std.f32.min(du * du + dv * dv, 256.0f32) / 19.62f32, 0.16f32 * lmax)
+        let release = std.f32.max(shelf_smooth(-0.20f32, 0.61f32, side), shelf_smooth(0.16f32, range, heel))
+        let immersion = 1.0f32 - shelf_smooth(std.f32.max(t - 0.25f32, 0.0f32), t + 0.25f32, std.f32.abs(up))
+        fraction = std.f32.min(fraction, 1.0f32 - immersion * (1.0f32 - release))
+    }
+    fraction
+}
+
+@deterministic
+pub fn TrailState.sample(t: TrailState, sea: [[f32; 4]], x: f32, z: f32, mut s: WaveSample, bottom: f32) {
+    let depth = sea[0u64][0u64] - bottom
+    let sh = shelf_share(sea, x, z)
+    if depth <= 1.65f32 || sh <= 0.0f32 { return }
+    let release = trail_exposed(sea, x, z, s.height) * shelf_smooth(1.65f32, 5.0f32, depth) * sh
+    if release <= 0.001f32 { return }
+    let sum: [f32; 6] = [0.0f32; 6]
+    for i in 0u64..t.packets.len() {
+        let source = t.packets[i]
+        if source.impulse > 0.0f32 {
+            let age = source.age
+            let horizon = std.f32.max(age, t.oldest[i].to_f32() * TRAIL_DT - TRAIL_CENTROID_ALLOWANCE)
+            let fade = exp_f32(-0.31f32 * age) * (1.0f32 - shelf_smooth(TRAIL_END_AGE - TRAIL_FADE_SECONDS, TRAIL_END_AGE, horizon))
+            source.add(x, z, source.coefficients(fade), mut sum)
+        }
+    }
+    trail_apply(mut s, release, sum)
+}
+
+@deterministic
+pub fn TrailState.prepare(t: TrailState) -> Vec<DipoleFactors> {
+    let fade = Vec.filled<DipoleFactors>(t.packets.len(), DipoleFactors.zero())
+    for i in 0u64..t.packets.len() {
+        let p = t.packets[i]
+        if p.impulse > 0.0f32 {
+            let age = p.age
+            let horizon = std.f32.max(age, t.oldest[i].to_f32() * TRAIL_DT - TRAIL_CENTROID_ALLOWANCE)
+            let fval = exp_f32(-0.31f32 * age) * (1.0f32 - shelf_smooth(TRAIL_END_AGE - TRAIL_FADE_SECONDS, TRAIL_END_AGE, horizon))
+            fade[i] = p.coefficients(fval)
+        }
+    }
+    fade
+}
+
+@deterministic
+pub fn TrailState.incident(t: TrailState, owner: u64, center: [f32; 3], radius: [f32; 2], fade: [DipoleFactors]) -> DipoleSet {
+    let indices = Vec.new<u64>()
+    for i in 0u64..t.packets.len() {
+        let p = t.packets[i]
+        if p.owner == owner || i >= fade.len() || fade[i].ends[0u64][1u64] <= 0.0f32 { continue }
+        let dx = center[0u64] - p.x
+        let dz = center[2u64] - p.z
+        let u = std.f32.abs(p.fx)
+        let v = std.f32.abs(p.fz)
+        let r = 2.701f32 + std.f32.min(std.f32.max(fade[i].ends[0u64][2u64], fade[i].ends[1u64][2u64]), 7.0f32)
+        let width = std.f32.max(fade[i].ends[0u64][0u64], fade[i].ends[1u64][0u64])
+        if std.f32.abs(dx * p.fz - dz * p.fx) > p.beam * r + radius[0u64] * v + radius[1u64] * u + 0.01f32
+            || std.f32.abs(dx * p.fx + dz * p.fz) > p.half * 0.81f32 + width * r + radius[0u64] * u + radius[1u64] * v + 0.01f32
+        {
+            continue
+        }
+        indices.push(i)
+    }
+    DipoleSet { indices: move indices }
+}
+
+@deterministic
+pub fn TrailState.incoming(
+    t: TrailState,
+    sea: [[f32; 4]],
+    mask: DipoleSet,
+    x: f32,
+    z: f32,
+    mut s: WaveSample,
+    bottom: f32,
+    fade: [DipoleFactors],
+) {
+    let depth = sea[0u64][0u64] - bottom
+    let sh = shelf_share(sea, x, z)
+    if depth <= 1.65f32 || sh <= 0.0f32 { return }
+    let release = shelf_smooth(1.65f32, 5.0f32, depth) * sh
+    let sum: [f32; 6] = [0.0f32; 6]
+    for k in 0u64..mask.indices.len() {
+        let i = mask.indices[k]
+        if i < t.packets.len() && i < fade.len() {
+            t.packets[i].add(x, z, fade[i], mut sum)
+        }
+    }
+    trail_apply(mut s, release, sum)
+}

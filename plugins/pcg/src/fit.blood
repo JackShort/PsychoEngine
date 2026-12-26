@@ -1,0 +1,1334 @@
+/// Collision shape fitting (`Box`, `Sphere`, `Capsule`, `Hull`, `Convex`, `Compound`,
+/// `Decompose`, `Mesh`), deterministic double-precision 3D conflict-list quickhull,
+/// greedy clipped-triangle approximate convex decomposition with island separation,
+/// 243-ray query cost profiling, and signed-distance residual measurement
+/// (1:1 port of `plugins/pcg/src/gen/fit.rs`, `fit/hull.rs`, `fit/split.rs`, `fit/stats.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+@derive(Copy, Eq, Show)
+pub enum FitKind {
+    Box
+    Sphere
+    Capsule
+    Hull
+    Convex
+    Compound
+    Decompose
+    Mesh
+}
+
+pub fn FitKind.name(k: FitKind) -> str {
+    match k {
+        .Box => "box"
+        .Sphere => "sphere"
+        .Capsule => "capsule"
+        .Hull => "hull"
+        .Convex => "convex"
+        .Compound => "compound"
+        .Decompose => "decompose"
+        .Mesh => "mesh"
+    }
+}
+
+pub fn FitKind.from_str(s: str) -> FitKind fails { PcgError } {
+    if s == "box" { return .Box }
+    if s == "sphere" { return .Sphere }
+    if s == "capsule" { return .Capsule }
+    if s == "hull" { return .Hull }
+    if s == "convex" { return .Convex }
+    if s == "compound" { return .Compound }
+    if s == "decompose" { return .Decompose }
+    if s == "mesh" { return .Mesh }
+    fail pcg_err("Unknown FitKind $s")
+}
+
+@derive(Copy, Eq)
+pub struct FitSettings {
+    pub kind: FitKind
+    pub max_shapes: u64
+    pub tolerance: f64
+    pub thickness: f64
+    pub axis: Option<[f32; 3]>
+    pub rotation: Option<[f32; 4]>
+}
+
+pub fn FitSettings.default() -> FitSettings {
+    FitSettings {
+        kind: .Box
+        max_shapes: 8u64
+        tolerance: 0.025
+        thickness: 0.01
+        axis: .None
+        rotation: .None
+    }
+}
+
+pub fn FitSettings.from_json(v: std.json.Value) -> FitSettings fails { PcgError } {
+    jcheck_fields(v, ["kind", "maxShapes", "tolerance", "thickness", "axis", "rotation"], "FitSettings")?
+    let s = FitSettings.default()
+    if jget_str(v, "kind") is .Some(k) { s.kind = FitKind.from_str(k)? }
+    if jget_u64(v, "maxShapes") is .Some(n) { s.max_shapes = n }
+    if jget_f64(v, "tolerance") is .Some(x) { s.tolerance = x }
+    if jget_f64(v, "thickness") is .Some(x) { s.thickness = x }
+    if jget(v, "axis") is .Some(av) { if !(av is .Null) { s.axis = j_as_vec3_f32(av) } }
+    if jget(v, "rotation") is .Some(rv) { if !(rv is .Null) { s.rotation = j_as_vec4_f32(rv) } }
+    s
+}
+
+@derive(Eq)
+pub struct FittedCollider {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub shape: Shape
+    pub volume: Option<f64>
+}
+
+pub fn FittedCollider.to_json(c: FittedCollider) -> std.json.Value {
+    let o = JObj.new()
+    o.put("translation", jvec3(c.translation))
+    o.put("rotation", jvec4(c.rotation))
+    o.put("shape", c.shape.to_json())
+    if c.volume is .Some(v) { o.put("volume", jf64(v)) } else { o.put("volume", jnull()) }
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueryCost {
+    pub rays: u64
+    pub body_checks: u64
+    pub intersecting_bodies: u64
+    pub narrow_phase_tests: u64
+    pub peak_tests: u64
+}
+
+pub fn QueryCost.default() -> QueryCost {
+    QueryCost { rays: 0u64, body_checks: 0u64, intersecting_bodies: 0u64, narrow_phase_tests: 0u64, peak_tests: 0u64 }
+}
+
+pub fn QueryCost.to_json(q: QueryCost) -> std.json.Value {
+    let o = JObj.new()
+    o.put("rays", ju64(q.rays))
+    o.put("bodyChecks", ju64(q.body_checks))
+    o.put("intersectingBodies", ju64(q.intersecting_bodies))
+    o.put("narrowPhaseTests", ju64(q.narrow_phase_tests))
+    o.put("peakTests", ju64(q.peak_tests))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Residuals {
+    pub samples: u64
+    pub rms_gap: f64
+    pub max_gap: f64
+    pub max_outside: f64
+}
+
+pub fn Residuals.to_json(r: Residuals) -> std.json.Value {
+    let o = JObj.new()
+    o.put("samples", ju64(r.samples))
+    o.put("rmsGap", jf64(r.rms_gap))
+    o.put("maxGap", jf64(r.max_gap))
+    o.put("maxOutside", jf64(r.max_outside))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct FitInfo {
+    pub kind: FitKind
+    pub bounds: Bounds
+    pub source_vertices: u64
+    pub source_triangles: u64
+    pub dropped_triangles: u64
+    pub shape_count: u64
+    pub volume: Option<f64>
+    pub padded_hulls: u64
+    pub collision_vertices: u64
+    pub collision_triangles: u64
+    pub query_cost: QueryCost
+    pub residuals: Option<Residuals>
+}
+
+pub fn FitInfo.to_json(fi: FitInfo) -> std.json.Value {
+    let o = JObj.new()
+    o.put("kind", jstr(fi.kind.name()))
+    o.put("bounds", fi.bounds.to_json())
+    o.put("sourceVertices", ju64(fi.source_vertices))
+    o.put("sourceTriangles", ju64(fi.source_triangles))
+    o.put("droppedTriangles", ju64(fi.dropped_triangles))
+    o.put("shapeCount", ju64(fi.shape_count))
+    if fi.volume is .Some(v) { o.put("volume", jf64(v)) } else { o.put("volume", jnull()) }
+    o.put("paddedHulls", ju64(fi.padded_hulls))
+    o.put("collisionVertices", ju64(fi.collision_vertices))
+    o.put("collisionTriangles", ju64(fi.collision_triangles))
+    o.put("queryCost", fi.query_cost.to_json())
+    if fi.residuals is .Some(r) { o.put("residuals", r.to_json()) } else { o.put("residuals", jnull()) }
+    o.build()
+}
+
+@derive(Eq)
+pub struct CollisionFit {
+    pub shapes: Vec<FittedCollider>
+    pub info: FitInfo
+}
+
+@derive(Copy, Eq)
+priv struct FitBudget {
+    pub remaining: u64
+}
+
+priv fn FitBudget.take(mut b: FitBudget, n: u64) fails { PcgError } {
+    if n > b.remaining {
+        fail pcg_err("Collision fitting work limit reached. Select a lower LOD, fewer shapes or a primitive")
+    }
+    b.remaining -= n
+}
+
+// ============================================================================
+// Primitive Fitters (`Box`, `Sphere`, `Capsule`)
+// ============================================================================
+
+@deterministic
+priv fn fit_region(points: [pe_math.DVec3]) -> (pe_math.DVec3, pe_math.DVec3) {
+    let lo = points[0u64]
+    let hi = points[0u64]
+    for i in 1u64..points.len() {
+        lo = lo.min(points[i])
+        hi = hi.max(points[i])
+    }
+    (lo, hi)
+}
+
+@deterministic
+priv fn fit_center(points: [pe_math.DVec3]) -> pe_math.DVec3 {
+    let (lo, hi) = fit_region(points)
+    lo.add(hi).scale(0.5)
+}
+
+@deterministic
+priv fn fit_outward(value: f64) -> f32 {
+    let f = value.to_f32()
+    if f.to_f64() < value { f32_next_up(f) } else { canonical_f32(f) }
+}
+
+@deterministic
+priv fn fit_dvec3_cmp(a: pe_math.DVec3, b: pe_math.DVec3) -> Ordering {
+    let cx = f64_total_cmp(a.x, b.x)
+    match cx {
+        .Equal => {
+            let cy = f64_total_cmp(a.y, b.y)
+            match cy {
+                .Equal => f64_total_cmp(a.z, b.z)
+                _ => cy
+            }
+        }
+        _ => cx
+    }
+}
+
+@deterministic
+priv fn sort_dvec3(mut pts: Vec<pe_math.DVec3>) {
+    // Iterative heapsort (O(n log n) deterministic, zero recursion stack growth)
+    let n = pts.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_dvec3(mut pts, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        pts.swap(0u64, end)
+        sift_down_dvec3(mut pts, 0u64, end)
+    }
+}
+
+@deterministic
+priv fn sift_down_dvec3(mut pts: Vec<pe_math.DVec3>, root_in: u64, end: u64) {
+    let root = root_in
+    while 2u64 * root + 1u64 < end {
+        let child = 2u64 * root + 1u64
+        let swap_idx = root
+        if fit_dvec3_cmp(pts[swap_idx], pts[child]) is .Less { swap_idx = child }
+        if child + 1u64 < end && fit_dvec3_cmp(pts[swap_idx], pts[child + 1u64]) is .Less {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root { return }
+        pts.swap(root, swap_idx)
+        root = swap_idx
+    }
+}
+
+@deterministic
+priv fn fit_bounding_box(points: [pe_math.DVec3], q: [f32; 4], thickness: f64) -> FittedCollider {
+    let r = dquat_from_f32_array(q).normalize()
+    let inv = r.conjugate()
+    let local = Vec.with_capacity<pe_math.DVec3>(points.len())
+    for i in 0u64..points.len() { local.push(inv.mul_vec3(points[i])) }
+    let c = xyz(r.mul_vec3(fit_center(local.view_of())))
+    let base = inv.mul_vec3(vector(c))
+    let h = pe_math.DVec3.splat(0.5 * thickness)
+    for i in 0u64..local.len() {
+        h = h.max(local[i].sub(base).abs())
+    }
+    let half: [f32; 3] = [fit_outward(h.x), fit_outward(h.y), fit_outward(h.z)]
+    let vol = 8.0 * half[0u64].to_f64() * half[1u64].to_f64() * half[2u64].to_f64()
+    FittedCollider {
+        translation: c, rotation: q, shape: .Box { half_extents: half }, volume: .Some(vol),
+    }
+}
+
+@deterministic
+priv fn fit_radius(points: [pe_math.DVec3], p: pe_math.DVec3) -> f64 {
+    let best = 0.0
+    for i in 0u64..points.len() {
+        let d2 = dvec3_dist_sq(points[i], p)
+        if d2 > best { best = d2 }
+    }
+    std.f64.sqrt(best)
+}
+
+@deterministic
+priv fn fit_sphere(points: [pe_math.DVec3], thickness: f64) -> FittedCollider {
+    let a = points[0u64]
+    let d_max = -1.0
+    for i in 0u64..points.len() {
+        let d2 = dvec3_dist_sq(points[i], points[0u64])
+        if d2 > d_max { d_max = d2; a = points[i] }
+    }
+    let b = a
+    d_max = -1.0
+    for i in 0u64..points.len() {
+        let d2 = dvec3_dist_sq(points[i], a)
+        if d2 > d_max { d_max = d2; b = points[i] }
+    }
+    let c = a.add(b).scale(0.5)
+    let r = dvec3_dist(a, b) * 0.5
+    for i in 0u64..points.len() {
+        let p = points[i]
+        let d = dvec3_dist(p, c)
+        if d > r {
+            r = 0.5 * (d + r)
+            c = c.add(p.sub(c).scale((d - r) / d))
+        }
+    }
+    let c0 = vector(xyz(c))
+    let c1 = vector(xyz(fit_center(points)))
+    let r0 = fit_radius(points, c0)
+    let r1 = fit_radius(points, c1)
+    let best_c = if r0 <= r1 { c0 } else { c1 }
+    let best_r = pe_math.f64_max(if r0 <= r1 { r0 } else { r1 }, 0.5 * thickness)
+    let rad = fit_outward(best_r)
+    let rf = rad.to_f64()
+    FittedCollider {
+        translation: xyz(best_c), rotation: UNIT_QUAT_F32,
+        shape: .Sphere { radius: rad },
+        volume: .Some(4.0 * pe_math.PI_F64 * rf * rf * rf / 3.0),
+    }
+}
+
+@deterministic
+priv fn fit_capsule(points: [pe_math.DVec3], axis: pe_math.DVec3, thickness: f64) -> FittedCollider {
+    let rot = dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), axis))
+    let dir = dquat_from_f32_array(rot).normalize().mul_vec3(pe_math.DVec3.unit_y())
+    let c = xyz(fit_center(points))
+    let offset = vector(c)
+    let rad2 = (thickness * 0.5) * (thickness * 0.5)
+    for i in 0u64..points.len() {
+        let v = points[i].sub(offset)
+        let h = dir.dot(v)
+        let rho2 = v.sub(dir.scale(h)).length_squared()
+        if rho2 > rad2 { rad2 = rho2 }
+    }
+    let radius = fit_outward(std.f64.sqrt(rad2))
+    let r = radius.to_f64()
+    let span = 0.0
+    for i in 0u64..points.len() {
+        let v = points[i].sub(offset)
+        let h = dir.dot(v)
+        let rho2 = v.sub(dir.scale(h)).length_squared()
+        let s = std.f64.abs(h) - std.f64.sqrt(pe_math.f64_max(r * r - rho2, 0.0))
+        if s > span { span = s }
+    }
+    let half_height = fit_outward(span)
+    let vol = pe_math.PI_F64 * r * r * (2.0 * half_height.to_f64() + 4.0 * r / 3.0)
+    FittedCollider {
+        translation: c, rotation: rot,
+        shape: .Capsule { radius, half_height },
+        volume: .Some(vol),
+    }
+}
+
+@deterministic
+priv fn fit_best_capsule(points: [pe_math.DVec3], opts: FitSettings) -> FittedCollider fails { PcgError } {
+    if opts.axis is .Some(dir) {
+        let .Some(ax) = dvec3_try_normalize(vector(dir)) else {
+            fail pcg_err("Capsule axis must be finite and nonzero")
+        }
+        return fit_capsule(points, ax, opts.thickness)
+    }
+    let mean = pe_math.DVec3.zero()
+    for i in 0u64..points.len() { mean = mean.add(points[i]) }
+    mean = mean.scale(1.0 / points.len().to_f64())
+    let cov = pe_math.DMat3.zero()
+    for i in 0u64..points.len() {
+        let d = points[i].sub(mean)
+        cov = dmat3_add(cov, pe_math.DMat3.from_cols(d.scale(d.x), d.scale(d.y), d.scale(d.z)))
+    }
+    let axes: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
+    let v = axes[0u64]
+    let best_l2 = -1.0
+    for k in 0u64..3u64 {
+        let l2 = cov.mul_vec3(axes[k]).length_squared()
+        if l2 > best_l2 { best_l2 = l2; v = axes[k] }
+    }
+    for _ in 0u64..24u64 {
+        match dvec3_try_normalize(cov.mul_vec3(v)) {
+            .Some(nxt) => { v = nxt }
+            .None => break
+        }
+    }
+    let cands: [pe_math.DVec3; 4] = [pe_math.DVec3.unit_y(), pe_math.DVec3.unit_x(), pe_math.DVec3.unit_z(), v]
+    let best = Option<FittedCollider>.None
+    let best_vol = 1.0e300
+    for k in 0u64..4u64 {
+        let cap = fit_capsule(points, cands[k], opts.thickness)
+        if (try cap.shape.validate()).is_ok() {
+            let vol = cap.volume ?? 1.0e300
+            if vol < best_vol {
+                best_vol = vol
+                best = .Some(move cap)
+            }
+        }
+    }
+    match best {
+        .Some(c) => c
+        .None => fail pcg_err("No capsule fit within physical limits")
+    }
+}
+
+// ============================================================================
+// Deterministic 3D Conflict-List Convex Hull (`fit/hull.rs`)
+// ============================================================================
+
+priv struct FitHull {
+    pub vertices: Vec<pe_math.DVec3>
+    pub triangles: Vec<[u16; 3]>
+    pub volume: f64
+    pub padded: bool
+}
+
+priv struct HullFace {
+    pub indices: [u64; 3]
+    pub origin: pe_math.DVec3
+    pub normal: pe_math.DVec3
+    pub outside: Vec<u64>
+    pub alive: bool
+}
+
+@deterministic
+priv fn hull_face_new(points: [pe_math.DVec3], inside: pe_math.DVec3, idx_in: [u64; 3]) -> HullFace fails { PcgError } {
+    let idx = idx_in
+    let a = points[idx[0u64]]
+    let b = points[idx[1u64]]
+    let c = points[idx[2u64]]
+    let .Some(n) = dvec3_try_normalize(b.sub(a).cross(c.sub(a))) else {
+        fail pcg_err("Collinear hull horizon")
+    }
+    if inside.sub(a).dot(n) > 0.0 {
+        let tmp = idx[0u64]; idx[0u64] = idx[1u64]; idx[1u64] = tmp
+        n = n.neg()
+    }
+    HullFace { indices: idx, origin: a, normal: n, outside: Vec.new<u64>(), alive: true }
+}
+
+@deterministic
+@inline
+priv fn hull_face_gap(f: HullFace, p: pe_math.DVec3) -> f64 {
+    p.sub(f.origin).dot(f.normal)
+}
+
+@deterministic
+priv fn hull_assign(
+    points: [pe_math.DVec3],
+    candidates: [u64],
+    mut faces: Vec<HullFace>,
+    first_face: u64,
+    eps: f64,
+    mut budget: FitBudget,
+) fails { PcgError } {
+    let used: u64 = 0u64
+    for ci in 0u64..candidates.len() {
+        let idx = candidates[ci]
+        let pt = points[idx]
+        for fi in first_face..faces.len() {
+            if !faces[fi].alive { continue }
+            used += 1u64
+            if hull_face_gap(faces[fi], pt) > eps {
+                faces[fi].outside.push(idx)
+                break
+            }
+        }
+    }
+    budget.take(used)?
+}
+
+@deterministic
+priv fn hull_assemble(points: [pe_math.DVec3], faces: [HullFace], inside: pe_math.DVec3, padded: bool) -> FitHull fails { PcgError } {
+    // Collect unique sorted original vertex indices
+    let used = Vec.new<u64>()
+    let live_faces: u64 = 0u64
+    for fi in 0u64..faces.len() {
+        if !faces[fi].alive { continue }
+        live_faces += 1u64
+        for k in 0u64..3u64 {
+            let vi = faces[fi].indices[k]
+            let found = false
+            for j in 0u64..used.len() { if used[j] == vi { found = true; break } }
+            if !found { used.push(vi) }
+        }
+    }
+    if live_faces > 4096u64 || used.len() > 4096u64 {
+        fail pcg_err("Hull exceeds the collision mesh budget. Use a lower LOD or a primitive")
+    }
+    // Sort `used` ascending
+    let nu = used.len()
+    let i: u64 = 1u64
+    while i < nu {
+        let j = i
+        while j > 0u64 && used[j - 1u64] > used[j] { used.swap(j - 1u64, j); j -= 1u64 }
+        i += 1u64
+    }
+    let vertices = Vec.with_capacity<pe_math.DVec3>(nu)
+    for k in 0u64..nu { vertices.push(points[used[k]]) }
+
+    let triangles = Vec.with_capacity<[u16; 3]>(live_faces)
+    let volume = 0.0
+    // Directed edges for manifold check: `(a, b)` cancels `(b, a)`
+    let open_edges = Vec.new<(u16, u16)>()
+    for fi in 0u64..faces.len() {
+        if !faces[fi].alive { continue }
+        let raw = faces[fi].indices
+        let tri: [u16; 3] = [0u16; 3]
+        for k in 0u64..3u64 {
+            // Binary search in `used`
+            let lo: u64 = 0u64; let hi: u64 = nu
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                if used[mid] < raw[k] { lo = mid + 1u64 } else { hi = mid }
+            }
+            tri[k] = lo.to_u16()
+        }
+        for k in 0u64..3u64 {
+            let ea = tri[k]; let eb = tri[(k + 1u64) % 3u64]
+            let rev_idx: i64 = -1i64
+            let dup = false
+            for ei in 0u64..open_edges.len() {
+                let (oa, ob) = open_edges[ei]
+                if oa == eb && ob == ea { rev_idx = ei.to_i64(); break }
+                if oa == ea && ob == eb { dup = true; break }
+            }
+            if dup { fail pcg_err("Non-manifold hull edge") }
+            if rev_idx >= 0i64 {
+                let last = open_edges.len() - 1u64
+                open_edges.swap(rev_idx.to_u64(), last)
+                open_edges.truncate(last)
+            } else {
+                open_edges.push((ea, eb))
+            }
+        }
+        let a = points[raw[0u64]].sub(inside)
+        let b = points[raw[1u64]].sub(inside)
+        let c = points[raw[2u64]].sub(inside)
+        volume += a.dot(b.cross(c)) / 6.0
+        triangles.push(tri)
+    }
+    if !open_edges.is_empty() || volume <= 0.0 || !std.f64.is_finite(volume) || triangles.len() + 4u64 != 2u64 * vertices.len() {
+        fail pcg_err("Hull failed the closed solid check")
+    }
+    FitHull { vertices: move vertices, triangles: move triangles, volume, padded }
+}
+
+@deterministic
+priv fn fit_hull_build(move pts_in: Vec<pe_math.DVec3>, thickness: f64, mut budget: FitBudget) -> FitHull fails { PcgError } {
+    sort_dvec3(mut pts_in)
+    let p = Vec.with_capacity<pe_math.DVec3>(pts_in.len())
+    for i in 0u64..pts_in.len() {
+        if p.is_empty() || !(fit_dvec3_cmp(p[p.len() - 1u64], pts_in[i]) is .Equal) {
+            p.push(pts_in[i])
+        }
+    }
+    if p.len() < 3u64 {
+        fail pcg_err("At least three distinct points are required for a hull")
+    }
+    budget.take(p.len())?
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+    let best_d2 = -1.0
+    for i in 0u64..p.len() {
+        let d2 = dvec3_dist_sq(p[i], p[a])
+        if d2 > best_d2 { best_d2 = d2; b = i }
+    }
+    let edge = p[b].sub(p[a]).normalize()
+    let c: u64 = 0u64
+    let best_c2 = -1.0
+    for i in 0u64..p.len() {
+        let c2 = p[i].sub(p[a]).cross(edge).length_squared()
+        if c2 > best_c2 { best_c2 = c2; c = i }
+    }
+    let .Some(n) = dvec3_try_normalize(p[c].sub(p[a]).cross(edge)) else {
+        fail pcg_err("A convex hull needs non-collinear points")
+    }
+    let d: u64 = 0u64
+    let best_h = -1.0
+    for i in 0u64..p.len() {
+        let h = std.f64.abs(p[i].sub(p[a]).dot(n))
+        if h > best_h { best_h = h; d = i }
+    }
+    let eps = 1.0e-10 * pe_math.f64_max(dvec3_dist(p[b], p[a]), 1.0)
+    let scale = 1.0
+    for i in 0u64..p.len() {
+        let m = dvec3_max_element(p[i].abs())
+        if m > scale { scale = m }
+    }
+    let plane_error = pe_math.f64_min(4.0 * F32_EPSILON.to_f64() * scale, thickness * 0.49)
+    let padded = std.f64.abs(p[d].sub(p[a]).dot(n)) <= pe_math.f64_max(eps, plane_error)
+    if padded {
+        let offset = n.scale(0.5 * thickness)
+        let anchor = p[a]
+        let first = p.len()
+        for i in 0u64..first {
+            let proj = p[i].sub(n.scale(p[i].sub(anchor).dot(n)))
+            p.push(proj.add(offset))
+            p[i] = proj.sub(offset)
+        }
+        d = first
+    }
+    let inside = p[a].add(p[b]).add(p[c]).add(p[d]).scale(0.25)
+    let faces = Vec.with_capacity<HullFace>(16u64)
+    faces.push(hull_face_new(p.view_of(), inside, [a, b, c])?)
+    faces.push(hull_face_new(p.view_of(), inside, [b, c, d])?)
+    faces.push(hull_face_new(p.view_of(), inside, [a, c, d])?)
+    faces.push(hull_face_new(p.view_of(), inside, [a, b, d])?)
+
+    let cands = Vec.with_capacity<u64>(p.len())
+    for i in 0u64..p.len() {
+        if i != a && i != b && i != c && i != d { cands.push(i) }
+    }
+    hull_assign(p.view_of(), cands.view_of(), mut faces, 0u64, eps, mut budget)?
+
+    while true {
+        // Find first live face with non-empty outside conflict list
+        let pick_fi: i64 = -1i64
+        for fi in 0u64..faces.len() {
+            if faces[fi].alive && !faces[fi].outside.is_empty() {
+                pick_fi = fi.to_i64()
+                break
+            }
+        }
+        if pick_fi < 0i64 { break }
+        let pf = pick_fi.to_u64()
+        budget.take(faces.len() + faces[pf].outside.len())?
+        let eye = faces[pf].outside[0u64]
+        let best_gap = hull_face_gap(faces[pf], p[eye])
+        for k in 1u64..faces[pf].outside.len() {
+            let cand = faces[pf].outside[k]
+            let g = hull_face_gap(faces[pf], p[cand])
+            if g > best_gap { best_gap = g; eye = cand }
+        }
+        let eye_pt = p[eye]
+        let displaced = Vec.new<u64>()
+        let horizon = Vec.new<(u64, u64)>()
+        let live_count: u64 = 0u64
+        for fi in 0u64..faces.len() {
+            if !faces[fi].alive { continue }
+            if hull_face_gap(faces[fi], eye_pt) <= eps {
+                live_count += 1u64
+                continue
+            }
+            faces[fi].alive = false
+            for k in 0u64..faces[fi].outside.len() {
+                let v = faces[fi].outside[k]
+                if v != eye { displaced.push(v) }
+            }
+            faces[fi].outside.clear()
+            for k in 0u64..3u64 {
+                let x = faces[fi].indices[k]
+                let y = faces[fi].indices[(k + 1u64) % 3u64]
+                let rev_i: i64 = -1i64
+                for hi in 0u64..horizon.len() {
+                    let (hx, hy) = horizon[hi]
+                    if hx == y && hy == x { rev_i = hi.to_i64(); break }
+                }
+                if rev_i >= 0i64 {
+                    let last = horizon.len() - 1u64
+                    horizon.swap(rev_i.to_u64(), last)
+                    horizon.truncate(last)
+                } else {
+                    horizon.push((x, y))
+                }
+            }
+        }
+        if horizon.len() < 3u64 {
+            fail pcg_err("Degenerate convex hull horizon")
+        }
+        // Sort horizon edges deterministically by `(x, y)` (matches BTreeMap order)
+        let nh = horizon.len()
+        let hi: u64 = 1u64
+        while hi < nh {
+            let hj = hi
+            while hj > 0u64 {
+                let (ax, ay) = horizon[hj - 1u64]
+                let (bx, by) = horizon[hj]
+                if ax > bx || (ax == bx && ay > by) {
+                    horizon.swap(hj - 1u64, hj)
+                    hj -= 1u64
+                } else { break }
+            }
+            hi += 1u64
+        }
+        let keep_start = faces.len()
+        for k in 0u64..horizon.len() {
+            let (hx, hy) = horizon[k]
+            faces.push(hull_face_new(p.view_of(), inside, [hx, hy, eye])?)
+        }
+        if live_count + horizon.len() > 4096u64 {
+            fail pcg_err("Hull exceeds 4096 faces. Use a lower LOD or primitive")
+        }
+        hull_assign(p.view_of(), displaced.view_of(), mut faces, keep_start, eps, mut budget)?
+    }
+    hull_assemble(p.view_of(), faces.view_of(), inside, padded)?
+}
+
+// ============================================================================
+// Greedy Approximate Convex Decomposition (`fit/split.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct FitTri {
+    pub a: pe_math.DVec3
+    pub b: pe_math.DVec3
+    pub c: pe_math.DVec3
+}
+
+@deterministic
+priv fn tri_axis_v(t: FitTri, k: u64) -> pe_math.DVec3 {
+    if k == 0u64 { t.a } else if k == 1u64 { t.b } else { t.c }
+}
+
+@deterministic
+priv fn split_cut_point(a: pe_math.DVec3, b: pe_math.DVec3, axis: u64, x: f64) -> pe_math.DVec3 {
+    let aa = dvec3_axis(a, axis)
+    let ba = dvec3_axis(b, axis)
+    let (lo, hi) = if aa < ba { (a, b) } else { (b, a) }
+    let loa = dvec3_axis(lo, axis)
+    let hia = dvec3_axis(hi, axis)
+    let p = lo.lerp(hi, (x - loa) / (hia - loa))
+    dvec3_with_axis(p, axis, x)
+}
+
+@deterministic
+priv fn split_clip_tri(t: FitTri, axis: u64, x: f64, upper: bool, mut out: Vec<FitTri>) {
+    let poly: [pe_math.DVec3; 4] = [pe_math.DVec3.zero(); 4]
+    let n: u64 = 0u64
+    let a = t.c
+    let sa = if upper { dvec3_axis(a, axis) >= x } else { dvec3_axis(a, axis) <= x }
+    for k in 0u64..3u64 {
+        let b = tri_axis_v(t, k)
+        let sb = if upper { dvec3_axis(b, axis) >= x } else { dvec3_axis(b, axis) <= x }
+        if sa != sb {
+            poly[n] = split_cut_point(a, b, axis, x)
+            n += 1u64
+        }
+        if sb {
+            poly[n] = b
+            n += 1u64
+        }
+        a = b; sa = sb
+    }
+    let j: u64 = 2u64
+    while j < n {
+        let pa = poly[0u64]; let pb = poly[j - 1u64]; let pc = poly[j]
+        if pb.sub(pa).cross(pc.sub(pa)).length_squared() > 1.0e-22 {
+            out.push(FitTri { a: pa, b: pb, c: pc })
+        }
+        j += 1u64
+    }
+}
+
+@deterministic
+priv fn split_at_plane(tris: [FitTri], axis: u64, x: f64) -> (Vec<FitTri>, Vec<FitTri>) {
+    let left = Vec.new<FitTri>()
+    let right = Vec.new<FitTri>()
+    for i in 0u64..tris.len() {
+        let t = tris[i]
+        let a0 = dvec3_axis(t.a, axis); let a1 = dvec3_axis(t.b, axis); let a2 = dvec3_axis(t.c, axis)
+        if a0 <= x && a1 <= x && a2 <= x {
+            left.push(t)
+        } else if a0 >= x && a1 >= x && a2 >= x {
+            right.push(t)
+        } else {
+            split_clip_tri(t, axis, x, false, mut left)
+            split_clip_tri(t, axis, x, true, mut right)
+        }
+    }
+    (move left, move right)
+}
+
+priv struct SplitGroup {
+    pub hull: FitHull
+    pub triangles: Vec<FitTri>
+}
+
+priv struct SplitProposal {
+    pub gain: f64
+    pub left: SplitGroup
+    pub right: SplitGroup
+}
+
+@deterministic
+priv fn split_group_new(move tris: Vec<FitTri>, thickness: f64, mut budget: FitBudget) -> SplitGroup fails { PcgError } {
+    let pts = Vec.with_capacity<pe_math.DVec3>(tris.len() * 3u64)
+    for i in 0u64..tris.len() {
+        pts.push(tris[i].a); pts.push(tris[i].b); pts.push(tris[i].c)
+    }
+    let hull = fit_hull_build(move pts, thickness, mut budget)?
+    SplitGroup { hull: move hull, triangles: move tris }
+}
+
+@deterministic
+priv fn split_group_candidates(g: SplitGroup, axis: u64) -> Vec<f64> {
+    let vals = Vec.with_capacity<f64>(g.triangles.len() * 3u64)
+    for i in 0u64..g.triangles.len() {
+        vals.push(dvec3_axis(g.triangles[i].a, axis))
+        vals.push(dvec3_axis(g.triangles[i].b, axis))
+        vals.push(dvec3_axis(g.triangles[i].c, axis))
+    }
+    sort_f64_vec(mut vals)
+    let uniq = Vec.with_capacity<f64>(vals.len())
+    for i in 0u64..vals.len() {
+        if uniq.is_empty() || uniq[uniq.len() - 1u64] != vals[i] { uniq.push(vals[i]) }
+    }
+    let slots = Vec.new<f64>()
+    if uniq.len() < 2u64 { return slots }
+    let lo = uniq[0u64]
+    let hi = uniq[uniq.len() - 1u64]
+    if hi - lo < 0.002 { return slots }
+    let min_width = (hi - lo) * 0.02
+    let middle = (lo + hi) * 0.5
+    if uniq.len() <= 7u64 {
+        for i in 1u64..(uniq.len() - 1u64) { slots.push(uniq[i]) }
+    } else {
+        let sections: u64 = if g.triangles.len() > 4096u64 { 2u64 } else { 4u64 }
+        for sec in 1u64..sections {
+            let target = lo + (hi - lo) * sec.to_f64() / sections.to_f64()
+            let best_v = uniq[0u64]
+            let best_d = std.f64.abs(best_v - target)
+            for k in 1u64..uniq.len() {
+                let d = std.f64.abs(uniq[k] - target)
+                if d < best_d { best_d = d; best_v = uniq[k] }
+            }
+            slots.push(best_v)
+        }
+    }
+    let add_mid = true
+    for i in 0u64..slots.len() {
+        if std.f64.abs(middle - slots[i]) <= min_width { add_mid = false; break }
+    }
+    if add_mid { slots.push(middle) }
+    sort_f64_vec(mut slots)
+    let clean = Vec.new<f64>()
+    for i in 0u64..slots.len() {
+        let x = slots[i]
+        if x - lo >= min_width && hi - x >= min_width {
+            if clean.is_empty() || clean[clean.len() - 1u64] != x { clean.push(x) }
+        }
+    }
+    clean
+}
+
+@deterministic
+priv fn split_group_best(g: SplitGroup, opts: FitSettings, mut budget: FitBudget) -> Option<SplitProposal> fails { PcgError } {
+    let best = Option<SplitProposal>.None
+    let target = g.hull.volume * opts.tolerance
+    for axis in 0u64..3u64 {
+        let cands = split_group_candidates(g, axis)
+        for ci in 0u64..cands.len() {
+            let x = cands[ci]
+            budget.take(g.triangles.len())?
+            let (left_t, right_t) = split_at_plane(g.triangles.view_of(), axis, x)
+            if left_t.is_empty() || right_t.is_empty() { continue }
+            let lg = split_group_new(move left_t, opts.thickness, mut budget)?
+            let rg = split_group_new(move right_t, opts.thickness, mut budget)?
+            if !g.hull.padded && (lg.hull.padded || rg.hull.padded) { continue }
+            let gain = g.hull.volume - (lg.hull.volume + rg.hull.volume)
+            if gain > target + 1.0e-9 * g.hull.volume {
+                target = gain
+                best = .Some(SplitProposal { gain, left: move lg, right: move rg })
+            }
+        }
+    }
+    best
+}
+
+priv fn uf_root(mut parents: Vec<u64>, idx_in: u64) -> u64 {
+    let i = idx_in
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+@deterministic
+priv fn split_islands(tris: [FitTri], limit: u64) -> Option<Vec<Vec<FitTri>>> {
+    if limit < 2u64 || tris.is_empty() { return .None }
+    let n = tris.len()
+    let parents = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { parents.push(i) }
+    // Key vertices by exact IEEE-754 bit string via SortedMap
+    let lookup = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..n {
+        for k in 0u64..3u64 {
+            let p = tri_axis_v(tris[i], k)
+            let bx = std.f64.to_bits(p.x)
+            let by = std.f64.to_bits(p.y)
+            let bz = std.f64.to_bits(p.z)
+            let key = "${bx}:${by}:${bz}"
+            if lookup.get_cloned(key) is .Some(prev) {
+                let ra = uf_root(mut parents, prev)
+                let rb = uf_root(mut parents, i)
+                if ra != rb {
+                    let hi = max_u64(ra, rb)
+                    let lo = min_u64(ra, rb)
+                    parents[hi] = lo
+                }
+            } else {
+                let _ = lookup.insert(move key, i)
+            }
+        }
+    }
+    let roots = Vec.new<u64>()
+    let groups = Vec.new<Vec<FitTri>>()
+    for i in 0u64..n {
+        let r = uf_root(mut parents, i)
+        let gi: i64 = -1i64
+        for j in 0u64..roots.len() { if roots[j] == r { gi = j.to_i64(); break } }
+        if gi >= 0i64 {
+            groups[gi.to_u64()].push(tris[i])
+        } else {
+            if groups.len() >= limit { return .None }
+            roots.push(r)
+            let g = Vec.new<FitTri>()
+            g.push(tris[i])
+            groups.push(move g)
+        }
+    }
+    if groups.len() < 2u64 { return .None }
+    .Some(move groups)
+}
+
+@deterministic
+priv fn fit_decompose(move triangles: Vec<FitTri>, opts: FitSettings, mut budget: FitBudget) -> Vec<FitHull> fails { PcgError } {
+    let root = split_group_new(move triangles, opts.thickness, mut budget)?
+    let leaf_groups = Vec.new<SplitGroup>()
+    let leaf_props = Vec.new<Option<SplitProposal>>()
+    if split_islands(root.triangles.view_of(), opts.max_shapes) is .Some(comps) {
+        let vol = 0.0
+        for i in 0u64..comps.len() {
+            let ctris = Vec.with_capacity<FitTri>(comps[i].len())
+            for j in 0u64..comps[i].len() { ctris.push(comps[i][j]) }
+            let g = split_group_new(move ctris, opts.thickness, mut budget)?
+            vol += g.hull.volume
+            leaf_groups.push(move g)
+            leaf_props.push(.None)
+        }
+        if vol >= root.hull.volume * (1.0 - opts.tolerance) {
+            leaf_groups.clear()
+            leaf_props.clear()
+        }
+    }
+    if leaf_groups.is_empty() {
+        leaf_groups.push(move root)
+        leaf_props.push(.None)
+    }
+    let evaluated: u64 = 0u64
+    while leaf_groups.len() < opts.max_shapes {
+        for i in evaluated..leaf_groups.len() {
+            leaf_props[i] = split_group_best(leaf_groups[i], opts, mut budget)?
+        }
+        let best_i: i64 = -1i64
+        let best_gain = -1.0
+        for i in 0u64..leaf_props.len() {
+            if leaf_props[i] is .Some(prop) {
+                if prop.gain > best_gain {
+                    best_gain = prop.gain
+                    best_i = i.to_i64()
+                }
+            }
+        }
+        if best_i < 0i64 { break }
+        let idx = best_i.to_u64()
+        // Extract `best_i` proposal and remove slot `idx` preserving order
+        let taken = std.mem.replace(mut leaf_props[idx], Option<SplitProposal>.None)
+        let last = leaf_groups.len() - 1u64
+        for k in idx..last {
+            leaf_groups.swap(k, k + 1u64)
+            leaf_props.swap(k, k + 1u64)
+        }
+        leaf_groups.truncate(last)
+        leaf_props.truncate(last)
+        evaluated = leaf_groups.len()
+        if taken is .Some(sp) {
+            leaf_groups.push(move sp.left)
+            leaf_props.push(.None)
+            leaf_groups.push(move sp.right)
+            leaf_props.push(.None)
+        }
+    }
+    let out = Vec.with_capacity<FitHull>(leaf_groups.len())
+    for i in 0u64..leaf_groups.len() {
+        let h = leaf_groups[i].hull
+        let vs = Vec.with_capacity<pe_math.DVec3>(h.vertices.len())
+        for j in 0u64..h.vertices.len() { vs.push(h.vertices[j]) }
+        out.push(FitHull {
+            vertices: move vs, triangles: clone_tri16_list(h.triangles.view_of()), volume: h.volume, padded: h.padded,
+        })
+    }
+    out
+}
+
+// ============================================================================
+// Query Cost Profiling & Residuals (`fit/stats.rs`)
+// ============================================================================
+
+@deterministic
+priv fn fit_profile_cost(shapes: [FittedCollider], bounds: Bounds) -> QueryCost fails { PcgError } {
+    let pw = PhysicsWorld.new()
+    for i in 0u64..shapes.len() {
+        let b = Body.default()
+        b.kind = .Static
+        b.shape = shapes[i].shape.clone_shape()
+        pw.insert("fit$i", move b, shapes[i].translation, shapes[i].rotation)?
+    }
+    let cost = QueryCost.default()
+    let lo = vector(bounds.min)
+    let hi = vector(bounds.max)
+    for axis in 0u64..3u64 {
+        let u = (axis + 1u64) % 3u64
+        let v = (axis + 2u64) % 3u64
+        for i in 0u64..9u64 {
+            for j in 0u64..9u64 {
+                let start = lo
+                let su = dvec3_axis(lo, u) + (dvec3_axis(hi, u) - dvec3_axis(lo, u)) * (i.to_f64() + 0.5) / 9.0
+                let sv = dvec3_axis(lo, v) + (dvec3_axis(hi, v) - dvec3_axis(lo, v)) * (j.to_f64() + 0.5) / 9.0
+                start = dvec3_with_axis(start, u, su)
+                start = dvec3_with_axis(start, v, sv)
+                start = dvec3_with_axis(start, axis, dvec3_axis(lo, axis) - 1.0)
+                let end = dvec3_with_axis(start, axis, dvec3_axis(hi, axis) + 1.0)
+                let (cands, tests) = pw.ray_candidates(start, end)
+                cost.rays += 1u64
+                cost.body_checks += shapes.len()
+                cost.intersecting_bodies += cands
+                cost.narrow_phase_tests += tests
+                if tests > cost.peak_tests { cost.peak_tests = tests }
+            }
+        }
+    }
+    cost
+}
+
+priv struct ColliderPlanes {
+    pub members: Vec<Vec<(pe_math.DVec3, f64)>>
+}
+
+@deterministic
+priv fn build_collider_planes(c: FittedCollider) -> ColliderPlanes {
+    let parts = c.shape.indexed_parts()
+    let members = Vec.with_capacity<Vec<(pe_math.DVec3, f64)>>(parts.len())
+    for pi in 0u64..parts.len() {
+        let part = parts[pi]
+        let planes = Vec.with_capacity<(pe_math.DVec3, f64)>(part.triangles.len())
+        for ti in 0u64..part.triangles.len() {
+            let tri = part.triangles[ti]
+            let a = vector(part.vertices[tri[0u64].to_u64()])
+            let b = vector(part.vertices[tri[1u64].to_u64()])
+            let cc = vector(part.vertices[tri[2u64].to_u64()])
+            let n = b.sub(a).cross(cc.sub(a)).normalize()
+            planes.push((n, a.dot(n)))
+        }
+        members.push(move planes)
+    }
+    ColliderPlanes { members: move members }
+}
+
+@deterministic
+priv fn collider_signed_dist(c: FittedCollider, cp: ColliderPlanes, world_p: pe_math.DVec3) -> f64 {
+    let inv = dquat_from_f32_array(c.rotation).normalize().conjugate()
+    let p = inv.mul_vec3(world_p.sub(vector(c.translation)))
+    match c.shape {
+        .Sphere { radius } => p.length() - radius.to_f64()
+        .Box { half_extents } => {
+            let d = p.abs().sub(vector(half_extents))
+            d.max(pe_math.DVec3.zero()).length() + pe_math.f64_min(dvec3_max_element(d), 0.0)
+        }
+        .Capsule { radius, half_height } => {
+            let h = half_height.to_f64()
+            let cy = pe_math.f64_clamp(p.y, -h, h)
+            p.sub(pe_math.DVec3.new(0.0, cy, 0.0)).length() - radius.to_f64()
+        }
+        .Cylinder { .. } | .Cone { .. } => c.shape.revolved_distance(p.to_array()) ?? 1.0e300
+        .Convex { .. } | .Mesh { .. } | .Compound { .. } => {
+            let best = 1.0e300
+            for mi in 0u64..cp.members.len() {
+                let m = cp.members[mi]
+                let max_d = -1.0e300
+                for pi in 0u64..m.len() {
+                    let (n, w) = m[pi]
+                    let d = p.dot(n) - w
+                    if d > max_d { max_d = d }
+                }
+                if max_d < best { best = max_d }
+            }
+            best
+        }
+    }
+}
+
+@deterministic
+priv fn fit_compute_residuals(shapes: [FittedCollider], points: [pe_math.DVec3], faces: u64) -> Residuals {
+    let planes = Vec.with_capacity<ColliderPlanes>(shapes.len())
+    for i in 0u64..shapes.len() { planes.push(build_collider_planes(shapes[i])) }
+    let max_by_faces = 4_000_000u64 / max_u64(faces, 1u64)
+    let samples = min_u64(min_u64(points.len(), 8192u64), max_by_faces)
+    let total = 0.0
+    let max_gap = 0.0
+    let max_outside = 0.0
+    for i in 0u64..samples {
+        let p = points[i * points.len() / samples]
+        let gap = 1.0e300
+        for s in 0u64..shapes.len() {
+            let d = collider_signed_dist(shapes[s], planes[s], p)
+            if d < gap { gap = d }
+        }
+        let ag = std.f64.abs(gap)
+        if ag > max_gap { max_gap = ag }
+        if gap > max_outside { max_outside = gap }
+        total += gap * gap
+    }
+    Residuals {
+        samples
+        rms_gap: std.f64.sqrt(total / samples.to_f64())
+        max_gap
+        max_outside
+    }
+}
+
+@deterministic
+priv fn fit_report(
+    kind: FitKind,
+    move shapes: Vec<FittedCollider>,
+    points: [pe_math.DVec3],
+    bounds: Bounds,
+    source_triangles: u64,
+    dropped_triangles: u64,
+    padded_hulls: u64,
+) -> CollisionFit fails { PcgError } {
+    let query_cost = fit_profile_cost(shapes.view_of(), bounds)?
+    let col_v: u64 = 0u64
+    let col_t: u64 = 0u64
+    let has_vol = true
+    let vol_sum = 0.0
+    for i in 0u64..shapes.len() {
+        let (nv, nt) = shapes[i].shape.indexed_counts()
+        col_v += nv
+        col_t += nt
+        match shapes[i].volume {
+            .Some(v) => { vol_sum += v }
+            .None => { has_vol = false }
+        }
+    }
+    let residuals: Option<Residuals> = if kind != .Mesh {
+        .Some(fit_compute_residuals(shapes.view_of(), points, col_t))
+    } else {
+        .None
+    }
+    let info = FitInfo {
+        kind, bounds
+        source_vertices: points.len()
+        source_triangles
+        dropped_triangles
+        shape_count: shapes.len()
+        volume: if has_vol { .Some(vol_sum) } else { .None }
+        padded_hulls
+        collision_vertices: col_v
+        collision_triangles: col_t
+        query_cost
+        residuals
+    }
+    CollisionFit { shapes: move shapes, info }
+}
+
+@deterministic
+priv fn make_mesh_collider(points: [pe_math.DVec3], move triangles: Vec<[u16; 3]>, volume: Option<f64>) -> FittedCollider {
+    let c = xyz(fit_center(points))
+    let cv = vector(c)
+    let verts = Vec.with_capacity<[f32; 3]>(points.len())
+    for i in 0u64..points.len() { verts.push(xyz(points[i].sub(cv))) }
+    FittedCollider {
+        translation: c, rotation: UNIT_QUAT_F32,
+        shape: .Mesh { vertices: move verts, triangles: move triangles },
+        volume,
+    }
+}
+
+@deterministic
+priv fn extract_fit_triangles(mesh: Mesh, pts: [pe_math.DVec3]) -> (u64, Vec<[u64; 3]>) fails { PcgError } {
+    let n = if mesh.indices.is_empty() { pts.len() } else { mesh.indices.len() }
+    if n == 0u64 || (n % 3u64) != 0u64 {
+        fail pcg_err("Expected indexed triangles or a triangle list")
+    }
+    let count = n / 3u64
+    let out = Vec.with_capacity<[u64; 3]>(count)
+    for t in 0u64..count {
+        let i0 = if mesh.indices.is_empty() { t * 3u64 } else { mesh.indices[t * 3u64].to_u64() }
+        let i1 = if mesh.indices.is_empty() { t * 3u64 + 1u64 } else { mesh.indices[t * 3u64 + 1u64].to_u64() }
+        let i2 = if mesh.indices.is_empty() { t * 3u64 + 2u64 } else { mesh.indices[t * 3u64 + 2u64].to_u64() }
+        if i0 >= pts.len() || i1 >= pts.len() || i2 >= pts.len() {
+            fail pcg_err("Collision index out of bounds")
+        }
+        let a = pts[i0]; let b = pts[i1]; let c = pts[i2]
+        if b.sub(a).cross(c.sub(a)).length_squared() >= 1.0e-16 {
+            out.push([i0, i1, i2])
+        }
+    }
+    if out.is_empty() {
+        fail pcg_err("No nondegenerate source triangles")
+    }
+    (count, move out)
+}
+
+@deterministic
+pub fn FitSettings.fit(opts: FitSettings, mesh: Mesh) -> CollisionFit fails { PcgError } {
+    if opts.max_shapes < 1u64 || opts.max_shapes > 256u64
+        || !std.f64.is_finite(opts.tolerance) || opts.tolerance < 0.0 || opts.tolerance > 1.0
+        || !std.f64.is_finite(opts.thickness) || opts.thickness < 0.002 || opts.thickness > 100.0
+    {
+        fail pcg_err("Expected maxShapes 1–256, tolerance 0–1 and thickness 0.002–100 m")
+    }
+    if opts.rotation is .Some(q) {
+        let q2 = dquat_from_f32_array(q).length_squared()
+        if opts.kind != .Box || !std.f64.is_finite(q2) || q2 < 0.999 || q2 > 1.001 {
+            fail pcg_err("Only a box accepts unit XYZW rotation. Only a capsule accepts axis")
+        }
+    }
+    if opts.axis is .Some(_) && opts.kind != .Capsule {
+        fail pcg_err("Only a box accepts unit XYZW rotation. Only a capsule accepts axis")
+    }
+    if mesh.positions.len() > MAX_VERTICES || mesh.indices.len() > MAX_INDICES || (mesh.indices.len() % 3u64) != 0u64 {
+        fail pcg_err("Collision input exceeds mesh capacity or has invalid indices")
+    }
+    for i in 0u64..mesh.indices.len() {
+        if mesh.indices[i].to_u64() >= mesh.positions.len() {
+            fail pcg_err("Collision input exceeds mesh capacity or has invalid indices")
+        }
+    }
+    let bounds = Bounds.measure(mesh.positions.view_of())?
+    let points = Vec.with_capacity<pe_math.DVec3>(mesh.positions.len())
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        points.push(vector([canonical_f32(p[0u64]), canonical_f32(p[1u64]), canonical_f32(p[2u64])]))
+    }
+    let budget = FitBudget { remaining: 48_000_000u64 }
+    let padded: u64 = 0u64
+    let source_triangles = mesh.indices.len() / 3u64
+    let dropped: u64 = 0u64
+
+    if opts.kind == .Box {
+        let shapes = Vec.with_capacity<FittedCollider>(1u64)
+        shapes.push(fit_bounding_box(points.view_of(), opts.rotation ?? UNIT_QUAT_F32, opts.thickness))
+        return fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded)?
+    }
+    if opts.kind == .Sphere || opts.kind == .Capsule {
+        sort_dvec3(mut points)
+        let shapes = Vec.with_capacity<FittedCollider>(1u64)
+        if opts.kind == .Sphere {
+            shapes.push(fit_sphere(points.view_of(), opts.thickness))
+        } else {
+            shapes.push(fit_best_capsule(points.view_of(), opts)?)
+        }
+        return fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded)?
+    }
+
+    let hulls = Vec.new<FitHull>()
+    if opts.kind == .Hull || opts.kind == .Convex {
+        let copy = Vec.with_capacity<pe_math.DVec3>(points.len())
+        for i in 0u64..points.len() { copy.push(points[i]) }
+        hulls.push(fit_hull_build(move copy, opts.thickness, mut budget)?)
+    } else {
+        let (count, tris) = extract_fit_triangles(mesh, points.view_of())?
+        source_triangles = count
+        dropped = count - tris.len()
+        if opts.kind == .Mesh {
+            if points.len() > MAX_MESH_VERTICES || tris.len() > MAX_MESH_TRIANGLES {
+                fail pcg_err("Exact collision requires at most 65,536 vertices and 131,072 triangles. Use a lower LOD or hull")
+            }
+            let t16 = Vec.with_capacity<[u16; 3]>(tris.len())
+            for i in 0u64..tris.len() {
+                t16.push([tris[i][0u64].to_u16(), tris[i][1u64].to_u16(), tris[i][2u64].to_u16()])
+            }
+            let shapes = Vec.with_capacity<FittedCollider>(1u64)
+            shapes.push(make_mesh_collider(points.view_of(), move t16, .None))
+            return fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, 0u64)?
+        }
+        let soup = Vec.with_capacity<FitTri>(tris.len())
+        for i in 0u64..tris.len() {
+            soup.push(FitTri { a: points[tris[i][0u64]], b: points[tris[i][1u64]], c: points[tris[i][2u64]] })
+        }
+        hulls = fit_decompose(move soup, opts, mut budget)?
+    }
+    for i in 0u64..hulls.len() { if hulls[i].padded { padded += 1u64 } }
+
+    if opts.kind == .Compound {
+        let translation = xyz(fit_center(points.view_of()))
+        let tv = vector(translation)
+        let parts = Vec.with_capacity<Shape>(hulls.len())
+        for i in 0u64..hulls.len() {
+            let h = hulls[i]
+            let vs = Vec.with_capacity<[f32; 3]>(h.vertices.len())
+            for j in 0u64..h.vertices.len() { vs.push(xyz(h.vertices[j].sub(tv))) }
+            parts.push(.Convex { vertices: move vs, triangles: clone_tri16_list(h.triangles.view_of()) })
+        }
+        let shape = Shape.Compound { parts: move parts }
+        let vol = shape.compound_properties(1.0f32, [0.0f32; 3])?.aggregate.volume
+        let shapes = Vec.with_capacity<FittedCollider>(1u64)
+        shapes.push(FittedCollider { translation, rotation: UNIT_QUAT_F32, shape: move shape, volume: .Some(vol) })
+        return fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded)?
+    }
+
+    let shapes = Vec.with_capacity<FittedCollider>(hulls.len())
+    for i in 0u64..hulls.len() {
+        let h = hulls[i]
+        let fit = make_mesh_collider(h.vertices.view_of(), clone_tri16_list(h.triangles.view_of()), .Some(h.volume))
+        if opts.kind == .Convex {
+            match fit.shape {
+                .Mesh { vertices, triangles } => {
+                    if vertices.len() > 64u64 || triangles.len() > 124u64 {
+                        fail pcg_err("Convex fit produced ${vertices.len()} hull vertices and ${triangles.len()} triangles, above 64/124. Select a lower LOD or supply a simplified collision source")
+                    }
+                    let cshape = Shape.Convex {
+                        vertices: clone_vec3_list(vertices.view_of())
+                        triangles: clone_tri16_list(triangles.view_of())
+                    }
+                    let vol = cshape.convex_properties(1.0f32, [0.0f32; 3])?.volume
+                    fit.shape = move cshape
+                    fit.volume = .Some(vol)
+                }
+                _ => {}
+            }
+        }
+        shapes.push(move fit)
+    }
+    fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded)?
+}

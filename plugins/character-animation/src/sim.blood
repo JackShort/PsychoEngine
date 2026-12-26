@@ -1,0 +1,1143 @@
+/// Unified simulation runtime (`AnimationState` + `AnimationSimPlugin: pe_plugin.SimPlugin`
+/// + `pe_plugin.PoseProvider` + `pe_plugin.PluginState` `PEAN` v1 + `AnimationRenderPlugin`
+/// + Psychoscript 32-method command/query dispatcher + `@world_coord` `shift_frame`).
+/// 1:1 port of `plugins/character-animation/src/sim.rs` and `render.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+// ============================================================================
+// Activation / Dormancy Check (`sim.rs::is_plugin_active`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AnimActivation {
+    pub has_plugin_config: bool
+    pub explicitly_disabled: bool
+}
+
+/// Zero-cost dormancy predicate matching `AnimationPlugin::is_active` (`sim.rs`).
+@deterministic
+pub fn anim_is_active(a: AnimActivation) -> bool {
+    a.has_plugin_config && !a.explicitly_disabled
+}
+
+/// Parses a raw plugin config JSON string (`null`/`false`/`{"enabled":false}` → dormant).
+pub fn anim_is_active_json(raw_opt: Option<str>) -> bool {
+    let .Some(raw) = raw_opt else { return false }
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+    match parsed {
+        .Bool { value } => value
+        .Object { .. } => match json_get(parsed, "enabled") {
+            .Some(.Bool { value }) => value
+            _ => true
+        }
+        .Null => false
+        _ => true
+    }
+}
+
+// ============================================================================
+// Complete Deterministic Runtime State (`AnimationState`)
+// ============================================================================
+
+pub struct AnimationState {
+    // Authoritative header
+    pub tick: u32
+    pub world_seed: u32
+    pub config: AnimationConfig
+
+    // All 25 entity component maps (`SortedMap` -> deterministic lexicographical order)
+    pub motion_banks: pe_codec.SortedMap<MotionBankComponent>
+    pub performers: pe_codec.SortedMap<PerformerComponent>
+    pub rigs: pe_codec.SortedMap<RigComponent>
+    pub postures: pe_codec.SortedMap<PostureComponent>
+    pub contact_indices: pe_codec.SortedMap<ContactIndexComponent>
+    pub motion_pages: pe_codec.SortedMap<MotionPageComponent>
+    pub libraries: pe_codec.SortedMap<LibraryComponent>
+    pub movers: pe_codec.SortedMap<MoverComponent>
+    pub motion_details: pe_codec.SortedMap<MotionDetailsComponent>
+    pub warps: pe_codec.SortedMap<WarpComponent>
+    pub followers: pe_codec.SortedMap<FollowerComponent>
+    pub attention_plans: pe_codec.SortedMap<AttentionPlanComponent>
+    pub attentions: pe_codec.SortedMap<AttentionComponent>
+    pub attention_styles: pe_codec.SortedMap<AttentionStyleComponent>
+    pub attention_members: pe_codec.SortedMap<AttentionMemberComponent>
+    pub ensembles: pe_codec.SortedMap<EnsembleComponent>
+    pub roles: pe_codec.SortedMap<RoleComponent>
+    pub puppets: pe_codec.SortedMap<PuppetComponent>
+    pub drives: pe_codec.SortedMap<DriveComponent>
+    pub speech_pages: pe_codec.SortedMap<SpeechPageComponent>
+    pub utterances: pe_codec.SortedMap<UtteranceComponent>
+    pub dialogues: pe_codec.SortedMap<DialogueComponent>
+    pub pose_inputs: pe_codec.SortedMap<PoseInputComponent>
+    pub attachments: pe_codec.SortedMap<AttachmentsComponent>
+    pub adaptations: pe_codec.SortedMap<AdaptationComponent>
+
+    // Runtime solver state & PoseProvider cache
+    pub legacy_tracks: pe_codec.SortedMap<PerformerTrack>
+    pub body_room: ControlRoom
+    pub attention_history: HeadingHistory
+    pub attention_roster: GazeRoster
+    pub pose_cache: pe_codec.SortedMap<ActorJointCache>
+
+    // Compiler-checked `@world_coord` floating-origin anchor
+    pub anchor: AnimWorldAnchor
+}
+
+pub fn AnimationState.default() -> AnimationState {
+    AnimationState {
+        tick: 0u32,
+        world_seed: 0u32,
+        config: AnimationConfig.default(),
+        motion_banks: pe_codec.SortedMap.new<MotionBankComponent>(),
+        performers: pe_codec.SortedMap.new<PerformerComponent>(),
+        rigs: pe_codec.SortedMap.new<RigComponent>(),
+        postures: pe_codec.SortedMap.new<PostureComponent>(),
+        contact_indices: pe_codec.SortedMap.new<ContactIndexComponent>(),
+        motion_pages: pe_codec.SortedMap.new<MotionPageComponent>(),
+        libraries: pe_codec.SortedMap.new<LibraryComponent>(),
+        movers: pe_codec.SortedMap.new<MoverComponent>(),
+        motion_details: pe_codec.SortedMap.new<MotionDetailsComponent>(),
+        warps: pe_codec.SortedMap.new<WarpComponent>(),
+        followers: pe_codec.SortedMap.new<FollowerComponent>(),
+        attention_plans: pe_codec.SortedMap.new<AttentionPlanComponent>(),
+        attentions: pe_codec.SortedMap.new<AttentionComponent>(),
+        attention_styles: pe_codec.SortedMap.new<AttentionStyleComponent>(),
+        attention_members: pe_codec.SortedMap.new<AttentionMemberComponent>(),
+        ensembles: pe_codec.SortedMap.new<EnsembleComponent>(),
+        roles: pe_codec.SortedMap.new<RoleComponent>(),
+        puppets: pe_codec.SortedMap.new<PuppetComponent>(),
+        drives: pe_codec.SortedMap.new<DriveComponent>(),
+        speech_pages: pe_codec.SortedMap.new<SpeechPageComponent>(),
+        utterances: pe_codec.SortedMap.new<UtteranceComponent>(),
+        dialogues: pe_codec.SortedMap.new<DialogueComponent>(),
+        pose_inputs: pe_codec.SortedMap.new<PoseInputComponent>(),
+        attachments: pe_codec.SortedMap.new<AttachmentsComponent>(),
+        adaptations: pe_codec.SortedMap.new<AdaptationComponent>(),
+        legacy_tracks: pe_codec.SortedMap.new<PerformerTrack>(),
+        body_room: ControlRoom.default(),
+        attention_history: HeadingHistory.default(),
+        attention_roster: GazeRoster.default(),
+        pose_cache: pe_codec.SortedMap.new<ActorJointCache>(),
+        anchor: AnimWorldAnchor.zero(),
+    }
+}
+
+pub fn AnimationState.with_config(seed: u32, move config: AnimationConfig) -> AnimationState fails { AnimError } {
+    config.validate()?
+    let s = AnimationState.default()
+    s.world_seed = seed
+    s.config = move config
+    s
+}
+
+@deterministic
+pub fn AnimationState.pose_actor_count(s: AnimationState) -> u64 {
+    s.pose_cache.len()
+}
+
+@deterministic
+pub fn AnimationState.total_cached_joints(s: AnimationState) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..s.pose_cache.len() {
+        if s.pose_cache.val_at_view(i) is .Some(c) { total += c.current.len() }
+    }
+    total
+}
+
+/// Synchronize the compiler-checked `@world_coord` anchor with live world-space coordinates.
+@deterministic
+pub fn AnimationState.sync_anchor(mut s: AnimationState) {
+    s.anchor.warp_origins.clear()
+    for i in 0u64..s.warps.len() {
+        if s.warps.val_at_view(i) is .Some(w) {
+            s.anchor.warp_origins.push(std.WorldPos.new(w.origin[0u64].to_f64(), w.origin[1u64].to_f64(), w.origin[2u64].to_f64()))
+        }
+    }
+    s.anchor.gaze_points.clear()
+    for i in 0u64..s.attentions.len() {
+        if s.attentions.val_at_view(i) is .Some(g) {
+            s.anchor.gaze_points.push(std.WorldPos.new(g.point[0u64].to_f64(), g.point[1u64].to_f64(), g.point[2u64].to_f64()))
+        }
+    }
+    s.anchor.joint_roots.clear()
+    for i in 0u64..s.pose_cache.len() {
+        if s.pose_cache.val_at_view(i) is .Some(c) && !c.current.is_empty() {
+            let m0 = c.current[0u64]
+            s.anchor.joint_roots.push(std.WorldPos.new(m0.w_axis.x.to_f64(), m0.w_axis.y.to_f64(), m0.w_axis.z.to_f64()))
+        }
+    }
+}
+
+/// Populate initial bind-pose world matrices from authored transforms so `PoseProvider`
+/// is available immediately after `init` (tick 0) prior to the first `animation` tick.
+@deterministic
+pub fn AnimationState.seed_bind_poses(
+    mut s: AnimationState,
+    authored_poses: pe_codec.SortedMap<ActorPose>,
+) {
+    let keys = s.postures.keys_cloned()
+    for ki in 0u64..keys.len() {
+        let actor_id = keys[ki]
+        let .Some(posture) = s.postures.get_view(actor_id) else { continue }
+        let .Some(rig_id) = opt_str_nonempty(posture.rig) else { continue }
+        let .Some(rig) = s.rigs.get_view(rig_id) else { continue }
+        let n = if rig.joints.to_u64() < MAX_RIG_JOINTS { rig.joints.to_u64() } else { MAX_RIG_JOINTS }
+        if n == 0u64 { continue }
+        let root = ActorPose.identity()
+        if authored_poses.get_view(actor_id) is .Some(ap) {
+            root = ActorPose { translation: ap.translation, rotation: ap.rotation, scale: ap.scale }
+        }
+        let mats = Vec.with_capacity<pe_math.Mat4>(n)
+        for j in 0u64..n {
+            let lp = if posture.manual_base {
+                if j < posture.base.len() { xyz(posture.base[j]) } else { ZERO_V3 }
+            } else {
+                if j < rig.bind.len() { xyz(rig.bind[j]) } else { ZERO_V3 }
+            }
+            let lr = if posture.manual_base {
+                if j < posture.basis.len() { posture.basis[j] } else { IDENTITY }
+            } else {
+                if j < rig.frame.len() { rig.frame[j] } else { IDENTITY }
+            }
+            mats.push(root.joint_world_matrix(lp, lr))
+        }
+        let cache = match s.pose_cache.remove(actor_id) { .Some(c) => c, .None => ActorJointCache.default() }
+        cache.publish(0u32, move mats)
+        let _ = s.pose_cache.insert(actor_id.clone(), move cache)
+    }
+    s.sync_anchor()
+}
+
+/// List sorted entity IDs that own `component`.
+pub fn AnimationState.component_members(s: AnimationState, component: str) -> Vec<str> fails { AnimError } {
+    let short = if component.starts_with("character-animation.") {
+        let b: [u8] = component
+        std.text.from_utf8_lossy(b[20u64..b.len()])
+    } else {
+        component.clone()
+    }
+    if short == "MotionBank" { return s.motion_banks.keys_cloned() }
+    if short == "Performer" { return s.performers.keys_cloned() }
+    if short == "Rig" { return s.rigs.keys_cloned() }
+    if short == "Posture" { return s.postures.keys_cloned() }
+    if short == "ContactIndex" { return s.contact_indices.keys_cloned() }
+    if short == "MotionPage" { return s.motion_pages.keys_cloned() }
+    if short == "Library" { return s.libraries.keys_cloned() }
+    if short == "Mover" { return s.movers.keys_cloned() }
+    if short == "MotionDetails" { return s.motion_details.keys_cloned() }
+    if short == "Warp" { return s.warps.keys_cloned() }
+    if short == "Follower" { return s.followers.keys_cloned() }
+    if short == "AttentionPlan" { return s.attention_plans.keys_cloned() }
+    if short == "Attention" { return s.attentions.keys_cloned() }
+    if short == "AttentionStyle" { return s.attention_styles.keys_cloned() }
+    if short == "AttentionMember" { return s.attention_members.keys_cloned() }
+    if short == "Ensemble" { return s.ensembles.keys_cloned() }
+    if short == "Role" { return s.roles.keys_cloned() }
+    if short == "Puppet" { return s.puppets.keys_cloned() }
+    if short == "Drive" { return s.drives.keys_cloned() }
+    if short == "SpeechPage" { return s.speech_pages.keys_cloned() }
+    if short == "Utterance" { return s.utterances.keys_cloned() }
+    if short == "Dialogue" { return s.dialogues.keys_cloned() }
+    if short == "PoseInput" { return s.pose_inputs.keys_cloned() }
+    if short == "Attachments" { return s.attachments.keys_cloned() }
+    if short == "Adaptation" { return s.adaptations.keys_cloned() }
+    fail anim_err("unknown character-animation component ${component}")
+}
+
+// ============================================================================
+// Floating-Origin `shift_frame(delta)` (`sim.rs::AnimationState::shift`)
+// Driven by Venom v2 compiler-checked `@world_coord` (`std.WorldCoord.shift_frame`).
+// ============================================================================
+
+@deterministic
+priv fn shift_v3_in_place(p: [f32; 3], delta: [f32; 3]) -> [f32; 3] {
+    [p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64]]
+}
+
+@deterministic
+priv fn shift_v4_xyz(p: [f32; 4], delta: [f32; 3]) -> [f32; 4] {
+    [p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64], p[3u64]]
+}
+
+@deterministic
+pub fn AnimationState.shift(mut s: AnimationState, delta: [f32; 3]) {
+    // Compiler-checked `@world_coord` floating-origin shift on the anchor
+    std.WorldCoord.shift_frame(
+        mut s.anchor,
+        std.WorldPos.new(delta[0u64].to_f64(), delta[1u64].to_f64(), delta[2u64].to_f64()),
+    )
+
+    // Warps
+    let wkeys = s.warps.keys_cloned()
+    for i in 0u64..wkeys.len() {
+        let k = wkeys[i]
+        if s.warps.remove(k) is .Some(w) {
+            w.origin = shift_v3_in_place(w.origin, delta)
+            if opt_str_nonempty(w.target).is_none() {
+                w.point = shift_v3_in_place(w.point, delta)
+            }
+            let _ = s.warps.insert(k.clone(), move w)
+        }
+    }
+    // AttentionPlans
+    let apkeys = s.attention_plans.keys_cloned()
+    for i in 0u64..apkeys.len() {
+        let k = apkeys[i]
+        if s.attention_plans.remove(k) is .Some(p) {
+            p.focus = shift_v3_in_place(p.focus, delta)
+            if opt_str_nonempty(p.anchor).is_none() {
+                p.point = shift_v3_in_place(p.point, delta)
+            }
+            let _ = s.attention_plans.insert(k.clone(), move p)
+        }
+    }
+    // Attentions
+    let akeys = s.attentions.keys_cloned()
+    for i in 0u64..akeys.len() {
+        let k = akeys[i]
+        if s.attentions.remove(k) is .Some(g) {
+            g.incoming = shift_v3_in_place(g.incoming, delta)
+            g.prior = shift_v3_in_place(g.prior, delta)
+            g.solved = shift_v3_in_place(g.solved, delta)
+            if opt_str_nonempty(g.target).is_none() {
+                g.point = shift_v3_in_place(g.point, delta)
+            }
+            let _ = s.attentions.insert(k.clone(), move g)
+        }
+    }
+    // AttentionStyles
+    let askeys = s.attention_styles.keys_cloned()
+    for i in 0u64..askeys.len() {
+        let k = askeys[i]
+        if s.attention_styles.remove(k) is .Some(st) {
+            if opt_str_nonempty(st.target).is_none() {
+                st.point = shift_v3_in_place(st.point, delta)
+            }
+            let _ = s.attention_styles.insert(k.clone(), move st)
+        }
+    }
+    // AttentionRoster
+    let arkeys = s.attention_roster.rows.keys_cloned()
+    for i in 0u64..arkeys.len() {
+        let k = arkeys[i]
+        if s.attention_roster.rows.remove(k) is .Some(g_val) {
+            let g = g_val
+            g.incoming = shift_v3_in_place(g.incoming, delta)
+            g.prior = shift_v3_in_place(g.prior, delta)
+            g.solved = shift_v3_in_place(g.solved, delta)
+            let _ = s.attention_roster.rows.insert(k.clone(), g)
+        }
+    }
+    // AttentionHistory
+    let h0keys = s.attention_history.rec0.roots.keys_cloned()
+    for i in 0u64..h0keys.len() {
+        let k = h0keys[i]
+        if s.attention_history.rec0.roots.remove(k) is .Some(rt_val) {
+            let rt = rt_val
+            rt.position = shift_v3_in_place(rt.position, delta)
+            let _ = s.attention_history.rec0.roots.insert(k.clone(), rt)
+        }
+    }
+    let h1keys = s.attention_history.rec1.roots.keys_cloned()
+    for i in 0u64..h1keys.len() {
+        let k = h1keys[i]
+        if s.attention_history.rec1.roots.remove(k) is .Some(rt_val) {
+            let rt = rt_val
+            rt.position = shift_v3_in_place(rt.position, delta)
+            let _ = s.attention_history.rec1.roots.insert(k.clone(), rt)
+        }
+    }
+    // Roles
+    let rkeys = s.roles.keys_cloned()
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        if s.roles.remove(k) is .Some(role) {
+            role.goal = shift_v3_in_place(role.goal, delta)
+            for ci in 0u64..4u64 {
+                if role.reached[ci][3u64] > 0.0f32 {
+                    role.reached[ci] = shift_v4_xyz(role.reached[ci], delta)
+                }
+            }
+            let _ = s.roles.insert(k.clone(), move role)
+        }
+    }
+    // Puppets
+    let pkeys = s.puppets.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if s.puppets.remove(k) is .Some(pup) {
+            pup.align = shift_v3_in_place(pup.align, delta)
+            let _ = s.puppets.insert(k.clone(), move pup)
+        }
+    }
+    // Drives
+    let dkeys = s.drives.keys_cloned()
+    for i in 0u64..dkeys.len() {
+        let k = dkeys[i]
+        if s.drives.remove(k) is .Some(drv) {
+            drv.animated = shift_v3_in_place(drv.animated, delta)
+            drv.solved = shift_v3_in_place(drv.solved, delta)
+            drv.frozen = shift_v3_in_place(drv.frozen, delta)
+            let _ = s.drives.insert(k.clone(), move drv)
+        }
+    }
+    // BodyRoom
+    let bkeys = s.body_room.actors.keys_cloned()
+    for i in 0u64..bkeys.len() {
+        let k = bkeys[i]
+        if s.body_room.actors.remove(k) is .Some(body) {
+            body.root = shift_v3_in_place(body.root, delta)
+            for pi in 0u64..body.prev.len() { body.prev[pi] = shift_v3_in_place(body.prev[pi], delta) }
+            for gi in 0u64..body.goals.len() {
+                if body.goals[gi].id != 0u32 {
+                    body.goals[gi].endpoint = shift_v3_in_place(body.goals[gi].endpoint, delta)
+                    body.goals[gi].achieved = shift_v3_in_place(body.goals[gi].achieved, delta)
+                    if body.goals[gi].space == 0u32 {
+                        body.goals[gi].point = shift_v3_in_place(body.goals[gi].point, delta)
+                    }
+                }
+            }
+            let _ = s.body_room.actors.insert(k.clone(), move body)
+        }
+    }
+    // PoseInputs
+    let pikeys = s.pose_inputs.keys_cloned()
+    for i in 0u64..pikeys.len() {
+        let k = pikeys[i]
+        if s.pose_inputs.remove(k) is .Some(inp) {
+            for j in 0u64..inp.current.len() { inp.current[j] = shift_v4_xyz(inp.current[j], delta) }
+            for j in 0u64..inp.prior.len() { inp.prior[j] = shift_v4_xyz(inp.prior[j], delta) }
+            let _ = s.pose_inputs.insert(k.clone(), move inp)
+        }
+    }
+    // PoseCache
+    let pckeys = s.pose_cache.keys_cloned()
+    for i in 0u64..pckeys.len() {
+        let k = pckeys[i]
+        if s.pose_cache.remove(k) is .Some(cache) {
+            for j in 0u64..cache.current.len() {
+                let m = cache.current[j]
+                m.w_axis = pe_math.Vec4.new(m.w_axis.x + delta[0u64], m.w_axis.y + delta[1u64], m.w_axis.z + delta[2u64], m.w_axis.w)
+                cache.current[j] = m
+            }
+            for j in 0u64..cache.previous.len() {
+                let m = cache.previous[j]
+                m.w_axis = pe_math.Vec4.new(m.w_axis.x + delta[0u64], m.w_axis.y + delta[1u64], m.w_axis.z + delta[2u64], m.w_axis.w)
+                cache.previous[j] = m
+            }
+            let _ = s.pose_cache.insert(k.clone(), move cache)
+        }
+    }
+}
+
+// ============================================================================
+// `pe_plugin.PoseProvider` Implementation (5th Core Cross-Domain Service!)
+// ============================================================================
+
+impl pe_plugin.PoseProvider for AnimationState {
+    fn joint_world_matrix(p: AnimationState, entity: str, joint: u32) -> Option<pe_math.Mat4> {
+        if !p.config.publish_poses { return .None }
+        let .Some(cache) = p.pose_cache.get_view(entity) else { return .None }
+        cache.matrix(joint)
+    }
+}
+
+// ============================================================================
+// Full World Simulation Phases (`pre_physics`, `animation`, `post_physics`)
+// ============================================================================
+
+@deterministic
+pub fn AnimationState.pre_physics_world(
+    mut s: AnimationState,
+    tick: u32,
+    dt: f32,
+    seed: u32,
+    mut physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    s.tick = tick
+    dialogue_update(tick, seed, s.utterances, s.speech_pages, mut s.dialogues)?
+    physical_update_pre_physics(tick, dt, s.puppets, mut s.drives, s.rigs, s.postures, s.pose_cache, mut physics, poses)?
+    matcher_update(
+        tick, s.libraries, s.contact_indices, s.motion_pages,
+        mut s.movers, mut s.motion_details, mut s.followers,
+        s.adaptations, s.postures, s.rigs,
+    )?
+    motion_update_performers(tick, dt, seed, s.motion_banks, mut s.performers, mut s.legacy_tracks)
+}
+
+@deterministic
+pub fn AnimationState.animation_world(
+    mut s: AnimationState,
+    tick: u32,
+    dt: f32,
+    seed: u32,
+    physics: AnimPhysics,
+    terrain: AnimTerrain,
+    mut poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    s.tick = tick
+    bindings_update_inputs(
+        tick, s.rigs, mut s.postures, mut s.roles, mut s.pose_inputs,
+        mut s.attachments, s.pose_cache, physics, poses,
+    )?
+    s.body_room.update(
+        tick, dt, physics.gravity, s.rigs, mut s.postures, physics, terrain, poses,
+        mut s.adaptations, s.movers, s.motion_details,
+    )?
+    let driven_counts = physical_project_all(s.puppets, mut s.drives, s.rigs, mut s.postures, physics, poses)?
+    publish_posture_poses(tick, s.rigs, s.postures, physics, poses, mut s.pose_cache)
+    attention_update(
+        tick, seed, false, mut s.attention_plans, mut s.attentions,
+        s.attention_styles, s.attention_members, mut s.attention_history,
+        mut s.attention_roster, physics, poses, mut s.pose_cache,
+    )?
+    bindings_apply_outputs(s.rigs, s.postures, mut s.pose_inputs, driven_counts)?
+    if s.config.write_presentation {
+        bindings_sync_presentation(s.rigs, s.postures, s.dialogues, mut poses)
+    }
+    s.sync_anchor()
+}
+
+@deterministic
+pub fn AnimationState.post_physics_world(
+    mut s: AnimationState,
+    tick: u32,
+    seed: u32,
+    physics: AnimPhysics,
+    terrain: AnimTerrain,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    s.tick = tick
+    attention_update(
+        tick, seed, true, mut s.attention_plans, mut s.attentions,
+        s.attention_styles, s.attention_members, mut s.attention_history,
+        mut s.attention_roster, physics, poses, mut s.pose_cache,
+    )?
+    bindings_capture(s.rigs, s.postures, mut s.pose_inputs, s.pose_cache, physics, poses)?
+    physical_update_post_physics(tick, mut s.puppets, mut s.drives, physics, terrain, poses)?
+    ensemble_update(tick, mut s.ensembles, mut s.roles, physics, poses)?
+    matcher_warp(tick, mut s.warps, s.movers, physics, poses)?
+    s.sync_anchor()
+}
+
+/// Convenience full 60 Hz tick driver matching `SimHarness::step_one` in Rust `tests.rs`.
+@deterministic
+pub fn AnimationState.step_tick_world(
+    mut s: AnimationState,
+    tick: u32,
+    seed: u32,
+    mut physics: AnimPhysics,
+    terrain: AnimTerrain,
+    mut poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    let dt = DT_60HZ
+    s.pre_physics_world(tick, dt, seed, mut physics, poses)?
+    physics.step(terrain, dt)
+    s.animation_world(tick, dt, seed, physics, terrain, mut poses)?
+    s.post_physics_world(tick, seed, physics, terrain, poses)?
+}
+
+// ============================================================================
+// Psychoscript Query & Command Dispatchers (All 32 Methods from `sim.rs`)
+// ============================================================================
+
+pub fn AnimationState.script_query(
+    s: AnimationState,
+    method: str,
+    args_json: str,
+    tick: u32,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> str fails { AnimError } {
+    let args = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+        std.json.Bad { .. } => fail anim_err("invalid JSON arguments for ${method}")
+    }
+    if method == "articulate" {
+        let seconds = match json_get(args, "seconds") { .Some(v) => json_parse_f32(v, "seconds")?, .None => 0.0f32 }
+        let sp = match json_get(args, "speech") { .Some(v) => json_parse_v4_8(v, "speech")?, .None => [ZERO_V4; 8] }
+        if !std.f32.is_finite(seconds) { fail anim_err("character-animation.articulate.seconds must be finite") }
+        let (mouth, active, valid) = speech_articulate(seconds, sp)
+        return "{\"mouth\":${json_fmt_v4(mouth)},\"active\":${active},\"valid\":${if valid { "true" } else { "false" }}}"
+    }
+    if method == "inspect" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if s.legacy_tracks.get_view(actor) is .Some(track) {
+            return track.to_inspect_json(true)
+        }
+        return PerformerTrack.default().to_inspect_json(false)
+    }
+    if method == "constraint" { return s.body_room.query_constraint(args) }
+    if method == "joint" { return body_query_joint(args, s.rigs, s.postures) }
+    if method == "match" {
+        return matcher_query_match(
+            args, tick, s.libraries, s.contact_indices, s.motion_pages,
+            s.movers, s.motion_details, s.adaptations, s.postures, s.rigs,
+        )
+    }
+    if method == "clocks" { return matcher_query_clocks(args, s.movers, s.followers) }
+    if method == "gazeState" { return s.attention_roster.inspect(args, s.attentions, s.attention_members) }
+    if method == "phase" { return ensemble_query_phase(args, s.ensembles) }
+    if method == "physicalState" { return physical_query_state(args, s.puppets) }
+    if method == "face" { return dialogue_query_face(args, s.dialogues) }
+    if method == "sampleBone" { return query_sample_bone(args, s.pose_cache, physics, poses) }
+    if method == "presentation" { return query_presentation(args, s.postures, s.pose_inputs, s.movers, s.dialogues) }
+    if method == "members" {
+        let .Some(.Str { value: comp }) = json_get(args, "component") else {
+            fail anim_err("members requires component")
+        }
+        let ids = s.component_members(comp)?
+        let b = std.bytes.Bytes.with_capacity(ids.len() * 12u64 + 2u64)
+        b.push_byte(91u8)
+        for i in 0u64..ids.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_str(json_esc(ids[i]))
+        }
+        b.push_byte(93u8)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if method == "readComponent" {
+        let .Some(.Str { value: entity }) = json_get(args, "entity") else { fail anim_err("readComponent requires entity") }
+        let .Some(.Str { value: comp }) = json_get(args, "component") else { fail anim_err("readComponent requires component") }
+        let ids = s.component_members(comp)?
+        let present = str_vec_contains(ids.view_of(), entity)
+        return if present { "{\"entity\":${json_esc(entity)},\"component\":${json_esc(comp)},\"present\":true}" } else { "null" }
+    }
+    fail anim_err("unknown animation query ${PLUGIN_ID}.${method}")
+}
+
+pub fn AnimationState.script_command(
+    mut s: AnimationState,
+    method: str,
+    args_json: str,
+    ctx_tick: u32,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> str fails { AnimError } {
+    let args = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+        std.json.Bad { .. } => fail anim_err("invalid JSON arguments for ${method}")
+    }
+    let tick = if s.tick > ctx_tick { s.tick } else { ctx_tick }
+    if method == "steer" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let .Some(perf) = s.performers.remove(actor) else { return "{\"accepted\":false}" }
+        if opt_str_nonempty(perf.bank).is_none() {
+            let _ = s.performers.insert(actor.clone(), move perf)
+            return "{\"accepted\":false}"
+        }
+        let vel = match json_get(args, "velocity") { .Some(v) => json_parse_v2(v, "steer.velocity")?, .None => ZERO_V2 }
+        if std.f32.abs(vel[0u64]) > 48.0f32 || std.f32.abs(vel[1u64]) > 48.0f32 {
+            let _ = s.performers.insert(actor.clone(), move perf)
+            fail anim_err("character-animation.steer.velocity out of [-48, 48]")
+        }
+        let fac = match json_get(args, "facing") { .Some(v) => json_parse_v2(v, "steer.facing")?, .None => [0.0f32, 1.0f32] }
+        if std.f32.abs(fac[0u64]) > 1.0f32 || std.f32.abs(fac[1u64]) > 1.0f32 {
+            let _ = s.performers.insert(actor.clone(), move perf)
+            fail anim_err("character-animation.steer.facing out of [-1, 1]")
+        }
+        let style = match json_get(args, "style") { .Some(v) => json_parse_f32(v, "steer.style")?, .None => 0.0f32 }
+        if style < 0.0f32 || style > 1.0f32 {
+            let _ = s.performers.insert(actor.clone(), move perf)
+            fail anim_err("character-animation.steer.style must be in [0, 1]")
+        }
+        let hold = match json_get(args, "holdFeet") { .Some(v) => json_parse_u32(v, "steer.holdFeet")?, .None => 0u32 }
+        if hold > 3u32 {
+            let _ = s.performers.insert(actor.clone(), move perf)
+            fail anim_err("character-animation.steer.holdFeet must be in 0..=3")
+        }
+        perf.velocity = vel; perf.facing = fac; perf.style = style; perf.hold_feet = hold
+        let _ = s.performers.insert(actor.clone(), move perf)
+        return "{\"accepted\":true}"
+    }
+    if method == "speak" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let .Some(perf) = s.performers.remove(actor) else { return "{\"accepted\":false}" }
+        if opt_str_nonempty(perf.bank).is_none() {
+            let _ = s.performers.insert(actor.clone(), move perf)
+            return "{\"accepted\":false}"
+        }
+        let track = match json_get(args, "speech") { .Some(v) => json_parse_v4_8(v, "speak.speech")?, .None => [ZERO_V4; 8] }
+        let rate = match json_get(args, "speechRate") { .Some(v) => json_parse_f32(v, "speak.speechRate")?, .None => 1.0f32 }
+        if !std.f32.is_finite(rate) || rate < 0.1f32 || rate > 4.0f32 {
+            let _ = s.performers.insert(actor.clone(), move perf)
+            fail anim_err("character-animation.speak.speechRate must be in [0.1, 4]")
+        }
+        let (_, _, valid) = speech_articulate(0.0f32, track)
+        if valid {
+            perf.speech = track; perf.speech_rate = rate; perf.speech_tick = tick
+        }
+        let _ = s.performers.insert(actor.clone(), move perf)
+        return "{\"accepted\":${if valid { "true" } else { "false" }}}"
+    }
+    if method == "reset" {
+        let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let exists = false
+        if s.performers.get_view(actor) is .Some(p) && opt_str_nonempty(p.bank).is_some() {
+            let _ = s.legacy_tracks.remove(actor)
+            exists = true
+        }
+        if s.body_room.reset(actor, s.postures) { exists = true }
+        if s.movers.remove(actor) is .Some(m) {
+            if opt_str_nonempty(m.library).is_some() {
+                m.state = [ZERO_V4; 6]
+                exists = true
+            }
+            let _ = s.movers.insert(actor.clone(), move m)
+        }
+        if s.dialogues.remove(actor) is .Some(d) {
+            if d.requested != 0u32 {
+                d.source = 0.0f32; d.start = tick; d.overrides = [ZERO_V4; 4]; d.source_tick = 0u32
+                exists = true
+            }
+            let _ = s.dialogues.insert(actor.clone(), move d)
+        }
+        return "{\"accepted\":${if exists { "true" } else { "false" }}}"
+    }
+    if method == "reach" || method == "release" || method == "grip" {
+        return s.body_room.handle_command(method, args, tick, s.rigs, s.postures, physics, poses)?
+    }
+    if method == "intent" {
+        return matcher_handle_intent(args, mut s.movers)?
+    }
+    if method == "enter" || method == "interrupt" || method == "retime" {
+        return ensemble_handle_command(method, args, tick, mut s.ensembles, s.roles, physics, poses)?
+    }
+    if method == "physical" || method == "recover" {
+        return physical_handle_command(method, args, tick, mut s.puppets, mut s.drives, physics, poses)?
+    }
+    if method == "line" || method == "transport" || method == "gaze" || method == "expression" || method == "direct" {
+        return dialogue_handle_command(method, args, tick, s.utterances, mut s.dialogues)?
+    }
+    fail anim_err("unknown animation command ${PLUGIN_ID}.${method}")
+}
+
+// ============================================================================
+// Canonical Binary `PEAN` v1 Snapshot / Restore (`pe_plugin.PluginState`)
+// Exact wire-format match to `plugins/character-animation/src/sim.rs`!
+// ============================================================================
+
+impl pe_plugin.PluginState for AnimationState {
+    fn snapshot(s: AnimationState) -> Vec<u8> {
+        let w = BinWriter.new()
+        w.u32(SNAPSHOT_MAGIC)
+        w.u32(SNAPSHOT_VERSION)
+        w.u32(s.tick)
+        w.u32(s.world_seed)
+
+        let cfg_str = s.config.to_json_str()
+        w.str(cfg_str)
+
+        // All 25 entity component maps in exact Rust sim.rs order
+        w.u32(s.motion_banks.len().to_u32())
+        for i in 0u64..s.motion_banks.len() { if s.motion_banks.key_at(i) is .Some(k) && s.motion_banks.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.performers.len().to_u32())
+        for i in 0u64..s.performers.len() { if s.performers.key_at(i) is .Some(k) && s.performers.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.rigs.len().to_u32())
+        for i in 0u64..s.rigs.len() { if s.rigs.key_at(i) is .Some(k) && s.rigs.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.postures.len().to_u32())
+        for i in 0u64..s.postures.len() { if s.postures.key_at(i) is .Some(k) && s.postures.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.contact_indices.len().to_u32())
+        for i in 0u64..s.contact_indices.len() { if s.contact_indices.key_at(i) is .Some(k) && s.contact_indices.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.motion_pages.len().to_u32())
+        for i in 0u64..s.motion_pages.len() { if s.motion_pages.key_at(i) is .Some(k) && s.motion_pages.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.libraries.len().to_u32())
+        for i in 0u64..s.libraries.len() { if s.libraries.key_at(i) is .Some(k) && s.libraries.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.movers.len().to_u32())
+        for i in 0u64..s.movers.len() { if s.movers.key_at(i) is .Some(k) && s.movers.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.motion_details.len().to_u32())
+        for i in 0u64..s.motion_details.len() { if s.motion_details.key_at(i) is .Some(k) && s.motion_details.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.warps.len().to_u32())
+        for i in 0u64..s.warps.len() { if s.warps.key_at(i) is .Some(k) && s.warps.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.followers.len().to_u32())
+        for i in 0u64..s.followers.len() { if s.followers.key_at(i) is .Some(k) && s.followers.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.attention_plans.len().to_u32())
+        for i in 0u64..s.attention_plans.len() { if s.attention_plans.key_at(i) is .Some(k) && s.attention_plans.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.attentions.len().to_u32())
+        for i in 0u64..s.attentions.len() { if s.attentions.key_at(i) is .Some(k) && s.attentions.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.attention_styles.len().to_u32())
+        for i in 0u64..s.attention_styles.len() { if s.attention_styles.key_at(i) is .Some(k) && s.attention_styles.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.attention_members.len().to_u32())
+        for i in 0u64..s.attention_members.len() { if s.attention_members.key_at(i) is .Some(k) && s.attention_members.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.ensembles.len().to_u32())
+        for i in 0u64..s.ensembles.len() { if s.ensembles.key_at(i) is .Some(k) && s.ensembles.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.roles.len().to_u32())
+        for i in 0u64..s.roles.len() { if s.roles.key_at(i) is .Some(k) && s.roles.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.puppets.len().to_u32())
+        for i in 0u64..s.puppets.len() { if s.puppets.key_at(i) is .Some(k) && s.puppets.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.drives.len().to_u32())
+        for i in 0u64..s.drives.len() { if s.drives.key_at(i) is .Some(k) && s.drives.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.speech_pages.len().to_u32())
+        for i in 0u64..s.speech_pages.len() { if s.speech_pages.key_at(i) is .Some(k) && s.speech_pages.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.utterances.len().to_u32())
+        for i in 0u64..s.utterances.len() { if s.utterances.key_at(i) is .Some(k) && s.utterances.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.dialogues.len().to_u32())
+        for i in 0u64..s.dialogues.len() { if s.dialogues.key_at(i) is .Some(k) && s.dialogues.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.pose_inputs.len().to_u32())
+        for i in 0u64..s.pose_inputs.len() { if s.pose_inputs.key_at(i) is .Some(k) && s.pose_inputs.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.attachments.len().to_u32())
+        for i in 0u64..s.attachments.len() { if s.attachments.key_at(i) is .Some(k) && s.attachments.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.u32(s.adaptations.len().to_u32())
+        for i in 0u64..s.adaptations.len() { if s.adaptations.key_at(i) is .Some(k) && s.adaptations.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+
+        // Runtime solver state
+        w.u32(s.legacy_tracks.len().to_u32())
+        for i in 0u64..s.legacy_tracks.len() { if s.legacy_tracks.key_at(i) is .Some(k) && s.legacy_tracks.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        s.body_room.encode(mut w)
+        s.attention_history.encode(mut w)
+        s.attention_roster.encode(mut w)
+        w.u32(s.pose_cache.len().to_u32())
+        for i in 0u64..s.pose_cache.len() { if s.pose_cache.key_at(i) is .Some(k) && s.pose_cache.val_at_view(i) is .Some(v) { w.str(k); v.encode(mut w) } }
+        w.into_vec()
+    }
+
+    fn restore(mut s: AnimationState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let res = try s.restore_inner(bytes)
+        match res {
+            .Ok(_) => {}
+            .Err(AnimError { message }) => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+    }
+}
+
+priv fn AnimationState.restore_inner(mut s: AnimationState, bytes: [u8]) fails { AnimError } {
+    let r = BinReader.new()
+    let magic = r.u32(bytes)?
+    if magic != SNAPSHOT_MAGIC { fail anim_err("invalid pe-animation snapshot magic") }
+    let ver = r.u32(bytes)?
+    if ver != SNAPSHOT_VERSION { fail anim_err("unsupported pe-animation snapshot version ${ver}") }
+    let tick = r.u32(bytes)?
+    let world_seed = r.u32(bytes)?
+
+    let cfg_len = r.u32(bytes)?.to_u64()
+    if cfg_len > 16777216u64 { fail anim_err("pe-animation snapshot config exceeds 16 MiB") }
+    r.check_take(bytes, cfg_len)?
+    let cfg_buf = Vec.with_capacity<u8>(cfg_len)
+    for i in 0u64..cfg_len { cfg_buf.push(bytes[r.pos + i]) }
+    r.pos += cfg_len
+    let cfg_str = std.text.from_utf8(cfg_buf) catch { std.Malformed => fail anim_err("invalid utf-8 config") }
+    let config = AnimationConfig.from_json_str(cfg_str)?
+    config.validate()?
+
+    let n = r.seq_len(bytes, 4u64)?
+    let motion_banks = pe_codec.SortedMap.with_capacity<MotionBankComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = MotionBankComponent.decode(mut r, bytes)?; let _ = motion_banks.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let performers = pe_codec.SortedMap.with_capacity<PerformerComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = PerformerComponent.decode(mut r, bytes)?; let _ = performers.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let rigs = pe_codec.SortedMap.with_capacity<RigComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = RigComponent.decode(mut r, bytes)?; let _ = rigs.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let postures = pe_codec.SortedMap.with_capacity<PostureComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = PostureComponent.decode(mut r, bytes)?; let _ = postures.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let contact_indices = pe_codec.SortedMap.with_capacity<ContactIndexComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = ContactIndexComponent.decode(mut r, bytes)?; let _ = contact_indices.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let motion_pages = pe_codec.SortedMap.with_capacity<MotionPageComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = MotionPageComponent.decode(mut r, bytes)?; let _ = motion_pages.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let libraries = pe_codec.SortedMap.with_capacity<LibraryComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = LibraryComponent.decode(mut r, bytes)?; let _ = libraries.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let movers = pe_codec.SortedMap.with_capacity<MoverComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = MoverComponent.decode(mut r, bytes)?; let _ = movers.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let motion_details = pe_codec.SortedMap.with_capacity<MotionDetailsComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = MotionDetailsComponent.decode(mut r, bytes)?; let _ = motion_details.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let warps = pe_codec.SortedMap.with_capacity<WarpComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = WarpComponent.decode(mut r, bytes)?; let _ = warps.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let followers = pe_codec.SortedMap.with_capacity<FollowerComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = FollowerComponent.decode(mut r, bytes)?; let _ = followers.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let attention_plans = pe_codec.SortedMap.with_capacity<AttentionPlanComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = AttentionPlanComponent.decode(mut r, bytes)?; let _ = attention_plans.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let attentions = pe_codec.SortedMap.with_capacity<AttentionComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = AttentionComponent.decode(mut r, bytes)?; let _ = attentions.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let attention_styles = pe_codec.SortedMap.with_capacity<AttentionStyleComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = AttentionStyleComponent.decode(mut r, bytes)?; let _ = attention_styles.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let attention_members = pe_codec.SortedMap.with_capacity<AttentionMemberComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = AttentionMemberComponent.decode(mut r, bytes)?; let _ = attention_members.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let ensembles = pe_codec.SortedMap.with_capacity<EnsembleComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = EnsembleComponent.decode(mut r, bytes)?; let _ = ensembles.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let roles = pe_codec.SortedMap.with_capacity<RoleComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = RoleComponent.decode(mut r, bytes)?; let _ = roles.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let puppets = pe_codec.SortedMap.with_capacity<PuppetComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = PuppetComponent.decode(mut r, bytes)?; let _ = puppets.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let drives = pe_codec.SortedMap.with_capacity<DriveComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = DriveComponent.decode(mut r, bytes)?; let _ = drives.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let speech_pages = pe_codec.SortedMap.with_capacity<SpeechPageComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = SpeechPageComponent.decode(mut r, bytes)?; let _ = speech_pages.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let utterances = pe_codec.SortedMap.with_capacity<UtteranceComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = UtteranceComponent.decode(mut r, bytes)?; let _ = utterances.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let dialogues = pe_codec.SortedMap.with_capacity<DialogueComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = DialogueComponent.decode(mut r, bytes)?; let _ = dialogues.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let pose_inputs = pe_codec.SortedMap.with_capacity<PoseInputComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = PoseInputComponent.decode(mut r, bytes)?; let _ = pose_inputs.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let attachments = pe_codec.SortedMap.with_capacity<AttachmentsComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = AttachmentsComponent.decode(mut r, bytes)?; let _ = attachments.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let adaptations = pe_codec.SortedMap.with_capacity<AdaptationComponent>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = AdaptationComponent.decode(mut r, bytes)?; let _ = adaptations.insert(move k, move v) }
+
+    let n = r.seq_len(bytes, 4u64)?
+    let legacy_tracks = pe_codec.SortedMap.with_capacity<PerformerTrack>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = PerformerTrack.decode(mut r, bytes)?; let _ = legacy_tracks.insert(move k, move v) }
+
+    let body_room = ControlRoom.decode(mut r, bytes)?
+    let attention_history = HeadingHistory.decode(mut r, bytes)?
+    let attention_roster = GazeRoster.decode(mut r, bytes)?
+
+    let n = r.seq_len(bytes, 4u64)?
+    let pose_cache = pe_codec.SortedMap.with_capacity<ActorJointCache>(n)
+    for _ in 0u64..n { let k = r.string(bytes, MAX_STRING_LEN)?; let v = ActorJointCache.decode(mut r, bytes)?; let _ = pose_cache.insert(move k, move v) }
+
+    if r.remaining(bytes) != 0u64 {
+        fail anim_err("trailing bytes in pe-animation snapshot")
+    }
+
+    s.tick = tick
+    s.world_seed = world_seed
+    s.config = move config
+    s.motion_banks = move motion_banks
+    s.performers = move performers
+    s.rigs = move rigs
+    s.postures = move postures
+    s.contact_indices = move contact_indices
+    s.motion_pages = move motion_pages
+    s.libraries = move libraries
+    s.movers = move movers
+    s.motion_details = move motion_details
+    s.warps = move warps
+    s.followers = move followers
+    s.attention_plans = move attention_plans
+    s.attentions = move attentions
+    s.attention_styles = move attention_styles
+    s.attention_members = move attention_members
+    s.ensembles = move ensembles
+    s.roles = move roles
+    s.puppets = move puppets
+    s.drives = move drives
+    s.speech_pages = move speech_pages
+    s.utterances = move utterances
+    s.dialogues = move dialogues
+    s.pose_inputs = move pose_inputs
+    s.attachments = move attachments
+    s.adaptations = move adaptations
+    s.legacy_tracks = move legacy_tracks
+    s.body_room = move body_room
+    s.attention_history = move attention_history
+    s.attention_roster = move attention_roster
+    s.pose_cache = move pose_cache
+    s.sync_anchor()
+}
+
+// ============================================================================
+// `pe_plugin.SimPlugin<AnimationState>` Implementation
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AnimationSimPlugin {}
+
+impl pe_plugin.SimPlugin<AnimationState> for AnimationSimPlugin {
+    fn id(_p: AnimationSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn init(_p: AnimationSimPlugin, seed: u32, config_json: str) -> AnimationState fails { pe_plugin.PluginError } {
+        let cfg = AnimationConfig.from_json_str(config_json) catch {
+            AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        AnimationState.with_config(seed, move cfg) catch {
+            AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: AnimationSimPlugin, mut state: AnimationState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        let empty_phys = AnimPhysics.new()
+        let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+        state.pre_physics_world(ctx.tick, ctx.dt, ctx.seed, mut empty_phys, empty_poses) catch {
+            AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn animation(_p: AnimationSimPlugin, mut state: AnimationState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        let empty_phys = AnimPhysics.new()
+        let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+        state.animation_world(ctx.tick, ctx.dt, ctx.seed, empty_phys, AnimTerrain.flat(0.0f32), mut empty_poses) catch {
+            AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn post_physics(_p: AnimationSimPlugin, mut state: AnimationState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        let empty_phys = AnimPhysics.new()
+        let empty_poses = pe_codec.SortedMap.new<AnimPresentation>()
+        state.post_physics_world(ctx.tick, ctx.seed, empty_phys, AnimTerrain.flat(0.0f32), empty_poses) catch {
+            AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn carry(_p: AnimationSimPlugin, prev: AnimationState, mut next: AnimationState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        for i in 0u64..info.carried_entities.len() {
+            let id = info.carried_entities[i]
+            if prev.motion_banks.get_view(id) is .Some(v) { let _ = next.motion_banks.insert(id.clone(), v.clone_comp()) }
+            if prev.performers.get_view(id) is .Some(v) { let _ = next.performers.insert(id.clone(), v.clone_comp()) }
+            if prev.rigs.get_view(id) is .Some(v) { let _ = next.rigs.insert(id.clone(), v.clone_comp()) }
+            if prev.postures.get_view(id) is .Some(v) { let _ = next.postures.insert(id.clone(), v.clone_comp()) }
+            if prev.contact_indices.get_view(id) is .Some(v) { let _ = next.contact_indices.insert(id.clone(), v.clone_comp()) }
+            if prev.motion_pages.get_view(id) is .Some(v) { let _ = next.motion_pages.insert(id.clone(), v.clone_comp()) }
+            if prev.libraries.get_view(id) is .Some(v) { let _ = next.libraries.insert(id.clone(), v.clone_comp()) }
+            if prev.movers.get_view(id) is .Some(v) { let _ = next.movers.insert(id.clone(), v.clone_comp()) }
+            if prev.motion_details.get_view(id) is .Some(v) { let _ = next.motion_details.insert(id.clone(), v.clone_comp()) }
+            if prev.warps.get_view(id) is .Some(v) { let _ = next.warps.insert(id.clone(), v.clone_comp()) }
+            if prev.followers.get_view(id) is .Some(v) { let _ = next.followers.insert(id.clone(), v.clone_comp()) }
+            if prev.attentions.get_view(id) is .Some(v) { let _ = next.attentions.insert(id.clone(), v.clone_comp()) }
+            if prev.attention_styles.get_view(id) is .Some(v) { let _ = next.attention_styles.insert(id.clone(), v.clone_comp()) }
+            if prev.attention_members.get_view(id) is .Some(v) { let _ = next.attention_members.insert(id.clone(), v.clone_comp()) }
+            if prev.ensembles.get_view(id) is .Some(v) { let _ = next.ensembles.insert(id.clone(), v.clone_comp()) }
+            if prev.roles.get_view(id) is .Some(v) { let _ = next.roles.insert(id.clone(), v.clone_comp()) }
+            if prev.puppets.get_view(id) is .Some(v) { let _ = next.puppets.insert(id.clone(), v.clone_comp()) }
+            if prev.drives.get_view(id) is .Some(v) { let _ = next.drives.insert(id.clone(), v.clone_comp()) }
+            if prev.speech_pages.get_view(id) is .Some(v) { let _ = next.speech_pages.insert(id.clone(), v.clone_comp()) }
+            if prev.utterances.get_view(id) is .Some(v) { let _ = next.utterances.insert(id.clone(), v.clone_comp()) }
+            if prev.dialogues.get_view(id) is .Some(v) { let _ = next.dialogues.insert(id.clone(), v.clone_comp()) }
+            if prev.pose_inputs.get_view(id) is .Some(v) { let _ = next.pose_inputs.insert(id.clone(), v.clone_comp()) }
+            if prev.attachments.get_view(id) is .Some(v) { let _ = next.attachments.insert(id.clone(), v.clone_comp()) }
+            if prev.adaptations.get_view(id) is .Some(v) { let _ = next.adaptations.insert(id.clone(), v.clone_comp()) }
+            if prev.legacy_tracks.get_view(id) is .Some(v) { let _ = next.legacy_tracks.insert(id.clone(), v.clone_track()) }
+            if prev.pose_cache.get_view(id) is .Some(v) { let _ = next.pose_cache.insert(id.clone(), v.clone_cache()) }
+            if prev.body_room.actors.get_view(id) is .Some(v) { let _ = next.body_room.actors.insert(id.clone(), v.clone_rt()) }
+            if prev.attention_history.rec0.roots.get_view(id) is .Some(v) {
+                let _ = next.attention_history.rec0.roots.insert(id.clone(), RootSample { position: v.position, rotation: v.rotation })
+            }
+            if prev.attention_history.rec1.roots.get_view(id) is .Some(v) {
+                let _ = next.attention_history.rec1.roots.insert(id.clone(), RootSample { position: v.position, rotation: v.rotation })
+            }
+            if prev.attention_roster.rows.get_view(id) is .Some(v) {
+                let _ = next.attention_roster.rows.insert(id.clone(), GazeFilterState {
+                    sample_tick: v.sample_tick, source_tick: v.source_tick, observed_tick: v.observed_tick,
+                    history_tick: v.history_tick, requested: v.requested, motion: v.motion,
+                    history: v.history, incoming: v.incoming, prior: v.prior, solved: v.solved,
+                })
+            }
+        }
+        next.sync_anchor()
+    }
+
+    fn shift_frame(_p: AnimationSimPlugin, mut state: AnimationState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift(delta.to_array())
+    }
+}
+
+// ============================================================================
+// Dormant-Safe Zero-GPU `RenderPlugin` Telemetry (`render.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AnimationRenderPlugin {}
+
+@derive(Copy, Eq, Show)
+pub struct AnimationRenderInstance {
+    pub last_sim_tick: u32
+    pub pose_actors: u64
+    pub cached_joints: u64
+    pub posture_count: u64
+    pub mover_count: u64
+    pub dialogue_count: u64
+    pub puppet_count: u64
+    pub publish_poses: bool
+    pub write_presentation: bool
+}
+
+pub fn AnimationRenderInstance.default() -> AnimationRenderInstance {
+    AnimationRenderInstance {
+        last_sim_tick: 0u32, pose_actors: 0u64, cached_joints: 0u64,
+        posture_count: 0u64, mover_count: 0u64, dialogue_count: 0u64, puppet_count: 0u64,
+        publish_poses: false, write_presentation: false,
+    }
+}
+
+pub fn AnimationRenderInstance.report_json(inst: AnimationRenderInstance) -> str {
+    "{\"plugin\":\"${PLUGIN_ID}\",\"gpuBytes\":0,\"simTick\":${inst.last_sim_tick},\"poseActors\":${inst.pose_actors},\"cachedJoints\":${inst.cached_joints},\"postures\":${inst.posture_count},\"movers\":${inst.mover_count},\"dialogues\":${inst.dialogue_count},\"puppets\":${inst.puppet_count},\"publishPoses\":${if inst.publish_poses { "true" } else { "false" }},\"writePresentation\":${if inst.write_presentation { "true" } else { "false" }}}"
+}
+
+impl pe_plugin.RenderPlugin<AnimationState, AnimationRenderInstance> for AnimationRenderPlugin {
+    fn id(_p: AnimationRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn stages(_p: AnimationRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        Vec.new<pe_plugin.RenderStage>()
+    }
+
+    fn create(_p: AnimationRenderPlugin, mut _device: pe_gpu_abi.GpuDevice) -> AnimationRenderInstance fails { pe_plugin.PluginError } {
+        AnimationRenderInstance.default()
+    }
+
+    fn prepare(
+        _p: AnimationRenderPlugin,
+        mut inst: AnimationRenderInstance,
+        mut _device: pe_gpu_abi.GpuDevice,
+        sim: AnimationState,
+        _frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.last_sim_tick = sim.tick
+        inst.pose_actors = sim.pose_actor_count()
+        inst.cached_joints = sim.total_cached_joints()
+        inst.posture_count = sim.postures.len()
+        inst.mover_count = sim.movers.len()
+        inst.dialogue_count = sim.dialogues.len()
+        inst.puppet_count = sim.puppets.len()
+        inst.publish_poses = sim.config.publish_poses
+        inst.write_presentation = sim.config.write_presentation
+    }
+
+    fn encode(
+        _p: AnimationRenderPlugin,
+        mut _inst: AnimationRenderInstance,
+        _stage: pe_plugin.RenderStage,
+        mut _enc: pe_gpu_abi.CommandEncoder,
+        _ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        // CPU-evaluated skeletal/IK/gaze/physical results flow through PoseProvider & Presentation.
+    }
+}

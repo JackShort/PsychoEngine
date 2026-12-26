@@ -1,0 +1,1284 @@
+/// Unified schema, configuration, Venom v2 `@component`/`@state`/`@world_coord` metadata,
+/// validation, and canonical JSON parsers for `pe-navigation`.
+/// 1:1 port of `crates/world/src/navigation/walk.rs` DTOs & `plugins/navigation/src/sim.rs::NavConfig` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub const NAV_PLUGIN_ID: str = "navigation"
+pub const SNAPSHOT_MAGIC: u32 = 0x564e4550u32 // "PENV" LE
+pub const SNAPSHOT_VERSION: u32 = 1u32
+pub const MAX_EXPANSIONS: u64 = 1000000000u64
+pub const MAX_CELLS: u64 = 1000000000u64
+pub const MAX_ROUTE: u64 = 1000000000u64
+pub const MAX_SEARCH: u64 = 1000000000u64
+pub const EXHAUSTED: str = "expansionLimit"
+
+pub const DEFAULT_BOUNDS: [f32; 4] = [-52.0f32, -52.0f32, 52.0f32, 52.0f32]
+pub const DEFAULT_CELL: f32 = 0.5f32
+pub const DEFAULT_PROFILE: str = "walk"
+pub const DEFAULT_MAX_SLOPE_DEGREES: f32 = 45.0f32
+pub const DEFAULT_HEIGHT_TOLERANCE: f32 = 0.75f32
+pub const DEFAULT_AGENT_RADIUS: f32 = 0.3f32
+pub const DEFAULT_AGENT_HEIGHT: f32 = 1.8f32
+
+/// Error returned by navigation baking, routing, validation, snapshot restore, or authoring.
+@derive(Eq, Show)
+pub struct NavError {
+    pub message: str
+}
+
+pub fn nav_err(message: str) -> NavError {
+    NavError { message: message.clone() }
+}
+
+// ============================================================================
+// Venom v2 `@component`, `@state` & `@world_coord` Metadata Anchors
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for `pe-navigation`.
+/// `@world_coord` generates `std.WorldCoord.shift_frame`, guaranteeing every stored
+/// world-space coordinate shifts consistently on `level.rebased`.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct NavWorldAnchor {
+    pub frame: std.WorldPos
+    pub live_blocker_centers: Vec<std.WorldPos>
+    pub follower_targets: Vec<std.WorldPos>
+}
+
+pub fn NavWorldAnchor.zero() -> NavWorldAnchor {
+    NavWorldAnchor {
+        frame: std.WorldPos.zero()
+        live_blocker_centers: Vec.new<std.WorldPos>()
+        follower_targets: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Canonical `@component` metadata anchor for `navigation.Config`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct NavConfigMeta {
+    pub cell: f32
+    pub expansions_per_tick: u32
+    pub rebake_per_tick: u32
+    pub avoidance_enabled: bool
+    pub avoidance_horizon: f32
+    pub avoidance_range: f32
+    pub avoidance_neighbors: u32
+}
+
+/// Canonical `@component` & `@world_coord` metadata anchor for `navigation.Goal`.
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct NavGoalMeta {
+    pub target: std.WorldPos
+    pub speed: f32
+    pub acceptance: f32
+    pub avoid: bool
+    pub priority: f32
+    pub look_ahead: f32
+    pub partial: bool
+}
+
+/// Canonical `@component` & `@world_coord` metadata anchor for `navigation.Link`.
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct NavLinkMeta {
+    pub from: std.WorldPos
+    pub to: std.WorldPos
+    pub width: f32
+    pub bidirectional: bool
+    pub extra_cost: f32
+}
+
+// ============================================================================
+// SimPlugin Configuration (`NavConfig`, matching `sim.rs::NavConfig`)
+// ============================================================================
+
+@derive(Eq)
+pub struct NavConfig {
+    pub enabled: bool
+    pub bounds: Option<[f32; 4]>
+    pub cell: f32
+    pub profile: str
+    pub max_slope_degrees: f32
+    pub wade_depth: Option<f32>
+    pub height_tolerance: f32
+}
+
+pub fn NavConfig.default() -> NavConfig {
+    NavConfig {
+        enabled: true
+        bounds: .None
+        cell: DEFAULT_CELL
+        profile: DEFAULT_PROFILE
+        max_slope_degrees: DEFAULT_MAX_SLOPE_DEGREES
+        wade_depth: .None
+        height_tolerance: DEFAULT_HEIGHT_TOLERANCE
+    }
+}
+
+pub fn NavConfig.clone_cfg(c: NavConfig) -> NavConfig {
+    NavConfig {
+        enabled: c.enabled
+        bounds: c.bounds
+        cell: c.cell
+        profile: c.profile.clone()
+        max_slope_degrees: c.max_slope_degrees
+        wade_depth: c.wade_depth
+        height_tolerance: c.height_tolerance
+    }
+}
+
+@deterministic
+pub fn NavConfig.validate(c: NavConfig) fails { NavError } {
+    if !std.f32.is_finite(c.cell) || c.cell < 0.05f32 || c.cell > 64.0f32 {
+        fail nav_err("navigation.cell must be finite and within 0.05..=64.0 metres")
+    }
+    if c.bounds is .Some(b) {
+        for i in 0u64..4u64 {
+            if !std.f32.is_finite(b[i]) || std.f32.abs(b[i]) > 100000.0f32 {
+                fail nav_err("navigation.bounds must contain finite coordinates within +/-100000 m")
+            }
+        }
+        if b[2u64] - b[0u64] < c.cell || b[3u64] - b[1u64] < c.cell {
+            fail nav_err("navigation.bounds width and depth must be at least navigation.cell")
+        }
+    }
+    if c.profile.is_empty() || !pe_plugin.valid_id(c.profile) {
+        fail nav_err("invalid navigation profile id '${c.profile}'")
+    }
+    if !std.f32.is_finite(c.max_slope_degrees) || c.max_slope_degrees < 0.0f32 || c.max_slope_degrees > 80.0f32 {
+        fail nav_err("navigation.maxSlopeDegrees must be within 0..=80")
+    }
+    if c.wade_depth is .Some(w) {
+        if !std.f32.is_finite(w) || w < 0.0f32 || w > 100.0f32 {
+            fail nav_err("navigation.wadeDepth must be finite and within 0..=100 metres")
+        }
+    }
+    if !std.f32.is_finite(c.height_tolerance) || c.height_tolerance < 0.01f32 || c.height_tolerance > 100.0f32 {
+        fail nav_err("navigation.heightTolerance must be finite and within 0.01..=100 metres")
+    }
+}
+
+pub fn NavConfig.from_json_value(raw: std.json.Value) -> NavConfig fails { NavError } {
+    let cfg = NavConfig.default()
+    match raw {
+        .Null => {}
+        .Bool { value } => { cfg.enabled = value }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "enabled" {
+                    let .Bool { value } = v else { fail nav_err("navigation.enabled expects boolean") }
+                    cfg.enabled = value
+                } else if k == "bounds" {
+                    cfg.bounds = .Some(parse_f32_array4(v)?)
+                } else if k == "cell" {
+                    let .Number { value } = v else { fail nav_err("navigation.cell expects number") }
+                    cfg.cell = parse_num_f32(value.text)?
+                } else if k == "profile" {
+                    let .Str { value } = v else { fail nav_err("navigation.profile expects string") }
+                    cfg.profile = value.clone()
+                } else if k == "maxSlopeDegrees" {
+                    let .Number { value } = v else { fail nav_err("navigation.maxSlopeDegrees expects number") }
+                    cfg.max_slope_degrees = parse_num_f32(value.text)?
+                } else if k == "wadeDepth" {
+                    match v {
+                        .Null => { cfg.wade_depth = .None }
+                        .Number { value } => { cfg.wade_depth = .Some(parse_num_f32(value.text)?) }
+                        _ => fail nav_err("navigation.wadeDepth expects number or null")
+                    }
+                } else if k == "heightTolerance" {
+                    let .Number { value } = v else { fail nav_err("navigation.heightTolerance expects number") }
+                    cfg.height_tolerance = parse_num_f32(value.text)?
+                } else {
+                    fail nav_err("unknown navigation plugin config field '${k}'")
+                }
+            }
+        }
+        _ => fail nav_err("navigation plugin config must be a boolean or object")
+    }
+    cfg.validate()?
+    cfg
+}
+
+pub fn NavConfig.from_json_str(text: str) -> NavConfig fails { NavError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "null" { return NavConfig.default() }
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => fail nav_err("invalid navigation config JSON")
+    }
+    NavConfig.from_json_value(val)?
+}
+
+// ============================================================================
+// 3D Walk Navigation Schema (`Avoidance`, `Traversal`, `Volume`, `Profile`, `Link`, `WalkConfig`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Avoidance {
+    pub enabled: bool
+    pub horizon: f32
+    pub range: f32
+    pub neighbors: u64
+}
+
+pub fn Avoidance.default() -> Avoidance {
+    Avoidance { enabled: true, horizon: 1.0f32, range: 3.0f32, neighbors: 8u64 }
+}
+
+@deterministic
+pub fn Avoidance.validate(a: Avoidance) fails { NavError } {
+    if !std.f32.is_finite(a.horizon) || a.horizon < 0.1f32 || a.horizon > 5.0f32
+        || !std.f32.is_finite(a.range) || a.range < 0.25f32 || a.range > 20.0f32
+        || a.neighbors < 1u64 || a.neighbors > 16u64
+    {
+        fail nav_err("avoidance expects horizon 0.1-5 s, range 0.25-20 m and 1-16 neighbors")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Traversal {
+    pub jump_distance: f32
+    pub jump_height: f32
+    pub drop_height: f32
+    pub climb_height: f32
+    pub air_speed: f32
+    pub climb_speed: f32
+    pub gravity: f32
+    pub jump_cost: f32
+    pub drop_cost: f32
+    pub climb_cost: f32
+}
+
+pub fn Traversal.default() -> Traversal {
+    Traversal {
+        jump_distance: 0.0f32
+        jump_height: 0.0f32
+        drop_height: 0.0f32
+        climb_height: 0.0f32
+        air_speed: 4.0f32
+        climb_speed: 1.5f32
+        gravity: 9.81f32
+        jump_cost: 1.0f32
+        drop_cost: 0.5f32
+        climb_cost: 2.0f32
+    }
+}
+
+@deterministic
+pub fn Traversal.generates(t: Traversal) -> bool {
+    t.jump_distance > 0.0f32 || t.drop_height > 0.0f32 || t.climb_height > 0.0f32
+}
+
+@deterministic
+pub fn Traversal.penalty(t: Traversal, kind: LinkKind, a: [f32; 3], b: [f32; 3]) -> f32 {
+    match kind {
+        .Jump => t.jump_cost
+        .Drop => t.drop_cost
+        _ => t.climb_cost * std.f32.abs(a[1u64] - b[1u64])
+    }
+}
+
+@deterministic
+pub fn Traversal.validate(t: Traversal) fails { NavError } {
+    if !std.f32.is_finite(t.jump_distance) || t.jump_distance < 0.0f32 || t.jump_distance > 12.0f32
+        || !std.f32.is_finite(t.jump_height) || t.jump_height < 0.0f32 || t.jump_height > 4.0f32
+        || !std.f32.is_finite(t.drop_height) || t.drop_height < 0.0f32 || t.drop_height > 8.0f32
+        || !std.f32.is_finite(t.climb_height) || t.climb_height < 0.0f32 || t.climb_height > 8.0f32
+        || !std.f32.is_finite(t.air_speed) || t.air_speed < 0.5f32 || t.air_speed > 18.0f32
+        || !std.f32.is_finite(t.climb_speed) || t.climb_speed < 0.1f32 || t.climb_speed > 6.0f32
+        || !std.f32.is_finite(t.gravity) || t.gravity < 1.0f32 || t.gravity > 60.0f32
+        || !std.f32.is_finite(t.jump_cost) || t.jump_cost < 0.0f32 || t.jump_cost > 1000.0f32
+        || !std.f32.is_finite(t.drop_cost) || t.drop_cost < 0.0f32 || t.drop_cost > 1000.0f32
+        || !std.f32.is_finite(t.climb_cost) || t.climb_cost < 0.0f32 || t.climb_cost > 1000.0f32
+    {
+        fail nav_err("traversal parameters out of valid range")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Medium {
+    Walk
+    Fly
+    Swim
+}
+
+@deterministic @inline pub fn Medium.is_walk(m: Medium) -> bool { m is .Walk }
+
+pub fn Medium.name(m: Medium) -> str {
+    match m {
+        .Walk => "walk"
+        .Fly => "fly"
+        .Swim => "swim"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Volume {
+    pub cell: f32
+    pub floor: f32
+    pub ceiling: f32
+    pub clearance: f32
+}
+
+pub fn Volume.default() -> Volume {
+    Volume { cell: 1.0f32, floor: 0.0f32, ceiling: 8.0f32, clearance: 0.1f32 }
+}
+
+@deterministic
+pub fn Volume.levels(v: Volume) -> u64 {
+    let raw = std.f32.ceil((v.ceiling - v.floor) / v.cell)
+    let c = pe_math.f32_max(raw, 1.0f32)
+    c.to_u64()
+}
+
+@deterministic
+pub fn Volume.pitch(v: Volume) -> f32 {
+    (v.ceiling - v.floor) / v.levels().to_f32()
+}
+
+@deterministic
+pub fn Volume.validate(v: Volume) fails { NavError } {
+    if !std.f32.is_finite(v.cell) || v.cell < 0.25f32 || v.cell > 8.0f32
+        || !std.f32.is_finite(v.floor) || v.floor < -10000.0f32 || v.floor > 10000.0f32
+        || !std.f32.is_finite(v.ceiling) || v.ceiling < -10000.0f32 || v.ceiling > 10000.0f32
+        || v.ceiling - v.floor < v.cell * 0.5f32
+        || v.levels() > 64u64
+        || !std.f32.is_finite(v.clearance) || v.clearance < 0.0f32 || v.clearance > 10.0f32
+    {
+        fail nav_err("volume expects cell 0.25-8 m, floor below ceiling, at most 64 levels and clearance 0-10 m")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Profile {
+    pub radius: f32
+    pub height: f32
+    pub step_height: f32
+    pub max_slope_degrees: f32
+    pub padding: f32
+    pub support_radius: Option<f32>
+    pub wade_depth: Option<f32>
+    pub terrain: bool
+    pub layer: u32
+    pub mask: u32
+    pub traversal: Traversal
+    pub medium: Medium
+    pub volume: Volume
+}
+
+pub fn Profile.default() -> Profile {
+    Profile {
+        radius: 0.3f32
+        height: 1.8f32
+        step_height: 0.3f32
+        max_slope_degrees: 45.0f32
+        padding: 0.015f32
+        support_radius: .None
+        wade_depth: .None
+        terrain: true
+        layer: 1u32
+        mask: 0xffffffffu32
+        traversal: Traversal.default()
+        medium: .Walk
+        volume: Volume.default()
+    }
+}
+
+@deterministic
+pub fn Profile.validate(p: Profile) fails { NavError } {
+    if !std.f32.is_finite(p.radius) || p.radius < 0.025f32 || p.radius > 30.0f32
+        || !std.f32.is_finite(p.height) || p.height < 2.0f32 * p.radius || p.height > 100.0f32
+        || !std.f32.is_finite(p.step_height) || p.step_height < 0.0f32 || p.step_height > 2.0f32
+        || !std.f32.is_finite(p.max_slope_degrees) || p.max_slope_degrees < 0.0f32 || p.max_slope_degrees > 80.0f32
+        || !std.f32.is_finite(p.padding) || p.padding < 0.0f32 || p.padding > 0.5f32
+        || p.layer == 0u32
+    {
+        fail nav_err("invalid navigation profile bounds")
+    }
+    if p.support_radius is .Some(sr) {
+        if !std.f32.is_finite(sr) || sr < 0.0f32 || sr > p.radius {
+            fail nav_err("profile supportRadius must be within 0..=radius")
+        }
+    }
+    if p.wade_depth is .Some(wd) {
+        if !std.f32.is_finite(wd) || wd < 0.0f32 || wd > 100.0f32 {
+            fail nav_err("profile wadeDepth must be within 0..=100 m")
+        }
+    }
+    if !p.medium.is_walk() { p.volume.validate()? }
+    p.traversal.validate()?
+}
+
+@deterministic
+pub fn Profile.filter(p: Profile, ignore: Option<str>) -> NavQueryFilter {
+    NavQueryFilter {
+        terrain: false
+        sensors: false
+        ignore: match ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        limit: 1u64
+        layer: p.layer
+        mask: p.mask
+    }
+}
+
+@deterministic
+@inline
+pub fn Profile.floor_normal(p: Profile) -> f32 {
+    slope_cos(p.max_slope_degrees)
+}
+
+/// Returns `(capsule_radius, capsule_half_height, lift)` matching `walk.rs::ProfileExt::shape`.
+@deterministic
+pub fn Profile.shape_capsule(p: Profile) -> (f32, f32, f32) {
+    let radius = p.radius + p.padding
+    let step = if p.medium.is_walk() {
+        pe_math.f32_min(p.step_height, pe_math.f32_max(p.height - 2.0f32 * radius, 0.0f32))
+    } else {
+        0.0f32
+    }
+    let half_height = pe_math.f32_max((p.height + p.padding - step) * 0.5f32 - radius, 0.0f32)
+    (radius, half_height, step + radius + half_height + 0.003f32)
+}
+
+/// Matching `walk.rs::ProfileExt::crown`.
+@deterministic
+pub fn Profile.crown_capsule(p: Profile, by_in: f32) -> (f32, f32, f32) {
+    let (radius, half_height, lift) = p.shape_capsule()
+    let by = pe_math.f32_max(by_in * 0.5f32, -half_height)
+    (radius, half_height + by, lift + by)
+}
+
+@deterministic
+pub fn Profile.controller(p: Profile, displacement: [f32; 3]) -> CharacterMove {
+    CharacterMove {
+        displacement
+        step_height: p.step_height
+        snap_distance: pe_math.f32_clamp(p.step_height + 0.035f32, 0.08f32, 2.0f32)
+        max_slope_degrees: p.max_slope_degrees
+        carry: true
+    }
+}
+
+/// Volume lattice rung foot height, level index, and vertical reach (`volume.rs`).
+@deterministic
+pub fn Profile.rung(p: Profile, level: u64) -> f32 {
+    p.volume.floor + (level.to_f32() + 0.5f32) * p.volume.pitch() - p.height * 0.5f32
+}
+
+@deterministic
+pub fn Profile.level_of(p: Profile, foot: f32) -> i32 {
+    round_f32_ties_away((foot + p.height * 0.5f32 - p.volume.floor) / p.volume.pitch() - 0.5f32).to_i32()
+}
+
+@deterministic
+pub fn Profile.reach(p: Profile) -> f32 {
+    p.volume.pitch() * 0.5f32 + 0.06f32
+}
+
+@deterministic
+pub fn Profile.check_actor(p: Profile, physics: NavPhysics, id: str) -> [f32; 3] fails { NavError } {
+    let .Some(entry) = physics.body_view(id) else {
+        fail nav_err("unknown navigation actor ${id}")
+    }
+    let b = entry.body
+    let pose = entry.pose
+    if !(b.kind is .Kinematic) || b.sensor || !pose.enabled {
+        fail nav_err("${id}: navigation requires an enabled solid kinematic body")
+    }
+    let (radius, height) = match b.shape {
+        .Capsule { radius, half_height } => (radius, 2.0f32 * (radius + half_height))
+        .Sphere { radius } => (radius, 2.0f32 * radius)
+        _ => fail nav_err("${id}: use an upright capsule or sphere for navigation")
+    }
+    if std.f32.abs(radius - p.radius) > 0.0001f32
+        || std.f32.abs(height - p.height) > 0.0001f32
+        || b.layer != p.layer
+        || b.mask != p.mask
+        || b.terrain != p.terrain
+        || (height > 2.0f32 * radius && (std.f32.abs(pose.rotation[0u64]) + std.f32.abs(pose.rotation[2u64]) > 0.0001f32))
+    {
+        fail nav_err("${id}: navigation profile must match Body height, radius, layer, mask, terrain and upright orientation")
+    }
+    [pose.translation[0u64], pose.translation[1u64] - height * 0.5f32, pose.translation[2u64]]
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    Passage
+    Door
+    Platform
+    Jump
+    Drop
+    Climb
+    Ladder
+}
+
+@deterministic
+pub fn LinkKind.hop(k: LinkKind) -> bool {
+    match k {
+        .Jump | .Drop | .Climb | .Ladder => true
+        _ => false
+    }
+}
+
+pub fn LinkKind.name(k: LinkKind) -> str {
+    match k {
+        .Passage => "passage"
+        .Door => "door"
+        .Platform => "platform"
+        .Jump => "jump"
+        .Drop => "drop"
+        .Climb => "climb"
+        .Ladder => "ladder"
+    }
+}
+
+pub fn LinkKind.verb(k: LinkKind) -> str {
+    match k {
+        .Jump => "jumping"
+        .Drop => "dropping"
+        _ => "climbing"
+    }
+}
+
+pub fn LinkKind.tag(k: LinkKind) -> str {
+    match k {
+        .Jump => "jump"
+        .Drop => "drop"
+        .Climb => "climb"
+        _ => "ladder"
+    }
+}
+
+pub fn LinkKind.from_str(s: str) -> LinkKind fails { NavError } {
+    if s == "passage" { return .Passage }
+    if s == "door" { return .Door }
+    if s == "platform" { return .Platform }
+    if s == "jump" { return .Jump }
+    if s == "drop" { return .Drop }
+    if s == "climb" { return .Climb }
+    if s == "ladder" { return .Ladder }
+    fail nav_err("unknown link kind '${s}'")
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ride {
+    pub board: [f32; 3]
+    pub exit: [f32; 3]
+    pub tolerance: f32
+}
+
+@derive(Eq, Show)
+pub struct NavLink {
+    pub id: str
+    pub kind: LinkKind
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+    pub body: Option<str>
+    pub ride: Option<Ride>
+    pub width: f32
+    pub bidirectional: bool
+    pub extra_cost: f32
+}
+
+pub fn NavLink.clone_link(l: NavLink) -> NavLink {
+    NavLink {
+        id: l.id.clone()
+        kind: l.kind
+        from: l.from
+        to: l.to
+        body: match l.body { .Some(b) => .Some(b.clone()), .None => .None }
+        ride: l.ride
+        width: l.width
+        bidirectional: l.bidirectional
+        extra_cost: l.extra_cost
+    }
+}
+
+/// Complete 3D walk mesh configuration (`world::navigation::walk::Config`).
+pub struct WalkConfig {
+    pub bounds: [f32; 4]
+    pub cell: f32
+    pub profiles: pe_codec.SortedMap<Profile>
+    pub links: Vec<NavLink>
+    pub blockers: Vec<str>
+    pub expansions_per_tick: u64
+    pub avoidance: Avoidance
+    pub rebake_per_tick: u64
+}
+
+pub fn WalkConfig.new(bounds: [f32; 4], cell: f32) -> WalkConfig {
+    let profiles = pe_codec.SortedMap.new<Profile>()
+    let _ = profiles.insert("walk", Profile.default())
+    WalkConfig {
+        bounds
+        cell
+        profiles: move profiles
+        links: Vec.new<NavLink>()
+        blockers: Vec.new<str>()
+        expansions_per_tick: 768u64
+        avoidance: Avoidance.default()
+        rebake_per_tick: 32u64
+    }
+}
+
+pub fn WalkConfig.clone_config(c: WalkConfig) -> WalkConfig {
+    let profiles = pe_codec.SortedMap.with_capacity<Profile>(c.profiles.len())
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(v) {
+            let pv = Profile {
+                radius: v.radius, height: v.height, step_height: v.step_height,
+                max_slope_degrees: v.max_slope_degrees, padding: v.padding,
+                support_radius: v.support_radius, wade_depth: v.wade_depth,
+                terrain: v.terrain, layer: v.layer, mask: v.mask,
+                traversal: v.traversal, medium: v.medium, volume: v.volume,
+            }
+            let _ = profiles.insert(k.to_owned(), pv)
+        }
+    }
+    let links = Vec.with_capacity<NavLink>(c.links.len())
+    for i in 0u64..c.links.len() { links.push(c.links[i].clone_link()) }
+    let blockers = Vec.with_capacity<str>(c.blockers.len())
+    for i in 0u64..c.blockers.len() { blockers.push(c.blockers[i].clone()) }
+    WalkConfig {
+        bounds: c.bounds
+        cell: c.cell
+        profiles: move profiles
+        links: move links
+        blockers: move blockers
+        expansions_per_tick: c.expansions_per_tick
+        avoidance: c.avoidance
+        rebake_per_tick: c.rebake_per_tick
+    }
+}
+
+@deterministic
+pub fn WalkConfig.validate(c: WalkConfig) fails { NavError } {
+    let x = c.bounds[0u64]
+    let z = c.bounds[1u64]
+    let r = c.bounds[2u64]
+    let b = c.bounds[3u64]
+    if !std.f32.is_finite(c.cell) || c.cell < 0.05f32 || c.cell > 64.0f32
+        || c.expansions_per_tick == 0u64
+        || !std.f32.is_finite(x) || !std.f32.is_finite(z) || !std.f32.is_finite(r) || !std.f32.is_finite(b)
+        || r - x < c.cell || b - z < c.cell
+        || c.profiles.is_empty()
+    {
+        fail nav_err("navigation needs finite [minX,minZ,maxX,maxZ] bounds, cell 0.05-64 m, at least 1 profile, and expansionsPerTick >= 1")
+    }
+    c.avoidance.validate()?
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(name) && c.profiles.val_at_view(i) is .Some(prof) {
+            if !pe_plugin.valid_id(name) { fail nav_err("invalid navigation profile ${name}") }
+            prof.validate()?
+        }
+    }
+    let seen_links = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.links.len() {
+        let l = c.links[i]
+        let in_b_from = l.from[0u64] >= x && l.from[0u64] <= r && l.from[2u64] >= z && l.from[2u64] <= b
+        let in_b_to = l.to[0u64] >= x && l.to[0u64] <= r && l.to[2u64] >= z && l.to[2u64] <= b
+        let d3 = pe_math.Vec3.from_array(l.from).sub(pe_math.Vec3.from_array(l.to)).length()
+        let needs_body = (l.kind is .Door) || (l.kind is .Platform)
+        let has_body = l.body is .Some(_)
+        let bad_body_id = match l.body { .Some(bid) => !pe_plugin.valid_id(bid), .None => false }
+        let bad_ride = match l.ride {
+            .Some(rd) => {
+                !(l.kind is .Platform)
+                    || !finite_point(rd.board) || !finite_point(rd.exit)
+                    || rd.tolerance < 0.01f32 || rd.tolerance > 1.0f32
+                    || horiz_dist(rd.board, l.from) > 5.0f32
+                    || horiz_dist(rd.exit, l.to) > 5.0f32
+            }
+            .None => {
+                let hd = horiz_dist(l.from, l.to)
+                hd < 0.05f32 || hd > 32.0f32 || std.f32.abs(l.from[1u64] - l.to[1u64]) > 8.0f32
+            }
+        }
+        if !pe_plugin.valid_id(l.id)
+            || seen_links.contains(l.id)
+            || !finite_point(l.from) || !finite_point(l.to)
+            || !in_b_from || !in_b_to
+            || d3 < 0.05f32
+            || l.width < 0.05f32 || l.width > 30.0f32
+            || l.extra_cost < 0.0f32 || l.extra_cost > 1000.0f32
+            || needs_body != has_body
+            || ((l.kind is .Drop) && l.bidirectional)
+            || bad_body_id
+            || bad_ride
+        {
+            fail nav_err("invalid navigation link ${l.id}")
+        }
+        let _ = seen_links.insert(l.id.clone(), true)
+    }
+    let seen_b = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.blockers.len() {
+        let bid = c.blockers[i]
+        if !pe_plugin.valid_id(bid) || seen_b.contains(bid) {
+            fail nav_err("blockers need unique body IDs")
+        }
+        let _ = seen_b.insert(bid.clone(), true)
+    }
+}
+
+// ============================================================================
+// Query / Route / Ticket / Goal / Proof / Frame DTOs
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum OverlayMark {
+    Clear
+    Blocked
+    Edge
+    Portal
+    Link
+    Closed
+    Path
+}
+
+pub struct Preview {
+    pub profile: str
+    pub actor: Option<str>
+    pub from: Option<[f32; 3]>
+    pub to: Option<[f32; 3]>
+    pub budget: Option<u64>
+    pub ceiling: Option<f32>
+    pub every_point: bool
+}
+
+pub struct RouteRequest {
+    pub profile: str
+    pub from: Option<[f32; 3]>
+    pub actor: Option<str>
+    pub to: [f32; 3]
+    pub budget: Option<u64>
+    pub to_level: Option<str>
+    pub exit: Option<[f32; 3]>
+    pub polygons: bool
+}
+
+pub fn RouteRequest.from_point(profile: str, from: [f32; 3], to: [f32; 3]) -> RouteRequest {
+    RouteRequest {
+        profile: profile.clone()
+        from: .Some(from)
+        actor: .None
+        to
+        budget: .None
+        to_level: .None
+        exit: .None
+        polygons: false
+    }
+}
+
+pub fn RouteRequest.from_actor(profile: str, actor: str, to: [f32; 3]) -> RouteRequest {
+    RouteRequest {
+        profile: profile.clone()
+        from: .None
+        actor: .Some(actor.clone())
+        to
+        budget: .None
+        to_level: .None
+        exit: .None
+        polygons: false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TicketLinkEntry {
+    pub index: u64
+    pub link_id: u16
+}
+
+@derive(Eq)
+pub struct Ticket {
+    pub mesh_revision: str
+    pub navigation_revision: str
+    pub profile: str
+    pub actor: Option<str>
+    pub cells: Vec<u32>
+    pub links: Vec<TicketLinkEntry>
+    pub to: [f32; 3]
+}
+
+pub fn Ticket.clone_ticket(t: Ticket) -> Ticket {
+    let cells = Vec.with_capacity<u32>(t.cells.len())
+    for i in 0u64..t.cells.len() { cells.push(t.cells[i]) }
+    let links = Vec.with_capacity<TicketLinkEntry>(t.links.len())
+    for i in 0u64..t.links.len() { links.push(t.links[i]) }
+    Ticket {
+        mesh_revision: t.mesh_revision.clone()
+        navigation_revision: t.navigation_revision.clone()
+        profile: t.profile.clone()
+        actor: match t.actor { .Some(a) => .Some(a.clone()), .None => .None }
+        cells: move cells
+        links: move links
+        to: t.to
+    }
+}
+
+@deterministic
+pub fn Ticket.link_at_index(t: Ticket, idx: u64) -> Option<u16> {
+    for i in 0u64..t.links.len() {
+        if t.links[i].index == idx { return .Some(t.links[i].link_id) }
+    }
+    .None
+}
+
+@deterministic
+pub fn Ticket.next_link_from(t: Ticket, idx: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..t.links.len() {
+        let li = t.links[i].index
+        if li >= idx {
+            let take = match best { .None => true, .Some(b) => li < b }
+            if take { best = .Some(li) }
+        }
+    }
+    best
+}
+
+pub struct RouteCheck {
+    pub ticket: Ticket
+    pub from_index: u64
+}
+
+@derive(Eq)
+pub struct Goal {
+    pub profile: str
+    pub to: [f32; 3]
+    pub speed: f32
+    pub acceptance: f32
+    pub cell: Option<[i32; 3]>
+    pub avoid: bool
+    pub priority: f32
+    pub look_ahead: f32
+    pub partial: bool
+    pub budget: Option<u64>
+    pub to_level: Option<str>
+    pub exit: Option<[f32; 3]>
+}
+
+pub fn Goal.to_point(to: [f32; 3]) -> Goal {
+    Goal {
+        profile: DEFAULT_PROFILE
+        to
+        speed: 3.0f32
+        acceptance: 0.04f32
+        cell: .None
+        avoid: true
+        priority: 1.0f32
+        look_ahead: 0.0f32
+        partial: false
+        budget: .None
+        to_level: .None
+        exit: .None
+    }
+}
+
+pub fn Goal.clone_goal(g: Goal) -> Goal {
+    Goal {
+        profile: g.profile.clone()
+        to: g.to
+        speed: g.speed
+        acceptance: g.acceptance
+        cell: g.cell
+        avoid: g.avoid
+        priority: g.priority
+        look_ahead: g.look_ahead
+        partial: g.partial
+        budget: g.budget
+        to_level: match g.to_level { .Some(s) => .Some(s.clone()), .None => .None }
+        exit: g.exit
+    }
+}
+
+@deterministic
+pub fn Goal.validate(g: Goal) fails { NavError } {
+    if !pe_plugin.valid_id(g.profile)
+        || !finite_point(g.to)
+        || !std.f32.is_finite(g.speed) || g.speed < 0.02f32 || g.speed > 18.0f32
+        || !std.f32.is_finite(g.acceptance) || g.acceptance < 0.002f32 || g.acceptance > 1.0f32
+        || !std.f32.is_finite(g.priority) || g.priority < 0.01f32 || g.priority > 100.0f32
+        || !std.f32.is_finite(g.look_ahead) || g.look_ahead < 0.0f32 || g.look_ahead > 100.0f32
+    {
+        fail nav_err("invalid navigate goal parameters")
+    }
+    if g.to_level is .Some(lid) {
+        if !pe_plugin.valid_id(lid) { fail nav_err("invalid toLevel id") }
+    }
+    if g.exit is .Some(ex) {
+        if !finite_point(ex) { fail nav_err("non-finite exit point") }
+    }
+    if g.budget is .Some(b) {
+        if b == 0u64 { fail nav_err("goal budget must be >= 1") }
+    }
+}
+
+pub struct ProofAction {
+    pub tick: u32
+    pub id: str
+    pub action: NavBodyAction
+}
+
+pub struct Proof {
+    pub actor: str
+    pub goal: Goal
+    pub ticks: u32
+    pub stride: u32
+    pub changes: Vec<ProofAction>
+}
+
+pub struct LevelGrid {
+    pub size: u32
+    pub origins: pe_codec.SortedMap<[i32; 3]>
+}
+
+pub fn LevelGrid.clone_grid(g: LevelGrid) -> LevelGrid {
+    let origins = pe_codec.SortedMap.with_capacity<[i32; 3]>(g.origins.len())
+    for i in 0u64..g.origins.len() {
+        if g.origins.key_at(i) is .Some(k) && g.origins.val_at_view(i) is .Some(v) {
+            let c: [i32; 3] = [v[0u64], v[1u64], v[2u64]]
+            let _ = origins.insert(k.to_owned(), c)
+        }
+    }
+    LevelGrid { size: g.size, origins: move origins }
+}
+
+pub struct LevelFrame {
+    pub level: Option<str>
+    pub grid: Option<LevelGrid>
+}
+
+pub fn LevelFrame.empty() -> LevelFrame {
+    LevelFrame { level: .None, grid: .None }
+}
+
+// ============================================================================
+// JSON Parsing Helpers for WalkConfig / Request / Goal
+// ============================================================================
+
+pub fn parse_f32_array3(v: std.json.Value) -> [f32; 3] fails { NavError } {
+    let .List { items } = v else { fail nav_err("expected 3-element float array") }
+    if items.len() != 3u64 { fail nav_err("expected 3-element float array") }
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let .Number { value } = items[i] else { fail nav_err("array element must be number") }
+        out[i] = parse_num_f32(value.text)?
+    }
+    out
+}
+
+pub fn parse_f32_array4(v: std.json.Value) -> [f32; 4] fails { NavError } {
+    let .List { items } = v else { fail nav_err("expected 4-element float array") }
+    if items.len() != 4u64 { fail nav_err("expected 4-element float array") }
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..4u64 {
+        let .Number { value } = items[i] else { fail nav_err("array element must be number") }
+        out[i] = parse_num_f32(value.text)?
+    }
+    out
+}
+
+pub fn parse_u64_num(v: std.json.Value) -> u64 fails { NavError } {
+    let .Number { value } = v else { fail nav_err("expected non-negative integer") }
+    let f = std.num.parse_f64(value.text) catch { std.Malformed { .. } => fail nav_err("invalid integer") }
+    if !std.f64.is_finite(f) || f < 0.0 || f != std.f64.floor(f) {
+        fail nav_err("expected non-negative integer")
+    }
+    f.to_u64()
+}
+
+pub fn WalkConfig.from_json_value(v: std.json.Value) -> WalkConfig fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("navigation config expects object") }
+    let has_bounds = false
+    let bounds: [f32; 4] = [-8.0f32, -6.0f32, 8.0f32, 6.0f32]
+    let cell = 0.5f32
+    let exp = 768u64
+    let rebake = 32u64
+    let avoidance = Avoidance.default()
+    let profiles = pe_codec.SortedMap.new<Profile>()
+    let has_profiles = false
+    let links = Vec.new<NavLink>()
+    let blockers = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "bounds" {
+            bounds = parse_f32_array4(val)?
+            has_bounds = true
+        } else if k == "cell" {
+            let .Number { value } = val else { fail nav_err("cell expects number") }
+            cell = parse_num_f32(value.text)?
+        } else if k == "expansionsPerTick" {
+            exp = parse_u64_num(val)?
+        } else if k == "rebakePerTick" {
+            rebake = parse_u64_num(val)?
+        } else if k == "avoidance" {
+            avoidance = parse_avoidance(val)?
+        } else if k == "profiles" {
+            has_profiles = true
+            let .Object { keys: pk, values: pv } = val else { fail nav_err("profiles expects object") }
+            for j in 0u64..pk.len() {
+                let p = parse_profile(pv[j])?
+                let _ = profiles.insert(pk[j].clone(), p)
+            }
+        } else if k == "blockers" {
+            let .List { items } = val else { fail nav_err("blockers expects array") }
+            for j in 0u64..items.len() {
+                let .Str { value } = items[j] else { fail nav_err("blocker id expects string") }
+                blockers.push(value.clone())
+            }
+        } else if k == "links" {
+            let .List { items } = val else { fail nav_err("links expects array") }
+            for j in 0u64..items.len() {
+                links.push(parse_nav_link(items[j])?)
+            }
+        } else {
+            fail nav_err("unknown navigation config field '${k}'")
+        }
+    }
+    if !has_bounds { fail nav_err("navigation config requires bounds") }
+    if !has_profiles { let _ = profiles.insert("walk", Profile.default()) }
+    let cfg = WalkConfig {
+        bounds
+        cell
+        profiles: move profiles
+        links: move links
+        blockers: move blockers
+        expansions_per_tick: exp
+        avoidance
+        rebake_per_tick: rebake
+    }
+    cfg.validate()?
+    cfg
+}
+
+priv fn parse_avoidance(v: std.json.Value) -> Avoidance fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("avoidance expects object") }
+    let a = Avoidance.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "enabled" {
+            let .Bool { value } = val else { fail nav_err("avoidance.enabled expects bool") }
+            a.enabled = value
+        } else if k == "horizon" {
+            let .Number { value } = val else { fail nav_err("avoidance.horizon expects number") }
+            a.horizon = parse_num_f32(value.text)?
+        } else if k == "range" {
+            let .Number { value } = val else { fail nav_err("avoidance.range expects number") }
+            a.range = parse_num_f32(value.text)?
+        } else if k == "neighbors" {
+            a.neighbors = parse_u64_num(val)?
+        } else {
+            fail nav_err("unknown avoidance field '${k}'")
+        }
+    }
+    a
+}
+
+priv fn parse_profile(v: std.json.Value) -> Profile fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("profile expects object") }
+    let p = Profile.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "radius" {
+            let .Number { value } = val else { fail nav_err("profile.radius expects number") }
+            p.radius = parse_num_f32(value.text)?
+        } else if k == "height" {
+            let .Number { value } = val else { fail nav_err("profile.height expects number") }
+            p.height = parse_num_f32(value.text)?
+        } else if k == "stepHeight" {
+            let .Number { value } = val else { fail nav_err("profile.stepHeight expects number") }
+            p.step_height = parse_num_f32(value.text)?
+        } else if k == "maxSlopeDegrees" {
+            let .Number { value } = val else { fail nav_err("profile.maxSlopeDegrees expects number") }
+            p.max_slope_degrees = parse_num_f32(value.text)?
+        } else if k == "padding" {
+            let .Number { value } = val else { fail nav_err("profile.padding expects number") }
+            p.padding = parse_num_f32(value.text)?
+        } else if k == "supportRadius" {
+            match val {
+                .Null => { p.support_radius = .None }
+                .Number { value } => { p.support_radius = .Some(parse_num_f32(value.text)?) }
+                _ => fail nav_err("profile.supportRadius expects number")
+            }
+        } else if k == "wadeDepth" {
+            match val {
+                .Null => { p.wade_depth = .None }
+                .Number { value } => { p.wade_depth = .Some(parse_num_f32(value.text)?) }
+                _ => fail nav_err("profile.wadeDepth expects number")
+            }
+        } else if k == "terrain" {
+            let .Bool { value } = val else { fail nav_err("profile.terrain expects bool") }
+            p.terrain = value
+        } else if k == "layer" {
+            p.layer = parse_u64_num(val)?.to_u32()
+        } else if k == "mask" {
+            p.mask = parse_u64_num(val)?.to_u32()
+        } else if k == "medium" {
+            let .Str { value } = val else { fail nav_err("profile.medium expects string") }
+            if value == "walk" { p.medium = .Walk }
+            else if value == "fly" { p.medium = .Fly }
+            else if value == "swim" { p.medium = .Swim }
+            else { fail nav_err("unknown medium '${value}'") }
+        } else if k == "traversal" {
+            p.traversal = parse_traversal(val)?
+        } else if k == "volume" {
+            p.volume = parse_volume(val)?
+        } else {
+            fail nav_err("unknown profile field '${k}'")
+        }
+    }
+    p
+}
+
+priv fn parse_traversal(v: std.json.Value) -> Traversal fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("traversal expects object") }
+    let t = Traversal.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Number { value } = values[i] else { fail nav_err("traversal.${k} expects number") }
+        let n = parse_num_f32(value.text)?
+        if k == "jumpDistance" { t.jump_distance = n }
+        else if k == "jumpHeight" { t.jump_height = n }
+        else if k == "dropHeight" { t.drop_height = n }
+        else if k == "climbHeight" { t.climb_height = n }
+        else if k == "airSpeed" { t.air_speed = n }
+        else if k == "climbSpeed" { t.climb_speed = n }
+        else if k == "gravity" { t.gravity = n }
+        else if k == "jumpCost" { t.jump_cost = n }
+        else if k == "dropCost" { t.drop_cost = n }
+        else if k == "climbCost" { t.climb_cost = n }
+        else { fail nav_err("unknown traversal field '${k}'") }
+    }
+    t
+}
+
+priv fn parse_volume(v: std.json.Value) -> Volume fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("volume expects object") }
+    let vol = Volume.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Number { value } = values[i] else { fail nav_err("volume.${k} expects number") }
+        let n = parse_num_f32(value.text)?
+        if k == "cell" { vol.cell = n }
+        else if k == "floor" { vol.floor = n }
+        else if k == "ceiling" { vol.ceiling = n }
+        else if k == "clearance" { vol.clearance = n }
+        else { fail nav_err("unknown volume field '${k}'") }
+    }
+    vol
+}
+
+priv fn parse_nav_link(v: std.json.Value) -> NavLink fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("link expects object") }
+    let id: str = ""
+    let kind: LinkKind = .Passage
+    let from: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let to: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let has_from = false
+    let has_to = false
+    let body: Option<str> = .None
+    let ride: Option<Ride> = .None
+    let width = 1.5f32
+    let bidir = true
+    let extra_cost = 0.0f32
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "id" {
+            let .Str { value } = val else { fail nav_err("link.id expects string") }
+            id = value.clone()
+        } else if k == "kind" {
+            let .Str { value } = val else { fail nav_err("link.kind expects string") }
+            kind = LinkKind.from_str(value)?
+        } else if k == "from" {
+            from = parse_f32_array3(val)?
+            has_from = true
+        } else if k == "to" {
+            to = parse_f32_array3(val)?
+            has_to = true
+        } else if k == "body" {
+            match val {
+                .Null => { body = .None }
+                .Str { value } => { body = .Some(value.clone()) }
+                _ => fail nav_err("link.body expects string")
+            }
+        } else if k == "width" {
+            let .Number { value } = val else { fail nav_err("link.width expects number") }
+            width = parse_num_f32(value.text)?
+        } else if k == "bidirectional" {
+            let .Bool { value } = val else { fail nav_err("link.bidirectional expects bool") }
+            bidir = value
+        } else if k == "extraCost" {
+            let .Number { value } = val else { fail nav_err("link.extraCost expects number") }
+            extra_cost = parse_num_f32(value.text)?
+        } else if k == "ride" {
+            let .Object { keys: rk, values: rv } = val else { fail nav_err("link.ride expects object") }
+            let board: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let exit: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let tol = 0.1f32
+            for j in 0u64..rk.len() {
+                if rk[j] == "board" { board = parse_f32_array3(rv[j])? }
+                else if rk[j] == "exit" { exit = parse_f32_array3(rv[j])? }
+                else if rk[j] == "tolerance" {
+                    let .Number { value } = rv[j] else { fail nav_err("ride.tolerance expects number") }
+                    tol = parse_num_f32(value.text)?
+                }
+            }
+            ride = .Some(Ride { board, exit, tolerance: tol })
+        }
+    }
+    if id.is_empty() || !has_from || !has_to { fail nav_err("link requires id, from, and to") }
+    NavLink { id, kind, from, to, body: move body, ride, width, bidirectional: bidir, extra_cost }
+}
+
+/// Canonical BLAKE3 fingerprint of a `WalkConfig` for deterministic bake revisions.
+pub fn WalkConfig.fingerprint(c: WalkConfig) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("walk-cfg-v1:")
+    for i in 0u64..4u64 { h.update_f32_le(canon_f32(c.bounds[i])) }
+    h.update_f32_le(canon_f32(c.cell))
+    h.update_u64_le(c.expansions_per_tick)
+    h.update_u64_le(c.rebake_per_tick)
+    h.update_u32_le(if c.avoidance.enabled { 1u32 } else { 0u32 })
+    h.update_f32_le(canon_f32(c.avoidance.horizon))
+    h.update_f32_le(canon_f32(c.avoidance.range))
+    h.update_u64_le(c.avoidance.neighbors)
+    h.update_u64_le(c.profiles.len())
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(p) {
+            h.update_str(k)
+            h.update_f32_le(canon_f32(p.radius))
+            h.update_f32_le(canon_f32(p.height))
+            h.update_f32_le(canon_f32(p.step_height))
+            h.update_f32_le(canon_f32(p.max_slope_degrees))
+            h.update_f32_le(canon_f32(p.padding))
+            h.update_u32_le(p.layer)
+            h.update_u32_le(p.mask)
+            h.update_str(p.medium.name())
+            h.update_f32_le(canon_f32(p.traversal.jump_distance))
+            h.update_f32_le(canon_f32(p.traversal.jump_height))
+            h.update_f32_le(canon_f32(p.traversal.drop_height))
+            h.update_f32_le(canon_f32(p.traversal.climb_height))
+            h.update_f32_le(canon_f32(p.volume.cell))
+            h.update_f32_le(canon_f32(p.volume.floor))
+            h.update_f32_le(canon_f32(p.volume.ceiling))
+            h.update_f32_le(canon_f32(p.volume.clearance))
+        }
+    }
+    h.update_u64_le(c.links.len())
+    for i in 0u64..c.links.len() {
+        let l = c.links[i]
+        h.update_str(l.id)
+        h.update_str(l.kind.name())
+        for k in 0u64..3u64 { h.update_f32_le(canon_f32(l.from[k])); h.update_f32_le(canon_f32(l.to[k])) }
+        h.update_f32_le(canon_f32(l.width))
+        h.update_f32_le(canon_f32(l.extra_cost))
+    }
+    h.update_u64_le(c.blockers.len())
+    for i in 0u64..c.blockers.len() { h.update_str(c.blockers[i]) }
+    h.finish_hex()
+}

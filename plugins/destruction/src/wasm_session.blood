@@ -1,0 +1,294 @@
+/// Pure-Blood linear-memory session harness uniting `DestructionSimPlugin`,
+/// `DestructionRenderPlugin`, `DestructionAuthorPlugin`, `cook_solid`, and `pe-gpu-abi`
+/// for freestanding `wasm32-unknown-unknown` execution via `web/player.mjs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_destruction
+
+pub struct DestructionWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: DestructionState
+    pub render_inst: Option<DestructionRenderInst>
+    pub tick: u32
+}
+
+/// Builds a deterministic test destruction scene with BOTH a cooked 3-part lintel assembly
+/// (with active cosmetic debris + structural bond fracture) AND a cooked 6-piece breakable
+/// stone pillar struck at tick 1 so every subsystem (structural graph, breakable collapse,
+/// debris packets, and GPU passes) executes deterministically on Native & Wasm32.
+pub fn build_demo_destruction_state() -> DestructionState {
+    let state = DestructionState.default()
+    // 1. Add a 3-part brick lintel assembly with debris enabled
+    let lintel_ok = assembly_preset("lintel") catch { DestructionError { .. } => jobj_empty() }
+    if (try cook_recipe_read(lintel_ok)) is .Ok(asm) {
+        let rt = cook_assembly_to_runtime(asm)
+        let deb = DebrisComponent.default()
+        deb.revision = 1u32
+        deb.capacity = 128u32
+        deb.cues = 4u32
+        deb.wind = 0.25f32
+        deb.floor = 0.0f32
+        deb.fit(rt.size())
+        deb.materials[0u64] = cook_tag_u32(jstr("brick"))
+        deb.styles[0u64] = [0.64f32, 0.28f32, 0.18f32, 0.0f32]
+        deb.finish[0u64] = [0.82f32, 0.0f32, 0.0f32, 0.30f32]
+        deb.counts[0u64] = 8u32
+        rt.debris = .Some(move deb)
+        rt.normalize()
+        // Register holder Kinematic bodies & NodeComponents matching `sim.rs` init
+        let n_parts = rt.collection.count.to_u64()
+        for pi in 0u64..n_parts {
+            if rt.collection.hold[pi] is .Some(hid) {
+                let rad = rt.collection.radius[pi]
+                let pos = rt.collection.local[pi]
+                let bdef = BodyDef.default()
+                bdef.kind = .Kinematic
+                bdef.shape = .Box { half_extents: rad }
+                bdef.mass = 0.0f32
+                bdef.friction = 0.7f32
+                bdef.restitution = 0.15f32
+                bdef.layer = rt.collection.layer
+                bdef.mask = rt.collection.mask
+                let bpose = BodyPose.default()
+                bpose.translation = pos
+                state.physics.insert(hid.clone(), move bdef, bpose)
+                let _ = state.nodes.insert(hid.clone(), NodeComponent {
+                    owner: .Some(rt.id.clone())
+                    members: PartSet.one(n_parts, pi)
+                })
+            }
+        }
+        state.add_collection(move rt)
+    }
+
+    // 2. Add a cooked 6-piece Voronoi breakable stone pillar at (0, 0, 0)
+    let pat = parse_json_str("{\"type\":\"voronoi\",\"count\":6,\"seed\":7}") catch { DestructionError { .. } => jobj_empty() }
+    if (try cook_breakable_box_table([-0.6f64, 0.0f64, -0.6f64], [0.6f64, 3.0f64, 0.6f64], pat, "stone", 0.5f32)) is .Ok(tbl_json) {
+        if (try WreckTable.read(tbl_json, pe_math.Mat4.identity())) is .Ok(tbl) {
+            let tr = BreakableComponent.default()
+            tr.model = "pillar.broken"
+            tr.health = 100.0f32
+            tr.reserve = 2.5f32
+            tr.collapse = 0.35f32
+            tr.debris = true
+            state.wrecks.register_def("pillar", WreckDef {
+                table: move tbl
+                traits: move tr
+                body: .None
+                seed: entity_key("pillar")
+            })
+            let _ = state.physics.poses.insert("pillar", EntityPose {
+                translation: [0.0f32, 0.0f32, 0.0f32]
+                rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                scale: [1.0f32, 1.0f32, 1.0f32]
+            })
+        }
+    }
+    state
+}
+
+/// Runs a deterministic multi-tick destruction simulation (assembly bond damage + breakable
+/// pillar strike + settling + debris emission) and writes the 64-byte lowercase hex BLAKE3
+/// digest of `PluginState.snapshot()` into `out_hex`, returning `64` on success.
+pub fn run_destruction_sim_digest(ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let state = build_demo_destruction_state()
+    let plugin = DestructionSimPlugin.new()
+    let dt = 1.0f32 / 60.0f32
+    for t in 1u32..=ticks {
+        let tctx = pe_plugin.SimTickCtx {
+            tick: t
+            dt
+            seed: 42u32
+            origin: pe_math.Vec3.zero()
+        }
+        if t == 1u32 {
+            // Strike pillar base + emit cosmetic debris cue on lintel
+            let blow = Strike {
+                from: [0.0f32, 0.6f32, 0.0f32]
+                to: [0.0f32, 0.6f32, 0.0f32]
+                radius: 0.9f32
+                damage: 85.0f32
+                impulse: .Some(600.0f32)
+                cause: 1u32
+            }
+            let _ = state.wrecks.strike(state.physics, t, .Some("pillar"), blow)
+            let cue_args = parse_json_str("{\"target\":\"lintel\",\"revision\":1,\"request\":1,\"point\":[0,1.9,0],\"material\":0,\"part\":1,\"cause\":1}") catch { DestructionError { .. } => jobj_empty() }
+            let mat_tag = cook_tag_u32(jstr("brick"))
+            let cue_args2 = jwith(move cue_args, "material", ju32(mat_tag))
+            let _ = state.script_command("cue", cue_args2, t) catch { DestructionError { .. } => jnull() }
+        }
+        if (try pe_plugin.SimPlugin.pre_physics(plugin, mut state, tctx)).is_err() { return 0u32 }
+        state.physics.step(dt)
+        if (try pe_plugin.SimPlugin.post_physics(plugin, mut state, tctx)).is_err() { return 0u32 }
+    }
+    let hex: str = pe_plugin.PluginState.digest(state)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Runs deterministic Voronoi + masonry + radial solid fracture on the canonical stone fixture
+/// and writes the 64-byte lowercase hex BLAKE3 digest of all cell volumes, centroids, and join
+/// areas into `out_hex`, returning `64` on success.
+pub fn run_destruction_cook_digest(mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let h = pe_codec.Blake3Hasher.new()
+    let (faces, eps) = solid_read(solid_stone_json(), 1.0f64) catch { DestructionError { .. } => return 0u32 }
+    let props = solid_inspect(faces.view_of(), eps, true) catch { DestructionError { .. } => return 0u32 }
+    let part = SolidPartition { eps, repeat: 2.0f64, inside: "cut", min_volume: 0.0f64 }
+    let pats = [
+        "{\"type\":\"voronoi\",\"count\":6,\"seed\":3}",
+        "{\"type\":\"masonry\",\"courses\":3,\"blocks\":3,\"variation\":0.12,\"seed\":5}",
+        "{\"type\":\"radial\",\"centre\":[0,0,0],\"normal\":[0,0,1],\"divisions\":5,\"seed\":7,\"variation\":0.15}",
+    ]
+    for pi in 0u64..3u64 {
+        let pat = parse_json_str(pats[pi]) catch { DestructionError { .. } => return 0u32 }
+        let cells = part.fracture(faces.view_of(), props, pat) catch { DestructionError { .. } => return 0u32 }
+        let joins = fracture_interfaces(cells.view_of(), eps) catch { DestructionError { .. } => return 0u32 }
+        h.update_u32_le(cells.len().to_u32())
+        h.update_u32_le(joins.len().to_u32())
+        for ci in 0u64..cells.len() {
+            h.update_f32_le(cells[ci].shape.volume.to_f32())
+            h.update_f32_le(cells[ci].shape.centre[0u64].to_f32())
+            h.update_f32_le(cells[ci].shape.centre[1u64].to_f32())
+            h.update_f32_le(cells[ci].shape.centre[2u64].to_f32())
+        }
+    }
+    let hex = h.finish_hex()
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Opens a live destruction Wasm session initialized with the demo lintel + breakable pillar scene.
+pub fn destruction_session_open(width: u32, height: u32) -> u64 {
+    let sim = build_demo_destruction_state()
+    std.hot.box_new<DestructionWasmSession>(DestructionWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: move sim
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn destruction_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<DestructionWasmSession>(handle)
+}
+
+/// Steps `DestructionSimPlugin` + `PhysicsWorld` + `DestructionRenderPlugin` (`.PreCompute`
+/// `fragmentPose` + `.Opaque` `fragmentShade` & `fragmentDraw`) for one frame, writing the
+/// 12-word `pe_gpu_abi.FrameHeader`.
+pub fn destruction_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<DestructionWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<DestructionWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    let sim_plugin = DestructionSimPlugin.new()
+    let render_plugin = DestructionRenderPlugin.new()
+
+    s.tick += 1u32
+    if s.tick == 1u32 {
+        let blow = Strike {
+            from: [0.0f32, 0.6f32, 0.0f32]
+            to: [0.0f32, 0.6f32, 0.0f32]
+            radius: 0.9f32
+            damage: 85.0f32
+            impulse: .Some(600.0f32)
+            cause: 1u32
+        }
+        let _ = s.sim.wrecks.strike(s.sim.physics, s.tick, .Some("pillar"), blow)
+        let cue_args = parse_json_str("{\"target\":\"lintel\",\"revision\":1,\"request\":1,\"point\":[0,1.9,0],\"material\":0,\"part\":1,\"cause\":1}") catch { DestructionError { .. } => jobj_empty() }
+        let cue_args2 = jwith(move cue_args, "material", ju32(cook_tag_u32(jstr("brick"))))
+        let _ = s.sim.script_command("cue", cue_args2, s.tick) catch { DestructionError { .. } => jnull() }
+    }
+
+    let tctx = pe_plugin.SimTickCtx {
+        tick: s.tick
+        dt: dt_sec
+        seed: 42u32
+        origin: pe_math.Vec3.zero()
+    }
+    if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+    s.sim.physics.step(dt_sec)
+    if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(render_plugin, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 4.0f32, 10.0f32),
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.8f32, 0.35f32).normalize(),
+        sun_strength: 1.0f32,
+        weather: pe_math.Vec4.zero(),
+        storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: true, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: frame.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<DestructionRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(render_plugin, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let e1 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .PreCompute, mut enc, pass_ctx)).is_ok()
+        let e2 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .Opaque, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) { let _ = s.device.complete_fence(fence) }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && e1 && e2) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+pub fn destruction_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<DestructionWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<DestructionWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn destruction_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<DestructionWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<DestructionWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}
+
+/// Writes the 64-byte lowercase hex BLAKE3 digest of the live session's `DestructionState` snapshot.
+pub fn destruction_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<DestructionWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<DestructionWasmSession>(handle, move s) }
+    let hex: str = pe_plugin.PluginState.digest(s.sim)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}

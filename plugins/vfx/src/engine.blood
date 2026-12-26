@@ -1,0 +1,1480 @@
+/// Core deterministic VFX simulation state, validation, control commands, priority admission,
+/// receipts, analytic motion sampling, birth preview, and hot-reload reconfiguration.
+/// 1:1 port of `plugins/vfx/src/engine/{mod,validate,control,receipts,quality,analytic,transition}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+@derive(Copy, Eq, Show)
+pub struct Schedule {
+    pub rate: f32
+    pub distance: f32
+    pub ordinal: u32
+    pub burst: u32
+    pub trail_break: u32
+    pub quality_credit: f32
+}
+
+pub fn Schedule.default() -> Schedule {
+    Schedule { rate: 0.0f32, distance: 0.0f32, ordinal: 0u32, burst: 0u32, trail_break: 0u32, quality_credit: 0.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Instance {
+    pub handle: u32
+    pub effect: u32
+    pub request: u32
+    pub seed: u32
+    pub owner: u32
+    pub phase: u32
+    pub paused: u32
+    pub ticks: u32
+    pub live: u32
+    pub pending: u32
+    pub previous: Anchor
+    pub current: Anchor
+    pub offset: [f32; 3]
+    pub speed: f32
+    pub distance: f32
+    pub attachment_status: u32
+    pub socket: Socket
+    pub surface: Surface
+    pub attachment_tick: u32
+    pub skin: Skin
+    pub quality: Quality
+    pub params: [[f32; 4]; 16]
+    pub targets: [[f32; 4]; 16]
+    pub fade_total: u32
+    pub fade_left: u32
+    pub reset: u32
+    pub has_surface: u32
+    pub schedule: [Schedule; 16]
+}
+
+pub fn Instance.default() -> Instance {
+    Instance {
+        handle: 0u32, effect: 0u32, request: 0u32, seed: 0u32, owner: 0u32,
+        phase: 0u32, paused: 0u32, ticks: 0u32, live: 0u32, pending: 0u32,
+        previous: Anchor.default(), current: Anchor.default(),
+        offset: [0.0f32; 3], speed: 0.0f32, distance: 0.0f32,
+        attachment_status: 0u32, socket: Socket.default(), surface: Surface.default(),
+        attachment_tick: 0u32, skin: Skin.default(), quality: Quality.default(),
+        params: [[0.0f32; 4]; 16], targets: [[0.0f32; 4]; 16],
+        fade_total: 0u32, fade_left: 0u32, reset: 0u32, has_surface: 0u32,
+        schedule: [Schedule.default(); 16],
+    }
+}
+
+@deterministic @inline pub fn Instance.active(v: Instance) -> bool { v.phase != 0u32 }
+@deterministic @inline pub fn Instance.lifecycle(v: Instance) -> u32 { if v.paused != 0u32 { PHASE_PAUSED } else { v.phase } }
+@deterministic @inline pub fn Instance.position(v: Instance) -> [f32; 3] { v.current.position }
+@deterministic @inline pub fn Instance.factor(v: Instance, param: u32) -> f32 {
+    if param == 0u32 { 1.0f32 } else { v.params[param.to_u64() - 1u64][0u64] }
+}
+@deterministic @inline pub fn Instance.fade(v: Instance) -> f32 {
+    if v.phase == PHASE_FADING {
+        let rem = if v.fade_left > 0u32 { v.fade_left - 1u32 } else { 0u32 }
+        rem.to_f32() / v.fade_total.to_f32()
+    } else {
+        1.0f32
+    }
+}
+@deterministic @inline pub fn Instance.movement(v: Instance) -> [f32; 3] {
+    v3_sub(v.current.position, v.previous.position)
+}
+@deterministic
+pub fn Instance.selected(v: Instance, p: Plan, slot: u32) -> u64 {
+    if p.magic != PLAN_CHOICE_MAGIC || slot == 0u32 { return 0u64 }
+    let i = slot.to_u64() - 1u64
+    let n = p.names_slice(i).len()
+    if n == 0u64 { return 0u64 }
+    let idx = v.params[i][0u64].to_u64()
+    if idx < n - 1u64 { idx } else { n - 1u64 }
+}
+@deterministic
+pub fn Instance.curve_index(v: Instance, p: Plan, base: u32) -> u64 {
+    let i = base.to_u64() - 1u64
+    if p.magic == PLAN_CHOICE_MAGIC { i + v.selected(p, p.choices.curves[i]) } else { i }
+}
+@deterministic
+pub fn Instance.shape_points_slice(v: Instance, p: Plan, ei: u64, e: PlanEmitter) -> [[f32; 4]] {
+    let count = e.point_count.to_u64()
+    let first = if p.magic == PLAN_CHOICE_MAGIC { v.selected(p, p.choices.shapes[ei]) * count } else { 0u64 }
+    let base = ei * 32u64 + first
+    p.points.view_of()[base..base + count]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Particle {
+    pub body: VirParticle
+    pub origin: [f32; 3]
+    pub tint: [f32; 4]
+    pub width: f32
+    pub stretch: f32
+    pub handle: u32
+    pub flags: u32
+    pub light_status: u32
+    pub ticks: u32
+    pub born: u32
+    pub ordinal: u32
+    pub id: u32
+    pub parent: u32
+    pub parent_emitter: u32
+}
+
+pub fn Particle.default() -> Particle {
+    Particle {
+        body: VirParticle.default(),
+        origin: [0.0f32; 3], tint: [0.0f32; 4], width: 0.0f32, stretch: 0.0f32,
+        handle: 0u32, flags: 0u32, light_status: 0u32, ticks: 0u32, born: 0u32,
+        ordinal: 0u32, id: 0u32, parent: 0u32, parent_emitter: 0u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pending {
+    pub handle: u32
+    pub target: u32
+    pub count: u32
+    pub tick: u32
+    pub parent: u32
+    pub parent_emitter: u32
+    pub event: u32
+    pub ordinal: u32
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub velocity: [f32; 3]
+    pub tint: [f32; 4]
+    pub attrs: [f32; 4]
+    pub inherit: f32
+    pub flags: u32
+}
+
+pub fn Pending.default() -> Pending {
+    Pending {
+        handle: 0u32, target: 0u32, count: 0u32, tick: 0u32, parent: 0u32,
+        parent_emitter: 0u32, event: 0u32, ordinal: 0u32,
+        point: [0.0f32; 3], normal: [0.0f32; 3], velocity: [0.0f32; 3],
+        tint: [0.0f32; 4], attrs: [0.0f32; 4], inherit: 0.0f32, flags: 0u32,
+    }
+}
+
+@deterministic
+pub fn Pending.inputs(ev: Pending, idx: u32) -> VirEventInputs {
+    let low_parent = (ev.parent & 0x00ff_ffffu32).to_f32()
+    let low_tick = (ev.tick & 0x00ff_ffffu32).to_f32()
+    let low_ord = (ev.ordinal & 0x00ff_ffffu32).to_f32()
+    let kind_f = (if ev.event < MODULE_EVENT { ev.event } else { MODULE_EVENT }).to_f32()
+    VirEventInputs {
+        rows: [
+            [ev.point[0u64], ev.point[1u64], ev.point[2u64], 0.0f32],
+            [ev.normal[0u64], ev.normal[1u64], ev.normal[2u64], 0.0f32],
+            [ev.velocity[0u64], ev.velocity[1u64], ev.velocity[2u64], 0.0f32],
+            ev.tint,
+            [kind_f, idx.to_f32(), ev.count.to_f32(), low_parent],
+            [low_tick, low_ord, 0.0f32, 0.0f32],
+        ]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Delivery {
+    pub parent: Pending
+    pub index: u32
+}
+
+pub fn Delivery.new(plan: Plan, source: u64, edge: u64, idx: u32, raw: EventView) -> Option<Delivery> {
+    if source >= plan.emitter_count.to_u64() { return .None }
+    let e = plan.emitters[source]
+    if edge >= e.event_count.to_u64() { return .None }
+    let r = e.events[edge]
+    let name = if r.on >= MODULE_EVENT { plan.signals[source * 8u64 + edge].key } else { 0u32 }
+    if r.target >= plan.emitter_count { return .None }
+    let expected_kind = if r.on < MODULE_EVENT { r.on } else { MODULE_EVENT }
+    if idx >= r.count || raw.source != e.key || raw.count != r.count || raw.name != name
+        || raw.kind != expected_kind || raw.target != plan.emitters[r.target.to_u64()].key
+    {
+        return .None
+    }
+    .Some(Delivery {
+        index: idx
+        parent: Pending {
+            handle: raw.handle, target: r.target, count: r.count, tick: raw.emitted,
+            parent: raw.parent, parent_emitter: source.to_u32(), event: r.on, ordinal: raw.ordinal,
+            point: raw.position, normal: raw.normal, velocity: raw.velocity, tint: raw.tint,
+            attrs: raw.attributes, inherit: r.inherit, flags: r.flags,
+        }
+    })
+}
+
+pub fn Delivery.inputs(d: Delivery) -> VirEventInputs { d.parent.inputs(d.index) }
+
+@derive(Copy, Eq, Show)
+pub struct LightStats {
+    pub submitted: u32
+    pub capacity: u32
+    pub policy: u32
+    pub dark: u32
+    pub outside: u32
+}
+
+pub fn LightStats.default() -> LightStats {
+    LightStats { submitted: 0u32, capacity: 0u32, policy: 0u32, dark: 0u32, outside: 0u32 }
+}
+
+pub const LIGHT_OVERFLOW: u32 = 1025u32
+pub const LIGHT_POLICY: u32   = 1026u32
+pub const LIGHT_DARK: u32     = 1027u32
+pub const LIGHT_OUTSIDE: u32  = 1028u32
+
+/// Complete deterministic runtime pool state (`engine::State`).
+pub struct EngineState {
+    pub tick: u32
+    pub fault: u32
+    pub started: u32
+    pub generation: u32
+    pub serial: u32
+    pub budget: u32
+    pub lookup_budget: u32
+    pub next_receipt: u32
+    pub receipts: Vec<Receipt>
+    pub instances: Vec<Instance>
+    pub emitters: [EmitterStats; 16]
+    pub heads: [u32; 16]
+    pub side: u32
+    pub count: u32
+    pub pending0: Vec<Pending>
+    pub pending1: Vec<Pending>
+    pub particles: Vec<Particle>
+    pub scene_casts: [[u32; 2]; 16]
+    pub frame: [f32; 3]
+}
+
+pub fn EngineState.empty() -> EngineState {
+    EngineState {
+        tick: 0u32, fault: 0u32, started: 0u32, generation: 0u32, serial: 0u32,
+        budget: 0u32, lookup_budget: 0u32, next_receipt: 0u32,
+        receipts: Vec.new<Receipt>(),
+        instances: Vec.new<Instance>(),
+        emitters: [EmitterStats.default(); 16],
+        heads: [0u32; 16],
+        side: 0u32, count: 0u32,
+        pending0: Vec.new<Pending>(),
+        pending1: Vec.new<Pending>(),
+        particles: Vec.new<Particle>(),
+        scene_casts: [[0u32; 2]; 16],
+        frame: [0.0f32; 3],
+    }
+}
+
+pub fn EngineState.duplicate(s: EngineState) -> EngineState {
+    let rc = Vec.with_capacity<Receipt>(s.receipts.len())
+    for i in 0u64..s.receipts.len() { rc.push(s.receipts[i]) }
+    let inst = Vec.with_capacity<Instance>(s.instances.len())
+    for i in 0u64..s.instances.len() { inst.push(s.instances[i]) }
+    let p0 = Vec.with_capacity<Pending>(s.pending0.len())
+    for i in 0u64..s.pending0.len() { p0.push(s.pending0[i]) }
+    let p1 = Vec.with_capacity<Pending>(s.pending1.len())
+    for i in 0u64..s.pending1.len() { p1.push(s.pending1[i]) }
+    let ps = Vec.with_capacity<Particle>(s.particles.len())
+    for i in 0u64..s.particles.len() { ps.push(s.particles[i]) }
+    EngineState {
+        tick: s.tick, fault: s.fault, started: s.started, generation: s.generation, serial: s.serial,
+        budget: s.budget, lookup_budget: s.lookup_budget, next_receipt: s.next_receipt,
+        receipts: move rc, instances: move inst, emitters: s.emitters, heads: s.heads,
+        side: s.side, count: s.count, pending0: move p0, pending1: move p1,
+        particles: move ps, scene_casts: s.scene_casts, frame: s.frame,
+    }
+}
+
+// ============================================================================
+// Plan Helpers & Validation (`engine/mod.rs` & `engine/validate.rs`)
+// ============================================================================
+
+@deterministic @overflow(wrap) @inline
+pub fn handle_index(handle: u32) -> u64 { ((handle - 1u32) & 255u32).to_u64() }
+
+@deterministic @inline
+pub fn ring_slot(e: PlanEmitter, head: u32, pos: u32) -> u64 {
+    let k = head + pos
+    (e.first + if k < e.capacity { k } else { k - e.capacity }).to_u64()
+}
+
+@deterministic @inline
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let s: u64 = a.to_u64() + b.to_u64()
+    if s > 0xffff_ffffu64 { 0xffff_ffffu32 } else { s.to_u32() }
+}
+
+@deterministic @inline
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+@deterministic
+pub fn birth_budget(plan: Plan) -> u32 {
+    let t = plan.total_slots()
+    if t > PLAN_SLOTS.to_u32() { t } else { PLAN_SLOTS.to_u32() }
+}
+
+@deterministic
+pub fn spawn_credits(plan: Plan) -> u32 {
+    let scaled: u64 = plan.total_slots().to_u64() * 32u64
+    let capped: u32 = if scaled > 0xffff_ffffu64 { 0xffff_ffffu32 } else { scaled.to_u32() }
+    if capped > ENGINE_SPAWN_CREDITS { capped } else { ENGINE_SPAWN_CREDITS }
+}
+
+@deterministic
+pub fn spawn_charge(plan: Plan, e: PlanEmitter) -> u32 {
+    let sum: u32 = 0u32
+    let i = e.module_count.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        let step = e.modules[i]
+        if !op_is_initializer(step.op) { break }
+        sum = sum + 8u32 + plan.programs[step.mode.to_u64()].words[1u64]
+    }
+    sum
+}
+
+@deterministic
+pub fn requires_event(e: PlanEmitter) -> bool {
+    for i in 0u64..e.module_count.to_u64() {
+        if e.modules[i].op == OP_RESPONSE { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn emitter_index(plan: Plan, key: u32) -> Option<u64> {
+    let ec = plan.emitter_count.to_u64()
+    for i in 0u64..ec {
+        if plan.emitters[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+pub fn param_index(plan: Plan, key: u32) -> Option<u64> {
+    let pc = plan.param_count.to_u64()
+    for i in 0u64..pc {
+        if plan.params[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+pub fn param_arity(kind: u32) -> u64 {
+    if kind == 4u32 || kind == 5u32 { 4u64 } else { 1u64 }
+}
+
+@deterministic
+pub fn param_acceptable(p: PlanParam, x: [f32; 4]) -> bool {
+    let ok: bool = if p.kind == 0u32 || p.kind == 4u32 || p.kind == 5u32 {
+        true
+    } else if p.kind == 1u32 || p.kind == 3u32 || (p.kind >= KIND_CURVE && p.kind <= KIND_DISTANCE_FIELD) {
+        x[0u64] == x[0u64].to_i32().to_f32()
+    } else if p.kind == 2u32 {
+        x[0u64] == 0.0f32 || x[0u64] == 1.0f32
+    } else {
+        false
+    }
+    if !ok || !finite4(x) { return false }
+    let ar = param_arity(p.kind)
+    for j in 0u64..ar {
+        if p.min[j] > x[j] || x[j] > p.max[j] { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn plan_choices_count(p: Plan, slot: u32, owner: u32, kind: u32) -> Option<u64> {
+    if slot == 0u32 { return .Some(1u64) }
+    if p.magic != PLAN_CHOICE_MAGIC || slot > p.param_count { return .None }
+    let i = slot.to_u64() - 1u64
+    if p.params[i].kind == kind && p.param_members[i] == owner {
+        .Some(p.names_slice(i).len())
+    } else {
+        .None
+    }
+}
+
+@deterministic
+priv fn members_contains(p: Plan, ec: u64, val: u32) -> bool {
+    for i in 0u64..ec {
+        if p.members[i] == val { return true }
+    }
+    false
+}
+
+/// Validates every structural invariant of a binary `Plan` (`engine/validate.rs::valid`).
+@deterministic
+pub fn plan_valid(p: Plan) -> bool {
+    let ec = p.emitter_count.to_u64()
+    if p.version() == 0u32 || ec == 0u64 || ec > PLAN_EMITTERS
+        || p.param_count > 16u32 || p.curve_count > PLAN_CURVES.to_u32()
+        || p.program_count > PLAN_PROGRAMS.to_u32()
+    {
+        return false
+    }
+    let v5 = p.magic == PLAN_CHOICE_MAGIC
+    let next: u32 = 0u32
+    for i in 0u64..p.param_count.to_u64() {
+        let d = p.params[i]
+        if !members_contains(p, ec, p.param_members[i]) || d.key == 0u32
+            || !finite4(d.min) || !finite4(d.max) || !param_acceptable(d, d.default_val)
+            || !std.f32.is_finite(d.smooth) || d.smooth < 0.0f32 || d.binding > 5u32
+            || (d.binding != 0u32 && d.kind != (if d.binding == 4u32 { 4u32 } else { 0u32 }))
+        {
+            return false
+        }
+        for prev in 0u64..i {
+            if p.params[prev].key == d.key { return false }
+        }
+        if v5 && kind_is_named(d.kind) {
+            let first = p.choices.ranges[i][0u64]
+            let cnt = p.choices.ranges[i][1u64]
+            if first != next || cnt < 1u32 || cnt > 256u32
+                || d.min[0u64] != 0.0f32 || d.max[0u64] != (cnt - 1u32).to_f32()
+                || d.smooth != 0.0f32 || d.binding != 0u32
+            {
+                return false
+            }
+            let nms = p.names_slice(i)
+            for k in 0u64..nms.len() { if nms[k][0u64] == 0u32 { return false } }
+            next += cnt
+        } else if d.kind >= KIND_CURVE || (v5 && (p.choices.ranges[i][0u64] != 0u32 || p.choices.ranges[i][1u64] != 0u32)) {
+            return false
+        }
+    }
+    if v5 && (next == 0u32 || p.choices.used != next) { return false }
+    for ci in 0u64..p.curve_count.to_u64() {
+        let c = p.curves[ci]
+        if c.count == 0u32 || c.count > 16u32 || c.mode > 7u32 { return false }
+        for j in 0u64..c.count.to_u64() {
+            if !std.f32.is_finite(c.x[j]) || (j > 0u64 && c.x[j - 1u64] >= c.x[j]) || !finite4(c.y[j]) {
+                return false
+            }
+        }
+    }
+    let context = [false; 32]
+    for pi in 0u64..p.program_count.to_u64() {
+        let ev = false
+        if !vir_validate_inputs(p.programs[pi], mut ev) { return false }
+        context[pi] = ev
+    }
+    let reach = [0u32; 16]
+    let needs_parent: u32 = 0u32
+    let outputs = [SignalOutputs.default(); 32]
+    let native = false
+    let named = false
+    let max_credits = spawn_credits(p)
+
+    for i in 0u64..ec {
+        let e = p.emitters[i]
+        let light = p.lights[i]
+        if (e.flags & NATIVE_LIGHT) != 0u32 {
+            native = true
+            if (e.render & 16u32) == 0u32
+                || !(light.lumens >= 0.0f32 && light.lumens <= 200000.0f32)
+                || !(light.radius >= 0.1f32 && light.radius <= 100.0f32)
+                || !(light.scattering >= 0.0f32 && light.scattering <= 4.0f32)
+            {
+                return false
+            }
+        } else if light.lumens != 0.0f32 || light.radius != 0.0f32 || light.scattering != 0.0f32 || light.priority != 0u32 {
+            return false
+        }
+        let owner = p.members[i]
+        if (owner == 0u32) != (p.members[0u64] == 0u32) || (owner != 0u32 && p.emitter_salts[i] == 0u32) {
+            return false
+        }
+        for j in 0u64..i {
+            if p.members[j] == owner {
+                if p.member_seeds[j] != p.member_seeds[i]
+                    || ((p.emitters[j].flags ^ e.flags) & (FLAG_FIXED_SEED | FLAG_FIXED_QUALITY)) != 0u32
+                {
+                    return false
+                }
+            }
+        }
+        let fallback = e.render >> 16u32
+        if fallback != 0u32 {
+            let trail = e.flags >> 24u32
+            let fb_low = fallback & 63u32
+            if (fb_low != 1u32 && fb_low != 4u32) || (fallback & PFLAG_BREAK) != 0u32 || (fallback >> 12u32) > 5u32
+                || ((e.flags >> 5u32) & 3u32) > 2u32 || ((e.flags >> 16u32) & 255u32) > 100u32
+                || trail < 1u32 || trail > 100u32 || (trail < 100u32 && (fallback & 4u32) == 0u32)
+            {
+                return false
+            }
+        } else if (e.flags & (0xffff_0000u32 | 0x60u32)) != 0u32 {
+            return false
+        }
+        let scale_slot = (e.flags >> 8u32) & 255u32
+        let check_slots = [scale_slot, e.rate_param, e.width_param, e.tint_param, e.shape_scale_param]
+        for si in 0u64..5u64 {
+            let idx = check_slots[si]
+            if idx != 0u32 && (idx > p.param_count || p.param_members[idx.to_u64() - 1u64] != owner) {
+                return false
+            }
+        }
+        if scale_slot != 0u32 && p.params[scale_slot.to_u64() - 1u64].kind > 1u32 { return false }
+        if e.shape_scale_param != 0u32 {
+            let sp = p.params[e.shape_scale_param.to_u64() - 1u64]
+            if sp.kind > 3u32 || sp.min[0u64] < 0.0f32 { return false }
+        }
+        if e.key == 0u32 || e.capacity == 0u32 || e.first >= PLAN_MAX_SLOTS || e.capacity > PLAN_MAX_SLOTS - e.first
+            || e.point_count > 32u32 || e.shape > 8u32 || e.burst_count > 8u32 || e.event_count > 8u32 || e.module_count > 16u32
+            || !finite3(e.a) || !finite3(e.b) || !finite3(e.velocity) || !finite3(e.spread)
+            || !finite4(e.attributes) || !finite4(e.tint)
+            || !std.f32.is_finite(e.life) || !std.f32.is_finite(e.per_metre) || !std.f32.is_finite(e.radius)
+            || !std.f32.is_finite(e.rate) || !std.f32.is_finite(e.teleport) || !std.f32.is_finite(e.inherit)
+            || !std.f32.is_finite(e.width) || !std.f32.is_finite(e.stretch)
+            || !std.f32.is_finite(e.shape_scale) || !std.f32.is_finite(e.soft_fade_distance)
+            || e.life <= 0.0f32 || e.rate < 0.0f32 || e.per_metre < 0.0f32 || e.radius < 0.0f32
+            || e.width < 0.0f32 || e.stretch < 0.0f32 || e.shape_scale < 0.0f32 || e.soft_fade_distance < 0.0f32
+        {
+            return false
+        }
+        for prev in 0u64..i {
+            let r = p.emitters[prev]
+            if r.key == e.key || (e.first < r.first + r.capacity && r.first < e.first + e.capacity) {
+                return false
+            }
+        }
+        if (e.shape == 6u32 && e.point_count < 2u32)
+            || (e.shape == 7u32 && e.point_count == 0u32)
+            || (e.shape == 8u32 && (e.point_count < 3u32 || e.point_count % 3u32 != 0u32))
+        {
+            return false
+        }
+        let shape_slot = if v5 { p.choices.shapes[i] } else { 0u32 }
+        if shape_slot != 0u32 && e.shape < 6u32 { return false }
+        let .Some(shape_count) = plan_choices_count(p, shape_slot, owner, e.shape + 2u32) else { return false }
+        let shape_end = shape_count * e.point_count.to_u64()
+        if shape_end > 32u64 { return false }
+        let pts_row = p.points.view_of()[i * 32u64..(i + 1u64) * 32u64]
+        for j in 0u64..shape_end {
+            let pt = pts_row[j]
+            if !finite4(pt) { return false }
+            if e.shape >= 6u32 {
+                if pt[3u64] < 0.0f32 { return false }
+                if e.point_count > 0u32 && (j % e.point_count.to_u64()) > 0u64 && pt[3u64] < pts_row[j - 1u64][3u64] {
+                    return false
+                }
+            }
+        }
+        let in_birth = false
+        let charge: u32 = 0u32
+        for j in 0u64..e.module_count.to_u64() {
+            let m = e.modules[j]
+            if op_is_initializer(m.op) {
+                if m.op == OP_RESPONSE {
+                    if e.rate != 0.0f32 || e.per_metre != 0.0f32 || e.burst_count != 0u32 { return false }
+                    needs_parent = needs_parent | (1u32 << i.to_u32())
+                }
+                for prev in 0u64..j {
+                    if op_is_initializer(e.modules[prev].op) && e.modules[prev].param == m.param { return false }
+                }
+                if m.mode >= p.program_count { return false }
+                charge = charge + 8u32 + p.programs[m.mode.to_u64()].words[1u64]
+                if charge > max_credits { return false }
+                in_birth = true
+            } else if in_birth {
+                return false
+            }
+            let param_ok = if op_is_initializer(m.op) {
+                m.param != 0u32 && m.curve == 0u32
+            } else {
+                m.param == 0u32 || (m.param <= p.param_count && p.param_members[m.param.to_u64() - 1u64] == owner)
+            }
+            if m.op < OP_GRAVITY || m.op > OP_INSTANCE_ORBIT
+                || !finite4(m.a) || !finite4(m.b) || !param_ok || m.curve > p.curve_count
+                || (m.op >= OP_DRAG_CURVE && m.op <= OP_TEMPERATURE && m.curve == 0u32)
+            {
+                return false
+            }
+            if m.op >= OP_INSTANCE_GRAVITY {
+                if m.mode != 0u32 || m.curve != 0u32 { return false }
+                if (m.op == OP_INSTANCE_ORBIT || m.op == OP_INSTANCE_VORTEX) && v3_dot(v3_xyz(m.b), v3_xyz(m.b)) <= 1.0e-16f32 {
+                    return false
+                }
+            }
+            if v5 && m.curve != 0u32 {
+                let k = m.curve.to_u64() - 1u64
+                let kind = if m.op == OP_COLOR { KIND_GRADIENT } else { KIND_CURVE }
+                let .Some(cnt) = plan_choices_count(p, p.choices.curves[k], owner, kind) else { return false }
+                if k + cnt > p.curve_count.to_u64() { return false }
+            }
+            if m.op == OP_COLLIDE {
+                if !sdf_valid(m, pts_row, shape_end) { return false }
+                if v5 && (m.mode & COLL_SDF) != 0u32 {
+                    let first = ((m.mode >> COLL_GRID_SHIFT) & 31u32).to_u64()
+                    let .Some(cnt) = plan_choices_count(p, p.choices.fields[i * 32u64 + first], owner, KIND_DISTANCE_FIELD) else { return false }
+                    let dims = pts_row[first]
+                    let stride = 1u64 + ((dims[0u64] * dims[1u64] * dims[2u64]).to_u64() + 3u64) / 4u64
+                    if first + stride * cnt > 32u64 { return false }
+                    for idx in 1u64..cnt {
+                        let sample = m
+                        sample.mode = sample.mode + ((idx * stride).to_u32() << COLL_GRID_SHIFT)
+                        let d2 = pts_row[first + idx * stride]
+                        if d2[0u64] != dims[0u64] || d2[1u64] != dims[1u64] || d2[2u64] != dims[2u64] || d2[3u64] != dims[3u64]
+                            || !sdf_valid(sample, pts_row, shape_end)
+                        {
+                            return false
+                        }
+                    }
+                }
+            }
+            if (m.op == OP_CUSTOM || m.op == OP_BIRTH) && (m.mode >= p.program_count || context[m.mode.to_u64()]) {
+                return false
+            }
+            if m.op == OP_FOLLOW && e.point_count < 2u32 { return false }
+            if m.op == OP_FIELD {
+                let d0 = m.b[0u64]; let d1 = m.b[1u64]; let d2 = m.b[2u64]
+                if d0 < 1.0f32 || d0 > 32.0f32 || d0.to_u32().to_f32() != d0
+                    || d1 < 1.0f32 || d1 > 32.0f32 || d1.to_u32().to_f32() != d1
+                    || d2 < 1.0f32 || d2 > 32.0f32 || d2.to_u32().to_f32() != d2
+                    || m.a[3u64] <= 0.0f32
+                {
+                    return false
+                }
+                let cnt = (d0 * d1 * d2).to_u64()
+                let first = if m.mode > 0u32 { (m.mode - 1u32).to_u64() } else { 0u64 }
+                if m.mode == 0u32 {
+                    if cnt > e.point_count.to_u64() { return false }
+                } else {
+                    if first < shape_end || first > 32u64 || cnt > 32u64 - first { return false }
+                    for k in first..(first + cnt) { if !finite4(pts_row[k]) { return false } }
+                }
+                if v5 {
+                    let .Some(total) = plan_choices_count(p, p.choices.fields[i * 32u64 + first], owner, KIND_VECTOR_FIELD) else { return false }
+                    if first + cnt * total > 32u64 { return false }
+                    for k in first..(first + cnt * total) { if !finite4(pts_row[k]) { return false } }
+                }
+            }
+        }
+        for j in 0u64..e.event_count.to_u64() {
+            let r = e.events[j]
+            if r.target >= p.emitter_count || p.members[r.target.to_u64()] != owner
+                || r.count < 1u32 || r.count > 256u32 || !std.f32.is_finite(r.inherit)
+            {
+                return false
+            }
+            if r.on >= MODULE_EVENT {
+                if (p.magic != PLAN_EVENT_MAGIC && p.magic != PLAN_CHOICE_MAGIC)
+                    || r.on != MODULE_EVENT + j.to_u32()
+                    || !signal_valid(p, mut outputs, i, j)
+                {
+                    return false
+                }
+                named = true
+            }
+            reach[i] = reach[i] | (1u32 << r.target)
+        }
+    }
+
+    let all_targets: u32 = 0u32
+    for i in 0u64..ec { all_targets = all_targets | reach[i] }
+    if (needs_parent & (all_targets ^ 0xffff_ffffu32)) != 0u32 { return false }
+    for k in 0u64..ec {
+        for i in 0u64..ec {
+            if (reach[i] & (1u32 << k.to_u32())) != 0u32 {
+                reach[i] = reach[i] | reach[k]
+            }
+        }
+    }
+    for i in 0u64..ec {
+        if (reach[i] & (1u32 << i.to_u32())) != 0u32 { return false }
+    }
+    for i in ec..PLAN_EMITTERS {
+        let l = p.lights[i]
+        if l.lumens != 0.0f32 || l.radius != 0.0f32 || l.scattering != 0.0f32 || l.priority != 0u32 {
+            return false
+        }
+    }
+    named == p.has_events() && native == p.has_lights()
+}
+
+// ============================================================================
+// State Accessors, Receipts, Control Commands & Quality (`control.rs`, `receipts.rs`, `quality.rs`)
+// ============================================================================
+
+pub fn EngineState.ensure_slots(mut s: EngineState, slots: u64) {
+    while s.particles.len() < slots { s.particles.push(Particle.default()) }
+}
+
+@inline pub fn EngineState.slot_capacity(s: EngineState) -> u64 { s.particles.len() }
+@inline pub fn EngineState.instance_len(s: EngineState) -> u64 { s.instances.len() }
+@inline pub fn EngineState.queued(s: EngineState) -> u32 { s.count }
+
+pub fn EngineState.stats(s: EngineState, emitter: u64) -> EmitterStats {
+    if emitter < PLAN_EMITTERS { s.emitters[emitter] } else { EmitterStats.default() }
+}
+
+pub fn EngineState.inspect(s: EngineState, handle: u32) -> Option<Instance> {
+    if handle == 0u32 { return .None }
+    let idx = handle_index(handle)
+    if idx >= s.instances.len() { return .None }
+    let inst = s.instances[idx]
+    if inst.handle == handle && inst.active() { .Some(inst) } else { .None }
+}
+
+pub fn EngineState.particle(s: EngineState, plan: Plan, emitter: u64, pos: u64) -> Option<Particle> {
+    if emitter >= plan.emitter_count.to_u64() { return .None }
+    if pos >= s.emitters[emitter].live.to_u64() { return .None }
+    let e = plan.emitters[emitter]
+    let idx = ring_slot(e, s.heads[emitter], pos.to_u32())
+    if idx >= s.particles.len() { return .None }
+    .Some(s.particles[idx])
+}
+
+pub fn EngineState.event(s: EngineState, p: Plan, i: u64) -> Option<EventView> {
+    let q = if (s.side & 1u32) == 0u32 { s.pending0.view_of() } else { s.pending1.view_of() }
+    if i >= q.len() { return .None }
+    let row = q[i]
+    let src = row.parent_emitter.to_u64()
+    let name = if row.event >= MODULE_EVENT {
+        p.signals[src * 8u64 + (row.event - MODULE_EVENT).to_u64()].key
+    } else {
+        0u32
+    }
+    .Some(EventView {
+        kind: if row.event < MODULE_EVENT { row.event } else { MODULE_EVENT }
+        name
+        emitted: row.tick
+        ordinal: row.ordinal
+        handle: row.handle
+        source: p.emitters[src].key
+        target: p.emitters[row.target.to_u64()].key
+        count: row.count
+        parent: row.parent
+        position: row.point
+        normal: row.normal
+        velocity: row.velocity
+        tint: row.tint
+        attributes: row.attrs
+    })
+}
+
+pub fn EngineState.remember_receipt(mut s: EngineState, r: Receipt) -> bool {
+    if s.receipts.len() < ENGINE_REQUESTS {
+        s.receipts.push(r)
+        s.next_receipt = (s.receipts.len() % ENGINE_REQUESTS).to_u32()
+        return true
+    }
+    let cap = s.receipts.len()
+    for _ in 0u64..cap {
+        let at = s.next_receipt.to_u64() % cap
+        s.next_receipt = ((at + 1u64) % cap).to_u32()
+        if s.receipts[at].status != STATUS_QUEUED {
+            s.receipts[at] = r
+            return true
+        }
+    }
+    if cap >= ENGINE_MAX_REQUESTS { return false }
+    s.receipts.push(r)
+    s.next_receipt = 0u32
+    true
+}
+
+pub fn EngineState.receipt(s: EngineState, id: u32) -> Receipt {
+    if id != 0u32 {
+        for i in 0u64..s.receipts.len() {
+            if s.receipts[i].id == id {
+                let res = s.receipts[i]
+                if s.inspect(res.handle) is .None { res.status = STATUS_EXPIRED }
+                return res
+            }
+        }
+        for i in 0u64..s.instances.len() {
+            let inst = s.instances[i]
+            if inst.active() && inst.request == id {
+                let r = Receipt.default()
+                r.id = id; r.handle = inst.handle; r.status = STATUS_ACCEPTED; r.kind = RECEIPT_PLAY
+                return r
+            }
+        }
+    }
+    let r = Receipt.default()
+    r.id = id; r.status = STATUS_MISSING
+    r
+}
+
+priv fn EngineState.recorded(s: EngineState, id: u32, kind: u32, handle: u32) -> Option<Reply> {
+    if id == 0u32 { return .Some(make_reply(0u32, STATUS_REJECTED)) }
+    let r = s.receipt(id)
+    if r.status == STATUS_MISSING { return .None }
+    let status = if r.kind != kind || (handle != 0u32 && r.handle != handle) {
+        STATUS_REJECTED
+    } else if r.status == STATUS_EXPIRED {
+        STATUS_EXPIRED
+    } else {
+        STATUS_DUPLICATE
+    }
+    .Some(make_reply(r.handle, status))
+}
+
+pub fn EngineState.cancel_requests(mut s: EngineState, handle: u32) {
+    for i in 0u64..s.receipts.len() {
+        if s.receipts[i].handle == handle && s.receipts[i].status == STATUS_QUEUED {
+            let r = s.receipts[i]
+            r.dropped = r.requested
+            r.status = STATUS_REJECTED
+            r.applied_tick = s.tick
+            s.receipts[i] = r
+        }
+    }
+}
+
+pub fn EngineState.resolve_bursts(mut s: EngineState, handle: u32, e: PlanEmitter, total: u32, admitted: u32) {
+    let first = if (e.flags & EFLAG_REPLACE) != 0u32 { total - admitted } else { 0u32 }
+    for i in 0u64..s.receipts.len() {
+        let r = s.receipts[i]
+        if r.status != STATUS_QUEUED || r.handle != handle || r.emitter != e.key { continue }
+        r.applied_tick = s.tick
+        let end = if first + admitted < r.offset + r.requested { first + admitted } else { r.offset + r.requested }
+        let start = if first > r.offset { first } else { r.offset }
+        r.admitted = sat_sub_u32(end, start)
+        r.dropped = r.requested - r.admitted
+        r.status = if r.dropped == 0u32 { STATUS_ACCEPTED } else if r.admitted == 0u32 { STATUS_FULL } else { STATUS_PARTIAL }
+        s.receipts[i] = r
+    }
+}
+
+@deterministic
+pub fn instance_seed(p: Plan, first: u64, seed: u32) -> u32 {
+    let base = if p.members[first] == 0u32 { p.seed } else { p.member_seeds[first] }
+    if (p.emitters[first].flags & FLAG_FIXED_SEED) != 0u32 { base } else { base ^ vfx_hash(seed) }
+}
+
+pub fn EngineState.relocate(mut s: EngineState, src: u64, dst: u64) {
+    if dst != src {
+        let retired = s.particles[dst].id
+        s.particles[dst] = s.particles[src]
+        s.particles[src].id = retired
+    }
+}
+
+pub fn EngineState.clear_instance(mut s: EngineState, p: Plan, handle: u32) {
+    let ec = p.emitter_count.to_u64()
+    for i in 0u64..ec {
+        let e = p.emitters[i]
+        let kept: u32 = 0u32
+        let head = s.heads[i]
+        let live = s.emitters[i].live
+        for j in 0u32..live {
+            let src = ring_slot(e, head, j)
+            if s.particles[src].handle != handle {
+                s.relocate(src, ring_slot(e, head, kept))
+                kept += 1u32
+            }
+        }
+        s.emitters[i].deaths = sat_add_u32(s.emitters[i].deaths, live - kept)
+        s.emitters[i].live = kept
+    }
+    if (s.side & 1u32) == 0u32 {
+        let kept: u64 = 0u64
+        for k in 0u64..s.pending0.len() {
+            let ev = s.pending0[k]
+            if ev.handle != handle {
+                s.pending0[kept] = ev
+                kept += 1u64
+            } else {
+                s.emitters[ev.target.to_u64()].queued = sat_sub_u32(s.emitters[ev.target.to_u64()].queued, ev.count)
+            }
+        }
+        s.pending0.truncate(kept)
+        s.count = kept.to_u32()
+    } else {
+        let kept: u64 = 0u64
+        for k in 0u64..s.pending1.len() {
+            let ev = s.pending1[k]
+            if ev.handle != handle {
+                s.pending1[kept] = ev
+                kept += 1u64
+            } else {
+                s.emitters[ev.target.to_u64()].queued = sat_sub_u32(s.emitters[ev.target.to_u64()].queued, ev.count)
+            }
+        }
+        s.pending1.truncate(kept)
+        s.count = kept.to_u32()
+    }
+    let idx = handle_index(handle)
+    if idx < s.instances.len() { s.instances[idx].phase = 0u32 }
+}
+
+priv fn EngineState.start_inner(
+    mut s: EngineState,
+    p: Plan,
+    effect: u32,
+    request: u32,
+    seed: u32,
+    position: [f32; 3],
+    owner: u32,
+    priority: u32,
+) -> Reply {
+    if priority > 255u32 { return make_reply(0u32, STATUS_REJECTED) }
+    if s.recorded(request, RECEIPT_PLAY, 0u32) is .Some(r) { return r }
+    if !finite3(position) || s.fault != 0u32 || !plan_valid(p) { return make_reply(0u32, STATUS_REJECTED) }
+    let first_opt: i64 = -1i64
+    for i in 0u64..p.emitter_count.to_u64() {
+        if p.members[i] == effect { first_opt = i.to_i64(); break }
+    }
+    if first_opt < 0i64 { return make_reply(0u32, STATUS_REJECTED) }
+    let first = first_opt.to_u64()
+
+    // Find free slot or evict least-significant eligible instance
+    let ix: u64 = 0u64
+    let evict_handle: u32 = 0u32
+    let found_free = false
+    for i in 0u64..s.instances.len() {
+        if !s.instances[i].active() { ix = i; found_free = true; break }
+    }
+    if !found_free {
+        if s.instances.len() < ENGINE_INSTANCES {
+            ix = s.instances.len()
+        } else {
+            let best_ix: i64 = -1i64
+            let best_lc: u32 = 99u32
+            let best_pr: u32 = 999u32
+            let best_ti: u32 = 999u32
+            let best_sc: u32 = 0xffff_ffffu32
+            let best_gn: u32 = 0xffff_ffffu32
+            for i in 0u64..s.instances.len() {
+                let inst = s.instances[i]
+                if !inst.active() { continue }
+                if inst.phase == PHASE_PLAYING && inst.quality.priority() > priority { continue }
+                let lc: u32 = if inst.phase == PHASE_FADING { 0u32 } else if inst.phase == PHASE_DRAINING { 1u32 } else { 2u32 }
+                let pr = inst.quality.priority()
+                let ti = inst.quality.tier
+                let sc: u32 = if std.f32.is_finite(inst.quality.score) && inst.quality.score >= 0.0f32 {
+                    std.f32.to_bits(inst.quality.score)
+                } else { 0u32 }
+                let gn = inst.handle >> 8u32
+                let better = best_ix < 0i64
+                    || lc < best_lc
+                    || (lc == best_lc && (pr < best_pr
+                        || (pr == best_pr && (ti < best_ti
+                            || (ti == best_ti && (sc < best_sc || (sc == best_sc && gn < best_gn)))))))
+                if better {
+                    best_ix = i.to_i64(); best_lc = lc; best_pr = pr; best_ti = ti; best_sc = sc; best_gn = gn
+                }
+            }
+            if best_ix < 0i64 { return make_reply(0u32, STATUS_FULL) }
+            ix = best_ix.to_u64()
+            evict_handle = s.instances[ix].handle
+        }
+    }
+    if s.generation >= 0x00ff_ffffu32 { return make_reply(0u32, STATUS_FULL) }
+    let handle = ((s.generation + 1u32) << 8u32) | ((ix.to_u32() + 1u32) & 255u32)
+    let rec = Receipt.default()
+    rec.id = request; rec.handle = handle; rec.kind = RECEIPT_PLAY
+    rec.status = STATUS_ACCEPTED; rec.applied_tick = s.tick
+    if !s.remember_receipt(rec) { return make_reply(0u32, STATUS_FULL) }
+    s.ensure_slots(p.total_slots().to_u64())
+    if evict_handle != 0u32 {
+        s.cancel_requests(evict_handle)
+        s.clear_instance(p, evict_handle)
+    }
+    s.generation += 1u32
+    let v = Instance.default()
+    v.handle = handle; v.request = request; v.effect = effect
+    v.seed = instance_seed(p, first, seed)
+    v.owner = owner; v.phase = PHASE_PLAYING; v.reset = 1u32; v.offset = position
+    v.current = Anchor.world(); v.previous = Anchor.world()
+    v.current.position = position; v.previous.position = position
+    for i in 0u64..p.param_count.to_u64() {
+        v.params[i] = p.params[i].default_val
+        v.targets[i] = p.params[i].default_val
+    }
+    for i in 0u64..PLAN_EMITTERS { v.schedule[i].trail_break = 1u32 }
+    let configured = (if (p.emitters[first].flags & FLAG_FIXED_QUALITY) != 0u32 { 2u32 } else { 0u32 }) | (priority << 24u32)
+    v.quality = Quality { configured, tier: 3u32, multiplier: 1.0f32, score: 0.0f32, denied: 0u32, changes: 0u32 }
+    if ix == s.instances.len() { s.instances.push(v) } else { s.instances[ix] = v }
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.play(mut s: EngineState, p: Plan, request: u32, seed: u32, position: [f32; 3], owner: u32) -> Reply {
+    s.start_inner(p, 0u32, request, seed, position, owner, 0u32)
+}
+
+pub fn EngineState.start(mut s: EngineState, p: Plan, effect: u32, request: u32, seed: u32, position: [f32; 3], owner: u32) -> Reply {
+    s.start_inner(p, effect, request, seed, position, owner, 0u32)
+}
+
+pub fn EngineState.start_priority_slice(
+    mut s: EngineState,
+    p: Plan,
+    effect: u32,
+    request: u32,
+    seed: u32,
+    position: [f32; 3],
+    owner: u32,
+    priority: u32,
+    overrides: [(u32, [f32; 4])],
+) -> Reply {
+    if priority > 255u32 || overrides.len() > 16u64 || p.param_count > 16u32 {
+        return make_reply(0u32, STATUS_REJECTED)
+    }
+    let slots = [0u64; 16]
+    for j in 0u64..overrides.len() {
+        let (key, val) = overrides[j]
+        let .Some(k) = param_index(p, key) else { return make_reply(0u32, STATUS_REJECTED) }
+        let d = p.params[k]
+        if p.param_members[k] != effect || d.binding != 0u32 || !param_acceptable(d, val) {
+            return make_reply(0u32, STATUS_REJECTED)
+        }
+        for prev in 0u64..j {
+            let (pk, _) = overrides[prev]
+            if pk == key { return make_reply(0u32, STATUS_REJECTED) }
+        }
+        slots[j] = k
+    }
+    let ans = s.start_inner(p, effect, request, seed, position, owner, priority)
+    if ans.status == STATUS_ACCEPTED {
+        let idx = handle_index(ans.handle)
+        for j in 0u64..overrides.len() {
+            let (_, val) = overrides[j]
+            s.instances[idx].params[slots[j]] = val
+            s.instances[idx].targets[slots[j]] = val
+        }
+    }
+    ans
+}
+
+pub fn EngineState.start_set_slice(
+    mut s: EngineState,
+    p: Plan,
+    effect: u32,
+    request: u32,
+    seed: u32,
+    position: [f32; 3],
+    owner: u32,
+    overrides: [(u32, [f32; 4])],
+) -> Reply {
+    s.start_priority_slice(p, effect, request, seed, position, owner, 0u32, overrides)
+}
+
+pub fn EngineState.choose(mut s: EngineState, p: Plan, handle: u32, key: u32, choice: u32) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let .Some(k) = param_index(p, key) else { return make_reply(handle, STATUS_REJECTED) }
+    let names = p.names_slice(k)
+    let found: i64 = -1i64
+    for i in 0u64..names.len() {
+        if names[i][0u64] == choice {
+            if found >= 0i64 { return make_reply(handle, STATUS_REJECTED) }
+            found = i.to_i64()
+        }
+    }
+    if found < 0i64 { return make_reply(handle, STATUS_REJECTED) }
+    s.set(p, handle, key, [found.to_f32(), 0.0f32, 0.0f32, 0.0f32])
+}
+
+pub fn EngineState.set(mut s: EngineState, p: Plan, handle: u32, key: u32, value: [f32; 4]) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let .Some(j) = param_index(p, key) else { return make_reply(handle, STATUS_REJECTED) }
+    let idx = handle_index(handle)
+    let d = p.params[j]
+    if p.param_members[j] != s.instances[idx].effect || d.binding != 0u32 || !param_acceptable(d, value) {
+        return make_reply(handle, STATUS_REJECTED)
+    }
+    s.instances[idx].targets[j] = value
+    if d.smooth == 0.0f32 || (d.kind >= 1u32 && d.kind <= 3u32) {
+        s.instances[idx].params[j] = value
+    }
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.burst(mut s: EngineState, p: Plan, handle: u32, request: u32, key: u32, count: u32) -> Reply {
+    if s.recorded(request, RECEIPT_BURST, handle) is .Some(r) { return r }
+    let .Some(v) = s.inspect(handle) else { return make_reply(handle, STATUS_EXPIRED) }
+    let .Some(j) = emitter_index(p, key) else { return make_reply(handle, STATUS_REJECTED) }
+    let limit = birth_budget(p)
+    if count == 0u32 || count > limit || v.phase != PHASE_PLAYING || p.members[j] != v.effect || requires_event(p.emitters[j]) {
+        return make_reply(handle, STATUS_REJECTED)
+    }
+    let n = v.schedule[j].burst
+    if n > limit - count { return make_reply(handle, STATUS_FULL) }
+    let rec = Receipt.default()
+    rec.id = request; rec.handle = handle; rec.kind = RECEIPT_BURST; rec.status = STATUS_QUEUED
+    rec.emitter = key; rec.requested = count; rec.offset = n
+    if !s.remember_receipt(rec) { return make_reply(handle, STATUS_FULL) }
+    s.instances[handle_index(handle)].schedule[j].burst += count
+    make_reply(handle, STATUS_QUEUED)
+}
+
+pub fn EngineState.socket(mut s: EngineState, handle: u32, owner: u32, sock: Socket, offset: [f32; 3]) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    if owner == 0u32 || !finite3(offset) { return make_reply(handle, STATUS_REJECTED) }
+    let idx = handle_index(handle)
+    s.instances[idx].offset = offset
+    s.instances[idx].owner = owner
+    s.instances[idx].socket = sock
+    s.instances[idx].skin = Skin.default()
+    s.instances[idx].reset = 1u32
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.attach(mut s: EngineState, handle: u32, owner: u32, offset: [f32; 3]) -> Reply {
+    s.socket(handle, owner, Socket.default(), offset)
+}
+
+pub fn EngineState.skin(mut s: EngineState, handle: u32, owner: u32, sock: Socket, sk: Skin, position: [f32; 3]) -> Reply {
+    if !sk.valid() || sock.part == 0u32 { return make_reply(handle, STATUS_REJECTED) }
+    let res = s.socket(handle, owner, sock, position)
+    if res.status == STATUS_ACCEPTED {
+        s.instances[handle_index(handle)].skin = sk
+    }
+    res
+}
+
+pub fn EngineState.detach(mut s: EngineState, handle: u32) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let idx = handle_index(handle)
+    if s.instances[idx].owner != 0u32 {
+        if s.instances[idx].attachment_status != 0u32 || s.instances[idx].ticks == 0u32 {
+            return make_reply(handle, STATUS_MISSING)
+        }
+        s.instances[idx].owner = 0u32
+        s.instances[idx].offset = s.instances[idx].current.position
+        s.instances[idx].socket = Socket.default()
+        s.instances[idx].skin = Skin.default()
+        s.instances[idx].reset = 1u32
+    }
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.place(mut s: EngineState, handle: u32, position: [f32; 3]) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let idx = handle_index(handle)
+    if !finite3(position) || s.instances[idx].owner != 0u32 { return make_reply(handle, STATUS_REJECTED) }
+    s.instances[idx].offset = position
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.pause(mut s: EngineState, handle: u32) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    s.instances[handle_index(handle)].paused = 1u32
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.resume(mut s: EngineState, handle: u32) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let idx = handle_index(handle)
+    if s.instances[idx].paused != 0u32 && s.instances[idx].reset == 0u32 {
+        s.instances[idx].reset = 2u32 // RESUMING
+    }
+    s.instances[idx].paused = 0u32
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.surface(mut s: EngineState, handle: u32, surf: Surface) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let idx = handle_index(handle)
+    let v = s.instances[idx]
+    if !finite3(surf.point) || !finite3(surf.normal) || !finite3(surf.velocity)
+        || (surf.wet != 0u32 && surf.normal[1u64] <= 1.0e-6f32)
+        || (v.has_surface != 0u32 && surf.tick < v.surface.tick)
+    {
+        return make_reply(handle, STATUS_REJECTED)
+    }
+    let norm_surf = surf
+    norm_surf.normal = v3_unit(surf.normal)
+    s.instances[idx].surface = norm_surf
+    s.instances[idx].has_surface = 1u32
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.stop(mut s: EngineState, p: Plan, handle: u32, mode: u32, fade_ticks: u32) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    if mode != STOP_CLEAR && mode != STOP_DRAIN && (mode != STOP_FADE || fade_ticks == 0u32) {
+        return make_reply(handle, STATUS_REJECTED)
+    }
+    s.cancel_requests(handle)
+    if mode == STOP_CLEAR {
+        s.clear_instance(p, handle)
+        return make_reply(handle, STATUS_ACCEPTED)
+    }
+    let idx = handle_index(handle)
+    s.instances[idx].paused = 0u32
+    s.instances[idx].phase = if mode == STOP_DRAIN { PHASE_DRAINING } else { PHASE_FADING }
+    s.instances[idx].fade_total = fade_ticks
+    s.instances[idx].fade_left = fade_ticks
+    for i in 0u64..PLAN_EMITTERS { s.instances[idx].schedule[i].burst = 0u32 }
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.priority(mut s: EngineState, handle: u32, priority: u32) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    if priority > 255u32 { return make_reply(handle, STATUS_REJECTED) }
+    let idx = handle_index(handle)
+    let cfg = s.instances[idx].quality.configured
+    s.instances[idx].quality.configured = (cfg & (QUALITY_PRIORITY_MASK ^ 0xffff_ffffu32)) | (priority << 24u32)
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.comfort(mut s: EngineState, handle: u32, reduced: bool) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let idx = handle_index(handle)
+    let cfg = s.instances[idx].quality.configured
+    let bit = if reduced { QUALITY_REDUCED_BIT } else { 0u32 }
+    s.instances[idx].quality.configured = (cfg & (QUALITY_REDUCED_BIT ^ 0xffff_ffffu32)) | bit
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+pub fn EngineState.quality(mut s: EngineState, handle: u32, policy: Policy) -> Reply {
+    if s.inspect(handle) is .None { return make_reply(handle, STATUS_EXPIRED) }
+    let .Some(score) = policy.compute_score() else { return make_reply(handle, STATUS_REJECTED) }
+    let idx = handle_index(handle)
+    let q = s.instances[idx].quality
+    if (q.configured & QUALITY_POLICY_MASK) == 2u32 { return make_reply(handle, STATUS_REJECTED) }
+    let t = q.tier.to_u64()
+    let h = if (q.configured & QUALITY_POLICY_MASK) == 0u32 { 0.0f32 } else { policy.hysteresis }
+    while t < 3u64 && score >= policy.thresholds[t] * (1.0f32 + h) { t += 1u64 }
+    while t > 0u64 && score < policy.thresholds[t - 1u64] * (1.0f32 - h) { t -= 1u64 }
+    if t != q.tier.to_u64() { q.changes = sat_add_u32(q.changes, 1u32) }
+    q.tier = t.to_u32()
+    q.configured = (q.configured & (QUALITY_POLICY_MASK ^ 0xffff_ffffu32)) | 1u32
+    q.multiplier = policy.rates[t]
+    q.score = score
+    s.instances[idx].quality = q
+    make_reply(handle, STATUS_ACCEPTED)
+}
+
+// ============================================================================
+// Atomic Hot-Reload Reconfiguration (`engine/transition.rs`)
+// ============================================================================
+
+pub const TR_NO_PREVIOUS_INPUT: u32 = 1u32
+pub const TR_BAD_PLAN: u32          = 2u32
+pub const TR_BAD_STATE: u32         = 3u32
+pub const TR_SYSTEM_CHANGED: u32    = 4u32
+pub const TR_EFFECT_MISSING: u32    = 5u32
+pub const TR_CONTROL_MISSING: u32   = 6u32
+pub const TR_CONTROL_CHANGED: u32   = 7u32
+pub const TR_ENUM_UNVERIFIABLE: u32 = 8u32
+pub const TR_OUT_OF_RANGE: u32      = 9u32
+pub const TR_CHOICE_REMOVED: u32    = 10u32
+
+@derive(Copy, Eq, Show)
+pub struct TransitionReport {
+    pub status: u32
+    pub reason: u32
+    pub tick: u32
+    pub failed_handle: u32
+    pub failed_key: u32
+    pub kept_instances: u32
+    pub paused_instances: u32
+    pub kept_parameters: u32
+    pub initialized_parameters: u32
+    pub snapped_parameters: u32
+    pub cleared_particles: u32
+    pub cleared_groups: u32
+    pub cleared_child_requests: u32
+    pub cancelled_bursts: u32
+    pub cancelled_births: u32
+}
+
+pub fn TransitionReport.default() -> TransitionReport {
+    TransitionReport {
+        status: 0u32, reason: 0u32, tick: 0u32, failed_handle: 0u32, failed_key: 0u32,
+        kept_instances: 0u32, paused_instances: 0u32, kept_parameters: 0u32,
+        initialized_parameters: 0u32, snapped_parameters: 0u32, cleared_particles: 0u32,
+        cleared_groups: 0u32, cleared_child_requests: 0u32, cancelled_bursts: 0u32, cancelled_births: 0u32,
+    }
+}
+
+pub fn TransitionReport.rejected(tick: u32, reason: u32, handle: u32, key: u32) -> TransitionReport {
+    let r = TransitionReport.default()
+    r.status = STATUS_REJECTED; r.tick = tick; r.reason = reason
+    r.failed_handle = handle; r.failed_key = key
+    r
+}
+
+@derive(Copy)
+priv struct PreparedControls {
+    pub current: [[f32; 4]; 16]
+    pub targets: [[f32; 4]; 16]
+    pub fixed_quality: bool
+}
+
+priv fn PreparedControls.default() -> PreparedControls {
+    PreparedControls { current: [[0.0f32; 4]; 16], targets: [[0.0f32; 4]; 16], fixed_quality: false }
+}
+
+priv fn locate_choice_identity(p: Plan, slot: u64, id: [u32; 3]) -> Option<f32> {
+    let nms = p.names_slice(slot)
+    let found: i64 = -1i64
+    for i in 0u64..nms.len() {
+        let cur = nms[i]
+        if cur[0u64] == id[0u64] {
+            if cur[1u64] != id[1u64] || cur[2u64] != id[2u64] || found >= 0i64 { return .None }
+            found = i.to_i64()
+        }
+    }
+    if found >= 0i64 { .Some(found.to_f32()) } else { .None }
+}
+
+priv fn vec4_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+pub fn EngineState.reconfigure(mut s: EngineState, previous: Plan, next: Plan) -> TransitionReport {
+    if !plan_valid(previous) || !plan_valid(next) {
+        return TransitionReport.rejected(s.tick, TR_BAD_PLAN, 0u32, 0u32)
+    }
+    let cur_q_len = if (s.side & 1u32) == 0u32 { s.pending0.len() } else { s.pending1.len() }
+    let rmax = if s.receipts.len() > ENGINE_REQUESTS { s.receipts.len() } else { ENGINE_REQUESTS }
+    if s.fault != 0u32 || s.side > 1u32 || s.count.to_u64() != cur_q_len
+        || s.count.to_u64() > ENGINE_MAX_EVENT_GROUPS || s.next_receipt.to_u64() > rmax
+        || s.generation > 0x00ff_ffffu32
+    {
+        return TransitionReport.rejected(s.tick, TR_BAD_STATE, 0u32, 0u32)
+    }
+    let report = TransitionReport.default()
+    report.status = STATUS_ACCEPTED
+    report.tick = s.tick
+    let controls = Vec.filled<PreparedControls>(s.instances.len(), PreparedControls.default())
+
+    for ix in 0u64..s.instances.len() {
+        let v = s.instances[ix]
+        if !v.active() { continue }
+        if (v.handle >> 8u32) == 0u32 || handle_index(v.handle) != ix || (v.handle >> 8u32) > s.generation
+            || v.request == 0u32 || v.paused > 1u32
+            || (v.phase != PHASE_PLAYING && v.phase != PHASE_DRAINING && v.phase != PHASE_FADING)
+        {
+            return TransitionReport.rejected(s.tick, TR_BAD_STATE, v.handle, 0u32)
+        }
+        if previous.key == 0u32 || previous.key != next.key {
+            return TransitionReport.rejected(s.tick, TR_SYSTEM_CHANGED, v.handle, previous.key)
+        }
+        if !members_contains(previous, previous.emitter_count.to_u64(), v.effect) {
+            return TransitionReport.rejected(s.tick, TR_BAD_STATE, v.handle, v.effect)
+        }
+        let first_next: i64 = -1i64
+        for ei in 0u64..next.emitter_count.to_u64() {
+            if next.members[ei] == v.effect { first_next = ei.to_i64(); break }
+        }
+        if first_next < 0i64 {
+            return TransitionReport.rejected(s.tick, TR_EFFECT_MISSING, v.handle, v.effect)
+        }
+        let c = PreparedControls.default()
+        c.fixed_quality = (next.emitters[first_next.to_u64()].flags & FLAG_FIXED_QUALITY) != 0u32
+        for i in 0u64..next.param_count.to_u64() {
+            c.current[i] = next.params[i].default_val
+            c.targets[i] = next.params[i].default_val
+            if next.param_members[i] == v.effect { report.initialized_parameters += 1u32 }
+        }
+        for i in 0u64..previous.param_count.to_u64() {
+            if previous.param_members[i] != v.effect { continue }
+            let old = previous.params[i]
+            let .Some(j) = param_index(next, old.key) else {
+                if old.binding != 0u32 { continue }
+                return TransitionReport.rejected(s.tick, TR_CONTROL_MISSING, v.handle, old.key)
+            }
+            let nw = next.params[j]
+            if next.param_members[j] != v.effect || old.kind != nw.kind || old.binding != nw.binding {
+                return TransitionReport.rejected(s.tick, TR_CONTROL_CHANGED, v.handle, old.key)
+            }
+            if old.binding != 0u32 { continue }
+            let cur_v = v.params[i]
+            let tgt_v = v.targets[i]
+            if kind_is_named(old.kind) {
+                let old_names = previous.names_slice(i)
+                let new_names = next.names_slice(j)
+                if old_names.len() == 0u64 || new_names.len() == 0u64 {
+                    return TransitionReport.rejected(s.tick, TR_ENUM_UNVERIFIABLE, v.handle, old.key)
+                }
+                if !param_acceptable(old, cur_v) || !param_acceptable(old, tgt_v) {
+                    return TransitionReport.rejected(s.tick, TR_BAD_STATE, v.handle, old.key)
+                }
+                let .Some(mapped_c) = locate_choice_identity(next, j, old_names[cur_v[0u64].to_u64()]) else {
+                    return TransitionReport.rejected(s.tick, TR_CHOICE_REMOVED, v.handle, old.key)
+                }
+                let .Some(mapped_t) = locate_choice_identity(next, j, old_names[tgt_v[0u64].to_u64()]) else {
+                    return TransitionReport.rejected(s.tick, TR_CHOICE_REMOVED, v.handle, old.key)
+                }
+                cur_v[0u64] = mapped_c
+                tgt_v[0u64] = mapped_t
+            }
+            if !param_acceptable(nw, cur_v) || !param_acceptable(nw, tgt_v) {
+                return TransitionReport.rejected(s.tick, TR_OUT_OF_RANGE, v.handle, old.key)
+            }
+            c.targets[j] = tgt_v
+            if nw.smooth == 0.0f32 && !vec4_eq(cur_v, tgt_v) {
+                report.snapped_parameters += 1u32
+                c.current[j] = tgt_v
+            } else {
+                c.current[j] = cur_v
+            }
+            report.kept_parameters += 1u32
+            report.initialized_parameters -= 1u32
+        }
+        controls[ix] = c
+        report.kept_instances += 1u32
+        report.paused_instances += v.paused
+    }
+
+    // Commit atomically
+    report.cleared_groups = s.count
+    let q_slice = if (s.side & 1u32) == 0u32 { s.pending0.view_of() } else { s.pending1.view_of() }
+    for k in 0u64..s.count.to_u64() {
+        report.cleared_child_requests = sat_add_u32(report.cleared_child_requests, q_slice[k].count)
+    }
+    for ei in 0u64..PLAN_EMITTERS {
+        report.cleared_particles = sat_add_u32(report.cleared_particles, s.emitters[ei].live)
+    }
+    for i in 0u64..s.receipts.len() {
+        if s.receipts[i].status == STATUS_QUEUED {
+            let r = s.receipts[i]
+            r.status = STATUS_REJECTED; r.applied_tick = s.tick; r.dropped = r.requested
+            s.receipts[i] = r
+            report.cancelled_bursts += 1u32
+            report.cancelled_births = sat_add_u32(report.cancelled_births, r.requested)
+        }
+    }
+    for ix in 0u64..s.instances.len() {
+        if s.instances[ix].active() {
+            let v = s.instances[ix]
+            let c = controls[ix]
+            v.params = c.current; v.targets = c.targets
+            v.previous = v.current; v.reset = 1u32
+            v.ticks = 0u32; v.live = 0u32; v.pending = 0u32; v.distance = 0.0f32; v.speed = 0.0f32
+            v.surface = Surface.default(); v.has_surface = 0u32
+            for si in 0u64..PLAN_EMITTERS {
+                let sc = Schedule.default(); sc.trail_break = 1u32
+                v.schedule[si] = sc
+            }
+            if c.fixed_quality || (v.quality.configured & 3u32) == 2u32 {
+                let reduced = v.quality.reduced()
+                let prio = v.quality.priority()
+                v.quality = Quality {
+                    configured: (prio << 24u32) | ((if reduced { 1u32 } else { 0u32 }) << 8u32) | ((if c.fixed_quality { 1u32 } else { 0u32 }) << 1u32),
+                    tier: 3u32, multiplier: 1.0f32, score: 0.0f32, denied: 0u32, changes: 0u32,
+                }
+            }
+            v.quality.denied = 0u32
+            v.quality.changes = 0u32
+            s.instances[ix] = v
+        } else {
+            s.instances[ix] = Instance.default()
+        }
+    }
+    s.budget = 0u32; s.lookup_budget = 0u32; s.side = 0u32; s.count = 0u32
+    for i in 0u64..PLAN_EMITTERS {
+        s.emitters[i] = EmitterStats.default()
+        s.heads[i] = 0u32
+        s.scene_casts[i] = [0u32, 0u32]
+    }
+    s.pending0.clear()
+    s.pending1.clear()
+    s.ensure_slots(next.total_slots().to_u64())
+    for i in 0u64..s.particles.len() {
+        let keep_id = s.particles[i].id
+        let blank = Particle.default()
+        blank.id = keep_id
+        s.particles[i] = blank
+    }
+    report
+}

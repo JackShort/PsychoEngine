@@ -1,0 +1,668 @@
+/// Distributed 12-column flotation and hydrodynamics (`ocean.Hull` vessels + detached `ocean.Piece`).
+/// 1:1 port of `plugins/ocean/src/hydro.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, `--fp-strict`).
+namespace pe_ocean
+
+pub const HYDRO_COLS: u64 = 12u64
+pub const HYDRO_MIN_AREA: f32 = 1.0e-8f32
+priv const FRAC_1_SQRT_2: f32 = 0.707106781186547524400844362104849039f32
+
+@derive(Copy, Eq, Show)
+pub struct HullEntry {
+    pub config: HullComponent
+    pub diag: HullDiagnostics
+}
+
+pub fn HullEntry.new(config: HullComponent) -> HullEntry {
+    HullEntry { config, diag: HullDiagnostics.zero() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PieceEntry {
+    pub config: PieceComponent
+    pub diag: PieceDiagnostics
+}
+
+pub fn PieceEntry.new(config: PieceComponent) -> PieceEntry {
+    PieceEntry { config, diag: PieceDiagnostics.zero() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StepFrame {
+    pub dt: f32
+    pub gravity: [f32; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Wrench {
+    pub force: [f32; 3]
+    pub torque: [f32; 3]
+}
+
+@derive(Eq, Show)
+pub struct NamedWrench {
+    pub id: str
+    pub wrench: Wrench
+}
+
+@derive(Eq)
+pub struct HydroBodyView {
+    pub owner: u64
+    pub kind: BodyKind
+    pub enabled: bool
+    pub shape: HydroShape
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub mass: f32
+    pub gravity_scale: f32
+    pub center_of_mass: [f32; 3]
+    pub inertia: [f32; 3]
+    pub inertia_orientation: [f32; 4]
+    pub dimensions: [f32; 3]
+}
+
+@deterministic
+pub fn shape_dimensions(shape: HydroShape) -> [f32; 3] {
+    match shape {
+        .Box { half_extents } => half_extents
+        .Sphere { radius } => [radius, radius, radius]
+        .Capsule { radius, half_height } => [radius, half_height + radius, radius]
+        .Compound { parts } => [parts.len().to_f32(), 0.0f32, 0.0f32]
+        .Convex { .. } => [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn HydroBodyView.from_body(id: str, body: HydroBody) -> HydroBodyView {
+    let dims = shape_dimensions(body.shape)
+    HydroBodyView {
+        owner: owner_key(id)
+        kind: body.kind
+        enabled: body.enabled
+        shape: body.shape.clone()
+        translation: body.translation
+        rotation: body.rotation
+        velocity: body.linear_velocity
+        angular_velocity: body.angular_velocity
+        mass: body.mass
+        gravity_scale: 1.0f32
+        center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+        inertia: body.inertia_diag
+        inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        dimensions: dims
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar 3D Vector / Basis Helpers (exact match with hydro.rs)
+// ---------------------------------------------------------------------------
+
+@deterministic @inline pub fn h_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]] }
+@deterministic @inline pub fn h_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]] }
+@deterministic @inline pub fn h_mul(a: [f32; 3], s: f32) -> [f32; 3] { [a[0u64] * s, a[1u64] * s, a[2u64] * s] }
+@deterministic @inline pub fn h_dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] }
+@deterministic @inline pub fn h_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+@deterministic
+@inline
+pub fn h_axes(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let x = q[0u64]
+    let y = q[1u64]
+    let z = q[2u64]
+    let w = q[3u64]
+    [
+        [1.0f32 - 2.0f32 * (y * y + z * z), 2.0f32 * (x * y + z * w), 2.0f32 * (x * z - y * w)],
+        [2.0f32 * (x * y - z * w), 1.0f32 - 2.0f32 * (x * x + z * z), 2.0f32 * (y * z + x * w)],
+        [2.0f32 * (x * z + y * w), 2.0f32 * (y * z - x * w), 1.0f32 - 2.0f32 * (x * x + y * y)],
+    ]
+}
+
+@deterministic
+@inline
+pub fn h_world_vec(a: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    h_add(h_add(h_mul(a[0u64], v[0u64]), h_mul(a[1u64], v[1u64])), h_mul(a[2u64], v[2u64]))
+}
+
+@deterministic
+@inline
+pub fn h_local_vec(a: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [h_dot(a[0u64], v), h_dot(a[1u64], v), h_dot(a[2u64], v)]
+}
+
+@deterministic
+pub fn vessel_frame(mut b: HydroBodyView, bow_minus_z: bool) -> bool {
+    if bow_minus_z {
+        let c = FRAC_1_SQRT_2
+        let x = b.rotation[0u64]
+        let y = b.rotation[1u64]
+        let z = b.rotation[2u64]
+        let w = b.rotation[3u64]
+        b.rotation = [(x - z) * c, (w + y) * c, (x + z) * c, (w - y) * c]
+        let i0 = b.inertia[0u64]
+        b.inertia[0u64] = b.inertia[2u64]
+        b.inertia[2u64] = i0
+        if b.shape is .Box { .. } {
+            let d0 = b.dimensions[0u64]
+            b.dimensions[0u64] = b.dimensions[2u64]
+            b.dimensions[2u64] = d0
+        }
+    }
+    bow_minus_z
+}
+
+@derive(Copy, Eq, Show)
+pub struct SolvedHull {
+    pub custom: bool
+    pub columns: [[f32; 4]; 12]
+    pub heights: [f32; 12]
+    pub area: f32
+    pub density: f32
+    pub drag: [f32; 3]
+    pub lift: [f32; 2]
+    pub damping: f32
+    pub friction: f32
+    pub spin: f32
+    pub ballast: f32
+    pub wake: f32
+}
+
+@deterministic
+pub fn SolvedHull.from_component(b: HydroBodyView, cfg: HullComponent) -> SolvedHull {
+    let length = b.dimensions[0u64]
+    let height = b.dimensions[1u64]
+    let beam = b.dimensions[2u64]
+    let columns = cfg.columns
+    let heights = cfg.heights
+    let ballast = cfg.ballast
+    let custom: bool = for i in 0u64..12u64 {
+        if columns[i][3u64] >= HYDRO_MIN_AREA { break true }
+    } else { false }
+    if !custom && !geom_is_poly(b.shape) {
+        let widths: [f32; 6] = [0.66f32, 0.80f32, 0.91f32, 0.83f32, 0.64f32, 0.34f32]
+        let depths: [f32; 6] = [0.60f32, 0.84f32, 0.95f32, 0.94f32, 0.76f32, 0.49f32]
+        for i in 0u64..6u64 {
+            let x = (i.to_f32() / 3.0f32 - 5.0f32 / 6.0f32 + 0.088545226f32) * length
+            let y = -height * depths[i]
+            let z = beam * widths[i]
+            let area = length * z / 3.0f32
+            columns[i * 2u64] = [x, y, -z * 0.57735026f32, area]
+            columns[i * 2u64 + 1u64] = [x, y, z * 0.57735026f32, area]
+            heights[i * 2u64] = height - y
+            heights[i * 2u64 + 1u64] = height - y
+        }
+    }
+    if ballast < 0.0f32 {
+        ballast = if custom || geom_is_poly(b.shape) { 0.0f32 } else { 0.52f32 * height }
+    }
+    let area = 0.0f32
+    for i in 0u64..12u64 {
+        if columns[i][3u64] >= HYDRO_MIN_AREA {
+            area = area + columns[i][3u64]
+        }
+        if heights[i] == 0.0f32 {
+            heights[i] = 2.0f32 * height
+        }
+    }
+    SolvedHull {
+        custom
+        columns
+        heights
+        area
+        ballast
+        density: cfg.density
+        drag: cfg.drag
+        lift: cfg.lift
+        damping: cfg.damping
+        friction: cfg.friction
+        spin: cfg.spin
+        wake: cfg.wake
+    }
+}
+
+@deterministic
+priv fn compliance(force: [f32; 3], r: [f32; 3], mass: f32, inertia: [f32; 3]) -> f32 {
+    let t = h_cross(r, force)
+    h_dot(force, force) / mass
+        + t[0u64] * t[0u64] / inertia[0u64]
+        + t[1u64] * t[1u64] / inertia[1u64]
+        + t[2u64] * t[2u64] / inertia[2u64]
+}
+
+@deterministic
+pub fn hydro_resistance(
+    h: SolvedHull,
+    b: HydroBodyView,
+    frame: StepFrame,
+    r: [f32; 3],
+    relative: [f32; 3],
+    normal: [f32; 3],
+    area: f32,
+    wet: f32,
+    heave: f32,
+    principal: Option<[[f32; 3]; 3]>,
+) -> ([f32; 3], [f32; 3]) {
+    let length = b.dimensions[0u64]
+    let beam = b.dimensions[2u64]
+    let fraction = area / h.area
+    let mass = b.mass * fraction
+    let volume = area * wet
+    let contact = std.f32.min(wet * h.area * h.density / b.mass, 1.0f32)
+    let projected: [f32; 3] = [
+        volume / (2.0f32 * std.f32.max(length, 1.0e-5f32)),
+        area * contact,
+        volume / (2.0f32 * std.f32.max(beam, 1.0e-5f32)),
+    ]
+    let d = h_mul(normal, -heave * contact * fraction * h_dot(normal, relative))
+    for j in 0u64..3u64 {
+        let speed = relative[j]
+        let c = 0.5f32 * h.density * projected[j] * h.drag[j] * std.f32.abs(speed)
+        d[j] = d[j] - (c + mass * h.friction * contact) * speed
+    }
+    let lift: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let u = relative[0u64]
+    for j in 1u64..3u64 {
+        let v = relative[j]
+        let speed = sqrt_f32(u * u + v * v)
+        if speed > 1.0e-5f32 {
+            let k = h.density * projected[j] * h.lift[j - 1u64] * u * v / speed
+            lift[0u64] = lift[0u64] + k * v
+            lift[j] = lift[j] - k * u
+        }
+    }
+    let lever = match principal { .Some(basis) => h_local_vec(basis, r), .None => r }
+    let lift_p = match principal { .Some(basis) => h_local_vec(basis, lift), .None => lift }
+    let dt = frame.dt / fraction
+    let speed2 = h_dot(relative, relative)
+    if speed2 > 1.0e-12f32 {
+        let correction = dt * compliance(lift_p, lever, b.mass, b.inertia) / speed2
+        d = h_sub(d, h_mul(relative, correction))
+    }
+    let dl_p = match principal { .Some(basis) => h_local_vec(basis, h_add(d, lift)), .None => h_add(d, lift) }
+    let jump = dt * compliance(dl_p, lever, b.mass, b.inertia)
+    if jump > 1.0e-12f32 {
+        let scale = pe_math.f32_clamp(-h_dot(d, relative) / jump, 0.0f32, 1.0f32)
+        d = h_mul(d, scale)
+        lift = h_mul(lift, scale)
+    }
+    (d, lift)
+}
+
+@deterministic
+priv fn action_scale(v: [f32; 3]) -> f32 {
+    let peak = std.f32.max(std.f32.abs(v[0u64]), std.f32.max(std.f32.abs(v[1u64]), std.f32.abs(v[2u64])))
+    if peak > 99999000.0f32 { 99999000.0f32 / peak } else { 1.0f32 }
+}
+
+@deterministic
+@inline
+pub fn hydro_emission(fraction: f32, gain: f32) -> f32 {
+    gain * std.f32.max(4.0f32 * fraction * (1.0f32 - fraction), 0.0f32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SolveOutput {
+    pub gain: f32
+    pub wrench: Option<Wrench>
+    pub hull_diag: HullDiagnostics
+    pub piece_diag: PieceDiagnostics
+}
+
+@deterministic
+pub fn hydro_finish(
+    b: HydroBodyView,
+    frame: StepFrame,
+    h: SolvedHull,
+    a: [[f32; 3]; 3],
+    pivot_world: [f32; 3],
+    plane_status: u32,
+    plane_area: f32,
+    contact_frame: [[f32; 3]; 3],
+    waterplane: [f32; 3],
+    volume: f32,
+    capacity: f32,
+    center_acc: [f32; 3],
+    buoyancy_in: [f32; 3],
+    drag_in: [f32; 3],
+    lift_in: [f32; 3],
+    moment_in: [f32; 3],
+    load_in: [f32; 12],
+) -> SolveOutput {
+    let dynamic = b.kind is .Dynamic
+    let gravity = std.f32.max(-frame.gravity[1u64] * b.gravity_scale, 0.0f32)
+    let weight = b.mass * gravity
+    let immersion = if capacity > 0.0f32 { volume / capacity } else { 0.0f32 }
+    let arm: [f32; 3] = if volume > 0.0f32 { h_mul(center_acc, 1.0f32 / volume) } else { [0.0f32, 0.0f32, 0.0f32] }
+    let center = h_add(b.translation, arm)
+    let buoyancy = buoyancy_in
+    let drag = drag_in
+    let lift = lift_in
+    let moment = moment_in
+    let load = load_in
+    let wrench: Option<Wrench> = .None
+
+    if dynamic && volume > 0.0f32 {
+        if buoyancy[1u64] > weight {
+            let stiffness = h.density * gravity * h.area * frame.dt * frame.dt / b.mass
+            let factor = std.f32.min(0.125f32 / stiffness, 1.0f32)
+            let limited = std.f32.min(weight + (buoyancy[1u64] - weight) * factor, weight * 12.0f32)
+            let scale = limited / buoyancy[1u64]
+            for i in 0u64..12u64 { load[i] = load[i] * scale }
+            buoyancy[1u64] = limited
+        }
+        moment = h_add(moment, h_cross(h_sub(arm, pivot_world), buoyancy))
+        let support = std.f32.min(h.density * volume / b.mass, 1.0f32)
+        moment = h_add(moment, h_cross(a[1u64], [0.0f32, h.ballast * weight * support, 0.0f32]))
+        let torque = h_local_vec(a, moment)
+        let angular = h_local_vec(a, b.angular_velocity)
+        let rate = h.spin * support
+        for i in 0u64..3u64 {
+            let stiffness = h.density * gravity * waterplane[i] * frame.dt * frame.dt / b.inertia[i]
+            let implicit = std.f32.max(stiffness - 0.1f32, 0.0f32)
+            let damping = rate * frame.dt + implicit
+            let limit = b.inertia[i] * 0.2f32 / frame.dt
+            let capped = pe_math.f32_clamp(torque[i] / (1.0f32 + damping), -limit, limit)
+            torque[i] = capped - b.inertia[i] * angular[i] * damping / ((1.0f32 + damping) * frame.dt)
+        }
+        moment = h_world_vec(a, torque)
+        let resultant = h_add(buoyancy, h_add(drag, lift))
+        let scale = action_scale(resultant)
+        if scale < 1.0f32 {
+            for i in 0u64..12u64 { load[i] = load[i] * scale }
+            buoyancy = h_mul(buoyancy, scale)
+            drag = h_mul(drag, scale)
+            lift = h_mul(lift, scale)
+        }
+        moment = h_mul(moment, std.f32.min(scale, action_scale(moment)))
+        wrench = .Some(Wrench { force: h_mul(resultant, scale), torque: moment })
+    }
+
+    let hd = HullDiagnostics {
+        geometry: plane_status
+        capacity
+        section_area: plane_area
+        displacement: volume
+        center
+        immersion
+        load
+        buoyancy
+        drag_force: drag
+        lift_force: lift
+        moment
+        contact_frame
+    }
+    let pd = PieceDiagnostics {
+        geometry: plane_status
+        displacement: volume
+        capacity
+        section_area: plane_area
+        center
+        buoyancy
+        drag_force: drag
+        moment
+    }
+    SolveOutput {
+        gain: hydro_emission(immersion, h.wake)
+        wrench
+        hull_diag: hd
+        piece_diag: pd
+    }
+}
+
+@deterministic
+pub fn hydro_solve_body(
+    mut b: HydroBodyView,
+    minus_z: bool,
+    mut h: SolvedHull,
+    piece_mode: Option<u32>,
+    mut bounds: [[f32; 3]; 3],
+    frame: StepFrame,
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) -> SolveOutput {
+    let a = h_axes(b.rotation)
+    let plane = match piece_mode {
+        .Some(status) => {
+            if status == PIECE_COLUMN {
+                geom_measure(mut b, false, true, a, mut h, mut bounds, receiving, sample)
+            } else {
+                let p = GeomPlane.empty()
+                p.status = status
+                p
+            }
+        }
+        .None => geom_measure(mut b, minus_z, false, a, mut h, mut bounds, receiving, sample)
+    }
+    let contact_frame = if geom_is_poly(b.shape) { bounds } else { [[0.0f32, 0.0f32, 0.0f32]; 3] }
+    let clipped = plane.status == GEOM_CLIPPED || plane.status == PIECE_COLUMN
+    let pivot = bounds[2u64]
+    let pivot_world = h_world_vec(a, pivot)
+    let dynamic = b.kind is .Dynamic
+    let gravity = std.f32.max(-frame.gravity[1u64] * b.gravity_scale, 0.0f32)
+    let heave = 2.0f32 * h.damping * sqrt_f32(h.density * gravity * h.area * b.mass)
+    let load: [f32; 12] = [0.0f32; 12]
+    let volume = 0.0f32
+    let capacity = 0.0f32
+    let center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let buoyancy: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let drag: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let lift: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let moment: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let waterplane = plane.second
+    let vertical = h_local_vec(a, [0.0f32, 1.0f32, 0.0f32])
+    let points: [[f32; 3]; 12] = [[0.0f32, 0.0f32, 0.0f32]; 12]
+    let reach: [f32; 2] = [0.0f32, 0.0f32]
+
+    for i in 0u64..12u64 {
+        let col = h.columns[i]
+        if col[3u64] < HYDRO_MIN_AREA { continue }
+        let offset = h_world_vec(a, [col[0u64], col[1u64] + 0.5f32 * h.heights[i], col[2u64]])
+        points[i] = h_add(b.translation, offset)
+        reach[0u64] = std.f32.max(reach[0u64], std.f32.abs(offset[0u64]))
+        reach[1u64] = std.f32.max(reach[1u64], std.f32.abs(offset[2u64]))
+    }
+
+    let mask = if clipped {
+        plane.mask.clone()
+    } else if dynamic {
+        receiving(b.owner, b.translation, reach)
+    } else {
+        DipoleSet.empty()
+    }
+
+    for i in 0u64..12u64 {
+        let col = h.columns[i]
+        let area = col[3u64]
+        if area < HYDRO_MIN_AREA { continue }
+        let x = col[0u64]
+        let keel = col[1u64]
+        let z = col[2u64]
+        let height = h.heights[i]
+        capacity = capacity + area * height
+        let point = points[i]
+        let ws = if plane.status == PIECE_COLUMN { plane.incident } else { sample(mask, point) }
+        let level = ws.height
+        let normal = ws.normal
+        let fluid = ws.velocity
+        let slope = h_dot(a[1u64], normal)
+        let depth = (level - point[1u64]) * normal[1u64]
+        let wet = if clipped {
+            height
+        } else {
+            pe_math.f32_clamp(0.5f32 * height + depth / std.f32.max(std.f32.abs(slope), 1.0e-5f32), 0.0f32, height)
+        }
+        if wet < 1.0e-10f32 { continue }
+        let y = if slope >= 0.0f32 { keel + 0.5f32 * wet } else { keel + height - 0.5f32 * wet }
+        let local_point: [f32; 3] = [x, y, z]
+        let r = h_sub(local_point, pivot)
+        let offset = h_world_vec(a, local_point)
+        let lever = h_sub(offset, pivot_world)
+        let dv = area * wet
+        volume = volume + dv
+        center = h_add(center, h_mul(offset, dv))
+        if !dynamic { continue }
+        if wet < height {
+            let waterline = if slope >= 0.0f32 { keel + wet } else { keel + height - wet }
+            let tangent = h_cross(h_sub([x, waterline, z], pivot), vertical)
+            for j in 0u64..3u64 {
+                waterplane[j] = waterplane[j] + area * tangent[j] * tangent[j]
+            }
+        }
+        load[i] = dv * h.density * gravity
+        buoyancy[1u64] = buoyancy[1u64] + load[i]
+        let velocity = h_add(b.velocity, h_cross(b.angular_velocity, lever))
+        let (d_loc, l_loc) = hydro_resistance(
+            h,
+            b,
+            frame,
+            r,
+            h_local_vec(a, h_sub(velocity, fluid)),
+            h_local_vec(a, normal),
+            area,
+            wet,
+            heave,
+            .None,
+        )
+        let d_w = h_world_vec(a, d_loc)
+        let l_w = h_world_vec(a, l_loc)
+        drag = h_add(drag, d_w)
+        lift = h_add(lift, l_w)
+        moment = h_add(moment, h_cross(lever, h_add(d_w, l_w)))
+    }
+    if clipped { capacity = plane.capacity }
+    hydro_finish(
+        b,
+        frame,
+        h,
+        a,
+        pivot_world,
+        plane.status,
+        plane.area,
+        contact_frame,
+        waterplane,
+        volume,
+        capacity,
+        center,
+        buoyancy,
+        drag,
+        lift,
+        moment,
+        load,
+    )
+}
+
+/// Pre-physics step: solves all active `Hull` vessels and `Piece` bodies,
+/// applying resulting forces & torques directly into `world`.
+pub fn hydro_step(
+    frame: StepFrame,
+    mut world: HydroWorld,
+    mut hulls: pe_codec.SortedMap<HullEntry>,
+    mut pieces: pe_codec.SortedMap<PieceEntry>,
+    piece_parts: pe_codec.SortedMap<PiecePartsComponent>,
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) -> (Vec<[f32; 4]>, Vec<str>) fails { OceanError } {
+    if hulls.len() > MAX_SAFE_COUNT {
+        fail ocean_err("ocean hull count exceeds safe limit")
+    }
+    let packet = Vec.with_capacity<[f32; 4]>(hulls.len() * 4u64)
+    let active_owners = Vec.with_capacity<str>(hulls.len())
+    let wrenches = Vec.new<NamedWrench>()
+
+    let hull_ids = hulls.keys_cloned()
+    for hi in 0u64..hull_ids.len() {
+        let id = hull_ids[hi]
+        let .Some(entry) = hulls.get_cloned(id) else { continue }
+        let .Some(body) = world.get_cloned(id) else { continue }
+        let b = HydroBodyView.from_body(id, body)
+        if !b.enabled || (b.kind is .Static) { continue }
+        let minus_z = vessel_frame(mut b, entry.config.bow_minus_z)
+        let h = SolvedHull.from_component(b, entry.config)
+        let bounds: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32]; 3]
+        let out = hydro_solve_body(mut b, minus_z, mut h, .None, mut bounds, frame, receiving, sample)
+        entry.diag = out.hull_diag
+        let _ = hulls.insert(id.clone(), entry)
+        if out.wrench is .Some(w) {
+            wrenches.push(NamedWrench { id: id.clone(), wrench: w })
+        }
+        let length = b.dimensions[0u64]
+        let height = b.dimensions[1u64]
+        let beam = b.dimensions[2u64]
+        let a = h_axes(b.rotation)
+        let front = a[0u64]
+        let up = a[1u64]
+        if geom_is_poly(b.shape) {
+            let arm = h_world_vec(a, h_sub(bounds[0u64], bounds[2u64]))
+            b.translation = h_add(b.translation, h_world_vec(a, bounds[0u64]))
+            b.velocity = h_add(b.velocity, h_cross(b.angular_velocity, arm))
+        }
+        packet.push([b.translation[0u64], b.translation[1u64], b.translation[2u64], length])
+        packet.push([b.velocity[0u64], b.velocity[1u64], b.velocity[2u64], beam])
+        packet.push([front[0u64], front[1u64], front[2u64], height])
+        packet.push([up[0u64], up[1u64], up[2u64], out.gain])
+        active_owners.push(id.clone())
+    }
+
+    solve_pieces(frame, world, hulls, mut pieces, piece_parts, mut wrenches, receiving, sample)?
+
+    for wi in 0u64..wrenches.len() {
+        let nw = wrenches[wi]
+        if world.get_cloned(nw.id) is .Some(body) {
+            body.apply_world_impulse(h_mul(nw.wrench.force, frame.dt), h_mul(nw.wrench.torque, frame.dt))
+            world.set(move body)
+        }
+    }
+
+    (move packet, move active_owners)
+}
+
+/// Post-physics refresh: updates hull packet poses/velocities from committed poses
+/// while keeping pre-physics immersion wake emission strength.
+pub fn hydro_refresh(
+    mut packet: Vec<[f32; 4]>,
+    world: HydroWorld,
+    hulls: pe_codec.SortedMap<HullEntry>,
+) -> (Vec<u64>, Vec<str>) {
+    packet.clear()
+    let keys = Vec.with_capacity<u64>(hulls.len())
+    let owners = Vec.with_capacity<str>(hulls.len())
+    let hull_ids = hulls.keys_cloned()
+    for hi in 0u64..hull_ids.len() {
+        let id = hull_ids[hi]
+        let .Some(entry) = hulls.get_cloned(id) else { continue }
+        let .Some(body) = world.get_cloned(id) else { continue }
+        let b = HydroBodyView.from_body(id, body)
+        if !b.enabled || (b.kind is .Static) { continue }
+        let _ = vessel_frame(mut b, entry.config.bow_minus_z)
+        let bounds: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32]; 3]
+        if geom_is_poly(b.shape) {
+            bounds = entry.diag.contact_frame
+            b.dimensions = bounds[1u64]
+        }
+        let gain = hydro_emission(entry.diag.immersion, entry.config.wake)
+        let length = b.dimensions[0u64]
+        let height = b.dimensions[1u64]
+        let beam = b.dimensions[2u64]
+        let a = h_axes(b.rotation)
+        let front = a[0u64]
+        let up = a[1u64]
+        if geom_is_poly(b.shape) {
+            let arm = h_world_vec(a, h_sub(bounds[0u64], bounds[2u64]))
+            b.translation = h_add(b.translation, h_world_vec(a, bounds[0u64]))
+            b.velocity = h_add(b.velocity, h_cross(b.angular_velocity, arm))
+        }
+        packet.push([b.translation[0u64], b.translation[1u64], b.translation[2u64], length])
+        packet.push([b.velocity[0u64], b.velocity[1u64], b.velocity[2u64], beam])
+        packet.push([front[0u64], front[1u64], front[2u64], height])
+        packet.push([up[0u64], up[1u64], up[2u64], gain])
+        keys.push(b.owner)
+        owners.push(id.clone())
+    }
+    (move keys, move owners)
+}

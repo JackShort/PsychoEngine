@@ -1,0 +1,362 @@
+/// Mesh binary codec (`PEMODEL1`), closed-surface union-find & wall thickness probe,
+/// Ericson 2005 closest-point-on-triangle SDF voxelizer, exact scanline winding parity (`Rows`),
+/// and thin-wall protection (`Field`), matching `plugins/fluid-studio/src/mesh.rs` (`f51dca77f`) 1:1.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const MESH_MAGIC: [u8; 8] = [80u8, 69u8, 77u8, 79u8, 68u8, 69u8, 76u8, 49u8] // "PEMODEL1"
+pub const MESH_MOST: u64 = 4_000_000u64
+priv const FIELD_ROOM: u64 = 16_777_216u64 // 1 << 24
+
+pub fn mesh_filename(name: str) -> str { "${name}.mesh" }
+
+@derive(Eq)
+pub struct StudioMesh {
+    pub triangles: Vec<[u32; 3]>
+    pub poses: Vec<Vec<[f32; 3]>>
+    pub seconds: f32
+    pub once: bool
+}
+
+pub fn StudioMesh.default() -> StudioMesh {
+    StudioMesh {
+        triangles: Vec.new<[u32; 3]>()
+        poses: Vec.new<Vec<[f32; 3]>>()
+        seconds: 0.0f32
+        once: false
+    }
+}
+
+pub fn StudioMesh.moves(m: StudioMesh) -> bool { m.poses.len() > 1u64 }
+
+pub fn StudioMesh.write(m: StudioMesh) -> Vec<u8> {
+    let corners: u64 = if m.poses.len() > 0u64 { m.poses[0u64].len() } else { 0u64 }
+    let out = Vec.with_capacity<u8>(24u64 + m.triangles.len() * 12u64 + m.poses.len() * corners * 12u64)
+    for i in 0u64..8u64 { out.push(MESH_MAGIC[i]) }
+    push_u32_le(mut out, m.triangles.len().to_u32())
+    push_u32_le(mut out, corners.to_u32())
+    push_u32_le(mut out, m.poses.len().to_u32())
+    let secs = if m.once { -m.seconds } else { m.seconds }
+    push_u32_le(mut out, std.f32.to_bits(secs))
+    for i in 0u64..m.triangles.len() {
+        for k in 0u64..3u64 { push_u32_le(mut out, m.triangles[i][k]) }
+    }
+    for p in 0u64..m.poses.len() {
+        for v in 0u64..m.poses[p].len() {
+            for k in 0u64..3u64 { push_u32_le(mut out, std.f32.to_bits(m.poses[p][v][k])) }
+        }
+    }
+    out
+}
+
+pub fn StudioMesh.read(bytes: [u8]) -> Option<StudioMesh> {
+    if bytes.len() < 24u64 { return .None }
+    for i in 0u64..8u64 { if bytes[i] != MESH_MAGIC[i] { return .None } }
+    let tri_n = read_u32_le(bytes, 8u64).to_u64()
+    let corner_n = read_u32_le(bytes, 12u64).to_u64()
+    let pose_n = read_u32_le(bytes, 16u64).to_u64()
+    let secs_raw = std.f32.from_bits(read_u32_le(bytes, 20u64))
+    if tri_n > MESH_MOST || corner_n > MESH_MOST { return .None }
+    let expected = 24u64 + 12u64 * (tri_n + corner_n * pose_n)
+    if bytes.len() != expected { return .None }
+
+    let off: u64 = 24u64
+    let tris = Vec.with_capacity<[u32; 3]>(tri_n)
+    for _i in 0u64..tri_n {
+        let a = read_u32_le(bytes, off)
+        let b = read_u32_le(bytes, off + 4u64)
+        let c = read_u32_le(bytes, off + 8u64)
+        if a.to_u64() >= corner_n || b.to_u64() >= corner_n || c.to_u64() >= corner_n { return .None }
+        tris.push([a, b, c])
+        off += 12u64
+    }
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(pose_n)
+    for _p in 0u64..pose_n {
+        let pose = Vec.with_capacity<[f32; 3]>(corner_n)
+        for _v in 0u64..corner_n {
+            let x = std.f32.from_bits(read_u32_le(bytes, off))
+            let y = std.f32.from_bits(read_u32_le(bytes, off + 4u64))
+            let z = std.f32.from_bits(read_u32_le(bytes, off + 8u64))
+            if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)) { return .None }
+            pose.push([x, y, z])
+            off += 12u64
+        }
+        poses.push(move pose)
+    }
+    .Some(StudioMesh {
+        triangles: move tris
+        poses: move poses
+        seconds: std.f32.abs(secs_raw)
+        once: secs_raw < 0.0f32
+    })
+}
+
+/// Evaluates vertex positions and linear velocities at `time` (matching `mesh.rs::Mesh::at`).
+@deterministic
+pub fn StudioMesh.at(m: StudioMesh, time: f32) -> (Vec<pe_math.Vec3>, Vec<pe_math.Vec3>) {
+    let count = m.poses.len()
+    if count == 0u64 { return (Vec.new<pe_math.Vec3>(), Vec.new<pe_math.Vec3>()) }
+    let vcount = m.poses[0u64].len()
+    if count < 2u64 || m.seconds <= 0.0f32 {
+        let pos = Vec.with_capacity<pe_math.Vec3>(vcount)
+        let vel = Vec.filled<pe_math.Vec3>(vcount, pe_math.Vec3.zero())
+        for v in 0u64..vcount { pos.push(pe_math.Vec3.from_array(m.poses[0u64][v])) }
+        return (move pos, move vel)
+    }
+    let denom = (count - (if m.once { 1u64 } else { 0u64 })).to_f32()
+    let step = m.seconds / denom
+    if m.once && time < 0.0f32 {
+        let pos = Vec.with_capacity<pe_math.Vec3>(vcount)
+        let vel = Vec.filled<pe_math.Vec3>(vcount, pe_math.Vec3.zero())
+        for v in 0u64..vcount { pos.push(pe_math.Vec3.from_array(m.poses[0u64][v])) }
+        return (move pos, move vel)
+    }
+    let raw = time / step
+    let at_f: f32 = if m.once {
+        pe_math.f32_clamp(raw, 0.0f32, (count - 1u64).to_f32())
+    } else {
+        let rem = raw - std.f32.floor(raw / count.to_f32()) * count.to_f32()
+        if rem < 0.0f32 { rem + count.to_f32() } else { rem }
+    }
+    let i = std.f32.floor(at_f).to_u64() % count
+    let part = at_f - std.f32.floor(at_f)
+    let next = if m.once {
+        if i + 1u64 < count { i + 1u64 } else { count - 1u64 }
+    } else {
+        (i + 1u64) % count
+    }
+    let pos = Vec.with_capacity<pe_math.Vec3>(vcount)
+    let vel = Vec.with_capacity<pe_math.Vec3>(vcount)
+    for v in 0u64..vcount {
+        let a = pe_math.Vec3.from_array(m.poses[i][v])
+        let b = pe_math.Vec3.from_array(m.poses[next][v])
+        pos.push(a.lerp(b, part))
+        vel.push(b.sub(a).scale(1.0f32 / step))
+    }
+    (move pos, move vel)
+}
+
+@derive(Copy, Eq)
+priv struct EdgeRec {
+    a: u32
+    b: u32
+    dir: i32
+}
+
+priv fn uf_top(mut group: Vec<u32>, start: u32) -> u32 {
+    let i = start
+    while group[i.to_u64()] != i {
+        let p = group[i.to_u64()]
+        group[i.to_u64()] = group[p.to_u64()]
+        i = group[i.to_u64()]
+    }
+    i
+}
+
+/// Returns per-triangle boolean indicating membership in a closed manifold component (`mesh.rs::closed`).
+@deterministic
+pub fn StudioMesh.closed(m: StudioMesh) -> Vec<bool> {
+    let corners: u64 = if m.poses.len() > 0u64 { m.poses[0u64].len() } else { 0u64 }
+    let group = Vec.with_capacity<u32>(corners)
+    for i in 0u64..corners { group.push(i.to_u32()) }
+    let edges = Vec.with_capacity<EdgeRec>(m.triangles.len() * 3u64)
+    for ti in 0u64..m.triangles.len() {
+        let t = m.triangles[ti]
+        for k in 0u64..3u64 {
+            let a = t[k]
+            let b = t[(k + 1u64) % 3u64]
+            if a < b { edges.push(EdgeRec { a, b, dir: 1i32 }) }
+            else { edges.push(EdgeRec { a: b, b: a, dir: -1i32 }) }
+            let x = uf_top(mut group, a)
+            let y = uf_top(mut group, b)
+            let hi = if x > y { x } else { y }
+            let lo = if x < y { x } else { y }
+            group[hi.to_u64()] = lo
+        }
+    }
+    // Shell sort edges by (a, b)
+    let n = edges.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = edges[i]
+            let j = i
+            while j >= gap {
+                let prev = edges[j - gap]
+                let gt = prev.a > tmp.a || (prev.a == tmp.a && prev.b > tmp.b)
+                if !gt { break }
+                edges[j] = prev
+                j -= gap
+            }
+            edges[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+    let open = Vec.filled<bool>(corners, false)
+    let idx: u64 = 0u64
+    while idx < n {
+        let ea = edges[idx].a
+        let eb = edges[idx].b
+        let sum: i32 = 0i32
+        while idx < n && edges[idx].a == ea && edges[idx].b == eb {
+            sum += edges[idx].dir
+            idx += 1u64
+        }
+        if sum != 0i32 {
+            let root = uf_top(mut group, ea)
+            open[root.to_u64()] = true
+        }
+    }
+    let out = Vec.with_capacity<bool>(m.triangles.len())
+    for ti in 0u64..m.triangles.len() {
+        let root = uf_top(mut group, m.triangles[ti][0u64])
+        out.push(!open[root.to_u64()])
+    }
+    out
+}
+
+/// Closest point barycentric weights on triangle `(a, b, c)` (Ericson 2005, exact port of `mesh.rs::nearest`).
+@deterministic
+pub fn nearest_triangle_bary(p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> pe_math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 { return pe_math.Vec3.unit_x() }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0f32 && d4 <= d3 { return pe_math.Vec3.unit_y() }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let v = d1 / (d1 - d3)
+        return pe_math.Vec3.new(1.0f32 - v, v, 0.0f32)
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0f32 && d5 <= d6 { return pe_math.Vec3.unit_z() }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let w = d2 / (d2 - d6)
+        return pe_math.Vec3.new(1.0f32 - w, 0.0f32, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return pe_math.Vec3.new(0.0f32, 1.0f32 - w, w)
+    }
+    let all = va + vb + vc
+    if std.f32.abs(all) < 1.0e-30f32 { return pe_math.Vec3.unit_x() }
+    pe_math.Vec3.new(va, vb, vc).scale(1.0f32 / all)
+}
+
+/// Segment-triangle intersection test (matching `mesh.rs::through`).
+@deterministic
+pub fn segment_through_tri(p: pe_math.Vec3, q: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> bool {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let way = q.sub(p)
+    let n = ab.cross(ac)
+    let d = -way.dot(n)
+    if std.f32.abs(d) < 1.0e-12f32 { return false }
+    let ap = p.sub(a)
+    let t = ap.dot(n) / d
+    let e = ap.cross(way).scale(1.0f32 / d)
+    let v = ac.dot(e)
+    let w = -ab.dot(e)
+    let eps = 1.0e-5f32
+    t >= -eps && t <= 1.0f32 + eps && v >= -eps && w >= -eps && (v + w) <= 1.0f32 + eps
+}
+
+@derive(Eq)
+pub struct SolidMesh {
+    pub mesh: StudioMesh
+    pub closed: Vec<bool>
+    pub thick: Option<f32>
+}
+
+pub fn SolidMesh.new(move mesh: StudioMesh, hollow: bool) -> SolidMesh {
+    let closed = if hollow { Vec.filled<bool>(mesh.triangles.len(), false) } else { mesh.closed() }
+    SolidMesh { mesh: move mesh, closed: move closed, thick: .None }
+}
+
+/// Signed distance & surface-velocity brick field (`plugins/fluid-studio/src/mesh.rs::Field`).
+pub struct MeshField {
+    pub low: [i32; 3]
+    pub size: [i32; 3]
+    pub table: Vec<u32>
+    pub cells: Vec<[f32; 4]>
+    pub thin: u64
+}
+
+pub fn MeshField.default() -> MeshField {
+    MeshField {
+        low: [0i32; 3], size: [0i32; 3],
+        table: Vec.new<u32>(), cells: Vec.new<[f32; 4]>(), thin: 0u64,
+    }
+}
+
+priv fn div_floor_8(v: i32) -> i32 {
+    if v >= 0i32 { v / 8i32 } else { (v - 7i32) / 8i32 }
+}
+
+priv fn rem_euclid_8(v: i32) -> i32 {
+    let r = v % 8i32
+    if r < 0i32 { r + 8i32 } else { r }
+}
+
+/// Queries the signed cell distance of cell `c` from the voxelized mesh surface.
+@deterministic
+pub fn MeshField.get(f: MeshField, c: [i32; 3]) -> f32 {
+    let kx = div_floor_8(c[0u64]) - f.low[0u64]
+    let ky = div_floor_8(c[1u64]) - f.low[1u64]
+    let kz = div_floor_8(c[2u64]) - f.low[2u64]
+    if kx < 0i32 || ky < 0i32 || kz < 0i32 || kx >= f.size[0u64] || ky >= f.size[1u64] || kz >= f.size[2u64] {
+        return 1.0e38f32
+    }
+    let idx = (kx + f.size[0u64] * (ky + f.size[1u64] * kz)).to_u64()
+    let code = f.table[idx]
+    if code == 0u32 { return 1.0e38f32 }
+    if code == 1u32 { return -1.0e38f32 }
+    let lx = rem_euclid_8(c[0u64]).to_u64()
+    let ly = rem_euclid_8(c[1u64]).to_u64()
+    let lz = rem_euclid_8(c[2u64]).to_u64()
+    f.cells[(code.to_u64() - 2u64) * BRICK_CELLS + lx + 8u64 * (ly + 8u64 * lz)][3u64]
+}
+
+/// Packs all model `MeshField`s into the contiguous `array<vec4u>` format read by `field.wgsl`,
+/// matching `plugins/fluid-studio/src/gpu/solver.rs::packed` 1:1.
+@deterministic
+pub fn pack_model_fields(fields: [MeshField]) -> Vec<[u32; 4]> {
+    let n = if fields.len() > 0u64 { fields.len() } else { 1u64 }
+    let out = Vec.filled<[u32; 4]>(2u64 * n, [0u32; 4])
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let table_off = out.len().to_u32()
+        let t_idx: u64 = 0u64
+        while t_idx + 4u64 <= f.table.len() {
+            out.push([f.table[t_idx], f.table[t_idx + 1u64], f.table[t_idx + 2u64], f.table[t_idx + 3u64]])
+            t_idx += 4u64
+        }
+        let tail: [u32; 4] = [0u32; 4]
+        let rem = f.table.len() - t_idx
+        for k in 0u64..rem { tail[k] = f.table[t_idx + k] }
+        out.push(tail)
+
+        let cells_off = out.len().to_u32()
+        for ci in 0u64..f.cells.len() {
+            let c = f.cells[ci]
+            out.push([
+                std.f32.to_bits(c[0u64]), std.f32.to_bits(c[1u64]),
+                std.f32.to_bits(c[2u64]), std.f32.to_bits(c[3u64]),
+            ])
+        }
+        out[2u64 * i] = [f.low[0u64].to_u32(), f.low[1u64].to_u32(), f.low[2u64].to_u32(), table_off]
+        out[2u64 * i + 1u64] = [f.size[0u64].to_u32(), f.size[1u64].to_u32(), f.size[2u64].to_u32(), cells_off]
+    }
+    out
+}

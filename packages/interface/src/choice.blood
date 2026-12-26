@@ -1,0 +1,254 @@
+/// Select / combobox popup list synthesis, option stepping, and type-ahead search.
+/// Matches `crates/interface/src/choice.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_CHOICES: u64 = 4096u64
+
+pub struct Choice {
+    pub id: str
+    pub value: std.json.Value
+    pub label: str
+    pub disabled: bool
+}
+
+pub fn Choice.clone_c(c: Choice) -> Choice {
+    Choice {
+        id: c.id.clone()
+        value: c.value.clone()
+        label: c.label.clone()
+        disabled: c.disabled
+    }
+}
+
+pub struct Select {
+    pub choices: Vec<Choice>
+    pub selected: Option<u64>
+    pub open: bool
+    pub highlight: u64
+}
+
+pub fn Select.clone_s(s: Select) -> Select {
+    let cs = Vec.with_capacity<Choice>(s.choices.len())
+    for i in 0u64..s.choices.len() { cs.push(s.choices[i].clone_c()) }
+    Select { choices: move cs, selected: s.selected, open: s.open, highlight: s.highlight }
+}
+
+/// Computes the visible caption of an option or tab before mounting.
+pub fn piece_caption(element: Piece, strings: Fields) -> str {
+    let props = element.props
+    if j_get_str(props, "aria-label") is .Some(lbl) { return lbl }
+    if j_get_str(props, "label") is .Some(lbl) { return lbl }
+    if j_get_str(props, "stringKey") is .Some(sk) {
+        if strings.get_cloned(sk) is .Some(found) { return found }
+    }
+    if j_get_flag(props, "aria-hidden") { return "" }
+    let text = element.text.clone()
+    for i in 0u64..element.children.len() {
+        let part = piece_caption(element.children[i], strings)
+        if part.len() > 0u64 && text.len() + part.len() < 8192u64 {
+            if text.len() > 0u64 { text.push(" ") }
+            text.push(part)
+        }
+    }
+    text
+}
+
+pub fn Select.read(
+    id: str,
+    element: Piece,
+    popup_id: str,
+    highlight_in: u64,
+    strings: Fields,
+) -> (Select, Vec<Piece>) fails { UiError } {
+    let props = element.props
+    let choices = Vec.new<Choice>()
+    let options = Vec.new<Piece>()
+    let face = Vec.new<Piece>()
+
+    for i in 0u64..element.children.len() {
+        let child = element.children[i]
+        let is_opt = match child.tag { .Some(t) => t == "option", .None => false }
+        if !is_opt {
+            face.push(child.clone_piece())
+            continue
+        }
+        if choices.len() >= MAX_CHOICES {
+            fail UiError.LimitExceeded("select holds at most ${fmt_u64(MAX_CHOICES)} options")
+        }
+        let label = piece_caption(child, strings)
+        let idx = choices.len()
+        let cid = match j_get_str(child.props, "id") {
+            .Some(s) => s
+            .None => "${id}/option${fmt_u64(idx)}"
+        }
+        let val = if j_has(child.props, "value") { j_get(child.props, "value") } else { j_str(label) }
+        choices.push(Choice {
+            id: cid
+            value: val
+            label
+            disabled: j_get_flag(child.props, "disabled")
+        })
+        options.push(child.clone_piece())
+    }
+
+    let selected: Option<u64> = if j_has(props, "value") {
+        let target_v = j_get(props, "value")
+        let found: Option<u64> = .None
+        for i in 0u64..choices.len() {
+            if j_canonical_eq(choices[i].value, target_v) { found = .Some(i); break }
+        }
+        found
+    } else { .None }
+
+    let open = popup_id == id && choices.len() > 0u64
+    let highlight = if open { u64_min(highlight_in, choices.len() - 1u64) } else { 0u64 }
+
+    if face.len() == 0u64 {
+        let shown = match selected {
+            .Some(idx) => choices[idx].label.clone()
+            .None => match j_get_str(props, "placeholder") { .Some(s) => s, .None => "" }
+        }
+        let vp = std.json.object()
+        vp.push("id", j_str("${id}/value"))
+        vp.push("aria-hidden", j_bool(true))
+        let val_piece = Piece.element("value", vp.finish(), shown, Vec.new<Piece>())
+        val_piece.source = match element.source { .Some(s) => .Some(s.clone()), .None => .None }
+        face.push(move val_piece)
+    }
+
+    if open {
+        let count = options.len()
+        for i in 0u64..count {
+            let p = options[i].props
+            let p1 = j_set(p, "id", j_str(choices[i].id))
+            let p2 = j_set(p1, "optionOf", j_str(id))
+            let p3 = j_set(p2, "optionIndex", j_u64(i))
+            let p4 = j_set(p3, "optionCount", j_u64(count))
+            let is_sel = match selected { .Some(si) => si == i, .None => false }
+            let p5 = j_set(p4, "selected", j_bool(is_sel))
+            let p6 = j_set(p5, "active", j_bool(highlight == i))
+            options[i].props = j_set(p6, "focusable", j_bool(false))
+        }
+        let lp = std.json.object()
+        lp.push("id", j_str("${id}/list"))
+        lp.push("listOf", j_str(id))
+        lp.push("highlight", j_u64(highlight))
+        if j_get_str(props, "aria-label") is .Some(lbl) { lp.push("aria-label", j_str(lbl)) }
+        else if j_get_str(props, "label") is .Some(lbl) { lp.push("aria-label", j_str(lbl)) }
+        let lb = Piece.element("listbox", lp.finish(), "", move options)
+        lb.source = match element.source { .Some(s) => .Some(s.clone()), .None => .None }
+        face.push(move lb)
+    }
+
+    (Select { choices: move choices, selected, open, highlight }, face)
+}
+
+pub fn Select.step(s: Select, from: Option<u64>, forward: bool) -> Option<u64> {
+    let n = s.choices.len()
+    if n == 0u64 { return .None }
+    let cur = from
+    for _step in 0u64..n {
+        let nxt = match (cur, forward) {
+            (.None, true) => 0u64
+            (.None, false) => n - 1u64
+            (.Some(k), true) => if k + 1u64 < n { k + 1u64 } else { return .None }
+            (.Some(k), false) => if k > 0u64 { k - 1u64 } else { return .None }
+        }
+        if !s.choices[nxt].disabled { return .Some(nxt) }
+        cur = .Some(nxt)
+    }
+    .None
+}
+
+pub fn Select.edge(s: Select, last: bool) -> Option<u64> {
+    let n = s.choices.len()
+    if last {
+        let i: i64 = n.to_i64() - 1i64
+        while i >= 0i64 {
+            if !s.choices[i.to_u64()].disabled { return .Some(i.to_u64()) }
+            i -= 1i64
+        }
+    } else {
+        for i in 0u64..n {
+            if !s.choices[i].disabled { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Type-ahead search over options: repeated single letter cycles matches, prefix searches from `from`.
+pub fn Select.find(s: Select, typed: str, from: Option<u64>) -> Option<u64> {
+    let n = s.choices.len()
+    let b: [u8] = typed
+    if n == 0u64 || b.len() == 0u64 { return .None }
+    let first = decode_utf8_at(b, 0u64)
+    let cycle = true
+    let p = first.end
+    while p < b.len() {
+        let dc = decode_utf8_at(b, p)
+        if dc.cp != first.cp { cycle = false; break }
+        p = dc.end
+    }
+    let query = if cycle { typed[0u64..first.end].clone() } else { typed.clone() }
+    let start = match from {
+        .Some(i) => if cycle { i + 1u64 } else { i }
+        .None => 0u64
+    }
+    for k in 0u64..n {
+        let i = (start + k) % n
+        let c = s.choices[i]
+        if !c.disabled && str_starts_with(std.text.lower(c.label), query) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Select.describe(s: Select, node_id: str, mut about: About) {
+    about.expanded = .Some(s.open)
+    about.popup = true
+    let lbl: Option<str> = match s.selected { .Some(i) => .Some(s.choices[i].label.clone()), .None => .None }
+    about.value_text = .Some(Datum.opt_text(lbl))
+    if s.open {
+        about.controls = .Some(.Some("${node_id}/list"))
+        if s.highlight < s.choices.len() {
+            about.active_descendant = .Some(s.choices[s.highlight].id.clone())
+        }
+    }
+}
+
+/// Inserts tag default styles (e.g. `listbox`) when author rules did not specify them.
+pub fn apply_tag_defaults(tag: str, mut props: Fields) {
+    if tag == "listbox" {
+        if !props.contains("position") { let _ = props.insert("position", "absolute") }
+        if !props.contains("top") { let _ = props.insert("top", "100%") }
+        if !props.contains("left") { let _ = props.insert("left", "0") }
+        if !props.contains("min-width") { let _ = props.insert("min-width", "100%") }
+        if !props.contains("flex-direction") { let _ = props.insert("flex-direction", "column") }
+        if !props.contains("z-index") { let _ = props.insert("z-index", "1000") }
+    }
+}
+
+pub fn choice_typed_letter(e: std.json.Value, key: str) -> Option<str> {
+    let raw: Option<str> = match j_get_str(e, "text") {
+        .Some(t) => .Some(t)
+        .None => {
+            let stripped: Option<str> = match str_strip_prefix(key, "Key") {
+                .Some(r) => .Some(r)
+                .None => str_strip_prefix(key, "Digit")
+            }
+            match stripped {
+                .Some(r) => if r.len() == 1u64 { .Some(r) } else { .None }
+                .None => .None
+            }
+        }
+    }
+    let s = match raw { .Some(v) => v, .None => return .None }
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    let dc = decode_utf8_at(b, 0u64)
+    if dc.end != b.len() || is_unicode_control(dc.cp) || dc.cp == 32u32 || dc.cp == 9u32 || dc.cp == 10u32 {
+        return .None
+    }
+    .Some(std.text.lower(s))
+}

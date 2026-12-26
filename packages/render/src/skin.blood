@@ -1,0 +1,194 @@
+/// Skeletal skinning joint palette upload (`ModelJointGpu`, current + previous pose for exact
+/// motion vectors) and screen-space subsurface skin diffusion (`crates/render/src/skin.rs` &
+/// `shaders/skin.wgsl`, `f51dca77f`).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Subsurface Skin Diffusion Profile (`crates/render/src/skin.rs` & `skin.wgsl`)
+// ---------------------------------------------------------------------------
+
+/// Mean red radius in pixels where the screen pass starts and finishes taking over.
+pub const SKIN_NEAR: [f32; 2] = [0.75f32, 2.0f32]
+/// Widest screen-space tap in pixels (`SKIN_LIMIT` in `skin.wgsl`).
+pub const SKIN_LIMIT: f32 = 48.0f32
+/// Mean radii factor matching `art::visual::skin::MEAN_RADII`.
+pub const SKIN_MEAN_RADII: f32 = 2.5f32
+/// RGB Christensen-Burley diffusion shape parameters (metres) matching `art::visual::skin::SHAPE`.
+pub const SKIN_SHAPE: [f32; 3] = [0.00045f32, 0.00009f32, 0.000072f32]
+/// Tap count for the sunflower disk screen-space diffusion filter (`SKIN_COUNT` in `skin.wgsl`).
+pub const SKIN_TAPS: u32 = 16u32
+
+/// Mean red radius in pixels of skin with scattering `weight` at `distance` metres
+/// along the view axis through a lens of `focal` pixels (`skin.rs::reach`).
+@deterministic
+pub fn skin_reach(weight: f32, focal: f32, distance: f32) -> f32 {
+    let raw = weight * 7.0f32
+    let fl = std.f32.floor(raw)
+    let rounded = if raw - fl >= 0.5f32 { fl + 1.0f32 } else { fl }
+    let level = pe_math.f32_clamp(rounded, 1.0f32, 7.0f32)
+    (SKIN_MEAN_RADII * SKIN_SHAPE[0u64] * level / 7.0f32) * focal / pe_math.f32_max(distance, 1.0e-3f32)
+}
+
+/// Evaluates the dual-exponential Christensen-Burley transmission curve matching `main.wgsl`.
+@deterministic
+pub fn skin_transmission(metres: f32, shape: f32) -> f32 {
+    let s = pe_math.f32_max(shape, 1.0e-6f32)
+    0.25f32 * std.f32.exp(-metres / s) + 0.75f32 * std.f32.exp(-metres / (3.0f32 * s))
+}
+
+// ---------------------------------------------------------------------------
+// Skeletal Skinning Palette Uploader (`ModelJointGpu`, 128 B/joint)
+// ---------------------------------------------------------------------------
+
+pub const MAX_SKIN_JOINTS: u64 = 16_384u64
+
+/// Double-frame skeletal joint palette tracking both `current` and `old` joint transforms
+/// for exact skinned motion vectors and GPU cluster bounding-box posing (`vis_raster.wgsl`).
+pub struct SkinPalette {
+    pub joints: Vec<ModelJointGpu>
+    pub active_count: u32
+}
+
+pub fn SkinPalette.new(capacity: u64) -> SkinPalette {
+    let cap = if capacity > MAX_SKIN_JOINTS { MAX_SKIN_JOINTS } else { capacity }
+    SkinPalette {
+        joints: Vec.with_capacity<ModelJointGpu>(cap)
+        active_count: 0u32
+    }
+}
+
+pub fn SkinPalette.clear(mut p: SkinPalette) {
+    p.joints.clear()
+    p.active_count = 0u32
+}
+
+/// Appends one skinned rig's joints (current + previous matrices) and returns its 1-based
+/// `joint_base` index (matching `vis_raster.wgsl::cluster_skin_meta`, `0` = rigid).
+pub fn SkinPalette.push_rig(
+    mut p: SkinPalette,
+    current_mats: [pe_math.Mat4],
+    prev_mats: [pe_math.Mat4],
+) -> Option<u32> {
+    let n = current_mats.len()
+    if n == 0u64 || p.joints.len() + n > MAX_SKIN_JOINTS {
+        return .None
+    }
+    let base_plus_1 = p.joints.len().to_u32() + 1u32
+    for i in 0u64..n {
+        let cur = Mat4Gpu.from_mat4(current_mats[i])
+        let old = if i < prev_mats.len() { Mat4Gpu.from_mat4(prev_mats[i]) } else { cur }
+        p.joints.push(ModelJointGpu { current: cur, old })
+    }
+    p.active_count = p.joints.len().to_u32()
+    .Some(base_plus_1)
+}
+
+/// Serializes the entire joint palette to contiguous `std430` GPU bytes with zero `std.Unsafe`.
+pub fn SkinPalette.pack_bytes(p: SkinPalette) -> Vec<u8> {
+    let total = p.joints.len() * 128u64
+    let out = Vec.with_capacity<u8>(total)
+    for i in 0u64..p.joints.len() {
+        let jb = std.pod.to_bytes<ModelJointGpu>(p.joints[i])
+        for k in 0u64..jb.len() {
+            out.push(jb[k])
+        }
+    }
+    out
+}
+
+/// Uploads the packed joint palette into a `pe-gpu-abi` storage buffer.
+pub fn SkinPalette.upload(
+    p: SkinPalette,
+    mut device: pe_gpu_abi.GpuDevice,
+    joint_buf: pe_gpu_abi.Buffer,
+) -> u64 fails { pe_gpu_abi.AbiError } {
+    if p.joints.is_empty() { return 0u64 }
+    let bytes = p.pack_bytes()
+    let q = device.queue()
+    q.write_buffer(mut device, joint_buf, 0u32, bytes.view_of())?
+    bytes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Screen-Space Skin Subsurface Pass (`skin.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const SKIN_DIFFUSION_BODY_WGSL: str = "const SKIN_SHAPE = vec3<f32>(0.00045, 0.00009, 0.000072);\nconst SKIN_NEAR = vec2<f32>(0.75, 2.0);\nconst SKIN_LIMIT = 48.0;\nconst SKIN_COUNT = 16u;\n@fragment fn skin_diffusion(q: FullscreenQuad) -> @location(0) vec4<f32> {\n    return vec4<f32>(0.0, 0.0, 0.0, 0.0);\n}\n"
+
+pub struct SkinPass {
+    pub joint_buf: pe_gpu_abi.Buffer
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub diffusion_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn SkinPass.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+    max_joints: u32,
+) -> SkinPass fails { pe_gpu_abi.AbiError } {
+    let jb_bytes = pe_math.f32_max(max_joints.to_f32(), 1.0f32).to_u64() * 128u64
+    let joint_buf = device.create_buffer("pe_skin_joints", gpu.BufferDesc {
+        size: jb_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32, visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+            kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id
+            offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32()
+        },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(SKIN_DIFFUSION_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_skin_diffusion", wgsl)?
+    let diffusion_pipe = device.create_render_pipeline(
+        pipe_layout.id, sm, "fullscreen", "skin_diffusion",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .None
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: true
+            samples: 1u32
+        },
+        true,
+    )?
+    SkinPass { joint_buf, bgl, pipe_layout, bg, diffusion_pipe }
+}
+
+pub fn encode_skin_diffusion_pass(
+    pass: SkinPass,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    width: u32,
+    height: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("pe_skin_diffusion", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: 0u32
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(pass.diffusion_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pass.bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}

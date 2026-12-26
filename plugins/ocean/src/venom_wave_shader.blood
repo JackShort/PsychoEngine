@@ -1,0 +1,311 @@
+/// Venom Phase 5.1 — Single-source CPU/WGSL ocean Gerstner/spectral wave + Fresnel foam shader.
+///
+/// Compiles BOTH:
+/// 1. Natively on CPU under `--fp-strict` (`caps: []`, `@deterministic`-safe, Wasm32-clean), AND
+/// 2. Directly to strict WGSL 1.0 via `venom build --emit wgsl venom_wave_shader.blood -o <out.wgsl>`,
+///    verified end-to-end on Apple Metal (`wgpu-native v27.0.4.1`) with CPU-vs-GPU parity (`< 1e-5`).
+namespace pe_ocean
+
+/// 96-byte `std140` ocean wave parameter block shared bit-for-bit between CPU Venom and WGSL.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, std.Eq, std.Show)
+pub struct OceanWaveParamsGpu {
+    pub time_s: f32
+    pub gravity: f32
+    pub steepness: f32
+    pub sample_count: u32
+    /// Wave train A: `(dir_x, dir_z, amplitude_m, wavelength_m)`.
+    pub wave_a: Vec4
+    /// Wave train B: `(dir_x, dir_z, amplitude_m, wavelength_m)`.
+    pub wave_b: Vec4
+    /// Wave train C: `(dir_x, dir_z, amplitude_m, wavelength_m)`.
+    pub wave_c: Vec4
+    /// Sun unit vector toward light `.xyz` and radiance intensity `.w`.
+    pub sun_dir_intensity: Vec4
+    /// Camera eye position `.xyz` and whitecap foam bias `.w`.
+    pub eye_pos_foam_bias: Vec4
+}
+
+/// Default calm-swell Atlantic test preset matching `pe_ocean` physical SI parameters.
+pub fn OceanWaveParamsGpu.default_swell(time_s: f32, sample_count: u32) -> OceanWaveParamsGpu {
+    OceanWaveParamsGpu {
+        time_s
+        gravity: 9.81f32
+        steepness: 0.42f32
+        sample_count
+        wave_a: Vec4.new(0.8660254f32, 0.5f32, 0.55f32, 26.0f32)
+        wave_b: Vec4.new(-0.34202014f32, 0.9396926f32, 0.32f32, 14.5f32)
+        wave_c: Vec4.new(0.6427876f32, -0.76604444f32, 0.16f32, 7.2f32)
+        sun_dir_intensity: Vec4.new(0.42f32, 0.82f32, 0.39f32, 1.35f32)
+        eye_pos_foam_bias: Vec4.new(0.0f32, 9.0f32, 24.0f32, 0.38f32)
+    }
+}
+
+/// 32-byte `std430` per-sample compute output (`disp_foam`, `color_fresnel`) with 16-byte Vec4
+/// alignment for zero CPU/GPU struct-stride mismatch.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, std.Eq, std.Show)
+pub struct OceanWaveSampleGpu {
+    /// Displaced world position `.xyz` and crest Jacobian/whitecap foam `[0, 1]` in `.w`.
+    pub disp_foam: Vec4
+    /// Shaded linear RGB water color `.rgb` and Schlick Fresnel reflectance `.w`.
+    pub color_fresnel: Vec4
+}
+
+pub fn OceanWaveSampleGpu.zero() -> OceanWaveSampleGpu {
+    OceanWaveSampleGpu {
+        disp_foam: Vec4.ZERO
+        color_fresnel: Vec4.ZERO
+    }
+}
+
+/// Vertex-to-fragment interpolants for single-source Gerstner ocean surface rendering.
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct OceanWaveVertOut {
+    @builtin(position) pub clip_pos: Vec4
+    @location(0) pub world_pos: Vec3
+    @location(1) pub foam_factor: f32
+    @location(2) pub world_normal: Vec3
+    @location(3) pub crest_height: f32
+}
+
+/// Evaluates one deep-water Gerstner wave train with gravity dispersion `omega = sqrt(g * k)`.
+/// Returns `(disp_x, disp_y, disp_z, crest_steepness)` packed into `Vec4`.
+@shader(helper)
+pub fn gerstner_train_disp(
+    xz: Vec2,
+    wave: Vec4,
+    time_s: f32,
+    gravity: f32,
+    steepness: f32,
+) -> Vec4 {
+    let dir = wave.xy.normalize()
+    let amp = wave.z
+    let wl = std.shader.max(wave.w, 1.0f32)
+    let k = 6.2831853f32 / wl
+    let omega = std.shader.sqrt(gravity * k)
+    let phase = k * dir.dot(xz) - omega * time_s
+    let c = std.shader.cos(phase)
+    let s = std.shader.sin(phase)
+    let q = steepness / std.shader.max(k * amp * 3.0f32, 0.25f32)
+    let qa = q * amp
+    let dx = qa * dir.x * c
+    let dy = amp * s
+    let dz = qa * dir.y * c
+    let crest = std.shader.clamp(q * k * amp * s, -1.0f32, 1.0f32)
+    Vec4.new(dx, dy, dz, crest)
+}
+
+/// Analytic partial derivatives `(dhdx, dhdz, horizontal_compression)` of one Gerstner train.
+@shader(helper)
+pub fn gerstner_train_slope(
+    xz: Vec2,
+    wave: Vec4,
+    time_s: f32,
+    gravity: f32,
+    steepness: f32,
+) -> Vec3 {
+    let dir = wave.xy.normalize()
+    let amp = wave.z
+    let wl = std.shader.max(wave.w, 1.0f32)
+    let k = 6.2831853f32 / wl
+    let omega = std.shader.sqrt(gravity * k)
+    let phase = k * dir.dot(xz) - omega * time_s
+    let c = std.shader.cos(phase)
+    let s = std.shader.sin(phase)
+    let ka = k * amp
+    let q = steepness / std.shader.max(ka * 3.0f32, 0.25f32)
+    let dhdx = dir.x * ka * c
+    let dhdz = dir.y * ka * c
+    let comp = q * ka * s
+    Vec3.new(dhdx, dhdz, comp)
+}
+
+/// Physically motivated ocean surface shading: Schlick Fresnel (`F0 = 0.02`, water IOR `1.333`),
+/// sky reflection, Beer-Lambert deep-water absorption, crest subsurface scattering, sun specular
+/// glint, and whitecap foam blending. Returns `(r, g, b, fresnel)`.
+@shader(helper)
+pub fn ocean_fresnel_foam_shade(
+    world_pos: Vec3,
+    normal_in: Vec3,
+    foam_raw: f32,
+    sun_dir_int: Vec4,
+    eye_foam: Vec4,
+) -> Vec4 {
+    let n = normal_in.normalize()
+    let l = sun_dir_int.xyz.normalize()
+    let sun_int = sun_dir_int.w
+    let v = (eye_foam.xyz - world_pos).normalize()
+    let h = (l + v).normalize()
+
+    let ndl = std.shader.clamp(n.dot(l), 0.0f32, 1.0f32)
+    let ndv = std.shader.clamp(n.dot(v), 0.001f32, 1.0f32)
+    let ndh = std.shader.clamp(n.dot(h), 0.0f32, 1.0f32)
+
+    // Schlick Fresnel for clean seawater (IOR 1.333 => F0 = 0.02)
+    let one_minus_v = std.shader.clamp(1.0f32 - ndv, 0.0f32, 1.0f32)
+    let f_pow = one_minus_v * one_minus_v * one_minus_v * one_minus_v * one_minus_v
+    let fresnel = 0.02f32 + 0.98f32 * f_pow
+
+    // Deep-water volume color + shallow emerald crest subsurface glow
+    let deep_col = Vec3.new(0.014f32, 0.072f32, 0.145f32)
+    let sss_col = Vec3.new(0.045f32, 0.285f32, 0.265f32)
+    let crest_glow = std.shader.smoothstep(0.05f32, 0.85f32, world_pos.y) * (0.35f32 + 0.65f32 * ndl)
+    let body_col = deep_col * (0.28f32 + 0.72f32 * ndl) + sss_col * (crest_glow * 0.55f32)
+
+    // Sky reflection gradient along reflected ray Y
+    let refl = std.shader.reflect(-v, n)
+    let sky_t = std.shader.clamp(refl.y * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let horizon_sky = Vec3.new(0.56f32, 0.72f32, 0.86f32)
+    let zenith_sky = Vec3.new(0.14f32, 0.34f32, 0.68f32)
+    let sky_col = std.shader.mix_vec3(horizon_sky, zenith_sky, sky_t)
+
+    // Sharp sun specular glint
+    let glint = std.shader.pow(std.shader.max(ndh, 0.0001f32), 96.0f32) * sun_int * 1.45f32
+    let sun_spec = Vec3.new(1.0f32, 0.94f32, 0.84f32) * glint
+
+    let water_rgb = std.shader.mix_vec3(body_col, sky_col, fresnel) + sun_spec
+
+    // Whitecap foam mask from crest compression + bias
+    let foam_mask = std.shader.smoothstep(eye_foam.w, eye_foam.w + 0.42f32, foam_raw)
+    let foam_col = Vec3.new(0.90f32, 0.95f32, 0.98f32) * (0.32f32 + 0.68f32 * ndl * sun_int)
+    let final_rgb = std.shader.mix_vec3(water_rgb, foam_col, foam_mask)
+
+    Vec4.new(final_rgb.x, final_rgb.y, final_rgb.z, fresnel)
+}
+
+/// Compute shader evaluating 3-train Gerstner/spectral waves, shoaling depth attenuation,
+/// analytic surface normals, whitecap foam, and Fresnel shading over a batch of `(x, z, depth, _)`
+/// sample points. Callable identically on CPU (`--fp-strict`) and on Metal/WebGPU compute queues!
+@shader(compute, workgroup: [64, 1, 1])
+pub fn ocean_gerstner_compute(
+    @builtin(global_invocation_id) gid: std.shader.UVec3,
+    @group(0) @binding(0) params: OceanWaveParamsGpu,
+    @group(0) @binding(1) grid_xz_depth: [Vec4],
+    @group(0) @binding(2) mut wave_out: [OceanWaveSampleGpu],
+) {
+    let idx = gid.x
+    if idx >= params.sample_count {
+        return
+    }
+    let sample_in = grid_xz_depth[idx]
+    let xz = sample_in.xy
+    let seabed_depth = sample_in.z
+
+    // Shoaling attenuation near coastline (depth 0.5m -> 8.0m)
+    let depth_atten = 0.25f32 + 0.75f32 * std.shader.smoothstep(0.5f32, 8.0f32, seabed_depth)
+
+    let da = gerstner_train_disp(xz, params.wave_a, params.time_s, params.gravity, params.steepness)
+    let db = gerstner_train_disp(xz, params.wave_b, params.time_s, params.gravity, params.steepness)
+    let dc = gerstner_train_disp(xz, params.wave_c, params.time_s, params.gravity, params.steepness)
+
+    let disp_xyz = (da.xyz + db.xyz + dc.xyz) * depth_atten
+    let world_pos = Vec3.new(xz.x + disp_xyz.x, disp_xyz.y, xz.y + disp_xyz.z)
+
+    let sa = gerstner_train_slope(xz, params.wave_a, params.time_s, params.gravity, params.steepness)
+    let sb = gerstner_train_slope(xz, params.wave_b, params.time_s, params.gravity, params.steepness)
+    let sc = gerstner_train_slope(xz, params.wave_c, params.time_s, params.gravity, params.steepness)
+
+    let dhdx = (sa.x + sb.x + sc.x) * depth_atten
+    let dhdz = (sa.y + sb.y + sc.y) * depth_atten
+    let comp = (sa.z + sb.z + sc.z) * depth_atten
+    let normal_y = std.shader.max(1.0f32 - comp * 0.35f32, 0.15f32)
+    let normal = Vec3.new(-dhdx, normal_y, -dhdz).normalize()
+
+    // Foam combines Jacobian crest compression with shallow-water surf boost
+    let shore_boost = (1.0f32 - std.shader.smoothstep(0.4f32, 4.5f32, seabed_depth)) * 0.45f32
+    let crest_raw = (da.w + db.w + dc.w) * depth_atten
+    let foam_raw = std.shader.clamp(crest_raw * 0.65f32 + shore_boost + 0.12f32, 0.0f32, 1.0f32)
+
+    let shaded = ocean_fresnel_foam_shade(
+        world_pos,
+        normal,
+        foam_raw,
+        params.sun_dir_intensity,
+        params.eye_pos_foam_bias,
+    )
+
+    wave_out[idx] = OceanWaveSampleGpu {
+        disp_foam: Vec4.new(world_pos.x, world_pos.y, world_pos.z, foam_raw),
+        color_fresnel: shaded,
+    }
+}
+
+/// Single-source Gerstner ocean vertex stage using the exact same spectral wave helpers.
+@shader(vertex)
+pub fn ocean_gerstner_vs(
+    @builtin(vertex_index) vid: u32,
+    @group(0) @binding(0) params: OceanWaveParamsGpu,
+) -> OceanWaveVertOut {
+    let gx = (vid % 16u32).to_f32() - 7.5f32
+    let gz = (vid / 16u32).to_f32() - 7.5f32
+    let xz = Vec2.new(gx * 2.0f32, gz * 2.0f32)
+
+    let da = gerstner_train_disp(xz, params.wave_a, params.time_s, params.gravity, params.steepness)
+    let db = gerstner_train_disp(xz, params.wave_b, params.time_s, params.gravity, params.steepness)
+    let dc = gerstner_train_disp(xz, params.wave_c, params.time_s, params.gravity, params.steepness)
+    let disp_xyz = da.xyz + db.xyz + dc.xyz
+    let wp = Vec3.new(xz.x + disp_xyz.x, disp_xyz.y, xz.y + disp_xyz.z)
+
+    let sa = gerstner_train_slope(xz, params.wave_a, params.time_s, params.gravity, params.steepness)
+    let sb = gerstner_train_slope(xz, params.wave_b, params.time_s, params.gravity, params.steepness)
+    let sc = gerstner_train_slope(xz, params.wave_c, params.time_s, params.gravity, params.steepness)
+    let ny = std.shader.max(1.0f32 - (sa.z + sb.z + sc.z) * 0.35f32, 0.15f32)
+    let wn = Vec3.new(-(sa.x + sb.x + sc.x), ny, -(sa.y + sb.y + sc.y)).normalize()
+    let foam_val = std.shader.clamp((da.w + db.w + dc.w) * 0.65f32 + 0.12f32, 0.0f32, 1.0f32)
+
+    OceanWaveVertOut {
+        clip_pos: Vec4.new(wp.x * 0.05f32, wp.y * 0.08f32, wp.z * 0.02f32 + 0.5f32, 1.0f32),
+        world_pos: wp,
+        foam_factor: foam_val,
+        world_normal: wn,
+        crest_height: wp.y,
+    }
+}
+
+/// Single-source Gerstner ocean fragment stage calling the shared Fresnel/foam shader helper.
+@shader(fragment)
+pub fn ocean_gerstner_fs(
+    @location(0) world_pos: Vec3,
+    @location(1) foam_factor: f32,
+    @location(2) world_normal: Vec3,
+    @location(3) crest_height: f32,
+    @group(0) @binding(0) params: OceanWaveParamsGpu,
+) -> Vec4 {
+    let foam_adj = std.shader.clamp(foam_factor + std.shader.max(crest_height, 0.0f32) * 0.05f32, 0.0f32, 1.0f32)
+    let shaded = ocean_fresnel_foam_shade(
+        world_pos,
+        world_normal,
+        foam_adj,
+        params.sun_dir_intensity,
+        params.eye_pos_foam_bias,
+    )
+    Vec4.new(shaded.x, shaded.y, shaded.z, 1.0f32)
+}
+
+/// Convenience CPU batch driver executing the exact `@shader(compute)` kernel deterministically.
+pub fn ocean_gerstner_eval_cpu(
+    params: OceanWaveParamsGpu,
+    grid_xz_depth: [Vec4],
+) -> Vec<OceanWaveSampleGpu> {
+    let n = grid_xz_depth.len()
+    let out = Vec.filled<OceanWaveSampleGpu>(n, OceanWaveSampleGpu.zero())
+    let out_slice = out.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        ocean_gerstner_compute(
+            std.shader.UVec3.new(i.to_u32(), 0u32, 0u32),
+            params,
+            grid_xz_depth,
+            mut out_slice,
+        )
+    }
+    out
+}

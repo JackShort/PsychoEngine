@@ -1,0 +1,2024 @@
+/// `scene.lint`: whole-scene surface quality linter (`7c0f22199` + `b79448f7d` + `231d4d729`).
+/// Ports `plugins/modeler/src/lint/{mod,baseline,gather,look,more,pictures}.rs` with 100% parity:
+/// - All 12 `LintKind`s (`moving`, `inside`, `floats`, `buried`, `flicker`, `hidden`, `dark`,
+///   `texture`, `near`, `built`, `collider`, `coarse`)
+/// - Baseline save / compare (`against`) with 5 cm rename matching, `> 1.1x && > +1 mm` regression
+///   detection, `solved`, `gone`, and `notLookedForThen`
+/// - Triangle budget enforcement (`gather_lint_scene_within`), group/parent/joint filtering,
+///   wildcard `allow` matching, and fixed-pair early-exit counting
+/// - Lamps (`dark`), colliders vs drawn (`collider`), pulled/bare UVs (`texture`), neighbor texel
+///   density (`coarse`), and red/blue outside+cut diagnostic picture sheets (`pictures`)
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_modeler
+
+priv const LINT_GIVE_LO: f64 = 2.0e-3
+priv const LINT_GIVE_HI: f64 = 1.0e-2
+priv const LINT_FLUSH_AREA: f64 = 1.0e-3
+priv const LINT_VIEW_REACH: f64 = 10.0
+priv const LINT_EYE_HEIGHT: f64 = 2.2
+priv const LINT_LOOKED_PLANES: u64 = 4u64
+priv const LINT_AIR_LIMIT: f64 = 0.5
+priv const LINT_SHOWN: u64 = 20u64
+priv const LINT_MAX_TICKS: u64 = 600u64
+priv const BASELINE_NEAR: f64 = 0.05
+priv const BASELINE_WORSE: f64 = 1.1
+priv const COLLIDER_REACH: f64 = 2.0
+priv const COLLIDER_ROUGH: f64 = 0.05
+priv const COLLIDER_FAR: f64 = 2.0
+pub const LINT_TEX_PULLED: f64 = 8.0
+priv const LINT_TEX_COARSE: f64 = 8.0
+
+// ============================================================================
+// 1. `LintKind`, `LintWho`, `LintFinding`, Deterministic Formatting
+// ============================================================================
+
+/// Fault kinds ordered by importance to a player (`lint/mod.rs::Kind`).
+@derive(Copy, Eq, Show)
+pub enum LintKind {
+    Moving
+    Inside
+    Floats
+    Buried
+    Flicker
+    Hidden
+    Dark
+    Texture
+    Near
+    Built
+    Collider
+    Coarse
+}
+
+pub const ALL_LINT_KINDS: [LintKind; 12] = [
+    .Moving, .Inside, .Floats, .Buried, .Flicker, .Hidden,
+    .Dark, .Texture, .Near, .Built, .Collider, .Coarse,
+]
+
+@inline
+@deterministic
+pub fn LintKind.rank(k: LintKind) -> u32 {
+    match k {
+        .Moving => 0u32
+        .Inside => 1u32
+        .Floats => 2u32
+        .Buried => 3u32
+        .Flicker => 4u32
+        .Hidden => 5u32
+        .Dark => 6u32
+        .Texture => 7u32
+        .Near => 8u32
+        .Built => 9u32
+        .Collider => 10u32
+        .Coarse => 11u32
+    }
+}
+
+pub fn LintKind.name(k: LintKind) -> str {
+    match k {
+        .Moving => "moving"
+        .Inside => "inside"
+        .Floats => "floats"
+        .Buried => "buried"
+        .Flicker => "flicker"
+        .Hidden => "hidden"
+        .Dark => "dark"
+        .Texture => "texture"
+        .Near => "near"
+        .Built => "built"
+        .Collider => "collider"
+        .Coarse => "coarse"
+    }
+}
+
+/// Worth a look, but often meant (`lint/mod.rs::Kind::info`).
+@inline
+@deterministic
+pub fn LintKind.is_info(k: LintKind) -> bool {
+    match k {
+        .Built | .Near | .Collider | .Coarse => true
+        _ => false
+    }
+}
+
+pub fn LintKind.find(name: str) -> LintKind fails { Fault } {
+    for i in 0u64..12u64 {
+        if ALL_LINT_KINDS[i].name() == name {
+            return ALL_LINT_KINDS[i]
+        }
+    }
+    let names = Vec.with_capacity<str>(12u64)
+    for i in 0u64..12u64 { names.push(ALL_LINT_KINDS[i].name()) }
+    fail Fault.new("bad_kind", "There is no kind `${name}`. There are ${join_strs(names.view_of(), ", ")}.")
+}
+
+@deterministic
+priv fn round_by(x: f64, by: f64) -> f64 {
+    let s = x * by
+    let r = if s >= 0.0 { std.f64.floor(s + 0.5) } else { std.f64.ceil(s - 0.5) }
+    let q = r / by
+    if q == 0.0 { 0.0 } else { q }
+}
+
+@deterministic
+priv fn fmt_fixed(v_in: f64, decimals: u32) -> str {
+    let neg = v_in < 0.0
+    let av = if neg { -v_in } else { v_in }
+    let mult: f64 = if decimals == 0u32 { 1.0 } else if decimals == 1u32 { 10.0 } else if decimals == 2u32 { 100.0 } else { 1000.0 }
+    let scaled = std.f64.floor(av * mult + 0.5).to_u64()
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if decimals == 0u32 { return "${sign}${scaled}" }
+    let div = mult.to_u64()
+    let whole = scaled / div
+    let frac = scaled % div
+    if decimals == 1u32 {
+        "${sign}${whole}.${frac}"
+    } else if decimals == 2u32 {
+        let pad = if frac < 10u64 { "0" } else { "" }
+        "${sign}${whole}.${pad}${frac}"
+    } else {
+        let pad = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+        "${sign}${whole}.${pad}${frac}"
+    }
+}
+
+@deterministic
+priv fn fmt_json_num(v: f64, by: f64) -> str {
+    let r = round_by(v, by)
+    let decimals: u32 = if by <= 1.0 { 0u32 } else if by <= 10.0 { 1u32 } else if by <= 100.0 { 2u32 } else { 3u32 }
+    let s = fmt_fixed(r, decimals)
+    // Trim trailing fractional zeros cleanly when `by >= 10`
+    if decimals == 0u32 { return s }
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 48u8 { end -= 1u64 }
+    if end > 0u64 && b[end - 1u64] == 46u8 { end -= 1u64 }
+    let out = Vec.with_capacity<u8>(end)
+    for i in 0u64..end { out.push(b[i]) }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => s }
+}
+
+/// Human-readable metre/millimetre length (`look.rs::length`).
+@deterministic
+pub fn lint_length(m: f64) -> str {
+    if m < 0.01 {
+        "${fmt_fixed(m * 1000.0, 1u32)} mm"
+    } else if m < 1.0 {
+        "${fmt_fixed(m * 1000.0, 0u32)} mm"
+    } else {
+        "${fmt_fixed(m, 2u32)} m"
+    }
+}
+
+@derive(Eq, Show)
+pub struct LintWho {
+    pub id: str
+    pub what: str
+    pub at: [f64; 3]
+}
+
+pub fn LintWho.clone_who(w: LintWho) -> LintWho {
+    LintWho { id: w.id.clone(), what: w.what.clone(), at: w.at }
+}
+
+pub struct LintFinding {
+    pub kind: LintKind
+    pub who: Vec<LintWho>
+    pub mm: f64
+    pub at: [f64; 3]
+    pub ticks: Option<[u32; 2]>
+    pub worst: Option<u32>
+    pub message: str
+    pub hint: str
+}
+
+pub fn LintFinding.clone_finding(f: LintFinding) -> LintFinding {
+    let ws = Vec.with_capacity<LintWho>(f.who.len())
+    for i in 0u64..f.who.len() { ws.push(f.who[i].clone_who()) }
+    LintFinding {
+        kind: f.kind, who: move ws, mm: f.mm, at: f.at,
+        ticks: f.ticks, worst: f.worst, message: f.message.clone(), hint: f.hint.clone(),
+    }
+}
+
+pub fn LintFinding.to_json_str(f: LintFinding) -> str {
+    let sev = if f.kind.is_info() { "info" } else { "warning" }
+    let target = if !f.who.is_empty() { f.who[0u64].id } else { "" }
+    let val_key = if f.kind == .Flicker { "cm2" } else { "mm" }
+    let at_s = "[${fmt_json_num(f.at[0u64], 1000.0)},${fmt_json_num(f.at[1u64], 1000.0)},${fmt_json_num(f.at[2u64], 1000.0)}]"
+    let extra_with = if f.who.len() >= 2u64 { ",\"with\":${json_str_escaped(f.who[1u64].id)}" } else { "" }
+    let extra_ticks = match f.ticks {
+        .Some(ts) => {
+            let ws = match f.worst { .Some(w) => "${w}", .None => "null" }
+            ",\"ticks\":[${ts[0u64]},${ts[1u64]}],\"worstAt\":${ws}"
+        }
+        .None => ""
+    }
+    "{\"severity\":${json_str_escaped(sev)},\"kind\":${json_str_escaped(f.kind.name())},\"target\":${json_str_escaped(target)}${extra_with},\"${val_key}\":${fmt_json_num(f.mm, 10.0)},\"at\":${at_s}${extra_ticks},\"message\":${json_str_escaped(f.message)},\"hint\":${json_str_escaped(f.hint)}}"
+}
+
+// ============================================================================
+// 2. Baseline Save & Diff (`lint/baseline.rs`)
+// ============================================================================
+
+pub struct LintKept {
+    pub kind: str
+    pub who: Vec<LintWho>
+    pub mm: f64
+}
+
+pub fn LintKept.clone_kept(k: LintKept) -> LintKept {
+    let ws = Vec.with_capacity<LintWho>(k.who.len())
+    for i in 0u64..k.who.len() { ws.push(k.who[i].clone_who()) }
+    LintKept { kind: k.kind.clone(), who: move ws, mm: k.mm }
+}
+
+pub struct LintBaseline {
+    pub revision: str
+    pub kinds: Vec<str>
+    pub findings: Vec<LintKept>
+}
+
+pub struct LintChange {
+    pub new_indices: Vec<u64>
+    pub worse: Vec<(u64, f64)>
+    pub same: u64
+    pub solved: Vec<LintKept>
+    pub gone: Vec<LintKept>
+}
+
+pub fn lint_baseline_keep(findings: [LintFinding]) -> Vec<LintKept> {
+    let out = Vec.with_capacity<LintKept>(findings.len())
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        let ws = Vec.with_capacity<LintWho>(f.who.len())
+        for wi in 0u64..f.who.len() { ws.push(f.who[wi].clone_who()) }
+        out.push(LintKept { kind: f.kind.name(), who: move ws, mm: f.mm })
+    }
+    out
+}
+
+@deterministic
+priv fn who_alike(a: LintWho, b: LintWho, here: std.BTreeSet<str>) -> bool {
+    if a.id == b.id { return true }
+    if here.contains(a.id) || a.what != b.what { return false }
+    let dx = a.at[0u64] - b.at[0u64]
+    let dy = a.at[1u64] - b.at[1u64]
+    let dz = a.at[2u64] - b.at[2u64]
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz) <= BASELINE_NEAR
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+
+/// Compare current findings against a saved baseline (`baseline.rs::compare`).
+pub fn lint_baseline_compare(old: LintBaseline, now: [LintFinding], kinds: [str], here: std.BTreeSet<str>) -> LintChange {
+    let new_indices = Vec.new<u64>()
+    let worse = Vec.new<(u64, f64)>()
+    let same: u64 = 0u64
+    let left_idx = Vec.new<u64>()
+    for i in 0u64..old.findings.len() {
+        if str_vec_contains(kinds, old.findings[i].kind) { left_idx.push(i) }
+    }
+    let left_used = Vec.filled<bool>(left_idx.len(), false)
+
+    for fi in 0u64..now.len() {
+        let f = now[fi]
+        let kname = f.kind.name()
+        let fits = |k: LintKept| -> bool {
+            if k.kind != kname || k.who.len() != f.who.len() { return false }
+            let n = k.who.len()
+            let fwd = for wi in 0u64..n {
+                if !who_alike(k.who[wi], f.who[wi], here) { break false }
+            } else { true }
+            if fwd { return true }
+            for wi in 0u64..n {
+                if !who_alike(k.who[n - 1u64 - wi], f.who[wi], here) { break false }
+            } else { true }
+        }
+        let exact_pos: Option<u64> = .None
+        let near_pos: Option<u64> = .None
+        for li in 0u64..left_idx.len() {
+            if left_used[li] { continue }
+            let k = old.findings[left_idx[li]]
+            if !fits(k) { continue }
+            if near_pos is .None { near_pos = .Some(li) }
+            let all_id = for wi in 0u64..k.who.len() {
+                let wid = k.who[wi].id
+                let has = for vi in 0u64..f.who.len() { if f.who[vi].id == wid { break true } } else { false }
+                if !has { break false }
+            } else { true }
+            if all_id { exact_pos = .Some(li); break }
+        }
+        let matched: Option<u64> = match exact_pos { .Some(p) => .Some(p), .None => near_pos }
+        match matched {
+            .Some(li) => {
+                left_used[li] = true
+                let was = old.findings[left_idx[li]].mm
+                if f.mm > was * BASELINE_WORSE && f.mm > was + 1.0 {
+                    worse.push((fi, was))
+                } else {
+                    same += 1u64
+                }
+            }
+            .None => {
+                if str_vec_contains(old.kinds.view_of(), kname) {
+                    new_indices.push(fi)
+                }
+            }
+        }
+    }
+
+    let solved = Vec.new<LintKept>()
+    let gone = Vec.new<LintKept>()
+    for li in 0u64..left_idx.len() {
+        if left_used[li] { continue }
+        let k = old.findings[left_idx[li]]
+        let there = for wi in 0u64..k.who.len() {
+            if !here.contains(k.who[wi].id) { break false }
+        } else { true }
+        if there { solved.push(k.clone_kept()) } else { gone.push(k.clone_kept()) }
+    }
+    LintChange { new_indices: move new_indices, worse: move worse, same, solved: move solved, gone: move gone }
+}
+
+// ============================================================================
+// 3. Scene Representation, Gathering & Collider Shapes (`gather.rs`, `more.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum LintBodyKind {
+    Static
+    Dynamic
+    Kinematic
+}
+
+pub enum LintColliderShape {
+    Box { half_extents: [f64; 3] }
+    Sphere { radius: f64 }
+    Capsule { radius: f64, half_height: f64 }
+    Cylinder { radius: f64, half_height: f64, center: [f64; 3], axis: [f64; 3] }
+    Cone { radius: f64, half_height: f64, center: [f64; 3], axis: [f64; 3] }
+    Convex { points: Vec<[f64; 3]>, triangles: Vec<[u32; 3]> }
+    Mesh { points: Vec<[f64; 3]>, triangles: Vec<[u32; 3]> }
+    Compound { parts: Vec<LintColliderShape> }
+}
+
+@deterministic
+priv fn rotation_arc_affine(from_dir: DVec3, to_dir: DVec3, center: DVec3) -> DAffine3 {
+    let a = unwrap.dvec3_normalize_or(from_dir, DVec3.Y)
+    let b = unwrap.dvec3_normalize_or(to_dir, DVec3.Y)
+    let dot = unwrap.f64_clamp(DVec3.dot(a, b), -1.0, 1.0)
+    let rot = if dot > 0.999999 {
+        DAffine3.identity()
+    } else if dot < -0.999999 {
+        DAffine3.from_axis_angle(unwrap.dvec3_any_orthonormal_vector(a), pe_math.PI_F64)
+    } else {
+        DAffine3.from_axis_angle(DVec3.normalize(DVec3.cross(a, b)), std.f64.acos(dot))
+    }
+    DAffine3.from_translation(center).mul(rot)
+}
+
+/// Convert a physics collider shape into a `Solid` (`lint/more.rs::solid`).
+@deterministic
+pub fn lint_collider_solid(shape: LintColliderShape) -> Option<Solid> {
+    match shape {
+        .Box { half_extents } => {
+            let sz: [f64; 3] = [half_extents[0u64] * 2.0, half_extents[1u64] * 2.0, half_extents[2u64] * 2.0]
+            match try shape_box(sz, 0.0, .None) { .Ok(s) => .Some(move s), .Err(_) => .None }
+        }
+        .Sphere { radius } => match try shape_sphere(radius, .Some(32u32)) { .Ok(s) => .Some(move s), .Err(_) => .None }
+        .Capsule { radius, half_height } => match try shape_capsule(radius, 2.0 * half_height + 2.0 * radius, .Y, .Some(32u32)) { .Ok(s) => .Some(move s), .Err(_) => .None }
+        .Cylinder { radius, half_height, center, axis } => {
+            match try shape_cylinder(radius, .None, 2.0 * half_height, .Y, .Some(32u32)) {
+                .Ok(s) => {
+                    s.transform(rotation_arc_affine(DVec3.Y, DVec3.new(axis[0u64], axis[1u64], axis[2u64]), DVec3.new(center[0u64], center[1u64], center[2u64])))
+                    .Some(move s)
+                }
+                .Err(_) => .None
+            }
+        }
+        .Cone { radius, half_height, center, axis } => {
+            match try shape_cylinder(radius, .Some(0.0), 2.0 * half_height, .Y, .Some(32u32)) {
+                .Ok(s) => {
+                    s.transform(rotation_arc_affine(DVec3.Y, DVec3.new(axis[0u64], axis[1u64], axis[2u64]), DVec3.new(center[0u64], center[1u64], center[2u64])))
+                    .Some(move s)
+                }
+                .Err(_) => .None
+            }
+        }
+        .Convex { points, triangles } | .Mesh { points, triangles } => {
+            let s = Solid.empty()
+            let sf = s.add_surface(Surface.new("collider", unwrap.SurfaceKind.Free))
+            for i in 0u64..points.len() {
+                let p = points[i]
+                let _ = s.add_point(DVec3.new(p[0u64], p[1u64], p[2u64]))
+            }
+            for i in 0u64..triangles.len() { s.add_triangle(triangles[i], sf) }
+            if s.is_empty() { .None } else { .Some(move s) }
+        }
+        .Compound { parts } => {
+            let all = Solid.empty()
+            for i in 0u64..parts.len() {
+                if lint_collider_solid(parts[i]) is .Some(ps) { all.append(ps) }
+            }
+            if all.is_empty() { .None } else { .Some(move all) }
+        }
+    }
+}
+
+/// UV mapping quality summary of a textured model (`gather.rs::Skin`).
+@derive(Copy, Eq, Show)
+pub struct LintSkin {
+    pub texels: Option<f64>
+    pub bare: f64
+    pub pulled: f64
+}
+
+/// Measure a textured mesh's texels-per-metre median, bare share, and pulled share (`gather.rs::skin`).
+@deterministic
+pub fn measure_uv_skin(solid: Solid, tri_uvs: [[[f32; 2]; 3]], edge: u32) -> LintSkin {
+    let all_area = 0.0
+    let bare_area = 0.0
+    let pulled_area = 0.0
+    let dense = Vec.new<(f64, f64)>()
+    let ef = edge.to_f64()
+    let all_zero = true
+    for t in 0u64..tri_uvs.len() {
+        for k in 0u64..3u64 {
+            if tri_uvs[t][k][0u64] != 0.0f32 || tri_uvs[t][k][1u64] != 0.0f32 { all_zero = false; break }
+        }
+        if !all_zero { break }
+    }
+    let nt = if solid.triangles.len() < tri_uvs.len() { solid.triangles.len() } else { tri_uvs.len() }
+    for t in 0u64..nt {
+        let c = solid.corners(t)
+        let uvt = tri_uvs[t]
+        let uv_d: [[f64; 2]; 3] = [
+            [uvt[0u64][0u64].to_f64(), uvt[0u64][1u64].to_f64()],
+            [uvt[1u64][0u64].to_f64(), uvt[1u64][1u64].to_f64()],
+            [uvt[2u64][0u64].to_f64(), uvt[2u64][1u64].to_f64()],
+        ]
+        let .Some(g) = lint_grain(c, uv_d, [ef, ef]) else { continue }
+        all_area += g.area
+        if all_zero {
+            bare_area += g.area
+        } else if g.span > 1.0 {
+            dense.push((g.texels, g.area))
+            if g.pulled > LINT_TEX_PULLED && g.span > 8.0 {
+                pulled_area += g.area
+            }
+        }
+    }
+    dense.sort_by(|a: (f64, f64), b: (f64, f64)| -> Ordering { unwrap.f64_total_cmp(a.0, b.0) })
+    let total_d = 0.0
+    for i in 0u64..dense.len() { total_d += dense[i].1 }
+    let half = total_d * 0.5
+    let sum = 0.0
+    let middle: Option<f64> = .None
+    for i in 0u64..dense.len() {
+        sum += dense[i].1
+        if sum >= half { middle = .Some(dense[i].0); break }
+    }
+    let denom = unwrap.f64_max(all_area, 1.0e-12)
+    LintSkin { texels: middle, bare: bare_area / denom, pulled: pulled_area / denom }
+}
+
+/// Measure skin density directly across a `Model` with its painted `FinishMaps` (`a_picture_on_a_model_is_measured_in_the_scene`).
+@deterministic
+pub fn measure_model_skin(model: Model, finish: FinishMaps) -> LintSkin {
+    let world = model.world_rest()
+    let all_area = 0.0
+    let bare_area = 0.0
+    let pulled_area = 0.0
+    let dense = Vec.new<(f64, f64)>()
+    let ef = finish.size.to_f64()
+    for pi in 0u64..model.parts.len() {
+        if pi >= finish.layout.uvs.len() { continue }
+        let s = model.parts[pi].solid
+        let uvs = finish.layout.uvs[pi].view_of()
+        let xf = world[pi]
+        let nt = if s.triangles.len() < uvs.len() { s.triangles.len() } else { uvs.len() }
+        let all_zero = true
+        for t in 0u64..nt {
+            for k in 0u64..3u64 {
+                if uvs[t][k][0u64] != 0.0f32 || uvs[t][k][1u64] != 0.0f32 { all_zero = false; break }
+            }
+            if !all_zero { break }
+        }
+        for t in 0u64..nt {
+            let c = s.corners(t)
+            let w: [DVec3; 3] = [xf.transform_point3(c[0u64]), xf.transform_point3(c[1u64]), xf.transform_point3(c[2u64])]
+            let uvt = uvs[t]
+            let uv_d: [[f64; 2]; 3] = [
+                [uvt[0u64][0u64].to_f64(), uvt[0u64][1u64].to_f64()],
+                [uvt[1u64][0u64].to_f64(), uvt[1u64][1u64].to_f64()],
+                [uvt[2u64][0u64].to_f64(), uvt[2u64][1u64].to_f64()],
+            ]
+            let .Some(g) = lint_grain(w, uv_d, [ef, ef]) else { continue }
+            all_area += g.area
+            if all_zero {
+                bare_area += g.area
+            } else if g.span > 1.0 {
+                dense.push((g.texels, g.area))
+                if g.pulled > LINT_TEX_PULLED && g.span > 8.0 {
+                    pulled_area += g.area
+                }
+            }
+        }
+    }
+    dense.sort_by(|a: (f64, f64), b: (f64, f64)| -> Ordering { unwrap.f64_total_cmp(a.0, b.0) })
+    let total_d = 0.0
+    for i in 0u64..dense.len() { total_d += dense[i].1 }
+    let half = total_d * 0.5
+    let sum = 0.0
+    let middle: Option<f64> = .None
+    for i in 0u64..dense.len() {
+        sum += dense[i].1
+        if sum >= half { middle = .Some(dense[i].0); break }
+    }
+    let denom = unwrap.f64_max(all_area, 1.0e-12)
+    LintSkin { texels: middle, bare: bare_area / denom, pulled: pulled_area / denom }
+}
+
+pub struct LintThing {
+    pub id: str
+    pub group: str
+    pub what: str
+    pub body: Option<LintBodyKind>
+    pub moves: bool
+    pub clear: bool
+    /// Volume scale determinant (1.0 when unscaled).
+    pub scale_det: f64
+    pub placed: LintPlaced
+    pub shades: bool
+    pub skinned: bool
+    pub skin: Option<LintSkin>
+}
+
+pub struct LintBulb {
+    pub who: LintWho
+    pub beam: Option<(DVec3, f64)>
+    pub radius: f64
+}
+
+pub struct LintHull {
+    pub id: str
+    pub placed: LintPlaced
+}
+
+pub struct LintScene {
+    pub things: Vec<LintThing>
+    pub lamps: Vec<LintBulb>
+    pub left: Vec<(str, str)>
+}
+
+pub struct LintMoments {
+    pub ticks: Vec<u32>
+    pub places: std.BTreeMap<u64, Vec<Option<DAffine3>>>
+}
+
+pub fn LintMoments.rest() -> LintMoments {
+    LintMoments { ticks: Vec.new<u32>(), places: std.BTreeMap.new<u64, Vec<Option<DAffine3>>>() }
+}
+
+pub struct LintAsk {
+    pub kinds: Vec<LintKind>
+    pub allow: Vec<[str; 2]>
+    pub near: Option<f64>
+    pub count: bool
+    pub most: u64
+}
+
+pub fn LintAsk.wants(ask: LintAsk, k: LintKind) -> bool {
+    for i in 0u64..ask.kinds.len() { if ask.kinds[i] == k { return true } }
+    false
+}
+
+/// Authored scene entity input for `gather_lint_scene_within` (`gather.rs`).
+pub struct LintEntityInput {
+    pub id: str
+    pub parent: Option<str>
+    pub what: str
+    pub translation: [f64; 3]
+    pub rotation: pe_math.DQuat
+    pub scale: [f64; 3]
+    pub solid: Option<Solid>
+    pub body_kind: Option<LintBodyKind>
+    pub collider: Option<LintColliderShape>
+    pub sensor: bool
+    pub visible: bool
+    pub opacity: f64
+    pub casts_shadow: bool
+    pub skinned: bool
+    pub skin: Option<LintSkin>
+    /// Optional light: `(lumens, radius, casts_shadow, spot_dir_and_outer_deg)`.
+    pub light: Option<(f64, f64, bool, Option<([f64; 3], f64)>)>
+}
+
+pub fn LintEntityInput.primitive(
+    id: str,
+    kind: str,
+    size: [f64; 3],
+    at: [f64; 3],
+    body_kind: Option<LintBodyKind>,
+) -> LintEntityInput fails { Fault } {
+    let solid = if kind == "box" {
+        shape_box(size, 0.0, .None)?
+    } else if kind == "sphere" {
+        let s = shape_sphere(0.5, .Some(24u32))?
+        s.transform(DAffine3.from_scale(DVec3.new(size[0u64], size[1u64], size[2u64])))
+        s
+    } else if kind == "cylinder" {
+        let s = shape_cylinder(0.5, .Some(0.5), 1.0, .Y, .Some(24u32))?
+        s.transform(DAffine3.from_scale(DVec3.new(size[0u64], size[1u64], size[2u64])))
+        s
+    } else {
+        fail Fault.new("bad_primitive", "Unknown primitive kind `${kind}`.")
+    }
+    let col: Option<LintColliderShape> = match body_kind {
+        .Some(_) => .Some(.Box { half_extents: [size[0u64] * 0.5, size[1u64] * 0.5, size[2u64] * 0.5] })
+        .None => .None
+    }
+    LintEntityInput {
+        id: id.clone(), parent: .None, what: kind.clone(),
+        translation: at, rotation: pe_math.DQuat.identity(), scale: [1.0, 1.0, 1.0],
+        solid: .Some(move solid), body_kind, collider: move col, sensor: false,
+        visible: true, opacity: 1.0, casts_shadow: true, skinned: false, skin: .None, light: .None,
+    }
+}
+
+pub fn LintEntityInput.light_entity(
+    id: str,
+    at: [f64; 3],
+    radius: f64,
+    lumens: f64,
+    casts_shadow: bool,
+    spot: Option<([f64; 3], f64)>,
+) -> LintEntityInput {
+    LintEntityInput {
+        id: id.clone(), parent: .None, what: "light",
+        translation: at, rotation: pe_math.DQuat.identity(), scale: [1.0, 1.0, 1.0],
+        solid: .None, body_kind: .None, collider: .None, sensor: false,
+        visible: true, opacity: 1.0, casts_shadow: false, skinned: false, skin: .None,
+        light: .Some((lumens, radius, casts_shadow, spot)),
+    }
+}
+
+pub struct LintSceneInput {
+    pub entities: Vec<LintEntityInput>
+    /// Pairs of entity IDs joined by physics joints (grouped together, `gather.rs::groups`).
+    pub joints: Vec<[str; 2]>
+    /// Flat terrain ground height (`.None` for void terrain).
+    pub ground_height: Option<f64>
+}
+
+pub fn LintSceneInput.empty(ground_height: Option<f64>) -> LintSceneInput {
+    LintSceneInput {
+        entities: Vec.new<LintEntityInput>()
+        joints: Vec.new<[str; 2]>()
+        ground_height
+    }
+}
+
+priv fn stem_before_dot(s: str) -> str {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] == 46u8 {
+            let out = Vec.with_capacity<u8>(i)
+            for k in 0u64..i { out.push(b[k]) }
+            return std.text.from_utf8(out) catch { std.Malformed { .. } => s.clone() }
+        }
+    }
+    s.clone()
+}
+
+priv fn compute_groups(input: LintSceneInput) -> std.BTreeMap<str, str> {
+    let parent_of = std.BTreeMap.new<str, str>()
+    for i in 0u64..input.entities.len() {
+        if input.entities[i].parent is .Some(p) {
+            parent_of.insert(input.entities[i].id.clone(), p.clone())
+        }
+    }
+    let named = std.BTreeMap.new<str, str>()
+    for i in 0u64..input.entities.len() {
+        let cur = input.entities[i].id.clone()
+        let guard: u64 = 0u64
+        while guard < 64u64 {
+            guard += 1u64
+            match parent_of.get_cloned(cur) {
+                .Some(up) => { cur = move up }
+                .None => break
+            }
+        }
+        named.insert(input.entities[i].id.clone(), stem_before_dot(cur))
+    }
+    let links = std.BTreeMap.new<str, str>()
+    let find_root = |id: str, lks: std.BTreeMap<str, str>| -> str {
+        let cur = id.clone()
+        let g: u64 = 0u64
+        while g < 64u64 {
+            g += 1u64
+            match lks.get_cloned(cur) {
+                .Some(up) => if up != cur { cur = move up } else { break }
+                .None => break
+            }
+        }
+        cur
+    }
+    for ji in 0u64..input.joints.len() {
+        let a_opt = named.get_cloned(input.joints[ji][0u64])
+        let b_opt = named.get_cloned(input.joints[ji][1u64])
+        if a_opt is .Some(ag) && b_opt is .Some(bg) {
+            let ra = find_root(ag, links)
+            let rb = find_root(bg, links)
+            if ra != rb {
+                if ra > rb { links.insert(move ra, move rb) } else { links.insert(move rb, move ra) }
+            }
+        }
+    }
+    let out = std.BTreeMap.new<str, str>()
+    for i in 0u64..input.entities.len() {
+        let id = input.entities[i].id
+        let g = match named.get_cloned(id) { .Some(v) => find_root(v, links), .None => id.clone() }
+        out.insert(id.clone(), move g)
+    }
+    out
+}
+
+/// Gather a scene into shapes & lamps within a triangle budget `most` (`gather.rs::within`).
+pub fn gather_lint_scene_within(input: LintSceneInput, most: u64) -> (LintScene, Vec<LintHull>) {
+    let groups = compute_groups(input)
+    let lamps = Vec.new<LintBulb>()
+    let hulls = Vec.new<LintHull>()
+
+    // Order entities by triangle count ascending so budget leaves out as few as possible (`gather.rs`)
+    let order = Vec.new<(u64, u64)>()
+    for i in 0u64..input.entities.len() {
+        let e = input.entities[i]
+        let place = DAffine3.from_dquat(e.rotation.normalize())
+        place.translation = DVec3.new(e.translation[0u64], e.translation[1u64], e.translation[2u64])
+        if e.light is .Some((lumens, radius, casts_shadow, spot_opt)) {
+            if lumens > 0.0 && casts_shadow {
+                let beam: Option<(DVec3, f64)> = match spot_opt {
+                    .Some((dir_a, outer_deg)) => {
+                        let d = unwrap.dvec3_normalize_or(place.transform_vector3(DVec3.new(dir_a[0u64], dir_a[1u64], dir_a[2u64])), -DVec3.Z)
+                        .Some((d, std.math.rad64(outer_deg)))
+                    }
+                    .None => .None
+                }
+                lamps.push(LintBulb {
+                    who: LintWho { id: e.id.clone(), what: "light", at: e.translation }
+                    beam, radius,
+                })
+            }
+        }
+        if e.body_kind is .Some(bk) {
+            if !e.sensor && bk != .Kinematic {
+                if e.collider is .Some(col_shape) {
+                    if lint_collider_solid(col_shape) is .Some(cs) {
+                        hulls.push(LintHull {
+                            id: e.id.clone()
+                            placed: LintPlaced { shape: LintShape.new(cs), place }
+                        })
+                    }
+                }
+            }
+        }
+        if !e.visible || e.opacity <= 0.0 { continue }
+        if e.solid is .Some(s) {
+            order.push((s.triangles.len(), i))
+        }
+    }
+    order.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering {
+        match unwrap.u64_cmp(a.0, b.0) { .Equal => unwrap.u64_cmp(a.1, b.1), o => o }
+    })
+
+    let sum: u64 = 0u64
+    let fit_flags = Vec.filled<bool>(input.entities.len(), false)
+    let left_why = Vec.filled<str>(input.entities.len(), "")
+    for oi in 0u64..order.len() {
+        let (nt, idx) = order[oi]
+        sum += nt
+        if sum <= most {
+            fit_flags[idx] = true
+        } else {
+            left_why[idx] = "its ${nt} triangles are more than the ${most} that fit in one look"
+        }
+    }
+
+    let things = Vec.new<LintThing>()
+    let left = Vec.new<(str, str)>()
+    for i in 0u64..input.entities.len() {
+        let e = input.entities[i]
+        if !e.visible || e.opacity <= 0.0 { continue }
+        let .Some(solid_raw) = e.solid else { continue }
+        if !fit_flags[i] {
+            left.push((e.id.clone(), left_why[i].clone()))
+            continue
+        }
+        let s = solid_raw.clone_solid()
+        let sc = e.scale
+        let det = std.f64.abs(sc[0u64] * sc[1u64] * sc[2u64])
+        if sc[0u64] != 1.0 || sc[1u64] != 1.0 || sc[2u64] != 1.0 {
+            s.transform(DAffine3.from_scale(DVec3.new(sc[0u64], sc[1u64], sc[2u64])))
+        }
+        let shape = LintShape.new(s)
+        if shape.bounds is .None { continue }
+        let place = DAffine3.from_dquat(e.rotation.normalize())
+        place.translation = DVec3.new(e.translation[0u64], e.translation[1u64], e.translation[2u64])
+        let moves = match e.body_kind { .Some(.Dynamic) | .Some(.Kinematic) => true, _ => false }
+        let grp = match groups.get_cloned(e.id) { .Some(g) => g, .None => e.id.clone() }
+        things.push(LintThing {
+            id: e.id.clone()
+            group: move grp
+            what: e.what.clone()
+            body: e.body_kind
+            moves
+            clear: e.opacity < 1.0
+            scale_det: det
+            placed: LintPlaced { shape: move shape, place }
+            shades: e.casts_shadow
+            skinned: e.skinned
+            skin: e.skin
+        })
+    }
+    (LintScene { things: move things, lamps: move lamps, left: move left }, move hulls)
+}
+
+// ============================================================================
+// 4. Core Rules & `lint_look` (`lint/look.rs`, `lint/more.rs`)
+// ============================================================================
+
+@deterministic
+priv fn pattern_matches(text: str, pat: str) -> bool {
+    let pb: [u8] = pat
+    if !pb.is_empty() && pb[pb.len() - 1u64] == 42u8 {
+        let tb: [u8] = text
+        let plen = pb.len() - 1u64
+        if tb.len() < plen { return false }
+        for i in 0u64..plen { if tb[i] != pb[i] { return false } }
+        return true
+    }
+    text == pat
+}
+
+@deterministic
+priv fn thing_named(t: LintThing, name: str) -> bool {
+    pattern_matches(t.id, name) || pattern_matches(t.group, name) || pattern_matches(t.what, name)
+}
+
+@deterministic
+priv fn who_named(w: LintWho, name: str) -> bool {
+    pattern_matches(w.id, name) || pattern_matches(w.what, name)
+}
+
+@deterministic
+priv fn pair_allowed(ask: LintAsk, a: LintThing, b: LintThing) -> bool {
+    for i in 0u64..ask.allow.len() {
+        let x = ask.allow[i][0u64]; let y = ask.allow[i][1u64]
+        if (thing_named(a, x) && thing_named(b, y)) || (thing_named(a, y) && thing_named(b, x)) {
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+priv fn pair_who_allowed(ask: LintAsk, a: LintWho, b: LintWho) -> bool {
+    for i in 0u64..ask.allow.len() {
+        let x = ask.allow[i][0u64]; let y = ask.allow[i][1u64]
+        if (who_named(a, x) && who_named(b, y)) || (who_named(a, y) && who_named(b, x)) {
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn lint_give(a: LintThing, b: LintThing) -> f64 {
+    let sa = match a.placed.shape.bounds { .Some(bb) => dvec3_max_elem(bb.size()), .None => 0.0 }
+    let sb = match b.placed.shape.bounds { .Some(bb) => dvec3_max_elem(bb.size()), .None => 0.0 }
+    unwrap.f64_clamp(0.01 * unwrap.f64_min(sa, sb), LINT_GIVE_LO, LINT_GIVE_HI)
+}
+
+@inline
+priv fn thing_who(t: LintThing) -> LintWho {
+    let tr = t.placed.place.translation
+    LintWho { id: t.id.clone(), what: t.what.clone(), at: [tr.x, tr.y, tr.z] }
+}
+
+priv fn make_finding(kind: LintKind, move who: Vec<LintWho>, metres: f64, at: DVec3, message: str, hint: str) -> LintFinding {
+    LintFinding {
+        kind, who: move who, mm: metres * 1000.0,
+        at: [at.x, at.y, at.z], ticks: .None, worst: .None,
+        message: message.clone(), hint: hint.clone(),
+    }
+}
+
+@inline
+priv fn thing_loose(t: LintThing) -> bool {
+    t.moves && match t.body { .Some(.Dynamic) | .Some(.Kinematic) => true, _ => false }
+}
+
+@deterministic
+priv fn affine_abs_diff_eq(a: DAffine3, b: DAffine3, eps: f64) -> bool {
+    dvec3_abs_max(a.x_axis - b.x_axis) <= eps
+        && dvec3_abs_max(a.y_axis - b.y_axis) <= eps
+        && dvec3_abs_max(a.z_axis - b.z_axis) <= eps
+        && dvec3_abs_max(a.translation - b.translation) <= eps
+}
+
+@deterministic
+priv fn lint_rest_pair(a: LintThing, b: LintThing, count: bool) -> Option<LintFinding> {
+    let most = if count && !thing_loose(a) && !thing_loose(b) { lint_give(a, b) } else { unwrap.F64_POS_INF }
+    let .Some(c) = lint_crossing(a.placed, b.placed, 1.0e-4, most) else { return .None }
+    if !b.clear && !a.moves && lint_swallowed(a.placed, b.placed) {
+        let .Some(full) = lint_cross(a.placed, b.placed, 1.0e-4) else { return .None }
+        let ws = Vec.with_capacity<LintWho>(2u64); ws.push(thing_who(a)); ws.push(thing_who(b))
+        return .Some(make_finding(.Hidden, move ws, full.depth, full.at, "`${a.id}` lies in `${b.id}` as a whole, where nobody sees it.", "Move it out, or remove it."))
+    }
+    if !a.clear && !b.moves && lint_swallowed(b.placed, a.placed) {
+        let .Some(full) = lint_cross(b.placed, a.placed, 1.0e-4) else { return .None }
+        let ws = Vec.with_capacity<LintWho>(2u64); ws.push(thing_who(b)); ws.push(thing_who(a))
+        return .Some(make_finding(.Hidden, move ws, full.depth, full.at, "`${b.id}` lies in `${a.id}` as a whole, where nobody sees it.", "Move it out, or remove it."))
+    }
+    if c.depth <= lint_give(a, b) { return .None }
+    let swap = thing_loose(b) && !thing_loose(a)
+    let first_id = if swap { b.id } else { a.id }
+    let second_id = if swap { a.id } else { b.id }
+    let first_loose = if swap { thing_loose(b) } else { thing_loose(a) }
+    let text = "`${first_id}` stands ${lint_length(c.depth)} in `${second_id}`."
+    let ws = Vec.with_capacity<LintWho>(2u64)
+    if swap { ws.push(thing_who(b)); ws.push(thing_who(a)) } else { ws.push(thing_who(a)); ws.push(thing_who(b)) }
+    if first_loose {
+        .Some(make_finding(.Inside, move ws, c.depth, c.at, text, "Move it by that much, or name the pair in allow if it is meant."))
+    } else {
+        .Some(make_finding(.Built, move ws, c.depth, c.at, text, "Both are fixed. That is how walls, posts and rocks are built, so look before you change it."))
+    }
+}
+
+@deterministic
+priv fn lint_eyes(rays: LintRays, items: [LintPlaced], from: DVec3, normal: DVec3) -> Vec<DVec3> {
+    let u = unwrap.dvec3_any_orthonormal_vector(normal)
+    let v = DVec3.cross(normal, u)
+    let out = Vec.new<DVec3>()
+    let leans: [f64; 2] = [0.5, 1.1]
+    let dists: [f64; 5] = [0.5, 1.0, 2.0, 4.0, 8.0]
+    for li in 0u64..2u64 {
+        let lean = leans[li]
+        let (sl, cl) = std.f64.sin_cos(lean)
+        for k in 0u64..8u64 {
+            let turn = k.to_f64() * (pe_math.PI_F64 * 0.25)
+            let (st, ct) = std.f64.sin_cos(turn)
+            let way = normal * cl + (u * ct + v * st) * sl
+            let free = match rays.first(items, from, way, LINT_VIEW_REACH) { .Some((d, _)) => d, .None => LINT_VIEW_REACH }
+            for di in 0u64..5u64 {
+                if dists[di] < free { out.push(from + way * dists[di]) }
+            }
+        }
+    }
+    let free0 = match rays.first(items, from, normal, LINT_VIEW_REACH) { .Some((d, _)) => d, .None => LINT_VIEW_REACH }
+    for di in 0u64..5u64 {
+        if dists[di] < free0 { out.push(from + normal * dists[di]) }
+    }
+    out
+}
+
+priv fn lint_far_str(m: f64) -> str {
+    if m < COLLIDER_FAR { lint_length(m) } else { "${lint_length(m)} or more" }
+}
+
+priv fn thing_middle(t: LintThing) -> DVec3 {
+    match t.placed.bounds() {
+        .Some(b) => (b.min + b.max) * 0.5
+        .None => t.placed.place.translation
+    }
+}
+
+/// Evaluate all requested `LintKind`s over `scene` at rest or across `moments` (`look.rs::look` + `more.rs`).
+pub fn lint_look(
+    scene: LintScene,
+    moments: LintMoments,
+    ask: LintAsk,
+    hulls: [LintHull],
+    ground: |f64, f64| -> Option<f64> from { ground },
+    floor: |DVec3, f64| -> bool from { floor },
+) -> (Vec<LintFinding>, Vec<[str; 2]>) {
+    let things = scene.things.view_of()
+    let nt = things.len()
+    let given_up = std.BTreeSet.new<u64>()
+    let boxes = Vec.with_capacity<Option<Bounds>>(nt)
+    for i in 0u64..nt { boxes.push(things[i].placed.bounds()) }
+    let apart = |a: u64, b: u64| -> bool {
+        things[a].group != things[b].group && !pair_allowed(ask, things[a], things[b])
+    }
+    let out = Vec.new<LintFinding>()
+    let still = moments.ticks.is_empty()
+
+    // 1. Rest-pose crossings (`Inside`, `Built`, `Hidden`)
+    if still || ask.wants(.Built) || ask.wants(.Hidden) {
+        let near_pairs = lint_close(boxes.view_of(), 0.0)
+        for pi in 0u64..near_pairs.len() {
+            let a = near_pairs[pi][0u64]; let b = near_pairs[pi][1u64]
+            if !apart(a, b) || moments.places.contains(a) || moments.places.contains(b) { continue }
+            let w = lint_weigh(things[a].placed, things[b].placed, 1.0e-3, ask.most)
+            if w > ask.most {
+                let _ = given_up.insert((a << 32u64) | b)
+                continue
+            }
+            if lint_rest_pair(things[a], things[b], ask.count) is .Some(f) {
+                out.push(move f)
+            }
+        }
+    }
+
+    // 2. Motion over ticks (`Moving`, steady `Inside`/`Built`, `Near`)
+    if !still {
+        let nm = moments.ticks.len()
+        let reach = match ask.near { .Some(r) => r, .None => 0.0 }
+        let place_at = |i: u64, k: u64| -> Option<DAffine3> {
+            match moments.places.get_view(i) {
+                .Some(list) => if k < list.len() {
+                    match list[k] { .Some(a) => .Some(a.clone()), .None => .None }
+                } else { .None }
+                .None => .Some(things[i].placed.place.clone())
+            }
+        }
+        let pair_ticks = std.BTreeMap.new<u64, Vec<u64>>()
+        for k in 0u64..nm {
+            let kboxes = Vec.with_capacity<Option<Bounds>>(nt)
+            for i in 0u64..nt {
+                match place_at(i, k) {
+                    .Some(pl) => match things[i].placed.shape.bounds {
+                        .Some(sb) => kboxes.push(.Some(bounds_moved(sb, pl)))
+                        .None => kboxes.push(.None)
+                    }
+                    .None => kboxes.push(.None)
+                }
+            }
+            let kp = lint_close(kboxes.view_of(), reach)
+            for pi in 0u64..kp.len() {
+                let a = kp[pi][0u64]; let b = kp[pi][1u64]
+                if moments.places.contains(a) || moments.places.contains(b) {
+                    if apart(a, b) {
+                        let key = (a << 32u64) | b
+                        let vec = match pair_ticks.remove(key) { .Some(v) => move v, .None => Vec.new<u64>() }
+                        vec.push(k)
+                        pair_ticks.insert(key, move vec)
+                    }
+                }
+            }
+        }
+        let pair_keys = Vec.new<u64>()
+        pair_ticks.for_each { key, _v => pair_keys.push(key) }
+        for pk in 0u64..pair_keys.len() {
+            let key = pair_keys[pk]
+            let a = key >> 32u64
+            let b = key & 0xffff_ffffu64
+            let .Some(when) = pair_ticks.get_view(key) else { continue }
+            // Weigh worst moment
+            let worst_w: u64 = 0u64
+            for wi in 0u64..when.len() {
+                let k = when[wi]
+                if place_at(a, k) is .Some(pa) && place_at(b, k) is .Some(pb) {
+                    let pla = LintPlaced { shape: things[a].placed.shape.clone_shape(), place: pa }
+                    let plb = LintPlaced { shape: things[b].placed.shape.clone_shape(), place: pb }
+                    let w = lint_weigh(pla, plb, reach, ask.most)
+                    if w > worst_w { worst_w = w }
+                }
+            }
+            if worst_w > ask.most {
+                let _ = given_up.insert(key)
+                continue
+            }
+            let first_rel: Option<DAffine3> = .None
+            let steady = true
+            for k in 0u64..nm {
+                if place_at(a, k) is .Some(pa) && place_at(b, k) is .Some(pb) {
+                    let rel = pa.inverse().mul(pb)
+                    match first_rel {
+                        .Some(fr) => if !affine_abs_diff_eq(rel, fr, 1.0e-5) { steady = false }
+                        .None => { first_rel = .Some(rel) }
+                    }
+                }
+            }
+            if first_rel is .None { continue }
+            let slack = lint_give(things[a], things[b])
+            let deep_k = Vec.new<u64>()
+            let deep_c = Vec.new<LintCross>()
+            let least_opt: Option<(u64, f64, DVec3)> = .None
+            let limit_w = if steady { 1u64 } else { when.len() }
+            for wi in 0u64..limit_w {
+                let k = when[wi]
+                let .Some(pa) = place_at(a, k) else { continue }
+                let .Some(pb) = place_at(b, k) else { continue }
+                let pla = LintPlaced { shape: things[a].placed.shape.clone_shape(), place: pa }
+                let plb = LintPlaced { shape: things[b].placed.shape.clone_shape(), place: pb }
+                match lint_cross(pla, plb, 1.0e-4) {
+                    .Some(c) => if c.depth > slack { deep_k.push(k); deep_c.push(c) }
+                    .None => if reach > 0.0 {
+                        let lim_g = match least_opt { .Some(l) => l.1, .None => reach }
+                        if lint_gap(pla, plb, lim_g) is .Some((g, at)) {
+                            least_opt = .Some((k, g, at))
+                        }
+                    }
+                }
+            }
+            let (ta_i, tb_i) = if !things[a].moves || (!thing_loose(things[a]) && thing_loose(things[b])) {
+                (b, a)
+            } else {
+                (a, b)
+            }
+            if !deep_k.is_empty() {
+                let best_i: u64 = 0u64
+                for di in 1u64..deep_c.len() {
+                    if deep_c[di].depth > deep_c[best_i].depth { best_i = di }
+                }
+                let from_t = moments.ticks[deep_k[0u64]]
+                let to_t = moments.ticks[deep_k[deep_k.len() - 1u64]]
+                let worst_t = moments.ticks[deep_k[best_i]]
+                let c = deep_c[best_i]
+                let hint = "Change its path or its size, or name the pair in allow if it is meant."
+                let ws = Vec.with_capacity<LintWho>(2u64); ws.push(thing_who(things[ta_i])); ws.push(thing_who(things[tb_i]))
+                let f = if steady {
+                    let knd = if thing_loose(things[ta_i]) { LintKind.Inside } else { LintKind.Built }
+                    make_finding(knd, move ws, c.depth, c.at, "`${things[ta_i].id}` stands ${lint_length(c.depth)} in `${things[tb_i].id}` and moves along with it.", hint)
+                } else {
+                    make_finding(.Moving, move ws, c.depth, c.at, "`${things[ta_i].id}` goes ${lint_length(c.depth)} into `${things[tb_i].id}`, deepest at tick ${worst_t}.", hint)
+                }
+                f.ticks = .Some(if steady { [moments.ticks[0u64], moments.ticks[nm - 1u64]] } else { [from_t, to_t] })
+                f.worst = .Some(worst_t)
+                out.push(move f)
+            } else if !steady {
+                if least_opt is .Some((k, g, at)) {
+                    let tick = moments.ticks[k]
+                    let ws = Vec.with_capacity<LintWho>(2u64); ws.push(thing_who(things[ta_i])); ws.push(thing_who(things[tb_i]))
+                    let f = make_finding(.Near, move ws, reach - g, at, "`${things[ta_i].id}` passes `${things[tb_i].id}` with ${lint_length(g)} between them at tick ${tick}.", "Leave more room, or ask for a smaller `near`.")
+                    f.ticks = .Some([tick, tick])
+                    f.worst = .Some(tick)
+                    out.push(move f)
+                }
+            }
+        }
+    }
+
+    // 3. Coplanar z-fighting (`Flicker`)
+    if ask.wants(.Flicker) {
+        let opaque_placed = Vec.new<LintPlaced>()
+        let opaque_ids = Vec.new<u64>()
+        for i in 0u64..nt {
+            if !things[i].clear {
+                opaque_placed.push(things[i].placed.clone_placed())
+                opaque_ids.push(i)
+            }
+        }
+        let rays = LintRays.from_placed(opaque_placed.view_of(), opaque_ids.view_of())
+        let near_f = lint_close(boxes.view_of(), 1.0e-3)
+        for pi in 0u64..near_f.len() {
+            let a = near_f[pi][0u64]; let b = near_f[pi][1u64]
+            if !apart(a, b) || things[a].moves || things[b].moves || things[a].clear || things[b].clear { continue }
+            match lint_flicker(things[a].placed, things[b].placed, ask.most) {
+                .Err(_) => { let _ = given_up.insert((a << 32u64) | b) }
+                .Ok(planes_raw) => {
+                    let planes = Vec.new<LintFlicker>()
+                    for i in 0u64..planes_raw.len() {
+                        if planes_raw[i].area > LINT_FLUSH_AREA { planes.push(planes_raw[i]) }
+                    }
+                    planes.sort_by(|x: LintFlicker, y: LintFlicker| -> Ordering { unwrap.f64_total_cmp(y.area, x.area) })
+                    if planes.len() > LINT_LOOKED_PLANES { planes.truncate(LINT_LOOKED_PLANES) }
+                    let visible_planes = Vec.new<LintFlicker>()
+                    for i in 0u64..planes.len() {
+                        let fl = planes[i]
+                        let eye_pts = lint_eyes(rays, opaque_placed.view_of(), fl.at + fl.normal * 1.0e-3, fl.normal)
+                        let seen = for ei in 0u64..eye_pts.len() {
+                            let ep = eye_pts[ei]
+                            let under_ground = match ground(ep.x, ep.z) { .Some(h) => ep.y < h, .None => false }
+                            if !under_ground && floor(ep, LINT_EYE_HEIGHT) { break true }
+                        } else { false }
+                        if seen { visible_planes.push(fl) }
+                    }
+                    if !visible_planes.is_empty() {
+                        let area_cm2 = 0.0
+                        for i in 0u64..visible_planes.len() { area_cm2 += visible_planes[i].area * 1.0e4 }
+                        let ws = Vec.with_capacity<LintWho>(2u64); ws.push(thing_who(things[a])); ws.push(thing_who(things[b]))
+                        let text = "${fmt_fixed(area_cm2, 0u32)} cm\u{00b2} of `${things[a].id}` and `${things[b].id}` lie in one plane and flicker."
+                        let f = make_finding(.Flicker, move ws, 0.0, visible_planes[0u64].at, text, "Move one of them by a few millimetres.")
+                        f.mm = area_cm2
+                        out.push(move f)
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Floating & buried (`Floats`, `Buried`)
+    if ask.wants(.Floats) || ask.wants(.Buried) {
+        let gmap = std.BTreeMap.new<str, Vec<u64>>()
+        for i in 0u64..nt {
+            let grp = things[i].group
+            let list = match gmap.remove(grp) { .Some(v) => move v, .None => Vec.new<u64>() }
+            list.push(i)
+            gmap.insert(grp.clone(), move list)
+        }
+        let gnames = Vec.new<str>()
+        gmap.for_each { k, _v => gnames.push(k.clone()) }
+        for gi in 0u64..gnames.len() {
+            let g = gnames[gi]
+            let .Some(own_idx) = gmap.get_view(g) else { continue }
+            let has_fixed = for k in 0u64..own_idx.len() { if !things[own_idx[k]].moves { break true } } else { false }
+            if !has_fixed { continue }
+            let own_p = Vec.with_capacity<LintPlaced>(own_idx.len())
+            let whole_opt: Option<Bounds> = .None
+            let main_idx = own_idx[0u64]
+            for k in 0u64..own_idx.len() {
+                let ti = own_idx[k]
+                if things[ti].id == g { main_idx = ti }
+                own_p.push(things[ti].placed.clone_placed())
+                if things[ti].placed.bounds() is .Some(b) {
+                    whole_opt = match whole_opt { .Some(w) => .Some(Bounds.union(w, b)), .None => .Some(b) }
+                }
+            }
+            let .Some(whole) = whole_opt else { continue }
+            let size = dvec3_max_elem(whole.size())
+            let others_p = Vec.new<LintPlaced>()
+            for i in 0u64..nt {
+                if things[i].group != g { others_p.push(things[i].placed.clone_placed()) }
+            }
+            match lint_stand(own_p.view_of(), others_p.view_of(), ground) {
+                .Held => {}
+                .Buried { share, at } => {
+                    let text = if share >= 1.0 {
+                        "All of `${g}` is under the ground."
+                    } else {
+                        "${fmt_fixed(share * 100.0, 0u32)} % of `${g}` is under the ground."
+                    }
+                    let ws = Vec.with_capacity<LintWho>(1u64); ws.push(thing_who(things[main_idx]))
+                    out.push(make_finding(.Buried, move ws, share * whole.size().y, at, text, "Give it a height above the ground there."))
+                }
+                .Floats { by, at, beside } => {
+                    if by is .Some(by_m) {
+                        if by_m < LINT_AIR_LIMIT {
+                            let fixed_wall = match beside {
+                                .Some(d) => d < unwrap.f64_max(0.02 * size, 0.01) && d < by_m
+                                .None => false
+                            }
+                            if !fixed_wall && by_m > unwrap.f64_max(0.002 * size, 3.0e-3) {
+                                let ws = Vec.with_capacity<LintWho>(1u64); ws.push(thing_who(things[main_idx]))
+                                out.push(make_finding(.Floats, move ws, by_m, at, "`${g}` hangs ${lint_length(by_m)} above what is under it, and touches nothing.", "Lower it by that much, or place it with `on`."))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Lamps (`Dark`, `more.rs::lamps`)
+    if ask.wants(.Dark) {
+        let dark_p = Vec.with_capacity<LintPlaced>(nt)
+        let dark_act = Vec.with_capacity<bool>(nt)
+        for i in 0u64..nt {
+            dark_p.push(things[i].placed.clone_placed())
+            dark_act.push(!things[i].clear && things[i].shades)
+        }
+        for li in 0u64..scene.lamps.len() {
+            let l = scene.lamps[li]
+            let at = DVec3.new(l.who.at[0u64], l.who.at[1u64], l.who.at[2u64])
+            if lint_lamp(at, l.beam, l.radius, dark_p.view_of(), dark_act.view_of(), ground) is .Some(diag) {
+                let f = match diag {
+                    .Inside { index, depth } => {
+                        let ws = Vec.with_capacity<LintWho>(2u64); ws.push(l.who.clone_who()); ws.push(thing_who(things[index]))
+                        make_finding(.Dark, move ws, depth, at, "The lamp `${l.who.id}` stands ${lint_length(depth)} inside `${things[index].id}`, and no light gets out.", "Move it out, or set castsShadow: false on what is around it.")
+                    }
+                    .Blocked { index, share } => {
+                        let ws = Vec.with_capacity<LintWho>(2u64); ws.push(l.who.clone_who()); ws.push(thing_who(things[index]))
+                        make_finding(.Dark, move ws, 0.0, at, "${fmt_fixed(share * 100.0, 0u32)} % of the light of `${l.who.id}` ends within 5 cm, at `${things[index].id}`.", "Move it away from there, or set castsShadow: false on it.")
+                    }
+                    .Idle => {
+                        let ws = Vec.with_capacity<LintWho>(1u64); ws.push(l.who.clone_who())
+                        make_finding(.Dark, move ws, 0.0, at, "Nothing is within ${lint_length(l.radius)} of the lamp `${l.who.id}`, where its light ends.", "Raise its radius, or remove it.")
+                    }
+                }
+                let allowed_lamp = f.who.len() >= 2u64 && pair_who_allowed(ask, f.who[0u64], f.who[1u64])
+                if !allowed_lamp { out.push(move f) }
+            }
+        }
+    }
+
+    // 6. Colliders vs drawn (`Collider`, `more.rs::colliders`)
+    if ask.wants(.Collider) {
+        let drawn_p = Vec.with_capacity<LintPlaced>(nt)
+        for i in 0u64..nt { drawn_p.push(things[i].placed.clone_placed()) }
+        let hull_p = Vec.with_capacity<LintPlaced>(hulls.len())
+        for i in 0u64..hulls.len() { hull_p.push(hulls[i].placed.clone_placed()) }
+        let off = |p: DVec3| -> bool {
+            match ground(p.x, p.z) {
+                .Some(h) => p.y < h || p.y > h + COLLIDER_REACH
+                .None => false
+            }
+        }
+        let dedup_keys = Vec.new<str>()
+        let dedup_find = Vec.new<LintFinding>()
+        let dedup_extra = Vec.new<u64>()
+
+        for hi in 0u64..hulls.len() {
+            let h = hulls[hi]
+            let own_idx = Vec.new<u64>()
+            for i in 0u64..nt {
+                if !things[i].skinned && things[i].id == h.id { own_idx.push(i) }
+            }
+            let whose = if !own_idx.is_empty() {
+                thing_who(things[own_idx[0u64]])
+            } else {
+                let tr = h.placed.place.translation
+                LintWho { id: h.id.clone(), what: "body", at: [tr.x, tr.y, tr.z] }
+            }
+            let air = lint_outside(h.placed, drawn_p.view_of(), COLLIDER_FAR, off)
+            let short = LintSide.zero()
+            for oi in 0u64..own_idx.len() {
+                let s = lint_outside(things[own_idx[oi]].placed, hull_p.view_of(), COLLIDER_FAR, off)
+                if s.worst > short.worst { short = s }
+            }
+            let (side, text) = if air.worst >= short.worst {
+                (air, "The collider of `${h.id}` stands up to ${lint_far_str(air.worst)} outside of what is drawn, ${lint_length(air.mean)} on average. A player bumps into nothing there.")
+            } else {
+                (short, "`${h.id}` is drawn up to ${lint_far_str(short.worst)} outside of any collider, ${lint_length(short.mean)} on average. A player walks into it there.")
+            }
+            if side.worst <= COLLIDER_ROUGH { continue }
+            let sz_key = match h.placed.shape.bounds {
+                .Some(b) => {
+                    let s = b.size()
+                    "${std.f64.round(s.x * 100.0).to_i64()}:${std.f64.round(s.y * 100.0).to_i64()}:${std.f64.round(s.z * 100.0).to_i64()}"
+                }
+                .None => "none"
+            }
+            let gkey = "${whose.what}|${sz_key}"
+            let ws = Vec.with_capacity<LintWho>(1u64); ws.push(whose.clone_who())
+            let f = make_finding(.Collider, move ws, side.worst, side.at, text, "Fit it with model.build, or geometry.fit for an imported model.")
+            let found_slot: Option<u64> = .None
+            for di in 0u64..dedup_keys.len() {
+                if dedup_keys[di] == gkey { found_slot = .Some(di); break }
+            }
+            match found_slot {
+                .Some(di) => {
+                    dedup_extra[di] = dedup_extra[di] + 1u64
+                    if f.mm > dedup_find[di].mm { dedup_find[di] = move f }
+                }
+                .None => {
+                    dedup_keys.push(move gkey)
+                    dedup_find.push(move f)
+                    dedup_extra.push(0u64)
+                }
+            }
+        }
+        for di in 0u64..dedup_find.len() {
+            let f = dedup_find[di].clone_finding()
+            if dedup_extra[di] > 0u64 {
+                f.message = "${f.message} ${dedup_extra[di]} more `${f.who[0u64].what}` have the same collider."
+            }
+            out.push(move f)
+        }
+    }
+
+    // 7. Texture coordinates & stretch (`Texture`, `more.rs::pictures`)
+    if ask.wants(.Texture) {
+        let seen_what = Vec.new<str>()
+        let first_idx = Vec.new<u64>()
+        let count_what = Vec.new<u64>()
+        for i in 0u64..nt {
+            if things[i].skin is .None { continue }
+            let slot: Option<u64> = .None
+            for si in 0u64..seen_what.len() {
+                if seen_what[si] == things[i].what { slot = .Some(si); break }
+            }
+            match slot {
+                .Some(si) => { count_what[si] = count_what[si] + 1u64 }
+                .None => {
+                    seen_what.push(things[i].what.clone())
+                    first_idx.push(i)
+                    count_what.push(1u64)
+                }
+            }
+        }
+        for si in 0u64..seen_what.len() {
+            let t = things[first_idx[si]]
+            let .Some(sk) = t.skin else { continue }
+            let places = if count_what[si] > 1u64 { " It stands in ${count_what[si]} places." } else { "" }
+            if sk.bare > 0.02 {
+                let ws = Vec.with_capacity<LintWho>(1u64); ws.push(thing_who(t))
+                out.push(make_finding(.Texture, move ws, 0.0, thing_middle(t), "${fmt_fixed(sk.bare * 100.0, 0u32)} % of the textured surface of `${t.id}` has no texture coordinates, so it shows a single texel.${places}", "Lay it out with model.bake, or in the program that made it."))
+            } else if sk.pulled > 0.2 {
+                let ws = Vec.with_capacity<LintWho>(1u64); ws.push(thing_who(t))
+                out.push(make_finding(.Texture, move ws, 0.0, thing_middle(t), "The picture on ${fmt_fixed(sk.pulled * 100.0, 0u32)} % of the surface of `${t.id}` is pulled to more than ${fmt_fixed(LINT_TEX_PULLED, 0u32)} times its length.${places}", "Lay it out again with model.bake and uv: \"new\"."))
+            }
+        }
+    }
+
+    // 8. Coarse textures relative to neighbours (`Coarse`, `more.rs::coarse`)
+    if ask.wants(.Coarse) {
+        let sk_idx = Vec.new<u64>()
+        let sk_fine = Vec.new<f64>()
+        for i in 0u64..nt {
+            if things[i].skin is .Some(sk) {
+                if sk.texels is .Some(tpm) {
+                    let lin_scale = std.f64.pow(unwrap.f64_max(things[i].scale_det, 1.0e-9), 1.0 / 3.0)
+                    sk_idx.push(i)
+                    sk_fine.push(tpm / unwrap.f64_max(lin_scale, 1.0e-9))
+                }
+            }
+        }
+        let best_what = Vec.new<str>()
+        let best_find = Vec.new<LintFinding>()
+        let best_ratio = Vec.new<f64>()
+        for li in 0u64..sk_idx.len() {
+            let ti = sk_idx[li]; let fine = sk_fine[li]
+            let t = things[ti]
+            let .Some(own) = t.placed.bounds() else { continue }
+            let around = Vec.new<f64>()
+            for lj in 0u64..sk_idx.len() {
+                let o = things[sk_idx[lj]]
+                if o.what == t.what || !o.placed.shape.is_solid() { continue }
+                if o.placed.bounds() is .Some(ob) {
+                    if bounds_apart(own, ob) < 1.0 { around.push(sk_fine[lj]) }
+                }
+            }
+            if around.len() < 3u64 { continue }
+            around.sort_by(|a: f64, b: f64| -> Ordering { unwrap.f64_total_cmp(a, b) })
+            let usual = around[around.len() / 2u64]
+            let times = usual / unwrap.f64_max(fine, 1.0e-9)
+            if times > LINT_TEX_COARSE {
+                let ws = Vec.with_capacity<LintWho>(1u64); ws.push(thing_who(t))
+                let f = make_finding(.Coarse, move ws, 0.0, thing_middle(t), "`${t.id}` has ${fmt_fixed(fine, 0u32)} texels for a metre, and what stands beside it ${fmt_fixed(usual, 0u32)}.", "If a player comes close, give it larger maps or let its picture repeat more often.")
+                let slot: Option<u64> = .None
+                for bi in 0u64..best_what.len() { if best_what[bi] == t.what { slot = .Some(bi); break } }
+                match slot {
+                    .Some(bi) => if times > best_ratio[bi] { best_ratio[bi] = times; best_find[bi] = move f }
+                    .None => { best_what.push(t.what.clone()); best_find.push(move f); best_ratio.push(times) }
+                }
+            }
+        }
+        for bi in 0u64..best_find.len() { out.push(best_find[bi].clone_finding()) }
+    }
+
+    // Filter to requested kinds and sort canonically: kind asc, mm desc, target ids asc
+    let kept = Vec.with_capacity<LintFinding>(out.len())
+    for i in 0u64..out.len() {
+        if ask.wants(out[i].kind) { kept.push(out[i].clone_finding()) }
+    }
+    let si: u64 = 1u64
+    while si < kept.len() {
+        let cur = kept[si].clone_finding()
+        let sj = si
+        while sj > 0u64 && lint_finding_before(cur, kept[sj - 1u64]) {
+            kept[sj] = kept[sj - 1u64].clone_finding()
+            sj -= 1u64
+        }
+        kept[sj] = move cur
+        si += 1u64
+    }
+
+    let gu_out = Vec.new<[str; 2]>()
+    given_up.for_each { key =>
+        let a = key >> 32u64; let b = key & 0xffff_ffffu64
+        gu_out.push([things[a].id.clone(), things[b].id.clone()])
+    }
+    (move kept, move gu_out)
+}
+
+@deterministic
+priv fn lint_finding_before(a: LintFinding, b: LintFinding) -> bool {
+    let ra = a.kind.rank(); let rb = b.kind.rank()
+    if ra != rb { return ra < rb }
+    if a.mm != b.mm { return a.mm > b.mm }
+    let n = if a.who.len() < b.who.len() { a.who.len() } else { b.who.len() }
+    for i in 0u64..n {
+        if a.who[i].id != b.who[i].id { return a.who[i].id < b.who[i].id }
+    }
+    a.who.len() < b.who.len()
+}
+
+// ============================================================================
+// 5. Diagnostic Red/Blue Pair Pictures (`lint/pictures.rs`)
+// ============================================================================
+
+priv fn shape_to_solid(shape: LintShape, place: DAffine3, mat_idx: u32) -> Solid {
+    let out = Solid.empty()
+    let sf = Surface.new("skin", unwrap.SurfaceKind.Free)
+    sf.material = .Some(mat_idx)
+    let sid = out.add_surface(move sf)
+    for si in 0u64..shape.shells.len() {
+        let body = shape.shells[si].body
+        let first = out.points.len().to_u32()
+        for k in 0u64..body.points.len() { let _ = out.add_point(place.transform_point3(body.points[k])) }
+        for t in 0u64..body.triangles.len() {
+            let tri = body.triangles[t]
+            out.add_triangle([tri[0u64] + first, tri[1u64] + first, tri[2u64] + first], sid)
+        }
+    }
+    let sb = shape.sheets
+    let first = out.points.len().to_u32()
+    for k in 0u64..sb.points.len() { let _ = out.add_point(place.transform_point3(sb.points[k])) }
+    for t in 0u64..sb.triangles.len() {
+        let tri = sb.triangles[t]
+        out.add_triangle([tri[0u64] + first, tri[1u64] + first, tri[2u64] + first], sid)
+    }
+    out
+}
+
+@deterministic
+priv fn lint_open_view(s0: LintPlaced, s1: LintPlaced, at: DVec3, wide: f64) -> [f64; 2] {
+    let best_az = 35.0; let best_el = 25.0
+    let best_clear = unwrap.F64_NEG_INF
+    let elevs: [f64; 4] = [25.0, 50.0, 5.0, -20.0]
+    let inv0 = s0.place.inverse(); let inv1 = s1.place.inverse()
+    let ray_len = wide * 2.0
+    for ei in 0u64..4u64 {
+        let el = elevs[ei]
+        let (se, ce) = std.f64.sin_cos(std.math.rad64(el))
+        for k in 0u64..12u64 {
+            let az = 35.0 + k.to_f64() * 30.0
+            let (sa, ca) = std.f64.sin_cos(std.math.rad64(az))
+            let way = DVec3.new(sa * ce, se, -ca * ce)
+            let from = at + way * ray_len
+            let min_d = ray_len
+            let o0 = inv0.transform_point3(from); let d0 = inv0.transform_vector3(-way)
+            for si in 0u64..s0.shape.shells.len() {
+                if s0.shape.shells[si].body.ray(o0, d0, 0.0, min_d) is .Some(h) { min_d = h.distance }
+            }
+            let o1 = inv1.transform_point3(from); let d1 = inv1.transform_vector3(-way)
+            for si in 0u64..s1.shape.shells.len() {
+                if s1.shape.shells[si].body.ray(o1, d1, 0.0, min_d) is .Some(h) { min_d = h.distance }
+            }
+            let clear = min_d - k.to_f64() * 1.0e-6
+            if clear > best_clear + 1.0e-3 * wide {
+                best_clear = clear; best_az = az; best_el = el
+            }
+        }
+    }
+    [best_az, best_el]
+}
+
+/// Draw two tiles (outside + cross-section cut) of a crossing pair: first thing red (`#c8412f`),
+/// second thing blue (`#4a7fb5`) (`lint/pictures.rs::draw`).
+pub fn lint_draw_spot(s0: LintPlaced, s1: LintPlaced, at: DVec3, depth: f64, tile: u32) -> Picture fails { Fault } {
+    let model = Model.empty("lint_spot")
+    let red = hex_u32_to_linear(0xc8412fu32)
+    let blue = hex_u32_to_linear(0x4a7fb5u32)
+    model.materials.push(DocMaterial.named("first", "paint", red, 0.5f32, 0.0f32))
+    model.materials.push(DocMaterial.named("second", "paint", blue, 0.5f32, 0.0f32))
+
+    let home = DAffine3.from_translation(-at)
+    let sol0 = shape_to_solid(s0.shape, home.mul(s0.place), 0u32)
+    let sol1 = shape_to_solid(s1.shape, home.mul(s1.place), 1u32)
+    let d0 = sol0.digest(); let d1 = sol1.digest()
+    model.parts.push(ModelPart {
+        name: "thing_0", parent: .None, origin: DVec3.ZERO, solid: move sol0, material: .Some(0u32),
+        joint: .None, sockets: Vec.new<ModelSocket>(), decals: Vec.new<ModelDecal>(),
+        colliders: Vec.new<ModelCollider>(), morphs: Vec.new<MorphTarget>(), touches: Vec.new<str>(),
+        mass: .None, digest: move d0, reach: .None, follows: .None,
+    })
+    model.parts.push(ModelPart {
+        name: "thing_1", parent: .None, origin: DVec3.ZERO, solid: move sol1, material: .Some(1u32),
+        joint: .None, sockets: Vec.new<ModelSocket>(), decals: Vec.new<ModelDecal>(),
+        colliders: Vec.new<ModelCollider>(), morphs: Vec.new<MorphTarget>(), touches: Vec.new<str>(),
+        mass: .None, digest: move d1, reach: .None, follows: .None,
+    })
+
+    let small0 = match s0.shape.bounds { .Some(b) => DVec3.length(b.size()), .None => unwrap.F64_POS_INF }
+    let small1 = match s1.shape.bounds { .Some(b) => DVec3.length(b.size()), .None => unwrap.F64_POS_INF }
+    let small = unwrap.f64_min(small0, small1)
+    let wide = unwrap.f64_max(unwrap.f64_clamp(small * 1.3, 0.05, 3.0), depth * 4.0)
+    let view = lint_open_view(s0, s1, at, wide)
+    let (cut_nrm, cut_lens): ([f64; 3], PreviewLens) = if std.f64.abs(std.f64.sin(std.math.rad64(view[0u64]))) > 0.7 {
+        ([1.0, 0.0, 0.0], .Right)
+    } else {
+        ([0.0, 0.0, -1.0], .Front)
+    }
+    let shots = Vec.with_capacity<PreviewShot>(2u64)
+    shots.push(PreviewShot {
+        lens: .Orbit { azimuth_deg: view[0u64], elevation_deg: view[1u64] }
+        pass: .Beauty, wireframe: false, section_y: .None, section_plane: .None,
+        close_at: .Some([0.0, 0.0, 0.0]), close_size: .Some(wide),
+    })
+    shots.push(PreviewShot {
+        lens: cut_lens, pass: .Beauty, wireframe: false, section_y: .None,
+        section_plane: .Some(PreviewSectionPlane { point: [0.0, 0.0, 0.0], normal: cut_nrm }),
+        close_at: .Some([0.0, 0.0, 0.0]), close_size: .Some(wide),
+    })
+    render_contact_sheet(model, shots.view_of(), tile, tile)?
+}
+
+// ============================================================================
+// 6. Full `scene.lint` Command Runner (`lint/mod.rs`)
+// ============================================================================
+
+pub struct LintCommandResult {
+    pub json: str
+    pub findings: Vec<LintFinding>
+    pub sheet: Option<Picture>
+}
+
+priv fn validate_baseline_name(name: str) fails { Fault } {
+    let b: [u8] = name
+    let ok = b.len() >= 1u64 && b.len() <= 64u64
+    if ok {
+        for i in 0u64..b.len() {
+            let c = b[i]
+            let is_alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            if !(is_alnum || c == 45u8 || c == 95u8) { ok = false; break }
+        }
+    }
+    if !ok {
+        fail Fault.new("bad_baseline", "A baseline's name has letters, digits, `-` and `_`, 64 at most: `${name}`")
+    }
+}
+
+priv fn parse_lint_ask(args: std.json.Value, runs: bool) -> (LintAsk, bool) fails { Fault } {
+    let explicit_kinds = false
+    let kinds = Vec.new<LintKind>()
+    if args.get_view("kinds") is .Some(kv) {
+        if kv is .List { items } {
+            explicit_kinds = true
+            for i in 0u64..items.len() {
+                let name = items[i].as_str() ?? ""
+                let k = LintKind.find(name)?
+                let dup = for j in 0u64..kinds.len() { if kinds[j] == k { break true } } else { false }
+                if !dup { kinds.push(k) }
+            }
+        } else if !(kv is .Null) {
+            fail Fault.new("bad_args", "`kinds` is a list, such as [\"moving\", \"floats\"]")
+        }
+    }
+    if !explicit_kinds {
+        for i in 0u64..12u64 {
+            let k = ALL_LINT_KINDS[i]
+            if k != .Near && k != .Collider && k != .Coarse { kinds.push(k) }
+        }
+    }
+
+    let near: Option<f64> = .None
+    if args.get_view("near") is .Some(nv) {
+        if !(nv is .Null) {
+            let .Some(mm) = nv.as_f64() else {
+                fail Fault.new("bad_args", "`near` is a gap in millimetres, 0.1 to 1000")
+            }
+            if mm < 0.1 || mm > 1000.0 {
+                fail Fault.new("bad_args", "`near` is a gap in millimetres, 0.1 to 1000")
+            }
+            if !runs {
+                fail Fault.new("bad_args", "`near` looks at things that move, so it needs a `run`.")
+            }
+            let has_near = for i in 0u64..kinds.len() { if kinds[i] == .Near { break true } } else { false }
+            if !has_near { kinds.push(.Near) }
+            near = .Some(mm / 1000.0)
+        }
+    }
+    let has_near_k = for i in 0u64..kinds.len() { if kinds[i] == .Near { break true } } else { false }
+    if has_near_k && near is .None {
+        fail Fault.new("bad_args", "Give the gap in millimetres as `near`.")
+    }
+    let has_mov_k = for i in 0u64..kinds.len() { if kinds[i] == .Moving { break true } } else { false }
+    if !runs && explicit_kinds && has_mov_k {
+        fail Fault.new("bad_args", "`moving` needs a `run`.")
+    }
+
+    let allow = Vec.new<[str; 2]>()
+    if args.get_view("allow") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .List { items: pair } {
+                if pair.len() != 2u64 {
+                    fail Fault.new("bad_args", "`allow` is a list of pairs of names, such as [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]]")
+                }
+                let .Some(x) = pair[0u64].as_str() else {
+                    fail Fault.new("bad_args", "`allow` is a list of pairs of names, such as [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]]")
+                }
+                let .Some(y) = pair[1u64].as_str() else {
+                    fail Fault.new("bad_args", "`allow` is a list of pairs of names, such as [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]]")
+                }
+                allow.push([x.clone(), y.clone()])
+            } else {
+                fail Fault.new("bad_args", "`allow` is a list of pairs of names, such as [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]]")
+            }
+        }
+    }
+    (LintAsk { kinds: move kinds, allow: move allow, near, count: !explicit_kinds, most: LINT_PAIRS }, explicit_kinds)
+}
+
+/// Filter `moments` according to `ticks: [from, to]` or `[from, to, step]` (`lint/mod.rs::moments`).
+priv fn slice_moments(moments: LintMoments, args: std.json.Value) -> LintMoments fails { Fault } {
+    if moments.ticks.is_empty() { return LintMoments.rest() }
+    let last = moments.ticks[moments.ticks.len() - 1u64]
+    let from: u32 = 0u32
+    let to: u32 = last
+    let step: u32 = if last / 60u32 < 1u32 { 1u32 } else { last / 60u32 }
+    if args.get_view("ticks") is .Some(.List { items }) {
+        if items.len() == 2u64 {
+            from = (items[0u64].as_u64() ?? 0u64).to_u32()
+            to = (items[1u64].as_u64() ?? 0u64).to_u32()
+            step = 1u32
+        } else if items.len() == 3u64 {
+            from = (items[0u64].as_u64() ?? 0u64).to_u32()
+            to = (items[1u64].as_u64() ?? 0u64).to_u32()
+            step = (items[2u64].as_u64() ?? 0u64).to_u32()
+        } else if items.len() > 0u64 {
+            fail Fault.new("bad_args", "`ticks` is [from, to] or [from, to, step]")
+        }
+    }
+    if from > to || step == 0u32 {
+        fail Fault.new("bad_args", "`ticks` runs from a tick to a later one: [${from}, ${to}, ${step}]")
+    }
+    if to > last {
+        fail Fault.new("bad_args", "The run has ${last} ticks. Move it on with run.step first.")
+    }
+    let picked_idx = Vec.new<u64>()
+    let picked_ticks = Vec.new<u32>()
+    let t = from
+    while t <= to {
+        // Locate tick `t` in moments.ticks
+        for i in 0u64..moments.ticks.len() {
+            if moments.ticks[i] == t {
+                picked_idx.push(i)
+                picked_ticks.push(t)
+                break
+            }
+        }
+        if t > to - step { break }
+        t += step
+    }
+    if picked_ticks.len() > LINT_MAX_TICKS {
+        fail Fault.new("bad_args", "${picked_ticks.len()} ticks are too many at once, ${LINT_MAX_TICKS} is the most. Give a larger step.")
+    }
+    let out_places = std.BTreeMap.new<u64, Vec<Option<DAffine3>>>()
+    let keys = Vec.new<u64>()
+    moments.places.for_each { k, _v => keys.push(k) }
+    for ki in 0u64..keys.len() {
+        let k = keys[ki]
+        let .Some(src) = moments.places.get_view(k) else { continue }
+        let dst = Vec.with_capacity<Option<DAffine3>>(picked_idx.len())
+        for pi in 0u64..picked_idx.len() {
+            let idx = picked_idx[pi]
+            let entry: Option<DAffine3> = if idx < src.len() {
+                match src[idx] { .Some(a) => .Some(a.clone()), .None => .None }
+            } else { .None }
+            dst.push(move entry)
+        }
+        out_places.insert(k, move dst)
+    }
+    LintMoments { ticks: move picked_ticks, places: move out_places }
+}
+
+/// Execute `scene.lint` on an authored scene (`revision`, `input`, optional `run_moments`, `args_json`,
+/// and mutable baseline store) returning full canonical JSON + optional rendered picture sheet (`lint/mod.rs`).
+pub fn run_scene_lint(
+    revision: str,
+    input: LintSceneInput,
+    run_moments: Option<LintMoments>,
+    args_json: str,
+    mut baselines: std.BTreeMap<str, LintBaseline>,
+) -> LintCommandResult fails { Fault } {
+    let args = std.json.Value.parse(if args_json.is_empty() { "{}" } else { args_json }) catch {
+        e => fail Fault.new("bad_args", "Invalid JSON args for scene.lint: ${e}")
+    }
+    let has_run = run_moments is .Some(_) || (args.get_view("run") is .Some(.Str { .. }))
+    if !has_run && args.get_view("ticks") is .Some(tv) {
+        if !(tv is .Null) {
+            fail Fault.new("bad_args", "`ticks` needs a `run`: start one with run.start, move it with run.step and give its ID.")
+        }
+    }
+    let (ask, explicit_kinds) = parse_lint_ask(args, has_run)?
+    let limit_raw = match args.get_view("limit") { .Some(v) => v.as_u64() ?? LINT_SHOWN, .None => LINT_SHOWN }
+    let limit = if limit_raw < 1u64 { 1u64 } else if limit_raw > 200u64 { 200u64 } else { limit_raw }
+
+    let (scene, hulls) = gather_lint_scene_within(input, LINT_TRIANGLES)
+    let moments = match run_moments {
+        .Some(m) => slice_moments(m, args)?
+        .None => LintMoments.rest()
+    }
+    let gh = input.ground_height
+    let ground_fn = |_x: f64, _z: f64| -> Option<f64> { gh }
+    // Floor test: ground plane or top of any static collider within `below` vertically
+    let floor_fn = |p: DVec3, below: f64| -> bool {
+        let offs: [[f64; 2]; 5] = [[0.0, 0.0], [0.25, 0.0], [-0.25, 0.0], [0.0, 0.25], [0.0, -0.25]]
+        for oi in 0u64..5u64 {
+            let ox = p.x + offs[oi][0u64]; let oz = p.z + offs[oi][1u64]
+            let hit = match gh {
+                .Some(h) => p.y >= h - 1.0e-4 && p.y - h <= below
+                .None => false
+            }
+            if !hit {
+                let q = DVec3.new(ox, p.y, oz)
+                for hi in 0u64..hulls.len() {
+                    let hp = hulls[hi].placed
+                    let inv = hp.place.inverse()
+                    let lo = inv.transform_point3(q); let ld = inv.transform_vector3(-DVec3.Y)
+                    for si in 0u64..hp.shape.shells.len() {
+                        if hp.shape.shells[si].body.ray(lo, ld, 0.0, below) is .Some(_) { hit = true; break }
+                    }
+                    if hit { break }
+                }
+            }
+            if !hit { return false }
+        }
+        true
+    }
+    let used_hulls = if ask.wants(.Collider) { hulls.view_of() } else { hulls.view_of()[0u64..0u64] }
+    let (found_all, given_up) = lint_look(scene, moments, ask, used_hulls, ground_fn, floor_fn)
+
+    // Counts per kind (including `built` even when unlisted)
+    let counts = std.BTreeMap.new<str, u64>()
+    for i in 0u64..found_all.len() {
+        let kn = found_all[i].kind.name()
+        let prev = match counts.get_cloned(kn) { .Some(c) => c, .None => 0u64 }
+        counts.insert(move kn, prev + 1u64)
+    }
+    let found = Vec.with_capacity<LintFinding>(found_all.len())
+    for i in 0u64..found_all.len() {
+        if found_all[i].kind != .Built || explicit_kinds {
+            found.push(found_all[i].clone_finding())
+        }
+    }
+
+    let listed_kinds = Vec.new<str>()
+    for i in 0u64..ask.kinds.len() {
+        let k = ask.kinds[i]
+        if k != .Built || explicit_kinds { listed_kinds.push(k.name()) }
+    }
+
+    // Optional `against` baseline diff
+    let against_json: Option<str> = .None
+    if args.get_view("against") is .Some(.Str { value: bname }) {
+        validate_baseline_name(bname)?
+        let .Some(old) = baselines.get_view(bname) else {
+            fail Fault.new("missing_baseline", "Nothing was saved as `${bname}`. Save the findings of an earlier revision with save: \"${bname}\".")
+        }
+        let here = std.BTreeSet.new<str>()
+        for i in 0u64..input.entities.len() { let _ = here.insert(input.entities[i].id.clone()) }
+        let change = lint_baseline_compare(old, found.view_of(), listed_kinds.view_of(), here)
+
+        let solved_items = Vec.new<str>()
+        let lim_s = if change.solved.len() < LINT_SHOWN { change.solved.len() } else { LINT_SHOWN }
+        for si in 0u64..lim_s {
+            let k = change.solved[si]
+            let ids = Vec.with_capacity<str>(k.who.len())
+            for wi in 0u64..k.who.len() { ids.push(json_str_escaped(k.who[wi].id)) }
+            solved_items.push("{\"kind\":${json_str_escaped(k.kind)},\"between\":[${join_strs(ids.view_of(), ",")}],\"mm\":${fmt_json_num(k.mm, 10.0)}}")
+        }
+        let unknown_k = Vec.new<str>()
+        for ki in 0u64..listed_kinds.len() {
+            if !str_vec_contains(old.kinds.view_of(), listed_kinds[ki]) {
+                unknown_k.push(json_str_escaped(listed_kinds[ki]))
+            }
+        }
+        let unk_field = if !unknown_k.is_empty() { ",\"notLookedForThen\":[${join_strs(unknown_k.view_of(), ",")}]" } else { "" }
+        against_json = .Some("{\"name\":${json_str_escaped(bname)},\"revision\":${json_str_escaped(old.revision)},\"new\":${change.new_indices.len()},\"worse\":${change.worse.len()},\"same\":${change.same},\"solved\":${change.solved.len()},\"gone\":${change.gone.len()},\"solvedList\":[${join_strs(solved_items.view_of(), ",")}]${unk_field}}")
+
+        let worse_map = std.BTreeMap.new<u64, f64>()
+        for wi in 0u64..change.worse.len() { worse_map.insert(change.worse[wi].0, change.worse[wi].1) }
+        let new_set = std.BTreeSet.new<u64>()
+        for ni in 0u64..change.new_indices.len() { let _ = new_set.insert(change.new_indices[ni]) }
+        let filtered = Vec.new<LintFinding>()
+        for fi in 0u64..found.len() {
+            if worse_map.get_cloned(fi) is .Some(was_mm) {
+                let f = found[fi].clone_finding()
+                f.message = "${f.message} It was ${fmt_fixed(was_mm, 1u32)} before."
+                filtered.push(move f)
+            } else if new_set.contains(fi) {
+                filtered.push(found[fi].clone_finding())
+            }
+        }
+        found = move filtered
+    }
+
+    let ok = for i in 0u64..found.len() {
+        if !found[i].kind.is_info() { break false }
+    } else { true }
+
+    let notes = Vec.new<str>()
+    if found.len() > limit {
+        notes.push("${found.len() - limit} more. Ask for one kind with `kinds`, or for more with `limit`.")
+    }
+    if !explicit_kinds {
+        if counts.get_cloned("built") is .Some(bn) {
+            notes.push("${bn} pairs of fixed things stand in each other, which is mostly how things are built. `kinds: [\"built\"]` lists them, the deepest first.")
+        }
+    }
+    if !given_up.is_empty() {
+        notes.push("${given_up.len()} pairs were given up: over ${LINT_PAIRS} pairs of their triangles lie at the same place. Simpler models, or model.levels, would let them be measured.")
+    }
+
+    // Optional `save` baseline
+    let saved_json: Option<str> = .None
+    if args.get_view("save") is .Some(.Str { value: sname }) {
+        validate_baseline_name(sname)?
+        let kept = LintBaseline {
+            revision: revision.clone()
+            kinds: move listed_kinds
+            findings: lint_baseline_keep(found.view_of())
+        }
+        let n_kept = kept.findings.len()
+        baselines.insert(sname.clone(), move kept)
+        saved_json = .Some("{\"name\":${json_str_escaped(sname)},\"findings\":${n_kept}}")
+    }
+
+    // Optional `pictures` sheet for pair findings
+    let sheet_opt: Option<Picture> = .None
+    let want_pics = match args.get_view("pictures") {
+        .Some(.Bool { value }) => value
+        .Some(.Number { .. }) => true
+        _ => false
+    }
+    if want_pics {
+        let most_pics_raw = match args.get_view("pictures") { .Some(v) => v.as_u64() ?? 6u64, .None => 6u64 }
+        let most_pics = if most_pics_raw < 1u64 { 1u64 } else if most_pics_raw > 12u64 { 12u64 } else { most_pics_raw }
+        let tiles = Vec.new<Picture>()
+        for fi in 0u64..found.len() {
+            if tiles.len() >= most_pics { break }
+            let f = found[fi]
+            if f.who.len() != 2u64 { continue }
+            let i0: Option<u64> = .None
+            let i1: Option<u64> = .None
+            for ti in 0u64..scene.things.len() {
+                if scene.things[ti].id == f.who[0u64].id { i0 = .Some(ti) }
+                if scene.things[ti].id == f.who[1u64].id { i1 = .Some(ti) }
+            }
+            let .Some(a) = i0 else { continue }
+            let .Some(b) = i1 else { continue }
+            let k_opt: Option<u64> = match f.ticks {
+                .Some(_) => {
+                    let found_k: u64 = 0u64
+                    for mi in 0u64..moments.ticks.len() {
+                        if f.worst == .Some(moments.ticks[mi]) { found_k = mi; break }
+                    }
+                    .Some(found_k)
+                }
+                .None => .None
+            }
+            let get_pl = |idx: u64| -> DAffine3 {
+                match k_opt {
+                    .Some(k) => match moments.places.get_view(idx) {
+                        .Some(list) => if k < list.len() { list[k] ?? scene.things[idx].placed.place } else { scene.things[idx].placed.place }
+                        .None => scene.things[idx].placed.place
+                    }
+                    .None => scene.things[idx].placed.place
+                }
+            }
+            let p0 = LintPlaced { shape: scene.things[a].placed.shape.clone_shape(), place: get_pl(a) }
+            let p1 = LintPlaced { shape: scene.things[b].placed.shape.clone_shape(), place: get_pl(b) }
+            let d_m = if f.kind == .Flicker { 0.0 } else { f.mm / 1000.0 }
+            let tile = lint_draw_spot(p0, p1, DVec3.new(f.at[0u64], f.at[1u64], f.at[2u64]), d_m, 128u32)?
+            tiles.push(move tile)
+        }
+        if !tiles.is_empty() {
+            let cols: u64 = if tiles.len() > 3u64 { 2u64 } else { 1u64 }
+            sheet_opt = .Some(preview_grid(tiles.view_of(), cols))
+        }
+    }
+
+    // Assemble canonical JSON answer
+    let count_pairs = Vec.new<str>()
+    counts.for_each { k, v => count_pairs.push("${json_str_escaped(k)}:${v}") }
+    let shown_n = if found.len() < limit { found.len() } else { limit }
+    let issue_strs = Vec.with_capacity<str>(shown_n)
+    for i in 0u64..shown_n { issue_strs.push(found[i].to_json_str()) }
+    let note_strs = Vec.with_capacity<str>(notes.len())
+    for i in 0u64..notes.len() { note_strs.push(json_str_escaped(notes[i])) }
+
+    let extra = ""
+    if !given_up.is_empty() {
+        let gu_n = if given_up.len() < LINT_SHOWN { given_up.len() } else { LINT_SHOWN }
+        let gu_s = Vec.with_capacity<str>(gu_n)
+        for i in 0u64..gu_n {
+            gu_s.push("[${json_str_escaped(given_up[i][0u64])},${json_str_escaped(given_up[i][1u64])}]")
+        }
+        extra = "${extra},\"givenUp\":[${join_strs(gu_s.view_of(), ",")}]"
+    }
+    if !scene.left.is_empty() {
+        let by_why = std.BTreeMap.new<str, Vec<str>>()
+        for i in 0u64..scene.left.len() {
+            let (id, why) = scene.left[i]
+            let list = match by_why.remove(why) { .Some(v) => move v, .None => Vec.new<str>() }
+            list.push(id.clone())
+            by_why.insert(why.clone(), move list)
+        }
+        let left_items = Vec.new<str>()
+        by_why.for_each { why, ids =>
+            let take_n = if ids.len() < 6u64 { ids.len() } else { 6u64 }
+            let es = Vec.with_capacity<str>(take_n)
+            for k in 0u64..take_n { es.push(json_str_escaped(ids[k])) }
+            left_items.push("{\"why\":${json_str_escaped(why)},\"count\":${ids.len()},\"entities\":[${join_strs(es.view_of(), ",")}]}")
+        }
+        extra = "${extra},\"left\":[${join_strs(left_items.view_of(), ",")}]"
+    }
+    if against_json is .Some(aj) { extra = "${extra},\"against\":${aj}" }
+    if saved_json is .Some(sj) { extra = "${extra},\"saved\":${sj}" }
+    if sheet_opt is .Some(sh) {
+        extra = "${extra},\"previews\":[{\"width\":${sh.width},\"height\":${sh.height},\"covered\":${sh.covered_pixels},\"digest\":${json_str_escaped(sh.digest())}}]"
+    }
+    let ok_s = if ok { "true" } else { "false" }
+    let json = "{\"ok\":${ok_s},\"revision\":${json_str_escaped(revision)},\"things\":${scene.things.len()},\"counts\":{${join_strs(count_pairs.view_of(), ",")}},\"issues\":[${join_strs(issue_strs.view_of(), ",")}],\"notes\":[${join_strs(note_strs.view_of(), ",")}]${extra}}"
+
+    LintCommandResult { json: move json, findings: move found, sheet: move sheet_opt }
+}

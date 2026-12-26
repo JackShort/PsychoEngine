@@ -1,0 +1,1305 @@
+/// Pure-Blood baseline/sequential JPEG decoder (exact `zune-jpeg` integer IDCT,
+/// triangle-filtered upsamplers, and fixed-point YCbCr->RGB/RGBA conversion),
+/// baseline JPEG encoder (for deterministic material/backdrop roundtrip tests),
+/// and pure-Blood PNG decoder/encoder over `std.compress.deflate`.
+namespace art
+
+// ---------------------------------------------------------------------------
+// JPEG Constants
+// ---------------------------------------------------------------------------
+
+priv const JPEG_UNZIGZAG: [u64; 64] = [
+    0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+]
+
+priv const IDCT_CONST_BITS: i32 = 13i32
+priv const IDCT_PASS1_SHIFT: i32 = 11i32
+priv const IDCT_PASS1_ROUND: i32 = 1024i32
+priv const IDCT_OUTPUT_SHIFT: i32 = 18i32
+priv const IDCT_SCALE_BITS: i32 = 33_685_504i32 // (1 << 17) + (128 << 18)
+
+@derive(Copy, Eq, Show)
+pub enum JpegColorSpace {
+    Rgb
+    Rgba
+    Luma
+}
+
+@derive(Copy, Eq, Show)
+pub struct JpegInfo {
+    pub width: u32
+    pub height: u32
+    pub components: u8
+    pub is_rgb: bool
+}
+
+pub struct JpegImage {
+    pub width: u32
+    pub height: u32
+    pub color: JpegColorSpace
+    pub pixels: Vec<u8>
+}
+
+priv struct HuffTable {
+    defined: bool
+    counts: [u32; 17]
+    min_code: [i32; 17]
+    max_code: [i32; 17]
+    val_ptr: [u32; 17]
+    symbols: [u8; 256]
+    num_symbols: u32
+}
+
+priv fn HuffTable.empty() -> HuffTable {
+    HuffTable {
+        defined: false
+        counts: [0u32; 17]
+        min_code: [0i32; 17]
+        max_code: [-1i32; 17]
+        val_ptr: [0u32; 17]
+        symbols: [0u8; 256]
+        num_symbols: 0u32
+    }
+}
+
+priv fn build_huff_table(counts_in: [u32; 17], syms: [u8; 256], total: u32) -> HuffTable {
+    let min_code: [i32; 17] = [0i32; 17]
+    let max_code: [i32; 17] = [-1i32; 17]
+    let val_ptr: [u32; 17] = [0u32; 17]
+    let code: i32 = 0i32
+    let idx: u32 = 0u32
+    for bits in 1u64..17u64 {
+        let cnt = counts_in[bits]
+        if cnt == 0u32 {
+            max_code[bits] = -1i32
+        } else {
+            val_ptr[bits] = idx
+            min_code[bits] = code
+            code += cnt.to_i32()
+            max_code[bits] = code - 1i32
+            idx += cnt
+        }
+        code = code << 1i32
+    }
+    HuffTable {
+        defined: true
+        counts: counts_in
+        min_code
+        max_code
+        val_ptr
+        symbols: syms
+        num_symbols: total
+    }
+}
+
+@derive(Copy)
+priv struct JpegComp {
+    id: u8
+    h_samp: u32
+    v_samp: u32
+    qt_id: u64
+    dc_id: u64
+    ac_id: u64
+    dc_pred: i32
+}
+
+priv fn JpegComp.empty() -> JpegComp {
+    JpegComp { id: 0u8, h_samp: 1u32, v_samp: 1u32, qt_id: 0u64, dc_id: 0u64, ac_id: 0u64, dc_pred: 0i32 }
+}
+
+@derive(Copy)
+priv struct JpegBitReader {
+    pos: u64
+    buf: u64
+    bits: u32
+    eof_hit: bool
+}
+
+priv fn JpegBitReader.new(start: u64) -> JpegBitReader {
+    JpegBitReader { pos: start, buf: 0u64, bits: 0u32, eof_hit: false }
+}
+
+priv fn JpegBitReader.fill(mut r: JpegBitReader, data: [u8]) {
+    while r.bits <= 56u32 {
+        if r.pos >= data.len() {
+            r.eof_hit = true
+            r.buf = r.buf << 8u64
+            r.bits += 8u32
+            continue
+        }
+        let b = data[r.pos]
+        if b == 0xffu8 {
+            if r.pos + 1u64 < data.len() {
+                let next = data[r.pos + 1u64]
+                if next == 0x00u8 {
+                    r.pos += 2u64
+                    r.buf = (r.buf << 8u64) | 0xffu64
+                    r.bits += 8u32
+                    continue
+                }
+                if next == 0xffu8 {
+                    r.pos += 1u64
+                    continue
+                }
+                // Hit a marker (RST / EOI / etc.): do not consume it; pad with zero bits.
+                r.buf = r.buf << 8u64
+                r.bits += 8u32
+                continue
+            } else {
+                r.eof_hit = true
+                r.buf = r.buf << 8u64
+                r.bits += 8u32
+                continue
+            }
+        }
+        r.pos += 1u64
+        r.buf = (r.buf << 8u64) | b.to_u64()
+        r.bits += 8u32
+    }
+}
+
+priv fn JpegBitReader.get_bits(mut r: JpegBitReader, data: [u8], n: u32) -> i32 {
+    if n == 0u32 { return 0i32 }
+    if r.bits < n {
+        r.fill(data)
+    }
+    let shift = (r.bits - n).to_u64()
+    let mask = (1u64 << n.to_u64()) - 1u64
+    let v = ((r.buf >> shift) & mask).to_i32()
+    r.bits -= n
+    v
+}
+
+priv fn JpegBitReader.decode_huff(mut r: JpegBitReader, data: [u8], table: HuffTable) -> u8 fails { ArtError } {
+    if !table.defined {
+        fail .InvalidData("missing JPEG Huffman table")
+    }
+    if r.bits < 16u32 {
+        r.fill(data)
+    }
+    let code: i32 = 0i32
+    for len in 1u64..17u64 {
+        let bit = r.get_bits(data, 1u32)
+        code = (code << 1i32) | bit
+        if code <= table.max_code[len] {
+            let idx = (table.val_ptr[len].to_i32() + (code - table.min_code[len])).to_u64()
+            if idx >= 256u64 {
+                fail .InvalidData("JPEG Huffman index out of range")
+            }
+            return table.symbols[idx]
+        }
+    }
+    fail .InvalidData("invalid JPEG Huffman code")
+}
+
+priv fn JpegBitReader.consume_restart(mut r: JpegBitReader, data: [u8], expected_rst: u8) -> () fails { ArtError } {
+    r.bits = 0u32
+    r.buf = 0u64
+    while r.pos + 1u64 < data.len() && data[r.pos] == 0xffu8 && data[r.pos + 1u64] == 0xffu8 {
+        r.pos += 1u64
+    }
+    if r.pos + 1u64 >= data.len() || data[r.pos] != 0xffu8 || data[r.pos + 1u64] != (0xd0u8 + expected_rst) {
+        fail .InvalidData("expected JPEG restart marker")
+    }
+    r.pos += 2u64
+}
+
+@inline
+priv fn jpeg_extend(v: i32, bits: u32) -> i32 {
+    if bits == 0u32 { return 0i32 }
+    let vt: i32 = 1i32 << (bits.to_i32() - 1i32)
+    if v < vt {
+        v + ((-1i32 << bits.to_i32()) + 1i32)
+    } else {
+        v
+    }
+}
+
+/// Exact `zune-jpeg` integer IDCT (`idct_int` / `idct_int_1x1`).
+@deterministic
+@overflow(wrap)
+priv fn jpeg_idct_int(mut coeff: [i32; 64], mut out: [i16], base: u64, stride: u64) {
+    let all_ac_zero = for k in 1u64..64u64 {
+        if coeff[k] != 0i32 { break false }
+    } else { true }
+    if all_ac_zero {
+        let dc = clamp_i32((coeff[0u64] + 4i32 + 1024i32) >> 3i32, 0i32, 255i32).to_i16()
+        for row in 0u64..8u64 {
+            let rbase = base + row * stride
+            for col in 0u64..8u64 {
+                out[rbase + col] = dc
+            }
+        }
+        return
+    }
+
+    // Vertical pass
+    for ptr in 0u64..8u64 {
+        let p2 = coeff[ptr + 16u64]
+        let p3 = coeff[ptr + 48u64]
+        let p1 = (p2 + p3) * 4433i32
+        let t2 = p1 + p3 * -15137i32
+        let t3 = p1 + p2 * 6270i32
+
+        let q2 = coeff[ptr]
+        let q3 = coeff[ptr + 32u64]
+        let t0 = (q2 + q3) << IDCT_CONST_BITS
+        let t1 = (q2 - q3) << IDCT_CONST_BITS
+
+        let x0 = (t0 + t3) + IDCT_PASS1_ROUND
+        let x3 = (t0 - t3) + IDCT_PASS1_ROUND
+        let x1 = (t1 + t2) + IDCT_PASS1_ROUND
+        let x2 = (t1 - t2) + IDCT_PASS1_ROUND
+
+        let o0 = coeff[ptr + 56u64]
+        let o1 = coeff[ptr + 40u64]
+        let o2 = coeff[ptr + 24u64]
+        let o3 = coeff[ptr + 8u64]
+
+        let r3 = o0 + o2
+        let r4 = o1 + o3
+        let r1 = o0 + o3
+        let r2 = o1 + o2
+        let r5 = (r3 + r4) * 9633i32
+
+        o0 = o0 * 2446i32
+        o1 = o1 * 16819i32
+        o2 = o2 * 25172i32
+        o3 = o3 * 12299i32
+
+        let s1 = r5 + r1 * -7373i32
+        let s2 = r5 + r2 * -20995i32
+        let s3 = r3 * -16069i32
+        let s4 = r4 * -3196i32
+
+        o3 = o3 + (s1 + s4)
+        o2 = o2 + (s2 + s3)
+        o1 = o1 + (s2 + s4)
+        o0 = o0 + (s1 + s3)
+
+        coeff[ptr] = (x0 + o3) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 8u64] = (x1 + o2) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 16u64] = (x2 + o1) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 24u64] = (x3 + o0) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 32u64] = (x3 - o0) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 40u64] = (x2 - o1) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 48u64] = (x1 - o2) >> IDCT_PASS1_SHIFT
+        coeff[ptr + 56u64] = (x0 - o3) >> IDCT_PASS1_SHIFT
+    }
+
+    // Horizontal pass
+    let pos = base
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let p2 = coeff[i + 2u64]
+        let p3 = coeff[i + 6u64]
+        let p1 = (p2 + p3) * 4433i32
+        let t2 = p1 + p3 * -15137i32
+        let t3 = p1 + p2 * 6270i32
+
+        let q2 = coeff[i]
+        let q3 = coeff[i + 4u64]
+        let t0 = (q2 + q3) << IDCT_CONST_BITS
+        let t1 = (q2 - q3) << IDCT_CONST_BITS
+
+        let x0 = (t0 + t3) + IDCT_SCALE_BITS
+        let x3 = (t0 - t3) + IDCT_SCALE_BITS
+        let x1 = (t1 + t2) + IDCT_SCALE_BITS
+        let x2 = (t1 - t2) + IDCT_SCALE_BITS
+
+        let o0 = coeff[i + 7u64]
+        let o1 = coeff[i + 5u64]
+        let o2 = coeff[i + 3u64]
+        let o3 = coeff[i + 1u64]
+
+        let r3 = o0 + o2
+        let r4 = o1 + o3
+        let r1 = o0 + o3
+        let r2 = o1 + o2
+        let r5 = (r3 + r4) * 9633i32
+
+        o0 = o0 * 2446i32
+        o1 = o1 * 16819i32
+        o2 = o2 * 25172i32
+        o3 = o3 * 12299i32
+
+        let s1 = r5 + r1 * -7373i32
+        let s2 = r5 + r2 * -20995i32
+        let s3 = r3 * -16069i32
+        let s4 = r4 * -3196i32
+
+        o3 = o3 + (s1 + s4)
+        o2 = o2 + (s2 + s3)
+        o1 = o1 + (s2 + s4)
+        o0 = o0 + (s1 + s3)
+
+        out[pos] = clamp_i32((x0 + o3) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 1u64] = clamp_i32((x1 + o2) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 2u64] = clamp_i32((x2 + o1) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 3u64] = clamp_i32((x3 + o0) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 4u64] = clamp_i32((x3 - o0) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 5u64] = clamp_i32((x2 - o1) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 6u64] = clamp_i32((x1 - o2) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+        out[pos + 7u64] = clamp_i32((x0 - o3) >> IDCT_OUTPUT_SHIFT, 0i32, 255i32).to_i16()
+
+        i += 8u64
+        pos += stride
+    }
+}
+
+/// Exact `zune-jpeg` horizontal 2x triangle upsampler.
+@deterministic
+priv fn upsample_h_row(src: [i16], src_off: u64, src_len: u64, mut dst: [i16], dst_off: u64, shift: i32, even: i32, odd: i32) {
+    if src_len <= 2u64 {
+        for x in 0u64..src_len {
+            let v = src[src_off + x]
+            dst[dst_off + x * 2u64] = v
+            dst[dst_off + x * 2u64 + 1u64] = v
+        }
+        return
+    }
+    dst[dst_off] = ((4i32 * src[src_off].to_i32() + even) >> shift).to_i16()
+    dst[dst_off + 1u64] = ((3i32 * src[src_off].to_i32() + src[src_off + 1u64].to_i32() + odd) >> shift).to_i16()
+    for x in 1u64..(src_len - 1u64) {
+        let cur = 3i32 * src[src_off + x].to_i32()
+        dst[dst_off + x * 2u64] = ((cur + src[src_off + x - 1u64].to_i32() + even) >> shift).to_i16()
+        dst[dst_off + x * 2u64 + 1u64] = ((cur + src[src_off + x + 1u64].to_i32() + odd) >> shift).to_i16()
+    }
+    let last = src_len - 1u64
+    let end = src_len * 2u64 - 2u64
+    dst[dst_off + end] = ((3i32 * src[src_off + last].to_i32() + src[src_off + last - 1u64].to_i32() + even) >> shift).to_i16()
+    dst[dst_off + end + 1u64] = ((4i32 * src[src_off + last].to_i32() + odd) >> shift).to_i16()
+}
+
+/// Upsample a full component plane (`cw x ch`) into (`full_w x full_h`) matching `zune-jpeg`.
+@deterministic
+priv fn upsample_plane(
+    src: [i16],
+    cw: u64,
+    ch: u64,
+    full_w: u64,
+    full_h: u64,
+    h_scale: u64,
+    v_scale: u64,
+) -> Vec<i16> {
+    if h_scale == 1u64 && v_scale == 1u64 {
+        let out = Vec.with_capacity<i16>(cw * ch)
+        for i in 0u64..(cw * ch) { out.push(src[i]) }
+        return out
+    }
+    let out = Vec.filled<i16>(full_w * full_h, 0i16)
+    if h_scale == 2u64 && v_scale == 1u64 {
+        for y in 0u64..ch {
+            upsample_h_row(src, y * cw, cw, mut out.items.slice_mut(0u64, out.len()), y * full_w, 2i32, 1i32, 2i32)
+        }
+        return out
+    }
+    if h_scale == 1u64 && v_scale == 2u64 {
+        for y in 0u64..ch {
+            let y_near = if y > 0u64 { y - 1u64 } else { 0u64 }
+            let y_far = if y + 1u64 < ch { y + 1u64 } else { ch - 1u64 }
+            let dst_top = (y * 2u64) * full_w
+            let dst_bot = (y * 2u64 + 1u64) * full_w
+            for x in 0u64..cw {
+                let c = src[y * cw + x].to_i32()
+                let n = src[y_near * cw + x].to_i32()
+                let f = src[y_far * cw + x].to_i32()
+                out[dst_top + x] = ((3i32 * c + n + 1i32) >> 2i32).to_i16()
+                out[dst_bot + x] = ((3i32 * c + f + 2i32) >> 2i32).to_i16()
+            }
+        }
+        return out
+    }
+    if h_scale == 2u64 && v_scale == 2u64 {
+        let tmp_top = Vec.filled<i16>(cw, 0i16)
+        let tmp_bot = Vec.filled<i16>(cw, 0i16)
+        for y in 0u64..ch {
+            let y_near = if y > 0u64 { y - 1u64 } else { 0u64 }
+            let y_far = if y + 1u64 < ch { y + 1u64 } else { ch - 1u64 }
+            for x in 0u64..cw {
+                let c = src[y * cw + x].to_i32()
+                tmp_top[x] = (3i32 * c + src[y_near * cw + x].to_i32()).to_i16()
+                tmp_bot[x] = (3i32 * c + src[y_far * cw + x].to_i32()).to_i16()
+            }
+            upsample_h_row(tmp_top.view_of(), 0u64, cw, mut out.items.slice_mut(0u64, out.len()), (y * 2u64) * full_w, 4i32, 8i32, 7i32)
+            upsample_h_row(tmp_bot.view_of(), 0u64, cw, mut out.items.slice_mut(0u64, out.len()), (y * 2u64 + 1u64) * full_w, 4i32, 8i32, 7i32)
+        }
+        return out
+    }
+    // Generic nearest-neighbor fallback
+    for y in 0u64..full_h {
+        let sy = min_u64(y / v_scale, ch - 1u64)
+        for x in 0u64..full_w {
+            let sx = min_u64(x / h_scale, cw - 1u64)
+            out[y * full_w + x] = src[sy * cw + sx]
+        }
+    }
+    out
+}
+
+/// Exact `zune-jpeg` YCbCr to RGB conversion for one pixel.
+@deterministic
+@inline
+priv fn ycbcr_to_rgb_pixel(y: i32, cb_in: i32, cr_in: i32) -> [u8; 3] {
+    let cr = cr_in - 128i32
+    let cb = cb_in - 128i32
+    let r_off = (26345i32 * cr + 32768i32) >> 16i32
+    let g_sub = (23401i32 * cr + 11277i32 * cb + 16383i32) >> 15i32
+    let b_off = (25297i32 * cb + 16384i32) >> 15i32
+    [
+        clamp_i32(y + cr + r_off, 0i32, 255i32).to_u8(),
+        clamp_i32(y - g_sub, 0i32, 255i32).to_u8(),
+        clamp_i32(y + cb + b_off, 0i32, 255i32).to_u8(),
+    ]
+}
+
+/// Parse JPEG headers without decoding pixels (for fast dimension validation).
+pub fn jpeg_probe(data: [u8]) -> JpegInfo fails { ArtError } {
+    if data.len() < 4u64 || data[0u64] != 0xffu8 || data[1u64] != 0xd8u8 {
+        fail .InvalidData("missing JPEG SOI marker")
+    }
+    let pos: u64 = 2u64
+    let adobe_transform: i32 = -1i32
+    while pos + 1u64 < data.len() {
+        while pos < data.len() && data[pos] != 0xffu8 { pos += 1u64 }
+        while pos < data.len() && data[pos] == 0xffu8 { pos += 1u64 }
+        if pos >= data.len() { break }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 0xd9u8 { break }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) { continue }
+        if pos + 2u64 > data.len() { fail .Truncated("truncated JPEG segment") }
+        let seg_len = read_u16_be(data, pos).to_u64()
+        if seg_len < 2u64 || pos + seg_len > data.len() { fail .Truncated("invalid JPEG segment length") }
+        let body = pos + 2u64
+        let body_len = seg_len - 2u64
+        if marker == 0xeeu8 && body_len >= 12u64 {
+            if data[body] == 65u8 && data[body + 1u64] == 100u8 && data[body + 2u64] == 111u8 && data[body + 3u64] == 98u8 && data[body + 4u64] == 101u8 {
+                adobe_transform = data[body + 11u64].to_i32()
+            }
+        }
+        if marker == 0xc0u8 || marker == 0xc1u8 {
+            if body_len < 6u64 { fail .Truncated("truncated JPEG SOF") }
+            let precision = data[body]
+            if precision != 8u8 { fail .Unsupported("only 8-bit JPEG precision is supported") }
+            let height = read_u16_be(data, body + 1u64).to_u32()
+            let width = read_u16_be(data, body + 3u64).to_u32()
+            let comps = data[body + 5u64]
+            if width == 0u32 || height == 0u32 || (comps != 1u8 && comps != 3u8) {
+                fail .Unsupported("unsupported JPEG dimensions or component count")
+            }
+            let is_rgb = comps == 3u8 && (adobe_transform == 0i32
+                || (body_len >= 15u64 && data[body + 6u64] == 82u8 && data[body + 9u64] == 71u8 && data[body + 12u64] == 66u8))
+            return JpegInfo { width, height, components: comps, is_rgb }
+        }
+        if marker == 0xc2u8 {
+            fail .Unsupported("progressive JPEG is not supported by baseline decoder")
+        }
+        pos += seg_len
+    }
+    fail .InvalidData("JPEG missing SOF marker")
+}
+
+/// Pure-Blood baseline/sequential JPEG decoder matching `zune-jpeg` output.
+pub fn jpeg_decode(data: [u8], out_color: JpegColorSpace, strict: bool) -> JpegImage fails { ArtError } {
+    if data.len() < 4u64 || data[0u64] != 0xffu8 || data[1u64] != 0xd8u8 {
+        fail .InvalidData("missing JPEG SOI marker")
+    }
+    if strict && (data[data.len() - 2u64] != 0xffu8 || data[data.len() - 1u64] != 0xd9u8) {
+        fail .InvalidData("JPEG missing trailing EOI marker")
+    }
+
+    let qtables: [[i32; 64]; 4] = [[0i32; 64]; 4]
+    let qdefined: [bool; 4] = [false; 4]
+    let dc_tables: [HuffTable; 4] = [HuffTable.empty(), HuffTable.empty(), HuffTable.empty(), HuffTable.empty()]
+    let ac_tables: [HuffTable; 4] = [HuffTable.empty(), HuffTable.empty(), HuffTable.empty(), HuffTable.empty()]
+    let comps: [JpegComp; 4] = [JpegComp.empty(), JpegComp.empty(), JpegComp.empty(), JpegComp.empty()]
+    let ncomp: u64 = 0u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let restart_interval: u32 = 0u32
+    let adobe_transform: i32 = -1i32
+    let seen_sof = false
+    let scan_start: u64 = 0u64
+    let scan_order: [u64; 4] = [0u64; 4]
+    let scan_comps: u64 = 0u64
+
+    let pos: u64 = 2u64
+    while pos + 1u64 < data.len() {
+        while pos < data.len() && data[pos] != 0xffu8 { pos += 1u64 }
+        while pos < data.len() && data[pos] == 0xffu8 { pos += 1u64 }
+        if pos >= data.len() { break }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 0xd9u8 { break }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) { continue }
+        if pos + 2u64 > data.len() { fail .Truncated("truncated JPEG marker") }
+        let seg_len = read_u16_be(data, pos).to_u64()
+        if seg_len < 2u64 || pos + seg_len > data.len() { fail .Truncated("invalid JPEG segment") }
+        let body = pos + 2u64
+        let end = pos + seg_len
+
+        if marker == 0xdbu8 {
+            // DQT
+            let p = body
+            while p < end {
+                let pq_tq = data[p]
+                p += 1u64
+                let prec = (pq_tq >> 4u8)
+                let tq = (pq_tq & 0x0fu8).to_u64()
+                if tq >= 4u64 { fail .InvalidData("invalid DQT id") }
+                if prec == 0u8 {
+                    if p + 64u64 > end { fail .Truncated("truncated 8-bit DQT") }
+                    for k in 0u64..64u64 {
+                        qtables[tq][k] = data[p + k].to_i32()
+                    }
+                    p += 64u64
+                } else if prec == 1u8 {
+                    if p + 128u64 > end { fail .Truncated("truncated 16-bit DQT") }
+                    for k in 0u64..64u64 {
+                        qtables[tq][k] = read_u16_be(data, p + k * 2u64).to_i32()
+                    }
+                    p += 128u64
+                } else {
+                    fail .InvalidData("invalid DQT precision")
+                }
+                qdefined[tq] = true
+            }
+        } else if marker == 0xc4u8 {
+            // DHT
+            let p = body
+            while p < end {
+                let tc_th = data[p]
+                p += 1u64
+                let tc = tc_th >> 4u8
+                let th = (tc_th & 0x0fu8).to_u64()
+                if tc > 1u8 || th >= 4u64 { fail .InvalidData("invalid DHT id") }
+                if p + 16u64 > end { fail .Truncated("truncated DHT counts") }
+                let counts: [u32; 17] = [0u32; 17]
+                let total: u32 = 0u32
+                for i in 1u64..17u64 {
+                    let c = data[p + i - 1u64].to_u32()
+                    counts[i] = c
+                    total += c
+                }
+                p += 16u64
+                if total > 256u32 || p + total.to_u64() > end { fail .Truncated("truncated DHT symbols") }
+                let syms: [u8; 256] = [0u8; 256]
+                for i in 0u64..total.to_u64() {
+                    syms[i] = data[p + i]
+                }
+                p += total.to_u64()
+                let tbl = build_huff_table(counts, syms, total)
+                if tc == 0u8 { dc_tables[th] = tbl } else { ac_tables[th] = tbl }
+            }
+        } else if marker == 0xddu8 {
+            // DRI
+            if seg_len != 4u64 { fail .InvalidData("invalid DRI length") }
+            restart_interval = read_u16_be(data, body).to_u32()
+        } else if marker == 0xeeu8 {
+            // APP14 Adobe
+            if end - body >= 12u64
+                && data[body] == 65u8 && data[body + 1u64] == 100u8
+                && data[body + 2u64] == 111u8 && data[body + 3u64] == 98u8 && data[body + 4u64] == 101u8
+            {
+                adobe_transform = data[body + 11u64].to_i32()
+            }
+        } else if marker == 0xc0u8 || marker == 0xc1u8 {
+            // SOF0 / SOF1
+            if end - body < 6u64 { fail .Truncated("truncated SOF") }
+            if data[body] != 8u8 { fail .Unsupported("only 8-bit JPEG is supported") }
+            height = read_u16_be(data, body + 1u64).to_u32()
+            width = read_u16_be(data, body + 3u64).to_u32()
+            ncomp = data[body + 5u64].to_u64()
+            if width == 0u32 || height == 0u32 || (ncomp != 1u64 && ncomp != 3u64) {
+                fail .Unsupported("unsupported JPEG dimensions or component count")
+            }
+            if end - body < 6u64 + ncomp * 3u64 { fail .Truncated("truncated SOF components") }
+            for c in 0u64..ncomp {
+                let off = body + 6u64 + c * 3u64
+                let id = data[off]
+                let hv = data[off + 1u64]
+                let h = (hv >> 4u8).to_u32()
+                let v = (hv & 0x0fu8).to_u32()
+                let qt = data[off + 2u64].to_u64()
+                if h == 0u32 || v == 0u32 || h > 4u32 || v > 4u32 || qt >= 4u64 {
+                    fail .InvalidData("invalid JPEG sampling factor or QT id")
+                }
+                comps[c] = JpegComp { id, h_samp: h, v_samp: v, qt_id: qt, dc_id: 0u64, ac_id: 0u64, dc_pred: 0i32 }
+            }
+            seen_sof = true
+        } else if marker == 0xc2u8 {
+            fail .Unsupported("progressive JPEG is not supported")
+        } else if marker == 0xdau8 {
+            // SOS
+            if !seen_sof { fail .InvalidData("SOS before SOF") }
+            if end - body < 1u64 { fail .Truncated("truncated SOS") }
+            scan_comps = data[body].to_u64()
+            if scan_comps != ncomp || end - body < 1u64 + scan_comps * 2u64 + 3u64 {
+                fail .Unsupported("non-interleaved or truncated SOS")
+            }
+            for sc in 0u64..scan_comps {
+                let cs = data[body + 1u64 + sc * 2u64]
+                let td_ta = data[body + 2u64 + sc * 2u64]
+                let td = (td_ta >> 4u8).to_u64()
+                let ta = (td_ta & 0x0fu8).to_u64()
+                if td >= 4u64 || ta >= 4u64 { fail .InvalidData("invalid SOS Huffman table id") }
+                let found = for c in 0u64..ncomp {
+                    if comps[c].id == cs {
+                        comps[c].dc_id = td
+                        comps[c].ac_id = ta
+                        scan_order[sc] = c
+                        break true
+                    }
+                } else { false }
+                if !found { fail .InvalidData("SOS component id not in SOF") }
+            }
+            scan_start = end
+            break
+        }
+        pos = end
+    }
+
+    if !seen_sof || scan_start == 0u64 {
+        fail .InvalidData("JPEG missing SOF or SOS")
+    }
+    for c in 0u64..ncomp {
+        if !qdefined[comps[c].qt_id] { fail .InvalidData("JPEG missing quantization table") }
+    }
+
+    let h_max: u32 = 1u32
+    let v_max: u32 = 1u32
+    for c in 0u64..ncomp {
+        h_max = max_u32(h_max, comps[c].h_samp)
+        v_max = max_u32(v_max, comps[c].v_samp)
+    }
+
+    let mcu_w = (h_max * 8u32).to_u64()
+    let mcu_h = (v_max * 8u32).to_u64()
+    let mcus_x = div_ceil_u64(width.to_u64(), mcu_w)
+    let mcus_y = div_ceil_u64(height.to_u64(), mcu_h)
+    let full_w = mcus_x * mcu_w
+    let full_h = mcus_y * mcu_h
+
+    // Allocate per-component decoded sample planes
+    let cw0 = mcus_x * (comps[0u64].h_samp * 8u32).to_u64()
+    let ch0 = mcus_y * (comps[0u64].v_samp * 8u32).to_u64()
+    let plane0 = Vec.filled<i16>(cw0 * ch0, 0i16)
+    let cw1: u64 = if ncomp == 3u64 { mcus_x * (comps[1u64].h_samp * 8u32).to_u64() } else { 0u64 }
+    let ch1: u64 = if ncomp == 3u64 { mcus_y * (comps[1u64].v_samp * 8u32).to_u64() } else { 0u64 }
+    let plane1 = Vec.filled<i16>(cw1 * ch1, 0i16)
+    let cw2: u64 = if ncomp == 3u64 { mcus_x * (comps[2u64].h_samp * 8u32).to_u64() } else { 0u64 }
+    let ch2: u64 = if ncomp == 3u64 { mcus_y * (comps[2u64].v_samp * 8u32).to_u64() } else { 0u64 }
+    let plane2 = Vec.filled<i16>(cw2 * ch2, 0i16)
+
+    let br = JpegBitReader.new(scan_start)
+    let mcu_idx: u32 = 0u32
+    let rst_num: u8 = 0u8
+    let total_mcus = (mcus_x * mcus_y).to_u32()
+
+    for my in 0u64..mcus_y {
+        for mx in 0u64..mcus_x {
+            for sc in 0u64..scan_comps {
+                let ci = scan_order[sc]
+                let hs = comps[ci].h_samp.to_u64()
+                let vs = comps[ci].v_samp.to_u64()
+                let qt = qtables[comps[ci].qt_id]
+                let dc_tbl = dc_tables[comps[ci].dc_id]
+                let ac_tbl = ac_tables[comps[ci].ac_id]
+                for by in 0u64..vs {
+                    for bx in 0u64..hs {
+                        let block: [i32; 64] = [0i32; 64]
+                        let dc_cat = br.decode_huff(data, dc_tbl)?.to_u32()
+                        if dc_cat > 11u32 { fail .InvalidData("invalid JPEG DC category") }
+                        let dc_diff = if dc_cat == 0u32 {
+                            0i32
+                        } else {
+                            jpeg_extend(br.get_bits(data, dc_cat), dc_cat)
+                        }
+                        comps[ci].dc_pred += dc_diff
+                        block[0u64] = comps[ci].dc_pred * qt[0u64]
+
+                        let k: u64 = 1u64
+                        while k < 64u64 {
+                            let rs = br.decode_huff(data, ac_tbl)?
+                            if rs == 0u8 { break }
+                            let run = (rs >> 4u8).to_u64()
+                            let cat = (rs & 0x0fu8).to_u32()
+                            if rs == 0xf0u8 {
+                                k += 16u64
+                                continue
+                            }
+                            if cat > 10u32 { fail .InvalidData("invalid JPEG AC category") }
+                            k += run
+                            if k >= 64u64 { fail .InvalidData("JPEG AC run overflow") }
+                            let ac_val = jpeg_extend(br.get_bits(data, cat), cat)
+                            block[JPEG_UNZIGZAG[k]] = ac_val * qt[k]
+                            k += 1u64
+                        }
+
+                        if ci == 0u64 {
+                            let px = (mx * hs + bx) * 8u64
+                            let py = (my * vs + by) * 8u64
+                            jpeg_idct_int(mut block, mut plane0.items.slice_mut(0u64, plane0.len()), py * cw0 + px, cw0)
+                        } else if ci == 1u64 {
+                            let px = (mx * hs + bx) * 8u64
+                            let py = (my * vs + by) * 8u64
+                            jpeg_idct_int(mut block, mut plane1.items.slice_mut(0u64, plane1.len()), py * cw1 + px, cw1)
+                        } else {
+                            let px = (mx * hs + bx) * 8u64
+                            let py = (my * vs + by) * 8u64
+                            jpeg_idct_int(mut block, mut plane2.items.slice_mut(0u64, plane2.len()), py * cw2 + px, cw2)
+                        }
+                    }
+                }
+            }
+
+            mcu_idx += 1u32
+            if restart_interval > 0u32 && (mcu_idx % restart_interval) == 0u32 && mcu_idx < total_mcus {
+                br.consume_restart(data, rst_num)?
+                rst_num = (rst_num + 1u8) & 7u8
+                for c in 0u64..ncomp { comps[c].dc_pred = 0i32 }
+            }
+        }
+    }
+
+    if strict && br.eof_hit {
+        fail .Truncated("premature EOF during JPEG scan")
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+
+    // Output assembly
+    if ncomp == 1u64 {
+        let up0 = upsample_plane(plane0.view_of(), cw0, ch0, full_w, full_h, (h_max / comps[0u64].h_samp).to_u64(), (v_max / comps[0u64].v_samp).to_u64())
+        match out_color {
+            .Luma => {
+                let pixels = Vec.with_capacity<u8>(w * h)
+                for y in 0u64..h {
+                    for x in 0u64..w {
+                        pixels.push(clamp_i32(up0[y * full_w + x].to_i32(), 0i32, 255i32).to_u8())
+                    }
+                }
+                return JpegImage { width, height, color: .Luma, pixels: move pixels }
+            }
+            .Rgb => {
+                let pixels = Vec.with_capacity<u8>(w * h * 3u64)
+                for y in 0u64..h {
+                    for x in 0u64..w {
+                        let g = clamp_i32(up0[y * full_w + x].to_i32(), 0i32, 255i32).to_u8()
+                        pixels.push(g); pixels.push(g); pixels.push(g)
+                    }
+                }
+                return JpegImage { width, height, color: .Rgb, pixels: move pixels }
+            }
+            .Rgba => {
+                let pixels = Vec.with_capacity<u8>(w * h * 4u64)
+                for y in 0u64..h {
+                    for x in 0u64..w {
+                        let g = clamp_i32(up0[y * full_w + x].to_i32(), 0i32, 255i32).to_u8()
+                        pixels.push(g); pixels.push(g); pixels.push(g); pixels.push(255u8)
+                    }
+                }
+                return JpegImage { width, height, color: .Rgba, pixels: move pixels }
+            }
+        }
+    }
+
+    // 3 components (YCbCr or RGB)
+    let is_rgb = adobe_transform == 0i32
+        || (comps[0u64].id == 82u8 && comps[1u64].id == 71u8 && comps[2u64].id == 66u8)
+    let up0 = upsample_plane(plane0.view_of(), cw0, ch0, full_w, full_h, (h_max / comps[0u64].h_samp).to_u64(), (v_max / comps[0u64].v_samp).to_u64())
+    let up1 = upsample_plane(plane1.view_of(), cw1, ch1, full_w, full_h, (h_max / comps[1u64].h_samp).to_u64(), (v_max / comps[1u64].v_samp).to_u64())
+    let up2 = upsample_plane(plane2.view_of(), cw2, ch2, full_w, full_h, (h_max / comps[2u64].h_samp).to_u64(), (v_max / comps[2u64].v_samp).to_u64())
+
+    match out_color {
+        .Luma => {
+            let pixels = Vec.with_capacity<u8>(w * h)
+            for y in 0u64..h {
+                for x in 0u64..w {
+                    pixels.push(clamp_i32(up0[y * full_w + x].to_i32(), 0i32, 255i32).to_u8())
+                }
+            }
+            JpegImage { width, height, color: .Luma, pixels: move pixels }
+        }
+        .Rgb => {
+            let pixels = Vec.with_capacity<u8>(w * h * 3u64)
+            for y in 0u64..h {
+                let row = y * full_w
+                for x in 0u64..w {
+                    let idx = row + x
+                    if is_rgb {
+                        pixels.push(clamp_i32(up0[idx].to_i32(), 0i32, 255i32).to_u8())
+                        pixels.push(clamp_i32(up1[idx].to_i32(), 0i32, 255i32).to_u8())
+                        pixels.push(clamp_i32(up2[idx].to_i32(), 0i32, 255i32).to_u8())
+                    } else {
+                        let rgb = ycbcr_to_rgb_pixel(up0[idx].to_i32(), up1[idx].to_i32(), up2[idx].to_i32())
+                        pixels.push(rgb[0u64]); pixels.push(rgb[1u64]); pixels.push(rgb[2u64])
+                    }
+                }
+            }
+            JpegImage { width, height, color: .Rgb, pixels: move pixels }
+        }
+        .Rgba => {
+            let pixels = Vec.with_capacity<u8>(w * h * 4u64)
+            for y in 0u64..h {
+                let row = y * full_w
+                for x in 0u64..w {
+                    let idx = row + x
+                    if is_rgb {
+                        pixels.push(clamp_i32(up0[idx].to_i32(), 0i32, 255i32).to_u8())
+                        pixels.push(clamp_i32(up1[idx].to_i32(), 0i32, 255i32).to_u8())
+                        pixels.push(clamp_i32(up2[idx].to_i32(), 0i32, 255i32).to_u8())
+                        pixels.push(255u8)
+                    } else {
+                        let rgb = ycbcr_to_rgb_pixel(up0[idx].to_i32(), up1[idx].to_i32(), up2[idx].to_i32())
+                        pixels.push(rgb[0u64]); pixels.push(rgb[1u64]); pixels.push(rgb[2u64]); pixels.push(255u8)
+                    }
+                }
+            }
+            JpegImage { width, height, color: .Rgba, pixels: move pixels }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Blood Baseline JPEG Encoder (4:4:4 YCbCr / Luma, Standard DHT)
+// ---------------------------------------------------------------------------
+
+priv const STD_DC_LUMA_BITS: [u8; 16] = [0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+priv const STD_DC_LUMA_VALS: [u8; 12] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+priv const STD_AC_LUMA_BITS: [u8; 16] = [0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8]
+priv const STD_AC_LUMA_VALS: [u8; 162] = [
+    0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x04u8, 0x11u8, 0x05u8, 0x12u8, 0x21u8, 0x31u8, 0x41u8, 0x06u8, 0x13u8, 0x51u8, 0x61u8, 0x07u8,
+    0x22u8, 0x71u8, 0x14u8, 0x32u8, 0x81u8, 0x91u8, 0xa1u8, 0x08u8, 0x23u8, 0x42u8, 0xb1u8, 0xc1u8, 0x15u8, 0x52u8, 0xd1u8, 0xf0u8,
+    0x24u8, 0x33u8, 0x62u8, 0x72u8, 0x82u8, 0x09u8, 0x0au8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1au8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+    0x29u8, 0x2au8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8,
+    0x4au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8, 0x5au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8,
+    0x6au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7au8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8,
+    0x8au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8, 0x99u8, 0x9au8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8,
+    0xa8u8, 0xa9u8, 0xaau8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8, 0xb9u8, 0xbau8, 0xc2u8, 0xc3u8, 0xc4u8, 0xc5u8,
+    0xc6u8, 0xc7u8, 0xc8u8, 0xc9u8, 0xcau8, 0xd2u8, 0xd3u8, 0xd4u8, 0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8, 0xd9u8, 0xdau8, 0xe1u8, 0xe2u8,
+    0xe3u8, 0xe4u8, 0xe5u8, 0xe6u8, 0xe7u8, 0xe8u8, 0xe9u8, 0xeau8, 0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8,
+    0xf9u8, 0xfau8,
+]
+
+priv const STD_Q_LUMA: [u8; 64] = [
+    16u8, 11u8, 10u8, 16u8, 24u8, 40u8, 51u8, 61u8,
+    12u8, 12u8, 14u8, 19u8, 26u8, 58u8, 60u8, 55u8,
+    14u8, 13u8, 16u8, 24u8, 40u8, 57u8, 69u8, 56u8,
+    14u8, 17u8, 22u8, 29u8, 51u8, 87u8, 80u8, 62u8,
+    18u8, 22u8, 37u8, 56u8, 68u8, 109u8, 103u8, 77u8,
+    24u8, 35u8, 55u8, 64u8, 81u8, 104u8, 113u8, 92u8,
+    49u8, 64u8, 78u8, 87u8, 103u8, 121u8, 120u8, 101u8,
+    72u8, 92u8, 95u8, 98u8, 112u8, 100u8, 103u8, 99u8,
+]
+
+@derive(Copy)
+priv struct JpegBitWriter {
+    buf: u64
+    bits: u32
+}
+
+priv fn JpegBitWriter.put_bits(mut w: JpegBitWriter, mut out: Vec<u8>, val: u32, len: u32) {
+    if len == 0u32 { return }
+    let mask = (1u64 << len.to_u64()) - 1u64
+    w.buf = (w.buf << len.to_u64()) | (val.to_u64() & mask)
+    w.bits += len
+    while w.bits >= 8u32 {
+        w.bits -= 8u32
+        let b = ((w.buf >> w.bits.to_u64()) & 0xffu64).to_u8()
+        out.push(b)
+        if b == 0xffu8 { out.push(0x00u8) }
+    }
+}
+
+priv fn JpegBitWriter.flush(mut w: JpegBitWriter, mut out: Vec<u8>) {
+    if w.bits > 0u32 {
+        let pad = 8u32 - w.bits
+        w.put_bits(mut out, (1u32 << pad) - 1u32, pad)
+    }
+}
+
+priv fn build_enc_huff(bits: [u8; 16], vals: [u8]) -> ([u32; 256], [u32; 256]) {
+    let codes: [u32; 256] = [0u32; 256]
+    let lens: [u32; 256] = [0u32; 256]
+    let code: u32 = 0u32
+    let vi: u64 = 0u64
+    for b in 0u64..16u64 {
+        let cnt = bits[b].to_u64()
+        for _ in 0u64..cnt {
+            let sym = vals[vi].to_u64()
+            codes[sym] = code
+            lens[sym] = (b + 1u64).to_u32()
+            code += 1u32
+            vi += 1u64
+        }
+        code = code << 1u32
+    }
+    (codes, lens)
+}
+
+@inline
+priv fn jpeg_bit_size(v_in: i32) -> (u32, u32) {
+    let abs_v: u32 = if v_in < 0i32 { (-v_in).to_u32() } else { v_in.to_u32() }
+    if abs_v == 0u32 { return (0u32, 0u32) }
+    let n = 32u32 - std.u32.leading_zeros(abs_v)
+    let bits: u32 = if v_in < 0i32 { (v_in + ((1i32 << n.to_i32()) - 1i32)).to_u32() } else { abs_v }
+    (n, bits)
+}
+
+@deterministic
+priv fn fdct_8x8(block: [f32; 64]) -> [f32; 64] {
+    let cos_tbl: [[f32; 8]; 8] = [[0.0f32; 8]; 8]
+    for u in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            cos_tbl[u][x] = std.f32.cos(((2u64 * x + 1u64).to_f32() * u.to_f32() * pe_math.PI_F32) / 16.0f32)
+        }
+    }
+    let tmp: [f32; 64] = [0.0f32; 64]
+    for y in 0u64..8u64 {
+        for u in 0u64..8u64 {
+            let cu: f32 = if u == 0u64 { 0.35355339f32 } else { 0.5f32 }
+            let sum: f32 = 0.0f32
+            for x in 0u64..8u64 {
+                sum += block[y * 8u64 + x] * cos_tbl[u][x]
+            }
+            tmp[y * 8u64 + u] = cu * sum
+        }
+    }
+    let out: [f32; 64] = [0.0f32; 64]
+    for u in 0u64..8u64 {
+        for v in 0u64..8u64 {
+            let cv: f32 = if v == 0u64 { 0.35355339f32 } else { 0.5f32 }
+            let sum: f32 = 0.0f32
+            for y in 0u64..8u64 {
+                sum += tmp[y * 8u64 + u] * cos_tbl[v][y]
+            }
+            out[v * 8u64 + u] = cv * sum
+        }
+    }
+    out
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+/// Deterministic baseline 4:4:4 JPEG encoder for RGB (`channels = 3`) or Luma (`channels = 1`).
+pub fn jpeg_encode_baseline(pixels: [u8], width: u32, height: u32, channels: u8, quality: u32) -> Vec<u8> fails { ArtError } {
+    if width == 0u32 || height == 0u32 || (channels != 1u8 && channels != 3u8) {
+        fail .InvalidDimensions("jpeg_encode_baseline expects 1 or 3 channels")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let ch = channels.to_u64()
+    if pixels.len() != w * h * ch {
+        fail .InvalidDimensions("jpeg_encode_baseline pixel buffer mismatch")
+    }
+    let q = min_u32(max_u32(quality, 1u32), 100u32)
+    let scale: u32 = if q < 50u32 { 5000u32 / q } else { 200u32 - q * 2u32 }
+    let qtable_zz: [u8; 64] = [0u8; 64]
+    for k in 0u64..64u64 {
+        let base_q = STD_Q_LUMA[JPEG_UNZIGZAG[k]].to_u32()
+        let v = (base_q * scale + 50u32) / 100u32
+        qtable_zz[k] = min_u32(max_u32(v, 1u32), 255u32).to_u8()
+    }
+    let (dc_codes, dc_lens) = build_enc_huff(STD_DC_LUMA_BITS, STD_DC_LUMA_VALS)
+    let (ac_codes, ac_lens) = build_enc_huff(STD_AC_LUMA_BITS, STD_AC_LUMA_VALS)
+
+    let out = Vec.with_capacity<u8>(w * h + 1024u64)
+    // SOI
+    out.push(0xffu8); out.push(0xd8u8)
+    // DQT (id 0)
+    out.push(0xffu8); out.push(0xdbu8); push_u16_be(mut out, 67u16); out.push(0u8)
+    for k in 0u64..64u64 { out.push(qtable_zz[k]) }
+    // SOF0
+    out.push(0xffu8); out.push(0xc0u8)
+    push_u16_be(mut out, (8u32 + 3u32 * channels.to_u32()).to_u16())
+    out.push(8u8)
+    push_u16_be(mut out, height.to_u16())
+    push_u16_be(mut out, width.to_u16())
+    out.push(channels)
+    for c in 0u8..channels {
+        out.push(c + 1u8); out.push(0x11u8); out.push(0u8)
+    }
+    // DHT DC 0
+    out.push(0xffu8); out.push(0xc4u8); push_u16_be(mut out, (19u64 + 12u64).to_u16()); out.push(0x00u8)
+    for i in 0u64..16u64 { out.push(STD_DC_LUMA_BITS[i]) }
+    for i in 0u64..12u64 { out.push(STD_DC_LUMA_VALS[i]) }
+    // DHT AC 0
+    out.push(0xffu8); out.push(0xc4u8); push_u16_be(mut out, (19u64 + 162u64).to_u16()); out.push(0x10u8)
+    for i in 0u64..16u64 { out.push(STD_AC_LUMA_BITS[i]) }
+    for i in 0u64..162u64 { out.push(STD_AC_LUMA_VALS[i]) }
+    // SOS
+    out.push(0xffu8); out.push(0xdau8)
+    push_u16_be(mut out, (6u32 + 2u32 * channels.to_u32()).to_u16())
+    out.push(channels)
+    for c in 0u8..channels { out.push(c + 1u8); out.push(0x00u8) }
+    out.push(0u8); out.push(63u8); out.push(0u8)
+
+    let bw = JpegBitWriter { buf: 0u64, bits: 0u32 }
+    let prev_dc: [i32; 3] = [0i32; 3]
+    let bx_n = div_ceil_u64(w, 8u64)
+    let by_n = div_ceil_u64(h, 8u64)
+
+    for my in 0u64..by_n {
+        for mx in 0u64..bx_n {
+            let blocks: [[f32; 64]; 3] = [[0.0f32; 64]; 3]
+            for py in 0u64..8u64 {
+                let sy = min_u64(my * 8u64 + py, h - 1u64)
+                for px in 0u64..8u64 {
+                    let sx = min_u64(mx * 8u64 + px, w - 1u64)
+                    let off = (sy * w + sx) * ch
+                    let idx = py * 8u64 + px
+                    if channels == 1u8 {
+                        blocks[0u64][idx] = pixels[off].to_f32() - 128.0f32
+                    } else {
+                        let r = pixels[off].to_f32()
+                        let g = pixels[off + 1u64].to_f32()
+                        let b = pixels[off + 2u64].to_f32()
+                        blocks[0u64][idx] = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b - 128.0f32
+                        blocks[1u64][idx] = -0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b
+                        blocks[2u64][idx] = 0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b
+                    }
+                }
+            }
+            for c in 0u64..ch {
+                let dct = fdct_8x8(blocks[c])
+                let zz: [i32; 64] = [0i32; 64]
+                for k in 0u64..64u64 {
+                    zz[k] = std.f32.round(dct[JPEG_UNZIGZAG[k]] / qtable_zz[k].to_f32()).to_i32()
+                }
+                let diff = zz[0u64] - prev_dc[c]
+                prev_dc[c] = zz[0u64]
+                let (dc_sz, dc_bits) = jpeg_bit_size(diff)
+                bw.put_bits(mut out, dc_codes[dc_sz.to_u64()], dc_lens[dc_sz.to_u64()])
+                bw.put_bits(mut out, dc_bits, dc_sz)
+
+                let last_nz: u64 = 0u64
+                for k in 1u64..64u64 {
+                    if zz[k] != 0i32 { last_nz = k }
+                }
+                let run: u32 = 0u32
+                let k: u64 = 1u64
+                while k <= last_nz {
+                    if zz[k] == 0i32 {
+                        run += 1u32
+                        if run == 16u32 {
+                            bw.put_bits(mut out, ac_codes[0xf0u64], ac_lens[0xf0u64])
+                            run = 0u32
+                        }
+                    } else {
+                        let (ac_sz, ac_bits) = jpeg_bit_size(zz[k])
+                        let sym = ((run << 4u32) | ac_sz).to_u64()
+                        bw.put_bits(mut out, ac_codes[sym], ac_lens[sym])
+                        bw.put_bits(mut out, ac_bits, ac_sz)
+                        run = 0u32
+                    }
+                    k += 1u64
+                }
+                if last_nz < 63u64 {
+                    bw.put_bits(mut out, ac_codes[0u64], ac_lens[0u64])
+                }
+            }
+        }
+    }
+    bw.flush(mut out)
+    // EOI
+    out.push(0xffu8); out.push(0xd9u8)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood PNG Decoder / Encoder (8-bit Gray/GrayA/RGB/RGBA, all 5 filters)
+// ---------------------------------------------------------------------------
+
+pub struct RgbaImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@overflow(wrap)
+priv fn crc32_update(crc_in: u32, data: [u8]) -> u32 {
+    let crc = crc_in
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u32..8u32 {
+            let mask = 0u32.wrapping_sub(crc & 1u32)
+            crc = (crc >> 1u32) ^ (0xedb8_8320u32 & mask)
+        }
+    }
+    crc
+}
+
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = abs_i32(p - ai)
+    let pb = abs_i32(p - bi)
+    let pc = abs_i32(p - ci)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Pure-Blood non-interlaced 8-bit PNG decoder (color types 0, 2, 4, 6) into RGBA8.
+@overflow(wrap)
+pub fn png_decode_rgba(data: [u8]) -> RgbaImage fails { ArtError } {
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if data.len() < 33u64 { fail .Truncated("truncated PNG") }
+    for i in 0u64..8u64 {
+        if data[i] != sig[i] { fail .InvalidData("invalid PNG signature") }
+    }
+    let pos: u64 = 8u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let color_type: u8 = 0u8
+    let seen_ihdr = false
+    let idat = Vec.new<u8>()
+
+    while pos + 12u64 <= data.len() {
+        let len = read_u32_be(data, pos).to_u64()
+        let typ_off = pos + 4u64
+        let body_off = pos + 8u64
+        if body_off + len + 4u64 > data.len() { fail .Truncated("truncated PNG chunk") }
+        let is_ihdr = data[typ_off] == 73u8 && data[typ_off + 1u64] == 72u8 && data[typ_off + 2u64] == 68u8 && data[typ_off + 3u64] == 82u8
+        let is_idat = data[typ_off] == 73u8 && data[typ_off + 1u64] == 68u8 && data[typ_off + 2u64] == 65u8 && data[typ_off + 3u64] == 84u8
+        let is_iend = data[typ_off] == 73u8 && data[typ_off + 1u64] == 69u8 && data[typ_off + 2u64] == 78u8 && data[typ_off + 3u64] == 68u8
+        if is_ihdr {
+            if len != 13u64 { fail .InvalidData("invalid IHDR length") }
+            width = read_u32_be(data, body_off)
+            height = read_u32_be(data, body_off + 4u64)
+            let depth = data[body_off + 8u64]
+            color_type = data[body_off + 9u64]
+            let interlace = data[body_off + 12u64]
+            if width == 0u32 || height == 0u32 || depth != 8u8 || interlace != 0u8 {
+                fail .Unsupported("only 8-bit non-interlaced PNG is supported")
+            }
+            seen_ihdr = true
+        } else if is_idat {
+            push_slice(mut idat, data[body_off..body_off + len])
+        } else if is_iend {
+            break
+        }
+        pos = body_off + len + 4u64
+    }
+    if !seen_ihdr { fail .InvalidData("PNG missing IHDR") }
+
+    let bpp: u64 = match color_type {
+        0u8 => 1u64
+        2u8 => 3u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => fail .Unsupported("unsupported PNG color type")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * bpp
+    let expected = h * (row_bytes + 1u64)
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options { max_out: expected, max_blocks: std.u64.MAX, size_hint: expected })?
+    } catch {
+        _ => fail .InvalidData("invalid PNG zlib stream")
+    }
+    if raw.len() != expected { fail .InvalidData("unexpected PNG decompressed size") }
+
+    let prev = Vec.filled<u8>(row_bytes, 0u8)
+    let cur = Vec.filled<u8>(row_bytes, 0u8)
+    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0u64..h {
+        let src_row = y * (row_bytes + 1u64)
+        let filt = raw[src_row]
+        for x in 0u64..row_bytes {
+            let v = raw[src_row + 1u64 + x]
+            let a: u8 = if x >= bpp { cur[x - bpp] } else { 0u8 }
+            let b: u8 = prev[x]
+            let c: u8 = if x >= bpp { prev[x - bpp] } else { 0u8 }
+            cur[x] = match filt {
+                0u8 => v
+                1u8 => v + a
+                2u8 => v + b
+                3u8 => v + (((a.to_u32() + b.to_u32()) >> 1u32).to_u8())
+                4u8 => v + paeth_predictor(a, b, c)
+                _ => fail .InvalidData("invalid PNG scanline filter")
+            }
+        }
+        for x in 0u64..w {
+            let off = x * bpp
+            if color_type == 6u8 {
+                rgba.push(cur[off]); rgba.push(cur[off + 1u64]); rgba.push(cur[off + 2u64]); rgba.push(cur[off + 3u64])
+            } else if color_type == 2u8 {
+                rgba.push(cur[off]); rgba.push(cur[off + 1u64]); rgba.push(cur[off + 2u64]); rgba.push(255u8)
+            } else if color_type == 4u8 {
+                let g = cur[off]
+                rgba.push(g); rgba.push(g); rgba.push(g); rgba.push(cur[off + 1u64])
+            } else {
+                let g = cur[off]
+                rgba.push(g); rgba.push(g); rgba.push(g); rgba.push(255u8)
+            }
+        }
+        let _ = std.slice.copy_bytes(mut prev.items.slice_mut(0u64, row_bytes), cur.view_of())
+    }
+    RgbaImage { width, height, rgba: move rgba }
+}
+
+priv fn push_png_chunk(mut out: Vec<u8>, tag: [u8; 4], body: [u8]) {
+    push_u32_be(mut out, body.len().to_u32())
+    for i in 0u64..4u64 { out.push(tag[i]) }
+    push_slice(mut out, body)
+    let crc = crc32_update(crc32_update(0xffff_ffffu32, tag), body) ^ 0xffff_ffffu32
+    push_u32_be(mut out, crc)
+}
+
+/// Pure-Blood RGBA8 PNG encoder using `std.compress.deflate.deflate_zlib`.
+pub fn png_encode_rgba(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { ArtError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if width == 0u32 || height == 0u32 || rgba.len() != w * h * 4u64 {
+        fail .InvalidDimensions("png_encode_rgba buffer size mismatch")
+    }
+    let out = Vec.with_capacity<u8>(w * h * 4u64 + 128u64)
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8u64 { out.push(sig[i]) }
+
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    push_u32_be(mut ihdr, width)
+    push_u32_be(mut ihdr, height)
+    ihdr.push(8u8); ihdr.push(6u8); ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
+    push_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+
+    let scanlines = Vec.with_capacity<u8>(h * (w * 4u64 + 1u64))
+    for y in 0u64..h {
+        scanlines.push(0u8)
+        let row_start = y * w * 4u64
+        push_slice(mut scanlines, rgba[row_start..row_start + w * 4u64])
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(scanlines.view_of(), 1u8)
+    push_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], compressed.view_of())
+    let empty: [u8; 0] = []
+    push_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+    out
+}
+
+/// Convert raw RGB24 bytes into RGBA8 (alpha = 255).
+pub fn rgb_to_rgba(rgb: [u8]) -> Vec<u8> {
+    let pixels = rgb.len() / 3u64
+    let out = Vec.with_capacity<u8>(pixels * 4u64)
+    for i in 0u64..pixels {
+        out.push(rgb[i * 3u64])
+        out.push(rgb[i * 3u64 + 1u64])
+        out.push(rgb[i * 3u64 + 2u64])
+        out.push(255u8)
+    }
+    out
+}

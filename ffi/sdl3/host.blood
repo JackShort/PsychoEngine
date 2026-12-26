@@ -1,0 +1,117 @@
+/// Safe high-level PsychoEngine SDL3 desktop host wrapper (`pe.ffi.sdl3`).
+///
+/// Key invariants:
+/// - `--preview-worker` and `--route` call `SdlSession.headless()` (or short-circuit before
+///   `SdlSession.open`), guaranteeing `SDL_Init` is NEVER invoked and zero OS window/AppKit/Wayland
+///   connection is created.
+/// - Audio output uses the lock-free C11 `_Atomic` SPSC ring buffer inside `c/pe_sdl3_shim.c`, so
+///   the RT audio callback never blocks or re-enters Blood.
+namespace pe.ffi.sdl3
+
+/// Parsed SDL3 version (`major.minor.micro`).
+@derive(Copy, Eq, Show)
+pub struct SdlVersion {
+    pub major: i32
+    pub minor: i32
+    pub micro: i32
+}
+
+/// Checks whether CLI arguments request zero-window headless execution (`--preview-worker` or `--route`),
+/// which MUST bypass `SDL_Init` entirely.
+pub fn should_bypass_sdl(args: [str]) -> bool {
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--preview-worker" || a == "--route" {
+            return true
+        }
+    }
+    false
+}
+
+/// Queries the linked SDL3 version without initializing any subsystem.
+pub fn linked_version() -> SdlVersion needs { Sdl3Raw } {
+    let raw = Sdl3Raw.version()
+    SdlVersion {
+        major: raw / 1000000i32
+        minor: (raw / 1000i32) % 1000i32
+        micro: raw % 1000i32
+    }
+}
+
+/// Active desktop or zero-window headless host session.
+@derive(Copy, Eq, Show)
+pub struct SdlSession {
+    priv initialized: bool
+    priv flags: u32
+}
+
+/// Zero-window headless session for `--preview-worker <DIR>` and `--route`: never calls `SDL_Init`.
+pub fn SdlSession.headless() -> SdlSession {
+    SdlSession { initialized: false, flags: INIT_NONE }
+}
+
+/// Opens an SDL3 session with the requested subsystem bitmask (`INIT_VIDEO | INIT_GAMEPAD | INIT_AUDIO`).
+pub fn SdlSession.open(flags: u32) -> Option<SdlSession> needs { Sdl3Raw } {
+    if Sdl3Raw.init(flags) == 0i32 {
+        .Some(SdlSession { initialized: true, flags })
+    } else {
+        .None
+    }
+}
+
+pub fn SdlSession.is_headless(s: SdlSession) -> bool { !s.initialized }
+pub fn SdlSession.flags(s: SdlSession) -> u32 { s.flags }
+
+pub fn SdlSession.close(s: SdlSession) needs { Sdl3Raw } {
+    if s.initialized {
+        Sdl3Raw.quit()
+    }
+}
+
+/// Opaque handle to a lock-free SPSC RT audio output ring buffer backed by `SDL_AudioStream`.
+@derive(Copy, Eq, Show)
+pub struct AudioRing {
+    pub handle: u64
+    pub null_mode: bool
+}
+
+pub fn AudioRing.open_device(sample_rate: u32, channels: u32, ring_frames: u32) -> Option<AudioRing> needs { Sdl3Raw } {
+    let h = Sdl3Raw.audio_open(sample_rate, channels, ring_frames, 0u32)
+    if h == 0u64 { .None } else { .Some(AudioRing { handle: h, null_mode: false }) }
+}
+
+pub fn AudioRing.open_null(sample_rate: u32, channels: u32, ring_frames: u32) -> Option<AudioRing> needs { Sdl3Raw } {
+    let h = Sdl3Raw.audio_open(sample_rate, channels, ring_frames, 1u32)
+    if h == 0u64 { .None } else { .Some(AudioRing { handle: h, null_mode: true }) }
+}
+
+pub fn AudioRing.push_f32(r: AudioRing, samples: [f32]) -> u64 needs { Sdl3Raw } {
+    Sdl3Raw.audio_push_f32(r.handle, samples)
+}
+
+pub fn AudioRing.drain_null_f32(r: AudioRing, mut out: [f32]) -> u64 needs { Sdl3Raw } {
+    Sdl3Raw.audio_drain_null_f32(r.handle, mut out)
+}
+
+pub fn AudioRing.set_paused(r: AudioRing, paused: bool) -> bool needs { Sdl3Raw } {
+    Sdl3Raw.audio_set_paused(r.handle, if paused { 1u32 } else { 0u32 }) == 0i32
+}
+
+pub fn AudioRing.stats(r: AudioRing) -> Option<PeSdlAudioStats> needs { Sdl3Raw } {
+    let st = PeSdlAudioStats {
+        pushed_frames: 0u64
+        consumed_frames: 0u64
+        underruns: 0u64
+        queued_frames: 0u32
+        capacity_frames: 0u32
+        sample_rate: 0u32
+        channels: 0u32
+        active: 0u32
+        null_mode: 0u32
+    }
+    if Sdl3Raw.audio_stats(r.handle, mut st) == 0i32 { .Some(st) } else { .None }
+}
+
+pub fn AudioRing.close(r: AudioRing) needs { Sdl3Raw } {
+    Sdl3Raw.audio_close(r.handle)
+}

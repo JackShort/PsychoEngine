@@ -1,0 +1,492 @@
+/// Exact 1:1 port of all 15 benchmark & portable-digest scenes from
+/// `crates/world/examples/support/physics_scenes.rs` (`f51dca77f`).
+namespace world
+
+priv struct SceneRng {
+    pub state: u64
+}
+
+priv fn SceneRng.unit(mut r: SceneRng) -> f32 {
+    r.state = r.state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    (r.state >> 40u64).to_f32() / 16777216.0f32
+}
+
+priv fn scene_cube_root(x: f32) -> f32 {
+    let root = pe_math.f32_max(x, 1.0f32)
+    for _ in 0u64..60u64 {
+        root = (2.0f32 * root + x / (root * root)) / 3.0f32
+    }
+    root
+}
+
+priv fn fmt_padded(prefix: str, val: u64, width: u64) -> str {
+    let digs = std.bytes.Bytes.with_capacity(width + prefix.len() + 4u64)
+    digs.push_str(prefix)
+    let buf: [u8; 20] = [48u8; 20]
+    let v = val
+    let len: u64 = 0u64
+    if v == 0u64 {
+        len = 1u64
+        buf[0u64] = 48u8
+    } else {
+        while v > 0u64 {
+            buf[len] = (48u64 + (v % 10u64)).to_u8()
+            v /= 10u64
+            len += 1u64
+        }
+    }
+    if len < width {
+        for _ in 0u64..(width - len) { digs.push_byte(48u8) }
+    }
+    let k = len
+    while k > 0u64 {
+        k -= 1u64
+        digs.push_byte(buf[k])
+    }
+    digs.into_str_lossy()
+}
+
+priv fn str_concat2(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    out.into_str_lossy()
+}
+
+priv fn dyn_body(move shape: Shape) -> Body {
+    let b = Body.default()
+    b.shape = move shape
+    b
+}
+
+priv fn static_body(move shape: Shape) -> Body {
+    let b = Body.default()
+    b.kind = .Static
+    b.shape = move shape
+    b
+}
+
+priv fn make_world(move joints: Vec<Joint>) -> Physics {
+    let cfg = PhysicsConfig.default()
+    cfg.joints = move joints
+    match Physics.new(move cfg) {
+        .Ok(w) => move w
+        .Err(_) => Physics.default()
+    }
+}
+
+pub fn scene_boxes(n: u64) -> Physics {
+    let w = make_world(Vec.new<Joint>())
+    let side = std.f32.ceil(std.f32.sqrt(n.to_f32() / 4.0f32)).to_u64()
+    for i in 0u64..n {
+        let col = i / 4u64
+        let level = (i % 4u64).to_f32()
+        let x = (col % side).to_f32() * 1.1f32
+        let z = (col / side).to_f32() * 1.1f32
+        let b = dyn_body(.Box { half_extents: [0.25f32, 0.25f32, 0.25f32] })
+        let _ = w.insert(fmt_padded("b", i, 5u64), b, [x, 0.26f32 + level * 0.52f32, z], IDENTITY_QUAT)
+    }
+    w
+}
+
+pub fn scene_wall(n: u64) -> Physics {
+    let w = make_world(Vec.new<Joint>())
+    let wide_raw = std.f32.sqrt(n.to_f32() * 2.0f32).to_u64()
+    let wide = if wide_raw < 2u64 { 2u64 } else { wide_raw }
+    for i in 0u64..n {
+        let row = i / wide
+        let place = i % wide
+        let at: [f32; 3] = [
+            place.to_f32() * 0.5f32 + (row % 2u64).to_f32() * 0.25f32,
+            0.126f32 + row.to_f32() * 0.251f32,
+            0.0f32,
+        ]
+        let b = dyn_body(.Box { half_extents: [0.249f32, 0.125f32, 0.2f32] })
+        let _ = w.insert(fmt_padded("b", i, 5u64), b, at, IDENTITY_QUAT)
+    }
+    let ball = dyn_body(.Sphere { radius: 0.4f32 })
+    ball.velocity = [0.0f32, 0.0f32, 12.0f32]
+    ball.mass = 20.0f32
+    let _ = w.insert("ball", ball, [wide.to_f32() * 0.25f32, 1.5f32, -6.0f32], IDENTITY_QUAT)
+    w
+}
+
+pub fn scene_ridges(n: u64) -> Physics {
+    let w = make_world(Vec.new<Joint>())
+    let r = SceneRng { state: 11u64 }
+    let sr = std.f32.ceil(std.f32.sqrt(n.to_f32())).to_u64()
+    let side = (if sr < 2u64 { 2u64 } else { sr }) + 6u64
+    let verts = Vec.new<[f32; 3]>()
+    let tris = Vec.new<[u16; 3]>()
+    for x in 0u64..(side + 1u64) {
+        for z in 0u64..(side + 1u64) {
+            verts.push([x.to_f32(), (x % 2u64).to_f32() * 0.35f32 + r.unit() * 0.3f32, z.to_f32()])
+        }
+    }
+    for x in 0u64..side {
+        for z in 0u64..side {
+            let k = (x * (side + 1u64) + z).to_u16()
+            let next = k + side.to_u16() + 1u16
+            tris.push([k, k + 1u16, next])
+            tris.push([next, k + 1u16, next + 1u16])
+        }
+    }
+    let _ = w.insert("floor", static_body(.Mesh { vertices: move verts, triangles: move tris }), [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT)
+    let span = side - 6u64
+    for i in 0u64..n {
+        let shape: Shape = match i % 3u64 {
+            0u64 => .Box { half_extents: [0.25f32, 0.2f32, 0.3f32] }
+            1u64 => .Sphere { radius: 0.25f32 }
+            _ => .Capsule { radius: 0.15f32, half_height: 0.2f32 }
+        }
+        let at: [f32; 3] = [
+            3.0f32 + (i % span).to_f32() + r.unit() * 0.4f32,
+            1.2f32 + r.unit(),
+            3.0f32 + (i / span).to_f32() + r.unit() * 0.4f32,
+        ]
+        let b = dyn_body(move shape)
+        b.velocity = [r.unit() * 4.0f32 - 2.0f32, 0.0f32, r.unit() * 4.0f32 - 2.0f32]
+        let _ = w.insert(fmt_padded("b", i, 5u64), b, at, IDENTITY_QUAT)
+    }
+    w
+}
+
+priv fn net_knot_id(x: u64, z: u64) -> str {
+    str_concat2(str_concat2(fmt_padded("k", x, 3u64), "."), fmt_padded("", z, 3u64))
+}
+
+pub fn scene_net(n: u64) -> Physics {
+    let sr = std.f32.sqrt(n.to_f32()).to_u64()
+    let side = if sr < 3u64 { 3u64 } else { sr }
+    let ropes = Vec.new<Joint>()
+    for x in 0u64..side {
+        for z in 0u64..side {
+            if x + 1u64 < side && z > 0u64 && z + 1u64 < side {
+                let j = Joint.default(net_knot_id(x, z), net_knot_id(x + 1u64, z))
+                j.kind = .Rope { length: 0.42f32 }
+                ropes.push(move j)
+            }
+            if z + 1u64 < side && x > 0u64 && x + 1u64 < side {
+                let j = Joint.default(net_knot_id(x, z), net_knot_id(x, z + 1u64))
+                j.kind = .Rope { length: 0.42f32 }
+                ropes.push(move j)
+            }
+        }
+    }
+    let w = make_world(move ropes)
+    for x in 0u64..side {
+        for z in 0u64..side {
+            let edge = x == 0u64 || z == 0u64 || x + 1u64 == side || z + 1u64 == side
+            let knot = if edge { static_body(.Sphere { radius: 0.12f32 }) } else { dyn_body(.Sphere { radius: 0.12f32 }) }
+            let _ = w.insert(net_knot_id(x, z), knot, [x.to_f32() * 0.4f32, 8.0f32, z.to_f32() * 0.4f32], IDENTITY_QUAT)
+        }
+    }
+    let boxes = if side / 4u64 < 1u64 { 1u64 } else { side / 4u64 }
+    for i in 0u64..(boxes * boxes) {
+        let at: [f32; 3] = [(i % boxes).to_f32() * 1.5f32 + 0.9f32, 8.6f32, (i / boxes).to_f32() * 1.5f32 + 0.9f32]
+        let _ = w.insert(fmt_padded("b", i, 4u64), dyn_body(.Box { half_extents: [0.3f32, 0.3f32, 0.3f32] }), at, IDENTITY_QUAT)
+    }
+    w
+}
+
+pub fn scene_roller(n: u64) -> Physics {
+    let w = scene_boxes(n)
+    let ball = dyn_body(.Sphere { radius: 0.3f32 })
+    ball.velocity = [1.0f32, 0.0f32, 0.0f32]
+    ball.can_sleep = false
+    let _ = w.insert("ball", ball, [0.0f32, 0.3f32, -1.5f32], IDENTITY_QUAT)
+    w
+}
+
+pub fn scene_skittles(n: u64) -> Physics {
+    let w = make_world(Vec.new<Joint>())
+    let sr = std.f32.ceil(std.f32.sqrt(n.to_f32())).to_u64()
+    let side = if sr < 1u64 { 1u64 } else { sr }
+    for i in 0u64..n {
+        let at: [f32; 3] = [(i % side).to_f32() * 1.2f32, 0.25f32, (i / side).to_f32() * 1.2f32]
+        let _ = w.insert(fmt_padded("b", i, 5u64), dyn_body(.Box { half_extents: [0.24f32, 0.25f32, 0.24f32] }), at, IDENTITY_QUAT)
+    }
+    for k in 0u64..32u64 {
+        let ball = dyn_body(.Sphere { radius: 0.2f32 })
+        ball.velocity = [3.0f32, 0.0f32, 0.4f32]
+        ball.can_sleep = false
+        let id = fmt_padded(if k % 2u64 == 0u64 { "a" } else { "z" }, k, 2u64)
+        let _ = w.insert(id, ball, [-0.6f32, 0.2f32, 0.6f32 + k.to_f32() * side.to_f32() * 0.03f32], IDENTITY_QUAT)
+    }
+    w
+}
+
+priv fn walker_id(k: u64) -> str {
+    fmt_padded(if k % 2u64 == 0u64 { "a" } else { "z" }, k, 4u64)
+}
+
+pub fn scene_walkers(n: u64, around: Option<BodyKind>) -> Physics {
+    let side: u64 = 64u64
+    let w = make_world(Vec.new<Joint>())
+    let total_bg: u64 = match around { .Some(_) => side * side, .None => 0u64 }
+    for i in 0u64..total_bg {
+        let x = (i % side).to_f32() * 1.2f32
+        let z = (i / side).to_f32() * 1.2f32
+        let (b, y) = match around {
+            .Some(.Static) => (static_body(.Box { half_extents: [0.6f32, 0.05f32, 0.6f32] }), 0.05f32)
+            _ => (dyn_body(.Box { half_extents: [0.24f32, 0.25f32, 0.24f32] }), 0.25f32)
+        }
+        let _ = w.insert(fmt_padded("b", i, 5u64), b, [x, y, z], IDENTITY_QUAT)
+    }
+    let floor: f32 = match around { .Some(.Static) => 0.1f32, _ => 0.0f32 }
+    for k in 0u64..n {
+        let b = Body.default()
+        b.kind = .Kinematic
+        b.shape = .Capsule { radius: 0.2f32, half_height: 0.6f32 }
+        let at: [f32; 3] = [3.0f32 + (k / 60u64).to_f32() * 16.0f32, floor + 0.801f32, 0.6f32 + (k % 60u64).to_f32() * 1.2f32]
+        let _ = w.insert(walker_id(k), b, at, IDENTITY_QUAT)
+    }
+    w
+}
+
+pub fn scene_spheres(n_in: u64) -> Physics {
+    let n = if n_in > 4u64 { n_in - 4u64 } else { 0u64 }
+    let w = make_world(Vec.new<Joint>())
+    let side = pe_math.f32_max(scene_cube_root(n.to_f32()) * 0.45f32, 2.0f32)
+    let wx: [f32; 4] = [-side, side, 0.0f32, 0.0f32]
+    let wz: [f32; 4] = [0.0f32, 0.0f32, -side, side]
+    let hx: [f32; 4] = [0.2f32, 0.2f32, side, side]
+    let hz: [f32; 4] = [side, side, 0.2f32, 0.2f32]
+    for k in 0u64..4u64 {
+        let _ = w.insert(fmt_padded("wall", k, 1u64), static_body(.Box { half_extents: [hx[k] + 0.2f32, 50.0f32, hz[k] + 0.2f32] }), [wx[k], 50.0f32, wz[k]], IDENTITY_QUAT)
+    }
+    let r = SceneRng { state: 7u64 }
+    let per_layer = pe_math.f32_max(std.f32.floor((side - 0.5f32) * 2.0f32 / 0.62f32), 1.0f32).to_u64()
+    for i in 0u64..n {
+        let layer = i / (per_layer * per_layer)
+        let cell = i % (per_layer * per_layer)
+        let x = -side + 0.6f32 + (cell % per_layer).to_f32() * 0.62f32 + r.unit() * 0.02f32
+        let z = -side + 0.6f32 + (cell / per_layer).to_f32() * 0.62f32 + r.unit() * 0.02f32
+        let rad = 0.25f32 + r.unit() * 0.05f32
+        let _ = w.insert(fmt_padded("s", i, 5u64), dyn_body(.Sphere { radius: rad }), [x, 0.5f32 + layer.to_f32() * 0.65f32, z], IDENTITY_QUAT)
+    }
+    w
+}
+
+pub fn scene_chains(n: u64) -> Physics {
+    let links_n: u64 = 16u64
+    let cnt_raw = n / (links_n + 1u64)
+    let count = if cnt_raw < 1u64 { 1u64 } else { cnt_raw }
+    let joints = Vec.new<Joint>()
+    for c in 0u64..count {
+        let cpref = fmt_padded("c", c, 4u64)
+        for l in 0u64..links_n {
+            let a = str_concat2(cpref, fmt_padded("l", l, 2u64))
+            let b = if l == 0u64 { str_concat2(cpref, "pin") } else { str_concat2(cpref, fmt_padded("l", l - 1u64, 2u64)) }
+            let j = Joint.default(a, b)
+            j.anchor_a = [0.0f32, 0.15f32, 0.0f32]
+            j.anchor_b = if l == 0u64 { [0.0f32, 0.0f32, 0.0f32] } else { [0.0f32, -0.15f32, 0.0f32] }
+            j.kind = .Ball
+            joints.push(move j)
+        }
+    }
+    let w = make_world(move joints)
+    let side = std.f32.ceil(std.f32.sqrt(count.to_f32())).to_u64()
+    for c in 0u64..count {
+        let cpref = fmt_padded("c", c, 4u64)
+        let x = (c % side).to_f32() * 0.8f32
+        let z = (c / side).to_f32() * 0.8f32
+        let top = 8.0f32
+        let _ = w.insert(str_concat2(cpref, "pin"), static_body(.Sphere { radius: 0.05f32 }), [x, top, z], IDENTITY_QUAT)
+        for l in 0u64..links_n {
+            let b = dyn_body(.Capsule { radius: 0.05f32, half_height: 0.1f32 })
+            b.velocity = [1.5f32, 0.0f32, 0.5f32]
+            let _ = w.insert(str_concat2(cpref, fmt_padded("l", l, 2u64)), b, [x, top - 0.15f32 - l.to_f32() * 0.3f32, z], IDENTITY_QUAT)
+        }
+    }
+    w
+}
+
+pub fn scene_machines(n: u64) -> Physics {
+    let cnt_raw = n / 5u64
+    let count = if cnt_raw < 1u64 { 1u64 } else { cnt_raw }
+    let joints = Vec.new<Joint>()
+    for u in 0u64..count {
+        let up = fmt_padded("m", u, 4u64)
+        let drive = if u % 2u64 == 0u64 { 0.8f32 } else { -0.8f32 }
+        let j1 = Joint.default(str_concat2(up, "slide"), str_concat2(up, "base"))
+        j1.anchor_b = [0.0f32, 0.3f32, 0.0f32]
+        j1.kind = .Slider { axis_b: [1.0f32, 0.0f32, 0.0f32], rotation: IDENTITY_QUAT, limits: .Some([-0.4f32, 0.4f32]), motor_speed: drive, max_force: 30.0f32, spring: .None }
+        joints.push(move j1)
+        let j2 = Joint.default(str_concat2(up, "bob"), str_concat2(up, "slide"))
+        j2.kind = .Distance { distance: 0.6f32, spring: .Some(Spring { stiffness: 200.0f32, damping: 5.0f32, rest: 0.0f32, max_force: 0.0f32 }) }
+        joints.push(move j2)
+        let j3 = Joint.default(str_concat2(up, "pendant"), str_concat2(up, "bob"))
+        j3.anchor_a = [0.0f32, 0.14f32, 0.0f32]
+        j3.anchor_b = [0.0f32, -0.08f32, 0.0f32]
+        j3.kind = .ConeTwist { axis_a: [0.0f32, 1.0f32, 0.0f32], axis_b: [0.0f32, 1.0f32, 0.0f32], swing: 0.5f32, twist: .Some([-0.3f32, 0.3f32]), spring: .None, target: .None }
+        joints.push(move j3)
+        let j4 = Joint.default(str_concat2(up, "door"), str_concat2(up, "base"))
+        j4.anchor_a = [-0.2f32, 0.0f32, 0.0f32]
+        j4.anchor_b = [0.0f32, 0.0f32, 0.3f32]
+        j4.kind = .Hinge { axis_a: [0.0f32, 1.0f32, 0.0f32], axis_b: [0.0f32, 1.0f32, 0.0f32], motor_speed: 0.0f32, max_torque: 0.0f32, limits: .Some([-1.0f32, 1.0f32]), spring: .Some(Spring { stiffness: 4.0f32, damping: 0.4f32, rest: 0.5f32, max_force: 0.0f32 }) }
+        joints.push(move j4)
+    }
+    let w = make_world(move joints)
+    let side = std.f32.ceil(std.f32.sqrt(count.to_f32())).to_u64()
+    for u in 0u64..count {
+        let up = fmt_padded("m", u, 4u64)
+        let x = (u % side).to_f32() * 1.6f32
+        let y = 1.6f32
+        let z = (u / side).to_f32() * 1.2f32
+        let _ = w.insert(str_concat2(up, "base"), static_body(.Box { half_extents: [0.1f32, 0.1f32, 0.1f32] }), [x, y, z], IDENTITY_QUAT)
+        let _ = w.insert(str_concat2(up, "slide"), dyn_body(.Sphere { radius: 0.1f32 }), [x, y + 0.3f32, z], IDENTITY_QUAT)
+        let bob = dyn_body(.Sphere { radius: 0.08f32 }); bob.mass = 0.5f32
+        let _ = w.insert(str_concat2(up, "bob"), bob, [x, y - 0.3f32, z], IDENTITY_QUAT)
+        let pend = dyn_body(.Capsule { radius: 0.04f32, half_height: 0.1f32 })
+        pend.mass = 0.3f32; pend.velocity = [0.0f32, 0.0f32, 1.5f32]; pend.angular_velocity = [0.0f32, 4.0f32, 0.0f32]
+        let _ = w.insert(str_concat2(up, "pendant"), pend, [x, y - 0.52f32, z], IDENTITY_QUAT)
+        let door = dyn_body(.Box { half_extents: [0.2f32, 0.25f32, 0.02f32] })
+        door.angular_velocity = [0.0f32, 3.0f32, 0.0f32]
+        let _ = w.insert(str_concat2(up, "door"), door, [x + 0.2f32, y, z + 0.3f32], IDENTITY_QUAT)
+    }
+    w
+}
+
+priv fn skel_add_bone(mut bs: Vec<Bone>, name: str, parent_name: Option<str>, tr: [f32; 3]) {
+    let par: Option<u64> = match parent_name {
+        .Some(pn) => {
+            let idx: u64 = 0u64
+            for i in 0u64..bs.len() { if bs[i].name == pn { idx = i; break } }
+            .Some(idx)
+        }
+        .None => .None
+    }
+    bs.push(Bone { name: name.clone(), parent: par, translation: tr, rotation: IDENTITY_QUAT })
+}
+
+priv fn make_skeleton() -> Vec<Bone> {
+    let bones = Vec.new<Bone>()
+    skel_add_bone(mut bones, "Hips", .None, [0.0f32, 1.0f32, 0.0f32])
+    skel_add_bone(mut bones, "Spine", .Some("Hips"), [0.0f32, 1.1f32, 0.0f32])
+    skel_add_bone(mut bones, "Spine2", .Some("Spine"), [0.0f32, 1.34f32, 0.0f32])
+    skel_add_bone(mut bones, "Neck", .Some("Spine2"), [0.0f32, 1.5f32, 0.0f32])
+    skel_add_bone(mut bones, "Head", .Some("Neck"), [0.0f32, 1.58f32, 0.0f32])
+    skel_add_bone(mut bones, "HeadTop_End", .Some("Head"), [0.0f32, 1.78f32, 0.0f32])
+    let sides: [str; 2] = ["Left", "Right"]
+    let xs: [f32; 2] = [1.0f32, -1.0f32]
+    for si in 0u64..2u64 {
+        let s = sides[si]
+        let x = xs[si]
+        skel_add_bone(mut bones, str_concat2(s, "Arm"), .Some("Spine2"), [0.18f32 * x, 1.46f32, 0.0f32])
+        skel_add_bone(mut bones, str_concat2(s, "ForeArm"), .Some(str_concat2(s, "Arm")), [0.46f32 * x, 1.46f32, 0.0f32])
+        skel_add_bone(mut bones, str_concat2(s, "Hand"), .Some(str_concat2(s, "ForeArm")), [0.72f32 * x, 1.46f32, 0.0f32])
+        skel_add_bone(mut bones, str_concat2(s, "HandMiddle1"), .Some(str_concat2(s, "Hand")), [0.81f32 * x, 1.46f32, 0.0f32])
+        skel_add_bone(mut bones, str_concat2(s, "UpLeg"), .Some("Hips"), [0.09f32 * x, 0.93f32, 0.0f32])
+        skel_add_bone(mut bones, str_concat2(s, "Leg"), .Some(str_concat2(s, "UpLeg")), [0.09f32 * x, 0.5f32, 0.0f32])
+        skel_add_bone(mut bones, str_concat2(s, "Foot"), .Some(str_concat2(s, "Leg")), [0.09f32 * x, 0.08f32, 0.0f32])
+        skel_add_bone(mut bones, str_concat2(s, "ToeBase"), .Some(str_concat2(s, "Foot")), [0.09f32 * x, 0.0f32, 0.14f32])
+    }
+    bones
+}
+
+pub fn scene_ragdolls(n_in: u64) -> Physics {
+    let sub = if n_in > 4u64 { n_in - 4u64 } else { 0u64 }
+    let count = if sub / 16u64 < 1u64 { 1u64 } else { sub / 16u64 }
+    let bones = make_skeleton()
+    let pr_raw = std.f32.ceil(std.f32.sqrt(count.to_f32() / 3.0f32)).to_u64()
+    let per_row = if pr_raw < 1u64 { 1u64 } else { pr_raw }
+    let dx = 1.9f32; let dz = 2.0f32
+    let half_x = per_row.to_f32() * dx / 2.0f32 + 0.5f32
+    let half_z = per_row.to_f32() * dz / 2.0f32 + 0.5f32
+    let w = make_world(Vec.new<Joint>())
+    let wx: [f32; 4] = [-half_x, half_x, 0.0f32, 0.0f32]
+    let wz: [f32; 4] = [0.0f32, 0.0f32, -half_z, half_z]
+    let hx: [f32; 4] = [0.2f32, 0.2f32, half_x, half_x]
+    let hz: [f32; 4] = [half_z, half_z, 0.2f32, 0.2f32]
+    for k in 0u64..4u64 {
+        let sx = std.f32.signum(wx[k])
+        let sz = std.f32.signum(wz[k])
+        let _ = w.insert(fmt_padded("wall", k, 1u64), static_body(.Box { half_extents: [hx[k] + 0.2f32, 50.0f32, hz[k] + 0.2f32] }), [wx[k] + sx * 0.4f32, 50.0f32, wz[k] + sz * 0.4f32], IDENTITY_QUAT)
+    }
+    let r = SceneRng { state: 11u64 }
+    let frac_1_sqrt_2: f32 = 0.7071067811865476f32
+    let lying: [f32; 4] = [-frac_1_sqrt_2, 0.0f32, 0.0f32, frac_1_sqrt_2]
+    for i in 0u64..count {
+        let opts = RagdollOptions.default()
+        opts.prefix = fmt_padded("r", i, 4u64)
+        opts.group = i.to_u32() + 1u32
+        if Ragdoll.assemble(bones.view_of(), opts) is .Ok(doll) {
+            let layer = i / (per_row * per_row)
+            let cell = i % (per_row * per_row)
+            let shift = layer.to_f32() * 0.35f32
+            let x = -half_x + 1.45f32 + (cell % per_row).to_f32() * dx - shift + r.unit() * 0.05f32
+            let z = -half_z + 2.35f32 + (cell / per_row).to_f32() * dz - shift + r.unit() * 0.05f32
+            let _ = doll.install(mut w, [x, 0.2f32 + layer.to_f32() * 0.5f32, z], lying, true)
+        }
+    }
+    w
+}
+
+priv fn make_fragile(move w: Physics, force: f32) -> Physics {
+    for ji in 0u64..w.config.joints.len() {
+        let _ = w.set_joint_break(ji, .Some(force), .None)
+    }
+    w
+}
+
+pub fn physics_scene(name: str, n: u64) -> Physics {
+    if name == "boxes" { return scene_boxes(n) }
+    if name == "spheres" { return scene_spheres(n) }
+    if name == "chains" { return scene_chains(n) }
+    if name == "ragdolls" { return scene_ragdolls(n) }
+    if name == "machines" { return scene_machines(n) }
+    if name == "roller" { return scene_roller(n) }
+    if name == "skittles" { return scene_skittles(n) }
+    if name == "walkers" { return scene_walkers(n, .None) }
+    if name == "street" { return scene_walkers(n, .Some(.Static)) }
+    if name == "hall" { return scene_walkers(n, .Some(.Dynamic)) }
+    if name == "wall" { return scene_wall(n) }
+    if name == "net" { return scene_net(n) }
+    if name == "ridges" { return scene_ridges(n) }
+    if name == "tears" { return make_fragile(scene_net(n), 400.0f32) }
+    if name == "snaps" { return make_fragile(scene_ragdolls(n), 2000.0f32) }
+    scene_boxes(n)
+}
+
+pub fn physics_drive_scene(name: str, n: u64, tick: u64, mut w: Physics) {
+    if !(name == "walkers" || name == "street" || name == "hall") { return }
+    let step_x: f32 = if (tick / 90u64) % 2u64 == 0u64 { 0.025f32 } else { -0.025f32 }
+    for k in 0u64..n {
+        let mv = CharacterMove.default()
+        mv.displacement = [step_x, 0.0f32, 0.0f32]
+        let _ = w.apply(walker_id(k), .MoveAndSlide { request: mv })
+    }
+}
+
+/// Exact equivalent of `crates/world/examples/physics_portable.rs::digest(scene, bodies, ticks)`.
+pub fn physics_portable_digest(name: str, bodies: u64, ticks: u64) -> u64 {
+    let w = physics_scene(name, bodies)
+    let t = Terrain.default()
+    for tick in 0u64..ticks {
+        physics_drive_scene(name, bodies, tick, mut w)
+        let _ = w.step(t, 0.0f32)
+    }
+    w.digest_u64()
+}
+
+pub fn physics_scene_name(idx: u64) -> str {
+    match idx {
+        0u64 => "boxes"
+        1u64 => "spheres"
+        2u64 => "chains"
+        3u64 => "ragdolls"
+        4u64 => "machines"
+        5u64 => "roller"
+        6u64 => "skittles"
+        7u64 => "walkers"
+        8u64 => "street"
+        9u64 => "hall"
+        10u64 => "wall"
+        11u64 => "net"
+        12u64 => "ridges"
+        13u64 => "tears"
+        14u64 => "snaps"
+        _ => "boxes"
+    }
+}

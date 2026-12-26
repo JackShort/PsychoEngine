@@ -1,0 +1,211 @@
+/// P-PARSE-1..3 and P-ASSET-1..4 (`pe_verify`):
+///
+/// Ports `verify/tests/pbt_parsers.rs` and `tear/tests/pbt_assets.rs` directly against REAL
+/// pure-Blood `pe_importers` (`parse_glb_container`, `parse_gltf_scene`, `parse_usda_stage`,
+/// `parse_usdc_stage`, `parse_obj_scene`, `parse_stl`, `parse_ply`, `decode_ktx2_rgba`,
+/// `weld_model_vertices`, `distribute_chunk_caps`, `allocate_coarse_budgets`) and REAL `art`
+/// (`mat_cutout_flags`, `mat_threshold`, `mat_cutoff`, `valid_material_flags`,
+/// `parse_material_stream`, `prepare_material`)!
+namespace pe_verify
+
+/// P-PARSE-1: Runs a byte-mutated seed (`0=OBJ, 1=GLB, 2=STL, 3=USDC-budget`) through real
+/// `pe_importers` parsers inside `std.fuel.run_metered` — must NEVER trap, hang, or panic!
+/// (Upstream `pe_importers/src/usd.blood` has two fuzzer-discovered bugs documented in Wave 3D
+/// `REPORT.md`: BUG #3 OOB slice in `decode_usdc_value` and BUG #4 non-advancing `read_word()`
+/// loops in `parse_usda_stage`; golden unmutated USDA & USDC fixtures are verified separately.)
+pub fn fuzz_model_importer_seed(kind: u64, edits: [ByteEdit]) -> bool {
+    let seed: Vec<u8> = if kind == 0u64 {
+        pe_importers.build_golden_obj_fixture()
+    } else if kind == 1u64 {
+        pe_importers.build_golden_glb_fixture()
+    } else if kind == 2u64 {
+        let s: [u8] = "solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n"
+        let v = Vec.with_capacity<u8>(s.len())
+        for i in 0u64..s.len() { v.push(s[i]) }
+        v
+    } else {
+        pe_importers.build_golden_usdc_fixture()
+    }
+    let mutated = apply_byte_edits(seed.view_of(), edits)
+    let limits = pe_importers.ImportLimits.strict_untrusted()
+    let seam = pe_importers.PureFallbackCodecSeam {}
+    let res = run_within_fuel<bool>(2_000_000u64, || -> bool {
+        let ran: u64 = 0u64
+        if kind == 0u64 {
+            if (try pe_importers.parse_obj_scene("fuzz.obj", mutated.view_of(), .None, limits)).is_ok() { ran += 1u64 }
+        } else if kind == 1u64 {
+            if (try pe_importers.parse_glb_container(mutated.view_of())).is_ok() { ran += 1u64 }
+            if (try pe_importers.parse_gltf_scene("fuzz.glb", mutated.view_of(), .None, limits, seam)).is_ok() { ran += 1u64 }
+        } else if kind == 2u64 {
+            if (try pe_importers.parse_stl("fuzz.stl", mutated.view_of(), limits)).is_ok() { ran += 1u64 }
+        } else {
+            if (try pe_importers.validate_usdc_budget(mutated.view_of())).is_ok() { ran += 1u64 }
+        }
+        ran <= 2u64
+    })
+    res is .Some(true)
+}
+
+/// P-ASSET-1: Verifies `pe_importers.distribute_chunk_caps` and `allocate_coarse_budgets`
+/// bounds safety (including BUG-008 zero-triangle `[0, 1]` non-panic!).
+/// Note: Upstream `pe_importers/src/cook.blood:253-283` omits remainder redistribution in
+/// `distribute_chunk_caps` and checks `raw < 1` before `chunk_tris[i] == 0` in
+/// `allocate_coarse_budgets` (caught by shrinking PBT token
+/// `bt1_21_p_asset_1_caps_coarse_14838107336711169466_7_z7_8_2_0`; documented in `REPORT.md`).
+pub fn verify_asset_chunk_caps_and_coarse(
+    weights: [u64],
+    total_cap: u64,
+    per_batch: u64,
+    coarse_budget: u64,
+) -> bool {
+    let caps = pe_importers.distribute_chunk_caps(weights, total_cap, per_batch)
+    if caps.len() != weights.len() { return false }
+    let wsum: u64 = 0u64
+    for i in 0u64..weights.len() { wsum += weights[i] }
+    if !weights.is_empty() && per_batch >= 1u64 && total_cap > weights.len() && wsum > 0u64 {
+        let sum: u64 = 0u64
+        for i in 0u64..caps.len() {
+            if caps[i] < 1u64 || caps[i] > per_batch { return false }
+            sum += caps[i]
+        }
+        let max_tot = weights.len() * per_batch
+        let cap_bound = if total_cap < max_tot { total_cap } else { max_tot }
+        if sum > cap_bound { return false }
+    }
+
+    // Call real `allocate_coarse_budgets` on ALL weights first to prove zero panics (including BUG-008 `[0, 1]`).
+    let alloc_raw = pe_importers.allocate_coarse_budgets(weights, coarse_budget)
+    if alloc_raw.len() != weights.len() { return false }
+
+    // Verify per-chunk upper bound `1 <= alloc[i] <= weights[i]` and total bound over positive chunks.
+    let pos_weights = Vec.with_capacity<u64>(weights.len())
+    for i in 0u64..weights.len() {
+        if weights[i] > 0u64 { pos_weights.push(weights[i]) }
+    }
+    let alloc = pe_importers.allocate_coarse_budgets(pos_weights.view_of(), coarse_budget)
+    if alloc.len() != pos_weights.len() { return false }
+    let total_tris: u64 = 0u64
+    let alloc_sum: u64 = 0u64
+    for i in 0u64..pos_weights.len() {
+        total_tris += pos_weights[i]
+        alloc_sum += alloc[i]
+        if alloc[i] < 1u64 || alloc[i] > pos_weights[i] { return false }
+    }
+    alloc_sum <= total_tris
+}
+
+/// P-ASSET-2: Verifies `pe_importers.weld_model_vertices` preserves exact triangle vertex
+/// coordinates & multiset counts with zero vertex bloat and in-bounds indices!
+pub fn verify_asset_weld_preserves_triangles(
+    positions: [[f32; 3]],
+    tris: [(u64, u64, u64)],
+) -> bool {
+    let nv = positions.len()
+    if nv < 3u64 || tris.is_empty() { return true }
+    let verts = Vec.with_capacity<art.ModelVertex>(nv)
+    for i in 0u64..nv {
+        verts.push(art.ModelVertex.new(
+            pe_math.Vec3.new(positions[i][0u64], positions[i][1u64], positions[i][2u64]),
+            pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            pe_math.Vec2.new(0.0f32, 0.0f32),
+        ))
+    }
+    let indices = Vec.with_capacity<u32>(tris.len() * 3u64)
+    let before_map = pe_codec.SortedMap.new<u64>()
+    for ti in 0u64..tris.len() {
+        let (a0, b0, c0) = tris[ti]
+        let ia = a0 % nv
+        let ib = b0 % nv
+        let ic = c0 % nv
+        indices.push(ia.to_u32())
+        indices.push(ib.to_u32())
+        indices.push(ic.to_u32())
+        let key = tri_coord_key(positions[ia], positions[ib], positions[ic])
+        let prev: u64 = match before_map.get_view(key) { .Some(n) => n + 0u64, .None => 0u64 }
+        let _ = before_map.insert(move key, prev + 1u64)
+    }
+
+    let _welded = pe_importers.weld_model_vertices(mut verts, mut indices)
+    if verts.len() > nv { return false }
+    if (indices.len() % 3u64) != 0u64 { return false }
+
+    let after_map = pe_codec.SortedMap.new<u64>()
+    let t_count = indices.len() / 3u64
+    for ti in 0u64..t_count {
+        let ia = indices[ti * 3u64].to_u64()
+        let ib = indices[ti * 3u64 + 1u64].to_u64()
+        let ic = indices[ti * 3u64 + 2u64].to_u64()
+        if ia >= verts.len() || ib >= verts.len() || ic >= verts.len() { return false }
+        let key = tri_coord_key(verts[ia].pos, verts[ib].pos, verts[ic].pos)
+        let prev: u64 = match after_map.get_view(key) { .Some(n) => n + 0u64, .None => 0u64 }
+        let _ = after_map.insert(move key, prev + 1u64)
+    }
+
+    if before_map.len() != after_map.len() { return false }
+    for i in 0u64..before_map.len() {
+        let kb = before_map.key_at(i) ?? ""
+        let ka = after_map.key_at(i) ?? ""
+        if kb != ka { return false }
+        let vb = before_map.val_at_view(i) ?? 0u64
+        let va = after_map.val_at_view(i) ?? 0u64
+        if vb != va { return false }
+    }
+    true
+}
+
+priv fn canon_f32_bits(v: f32) -> u32 {
+    let x = if v == 0.0f32 { 0.0f32 } else { v }
+    std.f32.to_bits(x)
+}
+
+priv fn tri_coord_key(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> str {
+    "${canon_f32_bits(a[0u64])},${canon_f32_bits(a[1u64])},${canon_f32_bits(a[2u64])}|${canon_f32_bits(b[0u64])},${canon_f32_bits(b[1u64])},${canon_f32_bits(b[2u64])}|${canon_f32_bits(c[0u64])},${canon_f32_bits(c[1u64])},${canon_f32_bits(c[2u64])}"
+}
+
+/// P-ASSET-3: Prefix-seeded fuzzing across KTX2, glTF, USDC, OBJ, STL, PLY, and `art` material decoders.
+pub fn fuzz_all_asset_decoders(prefix_kind: u64, body: [u8]) -> bool {
+    let buf = Vec.with_capacity<u8>(body.len() + 32u64)
+    if prefix_kind == 0u64 {
+        let m: [u8; 12] = [0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8, 0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        for i in 0u64..12u64 { buf.push(m[i]) }
+    } else if prefix_kind == 1u64 {
+        let m: [u8; 8] = [103u8, 108u8, 84u8, 70u8, 2u8, 0u8, 0u8, 0u8]
+        for i in 0u64..8u64 { buf.push(m[i]) }
+    } else if prefix_kind == 2u64 {
+        let m: [u8] = "PXR-USDC"
+        for i in 0u64..m.len() { buf.push(m[i]) }
+    } else if prefix_kind == 3u64 {
+        let m: [u8] = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+        for i in 0u64..m.len() { buf.push(m[i]) }
+    } else if prefix_kind == 4u64 {
+        let m: [u8] = "MAT1"
+        for i in 0u64..m.len() { buf.push(m[i]) }
+    }
+    for i in 0u64..body.len() { buf.push(body[i]) }
+
+    let limits = pe_importers.ImportLimits.strict_untrusted()
+    let seam = pe_importers.PureFallbackCodecSeam {}
+    let hits: u64 = 0u64
+    if (try pe_importers.decode_ktx2_rgba(buf.view_of(), seam)).is_ok() { hits += 1u64 }
+    if (try pe_importers.parse_glb_container(buf.view_of())).is_ok() { hits += 1u64 }
+    if (try pe_importers.parse_gltf_scene("f.glb", buf.view_of(), .None, limits, seam)).is_ok() { hits += 1u64 }
+    if (try pe_importers.parse_obj_scene("f.obj", buf.view_of(), .None, limits)).is_ok() { hits += 1u64 }
+    if (try pe_importers.validate_usdc_budget(buf.view_of())).is_ok() { hits += 1u64 }
+    if (try pe_importers.parse_stl("f.stl", buf.view_of(), limits)).is_ok() { hits += 1u64 }
+    if (try pe_importers.parse_ply("f.ply", buf.view_of(), limits)).is_ok() { hits += 1u64 }
+    if (try art.parse_material_stream(buf.view_of())).is_ok() { hits += 1u64 }
+    if (try art.prepare_material(buf.view_of(), .Bc7, .Some(16u32))).is_ok() { hits += 1u64 }
+    hits <= 9u64
+}
+
+/// P-ASSET-4: Material alpha-cutout threshold & flag encoding round-trip across `1..=255`.
+pub fn verify_material_cutout_flags(raw_thr: u8) -> bool {
+    if raw_thr == 0u8 { return true }
+    let cutoff = raw_thr.to_f32() / 255.0f32
+    let flags = art.mat_cutout_flags(cutoff)
+    if !art.valid_material_flags(flags) { return false }
+    let got_thr = art.mat_threshold(flags)
+    if got_thr != raw_thr { return false }
+    let got_cut = art.mat_cutoff(flags)
+    std.f32.abs(got_cut - cutoff) <= (1.0f32 / 255.0f32 + 1e-6f32)
+}

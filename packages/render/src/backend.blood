@@ -1,0 +1,71 @@
+/// Graphics backend selection and Direct3D 12 shader compiler options matching
+/// `crates/render/src/backend.rs` (`05951d24a`). Pure Venom (`caps: []`, Wasm32-clean).
+namespace pe_render
+
+/// How wgpu compiles WGSL -> DXIL for Direct3D 12 (`crates/render/src/backend.rs::options`, `05951d24a`).
+///
+/// DXC gets no optimization level override (`opt_level: .None`), so it compiles with its default.
+/// A lower one does not pay: with `-O1` a first start took the same 72 s of processor time and
+/// 32 lamps cost 9 % more in the forward pass, with `-O0` 80 s and 6 % (one round). The driver
+/// is probably left with more to do.
+@derive(Eq, Show)
+pub enum Dx12ShaderCompiler {
+    /// Use wgpu / platform default (`WGPU_DX12_COMPILER` chooses for itself).
+    Default
+    /// Fallback to FXC when DXC is missing (sufficient for planar games; avoids stopping on unusable DXC).
+    Fxc
+    /// Dynamic DXC loaded from `dxc_path` through the DXIL cache, keeping DXC's default optimization level
+    /// (`opt_level: .None`) because `-O1`/`-O0` fail to speed up first start and regress forward-pass GPU time.
+    DynamicDxc {
+        dxc_path: str
+        opt_level: Option<u8>
+    }
+}
+
+@derive(Eq, Show)
+pub struct Dx12BackendOptions {
+    pub shader_compiler: Dx12ShaderCompiler
+}
+
+@derive(Eq, Show)
+pub struct BackendOptions {
+    pub dx12: Dx12BackendOptions
+}
+
+/// Resolves Direct3D 12 shader compiler backend options matching `crates/render/src/backend.rs::options`
+/// (`05951d24a`).
+/// - When `env_override` is `true` (`WGPU_DX12_COMPILER` set), leaves compiler at `.Default`.
+/// - On non-Windows targets, leaves compiler at `.Default`.
+/// - On Windows without an env override: uses `.Fxc` when DXC is missing, or `.DynamicDxc`
+///   with `opt_level: .None` (DXC's default level) when `dxc_library_path` is available.
+pub fn dx12_backend_options(
+    is_windows: bool,
+    env_override: bool,
+    dxc_missing: bool,
+    dxc_library_path: Option<str>,
+) -> BackendOptions {
+    if !is_windows || env_override {
+        return BackendOptions {
+            dx12: Dx12BackendOptions { shader_compiler: .Default }
+        }
+    }
+    if dxc_missing {
+        // It is enough for a planar game. wgpu would stop at a DXC it cannot use.
+        return BackendOptions {
+            dx12: Dx12BackendOptions { shader_compiler: .Fxc }
+        }
+    }
+    match dxc_library_path {
+        .Some(path) => BackendOptions {
+            dx12: Dx12BackendOptions {
+                shader_compiler: .DynamicDxc {
+                    dxc_path: path.clone()
+                    opt_level: .None
+                }
+            }
+        }
+        .None => BackendOptions {
+            dx12: Dx12BackendOptions { shader_compiler: .Default }
+        }
+    }
+}

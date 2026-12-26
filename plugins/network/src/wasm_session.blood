@@ -1,0 +1,451 @@
+/// Pure-Blood linear-memory session harness for freestanding `wasm32-unknown-unknown`
+/// execution & Native ARM64 == Wasm32 bit-exact multi-peer replication/rollback verification.
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, zero `@export`.
+namespace pe_network
+
+pub struct NetworkWasmSession {
+    pub room: Room
+    pub step_count: u32
+}
+
+priv fn write_hex64(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    if hb.len() != 64u64 || out_hex.len() < 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+priv fn make_axis_map(mx: i16, my: i16, jump: i16) -> pe_codec.SortedMap<i16> {
+    let m = pe_codec.SortedMap.new<i16>()
+    let _ = m.insert("moveX", mx)
+    let _ = m.insert("moveY", my)
+    if jump != 0i16 { let _ = m.insert("jump", jump) }
+    m
+}
+
+/// Builds a deterministic multi-peer room with `seat_count` players, impaired links,
+/// and spatial entities for both native and Wasm32 soak verification.
+pub fn build_soak_room(seat_count: u64, mode: ReplicationMode, impairment: Impairment, seed: u32) -> Room fails { NetworkError } {
+    let seats = Vec.with_capacity<SeatConfig>(seat_count)
+    let world = SimWorld.new(seed, MAX_TICKS)
+    let rules = NetworkRules.new()
+
+    for i in 0u64..seat_count {
+        let sc = SeatConfig.default()
+        sc.axes.push("moveX")
+        sc.axes.push("moveY")
+        sc.axes.push("jump")
+        sc.axes.push("turn")
+        let ent_id = "actor_${i}"
+        sc.entities.push(ent_id.clone())
+        sc.team = .Some(if (i & 1u64) == 0u64 { "alpha" } else { "beta" })
+        seats.push(move sc)
+
+        let e = SimEntity.new(ent_id, [i.to_f32() * 4.0f32, 0.0f32, -2.0f32], .Some(i))
+        e.components.insert("hp", "100")
+        e.components.insert("secretKey", "\"srv_${i}\"")
+        world.add_entity(move e)
+    }
+    let _ = rules.component_visibility.insert("secretKey", .ServerOnly)
+
+    let cfg = RoomConfig.default_with_seats(move seats, seed)
+    cfg.mode = mode
+    cfg.diagnostics = if mode == .Lockstep { DiagnosticsMode.All } else { DiagnosticsMode.Off }
+    cfg.compact_inputs = true
+    cfg.snapshot_ticks = 2u32
+    cfg.max_prediction = 16u32
+    cfg.lag_ticks = 24u32
+    cfg.link = impairment
+
+    let room = Room.new(move cfg, move rules, move world)
+    for i in 0u64..seat_count {
+        let _ = room.join("peer_${i}", i, impairment, Interest.default())?
+    }
+    room
+}
+
+/// Runs deterministic network parity scenario `idx` (`0..=4`) and returns its 64-char hex BLAKE3 digest:
+/// - `0`: 2-peer lossy/jittery lockstep rollback & server reconciliation soak (60 ticks + settle)
+/// - `1`: 8-peer impaired link multi-client sync soak + lag-comp range check (40 ticks + settle)
+/// - `2`: Server-projected 32-entity `0xB1` binary delta + visibility redaction + byte budget + parent-before-child
+/// - `3`: `0xB1` + `0xB2` + `0xD1` datagram fragmentation/out-of-order reassembly + RFC 6455 WS wire digest
+/// - `4`: Layer 2 `MeshCoordinator` hot-cell split + `MeshProxy` multi-shard slab merge + HMAC `shd1_` handoff
+pub fn run_network_scenario_hex(idx: u32) -> str fails { NetworkError } {
+    if idx == 0u32 {
+        let imp = Impairment {
+            latency: 3u32, jitter: 2u32, loss: 0.15, retry: 4u32, seed: 77u32,
+            duplicate_rate: 0.05, reorder_window: 2u32,
+        }
+        let room = build_soak_room(2u64, .Lockstep, imp, 42u32)?
+        for step in 0u32..12u32 {
+            let target_t = room.tick() + 2u32
+            let mx0: i16 = if (step & 1u32) == 0u32 { 800i16 } else { -400i16 }
+            let my1: i16 = if (step % 3u32) == 0u32 { 1000i16 } else { 250i16 }
+            let jmp: i16 = if step == 4u32 { 1000i16 } else { 0i16 }
+            let _ = room.submit_input("peer_0", target_t, 0u32, make_axis_map(mx0, 300i16, jmp), .None)?
+            let _ = room.submit_input("peer_1", target_t, 1u32, make_axis_map(-300i16, my1, 0i16), .None)?
+            let _ = room.advance(5u32, false)?
+        }
+        let _ = room.advance(0u32, true)?
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_str(room.server.world.digest())
+        h.update_u32_le(if room.is_converged() { 1u32 } else { 0u32 })
+        for i in 0u64..room.peers.len() {
+            h.update_str(room.peers[i].confirmed_digest_str())
+            h.update_str(room.peers[i].predicted_digest_str())
+            h.update_u32_le(room.peers[i].errors.corrections)
+            h.update_u32_le(room.peers[i].errors.rewound_ticks)
+            h.update_u32_le(room.peers[i].errors.replayed_ticks)
+        }
+        return h.finish_hex()
+    } else if idx == 1u32 {
+        let imp = Impairment {
+            latency: 2u32, jitter: 1u32, loss: 0.10, retry: 3u32, seed: 99u32,
+            duplicate_rate: 0.0, reorder_window: 0u32,
+        }
+        let room = build_soak_room(8u64, .Lockstep, imp, 1337u32)?
+        for wave in 0u32..8u32 {
+            let target_t = room.tick() + 2u32
+            for si in 0u64..8u64 {
+                let mx = ((si.to_i32() - 3i32) * 180i32 + (wave.to_i32() * 40i32)).to_i16()
+                let clamped_x: i16 = if mx > 1000i16 { 1000i16 } else if mx < -1000i16 { -1000i16 } else { mx }
+                let my: i16 = if ((si + wave.to_u64()) & 1u64) == 0u64 { 600i16 } else { -450i16 }
+                let _ = room.submit_input("peer_${si}", target_t, 0u32, make_axis_map(clamped_x, my, 0i16), .None)?
+            }
+            let _ = room.advance(5u32, false)?
+        }
+        let _ = room.advance(0u32, true)?
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_str(room.server.world.digest())
+        h.update_u32_le(if room.is_converged() { 1u32 } else { 0u32 })
+        for i in 0u64..room.peers.len() {
+            h.update_str(room.peers[i].confirmed_digest_str())
+            h.update_u64_le(room.peers[i].link.upstream.stats.delivered)
+            h.update_u64_le(room.peers[i].link.downstream.stats.delivered)
+        }
+        return h.finish_hex()
+    } else if idx == 2u32 {
+        let seats = Vec.new<SeatConfig>()
+        let s0 = SeatConfig.default(); s0.entities.push("actor_0"); s0.team = .Some("blue"); seats.push(move s0)
+        let s1 = SeatConfig.default(); s1.entities.push("actor_1"); s1.team = .Some("red"); seats.push(move s1)
+        let cfg = RoomConfig.default_with_seats(move seats, 73u32)
+        cfg.mode = .Projected
+        cfg.relevancy.byte_budget = 400u64
+        let rules = NetworkRules.new()
+        let _ = rules.entity_visibility.insert("secret_vault", .ServerOnly)
+        let _ = rules.component_visibility.insert("secretHp", .Owner)
+
+        let slab = TickSlab.new()
+        let srcs = Vec.new<SlabSourceEntity>()
+        for i in 0u32..32u32 {
+            let e = SlabSourceEntity.simple(
+                "actor_${i}",
+                [i.to_f32() * 2.5f32, 0.0f32, -4.0f32 + (i % 4u32).to_f32()],
+                pe_math.Quat.from_rotation_y(i.to_f32() * 0.15f32).to_array(),
+            )
+            e.components.insert("hp", "${100u32 + i}")
+            e.components.insert("secretHp", "${i * 7u32}")
+            if i == 5u32 { e.parent_id = .Some("actor_2") }
+            srcs.push(move e)
+        }
+        srcs.push(SlabSourceEntity.simple("secret_vault", [1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        slab.capture(10u32, srcs.view_of())
+        let grid = SpatialGrid.build(slab, cfg.relevancy.cell_size)
+
+        let viewer = ViewerContext.for_seat("p0", 0u64, .Some("blue"), [0.0f32, 0.0f32, -4.0f32], [1.0f32, 0.0f32, 0.0f32])
+        let st = SeatProjectionState.new()
+        let p0 = project_for_seat(cfg, rules, slab, grid, viewer, mut st, 0u32, true, false, Vec.new<BinaryEvent>())
+        // Advance tick with motion & byte-budget packing
+        for i in 0u64..srcs.len() {
+            srcs[i].translation[0u64] = srcs[i].translation[0u64] + 0.12f32
+        }
+        slab.capture(11u32, srcs.view_of())
+        let grid2 = SpatialGrid.build(slab, cfg.relevancy.cell_size)
+        let p1 = project_for_seat(cfg, rules, slab, grid2, viewer, mut st, 10u32, false, false, Vec.new<BinaryEvent>())
+
+        let h = pe_codec.Blake3Hasher.new()
+        h.update(p0.wire_bytes.view_of())
+        h.update(p1.wire_bytes.view_of())
+        return h.finish_hex()
+    } else if idx == 3u32 {
+        // Wire codecs: 0xB2 compact seat input + 0xD1 datagram split/out-of-order reassembly + RFC 6455
+        let axes = pe_codec.SortedMap.new<i16>()
+        let _ = axes.insert("moveX", 750i16)
+        let _ = axes.insert("moveY", -500i16)
+        let b2 = encode_compact_seat_input(47u8, 19u32, 120u32, axes)
+        let dec_b2 = decode_compact_seat_input(b2.view_of())?
+
+        let big = Vec.with_capacity<u8>(3400u64)
+        for i in 0u64..3400u64 { big.push(((i * 31u64) % 251u64).to_u8()) }
+        let .Some(parts) = split_datagram(9u32, big.view_of(), DATAGRAM_FRAG_BYTES) else {
+            fail net_err("split failed")
+        }
+        let reasm = DatagramReassembly.new()
+        let _ = reasm.accept(parts[3u64].view_of())
+        let _ = reasm.accept(parts[0u64].view_of())
+        let _ = reasm.accept(parts[2u64].view_of())
+        let .Some(rebuilt) = reasm.accept(parts[1u64].view_of()) else {
+            fail net_err("reassembly failed")
+        }
+
+        let ws_wire = ws_write_frame(.Binary, b2.view_of(), true, [0x12u8, 0x34u8, 0x56u8, 0x78u8])
+        let parser = WsFrameParser.new(4096u64, true)
+        parser.push(ws_wire.view_of()[0u64..5u64])
+        let _ = parser.next_frame()?
+        parser.push(ws_wire.view_of()[5u64..ws_wire.len()])
+        let .Some(wf) = parser.next_frame()? else { fail net_err("ws decode failed") }
+
+        let h = pe_codec.Blake3Hasher.new()
+        h.update(b2.view_of())
+        h.update_u32_le(dec_b2.tick)
+        h.update(rebuilt.view_of())
+        h.update(wf.payload.view_of())
+        h.update_str(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="))
+        return h.finish_hex()
+    } else if idx == 4u32 {
+        // Layer 1 HMAC handoff + Layer 2 MeshCoordinator hot split + MeshProxy merge
+        let coord = MeshCoordinator.new(64.0f32, RebalancePolicy.default())
+        coord.register_shard(0u16, CellBounds { min: [0i32, 0i32, 0i32], max: [3i32, 0i32, 1i32] }, "127.0.0.1:9000")?
+        coord.add_idle_shard(1u16, "127.0.0.1:9001")?
+        coord.record_health(ShardHealth { shard: 0u16, tick: 100u32, seats: 180u64, owned_entities: 2500u64, ghost_entities: 40u64, tick_ms_p95: 12.5f32 })
+        let .Some(plan) = coord.evaluate_rebalance(100u32) else { fail net_err("expected split plan") }
+        coord.apply_plan(plan, 100u32)?
+
+        let proxy = MeshProxy.new()
+        let gid = GlobalNetId { origin_shard: 0u16, local_id: 42u32 }
+        let e_old = Vec.new<MeshEntity>()
+        e_old.push(MeshEntity {
+            global_id: gid, id: "hero_42", owner_shard: 0u16, authority_epoch: 1u32, authoritative: true
+            pos: [63500i32, 0i32, 0i32], rot: pack_quat_smallest_three([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            scale: [1000i32, 1000i32, 1000i32], visible: true, state_hash: 1u64, last_changed_tick: 10u32
+        })
+        proxy.ingest_slab(SlabFrame { shard: 0u16, tick: 10u32, topology_version: 1u64, digest: "d0", entities: move e_old, removed: Vec.new<GlobalNetId>() })
+
+        let e_new = Vec.new<MeshEntity>()
+        e_new.push(MeshEntity {
+            global_id: gid, id: "hero_42", owner_shard: 1u16, authority_epoch: 2u32, authoritative: true
+            pos: [65200i32, 0i32, 0i32], rot: pack_quat_smallest_three([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            scale: [1000i32, 1000i32, 1000i32], visible: true, state_hash: 2u64, last_changed_tick: 11u32
+        })
+        proxy.ingest_slab(SlabFrame { shard: 1u16, tick: 11u32, topology_version: 2u64, digest: "d1", entities: move e_new, removed: Vec.new<GlobalNetId>() })
+
+        let bundle = ActorHandoff {
+            version: HANDOFF_VERSION, handoff_id: "h-1", source_shard: "shard_0", target_shard: "shard_1"
+            entity_id: "hero_42", client_id: "alice", seat: 0u64, generation: 1u32, next_seq: 12u32, ack_seq: 11u32
+            handoff_tick: 11u32, expires_tick: 611u32, cell: [2i32, 0i32, 0i32]
+            world_pos: [65.2f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            velocity: [4.0f32, 0.0f32, 0.0f32], digest: ""
+        }
+        let signed = SignedHandoff.sign(move bundle, "psychoengine-shard-secret-key-01")?
+        let tok = signed.encode_token()
+        let decoded = SignedHandoff.decode_token(tok)?
+        decoded.verify("psychoengine-shard-secret-key-01")?
+
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_u64_le(coord.version)
+        h.update_u64_le(coord.shards.len())
+        h.update_str(proxy.merged_digest())
+        h.update_str(decoded.hmac_sha256)
+        return h.finish_hex()
+    }
+    ""
+}
+
+pub fn run_network_scenario_digest(idx: u32, mut out_hex: [u8]) -> u32 {
+    let hex = run_network_scenario_hex(idx) catch { NetworkError { .. } => return 0u32 }
+    write_hex64(hex, mut out_hex)
+}
+
+/// Opens a live steady-state multi-peer simulation session in linear memory (`0 B` steady growth test).
+pub fn network_session_open(seat_count: u32, seed: u32) -> u64 {
+    let imp = Impairment {
+        latency: 2u32, jitter: 1u32, loss: 0.05, retry: 3u32, seed: 17u32,
+        duplicate_rate: 0.0, reorder_window: 0u32,
+    }
+    let room = build_soak_room(seat_count.to_u64(), .Lockstep, imp, seed) catch {
+        NetworkError { .. } => return 0u64
+    }
+    std.hot.box_new<NetworkWasmSession>(NetworkWasmSession { room: move room, step_count: 0u32 })
+}
+
+pub fn network_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<NetworkWasmSession>(handle)
+}
+
+/// Advances the live session by 1 deterministic tick (+ submits alternating inputs & settles on demand).
+pub fn network_session_step(handle: u64, settle: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<NetworkWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<NetworkWasmSession>(handle, move s) }
+
+    s.step_count += 1u32
+    let target_t = s.room.tick() + 2u32
+    if (s.step_count % 4u32) == 1u32 {
+        for i in 0u64..s.room.peers.len() {
+            let mx: i16 = if ((s.step_count.to_u64() + i) & 1u64) == 0u64 { 600i16 } else { -400i16 }
+            let _ = s.room.submit_input("peer_${i}", target_t, 0u32, make_axis_map(mx, 200i16, 0i16), .None) catch {
+                NetworkError { .. } => 0u32
+            }
+        }
+    }
+    let _ = s.room.advance(1u32, settle != 0u32) catch { NetworkError { .. } => return 0u32 }
+    s.room.tick()
+}
+
+pub fn network_session_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<NetworkWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<NetworkWasmSession>(handle, move s) }
+    write_hex64(s.room.server.world.digest(), mut out_hex)
+}
+
+pub fn network_session_converged(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<NetworkWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<NetworkWasmSession>(handle, move s) }
+    if s.room.is_converged() { 1u32 } else { 0u32 }
+}
+
+/// Runs all 10 Rust `f51dca77f` golden wire/quantization/delta/datagram/RFC6455/HMAC/hash
+/// parity checks; returns `10` if every single check matches bit-for-bit (callable on Native & Wasm32!).
+pub fn verify_rust_f51dca77f_oracle() -> u32 {
+    let passed: u32 = 0u32
+
+    // 1. 6 smallest-three packed quaternions (exact u32 match)
+    let q0 = pack_quat_smallest_three([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let q1 = pack_quat_smallest_three([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let q2 = pack_quat_smallest_three([0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    let q3 = pack_quat_smallest_three([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    let q4 = pack_quat_smallest_three(pe_math.Quat.from_euler_yxz(1.23f32, -0.45f32, 0.78f32).to_array())
+    let q5 = pack_quat_smallest_three(pe_math.Quat.from_euler_yxz(-2.7f32, 0.9f32, -1.1f32).to_array())
+    if q0 == 3758621184u32 && q1 == 537395712u32 && q2 == 1611137536u32
+        && q3 == 2684879360u32 && q4 == 3792612145u32 && q5 == 1200951525u32
+    {
+        passed += 1u32
+    }
+
+    // 2. Unpacked quat4 IEEE-754 float bit patterns (0-ULP exact!)
+    let uq4 = unpack_quat_smallest_three(q4)
+    if std.f32.to_bits(uq4[0u64]) == 1027082004u32
+        && std.f32.to_bits(uq4[1u64]) == 1058467868u32
+        && std.f32.to_bits(uq4[2u64]) == 1054358391u32
+        && std.f32.to_bits(uq4[3u64]) == 1060102207u32
+    {
+        passed += 1u32
+    }
+
+    // 3. 32-entity moving 0xB1 binary delta frame (exact 398 B & BLAKE3 match)
+    let ents32 = Vec.with_capacity<BinaryEntityDelta>(32u64)
+    for i in 0u32..32u32 {
+        let prev_pos = quantize_pos([i.to_f32() * 3.0f32, 0.0f32, -5.0f32])
+        let cur_pos = quantize_pos([i.to_f32() * 3.0f32 + 0.08f32, 0.0f32, -5.0f32 + 0.04f32])
+        let rot = pe_math.Quat.from_rotation_y(i.to_f32() * 0.15f32).to_array()
+        let prot = pack_quat_smallest_three(rot)
+        ents32.push(BinaryEntityDelta {
+            net_id: i + 1u32
+            field_mask: BIT_POS | BIT_POS_DELTA | BIT_ROT
+            pos: [cur_pos[0u64] - prev_pos[0u64], cur_pos[1u64] - prev_pos[1u64], cur_pos[2u64] - prev_pos[2u64]]
+            rot: prot, scale: [1000i32, 1000i32, 1000i32], visible: true, clip: "", seconds_ms: 0u32
+            tint: [255u8, 255u8, 255u8], emission: 256u16, opacity: 255u8, parent_net_id: 0u32
+            components_json: .None
+        })
+    }
+    let f32 = BinaryDeltaFrame {
+        flags: FLAG_PROJECTED, from_tick: 99u32, to_tick: 100u32, server_tick: 100u32
+        ack: 42u32, next_seq: 43u32, seat: 0u8, generation: 1u32
+        digest: pe_codec.digest(b"tick-100")
+        names: Vec.new<WireNameBinding>(), entities: move ents32, removed: Vec.new<u32>()
+        state_json: .None, events: Vec.new<BinaryEvent>(), clock_json: .None
+        commits: Vec.new<WireCommit>(), ack_seq: .None, ack_tick: .None
+    }
+    let bin32 = encode_delta(f32)
+    if bin32.len() == 398u64 && pe_codec.digest(bin32.view_of()) == "86109f97e33d9705b774b70521c42adcec7fe310cae249c4f3bafa3df8fe0406" {
+        passed += 1u32
+    }
+
+    // 4. Full baseline 0xB1 frame (all field bits + names + removed + events + FLAG_ACK_SEQ)
+    let names_f = Vec.new<WireNameBinding>()
+    names_f.push(WireNameBinding { net_id: 1u32, name: "hero" })
+    let comps_b = Vec.with_capacity<u8>(24u64)
+    push_bytes(mut comps_b, b"{\"hp\":95,\"tag\":\"vip\"}")
+    let ents_f = Vec.new<BinaryEntityDelta>()
+    ents_f.push(BinaryEntityDelta {
+        net_id: 1u32
+        field_mask: BIT_POS | BIT_ROT | BIT_SCALE | BIT_VIS | BIT_ANIM | BIT_STYLE | BIT_PARENT | BIT_COMPONENTS
+        pos: [1250i32, -500i32, 3400i32], rot: q4, scale: [1000i32, 1500i32, 1000i32]
+        visible: true, clip: "run", seconds_ms: 420u32
+        tint: [200u8, 128u8, 64u8], emission: 512u16, opacity: 240u8, parent_net_id: 9u32
+        components_json: .Some(move comps_b)
+    })
+    let rem_f = Vec.new<u32>(); rem_f.push(11u32); rem_f.push(12u32)
+    let evs_f = Vec.new<BinaryEvent>()
+    evs_f.push(BinaryEvent { tick: 5u32, id: "ev_5_0", kind: "jump", detail: "hero" })
+    let ffull = BinaryDeltaFrame {
+        flags: FLAG_BASELINE | FLAG_PROJECTED, from_tick: 0u32, to_tick: 5u32, server_tick: 5u32
+        ack: 3u32, next_seq: 4u32, seat: 2u8, generation: 7u32, digest: ""
+        names: move names_f, entities: move ents_f, removed: move rem_f
+        state_json: .None, events: move evs_f, clock_json: .None
+        commits: Vec.new<WireCommit>(), ack_seq: .Some(17u32), ack_tick: .Some(5u32)
+    }
+    let bin_full = encode_delta(ffull)
+    if bin_full.len() == 98u64 && pe_codec.digest(bin_full.view_of()) == "360e45078f3de07b96f924d5b073b01f0da69954b40f0666d4e1c5a44324e0eb" {
+        passed += 1u32
+    }
+
+    // 5. Compact 0xB2 seat input exact wire bytes
+    let axes = pe_codec.SortedMap.new<i16>()
+    let _ = axes.insert("moveX", 750i16)
+    let _ = axes.insert("moveY", -500i16)
+    let b2 = encode_compact_seat_input(47u8, 19u32, 120u32, axes)
+    if pe_codec.hex_encode(b2.view_of()) == "b2022f137802056d6f766558dc0b056d6f766559e707" {
+        passed += 1u32
+    }
+
+    // 6. 0xD1 datagram split exact 3345 B & BLAKE3 match
+    let payload_d1 = Vec.with_capacity<u8>(3317u64)
+    for i in 0u64..3317u64 { payload_d1.push(((i * 31u64) % 251u64).to_u8()) }
+    if split_datagram(9u32, payload_d1.view_of(), DATAGRAM_FRAG_BYTES) is .Some(parts) {
+        let cat = Vec.new<u8>()
+        for i in 0u64..parts.len() { push_bytes(mut cat, parts[i].view_of()) }
+        if cat.len() == 3345u64 && pe_codec.digest(cat.view_of()) == "05a53290d51e14806dd8ba99e746f080fb4ab5e5c8d354628eb801f1093f3d28" {
+            passed += 1u32
+        }
+    }
+
+    // 7. DiagnosticLoss(30) exact drop count over 10,000 samples == 2996
+    let dl = DiagnosticLoss.new(30u32)
+    let drops: u32 = 0u32
+    for _ in 0u32..10_000u32 {
+        if dl.drops() { drops += 1u32 }
+    }
+    if drops == 2996u32 { passed += 1u32 }
+
+    // 8. RFC 6455 Sec-WebSocket-Accept + binary media frame exact match
+    let acc = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let med = encode_binary_media(0x01020304u32, 200u16, "application/octet-stream", b"hello-pe")
+    if acc == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        && pe_codec.hex_encode(med.view_of()) == "0102030400c800186170706c69636174696f6e2f6f637465742d73747265616d68656c6c6f2d7065"
+    {
+        passed += 1u32
+    }
+
+    // 9. RFC 2104 HMAC-SHA256 exact match
+    let hmac = hmac_sha256_hex(b"psychoengine-shard-secret-key-01", b"shd1-payload-verify-01")
+    if hmac == "c4f97b9304f564b62ac9d90cc34bdfb4542183f97e16d248a78729f548bf5431" {
+        passed += 1u32
+    }
+
+    // 10. QuantizedEntity.compute_hash exact u64 BLAKE3 match
+    let cmap = ComponentMap.new()
+    cmap.insert("hp", "95")
+    cmap.insert("tag", "\"vip\"")
+    let qe = QuantizedEntity {
+        net_id: 1u32, id: "hero", pos: [1250i32, -500i32, 3400i32], rot: q4
+        scale: [1000i32, 1500i32, 1000i32], visible: true, clip: "run", seconds_ms: 420u32
+        tint: [200u8, 128u8, 64u8], emission: 512u16, opacity: 240u8
+        parent_net_id: 9u32, parent_id: .None, components: move cmap
+        state_hash: 0u64, last_changed_tick: 5u32, sleeping: false, slab_offset: 0u32, slab_len: 0u32
+    }
+    if qe.compute_hash() == 2484854182572308767u64 {
+        passed += 1u32
+    }
+
+    passed
+}

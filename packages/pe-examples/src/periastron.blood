@@ -1,0 +1,511 @@
+/// Pure-Venom `@deterministic` port of `examples/programs/periastron.game.psy` + `examples/periastron/game.json`.
+///
+/// Space interceptor flight simulator with 5 orbiting foes (`foe0..foe4`), autopilot target tracking,
+/// banked flight kinematics, pulse lasers (`ray0`), hostile periodic beam attacks (`ray1..ray5`),
+/// shield damage, HUD telemetry, and win/loss finish conditions.
+namespace pe_examples
+
+pub const PERIASTRON_STATE_SCHEMA: str = "periastron.state.v1:hull,score,speed,yaw,pitch,bank,cool,hurt,life,last,pos,cam"
+
+@deterministic
+priv fn periastron_foe_anchor(idx: u64) -> Vec3 {
+    if idx == 0u64 { Vec3.new(0.0f32, 3.0f32, -42.0f32) }
+    else if idx == 1u64 { Vec3.new(-24.0f32, -6.0f32, -59.0f32) }
+    else if idx == 2u64 { Vec3.new(28.0f32, 11.0f32, -63.0f32) }
+    else if idx == 3u64 { Vec3.new(-48.0f32, 21.0f32, -77.0f32) }
+    else { Vec3.new(35.0f32, -22.0f32, -82.0f32) }
+}
+
+@deterministic
+priv fn euler_yxz_quat(y: f64, x: f64, z: f64) -> Quat {
+    let a = std.f64.sin(y * 0.5)
+    let b = std.f64.cos(y * 0.5)
+    let c = std.f64.sin(x * 0.5)
+    let d = std.f64.cos(x * 0.5)
+    let e = std.f64.sin(z * 0.5)
+    let g = std.f64.cos(z * 0.5)
+    Quat.new(
+        (b * c * g + a * d * e).to_f32(),
+        (a * d * g - b * c * e).to_f32(),
+        (b * d * e - a * c * g).to_f32(),
+        (b * d * g + a * c * e).to_f32(),
+    )
+}
+
+@deterministic
+priv fn safe_mag(v: Vec3) -> f64 {
+    let m = std.f64.sqrt((v.x * v.x + v.y * v.y + v.z * v.z).to_f64())
+    if m == 0.0 { 0.0001 } else { m }
+}
+
+@deterministic
+priv fn safe_norm(v: Vec3) -> Vec3 {
+    let m = safe_mag(v).to_f32()
+    v / m
+}
+
+@deterministic
+priv fn face_quat(v: Vec3, roll: f64) -> Quat {
+    let n = safe_norm(v)
+    let ny = clamp64(n.y.to_f64(), -1.0, 1.0)
+    euler_yxz_quat(std.f64.atan2(v.x.to_f64(), v.z.to_f64()), -std.f64.asin(ny), roll)
+}
+
+/// Active latched input axes & buttons for Periastron (supports both `ControlsState` and route timers).
+@derive(Copy, Eq, Show)
+pub struct PeriastronInput {
+    pub move_x: f64
+    pub move_y: f64
+    pub look_x: f64
+    pub look_y: f64
+    pub lift: f64
+    pub fire: bool
+    pub track: bool
+    pub boost: bool
+    pub prev_boost: bool
+}
+
+@deterministic
+pub fn PeriastronInput.default() -> PeriastronInput {
+    PeriastronInput {
+        move_x: 0.0
+        move_y: 0.0
+        look_x: 0.0
+        look_y: 0.0
+        lift: 0.0
+        fire: false
+        track: false
+        boost: false
+        prev_boost: false
+    }
+}
+
+/// Canonical persistent simulation state for `PeriastronGame`.
+@derive(Eq, Show)
+pub struct PeriastronState {
+    pub hull: i32
+    pub score: i32
+    pub speed: f64
+    pub yaw: f64
+    pub pitch: f64
+    pub bank: f64
+    pub cool: i32
+    pub hurt: i32
+    pub life: [i32; 5]
+    pub last: i32
+    pub pos: Vec3
+    pub rot: Quat
+    pub camera: CameraOut
+    pub input: PeriastronInput
+    pub use_route_input: bool
+}
+
+@deterministic
+pub fn PeriastronState.default() -> PeriastronState {
+    PeriastronState {
+        hull: 100i32
+        score: 0i32
+        speed: 0.0
+        yaw: 0.0
+        pitch: 0.0
+        bank: 0.0
+        cool: 0i32
+        hurt: 0i32
+        life: [4i32, 4i32, 4i32, 4i32, 4i32]
+        last: 0i32
+        pos: Vec3.ZERO
+        rot: Quat.IDENTITY
+        camera: CameraOut.default()
+        input: PeriastronInput.default()
+        use_route_input: false
+    }
+}
+
+@deterministic
+pub fn PeriastronState.clone_ps(s: PeriastronState) -> PeriastronState {
+    PeriastronState {
+        hull: s.hull, score: s.score, speed: s.speed, yaw: s.yaw, pitch: s.pitch, bank: s.bank,
+        cool: s.cool, hurt: s.hurt, life: s.life, last: s.last, pos: s.pos, rot: s.rot,
+        camera: s.camera, input: s.input, use_route_input: s.use_route_input,
+    }
+}
+
+/// Pure-Venom `world.GameplayModule` implementing `Periastron`.
+pub struct PeriastronGame {
+    pub state: PeriastronState
+    pub revision: u32
+    pub layout_schema: str
+}
+
+pub fn PeriastronGame.new() -> PeriastronGame {
+    PeriastronGame {
+        state: PeriastronState.default()
+        revision: 1u32
+        layout_schema: PERIASTRON_STATE_SCHEMA
+    }
+}
+
+pub fn PeriastronGame.with_revision(rev: u32, schema: str) -> PeriastronGame {
+    PeriastronGame {
+        state: PeriastronState.default()
+        revision: rev
+        layout_schema: schema.clone()
+    }
+}
+
+impl world.GameplayModule for PeriastronGame {
+    fn abi_tag(m: PeriastronGame) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new(
+            "periastron.game.venom",
+            m.layout_schema,
+            world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+        )
+    }
+
+    fn module_id(_m: PeriastronGame) -> str { "periastron.game.venom" }
+
+    fn clone_module(m: PeriastronGame) -> PeriastronGame {
+        PeriastronGame {
+            state: m.state.clone_ps()
+            revision: m.revision
+            layout_schema: m.layout_schema.clone()
+        }
+    }
+
+    fn snapshot_state_json(m: PeriastronGame) -> str {
+        let s = m.state
+        let jb = world.JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"hull\":")
+        jb.push_i64(s.hull.to_i64())
+        jb.push_raw(",\"score\":")
+        jb.push_i64(s.score.to_i64())
+        jb.push_raw(",\"speed\":")
+        jb.push_f64(s.speed)
+        jb.push_raw(",\"yaw\":")
+        jb.push_f64(s.yaw)
+        jb.push_raw(",\"pitch\":")
+        jb.push_f64(s.pitch)
+        jb.push_raw(",\"bank\":")
+        jb.push_f64(s.bank)
+        jb.push_raw(",\"cool\":")
+        jb.push_i64(s.cool.to_i64())
+        jb.push_raw(",\"hurt\":")
+        jb.push_i64(s.hurt.to_i64())
+        jb.push_raw(",\"life\":[")
+        for i in 0u64..5u64 {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_i64(s.life[i].to_i64())
+        }
+        jb.push_raw("],\"last\":")
+        jb.push_i64(s.last.to_i64())
+        jb.push_raw(",\"pos\":")
+        push_vec3_json(mut jb, s.pos)
+        jb.push_raw(",\"camera\":")
+        push_camera_json(mut jb, s.camera)
+        jb.push_raw(",\"in\":{\"mx\":")
+        jb.push_f64(s.input.move_x)
+        jb.push_raw(",\"my\":")
+        jb.push_f64(s.input.move_y)
+        jb.push_raw(",\"lx\":")
+        jb.push_f64(s.input.look_x)
+        jb.push_raw(",\"ly\":")
+        jb.push_f64(s.input.look_y)
+        jb.push_raw(",\"lift\":")
+        jb.push_f64(s.input.lift)
+        jb.push_raw(",\"fire\":")
+        jb.push_bool(s.input.fire)
+        jb.push_raw(",\"track\":")
+        jb.push_bool(s.input.track)
+        jb.push_raw(",\"boost\":")
+        jb.push_bool(s.input.boost)
+        jb.push_raw(",\"pboost\":")
+        jb.push_bool(s.input.prev_boost)
+        jb.push_raw(",\"route\":")
+        jb.push_bool(s.use_route_input)
+        jb.push_raw("}}")
+        jb.into_str()
+    }
+
+    fn restore_state_json(mut m: PeriastronGame, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid PeriastronState JSON" })
+        }
+        let next = PeriastronState.default()
+        next.hull = j_i64(v, "hull", 100i64).to_i32()
+        next.score = j_i64(v, "score", 0i64).to_i32()
+        next.speed = j_f64(v, "speed", 0.0)
+        next.yaw = j_f64(v, "yaw", 0.0)
+        next.pitch = j_f64(v, "pitch", 0.0)
+        next.bank = j_f64(v, "bank", 0.0)
+        next.cool = j_i64(v, "cool", 0i64).to_i32()
+        next.hurt = j_i64(v, "hurt", 0i64).to_i32()
+        next.last = j_i64(v, "last", 0i64).to_i32()
+        next.pos = j_vec3(v, "pos", Vec3.ZERO)
+        if v.get_view("life") is .Some(.List { items }) {
+            let n = if items.len() < 5u64 { items.len() } else { 5u64 }
+            for i in 0u64..n {
+                next.life[i] = match items[i] {
+                    .Number { value } => js_round_i64(std.num.parse_f64(value.text) catch { std.Malformed => 4.0 }).to_i32()
+                    _ => 4i32
+                }
+            }
+        }
+        if v.get_view("in") is .Some(iv) {
+            next.input.move_x = j_f64(iv, "mx", 0.0)
+            next.input.move_y = j_f64(iv, "my", 0.0)
+            next.input.look_x = j_f64(iv, "lx", 0.0)
+            next.input.look_y = j_f64(iv, "ly", 0.0)
+            next.input.lift = j_f64(iv, "lift", 0.0)
+            next.input.fire = j_bool(iv, "fire", false)
+            next.input.track = j_bool(iv, "track", false)
+            next.input.boost = j_bool(iv, "boost", false)
+            next.input.prev_boost = j_bool(iv, "pboost", false)
+            next.use_route_input = j_bool(iv, "route", false)
+        }
+        m.state = move next
+        .Ok(())
+    }
+
+    fn on_world_timer(mut m: PeriastronGame, mut ctx: world.HookCtx, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(2u64)?
+        if is_route_input_timer(timer.key) {
+            let v = std.json.Value.parse(timer.data_json) catch {
+                std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid periastron input JSON" })
+            }
+            m.state.use_route_input = true
+            m.state.input.move_x = j_f64(v, "moveX", 0.0)
+            m.state.input.move_y = j_f64(v, "moveY", 0.0)
+            m.state.input.look_x = j_f64(v, "lookX", 0.0)
+            m.state.input.look_y = j_f64(v, "lookY", 0.0)
+            m.state.input.lift = j_f64(v, "lift", 0.0)
+            m.state.input.fire = j_bool(v, "fire", false)
+            m.state.input.track = j_bool(v, "track", false)
+            m.state.input.boost = j_bool(v, "boost", false)
+        }
+        .Ok(())
+    }
+
+    fn on_world_message(mut _m: PeriastronGame, mut ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(1u64)
+    }
+
+    /// 1:1 pure-Venom port of `examples/programs/periastron.game.psy::step`.
+    fn step(mut m: PeriastronGame, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(12u64)?
+        let tick = ctx.view.tick
+        let t = tick.to_f64() / 60.0
+        let noise = tick_noise(ctx.view.seed, tick)
+
+        let steer: f64 = if m.state.use_route_input { m.state.input.look_x } else { 0.0 }
+        let climb: f64 = if m.state.use_route_input { m.state.input.look_y } else { 0.0 }
+        let side: f64 = if m.state.use_route_input { m.state.input.move_x } else { ctx.view.controls.move_x.to_f64() }
+        let fwd_in: f64 = if m.state.use_route_input { m.state.input.move_y } else { ctx.view.controls.move_y.to_f64() }
+        let lift_in: f64 = if m.state.use_route_input { m.state.input.lift } else { 0.0 }
+        let fire_in: bool = if m.state.use_route_input { m.state.input.fire } else { ctx.view.controls.record }
+        let track_in: bool = if m.state.use_route_input { m.state.input.track } else { ctx.view.controls.record }
+        let boost_in: bool = if m.state.use_route_input { m.state.input.boost } else { false }
+        let boost_num: f64 = if boost_in { 1.0 } else { 0.0 }
+        let pressed_boost = boost_in && !m.state.input.prev_boost
+        m.state.input.prev_boost = boost_in
+
+        let p = match ctx.view.actor("flight") {
+            .Some(a) => arr_to_vec3(a.translation)
+            .None => m.state.pos
+        }
+
+        // Compute orbiting positions of all 5 foes & locate nearest alive foe
+        let pts: [Vec3; 5] = [Vec3.ZERO; 5]
+        let nearest: i32 = -1i32
+        let best_dist: f64 = 10000.0
+        for i in 0u64..5u64 {
+            let fi = i.to_f64()
+            let anchor = periastron_foe_anchor(i)
+            let offset = Vec3.new(
+                (std.f64.sin(t * 0.52 + fi) * 5.0).to_f32(),
+                (std.f64.sin(t * 0.82 + fi) * 2.0).to_f32(),
+                (std.f64.sin(t * 0.68 + fi) * 9.0).to_f32(),
+            )
+            let pt = anchor + offset
+            pts[i] = pt
+            let d = safe_mag(pt - p)
+            if m.state.life[i] > 0i32 && d < best_dist {
+                best_dist = d
+                nearest = i.to_i32()
+            }
+        }
+
+        // Flight attitude & optional target tracking autopilot
+        m.state.yaw = m.state.yaw + steer * 0.031
+        m.state.pitch = clamp64(m.state.pitch + climb * 0.023, -1.42, 1.42)
+        if track_in && nearest >= 0i32 {
+            let to = pts[nearest.to_u64()] - p
+            let a = std.f64.atan2(to.x.to_f64(), (-to.z).to_f64()) - m.state.yaw
+            m.state.yaw = m.state.yaw + std.f64.atan2(std.f64.sin(a), std.f64.cos(a)) * 0.18
+            let ny = clamp64(safe_norm(to).y.to_f64(), -1.0, 1.0)
+            m.state.pitch = m.state.pitch + (std.f64.asin(ny) - m.state.pitch) * 0.18
+        }
+        m.state.bank = m.state.bank + (-steer * 0.62 - side * 0.36 - m.state.bank) * 0.115
+
+        let y = m.state.yaw
+        let x = m.state.pitch
+        let sin_y = std.f64.sin(y)
+        let cos_y = std.f64.cos(y)
+        let sin_x = std.f64.sin(x)
+        let cos_x = std.f64.cos(x)
+
+        let fwd = Vec3.new((sin_y * cos_x).to_f32(), sin_x.to_f32(), (-cos_y * cos_x).to_f32())
+        let right = Vec3.new(cos_y.to_f32(), 0.0f32, sin_y.to_f32())
+        let up = Vec3.new((-sin_y * sin_x).to_f32(), cos_x.to_f32(), (cos_y * sin_x).to_f32())
+
+        m.state.speed = m.state.speed + (fwd_in * (16.0 + boost_num * 21.0) - m.state.speed) * 0.055
+        let pos = p + fwd * (m.state.speed / 60.0).to_f32() + right * (side * 0.27).to_f32() + up * (lift_in * 0.23).to_f32()
+        m.state.pos = pos
+        m.state.rot = euler_yxz_quat(-y, x, m.state.bank)
+
+        if pressed_boost {
+            ctx.sound("flight", "thrust", 1.0f32, 0.45f32)
+        }
+        ctx.change_actor_translation("flight", vec3_to_arr(pos))
+
+        // Focus acquisition & foe firing cycles
+        let focus: i32 = -1i32
+        let align: f64 = 0.98
+        for i in 0u64..5u64 {
+            if m.state.life[i] <= 0i32 { continue }
+            let pt = pts[i]
+            let v = pos - pt
+            let d = safe_mag(v)
+            let nv = safe_norm(v)
+            let cos_align = -(fwd.x * nv.x + fwd.y * nv.y + fwd.z * nv.z).to_f64()
+            if cos_align > align && d < 160.0 {
+                align = cos_align
+                focus = i.to_i32()
+            }
+            let _rot_foe = face_quat(v, 0.35 * std.f64.sin(t + i.to_f64()))
+            ctx.change_actor_translation("foe${i}", vec3_to_arr(pt))
+
+            let phase = (tick + 81u32 * i.to_u32()) % 311u32
+            if phase < 6u32 && tick > 90u32 && d < 95.0 {
+                let target_pt = pos + right * (side * 6.0).to_f32()
+                let mid = pt + (target_pt - pt) * 0.5f32
+                ctx.change_actor_translation("ray${i + 1u64}", vec3_to_arr(mid))
+                if phase == 0u32 && abs64(side) < 0.55 && !boost_in {
+                    m.state.hull = if m.state.hull > 14i32 { m.state.hull - 14i32 } else { 0i32 }
+                    m.state.hurt = 16i32
+                    ctx.sound("flight", "alarm", 1.0f32, 0.4f32)
+                }
+            }
+        }
+
+        if m.state.cool > 0i32 { m.state.cool -= 1i32 }
+        if m.state.hurt > 0i32 { m.state.hurt -= 1i32 }
+        if m.state.last > 0i32 { m.state.last -= 1i32 }
+
+        // Player pulse weapon
+        if fire_in && m.state.cool == 0i32 {
+            m.state.cool = 11i32
+            ctx.sound("flight", "pulse", (1.3 + noise * 0.2).to_f32(), 0.58f32)
+            let ray_start = pos + fwd * 3.0f32
+            let ray_end = if focus < 0i32 { pos + fwd * 78.0f32 } else { pts[focus.to_u64()] }
+            let ray_mid = ray_start + (ray_end - ray_start) * 0.5f32
+            ctx.change_actor_translation("ray0", vec3_to_arr(ray_mid))
+            if focus >= 0i32 {
+                let fi = focus.to_u64()
+                m.state.life[fi] -= 1i32
+                if m.state.life[fi] <= 0i32 {
+                    m.state.life[fi] = 0i32
+                    m.state.score += 1i32
+                    m.state.last = 44i32
+                    ctx.sound("flight", "chime", 1.0f32, 0.56f32)
+                    ctx.event("down", "{\"target\":${fi}}")
+                } else {
+                    ctx.sound("flight", "impact", 1.0f32, 0.25f32)
+                }
+            }
+        }
+
+        // Chase camera derived from flight pose
+        let eye = pos + fwd * -11.45f32 + up * 3.25f32
+        let target = pos + fwd * 48.0f32 + up * 0.27f32
+        m.state.camera = CameraOut {
+            eye
+            target
+            fov: (54.0 + abs64(m.state.speed) * 0.21).to_f32()
+            roll: (m.state.bank * 0.16).to_f32()
+            cut: tick == 1u32
+        }
+
+        let speed_i = js_round_i64(m.state.speed)
+        let callout = if m.state.last > 0i32 { "Interceptor offline" } else { "" }
+        ctx.set_ui("{\"hull\":${m.state.hull},\"score\":${m.state.score},\"velocity\":${speed_i},\"callout\":\"${callout}\"}")
+
+        if m.state.score == 5i32 {
+            ctx.finish(true, "The relay is clear. All five signatures are gone.")
+        } else if m.state.hull <= 0i32 {
+            ctx.finish(false, "Your shield failed. Strafe or boost when a ship flashes.")
+        }
+        .Ok(())
+    }
+
+    fn on_behavior_spawn(mut _m: PeriastronGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: PeriastronGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: PeriastronGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: PeriastronGame, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: PeriastronGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: PeriastronGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: PeriastronGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+/// Builds a `world.Arcade` for Periastron with the exact initial actors from `examples/periastron/scenes/main.scene.json`
+/// and optional named route (`"first-contact"`, `"flight"`, `"soak_300"`, or `""`).
+pub fn periastron_build_arcade(route: str) -> Result<world.Arcade, str> {
+    let cfg = world.PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let phys = world.Physics.new(move cfg)?
+    let sdk = world.SdkStore.new("main")
+
+    sdk.register_actor(make_sdk_actor("flight", Vec3.ZERO))
+    for i in 0u64..5u64 {
+        sdk.register_actor(make_sdk_actor("foe${i}", periastron_foe_anchor(i)))
+    }
+    for r in 0u64..6u64 {
+        sdk.register_actor(make_sdk_actor("ray${r}", Vec3.ZERO))
+    }
+
+    if route == "first-contact" {
+        schedule_route_input(mut sdk, 1u32, "{\"fire\":1,\"track\":1}")
+        schedule_route_input(mut sdk, 58u32, "{}")
+    } else if route == "flight" {
+        schedule_route_input(mut sdk, 1u32, "{\"moveY\":1,\"moveX\":0.2,\"lift\":0.45,\"boost\":1}")
+        schedule_route_input(mut sdk, 63u32, "{}")
+    } else if route == "soak_300" {
+        schedule_route_input(mut sdk, 1u32, "{\"fire\":1,\"track\":1,\"moveY\":0.6,\"boost\":1}")
+        schedule_route_input(mut sdk, 65u32, "{\"moveY\":1,\"moveX\":0.75,\"lift\":0.35,\"boost\":1}")
+        schedule_route_input(mut sdk, 140u32, "{\"moveY\":0.8,\"moveX\":-0.75,\"lookX\":0.25,\"boost\":1,\"track\":1,\"fire\":1}")
+        schedule_route_input(mut sdk, 210u32, "{\"moveY\":0.9,\"moveX\":0.65,\"lift\":-0.25,\"boost\":1}")
+        schedule_route_input(mut sdk, 265u32, "{\"moveY\":0.5,\"moveX\":-0.6,\"track\":1,\"fire\":1}")
+    }
+
+    let init_state = PeriastronGame.new().snapshot_state_json()
+    .Ok(world.Arcade {
+        physics: move phys
+        terrain: world.Terrain.default()
+        water_y: -0.6f32
+        sdk: move sdk
+        previous: pe_codec.SortedMap.new<world.Presentation>()
+        locals: pe_codec.SortedMap.new<world.Transform>()
+        state_json: init_state
+        ui_json: "null"
+        controls: world.ControlsState.default()
+        params: world.ParamStore.new()
+        plugins: world.WorldPlugins.new()
+        telemetry: world.BudgetTelemetry.default()
+        last_steps_used: 0u64
+    })
+}
+
+pub fn periastron_new_run(route: str) -> Result<world.Run<PeriastronGame>, str> {
+    let arc = periastron_build_arcade(route)?
+    let sim = world.SimState.new(move arc, 1u32, 36000u32, 0u8)
+    world.Run.new(move sim, PeriastronGame.new(), "periastron:${route}")
+}

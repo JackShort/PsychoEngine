@@ -11,8 +11,14 @@ Read `forwardFeatures` from the renderer report to inspect the retained branches
 | `reflectionBoxes` | Local reflection probes | Irradiance updates, roughness and distant reflections |
 | `localShadowAtlas` | Any lamp requesting mapped shadows | Live lamp positions, temporary light overrides, proxy visibility and both directional cascades |
 | `skyImage` | A sky declaration, including a constant tint | Ambient and direct intensity, solar direction, horizon and atmospheric lookup updates |
+| `lamps` | Any lamp in the scene or in a prefab, and lights that a cutscene brings along | Everything about those lamps |
+| `lampShapes` | Any of these lamps with a `source`, such as a tube | Its shape and size |
 
-Activation follows resource declarations. A dark mapped lamp can turn on later. An image can finish streaming after connection. None of these events requires a new surface pipeline. Optional opaque normal and object ID outputs still use the same coverage pass and bind groups. Dynamic GI, sample counts, field layout, both profile scales, geometry and material inputs are unchanged.
+Activation follows resource declarations. A dark mapped lamp can turn on later. An image can finish streaming after connection. None of these events requires a new surface pipeline.
+
+The two lamp keys can also turn true later. A script may give a lamp a `source` where no lamp had one, and a request may bring `lights` for one picture. A still or a film then waits for the new pipelines. A running game compiles them behind the picture. Until they are ready, a lamp with a shape lights like a point, and lights of a request stay dark. A game that will need shapes later can keep a prefab with such a lamp. An edit of the running game that brings anything from the table for the first time, such as the first lamp of a scene, waits for its pipelines.
+
+Code that never runs still costs time on some graphics cards. On an M2 Max at 1080p, a scene without lamps takes 13.5 to 14 ms a frame without the code for them and took 15 to 16 ms with it. With a clear pane that fills the picture it takes 27 instead of 31 ms, and 19 instead of 22 ms on the compact profile. Shapes make up most of the difference where nothing is see-through. Optional opaque normal and object ID outputs still use the same coverage pass and bind groups. Dynamic GI, sample counts, field layout, both profile scales, geometry and material inputs are unchanged.
 
 ## Verification
 

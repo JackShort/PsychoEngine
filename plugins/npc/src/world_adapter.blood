@@ -1,0 +1,1536 @@
+/// Pure-Blood deterministic world/physics/terrain/atmosphere/nav adapter and math/JSON helpers
+/// for `pe-npc` (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// Mirrors `world::{Terrain, Physics, QueryIndex, Presentation, Atmosphere, Weather, Handle, Project}`
+/// with zero cross-package cycles so `pe-npc` depends solely on Phase 1 packages.
+namespace pe_npc
+
+pub const MAX_TICKS: u32 = 36000u32
+pub const MAX_PLAY_TICKS: u32 = 2147483647u32 // u32::MAX / 2
+pub const SAFE_MAX_COUNT: u64 = 2147483647u64
+pub const MAX_AGENTS: u64 = 2147483647u64
+pub const MAX_ACTIONS: u64 = 2147483647u64
+pub const UNIT_QUAT: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+pub const GROUND_ID: str = "@ground"
+
+/// Structured error returned by NPC validation, perception, memory, policy, spots, and runtime ops.
+@derive(Eq, Show)
+pub struct NpcError {
+    pub message: str
+}
+
+pub fn npc_err(message: str) -> NpcError {
+    NpcError { message: message.clone() }
+}
+
+// ============================================================================
+// Deterministic IEEE-754 Math, Vector, Quaternion & Identifier Helpers
+// ============================================================================
+
+/// Canonicalize `-0.0` to `+0.0` (matches `plugins/npc/src/runtime.rs::zero`).
+@deterministic
+@inline
+pub fn zero_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+/// Canonicalize `-0.0` and non-finite floats to `+0.0` (matches `plugins/npc/src/sim.rs::canon_f32`).
+@deterministic
+@inline
+pub fn canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 || !std.f32.is_finite(v) { 0.0f32 } else { v }
+}
+
+@deterministic
+@inline
+pub fn canon_vec3(v: [f32; 3]) -> [f32; 3] {
+    [canon_f32(v[0u64]), canon_f32(v[1u64]), canon_f32(v[2u64])]
+}
+
+@deterministic
+@inline
+pub fn zero_vec3(v: [f32; 3]) -> [f32; 3] {
+    [zero_f32(v[0u64]), zero_f32(v[1u64]), zero_f32(v[2u64])]
+}
+
+@deterministic
+@inline
+pub fn zero_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+@deterministic
+@inline
+pub fn round_f32_ties_away(x: f32) -> f32 {
+    if x >= 0.0f32 { std.f32.floor(x + 0.5f32) } else { std.f32.ceil(x - 0.5f32) }
+}
+
+@deterministic
+@inline
+pub fn round_f64_ties_away(x: f64) -> f64 {
+    if x >= 0.0 { std.f64.floor(x + 0.5) } else { std.f64.ceil(x - 0.5) }
+}
+
+/// Exact IEEE-754 total order comparison for `f32` (matches Rust `f32::total_cmp`).
+@deterministic
+@inline
+pub fn total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a).to_i32()
+    let bb = std.f32.to_bits(b).to_i32()
+    let ak = ab ^ ((ab >> 31i32).to_u32() >> 1u32).to_i32()
+    let bk = bb ^ ((bb >> 31i32).to_u32() >> 1u32).to_i32()
+    if ak < bk { .Less } else if ak > bk { .Greater } else { .Equal }
+}
+
+/// Exact IEEE-754 total order comparison for `f64` (matches Rust `f64::total_cmp`).
+@deterministic
+@inline
+pub fn total_cmp_f64(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a).to_i64()
+    let bb = std.f64.to_bits(b).to_i64()
+    let ak = ab ^ ((ab >> 63i64).to_u64() >> 1u64).to_i64()
+    let bk = bb ^ ((bb >> 63i64).to_u64() >> 1u64).to_i64()
+    if ak < bk { .Less } else if ak > bk { .Greater } else { .Equal }
+}
+
+/// Validates an NPC identifier (matches `plugins/npc/src/runtime.rs::name`).
+@deterministic
+pub fn valid_npc_name(key: str) -> bool {
+    if !pe_plugin.valid_id(key) { return false }
+    if key == "constructor" || key == "prototype" || key == "__proto__" { return false }
+    true
+}
+
+/// Validates a non-blank label of 1..=128 bytes.
+@deterministic
+pub fn valid_label(v: str) -> bool {
+    let bytes: [u8] = v
+    !v.trim().is_empty() && bytes.len() <= 128u64
+}
+
+@deterministic
+pub fn coordinate_valid(v: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        let x = v[i]
+        if !std.f32.is_finite(x) || std.f32.abs(x) > 100000.0f32 { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn offset_valid(v: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        let x = v[i]
+        if !std.f32.is_finite(x) || std.f32.abs(x) > 1000.0f32 { return false }
+    }
+    true
+}
+
+@deterministic
+@inline
+pub fn vector_d3(v: [f32; 3]) -> pe_math.DVec3 {
+    pe_math.DVec3.new(v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64())
+}
+
+@deterministic
+@inline
+pub fn position_f3(v: pe_math.DVec3) -> [f32; 3] {
+    [zero_f32(v.x.to_f32()), zero_f32(v.y.to_f32()), zero_f32(v.z.to_f32())]
+}
+
+@deterministic
+pub fn unit_valid(v: [f32; 3]) -> bool {
+    offset_valid(v) && vector_d3(v).length_squared() > 1.0e-12
+}
+
+@deterministic
+@inline
+pub fn dvec3_try_normalize(v: pe_math.DVec3) -> Option<pe_math.DVec3> {
+    let len = v.length()
+    let rcp = 1.0 / len
+    if std.f64.is_finite(rcp) && rcp > 0.0 {
+        .Some(v.scale(rcp))
+    } else {
+        .None
+    }
+}
+
+@deterministic
+@inline
+pub fn dquat_from_f32_norm(r: [f32; 4]) -> pe_math.DQuat {
+    let q = pe_math.DQuat.from_xyzw(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64(), r[3u64].to_f64())
+    let inv = 1.0 / q.length()
+    if std.f64.is_finite(inv) && inv > 0.0 {
+        pe_math.DQuat.from_xyzw(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+    } else {
+        pe_math.DQuat.identity()
+    }
+}
+
+@deterministic
+@inline
+pub fn safe_quat_f32(r: [f32; 4]) -> pe_math.Quat {
+    let q = pe_math.Quat.from_array(r)
+    if q.length_squared() > 1.0e-12f32 { q.normalize() } else { pe_math.Quat.identity() }
+}
+
+@deterministic
+@inline
+pub fn f32_in_range(x: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(x) && x >= lo && x <= hi
+}
+
+@deterministic
+@inline
+pub fn f32_abs_le(x: f32, limit: f32) -> bool {
+    std.f32.is_finite(x) && std.f32.abs(x) <= limit
+}
+
+pub fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+pub fn vec_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+pub fn valid_unique_name_list(keys: [str], max_len: u64) -> bool {
+    if keys.len() > max_len { return false }
+    for i in 0u64..keys.len() {
+        if !valid_npc_name(keys[i]) { return false }
+        for j in (i + 1u64)..keys.len() {
+            if keys[i] == keys[j] { return false }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Planar Projection, SDK Handle & Presentation (`world::Presentation`, `world::sdk::Handle`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Plane {
+    Xy
+    Xz
+}
+
+@deterministic
+@inline
+pub fn project_plane(plane: Plane, p: pe_math.DVec3) -> pe_math.DVec3 {
+    match plane {
+        .Xy => pe_math.DVec3.new(p.x, p.y, 0.0)
+        .Xz => pe_math.DVec3.new(p.x, 0.0, p.z)
+    }
+}
+
+@deterministic
+@inline
+pub fn project_plane_f32(plane: Plane, p: [f32; 3]) -> [f32; 3] {
+    match plane {
+        .Xy => [p[0u64], p[1u64], 0.0f32]
+        .Xz => [p[0u64], 0.0f32, p[2u64]]
+    }
+}
+
+/// Generation-safe actor handle matching `world::sdk::Handle`.
+@derive(Eq, Show)
+pub struct Handle {
+    pub world: str
+    pub id: str
+    pub generation: u32
+}
+
+pub fn Handle.clone_handle(h: Handle) -> Handle {
+    Handle { world: h.world.clone(), id: h.id.clone(), generation: h.generation }
+}
+
+@deterministic
+pub fn cmp_handle(a: Handle, b: Handle) -> Ordering {
+    let cw = pe_codec.cmp_str_bytes(a.world, b.world)
+    if !(cw is .Equal) { return cw }
+    let ci = pe_codec.cmp_str_bytes(a.id, b.id)
+    if !(ci is .Equal) { return ci }
+    if a.generation < b.generation { .Less } else if a.generation > b.generation { .Greater } else { .Equal }
+}
+
+@deterministic
+pub fn cmp_opt_handle(a: Option<Handle>, b: Option<Handle>) -> Ordering {
+    match a {
+        .None => match b { .None => .Equal, .Some(_) => .Less }
+        .Some(ah) => match b { .None => .Greater, .Some(bh) => cmp_handle(ah, bh) }
+    }
+}
+
+/// Runtime actor presentation pose matching `world::Presentation`.
+@derive(Copy, Eq, Show)
+pub struct Presentation {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub visible: bool
+    pub opacity: f32
+    pub emission: f32
+}
+
+pub fn Presentation.default() -> Presentation {
+    Presentation {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: UNIT_QUAT
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        visible: true
+        opacity: 1.0f32
+        emission: 1.0f32
+    }
+}
+
+pub fn Presentation.at(pos: [f32; 3]) -> Presentation {
+    let p = Presentation.default()
+    p.translation = pos
+    p
+}
+
+@deterministic
+@inline
+pub fn local_point(p: Presentation, offset: [f32; 3]) -> pe_math.DVec3 {
+    let t = vector_d3(p.translation)
+    let r = dquat_from_f32_norm(p.rotation)
+    let s = vector_d3(p.scale)
+    let o = vector_d3(offset)
+    t.add(r.mul_vec3(s.mul(o)))
+}
+
+// ============================================================================
+// Deterministic Terrain (`NpcTerrain`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum NpcLandform {
+    Void
+    Flat
+    Slope
+}
+
+@derive(Copy, Eq, Show)
+pub struct NpcTerrain {
+    pub form: NpcLandform
+    pub elevation: f32
+    pub slope_x: f32
+    pub slope_z: f32
+}
+
+pub fn NpcTerrain.flat() -> NpcTerrain {
+    NpcTerrain { form: .Flat, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32 }
+}
+
+pub fn NpcTerrain.void() -> NpcTerrain {
+    NpcTerrain { form: .Void, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32 }
+}
+
+@deterministic
+pub fn NpcTerrain.height(t: NpcTerrain, x: f32, z: f32) -> f32 {
+    match t.form {
+        .Void => 0.0f32
+        .Flat => t.elevation
+        .Slope => t.elevation + x * t.slope_x + z * t.slope_z
+    }
+}
+
+@deterministic
+priv fn ray_vs_terrain(t: NpcTerrain, orig: pe_math.Vec3, dir: pe_math.Vec3, max_dist: f32) -> Option<f32> {
+    if t.form is .Void { return .None }
+    match t.form {
+        .Flat => {
+            // Plane y = elevation
+            if orig.y <= t.elevation {
+                if dir.y <= 0.0f32 { return .Some(0.0f32) }
+            }
+            if std.f32.abs(dir.y) < 1.0e-8f32 { return .None }
+            let hit_t = (t.elevation - orig.y) / dir.y
+            if hit_t >= 0.0f32 && hit_t <= max_dist { .Some(hit_t) } else { .None }
+        }
+        .Slope => {
+            // Plane y - slope_x * x - slope_z * z = elevation
+            let denom = dir.y - t.slope_x * dir.x - t.slope_z * dir.z
+            let num = t.elevation - (orig.y - t.slope_x * orig.x - t.slope_z * orig.z)
+            if std.f32.abs(denom) < 1.0e-8f32 { return .None }
+            let hit_t = num / denom
+            if hit_t >= 0.0f32 && hit_t <= max_dist { .Some(hit_t) } else { .None }
+        }
+        .Void => .None
+    }
+}
+
+// ============================================================================
+// Deterministic Physics & Raycast QueryIndex (`NpcPhysics`, `NpcQueryIndex`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum NpcBodyKind {
+    Static
+    Kinematic
+    Dynamic
+}
+
+@derive(Copy, Eq, Show)
+pub enum NpcShape {
+    Sphere { radius: f32 }
+    Box { half_extents: [f32; 3] }
+    Capsule { radius: f32, half_height: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NpcBody {
+    pub kind: NpcBodyKind
+    pub shape: NpcShape
+    pub sensor: bool
+    pub layer: u32
+    pub mask: u32
+}
+
+pub fn NpcBody.static_box(half_extents: [f32; 3]) -> NpcBody {
+    NpcBody { kind: .Static, shape: .Box { half_extents }, sensor: false, layer: 1u32, mask: 0xffff_ffffu32 }
+}
+
+pub fn NpcBody.kinematic_sphere(radius: f32) -> NpcBody {
+    NpcBody { kind: .Kinematic, shape: .Sphere { radius }, sensor: false, layer: 1u32, mask: 0xffff_ffffu32 }
+}
+
+pub fn NpcBody.kinematic_capsule(radius: f32, half_height: f32) -> NpcBody {
+    NpcBody { kind: .Kinematic, shape: .Capsule { radius, half_height }, sensor: false, layer: 1u32, mask: 0xffff_ffffu32 }
+}
+
+pub fn NpcBody.clone_body(b: NpcBody) -> NpcBody {
+    let sh = match b.shape {
+        .Sphere { radius } => NpcShape.Sphere { radius }
+        .Box { half_extents } => NpcShape.Box { half_extents }
+        .Capsule { radius, half_height } => NpcShape.Capsule { radius, half_height }
+    }
+    NpcBody { kind: b.kind, shape: move sh, sensor: b.sensor, layer: b.layer, mask: b.mask }
+}
+
+@derive(Eq, Show)
+pub struct NpcBodyEntry {
+    pub id: str
+    pub body: NpcBody
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub enabled: bool
+}
+
+pub fn NpcBodyEntry.clone_entry(e: NpcBodyEntry) -> NpcBodyEntry {
+    NpcBodyEntry {
+        id: e.id.clone()
+        body: e.body.clone_body()
+        translation: e.translation
+        rotation: e.rotation
+        enabled: e.enabled
+    }
+}
+
+pub struct NpcPhysics {
+    pub plane: Option<Plane>
+    pub terrain_layer: u32
+    pub entries: pe_codec.SortedMap<NpcBodyEntry>
+}
+
+pub fn NpcPhysics.new() -> NpcPhysics {
+    NpcPhysics {
+        plane: .None
+        terrain_layer: 1u32
+        entries: pe_codec.SortedMap.new<NpcBodyEntry>()
+    }
+}
+
+pub fn NpcPhysics.clone_physics(p: NpcPhysics) -> NpcPhysics {
+    let entries = pe_codec.SortedMap.with_capacity<NpcBodyEntry>(p.entries.len())
+    for i in 0u64..p.entries.len() {
+        if p.entries.key_at(i) is .Some(k) && p.entries.val_at_view(i) is .Some(v) {
+            let _ = entries.insert(k.to_owned(), v.clone_entry())
+        }
+    }
+    NpcPhysics { plane: p.plane, terrain_layer: p.terrain_layer, entries: move entries }
+}
+
+pub fn NpcPhysics.insert(
+    mut p: NpcPhysics,
+    id: str,
+    body: NpcBody,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) {
+    let entry = NpcBodyEntry {
+        id: id.clone()
+        body: body.clone_body()
+        translation
+        rotation
+        enabled: true
+    }
+    let _ = p.entries.insert(id.clone(), move entry)
+}
+
+pub fn NpcPhysics.set_enabled(mut p: NpcPhysics, id: str, enabled: bool) {
+    if p.entries.get_view(id) is .Some(e) {
+        let updated = e.clone_entry()
+        updated.enabled = enabled
+        let _ = p.entries.insert(id.clone(), move updated)
+    }
+}
+
+pub fn NpcPhysics.set_pose(mut p: NpcPhysics, id: str, translation: [f32; 3], rotation: [f32; 4]) {
+    if p.entries.get_view(id) is .Some(e) {
+        let updated = e.clone_entry()
+        updated.translation = translation
+        updated.rotation = rotation
+        let _ = p.entries.insert(id.clone(), move updated)
+    }
+}
+
+pub fn NpcPhysics.shift(mut p: NpcPhysics, delta: [f32; 3]) {
+    let keys = p.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        if p.entries.get_view(keys[i]) is .Some(e) {
+            let u = e.clone_entry()
+            pe_plugin.shift_place(mut u.translation, delta)
+            let _ = p.entries.insert(keys[i].clone(), move u)
+        }
+    }
+}
+
+@deterministic
+pub fn NpcPhysics.is_disabled(p: NpcPhysics, id: str) -> bool {
+    match p.entries.get_view(id) {
+        .Some(e) => !e.enabled
+        .None => false
+    }
+}
+
+@deterministic
+pub fn shape_world_bounds(shape: NpcShape, translation: [f32; 3], rotation: [f32; 4]) -> ([f32; 3], [f32; 3]) {
+    let q = safe_quat_f32(rotation)
+    match shape {
+        .Sphere { radius } => (
+            [translation[0u64] - radius, translation[1u64] - radius, translation[2u64] - radius],
+            [translation[0u64] + radius, translation[1u64] + radius, translation[2u64] + radius],
+        )
+        .Box { half_extents } => {
+            let ax = q.mul_vec3(pe_math.Vec3.unit_x()).scale(half_extents[0u64])
+            let ay = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_extents[1u64])
+            let az = q.mul_vec3(pe_math.Vec3.unit_z()).scale(half_extents[2u64])
+            let ex = std.f32.abs(ax.x) + std.f32.abs(ay.x) + std.f32.abs(az.x)
+            let ey = std.f32.abs(ax.y) + std.f32.abs(ay.y) + std.f32.abs(az.y)
+            let ez = std.f32.abs(ax.z) + std.f32.abs(ay.z) + std.f32.abs(az.z)
+            (
+                [translation[0u64] - ex, translation[1u64] - ey, translation[2u64] - ez],
+                [translation[0u64] + ex, translation[1u64] + ey, translation[2u64] + ez],
+            )
+        }
+        .Capsule { radius, half_height } => {
+            let axis = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_height)
+            let ex = std.f32.abs(axis.x) + radius
+            let ey = std.f32.abs(axis.y) + radius
+            let ez = std.f32.abs(axis.z) + radius
+            (
+                [translation[0u64] - ex, translation[1u64] - ey, translation[2u64] - ez],
+                [translation[0u64] + ex, translation[1u64] + ey, translation[2u64] + ez],
+            )
+        }
+    }
+}
+
+@deterministic
+pub fn NpcPhysics.bounds(p: NpcPhysics, id: str) -> Option<([f32; 3], [f32; 3])> {
+    let .Some(e) = p.entries.get_view(id) else { return .None }
+    .Some(shape_world_bounds(e.body.shape, e.translation, e.rotation))
+}
+
+@derive(Eq, Show)
+pub struct RayHit {
+    pub id: str
+    pub distance: f32
+}
+
+pub struct RayFilter {
+    pub limit: u64
+    pub ignore: Option<str>
+    pub sensors: bool
+    pub terrain: bool
+    pub layer: u32
+    pub mask: u32
+}
+
+pub struct NpcQueryIndex {
+    pub plane: Option<Plane>
+    pub terrain_layer: u32
+    pub bodies: Vec<NpcBodyEntry>
+}
+
+pub fn NpcPhysics.query_index(p: NpcPhysics) -> NpcQueryIndex {
+    let bodies = Vec.with_capacity<NpcBodyEntry>(p.entries.len())
+    for i in 0u64..p.entries.len() {
+        if p.entries.val_at_view(i) is .Some(e) {
+            if e.enabled {
+                bodies.push(e.clone_entry())
+            }
+        }
+    }
+    NpcQueryIndex { plane: p.plane, terrain_layer: p.terrain_layer, bodies: move bodies }
+}
+
+@deterministic
+priv fn ray_local_box(orig: pe_math.Vec3, dir: pe_math.Vec3, h: [f32; 3], max_dist: f32) -> Option<f32> {
+    let tmin = 0.0f32
+    let tmax = max_dist
+    let oa = orig.to_array()
+    let da = dir.to_array()
+    for axis in 0u64..3u64 {
+        let o = oa[axis]
+        let d = da[axis]
+        let ext = h[axis]
+        if std.f32.abs(d) < 1.0e-8f32 {
+            if o < -ext || o > ext { return .None }
+        } else {
+            let inv = 1.0f32 / d
+            let t1 = (-ext - o) * inv
+            let t2 = (ext - o) * inv
+            let lo = if t1 <= t2 { t1 } else { t2 }
+            let hi = if t1 <= t2 { t2 } else { t1 }
+            if lo > tmin { tmin = lo }
+            if hi < tmax { tmax = hi }
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin >= 0.0f32 && tmin <= max_dist { .Some(tmin) } else { .None }
+}
+
+@deterministic
+priv fn ray_local_sphere(orig: pe_math.Vec3, dir: pe_math.Vec3, r: f32, max_dist: f32) -> Option<f32> {
+    let a = dir.dot(dir)
+    if a <= 1.0e-12f32 { return .None }
+    let b = orig.dot(dir)
+    let c = orig.dot(orig) - r * r
+    if c <= 0.0f32 { return .Some(0.0f32) }
+    let disc = b * b - a * c
+    if disc < 0.0f32 { return .None }
+    let t = (-b - std.f32.sqrt(disc)) / a
+    if t >= 0.0f32 && t <= max_dist { .Some(t) } else { .None }
+}
+
+@deterministic
+priv fn ray_local_capsule(orig: pe_math.Vec3, dir: pe_math.Vec3, r: f32, hh: f32, max_dist: f32) -> Option<f32> {
+    let best_t = max_dist + 1.0f32
+    // Check origin inside capsule
+    let cy_clamped = pe_math.f32_clamp(orig.y, -hh, hh)
+    let d2 = orig.x * orig.x + (orig.y - cy_clamped) * (orig.y - cy_clamped) + orig.z * orig.z
+    if d2 <= r * r { return .Some(0.0f32) }
+    // Side cylinder
+    let a = dir.x * dir.x + dir.z * dir.z
+    let b = orig.x * dir.x + orig.z * dir.z
+    let c = orig.x * orig.x + orig.z * orig.z - r * r
+    if a > 1.0e-12f32 {
+        let disc = b * b - a * c
+        if disc >= 0.0f32 {
+            let t = (-b - std.f32.sqrt(disc)) / a
+            if t >= 0.0f32 && t <= max_dist && t < best_t {
+                let y = orig.y + dir.y * t
+                if y >= -hh && y <= hh { best_t = t }
+            }
+        }
+    }
+    // Top and bottom hemisphere caps
+    for k in 0u64..2u64 {
+        let cy = if k == 0u64 { hh } else { -hh }
+        let ro = pe_math.Vec3.new(orig.x, orig.y - cy, orig.z)
+        if ray_local_sphere(ro, dir, r, max_dist) is .Some(t) {
+            if t < best_t { best_t = t }
+        }
+    }
+    if best_t <= max_dist { .Some(best_t) } else { .None }
+}
+
+@deterministic
+priv fn ray_vs_entry(
+    e: NpcBodyEntry,
+    plane: Option<Plane>,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_dist: f32,
+) -> Option<f32> {
+    let body_pos = match plane {
+        .Some(pl) => project_plane_f32(pl, e.translation)
+        .None => e.translation
+    }
+    let q = safe_quat_f32(e.rotation)
+    let qinv = q.conjugate()
+    let tv = pe_math.Vec3.from_array(body_pos)
+    let lo = qinv.mul_vec3(pe_math.Vec3.from_array(origin).sub(tv))
+    let ld = qinv.mul_vec3(pe_math.Vec3.from_array(direction))
+    match e.body.shape {
+        .Box { half_extents } => ray_local_box(lo, ld, half_extents, max_dist)
+        .Sphere { radius } => ray_local_sphere(lo, ld, radius, max_dist)
+        .Capsule { radius, half_height } => ray_local_capsule(lo, ld, radius, half_height, max_dist)
+    }
+}
+
+@deterministic
+pub fn NpcQueryIndex.ray(
+    idx: NpcQueryIndex,
+    terrain: NpcTerrain,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    distance: f32,
+    filter: RayFilter,
+) -> Vec<RayHit> {
+    let hits = Vec.new<RayHit>()
+    if filter.terrain && !(terrain.form is .Void) && (idx.terrain_layer & filter.mask) != 0u32 && (idx.plane is .None) {
+        if ray_vs_terrain(terrain, pe_math.Vec3.from_array(origin), pe_math.Vec3.from_array(direction), distance) is .Some(t) {
+            hits.push(RayHit { id: GROUND_ID, distance: t })
+        }
+    }
+    for i in 0u64..idx.bodies.len() {
+        let e = idx.bodies[i]
+        if !e.enabled { continue }
+        if !filter.sensors && e.body.sensor { continue }
+        if (e.body.layer & filter.mask) == 0u32 || (e.body.mask & filter.layer) == 0u32 { continue }
+        if filter.ignore is .Some(ig) {
+            if e.id == ig { continue }
+        }
+        if ray_vs_entry(e, idx.plane, origin, direction, distance) is .Some(t) {
+            hits.push(RayHit { id: e.id.clone(), distance: t })
+        }
+    }
+    // Sort by (distance total_cmp, id asc)
+    let n = hits.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let dc = total_cmp_f32(hits[j - 1u64].distance, hits[j].distance)
+            let swap_needed = match dc {
+                .Greater => true
+                .Equal => pe_codec.cmp_str_bytes(hits[j - 1u64].id, hits[j].id) is .Greater
+                .Less => false
+            }
+            if !swap_needed { break }
+            hits.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    if hits.len() > filter.limit { hits.truncate(filter.limit) }
+    hits
+}
+
+// ============================================================================
+// Deterministic Atmosphere Sight Extinction (1:1 `crates/world/src/climate.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum NpcMedium {
+    Cloud
+    Mist
+}
+
+@derive(Eq, Show)
+pub struct NpcVolume {
+    pub id: str
+    pub kind: NpcMedium
+    pub center: [f32; 3]
+    pub radii: [f32; 3]
+    pub density: f32
+    pub scale: f32
+    pub erosion: f32
+    pub seed: u32
+    pub velocity: [f32; 3]
+}
+
+pub fn NpcVolume.default_mist(id: str, center: [f32; 3], radii: [f32; 3], density: f32) -> NpcVolume {
+    NpcVolume {
+        id: id.clone()
+        kind: .Mist
+        center
+        radii
+        density
+        scale: 6.0f32
+        erosion: 0.42f32
+        seed: 1u32
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn NpcVolume.clone_vol(v: NpcVolume) -> NpcVolume {
+    NpcVolume {
+        id: v.id.clone(), kind: v.kind, center: v.center, radii: v.radii,
+        density: v.density, scale: v.scale, erosion: v.erosion, seed: v.seed, velocity: v.velocity,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NpcWeather {
+    pub fog: f32
+    pub rain: f32
+    pub snow: f32
+    pub wind: f32
+    pub lightning: f32
+}
+
+pub fn NpcWeather.default() -> NpcWeather {
+    NpcWeather { fog: 0.0f32, rain: 0.0f32, snow: 0.0f32, wind: 0.0f32, lightning: 0.0f32 }
+}
+
+@derive(Eq, Show)
+pub struct NpcAtmosphere {
+    pub sight: bool
+    pub sea_level_m: f32
+    pub fog_height_m: f32
+    pub volumes: Vec<NpcVolume>
+}
+
+pub fn NpcAtmosphere.default() -> NpcAtmosphere {
+    NpcAtmosphere {
+        sight: false
+        sea_level_m: 0.0f32
+        fog_height_m: 14.0f32
+        volumes: Vec.new<NpcVolume>()
+    }
+}
+
+pub fn NpcAtmosphere.clone_atmo(a: NpcAtmosphere) -> NpcAtmosphere {
+    let vols = Vec.with_capacity<NpcVolume>(a.volumes.len())
+    for i in 0u64..a.volumes.len() { vols.push(a.volumes[i].clone_vol()) }
+    NpcAtmosphere { sight: a.sight, sea_level_m: a.sea_level_m, fog_height_m: a.fog_height_m, volumes: move vols }
+}
+
+@deterministic
+priv fn atmo_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@deterministic
+priv fn atmo_ease(t: f32) -> f32 { t * t * (3.0f32 - 2.0f32 * t) }
+
+@deterministic
+priv fn atmo_smooth(a: f32, b: f32, x: f32) -> f32 {
+    atmo_ease(pe_math.f32_clamp((x - a) / (b - a), 0.0f32, 1.0f32))
+}
+
+@deterministic
+@overflow(wrap)
+priv fn atmo_cell(k: u32) -> f32 {
+    let a = k
+    a = (a ^ (a >> 16u32)) * 0x7feb352du32
+    a = (a ^ (a >> 15u32)) * 0x846ca68bu32
+    ((a ^ (a >> 16u32)) & 0x00ff_ffffu32).to_f32() / 16777216.0f32
+}
+
+@deterministic
+@overflow(wrap)
+priv fn atmo_noise(p: pe_math.Vec3, seed: u32) -> f32 {
+    let ix = std.f32.floor(p.x)
+    let iy = std.f32.floor(p.y)
+    let iz = std.f32.floor(p.z)
+    let fx = p.x - ix
+    let fy = p.y - iy
+    let fz = p.z - iz
+    let tx = fx * fx * (3.0f32 - 2.0f32 * fx)
+    let ty = fy * fy * (3.0f32 - 2.0f32 * fy)
+    let tz = fz * fz * (3.0f32 - 2.0f32 * fz)
+    let m = ix.to_i32().to_u32()
+        + iy.to_i32().to_u32() * 199u32
+        + iz.to_i32().to_u32() * 39119u32
+        + seed
+    let r0 = atmo_lerp(
+        atmo_lerp(atmo_cell(m), atmo_cell(m + 1u32), tx),
+        atmo_lerp(atmo_cell(m + 199u32), atmo_cell(m + 200u32), tx),
+        ty,
+    )
+    let r1 = atmo_lerp(
+        atmo_lerp(atmo_cell(m + 39119u32), atmo_cell(m + 39120u32), tx),
+        atmo_lerp(atmo_cell(m + 39318u32), atmo_cell(m + 39319u32), tx),
+        ty,
+    )
+    atmo_lerp(r0, r1, tz)
+}
+
+@deterministic
+priv fn atmo_vol_origin(v: NpcVolume, sec: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(v.center).add(pe_math.Vec3.from_array(v.velocity).scale(sec))
+}
+
+@deterministic
+priv fn atmo_vol_interval(v: NpcVolume, p: pe_math.Vec3, dir: pe_math.Vec3, sec: f32, d: f32) -> Option<(f32, f32)> {
+    let r = pe_math.Vec3.from_array(v.radii)
+    let o = p.sub(atmo_vol_origin(v, sec)).div(r)
+    let u = dir.div(r)
+    let a = u.length_squared()
+    let b = o.dot(u)
+    let c = o.length_squared() - 1.0f32
+    let q = b * b - a * c
+    if q <= 0.0f32 { return .None }
+    let root = std.f32.sqrt(q)
+    let front = pe_math.f32_max((-b - root) / a, 0.0f32)
+    let back = pe_math.f32_min((-b + root) / a, d)
+    if front < back { .Some((front, back)) } else { .None }
+}
+
+@deterministic
+priv fn atmo_vol_sample(v: NpcVolume, p: pe_math.Vec3, sec: f32, wind: f32) -> f32 {
+    let delta = p.sub(atmo_vol_origin(v, sec))
+    let r = delta.div(pe_math.Vec3.from_array(v.radii))
+    let rr = r.length_squared()
+    if rr >= 1.0f32 { return 0.0f32 }
+    let advect = pe_math.Vec3.new(wind * 0.23f32, 0.02f32, wind * 0.054f32).scale(sec)
+    let u = delta.sub(advect).scale(1.0f32 / v.scale)
+    let n = 0.74f32 * atmo_noise(u, v.seed) + 0.26f32 * atmo_noise(u.scale(2.37f32).add(pe_math.Vec3.splat(7.13f32)), v.seed)
+    let envelope = 1.0f32 - atmo_smooth(0.12f32, 1.0f32, rr)
+    let coverage = match v.kind {
+        .Cloud => atmo_smooth(v.erosion - 0.14f32, v.erosion + 0.18f32, n + 0.22f32 * (envelope - 0.5f32))
+        .Mist => atmo_lerp(1.0f32, 0.24f32 + 0.76f32 * n, v.erosion)
+    }
+    envelope * coverage * v.density
+}
+
+@deterministic
+priv fn atmo_optical_depth(origin: pe_math.Vec3, p: pe_math.Vec3, ax: f32, ay: f32, az: f32, aw: f32) -> f32 {
+    let start = pe_math.f32_max(origin.y - az, 0.0f32) / ay
+    let end = pe_math.f32_max(p.y - az, 0.0f32) / ay
+    let span = std.f32.abs(start - end)
+    let min_se = pe_math.f32_min(start, end)
+    let mean = std.f32.exp(-min_se) * if span < 0.001f32 {
+        1.0f32 - span * 0.5f32
+    } else {
+        (1.0f32 - std.f32.exp(-span)) / span
+    }
+    origin.distance(p) * (ax * mean + aw)
+}
+
+/// Exact port of `crates/world/src/climate.rs::Atmosphere::visibility`.
+@deterministic
+pub fn NpcAtmosphere.visibility(atmo: NpcAtmosphere, from: [f32; 3], to: [f32; 3], tick: u32, weather: NpcWeather) -> f32 {
+    let a = pe_math.Vec3.from_array(from)
+    let b = pe_math.Vec3.from_array(to)
+    let delta = b.sub(a)
+    let d = delta.length()
+    if d < 0.00001f32 { return 1.0f32 }
+    let dir = delta.scale(1.0f32 / d)
+    let sec = tick.to_f32() / 60.0f32
+    let wet = 1.0f32 + 0.65f32 * weather.rain
+    let ax = 0.0015f32 * weather.fog * wet
+    let ay = atmo.fog_height_m
+    let az = atmo.sea_level_m
+    let aw = 0.0011f32 * weather.fog * wet + 0.008f32 * weather.snow
+    let extinction = atmo_optical_depth(a, b, ax, ay, az, aw)
+    for vi in 0u64..atmo.volumes.len() {
+        let vol = atmo.volumes[vi]
+        if atmo_vol_interval(vol, a, dir, sec, d) is .Some((near, far)) {
+            let width = (far - near) / 12.0f32
+            for i in 0u32..12u32 {
+                let p = a.add(dir.scale(near + (i.to_f32() + 0.5f32) * width))
+                extinction += atmo_vol_sample(vol, p, sec, weather.wind) * width
+            }
+        }
+    }
+    round_f32_ties_away(std.f32.exp(-extinction) * 65535.0f32) / 65535.0f32
+}
+
+// ============================================================================
+// Embedded Walkable Navigation Grid for `spots` & `claims` (`NpcWalkMesh`)
+// ============================================================================
+
+/// Lightweight deterministic 2D/3D navmesh surface used by `pe-npc` for `snapToNav`,
+/// `reachable`, and `pathCost` without creating a circular package dependency on `pe-navigation`.
+/// Also implements `pe_plugin.NavProvider`!
+pub struct NpcWalkMesh {
+    pub profile: str
+    pub bounds: [f32; 4]
+    pub cell: f32
+    pub cols: u32
+    pub rows: u32
+    /// Walkable cell height (`Option<f32>`) indexed by `row * cols + col`.
+    pub heights: Vec<Option<f32>>
+}
+
+pub fn NpcWalkMesh.clone_mesh(m: NpcWalkMesh) -> NpcWalkMesh {
+    let hs = Vec.with_capacity<Option<f32>>(m.heights.len())
+    for i in 0u64..m.heights.len() { hs.push(m.heights[i]) }
+    NpcWalkMesh { profile: m.profile.clone(), bounds: m.bounds, cell: m.cell, cols: m.cols, rows: m.rows, heights: move hs }
+}
+
+/// Bakes a deterministic axis-aligned walkable grid over `bounds` at `cell` spacing,
+/// marking cells blocked by static bodies (with `agent_radius` margin) as unwalkable.
+@deterministic
+pub fn NpcWalkMesh.bake(bounds: [f32; 4], cell: f32, terrain: NpcTerrain, physics: NpcPhysics, agent_radius: f32) -> NpcWalkMesh {
+    let w = std.f32.floor((bounds[2u64] - bounds[0u64]) / cell + 1.0e-4f32).to_u32()
+    let h = std.f32.floor((bounds[3u64] - bounds[1u64]) / cell + 1.0e-4f32).to_u32()
+    let cols = if w < 1u32 { 1u32 } else { w }
+    let rows = if h < 1u32 { 1u32 } else { h }
+    let n = cols.to_u64() * rows.to_u64()
+    let heights = Vec.with_capacity<Option<f32>>(n)
+    for r in 0u32..rows {
+        let z = bounds[1u64] + (r.to_f32() + 0.5f32) * cell
+        for c in 0u32..cols {
+            let x = bounds[0u64] + (c.to_f32() + 0.5f32) * cell
+            if terrain.form is .Void {
+                heights.push(.None)
+                continue
+            }
+            let y = terrain.height(x, z)
+            let blocked = for bi in 0u64..physics.entries.len() {
+                if physics.entries.val_at_view(bi) is .Some(e) {
+                    if !e.enabled || e.body.sensor || !(e.body.kind is .Static) { continue }
+                    let (lo, hi) = shape_world_bounds(e.body.shape, e.translation, e.rotation)
+                    if x >= lo[0u64] - agent_radius && x <= hi[0u64] + agent_radius
+                        && z >= lo[2u64] - agent_radius && z <= hi[2u64] + agent_radius
+                        && y + 1.8f32 > lo[1u64] && y + 0.05f32 < hi[1u64]
+                    {
+                        break true
+                    }
+                }
+            } else { false }
+            heights.push(if blocked { .None } else { .Some(canon_f32(y)) })
+        }
+    }
+    NpcWalkMesh { profile: "walk", bounds, cell, cols, rows, heights: move heights }
+}
+
+@deterministic
+priv fn NpcWalkMesh.cell_pos(m: NpcWalkMesh, col: u32, row: u32) -> [f32; 3] {
+    let idx = row.to_u64() * m.cols.to_u64() + col.to_u64()
+    let y = match m.heights[idx] { .Some(v) => v, .None => 0.0f32 }
+    [
+        zero_f32(m.bounds[0u64] + (col.to_f32() + 0.5f32) * m.cell),
+        zero_f32(y),
+        zero_f32(m.bounds[1u64] + (row.to_f32() + 0.5f32) * m.cell),
+    ]
+}
+
+@deterministic
+pub fn NpcWalkMesh.snap(m: NpcWalkMesh, profile: str, point: [f32; 3], max_radius: f32) -> Option<[f32; 3]> fails { NpcError } {
+    if profile != m.profile && !profile.is_empty() && profile != "walk" {
+        fail npc_err("unknown navigation profile ${profile}")
+    }
+    let px = point[0u64].to_f64()
+    let py = point[1u64].to_f64()
+    let pz = point[2u64].to_f64()
+    let max_d2 = (max_radius.to_f64()) * (max_radius.to_f64())
+
+    // Fast path: match Rust `navigation::walk` floor-indexed cell containing `(px, pz)`.
+    let fc = std.f64.floor((px - m.bounds[0u64].to_f64()) / m.cell.to_f64()).to_i64()
+    let fr = std.f64.floor((pz - m.bounds[1u64].to_f64()) / m.cell.to_f64()).to_i64()
+    if fc >= 0i64 && fc < m.cols.to_i64() && fr >= 0i64 && fr < m.rows.to_i64() {
+        let idx0 = fr.to_u64() * m.cols.to_u64() + fc.to_u64()
+        if m.heights[idx0] is .Some(hy0) {
+            let cx0 = (m.bounds[0u64] + (fc.to_f32() + 0.5f32) * m.cell).to_f64()
+            let cz0 = (m.bounds[1u64] + (fr.to_f32() + 0.5f32) * m.cell).to_f64()
+            let hd2 = (cx0 - px) * (cx0 - px) + (cz0 - pz) * (cz0 - pz)
+            if hd2 <= max_d2 + 1.0e-9 {
+                return .Some([zero_f32(cx0.to_f32()), zero_f32(hy0), zero_f32(cz0.to_f32())])
+            }
+        }
+    }
+
+    let best_d2 = max_d2
+    let found = false
+    let best_pt: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for r in 0u32..m.rows {
+        for c in 0u32..m.cols {
+            let idx = r.to_u64() * m.cols.to_u64() + c.to_u64()
+            let .Some(hy) = m.heights[idx] else { continue }
+            let cx = (m.bounds[0u64] + (c.to_f32() + 0.5f32) * m.cell).to_f64()
+            let cz = (m.bounds[1u64] + (r.to_f32() + 0.5f32) * m.cell).to_f64()
+            let dx = cx - px
+            let dz = cz - pz
+            let hd2 = dx * dx + dz * dz
+            if hd2 > best_d2 + 1.0e-9 { continue }
+            let dy = hy.to_f64() - py
+            let d2 = hd2 + dy * dy * 0.25
+            if !found || d2 < best_d2 {
+                found = true
+                best_d2 = hd2
+                best_pt = [zero_f32(cx.to_f32()), zero_f32(hy), zero_f32(cz.to_f32())]
+            }
+        }
+    }
+    if found { .Some(best_pt) } else { .None }
+}
+
+@deterministic
+priv fn NpcWalkMesh.nearest_cell(m: NpcWalkMesh, point: [f32; 3], max_radius: f32) -> Option<u32> {
+    let best_d2 = max_radius.to_f64() * max_radius.to_f64()
+    let best: Option<u32> = .None
+    let px = point[0u64].to_f64()
+    let pz = point[2u64].to_f64()
+    for r in 0u32..m.rows {
+        for c in 0u32..m.cols {
+            let idx = r.to_u64() * m.cols.to_u64() + c.to_u64()
+            if m.heights[idx] is .None { continue }
+            let cx = (m.bounds[0u64] + (c.to_f32() + 0.5f32) * m.cell).to_f64()
+            let cz = (m.bounds[1u64] + (r.to_f32() + 0.5f32) * m.cell).to_f64()
+            let d2 = (cx - px) * (cx - px) + (cz - pz) * (cz - pz)
+            if d2 <= best_d2 {
+                best_d2 = d2
+                best = .Some(idx.to_u32())
+            }
+        }
+    }
+    best
+}
+
+/// Deterministic bounded A* path cost query (returns `(cost_opt, expansions, budget_exhausted)`).
+@deterministic
+pub fn NpcWalkMesh.path_cost(m: NpcWalkMesh, from: [f32; 3], to: [f32; 3], budget: u64) -> (Option<f32>, u64, bool) {
+    let snap_r = pe_math.f32_max(m.cell * 2.5f32, 1.5f32)
+    let .Some(start) = m.nearest_cell(from, snap_r) else { return (.None, 0u64, false) }
+    let .Some(goal) = m.nearest_cell(to, snap_r) else { return (.None, 0u64, false) }
+    if start == goal { return (.Some(0.0f32), 1u64, false) }
+    let n = m.cols.to_u64() * m.rows.to_u64()
+    let inf: u32 = 0xffff_ffffu32
+    let g_mm = Vec.filled<u32>(n, inf)
+    let closed = Vec.filled<u8>(n, 0u8)
+    let open = Vec.new<u32>()
+    let step_ortho = round_f32_ties_away(m.cell * 1000.0f32).to_u32()
+    let step_diag = round_f32_ties_away(m.cell * 1414.21356f32).to_u32()
+    let gx = (goal % m.cols).to_i32()
+    let gz = (goal / m.cols).to_i32()
+    g_mm[start.to_u64()] = 0u32
+    open.push(start)
+    let expansions: u64 = 0u64
+    let dxs: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, -1i32, 1i32, -1i32]
+    let dzs: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, 1i32, -1i32, -1i32]
+    while !open.is_empty() {
+        if expansions >= budget { return (.None, expansions, true) }
+        // Find minimum f = g + h in open (tie-break by cell id asc)
+        let best_i: u64 = 0u64
+        let best_f: u64 = 0xffff_ffff_ffffu64
+        let best_cell: u32 = 0xffff_ffffu32
+        for oi in 0u64..open.len() {
+            let cid = open[oi]
+            let cx = (cid % m.cols).to_i32()
+            let cz = (cid / m.cols).to_i32()
+            let adx = if cx >= gx { (cx - gx).to_u32() } else { (gx - cx).to_u32() }
+            let adz = if cz >= gz { (cz - gz).to_u32() } else { (gz - cz).to_u32() }
+            let dmin = if adx < adz { adx } else { adz }
+            let dmax = if adx > adz { adx } else { adz }
+            let h_mm = dmin.to_u64() * step_diag.to_u64() + (dmax - dmin).to_u64() * step_ortho.to_u64()
+            let f_mm = g_mm[cid.to_u64()].to_u64() + h_mm
+            if f_mm < best_f || (f_mm == best_f && cid < best_cell) {
+                best_f = f_mm
+                best_cell = cid
+                best_i = oi
+            }
+        }
+        let last = open.len() - 1u64
+        if best_i != last { open.swap(best_i, last) }
+        let cur = open.pop() catch { NotFound => break }
+        if closed[cur.to_u64()] != 0u8 { continue }
+        closed[cur.to_u64()] = 1u8
+        expansions += 1u64
+        if cur == goal {
+            return (.Some(zero_f32(g_mm[cur.to_u64()].to_f32() * 0.001f32)), expansions, false)
+        }
+        let cx = (cur % m.cols).to_i32()
+        let cz = (cur / m.cols).to_i32()
+        let base_g = g_mm[cur.to_u64()]
+        for dir in 0u64..8u64 {
+            let nx = cx + dxs[dir]
+            let nz = cz + dzs[dir]
+            if nx < 0i32 || nz < 0i32 || nx >= m.cols.to_i32() || nz >= m.rows.to_i32() { continue }
+            let nid = (nz.to_u32() * m.cols + nx.to_u32()).to_u64()
+            if closed[nid] != 0u8 || (m.heights[nid] is .None) { continue }
+            // Prevent diagonal corner cutting
+            if dir >= 4u64 {
+                let s1 = (cz.to_u32() * m.cols + nx.to_u32()).to_u64()
+                let s2 = (nz.to_u32() * m.cols + cx.to_u32()).to_u64()
+                if (m.heights[s1] is .None) || (m.heights[s2] is .None) { continue }
+            }
+            let step_c = if dir < 4u64 { step_ortho } else { step_diag }
+            let ng = base_g + step_c
+            if ng < g_mm[nid] {
+                g_mm[nid] = ng
+                open.push(nid.to_u32())
+            }
+        }
+    }
+    (.None, expansions, false)
+}
+
+impl pe_plugin.NavProvider for NpcWalkMesh {
+    fn is_walkable(m: NpcWalkMesh, point: pe_math.Vec3) -> bool {
+        if !point.is_finite() { return false }
+        if point.x < m.bounds[0u64] || point.x > m.bounds[2u64] || point.z < m.bounds[1u64] || point.z > m.bounds[3u64] {
+            return false
+        }
+        let c_raw = ((point.x - m.bounds[0u64]) / m.cell).to_u32()
+        let r_raw = ((point.z - m.bounds[1u64]) / m.cell).to_u32()
+        let col = if c_raw >= m.cols { m.cols - 1u32 } else { c_raw }
+        let row = if r_raw >= m.rows { m.rows - 1u32 } else { r_raw }
+        match m.heights[row.to_u64() * m.cols.to_u64() + col.to_u64()] {
+            .Some(hy) => std.f32.abs(point.y - hy) <= 0.75f32
+            .None => false
+        }
+    }
+}
+
+// ============================================================================
+// Scene Entity & Project Container for Standalone `pe-npc` Runtime / Authoring
+// ============================================================================
+
+pub struct NpcEntity {
+    pub id: str
+    pub parent: Option<str>
+    pub tags: Vec<str>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub has_driver: bool
+    pub driver_hidden: bool
+    pub body: Option<NpcBody>
+    pub has_plugin_data: bool
+    pub visible: bool
+    pub policy_json: Option<str>
+    pub spot_json: Option<str>
+}
+
+pub fn NpcEntity.new(id: str, translation: [f32; 3]) -> NpcEntity {
+    NpcEntity {
+        id: id.clone()
+        parent: .None
+        tags: Vec.new<str>()
+        translation
+        rotation: UNIT_QUAT
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        has_driver: false
+        driver_hidden: false
+        body: .None
+        has_plugin_data: false
+        visible: true
+        policy_json: .None
+        spot_json: .None
+    }
+}
+
+pub fn NpcEntity.clone_entity(e: NpcEntity) -> NpcEntity {
+    let b: Option<NpcBody> = match e.body { .Some(bd) => .Some(bd.clone_body()), .None => .None }
+    let par: Option<str> = match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+    let pj: Option<str> = match e.policy_json { .Some(s) => .Some(s.clone()), .None => .None }
+    let sj: Option<str> = match e.spot_json { .Some(s) => .Some(s.clone()), .None => .None }
+    NpcEntity {
+        id: e.id.clone(), parent: move par, tags: clone_str_vec(e.tags.view_of()),
+        translation: e.translation, rotation: e.rotation, scale: e.scale,
+        has_driver: e.has_driver, driver_hidden: e.driver_hidden, body: move b,
+        has_plugin_data: e.has_plugin_data, visible: e.visible, policy_json: move pj, spot_json: move sj,
+    }
+}
+
+pub fn NpcEntity.is_actor(e: NpcEntity) -> bool {
+    e.has_driver || (e.body is .Some(_))
+}
+
+pub struct NpcScene {
+    pub world_id: str
+    pub terrain: NpcTerrain
+    pub physics: NpcPhysics
+    pub poses: pe_codec.SortedMap<Presentation>
+    pub generations: pe_codec.SortedMap<u32>
+    pub actor_tags: pe_codec.SortedMap<Vec<str>>
+    pub weather: NpcWeather
+    pub atmosphere: Option<NpcAtmosphere>
+    pub walk_mesh: Option<NpcWalkMesh>
+    pub has_levels: bool
+}
+
+pub fn NpcScene.new(world_id: str) -> NpcScene {
+    NpcScene {
+        world_id: world_id.clone()
+        terrain: NpcTerrain.flat()
+        physics: NpcPhysics.new()
+        poses: pe_codec.SortedMap.new<Presentation>()
+        generations: pe_codec.SortedMap.new<u32>()
+        actor_tags: pe_codec.SortedMap.new<Vec<str>>()
+        weather: NpcWeather.default()
+        atmosphere: .None
+        walk_mesh: .None
+        has_levels: false
+    }
+}
+
+pub fn NpcScene.clone_scene(s: NpcScene) -> NpcScene {
+    let poses = pe_codec.SortedMap.with_capacity<Presentation>(s.poses.len())
+    for i in 0u64..s.poses.len() {
+        if s.poses.key_at(i) is .Some(k) && s.poses.val_at_view(i) is .Some(v) {
+            let p_copy = Presentation {
+                translation: v.translation, rotation: v.rotation, scale: v.scale,
+                visible: v.visible, opacity: v.opacity, emission: v.emission,
+            }
+            let _ = poses.insert(k.to_owned(), move p_copy)
+        }
+    }
+    let gens = pe_codec.SortedMap.with_capacity<u32>(s.generations.len())
+    for i in 0u64..s.generations.len() {
+        if s.generations.key_at(i) is .Some(k) && s.generations.val_at_view(i) is .Some(v) {
+            let g_copy: u32 = v.to_owned()
+            let _ = gens.insert(k.to_owned(), move g_copy)
+        }
+    }
+    let tags = pe_codec.SortedMap.with_capacity<Vec<str>>(s.actor_tags.len())
+    for i in 0u64..s.actor_tags.len() {
+        if s.actor_tags.key_at(i) is .Some(k) && s.actor_tags.val_at_view(i) is .Some(v) {
+            let _ = tags.insert(k.to_owned(), clone_str_vec(v.view_of()))
+        }
+    }
+    let atmo: Option<NpcAtmosphere> = match s.atmosphere { .Some(a) => .Some(a.clone_atmo()), .None => .None }
+    let wm: Option<NpcWalkMesh> = match s.walk_mesh { .Some(m) => .Some(m.clone_mesh()), .None => .None }
+    NpcScene {
+        world_id: s.world_id.clone(), terrain: s.terrain, physics: s.physics.clone_physics(),
+        poses: move poses, generations: move gens, actor_tags: move tags,
+        weather: s.weather, atmosphere: move atmo, walk_mesh: move wm, has_levels: s.has_levels,
+    }
+}
+
+pub fn NpcScene.add_actor(mut s: NpcScene, id: str, pose: Presentation, body: Option<NpcBody>, tags: Vec<str>) {
+    let _ = s.poses.insert(id.clone(), pose)
+    let _ = s.generations.insert(id.clone(), 1u32)
+    let _ = s.actor_tags.insert(id.clone(), clone_str_vec(tags.view_of()))
+    if body is .Some(b) {
+        s.physics.insert(id, b, pose.translation, pose.rotation)
+    }
+}
+
+pub fn NpcScene.generation(s: NpcScene, id: str) -> Option<u32> {
+    if !s.poses.contains(id) { return .None }
+    match s.generations.get_view(id) {
+        .Some(g) => .Some(g.to_owned())
+        .None => .Some(1u32)
+    }
+}
+
+pub fn NpcScene.pose(s: NpcScene, id: str) -> Option<Presentation> {
+    let .Some(_) = s.generation(id) else { return .None }
+    if s.physics.is_disabled(id) { return .None }
+    match s.poses.get_view(id) {
+        .Some(p) => .Some(Presentation {
+            translation: p.translation, rotation: p.rotation, scale: p.scale,
+            visible: p.visible, opacity: p.opacity, emission: p.emission,
+        })
+        .None => .None
+    }
+}
+
+pub fn NpcScene.set_pose(mut s: NpcScene, id: str, pose: Presentation) {
+    let _ = s.poses.insert(id.clone(), pose)
+    s.physics.set_pose(id, pose.translation, pose.rotation)
+}
+
+pub fn NpcScene.despawn(mut s: NpcScene, id: str) {
+    let _ = s.poses.remove(id)
+    s.physics.set_enabled(id, false)
+}
+
+pub fn NpcScene.respawn(mut s: NpcScene, id: str, pose: Presentation) {
+    let next_gen = match s.generations.get_view(id) { .Some(g) => g + 1u32, .None => 1u32 }
+    let _ = s.generations.insert(id.clone(), next_gen)
+    let _ = s.poses.insert(id.clone(), pose)
+    s.physics.set_pose(id, pose.translation, pose.rotation)
+    s.physics.set_enabled(id, true)
+}
+
+pub fn NpcScene.tags_of(s: NpcScene, id: str) -> Vec<str> {
+    match s.actor_tags.get_view(id) {
+        .Some(v) => clone_str_vec(v.view_of())
+        .None => Vec.new<str>()
+    }
+}
+
+pub fn NpcScene.has_tag(s: NpcScene, id: str, tag: str) -> bool {
+    match s.actor_tags.get_view(id) {
+        .Some(v) => vec_contains_str(v.view_of(), tag)
+        .None => false
+    }
+}
+
+// ============================================================================
+// Strict JSON Parsing & Canonical JSON Encoding Helpers
+// ============================================================================
+
+pub fn parse_json_str(text: str) -> std.json.Value fails { NpcError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail npc_err("invalid JSON syntax")
+    }
+}
+
+pub fn json_parse_f64(text: str) -> f64 fails { NpcError } {
+    let v = std.num.parse_f64(text) catch { std.Malformed => fail npc_err("invalid number '${text}'") }
+    if !std.f64.is_finite(v) { fail npc_err("non-finite number '${text}'") }
+    v
+}
+
+pub fn json_parse_f32(text: str) -> f32 fails { NpcError } {
+    let v = json_parse_f64(text)?.to_f32()
+    if !std.f32.is_finite(v) { fail npc_err("non-finite f32 '${text}'") }
+    v
+}
+
+pub fn json_parse_i64(text: str) -> i64 fails { NpcError } {
+    let f = json_parse_f64(text)?
+    if std.f64.floor(f) != f || std.f64.abs(f) > 9007199254740991.0 {
+        fail npc_err("expected safe integer, got '${text}'")
+    }
+    f.to_i64()
+}
+
+pub fn json_parse_i32(text: str) -> i32 fails { NpcError } {
+    let v = json_parse_i64(text)?
+    if v < -2147483648i64 || v > 2147483647i64 { fail npc_err("i32 out of range '${text}'") }
+    v.to_i32()
+}
+
+pub fn json_parse_u32(text: str) -> u32 fails { NpcError } {
+    let v = json_parse_i64(text)?
+    if v < 0i64 || v > 4294967295i64 { fail npc_err("u32 out of range '${text}'") }
+    v.to_u32()
+}
+
+pub fn json_parse_u64(text: str) -> u64 fails { NpcError } {
+    let v = json_parse_i64(text)?
+    if v < 0i64 { fail npc_err("u64 out of range '${text}'") }
+    v.to_u64()
+}
+
+pub fn json_as_f64(v: std.json.Value, field: str) -> f64 fails { NpcError } {
+    let .Number { value } = v else { fail npc_err("${field}: expected number") }
+    json_parse_f64(value.text)?
+}
+
+pub fn json_as_f32(v: std.json.Value, field: str) -> f32 fails { NpcError } {
+    let .Number { value } = v else { fail npc_err("${field}: expected number") }
+    json_parse_f32(value.text)?
+}
+
+pub fn json_as_u32(v: std.json.Value, field: str) -> u32 fails { NpcError } {
+    let .Number { value } = v else { fail npc_err("${field}: expected integer") }
+    json_parse_u32(value.text)?
+}
+
+pub fn json_as_i32(v: std.json.Value, field: str) -> i32 fails { NpcError } {
+    let .Number { value } = v else { fail npc_err("${field}: expected integer") }
+    json_parse_i32(value.text)?
+}
+
+pub fn json_as_u64(v: std.json.Value, field: str) -> u64 fails { NpcError } {
+    let .Number { value } = v else { fail npc_err("${field}: expected unsigned integer") }
+    json_parse_u64(value.text)?
+}
+
+pub fn json_as_bool(v: std.json.Value, field: str) -> bool fails { NpcError } {
+    let .Bool { value } = v else { fail npc_err("${field}: expected boolean") }
+    value
+}
+
+pub fn json_as_str(v: std.json.Value, field: str) -> str fails { NpcError } {
+    let .Str { value } = v else { fail npc_err("${field}: expected string") }
+    value.clone()
+}
+
+pub fn json_as_vec3(v: std.json.Value, field: str) -> [f32; 3] fails { NpcError } {
+    let .List { items } = v else { fail npc_err("${field}: expected [x,y,z]") }
+    if items.len() != 3u64 { fail npc_err("${field}: expected 3 elements") }
+    [json_as_f32(items[0u64], field)?, json_as_f32(items[1u64], field)?, json_as_f32(items[2u64], field)?]
+}
+
+pub fn json_as_str_vec(v: std.json.Value, field: str) -> Vec<str> fails { NpcError } {
+    let .List { items } = v else { fail npc_err("${field}: expected string array") }
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() {
+        out.push(json_as_str(items[i], field)?)
+    }
+    out
+}
+
+pub fn json_get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+pub fn push_json_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_str(pe_codec.fmt_f32_shortest(zero_f32(v)))
+}
+
+pub fn push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_str(pe_codec.fmt_f64_shortest(zero_f64(v)))
+}
+
+pub fn push_json_vec3(mut out: std.bytes.Bytes, v: [f32; 3]) {
+    out.push_byte(91u8)
+    push_json_f32(mut out, v[0u64])
+    out.push_byte(44u8)
+    push_json_f32(mut out, v[1u64])
+    out.push_byte(44u8)
+    push_json_f32(mut out, v[2u64])
+    out.push_byte(93u8)
+}
+
+pub fn push_json_str_vec(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, xs[i])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn push_json_handle(mut out: std.bytes.Bytes, h: Handle) {
+    out.push_str("{\"generation\":")
+    out.push_u64(h.generation.to_u64())
+    out.push_str(",\"id\":")
+    push_json_str(mut out, h.id)
+    out.push_str(",\"world\":")
+    push_json_str(mut out, h.world)
+    out.push_byte(125u8)
+}
+
+pub fn parse_json_handle(v: std.json.Value) -> Handle fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("expected Handle object") }
+    let world_opt: Option<str> = .None
+    let id_opt: Option<str> = .None
+    let gen_opt: Option<u32> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "world" { world_opt = .Some(json_as_str(values[i], "handle.world")?) }
+        else if k == "id" { id_opt = .Some(json_as_str(values[i], "handle.id")?) }
+        else if k == "generation" { gen_opt = .Some(json_as_u32(values[i], "handle.generation")?) }
+        else { fail npc_err("unknown field '${k}' in Handle") }
+    }
+    let .Some(world) = world_opt else { fail npc_err("Handle missing world") }
+    let .Some(id) = id_opt else { fail npc_err("Handle missing id") }
+    let .Some(generation) = gen_opt else { fail npc_err("Handle missing generation") }
+    Handle { world, id, generation }
+}
+
+/// Formats `v` to 3 fixed decimal places (matching Rust `format!("{v:.3}")` for utility trace rejection).
+@deterministic
+pub fn fmt_f64_fixed3(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = round_f64_ties_away(av * 1000.0).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    if neg && scaled > 0u64 { b.push_byte(45u8) } // '-'
+    b.push_u64(whole)
+    b.push_byte(46u8) // '.'
+    b.push_byte((48u64 + (frac / 100u64)).to_u8())
+    b.push_byte((48u64 + ((frac / 10u64) % 10u64)).to_u8())
+    b.push_byte((48u64 + (frac % 10u64)).to_u8())
+    std.text.from_utf8_lossy(b.view_of())
+}

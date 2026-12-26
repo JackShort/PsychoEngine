@@ -1,0 +1,197 @@
+/// Live verification tests for `ffi/crash`:
+/// - `@derive(abi.C)` + C `_Static_assert` + live `pe_crash_layout_report` lockstep
+/// - Live POSIX `sigaltstack` + `sigaction` + watcher pthread install / facts / 40-line log ring
+///   wrap / Mach-O `LC_UUID` symbol ID / OS version / zero-alloc report preview / clean teardown
+/// - Privacy redaction & `--crash-test` trial flag parsing
+namespace pe.ffi.crash
+
+fn bytes_to_str(buf: [u8], len: u64) -> str {
+    std.text.from_utf8_lossy(buf[0u64..len])
+}
+
+test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof report" {
+    provide { CrashRaw } {
+        let rep = PeCrashLayoutReport {
+            status_size: 0u32,
+            status_align: 0u32,
+            report_size: 0u32,
+            report_align: 0u32,
+        }
+        CrashRaw.layout_report(mut rep)
+        assert rep.status_size.to_u64()  == std.mem.size_of<PeCrashStatus>()
+        assert rep.status_align.to_u64() == std.mem.align_of<PeCrashStatus>()
+        assert rep.report_size.to_u64()  == std.mem.size_of<PeCrashLayoutReport>()
+        assert rep.report_align.to_u64() == std.mem.align_of<PeCrashLayoutReport>()
+
+        let hdr = crash_abi_header()
+        assert hdr.contains("PeCrashStatus")
+        assert hdr.contains("PeCrashLayoutReport")
+    }
+}
+
+test "live POSIX crash handler install, facts, 40-line ring wrap, Mach-O UUID, and clean uninstall" {
+    provide { CrashRaw } {
+        let rc = CrashRaw.install(
+            b"/tmp/pe-crash-phase1-test",
+            b"psychoengine-test",
+            b"PsychoEngine-Venom 0.1.0",
+            b"InitialGame",
+            b"0.1.0",
+            b"UnknownGPU",
+        )
+        assert rc == 0i32
+
+        let st = PeCrashStatus {
+            installed: 0u32, altstack_active: 0u32, watcher_alive: 0u32, closing: 0u32,
+            log_lines_stored: 0u32, log_lines_total: 0u32, platform_id: 99u32, signal_count: 0u32,
+        }
+        CrashRaw.status(mut st)
+        assert st.installed == 1u32
+        assert st.altstack_active == 1u32
+        assert st.watcher_alive == 1u32
+        assert st.closing == 0u32
+        if std.os.target_os() == 1u8 {
+            assert st.platform_id == PLAT_MACOS
+            assert st.signal_count == 6u32
+        }
+
+        // Update dynamic facts after GPU/project init
+        assert CrashRaw.set_facts(b"MarbleRacer", b"1.2.3", b"Apple Metal GPU") == 0i32
+        CrashRaw.set_closing(1u32)
+
+        // Push 45 log lines -> ring capacity is 40, so lines 0..4 wrap out and 5..44 remain
+        let i = 0u32
+        while i < 45u32 {
+            let line = "log-entry-$i"
+            CrashRaw.push_log(std.bytes.of_str(line))
+            i = i + 1u32
+        }
+
+        CrashRaw.status(mut st)
+        assert st.closing == 1u32
+        assert st.log_lines_stored == LOG_CAP
+        assert st.log_lines_total == 45u32
+
+        // Query live OS version and executable symbol ID (Mach-O LC_UUID on macOS)
+        let sym_buf: [u8; 96] = [0u8; 96]
+        let sym_len = CrashRaw.symbol_id(mut sym_buf)
+        let sym = bytes_to_str(sym_buf, sym_len)
+
+        let os_buf: [u8; 160] = [0u8; 160]
+        let os_len = CrashRaw.os_version(mut os_buf)
+        let os = bytes_to_str(os_buf, os_len)
+        assert os_len > 0u64
+        if std.os.target_os() == 1u8 {
+            assert os.contains("macOS")
+            // Main test binary either has a 32-hex LC_UUID or falls back to "none" (when linked without -uuid)
+            assert sym_len == 32u64 || sym == "none"
+            // Verify live Mach-O LC_UUID extraction succeeds against loaded system dylibs (image 1+)
+            let img_buf: [u8; 96] = [0u8; 96]
+            let img_len = CrashRaw.image_symbol_id(1u32, mut img_buf)
+            assert img_len == 32u64
+        }
+
+        // Format zero-alloc crash report preview and verify contents
+        let rep_buf: [u8; 8192] = [0u8; 8192]
+        let rep_len = CrashRaw.format_report_preview(b"synthetic phase1 check", mut rep_buf)
+        assert rep_len > 64u64
+        let rep = bytes_to_str(rep_buf, rep_len)
+        assert rep.contains("engine: PsychoEngine-Venom 0.1.0")
+        assert rep.contains("game: MarbleRacer")
+        assert rep.contains("version: 1.2.3")
+        assert rep.contains("card: Apple Metal GPU")
+        assert rep.contains("closing: yes")
+        assert rep.contains("cause: synthetic phase1 check")
+        assert rep.contains("log-entry-5")
+        assert rep.contains("log-entry-44")
+        assert !rep.contains("log-entry-0\n")
+        assert !rep.contains("log-entry-4\n")
+
+        // Exercise live POSIX O_CREAT|O_EXCL|O_CLOEXEC report file write
+        let path_buf: [u8; 512] = [0u8; 512]
+        let path_written = 0u64
+        assert CrashRaw.write_report_now(b"phase1-disk-smoke", mut path_buf, mut path_written) == 0i32
+        assert path_written > 10u64
+        let path_str = bytes_to_str(path_buf, path_written)
+        assert path_str.contains("/tmp/pe-crash-phase1-test/psychoengine-test-crash-")
+        assert path_str.contains(".txt")
+
+        // Clean teardown restores previous sigactions & altstack and stops watcher thread
+        assert CrashRaw.uninstall() == 0i32
+        CrashRaw.status(mut st)
+        assert st.installed == 0u32
+        assert st.altstack_active == 0u32
+        assert st.watcher_alive == 0u32
+        assert st.signal_count == 0u32
+    }
+}
+
+test "privacy redaction and --crash-test trial flag parser" {
+    let scrubbed = redact_sensitive(
+        "failed to load /Users/alice/projects/game.ps for alice",
+        "/Users/alice",
+        "alice",
+    )
+    assert scrubbed == "failed to load <home>/projects/game.ps for <user>"
+
+    assert parse_trial_flag("fault") == TRIAL_FAULT
+    assert parse_trial_flag("stack") == TRIAL_STACK
+    assert parse_trial_flag("abort") == TRIAL_ABORT
+    assert parse_trial_flag("illegal") == TRIAL_ILLEGAL
+    assert parse_trial_flag("heap") == TRIAL_HEAP
+    assert parse_trial_flag("old heap") == TRIAL_OLD_HEAP
+    assert parse_trial_flag("old-heap") == TRIAL_OLD_HEAP
+    assert parse_trial_flag("unknown") == TRIAL_NONE
+}
+
+test "busy-computer crash report elapsed bounds (70f0d4077) and segment/old-heap lock report hardening (84505aed0)" {
+    // 70f0d4077: Windows Error Reporting can hold a stopped game past 10s on a busy CPU (up to 60s).
+    assert REPORT_SECONDS_BUSY_MAX == 60.0
+    assert report_elapsed_in_bounds("abort", 0.05)
+    assert report_elapsed_in_bounds("abort", 14.2)
+    assert report_elapsed_in_bounds("abort", 59.9)
+    assert !report_elapsed_in_bounds("abort", 60.0)
+    assert !report_elapsed_in_bounds("abort", -0.1)
+
+    assert !report_elapsed_in_bounds("hanging", 4.9)
+    assert report_elapsed_in_bounds("hanging", 5.3)
+    assert report_elapsed_in_bounds("hanging", 35.0)
+    assert !report_elapsed_in_bounds("hanging", 60.0)
+    assert !report_elapsed_in_bounds("dragged", 5.2)
+    assert report_elapsed_in_bounds("dragged", 12.5)
+    assert !report_elapsed_in_bounds("dragged", 60.0)
+
+    // 84505aed0: Both segment heap ("heap") and legacy NT heap ("old heap") lock scenarios
+    // must format and emit a complete crash report via the zero-allocation static C buffer path.
+    let heap_modes: [str; 2] = ["heap", "old heap"]
+    provide { CrashRaw } {
+        let rc = CrashRaw.install(
+            b"/tmp/pe-crash-heap-test",
+            b"psychoengine-heap",
+            b"PsychoEngine-Venom 0.1.0",
+            b"HeapLockGame",
+            b"1.0.0",
+            b"TestGPU",
+        )
+        assert rc == 0i32
+        for i in 0u64..2u64 {
+            let mode = heap_modes[i]
+            let trial_id = parse_trial_flag(mode)
+            assert trial_id == TRIAL_HEAP || trial_id == TRIAL_OLD_HEAP
+            let cause = "access violation (${mode} locked)"
+            let rep_buf: [u8; 8192] = [0u8; 8192]
+            let rep_len = CrashRaw.format_report_preview(std.bytes.of_str(cause), mut rep_buf)
+            assert rep_len > 64u64
+            let rep = bytes_to_str(rep_buf, rep_len)
+            assert rep.contains("game: HeapLockGame")
+            assert rep.contains("access violation")
+            assert rep.contains(mode)
+
+            let path_buf: [u8; 512] = [0u8; 512]
+            let path_written = 0u64
+            assert CrashRaw.write_report_now(std.bytes.of_str(cause), mut path_buf, mut path_written) == 0i32
+            assert path_written > 10u64
+        }
+        assert CrashRaw.uninstall() == 0i32
+    }
+}

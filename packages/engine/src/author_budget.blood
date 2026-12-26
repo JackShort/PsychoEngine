@@ -1,0 +1,304 @@
+/// Pure-Venom metered authoring execution (`std.fuel.run_metered` + `std.fuel.MemoryBudget`)
+/// and Baku-style `pe-script` `.venom` script runner/hot-loader — retiring Psychoscript completely!
+///
+/// Replaces `crates/engine/src/author_budget.rs` and `crates/engine/src/program.rs` with:
+/// - Deterministic step budgets (`interactive`: 10M steps / 64 MiB; `background`: 100M steps / 128 MiB)
+/// - Automatic `ProjectStore.checkpoint()` before execution and atomic `rollback()` on
+///   `std.fuel.FuelExhausted`, `std.fuel.MemoryLimitExceeded`, or any script/authoring fault
+/// - Confined Baku-style `pe-script` compilation into BLAKE3-cached `cdylib`s (with Venom v4
+///   `--fuel` optional loop-backedge instrumentation) and in-process `ScriptSession` execution
+///   + state-preserving `v1 -> v2` hot-reload.
+namespace engine
+
+pub const INTERACTIVE_DEFAULT_STEPS: u64 = 10_000_000u64
+pub const INTERACTIVE_MAX_STEPS: u64 = 20_000_000u64
+pub const INTERACTIVE_DEFAULT_HEAP_MIB: u64 = 64u64
+pub const INTERACTIVE_MAX_HEAP_MIB: u64 = 128u64
+pub const INTERACTIVE_MAX_TIMEOUT_MS: u64 = 190_000u64
+
+pub const BACKGROUND_DEFAULT_STEPS: u64 = 100_000_000u64
+pub const BACKGROUND_MAX_STEPS: u64 = 500_000_000u64
+pub const BACKGROUND_DEFAULT_HEAP_MIB: u64 = 128u64
+pub const BACKGROUND_MAX_HEAP_MIB: u64 = 512u64
+pub const BACKGROUND_MAX_TIMEOUT_MS: u64 = 1_800_000u64
+
+pub const MAX_SCRIPT_SOURCE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_HOST_CALLS_PER_SCRIPT: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub struct AuthorBudget {
+    pub background: bool
+    pub max_steps: u64
+    pub max_heap_bytes: u64
+    pub timeout_ms: u64
+    pub max_calls: u64
+}
+
+pub fn AuthorBudget.interactive() -> AuthorBudget {
+    AuthorBudget {
+        background: false
+        max_steps: INTERACTIVE_DEFAULT_STEPS
+        max_heap_bytes: INTERACTIVE_DEFAULT_HEAP_MIB * 1024u64 * 1024u64
+        timeout_ms: INTERACTIVE_MAX_TIMEOUT_MS
+        max_calls: MAX_HOST_CALLS_PER_SCRIPT
+    }
+}
+
+pub fn AuthorBudget.background_default() -> AuthorBudget {
+    AuthorBudget {
+        background: true
+        max_steps: BACKGROUND_DEFAULT_STEPS
+        max_heap_bytes: BACKGROUND_DEFAULT_HEAP_MIB * 1024u64 * 1024u64
+        timeout_ms: 600_000u64
+        max_calls: MAX_HOST_CALLS_PER_SCRIPT
+    }
+}
+
+pub fn AuthorBudget.parse(args: std.json.Value, background: bool) -> Result<AuthorBudget, EngineFault> {
+    let def_steps = if background { BACKGROUND_DEFAULT_STEPS } else { INTERACTIVE_DEFAULT_STEPS }
+    let def_heap = if background { BACKGROUND_DEFAULT_HEAP_MIB } else { INTERACTIVE_DEFAULT_HEAP_MIB }
+    let def_timeout = if background { 600_000u64 } else { INTERACTIVE_MAX_TIMEOUT_MS }
+
+    let cap_steps = if background { BACKGROUND_MAX_STEPS } else { INTERACTIVE_MAX_STEPS }
+    let cap_heap = if background { BACKGROUND_MAX_HEAP_MIB } else { INTERACTIVE_MAX_HEAP_MIB }
+    let cap_timeout = if background { BACKGROUND_MAX_TIMEOUT_MS } else { INTERACTIVE_MAX_TIMEOUT_MS }
+
+    let steps = j_opt_u64(args, "maxSteps", def_steps)?
+    let heap_mib = j_opt_u64(args, "heapMiB", def_heap)?
+    let timeout_ms = j_opt_u64(args, "timeoutMs", def_timeout)?
+    let profile = if background { "background" } else { "interactive" }
+
+    if steps == 0u64 || steps > cap_steps || heap_mib == 0u64 || heap_mib > cap_heap || timeout_ms == 0u64 || timeout_ms > cap_timeout {
+        return .Err(EngineFault.new(
+            "invalid_budget",
+            "${profile} needs positive budgets up to ${cap_steps} steps, ${cap_heap} MiB and ${cap_timeout} ms. Use script.submit for long jobs.",
+        ))
+    }
+    .Ok(AuthorBudget {
+        background
+        max_steps: steps
+        max_heap_bytes: heap_mib * 1024u64 * 1024u64
+        timeout_ms
+        max_calls: MAX_HOST_CALLS_PER_SCRIPT
+    })
+}
+
+pub fn author_budget_profiles_json() -> str {
+    "{\"interactive\":{\"steps\":10000000,\"heapMiB\":64,\"timeoutMs\":190000},\"background\":{\"steps\":100000000,\"heapMiB\":128,\"timeoutMs\":600000}}"
+}
+
+pub struct MeteredAuthorOutcome {
+    pub value_json: str
+    pub fuel_consumed: u64
+    pub fuel_budget: u64
+    pub memory_used: u64
+    pub memory_limit: u64
+    pub rolled_back: bool
+}
+
+pub fn MeteredAuthorOutcome.to_json(o: MeteredAuthorOutcome) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"result\":")
+    jb.push_raw(o.value_json)
+    jb.push_raw(",\"usage\":{\"fuelConsumed\":")
+    jb.push_u64(o.fuel_consumed)
+    jb.push_raw(",\"fuelBudget\":")
+    jb.push_u64(o.fuel_budget)
+    jb.push_raw(",\"memoryUsedBytes\":")
+    jb.push_u64(o.memory_used)
+    jb.push_raw(",\"memoryLimitBytes\":")
+    jb.push_u64(o.memory_limit)
+    jb.push_raw(",\"rolledBack\":")
+    jb.push_bool(o.rolled_back)
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+/// Runs an authoring closure against `store` inside Venom's `std.fuel.run_metered` +
+/// `std.fuel.MemoryBudget` sandbox with an automatic `store.checkpoint()` / `store.rollback()`
+/// barrier! If the body exhausts its fuel budget (e.g. an infinite loop under `--fuel` or
+/// metered `std.fuel.charge`), exceeds its deterministic `MemoryBudget`, or returns an
+/// `EngineFault`, `store` is atomically rolled back to its exact pre-call digest.
+pub fn run_metered_authoring(
+    mut store: ProjectStore,
+    budget: AuthorBudget,
+    body: |mut ProjectStore, mut std.fuel.MemoryBudget| -> Result<str, EngineFault>,
+) -> Result<MeteredAuthorOutcome, EngineFault> {
+    store.checkpoint()
+    let mem = std.fuel.MemoryBudget.new(budget.max_heap_bytes)
+    let metered = std.fuel.run_metered<Result<str, EngineFault>>(budget.max_steps, || -> Result<str, EngineFault> {
+        body(mut store, mut mem)
+    })
+    match metered {
+        .Err(fe) => {
+            let _ = store.rollback()
+            let detail = "{\"budget\":${fe.budget},\"consumed\":${fe.consumed},\"rolledBack\":true,\"fix\":\"Check for infinite loops or raise maxSteps via script.submit\"}"
+            .Err(EngineFault.with_detail(
+                "fuel_exhausted",
+                "Authoring script exhausted deterministic fuel budget (${fe.consumed}/${fe.budget} steps); project state rolled back",
+                detail,
+            ))
+        }
+        .Ok(.Err(fault)) => {
+            let _ = store.rollback()
+            .Err(fault)
+        }
+        .Ok(.Ok(val_json)) => {
+            let consumed = std.fuel.consumed()
+            .Ok(MeteredAuthorOutcome {
+                value_json: val_json
+                fuel_consumed: consumed
+                fuel_budget: budget.max_steps
+                memory_used: mem.used()
+                memory_limit: mem.limit()
+                rolled_back: false
+            })
+        }
+    }
+}
+
+/// Helper for metered memory reservation inside authoring scripts/ops, translating
+/// `std.fuel.MemoryLimitExceeded` into a structured `memory_limit_exceeded` `EngineFault`.
+pub fn reserve_author_memory(mut mem: std.fuel.MemoryBudget, bytes: u64) -> Result<(), EngineFault> {
+    match mem.try_reserve(bytes) {
+        .Ok(()) => .Ok(())
+        .Err(e) => {
+            let detail = "{\"limitBytes\":${e.limit},\"usedBytes\":${e.used},\"requestedBytes\":${e.requested},\"fix\":\"Reduce batch size or raise heapMiB\"}"
+            .Err(EngineFault.with_detail(
+                "memory_limit_exceeded",
+                "Authoring memory budget exceeded (${e.used} + ${e.requested} > ${e.limit} bytes)",
+                detail,
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Baku-Style `pe-script` Pure-Venom Authoring Script Host (`pe run *.venom`)
+// ---------------------------------------------------------------------------
+
+pub struct VenomScriptHost {
+    pub compiler_bin: str
+    pub std_store: str
+    pub cache_dir: str
+    pub venom_version: str
+}
+
+pub fn VenomScriptHost.default_v4(cache_dir: str) -> VenomScriptHost {
+    VenomScriptHost {
+        compiler_bin: ""
+        std_store: ""
+        cache_dir: cache_dir.clone()
+        venom_version: "venom-v4"
+    }
+}
+
+pub fn VenomScriptHost.compile_options(
+    host: VenomScriptHost,
+    module_id: str,
+    state_schema: str,
+    fuel_limit: u64,
+) -> pe_script.CompileOptions {
+    let opts = pe_script.CompileOptions.default(host.cache_dir, module_id, state_schema)
+    opts.compiler_bin = host.compiler_bin.clone()
+    opts.std_store = host.std_store.clone()
+    opts.venom_version = host.venom_version.clone()
+    opts.fuel_limit = fuel_limit
+    opts
+}
+
+pub struct VenomScriptRunReport {
+    pub cache_key: str
+    pub cache_hit: bool
+    pub artifact_path: str
+    pub next_state: str
+    pub fuel_used: u64
+    pub generation: u32
+}
+
+/// Compiles (with BLAKE3 cache hit in < 1 ms) and executes a confined `.venom` authoring script
+/// against an in-memory project's canonical state via `pe-script`, rolling back `store` atomically
+/// on any confinement failure, ABI mismatch, or runtime script error!
+pub fn VenomScriptHost.execute_against_store(
+    host: VenomScriptHost,
+    mut store: ProjectStore,
+    module_id: str,
+    state_schema: str,
+    script_source: str,
+    initial_state: str,
+    input_json: str,
+    budget: AuthorBudget,
+) -> Result<VenomScriptRunReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    if script_source.len() > MAX_SCRIPT_SOURCE_BYTES {
+        return .Err(EngineFault.new("invalid_request", "script exceeds 4 MiB"))
+    }
+    store.checkpoint()
+
+    let opts = host.compile_options(module_id, state_schema, budget.max_steps)
+    let artifact = match pe_script.compile_script(opts, script_source) {
+        .Ok(a) => move a
+        .Err(.Confined { err }) => {
+            let _ = store.rollback()
+            return .Err(EngineFault.with_detail(
+                "confinement_denied",
+                err.reason,
+                "{\"forbidden\":\"${err.forbidden_token}\"}",
+            ))
+        }
+        .Err(.Io { msg }) => {
+            let _ = store.rollback()
+            return .Err(EngineFault.new("script_io_error", msg))
+        }
+        .Err(.CompilerFailed { exit_code, stdout: _, stderr }) => {
+            let _ = store.rollback()
+            return .Err(EngineFault.with_detail(
+                "script_compile_error",
+                "Venom script failed to compile (exit ${exit_code})",
+                "{\"stderr\":${encode_json_str(stderr)}}",
+            ))
+        }
+    }
+
+    let expected_abi = world.ScriptAbiTag.new(
+        module_id,
+        state_schema,
+        world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+    )
+    let sess = match pe_script.ScriptSession.load(expected_abi, artifact.path, initial_state) {
+        .Ok(s) => move s
+        .Err(_) => {
+            let _ = store.rollback()
+            return .Err(EngineFault.new("script_load_error", "failed to load or verify script ABI tag"))
+        }
+    }
+    defer sess.close()
+
+    match sess.invoke(input_json) {
+        .Ok(out) => .Ok(VenomScriptRunReport {
+            cache_key: artifact.cache_key
+            cache_hit: artifact.cache_hit
+            artifact_path: artifact.path
+            next_state: out.next_state
+            fuel_used: out.fuel_used
+            generation: out.generation
+        })
+        .Err(.ScriptError { status, message }) => {
+            let _ = store.rollback()
+            .Err(EngineFault.with_detail(
+                "script_error",
+                message,
+                "{\"status\":${status},\"rolledBack\":true}",
+            ))
+        }
+        .Err(_) => {
+            let _ = store.rollback()
+            .Err(EngineFault.new("script_error", "script invocation failed; store rolled back"))
+        }
+    }
+}
+
+priv fn encode_json_str(s: str) -> str {
+    let jb = JsonOut.with_capacity(s.len() + 4u64)
+    jb.push_str(s)
+    jb.into_str()
+}

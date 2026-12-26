@@ -1,0 +1,1045 @@
+/// Pure-Blood TrueType/OpenType (`sfnt`) font table parser (`head`, `hhea`, `maxp`, `hmtx`,
+/// `loca`, `glyf`, `cmap` 0/4/6/12, `kern` format 0) and exact `fontdue 0.9.5` analytical
+/// coverage scanline rasterizer matching `crates/interface/src/text/outline.rs` (`f51dca77f`)
+/// bit-for-bit.
+///
+/// Rasterizer math notice (from `crates/interface/src/text/outline.rs` / `fontdue 0.9.5`):
+/// Copyright (c) 2019 Joe C (mooman219), zlib-style license preserved in source.
+namespace interface
+
+priv const OUTLINE_SCALE: f32 = 40.0f32
+priv const OUTLINE_MAX_SPLITS: u32 = 16u32
+priv const OUTLINE_MAX_COMPOUND_DEPTH: u32 = 16u32
+priv const OUTLINE_MAX_POINTS: u64 = 16_384u64
+priv const OUTLINE_LANES: u64 = 8u64
+
+/// Where a glyph mask lies around the pen, in whole pixels (Y goes up).
+@derive(Copy, Eq, Show)
+pub struct GlyphMetrics {
+    pub xmin: i32
+    pub ymin: i32
+    pub width: u64
+    pub height: u64
+}
+
+pub fn GlyphMetrics.zero() -> GlyphMetrics {
+    GlyphMetrics { xmin: 0i32, ymin: 0i32, width: 0u64, height: 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// SFNT Table Directory & Metrics (`SfntInfo`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TableSpan {
+    pub offset: u64
+    pub len: u64
+}
+
+pub fn TableSpan.empty() -> TableSpan { TableSpan { offset: 0u64, len: 0u64 } }
+
+@derive(Copy, Eq, Show)
+pub struct SfntInfo {
+    pub units_per_em: u16
+    pub num_glyphs: u16
+    pub ascender: i16
+    pub descender: i16
+    pub line_gap: i16
+    pub num_hmetrics: u16
+    pub index_to_loc_format: i16
+    pub head: TableSpan
+    pub hhea: TableSpan
+    pub maxp: TableSpan
+    pub hmtx: TableSpan
+    pub loca: TableSpan
+    pub glyf: TableSpan
+    pub cmap: TableSpan
+    pub kern: TableSpan
+}
+
+priv fn tag_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[off] == a && bytes[off + 1u64] == b && bytes[off + 2u64] == c && bytes[off + 3u64] == d
+}
+
+pub fn SfntInfo.parse(bytes: [u8], name: str) -> SfntInfo fails { UiError } {
+    if bytes.len() < 12u64 {
+        fail UiError.Truncated("font ${name} truncated header")
+    }
+    let sfnt_ver = read_u32_be(bytes, 0u64)
+    let valid_ver = sfnt_ver == 0x00010000u32 || sfnt_ver == 0x4f54544fu32 // 'OTTO'
+        || sfnt_ver == 0x74727565u32 || sfnt_ver == 0x74797031u32 // 'true' | 'typ1'
+    if !valid_ver {
+        fail UiError.Invalid("font ${name} invalid sfnt magic")
+    }
+    let num_tables = read_u16_be(bytes, 4u64).to_u64()
+    if num_tables == 0u64 || num_tables > 1024u64 || 12u64 + num_tables * 16u64 > bytes.len() {
+        fail UiError.Invalid("font ${name} invalid table directory")
+    }
+    let head = TableSpan.empty()
+    let hhea = TableSpan.empty()
+    let maxp = TableSpan.empty()
+    let hmtx = TableSpan.empty()
+    let loca = TableSpan.empty()
+    let glyf = TableSpan.empty()
+    let cmap = TableSpan.empty()
+    let kern = TableSpan.empty()
+
+    for i in 0u64..num_tables {
+        let dir = 12u64 + i * 16u64
+        let off = read_u32_be(bytes, dir + 8u64).to_u64()
+        let len = read_u32_be(bytes, dir + 12u64).to_u64()
+        if off > bytes.len() || len > bytes.len() - off { continue }
+        let span = TableSpan { offset: off, len }
+        if tag_eq(bytes, dir, 104u8, 101u8, 97u8, 100u8) { head = span } // 'head'
+        else if tag_eq(bytes, dir, 104u8, 104u8, 101u8, 97u8) { hhea = span } // 'hhea'
+        else if tag_eq(bytes, dir, 109u8, 97u8, 120u8, 112u8) { maxp = span } // 'maxp'
+        else if tag_eq(bytes, dir, 104u8, 109u8, 116u8, 120u8) { hmtx = span } // 'hmtx'
+        else if tag_eq(bytes, dir, 108u8, 111u8, 99u8, 97u8) { loca = span } // 'loca'
+        else if tag_eq(bytes, dir, 103u8, 108u8, 121u8, 102u8) { glyf = span } // 'glyf'
+        else if tag_eq(bytes, dir, 99u8, 109u8, 97u8, 112u8) { cmap = span } // 'cmap'
+        else if tag_eq(bytes, dir, 107u8, 101u8, 114u8, 110u8) { kern = span } // 'kern'
+    }
+
+    if head.len < 54u64 || maxp.len < 6u64 || hhea.len < 36u64 {
+        fail UiError.Invalid("font ${name} missing required head/hhea/maxp tables")
+    }
+    let units_per_em = read_u16_be(bytes, head.offset + 18u64)
+    if units_per_em == 0u16 {
+        fail UiError.Invalid("font ${name} has no units per em")
+    }
+    let index_to_loc_format = read_i16_be(bytes, head.offset + 50u64)
+    let ascender = read_i16_be(bytes, hhea.offset + 4u64)
+    let descender = read_i16_be(bytes, hhea.offset + 6u64)
+    let line_gap = read_i16_be(bytes, hhea.offset + 8u64)
+    let num_hmetrics = read_u16_be(bytes, hhea.offset + 34u64)
+    let num_glyphs = read_u16_be(bytes, maxp.offset + 4u64)
+    if num_glyphs == 0u16 {
+        fail UiError.Invalid("font ${name} has zero glyphs")
+    }
+
+    SfntInfo {
+        units_per_em
+        num_glyphs
+        ascender
+        descender
+        line_gap
+        num_hmetrics
+        index_to_loc_format
+        head
+        hhea
+        maxp
+        hmtx
+        loca
+        glyf
+        cmap
+        kern
+    }
+}
+
+/// Horizontal advance width in font design units from `hmtx`.
+pub fn SfntInfo.advance(info: SfntInfo, bytes: [u8], glyph_id: u16) -> u16 {
+    if info.hmtx.len < 4u64 || info.num_hmetrics == 0u16 { return 0u16 }
+    let idx = if glyph_id < info.num_hmetrics { glyph_id.to_u64() } else { (info.num_hmetrics - 1u16).to_u64() }
+    let off = info.hmtx.offset + idx * 4u64
+    if off + 2u64 > info.hmtx.offset + info.hmtx.len { return 0u16 }
+    read_u16_be(bytes, off)
+}
+
+/// Pair kerning adjustment in font design units from TrueType `kern` format 0 subtables.
+pub fn SfntInfo.kern_pair(info: SfntInfo, bytes: [u8], left: u16, right: u16) -> i16 {
+    if info.kern.len < 4u64 { return 0i16 }
+    let base = info.kern.offset
+    let end = base + info.kern.len
+    let ver = read_u16_be(bytes, base)
+    let (n_tables, pos) = if ver == 0u16 {
+        (read_u16_be(bytes, base + 2u64).to_u64(), base + 4u64)
+    } else if ver == 1u16 && info.kern.len >= 8u64 {
+        (read_u32_be(bytes, base + 4u64).to_u64(), base + 8u64)
+    } else {
+        return 0i16
+    }
+    let target = (left.to_u32() << 16u32) | right.to_u32()
+    let total: i32 = 0i32
+    let p = pos
+    for _t in 0u64..n_tables {
+        if ver == 0u16 {
+            if p + 6u64 > end { break }
+            let sub_len = read_u16_be(bytes, p + 2u64).to_u64()
+            let cov = read_u16_be(bytes, p + 4u64)
+            let fmt = cov >> 8u16
+            let horizontal = (cov & 1u16) != 0u16
+            if sub_len < 6u64 || p + sub_len > end { break }
+            if fmt == 0u16 && horizontal && sub_len >= 14u64 {
+                let n_pairs = read_u16_be(bytes, p + 6u64).to_u64()
+                let arr_start = p + 14u64
+                if arr_start + n_pairs * 6u64 <= p + sub_len {
+                    let lo: u64 = 0u64
+                    let hi: u64 = n_pairs
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2u64
+                        let pair = read_u32_be(bytes, arr_start + mid * 6u64)
+                        if pair < target { lo = mid + 1u64 }
+                        else if pair > target { hi = mid }
+                        else {
+                            total += read_i16_be(bytes, arr_start + mid * 6u64 + 4u64).to_i32()
+                            break
+                        }
+                    }
+                }
+            }
+            p += sub_len
+        } else {
+            break
+        }
+    }
+    i32_clamp(total, -32768i32, 32767i32).to_i16()
+}
+
+// ---------------------------------------------------------------------------
+// `cmap` Lookup (Formats 0, 4, 6, 12 — reverse subtable priority matching `outline.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn cmap_subtable_lookup(bytes: [u8], sub_off: u64, cmap_end: u64, cp: u32) -> Option<u16> {
+    if sub_off + 2u64 > cmap_end { return .None }
+    let fmt = read_u16_be(bytes, sub_off)
+    if fmt == 0u16 {
+        if cp < 256u32 && sub_off + 6u64 + 256u64 <= cmap_end {
+            return .Some(bytes[sub_off + 6u64 + cp.to_u64()].to_u16())
+        }
+        return .None
+    }
+    if fmt == 4u16 {
+        if cp > 0xffffu32 || sub_off + 14u64 > cmap_end { return .None }
+        let seg_count_x2 = read_u16_be(bytes, sub_off + 6u64).to_u64()
+        let seg_count = seg_count_x2 / 2u64
+        if seg_count == 0u64 { return .None }
+        let end_codes_off = sub_off + 14u64
+        let start_codes_off = end_codes_off + seg_count_x2 + 2u64
+        let id_delta_off = start_codes_off + seg_count_x2
+        let id_range_off = id_delta_off + seg_count_x2
+        if id_range_off + seg_count_x2 > cmap_end { return .None }
+        let c16 = cp.to_u16()
+        let lo: u64 = 0u64
+        let hi: u64 = seg_count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let ec = read_u16_be(bytes, end_codes_off + mid * 2u64)
+            if ec < c16 { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo >= seg_count { return .None }
+        let sc = read_u16_be(bytes, start_codes_off + lo * 2u64)
+        if c16 < sc { return .None }
+        let delta = read_u16_be(bytes, id_delta_off + lo * 2u64)
+        let ro_addr = id_range_off + lo * 2u64
+        let ro = read_u16_be(bytes, ro_addr).to_u64()
+        if ro == 0u64 {
+            let gid = ((c16.to_u32() + delta.to_u32()) & 0xffffu32).to_u16()
+            return .Some(gid)
+        }
+        let glyph_addr = ro_addr + ro + (c16 - sc).to_u64() * 2u64
+        if glyph_addr + 2u64 > cmap_end { return .None }
+        let raw_gid = read_u16_be(bytes, glyph_addr)
+        if raw_gid == 0u16 { return .Some(0u16) }
+        let gid = ((raw_gid.to_u32() + delta.to_u32()) & 0xffffu32).to_u16()
+        return .Some(gid)
+    }
+    if fmt == 6u16 {
+        if sub_off + 10u64 > cmap_end { return .None }
+        let first_code = read_u16_be(bytes, sub_off + 6u64).to_u32()
+        let entry_count = read_u16_be(bytes, sub_off + 8u64).to_u32()
+        if cp < first_code || cp >= first_code + entry_count { return .None }
+        let off = sub_off + 10u64 + (cp - first_code).to_u64() * 2u64
+        if off + 2u64 > cmap_end { return .None }
+        return .Some(read_u16_be(bytes, off))
+    }
+    if fmt == 12u16 {
+        if sub_off + 16u64 > cmap_end { return .None }
+        let num_groups = read_u32_be(bytes, sub_off + 12u64).to_u64()
+        let groups_off = sub_off + 16u64
+        if groups_off + num_groups * 12u64 > cmap_end { return .None }
+        let lo: u64 = 0u64
+        let hi: u64 = num_groups
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let g_off = groups_off + mid * 12u64
+            let end_cp = read_u32_be(bytes, g_off + 4u64)
+            if end_cp < cp { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo >= num_groups { return .None }
+        let g_off = groups_off + lo * 12u64
+        let start_cp = read_u32_be(bytes, g_off)
+        let end_cp = read_u32_be(bytes, g_off + 4u64)
+        let start_gid = read_u32_be(bytes, g_off + 8u64)
+        if cp < start_cp || cp > end_cp { return .None }
+        let gid = start_gid + (cp - start_cp)
+        if gid <= 65535u32 { return .Some(gid.to_u16()) }
+        return .None
+    }
+    .None
+}
+
+/// Maps Unicode scalar `cp` to glyph id (`0` if missing). Iterates subtables in reverse
+/// order matching `crates/interface/src/text/outline.rs::Outlines::index`.
+pub fn SfntInfo.glyph_index(info: SfntInfo, bytes: [u8], cp: u32) -> u16 {
+    if info.cmap.len < 4u64 { return 0u16 }
+    let base = info.cmap.offset
+    let end = base + info.cmap.len
+    let num_tables = read_u16_be(bytes, base + 2u64).to_u64()
+    if 4u64 + num_tables * 8u64 > info.cmap.len { return 0u16 }
+    let i: i64 = num_tables.to_i64() - 1i64
+    while i >= 0i64 {
+        let rec = base + 4u64 + i.to_u64() * 8u64
+        let plat_id = read_u16_be(bytes, rec)
+        let enc_id = read_u16_be(bytes, rec + 2u64)
+        let sub_rel = read_u32_be(bytes, rec + 4u64).to_u64()
+        // Only Unicode-compatible subtables (Unicode 0, Mac Roman 1/0, Windows Unicode 3/1 or 3/10)
+        let is_unicode = plat_id == 0u16 || (plat_id == 3u16 && (enc_id == 1u16 || enc_id == 10u16)) || (plat_id == 1u16 && enc_id == 0u16)
+        if is_unicode && sub_rel < info.cmap.len {
+            if cmap_subtable_lookup(bytes, base + sub_rel, end, cp) is .Some(gid) {
+                if gid >= 1u16 && gid < info.num_glyphs {
+                    return gid
+                }
+            }
+        }
+        i -= 1i64
+    }
+    0u16
+}
+
+// ---------------------------------------------------------------------------
+// Exact `fontdue 0.9.5` Pen & Batch Analytical Rasterizer (`outline.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct Place {
+    metrics: GlyphMetrics
+    scale: f32
+    offset: [f32; 2]
+}
+
+priv struct Pen {
+    glyph: Option<u16>
+    upright: Vec<[f32; 4]>
+    slanted: Vec<[f32; 4]>
+    min_xy: [f32; 2]
+    max_xy: [f32; 2]
+    area: f32
+    max_area: f32
+    far: f32
+    start: [f32; 2]
+    at: [f32; 2]
+    canvas: Vec<f32>
+}
+
+priv fn Pen.new(units: f32) -> Pen {
+    Pen {
+        glyph: .None
+        upright: Vec.new<[f32; 4]>()
+        slanted: Vec.new<[f32; 4]>()
+        min_xy: [0.0f32, 0.0f32]
+        max_xy: [0.0f32, 0.0f32]
+        area: 0.0f32
+        max_area: 6.0f32 * (units / OUTLINE_SCALE)
+        far: 2.0f32 * units
+        start: [0.0f32, 0.0f32]
+        at: [0.0f32, 0.0f32]
+        canvas: Vec.new<f32>()
+    }
+}
+
+@inline
+priv fn whole_f32(n: f32) -> f32 {
+    n.to_i32().to_f32()
+}
+
+@inline
+priv fn fract_f32(n: f32) -> f32 {
+    n - whole_f32(n)
+}
+
+priv fn Pen.push_line(mut pen: Pen, a: [f32; 2], b: [f32; 2]) {
+    let x0 = a[0u64]; let y0 = a[1u64]
+    let x1 = b[0u64]; let y1 = b[1u64]
+    if std.f32.to_bits(y0) == std.f32.to_bits(y1) { return }
+    pen.area += (y1 - y0) * (x1 + x0)
+    if std.f32.to_bits(x0) == std.f32.to_bits(x1) {
+        pen.upright.push([x0, y0, x1, y1])
+    } else {
+        pen.slanted.push([x0, y0, x1, y1])
+    }
+}
+
+priv fn Pen.move_to(mut pen: Pen, x: f32, y: f32) {
+    pen.start = [x, y]
+    pen.at = [x, y]
+}
+
+priv fn Pen.line_to(mut pen: Pen, x: f32, y: f32) {
+    pen.push_line(pen.at, [x, y])
+    pen.at = [x, y]
+}
+
+priv fn eval_quad(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, t: f32) -> [f32; 2] {
+    let n = 1.0f32 - t
+    let a = n * n
+    let b = 2.0f32 * n * t
+    let c = t * t
+    [a * ax + b * bx + c * cx, a * ay + b * by + c * cy]
+}
+
+priv fn Pen.curve_quad(
+    mut pen: Pen,
+    ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32,
+    p0: [f32; 2], t0: f32,
+    p1: [f32; 2], t1: f32,
+    splits: u32,
+) {
+    let t = (t0 + t1) * 0.5f32
+    let mid = eval_quad(ax, ay, bx, by, cx, cy, t)
+    let area = (mid[0u64] - p0[0u64]) * (p1[1u64] - p0[1u64]) - (p1[0u64] - p0[0u64]) * (mid[1u64] - p0[1u64])
+    if std.f32.abs(area) > pen.max_area && splits < OUTLINE_MAX_SPLITS {
+        pen.curve_quad(ax, ay, bx, by, cx, cy, mid, t, p1, t1, splits + 1u32)
+        pen.curve_quad(ax, ay, bx, by, cx, cy, p0, t0, mid, t, splits + 1u32)
+    } else {
+        pen.push_line(p0, p1)
+    }
+}
+
+priv fn Pen.quad_to(mut pen: Pen, bx: f32, by: f32, cx: f32, cy: f32) {
+    let ax = pen.at[0u64]
+    let ay = pen.at[1u64]
+    pen.at = [cx, cy]
+    if std.f32.abs(ax) > pen.far || std.f32.abs(ay) > pen.far
+        || std.f32.abs(bx) > pen.far || std.f32.abs(by) > pen.far
+        || std.f32.abs(cx) > pen.far || std.f32.abs(cy) > pen.far
+    {
+        pen.curve_quad(ax, ay, bx, by, cx, cy, [ax, ay], 0.0f32, [cx, cy], 1.0f32, 0u32)
+        return
+    }
+    let m = eval_quad(ax, ay, bx, by, cx, cy, 0.5f32)
+    let area = std.f32.abs((m[0u64] - ax) * (cy - ay) - (cx - ax) * (m[1u64] - ay))
+    let parts: u32 = 1u32
+    while area > pen.max_area * 1.05f32 && parts < 65536u32 {
+        area = area / 8.0f32
+        parts = parts * 2u32
+    }
+    if area > pen.max_area * 0.95f32 {
+        pen.curve_quad(ax, ay, bx, by, cx, cy, [ax, ay], 0.0f32, [cx, cy], 1.0f32, 0u32)
+        return
+    }
+    let to_pt: [f32; 2] = [cx, cy]
+    let i: i32 = parts.to_i32() - 1i32
+    while i >= 1i32 {
+        let from_pt = eval_quad(ax, ay, bx, by, cx, cy, i.to_f32() / parts.to_f32())
+        pen.push_line(from_pt, to_pt)
+        to_pt = from_pt
+        i -= 1i32
+    }
+    pen.push_line([ax, ay], to_pt)
+}
+
+priv fn eval_cubic(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32, t: f32) -> [f32; 2] {
+    let n = 1.0f32 - t
+    let a = n * n * n
+    let b = 3.0f32 * (n * n) * t
+    let c = 3.0f32 * n * (t * t)
+    let d = t * t * t
+    [a * ax + b * bx + c * cx + d * dx, a * ay + b * by + c * cy + d * dy]
+}
+
+priv fn Pen.curve_cubic(
+    mut pen: Pen,
+    ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32,
+    p0: [f32; 2], t0: f32,
+    p1: [f32; 2], t1: f32,
+    splits: u32,
+) {
+    let t = (t0 + t1) * 0.5f32
+    let mid = eval_cubic(ax, ay, bx, by, cx, cy, dx, dy, t)
+    let area = (mid[0u64] - p0[0u64]) * (p1[1u64] - p0[1u64]) - (p1[0u64] - p0[0u64]) * (mid[1u64] - p0[1u64])
+    if std.f32.abs(area) > pen.max_area && splits < OUTLINE_MAX_SPLITS {
+        pen.curve_cubic(ax, ay, bx, by, cx, cy, dx, dy, mid, t, p1, t1, splits + 1u32)
+        pen.curve_cubic(ax, ay, bx, by, cx, cy, dx, dy, p0, t0, mid, t, splits + 1u32)
+    } else {
+        pen.push_line(p0, p1)
+    }
+}
+
+priv fn Pen.curve_to(mut pen: Pen, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) {
+    let ax = pen.at[0u64]
+    let ay = pen.at[1u64]
+    pen.curve_cubic(ax, ay, bx, by, cx, cy, dx, dy, [ax, ay], 0.0f32, [dx, dy], 1.0f32, 0u32)
+    pen.at = [dx, dy]
+}
+
+priv fn Pen.close(mut pen: Pen) {
+    if std.f32.to_bits(pen.start[0u64]) != std.f32.to_bits(pen.at[0u64])
+        || std.f32.to_bits(pen.start[1u64]) != std.f32.to_bits(pen.at[1u64])
+    {
+        pen.push_line(pen.at, pen.start)
+    }
+    pen.at = pen.start
+}
+
+priv fn Pen.measure(mut pen: Pen) {
+    let mn: [f32; 4] = [F32_INF, F32_INF, F32_INF, F32_INF]
+    let mx: [f32; 4] = [-F32_INF, -F32_INF, -F32_INF, -F32_INF]
+    for i in 0u64..pen.upright.len() {
+        let line = pen.upright[i]
+        for k in 0u64..4u64 {
+            if line[k] < mn[k] { mn[k] = line[k] }
+            if line[k] > mx[k] { mx[k] = line[k] }
+        }
+    }
+    for i in 0u64..pen.slanted.len() {
+        let line = pen.slanted[i]
+        for k in 0u64..4u64 {
+            if line[k] < mn[k] { mn[k] = line[k] }
+            if line[k] > mx[k] { mx[k] = line[k] }
+        }
+    }
+    if pen.upright.len() == 0u64 && pen.slanted.len() == 0u64 {
+        pen.min_xy = [0.0f32, 0.0f32]
+        pen.max_xy = [0.0f32, 0.0f32]
+    } else {
+        pen.min_xy = [f32_min(mn[0u64], mn[2u64]), f32_min(mn[1u64], mn[3u64])]
+        pen.max_xy = [f32_max(mx[0u64], mx[2u64]), f32_max(mx[1u64], mx[3u64])]
+    }
+}
+
+priv fn Pen.place(pen: Pen, scale: f32) -> Place {
+    let sx = (pen.max_xy[0u64] - pen.min_xy[0u64]) * scale
+    let sy = (pen.max_xy[1u64] - pen.min_xy[1u64]) * scale
+    let x = pen.min_xy[0u64] * scale
+    let y = pen.min_xy[1u64] * scale
+    let ox0 = fract_f32(x)
+    let oy0 = fract_f32(1.0f32 - fract_f32(sy) - fract_f32(y))
+    let ox = if f32_is_sign_negative(ox0) { ox0 + 1.0f32 } else { ox0 }
+    let oy = if f32_is_sign_negative(oy0) { oy0 + 1.0f32 } else { oy0 }
+    let w_i = std.f32.ceil(sx + ox).to_i32()
+    let h_i = std.f32.ceil(sy + oy).to_i32()
+    let metrics = GlyphMetrics {
+        xmin: std.f32.floor(x).to_i32()
+        ymin: std.f32.floor(y).to_i32()
+        width: if w_i > 0i32 { w_i.to_u64() } else { 0u64 }
+        height: if h_i > 0i32 { h_i.to_u64() } else { 0u64 }
+    }
+    Place { metrics, scale, offset: [ox, oy] }
+}
+
+priv fn cover_pixel(mut canvas: Vec<f32>, index: i32, height: f32, x: f32) {
+    if index < 0i32 { return }
+    let idx = index.to_u64()
+    if idx + 1u64 < canvas.len() {
+        let m = height * x
+        canvas[idx] += height - m
+        canvas[idx + 1u64] += m
+    }
+}
+
+priv struct LineBatch {
+    from_x: [f32; 8]
+    from_y: [f32; 8]
+    to_x: [f32; 8]
+    to_y: [f32; 8]
+    first_x: [f32; 8]
+    first_y: [f32; 8]
+    last_x: [f32; 8]
+    last_y: [f32; 8]
+    target_x: [f32; 8]
+    target_y: [f32; 8]
+    span_x: [f32; 8]
+    span_y: [f32; 8]
+    step_x: [f32; 8]
+    step_y: [f32; 8]
+}
+
+@overflow(wrap)
+priv fn pixel_edge(n: f32, before: bool) -> f32 {
+    let bits = std.f32.to_bits(n)
+    let adj = if before { bits - 1u32 } else { bits }
+    whole_f32(std.f32.from_bits(adj))
+}
+
+priv fn LineBatch.build(sides: [[f32; 8]; 4], corner: [f32; 2], place: Place) -> LineBatch {
+    let b = LineBatch {
+        from_x: [0.0f32; 8], from_y: [0.0f32; 8]
+        to_x: [0.0f32; 8], to_y: [0.0f32; 8]
+        first_x: [0.0f32; 8], first_y: [0.0f32; 8]
+        last_x: [0.0f32; 8], last_y: [0.0f32; 8]
+        target_x: [0.0f32; 8], target_y: [0.0f32; 8]
+        span_x: [0.0f32; 8], span_y: [0.0f32; 8]
+        step_x: [0.0f32; 8], step_y: [0.0f32; 8]
+    }
+    let scale = place.scale
+    let back = 1.0f32 / scale
+    for i in 0u64..OUTLINE_LANES {
+        let ax = std.f32.abs(sides[0u64][i] - corner[0u64])
+        let bx = std.f32.abs(sides[2u64][i] - corner[0u64])
+        let fx = ax * scale + place.offset[0u64]
+        let tx = bx * scale + place.offset[0u64]
+        b.from_x[i] = fx
+        b.to_x[i] = tx
+        b.first_x[i] = pixel_edge(fx, bx < ax)
+        b.last_x[i] = pixel_edge(tx, bx > ax)
+        b.target_x[i] = b.first_x[i] + (if bx >= ax { 1.0f32 } else { 0.0f32 })
+        let spx = bx - ax
+        b.step_x[i] = (if spx == 0.0f32 { 3.40282347e38f32 } else { 1.0f32 / spx }) * back
+        b.span_x[i] = spx * scale
+
+        let ay = std.f32.abs(sides[1u64][i] - corner[1u64])
+        let by = std.f32.abs(sides[3u64][i] - corner[1u64])
+        let fy = ay * scale + place.offset[1u64]
+        let ty = by * scale + place.offset[1u64]
+        b.from_y[i] = fy
+        b.to_y[i] = ty
+        b.first_y[i] = pixel_edge(fy, by < ay)
+        b.last_y[i] = pixel_edge(ty, by > ay)
+        b.target_y[i] = b.first_y[i] + (if by >= ay { 1.0f32 } else { 0.0f32 })
+        let spy = by - ay
+        b.step_y[i] = (1.0f32 / spy) * back
+        b.span_y[i] = spy * scale
+    }
+    b
+}
+
+priv fn LineBatch.raster_upright(b: LineBatch, i: u64, mut canvas: Vec<f32>, width: i32) {
+    let index = b.first_x[i].to_i32() + b.first_y[i].to_i32() * width
+    let last = b.last_x[i].to_i32() + b.last_y[i].to_i32() * width
+    let rows = std.f32.abs(b.first_y[i] - b.last_y[i]).to_i32()
+    let y = b.from_y[i]
+    let end = b.to_y[i]
+    let step = f32_copysign(1.0f32, end - y)
+    let down = if step < 0.0f32 { -width } else { width }
+    let x = fract_f32(b.from_x[i])
+    let target = b.target_y[i]
+    let r: i32 = 0i32
+    while r < rows {
+        cover_pixel(mut canvas, index, y - target, x)
+        index += down
+        y = target
+        target += step
+        r += 1i32
+    }
+    cover_pixel(mut canvas, last, y - end, x)
+}
+
+priv fn LineBatch.raster_slanted(b: LineBatch, i: u64, mut canvas: Vec<f32>, width: i32) {
+    let index = b.first_x[i].to_i32() + b.first_y[i].to_i32() * width
+    let last = b.last_x[i].to_i32() + b.last_y[i].to_i32() * width
+    let cols = std.f32.abs(b.first_x[i] - b.last_x[i])
+    let rows = std.f32.abs(b.first_y[i] - b.last_y[i])
+    let x0 = b.from_x[i]; let y0 = b.from_y[i]
+    let x1 = b.to_x[i]; let y1 = b.to_y[i]
+    let dx = b.span_x[i]; let dy = b.span_y[i]
+    let sx_raw = b.step_x[i]; let sy_raw = b.step_y[i]
+    let target_x = b.target_x[i]; let target_y = b.target_y[i]
+    let sign_x = f32_copysign(1.0f32, sx_raw)
+    let sign_y = f32_copysign(1.0f32, sy_raw)
+    let right = if sign_x < 0.0f32 { -1i32 } else { 1i32 }
+    let down = if sign_y < 0.0f32 { -width } else { width }
+    let next_x = sx_raw * (target_x - x0)
+    let next_y = sy_raw * (target_y - y0)
+    let step_x = std.f32.abs(sx_raw)
+    let step_y = std.f32.abs(sy_raw)
+    let x = x0; let y = y0
+    let steps = (cols + rows).to_i32()
+    let s: i32 = 0i32
+    while s < steps {
+        let here = index
+        let new_x = 0.0f32
+        let new_y = 0.0f32
+        if next_x < next_y {
+            new_x = target_x
+            new_y = next_x * dy + y0
+            next_x += step_x
+            target_x += sign_x
+            index += right
+        } else {
+            new_x = next_y * dx + x0
+            new_y = target_y
+            next_y += step_y
+            target_y += sign_y
+            index += down
+        }
+        cover_pixel(mut canvas, here, y - new_y, fract_f32((x + new_x) * 0.5f32))
+        x = new_x
+        y = new_y
+        s += 1i32
+    }
+    cover_pixel(mut canvas, last, y - y1, fract_f32((x + x1) * 0.5f32))
+}
+
+priv fn Pen.draw_lines_group(lines: [ [f32; 4] ], upright: bool, corner: [f32; 2], place: Place, turn: bool, mut canvas: Vec<f32>, width: i32) {
+    let n = lines.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let chunk = u64_min(OUTLINE_LANES, n - pos)
+        let sides: [[f32; 8]; 4] = [[0.0f32; 8]; 4]
+        for i in 0u64..chunk {
+            let line = lines[pos + i]
+            for k in 0u64..4u64 {
+                let src_k = if turn { k ^ 2u64 } else { k }
+                sides[k][i] = line[src_k]
+            }
+        }
+        let batch = LineBatch.build(sides, corner, place)
+        for i in 0u64..chunk {
+            if upright {
+                batch.raster_upright(i, mut canvas, width)
+            } else {
+                batch.raster_slanted(i, mut canvas, width)
+            }
+        }
+        pos += chunk
+    }
+}
+
+priv fn Pen.draw(mut pen: Pen, place: Place) -> Vec<u8> {
+    let w = place.metrics.width
+    let h = place.metrics.height
+    let total = w * h
+    if total == 0u64 { return Vec.new<u8>() }
+    let canvas = Vec.filled<f32>(total + 3u64, 0.0f32)
+    let corner: [f32; 2] = [pen.min_xy[0u64], pen.max_xy[1u64]]
+    let turn = pen.area > 0.0f32
+    Pen.draw_lines_group(pen.upright.view_of(), true, corner, place, turn, mut canvas, w.to_i32())
+    Pen.draw_lines_group(pen.slanted.view_of(), false, corner, place, turn, mut canvas, w.to_i32())
+
+    let mask = Vec.filled<u8>(total, 0u8)
+    let sum = 0.0f32
+    let level: u8 = 0u8
+    let pos: u64 = 0u64
+    while pos < total {
+        let chunk = u64_min(8u64, total - pos)
+        let bits: u32 = 0u32
+        for j in 0u64..chunk {
+            bits = bits | std.f32.to_bits(canvas[pos + j])
+        }
+        if bits == 0u32 {
+            for j in 0u64..chunk { mask[pos + j] = level }
+        } else {
+            for j in 0u64..chunk {
+                sum += canvas[pos + j]
+                let clamped = f32_min(std.f32.abs(sum) * 255.9f32, 255.0f32)
+                level = clamped.to_u8()
+                mask[pos + j] = level
+            }
+        }
+        pos += chunk
+    }
+    mask
+}
+
+// ---------------------------------------------------------------------------
+// TrueType `loca` + `glyf` Outline Decoder (Simple & Compound Glyphs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct GlyfXform {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+    f: f32
+}
+
+priv fn GlyfXform.identity() -> GlyfXform {
+    GlyfXform { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: 0.0f32, f: 0.0f32 }
+}
+
+priv fn GlyfXform.apply(t: GlyfXform, x: f32, y: f32) -> [f32; 2] {
+    [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f]
+}
+
+priv fn GlyfXform.combine(outer: GlyfXform, inner: GlyfXform) -> GlyfXform {
+    GlyfXform {
+        a: outer.a * inner.a + outer.c * inner.b
+        b: outer.b * inner.a + outer.d * inner.b
+        c: outer.a * inner.c + outer.c * inner.d
+        d: outer.b * inner.c + outer.d * inner.d
+        e: outer.a * inner.e + outer.c * inner.f + outer.e
+        f: outer.b * inner.e + outer.d * inner.f + outer.f
+    }
+}
+
+priv fn glyf_span(info: SfntInfo, bytes: [u8], gid: u16) -> Option<TableSpan> {
+    if gid >= info.num_glyphs || info.glyf.len == 0u64 || info.loca.len == 0u64 { return .None }
+    let idx = gid.to_u64()
+    let (s, e) = if info.index_to_loc_format == 0i16 {
+        let p = info.loca.offset + idx * 2u64
+        if p + 4u64 > info.loca.offset + info.loca.len { return .None }
+        (read_u16_be(bytes, p).to_u64() * 2u64, read_u16_be(bytes, p + 2u64).to_u64() * 2u64)
+    } else if info.index_to_loc_format == 1i16 {
+        let p = info.loca.offset + idx * 4u64
+        if p + 8u64 > info.loca.offset + info.loca.len { return .None }
+        (read_u32_be(bytes, p).to_u64(), read_u32_be(bytes, p + 4u64).to_u64())
+    } else {
+        return .None
+    }
+    if e <= s || e > info.glyf.len { return .None }
+    .Some(TableSpan { offset: info.glyf.offset + s, len: e - s })
+}
+
+priv fn emit_contour(mut pen: Pen, xs: [f32], ys: [f32], on_curve: [bool], start: u64, end_incl: u64) {
+    if end_incl < start { return }
+    let count = end_incl - start + 1u64
+    if count < 2u64 { return }
+    let first_on = on_curve[start]
+    let last_on = on_curve[end_incl]
+
+    let init_x = 0.0f32
+    let init_y = 0.0f32
+    let walk_from = start
+    let walk_to = end_incl
+    if first_on {
+        init_x = xs[start]; init_y = ys[start]
+        walk_from = start + 1u64
+    } else if last_on {
+        init_x = xs[end_incl]; init_y = ys[end_incl]
+        walk_from = start
+        walk_to = end_incl - 1u64
+    } else {
+        init_x = (xs[end_incl] + xs[start]) * 0.5f32
+        init_y = (ys[end_incl] + ys[start]) * 0.5f32
+        walk_from = start
+    }
+
+    pen.move_to(init_x, init_y)
+    let has_ctrl = false
+    let ctrl_x = 0.0f32
+    let ctrl_y = 0.0f32
+
+    let i = walk_from
+    while i <= walk_to {
+        let px = xs[i]
+        let py = ys[i]
+        if on_curve[i] {
+            if has_ctrl {
+                pen.quad_to(ctrl_x, ctrl_y, px, py)
+                has_ctrl = false
+            } else {
+                pen.line_to(px, py)
+            }
+        } else {
+            if has_ctrl {
+                let mx = (ctrl_x + px) * 0.5f32
+                let my = (ctrl_y + py) * 0.5f32
+                pen.quad_to(ctrl_x, ctrl_y, mx, my)
+            }
+            ctrl_x = px
+            ctrl_y = py
+            has_ctrl = true
+        }
+        i += 1u64
+    }
+    if has_ctrl {
+        pen.quad_to(ctrl_x, ctrl_y, init_x, init_y)
+    }
+    pen.close()
+}
+
+priv fn read_glyf_outline(info: SfntInfo, bytes: [u8], gid: u16, xform: GlyfXform, depth: u32, mut pen: Pen) {
+    if depth > OUTLINE_MAX_COMPOUND_DEPTH { return }
+    let span = match glyf_span(info, bytes, gid) {
+        .Some(s) => s
+        .None => return
+    }
+    if span.len < 10u64 { return }
+    let base = span.offset
+    let end = base + span.len
+    let num_contours = read_i16_be(bytes, base)
+
+    if num_contours > 0i16 {
+        let nc = num_contours.to_u64()
+        let ends_off = base + 10u64
+        if ends_off + nc * 2u64 + 2u64 > end { return }
+        let end_pts = Vec.with_capacity<u64>(nc)
+        let last_pt: u64 = 0u64
+        for ci in 0u64..nc {
+            let ep = read_u16_be(bytes, ends_off + ci * 2u64).to_u64()
+            if ci > 0u64 && ep < last_pt { return }
+            end_pts.push(ep)
+            last_pt = ep
+        }
+        let num_pts = last_pt + 1u64
+        if num_pts == 0u64 || num_pts > OUTLINE_MAX_POINTS { return }
+        let instr_len_off = ends_off + nc * 2u64
+        let instr_len = read_u16_be(bytes, instr_len_off).to_u64()
+        let pos = instr_len_off + 2u64 + instr_len
+        if pos > end { return }
+
+        // Read point flags
+        let flags = Vec.with_capacity<u8>(num_pts)
+        while flags.len() < num_pts {
+            if pos >= end { return }
+            let fl = bytes[pos]
+            pos += 1u64
+            flags.push(fl)
+            if (fl & 0x08u8) != 0u8 {
+                if pos >= end { return }
+                let rep = bytes[pos].to_u64()
+                pos += 1u64
+                for _r in 0u64..rep {
+                    if flags.len() < num_pts { flags.push(fl) }
+                }
+            }
+        }
+
+        // Read delta X coordinates
+        let raw_x = Vec.with_capacity<i32>(num_pts)
+        let cx: i32 = 0i32
+        for pi in 0u64..num_pts {
+            let fl = flags[pi]
+            if (fl & 0x02u8) != 0u8 {
+                if pos >= end { return }
+                let d = bytes[pos].to_i32()
+                pos += 1u64
+                cx += if (fl & 0x10u8) != 0u8 { d } else { -d }
+            } else if (fl & 0x10u8) == 0u8 {
+                if pos + 2u64 > end { return }
+                cx += read_i16_be(bytes, pos).to_i32()
+                pos += 2u64
+            }
+            raw_x.push(cx)
+        }
+
+        // Read delta Y coordinates
+        let raw_y = Vec.with_capacity<i32>(num_pts)
+        let cy: i32 = 0i32
+        for pi in 0u64..num_pts {
+            let fl = flags[pi]
+            if (fl & 0x04u8) != 0u8 {
+                if pos >= end { return }
+                let d = bytes[pos].to_i32()
+                pos += 1u64
+                cy += if (fl & 0x20u8) != 0u8 { d } else { -d }
+            } else if (fl & 0x20u8) == 0u8 {
+                if pos + 2u64 > end { return }
+                cy += read_i16_be(bytes, pos).to_i32()
+                pos += 2u64
+            }
+            raw_y.push(cy)
+        }
+
+        // Apply affine transform to points
+        let xs = Vec.with_capacity<f32>(num_pts)
+        let ys = Vec.with_capacity<f32>(num_pts)
+        let on_curve = Vec.with_capacity<bool>(num_pts)
+        for pi in 0u64..num_pts {
+            let pt = xform.apply(raw_x[pi].to_f32(), raw_y[pi].to_f32())
+            xs.push(pt[0u64])
+            ys.push(pt[1u64])
+            on_curve.push((flags[pi] & 0x01u8) != 0u8)
+        }
+
+        let c_start: u64 = 0u64
+        for ci in 0u64..nc {
+            let c_end = end_pts[ci]
+            if c_end < num_pts {
+                emit_contour(mut pen, xs.view_of(), ys.view_of(), on_curve.view_of(), c_start, c_end)
+            }
+            c_start = c_end + 1u64
+        }
+    } else if num_contours < 0i16 {
+        // Compound glyph
+        let pos = base + 10u64
+        loop {
+            if pos + 4u64 > end { break }
+            let flags = read_u16_be(bytes, pos)
+            let comp_gid = read_u16_be(bytes, pos + 2u64)
+            pos += 4u64
+            let dx = 0.0f32
+            let dy = 0.0f32
+            let args_xy = (flags & 0x0002u16) != 0u16
+            if (flags & 0x0001u16) != 0u16 {
+                if pos + 4u64 > end { break }
+                if args_xy {
+                    dx = read_i16_be(bytes, pos).to_f32()
+                    dy = read_i16_be(bytes, pos + 2u64).to_f32()
+                }
+                pos += 4u64
+            } else {
+                if pos + 2u64 > end { break }
+                if args_xy {
+                    dx = bytes[pos].to_i8().to_f32()
+                    dy = bytes[pos + 1u64].to_i8().to_f32()
+                }
+                pos += 2u64
+            }
+            let a = 1.0f32; let b = 0.0f32; let c = 0.0f32; let d = 1.0f32
+            if (flags & 0x0008u16) != 0u16 {
+                if pos + 2u64 > end { break }
+                let s = read_i16_be(bytes, pos).to_f32() / 16384.0f32
+                a = s; d = s
+                pos += 2u64
+            } else if (flags & 0x0040u16) != 0u16 {
+                if pos + 4u64 > end { break }
+                a = read_i16_be(bytes, pos).to_f32() / 16384.0f32
+                d = read_i16_be(bytes, pos + 2u64).to_f32() / 16384.0f32
+                pos += 4u64
+            } else if (flags & 0x0080u16) != 0u16 {
+                if pos + 8u64 > end { break }
+                a = read_i16_be(bytes, pos).to_f32() / 16384.0f32
+                b = read_i16_be(bytes, pos + 2u64).to_f32() / 16384.0f32
+                c = read_i16_be(bytes, pos + 4u64).to_f32() / 16384.0f32
+                d = read_i16_be(bytes, pos + 6u64).to_f32() / 16384.0f32
+                pos += 8u64
+            }
+            let child_xf = GlyfXform.combine(xform, GlyfXform { a, b, c, d, e: dx, f: dy })
+            read_glyf_outline(info, bytes, comp_gid, child_xf, depth + 1u32, mut pen)
+            if (flags & 0x0020u16) == 0u16 { break }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `Outlines` Rasterizer Interface
+// ---------------------------------------------------------------------------
+
+pub struct Outlines {
+    pub bytes: Vec<u8>
+    pub info: SfntInfo
+    pub units: f32
+}
+
+pub fn Outlines.new(move bytes: Vec<u8>, name: str) -> Outlines fails { UiError } {
+    let info = SfntInfo.parse(bytes.view_of(), name)?
+    let units = info.units_per_em.to_f32()
+    Outlines {
+        bytes
+        info
+        units
+    }
+}
+
+pub fn Outlines.count(o: Outlines) -> u16 {
+    o.info.num_glyphs
+}
+
+pub fn Outlines.index(o: Outlines, cp: u32) -> u16 {
+    o.info.glyph_index(o.bytes.view_of(), cp)
+}
+
+priv fn Outlines.build_pen(o: Outlines, id: u16) -> Pen {
+    let pen = Pen.new(o.units)
+    pen.glyph = .Some(id)
+    read_glyf_outline(o.info, o.bytes.view_of(), id, GlyfXform.identity(), 0u32, mut pen)
+    pen.measure()
+    pen
+}
+
+pub fn Outlines.metrics(o: Outlines, id: u16, px: f32) -> GlyphMetrics {
+    if px <= 0.0f32 { return GlyphMetrics.zero() }
+    let pen = o.build_pen(id)
+    pen.place(px / o.units).metrics
+}
+
+pub fn Outlines.mask(o: Outlines, id: u16, px: f32) -> (GlyphMetrics, Vec<u8>) {
+    if px <= 0.0f32 { return (GlyphMetrics.zero(), Vec.new<u8>()) }
+    let pen = o.build_pen(id)
+    let place = pen.place(px / o.units)
+    let mask = pen.draw(place)
+    (place.metrics, mask)
+}

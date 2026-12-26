@@ -1,0 +1,544 @@
+/// Multi-cascade directional sun shadow projection (`sun_near`, `sun_far`, `sun_wide[3]`),
+/// shimmer-free texel snapping, conservative frustum culling, static/dynamic split cache
+/// with two-frame hysteresis, and explicit refresh-reason attribution.
+/// Exact port of `crates/render/src/cascades.rs` & `distant_shadow.rs` (`f51dca77f`).
+namespace pe_render
+
+pub const CASCADE_DISTANT: u64       = 2u64
+pub const CASCADE_DETAIL: u64        = 2u64
+pub const CASCADE_LAYERS: u64        = 3u64
+pub const SUN_CASCADES: u64          = 5u64
+pub const DETAIL_CASCADE_INDEX: u64  = 4u64
+pub const DETAIL_WIDTH: f32          = 8.0f32
+pub const NEAR_DEFAULT_REACH: f32    = 118.0f32
+pub const FAR_DEFAULT_WIDTH: f32     = 148.0f32
+pub const DISTANT_WIDTHS: [f32; 2]   = [384.0f32, 1024.0f32]
+pub const CASCADE_DETAIL_TURNS: u32  = 8u32
+pub const CASCADE_SWAY_TURNS: u32    = 3u32
+pub const CASCADE_TURN_HARD: f32     = 0.5f32
+pub const CASCADE_TURN_SOFT: f32     = 1.0f32
+
+pub fn cascade_name(index: u64) -> str {
+    match index {
+        0u64 => "near"
+        1u64 => "far"
+        2u64 => "distant0"
+        3u64 => "distant1"
+        _    => "detail"
+    }
+}
+
+@deterministic
+priv fn round_f32(v: f32) -> f32 {
+    let fl = std.f32.floor(v)
+    if v - fl >= 0.5f32 { fl + 1.0f32 } else { fl }
+}
+
+/// Right-handed orthographic projection mapping `[near, far]` to WebGPU depth `[0, 1]`
+/// (matching `glam::Mat4::orthographic_rh`).
+@deterministic
+pub fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> pe_math.Mat4 {
+    let rml = 1.0f32 / (right - left)
+    let tmb = 1.0f32 / (top - bottom)
+    let fmn = 1.0f32 / (far - near)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(2.0f32 * rml, 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, 2.0f32 * tmb, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, -fmn, 0.0f32)
+        w_axis: pe_math.Vec4.new(-(right + left) * rml, -(top + bottom) * tmb, -near * fmn, 1.0f32)
+    }
+}
+
+/// Right-handed Reverse-Z orthographic projection (`near -> 1.0`, `far -> 0.0`) for
+/// Reverse-Z shadow cascades.
+@deterministic
+pub fn orthographic_reverse_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> pe_math.Mat4 {
+    let rml = 1.0f32 / (right - left)
+    let tmb = 1.0f32 / (top - bottom)
+    let fmn = 1.0f32 / (far - near)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(2.0f32 * rml, 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, 2.0f32 * tmb, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, fmn, 0.0f32)
+        w_axis: pe_math.Vec4.new(-(right + left) * rml, -(top + bottom) * tmb, far * fmn, 1.0f32)
+    }
+}
+
+/// Light-space orthonormal rotation matrix looking from `sun` toward the origin
+/// (matching `cascades.rs::light_basis`).
+@deterministic
+pub fn cascade_light_basis(sun: pe_math.Vec3) -> pe_math.Mat4 {
+    let up = if std.f32.abs(sun.y) > 0.992f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_y() }
+    pe_math.Mat4.look_at_rh(pe_math.Vec3.zero(), sun.neg(), up)
+}
+
+/// Depth reach of a distant cascade (`cascades.rs::reach`).
+@deterministic
+pub fn cascade_reach(width: f32) -> f32 {
+    width * 0.5f32 + 96.0f32
+}
+
+/// Centre of the detail cascade: half its width along the view, or focus when nearer
+/// (`cascades.rs::detail_center`).
+@deterministic
+pub fn cascade_detail_center(eye: pe_math.Vec3, focus: pe_math.Vec3) -> pe_math.Vec3 {
+    let ahead = focus.sub(eye)
+    let distance = ahead.length()
+    if distance < 1.0e-4f32 {
+        eye
+    } else {
+        let step = pe_math.f32_min(0.5f32 * DETAIL_WIDTH, distance) / distance
+        eye.add(ahead.scale(step))
+    }
+}
+
+/// Shimmer-free texel-snapped orthographic sun shadow matrix (`cascades.rs::matrix`),
+/// locking world-space translation to whole shadow texels (`pitch = width / res`).
+@deterministic
+pub fn cascade_matrix(center: pe_math.Vec3, sun: pe_math.Vec3, width: f32, res: u32, reach: f32) -> pe_math.Mat4 {
+    let basis = cascade_light_basis(sun)
+    let pitch = width / pe_math.f32_max(res.to_f32(), 1.0f32)
+    let q = basis.transform_point3(center)
+    let snapped_x = round_f32(q.x / pitch) * pitch
+    let snapped_y = round_f32(q.y / pitch) * pitch
+    let eye = pe_math.Vec3.new(snapped_x, snapped_y, q.z + reach)
+    let view = pe_math.Mat4.from_translation(eye.neg()).mul_mat4(basis)
+    let h = width * 0.5f32
+    orthographic_rh_zo(-h, h, -h, h, 0.01f32, 2.0f32 * reach + 11.0f32).mul_mat4(view)
+}
+
+/// Reverse-Z variant of the shimmer-free texel-snapped sun cascade matrix (`near -> 1`, `far -> 0`).
+@deterministic
+pub fn cascade_matrix_reverse_z(center: pe_math.Vec3, sun: pe_math.Vec3, width: f32, res: u32, reach: f32) -> pe_math.Mat4 {
+    let basis = cascade_light_basis(sun)
+    let pitch = width / pe_math.f32_max(res.to_f32(), 1.0f32)
+    let q = basis.transform_point3(center)
+    let snapped_x = round_f32(q.x / pitch) * pitch
+    let snapped_y = round_f32(q.y / pitch) * pitch
+    let eye = pe_math.Vec3.new(snapped_x, snapped_y, q.z + reach)
+    let view = pe_math.Mat4.from_translation(eye.neg()).mul_mat4(basis)
+    let h = width * 0.5f32
+    orthographic_reverse_rh(-h, h, -h, h, 0.01f32, 2.0f32 * reach + 11.0f32).mul_mat4(view)
+}
+
+/// Standard near/far pair shadow matrix (`lighting.rs::shadow_matrix`).
+@deterministic
+pub fn sun_shadow_matrix(center: pe_math.Vec3, sun: pe_math.Vec3, width: f32, res: u32) -> pe_math.Mat4 {
+    cascade_matrix(center, sun, width, res, NEAR_DEFAULT_REACH)
+}
+
+// ---------------------------------------------------------------------------
+// Orthographic Light-Space Frustum (`cascades.rs::Frustum`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct OrthoFrustum {
+    pub clip: pe_math.Mat4
+    pub abs_x: pe_math.Vec3
+    pub abs_y: pe_math.Vec3
+    pub abs_z: pe_math.Vec3
+    pub row_len: pe_math.Vec3
+    pub active: bool
+    pub calm: bool
+}
+
+pub fn OrthoFrustum.inactive() -> OrthoFrustum {
+    OrthoFrustum {
+        clip: pe_math.Mat4.identity()
+        abs_x: pe_math.Vec3.zero()
+        abs_y: pe_math.Vec3.zero()
+        abs_z: pe_math.Vec3.zero()
+        row_len: pe_math.Vec3.zero()
+        active: false
+        calm: false
+    }
+}
+
+@deterministic
+pub fn OrthoFrustum.from_clip(clip: pe_math.Mat4) -> OrthoFrustum {
+    let r0 = pe_math.Vec3.new(clip.x_axis.x, clip.y_axis.x, clip.z_axis.x)
+    let r1 = pe_math.Vec3.new(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y)
+    let r2 = pe_math.Vec3.new(clip.x_axis.z, clip.y_axis.z, clip.z_axis.z)
+    OrthoFrustum {
+        clip
+        abs_x: pe_math.Vec3.new(std.f32.abs(clip.x_axis.x), std.f32.abs(clip.x_axis.y), std.f32.abs(clip.x_axis.z))
+        abs_y: pe_math.Vec3.new(std.f32.abs(clip.y_axis.x), std.f32.abs(clip.y_axis.y), std.f32.abs(clip.y_axis.z))
+        abs_z: pe_math.Vec3.new(std.f32.abs(clip.z_axis.x), std.f32.abs(clip.z_axis.y), std.f32.abs(clip.z_axis.z))
+        row_len: pe_math.Vec3.new(r0.length(), r1.length(), r2.length())
+        active: true
+        calm: false
+    }
+}
+
+@deterministic
+pub fn OrthoFrustum.intersects_aabb(f: OrthoFrustum, lo: pe_math.Vec3, hi: pe_math.Vec3, pad: f32) -> bool {
+    if !f.active || lo.x > hi.x { return false }
+    let c = lo.add(hi).scale(0.5f32)
+    let e = hi.sub(lo).scale(0.5f32).add(pe_math.Vec3.splat(pad))
+    let p = f.clip.transform_point3(c)
+    let d = f.abs_x.scale(e.x).add(f.abs_y.scale(e.y)).add(f.abs_z.scale(e.z))
+    std.f32.abs(p.x) <= 1.0f32 + d.x
+        && std.f32.abs(p.y) <= 1.0f32 + d.y
+        && p.z + d.z >= 0.0f32
+        && p.z - d.z <= 1.0f32
+}
+
+@deterministic
+pub fn OrthoFrustum.reaches_aabb(f: OrthoFrustum, lo: pe_math.Vec3, hi: pe_math.Vec3) -> bool {
+    if !f.active { return false }
+    let e = hi.sub(lo).scale(0.5f32)
+    let p = f.clip.transform_point3(lo.add(hi).scale(0.5f32))
+    let d = f.abs_x.scale(e.x).add(f.abs_y.scale(e.y)).add(f.abs_z.scale(e.z))
+    std.f32.abs(p.x) <= 1.0f32 + d.x && std.f32.abs(p.y) <= 1.0f32 + d.y && p.z - d.z <= 1.0f32
+}
+
+@deterministic
+pub fn OrthoFrustum.intersects_sphere(f: OrthoFrustum, center: pe_math.Vec3, radius: f32) -> bool {
+    if !f.active { return false }
+    let p = f.clip.transform_point3(center)
+    let d = f.row_len.scale(pe_math.f32_max(radius, 0.0f32))
+    std.f32.abs(p.x) <= 1.0f32 + d.x
+        && std.f32.abs(p.y) <= 1.0f32 + d.y
+        && p.z + d.z >= 0.0f32
+        && p.z - d.z <= 1.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Cascade Plan, Held / Near Views, and Static/Dynamic Split Cache
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CascadePlan {
+    pub distant: u32
+    pub interval: [u32; 2]
+    pub blocker_taps: u32
+    pub filter_taps: u32
+    pub detail: bool
+}
+
+pub fn CascadePlan.new(compact: bool, offline: bool, cascades: bool, soft: bool) -> CascadePlan {
+    let distant: u32 = if !cascades { 0u32 } else if compact { 1u32 } else { 2u32 }
+    let (bt, ft) = if !soft || compact {
+        (0u32, 0u32)
+    } else if offline {
+        (16u32, 24u32)
+    } else {
+        (8u32, 12u32)
+    }
+    let interval: [u32; 2] = if offline {
+        [1u32, 1u32]
+    } else if compact {
+        [3u32, 3u32]
+    } else {
+        [2u32, 4u32]
+    }
+    CascadePlan { distant, interval, blocker_taps: bt, filter_taps: ft, detail: !compact }
+}
+
+pub fn CascadePlan.count(p: CascadePlan) -> u32 {
+    2u32 + p.distant
+}
+
+pub fn CascadePlan.due(p: CascadePlan, layer: u32, frame: u32, fresh: bool) -> bool {
+    layer < p.distant && (fresh || ((frame + layer) % p.interval[layer.to_u64()]) == 0u32)
+}
+
+pub fn CascadePlan.reach(p: CascadePlan) -> f32 {
+    if p.distant == 0u32 { 74.0f32 } else { DISTANT_WIDTHS[(p.distant - 1u32).to_u64()] * 0.5f32 }
+}
+
+/// Held distant cascade view that resists single-frame jitter (`cascades.rs::Held`).
+@derive(Copy, Eq, Show)
+pub struct HeldCascade {
+    pub center: pe_math.Vec3
+    pub sun: pe_math.Vec3
+}
+
+@deterministic
+pub fn HeldCascade.next(held: Option<HeldCascade>, now: HeldCascade, width: f32, side: u32, turn: bool) -> Option<HeldCascade> {
+    let .Some(old) = held else { return .Some(now) }
+    let texels = old.sun.distance(now.sun) * 0.5f32 * side.to_f32()
+    let away = old.center.distance(now.center) * 128.0f32 / width
+    if !turn && texels <= 4.0f32 && away <= 4.0f32 {
+        return .None
+    }
+    if texels <= 1.0f32 && away <= 1.0f32 { .Some(old) } else { .Some(now) }
+}
+
+/// Corner-anchored near/far/detail cascade view (`cascades.rs::Near`).
+@derive(Copy, Eq, Show)
+pub struct NearCascade {
+    pub center: pe_math.Vec3
+    pub sun: pe_math.Vec3
+    pub width: f32
+    pub grid: pe_math.Vec3
+    pub draws: u32
+    pub lasts: bool
+}
+
+pub fn NearCascade.new(center: pe_math.Vec3, sun: pe_math.Vec3, width: f32) -> NearCascade {
+    NearCascade { center, sun, width, grid: pe_math.Vec3.zero(), draws: 0u32, lasts: false }
+}
+
+@deterministic
+priv fn mat4_transpose_3x3_mul(m: pe_math.Mat4, v: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        (m.x_axis.x * v.x + m.x_axis.y * v.y) + m.x_axis.z * v.z,
+        (m.y_axis.x * v.x + m.y_axis.y * v.y) + m.y_axis.z * v.z,
+        (m.z_axis.x * v.x + m.z_axis.y * v.y) + m.z_axis.z * v.z,
+    )
+}
+
+@deterministic
+priv fn mat4_mul_vec3_dir(m: pe_math.Mat4, v: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        (m.x_axis.x * v.x + m.y_axis.x * v.y) + m.z_axis.x * v.z,
+        (m.x_axis.y * v.x + m.y_axis.y * v.y) + m.z_axis.y * v.z,
+        (m.x_axis.z * v.x + m.y_axis.z * v.y) + m.z_axis.z * v.z,
+    )
+}
+
+@deterministic
+pub fn NearCascade.corner(n: NearCascade, point: pe_math.Vec3, side: u32) -> pe_math.Vec3 {
+    let pitch = n.width / pe_math.f32_max(side.to_f32(), 1.0f32)
+    let basis = cascade_light_basis(n.sun)
+    let q = mat4_mul_vec3_dir(basis, point.sub(n.grid))
+    let snapped = pe_math.Vec3.new(round_f32(q.x / pitch) * pitch, round_f32(q.y / pitch) * pitch, q.z)
+    n.grid.add(mat4_transpose_3x3_mul(basis, snapped))
+}
+
+@deterministic
+pub fn NearCascade.next(n: NearCascade, now: NearCascade, side: u32, soft: bool, wait: bool) -> NearCascade {
+    let turned = n.sun.distance(now.sun) * 0.5f32 * side.to_f32()
+    let base_turn = if soft { CASCADE_TURN_SOFT } else { CASCADE_TURN_HARD }
+    let most = base_turn * (if wait { 1.5f32 } else { 1.0f32 })
+    if turned <= most
+        && n.center.distance(now.center) <= n.width / 128.0f32
+        && std.f32.abs(now.width - n.width) <= n.width / 32.0f32
+    {
+        return NearCascade {
+            center: n.center, sun: n.sun, width: n.width, grid: n.grid
+            draws: n.draws + 1u32, lasts: n.lasts
+        }
+    }
+    let grid = if n.sun == now.sun { n.grid } else { n.corner(now.center, side) }
+    NearCascade {
+        center: now.center, sun: now.sun, width: now.width, grid
+        draws: 0u32, lasts: n.draws > 0u32
+    }
+}
+
+@deterministic
+pub fn NearCascade.clip(n: NearCascade, side: u32) -> pe_math.Mat4 {
+    if n.grid == pe_math.Vec3.zero() {
+        cascade_matrix(n.center, n.sun, n.width, side, NEAR_DEFAULT_REACH)
+    } else {
+        cascade_matrix(n.center.sub(n.grid), n.sun, n.width, side, NEAR_DEFAULT_REACH)
+            .mul_mat4(pe_math.Mat4.from_translation(n.grid.neg()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dirty-State Static/Dynamic Split Cache (`cascades.rs::CascadeCache`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct StaticKey {
+    pub clip_bits: [u32; 16]
+    pub sun_bits: [u32; 3]
+    pub scene_gen: u64
+    pub hash: u64
+    pub count: u32
+}
+
+pub fn StaticKey.new(clip: pe_math.Mat4, sun: pe_math.Vec3, scene_gen: u64, hash: u64, count: u32) -> StaticKey {
+    let cols = clip.to_cols_array()
+    let cb: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 { cb[i] = std.f32.to_bits(cols[i]) }
+    StaticKey {
+        clip_bits: cb
+        sun_bits: [std.f32.to_bits(sun.x), std.f32.to_bits(sun.y), std.f32.to_bits(sun.z)]
+        scene_gen, hash, count
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynamicKey {
+    pub hash: u64
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum CascadeAction {
+    Skip
+    Full
+    BuildStaticAndCompose
+    ComposeOverStatic
+}
+
+pub fn CascadeAction.draws_static(a: CascadeAction) -> bool {
+    match a { .Full | .BuildStaticAndCompose => true, .Skip | .ComposeOverStatic => false }
+}
+
+pub fn CascadeAction.draws_dynamic(a: CascadeAction) -> bool {
+    a != .Skip
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefreshReason {
+    Unchanged
+    CadenceHold
+    ColdStart
+    CutOrReset
+    OfflineFull
+    SunMoved
+    CameraMoved
+    SceneOrPageChanged
+    StaticCastersChanged
+    DynamicCastersChanged
+    WindInvalidated
+    CadencePolicy
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub struct CascadeCache {
+    pub live_static: Option<StaticKey>
+    pub live_dynamic: Option<DynamicKey>
+    pub cached_static: Option<StaticKey>
+    pub has_static_texture: bool
+    pub since: u32
+    pub static_since: u32
+    pub live_places: u64
+    pub invalidated_by_scene: bool
+}
+
+pub fn CascadeCache.new() -> CascadeCache {
+    CascadeCache {
+        live_static: .None, live_dynamic: .None, cached_static: .None
+        has_static_texture: false, since: 0u32, static_since: 0u32
+        live_places: 0u64, invalidated_by_scene: false
+    }
+}
+
+pub fn CascadeCache.invalidate(mut c: CascadeCache) {
+    c.live_static = .None
+    c.live_dynamic = .None
+    c.cached_static = .None
+    c.invalidated_by_scene = true
+}
+
+pub fn CascadeCache.release_static(mut c: CascadeCache) {
+    c.cached_static = .None
+    c.has_static_texture = false
+}
+
+pub fn CascadeCache.decide(
+    mut c: CascadeCache,
+    static_key: StaticKey,
+    dynamic_key: DynamicKey,
+    force_full: bool,
+    allow_static_cache: bool,
+    held: bool,
+) -> CascadeAction {
+    if force_full || c.live_static is .None {
+        c.live_static = .Some(static_key)
+        c.live_dynamic = .Some(dynamic_key)
+        if force_full || c.cached_static != .Some(static_key) {
+            c.cached_static = .None
+        }
+        return .Full
+    }
+    if c.live_static == .Some(static_key) && c.live_dynamic == .Some(dynamic_key) {
+        return .Skip
+    }
+    if c.live_static == .Some(static_key) {
+        c.live_dynamic = .Some(dynamic_key)
+        if allow_static_cache && static_key.count > 0u32 {
+            if c.cached_static == .Some(static_key) && c.has_static_texture {
+                return .ComposeOverStatic
+            }
+            c.has_static_texture = true
+            c.cached_static = .Some(static_key)
+            return .BuildStaticAndCompose
+        }
+        return .Full
+    }
+    if allow_static_cache && static_key.count > 0u32
+        && c.cached_static == .Some(static_key) && c.has_static_texture
+    {
+        c.live_static = .Some(static_key)
+        c.live_dynamic = .Some(dynamic_key)
+        return .ComposeOverStatic
+    }
+    if held && allow_static_cache && static_key.count > 0u32 && dynamic_key.count > 0u32 {
+        c.live_static = .Some(static_key)
+        c.live_dynamic = .Some(dynamic_key)
+        c.cached_static = .Some(static_key)
+        c.has_static_texture = true
+        return .BuildStaticAndCompose
+    }
+    c.live_static = .Some(static_key)
+    c.live_dynamic = .Some(dynamic_key)
+    c.cached_static = .None
+    .Full
+}
+
+/// Computes the 5-cascade sun clip set (`sun_near`, `sun_far`, `sun_wide[0..3]`) plus
+/// texel pitch, depth span, and PCSS soft penumbra parameters (`soft`).
+@derive(Copy)
+pub struct SunCascadeSet {
+    pub sun_near: pe_math.Mat4
+    pub sun_far: pe_math.Mat4
+    pub sun_wide: [pe_math.Mat4; 3]
+    pub cascade_pitch: simd<f32, 4>
+    pub cascade_depth: simd<f32, 4>
+    pub soft: simd<f32, 4>
+    pub cascade_mid: simd<f32, 4>
+    pub frustums: [OrthoFrustum; 5]
+}
+
+@deterministic
+pub fn build_sun_cascade_set(
+    eye: pe_math.Vec3,
+    focus: pe_math.Vec3,
+    sun_dir: pe_math.Vec3,
+    near_width: f32,
+    side: u32,
+    distant_side: u32,
+    penumbra_per_m: f32,
+) -> SunCascadeSet {
+    let sun = sun_dir.normalize()
+    let m_near = cascade_matrix(focus, sun, near_width, side, NEAR_DEFAULT_REACH)
+    let m_far = cascade_matrix(focus, sun, FAR_DEFAULT_WIDTH, side, NEAR_DEFAULT_REACH)
+    let r0 = cascade_reach(DISTANT_WIDTHS[0u64])
+    let r1 = cascade_reach(DISTANT_WIDTHS[1u64])
+    let m_d0 = cascade_matrix(focus, sun, DISTANT_WIDTHS[0u64], distant_side, r0)
+    let m_d1 = cascade_matrix(focus, sun, DISTANT_WIDTHS[1u64], distant_side, r1)
+    let det_c = cascade_detail_center(eye, focus)
+    let m_det = cascade_matrix(det_c, sun, DETAIL_WIDTH, distant_side, NEAR_DEFAULT_REACH)
+
+    let sf = pe_math.f32_max(side.to_f32(), 1.0f32)
+    let df = pe_math.f32_max(distant_side.to_f32(), 1.0f32)
+    let pitch = f32x4(near_width / sf, FAR_DEFAULT_WIDTH / sf, DISTANT_WIDTHS[0u64] / df, DISTANT_WIDTHS[1u64] / df)
+    let depth = f32x4(2.0f32 * NEAR_DEFAULT_REACH + 11.0f32, 2.0f32 * NEAR_DEFAULT_REACH + 11.0f32, 2.0f32 * r0 + 11.0f32, 2.0f32 * r1 + 11.0f32)
+    let soft = f32x4(penumbra_per_m, 0.35f32, 0.85f32, DETAIL_WIDTH / df)
+    let mid = f32x4(0.5f32, 0.5f32, 0.5f32, 0.5f32)
+
+    SunCascadeSet {
+        sun_near: m_near
+        sun_far: m_far
+        sun_wide: [m_d0, m_d1, m_det]
+        cascade_pitch: pitch
+        cascade_depth: depth
+        soft
+        cascade_mid: mid
+        frustums: [
+            OrthoFrustum.from_clip(m_near),
+            OrthoFrustum.from_clip(m_far),
+            OrthoFrustum.from_clip(m_d0),
+            OrthoFrustum.from_clip(m_d1),
+            OrthoFrustum.from_clip(m_det),
+        ]
+    }
+}

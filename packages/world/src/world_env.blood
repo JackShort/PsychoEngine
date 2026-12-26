@@ -1,0 +1,1024 @@
+/// Pure-Venom world environment & lighting: climate/atmosphere/clouds/solar optics,
+/// HDR display grading transforms (Film/Neutral/Linear + extended headroom + sRGB OETF +
+/// thin-lens camera optics), illumination sources, IES LM-63 Type-C photometric profile
+/// parser & spherical sampler, box-projected reflection probes, shading BRDF slabs
+/// (CoatSlab/SheenSlab/Family), ground cover surfaces, and terrain column surface sampling.
+///
+/// 1:1 parity port of `crates/world/src/{climate/*,grading,illumination,light_profile,
+/// reflections,shading,terrain_surface,ground}.rs` (`f51dca77f`).
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Climate, Atmosphere, Clouds & Solar Optics (`climate.rs`, `climate/{clouds,light}.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CLIMATE_MAX_VOLUMES: u64 = 64u64
+pub const CLIMATE_MAX_SCENE_VOLUMES: u64 = 4096u64
+pub const CLIMATE_WAVELENGTHS_NM: [f32; 3] = [650.0f32, 550.0f32, 450.0f32]
+pub const CLIMATE_LUX_PER_UNIT: f32 = 25000.0f32
+
+@derive(Copy, Eq, Show)
+pub enum AtmosphereMedium {
+    Fog
+    Haze
+    Mist
+    Dust
+    Smoke
+}
+
+pub struct AtmosphereVolume {
+    pub id: str
+    pub medium: AtmosphereMedium
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub density: f32
+    pub extinction: f32
+    pub albedo: [f32; 3]
+    pub falloff: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CloudShadows {
+    pub strength: f32
+    pub softness: f32
+    pub scale_m: f32
+}
+
+pub fn CloudShadows.default() -> CloudShadows {
+    CloudShadows { strength: 0.45f32, softness: 0.35f32, scale_m: 1200.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CloudLayer {
+    pub coverage: f32
+    pub altitude_m: f32
+    pub thickness_m: f32
+    pub density: f32
+    pub wind_x: f32
+    pub wind_z: f32
+    pub shadows: CloudShadows
+}
+
+pub fn CloudLayer.default() -> CloudLayer {
+    CloudLayer {
+        coverage: 0.35f32
+        altitude_m: 1800.0f32
+        thickness_m: 600.0f32
+        density: 0.6f32
+        wind_x: 6.0f32
+        wind_z: 2.0f32
+        shadows: CloudShadows.default()
+    }
+}
+
+pub struct AtmosphereOptics {
+    pub planet_radius_m: f32
+    pub top_m: f32
+    pub sea_level_m: f32
+    pub molecular_height_m: f32
+    pub aerosol_height_m: f32
+    pub aerosol_depth: f32
+    pub aerosol_g: f32
+    pub aerosol_albedo: f32
+    pub ozone: f32
+    pub ground_albedo: [f32; 3]
+    pub solar_rgb: [f32; 3]
+    pub moon_rgb: [f32; 3]
+    pub moon_lux: f32
+    pub night_gain: f32
+    pub dark_exposure_stops: f32
+    pub fog_height_m: f32
+    pub orbit_period_s: f32
+    pub orbit_axis: [f32; 3]
+}
+
+pub fn AtmosphereOptics.default() -> AtmosphereOptics {
+    AtmosphereOptics {
+        planet_radius_m: 6_371_000.0f32
+        top_m: 100_000.0f32
+        sea_level_m: 0.0f32
+        molecular_height_m: 8000.0f32
+        aerosol_height_m: 1200.0f32
+        aerosol_depth: 0.082f32
+        aerosol_g: 0.76f32
+        aerosol_albedo: 0.91f32
+        ozone: 1.0f32
+        ground_albedo: [0.17f32, 0.19f32, 0.14f32]
+        solar_rgb: [1.0f32, 0.98f32, 0.95f32]
+        moon_rgb: [0.66f32, 0.79f32, 1.0f32]
+        moon_lux: 0.25f32
+        night_gain: 18000.0f32
+        dark_exposure_stops: 2.65f32
+        fog_height_m: 14.0f32
+        orbit_period_s: 0.0f32
+        orbit_axis: [0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+@deterministic
+pub fn valid_climate_direction(d: [f32; 3]) -> bool {
+    let ok = std.f32.abs(d[0u64]) <= 5.0f32 && std.f32.abs(d[1u64]) <= 5.0f32 && std.f32.abs(d[2u64]) <= 5.0f32
+    let len2 = d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]
+    ok && len2 >= 1e-8f32
+}
+
+@deterministic
+pub fn AtmosphereOptics.validate(o: AtmosphereOptics) -> Result<(), str> {
+    if o.planet_radius_m < 1_000_000.0f32 || o.planet_radius_m > 100_000_000.0f32
+        || o.top_m < 45_000.0f32 || o.top_m > 200_000.0f32
+        || o.molecular_height_m < 1000.0f32 || o.molecular_height_m > 20000.0f32
+        || o.aerosol_height_m < 100.0f32 || o.aerosol_height_m > 10000.0f32
+        || o.aerosol_depth < 0.0f32 || o.aerosol_depth > 2.0f32
+        || o.aerosol_g < -0.8f32 || o.aerosol_g > 0.93f32
+        || o.aerosol_albedo < 0.0f32 || o.aerosol_albedo > 1.0f32
+        || o.ozone < 0.0f32 || o.ozone > 4.0f32
+        || o.fog_height_m < 0.2f32 || o.fog_height_m > 4000.0f32
+        || !valid_climate_direction(o.orbit_axis)
+    {
+        return .Err("atmosphere.optics parameter out of range")
+    }
+    .Ok(())
+}
+
+/// Evaluates Beer-Lambert optical transmittance between two points through exponential
+/// height fog + local atmosphere volumes (`climate.rs::Atmosphere::visibility`).
+@deterministic
+pub fn atmosphere_visibility(
+    from: pe_math.Vec3,
+    to: pe_math.Vec3,
+    base_fog_density: f32,
+    fog_height_m: f32,
+    volumes: [AtmosphereVolume],
+) -> f32 {
+    let seg = to.sub(from)
+    let dist = seg.length()
+    if dist <= 1e-5f32 { return 1.0f32 }
+    let avg_y = pe_math.f32_max((from.y + to.y) * 0.5f32, 0.0f32)
+    let h_scale = pe_math.f32_max(fog_height_m, 0.2f32)
+    let tau = pe_math.f32_max(base_fog_density, 0.0f32) * std.f32.exp(-avg_y / h_scale) * dist
+    let mid = from.add(to).scale(0.5f32)
+    for i in 0u64..volumes.len() {
+        let v = volumes[i]
+        let dx = pe_math.f32_max(std.f32.abs(mid.x - v.center[0u64]) - v.half_extents[0u64], 0.0f32)
+        let dy = pe_math.f32_max(std.f32.abs(mid.y - v.center[1u64]) - v.half_extents[1u64], 0.0f32)
+        let dz = pe_math.f32_max(std.f32.abs(mid.z - v.center[2u64]) - v.half_extents[2u64], 0.0f32)
+        let out_d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if out_d < pe_math.f32_max(v.falloff, 1e-4f32) {
+            let w = if v.falloff <= 1e-4f32 { 1.0f32 } else { 1.0f32 - out_d / v.falloff }
+            tau += pe_math.f32_max(v.density * v.extinction, 0.0f32) * w * dist
+        }
+    }
+    pe_math.f32_clamp(std.f32.exp(-tau), 0.0f32, 1.0f32)
+}
+
+/// Evaluates Rayleigh + Mie + Ozone transmittance along a sun elevation angle (`climate/light.rs`).
+@deterministic
+pub fn solar_transmittance_rgb(o: AtmosphereOptics, sun_elevation_rad: f32) -> [f32; 3] {
+    let sin_el = pe_math.f32_clamp(std.f32.sin(sun_elevation_rad), 0.02f32, 1.0f32)
+    // Kasten-Young air mass approximation
+    let air_mass = 1.0f32 / (sin_el + 0.15f32 * std.f32.pow(sun_elevation_rad * (180.0f32 / pe_math.PI_F32) + 3.885f32, -1.253f32))
+    let am = pe_math.f32_clamp(air_mass, 1.0f32, 38.0f32)
+    // Rayleigh optical depth at [650, 550, 450] nm + aerosol + Chappuis ozone band
+    let beta_r: [f32; 3] = [0.050f32, 0.098f32, 0.220f32]
+    let beta_oz: [f32; 3] = [0.018f32 * o.ozone, 0.032f32 * o.ozone, 0.002f32 * o.ozone]
+    let out: [f32; 3] = [0.0f32; 3]
+    for c in 0u64..3u64 {
+        let tau = (beta_r[c] + o.aerosol_depth + beta_oz[c]) * am
+        out[c] = o.solar_rgb[c] * std.f32.exp(-tau)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HDR Display Grading Transforms (`crates/world/src/grading.rs`)
+// ---------------------------------------------------------------------------
+
+pub const GRADE_FILM_KNEE: f32 = 0.48f32
+pub const GRADE_NEUTRAL_KNEE: f32 = 0.72f32
+pub const GRADE_MAX_HEADROOM: f32 = 64.0f32
+
+@derive(Copy, Eq, Show)
+pub enum GradeCurve {
+    Film
+    Neutral
+    Linear
+}
+
+@derive(Copy, Eq, Show)
+pub struct AutoExposure {
+    pub key: f32
+    pub min_exposure: f32
+    pub max_exposure: f32
+    pub speed: f32
+}
+
+pub fn AutoExposure.default() -> AutoExposure {
+    AutoExposure { key: 0.18f32, min_exposure: 0.25f32, max_exposure: 4.0f32, speed: 2.2f32 }
+}
+
+@deterministic
+pub fn AutoExposure.validate(ae: AutoExposure) -> Result<(), str> {
+    if ae.key < 0.02f32 || ae.key > 1.0f32
+        || ae.min_exposure < 0.01f32 || ae.min_exposure > 16.0f32
+        || ae.max_exposure < 0.01f32 || ae.max_exposure > 64.0f32
+        || ae.min_exposure > ae.max_exposure
+        || ae.speed < 0.05f32 || ae.speed > 30.0f32
+    {
+        return .Err("autoExposure parameters out of range")
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionBlurConfig {
+    pub shutter_angle: f32
+    pub max_radius_px: f32
+}
+
+pub fn MotionBlurConfig.default() -> MotionBlurConfig {
+    MotionBlurConfig { shutter_angle: 180.0f32, max_radius_px: 24.0f32 }
+}
+
+pub struct Grade {
+    pub curve: GradeCurve
+    pub stops: f32
+    pub white_balance: [f32; 3]
+    pub contrast: f32
+    pub saturation: f32
+    pub lift: [f32; 3]
+    pub gain: [f32; 3]
+    pub gamma: f32
+    pub vignette: f32
+    pub bloom: f32
+    pub bloom_threshold: f32
+    pub sharpen: f32
+    pub grain: f32
+    pub auto_exposure: Option<AutoExposure>
+    pub motion_blur: Option<MotionBlurConfig>
+}
+
+pub fn Grade.default() -> Grade {
+    Grade {
+        curve: .Film
+        stops: 0.0f32
+        white_balance: [1.0f32, 1.0f32, 1.0f32]
+        contrast: 1.0f32
+        saturation: 1.0f32
+        lift: [0.0f32, 0.0f32, 0.0f32]
+        gain: [1.0f32, 1.0f32, 1.0f32]
+        gamma: 1.0f32
+        vignette: 0.0f32
+        bloom: 0.0f32
+        bloom_threshold: 1.0f32
+        sharpen: 0.234f32
+        grain: 1.0f32
+        auto_exposure: .None
+        motion_blur: .None
+    }
+}
+
+pub struct GradeTransform {
+    pub params: [pe_math.Vec4; 5]
+}
+
+@inline
+@deterministic
+pub fn grade_luma(rgb: pe_math.Vec3) -> f32 {
+    rgb.x * 0.2126f32 + rgb.y * 0.7152f32 + rgb.z * 0.0722f32
+}
+
+@inline
+@deterministic
+pub fn grade_srgb_extended(v0: f32) -> f32 {
+    let v = pe_math.f32_max(v0, 0.0f32)
+    if v <= 0.0031308f32 {
+        12.92f32 * v
+    } else {
+        1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+@inline
+@deterministic
+pub fn grade_srgb(v: f32) -> f32 {
+    grade_srgb_extended(pe_math.f32_clamp(v, 0.0f32, 1.0f32))
+}
+
+@inline
+@deterministic
+pub fn grade_film_highlight(raw: f32, headroom: f32) -> f32 {
+    let e = pe_math.f32_max(raw - GRADE_FILM_KNEE, 0.0f32)
+    let t = e / (e + 0.5f32 * headroom)
+    t * t
+}
+
+@deterministic
+pub fn Grade.compile(g: Grade) -> GradeTransform {
+    let film = g.curve == .Film
+    let code: f32 = match g.curve { .Film => 0.0f32, .Neutral => 1.0f32, .Linear => 2.0f32 }
+    let mul = std.f32.pow(2.0f32, g.stops) * (if film { 0.87f32 } else { 1.0f32 })
+    let sat = g.saturation * (if film { 1.018f32 } else { 1.0f32 })
+    let ae_flag: f32 = if g.auto_exposure is .Some(_) { 1.0f32 } else { 0.0f32 }
+    GradeTransform {
+        params: [
+            pe_math.Vec4.new(g.white_balance[0u64] * mul, g.white_balance[1u64] * mul, g.white_balance[2u64] * mul, code),
+            pe_math.Vec4.new(g.gain[0u64], g.gain[1u64], g.gain[2u64], sat),
+            pe_math.Vec4.new(g.lift[0u64], g.lift[1u64], g.lift[2u64], 1.0f32 / pe_math.f32_max(g.gamma, 1e-4f32)),
+            pe_math.Vec4.new(g.vignette, g.sharpen, g.bloom, g.bloom_threshold),
+            pe_math.Vec4.new(g.grain, g.contrast, ae_flag, 0.0f32),
+        ]
+    }
+}
+
+@deterministic
+pub fn GradeTransform.with_headroom(gt0: GradeTransform, headroom: f32) -> GradeTransform {
+    let p4 = gt0.params[4u64]
+    let hr = if headroom > 1.0f32 { pe_math.f32_min(headroom, GRADE_MAX_HEADROOM) } else { 0.0f32 }
+    GradeTransform {
+        params: [
+            gt0.params[0u64],
+            gt0.params[1u64],
+            gt0.params[2u64],
+            gt0.params[3u64],
+            pe_math.Vec4.new(p4.x, p4.y, p4.z, hr),
+        ]
+    }
+}
+
+/// Exact reference HDR display transform matching `crates/world/src/grading.rs::Transform::apply`.
+@deterministic
+pub fn GradeTransform.apply(gt: GradeTransform, hdr: pe_math.Vec3, exposure: f32, r2: f32) -> pe_math.Vec3 {
+    let balance = gt.params[0u64]
+    let gain = gt.params[1u64]
+    let lift = gt.params[2u64]
+    let opt = gt.params[3u64]
+    let fin = gt.params[4u64]
+
+    let vignette = 1.0f32 - opt.x * (0.654f32 * r2 * r2 + 0.11f32 * r2)
+    let ev = exposure * vignette
+    let raw = pe_math.Vec3.new(
+        pe_math.f32_max(hdr.x * ev * balance.x, 0.0f32),
+        pe_math.f32_max(hdr.y * ev * balance.y, 0.0f32),
+        pe_math.f32_max(hdr.z * ev * balance.z, 0.0f32),
+    )
+    let hdr_out = fin.w > 1.0f32
+    let peak_out = if hdr_out { fin.w } else { 1.0f32 }
+
+    let mapped = if balance.w == 0.0f32 {
+        let fx = (raw.x * (2.51f32 * raw.x + 0.03f32)) / (raw.x * (2.43f32 * raw.x + 0.59f32) + 0.14f32)
+        let fy = (raw.y * (2.51f32 * raw.y + 0.03f32)) / (raw.y * (2.43f32 * raw.y + 0.59f32) + 0.14f32)
+        let fz = (raw.z * (2.51f32 * raw.z + 0.03f32)) / (raw.z * (2.43f32 * raw.z + 0.59f32) + 0.14f32)
+        if hdr_out {
+            pe_math.Vec3.new(
+                pe_math.f32_min(fx, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.x, fin.w),
+                pe_math.f32_min(fy, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.y, fin.w),
+                pe_math.f32_min(fz, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.z, fin.w),
+            )
+        } else {
+            pe_math.Vec3.new(
+                pe_math.f32_clamp(fx, 0.0f32, 1.0f32),
+                pe_math.f32_clamp(fy, 0.0f32, 1.0f32),
+                pe_math.f32_clamp(fz, 0.0f32, 1.0f32),
+            )
+        }
+    } else if balance.w == 1.0f32 {
+        let peak = pe_math.f32_max(pe_math.f32_max(raw.x, raw.y), raw.z)
+        if peak > GRADE_NEUTRAL_KNEE {
+            let room = peak_out - GRADE_NEUTRAL_KNEE
+            let cap = peak_out - (room * room) / (peak - (2.0f32 * GRADE_NEUTRAL_KNEE - peak_out))
+            let over = peak - cap
+            let fade = over / (over + 3.0f32)
+            let s = cap / peak
+            pe_math.Vec3.new(
+                raw.x * s + (cap - raw.x * s) * fade,
+                raw.y * s + (cap - raw.y * s) * fade,
+                raw.z * s + (cap - raw.z * s) * fade,
+            )
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
+
+    if fin.y != 1.0f32 {
+        mapped = pe_math.Vec3.new(
+            (mapped.x - 0.18f32) * fin.y + 0.18f32,
+            (mapped.y - 0.18f32) * fin.y + 0.18f32,
+            (mapped.z - 0.18f32) * fin.y + 0.18f32,
+        )
+    }
+    let y_luma = grade_luma(mapped)
+    let dx = pe_math.f32_max((y_luma + (mapped.x - y_luma) * gain.w) * gain.x + lift.x, 0.0f32)
+    let dy = pe_math.f32_max((y_luma + (mapped.y - y_luma) * gain.w) * gain.y + lift.y, 0.0f32)
+    let dz = pe_math.f32_max((y_luma + (mapped.z - y_luma) * gain.w) * gain.z + lift.z, 0.0f32)
+
+    if hdr_out {
+        let cx = pe_math.f32_min(dx, peak_out)
+        let cy = pe_math.f32_min(dy, peak_out)
+        let cz = pe_math.f32_min(dz, peak_out)
+        if lift.w != 1.0f32 {
+            pe_math.Vec3.new(
+                if cx > 1.0f32 { cx } else { std.f32.pow(cx, lift.w) },
+                if cy > 1.0f32 { cy } else { std.f32.pow(cy, lift.w) },
+                if cz > 1.0f32 { cz } else { std.f32.pow(cz, lift.w) },
+            )
+        } else {
+            pe_math.Vec3.new(cx, cy, cz)
+        }
+    } else if lift.w != 1.0f32 {
+        pe_math.Vec3.new(std.f32.pow(dx, lift.w), std.f32.pow(dy, lift.w), std.f32.pow(dz, lift.w))
+    } else {
+        pe_math.Vec3.new(dx, dy, dz)
+    }
+}
+
+/// Thin-lens camera depth-of-field parameters (`grading.rs::Optics`).
+@derive(Copy, Eq, Show)
+pub struct CameraOptics {
+    pub focus_meters: f32
+    pub aperture: f32
+    pub sensor_height_mm: f32
+    pub max_radius_px: f32
+    pub blades: u32
+    pub shutter_angle: f32
+}
+
+@deterministic
+pub fn CameraOptics.compile(o: CameraOptics, vertical_degrees: f32, height_px: f32) -> Result<pe_math.Vec4, str> {
+    if o.focus_meters < 0.05f32 || o.focus_meters > 10000.0f32
+        || o.aperture < 0.5f32 || o.aperture > 128.0f32
+        || o.sensor_height_mm < 1.0f32 || o.sensor_height_mm > 100.0f32
+        || o.max_radius_px < 0.0f32 || o.max_radius_px > 24.0f32
+        || vertical_degrees < 5.0f32 || vertical_degrees > 155.0f32
+        || (o.blades != 0u32 && (o.blades < 3u32 || o.blades > 16u32))
+    {
+        return .Err("camera optics parameter out of range")
+    }
+    let tan_half = std.f32.tan(vertical_degrees * (pe_math.PI_F32 / 180.0f32) * 0.5f32)
+    let sensor = o.sensor_height_mm * 0.001f32
+    let focal_len = sensor / (2.0f32 * tan_half)
+    if o.focus_meters <= focal_len + 0.001f32 {
+        return .Err("focusMeters must exceed focal length by at least 1 mm")
+    }
+    let coc_scale = (focal_len * focal_len) / (o.aperture * (o.focus_meters - focal_len)) * (height_px / sensor)
+    .Ok(pe_math.Vec4.new(o.focus_meters, coc_scale, o.max_radius_px, o.blades.to_f32()))
+}
+
+// ---------------------------------------------------------------------------
+// Illumination & IES LM-63 Type-C Photometric Profiles (`illumination.rs`, `light_profile.rs`)
+// ---------------------------------------------------------------------------
+
+pub const LIGHT_PROFILE_SIZE: u64 = 128u64
+pub const LIGHT_MAX_PROFILES: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum LightShadowMode {
+    Proxy
+    Map
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub enum LightSourceShape {
+    Point
+    Sphere { radius: f32 }
+    Rect { width: f32, height: f32 }
+    Tube { length: f32, radius: f32 }
+}
+
+@deterministic
+pub fn LightSourceShape.penumbra_radius(s: LightSourceShape) -> f32 {
+    match s {
+        .Point => 0.0f32
+        .Sphere { radius } => radius
+        .Rect { width, height } => 0.5f32 * std.f32.sqrt(width * height)
+        .Tube { length, radius } => radius + 0.25f32 * length
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpotLightCone {
+    pub inner_deg: f32
+    pub outer_deg: f32
+}
+
+@deterministic
+pub fn SpotLightCone.valid(s: SpotLightCone) -> bool {
+    s.inner_deg >= 0.0f32 && s.outer_deg > s.inner_deg && s.outer_deg <= 89.5f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum LightProfileMapping {
+    Photometric
+    Projected
+}
+
+pub struct IesProfile {
+    pub vertical: Vec<f32>
+    pub horizontal: Vec<f32>
+    pub candela: Vec<f32>
+}
+
+priv fn split_ies_tokens(text: str) -> Result<(str, Vec<str>), str> {
+    let raw: [u8] = text
+    let n = raw.len()
+    if n > (4u64 << 20u64) { return .Err("IES: file exceeds 4 MiB") }
+    let i: u64 = 0u64
+    let tilt_val: Option<str> = .None
+    let body_start: u64 = 0u64
+    while i < n {
+        let line_start = i
+        while i < n && raw[i] != 10u8 { i += 1u64 }
+        let line_end = i
+        if line_end > line_start && raw[line_end - 1u64] == 13u8 { line_end -= 1u64 }
+        if i < n { i += 1u64 }
+        // Trim leading whitespace
+        let s = line_start
+        while s < line_end && (raw[s] == 32u8 || raw[s] == 9u8) { s += 1u64 }
+        if line_end - s >= 5u64
+            && raw[s] == 84u8 && raw[s + 1u64] == 73u8 && raw[s + 2u64] == 76u8
+            && raw[s + 3u64] == 84u8 && raw[s + 4u64] == 61u8
+        {
+            let ts = s + 5u64
+            while ts < line_end && (raw[ts] == 32u8 || raw[ts] == 9u8) { ts += 1u64 }
+            let te = line_end
+            while te > ts && (raw[te - 1u64] == 32u8 || raw[te - 1u64] == 9u8) { te -= 1u64 }
+            let tb = std.bytes.Bytes.with_capacity(te - ts)
+            for k in ts..te {
+                let ch = raw[k]
+                tb.push_byte(if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch })
+            }
+            tilt_val = .Some(tb.into_str_lossy())
+            body_start = i
+            break
+        }
+    }
+    let .Some(tilt) = tilt_val else { return .Err("IES: no TILT= line") }
+    let toks = Vec.new<str>()
+    let p = body_start
+    while p < n {
+        while p < n && (raw[p] == 32u8 || raw[p] == 9u8 || raw[p] == 10u8 || raw[p] == 13u8 || raw[p] == 44u8) {
+            p += 1u64
+        }
+        if p >= n { break }
+        let t0 = p
+        while p < n && !(raw[p] == 32u8 || raw[p] == 9u8 || raw[p] == 10u8 || raw[p] == 13u8 || raw[p] == 44u8) {
+            p += 1u64
+        }
+        let b = std.bytes.Bytes.with_capacity(p - t0)
+        for k in t0..p { b.push_byte(raw[k]) }
+        toks.push(b.into_str_lossy())
+    }
+    .Ok((tilt, move toks))
+}
+
+priv fn parse_ies_num(tok: str) -> Result<f32, str> {
+    let v = std.num.parse_f64(tok) catch { std.Malformed => return .Err("IES: expected a number") }
+    let f = v.to_f32()
+    if !std.f32.is_finite(f) { return .Err("IES: numbers must be finite") }
+    .Ok(f)
+}
+
+/// Parses an IESNA LM-63 Type-C photometric profile (`crates/world/src/light_profile.rs::parse_ies`).
+pub fn parse_ies_profile(text: str) -> Result<IesProfile, str> {
+    let (tilt, toks) = split_ies_tokens(text)?
+    let at: u64 = 0u64
+    let read_f = || -> Result<f32, str> {
+        if at >= toks.len() { return .Err("IES: file ends early") }
+        let s = toks[at].clone()
+        at += 1u64
+        parse_ies_num(s)
+    }
+    if tilt == "NONE" {
+        // nothing to skip
+    } else if tilt == "INCLUDE" {
+        let _geom = read_f()?
+        let pairs = read_f()?
+        if pairs < 0.0f32 || pairs > 1000.0f32 || std.f32.floor(pairs) != pairs {
+            return .Err("IES: invalid tilt table")
+        }
+        let skip_cnt = (pairs.to_u64()) * 2u64
+        for _ in 0u64..skip_cnt { let _ = read_f()? }
+    } else {
+        return .Err("IES: external tilt file not supported")
+    }
+    let _lamps = read_f()?
+    let _lumens = read_f()?
+    let multiplier = read_f()?
+    let nv_f = read_f()?
+    let nh_f = read_f()?
+    let kind = read_f()?
+    for _ in 0u64..7u64 { let _ = read_f()? }
+    if kind != 1.0f32 { return .Err("IES: only type C photometry is supported") }
+    if nv_f < 1.0f32 || nv_f > 1024.0f32 || std.f32.floor(nv_f) != nv_f
+        || nh_f < 1.0f32 || nh_f > 1024.0f32 || std.f32.floor(nh_f) != nh_f
+    {
+        return .Err("IES: 1 to 1024 vertical and horizontal angles")
+    }
+    if !(multiplier > 0.0f32) { return .Err("IES: candela multiplier must be positive") }
+    let nv = nv_f.to_u64()
+    let nh = nh_f.to_u64()
+
+    let vertical = Vec.with_capacity<f32>(nv)
+    for i in 0u64..nv {
+        let a = read_f()?
+        if a < 0.0f32 || a > 180.0f32 || (i > 0u64 && a <= vertical[i - 1u64]) {
+            return .Err("IES: vertical angles must ascend within 0..180")
+        }
+        vertical.push(a)
+    }
+    let horizontal = Vec.with_capacity<f32>(nh)
+    for i in 0u64..nh {
+        let a = read_f()?
+        if a < 0.0f32 || a > 360.0f32 || (i > 0u64 && a <= horizontal[i - 1u64]) {
+            return .Err("IES: horizontal angles must ascend within 0..360")
+        }
+        horizontal.push(a)
+    }
+    let candela = Vec.with_capacity<f32>(nv * nh)
+    let any_pos = false
+    for _ in 0u64..(nv * nh) {
+        let c = pe_math.f32_max(read_f()?, 0.0f32) * multiplier
+        if c > 0.0f32 { any_pos = true }
+        candela.push(c)
+    }
+    if !any_pos { return .Err("IES: file emits no light") }
+    .Ok(IesProfile { vertical: move vertical, horizontal: move horizontal, candela: move candela })
+}
+
+priv fn ies_bracket(arr: [f32], x: f32) -> (u64, u64, f32) {
+    let n = arr.len()
+    if n <= 1u64 || x <= arr[0u64] { return (0u64, 0u64, 0.0f32) }
+    if x >= arr[n - 1u64] { return (n - 1u64, n - 1u64, 0.0f32) }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if arr[mid] <= x { lo = mid } else { hi = mid }
+    }
+    let span = pe_math.f32_max(arr[hi] - arr[lo], 1e-6f32)
+    (lo, hi, (x - arr[lo]) / span)
+}
+
+/// Bilinearly samples Type-C candela intensity at `(vertical_deg, horizontal_deg)` with quadrant symmetry.
+@deterministic
+pub fn IesProfile.sample(ies: IesProfile, vertical_deg: f32, horizontal_deg: f32) -> f32 {
+    let nv = ies.vertical.len()
+    let nh = ies.horizontal.len()
+    if nv == 0u64 || nh == 0u64 { return 0.0f32 }
+    let h_max = ies.horizontal[nh - 1u64]
+    let h_wrapped = std.f32.rem_euclid(horizontal_deg, 360.0f32)
+    let h_mapped = if h_max == 0.0f32 {
+        0.0f32
+    } else if h_max <= 90.0f32 {
+        let q = std.f32.rem_euclid(h_wrapped, 180.0f32)
+        if q > 90.0f32 { 180.0f32 - q } else { q }
+    } else if h_max <= 180.0f32 {
+        if h_wrapped > 180.0f32 { 360.0f32 - h_wrapped } else { h_wrapped }
+    } else {
+        h_wrapped
+    }
+    let (v0, v1, tv) = ies_bracket(ies.vertical.view_of(), vertical_deg)
+    let (h0, h1, th) = ies_bracket(ies.horizontal.view_of(), h_mapped)
+    let c00 = ies.candela[h0 * nv + v0]
+    let c10 = ies.candela[h0 * nv + v1]
+    let c01 = ies.candela[h1 * nv + v0]
+    let c11 = ies.candela[h1 * nv + v1]
+    let r0 = c00 + (c10 - c00) * tv
+    let r1 = c01 + (c11 - c01) * tv
+    r0 + (r1 - r0) * th
+}
+
+// ---------------------------------------------------------------------------
+// Reflection Probes (`crates/world/src/reflections.rs`)
+// ---------------------------------------------------------------------------
+
+pub const REFLECTION_MAX_PROBES: u64 = 341u64
+
+@inline
+pub fn reflection_resolution_for_tier(tier: RenderTier) -> u32 {
+    match tier {
+        .Mobile => 8u32
+        .Compact => 8u32
+        .Standard => 18u32
+        .High => 64u32
+        .Ultra => 64u32
+    }
+}
+
+pub struct ReflectionProbe {
+    pub id: str
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub capture: Option<[f32; 3]>
+    pub fade: Option<f32>
+    pub strength: f32
+}
+
+@deterministic
+pub fn ReflectionProbe.origin(p: ReflectionProbe) -> pe_math.Vec3 {
+    let a = match p.capture { .Some(c) => c, .None => p.center }
+    pe_math.Vec3.new(a[0u64], a[1u64], a[2u64])
+}
+
+@deterministic
+pub fn ReflectionProbe.feather(p: ReflectionProbe) -> f32 {
+    match p.fade {
+        .Some(f) => f
+        .None => {
+            let m = pe_math.f32_min(pe_math.f32_min(p.half_extents[0u64], p.half_extents[1u64]), p.half_extents[2u64])
+            pe_math.f32_min(m, 0.5f32)
+        }
+    }
+}
+
+/// Smoothstep box influence matching `reflections.rs::ReflectionProbe::influence`.
+@deterministic
+pub fn ReflectionProbe.influence(p: ReflectionProbe, position: pe_math.Vec3) -> f32 {
+    let lx = std.f32.abs(position.x - p.center[0u64])
+    let ly = std.f32.abs(position.y - p.center[1u64])
+    let lz = std.f32.abs(position.z - p.center[2u64])
+    let wall = pe_math.f32_min(pe_math.f32_min(p.half_extents[0u64] - lx, p.half_extents[1u64] - ly), p.half_extents[2u64] - lz)
+    let u = pe_math.f32_clamp(wall / pe_math.f32_max(p.feather(), 1e-4f32), 0.0f32, 1.0f32)
+    p.strength * u * u * (3.0f32 - 2.0f32 * u)
+}
+
+/// Parallax box-corrected reflection ray direction matching `reflections.rs::ReflectionProbe::project`.
+@deterministic
+pub fn ReflectionProbe.project(p: ReflectionProbe, position: pe_math.Vec3, direction: pe_math.Vec3) -> pe_math.Vec3 {
+    let local: [f32; 3] = [position.x - p.center[0u64], position.y - p.center[1u64], position.z - p.center[2u64]]
+    let dir: [f32; 3] = [direction.x, direction.y, direction.z]
+    let dist: f32 = 1e30f32
+    for i in 0u64..3u64 {
+        let step = dir[i]
+        let abs_s = std.f32.abs(step)
+        if abs_s > 1e-7f32 {
+            let sign: f32 = if step >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            let d = (p.half_extents[i] - sign * local[i]) / abs_s
+            if d < dist { dist = d }
+        }
+    }
+    position.add(direction.scale(dist)).sub(p.origin()).normalize_or_zero()
+}
+
+/// Selects up to `limit` highest-priority reflection probes around `focus`, returning indices sorted in scene order.
+@deterministic
+pub fn select_nearest_reflection_probes(probes: [ReflectionProbe], focus: pe_math.Vec3, limit: u64) -> Vec<u64> {
+    let n = probes.len()
+    if limit == 0u64 || n == 0u64 { return Vec.new<u64>() }
+    if n <= limit {
+        let all = Vec.with_capacity<u64>(n)
+        for i in 0u64..n { all.push(i) }
+        return all
+    }
+    let idx = Vec.with_capacity<u64>(n)
+    let dist2 = Vec.with_capacity<f32>(n)
+    let infl = Vec.with_capacity<f32>(n)
+    let vol = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let p = probes[i]
+        let ox = pe_math.f32_max(std.f32.abs(focus.x - p.center[0u64]) - p.half_extents[0u64], 0.0f32)
+        let oy = pe_math.f32_max(std.f32.abs(focus.y - p.center[1u64]) - p.half_extents[1u64], 0.0f32)
+        let oz = pe_math.f32_max(std.f32.abs(focus.z - p.center[2u64]) - p.half_extents[2u64], 0.0f32)
+        let d2 = ox * ox + oy * oy + oz * oz
+        idx.push(i)
+        dist2.push(d2)
+        infl.push(if d2 == 0.0f32 { p.influence(focus) } else { 0.0f32 })
+        vol.push(p.half_extents[0u64] * p.half_extents[1u64] * p.half_extents[2u64])
+    }
+    // Insertion sort by (dist2 asc, infl desc, vol asc, idx asc)
+    for i in 1u64..n {
+        let ki = idx[i]; let kd = dist2[i]; let kf = infl[i]; let kv = vol[i]
+        let j = i
+        while j > 0u64 {
+            let p = j - 1u64
+            let better = if kd < dist2[p] { true }
+                else if kd > dist2[p] { false }
+                else if kf > infl[p] { true }
+                else if kf < infl[p] { false }
+                else if kv < vol[p] { true }
+                else if kv > vol[p] { false }
+                else { ki < idx[p] }
+            if better {
+                idx[j] = idx[p]; dist2[j] = dist2[p]; infl[j] = infl[p]; vol[j] = vol[p]
+                j -= 1u64
+            } else { break }
+        }
+        idx[j] = ki; dist2[j] = kd; infl[j] = kf; vol[j] = kv
+    }
+    let out = Vec.with_capacity<u64>(limit)
+    for i in 0u64..limit { out.push(idx[i]) }
+    // Restore deterministic scene order
+    for i in 1u64..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shading BRDF Slabs (`crates/world/src/shading.rs`)
+// ---------------------------------------------------------------------------
+
+pub const SHADING_IRIS: f32 = 0.16f32
+pub const SHADING_IRIS_DEPTH: f32 = 0.45f32
+
+@derive(Copy, Eq, Show)
+pub enum ShadingFamily {
+    Standard
+    Clearcoat
+    Glass
+    Skin
+    Hair
+    Fabric
+    Foliage
+    Eye
+}
+
+/// Numeric family index matching `crates/world/src/shading.rs::Family as usize` and `main.wgsl`.
+@inline
+@deterministic
+pub fn ShadingFamily.index(f: ShadingFamily) -> u64 {
+    match f {
+        .Standard => 0u64
+        .Clearcoat => 1u64
+        .Glass => 2u64
+        .Skin => 3u64
+        .Hair => 4u64
+        .Fabric => 5u64
+        .Foliage => 6u64
+        .Eye => 7u64
+    }
+}
+
+/// Composable shading descriptor matching `crates/world/src/shading.rs::Shading` (`342480d83`).
+@derive(Copy, Eq, Show)
+pub struct Shading {
+    pub family: ShadingFamily
+    pub weight: f32
+    pub roughness: f32
+    pub ior: f32
+    pub coat: Option<CoatSlab>
+    pub sheen: Option<SheenSlab>
+    pub blend_mask: Option<f32>
+    pub displacement_scale: f32
+}
+
+pub fn Shading.default() -> Shading {
+    Shading {
+        family: .Standard
+        weight: 1.0f32
+        roughness: 0.5f32
+        ior: 1.5f32
+        coat: .None
+        sheen: .None
+        blend_mask: .None
+        displacement_scale: 0.0f32
+    }
+}
+
+/// Whether a clear layer lies over the surface, as on car paint and lacquer
+/// (`crates/world/src/shading.rs::Shading::coated`, `342480d83`).
+@deterministic
+pub fn Shading.coated(s: Shading) -> bool {
+    if s.family == .Clearcoat && s.weight > 0.0f32 { return true }
+    match s.coat {
+        .Some(c) => c.weight > 0.0f32
+        .None => false
+    }
+}
+
+/// Returns `true` when any composable Substrate slab (`coat`, `sheen`, `blend_mask`,
+/// or `displacement_scale > 0`) is active on this surface (`shading.rs::Shading::has_slab`).
+@deterministic
+pub fn Shading.has_slab(s: Shading) -> bool {
+    let has_coat = match s.coat { .Some(c) => c.weight > 0.0f32, .None => false }
+    let has_sheen = match s.sheen { .Some(sh) => sh.weight > 0.0f32, .None => false }
+    let has_mask = !(s.blend_mask is .None)
+    has_coat || has_sheen || has_mask || s.displacement_scale > 0.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CoatSlab {
+    pub weight: f32
+    pub roughness: f32
+    pub ior: f32
+    pub tint: Option<[f32; 3]>
+    pub normal_scale: Option<f32>
+}
+
+pub fn CoatSlab.default() -> CoatSlab {
+    CoatSlab { weight: 1.0f32, roughness: 0.12f32, ior: 1.5f32, tint: .None, normal_scale: .None }
+}
+
+@deterministic
+pub fn CoatSlab.valid(c: CoatSlab) -> bool {
+    c.weight >= 0.0f32 && c.weight <= 1.0f32
+        && c.roughness >= 0.0f32 && c.roughness <= 1.0f32
+        && c.ior >= 1.0f32 && c.ior <= 2.5f32
+}
+
+@deterministic
+pub fn CoatSlab.f0(c: CoatSlab) -> f32 {
+    let k = (c.ior - 1.0f32) / (c.ior + 1.0f32)
+    k * k
+}
+
+@deterministic
+pub fn CoatSlab.fresnel(c: CoatSlab, nov: f32) -> f32 {
+    let f0 = c.f0()
+    let om = 1.0f32 - pe_math.f32_clamp(nov, 0.0f32, 1.0f32)
+    let om2 = om * om
+    f0 + (1.0f32 - f0) * om2 * om2 * om
+}
+
+/// Energy-conserving RGB transmittance `(1 - w * F_coat(nov)) * mix(1, tint, w)`.
+@deterministic
+pub fn CoatSlab.transmittance(c: CoatSlab, nov: f32) -> [f32; 3] {
+    let w = pe_math.f32_clamp(c.weight, 0.0f32, 1.0f32)
+    let atten = 1.0f32 - w * c.fresnel(nov)
+    match c.tint {
+        .Some(t) => [
+            atten * (1.0f32 + (t[0u64] - 1.0f32) * w),
+            atten * (1.0f32 + (t[1u64] - 1.0f32) * w),
+            atten * (1.0f32 + (t[2u64] - 1.0f32) * w),
+        ]
+        .None => [atten, atten, atten]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SheenSlab {
+    pub weight: f32
+    pub roughness: f32
+    pub color: [f32; 3]
+}
+
+pub fn SheenSlab.default() -> SheenSlab {
+    SheenSlab { weight: 0.0f32, roughness: 0.5f32, color: [1.0f32, 1.0f32, 1.0f32] }
+}
+
+// ---------------------------------------------------------------------------
+// Ground Surfaces & Terrain Column Sampling (`ground.rs`, `terrain_surface.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct GroundTileSpec {
+    pub id: str
+    pub surface: str
+    pub scale_m: f32
+    pub roughness: f32
+}
+
+pub struct GroundCoverSpec {
+    pub base: GroundTileSpec
+    pub slope_tile: Option<GroundTileSpec>
+    pub high_tile: Option<GroundTileSpec>
+    pub wet_tile: Option<GroundTileSpec>
+    pub slope_threshold: f32
+    pub high_altitude_m: f32
+    pub water_level_m: f32
+}
+
+pub struct TerrainSurfaceSample {
+    pub height: f32
+    pub normal: [f32; 3]
+    pub surface: str
+    pub wetness: f32
+    pub slope_weight: f32
+}
+
+/// Deterministic terrain surface sampling combining heightfield normal, slope, elevation, and moisture.
+@deterministic
+pub fn sample_terrain_surface(terrain: Terrain, cover: GroundCoverSpec, x: f32, z: f32) -> TerrainSurfaceSample {
+    let h = terrain.height(x, z)
+    let eps: f32 = 0.25f32
+    let hx = terrain.height(x + eps, z) - terrain.height(x - eps, z)
+    let hz = terrain.height(x, z + eps) - terrain.height(x, z - eps)
+    let n = pe_math.Vec3.new(-hx, 2.0f32 * eps, -hz).normalize()
+    let slope = 1.0f32 - pe_math.f32_clamp(n.y, 0.0f32, 1.0f32)
+    let wetness = pe_math.f32_clamp(1.0f32 - (h - cover.water_level_m) * 0.5f32, 0.0f32, 1.0f32)
+
+    let chosen = if wetness > 0.65f32 && cover.wet_tile is .Some(wt) {
+        wt.surface.clone()
+    } else if slope >= cover.slope_threshold && cover.slope_tile is .Some(st) {
+        st.surface.clone()
+    } else if h >= cover.high_altitude_m && cover.high_tile is .Some(ht) {
+        ht.surface.clone()
+    } else {
+        cover.base.surface.clone()
+    }
+    TerrainSurfaceSample {
+        height: h
+        normal: [n.x, n.y, n.z]
+        surface: chosen
+        wetness: wetness
+        slope_weight: slope
+    }
+}

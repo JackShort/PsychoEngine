@@ -1,0 +1,124 @@
+/// Web bundle lockfile generation, browser runtime lock validation (`browser.rs`),
+/// and media MIME/URI/resource-link helpers (`media.rs`).
+namespace engine
+
+pub struct BrowserAssetSpec {
+    pub version: str
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+    pub entry: str
+    pub tree: str
+}
+
+pub struct BrowserLockHost {
+    pub platform: str
+    pub node: BrowserAssetSpec
+    pub chromium: BrowserAssetSpec
+}
+
+pub struct WebBundleLockfile {
+    pub schema: u32
+    pub build_id: str
+    pub wire_format: str
+    pub manifest_sha256: str
+    pub files_sha256: pe_codec.SortedMap<str>
+}
+
+pub fn validate_browser_asset(a: BrowserAssetSpec) -> Result<(), EngineFault> {
+    if !a.url.starts_with("https://") {
+        return .Err(EngineFault.new("invalid_lock", "browser asset URL must use https://"))
+    }
+    if a.bytes == 0u64 || a.bytes > 512u64 * 1024u64 * 1024u64 {
+        return .Err(EngineFault.new("invalid_lock", "browser asset byte size out of range"))
+    }
+    if !is_hex_64(a.sha256) || !is_hex_64(a.tree) {
+        return .Err(EngineFault.new("invalid_lock", "browser asset requires 64-hex SHA-256 and tree digests"))
+    }
+    .Ok(())
+}
+
+/// Generates a deterministic web delivery lockfile pinning every delivery path to its SHA-256.
+pub fn generate_web_bundle_lockfile(bundle: PackedBundle) -> WebBundleLockfile {
+    let map = pe_codec.SortedMap.new<str>()
+    for i in 0u64..bundle.files.len() {
+        if bundle.files.key_at(i) is .Some(k) && bundle.files.val_at_view(i) is .Some(v) {
+            let _ = map.insert(k.to_owned(), pe_codec.sha256(v.view_of()))
+        }
+    }
+    WebBundleLockfile {
+        schema: 1u32
+        build_id: bundle.build_id.clone()
+        wire_format: bundle.wire_format.clone()
+        manifest_sha256: bundle.manifest_sha256.clone()
+        files_sha256: move map
+    }
+}
+
+pub fn WebBundleLockfile.to_json(lf: WebBundleLockfile) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"schema\":")
+    jb.push_u64(lf.schema.to_u64())
+    jb.push_raw(",\"build\":")
+    jb.push_str(lf.build_id)
+    jb.push_raw(",\"wire\":")
+    jb.push_str(lf.wire_format)
+    jb.push_raw(",\"manifestSha256\":")
+    jb.push_str(lf.manifest_sha256)
+    jb.push_raw(",\"files\":{")
+    for i in 0u64..lf.files_sha256.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if lf.files_sha256.key_at(i) is .Some(k) && lf.files_sha256.val_at_view(i) is .Some(v) {
+            jb.push_str(k.to_owned())
+            jb.push_byte(58u8)
+            jb.push_str(v.to_owned())
+        }
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Media MIME, RFC 3986 file:// URI & MCP Resource Link Helpers (`media.rs` / `mcp.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn media_mime_for_path(path: str) -> Option<str> {
+    let ext = match rsplit_once_byte(path, 46u8) { .Some((_, e)) => ascii_lower(e), .None => return .None }
+    if ext == "mp4" { return .Some("video/mp4") }
+    if ext == "webm" { return .Some("video/webm") }
+    if ext == "wav" { return .Some("audio/wav") }
+    if ext == "png" { return .Some("image/png") }
+    if ext == "jpg" || ext == "jpeg" { return .Some("image/jpeg") }
+    .None
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+/// Percent-encodes a local filesystem path into a canonical `file://` URI (`mcp.rs::file_uri`).
+pub fn encode_file_uri(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let b: [u8] = norm
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    if norm.starts_with("/") {
+        out.push_str("file://")
+    } else {
+        out.push_str("file:///")
+    }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let safe = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8 || c == 47u8 || c == 58u8
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_upper_nibble((c >> 4u8) & 15u8))
+            out.push_byte(hex_upper_nibble(c & 15u8))
+        }
+    }
+    out.into_str_lossy()
+}

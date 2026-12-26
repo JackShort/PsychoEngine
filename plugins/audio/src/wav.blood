@@ -1,0 +1,479 @@
+/// RIFF/WAVE decode and PCM16 bake with cue labels and forward sample loops.
+/// 1:1 port of `plugins/audio/src/wav.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bake {
+    pub peak: f32
+    pub clipped: u64
+}
+
+pub fn Bake.zero() -> Bake { Bake { peak: 0.0f32, clipped: 0u64 } }
+
+priv fn wav_u16_at(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() | (b[i + 1u64].to_u64() << 8u64)
+}
+
+priv fn wav_u32_at(b: [u8], i: u64) -> u64 {
+    b[i].to_u64()
+        | (b[i + 1u64].to_u64() << 8u64)
+        | (b[i + 2u64].to_u64() << 16u64)
+        | (b[i + 3u64].to_u64() << 24u64)
+}
+
+priv fn wav_tag_eq(b: [u8], off: u64, a0: u8, a1: u8, a2: u8, a3: u8) -> bool {
+    b[off] == a0 && b[off + 1u64] == a1 && b[off + 2u64] == a2 && b[off + 3u64] == a3
+}
+
+pub struct WavInput {
+    pub data_offset: u64
+    pub data_len: u64
+    pub channels: u64
+    pub rate: u64
+    pub bits: u64
+    pub is_float: bool
+    pub total_frames: u64
+    pub native_frames: u64
+    pub frames: u64
+    pub marks: Marks
+}
+
+pub fn WavInput.read(raw: [u8], range: Option<Selection>) -> WavInput fails { AudioError } {
+    WavInput.read_max(raw, range, MAX_FRAMES, false)?
+}
+
+pub fn WavInput.graph(raw: [u8]) -> WavInput fails { AudioError } {
+    WavInput.read_max(raw, .None, 3u64 * MAX_FRAMES, true)?
+}
+
+priv fn parse_adtl_list(
+    body: [u8],
+    mut labels_ids: Vec<u64>,
+    mut labels_names: Vec<str>,
+) fails { AudioError } {
+    let pos: u64 = 4u64
+    let count: u64 = 0u64
+    while pos < body.len() {
+        count += 1u64
+        if body.len() - pos < 8u64 || count > 4096u64 {
+            fail audio_err("truncated WAV header or too many chunks")
+        }
+        let n = wav_u32_at(body, pos + 4u64)
+        if n > body.len() - pos - 8u64 {
+            fail audio_err("truncated WAV chunk")
+        }
+        // "labl" = 108, 97, 98, 108
+        if wav_tag_eq(body, pos, 108u8, 97u8, 98u8, 108u8) {
+            if n < 4u64 || n > 101u64 || labels_ids.len() >= CUES {
+                fail audio_err("invalid WAV cue label")
+            }
+            let item_start = pos + 8u64
+            let cid = wav_u32_at(body, item_start)
+            let text_end = item_start + n
+            let nul_pos = text_end
+            for k in (item_start + 4u64)..text_end {
+                if body[k] == 0u8 { nul_pos = k; break }
+            }
+            let text_len = nul_pos - (item_start + 4u64)
+            let copy = Vec.with_capacity<u8>(text_len)
+            for k in (item_start + 4u64)..nul_pos { copy.push(body[k]) }
+            let name = std.text.from_utf8(copy) catch {
+                _ => fail audio_err("non-UTF-8 WAV cue label")
+            }
+            if !name.trim().is_empty() {
+                // Upsert by cid
+                let found: bool = for idx in 0u64..labels_ids.len() {
+                    if labels_ids[idx] == cid {
+                        labels_names[idx] = name.clone()
+                        break true
+                    }
+                } else { false }
+                if !found {
+                    labels_ids.push(cid)
+                    labels_names.push(move name)
+                }
+            }
+        }
+        pos += 8u64 + n
+        if (n % 2u64) != 0u64 && pos < body.len() {
+            pos += 1u64
+        }
+    }
+}
+
+priv fn WavInput.read_max(
+    raw: [u8],
+    range: Option<Selection>,
+    max_frames: u64,
+    is_graph: bool,
+) -> WavInput fails { AudioError } {
+    // "RIFF" = 82,73,70,70; "WAVE" = 87,65,86,69
+    if raw.len() < 12u64
+        || !wav_tag_eq(raw, 0u64, 82u8, 73u8, 70u8, 70u8)
+        || !wav_tag_eq(raw, 8u64, 87u8, 65u8, 86u8, 69u8)
+        || wav_u32_at(raw, 4u64) != raw.len() - 8u64
+    {
+        fail audio_err("expected a complete little-endian RIFF/WAVE file")
+    }
+    let has_fmt: bool = false
+    let fmt_off: u64 = 0u64
+    let fmt_len: u64 = 0u64
+    let has_data: bool = false
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let cue_ids = Vec.new<u64>()
+    let cue_frames = Vec.new<u64>()
+    let label_ids = Vec.new<u64>()
+    let label_names = Vec.new<str>()
+    let loops = Vec.new<SampleLoop>()
+
+    let pos: u64 = 12u64
+    let chunk_count: u64 = 0u64
+    while pos < raw.len() {
+        chunk_count += 1u64
+        if raw.len() - pos < 8u64 || chunk_count > 4096u64 {
+            fail audio_err("truncated WAV header or too many chunks")
+        }
+        let n = wav_u32_at(raw, pos + 4u64)
+        if n > raw.len() - pos - 8u64 {
+            fail audio_err("truncated WAV chunk")
+        }
+        let body_start = pos + 8u64
+        if wav_tag_eq(raw, pos, 102u8, 109u8, 116u8, 32u8) { // "fmt "
+            if n < 16u64 || has_fmt { fail audio_err("invalid or duplicate WAV format") }
+            has_fmt = true
+            fmt_off = body_start
+            fmt_len = n
+        } else if wav_tag_eq(raw, pos, 100u8, 97u8, 116u8, 97u8) { // "data"
+            if n == 0u64 || has_data { fail audio_err("empty or duplicate WAV data") }
+            has_data = true
+            data_off = body_start
+            data_len = n
+        } else if wav_tag_eq(raw, pos, 99u8, 117u8, 101u8, 32u8) { // "cue "
+            if n < 4u64 { fail audio_err("invalid WAV cue table") }
+            let cnt = wav_u32_at(raw, body_start)
+            if cnt > CUES || n != 4u64 + 24u64 * cnt {
+                fail audio_err("invalid WAV cue table")
+            }
+            for ci in 0u64..cnt {
+                let c_off = body_start + 4u64 + ci * 24u64
+                if !wav_tag_eq(raw, c_off + 8u64, 100u8, 97u8, 116u8, 97u8) || cue_ids.len() >= CUES {
+                    fail audio_err("unsupported or duplicate WAV cue point")
+                }
+                let cid = wav_u32_at(raw, c_off)
+                let cframe = wav_u32_at(raw, c_off + 20u64)
+                for ex in 0u64..cue_ids.len() {
+                    if cue_ids[ex] == cid { fail audio_err("unsupported or duplicate WAV cue point") }
+                }
+                cue_ids.push(cid)
+                cue_frames.push(cframe)
+            }
+        } else if wav_tag_eq(raw, pos, 76u8, 73u8, 83u8, 84u8) { // "LIST"
+            if n >= 4u64 && wav_tag_eq(raw, body_start, 97u8, 100u8, 116u8, 108u8) { // "adtl"
+                parse_adtl_list(raw[body_start..(body_start + n)], mut label_ids, mut label_names)?
+            }
+        } else if wav_tag_eq(raw, pos, 115u8, 109u8, 112u8, 108u8) { // "smpl"
+            if n < 36u64 { fail audio_err("invalid WAV sample-loop table") }
+            let cnt = wav_u32_at(raw, body_start + 28u64)
+            if cnt > LOOPS || n < 36u64 + 24u64 * cnt {
+                fail audio_err("invalid WAV sample-loop table")
+            }
+            for li in 0u64..cnt {
+                let l_off = body_start + 36u64 + li * 24u64
+                if loops.len() >= LOOPS || wav_u32_at(raw, l_off + 4u64) != 0u64 || wav_u32_at(raw, l_off + 16u64) != 0u64 {
+                    fail audio_err("expected integral forward WAV loops")
+                }
+                let end_raw = wav_u32_at(raw, l_off + 12u64)
+                if end_raw == 0xffff_ffff_ffff_ffffu64 { fail audio_err("invalid WAV loop end") }
+                loops.push(SampleLoop { start: wav_u32_at(raw, l_off + 8u64), end: end_raw + 1u64 })
+            }
+        }
+        pos += 8u64 + n
+        if (n % 2u64) != 0u64 && pos < raw.len() {
+            pos += 1u64
+        }
+    }
+
+    if !has_fmt { fail audio_err("missing WAV fmt chunk") }
+    if !has_data { fail audio_err("missing WAV data") }
+
+    let channels = wav_u16_at(raw, fmt_off + 2u64)
+    let rate = wav_u32_at(raw, fmt_off + 4u64)
+    let byte_rate = wav_u32_at(raw, fmt_off + 8u64)
+    let stride = wav_u16_at(raw, fmt_off + 12u64)
+    let bits = wav_u16_at(raw, fmt_off + 14u64)
+    let format = wav_u16_at(raw, fmt_off)
+    if is_graph && format != 1u64 {
+        fail audio_err("graph samples require ordinary PCM16 WAV. Convert with edit before arranging")
+    }
+    if format == 65534u64 {
+        let guid: [u8; 14] = [0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 128u8, 0u8, 0u8, 170u8, 0u8, 56u8, 155u8, 113u8]
+        if fmt_len < 40u64 || wav_u16_at(raw, fmt_off + 16u64) < 22u64 || wav_u16_at(raw, fmt_off + 18u64) > bits {
+            fail audio_err("invalid extensible WAV subformat")
+        }
+        for gi in 0u64..14u64 {
+            if raw[fmt_off + 26u64 + gi] != guid[gi] {
+                fail audio_err("invalid extensible WAV subformat")
+            }
+        }
+        format = wav_u16_at(raw, fmt_off + 24u64)
+    }
+    let is_float = format == 3u64
+    let fmt_ok = (format == 1u64 && (bits == 8u64 || bits == 16u64 || bits == 24u64 || bits == 32u64))
+        || (format == 3u64 && (bits == 32u64 || bits == 64u64))
+    if !fmt_ok
+        || channels < 1u64 || channels > 2u64
+        || rate < 8000u64 || rate > 192000u64
+        || stride != channels * (bits / 8u64)
+        || byte_rate != rate * stride
+        || (data_len % stride) != 0u64
+    {
+        fail audio_err("expected complete mono or stereo PCM8/16/24/32 or float32/64 WAV at 8-192 kHz")
+    }
+    let total_frames = data_len / stride
+    if is_graph && total_frames > sat_mul_u64(3u64 * (MAX_FRAMES / RATE), rate) {
+        fail audio_err("sample exceeds 3 hours")
+    }
+    let start: u64 = 0u64
+    let end: u64 = total_frames
+    if range is .Some(s) {
+        start = s.start
+        end = s.end
+    }
+    if start >= end || end > total_frames {
+        fail audio_err("invalid native source range")
+    }
+    let sub_off = data_off + start * stride
+    let sub_len = (end - start) * stride
+    let native_frames = end - start
+    let frames = scaled(native_frames, rate, RATE)
+    if frames == 0u64 || frames > max_frames || native_frames > max_frames * 2u64 {
+        fail audio_err("source frame budget exceeded or duration below one frame")
+    }
+
+    // Build cue markers sorted by cue id first, then validate sorts by (frame, name).
+    let markers = Vec.with_capacity<Marker>(cue_ids.len())
+    for ci in 0u64..cue_ids.len() {
+        let cid = cue_ids[ci]
+        let name: str = "cue-${cid}"
+        for li in 0u64..label_ids.len() {
+            if label_ids[li] == cid {
+                name = label_names[li].clone()
+                break
+            }
+        }
+        markers.push(Marker { frame: cue_frames[ci], name: move name })
+    }
+    let marks = Marks { markers: move markers, loops: move loops }
+    marks.validate(total_frames)?
+    if native_frames != total_frames {
+        marks = marks.slice(start, end)
+    }
+    if frames != native_frames {
+        marks = marks.scale(native_frames, frames)
+    }
+
+    WavInput {
+        data_offset: sub_off,
+        data_len: sub_len,
+        channels,
+        rate,
+        bits,
+        is_float,
+        total_frames,
+        native_frames,
+        frames,
+        marks: move marks,
+    }
+}
+
+@deterministic
+priv fn read_wav_sample(b: [u8], off: u64, is_float: bool, bits: u64) -> f32 {
+    if !is_float && bits == 8u64 {
+        return (b[off].to_f32() - 128.0f32) * (1.0f32 / 128.0f32)
+    }
+    if !is_float && bits == 16u64 {
+        let u: u16 = b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+        return u.to_i16().to_f32() * (1.0f32 / 32768.0f32)
+    }
+    if !is_float && bits == 24u64 {
+        let u: u32 = (b[off].to_u32() << 8u32)
+            | (b[off + 1u64].to_u32() << 16u32)
+            | (b[off + 2u64].to_u32() << 24u32)
+        return u.to_i32().to_f32() * (1.0f32 / 2_147_483_648.0f32)
+    }
+    if !is_float && bits == 32u64 {
+        let u: u32 = b[off].to_u32()
+            | (b[off + 1u64].to_u32() << 8u32)
+            | (b[off + 2u64].to_u32() << 16u32)
+            | (b[off + 3u64].to_u32() << 24u32)
+        return u.to_i32().to_f32() * (1.0f32 / 2_147_483_648.0f32)
+    }
+    if is_float && bits == 32u64 {
+        let u: u32 = b[off].to_u32()
+            | (b[off + 1u64].to_u32() << 8u32)
+            | (b[off + 2u64].to_u32() << 16u32)
+            | (b[off + 3u64].to_u32() << 24u32)
+        return std.f32.from_bits(u)
+    }
+    let u64v: u64 = b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+        | (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+    std.f64.from_bits(u64v).to_f32()
+}
+
+@deterministic
+pub fn WavInput.decode(inp: WavInput, raw: [u8]) -> Clip fails { AudioError } {
+    let w = inp.bits / 8u64
+    let stride = inp.channels * w
+    let data = Vec.with_capacity<[f32; 2]>(inp.native_frames)
+    for fi in 0u64..inp.native_frames {
+        let base = inp.data_offset + fi * stride
+        let left = read_wav_sample(raw, base, inp.is_float, inp.bits)
+        let right = if inp.channels == 1u64 { left } else { read_wav_sample(raw, base + w, inp.is_float, inp.bits) }
+        if !std.f32.is_finite(left) || !std.f32.is_finite(right)
+            || std.f32.abs(left) > 32.0f32 || std.f32.abs(right) > 32.0f32
+        {
+            fail audio_err("invalid or excessive WAV float sample")
+        }
+        data.push([left, right])
+    }
+    let final_data = if inp.native_frames != inp.frames {
+        warp_resample(data.view_of(), inp.frames)
+    } else {
+        move data
+    }
+    Clip.new(move final_data, inp.marks.clone_marks())
+}
+
+/// Symmetric ties-away-from-zero PCM16 quantization matching `wav.rs::quantize` bit-for-bit.
+@deterministic
+pub fn wav_quantize(mut clip: Clip) -> Bake {
+    let peak: f32 = 0.0f32
+    let clipped: u64 = 0u64
+    for i in 0u64..clip.data.len() {
+        let s0 = clip.data[i][0u64]
+        let s1 = clip.data[i][1u64]
+        let a0 = std.f32.abs(s0)
+        let a1 = std.f32.abs(s1)
+        if a0 > peak { peak = a0 }
+        if a1 > peak { peak = a1 }
+
+        let c0 = std.f32.round(s0 * 32768.0f32)
+        if c0 < -32768.0f32 || c0 > 32767.0f32 { clipped += 1u64 }
+        let q0 = pe_math.f32_clamp(c0, -32768.0f32, 32767.0f32) * (1.0f32 / 32768.0f32)
+
+        let c1 = std.f32.round(s1 * 32768.0f32)
+        if c1 < -32768.0f32 || c1 > 32767.0f32 { clipped += 1u64 }
+        let q1 = pe_math.f32_clamp(c1, -32768.0f32, 32767.0f32) * (1.0f32 / 32768.0f32)
+
+        clip.data[i] = [q0, q1]
+    }
+    Bake { peak, clipped }
+}
+
+priv fn push_wav_chunk(mut dst: BinWriter, t0: u8, t1: u8, t2: u8, t3: u8, payload: [u8]) {
+    dst.push_u8(t0); dst.push_u8(t1); dst.push_u8(t2); dst.push_u8(t3)
+    dst.push_u32_le(payload.len().to_u32())
+    dst.push_bytes(payload)
+    if (payload.len() % 2u64) == 1u64 {
+        dst.push_u8(0u8)
+    }
+}
+
+/// Encode quantized stereo 48 kHz PCM16 RIFF/WAVE with `cue `, `LIST/adtl/labl`, and `smpl` chunks.
+@deterministic
+pub fn wav_encode(clip: Clip) -> Vec<u8> {
+    let extra = BinWriter.with_capacity(256u64)
+    if !clip.marks.markers.is_empty() {
+        let cues = BinWriter.with_capacity(4u64 + 24u64 * clip.marks.markers.len())
+        let labels = BinWriter.with_capacity(64u64)
+        // "adtl"
+        labels.push_u8(97u8); labels.push_u8(100u8); labels.push_u8(116u8); labels.push_u8(108u8)
+        cues.push_u32_le(clip.marks.markers.len().to_u32())
+        for i in 0u64..clip.marks.markers.len() {
+            let m = clip.marks.markers[i]
+            let cid = (i + 1u64).to_u32()
+            let mf = m.frame.to_u32()
+            cues.push_u32_le(cid)
+            cues.push_u32_le(mf)
+            // "data"
+            cues.push_u8(100u8); cues.push_u8(97u8); cues.push_u8(116u8); cues.push_u8(97u8)
+            cues.push_u32_le(0u32)
+            cues.push_u32_le(0u32)
+            cues.push_u32_le(mf)
+
+            let lbl = BinWriter.with_capacity(32u64)
+            lbl.push_u32_le(cid)
+            let nb: [u8] = m.name
+            lbl.push_bytes(nb)
+            lbl.push_u8(0u8)
+            // "labl"
+            push_wav_chunk(mut labels, 108u8, 97u8, 98u8, 108u8, lbl.data.view_of())
+        }
+        // "cue ", "LIST"
+        push_wav_chunk(mut extra, 99u8, 117u8, 101u8, 32u8, cues.data.view_of())
+        push_wav_chunk(mut extra, 76u8, 73u8, 83u8, 84u8, labels.data.view_of())
+    }
+    if !clip.marks.loops.is_empty() {
+        let smpl = BinWriter.with_capacity(36u64 + 24u64 * clip.marks.loops.len())
+        smpl.push_u32_le(0u32)
+        smpl.push_u32_le(0u32)
+        smpl.push_u32_le((1_000_000_000u64 / RATE).to_u32())
+        smpl.push_u32_le(60u32)
+        smpl.push_u32_le(0u32)
+        smpl.push_u32_le(0u32)
+        smpl.push_u32_le(0u32)
+        smpl.push_u32_le(clip.marks.loops.len().to_u32())
+        smpl.push_u32_le(0u32)
+        for i in 0u64..clip.marks.loops.len() {
+            let l = clip.marks.loops[i]
+            smpl.push_u32_le(0u32)
+            smpl.push_u32_le(0u32)
+            smpl.push_u32_le(l.start.to_u32())
+            smpl.push_u32_le((l.end - 1u64).to_u32())
+            smpl.push_u32_le(0u32)
+            smpl.push_u32_le(0u32)
+        }
+        // "smpl"
+        push_wav_chunk(mut extra, 115u8, 109u8, 112u8, 108u8, smpl.data.view_of())
+    }
+
+    let n = 4u64 * clip.data.len()
+    let out = BinWriter.with_capacity(44u64 + n + extra.data.len())
+    // "RIFF"
+    out.push_u8(82u8); out.push_u8(73u8); out.push_u8(70u8); out.push_u8(70u8)
+    out.push_u32_le((36u64 + n + extra.data.len()).to_u32())
+    // "WAVEfmt "
+    out.push_u8(87u8); out.push_u8(65u8); out.push_u8(86u8); out.push_u8(69u8)
+    out.push_u8(102u8); out.push_u8(109u8); out.push_u8(116u8); out.push_u8(32u8)
+    out.push_u32_le(16u32)
+    out.push_u32_le(1u32 + (2u32 << 16u32))
+    out.push_u32_le(RATE_U32)
+    out.push_u32_le(RATE_U32 * 4u32)
+    out.push_u32_le(4u32 + (16u32 << 16u32))
+    // "data"
+    out.push_u8(100u8); out.push_u8(97u8); out.push_u8(116u8); out.push_u8(97u8)
+    out.push_u32_le(n.to_u32())
+    for i in 0u64..clip.data.len() {
+        let s0 = (clip.data[i][0u64] * 32768.0f32).to_i16().to_u16()
+        let s1 = (clip.data[i][1u64] * 32768.0f32).to_i16().to_u16()
+        out.push_u16_le(s0)
+        out.push_u16_le(s1)
+    }
+    out.push_bytes(extra.data.view_of())
+    move out.data
+}

@@ -1,0 +1,567 @@
+/// Core conventions, deterministic helpers, 128-bit bitfield packing, and the pure-Blood
+/// `MeshoptSeam` cook interface (compatible with `ffi/codecs` without linking FFI).
+/// Models in this package are original procedural art, in metres, Y up, +Z forward.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum ArtError {
+    InvalidData(str)
+    InvalidFormat(str)
+    InvalidDimensions(str)
+    Truncated(str)
+    Unsupported(str)
+    LimitExceeded(str)
+}
+
+// ---------------------------------------------------------------------------
+// Exact 128-bit bitfield helper (`Bits128`) for BC7 and ASTC 4x4 block packing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Bits128 {
+    pub lo: u64
+    pub hi: u64
+}
+
+@inline
+pub fn Bits128.zero() -> Bits128 {
+    Bits128 { lo: 0u64, hi: 0u64 }
+}
+
+@inline
+pub fn Bits128.from_u64(v: u64) -> Bits128 {
+    Bits128 { lo: v, hi: 0u64 }
+}
+
+@inline
+pub fn Bits128.or(a: Bits128, b: Bits128) -> Bits128 {
+    Bits128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+/// Shift left by `shift` in `0..128`.
+@inline
+pub fn Bits128.shl(a: Bits128, shift: u32) -> Bits128 {
+    if shift == 0u32 {
+        a
+    } else if shift < 64u32 {
+        let s: u64 = shift.to_u64()
+        let inv: u64 = 64u64 - s
+        Bits128 {
+            lo: a.lo << s
+            hi: (a.hi << s) | (a.lo >> inv)
+        }
+    } else if shift < 128u32 {
+        let s: u64 = (shift - 64u32).to_u64()
+        Bits128 {
+            lo: 0u64
+            hi: a.lo << s
+        }
+    } else {
+        Bits128.zero()
+    }
+}
+
+/// Shift right logical by `shift` in `0..128`.
+@inline
+pub fn Bits128.shr(a: Bits128, shift: u32) -> Bits128 {
+    if shift == 0u32 {
+        a
+    } else if shift < 64u32 {
+        let s: u64 = shift.to_u64()
+        let inv: u64 = 64u64 - s
+        Bits128 {
+            lo: (a.lo >> s) | (a.hi << inv)
+            hi: a.hi >> s
+        }
+    } else if shift < 128u32 {
+        let s: u64 = (shift - 64u32).to_u64()
+        Bits128 {
+            lo: a.hi >> s
+            hi: 0u64
+        }
+    } else {
+        Bits128.zero()
+    }
+}
+
+/// OR a `u64` value shifted left by `shift` (`0..128`).
+@inline
+pub fn Bits128.or_shl_u64(a: Bits128, val: u64, shift: u32) -> Bits128 {
+    a.or(Bits128.from_u64(val).shl(shift))
+}
+
+/// Extract `width` bits (`1..=32`) starting at bit `at` (`0..128`).
+@inline
+pub fn Bits128.extract_u32(a: Bits128, at: u32, width: u32) -> u32 {
+    let shifted = a.shr(at)
+    let mask: u64 = if width >= 64u32 { std.u64.MAX } else { (1u64 << width.to_u64()) - 1u64 }
+    (shifted.lo & mask).to_u32()
+}
+
+/// Reverse all 128 bits (bit `k` becomes bit `127 - k`).
+@inline
+pub fn Bits128.reverse_bits(a: Bits128) -> Bits128 {
+    Bits128 {
+        lo: std.u64.reverse_bits(a.hi)
+        hi: std.u64.reverse_bits(a.lo)
+    }
+}
+
+/// Trailing zeros across all 128 bits.
+@inline
+pub fn Bits128.trailing_zeros(a: Bits128) -> u32 {
+    if a.lo != 0u64 {
+        std.u64.trailing_zeros(a.lo).to_u32()
+    } else {
+        64u32 + std.u64.trailing_zeros(a.hi).to_u32()
+    }
+}
+
+@inline
+pub fn Bits128.to_le_bytes(a: Bits128) -> [u8; 16] {
+    [
+        (a.lo & 0xffu64).to_u8(),
+        ((a.lo >> 8u64) & 0xffu64).to_u8(),
+        ((a.lo >> 16u64) & 0xffu64).to_u8(),
+        ((a.lo >> 24u64) & 0xffu64).to_u8(),
+        ((a.lo >> 32u64) & 0xffu64).to_u8(),
+        ((a.lo >> 40u64) & 0xffu64).to_u8(),
+        ((a.lo >> 48u64) & 0xffu64).to_u8(),
+        ((a.lo >> 56u64) & 0xffu64).to_u8(),
+        (a.hi & 0xffu64).to_u8(),
+        ((a.hi >> 8u64) & 0xffu64).to_u8(),
+        ((a.hi >> 16u64) & 0xffu64).to_u8(),
+        ((a.hi >> 24u64) & 0xffu64).to_u8(),
+        ((a.hi >> 32u64) & 0xffu64).to_u8(),
+        ((a.hi >> 40u64) & 0xffu64).to_u8(),
+        ((a.hi >> 48u64) & 0xffu64).to_u8(),
+        ((a.hi >> 56u64) & 0xffu64).to_u8(),
+    ]
+}
+
+pub fn Bits128.from_le_bytes(b: [u8]) -> Bits128 {
+    let lo: u64 = b[0u64].to_u64()
+        | (b[1u64].to_u64() << 8u64)
+        | (b[2u64].to_u64() << 16u64)
+        | (b[3u64].to_u64() << 24u64)
+        | (b[4u64].to_u64() << 32u64)
+        | (b[5u64].to_u64() << 40u64)
+        | (b[6u64].to_u64() << 48u64)
+        | (b[7u64].to_u64() << 56u64)
+    let hi: u64 = b[8u64].to_u64()
+        | (b[9u64].to_u64() << 8u64)
+        | (b[10u64].to_u64() << 16u64)
+        | (b[11u64].to_u64() << 24u64)
+        | (b[12u64].to_u64() << 32u64)
+        | (b[13u64].to_u64() << 40u64)
+        | (b[14u64].to_u64() << 48u64)
+        | (b[15u64].to_u64() << 56u64)
+    Bits128 { lo, hi }
+}
+
+// ---------------------------------------------------------------------------
+// Integer, byte-order, and scalar helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn div_ceil_u32(n: u32, d: u32) -> u32 {
+    if n == 0u32 { 0u32 } else { (n - 1u32) / d + 1u32 }
+}
+
+@inline
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { (n - 1u64) / d + 1u64 }
+}
+
+@inline
+pub fn ilog2_u32(v: u32) -> u32 {
+    31u32 - std.u32.leading_zeros(v)
+}
+
+@inline
+pub fn is_power_of_two_u64(v: u64) -> bool {
+    v != 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+/// Exact integer floor square root matching Rust `u32::isqrt`.
+pub fn isqrt_u32(n: u32) -> u32 {
+    if n < 2u32 { return n }
+    let shift: u32 = ((31u32 - std.u32.leading_zeros(n)) / 2u32) + 1u32
+    let x: u32 = 1u32 << shift
+    while true {
+        let y: u32 = (x + n / x) >> 1u32
+        if y >= x { return x }
+        x = y
+    }
+    x
+}
+
+/// Exact integer floor square root matching Rust `u64::isqrt`.
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n < 2u64 { return n }
+    let shift: u64 = ((63u64 - std.u64.leading_zeros(n)) / 2u64) + 1u64
+    let x: u64 = 1u64 << shift
+    while true {
+        let y: u64 = (x + n / x) >> 1u64
+        if y >= x { return x }
+        x = y
+    }
+    x
+}
+
+@inline pub fn min_u8(a: u8, b: u8) -> u8 { if a < b { a } else { b } }
+@inline pub fn max_u8(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
+@inline pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { min_i32(max_i32(v, lo), hi) }
+@inline pub fn abs_i32(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
+@inline pub fn abs_diff_u8(a: u8, b: u8) -> u8 { if a >= b { a - b } else { b - a } }
+@inline pub fn abs_diff_u64(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }
+@inline pub fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+@inline pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+@inline pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+@inline pub fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 { min_u64(max_u64(v, lo), hi) }
+
+@inline
+pub fn read_u16_be(b: [u8], at: u64) -> u16 {
+    ((b[at].to_u16() << 8u16) | b[at + 1u64].to_u16())
+}
+
+@inline
+pub fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+@inline
+pub fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32)
+        | b[at + 3u64].to_u32()
+}
+
+@inline
+pub fn read_u64_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56u64)
+        | (b[at + 1u64].to_u64() << 48u64)
+        | (b[at + 2u64].to_u64() << 40u64)
+        | (b[at + 3u64].to_u64() << 32u64)
+        | (b[at + 4u64].to_u64() << 24u64)
+        | (b[at + 5u64].to_u64() << 16u64)
+        | (b[at + 6u64].to_u64() << 8u64)
+        | b[at + 7u64].to_u64()
+}
+
+@inline
+pub fn read_f32_le(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, at))
+}
+
+@inline
+pub fn write_u32_le(mut out: [u8], at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@inline
+pub fn write_u64_be(mut out: [u8], at: u64, v: u64) {
+    out[at] = ((v >> 56u64) & 0xffu64).to_u8()
+    out[at + 1u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    out[at + 2u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    out[at + 3u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    out[at + 4u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    out[at + 5u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    out[at + 6u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    out[at + 7u64] = (v & 0xffu64).to_u8()
+}
+
+@inline
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@inline
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@inline
+pub fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+@inline
+pub fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+@inline
+pub fn starts_with4(data: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> bool {
+    data.len() >= 4u64
+        && data[0u64] == m0
+        && data[1u64] == m1
+        && data[2u64] == m2
+        && data[3u64] == m3
+}
+
+pub fn push_slice(mut dst: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    if n == 0u64 { return }
+    dst.reserve(n)
+    for i in 0u64..n {
+        dst.push(src[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Color & Transform helpers matching `crates/art/src/lib.rs`
+// ---------------------------------------------------------------------------
+
+pub fn to_rgb(s: str) -> u32 {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    while start < raw.len() && raw[start] == 35u8 {
+        start += 1u64
+    }
+    if start >= raw.len() { return 0xffffffu32 }
+    let acc: u32 = 0u32
+    for i in start..raw.len() {
+        let ch = raw[i]
+        let digit: u32 = if ch >= 48u8 && ch <= 57u8 {
+            (ch - 48u8).to_u32()
+        } else if ch >= 65u8 && ch <= 70u8 {
+            (ch - 55u8).to_u32()
+        } else if ch >= 97u8 && ch <= 102u8 {
+            (ch - 87u8).to_u32()
+        } else {
+            return 0xffffffu32
+        }
+        acc = (acc << 4u32) | digit
+    }
+    acc
+}
+
+@deterministic
+@inline
+pub fn linear(color: u32) -> pe_math.Vec3 {
+    let r = ((color >> 16u32) & 255u32).to_f32() / 255.0f32
+    let g = ((color >> 8u32) & 255u32).to_f32() / 255.0f32
+    let b = (color & 255u32).to_f32() / 255.0f32
+    pe_math.Vec3.new(r * r, g * g, b * b)
+}
+
+@deterministic
+@inline
+pub fn shade(color: u32, mul: f32) -> u32 {
+    let r = pe_math.f32_clamp(((color >> 16u32) & 255u32).to_f32() * mul, 0.0f32, 255.0f32).to_u32()
+    let g = pe_math.f32_clamp(((color >> 8u32) & 255u32).to_f32() * mul, 0.0f32, 255.0f32).to_u32()
+    let b = pe_math.f32_clamp((color & 255u32).to_f32() * mul, 0.0f32, 255.0f32).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+@deterministic
+@inline
+pub fn tint(a: u32, b: u32, t: f32) -> u32 {
+    let r = std.f32.round(((a >> 16u32) & 255u32).to_f32() * (1.0f32 - t) + ((b >> 16u32) & 255u32).to_f32() * t).to_u32()
+    let g = std.f32.round(((a >> 8u32) & 255u32).to_f32() * (1.0f32 - t) + ((b >> 8u32) & 255u32).to_f32() * t).to_u32()
+    let bl = std.f32.round((a & 255u32).to_f32() * (1.0f32 - t) + (b & 255u32).to_f32() * t).to_u32()
+    (r << 16u32) | (g << 8u32) | bl
+}
+
+@deterministic
+@inline
+pub fn rot(angle: f32) -> pe_math.Mat4 {
+    pe_math.Mat4.from_rotation_y(angle)
+}
+
+@deterministic
+@inline
+pub fn tr(x: f32, y: f32, z: f32) -> pe_math.Mat4 {
+    pe_math.Mat4.from_translation(pe_math.Vec3.new(x, y, z))
+}
+
+@deterministic
+@inline
+pub fn trs(t: pe_math.Vec3, angles: pe_math.Vec3, s: pe_math.Vec3) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        s,
+        pe_math.Quat.from_euler_yxz(angles.y, angles.x, angles.z),
+        t,
+    )
+}
+
+@deterministic
+@inline
+pub fn mat3_from_mat4(m: pe_math.Mat4) -> pe_math.Mat3 {
+    pe_math.Mat3.from_cols(m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+}
+
+@deterministic
+@inline
+pub fn mat4_from_rotation_z(angle: f32) -> pe_math.Mat4 {
+    let (s, c) = std.f32.sin_cos(angle)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4 { x: c, y: s, z: 0.0f32, w: 0.0f32 }
+        y_axis: pe_math.Vec4 { x: -s, y: c, z: 0.0f32, w: 0.0f32 }
+        z_axis: pe_math.Vec4.unit_z()
+        w_axis: pe_math.Vec4.unit_w()
+    }
+}
+
+@deterministic
+@inline
+pub fn mat4_from_rotation_translation(rotation: pe_math.Quat, translation: pe_math.Vec3) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), rotation, translation)
+}
+
+@deterministic
+@inline
+pub fn vec3_normalize_or(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let rcp = 1.0f32 / v.length()
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        v.scale(rcp)
+    } else {
+        fallback
+    }
+}
+
+@deterministic
+@inline
+pub fn vec3_clamp(v: pe_math.Vec3, lo: pe_math.Vec3, hi: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3 {
+        x: pe_math.f32_clamp(v.x, lo.x, hi.x)
+        y: pe_math.f32_clamp(v.y, lo.y, hi.y)
+        z: pe_math.f32_clamp(v.z, lo.z, hi.z)
+    }
+}
+
+/// Exact `glam::Quat::from_rotation_arc(from, to)` for unit vectors.
+@deterministic
+pub fn quat_from_rotation_arc(from: pe_math.Vec3, to: pe_math.Vec3) -> pe_math.Quat {
+    let one_minus_eps: f32 = 1.0f32 - 2.0f32 * 1.1920929e-7f32
+    let dot: f32 = from.dot(to)
+    if dot > one_minus_eps {
+        return pe_math.Quat.identity()
+    }
+    if dot < -one_minus_eps {
+        // Any unit orthogonal vector to `from` (matching `Vec3::any_orthonormal_vector`)
+        let ortho = if std.f32.abs(from.x) > std.f32.abs(from.z) {
+            pe_math.Vec3.new(-from.y, from.x, 0.0f32).normalize()
+        } else {
+            pe_math.Vec3.new(0.0f32, -from.z, from.y).normalize()
+        }
+        return pe_math.Quat.from_xyzw(ortho.x, ortho.y, ortho.z, 0.0f32)
+    }
+    let c = from.cross(to)
+    pe_math.Quat.from_xyzw(c.x, c.y, c.z, 1.0f32 + dot).normalize()
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Cook Seam for `meshoptimizer` (Compatible with `ffi/codecs`)
+// ---------------------------------------------------------------------------
+// Zero FFI inside `packages/art`: authoring tools inject an FFI-backed implementation
+// bridging `pe.ffi.codecs.CodecsRaw`; runtime & Wasm32 use `IdentityMeshopt`.
+
+pub const MESHOPT_OPT_LOCK_BORDER: u32    = 1u32
+pub const MESHOPT_OPT_SPARSE: u32         = 2u32
+pub const MESHOPT_OPT_ERROR_ABSOLUTE: u32 = 4u32
+pub const MESHOPT_OPT_PRUNE: u32          = 8u32
+
+@derive(Copy, Eq, Show)
+pub struct MeshoptSimplifySpec {
+    pub target_index_count: u32
+    pub target_error: f32
+    pub options: u32
+    pub vertex_stride: u32
+    pub vertex_count: u32
+    pub attribute_count: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct MeshoptSimplifyResult {
+    pub out_index_count: u32
+    pub result_error: f32
+    pub status: i32
+}
+
+pub trait MeshoptSeam {
+    fn build_meshlets_bound(o: Self, index_count: u64, max_vertices: u64, max_triangles: u64) -> u64
+    fn optimize_vertex_cache(o: Self, src: [u32], vertex_count: u64) -> Vec<u32>
+    fn optimize_vertex_cache_fifo(o: Self, src: [u32], vertex_count: u64, cache_size: u32) -> Vec<u32>
+    fn simplify_with_attributes(
+        o: Self,
+        idx: [u32],
+        pos: [f32],
+        attr: [f32],
+        weights: [f32],
+        locks: [u8],
+        spec: MeshoptSimplifySpec,
+    ) -> (Vec<u32>, MeshoptSimplifyResult)
+}
+
+/// Pure-Blood fallback / Wasm32-clean passthrough optimizer when native `meshoptimizer` is absent.
+@derive(Copy, Eq, Show)
+pub struct IdentityMeshopt {}
+
+impl MeshoptSeam for IdentityMeshopt {
+    fn build_meshlets_bound(_o: Self, index_count: u64, max_vertices: u64, max_triangles: u64) -> u64 {
+        let tri_count = index_count / 3u64
+        if tri_count == 0u64 || max_vertices < 3u64 || max_triangles == 0u64 {
+            return 0u64
+        }
+        let max_verts_per_meshlet = max_vertices - 2u64
+        let by_tris = div_ceil_u64(tri_count, max_triangles)
+        let by_verts = div_ceil_u64(tri_count, max_verts_per_meshlet)
+        max_u64(by_tris, by_verts)
+    }
+
+    fn optimize_vertex_cache(_o: Self, src: [u32], _vertex_count: u64) -> Vec<u32> {
+        let out = Vec.with_capacity<u32>(src.len())
+        for i in 0u64..src.len() { out.push(src[i]) }
+        out
+    }
+
+    fn optimize_vertex_cache_fifo(_o: Self, src: [u32], _vertex_count: u64, _cache_size: u32) -> Vec<u32> {
+        let out = Vec.with_capacity<u32>(src.len())
+        for i in 0u64..src.len() { out.push(src[i]) }
+        out
+    }
+
+    fn simplify_with_attributes(
+        _o: Self,
+        idx: [u32],
+        _pos: [f32],
+        _attr: [f32],
+        _weights: [f32],
+        _locks: [u8],
+        _spec: MeshoptSimplifySpec,
+    ) -> (Vec<u32>, MeshoptSimplifyResult) {
+        let out = Vec.with_capacity<u32>(idx.len())
+        for i in 0u64..idx.len() { out.push(idx[i]) }
+        (
+            move out,
+            MeshoptSimplifyResult {
+                out_index_count: idx.len().to_u32()
+                result_error: 0.0f32
+                status: 0i32
+            },
+        )
+    }
+}

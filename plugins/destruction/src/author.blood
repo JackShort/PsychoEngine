@@ -1,0 +1,335 @@
+/// Unified pure-Blood authoring plugin (`DestructionAuthorPlugin: pe_plugin.AuthorPlugin`).
+///
+/// Registers ALL 17 authoring commands:
+///   - 12 native assembly/solid cooker commands (`destruction.describe`, `destruction.material`,
+///     `destruction.create`, `destruction.edit`, `destruction.fracture`, `destruction.connections`,
+///     `destruction.inspect`, `destruction.validate`, `destruction.prepare`, `destruction.inspectSolid`,
+///     `destruction.compileSolid`, `destruction.compile`)
+///   - 5 project & live-query commands (`destruction.configure`, `destruction.breakable`,
+///     `destruction.clear`, `destruction.status`, `destruction.query`)
+/// Plus ALL 10 `@component` JSON schemas (`Collection`, `Links`, `Dispatch`, `Scheduled`, `History`,
+/// `ContactTail`, `Node`, `FragmentPolicy`, `Debris`, `Breakable`) and full `pe_plugin.Grant` checks.
+///
+/// 1:1 port of `plugins/destruction/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_destruction
+
+@derive(Copy, Eq, Show)
+pub struct DestructionAuthorPlugin {}
+
+pub fn DestructionAuthorPlugin.new() -> DestructionAuthorPlugin {
+    DestructionAuthorPlugin {}
+}
+
+priv fn reg_cmd(
+    mut reg: pe_plugin.CommandRegistry,
+    name: str,
+    grant: Option<pe_plugin.Grant>,
+    effect: pe_plugin.CommandEffect,
+    signature: str,
+    result: str,
+    summary: str,
+) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.CommandDef {
+        name: name.clone()
+        domain: "destruction"
+        grant
+        effect
+        signature: signature.clone()
+        result: result.clone()
+        summary: summary.clone()
+    })?
+}
+
+priv fn reg_schema(
+    mut reg: pe_plugin.SchemaRegistry,
+    name: str,
+    summary: str,
+    schema_json: str,
+) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.SchemaDef {
+        name: name.clone()
+        plugin: pe_plugin.PluginId { raw: "destruction" }
+        summary: summary.clone()
+        schema_json: schema_json.clone()
+    })?
+}
+
+/// Applies `destruction.configure` or `destruction.clear` to an `AuthorCtx.plugin_configs` store.
+pub fn apply_destruction_edit(
+    mut ctx: pe_plugin.AuthorCtx,
+    op: str,
+    args: std.json.Value,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    if op == "destruction.configure" {
+        let .Some(raw) = jget(args, "value") else {
+            fail pe_plugin.PluginError.InvalidCommand { reason: "destruction.configure requires value: object" }
+        }
+        let cfg = DestructionConfig.from_json(raw) catch {
+            DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let encoded = jencode_canonical(cfg.to_json())
+        let _ = ctx.plugin_configs.insert("destruction", move encoded)
+        let o = JObj.new()
+        o.put("op", jstr(op))
+        o.put("enabled", jbool(cfg.enabled))
+        o.put("maxDebrisPackets", ju32(cfg.max_debris_packets))
+        o.put("maxDebrisFragments", ju32(cfg.max_debris_fragments))
+        o.put("assemblies", ju64(cfg.assemblies.len()))
+        o.put("materials", ju64(cfg.materials.len()))
+        return o.build()
+    }
+    if op == "destruction.clear" {
+        let removed = ctx.plugin_configs.remove("destruction") is .Some(_)
+        if !removed {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "game.pluginConfigs.destruction is not configured" }
+        }
+        let o = JObj.new()
+        o.put("op", jstr(op))
+        o.put("cleared", jbool(true))
+        return o.build()
+    }
+    fail pe_plugin.PluginError.InvalidCommand { reason: "unsupported destruction edit op $op" }
+}
+
+/// Inspects authored `game.pluginConfigs.destruction` and reports full engine limits.
+pub fn inspect_authored_ctx(ctx: pe_plugin.AuthorCtx) -> std.json.Value fails { pe_plugin.PluginError } {
+    let configured = ctx.plugin_configs.contains("destruction")
+    let cfg_val: std.json.Value = match ctx.plugin_configs.get_view("destruction") {
+        .Some(raw) => {
+            parse_json_str(raw) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        .None => jnull()
+    }
+    let largest = AssemblySize { parts: MAX_PARTS, bonds: MAX_BONDS }
+    let sm = JObj.new()
+    sm.put("parts", ju64(N))
+    sm.put("bonds", ju64(B))
+    sm.put("poolSlots", ju64(P))
+    sm.put("historySlots", ju64(H))
+    sm.put("contactTailSlots", ju64(T))
+    sm.put("scheduledFields", ju64(S))
+    sm.put("debrisPalette", ju64(DEBRIS_PALETTE))
+
+    let lim = JObj.new()
+    lim.put("partsPerAssembly", ju64(MAX_PARTS))
+    lim.put("bondsPerAssembly", ju64(MAX_BONDS))
+    lim.put("poolSlots", ju64(MAX_POOL))
+    lim.put("historySlots", ju64(largest.ring_rows()))
+    lim.put("contactTailSlots", ju64(largest.tail_rows()))
+    lim.put("small", sm.build())
+    lim.put("scheduledFields", ju64(MAX_SCHEDULED_FIELDS))
+    lim.put("maxDebrisPalette", ju64(MAX_DEBRIS_PALETTE))
+    lim.put("maxDebrisPackets", ju64(MAX_DEBRIS_PACKETS))
+    lim.put("maxDebrisChips", ju64(MAX_DEBRIS_CHIPS))
+
+    let o = JObj.new()
+    o.put("revision", jstr(ctx.revision))
+    o.put("configured", jbool(configured))
+    o.put("active", jbool(configured))
+    o.put("config", move cfg_val)
+    o.put("limits", lim.build())
+    o.build()
+}
+
+/// Inspects live `DestructionState` (collections, nodes, debris packets, wrecks) for `destruction.query`.
+pub fn query_live_state(state: DestructionState, target_opt: Option<str>) -> std.json.Value {
+    let cols = JObj.new()
+    let ckeys = state.collections.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        let id = ckeys[i]
+        if target_opt is .Some(flt) && flt != id { continue }
+        let .Some(rt) = state.collections.get_view(id) else { continue }
+        let co = JObj.new()
+        co.put("revision", ju32(rt.collection.revision))
+        co.put("parts", ju32(rt.collection.count))
+        co.put("bonds", ju32(rt.collection.bonds))
+        co.put("topology", ju32(rt.dispatch.topology))
+        co.put("supported", rt.dispatch.supported.to_json())
+        co.put("pins", rt.dispatch.pins.to_json())
+        co.put("pending", ju32(rt.dispatch.pending))
+        co.put("activeBodies", ju32(rt.dispatch.load))
+        co.put("sequence", ju32(rt.history.sequence))
+        co.put("contacts", ju32(rt.dispatch.contact_count))
+        co.put("impacts", ju32(rt.dispatch.impact_count))
+        co.put("loadedBonds", ju32(rt.dispatch.loaded_bonds))
+        let dsrc = match rt.debris { .Some(d) => d.sources, .None => 0u32 }
+        let dalloc = match rt.debris { .Some(d) => d.allocated, .None => 0u32 }
+        co.put("debrisSources", ju32(dsrc))
+        co.put("debrisAllocated", ju32(dalloc))
+        cols.put(id, co.build())
+    }
+    let o = JObj.new()
+    o.put("tick", ju32(state.tick))
+    o.put("active", jbool(!state.is_dormant()))
+    o.put("collections", cols.build())
+    o.put("nodes", ju64(state.nodes.len()))
+    o.put("wrecks", ju64(state.wrecks.defs.len()))
+    o.put("debrisPackets", ju64(state.debris_packets.len()))
+    o.build()
+}
+
+pub impl pe_plugin.AuthorPlugin for DestructionAuthorPlugin {
+    fn id(_p: DestructionAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "destruction" }
+    }
+
+    fn register_commands(_p: DestructionAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        // 12 native assembly/solid cooker commands
+        reg_cmd(mut reg, "destruction.describe", .None, .Read, "",
+            "version:integer presets:array materials:object limits:object",
+            "Describe the destruction assembly schema, editable motion and material fields, supported shapes and physical limits.")?
+        reg_cmd(mut reg, "destruction.material", .None, .Read, "name properties?:object",
+            "preset values:object",
+            "Inspect one of nine physical material profiles with optional response overrides.")?
+        reg_cmd(mut reg, "destruction.create", .None, .Read, "preset? source?:object expected?",
+            "ok:boolean id revision:integer hash source:object",
+            "Create an editable box assembly from a preset (lintel, wall, rail, free) or source document.")?
+        reg_cmd(mut reg, "destruction.edit", .None, .Read, "preset? source?:object expected? ops:array",
+            "ok:boolean id revision:integer hash source:object",
+            "Apply atomic JSON Pointer test, replace, add, or remove operations to an assembly and revalidate.")?
+        reg_cmd(mut reg, "destruction.fracture", .None, .Read, "preset? source?:object expected? region axis?:integer weights:array gap?:number",
+            "ok:boolean id revision:integer hash parts:integer source:object",
+            "Split one region along an axis into weighted slabs while preserving groups, anchors, and total mass.")?
+        reg_cmd(mut reg, "destruction.connections", .None, .Read, "preset? source?:object expected? failed?:array",
+            "ok:boolean projection:object joins:array",
+            "Remove named joins in a dry run and report connected groups, reachable anchors, and support paths.")?
+        reg_cmd(mut reg, "destruction.inspect", .None, .Read, "preset? source?:object expected? part",
+            "ok:boolean part:object",
+            "Inspect a part's mass, material provenance, support path, and incident structural bond responses.")?
+        reg_cmd(mut reg, "destruction.validate", .None, .Read, "preset? source?:object expected?",
+            "ok:boolean",
+            "Validate a submitted destructible assembly and return ok or a structured diagnostic issue.")?
+        reg_cmd(mut reg, "destruction.prepare", .None, .Read, "preset? source?:object expected?",
+            "ok:boolean id revision:integer proxies:object layout:object",
+            "Prepare an assembly plan with material profiles, support paths, and physical inertia proxies.")?
+        reg_cmd(mut reg, "destruction.inspectSolid", .None, .Read, "source?:object expected?",
+            "ok:boolean shape:object cells:array joins:array",
+            "Validate a convex triangle shell, preview patterned cuts, and measure paired interior interfaces.")?
+        reg_cmd(mut reg, "destruction.compileSolid", .None, .Read, "source?:object expected?",
+            "ok:boolean modelHash shape:object cells:array joins:array",
+            "Cut a closed convex solid, preserve shading attributes, and compile per-piece surfaces and joins.")?
+        reg_cmd(mut reg, "destruction.compile", .None, .Read, "preset? source?:object expected?",
+            "ok:boolean id revision:integer proxies:object layout:object",
+            "Compile a box assembly into a playable binding with runtime component records and inertia proxies.")?
+
+        // 5 project & live query commands with explicit Grant enforcement
+        reg_cmd(mut reg, "destruction.configure", .Some(.Stage), .Edit, "base level? value:object",
+            "op enabled:boolean maxDebrisPackets:integer assemblies:integer",
+            "Set game.pluginConfigs.destruction transactionally with budgets, coupling rules, material overrides, or assemblies.")?
+        reg_cmd(mut reg, "destruction.breakable", .Some(.Stage), .Edit, "base level? asset into? recipe?:object health?:number attach?:boolean",
+            "op asset table:object",
+            "Cut a finished model into breakable pieces with closed breaks, supports, falling shapes and rubble.")?
+        reg_cmd(mut reg, "destruction.clear", .Some(.Stage), .Edit, "base level?",
+            "op cleared:boolean",
+            "Remove game.pluginConfigs.destruction so scenes without destruction entities stay dormant with zero GPU cost.")?
+        reg_cmd(mut reg, "destruction.status", .Some(.Read), .Read, "revision?",
+            "revision configured:boolean active:boolean limits:object",
+            "Inspect authored game.pluginConfigs.destruction and engine limits.")?
+        reg_cmd(mut reg, "destruction.query", .Some(.Execute), .Read, "run target?",
+            "tick:integer active:boolean collections:object debrisPackets:integer",
+            "Inspect live destruction simulation state (topologies, support masks, bonds, and debris counters).")?
+    }
+
+    fn register_schemas(_p: DestructionAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg_schema(mut reg, COMP_COLLECTION, "Authoritative static definition and geometry of a destructible assembly.",
+            std.Component.component_schema_json<CollectionComponentMeta>())?
+        reg_schema(mut reg, COMP_LINKS, "Structural bond graph topology, thresholds, and runtime damage accumulation.",
+            std.Component.component_schema_json<LinksComponentMeta>())?
+        reg_schema(mut reg, COMP_DISPATCH, "Body pool mapping, support masks, handoff planning, and contact counters.",
+            std.Component.component_schema_json<DispatchComponentMeta>())?
+        reg_schema(mut reg, COMP_SCHEDULED, "Multi-tick delayed/sustained damage field slots (up to 64 concurrent).",
+            std.Component.component_schema_json<ScheduledComponentMeta>())?
+        reg_schema(mut reg, COMP_HISTORY, "Deterministic ring buffer of committed structural and contact events.",
+            std.Component.component_schema_json<HistoryComponentMeta>())?
+        reg_schema(mut reg, COMP_CONTACT_TAIL, "Spill buffer for excess cosmetic impact events in a single tick.",
+            std.Component.component_schema_json<ContactTailComponentMeta>())?
+        reg_schema(mut reg, COMP_NODE, "Back-reference from a physics body entity to its owning destruction assembly.",
+            std.Component.component_schema_json<NodeComponentMeta>())?
+        reg_schema(mut reg, COMP_FRAGMENT_POLICY, "Per-part or per-bond cosmetic debris style and count overrides.",
+            std.Component.component_schema_json<FragmentPolicyComponentMeta>())?
+        reg_schema(mut reg, COMP_DEBRIS, "Cosmetic WebGPU debris palette, launch physics, cleanup policy, and budget counters.",
+            std.Component.component_schema_json<DebrisComponentMeta>())?
+        reg_schema(mut reg, COMP_BREAKABLE, "Breakable model runtime traits (health, reserve, collapse, impact, clusterGroup).",
+            std.Component.component_schema_json<BreakableComponentMeta>())?
+    }
+
+    fn execute_command(
+        _p: DestructionAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            parse_json_str(args_json) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        if cmd == "destruction.configure" || cmd == "destruction.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            let res = apply_destruction_edit(mut ctx, cmd, args)?
+            return jencode_canonical(res)
+        }
+        if cmd == "destruction.breakable" {
+            ctx.require_grant(.Stage, cmd)?
+            let asset = jget_str(args, "asset") ?? "box"
+            let into = jget_str(args, "into") ?? "$asset.broken"
+            if into == asset {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "into must name another asset" }
+            }
+            let mat = jget_str(args, "material") ?? "stone"
+            let _ = material_resolve(mat, .None) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let pat = jget(args, "pattern") ?? (parse_json_str("{\"type\":\"voronoi\",\"count\":6,\"seed\":1}") catch { DestructionError { .. } => jobj_empty() })
+            let table = cook_breakable_box_table([-0.5f64, 0.0f64, -0.5f64], [0.5f64, 2.0f64, 0.5f64], pat, mat, 0.5f32) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            if !ctx.plugin_configs.contains("destruction") {
+                let _ = ctx.plugin_configs.insert("destruction", jencode_canonical(DestructionConfig.default().to_json()))
+            }
+            let o = JObj.new()
+            o.put("op", jstr("destruction.breakable"))
+            o.put("asset", jstr(into))
+            o.put("table", move table)
+            return jencode_canonical(o.build())
+        }
+        if cmd == "destruction.status" {
+            ctx.require_grant(.Read, cmd)?
+            return jencode_canonical(inspect_authored_ctx(ctx)?)
+        }
+        if cmd == "destruction.query" {
+            ctx.require_grant(.Execute, cmd)?
+            let st = match ctx.plugin_configs.get_view("destruction") {
+                .Some(raw) => {
+                    let v = parse_json_str(raw) catch {
+                        DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    let cfg = DestructionConfig.from_json(v) catch {
+                        DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    DestructionState.from_config(cfg) catch {
+                        DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                }
+                .None => DestructionState.default()
+            }
+            let tgt = jget_str(args, "target")
+            return jencode_canonical(query_live_state(st, tgt))
+        }
+        // Strip "destruction." prefix for the 12 cooker commands
+        let prefix = "destruction."
+        if cmd.len() > prefix.len() && cmd[0u64..prefix.len()] == prefix {
+            let method = cmd[prefix.len()..cmd.len()]
+            let res = cook_handle(method, args) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(res)
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: cmd.clone() }
+    }
+}

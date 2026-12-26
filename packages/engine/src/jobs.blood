@@ -1,0 +1,380 @@
+/// Leased background job queue (`jobs.rs`) with admission control, lease renewal,
+/// progress updates, cancellation, build planning, and SHA-256 build seals.
+namespace engine
+
+pub const JOB_LEASE_TTL_TICKS: u64 = 9u64
+pub const MAX_CONCURRENT_ACTOR_JOBS: u64 = 2u64
+
+@derive(Copy, Eq, Show)
+pub enum JobState {
+    Queued
+    Running
+    Succeeded
+    Failed
+    Cancelled
+}
+
+pub fn JobState.as_str(s: JobState) -> str {
+    match s {
+        .Queued => "queued"
+        .Running => "running"
+        .Succeeded => "succeeded"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+pub struct JobRecord {
+    pub id: str
+    pub actor: str
+    pub session_id: str
+    pub revision: str
+    pub operation: str
+    pub args_json: str
+    pub state: JobState
+    pub created: u64
+    pub updated: u64
+    pub lease: Option<str>
+    pub progress_percent: u32
+    pub result_json: Option<str>
+}
+
+pub fn JobRecord.clone_job(j: JobRecord) -> JobRecord {
+    JobRecord {
+        id: j.id.clone()
+        actor: j.actor.clone()
+        session_id: j.session_id.clone()
+        revision: j.revision.clone()
+        operation: j.operation.clone()
+        args_json: j.args_json.clone()
+        state: j.state
+        created: j.created
+        updated: j.updated
+        lease: match j.lease { .Some(l) => .Some(l.clone()), .None => .None }
+        progress_percent: j.progress_percent
+        result_json: match j.result_json { .Some(r) => .Some(r.clone()), .None => .None }
+    }
+}
+
+pub fn JobRecord.to_json(j: JobRecord) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(j.id)
+    jb.push_raw(",\"session\":")
+    jb.push_str(j.session_id)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(j.revision)
+    jb.push_raw(",\"operation\":")
+    jb.push_str(j.operation)
+    jb.push_raw(",\"state\":")
+    jb.push_str(j.state.as_str())
+    jb.push_raw(",\"created\":")
+    jb.push_u64(j.created)
+    jb.push_raw(",\"updated\":")
+    jb.push_u64(j.updated)
+    jb.push_raw(",\"progress\":")
+    jb.push_u64(j.progress_percent.to_u64())
+    jb.push_raw(",\"result\":")
+    match j.result_json { .Some(r) => jb.push_raw(r), .None => jb.push_raw("null") }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub struct BuildSeal {
+    pub build_id: str
+    pub revision: str
+    pub manifest_sha256: str
+    pub result_json: str
+}
+
+/// Complete sealed finished build metadata retained for live swaps & `runtime.draft`
+/// (`crates/engine/src/jobs.rs::complete`, commit `91c947034`).
+pub struct SealedBuildSnapshot {
+    pub build_id: str
+    pub revision: str
+    pub manifest_json: str
+    pub manifest_sha256: str
+    pub parts: Option<BuildParts>
+    pub template: str
+    pub originals_only: bool
+    pub created: u64
+}
+
+pub fn SealedBuildSnapshot.clone_snap(s: SealedBuildSnapshot) -> SealedBuildSnapshot {
+    SealedBuildSnapshot {
+        build_id: s.build_id.clone()
+        revision: s.revision.clone()
+        manifest_json: s.manifest_json.clone()
+        manifest_sha256: s.manifest_sha256.clone()
+        parts: match s.parts { .Some(p) => .Some(p.clone_parts()), .None => .None }
+        template: s.template.clone()
+        originals_only: s.originals_only
+        created: s.created
+    }
+}
+
+/// Durable in-memory leased background job queue and build seal registry.
+pub struct JobQueue {
+    pub jobs: pe_codec.SortedMap<JobRecord>
+    pub order: Vec<str>
+    pub seals: pe_codec.SortedMap<BuildSeal>
+    pub sealed_builds: pe_codec.SortedMap<SealedBuildSnapshot>
+    pub next_id: u64
+    pub clock: u64
+}
+
+pub fn JobQueue.new() -> JobQueue {
+    JobQueue {
+        jobs: pe_codec.SortedMap.new<JobRecord>()
+        order: Vec.new<str>()
+        seals: pe_codec.SortedMap.new<BuildSeal>()
+        sealed_builds: pe_codec.SortedMap.new<SealedBuildSnapshot>()
+        next_id: 1u64
+        clock: 1u64
+    }
+}
+
+pub fn JobQueue.active_count_for_actor(q: JobQueue, actor: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..q.order.len() {
+        if q.jobs.get_view(q.order[i]) is .Some(j) {
+            let active = (j.state is .Queued) || (j.state is .Running)
+            if j.actor == actor && active && (q.clock <= j.updated + JOB_LEASE_TTL_TICKS) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+pub fn JobQueue.enqueue(
+    mut q: JobQueue,
+    actor: str,
+    session_id: str,
+    revision: str,
+    operation: str,
+    args_json: str,
+) -> Result<JobRecord, EngineFault> {
+    if q.active_count_for_actor(actor) >= MAX_CONCURRENT_ACTOR_JOBS {
+        return .Err(EngineFault.new("queue_full", "wait for an existing job before queuing another"))
+    }
+    let n = q.next_id
+    q.next_id += 1u64
+    q.clock += 1u64
+    let jid = "job_${n}"
+    let rec = JobRecord {
+        id: jid.clone()
+        actor: actor.clone()
+        session_id: session_id.clone()
+        revision: revision.clone()
+        operation: operation.clone()
+        args_json: args_json.clone()
+        state: .Queued
+        created: q.clock
+        updated: q.clock
+        lease: .None
+        progress_percent: 0u32
+        result_json: .None
+    }
+    let _ = q.jobs.insert(jid.clone(), rec.clone_job())
+    q.order.push(jid)
+    .Ok(move rec)
+}
+
+/// Acquires an exclusive worker lease on a queued job (`state: queued -> running`).
+pub fn JobQueue.acquire_lease(mut q: JobQueue, job_id: str) -> Result<str, EngineFault> {
+    let .Some(jv) = q.jobs.get_view(job_id) else {
+        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+    }
+    let j = jv.clone_job()
+    if !(j.state is .Queued) {
+        return .Err(EngineFault.new("invalid_job_state", "job '${job_id}' is not queued"))
+    }
+    q.clock += 1u64
+    let lease = "lease_${short_digest(pe_codec.digest_str("${job_id}:${q.clock}"), 16u64)}"
+    j.state = .Running
+    j.lease = .Some(lease.clone())
+    j.updated = q.clock
+    let _ = q.jobs.insert(job_id.clone(), move j)
+    .Ok(lease)
+}
+
+pub fn JobQueue.report_progress(mut q: JobQueue, job_id: str, lease: str, percent: u32) -> Result<(), EngineFault> {
+    let .Some(jv) = q.jobs.get_view(job_id) else {
+        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+    }
+    let j = jv.clone_job()
+    let held = match j.lease { .Some(l) => l == lease, .None => false }
+    if !(j.state is .Running) || !held {
+        return .Err(EngineFault.new("lease_lost", "job cancelled or lease lost"))
+    }
+    q.clock += 1u64
+    j.updated = q.clock
+    j.progress_percent = if percent > 100u32 { 100u32 } else { percent }
+    let _ = q.jobs.insert(job_id.clone(), move j)
+    .Ok(())
+}
+
+/// Only the active lease owner can publish a succeeded job result (`jobs.rs::complete`).
+pub fn JobQueue.complete_job(mut q: JobQueue, job_id: str, lease: str, result_json: str) -> Result<JobRecord, EngineFault> {
+    let .Some(jv) = q.jobs.get_view(job_id) else {
+        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+    }
+    let j = jv.clone_job()
+    let held = match j.lease { .Some(l) => l == lease, .None => false }
+    if !(j.state is .Running) || !held {
+        return .Err(EngineFault.new("lease_lost", "job cancelled or lease lost"))
+    }
+    q.clock += 1u64
+    j.state = .Succeeded
+    j.lease = .None
+    j.updated = q.clock
+    j.progress_percent = 100u32
+    j.result_json = .Some(result_json.clone())
+    let out = j.clone_job()
+    let _ = q.jobs.insert(job_id.clone(), move j)
+    .Ok(move out)
+}
+
+pub fn JobQueue.cancel_job(mut q: JobQueue, session_id: str, job_id: str) -> Result<JobRecord, EngineFault> {
+    let .Some(jv) = q.jobs.get_view(job_id) else {
+        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+    }
+    let j = jv.clone_job()
+    if j.session_id != session_id {
+        return .Err(EngineFault.new("unknown_job", "job '${job_id}' belongs to another session"))
+    }
+    q.clock += 1u64
+    j.state = .Cancelled
+    j.lease = .None
+    j.updated = q.clock
+    let out = j.clone_job()
+    let _ = q.jobs.insert(job_id.clone(), move j)
+    .Ok(move out)
+}
+
+pub fn JobQueue.cancel_session_jobs(mut q: JobQueue, session_id: str) {
+    for i in 0u64..q.order.len() {
+        let jid = q.order[i].clone()
+        if q.jobs.get_view(jid) is .Some(jv) {
+            let active = (jv.state is .Queued) || (jv.state is .Running)
+            if jv.session_id == session_id && active {
+                let next = jv.clone_job()
+                next.state = .Cancelled
+                next.lease = .None
+                q.clock += 1u64
+                next.updated = q.clock
+                let _ = q.jobs.insert(jid, move next)
+            }
+        }
+    }
+}
+
+pub fn JobQueue.pin_build_seal(mut q: JobQueue, build_id: str, revision: str, manifest_sha256: str, result_json: str) -> Result<(), EngineFault> {
+    if q.seals.get_view(build_id) is .Some(existing) {
+        if existing.manifest_sha256 != manifest_sha256 {
+            return .Err(EngineFault.new("seal_conflict", "inconsistent manifest pin for build '${build_id}'"))
+        }
+        return .Ok(())
+    }
+    let _ = q.seals.insert(build_id.clone(), BuildSeal {
+        build_id: build_id.clone()
+        revision: revision.clone()
+        manifest_sha256: manifest_sha256.clone()
+        result_json: result_json.clone()
+    })
+    .Ok(())
+}
+
+/// Records a finished `PackedBundle` (including its `parts.b3` digests) as a sealed build.
+/// Drafts are NEVER registered here so they never appear in build lists.
+pub fn JobQueue.register_sealed_bundle(
+    mut q: JobQueue,
+    revision: str,
+    bundle: PackedBundle,
+    include_parts: bool,
+) -> Result<(), EngineFault> {
+    q.clock += 1u64
+    let res = "{\"build\":\"${bundle.build_id}\",\"revision\":\"${revision}\"}"
+    q.pin_build_seal(bundle.build_id, revision, bundle.manifest_sha256, res)?
+    let _ = q.sealed_builds.insert(bundle.build_id.clone(), SealedBuildSnapshot {
+        build_id: bundle.build_id.clone()
+        revision: revision.clone()
+        manifest_json: bundle.manifest_json.clone()
+        manifest_sha256: bundle.manifest_sha256.clone()
+        parts: if include_parts { .Some(bundle.parts.clone_parts()) } else { .None }
+        template: bundle.template.clone()
+        originals_only: bundle.originals_only
+        created: q.clock
+    })
+    .Ok(())
+}
+
+pub fn JobQueue.list_builds_ids(q: JobQueue) -> Vec<str> {
+    q.seals.keys_cloned()
+}
+
+pub fn JobQueue.list_for_session_json(q: JobQueue, session_id: str) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"jobs\":[")
+    let count: u64 = 0u64
+    for i in 0u64..q.order.len() {
+        if q.jobs.get_view(q.order[i]) is .Some(j) {
+            if j.session_id == session_id {
+                if count > 0u64 { jb.push_byte(44u8) }
+                jb.push_raw(j.to_json())
+                count += 1u64
+            }
+        }
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Identifies abandoned `<kind>_<32-hex>` working folders under `.engine/work/` while sparing
+/// active `lease_*` directories and non-token folders (`origin/main` commit `10160f553`).
+pub fn is_forgotten_work_folder_name(name: str) -> bool {
+    let .Some((kind, id)) = rsplit_once_byte(name, 95u8) else { return false }
+    if kind.len() == 0u64 || kind == "lease" { return false }
+    let ib: [u8] = id
+    if ib.len() != 32u64 { return false }
+    for i in 0u64..32u64 {
+        let c = ib[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Adaptive polling interval for `job.wait` (5 ms .. 60 ms, `origin/main` `jobs.rs::wait`).
+pub fn adaptive_job_wait_ms(elapsed_ms: u64) -> u64 {
+    let step = elapsed_ms / 16u64
+    if step < 5u64 { 5u64 } else if step > 60u64 { 60u64 } else { step }
+}
+
+/// Sweeps forgotten `<kind>_<32-hex>` working directories under `<root>/.engine/work/`
+/// that are not in `active_names`.
+pub fn sweep_forgotten_work_dirs(root: str, active_names: [str]) -> Result<Vec<str>, EngineFault> needs { std.sys.Fs } {
+    let work_dir = "${root}/.engine/work"
+    let removed = Vec.new<str>()
+    if !(std.sys.Fs.exists(work_dir) catch { std.sys.IoError { .. } => false }) {
+        return .Ok(move removed)
+    }
+    let entries = std.sys.Fs.list(work_dir) catch {
+        std.sys.IoError { .. } => return .Ok(move removed)
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if !is_forgotten_work_folder_name(name) { continue }
+        let keep = false
+        for j in 0u64..active_names.len() {
+            if active_names[j] == name { keep = true; break }
+        }
+        if keep { continue }
+        let full = "${work_dir}/${name}"
+        if (try std.sys.Fs.remove_tree(full)).is_ok() {
+            removed.push(name)
+        }
+    }
+    .Ok(move removed)
+}

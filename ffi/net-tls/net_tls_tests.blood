@@ -1,0 +1,482 @@
+/// Live native verification tests for `ffi/net-tls`:
+/// 1. Triple-locked C struct layout lockstep (`@derive(abi.C)` + C23 `_Static_assert` + `pe_net_layout_report`).
+/// 2. Live loopback non-blocking UDP bidirectional packet exchange & `WOULD_BLOCK` check.
+/// 3. Live loopback non-blocking TCP accept/connect/send/recv & `WOULD_BLOCK` check.
+/// 4. Live OpenSSL ECDSA P-256 self-signed X.509 certgen + DER & SPKI SHA-256 pin cross-check
+///    against pure Blood `std.crypto.sha256` + live loopback TLS 1.3 handshake + encrypted I/O
+///    + peer SPKI pin verification.
+/// 5. Audited QUIC/WebTransport capability & unvendored `NET_ERR_UNAVAILABLE` contract check.
+namespace pe.ffi.net_tls
+
+test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof report" {
+    provide { NetTlsRaw } {
+        let rep = PeNetLayoutReport {
+            caps_size: 0u32, caps_align: 0u32,
+            addr_size: 0u32, addr_align: 0u32,
+            io_res_size: 0u32, io_res_align: 0u32,
+            tls_cfg_size: 0u32, tls_cfg_align: 0u32,
+            cert_hashes_size: 0u32, cert_hashes_align: 0u32,
+            quic_cfg_size: 0u32, quic_cfg_align: 0u32,
+            report_size: 0u32, report_align: 0u32,
+        }
+        NetTlsRaw.layout_report(mut rep)
+
+        assert rep.caps_size.to_u64()         == std.mem.size_of<PeNetCaps>()
+        assert rep.caps_align.to_u64()        == std.mem.align_of<PeNetCaps>()
+        assert rep.addr_size.to_u64()         == std.mem.size_of<PeNetAddr>()
+        assert rep.addr_align.to_u64()        == std.mem.align_of<PeNetAddr>()
+        assert rep.io_res_size.to_u64()       == std.mem.size_of<PeNetIoResult>()
+        assert rep.io_res_align.to_u64()      == std.mem.align_of<PeNetIoResult>()
+        assert rep.tls_cfg_size.to_u64()      == std.mem.size_of<PeNetTlsConfig>()
+        assert rep.tls_cfg_align.to_u64()     == std.mem.align_of<PeNetTlsConfig>()
+        assert rep.cert_hashes_size.to_u64()  == std.mem.size_of<PeNetCertHashes>()
+        assert rep.cert_hashes_align.to_u64() == std.mem.align_of<PeNetCertHashes>()
+        assert rep.quic_cfg_size.to_u64()     == std.mem.size_of<PeNetQuicConfig>()
+        assert rep.quic_cfg_align.to_u64()    == std.mem.align_of<PeNetQuicConfig>()
+        assert rep.report_size.to_u64()       == std.mem.size_of<PeNetLayoutReport>()
+        assert rep.report_align.to_u64()      == std.mem.align_of<PeNetLayoutReport>()
+
+        let hdr = net_tls_abi_header()
+        assert hdr.contains("PeNetCaps")
+        assert hdr.contains("PeNetAddr")
+        assert hdr.contains("PeNetTlsConfig")
+        assert hdr.contains("PeNetCertHashes")
+        assert hdr.contains("PeNetQuicConfig")
+    }
+}
+
+test "live loopback non-blocking UDP bidirectional packet exchange" {
+    provide { NetTlsRaw } {
+        let local_a = zero_addr()
+        let local_b = zero_addr()
+        let sock_a = NetTlsRaw.udp_bind(loopback_v4(0u16), mut local_a)
+        let sock_b = NetTlsRaw.udp_bind(loopback_v4(0u16), mut local_b)
+        assert sock_a >= 0i64
+        assert sock_b >= 0i64
+        assert local_a.port != 0u16
+        assert local_b.port != 0u16
+        assert local_a.port != local_b.port
+        defer {
+            NetTlsRaw.udp_close(sock_a)
+            NetTlsRaw.udp_close(sock_b)
+        }
+
+        // Non-blocking empty receive reports WOULD_BLOCK cleanly
+        let empty_buf: [u8; 64] = [0u8; 64]
+        let from_addr = zero_addr()
+        let io = zero_io_result()
+        NetTlsRaw.udp_recv_from(sock_b, mut empty_buf, mut from_addr, mut io)
+        assert io.status == NET_ERR_WOULD_BLOCK
+        assert io.would_block == 1u32
+
+        // Send 0xD1-style datagram A -> B
+        let payload_ab = b"PsychoEngine-UDP-Loopback-Ping-0xB1-0xD1"
+        NetTlsRaw.udp_send_to(sock_a, payload_ab, local_b, mut io)
+        assert io.status == NET_OK
+        assert io.bytes == payload_ab.len()
+
+        let rx_buf: [u8; 256] = [0u8; 256]
+        let got_ab: bool = false
+        for _ in 0u32..1000u32 {
+            NetTlsRaw.udp_recv_from(sock_b, mut rx_buf, mut from_addr, mut io)
+            if io.status == NET_OK {
+                got_ab = true
+                break
+            }
+        }
+        assert got_ab
+        assert io.bytes == payload_ab.len()
+        assert from_addr.port == local_a.port
+        assert from_addr.family == NET_FAMILY_IPV4
+        for i in 0u64..payload_ab.len() {
+            assert rx_buf[i] == payload_ab[i]
+        }
+
+        // Echo B -> A
+        let payload_ba = b"PsychoEngine-UDP-Loopback-Pong-ACK"
+        NetTlsRaw.udp_send_to(sock_b, payload_ba, from_addr, mut io)
+        assert io.status == NET_OK
+        assert io.bytes == payload_ba.len()
+
+        let rx_back: [u8; 256] = [0u8; 256]
+        let from_b = zero_addr()
+        let got_ba: bool = false
+        for _ in 0u32..1000u32 {
+            NetTlsRaw.udp_recv_from(sock_a, mut rx_back, mut from_b, mut io)
+            if io.status == NET_OK {
+                got_ba = true
+                break
+            }
+        }
+        assert got_ba
+        assert io.bytes == payload_ba.len()
+        assert from_b.port == local_b.port
+        for i in 0u64..payload_ba.len() {
+            assert rx_back[i] == payload_ba[i]
+        }
+    }
+}
+
+test "live loopback non-blocking TCP accept connect send recv" {
+    provide { NetTlsRaw } {
+        let listen_addr = zero_addr()
+        let listener = NetTlsRaw.tcp_listen(loopback_v4(0u16), 16u32, mut listen_addr)
+        assert listener >= 0i64
+        assert listen_addr.port != 0u16
+        defer { NetTlsRaw.tcp_close(listener) }
+
+        let io = zero_io_result()
+        let client = NetTlsRaw.tcp_connect(listen_addr, mut io)
+        assert client >= 0i64
+        defer { NetTlsRaw.tcp_close(client) }
+
+        let peer_addr = zero_addr()
+        let server: i64 = -1i64
+        for _ in 0u32..10000u32 {
+            server = NetTlsRaw.tcp_accept(listener, mut peer_addr, mut io)
+            if server >= 0i64 { break }
+        }
+        assert server >= 0i64
+        defer { NetTlsRaw.tcp_close(server) }
+
+        let msg = b"PM\x01hello-mesh-tcp-loopback"
+        let sent: u64 = 0u64
+        for _ in 0u32..10000u32 {
+            if sent >= msg.len() { break }
+            NetTlsRaw.tcp_send(client, msg[sent..msg.len()], mut io)
+            if io.status == NET_OK { sent = sent + io.bytes }
+        }
+        assert sent == msg.len()
+
+        let buf: [u8; 128] = [0u8; 128]
+        let recvd: u64 = 0u64
+        for _ in 0u32..10000u32 {
+            if recvd >= msg.len() { break }
+            NetTlsRaw.tcp_recv(server, mut buf[recvd..128u64], mut io)
+            if io.status == NET_OK { recvd = recvd + io.bytes }
+        }
+        assert recvd == msg.len()
+        for i in 0u64..msg.len() {
+            assert buf[i] == msg[i]
+        }
+    }
+}
+
+test "live OpenSSL self-signed cert SPKI pin and loopback TLS 1.3 encrypted exchange" {
+    provide { NetTlsRaw } {
+        let caps = PeNetCaps {
+            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+        }
+        NetTlsRaw.caps(mut caps)
+        assert caps.has_udp == 1u32
+        assert caps.has_tcp == 1u32
+        // On macOS with Homebrew OpenSSL 3/4 installed, audited TLS MUST be live
+        if std.os.target_os() == 1u8 {
+            assert caps.tls_backend == TLS_BACKEND_OPENSSL || caps.tls_backend == TLS_BACKEND_BORINGSSL
+        }
+
+        if caps.tls_backend != TLS_BACKEND_NONE {
+            // 1. Generate live 14-day ECDSA P-256 self-signed cert + key
+            let cert_der: [u8; 4096] = [0u8; 4096]
+            let cert_pem: [u8; 4096] = [0u8; 4096]
+            let key_pem:  [u8; 4096] = [0u8; 4096]
+            let gen = zero_cert_hashes()
+            NetTlsRaw.tls_generate_self_signed(
+                b"localhost",
+                14u32,
+                mut cert_der,
+                mut cert_pem,
+                mut key_pem,
+                mut gen,
+            )
+            assert gen.status == NET_OK
+            assert gen.cert_der_len > 100u32
+            assert gen.cert_pem_len > 100u32
+            assert gen.key_pem_len > 100u32
+
+            // 2. Cross-check DER SHA-256 directly against pure-Blood std.crypto.sha256!
+            let der_slice = cert_der[0u64..gen.cert_der_len.to_u64()]
+            let blood_sha = std.crypto.sha256(der_slice)
+            assert bytes32_eq(gen.cert_sha256, blood_sha)
+
+            // 3. Re-hash DER via pe_net_tls_hash_cert_spki and confirm exact cert + SPKI pin match
+            let rehash = zero_cert_hashes()
+            NetTlsRaw.tls_hash_cert_spki(der_slice, mut rehash)
+            assert rehash.status == NET_OK
+            assert bytes32_eq(gen.cert_sha256, rehash.cert_sha256)
+            assert bytes32_eq(gen.spki_sha256, rehash.spki_sha256)
+            assert !bytes32_eq(gen.cert_sha256, gen.spki_sha256)
+
+            // 4. Create TLS server & client contexts (client pins/verifies against self-signed CA)
+            let pem_c = cert_pem[0u64..gen.cert_pem_len.to_u64()]
+            let pem_k = key_pem[0u64..gen.key_pem_len.to_u64()]
+            let empty_bytes: [u8; 0] = []
+            let srv_cfg = tls_server_config(false, TLS_VER_1_3)
+            let cli_cfg = tls_client_config(true, TLS_VER_1_3)
+            let srv_ctx = NetTlsRaw.tls_ctx_new_pem(srv_cfg, pem_c, pem_k, empty_bytes, b"pe-mesh-v1")
+            let cli_ctx = NetTlsRaw.tls_ctx_new_pem(cli_cfg, empty_bytes, empty_bytes, pem_c, b"pe-mesh-v1")
+            assert srv_ctx != 0u64
+            assert cli_ctx != 0u64
+            defer {
+                NetTlsRaw.tls_ctx_free(srv_ctx)
+                NetTlsRaw.tls_ctx_free(cli_ctx)
+            }
+
+            // 5. Open live non-blocking loopback TCP pair and drive full TLS 1.3 handshake
+            let listen_addr = zero_addr()
+            let listener = NetTlsRaw.tcp_listen(loopback_v4(0u16), 8u32, mut listen_addr)
+            assert listener >= 0i64
+            defer { NetTlsRaw.tcp_close(listener) }
+
+            let io = zero_io_result()
+            let cli_fd = NetTlsRaw.tcp_connect(listen_addr, mut io)
+            assert cli_fd >= 0i64
+            defer { NetTlsRaw.tcp_close(cli_fd) }
+
+            let peer_addr = zero_addr()
+            let srv_fd: i64 = -1i64
+            for _ in 0u32..10000u32 {
+                srv_fd = NetTlsRaw.tcp_accept(listener, mut peer_addr, mut io)
+                if srv_fd >= 0i64 { break }
+            }
+            assert srv_fd >= 0i64
+            defer { NetTlsRaw.tcp_close(srv_fd) }
+
+            let srv_ssl = NetTlsRaw.tls_wrap_fd(srv_ctx, srv_fd, 1u32, empty_bytes)
+            let cli_ssl = NetTlsRaw.tls_wrap_fd(cli_ctx, cli_fd, 0u32, b"localhost")
+            assert srv_ssl != 0u64
+            assert cli_ssl != 0u64
+            defer {
+                NetTlsRaw.tls_close(cli_ssl)
+                NetTlsRaw.tls_close(srv_ssl)
+            }
+
+            let srv_done: bool = false
+            let cli_done: bool = false
+            for _ in 0u32..50000u32 {
+                if !cli_done {
+                    let rc = NetTlsRaw.tls_handshake(cli_ssl)
+                    if rc == NET_OK { cli_done = true }
+                    else { assert rc == NET_ERR_WOULD_BLOCK }
+                }
+                if !srv_done {
+                    let rs = NetTlsRaw.tls_handshake(srv_ssl)
+                    if rs == NET_OK { srv_done = true }
+                    else { assert rs == NET_ERR_WOULD_BLOCK }
+                }
+                if srv_done && cli_done { break }
+            }
+            assert srv_done && cli_done
+            assert NetTlsRaw.tls_protocol_version(cli_ssl) == TLS_VER_1_3
+            assert NetTlsRaw.tls_protocol_version(srv_ssl) == TLS_VER_1_3
+
+            // 6. Verify negotiated peer certificate DER SHA-256 and SPKI SHA-256 pin!
+            let peer_hashes = zero_cert_hashes()
+            NetTlsRaw.tls_peer_cert_hashes(cli_ssl, mut peer_hashes)
+            assert peer_hashes.status == NET_OK
+            assert bytes32_eq(peer_hashes.cert_sha256, gen.cert_sha256)
+            assert bytes32_eq(peer_hashes.spki_sha256, gen.spki_sha256)
+
+            // 7. Encrypted bidirectional application payload roundtrip (client -> server -> client)
+            let secret_c2s = b"PsychoEngine-TLS13-Encrypted-Delta-Frame-0xB1"
+            let sent: u64 = 0u64
+            for _ in 0u32..50000u32 {
+                if sent >= secret_c2s.len() { break }
+                NetTlsRaw.tls_send(cli_ssl, secret_c2s[sent..secret_c2s.len()], mut io)
+                if io.status == NET_OK { sent = sent + io.bytes }
+            }
+            assert sent == secret_c2s.len()
+
+            let rx_srv: [u8; 256] = [0u8; 256]
+            let got_srv: u64 = 0u64
+            for _ in 0u32..50000u32 {
+                if got_srv >= secret_c2s.len() { break }
+                NetTlsRaw.tls_recv(srv_ssl, mut rx_srv[got_srv..256u64], mut io)
+                if io.status == NET_OK { got_srv = got_srv + io.bytes }
+            }
+            assert got_srv == secret_c2s.len()
+            for i in 0u64..secret_c2s.len() {
+                assert rx_srv[i] == secret_c2s[i]
+            }
+
+            let secret_s2c = b"PsychoEngine-TLS13-Server-Verified-ACK"
+            let sent2: u64 = 0u64
+            for _ in 0u32..50000u32 {
+                if sent2 >= secret_s2c.len() { break }
+                NetTlsRaw.tls_send(srv_ssl, secret_s2c[sent2..secret_s2c.len()], mut io)
+                if io.status == NET_OK { sent2 = sent2 + io.bytes }
+            }
+            assert sent2 == secret_s2c.len()
+
+            let rx_cli: [u8; 256] = [0u8; 256]
+            let got_cli: u64 = 0u64
+            for _ in 0u32..50000u32 {
+                if got_cli >= secret_s2c.len() { break }
+                NetTlsRaw.tls_recv(cli_ssl, mut rx_cli[got_cli..256u64], mut io)
+                if io.status == NET_OK { got_cli = got_cli + io.bytes }
+            }
+            assert got_cli == secret_s2c.len()
+            for i in 0u64..secret_s2c.len() {
+                assert rx_cli[i] == secret_s2c[i]
+            }
+        }
+    }
+}
+
+test "QUIC/WebTransport capability and unvendored backend contract" {
+    provide { NetTlsRaw } {
+        let caps = PeNetCaps {
+            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+        }
+        NetTlsRaw.caps(mut caps)
+        assert caps.max_datagram_bytes == 1200u32
+
+        if caps.quic_backend == QUIC_BACKEND_NONE {
+            let qcfg = PeNetQuicConfig {
+                is_server: 1u32, enable_datagrams: 1u32, max_datagram_size: 1200u32,
+                idle_timeout_ms: 10000u32, keep_alive_ms: 3000u32, max_streams: 64u32,
+                flags: 0u32, _pad: 0u32,
+            }
+            let empty_b: [u8; 0] = []
+            let io = zero_io_result()
+            let ep = NetTlsRaw.quic_endpoint_open(qcfg, loopback_v4(0u16), empty_b, empty_b, b"h3", mut io)
+            assert ep == 0u64
+            assert io.status == NET_ERR_UNAVAILABLE
+
+            let buf: [u8; 64] = [0u8; 64]
+            NetTlsRaw.quic_send_datagram(0u64, 1u64, b"dgram", mut io)
+            assert io.status == NET_ERR_UNAVAILABLE
+            NetTlsRaw.quic_recv_datagram(0u64, mut buf, mut io)
+            assert io.status == NET_ERR_UNAVAILABLE
+        }
+    }
+}
+
+test "live OpenSSL mTLS client certificate enforcement and rogue peer rejection" {
+    provide { NetTlsRaw } {
+        let caps = PeNetCaps {
+            tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+            tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+        }
+        NetTlsRaw.caps(mut caps)
+        if caps.tls_backend == TLS_BACKEND_NONE { return }
+
+        // Generate two independent self-signed identities: trusted server/client + rogue client
+        let srv_der: [u8; 4096] = [0u8; 4096]
+        let srv_pem: [u8; 4096] = [0u8; 4096]
+        let srv_key: [u8; 4096] = [0u8; 4096]
+        let srv_h = zero_cert_hashes()
+        NetTlsRaw.tls_generate_self_signed(b"mesh-shard-0", 14u32, mut srv_der, mut srv_pem, mut srv_key, mut srv_h)
+        assert srv_h.status == NET_OK
+
+        let cli_der: [u8; 4096] = [0u8; 4096]
+        let cli_pem: [u8; 4096] = [0u8; 4096]
+        let cli_key: [u8; 4096] = [0u8; 4096]
+        let cli_h = zero_cert_hashes()
+        NetTlsRaw.tls_generate_self_signed(b"mesh-proxy-0", 14u32, mut cli_der, mut cli_pem, mut cli_key, mut cli_h)
+        assert cli_h.status == NET_OK
+
+        let rogue_der: [u8; 4096] = [0u8; 4096]
+        let rogue_pem: [u8; 4096] = [0u8; 4096]
+        let rogue_key: [u8; 4096] = [0u8; 4096]
+        let rogue_h = zero_cert_hashes()
+        NetTlsRaw.tls_generate_self_signed(b"rogue-node", 14u32, mut rogue_der, mut rogue_pem, mut rogue_key, mut rogue_h)
+        assert rogue_h.status == NET_OK
+
+        let sp = srv_pem[0u64..srv_h.cert_pem_len.to_u64()]
+        let sk = srv_key[0u64..srv_h.key_pem_len.to_u64()]
+        let cp = cli_pem[0u64..cli_h.cert_pem_len.to_u64()]
+        let ck = cli_key[0u64..cli_h.key_pem_len.to_u64()]
+        let rp = rogue_pem[0u64..rogue_h.cert_pem_len.to_u64()]
+        let rk = rogue_key[0u64..rogue_h.key_pem_len.to_u64()]
+        let empty_b: [u8; 0] = []
+
+        // Server requires mTLS trusting `cli_pem`; authorized client trusts `srv_pem`
+        let srv_ctx = NetTlsRaw.tls_ctx_new_pem(tls_server_config(true, TLS_VER_1_3), sp, sk, cp, b"pe-s2s")
+        let ok_cli_ctx = NetTlsRaw.tls_ctx_new_pem(tls_client_config(true, TLS_VER_1_3), cp, ck, sp, b"pe-s2s")
+        let rogue_cli_ctx = NetTlsRaw.tls_ctx_new_pem(tls_client_config(true, TLS_VER_1_3), rp, rk, sp, b"pe-s2s")
+        assert srv_ctx != 0u64 && ok_cli_ctx != 0u64 && rogue_cli_ctx != 0u64
+        defer {
+            NetTlsRaw.tls_ctx_free(srv_ctx)
+            NetTlsRaw.tls_ctx_free(ok_cli_ctx)
+            NetTlsRaw.tls_ctx_free(rogue_cli_ctx)
+        }
+
+        let listen_addr = zero_addr()
+        let listener = NetTlsRaw.tcp_listen(loopback_v4(0u16), 8u32, mut listen_addr)
+        assert listener >= 0i64
+        defer { NetTlsRaw.tcp_close(listener) }
+
+        // Case 1: Authorized mTLS peer succeeds and server verifies client SPKI pin
+        let io = zero_io_result()
+        let cfd1 = NetTlsRaw.tcp_connect(listen_addr, mut io)
+        assert cfd1 >= 0i64
+        defer { NetTlsRaw.tcp_close(cfd1) }
+        let pa = zero_addr()
+        let sfd1: i64 = -1i64
+        for _ in 0u32..10000u32 {
+            sfd1 = NetTlsRaw.tcp_accept(listener, mut pa, mut io)
+            if sfd1 >= 0i64 { break }
+        }
+        assert sfd1 >= 0i64
+        defer { NetTlsRaw.tcp_close(sfd1) }
+
+        let sssl1 = NetTlsRaw.tls_wrap_fd(srv_ctx, sfd1, 1u32, empty_b)
+        let cssl1 = NetTlsRaw.tls_wrap_fd(ok_cli_ctx, cfd1, 0u32, b"mesh-shard-0")
+        assert sssl1 != 0u64 && cssl1 != 0u64
+        defer {
+            NetTlsRaw.tls_close(cssl1)
+            NetTlsRaw.tls_close(sssl1)
+        }
+        let sd1: bool = false
+        let cd1: bool = false
+        for _ in 0u32..50000u32 {
+            if !cd1 {
+                let rc = NetTlsRaw.tls_handshake(cssl1)
+                if rc == NET_OK { cd1 = true } else { assert rc == NET_ERR_WOULD_BLOCK }
+            }
+            if !sd1 {
+                let rs = NetTlsRaw.tls_handshake(sssl1)
+                if rs == NET_OK { sd1 = true } else { assert rs == NET_ERR_WOULD_BLOCK }
+            }
+            if sd1 && cd1 { break }
+        }
+        assert sd1 && cd1
+        let srv_seen_cli = zero_cert_hashes()
+        NetTlsRaw.tls_peer_cert_hashes(sssl1, mut srv_seen_cli)
+        assert srv_seen_cli.status == NET_OK
+        assert bytes32_eq(srv_seen_cli.spki_sha256, cli_h.spki_sha256)
+
+        // Case 2: Rogue mTLS client MUST be rejected by the server during handshake
+        let cfd2 = NetTlsRaw.tcp_connect(listen_addr, mut io)
+        assert cfd2 >= 0i64
+        defer { NetTlsRaw.tcp_close(cfd2) }
+        let sfd2: i64 = -1i64
+        for _ in 0u32..10000u32 {
+            sfd2 = NetTlsRaw.tcp_accept(listener, mut pa, mut io)
+            if sfd2 >= 0i64 { break }
+        }
+        assert sfd2 >= 0i64
+        defer { NetTlsRaw.tcp_close(sfd2) }
+
+        let sssl2 = NetTlsRaw.tls_wrap_fd(srv_ctx, sfd2, 1u32, empty_b)
+        let cssl2 = NetTlsRaw.tls_wrap_fd(rogue_cli_ctx, cfd2, 0u32, b"mesh-shard-0")
+        assert sssl2 != 0u64 && cssl2 != 0u64
+        defer {
+            NetTlsRaw.tls_close(cssl2)
+            NetTlsRaw.tls_close(sssl2)
+        }
+        let rejected: bool = false
+        for _ in 0u32..50000u32 {
+            let _ = NetTlsRaw.tls_handshake(cssl2)
+            let rs = NetTlsRaw.tls_handshake(sssl2)
+            if rs == NET_ERR_TLS_VERIFY || rs == NET_ERR_TLS_HANDSHAKE {
+                rejected = true
+                break
+            }
+        }
+        assert rejected
+    }
+}

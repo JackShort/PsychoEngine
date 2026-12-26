@@ -1,6 +1,6 @@
 // The sun's detail cascade against the near cascade at close range. A
 // camera 1.16 m over the floor looks down at the shadow of a thin wall
-// (sun-detail.psy). Each edge is read along a line of floor points 1 mm
+// (sun-detail.venom). Each edge is read along a line of floor points 1 mm
 // apart with the detail cascade on and off: the 10 to 90 percent width of
 // a hard edge, of the narrow edge at the wall's foot, and of the wide
 // penumbra under its top edge, which must keep its width. The report's

@@ -1,0 +1,105 @@
+/// 256-byte row-aligned headless frame readback planner, strided un-padder (`pkg/gpu.RowLayout`),
+/// and deterministic RGBA8 BLAKE3 parity checksum (`pe-codec`).
+/// Matches `ffi/wgpu/c/pe_wgpu_shim.c::pe_wgpu_plan_row_copy` 1:1.
+namespace pe_render
+
+@derive(Copy, Eq, Show)
+pub struct ReadbackPlan {
+    pub layout: gpu.RowLayout
+    pub aligned_bpr: u32
+    pub tight_bpr: u32
+    pub rows_per_stripe: u32
+    pub stripe_count: u32
+    pub stripe_bytes: u64
+    pub tight_total_bytes: u64
+}
+
+/// Computes a 256-byte-aligned striped readback plan bounded by `max_buffer_bytes`
+/// (mirroring `pe_wgpu_plan_row_copy` for large headless screenshots / `--preview-worker`).
+pub fn plan_readback(width: u32, height: u32, bpp: u32, max_buffer_bytes: u64) -> Option<ReadbackPlan> {
+    if width == 0u32 || height == 0u32 || bpp == 0u32 { return .None }
+    let layout = gpu.RowLayout.new(width, height, bpp, gpu.WEBGPU_ROW_ALIGN)?
+    let aligned_u64 = layout.aligned_bpr()
+    let aligned_bpr = layout.aligned_bpr_u32()?
+    let tight_bpr = layout.tight_bpr().to_u32()
+    if aligned_u64 == 0u64 || max_buffer_bytes < aligned_u64 { return .None }
+
+    let max_rows_u64 = max_buffer_bytes / aligned_u64
+    let rows_per_stripe: u32 = if max_rows_u64 >= height.to_u64() {
+        height
+    } else {
+        max_rows_u64.to_u32()
+    }
+    if rows_per_stripe == 0u32 { return .None }
+    let stripe_count: u32 = (height + rows_per_stripe - 1u32) / rows_per_stripe
+    .Some(ReadbackPlan {
+        layout
+        aligned_bpr
+        tight_bpr
+        rows_per_stripe
+        stripe_count
+        stripe_bytes: aligned_u64 * rows_per_stripe.to_u64()
+        tight_total_bytes: layout.tight_bytes()
+    })
+}
+
+/// Strips 256-byte row padding from `padded_src` into a tightly packed RGBA8 buffer
+/// using `pkg/gpu.copy_rows`.
+pub fn unpad_readback_rows(plan: ReadbackPlan, padded_src: [u8]) -> Option<Vec<u8>> {
+    let tight_len = plan.tight_total_bytes
+    let out = Vec.filled<u8>(tight_len, 0u8)
+    let ok = gpu.copy_rows(
+        mut out.items.slice_mut(0u64, tight_len),
+        plan.tight_bpr.to_u64(),
+        padded_src,
+        plan.aligned_bpr.to_u64(),
+        plan.tight_bpr.to_u64(),
+        plan.layout.height(),
+    )
+    if !ok { return .None }
+    .Some(move out)
+}
+
+/// Deterministic headless readback digest for visual parity verification.
+@derive(Eq, Show)
+pub struct ReadbackDigest {
+    pub width: u32
+    pub height: u32
+    pub tight_bytes: u64
+    pub blake3_hex: str
+}
+
+/// Computes the canonical BLAKE3 hex digest over tightly packed RGBA8 pixels.
+pub fn digest_tight_rgba8(width: u32, height: u32, tight_rgba8: [u8]) -> ReadbackDigest {
+    ReadbackDigest {
+        width
+        height
+        tight_bytes: tight_rgba8.len()
+        blake3_hex: pe_codec.digest(tight_rgba8)
+    }
+}
+
+/// Un-pads 256B-strided GPU readback bytes and computes the canonical RGBA8 BLAKE3 digest.
+pub fn digest_padded_readback(plan: ReadbackPlan, padded_src: [u8]) -> Option<ReadbackDigest> {
+    let tight = unpad_readback_rows(plan, padded_src)?
+    .Some(digest_tight_rgba8(plan.layout.width(), plan.layout.height(), tight.view_of()))
+}
+
+/// Synthesizes deterministic test RGBA8 gradient pixels matching a camera/frame tick
+/// (used by headless/null software readback when no physical GPU surface is attached).
+pub fn synthesize_headless_rgba8(width: u32, height: u32, tick: u32) -> Vec<u8> {
+    let total = width.to_u64() * height.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    for y in 0u32..height {
+        for x in 0u32..width {
+            let r = ((x * 7u32 + tick * 3u32) & 255u32).to_u8()
+            let g = ((y * 11u32 + tick * 5u32) & 255u32).to_u8()
+            let b = (((x ^ y) * 13u32 + 64u32) & 255u32).to_u8()
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(255u8)
+        }
+    }
+    out
+}

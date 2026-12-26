@@ -1,0 +1,223 @@
+/// Skeletal bone/socket pose sampling via `pe_plugin.PoseProvider`.
+/// Exact 1:1 port of `plugins/cloth/src/rig.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@derive(Copy, Eq, Show)
+pub struct BonePose {
+    pub node: u32
+    pub tick: u32
+    pub previous_tick: u32
+    pub visible: bool
+    pub current: [f32; 16]
+    pub previous: [f32; 16]
+}
+
+pub fn identity_mat4_cols() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+}
+
+pub fn BonePose.default() -> BonePose {
+    let id = identity_mat4_cols()
+    BonePose {
+        node: 0u32
+        tick: 0u32
+        previous_tick: 0u32
+        visible: true
+        current: id
+        previous: id
+    }
+}
+
+@derive(Eq, Show)
+pub struct BoneHistoryEntry {
+    pub entity: str
+    pub node: u32
+    pub tick: u32
+    pub mat: [f32; 16]
+}
+
+/// Deterministic history of previous-tick bone world matrices keyed by `(entity_id, joint_index)`,
+/// kept strictly sorted lexicographically by `(entity, node)` matching Rust `BTreeMap<(String, u32), _>`.
+pub struct BoneHistory {
+    pub entries: Vec<BoneHistoryEntry>
+}
+
+pub fn BoneHistory.new() -> BoneHistory {
+    BoneHistory { entries: Vec.new<BoneHistoryEntry>() }
+}
+
+pub fn BoneHistory.clear(mut h: BoneHistory) {
+    h.entries.clear()
+}
+
+pub fn BoneHistory.clone_history(h: BoneHistory) -> BoneHistory {
+    let out = Vec.with_capacity<BoneHistoryEntry>(h.entries.len())
+    for i in 0u64..h.entries.len() {
+        let e = h.entries[i]
+        out.push(BoneHistoryEntry {
+            entity: e.entity.clone()
+            node: e.node
+            tick: e.tick
+            mat: e.mat
+        })
+    }
+    BoneHistory { entries: move out }
+}
+
+priv fn cmp_bone_key(e1: str, n1: u32, e2: str, n2: u32) -> Ordering {
+    let c = pe_codec.cmp_str_bytes(e1, e2)
+    match c {
+        .Equal => {
+            if n1 < n2 { .Less } else if n1 > n2 { .Greater } else { .Equal }
+        }
+        other => other
+    }
+}
+
+priv fn BoneHistory.find_pos(h: BoneHistory, entity: str, node: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = h.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let e = h.entries[mid]
+        match cmp_bone_key(e.entity, e.node, entity, node) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+pub fn BoneHistory.insert_raw(mut h: BoneHistory, entity: str, node: u32, tick: u32, mat: [f32; 16]) {
+    let (found, pos) = h.find_pos(entity, node)
+    if found {
+        h.entries[pos].tick = tick
+        h.entries[pos].mat = mat
+        return
+    }
+    let next = Vec.with_capacity<BoneHistoryEntry>(h.entries.len() + 1u64)
+    for i in 0u64..pos {
+        let e = h.entries[i]
+        next.push(BoneHistoryEntry { entity: e.entity.clone(), node: e.node, tick: e.tick, mat: e.mat })
+    }
+    next.push(BoneHistoryEntry { entity: entity.clone(), node, tick, mat })
+    for i in pos..h.entries.len() {
+        let e = h.entries[i]
+        next.push(BoneHistoryEntry { entity: e.entity.clone(), node: e.node, tick: e.tick, mat: e.mat })
+    }
+    h.entries = move next
+}
+
+pub fn BoneHistory.sample_joint(
+    mut h: BoneHistory,
+    provider: JointPoseTable,
+    entity: str,
+    node: u32,
+    tick: u32,
+) -> BonePose fails { ClothError } {
+    if !provider.active {
+        fail cloth_err("cloth skeletal anchor on ${entity} joint ${node} requires an active PoseProvider")
+    }
+    let .Some(mat) = pe_plugin.PoseProvider.joint_world_matrix(provider, entity, node) else {
+        fail cloth_err("cloth skeletal anchor joint ${node} not found on entity ${entity}")
+    }
+    let current = mat.to_cols_array()
+    for i in 0u64..16u64 {
+        if !std.f32.is_finite(current[i]) {
+            fail cloth_err("cloth skeletal anchor joint ${node} on ${entity} returned non-finite matrix")
+        }
+    }
+    let (found, pos) = h.find_pos(entity, node)
+    let prev_tick: u32 = if tick > 0u32 { tick - 1u32 } else { 0u32 }
+    let previous = current
+    let should_insert = true
+    if found {
+        let prev_t = h.entries[pos].tick
+        previous = h.entries[pos].mat
+        if prev_t == tick {
+            prev_tick = if prev_t > 0u32 { prev_t - 1u32 } else { 0u32 }
+            should_insert = false
+        } else {
+            prev_tick = prev_t
+        }
+    }
+    if should_insert {
+        h.insert_raw(entity, node, tick, current)
+    }
+    BonePose {
+        node
+        tick
+        previous_tick: prev_tick
+        visible: true
+        current
+        previous
+    }
+}
+
+pub fn probe_joint(provider: JointPoseTable, entity: str, node: u32) -> [f32; 16] fails { ClothError } {
+    if !provider.active {
+        fail cloth_err("cloth skeletal anchor on ${entity} joint ${node} requires an active PoseProvider")
+    }
+    let .Some(mat) = pe_plugin.PoseProvider.joint_world_matrix(provider, entity, node) else {
+        fail cloth_err("cloth skeletal anchor joint ${node} not found on entity ${entity}")
+    }
+    let arr = mat.to_cols_array()
+    for i in 0u64..16u64 {
+        if !std.f32.is_finite(arr[i]) {
+            fail cloth_err("non-finite skeletal bone matrix")
+        }
+    }
+    arr
+}
+
+pub fn rig_sample(
+    a: Anchors,
+    k: u64,
+    body: str,
+    space: u32,
+    tick: u32,
+    provider: JointPoseTable,
+    mut history: BoneHistory,
+) -> BonePose fails { ClothError } {
+    if space < 2u32 || space > 3u32 {
+        fail cloth_err("skeletal anchor requires space 2 (socket) or 3 (bone)")
+    }
+    history.sample_joint(provider, body, a.nodes[k], tick)?
+}
+
+@deterministic @inline
+priv fn rig_axes(m: [f32; 16]) -> [pe_math.Vec3; 3] {
+    [
+        pe_math.Vec3.new(m[0u64], m[1u64], m[2u64]),
+        pe_math.Vec3.new(m[4u64], m[5u64], m[6u64]),
+        pe_math.Vec3.new(m[8u64], m[9u64], m[10u64]),
+    ]
+}
+
+@deterministic @inline
+pub fn rig_point(m: [f32; 16], p: pe_math.Vec3) -> pe_math.Vec3 {
+    let ax = rig_axes(m)
+    ax[0u64].scale(p.x)
+        .add(ax[1u64].scale(p.y))
+        .add(ax[2u64].scale(p.z))
+        .add(pe_math.Vec3.new(m[12u64], m[13u64], m[14u64]))
+}
+
+@deterministic @inline
+pub fn rig_normal(m: [f32; 16], n: pe_math.Vec3) -> pe_math.Vec3 {
+    let ax = rig_axes(m)
+    let x = ax[0u64]
+    let y = ax[1u64]
+    let z = ax[2u64]
+    let sign = copysign_f32(1.0f32, x.dot(y.cross(z)))
+    y.cross(z).scale(n.x)
+        .add(z.cross(x).scale(n.y))
+        .add(x.cross(y).scale(n.z))
+        .scale(sign)
+}

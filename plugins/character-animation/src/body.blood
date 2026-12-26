@@ -1,0 +1,1085 @@
+/// Multi-effector analytic 2-bone IK, pelvis shift & spine lean iteration, foot planting
+/// via `AnimPhysics.query_ray`, swing-foot sole alignment, 5-finger digit curls, secondary
+/// spring chains with sphere colliders, and `Adaptation` stride/heading/slope control.
+/// 1:1 port of `plugins/character-animation/src/body.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+@derive(Eq)
+pub struct BodyGoal {
+    pub id: u32
+    pub space: u32
+    pub owner: Option<str>
+    pub priority: u32
+    pub manual: bool
+    pub start: u32
+    pub span: u32
+    pub release: u32
+    pub grip: u32
+    pub amount: f32
+    pub desired: f32
+    pub initial: f32
+    pub tolerance: f32
+    pub point: [f32; 3]
+    pub rotation: [f32; 4]
+    pub fingers: [f32; 4]
+    pub thumb: f32
+    pub endpoint: [f32; 3]
+    pub achieved: [f32; 3]
+    pub error: f32
+    pub limit: u32
+}
+
+pub fn BodyGoal.default() -> BodyGoal {
+    BodyGoal {
+        id: 0u32, space: 0u32, owner: .None, priority: 0u32, manual: false,
+        start: 0u32, span: 0u32, release: 0u32, grip: 0u32,
+        amount: 0.0f32, desired: 0.0f32, initial: 0.0f32, tolerance: 0.0f32,
+        point: ZERO_V3, rotation: ZERO_V4, fingers: ZERO_V4, thumb: 0.0f32,
+        endpoint: ZERO_V3, achieved: ZERO_V3, error: 0.0f32, limit: 0u32,
+    }
+}
+
+pub fn BodyGoal.clone_goal(g: BodyGoal) -> BodyGoal {
+    BodyGoal {
+        id: g.id, space: g.space, owner: clone_opt_str(g.owner), priority: g.priority,
+        manual: g.manual, start: g.start, span: g.span, release: g.release, grip: g.grip,
+        amount: g.amount, desired: g.desired, initial: g.initial, tolerance: g.tolerance,
+        point: g.point, rotation: g.rotation, fingers: g.fingers, thumb: g.thumb,
+        endpoint: g.endpoint, achieved: g.achieved, error: g.error, limit: g.limit,
+    }
+}
+
+pub fn BodyGoal.encode(g: BodyGoal, mut w: BinWriter) {
+    w.u32(g.id); w.u32(g.space); w.opt_str(g.owner); w.u32(g.priority); w.bool(g.manual)
+    w.u32(g.start); w.u32(g.span); w.u32(g.release); w.u32(g.grip)
+    w.f32(g.amount); w.f32(g.desired); w.f32(g.initial); w.f32(g.tolerance)
+    w.v3(g.point); w.v4(g.rotation); w.v4(g.fingers); w.f32(g.thumb)
+    w.v3(g.endpoint); w.v3(g.achieved); w.f32(g.error); w.u32(g.limit)
+}
+
+pub fn BodyGoal.decode(mut r: BinReader, data: [u8]) -> BodyGoal fails { AnimError } {
+    BodyGoal {
+        id: r.u32(data)?, space: r.u32(data)?, owner: r.opt_str(data)?, priority: r.u32(data)?,
+        manual: r.bool(data)?, start: r.u32(data)?, span: r.u32(data)?, release: r.u32(data)?,
+        grip: r.u32(data)?, amount: r.f32(data)?, desired: r.f32(data)?, initial: r.f32(data)?,
+        tolerance: r.f32(data)?, point: r.v3(data)?, rotation: r.v4(data)?, fingers: r.v4(data)?,
+        thumb: r.f32(data)?, endpoint: r.v3(data)?, achieved: r.v3(data)?, error: r.f32(data)?,
+        limit: r.u32(data)?,
+    }
+}
+
+@deterministic
+priv fn BodyGoal.fade(mut g: BodyGoal, tick: u32, span: u32, to: f32) {
+    g.start = tick
+    g.span = span
+    g.initial = g.amount
+    g.desired = to
+}
+
+@deterministic
+priv fn BodyGoal.evaluate(mut g: BodyGoal, tick: u32) {
+    let u = if g.span == 0u32 { 1.0f32 } else { smooth(sat_sub_u32(tick, g.start).to_f32() / g.span.to_f32()) }
+    g.amount = g.initial + u * (g.desired - g.initial)
+    if g.desired == 0.0f32 && u == 1.0f32 {
+        g = BodyGoal.default()
+    }
+}
+
+@derive(Copy)
+priv struct Limb {
+    a: u64
+    b: u64
+    c: u64
+    kind: u32
+    x: f32
+    y: f32
+    min: f32
+    max: f32
+    cone: f32
+    stiffness: f32
+    target: [f32; 3]
+    rotation: [f32; 4]
+    weight: f32
+    tip: [f32; 3]
+    pole: [f32; 3]
+}
+
+priv fn Limb.default() -> Limb {
+    Limb {
+        a: 0u64, b: 0u64, c: 0u64, kind: 0u32, x: 0.0f32, y: 0.0f32,
+        min: 0.0f32, max: 0.0f32, cone: 0.0f32, stiffness: 0.0f32,
+        target: ZERO_V3, rotation: ZERO_V4, weight: 0.0f32, tip: ZERO_V3, pole: ZERO_V3,
+    }
+}
+
+@deterministic
+priv fn Limb.set(mut l: Limb, chain: [f32; 4], points: [[f32; 3]], limits: [[f32; 4]], n: u64) -> bool {
+    let a = chain[0u64].to_u64()
+    let b = chain[1u64].to_u64()
+    let c = chain[2u64].to_u64()
+    if a >= b || b >= c || c >= n { return false }
+    l.a = a; l.b = b; l.c = c
+    l.kind = chain[3u64].to_u32()
+    l.x = length3(sub3(points[b], points[a]))
+    l.y = length3(sub3(points[c], points[b]))
+    if pe_math.f32_min(l.x, l.y) < 0.0005f32 { return false }
+    let d = limits[b]
+    l.min = pe_math.f32_max(d[0u64], std.f32.abs(l.x - l.y) + 1.0e-5f32)
+    l.max = if d[1u64] <= 0.0f32 { l.x + l.y } else { pe_math.f32_min(d[1u64], l.x + l.y) }
+    l.cone = pe_math.f32_clamp(limits[a][2u64], -1.0f32, 1.0f32)
+    l.stiffness = saturate(limits[a][3u64])
+    l.max >= l.min
+}
+
+@deterministic
+priv fn Limb.pull(l: Limb, origin: [f32; 3]) -> [f32; 3] {
+    let ray = sub3(l.target, origin)
+    let dist = length3(ray)
+    let d = pe_math.f32_clamp(dist, l.min, l.max)
+    if dist < 1.0e-6f32 { return scale3(UP, -d) }
+    scale3(ray, (1.0f32 - d / dist) * l.weight)
+}
+
+@deterministic
+priv fn Limb.fit(l: Limb, mut p: [[f32; 3]], mut q: [[f32; 4]], bind: [[f32; 4]]) -> u32 {
+    let a = l.a; let b = l.b; let c = l.c
+    let first = sub3(p[b], p[a])
+    let last = sub3(p[c], p[b])
+    let desired = sub3(lerp3(p[c], l.target, l.weight), p[a])
+    let dist = length3(desired)
+    let d = pe_math.f32_clamp(dist, l.min, l.max)
+    let axis = normalized3(sub3(xyz(bind[c]), xyz(bind[a])), normalized3(first, UP))
+    let wanted = normalized3(desired, axis)
+    let dir = limit_cone(axis, wanted, l.cone)
+    let h = (l.x * l.x - l.y * l.y + d * d) / (2.0f32 * d)
+    let radius = sqrt_f32(l.x * l.x - h * h)
+    let proj_first = sub3(first, scale3(dir, dot3(dir, first)))
+    let fold = normalized3(proj_first, orthogonal(dir))
+    let proj_pole = sub3(l.pole, scale3(dir, dot3(dir, l.pole)))
+    let guide = normalized3(proj_pole, fold)
+    let side = normalized3(lerp3(fold, guide, l.weight), guide)
+    let u = add3(scale3(dir, h), scale3(side, radius))
+    p[b] = add3(p[a], u)
+    p[c] = add3(p[a], scale3(dir, d))
+    q[a] = qmul(turn(first, u), q[a])
+    q[b] = qmul(turn(last, sub3(p[c], p[b])), q[b])
+    q[c] = qmix(q[c], l.rotation, l.weight)
+    if dot3(wanted, axis) < l.cone - 1.0e-4f32 {
+        a.to_u32() + 1u32
+    } else if std.f32.abs(d - dist) > 1.0e-4f32 {
+        b.to_u32() + 1u32
+    } else {
+        0u32
+    }
+}
+
+@deterministic
+priv fn surface_ray(
+    actor_id: str,
+    mask: u32,
+    contact: [f32; 3],
+    physics: AnimPhysics,
+    terrain: AnimTerrain,
+) -> Option<AnimHit> {
+    physics.query_ray(
+        terrain,
+        add3(contact, [0.0f32, 0.48f32, 0.0f32]),
+        [0.0f32, -1.0f32, 0.0f32],
+        1.08f32,
+        mask,
+        .Some(actor_id.clone()),
+        true,
+    )
+}
+
+@deterministic
+priv fn BodyGoal.acquire(
+    mut g: BodyGoal,
+    actor_id: str,
+    index: u64,
+    mask: u32,
+    p: [f32; 3],
+    q: [f32; 4],
+    root: ActorPose,
+    tick: u32,
+    physics: AnimPhysics,
+    terrain: AnimTerrain,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) {
+    let contact = root.world_point(p)
+    let .Some(h) = surface_ray(actor_id, mask, contact, physics, terrain) else { return }
+    let contact_q = qmul(root.rotation.to_array(), q)
+    let aligned = qmul(turn(rot3(contact_q, UP), h.normal), contact_q)
+    let owner: Option<str> = if h.id == GROUND_ID { .None } else { .Some(h.id.clone()) }
+    let pose = match owner {
+        .Some(o) => match actor_pose(o, physics, poses) { .Some(ap) => ap, .None => ActorPose.identity() }
+        .None => ActorPose.identity()
+    }
+    g.id = 16777000u32 + index.to_u32()
+    g.space = if owner.is_none() { 0u32 } else { 2u32 }
+    g.owner = move owner
+    g.priority = 255u32
+    g.tolerance = 0.01f32
+    g.release = 4u32
+    g.point = pose.local_point(h.point)
+    g.rotation = qmul(qinv(pose.rotation.to_array()), aligned)
+    g.fade(tick, 3u32, 1.0f32)
+}
+
+@deterministic
+priv fn BodyGoal.resolve(
+    mut g: BodyGoal,
+    root: ActorPose,
+    socket: [f32; 4],
+    orientation: [f32; 4],
+    tip: [f32; 3],
+    mut l: Limb,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> bool {
+    let owner = if g.space == 0u32 {
+        ActorPose.identity()
+    } else if g.space == 1u32 {
+        root
+    } else {
+        let .Some(o) = opt_str_nonempty(g.owner) else { return false }
+        let .Some(p) = actor_pose(o, physics, poses) else { return false }
+        p
+    }
+    if g.space == 3u32 {
+        if socket[3u64] <= 0.0f32 { return false }
+        let world_sock = owner.world_point(xyz(socket))
+        owner.translation = pe_math.Vec3.from_array(world_sock)
+        owner.rotation = owner.rotation.mul_quat(norm_quat(orientation)).normalize()
+    }
+    g.endpoint = owner.world_point(g.point)
+    l.rotation = qmul(qinv(root.rotation.to_array()), qmul(owner.rotation.to_array(), g.rotation))
+    l.tip = tip
+    l.weight = g.amount
+    l.target = sub3(root.local_point(g.endpoint), rot3(l.rotation, l.tip))
+    true
+}
+
+@deterministic
+priv fn body_transfer(
+    limb: Limb,
+    incoming: [f32; 4],
+    orientation: [f32; 4],
+    root: ActorPose,
+    actor_id: str,
+    mask: u32,
+    physics: AnimPhysics,
+    terrain: AnimTerrain,
+) -> Limb {
+    let free = limb
+    let w = limb.weight
+    free.weight = 1.0f32
+    free.target = lerp3(xyz(incoming), limb.target, w)
+    free.rotation = if w > 0.0f32 { qmix(orientation, limb.rotation, w) } else { orientation }
+    let foot = add3(free.target, rot3(free.rotation, limb.tip))
+    let center = root.world_point(foot)
+    if surface_ray(actor_id, mask, center, physics, terrain) is .Some(h) {
+        let up = rot3(qinv(root.rotation.to_array()), h.normal)
+        let clearance = dot3(sub3(center, h.point), h.normal)
+        let altitude = saturate(clearance / 0.028f32)
+        let flat = 1.0f32 - altitude * altitude * (3.0f32 - 2.0f32 * altitude)
+        let aligned = qmul(turn(rot3(free.rotation, UP), up), free.rotation)
+        free.rotation = qmix(free.rotation, aligned, flat)
+        let cosine = pe_math.f32_clamp(dot3(rot3(free.rotation, UP), up), -1.0f32, 1.0f32)
+        let rim = incoming[3u64] * sqrt_f32(1.0f32 - cosine * cosine)
+        let lift = pe_math.f32_max(rim - clearance, 0.0f32)
+        free.target = sub3(add3(foot, scale3(up, lift)), rot3(free.rotation, limb.tip))
+    }
+    free
+}
+
+@deterministic
+priv fn body_descend(i: u64, spine: u64, bind: [[f32; 4]]) -> bool {
+    let node = i
+    loop {
+        if node == spine { return true }
+        let parent = bind[node][3u64].to_u64()
+        if parent == 0u64 || parent > node { return false }
+        node = parent - 1u64
+    }
+}
+
+@deterministic
+priv fn lean_point(point: [f32; 3], pivot: [f32; 3], lean: [f32; 3]) -> [f32; 3] {
+    add3(pivot, rot3(turn(UP, add3(UP, lean)), sub3(point, pivot)))
+}
+
+@deterministic
+priv fn body_adapt(
+    actor_id: str,
+    bind: [[f32; 4]],
+    limbs: [Limb],
+    mut p: [[f32; 3]],
+    mut q: [[f32; 4]],
+    mask: u32,
+    tick: u32,
+    mut landing: [[f32; 4]],
+    mut adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    details: pe_codec.SortedMap<MotionDetailsComponent>,
+) -> u32 {
+    let .Some(ad) = adaptations.remove(actor_id) else { return mask }
+    if ad.owned == 0u32 {
+        let _ = adaptations.insert(actor_id.clone(), move ad)
+        return mask
+    }
+    let .Some(mover) = movers.get_view(actor_id) else {
+        let _ = adaptations.insert(actor_id.clone(), move ad)
+        return mask
+    }
+    if mover.state[0u64][0u64] < 1.0f32 {
+        let _ = adaptations.insert(actor_id.clone(), move ad)
+        return mask
+    }
+    let corrections = match details.get_view(actor_id) { .Some(d) => d.correction, .None => [ZERO_V4; 2] }
+    let targets = Vec.filled<[f32; 4]>(limbs.len(), ZERO_V4)
+    let stance = mask
+    let stride = corrections[1u64][0u64]
+    let heading = corrections[1u64][1u64]
+    let grade = corrections[1u64][2u64]
+    let rate = corrections[1u64][3u64]
+    let len_clamped = pe_math.f32_clamp(stride, 1.0f32 - ad.limits[0u64], 1.0f32 + ad.limits[0u64])
+    let yaw = pe_math.f32_clamp(heading, -ad.limits[1u64], ad.limits[1u64])
+    let slope = pe_math.f32_min(grade, ad.limits[2u64])
+    let clipped: u32 = 0u32
+    let applied: [f32; 4] = [len_clamped, yaw, slope, rate]
+    for j in 0u64..4u64 {
+        if std.f32.abs(applied[j] - corrections[0u64][j]) > 1.0e-4f32 {
+            clipped = clipped | (1u32 << j.to_u32())
+        }
+    }
+    let heading_q = axis_angle_quat(UP, yaw)
+    let gradient = limited3([mover.input[5u64][0u64], 0.0f32, mover.input[5u64][1u64]], slope)
+    let normal = normalized3(sub3(UP, gradient), UP)
+    let tilt = qmul(turn(UP, normal), heading_q)
+
+    for i in 0u64..limbs.len() {
+        let point = if i < ad.landmarks.len() { ad.landmarks[i].to_u64() } else { 0u64 }
+        if point == 0u64 || i >= 32u64 || (ad.owned & (1u32 << i.to_u32())) == 0u32 { continue }
+        let goal = limbs[i]
+        let ankle = goal.c
+        let pose_pt = if details.get_view(actor_id) is .Some(d) && (point - 1u64) < d.pose.len() {
+            d.pose[point - 1u64]
+        } else { ZERO_V4 }
+        let shift_i = if i < ad.shift.len() { ad.shift[i] } else { ZERO_V4 }
+        let target = add3(xyz(pose_pt), xyz(shift_i))
+        goal.rotation = q[ankle]
+        if goal.kind == 1u32 {
+            let center = xyz(bind[ankle])
+            let movement = sub3(target, center)
+            let adapted = rot3(heading_q, [movement[0u64] * len_clamped, movement[1u64], movement[2u64] * len_clamped])
+            adapted[1u64] = adapted[1u64] + pe_math.f32_clamp(dot3(adapted, gradient), -ad.limits[3u64], ad.limits[3u64])
+            target = add3(center, adapted)
+            goal.rotation = qmul(tilt, goal.rotation)
+            if ad.apply_contacts {
+                stance = stance & ((1u32 << i.to_u32()) ^ 0xffffffffu32)
+                if (point - 1u64) < 32u64 && (mover.state[1u64][0u64].to_u32() & (1u32 << (point - 1u64).to_u32())) != 0u32 {
+                    stance = stance | (1u32 << i.to_u32())
+                }
+            }
+        }
+        goal.target = target
+        goal.weight = ad.mix
+        let st_v = 0.0f32
+        if ad.mix > 0.0f32 {
+            st_v = goal.fit(mut p, mut q, bind).to_f32()
+        }
+        targets[i] = row(p[ankle], st_v)
+        if goal.kind == 1u32 && ad.apply_contacts && ad.mix > 0.0f32 {
+            landing[i] = row(p[ankle], pe_math.f32_clamp(shift_i[3u64], 0.0f32, 2.0f32))
+        }
+    }
+    ad.corrected = move targets
+    ad.requested = corrections[0u64]
+    ad.applied = applied
+    ad.plant_mask = stance
+    ad.clipped = clipped
+    ad.source_tick = tick
+    let _ = adaptations.insert(actor_id.clone(), move ad)
+    stance
+}
+
+@derive(Eq)
+pub struct BodyRuntime {
+    pub tick: u32
+    pub root: [f32; 3]
+    pub goals: Vec<BodyGoal>
+    pub velocity: Vec<[f32; 3]>
+    pub prev: Vec<[f32; 3]>
+    pub pelvis: [f32; 3]
+    pub lean: [f32; 3]
+}
+
+pub fn BodyRuntime.default() -> BodyRuntime {
+    BodyRuntime {
+        tick: 0u32, root: ZERO_V3, goals: Vec.new<BodyGoal>(),
+        velocity: Vec.new<[f32; 3]>(), prev: Vec.new<[f32; 3]>(),
+        pelvis: ZERO_V3, lean: ZERO_V3,
+    }
+}
+
+pub fn BodyRuntime.clone_rt(b: BodyRuntime) -> BodyRuntime {
+    let goals = Vec.with_capacity<BodyGoal>(b.goals.len())
+    for i in 0u64..b.goals.len() { goals.push(b.goals[i].clone_goal()) }
+    BodyRuntime {
+        tick: b.tick, root: b.root, goals: move goals,
+        velocity: clone_vec_v3(b.velocity.view_of()), prev: clone_vec_v3(b.prev.view_of()),
+        pelvis: b.pelvis, lean: b.lean,
+    }
+}
+
+pub fn BodyRuntime.encode(b: BodyRuntime, mut w: BinWriter) {
+    w.u32(b.tick); w.v3(b.root)
+    w.u32(b.goals.len().to_u32())
+    for i in 0u64..b.goals.len() { b.goals[i].encode(mut w) }
+    w.vec_v3(b.velocity.view_of()); w.vec_v3(b.prev.view_of())
+    w.v3(b.pelvis); w.v3(b.lean)
+}
+
+pub fn BodyRuntime.decode(mut r: BinReader, data: [u8]) -> BodyRuntime fails { AnimError } {
+    let tick = r.u32(data)?
+    let root = r.v3(data)?
+    let gn = r.seq_len(data, 4u64)?
+    let goals = Vec.with_capacity<BodyGoal>(gn)
+    for _ in 0u64..gn { goals.push(BodyGoal.decode(mut r, data)?) }
+    BodyRuntime {
+        tick, root, goals: move goals,
+        velocity: r.vec_v3(data)?, prev: r.vec_v3(data)?,
+        pelvis: r.v3(data)?, lean: r.v3(data)?,
+    }
+}
+
+@deterministic
+priv fn BodyRuntime.secondary(
+    mut br: BodyRuntime,
+    rig: RigComponent,
+    n: u64,
+    bind: [[f32; 4]],
+    limits: [[f32; 4]],
+    mut p: [[f32; 3]],
+    mut q: [[f32; 4]],
+    root: ActorPose,
+    dt_in: f32,
+    gravity: [f32; 3],
+    reset: bool,
+) {
+    let springs = rig.springs_vec()
+    if springs.is_empty() || springs[0u64][0u64] < 1.0f32 { return }
+    while br.prev.len() < springs.len() { br.prev.push(ZERO_V3) }
+    while br.velocity.len() < springs.len() { br.velocity.push(ZERO_V3) }
+    let colliders = rig.colliders_vec()
+    let source = clone_vec_v3(p)
+    let dt = pe_math.f32_max(dt_in, 0.001f32)
+    for i in 0u64..springs.len() {
+        let s = springs[i]
+        if s[0u64] < 1.0f32 || s[0u64] > n.to_f32() { continue }
+        let j = s[0u64].to_u64() - 1u64
+        let parent = bind[j][3u64].to_u64()
+        if parent == 0u64 { continue }
+        let a = parent - 1u64
+        let target = root.world_point(source[j])
+        if reset {
+            br.prev[i] = target
+            br.velocity[i] = ZERO_V3
+            continue
+        }
+        let e = sub3(target, br.prev[i])
+        let accel = add3(
+            scale3(e, pe_math.f32_clamp(s[1u64], 0.0f32, 1600.0f32)),
+            scale3(gravity, pe_math.f32_clamp(s[3u64], -2.0f32, 2.0f32)),
+        )
+        let v = scale3(
+            add3(br.velocity[i], scale3(accel, dt)),
+            1.0f32 / (1.0f32 + dt * pe_math.f32_clamp(s[2u64], 0.0f32, 100.0f32)),
+        )
+        let next = root.local_point(add3(br.prev[i], scale3(v, dt)))
+        let goal = sub3(source[j], source[a])
+        let seg_len = length3(goal)
+        let axis = normalized3(goal, UP)
+        let cosine = pe_math.f32_clamp(limits[j][2u64], -1.0f32, 1.0f32)
+        for _ in 0u64..3u64 {
+            for ci in 0u64..colliders.len() {
+                let c = colliders[ci]
+                if c[0u64] < 1.0f32 || c[0u64] > n.to_f32() { break }
+                let center = p[c[0u64].to_u64() - 1u64]
+                let delta = sub3(next, center)
+                if len_sq3(delta) < c[1u64] * c[1u64] {
+                    next = add3(center, scale3(normalized3(delta, axis), c[1u64]))
+                }
+            }
+            let dir = limit_cone(axis, normalized3(sub3(next, p[a]), axis), cosine)
+            next = add3(p[a], scale3(dir, seg_len))
+        }
+        let next_world = root.world_point(next)
+        br.velocity[i] = limited3(scale3(sub3(next_world, br.prev[i]), 1.0f32 / dt), 15.0f32)
+        br.prev[i] = next_world
+        p[j] = next
+        q[a] = qmul(turn(goal, sub3(p[j], p[a])), q[a])
+    }
+}
+
+@deterministic
+priv fn BodyRuntime.solve(
+    mut br: BodyRuntime,
+    actor_id: str,
+    mut posture: PostureComponent,
+    rig: RigComponent,
+    tick: u32,
+    dt: f32,
+    gravity: [f32; 3],
+    physics: AnimPhysics,
+    terrain: AnimTerrain,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+    mut adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    details: pe_codec.SortedMap<MotionDetailsComponent>,
+) fails { AnimError } {
+    let n = rig.joints.to_u64()
+    let m = rig.count.to_u64()
+    let spine = rig.spine.to_u64()
+    if n == 0u64 || n > MAX_RIG_JOINTS || m > MAX_RIG_CHAINS || spine >= n {
+        fail anim_err("Posture ${actor_id}: invalid Rig dimensions")
+    }
+    let bind = rig.bind_vec()
+    let limits = rig.limits_vec()
+    let frame = rig.frame_vec()
+    let control = rig.control
+    let chains = rig.chains_vec()
+    let poles = rig.poles_vec()
+    let tips = rig.tips_vec()
+
+    while br.goals.len() < m { br.goals.push(BodyGoal.default()) }
+
+    let mask = posture.plant_mask
+    let ground_mask = posture.ground_mask
+    let p_src = if posture.manual_base { pad_v4_vec(posture.base.view_of(), n, ZERO_V4) } else { clone_vec_v4(bind.view_of()) }
+    let p = Vec.with_capacity<[f32; 3]>(n)
+    for j in 0u64..n { p.push(xyz(p_src[j])) }
+    let q = if posture.manual_base { pad_v4_vec(posture.basis.view_of(), n, IDENTITY) } else { move frame }
+    let socket = pad_v4_vec(posture.socket.view_of(), m, ZERO_V4)
+    let orientations = pad_v4_vec(posture.socket_rotation.view_of(), m, IDENTITY)
+    let offsets = pad_v4_vec(posture.offsets.view_of(), m, ZERO_V4)
+
+    let root = match actor_pose(actor_id, physics, poses) { .Some(ap) => ap, .None => ActorPose.identity() }
+    let teleport = br.tick == 0u32
+        || sat_add_u32(br.tick, 1u32) != tick
+        || length3(sub3(root.translation.to_array(), br.root)) > pe_math.f32_max(control[3u64], 0.1f32)
+        || posture.reset
+
+    let status: u32 = 0u32
+    let active: u32 = 0u32
+    let limbs = Vec.filled<Limb>(m, Limb.default())
+    let order = Vec.filled<u64>(m, 0u64)
+    let total: u64 = 0u64
+    let occupied = Vec.filled<bool>(n, false)
+
+    for j in 0u64..n {
+        if bind[j][3u64] < 0.0f32 || bind[j][3u64] > j.to_f32() {
+            fail anim_err("Posture ${actor_id}: non-topological parent at joint ${j}")
+        }
+        q[j] = qnorm(q[j])
+    }
+    for i in 0u64..m {
+        let l = limbs[i]
+        if !l.set(chains[i], p.view_of(), limits.view_of(), n) {
+            fail anim_err("Posture ${actor_id}: invalid chain ${i}")
+        }
+        if bind[l.b][3u64].to_u64() != l.a + 1u64 || bind[l.c][3u64].to_u64() != l.b + 1u64 {
+            fail anim_err("Posture ${actor_id}: chain ${i} requires direct parent links")
+        }
+        if occupied[l.a] || occupied[l.b] || occupied[l.c] {
+            fail anim_err("Posture ${actor_id}: overlapping chains")
+        }
+        occupied[l.a] = true; occupied[l.b] = true; occupied[l.c] = true
+        l.pole = xyz(poles[i])
+        limbs[i] = l
+    }
+
+    let landing = Vec.filled<[f32; 4]>(m, [0.0f32, 0.0f32, 0.0f32, -1.0f32])
+    mask = body_adapt(
+        actor_id, bind.view_of(), limbs.view_of(),
+        mut p.items.slice_mut(0u64, n), mut q.items.slice_mut(0u64, n),
+        mask, tick, mut landing.items.slice_mut(0u64, m),
+        mut adaptations, movers, details,
+    )
+
+    for i in 0u64..m {
+        let g = br.goals[i].clone_goal()
+        let l = limbs[i]
+        let tip = add3(xyz(tips[i]), xyz(offsets[i]))
+        l.tip = tip
+        if !g.manual && l.kind == 1u32 {
+            let want = i < 32u64 && (mask & (1u32 << i.to_u32())) != 0u32
+            if teleport { g = BodyGoal.default() }
+            if want && g.id == 0u32 {
+                let sole = add3(p[l.c], rot3(q[l.c], tip))
+                g.acquire(actor_id, i, ground_mask, sole, q[l.c], root, tick, physics, terrain, poses)
+            } else if want && g.desired == 0.0f32 {
+                g.fade(tick, 3u32, 1.0f32)
+            } else if !want && g.desired > 0.0f32 {
+                g.fade(tick, g.release, 0.0f32)
+            }
+            if want && g.id == 0u32 { status = status | 2u32 }
+        }
+        g.evaluate(tick)
+        if g.id == 0u32 || g.amount <= 0.0f32 {
+            br.goals[i] = move g
+            limbs[i] = l
+            continue
+        }
+        l.pole = xyz(poles[i])
+        if !g.resolve(root, socket[i], orientations[i], tip, mut l, physics, poses) {
+            status = status | 4u32
+            br.goals[i] = BodyGoal.default()
+            limbs[i] = l
+            continue
+        }
+        if i < 32u64 { active = active | (1u32 << i.to_u32()) }
+        let priority = g.priority
+        br.goals[i] = move g
+        limbs[i] = l
+        let k = total
+        while k > 0u64 && br.goals[order[k - 1u64]].priority >= priority {
+            order[k] = order[k - 1u64]
+            k -= 1u64
+        }
+        order[k] = i
+        total += 1u64
+    }
+
+    let attention = normalized3(posture.attention, FORWARD)
+    let accel = posture.acceleration
+    let baseline = limited3(
+        [0.09f32 * attention[0u64] + 0.025f32 * accel[0u64], 0.0f32, 0.025f32 * accel[2u64]],
+        control[1u64],
+    )
+    let ease = if teleport { 1.0f32 } else { saturate(control[2u64]) }
+    let pivot = p[spine]
+    let pelvis = scale3(br.pelvis, 1.0f32 - ease)
+    let lean = lerp3(br.lean, baseline, ease)
+    let iterations = posture.iterations
+    let used: u32 = 0u32
+    if total > 0u64 {
+        for iter in 0u32..iterations {
+            let prev = pelvis
+            let angle = lean
+            for oi in 0u64..total {
+                let l = limbs[order[oi]]
+                let torso = body_descend(l.a, spine, bind.view_of()) && spine != 0u64
+                let point = if torso { lean_point(p[l.a], pivot, lean) } else { p[l.a] }
+                let pull = l.pull(add3(point, pelvis))
+                if torso {
+                    let lever = pe_math.f32_max(std.f32.abs(point[1u64] - pivot[1u64]), 0.10f32)
+                    let change = scale3([pull[0u64], 0.0f32, pull[2u64]], l.stiffness / lever)
+                    lean = limited3(add3(lean, change), control[1u64])
+                }
+                let point2 = if torso { lean_point(p[l.a], pivot, lean) } else { point }
+                pelvis = limited3(add3(pelvis, l.pull(add3(point2, pelvis))), control[0u64])
+            }
+            used = iter + 1u32
+            if len_sq3(sub3(prev, pelvis)) + len_sq3(sub3(angle, lean)) < 1.0e-8f32 { break }
+        }
+    }
+
+    let torso_q = turn(UP, add3(UP, lean))
+    for j in 0u64..n {
+        if spine != 0u64 && body_descend(j, spine, bind.view_of()) {
+            p[j] = add3(pivot, rot3(torso_q, sub3(p[j], pivot)))
+            q[j] = qmul(torso_q, q[j])
+        }
+        p[j] = add3(p[j], pelvis)
+    }
+    let old = clone_vec_v3(p.view_of())
+    let basis = clone_vec_v4(q.view_of())
+
+    let targets = Vec.filled<[f32; 4]>(m, ZERO_V4)
+    let residuals = Vec.filled<[f32; 4]>(m, ZERO_V4)
+    let rotations = Vec.filled<[f32; 4]>(m, IDENTITY)
+    let grips = Vec.filled<[f32; 4]>(m, ZERO_V4)
+    let thumb = Vec.filled<f32>(m, 0.0f32)
+    let owners = Vec.with_capacity<Option<str>>(m)
+    for _ in 0u64..m { owners.push(.None) }
+    let worst: f32 = 0.0f32
+    let controlled = Vec.filled<bool>(n, false)
+
+    for i in 0u64..m {
+        let l = limbs[i]
+        if landing[i][3u64] >= 0.0f32 && !br.goals[i].manual && l.weight < 0.999f32 {
+            let free = body_transfer(l, landing[i], q[l.c], root, actor_id, ground_mask, physics, terrain)
+            br.goals[i].limit = free.fit(mut p.items.slice_mut(0u64, n), mut q.items.slice_mut(0u64, n), bind.view_of())
+            controlled[l.a] = true; controlled[l.b] = true; controlled[l.c] = true
+        }
+    }
+
+    for oi in 0u64..total {
+        let i = order[oi]
+        let l = limbs[i]
+        let g = br.goals[i].clone_goal()
+        if !controlled[l.c] {
+            g.limit = l.fit(mut p.items.slice_mut(0u64, n), mut q.items.slice_mut(0u64, n), bind.view_of())
+        }
+        g.achieved = root.world_point(add3(p[l.c], rot3(q[l.c], l.tip)))
+        g.error = length3(sub3(g.achieved, g.endpoint))
+        worst = pe_math.f32_max(worst, g.error)
+        if g.amount >= 0.999f32 && g.error > g.tolerance {
+            status = status | 1u32
+            if g.limit == 0u32 { g.limit = l.a.to_u32() + 1u32 }
+        }
+        targets[i] = row(l.target, g.amount)
+        rotations[i] = l.rotation
+        residuals[i] = [g.error, g.tolerance, g.limit.to_f32(), g.priority.to_f32()]
+        grips[i] = scale4(g.fingers, g.amount)
+        thumb[i] = g.thumb * g.amount
+        owners[i] = clone_opt_str(g.owner)
+        controlled[l.a] = true; controlled[l.b] = true; controlled[l.c] = true
+        br.goals[i] = move g
+    }
+
+    let digits = rig.digits_vec()
+    if !digits.is_empty() && digits[0u64][0u64] >= 1.0f32 {
+        let axes = rig.axis_vec()
+        for di in 0u64..digits.len() {
+            let drow = digits[di]
+            if drow[0u64] < 1.0f32 { break }
+            let j = drow[0u64].to_u64() - 1u64
+            let index = drow[1u64].to_u64()
+            let lane = drow[2u64].to_u64()
+            if j >= n || index >= m || lane > 4u64 || controlled[j] {
+                fail anim_err("Posture ${actor_id}: invalid digit link")
+            }
+            let amount = if lane == 4u64 { thumb[index] } else { grips[index][lane] }
+            let axis = normalized3(xyz(axes[j]), [1.0f32, 0.0f32, 0.0f32])
+            let radians = amount * pe_math.f32_clamp(drow[3u64], -3.14f32, 3.14f32)
+            let twist = axis_angle_quat(axis, radians)
+            q[j] = qmul(q[j], twist)
+        }
+    }
+
+    for j in 1u64..n {
+        if controlled[j] { continue }
+        let parent = bind[j][3u64].to_u64()
+        if parent == 0u64 { continue }
+        let k = parent - 1u64
+        if !controlled[k] { continue }
+        let change = qmul(q[k], qinv(basis[k]))
+        p[j] = add3(p[k], rot3(change, sub3(old[j], old[k])))
+        q[j] = qmul(change, q[j])
+        controlled[j] = true
+    }
+
+    br.secondary(
+        rig, n, bind.view_of(), limits.view_of(),
+        mut p.items.slice_mut(0u64, n), mut q.items.slice_mut(0u64, n),
+        root, dt, gravity, teleport,
+    )
+
+    br.pelvis = pelvis
+    br.lean = lean
+    br.tick = tick
+    br.root = root.translation.to_array()
+
+    let achieved = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n { achieved.push(row(p[i], bind[i][3u64])) }
+
+    posture.pelvis = pelvis
+    posture.lean = lean
+    posture.active = active
+    posture.solved_tick = tick
+    posture.status = status
+    posture.used = used
+    posture.worst = worst
+    posture.targets = move targets
+    posture.residuals = move residuals
+    posture.achieved = move achieved
+    posture.orientation = move q
+    posture.rotation = move rotations
+    posture.grips = move grips
+    posture.thumb = move thumb
+    posture.owners = move owners
+}
+
+/// Unbounded deterministic control room for all articulated `Posture` actors.
+pub struct ControlRoom {
+    pub actors: pe_codec.SortedMap<BodyRuntime>
+}
+
+pub fn ControlRoom.default() -> ControlRoom {
+    ControlRoom { actors: pe_codec.SortedMap.new<BodyRuntime>() }
+}
+
+pub fn ControlRoom.clone_room(c: ControlRoom) -> ControlRoom {
+    let actors = pe_codec.SortedMap.with_capacity<BodyRuntime>(c.actors.len())
+    for i in 0u64..c.actors.len() {
+        if c.actors.key_at(i) is .Some(k) && c.actors.val_at_view(i) is .Some(v) {
+            let _ = actors.insert(k.to_owned(), v.clone_rt())
+        }
+    }
+    ControlRoom { actors: move actors }
+}
+
+pub fn ControlRoom.encode(c: ControlRoom, mut w: BinWriter) {
+    w.u32(c.actors.len().to_u32())
+    for i in 0u64..c.actors.len() {
+        if c.actors.key_at(i) is .Some(k) && c.actors.val_at_view(i) is .Some(v) {
+            w.str(k); v.encode(mut w)
+        }
+    }
+}
+
+pub fn ControlRoom.decode(mut r: BinReader, data: [u8]) -> ControlRoom fails { AnimError } {
+    let len = r.seq_len(data, 4u64)?
+    let actors = pe_codec.SortedMap.with_capacity<BodyRuntime>(len)
+    for _ in 0u64..len {
+        let k = r.string(data, MAX_STRING_LEN)?
+        let v = BodyRuntime.decode(mut r, data)?
+        let _ = actors.insert(move k, move v)
+    }
+    ControlRoom { actors: move actors }
+}
+
+pub fn ControlRoom.reset(mut c: ControlRoom, actor_id: str, postures: pe_codec.SortedMap<PostureComponent>) -> bool {
+    if postures.get_view(actor_id) is .Some(p) {
+        if p.rig.is_some() {
+            let _ = c.actors.insert(actor_id.clone(), BodyRuntime.default())
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn ControlRoom.update(
+    mut c: ControlRoom,
+    tick: u32,
+    dt: f32,
+    gravity: [f32; 3],
+    rigs: pe_codec.SortedMap<RigComponent>,
+    mut postures: pe_codec.SortedMap<PostureComponent>,
+    physics: AnimPhysics,
+    terrain: AnimTerrain,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+    mut adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    details: pe_codec.SortedMap<MotionDetailsComponent>,
+) fails { AnimError } {
+    let akeys = c.actors.keys_cloned()
+    for i in 0u64..akeys.len() {
+        if !postures.contains(akeys[i]) { let _ = c.actors.remove(akeys[i]) }
+    }
+    let pkeys = postures.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        let actor_id = pkeys[i]
+        let .Some(posture) = postures.remove(actor_id) else { continue }
+        let .Some(rig_id) = opt_str_nonempty(posture.rig) else {
+            let _ = postures.insert(actor_id.clone(), move posture)
+            fail anim_err("Posture ${actor_id}: missing rig reference")
+        }
+        let .Some(rig) = rigs.get_view(rig_id) else {
+            let _ = postures.insert(actor_id.clone(), move posture)
+            fail anim_err("Posture ${actor_id}: unknown Rig entity ${rig_id}")
+        }
+        let runtime = match c.actors.remove(actor_id) { .Some(rt) => rt, .None => BodyRuntime.default() }
+        let res = try runtime.solve(
+            actor_id, mut posture, rig, tick, dt, gravity, physics, terrain, poses,
+            mut adaptations, movers, details,
+        )
+        let _ = c.actors.insert(actor_id.clone(), move runtime)
+        let _ = postures.insert(actor_id.clone(), move posture)
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+}
+
+pub fn ControlRoom.handle_command(
+    mut c: ControlRoom,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> str fails { AnimError } {
+    let actor_id = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let constraint_id = match json_get(args, "id") {
+        .Some(v) => json_parse_u32(v, "id") catch { AnimError { .. } => 0u32 }
+        .None => 0u32
+    }
+    if constraint_id < 1u32 || constraint_id > 16777215u32 {
+        fail anim_err("character-animation.${method}: id must be in [1, 16777215]")
+    }
+    let .Some(posture) = postures.get_view(actor_id) else { return "{\"accepted\":false,\"code\":1}" }
+    let .Some(rig_id) = opt_str_nonempty(posture.rig) else { return "{\"accepted\":false,\"code\":1}" }
+    let .Some(rig) = rigs.get_view(rig_id) else { return "{\"accepted\":false,\"code\":1}" }
+
+    let body = match c.actors.remove(actor_id) { .Some(b) => b, .None => BodyRuntime.default() }
+    let code: u32 = 0u32
+    if method == "reach" {
+        let slot = match json_get(args, "slot") {
+            .Some(v) => json_parse_u32(v, "slot")?.to_u64()
+            .None => 0u64
+        }
+        let dup_other = for i in 0u64..body.goals.len() {
+            if i != slot && body.goals[i].id == constraint_id { break true }
+        } else { false }
+        if slot >= rig.count.to_u64() || slot >= MAX_RIG_CHAINS {
+            code = 2u32
+        } else if dup_other {
+            code = 3u32
+        } else {
+            let space = match json_get(args, "space") { .Some(v) => json_parse_u32(v, "space")?, .None => 0u32 }
+            if space > 3u32 {
+                let _ = c.actors.insert(actor_id.clone(), move body)
+                fail anim_err("character-animation.reach: space must be in 0..=3")
+            }
+            let owner: Option<str> = match json_get(args, "relativeTo") {
+                .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(value.clone()) }
+                _ => .None
+            }
+            let missing_owner = space >= 2u32 && match owner {
+                .Some(o) => actor_pose(o, physics, poses).is_none()
+                .None => true
+            }
+            if missing_owner {
+                code = 4u32
+            } else {
+                while body.goals.len() <= slot { body.goals.push(BodyGoal.default()) }
+                let g = body.goals[slot].clone_goal()
+                if g.id != 0u32 && g.id != constraint_id && g.manual {
+                    code = 3u32
+                } else {
+                    let point = match json_get(args, "point") { .Some(v) => json_parse_v3(v, "reach.point")?, .None => ZERO_V3 }
+                    let orientation = match json_get(args, "orientation") { .Some(v) => json_parse_v4(v, "reach.orientation")?, .None => IDENTITY }
+                    let weight = match json_get(args, "weight") { .Some(v) => json_parse_f32(v, "weight")?, .None => 1.0f32 }
+                    let priority = match json_get(args, "priority") { .Some(v) => json_parse_u32(v, "priority")?, .None => 40u32 }
+                    let tolerance = match json_get(args, "tolerance") { .Some(v) => json_parse_f32(v, "tolerance")?, .None => 0.01f32 }
+                    let fade_ticks = match json_get(args, "fadeTicks") { .Some(v) => json_parse_u32(v, "fadeTicks")?, .None => 6u32 }
+                    let release_ticks = match json_get(args, "releaseTicks") { .Some(v) => json_parse_u32(v, "releaseTicks")?, .None => 6u32 }
+                    if std.f32.abs(point[0u64]) > 100000.0f32 || std.f32.abs(point[1u64]) > 100000.0f32 || std.f32.abs(point[2u64]) > 100000.0f32
+                        || !std.f32.is_finite(weight) || weight < 0.0f32 || weight > 1.0f32
+                        || priority > 255u32
+                        || !std.f32.is_finite(tolerance) || tolerance < 0.0001f32 || tolerance > 10.0f32
+                        || fade_ticks > 600u32 || release_ticks > 600u32
+                    {
+                        let _ = c.actors.insert(actor_id.clone(), move body)
+                        fail anim_err("character-animation.reach: parameter out of bounds")
+                    }
+                    let amount = g.amount
+                    let is_new = g.id != constraint_id
+                    if is_new { g = BodyGoal.default() }
+                    g.amount = amount
+                    g.id = constraint_id
+                    g.space = space
+                    g.owner = move owner
+                    g.manual = true
+                    g.tolerance = tolerance
+                    g.priority = priority
+                    g.point = point
+                    g.rotation = qnorm(orientation)
+                    g.release = release_ticks
+                    if is_new || weight != g.desired { g.fade(tick, fade_ticks, weight) }
+                    body.goals[slot] = move g
+                }
+            }
+        }
+    } else if method == "grip" {
+        let found_i: Option<u64> = .None
+        for i in 0u64..body.goals.len() {
+            if body.goals[i].id == constraint_id { found_i = .Some(i); break }
+        }
+        match found_i {
+            .Some(idx) => {
+                let fingers = match json_get(args, "fingers") { .Some(v) => json_parse_v4(v, "grip.fingers")?, .None => ZERO_V4 }
+                let thumb = match json_get(args, "thumb") { .Some(v) => json_parse_f32(v, "thumb")?, .None => 1.0f32 }
+                let name_v = match json_get(args, "name") { .Some(v) => json_parse_u32(v, "name")?, .None => 0u32 }
+                let ok_f = true
+                for k in 0u64..4u64 { if !std.f32.is_finite(fingers[k]) || fingers[k] < 0.0f32 || fingers[k] > 1.0f32 { ok_f = false } }
+                if !ok_f || !std.f32.is_finite(thumb) || thumb < 0.0f32 || thumb > 1.0f32 {
+                    let _ = c.actors.insert(actor_id.clone(), move body)
+                    fail anim_err("character-animation.grip: weights must be in [0, 1]")
+                }
+                body.goals[idx].grip = name_v
+                body.goals[idx].fingers = fingers
+                body.goals[idx].thumb = thumb
+            }
+            .None => { code = 5u32 }
+        }
+    } else if method == "release" {
+        let found_i: Option<u64> = .None
+        for i in 0u64..body.goals.len() {
+            if body.goals[i].id == constraint_id { found_i = .Some(i); break }
+        }
+        match found_i {
+            .Some(idx) => {
+                let fade_ticks = match json_get(args, "fadeTicks") { .Some(v) => json_parse_u32(v, "fadeTicks")?, .None => 6u32 }
+                if fade_ticks > 600u32 {
+                    let _ = c.actors.insert(actor_id.clone(), move body)
+                    fail anim_err("character-animation.release: fadeTicks > 600")
+                }
+                let g = body.goals[idx].clone_goal()
+                g.fade(tick, fade_ticks, 0.0f32)
+                body.goals[idx] = move g
+            }
+            .None => { code = 5u32 }
+        }
+    } else {
+        let _ = c.actors.insert(actor_id.clone(), move body)
+        fail anim_err("unknown body command ${method}")
+    }
+    let _ = c.actors.insert(actor_id.clone(), move body)
+    "{\"accepted\":${if code == 0u32 { "true" } else { "false" }},\"code\":${code}}"
+}
+
+pub fn ControlRoom.query_constraint(c: ControlRoom, args: std.json.Value) -> str {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let slot = match json_get(args, "slot") {
+        .Some(v) => (json_parse_u32(v, "slot") catch { AnimError { .. } => 0u32 }).to_u64()
+        .None => 0u64
+    }
+    let g = BodyGoal.default()
+    let tick: u32 = 0u32
+    if c.actors.get_view(actor) is .Some(body) {
+        tick = body.tick
+        if slot < body.goals.len() { g = body.goals[slot].clone_goal() }
+    }
+    let found = g.id != 0u32
+    let converged = found && g.error <= g.tolerance
+    "{\"found\":${if found { "true" } else { "false" }},\"id\":${g.id},\"owner\":${json_fmt_opt_str(g.owner)},\"space\":${g.space},\"slot\":${slot},\"weight\":${json_fmt_f32(g.amount)},\"priority\":${g.priority},\"grip\":${g.grip},\"local\":${json_fmt_v3(g.point)},\"goal\":${json_fmt_v3(g.endpoint)},\"achieved\":${json_fmt_v3(g.achieved)},\"error\":${json_fmt_f32(g.error)},\"limit\":${g.limit},\"tolerance\":${json_fmt_f32(g.tolerance)},\"converged\":${if converged { "true" } else { "false" }},\"tick\":${tick}}"
+}
+
+pub fn body_query_joint(
+    args: std.json.Value,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+) -> str {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let idx = match json_get(args, "index") {
+        .Some(v) => (json_parse_u32(v, "index") catch { AnimError { .. } => 0u32 }).to_u64()
+        .None => 0u64
+    }
+    let .Some(posture) = postures.get_view(actor) else {
+        return "{\"found\":false,\"base\":[0,0,0],\"solved\":[0,0,0],\"rotation\":[0,0,0,0],\"tick\":0,\"active\":0,\"iterations\":0,\"status\":0}"
+    }
+    let valid = false
+    let base_p = ZERO_V3
+    if opt_str_nonempty(posture.rig) is .Some(r_id) {
+        if rigs.get_view(r_id) is .Some(rig) {
+            valid = idx < rig.joints.to_u64()
+            if posture.manual_base {
+                if idx < posture.base.len() { base_p = xyz(posture.base[idx]) }
+            } else if idx < rig.bind.len() {
+                base_p = xyz(rig.bind[idx])
+            }
+        }
+    } else if posture.manual_base && idx < posture.base.len() {
+        base_p = xyz(posture.base[idx])
+    }
+    let solved = if idx < posture.achieved.len() { xyz(posture.achieved[idx]) } else { ZERO_V3 }
+    let rotation = if idx < posture.orientation.len() { posture.orientation[idx] } else { ZERO_V4 }
+    "{\"found\":${if valid { "true" } else { "false" }},\"base\":${json_fmt_v3(base_p)},\"solved\":${json_fmt_v3(solved)},\"rotation\":${json_fmt_v4(rotation)},\"tick\":${posture.solved_tick},\"active\":${posture.active},\"iterations\":${posture.used},\"status\":${posture.status}}"
+}

@@ -1,0 +1,385 @@
+/// Indexed metre-space triangle meshes, bounds, area-weighted normals, planar UVs,
+/// non-uniform transform/mirror handling, and static collision extraction
+/// (1:1 port of `plugins/pcg/src/gen/mesh.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const MAX_VERTICES: u64 = 4_194_304u64
+pub const MAX_INDICES: u64 = 12_582_912u64
+
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+@deterministic
+pub fn Bounds.measure(points: [[f32; 3]]) -> Bounds fails { PcgError } {
+    if points.is_empty() {
+        fail pcg_err("Expected points within ±4096 m")
+    }
+    let lo = pe_math.Vec3.splat(1.0e38f32)
+    let hi = pe_math.Vec3.splat(-1.0e38f32)
+    for i in 0u64..points.len() {
+        let p = points[i]
+        if !checked_point(p) {
+            fail pcg_err("Expected points within ±4096 m")
+        }
+        let v = pe_math.Vec3.from_array(p)
+        lo = lo.min(v)
+        hi = hi.max(v)
+    }
+    Bounds { min: lo.to_array(), max: hi.to_array() }
+}
+
+@deterministic
+pub fn Bounds.center(b: Bounds) -> [f32; 3] {
+    xyz(vector(b.min).add(vector(b.max)).scale(0.5))
+}
+
+@inline
+pub fn Bounds.xz(b: Bounds) -> [f32; 4] {
+    [b.min[0u64], b.min[2u64], b.max[0u64], b.max[2u64]]
+}
+
+pub fn Bounds.to_json(b: Bounds) -> std.json.Value {
+    let o = JObj.new()
+    o.put("min", jvec3(b.min))
+    o.put("max", jvec3(b.max))
+    o.build()
+}
+
+@derive(Eq)
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>
+    pub indices: Vec<u32>
+    pub normals: Vec<[f32; 3]>
+    pub uv: Vec<[f32; 2]>
+}
+
+pub fn Mesh.default() -> Mesh {
+    Mesh {
+        positions: Vec.new<[f32; 3]>()
+        indices: Vec.new<u32>()
+        normals: Vec.new<[f32; 3]>()
+        uv: Vec.new<[f32; 2]>()
+    }
+}
+
+pub fn Mesh.clone_mesh(m: Mesh) -> Mesh {
+    let idxs = Vec.with_capacity<u32>(m.indices.len())
+    for i in 0u64..m.indices.len() { idxs.push(m.indices[i]) }
+    let uvs = Vec.with_capacity<[f32; 2]>(m.uv.len())
+    for i in 0u64..m.uv.len() { uvs.push(m.uv[i]) }
+    Mesh {
+        positions: clone_vec3_list(m.positions.view_of())
+        indices: move idxs
+        normals: clone_vec3_list(m.normals.view_of())
+        uv: move uvs
+    }
+}
+
+pub fn Mesh.to_json(m: Mesh) -> std.json.Value {
+    let o = JObj.new()
+    let ps = Vec.with_capacity<std.json.Value>(m.positions.len())
+    for i in 0u64..m.positions.len() { ps.push(jvec3(m.positions[i])) }
+    o.put("positions", jlist(move ps))
+    o.put("indices", ju32_list(m.indices.view_of()))
+    let ns = Vec.with_capacity<std.json.Value>(m.normals.len())
+    for i in 0u64..m.normals.len() { ns.push(jvec3(m.normals[i])) }
+    o.put("normals", jlist(move ns))
+    let us = Vec.with_capacity<std.json.Value>(m.uv.len())
+    for i in 0u64..m.uv.len() { us.push(jvec2(m.uv[i])) }
+    o.put("uv", jlist(move us))
+    o.build()
+}
+
+pub fn Mesh.from_json(v: std.json.Value) -> Mesh fails { PcgError } {
+    jcheck_fields(v, ["positions", "indices", "normals", "uv"], "Mesh")?
+    let .Some(pv) = jget(v, "positions") else { fail pcg_err("Mesh requires positions") }
+    let m = Mesh.default()
+    match pv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(p) = j_as_vec3_f32(items[i]) else { fail pcg_err("Invalid mesh position") }
+                m.positions.push(p)
+            }
+        }
+        _ => fail pcg_err("Mesh.positions must be an array")
+    }
+    if jget(v, "indices") is .Some(iv) {
+        let .Some(xs) = j_as_u32_vec(iv) else { fail pcg_err("Invalid mesh indices") }
+        m.indices = move xs
+    }
+    if jget(v, "normals") is .Some(nv) {
+        match nv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let .Some(p) = j_as_vec3_f32(items[i]) else { fail pcg_err("Invalid mesh normal") }
+                    m.normals.push(p)
+                }
+            }
+            _ => fail pcg_err("Mesh.normals must be an array")
+        }
+    }
+    if jget(v, "uv") is .Some(uvv) {
+        match uvv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let .Some(p) = j_as_vec2_f32(items[i]) else { fail pcg_err("Invalid mesh uv") }
+                    m.uv.push(p)
+                }
+            }
+            _ => fail pcg_err("Mesh.uv must be an array")
+        }
+    }
+    m
+}
+
+@derive(Copy, Eq, Show)
+pub struct MeshInfo {
+    pub bounds: Bounds
+    pub vertices: u64
+    pub triangles: u64
+    pub area: f64
+    pub signed_volume: f64
+    pub bytes: u64
+}
+
+pub fn MeshInfo.to_json(mi: MeshInfo) -> std.json.Value {
+    let o = JObj.new()
+    o.put("bounds", mi.bounds.to_json())
+    o.put("vertices", ju64(mi.vertices))
+    o.put("triangles", ju64(mi.triangles))
+    o.put("area", jf64(mi.area))
+    o.put("signedVolume", jf64(mi.signed_volume))
+    o.put("bytes", ju64(mi.bytes))
+    o.build()
+}
+
+@deterministic
+pub fn Mesh.info(m: Mesh) -> MeshInfo fails { PcgError } {
+    let vertices = m.positions.len()
+    let n = m.indices.len()
+    if vertices < 3u64 || vertices > MAX_VERTICES
+        || n < 3u64 || n > MAX_INDICES
+        || (n % 3u64) != 0u64
+    {
+        fail pcg_err("Expected 3–$MAX_VERTICES vertices and 1–${MAX_INDICES / 3u64} indexed triangles")
+    }
+    for i in 0u64..n {
+        if m.indices[i].to_u64() >= vertices {
+            fail pcg_err("Expected 3–$MAX_VERTICES vertices and 1–${MAX_INDICES / 3u64} indexed triangles")
+        }
+    }
+    let bounds = Bounds.measure(m.positions.view_of())?
+    if !m.uv.is_empty() && m.uv.len() != vertices {
+        fail pcg_err("Expected one UV per vertex within ±1024. Increase texture repeat distance")
+    }
+    for i in 0u64..m.uv.len() {
+        let u = m.uv[i]
+        if !std.f32.is_finite(u[0u64]) || std.f32.abs(u[0u64]) > 1024.0f32
+            || !std.f32.is_finite(u[1u64]) || std.f32.abs(u[1u64]) > 1024.0f32
+        {
+            fail pcg_err("Expected one UV per vertex within ±1024. Increase texture repeat distance")
+        }
+    }
+    if !m.normals.is_empty() && m.normals.len() != vertices {
+        fail pcg_err("Expected one finite nonzero normal per vertex")
+    }
+    for i in 0u64..m.normals.len() {
+        let l2 = vector(m.normals[i]).length_squared()
+        if !std.f64.is_finite(l2) || l2 < 1.0e-12 || l2 > 1.0e12 {
+            fail pcg_err("Expected one finite nonzero normal per vertex")
+        }
+    }
+    let origin = vector(bounds.center())
+    let area = 0.0
+    let signed_volume = 0.0
+    let tris = n / 3u64
+    for i in 0u64..tris {
+        let a = vector(m.positions[m.indices[i * 3u64].to_u64()]).sub(origin)
+        let b = vector(m.positions[m.indices[i * 3u64 + 1u64].to_u64()]).sub(origin)
+        let c = vector(m.positions[m.indices[i * 3u64 + 2u64].to_u64()]).sub(origin)
+        let cross = b.sub(a).cross(c.sub(a))
+        if cross.length_squared() < 1.0e-24 {
+            fail pcg_err("Degenerate triangle $i")
+        }
+        area += cross.length() * 0.5
+        signed_volume += a.dot(b.cross(c)) / 6.0
+    }
+    MeshInfo {
+        bounds
+        vertices
+        triangles: tris
+        area
+        signed_volume
+        bytes: 12u64 * (vertices + m.normals.len()) + 8u64 * m.uv.len() + 4u64 * n
+    }
+}
+
+@deterministic
+pub fn Mesh.build(move m: Mesh) -> Mesh fails { PcgError } {
+    let n = m.positions.len()
+    if m.indices.is_empty() && n <= MAX_VERTICES {
+        let idxs = Vec.with_capacity<u32>(n)
+        for i in 0u64..n { idxs.push(i.to_u32()) }
+        m.indices = move idxs
+    }
+    let info = m.info()?
+    if m.normals.is_empty() {
+        let normals = Vec.with_capacity<pe_math.DVec3>(n)
+        let fallback = Vec.with_capacity<pe_math.DVec3>(n)
+        for _ in 0u64..n {
+            normals.push(pe_math.DVec3.zero())
+            fallback.push(pe_math.DVec3.zero())
+        }
+        let tris = m.indices.len() / 3u64
+        for t in 0u64..tris {
+            let i0 = m.indices[t * 3u64].to_u64()
+            let i1 = m.indices[t * 3u64 + 1u64].to_u64()
+            let i2 = m.indices[t * 3u64 + 2u64].to_u64()
+            let a = vector(m.positions[i0])
+            let b = vector(m.positions[i1])
+            let c = vector(m.positions[i2])
+            let norm = b.sub(a).cross(c.sub(a))
+            normals[i0] = normals[i0].add(norm); fallback[i0] = norm
+            normals[i1] = normals[i1].add(norm); fallback[i1] = norm
+            normals[i2] = normals[i2].add(norm); fallback[i2] = norm
+        }
+        let out_n = Vec.with_capacity<[f32; 3]>(n)
+        for i in 0u64..n {
+            let chosen = match dvec3_try_normalize(normals[i]) {
+                .Some(v) => v
+                .None => match dvec3_try_normalize(fallback[i]) {
+                    .Some(f) => f
+                    .None => fail pcg_err("Unreferenced vertex $i")
+                }
+            }
+            out_n.push(xyz(chosen))
+        }
+        m.normals = move out_n
+    } else {
+        for i in 0u64..m.normals.len() {
+            m.normals[i] = xyz(vector(m.normals[i]).normalize())
+        }
+    }
+    if m.uv.is_empty() {
+        let lo = vector(info.bounds.min)
+        let span = vector(info.bounds.max).sub(lo)
+        let axes: [u64; 3] = [0u64, 1u64, 2u64]
+        // Sort 3 axes descending by span
+        if dvec3_axis(span, axes[1u64]) > dvec3_axis(span, axes[0u64]) {
+            let tmp = axes[0u64]; axes[0u64] = axes[1u64]; axes[1u64] = tmp
+        }
+        if dvec3_axis(span, axes[2u64]) > dvec3_axis(span, axes[1u64]) {
+            let tmp = axes[1u64]; axes[1u64] = axes[2u64]; axes[2u64] = tmp
+        }
+        if dvec3_axis(span, axes[1u64]) > dvec3_axis(span, axes[0u64]) {
+            let tmp = axes[0u64]; axes[0u64] = axes[1u64]; axes[1u64] = tmp
+        }
+        let s0 = pe_math.f64_max(dvec3_axis(span, axes[0u64]), 1.0e-12)
+        let s1 = pe_math.f64_max(dvec3_axis(span, axes[1u64]), 1.0e-12)
+        let out_uv = Vec.with_capacity<[f32; 2]>(n)
+        for i in 0u64..n {
+            let d = vector(m.positions[i]).sub(lo)
+            out_uv.push([
+                canonical_f32((dvec3_axis(d, axes[0u64]) / s0).to_f32()),
+                canonical_f32((dvec3_axis(d, axes[1u64]) / s1).to_f32()),
+            ])
+        }
+        m.uv = move out_uv
+    }
+    m
+}
+
+@deterministic
+pub fn Mesh.transformed(move m: Mesh, transform: Transform) -> Mesh fails { PcgError } {
+    let _ = m.info()?
+    let t = vector(transform.translation)
+    let s = vector(transform.scale)
+    let q = dquat_from_f32_array(transform.rotation)
+    let q2 = q.length_squared()
+    if !checked_point(transform.translation)
+        || !s.is_finite()
+        || dvec3_min_element(s.abs()) < 1.0e-5
+        || dvec3_max_element(s.abs()) > 4096.0
+        || !std.f64.is_finite(q2) || q2 < 0.999 || q2 > 1.001
+    {
+        fail pcg_err("Expected a finite mesh transform with nonzero scale and unit XYZW rotation")
+    }
+    let qn = q.normalize()
+    for i in 0u64..m.positions.len() {
+        m.positions[i] = xyz(t.add(qn.mul_vec3(s.mul(vector(m.positions[i])))))
+    }
+    for i in 0u64..m.normals.len() {
+        m.normals[i] = xyz(qn.mul_vec3(vector(m.normals[i]).div(s).normalize()))
+    }
+    if s.x * s.y * s.z < 0.0 {
+        let tris = m.indices.len() / 3u64
+        for i in 0u64..tris {
+            m.indices.swap(i * 3u64 + 1u64, i * 3u64 + 2u64)
+        }
+    }
+    let _ = m.info()?
+    m
+}
+
+@deterministic
+pub fn Mesh.collider(m: Mesh, anchor: [f32; 3]) -> Shape fails { PcgError } {
+    let info = m.info()?
+    if info.vertices > MAX_MESH_VERTICES || info.triangles > MAX_MESH_TRIANGLES {
+        fail pcg_err("Collision mesh exceeds 65,536 vertices or 131,072 triangles. Select a coarser collision LOD or a fitted shape")
+    }
+    let anc = vector(anchor)
+    let verts = Vec.with_capacity<[f32; 3]>(m.positions.len())
+    for i in 0u64..m.positions.len() {
+        verts.push(xyz(vector(m.positions[i]).sub(anc)))
+    }
+    let tris = Vec.with_capacity<[u16; 3]>(info.triangles)
+    for i in 0u64..info.triangles {
+        tris.push([
+            m.indices[i * 3u64].to_u16(),
+            m.indices[i * 3u64 + 1u64].to_u16(),
+            m.indices[i * 3u64 + 2u64].to_u16(),
+        ])
+    }
+    let shape = Shape.Mesh { vertices: move verts, triangles: move tris }
+    shape.validate()?
+    shape
+}
+
+@deterministic
+pub fn Mesh.smooth_seam(mut m: Mesh, a: u64, b: u64) {
+    let sum = vector(m.normals[a]).add(vector(m.normals[b]))
+    if dvec3_try_normalize(sum) is .Some(n) {
+        let v = xyz(n)
+        m.normals[a] = v
+        m.normals[b] = v
+    }
+}
+
+@deterministic
+pub fn Mesh.digest(m: Mesh) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(m.positions.len())
+    for i in 0u64..m.positions.len() {
+        h.update_f32_le(canonical_f32(m.positions[i][0u64]))
+        h.update_f32_le(canonical_f32(m.positions[i][1u64]))
+        h.update_f32_le(canonical_f32(m.positions[i][2u64]))
+    }
+    h.update_u64_le(m.indices.len())
+    for i in 0u64..m.indices.len() { h.update_u32_le(m.indices[i]) }
+    h.update_u64_le(m.normals.len())
+    for i in 0u64..m.normals.len() {
+        h.update_f32_le(canonical_f32(m.normals[i][0u64]))
+        h.update_f32_le(canonical_f32(m.normals[i][1u64]))
+        h.update_f32_le(canonical_f32(m.normals[i][2u64]))
+    }
+    h.update_u64_le(m.uv.len())
+    for i in 0u64..m.uv.len() {
+        h.update_f32_le(canonical_f32(m.uv[i][0u64]))
+        h.update_f32_le(canonical_f32(m.uv[i][1u64]))
+    }
+    h.finish_hex()
+}

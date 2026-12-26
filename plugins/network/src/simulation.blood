@@ -1,0 +1,1612 @@
+/// Authoritative deterministic simulation, seat proposals, input ring buffering,
+/// client-side prediction, server reconciliation & rollback, lag compensation rewind,
+/// fault injection & repair, snapshot interpolation/extrapolation, live hot-patching,
+/// and multi-peer `Room` coordinator.
+/// Ports `plugins/network/src/{authority,peer,room,trace,hotpatch}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_network
+
+// ============================================================================
+// 1. Deterministic Multiplayer Simulation World & Rewind History
+// ============================================================================
+
+pub struct SimEntity {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub visible: bool
+    pub parent_id: Option<str>
+    pub owner_seat: Option<u64>
+    pub components: ComponentMap
+}
+
+pub fn SimEntity.new(id: str, translation: [f32; 3], owner_seat: Option<u64>) -> SimEntity {
+    SimEntity {
+        id: id.clone()
+        translation
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        visible: true
+        parent_id: .None
+        owner_seat
+        components: ComponentMap.new()
+    }
+}
+
+pub fn SimEntity.duplicate(e: SimEntity) -> SimEntity {
+    SimEntity {
+        id: e.id.clone()
+        translation: e.translation
+        rotation: e.rotation
+        scale: e.scale
+        velocity: e.velocity
+        angular_velocity: e.angular_velocity
+        visible: e.visible
+        parent_id: match e.parent_id { .Some(p) => .Some(p.clone()), .None => .None }
+        owner_seat: e.owner_seat
+        components: e.components.duplicate()
+    }
+}
+
+pub struct SimEvent {
+    pub tick: u32
+    pub id: str
+    pub kind: str
+    pub detail: str
+}
+
+pub fn SimEvent.duplicate(e: SimEvent) -> SimEvent {
+    SimEvent { tick: e.tick, id: e.id.clone(), kind: e.kind.clone(), detail: e.detail.clone() }
+}
+
+/// Held axis record for one seat (`axis_name -> quantized milli-unit [-1000..1000]`).
+pub struct SeatAxisFrame {
+    pub seat: u8
+    pub axes: pe_codec.SortedMap<i16>
+}
+
+pub fn SeatAxisFrame.new(seat: u8) -> SeatAxisFrame {
+    SeatAxisFrame { seat, axes: pe_codec.SortedMap.new<i16>() }
+}
+
+pub fn SeatAxisFrame.duplicate(f: SeatAxisFrame) -> SeatAxisFrame {
+    let m = pe_codec.SortedMap.new<i16>()
+    for i in 0u64..f.axes.len() {
+        if f.axes.key_at(i) is .Some(k) && f.axes.val_at_view(i) is .Some(v) {
+            let _ = m.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    SeatAxisFrame { seat: f.seat, axes: move m }
+}
+
+/// Compact deterministic simulation state for multiplayer authority, client prediction,
+/// rollback re-simulation, and lag-compensation rewind history.
+pub struct SimWorld {
+    pub tick: u32
+    pub seed: u32
+    pub limit: u32
+    pub ended: bool
+    pub speed_scale: f32
+    pub drag: f32
+    pub world_anchor: NetworkWorldAnchor
+    pub entities: Vec<SimEntity>
+    pub seat_inputs: Vec<SeatAxisFrame>
+    pub events: Vec<SimEvent>
+}
+
+pub fn SimWorld.new(seed: u32, limit: u32) -> SimWorld {
+    SimWorld {
+        tick: 0u32
+        seed
+        limit
+        ended: false
+        speed_scale: 6.0f32
+        drag: 0.92f32
+        world_anchor: NetworkWorldAnchor.zero()
+        entities: Vec.new<SimEntity>()
+        seat_inputs: Vec.new<SeatAxisFrame>()
+        events: Vec.new<SimEvent>()
+    }
+}
+
+pub fn SimWorld.duplicate(w: SimWorld) -> SimWorld {
+    let ents = Vec.with_capacity<SimEntity>(w.entities.len())
+    for i in 0u64..w.entities.len() { ents.push(w.entities[i].duplicate()) }
+    let inputs = Vec.with_capacity<SeatAxisFrame>(w.seat_inputs.len())
+    for i in 0u64..w.seat_inputs.len() { inputs.push(w.seat_inputs[i].duplicate()) }
+    let evs = Vec.with_capacity<SimEvent>(w.events.len())
+    for i in 0u64..w.events.len() { evs.push(w.events[i].duplicate()) }
+    let anc = NetworkWorldAnchor.zero()
+    anc.origin = w.world_anchor.origin
+    for i in 0u64..w.world_anchor.entity_positions.len() { anc.entity_positions.push(w.world_anchor.entity_positions[i]) }
+    for i in 0u64..w.world_anchor.interest_centers.len() { anc.interest_centers.push(w.world_anchor.interest_centers[i]) }
+    for i in 0u64..w.world_anchor.ghost_positions.len() { anc.ghost_positions.push(w.world_anchor.ghost_positions[i]) }
+    for i in 0u64..w.world_anchor.shard_origins.len() { anc.shard_origins.push(w.world_anchor.shard_origins[i]) }
+    SimWorld {
+        tick: w.tick
+        seed: w.seed
+        limit: w.limit
+        ended: w.ended
+        speed_scale: w.speed_scale
+        drag: w.drag
+        world_anchor: move anc
+        entities: move ents
+        seat_inputs: move inputs
+        events: move evs
+    }
+}
+
+pub fn SimWorld.add_entity(mut w: SimWorld, move ent: SimEntity) {
+    let pos = ent.translation
+    w.world_anchor.entity_positions.push(std.WorldPos {
+        x: pos[0u64].to_f64(), y: pos[1u64].to_f64(), z: pos[2u64].to_f64()
+    })
+    w.entities.push(move ent)
+}
+
+pub fn SimWorld.find_entity(w: SimWorld, id: str) -> Option<u64> {
+    for i in 0u64..w.entities.len() {
+        if w.entities[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SimWorld.pose_of(w: SimWorld, id: str) -> Option<ActorPose> {
+    let .Some(idx) = w.find_entity(id) else { return .None }
+    .Some(ActorPose { at: w.entities[idx].translation, rotation: w.entities[idx].rotation })
+}
+
+pub fn SimWorld.set_seat_input(mut w: SimWorld, move frame: SeatAxisFrame) {
+    for i in 0u64..w.seat_inputs.len() {
+        if w.seat_inputs[i].seat == frame.seat {
+            w.seat_inputs[i] = move frame
+            return
+        }
+    }
+    w.seat_inputs.push(move frame)
+}
+
+pub fn SimWorld.clear_seat_input(mut w: SimWorld, seat: u8) {
+    for i in 0u64..w.seat_inputs.len() {
+        if w.seat_inputs[i].seat == seat {
+            w.seat_inputs[i].axes = pe_codec.SortedMap.new<i16>()
+            return
+        }
+    }
+}
+
+priv fn SimWorld.seat_axis_value(w: SimWorld, seat: u8, axis: str) -> f32 {
+    for i in 0u64..w.seat_inputs.len() {
+        if w.seat_inputs[i].seat == seat {
+            if w.seat_inputs[i].axes.get_view(axis) is .Some(v) {
+                let iv: i16 = v.to_owned()
+                return iv.to_f32() / 1000.0f32
+            }
+            return 0.0f32
+        }
+    }
+    0.0f32
+}
+
+/// Fixed 60 Hz `@deterministic` simulation step over all entities & held seat inputs.
+@deterministic
+pub fn SimWorld.step_tick(mut w: SimWorld) {
+    if w.ended || w.tick >= w.limit {
+        w.ended = true
+        return
+    }
+    w.tick += 1u32
+    let dt = SIM_DT
+    for i in 0u64..w.entities.len() {
+        let ax: f32 = 0.0f32
+        let az: f32 = 0.0f32
+        let yaw_in: f32 = 0.0f32
+        let jump_in: f32 = 0.0f32
+        if w.entities[i].owner_seat is .Some(seat) {
+            let s8 = seat.to_u8()
+            ax = w.seat_axis_value(s8, "moveX") + w.seat_axis_value(s8, "p${seat + 1u64}x")
+            az = w.seat_axis_value(s8, "moveY") + w.seat_axis_value(s8, "moveZ") + w.seat_axis_value(s8, "p${seat + 1u64}z")
+            yaw_in = w.seat_axis_value(s8, "turn")
+            jump_in = w.seat_axis_value(s8, "jump")
+        }
+        let vx = w.entities[i].velocity[0u64] * w.drag + ax * w.speed_scale * (1.0f32 - w.drag)
+        let vz = w.entities[i].velocity[2u64] * w.drag + az * w.speed_scale * (1.0f32 - w.drag)
+        let vy = w.entities[i].velocity[1u64]
+        if jump_in > 0.5f32 && w.entities[i].translation[1u64] <= 0.001f32 {
+            vy = 4.5f32
+            w.events.push(SimEvent {
+                tick: w.tick
+                id: "ev_${w.tick}_${i}"
+                kind: "jump"
+                detail: w.entities[i].id.clone()
+            })
+        } else if w.entities[i].translation[1u64] > 0.0f32 || vy != 0.0f32 {
+            vy = vy - 9.81f32 * dt
+        }
+
+        let nx = w.entities[i].translation[0u64] + vx * dt
+        let ny = w.entities[i].translation[1u64] + vy * dt
+        let nz = w.entities[i].translation[2u64] + vz * dt
+        if ny < 0.0f32 {
+            ny = 0.0f32
+            vy = 0.0f32
+        }
+        w.entities[i].velocity = [vx, vy, vz]
+        w.entities[i].translation = [nx, ny, nz]
+
+        if std.f32.abs(yaw_in) > 1.0e-4f32 {
+            let cur_q = pe_math.Quat.from_array(w.entities[i].rotation).normalize_or_identity()
+            let dq = pe_math.Quat.from_rotation_y(yaw_in * 2.0f32 * dt)
+            w.entities[i].rotation = cur_q.mul_quat(dq).normalize_or_identity().to_array()
+        }
+        if i < w.world_anchor.entity_positions.len() {
+            w.world_anchor.entity_positions[i] = std.WorldPos {
+                x: nx.to_f64(), y: ny.to_f64(), z: nz.to_f64()
+            }
+        }
+    }
+}
+
+/// Compiler-checked floating-origin rebase across `SimWorld` & `NetworkWorldAnchor`.
+pub fn SimWorld.shift_frame(mut w: SimWorld, delta: pe_math.Vec3) {
+    let d_pos = std.WorldPos { x: delta.x.to_f64(), y: delta.y.to_f64(), z: delta.z.to_f64() }
+    std.WorldCoord.shift_frame(mut w.world_anchor, d_pos)
+    for i in 0u64..w.entities.len() {
+        w.entities[i].translation[0u64] = w.entities[i].translation[0u64] + delta.x
+        w.entities[i].translation[1u64] = w.entities[i].translation[1u64] + delta.y
+        w.entities[i].translation[2u64] = w.entities[i].translation[2u64] + delta.z
+    }
+}
+
+/// Exports entities into `SlabSourceEntity` snapshots for `TickSlab.capture`.
+pub fn SimWorld.to_slab_sources(w: SimWorld) -> Vec<SlabSourceEntity> {
+    let out = Vec.with_capacity<SlabSourceEntity>(w.entities.len())
+    for i in 0u64..w.entities.len() {
+        let e = w.entities[i]
+        let sleeping = std.f32.abs(e.velocity[0u64]) < 1.0e-4f32
+            && std.f32.abs(e.velocity[1u64]) < 1.0e-4f32
+            && std.f32.abs(e.velocity[2u64]) < 1.0e-4f32
+        out.push(SlabSourceEntity {
+            id: e.id.clone()
+            translation: e.translation
+            rotation: e.rotation
+            scale: e.scale
+            visible: e.visible
+            clip: ""
+            seconds: 0.0f32
+            tint: [1.0f32, 1.0f32, 1.0f32]
+            emission: 1.0f32
+            opacity: 1.0f32
+            parent_id: match e.parent_id { .Some(p) => .Some(p.clone()), .None => .None }
+            components: e.components.duplicate()
+            sleeping
+        })
+    }
+    out
+}
+
+/// Canonical deterministic binary snapshot & BLAKE3 digest of `SimWorld`.
+pub fn SimWorld.snapshot_bytes(w: SimWorld) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(128u64 + w.entities.len() * 64u64)
+    push_bytes(mut out, b"PESW")
+    out.push(1u8)
+    push_u32_le(mut out, w.tick)
+    push_u32_le(mut out, w.seed)
+    push_u32_le(mut out, w.limit)
+    out.push(if w.ended { 1u8 } else { 0u8 })
+    push_f32_le(mut out, w.speed_scale)
+    push_f32_le(mut out, w.drag)
+    write_uvarint(mut out, w.entities.len())
+    for i in 0u64..w.entities.len() {
+        let e = w.entities[i]
+        let ib: [u8] = e.id; write_len_bytes(mut out, ib)
+        for a in 0u64..3u64 { push_f32_le(mut out, e.translation[a]) }
+        for a in 0u64..4u64 { push_f32_le(mut out, e.rotation[a]) }
+        for a in 0u64..3u64 { push_f32_le(mut out, e.scale[a]) }
+        for a in 0u64..3u64 { push_f32_le(mut out, e.velocity[a]) }
+        out.push(if e.visible { 1u8 } else { 0u8 })
+        match e.owner_seat {
+            .Some(s) => out.push(s.to_u8())
+            .None => out.push(PLAYER_NONE)
+        }
+        let cb = e.components.to_json_bytes()
+        write_len_bytes(mut out, cb.view_of())
+    }
+    write_uvarint(mut out, w.seat_inputs.len())
+    for i in 0u64..w.seat_inputs.len() {
+        let si = w.seat_inputs[i]
+        out.push(si.seat)
+        write_uvarint(mut out, si.axes.len())
+        for k in 0u64..si.axes.len() {
+            if si.axes.key_at(k) is .Some(ax) && si.axes.val_at_view(k) is .Some(v) {
+                let ab: [u8] = ax; write_len_bytes(mut out, ab)
+                let iv: i16 = v.to_owned()
+                write_ivarint(mut out, iv.to_i32())
+            }
+        }
+    }
+    out
+}
+
+pub fn SimWorld.digest(w: SimWorld) -> str {
+    let snap = w.snapshot_bytes()
+    pe_codec.digest(snap.view_of())
+}
+
+// ============================================================================
+// 2. Proposals, Lag Compensation Rewind Check, Authority & Commit Ledger
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RangeCheck {
+    pub tick: u32
+    pub observer: str
+    pub target: str
+    pub meters: f32
+}
+
+pub fn RangeCheck.duplicate(r: RangeCheck) -> RangeCheck {
+    RangeCheck { tick: r.tick, observer: r.observer.clone(), target: r.target.clone(), meters: r.meters }
+}
+
+@derive(Eq, Show)
+pub struct RangeVerdict {
+    pub sample_tick: u32
+    pub age: u32
+    pub meters: f32
+    pub within: bool
+    pub sample_digest: str
+}
+
+/// Client input proposal for one seat on one requested tick (`authority.rs::Proposal`).
+pub struct Proposal {
+    pub sequence: u32
+    pub seat: u64
+    pub tick: u32
+    pub axes: pe_codec.SortedMap<i16>
+    pub condition: Option<RangeCheck>
+}
+
+pub fn Proposal.new(sequence: u32, seat: u64, tick: u32, move axes: pe_codec.SortedMap<i16>) -> Proposal {
+    Proposal { sequence, seat, tick, axes: move axes, condition: .None }
+}
+
+pub fn Proposal.duplicate(p: Proposal) -> Proposal {
+    let m = pe_codec.SortedMap.new<i16>()
+    for i in 0u64..p.axes.len() {
+        if p.axes.key_at(i) is .Some(k) && p.axes.val_at_view(i) is .Some(v) {
+            let _ = m.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    Proposal {
+        sequence: p.sequence
+        seat: p.seat
+        tick: p.tick
+        axes: move m
+        condition: match p.condition { .Some(r) => .Some(r.duplicate()), .None => .None }
+    }
+}
+
+pub fn Proposal.validate(p: Proposal, cfg: RoomConfig, world: SimWorld, owner: u64) fails { NetworkError } {
+    if p.seat != owner || owner >= cfg.seats.len() {
+        fail net_err("seat does not belong to the connection")
+    }
+    if p.tick == 0u32 || p.tick > world.limit || p.tick > world.tick + 120u32 {
+        fail net_err("invalid input tick")
+    }
+    let seat_cfg = cfg.seats[owner]
+    for i in 0u64..p.axes.len() {
+        if p.axes.key_at(i) is .Some(k) {
+            if !seat_cfg.has_axis(k) {
+                fail net_err("seat ${owner} does not own ${k}")
+            }
+        }
+        if p.axes.val_at_view(i) is .Some(v) {
+            if v < -1000i16 || v > 1000i16 {
+                fail net_err("axis value out of [-1000, 1000]")
+            }
+        }
+    }
+}
+
+pub struct AuthCommit {
+    pub tick: u32
+    pub digest: str
+    pub seat_frames: Vec<SeatAxisFrame>
+    pub event_ids: Vec<str>
+}
+
+pub fn AuthCommit.duplicate(c: AuthCommit) -> AuthCommit {
+    let sf = Vec.with_capacity<SeatAxisFrame>(c.seat_frames.len())
+    for i in 0u64..c.seat_frames.len() { sf.push(c.seat_frames[i].duplicate()) }
+    let evs = Vec.with_capacity<str>(c.event_ids.len())
+    for i in 0u64..c.event_ids.len() { evs.push(c.event_ids[i].clone()) }
+    AuthCommit { tick: c.tick, digest: c.digest.clone(), seat_frames: move sf, event_ids: move evs }
+}
+
+priv struct ScheduledDue {
+    pub client: str
+    pub proposal: Proposal
+}
+
+/// Authoritative server state, commit ledger, and bounded lag-compensation rewind ring.
+pub struct Authority {
+    pub world: SimWorld
+    pub commits: Vec<AuthCommit>
+    pub commits_base_tick: u32
+    pub authority_steps: u64
+    priv scheduled: Vec<ScheduledDue>
+    pub processed: pe_codec.SortedMap<u32>
+    pub processed_tick: pe_codec.SortedMap<u32>
+    /// Ring buffer of historical authoritative `SimWorld` snapshots for lag-comp rewind (`<= lag_ticks + 1`).
+    priv rewind_ring: Vec<SimWorld>
+    pub rewind_cap: u64
+}
+
+pub fn Authority.new(move world: SimWorld, lag_ticks: u32) -> Authority {
+    let base = world.tick
+    let cap = lag_ticks.to_u64() + 2u64
+    let ring = Vec.with_capacity<SimWorld>(cap)
+    ring.push(world.duplicate())
+    Authority {
+        world: move world
+        commits: Vec.new<AuthCommit>()
+        commits_base_tick: base
+        authority_steps: 0u64
+        scheduled: Vec.new<ScheduledDue>()
+        processed: pe_codec.SortedMap.new<u32>()
+        processed_tick: pe_codec.SortedMap.new<u32>()
+        rewind_ring: move ring
+        rewind_cap: cap
+    }
+}
+
+/// Retrieves historical authoritative `SimWorld` at `sample_tick` within `cfg.lag_ticks`.
+pub fn Authority.rewind_to(a: Authority, cfg: RoomConfig, sample_tick: u32) -> SimWorld fails { NetworkError } {
+    if sample_tick > a.world.tick || (a.world.tick - sample_tick) > cfg.lag_ticks {
+        fail net_err("observation outside lag compensation window")
+    }
+    for i in 0u64..a.rewind_ring.len() {
+        if a.rewind_ring[i].tick == sample_tick {
+            return a.rewind_ring[i].duplicate()
+        }
+    }
+    fail net_err("historical tick not retained in rewind buffer")
+}
+
+/// Evaluates a lag-compensated range check against historical authoritative state (`authority.rs::RangeCheck::check`).
+pub fn Authority.check_range(a: Authority, cfg: RoomConfig, seat: u64, rc: RangeCheck) -> RangeVerdict fails { NetworkError } {
+    if seat >= cfg.seats.len() || !cfg.seats[seat].owns_entity(rc.observer) {
+        fail net_err("observer not owned by this seat")
+    }
+    if !std.f32.is_finite(rc.meters) || rc.meters < 0.0f32 || rc.meters > 100_000.0f32 {
+        fail net_err("invalid requested distance")
+    }
+    let prev = a.rewind_to(cfg, rc.tick)?
+    let .Some(pa) = prev.pose_of(rc.observer) else { fail net_err("observer missing at sample tick") }
+    let .Some(pb) = prev.pose_of(rc.target) else { fail net_err("subject missing at sample tick") }
+    let dist = vec3_distance(pa.at, pb.at)
+    RangeVerdict {
+        sample_tick: rc.tick
+        age: a.world.tick - rc.tick
+        meters: dist
+        within: dist <= rc.meters
+        sample_digest: prev.digest()
+    }
+}
+
+pub fn Authority.propose(
+    mut a: Authority,
+    cfg: RoomConfig,
+    owner: u64,
+    client: str,
+    move p: Proposal,
+    after: u32,
+) -> u32 fails { NetworkError } {
+    p.validate(cfg, a.world, owner)?
+    let tick = u32_max(u32_max(p.tick, a.world.tick + 1u32), after + 1u32)
+    if tick > a.world.limit || a.world.ended {
+        return after
+    }
+    p.tick = tick
+    a.scheduled.push(ScheduledDue { client: client.clone(), proposal: move p })
+    tick
+}
+
+pub fn Authority.disconnect_client(mut a: Authority, client: str, seat: u64) {
+    let kept = Vec.with_capacity<ScheduledDue>(a.scheduled.len())
+    for i in 0u64..a.scheduled.len() {
+        if a.scheduled[i].client != client {
+            kept.push(ScheduledDue {
+                client: a.scheduled[i].client.clone()
+                proposal: a.scheduled[i].proposal.duplicate()
+            })
+        }
+    }
+    a.scheduled = move kept
+    let _ = a.processed.remove(client)
+    let _ = a.processed_tick.remove(client)
+    // Release held controls on the next tick.
+    let rel = Proposal.new(0u32, seat, a.world.tick + 1u32, pe_codec.SortedMap.new<i16>())
+    a.scheduled.push(ScheduledDue { client: "", proposal: move rel })
+}
+
+pub fn Authority.advance(mut a: Authority, cfg: RoomConfig, mut trace: Trace) -> AuthCommit {
+    let tick = a.world.tick + 1u32
+    let due = Vec.new<ScheduledDue>()
+    let remaining = Vec.new<ScheduledDue>()
+    for i in 0u64..a.scheduled.len() {
+        if a.scheduled[i].proposal.tick == tick {
+            due.push(ScheduledDue {
+                client: a.scheduled[i].client.clone()
+                proposal: a.scheduled[i].proposal.duplicate()
+            })
+        } else {
+            remaining.push(ScheduledDue {
+                client: a.scheduled[i].client.clone()
+                proposal: a.scheduled[i].proposal.duplicate()
+            })
+        }
+    }
+    a.scheduled = move remaining
+
+    // Sort deterministically by (seat ASC, sequence ASC).
+    let di: u64 = 1u64
+    while di < due.len() {
+        let dj = di
+        while dj > 0u64 {
+            let p1 = due[dj - 1u64].proposal
+            let p2 = due[dj].proposal
+            if p1.seat > p2.seat || (p1.seat == p2.seat && p1.sequence > p2.sequence) {
+                due.swap(dj - 1u64, dj)
+                dj -= 1u64
+            } else {
+                break
+            }
+        }
+        di += 1u64
+    }
+
+    let applied_frames = Vec.new<SeatAxisFrame>()
+    for i in 0u64..due.len() {
+        let client = due[i].client
+        let prop = due[i].proposal
+        if !client.is_empty() {
+            let _ = a.processed.insert(client.clone(), prop.sequence)
+            let _ = a.processed_tick.insert(client.clone(), tick)
+            if prop.condition is .Some(rc) {
+                let res = try a.check_range(cfg, prop.seat, rc)
+                match res {
+                    .Ok(v) => {
+                        trace.note(tick, "lag", client, "within=${v.within}")
+                        if !v.within {
+                            trace.note(tick, "decision", client, "rejected:rangeCheck")
+                            continue
+                        }
+                    }
+                    .Err(_) => {
+                        trace.note(tick, "decision", client, "rejected:rangeCheckErr")
+                        continue
+                    }
+                }
+            }
+        }
+        let sf = SeatAxisFrame { seat: prop.seat.to_u8(), axes: prop.duplicate().axes }
+        a.world.set_seat_input(sf.duplicate())
+        applied_frames.push(move sf)
+    }
+
+    let ev_start = a.world.events.len()
+    a.world.step_tick()
+    a.authority_steps += 1u64
+
+    // Record rewind history snapshot.
+    if a.rewind_ring.len() >= a.rewind_cap && !a.rewind_ring.is_empty() {
+        let ri: u64 = 0u64
+        while ri + 1u64 < a.rewind_ring.len() {
+            a.rewind_ring.swap(ri, ri + 1u64)
+            ri += 1u64
+        }
+        a.rewind_ring.truncate(a.rewind_ring.len() - 1u64)
+    }
+    a.rewind_ring.push(a.world.duplicate())
+
+    let ev_ids = Vec.new<str>()
+    for ei in ev_start..a.world.events.len() {
+        ev_ids.push(a.world.events[ei].id.clone())
+    }
+    let commit = AuthCommit {
+        tick
+        digest: a.world.digest()
+        seat_frames: move applied_frames
+        event_ids: move ev_ids
+    }
+    a.commits.push(commit.duplicate())
+    commit
+}
+
+// ============================================================================
+// 3. Trace Log, Fault Injection, Input Ring Buffer & Peer Prediction / Rollback
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TraceEntry {
+    pub cursor: u64
+    pub tick: u32
+    pub kind: str
+    pub client: str
+    pub detail: str
+}
+
+pub struct Trace {
+    pub tick: u32
+    pub cursor: u64
+    pub entries: Vec<TraceEntry>
+    pub mismatches: u64
+}
+
+pub fn Trace.new() -> Trace {
+    Trace { tick: 0u32, cursor: 0u64, entries: Vec.new<TraceEntry>(), mismatches: 0u64 }
+}
+
+pub fn Trace.note(mut t: Trace, tick: u32, kind: str, client: str, detail: str) {
+    t.cursor += 1u64
+    if t.entries.len() >= 8192u64 {
+        let i: u64 = 0u64
+        while i + 1u64 < t.entries.len() {
+            t.entries.swap(i, i + 1u64)
+            i += 1u64
+        }
+        t.entries.truncate(t.entries.len() - 1u64)
+    }
+    t.entries.push(TraceEntry {
+        cursor: t.cursor
+        tick
+        kind: kind.clone()
+        client: client.clone()
+        detail: detail.clone()
+    })
+}
+
+/// Bounded diagnostic fault injection offset on one entity axis (`trace.rs::Fault`).
+@derive(Eq, Show)
+pub struct DiagnosticFault {
+    pub tick: u32
+    pub entity: str
+    pub axis: u64
+    pub amount: f32
+}
+
+/// Bounded ring buffer storing unacknowledged client inputs for prediction & rollback replay.
+pub struct InputRingBuffer {
+    pub capacity: u64
+    priv items: Vec<Proposal>
+}
+
+pub fn InputRingBuffer.new(capacity: u64) -> InputRingBuffer {
+    InputRingBuffer { capacity, items: Vec.with_capacity<Proposal>(capacity) }
+}
+
+pub fn InputRingBuffer.len(b: InputRingBuffer) -> u64 { b.items.len() }
+
+pub fn InputRingBuffer.push(mut b: InputRingBuffer, move p: Proposal) {
+    if b.items.len() >= b.capacity && !b.items.is_empty() {
+        let i: u64 = 0u64
+        while i + 1u64 < b.items.len() {
+            b.items.swap(i, i + 1u64)
+            i += 1u64
+        }
+        b.items.truncate(b.items.len() - 1u64)
+    }
+    b.items.push(move p)
+}
+
+pub fn InputRingBuffer.prune_acked(mut b: InputRingBuffer, ack_seq: u32) {
+    let kept = Vec.with_capacity<Proposal>(b.items.len())
+    for i in 0u64..b.items.len() {
+        if b.items[i].sequence > ack_seq {
+            kept.push(b.items[i].duplicate())
+        }
+    }
+    b.items = move kept
+}
+
+pub fn InputRingBuffer.at(b: InputRingBuffer, idx: u64) -> view Proposal { b.items[idx] }
+
+@derive(Copy, Eq, Show)
+pub struct PredictionErrors {
+    pub samples: u32
+    pub misses: u32
+    pub corrections: u32
+    pub rewound_ticks: u32
+    pub replayed_ticks: u32
+    pub last_correction: Option<u32>
+    pub max_error_meters: f32
+    pub last_error_meters: f32
+    pub degraded_ticks: u32
+    pub repairs: u32
+}
+
+pub fn PredictionErrors.zero() -> PredictionErrors {
+    PredictionErrors {
+        samples: 0u32, misses: 0u32, corrections: 0u32, rewound_ticks: 0u32,
+        replayed_ticks: 0u32, last_correction: .None, max_error_meters: 0.0f32,
+        last_error_meters: 0.0f32, degraded_ticks: 0u32, repairs: 0u32,
+    }
+}
+
+priv struct Forecast {
+    pub tick: u32
+    pub digest: str
+    pub owned_pos: Option<[f32; 3]>
+}
+
+/// Serialized wire envelope for client->server proposal & server->client commit delta.
+priv fn encode_proposal_wire(p: Proposal) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32u64)
+    out.push(0xA1u8)
+    write_uvarint(mut out, p.sequence.to_u64())
+    write_uvarint(mut out, p.seat)
+    write_uvarint(mut out, p.tick.to_u64())
+    write_uvarint(mut out, p.axes.len())
+    for i in 0u64..p.axes.len() {
+        if p.axes.key_at(i) is .Some(k) && p.axes.val_at_view(i) is .Some(v) {
+            let kb: [u8] = k; write_len_bytes(mut out, kb)
+            let iv: i16 = v.to_owned()
+            write_ivarint(mut out, iv.to_i32())
+        }
+    }
+    match p.condition {
+        .Some(rc) => {
+            out.push(1u8)
+            write_uvarint(mut out, rc.tick.to_u64())
+            let ob: [u8] = rc.observer; write_len_bytes(mut out, ob)
+            let tb: [u8] = rc.target; write_len_bytes(mut out, tb)
+            push_f32_le(mut out, rc.meters)
+        }
+        .None => out.push(0u8)
+    }
+    out
+}
+
+priv fn decode_proposal_wire(raw: [u8]) -> Proposal fails { NetworkError } {
+    if raw.len() < 4u64 || raw[0u64] != 0xA1u8 { fail net_err("invalid proposal wire frame") }
+    let pos: u64 = 1u64
+    let sequence = read_uvarint(raw, mut pos)?.to_u32()
+    let seat = read_uvarint(raw, mut pos)?
+    let tick = read_uvarint(raw, mut pos)?.to_u32()
+    let n = read_uvarint(raw, mut pos)?
+    let axes = pe_codec.SortedMap.new<i16>()
+    for _ in 0u64..n {
+        let k = read_len_str(raw, mut pos, 96u64)?
+        let v = read_ivarint(raw, mut pos)?.to_i16()
+        let _ = axes.insert(move k, v)
+    }
+    let cond: Option<RangeCheck> = if pos < raw.len() && raw[pos] == 1u8 {
+        pos += 1u64
+        let rt = read_uvarint(raw, mut pos)?.to_u32()
+        let obs = read_len_str(raw, mut pos, 96u64)?
+        let tgt = read_len_str(raw, mut pos, 96u64)?
+        let m = read_f32_le(raw, mut pos)?
+        .Some(RangeCheck { tick: rt, observer: move obs, target: move tgt, meters: m })
+    } else {
+        .None
+    }
+    Proposal { sequence, seat, tick, axes: move axes, condition: move cond }
+}
+
+priv fn encode_lockstep_delta_wire(from: u32, to: u32, ack: u32, commits: [AuthCommit]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64u64)
+    out.push(0xA2u8)
+    write_uvarint(mut out, from.to_u64())
+    write_uvarint(mut out, to.to_u64())
+    write_uvarint(mut out, ack.to_u64())
+    write_uvarint(mut out, commits.len())
+    for i in 0u64..commits.len() {
+        let c = commits[i]
+        write_uvarint(mut out, c.tick.to_u64())
+        let db: [u8] = c.digest; write_len_bytes(mut out, db)
+        write_uvarint(mut out, c.seat_frames.len())
+        for fi in 0u64..c.seat_frames.len() {
+            let sf = c.seat_frames[fi]
+            out.push(sf.seat)
+            write_uvarint(mut out, sf.axes.len())
+            for ai in 0u64..sf.axes.len() {
+                if sf.axes.key_at(ai) is .Some(k) && sf.axes.val_at_view(ai) is .Some(v) {
+                    let kb: [u8] = k; write_len_bytes(mut out, kb)
+                    let iv: i16 = v.to_owned()
+                    write_ivarint(mut out, iv.to_i32())
+                }
+            }
+        }
+        write_uvarint(mut out, c.event_ids.len())
+        for ei in 0u64..c.event_ids.len() {
+            let eb: [u8] = c.event_ids[ei]; write_len_bytes(mut out, eb)
+        }
+    }
+    out
+}
+
+priv struct DecodedLockstepDelta {
+    pub from: u32
+    pub to: u32
+    pub ack: u32
+    pub commits: Vec<AuthCommit>
+}
+
+priv fn decode_lockstep_delta_wire(raw: [u8]) -> DecodedLockstepDelta fails { NetworkError } {
+    if raw.len() < 4u64 || raw[0u64] != 0xA2u8 { fail net_err("invalid lockstep delta frame") }
+    let pos: u64 = 1u64
+    let from = read_uvarint(raw, mut pos)?.to_u32()
+    let to = read_uvarint(raw, mut pos)?.to_u32()
+    let ack = read_uvarint(raw, mut pos)?.to_u32()
+    let cn = read_uvarint(raw, mut pos)?
+    let commits = Vec.with_capacity<AuthCommit>(cn)
+    for _ in 0u64..cn {
+        let tick = read_uvarint(raw, mut pos)?.to_u32()
+        let digest = read_len_str(raw, mut pos, 128u64)?
+        let sfn = read_uvarint(raw, mut pos)?
+        let sfs = Vec.with_capacity<SeatAxisFrame>(sfn)
+        for _ in 0u64..sfn {
+            if pos >= raw.len() { fail net_err("truncated seat byte") }
+            let seat = raw[pos]; pos += 1u64
+            let an = read_uvarint(raw, mut pos)?
+            let axes = pe_codec.SortedMap.new<i16>()
+            for _ in 0u64..an {
+                let k = read_len_str(raw, mut pos, 96u64)?
+                let v = read_ivarint(raw, mut pos)?.to_i16()
+                let _ = axes.insert(move k, v)
+            }
+            sfs.push(SeatAxisFrame { seat, axes: move axes })
+        }
+        let en = read_uvarint(raw, mut pos)?
+        let evs = Vec.with_capacity<str>(en)
+        for _ in 0u64..en { evs.push(read_len_str(raw, mut pos, 128u64)?) }
+        commits.push(AuthCommit { tick, digest: move digest, seat_frames: move sfs, event_ids: move evs })
+    }
+    DecodedLockstepDelta { from, to, ack, commits: move commits }
+}
+
+/// Independent peer replica with confirmed & predicted simulations, rollback/re-simulation,
+/// snapshot interpolation/extrapolation, fault injection & auto-repair, and per-seat projection.
+pub struct PeerReplica {
+    pub id: str
+    pub seat: u64
+    pub generation: u32
+    pub interest: Interest
+    pub link: SimulatedLinkPair
+    pub has_replicas: bool
+    pub confirmed: SimWorld
+    pub predicted: SimWorld
+    priv history: Vec<Forecast>
+    pub proposals: InputRingBuffer
+    pub pending_faults: Vec<DiagnosticFault>
+    pub next_seq: u32
+    pub ack: u32
+    pub last_requested: u32
+    pub last_arrival: u32
+    pub last_processed: u32
+    pub sent_tick: u32
+    pub previous_tick: u32
+    pub confirmed_tick: u32
+    pub confirmed_digest: str
+    pub replica_steps: u64
+    pub disconnected_until: Option<u32>
+    pub errors: PredictionErrors
+    pub projection: SeatProjectionState
+    pub prev_poses: pe_codec.SortedMap<ActorPose>
+    pub cur_poses: pe_codec.SortedMap<ActorPose>
+    pub cur_velocities: pe_codec.SortedMap<[f32; 3]>
+    priv reorder_upstream: Vec<Proposal>
+    priv reorder_downstream: Vec<DecodedLockstepDelta>
+}
+
+pub fn PeerReplica.attach(
+    id: str,
+    seat: u64,
+    generation: u32,
+    move interest: Interest,
+    impairment: Impairment,
+    cfg: RoomConfig,
+    auth: Authority,
+    with_replicas: bool,
+) -> PeerReplica {
+    let conf = auth.world.duplicate()
+    let pred = auth.world.duplicate()
+    let tick = conf.tick
+    let dig = conf.digest()
+    let cur_p = pe_codec.SortedMap.new<ActorPose>()
+    let prev_p = pe_codec.SortedMap.new<ActorPose>()
+    let vels = pe_codec.SortedMap.new<[f32; 3]>()
+    for i in 0u64..conf.entities.len() {
+        let e = conf.entities[i]
+        let pose = ActorPose { at: e.translation, rotation: e.rotation }
+        let _ = cur_p.insert(e.id.clone(), pose)
+        let _ = prev_p.insert(e.id.clone(), pose)
+        let _ = vels.insert(e.id.clone(), e.velocity)
+    }
+    PeerReplica {
+        id: id.clone()
+        seat
+        generation
+        interest: move interest
+        link: SimulatedLinkPair.new(id, impairment, cfg.seed)
+        has_replicas: with_replicas
+        confirmed: move conf
+        predicted: move pred
+        history: Vec.new<Forecast>()
+        proposals: InputRingBuffer.new(256u64)
+        pending_faults: Vec.new<DiagnosticFault>()
+        next_seq: 1u32
+        ack: 0u32
+        last_requested: tick
+        last_arrival: tick
+        last_processed: 0u32
+        sent_tick: tick
+        previous_tick: tick
+        confirmed_tick: tick
+        confirmed_digest: move dig
+        replica_steps: 0u64
+        disconnected_until: .None
+        errors: PredictionErrors.zero()
+        projection: SeatProjectionState.new()
+        prev_poses: move prev_p
+        cur_poses: move cur_p
+        cur_velocities: move vels
+        reorder_upstream: Vec.new<Proposal>()
+        reorder_downstream: Vec.new<DecodedLockstepDelta>()
+    }
+}
+
+pub fn PeerReplica.confirmed_digest_str(p: PeerReplica) -> str {
+    if p.has_replicas { p.confirmed.digest() } else { p.confirmed_digest.clone() }
+}
+
+pub fn PeerReplica.predicted_digest_str(p: PeerReplica) -> str {
+    if p.has_replicas { p.predicted.digest() } else { p.confirmed_digest.clone() }
+}
+
+pub fn PeerReplica.submit_input(
+    mut p: PeerReplica,
+    cfg: RoomConfig,
+    world: SimWorld,
+    now_wire_tick: u32,
+    extra_delay: u32,
+    requested_tick: u32,
+    move axes: pe_codec.SortedMap<i16>,
+    move condition: Option<RangeCheck>,
+) -> u32 fails { NetworkError } {
+    if p.disconnected_until is .Some(_) { fail net_err("reconnect before sending input") }
+    let seq = p.next_seq
+    let prop = Proposal { sequence: seq, seat: p.seat, tick: requested_tick, axes: move axes, condition: move condition }
+    let vworld = if p.has_replicas { p.confirmed } else { world }
+    prop.validate(cfg, vworld, p.seat)?
+    if prop.tick <= p.last_requested || prop.tick <= world.tick {
+        fail net_err("send at most one input per seat per tick, in tick order")
+    }
+    let wire = encode_proposal_wire(prop)
+    NetTransport.send_packet(mut p.link.upstream, now_wire_tick, extra_delay, wire.view_of())?
+    p.last_requested = prop.tick
+    p.next_seq += 1u32
+    p.proposals.push(move prop)
+    seq
+}
+
+pub fn PeerReplica.deliver_upstream(
+    mut p: PeerReplica,
+    cfg: RoomConfig,
+    now_wire_tick: u32,
+    mut auth: Authority,
+) fails { NetworkError } {
+    // Pull all currently-arrived wire packets into the reliable-ordered reorder buffer.
+    loop {
+        let .Some(raw) = NetTransport.recv_packet(mut p.link.upstream, now_wire_tick) else { break }
+        let prop = decode_proposal_wire(raw.view_of())?
+        if prop.sequence <= p.last_processed { continue } // ignore duplicate/stale
+        let dup = for i in 0u64..p.reorder_upstream.len() {
+            if p.reorder_upstream[i].sequence == prop.sequence { break true }
+        } else { false }
+        if !dup { p.reorder_upstream.push(move prop) }
+    }
+    // Drain contiguous proposals in strict sequence order (`last_processed + 1`).
+    loop {
+        let found: Option<u64> = .None
+        for i in 0u64..p.reorder_upstream.len() {
+            if p.reorder_upstream[i].sequence == p.last_processed + 1u32 {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { break }
+        let last = p.reorder_upstream.len() - 1u64
+        if idx != last { p.reorder_upstream.swap(idx, last) }
+        let prop = p.reorder_upstream.pop() catch { std.NotFound { .. } => break }
+        p.last_arrival = auth.propose(cfg, p.seat, p.id, move prop, p.last_arrival)?
+        p.last_processed += 1u32
+    }
+}
+
+/// Client-side prediction up to `min(target, confirmed.tick + cfg.max_prediction)`.
+pub fn PeerReplica.predict(mut p: PeerReplica, cfg: RoomConfig, target: u32, replay: bool) {
+    if !p.has_replicas { return }
+    let limit = u32_min(target, p.confirmed.tick + cfg.max_prediction)
+    while p.predicted.tick < limit && !p.predicted.ended {
+        let next_tick = p.predicted.tick + 1u32
+        // Apply any queued local unacknowledged proposal targeting this tick.
+        for i in 0u64..p.proposals.len() {
+            let prop = p.proposals.at(i)
+            if prop.tick == next_tick {
+                let sf = SeatAxisFrame { seat: prop.seat.to_u8(), axes: prop.duplicate().axes }
+                p.predicted.set_seat_input(move sf)
+            }
+        }
+        p.predicted.step_tick()
+        p.replica_steps += 1u64
+        if replay { p.errors.replayed_ticks += 1u32 }
+        let owned_pos: Option<[f32; 3]> = if p.seat < cfg.seats.len() && !cfg.seats[p.seat].entities.is_empty() {
+            match p.predicted.pose_of(cfg.seats[p.seat].entities[0u64]) {
+                .Some(ap) => .Some(ap.at)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        p.history.push(Forecast { tick: next_tick, digest: p.predicted.digest(), owned_pos })
+    }
+    if target > limit && !replay {
+        p.errors.degraded_ticks += 1u32
+    }
+}
+
+pub fn PeerReplica.send_delta(
+    mut p: PeerReplica,
+    cfg: RoomConfig,
+    auth: Authority,
+    now_wire_tick: u32,
+) fails { NetworkError } {
+    let to = auth.world.tick
+    if to == p.sent_tick || !p.link.downstream.available() { return }
+    let ack: u32 = match auth.processed.get_view(p.id) { .Some(v) => v.to_owned(), .None => p.ack }
+    if cfg.mode == .Projected {
+        if ack > p.ack { p.ack = ack }
+        p.proposals.prune_acked(p.ack)
+        p.previous_tick = p.sent_tick
+        p.sent_tick = to
+        p.confirmed_tick = to
+        p.confirmed_digest = auth.world.digest()
+        return
+    }
+    let slice = Vec.new<AuthCommit>()
+    for i in 0u64..auth.commits.len() {
+        let c = auth.commits[i]
+        if c.tick > p.sent_tick && c.tick <= to {
+            slice.push(c.duplicate())
+        }
+    }
+    let wire = encode_lockstep_delta_wire(p.sent_tick, to, ack, slice.view_of())
+    NetTransport.send_packet(mut p.link.downstream, now_wire_tick, 0u32, wire.view_of())?
+    p.sent_tick = to
+}
+
+/// Receives authoritative server deltas, verifies commit digests, repairs faults,
+/// and performs deterministic rollback + re-simulation on prediction misses!
+pub fn PeerReplica.receive_deltas(
+    mut p: PeerReplica,
+    cfg: RoomConfig,
+    auth: Authority,
+    now_wire_tick: u32,
+    mut trace: Trace,
+) fails { NetworkError } {
+    // Pull all currently-arrived downstream packets into the reliable-ordered reorder buffer.
+    loop {
+        let .Some(raw) = NetTransport.recv_packet(mut p.link.downstream, now_wire_tick) else { break }
+        let delta = decode_lockstep_delta_wire(raw.view_of())?
+        if delta.to <= p.confirmed_tick { continue } // ignore duplicate/stale
+        let dup = for i in 0u64..p.reorder_downstream.len() {
+            if p.reorder_downstream[i].from == delta.from && p.reorder_downstream[i].to == delta.to {
+                break true
+            }
+        } else { false }
+        if !dup { p.reorder_downstream.push(move delta) }
+    }
+    // Drain contiguous server deltas in strict `delta.from == p.confirmed_tick` order.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0u64..p.reorder_downstream.len() {
+            if p.reorder_downstream[i].from == p.confirmed_tick {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { break }
+        let last = p.reorder_downstream.len() - 1u64
+        if idx != last { p.reorder_downstream.swap(idx, last) }
+        let delta = p.reorder_downstream.pop() catch { std.NotFound { .. } => break }
+        if delta.to <= p.confirmed_tick { continue }
+
+        let first_error: Option<u32> = .None
+        if p.has_replicas {
+            for ci in 0u64..delta.commits.len() {
+                let commit = delta.commits[ci]
+                for fi in 0u64..commit.seat_frames.len() {
+                    p.confirmed.set_seat_input(commit.seat_frames[fi].duplicate())
+                }
+                p.confirmed.step_tick()
+                p.replica_steps += 1u64
+
+                // Apply any diagnostic injected fault for this tick.
+                let kept_faults = Vec.new<DiagnosticFault>()
+                for flti in 0u64..p.pending_faults.len() {
+                    let f = p.pending_faults[flti]
+                    if f.tick == commit.tick {
+                        if p.confirmed.find_entity(f.entity) is .Some(ei) {
+                            p.confirmed.entities[ei].translation[f.axis] =
+                                p.confirmed.entities[ei].translation[f.axis] + f.amount
+                        }
+                    } else if f.tick > commit.tick {
+                        kept_faults.push(DiagnosticFault {
+                            tick: f.tick, entity: f.entity.clone(), axis: f.axis, amount: f.amount
+                        })
+                    }
+                }
+                p.pending_faults = move kept_faults
+
+                // Divergence detection & authoritative repair!
+                if p.confirmed.digest() != commit.digest {
+                    trace.mismatches += 1u64
+                    trace.note(commit.tick, "divergence", p.id, "repairing committed mismatch")
+                    let repaired = auth.rewind_to(cfg, commit.tick) catch {
+                        NetworkError { .. } => auth.world.duplicate()
+                    }
+                    p.confirmed = move repaired
+                    p.errors.repairs += 1u32
+                    trace.note(commit.tick, "repair", p.id, "restored authoritative baseline")
+                }
+
+                // Compare predicted forecast against authoritative commit.
+                if !p.history.is_empty() && p.history[0u64].tick == commit.tick {
+                    let f_dig = p.history[0u64].digest.clone()
+                    let f_pos = p.history[0u64].owned_pos
+                    let hi: u64 = 0u64
+                    while hi + 1u64 < p.history.len() {
+                        p.history.swap(hi, hi + 1u64)
+                        hi += 1u64
+                    }
+                    p.history.truncate(p.history.len() - 1u64)
+
+                    let err_m: f32 = 0.0f32
+                    if f_pos is .Some(pred_p) && p.seat < cfg.seats.len() && !cfg.seats[p.seat].entities.is_empty() {
+                        if p.confirmed.pose_of(cfg.seats[p.seat].entities[0u64]) is .Some(conf_p) {
+                            err_m = vec3_distance(conf_p.at, pred_p)
+                        }
+                    }
+                    let ok = f_dig == commit.digest
+                    p.errors.samples += 1u32
+                    p.errors.last_error_meters = err_m
+                    p.errors.max_error_meters = pe_math.f32_max(p.errors.max_error_meters, err_m)
+                    if !ok {
+                        p.errors.misses += 1u32
+                        if first_error is .None { first_error = .Some(commit.tick) }
+                    }
+                }
+            }
+            p.confirmed_tick = p.confirmed.tick
+            p.confirmed_digest = p.confirmed.digest()
+
+            // Update interpolation pose buffers from confirmed snapshot.
+            p.prev_poses = pe_codec.SortedMap.new<ActorPose>()
+            for pi in 0u64..p.cur_poses.len() {
+                if p.cur_poses.key_at(pi) is .Some(k) && p.cur_poses.val_at_view(pi) is .Some(v) {
+                    let _ = p.prev_poses.insert(k.to_owned(), v.to_owned())
+                }
+            }
+            p.cur_poses = pe_codec.SortedMap.new<ActorPose>()
+            p.cur_velocities = pe_codec.SortedMap.new<[f32; 3]>()
+            for ei in 0u64..p.confirmed.entities.len() {
+                let e = p.confirmed.entities[ei]
+                let _ = p.cur_poses.insert(e.id.clone(), ActorPose { at: e.translation, rotation: e.rotation })
+                let _ = p.cur_velocities.insert(e.id.clone(), e.velocity)
+            }
+        } else {
+            p.confirmed_tick = delta.to
+            if !delta.commits.is_empty() {
+                p.confirmed_digest = delta.commits[delta.commits.len() - 1u64].digest.clone()
+            } else {
+                p.confirmed_digest = auth.world.digest()
+            }
+        }
+
+        if delta.ack > p.ack { p.ack = delta.ack }
+        p.proposals.prune_acked(p.ack)
+        p.previous_tick = delta.from
+
+        // Server reconciliation: rollback predicted world to confirmed + replay unacked inputs!
+        if p.has_replicas {
+            let old_head = p.predicted.tick
+            if first_error is .Some(_) || old_head < delta.to {
+                p.predicted = p.confirmed.duplicate()
+                p.history.clear()
+                if first_error is .Some(at) {
+                    p.errors.corrections += 1u32
+                    p.errors.last_correction = .Some(at)
+                    let rw = if old_head >= at { old_head - at + 1u32 } else { 1u32 }
+                    p.errors.rewound_ticks += rw
+                    trace.note(at, "rollback", p.id, "reconciled to tick ${delta.to}")
+                }
+                p.predict(cfg, old_head, true)
+            }
+        }
+    }
+}
+
+/// Deterministic snapshot interpolation (`alpha in [0, 1]`) and bounded extrapolation (`alpha > 1`).
+@deterministic
+pub fn PeerReplica.sample_pose(p: PeerReplica, entity_id: str, alpha: f32, max_extrap_sec: f32) -> Option<ActorPose> {
+    let .Some(cur_v) = p.cur_poses.get_view(entity_id) else { return .None }
+    let cur: ActorPose = cur_v.to_owned()
+    if alpha <= 1.0f32 {
+        let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+        let prev: ActorPose = match p.prev_poses.get_view(entity_id) { .Some(pv) => pv.to_owned(), .None => cur }
+        return .Some(prev.blend(cur, t))
+    }
+    let dt_extra = pe_math.f32_min((alpha - 1.0f32) * SIM_DT, pe_math.f32_max(max_extrap_sec, 0.0f32))
+    let vel: [f32; 3] = match p.cur_velocities.get_view(entity_id) { .Some(vv) => vv.to_owned(), .None => [0.0f32, 0.0f32, 0.0f32] }
+    .Some(ActorPose {
+        at: [
+            cur.at[0u64] + vel[0u64] * dt_extra,
+            cur.at[1u64] + vel[1u64] * dt_extra,
+            cur.at[2u64] + vel[2u64] * dt_extra,
+        ]
+        rotation: cur.rotation
+    })
+}
+
+// ============================================================================
+// 4. Synchronized Live Room Hot-Patching (`hotpatch.rs`)
+// ============================================================================
+
+pub struct HotPatch {
+    pub patch_id: str
+    pub version: u32
+    pub apply_tick: u32
+    pub speed_scale: Option<f32>
+    pub drag: Option<f32>
+    pub tuning: pe_codec.SortedMap<str>
+    pub digest: str
+}
+
+pub fn HotPatch.compute_digest(hp: HotPatch) -> str {
+    let h = pe_codec.Sha256Hasher.new()
+    h.update_str(hp.patch_id)
+    h.update_str(":${hp.version}:${hp.apply_tick}:")
+    for i in 0u64..hp.tuning.len() {
+        if hp.tuning.key_at(i) is .Some(k) && hp.tuning.val_at_view(i) is .Some(v) {
+            h.update_str("${k}=${v};")
+        }
+    }
+    h.finish_hex()
+}
+
+pub fn HotPatch.duplicate(hp: HotPatch) -> HotPatch {
+    let t = pe_codec.SortedMap.new<str>()
+    for i in 0u64..hp.tuning.len() {
+        if hp.tuning.key_at(i) is .Some(k) && hp.tuning.val_at_view(i) is .Some(v) {
+            let _ = t.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    HotPatch {
+        patch_id: hp.patch_id.clone()
+        version: hp.version
+        apply_tick: hp.apply_tick
+        speed_scale: hp.speed_scale
+        drag: hp.drag
+        tuning: move t
+        digest: hp.digest.clone()
+    }
+}
+
+pub struct HotPatchRuntime {
+    pub scheduled: Vec<HotPatch>
+    pub applied_ids: Vec<str>
+    pub rolled_back: u64
+    pub peer_acks: u64
+}
+
+pub fn HotPatchRuntime.new() -> HotPatchRuntime {
+    HotPatchRuntime {
+        scheduled: Vec.new<HotPatch>()
+        applied_ids: Vec.new<str>()
+        rolled_back: 0u64
+        peer_acks: 0u64
+    }
+}
+
+pub fn HotPatchRuntime.schedule(mut r: HotPatchRuntime, current_tick: u32, move patch: HotPatch) fails { NetworkError } {
+    if !valid_id(patch.patch_id) { fail net_err("invalid hotpatch patchId") }
+    if patch.apply_tick <= current_tick { fail net_err("hotpatch applyTick must be strictly in the future") }
+    if patch.speed_scale is .Some(s) && (!std.f32.is_finite(s) || s <= 0.0f32 || s > 100.0f32) {
+        fail net_err("invalid hotpatch speedScale")
+    }
+    if patch.drag is .Some(d) && (!std.f32.is_finite(d) || d < 0.0f32 || d > 1.0f32) {
+        fail net_err("invalid hotpatch drag")
+    }
+    for i in 0u64..r.scheduled.len() {
+        if r.scheduled[i].patch_id == patch.patch_id { fail net_err("duplicate scheduled patchId") }
+    }
+    patch.digest = patch.compute_digest()
+    r.scheduled.push(move patch)
+}
+
+pub fn HotPatchRuntime.rollback(mut r: HotPatchRuntime, patch_id: str) -> bool {
+    for i in 0u64..r.scheduled.len() {
+        if r.scheduled[i].patch_id == patch_id {
+            let last = r.scheduled.len() - 1u64
+            if i != last { r.scheduled.swap(i, last) }
+            r.scheduled.truncate(last)
+            r.rolled_back += 1u64
+            return true
+        }
+    }
+    false
+}
+
+pub fn HotPatchRuntime.apply_due(mut r: HotPatchRuntime, mut world: SimWorld, tick: u32) -> u32 {
+    let applied: u32 = 0u32
+    let remaining = Vec.new<HotPatch>()
+    for i in 0u64..r.scheduled.len() {
+        let hp = r.scheduled[i]
+        if hp.apply_tick == tick {
+            if hp.speed_scale is .Some(s) { world.speed_scale = s }
+            if hp.drag is .Some(d) { world.drag = d }
+            r.applied_ids.push(hp.patch_id.clone())
+            applied += 1u32
+        } else {
+            remaining.push(hp.duplicate())
+        }
+    }
+    r.scheduled = move remaining
+    applied
+}
+
+// ============================================================================
+// 5. Authoritative Multiplayer Room (`room.rs`)
+// ============================================================================
+
+pub struct Room {
+    pub config: RoomConfig
+    pub rules: NetworkRules
+    pub server: Authority
+    pub peers: Vec<PeerReplica>
+    pub wire_clock: u32
+    pub trace: Trace
+    pub slab: TickSlab
+    pub grid: SpatialGrid
+    pub hotpatches: HotPatchRuntime
+    pub interventions: u32
+    pub closed: bool
+}
+
+pub fn Room.new(move config: RoomConfig, move rules: NetworkRules, move world: SimWorld) -> Room {
+    let lag = config.lag_ticks
+    let cell_sz = config.relevancy.cell_size
+    let slab = TickSlab.new()
+    let sources = world.to_slab_sources()
+    slab.capture(world.tick, sources.view_of())
+    let grid = SpatialGrid.build(slab, cell_sz)
+    Room {
+        config: move config
+        rules: move rules
+        server: Authority.new(move world, lag)
+        peers: Vec.new<PeerReplica>()
+        wire_clock: 0u32
+        trace: Trace.new()
+        slab: move slab
+        grid: move grid
+        hotpatches: HotPatchRuntime.new()
+        interventions: 0u32
+        closed: false
+    }
+}
+
+pub fn Room.tick(r: Room) -> u32 { r.server.world.tick }
+
+pub fn Room.find_peer(r: Room, client: str) -> Option<u64> {
+    for i in 0u64..r.peers.len() {
+        if r.peers[i].id == client { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Room.active_replica_count(r: Room) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..r.peers.len() {
+        if r.peers[i].disconnected_until is .None && r.peers[i].has_replicas { n += 1u64 }
+    }
+    n
+}
+
+pub fn Room.seat_occupied(r: Room, seat: u64) -> bool {
+    let t = r.tick()
+    for i in 0u64..r.peers.len() {
+        let p = r.peers[i]
+        if p.seat == seat {
+            match p.disconnected_until {
+                .None => return true
+                .Some(until) => if until > t { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn Room.join(
+    mut r: Room,
+    client: str,
+    seat: u64,
+    impairment: Impairment,
+    move interest: Interest,
+) -> u32 fails { NetworkError } {
+    if r.closed { fail net_err("network is closed") }
+    if !valid_id(client) || client == "server" { fail net_err("invalid client ID") }
+    if r.find_peer(client) is .Some(_) { fail net_err("client already exists, use reconnect") }
+    if r.peers.len() >= r.config.client_history() { fail net_err("network peer history is full") }
+    if seat >= r.config.seats.len() { fail net_err("unknown seat") }
+    if r.seat_occupied(seat) { fail net_fault("seat_occupied", "Choose an available seat") }
+    impairment.validate()?
+    interest.validate()?
+    let with_rep = r.config.has_diagnostic_replica(seat, r.active_replica_count())
+    let peer = PeerReplica.attach(client, seat, 1u32, move interest, impairment, r.config, r.server, with_rep)
+    r.peers.push(move peer)
+    r.trace.note(r.tick(), "join", client, "seat=${seat}")
+    1u32
+}
+
+pub fn Room.disconnect(mut r: Room, client: str) -> u32 fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    if r.peers[idx].disconnected_until is .Some(_) { fail net_err("client already disconnected") }
+    let grace_until = r.tick() + r.config.grace_ticks
+    r.peers[idx].disconnected_until = .Some(grace_until)
+    r.server.disconnect_client(client, r.peers[idx].seat)
+    r.trace.note(r.tick(), "disconnect", client, "graceUntil=${grace_until}")
+    grace_until
+}
+
+pub fn Room.reconnect(mut r: Room, client: str, impairment: Impairment) -> u32 fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown disconnected client") }
+    let .Some(until) = r.peers[idx].disconnected_until else { fail net_err("seat is active") }
+    if until <= r.tick() { fail net_err("reconnect grace period elapsed") }
+    impairment.validate()?
+    let seat = r.peers[idx].seat
+    let next_gen = r.peers[idx].generation + 1u32
+    let prev_next = r.peers[idx].next_seq
+    let prev_interest = r.peers[idx].interest.duplicate()
+    let with_rep = r.config.has_diagnostic_replica(seat, r.active_replica_count())
+    let fresh = PeerReplica.attach(client, seat, next_gen, move prev_interest, impairment, r.config, r.server, with_rep)
+    fresh.next_seq = prev_next
+    fresh.ack = prev_next - 1u32
+    fresh.last_processed = prev_next - 1u32
+    let _ = r.server.processed.insert(client.clone(), fresh.ack)
+    r.peers[idx] = move fresh
+    r.trace.note(r.tick(), "reconnect", client, "gen=${next_gen}")
+    next_gen
+}
+
+pub fn Room.submit_input(
+    mut r: Room,
+    client: str,
+    requested_tick: u32,
+    extra_delay: u32,
+    move axes: pe_codec.SortedMap<i16>,
+    move condition: Option<RangeCheck>,
+) -> u32 fails { NetworkError } {
+    if r.closed { fail net_err("network is closed") }
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    r.peers[idx].submit_input(r.config, r.server.world, r.wire_clock, extra_delay, requested_tick, move axes, move condition)?
+}
+
+pub fn Room.inject_fault(mut r: Room, client: str, tick: u32, entity: str, axis: u64, amount: f32) fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    if !r.peers[idx].has_replicas { fail net_err("fault injection requires diagnostic replicas") }
+    if r.interventions >= 128u32 { fail net_err("diagnostic intervention limit reached") }
+    if tick <= r.tick() || axis > 2u64 { fail net_err("invalid fault target") }
+    r.interventions += 1u32
+    r.peers[idx].pending_faults.push(DiagnosticFault { tick, entity: entity.clone(), axis, amount })
+}
+
+/// Steps the authoritative simulation & all connected peers for `ticks`, optionally
+/// draining reliable in-flight packets on the virtual wire clock (`settle`).
+pub fn Room.advance(mut r: Room, ticks: u32, settle: bool) -> u32 fails { NetworkError } {
+    if r.closed { fail net_err("network is closed") }
+    if ticks > 3600u32 { fail net_err("advance at most 3600 ticks per request") }
+    let start = r.tick()
+    for _ in 0u32..ticks {
+        if r.server.world.ended || r.tick() >= r.server.world.limit { break }
+        r.wire_clock += 1u32
+        let next_tick = r.tick() + 1u32
+        r.trace.tick = next_tick
+
+        for i in 0u64..r.peers.len() {
+            if r.peers[i].disconnected_until is .None {
+                r.peers[i].deliver_upstream(r.config, r.wire_clock, mut r.server)?
+                r.peers[i].predict(r.config, next_tick, false)
+            }
+        }
+        let _ = r.hotpatches.apply_due(mut r.server.world, next_tick)
+        let _ = r.server.advance(r.config, mut r.trace)
+
+        // Quantize dirty entities ONCE per tick into the shared tick slab.
+        let srcs = r.server.world.to_slab_sources()
+        r.slab.capture(r.tick(), srcs.view_of())
+        if r.config.mode == .Projected {
+            r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
+        }
+
+        for i in 0u64..r.peers.len() {
+            if r.peers[i].disconnected_until is .None {
+                if (next_tick % r.config.snapshot_ticks) == 0u32 {
+                    r.peers[i].send_delta(r.config, r.server, r.wire_clock)?
+                }
+                r.peers[i].receive_deltas(r.config, r.server, r.wire_clock, mut r.trace)?
+            }
+        }
+    }
+
+    if settle {
+        for _ in 0u32..600u32 {
+            let outstanding: bool = false
+            for i in 0u64..r.peers.len() {
+                if r.peers[i].disconnected_until is .None {
+                    r.peers[i].deliver_upstream(r.config, r.wire_clock, mut r.server)?
+                    r.peers[i].send_delta(r.config, r.server, r.wire_clock)?
+                    r.peers[i].receive_deltas(r.config, r.server, r.wire_clock, mut r.trace)?
+                    if NetTransport.pending_count(r.peers[i].link.upstream) > 0u64
+                        || NetTransport.pending_count(r.peers[i].link.downstream) > 0u64
+                        || r.peers[i].sent_tick != r.tick()
+                    {
+                        outstanding = true
+                    }
+                }
+            }
+            if !outstanding { break }
+            r.wire_clock += 1u32
+        }
+    }
+    r.tick() - start
+}
+
+/// True when at least one active peer exists and all active peers match the authoritative digest.
+pub fn Room.is_converged(r: Room) -> bool {
+    let auth_dig = r.server.world.digest()
+    let auth_tick = r.tick()
+    let any_active: bool = false
+    for i in 0u64..r.peers.len() {
+        let p = r.peers[i]
+        if p.disconnected_until is .None {
+            any_active = true
+            if p.confirmed_tick != auth_tick
+                || p.confirmed_digest_str() != auth_dig
+                || p.predicted_digest_str() != auth_dig
+            {
+                return false
+            }
+        }
+    }
+    any_active
+}
+
+/// Rebase authoritative world, all peer replicas, and tick slab by floating-origin `delta`.
+pub fn Room.shift_frame(mut r: Room, delta: pe_math.Vec3) {
+    r.server.world.shift_frame(delta)
+    for i in 0u64..r.peers.len() {
+        r.peers[i].confirmed.shift_frame(delta)
+        r.peers[i].predicted.shift_frame(delta)
+        r.peers[i].confirmed_digest = r.peers[i].confirmed.digest()
+    }
+    r.slab.shift_frame(delta)
+    r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
+}

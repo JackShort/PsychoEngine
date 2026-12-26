@@ -1,0 +1,688 @@
+/// Runtime `SimPlugin` and deterministic `NpcPluginState` for `pe-npc`.
+/// - Zero-cost dormancy unless `"npc"` is explicitly enabled in `pluginConfigs`
+/// - Optional `"navigation"` dependency ordering (`optional_dependencies -> ["navigation"]`)
+/// - Deterministic `NavProvider` feet-elevation probing during `post_physics`
+/// - Exact `PNPC` v1 little-endian binary `pe_plugin.PluginState` (`snapshot`/`restore`/`digest`)
+///   byte-for-byte compatible with Rust `plugins/npc/src/sim.rs` (`f51dca77f`)!
+/// - Compiler-checked `@world_coord` floating-origin `shift_frame(delta)` via `std.WorldCoord`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+/// Optional configuration stored under `game.pluginConfigs["npc"]`.
+@derive(Copy, Eq, Show)
+pub struct NpcPluginConfig {
+    pub enabled: bool
+    pub probe_every: u32
+}
+
+pub fn NpcPluginConfig.default() -> NpcPluginConfig {
+    NpcPluginConfig { enabled: true, probe_every: 1u32 }
+}
+
+@deterministic
+pub fn NpcPluginConfig.validate(c: NpcPluginConfig) fails { NpcError } {
+    if c.probe_every < 1u32 || c.probe_every > MAX_PROBE_EVERY {
+        fail npc_err("game.pluginConfigs.npc.probeEvery must be between 1 and ${MAX_PROBE_EVERY}")
+    }
+}
+
+pub fn NpcPluginConfig.from_json(v: std.json.Value) -> NpcPluginConfig fails { NpcError } {
+    let cfg = NpcPluginConfig.default()
+    match v {
+        .Null => {}
+        .Bool { value } => { cfg.enabled = value }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "enabled" { cfg.enabled = json_as_bool(values[i], k)? }
+                else if k == "probeEvery" { cfg.probe_every = json_as_u32(values[i], k)? }
+                else { fail npc_err("invalid npc plugin config: unknown field '${k}'") }
+            }
+        }
+        _ => fail npc_err("game.pluginConfigs.npc must be a boolean or config object")
+    }
+    cfg.validate()?
+    cfg
+}
+
+pub fn NpcPluginConfig.from_json_str(text: str) -> NpcPluginConfig fails { NpcError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "null" { return NpcPluginConfig.default() }
+    NpcPluginConfig.from_json(parse_json_str(trimmed)?)?
+}
+
+/// Returns `true` when `"npc"` is explicitly enabled in `plugin_configs` (dormant by default).
+pub fn is_npc_plugin_active(plugin_configs: pe_codec.SortedMap<str>) -> bool {
+    let .Some(raw) = plugin_configs.get_view(NPC_PLUGIN_ID) else { return false }
+    let trimmed = raw.trim()
+    if trimmed == "false" { return false }
+    let val = parse_json_str(trimmed) catch { NpcError { .. } => return true }
+    match val {
+        .Bool { value } => value
+        .Object { .. } => match json_get_field(val, "enabled") {
+            .Some(.Bool { value }) => value
+            _ => true
+        }
+        _ => true
+    }
+}
+
+/// Deterministic walkability hint recorded for one actor during `post_physics`.
+@derive(Copy, Eq)
+pub struct NavProbeHint {
+    pub last_probe_tick: u32
+    pub walkable: bool
+    pub probe_position: [f32; 3]
+    pub last_walkable_position: Option<[f32; 3]>
+    pub consecutive_blocked: u32
+}
+
+pub fn NavProbeHint.default() -> NavProbeHint {
+    NavProbeHint {
+        last_probe_tick: 0u32
+        walkable: false
+        probe_position: [0.0f32, 0.0f32, 0.0f32]
+        last_walkable_position: .None
+        consecutive_blocked: 0u32
+    }
+}
+
+pub fn NavProbeHint.to_json_str(h: NavProbeHint) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"consecutiveBlocked\":"); out.push_u64(h.consecutive_blocked.to_u64())
+    out.push_str(",\"lastProbeTick\":"); out.push_u64(h.last_probe_tick.to_u64())
+    if h.last_walkable_position is .Some(pos) {
+        out.push_str(",\"lastWalkablePosition\":"); push_json_vec3(mut out, pos)
+    }
+    out.push_str(",\"probePosition\":"); push_json_vec3(mut out, h.probe_position)
+    out.push_str(",\"walkable\":"); out.push_str(if h.walkable { "true" } else { "false" })
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Deterministic runtime state for `NpcSimPlugin` (`plugins/npc/src/sim.rs::NpcPluginState`).
+pub struct NpcPluginState {
+    pub enabled: bool
+    pub seed: u32
+    pub tick: u32
+    pub probe_every: u32
+    pub nav_available: bool
+    pub ticks_processed: u64
+    pub total_probes: u64
+    pub walkable_probes: u64
+    pub blocked_probes: u64
+    pub last_walkable_count: u32
+    pub last_blocked_count: u32
+    pub agent_ids: Vec<str>
+    pub agent_hints: pe_codec.SortedMap<NavProbeHint>
+    /// Compiler-checked `@world_coord` floating-origin anchor tracking shifted world positions.
+    pub anchor: NpcWorldAnchor
+}
+
+pub fn NpcPluginState.default() -> NpcPluginState {
+    NpcPluginState {
+        enabled: true
+        seed: 0u32
+        tick: 0u32
+        probe_every: 1u32
+        nav_available: false
+        ticks_processed: 0u64
+        total_probes: 0u64
+        walkable_probes: 0u64
+        blocked_probes: 0u64
+        last_walkable_count: 0u32
+        last_blocked_count: 0u32
+        agent_ids: Vec.new<str>()
+        agent_hints: pe_codec.SortedMap.new<NavProbeHint>()
+        anchor: NpcWorldAnchor.zero()
+    }
+}
+
+pub fn NpcPluginState.clone_state(s: NpcPluginState) -> NpcPluginState {
+    let hints = pe_codec.SortedMap.with_capacity<NavProbeHint>(s.agent_hints.len())
+    for i in 0u64..s.agent_hints.len() {
+        if s.agent_hints.key_at(i) is .Some(k) && s.agent_hints.val_at_view(i) is .Some(v) {
+            let hc = NavProbeHint {
+                last_probe_tick: v.last_probe_tick, walkable: v.walkable, probe_position: v.probe_position,
+                last_walkable_position: v.last_walkable_position, consecutive_blocked: v.consecutive_blocked,
+            }
+            let _ = hints.insert(k.to_owned(), move hc)
+        }
+    }
+    let anc = NpcWorldAnchor.zero()
+    anc.moved = s.anchor.moved
+    for i in 0u64..s.anchor.probe_positions.len() { anc.probe_positions.push(s.anchor.probe_positions[i]) }
+    for i in 0u64..s.anchor.last_known_targets.len() { anc.last_known_targets.push(s.anchor.last_known_targets[i]) }
+    NpcPluginState {
+        enabled: s.enabled, seed: s.seed, tick: s.tick, probe_every: s.probe_every,
+        nav_available: s.nav_available, ticks_processed: s.ticks_processed,
+        total_probes: s.total_probes, walkable_probes: s.walkable_probes, blocked_probes: s.blocked_probes,
+        last_walkable_count: s.last_walkable_count, last_blocked_count: s.last_blocked_count,
+        agent_ids: clone_str_vec(s.agent_ids.view_of()), agent_hints: move hints, anchor: move anc,
+    }
+}
+
+/// Collects deterministic sorted NPC agent IDs from `play.npc.agents` and entity `Policy` components.
+pub fn collect_agent_ids(config_opt: Option<NpcConfig>, entities: [NpcEntity]) -> Vec<str> {
+    let set = pe_codec.SortedMap.new<bool>()
+    if config_opt is .Some(cfg) {
+        let ak = cfg.agents.keys_view()
+        for i in 0u64..ak.len() { let _ = set.insert(ak[i].clone(), true) }
+    }
+    for i in 0u64..entities.len() {
+        if entities[i].policy_json is .Some(_) {
+            let _ = set.insert(entities[i].id.clone(), true)
+        }
+    }
+    set.keys_cloned()
+}
+
+pub fn NpcPluginState.hint(s: NpcPluginState, actor_id: str) -> Option<NavProbeHint> {
+    match s.agent_hints.get_view(actor_id) {
+        .Some(h) => .Some(NavProbeHint {
+            last_probe_tick: h.last_probe_tick, walkable: h.walkable, probe_position: h.probe_position,
+            last_walkable_position: h.last_walkable_position, consecutive_blocked: h.consecutive_blocked,
+        })
+        .None => .None
+    }
+}
+
+pub fn NpcPluginState.stats_json(s: NpcPluginState) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"blockedProbes\":"); out.push_u64(s.blocked_probes)
+    out.push_str(",\"enabled\":"); out.push_str(if s.enabled { "true" } else { "false" })
+    out.push_str(",\"hintCount\":"); out.push_u64(s.agent_hints.len())
+    out.push_str(",\"lastBlockedCount\":"); out.push_u64(s.last_blocked_count.to_u64())
+    out.push_str(",\"lastWalkableCount\":"); out.push_u64(s.last_walkable_count.to_u64())
+    out.push_str(",\"navAvailable\":"); out.push_str(if s.nav_available { "true" } else { "false" })
+    out.push_str(",\"probeEvery\":"); out.push_u64(s.probe_every.to_u64())
+    out.push_str(",\"seed\":"); out.push_u64(s.seed.to_u64())
+    out.push_str(",\"tick\":"); out.push_u64(s.tick.to_u64())
+    out.push_str(",\"ticksProcessed\":"); out.push_u64(s.ticks_processed)
+    out.push_str(",\"totalProbes\":"); out.push_u64(s.total_probes)
+    out.push_str(",\"trackedAgents\":"); out.push_u64(s.agent_ids.len())
+    out.push_str(",\"walkableProbes\":"); out.push_u64(s.walkable_probes)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Syncs `@world_coord` anchor positions with `agent_hints` so `std.WorldCoord.shift_frame`
+/// drives every stored world coordinate atomically.
+@deterministic
+pub fn NpcPluginState.sync_anchor(mut s: NpcPluginState) {
+    s.anchor.probe_positions.clear()
+    s.anchor.last_known_targets.clear()
+    for i in 0u64..s.agent_hints.len() {
+        if s.agent_hints.val_at_view(i) is .Some(h) {
+            s.anchor.probe_positions.push(std.WorldPos.new(
+                h.probe_position[0u64].to_f64(),
+                h.probe_position[1u64].to_f64(),
+                h.probe_position[2u64].to_f64(),
+            ))
+            if h.last_walkable_position is .Some(lp) {
+                s.anchor.last_known_targets.push(std.WorldPos.new(
+                    lp[0u64].to_f64(),
+                    lp[1u64].to_f64(),
+                    lp[2u64].to_f64(),
+                ))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Exact `PNPC` v1 Little-Endian Binary Snapshot / Restore (`pe_plugin.PluginState`)
+// Byte-for-byte identical wire format to Rust `plugins/npc/src/sim.rs`!
+// ============================================================================
+
+priv fn bin_write_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    out.push_u32_le(raw.len().to_u32())
+    out.push_bytes(raw)
+}
+
+priv fn bin_write_vec3(mut out: std.bytes.Bytes, v: [f32; 3]) {
+    let c = canon_vec3(v)
+    out.push_u32_le(std.f32.to_bits(c[0u64]))
+    out.push_u32_le(std.f32.to_bits(c[1u64]))
+    out.push_u32_le(std.f32.to_bits(c[2u64]))
+}
+
+@derive(Copy)
+priv struct PnpcCursor {
+    pos: u64
+}
+
+priv fn PnpcCursor.read_u8(mut c: PnpcCursor, data: [u8]) -> u8 fails { pe_plugin.PluginError } {
+    if c.pos >= data.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected end of npc snapshot" } }
+    let b = data[c.pos]
+    c.pos += 1u64
+    b
+}
+
+priv fn PnpcCursor.read_bool(mut c: PnpcCursor, data: [u8]) -> bool fails { pe_plugin.PluginError } {
+    let b = c.read_u8(data)?
+    if b == 0u8 { false } else if b == 1u8 { true } else {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid boolean byte in npc snapshot" }
+    }
+}
+
+priv fn PnpcCursor.read_u32(mut c: PnpcCursor, data: [u8]) -> u32 fails { pe_plugin.PluginError } {
+    if c.pos + 4u64 > data.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected end of npc snapshot" } }
+    let v = data[c.pos].to_u32()
+        | (data[c.pos + 1u64].to_u32() << 8u32)
+        | (data[c.pos + 2u64].to_u32() << 16u32)
+        | (data[c.pos + 3u64].to_u32() << 24u32)
+    c.pos += 4u64
+    v
+}
+
+priv fn PnpcCursor.read_u64(mut c: PnpcCursor, data: [u8]) -> u64 fails { pe_plugin.PluginError } {
+    let lo = c.read_u32(data)?.to_u64()
+    let hi = c.read_u32(data)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn PnpcCursor.read_f32(mut c: PnpcCursor, data: [u8]) -> f32 fails { pe_plugin.PluginError } {
+    let v = std.f32.from_bits(c.read_u32(data)?)
+    if !std.f32.is_finite(v) {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite float in npc snapshot" }
+    }
+    canon_f32(v)
+}
+
+priv fn PnpcCursor.read_vec3(mut c: PnpcCursor, data: [u8]) -> [f32; 3] fails { pe_plugin.PluginError } {
+    [c.read_f32(data)?, c.read_f32(data)?, c.read_f32(data)?]
+}
+
+priv fn valid_utf8_bytes(bs: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n = bs.len()
+    while i < n {
+        let b0 = bs[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 {
+            if i + 1u64 >= n { return false }
+            let b1 = bs[i + 1u64]
+            if (b1 & 0xc0u8) != 0x80u8 || b0 < 0xc2u8 { return false }
+            i += 2u64
+        } else if (b0 & 0xf0u8) == 0xe0u8 {
+            if i + 2u64 >= n { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 { return false }
+            if b0 == 0xe0u8 && b1 < 0xa0u8 { return false }
+            if b0 == 0xedu8 && b1 >= 0xa0u8 { return false }
+            i += 3u64
+        } else if (b0 & 0xf8u8) == 0xf0u8 {
+            if i + 3u64 >= n { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            let b3 = bs[i + 3u64]
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 { return false }
+            if b0 == 0xf0u8 && b1 < 0x90u8 { return false }
+            if b0 > 0xf4u8 || (b0 == 0xf4u8 && b1 >= 0x90u8) { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn PnpcCursor.read_string(mut c: PnpcCursor, data: [u8]) -> str fails { pe_plugin.PluginError } {
+    let n = c.read_u32(data)?.to_u64()
+    if n > MAX_ID_BYTES {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "npc snapshot string length exceeds limit" }
+    }
+    if c.pos + n > data.len() {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected end of npc snapshot" }
+    }
+    let slice = data[c.pos..(c.pos + n)]
+    if !valid_utf8_bytes(slice) {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid utf-8 in npc snapshot" }
+    }
+    let s = std.text.from_utf8_lossy(slice)
+    c.pos += n
+    s
+}
+
+impl pe_plugin.PluginState for NpcPluginState {
+    fn snapshot(s: NpcPluginState) -> Vec<u8> {
+        let cap = 64u64 + s.agent_ids.len() * 16u64 + s.agent_hints.len() * 48u64
+        let out = std.bytes.Bytes.with_capacity(cap)
+        out.push_u32_le(SNAPSHOT_MAGIC)
+        out.push_u32_le(SNAPSHOT_VERSION)
+        out.push_byte(if s.enabled { 1u8 } else { 0u8 })
+        out.push_u32_le(s.seed)
+        out.push_u32_le(s.tick)
+        out.push_u32_le(s.probe_every)
+        out.push_byte(if s.nav_available { 1u8 } else { 0u8 })
+        out.push_u64_le(s.ticks_processed)
+        out.push_u64_le(s.total_probes)
+        out.push_u64_le(s.walkable_probes)
+        out.push_u64_le(s.blocked_probes)
+        out.push_u32_le(s.last_walkable_count)
+        out.push_u32_le(s.last_blocked_count)
+
+        out.push_u32_le(s.agent_ids.len().to_u32())
+        for i in 0u64..s.agent_ids.len() { bin_write_str(mut out, s.agent_ids[i]) }
+
+        out.push_u32_le(s.agent_hints.len().to_u32())
+        for i in 0u64..s.agent_hints.len() {
+            if s.agent_hints.key_at(i) is .Some(id) && s.agent_hints.val_at_view(i) is .Some(hint) {
+                bin_write_str(mut out, id.to_owned())
+                out.push_u32_le(hint.last_probe_tick)
+                out.push_byte(if hint.walkable { 1u8 } else { 0u8 })
+                bin_write_vec3(mut out, hint.probe_position)
+                match hint.last_walkable_position {
+                    .Some(pos) => {
+                        out.push_byte(1u8)
+                        bin_write_vec3(mut out, pos)
+                    }
+                    .None => out.push_byte(0u8)
+                }
+                out.push_u32_le(hint.consecutive_blocked)
+            }
+        }
+        let view = out.view_of()
+        let vec = Vec.with_capacity<u8>(view.len())
+        for i in 0u64..view.len() { vec.push(view[i]) }
+        vec
+    }
+
+    fn restore(mut s: NpcPluginState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let c = PnpcCursor { pos: 0u64 }
+        let magic = c.read_u32(bytes)?
+        if magic != SNAPSHOT_MAGIC {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid npc snapshot magic" }
+        }
+        let version = c.read_u32(bytes)?
+        if version != SNAPSHOT_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported npc snapshot version" }
+        }
+        let enabled = c.read_bool(bytes)?
+        let seed = c.read_u32(bytes)?
+        let tick = c.read_u32(bytes)?
+        let probe_every = c.read_u32(bytes)?
+        if probe_every < 1u32 || probe_every > MAX_PROBE_EVERY {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid probe_every in npc snapshot" }
+        }
+        let nav_available = c.read_bool(bytes)?
+        let ticks_processed = c.read_u64(bytes)?
+        let total_probes = c.read_u64(bytes)?
+        let walkable_probes = c.read_u64(bytes)?
+        let blocked_probes = c.read_u64(bytes)?
+        let last_walkable_count = c.read_u32(bytes)?
+        let last_blocked_count = c.read_u32(bytes)?
+
+        let agent_count = c.read_u32(bytes)?.to_u64()
+        if agent_count > SAFE_MAX_COUNT {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "npc snapshot agent count exceeds limit" }
+        }
+        let rem = bytes.len() - c.pos
+        let cap_a = if agent_count < rem { agent_count } else { rem }
+        let agent_ids = Vec.with_capacity<str>(cap_a)
+        for _ in 0u64..agent_count { agent_ids.push(c.read_string(bytes)?) }
+
+        let hint_count = c.read_u32(bytes)?.to_u64()
+        if hint_count > SAFE_MAX_COUNT {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "npc snapshot hint count exceeds limit" }
+        }
+        let agent_hints = pe_codec.SortedMap.new<NavProbeHint>()
+        for _ in 0u64..hint_count {
+            let id = c.read_string(bytes)?
+            let last_probe_tick = c.read_u32(bytes)?
+            let walkable = c.read_bool(bytes)?
+            let probe_position = c.read_vec3(bytes)?
+            let has_last = c.read_bool(bytes)?
+            let last_walkable_position: Option<[f32; 3]> = if has_last { .Some(c.read_vec3(bytes)?) } else { .None }
+            let consecutive_blocked = c.read_u32(bytes)?
+            let _ = agent_hints.insert(id, NavProbeHint {
+                last_probe_tick, walkable, probe_position, last_walkable_position, consecutive_blocked,
+            })
+        }
+        if c.pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in npc snapshot" }
+        }
+        // Commit atomically only after full parse & validation succeed
+        s.enabled = enabled
+        s.seed = seed
+        s.tick = tick
+        s.probe_every = probe_every
+        s.nav_available = nav_available
+        s.ticks_processed = ticks_processed
+        s.total_probes = total_probes
+        s.walkable_probes = walkable_probes
+        s.blocked_probes = blocked_probes
+        s.last_walkable_count = last_walkable_count
+        s.last_blocked_count = last_blocked_count
+        s.agent_ids = move agent_ids
+        s.agent_hints = move agent_hints
+        s.sync_anchor()
+    }
+}
+
+// ============================================================================
+// `NpcSimPlugin` (`pe_plugin.SimPlugin<NpcPluginState>`) & `NavProvider` Probing
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct NpcSimPlugin {}
+
+/// Where an actor at `pos` stands: the lowest point of its physics body, or `pos` without one.
+@deterministic
+pub fn actor_feet(physics: NpcPhysics, id: str, pos: [f32; 3]) -> pe_math.Vec3 {
+    let y = match physics.bounds(id) {
+        .Some((lo, _)) => lo[1u64]
+        .None => pos[1u64]
+    }
+    pe_math.Vec3.new(pos[0u64], y, pos[2u64])
+}
+
+@deterministic
+priv fn record_nav_probe(
+    mut state: NpcPluginState,
+    actor_id: str,
+    tick: u32,
+    pos: [f32; 3],
+    walkable: bool,
+    mut tick_walkable: u32,
+    mut tick_blocked: u32,
+) {
+    state.total_probes += 1u64
+    let hint = match state.agent_hints.get_view(actor_id) {
+        .Some(h) => NavProbeHint {
+            last_probe_tick: h.last_probe_tick, walkable: h.walkable, probe_position: h.probe_position,
+            last_walkable_position: h.last_walkable_position, consecutive_blocked: h.consecutive_blocked,
+        }
+        .None => NavProbeHint.default()
+    }
+    hint.last_probe_tick = tick
+    hint.walkable = walkable
+    hint.probe_position = pos
+    if walkable {
+        state.walkable_probes += 1u64
+        tick_walkable += 1u32
+        hint.last_walkable_position = .Some(pos)
+        hint.consecutive_blocked = 0u32
+    } else {
+        state.blocked_probes += 1u64
+        tick_blocked += 1u32
+        hint.consecutive_blocked += 1u32
+    }
+    let _ = state.agent_hints.insert(actor_id.clone(), hint)
+}
+
+/// Runs `NpcSimPlugin.post_physics` with a live sibling `pe_plugin.NavProvider` (e.g. `pe-navigation`).
+@deterministic
+pub fn NpcSimPlugin.post_physics_with_nav<N: pe_plugin.NavProvider>(
+    _p: NpcSimPlugin,
+    mut s: NpcPluginState,
+    tick: u32,
+    physics: NpcPhysics,
+    poses: pe_codec.SortedMap<Presentation>,
+    nav_opt: Option<N>,
+) {
+    if !s.enabled { return }
+    s.tick = tick
+    s.ticks_processed += 1u64
+    let .Some(nav) = nav_opt else {
+        s.nav_available = false
+        s.last_walkable_count = 0u32
+        s.last_blocked_count = 0u32
+        return
+    }
+    s.nav_available = true
+    if s.probe_every > 1u32 && tick != 0u32 && (tick % s.probe_every) != 0u32 {
+        return
+    }
+    let tick_walkable: u32 = 0u32
+    let tick_blocked: u32 = 0u32
+    if !s.agent_ids.is_empty() {
+        for i in 0u64..s.agent_ids.len() {
+            let id = s.agent_ids[i]
+            let .Some(pose) = poses.get_view(id) else { continue }
+            if physics.is_disabled(id) { continue }
+            let pos = canon_vec3(pose.translation)
+            let walkable = pe_plugin.NavProvider.is_walkable(nav, actor_feet(physics, id, pos))
+            record_nav_probe(mut s, id, tick, pos, walkable, mut tick_walkable, mut tick_blocked)
+        }
+    } else {
+        let pkeys = poses.keys_cloned()
+        for i in 0u64..pkeys.len() {
+            let id = pkeys[i]
+            let .Some(pose) = poses.get_view(id) else { continue }
+            if physics.is_disabled(id) { continue }
+            let pos = canon_vec3(pose.translation)
+            let walkable = pe_plugin.NavProvider.is_walkable(nav, actor_feet(physics, id, pos))
+            record_nav_probe(mut s, id, tick, pos, walkable, mut tick_walkable, mut tick_blocked)
+        }
+    }
+    s.last_walkable_count = tick_walkable
+    s.last_blocked_count = tick_blocked
+    s.sync_anchor()
+}
+
+/// Runs `NpcSimPlugin.post_physics` without an active navigation plugin (graceful `nav_available = false`).
+@deterministic
+pub fn NpcSimPlugin.post_physics_no_nav(_p: NpcSimPlugin, mut s: NpcPluginState, tick: u32) {
+    if !s.enabled { return }
+    s.tick = tick
+    s.ticks_processed += 1u64
+    s.nav_available = false
+    s.last_walkable_count = 0u32
+    s.last_blocked_count = 0u32
+}
+
+/// Handles `npc.stats` and `npc.hint` runtime script queries (`sim.rs::script_query`).
+pub fn NpcSimPlugin.script_query(_p: NpcSimPlugin, s: NpcPluginState, method: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+    if method == "stats" {
+        return s.stats_json()
+    }
+    if method == "hint" {
+        let val = parse_json_str(args_json) catch {
+            NpcError { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON args for npc.hint" }
+        }
+        let .Some(.Str { value: id }) = json_get_field(val, "id") else {
+            fail pe_plugin.PluginError.InvalidCommand { reason: "npc.hint requires string id" }
+        }
+        return match s.hint(id) {
+            .Some(h) => h.to_json_str()
+            .None => "null"
+        }
+    }
+    fail pe_plugin.PluginError.UnknownMethod { plugin: NPC_PLUGIN_ID, method: method.clone() }
+}
+
+impl pe_plugin.SimPlugin<NpcPluginState> for NpcSimPlugin {
+    fn id(_p: NpcSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(NPC_PLUGIN_ID)
+    }
+
+    fn dependencies(_p: NpcSimPlugin) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: NpcSimPlugin) -> Vec<str> {
+        let deps = Vec.with_capacity<str>(1u64)
+        deps.push("navigation")
+        deps
+    }
+
+    fn init(_p: NpcSimPlugin, seed: u32, config_json: str) -> NpcPluginState fails { pe_plugin.PluginError } {
+        let cfg = NpcPluginConfig.from_json_str(config_json) catch {
+            NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let st = NpcPluginState.default()
+        st.enabled = cfg.enabled
+        st.seed = seed
+        st.probe_every = cfg.probe_every
+        st
+    }
+
+    fn post_physics(_p: NpcSimPlugin, mut state: NpcPluginState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if !state.enabled { return }
+        state.tick = ctx.tick
+        state.ticks_processed += 1u64
+        state.nav_available = false
+        state.last_walkable_count = 0u32
+        state.last_blocked_count = 0u32
+    }
+
+    fn carry(_p: NpcSimPlugin, prev: NpcPluginState, mut next: NpcPluginState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        let carry_all = vec_contains_str(info.carried_entities.view_of(), NPC_PLUGIN_ID)
+        if carry_all {
+            next.ticks_processed = prev.ticks_processed
+            next.total_probes = prev.total_probes
+            next.walkable_probes = prev.walkable_probes
+            next.blocked_probes = prev.blocked_probes
+        }
+        for i in 0u64..prev.agent_hints.len() {
+            if prev.agent_hints.key_at(i) is .Some(id) && prev.agent_hints.val_at_view(i) is .Some(hint) {
+                let id_s = id.to_owned()
+                if carry_all || vec_contains_str(info.carried_entities.view_of(), id_s) {
+                    let hc = NavProbeHint {
+                        last_probe_tick: hint.last_probe_tick, walkable: hint.walkable, probe_position: hint.probe_position,
+                        last_walkable_position: hint.last_walkable_position, consecutive_blocked: hint.consecutive_blocked,
+                    }
+                    let _ = next.agent_hints.insert(id_s, move hc)
+                }
+            }
+        }
+        next.sync_anchor()
+    }
+
+    /// Compiler-checked `@world_coord` floating-origin shift (`std.WorldCoord.shift_frame`).
+    fn shift_frame(_p: NpcSimPlugin, mut state: NpcPluginState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.sync_anchor()
+        let neg_delta = std.WorldPos.new(-delta.x.to_f64(), -delta.y.to_f64(), -delta.z.to_f64())
+        std.WorldCoord.shift_frame(mut state.anchor, neg_delta)
+        let p_idx: u64 = 0u64
+        let l_idx: u64 = 0u64
+        let hkeys = state.agent_hints.keys_cloned()
+        for i in 0u64..hkeys.len() {
+            let k = hkeys[i]
+            if state.agent_hints.get_view(k) is .Some(h) {
+                let updated = NavProbeHint {
+                    last_probe_tick: h.last_probe_tick, walkable: h.walkable, probe_position: h.probe_position,
+                    last_walkable_position: h.last_walkable_position, consecutive_blocked: h.consecutive_blocked,
+                }
+                if p_idx < state.anchor.probe_positions.len() {
+                    let wp = state.anchor.probe_positions[p_idx]
+                    updated.probe_position = [canon_f32(wp.x.to_f32()), canon_f32(wp.y.to_f32()), canon_f32(wp.z.to_f32())]
+                    p_idx += 1u64
+                }
+                if h.last_walkable_position is .Some(_) {
+                    if l_idx < state.anchor.last_known_targets.len() {
+                        let lp = state.anchor.last_known_targets[l_idx]
+                        updated.last_walkable_position = .Some([canon_f32(lp.x.to_f32()), canon_f32(lp.y.to_f32()), canon_f32(lp.z.to_f32())])
+                        l_idx += 1u64
+                    }
+                }
+                let _ = state.agent_hints.insert(k.clone(), move updated)
+            }
+        }
+    }
+}

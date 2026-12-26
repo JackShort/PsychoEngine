@@ -1,0 +1,2184 @@
+/// Unified simulation runtime (`CrowdsState` + `CrowdsSimPlugin: pe_plugin.SimPlugin` +
+/// canonical `PECR` v1 `PluginState` snapshot/restore/digest + compiler-checked `@world_coord`
+/// floating-origin `shift` + all 40 Psychoscript commands & queries).
+/// 1:1 port of `plugins/crowds/src/sim.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 67u8, 82u8] // b"PECR"
+pub const SNAPSHOT_VERSION: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub struct Booking {
+    pub point: u32
+    pub preferred: u32
+    pub priority: u32
+    pub requested: u32
+    pub ttl: u32
+    pub rank: u32
+    pub seat: u32
+    pub token: u32
+    pub expiry: u32
+    pub occupied: u32
+}
+
+pub fn Booking.default() -> Booking {
+    Booking {
+        point: 0u32, preferred: 0u32, priority: 0u32, requested: 0u32, ttl: 0u32
+        rank: 0u32, seat: 0u32, token: 0u32, expiry: 0u32, occupied: 0u32
+    }
+}
+
+pub struct Member {
+    pub entity_id: str
+    pub actor_key: u32
+    /// `0` = none/observer, `2` = Kinematic, `3` = Dynamic.
+    pub body_kind: u32
+    pub owner: u32
+    pub partner: u32
+    pub monitor: u32
+    pub generation: u32
+    pub group: u32
+    pub slot: u32
+    pub role: u32
+    pub tags: u32
+    pub priority: f32
+    pub radius: f32
+    pub half: f32
+    pub pos: [f32; 3]
+    pub velocity: [f32; 3]
+    pub accepted: [f32; 3]
+    pub facing: [f32; 3]
+    pub phase: f32
+    pub old: [f32; 3]
+    pub status: u32
+    pub since: u32
+    pub tick: u32
+    pub target: [f32; 3]
+    pub wish: [f32; 3]
+    pub request: [f32; 3]
+    pub correction: [f32; 3]
+    pub error: f32
+    pub remaining: f32
+    pub progress: f32
+    pub last_remaining: f32
+    pub stall: u32
+    pub reversals: u32
+    pub reversed: u32
+    pub seen: u32
+    pub hit: u32
+    pub near: [u32; 8]
+    pub lost: u32
+    pub conflicts: u32
+    pub field: u32
+    pub cell: u32
+    pub next: u32
+    pub order: u32
+    pub crossed: u32
+    pub lane: u32
+    pub ahead: u32
+    pub columns: u32
+    pub personal: u32
+    pub goal: [f32; 3]
+    pub tier: u32
+    pub enabled: u32
+    pub sample: u32
+    pub age: u32
+    pub booking: Booking
+    pub motion_out: [f32; 4]
+    pub pose_out: [f32; 4]
+    pub social_out: [f32; 4]
+}
+
+pub fn Member.default() -> Member {
+    Member {
+        entity_id: ""
+        actor_key: 0u32, body_kind: 0u32, owner: 0u32, partner: 0u32, monitor: 0u32
+        generation: 0u32, group: 0u32, slot: 0u32, role: 0u32, tags: 0u32
+        priority: 0.0f32, radius: 0.0f32, half: 0.0f32
+        pos: ZERO, velocity: ZERO, accepted: ZERO, facing: ZERO, phase: 0.0f32, old: ZERO
+        status: 0u32, since: 0u32, tick: 0u32
+        target: ZERO, wish: ZERO, request: ZERO, correction: ZERO
+        error: 0.0f32, remaining: 0.0f32, progress: 0.0f32, last_remaining: 0.0f32
+        stall: 0u32, reversals: 0u32, reversed: 0u32, seen: 0u32, hit: 0u32
+        near: [0u32; 8], lost: 0u32, conflicts: 0u32
+        field: 0u32, cell: 0u32, next: 0u32, order: 0u32, crossed: 0u32
+        lane: 0u32, ahead: 0u32, columns: 0u32, personal: 0u32, goal: ZERO
+        tier: 0u32, enabled: 0u32, sample: 0u32, age: 0u32
+        booking: Booking.default()
+        motion_out: [0.0f32; 4], pose_out: [0.0f32; 4], social_out: [0.0f32; 4]
+    }
+}
+
+pub fn Member.duplicate(m: Member) -> Member {
+    Member {
+        entity_id: m.entity_id.clone()
+        actor_key: m.actor_key, body_kind: m.body_kind, owner: m.owner, partner: m.partner
+        monitor: m.monitor, generation: m.generation, group: m.group, slot: m.slot
+        role: m.role, tags: m.tags, priority: m.priority, radius: m.radius, half: m.half
+        pos: m.pos, velocity: m.velocity, accepted: m.accepted, facing: m.facing
+        phase: m.phase, old: m.old, status: m.status, since: m.since, tick: m.tick
+        target: m.target, wish: m.wish, request: m.request, correction: m.correction
+        error: m.error, remaining: m.remaining, progress: m.progress, last_remaining: m.last_remaining
+        stall: m.stall, reversals: m.reversals, reversed: m.reversed, seen: m.seen, hit: m.hit
+        near: m.near, lost: m.lost, conflicts: m.conflicts, field: m.field, cell: m.cell
+        next: m.next, order: m.order, crossed: m.crossed, lane: m.lane, ahead: m.ahead
+        columns: m.columns, personal: m.personal, goal: m.goal, tier: m.tier
+        enabled: m.enabled, sample: m.sample, age: m.age, booking: m.booking
+        motion_out: m.motion_out, pose_out: m.pose_out, social_out: m.social_out
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Gate {
+    pub id: u32
+    pub center: [f32; 3]
+    pub width: f32
+    pub thickness: f32
+    pub approach: f32
+    pub clearance: f32
+    pub pitch: f32
+    pub open: u32
+    pub columns: u32
+}
+
+pub fn Gate.default() -> Gate {
+    Gate {
+        id: 0u32, center: ZERO, width: 0.0f32, thickness: 0.0f32
+        approach: 0.0f32, clearance: 0.0f32, pitch: 0.0f32, open: 0u32, columns: 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Group {
+    pub motor: [f32; 4]
+    pub carry: u32
+    pub profile: u32
+    pub volume: u32
+    pub seed: u32
+    pub limits: [f32; 4]
+    pub bounds: [f32; 2]
+    pub weights: [f32; 4]
+    pub radii: [f32; 4]
+    pub current: [f32; 3]
+    pub stride: u32
+    pub style: u32
+    pub tint: [f32; 3]
+    pub scale: f32
+    pub seek: f32
+    pub follow: u32
+    pub interest: [f32; 3]
+    pub influences: [f32; 4]
+    pub distances: [f32; 4]
+    pub shape: u32
+    pub columns: u32
+    pub spacing: [f32; 2]
+    pub heading: [f32; 3]
+    pub radius: f32
+    pub arc: f32
+    pub leader: u32
+    pub policy: u32
+    pub quorum: f32
+    pub adaptive: u32
+    pub switch_cost: f32
+    pub goal: [f32; 3]
+    pub field: u32
+    pub active: u32
+    pub paused: u32
+    pub order: u32
+    pub changed: u32
+    pub gate: Gate
+    pub largest: f32
+    pub count: u32
+    pub crossings: u32
+    pub vacant: u32
+    pub reassigned: u32
+    pub checks: u32
+    pub updates: u32
+    pub overlap: f32
+    pub overlap_ticks: u32
+    pub soft: f32
+}
+
+pub fn Group.init() -> Group {
+    Group {
+        motor: [0.3f32, 0.26f32, 50.0f32, 5.0f32]
+        carry: 1u32
+        profile: 1u32
+        volume: 0u32
+        seed: 73u32
+        limits: [1.6f32, 5.0f32, 6.0f32, 0.08f32]
+        bounds: [-9999.0f32, 9999.0f32]
+        weights: [0.38f32, 0.0f32, 0.0f32, 0.84f32]
+        radii: [0.12f32, 2.6f32, 1.05f32, 1.2f32]
+        current: ZERO
+        stride: 1u32
+        style: 0u32
+        tint: [0.18f32, 0.36f32, 0.72f32]
+        scale: 1.0f32
+        seek: 1.0f32
+        follow: 0u32
+        interest: ZERO
+        influences: [0.0f32; 4]
+        distances: [5.0f32, 1.0f32, 2.0f32, 2.0f32]
+        shape: 0u32
+        columns: 1u32
+        spacing: [1.2f32, 1.5f32]
+        heading: Z_AXIS
+        radius: 3.0f32
+        arc: pe_math.PI_F32
+        leader: 0u32
+        policy: 0u32
+        quorum: 1.0f32
+        adaptive: 1u32
+        switch_cost: 2.0f32
+        goal: ZERO
+        field: 0u32
+        active: 0u32
+        paused: 0u32
+        order: 0u32
+        changed: 0u32
+        gate: Gate.default()
+        largest: 0.0f32
+        count: 0u32
+        crossings: 0u32
+        vacant: 0u32
+        reassigned: 0u32
+        checks: 0u32
+        updates: 0u32
+        overlap: 0.0f32
+        overlap_ticks: 0u32
+        soft: 0.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CrowdEvent {
+    pub sequence: u32
+    pub tick: u32
+    pub id: u32
+    pub generation: u32
+    pub kind: u32
+    pub source: u32
+    pub value: u32
+}
+
+pub fn CrowdEvent.default() -> CrowdEvent {
+    CrowdEvent { sequence: 0u32, tick: 0u32, id: 0u32, generation: 0u32, kind: 0u32, source: 0u32, value: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Offset {
+    pub group: u32
+    pub role: u32
+    pub slot: u32
+    pub point: [f32; 3]
+}
+
+pub struct ObstacleReg {
+    pub entity_id: str
+    pub actor_key: u32
+    pub margin: f32
+    pub weight: f32
+}
+
+/// Complete deterministic runtime state for `pe-crowds`.
+pub struct CrowdsState {
+    // --- Authoritative state (serialized in canonical PECR v1 snapshot) ---
+    pub tick: u32
+    pub world_seed: u32
+    pub config: CrowdsConfig
+    pub max_members: u64
+    pub max_groups: u64
+    pub max_points: u64
+    pub sequence: u32
+    pub token: u32
+    pub ids: Vec<u32>
+    pub reports: Vec<ContactReport>
+    pub members: Vec<Member>
+    pub groups: Vec<Group>
+    pub offsets: Vec<Offset>
+    pub points: Vec<InteractionPoint>
+    pub obstacles: Vec<ObstacleReg>
+    pub planner: Planner
+    pub district: District
+    pub events: Vec<CrowdEvent>
+
+    // --- Compiler-checked `@world_coord` floating-origin coordinate anchor ---
+    pub anchor: CrowdsWorldAnchor
+
+    // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
+    pub grid: SpatialGrid
+    pub gpu_figures: Vec<[f32; 4]>
+    pub gpu_district: Vec<[f32; 4]>
+    pub gpu_draw_rows: Vec<u32>
+    pub gpu_generation: u64
+}
+
+pub fn CrowdsState.ensure_group(mut s: CrowdsState, gi: u64) {
+    if gi <= s.max_groups {
+        while s.groups.len() <= gi { s.groups.push(Group.init()) }
+    }
+}
+
+pub fn CrowdsState.ensure_point(mut s: CrowdsState, pt: u64) {
+    if pt <= s.max_points {
+        while s.points.len() <= pt { s.points.push(InteractionPoint.default()) }
+    }
+}
+
+pub fn CrowdsState.from_project(
+    project: CrowdProjectView,
+    move config_in: CrowdsConfig,
+    seed: u32,
+) -> CrowdsState fails { CrowdsError } {
+    let config = move config_in
+    config.auto_grow_for_project(project)
+    config.validate()?
+
+    let max_members = config.budgets.max_members.to_u64()
+    let max_groups = config.budgets.max_groups.to_u64()
+    let max_points = config.budgets.max_points.to_u64()
+    let max_nodes = config.budgets.max_nodes.to_u64()
+    let max_edges = config.budgets.max_edges.to_u64()
+    let max_fields = config.budgets.max_fields.to_u64()
+    let max_logical = config.budgets.max_logical.to_u64()
+    let max_ambient = config.budgets.max_ambient.to_u64()
+    let max_streams = config.budgets.max_streams.to_u64()
+    let max_obstacles = config.budgets.max_obstacles.to_u64()
+
+    let members = Vec.with_capacity<Member>(1u64)
+    members.push(Member.default())
+    let max_group_used: u64 = 0u64
+    for i in 0u64..config.groups.len() {
+        max_group_used = u64_max(max_group_used, config.groups[i].group.to_u64())
+    }
+    let obstacles = Vec.new<ObstacleReg>()
+    let member_count: u64 = 0u64
+
+    for ei in 0u64..project.entities.len() {
+        let entity = project.entities[ei]
+        if entity.member_raw is .Some(raw) {
+            member_count += 1u64
+            if member_count > max_members {
+                fail crowds_err("crowds supports at most ${max_members} Member entities")
+            }
+            let comp = parse_member_component(raw)?
+            comp.validate_for_budgets(max_members, max_groups)?
+            let id = comp.id.to_u64()
+            while members.len() <= id { members.push(Member.default()) }
+            if members[id].actor_key != 0u32 {
+                fail crowds_err("duplicate crowds.Member id ${id}")
+            }
+            max_group_used = u64_max(max_group_used, comp.group.to_u64())
+            let pos = project.position_on_ground(entity)
+            let rot = entity.rotation
+            let actor_key = fnv1a_key(entity.id)
+            let fwd = forward(rot)
+
+            if comp.owner == 2u32 {
+                let m = Member.default()
+                m.entity_id = entity.id.clone()
+                m.actor_key = actor_key
+                m.body_kind = 0u32
+                m.owner = 2u32
+                m.partner = comp.partner
+                m.monitor = u32_max(comp.monitor, 1u32)
+                m.generation = comp.generation
+                m.group = comp.group
+                m.slot = comp.slot
+                m.role = comp.role
+                m.tags = comp.tags
+                m.priority = comp.priority
+                m.radius = comp.footprint[0u64]
+                m.half = comp.footprint[1u64]
+                m.pos = pos
+                m.old = pos
+                m.facing = fwd
+                m.enabled = 1u32
+                m.pose_out = [fwd[0u64], fwd[1u64], fwd[2u64], 0.0f32]
+                members[id] = move m
+            } else {
+                let .Some(body) = entity.body else {
+                    fail crowds_err("entity ${entity.id} crowds.Member requires a Body")
+                }
+                let body_kind: u32 = match body.kind {
+                    .Kinematic => 2u32
+                    .Dynamic => 3u32
+                    .Static => fail crowds_err("entity ${entity.id} crowds.Member Body must be dynamic or kinematic")
+                }
+                let radius: f32 = 0.0f32
+                let half: f32 = 0.0f32
+                match body.shape {
+                    .Sphere { radius: r } => { radius = r; half = r }
+                    .Capsule { radius: r, half_height: hh } => { radius = r; half = r + hh }
+                    _ => fail crowds_err("entity ${entity.id} crowds.Member Body shape must be sphere or capsule")
+                }
+                let m = Member.default()
+                m.entity_id = entity.id.clone()
+                m.actor_key = actor_key
+                m.body_kind = body_kind
+                m.owner = comp.owner
+                m.partner = comp.partner
+                m.monitor = u32_max(comp.monitor, 1u32)
+                m.generation = comp.generation
+                m.group = comp.group
+                m.slot = comp.slot
+                m.role = comp.role
+                m.tags = comp.tags
+                m.priority = comp.priority
+                m.radius = radius
+                m.half = half
+                m.pos = pos
+                m.old = pos
+                m.facing = fwd
+                m.enabled = if body.enabled { 1u32 } else { 0u32 }
+                m.pose_out = [fwd[0u64], fwd[1u64], fwd[2u64], 0.0f32]
+                members[id] = move m
+            }
+        }
+        if entity.obstacle_raw is .Some(raw) {
+            if obstacles.len() >= max_obstacles {
+                fail crowds_err("crowds supports at most ${max_obstacles} Obstacle entities")
+            }
+            let comp = parse_obstacle_component(raw)?
+            comp.validate()?
+            obstacles.push(ObstacleReg {
+                entity_id: entity.id.clone()
+                actor_key: fnv1a_key(entity.id)
+                margin: comp.margin
+                weight: comp.weight
+            })
+        }
+    }
+
+    // Reserve explicitly authored slots before assigning implicit slots.
+    let occ_groups = Vec.new<u32>()
+    let occ_slots = Vec.new<u32>()
+    for i in 1u64..members.len() {
+        let m = members[i]
+        if m.actor_key == 0u32 || m.slot == 0u32 || m.group == 0u32 { continue }
+        for k in 0u64..occ_groups.len() {
+            if occ_groups[k] == m.group && occ_slots[k] == m.slot {
+                fail crowds_err("duplicate crowds.Member slot ${m.slot} in group ${m.group}")
+            }
+        }
+        occ_groups.push(m.group)
+        occ_slots.push(m.slot)
+    }
+
+    let cur_groups = Vec.new<u32>()
+    let cur_next = Vec.new<u32>()
+    let ids = Vec.with_capacity<u32>(member_count)
+    for id in 1u64..members.len() {
+        if members[id].actor_key == 0u32 { continue }
+        let partner = members[id].partner.to_u64()
+        if partner != 0u64 && (partner >= members.len() || members[partner].partner != id.to_u32()) {
+            fail crowds_err("crowds.Member ${id} partner ${partner} must be reciprocal")
+        }
+        ids.push(id.to_u32())
+        let g = members[id].group
+        if g != 0u32 && members[id].slot == 0u32 {
+            let found_c: Option<u64> = .None
+            for ci in 0u64..cur_groups.len() {
+                if cur_groups[ci] == g { found_c = .Some(ci); break }
+            }
+            let cidx = match found_c {
+                .Some(i) => i
+                .None => {
+                    cur_groups.push(g)
+                    cur_next.push(1u32)
+                    cur_groups.len() - 1u64
+                }
+            }
+            let c = cur_next[cidx]
+            while c.to_u64() <= max_members {
+                let taken: bool = false
+                for k in 0u64..occ_groups.len() {
+                    if occ_groups[k] == g && occ_slots[k] == c { taken = true; break }
+                }
+                if !taken { break }
+                c += 1u32
+            }
+            if c.to_u64() > max_members { fail crowds_err("crowd group ${g} out of slots") }
+            members[id].slot = c
+            occ_groups.push(g)
+            occ_slots.push(c)
+            cur_next[cidx] = c + 1u32
+        }
+    }
+
+    let initial_groups = u64_min(u64_max(max_group_used, u64_min(DEFAULT_MAX_GROUPS, max_groups)), max_groups)
+    let groups = Vec.filled<Group>(initial_groups + 1u64, Group.init())
+    for i in 0u64..config.groups.len() {
+        let gc = config.groups[i]
+        let gi = gc.group.to_u64()
+        groups[gi].profile = gc.profile
+        groups[gi].volume = if gc.volume { 1u32 } else { 0u32 }
+        groups[gi].seed = if gc.seed == 0u32 { seed } else { gc.seed }
+        groups[gi].limits = gc.limits
+        groups[gi].bounds = gc.bounds
+        groups[gi].weights = gc.weights
+        groups[gi].radii = gc.radii
+        groups[gi].current = gc.current
+        groups[gi].stride = gc.stride
+        groups[gi].style = gc.style
+        groups[gi].tint = gc.tint
+        groups[gi].scale = gc.scale
+    }
+
+    let district = District.with_capacities(
+        max_logical, max_ambient, max_streams, u32_sat_add(max_members.to_u32(), 1u32),
+    )
+    for i in 0u64..config.streams.len() {
+        let sc = config.streams[i]
+        let res = district.add_stream(
+            sc.stream.to_u64(), sc.count, sc.columns, sc.origin, sc.direction, sc.spacing,
+            sc.distance, sc.speed, sc.acceleration, sc.radius, sc.stride, sc.seed,
+            sc.tint, sc.film_ids, 0u32,
+        )
+        if res is .Err { code, detail } {
+            fail crowds_err("invalid crowds.streams entry ${sc.stream}: code ${code}, detail ${detail}")
+        }
+    }
+    if config.audience is .Some(aud) {
+        let res = district.set_audience(
+            aud.count, aud.columns, aud.origin, aud.step, aud.tint, aud.seated, aud.film_ids,
+        )
+        if res is .Err { code, detail } {
+            fail crowds_err("invalid crowds.audience: code ${code}, detail ${detail}")
+        }
+    }
+
+    let planner = Planner.with_capacities(max_nodes, max_edges, max_fields, config.flow_field.expansions_per_tick)
+    let member_table_len = members.len()
+    let grid_cap = if member_table_len > 1u64 { member_table_len - 1u64 } else { 1u64 }
+    let points = Vec.with_capacity<InteractionPoint>(1u64)
+    points.push(InteractionPoint.default())
+    let gpu_figures = Vec.with_capacity<[f32; 4]>(1u64)
+    gpu_figures.push([0.0f32; 4])
+
+    let st = CrowdsState {
+        tick: 0u32
+        world_seed: seed
+        config: move config
+        max_members
+        max_groups
+        max_points
+        sequence: 0u32
+        token: 0u32
+        ids: move ids
+        reports: Vec.filled<ContactReport>(member_table_len, ContactReport.default())
+        members: move members
+        groups: move groups
+        offsets: Vec.new<Offset>()
+        points: move points
+        obstacles: move obstacles
+        planner: move planner
+        district: move district
+        events: Vec.filled<CrowdEvent>(EVENT_RING_SIZE, CrowdEvent.default())
+        anchor: CrowdsWorldAnchor.zero()
+        grid: SpatialGrid.with_capacity(grid_cap)
+        gpu_figures: move gpu_figures
+        gpu_district: Vec.new<[f32; 4]>()
+        gpu_draw_rows: Vec.new<u32>()
+        gpu_generation: 0u64
+    }
+    st.recensus()
+    formation_schedule(mut st)
+    steer_rebuild_derived(mut st)
+    st
+}
+
+@deterministic
+@overflow(wrap)
+priv fn next_seq(s: u32) -> u32 {
+    let n = s + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+@deterministic
+pub fn CrowdsState.emit_event(mut s: CrowdsState, id: u64, kind: u32, source: u32, value: u32) {
+    s.sequence = next_seq(s.sequence)
+    let gen = if id < s.members.len() { s.members[id].generation } else { 0u32 }
+    let ring_len = u64_max(s.events.len(), 1u64)
+    let slot = ((s.sequence - 1u32).to_u64()) % ring_len
+    s.events[slot] = CrowdEvent {
+        sequence: s.sequence
+        tick: s.tick
+        id: id.to_u32()
+        generation: gen
+        kind
+        source
+        value
+    }
+}
+
+@deterministic
+pub fn CrowdsState.set_member_status(mut s: CrowdsState, id: u64, st: u32) {
+    if s.members[id].status != st {
+        s.members[id].status = st
+        s.members[id].since = s.tick
+        let grp = s.members[id].group
+        if st == STATUS_ARRIVED
+            || st == STATUS_UNREACHABLE
+            || st == STATUS_OVERSIZE
+            || st == STATUS_STUCK
+            || st == STATUS_REVERSAL
+        {
+            s.emit_event(id, 1u32, grp, st)
+        }
+    }
+}
+
+@deterministic
+pub fn CrowdsState.recensus(mut s: CrowdsState) {
+    for gi in 0u64..s.groups.len() {
+        s.groups[gi].count = 0u32
+        s.groups[gi].largest = 0.0f32
+    }
+    for idx in 0u64..s.ids.len() {
+        let m = s.members[s.ids[idx].to_u64()]
+        if m.enabled == 0u32 || m.group == 0u32 { continue }
+        let gi = m.group.to_u64()
+        s.groups[gi].count = s.groups[gi].count + 1u32
+        if s.groups[gi].gate.id == 0u32 || 2.0f32 * (m.radius + s.groups[gi].gate.clearance) <= s.groups[gi].gate.width {
+            s.groups[gi].largest = pe_math.f32_max(s.groups[gi].largest, m.radius)
+        }
+    }
+    for gi in 1u64..s.groups.len() {
+        if s.groups[gi].gate.id == 0u32 { continue }
+        let diameter = 2.0f32 * (s.groups[gi].largest + s.groups[gi].gate.clearance)
+        s.groups[gi].gate.columns = if s.groups[gi].gate.width < diameter {
+            0u32
+        } else {
+            let cols = 1u32 + ((s.groups[gi].gate.width - diameter) / pe_math.f32_max(diameter, 0.001f32)).to_u32()
+            u32_min(cols, u32_max(s.groups[gi].columns, 1u32))
+        }
+    }
+}
+
+@deterministic
+pub fn CrowdsState.check_member_active(s: CrowdsState, id: u64, generation: u32) -> Ack {
+    if id == 0u64 || id >= s.members.len() { return ack_err(1u32, id.to_u32()) }
+    let m = s.members[id]
+    if m.actor_key == 0u32 || m.enabled == 0u32 || m.owner == 2u32 {
+        return ack_err(1u32, id.to_u32())
+    }
+    if m.generation != generation { return ack_err(2u32, m.generation) }
+    ack_ok(0u32)
+}
+
+@deterministic
+pub fn CrowdsState.rebuild_gpu_district(mut s: CrowdsState) {
+    s.district.build_gpu_packets(mut s.gpu_district, mut s.gpu_draw_rows)
+}
+
+@inline
+priv fn v3_to_wp(v: [f32; 3]) -> std.WorldPos {
+    std.WorldPos.new(v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64())
+}
+
+@inline
+priv fn wp_to_v3(wp: std.WorldPos) -> [f32; 3] {
+    [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+}
+
+/// Synchronizes all world-space positions into the compiler-checked `@world_coord` `CrowdsWorldAnchor`.
+priv fn CrowdsState.sync_anchor(mut s: CrowdsState) {
+    s.anchor.member_places.clear()
+    for i in 0u64..s.members.len() {
+        if s.members[i].actor_key != 0u32 {
+            s.anchor.member_places.push(v3_to_wp(s.members[i].pos))
+            s.anchor.member_places.push(v3_to_wp(s.members[i].old))
+            s.anchor.member_places.push(v3_to_wp(s.members[i].target))
+            s.anchor.member_places.push(v3_to_wp(s.members[i].goal))
+        }
+    }
+    s.anchor.group_places.clear()
+    for gi in 1u64..s.groups.len() {
+        s.anchor.group_places.push(v3_to_wp(s.groups[gi].goal))
+        s.anchor.group_places.push(v3_to_wp(s.groups[gi].interest))
+        s.anchor.group_places.push(v3_to_wp(s.groups[gi].gate.center))
+    }
+    s.anchor.point_places.clear()
+    for pi in 0u64..s.points.len() {
+        if s.points[pi].capacity != 0u32 {
+            s.anchor.point_places.push(v3_to_wp(s.points[pi].pos))
+            if s.points[pi].owner_entity is .None {
+                s.anchor.point_places.push(v3_to_wp(s.points[pi].origin))
+            }
+        }
+    }
+    s.anchor.node_places.clear()
+    for ni in 0u64..s.planner.nodes.len() {
+        if s.planner.nodes[ni].valid != 0u32 {
+            s.anchor.node_places.push(v3_to_wp(s.planner.nodes[ni].pos))
+        }
+    }
+    s.anchor.district_places.clear()
+    if s.district.ambient != 0u32 {
+        let h1 = s.district.header[1u64]
+        s.anchor.district_places.push(v3_to_wp([h1[0u64], h1[1u64], h1[2u64]]))
+    }
+    for li in 0u64..s.district.lanes.len() {
+        if s.district.lanes[li].n != 0u32 {
+            s.anchor.district_places.push(v3_to_wp(s.district.lanes[li].origin))
+        }
+    }
+    for zi in 0u64..s.district.zones.len() {
+        let z = s.district.zones[zi]
+        if z.pair[0u64] != 0u32 || z.pair[1u64] != 0u32 {
+            s.anchor.district_places.push(v3_to_wp(z.center))
+        }
+    }
+    s.anchor.figure_places.clear()
+    let fi: u64 = 1u64
+    while fi < s.gpu_figures.len() {
+        let f = s.gpu_figures[fi]
+        s.anchor.figure_places.push(v3_to_wp([f[0u64], f[1u64], f[2u64]]))
+        fi += 4u64
+    }
+}
+
+/// Compiler-checked floating-origin shift (`@world_coord` `std.WorldCoord.shift_frame`),
+/// moving every world-space position in members, groups, interaction points, flow nodes,
+/// pedestrian districts, and packed GPU figures by `delta` metres.
+pub fn CrowdsState.shift(mut s: CrowdsState, delta: [f32; 3]) {
+    s.sync_anchor()
+    // `std.WorldPos.shift` subtracts delta, so pass `-delta` to add `delta`.
+    let neg_delta = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+    std.WorldCoord.shift_frame(mut s.anchor, neg_delta)
+
+    let mi: u64 = 0u64
+    for i in 0u64..s.members.len() {
+        if s.members[i].actor_key != 0u32 {
+            s.members[i].pos = wp_to_v3(s.anchor.member_places[mi])
+            s.members[i].old = wp_to_v3(s.anchor.member_places[mi + 1u64])
+            s.members[i].target = wp_to_v3(s.anchor.member_places[mi + 2u64])
+            s.members[i].goal = wp_to_v3(s.anchor.member_places[mi + 3u64])
+            mi += 4u64
+        }
+    }
+    let gi_off: u64 = 0u64
+    for gi in 1u64..s.groups.len() {
+        s.groups[gi].goal = wp_to_v3(s.anchor.group_places[gi_off])
+        s.groups[gi].interest = wp_to_v3(s.anchor.group_places[gi_off + 1u64])
+        s.groups[gi].gate.center = wp_to_v3(s.anchor.group_places[gi_off + 2u64])
+        s.groups[gi].bounds = [s.groups[gi].bounds[0u64] + delta[1u64], s.groups[gi].bounds[1u64] + delta[1u64]]
+        gi_off += 3u64
+    }
+    let pi_off: u64 = 0u64
+    for pi in 0u64..s.points.len() {
+        if s.points[pi].capacity != 0u32 {
+            s.points[pi].pos = wp_to_v3(s.anchor.point_places[pi_off])
+            pi_off += 1u64
+            if s.points[pi].owner_entity is .None {
+                s.points[pi].origin = wp_to_v3(s.anchor.point_places[pi_off])
+                pi_off += 1u64
+            }
+        }
+    }
+    let ni_off: u64 = 0u64
+    for ni in 0u64..s.planner.nodes.len() {
+        if s.planner.nodes[ni].valid != 0u32 {
+            s.planner.nodes[ni].pos = wp_to_v3(s.anchor.node_places[ni_off])
+            ni_off += 1u64
+        }
+    }
+    let di_off: u64 = 0u64
+    if s.district.ambient != 0u32 {
+        let p = wp_to_v3(s.anchor.district_places[di_off])
+        s.district.header[1u64] = [p[0u64], p[1u64], p[2u64], s.district.header[1u64][3u64]]
+        di_off += 1u64
+    }
+    for li in 0u64..s.district.lanes.len() {
+        if s.district.lanes[li].n != 0u32 {
+            s.district.lanes[li].origin = wp_to_v3(s.anchor.district_places[di_off])
+            di_off += 1u64
+        }
+    }
+    for zi in 0u64..s.district.zones.len() {
+        let z = s.district.zones[zi]
+        if z.pair[0u64] != 0u32 || z.pair[1u64] != 0u32 {
+            s.district.zones[zi].center = wp_to_v3(s.anchor.district_places[di_off])
+            di_off += 1u64
+        }
+    }
+    let fi: u64 = 1u64
+    let fp_idx: u64 = 0u64
+    while fi < s.gpu_figures.len() && fp_idx < s.anchor.figure_places.len() {
+        let p = wp_to_v3(s.anchor.figure_places[fp_idx])
+        s.gpu_figures[fi] = [p[0u64], p[1u64], p[2u64], s.gpu_figures[fi][3u64]]
+        fi += 4u64
+        fp_idx += 1u64
+    }
+    s.rebuild_gpu_district()
+    s.gpu_generation = s.gpu_generation + 1u64
+}
+
+@inline
+pub fn CrowdsState.figure_count(s: CrowdsState) -> u32 {
+    if s.gpu_figures.is_empty() { 0u32 } else { s.gpu_figures[0u64][0u64].to_u32() }
+}
+
+@inline
+pub fn CrowdsState.district_total(s: CrowdsState) -> u32 {
+    s.district.n + s.district.ambient
+}
+
+// ============================================================================
+// Canonical Deterministic Binary Snapshot / Restore (`PECR` v1)
+// ============================================================================
+
+pub fn crowds_snapshot_bytes(s: CrowdsState) -> Vec<u8> {
+    let w = BinWriter.new()
+    w.write_raw(SNAPSHOT_MAGIC)
+    w.u32(SNAPSHOT_VERSION)
+
+    w.u32(s.tick)
+    w.u32(s.world_seed)
+    let cfg_str = s.config.to_serde_json_str()
+    let cfg_bytes: [u8] = cfg_str
+    w.bytes(cfg_bytes)
+
+    w.u32(s.max_members.to_u32())
+    w.u32(s.max_groups.to_u32())
+    w.u32(s.max_points.to_u32())
+    w.u32(s.sequence)
+    w.u32(s.token)
+    w.u32(s.members.len().to_u32())
+
+    w.u32(s.ids.len().to_u32())
+    for i in 0u64..s.ids.len() { w.u32(s.ids[i]) }
+
+    let populated = Vec.new<u64>()
+    for i in 1u64..s.members.len() {
+        if s.members[i].actor_key != 0u32 { populated.push(i) }
+    }
+    w.u32(populated.len().to_u32())
+    for pi in 0u64..populated.len() {
+        let i = populated[pi]
+        w.u32(i.to_u32())
+        let m = s.members[i]
+        w.string(m.entity_id)
+        w.u32(m.actor_key); w.u32(m.body_kind); w.u32(m.owner); w.u32(m.partner)
+        w.u32(m.monitor); w.u32(m.generation); w.u32(m.group); w.u32(m.slot)
+        w.u32(m.role); w.u32(m.tags); w.f32(m.priority); w.f32(m.radius); w.f32(m.half)
+        w.f32_3(m.pos); w.f32_3(m.velocity); w.f32_3(m.accepted); w.f32_3(m.facing)
+        w.f32(m.phase); w.f32_3(m.old)
+        w.u32(m.status); w.u32(m.since); w.u32(m.tick)
+        w.f32_3(m.target); w.f32_3(m.wish); w.f32_3(m.request); w.f32_3(m.correction)
+        w.f32(m.error); w.f32(m.remaining); w.f32(m.progress); w.f32(m.last_remaining)
+        w.u32(m.stall); w.u32(m.reversals); w.u32(m.reversed); w.u32(m.seen); w.u32(m.hit)
+        w.u32_8(m.near)
+        w.u32(m.lost); w.u32(m.conflicts); w.u32(m.field); w.u32(m.cell); w.u32(m.next)
+        w.u32(m.order); w.u32(m.crossed); w.u32(m.lane); w.u32(m.ahead); w.u32(m.columns)
+        w.u32(m.personal); w.f32_3(m.goal); w.u32(m.tier); w.u32(m.enabled)
+        w.u32(m.sample); w.u32(m.age)
+        let b = m.booking
+        w.u32(b.point); w.u32(b.preferred); w.u32(b.priority); w.u32(b.requested); w.u32(b.ttl)
+        w.u32(b.rank); w.u32(b.seat); w.u32(b.token); w.u32(b.expiry); w.u32(b.occupied)
+        w.f32_4(m.motion_out); w.f32_4(m.pose_out); w.f32_4(m.social_out)
+
+        let r = s.reports[i]
+        w.u32(r.tick); w.u32(r.flags); w.f32_3(r.normal); w.u32(r.support)
+        w.u32(r.blocker); w.f32_3(r.accepted); w.u32(r.hits); w.u32(r.total)
+    }
+
+    w.u32(s.groups.len().to_u32())
+    for gi in 0u64..s.groups.len() {
+        let g = s.groups[gi]
+        w.f32_4(g.motor); w.u32(g.carry); w.u32(g.profile); w.u32(g.volume); w.u32(g.seed)
+        w.f32_4(g.limits); w.f32_2(g.bounds); w.f32_4(g.weights); w.f32_4(g.radii)
+        w.f32_3(g.current); w.u32(g.stride); w.u32(g.style); w.f32_3(g.tint); w.f32(g.scale)
+        w.f32(g.seek); w.u32(g.follow); w.f32_3(g.interest); w.f32_4(g.influences); w.f32_4(g.distances)
+        w.u32(g.shape); w.u32(g.columns); w.f32_2(g.spacing); w.f32_3(g.heading)
+        w.f32(g.radius); w.f32(g.arc); w.u32(g.leader); w.u32(g.policy); w.f32(g.quorum)
+        w.u32(g.adaptive); w.f32(g.switch_cost); w.f32_3(g.goal); w.u32(g.field)
+        w.u32(g.active); w.u32(g.paused); w.u32(g.order); w.u32(g.changed)
+        w.u32(g.gate.id); w.f32_3(g.gate.center); w.f32(g.gate.width); w.f32(g.gate.thickness)
+        w.f32(g.gate.approach); w.f32(g.gate.clearance); w.f32(g.gate.pitch)
+        w.u32(g.gate.open); w.u32(g.gate.columns)
+        w.f32(g.largest); w.u32(g.count); w.u32(g.crossings); w.u32(g.vacant)
+        w.u32(g.reassigned); w.u32(g.checks); w.u32(g.updates)
+        w.f32(g.overlap); w.u32(g.overlap_ticks); w.f32(g.soft)
+    }
+
+    w.u32(s.offsets.len().to_u32())
+    for i in 0u64..s.offsets.len() {
+        let o = s.offsets[i]
+        w.u32(o.group); w.u32(o.role); w.u32(o.slot); w.f32_3(o.point)
+    }
+
+    w.u32(s.points.len().to_u32())
+    let active_pts = Vec.new<u64>()
+    for i in 1u64..s.points.len() {
+        if s.points[i].capacity != 0u32 { active_pts.push(i) }
+    }
+    w.u32(active_pts.len().to_u32())
+    for k in 0u64..active_pts.len() {
+        let i = active_pts[k]
+        w.u32(i.to_u32())
+        let p = s.points[i]
+        w.u32(p.capacity)
+        match p.owner_entity {
+            .Some(oe) => { w.bool(true); w.string(oe) }
+            .None => { w.bool(false) }
+        }
+        w.u32(p.owner_key); w.f32_3(p.origin)
+        for oi in 0u64..8u64 { w.f32_3(p.offsets[oi]) }
+        w.f32_3(p.direction); w.f32_3(p.wait); w.f32_3(p.step); w.f32_2(p.tolerance)
+        w.u32(p.closed); w.u32(p.tags); w.u32(p.aging)
+        w.f32_3(p.pos); w.f32_4(p.rotation); w.u32_8(p.owners)
+        w.u32(p.blocked); w.u32(p.invalidations); w.u32(p.active)
+    }
+
+    w.u32(s.obstacles.len().to_u32())
+    for i in 0u64..s.obstacles.len() {
+        let o = s.obstacles[i]
+        w.string(o.entity_id); w.u32(o.actor_key); w.f32(o.margin); w.f32(o.weight)
+    }
+
+    // Planner
+    let pl = s.planner
+    w.u32(pl.max_nodes.to_u32()); w.u32(pl.max_edges.to_u32()); w.u32(pl.max_fields.to_u32())
+    w.u32(pl.expansions_per_tick); w.u32(pl.n); w.u32(pl.e); w.u32(pl.revision); w.u32(pl.cursor)
+    w.u32(pl.nav.profile); w.u32(pl.nav.tick); w.u32(pl.nav.flags)
+    w.u32(pl.nav.cell_count); w.u32(pl.nav.edge_count); w.u32(pl.nav.link_count)
+    w.f32(pl.nav.radius); w.f32(pl.nav.body_height); w.f32(pl.nav.clearance_radius)
+    w.u32_8(pl.nav.static_revision); w.u32_8(pl.nav.live_revision)
+    w.u32(pl.available); w.u32(pl.blocked); w.u32(pl.accepted)
+    for j in 1u64..(pl.n.to_u64() + 1u64) {
+        let nd = pl.nodes[j]
+        w.f32_3(nd.pos); w.u32(nd.floor); w.u32(nd.head); w.u32(nd.valid)
+    }
+    for j in 1u64..(pl.e.to_u64() + 1u64) {
+        let ed = pl.edges[j]
+        w.u32(ed.from); w.u32(ed.to); w.f32(ed.cost); w.f32(ed.width)
+        w.u32(ed.flags); w.u32(ed.open); w.u32(ed.next)
+        w.u32(ed.link); w.u32(ed.blocker); w.u32(ed.attributes)
+    }
+    w.u32(pl.alias.len().to_u32())
+    for i in 0u64..pl.alias.len() { w.u32(pl.alias[i]) }
+    let active_fields = Vec.new<u64>()
+    for k in 1u64..pl.fields.len() {
+        if pl.fields[k].goal != 0u32 { active_fields.push(k) }
+    }
+    w.u32(active_fields.len().to_u32())
+    for af in 0u64..active_fields.len() {
+        let k = active_fields[af]
+        w.u32(k.to_u32())
+        let f = pl.fields[k]
+        w.u32(f.goal); w.u32(f.profile); w.u32(f.region_id); w.u32(f.policy); w.u32(f.allow)
+        w.f32(f.radius); w.u32(f.budget); w.u32(f.interval)
+        w.f32(f.smoothing); w.f32(f.penalty); w.f32(f.threshold)
+        w.u32(f.start); w.u32(f.status); w.u32(f.revision)
+        w.u32(f.hits); w.u32(f.invalidations); w.u32(f.expansions); w.u32(f.work); w.u32(f.visits)
+        for j in 1u64..(pl.n.to_u64() + 1u64) {
+            w.f32(f.dist[j]); w.u32(f.link[j]); w.u8(f.done[j]); w.f32(f.density[j]); w.u32(f.prior[j])
+        }
+    }
+
+    // District
+    let d = s.district
+    w.u32(d.max_logical.to_u32()); w.u32(d.max_ambient.to_u32()); w.u32(d.max_streams.to_u32())
+    w.u32(d.base_id)
+    for ri in 0u64..8u64 { w.f32_4(d.header[ri]) }
+    w.u32(d.n); w.u32(d.ambient); w.u32(d.paused); w.u32(d.integrated); w.bool(d.had_gpu_data)
+    w.u32(d.lanes.len().to_u32())
+    for i in 0u64..d.lanes.len() {
+        let l = d.lanes[i]
+        w.u32(l.first); w.u32(l.n); w.u32(l.columns); w.u32(l.created); w.u32(l.seed); w.u32(l.stride)
+        w.f32_3(l.origin); w.f32_3(l.heading); w.f32_2(l.step); w.f32(l.travel)
+        w.f32_2(l.speed); w.f32(l.accel); w.f32(l.radius); w.f32_3(l.tint); w.bool(l.film_ids)
+        w.u32(l.closed); w.f32(l.stop); w.u32(l.revision); w.u32(l.changed); w.u32(l.replans)
+        w.u32(l.checked); w.u32(l.updated); w.u32(l.age); w.u32(l.held); w.u32(l.reached)
+        w.u32(l.busiest); w.f32(l.least)
+    }
+    w.u32(d.arms.len().to_u32())
+    for i in 0u64..d.arms.len() {
+        let a = d.arms[i]
+        w.u32(a.zone); w.u32(a.other); w.u32(a.closed); w.u32(a.grant)
+        w.f32(a.trigger); w.f32(a.lo); w.f32(a.hi)
+        w.u32(a.entered); w.u32(a.exited); w.u32(a.grants); w.u32(a.demand)
+        w.u32(a.waiting); w.u32(a.oldest); w.u32(a.peak); w.u32(a.checks)
+    }
+    w.u32(d.zones.len().to_u32())
+    for i in 0u64..d.zones.len() {
+        let z = d.zones[i]
+        w.u32_2(z.pair); w.f32_3(z.center); w.f32(z.clearance); w.u32(z.quantum)
+        w.u32(z.owner); w.u32(z.token); w.u32(z.elapsed); w.u32(z.draining)
+        w.u32(z.baseline); w.u32(z.previous)
+    }
+    for i in 0u64..d.balance.len() {
+        let bal = d.balance[i]
+        w.u32(bal.len().to_u32())
+        for bi in 0u64..bal.len() { w.u16(bal[bi][0u64]); w.u16(bal[bi][1u64]) }
+    }
+    let rec_len = u64_min(d.n.to_u64(), d.records.len())
+    w.u32(rec_len.to_u32())
+    for i in 0u64..rec_len { w.f32_4(d.records[i]) }
+
+    // Event ring
+    w.u32(s.events.len().to_u32())
+    for i in 0u64..s.events.len() {
+        let ev = s.events[i]
+        w.u32(ev.sequence); w.u32(ev.tick); w.u32(ev.id); w.u32(ev.generation)
+        w.u32(ev.kind); w.u32(ev.source); w.u32(ev.value)
+    }
+    w.buf
+}
+
+pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError } {
+    let r = BinReader.new()
+    let ms = r.take_check(data, 4u64)?
+    if data[ms] != SNAPSHOT_MAGIC[0u64]
+        || data[ms + 1u64] != SNAPSHOT_MAGIC[1u64]
+        || data[ms + 2u64] != SNAPSHOT_MAGIC[2u64]
+        || data[ms + 3u64] != SNAPSHOT_MAGIC[3u64]
+    {
+        fail crowds_err("invalid PECR snapshot magic")
+    }
+    let ver = r.u32(data)?
+    if ver != SNAPSHOT_VERSION {
+        fail crowds_err("unsupported PECR snapshot version ${ver}")
+    }
+
+    let tick = r.u32(data)?
+    let world_seed = r.u32(data)?
+    let cfg_str = r.string(data)?
+    let config = CrowdsConfig.from_json(cfg_str)?
+
+    let max_members = r.u32(data)?.to_u64()
+    let max_groups = r.u32(data)?.to_u64()
+    let max_points = r.u32(data)?.to_u64()
+    if max_members == 0u64 || max_groups == 0u64 || max_points == 0u64 {
+        fail crowds_err("invalid zero capacity in PECR snapshot")
+    }
+    let sequence = r.u32(data)?
+    let token = r.u32(data)?
+    let members_len = r.u32(data)?.to_u64()
+    if members_len == 0u64 || members_len > max_members + 1u64 {
+        fail crowds_err("invalid member table length in PECR snapshot")
+    }
+
+    let ids_len = r.u32(data)?.to_u64()
+    if ids_len >= members_len {
+        fail crowds_err("member id count exceeds member table in PECR snapshot")
+    }
+    let ids = Vec.with_capacity<u32>(ids_len)
+    for _ in 0u64..ids_len {
+        let id = r.u32(data)?
+        if id == 0u32 || id.to_u64() >= members_len {
+            fail crowds_err("out-of-range member id in PECR snapshot")
+        }
+        ids.push(id)
+    }
+
+    let members = Vec.with_capacity<Member>(members_len)
+    for _ in 0u64..members_len { members.push(Member.default()) }
+    let reports = Vec.filled<ContactReport>(members_len, ContactReport.default())
+    let pop_len = r.u32(data)?.to_u64()
+    if pop_len >= members_len {
+        fail crowds_err("populated member count exceeds member table in PECR snapshot")
+    }
+    for _ in 0u64..pop_len {
+        let idx = r.u32(data)?.to_u64()
+        if idx == 0u64 || idx >= members_len {
+            fail crowds_err("out-of-range member slot in PECR snapshot")
+        }
+        let m = Member.default()
+        m.entity_id = r.string(data)?
+        m.actor_key = r.u32(data)?; m.body_kind = r.u32(data)?; m.owner = r.u32(data)?
+        m.partner = r.u32(data)?; m.monitor = r.u32(data)?; m.generation = r.u32(data)?
+        m.group = r.u32(data)?; m.slot = r.u32(data)?; m.role = r.u32(data)?; m.tags = r.u32(data)?
+        m.priority = r.f32(data)?; m.radius = r.f32(data)?; m.half = r.f32(data)?
+        m.pos = r.f32_3(data)?; m.velocity = r.f32_3(data)?; m.accepted = r.f32_3(data)?
+        m.facing = r.f32_3(data)?; m.phase = r.f32(data)?; m.old = r.f32_3(data)?
+        m.status = r.u32(data)?; m.since = r.u32(data)?; m.tick = r.u32(data)?
+        m.target = r.f32_3(data)?; m.wish = r.f32_3(data)?; m.request = r.f32_3(data)?
+        m.correction = r.f32_3(data)?; m.error = r.f32(data)?; m.remaining = r.f32(data)?
+        m.progress = r.f32(data)?; m.last_remaining = r.f32(data)?
+        m.stall = r.u32(data)?; m.reversals = r.u32(data)?; m.reversed = r.u32(data)?
+        m.seen = r.u32(data)?; m.hit = r.u32(data)?; m.near = r.u32_8(data)?
+        m.lost = r.u32(data)?; m.conflicts = r.u32(data)?; m.field = r.u32(data)?
+        m.cell = r.u32(data)?; m.next = r.u32(data)?; m.order = r.u32(data)?
+        m.crossed = r.u32(data)?; m.lane = r.u32(data)?; m.ahead = r.u32(data)?
+        m.columns = r.u32(data)?; m.personal = r.u32(data)?; m.goal = r.f32_3(data)?
+        m.tier = r.u32(data)?; m.enabled = r.u32(data)?; m.sample = r.u32(data)?; m.age = r.u32(data)?
+        m.booking = Booking {
+            point: r.u32(data)?, preferred: r.u32(data)?, priority: r.u32(data)?
+            requested: r.u32(data)?, ttl: r.u32(data)?, rank: r.u32(data)?
+            seat: r.u32(data)?, token: r.u32(data)?, expiry: r.u32(data)?, occupied: r.u32(data)?
+        }
+        m.motion_out = r.f32_4(data)?; m.pose_out = r.f32_4(data)?; m.social_out = r.f32_4(data)?
+        members[idx] = move m
+
+        reports[idx] = ContactReport {
+            tick: r.u32(data)?, flags: r.u32(data)?, normal: r.f32_3(data)?
+            support: r.u32(data)?, blocker: r.u32(data)?, accepted: r.f32_3(data)?
+            hits: r.u32(data)?, total: r.u32(data)?
+        }
+    }
+
+    let groups_len = r.u32(data)?.to_u64()
+    if groups_len == 0u64 || groups_len > max_groups + 1u64 {
+        fail crowds_err("mismatched group table length in PECR snapshot")
+    }
+    let groups = Vec.with_capacity<Group>(groups_len)
+    for _ in 0u64..groups_len {
+        let g = Group.init()
+        g.motor = r.f32_4(data)?; g.carry = r.u32(data)?; g.profile = r.u32(data)?
+        g.volume = r.u32(data)?; g.seed = r.u32(data)?; g.limits = r.f32_4(data)?
+        g.bounds = r.f32_2(data)?; g.weights = r.f32_4(data)?; g.radii = r.f32_4(data)?
+        g.current = r.f32_3(data)?; g.stride = r.u32(data)?; g.style = r.u32(data)?
+        g.tint = r.f32_3(data)?; g.scale = r.f32(data)?; g.seek = r.f32(data)?
+        g.follow = r.u32(data)?; g.interest = r.f32_3(data)?; g.influences = r.f32_4(data)?
+        g.distances = r.f32_4(data)?; g.shape = r.u32(data)?; g.columns = r.u32(data)?
+        g.spacing = r.f32_2(data)?; g.heading = r.f32_3(data)?; g.radius = r.f32(data)?
+        g.arc = r.f32(data)?; g.leader = r.u32(data)?; g.policy = r.u32(data)?
+        g.quorum = r.f32(data)?; g.adaptive = r.u32(data)?; g.switch_cost = r.f32(data)?
+        g.goal = r.f32_3(data)?; g.field = r.u32(data)?; g.active = r.u32(data)?
+        g.paused = r.u32(data)?; g.order = r.u32(data)?; g.changed = r.u32(data)?
+        g.gate = Gate {
+            id: r.u32(data)?, center: r.f32_3(data)?, width: r.f32(data)?, thickness: r.f32(data)?
+            approach: r.f32(data)?, clearance: r.f32(data)?, pitch: r.f32(data)?
+            open: r.u32(data)?, columns: r.u32(data)?
+        }
+        g.largest = r.f32(data)?; g.count = r.u32(data)?; g.crossings = r.u32(data)?
+        g.vacant = r.u32(data)?; g.reassigned = r.u32(data)?; g.checks = r.u32(data)?
+        g.updates = r.u32(data)?; g.overlap = r.f32(data)?; g.overlap_ticks = r.u32(data)?
+        g.soft = r.f32(data)?
+        groups.push(g)
+    }
+
+    let off_len = r.u32(data)?.to_u64()
+    if off_len > max_members * 2u64 { fail crowds_err("excessive offsets in PECR snapshot") }
+    let offsets = Vec.with_capacity<Offset>(off_len)
+    for _ in 0u64..off_len {
+        offsets.push(Offset {
+            group: r.u32(data)?, role: r.u32(data)?, slot: r.u32(data)?, point: r.f32_3(data)?
+        })
+    }
+
+    let points_len = r.u32(data)?.to_u64()
+    if points_len == 0u64 || points_len > max_points + 1u64 {
+        fail crowds_err("invalid interaction point table length in PECR snapshot")
+    }
+    let points = Vec.with_capacity<InteractionPoint>(points_len)
+    for _ in 0u64..points_len { points.push(InteractionPoint.default()) }
+    let pt_len = r.u32(data)?.to_u64()
+    if pt_len >= points_len { fail crowds_err("excessive interaction points in PECR snapshot") }
+    for _ in 0u64..pt_len {
+        let idx = r.u32(data)?.to_u64()
+        if idx == 0u64 || idx >= points_len { fail crowds_err("out-of-range point id in PECR snapshot") }
+        let cap = r.u32(data)?
+        let has_owner = r.bool(data)?
+        let owner_entity = if has_owner { Option<str>.Some(r.string(data)?) } else { Option<str>.None }
+        let owner_key = r.u32(data)?
+        let origin = r.f32_3(data)?
+        let pt_offsets: [[f32; 3]; 8] = [ZERO; 8]
+        for oi in 0u64..8u64 { pt_offsets[oi] = r.f32_3(data)? }
+        points[idx] = InteractionPoint {
+            capacity: cap, owner_entity: move owner_entity, owner_key, origin, offsets: pt_offsets
+            direction: r.f32_3(data)?, wait: r.f32_3(data)?, step: r.f32_3(data)?
+            tolerance: r.f32_2(data)?, closed: r.u32(data)?, tags: r.u32(data)?, aging: r.u32(data)?
+            pos: r.f32_3(data)?, rotation: r.f32_4(data)?, owners: r.u32_8(data)?
+            blocked: r.u32(data)?, invalidations: r.u32(data)?, active: r.u32(data)?
+        }
+    }
+
+    let obs_len = r.u32(data)?.to_u64()
+    if obs_len > MAX_CONFIGURABLE_OBSTACLES { fail crowds_err("excessive obstacles in PECR snapshot") }
+    let obstacles = Vec.with_capacity<ObstacleReg>(obs_len)
+    for _ in 0u64..obs_len {
+        obstacles.push(ObstacleReg {
+            entity_id: r.string(data)?, actor_key: r.u32(data)?, margin: r.f32(data)?, weight: r.f32(data)?
+        })
+    }
+
+    // Planner
+    let p_max_nodes = r.u32(data)?.to_u64()
+    let p_max_edges = r.u32(data)?.to_u64()
+    let p_max_fields = r.u32(data)?.to_u64()
+    let p_exp = r.u32(data)?
+    let planner = Planner.with_capacities(p_max_nodes, p_max_edges, p_max_fields, p_exp)
+    planner.n = r.u32(data)?
+    planner.e = r.u32(data)?
+    if planner.n.to_u64() > p_max_nodes || planner.e.to_u64() > p_max_edges {
+        fail crowds_err("planner graph count exceeds bounds in PECR snapshot")
+    }
+    planner.revision = r.u32(data)?
+    planner.cursor = r.u32(data)?
+    planner.nav = NavProfileInfo {
+        profile: r.u32(data)?, tick: r.u32(data)?, flags: r.u32(data)?
+        cell_count: r.u32(data)?, edge_count: r.u32(data)?, link_count: r.u32(data)?
+        radius: r.f32(data)?, body_height: r.f32(data)?, clearance_radius: r.f32(data)?
+        static_revision: r.u32_8(data)?, live_revision: r.u32_8(data)?
+    }
+    planner.available = r.u32(data)?
+    planner.blocked = r.u32(data)?
+    planner.accepted = r.u32(data)?
+    planner.nodes = Vec.filled<NavNode>(planner.n.to_u64() + 1u64, NavNode.default())
+    for j in 1u64..(planner.n.to_u64() + 1u64) {
+        planner.nodes[j] = NavNode { pos: r.f32_3(data)?, floor: r.u32(data)?, head: r.u32(data)?, valid: r.u32(data)? }
+    }
+    planner.edges = Vec.filled<NavEdge>(planner.e.to_u64() + 1u64, NavEdge.default())
+    for j in 1u64..(planner.e.to_u64() + 1u64) {
+        planner.edges[j] = NavEdge {
+            from: r.u32(data)?, to: r.u32(data)?, cost: r.f32(data)?, width: r.f32(data)?
+            flags: r.u32(data)?, open: r.u32(data)?, next: r.u32(data)?
+            link: r.u32(data)?, blocker: r.u32(data)?, attributes: r.u32(data)?
+        }
+    }
+    let alias_len = r.u32(data)?.to_u64()
+    if alias_len == 0u64 || alias_len > p_max_fields + 1u64 {
+        fail crowds_err("mismatched planner alias length in PECR snapshot")
+    }
+    planner.alias = Vec.with_capacity<u32>(alias_len)
+    for _ in 0u64..alias_len { planner.alias.push(r.u32(data)?) }
+    let active_fields = r.u32(data)?.to_u64()
+    if active_fields > p_max_fields { fail crowds_err("excessive flow fields in PECR snapshot") }
+    for _ in 0u64..active_fields {
+        let k = r.u32(data)?.to_u64()
+        if k == 0u64 || k > p_max_fields { fail crowds_err("out-of-range flow field slot in PECR snapshot") }
+        while planner.fields.len() <= k { planner.fields.push(FlowField.empty()) }
+        let f = FlowField.new(planner.n.to_u64())
+        f.goal = r.u32(data)?; f.profile = r.u32(data)?; f.region_id = r.u32(data)?
+        f.policy = r.u32(data)?; f.allow = r.u32(data)?; f.radius = r.f32(data)?
+        f.budget = r.u32(data)?; f.interval = r.u32(data)?; f.smoothing = r.f32(data)?
+        f.penalty = r.f32(data)?; f.threshold = r.f32(data)?; f.start = r.u32(data)?
+        f.status = r.u32(data)?; f.revision = r.u32(data)?; f.hits = r.u32(data)?
+        f.invalidations = r.u32(data)?; f.expansions = r.u32(data)?; f.work = r.u32(data)?; f.visits = r.u32(data)?
+        for j in 1u64..(planner.n.to_u64() + 1u64) {
+            f.dist[j] = r.f32(data)?; f.link[j] = r.u32(data)?; f.done[j] = r.u8(data)?
+            f.density[j] = r.f32(data)?; f.prior[j] = r.u32(data)?
+        }
+        planner.fields[k] = move f
+    }
+
+    // District
+    let d_max_logical = r.u32(data)?.to_u64()
+    let d_max_ambient = r.u32(data)?.to_u64()
+    let d_max_streams = r.u32(data)?.to_u64()
+    let d_base_id = r.u32(data)?
+    let district = District.with_capacities(d_max_logical, d_max_ambient, d_max_streams, d_base_id)
+    for ri in 0u64..8u64 { district.header[ri] = r.f32_4(data)? }
+    district.n = r.u32(data)?
+    district.ambient = r.u32(data)?
+    district.paused = r.u32(data)?
+    district.integrated = r.u32(data)?
+    district.had_gpu_data = r.bool(data)?
+    let lanes_len = r.u32(data)?.to_u64()
+    if lanes_len > d_max_streams { fail crowds_err("mismatched district lanes length in PECR snapshot") }
+    for _ in 0u64..lanes_len {
+        district.lanes.push(Lane {
+            first: r.u32(data)?, n: r.u32(data)?, columns: r.u32(data)?, created: r.u32(data)?
+            seed: r.u32(data)?, stride: r.u32(data)?, origin: r.f32_3(data)?, heading: r.f32_3(data)?
+            step: r.f32_2(data)?, travel: r.f32(data)?, speed: r.f32_2(data)?, accel: r.f32(data)?
+            radius: r.f32(data)?, tint: r.f32_3(data)?, film_ids: r.bool(data)?, closed: r.u32(data)?
+            stop: r.f32(data)?, revision: r.u32(data)?, changed: r.u32(data)?, replans: r.u32(data)?
+            checked: r.u32(data)?, updated: r.u32(data)?, age: r.u32(data)?, held: r.u32(data)?
+            reached: r.u32(data)?, busiest: r.u32(data)?, least: r.f32(data)?
+        })
+    }
+    let arms_len = r.u32(data)?.to_u64()
+    if arms_len != lanes_len { fail crowds_err("mismatched district arms length in PECR snapshot") }
+    for _ in 0u64..arms_len {
+        district.arms.push(Arm {
+            zone: r.u32(data)?, other: r.u32(data)?, closed: r.u32(data)?, grant: r.u32(data)?
+            trigger: r.f32(data)?, lo: r.f32(data)?, hi: r.f32(data)?
+            entered: r.u32(data)?, exited: r.u32(data)?, grants: r.u32(data)?, demand: r.u32(data)?
+            waiting: r.u32(data)?, oldest: r.u32(data)?, peak: r.u32(data)?, checks: r.u32(data)?
+        })
+    }
+    let zones_len = r.u32(data)?.to_u64()
+    if zones_len > u64_max(d_max_streams / 2u64, 1u64) {
+        fail crowds_err("mismatched district zones length in PECR snapshot")
+    }
+    for _ in 0u64..zones_len {
+        district.zones.push(Zone {
+            pair: r.u32_2(data)?, center: r.f32_3(data)?, clearance: r.f32(data)?, quantum: r.u32(data)?
+            owner: r.u32(data)?, token: r.u32(data)?, elapsed: r.u32(data)?, draining: r.u32(data)?
+            baseline: r.u32(data)?, previous: r.u32(data)?
+        })
+    }
+    for _ in 0u64..lanes_len {
+        let cols = r.u32(data)?.to_u64()
+        if cols > u64_max(d_max_logical, 256u64) {
+            fail crowds_err("column balance exceeds logical budget in PECR snapshot")
+        }
+        let bal = Vec.with_capacity<[u16; 2]>(cols)
+        for _ in 0u64..cols {
+            let b0 = r.u16(data)?; let b1 = r.u16(data)?
+            bal.push([b0, b1])
+        }
+        district.balance.push(move bal)
+    }
+    let rec_len = r.u32(data)?.to_u64()
+    if rec_len > d_max_logical { fail crowds_err("invalid district record length in PECR snapshot") }
+    for _ in 0u64..rec_len { district.records.push(r.f32_4(data)?) }
+
+    let ev_len = r.u32(data)?.to_u64()
+    if ev_len == 0u64 || ev_len > SAFE_MAX_COUNT { fail crowds_err("invalid event ring length in PECR snapshot") }
+    let events = Vec.with_capacity<CrowdEvent>(ev_len)
+    for _ in 0u64..ev_len {
+        events.push(CrowdEvent {
+            sequence: r.u32(data)?, tick: r.u32(data)?, id: r.u32(data)?, generation: r.u32(data)?
+            kind: r.u32(data)?, source: r.u32(data)?, value: r.u32(data)?
+        })
+    }
+    r.finish(data)?
+
+    s.tick = tick
+    s.world_seed = world_seed
+    s.config = move config
+    s.max_members = max_members
+    s.max_groups = max_groups
+    s.max_points = max_points
+    s.sequence = sequence
+    s.token = token
+    s.ids = move ids
+    s.reports = move reports
+    s.members = move members
+    s.groups = move groups
+    s.offsets = move offsets
+    s.points = move points
+    s.obstacles = move obstacles
+    s.planner = move planner
+    s.district = move district
+    s.events = move events
+    s.grid = SpatialGrid.with_capacity(if members_len > 1u64 { members_len - 1u64 } else { 1u64 })
+    steer_rebuild_derived(mut s)
+}
+
+impl pe_plugin.PluginState for CrowdsState {
+    fn snapshot(s: Self) -> Vec<u8> {
+        crowds_snapshot_bytes(s)
+    }
+
+    fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
+        crowds_restore_bytes(mut s, bytes) catch {
+            CrowdsError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+    }
+}
+
+// ============================================================================
+// JSON Argument Extractors & All 40 Psychoscript Commands & Queries
+// ============================================================================
+
+priv fn arg_u32(args: std.json.Value, key: str, def: Option<u32>, lo: u32, hi: u32) -> u32 fails { CrowdsError } {
+    let val = match jget(args, key) {
+        .Some(v) => if v is .Null {
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required integer parameter ${key}") }
+        } else { v }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required integer parameter ${key}") }
+    }
+    let .Some(f) = j_as_f64(val) else { fail crowds_err("${key} must be an integer") }
+    if std.f64.floor(f) != f || f < lo.to_f64() || f > hi.to_f64() {
+        fail crowds_err("${key} must be an integer within [${lo}, ${hi}]")
+    }
+    f.to_u32()
+}
+
+priv fn arg_f32(args: std.json.Value, key: str, def: Option<f32>, lo: f32, hi: f32) -> f32 fails { CrowdsError } {
+    let val = match jget(args, key) {
+        .Some(v) => if v is .Null {
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required numeric parameter ${key}") }
+        } else { v }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required numeric parameter ${key}") }
+    }
+    let .Some(f) = j_as_f64(val) else { fail crowds_err("${key} must be numeric") }
+    if f < lo.to_f64() || f > hi.to_f64() {
+        fail crowds_err("${key} must be within [${lo}, ${hi}]")
+    }
+    canon_f32(f.to_f32())
+}
+
+priv fn arg_bool(args: std.json.Value, key: str, def: bool) -> bool fails { CrowdsError } {
+    let .Some(v) = jget(args, key) else { return def }
+    if v is .Null { return def }
+    let .Some(b) = j_as_bool(v) else { fail crowds_err("${key} must be a boolean") }
+    b
+}
+
+priv fn arg_opt_str(args: std.json.Value, key: str) -> Option<str> fails { CrowdsError } {
+    let .Some(v) = jget(args, key) else { return .None }
+    if v is .Null { return .None }
+    let .Some(s) = j_as_str(v) else { fail crowds_err("${key} must be a string or null") }
+    .Some(move s)
+}
+
+priv fn arg_vec2(args: std.json.Value, key: str, def: Option<[f32; 2]>, lo: f32, hi: f32) -> [f32; 2] fails { CrowdsError } {
+    let val = match jget(args, key) {
+        .Some(v) => if v is .Null {
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+        } else { v }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+    }
+    match val {
+        .List { items } => {
+            if items.len() != 2u64 { fail crowds_err("${key} must have 2 elements") }
+            let out: [f32; 2] = [0.0f32; 2]
+            for i in 0u64..2u64 {
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be numeric") }
+                if f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] out of range") }
+                out[i] = canon_f32(f.to_f32())
+            }
+            out
+        }
+        _ => fail crowds_err("${key} must be a 2-element array")
+    }
+}
+
+priv fn arg_vec3(args: std.json.Value, key: str, def: Option<[f32; 3]>, lo: f32, hi: f32) -> [f32; 3] fails { CrowdsError } {
+    let val = match jget(args, key) {
+        .Some(v) => if v is .Null {
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+        } else { v }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+    }
+    match val {
+        .List { items } => {
+            if items.len() != 3u64 { fail crowds_err("${key} must have 3 elements") }
+            let out: [f32; 3] = ZERO
+            for i in 0u64..3u64 {
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be numeric") }
+                if f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] out of range") }
+                out[i] = canon_f32(f.to_f32())
+            }
+            out
+        }
+        _ => fail crowds_err("${key} must be a 3-element array")
+    }
+}
+
+priv fn arg_vec4(args: std.json.Value, key: str, def: Option<[f32; 4]>, lo: f32, hi: f32) -> [f32; 4] fails { CrowdsError } {
+    let val = match jget(args, key) {
+        .Some(v) => if v is .Null {
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+        } else { v }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+    }
+    match val {
+        .List { items } => {
+            if items.len() != 4u64 { fail crowds_err("${key} must have 4 elements") }
+            let out: [f32; 4] = [0.0f32; 4]
+            for i in 0u64..4u64 {
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be numeric") }
+                if f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] out of range") }
+                out[i] = canon_f32(f.to_f32())
+            }
+            out
+        }
+        _ => fail crowds_err("${key} must be a 4-element array")
+    }
+}
+
+priv fn arg_vec3_list(args: std.json.Value, key: str, min_len: u64, max_len: u64) -> Vec<[f32; 3]> fails { CrowdsError } {
+    let .Some(val) = jget(args, key) else { fail crowds_err("missing ${key}") }
+    match val {
+        .List { items } => {
+            if items.len() < min_len || items.len() > max_len {
+                fail crowds_err("${key} must have ${min_len}..=${max_len} vec3 entries")
+            }
+            let out = Vec.with_capacity<[f32; 3]>(items.len())
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: sub_items } => {
+                        if sub_items.len() != 3u64 { fail crowds_err("${key}[${i}] must be [x,y,z]") }
+                        let p = ZERO
+                        for j in 0u64..3u64 {
+                            let .Some(x) = j_as_f64(sub_items[j]) else { fail crowds_err("${key}[${i}][${j}] non-numeric") }
+                            if std.f64.abs(x) > 100_000.0 { fail crowds_err("${key}[${i}][${j}] out of bounds") }
+                            p[j] = canon_f32(x.to_f32())
+                        }
+                        out.push(p)
+                    }
+                    _ => fail crowds_err("${key}[${i}] must be [x,y,z]")
+                }
+            }
+            out
+        }
+        _ => fail crowds_err("${key} must be an array")
+    }
+}
+
+priv fn arg_vec4_list(args: std.json.Value, key: str, min_len: u64, max_len: u64) -> Vec<[f32; 4]> fails { CrowdsError } {
+    let .Some(val) = jget(args, key) else { fail crowds_err("missing ${key}") }
+    match val {
+        .List { items } => {
+            if items.len() < min_len || items.len() > max_len {
+                fail crowds_err("${key} must have ${min_len}..=${max_len} vec4 entries")
+            }
+            let out = Vec.with_capacity<[f32; 4]>(items.len())
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: sub_items } => {
+                        if sub_items.len() != 4u64 { fail crowds_err("${key}[${i}] must be [a,b,c,d]") }
+                        let r: [f32; 4] = [0.0f32; 4]
+                        for j in 0u64..4u64 {
+                            let .Some(x) = j_as_f64(sub_items[j]) else { fail crowds_err("${key}[${i}][${j}] non-numeric") }
+                            r[j] = canon_f32(x.to_f32())
+                        }
+                        out.push(r)
+                    }
+                    _ => fail crowds_err("${key}[${i}] must be [a,b,c,d]")
+                }
+            }
+            out
+        }
+        _ => fail crowds_err("${key} must be an array")
+    }
+}
+
+priv fn arg_u32_list(args: std.json.Value, key: str, max_len: u64) -> Vec<u32> fails { CrowdsError } {
+    let .Some(val) = jget(args, key) else { return Vec.new<u32>() }
+    if val is .Null { return Vec.new<u32>() }
+    match val {
+        .List { items } => {
+            if items.len() > max_len { fail crowds_err("${key} exceeds max length ${max_len}") }
+            let out = Vec.with_capacity<u32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be u32") }
+                if std.f64.floor(f) != f || f < 0.0 || f > U32_MAX.to_f64() {
+                    fail crowds_err("${key}[${i}] must be u32")
+                }
+                out.push(f.to_u32())
+            }
+            out
+        }
+        _ => fail crowds_err("${key} must be an integer array")
+    }
+}
+
+pub fn ack_to_json(res: Ack, tick: u32) -> std.json.Value {
+    let code: u32 = 0u32
+    let detail: u32 = 0u32
+    match res {
+        .Ok { detail: d } => { code = 0u32; detail = d }
+        .Err { code: c, detail: d } => { code = c; detail = d }
+    }
+    let o = JObj.new()
+    o.put("accepted", jbool(code == 0u32))
+    o.put("code", ju32(code))
+    o.put("detail", ju32(detail))
+    o.put("tick", ju32(tick))
+    o.build()
+}
+
+@deterministic
+@overflow(wrap)
+priv fn next_order(o: u32) -> u32 {
+    let n = o + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn CrowdsState.handle_join_or_replace(
+    mut s: CrowdsState,
+    id: u64,
+    generation: u32,
+    group: u32,
+    req_slot: u32,
+    replace: bool,
+    physics: CrowdPhysicsWorld,
+) -> Ack {
+    if id == 0u64 || id >= s.members.len() { return ack_err(1u32, id.to_u32()) }
+    let prev = s.members[id].duplicate()
+    if replace {
+        if prev.owner == 2u32 { return ack_err(1u32, id.to_u32()) }
+        if prev.actor_key == 0u32 || prev.generation >= generation {
+            return ack_err(2u32, prev.generation)
+        }
+    } else {
+        let chk = s.check_member_active(id, generation)
+        if chk is .Err { code, detail } { return ack_err(code, detail) }
+    }
+
+    let slot: u32 = 0u32
+    if group != 0u32 {
+        s.ensure_group(group.to_u64())
+        let seats = Vec.new<u32>()
+        for idx in 0u64..s.ids.len() {
+            let i = s.ids[idx].to_u64()
+            let m = s.members[i]
+            if m.enabled != 0u32 && m.group == group && i != id && m.slot != 0u32 {
+                seats.push(m.slot)
+            }
+        }
+        slot = req_slot
+        if slot == 0u32 {
+            let prev_taken: bool = false
+            for k in 0u64..seats.len() { if seats[k] == prev.slot { prev_taken = true; break } }
+            if prev.group == group && prev.slot != 0u32 && !prev_taken {
+                slot = prev.slot
+            } else {
+                let cand: u32 = 1u32
+                while cand.to_u64() <= s.max_members {
+                    let taken: bool = false
+                    for k in 0u64..seats.len() { if seats[k] == cand { taken = true; break } }
+                    if !taken { slot = cand; break }
+                    cand += 1u32
+                }
+            }
+        }
+        let slot_taken: bool = false
+        for k in 0u64..seats.len() { if seats[k] == slot { slot_taken = true; break } }
+        if slot == 0u32 || slot_taken { return ack_err(8u32, slot) }
+        if s.groups[group.to_u64()].shape >= 8u32 {
+            let has_off: bool = false
+            for oi in 0u64..s.offsets.len() {
+                if s.offsets[oi].group == group && s.offsets[oi].slot == slot { has_off = true; break }
+            }
+            if !has_off { return ack_err(9u32, slot) }
+        }
+    }
+
+    if replace {
+        let .Some(pose) = physics.pose(prev.entity_id) else { return ack_err(1u32, id.to_u32()) }
+        if !pose.enabled { return ack_err(1u32, id.to_u32()) }
+        service_release(mut s, id, 5u32)
+        let f = forward(pose.rotation)
+        let nm = Member.default()
+        nm.entity_id = prev.entity_id
+        nm.actor_key = prev.actor_key
+        nm.body_kind = prev.body_kind
+        nm.owner = prev.owner
+        nm.partner = prev.partner
+        nm.monitor = prev.monitor
+        nm.generation = generation
+        nm.role = prev.role
+        nm.tags = prev.tags
+        nm.priority = prev.priority
+        nm.radius = prev.radius
+        nm.half = prev.half
+        nm.enabled = 1u32
+        nm.pos = pose.translation
+        nm.old = pose.translation
+        nm.facing = f
+        nm.pose_out = canon_row([f[0u64], f[1u64], f[2u64], 0.0f32])
+        s.members[id] = move nm
+    } else if group == 0u32 {
+        service_release(mut s, id, 5u32)
+    }
+
+    s.members[id].order = 0u32
+    s.members[id].field = 0u32
+    s.members[id].cell = 0u32
+    s.members[id].next = 0u32
+    s.members[id].stall = 0u32
+    s.members[id].crossed = 0u32
+    s.members[id].group = group
+    s.members[id].slot = slot
+    if group == 0u32 { s.set_member_status(id, STATUS_IDLE) }
+    s.recensus()
+    ack_ok(group)
+}
+
+/// Dispatches all 26 Psychoscript runtime commands (`sim.rs::execute_command`).
+pub fn CrowdsState.execute_command(
+    mut s: CrowdsState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    physics: CrowdPhysicsWorld,
+    surfaces: [WalkSurfaceProfileView],
+) -> std.json.Value fails { CrowdsError } {
+    s.tick = tick
+    let max_g = s.max_groups.to_u32()
+    let max_m = s.max_members.to_u32()
+    let max_f = s.planner.max_fields.to_u32()
+    let max_p = s.max_points.to_u32()
+    let max_s = s.district.max_streams.to_u32()
+    let max_c = s.planner.max_nodes.to_u32()
+    let max_e = s.planner.max_edges.to_u32()
+    let max_l = s.district.max_logical.to_u32()
+    let max_a = s.district.max_ambient.to_u32()
+
+    let ans: Ack = if method == "motor" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        let step_h = arg_f32(args, "stepHeight", .Some(0.3f32), 0.0f32, 2.0f32)?
+        let snap = arg_f32(args, "snapDistance", .Some(0.26f32), 0.0f32, 2.0f32)?
+        let slope = arg_f32(args, "slope", .Some(50.0f32), 0.0f32, 89.0f32)?
+        let slides = arg_u32(args, "slides", .Some(5u32), 1u32, 8u32)?
+        let carry = arg_bool(args, "carry", true)?
+        s.ensure_group(gi)
+        s.groups[gi].motor = [step_h, snap, slope, slides.to_f32()]
+        s.groups[gi].carry = if carry { 1u32 } else { 0u32 }
+        ack_ok(s.groups[gi].carry)
+    } else if method == "configure" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        let volume = arg_bool(args, "volume", false)?
+        let profile = arg_u32(args, "profile", .Some(1u32), 1u32, U32_MAX)?
+        let limits = arg_vec4(args, "limits", .Some([1.6f32, 5.0f32, 6.0f32, 0.08f32]), 0.001f32, 300.0f32)?
+        let bounds = arg_vec2(args, "bounds", .Some([-9999.0f32, 9999.0f32]), -100_000.0f32, 100_000.0f32)?
+        let weights = arg_vec4(args, "weights", .Some([0.38f32, 0.0f32, 0.0f32, 0.84f32]), 0.0f32, 10.0f32)?
+        let radii = arg_vec4(args, "radii", .Some([0.12f32, 2.6f32, 1.05f32, 1.2f32]), 0.0f32, 20.0f32)?
+        let current = arg_vec3(args, "current", .Some(ZERO), -100_000.0f32, 100_000.0f32)?
+        let seed = arg_u32(args, "seed", .Some(73u32), 0u32, U32_MAX)?
+        let stride = arg_u32(args, "stride", .Some(1u32), 1u32, 16u32)?
+        let style = arg_u32(args, "style", .Some(0u32), 0u32, 7u32)?
+        let tint = arg_vec3(args, "tint", .Some([0.18f32, 0.36f32, 0.72f32]), 0.0f32, 4.0f32)?
+        let scale = arg_f32(args, "scale", .Some(1.0f32), 0.02f32, 30.0f32)?
+        if bounds[0u64] >= bounds[1u64] || radii[1u64] < 0.05f32 {
+            ack_err(4u32, 0u32)
+        } else {
+            s.ensure_group(gi)
+            s.groups[gi].profile = profile
+            s.groups[gi].volume = if volume { 1u32 } else { 0u32 }
+            s.groups[gi].seed = seed
+            s.groups[gi].limits = limits
+            s.groups[gi].bounds = bounds
+            s.groups[gi].current = current
+            s.groups[gi].stride = stride
+            s.groups[gi].style = style
+            s.groups[gi].tint = tint
+            s.groups[gi].scale = scale
+            s.groups[gi].radii = radii
+            s.groups[gi].weights = weights
+            s.groups[gi].changed = s.tick
+            ack_ok(profile)
+        }
+    } else if method == "steering" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        let seek = arg_f32(args, "seek", .Some(1.0f32), 0.0f32, 8.0f32)?
+        let follow = arg_u32(args, "follow", .Some(0u32), 0u32, max_m)?
+        let interest = arg_vec3(args, "interest", .Some(ZERO), -100_000.0f32, 100_000.0f32)?
+        let influences = arg_vec4(args, "influences", .Some([0.0f32; 4]), -10.0f32, 10.0f32)?
+        let distances = arg_vec4(args, "distances", .Some([5.0f32, 1.0f32, 2.0f32, 2.0f32]), 0.001f32, 200.0f32)?
+        let weights = arg_vec4(args, "weights", .Some([0.38f32, 0.0f32, 0.0f32, 0.84f32]), 0.0f32, 10.0f32)?
+        let radii = arg_vec4(args, "radii", .Some([0.12f32, 2.6f32, 1.05f32, 1.2f32]), 0.0f32, 20.0f32)?
+        s.ensure_group(gi)
+        s.groups[gi].weights = weights
+        s.groups[gi].radii = radii
+        s.groups[gi].influences = influences
+        s.groups[gi].distances = distances
+        s.groups[gi].interest = interest
+        s.groups[gi].follow = follow
+        s.groups[gi].seek = seek
+        s.groups[gi].changed = s.tick
+        ack_ok(follow)
+    } else if method == "formation" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        let shape = arg_u32(args, "shape", .Some(1u32), 0u32, 9u32)?
+        let columns = arg_u32(args, "columns", .Some(1u32), 1u32, max_m)?
+        let spacing = arg_vec2(args, "spacing", .Some([1.2f32, 1.5f32]), 0.01f32, 100.0f32)?
+        let facing = arg_vec2(args, "facing", .Some([0.0f32, 1.0f32]), -1.0f32, 1.0f32)?
+        let radius = arg_f32(args, "radius", .Some(3.0f32), 0.02f32, 500.0f32)?
+        let arc = arg_f32(args, "arc", .Some(pe_math.PI_F32), 0.01f32, 6.284f32)?
+        let leader = arg_u32(args, "leader", .Some(0u32), 0u32, max_m)?
+        let policy = arg_u32(args, "policy", .Some(0u32), 0u32, 2u32)?
+        let quorum = arg_f32(args, "quorum", .Some(1.0f32), 0.0f32, 1.0f32)?
+        let adaptive = arg_bool(args, "adaptive", true)?
+        let switch_cost = arg_f32(args, "switchCost", .Some(2.0f32), 0.0f32, 500.0f32)?
+        formation_edit(mut s, gi, shape, columns, spacing, facing, radius, arc, leader, policy, quorum, adaptive, switch_cost)
+    } else if method == "offsets" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        let first = arg_u32(args, "first", .None, 1u32, max_m)?.to_u64()
+        let count = arg_u32(args, "count", .None, 1u32, max_m)?.to_u64()
+        let list_cap = u64_max(max_m.to_u64(), 16u64)
+        let points = arg_vec3_list(args, "points", count, list_cap)?
+        let roles = arg_u32_list(args, "roles", list_cap)?
+        formation_set_offsets(mut s, gi, first, count, points.view_of(), roles.view_of())
+    } else if method == "gate" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        let id = arg_u32(args, "id", .Some(1u32), 1u32, 65_535u32)?
+        let center = arg_vec3(args, "center", .None, -100_000.0f32, 100_000.0f32)?
+        let width = arg_f32(args, "width", .None, 0.02f32, 500.0f32)?
+        let thickness = arg_f32(args, "thickness", .Some(0.6f32), 0.01f32, 200.0f32)?
+        let approach = arg_f32(args, "approach", .Some(6.0f32), 0.3f32, 200.0f32)?
+        let clearance = arg_f32(args, "clearance", .Some(0.045f32), 0.0f32, 2.0f32)?
+        let pitch = arg_f32(args, "pitch", .Some(0.9f32), 0.1f32, 20.0f32)?
+        let open = arg_bool(args, "open", true)?
+        let enabled = arg_bool(args, "enabled", true)?
+        formation_edit_gate(mut s, gi, id, center, width, thickness, approach, clearance, pitch, open, enabled)
+    } else if method == "move" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        let goal = arg_vec3(args, "destination", .None, -100_000.0f32, 100_000.0f32)?
+        let field = arg_u32(args, "field", .Some(0u32), 0u32, max_f)?.to_u64()
+        let stamp = arg_u32(args, "stamp", .Some(0u32), 0u32, U32_MAX)?
+        s.ensure_group(gi)
+        let g = s.groups[gi]
+        if g.volume != 0u32 && (goal[1u64] < g.bounds[0u64] || goal[1u64] > g.bounds[1u64]) {
+            ack_err(4u32, gi.to_u32())
+        } else if field != 0u64 && !s.planner.compatible(field, g.profile) {
+            ack_err(5u32, field.to_u32())
+        } else if stamp != 0u32 && stamp <= g.order {
+            if stamp == g.order { ack_ok(g.order) } else { ack_err(3u32, g.order) }
+        } else {
+            s.groups[gi].goal = goal
+            s.groups[gi].field = field.to_u32()
+            s.groups[gi].active = 1u32
+            s.groups[gi].order = if stamp == 0u32 { next_order(s.groups[gi].order) } else { stamp }
+            s.groups[gi].crossings = 0u32
+            s.groups[gi].changed = s.tick
+            ack_ok(s.groups[gi].order)
+        }
+    } else if method == "stop" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        s.ensure_group(gi)
+        s.groups[gi].active = 0u32
+        s.groups[gi].order = next_order(s.groups[gi].order)
+        s.groups[gi].crossings = 0u32
+        s.groups[gi].changed = s.tick
+        ack_ok(s.groups[gi].order)
+    } else if method == "pause" {
+        let gi = arg_u32(args, "group", .Some(0u32), 0u32, max_g)?.to_u64()
+        let paused: u32 = if arg_bool(args, "paused", true)? { 1u32 } else { 0u32 }
+        if gi == 0u64 {
+            s.district.pause(paused)
+        } else {
+            s.ensure_group(gi)
+            s.groups[gi].paused = paused
+            s.groups[gi].changed = s.tick
+        }
+        ack_ok(paused)
+    } else if method == "goal" {
+        let id = arg_u32(args, "id", .None, 1u32, max_m)?.to_u64()
+        let generation = arg_u32(args, "generation", .Some(1u32), 1u32, U32_MAX)?
+        let dest = arg_vec3(args, "destination", .None, -100_000.0f32, 100_000.0f32)?
+        let enabled: u32 = if arg_bool(args, "enabled", true)? { 1u32 } else { 0u32 }
+        match s.check_member_active(id, generation) {
+            .Err { code, detail } => ack_err(code, detail)
+            .Ok { .. } => {
+                s.members[id].order = 0u32
+                s.members[id].field = 0u32
+                s.members[id].cell = 0u32
+                s.members[id].next = 0u32
+                s.members[id].stall = 0u32
+                s.members[id].goal = dest
+                s.members[id].personal = enabled
+                ack_ok(enabled)
+            }
+        }
+    } else if method == "join" || method == "replace" {
+        let replace = method == "replace"
+        let id = arg_u32(args, "id", .None, 1u32, max_m)?.to_u64()
+        let generation = arg_u32(args, "generation", .Some(1u32), 1u32, U32_MAX)?
+        let group = if replace {
+            arg_u32(args, "group", .None, 1u32, max_g)?
+        } else {
+            arg_u32(args, "group", .Some(0u32), 0u32, max_g)?
+        }
+        let req_slot = arg_u32(args, "slot", .Some(0u32), 0u32, max_m)?
+        s.handle_join_or_replace(id, generation, group, req_slot, replace, physics)
+    } else if method == "interactionPoint" {
+        let point = arg_u32(args, "point", .None, 1u32, max_p)?.to_u64()
+        let capacity = arg_u32(args, "capacity", .None, 1u32, 8u32)?.to_u64()
+        let owner = arg_opt_str(args, "owner")?
+        let origin = arg_vec3(args, "origin", .None, -100_000.0f32, 100_000.0f32)?
+        let raw_offs = arg_vec3_list(args, "offsets", capacity, 8u64)?
+        let offsets: [[f32; 3]; 8] = [ZERO; 8]
+        for i in 0u64..raw_offs.len() { offsets[i] = raw_offs[i] }
+        let facing = arg_vec2(args, "facing", .Some([0.0f32, 1.0f32]), -1.0f32, 1.0f32)?
+        let wait = arg_vec3(args, "wait", .Some([0.0f32, 0.0f32, -1.0f32]), -100_000.0f32, 100_000.0f32)?
+        let step_v = arg_vec3(args, "step", .Some([0.0f32, 0.0f32, -1.0f32]), -100_000.0f32, 100_000.0f32)?
+        let tolerances = arg_vec2(args, "tolerances", .Some([0.12f32, 0.2f32]), 0.001f32, 4.0f32)?
+        let closed = arg_u32(args, "closed", .Some(0u32), 0u32, 255u32)?
+        let tags = arg_u32(args, "tags", .Some(0u32), 0u32, U32_MAX)?
+        let aging = arg_u32(args, "aging", .Some(120u32), 1u32, 36_000u32)?
+        service_edit_point(mut s, physics, point, capacity, owner, origin, offsets, facing, wait, step_v, tolerances, closed, tags, aging)
+    } else if method == "reserve" {
+        let id = arg_u32(args, "id", .None, 1u32, max_m)?.to_u64()
+        let generation = arg_u32(args, "generation", .Some(1u32), 1u32, U32_MAX)?
+        let point = arg_u32(args, "point", .None, 1u32, max_p)?.to_u64()
+        let slot = arg_u32(args, "slot", .Some(0u32), 0u32, 8u32)?
+        let priority = arg_u32(args, "priority", .Some(0u32), 0u32, 255u32)?
+        let ttl = arg_u32(args, "ttl", .Some(1800u32), 1u32, 360_000u32)?
+        service_reserve(mut s, id, generation, point, slot, priority, ttl)
+    } else if method == "release" {
+        let id = arg_u32(args, "id", .None, 1u32, max_m)?.to_u64()
+        let generation = arg_u32(args, "generation", .Some(1u32), 1u32, U32_MAX)?
+        let token = arg_u32(args, "token", .None, 0u32, U32_MAX)?
+        service_release_cmd(mut s, id, generation, token)
+    } else if method == "surface" {
+        let index = arg_u32(args, "index", .Some(0u32), 0u32, SAFE_MAX_U32)?.to_u64()
+        let ignore = arg_opt_str(args, "ignore")?
+        let baked = arg_bool(args, "baked", false)?
+        if index < surfaces.len() {
+            s.planner.import_surface_profile(surfaces[index], s.tick, ignore, baked)
+        } else {
+            ack_err(17u32, index.to_u32())
+        }
+    } else if method == "nodes" {
+        let first = arg_u32(args, "first", .None, 1u32, max_c)?.to_u64()
+        let count = arg_u32(args, "count", .None, 1u32, max_c)?.to_u64()
+        let list_cap = u64_max(max_c.to_u64(), 32u64)
+        let points = arg_vec3_list(args, "points", count, list_cap)?
+        let floors = arg_u32_list(args, "floors", list_cap)?
+        s.planner.set_nodes(first, count, points.view_of(), floors.view_of(), s.tick)
+    } else if method == "links" {
+        let first = arg_u32(args, "first", .None, 1u32, max_e)?.to_u64()
+        let count = arg_u32(args, "count", .None, 1u32, max_e)?.to_u64()
+        let list_cap = u64_max(max_e.to_u64(), 32u64)
+        let rows = arg_vec4_list(args, "rows", count, list_cap)?
+        let flags = arg_u32_list(args, "flags", list_cap)?
+        s.planner.set_links(first, count, rows.view_of(), flags.view_of(), s.tick)
+    } else if method == "link" {
+        let id = arg_u32(args, "id", .None, 1u32, max_e)?.to_u64()
+        let open = arg_bool(args, "open", true)?
+        s.planner.set_link_open(id, open, s.tick)
+    } else if method == "flowField" {
+        let field = arg_u32(args, "field", .None, 1u32, max_f)?.to_u64()
+        let goal = arg_u32(args, "goal", .None, 1u32, max_c)?.to_u64()
+        let profile = arg_u32(args, "profile", .Some(1u32), 1u32, U32_MAX)?
+        let radius = arg_f32(args, "radius", .Some(0.3f32), 0.01f32, 20.0f32)?
+        let region_id = arg_u32(args, "region", .Some(0u32), 0u32, 65_535u32)?
+        let policy = arg_u32(args, "policy", .Some(0u32), 0u32, 65_535u32)?
+        let allow = arg_u32(args, "allow", .Some(U32_MAX), 0u32, U32_MAX)?
+        let budget = arg_u32(args, "budget", .Some(8u32), 1u32, SAFE_MAX_U32)?
+        let interval = arg_u32(args, "interval", .Some(0u32), 0u32, 3600u32)?
+        let smoothing = arg_f32(args, "smoothing", .Some(0.4f32), 0.0f32, 1.0f32)?
+        let penalty = arg_f32(args, "penalty", .Some(0.0f32), 0.0f32, 50.0f32)?
+        let threshold = arg_f32(args, "threshold", .Some(0.12f32), 0.0f32, 50.0f32)?
+        s.planner.configure_flow_field(field, goal, profile, radius, region_id, policy, allow, budget, interval, smoothing, penalty, threshold, s.tick)
+    } else if method == "stream" {
+        let film_ids = arg_bool(args, "filmIds", false)?
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        let count = arg_u32(args, "count", .None, 1u32, max_l)?
+        let columns = arg_u32(args, "columns", .None, 1u32, count)?
+        let origin = arg_vec3(args, "origin", .None, -100_000.0f32, 100_000.0f32)?
+        let direction = arg_vec3(args, "direction", .Some(Z_AXIS), -100_000.0f32, 100_000.0f32)?
+        let spacing = arg_vec2(args, "spacing", .Some([1.4f32, 1.55f32]), 0.1f32, 80.0f32)?
+        let distance = arg_f32(args, "distance", .Some(30.0f32), 1.0f32, 10_000.0f32)?
+        let speed = arg_vec2(args, "speed", .Some([1.2f32, 1.85f32]), 0.1f32, 12.0f32)?
+        let accel = arg_f32(args, "acceleration", .Some(2.6f32), 0.1f32, 30.0f32)?
+        let radius = arg_f32(args, "radius", .Some(0.28f32), 0.06f32, 2.0f32)?
+        let stride = arg_u32(args, "stride", .Some(1u32), 1u32, 16u32)?
+        let seed = arg_u32(args, "seed", .Some(73u32), 0u32, U32_MAX)?
+        let tint = arg_vec3(args, "tint", .Some([0.48f32, 0.18f32, 0.1f32]), 0.0f32, 4.0f32)?
+        s.district.add_stream(stream, count, columns, origin, direction, spacing, distance, speed, accel, radius, stride, seed, tint, film_ids, s.tick)
+    } else if method == "audience" {
+        let film_ids = arg_bool(args, "filmIds", false)?
+        let count = arg_u32(args, "count", .Some(0u32), 0u32, max_a)?
+        let columns = arg_u32(args, "columns", .Some(100u32), 1u32, SAFE_MAX_U32)?
+        let origin = arg_vec3(args, "origin", .None, -100_000.0f32, 100_000.0f32)?
+        let step = arg_vec3(args, "step", .Some([1.0f32, 0.0f32, 1.0f32]), -100_000.0f32, 100_000.0f32)?
+        let tint = arg_vec3(args, "tint", .Some([0.39f32, 0.18f32, 0.07f32]), 0.0f32, 4.0f32)?
+        let seated = arg_bool(args, "seated", true)?
+        s.district.set_audience(count, columns, origin, step, tint, seated, film_ids)
+    } else if method == "junction" {
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        let other = arg_u32(args, "other", .None, 1u32, max_s)?.to_u64()
+        let quantum = arg_u32(args, "quantum", .Some(180u32), 1u32, 3600u32)?
+        let clearance = arg_f32(args, "clearance", .Some(0.12f32), 0.04f32, 10.0f32)?
+        s.district.connect_junction(stream, other, quantum, clearance, s.tick)
+    } else if method == "admission" {
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        let open = arg_bool(args, "open", true)?
+        s.district.set_admission(stream, open, s.tick)
+    } else if method == "barrier" {
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        let distance = arg_f32(args, "distance", .None, 0.0f32, 10_000.0f32)?
+        let closed = arg_bool(args, "closed", true)?
+        s.district.set_barrier(stream, distance, closed, s.tick)
+    } else if method == "redirect" {
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        let min_id = s.district.base_id
+        let max_id = u32_sat_sub(u32_sat_add(min_id, max_l), 1u32)
+        let id = arg_u32(args, "id", .None, min_id, max_id)?
+        let distance = arg_f32(args, "distance", .None, -10_000.0f32, 10_000.0f32)?
+        s.district.redirect(stream, id, distance)
+    } else {
+        fail crowds_err("unknown plugin command crowds.${method}")
+    }
+
+    if ans.is_ok()
+        && (method == "move" || method == "formation" || method == "gate"
+            || method == "join" || method == "replace" || method == "goal")
+    {
+        formation_schedule(mut s)
+    }
+    ack_to_json(ans, s.tick)
+}
+
+/// Dispatches all 14 Psychoscript read-only queries (`sim.rs::execute_query`).
+pub fn CrowdsState.execute_query(s: CrowdsState, method: str, args: std.json.Value) -> std.json.Value fails { CrowdsError } {
+    let max_g = s.max_groups.to_u32()
+    let max_m = s.max_members.to_u32()
+    let max_f = s.planner.max_fields.to_u32()
+    let max_p = s.max_points.to_u32()
+    let max_s = s.district.max_streams.to_u32()
+    let max_c = s.planner.max_nodes.to_u32()
+    let max_e = s.planner.max_edges.to_u32()
+    let max_l = s.district.max_logical.to_u32()
+
+    if method == "controller" {
+        let id = arg_u32(args, "id", .None, 1u32, max_m)?.to_u64()
+        return controller_inspect(s, id)
+    } else if method == "surfaceInfo" {
+        return s.planner.query_surface_info()
+    } else if method == "edge" {
+        let id = arg_u32(args, "id", .None, 1u32, max_e)?.to_u64()
+        return s.planner.query_edge(id)
+    } else if method == "flowCell" {
+        let field = arg_u32(args, "field", .None, 1u32, max_f)?.to_u64()
+        let id = arg_u32(args, "id", .None, 1u32, max_c)?.to_u64()
+        return s.planner.query_flow_cell(field, id)
+    } else if method == "planner" {
+        let field = arg_u32(args, "field", .None, 1u32, max_f)?.to_u64()
+        return s.planner.query_planner(field, s.groups.view_of(), s.tick)
+    } else if method == "trace" {
+        let id = arg_u32(args, "id", .None, 1u32, max_m)?.to_u64()
+        return inspect_trace(s, id)
+    } else if method == "inspect" {
+        let gi = arg_u32(args, "group", .None, 1u32, max_g)?.to_u64()
+        return inspect_group(s, gi)
+    } else if method == "queue" {
+        let point = arg_u32(args, "point", .None, 1u32, max_p)?.to_u64()
+        let offset = arg_u32(args, "offset", .Some(0u32), 0u32, max_m)?
+        return service_inspect_queue(s, point, offset)
+    } else if method == "events" {
+        let after = arg_u32(args, "after", .Some(0u32), 0u32, U32_MAX)?
+        return inspect_events(s, after)
+    } else if method == "page" {
+        let first = arg_u32(args, "first", .Some(1u32), 1u32, max_m)?.to_u64()
+        return inspect_page(s, first)
+    } else if method == "density" {
+        let center = arg_vec3(args, "center", .None, -100_000.0f32, 100_000.0f32)?
+        let radii = arg_vec3(args, "radii", .Some([1.0f32, 1.0f32, 1.0f32]), 0.01f32, 10_000.0f32)?
+        let volume = arg_bool(args, "volume", false)?
+        let group = arg_u32(args, "group", .Some(0u32), 0u32, max_g)?
+        return inspect_density(s, center, radii, volume, group)
+    } else if method == "crossing" {
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        return s.district.query_crossing(stream, s.tick)
+    } else if method == "population" {
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        return s.district.query_population(stream, s.tick)
+    } else if method == "pedestrians" {
+        let stream = arg_u32(args, "stream", .Some(1u32), 1u32, max_s)?.to_u64()
+        let offset = arg_u32(args, "offset", .Some(0u32), 0u32, u32_sat_sub(max_l, 1u32))?
+        return s.district.query_pedestrians(stream, offset, s.tick)
+    }
+    fail crowds_err("unknown plugin query crowds.${method}")
+}
+
+/// Complete list of all 40 Psychoscript methods (26 commands + 14 queries) matching `sim.rs::script_schema`.
+pub const SCRIPT_COMMANDS: [str; 26] = [
+    "motor", "configure", "steering", "formation", "offsets", "gate", "move", "stop",
+    "pause", "goal", "join", "replace", "interactionPoint", "reserve", "release", "surface",
+    "nodes", "links", "link", "flowField", "stream", "audience", "junction", "admission",
+    "barrier", "redirect",
+]
+
+pub const SCRIPT_QUERIES: [str; 14] = [
+    "controller", "surfaceInfo", "edge", "flowCell", "planner", "trace", "inspect",
+    "queue", "events", "page", "density", "crossing", "population", "pedestrians",
+]
+
+// ============================================================================
+// `CrowdsSimPlugin`: `pe_plugin.SimPlugin<CrowdsState>` Implementation
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CrowdsSimPlugin {}
+
+/// Level transition carry matching `sim.rs::CrowdsPlugin::carry`.
+pub fn crowds_carry(
+    src: CrowdsState,
+    mut dst: CrowdsState,
+    carry_all: bool,
+    carried_entities: [str],
+) {
+    if carry_all {
+        let shared_groups = u64_min(src.groups.len(), dst.max_groups + 1u64)
+        while dst.groups.len() < shared_groups { dst.groups.push(Group.init()) }
+        for gi in 1u64..shared_groups {
+            dst.groups[gi] = src.groups[gi]
+            dst.groups[gi].field = 0u32
+            dst.groups[gi].crossings = 0u32
+        }
+        dst.sequence = src.sequence
+        dst.token = src.token
+        dst.events = Vec.with_capacity<CrowdEvent>(src.events.len())
+        for i in 0u64..src.events.len() { dst.events.push(src.events[i]) }
+    }
+    for di in 0u64..dst.ids.len() {
+        let id = dst.ids[di].to_u64()
+        let eid = dst.members[id].entity_id
+        let should_carry = carry_all
+        if !should_carry {
+            for ci in 0u64..carried_entities.len() {
+                if carried_entities[ci] == eid { should_carry = true; break }
+            }
+        }
+        if !should_carry { continue }
+        for si in 0u64..src.ids.len() {
+            let old = src.members[src.ids[si].to_u64()]
+            if old.entity_id == eid {
+                if old.group.to_u64() <= dst.max_groups {
+                    dst.ensure_group(old.group.to_u64())
+                    dst.members[id].group = old.group
+                }
+                if old.slot.to_u64() <= dst.max_members {
+                    dst.members[id].slot = old.slot
+                }
+                dst.members[id].generation = old.generation
+                dst.members[id].role = old.role
+                dst.members[id].tags = old.tags
+                dst.members[id].priority = old.priority
+                dst.members[id].phase = old.phase
+                dst.members[id].personal = old.personal
+                dst.members[id].goal = old.goal
+                break
+            }
+        }
+    }
+    dst.recensus()
+    formation_schedule(mut dst)
+    steer_rebuild_derived(mut dst)
+}
+
+impl pe_plugin.SimPlugin<CrowdsState> for CrowdsSimPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn dependencies(_p: Self) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: Self) -> Vec<str> {
+        let deps = Vec.with_capacity<str>(3u64)
+        deps.push("ocean")
+        deps.push("atmosphere")
+        deps.push("character-animation")
+        deps
+    }
+
+    fn init(_p: Self, seed: u32, config_json: str) -> CrowdsState fails { pe_plugin.PluginError } {
+        let cfg = CrowdsConfig.from_json(config_json) catch {
+            CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let proj = CrowdProjectView.with_config(config_json)
+        CrowdsState.from_project(proj, move cfg, seed) catch {
+            CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: Self, mut state: CrowdsState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if !state.config.active { return }
+        // Advance district streams & planner cleanly even in standalone SimPlugin ticks without external physics.
+        state.tick = ctx.tick
+        state.district.advance(state.tick)
+        state.planner.advance(state.tick, state.members.view_of(), state.ids.view_of())
+        state.rebuild_gpu_district()
+    }
+
+    fn post_physics(_p: Self, mut state: CrowdsState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if !state.config.active { return }
+        state.tick = ctx.tick
+        steer_rebuild_derived(mut state)
+    }
+
+    fn carry(_p: Self, prev: CrowdsState, mut next: CrowdsState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        crowds_carry(prev, mut next, info.carried_entities.is_empty(), info.carried_entities.view_of())
+    }
+
+    fn shift_frame(_p: Self, mut state: CrowdsState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift(delta.to_array())
+    }
+}

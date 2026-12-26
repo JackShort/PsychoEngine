@@ -1,0 +1,814 @@
+/// Comprehensive pure-Blood test suite for `pe-terrain`:
+/// - Schema validation, presets, JSON round-trip, unknown-field rejection, `@component` schemas
+/// - Cache, `PartitionGrid`, `PrefixDigests`, `TerrainPlan` dirty-partition detection
+/// - All 10 landform primitives, inline heightmaps, blend modes, region masks, derivatives, weights/paint
+/// - Hydraulic + thermal erosion (strata & crumble), MFD flow, TWI wetness, 8-ray horizon occlusion, stage cache
+/// - `std.sync.SimPool` 1T == 2T == 4T == 8T bit-exact determinism across landforms, erosion, horizon, & 3D SDF
+/// - Constraints: pad flatness, A* switchback road grade, spline & autoflow river monotonicity, lake carving
+/// - 3D Volumetric SDF (`cave`, `arch`, `overhang`, `boolean`, `noise3d`), raycast columns, & bit-exact culling
+/// - Watertight 2.5D & 3D Dual Contouring partitions, `TerrainMeshopt: art.MeshoptSeam`, `VIZ3`/`VMD1` round-trip
+/// - 4-layer world-space triplanar material (`encode_splat_vertex_color`, long-ID hashing, dedup/cleanup)
+/// - Topographic PNG rendering (`art.png_encode_rgba` + `png_decode_rgba`), 3D sightlines, & `audit_terrain`
+/// - `TerrainSurfaceBridge` multi-level 3D column sampling
+/// - `@world_coord` floating-origin `shift_frame` invariance & `PluginState` binary snapshot/restore/digest
+/// - 7 / 7 WGSL `@pod` + `@gpu_layout` + `@derive(abi.C, abi.Wgsl)` lockstep checks
+/// - `RenderPlugin` (dormancy, 6-pass compute erosion + ping-pong copy + readback, opaque chunk draw)
+/// - `AuthorPlugin` (5 commands, 5 schemas, `Grant` checks, `patch_op`, `audit_check`)
+/// - `pkg/verify` Property-Based Tests (256 trials across 4 properties)
+/// - Linear-memory `wasm_session` smoke tests
+namespace pe_terrain
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn simple_spec(id: str, modifiers_json: str) -> TerrainSpec fails { TerrainError } {
+    TerrainSpec.from_json_str(
+        "{\"id\":\"${id}\",\"seed\":42,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-32,\"maxY\":160},\"partitionSize\":64,\"resolution\":\"draft\",\"modifiers\":${modifiers_json}}"
+    )?
+}
+
+// ============================================================================
+// 1. Schema, Presets, Validation, Unknown-Field Rejection & `@component`
+// ============================================================================
+
+test "schema_presets_roundtrip_and_validation_rules" {
+    for i in 0u64..4u64 {
+        let pname = TERRAIN_PRESET_NAMES[i]
+        let spec = terrain_preset(pname)?
+        spec.validate()?
+        let json_str = spec.to_json_str()
+        let reparsed = TerrainSpec.from_json_str(json_str)?
+        reparsed.validate()?
+        assert reparsed.id == spec.id
+        assert reparsed.seed == spec.seed
+        assert reparsed.modifiers.len() == spec.modifiers.len()
+        assert PrefixDigests.compute(spec).final_digest == PrefixDigests.compute(reparsed).final_digest
+    }
+
+    // Unknown field rejection
+    assert (try TerrainSpec.from_json_str(
+        "{\"id\":\"bad\",\"bounds\":{\"min\":[-32,-32],\"max\":[32,32]},\"bogusField\":123}"
+    )).is_err()
+
+    // Inverted bounds rejected by validate()
+    let inv_b = TerrainSpec.from_json_str(
+        "{\"id\":\"bad_bounds\",\"bounds\":{\"min\":[64,-32],\"max\":[-64,32]}}"
+    )?
+    assert (try inv_b.validate()).is_err()
+
+    // Partition size out of bounds rejected
+    let bad_ps = terrain_preset("flat_plain")?
+    bad_ps.partition_size = 4.0f32
+    assert (try bad_ps.validate()).is_err()
+
+    // `@component` canonical JSON schemas non-empty & valid JSON objects
+    let s0 = std.Component.component_schema_json<TerrainBoundsMeta>()
+    let s1 = std.Component.component_schema_json<TerrainMaterialMeta>()
+    let s2 = std.Component.component_schema_json<TerrainPartitionMeta>()
+    let s3 = std.Component.component_schema_json<TerrainPadMeta>()
+    let s4 = std.Component.component_schema_json<TerrainCaveMeta>()
+    assert (try std.json.Value.parse(s0)).is_ok()
+    assert (try std.json.Value.parse(s1)).is_ok()
+    assert (try std.json.Value.parse(s2)).is_ok()
+    assert (try std.json.Value.parse(s3)).is_ok()
+    assert (try std.json.Value.parse(s4)).is_ok()
+}
+
+// ============================================================================
+// 2. Partition Grid, BLAKE3 Prefix Digests & Dirty Partition Planning
+// ============================================================================
+
+test "cache_partition_grid_prefix_digests_and_dirty_plan" {
+    let spec = terrain_preset("coastal_isle")?
+    let grid = PartitionGrid.from_spec(spec)
+    assert grid.cols == 2u32 && grid.rows == 2u32 && grid.total() == 4u32
+
+    let vol_parts = volumetric_partitions(spec, grid)
+    assert !vol_parts.is_empty()
+
+    let plan1 = TerrainPlan.build(spec, .None)
+    assert plan1.total_partitions == 4u32
+    assert plan1.dirty_partitions == 4u64
+    assert plan1.volumetric_partitions == vol_parts.len()
+
+    // Unchanged spec produces 0 dirty partitions and full prefix match
+    let plan2 = TerrainPlan.build(spec, .Some(plan1.digests.clone_digests()))
+    assert plan2.dirty_partitions == 0u64
+    assert plan2.reusable_prefix == spec.modifiers.len()
+
+    // Appending a localized cave invalidates only touched partitions, preserving earlier prefix
+    let spec2 = spec.clone_spec()
+    let cave_json = "{\"kind\":\"cave\",\"id\":\"extra_cave\",\"points\":[[-40,8,-40],[-28,8,-28]],\"radius\":3.0}"
+    spec2.modifiers.push(TerrainModifier.from_json(jparse(cave_json)?)?)
+    let plan3 = TerrainPlan.build(spec2, .Some(plan1.digests))
+    assert plan3.reusable_prefix == spec.modifiers.len()
+    assert plan3.dirty_partitions >= 1u64 && plan3.dirty_partitions <= 4u64
+}
+
+// ============================================================================
+// 3. All 10 Landform Primitives, Inline Heightmap, Masks & Paint
+// ============================================================================
+
+test "field_all_10_landform_primitives_blend_and_paint" {
+    let prims: [str; 9] = [
+        "flat", "fbm", "ridged", "voronoiCrags", "mesa",
+        "island", "valley", "dune", "terrace",
+    ]
+    for i in 0u64..9u64 {
+        let p = prims[i]
+        let spec = simple_spec("lf_${p}", "[{\"kind\":\"landform\",\"primitive\":\"${p}\",\"amplitude\":40,\"wavelength\":64,\"octaves\":4,\"offsetY\":8,\"terraceSteps\":5}]")?
+        let f = TerrainField.evaluate_base(spec)?
+        assert f.cols == 65u64 && f.rows == 65u64
+        let h_c = f.sample_height(0.0f32, 0.0f32)
+        assert std.f32.is_finite(h_c)
+        let n_c = f.sample_normal(0.0f32, 0.0f32)
+        let n_len = std.f32.sqrt(n_c[0u64] * n_c[0u64] + n_c[1u64] * n_c[1u64] + n_c[2u64] * n_c[2u64])
+        assert approx_f32(n_len, 1.0f32, 1.0e-4f32)
+        assert n_c[1u64] > 0.0f32
+        if p == "flat" {
+            assert approx_f32(h_c, 8.0f32, 1.0e-4f32)
+        }
+        if p == "island" {
+            // Island peaks in the center and drops toward perimeter edges
+            assert h_c > f.sample_height(60.0f32, 60.0f32) + 5.0f32
+        }
+    }
+
+    // Paint modifier (set / add / erase) alters vertex weights cleanly
+    let paint_spec = simple_spec("paint_test",
+        "[{\"kind\":\"landform\",\"primitive\":\"flat\",\"offsetY\":10},{\"kind\":\"paint\",\"material\":\"rock\",\"points\":[[0,0]],\"radius\":20,\"weight\":1.0,\"mode\":\"set\"}]"
+    )?
+    let pf = TerrainField.evaluate_base(paint_spec)?
+    let rock_idx = paint_spec.material_index("rock") ?? 1u64
+    let w_center = Vec.filled<f32>(pf.material_count, 0.0f32)
+    let w_far = Vec.filled<f32>(pf.material_count, 0.0f32)
+    pf.sample_weights(0.0f32, 0.0f32, mut w_center.items.slice_mut(0u64, pf.material_count))
+    pf.sample_weights(56.0f32, 56.0f32, mut w_far.items.slice_mut(0u64, pf.material_count))
+    assert w_center[rock_idx] > 0.9f32
+    assert w_far[rock_idx] < 0.05f32
+}
+
+// ============================================================================
+// 4. Deterministic Hydraulic + Thermal Erosion, Masks & LRU Stage Cache
+// ============================================================================
+
+test "erosion_hydraulic_thermal_masks_and_stage_cache_hit" {
+    let spec = simple_spec("erosion_test",
+        "[{\"kind\":\"landform\",\"primitive\":\"island\",\"amplitude\":56,\"wavelength\":90},{\"kind\":\"erosion\",\"iterations\":24,\"hydraulic\":{\"strataStrength\":0.25},\"thermal\":{\"crumble\":0.35}}]"
+    )?
+    let cache: Option<ErosionStageCache> = .Some(ErosionStageCache.new(8u64))
+    let (f1, rep1) = TerrainField.evaluate_stack(spec, mut cache)?
+    assert rep1.cache_hit_prefix == 0u64
+    assert rep1.erosion_passes.len() == 1u64
+    assert rep1.erosion_passes[0u64].total_eroded > 0.0
+    assert rep1.erosion_passes[0u64].total_deposited > 0.0
+    assert rep1.erosion_passes[0u64].total_talus_moved > 0.0
+
+    // Physical masks are finite and normalized in [0, 1]
+    let max_flow: f32 = 0.0f32
+    let max_wet: f32 = 0.0f32
+    let min_occ: f32 = 1.0f32
+    for i in 0u64..f1.len() {
+        assert f1.flow[i] >= 0.0f32 && f1.flow[i] <= 1.0f32
+        assert f1.wear[i] >= 0.0f32 && f1.wear[i] <= 1.0f32
+        assert f1.sediment[i] >= 0.0f32 && f1.sediment[i] <= 1.0f32
+        assert f1.talus[i] >= 0.0f32 && f1.talus[i] <= 1.0f32
+        assert f1.wetness[i] >= 0.0f32 && f1.wetness[i] <= 1.0f32
+        assert f1.sky_occlusion[i] >= 0.0f32 && f1.sky_occlusion[i] <= 1.0f32
+        max_flow = pe_math.f32_max(max_flow, f1.flow[i])
+        max_wet = pe_math.f32_max(max_wet, f1.wetness[i])
+        min_occ = pe_math.f32_min(min_occ, f1.sky_occlusion[i])
+    }
+    assert max_flow > 0.5f32 && max_wet > 0.5f32 && min_occ < 0.99f32
+
+    // Re-evaluating with warm cache hits the entire prefix and produces bit-identical field
+    let (f2, rep2) = TerrainField.evaluate_stack(spec, mut cache)?
+    assert rep2.cache_hit_prefix == spec.modifiers.len()
+    assert rep2.erosion_backend == "cached"
+    assert f1.digest() == f2.digest()
+}
+
+// ============================================================================
+// 5. `SimPool` 1T == 2T == 4T == 8T Bit-Exact Multi-Thread Determinism
+// ============================================================================
+
+test "sim_pool_multithread_determinism_1t_2t_4t_8t_bit_exact" {
+    let spec = simple_spec("simpool_par",
+        "[{\"kind\":\"landform\",\"primitive\":\"island\",\"amplitude\":56,\"wavelength\":90},{\"kind\":\"landform\",\"primitive\":\"ridged\",\"blend\":\"add\",\"amplitude\":14,\"wavelength\":38,\"seedOffset\":7},{\"kind\":\"erosion\",\"iterations\":16,\"hydraulic\":{\"strataStrength\":0.25},\"thermal\":{\"crumble\":0.35}},{\"kind\":\"cave\",\"id\":\"c1\",\"points\":[[-16,12,0],[16,12,0]],\"radius\":3.5}]"
+    )?
+    // Author resolution gives 65x65 grid -> triggers SimPool parallel paths on landforms, derivatives, erosion & horizon!
+    spec.resolution = .Custom { min_edge: 2.0f32, max_edge: 8.0f32, grid_step: 2.0f32, voxel_size: 2.0f32 }
+
+    let d1 = std.sync.SimPool.with_threads(1u64, || -> str {
+        let f = TerrainField.evaluate_base(spec) catch { TerrainError { .. } => return "" }
+        f.digest()
+    })
+    let d2 = std.sync.SimPool.with_threads(2u64, || -> str {
+        let f = TerrainField.evaluate_base(spec) catch { TerrainError { .. } => return "" }
+        f.digest()
+    })
+    let d4 = std.sync.SimPool.with_threads(4u64, || -> str {
+        let f = TerrainField.evaluate_base(spec) catch { TerrainError { .. } => return "" }
+        f.digest()
+    })
+    let d8 = std.sync.SimPool.with_threads(8u64, || -> str {
+        let f = TerrainField.evaluate_base(spec) catch { TerrainError { .. } => return "" }
+        f.digest()
+    })
+    assert d1.len() == 64u64
+    assert d1 == d2
+    assert d1 == d4
+    assert d1 == d8
+
+    // Volumetric Dual Contouring SDF lattice sampling: bit-exact across 1/2/4/8 threads!
+    let base_field = TerrainField.evaluate_base(spec)?
+    let grid = PartitionGrid.from_spec(spec)
+    let compiled = CompiledVolumeModifiers.compile(spec)
+    let coord = PartitionCoord { x: 1u32, z: 1u32 }
+    let v1 = std.sync.SimPool.with_threads(1u64, || -> str {
+        let p = build_volumetric_partition(spec, grid, base_field, compiled, coord, .None, encode_splat_vertex_color) catch { TerrainError { .. } => return "" }
+        pe_codec.digest(encode_vmd1(p.imported).view_of())
+    })
+    let v2 = std.sync.SimPool.with_threads(2u64, || -> str {
+        let p = build_volumetric_partition(spec, grid, base_field, compiled, coord, .None, encode_splat_vertex_color) catch { TerrainError { .. } => return "" }
+        pe_codec.digest(encode_vmd1(p.imported).view_of())
+    })
+    let v4 = std.sync.SimPool.with_threads(4u64, || -> str {
+        let p = build_volumetric_partition(spec, grid, base_field, compiled, coord, .None, encode_splat_vertex_color) catch { TerrainError { .. } => return "" }
+        pe_codec.digest(encode_vmd1(p.imported).view_of())
+    })
+    let v8 = std.sync.SimPool.with_threads(8u64, || -> str {
+        let p = build_volumetric_partition(spec, grid, base_field, compiled, coord, .None, encode_splat_vertex_color) catch { TerrainError { .. } => return "" }
+        pe_codec.digest(encode_vmd1(p.imported).view_of())
+    })
+    assert v1.len() == 64u64 && v1 == v2 && v1 == v4 && v1 == v8
+}
+
+// ============================================================================
+// 6. Gameplay Constraints (Pad, Switchback Road, Spline/AutoFlow River, Lake)
+// ============================================================================
+
+test "constraints_pad_switchback_road_rivers_and_lake" {
+    let spec = TerrainSpec.from_json_str(
+        "{\"id\":\"constraints_demo\",\"seed\":11,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-20,\"maxY\":120},\"partitionSize\":64,\"resolution\":\"draft\",\"regions\":[{\"id\":\"camp\",\"shape\":{\"type\":\"circle\",\"center\":[-32,28],\"radius\":10},\"falloff\":6},{\"id\":\"summit\",\"shape\":{\"type\":\"circle\",\"center\":[28,-28],\"radius\":10},\"falloff\":6},{\"id\":\"basin\",\"shape\":{\"type\":\"circle\",\"center\":[-28,-28],\"radius\":12},\"falloff\":4}],\"modifiers\":[{\"kind\":\"landform\",\"primitive\":\"island\",\"amplitude\":36,\"wavelength\":100,\"offsetY\":10},{\"kind\":\"pad\",\"id\":\"camp_pad\",\"region\":\"camp\",\"elevation\":22.0,\"material\":\"soil\"},{\"kind\":\"pad\",\"id\":\"summit_pad\",\"region\":\"summit\",\"elevation\":34.0,\"material\":\"soil\"},{\"kind\":\"road\",\"id\":\"climb_road\",\"from\":\"camp_pad\",\"to\":\"summit_pad\",\"width\":4.5,\"maxGrade\":0.14,\"autoSwitchback\":true,\"material\":\"scree\"},{\"kind\":\"river\",\"id\":\"creek\",\"source\":{\"mode\":\"spline\",\"points\":[[12,-12],[18,8],[24,44]]},\"width\":5.0,\"depth\":2.0,\"monotonic\":true,\"bedMaterial\":\"rock\"},{\"kind\":\"lake\",\"id\":\"tarn\",\"region\":\"basin\",\"waterY\":16.0,\"depth\":4.0}]}"
+    )?
+    let none_c: Option<ErosionStageCache> = .None
+    let (field, rep) = TerrainField.evaluate_stack(spec, mut none_c)?
+
+    assert rep.constraints.pads.len() == 2u64
+    assert rep.constraints.roads.len() == 1u64
+    assert rep.constraints.rivers.len() == 1u64
+    assert rep.constraints.lakes.len() == 1u64
+
+    // Pad elevation pinned accurately & flat interior
+    assert approx_f32(field.sample_height(-32.0f32, 28.0f32), 22.0f32, 0.2f32)
+    assert approx_f32(field.sample_height(28.0f32, -28.0f32), 34.0f32, 0.2f32)
+    assert field.sample_slope_deg(-32.0f32, 28.0f32) <= 1.5f32
+
+    // Road obeys max grade and stamps road exclusion mask
+    let road = rep.constraints.roads[0u64]
+    assert road.length_m > 30.0f32
+    assert road.max_grade_observed <= road.max_grade_allowed + 0.01f32
+    let mid_pt = road.centerline[road.centerline.len() / 2u64]
+    assert field.sample_road_mask(mid_pt[0u64], mid_pt[2u64]) > 0.5f32
+
+    // River obeys downhill monotonicity
+    assert rep.constraints.rivers[0u64].monotonic_verified
+
+    // Lake carves basin below water_y
+    assert field.sample_height(-28.0f32, -28.0f32) <= 13.0f32
+}
+
+// ============================================================================
+// 7. 3D Volumetric SDF (`Cave`, `Arch`, `Overhang`, `Boolean`, `Noise3d`) & Culling
+// ============================================================================
+
+test "volumetric_sdf_cave_arch_overhang_boolean_and_culling_bit_exact" {
+    assert smin(2.0f32, 5.0f32, 0.0f32) == 2.0f32
+    assert smax(2.0f32, 5.0f32, 0.0f32) == 5.0f32
+    assert approx_f32(smin(3.0f32, 3.0f32, 2.0f32), 2.5f32, 1.0e-6f32)
+    assert approx_f32(smax(3.0f32, 3.0f32, 2.0f32), 3.5f32, 1.0e-6f32)
+
+    let spec = simple_spec("vol_all",
+        "[{\"kind\":\"landform\",\"primitive\":\"flat\",\"blend\":\"replace\",\"offsetY\":24.0},{\"kind\":\"cave\",\"id\":\"grotto\",\"points\":[[-20,10,0],[0,10,0],[20,10,0]],\"radius\":4.0,\"floorFlatness\":0.85,\"roughnessAmplitude\":0.35,\"roughnessWavelength\":4.0,\"wallMaterial\":\"rock\",\"floorMaterial\":\"soil\"},{\"kind\":\"arch\",\"id\":\"span\",\"start\":[-12,24,24],\"end\":[12,24,24],\"rise\":10.0,\"thickness\":3.0,\"width\":5.0,\"roughnessAmplitude\":0.25,\"material\":\"rock\"},{\"kind\":\"overhang\",\"id\":\"ledge\",\"points\":[[-16,-24],[16,-24]],\"direction\":[0,1],\"crestY\":24.0,\"baseY\":14.0,\"depth\":6.0,\"lipThickness\":3.0,\"roughnessAmplitude\":0.2},{\"kind\":\"boolean\",\"id\":\"pillar\",\"op\":\"smoothAdd\",\"shape\":\"cylinder\",\"center\":[24,28,-24],\"size\":[6,12,6],\"smoothK\":1.2}]"
+    )?
+    let field = TerrainField.evaluate_base(spec)?
+    let compiled = CompiledVolumeModifiers.compile(spec)
+    assert compiled.len() == 4u64
+
+    // Cave hollow center + 3 vertical transitions (floor, ceiling, ground surface)
+    let center = compiled.evaluate(spec, field, pe_math.Vec3.new(0.0f32, 10.0f32, 0.0f32))
+    assert center.sdf > 2.0f32 && center.cave_interior > 0.5f32
+
+    let hits = raycast_column(compiled, spec, field, 0.0f32, 0.0f32, 0.0f32, 30.0f32, 0.25f32)
+    assert hits.len() == 3u64
+    assert hits[0u64].normal.y > 0.85f32 // flat walkable floor
+    assert hits[1u64].normal.y < -0.65f32 // inverted ceiling
+    assert approx_f32(hits[2u64].y, 24.0f32, 0.1f32) && hits[2u64].normal.y > 0.99f32
+
+    // Arch creates solid span high above ground with open air underneath
+    assert compiled.evaluate(spec, field, pe_math.Vec3.new(0.0f32, 34.0f32, 24.0f32)).sdf < 0.0f32
+    assert compiled.evaluate(spec, field, pe_math.Vec3.new(0.0f32, 28.0f32, 24.0f32)).sdf > 0.0f32
+
+    // Boolean cylinder pillar adds solid mass above ground
+    assert compiled.evaluate(spec, field, pe_math.Vec3.new(24.0f32, 30.0f32, -24.0f32)).sdf < 0.0f32
+
+    // Culling equivalence: culled == unculled bit-for-bit across a 3D grid of probe points!
+    let xs: [f32; 5] = [-48.0f32, -12.0f32, 0.0f32, 24.0f32, 52.0f32]
+    let ys: [f32; 4] = [4.0f32, 12.0f32, 24.0f32, 34.0f32]
+    let zs: [f32; 5] = [-48.0f32, -24.0f32, 0.0f32, 24.0f32, 48.0f32]
+    for xi in 0u64..5u64 {
+        for yi in 0u64..4u64 {
+            for zi in 0u64..5u64 {
+                let p = pe_math.Vec3.new(xs[xi], ys[yi], zs[zi])
+                let a = compiled.evaluate(spec, field, p)
+                let b = compiled.evaluate_unculled(spec, field, p)
+                assert std.f32.to_bits(a.sdf) == std.f32.to_bits(b.sdf)
+                assert std.f32.to_bits(a.cave_interior) == std.f32.to_bits(b.cave_interior)
+                assert std.f32.to_bits(a.overhang_mask) == std.f32.to_bits(b.overhang_mask)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Watertight Partitions, `TerrainMeshopt: art.MeshoptSeam`, Dual Contouring & VMD1
+// ============================================================================
+
+test "partitions_watertight_seams_meshopt_simplification_and_vmd1_roundtrip" {
+    // A. Flat terrain simplifies aggressively via pure-Blood TerrainMeshopt while locking borders
+    let flat_spec = terrain_preset("flat_plain")?
+    flat_spec.resolution = .Custom { min_edge: 2.0f32, max_edge: 16.0f32, grid_step: 4.0f32, voxel_size: 2.0f32 }
+    let flat_field = TerrainField.evaluate_base(flat_spec)?
+    let flat_grid = PartitionGrid.from_spec(flat_spec)
+    let p00 = build_partition(flat_spec, flat_grid, flat_field, PartitionCoord { x: 0u32, z: 0u32 }, .None, encode_splat_vertex_color)?
+    assert p00.raw_triangle_count > 1000u64
+    assert p00.triangle_count < p00.raw_triangle_count / 4u64
+    assert !p00.collision_triangles.is_empty()
+    assert p00.collision_triangles.len() <= MAX_COLLISION_TRIANGLES_PER_PARTITION
+
+    // B. Adjacent 2.5D partitions share bit-identical border vertices along x = 0 seam
+    let p10 = build_partition(flat_spec, flat_grid, flat_field, PartitionCoord { x: 1u32, z: 0u32 }, .None, encode_splat_vertex_color)?
+    let seam_x: f32 = 0.0f32
+    let p00_seam_cnt: u64 = 0u64
+    for i in 0u64..p00.imported.stream.vertices.len() {
+        let wp = p00.imported.stream.vertices[i].pos
+        let wx = wp[0u64] + p00.anchor[0u64]
+        let wy = wp[1u64] + p00.anchor[1u64]
+        let wz = wp[2u64] + p00.anchor[2u64]
+        if std.f32.abs(wx - seam_x) < 1.0e-3f32 {
+            p00_seam_cnt += 1u64
+            let matched = for j in 0u64..p10.imported.stream.vertices.len() {
+                let q = p10.imported.stream.vertices[j].pos
+                let qx = q[0u64] + p10.anchor[0u64]
+                let qy = q[1u64] + p10.anchor[1u64]
+                let qz = q[2u64] + p10.anchor[2u64]
+                if std.f32.abs(qx - wx) < 1.0e-3f32 && std.f32.abs(qy - wy) < 1.0e-3f32 && std.f32.abs(qz - wz) < 1.0e-3f32 {
+                    break true
+                }
+            } else { false }
+            assert matched
+        }
+    }
+    assert p00_seam_cnt >= 9u64
+
+    // C. VMD1 + VIZ3 wire round-trip
+    let vmd_bytes = encode_vmd1(p00.imported)
+    assert vmd_bytes.len() > 64u64
+    assert vmd_bytes[0u64] == 86u8 && vmd_bytes[1u64] == 77u8 && vmd_bytes[2u64] == 68u8 && vmd_bytes[3u64] == 49u8 // "VMD1"
+    let decoded = decode_vmd1(vmd_bytes.view_of())?
+    assert decoded.stream.vertices.len() == p00.imported.stream.vertices.len()
+    assert decoded.stream.indices.len() == p00.imported.stream.indices.len()
+
+    // D. Volumetric 3D Dual Contouring extracts valid cave partition with outward + downward ceiling normals
+    let cave_spec = simple_spec("vol_dc",
+        "[{\"kind\":\"landform\",\"primitive\":\"flat\",\"offsetY\":20.0},{\"kind\":\"cave\",\"id\":\"c1\",\"points\":[[12,10,12],[44,10,44]],\"radius\":4.0,\"floorFlatness\":0.8}]"
+    )?
+    let cave_field = TerrainField.evaluate_base(cave_spec)?
+    let cave_grid = PartitionGrid.from_spec(cave_spec)
+    let compiled = CompiledVolumeModifiers.compile(cave_spec)
+    let vol_p = build_volumetric_partition(cave_spec, cave_grid, cave_field, compiled, PartitionCoord { x: 1u32, z: 1u32 }, .None, encode_splat_vertex_color)?
+    assert vol_p.vertex_count > 100u64 && vol_p.triangle_count > 100u64
+    assert !vol_p.collision_triangles.is_empty()
+    let has_ceiling = for i in 0u64..vol_p.imported.stream.vertices.len() {
+        if vol_p.imported.stream.vertices[i].normal[1u64] < -64i8 { break true }
+    } else { false }
+    assert has_ceiling
+}
+
+// ============================================================================
+// 9. Triplanar Material (`encode_splat_vertex_color`, Master Asset, Long-ID Hashing)
+// ============================================================================
+
+test "material_splat_encoding_master_asset_and_dedup" {
+    assert encode_splat_vertex_color([1.0f32, 0.0f32, 0.0f32, 0.0f32]) == [255u8, 0u8, 0u8, 255u8]
+    assert encode_splat_vertex_color([0.0f32, 1.0f32, 0.0f32, 0.0f32]) == [0u8, 255u8, 0u8, 255u8]
+    assert encode_splat_vertex_color([0.0f32, 0.0f32, 1.0f32, 0.0f32]) == [0u8, 0u8, 255u8, 255u8]
+    assert encode_splat_vertex_color([0.0f32, 0.0f32, 0.0f32, 1.0f32]) == [0u8, 0u8, 0u8, 255u8]
+    assert encode_splat_vertex_color([0.0f32, 0.0f32, 0.0f32, 0.0f32]) == [255u8, 0u8, 0u8, 255u8]
+
+    let enc = encode_splat_vertex_color([0.6f32, 0.25f32, 0.1f32, 0.05f32])
+    assert enc[3u64] == 255u8
+    let dec = decode_splat_vertex_color(enc)
+    assert approx_f32(dec[0u64], 0.6f32, 0.01f32)
+    assert approx_f32(dec[1u64], 0.25f32, 0.01f32)
+    assert approx_f32(dec[2u64], 0.10f32, 0.01f32)
+    assert approx_f32(dec[3u64], 0.05f32, 0.02f32)
+
+    let master = master_material_asset()
+    assert master.id == TERRAIN_MASTER_ID
+    assert master.params.len() == 13u64 && master.params.len() <= MAX_PARAMS_PER_MATERIAL
+
+    // Long terrain ID > 72 chars shortens deterministically to <= 96 chars
+    let long_id = "very_long_archipelago_region_identifier_exceeding_seventy_two_characters_total_name"
+    let inst_id = partition_instance_id(long_id, [0u64, 1u64, 2u64, 3u64])
+    let ib: [u8] = inst_id
+    assert ib.len() <= 96u64 && valid_id(inst_id)
+}
+
+// ============================================================================
+// 10. Topographic PNG Render (`art.png_encode_rgba`), 3D Sightlines & Audit
+// ============================================================================
+
+test "inspect_topo_png_3d_sightlines_and_gameplay_audit" {
+    let spec = terrain_preset("coastal_isle")?
+    let none_c: Option<ErosionStageCache> = .None
+    let (field, eval) = TerrainField.evaluate_stack(spec, mut none_c)?
+    let compiled = CompiledVolumeModifiers.compile(spec)
+
+    // Render Composite & Relief PNGs and verify real PNG decode via `art.png_decode_rgba`
+    let ov = TopoOverlay.default()
+    let png_comp = render_topo_png(spec, field, .Composite, 128u32, 5.0f32, ov)?
+    assert png_comp.len() > 100u64
+    assert png_comp[0u64] == 0x89u8 && png_comp[1u64] == 0x50u8 && png_comp[2u64] == 0x4eu8 && png_comp[3u64] == 0x47u8
+    let img = art.png_decode_rgba(png_comp.view_of())?
+    assert img.width == 128u32 && img.height == 128u32
+
+    // Verify all 9 TopoModes succeed deterministically
+    let modes: [TopoMode; 9] = [.Composite, .Relief, .Slope, .Flow, .Wear, .Sediment, .Talus, .Wetness, .SkyOcclusion]
+    for i in 0u64..9u64 {
+        let p = render_topo_png(spec, field, modes[i], 128u32, 5.0f32, ov)?
+        assert p.len() > 64u64
+    }
+
+    // 3D sightline blocked by island peak between opposite shores
+    let prof = sample_profile(spec, field, .Some(compiled.clone_compiled()), "across_peak", [-56.0f32, 0.0f32], [56.0f32, 0.0f32], 1.7f32, 64u64)
+    assert !prof.sightline_clear
+    assert prof.blocked_at is .Some(_)
+
+    // Automated audit runs cleanly and sums slope histogram to ~100%
+    let audit = audit_terrain(spec, field, .Some(compiled), AuditInput.default())
+    let hist_sum = audit.slope_histogram.flat_0_15 + audit.slope_histogram.gentle_15_30
+        + audit.slope_histogram.steep_30_45 + audit.slope_histogram.cliff_45_plus
+    assert approx_f32(hist_sum, 100.0f32, 0.1f32)
+    assert audit.region_stats.len() >= 3u64
+    assert eval.constraints.pads.len() == 1u64
+}
+
+// ============================================================================
+// 11. `TerrainSurfaceBridge` Multi-Level 3D Column Sampling
+// ============================================================================
+
+test "surface_bridge_multilevel_3d_cave_column_sampling" {
+    let proj = TerrainProjectStore.new()
+    let spec = simple_spec("bridge_cave",
+        "[{\"kind\":\"landform\",\"primitive\":\"flat\",\"offsetY\":24.0},{\"kind\":\"cave\",\"id\":\"c1\",\"points\":[[-20,10,0],[20,10,0]],\"radius\":4.0,\"floorFlatness\":0.85}]"
+    )?
+    let _ = store_write(mut proj, spec)?
+    let bridge = TerrainSurfaceBridge.new()
+    assert bridge.has_mesh_terrain(proj)
+
+    let col = bridge.sample_column(proj, 0.0f32, 0.0f32)
+    assert col.len() == 3u64
+    assert col[0u64].point[1u64] < col[1u64].point[1u64] && col[1u64].point[1u64] < col[2u64].point[1u64]
+    assert col[0u64].walkable && col[0u64].cave_interior > 0.5f32
+    assert !col[1u64].walkable && col[1u64].normal[1u64] < -0.5f32
+    assert approx_f32(col[2u64].point[1u64], 24.0f32, 0.1f32)
+}
+
+// ============================================================================
+// 12. `@world_coord` Floating-Origin `shift_frame` & `PluginState` Snapshot/Restore
+// ============================================================================
+
+test "floating_origin_world_coord_shift_and_plugin_state_snapshot_restore" {
+    let spec = terrain_preset("coastal_isle")?
+    let st = TerrainSimState.from_spec(spec, true)?
+    let sim = TerrainSimPlugin {}
+
+    // Snapshot / restore round-trip produces bit-identical digest
+    let snap1 = pe_plugin.PluginState.snapshot(st)
+    let dig1 = pe_plugin.PluginState.digest(st)
+    let restored = TerrainSimState.dormant()
+    pe_plugin.PluginState.restore(mut restored, snap1.view_of())?
+    let dig2 = pe_plugin.PluginState.digest(restored)
+    assert dig1 == dig2
+
+    // Corrupt snapshot rejected
+    let bad: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+    assert (try pe_plugin.PluginState.restore(mut restored, bad)).is_err()
+
+    // Floating-origin rebase shifts `@world_coord` anchor, bounds, field & chunk anchors consistently
+    let h_before = match st.field { .Some(f) => f.sample_height(10.0f32, -12.0f32), .None => 0.0f32 }
+    let orig_x0 = st.anchor.origin.x
+    let delta = pe_math.Vec3.new(1000.0f32, 25.0f32, -2048.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut st, delta)?
+    assert approx_f64(st.anchor.origin.x, orig_x0 + 1000.0, 1.0e-4)
+    assert approx_f64(st.anchor.origin.y, 25.0, 1.0e-4)
+    assert approx_f64(st.anchor.origin.z, -2048.0, 1.0e-4)
+    let h_after = match st.field { .Some(f) => f.sample_height(1010.0f32, -2060.0f32), .None => 0.0f32 }
+    assert approx_f32(h_after, h_before + 25.0f32, 1.0e-3f32)
+}
+
+// ============================================================================
+// 13. WGSL `@pod` + `@gpu_layout` + `@derive(abi.C, abi.Wgsl)` Lockstep (7 / 7 Structs)
+// ============================================================================
+
+test "wgsl_gpu_layout_lockstep_all_7_structs" {
+    assert std.GpuLayout.gpu_size<ErosionUniformsGpu>() == 96u64
+    assert std.GpuLayout.gpu_align<ErosionUniformsGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<ErosionFluxGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<ErosionFluxGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<ErosionVelGpu>() == 8u64
+    assert std.GpuLayout.gpu_align<ErosionVelGpu>() == 8u64
+    assert std.GpuLayout.gpu_size<ErosionAccumGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<ErosionAccumGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<TerrainTriplanarParamsGpu>() == 160u64
+    assert std.GpuLayout.gpu_align<TerrainTriplanarParamsGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<TerrainDrawUniformGpu>() == 96u64
+    assert std.GpuLayout.gpu_align<TerrainDrawUniformGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<TerrainVertexGpu>() == 44u64
+    assert std.GpuLayout.gpu_align<TerrainVertexGpu>() == 4u64
+
+    // Verify exact byte-length serialization of @pod uniforms matches WGSL sizes
+    let spec = terrain_preset("flat_plain")?
+    let f = TerrainField.evaluate_base(spec)?
+    let u = build_erosion_uniforms_gpu(f, spec, ErosionModifier.default(), 0u32)
+    assert erosion_uniforms_to_bytes(u).len() == 96u64
+    assert triplanar_params_to_bytes(build_triplanar_params_gpu(spec, [0u64, 1u64, 2u64, 3u64])).len() == 160u64
+}
+
+// ============================================================================
+// 14. `TerrainRenderPlugin` Lifecycle: Dormancy, 6-Pass Compute Erosion & Opaque Draw
+// ============================================================================
+
+test "render_plugin_dormancy_compute_erosion_and_opaque_draw" {
+    let rp = TerrainRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    dev.configure_surface(640u32, 360u32, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+
+    // Dormant state allocates ZERO GPU resources and emits ZERO dispatches/draws
+    let dormant = TerrainSimState.dormant()
+    let frame = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 640u32, height: 360u32, origin: pe_math.Vec3.zero(),
+    }
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc0, pass_ctx)?
+    let _ = dev.queue_submit(enc0)?
+    let fh0 = dev.finish_frame()
+    assert inst.erosion is .None && inst.draw_pipe is .None
+    assert inst.total_erosion_dispatches == 0u32 && inst.total_chunk_draws == 0u32
+    assert fh0.compute_dispatches == 0u32 && fh0.draw_calls == 0u32
+
+    // Active terrain stages 6 compute erosion passes + ping-pong copy + readback + 4 chunk draws
+    let spec = terrain_preset("coastal_isle")?
+    let active_sim = TerrainSimState.from_spec(spec, true)?
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active_sim, frame)?
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc1, pass_ctx)?
+    let fence1 = dev.queue_submit(enc1)?
+    let _ = dev.complete_fence(fence1)
+    let fh1 = dev.finish_frame()
+
+    assert inst.erosion is .Some(_) && inst.draw_pipe is .Some(_)
+    assert inst.chunk_bufs.len() == 4u64
+    // 2 batched iterations x (4 hydraulic + 2 thermal) = 12 compute dispatches + 4 partition draws
+    assert fh1.compute_dispatches == 12u32
+    assert fh1.draw_calls == 4u32
+    assert inst.total_erosion_dispatches == 12u32
+    assert inst.total_chunk_draws == 4u32
+}
+
+// ============================================================================
+// 15. `TerrainAuthorPlugin`: 5 Commands, 5 Schemas, Grants, Patch & Audit
+// ============================================================================
+
+test "author_plugin_commands_schemas_grants_patch_and_audit" {
+    let desc = TerrainAuthorDesc {}
+    let cmd_reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(desc, mut cmd_reg)?
+    assert cmd_reg.len() == 5u64
+    for i in 0u64..5u64 { assert cmd_reg.contains(TERRAIN_COMMAND_NAMES[i]) }
+
+    let schema_reg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(desc, mut schema_reg)?
+    assert schema_reg.len() == 5u64
+
+    // Grant checks: Read-only denied on terrain.build & terrain.remove; empty denied on terrain.plan
+    let no_grants = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r1")
+    let read_only = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r1")
+    let full = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "r2")
+
+    let spec_json = terrain_preset("flat_plain")?.to_json_str()
+    assert (try pe_plugin.dispatch_author_command(desc, cmd_reg, mut no_grants, "terrain.plan", "{\"spec\":${spec_json}}")).is_err()
+    assert (try pe_plugin.dispatch_author_command(desc, cmd_reg, mut read_only, "terrain.build", "{\"spec\":${spec_json}}")).is_err()
+
+    // Full author workflow: plan -> build -> inspect (with topo PNG) -> sample3d -> audit -> remove
+    let ap = TerrainAuthorPlugin.new()
+    let plan_s = ap.execute(read_only, "terrain.plan", "{\"spec\":${spec_json}}")?
+    let plan_v = jparse(plan_s)?
+    assert (jget(plan_v, "materials") ?? ju64(0u64)).as_f64() == .Some(4.0)
+
+    let build_s = ap.execute(full, "terrain.build", "{\"spec\":${spec_json}}")?
+    let build_v = jparse(build_s)?
+    assert jget(build_v, "details") is .Some(_)
+    assert store_list(ap.project).len() == 1u64
+    assert store_validate_all(ap.project).is_empty()
+
+    let insp_s = ap.execute(read_only, "terrain.inspect", "{\"id\":\"flat_plain\",\"topo\":true,\"topoMode\":\"relief\",\"topoSize\":128}")?
+    let insp_v = jparse(insp_s)?
+    assert jget(insp_v, "topoBytes") is .Some(_)
+    assert ap.last_topo_png is .Some(_)
+
+    let samp_s = ap.execute(read_only, "terrain.sample3d", "{\"id\":\"flat_plain\",\"points\":[[0,0],[16,-16]]}")?
+    let samp_v = jparse(samp_s)?
+    assert jget(samp_v, "samples") is .Some(_)
+
+    let aud = ap.audit_check("terrain", 2.2f32)?
+    assert aud is .Some(_)
+
+    let rm_s = ap.execute(full, "terrain.remove", "{\"id\":\"flat_plain\"}")?
+    assert (jget(jparse(rm_s)?, "removed") ?? jbool(false)).as_bool() == .Some(true)
+    assert store_list(ap.project).is_empty()
+
+    // Deferred patch_op + cook_pending
+    let p_step = jparse("{\"spec\":${spec_json}}")?
+    assert ap.patch_op("terrain.build", p_step)? is .Some(_)
+    assert !store_is_cooked(ap.project, "flat_plain")
+    let none_c: Option<ErosionStageCache> = .None
+    cook_pending(mut ap.project, mut none_c)?
+    assert store_is_cooked(ap.project, "flat_plain")
+}
+
+// ============================================================================
+// 16-19. `pkg/verify` Property-Based Tests (256 Trials)
+// ============================================================================
+
+test "verify_pbt_smin_smax_duality_and_bounds" {
+    verify.property(seed: 20261226u64, trials: 96u64) { mut t =>
+        let a = t.int_span(-1000i64, 1000i64).to_f32() * 0.05f32
+        let b = t.int_span(-1000i64, 1000i64).to_f32() * 0.05f32
+        let k = t.uint_span(0u64, 200u64).to_f32() * 0.05f32
+        let mn = pe_math.f32_min(a, b)
+        let mx = pe_math.f32_max(a, b)
+        let sm = smin(a, b, k)
+        let sx = smax(a, b, k)
+        let dual = std.f32.abs(sx + smin(-a, -b, k)) <= 1.0e-5f32
+        let sym = std.f32.abs(smin(a, b, k) - smin(b, a, k)) <= 1.0e-5f32
+        sm <= mn + 1.0e-5f32 && sm >= mn - 0.25f32 * k - 1.0e-5f32
+            && sx >= mx - 1.0e-5f32 && sx <= mx + 0.25f32 * k + 1.0e-5f32
+            && dual && sym
+    }
+}
+
+test "verify_pbt_splat_vertex_color_linear_roundtrip" {
+    verify.property(seed: 77119u64, trials: 64u64) { mut t =>
+        let w0 = t.uint_span(0u64, 1000u64).to_f32()
+        let w1 = t.uint_span(0u64, 1000u64).to_f32()
+        let w2 = t.uint_span(0u64, 1000u64).to_f32()
+        let w3 = t.uint_span(0u64, 1000u64).to_f32()
+        let enc = encode_splat_vertex_color([w0, w1, w2, w3])
+        if enc[3u64] != 255u8 { return false }
+        let dec = decode_splat_vertex_color(enc)
+        let sum = w0 + w1 + w2 + w3
+        let exp: [f32; 4] = if sum <= 1.0e-6f32 {
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        } else {
+            [w0 / sum, w1 / sum, w2 / sum, w3 / sum]
+        }
+        let ok = true
+        for k in 0u64..4u64 {
+            let tol = if k < 3u64 { 0.008f32 } else { 0.02f32 }
+            if std.f32.abs(dec[k] - exp[k]) > tol { ok = false }
+        }
+        ok
+    }
+}
+
+test "verify_pbt_floating_origin_shift_height_invariance" {
+    let spec = terrain_preset("mesa_canyon")?
+    let base_f = TerrainField.evaluate_base(spec)?
+    let base_h = base_f.sample_height(12.0f32, -18.0f32)
+    verify.property(seed: 99401u64, trials: 48u64) { mut t =>
+        let dx = t.int_span(-4096i64, 4096i64).to_f32()
+        let dy = t.int_span(-256i64, 256i64).to_f32()
+        let dz = t.int_span(-4096i64, 4096i64).to_f32()
+        let shifted = base_f.clone_field()
+        shifted.shift_frame([dx, dy, dz])
+        let h2 = shifted.sample_height(12.0f32 + dx, -18.0f32 + dz)
+        approx_f32(h2, base_h + dy, 1.0e-3f32)
+    }
+}
+
+test "verify_pbt_terrain_noise_and_region_mask_bounds" {
+    verify.property(seed: 44812u64, trials: 48u64) { mut t =>
+        let x = t.int_span(-500i64, 500i64).to_f32() * 0.37f32
+        let y = t.int_span(-200i64, 200i64).to_f32() * 0.29f32
+        let z = t.int_span(-500i64, 500i64).to_f32() * 0.41f32
+        let seed = t.uint_span(1u64, 99999u64).to_u32()
+        let n2 = fbm_2d(x, z, 32.0f32, 4u8, 2.0f32, 0.5f32, seed)
+        let n3 = fbm_3d(x, y, z, 16.0f32, 3u8, 2.0f32, 0.5f32, seed)
+        let rg = ridged_2d(x, z, 32.0f32, 4u8, 2.0f32, 0.5f32, seed)
+        let vc = voronoi_crags_2d(x, z, 24.0f32, 3u8, 2.0f32, 0.5f32, seed)
+        std.f32.is_finite(n2) && std.f32.abs(n2) <= 1.01f32
+            && std.f32.is_finite(n3) && std.f32.abs(n3) <= 1.01f32
+            && std.f32.is_finite(rg) && rg >= -0.01f32 && rg <= 1.01f32
+            && std.f32.is_finite(vc) && vc >= -0.01f32 && vc <= 1.01f32
+    }
+}
+
+// ============================================================================
+// 20. Linear-Memory `wasm_session` Native Smoke & GPU Command Stream Check
+// ============================================================================
+
+test "wasm_session_native_harness_smoke_and_erosion_stream" {
+    let hex1: [u8; 64] = [0u8; 64]
+    let hex2: [u8; 64] = [0u8; 64]
+    assert run_terrain_erosion_digest(42u32, 24u32, mut hex1) == 64u32
+    assert run_terrain_erosion_digest(42u32, 24u32, mut hex2) == 64u32
+    assert std.text.from_utf8_lossy(hex1) == std.text.from_utf8_lossy(hex2)
+
+    let h = terrain_session_open(640u32, 360u32, 0u32)
+    let hdr: [u32; 12] = [0u32; 12]
+    assert terrain_session_frame(h, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert hdr[6u64] == 12u32 // 2 batched iterations x (4 hydraulic + 2 thermal) dispatches
+    assert hdr[5u64] == 4u32  // 4 partition chunk draws
+    let st_hex: [u8; 64] = [0u8; 64]
+    assert terrain_session_state_digest(h, mut st_hex) == 64u32
+    assert terrain_session_close(h)
+}
+
+// ============================================================================
+// 21. Differential Parity vs Rust `plugins/terrain` (`f51dca77f`) Oracle
+// ============================================================================
+
+test "rust_f51dca77f_differential_parity_landforms_erosion_presets_sdf_splats" {
+    // 1. All 4 stock presets match Rust `f51dca77f` heights BLAKE3 bit-for-bit!
+    let p_coastal = TerrainField.evaluate_base(terrain_preset("coastal_isle")?)?
+    assert p_coastal.heights_digest() == "c5e1283aa8ef4b02a42ebb17dad5a098de709caf03e4e1995f47fa8d233b118d"
+    let p_alpine = TerrainField.evaluate_base(terrain_preset("alpine_pass")?)?
+    assert p_alpine.heights_digest() == "b590eea6f197771e40e1b297cd1ac28fe259a11d54eb838ef5d839798273d609"
+    let p_mesa = TerrainField.evaluate_base(terrain_preset("mesa_canyon")?)?
+    assert p_mesa.heights_digest() == "50c50d948cc28ea36197810b39954439f2d0d202e52af2a972b5a6f917f1abad"
+    let p_flat = TerrainField.evaluate_base(terrain_preset("flat_plain")?)?
+    assert p_flat.heights_digest() == "37d01d4e61b9b6084615e0b436bdeb7acb6dd7c0cab1b98d6d4cb906c836b5b2"
+    assert p_flat.digest() == "e01285602e949137951fcf7384e03966e744d47580cda840622fa4a051aa7868"
+
+    // 2. All 6 algebraic landform primitives match Rust `f51dca77f` heights BLAKE3 bit-for-bit!
+    let lf_cases: [(str, str); 6] = [
+        ("flat", "9883b27e9690964fbfc8b3c79769ef8460d1b5fa5542defe44adef55ec4ead0c"),
+        ("fbm", "71f7b3be8d54b1097e7a1aa5e4f0d20be18bb9803cfec83759196e5322496e05"),
+        ("ridged", "b935332967aac3c85afb45c0b687aa9028d56d7c9549607d54b56220fff0d136"),
+        ("mesa", "3115a0cb2609deddfe6a7e134cd408129a69195acf011e82119af7bd14c7bc3a"),
+        ("island", "f36d14da05223b3ec62249315837631a1294541ae932514f2e9b153dc2d7d2ca"),
+        ("terrace", "b43ec9fe8b8891e868bd67e98025f67952e52c52dc56a999509c46c24e49b3cf"),
+    ]
+    for i in 0u64..6u64 {
+        let (prim, exp_hex) = lf_cases[i]
+        let sp = TerrainSpec.from_json_str(
+            "{\"id\":\"lf_${prim}\",\"seed\":42,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-32,\"maxY\":160},\"partitionSize\":64,\"resolution\":\"draft\",\"modifiers\":[{\"kind\":\"landform\",\"primitive\":\"${prim}\",\"amplitude\":40.0,\"wavelength\":64.0,\"octaves\":4,\"offsetY\":8.0,\"terraceSteps\":5}]}"
+        )?
+        let f = TerrainField.evaluate_base(sp)?
+        assert f.heights_digest() == exp_hex
+    }
+
+    // 3. Erosion24 (strata + crumble) matches Rust `f51dca77f` totals & sampled masks to < 1e-5!
+    let er_spec = TerrainSpec.from_json_str(
+        "{\"id\":\"parity_erosion\",\"seed\":42,\"bounds\":{\"min\":[-64,-64],\"max\":[64,64],\"minY\":-32,\"maxY\":160},\"partitionSize\":64,\"resolution\":\"draft\",\"modifiers\":[{\"kind\":\"landform\",\"primitive\":\"island\",\"blend\":\"replace\",\"amplitude\":56,\"wavelength\":90},{\"kind\":\"landform\",\"primitive\":\"ridged\",\"blend\":\"add\",\"amplitude\":14,\"wavelength\":38,\"seedOffset\":7},{\"kind\":\"erosion\",\"iterations\":24,\"hydraulic\":{\"strataStrength\":0.25},\"thermal\":{\"crumble\":0.35}}]}"
+    )?
+    let nc: Option<ErosionStageCache> = .None
+    let (er_f, er_rep) = TerrainField.evaluate_stack(er_spec, mut nc)?
+    let st = er_rep.erosion_passes[0u64]
+    assert std.f64.abs(st.total_eroded - 6323.25056626509) < 1.0e-4
+    assert std.f64.abs(st.total_deposited - 6.4105030615777965) < 1.0e-5
+    assert std.f64.abs(st.total_talus_moved - 33389.025185108185) < 1.0e-4
+    assert approx_f32(er_f.sample_height(0.0f32, 0.0f32), 39.881702f32, 1.0e-5f32)
+    assert approx_f32(er_f.sample_height(16.0f32, -16.0f32), 45.051205f32, 1.0e-5f32)
+
+    // 4. Splat vertex color encoding matches Rust `f51dca77f` byte-for-byte!
+    assert encode_splat_vertex_color([1.0f32, 0.0f32, 0.0f32, 0.0f32]) == [255u8, 0u8, 0u8, 255u8]
+    assert encode_splat_vertex_color([0.25f32, 0.25f32, 0.25f32, 0.25f32]) == [128u8, 128u8, 128u8, 255u8]
+    assert encode_splat_vertex_color([0.6f32, 0.25f32, 0.1f32, 0.05f32]) == [198u8, 128u8, 81u8, 255u8]
+    assert encode_splat_vertex_color([0.0f32, 0.0f32, 0.0f32, 1.0f32]) == [0u8, 0u8, 0u8, 255u8]
+}

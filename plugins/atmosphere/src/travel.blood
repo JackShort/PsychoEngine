@@ -1,0 +1,168 @@
+/// Integrate three overlapping 45-tick precipitation cohorts in the fixed simulation.
+///
+/// 1:1 deterministic port of `plugins/atmosphere/src/travel.rs` (`f51dca77f`).
+/// Each region owns 16 `vec4f` rows: metadata, then 3 x (rain/snow/hail displacement,
+/// origin, planar flow). Stable IDs survive priority edits, insertions, and deletions.
+namespace pe_atmosphere
+
+priv const TRAVEL_DT: f32 = 1.0f32 / 60.0f32
+priv const TRAVEL_TAU: f32 = 6.28318530717958647692f32
+
+@deterministic
+@inline
+priv fn travel_accumulate(prev: [f32; 4], velocity: [f32; 4], age: u32, known: bool) -> [f32; 4] {
+    if age == 0u32 {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    if !known {
+        let dt = age.to_f32() * TRAVEL_DT
+        return [velocity[0u64] * dt, velocity[1u64] * dt, velocity[2u64] * dt, velocity[3u64] * dt]
+    }
+    [
+        prev[0u64] + velocity[0u64] * TRAVEL_DT,
+        prev[1u64] + velocity[1u64] * TRAVEL_DT,
+        prev[2u64] + velocity[2u64] * TRAVEL_DT,
+        prev[3u64] + velocity[3u64] * TRAVEL_DT,
+    ]
+}
+
+@deterministic
+@inline
+priv fn travel_turns(previous: f32, rate: f32) -> f32 {
+    let x = previous + rate * TRAVEL_DT
+    let f = x - std.f32.floor(x)
+    if f < 0.0f32 { f + 1.0f32 } else { f }
+}
+
+@deterministic
+priv fn travel_prev_row(old: [[f32; 4]], idx: u64, known: bool) -> [f32; 4] {
+    if known && idx < old.len() { old[idx] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+}
+
+@deterministic
+pub fn AtmosphereState.update_travel(mut s: AtmosphereState, t: u32) {
+    if !s.active || (s.p[3u64][0u64].to_u32() & 18u32) == 0u32 {
+        if s.travel_len != 0u32 {
+            for i in 0u64..s.travel.len() {
+                s.travel[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            }
+            s.travel_len = 0u32
+        }
+        return
+    }
+    let old = Vec.with_capacity<[f32; 4]>(s.travel.len())
+    for i in 0u64..s.travel.len() { old.push(s.travel[i]) }
+    let old_len_raw = s.travel_len.to_u64()
+    let old_len = if old_len_raw < old.len() { old_len_raw } else { old.len() }
+    let len = s.n[REGION].to_u64()
+    let count = len * TRAVEL_STRIDE
+    let needed = if count > TRAVEL_ROWS { count } else { TRAVEL_ROWS }
+    while s.travel.len() < needed {
+        s.travel.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    let pv = s.p.view_of()
+    let old_v = old.view_of()
+    let g = packet_at(pv, REGION, 0u64)
+    let global_seed = if (pv[g][2u64].to_u32() & 1536u32) != 0u32 {
+        pv[g + 2u64][3u64]
+    } else {
+        s.seed().to_f32()
+    }
+    for j in 0u64..len {
+        let b = packet_at(pv, REGION, j)
+        let h = j * TRAVEL_STRIDE
+        let region_id = pv[b][0u64]
+        let known = false
+        let start: u64 = 0u64
+        let scan: u64 = 0u64
+        while scan < old_len {
+            if old_v[scan][0u64] == region_id {
+                known = true
+                start = scan
+                break
+            }
+            scan += TRAVEL_STRIDE
+        }
+        let m = pv[b][2u64].to_u32()
+        let b_wind = if (m & 4u32) != 0u32 { b } else { g }
+        let b_gust = if (m & 512u32) != 0u32 { b } else { g }
+        let b_turb = if (m & 1024u32) != 0u32 { b } else { g }
+        let b_scale = if (m & 2048u32) != 0u32 { b } else { g }
+        let b_period = if (m & 4096u32) != 0u32 { b } else { g }
+        let center = if j == 0u64 { xyz(pv[0u64]) } else { xyz(pv[b + 1u64]) }
+        let seed = if (m & 1536u32) != 0u32 { pv[b + 2u64][3u64] } else { global_seed }
+        let wind = v3_add(
+            xyz(pv[b_wind + 4u64]),
+            gust_vec(
+                xyz(pv[b_gust + 5u64]),
+                pv[b_turb + 5u64][3u64],
+                pv[b_scale + 6u64][0u64],
+                pv[b_period + 4u64][3u64],
+                v3_sub(center, s.frame),
+                pv[3u64][2u64],
+                seed,
+            ),
+        )
+        let q = if pv[b + 12u64][3u64] > 0.5f32 { b } else { g }
+        let speed = pv[q + 11u64]
+        let response = pv[q + 12u64]
+        let fl = pv[b + 6u64]
+        let tracer = (pv[3u64][0u64].to_u32() & 16u32) != 0u32 && j != 0u64
+        let previous = travel_prev_row(old_v, start, known)
+        let meta: [f32; 4] = [region_id, (t % TRAVEL_LIFE).to_f32(), 0.0f32, 0.0f32]
+        if tracer {
+            let spd = v3_length([fl[1u64], fl[2u64], 0.0f32])
+            let axis = local_vec(xyz(pv[b + 7u64]), pv[b + 3u64])
+            let abs_axis: [f32; 3] = [std.f32.abs(axis[0u64]), std.f32.abs(axis[1u64]), std.f32.abs(axis[2u64])]
+            let span = pe_math.f32_max(v3_dot(abs_axis, xyz(pv[b + 2u64])), 0.1f32)
+            meta[2u64] = travel_turns(previous[2u64], spd * 0.27f32 / span)
+            let ratio = fl[1u64] / pe_math.f32_max(spd, 0.02f32)
+            meta[3u64] = if known { blend(previous[3u64], ratio, 0.125f32) } else { ratio }
+        }
+        s.travel[h] = meta
+        for c in 0u64..3u64 {
+            let phase = (t % TRAVEL_LIFE) + c.to_u32() * (TRAVEL_LIFE / 3u32)
+            let age = phase % TRAVEL_LIFE
+            let generation = (t / TRAVEL_LIFE + phase / TRAVEL_LIFE) & U24
+            let dst = h + 1u64 + c * 5u64
+            let src = start + 1u64 + c * 5u64
+            for k in 0u64..3u64 {
+                s.travel[dst + k] = travel_accumulate(
+                    travel_prev_row(old_v, src + k, known),
+                    row(v3_scale(wind, response[k]), speed[k]),
+                    age,
+                    known,
+                )
+            }
+            let origin = if !known || age == 0u32 {
+                center
+            } else {
+                xyz(travel_prev_row(old_v, src + 3u64, known))
+            }
+            s.travel[dst + 3u64] = row(origin, generation.to_f32())
+            let integral = travel_accumulate(
+                travel_prev_row(old_v, src + 4u64, known),
+                [fl[1u64], fl[2u64], 0.0f32, 0.0f32],
+                age,
+                known,
+            )
+            for side in 0u64..2u64 {
+                integral[2u64 + side] = if tracer {
+                    let band = 2u64 * c + side
+                    let u = 0.07f32 + 0.67f32 * ((band.to_f32() + 0.5f32) / 6.0f32)
+                    let taper = (1.0f32 - smooth(u)) / (1.0f32 + pv[b + 7u64][3u64] * u)
+                    let rate = fl[2u64] * taper / (pe_math.f32_max(fl[3u64] * u, 0.02f32) * TRAVEL_TAU)
+                    let before = travel_prev_row(old_v, src + 4u64, known)[2u64 + side]
+                    travel_turns(before, rate)
+                } else {
+                    0.0f32
+                }
+            }
+            s.travel[dst + 4u64] = integral
+        }
+    }
+    for i in count..s.travel.len() {
+        s.travel[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    s.travel_len = count.to_u32()
+}

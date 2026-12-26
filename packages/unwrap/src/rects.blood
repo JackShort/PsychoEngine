@@ -1,0 +1,232 @@
+/// Lay boxes of whole texels side by side. Each goes to the lowest place on
+/// the skyline and, among equals, to the one that wastes least below it
+/// (Jylänki, "A Thousand Ways to Pack the Bin", 2010, "Skyline Bottom-Left").
+/// Exact 1:1 port of `crates/unwrap/src/rects.rs` (`f51dca77f`).
+namespace unwrap
+
+priv struct RectSky {
+    pub width: u32
+    pub steps: Vec<[u32; 2]>
+}
+
+/// The height at which a box rests on the steps from `i` on, and the area
+/// that it closes off below.
+@deterministic
+priv fn RectSky.rest(sky: RectSky, i: u64, wide: u32) -> Option<(u32, u64)> {
+    let x = sky.steps[i][0u64]
+    let x_end_u64 = x.to_u64() + wide.to_u64()
+    if x_end_u64 > sky.width.to_u64() {
+        return .None
+    }
+    let x_end = x_end_u64.to_u32()
+    let n = sky.steps.len()
+    let top: u32 = 0u32
+    let any = false
+    let k = i
+    while k < n && sky.steps[k][0u64] < x_end {
+        let h = sky.steps[k][1u64]
+        if !any || h > top {
+            top = h
+            any = true
+        }
+        k += 1u64
+    }
+    if !any { return .None }
+    let waste: u64 = 0u64
+    let j = i
+    while j < n && sky.steps[j][0u64] < x_end {
+        let next_x = if j + 1u64 < n { sky.steps[j + 1u64][0u64] } else { sky.width }
+        let seg_end = if next_x < x_end { next_x } else { x_end }
+        waste += (seg_end - sky.steps[j][0u64]).to_u64() * (top - sky.steps[j][1u64]).to_u64()
+        j += 1u64
+    }
+    .Some((top, waste))
+}
+
+@deterministic
+priv fn RectSky.put(mut sky: RectSky, i: u64, wide: u32, top: u32) {
+    let from = sky.steps[i][0u64]
+    let to = from + wide
+    let n = sky.steps.len()
+    let last = i
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        if sky.steps[k][0u64] < to {
+            last = k
+            break
+        }
+    }
+    let has_after = to < sky.width && (last + 1u64 >= n || sky.steps[last + 1u64][0u64] > to)
+    let after_h = sky.steps[last][1u64]
+
+    let next_steps = Vec.with_capacity<[u32; 2]>(n + 2u64)
+    for idx in 0u64..i {
+        next_steps.push(sky.steps[idx])
+    }
+    next_steps.push([from, top])
+    if has_after {
+        next_steps.push([to, after_h])
+    }
+    for idx in (last + 1u64)..n {
+        next_steps.push(sky.steps[idx])
+    }
+
+    // Merge consecutive steps with identical height (`dedup_by(|b, a| a[1] == b[1])`).
+    let deduped = Vec.with_capacity<[u32; 2]>(next_steps.len())
+    for idx in 0u64..next_steps.len() {
+        let st = next_steps[idx]
+        if deduped.is_empty() || deduped[deduped.len() - 1u64][1u64] != st[1u64] {
+            deduped.push(st)
+        }
+    }
+    sky.steps = move deduped
+}
+
+/// Where each box goes in a strip `width` wide that is as high as it needs to
+/// be, and that height. None when a box is wider than the strip. A box may
+/// keep `[0, 0]` for no size.
+@deterministic
+pub fn rects(sizes: [[u32; 2]], width: u32) -> Option<(u32, Vec<[u32; 2]>)> {
+    let n = sizes.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if sizes[i][0u64] > 0u32 && sizes[i][1u64] > 0u32 {
+            order.push(i)
+        }
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let sa = sizes[a]
+        let sb = sizes[b]
+        match u32_cmp(sb[1u64], sa[1u64]) {
+            .Equal => match u32_cmp(sb[0u64], sa[0u64]) {
+                .Equal => u64_cmp(a, b)
+                ord => ord
+            }
+            ord => ord
+        }
+    })
+
+    let init_steps = Vec.with_capacity<[u32; 2]>(16u64)
+    init_steps.push([0u32, 0u32])
+    let sky = RectSky { width, steps: move init_steps }
+    let out = Vec.filled<[u32; 2]>(n, [0u32, 0u32])
+    let high: u32 = 0u32
+
+    for oi in 0u64..order.len() {
+        let i = order[oi]
+        let wide = sizes[i][0u64]
+        let tall = sizes[i][1u64]
+        let found = false
+        let best_k: u64 = 0u64
+        let best_top: u32 = 0u32
+        let best_waste: u64 = 0u64
+        for k in 0u64..sky.steps.len() {
+            if sky.rest(k, wide) is .Some((top, waste)) {
+                let better = if !found {
+                    true
+                } else if top != best_top {
+                    top < best_top
+                } else if waste != best_waste {
+                    waste < best_waste
+                } else {
+                    k < best_k
+                }
+                if better {
+                    found = true
+                    best_k = k
+                    best_top = top
+                    best_waste = waste
+                }
+            }
+        }
+        if !found { return .None }
+        out[i] = [sky.steps[best_k][0u64], best_top]
+        let next_top = best_top + tall
+        sky.put(best_k, wide, next_top)
+        if next_top > high { high = next_top }
+    }
+    .Some((high, move out))
+}
+
+@inline
+@deterministic
+priv fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    if a == 0u32 { 0u32 } else { (a - 1u32) / b + 1u32 }
+}
+
+@inline
+@deterministic
+priv fn next_multiple_of_u32(val: u32, step: u32) -> u32 {
+    if step <= 1u32 { return val }
+    let r = val % step
+    if r == 0u32 { val } else { val + (step - r) }
+}
+
+@inline
+@deterministic
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// The strip that takes the least area, among widths from half to twice the
+/// side of a square that would hold it all. Width is a multiple of `step`, and
+/// neither side is longer than `most`. None when nothing of that kind fits.
+@deterministic
+pub fn squarish(sizes: [[u32; 2]], step: u32, most: u32) -> Option<([u32; 2], Vec<[u32; 2]>)> {
+    let area: u64 = 0u64
+    let widest: u32 = 0u32
+    for i in 0u64..sizes.len() {
+        let s = sizes[i]
+        area += s[0u64].to_u64() * s[1u64].to_u64()
+        if s[0u64] > widest { widest = s[0u64] }
+    }
+    let side = std.f64.ceil(std.f64.sqrt(area.to_f64())).to_u32()
+    let widths = Vec.with_capacity<u32>(16u64)
+    for k in 4u32..=16u32 {
+        let cand = div_ceil_u32(side * k, 8u32)
+        let clamped_lo = if cand < widest { widest } else { cand }
+        let aligned = next_multiple_of_u32(clamped_lo, step)
+        let w = if aligned > most { most } else { aligned }
+        if widths.is_empty() || widths[widths.len() - 1u64] != w {
+            widths.push(w)
+        }
+    }
+
+    let best_found = false
+    let best_size: [u32; 2] = [0u32, 0u32]
+    let best_at = Vec.new<[u32; 2]>()
+    let best_area: u64 = 0u64
+    let best_diff: u32 = 0u32
+
+    for wi in 0u64..widths.len() {
+        let w = widths[wi]
+        if rects(sizes, w) is .Some((h, at)) {
+            if h <= most {
+                let a = w.to_u64() * h.to_u64()
+                let diff = abs_diff_u32(w, h)
+                let better = if !best_found {
+                    true
+                } else if a != best_area {
+                    a < best_area
+                } else if diff != best_diff {
+                    diff < best_diff
+                } else {
+                    w < best_size[0u64]
+                }
+                if better {
+                    best_found = true
+                    best_size = [w, h]
+                    best_at = move at
+                    best_area = a
+                    best_diff = diff
+                }
+            }
+        }
+    }
+    if best_found {
+        .Some((best_size, move best_at))
+    } else {
+        .None
+    }
+}

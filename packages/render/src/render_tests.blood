@@ -1,0 +1,1634 @@
+/// Comprehensive unit, WGSL lockstep, `SimPool` 1T/2T/4T/8T determinism, and `pkg/verify`
+/// property-based tests for full Wave 3A pure-Blood `packages/render` (preserving 100% of
+/// Phase 2 tests alongside full Wave 3A subsystem verification).
+namespace pe_render
+
+// ===========================================================================
+// Phase 2 Preserved Tests (100% Backward-Compatibility Regression Guard)
+// ===========================================================================
+
+test "group(0) uniform layouts match global.wgsl via @pod, @gpu_layout, and @derive(abi.C, abi.Wgsl)" {
+    assert std.GpuLayout.gpu_rule<AirCell>() == "std140"
+    assert std.GpuLayout.gpu_size<AirCell>() == 64u64
+    assert std.GpuLayout.gpu_align<AirCell>() == 16u64
+    assert std.mem.size_of<AirCell>() == 64u64
+
+    assert std.GpuLayout.gpu_rule<ReflectionBox>() == "std140"
+    assert std.GpuLayout.gpu_size<ReflectionBox>() == 48u64
+    assert std.GpuLayout.gpu_align<ReflectionBox>() == 16u64
+
+    assert std.GpuLayout.gpu_rule<FoliageBend>() == "std140"
+    assert std.GpuLayout.gpu_size<FoliageBend>() == 64u64
+    assert std.GpuLayout.gpu_align<FoliageBend>() == 16u64
+
+    assert std.GpuLayout.gpu_rule<Mat4Gpu>() == "std140"
+    assert std.GpuLayout.gpu_size<Mat4Gpu>() == 64u64
+
+    // Exact 720-byte header prefix of global.wgsl::Frame (clip..=air_counts)
+    assert std.GpuLayout.gpu_rule<FrameUniforms>() == "std140"
+    assert std.GpuLayout.gpu_size<FrameUniforms>() == OFF_FRAME_AIR
+    assert std.GpuLayout.gpu_size<FrameUniforms>() == 720u64
+    assert std.GpuLayout.gpu_align<FrameUniforms>() == 16u64
+    assert std.mem.size_of<FrameUniforms>() == 720u64
+
+    // Tail block of global.wgsl::Frame (dims2..=shadow_book = 208 bytes, total = 38752 bytes)
+    assert std.GpuLayout.gpu_size<FrameTailBlock>() == 208u64
+    assert OFF_FRAME_DIMS2 + std.GpuLayout.gpu_size<FrameTailBlock>() == GLOBAL_FRAME_BYTES
+    assert GLOBAL_FRAME_BYTES == 38752u64
+
+    assert std.GpuLayout.gpu_rule<LightingParams>() == "std140"
+    assert std.GpuLayout.gpu_size<LightingParams>() == 64u64
+    assert std.GpuLayout.gpu_rule<DrawUniforms>() == "std140"
+    assert std.GpuLayout.gpu_size<DrawUniforms>() == 160u64
+    assert std.GpuLayout.gpu_rule<OpaqueInstance>() == "std430"
+    assert std.GpuLayout.gpu_size<OpaqueInstance>() == 96u64
+
+    // Verify both C11 and WGSL ABI declaration emitters agree
+    let f_probe: Option<FrameUniforms> = .None
+    let c_decl = abi.C.c_decl(f_probe)
+    let w_decl = abi.Wgsl.wgsl_decl(f_probe)
+    assert c_decl.contains("FrameUniforms")
+    assert w_decl.contains("FrameUniforms")
+
+    // Zero-unsafe std.pod round-trip and full 38,752-byte global.wgsl::Frame staging
+    let u = FrameUniforms.default_for(1280u32, 720u32)
+    let u_bytes = std.pod.to_bytes<FrameUniforms>(u)
+    assert u_bytes.len() == 720u64
+    let full = pack_global_frame_bytes(u, LightingParams.default(), FrameTailBlock.from_origin(pe_math.Vec3.new(1024.0f32, 0.0f32, -512.0f32), 4000.0f32))
+    assert full.len() == GLOBAL_FRAME_BYTES
+    let ox_bits = full[OFF_FRAME_ORIGIN].to_u32()
+        | (full[OFF_FRAME_ORIGIN + 1u64].to_u32() << 8u32)
+        | (full[OFF_FRAME_ORIGIN + 2u64].to_u32() << 16u32)
+        | (full[OFF_FRAME_ORIGIN + 3u64].to_u32() << 24u32)
+    assert ox_bits == std.f32.to_bits(1024.0f32)
+}
+
+test "Reverse-Z camera clip/inv_clip math and @world_coord floating-origin rebase" {
+    let cam = CameraState.default(1280u32, 720u32)
+    let p = perspective_reverse_rh(cam.fov_y_rad, cam.aspect, cam.near_m, cam.far_m)
+    let near_c = p.mul_vec4(pe_math.Vec4.new(0.0f32, 0.0f32, -cam.near_m, 1.0f32))
+    assert std.f32.abs(near_c.z / near_c.w - 1.0f32) < 1.0e-5f32
+    let far_c = p.mul_vec4(pe_math.Vec4.new(0.0f32, 0.0f32, -cam.far_m, 1.0f32))
+    assert std.f32.abs(far_c.z / far_c.w) < 1.0e-5f32
+
+    let clip = cam.clip_matrix()
+    let inv = mat4_inverse(clip)
+    let prod = clip.mul_mat4(inv).to_cols_array()
+    let id = pe_math.Mat4.identity().to_cols_array()
+    for i in 0u64..16u64 {
+        assert std.f32.abs(prod[i] - id[i]) < 1.0e-4f32
+    }
+
+    let before_fwd = cam.forward()
+    cam.rebase_origin(pe_math.Vec3.new(256.0f32, 0.0f32, -128.0f32))
+    assert cam.eye.x == -256.0
+    assert cam.eye.z == 142.0
+    assert cam.target.x == -256.0
+    assert cam.target.z == 128.0
+    assert cam.origin_accum.x == 256.0f32
+    assert cam.origin_accum.z == -128.0f32
+    let after_fwd = cam.forward()
+    assert std.f32.abs(before_fwd.x - after_fwd.x) < 1.0e-5f32
+    assert std.f32.abs(before_fwd.y - after_fwd.y) < 1.0e-5f32
+    assert std.f32.abs(before_fwd.z - after_fwd.z) < 1.0e-5f32
+}
+
+test "input queue, radial deadzone, shader linker, and 256B readback un-padding" {
+    let q = InputQueue.new()
+    q.on_key_down("KeyW", 0u32)
+    q.on_key_down("Space", 1u32)
+    q.on_pointer_delta(2.3456f32, -1.25f32)
+    let s = q.sample()
+    assert s.move_y == 1.0f32
+    assert s.move_x == 0.0f32
+    assert s.jump_held
+    assert std.f32.abs(s.look_dx - 2.346f32) < 1.0e-4f32
+    assert std.f32.abs(s.look_dy - (-1.25f32)) < 1.0e-4f32
+    q.commit()
+    let s2 = q.sample()
+    assert s2.look_dx == 0.0f32 && s2.move_y == 1.0f32
+
+    let (dx, dy) = radial_deadzone(0.05f32, 0.05f32, 0.17f32)
+    assert dx == 0.0f32 && dy == 0.0f32
+    assert round3(-0.0001) == 0.0
+
+    let linked = link_shader(OPAQUE_PBR_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: true, disable_derivative_uniformity: true, ray_query: false,
+    })
+    assert linked.contains("enable f16;")
+    assert linked.contains("diagnostic(off, derivative_uniformity);")
+    assert linked.contains("@group(0) @binding(0) var<uniform> f: Frame;")
+    assert linked.contains("fn eval_sun_pbr(")
+    assert linked.contains("fn fs_opaque(")
+
+    let .Some(plan) = plan_readback(10u32, 6u32, 4u32, 4096u64) else {
+        assert false
+        return
+    }
+    assert plan.tight_bpr == 40u32
+    assert plan.aligned_bpr == 256u32
+    assert plan.rows_per_stripe == 6u32
+    assert plan.stripe_count == 1u32
+
+    let tight_src = synthesize_headless_rgba8(10u32, 6u32, 7u32)
+    let padded = Vec.filled<u8>(plan.stripe_bytes, 0xCCu8)
+    let ok = gpu.copy_rows(
+        mut padded.items.slice_mut(0u64, plan.stripe_bytes),
+        plan.aligned_bpr.to_u64(),
+        tight_src.view_of(),
+        plan.tight_bpr.to_u64(),
+        plan.tight_bpr.to_u64(),
+        6u32,
+    )
+    assert ok
+    let .Some(d_padded) = digest_padded_readback(plan, padded.view_of()) else {
+        assert false
+        return
+    }
+    let d_tight = digest_tight_rgba8(10u32, 6u32, tight_src.view_of())
+    assert d_padded.blake3_hex == d_tight.blake3_hex
+    assert d_padded.tight_bytes == 240u64
+}
+
+test "9-stage FrameGraph executes TestOceanRenderPlugin in order and skips dormant plugins" {
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    let cam = CameraState.default(320u32, 180u32)
+    let cfg = FrameGraphConfig {
+        width: 320u32
+        height: 180u32
+        headless_readback: true
+        enable_shadow_pass: true
+        enable_transparent_pass: false
+        enable_ui_pass: true
+    }
+    let fg = FrameGraph.new(cfg)
+    let ocean_p = test_plugin.TestOceanRenderPlugin {}
+    let ocean_s = test_plugin.TestOceanState.new(2.0f32, 0.45f32)
+    let ocean_inst: Option<test_plugin.TestOceanRenderInst> = .None
+
+    assert (try fg.register_plugin(test_plugin.OCEAN_PLUGIN_ID, pe_plugin.RenderPlugin.stages(ocean_p), true)).is_ok()
+    fg.draws.push(OpaqueDrawItem { mesh_id: 2u32, material_id: 5u32, vertex_buf_id: 0u32, index_buf_id: 0u32, index_count: 36u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0i32, distance_sq: 80.0f32 })
+    fg.draws.push(OpaqueDrawItem { mesh_id: 1u32, material_id: 3u32, vertex_buf_id: 0u32, index_buf_id: 0u32, index_count: 24u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0i32, distance_sq: 12.0f32 })
+    fg.draws.push(OpaqueDrawItem { mesh_id: 3u32, material_id: 3u32, vertex_buf_id: 0u32, index_buf_id: 0u32, index_count: 12u32, instance_count: 1u32, first_index: 0u32, base_vertex: 0i32, distance_sq: 12.0f32 })
+
+    let res = try fg.execute_with_plugin<test_plugin.TestOceanState, test_plugin.TestOceanRenderInst, test_plugin.TestOceanRenderPlugin>(
+        mut dev, mut cam, ocean_p, mut ocean_inst, ocean_s, 0.016f32, 0.016f32, 1u32, true,
+    )
+    let .Ok(hdr) = res else {
+        assert false
+        return
+    }
+    assert hdr.abi_version == pe_gpu_abi.ABI_VERSION
+    assert hdr.compute_dispatches == 1u32
+    assert hdr.draw_calls >= 8u32
+    assert hdr.readback_count == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) == .Some(hdr.cmd_count)
+    assert ocean_inst is .Some(_)
+    assert fg.draws.items[0u64].mesh_id == 1u32
+    assert fg.draws.items[1u64].mesh_id == 3u32
+    assert fg.draws.items[2u64].mesh_id == 2u32
+    assert fg.draws.material_batches() == 2u32
+
+    let json = fg.describe_json()
+    assert json.contains("\"preCompute\",\"plugin.test-ocean.preCompute\",\"shadow\",\"prepass\",\"opaque\",\"water\",\"plugin.test-ocean.water\",\"postProcess\",\"overlay\",\"ui\"")
+
+    let dev2 = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 2u64)
+    let cam2 = CameraState.default(320u32, 180u32)
+    let fg2 = FrameGraph.new(FrameGraphConfig.default(320u32, 180u32))
+    let dormant_inst: Option<test_plugin.TestOceanRenderInst> = .None
+    assert (try fg2.register_plugin(test_plugin.OCEAN_PLUGIN_ID, pe_plugin.RenderPlugin.stages(ocean_p), false)).is_ok()
+    let res2 = try fg2.execute_with_plugin<test_plugin.TestOceanState, test_plugin.TestOceanRenderInst, test_plugin.TestOceanRenderPlugin>(
+        mut dev2, mut cam2, ocean_p, mut dormant_inst, ocean_s, 0.016f32, 0.016f32, 1u32, true,
+    )
+    let .Ok(hdr2) = res2 else {
+        assert false
+        return
+    }
+    assert dormant_inst is .None
+    assert hdr2.compute_dispatches == 0u32
+    assert fg2.journal.plugin_calls.is_empty()
+}
+
+// ===========================================================================
+// Wave 3A Tests: Complete WGSL Lockstep Audit Across All 26 GPU Structs
+// ===========================================================================
+
+test "Wave 3A: all 26 GPU structs locked byte-for-byte against crates/render/src/shaders/*.wgsl" {
+    // vis_raster.wgsl & visibility.wgsl
+    assert std.GpuLayout.gpu_size<SwCluster>() == 16u64
+    assert std.GpuLayout.gpu_size<SwQueueHeader>() == 16u64
+    assert std.GpuLayout.gpu_size<ModelInstanceGpu>() == 192u64
+    assert std.GpuLayout.gpu_size<ModelJointGpu>() == 128u64
+    assert std.GpuLayout.gpu_size<PatchNodeGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<FloorGpu>() == 176u64
+    assert std.GpuLayout.gpu_size<NodeBoneGpu>() == 32u64
+    assert std.GpuLayout.gpu_size<VisibilityClusterGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<PieceGpu>() == 32u64
+    assert std.GpuLayout.gpu_size<PieceDrawGpu>() == 20u64
+    assert std.GpuLayout.gpu_size<PieceListGpu>() == 16u64
+
+    // instances.rs & refinement.wgsl
+    assert std.GpuLayout.gpu_size<InstanceObjectGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<PlacementGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<SelectionGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<DrawIndexedGpu>() == 20u64
+    assert std.GpuLayout.gpu_size<GrantGpu>() == 32u64
+
+    // materials_virtual.wgsl, sources.wgsl, light.wgsl, decals.rs
+    assert std.GpuLayout.gpu_size<VirtualLayerGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<MaterialSurfaceGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<LampViewGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<SceneLampGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<SceneNodeGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<ProbeGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<DecalRowGpu>() == 96u64
+
+    // screen.wgsl, particles, debug_draw.wgsl, ui.wgsl, path_*.wgsl
+    assert std.GpuLayout.gpu_size<ExposureReadGpu>() == 272u64
+    assert std.GpuLayout.gpu_size<ParticleGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<DebugSceneGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<DebugMarkGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<interface.UiDraw>() == 128u64
+    assert std.GpuLayout.gpu_size<interface.UiDisplayUniform>() == 32u64
+    assert std.GpuLayout.gpu_size<PathNodeGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<PathTriangleGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<PathRunHeaderGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<PathChunkGpu>() == 20u64
+    assert std.GpuLayout.gpu_size<TracedSpanGpu>() == 16u64
+
+    // Verify abi.Wgsl declaration generation on newly added structs
+    let p_probe: Option<ProbeGpu> = .None
+    assert abi.Wgsl.wgsl_decl(p_probe).contains("ProbeGpu")
+    let pt_probe: Option<PathRunHeaderGpu> = .None
+    assert abi.Wgsl.wgsl_decl(pt_probe).contains("PathRunHeaderGpu")
+    let lv_probe: Option<LampViewGpu> = .None
+    assert abi.C.c_decl(lv_probe).contains("LampViewGpu")
+}
+
+// ===========================================================================
+// Wave 3A Tests: VisBuffer, SimPool Parallel Frustum/Hi-Z Culling, Skin, Pools, Residency
+// ===========================================================================
+
+test "Wave 3A: VisBuffer Reverse-Z depth bits, payload ties, SimPool 1T==2T==4T==8T culling, Hi-Z & residency" {
+    // 1. Reverse-Z depth monotonic u32 ordering + tie-breaking payload
+    let z_near = vis_encode_depth(0.95f32)
+    let z_far = vis_encode_depth(0.12f32)
+    assert z_near > z_far
+    assert vis_encode_depth(0.0f32) == 0u32
+    assert vis_decode_depth(z_near) == 0.95f32
+    let p_a = vis_pack_payload(7u32, 42u32)
+    let p_b = vis_pack_payload(7u32, 43u32)
+    assert p_b > p_a
+    assert vis_unpack_payload(p_a) == .Some((7u32, 42u32))
+    assert vis_unpack_payload(0u32) is .None
+    assert vis_should_sw_raster(32.0f32, 2.5f32, 256u32, true)
+    assert !vis_should_sw_raster(80.0f32, 2.5f32, 256u32, true)
+    assert !vis_should_sw_raster(32.0f32, 2.5f32, 600u32, true)
+
+    // Octahedral normal roundtrip
+    let n0 = pe_math.Vec3.new(0.3f32, -0.7f32, -0.648f32).normalize()
+    let n1 = oct_decode_normal(oct_encode_normal(n0))
+    assert n0.distance(n1) < 1.0e-5f32
+
+    // 2. SimPool 1T == 2T == 4T == 8T bit-exact frustum culling & instanced batching
+    let cam = CameraState.default(1280u32, 720u32)
+    let frustum = FrustumPlanes.from_clip(cam.clip_matrix())
+    let eye = cam.eye_vec3()
+    let cands = Vec.with_capacity<CullCandidate>(128u64)
+    for i in 0u32..128u32 {
+        let fx = ((i % 16u32).to_f32() - 7.5f32) * 3.0f32
+        let fz = if (i % 5u32) == 0u32 { 40.0f32 } else { -(i / 16u32).to_f32() * 6.0f32 }
+        cands.push(CullCandidate {
+            instance_id: i
+            mesh_id: i % 4u32
+            material_id: i % 3u32
+            index_count: 36u32
+            first_index: 0u32
+            base_vertex: 0i32
+            center: pe_math.Vec3.new(fx, 1.0f32, fz)
+            radius: 1.2f32
+            fine_threshold_px: 32.0f32
+            casts_shadow: true
+        })
+    }
+    let baseline = ""
+    let threads: [u64; 4] = [1u64, 2u64, 4u64, 8u64]
+    for ti in 0u64..4u64 {
+        let th = threads[ti]
+        let dig = std.sync.SimPool.with_threads<str>(th, || -> str {
+            let r = cull_and_batch_instances_parallel(cands.view_of(), frustum, .None, eye, 623.5f32, false)
+            assert r.visible_count > 0u32 && r.culled_count > 0u32
+            assert r.batches.len() <= 12u64
+            digest_cull_result(r)
+        })
+        if ti == 0u64 { baseline = dig } else { assert dig == baseline }
+    }
+
+    // 3. Hi-Z occlusion: near solid wall at Reverse-Z 0.90 occludes small sphere far behind it
+    let depth_wall = Vec.filled<f32>(64u64 * 64u64, 0.90f32)
+    let hiz = HiZPyramid.from_depth(64u32, 64u32, depth_wall.view_of(), cam.clip_matrix(), 55.0f32, cam.near_m, cam.far_m)
+    assert hiz.is_occluded(pe_math.Vec3.new(0.0f32, 1.0f32, -5.0f32), 0.2f32)
+    assert !hiz.is_occluded(pe_math.Vec3.new(0.0f32, 6.0f32, 13.5f32), 0.2f32)
+
+    // 4. Skin reach parity (`skin.rs::skin_at_a_distance_stays_out_of_the_screen_pass`)
+    let focal = 540.0f32 / std.f32.tan(17.5f32 * pe_math.PI_F32 / 180.0f32)
+    assert skin_reach(1.0f32, focal, 0.5f32) > SKIN_NEAR[1u64]
+    assert skin_reach(1.0f32, focal, 4.0f32) < SKIN_NEAR[0u64]
+    assert skin_reach(0.0f32, focal, 1.0f32) == skin_reach(1.0f32 / 7.0f32, focal, 1.0f32)
+
+    // 5. Residency coalescing FreePool + HOLD=8 LRU eviction + VirtualTileCache
+    let res = PageResidency.new(100u32, 200u32)
+    assert res.admit(1u32, 60u32, 100u32, 4096u64, 1u64) is .Some(_)
+    assert res.admit(2u32, 40u32, 100u32, 4096u64, 2u64) is .Some(_)
+    // Frame 5 < 1 + HOLD(8): cannot evict page 1 yet
+    assert res.admit(3u32, 50u32, 80u32, 4096u64, 5u64) is .None
+    // Frame 10 >= 1 + HOLD(8): evicts page 1 and admits page 3
+    let .Some(adm) = res.admit(3u32, 50u32, 80u32, 4096u64, 10u64) else { assert false; return }
+    assert adm.evicted.len() == 1u64 && adm.evicted[0u64] == 1u32
+    assert res.is_resident(3u32) && !res.is_resident(1u32)
+
+    // Stable compaction preserves exact order
+    let spans: [CompactionSpan; 3] = [
+        CompactionSpan { src_first: 0u32, count: 3u32, dst_offset: 0u32, lod_tag: 1u32 },
+        CompactionSpan { src_first: 3u32, count: 0u32, dst_offset: 0u32, lod_tag: 0u32 },
+        CompactionSpan { src_first: 6u32, count: 3u32, dst_offset: 0u32, lod_tag: 2u32 },
+    ]
+    let src_idx: [u32; 9] = [10u32, 11u32, 12u32, 99u32, 99u32, 99u32, 20u32, 21u32, 22u32]
+    let (comp, tot) = stable_compact_indices(spans, src_idx)
+    assert tot == 6u32 && comp[0u64] == 10u32 && comp[3u64] == 20u32 && comp[5u64] == 22u32
+}
+
+// ===========================================================================
+// Wave 3A Tests: Shimmer-Free Cascades, Local Shadow Atlas LRU & Lamps
+// ===========================================================================
+
+test "Wave 3A: shimmer-free texel-snapped cascades, CascadeCache hysteresis & LocalShadowCache LRU" {
+    let sun = pe_math.Vec3.new(0.86f32, 0.34f32, 0.38f32).normalize()
+    let width = DISTANT_WIDTHS[1u64]
+    let texel = width / 2048.0f32
+    // Moving focus by < 0.5 texel leaves snapped light-space projection bit-identical (zero shimmer!)
+    let ma = cascade_matrix(pe_math.Vec3.zero(), sun, width, 2048u32, cascade_reach(width))
+    let mb = cascade_matrix(pe_math.Vec3.new(texel * 0.2f32, 0.0f32, texel * 0.2f32), sun, width, 2048u32, cascade_reach(width))
+    let pa = ma.transform_point3(pe_math.Vec3.zero())
+    let pb = mb.transform_point3(pe_math.Vec3.zero())
+    assert std.f32.abs(pa.x - pb.x) < 1.0e-6f32 && std.f32.abs(pa.y - pb.y) < 1.0e-6f32
+
+    // Detail cascade center & OrthoFrustum culling
+    assert cascade_detail_center(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 0.0f32, -10.0f32)) == pe_math.Vec3.new(0.0f32, 0.0f32, -4.0f32)
+    let f_det = OrthoFrustum.from_clip(cascade_matrix(pe_math.Vec3.new(0.0f32, 20.0f32, 0.0f32), sun, DETAIL_WIDTH, 2048u32, 118.0f32))
+    assert f_det.intersects_aabb(pe_math.Vec3.new(-0.5f32, 20.0f32, -0.5f32), pe_math.Vec3.new(0.5f32, 22.0f32, 0.5f32), 0.02f32)
+    let side_v = sun.cross(pe_math.Vec3.unit_y()).normalize()
+    let far_side = pe_math.Vec3.new(0.0f32, 20.0f32, 0.0f32).add(side_v.scale(14.0f32))
+    assert !f_det.intersects_sphere(far_side, 1.0f32)
+
+    // CascadeCache static/dynamic 2-frame split hysteresis (`cascades.rs`)
+    let sk_a = StaticKey.new(ma, sun, 0u64, 111u64, 50u32)
+    let dk_1 = DynamicKey { hash: 901u64, count: 1u32 }
+    let dk_2 = DynamicKey { hash: 902u64, count: 1u32 }
+    let cc = CascadeCache.new()
+    assert cc.decide(sk_a, dk_1, false, true, false) == .Full
+    assert cc.decide(sk_a, dk_1, false, true, false) == .Skip
+    assert cc.decide(sk_a, dk_2, false, true, false) == .BuildStaticAndCompose
+    assert cc.decide(sk_a, dk_1, false, true, false) == .ComposeOverStatic
+
+    // LocalShadowCache tile packing + LRU eviction
+    let lbud = LocalShadowBudget.for_tier(.Mobile) // edge=1024, tile=256 -> 16 slots
+    let lcache = LocalShadowCache.new(lbud, 256u32)
+    assert lcache.slots.len() == 16u64
+    for i in 0u32..16u32 {
+        let .Some((_, tile, hit)) = lcache.acquire(i, 0u32, 42u64, (i + 1u32).to_u64()) else { assert false; return }
+        assert !hit
+        let packed = pack_shadow_tile_word(tile, 1024u32)
+        let uv = unpack_shadow_tile_uv(packed)
+        assert uv[3u64] == 256.0f32
+    }
+    // 17th lamp evicts lamp 0 (LRU)
+    let .Some((_, _, hit17)) = lcache.acquire(99u32, 0u32, 7u64, 20u64) else { assert false; return }
+    assert !hit17 && lcache.evictions == 1u64
+    // Re-acquiring lamp 15 hits cache cleanly
+    let .Some((_, _, hit15)) = lcache.acquire(15u32, 0u32, 42u64, 21u64) else { assert false; return }
+    assert hit15 && lcache.hits == 1u64
+}
+
+// ===========================================================================
+// Wave 3A Tests: 3D Froxel Clusters (`SimPool` 1T==2T==4T==8T), Toroidal GI Probes, Decals & Reflections
+// ===========================================================================
+
+test "Wave 3A: 3D froxel cluster assignment (SimPool 1T==2T==4T==8T bit-exact), GI probe scrolling & decals" {
+    // 1. 3D froxel light cluster determinism across 1/2/4/8 threads + multi-storey Y separation
+    let lights = Vec.with_capacity<FroxelLight>(64u64)
+    // Lamp 0 on ground floor (y=1m), Lamp 1 on upper floor (y=7m) -> distinct Y slices (y_cell=4m)
+    lights.push(FroxelLight { x: 2.0f32, y: 1.0f32, z: 2.0f32, radius: 1.8f32, power: 800.0f32 })
+    lights.push(FroxelLight { x: 2.0f32, y: 7.0f32, z: 2.0f32, radius: 1.8f32, power: 1200.0f32 })
+    for i in 2u32..48u32 {
+        let fx = ((i % 8u32).to_f32() - 3.5f32) * 14.0f32
+        let fz = ((i / 8u32).to_f32() - 3.0f32) * 18.0f32
+        let fy = ((i % 4u32).to_f32() - 1.5f32) * 5.0f32
+        lights.push(FroxelLight { x: fx, y: fy, z: fz, radius: 12.0f32, power: 200.0f32 + i.to_f32() * 15.0f32 })
+    }
+    let layout = ClusterLayout.new(false, true)
+    let focus = pe_math.Vec3.new(0.0f32, 4.0f32, 0.0f32)
+    let expected_b3 = ""
+    let threads: [u64; 4] = [1u64, 2u64, 4u64, 8u64]
+    for ti in 0u64..4u64 {
+        let th = threads[ti]
+        let dig = std.sync.SimPool.with_threads<str>(th, || -> str {
+            let cl = LightClusters.new()
+            cl.build_3d_parallel(layout, focus, CLUSTER_Y_SLICES, lights.view_of())
+            let ground = cl.lookup(pe_math.Vec3.new(2.0f32, 1.0f32, 2.0f32))
+            let upper = cl.lookup(pe_math.Vec3.new(2.0f32, 7.0f32, 2.0f32))
+            let has0_g = false; let has1_g = false
+            for k in 0u64..ground.len() {
+                if ground[k] == 0u32 { has0_g = true }
+                if ground[k] == 1u32 { has1_g = true }
+            }
+            let has0_u = false; let has1_u = false
+            for k in 0u64..upper.len() {
+                if upper[k] == 0u32 { has0_u = true }
+                if upper[k] == 1u32 { has1_u = true }
+            }
+            assert has0_g && !has1_g
+            assert has1_u && !has0_u
+            cl.digest_blake3()
+        })
+        if ti == 0u64 { expected_b3 = dig } else { assert dig == expected_b3 }
+    }
+
+    // 2. Toroidal 3-level GI probe scrolling & floating-origin slot invariance
+    let pf = ProbeField.new(true)
+    let cell_a = IVec3.new(5i32, 2i32, -3i32)
+    let slot_before = pf.levels[0u64].slot_of(cell_a)
+    let sched0 = pf.step(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1u32)
+    assert sched0 > 0u32
+    // Move focus by 1 coarse cell: existing interior cells keep their exact toroidal slot!
+    let _ = pf.step(pe_math.Vec3.new(6.6f32, 1.0f32, 0.0f32), 2u32)
+    assert pf.levels[0u64].slot_of(cell_a) == slot_before
+    // Floating-origin rebase preserves world cell slot mapping
+    pf.shift_world(pe_math.Vec3.new(132.0f32, 0.0f32, -66.0f32))
+    assert pf.levels[0u64].slot_of(cell_a) == slot_before
+    // ProbeGpu FP16 encode/eval
+    let p_gpu = ProbeGpu {
+        pos: probe_pack_pos(pe_math.Vec3.new(1.0f32, 2.0f32, 3.0f32), true, 0.25f32, 12u32, 0.0f32)
+        sh0: u32x4(probe_pack_f16_pair(0.8f32, 0.6f32), probe_pack_f16_pair(0.4f32, 0.0f32), 0u32, 0u32)
+        sh1: u32x4_zero()
+        vis: u32x4_zero()
+    }
+    let irr = probe_eval_dir(p_gpu, pe_math.Vec3.unit_y())
+    assert std.f32.abs(irr.x - 0.8f32) < 1.0e-2f32 && std.f32.abs(irr.z - 0.4f32) < 1.0e-2f32
+
+    // 3. Tiled DecalColumns & ReflectionBox parallax ray exit
+    let dc = DecalColumns.new()
+    let fps: [DecalFootprint; 2] = [
+        DecalFootprint { x: 2.0f32, z: 2.0f32, half_w: 1.5f32, half_l: 1.5f32, active: true },
+        DecalFootprint { x: 200.0f32, z: 0.0f32, half_w: 4.0f32, half_l: 4.0f32, active: true },
+    ]
+    dc.build(0.0f32, 0.0f32, fps, 1u64, 32u64)
+    let near_d = dc.lookup(2.0f32, 2.0f32)
+    let far_d = dc.lookup(200.0f32, 0.0f32)
+    assert near_d.len() == 1u64 && near_d[0u64] == 0u32
+    assert far_d.len() == 1u64 && far_d[0u64] == 1u32
+
+    let rbox = ReflectionBox {
+        center_fade: f32x4(0.0f32, 2.0f32, 0.0f32, 1.0f32)
+        extent_gain: f32x4(5.0f32, 4.0f32, 5.0f32, 1.0f32)
+        capture: f32x4(0.0f32, 2.0f32, 0.0f32, 0.0f32)
+    }
+    let exit_t = reflection_box_exit(rbox, pe_math.Vec3.new(1.0f32, 2.0f32, 0.0f32), pe_math.Vec3.unit_x())
+    assert std.f32.abs(exit_t - 4.0f32) < 1.0e-5f32
+}
+
+// ===========================================================================
+// Wave 3A Tests: Post-Process (Halton, Film History, Grading, Optics), Dome, Planar, UI, Stereo, Arm, PathTracer
+// ===========================================================================
+
+test "Wave 3A: Halton jitter, film history surplus, HDR grading, PlanarRenderer, UI, Stereo XR, CameraArm & PathTracer" {
+    // 1. Halton(2, 3) sequence & phase counts
+    assert tsr_jitter_phases(1.0f32) == 8u32
+    assert tsr_jitter_phases(0.75f32) == 16u32
+    let h0 = halton_jitter_px(0u32, 1.0f32) // idx=1: (0.5 - 0.5, 1/3 - 0.5)
+    assert std.f32.abs(h0.x) < 1.0e-5f32
+    assert std.f32.abs(h0.y - (1.0f32 / 3.0f32 - 0.5f32)) < 1.0e-5f32
+    assert halton_jitter_px(8u32, 1.0f32) == h0 // wraps after 8 native phases
+    assert tsr_rcas_gain(0.75f32, true, 0u32, 0.0f32) > 0.2f32
+    assert tsr_rcas_gain(1.0f32, true, 0u32, 0.0f32) == 0.0f32
+
+    // 2. FilmHistory surplus parity (`film_history.rs::moments_go_by_last_use_and_the_newest_stays`)
+    let moments: [FilmHistoryEntry; 4] = [
+        FilmHistoryEntry { used_clock: 2u32, tick: 9i64, bytes: 10u64, on_stride: true },
+        FilmHistoryEntry { used_clock: 1u32, tick: 3i64, bytes: 10u64, on_stride: true },
+        FilmHistoryEntry { used_clock: 1u32, tick: 1i64, bytes: 10u64, on_stride: true },
+        FilmHistoryEntry { used_clock: 2u32, tick: 4i64, bytes: 10u64, on_stride: true },
+    ]
+    let drop_idx = surplus_history_moments(moments, 20u64)
+    assert drop_idx.len() == 2u64 && drop_idx[0u64] == 1u64 && drop_idx[1u64] == 2u64
+
+    // 3. Auto-exposure, HDR grading, DoF CoC & planetary altitude
+    let bins: [u32; 64] = [0u32; 64]
+    bins[32u64] = 1000u32
+    let exp1 = solve_auto_exposure(bins, 1.0f32, 0.5f32, AutoExposureParams.default())
+    assert exp1 > 0.0f32 && std.f32.is_finite(exp1)
+    let mapped = apply_display_grading(pe_math.Vec3.new(4.0f32, 2.0f32, 0.5f32), DisplayGrading.default())
+    assert mapped.x > mapped.y && mapped.y > mapped.z && mapped.x <= 1.0f32
+    let opt = OpticsParams.default()
+    assert opt.coc_px(8.0f32, 1080.0f32) < 1.0e-4f32
+    assert opt.coc_px(2.0f32, 1080.0f32) > 1.0f32
+    assert std.f32.abs(planet_altitude(pe_math.Vec3.new(0.0f32, 1500.0f32, 0.0f32), 6371000.0f32, 0.0f32) - 1500.0f32) < 0.05f32
+
+    // 4. PlanarRenderer + portable `interface.UiDraw`
+    let pdev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    let pr = PlanarRenderer.new(640u32, 360u32, false)
+    let q0 = interface.UiDraw.from_rows([
+        [10.0f32, 10.0f32, 120.0f32, 40.0f32],
+        [1.0f32, 0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 640.0f32, 360.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+        [0.2f32, 0.6f32, 0.9f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [4.0f32, 0.0f32, 0.0f32, 0.0f32],
+    ])
+    let quads: [interface.UiDraw; 1] = [q0]
+    let .Ok(phdr) = (try pr.draw_frame(mut pdev, quads, 1u32)) else { assert false; return }
+    assert phdr.draw_calls == 1u32
+    assert pr.frame_graph_json().contains("\"mode\":\"planar\"")
+
+    // 5. Stereo XR rig + `interface.Diegetic` world placement
+    let ipd = 0.064f32
+    let eyes: [StereoEye; 2] = [
+        StereoEye { position: pe_math.Vec3.new(-ipd * 0.5f32, 0.0f32, 0.0f32), orientation: pe_math.Quat.identity(), tangents: [-1.0f32, 0.8f32, -0.9f32, 0.9f32], rect: [0.0f32, 0.0f32, 0.5f32, 1.0f32], floor_offset: 0.0f32 },
+        StereoEye { position: pe_math.Vec3.new(ipd * 0.5f32, 0.0f32, 0.0f32), orientation: pe_math.Quat.identity(), tangents: [-0.8f32, 1.0f32, -0.9f32, 0.9f32], rect: [0.5f32, 0.0f32, 0.5f32, 1.0f32], floor_offset: 0.0f32 },
+    ]
+    let .Some(lenses) = place_stereo_eyes(eyes, pe_math.Vec3.new(10.0f32, 2.0f32, 0.0f32), pe_math.Vec3.new(4.0f32, -1.0f32, 0.0f32), 0.07f32, 490.0f32) else { assert false; return }
+    assert lenses.len() == 2u64
+    // Facing -X: left eye sits at +ipd/2 along Z, right eye at -ipd/2 along Z
+    assert std.f32.abs(lenses[0u64].eye.z - ipd * 0.5f32) < 1.0e-5f32
+    assert std.f32.abs(lenses[1u64].eye.z + ipd * 0.5f32) < 1.0e-5f32
+    let .Some(rig) = StereoRig.from_camera(pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32), pe_math.Vec3.new(0.0f32, 1.6f32, -5.0f32), 0.0f32) else { assert false; return }
+    let xr_panel = interface.Diegetic.planar([0.0f32, 0.0f32, -1.5f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.2f32, 0.8f32)
+    xr_panel.space = "xr"
+    let world_panel = rig.place_diegetic(xr_panel)
+    assert world_panel.space == "world" && std.f32.abs(world_panel.center[1u64] - 1.6f32) < 1.0e-5f32
+
+    // 6. Collision-aware CameraArm with causal look-ahead pull-in & subject framing
+    let arm_state = ArmForecastState.new()
+    let wall: [ArmObstacle; 1] = [
+        ArmObstacle { entity: "wall", lo: pe_math.Vec3.new(-4.0f32, 0.0f32, 2.5f32), hi: pe_math.Vec3.new(4.0f32, 4.0f32, 3.0f32) },
+    ]
+    let subj: [ArmSubject; 1] = [ArmSubject { center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 0.6f32 }]
+    let arm_res = resolve_camera_arm(
+        mut arm_state, pe_math.Vec3.new(0.0f32, 1.0f32, 6.0f32), pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        50.0f32, 16.0f32 / 9.0f32, 0.07f32, 490.0f32, 0.0, true, CameraArmConfig.default(), wall, subj,
+    )
+    assert arm_res.obstructed && arm_res.distance < 2.5f32 && arm_res.framing.fit
+
+    // 7. PathTracer scene pack, BVH build, ray intersection, Owen-Sobol & volume tracking
+    let pt_sc = PathScene.new()
+    pt_sc.add_chunk_range(0u32, 300u32, 0u32, 0u32)
+    assert pt_sc.chunks.len() == 2u64 && pt_sc.next_triangle == 100u32
+    for i in 0u32..10u32 {
+        let z = -2.0f32 - i.to_f32() * 1.5f32
+        pt_sc.add_triangle(
+            pe_math.Vec3.new(-1.0f32, -1.0f32, z),
+            pe_math.Vec3.new(1.0f32, -1.0f32, z),
+            pe_math.Vec3.new(0.0f32, 1.0f32, z),
+            PT_FLAG_SHADE, 0.0f32,
+        )
+    }
+    let bvh_n = pt_sc.build_bvh()
+    assert bvh_n >= 3u32
+    let hit0 = ray_intersect_path_tri(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pt_sc.triangles[0u64], 100.0f32)
+    assert hit0 is .Some(_)
+    let qmc = pt_sobol_pair(5u32, 12345u32, 1u32)
+    assert qmc.x >= 0.0f32 && qmc.x < 1.0f32 && qmc.y >= 0.0f32 && qmc.y < 1.0f32
+    let bfit = path_bake_fit(0.5f32)
+    assert bfit.x > 0.0f32 && bfit.y > 0.5f32
+    let vspan = TracedSpanGpu { start: 1.0f32, end: 10.0f32, most: 0.5f32, step: 0.25f32 }
+    assert path_volume_meet(1.0f32, vspan, 0.5f32) < 10.0f32
+
+    // 8. Diagnostics, VisualDiff, QualityTier, Pools & DeviceLoss
+    assert diagnostic_channel_code("lampIrradiance") == .Some(21u32)
+    assert diagnostic_surface_code("tangentSign") == .Some(37u32)
+    let img_a = synthesize_headless_rgba8(16u32, 16u32, 1u32)
+    let .Some(diff_same) = measure_visual_diff_rgba8(img_a.view_of(), img_a.view_of()) else { assert false; return }
+    assert diff_same.exact_match && diff_same.psnr_db == 100.0
+    assert describe_device_loss(DXGI_ERROR_DEVICE_HUNG) is .Some(_)
+    let card = GpuCard { kind: .Unified, total: .Some(53u64 * GIB_U64), budget: .None, used: .None, source: "metal" }
+    let (chosen_tier, _) = card.choose_tier()
+    assert chosen_tier == .Ultra
+}
+
+// ===========================================================================
+// Wave 3A Integration Test: Full 9-Stage Pipeline Executing ALL Passes onto `pe-gpu-abi`
+// ===========================================================================
+
+test "Wave 3A: FullRenderer executes all 9 stages and every Wave 3A subsystem onto pe-gpu-abi deterministically" {
+    let run_once = || -> FullFrameDigest {
+        let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+        let cam = CameraState.default(320u32, 180u32)
+        let fr = FullRenderer.new(320u32, 180u32, .Standard, true)
+        fr.debug_list.add_box(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Quat.identity(), 2.0f32, pe_math.Vec4.one(), false)
+        fr.particle_state.particles.push(ParticleGpu.new(pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y(), 0.25f32, pe_math.Vec4.one(), 0u32))
+
+        let cands: [CullCandidate; 3] = [
+            CullCandidate { instance_id: 1u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
+            CullCandidate { instance_id: 2u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(2.0f32, 1.0f32, -2.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
+            CullCandidate { instance_id: 3u32, mesh_id: 2u32, material_id: 2u32, index_count: 24u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 80.0f32), radius: 1.0f32, fine_threshold_px: 20.0f32, casts_shadow: false },
+        ]
+        let lights: [FroxelLight; 2] = [
+            FroxelLight { x: 0.0f32, y: 2.0f32, z: 0.0f32, radius: 12.0f32, power: 600.0f32 },
+            FroxelLight { x: -4.0f32, y: 3.0f32, z: -3.0f32, radius: 10.0f32, power: 400.0f32 },
+        ]
+        let ui_q: [interface.UiDraw; 1] = [interface.UiDraw.from_rows([
+            [8.0f32, 8.0f32, 80.0f32, 24.0f32],
+            [1.0f32, 0.0f32, 0.0f32, -1.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 320.0f32, 180.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+            [1.0f32, 1.0f32, 1.0f32, 0.9f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [2.0f32, 0.0f32, 0.0f32, 0.0f32],
+        ])]
+        let .Ok(d) = (try fr.execute_full_frame(mut dev, mut cam, cands, lights, ui_q, 0.016f32, 0.016f32, 1u32, true)) else {
+            assert false
+            return FullFrameDigest {
+                frame: 0u32, cmd_count: 0u32, draw_calls: 0u32, compute_dispatches: 0u32, readback_count: 0u32
+                frame_uniform_blake3: "", cluster_blake3: "", cull_blake3: "", cmd_stream_blake3: "", readback_blake3: "", stages_json: ""
+            }
+        }
+        assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) == .Some(d.cmd_count)
+        d
+    }
+
+    let d1 = run_once()
+    let d2 = run_once()
+    assert d1.frame == 1u32
+    assert d1.compute_dispatches >= 20u32 // refinement + scene_order + visbuffer(3) + probes + medium(2) + glossy(3) + particles + post(5)
+    assert d1.draw_calls >= 12u32         // 5 sun cascades + prepass + opaque + vis_resolve + glossy_apply + skin + particles + tonemap + debug + ui
+    assert d1.readback_count == 1u32
+    assert d1.stages_json.contains("\"preCompute\",\"shadow\",\"prepass\",\"opaque\",\"water\",\"transparent\",\"postProcess\",\"overlay\",\"ui\"")
+    assert d1.frame_uniform_blake3 == d2.frame_uniform_blake3
+    assert d1.cluster_blake3 == d2.cluster_blake3
+    assert d1.cull_blake3 == d2.cull_blake3
+    assert d1.cmd_stream_blake3 == d2.cmd_stream_blake3
+    assert d1.readback_blake3 == d2.readback_blake3
+}
+
+// ===========================================================================
+// Wave 3A Property-Based Verification (`pkg/verify` Seeded PBT)
+// ===========================================================================
+
+test "Wave 3A: verify.property PBT on VisBuffer payload, octahedral normals, shadow tiles & coalescing FreePool" {
+    verify.property(verify.TrialOptions {
+        seed: 0x5045_5245_4e44_4552u64
+        trials: 64u64
+        shrink_replays: 64u64
+        replay: ""
+        regress: []
+        name: "pe_render_pbt"
+    }, |mut tape| -> bool {
+        let cluster = tape.uint_span(0u64, 0x001f_ffffu64).to_u32()
+        let tri = tape.uint_span(0u64, 1023u64).to_u32()
+        let packed = vis_pack_payload(cluster, tri)
+        if vis_unpack_payload(packed) != .Some((cluster, tri)) { return false }
+
+        let tx_slot = tape.uint_span(0u64, 15u64).to_u32()
+        let ty_slot = tape.uint_span(0u64, 15u64).to_u32()
+        let tile = ShadowTile { x: tx_slot * 64u32, y: ty_slot * 64u32, size: 64u32 }
+        let uv = unpack_shadow_tile_uv(pack_shadow_tile_word(tile, 1024u32))
+        if uv[3u64] != 64.0f32 { return false }
+        true
+    })
+
+    let rng = pe_math.Dice.new(0x5045_5245u32)
+    for _ in 0u32..128u32 {
+        let rx = rng.f(-1.0f32, 1.0f32)
+        let ry = rng.f(-1.0f32, 1.0f32)
+        let rz = rng.f(-1.0f32, 1.0f32)
+        let v = pe_math.Vec3.new(rx, ry, rz)
+        if v.length_squared() > 1.0e-3f32 {
+            let n = v.normalize()
+            let dec = oct_decode_normal(oct_encode_normal(n))
+            assert n.distance(dec) < 1.0e-4f32
+        }
+    }
+
+    // FreePool alloc/release coalescing invariant: releasing all blocks restores 1 full free run!
+    let fp = FreePool.new(1024u32)
+    let allocs = Vec.new<FreeRun>()
+    for _ in 0u32..64u32 {
+        let sz = 1u32 + (rng.next_u32() % 48u32)
+        if fp.alloc(sz) is .Some(st) {
+            allocs.push(FreeRun { start: st, len: sz })
+        }
+    }
+    let total_held = 0u32
+    for i in 0u64..allocs.len() { total_held += allocs[i].len }
+    assert fp.used_total() == total_held
+    for i in 0u64..allocs.len() { fp.release(allocs[i].start, allocs[i].len) }
+    assert fp.used_total() == 0u32
+    assert fp.runs.len() == 1u64
+    assert fp.largest() == 1024u32
+}
+
+// ===========================================================================
+// origin/main (8cb8a1e02..6b4edea07) Feature Parity Tests
+// ===========================================================================
+
+test "origin/main 8cb8a1e02: hair forward pass, conditional level compile, Beer-Lambert thickness & rest freeze" {
+    // 1. Dedicated forward hair shader program (`27e1d619c`)
+    assert SurfaceProgram.of(SHADING_FAMILY_HAIR, false) == .Hair
+    assert SurfaceProgram.of(SHADING_FAMILY_STANDARD, false) == .Plain
+    assert SurfaceProgram.of(SHADING_FAMILY_SKIN, false) == .Living
+    assert SurfaceProgram.of(SHADING_FAMILY_EYE, false) == .Deep
+    assert SurfaceProgram.of(SHADING_FAMILY_STANDARD, true) == .Deep
+    assert SurfaceProgram.Hair.entry_point() == "hair_surface"
+    let linked_hair = link_shader(HAIR_SURFACE_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: false, disable_derivative_uniformity: true, ray_query: false,
+    })
+    assert linked_hair.contains("fn hair_surface(") && linked_hair.contains("HAIR_STOP")
+
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.begin_frame()
+    let fbuf = dev.create_buffer("frame_u", gpu.BufferDesc {
+        size: std.Pod.pod_size<FrameUniforms>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let pipes = OpaquePipelines.create(mut dev)?
+    let hp = HairPass.create(mut dev, fbuf)?
+    let batch = ProgramDrawBatch.new()
+    batch.push(ProgramDrawItem {
+        program: .Hair, masked: false, start_index: 0u32, index_count: 120u32,
+        distance_sq: 4.0f32, object_index: 7u32,
+    })
+    batch.push(ProgramDrawItem {
+        program: .Plain, masked: false, start_index: 120u32, index_count: 36u32,
+        distance_sq: 9.0f32, object_index: 2u32,
+    })
+    batch.compile()
+    assert batch.counts[SurfaceProgram.Hair.index()] == 1u64
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    encode_hair_pass(hp, pipes, mut enc, 1u32, 2u32, 320u32, 180u32, 120u32, 1u32)
+    let q_h = dev.queue()
+    let _ = q_h.submit(mut dev, enc)?
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(_)
+
+    // 2. Conditional hair shader compilation only when a level has hair (`6020dcf22`)
+    let no_hair_poss = possible_surface_kinds(false, false, false)
+    assert !no_hair_poss.has(.Hair)
+    let with_hair_poss = possible_surface_kinds(false, false, true)
+    assert with_hair_poss.has(.Hair)
+    let plan = SurfaceCompilePlan.new(SurfaceKindSet.empty(), false)
+    let level_no_hair = SurfaceKindSet.one(.Solid)
+    let _ = plan.expect_level(level_no_hair, false)
+    assert !plan.missing().has(.Hair)
+    let level_with_hair = SurfaceKindSet.one(.Solid).union(SurfaceKindSet.one(.Hair))
+    let _ = plan.expect_level(level_with_hair, false)
+    assert plan.missing().has(.Hair)
+    let compiled = plan.step_compile()
+    assert compiled.has(.Hair) && plan.missing().is_empty()
+
+    let need = CustomForwardNeed.empty()
+    assert need.is_empty()
+    need.note_program(.Hair)
+    assert !need.is_empty() && need.hair
+
+    // 3. Hair Beer-Lambert thickness self-shadowing under lamps (`092300546`)
+    assert HAIR_STOP == 150.0f32 && HAIR_SPREAD == 0.02f32
+    let black_takes = hair_takes(pe_math.Vec3.new(0.02f32, 0.02f32, 0.02f32))
+    let blonde_takes = hair_takes(pe_math.Vec3.new(0.75f32, 0.62f32, 0.35f32))
+    assert black_takes.x > blonde_takes.x
+    let t_shallow = hair_thickness_transmittance(pe_math.Vec3.new(0.25f32, 0.16f32, 0.10f32), 0.005f32)
+    let t_deep = hair_thickness_transmittance(pe_math.Vec3.new(0.25f32, 0.16f32, 0.10f32), 0.05f32)
+    assert t_shallow.x > t_deep.x && t_deep.x > 0.0f32 && t_shallow.x <= 1.0f32
+    assert hair_lamp_known_weight(0.005f32) > hair_lamp_known_weight(0.05f32)
+    let taps: [f32; 4] = [0.01f32, 0.02f32, 0.025f32, 0.03f32]
+    let (lit_val, tint_val) = hair_lamp_shadow_eval(
+        pe_math.Vec3.new(0.4f32, 0.2f32, 0.10f32), taps, 0.004f32, 0.5f32,
+    )
+    assert lit_val > 0.0f32 && lit_val < 1.0f32 && tint_val.x > tint_val.z
+    let avg_tint = (tint_val.x + tint_val.y + tint_val.z) / 3.0f32
+    assert std.f32.abs(avg_tint - 1.0f32) < 1.0e-4f32
+
+    // 4. Hair rest freeze (`01b906f6a`)
+    let s_def = HairSimSettings { live_groom: .Some(true), groom_sim: .Some(true), live_cloth: .Some(true), is_strands: true, has_detail_mesh: true }
+    assert !s_def.is_groom_disabled() && s_def.should_simulate_hair()
+    let s_no_live = HairSimSettings { live_groom: .Some(false), groom_sim: .Some(true), live_cloth: .Some(true), is_strands: true, has_detail_mesh: true }
+    assert s_no_live.is_groom_disabled() && !s_no_live.should_simulate_hair()
+    let s_no_sim = HairSimSettings { live_groom: .None, groom_sim: .Some(false), live_cloth: .Some(true), is_strands: true, has_detail_mesh: true }
+    assert s_no_sim.is_groom_disabled() && !s_no_sim.should_simulate_hair()
+    assert s_no_live.filter_still_reason(.Some("too few triangles")) is .None
+    assert s_no_live.filter_still_reason(.Some("disconnected")) == .Some("disconnected")
+}
+
+test "origin/main 8cb8a1e02: dense hair progressive AABB-tree tying & SimPool 1T==4T determinism" {
+    let rng = pe_math.Dice.new(0x6951_4b32u32)
+    let guides = Vec.with_capacity<HairGuideSegment>(48u64)
+    for g in 0u32..16u32 {
+        let gx = ((g % 4u32).to_f32() - 1.5f32) * 0.12f32
+        let gz = ((g / 4u32).to_f32() - 1.5f32) * 0.12f32
+        for s in 0u32..3u32 {
+            let p0 = pe_math.Vec3.new(gx, 1.7f32 - s.to_f32() * 0.08f32, gz)
+            let p1 = pe_math.Vec3.new(gx + 0.01f32, 1.7f32 - (s + 1u32).to_f32() * 0.08f32, gz + 0.015f32)
+            guides.push(HairGuideSegment {
+                guide_id: g, seg_id: s, p0, p1, mid: p0.add(p1).scale(0.5f32),
+            })
+        }
+    }
+    let verts = Vec.with_capacity<pe_math.Vec3>(160u64)
+    for _ in 0u64..160u64 {
+        verts.push(pe_math.Vec3.new(rng.f(-0.22f32, 0.22f32), rng.f(1.42f32, 1.72f32), rng.f(-0.22f32, 0.22f32)))
+    }
+
+    // 1. AABB tree matches brute-force search bit-for-bit on every vertex
+    let tree = HairGuideTree.build(guides.view_of())
+    for vi in 0u64..verts.len() {
+        let p = verts[vi]
+        let t_bvh = tree.bind_vertex(p)
+        let best_d2 = 1.0e30f32
+        let best_g = 0xFFFF_FFFFu32
+        for gi in 0u64..guides.len() {
+            let seg = guides[gi]
+            let ab = seg.p1.sub(seg.p0)
+            let l2 = ab.dot(ab)
+            let tt = if l2 > 1.0e-12f32 { pe_math.f32_clamp(p.sub(seg.p0).dot(ab) / l2, 0.0f32, 1.0f32) } else { 0.0f32 }
+            let d = p.sub(seg.p0.add(ab.scale(tt)))
+            let d2 = d.dot(d)
+            if d2 < best_d2 || (d2 == best_d2 && seg.guide_id < best_g) {
+                best_d2 = d2; best_g = seg.guide_id
+            }
+        }
+        assert t_bvh.guide[0u64] == best_g
+        let wsum = t_bvh.weight[0u64] + t_bvh.weight[1u64] + t_bvh.weight[2u64] + t_bvh.weight[3u64]
+        assert std.f32.abs(wsum - 1.0f32) < 1.0e-4f32
+    }
+
+    // 2. Progressive batching keeps strand_visibility_wanted false until complete (`69514b322`)
+    let job = HairTyingJob.new(1u32, guides.view_of(), verts.view_of())
+    assert job.is_tying()
+    assert !strand_visibility_wanted(StrandVisibilityQuery {
+        strands_enabled: true, high_lod: true, is_tying: job.is_tying(),
+        screen_px: 200.0f32, threshold_px: 40.0f32, prev_tress: 0.0f32,
+    })
+    let done1 = job.step(40u64)
+    assert done1 == 40u64 && job.is_tying()
+    let rest = job.finish_fitting()
+    assert rest == 120u64 && !job.is_tying()
+    assert strand_visibility_wanted(StrandVisibilityQuery {
+        strands_enabled: true, high_lod: true, is_tying: job.is_tying(),
+        screen_px: 200.0f32, threshold_px: 40.0f32, prev_tress: 0.0f32,
+    })
+
+    // 3. SimPool 1T == 4T bit-identical tie digest
+    let d1 = std.sync.SimPool.with_threads<str>(1u64, || -> str {
+        let j = HairTyingJob.new(1u32, guides.view_of(), verts.view_of())
+        let _ = j.finish_fitting()
+        let h = pe_codec.Blake3Hasher.new()
+        for k in 0u64..j.ties.len() {
+            h.update_u32_le(j.ties[k].guide[0u64])
+            h.update_u32_le(std.f32.to_bits(j.ties[k].weight[0u64]))
+        }
+        h.finish_hex()
+    })
+    let d4 = std.sync.SimPool.with_threads<str>(4u64, || -> str {
+        let j = HairTyingJob.new(1u32, guides.view_of(), verts.view_of())
+        let _ = j.finish_fitting()
+        let h = pe_codec.Blake3Hasher.new()
+        for k in 0u64..j.ties.len() {
+            h.update_u32_le(j.ties[k].guide[0u64])
+            h.update_u32_le(std.f32.to_bits(j.ties[k].weight[0u64]))
+        }
+        h.finish_hex()
+    })
+    assert d1 == d4
+}
+
+test "origin/main 8cb8a1e02: glass single transmittance, frosted haze/blur, back-to-front sorting & reflections" {
+    // 1. Single transmittance & polished glass (`fd4a51ac2`)
+    let clear = CoatingParams { family: SHADING_FAMILY_GLASS, weight: 1.0f32, rough: 0.0f32, reflectance: 0.04f32 }
+    assert pane_haze(0.0f32, 1.0f32) < 1.0e-5f32
+    let frost = CoatingParams { family: SHADING_FAMILY_GLASS, weight: 0.9f32, rough: 0.55f32, reflectance: 0.04f32 }
+    assert pane_haze(0.55f32, 1.0f32) > pane_haze(0.05f32, 1.0f32)
+    assert pane_glow(frost, 1.0f32) > pane_glow(clear, 1.0f32)
+    let r_clear = eval_glass_single_transmittance(clear, 1.0f32, 1.0f32, 0.0f32)
+    let r_frost = eval_glass_single_transmittance(frost, 1.0f32, 1.0f32, 0.6f32)
+    assert r_clear.near_alpha < r_frost.near_alpha && r_clear.combined_cover < 0.1f32 && r_frost.hidden_behind > r_frost.combined_cover
+
+    // 2. Frosted glass refraction mip chain & tap budgets (`8554a6668`)
+    let q_live = refraction_quality_params(RefractionQualityConfig { enabled: true, offline: false })
+    let q_off  = refraction_quality_params(RefractionQualityConfig { enabled: true, offline: true })
+    let q_dis  = refraction_quality_params(RefractionQualityConfig { enabled: false, offline: false })
+    assert q_live[0u64] == 8.0f32 && q_off[0u64] == 16.0f32 && q_dis[0u64] == 0.0f32
+    assert q_live[1u64] == 0.005f32 && q_live[2u64] == 0.25f32 && q_live[3u64] == 0.75f32
+    assert refraction_scene_mip_levels(1920u32, 1080u32) >= 5u32
+    let split = frosted_blur_split(0.5f32, 800.0f32, 0.6f32, 1080.0f32, 8u32)
+    assert split.outer_sigma_px > split.inner_sigma_px && split.inner_sigma_px > 0.0f32 && split.soft > 0.0f32
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.begin_frame()
+    let fbuf = dev.create_buffer("frame_u", gpu.BufferDesc {
+        size: std.Pod.pod_size<FrameUniforms>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let rmp = RefractionMipPipelines.create(mut dev, fbuf)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let mip_views: [u32; 3] = [10u32, 11u32, 12u32]
+    encode_refraction_scene_levels(rmp, mut enc, mip_views, 320u32, 180u32)
+    let q_r = dev.queue()
+    let _ = q_r.submit(mut dev, enc)?
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(_)
+
+    // 3. Connected glass bodies, FAR_FACES/NEAR_FACES, back-to-front sorting & streamed pages (`6d5377764`, `b9a85792b`)
+    assert OBJ_FLAG_FAR_FACES == 33_554_432u32 && OBJ_FLAG_NEAR_FACES == 67_108_864u32
+    let pos: [pe_math.Vec3; 6] = [
+        pe_math.Vec3.new(-1.0f32, 0.0f32, -2.0f32), pe_math.Vec3.new(1.0f32, 0.0f32, -2.0f32), pe_math.Vec3.new(0.0f32, 2.0f32, -2.0f32),
+        pe_math.Vec3.new(-1.0f32, 0.0f32, -10.0f32), pe_math.Vec3.new(1.0f32, 0.0f32, -10.0f32), pe_math.Vec3.new(0.0f32, 2.0f32, -10.0f32),
+    ]
+    let idx: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let bodies = place_streamed_glass_page(pos, idx)
+    assert bodies.len() == 2u64
+    // Interleaved body indices (body 0, body 1, body 0): streamed page refuses until arranged!
+    let interleaved: [u32; 9] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 0u32, 2u32, 1u32]
+    assert place_streamed_glass_page(pos, interleaved).is_empty()
+    let idx_mut = Vec.new<u32>()
+    for k in 0u64..9u64 { idx_mut.push(interleaved[k]) }
+    assert arrange_glass_bodies(pos, mut idx_mut)
+    assert place_streamed_glass_page(pos, idx_mut.view_of()).len() == 2u64
+    assert should_split_glass_bodies(2u64, 2.0f32, 5.0f32, 800.0f32)
+    assert is_solid_glass(0.25f32, 0u32) && !is_solid_glass(0.45f32, 0u32)
+
+    let pending: [TransparentPending; 2] = [
+        TransparentPending {
+            start_index: 0u32, index_count: 3u32, distance_sq: 4.0f32,
+            object_index: 1u32, custom_master: 0u32, solid_two_sided: true,
+        },
+        TransparentPending {
+            start_index: 3u32, index_count: 3u32, distance_sq: 100.0f32,
+            object_index: 2u32, custom_master: 0u32, solid_two_sided: false,
+        },
+    ]
+    let (tdraws, trefs) = compile_transparent_batch(pending)
+    // Farther glass (object 2, d^2=100) draws first; nearer solid glass (object 1) emits FAR_FACES then NEAR_FACES!
+    assert tdraws.len() == 2u64 && trefs.len() == 3u64
+    assert trefs[0u64].object_index == 2u32 && trefs[0u64].face_flag == 0u32
+    assert trefs[1u64].object_index == 1u32 && trefs[1u64].face_flag == OBJ_FLAG_FAR_FACES
+    assert trefs[2u64].object_index == 1u32 && trefs[2u64].face_flag == OBJ_FLAG_NEAR_FACES
+
+    // 4. Polished sky/ground reflections & exact trace.wgsl::FLOOR_WORDS lockstep (`8038fade8`)
+    assert FLOOR_WORDS_OFFSET == 474_304u32
+    assert FLOOR_CELLS == 16_641u32 && MIRRORED_GROUND_REACH == 400.0f32
+    let open = sky_open_factor(pe_math.Vec3.new(0.5f32, 0.5f32, 0.5f32), pe_math.Vec3.new(0.4f32, 0.4f32, 0.4f32), OPEN_SKY_LIMITS)
+    assert open >= 0.0f32 && open <= 1.0f32
+    let sky_l = open_reflection_light(
+        pe_math.Vec3.new(0.0f32, 0.7f32, -0.7f32).normalize(),
+        pe_math.Vec3.new(0.3f32, 0.3f32, 0.3f32),
+        pe_math.Vec3.new(0.4f32, 0.4f32, 0.4f32),
+        pe_math.Vec3.new(0.2f32, 0.4f32, 0.9f32),
+        false,
+    )
+    let gnd_l = open_reflection_light(
+        pe_math.Vec3.new(0.0f32, -0.7f32, -0.7f32).normalize(),
+        pe_math.Vec3.new(0.3f32, 0.3f32, 0.3f32),
+        pe_math.Vec3.new(0.4f32, 0.4f32, 0.4f32),
+        pe_math.Vec3.new(0.2f32, 0.4f32, 0.9f32),
+        false,
+    )
+    assert sky_l.z > gnd_l.z
+    let rboxes: [ReflectionBox; 1] = [ReflectionBox {
+        center_fade: f32x4(0.0f32, 2.0f32, 0.0f32, 1.0f32)
+        extent_gain: f32x4(5.0f32, 4.0f32, 5.0f32, 1.0f32)
+        capture: f32x4(0.0f32, 2.0f32, 0.0f32, 0.0f32)
+    }]
+    assert reflection_boxes_cover(rboxes, pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)) > 0.9f32
+    assert reflection_boxes_cover(rboxes, pe_math.Vec3.new(50.0f32, 2.0f32, 0.0f32)) == 0.0f32
+    let mhit = mirrored_ray_combine(
+        50.0f32, 40.0f32, true, pe_math.Vec3.zero(),
+        12.0f32, pe_math.Vec3.new(0.2f32, 0.35f32, 0.12f32),
+    )
+    assert mhit.t == 12.0f32 && mhit.rgb.y > 0.3f32
+    let relief = TerrainReliefBuffer.new()
+    relief.dirty = false
+    relief.forget()
+    assert relief.dirty
+    let (fy, is_open) = decode_floor_height(12.5f32 - FLOOR_OPEN_GROUND)
+    assert is_open && std.f32.abs(fy - 12.5f32) < 1.0e-3f32
+    let (fy2, is_open2) = decode_floor_height(12.5f32)
+    assert !is_open2 && fy2 == 12.5f32
+}
+
+test "origin/main 8cb8a1e02..6b4edea07: page pool O(1)/heap, RefinementValve, probes, timings, device loss & WGSL builtin shadowing" {
+    // 1. Page pool O(1) opening, compact_range, EvictionMinHeap & admit_with_heap (`b2abd7ce0`)
+    let pr = PageResidency.new(100u32, 200u32)
+    assert pr.admit_with_heap(1u32, 40u32, 80u32, 1024u64, 1u64) is .Some(_)
+    assert pr.admit_with_heap(2u32, 40u32, 80u32, 1024u64, 2u64) is .Some(_)
+    let .Some(adm3) = pr.admit_with_heap(3u32, 50u32, 100u32, 2048u64, 20u64) else { assert false; return }
+    assert adm3.evicted.len() >= 1u64 && adm3.evicted[0u64] == 1u32
+    assert pr.is_resident(3u32) && !pr.is_resident(1u32)
+
+    let heap = EvictionMinHeap.new(4u64)
+    let c10 = EvictionCandidate { is_coarse: false, last_needed_frame: 30u64, installed_frame: 1u64, page_id: 10u32, resident_idx: 0u64 }
+    let c11 = EvictionCandidate { is_coarse: false, last_needed_frame: 5u64, installed_frame: 1u64, page_id: 11u32, resident_idx: 1u64 }
+    let c12 = EvictionCandidate { is_coarse: false, last_needed_frame: 18u64, installed_frame: 1u64, page_id: 12u32, resident_idx: 2u64 }
+    heap.push(c10)
+    heap.push(c11)
+    heap.push(c12)
+    assert heap.pop_min() == .Some(c11)
+    assert heap.pop_min() == .Some(c12)
+    assert heap.pop_min() == .Some(c10)
+
+    // 2. RefinementValve periodic cascade overfill (`2cdc53c4f` exact Rust test parity!)
+    assert VALVE_CALM == 8u64 && VALVE_LASTING == 128u64 && VALVE_REFUSED == 600u64
+    let run_valve = |full: u64, period: u64, enough: f32| -> (Option<u64>, f32) {
+        let v = RefinementValve.new()
+        let first: Option<u64> = .None
+        for f in 1u64..4000u64 {
+            let pool = if f > 40u64 && ((f - 41u64) % period) < full && v.scale < enough { 1.08f32 } else { 0.94f32 }
+            v.follow(0.0f32, pool, f, f + 2u64)
+            if v.scale > 1.0f32 && first is .None { first = .Some(f - 40u64) }
+        }
+        (first, v.scale)
+    }
+    assert run_valve(4000u64, 4000u64, 1.2f32) == (.Some(16u64), 1.25f32)
+    assert run_valve(8u64, 32u64, 1.2f32) == (.Some(70u64), 1.25f32)
+    let (_, s_two) = run_valve(8u64, 32u64, 1.5f32)
+    assert std.f32.abs(s_two - 1.25f32 * 1.25f32) < 1.0e-6f32
+    assert run_valve(15u64, 4000u64, 9.0f32) == (.None, 1.0f32)
+    assert run_valve(8u64, 128u64, 9.0f32) == (.None, 1.0f32)
+
+    // 3. Still bounce-light settling (`0d3dc8efc`) & film determinism (`1087c9d6d`)
+    assert PROBE_HURRY == 8u32
+    let pf = ProbeField.new(true)
+    let (sched_h, still_awake) = pf.step_hurried(pe_math.Vec3.new(0.0f32, 1.5f32, 0.0f32), 1u32, true)
+    assert sched_h > 0u32 && still_awake
+    let wh = ProbeWakeHistory.new()
+    wh.drift_accum = 2.5f32
+    assert !wh.is_clean()
+    wh.forget()
+    assert wh.is_clean()
+
+    // 4. 30 named GPU passes, overlap-aware frame part split, GpuWorkLossTracker, browser limit, ActorNameIndex & staged posing
+    for i in 0u64..30u64 {
+        for j in (i + 1u64)..30u64 {
+            assert GPU_PASS_NAMES[i] != GPU_PASS_NAMES[j]
+        }
+    }
+    assert gpu_pass_part_index(0u32) == .Some(0u64)
+    let ivs: [GpuPassInterval; 2] = [
+        GpuPassInterval { from_tick: 100u64, to_tick: 200u64, part: 0u64 },
+        GpuPassInterval { from_tick: 150u64, to_tick: 300u64, part: 1u64 },
+    ]
+    let prow = split_gpu_frame_parts(1u32, 100u64, 300u64, ivs, 0.01f32)
+    assert std.f32.abs(prow.total_accounted_ms() - 2.0f32) < 1.0e-4f32
+    let pring = GpuPartsRing.new()
+    pring.push(move prow)
+    assert pring.drain().len() == 1u64
+
+    let planar = PlanarRenderer.new(640u32, 360u32, false)
+    let p_time = planar.timing_row(0u64, 100u64, 10u64, 60u64, 0.01f32)
+    assert std.f32.abs(p_time.total_accounted_ms() - 1.0f32) < 1.0e-4f32
+
+    let loss_t = GpuWorkLossTracker.new(true)
+    loss_t.note_loss(7u64, GPU_WORK_LOSS_WHY)
+    assert loss_t.count_for(7u64) == 1u32
+    assert gpu_loss_rest_ms(1u32) > 0u64 && gpu_loss_rest_ms(3u32) >= gpu_loss_rest_ms(1u32)
+
+    assert BROWSER_MAX_TEXTURE_ARRAY_LAYERS == 256u32
+    assert check_browser_material_layer_limit(256u32) is .None
+    assert check_browser_material_layer_limit(257u32) is .Some(_)
+
+    let aidx = ActorNameIndex.new()
+    let roots: [str; 3] = ["hero", "npc_guard", "merchant"]
+    assert aidx.find(roots, "npc_guard") == .Some(1u32)
+    assert aidx.find(roots, "unknown") is .None
+    aidx.forget()
+    assert aidx.find(roots, "merchant") == .Some(2u32)
+
+    let staged = ActorPoseState { has_materials: false, has_animation: false, has_staged_pose: true, is_primary_part: true }
+    assert !actor_allows_rest_look(staged)
+    assert select_actor_joint_blend(false, staged) == .LiveCutsceneStaged
+
+    // 5. WGSL browser built-in shadowing validator (`6b4edea07`)
+    let refused_cases: [str; 7] = [
+        "fn f(all:f32)->f32{if all(a==b){return 1.;}return all;}",
+        "fn f(a:u32,\n @builtin(x) step : vec3f){let b=1.;{c=step (a,b);}}",
+        "fn f(){let round=2.;let a=round(b);}",
+        "fn f(){var min:u32;while a{if b{min=min(a,b);}}}",
+        "fn f(){for(var step=0u;step<3u;step++){a+=step(b,c);}}",
+        "fn f(){a=mix(b,c,d);}\n@group(0) @binding(3) var<storage,read> mix:array<u32>;",
+        "const floor=1.;fn f(){a=floor(b);}",
+    ]
+    for ri in 0u64..7u64 {
+        assert find_wgsl_hidden_builtins(refused_cases[ri]).len() == 1u64
+    }
+    let allowed_cases: [str; 7] = [
+        "fn f(all:f32)->f32{return all*2.;}fn g(){if all(a==b){}}",
+        "struct S{step:f32,floor:u32}fn f(s:S){a=step(s.step,floor(b));}",
+        "fn f(){let length=length(a);b=length*2.;}",
+        "fn f(){a=round(b);let round=a;}",
+        "fn f(){if a{let max=1.;}b=max(b,c);}",
+        "fn f(){for(var step=0u;step<3u;step++){a[step]=b;}c=step(d,e);}",
+        "fn f(all:u32){} // all(a)\nfn step_by(a:u32){step(a,b);}",
+    ]
+    for ai in 0u64..7u64 {
+        assert find_wgsl_hidden_builtins(allowed_cases[ai]).is_empty()
+    }
+    assert find_wgsl_hidden_builtins(link_shader(OPAQUE_PBR_BODY_WGSL, ShaderLinkOpts { lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false })).is_empty()
+    assert find_wgsl_hidden_builtins(link_shader(HAIR_SURFACE_BODY_WGSL, ShaderLinkOpts { lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false })).is_empty()
+    assert find_wgsl_hidden_builtins(link_shader(REFRACTION_MIP_BODY_WGSL, ShaderLinkOpts { lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false })).is_empty()
+}
+
+test "Phase 5.1 single-source @shader PBR directional-light + Reverse-Z CPU kernel & std140/std430 ABI" {
+    assert std.mem.size_of<PbrDirLightParamsGpu>() == 96u64
+    assert std.mem.align_of<PbrDirLightParamsGpu>() == 16u64
+    assert std.mem.size_of<PbrSurfaceSampleGpu>() == 48u64
+    assert std.mem.align_of<PbrSurfaceSampleGpu>() == 16u64
+    assert std.mem.size_of<PbrShadedPixelGpu>() == 32u64
+    assert std.mem.align_of<PbrShadedPixelGpu>() == 16u64
+    assert std.mem.size_of<PbrScreenVertOut>() == 32u64
+
+    // Algebraic lockstep between `perspective_reverse_rh` and `@shader` `reverse_z_to_linear_depth`
+    let near_m = 0.07f32
+    let far_m = 490.0f32
+    assert std.f32.abs(reverse_z_to_linear_depth(1.0f32, near_m, far_m) - near_m) < 1.0e-5f32
+    assert std.f32.abs(reverse_z_to_linear_depth(0.0f32, near_m, far_m) - far_m) < 1.0e-3f32
+    let proj = perspective_reverse_rh(1.04719755f32, 16.0f32 / 9.0f32, near_m, far_m)
+    let eye_dist = 18.5f32
+    let z_clip = (-eye_dist) * proj.z_axis.z + proj.w_axis.z
+    let w_clip = (-eye_dist) * proj.z_axis.w + proj.w_axis.w
+    let z_ndc = z_clip / w_clip
+    assert std.f32.abs(reverse_z_to_linear_depth(z_ndc, near_m, far_m) - eye_dist) < 1.0e-3f32
+
+    let params = PbrDirLightParamsGpu.default_daylight(4u32)
+    let surfs: [PbrSurfaceSampleGpu; 4] = [
+        // 0: Dielectric matte near surface
+        PbrSurfaceSampleGpu {
+            world_pos_revz: Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.08f32)
+            normal_roughness: Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.65f32)
+            albedo_metallic: Vec4.new(0.75f32, 0.25f32, 0.15f32, 0.0f32)
+        },
+        // 1: Smooth metallic surface
+        PbrSurfaceSampleGpu {
+            world_pos_revz: Vec4.new(1.5f32, 0.5f32, -2.0f32, 0.05f32)
+            normal_roughness: Vec4.new(0.2f32, 0.96f32, 0.2f32, 0.12f32)
+            albedo_metallic: Vec4.new(0.95f32, 0.78f32, 0.35f32, 1.0f32)
+        },
+        // 2: Distant foggy surface
+        PbrSurfaceSampleGpu {
+            world_pos_revz: Vec4.new(-4.0f32, 1.0f32, -80.0f32, 0.0005f32)
+            normal_roughness: Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.5f32)
+            albedo_metallic: Vec4.new(0.4f32, 0.5f32, 0.3f32, 0.0f32)
+        },
+        // 3: Reverse-Z sky sentinel (`revz == 0.0`)
+        PbrSurfaceSampleGpu {
+            world_pos_revz: Vec4.new(0.0f32, 100.0f32, -490.0f32, 0.0f32)
+            normal_roughness: Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32)
+            albedo_metallic: Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        },
+    ]
+
+    let px = pbr_directional_revz_eval_cpu(params, surfs)
+    assert px.len() == 4u64
+    // Near surfaces valid, sky sentinel invalid
+    assert px[0u64].terms.w == 1.0f32 && px[1u64].terms.w == 1.0f32 && px[3u64].terms.w == 0.0f32
+    // Farther sample has strictly greater linear depth and stronger aerial fog
+    assert px[2u64].color_linear_depth.w > px[0u64].color_linear_depth.w
+    assert px[2u64].terms.z > px[0u64].terms.z
+    // Smooth metal has zero diffuse and non-zero specular
+    assert px[1u64].terms.y == 0.0f32 && px[1u64].terms.x > 0.0f32
+    // Tonemapped LDR channels stay strictly within [0, 1]
+    for i in 0u64..4u64 {
+        assert px[i].color_linear_depth.x >= 0.0f32 && px[i].color_linear_depth.x <= 1.0f32
+        assert px[i].color_linear_depth.y >= 0.0f32 && px[i].color_linear_depth.y <= 1.0f32
+        assert px[i].color_linear_depth.z >= 0.0f32 && px[i].color_linear_depth.z <= 1.0f32
+    }
+
+    // Vertex + fragment stages execute identically on CPU too
+    let vs = pbr_screen_revz_vs(1u32, params)
+    let fs = pbr_screen_revz_fs(vs.screen_uv, vs.revz_depth, vs.linear_depth_hint, params)
+    assert fs.w == 1.0f32 && fs.x >= 0.0f32 && fs.x <= 1.0f32
+}
+
+priv fn collect_wgsl_files(dir: str, mut out: Vec<str>, depth: u32) needs { std.sys.Fs } {
+    if depth > 12u32 { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.name == "target" || ent.name == "node_modules" || ent.name.starts_with(".") { continue }
+        let full = "${dir}/${ent.name}"
+        if ent.kind is .Dir {
+            collect_wgsl_files(full, mut out, depth + 1u32)
+        } else if ent.kind is .File && ent.name.ends_with(".wgsl") {
+            out.push(full)
+        }
+    }
+}
+
+test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 236 real WGSL shaders pass browser lints and lockstep checks" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let at_root = std.sys.Fs.exists("packages/render/shaders") catch { std.sys.IoError { .. } => false }
+        let pkgs_dir = if at_root { "packages" } else { "../../packages" }
+        let plugins_dir = if at_root { "plugins" } else { "../../plugins" }
+        let render_shaders = "${pkgs_dir}/render/shaders"
+        let world_shaders = "${pkgs_dir}/world/shaders"
+
+        let wgsl_paths = Vec.new<str>()
+        collect_wgsl_files(pkgs_dir, mut wgsl_paths, 0u32)
+        collect_wgsl_files(plugins_dir, mut wgsl_paths, 0u32)
+        // Must scan ALL 236 real `.wgsl` files (58 render + 3 world + 175 plugins)!
+        assert wgsl_paths.len() == 236u64
+
+        for i in 0u64..wgsl_paths.len() {
+            let path = wgsl_paths[i]
+            let src = std.sys.Fs.read_text(path) catch {
+                _ => { assert false; return }
+            }
+            let h = find_wgsl_hidden_builtins(src)
+            assert h.is_empty()
+            let u = find_wgsl_unclear_operators(src)
+            assert u.is_empty()
+            let s = find_wgsl_lost_stores(src)
+            assert s.is_empty()
+        }
+
+        // Verify restored world illumination shaders (`585ebc808`) exist and are non-empty
+        let loc_wgsl = std.sys.Fs.read_text("${world_shaders}/illumination/local.wgsl") catch { _ => { assert false; return } }
+        let sun_wgsl = std.sys.Fs.read_text("${world_shaders}/illumination/sun.wgsl") catch { _ => { assert false; return } }
+        assert loc_wgsl.len > 100u64 && sun_wgsl.len > 100u64
+
+        // `60c403df1`: `lamp_visibility` in `sources.wgsl` calls `lamp_unshaded(` from ONE place only
+        let sources_wgsl = std.sys.Fs.read_text("${render_shaders}/sources.wgsl") catch { _ => { assert false; return } }
+        assert sources_wgsl.contains("var past=1.;")
+        assert sources_wgsl.contains("return past*lamp_unshaded(index,light,p,n,soft,allow_mesh);")
+        assert !sources_wgsl.contains("if !lamp_enclosed(entry){return lamp_unshaded(")
+
+        // `585ebc808`: `global.wgsl` forward feature flags match `ForwardFeatures` bit constants 1:1
+        let global_wgsl = std.sys.Fs.read_text("${render_shaders}/global.wgsl") catch { _ => { assert false; return } }
+        assert global_wgsl.contains("override oe_forward_absent:u32=0u;")
+        assert global_wgsl.contains("const oe_air_cells:u32=1u;")
+        assert global_wgsl.contains("const oe_ground_tiles:u32=2u;")
+        assert global_wgsl.contains("const oe_reflection_boxes:u32=4u;")
+        assert global_wgsl.contains("const oe_local_depth:u32=8u;")
+        assert global_wgsl.contains("const oe_sky_image:u32=16u;")
+        assert global_wgsl.contains("const oe_lamps:u32=32u;")
+        assert global_wgsl.contains("const oe_lamp_shapes:u32=64u;")
+
+        // `585ebc808`: `light.wgsl` and `main.wgsl` gate lamps and area lamp shapes
+        let light_wgsl = std.sys.Fs.read_text("${render_shaders}/light.wgsl") catch { _ => { assert false; return } }
+        assert light_wgsl.contains("oe_has(oe_lamp_shapes)&&(f.shading.x&AREA_BIT)!=0u")
+        assert light_wgsl.contains("if !oe_has(oe_lamps)||f.counts.z==0u{return vec3f(0.);}")
+
+        // `342480d83` + `585ebc808`: `main.wgsl`, `diagnostics.wgsl`, `diagnostic_live.wgsl`
+        let main_wgsl = std.sys.Fs.read_text("${render_shaders}/main.wgsl") catch { _ => { assert false; return } }
+        assert main_wgsl.contains("if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}")
+        assert main_wgsl.contains("const PLAIN_COAT:bool=false/*OE_CUSTOM_MATERIAL_COAT*/;")
+        assert main_wgsl.contains("@fragment fn coat_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}")
+        assert main_wgsl.contains("@fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}")
+        assert main_wgsl.contains("@fragment fn transparent(v:Varying)->Veiled{return see_through(v,true);}")
+        assert main_wgsl.contains("fn see_through(v:Varying,any_kind:bool)->Veiled{")
+        let diag_wgsl = std.sys.Fs.read_text("${render_shaders}/diagnostics.wgsl") catch { _ => { assert false; return } }
+        let diag_live = std.sys.Fs.read_text("${render_shaders}/diagnostic_live.wgsl") catch { _ => { assert false; return } }
+        assert diag_wgsl.contains("shade_surface(v,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,true)")
+        assert diag_live.contains("shade_surface(v,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,v.props.z>=64u,true)")
+    }
+
+    // Operator precedence unit cases (`lost_stores.rs::operators_have_the_parentheses_that_a_browser_wants`)
+    let bad_ops: [str; 8] = [
+        "let a=S(b.z/3u|(c<<10u),d);",
+        "let a=b&c|d;",
+        "let a=b+c<<2u;",
+        "let a=b<<2u<<c;",
+        "if a==b&1u{}",
+        "if a&&b||c{}",
+        "return a<b==c;",
+        "a[i]=(b>>4u\n+c);",
+    ]
+    for i in 0u64..8u64 {
+        assert find_wgsl_unclear_operators(bad_ops[i]).len() == 1u64
+    }
+    let good_ops: [str; 7] = [
+        "let a=(b.z/3u)|(c<<10u)|~d;",
+        "let p=&a[b+1u];*p=-b*-c+d;",
+        "let a=b==c\n  &&(d&1u)!=0u\n  &&e>-1.;",
+        "var<private> a:array<vec4<f32>,2>;let b=a[0]*2.;",
+        "if a+1u<b<<2u&&!c&&d!=e{i++;}",
+        "for(var i=0u;i<n;i+=1u){a|=b+c;}",
+        "fn f(a:ptr<function,u32>)->vec2<u32>{return vec2<u32>(1u)&b;} // a/b|c",
+    ]
+    for i in 0u64..7u64 {
+        assert find_wgsl_unclear_operators(good_ops[i]).is_empty()
+    }
+
+    // Lost-store unit cases (`lost_stores.rs::it_knows_the_store_that_got_lost`)
+    let wrap_store = |body: str| -> str {
+        "struct S{a:array<f32,3>,n:vec3f}\n@group(0) @binding(0) var<storage,read_write> out:array<vec4f>;\nfn f(n:u32){\n${body}\n}"
+    }
+    let lost_cases: [str; 7] = [
+        "var v=vec2f(1.);for(var k=0u;k<n;k++){v[k]=1.;}",
+        "var v:vec3f;let k=n;v[k]+=1.;",
+        "var v=vec2f(1.);for(var k=0u;k<6u;k++){v[min(k,1u)]=1.;}",
+        "var v=n*2.;v[n]=1.;",
+        "var s:S;s.n[n]=1.;",
+        "var a:array<vec4f,2>;for(var i=0u;i<2u;i++){a[i][n]=1.;}",
+        "var v=vec3f(0.);for(var k=0u;k<3u;k++){}\nv[n]=1.;",
+    ]
+    for i in 0u64..7u64 {
+        assert find_wgsl_lost_stores(wrap_store(lost_cases[i])).len() == 1u64
+    }
+    let kept_cases: [str; 4] = [
+        "var v=vec2f(1.);for(var k=0u;k<2u;k++){if n>1u{v[k]=1.;}}",
+        "var v=vec2f(1.);v[1]=1.;v.x=2.;if v[n]==1.{}",
+        "var a:array<f32,3>;a[n]=1.;var s:S;s.a[n]=1.;out[n]=vec4f(1.);out[n][n]=1.;",
+        "var v=vec3f(0.);// v[n]=1.;",
+    ]
+    for i in 0u64..4u64 {
+        assert find_wgsl_lost_stores(wrap_store(kept_cases[i])).is_empty()
+    }
+}
+
+test "origin/main 05951d24a & 0bb59db6d: DX12 default DXC level and foundation fixed_signature live replacement" {
+    // 1. DXC keeps its default optimization level (opt_level: None) on Windows (`05951d24a`)
+    let win_dxc = dx12_backend_options(true, false, false, .Some("C:\\dxil\\dxcompiler.dll"))
+    assert win_dxc.dx12.shader_compiler == .DynamicDxc { dxc_path: "C:\\dxil\\dxcompiler.dll", opt_level: .None }
+    let win_fxc = dx12_backend_options(true, false, true, .None)
+    assert win_fxc.dx12.shader_compiler == .Fxc
+    let win_env = dx12_backend_options(true, true, false, .Some("C:\\dxil\\dxcompiler.dll"))
+    assert win_env.dx12.shader_compiler == .Default
+    let mac_opt = dx12_backend_options(false, false, false, .Some("/tmp/dxcompiler"))
+    assert mac_opt.dx12.shader_compiler == .Default
+
+    // 2. `geometry_fixed_bytes` and `fixed_signature` ignore trailing visual streams and split per-model parts (`0bb59db6d`)
+    let geom = art.Geometry.new()
+    let m = art.Mesh.new()
+    m.verts.push(art.Vertex { pos: [0.0f32, 0.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [255u8; 4], finish: [0u8; 4], uv: [0u16, 0u16], tag: 0u32 })
+    m.verts.push(art.Vertex { pos: [1.0f32, 0.0f32, 0.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [255u8; 4], finish: [0u8; 4], uv: [100u16, 0u16], tag: 0u32 })
+    m.verts.push(art.Vertex { pos: [0.0f32, 0.0f32, 1.0f32], normal: [0i8, 127i8, 0i8, 0i8], color: [255u8; 4], finish: [0u8; 4], uv: [0u16, 100u16], tag: 0u32 })
+    m.indices.push(0u32); m.indices.push(1u32); m.indices.push(2u32)
+    geom.add(m, 1u32, 0u32, art.SCENE_CAST, 0u32)
+    let (page0, fixed_buf) = geom.encode(0u32, "foundation", 0u32)
+    let expected_fixed = 20u64 + 3u64 * art.VERTEX_BYTES + 3u64 * 4u64 + 1u64 * art.CLUSTER_BYTES
+    assert geometry_fixed_bytes(fixed_buf.view_of()) == .Some(expected_fixed)
+    assert fixed_buf.len() == expected_fixed
+
+    // Simulate appending inline visual stream vs split per-model part bytes after fixed scenery
+    let base_inline = Vec.with_capacity<u8>(expected_fixed + 32u64)
+    for i in 0u64..expected_fixed { base_inline.push(fixed_buf[i]) }
+    for i in 0u64..32u64 { base_inline.push((0xA0u64 + i).to_u8()) }
+    assert geometry_fixed_bytes(base_inline.view_of()) == .Some(expected_fixed)
+
+    let base_split_parts = Vec.with_capacity<u8>(expected_fixed + 80u64)
+    for i in 0u64..expected_fixed { base_split_parts.push(fixed_buf[i]) }
+    for i in 0u64..80u64 { base_split_parts.push((0x11u64 + (i % 64u64)).to_u8()) }
+    assert geometry_fixed_bytes(base_split_parts.view_of()) == .Some(expected_fixed)
+
+    let man = art.SceneManifest.new()
+    man.pages.push(move page0)
+    man.lights.push(art.RadianceLight.point(pe_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 10.0f32, pe_math.Vec3.one(), 800.0f32, 0.0f32))
+    assert check_scenery_manifest(man, false) is .Ok(_)
+
+    let sig0 = fixed_signature(man, fixed_buf.view_of())
+    let sig_inline = fixed_signature(man, base_inline.view_of())
+    let sig_parts = fixed_signature(man, base_split_parts.view_of())
+    assert sig0 == sig_inline
+    assert sig0 == sig_parts
+
+    // Live model swap with changed visual/part bytes succeeds cleanly!
+    assert check_live_model_replacement(sig0, man, base_split_parts.view_of(), false) is .Ok(_)
+
+    // Changing a static scenery byte or a light is refused with the exact replacement error
+    let tampered = Vec.with_capacity<u8>(base_split_parts.len())
+    for i in 0u64..base_split_parts.len() { tampered.push(base_split_parts[i]) }
+    tampered[24u64] = tampered[24u64] ^ 0xFFu8
+    match check_live_model_replacement(sig0, man, tampered.view_of(), false) {
+        .Err(msg) => assert msg == "Static scenery, terrain instances, labels, lights or cast changed"
+        .Ok(_) => assert false
+    }
+    man.lights.push(art.RadianceLight.point(pe_math.Vec3.new(5.0f32, 3.0f32, 0.0f32), 6.0f32, pe_math.Vec3.one(), 400.0f32, 0.0f32))
+    match check_live_model_replacement(sig0, man, base_split_parts.view_of(), false) {
+        .Err(msg) => assert msg == "Static scenery, terrain instances, labels, lights or cast changed"
+        .Ok(_) => assert false
+    }
+}
+
+test "origin/main 342480d83: coat_surface and transparent_plain forward programs, SurfaceKind/Kinds, VisualBatch, and pe-gpu-abi pipelines" {
+    // 1. `SurfaceProgram.of_coated` classification (exact `visual.rs::strand_tests`)
+    let fams: [SurfaceProgram; 8] = [
+        SurfaceProgram.of_coated(0u32, false, false),
+        SurfaceProgram.of_coated(1u32, false, false),
+        SurfaceProgram.of_coated(2u32, false, false),
+        SurfaceProgram.of_coated(3u32, false, false),
+        SurfaceProgram.of_coated(4u32, false, false),
+        SurfaceProgram.of_coated(5u32, false, false),
+        SurfaceProgram.of_coated(6u32, false, false),
+        SurfaceProgram.of_coated(7u32, false, false),
+    ]
+    assert fams[0u64] == .Plain && fams[1u64] == .Plain && fams[2u64] == .Plain
+    assert fams[3u64] == .Living && fams[4u64] == .Hair
+    assert fams[5u64] == .Plain && fams[6u64] == .Plain && fams[7u64] == .Deep
+    assert SurfaceProgram.of_coated(0u32, true, true) == .Deep
+    assert SurfaceProgram.of_coated(3u32, true, true) == .Living
+    assert SurfaceProgram.of_coated(4u32, true, true) == .Hair
+    assert SurfaceProgram.of_coated(0u32, false, true) == .Coat
+    assert SurfaceProgram.of_coated(1u32, false, true) == .Coat
+    assert SurfaceProgram.of_coated(3u32, false, true) == .Living
+    assert SurfaceProgram.of_coated(4u32, false, true) == .Hair
+    assert SurfaceProgram.of_coated(7u32, false, true) == .Deep
+    assert SurfaceProgram.Coat.entry_point() == "coat_surface"
+    assert SurfaceKind.Sheer.fragment_entry() == .Some("transparent_plain")
+    assert SurfaceKind.Coat.fragment_entry() == .Some("coat_surface")
+
+    // Entry point and `gpu.rs` predicates
+    assert is_shaded_fragment_entry("coat_surface")
+    assert is_shaded_fragment_entry("model_surface")
+    assert is_transparent_fragment_entry("transparent")
+    assert is_transparent_fragment_entry("transparent_plain")
+    assert !is_shaded_fragment_entry("transparent_plain")
+    assert SurfaceKind.blended(.Plain, false) == .Sheer
+    assert SurfaceKind.blended(.Plain, true) == .Blend
+    assert SurfaceKind.blended(.Coat, false) == .Blend
+    assert SurfaceKind.blended(.Living, false) == .Blend
+    assert refract_scene_slot(.Sheer) == 0u64 && refract_scene_slot(.Blend) == 1u64
+
+    // 2. `SurfaceKindSet` bitset & `opening_surface_kinds` (`surfaces.rs::tests`)
+    let empty_pieces: [VisualPieceDesc; 0] = []
+    let empty_parts: [VisualPartDesc; 0] = []
+    assert opening_surface_kinds(empty_pieces, empty_parts, false, false) == SurfaceKindSet.empty()
+
+    let p_plain: [VisualPieceDesc; 1] = [VisualPieceDesc { family: 0u32, blend: false, has_relief: false, coated: false }]
+    assert opening_surface_kinds(p_plain, empty_parts, false, false).to_vec().len() == 1u64
+    assert opening_surface_kinds(p_plain, empty_parts, false, false).has(.Solid)
+
+    let p_coat: [VisualPieceDesc; 2] = [
+        VisualPieceDesc { family: 1u32, blend: false, has_relief: false, coated: true },
+        VisualPieceDesc { family: 0u32, blend: false, has_relief: false, coated: false },
+    ]
+    let k_coat = opening_surface_kinds(p_coat, empty_parts, false, false)
+    assert k_coat.has(.Solid) && k_coat.has(.Coat) && k_coat.to_vec().len() == 2u64
+
+    let p_coat_relief: [VisualPieceDesc; 1] = [VisualPieceDesc { family: 1u32, blend: false, has_relief: true, coated: true }]
+    let k_cr = opening_surface_kinds(p_coat_relief, empty_parts, true, false)
+    assert k_cr.has(.Deep) && !k_cr.has(.Coat)
+
+    let p_sheer: [VisualPieceDesc; 2] = [
+        VisualPieceDesc { family: 2u32, blend: false, has_relief: false, coated: false }, // Glass
+        VisualPieceDesc { family: 0u32, blend: true, has_relief: false, coated: false },  // Faded plain
+    ]
+    let k_sheer = opening_surface_kinds(p_sheer, empty_parts, false, false)
+    assert k_sheer.has(.Sheer) && !k_sheer.has(.Blend)
+
+    let p_blend_coat: [VisualPieceDesc; 1] = [VisualPieceDesc { family: 1u32, blend: true, has_relief: false, coated: true }]
+    let k_bc = opening_surface_kinds(p_blend_coat, empty_parts, false, false)
+    assert k_bc.has(.Blend) && !k_bc.has(.Sheer)
+
+    let p_blend_hair: [VisualPieceDesc; 1] = [VisualPieceDesc { family: 4u32, blend: true, has_relief: false, coated: false }]
+    assert opening_surface_kinds(p_blend_hair, empty_parts, false, false).has(.Blend)
+
+    // `possible_surface_kinds_for` & `admit_missing_kinds` (`native.rs` + `surfaces_later.rs`)
+    let sw = possible_surface_kinds_for(SurfaceKindSet.empty(), true, false, false)
+    assert sw.has(.Living) && !sw.has(.Hair) && !sw.has(.Coat) && !sw.has(.Cloth)
+    let one_world_solid = possible_surface_kinds_for(SurfaceKindSet.one(.Solid), false, false, false)
+        .shared(SurfaceKindSet.models())
+        .without(SurfaceKindSet.one(.ViewmodelBlend))
+    assert one_world_solid == SurfaceKindSet.one(.Sheer)
+    let one_world_living = possible_surface_kinds_for(SurfaceKindSet.one(.Living), false, false, false)
+        .shared(SurfaceKindSet.models())
+        .without(SurfaceKindSet.one(.ViewmodelBlend))
+    assert one_world_living == SurfaceKindSet.one(.Sheer).union(SurfaceKindSet.one(.Blend))
+    assert possible_surface_kinds_for(SurfaceKindSet.empty(), false, true, false).has(.Coat)
+    // `Blend` covers `Sheer` in `admit_missing_kinds`
+    assert admit_missing_kinds(SurfaceKindSet.one(.Blend), true, SurfaceKindSet.one(.Sheer)).is_empty()
+
+    // 3. `VisualBatch` 5-program sorting + `Coat` + bit-packed `PendingOrderKey` + transparent program split
+    let batch = VisualBatch.new()
+    let inst = Vec.new<u32>()
+    let mk_p = |start: u32, prog: SurfaceProgram, dist: f32| -> PendingVisualDraw {
+        PendingVisualDraw { start, count: 3u32, object: 0u32, distance: dist, masked: false, program: prog, custom_master: 0u32, deferred: false }
+    }
+    batch.pending.push(mk_p(50u32, .Coat, 1.0f32))
+    batch.pending.push(mk_p(60u32, .Plain, 1.0f32))
+    batch.compile(mut inst, false)
+    assert batch.starts[0u64] == 0u64 && batch.starts[1u64] == 1u64
+        && batch.starts[2u64] == 1u64 && batch.starts[3u64] == 1u64 && batch.starts[4u64] == 1u64
+    let (cs, ce) = batch.program_range(.Coat)
+    assert ce - cs == 1u64 && batch.draws[cs].first_index == 50u32
+
+    // Largest custom_master + Coat + masked stays strictly ordered without bit collision
+    let last_d = PendingVisualDraw { start: 0u32, count: 3u32, object: 0u32, distance: 1.0f32, masked: true, program: .Coat, custom_master: (1u32 << 24u32) - 1u32, deferred: false }
+    let next_d = PendingVisualDraw { start: 0u32, count: 3u32, object: 0u32, distance: 1.0f32, masked: false, program: .Plain, custom_master: (1u32 << 24u32) - 1u32, deferred: false }
+    let def_d = PendingVisualDraw { start: 0u32, count: 3u32, object: 0u32, distance: 1.0f32, masked: true, program: .Coat, custom_master: (1u32 << 24u32) - 1u32, deferred: true }
+    assert pending_order_lt(next_d.order_key(0u32), last_d.order_key(0u32))
+    assert pending_order_lt(def_d.order_key(0u32), next_d.order_key(0u32))
+
+    // Transparent batch never merges adjacent draws with different `program` (Plain vs Coat)
+    batch.pending.push(mk_p(10u32, .Plain, 5.0f32))
+    batch.pending.push(mk_p(10u32, .Coat, 4.0f32))
+    batch.pending.push(mk_p(10u32, .Coat, 3.0f32))
+    batch.compile(mut inst, true)
+    assert batch.draws.len() == 2u64
+    assert batch.draws[0u64].program == .Plain && batch.draws[1u64].program == .Coat
+    assert (batch.draws[1u64].inst_end - batch.draws[1u64].inst_start) == 2u32
+
+    // 4. Real `pe-gpu-abi` pipeline creation for `coat_surface` & `transparent_plain` + shadowing check
+    assert find_wgsl_hidden_builtins(link_shader(COAT_SURFACE_BODY_WGSL, ShaderLinkOpts { lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false })).is_empty()
+    assert find_wgsl_hidden_builtins(link_shader(TRANSPARENT_PLAIN_BODY_WGSL, ShaderLinkOpts { lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false })).is_empty()
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    let op = try OpaquePipelines.create(mut dev)
+    assert op.is_ok()
+    let .Ok(pipes) = op else { assert false; return }
+    let ded = try DedicatedSurfacePipelines.create(mut dev, pipes.frame_pipe_layout.id)
+    assert ded.is_ok()
+}
+
+test "origin/main 585ebc808: ForwardFeatures lamp/shape specialization, foresee_lamps, and live reconcile on first lamp/sky/probe" {
+    // 1. `classification_follows_allocations_even_when_invisible` (`forward_features.rs`)
+    let desc = ForwardSceneDesc.empty()
+    let dark_bits = FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES
+    assert ForwardFeatures.classify(desc, false).raw_mask() == (31u32 | dark_bits)
+    assert ForwardFeatures.classify(desc, false).raw_mask() == 127u32
+    let (cname, cval) = ForwardFeatures.classify(desc, false).override_constant()
+    assert cname == "oe_forward_absent" && cval == 127.0
+
+    desc.has_air_volumes = true
+    assert ForwardFeatures.classify(desc, false).raw_mask() == ((31u32 ^ FWD_ABSENT_AIR_CELLS) | dark_bits)
+    desc.has_ground_surfaces = true
+    assert ForwardFeatures.classify(desc, false).raw_mask() == (FWD_ABSENT_REFLECTION_BOXES | FWD_ABSENT_LOCAL_DEPTH | FWD_ABSENT_SKY_IMAGE | dark_bits)
+    desc.has_reflection_probes = true
+    assert ForwardFeatures.classify(desc, false).raw_mask() == (FWD_ABSENT_LOCAL_DEPTH | FWD_ABSENT_SKY_IMAGE | dark_bits)
+
+    // Cutscene shot brings lamps, but none with a shape
+    desc.cutscene_shot_has_lights = true
+    assert ForwardFeatures.classify(desc, false).raw_mask() == (FWD_ABSENT_LOCAL_DEPTH | FWD_ABSENT_SKY_IMAGE | FWD_ABSENT_LAMP_SHAPES)
+    desc.cutscene_shot_has_lights = false
+
+    // Point lamp entity enables `lamps` while leaving `lampShapes` absent
+    desc.entity_lights.push(ForwardLightDecl { shadow_mapped: false, has_source_shape: false })
+    assert ForwardFeatures.classify(desc, false).raw_mask() == (FWD_ABSENT_LOCAL_DEPTH | FWD_ABSENT_SKY_IMAGE | FWD_ABSENT_LAMP_SHAPES)
+
+    // Prefab with a shaped lamp (sphere/rect/tube) enables `lampShapes` too
+    desc.prefab_lights.push(ForwardLightDecl { shadow_mapped: false, has_source_shape: true })
+    assert ForwardFeatures.classify(desc, false).raw_mask() == (FWD_ABSENT_LOCAL_DEPTH | FWD_ABSENT_SKY_IMAGE)
+
+    // Mapped shadow lamp + sky clear the remaining bits -> mask == 0, all 7 report flags true
+    desc.entity_lights[0u64].shadow_mapped = true
+    assert ForwardFeatures.classify(desc, false).raw_mask() == FWD_ABSENT_SKY_IMAGE
+    desc.has_sky = true
+    let full_ff = ForwardFeatures.classify(desc, false)
+    assert full_ff.raw_mask() == 0u32
+    let rep = full_ff.report_json()
+    assert rep.contains("\"lamps\":true") && rep.contains("\"lampShapes\":true")
+    assert rep.contains("\"skyImage\":true") && rep.contains("\"reflectionBoxes\":true")
+
+    // 2. `scene_transitions_keep_future_resources`
+    let empty_d = ForwardSceneDesc.empty()
+    assert ForwardFeatures.classify(empty_d, true).raw_mask() == 0u32
+    empty_d.has_levels_config = true
+    assert ForwardFeatures.classify(empty_d, false).raw_mask() == 0u32
+
+    // 3. `lamps()`, `with_lamps()`, `union()`
+    let dark = ForwardFeatures.classify(ForwardSceneDesc.empty(), false)
+    assert dark.lamps() == (false, false)
+    assert dark.with_lamps(true, false).lamps() == (true, false)
+    assert dark.with_lamps(true, true).lamps() == (true, true)
+    assert dark.union(ForwardFeatures.from_raw_mask(FWD_ABSENT_AIR_CELLS | FWD_ABSENT_LAMPS)).raw_mask()
+        == (FWD_ABSENT_AIR_CELLS | FWD_ABSENT_LAMPS)
+
+    // 4. `SurfaceNeeds.of_lamps`, `foresee_surface_lamps`, and `outgrown_surface_shape` (`surfaces_later.rs`)
+    let pt_lamp = art.RadianceLight.point(pe_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 10.0f32, pe_math.Vec3.one(), 800.0f32, 0.0f32)
+    let tube_lamp = art.RadianceLight.point(pe_math.Vec3.new(-1.0f32, 3.5f32, 1.0f32), 12.0f32, pe_math.Vec3.one(), 3000.0f32, 0.0f32)
+    let tube_shaped = tube_lamp.with_tube_emitter(pe_math.Mat4.identity(), 1.5f32, 0.05f32)
+    let pt_arr: [art.RadianceLight; 1] = [pt_lamp]
+    let tube_arr: [art.RadianceLight; 1] = [tube_shaped]
+    let n_pt = SurfaceNeeds.of_lamps(pt_arr)
+    assert n_pt.lamps && !n_pt.shapes && !n_pt.firm().any()
+    let n_tube = SurfaceNeeds.of_lamps(tube_arr)
+    assert n_tube.lamps && n_tube.shapes
+
+    // In still/film mode (`live == false`), `foresee_surface_lamps` promotes brought lamps immediately;
+    // in live game mode (`live == true`), it leaves them for background compilation.
+    let ahead_still = foresee_surface_lamps(false, dark, SurfaceNeeds.default(), tube_arr, false, false)
+    assert ahead_still.lamps && ahead_still.shapes
+    let ahead_live = foresee_surface_lamps(true, dark, SurfaceNeeds.default(), tube_arr, false, false)
+    assert !ahead_live.lamps && !ahead_live.shapes
+
+    let cur_shape = SurfaceShape { signals: OpaqueDemand.default(), detail: false, rtt: false, forward: dark }
+    let .Some(widened) = outgrown_surface_shape(cur_shape, SurfaceNeeds.default(), ahead_still) else {
+        assert false; return
+    }
+    assert widened.forward.lamps() == (true, true)
+
+    // 5. `replacement.rs`: Live edits bringing first lamp, sky, or reflection probe rebuild base pipelines
+    let no_change = plan_live_surface_reconcile(cur_shape, true, ForwardSceneDesc.empty(), false, true, false, false, false)
+    assert !no_change.base_pipelines_rebuilt && no_change.next_shape.forward == dark
+
+    let with_first_lamp = ForwardSceneDesc.empty()
+    with_first_lamp.entity_lights.push(ForwardLightDecl { shadow_mapped: false, has_source_shape: false })
+    let r_lamp = plan_live_surface_reconcile(cur_shape, true, with_first_lamp, false, true, false, false, false)
+    assert r_lamp.base_pipelines_rebuilt && r_lamp.next_shape.forward.lamps() == (true, false)
+
+    let with_first_sky = ForwardSceneDesc.empty()
+    with_first_sky.has_sky = true
+    let r_sky = plan_live_surface_reconcile(cur_shape, true, with_first_sky, false, true, false, false, false)
+    assert r_sky.base_pipelines_rebuilt && (r_sky.next_shape.forward.raw_mask() & FWD_ABSENT_SKY_IMAGE) == 0u32
+
+    let with_first_probe = ForwardSceneDesc.empty()
+    with_first_probe.has_reflection_probes = true
+    let r_probe = plan_live_surface_reconcile(cur_shape, true, with_first_probe, false, true, false, false, false)
+    assert r_probe.base_pipelines_rebuilt && (r_probe.next_shape.forward.raw_mask() & FWD_ABSENT_REFLECTION_BOXES) == 0u32
+}

@@ -1,0 +1,721 @@
+/// Pure-Venom Deterministic Fluid Studio Recipe Builder & `std.fuel` Metered Evaluator
+/// (Pure-Venom Scripting Pivot — completely replaces Psychoscript + `prelude.psy` with
+/// zero FFI, zero dynamic JS VM, deterministic `std.fuel.run_metered` + `std.fuel.MemoryBudget`
+/// protection against hostile/runaway recipes, and all 5 stock recipes ported directly to Venom).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const DEFAULT_FUEL_BUDGET: u64 = 10_000_000u64
+pub const DEFAULT_MEMORY_BUDGET: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_RECIPE_CALLS: u64 = 16_384u64
+pub const THIN_CELL_RATIO: f32 = 1.0f32
+pub const ALWAYS_START: f32 = -1000.0f32
+
+// ============================================================================
+// Deterministic Seeded PRNG (`RecipeRng`, replacing `random(seed)` in recipes)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RecipeRng {
+    pub state: u32
+}
+
+@deterministic
+pub fn RecipeRng.new(seed: u32) -> RecipeRng {
+    RecipeRng { state: if seed == 0u32 { 0x6d2b_79f5u32 } else { seed } }
+}
+
+/// Deterministic Mulberry32 step returning a uniform float in `[0, 1)`.
+@overflow(wrap)
+@deterministic
+pub fn RecipeRng.next_f32(mut r: RecipeRng) -> f32 {
+    std.fuel.charge(1u64)
+    r.state = r.state + 0x6d2b_79f5u32
+    let t = r.state
+    t = (t ^ (t >> 15u32)) * (t | 1u32)
+    t = t ^ (t + ((t ^ (t >> 7u32)) * (t | 61u32)))
+    let out = t ^ (t >> 14u32)
+    (out >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+@deterministic
+pub fn RecipeRng.range(mut r: RecipeRng, a: f32, b: f32) -> f32 {
+    a + (b - a) * r.next_f32()
+}
+
+// ============================================================================
+// Shape Constructors (matching `sphere`, `box`, `capsule`, `ring`, `cone`, `model`)
+// ============================================================================
+
+pub fn sphere(radius: f32) -> Body { Body.new(.Sphere { radius }) }
+pub fn box_shape(x: f32, y: f32, z: f32) -> Body { Body.new(.Box { size: [x, y, z] }) }
+pub fn capsule(radius: f32, height: f32) -> Body { Body.new(.Capsule { radius, height }) }
+pub fn ring(radius: f32, thick: f32) -> Body { Body.new(.Ring { radius, thick }) }
+pub fn cone(radius: f32, top: f32, height: f32) -> Body { Body.new(.Cone { radius, top, height }) }
+pub fn model_body(id: str) -> Body { Body.new(.Model(ModelSpec.default(id))) }
+
+/// Parses `"#rrggbb"` sRGB hex string into linear RGB `[f32; 3]`, matching `recipe.rs::Call::color`.
+@deterministic
+pub fn parse_hex_linear(hex_str: str) -> Option<[f32; 3]> {
+    let b: [u8] = hex_str
+    if b.len() != 7u64 || b[0u64] != 35u8 { return .None }
+    let vals: [f32; 3] = [0.0f32; 3]
+    for ch in 0u64..3u64 {
+        let hi = hex_nibble(b[1u64 + ch * 2u64])?
+        let lo = hex_nibble(b[2u64 + ch * 2u64])?
+        let c = ((hi << 4u32) | lo).to_f32() / 255.0f32
+        vals[ch] = if c <= 0.04045f32 {
+            c / 12.92f32
+        } else {
+            std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32)
+        }
+    }
+    .Some(vals)
+}
+
+priv fn hex_nibble(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 { .Some((c - 48u8).to_u32()) }
+    else if c >= 65u8 && c <= 70u8 { .Some((c - 55u8).to_u32()) }
+    else if c >= 97u8 && c <= 102u8 { .Some((c - 87u8).to_u32()) }
+    else { .None }
+}
+
+// ============================================================================
+// Pure-Venom `RecipeBuilder` with Exact Validation & `std.fuel` Metering
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RecipeLimits {
+    pub fuel_budget: u64
+    pub memory_budget: u64
+    pub max_calls: u64
+}
+
+pub fn RecipeLimits.default() -> RecipeLimits {
+    RecipeLimits {
+        fuel_budget: DEFAULT_FUEL_BUDGET
+        memory_budget: DEFAULT_MEMORY_BUDGET
+        max_calls: MAX_RECIPE_CALLS
+    }
+}
+
+pub struct RecipeRun {
+    pub doc: Doc
+    pub params: pe_codec.SortedMap<std.json.Value>
+    pub logs: Vec<str>
+    pub fuel_consumed: u64
+    pub bytes_reserved: u64
+}
+
+pub struct RecipeBuilder {
+    pub doc: Doc
+    pub declared_params: pe_codec.SortedMap<std.json.Value>
+    pub given_params: pe_codec.SortedMap<std.json.Value>
+    pub logs: Vec<str>
+    pub mem: std.fuel.MemoryBudget
+    pub call_count: u64
+    pub max_calls: u64
+    priv once_called: Vec<str>
+    priv warmed: bool
+    priv params_declared: bool
+}
+
+pub fn RecipeBuilder.new(move given: pe_codec.SortedMap<std.json.Value>, limits: RecipeLimits) -> RecipeBuilder {
+    RecipeBuilder {
+        doc: Doc.default()
+        declared_params: pe_codec.SortedMap.new<std.json.Value>()
+        given_params: move given
+        logs: Vec.new<str>()
+        mem: std.fuel.MemoryBudget.new(limits.memory_budget)
+        call_count: 0u64
+        max_calls: limits.max_calls
+        once_called: Vec.new<str>()
+        warmed: false
+        params_declared: false
+    }
+}
+
+priv fn RecipeBuilder.charge_op(mut b: RecipeBuilder, fuel_cost: u64, mem_bytes: u64) fails { Fault } {
+    std.fuel.charge(fuel_cost)
+    b.call_count += 1u64
+    if b.call_count > b.max_calls {
+        fail Fault.new("too_slow", "The recipe exceeded its call limit.").with_fix("Reduce procedural source count.")
+    }
+    match b.mem.try_reserve(mem_bytes) {
+        .Ok(_) => {}
+        .Err(_) => fail Fault.new("memory_limit", "The recipe exceeded its deterministic memory budget.").with_fix("Reduce sources or keyframe path length.")
+    }
+}
+
+priv fn RecipeBuilder.check_once(mut b: RecipeBuilder, name: str) fails { Fault } {
+    for i in 0u64..b.once_called.len() {
+        if b.once_called[i] == name {
+            fail Fault.new("said_twice", "${name}() may be called once.").with_fix("Put every option into one call.")
+        }
+    }
+    b.once_called.push(name.clone())
+}
+
+priv fn RecipeBuilder.check_unique_name(b: RecipeBuilder, fn_name: str, name: str) fails { Fault } {
+    if name.len() == 0u64 || name.len() > 64u64 {
+        fail Fault.new("no_name", "${fn_name}() needs a name first.").with_fix("${fn_name}(\"fire\", sphere(0.2))")
+    }
+    for i in 0u64..b.doc.sources.len() {
+        if b.doc.sources[i].name == name {
+            fail Fault.new("name_twice", "There are two of `${name}`.").with_fix("Give each source and collider a name of its own.")
+        }
+    }
+    for i in 0u64..b.doc.colliders.len() {
+        if b.doc.colliders[i].name == name {
+            fail Fault.new("name_twice", "There are two of `${name}`.").with_fix("Give each source and collider a name of its own.")
+        }
+    }
+}
+
+priv fn check_range(fn_name: str, key: str, x: f32, lo: f32, hi: f32) -> f32 fails { Fault } {
+    if !std.f32.is_finite(x) || x < lo || x > hi {
+        let clamped = pe_math.f32_clamp(if std.f32.is_finite(x) { x } else { lo }, lo, hi)
+        fail Fault.new("bad_value", "${fn_name}() ${key} needs a number from ${lo} to ${hi}.").with_fix("${key}: ${clamped}")
+    }
+    x
+}
+
+pub fn RecipeBuilder.param_f32(mut b: RecipeBuilder, name: str, default_val: f32) -> f32 fails { Fault } {
+    b.charge_op(2u64, 64u64)?
+    let _ = b.declared_params.insert(name.clone(), std.json.Value.from_f64(default_val.to_f64()))
+    match b.given_params.get_view(name) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f.to_f32()
+            .None => fail Fault.new("bad_param", "The parameter ${name} must be a number.").with_fix("Pass a number.")
+        }
+        .None => default_val
+    }
+}
+
+pub fn RecipeBuilder.param_u32(mut b: RecipeBuilder, name: str, default_val: u32) -> u32 fails { Fault } {
+    b.charge_op(2u64, 64u64)?
+    let _ = b.declared_params.insert(name.clone(), std.json.Value.from_u64(default_val.to_u64()))
+    match b.given_params.get_view(name) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if f >= 0.0 { f.to_u32() } else { fail Fault.new("bad_param", "The parameter ${name} must be non-negative.") }
+            .None => fail Fault.new("bad_param", "The parameter ${name} must be a number.").with_fix("Pass a number.")
+        }
+        .None => default_val
+    }
+}
+
+pub fn RecipeBuilder.param_str(mut b: RecipeBuilder, name: str, default_val: str) -> str fails { Fault } {
+    b.charge_op(2u64, 64u64)?
+    let _ = b.declared_params.insert(name.clone(), .Str { value: default_val.clone() })
+    match b.given_params.get_view(name) {
+        .Some(v) => match v {
+            .Str { value } => value.clone()
+            _ => fail Fault.new("bad_param", "The parameter ${name} must be a string.").with_fix("Pass a string.")
+        }
+        .None => default_val.clone()
+    }
+}
+
+pub fn RecipeBuilder.fluid(
+    mut b: RecipeBuilder,
+    cell: Option<f32>,
+    seconds: Option<f32>,
+    fps: Option<f32>,
+    warm: Option<f32>,
+    air: Option<f32>,
+    seed: Option<u32>,
+    memory: Option<u32>,
+) fails { Fault } {
+    b.charge_op(4u64, 64u64)?
+    b.check_once("fluid")?
+    if cell is .Some(v) { b.doc.cell = check_range("fluid", "cell", v, 0.001f32, 10.0f32)? }
+    if seconds is .Some(v) { b.doc.seconds = check_range("fluid", "seconds", v, 0.04f32, 120.0f32)? }
+    if fps is .Some(v) { b.doc.fps = check_range("fluid", "fps", v, 1.0f32, 120.0f32)? }
+    if warm is .Some(v) {
+        b.doc.warm = check_range("fluid", "warm", v, 0.0f32, 120.0f32)?
+        b.warmed = true
+    }
+    if air is .Some(v) { b.doc.air = check_range("fluid", "air", v, 150.0f32, 400.0f32)? }
+    if seed is .Some(v) { b.doc.seed = v }
+    if memory is .Some(v) {
+        let _ = check_range("fluid", "memory", v.to_f32(), 64.0f32, 1_048_576.0f32)?
+        b.doc.memory = .Some(v)
+    }
+}
+
+pub fn RecipeBuilder.gas(mut b: RecipeBuilder, g: Gas) fails { Fault } {
+    b.charge_op(4u64, 32u64)?
+    b.check_once("gas")?
+    let _ = check_range("gas", "lift", g.lift, -10.0f32, 10.0f32)?
+    let _ = check_range("gas", "weight", g.weight, -10.0f32, 10.0f32)?
+    let _ = check_range("gas", "fade", g.fade, 0.0f32, 100.0f32)?
+    let _ = check_range("gas", "cool", g.cool, 0.0f32, 100.0f32)?
+    let _ = check_range("gas", "swirl", g.swirl, 0.0f32, 50.0f32)?
+    let _ = check_range("gas", "drag", g.drag, 0.0f32, 100.0f32)?
+    let _ = check_range("gas", "clear", g.clear, 0.0f32, 100.0f32)?
+    b.doc.gas = g
+}
+
+pub fn RecipeBuilder.burning(mut b: RecipeBuilder, br: Burning) fails { Fault } {
+    b.charge_op(4u64, 32u64)?
+    b.check_once("burning")?
+    let _ = check_range("burning", "rate", br.rate, 0.0f32, 1000.0f32)?
+    let _ = check_range("burning", "ignition", br.ignition, 0.0f32, 3000.0f32)?
+    let _ = check_range("burning", "heat", br.heat, 0.0f32, 6000.0f32)?
+    let _ = check_range("burning", "soot", br.soot, 0.0f32, 50.0f32)?
+    let _ = check_range("burning", "expand", br.expand, 0.0f32, 50.0f32)?
+    let _ = check_range("burning", "flame", br.flame, 0.01f32, 10.0f32)?
+    let _ = check_range("burning", "glow", br.glow, 0.0f32, 100_000.0f32)?
+    let _ = check_range("burning", "smother", br.smother, 0.0f32, 1.0f32)?
+    b.doc.burning = br
+}
+
+pub fn RecipeBuilder.look_hex(
+    mut b: RecipeBuilder,
+    smoke_hex: Option<str>,
+    density: Option<f32>,
+    glow: Option<f32>,
+    warmer: Option<f32>,
+    stage: Option<Stage>,
+    exposure: Option<f32>,
+) fails { Fault } {
+    b.charge_op(4u64, 32u64)?
+    b.check_once("look")?
+    if smoke_hex is .Some(hx) {
+        let .Some(rgb) = parse_hex_linear(hx) else {
+            fail Fault.new("bad_value", "look() smoke needs a color such as \"#8a8a90\".")
+        }
+        b.doc.look.smoke = rgb
+    }
+    if density is .Some(v) { b.doc.look.density = check_range("look", "density", v, 0.0f32, 10_000.0f32)? }
+    if glow is .Some(v) { b.doc.look.glow = check_range("look", "glow", v, 0.0f32, 1000.0f32)? }
+    if warmer is .Some(v) { b.doc.look.warmer = check_range("look", "warmer", v, -2000.0f32, 6000.0f32)? }
+    if stage is .Some(st) { b.doc.look.stage = .Some(st) }
+    if exposure is .Some(v) { b.doc.look.exposure = check_range("look", "exposure", v, 0.01f32, 100.0f32)? }
+}
+
+pub fn RecipeBuilder.ground(mut b: RecipeBuilder, y: f32) fails { Fault } {
+    b.charge_op(2u64, 16u64)?
+    b.check_once("ground")?
+    b.doc.ground = .Some(check_range("ground", "y", y, -10_000.0f32, 10_000.0f32)?)
+}
+
+pub fn RecipeBuilder.wind(mut b: RecipeBuilder, v: [f32; 3]) fails { Fault } {
+    b.charge_op(2u64, 16u64)?
+    b.check_once("wind")?
+    b.doc.wind = v
+}
+
+pub fn RecipeBuilder.turbulence(mut b: RecipeBuilder, n: Noise) fails { Fault } {
+    b.charge_op(3u64, 32u64)?
+    b.check_once("turbulence")?
+    let _ = check_range("turbulence", "strength", n.strength, 0.0f32, 1000.0f32)?
+    let _ = check_range("turbulence", "scale", n.scale, 0.002f32, 1000.0f32)?
+    let _ = check_range("turbulence", "speed", n.speed, 0.0f32, 100.0f32)?
+    let _ = check_range("turbulence", "settle", n.settle, 0.0f32, 1000.0f32)?
+    b.doc.turbulence = n
+}
+
+pub fn RecipeBuilder.breakup(mut b: RecipeBuilder, n: Noise) fails { Fault } {
+    b.charge_op(3u64, 32u64)?
+    b.check_once("breakup")?
+    let _ = check_range("breakup", "strength", n.strength, 0.0f32, 1000.0f32)?
+    let _ = check_range("breakup", "scale", n.scale, 0.002f32, 1000.0f32)?
+    let _ = check_range("breakup", "speed", n.speed, 0.0f32, 100.0f32)?
+    let _ = check_range("breakup", "settle", n.settle, 0.0f32, 1000.0f32)?
+    b.doc.breakup = n
+}
+
+pub fn RecipeBuilder.detail(mut b: RecipeBuilder, d: Detail) fails { Fault } {
+    b.charge_op(3u64, 32u64)?
+    b.check_once("detail")?
+    if d.size != 0.0f32 { let _ = check_range("detail", "size", d.size, 0.001f32, 1000.0f32)? }
+    let _ = check_range("detail", "depth", d.depth, 0.0f32, 2.0f32)?
+    let _ = check_range("detail", "rough", d.rough, 0.0f32, 1.0f32)?
+    let _ = check_range("detail", "crisp", d.crisp, 0.0f32, 1.0f32)?
+    let _ = check_range("detail", "licks", d.licks, 0.0f32, 1.0f32)?
+    let _ = check_range("detail", "cracks", d.cracks, 0.0f32, 1.0f32)?
+    b.doc.detail = .Some(d)
+}
+
+pub fn RecipeBuilder.repeat(mut b: RecipeBuilder, seconds: f32, blend_opt: Option<f32>) fails { Fault } {
+    b.charge_op(3u64, 32u64)?
+    b.check_once("repeat")?
+    let s = check_range("repeat", "seconds", seconds, 0.1f32, 60.0f32)?
+    let bl = match blend_opt {
+        .Some(v) => check_range("repeat", "blend", v, 0.04f32, 60.0f32)?
+        .None => s * 0.4f32
+    }
+    if bl > s {
+        fail Fault.new("bad_value", "repeat() blend is longer than the loop.").with_fix("blend: ${s * 0.4f32}")
+    }
+    b.doc.repeat = .Some(Repeat { seconds: s, blend: bl })
+}
+
+@derive(Eq, Show)
+pub struct SourceOpts {
+    pub smoke: f32
+    pub heat: Option<f32>
+    pub fuel: f32
+    pub add: bool
+    pub velocity: [f32; 3]
+    pub spread: f32
+    pub pressure: f32
+    pub start: Option<f32>
+    pub stop: Option<f32>
+    pub seconds: Option<f32>
+    pub rough: f32
+    pub grain: Option<f32>
+    pub flicker: f32
+}
+
+pub fn SourceOpts.default() -> SourceOpts {
+    SourceOpts {
+        smoke: 0.0f32, heat: .None, fuel: 0.0f32, add: false,
+        velocity: [0.0f32; 3], spread: 0.0f32, pressure: 0.0f32,
+        start: .None, stop: .None, seconds: .None,
+        rough: 0.3f32, grain: .None, flicker: 3.0f32,
+    }
+}
+
+pub fn RecipeBuilder.add_source(mut b: RecipeBuilder, is_burst: bool, name: str, move body: Body, opts: SourceOpts) fails { Fault } {
+    let fn_name = if is_burst { "burst" } else { "source" }
+    b.charge_op(8u64, 256u64 + body.path.len() * 16u64)?
+    b.check_unique_name(fn_name, name)?
+    let smoke = check_range(fn_name, "smoke", opts.smoke, 0.0f32, 1000.0f32)?
+    let fuel = check_range(fn_name, "fuel", opts.fuel, 0.0f32, 1000.0f32)?
+    let heat = match opts.heat {
+        .Some(hv) => check_range(fn_name, "heat", hv, -300.0f32, 6000.0f32)?
+        .None => if fuel > 0.0f32 { 1200.0f32 } else { 0.0f32 }
+    }
+    let spread = check_range(fn_name, "spread", opts.spread, -1000.0f32, 1000.0f32)?
+    let pressure = check_range(fn_name, "pressure", opts.pressure, -1000.0f32, 1000.0f32)?
+    let rough = check_range(fn_name, "rough", opts.rough, 0.0f32, 1.0f32)?
+    let flicker = check_range(fn_name, "flicker", opts.flicker, 0.0f32, 100.0f32)?
+    let grain = match opts.grain {
+        .Some(g) => check_range(fn_name, "grain", g, 0.001f32, 1000.0f32)?
+        .None => match body.shape {
+            .Model(_) => 0.0f32
+            _ => body.shape.reach() * 0.6f32
+        }
+    }
+    let start = match opts.start {
+        .Some(st) => check_range(fn_name, "start", st, -1000.0f32, 1000.0f32)?
+        .None => if is_burst { 0.0f32 } else { ALWAYS_START }
+    }
+    let stop: Option<f32> = match opts.stop {
+        .Some(sp) => .Some(check_range(fn_name, "stop", sp, -1000.0f32, 1000.0f32)?)
+        .None => match opts.seconds {
+            .Some(dur) => {
+                let d = check_range(fn_name, "seconds", dur, 0.001f32, 1000.0f32)?
+                .Some(pe_math.f32_max(start, 0.0f32) + d)
+            }
+            .None => if is_burst { .Some(start + 0.12f32) } else { .None }
+        }
+    }
+    if stop is .Some(sp) {
+        if sp <= start {
+            fail Fault.new("stops_first", "`${name}` stops before it starts.").with_fix("stop: later than start")
+        }
+    }
+    if smoke == 0.0f32 && fuel == 0.0f32 && heat == 0.0f32 {
+        fail Fault.new("empty_source", "`${name}` gives off nothing.").with_fix("smoke: 1, or fuel: 1 for fire")
+    }
+    b.doc.sources.push(Source {
+        name: name.clone(), body: move body, smoke, heat, fuel, add: opts.add,
+        velocity: opts.velocity, spread, pressure, start, stop, rough, grain, flicker,
+    })
+}
+
+pub fn RecipeBuilder.source(mut b: RecipeBuilder, name: str, move body: Body, opts: SourceOpts) fails { Fault } {
+    b.add_source(false, name, move body, opts)?
+}
+
+pub fn RecipeBuilder.burst(mut b: RecipeBuilder, name: str, move body: Body, opts: SourceOpts) fails { Fault } {
+    b.add_source(true, name, move body, opts)?
+}
+
+pub fn RecipeBuilder.collider(mut b: RecipeBuilder, name: str, move body: Body) fails { Fault } {
+    b.charge_op(4u64, 160u64 + body.path.len() * 16u64)?
+    b.check_unique_name("collider", name)?
+    b.doc.colliders.push(Collider { name: name.clone(), body: move body })
+}
+
+pub fn RecipeBuilder.force(mut b: RecipeBuilder, f: Force) fails { Fault } {
+    b.charge_op(4u64, 64u64)?
+    if f.axis[0u64] == 0.0f32 && f.axis[1u64] == 0.0f32 && f.axis[2u64] == 0.0f32 {
+        fail Fault.new("bad_value", "force() axis needs a direction.").with_fix("axis: [0, 1, 0]")
+    }
+    let _ = check_range("force", "strength", f.strength, -10_000.0f32, 10_000.0f32)?
+    let _ = check_range("force", "radius", f.radius, 0.001f32, 10_000.0f32)?
+    let _ = check_range("force", "speed", f.speed, 0.01f32, 10_000.0f32)?
+    b.doc.forces.push(f)
+}
+
+/// Validates cross-field invariants (unknown params, loop settle conflict, default detail size,
+/// at least one source, and minimum source thickness vs cell size).
+@deterministic
+pub fn RecipeBuilder.finish(mut b: RecipeBuilder) -> RecipeRun fails { Fault } {
+    // Check for unknown param overrides
+    let gkeys = b.given_params.keys_cloned()
+    let dkeys = b.declared_params.keys_cloned()
+    for i in 0u64..gkeys.len() {
+        let gk = gkeys[i]
+        if !b.declared_params.contains(gk) {
+            let known_s = if dkeys.len() == 0u64 { "none" } else {
+                let s = ""
+                for j in 0u64..dkeys.len() { if j > 0u64 { s.push(", ") }; s.push(dkeys[j]) }
+                s
+            }
+            let f = Fault.new("unknown_param", "The recipe has no parameter `${gk}`. It has ${known_s}.")
+            match nearest(gk, dkeys.view_of()) {
+                .Some(best) => fail f.with_fix("params: { \"${best}\": ... }")
+                .None => fail f.with_fix("Declare it with param_* at the top of the recipe.")
+            }
+        }
+    }
+    if b.doc.detail is .Some(d) {
+        if d.size == 0.0f32 {
+            b.doc.detail = .Some(Detail { size: 10.0f32 * b.doc.cell, depth: d.depth, rough: d.rough, crisp: d.crisp, licks: d.licks, cracks: d.cracks })
+        }
+    }
+    if b.doc.repeat is .Some(r) {
+        if b.doc.turbulence.settle > 0.0f32 || b.doc.breakup.settle > 0.0f32 {
+            fail Fault.new("bad_value", "A loop has no end, so its turbulence cannot settle.").with_fix("Leave out settle, or repeat()")
+        }
+        if !b.warmed {
+            b.doc.warm = pe_math.f32_max(r.seconds + r.blend, 2.0f32)
+        }
+        b.doc.warm = pe_math.f32_max(b.doc.warm, r.blend)
+        b.doc.seconds = r.seconds
+    }
+    if b.doc.sources.len() == 0u64 {
+        fail Fault.new("no_source", "The recipe has no source, so nothing would happen.")
+            .with_fix("source(\"smoke\", sphere(0.1).at(0, 0.1, 0), { smoke: 1, heat: 200 })")
+    }
+    for i in 0u64..b.doc.sources.len() {
+        let s = b.doc.sources[i]
+        let th = s.body.shape.thin()
+        if th < b.doc.cell * THIN_CELL_RATIO {
+            let suggested = std.f32.floor(th * 0.25f32 * 10000.0f32 + 0.5f32) / 10000.0f32
+            fail Fault.new("source_too_small", "`${s.name}` is ${th} m thin and a cell is ${b.doc.cell} m, so it would fall between the cells.")
+                .with_fix("fluid({ cell: ${suggested} }), or a larger shape")
+        }
+    }
+    let logs_out = Vec.with_capacity<str>(b.logs.len())
+    for i in 0u64..b.logs.len() { logs_out.push(b.logs[i].clone()) }
+    RecipeRun {
+        doc: b.doc.clone_doc()
+        params: b.declared_params.clone_map()
+        logs: move logs_out
+        fuel_consumed: std.fuel.consumed()
+        bytes_reserved: b.mem.used()
+    }
+}
+
+/// Runs a pure-Venom recipe builder closure inside `std.fuel.run_metered(limits.fuel_budget, ...)`,
+/// catching fuel exhaustion deterministically as `Fault { code: "too_slow" }`.
+pub fn run_metered_recipe(
+    move given: pe_codec.SortedMap<std.json.Value>,
+    limits: RecipeLimits,
+    build_fn: |mut RecipeBuilder| -> Result<(), Fault>,
+) -> RecipeRun fails { Fault } {
+    let outcome = std.fuel.run_metered<Result<RecipeRun, Fault>>(limits.fuel_budget) {
+        let b = RecipeBuilder.new(given.clone_map(), limits)
+        match build_fn(mut b) {
+            .Ok(_) => try b.finish()
+            .Err(f) => .Err(f)
+        }
+    }
+    match outcome {
+        .Ok(inner) => match inner {
+            .Ok(run) => {
+                let r = run
+                r.fuel_consumed = std.fuel.consumed()
+                r
+            }
+            .Err(f) => fail f
+        }
+        .Err(_) => fail Fault.new("too_slow", "The recipe ran on without an end.").with_fix("Look for a loop that never stops.")
+    }
+}
+
+/// Scales a recipe's cell size by `scale` while clamping against the thinnest source
+/// (matching `recipe.rs::scaled` 1:1).
+@deterministic
+pub fn scale_doc_cell(mut doc: Doc, scale: f32) {
+    let thinnest: f32 = 1.0e30f32
+    for i in 0u64..doc.sources.len() {
+        let th = doc.sources[i].body.shape.thin()
+        if th < thinnest { thinnest = th }
+    }
+    let max_cell = pe_math.f32_max(doc.cell, thinnest / THIN_CELL_RATIO)
+    doc.cell = pe_math.f32_min(doc.cell * scale, max_cell)
+}
+
+// ============================================================================
+// All 5 Stock Recipes Ported Directly to Pure Venom (`recipes/*.psy` -> Venom)
+// ============================================================================
+
+pub const STOCK_RECIPES: [str; 5] = ["campfire", "chimney", "explosion", "steam", "thrown-earth"]
+
+/// Builds any of the 5 stock recipes (`campfire`, `chimney`, `explosion`, `steam`, `thrown-earth`)
+/// under deterministic `std.fuel` metering with full parameter override support.
+pub fn run_stock_recipe(
+    name: str,
+    move given: pe_codec.SortedMap<std.json.Value>,
+    limits: RecipeLimits,
+) -> RecipeRun fails { Fault } {
+    if name == "campfire" {
+        return run_metered_recipe(move given, limits) { mut b => try {
+            let sz = b.param_f32("size", 0.2f32)?
+            let wnd = b.param_f32("wind", 0.15f32)?
+            b.fluid(.Some(0.0125f32), .Some(3.0f32), .None, .Some(1.0f32), .None, .None, .None)?
+            b.ground(0.0f32)?
+            let so = SourceOpts.default()
+            so.fuel = 0.5f32; so.heat = .Some(1300.0f32); so.velocity = [0.0f32, 0.3f32, 0.0f32]
+            so.rough = 1.0f32; so.grain = .Some(0.09f32); so.flicker = 4.0f32
+            b.source("embers", cone(sz, sz * 0.7f32, 0.08f32).at_pos(0.0f32, 0.09f32, 0.0f32), so)?
+            for i in 0u32..3u32 {
+                let ang = i.to_f32() * 2.1f32
+                let (sa, ca) = std.f32.sin_cos(ang)
+                let col = capsule(0.045f32, 0.55f32)
+                    .at_pos(0.12f32 * ca, 0.05f32 + 0.03f32 * i.to_f32(), 0.12f32 * sa)
+                    .turn_deg(90.0f32, i.to_f32() * 60.0f32, 0.0f32)
+                b.collider("log${i}", move col)?
+            }
+            let br = Burning.default()
+            br.rate = 5.0f32; br.heat = 2000.0f32; br.soot = 0.08f32; br.expand = 0.6f32
+            b.burning(br)?
+            let g = Gas.default()
+            g.lift = 0.6f32; g.cool = 0.8f32; g.fade = 0.3f32
+            b.gas(g)?
+            b.wind([wnd, 0.0f32, 0.0f32])?
+            b.turbulence(Noise { strength: 2.0f32, scale: 0.25f32, speed: 2.0f32, settle: 0.0f32 })?
+            b.breakup(Noise { strength: 5.0f32, scale: 0.06f32, speed: 4.0f32, settle: 0.0f32 })?
+        } }?
+    }
+    if name == "chimney" {
+        return run_metered_recipe(move given, limits) { mut b => try {
+            let thickness = b.param_f32("thickness", 1.0f32)?
+            let wnd = b.param_f32("wind", 0.6f32)?
+            b.fluid(.Some(0.04f32), .Some(5.0f32), .None, .Some(1.0f32), .None, .None, .None)?
+            let so = SourceOpts.default()
+            so.smoke = thickness; so.heat = .Some(180.0f32); so.velocity = [0.0f32, 1.6f32, 0.0f32]
+            b.source("smoke", cone(0.16f32, 0.16f32, 0.2f32).at_pos(0.0f32, 0.1f32, 0.0f32), so)?
+            b.wind([wnd, 0.0f32, 0.0f32])?
+            b.turbulence(Noise { strength: 1.5f32, scale: 0.5f32, speed: 1.0f32, settle: 0.0f32 })?
+            b.breakup(Noise { strength: 4.0f32, scale: 0.16f32, speed: 2.0f32, settle: 0.0f32 })?
+            let g = Gas.default(); g.fade = 0.1f32
+            b.gas(g)?
+            b.look_hex(.Some("#c9c7c4"), .Some(40.0f32), .None, .None, .None, .None)?
+        } }?
+    }
+    if name == "explosion" {
+        return run_metered_recipe(move given, limits) { mut b => try {
+            let sz = b.param_f32("size", 0.6f32)?
+            b.fluid(.Some(0.05f32), .Some(2.5f32), .None, .None, .None, .None, .None)?
+            b.ground(0.0f32)?
+            let so = SourceOpts.default()
+            so.fuel = 4.0f32; so.heat = .Some(1600.0f32); so.smoke = 0.3f32; so.spread = 9.0f32
+            so.rough = 1.0f32; so.grain = .Some(0.35f32); so.seconds = .Some(0.1f32)
+            b.burst("blast", sphere(sz).at_pos(0.0f32, sz * 0.8f32, 0.0f32), so)?
+            let br = Burning.default()
+            br.rate = 5.0f32; br.soot = 1.2f32; br.expand = 6.0f32; br.heat = 2600.0f32; br.glow = 2500.0f32
+            b.burning(br)?
+            let g = Gas.default()
+            g.cool = 0.35f32; g.swirl = 2.0f32; g.clear = 0.004f32
+            b.gas(g)?
+            b.turbulence(Noise { strength: 6.0f32, scale: 0.7f32, speed: 1.0f32, settle: 0.5f32 })?
+            b.breakup(Noise { strength: 30.0f32, scale: 0.2f32, speed: 4.0f32, settle: 0.4f32 })?
+            b.look_hex(.Some("#6b625b"), .Some(100.0f32), .None, .None, .Some(.Day), .None)?
+            b.detail(Detail { size: 0.4f32, depth: 1.1f32, rough: 0.45f32, crisp: 0.5f32, licks: 0.5f32, cracks: 0.7f32 })?
+        } }?
+    }
+    if name == "steam" {
+        return run_metered_recipe(move given, limits) { mut b => try {
+            b.fluid(.Some(0.005f32), .Some(3.0f32), .None, .Some(1.0f32), .None, .None, .None)?
+            let so = SourceOpts.default()
+            so.smoke = 0.5f32; so.heat = .Some(25.0f32); so.velocity = [0.0f32, 0.12f32, 0.0f32]
+            so.rough = 0.8f32; so.flicker = 1.0f32
+            b.source("steam", capsule(0.025f32, 0.01f32).at_pos(0.0f32, 0.0f32, 0.0f32), so)?
+            b.turbulence(Noise { strength: 0.5f32, scale: 0.08f32, speed: 0.7f32, settle: 0.0f32 })?
+            let g = Gas.default(); g.fade = 0.9f32
+            b.gas(g)?
+            b.look_hex(.Some("#fafafa"), .Some(25.0f32), .None, .None, .None, .None)?
+        } }?
+    }
+    if name == "thrown-earth" {
+        return run_metered_recipe(move given, limits) { mut b => try {
+            let m = b.param_f32("size", 1.0f32)?
+            let seed = b.param_u32("seed", 8u32)?
+            let streaks = b.param_u32("streaks", 340u32)?
+            let spikes = b.param_u32("spikes", 30u32)?
+            let far_v = b.param_f32("far", 105.0f32)?
+            let near_v = b.param_f32("near", 20.0f32)?
+            let slow = b.param_f32("slow", 4.0f32)?
+            let apart = b.param_f32("apart", 0.24f32)?
+            let soil = b.param_str("soil", "#8f8373")?
+            let rng = RecipeRng.new(seed)
+            b.fluid(.Some(0.1f32 * m), .Some(5.5f32), .None, .None, .None, .Some(seed), .None)?
+            b.ground(0.0f32)?
+            let sp_mod = if spikes < 1u32 { 1u32 } else { spikes }
+            for i in 0u32..streaks {
+                let spike = i % sp_mod
+                let q = RecipeRng.new(seed * 100u32 + spike)
+                let turn = spike.to_f32() * 2.39996f32 + 0.8f32 * q.next_f32()
+                let low = q.next_f32()
+                let tilt = 0.08f32 + 1.15f32 * std.f32.pow(low, 1.1f32)
+                let fast = (near_v + (far_v - near_v) * std.f32.pow(q.next_f32(), 1.3f32)) * (1.1f32 - 0.4f32 * low)
+                let reach = 1.0f32 - 0.75f32 * std.f32.pow(rng.next_f32(), 0.8f32)
+                let loose = apart * (1.3f32 - reach)
+                let a = turn + loose * rng.range(-1.0f32, 1.0f32) / pe_math.f32_max(0.35f32, std.f32.sin(tilt))
+                let bp = tilt + loose * rng.range(-1.0f32, 1.0f32)
+                let last = rng.range(0.3f32, 0.6f32)
+                let (sa, ca) = std.f32.sin_cos(a)
+                let (sb, cb) = std.f32.sin_cos(bp)
+                let keys = Vec.with_capacity<Key>(6u64)
+                for k in 0u32..=5u32 {
+                    let t = last * k.to_f32() / 5.0f32
+                    let dist = m * fast * reach * (1.0f32 - std.f32.exp(-slow * t)) / slow
+                    keys.push(Key { time: t, at: [ca * sb * dist, cb * dist - 4.9f32 * t * t, sa * sb * dist] })
+                }
+                let so = SourceOpts.default()
+                so.smoke = 7.0f32 * rng.range(0.5f32, 1.2f32); so.heat = .Some(6.0f32)
+                so.rough = 1.0f32; so.grain = .Some(0.25f32 * m); so.flicker = 12.0f32
+                so.start = .Some(rng.range(0.0f32, 0.12f32)); so.seconds = .Some(last)
+                let body = sphere(rng.range(0.05f32, 0.11f32) * m).at_pos(ca * 0.8f32 * m, 0.7f32 * m, sa * 0.8f32 * m).with_path(move keys)
+                b.burst("streak${i}", move body, so)?
+            }
+            for i in 0u32..6u32 {
+                let a = i.to_f32() * 2.39996f32
+                let (sa, ca) = std.f32.sin_cos(a)
+                let d = rng.range(0.0f32, 0.9f32) * m
+                let so = SourceOpts.default()
+                so.smoke = 7.0f32; so.heat = .Some(60.0f32)
+                so.velocity = [ca * rng.range(1.0f32, 5.0f32) * m, rng.range(17.0f32, 30.0f32) * m, sa * rng.range(1.0f32, 5.0f32) * m]
+                so.rough = 1.0f32; so.grain = .Some(0.6f32 * m); so.flicker = 5.0f32
+                so.start = .Some(rng.range(0.0f32, 0.08f32)); so.seconds = .Some(rng.range(0.15f32, 0.35f32))
+                b.burst("core${i}", sphere(rng.range(0.8f32, 1.3f32) * m).at_pos(ca * d, 0.9f32 * m, sa * d), so)?
+            }
+            for i in 0u32..16u32 {
+                let a = i.to_f32() * 0.3927f32 + rng.range(-0.2f32, 0.2f32)
+                let (sa, ca) = std.f32.sin_cos(a)
+                let v = rng.range(8.0f32, 17.0f32) * m
+                let so = SourceOpts.default()
+                so.smoke = 7.0f32 * rng.range(0.25f32, 0.6f32); so.heat = .Some(3.0f32)
+                so.velocity = [ca * v, rng.range(0.5f32, 3.0f32) * m, sa * v]
+                so.rough = 1.0f32; so.grain = .Some(0.45f32 * m)
+                so.start = .Some(0.02f32); so.seconds = .Some(rng.range(0.1f32, 0.25f32))
+                b.burst("skirt${i}", sphere(rng.range(0.35f32, 0.7f32) * m).at_pos(ca * 1.7f32 * m, 0.45f32 * m, sa * 1.7f32 * m), so)?
+            }
+            let g = Gas.default(); g.weight = 0.15f32; g.swirl = 0.8f32; g.fade = 0.1f32
+            b.gas(g)?
+            b.turbulence(Noise { strength: 10.0f32 * m, scale: 2.0f32 * m, speed: 0.8f32, settle: 0.2f32 })?
+            b.breakup(Noise { strength: 5.0f32 * m, scale: 0.6f32 * m, speed: 1.5f32, settle: 0.2f32 })?
+            b.look_hex(.Some(soil), .Some(12.0f32 / m), .None, .None, .Some(.Day), .None)?
+            b.detail(Detail { size: 1.4f32 * m, depth: 0.9f32, rough: 1.0f32, crisp: 0.15f32, licks: 0.5f32, cracks: 0.0f32 })?
+        } }?
+    }
+    fail unknown("recipe", name, STOCK_RECIPES)
+}

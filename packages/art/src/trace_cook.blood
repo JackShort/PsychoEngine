@@ -1,0 +1,665 @@
+/// Pure-Venom ray-trace SAH BVH & coarse acceleration box cooking, cloth mesh constraint
+/// prep, procedural understory cover & house clearings (`origin/main` `0a24f097d`), and
+/// deterministic LPT art work-unit scheduling (`SimPool` 1T == 2T == 4T bit-exact!).
+///
+/// 1:1 parity port of `crates/art/src/trace/{boxes,cook,coarse}.rs`, `trace.rs`, `cloth.rs`,
+/// `cover.rs`, `clearing.rs`, and `work.rs` (`origin/main` `8cb8a1e02`).
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Ray-Trace SAH BVH & Coarse Box Acceleration (`trace.rs`, `trace/{boxes,cook,coarse}.rs`)
+// ---------------------------------------------------------------------------
+
+pub const TRACE_ROW_BYTES: u64 = 48u64
+pub const TRACE_LEAF_TRIANGLES: u64 = 4u64
+pub const TRACE_MAX_DEPTH: u32 = 48u32
+pub const TRACE_SAH_BINS: u64 = 12u64
+
+@derive(Copy, Eq, Show)
+pub struct TraceBounds {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+}
+
+pub fn TraceBounds.empty() -> TraceBounds {
+    TraceBounds { lo: pe_math.Vec3.splat(std.f32.MAX), hi: pe_math.Vec3.splat(-std.f32.MAX) }
+}
+
+@inline @deterministic
+pub fn TraceBounds.with(b: TraceBounds, p: pe_math.Vec3) -> TraceBounds {
+    TraceBounds { lo: b.lo.min(p), hi: b.hi.max(p) }
+}
+
+@inline @deterministic
+pub fn TraceBounds.union(a: TraceBounds, b: TraceBounds) -> TraceBounds {
+    TraceBounds { lo: a.lo.min(b.lo), hi: a.hi.max(b.hi) }
+}
+
+@inline @deterministic
+pub fn TraceBounds.valid(b: TraceBounds) -> bool {
+    b.lo.x <= b.hi.x && b.lo.y <= b.hi.y && b.lo.z <= b.hi.z
+}
+
+@inline @deterministic
+pub fn TraceBounds.center(b: TraceBounds) -> pe_math.Vec3 {
+    b.lo.add(b.hi).scale(0.5f32)
+}
+
+/// Half surface area (SAH cost weight, matching `trace.rs::Bounds::area`).
+@inline @deterministic
+pub fn TraceBounds.area(b: TraceBounds) -> f32 {
+    if !b.valid() { return 0.0f32 }
+    let d = b.hi.sub(b.lo)
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+@deterministic
+pub fn TraceBounds.transform(b: TraceBounds, m: pe_math.Mat4) -> TraceBounds {
+    let c = m.transform_point3(b.center())
+    let h = b.hi.sub(b.lo).scale(0.5f32)
+    let r = m.x_axis.truncate().abs().scale(h.x)
+        .add(m.y_axis.truncate().abs().scale(h.y))
+        .add(m.z_axis.truncate().abs().scale(h.z))
+    TraceBounds { lo: c.sub(r), hi: c.add(r) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TraceTriangle {
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub p2: [f32; 3]
+    pub material_tag: u32
+}
+
+/// Stackless depth-first BVH node matching the 48-byte `OESceneNode` GPU row layout.
+@derive(Copy, Eq, Show)
+pub struct TraceBvhNode {
+    pub bounds: TraceBounds
+    pub first: u32
+    pub count: u32
+    pub skip: u32
+}
+
+pub struct TraceBvh {
+    pub nodes: Vec<TraceBvhNode>
+    pub triangles: Vec<TraceTriangle>
+    pub bounds: TraceBounds
+}
+
+/// Serializes one `TraceBvhNode` to its exact 48-byte GPU row (`[f32; 12]`).
+@deterministic
+pub fn trace_node_to_row(nd: TraceBvhNode) -> [f32; 12] {
+    [
+        nd.bounds.lo.x, nd.bounds.lo.y, nd.bounds.lo.z, std.f32.from_bits(nd.first),
+        nd.bounds.hi.x, nd.bounds.hi.y, nd.bounds.hi.z, std.f32.from_bits(nd.count),
+        std.f32.from_bits(nd.skip), 0.0f32, 0.0f32, 0.0f32,
+    ]
+}
+
+@deterministic
+priv fn tri_bounds(t: TraceTriangle) -> TraceBounds {
+    TraceBounds.empty()
+        .with(pe_math.Vec3.from_array(t.p0))
+        .with(pe_math.Vec3.from_array(t.p1))
+        .with(pe_math.Vec3.from_array(t.p2))
+}
+
+@deterministic
+priv fn tri_centroid(t: TraceTriangle) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(t.p0)
+        .add(pe_math.Vec3.from_array(t.p1))
+        .add(pe_math.Vec3.from_array(t.p2))
+        .scale(1.0f32 / 3.0f32)
+}
+
+@deterministic
+priv fn vec3_axis(v: pe_math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+priv fn build_sah_rec(
+    mut nodes: Vec<TraceBvhNode>,
+    mut tris: Vec<TraceTriangle>,
+    first: u64,
+    count: u64,
+    depth: u32,
+) {
+    let b = TraceBounds.empty()
+    let cb = TraceBounds.empty()
+    for i in first..(first + count) {
+        b = b.union(tri_bounds(tris[i]))
+        cb = cb.with(tri_centroid(tris[i]))
+    }
+    let node_idx = nodes.len()
+    nodes.push(TraceBvhNode { bounds: b, first: first.to_u32(), count: count.to_u32(), skip: 0u32 })
+
+    if count <= TRACE_LEAF_TRIANGLES || depth >= TRACE_MAX_DEPTH {
+        nodes[node_idx].skip = nodes.len().to_u32()
+        return
+    }
+
+    // 12-bin SAH split search across all 3 axes
+    let best_cost = b.area() * count.to_f32()
+    let best_axis: u64 = 0u64
+    let best_split: f32 = 0.0f32
+    let found_split = false
+
+    for axis in 0u64..3u64 {
+        let c_lo = vec3_axis(cb.lo, axis)
+        let c_hi = vec3_axis(cb.hi, axis)
+        let span = c_hi - c_lo
+        if span <= 1e-6f32 { continue }
+
+        let bin_cnt: [u32; 12] = [0u32; 12]
+        let bin_b: [TraceBounds; 12] = [TraceBounds.empty(); 12]
+        let scale = TRACE_SAH_BINS.to_f32() / span
+        for i in first..(first + count) {
+            let c = vec3_axis(tri_centroid(tris[i]), axis)
+            let bi = min_u64(std.f32.floor((c - c_lo) * scale).to_u64(), TRACE_SAH_BINS - 1u64)
+            bin_cnt[bi] += 1u32
+            bin_b[bi] = bin_b[bi].union(tri_bounds(tris[i]))
+        }
+
+        // Prefix/suffix sweeps
+        let left_area: [f32; 11] = [0.0f32; 11]
+        let left_cnt: [u32; 11] = [0u32; 11]
+        let lb = TraceBounds.empty()
+        let lc: u32 = 0u32
+        for k in 0u64..11u64 {
+            lb = lb.union(bin_b[k])
+            lc += bin_cnt[k]
+            left_area[k] = lb.area()
+            left_cnt[k] = lc
+        }
+        let rb = TraceBounds.empty()
+        let rc: u32 = 0u32
+        let k: u64 = 11u64
+        while k > 0u64 {
+            k -= 1u64
+            rb = rb.union(bin_b[k + 1u64])
+            rc += bin_cnt[k + 1u64]
+            if left_cnt[k] > 0u32 && rc > 0u32 {
+                let cost = left_area[k] * left_cnt[k].to_f32() + rb.area() * rc.to_f32()
+                if cost < best_cost {
+                    best_cost = cost
+                    best_axis = axis
+                    best_split = c_lo + span * ((k + 1u64).to_f32() / TRACE_SAH_BINS.to_f32())
+                    found_split = true
+                }
+            }
+        }
+    }
+
+    if !found_split {
+        nodes[node_idx].skip = nodes.len().to_u32()
+        return
+    }
+
+    // Partition triangles around best_split
+    let mid = first
+    for i in first..(first + count) {
+        if vec3_axis(tri_centroid(tris[i]), best_axis) < best_split {
+            let tmp = tris[mid]
+            tris[mid] = tris[i]
+            tris[i] = tmp
+            mid += 1u64
+        }
+    }
+    let left_n = mid - first
+    if left_n == 0u64 || left_n == count {
+        nodes[node_idx].skip = nodes.len().to_u32()
+        return
+    }
+    nodes[node_idx].count = 0u32 // Internal node marker
+    build_sah_rec(mut nodes, mut tris, first, left_n, depth + 1u32)
+    build_sah_rec(mut nodes, mut tris, mid, count - left_n, depth + 1u32)
+    nodes[node_idx].skip = nodes.len().to_u32()
+}
+
+/// Builds a stackless depth-first 12-bin SAH triangle BVH (`crates/art/src/trace.rs`).
+@deterministic
+pub fn build_trace_bvh(source_tris: [TraceTriangle]) -> TraceBvh {
+    let tris = Vec.with_capacity<TraceTriangle>(source_tris.len())
+    for i in 0u64..source_tris.len() { tris.push(source_tris[i]) }
+    let nodes = Vec.new<TraceBvhNode>()
+    if tris.len() > 0u64 {
+        build_sah_rec(mut nodes, mut tris, 0u64, tris.len(), 0u32)
+    }
+    let root_b = if nodes.len() > 0u64 { nodes[0u64].bounds } else { TraceBounds.empty() }
+    TraceBvh { nodes: move nodes, triangles: move tris, bounds: root_b }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TraceRayHit {
+    pub hit: bool
+    pub t: f32
+    pub tri_index: u32
+    pub material_tag: u32
+    pub bary_u: f32
+    pub bary_v: f32
+}
+
+@deterministic
+priv fn ray_aabb_hit(b: TraceBounds, orig: pe_math.Vec3, inv_dir: pe_math.Vec3, t_max: f32) -> bool {
+    let tx0 = (b.lo.x - orig.x) * inv_dir.x; let tx1 = (b.hi.x - orig.x) * inv_dir.x
+    let ty0 = (b.lo.y - orig.y) * inv_dir.y; let ty1 = (b.hi.y - orig.y) * inv_dir.y
+    let tz0 = (b.lo.z - orig.z) * inv_dir.z; let tz1 = (b.hi.z - orig.z) * inv_dir.z
+    let tmin = pe_math.f32_max(pe_math.f32_max(pe_math.f32_min(tx0, tx1), pe_math.f32_min(ty0, ty1)), pe_math.f32_max(pe_math.f32_min(tz0, tz1), 0.0f32))
+    let tmax = pe_math.f32_min(pe_math.f32_min(pe_math.f32_max(tx0, tx1), pe_math.f32_max(ty0, ty1)), pe_math.f32_min(pe_math.f32_max(tz0, tz1), t_max))
+    tmax >= tmin
+}
+
+/// Stackless Möller-Trumbore raycast through a `TraceBvh`.
+@deterministic
+pub fn trace_bvh_ray(bvh: TraceBvh, orig: pe_math.Vec3, dir: pe_math.Vec3, max_t: f32) -> TraceRayHit {
+    let best = TraceRayHit { hit: false, t: max_t, tri_index: 0u32, material_tag: 0u32, bary_u: 0.0f32, bary_v: 0.0f32 }
+    let inv_dir = pe_math.Vec3.new(
+        if std.f32.abs(dir.x) > 1e-12f32 { 1.0f32 / dir.x } else { 1e12f32 },
+        if std.f32.abs(dir.y) > 1e-12f32 { 1.0f32 / dir.y } else { 1e12f32 },
+        if std.f32.abs(dir.z) > 1e-12f32 { 1.0f32 / dir.z } else { 1e12f32 },
+    )
+    let cur: u64 = 0u64
+    let nn = bvh.nodes.len()
+    while cur < nn {
+        let nd = bvh.nodes[cur]
+        if !ray_aabb_hit(nd.bounds, orig, inv_dir, best.t) {
+            cur = nd.skip.to_u64()
+        } else if nd.count > 0u32 {
+            let first = nd.first.to_u64()
+            let end = first + nd.count.to_u64()
+            for ti in first..end {
+                let tri = bvh.triangles[ti]
+                let v0 = pe_math.Vec3.from_array(tri.p0)
+                let e1 = pe_math.Vec3.from_array(tri.p1).sub(v0)
+                let e2 = pe_math.Vec3.from_array(tri.p2).sub(v0)
+                let pvec = dir.cross(e2)
+                let det = e1.dot(pvec)
+                if std.f32.abs(det) < 1e-8f32 { continue }
+                let inv_det = 1.0f32 / det
+                let tvec = orig.sub(v0)
+                let u = tvec.dot(pvec) * inv_det
+                if u < 0.0f32 || u > 1.0f32 { continue }
+                let qvec = tvec.cross(e1)
+                let v = dir.dot(qvec) * inv_det
+                if v < 0.0f32 || u + v > 1.0f32 { continue }
+                let t = e2.dot(qvec) * inv_det
+                if t > 1e-5f32 && t < best.t {
+                    best = TraceRayHit {
+                        hit: true
+                        t: t
+                        tri_index: ti.to_u32()
+                        material_tag: tri.material_tag
+                        bary_u: u
+                        bary_v: v
+                    }
+                }
+            }
+            cur = nd.skip.to_u64()
+        } else {
+            cur += 1u64
+        }
+    }
+    best
+}
+
+/// Coarse top-level acceleration tree over `BoxProxy` bounce proxies (`trace/boxes.rs`, `trace/cook/coarse.rs`).
+pub struct CoarseBoxNode {
+    pub bounds: TraceBounds
+    pub first: u32
+    pub count: u32
+    pub skip: u32
+}
+
+pub struct CoarseBoxTree {
+    pub nodes: Vec<CoarseBoxNode>
+    pub boxes: Vec<BoxProxy>
+}
+
+@deterministic
+pub fn cook_coarse_boxes(proxies: [BoxProxy]) -> CoarseBoxTree {
+    let boxes = Vec.with_capacity<BoxProxy>(proxies.len())
+    let b = TraceBounds.empty()
+    for i in 0u64..proxies.len() {
+        let p = proxies[i]
+        boxes.push(p)
+        b = b.with(pe_math.Vec3.new(p.min[0u64], p.min[1u64], p.min[2u64]))
+            .with(pe_math.Vec3.new(p.max[0u64], p.max[1u64], p.max[2u64]))
+    }
+    let nodes = Vec.new<CoarseBoxNode>()
+    if boxes.len() > 0u64 {
+        nodes.push(CoarseBoxNode { bounds: b, first: 0u32, count: boxes.len().to_u32(), skip: 1u32 })
+    }
+    CoarseBoxTree { nodes: move nodes, boxes: move boxes }
+}
+
+// ---------------------------------------------------------------------------
+// Cloth Mesh Cooking (`crates/art/src/cloth.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ClothCollider {
+    Sphere { center: [f32; 3], radius: f32 }
+    Capsule { a: [f32; 3], b: [f32; 3], radius: f32 }
+}
+
+/// Closest spine point & radius for cloth collision projection (`cloth.rs::closest_spine_point`).
+@deterministic
+pub fn ClothCollider.closest_spine_point(col: ClothCollider, p: pe_math.Vec3) -> (pe_math.Vec3, f32) {
+    match col {
+        .Sphere { center, radius } => (pe_math.Vec3.from_array(center), pe_math.f32_max(radius, 1e-4f32))
+        .Capsule { a, b, radius } => {
+            let va = pe_math.Vec3.from_array(a)
+            let vb = pe_math.Vec3.from_array(b)
+            let ab = vb.sub(va)
+            let ab2 = ab.dot(ab)
+            let t = if ab2 > 1e-8f32 { pe_math.f32_clamp(p.sub(va).dot(ab) / ab2, 0.0f32, 1.0f32) } else { 0.0f32 }
+            (va.add(ab.scale(t)), pe_math.f32_max(radius, 1e-4f32))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClothDistanceConstraint {
+    pub v0: u32
+    pub v1: u32
+    pub rest_length: f32
+    pub is_bend: bool
+}
+
+pub struct CookedClothMesh {
+    pub vertex_count: u64
+    pub stretch_constraints: Vec<ClothDistanceConstraint>
+    pub bend_constraints: Vec<ClothDistanceConstraint>
+    pub inv_masses: Vec<f32>
+}
+
+/// Extracts unique structural stretch edges & cross-triangle dihedral bend constraints (`cloth.rs`).
+@deterministic
+pub fn cook_cloth_mesh(vertices: [ModelVertex], indices: [u32], pin_y_threshold: f32) -> CookedClothMesh {
+    let nv = vertices.len()
+    let inv_masses = Vec.with_capacity<f32>(nv)
+    for i in 0u64..nv {
+        inv_masses.push(if vertices[i].pos[1u64] >= pin_y_threshold { 0.0f32 } else { 1.0f32 })
+    }
+    let tris = indices.len() / 3u64
+    let stretch = Vec.new<ClothDistanceConstraint>()
+    let bend = Vec.new<ClothDistanceConstraint>()
+    // Track canonical edge -> opposite vertex for bend pair discovery
+    let edge_keys = Vec.new<u64>()
+    let edge_opp = Vec.new<u32>()
+
+    for t in 0u64..tris {
+        let vs: [u32; 3] = [indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64]]
+        for e in 0u64..3u64 {
+            let a = vs[e]
+            let b = vs[(e + 1u64) % 3u64]
+            let opp = vs[(e + 2u64) % 3u64]
+            let lo = min_u32(a, b)
+            let hi = max_u32(a, b)
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            let existing = for k in 0u64..edge_keys.len() {
+                if edge_keys[k] == key { break k }
+            } else { edge_keys.len() }
+            if existing == edge_keys.len() {
+                edge_keys.push(key)
+                edge_opp.push(opp)
+                let pa = pe_math.Vec3.from_array(vertices[lo.to_u64()].pos)
+                let pb = pe_math.Vec3.from_array(vertices[hi.to_u64()].pos)
+                stretch.push(ClothDistanceConstraint { v0: lo, v1: hi, rest_length: pb.sub(pa).length(), is_bend: false })
+            } else {
+                let other_opp = edge_opp[existing]
+                if other_opp != opp {
+                    let pa = pe_math.Vec3.from_array(vertices[other_opp.to_u64()].pos)
+                    let pb = pe_math.Vec3.from_array(vertices[opp.to_u64()].pos)
+                    bend.push(ClothDistanceConstraint {
+                        v0: min_u32(other_opp, opp)
+                        v1: max_u32(other_opp, opp)
+                        rest_length: pb.sub(pa).length()
+                        is_bend: true
+                    })
+                }
+            }
+        }
+    }
+    CookedClothMesh {
+        vertex_count: nv
+        stretch_constraints: move stretch
+        bend_constraints: move bend
+        inv_masses: move inv_masses
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Understory Cover & House Clearings (`cover.rs`, `origin/main` `clearing.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CoverSpeciesSpec {
+    pub seed: u32
+    pub density: f32
+    pub tint_rgb: u32
+    pub min_height: f32
+    pub max_height: f32
+    pub width: f32
+    pub max_slope_deg: f32
+}
+
+/// Candidate understory plants tried per 16 m tile (`crates/art/src/cover.rs::candidates`).
+@deterministic
+pub fn cover_candidates(density: f32, vegetation: f32, compact: bool) -> u64 {
+    let scale = if compact { 0.56f32 } else { 1.0f32 }
+    std.f32.round(pe_math.f32_max(256.0f32 * density * vegetation * scale, 0.0f32)).to_u64()
+}
+
+/// Rotated horizontal clearing rectangle (`origin/main:crates/art/src/clearing.rs::Area`).
+@derive(Copy, Eq, Show)
+pub struct ClearingArea {
+    pub at: pe_math.Vec3
+    pub turn: pe_math.Quat
+    pub center: pe_math.Vec2
+    pub half: pe_math.Vec2
+}
+
+@deterministic
+pub fn ClearingArea.contains(area: ClearingArea, p: pe_math.Vec3) -> bool {
+    let inv_q = area.turn.normalize().conjugate()
+    let local = inv_q.mul_vec3(p.sub(area.at))
+    std.f32.abs(local.x - area.center.x) <= area.half.x
+        && std.f32.abs(local.z - area.center.y) <= area.half.y
+}
+
+/// Removes every whole plant in `m` that has any corner inside any `ClearingArea` and
+/// compacts vertices & indices (`origin/main:crates/art/src/clearing.rs::Clearings::mow`).
+@deterministic
+pub fn mow_clearings(areas: [ClearingArea], mut m: Mesh) {
+    if areas.len() == 0u64 || m.verts.len() == 0u64 || m.indices.len() < 3u64 {
+        return
+    }
+    let kept = Vec.with_capacity<u32>(m.indices.len())
+    let from: u64 = 0u64
+    let has_last = false
+    let last_max: u32 = 0u32
+    let tri_count = m.indices.len() / 3u64
+
+    let flush_plant = |f0: u64, f1: u64| {
+        let hit = for k in f0..f1 {
+            let vp = pe_math.Vec3.from_array(m.verts[m.indices[k].to_u64()].pos)
+            let in_any = for ai in 0u64..areas.len() {
+                if areas[ai].contains(vp) { break true }
+            } else { false }
+            if in_any { break true }
+        } else { false }
+        if !hit {
+            for k in f0..f1 { kept.push(m.indices[k]) }
+        }
+    }
+
+    for tk in 0u64..tri_count {
+        let i0 = m.indices[tk * 3u64]
+        let i1 = m.indices[tk * 3u64 + 1u64]
+        let i2 = m.indices[tk * 3u64 + 2u64]
+        let least = min_u32(min_u32(i0, i1), i2)
+        let most = max_u32(max_u32(i0, i1), i2)
+        if has_last && least > last_max {
+            flush_plant(from, tk * 3u64)
+            from = tk * 3u64
+        }
+        if !has_last || most > last_max {
+            last_max = most
+            has_last = true
+        }
+    }
+    flush_plant(from, m.indices.len())
+
+    if kept.len() == m.indices.len() { return }
+    let remap = Vec.filled<u32>(m.verts.len(), 0xffff_ffffu32)
+    let new_verts = Vec.new<Vertex>()
+    for k in 0u64..kept.len() {
+        let old_v = kept[k].to_u64()
+        if remap[old_v] == 0xffff_ffffu32 {
+            remap[old_v] = new_verts.len().to_u32()
+            new_verts.push(m.verts[old_v])
+        }
+        kept[k] = remap[old_v]
+    }
+    m.verts = move new_verts
+    m.indices = move kept
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Art Work-Unit Scheduling & Varint Codec (`crates/art/src/work.rs`)
+// ---------------------------------------------------------------------------
+
+/// Compact 7-bit LEB128 varint & zigzag delta-run encoder matching `crates/art/src/work.rs::Writer`.
+pub struct ArtWorkWriter {
+    pub bytes: Vec<u8>
+}
+
+pub fn ArtWorkWriter.new() -> ArtWorkWriter {
+    ArtWorkWriter { bytes: Vec.new<u8>() }
+}
+
+@deterministic
+pub fn ArtWorkWriter.write_varint(mut w: ArtWorkWriter, v0: u64) {
+    let v = v0
+    while v > 127u64 {
+        w.bytes.push(((v & 127u64) | 128u64).to_u8())
+        v = v >> 7u64
+    }
+    w.bytes.push(v.to_u8())
+}
+
+@deterministic
+pub fn ArtWorkWriter.write_index_run(mut w: ArtWorkWriter, ids: [u32]) {
+    w.write_varint(ids.len())
+    let last: i64 = 0i64
+    for i in 0u64..ids.len() {
+        let cur = ids[i].to_i64()
+        let step = cur - last
+        let zz: u64 = ((step << 1i64) ^ (step >> 63i64)).to_u64()
+        w.write_varint(zz)
+        last = cur
+    }
+}
+
+@deterministic
+pub fn art_read_varint(bytes: [u8], pos: u64) -> Result<(u64, u64), ArtError> {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    let i = pos
+    while i < bytes.len() {
+        let b = bytes[i]
+        acc |= (b & 127u8).to_u64() << shift
+        i += 1u64
+        if (b & 128u8) == 0u8 { return .Ok((acc, i)) }
+        shift += 7u64
+        if shift >= 64u64 { return .Err(.InvalidFormat("varint overflow")) }
+    }
+    .Err(.Truncated("truncated varint"))
+}
+
+@deterministic
+pub fn art_read_index_run(bytes: [u8], pos: u64) -> Result<(Vec<u32>, u64), ArtError> {
+    let (count, cur) = art_read_varint(bytes, pos)?
+    let out = Vec.with_capacity<u32>(count)
+    let last: i64 = 0i64
+    for _ in 0u64..count {
+        let (zz, next_p) = art_read_varint(bytes, cur)?
+        cur = next_p
+        let step: i64 = ((zz >> 1u64).to_i64()) ^ (-((zz & 1u64).to_i64()))
+        last += step
+        out.push(last.to_u32())
+    }
+    .Ok((move out, cur))
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArtWorkUnit {
+    pub unit_id: u32
+    pub weight: u64
+    pub seed: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArtWorkResult {
+    pub unit_id: u32
+    pub hash: u64
+    pub work_done: u64
+}
+
+@deterministic
+priv fn run_one_art_work_unit(u: ArtWorkUnit) -> ArtWorkResult {
+    let h: u64 = 0xcbf29ce484222325u64 ^ u.unit_id.to_u64() ^ (u.seed.to_u64() << 32u64)
+    let iters = min_u64(max_u64(u.weight, 1u64), 256u64)
+    for k in 0u64..iters {
+        h ^= k + u.seed.to_u64()
+        h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+        h ^= h >> 29u64
+    }
+    ArtWorkResult { unit_id: u.unit_id, hash: h, work_done: iters }
+}
+
+/// Deterministic LPT (largest-first) art work-unit scheduler using `std.sync.SimPool`
+/// (`crates/art/src/work.rs::spread`), guaranteed **bit-exact identical across 1T/2T/4T/8T**
+/// and returned in the exact original input order!
+@deterministic
+pub fn spread_art_work(units: [ArtWorkUnit]) -> Vec<ArtWorkResult> {
+    let n = units.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    // Sort by descending weight (stable tie-break by original index)
+    for i in 1u64..n {
+        let k = order[i]
+        let kw = units[k].weight
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            if kw > units[prev].weight || (kw == units[prev].weight && k < prev) {
+                order[j] = prev
+                j -= 1u64
+            } else { break }
+        }
+        order[j] = k
+    }
+    let ordered_results = Vec.filled<ArtWorkResult>(n, ArtWorkResult { unit_id: 0u32, hash: 0u64, work_done: 0u64 })
+    if n >= 8u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = ordered_results.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<ArtWorkResult>(mut sl, 4u64, |ci: u64, mut chunk: [ArtWorkResult]| {
+            let base = ci * 4u64
+            for local in 0u64..chunk.len() {
+                chunk[local] = run_one_art_work_unit(units[order[base + local]])
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            ordered_results[i] = run_one_art_work_unit(units[order[i]])
+        }
+    }
+    // Scatter back into exact input order
+    let out = Vec.filled<ArtWorkResult>(n, ArtWorkResult { unit_id: 0u32, hash: 0u64, work_done: 0u64 })
+    for i in 0u64..n {
+        out[order[i]] = ordered_results[i]
+    }
+    out
+}

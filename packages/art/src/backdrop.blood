@@ -1,0 +1,188 @@
+/// Panorama backdrop decoding (`DMD1` -> `DMP1`, exact port of `crates/art/src/backdrop.rs`)
+/// AND unified two-phase Wasm32 worker codecs (`prepare_tile_into`, `prepare_virtual_page_into`,
+/// `prepare_background_into`, `encode_blocks_into`) compatible with `pe-gpu-abi/src/worker.blood`
+/// and `web/player.mjs`.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Panorama Backdrop (`crates/art/src/backdrop.rs`)
+// ---------------------------------------------------------------------------
+
+pub const BACKDROP_WIDTH: u64 = 4096u64
+pub const BACKDROP_HEIGHT: u64 = 2048u64
+pub const BACKDROP_MAX_WIDTH: u64 = 16384u64
+pub const BACKDROP_MAX_HEIGHT: u64 = 8192u64
+pub const BACKDROP_ROW: u64 = 4096u64 * 4u64
+pub const BACKDROP_HEADER: u64 = 36u64 // 4 magic + 32 digest
+pub const BACKDROP_DECODED: u64 = 36u64 + 4096u64 * 4u64 * 2048u64
+
+@inline
+pub fn valid_backdrop_dimensions(width: u64, height: u64) -> bool {
+    width >= BACKDROP_WIDTH && width <= BACKDROP_MAX_WIDTH
+        && is_power_of_two_u64(width)
+        && height == width / 2u64
+}
+
+pub fn backdrop_dimensions_of_pixels(packet_len: u64) -> Option<(u64, u64)> {
+    if packet_len < BACKDROP_HEADER { return .None }
+    let payload = packet_len - BACKDROP_HEADER
+    let w = BACKDROP_WIDTH
+    while w <= BACKDROP_MAX_WIDTH {
+        let h = w / 2u64
+        if payload == w * 4u64 * h {
+            return .Some((w, h))
+        }
+        w *= 2u64
+    }
+    .None
+}
+
+/// Decode a `DMD1` panorama packet into a `DMP1` RGBA8 pixel packet (strict baseline JPEG).
+pub fn decode_backdrop(packet: [u8]) -> Vec<u8> fails { ArtError } {
+    if !starts_with4(packet, 68u8, 77u8, 68u8, 49u8)
+        || packet.len() <= BACKDROP_HEADER
+        || packet[packet.len() - 2u64] != 0xffu8
+        || packet[packet.len() - 1u64] != 0xd9u8
+    {
+        fail .InvalidData("invalid panorama detail packet")
+    }
+    let jpeg_bytes = packet[BACKDROP_HEADER..packet.len()]
+    let info = jpeg_probe(jpeg_bytes)?
+    let w = info.width.to_u64()
+    let h = info.height.to_u64()
+    if !valid_backdrop_dimensions(w, h) {
+        fail .InvalidDimensions("expected a power-of-two 2:1 color panorama between 4096x2048 and 16384x8192")
+    }
+    let decoded = jpeg_decode(jpeg_bytes, .Rgba, true)?
+    let pixel_bytes = w * 4u64 * h
+    if decoded.pixels.len() != pixel_bytes {
+        fail .InvalidData("unexpected decoded panorama byte size")
+    }
+    let out = Vec.with_capacity<u8>(BACKDROP_HEADER + pixel_bytes)
+    out.push(68u8); out.push(77u8); out.push(80u8); out.push(49u8) // "DMP1"
+    push_slice(mut out, packet[4u64..BACKDROP_HEADER])
+    push_slice(mut out, decoded.pixels.view_of())
+    out
+}
+
+/// Decode any smaller/general `DMD1` JPEG packet (used in unit tests without allocating 32 MiB)
+/// into `DMP1` + RGBA8 pixels.
+pub fn decode_backdrop_any_size(packet: [u8]) -> (u32, u32, Vec<u8>) fails { ArtError } {
+    if !starts_with4(packet, 68u8, 77u8, 68u8, 49u8)
+        || packet.len() <= BACKDROP_HEADER
+        || packet[packet.len() - 2u64] != 0xffu8
+        || packet[packet.len() - 1u64] != 0xd9u8
+    {
+        fail .InvalidData("invalid panorama detail packet")
+    }
+    let decoded = jpeg_decode(packet[BACKDROP_HEADER..packet.len()], .Rgba, true)?
+    let out = Vec.with_capacity<u8>(BACKDROP_HEADER + decoded.pixels.len())
+    out.push(68u8); out.push(77u8); out.push(80u8); out.push(49u8) // "DMP1"
+    push_slice(mut out, packet[4u64..BACKDROP_HEADER])
+    push_slice(mut out, decoded.pixels.view_of())
+    (decoded.width, decoded.height, move out)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Two-Phase Linear-Memory Worker ABI (1:1 with `web/player.mjs`)
+// ---------------------------------------------------------------------------
+
+priv fn copy_or_size(produced: [u8], mut out: [u8]) -> i64 {
+    let needed = produced.len()
+    if out.len() < needed {
+        return needed.to_i64()
+    }
+    let _ = std.slice.copy_bytes(mut out[0u64..needed], produced)
+    needed.to_i64()
+}
+
+/// Two-phase Wasm32 worker entrypoint for `pe_encode_blocks`.
+/// Matches `web/player.mjs::encode_blocks(format, rgba, width, height)`.
+pub fn encode_blocks_into(rgba: [u8], format_code: u32, width: u32, height: u32, mut out: [u8]) -> i64 {
+    if width == 0u32 || height == 0u32 { return -1i64 }
+    let expected = 4u64 * width.to_u64() * height.to_u64()
+    if rgba.len() != expected { return -2i64 }
+    let format = match try BlockFormat.from_code(format_code) {
+        .Ok(f) => f
+        .Err(_) => return -3i64
+    }
+    let needed = format.bytes(width, height)
+    if out.len() < needed { return needed.to_i64() }
+    match format.encode(rgba, width, height) {
+        .Some(blocks) => {
+            let _ = std.slice.copy_bytes(mut out[0u64..needed], blocks.view_of())
+            needed.to_i64()
+        }
+        .None => {
+            let _ = std.slice.copy_bytes(mut out[0u64..needed], rgba)
+            needed.to_i64()
+        }
+    }
+}
+
+/// Two-phase Wasm32 worker entrypoint for `pe_prepare_tile`.
+/// - When `src` starts with `"MAT1"`, runs full `prepare_material` (`MAT1` -> `MLB1`/`MLV1`).
+/// - Otherwise delegates to `pe_gpu_abi.prepare_tile_into` (Phase 1 raw-RGBA `MLB1` wire compat).
+pub fn prepare_tile_into(src: [u8], format_code: u32, edge: u32, mut out: [u8]) -> i64 {
+    if starts_with4(src, 77u8, 65u8, 84u8, 49u8) {
+        let format = match try BlockFormat.from_code(format_code) {
+            .Ok(f) => f
+            .Err(_) => return -3i64
+        }
+        let limit: Option<u32> = if edge > 0u32 { .Some(edge) } else { .None }
+        let res = match try prepare_material(src, format, limit) {
+            .Ok(v) => v
+            .Err(_) => return -4i64
+        }
+        return copy_or_size(res.view_of(), mut out)
+    }
+    pe_gpu_abi.prepare_tile_into(src, format_code, edge, mut out)
+}
+
+/// Two-phase Wasm32 worker entrypoint for `pe_prepare_virtual_page`.
+/// - When `src` starts with `"MVP1"`, runs full `prepare_virtual_page` (`MVP1` -> `MVR1`).
+/// - Otherwise delegates to `pe_gpu_abi.prepare_virtual_page_into` (Phase 1 `MVP1` wire compat).
+pub fn prepare_virtual_page_into(src: [u8], mask: u32, format_code: u32, mut out: [u8]) -> i64 {
+    if starts_with4(src, 77u8, 86u8, 80u8, 49u8) {
+        let format = match try BlockFormat.from_code(format_code) {
+            .Ok(f) => f
+            .Err(_) => return -3i64
+        }
+        let res = match try prepare_virtual_page(src, mask, format) {
+            .Ok(v) => v
+            .Err(_) => return -4i64
+        }
+        return copy_or_size(res.view_of(), mut out)
+    }
+    pe_gpu_abi.prepare_virtual_page_into(src, mask, format_code, mut out)
+}
+
+/// Two-phase Wasm32 worker entrypoint for `pe_prepare_background`.
+/// - When `src` starts with `"DMD1"`, runs strict `decode_backdrop` (`DMD1` -> `DMP1`).
+/// - When `src` starts with JPEG SOI (`0xFF 0xD8`), decodes RGBA8 and wraps in `"MBG1"`
+///   (16-byte header: `"MBG1"`, width, height, body_bytes + RGBA8 pixels).
+/// - Otherwise delegates to `pe_gpu_abi.prepare_background_into` (Phase 1 `"MBG1"` wire compat).
+pub fn prepare_background_into(src: [u8], mut out: [u8]) -> i64 {
+    if starts_with4(src, 68u8, 77u8, 68u8, 49u8) {
+        let res = match try decode_backdrop(src) {
+            .Ok(v) => v
+            .Err(_) => return -4i64
+        }
+        return copy_or_size(res.view_of(), mut out)
+    }
+    if src.len() >= 4u64 && src[0u64] == 0xffu8 && src[1u64] == 0xd8u8 {
+        let img = match try jpeg_decode(src, .Rgba, true) {
+            .Ok(v) => v
+            .Err(_) => return -5i64
+        }
+        let needed = 16u64 + img.pixels.len()
+        if out.len() < needed { return needed.to_i64() }
+        out[0u64] = 77u8; out[1u64] = 66u8; out[2u64] = 71u8; out[3u64] = 49u8 // "MBG1"
+        write_u32_le(mut out, 4u64, img.width)
+        write_u32_le(mut out, 8u64, img.height)
+        write_u32_le(mut out, 12u64, img.pixels.len().to_u32())
+        let _ = std.slice.copy_bytes(mut out[16u64..needed], img.pixels.view_of())
+        return needed.to_i64()
+    }
+    pe_gpu_abi.prepare_background_into(src, mut out)
+}

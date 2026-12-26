@@ -1,0 +1,384 @@
+/// Pure-Venom Port of Core Authoring Recipe Fixtures:
+/// - `crates/engine/src/recipes/door.psy` (`DoorRecipeModule` + `door_build_arcade`)
+/// - `crates/engine/src/recipes/check-door.psy` (`check_door_recipe`)
+/// - `crates/engine/src/preview.psy` (`StudioSession` revision history, film directing, render capture/compare)
+namespace pe_kits
+
+// ---------------------------------------------------------------------------
+// 1. `door.psy` -> `DoorRecipeModule` (`world.GameplayModule`)
+// ---------------------------------------------------------------------------
+
+/// Canonical `@state` struct for the `door` trigger recipe.
+@state
+@derive(Copy, Eq, Show)
+pub struct DoorRecipeState {
+    pub open: bool
+    pub traveler_x: f32
+    pub door_y: f32
+    pub opened_tick: u32
+}
+
+pub fn DoorRecipeState.default() -> DoorRecipeState {
+    DoorRecipeState { open: false, traveler_x: 0.0f32, door_y: 0.0f32, opened_tick: 0u32 }
+}
+
+/// Faithful pure-Venom port of `crates/engine/src/recipes/door.psy`:
+/// Moves `traveler` at `6.0 m/s * moveX`, listens on the `threshold` sensor for `begin`
+/// overlap with `traveler`, sets `open = true`, emits `game.opened { entity: "door", room: 1 }`,
+/// and raises `door` from `y = 0` to `y = 3`.
+@derive(Copy, Eq, Show)
+pub struct DoorRecipeModule {
+    pub state: DoorRecipeState
+}
+
+pub fn DoorRecipeModule.new() -> DoorRecipeModule {
+    DoorRecipeModule { state: DoorRecipeState.default() }
+}
+
+/// Builds the exact `door.psy` `world.Arcade` scene:
+/// - `traveler`: kinematic sphere (`radius = 0.2`) at `[0, 0, 0]`
+/// - `threshold`: static sensor box (`halfExtents = [0.45, 1, 1]`) at `[1.5, 0, 0]`
+/// - `door`: box visual at `[2, 0, 0]`
+@deterministic
+pub fn door_build_arcade() -> Result<world.Arcade, str> {
+    let cfg = world.PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let phys = world.Physics.new(move cfg)?
+
+    let traveler_body = world.Body.default()
+    traveler_body.kind = .Kinematic
+    traveler_body.terrain = false
+    traveler_body.shape = .Sphere { radius: 0.2f32 }
+
+    let threshold_body = world.Body.default()
+    threshold_body.kind = .Static
+    threshold_body.terrain = false
+    threshold_body.sensor = true
+    threshold_body.shape = .Box { half_extents: [0.45f32, 1.0f32, 1.0f32] }
+
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let unit_s: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    phys.insert("traveler", traveler_body, [0.0f32, 0.0f32, 0.0f32], id_q)?
+    phys.insert("threshold", threshold_body, [1.5f32, 0.0f32, 0.0f32], id_q)?
+
+    let sdk = world.SdkStore.new("main")
+    sdk.register_behavior("door_sensor", false)
+
+    sdk.register_actor(world.SdkActor {
+        id: "traveler", pool: .None, active: true, generation: 1u32,
+        translation: [0.0f32, 0.0f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true,
+        components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<world.BehaviorBinding>(),
+    })
+    let sens_binds = Vec.new<world.BehaviorBinding>()
+    sens_binds.push(world.BehaviorBinding {
+        name: "sensor", module: "door_sensor", params_json: "{}", state_json: "{}", initial_state_json: "{}",
+    })
+    sdk.register_actor(world.SdkActor {
+        id: "threshold", pool: .None, active: true, generation: 1u32,
+        translation: [1.5f32, 0.0f32, 0.0f32], rotation: id_q, scale: unit_s, visible: false,
+        components: pe_codec.SortedMap.new<str>(), bindings: move sens_binds,
+    })
+    sdk.register_actor(world.SdkActor {
+        id: "door", pool: .None, active: true, generation: 1u32,
+        translation: [2.0f32, 0.0f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true,
+        components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<world.BehaviorBinding>(),
+    })
+
+    let init_json = DoorRecipeModule.new().snapshot_state_json()
+    .Ok(world.Arcade {
+        physics: move phys
+        terrain: world.Terrain.default()
+        water_y: -1000.0f32
+        sdk: move sdk
+        previous: pe_codec.SortedMap.new<world.Presentation>()
+        locals: pe_codec.SortedMap.new<world.Transform>()
+        state_json: init_json
+        ui_json: "null"
+        controls: world.ControlsState.default()
+        params: world.ParamStore.new()
+        plugins: world.WorldPlugins.new()
+        telemetry: world.BudgetTelemetry.default()
+        last_steps_used: 0u64
+    })
+}
+
+impl world.GameplayModule for DoorRecipeModule {
+    fn abi_tag(_m: DoorRecipeModule) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new(
+            "pe_kits.recipe.door",
+            "recipe.door.v1:open,traveler_x,door_y,opened_tick",
+            world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+        )
+    }
+    fn module_id(_m: DoorRecipeModule) -> str { "pe_kits.recipe.door" }
+    fn clone_module(m: DoorRecipeModule) -> DoorRecipeModule { DoorRecipeModule { state: m.state } }
+    fn snapshot_state_json(m: DoorRecipeModule) -> str {
+        let jb = world.JsonBuf.with_capacity(96u64)
+        jb.push_raw("{\"doorY\":")
+        jb.push_f32(m.state.door_y)
+        jb.push_raw(",\"open\":")
+        jb.push_bool(m.state.open)
+        jb.push_raw(",\"openedTick\":")
+        jb.push_u32(m.state.opened_tick)
+        jb.push_raw(",\"travelerX\":")
+        jb.push_f32(m.state.traveler_x)
+        jb.push_byte(125u8)
+        jb.into_str()
+    }
+    fn restore_state_json(mut m: DoorRecipeModule, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid DoorRecipeState JSON" })
+        }
+        if v.get_view("open") is .Some(.Bool { value }) { m.state.open = value }
+        if v.get_view("openedTick") is .Some(ov) {
+            if json_as_exact_i64(ov) is .Some(n) { if n >= 0i64 { m.state.opened_tick = n.to_u32() } }
+        }
+        if v.get_view("travelerX") is .Some(.Number { value }) {
+            m.state.traveler_x = (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }).to_f32()
+        }
+        if v.get_view("doorY") is .Some(.Number { value }) {
+            m.state.door_y = (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }).to_f32()
+        }
+        .Ok(())
+    }
+    fn step(mut m: DoorRecipeModule, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(4u64)?
+        // Venom v4 first-class Vec3 velocity integration
+        let cur_pos = Vec3.new(m.state.traveler_x, 0.0f32, 0.0f32)
+        let vel = Vec3.X * (ctx.view.controls.move_x * 6.0f32)
+        let next_pos = cur_pos + vel * ctx.view.dt.to_f32()
+        m.state.traveler_x = next_pos.x
+        m.state.door_y = if m.state.open { 3.0f32 } else { 0.0f32 }
+        ctx.change_actor_translation("traveler", next_pos.to_array())
+        ctx.change_actor_translation("door", Vec3.new(2.0f32, m.state.door_y, 0.0f32).to_array())
+        .Ok(())
+    }
+    fn on_behavior_trigger(
+        mut m: DoorRecipeModule,
+        module_name: str,
+        mut ctx: world.HookCtx,
+        mut _state_json: str,
+        _params_json: str,
+        hit: world.TriggerHit,
+    ) -> Result<(), world.ScriptError> {
+        ctx.charge(2u64)?
+        if module_name == "door_sensor" && hit.other_id == "traveler" && (hit.phase is .Begin) {
+            if !m.state.open {
+                m.state.open = true
+                m.state.opened_tick = ctx.view.tick
+                m.state.door_y = 3.0f32
+                ctx.change_actor_translation("door", [2.0f32, 3.0f32, 0.0f32])
+                ctx.event("opened", "{\"entity\":\"door\",\"room\":1}")
+            }
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: DoorRecipeModule, mut _ctx: world.HookCtx, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: DoorRecipeModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: DoorRecipeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: DoorRecipeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: DoorRecipeModule, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: DoorRecipeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: DoorRecipeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: DoorRecipeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `check-door.psy` -> `check_door_recipe()`
+// ---------------------------------------------------------------------------
+
+pub struct DoorCheckReport {
+    pub pass: bool
+    pub tick: u32
+    pub first_match_tick: u32
+    pub max_height: f32
+    pub digest: str
+}
+
+/// Faithful pure-Venom port of `crates/engine/src/recipes/check-door.psy`:
+/// Starts `DoorRecipeModule`, feeds `moveX = 1`, runs up to 30 ticks until `game.opened`
+/// fires, verifies the `open` state probe matches `result.tick` and door height reaches `3.0`.
+@deterministic
+pub fn check_door_recipe() -> Result<DoorCheckReport, str> {
+    let arc = door_build_arcade()?
+    let sim = world.SimState.new(move arc, 1u32, 300u32, 0u8)
+    let run = world.Run.new(move sim, DoorRecipeModule.new(), "recipe.door")?
+    let _ = run.input(world.Command.input("walk", 1u32, 0u8, "{\"moveX\":1}"))?
+
+    let matched = false
+    let match_tick: u32 = 0u32
+    let first_open_tick: u32 = 0u32
+    let max_height: f32 = 0.0f32
+
+    for _ in 0u32..30u32 {
+        run.step()?
+        if run.module.state.open && first_open_tick == 0u32 {
+            first_open_tick = run.state.tick
+        }
+        if run.state.play.sdk.find_actor("door") is .Some(di) {
+            let y = run.state.play.sdk.actors[di].translation[1u64]
+            if y > max_height { max_height = y }
+        }
+        if !matched && run.count_events("game.opened") > 0u64 {
+            matched = true
+            match_tick = run.state.tick
+            break
+        }
+    }
+    let pass = matched && match_tick == first_open_tick && max_height == 3.0f32
+    .Ok(DoorCheckReport {
+        pass
+        tick: match_tick
+        first_match_tick: first_open_tick
+        max_height
+        digest: run.digest()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. `preview.psy` -> `StudioSession` Authoring Helper
+// ---------------------------------------------------------------------------
+
+/// Typed authoring command descriptor emitted by `StudioSession` (`crates/engine/src/preview.psy`).
+@derive(Eq, Show)
+pub struct StudioCall {
+    pub method: str
+    pub request_key: str
+    pub params_json: str
+}
+
+/// Faithful pure-Venom port of `crates/engine/src/preview.psy` (`checkpoint` + `studio()`):
+/// Tracks revision history, monotonic `requestKey` sequencing, scene patch/undo, pinned
+/// film directing (`preview`/`still`/`estimate`/`render`/`promote`), and render capture/compare.
+pub struct StudioSession {
+    pub task: str
+    pub revision: str
+    pub history: Vec<str>
+    pub sequence: u32
+}
+
+@deterministic
+pub fn StudioSession.new(task: str, initial_revision: str) -> StudioSession {
+    StudioSession {
+        task: task.clone()
+        revision: initial_revision.clone()
+        history: Vec.new<str>()
+        sequence: 0u32
+    }
+}
+
+@deterministic
+priv fn studio_next_key(mut s: StudioSession) -> str {
+    s.sequence += 1u32
+    "${s.task}/studio/${s.sequence}"
+}
+
+@deterministic
+pub fn StudioSession.checkpoint(percent: u32, data_json: str) -> StudioCall {
+    let jb = world.JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"data\":")
+    jb.push_raw(if data_json.len() > 0u64 { data_json } else { "null" })
+    jb.push_raw(",\"percent\":")
+    jb.push_u32(percent)
+    jb.push_byte(125u8)
+    StudioCall { method: "script.checkpoint", request_key: "", params_json: jb.into_str() }
+}
+
+@deterministic
+pub fn StudioSession.scene_update(mut s: StudioSession, ops_json: str, committed_revision: str) -> StudioCall {
+    let key = studio_next_key(mut s)
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"base\":")
+    jb.push_str(s.revision)
+    jb.push_raw(",\"ops\":")
+    jb.push_raw(ops_json)
+    jb.push_raw(",\"requestKey\":")
+    jb.push_str(key)
+    jb.push_byte(125u8)
+    if committed_revision.len() > 0u64 && committed_revision != s.revision {
+        s.history.push(committed_revision.clone())
+        s.revision = committed_revision.clone()
+    }
+    StudioCall { method: "scene.patch", request_key: move key, params_json: jb.into_str() }
+}
+
+@deterministic
+pub fn StudioSession.scene_undo(mut s: StudioSession, target_opt: Option<str>, reverted_revision: str) -> Result<StudioCall, KitError> {
+    let target = match target_opt {
+        .Some(t) => t.clone()
+        .None => {
+            if s.history.len() == 0u64 { return .Err(KitError.of("no_edit_to_undo")) }
+            s.history[s.history.len() - 1u64].clone()
+        }
+    }
+    if s.history.len() > 0u64 && s.history[s.history.len() - 1u64] == target {
+        s.history.truncate(s.history.len() - 1u64)
+    }
+    let key = studio_next_key(mut s)
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"base\":")
+    jb.push_str(s.revision)
+    jb.push_raw(",\"requestKey\":")
+    jb.push_str(key)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(target)
+    jb.push_byte(125u8)
+    if reverted_revision.len() > 0u64 { s.revision = reverted_revision.clone() }
+    .Ok(StudioCall { method: "revision.revert", request_key: move key, params_json: jb.into_str() })
+}
+
+@deterministic
+pub fn StudioSession.film_direct(
+    mut s: StudioSession,
+    action: str,
+    from_preview: Option<str>,
+    pinned_rev: Option<str>,
+) -> StudioCall {
+    let key = studio_next_key(mut s)
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"action\":")
+    jb.push_str(action)
+    match from_preview {
+        .Some(plan) => {
+            jb.push_raw(",\"fromPreview\":")
+            jb.push_str(plan)
+        }
+        .None => {
+            let rev = match pinned_rev { .Some(r) => r.clone(), .None => s.revision.clone() }
+            jb.push_raw(",\"revision\":")
+            jb.push_str(rev)
+        }
+    }
+    jb.push_raw(",\"requestKey\":")
+    jb.push_str(key)
+    jb.push_byte(125u8)
+    StudioCall { method: "film.direct", request_key: move key, params_json: jb.into_str() }
+}
+
+@deterministic
+pub fn StudioSession.render_capture(mut s: StudioSession, live: bool) -> StudioCall {
+    let key = studio_next_key(mut s)
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    if live {
+        jb.push_raw("\"source\":\"live\"")
+    } else {
+        jb.push_raw("\"revision\":")
+        jb.push_str(s.revision)
+    }
+    jb.push_raw(",\"requestKey\":")
+    jb.push_str(key)
+    jb.push_byte(125u8)
+    StudioCall { method: "render.capture", request_key: move key, params_json: jb.into_str() }
+}
+
+@deterministic
+pub fn StudioSession.render_compare(left_id: str, right_id: str) -> StudioCall {
+    let jb = world.JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"left\":")
+    jb.push_str(left_id)
+    jb.push_raw(",\"right\":")
+    jb.push_str(right_id)
+    jb.push_byte(125u8)
+    StudioCall { method: "view.compare", request_key: "", params_json: jb.into_str() }
+}

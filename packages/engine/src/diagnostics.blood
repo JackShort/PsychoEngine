@@ -1,0 +1,424 @@
+/// Private content-addressed `EvidenceStore` (`evidence.rs`), diagnostic image tone/diff &
+/// Sobel gradient `edge_alignment` measurements (`diagnostics/mod.rs`), and deterministic
+/// capture `ClipPlan` timelines (`clip.rs`).
+namespace engine
+
+pub const EVIDENCE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+pub struct EvidenceDescriptor {
+    pub id: str
+    pub digest: str
+    pub kind: str
+    pub bytes: u64
+    pub created: u64
+    pub revision: str
+    pub pinned: bool
+    pub metadata_json: str
+}
+
+pub fn EvidenceDescriptor.clone_desc(d: EvidenceDescriptor) -> EvidenceDescriptor {
+    EvidenceDescriptor {
+        id: d.id.clone()
+        digest: d.digest.clone()
+        kind: d.kind.clone()
+        bytes: d.bytes
+        created: d.created
+        revision: d.revision.clone()
+        pinned: d.pinned
+        metadata_json: d.metadata_json.clone()
+    }
+}
+
+pub fn EvidenceDescriptor.to_json(d: EvidenceDescriptor) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(d.id)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(d.digest)
+    jb.push_raw(",\"kind\":")
+    jb.push_str(d.kind)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(d.bytes)
+    jb.push_raw(",\"created\":")
+    jb.push_u64(d.created)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(d.revision)
+    jb.push_raw(",\"pinned\":")
+    jb.push_bool(d.pinned)
+    jb.push_raw(",\"metadata\":")
+    jb.push_raw(d.metadata_json)
+    jb.push_raw(",\"retained\":\"local until explicitly removed\"}")
+    jb.into_str()
+}
+
+/// Private content-addressed evidence store (never exported into shipping game bundles).
+pub struct EvidenceStore {
+    pub descriptors: pe_codec.SortedMap<EvidenceDescriptor>
+    pub blobs: pe_codec.SortedMap<Vec<u8>>
+    pub order: Vec<str>
+    pub clock: u64
+}
+
+pub fn EvidenceStore.new() -> EvidenceStore {
+    EvidenceStore {
+        descriptors: pe_codec.SortedMap.new<EvidenceDescriptor>()
+        blobs: pe_codec.SortedMap.new<Vec<u8>>()
+        order: Vec.new<str>()
+        clock: 0u64
+    }
+}
+
+/// Retains content-addressed evidence bytes under a deterministic `ev_<32hex>` identifier.
+pub fn EvidenceStore.retain(
+    mut es: EvidenceStore,
+    revision: str,
+    kind: str,
+    data: [u8],
+    metadata_json: str,
+) -> Result<EvidenceDescriptor, EngineFault> {
+    if data.len() == 0u64 || data.len() > EVIDENCE_MAX_BYTES {
+        return .Err(EngineFault.new("invalid_request", "evidence size exceeds budget"))
+    }
+    let digest = pe_codec.digest(data)
+    if !es.blobs.contains(digest) {
+        let copy = Vec.with_capacity<u8>(data.len())
+        copy.push_bytes(data)
+        let _ = es.blobs.insert(digest.clone(), move copy)
+    }
+    let meta_canon = pe_codec.canonicalize_json(metadata_json) catch { std.json.Bad { .. } => "{}" }
+    let id = "ev_${short_digest(pe_codec.digest_str("${digest}:${kind}:${meta_canon}"), 32u64)}"
+    if es.descriptors.get_view(id) is .Some(existing) {
+        return .Ok(existing.clone_desc())
+    }
+    es.clock += 1u64
+    let desc = EvidenceDescriptor {
+        id: id.clone()
+        digest
+        kind: kind.clone()
+        bytes: data.len()
+        created: es.clock
+        revision: revision.clone()
+        pinned: false
+        metadata_json: meta_canon
+    }
+    let _ = es.descriptors.insert(id.clone(), desc.clone_desc())
+    es.order.push(id)
+    .Ok(move desc)
+}
+
+pub fn EvidenceStore.pin(mut es: EvidenceStore, id: str, pinned: bool) -> Result<str, EngineFault> {
+    let .Some(dv) = es.descriptors.get_view(id) else {
+        return .Err(EngineFault.new("not_found", "unknown evidence '${id}'"))
+    }
+    let next = dv.clone_desc()
+    next.pinned = pinned
+    let _ = es.descriptors.insert(id.clone(), move next)
+    .Ok("{\"id\":\"${id}\",\"pinned\":${if pinned { "true" } else { "false" }}}")
+}
+
+/// Reads an artifact inline as JSON (for small `application/json`) or as a base64 slice (`artifact.read`).
+pub fn EvidenceStore.read_artifact_json(
+    es: EvidenceStore,
+    id: str,
+    offset_opt: Option<u64>,
+    bytes_opt: Option<u64>,
+) -> Result<str, EngineFault> {
+    let .Some(desc) = es.descriptors.get_view(id) else {
+        return .Err(EngineFault.new("not_found", "no such project artifact '${id}'"))
+    }
+    let .Some(blob) = es.blobs.get_view(desc.digest) else {
+        return .Err(EngineFault.new("corrupt_evidence", "missing blob for '${id}'"))
+    }
+    let raw = blob.view_of()
+    if raw.len() != desc.bytes || pe_codec.digest(raw) != desc.digest {
+        return .Err(EngineFault.new("corrupt_evidence", "artifact checksum failed for '${id}'"))
+    }
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(desc.id)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(desc.digest)
+    jb.push_raw(",\"kind\":")
+    jb.push_str(desc.kind)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(desc.bytes)
+    if desc.kind == "application/json" && raw.len() <= 524288u64 && (offset_opt is .None) && (bytes_opt is .None) {
+        jb.push_raw(",\"encoding\":\"json\",\"data\":")
+        jb.push_raw(std.text.from_utf8_lossy(raw))
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    let start = match offset_opt { .Some(o) => o, .None => 0u64 }
+    let req_len = match bytes_opt { .Some(n) => n, .None => 65536u64 }
+    let count = if req_len < 1u64 { 1u64 } else if req_len > 262144u64 { 262144u64 } else { req_len }
+    if start > raw.len() {
+        return .Err(EngineFault.new("invalid_request", "offset beyond artifact length"))
+    }
+    let end = if start + count < raw.len() { start + count } else { raw.len() }
+    let b64 = pe_codec.base64_encode(raw[start..end])
+    jb.push_raw(",\"offset\":")
+    jb.push_u64(start)
+    jb.push_raw(",\"next\":")
+    if end < raw.len() { jb.push_u64(end) } else { jb.push_raw("null") }
+    jb.push_raw(",\"encoding\":\"base64\",\"data\":")
+    jb.push_str(b64)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+pub fn EvidenceStore.list_json(
+    es: EvidenceStore,
+    kind_filter: Option<str>,
+    limit: u64,
+    cursor: Option<str>,
+) -> Result<str, EngineFault> {
+    let rows = Vec.new<str>()
+    let i: i64 = es.order.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let id = es.order[i.to_u64()]
+        if es.descriptors.get_view(id) is .Some(d) {
+            let keep = match kind_filter { .Some(kf) => d.kind == kf, .None => true }
+            if keep { rows.push(d.to_json()) }
+        }
+        i -= 1i64
+    }
+    let bind = pe_codec.digest_str("ev:${es.order.len()}")
+    let page = paginate_rows(rows.view_of(), bind, cursor, limit)?
+    .Ok(page.to_json())
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic Image Measurements (`evidence.rs::measure`, `analyze_region`)
+// ---------------------------------------------------------------------------
+
+pub struct RgbaImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn RgbaImage.solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> RgbaImage {
+    let n = width.to_u64() * height.to_u64()
+    let buf = Vec.with_capacity<u8>(n * 4u64)
+    for _ in 0u64..n { buf.push(r); buf.push(g); buf.push(b); buf.push(a) }
+    RgbaImage { width, height, rgba: move buf }
+}
+
+pub struct ToneMeasurement {
+    pub pixels: u64
+    pub mean_luma: f64
+    pub min_luma: f64
+    pub max_luma: f64
+    pub clipped_dark: u64
+    pub clipped_bright: u64
+}
+
+priv fn pixel_luma(img: RgbaImage, x: u32, y: u32) -> f64 {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    let r = img.rgba[idx].to_f64()
+    let g = img.rgba[idx + 1u64].to_f64()
+    let b = img.rgba[idx + 2u64].to_f64()
+    (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255.0
+}
+
+pub fn measure_image_tone(img: RgbaImage) -> ToneMeasurement {
+    let total = img.width.to_u64() * img.height.to_u64()
+    if total == 0u64 {
+        return ToneMeasurement { pixels: 0u64, mean_luma: 0.0, min_luma: 0.0, max_luma: 0.0, clipped_dark: 0u64, clipped_bright: 0u64 }
+    }
+    let sum = 0.0
+    let min_l = 1.0
+    let max_l = 0.0
+    let dark = 0u64
+    let bright = 0u64
+    for y in 0u32..img.height {
+        for x in 0u32..img.width {
+            let l = pixel_luma(img, x, y)
+            sum += l
+            if l < min_l { min_l = l }
+            if l > max_l { max_l = l }
+            if l <= 0.01 { dark += 1u64 }
+            if l >= 0.99 { bright += 1u64 }
+        }
+    }
+    ToneMeasurement {
+        pixels: total
+        mean_luma: sum / total.to_f64()
+        min_luma: min_l
+        max_luma: max_l
+        clipped_dark: dark
+        clipped_bright: bright
+    }
+}
+
+pub struct ImageDiffMetrics {
+    pub mae_srgb: f64
+    pub peak_diff: u8
+    pub changed_pixels: u64
+    pub total_pixels: u64
+    pub edge_alignment: f64
+}
+
+/// Computes MAE, peak channel diff, changed pixel count, and gradient cosine `edge_alignment`
+/// matching `crates/engine/src/evidence.rs::analyze_region` 1:1.
+pub fn compare_rgba_images(left: RgbaImage, right: RgbaImage, threshold: f64) -> Result<ImageDiffMetrics, EngineFault> {
+    if left.width != right.width || left.height != right.height {
+        return .Err(EngineFault.new("size_mismatch", "images must share dimensions (${left.width}x${left.height} vs ${right.width}x${right.height})"))
+    }
+    let w = left.width
+    let h = left.height
+    let total = w.to_u64() * h.to_u64()
+    let mae = 0.0
+    let peak: u8 = 0u8
+    let changed: u64 = 0u64
+
+    for i in 0u64..total {
+        let base = i * 4u64
+        let hi: u8 = 0u8
+        for c in 0u64..3u64 {
+            let a = left.rgba[base + c]
+            let b = right.rgba[base + c]
+            let d = if a >= b { a - b } else { b - a }
+            mae += d.to_f64()
+            if d > hi { hi = d }
+        }
+        if hi > peak { peak = hi }
+        if hi.to_f64() > threshold { changed += 1u64 }
+    }
+
+    let dot = 0.0
+    let nl = 0.0
+    let nr = 0.0
+    if w >= 2u32 && h >= 2u32 {
+        for y in 0u32..(h - 1u32) {
+            for x in 0u32..(w - 1u32) {
+                let glx = pixel_luma(left, x + 1u32, y) - pixel_luma(left, x, y)
+                let gly = pixel_luma(left, x, y + 1u32) - pixel_luma(left, x, y)
+                let grx = pixel_luma(right, x + 1u32, y) - pixel_luma(right, x, y)
+                let gry = pixel_luma(right, x, y + 1u32) - pixel_luma(right, x, y)
+                dot += glx * grx + gly * gry
+                nl += glx * glx + gly * gly
+                nr += grx * grx + gry * gry
+            }
+        }
+    }
+    let edge_alignment = if nl > 1e-9 && nr > 1e-9 {
+        dot / std.f64.sqrt(nl * nr)
+    } else if nl <= 1e-9 && nr <= 1e-9 {
+        1.0
+    } else {
+        0.0
+    }
+    let denom = if total > 0u64 { (total * 3u64).to_f64() } else { 1.0 }
+    .Ok(ImageDiffMetrics {
+        mae_srgb: mae / denom
+        peak_diff: peak
+        changed_pixels: changed
+        total_pixels: total
+        edge_alignment
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic Sheets & Capture Clip Schedules (`diagnostics/mod.rs`, `clip.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticLayer {
+    Final
+    Albedo
+    Normal
+    Depth
+    Lighting
+    Wireframe
+    Overdraw
+    Shadow
+}
+
+pub fn DiagnosticLayer.as_str(l: DiagnosticLayer) -> str {
+    match l {
+        .Final => "final"
+        .Albedo => "albedo"
+        .Normal => "normal"
+        .Depth => "depth"
+        .Lighting => "lighting"
+        .Wireframe => "wireframe"
+        .Overdraw => "overdraw"
+        .Shadow => "shadow"
+    }
+}
+
+pub struct ClipKeyframe {
+    pub tick: u32
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub fov_deg: f32
+}
+
+pub struct ClipPlan {
+    pub id: str
+    pub fps: u32
+    pub width: u32
+    pub height: u32
+    pub start_tick: u32
+    pub end_tick: u32
+    pub keyframes: Vec<ClipKeyframe>
+}
+
+pub fn ClipPlan.validate(c: ClipPlan) -> Result<u64, EngineFault> {
+    let _ = check_id(c.id)?
+    if c.fps == 0u32 || c.fps > 120u32 {
+        return .Err(EngineFault.new("invalid_request", "clip fps must be in 1..120"))
+    }
+    if c.width < 64u32 || c.height < 64u32 {
+        return .Err(EngineFault.new("invalid_request", "clip dimensions must be at least 64x64"))
+    }
+    if c.end_tick <= c.start_tick {
+        return .Err(EngineFault.new("invalid_request", "clip end_tick must exceed start_tick"))
+    }
+    let duration_ticks = (c.end_tick - c.start_tick).to_u64()
+    let frames = (duration_ticks * c.fps.to_u64() + 59u64) / 60u64
+    .Ok(frames)
+}
+
+/// Extracts the primary error reason from a stopped browser/preview measurement harness log
+/// (up to 600 chars, matching `origin/main` commit `719f10576` `evidence.rs::harness_fault`).
+pub fn extract_harness_fault(log: str) -> str {
+    let raw_lines = log.split("\n")
+    let lines = Vec.new<str>()
+    for i in 0u64..raw_lines.len() {
+        let t = raw_lines[i].trim()
+        if t.len() > 0u64 { lines.push(t) }
+    }
+    if lines.is_empty() { return "it gave no message" }
+
+    let err_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        if split_once_byte(ln, 58u8) is .Some((kind, _)) {
+            let head = match split_once_byte(kind, 32u8) { .Some((h, _)) => h, .None => kind }
+            if head.ends_with("Error") {
+                err_idx = .Some(i)
+                break
+            }
+        }
+    }
+
+    let joined = match err_idx {
+        .Some(start) => {
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            let taken: u64 = 0u64
+            for i in start..lines.len() {
+                let ln = lines[i]
+                if ln.starts_with("at ") || taken >= 4u64 { break }
+                if taken > 0u64 { out.push_byte(32u8) }
+                out.push_str(ln)
+                taken += 1u64
+            }
+            out.into_str_lossy()
+        }
+        .None => lines[lines.len() - 1u64].clone()
+    }
+    let jb: [u8] = joined
+    if jb.len() <= 600u64 { joined } else { std.text.from_utf8_lossy(jb[0u64..600u64]) }
+}

@@ -1,0 +1,176 @@
+/// Typed, inspectable runtime parameters and one-shot triggers matching `crates/world/src/params.rs`.
+namespace world
+
+pub const MAX_PARAMS: u64 = 64u64
+pub const MAX_TRIGGERS: u64 = 64u64
+pub const MAX_TRIGGERS_PER_TICK: u64 = 32u64
+pub const GPU_PARAM_SLOTS: u64 = 64u64
+pub const GPU_PARAMS_BYTES: u64 = 2048u64
+
+@deterministic
+pub fn valid_param_name(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let seg_start: bool = true
+    for i in 0u64..n {
+        let c: u8 = b[i]
+        if c == 46u8 {
+            if seg_start { return false }
+            seg_start = true
+        } else if seg_start {
+            let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+            if !ok { return false }
+            seg_start = false
+        } else {
+            let ok = (c >= 48u8 && c <= 57u8)
+                || (c >= 65u8 && c <= 90u8)
+                || (c >= 97u8 && c <= 122u8)
+                || c == 95u8 || c == 45u8
+            if !ok { return false }
+        }
+    }
+    !seg_start
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamType {
+    Number
+    Bool
+    Vec2
+    Vec3
+    Vec4
+    Color
+}
+
+pub fn ParamType.dim(k: ParamType) -> u8 {
+    match k {
+        .Number => 1u8
+        .Bool => 1u8
+        .Vec2 => 2u8
+        .Vec3 => 3u8
+        .Color => 3u8
+        .Vec4 => 4u8
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamSource {
+    Default
+    Host
+    Script
+    Sequence
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamValue {
+    Bool { v: bool }
+    Number { v: f32 }
+    Vec2 { v: [f32; 2] }
+    Vec3 { v: [f32; 3] }
+    Vec4 { v: [f32; 4] }
+}
+
+pub fn ParamValue.to_vec4(val: ParamValue) -> [f32; 4] {
+    match val {
+        .Bool { v } => [if v { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32, 0.0f32]
+        .Number { v } => [v, 0.0f32, 0.0f32, 0.0f32]
+        .Vec2 { v } => [v[0u64], v[1u64], 0.0f32, 0.0f32]
+        .Vec3 { v } => [v[0u64], v[1u64], v[2u64], 1.0f32]
+        .Vec4 { v } => v
+    }
+}
+
+pub struct ParamSpec {
+    pub kind: ParamType
+    pub default_val: ParamValue
+    pub min: Option<f32>
+    pub max: Option<f32>
+    pub unit: str
+    pub description: str
+    pub slot: Option<u8>
+}
+
+pub struct TriggerSpec {
+    pub description: str
+    pub slot: Option<u8>
+}
+
+pub struct ParamStore {
+    pub specs: pe_codec.SortedMap<ParamSpec>
+    pub values: pe_codec.SortedMap<ParamValue>
+    pub triggers: pe_codec.SortedMap<TriggerSpec>
+    pub fired_ticks: pe_codec.SortedMap<u32>
+}
+
+pub fn ParamStore.new() -> ParamStore {
+    ParamStore {
+        specs: pe_codec.SortedMap.new<ParamSpec>()
+        values: pe_codec.SortedMap.new<ParamValue>()
+        triggers: pe_codec.SortedMap.new<TriggerSpec>()
+        fired_ticks: pe_codec.SortedMap.new<u32>()
+    }
+}
+
+pub fn ParamStore.define(mut store: ParamStore, name: str, move spec: ParamSpec) -> Result<(), str> {
+    if !valid_param_name(name) {
+        return .Err("invalid parameter name")
+    }
+    if store.specs.len() >= MAX_PARAMS && !store.specs.contains(name) {
+        return .Err("parameter limit exceeded")
+    }
+    if spec.slot is .Some(sl) {
+        if sl.to_u64() >= GPU_PARAM_SLOTS {
+            return .Err("parameter slot exceeds 63")
+        }
+    }
+    let dv = spec.default_val
+    let _ = store.specs.insert(name.clone(), move spec)
+    let _ = store.values.insert(name.clone(), move dv)
+    .Ok(())
+}
+
+pub fn ParamStore.set(mut store: ParamStore, name: str, val: ParamValue) -> Result<(), str> {
+    if !store.specs.contains(name) {
+        return .Err("unknown parameter")
+    }
+    let _ = store.values.insert(name.clone(), move val)
+    .Ok(())
+}
+
+pub fn ParamStore.get(store: ParamStore, name: str) -> Option<ParamValue> {
+    match store.values.get_view(name) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn ParamStore.fire_trigger(mut store: ParamStore, name: str, tick: u32) -> Result<(), str> {
+    if !store.triggers.contains(name) {
+        return .Err("unknown trigger")
+    }
+    let _ = store.fired_ticks.insert(name.clone(), tick)
+    .Ok(())
+}
+
+/// Packs up to 64 `vec4f` parameter slots into a deterministic 1024-byte GPU uniform block.
+pub fn ParamStore.pack_gpu_slots(store: ParamStore) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(GPU_PARAM_SLOTS)
+    for _ in 0u64..GPU_PARAM_SLOTS {
+        out.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    let n = store.specs.len()
+    for i in 0u64..n {
+        if store.specs.key_at(i) is .Some(k) && store.specs.val_at_view(i) is .Some(sp) {
+            if sp.slot is .Some(sl) {
+                let idx = sl.to_u64()
+                if idx < GPU_PARAM_SLOTS {
+                    if store.values.get_view(k) is .Some(val) {
+                        out[idx] = val.to_vec4()
+                    }
+                }
+            }
+        }
+    }
+    out
+}

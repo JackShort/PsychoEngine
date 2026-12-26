@@ -1,0 +1,397 @@
+/// Pure-Blood linear-memory verification harness for freestanding `wasm32-unknown-unknown`
+/// bit-exact parity against Native ARM64 (`--fp-strict`) and Rust `plugins/npc` (`f51dca77f`).
+/// Exercises:
+/// 1. Multi-tick perception + exposure + occluded sound + typed facts + TTL expiry + trace
+/// 2. Declarative policy FSM + utility scoring + hysteresis (`minTicks`) + cooldown + interrupts
+/// 3. Transform-inherited spots + claims contention/preempt + scored `spots` query + `sin_cos_turn`
+/// 4. `NpcSimPlugin` + `NavProvider` probing + `@world_coord` `shift_frame` + `PNPC` v1 snapshot
+/// 5. 48-agent × 16-target × 12-occluder + sun + 4 shadow lights + 8 sounds crowd perception
+/// Pure Blood: `caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`.
+namespace pe_npc
+
+priv fn write_hex_slice(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    if out_hex.len() < hb.len() { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..hb.len()], hb)
+    hb.len().to_u32()
+}
+
+/// Scenario 1: Exact port of `see_hide_hear_expire_and_restore_replays_identical_evidence` + exposure.
+/// Writes 64-byte BLAKE3 hex digest to `out_hex` and 8 raw metrics to `out_metrics[0..8]`:
+/// `[t1_dist_bits, t1_exp_bits, t3_heard_intensity_bits, t3_heard_dist_bits, t4_expired, t4_traces, torch_exp_bits, atmo_trans_bits]`.
+@deterministic
+pub fn run_npc_perception_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 8u64 { return 0u32 }
+    let cfg = NpcConfig.default()
+    cfg.trace_depth = 6u64
+    let obs = Profile.default()
+    obs.range = 12.0f32
+    obs.fov = 120.0f32
+    obs.hearing = 16.0f32
+    obs.obstruction = 0.4f32
+    obs.proximity = 2.0f32
+    let _ = cfg.profiles.insert("observer", move obs)
+    let w_ag = Agent.new("observer")
+    w_ag.targets.push("player")
+    w_ag.team = .Some("north")
+    let _ = cfg.agents.insert("watcher", move w_ag)
+    let _ = cfg.facts.insert("lastSeen", FactSpec.new(.Position, .Some(3u32), .Team))
+    let _ = cfg.facts.insert("suspect", FactSpec.new(.Entity, .None, .All))
+
+    let scene = NpcScene.new("demo")
+    scene.add_actor("watcher", Presentation.at([0.0f32, 1.0f32, 0.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+    scene.add_actor("player", Presentation.at([0.0f32, 1.0f32, -4.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+    scene.physics.insert("stone", NpcBody.static_box([0.25f32, 1.0f32, 0.25f32]), [2.0f32, 1.0f32, -2.0f32], UNIT_QUAT)
+
+    let empty_ents = Vec.new<NpcEntity>()
+    let .Some(plan) = NpcPlan.compile("demo", .Some(cfg), empty_ents.view_of(), .None, NpcWeather.default()) else { return 0u32 }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => return 0u32 }
+
+    // Tick 1: watcher sees player at [0,1,-4] -> writes lastSeen + suspect, hides & moves player to [4,1,-4]
+    if (try st.sense(plan, scene, 1u32)).is_err() { return 0u32 }
+    let t1_dist = 0.0f32
+    let t1_exp = 0.0f32
+    if st.agents.get_view("watcher") is .Some(a1) {
+        if !a1.view.visible.is_empty() {
+            t1_dist = a1.view.visible[0u64].distance
+            t1_exp = a1.view.visible[0u64].exposure
+        }
+    }
+    let ch1 = NpcChanges.default()
+    let w1 = Write.new("watcher", "lastSeen", "[0,1,-4]")
+    w1.confidence = .Some(0.9f32)
+    w1.subject = .Some(Reference.Id { id: "player" })
+    ch1.write.push(move w1)
+    ch1.write.push(Write.new("watcher", "suspect", "\"player\""))
+    ch1.decisions.push(Decision.new("watcher", "follow"))
+    if (try st.commit(plan, scene, ch1)).is_err() { return 0u32 }
+
+    // Move & hide player for tick 2
+    let pp2 = Presentation.at([4.0f32, 1.0f32, -4.0f32])
+    pp2.visible = false
+    scene.set_pose("player", pp2)
+
+    // Tick 2: player hidden; player emits step sound (obstructed by stone at [2,1,-2])
+    if (try st.sense(plan, scene, 2u32)).is_err() { return 0u32 }
+    let ch2 = NpcChanges.default()
+    ch2.decisions.push(Decision.new("watcher", "recall"))
+    ch2.sounds.push(Sound.new("step", .Some("player"), .None, 0.8f32, .None))
+    if (try st.commit(plan, scene, ch2)).is_err() { return 0u32 }
+
+    // Tick 3: watcher hears occluded sound from tick 2; unhide player for tick 4
+    if (try st.sense(plan, scene, 3u32)).is_err() { return 0u32 }
+    let t3_int = 0.0f32
+    let t3_dist = 0.0f32
+    if st.agents.get_view("watcher") is .Some(a3) {
+        if !a3.view.heard.is_empty() {
+            t3_int = a3.view.heard[0u64].intensity
+            t3_dist = a3.view.heard[0u64].distance
+        }
+    }
+    let ch3 = NpcChanges.default()
+    ch3.decisions.push(Decision.new("watcher", "investigate"))
+    if (try st.commit(plan, scene, ch3)).is_err() { return 0u32 }
+    let pp4 = Presentation.at([4.0f32, 1.0f32, -4.0f32])
+    pp4.visible = true
+    scene.set_pose("player", pp4)
+
+    // Tick 4: lastSeen expires (tick 1 + ttl 3 = 4), player occluded by stone
+    if (try st.sense(plan, scene, 4u32)).is_err() { return 0u32 }
+    let ch4 = NpcChanges.default()
+    ch4.decisions.push(Decision.new("watcher", "rest"))
+    if (try st.commit(plan, scene, ch4)).is_err() { return 0u32 }
+    let t4_expired = st.stats.expired.to_u32()
+    let t4_traces = match st.agents.get_view("watcher") { .Some(a) => a.history.len().to_u32(), .None => 0u32 }
+
+    // Sub-check: dynamic torch exposure + atmosphere mist transmittance
+    let atmo = NpcAtmosphere.default()
+    atmo.sight = true
+    let mist = NpcVolume.default_mist("bank", [0.0f32, 1.0f32, -2.0f32], [1.0f32, 3.0f32, 2.0f32], 4.0f32)
+    mist.velocity = [6.0f32, 0.0f32, 0.0f32]
+    mist.erosion = 0.0f32
+    atmo.volumes.push(move mist)
+    let trans_t1 = atmo.visibility([0.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, -4.0f32], 1u32, NpcWeather.default())
+
+    // Torch exposure: ambient=0.05 + torch at [0,1,-3] radius 5 intensity 1 -> d=1 -> 0.05 + 0.64 = 0.69
+    let torch_exp = zero_f32((0.05 + light_falloff(1.0, 5.0f32)).to_f32())
+
+    out_metrics[0u64] = std.f32.to_bits(t1_dist)
+    out_metrics[1u64] = std.f32.to_bits(t1_exp)
+    out_metrics[2u64] = std.f32.to_bits(t3_int)
+    out_metrics[3u64] = std.f32.to_bits(t3_dist)
+    out_metrics[4u64] = t4_expired
+    out_metrics[5u64] = t4_traces
+    out_metrics[6u64] = std.f32.to_bits(torch_exp)
+    out_metrics[7u64] = std.f32.to_bits(trans_t1)
+
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(st.digest())
+    h.update_f32_le(t1_dist)
+    h.update_f32_le(t3_int)
+    h.update_f32_le(torch_exp)
+    h.update_f32_le(trans_t1)
+    write_hex_slice(h.finish_hex(), mut out_hex)
+}
+
+/// Scenario 2: Declarative policy FSM + utility scoring + minTicks + cooldown + auto-trace.
+/// Writes 64-byte BLAKE3 digest to `out_hex` and 6 metrics to `out_metrics[0..6]`:
+/// `[fsm_serial, fsm_traces, util_t1_score_bits, util_t3_score_bits, util_serial, policy_fp_u32]`.
+@deterministic
+pub fn run_npc_policy_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 6u64 { return 0u32 }
+    let util_json = "{\"entry\":\"patrol\",\"modes\":{\"patrol\":{\"baseScore\":0.3,\"stayBonus\":0.15,\"priority\":1},\"engage\":{\"priority\":5,\"score\":[{\"sensor\":\"hasVisible\",\"weight\":0.6},{\"sensor\":\"nearestVisibleDistance\",\"range\":[0,10],\"curve\":\"inverse\",\"weight\":0.5}]},\"retreat\":{\"priority\":8,\"score\":[{\"fact\":\"affinity\",\"range\":[0,100],\"curve\":\"inverse\",\"weight\":1.2}]}}}"
+    let pol = Policy.from_json_str(util_json) catch { NpcError { .. } => return 0u32 }
+    if (try pol.validate()).is_err() { return 0u32 }
+    let fp = pol.fingerprint()
+
+    let cfg = NpcConfig.default()
+    cfg.trace_depth = 6u64
+    let _ = cfg.profiles.insert("observer", Profile.default())
+    let ag = Agent.new("observer")
+    ag.targets.push("player")
+    ag.policy = .Some("tactician")
+    let _ = cfg.agents.insert("watcher", move ag)
+    let _ = cfg.facts.insert("affinity", FactSpec.new(.Number, .None, .Private))
+    let _ = cfg.policies.insert("tactician", pol.clone_policy())
+
+    let scene = NpcScene.new("demo")
+    scene.add_actor("watcher", Presentation.at([0.0f32, 1.0f32, 0.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+    scene.add_actor("player", Presentation.at([0.0f32, 1.0f32, -4.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+
+    let empty_ents = Vec.new<NpcEntity>()
+    let .Some(plan) = NpcPlan.compile("demo", .Some(cfg), empty_ents.view_of(), .None, NpcWeather.default()) else { return 0u32 }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => return 0u32 }
+
+    // Tick 1: affinity missing -> engage score = 0.9
+    if (try st.sense(plan, scene, 1u32)).is_err() { return 0u32 }
+    let t1_score = match st.agents.get_view("watcher") {
+        .Some(a) => match a.view.policy { .Some(c) => match c.score { .Some(v) => v, .None => 0.0f32 }, .None => 0.0f32 }
+        .None => 0.0f32
+    }
+    let ch1 = NpcChanges.default()
+    ch1.write.push(Write.new("watcher", "affinity", "90"))
+    if (try st.commit(plan, scene, ch1)).is_err() { return 0u32 }
+
+    // Tick 2: affinity=90 -> stays engage; write affinity=10
+    if (try st.sense(plan, scene, 2u32)).is_err() { return 0u32 }
+    let ch2 = NpcChanges.default()
+    ch2.write.push(Write.new("watcher", "affinity", "10"))
+    if (try st.commit(plan, scene, ch2)).is_err() { return 0u32 }
+
+    // Tick 3: affinity=10 -> retreat score = 1.08
+    if (try st.sense(plan, scene, 3u32)).is_err() { return 0u32 }
+    let t3_score = match st.agents.get_view("watcher") {
+        .Some(a) => match a.view.policy { .Some(c) => match c.score { .Some(v) => v, .None => 0.0f32 }, .None => 0.0f32 }
+        .None => 0.0f32
+    }
+    let util_serial = match st.agents.get_view("watcher") {
+        .Some(a) => match a.view.policy { .Some(c) => c.serial, .None => 0u32 }
+        .None => 0u32
+    }
+    if (try st.commit(plan, scene, NpcChanges.default())).is_err() { return 0u32 }
+
+    let traces_len = match st.agents.get_view("watcher") { .Some(a) => a.history.len().to_u32(), .None => 0u32 }
+    out_metrics[0u64] = util_serial
+    out_metrics[1u64] = traces_len
+    out_metrics[2u64] = std.f32.to_bits(t1_score)
+    out_metrics[3u64] = std.f32.to_bits(t3_score)
+    out_metrics[4u64] = st.stats.decisions.to_u32()
+    let fp_b: [u8] = fp
+    out_metrics[5u64] = if fp_b.len() >= 4u64 { fp_b[0u64].to_u32() | (fp_b[1u64].to_u32() << 8u32) } else { 0u32 }
+
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(fp)
+    h.update_str(st.digest())
+    h.update_f32_le(t1_score)
+    h.update_f32_le(t3_score)
+    write_hex_slice(h.finish_hex(), mut out_hex)
+}
+
+/// Scenario 3: `spots` query (coverFrom + exposure + navRing `sin_cos_turn` + facing/dot + spacing) + claims.
+/// Writes 64-byte BLAKE3 digest to `out_hex` and 6 metrics to `out_metrics[0..6]`:
+/// `[evaluated, passed, best_score_bits, dark_exp_bits, lit_exp_bits, sin_turn_bits]`.
+@deterministic
+pub fn run_npc_spots_claims_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 6u64 { return 0u32 }
+    let cfg = NpcConfig.default()
+    cfg.ambient = 0.1f32
+    let _ = cfg.profiles.insert("tact", Profile.default())
+    let s_ag = Agent.new("tact"); s_ag.team = .Some("blue")
+    let e_ag = Agent.new("tact"); e_ag.team = .Some("red")
+    let _ = cfg.agents.insert("scout", move s_ag)
+    let _ = cfg.agents.insert("enemy", move e_ag)
+    let _ = cfg.lights.insert("floodlight", Light.at_origin([-4.0f32, 2.0f32, -2.0f32], 5.0f32, 4.0f32, false))
+
+    let s1 = SpotSpec.default(); s1.position = .Some([-4.0f32, 0.0f32, 2.0f32]); s1.tags.push("cover"); s1.snap_to_nav = true
+    let s2 = SpotSpec.default(); s2.position = .Some([-4.0f32, 0.0f32, -2.0f32]); s2.tags.push("cover"); s2.snap_to_nav = true
+    let s3 = SpotSpec.default(); s3.position = .Some([4.0f32, 0.0f32, 0.0f32]); s3.tags.push("cover"); s3.snap_to_nav = true
+    let s4 = SpotSpec.default(); s4.position = .Some([20.0f32, 0.0f32, 0.0f32]); s4.tags.push("cover"); s4.snap_to_nav = false
+    let _ = cfg.spots.insert("dark_cover", move s1)
+    let _ = cfg.spots.insert("lit_cover", move s2)
+    let _ = cfg.spots.insert("exposed_spot", move s3)
+    let _ = cfg.spots.insert("offmesh_spot", move s4)
+
+    let scene = NpcScene.new("arena")
+    scene.add_actor("scout", Presentation.at([-2.0f32, 0.9f32, 0.0f32]), .Some(NpcBody.kinematic_capsule(0.3f32, 0.6f32)), Vec.new<str>())
+    scene.add_actor("enemy", Presentation.at([0.0f32, 0.9f32, 0.0f32]), .Some(NpcBody.kinematic_capsule(0.3f32, 0.6f32)), Vec.new<str>())
+    scene.physics.insert("cover_wall", NpcBody.static_box([0.3f32, 1.5f32, 3.0f32]), [-2.5f32, 1.5f32, 0.0f32], UNIT_QUAT)
+    scene.walk_mesh = .Some(NpcWalkMesh.bake([-8.0f32, -8.0f32, 8.0f32, 8.0f32], 0.5f32, scene.terrain, scene.physics, 0.3f32))
+
+    let empty_ents = Vec.new<NpcEntity>()
+    let .Some(plan) = NpcPlan.compile("arena", .Some(cfg), empty_ents.view_of(), .None, NpcWeather.default()) else { return 0u32 }
+
+    let q_str = "{\"type\":\"spots\",\"actor\":\"scout\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"coverFrom\",\"from\":\"enemy\",\"filter\":true,\"weight\":2.0},{\"kind\":\"exposure\",\"max\":4.0,\"weight\":1.5}],\"includeRejected\":true}"
+    let q = SpotsQuery.from_json_str(q_str) catch { NpcError { .. } => return 0u32 }
+    let rep = run_spots_query(scene, .Some(plan), .None, q) catch { NpcError { .. } => return 0u32 }
+
+    let best_score = if !rep.candidates.is_empty() { rep.candidates[0u64].score } else { 0.0f32 }
+    let dark_exp = if !rep.candidates.is_empty() && rep.candidates[0u64].breakdown.len() >= 3u64 {
+        match rep.candidates[0u64].breakdown[2u64].raw { .Some(v) => v, .None => 0.0f32 }
+    } else { 0.0f32 }
+    let lit_exp = if rep.candidates.len() >= 2u64 && rep.candidates[1u64].breakdown.len() >= 3u64 {
+        match rep.candidates[1u64].breakdown[2u64].raw { .Some(v) => v, .None => 0.0f32 }
+    } else { 0.0f32 }
+    let (s_turn, c_turn) = sin_cos_turn(0.125)
+
+    out_metrics[0u64] = rep.evaluated.to_u32()
+    out_metrics[1u64] = rep.passed.to_u32()
+    out_metrics[2u64] = std.f32.to_bits(best_score)
+    out_metrics[3u64] = std.f32.to_bits(dark_exp)
+    out_metrics[4u64] = std.f32.to_bits(lit_exp)
+    out_metrics[5u64] = std.f32.to_bits(s_turn.to_f32())
+
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(rep.to_json_str())
+    h.update_f64_le(s_turn)
+    h.update_f64_le(c_turn)
+    write_hex_slice(h.finish_hex(), mut out_hex)
+}
+
+/// Scenario 4: `NpcSimPlugin` + `NavProvider` feet probing + `@world_coord` `shift_frame` + `PNPC` v1 snapshot/restore.
+/// Writes 64-byte canonical `PluginState.digest` into `out_hex` and 4 metrics into `out_metrics[0..4]`:
+/// `[total_probes, walkable_probes, blocked_probes, snapshot_byte_len]`.
+@deterministic
+pub fn run_npc_sim_state_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 4u64 { return 0u32 }
+    let sim = NpcSimPlugin {}
+    let init_res = try pe_plugin.SimPlugin.init(sim, 42u32, "{\"probeEvery\":1}")
+    let .Ok(st) = init_res else { return 0u32 }
+    st.agent_ids.push("guard")
+    st.agent_ids.push("scout")
+
+    let physics = NpcPhysics.new()
+    physics.insert("guard", NpcBody.kinematic_capsule(0.3f32, 0.6f32), [0.0f32, 0.9f32, 0.5f32], UNIT_QUAT)
+    physics.insert("scout", NpcBody.kinematic_capsule(0.3f32, 0.6f32), [1.0f32, 0.9f32, 4.5f32], UNIT_QUAT)
+    let poses = pe_codec.SortedMap.new<Presentation>()
+    let _ = poses.insert("guard", Presentation.at([0.0f32, 0.9f32, 0.5f32]))
+    let _ = poses.insert("scout", Presentation.at([1.0f32, 0.9f32, 4.5f32]))
+    let nav = NpcWalkMesh.bake([-4.0f32, -4.0f32, 4.0f32, 2.0f32], 0.5f32, NpcTerrain.flat(), NpcPhysics.new(), 0.3f32)
+
+    sim.post_physics_no_nav(mut st, 1u32)
+    sim.post_physics_with_nav(mut st, 2u32, physics, poses, .Some(nav.clone_mesh()))
+    let _ = poses.insert("guard", Presentation.at([0.0f32, 0.9f32, 3.5f32]))
+    let _ = poses.insert("scout", Presentation.at([1.0f32, 0.9f32, 1.0f32]))
+    physics.set_pose("guard", [0.0f32, 0.9f32, 3.5f32], UNIT_QUAT)
+    physics.set_pose("scout", [1.0f32, 0.9f32, 1.0f32], UNIT_QUAT)
+    sim.post_physics_with_nav(mut st, 3u32, physics, poses, .Some(nav))
+
+    if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(64.0f32, 0.0f32, -32.0f32))).is_err() {
+        return 0u32
+    }
+    let bytes = pe_plugin.PluginState.snapshot(st)
+    let restored = NpcPluginState.default()
+    if (try pe_plugin.PluginState.restore(mut restored, bytes.view_of())).is_err() { return 0u32 }
+
+    out_metrics[0u64] = restored.total_probes.to_u32()
+    out_metrics[1u64] = restored.walkable_probes.to_u32()
+    out_metrics[2u64] = restored.blocked_probes.to_u32()
+    out_metrics[3u64] = bytes.len().to_u32()
+    write_hex_slice(pe_plugin.PluginState.digest(restored), mut out_hex)
+}
+
+/// Scenario 5: 48-agent × 16-target × 12-occluder + sun + 4 shadow lights + 8 sounds crowd benchmark.
+/// Writes 64-byte BLAKE3 digest into `out_hex` and 4 metrics into `out_metrics[0..4]`:
+/// `[sensed, sight_rays, light_rays, sound_rays]`.
+@deterministic
+pub fn run_npc_crowd_perception_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 4u64 { return 0u32 }
+    let agent_count: u64 = 48u64
+    let target_count: u64 = 16u64
+    let scene = NpcScene.new("crowd")
+    let targets = Vec.with_capacity<str>(target_count)
+    for t in 0u64..target_count {
+        let id = if t < 10u64 { "target_0${t}" } else { "target_${t}" }
+        let a = t.to_f32() * pe_math.TAU_F32 / target_count.to_f32()
+        let r = 3.0f32 + (t % 4u64).to_f32() * 1.4f32
+        scene.add_actor(
+            id,
+            Presentation.at([std.f32.cos(a) * r, 1.0f32, std.f32.sin(a) * r]),
+            .Some(NpcBody.kinematic_sphere(0.3f32)),
+            Vec.new<str>(),
+        )
+        targets.push(id)
+    }
+    for w in 0u64..12u64 {
+        let id = if w < 10u64 { "wall_0${w}" } else { "wall_${w}" }
+        let a = w.to_f32() * pe_math.TAU_F32 / 12.0f32 + 0.12f32
+        scene.physics.insert(
+            id,
+            NpcBody.static_box([0.4f32, 1.5f32, 1.2f32]),
+            [std.f32.cos(a) * 6.0f32, 1.0f32, std.f32.sin(a) * 6.0f32],
+            UNIT_QUAT,
+        )
+    }
+    let cfg = NpcConfig.default()
+    cfg.ambient = 0.15f32
+    cfg.sun = .Some(Sun.new([0.4f32, 1.0f32, 0.3f32], 0.9f32, 30.0f32))
+    let _ = cfg.lights.insert("l0", Light.at_origin([3.0f32, 3.0f32, 3.0f32], 14.0f32, 1.2f32, true))
+    let _ = cfg.lights.insert("l1", Light.at_origin([-3.0f32, 3.0f32, -3.0f32], 14.0f32, 1.2f32, true))
+    let _ = cfg.lights.insert("l2", Light.at_origin([3.0f32, 3.0f32, -3.0f32], 14.0f32, 1.0f32, true))
+    let _ = cfg.lights.insert("l3", Light.at_origin([-3.0f32, 3.0f32, 3.0f32], 14.0f32, 1.0f32, true))
+    let gp = Profile.default()
+    gp.forward = [0.0f32, 0.0f32, 1.0f32]
+    gp.range = 25.0f32
+    gp.fov = 160.0f32
+    gp.hearing = 26.0f32
+    gp.obstruction = 0.35f32
+    gp.proximity = 4.0f32
+    gp.occlusion = true
+    gp.min_exposure = 0.05f32
+    let _ = cfg.profiles.insert("guard", move gp)
+
+    for a in 0u64..agent_count {
+        let id = if a < 10u64 { "npc_00${a}" } else { "npc_0${a}" }
+        let ang = a.to_f32() * pe_math.TAU_F32 / agent_count.to_f32()
+        let r = 9.0f32 + (a % 5u64).to_f32() * 1.2f32
+        let yaw = std.f32.atan2(-std.f32.cos(ang), -std.f32.sin(ang))
+        let q = pe_math.Quat.from_rotation_y(yaw).to_array()
+        let p = Presentation.at([std.f32.cos(ang) * r, 1.0f32, std.f32.sin(ang) * r])
+        p.rotation = q
+        scene.add_actor(id, p, .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+        let ag = Agent.new("guard")
+        ag.targets = clone_str_vec(targets.view_of())
+        ag.team = .Some(if (a % 2u64) == 0u64 { "north" } else { "south" })
+        let _ = cfg.agents.insert(id, move ag)
+    }
+
+    let empty_ents = Vec.new<NpcEntity>()
+    let .Some(plan) = NpcPlan.compile("crowd", .Some(cfg), empty_ents.view_of(), .None, NpcWeather.default()) else { return 0u32 }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => return 0u32 }
+
+    for tick in 1u32..=6u32 {
+        if (try st.sense(plan, scene, tick)).is_err() { return 0u32 }
+        let ch = NpcChanges.default()
+        for s in 0u64..8u64 {
+            let ti = (tick.to_u64() + s) % target_count
+            let tid = if ti < 10u64 { "target_0${ti}" } else { "target_${ti}" }
+            ch.sounds.push(Sound.new("step", .Some(tid), .None, 0.95f32, .Some(22.0f32)))
+        }
+        if (try st.commit(plan, scene, ch)).is_err() { return 0u32 }
+    }
+
+    out_metrics[0u64] = st.stats.sensed.to_u32()
+    out_metrics[1u64] = st.stats.sight_rays.to_u32()
+    out_metrics[2u64] = st.stats.light_rays.to_u32()
+    out_metrics[3u64] = st.stats.sound_rays.to_u32()
+    write_hex_slice(st.digest(), mut out_hex)
+}

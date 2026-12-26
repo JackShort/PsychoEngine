@@ -1,0 +1,40 @@
+// Pure-Venom reference solution for `tasks/sensor_door` (`caps: []`, `@deterministic`).
+// Spawns `traveler` (kinematic sphere), `threshold` (static sensor box at x = 1.5 m), and
+// `door` (at x = 2.0 m, lifting to y = 3.0 m on sensor contact + emitting `opened` event).
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[${v.x},${v.y},${v.z}]")
+}
+
+priv fn gameplay_venom_escaped() -> str {
+    "@deterministic\\npub fn step(state: str, input: str) -> Result<str, str> {\\n    let cs = std.json.Cursor.new(state)\\n    let ci = std.json.Cursor.new(input)\\n    let was_open = cs.bool_or(\\\"open\\\", false) catch { _ => false }\\n    let hit_threshold = ci.bool_or(\\\"thresholdBegin\\\", false) catch { _ => false }\\n    let tx = ci.f64_or(\\\"travelerX\\\", 0.0f64) catch { _ => 0.0f64 }\\n    let mx = ci.f64_or(\\\"moveX\\\", 0.0f64) catch { _ => 0.0f64 }\\n    let dt = ci.f64_or(\\\"dt\\\", 0.0166667f64) catch { _ => 0.0166667f64 }\\n    let nx = tx + mx * 6.0f64 * dt\\n    let open_now = was_open || hit_threshold\\n    let door_y = if open_now { 3.0f32 } else { 0.0f32 }\\n    let ev = if !was_open && open_now { \\\"[{\\\\\\\"kind\\\\\\\":\\\\\\\"opened\\\\\\\",\\\\\\\"detail\\\\\\\":{\\\\\\\"entity\\\\\\\":\\\\\\\"door\\\\\\\"}}]\\\" } else { \\\"[]\\\" }\\n    .Ok(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"open\\\\\\\":$${open_now}},\\\\\\\"events\\\\\\\":$${ev},\\\\\\\"actors\\\\\\\":{\\\\\\\"traveler\\\\\\\":{\\\\\\\"translation\\\\\\\":[$${nx},0,0]},\\\\\\\"door\\\\\\\":{\\\\\\\"translation\\\\\\\":[2,$${door_y},0]}}}\\\")\\n}"
+}
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let _ = input
+    let traveler_at = Vec3.ZERO
+    let threshold_at = Vec3.new(1.5f32, 0.0f32, 0.0f32)
+    let door_at = Vec3.new(2.0f32, 0.0f32, 0.0f32)
+
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("{\"op\":\"scene.patch\",\"requestKey\":\"sensor_door/sensor-door\",\"ops\":[")
+    out.push_str("{\"op\":\"terrain.configure\",\"value\":{\"form\":\"void\",\"water\":\"dry\"}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"play\",\"value\":{\"state\":{\"open\":false},\"controls\":{\"move\":true}}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"},")
+    out.push_str("{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"")
+    out.push_str(gameplay_venom_escaped())
+    out.push_str("\"},")
+    out.push_str("{\"op\":\"create\",\"id\":\"traveler\",\"at\":")
+    push_vec3(mut out, traveler_at)
+    out.push_str(",\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"sphere\",\"size\":[0.4,0.4,0.4],\"color\":\"#ffa953\"},\"Body\":{\"kind\":\"kinematic\",\"terrain\":false,\"shape\":{\"type\":\"sphere\",\"radius\":0.2}}}},")
+    out.push_str("{\"op\":\"create\",\"id\":\"threshold\",\"at\":")
+    push_vec3(mut out, threshold_at)
+    out.push_str(",\"components\":{\"Driver\":{},\"Body\":{\"kind\":\"static\",\"terrain\":false,\"sensor\":true,\"shape\":{\"type\":\"box\",\"halfExtents\":[0.45,1,1]}}}},")
+    out.push_str("{\"op\":\"create\",\"id\":\"door\",\"at\":")
+    push_vec3(mut out, door_at)
+    out.push_str(",\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,2,1.4],\"color\":\"#579eda\"}}}")
+    out.push_str("]}")
+    .Ok(out.into_str_lossy())
+}

@@ -1,0 +1,667 @@
+/// Extended grapheme cluster text editing (`Selection`, `Content`, `Field`) for single-line
+/// `<input>` and multi-line wrapped `<textarea>` fields with IME composition & visual caret/selection layout.
+/// Matches `crates/interface/src/editing.rs` (`f51dca77f`).
+namespace interface
+
+pub const EDITING_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub anchor: u64
+    pub caret: u64
+    pub upstream: bool
+}
+
+pub fn Selection.at(caret: u64) -> Selection {
+    Selection { anchor: caret, caret, upstream: false }
+}
+
+pub fn Selection.clamp(s: Selection, length: u64) -> Selection {
+    Selection {
+        anchor: u64_min(s.anchor, length)
+        caret: u64_min(s.caret, length)
+        upstream: s.upstream
+    }
+}
+
+pub fn Selection.range(s: Selection) -> (u64, u64) {
+    (u64_min(s.anchor, s.caret), u64_max(s.anchor, s.caret))
+}
+
+pub fn Selection.move_to(s: Selection, caret: u64, extend: bool) -> Selection {
+    if extend {
+        Selection { anchor: s.anchor, caret, upstream: false }
+    } else {
+        Selection.at(caret)
+    }
+}
+
+pub fn Selection.navigate(s: Selection, key: str, length: u64, extend: bool, rtl: bool) -> Selection {
+    let (r_start, r_end) = s.range()
+    let endpoint = if key == "Home" || key == "ArrowUp" {
+        0u64
+    } else if key == "End" || key == "ArrowDown" {
+        length
+    } else if key == "ArrowLeft" || key == "ArrowRight" {
+        let forward = (key == "ArrowRight") != rtl
+        if !extend && r_start < r_end {
+            if forward { r_end } else { r_start }
+        } else if forward {
+            u64_min(s.caret + 1u64, length)
+        } else {
+            if s.caret > 0u64 { s.caret - 1u64 } else { 0u64 }
+        }
+    } else {
+        return Selection { anchor: 0u64, caret: length, upstream: false }
+    }
+    s.move_to(endpoint, extend)
+}
+
+pub fn Selection.delete_range(s: Selection, backward: bool, length: u64) -> Selection {
+    if s.anchor != s.caret {
+        s
+    } else if backward {
+        s.move_to(if s.caret > 0u64 { s.caret - 1u64 } else { 0u64 }, true)
+    } else {
+        s.move_to(u64_min(s.caret + 1u64, length), true)
+    }
+}
+
+pub fn Selection.to_json(s: Selection) -> std.json.Value {
+    let o = std.json.object()
+    o.push("anchor", j_u64(s.anchor))
+    o.push("caret", j_u64(s.caret))
+    if s.upstream { o.push("upstream", j_bool(true)) }
+    o.finish()
+}
+
+pub fn single_line_text(value: str) -> str {
+    let s1 = str_replace(value, "\r", "")
+    let s2 = str_replace(s1, "\n", "")
+    let s3 = str_replace(s2, "\u{2028}", "")
+    str_replace(s3, "\u{2029}", "")
+}
+
+pub fn clean_edit_text(value: str, multiline: bool) -> str {
+    if !multiline { return single_line_text(value) }
+    let s1 = str_replace(value, "\r\n", "\n")
+    let s2 = str_replace(s1, "\r", "\n")
+    let s3 = str_replace(s2, "\u{2028}", "\n")
+    str_replace(s3, "\u{2029}", "\n")
+}
+
+priv fn partition_point_u64(xs: [u64], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn partition_point_u64_le(xs: [u64], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] <= target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+pub struct EditContent {
+    pub value: str
+    pub offsets: Vec<u64>
+    pub selection: Selection
+}
+
+pub fn EditContent.new(value: str, selection: Option<Selection>) -> EditContent {
+    let offsets = grapheme_boundaries(value)
+    let length = if offsets.len() > 0u64 { offsets.len() - 1u64 } else { 0u64 }
+    let sel = match selection { .Some(s) => s, .None => Selection.at(length) }.clamp(length)
+    EditContent { value: value.clone(), offsets: move offsets, selection: sel }
+}
+
+pub fn EditContent.len(c: EditContent) -> u64 {
+    if c.offsets.len() > 0u64 { c.offsets.len() - 1u64 } else { 0u64 }
+}
+
+pub fn EditContent.bytes(c: EditContent, sel: Selection) -> (u64, u64) {
+    let (a, b) = sel.range()
+    (c.offsets[a], c.offsets[b])
+}
+
+pub fn EditContent.index(c: EditContent, byte: u64) -> u64 {
+    partition_point_u64(c.offsets.view_of(), byte)
+}
+
+pub fn EditContent.text(c: EditContent, sel: Selection) -> str {
+    let (a, b) = c.bytes(sel)
+    c.value[a..b].clone()
+}
+
+pub fn EditContent.word(c: EditContent, caret: u64, forward: bool) -> u64 {
+    let result = if forward { c.len() } else { 0u64 }
+    let spans = word_bound_spans(c.value)
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if !sp.is_word { continue }
+        let a = c.index(sp.start)
+        let b = c.index(sp.end)
+        if forward && b > caret { return b }
+        if !forward && a < caret { result = a }
+    }
+    result
+}
+
+pub fn EditContent.word_at(c: EditContent, at: u64) -> Selection {
+    let clamped = u64_min(at, c.len())
+    let byte = c.offsets[clamped]
+    let found = Selection.at(clamped)
+    let spans = word_bound_spans(c.value)
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.start > byte { break }
+        if c.value[sp.start..sp.end] != "\n" {
+            found = Selection {
+                anchor: c.index(sp.start)
+                caret: c.index(sp.end)
+                upstream: false
+            }
+        }
+    }
+    found
+}
+
+pub fn EditContent.hard_line(c: EditContent, at: u64) -> (u64, u64) {
+    let byte = c.offsets[u64_min(at, c.len())]
+    let prefix = c.value[0u64..byte].clone()
+    let start = match str_rfind_byte(prefix, 10u8) { .Some(i) => i + 1u64, .None => 0u64 }
+    let end = match str_find_byte_from(c.value, byte, 10u8) { .Some(i) => i, .None => c.value.len() }
+    (c.index(start), c.index(end))
+}
+
+pub fn EditContent.line_step(c: EditContent, caret_in: u64, lines: i64) -> u64 {
+    let caret = caret_in
+    let steps: u64 = if lines < 0i64 { (-lines).to_u64() } else { lines.to_u64() }
+    for _s in 0u64..steps {
+        let (start, end) = c.hard_line(caret)
+        let col = caret - start
+        if lines < 0i64 {
+            if start == 0u64 { return 0u64 }
+            let (a, b) = c.hard_line(start - 1u64)
+            caret = u64_min(a + col, b)
+        } else {
+            if end == c.len() { return end }
+            let (a, b) = c.hard_line(end + 1u64)
+            caret = u64_min(a + col, b)
+        }
+    }
+    caret
+}
+
+pub fn EditContent.replace(c: EditContent, sel: Selection, insert: str) -> (str, Selection) fails { UiError } {
+    let (bs, be) = c.bytes(sel)
+    let new_len = c.value.len() - (be - bs) + insert.len()
+    if new_len > EDITING_MAX_BYTES {
+        fail UiError.LimitExceeded("text input exceeds 4 MiB")
+    }
+    let text = "${c.value[0u64..bs]}${insert}${c.value[be..c.value.len()]}"
+    let end_byte = bs + insert.len()
+    let nb = grapheme_boundaries(text)
+    let caret = partition_point_u64(nb.view_of(), end_byte)
+    (text, Selection.at(caret))
+}
+
+priv fn count_utf16_units(s: str) -> u64 {
+    let b: [u8] = s
+    let units: u64 = 0u64
+    let p: u64 = 0u64
+    while p < b.len() {
+        let dc = decode_utf8_at(b, p)
+        units += if dc.cp > 0xffffu32 { 2u64 } else { 1u64 }
+        p = dc.end
+    }
+    units
+}
+
+// ---------------------------------------------------------------------------
+// Laid-out Visual Field (`FieldRow`, `Field`)
+// ---------------------------------------------------------------------------
+
+pub struct FieldRow {
+    pub from: u64
+    pub to: u64
+    pub soft: bool
+    pub y: f32
+    pub stops: Vec<f32>
+    pub spans: Vec<[f32; 2]>
+}
+
+pub fn FieldRow.clone_row(r: FieldRow) -> FieldRow {
+    let st = Vec.with_capacity<f32>(r.stops.len())
+    for i in 0u64..r.stops.len() { st.push(r.stops[i]) }
+    let sp = Vec.with_capacity<[f32; 2]>(r.spans.len())
+    for i in 0u64..r.spans.len() { sp.push(r.spans[i]) }
+    FieldRow { from: r.from, to: r.to, soft: r.soft, y: r.y, stops: move st, spans: move sp }
+}
+
+pub fn FieldRow.nearest(r: FieldRow, x: f32) -> (u64, bool) {
+    let best_i: u64 = 0u64
+    let best_d = F32_INF
+    for i in 0u64..r.stops.len() {
+        let d = std.f32.abs(r.stops[i] - x)
+        if d < best_d { best_d = d; best_i = i }
+    }
+    (r.from + best_i, r.soft && (r.from + best_i == r.to))
+}
+
+pub struct Field {
+    pub selection: Selection
+    pub length: u64
+    pub multiline: bool
+    pub utf16: Selection
+    pub preedit: Option<[u64; 2]>
+    pub offsets: Vec<u64>
+    pub active: bool
+    pub placeholder: bool
+    pub rows: Vec<FieldRow>
+    pub origins: Vec<[f32; 2]>
+    pub line_height: f32
+    pub page_lines: i64
+    pub caret: Option<Box2>
+    pub bands: Vec<Box2>
+}
+
+pub fn Field.clone_field(f: Field) -> Field {
+    let offs = Vec.with_capacity<u64>(f.offsets.len())
+    for i in 0u64..f.offsets.len() { offs.push(f.offsets[i]) }
+    let rows = Vec.with_capacity<FieldRow>(f.rows.len())
+    for i in 0u64..f.rows.len() { rows.push(f.rows[i].clone_row()) }
+    let origs = Vec.with_capacity<[f32; 2]>(f.origins.len())
+    for i in 0u64..f.origins.len() { origs.push(f.origins[i]) }
+    let bands = Vec.with_capacity<Box2>(f.bands.len())
+    for i in 0u64..f.bands.len() { bands.push(f.bands[i]) }
+    Field {
+        selection: f.selection
+        length: f.length
+        multiline: f.multiline
+        utf16: f.utf16
+        preedit: f.preedit
+        offsets: move offs
+        active: f.active
+        placeholder: f.placeholder
+        rows: move rows
+        origins: move origs
+        line_height: f.line_height
+        page_lines: f.page_lines
+        caret: f.caret
+        bands: move bands
+    }
+}
+
+pub fn Field.build(
+    value: str,
+    selection_opt: Option<Selection>,
+    active: bool,
+    composition: str,
+    placeholder_str: str,
+    transform: Option<str>,
+    multiline: bool,
+) -> (str, Field) {
+    let content = EditContent.new(value, selection_opt)
+    let length = content.len()
+    let selection = content.selection
+    let utf16 = Selection {
+        anchor: count_utf16_units(value[0u64..content.offsets[selection.anchor]].clone())
+        caret: count_utf16_units(value[0u64..content.offsets[selection.caret]].clone())
+        upstream: false
+    }
+    let display = value.clone()
+    let composing = active && composition.len() > 0u64
+    let preedit: Option<[u64; 2]> = .None
+    let offsets = if composing {
+        let (bs, be) = content.bytes(selection)
+        display = "${value[0u64..bs]}${composition}${value[be..value.len()]}"
+        let nb = grapheme_boundaries(display)
+        let pa = partition_point_u64_le(nb.view_of(), bs)
+        let a = if pa > 0u64 { pa - 1u64 } else { 0u64 }
+        let b = partition_point_u64(nb.view_of(), bs + composition.len())
+        preedit = .Some([a, b])
+        nb
+    } else {
+        content.offsets
+    }
+
+    if transform is .Some(tf) {
+        if tf == "uppercase" || tf == "lowercase" {
+            let shaped = std.bytes.Bytes.new()
+            let count = if offsets.len() > 0u64 { offsets.len() - 1u64 } else { 0u64 }
+            for i in 0u64..count {
+                let unit = display[offsets[i]..offsets[i + 1u64]].clone()
+                offsets[i] = shaped.len()
+                let mapped = if tf == "uppercase" { std.text.upper(unit) } else { std.text.lower(unit) }
+                shaped.push_str(mapped)
+            }
+            if offsets.len() > 0u64 { offsets[offsets.len() - 1u64] = shaped.len() }
+            display = std.text.from_utf8_lossy(shaped.view_of())
+        }
+    }
+    let is_empty = display.len() == 0u64
+    if is_empty {
+        display = clean_edit_text(placeholder_str, multiline)
+        if transform is .Some(tf) {
+            if tf == "uppercase" { display = std.text.upper(display) }
+            else if tf == "lowercase" { display = std.text.lower(display) }
+        }
+    }
+    (
+        display,
+        Field {
+            selection
+            length
+            multiline
+            utf16
+            preedit
+            offsets: move offsets
+            active
+            placeholder: is_empty
+            rows: Vec.new<FieldRow>()
+            origins: Vec.new<[f32; 2]>()
+            line_height: 0.0f32
+            page_lines: 1i64
+            caret: .None
+            bands: Vec.new<Box2>()
+        },
+    )
+}
+
+pub fn Field.composing(f: Field) -> bool {
+    f.preedit is .Some(_)
+}
+
+pub fn Field.origin(f: Field, row: u64) -> Option<[f32; 2]> {
+    if row < f.origins.len() { .Some(f.origins[row]) } else { .None }
+}
+
+pub fn Field.page(f: Field) -> i64 {
+    f.page_lines
+}
+
+priv fn Field.advances(f: Field, line: Line, from: u64, to: u64, rtl: bool) -> Vec<[f32; 2]> {
+    let n = to - from
+    let edge = if rtl { 0.0f32 } else { line.width }
+    let spans = Vec.filled<[f32; 2]>(n, [edge, edge])
+    if n == 0u64 { return spans }
+    let sub_offs = f.offsets.view_of()[from..(to + 1u64)]
+    let covered: u64 = 0u64
+    for i in 0u64..line.clusters.len() {
+        let cl = line.clusters[i]
+        let end_byte = if i + 1u64 < line.clusters.len() { line.clusters[i + 1u64].byte } else { line.shaped }
+        let pa = partition_point_u64_le(sub_offs, cl.byte)
+        let a = if pa > 0u64 { pa - 1u64 } else { 0u64 }
+        let b = u64_min(partition_point_u64(sub_offs, end_byte), n)
+        if a >= b { continue }
+        let width = (cl.to - cl.from) / (b - a).to_f32()
+        for j in 0u64..(b - a) {
+            let slot = a + j
+            if slot >= covered { spans[slot][0u64] = cl.from + width * j.to_f32() }
+            spans[slot][1u64] = cl.from + width * (j + 1u64).to_f32()
+        }
+        covered = b
+    }
+    spans
+}
+
+pub fn Field.locate(f: Field, offset: u64, upstream: bool) -> u64 {
+    let count: u64 = 0u64
+    while count < f.rows.len() && f.rows[count].from <= offset { count += 1u64 }
+    let i = if count > 0u64 { count - 1u64 } else { 0u64 }
+    if upstream && i > 0u64 && i < f.rows.len() && f.rows[i].from == offset && f.rows[i - 1u64].soft {
+        i - 1u64
+    } else {
+        i
+    }
+}
+
+priv fn sort_f32_intervals(mut ivs: Vec<[f32; 2]>) {
+    let n = ivs.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && ivs[j - 1u64][0u64] > ivs[j][0u64] {
+            ivs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Computes visual line rows, scroll clamping/auto-follow, caret rect, and selection bands.
+pub fn Field.layout(
+    mut f: Field,
+    para: Paragraph,
+    text: TextStyle,
+    content: Box2,
+    scroll_in: f32,
+    follow: bool,
+) -> (f32, f32) {
+    let n = if f.offsets.len() > 0u64 { f.offsets.len() - 1u64 } else { 0u64 }
+    let rows = Vec.new<FieldRow>()
+    for k in 0u64..para.lines.len() {
+        if f.placeholder && k > 0u64 { break }
+        let line = para.lines[k]
+        let (from, to) = if f.placeholder {
+            (0u64, 0u64)
+        } else {
+            (
+                u64_min(partition_point_u64(f.offsets.view_of(), line.range_start), n),
+                u64_min(partition_point_u64(f.offsets.view_of(), line.range_end), n),
+            )
+        }
+        let spans = f.advances(line, from, to, text.rtl)
+        let stops = Vec.with_capacity<f32>(spans.len() + 1u64)
+        for si in 0u64..spans.len() { stops.push(spans[si][0u64]) }
+        if spans.len() > 0u64 {
+            stops.push(spans[spans.len() - 1u64][1u64])
+        } else {
+            stops.push(if text.rtl { line.width } else { 0.0f32 })
+        }
+        let soft = !f.placeholder && k + 1u64 < para.lines.len()
+            && para.lines[k + 1u64].range_start == line.range_end
+        rows.push(FieldRow { from, to, soft, y: 0.0f32, stops: move stops, spans: move spans })
+    }
+    f.rows = move rows
+    f.origins.clear()
+    f.bands.clear()
+    f.caret = .None
+    f.line_height = text.line
+    let page_raw = std.f32.floor(content.height / f32_max(text.line, 1.0f32)).to_i64() - 1i64
+    f.page_lines = if page_raw > 1i64 { page_raw } else { 1i64 }
+    if f.rows.len() == 0u64 { return (0.0f32, 0.0f32) }
+
+    let caret = u64_min(match f.preedit { .Some(pr) => pr[1u64], .None => f.selection.caret }, n)
+    let k = f.locate(caret, (f.preedit is .None) && f.selection.upstream)
+    let pen_idx = u64_min(caret - f.rows[k].from, f.rows[k].stops.len() - 1u64)
+    let pen = f.rows[k].stops[pen_idx]
+    let stroke = f32_min(f32_clamp(text.size / 12.0f32, 1.0f32, 3.0f32), content.width)
+    let room = content.width - stroke
+    let limit = if f.multiline {
+        f32_max(para.lines.len().to_f32() * text.line - content.height, 0.0f32)
+    } else { 0.0f32 }
+    let scroll = if f.multiline { f32_clamp(scroll_in, 0.0f32, limit) } else { scroll_in }
+    if f.multiline && f.active && follow {
+        let top_k = k.to_f32() * text.line
+        if top_k < scroll { scroll = top_k }
+        else if top_k + text.line > scroll + content.height { scroll = top_k + text.line - content.height }
+        scroll = f32_clamp(scroll, 0.0f32, limit)
+    }
+    let top = if f.multiline {
+        content.y - scroll
+    } else {
+        content.y + f32_max((content.height - para.size[1u64]) * 0.5f32, 0.0f32)
+    }
+    let height = if f.multiline { text.line } else { f32_min(text.line, content.height) }
+
+    for i in 0u64..para.lines.len() {
+        let line = para.lines[i]
+        let origin = (content.width - line.width) * text.alignment()
+        if !f.multiline && f.active && line.width > room {
+            origin = f32_clamp(room - pen, room - line.width, 0.0f32)
+        }
+        let x = content.x + origin
+        let y = top + i.to_f32() * text.line
+        f.origins.push([x, y])
+        if i < f.rows.len() {
+            f.rows[i].y = y
+            for si in 0u64..f.rows[i].stops.len() { f.rows[i].stops[si] += x }
+            for si in 0u64..f.rows[i].spans.len() {
+                f.rows[i].spans[si][0u64] += x
+                f.rows[i].spans[si][1u64] += x
+            }
+        }
+    }
+    if !f.active || content.area() <= 0.0f32 { return (scroll, limit) }
+
+    let bar = Box2 {
+        x: f32_clamp(f.rows[k].stops[pen_idx], content.x, content.x + room)
+        y: f.rows[k].y
+        width: stroke
+        height
+    }
+    if f.multiline {
+        let inter = bar.intersect(content)
+        f.caret = if inter.area() > 0.0f32 { .Some(inter) } else { .None }
+    } else {
+        f.caret = .Some(bar)
+    }
+
+    let (r_start, r_end) = match f.preedit { .Some(pr) => (pr[0u64], pr[1u64]), .None => f.selection.range() }
+    let composing = f.composing()
+    for ri in 0u64..f.rows.len() {
+        let row = f.rows[ri]
+        let a = u64_max(r_start, row.from)
+        let b = u64_min(r_end, row.to)
+        let ivs = Vec.new<[f32; 2]>()
+        if a < b {
+            for j in (a - row.from)..(b - row.from) {
+                let s0 = row.spans[j][0u64]
+                let s1 = row.spans[j][1u64]
+                ivs.push([f32_min(s0, s1), f32_max(s0, s1)])
+            }
+        }
+        if !composing && !row.soft && r_start <= row.to && r_end > row.to && row.stops.len() > 0u64 {
+            let end_x = row.stops[row.stops.len() - 1u64]
+            let tail = text.size * 0.3f32
+            if text.rtl { ivs.push([end_x - tail, end_x]) } else { ivs.push([end_x, end_x + tail]) }
+        }
+        sort_f32_intervals(mut ivs)
+        let first = f.bands.len()
+        for ii in 0u64..ivs.len() {
+            let raw_b = Box2 {
+                x: ivs[ii][0u64]
+                y: if composing { row.y + f32_max(height - stroke, 0.0f32) } else { row.y }
+                width: ivs[ii][1u64] - ivs[ii][0u64]
+                height: if composing { stroke } else { height }
+            }
+            let band = raw_b.intersect(content)
+            if band.area() == 0.0f32 { continue }
+            if f.bands.len() > first {
+                let last = f.bands.len() - 1u64
+                if band.x <= f.bands[last].x + f.bands[last].width + 0.01f32 {
+                    f.bands[last].width = f32_max(f.bands[last].width, band.x + band.width - f.bands[last].x)
+                    continue
+                }
+            }
+            f.bands.push(band)
+        }
+    }
+    (scroll, limit)
+}
+
+pub fn Field.vertical(f: Field, caret: u64, upstream: bool, lines: i64, goal: Option<f32>) -> (u64, bool, f32) {
+    let k = f.locate(caret, upstream)
+    if k >= f.rows.len() { return (caret, false, match goal { .Some(g) => g, .None => 0.0f32 }) }
+    let row = f.rows[k]
+    let stop_i = u64_min(caret - row.from, row.stops.len() - 1u64)
+    let x = match goal { .Some(g) => g, .None => row.stops[stop_i] }
+    let target = k.to_i64() + lines
+    if target < 0i64 { return (0u64, false, x) }
+    let t_u64 = target.to_u64()
+    if t_u64 >= f.rows.len() { return (f.length, false, x) }
+    let (offset, up) = f.rows[t_u64].nearest(x)
+    (offset, up, x)
+}
+
+pub fn Field.edge(f: Field, caret: u64, upstream: bool, end: bool) -> (u64, bool) {
+    let k = f.locate(caret, upstream)
+    if k >= f.rows.len() { return (caret, false) }
+    if end { (f.rows[k].to, f.rows[k].soft) } else { (f.rows[k].from, false) }
+}
+
+pub fn Field.hit_local_with(f: Field, matrix: Affine2, point: pe_math.Vec2) -> Option<(u64, bool)> {
+    if f.composing() || std.f32.abs(matrix.determinant()) <= 1.0e-8f32 { return .None }
+    let local = matrix.inverse().transform_point2(point)
+    let k: u64 = 0u64
+    if f.multiline {
+        let i: i64 = f.rows.len().to_i64() - 1i64
+        while i >= 0i64 {
+            if f.rows[i.to_u64()].y <= local.y { k = i.to_u64(); break }
+            i -= 1i64
+        }
+    }
+    if k < f.rows.len() { .Some(f.rows[k].nearest(local.x)) } else { .None }
+}
+
+pub fn Field.hit_with(f: Field, matrix: Affine2, panel_opt: Option<Panel>, p: pe_math.Vec2) -> Option<(u64, bool)> {
+    if f.composing() || std.f32.abs(matrix.determinant()) <= 1.0e-8f32 { return .None }
+    let pt = match panel_opt {
+        .Some(panel) => match panel.unproject(p) { .Some(l) => l, .None => return .None }
+        .None => p
+    }
+    f.hit_local_with(matrix, pt)
+}
+
+pub fn Field.chosen(f: Field) -> Chosen {
+    Chosen {
+        anchor: f.selection.anchor
+        caret: f.selection.caret
+        length: f.length
+        utf16: Units { anchor: f.utf16.anchor, caret: f.utf16.caret }
+        composing: f.composing()
+    }
+}
+
+pub fn Field.lines_for(f: Field, content: Box2, matrix: Affine2, panel_opt: Option<Panel>, scale: f32) -> Vec<Letters> {
+    let out = Vec.new<Letters>()
+    if f.composing() { return out }
+    for ri in 0u64..f.rows.len() {
+        let row = f.rows[ri]
+        let lo = F32_INF
+        let hi = -F32_INF
+        for si in 0u64..row.stops.len() {
+            lo = f32_min(lo, row.stops[si])
+            hi = f32_max(hi, row.stops[si])
+        }
+        let line_box = Box2 { x: lo, y: row.y, width: f32_max(hi - lo, 1.0f32), height: f.line_height }
+        if line_box.intersect(content).area() <= 0.0f32 { continue }
+        let bounds = match panel_opt {
+            .Some(p) => p.bounds(line_box, matrix)
+            .None => line_box.transformed(matrix)
+        }
+        let stops = Vec.with_capacity<f64>(row.stops.len())
+        for si in 0u64..row.stops.len() {
+            let norm = std.f32.round(((row.stops[si] - lo) / line_box.width) * 1.0e4f32) / 1.0e4f32
+            stops.push(norm.to_f64())
+        }
+        out.push(Letters {
+            from: row.from
+            to: row.to
+            bounds: bounds.scale(scale).coords()
+            stops: move stops
+        })
+    }
+    out
+}

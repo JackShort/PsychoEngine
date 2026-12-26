@@ -1,0 +1,574 @@
+/// 9-stage `FrameGraph` (`PreCompute` -> `Shadow` -> `Prepass` -> `Opaque` -> `Water` ->
+/// `Transparent` -> `PostProcess` -> `Overlay` -> `Ui`) backed by `pe-gpu-abi` and dispatching
+/// `pe-plugin`'s `RenderRegistry` with dormant-plugin zero-cost skipping.
+namespace pe_render
+
+/// Canonical 9-stage frame graph pipeline order.
+@derive(Copy, Eq, Show)
+pub enum GraphStage {
+    PreCompute
+    Shadow
+    Prepass
+    Opaque
+    Water
+    Transparent
+    PostProcess
+    Overlay
+    Ui
+}
+
+pub fn GraphStage.all() -> [GraphStage; 9] {
+    [
+        GraphStage.PreCompute,
+        GraphStage.Shadow,
+        GraphStage.Prepass,
+        GraphStage.Opaque,
+        GraphStage.Water,
+        GraphStage.Transparent,
+        GraphStage.PostProcess,
+        GraphStage.Overlay,
+        GraphStage.Ui,
+    ]
+}
+
+@inline
+pub fn GraphStage.ordinal(s: GraphStage) -> u32 {
+    match s {
+        .PreCompute  => 0u32
+        .Shadow      => 1u32
+        .Prepass     => 2u32
+        .Opaque      => 3u32
+        .Water       => 4u32
+        .Transparent => 5u32
+        .PostProcess => 6u32
+        .Overlay     => 7u32
+        .Ui          => 8u32
+    }
+}
+
+pub fn GraphStage.name(s: GraphStage) -> str {
+    match s {
+        .PreCompute  => "preCompute"
+        .Shadow      => "shadow"
+        .Prepass     => "prepass"
+        .Opaque      => "opaque"
+        .Water       => "water"
+        .Transparent => "transparent"
+        .PostProcess => "postProcess"
+        .Overlay     => "overlay"
+        .Ui          => "ui"
+    }
+}
+
+/// Maps each `pe_plugin.RenderStage` onto its host `GraphStage` insertion point.
+pub fn plugin_stage_host(rs: pe_plugin.RenderStage) -> GraphStage {
+    match rs {
+        .PreCompute | .VertexDeform => .PreCompute
+        .PreShadow                  => .Shadow
+        .Opaque                     => .Opaque
+        .SkyAndAtmosphere | .Water  => .Water
+        .Translucent                => .Transparent
+        .PostLinear                 => .PostProcess
+        .Overlay                    => .Overlay
+    }
+}
+
+/// Lightweight per-frame pass journal with zero fixed ceiling (matches `frame_graph.rs::Journal`).
+pub struct PassJournal {
+    pub stages: Vec<str>
+    pub plugin_calls: Vec<str>
+}
+
+pub fn PassJournal.new() -> PassJournal {
+    PassJournal {
+        stages: Vec.with_capacity<str>(16u64)
+        plugin_calls: Vec.with_capacity<str>(8u64)
+    }
+}
+
+pub fn PassJournal.clear(mut j: PassJournal) {
+    j.stages.clear()
+    j.plugin_calls.clear()
+}
+
+pub fn PassJournal.record_stage(mut j: PassJournal, name: str) {
+    j.stages.push(name.clone())
+}
+
+pub fn PassJournal.record_plugin(mut j: PassJournal, plugin_id: str, stage: pe_plugin.RenderStage) {
+    let sname = stage.name()
+    j.stages.push("plugin.$plugin_id.$sname")
+    j.plugin_calls.push("$plugin_id:$sname")
+}
+
+/// Offscreen HDR + Reverse-Z depth + optional headless readback targets owned by `FrameGraph`.
+pub struct RenderGraphTargets {
+    pub width: u32
+    pub height: u32
+    pub hdr_color: pe_gpu_abi.Texture
+    pub hdr_view: pe_gpu_abi.TextureView
+    pub depth: pe_gpu_abi.Texture
+    pub depth_view: pe_gpu_abi.TextureView
+    pub present_tex: Option<pe_gpu_abi.Texture>
+    pub present_view: Option<pe_gpu_abi.TextureView>
+    pub readback_buf: Option<pe_gpu_abi.Buffer>
+    pub readback_plan: Option<ReadbackPlan>
+}
+
+pub fn RenderGraphTargets.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    width: u32,
+    height: u32,
+    headless_readback: bool,
+) -> RenderGraphTargets fails { pe_gpu_abi.AbiError } {
+    let hdr_color = device.create_texture(gpu.TextureDesc {
+        width
+        height
+        format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC)
+    }, 1u32)?
+    let hdr_view = device.create_texture_view(hdr_color, 0u32, 1u32, 0u32)?
+
+    let depth = device.create_texture(gpu.TextureDesc {
+        width
+        height
+        format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED)
+    }, 1u32)?
+    let depth_view = device.create_texture_view(depth, 0u32, 1u32, 0u32)?
+
+    let present_tex: Option<pe_gpu_abi.Texture> = .None
+    let present_view: Option<pe_gpu_abi.TextureView> = .None
+    let readback_buf: Option<pe_gpu_abi.Buffer> = .None
+    let readback_plan: Option<ReadbackPlan> = .None
+
+    if headless_readback {
+        let pt = device.create_texture(gpu.TextureDesc {
+            width
+            height
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        }, 1u32)?
+        let pv = device.create_texture_view(pt, 0u32, 1u32, 0u32)?
+        if plan_readback(width, height, 4u32, 268435456u64) is .Some(plan) {
+            let rb = device.create_buffer("pe_headless_readback", gpu.BufferDesc {
+                size: plan.stripe_bytes
+                usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+            })?
+            readback_buf = .Some(rb)
+            readback_plan = .Some(plan)
+        }
+        present_tex = .Some(pt)
+        present_view = .Some(pv)
+    }
+
+    RenderGraphTargets {
+        width
+        height
+        hdr_color
+        hdr_view
+        depth
+        depth_view
+        present_tex
+        present_view
+        readback_buf
+        readback_plan
+    }
+}
+
+/// Configuration for executing one vertical-slice frame.
+@derive(Copy, Eq, Show)
+pub struct FrameGraphConfig {
+    pub width: u32
+    pub height: u32
+    pub headless_readback: bool
+    pub enable_shadow_pass: bool
+    pub enable_transparent_pass: bool
+    pub enable_ui_pass: bool
+}
+
+pub fn FrameGraphConfig.default(width: u32, height: u32) -> FrameGraphConfig {
+    FrameGraphConfig {
+        width
+        height
+        headless_readback: false
+        enable_shadow_pass: false
+        enable_transparent_pass: false
+        enable_ui_pass: false
+    }
+}
+
+/// Vertical-slice 9-stage `FrameGraph` uniting `pe-gpu-abi`, `OpaquePipelines`, `CameraState`,
+/// `PassJournal`, and `pe-plugin`'s `RenderRegistry`.
+pub struct FrameGraph {
+    pub config: FrameGraphConfig
+    pub registry: pe_plugin.RenderRegistry
+    pub enabled_plugins: Vec<str>
+    pub targets: Option<RenderGraphTargets>
+    pub pipelines: Option<OpaquePipelines>
+    pub draws: OpaqueDrawList
+    pub journal: PassJournal
+    pub frames_executed: u32
+}
+
+pub fn FrameGraph.new(config: FrameGraphConfig) -> FrameGraph {
+    FrameGraph {
+        config
+        registry: pe_plugin.RenderRegistry.new()
+        enabled_plugins: Vec.new<str>()
+        targets: .None
+        pipelines: .None
+        draws: OpaqueDrawList.new()
+        journal: PassJournal.new()
+        frames_executed: 0u32
+    }
+}
+
+/// Registers a plugin's stages in the deterministic `RenderRegistry` and marks it active if `enabled`.
+pub fn FrameGraph.register_plugin(
+    mut g: FrameGraph,
+    id: str,
+    move stages: Vec<pe_plugin.RenderStage>,
+    enabled: bool,
+) fails { pe_plugin.PluginError } {
+    g.registry.register(id.clone(), move stages)?
+    if enabled {
+        g.enabled_plugins.push(id.clone())
+    }
+}
+
+pub fn FrameGraph.is_plugin_active(g: FrameGraph, id: str) -> bool {
+    let active = g.registry.active_ids(g.enabled_plugins.view_of())
+    for i in 0u64..active.len() {
+        if active[i] == id { return true }
+    }
+    false
+}
+
+priv fn plugin_declares_stage<S, R, P: pe_plugin.RenderPlugin<S, R>>(plugin: P, stage: pe_plugin.RenderStage) -> bool {
+    let stages = pe_plugin.RenderPlugin.stages(plugin)
+    for i in 0u64..stages.len() {
+        if stages[i] == stage { return true }
+    }
+    false
+}
+
+priv fn FrameGraph.ensure_resources(mut g: FrameGraph, mut device: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
+    if g.targets is .None {
+        device.configure_surface(g.config.width, g.config.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let tgts = RenderGraphTargets.create(mut device, g.config.width, g.config.height, g.config.headless_readback)?
+        g.targets = .Some(move tgts)
+    }
+    if g.pipelines is .None {
+        let pipes = OpaquePipelines.create(mut device)?
+        g.pipelines = .Some(move pipes)
+    }
+}
+
+priv fn run_plugin_stage<S, R: std.Storable, P: pe_plugin.RenderPlugin<S, R>>(
+    plugin: P,
+    pid: str,
+    mut active_inst: Option<R>,
+    stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    ctx: pe_plugin.RenderPassCtx,
+    mut journal: PassJournal,
+) fails { pe_plugin.PluginError } {
+    if !plugin_declares_stage<S, R, P>(plugin, stage) { return }
+    let taken = std.mem.replace(mut active_inst, Option<R>.None)
+    match taken {
+        .Some(inst_in) => {
+            let inst = move inst_in
+            let res = try pe_plugin.RenderPlugin.encode(plugin, mut inst, stage, mut enc, ctx)
+            active_inst = .Some(move inst)
+            match res {
+                .Ok(_) => { journal.record_plugin(pid, stage) }
+                .Err(e) => { fail e }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Executes a full 9-stage frame with one typed `RenderPlugin` slot (dormant plugins allocate
+/// zero GPU resources and run zero `create`/`prepare`/`encode` calls!).
+pub fn FrameGraph.execute_with_plugin<S, R: std.Storable, P: pe_plugin.RenderPlugin<S, R>>(
+    mut g: FrameGraph,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut camera: CameraState,
+    plugin: P,
+    mut plugin_inst: Option<R>,
+    sim_state: S,
+    time_seconds: f32,
+    dt: f32,
+    tick: u32,
+    camera_cut: bool,
+) -> pe_gpu_abi.FrameHeader fails { pe_plugin.PluginError } {
+    device.begin_frame()
+    g.journal.clear()
+    g.ensure_resources(mut device) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let next_frame = g.frames_executed + 1u32
+    let fv = camera.build_frame_view(g.config.width, g.config.height, time_seconds, dt, tick, next_frame, camera_cut)
+    let (frame_u, _light_u, _tail_u) = build_gpu_frame_blocks(camera, fv, g.config.width, g.config.height)
+
+    // Upload @group(0) FrameUniforms via zero-unsafe `std.pod.to_bytes` + FrameRing
+    let u_bytes = std.pod.to_bytes<FrameUniforms>(frame_u)
+    let _ring = device.alloc_upload(u_bytes.len(), 16u64) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let taken_pipes = std.mem.replace(mut g.pipelines, Option<OpaquePipelines>.None)
+    let .Some(pipes) = taken_pipes else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "opaque pipelines missing" }
+    }
+    let taken_tgts = std.mem.replace(mut g.targets, Option<RenderGraphTargets>.None)
+    let .Some(tgts) = taken_tgts else {
+        g.pipelines = .Some(move pipes)
+        fail pe_plugin.PluginError.ValidationFailed { reason: "render targets missing" }
+    }
+
+    let q = device.queue()
+    let write_res = try q.write_buffer(mut device, pipes.frame_buf, 0u32, u_bytes.view_of())
+    if write_res is .Err(e) {
+        g.pipelines = .Some(move pipes)
+        g.targets = .Some(move tgts)
+        fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    // Determine whether this plugin is enabled in RenderRegistry (dormant = zero GPU cost!)
+    let pid = pe_plugin.RenderPlugin.id(plugin).as_str()
+    let plugin_active = g.is_plugin_active(pid)
+    let active_inst: Option<R> = .None
+    if plugin_active {
+        let cur = std.mem.replace(mut plugin_inst, Option<R>.None)
+        match cur {
+            .Some(inst_in) => {
+                let inst = move inst_in
+                let prep = try pe_plugin.RenderPlugin.prepare(plugin, mut inst, mut device, sim_state, fv)
+                if prep is .Err(e) {
+                    plugin_inst = .Some(move inst)
+                    g.pipelines = .Some(move pipes)
+                    g.targets = .Some(move tgts)
+                    fail e
+                }
+                active_inst = .Some(move inst)
+            }
+            .None => {
+                let cr = try pe_plugin.RenderPlugin.create(plugin, mut device)
+                match cr {
+                    .Ok(inst_in) => {
+                        let inst = move inst_in
+                        let prep = try pe_plugin.RenderPlugin.prepare(plugin, mut inst, mut device, sim_state, fv)
+                        if prep is .Err(e) {
+                            plugin_inst = .Some(move inst)
+                            g.pipelines = .Some(move pipes)
+                            g.targets = .Some(move tgts)
+                            fail e
+                        }
+                        active_inst = .Some(move inst)
+                    }
+                    .Err(e) => {
+                        g.pipelines = .Some(move pipes)
+                        g.targets = .Some(move tgts)
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort opaque draw list front-to-back for Reverse-Z
+    g.draws.sort_front_to_back()
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let present_view_id: u32 = match tgts.present_view {
+        .Some(pv) => pv.id
+        .None => 0u32
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: tgts.hdr_view.id
+        depth_view_id: tgts.depth_view.id
+        width: g.config.width
+        height: g.config.height
+        origin: fv.origin
+    }
+    let ov_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: present_view_id
+        depth_view_id: tgts.depth_view.id
+        width: g.config.width
+        height: g.config.height
+        origin: fv.origin
+    }
+
+    // Execute canonical 9-stage FrameGraph in strict order:
+    // 0: PreCompute -> 1: Shadow -> 2: Prepass -> 3: Opaque -> 4: Water ->
+    // 5: Transparent -> 6: PostProcess -> 7: Overlay -> 8: Ui
+    let enc_err: Option<pe_plugin.PluginError> = .None
+
+    // Stage 0: PreCompute (+ VertexDeform)
+    g.journal.record_stage(GraphStage.PreCompute.name())
+    if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .PreCompute, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+        enc_err = .Some(e)
+    }
+    if enc_err is .None {
+        if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .VertexDeform, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+            enc_err = .Some(e)
+        }
+    }
+
+    // Stage 1: Shadow (+ PreShadow)
+    if enc_err is .None {
+        if g.config.enable_shadow_pass {
+            g.journal.record_stage(GraphStage.Shadow.name())
+        }
+        if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .PreShadow, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+            enc_err = .Some(e)
+        }
+    }
+
+    // Stage 2: Reverse-Z Depth Prepass
+    if enc_err is .None {
+        encode_depth_prepass(pipes, g.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, g.config.width, g.config.height)
+        g.journal.record_stage(GraphStage.Prepass.name())
+    }
+
+    // Stage 3: Forward Opaque PBR Pass (+ Opaque)
+    if enc_err is .None {
+        encode_opaque_pass(pipes, g.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, g.config.width, g.config.height)
+        g.journal.record_stage(GraphStage.Opaque.name())
+        if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .Opaque, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+            enc_err = .Some(e)
+        }
+    }
+
+    // Stage 4: Water (+ SkyAndAtmosphere & Water)
+    if enc_err is .None {
+        g.journal.record_stage(GraphStage.Water.name())
+        if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .SkyAndAtmosphere, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+            enc_err = .Some(e)
+        }
+        if enc_err is .None {
+            if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .Water, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+                enc_err = .Some(e)
+            }
+        }
+    }
+
+    // Stage 5: Transparent (+ Translucent)
+    if enc_err is .None {
+        if g.config.enable_transparent_pass {
+            g.journal.record_stage(GraphStage.Transparent.name())
+        }
+        if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .Translucent, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+            enc_err = .Some(e)
+        }
+    }
+
+    // Stage 6: PostProcess (+ PostLinear + Tonemap Present)
+    if enc_err is .None {
+        if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .PostLinear, mut enc, pass_ctx, mut g.journal)) is .Err(e) {
+            enc_err = .Some(e)
+        }
+        if enc_err is .None {
+            encode_post_present_pass(pipes, mut enc, present_view_id, g.config.width, g.config.height)
+            g.journal.record_stage(GraphStage.PostProcess.name())
+        }
+    }
+
+    // Stage 7: Overlay (+ Overlay)
+    if enc_err is .None {
+        if (try run_plugin_stage<S, R, P>(plugin, pid, mut active_inst, .Overlay, mut enc, ov_ctx, mut g.journal)) is .Err(e) {
+            enc_err = .Some(e)
+        }
+        if enc_err is .None {
+            g.journal.record_stage(GraphStage.Overlay.name())
+        }
+    }
+
+    // Stage 8: UI
+    if enc_err is .None && g.config.enable_ui_pass {
+        g.journal.record_stage(GraphStage.Ui.name())
+    }
+
+    // Optional headless 256B-aligned readback copy + map request
+    if enc_err is .None && g.config.headless_readback {
+        if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
+            let copy_res = try enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout)
+            if copy_res is .Err(e) {
+                enc_err = .Some(pe_plugin.PluginError.GpuFailed { inner: e })
+            } else {
+                enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
+            }
+        }
+    }
+
+    // Restore owned handles before returning / failing
+    let restored = std.mem.replace(mut active_inst, Option<R>.None)
+    if restored is .Some(inst) {
+        plugin_inst = .Some(move inst)
+    }
+    g.pipelines = .Some(move pipes)
+    g.targets = .Some(move tgts)
+
+    if enc_err is .Some(e) {
+        fail e
+    }
+
+    let fence = q.submit(mut device, enc) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let _ = device.complete_fence(fence)
+    g.frames_executed = next_frame
+    device.finish_frame()
+}
+
+/// Null plugin placeholder for executing `FrameGraph` with zero active render plugins.
+@derive(Copy, Eq, Show)
+pub struct NoopRenderPlugin {}
+
+pub impl pe_plugin.RenderPlugin<(), ()> for NoopRenderPlugin {
+    fn id(_p: NoopRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("noop")
+    }
+    fn stages(_p: NoopRenderPlugin) -> Vec<pe_plugin.RenderStage> { [] }
+    fn create(_p: NoopRenderPlugin, mut _device: pe_gpu_abi.GpuDevice) -> () fails { pe_plugin.PluginError } {}
+    fn prepare(_p: NoopRenderPlugin, mut _inst: (), mut _device: pe_gpu_abi.GpuDevice, _sim: (), _frame: pe_plugin.FrameView) fails { pe_plugin.PluginError } {}
+    fn encode(_p: NoopRenderPlugin, mut _inst: (), _stage: pe_plugin.RenderStage, mut _enc: pe_gpu_abi.CommandEncoder, _ctx: pe_plugin.RenderPassCtx) fails { pe_plugin.PluginError } {}
+}
+
+/// Convenience helper executing the 9-stage `FrameGraph` with no render plugins.
+pub fn FrameGraph.execute_no_plugins(
+    mut g: FrameGraph,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut camera: CameraState,
+    time_seconds: f32,
+    dt: f32,
+    tick: u32,
+    camera_cut: bool,
+) -> pe_gpu_abi.FrameHeader fails { pe_plugin.PluginError } {
+    let none_inst: Option<()> = .None
+    g.execute_with_plugin<(), (), NoopRenderPlugin>(
+        mut device, mut camera, NoopRenderPlugin {}, mut none_inst, (), time_seconds, dt, tick, camera_cut,
+    )?
+}
+
+/// Emits a structured JSON inspection report of the most recently executed frame graph.
+pub fn FrameGraph.describe_json(g: FrameGraph) -> str {
+    let stages_json: str = "["
+    for i in 0u64..g.journal.stages.len() {
+        if i > 0u64 { stages_json.push(",") }
+        let s = g.journal.stages[i]
+        stages_json.push("\"$s\"")
+    }
+    stages_json.push("]")
+
+    let plugins_json: str = "["
+    for i in 0u64..g.journal.plugin_calls.len() {
+        if i > 0u64 { plugins_json.push(",") }
+        let p = g.journal.plugin_calls[i]
+        plugins_json.push("\"$p\"")
+    }
+    plugins_json.push("]")
+
+    let fr = g.frames_executed
+    let w = g.config.width
+    let h = g.config.height
+    "{\"frame\":$fr,\"extent\":[$w,$h],\"stages\":$stages_json,\"pluginCalls\":$plugins_json}"
+}

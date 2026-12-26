@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, root, with_libraries, workplace  # noqa: E402
 from output_switch import png as read_png  # noqa: E402
 
-FIXTURE = root / "tests/fixtures/baked-light.psy"
+FIXTURE = root / "tests/fixtures/baked-light.venom"
 SIZE = [320, 180]
 VIEWS = dict(
     inside=dict(eye=[0, 1.7, 2.7], target=[0, 1.1, -3], fov=75),

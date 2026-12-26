@@ -1,0 +1,188 @@
+/// Low-level C-ABI structs & `extern service NetTlsRaw` for `pe.ffi.net-tls`.
+/// Every struct carries `@repr(C, nopad) @derive(Copy, ..., abi.C)` and is triple-locked
+/// against `c/pe_net_tls_shim.h` via C23 `_Static_assert` and live `pe_net_layout_report`.
+namespace pe.ffi.net_tls
+
+pub const NET_OK: i32                = 0i32
+pub const NET_ERR_INVALID_ARG: i32   = -1i32
+pub const NET_ERR_WOULD_BLOCK: i32   = -2i32
+pub const NET_ERR_CLOSED: i32        = -3i32
+pub const NET_ERR_IO: i32            = -4i32
+pub const NET_ERR_TLS_HANDSHAKE: i32 = -5i32
+pub const NET_ERR_TLS_VERIFY: i32    = -6i32
+pub const NET_ERR_CERT: i32          = -7i32
+pub const NET_ERR_BUF_TOO_SMALL: i32 = -8i32
+pub const NET_ERR_ADDR: i32          = -9i32
+pub const NET_ERR_UNAVAILABLE: i32   = -10i32
+
+pub const TLS_BACKEND_NONE: u32      = 0u32
+pub const TLS_BACKEND_OPENSSL: u32   = 1u32
+pub const TLS_BACKEND_BORINGSSL: u32 = 2u32
+
+pub const QUIC_BACKEND_NONE: u32     = 0u32
+pub const QUIC_BACKEND_MSQUIC: u32   = 1u32
+pub const QUIC_BACKEND_QUICHE: u32   = 2u32
+
+pub const NET_FAMILY_IPV4: u16       = 4u16
+pub const NET_FAMILY_IPV6: u16       = 6u16
+
+pub const TLS_VER_1_2: u32           = 0x0303u32
+pub const TLS_VER_1_3: u32           = 0x0304u32
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetCaps {
+    pub tls_backend: u32
+    pub quic_backend: u32
+    pub has_udp: u32
+    pub has_tcp: u32
+    pub tls_version_num: u32
+    pub quic_abi_version: u32
+    pub max_datagram_bytes: u32
+    pub flags: u32
+}
+
+@repr(C, nopad) @derive(Copy, abi.C)
+pub struct PeNetAddr {
+    pub ip: [u8; 16]
+    pub port: u16
+    pub family: u16
+    pub scope_id: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetIoResult {
+    pub bytes: u64
+    pub status: i32
+    pub would_block: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetTlsConfig {
+    pub is_server: u32
+    pub require_client_auth: u32
+    pub min_tls_version: u32
+    pub verify_peer: u32
+    pub timeout_ms: u32
+    pub flags: u32
+    pub _pad0: u32
+    pub _pad1: u32
+}
+
+@repr(C, nopad) @derive(Copy, abi.C)
+pub struct PeNetCertHashes {
+    pub cert_sha256: [u8; 32]
+    pub spki_sha256: [u8; 32]
+    pub cert_der_len: u32
+    pub cert_pem_len: u32
+    pub key_pem_len: u32
+    pub status: i32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetQuicConfig {
+    pub is_server: u32
+    pub enable_datagrams: u32
+    pub max_datagram_size: u32
+    pub idle_timeout_ms: u32
+    pub keep_alive_ms: u32
+    pub max_streams: u32
+    pub flags: u32
+    pub _pad: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeNetLayoutReport {
+    pub caps_size: u32
+    pub caps_align: u32
+    pub addr_size: u32
+    pub addr_align: u32
+    pub io_res_size: u32
+    pub io_res_align: u32
+    pub tls_cfg_size: u32
+    pub tls_cfg_align: u32
+    pub cert_hashes_size: u32
+    pub cert_hashes_align: u32
+    pub quic_cfg_size: u32
+    pub quic_cfg_align: u32
+    pub report_size: u32
+    pub report_align: u32
+}
+
+@derive(abi.C)
+pub extern service NetTlsRaw {
+    fn caps(mut out: PeNetCaps) = "pe_net_caps"
+    fn layout_report(mut out: PeNetLayoutReport) = "pe_net_layout_report"
+
+    // Non-blocking UDP
+    fn udp_bind(bind_addr: PeNetAddr, mut out_local: PeNetAddr) -> i64 = "pe_net_udp_bind"
+    fn udp_send_to(sock: i64, data: [u8], dst_addr: PeNetAddr, mut out: PeNetIoResult) = "pe_net_udp_send_to"
+    fn udp_recv_from(sock: i64, mut buf: [u8], mut out_from: PeNetAddr, mut out: PeNetIoResult) = "pe_net_udp_recv_from"
+    fn udp_close(sock: i64) = "pe_net_udp_close"
+
+    // Non-blocking TCP
+    fn tcp_listen(bind_addr: PeNetAddr, backlog: u32, mut out_local: PeNetAddr) -> i64 = "pe_net_tcp_listen"
+    fn tcp_accept(listener: i64, mut out_peer: PeNetAddr, mut out: PeNetIoResult) -> i64 = "pe_net_tcp_accept"
+    fn tcp_connect(remote_addr: PeNetAddr, mut out: PeNetIoResult) -> i64 = "pe_net_tcp_connect"
+    fn tcp_send(sock: i64, data: [u8], mut out: PeNetIoResult) = "pe_net_tcp_send"
+    fn tcp_recv(sock: i64, mut buf: [u8], mut out: PeNetIoResult) = "pe_net_tcp_recv"
+    fn tcp_close(sock: i64) = "pe_net_tcp_close"
+
+    // Audited TLS (OpenSSL / BoringSSL)
+    fn tls_generate_self_signed(
+        cn: [u8],
+        valid_days: u32,
+        mut out_cert_der: [u8],
+        mut out_cert_pem: [u8],
+        mut out_key_pem: [u8],
+        mut out: PeNetCertHashes,
+    ) = "pe_net_tls_generate_self_signed"
+    fn tls_hash_cert_spki(der: [u8], mut out: PeNetCertHashes) = "pe_net_tls_hash_cert_spki"
+    fn tls_ctx_new_pem(
+        cfg: PeNetTlsConfig,
+        cert_pem: [u8],
+        key_pem: [u8],
+        ca_pem: [u8],
+        alpn: [u8],
+    ) -> u64 = "pe_net_tls_ctx_new_pem"
+    fn tls_ctx_free(ctx_handle: u64) = "pe_net_tls_ctx_free"
+    fn tls_wrap_fd(ctx_handle: u64, tcp_sock: i64, is_server: u32, sni: [u8]) -> u64 = "pe_net_tls_wrap_fd"
+    fn tls_handshake(ssl_handle: u64) -> i32 = "pe_net_tls_handshake"
+    fn tls_send(ssl_handle: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_tls_send"
+    fn tls_recv(ssl_handle: u64, mut buf: [u8], mut out: PeNetIoResult) = "pe_net_tls_recv"
+    fn tls_peer_cert_hashes(ssl_handle: u64, mut out: PeNetCertHashes) = "pe_net_tls_peer_cert_hashes"
+    fn tls_protocol_version(ssl_handle: u64) -> u32 = "pe_net_tls_protocol_version"
+    fn tls_close(ssl_handle: u64) = "pe_net_tls_close"
+
+    // Audited QUIC / WebTransport (msquic / quiche)
+    fn quic_endpoint_open(
+        cfg: PeNetQuicConfig,
+        bind_addr: PeNetAddr,
+        cert_pem: [u8],
+        key_pem: [u8],
+        alpn: [u8],
+        mut out: PeNetIoResult,
+    ) -> u64 = "pe_net_quic_endpoint_open"
+    fn quic_send_datagram(ep_handle: u64, conn_id: u64, data: [u8], mut out: PeNetIoResult) = "pe_net_quic_send_datagram"
+    fn quic_recv_datagram(ep_handle: u64, mut buf: [u8], mut out: PeNetIoResult) = "pe_net_quic_recv_datagram"
+    fn quic_endpoint_close(ep_handle: u64) = "pe_net_quic_endpoint_close"
+}
+
+/// Generates C11 struct declarations for all `pe.ffi.net-tls` ABI structs via `@derive(abi.C)`.
+pub fn net_tls_abi_header() -> str {
+    let s0: Option<PeNetCaps> = .None
+    let s1: Option<PeNetAddr> = .None
+    let s2: Option<PeNetIoResult> = .None
+    let s3: Option<PeNetTlsConfig> = .None
+    let s4: Option<PeNetCertHashes> = .None
+    let s5: Option<PeNetQuicConfig> = .None
+    let s6: Option<PeNetLayoutReport> = .None
+    abi.c_header("PE_NET_TLS_GEN_H", [
+        abi.C.c_decl(s0),
+        abi.C.c_decl(s1),
+        abi.C.c_decl(s2),
+        abi.C.c_decl(s3),
+        abi.C.c_decl(s4),
+        abi.C.c_decl(s5),
+        abi.C.c_decl(s6),
+    ])
+}

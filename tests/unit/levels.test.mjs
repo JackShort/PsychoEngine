@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {LevelStream, CellFeed, extractBundleCellSlices, finishCellFrame} from '../../web/levels.mjs'
+import {readFileSync} from 'node:fs'
+import {LevelStream, foundationFiles, readFoundation, CellFeed, extractBundleCellSlices, finishCellFrame} from '../../web/levels.mjs'
 
 const index = {
   version: 1,
@@ -16,6 +17,38 @@ const files = {
   'levels/0123456789abcdef0123/scenery/foundation.mesh': {bytes: 32},
 }
 const enc = new TextEncoder()
+
+// Each large model has a file of its own. All are asked for before the first one is there, and lie in the
+// order of their names, whichever comes first.
+{
+  const own='levels/0123456789abcdef0123/scenery/foundation'
+  const listed={[own+'-bb.mesh']:{bytes:2},'scenery/foundation-cc.mesh':{bytes:9},[own+'-aa.mesh']:{bytes:3},...files,[own+'.mesh']:{bytes:1}}
+  const prefix='levels/0123456789abcdef0123/',asked=[],waiting=[]
+  assert.deepEqual(foundationFiles(listed,prefix),[own+'.mesh',own+'-aa.mesh',own+'-bb.mesh'])
+  const whole=readFoundation(listed,prefix,key=>{asked.push(key);return new Promise(done=>waiting.push(()=>done(new Uint8Array(listed[key].bytes).fill(asked.indexOf(key)))))})
+  assert.equal(asked.length,3)
+  waiting.reverse().forEach(done=>done())
+  assert.deepEqual([...await whole],[0,1,1,1,2,2])
+  // A reader that uses the room it is given spares the page a second copy.
+  const rooms=[],filled=await readFoundation(listed,prefix,async(key,into)=>{rooms.push(into.buffer);return into.fill(into.length)})
+  assert.ok(rooms.every(room=>room===filled.buffer))
+  assert.deepEqual([...filled],[1,3,3,3,2,2])
+  const one=enc.encode('only')
+  assert.equal(await readFoundation(files,prefix,async()=>one),one)
+  await assert.rejects(readFoundation(listed,prefix,async key=>{if(key.includes('-bb'))throw Error('Could not load '+key);return new Uint8Array(1)}),/foundation-bb/)
+}
+
+// A changed model in a running game brings only its own file. The others come out of what is loaded.
+{
+  const source=readFileSync(new URL('../../tools/live/swap.mjs',import.meta.url),'utf8')
+  const from=source.indexOf('  const readBase='),code=source.slice(from,source.indexOf('\n  asset=',from))
+  const asked=[],read=async(candidate,name)=>{asked.push(name);return new Uint8Array(candidate.files[name].bytes).fill(9)}
+  const scenery={pages:[{bytes:1,parts:[{name:'foundation-aa',bytes:3},{name:'foundation-cc',bytes:2}]}]}
+  const readBase=new Function('scenery','base','read',code+';return readBase')(scenery,new Uint8Array([0,1,1,1,2,2]),read)
+  const files={'scenery/foundation.mesh':{bytes:1},'scenery/foundation-cc.mesh':{bytes:2},'scenery/foundation-bb.mesh':{bytes:2},'scenery/foundation-aa.mesh':{bytes:3}}
+  assert.deepEqual([...await readBase({files})],[9,1,1,1,9,9,2,2])
+  assert.deepEqual(asked,['scenery/foundation.mesh','scenery/foundation-bb.mesh'])
+}
 
 function makeGame({pendingAt = null, pendingTriggerTick = null, leadTicks = 3, endAt = null} = {}) {
   let tick = 0

@@ -1,4 +1,4 @@
-// What the light in three rows of path-tracer.psy must be, worked out apart
+// What the light in three rows of path-tracer.venom must be, worked out apart
 // from the engine: rays go evenly over the hemisphere from every surface and
 // find the lamp by chance, so nothing here shares the path tracer's shortcuts.
 // The surface is a Lambert base under a rough GGX highlight of 3.9 %, with the

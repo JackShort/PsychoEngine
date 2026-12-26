@@ -1,0 +1,321 @@
+/// Render-to-Texture (RTT) atlas layers (up to 16 layers, mipmapped `Rgba16Float`),
+/// off-axis Reverse-Z frustums, viewmodel projection, and WebXR stereo headset rig
+/// (`left`/`right` eye views + diegetic 3D `interface.Diegetic` placement) matching
+/// `crates/render/src/{rtt,stereo,lens}.rs` (`f51dca77f`).
+namespace pe_render
+
+pub const MAX_RENDER_TARGETS: u64       = 16u64
+pub const MAX_VIEWS: u64                = 16u64
+pub const DEFAULT_VIEWMODEL_NEAR: f32   = 0.01f32
+pub const DEFAULT_VIEWMODEL_FAR: f32    = 100.0f32
+
+// ---------------------------------------------------------------------------
+// Off-Axis Reverse-Z Projection & Analytic Inverse (`crates/render/src/lens.rs`)
+// ---------------------------------------------------------------------------
+
+/// Right-handed WebGPU Reverse-Z off-axis frustum from unit-distance tangents
+/// `[left, right, bottom, top]`, mapping `[near, far]` to `[1, 0]` (`lens.rs::off_axis_reverse_z`).
+@deterministic
+pub fn off_axis_reverse_z(tangents: [f32; 4], near: f32, far: f32) -> pe_math.Mat4 {
+    let l = tangents[0u64]; let r = tangents[1u64]; let b = tangents[2u64]; let t = tangents[3u64]
+    let inv = 1.0f32 / (far - near)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(2.0f32 / (r - l), 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, 2.0f32 / (t - b), 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new((r + l) / (r - l), (t + b) / (t - b), near * inv, -1.0f32)
+        w_axis: pe_math.Vec4.new(0.0f32, 0.0f32, near * far * inv, 0.0f32)
+    }
+}
+
+/// Exact analytic inverse of `T(jitter) * proj * view` for Reverse-Z avoiding cancellation
+/// at huge far/near ratios (`lens.rs::inverse_clip_reverse_z`), returning `(inv_clip, center_ray)`.
+@deterministic
+pub fn inverse_clip_reverse_z(
+    view: pe_math.Mat4,
+    proj: pe_math.Mat4,
+    jitter: pe_math.Vec2,
+    eye: pe_math.Vec3,
+    near: f32,
+    far: f32,
+) -> (pe_math.Mat4, pe_math.Vec3) {
+    let r0 = pe_math.Vec3.new(view.x_axis.x, view.y_axis.x, view.z_axis.x).scale(1.0f32 / proj.x_axis.x)
+    let r1 = pe_math.Vec3.new(view.x_axis.y, view.y_axis.y, view.z_axis.y).scale(1.0f32 / proj.y_axis.y)
+    let r2 = pe_math.Vec3.new(view.x_axis.z, view.y_axis.z, view.z_axis.z).neg()
+    let dir = r2.add(r0.scale(proj.z_axis.x - jitter.x)).add(r1.scale(proj.z_axis.y - jitter.y))
+    let inv_n = 1.0f32 / near
+    let inv_f = 1.0f32 / far
+    let diff = inv_n - inv_f
+    let inv_clip = pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(r0.x, r0.y, r0.z, 0.0f32)
+        y_axis: pe_math.Vec4.new(r1.x, r1.y, r1.z, 0.0f32)
+        z_axis: pe_math.Vec4.new(eye.x * diff, eye.y * diff, eye.z * diff, diff)
+        w_axis: pe_math.Vec4.new(dir.x + eye.x * inv_f, dir.y + eye.y * inv_f, dir.z + eye.z * inv_f, inv_f)
+    }
+    (inv_clip, dir)
+}
+
+/// Dedicated Reverse-Z first-person viewmodel projection (`lens.rs::viewmodel_projection`).
+@deterministic
+pub fn viewmodel_projection(
+    world_fov_deg: f32,
+    tangents: Option<[f32; 4]>,
+    viewmodel_fov_deg: Option<f32>,
+    viewmodel_near_m: Option<f32>,
+    width: f32,
+    height: f32,
+) -> (pe_math.Mat4, f32, f32, f32) {
+    let near = match viewmodel_near_m {
+        .Some(n) => pe_math.f32_clamp(n, 0.002f32, 1.0f32)
+        .None => DEFAULT_VIEWMODEL_NEAR
+    }
+    let far = DEFAULT_VIEWMODEL_FAR
+    match (viewmodel_fov_deg, tangents) {
+        (.None, .Some(tg)) => {
+            (off_axis_reverse_z(tg, near, far), height / (tg[3u64] - tg[2u64]), near, far)
+        }
+        (.Some(vf), _) => {
+            let rad = pe_math.f32_clamp(vf, 10.0f32, 120.0f32) * (pe_math.PI_F32 / 180.0f32)
+            let p = perspective_reverse_rh(rad, width / pe_math.f32_max(height, 1.0f32), near, far)
+            (p, height / (2.0f32 * std.f32.tan(rad * 0.5f32)), near, far)
+        }
+        (.None, .None) => {
+            let rad = pe_math.f32_clamp(world_fov_deg, 5.0f32, 155.0f32) * (pe_math.PI_F32 / 180.0f32)
+            let p = perspective_reverse_rh(rad, width / pe_math.f32_max(height, 1.0f32), near, far)
+            (p, height / (2.0f32 * std.f32.tan(rad * 0.5f32)), near, far)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stereo XR Headset Rig (`crates/render/src/stereo.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct StereoEye {
+    pub position: pe_math.Vec3
+    pub orientation: pe_math.Quat
+    pub tangents: [f32; 4]
+    pub rect: [f32; 4]
+    pub floor_offset: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ViewLens {
+    pub eye: pe_math.Vec3
+    pub target: pe_math.Vec3
+    pub orientation: pe_math.Quat
+    pub tangents: [f32; 4]
+    pub rect: [f32; 4]
+    pub view: pe_math.Mat4
+    pub proj: pe_math.Mat4
+    pub clip: pe_math.Mat4
+}
+
+/// Heading of a look-at camera as a yaw turn about `+Y` (`stereo.rs::heading`).
+@deterministic
+pub fn stereo_heading(eye: pe_math.Vec3, target: pe_math.Vec3) -> pe_math.Quat {
+    let d = target.sub(eye)
+    if std.f32.abs(d.x) + std.f32.abs(d.z) < 1.0e-6f32 {
+        return pe_math.Quat.identity()
+    }
+    pe_math.Quat.from_rotation_y(std.f32.atan2(-d.x, -d.z))
+}
+
+/// World-space rigid transform placing an XR reference space at the game camera (`stereo.rs::Rig`).
+@derive(Copy, Eq, Show)
+pub struct StereoRig {
+    pub origin: pe_math.Vec3
+    pub turn: pe_math.Quat
+}
+
+pub fn StereoRig.from_camera(eye: pe_math.Vec3, target: pe_math.Vec3, floor_offset: f32) -> Option<StereoRig> {
+    if !std.f32.is_finite(floor_offset) || floor_offset < -10.0f32 || floor_offset > 10.0f32 {
+        return .None
+    }
+    .Some(StereoRig {
+        origin: pe_math.Vec3.new(eye.x, eye.y - floor_offset, eye.z)
+        turn: stereo_heading(eye, target)
+    })
+}
+
+@deterministic
+pub fn StereoRig.place_point(rig: StereoRig, p: pe_math.Vec3) -> pe_math.Vec3 {
+    rig.origin.add(rig.turn.mul_vec3(p))
+}
+
+@deterministic
+pub fn StereoRig.place_direction(rig: StereoRig, d: pe_math.Vec3) -> pe_math.Vec3 {
+    let r = rig.turn.mul_vec3(d)
+    let len = r.length()
+    if len > 1.0e-6f32 { r.scale(1.0f32 / len) } else { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+}
+
+@deterministic
+pub fn StereoRig.place_orientation(rig: StereoRig, q: pe_math.Quat) -> pe_math.Quat {
+    rig.turn.mul_quat(q.normalize()).normalize()
+}
+
+/// Transforms an XR-space `interface.Diegetic` curved/planar 3D UI panel into world space
+/// (`stereo.rs::Rig::place_diegetic`).
+pub fn StereoRig.place_diegetic(rig: StereoRig, spec: interface.Diegetic) -> interface.Diegetic {
+    if spec.space != "xr" { return spec.clone_d() }
+    let out = spec.clone_d()
+    out.space = "world"
+    let c = rig.place_point(pe_math.Vec3.from_array(spec.center))
+    let q = rig.place_orientation(pe_math.Quat.from_array(spec.orientation))
+    out.center = c.to_array()
+    out.orientation = q.to_array()
+    out
+}
+
+/// Places stereo XR left/right eyes in world space with off-axis Reverse-Z projections (`stereo.rs::place`).
+pub fn place_stereo_eyes(
+    eyes: [StereoEye],
+    cam_eye: pe_math.Vec3,
+    cam_target: pe_math.Vec3,
+    near_m: f32,
+    far_m: f32,
+) -> Option<Vec<ViewLens>> {
+    if eyes.is_empty() || eyes.len() > MAX_VIEWS { return .None }
+    let rig = StereoRig.from_camera(cam_eye, cam_target, eyes[0u64].floor_offset)?
+    let focus = pe_math.f32_max(cam_target.sub(cam_eye).length(), 0.5f32)
+    let out = Vec.with_capacity<ViewLens>(eyes.len())
+    for i in 0u64..eyes.len() {
+        let e = eyes[i]
+        if !std.f32.is_finite(e.floor_offset) || e.floor_offset < -10.0f32 || e.floor_offset > 10.0f32 {
+            return .None
+        }
+        if std.f32.abs(e.orientation.length_squared() - 1.0f32) > 1.0e-3f32 {
+            return .None
+        }
+        let base = pe_math.Vec3.new(cam_eye.x, cam_eye.y - e.floor_offset, cam_eye.z)
+        let at = base.add(rig.turn.mul_vec3(e.position))
+        let look = rig.turn.mul_quat(e.orientation.normalize()).normalize()
+        let fwd = look.mul_vec3(pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+        let up = look.mul_vec3(pe_math.Vec3.unit_y())
+        let tgt = at.add(fwd.scale(focus))
+        let view = pe_math.Mat4.look_at_rh(at, tgt, up)
+        let proj = off_axis_reverse_z(e.tangents, near_m, far_m)
+        let clip = proj.mul_mat4(view)
+        out.push(ViewLens { eye: at, target: tgt, orientation: look, tangents: e.tangents, rect: e.rect, view, proj, clip })
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Render-to-Texture (RTT) Atlas Layers (`crates/render/src/rtt.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RttMode {
+    Live
+    OnDemand
+    Once
+}
+
+@derive(Eq, Show)
+pub struct RttSpec {
+    pub id: str
+    pub slot: u32
+    pub eye: pe_math.Vec3
+    pub target: pe_math.Vec3
+    pub fov_deg: f32
+    pub size: [u32; 2]
+    pub active: bool
+    pub every: u32
+    pub mode: RttMode
+    pub hide_tags: [u32; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct RttSlotRuntime {
+    pub slot: u32
+    pub width: u32
+    pub height: u32
+    pub populated: bool
+    pub last_rendered_frame: u32
+    pub render_count: u32
+}
+
+/// Manages up to `MAX_RENDER_TARGETS` (16) secondary RTT camera layers (`rtt.rs::RttAtlas`).
+pub struct RttAtlasState {
+    pub atlas_edge: u32
+    pub mip_levels: u32
+    pub populated_mask: u32
+    pub slots: Vec<RttSlotRuntime>
+    pub atlas_tex: Option<pe_gpu_abi.Texture>
+    pub atlas_view: Option<pe_gpu_abi.TextureView>
+    pub bytes: u64
+}
+
+pub fn RttAtlasState.empty() -> RttAtlasState {
+    RttAtlasState {
+        atlas_edge: 0u32, mip_levels: 0u32, populated_mask: 0u32
+        slots: Vec.new<RttSlotRuntime>()
+        atlas_tex: .None, atlas_view: .None, bytes: 0u64
+    }
+}
+
+pub fn RttAtlasState.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    specs: [RttSpec],
+    compact: bool,
+) -> RttAtlasState fails { pe_gpu_abi.AbiError } {
+    if specs.is_empty() { return RttAtlasState.empty() }
+    let edge: u32 = if compact { 512u32 } else { 1024u32 }
+    let mips: u32 = if compact { 4u32 } else { 5u32 }
+    let n = if specs.len() > MAX_RENDER_TARGETS { MAX_RENDER_TARGETS } else { specs.len() }
+    let slots = Vec.with_capacity<RttSlotRuntime>(n)
+    for i in 0u64..n {
+        let sp = specs[i]
+        let sw = pe_math.f32_clamp(sp.size[0u64].to_f32(), 64.0f32, edge.to_f32()).to_u32() & ~1u32
+        let sh = pe_math.f32_clamp(sp.size[1u64].to_f32(), 64.0f32, edge.to_f32()).to_u32() & ~1u32
+        slots.push(RttSlotRuntime {
+            slot: sp.slot, width: sw, height: sh
+            populated: false, last_rendered_frame: 0u32, render_count: 0u32
+        })
+    }
+    let tex = device.create_texture(gpu.TextureDesc {
+        width: edge, height: edge, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)
+    }, mips)?
+    let view = device.create_texture_view(tex, 0u32, mips, 0u32)?
+    let bytes = n * edge.to_u64() * edge.to_u64() * 8u64 * 4u64 / 3u64
+    RttAtlasState {
+        atlas_edge: edge, mip_levels: mips, populated_mask: 0u32
+        slots: move slots, atlas_tex: .Some(tex), atlas_view: .Some(view), bytes
+    }
+}
+
+/// Evaluates whether RTT slot `i` should render on `frame` and updates `populated_mask`.
+pub fn RttAtlasState.should_render(rtt: RttAtlasState, spec: RttSpec, slot_idx: u64, frame: u32) -> bool {
+    if !spec.active || slot_idx >= rtt.slots.len() { return false }
+    let rt = rtt.slots[slot_idx]
+    match spec.mode {
+        .Once     => !rt.populated
+        .OnDemand => !rt.populated
+        .Live     => {
+            let cadence = if spec.every == 0u32 { 1u32 } else { spec.every }
+            !rt.populated || ((frame - rt.last_rendered_frame) >= cadence)
+        }
+    }
+}
+
+/// Builds the `global.wgsl::Frame.rtt` uniform `vec4u` for either display (`slot = None`)
+/// or active RTT pass `r` (`x = r + 1`, `y = populated_mask`, `zw = hide_tags`).
+pub fn RttAtlasState.frame_rtt_vec4(rtt: RttAtlasState, active_slot: Option<u32>, hide_tags: [u32; 2]) -> simd<u32, 4> {
+    let x = match active_slot { .Some(s) => s + 1u32, .None => 0u32 }
+    u32x4(x, rtt.populated_mask, hide_tags[0u64], hide_tags[1u64])
+}
+
+pub fn RttAtlasState.mark_rendered(mut rtt: RttAtlasState, slot_idx: u64, frame: u32) {
+    if slot_idx < rtt.slots.len() {
+        rtt.slots[slot_idx].populated = true
+        rtt.slots[slot_idx].last_rendered_frame = frame
+        rtt.slots[slot_idx].render_count += 1u32
+        let bit = rtt.slots[slot_idx].slot
+        if bit < 16u32 {
+            rtt.populated_mask = rtt.populated_mask | (1u32 << bit)
+        }
+    }
+}

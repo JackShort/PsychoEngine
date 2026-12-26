@@ -1,0 +1,193 @@
+/// `SimPlugin` lifecycle contract and deterministic topological dependency resolver (`SimRegistry`)
+/// matching `crates/world/src/plugin.rs::SimPlugin` and `PluginRegistry` 1:1.
+namespace pe_plugin
+
+/// Simulation hook phase within a fixed 60 Hz tick.
+@derive(Copy, Eq, Show)
+pub enum SimPhase {
+    PrePhysics
+    Animation
+    PostPhysics
+}
+
+pub fn SimPhase.name(p: SimPhase) -> str {
+    match p {
+        .PrePhysics => "pre_physics"
+        .Animation => "animation"
+        .PostPhysics => "post_physics"
+    }
+}
+
+/// Deterministic per-tick context passed to `SimPlugin` hooks.
+@derive(Copy, Eq, Show)
+pub struct SimTickCtx {
+    pub tick: u32
+    pub dt: f32
+    pub seed: u32
+    pub origin: pe_math.Vec3
+}
+
+/// Level transition carry context for `SimPlugin.carry`.
+pub struct CarryInfo {
+    pub from_level: str
+    pub to_level: str
+    pub carried_entities: Vec<str>
+}
+
+/// Trait implemented by every Tier 1 compiled simulation plugin (`plugins/*`).
+pub trait SimPlugin<S> {
+    fn id(p: Self) -> PluginId
+
+    fn dependencies(_p: Self) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: Self) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn init(p: Self, seed: u32, config_json: str) -> S fails { PluginError }
+
+    fn pre_physics(_p: Self, mut _state: S, _ctx: SimTickCtx) fails { PluginError } {}
+
+    fn animation(_p: Self, mut _state: S, _ctx: SimTickCtx) fails { PluginError } {}
+
+    fn post_physics(_p: Self, mut _state: S, _ctx: SimTickCtx) fails { PluginError } {}
+
+    fn carry(_p: Self, _prev: S, mut _next: S, _info: CarryInfo) fails { PluginError } {}
+
+    /// Move every world-space coordinate stored in `state` by `delta` metres on `level.rebased`.
+    fn shift_frame(_p: Self, mut _state: S, _delta: pe_math.Vec3) fails { PluginError } {}
+}
+
+/// Metadata entry for topological dependency resolution inside `SimRegistry`.
+pub struct SimPluginEntry {
+    pub id: str
+    pub dependencies: Vec<str>
+    pub optional_dependencies: Vec<str>
+}
+
+/// Deterministic topological dependency registry matching `crates/world/src/plugin.rs::PluginRegistry`.
+/// Resolves required and optional dependencies in canonical lexicographical order, rejects cycles
+/// atomically (rolling back the offending registration), and validates enabled plugin closure.
+pub struct SimRegistry {
+    priv entries: pe_codec.SortedMap<SimPluginEntry>
+    priv topo_order: Vec<str>
+}
+
+pub fn SimRegistry.new() -> SimRegistry {
+    SimRegistry {
+        entries: pe_codec.SortedMap.new<SimPluginEntry>()
+        topo_order: Vec.new<str>()
+    }
+}
+
+@inline pub fn SimRegistry.len(r: SimRegistry) -> u64 { r.entries.len() }
+@inline pub fn SimRegistry.is_empty(r: SimRegistry) -> bool { r.entries.is_empty() }
+@inline pub fn SimRegistry.contains(r: SimRegistry, id: str) -> bool { r.entries.contains(id) }
+@inline pub fn SimRegistry.order_view(r: SimRegistry) -> [str] { r.topo_order.view_of() }
+
+pub fn SimRegistry.order(r: SimRegistry) -> Vec<str> {
+    let out = Vec.with_capacity<str>(r.topo_order.len())
+    for i in 0u64..r.topo_order.len() {
+        out.push(r.topo_order[i].clone())
+    }
+    out
+}
+
+/// Registers a plugin descriptor and recomputes topological order; rejects invalid IDs,
+/// duplicates, and dependency cycles (leaving `r` unchanged on error).
+pub fn SimRegistry.register(
+    mut r: SimRegistry,
+    id: str,
+    move dependencies: Vec<str>,
+    move optional_dependencies: Vec<str>,
+) fails { PluginError } {
+    if !valid_id(id) {
+        fail PluginError.InvalidId { id: id.clone() }
+    }
+    if r.entries.contains(id) {
+        fail PluginError.DuplicatePlugin { id: id.clone() }
+    }
+    let key = id.clone()
+    let _ = r.entries.insert(id.clone(), SimPluginEntry {
+        id: id.clone()
+        dependencies: move dependencies
+        optional_dependencies: move optional_dependencies
+    })
+    let res = try r.rebuild_order()
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = r.entries.remove(key)
+            fail e
+        }
+    }
+}
+
+priv fn vec_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn visit_topo(
+    id: str,
+    entries: pe_codec.SortedMap<SimPluginEntry>,
+    mut visiting: Vec<str>,
+    mut visited: Vec<str>,
+    mut ordered: Vec<str>,
+) fails { PluginError } {
+    if vec_contains_str(visited.view_of(), id) {
+        return
+    }
+    if vec_contains_str(visiting.view_of(), id) {
+        fail PluginError.CyclicDependency { id: id.clone() }
+    }
+    visiting.push(id.clone())
+    let deps = Vec.new<str>()
+    if entries.get_view(id) is .Some(entry) {
+        for i in 0u64..entry.dependencies.len() {
+            deps.push(entry.dependencies[i].clone())
+        }
+        for i in 0u64..entry.optional_dependencies.len() {
+            deps.push(entry.optional_dependencies[i].clone())
+        }
+    }
+    for i in 0u64..deps.len() {
+        let dep = deps[i]
+        if entries.contains(dep) {
+            visit_topo(dep, entries, mut visiting, mut visited, mut ordered)?
+        }
+    }
+    if !visiting.is_empty() { visiting.truncate(visiting.len() - 1u64) }
+    visited.push(id.clone())
+    ordered.push(id.clone())
+}
+
+priv fn SimRegistry.rebuild_order(mut r: SimRegistry) fails { PluginError } {
+    let ordered = Vec.with_capacity<str>(r.entries.len())
+    let visiting = Vec.new<str>()
+    let visited = Vec.new<str>()
+    let keys = r.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        visit_topo(keys[i], r.entries, mut visiting, mut visited, mut ordered)?
+    }
+    r.topo_order = move ordered
+}
+
+/// Validates that every enabled registered plugin has all of its required `dependencies` enabled.
+pub fn SimRegistry.validate_enabled(r: SimRegistry, enabled: [str]) fails { PluginError } {
+    for i in 0u64..enabled.len() {
+        let id = enabled[i]
+        if r.entries.get_view(id) is .Some(entry) {
+            for j in 0u64..entry.dependencies.len() {
+                let dep = entry.dependencies[j]
+                if !vec_contains_str(enabled, dep) {
+                    fail PluginError.MissingDependency { plugin: id.clone(), dep: dep.clone() }
+                }
+            }
+        }
+    }
+}

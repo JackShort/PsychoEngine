@@ -1,0 +1,412 @@
+/// Orthographic 2D planar scenes sharing world poses and the portable UI atlas.
+/// Matches `crates/interface/src/plane.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_PLANE_SPRITES: u64 = 65_536u64
+pub const MAX_TILE_LAYERS: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum PlaneAxis {
+    Xy
+    Xz
+}
+
+pub fn PlaneAxis.direction(a: PlaneAxis) -> pe_math.Vec3 {
+    match a {
+        .Xy => pe_math.Vec3.unit_z()
+        .Xz => pe_math.Vec3.unit_y()
+    }
+}
+
+pub fn PlaneAxis.up(a: PlaneAxis) -> pe_math.Vec3 {
+    match a {
+        .Xy => pe_math.Vec3.unit_y()
+        .Xz => pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+    }
+}
+
+pub fn PlaneAxis.screen(a: PlaneAxis, p: pe_math.Vec3) -> pe_math.Vec2 {
+    pe_math.Vec2.new(p.x, -p.dot(a.up()))
+}
+
+pub fn PlaneAxis.plane(a: PlaneAxis, p: [f32; 2]) -> pe_math.Vec2 {
+    pe_math.Vec2.new(p[0u64], if a == .Xy { -p[1u64] } else { p[1u64] })
+}
+
+pub fn PlaneAxis.hit(a: PlaneAxis, origin: pe_math.Vec3, dir: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    let normal = a.direction()
+    let denom = normal.dot(dir)
+    if std.f32.abs(denom) <= 1.0e-12f32 { return .None }
+    let distance = -normal.dot(origin) / denom
+    if std.f32.is_finite(distance) && distance >= 0.0f32 {
+        .Some(origin.add(dir.scale(distance)))
+    } else {
+        .None
+    }
+}
+
+pub struct SpriteSpec {
+    pub id: str
+    pub image: str
+    pub size: [f32; 2]
+    pub anchor: [f32; 2]
+    pub layer: i16
+    pub subrect: Option<[u32; 4]>
+    pub frames: u16
+    pub fps: f32
+    pub flip: [bool; 2]
+    pub tint: [f32; 4]
+    pub snap: Option<bool>
+    pub nearest: Option<bool>
+}
+
+pub fn SpriteSpec.default_for(id: str, image: str) -> SpriteSpec {
+    SpriteSpec {
+        id: id.clone()
+        image: image.clone()
+        size: [1.0f32, 1.0f32]
+        anchor: [0.5f32, 0.5f32]
+        layer: 0i16
+        subrect: .None
+        frames: 1u16
+        fps: 0.0f32
+        flip: [false, false]
+        tint: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        snap: .None
+        nearest: .None
+    }
+}
+
+pub struct TileLayer {
+    pub image: str
+    pub cell: [u32; 2]
+    pub columns: u16
+    pub cells: Vec<u16>
+    pub layer: i16
+    pub origin: [f32; 2]
+    pub size: [f32; 2]
+}
+
+pub struct PlaneConfig {
+    pub axis: PlaneAxis
+    pub center: [f32; 2]
+    pub height: f32
+    pub follow: Option<str>
+    pub clear: str
+    pub snap: bool
+    pub nearest: bool
+    pub sort_y: bool
+    pub sprites: Vec<SpriteSpec>
+    pub tiles: Vec<TileLayer>
+}
+
+pub fn PlaneConfig.default() -> PlaneConfig {
+    PlaneConfig {
+        axis: .Xy
+        center: [0.0f32, 0.0f32]
+        height: 18.0f32
+        follow: .None
+        clear: "#10141c"
+        snap: false
+        nearest: false
+        sort_y: false
+        sprites: Vec.new<SpriteSpec>()
+        tiles: Vec.new<TileLayer>()
+    }
+}
+
+/// Standalone entity pose input for planar sampling (decoupled from `packages/world`).
+pub struct PlaneEntityPose {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub visible: bool
+    pub opacity: f32
+    pub tint: [f32; 4]
+}
+
+pub fn PlaneEntityPose.identity(id: str) -> PlaneEntityPose {
+    PlaneEntityPose {
+        id: id.clone()
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        visible: true
+        opacity: 1.0f32
+        tint: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub struct PlaneItem {
+    pub id: Option<str>
+    pub image: str
+    pub layer: i16
+    pub depth: f32
+    pub source: Option<[u32; 4]>
+    pub anchor: pe_math.Vec2
+    pub position: pe_math.Vec2
+    pub size: pe_math.Vec2
+    pub angle: f32
+    pub flip: [bool; 2]
+    pub tint: [f32; 4]
+    pub nearest: bool
+}
+
+pub struct PlaneBatch {
+    pub clip: [f32; 16]
+    pub logical: pe_math.Vec2
+    pub clear: [f32; 4]
+    pub scale: f32
+    pub center: pe_math.Vec2
+    pub items: Vec<PlaneItem>
+    pub hidden: u64
+    pub culled: u64
+}
+
+priv fn plane_extent_ok(sz: [f32; 2]) -> bool {
+    sz[0u64] >= 0.0001f32 && sz[0u64] <= 1.0e4f32 && sz[1u64] >= 0.0001f32 && sz[1u64] <= 1.0e4f32
+}
+
+priv fn plane_coord_ok(p: [f32; 2]) -> bool {
+    std.f32.is_finite(p[0u64]) && std.f32.abs(p[0u64]) <= 1.0e6f32
+        && std.f32.is_finite(p[1u64]) && std.f32.abs(p[1u64]) <= 1.0e6f32
+}
+
+pub fn PlaneConfig.check(p: PlaneConfig, images: Fields, max_quads: u64) fails { UiError } {
+    if p.height < 0.01f32 || p.height > 1.0e5f32 || !plane_coord_ok(p.center)
+        || p.sprites.len() > MAX_PLANE_SPRITES || p.tiles.len() > MAX_TILE_LAYERS
+    {
+        fail UiError.Invalid("plane needs finite center, height 0.01..100000 and bounded sprites/tiles")
+    }
+    let clr = css_color(p.clear)?
+    if clr[3u64] != 1.0f32 { fail UiError.Invalid("plane clear must be opaque") }
+    for i in 0u64..p.sprites.len() {
+        let s = p.sprites[i]
+        let anchors_ok = s.anchor[0u64] >= 0.0f32 && s.anchor[0u64] <= 1.0f32
+            && s.anchor[1u64] >= 0.0f32 && s.anchor[1u64] <= 1.0f32
+            && s.tint[0u64] >= 0.0f32 && s.tint[0u64] <= 1.0f32
+            && s.tint[1u64] >= 0.0f32 && s.tint[1u64] <= 1.0f32
+            && s.tint[2u64] >= 0.0f32 && s.tint[2u64] <= 1.0f32
+            && s.tint[3u64] >= 0.0f32 && s.tint[3u64] <= 1.0f32
+        let reg_bad = match s.subrect {
+            .Some(r) => r[0u64] >= 4096u32 || r[1u64] >= 4096u32 || r[2u64] == 0u32 || r[2u64] > 4096u32 || r[3u64] == 0u32 || r[3u64] > 4096u32
+            .None => false
+        }
+        if !valid_id(s.id) || !images.contains(s.image) || !plane_extent_ok(s.size)
+            || !anchors_ok || s.frames < 1u16 || s.frames > 4096u16
+            || s.fps < 0.0f32 || s.fps > 240.0f32
+            || (s.frames > 1u16 && ((s.subrect is .None) || s.fps == 0.0f32))
+            || reg_bad
+        {
+            fail UiError.Invalid("invalid plane sprite ${s.id} or missing image ${s.image}")
+        }
+    }
+    let count = p.sprites.len() + 1u64
+    for ti in 0u64..p.tiles.len() {
+        let g = p.tiles[ti]
+        let cols = g.columns.to_u64()
+        count += g.cells.len()
+        if !images.contains(g.image) || !plane_extent_ok(g.size) || !plane_coord_ok(g.origin)
+            || g.cell[0u64] < 1u32 || g.cell[0u64] > 4096u32 || g.cell[1u64] < 1u32 || g.cell[1u64] > 4096u32
+            || cols == 0u64 || g.cells.len() == 0u64 || (g.cells.len() % cols) != 0u64
+            || count > max_quads
+        {
+            fail UiError.Invalid("invalid tile layer ${g.image}")
+        }
+    }
+}
+
+priv fn find_pose(poses: [PlaneEntityPose], id: str) -> Option<PlaneEntityPose> {
+    for i in 0u64..poses.len() {
+        if poses[i].id == id {
+            let p = poses[i]
+            return .Some(PlaneEntityPose {
+                id: p.id.clone()
+                translation: p.translation
+                rotation: p.rotation
+                scale: p.scale
+                visible: p.visible
+                opacity: p.opacity
+                tint: p.tint
+            })
+        }
+    }
+    .None
+}
+
+priv fn plane_snap(x: pe_math.Vec2, ratio: f32) -> pe_math.Vec2 {
+    pe_math.Vec2.new(std.f32.round(x.x * ratio) / ratio, std.f32.round(x.y * ratio) / ratio)
+}
+
+priv fn sort_plane_items(mut items: Vec<PlaneItem>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = items[j - 1u64]
+            let b = items[j]
+            let gt = a.layer > b.layer || (a.layer == b.layer && a.depth > b.depth)
+            if !gt { break }
+            items.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Samples a deterministic 2D orthographic scene batch from entity poses and atlas image sizes.
+pub fn PlaneConfig.sample(
+    p: PlaneConfig,
+    poses: [PlaneEntityPose],
+    tick: u64,
+    alpha_in: f32,
+    view: Viewport,
+    images: [InlineImageDim],
+) -> PlaneBatch fails { UiError } {
+    view.validate()?
+    let alpha = f32_clamp(alpha_in, 0.0f32, 1.0f32)
+    if !std.f32.is_finite(alpha) { fail UiError.Invalid("invalid interpolation") }
+
+    let center = p.axis.plane(p.center)
+    if p.follow is .Some(fid) {
+        let actor = match find_pose(poses, fid) {
+            .Some(a) => a
+            .None => fail UiError.NotFound("missing planar entity ${fid}")
+        }
+        center = center.add(p.axis.screen(pe_math.Vec3.from_array(actor.translation)))
+    }
+    let logical = pe_math.Vec2.from_array(view.logical())
+    let scale = logical.y / p.height
+    let ratio = view.scale * view.pixel_ratio
+    let offset = logical.scale(0.5f32).sub(center.scale(scale))
+    if p.snap {
+        offset = plane_snap(offset, ratio)
+        center = logical.scale(0.5f32).sub(offset).scale(1.0f32 / scale)
+    }
+    let point = pe_math.Vec3.unit_x().scale(center.x).sub(p.axis.up().scale(center.y))
+    let half = logical.scale(0.5f32 / scale)
+    let clip = mat4_orthographic_rh(-half.x, half.x, -half.y, half.y, 0.0f32, 32768.0f32)
+        .mul_mat4(mat4_look_to_rh(point.add(p.axis.direction().scale(16384.0f32)), p.axis.direction().neg(), p.axis.up()))
+
+    let items = Vec.new<PlaneItem>()
+    let hidden: u64 = 0u64
+    let culled: u64 = 0u64
+
+    for ti in 0u64..p.tiles.len() {
+        let grid = p.tiles[ti]
+        let dx = grid.cell[0u64]
+        let dy = grid.cell[1u64]
+        let img_sz = match lookup_inline_image(images, grid.image) {
+            .Some(sz) => sz
+            .None => fail UiError.NotFound("missing tile atlas")
+        }
+        let sheet_cols = img_sz[0u64] / dx
+        let origin = p.axis.plane(grid.origin).scale(scale).add(offset)
+        let cell = pe_math.Vec2.from_array(grid.size).scale(scale)
+        let cols = grid.columns.to_u64()
+        for ci in 0u64..grid.cells.len() {
+            let tile = grid.cells[ci]
+            if tile == 0u16 { continue }
+            let gx = (ci % cols).to_f32()
+            let gy = (ci / cols).to_f32()
+            let p0 = origin.add(pe_math.Vec2.new(cell.x * gx, cell.y * gy))
+            let q0 = p0.add(cell)
+            if p0.x >= logical.x || p0.y >= logical.y || q0.x <= 0.0f32 || q0.y <= 0.0f32 { continue }
+            let (p1, q1) = if p.snap { (plane_snap(p0, ratio), plane_snap(q0, ratio)) } else { (p0, q0) }
+            if p1.x >= q1.x || p1.y >= q1.y { continue }
+            let k = tile.to_u32() - 1u32
+            items.push(PlaneItem {
+                id: .None
+                image: grid.image.clone()
+                layer: grid.layer
+                depth: -F32_INF
+                source: .Some([(k % sheet_cols) * dx, (k / sheet_cols) * dy, dx, dy])
+                anchor: pe_math.Vec2.zero()
+                position: p1
+                size: q1.sub(p1)
+                angle: 0.0f32
+                flip: [false, false]
+                tint: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+                nearest: p.nearest
+            })
+        }
+    }
+
+    let seconds = f64_max(tick.to_f64() + alpha.to_f64() - 1.0, 0.0) / 60.0
+    for si in 0u64..p.sprites.len() {
+        let s = p.sprites[si]
+        let actor = match find_pose(poses, s.id) {
+            .Some(a) => a
+            .None => fail UiError.NotFound("missing planar entity ${s.id}")
+        }
+        if !actor.visible || actor.opacity <= 0.0f32 {
+            hidden += 1u64
+            continue
+        }
+        let anchor = pe_math.Vec2.from_array(s.anchor)
+        let pos = p.axis.screen(pe_math.Vec3.from_array(actor.translation)).scale(scale).add(offset)
+        let fx = actor.scale[0u64]
+        let fy = actor.scale[if p.axis == .Xy { 1u64 } else { 2u64 }]
+        let size = pe_math.Vec2.new(s.size[0u64] * std.f32.abs(fx) * scale, s.size[1u64] * std.f32.abs(fy) * scale)
+        let right = p.axis.screen(pe_math.Quat.from_array(actor.rotation).mul_vec3(pe_math.Vec3.unit_x()))
+        let angle = std.f32.atan2(right.y, right.x)
+        let do_snap = match s.snap { .Some(b) => b, .None => p.snap }
+        if do_snap {
+            pos = if std.f32.abs(angle) < 0.0001f32 {
+                let off = anchor.mul(size)
+                plane_snap(pos.sub(off), ratio).add(off)
+            } else {
+                plane_snap(pos, ratio)
+            }
+        }
+        let radius = size.length()
+        if pos.x - radius >= logical.x || pos.y - radius >= logical.y
+            || pos.x + radius <= 0.0f32 || pos.y + radius <= 0.0f32
+        {
+            culled += 1u64
+            continue
+        }
+        let tint: [f32; 4] = [
+            s.tint[0u64] * actor.tint[0u64],
+            s.tint[1u64] * actor.tint[1u64],
+            s.tint[2u64] * actor.tint[2u64],
+            s.tint[3u64] * actor.tint[3u64] * actor.opacity,
+        ]
+        let source: Option<[u32; 4]> = match s.subrect {
+            .Some(r) => {
+                let frame = ((seconds * s.fps.to_f64()).to_u64()) % s.frames.to_u64()
+                .Some([r[0u64] + frame.to_u32() * r[2u64], r[1u64], r[2u64], r[3u64]])
+            }
+            .None => .None
+        }
+        items.push(PlaneItem {
+            id: .Some(s.id.clone())
+            image: s.image.clone()
+            layer: s.layer
+            depth: if p.sort_y { pos.y } else { 0.0f32 }
+            source
+            anchor
+            position: pos
+            size
+            angle
+            flip: [s.flip[0u64] != (fx < 0.0f32), s.flip[1u64] != (fy < 0.0f32)]
+            tint
+            nearest: match s.nearest { .Some(b) => b, .None => p.nearest }
+        })
+    }
+
+    sort_plane_items(mut items)
+    PlaneBatch {
+        clip: clip.to_cols_array()
+        logical
+        clear: css_color(p.clear)?
+        scale
+        center: p.axis.plane(center.to_array())
+        items: move items
+        hidden
+        culled
+    }
+}

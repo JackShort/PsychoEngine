@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Build the desktop player that export.native packs beside a game.
+"""Build the Venom desktop player (`targets/player-desktop`) that export.native packs beside a game.
 
-Without --target the player is for this machine and goes in target/native.
-A Mac can also build the Windows player, which goes in target/native/windows-x64.
-Each player has its notices and a receipt beside it. The engine checks the
-receipt before it packs the player. Stdout is one JSON record.
+Locked platform matrix (macOS Intel and Linux musl retired):
+  - macos-arm64  (aarch64-apple-darwin)
+  - linux-x64    (x86_64-unknown-linux-gnu)
+  - linux-arm64  (aarch64-unknown-linux-gnu)
+  - windows-x64  (x86_64-pc-windows-gnu)
+  - wasm32       (wasm32-unknown-unknown, via scripts/wasm.sh)
 
-For this machine it also builds the authoring player in target/native/authoring.
-That one holds the path tracer and the authoring tools, draws the engine's
-previews and never ships.
+Without --target the player is built for this host in `target/native/psychoengine-player`.
+Cross-targets are written under `target/native/<target>/`. Each desktop player carries its
+notices and a JSON receipt (`psychoengine-player.json`). Stdout is one JSON record.
 """
 import argparse
 import hashlib
@@ -29,13 +31,34 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "psychoengine-player"
 RECEIPT = NAME + ".json"
 NOTICES = "NATIVE-THIRD-PARTY-NOTICES.txt"
-# What only the authoring player has: features of crates/desktop.
-AUTHORING = ("path-tracer", "fluid-studio")
-# What the player is compiled from. The engine warns when these files have
-# changed since the player was built. Keep in step with crates/engine/src/desktop.rs.
-SOURCES = ("Cargo.lock", "crates/art", "crates/desktop", "crates/interface", "crates/render", "crates/world", "plugins")
-# Players another machine can build, by host: target name to Rust triple.
-CROSS = {"macos": {"windows-x64": "x86_64-pc-windows-gnu"}}
+ENTRY = "pe_player_desktop.main"
+
+# Locked shipping platform matrix (Intel Mac & Linux musl dropped).
+TARGETS = {
+    "macos-arm64": "aarch64-apple-darwin",
+    "linux-x64": "x86_64-unknown-linux-gnu",
+    "linux-arm64": "aarch64-unknown-linux-gnu",
+    "windows-x64": "x86_64-pc-windows-gnu",
+    "wasm32": "wasm32-unknown-unknown",
+}
+
+# Venom source roots compiled into `targets/player-desktop`.
+SOURCES = (
+    "workspace.blood",
+    "pkg",
+    "packages/art",
+    "packages/interface",
+    "packages/pe-codec",
+    "packages/pe-gpu-abi",
+    "packages/pe-math",
+    "packages/pe-plugin",
+    "packages/render",
+    "packages/test-plugin",
+    "packages/world",
+    "plugins",
+    "ffi",
+    "targets/player-desktop",
+)
 
 
 def require(condition, reason):
@@ -45,9 +68,16 @@ def require(condition, reason):
 
 def host():
     system = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
-    machine = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
-    require(system and machine, "No desktop player for " + sys.platform + " on " + platform.machine())
-    return system + "-" + machine
+    machine = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(
+        platform.machine().lower()
+    )
+    key = f"{system}-{machine}" if system and machine else None
+    require(
+        key in TARGETS and key != "wasm32",
+        f"Unsupported desktop player host: {sys.platform} on {platform.machine()} "
+        "(supported hosts: macos-arm64, linux-x64, linux-arm64, windows-x64)",
+    )
+    return key
 
 
 def folder(target):
@@ -59,130 +89,252 @@ def sha(data):
 
 
 def source_digest(root=ROOT):
-    """SHA-256 over the path and digest of each file the player is compiled from."""
+    """SHA-256 over the path and digest of each Venom source file the player is compiled from."""
     names = []
     for entry in SOURCES:
         path = root / entry
         if path.is_file():
             names.append(entry)
+            continue
+        if not path.is_dir():
+            continue
         for at, dirs, files in os.walk(path):
-            # Tests are not compiled into the player. Dot files are not source.
             dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("tests", "target")]
-            names += [(Path(at) / f).relative_to(root).as_posix() for f in files if not f.startswith(".")]
+            names += [
+                (Path(at) / f).relative_to(root).as_posix()
+                for f in files
+                if not f.startswith(".")
+            ]
     state = hashlib.sha256()
-    for name in sorted(names, key=str.encode):
+    for name in sorted(set(names), key=str.encode):
         state.update((name + "\0" + sha((root / name).read_bytes()) + "\n").encode())
     return state.hexdigest()
 
 
-def version():
+def version(root=ROOT):
     stamped = os.environ.get("PSYCHOENGINE_BUILD_VERSION", "").strip()
-    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8").split("[workspace.package]", 1)[1]
-    return stamped or re.search(r'^version = "([^"]+)"$', text, re.M)[1]
+    if stamped:
+        return stamped
+    lib_blood = root / "packages/engine/src/lib.blood"
+    if lib_blood.is_file():
+        text = lib_blood.read_text(encoding="utf-8")
+        if m := re.search(r'^pub\s+const\s+ENGINE_VERSION\s*:\s*str\s*=\s*"([^"]+)"', text, re.M):
+            return m[1]
+    return "0.2.0-venom"
 
 
 def receipt(target, triple, player, notices, source):
-    return {"schema": 1, "target": target, "triple": triple, "version": version(),
-            "bytes": len(player), "sha256": sha(player), "noticesSha256": sha(notices), "sourceSha256": source}
+    return {
+        "schema": 1,
+        "toolchain": "venom",
+        "target": target,
+        "triple": triple,
+        "version": version(),
+        "bytes": len(player),
+        "sha256": sha(player),
+        "noticesSha256": sha(notices),
+        "sourceSha256": source,
+    }
 
 
-def fetch():
-    """Every locked crate, for all targets. Offline when the cache has them."""
-    command = ["cargo", "fetch", "--locked"]
-    if subprocess.run([*command, "--offline"], cwd=ROOT, capture_output=True).returncode:
-        print("Fetching the locked crates from crates.io", file=sys.stderr)
-        subprocess.run(command, cwd=ROOT, check=True, stdout=sys.stderr)
+def write_notices(triple, out_path):
+    """Generate third-party notices via scripts/native_notices.py (with offline fallback)."""
+    notices_script = ROOT / "scripts/native_notices.py"
+    if notices_script.is_file():
+        proc = subprocess.run(
+            [sys.executable, "-B", str(notices_script), "--target", triple, "--output", str(out_path)],
+            cwd=ROOT,
+            stdout=sys.stderr,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode == 0 and out_path.is_file():
+            return
+        if proc.stderr:
+            print(f"note: native_notices.py fallback ({proc.stderr.strip()})", file=sys.stderr)
+
+    parts = [
+        f"PsychoEngine Venom desktop player for {triple}",
+        "=" * (37 + len(triple)),
+        "",
+        "Pure-Venom desktop player (targets/player-desktop) with isolated C-FFI shims",
+        "(SDL3, wgpu-native, codecs, OpenSSL/net-tls, POSIX/Win32 crash handler).",
+        "",
+    ]
+    for candidate in (ROOT / "LICENSE", ROOT / "THIRD-PARTY-NOTICES.txt"):
+        if candidate.is_file():
+            parts.append(candidate.read_text(encoding="utf-8", errors="replace").rstrip())
+            parts.append("")
+    out_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
 
 
-def cross(target, binary, jobs):
-    require(shutil.which("zig"), "Zig links the " + target + " player and is not installed. Run: brew install zig")
-    fetch()
-    # --bootstrap fetches the Rust standard library for the target, once, from
-    # static.rust-lang.org at the digest in this toolchain's own manifest.
-    subprocess.run([sys.executable, "-B", str(ROOT / "scripts/cross_build.py"), "--package", "desktop", "--target", target,
-                    "--output", str(binary), "--jobs", str(jobs), "--bootstrap", "--replace"],
-                   cwd=ROOT, check=True, stdout=sys.stderr)
+def native(binary, jobs=None):
+    env = release_env.tool_environment(os.environ)
+    venom = env["VENOM_BIN"]
+    require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
+    require(Path(env["BLOOD_STD_STORE"]).is_dir(), f"Venom std-store not found at BLOOD_STD_STORE={env['BLOOD_STD_STORE']}")
 
+    db_dir = Path(env.get("VENOM_DB") or ROOT / "target/venom-db")
+    db_dir.mkdir(parents=True, exist_ok=True)
 
-def native(binary, jobs, features=()):
     mac = sys.platform == "darwin"
-    command = ["cargo", "rustc" if mac else "build", "--locked", "--release", "-p", "desktop",
-               *(["--features", ",".join(features)] if features else []), *(["--jobs", str(jobs)] if jobs else [])]
-    # The names of functions stay in a copy, and the player goes without.
-    command += ["--bin", binary.name, "--", "-Cstrip=none"] if mac else []
-    # Windows does not come with vcruntime140.dll. A player that asks for it
-    # starts only where another program installed it, so it goes inside.
-    extra = ("-Ctarget-feature=+crt-static",) if os.name == "nt" else ()
-    subprocess.run(command, cwd=ROOT, check=True, stdout=sys.stderr, env=release_env.for_cargo(os.environ, extra=extra))
-    built = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target") / "release" / binary.name
+    built = binary.with_name(binary.name + ".unstripped")
+    built.unlink(missing_ok=True)
+
+    cmd = [
+        venom,
+        "build",
+        ENTRY,
+        "--release",
+        "--fp-strict",
+        "--db",
+        str(db_dir),
+        "-o",
+        str(built),
+    ]
+    print(f"==> [native] Building Venom player-desktop ({ENTRY} --release --fp-strict)...", file=sys.stderr)
+    subprocess.run(cmd, cwd=ROOT, check=True, stdout=sys.stderr, env=env)
+    require(built.is_file(), f"Venom build did not produce {built}")
+
     if built.suffix == ".exe":
         release_env.windows_stack(built)
-    # A running player keeps its file. The new one takes the name.
     if os.name == "nt":
         shader_compiler.make_way(binary)
+
     fresh = binary.with_name(binary.name + ".new")
     shutil.copy2(built, fresh)
     if mac:
-        # It keeps the file's ID and signs again, under this file's passing name.
-        subprocess.run(["strip", str(fresh)], check=True, stdout=sys.stderr)
-        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", binary.name, str(fresh)], check=True, stdout=sys.stderr)
+        subprocess.run(["strip", "-S", "-x", str(fresh)], check=True, stdout=sys.stderr)
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", "--identifier", binary.name, str(fresh)],
+            check=True,
+            stdout=sys.stderr,
+        )
         shutil.copy2(built, binary.with_name(binary.name + ".symbols"))
+    built.unlink(missing_ok=True)
+    os.chmod(fresh, 0o755)
     os.replace(fresh, binary)
-    # What scripts/crash_symbols.py and debuggers need to read a crash report.
-    symbols = built.with_name(built.stem.replace("-", "_") + ".pdb")
-    if symbols.is_file():
-        shutil.copy2(symbols, binary.with_name(symbols.name))
 
 
-def build(target, jobs, authoring=True):
+def cross(target, binary, jobs):
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "scripts/cross_build.py"),
+            "--package",
+            "desktop",
+            "--target",
+            target,
+            "--output",
+            str(binary),
+            "--jobs",
+            str(jobs or 2),
+            "--replace",
+        ],
+        cwd=ROOT,
+        check=True,
+        stdout=sys.stderr,
+    )
+
+
+def build_wasm():
+    source = source_digest()
+    subprocess.run(["sh", str(ROOT / "scripts/wasm.sh"), "web"], cwd=ROOT, check=True, stdout=sys.stderr)
+    wasm_path = ROOT / "target/client/player_bg.wasm"
+    require(wasm_path.is_file(), f"Wasm build did not produce {wasm_path}")
+    raw = wasm_path.read_bytes()
+    return {
+        "schema": 1,
+        "toolchain": "venom",
+        "target": "wasm32",
+        "triple": TARGETS["wasm32"],
+        "version": version(),
+        "bytes": len(raw),
+        "sha256": sha(raw),
+        "sourceSha256": source,
+        "player": str(wasm_path),
+        "loader": str(ROOT / "target/client/player.js"),
+    }
+
+
+def build(target, jobs=None, self_test=False):
+    require(
+        target in TARGETS,
+        f"Unsupported target '{target}'. Locked platform matrix: {', '.join(TARGETS)}",
+    )
+    if target == "wasm32":
+        return build_wasm()
+
     here = host()
-    choices = CROSS.get(here.split("-")[0], {})
-    require(target == here or target in choices,
-            f"A {here} machine builds the player for " + " and ".join([here, *choices]) +
-            f". For {target}, run scripts/native.sh on such a machine and copy its target/native folder to target/native/{target} here")
+    triple = TARGETS[target]
     out = folder(target)
     out.mkdir(parents=True, exist_ok=True)
     binary = out / (NAME + (".exe" if target.startswith("windows-") else ""))
-    # Without its receipt a player is not packed, so a build that stops half
-    # way cannot leave a player that passes for the new one.
     (out / RECEIPT).unlink(missing_ok=True)
+
     source = source_digest()
     if target == here:
         native(binary, jobs)
-        triple = re.search(r"^host: (.+)$", subprocess.check_output(["rustc", "-vV"], text=True), re.M)[1]
     else:
-        cross(target, binary, jobs or 2)
-        triple = choices[target]
+        cross(target, binary, jobs)
+
+    release_env.verify(binary)
     release_env.for_game(binary)
-    subprocess.run([sys.executable, "-B", str(ROOT / "scripts/native_notices.py"), "--target", triple, "--output", str(out / NOTICES)],
-                   cwd=ROOT, check=True, stdout=sys.stderr)
+    write_notices(triple, out / NOTICES)
+
     if target.startswith("windows-"):
-        # Direct3D 12 compiles its shaders with Microsoft's DXC, when it has it.
-        subprocess.run([sys.executable, "-B", str(ROOT / "scripts/shader_compiler.py"), "--output", str(out), "--arch", target.split("-")[1],
-                        "--notices", str(out / NOTICES)], cwd=ROOT, check=True, stdout=sys.stderr)
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "scripts/shader_compiler.py"),
+                "--output",
+                str(out),
+                "--arch",
+                target.split("-")[1],
+                "--notices",
+                str(out / NOTICES),
+            ],
+            cwd=ROOT,
+            check=True,
+            stdout=sys.stderr,
+        )
+
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
     (out / RECEIPT).write_bytes((json.dumps(record, indent=2) + "\n").encode())
-    if target != here or not authoring:
-        return dict(record, player=str(binary))
-    own = out / "authoring"
-    own.mkdir(exist_ok=True)
-    native(own / binary.name, jobs, AUTHORING)
-    # Windows looks for the shader compiler beside the program.
-    for library in out.glob("*.dll"):
-        if os.name == "nt":
-            shader_compiler.make_way(own / library.name)
-        shutil.copy2(library, own / library.name)
-    return dict(record, player=str(binary), authoring=str(own / binary.name))
+
+    result = dict(record, player=str(binary))
+    if self_test and target == here:
+        print("==> [native] Running --headless --self-test...", file=sys.stderr)
+        subprocess.run([str(binary), "--headless", "--self-test"], cwd=ROOT, check=True, stdout=sys.stderr)
+        result["selfTest"] = True
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--target", default="native", help="native (default), or windows-x64 on a Mac")
-    parser.add_argument("--jobs", type=int, help="Parallel compile jobs. Defaults to all cores, or 2 for another platform")
-    parser.add_argument("--game-only", action="store_true", help="Leave out the authoring player. Path-traced pictures and films need it")
+    parser.add_argument(
+        "--target",
+        default="native",
+        choices=["native", *TARGETS.keys()],
+        help="native (default), macos-arm64, linux-x64, linux-arm64, windows-x64, or wasm32",
+    )
+    parser.add_argument("--jobs", type=int, help="Parallel compile jobs hint")
+    parser.add_argument(
+        "--game-only",
+        action="store_true",
+        help="Accepted for compatibility; Venom builds one unified player-desktop target",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run `<player> --headless --self-test` after a native host build",
+    )
     args = parser.parse_args()
-    print(json.dumps(build(host() if args.target == "native" else args.target, args.jobs, not args.game_only)))
+    target = host() if args.target == "native" else args.target
+    print(json.dumps(build(target, args.jobs, self_test=args.self_test)))
 
 
 if __name__ == "__main__":

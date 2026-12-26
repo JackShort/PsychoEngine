@@ -1,0 +1,1863 @@
+/// Unified schema for `pe-destruction`: project-level `DestructionConfig`,
+/// all 10 entity components (`Collection`, `Links`, `Dispatch`, `Scheduled`,
+/// `History`, `ContactTail`, `Node`, `FragmentPolicy`, `Debris`, `Breakable`),
+/// and Venom `@component` / `@state` / `@world_coord` compiler-checked derives.
+///
+/// 1:1 port of `plugins/destruction/src/schema.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+pub const COMPONENT_NAMES: [str; 10] = [
+    "Collection",
+    "Links",
+    "Dispatch",
+    "Scheduled",
+    "History",
+    "ContactTail",
+    "Node",
+    "FragmentPolicy",
+    "Debris",
+    "Breakable",
+]
+
+pub const COMP_COLLECTION: str      = "destruction.Collection"
+pub const COMP_LINKS: str           = "destruction.Links"
+pub const COMP_DISPATCH: str        = "destruction.Dispatch"
+pub const COMP_SCHEDULED: str       = "destruction.Scheduled"
+pub const COMP_HISTORY: str         = "destruction.History"
+pub const COMP_CONTACT_TAIL: str    = "destruction.ContactTail"
+pub const COMP_NODE: str            = "destruction.Node"
+pub const COMP_FRAGMENT_POLICY: str = "destruction.FragmentPolicy"
+pub const COMP_DEBRIS: str          = "destruction.Debris"
+pub const COMP_BREAKABLE: str       = "destruction.Breakable"
+
+pub const DEFAULT_LOOSE_BODIES: u32 = 160u32
+pub const DEFAULT_QUAT: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+pub const DEFAULT_LAUNCH: [f32; 4] = [0.0f32, 2.2f32, 0.0f32, 2.4f32]
+pub const DEFAULT_PHYSICS: [f32; 4] = [0.054f32, 11.0f32, 9.81f32, 0.38f32]
+pub const DEFAULT_CLEANUP: [f32; 4] = [4.6f32, 0.4f32, 3.4f32, 1.0f32]
+
+/// Validation diagnostic matching `world::Issue`.
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub rule: str
+    pub path: str
+    pub message: str
+}
+
+// ============================================================================
+// Venom v1/v2/v3 `@world_coord`, `@state`, and `@component` Derives
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed destruction frames.
+/// `@derive(std.WorldCoord)` synthesizes `std.WorldCoord.shift_frame(mut anchor, delta)` shifting
+/// every `std.WorldPos` field and rejecting any unshifted world coordinates at compile time.
+/// `@derive(std.State)` synthesizes canonical binary `snapshot`/`restore`/`state_hash` (BLAKE3).
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct DestructionWorldAnchor {
+    pub frame: std.WorldPos
+    pub collection_rests: Vec<std.WorldPos>
+    pub history_points: Vec<std.WorldPos>
+    pub contact_tail_points: Vec<std.WorldPos>
+    pub debris_floors: Vec<std.WorldPos>
+    pub packet_origins: Vec<std.WorldPos>
+    pub wreck_break_points: Vec<std.WorldPos>
+    pub wreck_field_points: Vec<std.WorldPos>
+}
+
+pub fn DestructionWorldAnchor.zero() -> DestructionWorldAnchor {
+    DestructionWorldAnchor {
+        frame: std.WorldPos.zero()
+        collection_rests: Vec.new<std.WorldPos>()
+        history_points: Vec.new<std.WorldPos>()
+        contact_tail_points: Vec.new<std.WorldPos>()
+        debris_floors: Vec.new<std.WorldPos>()
+        packet_origins: Vec.new<std.WorldPos>()
+        wreck_break_points: Vec.new<std.WorldPos>()
+        wreck_field_points: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Canonical `@component` metadata descriptors for all 10 destruction components.
+@derive(Copy, Eq, Show, std.Component)
+pub struct CollectionComponentMeta {
+    pub revision: u32
+    pub count: u32
+    pub bonds: u32
+    pub free: bool
+    pub split: bool
+    pub active: u32
+    pub rate: u32
+    pub impulse_scale: f32
+    pub impact_radius: f32
+    pub impact_floor: f32
+    pub layer: u32
+    pub mask: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct LinksComponentMeta {
+    pub bond_count: u32
+    pub failed_count: u32
+    pub goal_count: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct DispatchComponentMeta {
+    pub pool_size: u32
+    pub effective: u32
+    pub commit: u32
+    pub abort: u32
+    pub pending: u32
+    pub state_tick: u32
+    pub topology: u32
+    pub status: u32
+    pub load: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ScheduledComponentMeta {
+    pub active: u32
+    pub active_hi: u32
+    pub slot_count: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct HistoryComponentMeta {
+    pub sequence: u32
+    pub regular: u32
+    pub lost: u32
+    pub extra_from: u32
+    pub extra_to: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ContactTailComponentMeta {
+    pub tick: u32
+    pub capacity: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct NodeComponentMeta {
+    pub member_count: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct FragmentPolicyComponentMeta {
+    pub length: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct DebrisComponentMeta {
+    pub revision: u32
+    pub floor: f32
+    pub capacity: u32
+    pub cues: u32
+    pub wind: f32
+    pub splash: bool
+    pub sources: u32
+    pub allocated: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct BreakableComponentMeta {
+    pub health: f32
+    pub reserve: f32
+    pub collapse: f32
+    pub collision: bool
+    pub impact_damage: bool
+    pub debris: bool
+    pub propagation: f32
+    pub cluster_strength: f32
+    pub remove_after_ticks: u32
+}
+
+// ============================================================================
+// MaterialOverride & DestructionConfig
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct MaterialOverride {
+    pub density: Option<f32>
+    pub friction: Option<f32>
+    pub restitution: Option<f32>
+    pub brittleness: Option<f32>
+    pub resistance: Option<f32>
+    pub retention: Option<f32>
+    pub interior: Option<str>
+}
+
+pub fn MaterialOverride.default() -> MaterialOverride {
+    MaterialOverride {
+        density: .None
+        friction: .None
+        restitution: .None
+        brittleness: .None
+        resistance: .None
+        retention: .None
+        interior: .None
+    }
+}
+
+pub fn MaterialOverride.duplicate(m: MaterialOverride) -> MaterialOverride {
+    let intr: Option<str> = match m.interior {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    MaterialOverride {
+        density: m.density
+        friction: m.friction
+        restitution: m.restitution
+        brittleness: m.brittleness
+        resistance: m.resistance
+        retention: m.retention
+        interior: move intr
+    }
+}
+
+pub fn MaterialOverride.validate(m: MaterialOverride, name: str) fails { DestructionError } {
+    if m.density is .Some(v) && (!std.f32.is_finite(v) || v < 0.001f32 || v > 1.0e5f32) {
+        fail destr_err("destruction.materials.$name.density out of [0.001, 100000]")
+    }
+    if m.friction is .Some(v) && (!std.f32.is_finite(v) || v < 0.0f32 || v > 4.0f32) {
+        fail destr_err("destruction.materials.$name.friction out of [0, 4]")
+    }
+    if m.restitution is .Some(v) && (!std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32) {
+        fail destr_err("destruction.materials.$name.restitution out of [0, 1]")
+    }
+    if m.brittleness is .Some(v) && (!std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32) {
+        fail destr_err("destruction.materials.$name.brittleness out of [0, 1]")
+    }
+    if m.resistance is .Some(v) && (!std.f32.is_finite(v) || v < 1.0e-5f32 || v > 1.0e4f32) {
+        fail destr_err("destruction.materials.$name.resistance out of [1e-5, 10000]")
+    }
+    if m.retention is .Some(v) && (!std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32) {
+        fail destr_err("destruction.materials.$name.retention out of [0, 1]")
+    }
+    if m.interior is .Some(s) && !pe_plugin.valid_id(s) {
+        fail destr_err("destruction.materials.$name.interior must be a valid id")
+    }
+}
+
+pub fn MaterialOverride.to_json(m: MaterialOverride) -> std.json.Value {
+    let o = JObj.new()
+    if m.density is .Some(v) { o.put("density", jf32(v)) }
+    if m.friction is .Some(v) { o.put("friction", jf32(v)) }
+    if m.restitution is .Some(v) { o.put("restitution", jf32(v)) }
+    if m.brittleness is .Some(v) { o.put("brittleness", jf32(v)) }
+    if m.resistance is .Some(v) { o.put("resistance", jf32(v)) }
+    if m.retention is .Some(v) { o.put("retention", jf32(v)) }
+    if m.interior is .Some(v) { o.put("interior", jstr(v)) }
+    o.build()
+}
+
+pub fn MaterialOverride.from_json(v: std.json.Value) -> MaterialOverride fails { DestructionError } {
+    let out = MaterialOverride.default()
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val is .Null { continue }
+                if k == "density" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("bad material density") }
+                    out.density = .Some(f)
+                } else if k == "friction" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("bad material friction") }
+                    out.friction = .Some(f)
+                } else if k == "restitution" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("bad material restitution") }
+                    out.restitution = .Some(f)
+                } else if k == "brittleness" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("bad material brittleness") }
+                    out.brittleness = .Some(f)
+                } else if k == "resistance" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("bad material resistance") }
+                    out.resistance = .Some(f)
+                } else if k == "retention" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("bad material retention") }
+                    out.retention = .Some(f)
+                } else if k == "interior" {
+                    let .Some(s) = val.as_str() else { fail destr_err("bad material interior") }
+                    out.interior = .Some(s.clone())
+                } else {
+                    fail destr_err("unknown material override field $k")
+                }
+            }
+        }
+        _ => fail destr_err("material override must be an object")
+    }
+    out
+}
+
+// ============================================================================
+// Helper vector cloning / resizing utilities
+// ============================================================================
+
+priv fn clone_vec_u32(xs: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_vec_f32(xs: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_vec_v3(xs: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_vec_v4(xs: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_vec_opt_str(xs: [Option<str>]) -> Vec<Option<str>> {
+    let out = Vec.with_capacity<Option<str>>(xs.len())
+    for i in 0u64..xs.len() {
+        match xs[i] {
+            .Some(s) => out.push(.Some(s.clone()))
+            .None => out.push(.None)
+        }
+    }
+    out
+}
+
+priv fn clone_vec_edge(xs: [Edge]) -> Vec<Edge> {
+    let out = Vec.with_capacity<Edge>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_vec_partset(xs: [PartSet]) -> Vec<PartSet> {
+    let out = Vec.with_capacity<PartSet>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn resize_u32(mut v: Vec<u32>, len: u64, fill: u32) {
+    if v.len() > len { v.truncate(len) }
+    while v.len() < len { v.push(fill) }
+}
+
+priv fn resize_f32(mut v: Vec<f32>, len: u64, fill: f32) {
+    if v.len() > len { v.truncate(len) }
+    while v.len() < len { v.push(fill) }
+}
+
+priv fn resize_v3(mut v: Vec<[f32; 3]>, len: u64, fill: [f32; 3]) {
+    if v.len() > len { v.truncate(len) }
+    while v.len() < len { v.push(fill) }
+}
+
+priv fn resize_v4(mut v: Vec<[f32; 4]>, len: u64, fill: [f32; 4]) {
+    if v.len() > len { v.truncate(len) }
+    while v.len() < len { v.push(fill) }
+}
+
+priv fn resize_opt_str(mut v: Vec<Option<str>>, len: u64) {
+    if v.len() > len { v.truncate(len) }
+    while v.len() < len { v.push(.None) }
+}
+
+priv fn resize_edge(mut v: Vec<Edge>, len: u64) {
+    if v.len() > len { v.truncate(len) }
+    while v.len() < len { v.push(Edge.default()) }
+}
+
+priv fn resize_partset(mut v: Vec<PartSet>, len: u64) {
+    if v.len() > len { v.truncate(len) }
+    while v.len() < len { v.push(PartSet.default()) }
+}
+
+priv fn finite_v3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+}
+
+priv fn finite_v4(v: [f32; 4]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64]) && std.f32.is_finite(v[3u64])
+}
+
+// ============================================================================
+// 1. CollectionComponent
+// ============================================================================
+
+pub struct CollectionComponent {
+    pub revision: u32
+    pub count: u32
+    pub bonds: u32
+    pub free: bool
+    pub part: Vec<u32>
+    pub local: Vec<[f32; 3]>
+    pub material: Vec<u32>
+    pub hold: Vec<Option<str>>
+    pub radius: Vec<[f32; 3]>
+    pub rest: [f32; 3]
+    pub rotation: [f32; 4]
+    pub holder_frames: bool
+    pub holder_pivot: Vec<[f32; 3]>
+    pub holder_rotation: Vec<[f32; 4]>
+    pub support: Option<str>
+    pub original: PartSet
+    pub active: u32
+    pub rate: u32
+    pub split: bool
+    pub impulse_scale: f32
+    pub impact_radius: f32
+    pub impact_floor: f32
+    pub layer: u32
+    pub mask: u32
+}
+
+pub fn CollectionComponent.default() -> CollectionComponent {
+    CollectionComponent {
+        revision: 0u32
+        count: 1u32
+        bonds: 0u32
+        free: false
+        part: Vec.new<u32>()
+        local: Vec.new<[f32; 3]>()
+        material: Vec.new<u32>()
+        hold: Vec.new<Option<str>>()
+        radius: Vec.new<[f32; 3]>()
+        rest: [0.0f32, 0.0f32, 0.0f32]
+        rotation: DEFAULT_QUAT
+        holder_frames: false
+        holder_pivot: Vec.new<[f32; 3]>()
+        holder_rotation: Vec.new<[f32; 4]>()
+        support: .None
+        original: PartSet.default()
+        active: N.to_u32()
+        rate: 8u32
+        split: false
+        impulse_scale: 0.0f32
+        impact_radius: 0.0f32
+        impact_floor: 0.0f32
+        layer: 16u32
+        mask: 0xffff_ffffu32
+    }
+}
+
+pub fn CollectionComponent.duplicate(c: CollectionComponent) -> CollectionComponent {
+    let sup: Option<str> = match c.support {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    CollectionComponent {
+        revision: c.revision
+        count: c.count
+        bonds: c.bonds
+        free: c.free
+        part: clone_vec_u32(c.part.view_of())
+        local: clone_vec_v3(c.local.view_of())
+        material: clone_vec_u32(c.material.view_of())
+        hold: clone_vec_opt_str(c.hold.view_of())
+        radius: clone_vec_v3(c.radius.view_of())
+        rest: c.rest
+        rotation: c.rotation
+        holder_frames: c.holder_frames
+        holder_pivot: clone_vec_v3(c.holder_pivot.view_of())
+        holder_rotation: clone_vec_v4(c.holder_rotation.view_of())
+        support: move sup
+        original: c.original.duplicate()
+        active: c.active
+        rate: c.rate
+        split: c.split
+        impulse_scale: c.impulse_scale
+        impact_radius: c.impact_radius
+        impact_floor: c.impact_floor
+        layer: c.layer
+        mask: c.mask
+    }
+}
+
+pub fn CollectionComponent.size(c: CollectionComponent) -> AssemblySize {
+    let p = c.count.to_u64()
+    let b = c.bonds.to_u64()
+    AssemblySize {
+        parts: if p > MAX_PARTS { MAX_PARTS } else { p }
+        bonds: if b > MAX_BONDS { MAX_BONDS } else { b }
+    }
+}
+
+pub fn CollectionComponent.normalize(mut c: CollectionComponent) {
+    let sz = c.size()
+    let rows = sz.part_rows()
+    resize_u32(mut c.part, rows, 0u32)
+    resize_v3(mut c.local, rows, [0.0f32, 0.0f32, 0.0f32])
+    resize_u32(mut c.material, rows, 0u32)
+    resize_opt_str(mut c.hold, rows)
+    resize_v3(mut c.radius, rows, [0.0f32, 0.0f32, 0.0f32])
+    resize_v3(mut c.holder_pivot, rows, [0.0f32, 0.0f32, 0.0f32])
+    resize_v4(mut c.holder_rotation, rows, DEFAULT_QUAT)
+    c.original.fit(sz.parts)
+    if c.rotation[0u64] == 0.0f32 && c.rotation[1u64] == 0.0f32 && c.rotation[2u64] == 0.0f32 && c.rotation[3u64] == 0.0f32 {
+        c.rotation = DEFAULT_QUAT
+    }
+}
+
+pub fn CollectionComponent.validate(c: CollectionComponent) fails { DestructionError } {
+    if c.count < 1u32 || c.count.to_u64() > MAX_PARTS {
+        fail destr_err("destruction.Collection.count must be within [1, 4096]")
+    }
+    if c.bonds.to_u64() > MAX_BONDS {
+        fail destr_err("destruction.Collection.bonds must be within [0, 16384]")
+    }
+    if c.active < 1u32 || c.active.to_u64() > MAX_POOL {
+        fail destr_err("destruction.Collection.active must be within [1, 8192]")
+    }
+    if c.rate < 1u32 || c.rate.to_u64() > MAX_BONDS {
+        fail destr_err("destruction.Collection.rate must be within [1, 16384]")
+    }
+    if !std.f32.is_finite(c.impulse_scale) || c.impulse_scale < 0.0f32 || c.impulse_scale > 1.0e4f32 {
+        fail destr_err("destruction.Collection.impulseScale must be within [0, 10000]")
+    }
+    if !std.f32.is_finite(c.impact_radius) || c.impact_radius < 0.0f32 || c.impact_radius > 1.0e4f32 {
+        fail destr_err("destruction.Collection.impactRadius must be within [0, 10000]")
+    }
+    if !std.f32.is_finite(c.impact_floor) || c.impact_floor < 0.0f32 || c.impact_floor > 1.0e7f32 {
+        fail destr_err("destruction.Collection.impactFloor must be within [0, 10000000]")
+    }
+    if !finite_v3(c.rest) || !finite_v4(c.rotation) {
+        fail destr_err("destruction.Collection.rest/rotation must be finite")
+    }
+    let rows = c.size().part_rows()
+    if c.part.len() > rows || c.local.len() > rows || c.material.len() > rows
+        || c.hold.len() > rows || c.radius.len() > rows
+        || c.holder_pivot.len() > rows || c.holder_rotation.len() > rows
+    {
+        fail destr_err("destruction.Collection part arrays exceed allowed rows")
+    }
+}
+
+// ============================================================================
+// 2. LinksComponent
+// ============================================================================
+
+pub struct LinksComponent {
+    pub id: Vec<u32>
+    pub edge: Vec<Edge>
+    pub centre: Vec<[f32; 3]>
+    pub material: Vec<u32>
+    pub threshold: Vec<f32>
+    pub original: Vec<f32>
+    pub retention: Vec<f32>
+    pub brittle: Vec<f32>
+    pub retained: Vec<f32>
+    pub input: Vec<f32>
+    pub weight: Vec<f32>
+    pub cause: Vec<u32>
+    pub at: Vec<u32>
+    pub failed: Flags
+    pub goal: Flags
+}
+
+pub fn LinksComponent.default() -> LinksComponent {
+    LinksComponent {
+        id: Vec.new<u32>()
+        edge: Vec.new<Edge>()
+        centre: Vec.new<[f32; 3]>()
+        material: Vec.new<u32>()
+        threshold: Vec.new<f32>()
+        original: Vec.new<f32>()
+        retention: Vec.new<f32>()
+        brittle: Vec.new<f32>()
+        retained: Vec.new<f32>()
+        input: Vec.new<f32>()
+        weight: Vec.new<f32>()
+        cause: Vec.new<u32>()
+        at: Vec.new<u32>()
+        failed: Flags.default()
+        goal: Flags.default()
+    }
+}
+
+pub fn LinksComponent.duplicate(l: LinksComponent) -> LinksComponent {
+    LinksComponent {
+        id: clone_vec_u32(l.id.view_of())
+        edge: clone_vec_edge(l.edge.view_of())
+        centre: clone_vec_v3(l.centre.view_of())
+        material: clone_vec_u32(l.material.view_of())
+        threshold: clone_vec_f32(l.threshold.view_of())
+        original: clone_vec_f32(l.original.view_of())
+        retention: clone_vec_f32(l.retention.view_of())
+        brittle: clone_vec_f32(l.brittle.view_of())
+        retained: clone_vec_f32(l.retained.view_of())
+        input: clone_vec_f32(l.input.view_of())
+        weight: clone_vec_f32(l.weight.view_of())
+        cause: clone_vec_u32(l.cause.view_of())
+        at: clone_vec_u32(l.at.view_of())
+        failed: l.failed.duplicate()
+        goal: l.goal.duplicate()
+    }
+}
+
+pub fn LinksComponent.rows(l: LinksComponent) -> u64 {
+    let m: u64 = l.id.len()
+    if l.edge.len() > m { m = l.edge.len() }
+    if l.centre.len() > m { m = l.centre.len() }
+    if l.material.len() > m { m = l.material.len() }
+    if l.threshold.len() > m { m = l.threshold.len() }
+    if l.original.len() > m { m = l.original.len() }
+    if l.retention.len() > m { m = l.retention.len() }
+    if l.brittle.len() > m { m = l.brittle.len() }
+    if l.retained.len() > m { m = l.retained.len() }
+    if l.input.len() > m { m = l.input.len() }
+    if l.weight.len() > m { m = l.weight.len() }
+    if l.cause.len() > m { m = l.cause.len() }
+    if l.at.len() > m { m = l.at.len() }
+    m
+}
+
+pub fn LinksComponent.fit(mut l: LinksComponent, size: AssemblySize) {
+    let rows = size.bond_rows()
+    resize_u32(mut l.id, rows, 0u32)
+    resize_edge(mut l.edge, rows)
+    resize_v3(mut l.centre, rows, [0.0f32, 0.0f32, 0.0f32])
+    resize_u32(mut l.material, rows, 0u32)
+    resize_f32(mut l.threshold, rows, 0.0f32)
+    resize_f32(mut l.original, rows, 0.0f32)
+    resize_f32(mut l.retention, rows, 0.0f32)
+    resize_f32(mut l.brittle, rows, 0.0f32)
+    resize_f32(mut l.retained, rows, 0.0f32)
+    resize_f32(mut l.input, rows, 0.0f32)
+    resize_f32(mut l.weight, rows, 0.0f32)
+    resize_u32(mut l.cause, rows, 0u32)
+    resize_u32(mut l.at, rows, 0u32)
+    l.failed.fit(rows)
+    l.goal.fit(rows)
+    if size.parts > 0u64 {
+        for i in 0u64..l.edge.len() {
+            let e = l.edge[i]
+            e.fit(size.parts)
+            l.edge[i] = e
+        }
+    }
+}
+
+pub fn LinksComponent.normalize(mut l: LinksComponent) {
+    let r = l.rows()
+    l.fit(AssemblySize { parts: 0u64, bonds: r })
+}
+
+pub fn LinksComponent.validate(l: LinksComponent) fails { DestructionError } {
+    if l.rows() > MAX_BONDS {
+        fail destr_err("destruction.Links arrays exceed 16384 entries")
+    }
+    for i in 0u64..l.threshold.len() {
+        let v = l.threshold[i]
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0e6f32 { fail destr_err("destruction.Links.threshold out of range") }
+    }
+    for i in 0u64..l.original.len() {
+        let v = l.original[i]
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0e6f32 { fail destr_err("destruction.Links.original out of range") }
+    }
+    for i in 0u64..l.retention.len() {
+        let v = l.retention[i]
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 { fail destr_err("destruction.Links.retention out of range") }
+    }
+    for i in 0u64..l.brittle.len() {
+        let v = l.brittle[i]
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 { fail destr_err("destruction.Links.brittle out of range") }
+    }
+    for i in 0u64..l.retained.len() {
+        let v = l.retained[i]
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0e8f32 { fail destr_err("destruction.Links.retained out of range") }
+    }
+}
+
+// ============================================================================
+// 3. DispatchComponent
+// ============================================================================
+
+pub struct DispatchComponent {
+    pub members: Vec<PartSet>
+    pub bodies: Vec<Option<str>>
+    pub centre: Vec<[f32; 3]>
+    pub orientation: Vec<[f32; 4]>
+    pub pool_size: u32
+    pub now: Vec<Option<str>>
+    pub next: Vec<Option<str>>
+    pub supported: PartSet
+    pub next_supported: PartSet
+    pub pins: PartSet
+    pub goal_pins: PartSet
+    pub effective: u32
+    pub commit: u32
+    pub abort: u32
+    pub plan: Flags
+    pub plan_pins: PartSet
+    pub pin_cause: Vec<u32>
+    pub plan_pin_cause: Vec<u32>
+    pub pending: u32
+    pub restoring: PartSet
+    pub state_tick: u32
+    pub topology: u32
+    pub moved: PartSet
+    pub status: u32
+    pub load: u32
+    pub landed: PartSet
+    pub sleep: PartSet
+    pub contact_count: u32
+    pub truncated: u32
+    pub extra_contacts: u32
+    pub overflow_bodies: u32
+    pub impact_count: u32
+    pub loaded_bonds: u32
+    pub last_request: u32
+    pub last_payload: Vec<u32>
+    pub last_method: u32
+    pub last_code: u32
+    pub last_affected: u32
+    pub last_tick: u32
+    pub impulse_part: PartSet
+    pub impulse_point: [f32; 3]
+    pub impulse: [f32; 3]
+}
+
+pub fn DispatchComponent.default() -> DispatchComponent {
+    DispatchComponent {
+        members: Vec.new<PartSet>()
+        bodies: Vec.new<Option<str>>()
+        centre: Vec.new<[f32; 3]>()
+        orientation: Vec.new<[f32; 4]>()
+        pool_size: 0u32
+        now: Vec.new<Option<str>>()
+        next: Vec.new<Option<str>>()
+        supported: PartSet.default()
+        next_supported: PartSet.default()
+        pins: PartSet.default()
+        goal_pins: PartSet.default()
+        effective: 0u32
+        commit: 0u32
+        abort: 0u32
+        plan: Flags.default()
+        plan_pins: PartSet.default()
+        pin_cause: Vec.new<u32>()
+        plan_pin_cause: Vec.new<u32>()
+        pending: 0u32
+        restoring: PartSet.default()
+        state_tick: 0u32
+        topology: 0u32
+        moved: PartSet.default()
+        status: 0u32
+        load: 0u32
+        landed: PartSet.default()
+        sleep: PartSet.default()
+        contact_count: 0u32
+        truncated: 0u32
+        extra_contacts: 0u32
+        overflow_bodies: 0u32
+        impact_count: 0u32
+        loaded_bonds: 0u32
+        last_request: 0u32
+        last_payload: Vec.new<u32>()
+        last_method: 0u32
+        last_code: 0u32
+        last_affected: 0u32
+        last_tick: 0u32
+        impulse_part: PartSet.default()
+        impulse_point: [0.0f32, 0.0f32, 0.0f32]
+        impulse: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn DispatchComponent.duplicate(d: DispatchComponent) -> DispatchComponent {
+    DispatchComponent {
+        members: clone_vec_partset(d.members.view_of())
+        bodies: clone_vec_opt_str(d.bodies.view_of())
+        centre: clone_vec_v3(d.centre.view_of())
+        orientation: clone_vec_v4(d.orientation.view_of())
+        pool_size: d.pool_size
+        now: clone_vec_opt_str(d.now.view_of())
+        next: clone_vec_opt_str(d.next.view_of())
+        supported: d.supported.duplicate()
+        next_supported: d.next_supported.duplicate()
+        pins: d.pins.duplicate()
+        goal_pins: d.goal_pins.duplicate()
+        effective: d.effective
+        commit: d.commit
+        abort: d.abort
+        plan: d.plan.duplicate()
+        plan_pins: d.plan_pins.duplicate()
+        pin_cause: clone_vec_u32(d.pin_cause.view_of())
+        plan_pin_cause: clone_vec_u32(d.plan_pin_cause.view_of())
+        pending: d.pending
+        restoring: d.restoring.duplicate()
+        state_tick: d.state_tick
+        topology: d.topology
+        moved: d.moved.duplicate()
+        status: d.status
+        load: d.load
+        landed: d.landed.duplicate()
+        sleep: d.sleep.duplicate()
+        contact_count: d.contact_count
+        truncated: d.truncated
+        extra_contacts: d.extra_contacts
+        overflow_bodies: d.overflow_bodies
+        impact_count: d.impact_count
+        loaded_bonds: d.loaded_bonds
+        last_request: d.last_request
+        last_payload: clone_vec_u32(d.last_payload.view_of())
+        last_method: d.last_method
+        last_code: d.last_code
+        last_affected: d.last_affected
+        last_tick: d.last_tick
+        impulse_part: d.impulse_part.duplicate()
+        impulse_point: d.impulse_point
+        impulse: d.impulse
+    }
+}
+
+pub fn DispatchComponent.fit(mut d: DispatchComponent, size: AssemblySize) {
+    let pool_cap: u64 = d.pool_size.to_u64()
+    if d.members.len() > pool_cap { pool_cap = d.members.len() }
+    if d.bodies.len() > pool_cap { pool_cap = d.bodies.len() }
+    if P > pool_cap { pool_cap = P }
+    resize_partset(mut d.members, pool_cap)
+    resize_opt_str(mut d.bodies, pool_cap)
+    resize_v3(mut d.centre, pool_cap, [0.0f32, 0.0f32, 0.0f32])
+    resize_v4(mut d.orientation, pool_cap, DEFAULT_QUAT)
+    let rows = size.part_rows()
+    resize_opt_str(mut d.now, rows)
+    resize_opt_str(mut d.next, rows)
+    resize_u32(mut d.pin_cause, rows, 0u32)
+    resize_u32(mut d.plan_pin_cause, rows, 0u32)
+    d.supported.fit(size.parts)
+    d.next_supported.fit(size.parts)
+    d.pins.fit(size.parts)
+    d.goal_pins.fit(size.parts)
+    d.plan_pins.fit(size.parts)
+    d.restoring.fit(size.parts)
+    d.moved.fit(size.parts)
+    d.landed.fit(size.parts)
+    d.sleep.fit(size.parts)
+    d.impulse_part.fit(size.parts)
+    for i in 0u64..d.members.len() {
+        let m = d.members[i].duplicate()
+        m.fit(size.parts)
+        d.members[i] = move m
+    }
+    d.plan.fit(size.bond_rows())
+    let p_len = if d.last_payload.len() > PAYLOAD_WORDS { d.last_payload.len() } else { PAYLOAD_WORDS }
+    resize_u32(mut d.last_payload, p_len, 0u32)
+}
+
+pub fn DispatchComponent.normalize(mut d: DispatchComponent) {
+    let parts = d.now.len()
+    if d.next.len() > parts { parts = d.next.len() }
+    if d.pin_cause.len() > parts { parts = d.pin_cause.len() }
+    if d.plan_pin_cause.len() > parts { parts = d.plan_pin_cause.len() }
+    d.fit(AssemblySize { parts, bonds: 0u64 })
+}
+
+pub fn DispatchComponent.validate(d: DispatchComponent) fails { DestructionError } {
+    if d.now.len() > MAX_PARTS || d.next.len() > MAX_PARTS {
+        fail destr_err("destruction.Dispatch owner maps exceed 4096 entries")
+    }
+    let pool_max = d.pool_size.to_u64()
+    if d.members.len() > pool_max { pool_max = d.members.len() }
+    if d.bodies.len() > pool_max { pool_max = d.bodies.len() }
+    if pool_max > MAX_POOL {
+        fail destr_err("destruction.Dispatch pool exceeds 8192 bodies")
+    }
+    if d.last_payload.len() > PAYLOAD_WORDS + MAX_PARTS / 32u64 {
+        fail destr_err("destruction.Dispatch.lastPayload exceeds limit")
+    }
+    if !finite_v3(d.impulse) || !finite_v3(d.impulse_point) {
+        fail destr_err("destruction.Dispatch impulse vectors must be finite")
+    }
+}
+
+// ============================================================================
+// 4. ScheduledComponent
+// ============================================================================
+
+pub struct ScheduledComponent {
+    pub active: u32
+    pub active_hi: u32
+    pub request: Vec<u32>
+    pub end: Vec<u32>
+    pub start: Vec<u32>
+    pub amount: Vec<f32>
+    pub mode: Vec<u32>
+    pub affected: Vec<u32>
+    pub weights: Vec<f32>
+    pub cause: Vec<u32>
+    pub reason: Vec<u32>
+    pub last: Vec<u32>
+    pub code: Vec<u32>
+}
+
+pub fn ScheduledComponent.default() -> ScheduledComponent {
+    ScheduledComponent {
+        active: 0u32
+        active_hi: 0u32
+        request: Vec.new<u32>()
+        end: Vec.new<u32>()
+        start: Vec.new<u32>()
+        amount: Vec.new<f32>()
+        mode: Vec.new<u32>()
+        affected: Vec.new<u32>()
+        weights: Vec.new<f32>()
+        cause: Vec.new<u32>()
+        reason: Vec.new<u32>()
+        last: Vec.new<u32>()
+        code: Vec.new<u32>()
+    }
+}
+
+pub fn ScheduledComponent.duplicate(s: ScheduledComponent) -> ScheduledComponent {
+    ScheduledComponent {
+        active: s.active
+        active_hi: s.active_hi
+        request: clone_vec_u32(s.request.view_of())
+        end: clone_vec_u32(s.end.view_of())
+        start: clone_vec_u32(s.start.view_of())
+        amount: clone_vec_f32(s.amount.view_of())
+        mode: clone_vec_u32(s.mode.view_of())
+        affected: clone_vec_u32(s.affected.view_of())
+        weights: clone_vec_f32(s.weights.view_of())
+        cause: clone_vec_u32(s.cause.view_of())
+        reason: clone_vec_u32(s.reason.view_of())
+        last: clone_vec_u32(s.last.view_of())
+        code: clone_vec_u32(s.code.view_of())
+    }
+}
+
+pub fn ScheduledComponent.slots(s: ScheduledComponent) -> u64 {
+    let m: u64 = s.request.len()
+    if s.end.len() > m { m = s.end.len() }
+    if s.start.len() > m { m = s.start.len() }
+    if s.amount.len() > m { m = s.amount.len() }
+    if s.mode.len() > m { m = s.mode.len() }
+    if s.cause.len() > m { m = s.cause.len() }
+    if s.reason.len() > m { m = s.reason.len() }
+    if s.last.len() > m { m = s.last.len() }
+    if s.code.len() > m { m = s.code.len() }
+    if m < S { S } else if m > MAX_SCHEDULED_FIELDS { MAX_SCHEDULED_FIELDS } else { m }
+}
+
+@inline
+pub fn ScheduledComponent.active_mask(s: ScheduledComponent) -> u64 {
+    s.active.to_u64() | (s.active_hi.to_u64() << 32u64)
+}
+
+@inline
+pub fn ScheduledComponent.set_active_mask(mut s: ScheduledComponent, mask: u64) {
+    s.active = (mask & 0xffff_ffffu64).to_u32()
+    s.active_hi = ((mask >> 32u64) & 0xffff_ffffu64).to_u32()
+}
+
+pub fn ScheduledComponent.mask_to_slots(mut s: ScheduledComponent) {
+    let slots = s.slots()
+    let allowed: u64 = if slots >= 64u64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << slots) - 1u64 }
+    let masked = s.active_mask() & allowed
+    s.set_active_mask(masked)
+}
+
+priv fn restride_u32(mut all: Vec<u32>, slots: u64, rows: u64) {
+    if all.len() == rows * slots { return }
+    let old = div_ceil_u64(all.len(), slots)
+    let out = Vec.with_capacity<u32>(rows * slots)
+    for i in 0u64..slots {
+        for k in 0u64..rows {
+            let at = i * old + k
+            if k < old && at < all.len() {
+                out.push(all[at])
+            } else {
+                out.push(0u32)
+            }
+        }
+    }
+    all = move out
+}
+
+priv fn restride_f32(mut all: Vec<f32>, slots: u64, rows: u64) {
+    if all.len() == rows * slots { return }
+    let old = div_ceil_u64(all.len(), slots)
+    let out = Vec.with_capacity<f32>(rows * slots)
+    for i in 0u64..slots {
+        for k in 0u64..rows {
+            let at = i * old + k
+            if k < old && at < all.len() {
+                out.push(all[at])
+            } else {
+                out.push(0.0f32)
+            }
+        }
+    }
+    all = move out
+}
+
+pub fn ScheduledComponent.fit(mut s: ScheduledComponent, size: AssemblySize) {
+    let slots = s.slots()
+    resize_u32(mut s.request, slots, 0u32)
+    resize_u32(mut s.end, slots, 0u32)
+    resize_u32(mut s.start, slots, 0u32)
+    resize_f32(mut s.amount, slots, 0.0f32)
+    resize_u32(mut s.mode, slots, 0u32)
+    restride_u32(mut s.affected, slots, size.flag_words())
+    restride_f32(mut s.weights, slots, size.bond_rows())
+    resize_u32(mut s.cause, slots, 0u32)
+    resize_u32(mut s.reason, slots, 0u32)
+    resize_u32(mut s.last, slots, 0u32)
+    resize_u32(mut s.code, slots, 0u32)
+}
+
+pub fn ScheduledComponent.normalize(mut s: ScheduledComponent) {
+    let slots = s.slots()
+    let b1 = s.weights.len() / slots
+    let b2 = (s.affected.len() / slots) * 32u64
+    let bonds = if b1 > b2 { b1 } else { b2 }
+    s.fit(AssemblySize { parts: 0u64, bonds })
+}
+
+pub fn ScheduledComponent.validate(s: ScheduledComponent) fails { DestructionError } {
+    if s.request.len() > MAX_SCHEDULED_FIELDS || s.end.len() > MAX_SCHEDULED_FIELDS
+        || s.start.len() > MAX_SCHEDULED_FIELDS || s.amount.len() > MAX_SCHEDULED_FIELDS
+        || s.mode.len() > MAX_SCHEDULED_FIELDS || s.cause.len() > MAX_SCHEDULED_FIELDS
+        || s.reason.len() > MAX_SCHEDULED_FIELDS || s.last.len() > MAX_SCHEDULED_FIELDS
+        || s.code.len() > MAX_SCHEDULED_FIELDS
+        || s.affected.len() > div_ceil_u64(MAX_BONDS, 32u64) * MAX_SCHEDULED_FIELDS
+        || s.weights.len() > MAX_BONDS * MAX_SCHEDULED_FIELDS
+    {
+        fail destr_err("destruction.Scheduled exceeds 64 timed field slots")
+    }
+    for i in 0u64..s.amount.len() {
+        if !std.f32.is_finite(s.amount[i]) { fail destr_err("destruction.Scheduled.amount must be finite") }
+    }
+    for i in 0u64..s.weights.len() {
+        if !std.f32.is_finite(s.weights[i]) { fail destr_err("destruction.Scheduled.weights must be finite") }
+    }
+}
+
+// ============================================================================
+// 5. HistoryComponent & 6. ContactTailComponent
+// ============================================================================
+
+pub struct HistoryComponent {
+    pub sequence: u32
+    pub regular: u32
+    pub lost: u32
+    pub extra_from: u32
+    pub extra_to: u32
+    pub tick: Vec<u32>
+    pub kind: Vec<u32>
+    pub part: Vec<u32>
+    pub bond: Vec<u32>
+    pub point: Vec<[f32; 3]>
+    pub cause: Vec<u32>
+    pub material: Vec<u32>
+    pub input: Vec<f32>
+    pub applied: Vec<f32>
+}
+
+pub fn HistoryComponent.default() -> HistoryComponent {
+    HistoryComponent {
+        sequence: 0u32
+        regular: 0u32
+        lost: 0u32
+        extra_from: 0u32
+        extra_to: 0u32
+        tick: Vec.new<u32>()
+        kind: Vec.new<u32>()
+        part: Vec.new<u32>()
+        bond: Vec.new<u32>()
+        point: Vec.new<[f32; 3]>()
+        cause: Vec.new<u32>()
+        material: Vec.new<u32>()
+        input: Vec.new<f32>()
+        applied: Vec.new<f32>()
+    }
+}
+
+pub fn HistoryComponent.duplicate(h: HistoryComponent) -> HistoryComponent {
+    HistoryComponent {
+        sequence: h.sequence
+        regular: h.regular
+        lost: h.lost
+        extra_from: h.extra_from
+        extra_to: h.extra_to
+        tick: clone_vec_u32(h.tick.view_of())
+        kind: clone_vec_u32(h.kind.view_of())
+        part: clone_vec_u32(h.part.view_of())
+        bond: clone_vec_u32(h.bond.view_of())
+        point: clone_vec_v3(h.point.view_of())
+        cause: clone_vec_u32(h.cause.view_of())
+        material: clone_vec_u32(h.material.view_of())
+        input: clone_vec_f32(h.input.view_of())
+        applied: clone_vec_f32(h.applied.view_of())
+    }
+}
+
+pub fn HistoryComponent.rows(h: HistoryComponent) -> u64 {
+    if h.tick.len() > H { h.tick.len() } else { H }
+}
+
+pub fn HistoryComponent.resize(mut h: HistoryComponent, rows: u64) {
+    resize_u32(mut h.tick, rows, 0u32)
+    resize_u32(mut h.kind, rows, 0u32)
+    resize_u32(mut h.part, rows, 0u32)
+    resize_u32(mut h.bond, rows, 0u32)
+    resize_v3(mut h.point, rows, [0.0f32, 0.0f32, 0.0f32])
+    resize_u32(mut h.cause, rows, 0u32)
+    resize_u32(mut h.material, rows, 0u32)
+    resize_f32(mut h.input, rows, 0.0f32)
+    resize_f32(mut h.applied, rows, 0.0f32)
+}
+
+pub fn HistoryComponent.normalize(mut h: HistoryComponent) {
+    let r = h.rows()
+    h.resize(r)
+}
+
+pub fn HistoryComponent.fit(mut h: HistoryComponent, size: AssemblySize) {
+    h.resize(size.ring_rows())
+}
+
+pub struct ContactTailComponent {
+    pub tick: u32
+    pub part: Vec<u32>
+    pub material: Vec<u32>
+    pub cause: Vec<u32>
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub z: Vec<f32>
+    pub input: Vec<f32>
+}
+
+pub fn ContactTailComponent.default() -> ContactTailComponent {
+    ContactTailComponent {
+        tick: 0u32
+        part: Vec.new<u32>()
+        material: Vec.new<u32>()
+        cause: Vec.new<u32>()
+        x: Vec.new<f32>()
+        y: Vec.new<f32>()
+        z: Vec.new<f32>()
+        input: Vec.new<f32>()
+    }
+}
+
+pub fn ContactTailComponent.duplicate(t: ContactTailComponent) -> ContactTailComponent {
+    ContactTailComponent {
+        tick: t.tick
+        part: clone_vec_u32(t.part.view_of())
+        material: clone_vec_u32(t.material.view_of())
+        cause: clone_vec_u32(t.cause.view_of())
+        x: clone_vec_f32(t.x.view_of())
+        y: clone_vec_f32(t.y.view_of())
+        z: clone_vec_f32(t.z.view_of())
+        input: clone_vec_f32(t.input.view_of())
+    }
+}
+
+pub fn ContactTailComponent.resize(mut t: ContactTailComponent, rows: u64) {
+    resize_u32(mut t.part, rows, 0u32)
+    resize_u32(mut t.material, rows, 0u32)
+    resize_u32(mut t.cause, rows, 0u32)
+    resize_f32(mut t.x, rows, 0.0f32)
+    resize_f32(mut t.y, rows, 0.0f32)
+    resize_f32(mut t.z, rows, 0.0f32)
+    resize_f32(mut t.input, rows, 0.0f32)
+}
+
+pub fn ContactTailComponent.normalize(mut t: ContactTailComponent) {
+    let rows = if t.part.len() > T { t.part.len() } else { T }
+    t.resize(rows)
+}
+
+pub fn ContactTailComponent.fit(mut t: ContactTailComponent, size: AssemblySize) {
+    t.resize(size.tail_rows())
+}
+
+// ============================================================================
+// 7. NodeComponent, 8. FragmentPolicyComponent, 9. DebrisComponent, 10. BreakableComponent
+// ============================================================================
+
+pub struct NodeComponent {
+    pub owner: Option<str>
+    pub members: PartSet
+}
+
+pub fn NodeComponent.default() -> NodeComponent {
+    NodeComponent { owner: .None, members: PartSet.default() }
+}
+
+pub fn NodeComponent.duplicate(n: NodeComponent) -> NodeComponent {
+    let o: Option<str> = match n.owner {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    NodeComponent { owner: move o, members: n.members.duplicate() }
+}
+
+pub fn NodeComponent.validate(n: NodeComponent) fails { DestructionError } {
+    if n.owner is .Some(o) && !pe_plugin.valid_id(o) {
+        fail destr_err("destruction.Node.owner is not a valid id")
+    }
+}
+
+pub struct FragmentPolicyComponent {
+    pub length: u32
+    pub keys: Vec<u32>
+    pub styles: Vec<u32>
+    pub counts: Vec<u32>
+}
+
+pub fn FragmentPolicyComponent.default() -> FragmentPolicyComponent {
+    FragmentPolicyComponent {
+        length: 0u32
+        keys: Vec.new<u32>()
+        styles: Vec.new<u32>()
+        counts: Vec.new<u32>()
+    }
+}
+
+pub fn FragmentPolicyComponent.duplicate(p: FragmentPolicyComponent) -> FragmentPolicyComponent {
+    FragmentPolicyComponent {
+        length: p.length
+        keys: clone_vec_u32(p.keys.view_of())
+        styles: clone_vec_u32(p.styles.view_of())
+        counts: clone_vec_u32(p.counts.view_of())
+    }
+}
+
+pub fn FragmentPolicyComponent.normalize(mut p: FragmentPolicyComponent) {
+    let min_cap = N + B
+    let cap = if p.length.to_u64() > min_cap { p.length.to_u64() } else { min_cap }
+    resize_u32(mut p.keys, cap, 0u32)
+    resize_u32(mut p.styles, cap, 0u32)
+    resize_u32(mut p.counts, cap, 0u32)
+}
+
+pub fn FragmentPolicyComponent.validate(p: FragmentPolicyComponent) fails { DestructionError } {
+    let len = p.length.to_u64()
+    if len > MAX_PARTS + MAX_BONDS {
+        fail destr_err("destruction.FragmentPolicy.length exceeds limit")
+    }
+    if len > 0u64 {
+        if p.keys.len() < len || p.styles.len() < len || p.counts.len() < len {
+            fail destr_err("destruction.FragmentPolicy arrays shorter than length")
+        }
+        if p.keys[0u64] == 0u32 {
+            fail destr_err("destruction.FragmentPolicy.keys must be strictly ascending nonzero keys")
+        }
+        for i in 1u64..len {
+            if p.keys[i - 1u64] >= p.keys[i] {
+                fail destr_err("destruction.FragmentPolicy.keys must be strictly ascending nonzero keys")
+            }
+        }
+        for i in 0u64..len {
+            if p.styles[i] > 5u32 { fail destr_err("destruction.FragmentPolicy.styles must be within [0, 5]") }
+            if p.counts[i] > 1024u32 { fail destr_err("destruction.FragmentPolicy.counts must be within [0, 1024]") }
+        }
+    }
+}
+
+pub struct DebrisComponent {
+    pub revision: u32
+    pub materials: Vec<u32>
+    pub styles: Vec<[f32; 4]>
+    pub finish: Vec<[f32; 4]>
+    pub counts: Vec<u32>
+    pub launch: [f32; 4]
+    pub physics: [f32; 4]
+    pub cleanup: [f32; 4]
+    pub floor: f32
+    pub capacity: u32
+    pub cues: u32
+    pub wind: f32
+    pub splash: bool
+    pub air: [f32; 3]
+    pub air_tick: u32
+    pub drift: Vec<[f32; 3]>
+    pub generation: Vec<u32>
+    pub admitted: Vec<u32>
+    pub reason: Vec<u32>
+    pub last_change: Vec<u32>
+    pub sources: u32
+    pub allocated: u32
+    pub dropped: u32
+    pub expired: u32
+    pub cleaned: u32
+    pub evicted: u32
+    pub through: u32
+    pub regular: u32
+    pub lost: u32
+    pub extra_from: u32
+    pub extra_to: u32
+    pub last_request: u32
+    pub last_payload: Vec<u32>
+    pub last_tick: u32
+    pub last_affected: u32
+    pub last_method: u32
+}
+
+pub fn DebrisComponent.default() -> DebrisComponent {
+    DebrisComponent {
+        revision: 0u32
+        materials: Vec.new<u32>()
+        styles: Vec.new<[f32; 4]>()
+        finish: Vec.new<[f32; 4]>()
+        counts: Vec.new<u32>()
+        launch: DEFAULT_LAUNCH
+        physics: DEFAULT_PHYSICS
+        cleanup: DEFAULT_CLEANUP
+        floor: 0.0f32
+        capacity: 800u32
+        cues: 2u32
+        wind: 0.1f32
+        splash: false
+        air: [0.0f32, 0.0f32, 0.0f32]
+        air_tick: 0u32
+        drift: Vec.new<[f32; 3]>()
+        generation: Vec.new<u32>()
+        admitted: Vec.new<u32>()
+        reason: Vec.new<u32>()
+        last_change: Vec.new<u32>()
+        sources: 0u32
+        allocated: 0u32
+        dropped: 0u32
+        expired: 0u32
+        cleaned: 0u32
+        evicted: 0u32
+        through: 0u32
+        regular: 0u32
+        lost: 0u32
+        extra_from: 0u32
+        extra_to: 0u32
+        last_request: 0u32
+        last_payload: Vec.new<u32>()
+        last_tick: 0u32
+        last_affected: 0u32
+        last_method: 0u32
+    }
+}
+
+pub fn DebrisComponent.duplicate(d: DebrisComponent) -> DebrisComponent {
+    DebrisComponent {
+        revision: d.revision
+        materials: clone_vec_u32(d.materials.view_of())
+        styles: clone_vec_v4(d.styles.view_of())
+        finish: clone_vec_v4(d.finish.view_of())
+        counts: clone_vec_u32(d.counts.view_of())
+        launch: d.launch
+        physics: d.physics
+        cleanup: d.cleanup
+        floor: d.floor
+        capacity: d.capacity
+        cues: d.cues
+        wind: d.wind
+        splash: d.splash
+        air: d.air
+        air_tick: d.air_tick
+        drift: clone_vec_v3(d.drift.view_of())
+        generation: clone_vec_u32(d.generation.view_of())
+        admitted: clone_vec_u32(d.admitted.view_of())
+        reason: clone_vec_u32(d.reason.view_of())
+        last_change: clone_vec_u32(d.last_change.view_of())
+        sources: d.sources
+        allocated: d.allocated
+        dropped: d.dropped
+        expired: d.expired
+        cleaned: d.cleaned
+        evicted: d.evicted
+        through: d.through
+        regular: d.regular
+        lost: d.lost
+        extra_from: d.extra_from
+        extra_to: d.extra_to
+        last_request: d.last_request
+        last_payload: clone_vec_u32(d.last_payload.view_of())
+        last_tick: d.last_tick
+        last_affected: d.last_affected
+        last_method: d.last_method
+    }
+}
+
+pub fn DebrisComponent.resize(mut d: DebrisComponent, rows: u64) {
+    let pal = d.materials.len()
+    if d.styles.len() > pal { pal = d.styles.len() }
+    if d.finish.len() > pal { pal = d.finish.len() }
+    if d.counts.len() > pal { pal = d.counts.len() }
+    let pal_clamped = if pal < DEBRIS_PALETTE { DEBRIS_PALETTE } else if pal > MAX_DEBRIS_PALETTE { MAX_DEBRIS_PALETTE } else { pal }
+    resize_u32(mut d.materials, pal_clamped, 0u32)
+    resize_v4(mut d.styles, pal_clamped, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    resize_v4(mut d.finish, pal_clamped, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    resize_u32(mut d.counts, pal_clamped, 0u32)
+    resize_v3(mut d.drift, rows, [0.0f32, 0.0f32, 0.0f32])
+    resize_u32(mut d.generation, rows, 0u32)
+    resize_u32(mut d.admitted, rows, 0u32)
+    resize_u32(mut d.reason, rows, 0u32)
+    resize_u32(mut d.last_change, rows, 0u32)
+    resize_u32(mut d.last_payload, PAYLOAD_WORDS, 0u32)
+}
+
+pub fn DebrisComponent.normalize(mut d: DebrisComponent) {
+    let rows = if d.generation.len() > H { d.generation.len() } else { H }
+    d.resize(rows)
+}
+
+pub fn DebrisComponent.fit(mut d: DebrisComponent, size: AssemblySize) {
+    d.resize(size.ring_rows())
+}
+
+pub fn DebrisComponent.validate(d: DebrisComponent) fails { DestructionError } {
+    if d.materials.len() > MAX_DEBRIS_PALETTE || d.styles.len() > MAX_DEBRIS_PALETTE
+        || d.finish.len() > MAX_DEBRIS_PALETTE || d.counts.len() > MAX_DEBRIS_PALETTE
+    {
+        fail destr_err("destruction.Debris palette arrays exceed 256 entries")
+    }
+    if d.capacity > 65_536u32 { fail destr_err("destruction.Debris.capacity must be within [0, 65536]") }
+    if d.cues > 32u32 { fail destr_err("destruction.Debris.cues must be within [0, 32]") }
+    if !std.f32.is_finite(d.wind) || d.wind < 0.0f32 || d.wind > 4.0f32 {
+        fail destr_err("destruction.Debris.wind must be within [0, 4]")
+    }
+    if !std.f32.is_finite(d.floor) || !finite_v4(d.launch) {
+        fail destr_err("destruction.Debris floor/launch must be finite")
+    }
+    if !finite_v4(d.physics) || d.physics[0u64] <= 0.0f32 || d.physics[2u64] <= 0.0f32
+        || d.physics[3u64] < 0.0f32 || d.physics[3u64] > 1.0f32
+    {
+        fail destr_err("destruction.Debris.physics out of valid range")
+    }
+    if !finite_v4(d.cleanup) || d.cleanup[0u64] < 0.0f32 || d.cleanup[1u64] < 0.0f32
+        || d.cleanup[2u64] <= 0.0f32 || d.cleanup[2u64] > 60.0f32
+    {
+        fail destr_err("destruction.Debris.cleanup out of valid range")
+    }
+    if !finite_v3(d.air) || std.f32.abs(d.air[0u64]) > 1000.0f32 || std.f32.abs(d.air[1u64]) > 1000.0f32 || std.f32.abs(d.air[2u64]) > 1000.0f32 {
+        fail destr_err("destruction.Debris.air must be within [-1000, 1000]")
+    }
+    for i in 0u64..d.finish.len() {
+        let row = d.finish[i]
+        for k in 0u64..4u64 {
+            if !std.f32.is_finite(row[k]) || row[k] < 0.0f32 || row[k] > 1.0f32 {
+                fail destr_err("destruction.Debris.finish values must be within [0, 1]")
+            }
+        }
+    }
+    for i in 0u64..d.counts.len() {
+        if d.counts[i] > 1024u32 { fail destr_err("destruction.Debris.counts must be within [0, 1024]") }
+    }
+}
+
+pub struct BreakableComponent {
+    pub model: str
+    pub health: f32
+    pub reserve: f32
+    pub collapse: f32
+    pub collision: bool
+    pub impact_damage: bool
+    pub impact_threshold: Option<f32>
+    pub impact_scale: Option<f32>
+    pub impact_radius: Option<f32>
+    pub debris: bool
+    pub propagation: f32
+    pub cluster_strength: f32
+    pub remove_after_ticks: u32
+    pub cluster_group: Option<str>
+}
+
+pub fn BreakableComponent.default() -> BreakableComponent {
+    BreakableComponent {
+        model: ""
+        health: 1000.0f32
+        reserve: 2.5f32
+        collapse: 0.3f32
+        collision: true
+        impact_damage: true
+        impact_threshold: .None
+        impact_scale: .None
+        impact_radius: .None
+        debris: true
+        propagation: 0.0f32
+        cluster_strength: 1.0f32
+        remove_after_ticks: 0u32
+        cluster_group: .None
+    }
+}
+
+pub fn BreakableComponent.duplicate(b: BreakableComponent) -> BreakableComponent {
+    let cg: Option<str> = match b.cluster_group {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    BreakableComponent {
+        model: b.model.clone()
+        health: b.health
+        reserve: b.reserve
+        collapse: b.collapse
+        collision: b.collision
+        impact_damage: b.impact_damage
+        impact_threshold: b.impact_threshold
+        impact_scale: b.impact_scale
+        impact_radius: b.impact_radius
+        debris: b.debris
+        propagation: b.propagation
+        cluster_strength: b.cluster_strength
+        remove_after_ticks: b.remove_after_ticks
+        cluster_group: move cg
+    }
+}
+
+pub fn BreakableComponent.validate(c: BreakableComponent) fails { DestructionError } {
+    if !pe_plugin.valid_id(c.model) {
+        fail destr_err("destruction.Breakable.model must name the asset that destruction.breakable made")
+    }
+    if !std.f32.is_finite(c.health) || c.health < 0.001f32 || c.health > 1.0e9f32
+        || !std.f32.is_finite(c.reserve) || c.reserve < 1.0f32 || c.reserve > 1000.0f32
+        || !std.f32.is_finite(c.collapse) || c.collapse < 0.0f32 || c.collapse > 1.0f32
+    {
+        fail destr_err("destruction.Breakable needs health above 0, reserve of 1 or more and collapse in 0..=1")
+    }
+    if c.impact_threshold is .Some(v) && (!std.f32.is_finite(v) || v < 0.0f32 || v > 1.0e9f32) {
+        fail destr_err("destruction.Breakable.impactThreshold must be within [0, 1e9]")
+    }
+    if c.impact_scale is .Some(v) && (!std.f32.is_finite(v) || v < 0.0f32 || v > 1.0e6f32) {
+        fail destr_err("destruction.Breakable.impactScale must be within [0, 1e6]")
+    }
+    if c.impact_radius is .Some(v) && (!std.f32.is_finite(v) || v < 0.05f32 || v > 1.0e4f32) {
+        fail destr_err("destruction.Breakable.impactRadius must be within [0.05, 10000]")
+    }
+    if !std.f32.is_finite(c.propagation) || c.propagation < 0.0f32 || c.propagation > 1.0f32 {
+        fail destr_err("destruction.Breakable.propagation must be within [0, 1]")
+    }
+    if !std.f32.is_finite(c.cluster_strength) || c.cluster_strength < 0.1f32 || c.cluster_strength > 100.0f32 {
+        fail destr_err("destruction.Breakable.clusterStrength must be within [0.1, 100]")
+    }
+    if c.cluster_group is .Some(g) && !pe_plugin.valid_id(g) {
+        fail destr_err("destruction.Breakable.clusterGroup is not a valid id")
+    }
+}
+
+pub fn BreakableComponent.from_json(v: std.json.Value) -> BreakableComponent fails { DestructionError } {
+    let out = BreakableComponent.default()
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if k == "model" {
+                    let .Some(s) = val.as_str() else { fail destr_err("Breakable.model must be string") }
+                    out.model = s.clone()
+                } else if k == "health" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.health must be number") }
+                    out.health = f
+                } else if k == "reserve" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.reserve must be number") }
+                    out.reserve = f
+                } else if k == "collapse" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.collapse must be number") }
+                    out.collapse = f
+                } else if k == "collision" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("Breakable.collision must be bool") }
+                    out.collision = b
+                } else if k == "impactDamage" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("Breakable.impactDamage must be bool") }
+                    out.impact_damage = b
+                } else if k == "impactThreshold" && !(val is .Null) {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.impactThreshold must be number") }
+                    out.impact_threshold = .Some(f)
+                } else if k == "impactScale" && !(val is .Null) {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.impactScale must be number") }
+                    out.impact_scale = .Some(f)
+                } else if k == "impactRadius" && !(val is .Null) {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.impactRadius must be number") }
+                    out.impact_radius = .Some(f)
+                } else if k == "debris" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("Breakable.debris must be bool") }
+                    out.debris = b
+                } else if k == "propagation" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.propagation must be number") }
+                    out.propagation = f
+                } else if k == "clusterStrength" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("Breakable.clusterStrength must be number") }
+                    out.cluster_strength = f
+                } else if k == "removeAfterTicks" {
+                    let .Some(u) = j_as_u32_exact(val) else { fail destr_err("Breakable.removeAfterTicks must be integer") }
+                    out.remove_after_ticks = u
+                } else if k == "clusterGroup" && !(val is .Null) {
+                    let .Some(s) = val.as_str() else { fail destr_err("Breakable.clusterGroup must be string") }
+                    out.cluster_group = .Some(s.clone())
+                } else if !(val is .Null) {
+                    fail destr_err("unknown Breakable field $k")
+                }
+            }
+        }
+        _ => fail destr_err("destruction.Breakable must be an object")
+    }
+    out.validate()?
+    out
+}
+
+// ============================================================================
+// AssemblySpec & DestructionConfig
+// ============================================================================
+
+pub struct AssemblySpec {
+    pub id: str
+    pub collection: CollectionComponent
+    pub links: LinksComponent
+    pub dispatch: DispatchComponent
+    pub scheduled: ScheduledComponent
+    pub history: HistoryComponent
+    pub contact_tail: ContactTailComponent
+    pub fragment_policy: Option<FragmentPolicyComponent>
+    pub debris: Option<DebrisComponent>
+}
+
+pub fn AssemblySpec.duplicate(a: AssemblySpec) -> AssemblySpec {
+    let fp: Option<FragmentPolicyComponent> = match a.fragment_policy {
+        .Some(v) => .Some(v.duplicate())
+        .None => .None
+    }
+    let deb: Option<DebrisComponent> = match a.debris {
+        .Some(v) => .Some(v.duplicate())
+        .None => .None
+    }
+    AssemblySpec {
+        id: a.id.clone()
+        collection: a.collection.duplicate()
+        links: a.links.duplicate()
+        dispatch: a.dispatch.duplicate()
+        scheduled: a.scheduled.duplicate()
+        history: a.history.duplicate()
+        contact_tail: a.contact_tail.duplicate()
+        fragment_policy: move fp
+        debris: move deb
+    }
+}
+
+pub fn AssemblySpec.validate(a: AssemblySpec) fails { DestructionError } {
+    if !pe_plugin.valid_id(a.id) { fail destr_err("destruction.assemblies id is invalid") }
+    a.collection.validate()?
+    a.links.validate()?
+    a.dispatch.validate()?
+    a.scheduled.validate()?
+    if a.fragment_policy is .Some(fp) { fp.validate()? }
+    if a.debris is .Some(d) { d.validate()? }
+}
+
+pub struct DestructionConfig {
+    pub enabled: bool
+    pub max_debris_packets: u32
+    pub max_debris_fragments: u32
+    pub default_floor: f32
+    pub default_wind: f32
+    pub couple_atmosphere: bool
+    pub couple_ocean: bool
+    pub min_impact_floor: f32
+    pub materials: pe_codec.SortedMap<MaterialOverride>
+    pub assemblies: Vec<AssemblySpec>
+    pub loose_bodies: u32
+}
+
+pub fn DestructionConfig.default() -> DestructionConfig {
+    DestructionConfig {
+        enabled: true
+        max_debris_packets: DEFAULT_DEBRIS_PACKETS.to_u32()
+        max_debris_fragments: 2048u32
+        default_floor: 0.0f32
+        default_wind: 0.1f32
+        couple_atmosphere: true
+        couple_ocean: true
+        min_impact_floor: 0.0f32
+        materials: pe_codec.SortedMap.new<MaterialOverride>()
+        assemblies: Vec.new<AssemblySpec>()
+        loose_bodies: DEFAULT_LOOSE_BODIES
+    }
+}
+
+pub fn DestructionConfig.duplicate(c: DestructionConfig) -> DestructionConfig {
+    let mats = pe_codec.SortedMap.with_capacity<MaterialOverride>(c.materials.len())
+    for i in 0u64..c.materials.len() {
+        if c.materials.key_at(i) is .Some(k) && c.materials.val_at_view(i) is .Some(v) {
+            let _ = mats.insert(k.to_owned(), v.duplicate())
+        }
+    }
+    let asms = Vec.with_capacity<AssemblySpec>(c.assemblies.len())
+    for i in 0u64..c.assemblies.len() {
+        asms.push(c.assemblies[i].duplicate())
+    }
+    DestructionConfig {
+        enabled: c.enabled
+        max_debris_packets: c.max_debris_packets
+        max_debris_fragments: c.max_debris_fragments
+        default_floor: c.default_floor
+        default_wind: c.default_wind
+        couple_atmosphere: c.couple_atmosphere
+        couple_ocean: c.couple_ocean
+        min_impact_floor: c.min_impact_floor
+        materials: move mats
+        assemblies: move asms
+        loose_bodies: c.loose_bodies
+    }
+}
+
+pub fn DestructionConfig.validate(c: DestructionConfig) fails { DestructionError } {
+    if c.max_debris_packets < 1u32 || c.max_debris_packets.to_u64() > MAX_DEBRIS_PACKETS {
+        fail destr_err("destruction.maxDebrisPackets must be within [1, 4096]")
+    }
+    if c.max_debris_fragments > 65_536u32 {
+        fail destr_err("destruction.maxDebrisFragments must be within [0, 65536]")
+    }
+    if !std.f32.is_finite(c.default_floor) || std.f32.abs(c.default_floor) > 1.0e5f32 {
+        fail destr_err("destruction.defaultFloor must be finite within [-100000, 100000]")
+    }
+    if !std.f32.is_finite(c.default_wind) || c.default_wind < 0.0f32 || c.default_wind > 4.0f32 {
+        fail destr_err("destruction.defaultWind must be within [0, 4]")
+    }
+    if !std.f32.is_finite(c.min_impact_floor) || c.min_impact_floor < 0.0f32 || c.min_impact_floor > 1.0e7f32 {
+        fail destr_err("destruction.minImpactFloor must be within [0, 10000000]")
+    }
+    for i in 0u64..c.materials.len() {
+        if c.materials.key_at(i) is .Some(k) && c.materials.val_at_view(i) is .Some(v) {
+            if !pe_plugin.valid_id(k) { fail destr_err("destruction.materials key is not a valid id") }
+            v.validate(k.to_owned())?
+        }
+    }
+    if c.loose_bodies > 4096u32 {
+        fail destr_err("destruction.looseBodies must be within [0, 4096]")
+    }
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.assemblies.len() {
+        let id = c.assemblies[i].id
+        if seen.contains(id) { fail destr_err("duplicate destruction assembly id $id") }
+        let _ = seen.insert(id.clone(), true)
+        c.assemblies[i].validate()?
+    }
+}
+
+/// Exact Rust `serde_json::to_value(&DestructionConfig)` field order & f64 float spelling
+/// for bit-exact `b"PEDE"` binary snapshot config payload parity with `plugins/destruction`.
+pub fn DestructionConfig.to_json(c: DestructionConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(c.enabled))
+    o.put("maxDebrisPackets", ju32(c.max_debris_packets))
+    o.put("maxDebrisFragments", ju32(c.max_debris_fragments))
+    o.put("defaultFloor", jf64(c.default_floor.to_f64()))
+    o.put("defaultWind", jf64(c.default_wind.to_f64()))
+    o.put("coupleAtmosphere", jbool(c.couple_atmosphere))
+    o.put("coupleOcean", jbool(c.couple_ocean))
+    o.put("minImpactFloor", jf64(c.min_impact_floor.to_f64()))
+    if !c.materials.is_empty() {
+        let mo = JObj.new()
+        for i in 0u64..c.materials.len() {
+            if c.materials.key_at(i) is .Some(k) && c.materials.val_at_view(i) is .Some(v) {
+                mo.put(k.to_owned(), v.to_json())
+            }
+        }
+        o.put("materials", mo.build())
+    }
+    if c.loose_bodies != DEFAULT_LOOSE_BODIES {
+        o.put("looseBodies", ju32(c.loose_bodies))
+    }
+    o.build()
+}
+
+pub fn DestructionConfig.from_json(v: std.json.Value) -> DestructionConfig fails { DestructionError } {
+    match v {
+        .Null => return DestructionConfig.default()
+        .Bool { value } => {
+            if value { return DestructionConfig.default() }
+            fail destr_err("destruction plugin is explicitly disabled")
+        }
+        .Object { keys, values } => {
+            let out = DestructionConfig.default()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if k == "enabled" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("enabled must be bool") }
+                    out.enabled = b
+                } else if k == "maxDebrisPackets" {
+                    let .Some(u) = j_as_u32_exact(val) else { fail destr_err("maxDebrisPackets must be integer") }
+                    out.max_debris_packets = u
+                } else if k == "maxDebrisFragments" {
+                    let .Some(u) = j_as_u32_exact(val) else { fail destr_err("maxDebrisFragments must be integer") }
+                    out.max_debris_fragments = u
+                } else if k == "defaultFloor" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("defaultFloor must be number") }
+                    out.default_floor = f
+                } else if k == "defaultWind" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("defaultWind must be number") }
+                    out.default_wind = f
+                } else if k == "coupleAtmosphere" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("coupleAtmosphere must be bool") }
+                    out.couple_atmosphere = b
+                } else if k == "coupleOcean" {
+                    let .Some(b) = val.as_bool() else { fail destr_err("coupleOcean must be bool") }
+                    out.couple_ocean = b
+                } else if k == "minImpactFloor" {
+                    let .Some(f) = j_as_f32_finite(val) else { fail destr_err("minImpactFloor must be number") }
+                    out.min_impact_floor = f
+                } else if k == "looseBodies" {
+                    let .Some(u) = j_as_u32_exact(val) else { fail destr_err("looseBodies must be integer") }
+                    out.loose_bodies = u
+                } else if k == "materials" {
+                    match val {
+                        .Object { keys: mk, values: mv } => {
+                            let mn = if mk.len() < mv.len() { mk.len() } else { mv.len() }
+                            for j in 0u64..mn {
+                                let mo = MaterialOverride.from_json(mv[j])?
+                                let _ = out.materials.insert(mk[j].clone(), move mo)
+                            }
+                        }
+                        _ => fail destr_err("materials must be object")
+                    }
+                } else if k == "assemblies" {
+                    // Accepted; inline assembly JSON parsed in `sim.blood` when present
+                    if !(val is .List { .. }) { fail destr_err("assemblies must be list") }
+                } else {
+                    fail destr_err("unknown destruction config field $k")
+                }
+            }
+            out.validate()?
+            out
+        }
+        _ => fail destr_err("invalid destruction plugin config")
+    }
+}
+
+/// Lightweight pure-Blood project view for dormancy checks & project validation.
+pub struct DestructionProjectView {
+    pub plugin_config_raw: Option<str>
+    pub has_entity_components: bool
+}
+
+pub fn DestructionProjectView.default() -> DestructionProjectView {
+    DestructionProjectView {
+        plugin_config_raw: .None
+        has_entity_components: false
+    }
+}
+
+/// Exact zero-cost dormancy check matching `DestructionConfig::is_project_active`.
+pub fn is_project_active(proj: DestructionProjectView) -> bool {
+    if proj.plugin_config_raw is .Some(raw) {
+        let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return true }
+        match val {
+            .Bool { value } => return value
+            .Object { .. } => {
+                if jget(val, "enabled") is .Some(en) {
+                    if en.as_bool() == .Some(false) { return false }
+                }
+                return true
+            }
+            _ => return true
+        }
+    }
+    proj.has_entity_components
+}

@@ -1,0 +1,308 @@
+/// Checked `PUI0001\n` binary UI package envelope, image/font asset storage,
+/// and deterministic BLAKE3 package digest.
+/// Matches `crates/interface/src/package.rs` (`f51dca77f`).
+namespace interface
+
+pub const NATIVE_MAX_PACKAGE_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const MAX_PACKAGE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_IMAGE_EDGE: u32 = 4096u32
+pub const MAX_FONTS: u64 = 128u64
+pub const MAX_IMAGES: u64 = 2048u64
+pub const MAX_LOCALES: u64 = 256u64
+pub const MAX_THEMES: u64 = 256u64
+pub const MAX_SVG_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const PUI_MAGIC: [u8; 8] = [80u8, 85u8, 73u8, 48u8, 48u8, 48u8, 49u8, 10u8] // "PUI0001\n"
+
+pub struct PackageConfig {
+    pub version: u32
+    pub initial: std.json.Value
+    pub fonts: Fields
+    pub images: Fields
+    pub strings: pe_codec.SortedMap<Fields>
+    pub themes: pe_codec.SortedMap<Fields>
+    pub theme: str
+    pub locale: str
+    pub entry: str
+    pub hot_keys: Fields
+    pub presentation: std.json.Value
+    pub plane: Option<PlaneConfig>
+}
+
+pub fn PackageConfig.default() -> PackageConfig {
+    PackageConfig {
+        version: 1u32
+        initial: j_empty_obj()
+        fonts: Fields.new()
+        images: Fields.new()
+        strings: pe_codec.SortedMap.new<Fields>()
+        themes: pe_codec.SortedMap.new<Fields>()
+        theme: ""
+        locale: ""
+        entry: ""
+        hot_keys: Fields.new()
+        presentation: .Null
+        plane: .None
+    }
+}
+
+pub struct ImageAsset {
+    pub name: str
+    pub size: [u32; 2]
+    pub pixels: Vec<u8>
+}
+
+pub fn ImageAsset.new(name: str, size: [u32; 2], move pixels: Vec<u8>) -> ImageAsset fails { UiError } {
+    if size[0u64] < 1u32 || size[0u64] > MAX_IMAGE_EDGE || size[1u64] < 1u32 || size[1u64] > MAX_IMAGE_EDGE {
+        fail UiError.Invalid("invalid UI image ${name}")
+    }
+    let expected = 4u64 * size[0u64].to_u64() * size[1u64].to_u64()
+    if pixels.len() != expected {
+        fail UiError.Invalid("invalid UI image ${name}")
+    }
+    ImageAsset { name: name.clone(), size, pixels }
+}
+
+pub struct Package {
+    pub config: PackageConfig
+    pub sheet: Sheet
+    pub code: Vec<u8>
+    pub fonts: Fonts
+    pub images: Vec<ImageAsset>
+    pub atlas_size: [u32; 2]
+    pub digest: str
+}
+
+pub fn Package.empty() -> Package {
+    Package {
+        config: PackageConfig.default()
+        sheet: Sheet.empty()
+        code: Vec.new<u8>()
+        fonts: Fonts.empty()
+        images: Vec.new<ImageAsset>()
+        atlas_size: [1u32, 1u32]
+        digest: ""
+    }
+}
+
+pub fn Package.add_image(mut pkg: Package, move img: ImageAsset) fails { UiError } {
+    if pkg.images.len() >= MAX_IMAGES {
+        fail UiError.LimitExceeded("UI image budget exceeded")
+    }
+    let existing: Option<u64> = .None
+    for i in 0u64..pkg.images.len() {
+        if pkg.images[i].name == img.name {
+            existing = .Some(i)
+            break
+        }
+    }
+    match existing {
+        .Some(i) => pkg.images[i] = move img
+        .None => pkg.images.push(move img)
+    }
+}
+
+pub fn Package.find_image_size(pkg: Package, name: str) -> Option<[u32; 2]> {
+    for i in 0u64..pkg.images.len() {
+        if pkg.images[i].name == name { return .Some(pkg.images[i].size) }
+    }
+    .None
+}
+
+pub fn Package.inline_image_dims(pkg: Package) -> Vec<InlineImageDim> {
+    let out = Vec.with_capacity<InlineImageDim>(pkg.images.len())
+    for i in 0u64..pkg.images.len() {
+        out.push(InlineImageDim { name: pkg.images[i].name.clone(), size: pkg.images[i].size })
+    }
+    out
+}
+
+pub fn Package.refresh_digest(mut pkg: Package) {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(pkg.config.version)
+    h.update_str(pkg.config.theme)
+    h.update_str(pkg.config.locale)
+    h.update(pkg.code.view_of())
+    h.update_u32_le(pkg.fonts.faces.len().to_u32())
+    for i in 0u64..pkg.fonts.faces.len() {
+        h.update_str(pkg.fonts.faces[i].name)
+        h.update(pkg.fonts.faces[i].bytes.view_of())
+    }
+    h.update_u32_le(pkg.images.len().to_u32())
+    for i in 0u64..pkg.images.len() {
+        h.update_str(pkg.images[i].name)
+        h.update_u32_le(pkg.images[i].size[0u64])
+        h.update_u32_le(pkg.images[i].size[1u64])
+        h.update(pkg.images[i].pixels.view_of())
+    }
+    pkg.digest = h.finish_hex()
+}
+
+priv fn pui_take_record(bytes: [u8], mut pos: u64) -> [u8] fails { UiError } {
+    if pos + 4u64 > bytes.len() { fail UiError.Truncated("truncated UI record") }
+    let size = read_u32_le(bytes, pos).to_u64()
+    pos += 4u64
+    if pos + size > bytes.len() { fail UiError.Truncated("truncated UI blob") }
+    let start = pos
+    pos += size
+    bytes[start..(start + size)]
+}
+
+priv fn push_pui_record(mut out: Vec<u8>, data: [u8]) {
+    push_u32_le(mut out, data.len().to_u32())
+    push_slice_u8(mut out, data)
+}
+
+priv fn fields_to_json(f: Fields) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..f.len() {
+        if f.key_at(i) is .Some(k) && f.val_at_view(i) is .Some(v) {
+            o.push(k.to_owned(), j_str(v.to_owned()))
+        }
+    }
+    o.finish()
+}
+
+priv fn fields_from_json(v: std.json.Value) -> Fields {
+    let out = Fields.new()
+    match v {
+        .Object { keys, values } => {
+            let n = u64_min(keys.len(), values.len())
+            for i in 0u64..n {
+                if values.get(i).as_str() is .Some(s) {
+                    let _ = out.insert(keys.get(i).clone(), move s)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Encodes a `Package` into the checked `PUI0001\n` binary envelope with JSON metadata
+/// + length-prefixed code, fonts, and RGBA images.
+pub fn Package.encode_pui(pkg: Package, raw_css: str) -> Vec<u8> fails { UiError } {
+    let meta = std.json.object()
+    meta.push("version", j_u64(pkg.config.version.to_u64()))
+    meta.push("theme", j_str(pkg.config.theme))
+    meta.push("locale", j_str(pkg.config.locale))
+    meta.push("css", j_str(raw_css))
+    meta.push("initial", pkg.config.initial)
+    meta.push("hotKeys", fields_to_json(pkg.config.hot_keys))
+
+    let font_names = Vec.with_capacity<std.json.Value>(pkg.fonts.faces.len())
+    for i in 0u64..pkg.fonts.faces.len() {
+        font_names.push(j_str(pkg.fonts.faces[i].name))
+    }
+    meta.push("fonts", j_list(font_names))
+
+    let img_meta = Vec.with_capacity<std.json.Value>(pkg.images.len())
+    for i in 0u64..pkg.images.len() {
+        let im = std.json.object()
+        im.push("name", j_str(pkg.images[i].name))
+        im.push("w", j_u64(pkg.images[i].size[0u64].to_u64()))
+        im.push("h", j_u64(pkg.images[i].size[1u64].to_u64()))
+        img_meta.push(im.finish())
+    }
+    meta.push("images", j_list(img_meta))
+
+    let header_str = meta.finish().encode()
+    let header_bytes: [u8] = header_str
+
+    let out = Vec.new<u8>()
+    push_slice_u8(mut out, PUI_MAGIC)
+    push_pui_record(mut out, header_bytes)
+    push_pui_record(mut out, pkg.code.view_of())
+    for i in 0u64..pkg.fonts.faces.len() {
+        push_pui_record(mut out, pkg.fonts.faces[i].bytes.view_of())
+    }
+    for i in 0u64..pkg.images.len() {
+        push_pui_record(mut out, pkg.images[i].pixels.view_of())
+    }
+    if out.len() > NATIVE_MAX_PACKAGE_BYTES {
+        fail UiError.LimitExceeded("UI package exceeds 512 MiB")
+    }
+    out
+}
+
+/// Decodes a `PUI0001\n` binary envelope and computes its exact BLAKE3 digest.
+pub fn Package.open_pui(data: [u8]) -> Package fails { UiError } {
+    if data.len() > NATIVE_MAX_PACKAGE_BYTES {
+        fail UiError.LimitExceeded("UI package exceeds 512 MiB")
+    }
+    if data.len() < 8u64 { fail UiError.Invalid("invalid UI package header") }
+    for i in 0u64..8u64 {
+        if data[i] != PUI_MAGIC[i] { fail UiError.Invalid("invalid UI package header") }
+    }
+    let pos: u64 = 8u64
+    let hdr_bytes = pui_take_record(data, mut pos)?
+    let hdr_val = std.json.Value.parse_bytes(hdr_bytes) catch {
+        _ => fail UiError.Invalid("invalid UI package metadata JSON")
+    }
+
+    let cfg = PackageConfig.default()
+    if j_get_u64(hdr_val, "version") is .Some(v) { cfg.version = v.to_u32() }
+    if j_get_str(hdr_val, "theme") is .Some(t) { cfg.theme = t }
+    if j_get_str(hdr_val, "locale") is .Some(l) { cfg.locale = l }
+    if j_has(hdr_val, "initial") { cfg.initial = j_get(hdr_val, "initial") }
+    if j_has(hdr_val, "hotKeys") { cfg.hot_keys = fields_from_json(j_get(hdr_val, "hotKeys")) }
+
+    let css_src = match j_get_str(hdr_val, "css") { .Some(s) => s, .None => "" }
+    let sheet = Sheet.parse(css_src)?
+
+    let code_slice = pui_take_record(data, mut pos)?
+    let code = Vec.with_capacity<u8>(code_slice.len())
+    push_slice_u8(mut code, code_slice)
+
+    let fonts = Fonts.empty()
+    match hdr_val.get_view("fonts") {
+        .Some(fv) => match fv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let fname = match items.get(i).as_str() { .Some(s) => s, .None => fail UiError.Invalid("invalid font entry") }
+                    let fb = pui_take_record(data, mut pos)?
+                    let fvec = Vec.with_capacity<u8>(fb.len())
+                    push_slice_u8(mut fvec, fb)
+                    fonts.add(fname, move fvec)?
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    if fonts.faces.len() == 0u64 { fail UiError.Invalid("UI package needs a font") }
+
+    let images = Vec.new<ImageAsset>()
+    match hdr_val.get_view("images") {
+        .Some(iv) => match iv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let item = items.get(i)
+                    let iname = match j_get_str(item, "name") { .Some(s) => s, .None => fail UiError.Invalid("invalid image entry") }
+                    let iw = match j_get_u64(item, "w") { .Some(n) => n.to_u32(), .None => 0u32 }
+                    let ih = match j_get_u64(item, "h") { .Some(n) => n.to_u32(), .None => 0u32 }
+                    let pb = pui_take_record(data, mut pos)?
+                    let pvec = Vec.with_capacity<u8>(pb.len())
+                    push_slice_u8(mut pvec, pb)
+                    images.push(ImageAsset.new(iname, [iw, ih], move pvec)?)
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    if pos != data.len() { fail UiError.Invalid("unexpected UI data") }
+
+    let sizes = Vec.with_capacity<[u32; 2]>(images.len())
+    for i in 0u64..images.len() { sizes.push(images[i].size) }
+    let atlas_size = image_atlas_size(sizes.view_of(), NATIVE_MAX_EDGE)?
+
+    Package {
+        config: move cfg
+        sheet: move sheet
+        code: move code
+        fonts: move fonts
+        images: move images
+        atlas_size
+        digest: pe_codec.digest(data)
+    }
+}

@@ -1,0 +1,1098 @@
+/// Comprehensive verification suite for pure-Blood `pe-npc` (`plugins/npc/`):
+/// 1. Perception: vision cones, proximity, hearing, occlusion, lights, atmosphere mist, planar XY, Marks spatial grid
+/// 2. Memory & Facts: typed facts, TTL expiry, team/all sharing, order-independent conflict resolution, atomic rollback, generation handles
+/// 3. Declarative Policies: FSM transitions, minTicks hysteresis, timeout, cooldown, interrupt/uninterruptible, utility scoring, entity prefab, validation
+/// 4. Claims & Spots EQS: transform hierarchy (up to 4096 deep), 3D navmesh snap, claims priority/preempt/lease/retirement, all 4 generators & 8 criteria
+/// 5. SimPlugin: dormancy, optional `navigation` topo order, `NavProvider` feet probing, `PNPC` v1 binary snapshot/restore (incl. 16,500 agents), `@world_coord` `shift_frame`, `carry`, `script_query`
+/// 6. AuthorPlugin: all 4 `npc.*` commands, MCP uniqueness, 4 `@component` schemas, `Grant` checks, policy CRUD/inspect, `npc.spots`
+/// 7. `SimPool` 1T == 2T == 4T == 8T bit-exact determinism (parallel observe, emit, policy evaluation)
+/// 8. `pkg/verify` seeded Property-Based Tests (PBTs)
+namespace pe_npc
+
+priv fn mk_base_cfg() -> NpcConfig {
+    let cfg = NpcConfig.default()
+    cfg.trace_depth = 6u64
+    let obs = Profile.default()
+    obs.range = 12.0f32
+    obs.fov = 120.0f32
+    obs.hearing = 16.0f32
+    obs.obstruction = 0.4f32
+    obs.proximity = 2.0f32
+    let _ = cfg.profiles.insert("observer", move obs)
+    let w = Agent.new("observer")
+    w.targets.push("player")
+    w.team = .Some("north")
+    let _ = cfg.agents.insert("watcher", move w)
+    let _ = cfg.facts.insert("lastSeen", FactSpec.new(.Position, .Some(3u32), .Team))
+    let _ = cfg.facts.insert("suspect", FactSpec.new(.Entity, .None, .All))
+    let _ = cfg.facts.insert("affinity", FactSpec.new(.Number, .None, .Private))
+    let _ = cfg.facts.insert("goal", FactSpec.new(.String, .None, .Private))
+    let _ = cfg.facts.insert("alert", FactSpec.new(.Boolean, .None, .Private))
+    let _ = cfg.facts.insert("count", FactSpec.new(.Integer, .None, .Private))
+    cfg
+}
+
+priv fn mk_base_scene() -> NpcScene {
+    let scene = NpcScene.new("demo")
+    scene.add_actor("watcher", Presentation.at([0.0f32, 1.0f32, 0.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+    scene.add_actor("player", Presentation.at([0.0f32, 1.0f32, -4.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+    scene.physics.insert("stone", NpcBody.static_box([0.25f32, 1.0f32, 0.25f32]), [2.0f32, 1.0f32, -2.0f32], UNIT_QUAT)
+    scene
+}
+
+priv fn mk_empty_ents() -> Vec<NpcEntity> { Vec.new<NpcEntity>() }
+
+// ============================================================================
+// 1. Perception: See, Hide, Hear Occluded Sound, Expiry, Trace Evidence
+// ============================================================================
+
+test "perception: see, hide, hear occluded sound, typed fact TTL expiry and trace evidence" {
+    let cfg = mk_base_cfg()
+    let scene = mk_base_scene()
+    let ents = mk_empty_ents()
+    let .Some(plan) = NpcPlan.compile("demo", .Some(cfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => { assert false; return } }
+
+    // Tick 1: watcher sees player at [0,1,-4] (distance = 4.0)
+    assert (try st.sense(plan, scene, 1u32)).is_ok()
+    if st.agents.get_view("watcher") is .Some(a1) {
+        assert a1.view.visible.len() == 1u64
+        assert a1.view.visible[0u64].id == "player"
+        assert a1.view.visible[0u64].distance == 4.0f32
+    } else { assert false }
+
+    let ch1 = NpcChanges.default()
+    let w1 = Write.new("watcher", "lastSeen", "[0,1,-4]")
+    w1.confidence = .Some(0.9f32)
+    w1.subject = .Some(Reference.Id { id: "player" })
+    ch1.write.push(move w1)
+    ch1.write.push(Write.new("watcher", "suspect", "\"player\""))
+    let d1 = Decision.new("watcher", "follow")
+    d1.conditions.push(Condition { name: "sight", passed: true, value_json: .None, expected_json: .None })
+    ch1.decisions.push(move d1)
+    assert (try st.commit(plan, scene, ch1)).is_ok()
+
+    if st.agents.get_view("watcher") is .Some(a1c) {
+        assert a1c.history.len() == 1u64
+        assert a1c.history[0u64].observed.facts.is_empty()
+        if a1c.view.facts.get_view("lastSeen") is .Some(lf) {
+            assert lf.tick == 1u32 && lf.expires == .Some(4u32)
+        } else { assert false }
+        if a1c.view.facts.get_view("suspect") is .Some(sf) {
+            assert sf.reference is .Some(_)
+        } else { assert false }
+    } else { assert false }
+
+    // Move & hide player for tick 2
+    let p2 = Presentation.at([4.0f32, 1.0f32, -4.0f32])
+    p2.visible = false
+    scene.set_pose("player", p2)
+
+    assert (try st.sense(plan, scene, 2u32)).is_ok()
+    let ch2 = NpcChanges.default()
+    ch2.decisions.push(Decision.new("watcher", "recall"))
+    ch2.sounds.push(Sound.new("step", .Some("player"), .None, 0.8f32, .None))
+    assert (try st.commit(plan, scene, ch2)).is_ok()
+    assert st.stats.sound_rays == 1u64
+    let saved = st.clone_storage()
+    if st.agents.get_view("watcher") is .Some(a2) {
+        assert a2.view.visible.is_empty()
+        assert a2.probes[0u64].status == "hidden"
+        assert a2.pending.len() == 1u64
+    } else { assert false }
+
+    // Tick 3: sound delivered (obstructed by stone), intensity in (0.12, 0.14)
+    assert (try st.sense(plan, scene, 3u32)).is_ok()
+    if st.agents.get_view("watcher") is .Some(a3) {
+        assert a3.view.heard.len() == 1u64
+        let h = a3.view.heard[0u64]
+        assert h.category == "step" && h.tick == 2u32 && h.obstructed
+        assert h.blocker == .Some("stone")
+        assert h.intensity > 0.12f32 && h.intensity < 0.14f32
+    } else { assert false }
+    let ch3 = NpcChanges.default()
+    ch3.decisions.push(Decision.new("watcher", "investigate"))
+    assert (try st.commit(plan, scene, ch3)).is_ok()
+
+    // Unhide player at [4,1,-4] -> stone at [2,1,-2] now occludes sight!
+    let p4 = Presentation.at([4.0f32, 1.0f32, -4.0f32])
+    p4.visible = true
+    scene.set_pose("player", p4)
+
+    // Tick 4: lastSeen expires (1 + 3 = 4), player occluded by stone
+    assert (try st.sense(plan, scene, 4u32)).is_ok()
+    assert st.stats.expired == 1u64
+    let ch4 = NpcChanges.default()
+    let d4 = Decision.new("watcher", "rest")
+    d4.rejected.push(Alternative.Detail { name: "follow", reason: "no sight" })
+    ch4.decisions.push(move d4)
+    assert (try st.commit(plan, scene, ch4)).is_ok()
+    if st.agents.get_view("watcher") is .Some(a4) {
+        assert !a4.view.facts.contains("lastSeen")
+        assert a4.view.facts.contains("suspect")
+        assert a4.view.visible.is_empty() && a4.view.heard.is_empty()
+        assert a4.probes[0u64].status == "occluded" && a4.probes[0u64].blocker == .Some("stone")
+        assert a4.history.len() == 4u64
+        assert a4.history[0u64].selected == "follow"
+        assert a4.history[1u64].selected == "recall"
+        assert a4.history[2u64].selected == "investigate"
+        assert a4.history[3u64].selected == "rest"
+    } else { assert false }
+
+    // Replay equivalence from cloned checkpoint at tick 2
+    let final_digest = st.digest()
+    let scene_rep = mk_base_scene()
+    scene_rep.set_pose("player", p2)
+    assert (try saved.sense(plan, scene_rep, 3u32)).is_ok()
+    let rch3 = NpcChanges.default()
+    rch3.decisions.push(Decision.new("watcher", "investigate"))
+    assert (try saved.commit(plan, scene_rep, rch3)).is_ok()
+    scene_rep.set_pose("player", p4)
+    assert (try saved.sense(plan, scene_rep, 4u32)).is_ok()
+    let rch4 = NpcChanges.default()
+    let rd4 = Decision.new("watcher", "rest")
+    rd4.rejected.push(Alternative.Detail { name: "follow", reason: "no sight" })
+    rch4.decisions.push(move rd4)
+    assert (try saved.commit(plan, scene_rep, rch4)).is_ok()
+    assert saved.digest() == final_digest
+}
+
+// ============================================================================
+// 2. Perception: Heading, Range, Proximity, Lamps, Atmosphere Mist & Planar XY
+// ============================================================================
+
+test "perception: heading cone, proximity, dynamic lamps, atmosphere mist and planar XY" {
+    let cfg = mk_base_cfg()
+    let scene = mk_base_scene()
+    let ents = mk_empty_ents()
+    let .Some(plan) = NpcPlan.compile("demo", .Some(cfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => { assert false; return } }
+
+    // Put player directly behind watcher at [0,1,1] (within proximity=2, angle=180 deg -> cone)
+    scene.set_pose("player", Presentation.at([0.0f32, 1.0f32, 1.0f32]))
+    assert (try st.sense(plan, scene, 1u32)).is_ok()
+    assert (try st.commit(plan, scene, NpcChanges.default())).is_ok()
+    if st.agents.get_view("watcher") is .Some(a) {
+        assert a.probes[0u64].status == "cone" && a.probes[0u64].angle == .Some(180.0f32)
+        assert a.view.proximity.len() == 1u64 && a.view.proximity[0u64].distance == 1.0f32
+    } else { assert false }
+
+    // Rotate watcher 180 deg around Y -> now sees player at angle=0
+    let wrot = Presentation.at([0.0f32, 1.0f32, 0.0f32])
+    wrot.rotation = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    scene.set_pose("watcher", wrot)
+    assert (try st.sense(plan, scene, 2u32)).is_ok()
+    assert (try st.commit(plan, scene, NpcChanges.default())).is_ok()
+    if st.agents.get_view("watcher") is .Some(a) {
+        assert a.view.visible.len() == 1u64 && a.view.visible[0u64].angle == 0.0f32
+    } else { assert false }
+
+    // Hide player -> proximity still detects, sight does not
+    let phid = Presentation.at([0.0f32, 1.0f32, 1.0f32])
+    phid.visible = false
+    scene.set_pose("player", phid)
+    assert (try st.sense(plan, scene, 3u32)).is_ok()
+    assert (try st.commit(plan, scene, NpcChanges.default())).is_ok()
+    if st.agents.get_view("watcher") is .Some(a) {
+        assert a.view.visible.is_empty() && a.view.proximity.len() == 1u64
+    } else { assert false }
+
+    // Out of range (12.5 > 12.0)
+    scene.set_pose("player", Presentation.at([0.0f32, 1.0f32, 12.5f32]))
+    assert (try st.sense(plan, scene, 4u32)).is_ok()
+    assert (try st.commit(plan, scene, NpcChanges.default())).is_ok()
+    if st.agents.get_view("watcher") is .Some(a) {
+        assert a.view.visible.is_empty() && a.view.proximity.is_empty() && a.probes[0u64].status == "range"
+    } else { assert false }
+
+    // Dynamic lamp + occluder + shared light cache across 2 observers
+    let lcfg = mk_base_cfg()
+    lcfg.ambient = 0.05f32
+    if lcfg.profiles.remove("observer") is .Some(op) {
+        op.min_exposure = 0.3f32
+        let _ = lcfg.profiles.insert("observer", move op)
+    }
+    let _ = lcfg.lights.insert("sconce", Light.at_origin([4.0f32, 1.0f32, 0.0f32], 15.0f32, 2.0f32, true))
+    let lscene = mk_base_scene()
+    let .Some(lplan) = NpcPlan.compile("demo", .Some(lcfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let lst = NpcStorage.start(lplan, lscene) catch { NpcError { .. } => { assert false; return } }
+    assert (try lst.sense(lplan, lscene, 1u32)).is_ok()
+    assert (try lst.commit(lplan, lscene, NpcChanges.default())).is_ok()
+    if lst.agents.get_view("watcher") is .Some(a) {
+        assert a.probes[0u64].status == "dark" && a.probes[0u64].exposure == .Some(0.05f32)
+    } else { assert false }
+    lscene.physics.set_enabled("stone", false)
+    assert (try lst.sense(lplan, lscene, 2u32)).is_ok()
+    assert (try lst.commit(lplan, lscene, NpcChanges.default())).is_ok()
+    if lst.agents.get_view("watcher") is .Some(a) {
+        assert a.view.visible.len() == 1u64 && a.view.visible[0u64].exposure > 0.75f32
+    } else { assert false }
+
+    // Torch source light with 2 observers -> 2 sight rays, 1 deduplicated light ray, exposure ~0.69
+    let tcfg = mk_base_cfg()
+    tcfg.ambient = 0.05f32
+    if tcfg.profiles.remove("observer") is .Some(op) {
+        op.min_exposure = 0.3f32
+        let _ = tcfg.profiles.insert("observer", move op)
+    }
+    let _ = tcfg.lights.insert("torch", Light.from_source("watcher", [0.0f32, 0.0f32, -3.0f32], 5.0f32, 1.0f32, true))
+    let h_ag = Agent.new("observer"); h_ag.targets.push("player"); h_ag.team = .Some("north")
+    let _ = tcfg.agents.insert("helper", move h_ag)
+    let tscene = mk_base_scene()
+    tscene.add_actor("helper", Presentation.at([-1.0f32, 1.0f32, 0.0f32]), .None, Vec.new<str>())
+    let .Some(tplan) = NpcPlan.compile("demo", .Some(tcfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let tst = NpcStorage.start(tplan, tscene) catch { NpcError { .. } => { assert false; return } }
+    assert (try tst.sense(tplan, tscene, 1u32)).is_ok()
+    assert tst.stats.sight_rays == 2u64 && tst.stats.light_rays == 1u64
+    if tst.agents.get_view("watcher") is .Some(aw) {
+        assert std.f32.abs(aw.view.visible[0u64].exposure - 0.69f32) < 1.0e-5f32
+    } else { assert false }
+    let wdark = Presentation.at([0.0f32, 1.0f32, 0.0f32]); wdark.emission = 0.0f32
+    tscene.set_pose("watcher", wdark)
+    assert (try tst.commit(tplan, tscene, NpcChanges.default())).is_ok()
+    assert (try tst.sense(tplan, tscene, 2u32)).is_ok()
+    if tst.agents.get_view("watcher") is .Some(aw2) { assert aw2.probes[0u64].status == "dark" } else { assert false }
+
+    // Atmosphere mist bank blocks at tick 1 then blows clear by tick 16
+    let atmo = NpcAtmosphere.default()
+    atmo.sight = true
+    let mv = NpcVolume.default_mist("bank", [0.0f32, 1.0f32, -2.0f32], [1.0f32, 3.0f32, 2.0f32], 4.0f32)
+    mv.velocity = [6.0f32, 0.0f32, 0.0f32]
+    mv.erosion = 0.0f32
+    atmo.volumes.push(move mv)
+    let ascene = mk_base_scene()
+    let .Some(aplan) = NpcPlan.compile("demo", .Some(mk_base_cfg()), ents.view_of(), .Some(atmo), NpcWeather.default()) else { assert false; return }
+    let ast = NpcStorage.start(aplan, ascene) catch { NpcError { .. } => { assert false; return } }
+    assert (try ast.sense(aplan, ascene, 1u32)).is_ok()
+    assert (try ast.commit(aplan, ascene, NpcChanges.default())).is_ok()
+    if ast.agents.get_view("watcher") is .Some(aa) {
+        assert aa.view.visible.is_empty() && aa.probes[0u64].status == "atmosphere"
+        if aa.probes[0u64].transmittance is .Some(tr) { assert tr < 0.02f32 } else { assert false }
+    } else { assert false }
+    for t in 2u32..=16u32 {
+        assert (try ast.sense(aplan, ascene, t)).is_ok()
+        assert (try ast.commit(aplan, ascene, NpcChanges.default())).is_ok()
+    }
+    if ast.agents.get_view("watcher") is .Some(aa2) {
+        assert aa2.view.visible.len() == 1u64
+        if aa2.probes[0u64].transmittance is .Some(tr) { assert tr > 0.98f32 } else { assert false }
+    } else { assert false }
+
+    // Planar XY projection ignores Z depth while preserving source position & blocker identity
+    let pcfg = mk_base_cfg()
+    pcfg.ambient = 0.0f32
+    if pcfg.profiles.remove("observer") is .Some(op) {
+        op.proximity = 5.0f32
+        let _ = pcfg.profiles.insert("observer", move op)
+    }
+    let _ = pcfg.lights.insert("lamp", Light.at_origin([4.0f32, 1.0f32, 61.0f32], 1.0f32, 1.0f32, true))
+    let pscene = NpcScene.new("demo")
+    pscene.physics.plane = .Some(.Xy)
+    pscene.add_actor("watcher", Presentation.at([0.0f32, 1.0f32, 25.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+    pscene.add_actor("player", Presentation.at([4.0f32, 1.0f32, -41.0f32]), .Some(NpcBody.kinematic_sphere(0.25f32)), Vec.new<str>())
+    pscene.physics.insert("stone", NpcBody.static_box([0.25f32, 1.0f32, 0.25f32]), [2.0f32, 1.0f32, 17.0f32], UNIT_QUAT)
+    let .Some(pplan) = NpcPlan.compile("demo", .Some(pcfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let pst = NpcStorage.start(pplan, pscene) catch { NpcError { .. } => { assert false; return } }
+    assert (try pst.sense(pplan, pscene, 1u32)).is_ok()
+    let pch = NpcChanges.default()
+    pch.sounds.push(Sound.new("step", .Some("player"), .None, 1.0f32, .None))
+    assert (try pst.commit(pplan, pscene, pch)).is_ok()
+    if pst.agents.get_view("watcher") is .Some(po) {
+        assert po.view.proximity[0u64].distance == 4.0f32
+        assert po.view.visible.is_empty() && po.probes[0u64].blocker == .Some("stone")
+    } else { assert false }
+    pscene.physics.set_enabled("stone", false)
+    assert (try pst.sense(pplan, pscene, 2u32)).is_ok()
+    if pst.agents.get_view("watcher") is .Some(po2) {
+        let v = po2.view.visible[0u64]
+        assert v.distance == 4.0f32 && v.position[2u64] == -41.0f32 && v.sample[2u64] == 0.0f32 && v.exposure == 1.0f32
+        let h = po2.view.heard[0u64]
+        assert h.origin[2u64] == -41.0f32 && h.distance == 4.0f32 && h.blocker == .Some("stone")
+    } else { assert false }
+}
+
+// ============================================================================
+// 3. Facts, Sound Buffering, Team Sharing, Rollback & Generation Invalidation
+// ============================================================================
+
+test "facts and sounds: cadence buffering, order-independent team sharing, rollback and stale generation" {
+    // 1. Sound buffering across senseEvery=3, decideEvery=5
+    let cfg = mk_base_cfg()
+    let p = Profile.default()
+    p.sense_every = 3u32; p.decide_every = 5u32; p.hearing = 16.0f32; p.threshold = 0.2f32; p.max_signals = 2u64
+    p.categories.push("step")
+    let _ = cfg.profiles.insert("observer", move p)
+    let scene = mk_base_scene()
+    let ents = mk_empty_ents()
+    let .Some(plan) = NpcPlan.compile("demo", .Some(cfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => { assert false; return } }
+
+    assert (try st.sense(plan, scene, 1u32)).is_ok()
+    let c1 = NpcChanges.default()
+    let fw = Write.new("watcher", "lastSeen", "[1,2,3]"); fw.ttl = .Some(2u32)
+    c1.write.push(move fw)
+    assert (try st.commit(plan, scene, c1)).is_ok()
+
+    assert (try st.sense(plan, scene, 2u32)).is_ok()
+    let c2 = NpcChanges.default()
+    c2.sounds.push(Sound.new("step", .Some("player"), .None, 1.0f32, .None))
+    c2.sounds.push(Sound.new("step", .Some("player"), .None, 0.6f32, .None))
+    c2.sounds.push(Sound.new("step", .Some("player"), .None, 0.75f32, .None))
+    c2.sounds.push(Sound.new("wind", .Some("player"), .None, 3.0f32, .None))
+    c2.sounds.push(Sound.new("step", .None, .Some([0.0f32, 1.0f32, -10.0f32]), 0.1f32, .None))
+    c2.sounds.push(Sound.new("step", .Some("watcher"), .None, 20.0f32, .None))
+    assert (try st.commit(plan, scene, c2)).is_ok()
+
+    for i in 3u32..=7u32 {
+        assert (try st.sense(plan, scene, i)).is_ok()
+        assert (try st.commit(plan, scene, NpcChanges.default())).is_ok()
+        if st.agents.get_view("watcher") is .Some(a) {
+            assert a.view.facts.is_empty()
+            assert a.view.sense == (i == 4u32 || i == 7u32)
+            assert a.view.decide == (i == 6u32)
+            assert a.dropped_sounds == 1u32
+            if i >= 4u32 && i <= 6u32 {
+                assert a.view.heard.len() == 2u64
+                assert a.view.heard[0u64].sequence == 0u32 && a.view.heard[1u64].sequence == 2u32
+                assert a.view.heard[0u64].intensity == 0.5625f32
+            } else {
+                assert a.view.heard.is_empty()
+            }
+        } else { assert false }
+    }
+
+    // 2. Order-independent team sharing & conflict resolution
+    let scfg = mk_base_cfg()
+    let ally_a = Agent.new("observer"); ally_a.targets.push("player"); ally_a.team = .Some("north")
+    let guide_a = Agent.new("observer"); guide_a.targets.push("player"); guide_a.team = .Some("north")
+    let other_a = Agent.new("observer"); other_a.targets.push("player"); other_a.team = .Some("south")
+    let _ = scfg.agents.insert("ally", move ally_a)
+    let _ = scfg.agents.insert("guide", move guide_a)
+    let _ = scfg.agents.insert("other", move other_a)
+    let sscene = mk_base_scene()
+    sscene.add_actor("ally", Presentation.at([-1.0f32, 1.0f32, 0.0f32]), .None, Vec.new<str>())
+    sscene.add_actor("guide", Presentation.at([-2.0f32, 1.0f32, 0.0f32]), .None, Vec.new<str>())
+    sscene.add_actor("other", Presentation.at([-3.0f32, 1.0f32, 0.0f32]), .None, Vec.new<str>())
+    let .Some(splan) = NpcPlan.compile("demo", .Some(scfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let st_a = NpcStorage.start(splan, sscene) catch { NpcError { .. } => { assert false; return } }
+    let st_b = st_a.clone_storage()
+
+    let fwd_json = "{\"write\":[{\"agent\":\"watcher\",\"key\":\"lastSeen\",\"confidence\":0.45,\"value\":[0,1,-3]},{\"agent\":\"guide\",\"key\":\"lastSeen\",\"confidence\":0.9,\"value\":[0,1,-4]},{\"agent\":\"ally\",\"key\":\"count\",\"value\":3}],\"share\":[{\"agent\":\"watcher\",\"key\":\"lastSeen\",\"to\":\"ally\"},{\"agent\":\"guide\",\"key\":\"lastSeen\",\"to\":[\"watcher\",\"ally\"]}]}"
+    let rev_json = "{\"write\":[{\"agent\":\"ally\",\"key\":\"count\",\"value\":3},{\"agent\":\"guide\",\"key\":\"lastSeen\",\"confidence\":0.9,\"value\":[0,1,-4]},{\"agent\":\"watcher\",\"key\":\"lastSeen\",\"confidence\":0.45,\"value\":[0,1,-3]}],\"share\":[{\"agent\":\"guide\",\"key\":\"lastSeen\",\"to\":[\"watcher\",\"ally\"]},{\"agent\":\"watcher\",\"key\":\"lastSeen\",\"to\":\"ally\"}]}"
+    let ch_fwd = NpcChanges.from_json_str(fwd_json) catch { NpcError { .. } => { assert false; return } }
+    let ch_rev = NpcChanges.from_json_str(rev_json) catch { NpcError { .. } => { assert false; return } }
+
+    assert (try st_a.sense(splan, sscene, 1u32)).is_ok()
+    assert (try st_a.commit(splan, sscene, ch_fwd)).is_ok()
+    assert (try st_b.sense(splan, sscene, 1u32)).is_ok()
+    assert (try st_b.commit(splan, sscene, ch_rev)).is_ok()
+    assert st_a.digest() == st_b.digest()
+    assert st_a.stats.shared == 1u64
+    if st_a.agents.get_view("ally") is .Some(al) {
+        if al.view.facts.get_view("lastSeen") is .Some(ls) {
+            assert ls.author.id == "guide" && ls.confidence == 0.9f32
+        } else { assert false }
+    } else { assert false }
+
+    // 3. Atomic rollback on malformed writes / illegal cross-team sharing / private sharing / duplicate condition
+    let before_digest = st_a.digest()
+    assert (try st_a.sense(splan, sscene, 2u32)).is_ok()
+    let bad_cases: [str; 5] = [
+        "{\"write\":[{\"agent\":\"watcher\",\"key\":\"lastSeen\",\"value\":5}]}",
+        "{\"write\":[{\"agent\":\"watcher\",\"key\":\"goal\",\"value\":\"home\"}],\"share\":[{\"agent\":\"watcher\",\"key\":\"goal\",\"to\":\"ally\"}]}",
+        "{\"share\":[{\"agent\":\"watcher\",\"key\":\"lastSeen\",\"to\":\"other\"}]}",
+        "{\"write\":[{\"agent\":\"watcher\",\"key\":\"alert\",\"value\":true}],\"forget\":[{\"agent\":\"watcher\",\"key\":\"alert\"}]}",
+        "{\"decisions\":[{\"agent\":\"watcher\",\"selected\":\"bad\",\"conditions\":[{\"name\":\"dup\",\"passed\":false},{\"name\":\"dup\",\"passed\":true}]}]}",
+    ]
+    let pre_commit = st_a.digest()
+    for bi in 0u64..5u64 {
+        let bad_ch = NpcChanges.from_json_str(bad_cases[bi]) catch { NpcError { .. } => { assert false; return } }
+        assert (try st_a.commit(splan, sscene, bad_ch)).is_err()
+        assert st_a.digest() == pre_commit
+    }
+    let _ = before_digest
+
+    // 4. Generation-bound handle invalidation when subject is despawned & respawned at gen 2
+    let gscene = mk_base_scene()
+    let .Some(gplan) = NpcPlan.compile("demo", .Some(mk_base_cfg()), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let gst = NpcStorage.start(gplan, gscene) catch { NpcError { .. } => { assert false; return } }
+    assert (try gst.sense(gplan, gscene, 1u32)).is_ok()
+    let gc1 = NpcChanges.default()
+    gc1.write.push(Write.new("watcher", "suspect", "\"player\""))
+    let gw2 = Write.new("watcher", "lastSeen", "[0,1,-4]"); gw2.subject = .Some(Reference.Id { id: "player" })
+    gc1.write.push(move gw2)
+    assert (try gst.commit(gplan, gscene, gc1)).is_ok()
+    gscene.despawn("player")
+    assert (try gst.sense(gplan, gscene, 2u32)).is_ok()
+    assert gst.stats.invalidated == 2u64
+    assert (try gst.commit(gplan, gscene, NpcChanges.default())).is_ok()
+    gscene.respawn("player", Presentation.at([0.0f32, 1.0f32, -4.0f32]))
+    assert (try gst.sense(gplan, gscene, 3u32)).is_ok()
+    if gst.agents.get_view("watcher") is .Some(gw) {
+        assert gw.view.facts.is_empty()
+        assert gw.view.visible.len() == 1u64 && gw.view.visible[0u64].generation == 2u32
+    } else { assert false }
+}
+
+// ============================================================================
+// 4. Declarative Policies: FSM, minTicks, Cooldown, Timeout, Interrupts & Utility
+// ============================================================================
+
+test "policy: FSM minTicks/cooldown/timeout/interrupts, utility scoring, prefab and validation" {
+    // 1. Sentry FSM: patrol -> chase (minTicks=3, cooldown=2) -> search (timeout=2) -> chase
+    let fsm_json = "{\"entry\":\"patrol\",\"modes\":{\"patrol\":{\"data\":{\"speed\":1.5}},\"chase\":{\"minTicks\":3,\"cooldown\":2,\"data\":{\"speed\":4.0}},\"search\":{\"timeout\":2,\"data\":{\"speed\":2.0}}},\"transitions\":[{\"from\":\"patrol\",\"to\":\"chase\",\"when\":[{\"sensor\":\"hasVisible\"}],\"reason\":\"spotted\"},{\"from\":\"search\",\"to\":\"chase\",\"when\":[{\"sensor\":\"hasVisible\"}],\"reason\":\"reacquired\"},{\"from\":\"chase\",\"to\":\"search\",\"when\":[{\"sensor\":\"hasVisible\",\"value\":false}],\"reason\":\"lost_sight\"},{\"from\":\"search\",\"to\":\"patrol\",\"onTimeout\":true}]}"
+    let fsm_pol = Policy.from_json_str(fsm_json) catch { NpcError { .. } => { assert false; return } }
+    assert (try fsm_pol.validate()).is_ok()
+
+    let cfg = mk_base_cfg()
+    let _ = cfg.policies.insert("sentry", fsm_pol.clone_policy())
+    if cfg.agents.remove("watcher") is .Some(w) { w.policy = .Some("sentry"); let _ = cfg.agents.insert("watcher", move w) }
+    let scene = mk_base_scene()
+    let ents = mk_empty_ents()
+    let .Some(plan) = NpcPlan.compile("demo", .Some(cfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => { assert false; return } }
+
+    let expected_modes: [str; 6] = ["chase", "chase", "chase", "search", "search", "chase"]
+    let expected_reasons: [str; 6] = ["spotted", "minTicks", "minTicks", "lost_sight", "stay", "reacquired"]
+    for t in 1u32..=6u32 {
+        assert (try st.sense(plan, scene, t)).is_ok()
+        if st.agents.get_view("watcher") is .Some(aw) {
+            if aw.view.policy is .Some(cur) {
+                let idx = (t - 1u32).to_u64()
+                assert cur.mode == expected_modes[idx]
+                assert cur.reason == .Some(expected_reasons[idx].clone())
+            } else { assert false }
+        } else { assert false }
+        assert (try st.commit(plan, scene, NpcChanges.default())).is_ok()
+        if t == 1u32 {
+            let ph = Presentation.at([0.0f32, 1.0f32, -4.0f32]); ph.visible = false
+            scene.set_pose("player", ph)
+        }
+        if t == 4u32 {
+            scene.set_pose("player", Presentation.at([0.0f32, 1.0f32, -4.0f32]))
+        }
+    }
+    if st.agents.get_view("watcher") is .Some(aw) {
+        assert aw.history.len() == 6u64
+        assert aw.history[0u64].selected == "chase"
+        assert aw.history[4u64].selected == "search"
+    } else { assert false }
+
+    // 2. Interruptible windup vs uninterruptible commit
+    let fight_json = "{\"entry\":\"windup\",\"modes\":{\"windup\":{\"minTicks\":5,\"timeout\":5,\"interruptible\":true,\"priority\":1},\"commit\":{\"minTicks\":4,\"timeout\":4,\"interruptible\":false,\"priority\":2},\"flee\":{\"interrupt\":true,\"priority\":10},\"recover\":{\"timeout\":2}},\"transitions\":[{\"from\":\"*\",\"to\":\"flee\",\"when\":[{\"fact\":\"alert\",\"value\":true}],\"interrupt\":true},{\"from\":\"windup\",\"to\":\"commit\",\"onTimeout\":true},{\"from\":\"commit\",\"to\":\"recover\",\"onTimeout\":true}]}"
+    let fight_pol = Policy.from_json_str(fight_json) catch { NpcError { .. } => { assert false; return } }
+    assert (try fight_pol.validate()).is_ok()
+    let fcfg = mk_base_cfg()
+    let _ = fcfg.policies.insert("fighter", fight_pol.clone_policy())
+    if fcfg.agents.remove("watcher") is .Some(w) { w.policy = .Some("fighter"); let _ = fcfg.agents.insert("watcher", move w) }
+    let fscene = mk_base_scene()
+    let .Some(fplan) = NpcPlan.compile("demo", .Some(fcfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let fst = NpcStorage.start(fplan, fscene) catch { NpcError { .. } => { assert false; return } }
+    for t in 1u32..=9u32 {
+        assert (try fst.sense(fplan, fscene, t)).is_ok()
+        let ch = NpcChanges.default()
+        if t == 5u32 { ch.write.push(Write.new("watcher", "alert", "true")) }
+        assert (try fst.commit(fplan, fscene, ch)).is_ok()
+        if fst.agents.get_view("watcher") is .Some(aw) {
+            if aw.view.policy is .Some(cur) {
+                if t == 5u32 { assert cur.mode == "commit" }
+                if t >= 6u32 && t <= 8u32 { assert cur.mode == "commit" } // uninterruptible!
+                if t == 9u32 { assert cur.mode == "flee" } // timeout unlocked -> flee triggers!
+            } else { assert false }
+        } else { assert false }
+    }
+
+    // 3. Entity-owned inline Policy prefab (no play.npc.agents entry required)
+    let e_guard = NpcEntity.new("guard", [0.0f32, 1.0f32, 0.0f32])
+    e_guard.has_driver = true
+    e_guard.policy_json = .Some("{\"targets\":[\"player\"],\"team\":\"defenders\",\"inline\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"alert\":{\"data\":{\"stance\":\"ready\"}}},\"transitions\":[{\"from\":\"idle\",\"to\":\"alert\",\"when\":[{\"sensor\":\"hasVisible\",\"target\":\"player\"}]}]}}")
+    let e_player = NpcEntity.new("player", [0.0f32, 1.0f32, -4.0f32])
+    e_player.has_driver = true
+    let prefab_ents = Vec.new<NpcEntity>()
+    prefab_ents.push(move e_guard)
+    prefab_ents.push(move e_player)
+    assert (try validate_project_entities(.None, prefab_ents.view_of(), false, Vec.new<str>().view_of())).is_ok()
+    let .Some(pre_plan) = NpcPlan.compile("prefab", .None, prefab_ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let pre_scene = NpcScene.new("prefab")
+    pre_scene.add_actor("guard", Presentation.at([0.0f32, 1.0f32, 0.0f32]), .None, Vec.new<str>())
+    pre_scene.add_actor("player", Presentation.at([0.0f32, 1.0f32, -4.0f32]), .None, Vec.new<str>())
+    let pre_st = NpcStorage.start(pre_plan, pre_scene) catch { NpcError { .. } => { assert false; return } }
+    assert (try pre_st.sense(pre_plan, pre_scene, 1u32)).is_ok()
+    if pre_st.agents.get_view("guard") is .Some(ag) {
+        if ag.view.policy is .Some(cur) { assert cur.mode == "alert" } else { assert false }
+    } else { assert false }
+
+    // 4. Strict validation rejects unknown fields, self-loops, missing timeout, degenerate score range
+    assert (try Policy.from_json_str("{\"entry\":\"a\",\"modes\":{\"a\":{\"bogus\":1}}}")).is_err()
+    let bad_pols: [str; 5] = [
+        "{\"entry\":\"missing\",\"modes\":{\"a\":{}}}",
+        "{\"entry\":\"a\",\"modes\":{\"a\":{}},\"transitions\":[{\"from\":\"a\",\"to\":\"a\",\"when\":[{\"sensor\":\"hasVisible\"}]}]}",
+        "{\"entry\":\"a\",\"modes\":{\"a\":{},\"b\":{}},\"transitions\":[{\"from\":\"a\",\"to\":\"b\"}]}",
+        "{\"entry\":\"a\",\"modes\":{\"a\":{},\"b\":{}},\"transitions\":[{\"from\":\"a\",\"to\":\"b\",\"onTimeout\":true}]}",
+        "{\"entry\":\"a\",\"modes\":{\"a\":{\"score\":[{\"sensor\":\"visibleCount\",\"range\":[5,5]}]}}}",
+    ]
+    for i in 0u64..5u64 {
+        let bp = Policy.from_json_str(bad_pols[i]) catch { NpcError { .. } => { assert false; return } }
+        assert (try bp.validate()).is_err()
+    }
+}
+
+// ============================================================================
+// 5. Claims, Transform Hierarchy (incl. 4096-Deep Chain) & Spots EQS Queries
+// ============================================================================
+
+test "claims and spots: hierarchy transforms, 4096-deep chain, priority/preempt/lease and spots EQS" {
+    // 1. Nested rotated bunker prefab + moving leader formation slot + navmesh snap
+    let inv_s2 = 0.70710678f32
+    let rot90: [f32; 4] = [0.0f32, inv_s2, 0.0f32, inv_s2]
+    let ents = Vec.new<NpcEntity>()
+    let e_ldr = NpcEntity.new("leader", [0.0f32, 0.0f32, 0.0f32]); e_ldr.has_driver = true
+    let e_wng = NpcEntity.new("wingman", [-2.0f32, 0.0f32, 2.0f32]); e_wng.has_driver = true
+    let e_sl = NpcEntity.new("slot_left", [-2.0f32, 0.0f32, 1.0f32]); e_sl.parent = .Some("leader")
+    e_sl.spot_json = .Some("{\"tags\":[\"formation\",\"left\"],\"snapToNav\":true,\"snapRadius\":1.0,\"leaseTicks\":4}")
+    let e_bnk = NpcEntity.new("bunker", [3.0f32, 0.0f32, 0.0f32]); e_bnk.rotation = rot90
+    let e_bc = NpcEntity.new("bunker_cover", [1.0f32, 0.0f32, 0.0f32]); e_bc.parent = .Some("bunker")
+    e_bc.spot_json = .Some("{\"id\":\"cover_a\",\"offset\":[0,0,0.5],\"facing\":[0,0,-1],\"tags\":[\"cover\"]}")
+    ents.push(move e_ldr); ents.push(move e_wng); ents.push(move e_sl); ents.push(move e_bnk); ents.push(move e_bc)
+
+    let cfg = NpcConfig.default()
+    let _ = cfg.profiles.insert("squad", Profile.default())
+    let al = Agent.new("squad"); al.team = .Some("blue")
+    let aw = Agent.new("squad"); aw.team = .Some("blue")
+    let _ = cfg.agents.insert("leader", move al)
+    let _ = cfg.agents.insert("wingman", move aw)
+
+    let scene = NpcScene.new("squad_w")
+    scene.add_actor("leader", Presentation.at([0.0f32, 0.0f32, 0.0f32]), .None, Vec.new<str>())
+    scene.add_actor("wingman", Presentation.at([-2.0f32, 0.0f32, 2.0f32]), .None, Vec.new<str>())
+    scene.walk_mesh = .Some(NpcWalkMesh.bake([-6.0f32, -6.0f32, 6.0f32, 6.0f32], 0.5f32, scene.terrain, scene.physics, 0.3f32))
+
+    let .Some(plan) = NpcPlan.compile("squad_w", .Some(cfg), ents.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => { assert false; return } }
+
+    let res1 = st.resolve_spots(plan, scene)
+    if res1.get_view("cover_a") is .Some(ca) {
+        // Bunker [3,0,0] rotated 90 CCW: local [1,0,0.5] -> [0.5,0,-1] -> world [3.5,0,-1.0]
+        assert std.f32.abs(ca.position[0u64] - 3.5f32) < 1.0e-4f32
+        assert std.f32.abs(ca.position[2u64] - (-1.0f32)) < 1.0e-4f32
+        // Facing [0,0,-1] rotated 90 CCW -> [-1,0,0]
+        assert std.f32.abs(ca.facing[0u64] - (-1.0f32)) < 1.0e-4f32
+    } else { assert false }
+
+    // Tick 1: wingman claims slot_left; move & rotate leader -> live claim follows!
+    assert (try st.sense(plan, scene, 1u32)).is_ok()
+    let ch1 = NpcChanges.default()
+    ch1.claims.push(ClaimRequest.new("wingman", "slot_left"))
+    assert (try st.commit(plan, scene, ch1)).is_ok()
+    let lp_new = Presentation.at([1.0f32, 0.0f32, -1.0f32]); lp_new.rotation = rot90
+    scene.set_pose("leader", lp_new)
+    assert (try st.sense(plan, scene, 2u32)).is_ok()
+    if st.agents.get_view("wingman") is .Some(wg) {
+        assert wg.view.claims.len() == 1u64
+        let cl = wg.view.claims[0u64]
+        assert cl.spot == "slot_left" && cl.expires == .Some(5u32) && cl.snapped
+        assert std.f32.abs(cl.position[0u64] - 2.0f32) <= 0.5f32
+        assert std.f32.abs(cl.facing[0u64] - (-1.0f32)) < 1.0e-3f32
+    } else { assert false }
+
+    // 2. Priority tie-break (alpha < beta), preempt (gamma prio 10), lease expiry & actor retirement
+    let ccfg = NpcConfig.default()
+    let _ = ccfg.profiles.insert("g", Profile.default())
+    let _ = ccfg.agents.insert("alpha", Agent.new("g"))
+    let _ = ccfg.agents.insert("beta", Agent.new("g"))
+    let _ = ccfg.agents.insert("gamma", Agent.new("g"))
+    let sp1 = SpotSpec.default(); sp1.position = .Some([1.0f32, 0.0f32, 0.0f32]); sp1.capacity = 1u32; sp1.lease_ticks = .Some(3u32)
+    let _ = ccfg.spots.insert("s1", move sp1)
+    let cscene = NpcScene.new("claims_w")
+    cscene.add_actor("alpha", Presentation.at([0.0f32, 0.0f32, 0.0f32]), .None, Vec.new<str>())
+    cscene.add_actor("beta", Presentation.at([0.0f32, 0.0f32, 1.0f32]), .None, Vec.new<str>())
+    cscene.add_actor("gamma", Presentation.at([0.0f32, 0.0f32, 2.0f32]), .None, Vec.new<str>())
+    let e0 = mk_empty_ents()
+    let .Some(cplan) = NpcPlan.compile("claims_w", .Some(ccfg), e0.view_of(), .None, NpcWeather.default()) else { assert false; return }
+    let cst = NpcStorage.start(cplan, cscene) catch { NpcError { .. } => { assert false; return } }
+
+    // Tick 1: beta and alpha contend at equal priority 5 -> alpha wins
+    assert (try cst.sense(cplan, cscene, 1u32)).is_ok()
+    let cc1 = NpcChanges.default()
+    let rb = ClaimRequest.new("beta", "s1"); rb.priority = 5i32
+    let ra = ClaimRequest.new("alpha", "s1"); ra.priority = 5i32
+    cc1.claims.push(move rb); cc1.claims.push(move ra)
+    assert (try cst.commit(cplan, cscene, cc1)).is_ok()
+    if cst.claims.get_view("s1") is .Some(hs) { assert hs.len() == 1u64 && hs[0u64].holder.id == "alpha" } else { assert false }
+
+    // Tick 2: gamma preempts with priority 10 & leaseTicks=2 (expires tick 4)
+    assert (try cst.sense(cplan, cscene, 2u32)).is_ok()
+    let cc2 = NpcChanges.default()
+    let rg = ClaimRequest.new("gamma", "s1"); rg.priority = 10i32; rg.lease_ticks = .Some(2u32); rg.preempt = true
+    cc2.claims.push(move rg)
+    assert (try cst.commit(cplan, cscene, cc2)).is_ok()
+    if cst.claims.get_view("s1") is .Some(hs) { assert hs[0u64].holder.id == "gamma" } else { assert false }
+
+    // Tick 4: lease expired!
+    assert (try cst.sense(cplan, cscene, 3u32)).is_ok()
+    assert (try cst.commit(cplan, cscene, NpcChanges.default())).is_ok()
+    assert (try cst.sense(cplan, cscene, 4u32)).is_ok()
+    assert cst.claims.is_empty()
+
+    // 3. 4096-deep parent hierarchy chain compiles iteratively without stack overflow
+    let deep_ents = Vec.with_capacity<NpcEntity>(4097u64)
+    let root_e = NpcEntity.new("watcher", [0.0f32, 0.0f32, 0.0f32]); root_e.has_driver = true
+    deep_ents.push(move root_e)
+    for i in 0u64..4096u64 {
+        let ne = NpcEntity.new("n${i}", [0.25f32, 0.0f32, 0.0f32])
+        ne.parent = .Some(if i == 0u64 { "watcher" } else { "n${i - 1u64}" })
+        deep_ents.push(move ne)
+    }
+    let dcfg = NpcConfig.default()
+    let seat = SpotSpec.default(); seat.owner = .Some("n4095")
+    let _ = dcfg.spots.insert("seat", move seat)
+    let compiled_deep = compile_spots(deep_ents.view_of(), dcfg)
+    if compiled_deep.get_view("seat") is .Some(ds) {
+        assert ds.root_actor && ds.chain.len() == 4097u64 && ds.chain[0u64].id == "watcher"
+    } else { assert false }
+
+    // 4. Spots EQS query: navRing flanking + lineOfSight + spacing + navGrid + actors + 160 candidates
+    let fscene = NpcScene.new("flank")
+    let boss_tags = Vec.new<str>(); boss_tags.push("hostile")
+    let sq_tags = Vec.new<str>(); sq_tags.push("squad")
+    fscene.add_actor("boss", Presentation.at([0.0f32, 0.9f32, 0.0f32]), .Some(NpcBody.kinematic_capsule(0.3f32, 0.6f32)), boss_tags)
+    fscene.add_actor("flanker", Presentation.at([3.0f32, 0.9f32, 0.0f32]), .Some(NpcBody.kinematic_capsule(0.3f32, 0.6f32)), sq_tags)
+    fscene.add_actor("buddy", Presentation.at([-3.0f32, 0.9f32, 0.0f32]), .Some(NpcBody.kinematic_capsule(0.3f32, 0.6f32)), sq_tags)
+    fscene.walk_mesh = .Some(NpcWalkMesh.bake([-8.0f32, -8.0f32, 8.0f32, 8.0f32], 0.5f32, fscene.terrain, fscene.physics, 0.3f32))
+    let fcfg = NpcConfig.default()
+    let _ = fcfg.profiles.insert("unit", Profile.default())
+    let af = Agent.new("unit"); af.team = .Some("blue")
+    let ab = Agent.new("unit"); ab.team = .Some("blue")
+    let ao = Agent.new("unit"); ao.team = .Some("red")
+    let _ = fcfg.agents.insert("flanker", move af)
+    let _ = fcfg.agents.insert("buddy", move ab)
+    let _ = fcfg.agents.insert("boss", move ao)
+    let .Some(fplan) = NpcPlan.compile("flank", .Some(fcfg), e0.view_of(), .None, NpcWeather.default()) else { assert false; return }
+
+    let ring_q = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"flanker\",\"from\":{\"kind\":\"navRing\",\"center\":\"boss\",\"minRadius\":3.0,\"maxRadius\":3.0,\"rings\":1,\"spokes\":8},\"criteria\":[{\"kind\":\"dot\",\"of\":\"boss\",\"prefer\":-1.0,\"weight\":2.0},{\"kind\":\"lineOfSight\",\"to\":\"boss\",\"want\":true,\"filter\":true,\"weight\":1.0},{\"kind\":\"spacing\",\"team\":\"blue\",\"min\":2.0,\"filter\":true,\"weight\":0.5}],\"limit\":3}") catch { NpcError { .. } => { assert false; return } }
+    let ring_rep = run_spots_query(fscene, .Some(fplan.clone_plan()), .None, ring_q) catch { NpcError { .. } => { assert false; return } }
+    assert !ring_rep.candidates.is_empty()
+    let bp = ring_rep.candidates[0u64].position
+    // Behind boss facing -Z is +Z!
+    assert bp[2u64] > 2.2f32 && std.f32.abs(bp[0u64]) < 1.0f32
+
+    let grid_q = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"flanker\",\"from\":{\"kind\":\"navGrid\",\"center\":[0,0,0],\"halfExtent\":3.0,\"spacing\":1.5},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"pathCost\",\"max\":10.0,\"weight\":1.0}],\"limit\":4}") catch { NpcError { .. } => { assert false; return } }
+    let grid_rep = run_spots_query(fscene, .Some(fplan.clone_plan()), .None, grid_q) catch { NpcError { .. } => { assert false; return } }
+    assert grid_rep.returned == 4u64 && grid_rep.expansions > 0u64
+    assert grid_rep.candidates[0u64].position[0u64] >= 2.5f32
+
+    let act_q = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"flanker\",\"from\":{\"kind\":\"actors\",\"team\":\"red\",\"tag\":\"hostile\"},\"criteria\":[{\"kind\":\"distance\",\"to\":\"flanker\",\"weight\":1.0}]}") catch { NpcError { .. } => { assert false; return } }
+    let act_rep = run_spots_query(fscene, .Some(fplan.clone_plan()), .None, act_q) catch { NpcError { .. } => { assert false; return } }
+    assert act_rep.returned == 1u64 && act_rep.candidates[0u64].id == .Some("boss")
+
+    // Lifted EQS budgets: 160 evaluated, 64 returned
+    let big_q = SpotsQuery.from_json_str("{\"type\":\"spots\",\"actor\":\"flanker\",\"from\":{\"kind\":\"navRing\",\"minRadius\":10.0,\"maxRadius\":500.0,\"rings\":10,\"spokes\":16,\"snapToNav\":false},\"criteria\":[{\"kind\":\"distance\",\"to\":\"boss\",\"max\":50000.0,\"weight\":1.0}],\"maxCandidates\":160,\"limit\":64,\"navBudget\":16384}") catch { NpcError { .. } => { assert false; return } }
+    let big_rep = run_spots_query(fscene, .Some(fplan), .None, big_q) catch { NpcError { .. } => { assert false; return } }
+    assert big_rep.evaluated == 160u64 && big_rep.passed == 160u64 && big_rep.returned == 64u64
+}
+
+// ============================================================================
+// 6. Floating-Origin `@world_coord` `shift_frame` & Level `carry_from`
+// ============================================================================
+
+test "floating origin: @world_coord shift_frame invariance and level carry_from" {
+    let cfg = mk_base_cfg()
+    cfg.ambient = 0.1f32
+    let _ = cfg.lights.insert("lamp", Light.at_origin([0.0f32, 3.0f32, -4.0f32], 6.0f32, 1.0f32, true))
+    let rally = SpotSpec.default(); rally.position = .Some([2.0f32, 0.0f32, 2.0f32]); rally.facing = [0.0f32, 0.0f32, 1.0f32]
+    let _ = cfg.spots.insert("rally", move rally)
+    let atmo = NpcAtmosphere.default(); atmo.sight = true
+    let mist = NpcVolume.default_mist("bank", [0.0f32, 1.0f32, -2.0f32], [1.0f32, 3.0f32, 1.0f32], 0.3f32)
+    mist.erosion = 0.0f32
+    atmo.volumes.push(move mist)
+
+    let scene_a = mk_base_scene()
+    let scene_b = mk_base_scene()
+    let ents = mk_empty_ents()
+    let .Some(plan) = NpcPlan.compile("stream", .Some(cfg), ents.view_of(), .Some(atmo), NpcWeather.default()) else { assert false; return }
+    let st_a = NpcStorage.start(plan, scene_a) catch { NpcError { .. } => { assert false; return } }
+    let st_b = NpcStorage.start(plan, scene_b) catch { NpcError { .. } => { assert false; return } }
+
+    // Tick 1: both claim rally, write position fact, emit sound
+    assert (try st_a.sense(plan, scene_a, 1u32)).is_ok()
+    assert (try st_b.sense(plan, scene_b, 1u32)).is_ok()
+    let ch_a = NpcChanges.default()
+    ch_a.claims.push(ClaimRequest.new("watcher", "rally"))
+    ch_a.write.push(Write.new("watcher", "lastSeen", "[0,1,-4]"))
+    ch_a.sounds.push(Sound.new("step", .Some("player"), .None, 0.8f32, .None))
+    let ch_b = NpcChanges.default()
+    ch_b.claims.push(ClaimRequest.new("watcher", "rally"))
+    ch_b.write.push(Write.new("watcher", "lastSeen", "[0,1,-4]"))
+    ch_b.sounds.push(Sound.new("step", .Some("player"), .None, 0.8f32, .None))
+    assert (try st_a.commit(plan, scene_a, ch_a)).is_ok()
+    assert (try st_b.commit(plan, scene_b, ch_b)).is_ok()
+
+    // Rebase world B by delta = [128, 0, -64]
+    let delta: [f32; 3] = [128.0f32, 0.0f32, -64.0f32]
+    st_b.shift(delta)
+    scene_b.physics.shift(delta)
+    scene_b.set_pose("watcher", Presentation.at([128.0f32, 1.0f32, -64.0f32]))
+    scene_b.set_pose("player", Presentation.at([128.0f32, 1.0f32, -68.0f32]))
+
+    // Tick 2: shifted world B perceives IDENTICAL distance, exposure, atmosphere transmittance, sound intensity!
+    assert (try st_a.sense(plan, scene_a, 2u32)).is_ok()
+    assert (try st_b.sense(plan, scene_b, 2u32)).is_ok()
+    if st_a.agents.get_view("watcher") is .Some(wa) && st_b.agents.get_view("watcher") is .Some(wb) {
+        assert wa.view.visible[0u64].distance == wb.view.visible[0u64].distance
+        assert std.f32.to_bits(wa.view.visible[0u64].exposure) == std.f32.to_bits(wb.view.visible[0u64].exposure)
+        assert wa.probes[0u64].transmittance == wb.probes[0u64].transmittance
+        assert std.f32.to_bits(wa.view.heard[0u64].intensity) == std.f32.to_bits(wb.view.heard[0u64].intensity)
+        assert wb.view.claims[0u64].position[0u64] == wa.view.claims[0u64].position[0u64] + 128.0f32
+        assert wb.view.claims[0u64].position[2u64] == wa.view.claims[0u64].position[2u64] - 64.0f32
+        if wb.view.facts.get_view("lastSeen") is .Some(fb) {
+            if fb.value is .Position { value: fp } {
+                assert fp[0u64] == 128.0f32 && fp[2u64] == -68.0f32
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+
+    // Level carry_from transfers typed facts for carried actor and invalidates unloaded entity subjects
+    let next_scene = NpcScene.new("stream")
+    next_scene.add_actor("watcher", Presentation.at([0.0f32, 1.0f32, 0.0f32]), .None, Vec.new<str>())
+    next_scene.has_levels = true
+    let next_st = NpcStorage.start(plan, next_scene) catch { NpcError { .. } => { assert false; return } }
+    let carried = Vec.new<str>(); carried.push("watcher")
+    next_st.carry_from(.Some(st_a), carried.view_of(), 3u32)
+    assert (try next_st.sense(plan, next_scene, 3u32)).is_ok()
+    if next_st.agents.get_view("watcher") is .Some(wn) {
+        assert wn.view.facts.contains("lastSeen")
+    } else { assert false }
+}
+
+// ============================================================================
+// 7. SimPlugin: Dormancy, Topo Order, NavProvider, PNPC v1 & Script Queries
+// ============================================================================
+
+test "SimPlugin: dormancy, optional navigation order, NavProvider feet probes and PNPC v1 snapshot" {
+    let cfgs = pe_codec.SortedMap.new<str>()
+    assert !is_npc_plugin_active(cfgs)
+    let _ = cfgs.insert("npc", "false")
+    assert !is_npc_plugin_active(cfgs)
+    let _ = cfgs.insert("npc", "{\"enabled\":false}")
+    assert !is_npc_plugin_active(cfgs)
+    let _ = cfgs.insert("npc", "{}")
+    assert is_npc_plugin_active(cfgs)
+
+    let sim = NpcSimPlugin {}
+    assert (try pe_plugin.SimPlugin.init(sim, 7u32, "{\"probeEvery\":0}")).is_err()
+
+    // Register npc BEFORE navigation -> topological order still places navigation first!
+    let reg = pe_plugin.SimRegistry.new()
+    assert (try reg.register("npc", pe_plugin.SimPlugin.dependencies(sim), pe_plugin.SimPlugin.optional_dependencies(sim))).is_ok()
+    assert (try reg.register("navigation", Vec.new<str>(), Vec.new<str>())).is_ok()
+    let only_npc: [str; 1] = ["npc"]
+    assert (try reg.validate_enabled(only_npc)).is_ok()
+    let ord = reg.order()
+    assert ord.len() == 2u64 && ord[0u64] == "navigation" && ord[1u64] == "npc"
+
+    // Probing with NavProvider + script_query + carry
+    let st = pe_plugin.SimPlugin.init(sim, 42u32, "{\"probeEvery\":1}") catch { _ => { assert false; return } }
+    st.agent_ids.push("guard"); st.agent_ids.push("scout")
+    let physics = NpcPhysics.new()
+    physics.insert("guard", NpcBody.kinematic_capsule(0.3f32, 0.6f32), [0.0f32, 0.9f32, 0.5f32], UNIT_QUAT)
+    physics.insert("scout", NpcBody.kinematic_capsule(0.3f32, 0.6f32), [1.0f32, 0.9f32, 4.5f32], UNIT_QUAT)
+    let poses = pe_codec.SortedMap.new<Presentation>()
+    let _ = poses.insert("guard", Presentation.at([0.0f32, 0.9f32, 0.5f32]))
+    let _ = poses.insert("scout", Presentation.at([1.0f32, 0.9f32, 4.5f32]))
+    let nav = NpcWalkMesh.bake([-4.0f32, -4.0f32, 4.0f32, 2.0f32], 0.5f32, NpcTerrain.flat(), NpcPhysics.new(), 0.3f32)
+
+    sim.post_physics_no_nav(mut st, 1u32)
+    assert !st.nav_available && st.ticks_processed == 1u64 && st.total_probes == 0u64
+
+    sim.post_physics_with_nav(mut st, 2u32, physics, poses, .Some(nav.clone_mesh()))
+    assert st.nav_available && st.total_probes == 2u64 && st.walkable_probes == 1u64 && st.blocked_probes == 1u64
+    if st.hint("guard") is .Some(gh) { assert gh.walkable && gh.consecutive_blocked == 0u32 } else { assert false }
+    if st.hint("scout") is .Some(sh) { assert !sh.walkable && sh.consecutive_blocked == 1u32 } else { assert false }
+
+    let q_stats = sim.script_query(st, "stats", "{}") catch { _ => { assert false; return } }
+    assert q_stats.contains("\"totalProbes\":2") && q_stats.contains("\"navAvailable\":true")
+    let q_hint = sim.script_query(st, "hint", "{\"id\":\"guard\"}") catch { _ => { assert false; return } }
+    assert q_hint.contains("\"walkable\":true")
+    assert (try sim.script_query(st, "unknown", "{}")).is_err()
+
+    // PNPC v1 snapshot/restore canonicalization (-0.0 -> +0.0) & atomic corrupt rejection
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let digest = pe_plugin.PluginState.digest(st)
+    let restored = NpcPluginState.default()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_ok()
+    assert pe_plugin.PluginState.digest(restored) == digest
+    // Corrupt magic fails atomically
+    let bad_magic: [u8; 4] = [66u8, 65u8, 68u8, 33u8]
+    assert (try pe_plugin.PluginState.restore(mut restored, bad_magic)).is_err()
+    assert pe_plugin.PluginState.digest(restored) == digest
+    // Truncated fails atomically
+    assert (try pe_plugin.PluginState.restore(mut restored, snap.view_of()[0u64..(snap.len() - 1u64)])).is_err()
+    assert pe_plugin.PluginState.digest(restored) == digest
+    // Trailing byte fails atomically
+    let with_trail = Vec.with_capacity<u8>(snap.len() + 1u64)
+    for i in 0u64..snap.len() { with_trail.push(snap[i]) }
+    with_trail.push(0u8)
+    assert (try pe_plugin.PluginState.restore(mut restored, with_trail.view_of())).is_err()
+    assert pe_plugin.PluginState.digest(restored) == digest
+
+    // Large 16,500-agent PNPC v1 snapshot roundtrip
+    let big = NpcPluginState.default()
+    big.seed = 7u32; big.tick = 10u32; big.nav_available = true; big.total_probes = 16500u64
+    for i in 0u64..16500u64 { big.agent_ids.push("npc_${i}") }
+    let big_snap = pe_plugin.PluginState.snapshot(big)
+    let big_rest = NpcPluginState.default()
+    assert (try pe_plugin.PluginState.restore(mut big_rest, big_snap.view_of())).is_ok()
+    assert big_rest.agent_ids.len() == 16500u64
+    assert pe_plugin.PluginState.digest(big_rest) == pe_plugin.PluginState.digest(big)
+}
+
+// ============================================================================
+// 8. AuthorPlugin: 4 Commands, 4 @component Schemas & Grant Enforcement
+// ============================================================================
+
+test "AuthorPlugin: all 4 npc.* commands, 4 @component schemas and Grant checks" {
+    let author = NpcAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(author, mut creg)).is_ok()
+    assert creg.len() == 4u64
+    for i in 0u64..4u64 { assert creg.contains(EXPECTED_NPC_COMMANDS[i]) }
+
+    let sreg = pe_plugin.SchemaRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_schemas(author, mut sreg)).is_ok()
+    assert sreg.len() == 4u64
+    assert sreg.contains("npc.Profile") && sreg.contains("npc.Policy") && sreg.contains("npc.Spot") && sreg.contains("npc.Config")
+
+    // Read-only context cannot run npc.policy.set (Stage grant required)
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev1")
+    let set_ex = npc_example_json("npc.policy.set")
+    assert (try pe_plugin.dispatch_author_command(author, creg, mut ro_ctx, "npc.policy.set", set_ex)).is_err()
+
+    // Full-grant context runs set -> inspect -> preview (missing_facts) -> remove -> spots!
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let r_set = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.set", set_ex) catch { _ => { assert false; return } }
+    assert r_set.contains("\"policies\":1") && r_set.contains("\"entry\":\"patrol\"")
+
+    let r_insp = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.inspect", "{\"id\":\"sentry\"}") catch { _ => { assert false; return } }
+    assert r_insp.contains("\"verdict\":\"ok\"") && r_insp.contains("\"transitions\":3")
+
+    let r_prev = pe_plugin.dispatch_author_command(
+        author, creg, mut ctx, "npc.policy.inspect",
+        "{\"value\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"flee\":{}},\"transitions\":[{\"from\":\"idle\",\"to\":\"flee\",\"when\":[{\"fact\":\"panic\"}]}]}}",
+    ) catch { _ => { assert false; return } }
+    assert r_prev.contains("\"verdict\":\"missing_facts\"") && r_prev.contains("\"panic\"")
+
+    let r_rm = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.remove", "{\"id\":\"sentry\"}") catch { _ => { assert false; return } }
+    assert r_rm.contains("\"policies\":0")
+    assert (try pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.remove", "{\"id\":\"sentry\"}")).is_err()
+
+    // Live npc.spots without Execute grant is denied
+    let live_q = "{\"run\":\"r1\",\"query\":{\"type\":\"spots\",\"origin\":[0,0,0],\"from\":{\"kind\":\"navRing\",\"minRadius\":2,\"maxRadius\":4,\"rings\":1,\"spokes\":4,\"snapToNav\":false}}}"
+    assert (try pe_plugin.dispatch_author_command(author, creg, mut ro_ctx, "npc.spots", live_q)).is_err()
+    let r_sp = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.spots", live_q) catch { _ => { assert false; return } }
+    assert r_sp.contains("\"source\":\"live\"") && r_sp.contains("\"evaluated\":4")
+}
+
+// ============================================================================
+// 9. SimPool 1T == 2T == 4T == 8T Bit-Exact Determinism + Staggered Schedule
+// ============================================================================
+
+priv fn run_crowd_threads(threads: u64) -> (str, [u32; 4]) {
+    std.sync.SimPool.with_threads<(str, [u32; 4])>(threads, || {
+        let hb: [u8; 64] = [0u8; 64]
+        let met: [u32; 4] = [0u32; 4]
+        let n = run_npc_crowd_perception_parity(mut hb, mut met)
+        let hex = std.text.from_utf8_lossy(hb[0u64..n.to_u64()])
+        (hex, met)
+    })
+}
+
+priv fn run_stag_threads(plan: NpcPlan, scene: NpcScene, threads: u64) -> (str, u64, u64) {
+    std.sync.SimPool.with_threads<(str, u64, u64)>(threads, || {
+        let st = NpcStorage.start(plan, scene) catch { NpcError { .. } => return ("", 0u64, 0u64) }
+        let tot_sensed: u64 = 0u64
+        let tot_dec: u64 = 0u64
+        for t in 1u32..=35u32 {
+            if (try st.sense(plan, scene, t)).is_err() { return ("", 0u64, 0u64) }
+            tot_sensed += st.stats.sensed
+            tot_dec += st.stats.scheduled
+            if (try st.commit(plan, scene, NpcChanges.default())).is_err() { return ("", 0u64, 0u64) }
+        }
+        (st.digest(), tot_sensed, tot_dec)
+    })
+}
+
+test "SimPool: 1T == 2T == 4T == 8T bit-exact determinism across perception, emit and policy" {
+    let (d1, m1) = run_crowd_threads(1u64)
+    assert m1[0u64] == 48u32 && m1[1u64] > 0u32 && m1[2u64] > 0u32 && m1[3u64] > 0u32
+    let (d2, m2) = run_crowd_threads(2u64)
+    let (d4, m4) = run_crowd_threads(4u64)
+    let (d8, m8) = run_crowd_threads(8u64)
+    assert d1 == d2 && d1 == d4 && d1 == d8
+    assert m1 == m2 && m1 == m4 && m1 == m8
+
+    // Dense staggered 64-agent schedule + parallel policy evaluation 1T == 4T bit-exact
+    let scfg = NpcConfig.default()
+    let sp = Profile.default(); sp.sense_every = 5u32; sp.decide_every = 7u32; sp.stagger = true
+    sp.targets.push("player")
+    let _ = scfg.profiles.insert("obs", move sp)
+    let pol = Policy.from_json_str("{\"entry\":\"patrol\",\"modes\":{\"patrol\":{\"baseScore\":0.2,\"stayBonus\":0.1},\"chase\":{\"score\":[{\"sensor\":\"hasVisible\",\"weight\":1.0}]}}}") catch { NpcError { .. } => { assert false; return } }
+    let _ = scfg.policies.insert("p", move pol)
+    let scene = NpcScene.new("stag")
+    scene.add_actor("player", Presentation.at([0.0f32, 1.0f32, -4.0f32]), .None, Vec.new<str>())
+    for i in 0u64..64u64 {
+        let id = "unit${i}"
+        scene.add_actor(id, Presentation.at([(i % 8u64).to_f32() - 4.0f32, 1.0f32, (i / 8u64).to_f32() * 0.5f32]), .None, Vec.new<str>())
+        let a = Agent.new("obs"); a.policy = .Some("p")
+        let _ = scfg.agents.insert(id, move a)
+    }
+    let e0 = mk_empty_ents()
+    let .Some(plan) = NpcPlan.compile("stag", .Some(scfg), e0.view_of(), .None, NpcWeather.default()) else { assert false; return }
+
+    let (sd1, ss1, sd_c1) = run_stag_threads(plan, scene, 1u64)
+    let (sd4, ss4, sd_c4) = run_stag_threads(plan, scene, 4u64)
+    assert sd1 == sd4 && ss1 == ss4 && sd_c1 == sd_c4
+    assert ss1 == 7u64 * 64u64 && sd_c1 == 5u64 * 64u64
+}
+
+// ============================================================================
+// 10. pkg/verify Seeded Property-Based Tests (PBTs)
+// ============================================================================
+
+test "pkg/verify PBT: sin_cos_turn unit circle, PNPC v1 roundtrip, @world_coord shift and Marks grid" {
+    // Property 1: `sin_cos_turn` lies on unit circle (error < 1e-14) and is 1-periodic
+    verify.property(seed: 4101u64, trials: 60u64) { mut tr =>
+        let raw = tr.int_span(-10000i64, 10000i64).to_f64() * 0.00073
+        let (s1, c1) = sin_cos_turn(raw)
+        let (s2, c2) = sin_cos_turn(raw + 3.0)
+        let r2 = s1 * s1 + c1 * c1
+        std.f64.abs(r2 - 1.0) < 1.0e-13 && std.f64.abs(s1 - s2) < 1.0e-12 && std.f64.abs(c1 - c2) < 1.0e-12
+    }
+
+    // Property 2: PNPC v1 binary snapshot/restore is lossless & digest-identical across random states
+    verify.property(seed: 4102u64, trials: 35u64) { mut tr =>
+        let st = NpcPluginState.default()
+        st.seed = tr.uint_span(0u64, 100000u64).to_u32()
+        st.tick = tr.uint_span(0u64, 50000u64).to_u32()
+        st.probe_every = tr.uint_span(1u64, 120u64).to_u32()
+        st.nav_available = tr.uint_span(0u64, 1u64) == 1u64
+        let px = tr.int_span(-500i64, 500i64).to_f32() * 0.25f32
+        let pz = tr.int_span(-500i64, 500i64).to_f32() * 0.25f32
+        let h = NavProbeHint {
+            last_probe_tick: st.tick, walkable: true,
+            probe_position: [px, 0.0f32, pz], last_walkable_position: .Some([px, 0.0f32, pz]),
+            consecutive_blocked: 0u32,
+        }
+        st.agent_ids.push("a0")
+        let _ = st.agent_hints.insert("a0", h)
+        let bytes = pe_plugin.PluginState.snapshot(st)
+        let back = NpcPluginState.default()
+        if (try pe_plugin.PluginState.restore(mut back, bytes.view_of())).is_err() { return false }
+        pe_plugin.PluginState.digest(back) == pe_plugin.PluginState.digest(st)
+    }
+
+    // Property 3: `@world_coord` `shift_frame(+d)` followed by `shift_frame(-d)` is exact identity
+    let sim = NpcSimPlugin {}
+    verify.property(seed: 4103u64, trials: 35u64) { mut tr =>
+        let st = NpcPluginState.default()
+        let x = tr.int_span(-200i64, 200i64).to_f32()
+        let z = tr.int_span(-200i64, 200i64).to_f32()
+        let dx = tr.int_span(-1000i64, 1000i64).to_f32()
+        let dz = tr.int_span(-1000i64, 1000i64).to_f32()
+        let _ = st.agent_hints.insert("u", NavProbeHint {
+            last_probe_tick: 1u32, walkable: true,
+            probe_position: [x, 1.0f32, z], last_walkable_position: .Some([x, 1.0f32, z]),
+            consecutive_blocked: 0u32,
+        })
+        let before = pe_plugin.PluginState.digest(st)
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(dx, 0.0f32, dz))).is_err() { return false }
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(-dx, 0.0f32, -dz))).is_err() { return false }
+        pe_plugin.PluginState.digest(st) == before
+    }
+
+    // Property 4: `Marks` spatial grid matches brute-force scan bit-for-bit across random target placements
+    verify.property(seed: 4104u64, trials: 15u64) { mut tr =>
+        let scene = NpcScene.new("grid_pbt")
+        let cfg = NpcConfig.default()
+        let pr = Profile.default(); pr.range = 6.0f32; pr.proximity = 2.0f32; pr.fov = 140.0f32; pr.max_signals = 5u64; pr.occlusion = false
+        let _ = cfg.profiles.insert("g", move pr)
+        let ag = Agent.new("g")
+        scene.add_actor("obs", Presentation.at([0.0f32, 1.0f32, 0.0f32]), .None, Vec.new<str>())
+        for i in 0u64..84u64 {
+            let tid = if i < 10u64 { "t0${i}" } else { "t${i}" }
+            let tx = tr.int_span(-100i64, 100i64).to_f32() * 0.1f32
+            let tz = tr.int_span(-100i64, 100i64).to_f32() * 0.1f32
+            scene.add_actor(tid, Presentation.at([tx, 1.0f32, tz]), .None, Vec.new<str>())
+            ag.targets.push(tid)
+        }
+        let _ = cfg.agents.insert("obs", move ag)
+        let e0 = mk_empty_ents()
+        let .Some(plan) = NpcPlan.compile("grid_pbt", .Some(cfg), e0.view_of(), .None, NpcWeather.default()) else { return false }
+        let sc = Scope { scene: scene.clone_scene(), plan: plan.clone_plan(), moved: [0.0f32, 0.0f32, 0.0f32] }
+        let marks_grid = Marks.build(sc, 6.0) catch { NpcError { .. } => return false }
+        // Build brute-force Marks whose grid always exceeds `most`, forcing plain scan
+        let marks_plain = Marks.build(sc, 1.0) catch { NpcError { .. } => return false }
+        marks_plain.cell = 1.0e20
+        marks_plain.cells.clear()
+        for k in 0u64..100u64 { marks_plain.cells.push(MarkCell { cx: 0i64, cz: 0i64, row: (k % 84u64).to_u32() }) }
+        let idx = scene.physics.query_index()
+        let .Some(grp) = plan.groups.get_view("g") else { return false }
+        let .Some(prof) = plan.config.profiles.get_view("g") else { return false }
+        let .Some(ow) = scene.pose("obs") else { return false }
+        let lc1 = pe_codec.SortedMap.new<(f32, u64)>()
+        let lc2 = pe_codec.SortedMap.new<(f32, u64)>()
+        let r_grid = sense_agent(sc, marks_grid, idx, 1u32, prof, grp[0u64], ow, mut lc1) catch { NpcError { .. } => return false }
+        let r_plain = sense_agent(sc, marks_plain, idx, 1u32, prof, grp[0u64], ow, mut lc2) catch { NpcError { .. } => return false }
+        r_grid.visible == r_plain.visible && r_grid.proximity == r_plain.proximity && r_grid.probes == r_plain.probes
+    }
+}
+
+// ============================================================================
+// 11. Rust `f51dca77f` Golden Differential Parity Regression Lock
+// ============================================================================
+
+test "rust f51dca77f differential parity: 0-ULP perception/policy/spots, byte-exact PNPC v1 and crowd rays" {
+    let hb: [u8; 64] = [0u8; 64]
+
+    // 1. Perception + occluded sound + TTL expiry + Atmosphere::visibility (0 ULP exact)
+    let pm: [u32; 8] = [0u32; 8]
+    assert run_npc_perception_parity(mut hb, mut pm) == 64u32
+    assert pm[0u64] == 0x4080_0000u32 // t1_dist == 4.0f32 (0 ULP)
+    assert pm[1u64] == 0x3f80_0000u32 // t1_exp  == 1.0f32 (0 ULP)
+    assert pm[2u64] == 0x3e08_ef6du32 // t3_heard_intensity == 0.13372584 (0 ULP)
+    assert pm[3u64] == 0x40b5_04f3u32 // t3_heard_dist == 5.656854 (0 ULP)
+    assert pm[4u64] == 1u32           // t4_expired == 1
+    assert pm[5u64] == 4u32           // t4_traces == 4
+    assert pm[7u64] == 0x3780_0080u32 // atmo_t1 == 0.000015259022 (0 ULP)
+
+    // 2. Policy utility scoring + canonical BLAKE3 Policy.fingerprint (byte-exact)
+    let fm: [u32; 6] = [0u32; 6]
+    assert run_npc_policy_parity(mut hb, mut fm) == 64u32
+    assert fm[0u64] == 2u32           // serial == 2
+    assert fm[2u64] == 0x3f66_6667u32 // t1_score == 0.90000004 (0 ULP)
+    assert fm[3u64] == 0x3f8a_3d71u32 // t3_score == 1.08000004 (0 ULP)
+    let pol_json = "{\"entry\":\"patrol\",\"modes\":{\"patrol\":{\"baseScore\":0.3,\"stayBonus\":0.15,\"priority\":1},\"engage\":{\"priority\":5,\"score\":[{\"sensor\":\"hasVisible\",\"weight\":0.6},{\"sensor\":\"nearestVisibleDistance\",\"range\":[0,10],\"curve\":\"inverse\",\"weight\":0.5}]},\"retreat\":{\"priority\":8,\"score\":[{\"fact\":\"affinity\",\"range\":[0,100],\"curve\":\"inverse\",\"weight\":1.2}]}}}"
+    let pol = Policy.from_json_str(pol_json) catch { NpcError { .. } => { assert false; return } }
+    assert pol.fingerprint() == "7329c2d27fdaf6b7986d66c2ba864ce9876344fb9691ddc84d9504ef2a097b60"
+
+    // 3. Spots EQS (reachable + coverFrom + exposure + sin_cos_turn: 0 ULP exact)
+    let sm: [u32; 6] = [0u32; 6]
+    assert run_npc_spots_claims_parity(mut hb, mut sm) == 64u32
+    assert sm[0u64] == 4u32           // evaluated == 4
+    assert sm[1u64] == 2u32           // passed == 2
+    assert sm[2u64] == 0x405b_e2c2u32 // best_score == 3.4357152 (0 ULP)
+    assert sm[3u64] == 0x3e2f_8a4fu32 // dark_exp == 0.17142604 (0 ULP)
+    assert sm[4u64] == 0x4034_ab91u32 // lit_exp == 2.8229716 (0 ULP)
+
+    // 4. NpcSimPlugin + NavProvider + shift_frame + byte-exact 174-byte PNPC v1 snapshot digest!
+    let nm: [u32; 4] = [0u32; 4]
+    let nn = run_npc_sim_state_parity(mut hb, mut nm)
+    assert nn == 64u32
+    assert nm[0u64] == 4u32 && nm[1u64] == 2u32 && nm[2u64] == 2u32 && nm[3u64] == 174u32
+    let sim_digest = std.text.from_utf8_lossy(hb[0u64..64u64])
+    assert sim_digest == "c6935b972294cb5ac4c55611f8a8022ec9e10b8ac196b79a48bbe5304a8f1c50"
+
+    // 5. 48-agent x 16-target x 12-occluder + sun + 4 shadow lights + 8 sounds crowd ray counts
+    let cm: [u32; 4] = [0u32; 4]
+    assert run_npc_crowd_perception_parity(mut hb, mut cm) == 64u32
+    assert cm[0u64] == 48u32 && cm[1u64] == 768u32 && cm[2u64] == 70u32 && cm[3u64] == 384u32
+}

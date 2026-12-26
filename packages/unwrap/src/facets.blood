@@ -1,0 +1,164 @@
+/// Which triangles lie side by side, and which lie in one plane.
+/// Exact 1:1 port of `crates/unwrap/src/facets.rs` (`f51dca77f`).
+namespace unwrap
+
+/// Triangles of one surface this close to parallel form one facet (~0.5 degrees).
+pub const COPLANAR: f64 = 0.0087
+
+/// A triangle thinner than this in metres has no direction of its own.
+priv const SLIVER: f64 = 1.0e-6
+
+/// Connected coplanar triangles of one surface.
+@derive(Eq, Show)
+pub struct Facet {
+    pub normal: DVec3
+    pub area: f64
+    pub center: DVec3
+    /// From the centre to the furthest corner.
+    pub radius: f64
+    pub surface: u32
+}
+
+@derive(Copy, Eq)
+priv struct HalfEdgeEntry {
+    pub key: u64
+    pub half_edge: u32
+}
+
+/// The half edge on the other side of each half edge, or `NONE_U32` for a hole or
+/// an edge with more than two faces. Half edge `3t + k` leaves corner `k`.
+@deterministic
+pub fn mates(solid: Shape) -> Vec<u32> {
+    let n_tri = solid.triangles.len()
+    let list = Vec.with_capacity<HalfEdgeEntry>(n_tri * 3u64)
+    for t in 0u64..n_tri {
+        let c = solid.triangles[t]
+        for k in 0u64..3u64 {
+            let a = c[k]
+            let b = c[(k + 1u64) % 3u64]
+            list.push(HalfEdgeEntry {
+                key: edge_key(a, b)
+                half_edge: (t * 3u64 + k).to_u32()
+            })
+        }
+    }
+    list.sort_by(|x: HalfEdgeEntry, y: HalfEdgeEntry| -> Ordering {
+        match u64_cmp(x.key, y.key) {
+            .Equal => u32_cmp(x.half_edge, y.half_edge)
+            ord => ord
+        }
+    })
+    let out = Vec.filled<u32>(list.len(), NONE_U32)
+    let i: u64 = 0u64
+    let m = list.len()
+    while i < m {
+        let key = list[i].key
+        let j = i + 1u64
+        while j < m && list[j].key == key {
+            j += 1u64
+        }
+        if j - i == 2u64 {
+            let a = list[i].half_edge
+            let b = list[i + 1u64].half_edge
+            let la = solid.triangles[(a / 3u32).to_u64()][(a % 3u32).to_u64()]
+            let lb = solid.triangles[(b / 3u32).to_u64()][(b % 3u32).to_u64()]
+            if la != lb {
+                out[a.to_u64()] = b
+                out[b.to_u64()] = a
+            }
+        }
+        i = j
+    }
+    out
+}
+
+@inline
+@deterministic
+priv fn angle_between(a: DVec3, b: DVec3) -> f64 {
+    std.f64.atan2(DVec3.length(DVec3.cross(a, b)), DVec3.dot(a, b))
+}
+
+/// The facet index of each triangle, and the list of facets.
+@deterministic
+pub fn facets(solid: Shape, mate_list: [u32]) -> (Vec<u32>, Vec<Facet>) {
+    let n_tri = solid.triangles.len()
+    let cross = Vec.with_capacity<DVec3>(n_tri)
+    let thin = Vec.with_capacity<bool>(n_tri)
+    for t in 0u64..n_tri {
+        let cr = solid.cross(t)
+        let c = solid.corners(t)
+        let d0 = dvec3_distance_squared(c[0u64], c[1u64])
+        let d1 = dvec3_distance_squared(c[1u64], c[2u64])
+        let d2 = dvec3_distance_squared(c[2u64], c[0u64])
+        let longest = f64_max(f64_max(d0, d1), d2)
+        thin.push(DVec3.length(cr) <= SLIVER * std.f64.sqrt(longest))
+        cross.push(cr)
+    }
+
+    let of = Vec.filled<u32>(n_tri, NONE_U32)
+    let out = Vec.new<Facet>()
+    let stack = Vec.new<u64>()
+
+    // Slivers join whatever reaches them first and only then stand alone.
+    for pass in 0u64..2u64 {
+        let want_thin = pass == 1u64
+        for seed in 0u64..n_tri {
+            if of[seed] != NONE_U32 || thin[seed] != want_thin {
+                continue
+            }
+            let id = out.len().to_u32()
+            let normal = DVec3.normalize_or_zero(cross[seed])
+            let sum = DVec3.ZERO
+            let center = DVec3.ZERO
+            let area = 0.0
+            of[seed] = id
+            stack.push(seed)
+            while !stack.is_empty() {
+                let t = stack.pop() catch { NotFound {} => break }
+                let size = DVec3.length(cross[t])
+                sum = sum + cross[t]
+                area = area + size * 0.5
+                let corners = solid.corners(t)
+                center = center + (corners[0u64] + corners[1u64] + corners[2u64]) * size
+                for k in 0u64..3u64 {
+                    let mate = mate_list[t * 3u64 + k]
+                    if mate == NONE_U32 {
+                        continue
+                    }
+                    let u = (mate / 3u32).to_u64()
+                    if of[u] == NONE_U32
+                        && solid.owner[u] == solid.owner[seed]
+                        && (thin[u] || angle_between(normal, cross[u]) < COPLANAR)
+                    {
+                        of[u] = id
+                        stack.push(u)
+                    }
+                }
+            }
+            let facet_center = if area > 0.0 {
+                center / (area * 6.0)
+            } else {
+                solid.corners(seed)[0u64]
+            }
+            out.push(Facet {
+                normal: dvec3_normalize_or(sum, DVec3.Y)
+                area
+                center: facet_center
+                radius: 0.0
+                surface: solid.owner[seed]
+            })
+        }
+    }
+
+    for t in 0u64..n_tri {
+        let fi = of[t].to_u64()
+        let c = solid.corners(t)
+        let fc = out[fi].center
+        let r = out[fi].radius
+        r = f64_max(r, dvec3_distance(c[0u64], fc))
+        r = f64_max(r, dvec3_distance(c[1u64], fc))
+        r = f64_max(r, dvec3_distance(c[2u64], fc))
+        out[fi].radius = r
+    }
+    (move of, move out)
+}

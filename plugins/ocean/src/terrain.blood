@@ -1,0 +1,497 @@
+/// Pure-Blood terrain surface and rigid-body hydrodynamic adapters for `pe-ocean`.
+/// Mirrors `world::Terrain`, `world::Water`, `world::Physics`, `world::Body`, and `world::Shape`
+/// so every algorithm in `shelf`, `hydrology`, `geometry`, `hydro`, `piece`, `compound`, and `sim`
+/// executes identically with zero cross-package dependency cycles.
+namespace pe_ocean
+
+pub const SIM_HZ: f32 = 60.0f32
+pub const SIM_DT: f32 = 1.0f32 / 60.0f32
+pub const GRAVITY: f32 = 9.81f32
+
+@derive(Copy, Eq, Show)
+pub enum TerrainForm {
+    Void
+    Flat
+    Slope
+    Channel
+}
+
+@derive(Copy, Eq, Show)
+pub enum LegacyWater {
+    Dry
+    Sea
+    River
+}
+
+/// Deterministic bathymetry / terrain heightfield query contract matching `world::Terrain`.
+@derive(Copy, Eq, Show)
+pub struct TerrainSurface {
+    pub form: TerrainForm
+    pub water: LegacyWater
+    pub elevation: f32
+    pub slope_x: f32
+    pub slope_z: f32
+    pub water_y: f32
+    pub has_holes_flag: bool
+    pub channel_half_width: f32
+    pub channel_depth: f32
+}
+
+pub fn TerrainSurface.void_dry() -> TerrainSurface {
+    TerrainSurface {
+        form: .Void
+        water: .Dry
+        elevation: 0.0f32
+        slope_x: 0.0f32
+        slope_z: 0.0f32
+        water_y: 0.0f32
+        has_holes_flag: false
+        channel_half_width: 6.0f32
+        channel_depth: 3.0f32
+    }
+}
+
+pub fn TerrainSurface.flat(elevation: f32, water: LegacyWater) -> TerrainSurface {
+    TerrainSurface {
+        form: .Flat
+        water
+        elevation
+        slope_x: 0.0f32
+        slope_z: 0.0f32
+        water_y: 0.0f32
+        has_holes_flag: false
+        channel_half_width: 6.0f32
+        channel_depth: 3.0f32
+    }
+}
+
+pub fn TerrainSurface.sloped_beach(elevation: f32, slope_x: f32, slope_z: f32) -> TerrainSurface {
+    TerrainSurface {
+        form: .Slope
+        water: .Sea
+        elevation
+        slope_x
+        slope_z
+        water_y: 0.0f32
+        has_holes_flag: false
+        channel_half_width: 6.0f32
+        channel_depth: 3.0f32
+    }
+}
+
+@deterministic
+@inline
+pub fn TerrainSurface.has_ground(t: TerrainSurface) -> bool {
+    !(t.form is .Void)
+}
+
+@deterministic
+@inline
+pub fn TerrainSurface.has_holes(t: TerrainSurface) -> bool {
+    t.has_holes_flag
+}
+
+@deterministic
+pub fn TerrainSurface.ground(t: TerrainSurface, x: f32, z: f32) -> Option<f32> {
+    match t.form {
+        .Void => .None
+        .Flat => .Some(t.elevation)
+        .Slope => .Some(t.elevation + t.slope_x * x + t.slope_z * z)
+        .Channel => {
+            let d = std.f32.abs(z)
+            if d < t.channel_half_width {
+                let u = d / t.channel_half_width
+                .Some(t.elevation - t.channel_depth * (1.0f32 - u * u))
+            } else {
+                .Some(t.elevation)
+            }
+        }
+    }
+}
+
+/// Legacy `Terrain.water` level matching `world::Terrain::water_level`.
+@deterministic
+pub fn TerrainSurface.legacy_water_level(t: TerrainSurface, _x: f32, _z: f32) -> Option<f32> {
+    match t.water {
+        .Dry => .None
+        .Sea | .River => .Some(t.water_y)
+    }
+}
+
+/// Deterministic digest of the terrain configuration for GPU bed-cache invalidation.
+pub fn TerrainSurface.digest(t: TerrainSurface) -> str {
+    let tag: u32 = match t.form {
+        .Void => 0u32
+        .Flat => 1u32
+        .Slope => 2u32
+        .Channel => 3u32
+    }
+    let wtag: u32 = match t.water {
+        .Dry => 0u32
+        .Sea => 1u32
+        .River => 2u32
+    }
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_u32_le(tag)
+    b.push_u32_le(wtag)
+    b.push_u32_le(std.f32.to_bits(canon_zero(t.elevation)))
+    b.push_u32_le(std.f32.to_bits(canon_zero(t.slope_x)))
+    b.push_u32_le(std.f32.to_bits(canon_zero(t.slope_z)))
+    b.push_u32_le(std.f32.to_bits(canon_zero(t.water_y)))
+    b.push_u32_le(if t.has_holes_flag { 1u32 } else { 0u32 })
+    b.push_u32_le(std.f32.to_bits(canon_zero(t.channel_half_width)))
+    b.push_u32_le(std.f32.to_bits(canon_zero(t.channel_depth)))
+    let raw = std.bytes.Bytes.into_vec(move b)
+    pe_codec.digest(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Rigid-body Hydrodynamics Shapes & World Adapter (matches `world::Physics`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BodyKind {
+    Static
+    Dynamic
+    Kinematic
+}
+
+@derive(Eq)
+pub struct ConvexPart {
+    pub vertices: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+}
+
+@derive(Eq)
+pub enum HydroShape {
+    Box { half_extents: [f32; 3] }
+    Sphere { radius: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    Convex { part: ConvexPart }
+    Compound { parts: Vec<ConvexPart> }
+}
+
+pub fn HydroShape.half_extents(s: HydroShape) -> [f32; 3] {
+    match s {
+        .Box { half_extents } => half_extents
+        .Sphere { radius } => [radius, radius, radius]
+        .Capsule { radius, half_height } => [radius, half_height + radius, radius]
+        .Convex { part } => convex_part_half_extents(part)
+        .Compound { parts } => {
+            if parts.is_empty() { return [0.5f32, 0.5f32, 0.5f32] }
+            let lo: [f32; 3] = [1.0e9f32, 1.0e9f32, 1.0e9f32]
+            let hi: [f32; 3] = [-1.0e9f32, -1.0e9f32, -1.0e9f32]
+            for i in 0u64..parts.len() {
+                let vs = parts[i].vertices.view_of()
+                for j in 0u64..vs.len() {
+                    let v = vs[j]
+                    for k in 0u64..3u64 {
+                        if v[k] < lo[k] { lo[k] = v[k] }
+                        if v[k] > hi[k] { hi[k] = v[k] }
+                    }
+                }
+            }
+            [
+                std.f32.max(0.05f32, 0.5f32 * (hi[0u64] - lo[0u64])),
+                std.f32.max(0.05f32, 0.5f32 * (hi[1u64] - lo[1u64])),
+                std.f32.max(0.05f32, 0.5f32 * (hi[2u64] - lo[2u64])),
+            ]
+        }
+    }
+}
+
+@deterministic
+pub fn convex_part_half_extents(part: ConvexPart) -> [f32; 3] {
+    if part.vertices.is_empty() { return [0.5f32, 0.5f32, 0.5f32] }
+    let lo: [f32; 3] = [1.0e9f32, 1.0e9f32, 1.0e9f32]
+    let hi: [f32; 3] = [-1.0e9f32, -1.0e9f32, -1.0e9f32]
+    for i in 0u64..part.vertices.len() {
+        let v = part.vertices[i]
+        for k in 0u64..3u64 {
+            if v[k] < lo[k] { lo[k] = v[k] }
+            if v[k] > hi[k] { hi[k] = v[k] }
+        }
+    }
+    [
+        std.f32.max(0.05f32, 0.5f32 * (hi[0u64] - lo[0u64])),
+        std.f32.max(0.05f32, 0.5f32 * (hi[1u64] - lo[1u64])),
+        std.f32.max(0.05f32, 0.5f32 * (hi[2u64] - lo[2u64])),
+    ]
+}
+
+@derive(Eq)
+pub struct HydroBody {
+    pub id: str
+    pub kind: BodyKind
+    pub enabled: bool
+    pub mass: f32
+    pub inv_mass: f32
+    pub inertia_diag: [f32; 3]
+    pub inv_inertia_diag: [f32; 3]
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4] // xyzw quaternion
+    pub linear_velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub buoyancy: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub can_sleep: bool
+    pub shape: HydroShape
+    pub pending_impulse: [f32; 3]
+    pub pending_ang_impulse: [f32; 3]
+}
+
+@deterministic
+pub fn compute_box_inertia(mass: f32, half: [f32; 3]) -> [f32; 3] {
+    let sx = 2.0f32 * half[0u64]
+    let sy = 2.0f32 * half[1u64]
+    let sz = 2.0f32 * half[2u64]
+    let k = mass / 12.0f32
+    [
+        std.f32.max(1.0e-4f32, k * (sy * sy + sz * sz)),
+        std.f32.max(1.0e-4f32, k * (sx * sx + sz * sz)),
+        std.f32.max(1.0e-4f32, k * (sx * sx + sy * sy)),
+    ]
+}
+
+pub fn HydroBody.new_dynamic(
+    id: str,
+    mass: f32,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    velocity: [f32; 3],
+    shape: HydroShape,
+) -> HydroBody {
+    let m = std.f32.max(1.0e-3f32, mass)
+    let half = shape.half_extents()
+    let inertia = match shape {
+        .Sphere { radius } => {
+            let i = std.f32.max(1.0e-4f32, 0.4f32 * m * radius * radius)
+            [i, i, i]
+        }
+        _ => compute_box_inertia(m, half)
+    }
+    HydroBody {
+        id: id.clone()
+        kind: .Dynamic
+        enabled: true
+        mass: m
+        inv_mass: 1.0f32 / m
+        inertia_diag: inertia
+        inv_inertia_diag: [1.0f32 / inertia[0u64], 1.0f32 / inertia[1u64], 1.0f32 / inertia[2u64]]
+        translation
+        rotation
+        linear_velocity: velocity
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        buoyancy: 0.0f32
+        linear_damping: 0.0f32
+        angular_damping: 0.0f32
+        can_sleep: false
+        shape: shape.clone()
+        pending_impulse: [0.0f32, 0.0f32, 0.0f32]
+        pending_ang_impulse: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn HydroBody.new_kinematic(
+    id: str,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    velocity: [f32; 3],
+    shape: HydroShape,
+) -> HydroBody {
+    HydroBody {
+        id: id.clone()
+        kind: .Kinematic
+        enabled: true
+        mass: 1000.0f32
+        inv_mass: 0.0f32
+        inertia_diag: [1000.0f32, 1000.0f32, 1000.0f32]
+        inv_inertia_diag: [0.0f32, 0.0f32, 0.0f32]
+        translation
+        rotation
+        linear_velocity: velocity
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        buoyancy: 0.0f32
+        linear_damping: 0.0f32
+        angular_damping: 0.0f32
+        can_sleep: false
+        shape: shape.clone()
+        pending_impulse: [0.0f32, 0.0f32, 0.0f32]
+        pending_ang_impulse: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+@deterministic
+pub fn HydroBody.rotation_quat(b: HydroBody) -> pe_math.Quat {
+    pe_math.Quat.from_array(b.rotation).normalize()
+}
+
+/// Applies a linear + angular impulse in world space (matching `world::Physics::apply_impulses`).
+@deterministic
+pub fn HydroBody.apply_world_impulse(mut b: HydroBody, linear: [f32; 3], angular: [f32; 3]) {
+    if !(b.kind is .Dynamic) || !b.enabled { return }
+    for i in 0u64..3u64 {
+        b.pending_impulse[i] = b.pending_impulse[i] + linear[i]
+        b.pending_ang_impulse[i] = b.pending_ang_impulse[i] + angular[i]
+    }
+}
+
+/// Applies world-space gravity, pending hydrodynamic impulses, linear/angular damping, and integrates pose.
+@deterministic
+pub fn HydroBody.step(mut b: HydroBody, dt: f32) {
+    if !b.enabled { return }
+    match b.kind {
+        .Static => {}
+        .Kinematic => {
+            for i in 0u64..3u64 {
+                b.translation[i] = b.translation[i] + b.linear_velocity[i] * dt
+            }
+            b.pending_impulse = [0.0f32, 0.0f32, 0.0f32]
+            b.pending_ang_impulse = [0.0f32, 0.0f32, 0.0f32]
+        }
+        .Dynamic => {
+            // Apply accumulated impulses + gravity
+            let q = b.rotation_quat()
+            let inv_q = q.conjugate()
+            b.linear_velocity[0u64] = b.linear_velocity[0u64] + b.pending_impulse[0u64] * b.inv_mass
+            b.linear_velocity[1u64] = b.linear_velocity[1u64] + b.pending_impulse[1u64] * b.inv_mass - GRAVITY * dt
+            b.linear_velocity[2u64] = b.linear_velocity[2u64] + b.pending_impulse[2u64] * b.inv_mass
+
+            let ang_local = inv_q.mul_vec3(pe_math.Vec3.from_array(b.pending_ang_impulse))
+            let dw_local = pe_math.Vec3.new(
+                ang_local.x * b.inv_inertia_diag[0u64],
+                ang_local.y * b.inv_inertia_diag[1u64],
+                ang_local.z * b.inv_inertia_diag[2u64],
+            )
+            let dw_world = q.mul_vec3(dw_local)
+            b.angular_velocity[0u64] = b.angular_velocity[0u64] + dw_world.x
+            b.angular_velocity[1u64] = b.angular_velocity[1u64] + dw_world.y
+            b.angular_velocity[2u64] = b.angular_velocity[2u64] + dw_world.z
+
+            // Damping
+            let ld = std.f32.max(0.0f32, 1.0f32 - b.linear_damping * dt)
+            let ad = std.f32.max(0.0f32, 1.0f32 - b.angular_damping * dt)
+            for i in 0u64..3u64 {
+                b.linear_velocity[i] = b.linear_velocity[i] * ld
+                b.angular_velocity[i] = b.angular_velocity[i] * ad
+                b.translation[i] = b.translation[i] + b.linear_velocity[i] * dt
+            }
+
+            // Integrate quaternion: dq = 0.5 * [w, 0] * q * dt
+            let wx = b.angular_velocity[0u64]
+            let wy = b.angular_velocity[1u64]
+            let wz = b.angular_velocity[2u64]
+            let w_speed = std.f32.sqrt(wx * wx + wy * wy + wz * wz)
+            if w_speed > 1.0e-7f32 {
+                let half_angle = 0.5f32 * w_speed * dt
+                let s = std.f32.sin(half_angle) / w_speed
+                let c = std.f32.cos(half_angle)
+                let dq = pe_math.Quat.from_xyzw(wx * s, wy * s, wz * s, c)
+                let q_next = dq.mul_quat(q).normalize()
+                b.rotation = q_next.to_array()
+            }
+
+            b.pending_impulse = [0.0f32, 0.0f32, 0.0f32]
+            b.pending_ang_impulse = [0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+}
+
+/// Deterministic ordered registry of physics bodies for hydrodynamic stepping and dry-deck tracking.
+pub struct HydroWorld {
+    pub bodies: pe_codec.SortedMap<HydroBody>
+}
+
+pub fn HydroWorld.new() -> HydroWorld {
+    HydroWorld { bodies: pe_codec.SortedMap.new<HydroBody>() }
+}
+
+pub fn HydroWorld.insert(mut w: HydroWorld, move body: HydroBody) {
+    let key = body.id.clone()
+    let _ = w.bodies.insert(move key, move body)
+}
+
+pub fn HydroWorld.get_cloned(w: HydroWorld, id: str) -> Option<HydroBody> {
+    w.bodies.get_cloned(id)
+}
+
+pub fn HydroWorld.set(mut w: HydroWorld, move body: HydroBody) {
+    let key = body.id.clone()
+    let _ = w.bodies.insert(move key, move body)
+}
+
+pub fn HydroWorld.pose(w: HydroWorld, id: str) -> Option<(pe_math.Vec3, pe_math.Quat)> {
+    let .Some(b) = w.bodies.get_view(id) else { return .None }
+    if !b.enabled { return .None }
+    .Some((pe_math.Vec3.from_array(b.translation), pe_math.Quat.from_array(b.rotation).normalize()))
+}
+
+pub fn HydroWorld.teleport(mut w: HydroWorld, id: str, translation: [f32; 3], rotation: [f32; 4]) -> bool {
+    let .Some(b) = w.bodies.get_cloned(id) else { return false }
+    b.translation = translation
+    b.rotation = rotation
+    w.set(move b)
+    true
+}
+
+pub fn HydroWorld.shift_frame(mut w: HydroWorld, delta: [f32; 3]) {
+    let keys = w.bodies.keys_cloned()
+    for i in 0u64..keys.len() {
+        if w.bodies.get_cloned(keys[i]) is .Some(b) {
+            b.translation[0u64] = b.translation[0u64] - delta[0u64]
+            b.translation[1u64] = b.translation[1u64] - delta[1u64]
+            b.translation[2u64] = b.translation[2u64] - delta[2u64]
+            w.set(move b)
+        }
+    }
+}
+
+pub fn HydroWorld.step_all(mut w: HydroWorld, dt: f32) {
+    let keys = w.bodies.keys_cloned()
+    for i in 0u64..keys.len() {
+        if w.bodies.get_cloned(keys[i]) is .Some(b) {
+            b.step(dt)
+            w.set(move b)
+        }
+    }
+}
+
+/// Canonicalizes `-0.0` to `+0.0` (matches Rust `canon_zero` in `sim.rs`).
+@deterministic
+@inline
+pub fn canon_zero(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@deterministic
+@inline
+pub fn canon_zero_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Smoothstep matching WGSL / Rust `smoothstep(edge0, edge1, x)`.
+@deterministic
+@inline
+pub fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0
+    if denom == 0.0f32 { return if x < edge0 { 0.0f32 } else { 1.0f32 } }
+    let t = pe_math.f32_clamp((x - edge0) / denom, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Euclidean modulo matching Rust `f32::rem_euclid`.
+@deterministic
+@inline
+pub fn rem_euclid_f32(a: f32, b: f32) -> f32 {
+    let r = a % b
+    if r < 0.0f32 { r + std.f32.abs(b) } else { r }
+}
+
+/// Euclidean modulo matching Rust `f64::rem_euclid`.
+@deterministic
+@inline
+pub fn rem_euclid_f64(a: f64, b: f64) -> f64 {
+    let r = a % b
+    if r < 0.0 { r + std.f64.abs(b) } else { r }
+}

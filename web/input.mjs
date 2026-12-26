@@ -1,7 +1,7 @@
 // Device state belongs to this page. The simulation receives only normalized
-// action names and levels. The rules that turn devices into those levels are
-// the player's own Rust (crates/render/src/input.rs), which the desktop player
-// uses too. This module reads the browser's devices and passes them on.
+// action names and levels. The rules that turn devices into those levels come
+// from the Venom player runtime, which the desktop player shares too. This
+// module reads the browser's devices and passes them on.
 let player
 // Use an instance of the player module that this page already has.
 export function connect(bindings){player=bindings}
@@ -9,7 +9,8 @@ export function connect(bindings){player=bindings}
 // then answer at once, without waiting for the worker.
 async function instantiate(module){
   const bindings=await import('./player.js')
-  await bindings.default({module_or_path:module})
+  if(typeof bindings.initSync==='function')bindings.initSync({module})
+  else await bindings.default({module})
   connect(bindings)
 }
 // Listen to a runtime worker. Its first `world` message carries the compiled
@@ -389,7 +390,7 @@ function quantizeController(c){
     ...(hand&&{hand}),
   }
 }
-// Build a deterministic, schema-validated `xr` input record for `crates/world/src/arcade/xr.rs`.
+// Build a deterministic, schema-validated `xr` input record for Venom `world/arcade/xr`.
 export function quantizeXrFrame(meta){
   if(!meta)return null
   const head=quantizePose(meta.head)

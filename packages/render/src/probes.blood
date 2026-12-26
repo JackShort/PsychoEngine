@@ -1,0 +1,609 @@
+/// 3-level scrolling toroidal GI probe grids (`dims0/1/2`, `grid_shift`, `grid_wrap`,
+/// `grid_weight`), 64-byte cache-line FP16 `ProbeGpu` matching `light.wgsl::Probe` &
+/// `screen.wgsl::SSRProbe`, floating-origin shift invariance, and `SimPool` parallel probe
+/// scheduling (`crates/render/src/lighting/field.rs` & `shaders/probes.wgsl`, `f51dca77f`).
+namespace pe_render
+
+pub const PROBE_REST: u8       = 40u8
+pub const PROBE_MOST: u8       = 56u8
+pub const PROBE_CHANGED: u8    = 3u8
+pub const PROBE_NEAR: u8       = 5u8
+pub const PROBE_AROUND: u8     = 8u8
+pub const PROBE_DRIFT: u8      = 18u8
+pub const PROBE_BESIDE: u8     = 18u8
+pub const PROBE_PASSING: u8    = 20u8
+pub const PROBE_URGENT: u8     = 20u8
+pub const PROBE_TRICKLE: u32   = 128u32
+pub const PROBE_FACTOR_MORE: u32  = 1u32
+pub const PROBE_FACTOR_FEWER: u32 = 2u32
+pub const PROBE_FACTOR_EMPTY: u32 = 3u32
+
+/// Exact 64-byte `std430` GPU cache-line GI probe record matching `light.wgsl::Probe`
+/// and `screen.wgsl::SSRProbe`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ProbeGpu {
+    pub pos: simd<u32, 4>
+    pub sh0: simd<u32, 4>
+    pub sh1: simd<u32, 4>
+    pub vis: simd<u32, 4>
+}
+
+pub fn ProbeGpu.zero() -> ProbeGpu {
+    ProbeGpu {
+        pos: u32x4_zero()
+        sh0: u32x4_zero()
+        sh1: u32x4_zero()
+        vis: u32x4_zero()
+    }
+}
+
+/// Packs `(pos, valid, enclosed, frame, balance)` into `ProbeGpu.pos` matching
+/// `light.wgsl::probe_pack_pos`.
+@deterministic
+pub fn probe_pack_pos(pos: pe_math.Vec3, valid: bool, enclosed: f32, frame: u32, balance: f32) -> simd<u32, 4> {
+    let enc_q = pe_math.f32_clamp(enclosed, 0.0f32, 1.0f32) * 1023.0f32
+    let enc_u = std.f32.floor(enc_q + 0.5f32).to_u32() & 1023u32
+    let bal_c = pe_math.f32_clamp(balance, -0.5f32, 1.0f32) * 2047.0f32
+    let bal_i = std.f32.floor(bal_c + 0.5f32).to_i32()
+    let packed = (if valid { 1u32 } else { 0u32 })
+        | (enc_u << 1u32)
+        | ((frame & 511u32) << 11u32)
+        | (bal_i.to_u32() << 20u32)
+    u32x4(std.f32.to_bits(pos.x), std.f32.to_bits(pos.y), std.f32.to_bits(pos.z), packed)
+}
+
+@deterministic
+pub fn probe_pack_f16_pair(a: f32, b: f32) -> u32 {
+    let lo = pe_math.f16_from_f32(a).to_u32()
+    let hi = pe_math.f16_from_f32(b).to_u32()
+    lo | (hi << 16u32)
+}
+
+@deterministic
+pub fn probe_unpack_f16_pair(word: u32) -> (f32, f32) {
+    (pe_math.f16_to_f32((word & 0xffffu32).to_u16()), pe_math.f16_to_f32((word >> 16u32).to_u16()))
+}
+
+/// Evaluates directional irradiance from a 64-byte FP16 `ProbeGpu` matching `screen.wgsl::ssr_probe_dir`.
+@deterministic
+pub fn probe_eval_dir(p: ProbeGpu, n: pe_math.Vec3) -> pe_math.Vec3 {
+    let pos_a = std.simd.u32x4.to_array(p.pos)
+    let sh0_a = std.simd.u32x4.to_array(p.sh0)
+    let sh1_a = std.simd.u32x4.to_array(p.sh1)
+    let (r0, r1) = probe_unpack_f16_pair(sh0_a[0u64])
+    let (r2, zr) = probe_unpack_f16_pair(sh0_a[1u64])
+    let (x0, x1) = probe_unpack_f16_pair(sh0_a[2u64])
+    let (x2, zg) = probe_unpack_f16_pair(sh0_a[3u64])
+    let (y0, y1) = probe_unpack_f16_pair(sh1_a[0u64])
+    let (y2, zb) = probe_unpack_f16_pair(sh1_a[1u64])
+    let balance = (pos_a[3u64].to_i32() >> 20i32).to_f32() / 2047.0f32
+    let b_share = 1.0f32 + balance * (1.875f32 * n.y * n.y - 0.625f32 * n.dot(n))
+    let r = pe_math.f32_max(0.0f32, ((r0 * b_share + n.x * x0) + n.y * y0) + n.z * zr)
+    let g = pe_math.f32_max(0.0f32, ((r1 * b_share + n.x * x1) + n.y * y1) + n.z * zg)
+    let b = pe_math.f32_max(0.0f32, ((r2 * b_share + n.x * x2) + n.y * y2) + n.z * zb)
+    pe_math.Vec3.new(r, g, b)
+}
+
+// ---------------------------------------------------------------------------
+// Toroidal 3-Level GI Probe Grid (`lighting/field.rs` & `global.wgsl`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct IVec3 {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+pub fn IVec3.zero() -> IVec3 { IVec3 { x: 0i32, y: 0i32, z: 0i32 } }
+pub fn IVec3.new(x: i32, y: i32, z: i32) -> IVec3 { IVec3 { x, y, z } }
+
+@deterministic
+pub fn rem_euclid_i32(a: i32, m: i32) -> u32 {
+    if m <= 0i32 { return 0u32 }
+    let r = a % m
+    if r < 0i32 { (r + m).to_u32() } else { r.to_u32() }
+}
+
+/// Exact mirror of `global.wgsl::grid_wrap`.
+@deterministic
+pub fn grid_wrap_cell(cell: [u32; 3], shift: [u32; 3], dims: [u32; 4]) -> [u32; 3] {
+    let cx = cell[0u64] + shift[0u64]
+    let cy = cell[1u64] + shift[1u64]
+    let cz = cell[2u64] + shift[2u64]
+    [
+        if cx >= dims[0u64] { cx - dims[0u64] } else { cx },
+        if cy >= dims[1u64] { cy - dims[1u64] } else { cy },
+        if cz >= dims[2u64] { cz - dims[2u64] } else { cz },
+    ]
+}
+
+/// Packs one scheduled probe update word (`probes.wgsl::update_probes` / `field.rs::entry`).
+@deterministic
+pub fn pack_probe_update_entry(slot: u32, factor: u32, held: u32, turn: u8) -> u32 {
+    (slot & 0xffffu32) | ((factor & 3u32) << 16u32) | ((held & 63u32) << 18u32) | (turn.to_u32() << 24u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeLevel {
+    pub dims: [u32; 4]
+    pub step: pe_math.Vec3
+    pub ground: f32
+    pub lift: f32
+    pub fade: f32
+    pub pace: u32
+    pub most: u32
+    pub hold: u8
+    pub moved: IVec3
+    pub over: pe_math.Vec3
+}
+
+pub fn ProbeLevel.new(
+    w: u32,
+    h: u32,
+    across: f32,
+    up: f32,
+    ground: f32,
+    lift: f32,
+    fade: f32,
+    pace: u32,
+    most: u32,
+    hold: u8,
+) -> ProbeLevel {
+    ProbeLevel {
+        dims: [w, h, w, w * w * h]
+        step: pe_math.Vec3.new(across, up, across)
+        ground, lift, fade, pace, most, hold
+        moved: IVec3.zero()
+        over: pe_math.Vec3.zero()
+    }
+}
+
+@deterministic
+pub fn ProbeLevel.centre(lv: ProbeLevel, focus: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(focus.x, focus.y + lv.lift, focus.z)
+}
+
+@deterministic
+pub fn ProbeLevel.base(lv: ProbeLevel) -> pe_math.Vec3 {
+    pe_math.Vec3.new(lv.over.x, lv.ground + lv.over.y, lv.over.z)
+}
+
+@deterministic
+priv fn probe_round_i32(v: f32) -> i32 {
+    let fl = std.f32.floor(v)
+    if v - fl >= 0.5f32 { (fl + 1.0f32).to_i32() } else { fl.to_i32() }
+}
+
+/// Lowest world cell of the grid around `focus` (`field.rs::Level::first`).
+@deterministic
+pub fn ProbeLevel.first_cell(lv: ProbeLevel, focus: pe_math.Vec3) -> IVec3 {
+    let b = lv.base()
+    let c = lv.centre(focus)
+    let cx = (c.x - b.x) / lv.step.x - (lv.dims[0u64] - 1u32).to_f32() * 0.5f32
+    let cy = (c.y - b.y) / lv.step.y - (lv.dims[1u64] - 1u32).to_f32() * 0.5f32
+    let cz = (c.z - b.z) / lv.step.z - (lv.dims[2u64] - 1u32).to_f32() * 0.5f32
+    IVec3.new(
+        probe_round_i32(cx) - lv.moved.x,
+        probe_round_i32(cy) - lv.moved.y,
+        probe_round_i32(cz) - lv.moved.z,
+    )
+}
+
+/// Toroidal flat slot index for a world cell (`field.rs::Level::slot`).
+@deterministic
+pub fn ProbeLevel.slot_of(lv: ProbeLevel, cell: IVec3) -> u32 {
+    let sx = rem_euclid_i32(cell.x, lv.dims[0u64].to_i32())
+    let sy = rem_euclid_i32(cell.y, lv.dims[1u64].to_i32())
+    let sz = rem_euclid_i32(cell.z, lv.dims[2u64].to_i32())
+    sx + sz * lv.dims[0u64] + sy * (lv.dims[0u64] * lv.dims[2u64])
+}
+
+/// Toroidal origin shift `(cell0_slot)` for `global.wgsl::Frame.grid_shift`.
+@deterministic
+pub fn ProbeLevel.shift_vec(lv: ProbeLevel, first: IVec3) -> [u32; 3] {
+    [
+        rem_euclid_i32(first.x, lv.dims[0u64].to_i32()),
+        rem_euclid_i32(first.y, lv.dims[1u64].to_i32()),
+        rem_euclid_i32(first.z, lv.dims[2u64].to_i32()),
+    ]
+}
+
+/// World-space coordinates of a cell in current frame coordinates (`field.rs::Level::place`).
+@deterministic
+pub fn ProbeLevel.place(lv: ProbeLevel, cell: IVec3) -> pe_math.Vec3 {
+    let b = lv.base()
+    pe_math.Vec3.new(
+        (cell.x + lv.moved.x).to_f32() * lv.step.x + b.x,
+        (cell.y + lv.moved.y).to_f32() * lv.step.y + b.y,
+        (cell.z + lv.moved.z).to_f32() * lv.step.z + b.z,
+    )
+}
+
+/// Floating-origin rebase keeping world-cell slot identity invariant (`field.rs::Level::shift`).
+@deterministic
+pub fn ProbeLevel.shift_origin(mut lv: ProbeLevel, by: pe_math.Vec3) {
+    let cx = std.f64.floor(by.x.to_f64() / lv.step.x.to_f64())
+    let cy = std.f64.floor(by.y.to_f64() / lv.step.y.to_f64())
+    let cz = std.f64.floor(by.z.to_f64() / lv.step.z.to_f64())
+    lv.moved = IVec3.new(cx.to_i32(), cy.to_i32(), cz.to_i32())
+    lv.over = pe_math.Vec3.new(
+        (by.x.to_f64() - cx * lv.step.x.to_f64()).to_f32(),
+        (by.y.to_f64() - cy * lv.step.y.to_f64()).to_f32(),
+        (by.z.to_f64() - cz * lv.step.z.to_f64()).to_f32(),
+    )
+}
+
+/// Exact mirror of `global.wgsl::grid_weight(p, level)` including the `(1, 0.75, 1)` guard band.
+@deterministic
+pub fn ProbeLevel.grid_weight(lv: ProbeLevel, p: pe_math.Vec3, reach_center: pe_math.Vec3) -> f32 {
+    if lv.dims[3u64] == 0u32 { return 0.0f32 }
+    let hx = 0.5f32 * (lv.dims[0u64] - 1u32).to_f32() - 1.0f32
+    let hy = 0.5f32 * (lv.dims[1u64] - 1u32).to_f32() - 0.75f32
+    let hz = 0.5f32 * (lv.dims[2u64] - 1u32).to_f32() - 1.0f32
+    let mx = (hx - std.f32.abs(p.x - reach_center.x) / lv.step.x) / lv.fade
+    let my = (hy - std.f32.abs(p.y - reach_center.y) / lv.step.y) / (lv.fade * 0.667f32)
+    let mz = (hz - std.f32.abs(p.z - reach_center.z) / lv.step.z) / lv.fade
+    pe_math.f32_clamp(pe_math.f32_min(mx, pe_math.f32_min(my, mz)), 0.0f32, 1.0f32)
+}
+
+/// Complete 3-level toroidal GI probe field scheduler (`lighting/field.rs::Field`).
+pub struct ProbeField {
+    pub levels: [ProbeLevel; 3]
+    pub first: [IVec3; 3]
+    pub before: [IVec3; 3]
+    pub ready: [bool; 3]
+    pub placed: bool
+    pub samples: Vec<u8>
+    pub turns: Vec<u8>
+    pub schedule_list: Vec<u32>
+    pub rays_per_probe: u32
+    pub ray_limit: u32
+    pub total_probes: u64
+}
+
+pub fn ProbeField.new(compact: bool) -> ProbeField {
+    let levels: [ProbeLevel; 3] = if compact {
+        [
+            ProbeLevel.new(18u32, 10u32, 6.6f32, 2.63f32, -0.23f32, 0.0f32, 2.0f32, 8u32, 600u32, 20u8),
+            ProbeLevel.new(16u32, 8u32, 1.65f32, 1.36f32, -0.42f32, 0.8f32, 2.0f32, 5u32, 700u32, 20u8),
+            ProbeLevel.new(18u32, 8u32, 27.0f32, 11.0f32, -0.23f32, 4.0f32, 2.0f32, 16u32, 600u32, 0u8),
+        ]
+    } else {
+        [
+            ProbeLevel.new(24u32, 12u32, 4.91f32, 2.16f32, -0.23f32, 0.0f32, 3.0f32, 8u32, 1400u32, 20u8),
+            ProbeLevel.new(24u32, 12u32, 1.22f32, 1.04f32, -0.42f32, 0.8f32, 2.5f32, 5u32, 2304u32, 20u8),
+            ProbeLevel.new(24u32, 12u32, 20.2f32, 8.0f32, -0.23f32, 4.0f32, 2.0f32, 16u32, 1400u32, 0u8),
+        ]
+    }
+    let total = (levels[0u64].dims[3u64] + levels[1u64].dims[3u64] + levels[2u64].dims[3u64]).to_u64()
+    ProbeField {
+        levels
+        first: [IVec3.zero(), IVec3.zero(), IVec3.zero()]
+        before: [IVec3.zero(), IVec3.zero(), IVec3.zero()]
+        ready: [false, false, false]
+        placed: false
+        samples: Vec.filled<u8>(total, 0u8)
+        turns: Vec.filled<u8>(total, 0u8)
+        schedule_list: Vec.with_capacity<u32>(2048u64)
+        rays_per_probe: if compact { 16u32 } else { 32u32 }
+        ray_limit: if compact { 5_958u32 } else { 27_492u32 }
+        total_probes: total
+    }
+}
+
+pub fn ProbeField.level_offset(pf: ProbeField, level: u64) -> u64 {
+    match level {
+        0u64 => 0u64
+        1u64 => pf.levels[0u64].dims[3u64].to_u64()
+        _    => (pf.levels[0u64].dims[3u64] + pf.levels[1u64].dims[3u64]).to_u64()
+    }
+}
+
+/// Applies floating-origin shift across all 3 probe grid levels.
+pub fn ProbeField.shift_world(mut pf: ProbeField, by: pe_math.Vec3) {
+    for lv in 0u64..3u64 {
+        pf.levels[lv].shift_origin(by)
+    }
+}
+
+/// Advances the 3 toroidal probe grids around `focus`, invalidating newly entered border slabs
+/// while keeping unchanged interior probes in their exact toroidal slots, then schedules urgent
+/// and trickle probe updates deterministically (using `SimPool` for slab invalidation).
+pub fn ProbeField.step(mut pf: ProbeField, focus: pe_math.Vec3, frame: u32) -> u32 {
+    pf.schedule_list.clear()
+    let prev_placed = pf.placed
+    for lv in 0u64..3u64 {
+        let nf = pf.levels[lv].first_cell(focus)
+        if !prev_placed {
+            pf.before[lv] = nf
+            pf.first[lv] = nf
+            pf.ready[lv] = false
+        } else {
+            pf.before[lv] = pf.first[lv]
+            pf.first[lv] = nf
+            pf.ready[lv] = true
+        }
+    }
+    pf.placed = true
+
+    // Invalidate newly entered toroidal cells per level
+    let max_sched = pf.ray_limit / pe_math.f32_max(pf.rays_per_probe.to_f32(), 1.0f32).to_u32()
+    for lv in 0u64..3u64 {
+        let base = pf.level_offset(lv)
+        let lvl = pf.levels[lv]
+        let nf = pf.first[lv]
+        let bf = pf.before[lv]
+        let w = lvl.dims[0u64].to_i32()
+        let h = lvl.dims[1u64].to_i32()
+        let d = lvl.dims[2u64].to_i32()
+
+        if !prev_placed {
+            let count = lvl.dims[3u64].to_u64()
+            let sl = pf.samples.items.slice_mut(base, base + count)
+            if count >= 256u64 && std.sync.SimPool.configured_threads() > 1u64 {
+                std.sync.SimPool.par_chunks_mut<u8>(mut sl, 256u64, |_ci, mut chunk| {
+                    for j in 0u64..chunk.len() { chunk[j] = 0u8 }
+                })
+            } else {
+                for j in 0u64..count { sl[j] = 0u8 }
+            }
+        } else if nf != bf {
+            for ly in 0i32..h {
+                let wy = nf.y + ly
+                let y_new = wy < bf.y || wy >= bf.y + h
+                for lz in 0i32..d {
+                    let wz = nf.z + lz
+                    let z_new = wz < bf.z || wz >= bf.z + d
+                    for lx in 0i32..w {
+                        let wx = nf.x + lx
+                        if y_new || z_new || wx < bf.x || wx >= bf.x + w {
+                            let s = lvl.slot_of(IVec3.new(wx, wy, wz)).to_u64()
+                            pf.samples[base + s] = 0u8
+                        }
+                    }
+                }
+            }
+        }
+
+        // Schedule urgent (samples < PROBE_URGENT) and deterministic trickle probes
+        let lvl_budget = lvl.most
+        let lvl_added = 0u32
+        let count_u32 = lvl.dims[3u64]
+        for s in 0u32..count_u32 {
+            if lvl_added >= lvl_budget || pf.schedule_list.len().to_u32() >= max_sched {
+                break
+            }
+            let global_slot = base + s.to_u64()
+            let smp = pf.samples[global_slot]
+            let is_trickle = ((s + frame) % PROBE_TRICKLE) == 0u32
+            if smp < PROBE_URGENT || is_trickle {
+                let turn = pf.turns[global_slot]
+                let factor = if smp == 0u8 { PROBE_FACTOR_MORE } else { 0u32 }
+                let entry = pack_probe_update_entry(global_slot.to_u32(), factor, smp.to_u32(), turn)
+                pf.schedule_list.push(entry)
+                if smp < PROBE_MOST { pf.samples[global_slot] = smp + 1u8 }
+                pf.turns[global_slot] = turn + 1u8
+                lvl_added += 1u32
+            }
+        }
+    }
+    pf.schedule_list.len().to_u32()
+}
+
+/// Populates `FrameUniforms` (`grid0/1/2`, `dims0/1`, `grid_params`, `trace`) and `FrameTailBlock`
+/// (`dims2`, `grid_shift0/1/2`, `grid_old0/1/2`, `grid_reach0/1/2`) matching `global.wgsl`.
+pub fn ProbeField.write_frame_uniforms(
+    pf: ProbeField,
+    focus: pe_math.Vec3,
+    mut head: FrameUniforms,
+    mut tail: FrameTailBlock,
+) {
+    let o0 = pf.levels[0u64].place(pf.first[0u64])
+    let o1 = pf.levels[1u64].place(pf.first[1u64])
+    let o2 = pf.levels[2u64].place(pf.first[2u64])
+    head.grid0 = f32x4(o0.x, o0.y, o0.z, pf.levels[0u64].step.x)
+    head.grid1 = f32x4(o1.x, o1.y, o1.z, pf.levels[1u64].step.x)
+    head.grid2 = f32x4(o2.x, o2.y, o2.z, pf.levels[2u64].step.x)
+    head.dims0 = u32x4(pf.levels[0u64].dims[0u64], pf.levels[0u64].dims[1u64], pf.levels[0u64].dims[2u64], pf.levels[0u64].dims[3u64])
+    head.dims1 = u32x4(pf.levels[1u64].dims[0u64], pf.levels[1u64].dims[1u64], pf.levels[1u64].dims[2u64], pf.levels[1u64].dims[3u64])
+    head.grid_params = f32x4(pf.levels[0u64].step.y, pf.levels[1u64].step.y, pf.levels[2u64].step.y, 0.0f32)
+    head.trace = u32x4(pf.schedule_list.len().to_u32(), pf.rays_per_probe, pf.total_probes.to_u32(), 0u32)
+
+    tail.dims2 = u32x4(pf.levels[2u64].dims[0u64], pf.levels[2u64].dims[1u64], pf.levels[2u64].dims[2u64], pf.levels[2u64].dims[3u64])
+    let pack_shift = |lv: u64| -> simd<u32, 4> {
+        let now = pf.levels[lv].shift_vec(pf.first[lv])
+        let old = pf.levels[lv].shift_vec(pf.before[lv])
+        u32x4(
+            now[0u64] | (old[0u64] << 16u32),
+            now[1u64] | (old[1u64] << 16u32),
+            now[2u64] | (old[2u64] << 16u32),
+            0u32,
+        )
+    }
+    tail.grid_shift0 = pack_shift(0u64)
+    tail.grid_shift1 = pack_shift(1u64)
+    tail.grid_shift2 = pack_shift(2u64)
+
+    let bo0 = pf.levels[0u64].place(pf.before[0u64])
+    let bo1 = pf.levels[1u64].place(pf.before[1u64])
+    let bo2 = pf.levels[2u64].place(pf.before[2u64])
+    tail.grid_old0 = f32x4(bo0.x, bo0.y, bo0.z, if pf.ready[0u64] { 1.0f32 } else { 0.0f32 })
+    tail.grid_old1 = f32x4(bo1.x, bo1.y, bo1.z, if pf.ready[1u64] { 1.0f32 } else { 0.0f32 })
+    tail.grid_old2 = f32x4(bo2.x, bo2.y, bo2.z, if pf.ready[2u64] { 1.0f32 } else { 0.0f32 })
+
+    let c0 = pf.levels[0u64].centre(focus)
+    let c1 = pf.levels[1u64].centre(focus)
+    let c2 = pf.levels[2u64].centre(focus)
+    tail.grid_reach0 = f32x4(c0.x, c0.y, c0.z, pf.levels[0u64].fade)
+    tail.grid_reach1 = f32x4(c1.x, c1.y, c1.z, pf.levels[1u64].fade)
+    tail.grid_reach2 = f32x4(c2.x, c2.y, c2.z, pf.levels[2u64].fade)
+}
+
+// ---------------------------------------------------------------------------
+// GI Probe Update Compute Pass (`probes.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const PROBES_UPDATE_BODY_WGSL: str = "@compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n"
+
+pub struct ProbePipelines {
+    pub probe_buf: pe_gpu_abi.Buffer
+    pub schedule_buf: pe_gpu_abi.Buffer
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub update_pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn ProbePipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+    total_probes: u64,
+) -> ProbePipelines fails { pe_gpu_abi.AbiError } {
+    let p_bytes = (if total_probes > 0u64 { total_probes } else { 1u64 }) * 64u64
+    let s_bytes = (if total_probes > 0u64 { total_probes } else { 1u64 }) * 4u64
+    let probe_buf = device.create_buffer("pe_gi_probes", gpu.BufferDesc {
+        size: p_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let schedule_buf = device.create_buffer("pe_gi_probe_schedule", gpu.BufferDesc {
+        size: s_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 3] = [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 6u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 7u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32 },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 3] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: probe_buf.id, offset: 0u32, size: p_bytes.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: schedule_buf.id, offset: 0u32, size: s_bytes.to_u32() },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(PROBES_UPDATE_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_probes", wgsl)?
+    let update_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "update_probes", true)?
+    ProbePipelines { probe_buf, schedule_buf, bgl, pipe_layout, bg, update_pipe }
+}
+
+pub fn encode_probe_update(
+    pp: ProbePipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    scheduled_count: u32,
+) {
+    if scheduled_count == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("gi_probes_update")
+    enc.set_compute_pipeline(pp.update_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
+    enc.dispatch_workgroups((scheduled_count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+}
+
+// ---------------------------------------------------------------------------
+// Still Bounce-Light Settling (`0d3dc8efc`) & Film Determinism Reset (`1087c9d6d`)
+// ---------------------------------------------------------------------------
+
+/// Ray budget multiplier while a still waits for bounce light to settle (`field.rs::HURRY`, `0d3dc8efc`).
+pub const PROBE_HURRY: u32 = 8u32
+
+/// Counts probes across all 3 levels that have not yet reached `PROBE_REST` (`field.rs::awake`, `0d3dc8efc`).
+pub fn ProbeField.awake_count(pf: ProbeField) -> u64 {
+    let awake = 0u64
+    for i in 0u64..pf.samples.len() {
+        if pf.samples[i] < PROBE_REST { awake += 1u64 }
+    }
+    awake
+}
+
+/// Schedules probes for a still settle step (`hurry = true`, `PROBE_HURRY` × ray budget,
+/// scheduling every probe below `PROBE_REST`, matching `field.rs::schedule` in `0d3dc8efc`).
+/// Returns `(scheduled_probes, still_settling)`.
+pub fn ProbeField.step_hurried(mut pf: ProbeField, focus: pe_math.Vec3, frame: u32, hurry: bool) -> (u32, bool) {
+    pf.schedule_list.clear()
+    let prev_placed = pf.placed
+    for lv in 0u64..3u64 {
+        let nf = pf.levels[lv].first_cell(focus)
+        if !prev_placed {
+            pf.before[lv] = nf
+            pf.first[lv] = nf
+            pf.ready[lv] = false
+        } else {
+            pf.before[lv] = pf.first[lv]
+            pf.first[lv] = nf
+            pf.ready[lv] = true
+        }
+    }
+    pf.placed = true
+
+    let limit = if hurry { pf.ray_limit * PROBE_HURRY } else { pf.ray_limit }
+    let max_sched = limit / (if pf.rays_per_probe > 0u32 { pf.rays_per_probe } else { 1u32 })
+    for lv in 0u64..3u64 {
+        let base = pf.level_offset(lv)
+        let lvl = pf.levels[lv]
+        let count_u32 = lvl.dims[3u64]
+        for s in 0u32..count_u32 {
+            if pf.schedule_list.len().to_u32() >= max_sched { break }
+            let global_slot = base + s.to_u64()
+            let smp = pf.samples[global_slot]
+            let due = if hurry {
+                smp < PROBE_REST
+            } else {
+                smp < PROBE_URGENT || ((s + frame) % PROBE_TRICKLE) == 0u32
+            }
+            if due {
+                let turn = pf.turns[global_slot]
+                let factor = if smp == 0u8 { PROBE_FACTOR_MORE } else { 0u32 }
+                pf.schedule_list.push(pack_probe_update_entry(global_slot.to_u32(), factor, smp.to_u32(), turn))
+                if smp < PROBE_MOST { pf.samples[global_slot] = smp + 1u8 }
+                pf.turns[global_slot] = turn + 1u8
+            }
+        }
+    }
+    let scheduled = pf.schedule_list.len().to_u32()
+    let settling = hurry && scheduled > 0u32 && pf.awake_count() > 0u64
+    (scheduled, settling)
+}
+
+/// Transport probe wake-history tracker supporting clean `forget()` between film frames
+/// (`lighting.rs::Transport::forget`, `1087c9d6d`) so a frame of a film wakes identical probes
+/// regardless of what was drawn before it!
+pub struct ProbeWakeHistory {
+    pub seen_boxes: Vec<u64>
+    pub seen_lamps: Vec<u64>
+    pub hot_spheres: Vec<pe_math.Vec4>
+    pub drift_accum: f32
+    pub going_count: u32
+}
+
+pub fn ProbeWakeHistory.new() -> ProbeWakeHistory {
+    ProbeWakeHistory {
+        seen_boxes: Vec.new<u64>()
+        seen_lamps: Vec.new<u64>()
+        hot_spheres: Vec.new<pe_math.Vec4>()
+        drift_accum: 0.0f32
+        going_count: 0u32
+    }
+}
+
+/// Clears all accumulated previous-frame motion/lamp wake state (`1087c9d6d`).
+pub fn ProbeWakeHistory.forget(mut h: ProbeWakeHistory) {
+    h.seen_boxes.clear()
+    h.seen_lamps.clear()
+    h.hot_spheres.clear()
+    h.drift_accum = 0.0f32
+    h.going_count = 0u32
+}
+
+pub fn ProbeWakeHistory.is_clean(h: ProbeWakeHistory) -> bool {
+    h.seen_boxes.is_empty() && h.seen_lamps.is_empty() && h.hot_spheres.is_empty()
+        && h.drift_accum == 0.0f32 && h.going_count == 0u32
+}

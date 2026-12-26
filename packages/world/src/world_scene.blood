@@ -1,0 +1,1239 @@
+/// Pure-Venom world scene runtime & authoring subsystems: camera arm, sequence framing &
+/// parallel-transport steady horizon + cutscene transport, input modifier chords, spatial
+/// BVH point index & geometry regions, graphics render-pass transient lifetime scheduler &
+/// deformation/validation, material presets & baking/shader metadata, deterministic particle
+/// emitters (`SimPool`), places, debug draw layers, network relevancy/visibility projection,
+/// elements/captions/progress/lost-stores, shared refill pools, integer-centimetre navigation
+/// grid, and NPC agent profiles.
+///
+/// 1:1 parity port of `crates/world/src/{sequence/*,cutscene,camera_arm,controls/*,geometry/*,
+/// graphics/*,materials/*,particles,places,debug_draw,network_view,elements,progress,shared/*,
+/// caption,navigation/*,npc,lost_stores}.rs` (`f51dca77f`).
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Camera Arm & Sequence Framing / Parallel-Transport Steady Horizon / Cutscene
+// (`camera_arm.rs`, `sequence.rs`, `sequence/{aim,framing,lights,steady}.rs`, `cutscene.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CUTSCENE_MAX_SEQUENCES: u64 = 64u64
+pub const CUTSCENE_MAX_MARKERS: u64 = 64u64
+pub const CUTSCENE_MAX_CUES: u64 = 1024u64
+pub const CUTSCENE_MAX_SHOTS: u64 = 256u64
+pub const CUTSCENE_MAX_TICKS: f64 = 216_000.0
+pub const SEQUENCE_MAX_GAIN: f64 = 3.0
+
+pub struct CameraArm {
+    pub radius: f32
+    pub padding: f32
+    pub minimum: f32
+    pub return_half_life: f32
+    pub look_ahead: Option<f32>
+    pub margin: f32
+    pub max_fov: Option<f32>
+    pub ignore: Option<str>
+    pub subjects: Vec<[f32; 4]>
+}
+
+pub fn CameraArm.default() -> CameraArm {
+    CameraArm {
+        radius: 0.45f32
+        padding: 0.2f32
+        minimum: 1.0f32
+        return_half_life: 0.25f32
+        look_ahead: .None
+        margin: 0.08f32
+        max_fov: .None
+        ignore: .None
+        subjects: Vec.new<[f32; 4]>()
+    }
+}
+
+@deterministic
+pub fn CameraArm.validate(arm: CameraArm) -> Result<(), str> {
+    let la = match arm.look_ahead { .Some(v) => v, .None => 0.0f32 }
+    let mf = match arm.max_fov { .Some(v) => v, .None => 155.0f32 }
+    if arm.radius < 0.02f32 || arm.radius > 2.0f32
+        || arm.padding < 0.0f32 || arm.padding > 2.0f32
+        || arm.minimum < 0.1f32 || arm.minimum > 100.0f32
+        || arm.return_half_life < 0.01f32 || arm.return_half_life > 10.0f32
+        || la < 0.0f32 || la > 0.3f32
+        || arm.margin < 0.0f32 || arm.margin > 0.45f32
+        || mf < 5.0f32 || mf > 155.0f32
+        || arm.subjects.len() > 8u64
+    {
+        return .Err("camera.arm parameters out of range")
+    }
+    if arm.ignore is .Some(ig) {
+        if !valid_id(ig) { return .Err("camera.arm.ignore requires valid entity ID") }
+    }
+    for i in 0u64..arm.subjects.len() {
+        let s = arm.subjects[i]
+        if std.f32.abs(s[0u64]) > 100_000.0f32 || std.f32.abs(s[1u64]) > 100_000.0f32
+            || std.f32.abs(s[2u64]) > 100_000.0f32 || s[3u64] < 0.0f32 || s[3u64] > 100.0f32
+        {
+            return .Err("camera.arm.subjects out of bounds")
+        }
+    }
+    .Ok(())
+}
+
+/// Solves spring-damped camera arm pullback distance given an obstacle hit fraction.
+@deterministic
+pub fn step_camera_arm_distance(
+    current_dist: f32,
+    desired_dist: f32,
+    hit_dist: Option<f32>,
+    arm: CameraArm,
+    dt: f32,
+) -> f32 {
+    let target = match hit_dist {
+        .Some(hd) => pe_math.f32_clamp(hd - arm.padding, arm.minimum, desired_dist)
+        .None => desired_dist
+    }
+    if target <= current_dist {
+        target // Immediate pull-in on obstruction
+    } else {
+        let decay = std.f32.exp(-0.6931472f32 * dt / pe_math.f32_max(arm.return_half_life, 1e-3f32))
+        target + (current_dist - target) * decay
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SteadyMode {
+    Transport
+    WorldUp
+}
+
+@derive(Copy, Eq, Show)
+pub struct SteadyControl {
+    pub version: u32
+    pub mode: SteadyMode
+    pub up: Option<[f64; 3]>
+}
+
+/// Default world-up axis when a look-at view approaches the vertical pole (`sequence/steady.rs::pole`).
+@deterministic
+pub fn steady_pole(forward: pe_math.DVec3) -> pe_math.DVec3 {
+    if std.f64.abs(forward.y) > 0.99995 {
+        pe_math.DVec3.new(0.0, 0.0, -1.0)
+    } else {
+        pe_math.DVec3.new(0.0, 1.0, 0.0)
+    }
+}
+
+/// Seeds initial horizon right-vector (`sequence/steady.rs::Control::seed`).
+@deterministic
+pub fn SteadyControl.seed(ctrl: SteadyControl, forward: pe_math.DVec3) -> Result<pe_math.DVec3, str> {
+    let up = match ctrl.up {
+        .Some(a) => {
+            let v = pe_math.DVec3.new(a[0u64], a[1u64], a[2u64])
+            let l = v.length()
+            if !(l > 1e-9) { return .Err("stabilization.up must be nonzero") }
+            v.scale(1.0 / l)
+        }
+        .None => if ctrl.mode == .Transport { steady_pole(forward) } else { pe_math.DVec3.new(0.0, 1.0, 0.0) }
+    }
+    let r = forward.cross(up)
+    if r.dot(r) > 1e-10 {
+        .Ok(r.normalize())
+    } else {
+        .Err("stabilization.up parallel to view")
+    }
+}
+
+/// Parallel-transports the camera right-vector from `from` to `forward` without pole flips (`steady.rs::carry`).
+@deterministic
+pub fn steady_carry(from: pe_math.DVec3, right: pe_math.DVec3, forward: pe_math.DVec3) -> Result<pe_math.DVec3, str> {
+    let denom = 1.0 + from.dot(forward)
+    if denom > 1e-8 {
+        let sum = from.add(forward)
+        let r = right.sub(sum.scale(right.dot(forward) / denom))
+        let proj = r.sub(forward.scale(r.dot(forward)))
+        let len = proj.length()
+        if len > 1e-9 {
+            .Ok(proj.scale(1.0 / len))
+        } else {
+            .Err("degenerate stabilization basis")
+        }
+    } else {
+        .Err("ambiguous 180-degree stabilization reversal")
+    }
+}
+
+/// Framing safe-area box (`sequence/framing.rs::Box3`).
+@derive(Copy, Eq, Show)
+pub struct FramingBox3 {
+    pub min: pe_math.DVec3
+    pub max: pe_math.DVec3
+}
+
+pub fn FramingBox3.empty() -> FramingBox3 {
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let ninf = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    FramingBox3 { min: pe_math.DVec3.new(inf, inf, inf), max: pe_math.DVec3.new(ninf, ninf, ninf) }
+}
+
+@deterministic
+pub fn FramingBox3.add_point(mut b: FramingBox3, v: pe_math.DVec3) {
+    if v.x < b.min.x { b.min.x = v.x }
+    if v.y < b.min.y { b.min.y = v.y }
+    if v.z < b.min.z { b.min.z = v.z }
+    if v.x > b.max.x { b.max.x = v.x }
+    if v.y > b.max.y { b.max.y = v.y }
+    if v.z > b.max.z { b.max.z = v.z }
+}
+
+@deterministic
+pub fn FramingBox3.center(b: FramingBox3) -> pe_math.DVec3 {
+    b.min.add(b.max).scale(0.5)
+}
+
+@deterministic
+pub fn FramingBox3.size(b: FramingBox3) -> pe_math.DVec3 {
+    b.max.sub(b.min)
+}
+
+/// Cutscene shot & timeline cue evaluation (`cutscene.rs`, `sequence.rs`).
+pub struct SequenceShot {
+    pub id: str
+    pub start_tick: u32
+    pub end_tick: u32
+    pub fov_deg: f32
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub roll_rad: f32
+    pub steady: Option<SteadyControl>
+}
+
+pub struct SequenceCue {
+    pub tick: u32
+    pub channel: str
+    pub value: f32
+}
+
+pub struct CutscenePlayer {
+    pub sequence_id: str
+    pub shots: Vec<SequenceShot>
+    pub cues: Vec<SequenceCue>
+    pub tick: u32
+    pub duration_ticks: u32
+    pub playing: bool
+}
+
+pub fn CutscenePlayer.new(sequence_id: str, duration_ticks: u32) -> CutscenePlayer {
+    CutscenePlayer {
+        sequence_id: sequence_id.clone()
+        shots: Vec.new<SequenceShot>()
+        cues: Vec.new<SequenceCue>()
+        tick: 0u32
+        duration_ticks: duration_ticks
+        playing: true
+    }
+}
+
+/// Returns active shot index at `tick` and fires cues due on `tick`.
+@deterministic
+pub fn CutscenePlayer.step(mut cp: CutscenePlayer) -> (Option<u64>, Vec<u64>) {
+    let fired = Vec.new<u64>()
+    if !cp.playing { return (.None, move fired) }
+    let t = cp.tick
+    let active_shot: Option<u64> = for i in 0u64..cp.shots.len() {
+        if t >= cp.shots[i].start_tick && t < cp.shots[i].end_tick {
+            break .Some(i)
+        }
+    } else { .None }
+    for i in 0u64..cp.cues.len() {
+        if cp.cues[i].tick == t { fired.push(i) }
+    }
+    if cp.tick + 1u32 >= cp.duration_ticks {
+        cp.playing = false
+    } else {
+        cp.tick += 1u32
+    }
+    (active_shot, move fired)
+}
+
+// ---------------------------------------------------------------------------
+// Input Controls & Modifier Chords (`crates/world/src/controls/chord.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CHORD_ANY: u16 = 0xfu16
+pub const CHORD_SHIFT: u16 = 2u16
+
+/// Exact 12-bit modifier state (`Control=1, Shift=2, Alt=4, Meta=8`, Left=`<<4`, Right=`<<8`).
+@derive(Copy, Eq, Show)
+pub struct KeyModifiers {
+    pub bits: u16
+}
+
+@inline @deterministic
+pub fn KeyModifiers.from_bits(bits: u16) -> KeyModifiers {
+    KeyModifiers { bits: bits & 0xfffu16 }
+}
+
+@deterministic
+pub fn KeyModifiers.from_code(code: str) -> Option<KeyModifiers> {
+    let side: u16 = 0u16
+    let base = code.clone()
+    let raw: [u8] = code
+    if raw.len() > 4u64
+        && raw[raw.len() - 4u64] == 76u8 && raw[raw.len() - 3u64] == 101u8
+        && raw[raw.len() - 2u64] == 102u8 && raw[raw.len() - 1u64] == 116u8
+    {
+        side = 4u16
+        let b = std.bytes.Bytes.with_capacity(raw.len() - 4u64)
+        for i in 0u64..(raw.len() - 4u64) { b.push_byte(raw[i]) }
+        base = b.into_str_lossy()
+    } else if raw.len() > 5u64
+        && raw[raw.len() - 5u64] == 82u8 && raw[raw.len() - 4u64] == 105u8
+        && raw[raw.len() - 3u64] == 103u8 && raw[raw.len() - 2u64] == 104u8 && raw[raw.len() - 1u64] == 116u8
+    {
+        side = 8u16
+        let b = std.bytes.Bytes.with_capacity(raw.len() - 5u64)
+        for i in 0u64..(raw.len() - 5u64) { b.push_byte(raw[i]) }
+        base = b.into_str_lossy()
+    }
+    let bit: u16 = if base == "Control" || base == "Ctrl" { 1u16 }
+        else if base == "Shift" { CHORD_SHIFT }
+        else if base == "Alt" || base == "Option" { 4u16 }
+        else if base == "Meta" || base == "Command" || base == "Cmd" { 8u16 }
+        else { return .None }
+    .Some(KeyModifiers { bits: bit | (bit << side) })
+}
+
+@inline @deterministic pub fn KeyModifiers.union(a: KeyModifiers, b: KeyModifiers) -> KeyModifiers { KeyModifiers { bits: a.bits | b.bits } }
+@inline @deterministic pub fn KeyModifiers.without(a: KeyModifiers, released: KeyModifiers) -> KeyModifiers {
+    let retained = a.bits & (released.bits ^ 0xfffu16)
+    KeyModifiers { bits: retained | (((retained >> 4u16) | (retained >> 8u16)) & CHORD_ANY) }
+}
+@inline @deterministic pub fn KeyModifiers.contains(a: KeyModifiers, req: KeyModifiers) -> bool { (a.bits & req.bits) == req.bits }
+@inline @deterministic pub fn KeyModifiers.permits_key(a: KeyModifiers, req: KeyModifiers) -> bool {
+    (a.bits & CHORD_ANY & (CHORD_SHIFT ^ 0xfffu16) & (req.bits ^ 0xfffu16)) == 0u16
+}
+
+// ---------------------------------------------------------------------------
+// Geometry Space & Stackless Preorder BVH PointIndex (`geometry.rs`, `geometry/index.rs`)
+// ---------------------------------------------------------------------------
+
+pub const POINT_INDEX_LEAF: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub struct PointBvhNode {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub first: u64
+    pub end: u64
+    pub skip: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PointQueryStats {
+    pub indexed: u64
+    pub visited_nodes: u64
+    pub candidates: u64
+}
+
+pub struct PointIndex {
+    pub nodes: Vec<PointBvhNode>
+    pub order: Vec<u64>
+    pub positions: Vec<[f32; 3]>
+}
+
+priv fn compute_bounds_range(order: [u64], positions: [[f32; 3]], first: u64, end: u64) -> ([f32; 3], [f32; 3]) {
+    let p0 = positions[order[first]]
+    let lo: [f32; 3] = [p0[0u64], p0[1u64], p0[2u64]]
+    let hi: [f32; 3] = [p0[0u64], p0[1u64], p0[2u64]]
+    for i in (first + 1u64)..end {
+        let p = positions[order[i]]
+        for a in 0u64..3u64 {
+            if p[a] < lo[a] { lo[a] = p[a] }
+            if p[a] > hi[a] { hi[a] = p[a] }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn sort_order_axis(mut order: Vec<u64>, positions: [[f32; 3]], first: u64, end: u64, axis: u64) {
+    // Deterministic insertion sort by (coord, input_index) for exact cross-platform splits
+    for i in (first + 1u64)..end {
+        let key = order[i]
+        let kv = positions[key][axis]
+        let j = i
+        while j > first {
+            let prev = order[j - 1u64]
+            let pv = positions[prev][axis]
+            if kv < pv || (kv == pv && key < prev) {
+                order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = key
+    }
+}
+
+priv fn build_point_bvh_rec(mut nodes: Vec<PointBvhNode>, mut order: Vec<u64>, positions: [[f32; 3]], first: u64, end: u64) {
+    let (lo, hi) = compute_bounds_range(order.view_of(), positions, first, end)
+    let node_idx = nodes.len()
+    nodes.push(PointBvhNode { min: lo, max: hi, first: first, end: end, skip: 0u64 })
+    if end - first > POINT_INDEX_LEAF {
+        let ex = hi[0u64] - lo[0u64]
+        let ey = hi[1u64] - lo[1u64]
+        let ez = hi[2u64] - lo[2u64]
+        let axis: u64 = if ex >= ey && ex >= ez { 0u64 } else if ey >= ez { 1u64 } else { 2u64 }
+        sort_order_axis(mut order, positions, first, end, axis)
+        let mid = first + (end - first) / 2u64
+        build_point_bvh_rec(mut nodes, mut order, positions, first, mid)
+        build_point_bvh_rec(mut nodes, mut order, positions, mid, end)
+    }
+    nodes[node_idx].skip = nodes.len()
+}
+
+/// Builds a deterministic stackless preorder BVH over metre-space points (`geometry/index.rs::PointIndex`).
+@deterministic
+pub fn PointIndex.build(points: [[f32; 3]]) -> Result<PointIndex, str> {
+    let n = points.len()
+    let positions = Vec.with_capacity<[f32; 3]>(n)
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let p = points[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return .Err("PointIndex requires finite coordinates")
+        }
+        positions.push(p)
+        order.push(i)
+    }
+    let nodes = Vec.new<PointBvhNode>()
+    if n > 0u64 {
+        build_point_bvh_rec(mut nodes, mut order, positions.view_of(), 0u64, n)
+    }
+    .Ok(PointIndex { nodes: move nodes, order: move order, positions: move positions })
+}
+
+/// Stackless skip-pointer AABB query returning matching point indices and traversal stats.
+@deterministic
+pub fn PointIndex.query_aabb(idx: PointIndex, lo: [f32; 3], hi: [f32; 3]) -> (Vec<u64>, PointQueryStats) {
+    let hits = Vec.new<u64>()
+    let visited: u64 = 0u64
+    let candidates: u64 = 0u64
+    let cur: u64 = 0u64
+    let nn = idx.nodes.len()
+    while cur < nn {
+        visited += 1u64
+        let nd = idx.nodes[cur]
+        let overlap = nd.max[0u64] >= lo[0u64] && nd.min[0u64] <= hi[0u64]
+            && nd.max[1u64] >= lo[1u64] && nd.min[1u64] <= hi[1u64]
+            && nd.max[2u64] >= lo[2u64] && nd.min[2u64] <= hi[2u64]
+        if !overlap {
+            cur = nd.skip
+        } else if cur + 1u64 == nd.skip {
+            // Leaf node
+            for k in nd.first..nd.end {
+                candidates += 1u64
+                let pi = idx.order[k]
+                let p = idx.positions[pi]
+                if p[0u64] >= lo[0u64] && p[0u64] <= hi[0u64]
+                    && p[1u64] >= lo[1u64] && p[1u64] <= hi[1u64]
+                    && p[2u64] >= lo[2u64] && p[2u64] <= hi[2u64]
+                {
+                    hits.push(pi)
+                }
+            }
+            cur = nd.skip
+        } else {
+            cur += 1u64
+        }
+    }
+    (move hits, PointQueryStats { indexed: idx.positions.len(), visited_nodes: visited, candidates: candidates })
+}
+
+// ---------------------------------------------------------------------------
+// Graphics Transient Pass Lifetime Scheduler (`graphics/schedule.rs`, `materials/presets.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct GraphicsPassSpec {
+    pub id: str
+    pub inputs: Vec<str>
+    pub output: str
+}
+
+pub struct ScheduledResource {
+    pub logical: str
+    pub physical: u64
+    pub writer: u64
+    pub last_use: u64
+    pub extent: [u32; 2]
+    pub bytes: u64
+}
+
+pub struct GraphicsSchedulePlan {
+    pub resources: Vec<ScheduledResource>
+    pub physical_count: u64
+    pub logical_bytes: u64
+    pub physical_bytes: u64
+    pub saved_bytes: u64
+    pub dedicated: bool
+}
+
+/// Exact transient render-target lifetime aliasing scheduler (`graphics/schedule.rs::Graph::schedule`).
+/// Never aliases a pass's input onto its own output (WebGPU subresource hazard safety).
+@deterministic
+pub fn schedule_graphics_graph(
+    passes: [GraphicsPassSpec],
+    width: u32,
+    height: u32,
+    dedicated: bool,
+) -> GraphicsSchedulePlan {
+    let n = passes.len()
+    let bytes = width.to_u64() * height.to_u64() * 8u64 // rgba16float
+    let live_until = Vec.new<u64>()
+    let resources = Vec.with_capacity<ScheduledResource>(n)
+
+    for i in 0u64..n {
+        let out_name = passes[i].output
+        let last: u64 = if i + 1u64 == n {
+            n
+        } else {
+            let max_r = i
+            for j in (i + 1u64)..n {
+                for ki in 0u64..passes[j].inputs.len() {
+                    if passes[j].inputs[ki] == out_name && j > max_r {
+                        max_r = j
+                    }
+                }
+            }
+            max_r
+        }
+        let slot: Option<u64> = if dedicated {
+            .None
+        } else {
+            for p in 0u64..live_until.len() {
+                if live_until[p] < i { break .Some(p) }
+            } else { .None }
+        }
+        let physical = match slot {
+            .Some(p) => { live_until[p] = last; p }
+            .None => { let p = live_until.len(); live_until.push(last); p }
+        }
+        resources.push(ScheduledResource {
+            logical: out_name.clone()
+            physical: physical
+            writer: i
+            last_use: last
+            extent: [width, height]
+            bytes: bytes
+        })
+    }
+    let logical_bytes = bytes * n
+    let physical_bytes = bytes * live_until.len()
+    GraphicsSchedulePlan {
+        resources: move resources
+        physical_count: live_until.len()
+        logical_bytes: logical_bytes
+        physical_bytes: physical_bytes
+        saved_bytes: logical_bytes - physical_bytes
+        dedicated: dedicated
+    }
+}
+
+/// Material shader preset & parameter metadata (`materials/presets.rs`, `materials/shader.rs`).
+pub struct MaterialPreset {
+    pub id: str
+    pub family: ShadingFamily
+    pub base_color: [f32; 3]
+    pub roughness: f32
+    pub metallic: f32
+    pub ior: f32
+    pub shader_entry: str
+}
+
+pub fn starter_material_presets() -> Vec<MaterialPreset> {
+    let out = Vec.new<MaterialPreset>()
+    out.push(MaterialPreset { id: "plaster", family: .Standard, base_color: [0.76f32, 0.74f32, 0.70f32], roughness: 0.85f32, metallic: 0.0f32, ior: 1.5f32, shader_entry: "fs_standard" })
+    out.push(MaterialPreset { id: "car_paint", family: .Clearcoat, base_color: [0.55f32, 0.05f32, 0.06f32], roughness: 0.25f32, metallic: 0.7f32, ior: 1.5f32, shader_entry: "fs_clearcoat" })
+    out.push(MaterialPreset { id: "architectural_glass", family: .Glass, base_color: [0.92f32, 0.96f32, 0.95f32], roughness: 0.04f32, metallic: 0.0f32, ior: 1.52f32, shader_entry: "fs_glass" })
+    out.push(MaterialPreset { id: "velvet", family: .Fabric, base_color: [0.18f32, 0.08f32, 0.28f32], roughness: 0.75f32, metallic: 0.0f32, ior: 1.45f32, shader_entry: "fs_fabric" })
+    out.push(MaterialPreset { id: "brushed_steel", family: .Standard, base_color: [0.68f32, 0.70f32, 0.73f32], roughness: 0.32f32, metallic: 1.0f32, ior: 1.5f32, shader_entry: "fs_standard" })
+    out
+}
+
+priv fn replace_all_str(haystack: str, needle: str, rep: str) -> str {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let rb: [u8] = rep
+    let hlen = hb.len()
+    let nlen = nb.len()
+    if nlen == 0u64 || hlen < nlen { return haystack.clone() }
+    let out = std.bytes.Bytes.with_capacity(hlen + rb.len())
+    let i = 0u64
+    while i < hlen {
+        let matched = if i + nlen <= hlen {
+            let ok = true
+            for k in 0u64..nlen {
+                if hb[i + k] != nb[k] { ok = false; break }
+            }
+            ok
+        } else { false }
+        if matched {
+            for k in 0u64..rb.len() { out.push_byte(rb[k]) }
+            i += nlen
+        } else {
+            out.push_byte(hb[i])
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub const SCENE_GAP_WGSL: str = "var scene_gap:f32=0.;"
+pub const SCENE_BEND_WGSL: str = "bend=state.custom_bend;"
+
+/// Compiled custom-material shader injection markers matching
+/// `crates/world/src/materials/shader.rs::CompiledMasterShader` (`342480d83`).
+pub struct CompiledMasterShader {
+    pub decls: str
+    pub surface_dispatch: str
+    pub gbuf_dispatch: str
+    pub depth_dispatch: str
+    pub vertex_visual_dispatch: str
+    pub vertex_depth_dispatch: str
+    pub vertex_shadow_dispatch: str
+    pub scene_gap: str
+    pub scene_bend: str
+}
+
+pub fn CompiledMasterShader.empty() -> CompiledMasterShader {
+    CompiledMasterShader {
+        decls: ""
+        surface_dispatch: ""
+        gbuf_dispatch: ""
+        depth_dispatch: ""
+        vertex_visual_dispatch: ""
+        vertex_depth_dispatch: ""
+        vertex_shadow_dispatch: ""
+        scene_gap: ""
+        scene_bend: ""
+    }
+}
+
+/// Injects all custom-material WGSL markers into `main_wgsl`, including
+/// `/*OE_CUSTOM_MATERIAL_COAT*/` -> `"||true"` so custom materials keep clearcoat
+/// support in plain surface entry points (`342480d83`).
+pub fn CompiledMasterShader.apply_to_main(cms: CompiledMasterShader, main_wgsl: str) -> str {
+    let s = replace_all_str(main_wgsl, "/*OE_CUSTOM_MATERIAL_DECLS*/", cms.decls)
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_DISPATCH*/", cms.surface_dispatch)
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_GBUF_DISPATCH*/", cms.gbuf_dispatch)
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_DEPTH_DISPATCH*/", cms.depth_dispatch)
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", cms.vertex_visual_dispatch)
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", cms.vertex_depth_dispatch)
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", cms.vertex_shadow_dispatch)
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_COAT*/", "||true")
+    s = replace_all_str(s, "/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", cms.scene_gap)
+    replace_all_str(s, "/*OE_CUSTOM_MATERIAL_SCENE_BEND*/", cms.scene_bend)
+}
+
+/// Applies legacy whole-project custom material markers (`materials/shader.rs::apply_custom_materials`, `342480d83`).
+pub fn apply_custom_materials_wgsl(decls: str, surface_dispatch: str, depth_dispatch: str, main_wgsl: str) -> str {
+    let cms = CompiledMasterShader {
+        decls: decls.clone()
+        surface_dispatch: surface_dispatch.clone()
+        gbuf_dispatch: ""
+        depth_dispatch: depth_dispatch.clone()
+        vertex_visual_dispatch: ""
+        vertex_depth_dispatch: ""
+        vertex_shadow_dispatch: ""
+        scene_gap: SCENE_GAP_WGSL
+        scene_bend: SCENE_BEND_WGSL
+    }
+    cms.apply_to_main(main_wgsl)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Particle Simulation with `SimPool` (`crates/world/src/particles.rs`)
+// ---------------------------------------------------------------------------
+
+pub const PARTICLE_MAX_CAPACITY: u32 = 32768u32
+pub const PARTICLE_MAX_RADIUS: f32 = 200.0f32
+pub const PARTICLE_MAX_RATE: f32 = 20_000.0f32
+
+@derive(Copy, Eq, Show)
+pub enum ParticleSpace {
+    World
+    Local
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParticleState {
+    pub pos: [f32; 3]
+    pub vel: [f32; 3]
+    pub age: f32
+    pub lifetime: f32
+    pub alive: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParticleForceField {
+    pub gravity: [f32; 3]
+    pub drag: f32
+    pub attractor_pos: [f32; 3]
+    pub attractor_strength: f32
+    pub floor_y: f32
+    pub bounce: f32
+}
+
+/// Steps one particle deterministically under gravity, drag, point attractor, and floor bounce.
+@deterministic
+priv fn step_one_particle(p0: ParticleState, ff: ParticleForceField, dt: f32) -> ParticleState {
+    let p = p0
+    if !p.alive { return p }
+    p.age += dt
+    if p.age >= p.lifetime {
+        p.alive = false
+        return p
+    }
+    let ax = ff.gravity[0u64]
+    let ay = ff.gravity[1u64]
+    let az = ff.gravity[2u64]
+    if ff.attractor_strength != 0.0f32 {
+        let dx = ff.attractor_pos[0u64] - p.pos[0u64]
+        let dy = ff.attractor_pos[1u64] - p.pos[1u64]
+        let dz = ff.attractor_pos[2u64] - p.pos[2u64]
+        let d2 = dx * dx + dy * dy + dz * dz + 0.25f32
+        let inv = ff.attractor_strength / (d2 * std.f32.sqrt(d2))
+        ax += dx * inv; ay += dy * inv; az += dz * inv
+    }
+    let damp = pe_math.f32_max(1.0f32 - ff.drag * dt, 0.0f32)
+    p.vel[0u64] = (p.vel[0u64] + ax * dt) * damp
+    p.vel[1u64] = (p.vel[1u64] + ay * dt) * damp
+    p.vel[2u64] = (p.vel[2u64] + az * dt) * damp
+    p.pos[0u64] += p.vel[0u64] * dt
+    p.pos[1u64] += p.vel[1u64] * dt
+    p.pos[2u64] += p.vel[2u64] * dt
+    if p.pos[1u64] < ff.floor_y {
+        p.pos[1u64] = ff.floor_y
+        if p.vel[1u64] < 0.0f32 { p.vel[1u64] = -p.vel[1u64] * ff.bounce }
+    }
+    p
+}
+
+/// Steps a particle buffer in parallel via `std.sync.SimPool` (`1T == 2T == 4T` bit-exact!).
+@deterministic
+pub fn step_particles_pool(mut particles: [ParticleState], ff: ParticleForceField, dt: f32) {
+    let n = particles.len()
+    if n >= 64u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<ParticleState>(mut particles, 32u64, |_ci: u64, mut chunk: [ParticleState]| {
+            for k in 0u64..chunk.len() {
+                chunk[k] = step_one_particle(chunk[k], ff, dt)
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            particles[i] = step_one_particle(particles[i], ff, dt)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Network View Relevancy & Visibility Projection (`crates/world/src/network_view.rs`)
+// ---------------------------------------------------------------------------
+
+pub const NET_INPUT_RECORD_V2: u8 = 2u8
+pub const NET_MAX_COMPACT_SEATS: u64 = 254u64
+pub const NET_MAX_SEAT_AXES: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum NetVisibility {
+    Public
+    OwnerOnly
+    TeamOnly
+    Hidden
+}
+
+@derive(Copy, Eq, Show)
+pub struct RelevancyConfig {
+    pub radius_m: f32
+    pub max_entities: u32
+    pub priority_distance_weight: f32
+}
+
+pub struct NetEntitySnapshot {
+    pub id: str
+    pub owner_seat: u8
+    pub team: u8
+    pub visibility: NetVisibility
+    pub position: [f32; 3]
+    pub importance: f32
+}
+
+/// Projects authoritative world entities to a viewer seat using visibility rules and relevancy distance.
+@deterministic
+pub fn project_network_view(
+    entities: [NetEntitySnapshot],
+    viewer_seat: u8,
+    viewer_team: u8,
+    viewer_pos: [f32; 3],
+    cfg: RelevancyConfig,
+) -> Vec<u64> {
+    let r2 = cfg.radius_m * cfg.radius_m
+    let out = Vec.new<u64>()
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        let allowed = match e.visibility {
+            .Public => true
+            .OwnerOnly => e.owner_seat == viewer_seat
+            .TeamOnly => e.team == viewer_team
+            .Hidden => false
+        }
+        if !allowed { continue }
+        let dx = e.position[0u64] - viewer_pos[0u64]
+        let dy = e.position[1u64] - viewer_pos[1u64]
+        let dz = e.position[2u64] - viewer_pos[2u64]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= r2 && out.len() < cfg.max_entities.to_u64() {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Places, Debug Draw, Captions, Progress, Shared Refill Pool, Navigation & NPC
+// (`places.rs`, `debug_draw.rs`, `caption.rs`, `progress.rs`, `shared/refill.rs`, `navigation.rs`, `npc.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct PlaceEntry {
+    pub id: str
+    pub tag: str
+    pub position: [f32; 3]
+    pub radius: f32
+}
+
+/// Finds nearest place matching `tag` within `max_radius` (`places.rs`).
+@deterministic
+pub fn find_nearest_place(places: [PlaceEntry], origin: [f32; 3], tag: str, max_radius: f32) -> Option<u64> {
+    let best_d2 = max_radius * max_radius
+    let best: Option<u64> = .None
+    for i in 0u64..places.len() {
+        if tag != "" && places[i].tag != tag { continue }
+        let dx = places[i].position[0u64] - origin[0u64]
+        let dy = places[i].position[1u64] - origin[1u64]
+        let dz = places[i].position[2u64] - origin[2u64]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+pub enum DebugDrawPrim {
+    Line { a: [f32; 3], b: [f32; 3], rgb: u32 }
+    Sphere { center: [f32; 3], radius: f32, rgb: u32 }
+    Box { min: [f32; 3], max: [f32; 3], rgb: u32 }
+}
+
+pub struct DebugDrawBuffer {
+    pub prims: Vec<DebugDrawPrim>
+    pub enabled: bool
+}
+
+pub fn DebugDrawBuffer.new() -> DebugDrawBuffer {
+    DebugDrawBuffer { prims: Vec.new<DebugDrawPrim>(), enabled: true }
+}
+
+pub fn DebugDrawBuffer.push_line(mut buf: DebugDrawBuffer, a: [f32; 3], b: [f32; 3], rgb: u32) {
+    if buf.enabled { buf.prims.push(.Line { a, b, rgb }) }
+}
+
+pub fn DebugDrawBuffer.clear(mut buf: DebugDrawBuffer) {
+    buf.prims.clear()
+}
+
+pub const CAPTION_MAX_BYTES: u64 = 640u64
+pub const PROGRESS_FORMAT: u64 = 1u64
+pub const PROGRESS_MAX_BYTES: u64 = 1_048_576u64
+
+pub struct CaptionEntry {
+    pub locale: str
+    pub text: str
+}
+
+pub struct Caption {
+    pub fallback: str
+    pub localized: Vec<CaptionEntry>
+}
+
+pub fn Caption.read(c: Caption, locale: str) -> str {
+    for i in 0u64..c.localized.len() {
+        if c.localized[i].locale == locale { return c.localized[i].text.clone() }
+    }
+    c.fallback.clone()
+}
+
+/// Reusable deterministic refill buffer avoiding heap churn across ticks (`shared/refill.rs`).
+pub struct RefillBuffer<T> {
+    pub items: Vec<T>
+    pub refills: u64
+}
+
+pub fn RefillBuffer.new<T>() -> RefillBuffer<T> {
+    RefillBuffer { items: Vec.new<T>(), refills: 0u64 }
+}
+
+pub fn RefillBuffer.refill_copy<T: Copy>(mut dst: RefillBuffer<T>, src: [T]) {
+    dst.items.clear()
+    dst.items.reserve(src.len())
+    for i in 0u64..src.len() {
+        let item: T = src[i]
+        dst.items.push(move item)
+    }
+    dst.refills += 1u64
+}
+
+/// Integer-centimetre 2D navigation position matching `crates/world/src/navigation.rs::Pos`.
+pub const NAV_BOUND: i32 = 5200i32
+pub const NAV_TILE: i32 = 150i32
+
+@derive(Copy, Eq, Show)
+pub struct NavPos {
+    pub x: i32
+    pub z: i32
+}
+
+@inline @deterministic
+pub fn NavPos.from_metres(x: f32, z: f32) -> NavPos {
+    NavPos { x: std.f32.round(x * 100.0f32).to_i32(), z: std.f32.round(z * 100.0f32).to_i32() }
+}
+
+@inline @deterministic
+pub fn NavPos.to_metres(p: NavPos) -> [f32; 2] {
+    [p.x.to_f32() * 0.01f32, p.z.to_f32() * 0.01f32]
+}
+
+@inline @deterministic
+pub fn NavPos.len2(p: NavPos) -> i64 {
+    p.x.to_i64() * p.x.to_i64() + p.z.to_i64() * p.z.to_i64()
+}
+
+@deterministic
+priv fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0i64 { return 0i64 }
+    let x = n
+    let y = (x + 1i64) / 2i64
+    while y < x {
+        x = y
+        y = (x + n / x) / 2i64
+    }
+    x
+}
+
+@inline @deterministic
+pub fn NavPos.dist(a: NavPos, b: NavPos) -> i32 {
+    let dx = (a.x - b.x).to_i64()
+    let dz = (a.z - b.z).to_i64()
+    isqrt_i64(dx * dx + dz * dz).to_i32()
+}
+
+@deterministic
+pub fn NavPos.toward(a: NavPos, target: NavPos, max_step: i32) -> NavPos {
+    let dx = target.x - a.x
+    let dz = target.z - a.z
+    let d2 = dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64()
+    let m2 = max_step.to_i64() * max_step.to_i64()
+    if d2 <= m2 || d2 == 0i64 { return target }
+    let d = isqrt_i64(d2)
+    NavPos {
+        x: a.x + ((dx.to_i64() * max_step.to_i64()) / d).to_i32()
+        z: a.z + ((dz.to_i64() * max_step.to_i64()) / d).to_i32()
+    }
+}
+
+pub struct NavDisc {
+    pub id: str
+    pub center: NavPos
+    pub radius: i32
+}
+
+@deterministic
+pub fn NavDisc.contains(d: NavDisc, p: NavPos, extra_r: i32) -> bool {
+    let dx = (d.center.x - p.x).to_i64()
+    let dz = (d.center.z - p.z).to_i64()
+    let rr = (d.radius + extra_r).to_i64()
+    (dx * dx + dz * dz) < (rr * rr)
+}
+
+/// Line-of-sight disc obstruction test (`navigation.rs::Disc::cuts`).
+@deterministic
+pub fn NavDisc.cuts_segment(d: NavDisc, a: NavPos, b: NavPos, extra_r: i32) -> bool {
+    let abx = (b.x - a.x).to_i64()
+    let abz = (b.z - a.z).to_i64()
+    let acx = (d.center.x - a.x).to_i64()
+    let acz = (d.center.z - a.z).to_i64()
+    let ab2 = abx * abx + abz * abz
+    let rr = (d.radius + extra_r).to_i64()
+    if ab2 == 0i64 { return (acx * acx + acz * acz) < rr * rr }
+    let proj = acx * abx + acz * abz
+    let t_clamped = if proj < 0i64 { 0.0 } else if proj > ab2 { 1.0 } else { proj.to_f64() / ab2.to_f64() }
+    let cx = a.x.to_f64() + abx.to_f64() * t_clamped - d.center.x.to_f64()
+    let cz = a.z.to_f64() + abz.to_f64() * t_clamped - d.center.z.to_f64()
+    (cx * cx + cz * cz) < (rr * rr).to_f64()
+}
+
+/// Deterministic NPC steering profile & agent state (`crates/world/src/npc.rs`).
+@derive(Copy, Eq, Show)
+pub enum NpcMode {
+    Idle
+    Patrol
+    Pursue
+    Flee
+}
+
+pub struct NpcAgent {
+    pub id: str
+    pub pos: NavPos
+    pub goal: NavPos
+    pub speed_cm_per_tick: i32
+    pub radius_cm: i32
+    pub mode: NpcMode
+}
+
+@deterministic
+pub fn NpcAgent.step_toward_goal(mut npc: NpcAgent, obstacles: [NavDisc]) -> bool {
+    let next = npc.pos.toward(npc.goal, npc.speed_cm_per_tick)
+    let blocked = for i in 0u64..obstacles.len() {
+        if obstacles[i].contains(next, npc.radius_cm) { break true }
+    } else { false }
+    if !blocked {
+        npc.pos = next
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// origin/main (8cb8a1e02) Parity: Clearings, Behavior Sleep-on-Watch, Resting
+// Island Wake Tracker, Cutscene Skip Isolation, BrokenOff Monitor & Script Mark
+// (`0a24f097d`, `c71528e14`, `c5999ab59`, `7c08db544`, `6fb71f74c`, `a591cc09e`,
+//  `31bef08e4`, `039a9500c`, `ca6c69c80`, `5224abba4`, `9ba3b9ae6`)
+// ---------------------------------------------------------------------------
+
+pub const CLEARING_MAX_AREAS: u64 = 32u64
+pub const SCRIPT_ENGINE_MARK: str = "pe-script-modules:e10c610b0bf43609"
+pub const OTHER_ENGINE_MSG: str = "the scripts of this game were compiled by another version of the engine. Build the game again with this one"
+
+@derive(Copy, Eq, Show)
+pub struct ClearArea {
+    pub center: [f32; 2]
+    pub size: [f32; 2]
+}
+
+pub struct ClearingSpec {
+    pub areas: Vec<ClearArea>
+}
+
+@deterministic
+pub fn ClearingSpec.check(c: ClearingSpec) -> Result<(), str> {
+    if c.areas.len() == 0u64 || c.areas.len() > CLEARING_MAX_AREAS {
+        return .Err("areas needs 1 to 32 rectangles")
+    }
+    for i in 0u64..c.areas.len() {
+        let a = c.areas[i]
+        if a.size[0u64] < 0.05f32 || a.size[0u64] > 1000.0f32
+            || a.size[1u64] < 0.05f32 || a.size[1u64] > 1000.0f32
+        {
+            return .Err("size must be within 0.05-1000 m")
+        }
+        if a.center[0u64] < -1000.0f32 || a.center[0u64] > 1000.0f32
+            || a.center[1u64] < -1000.0f32 || a.center[1u64] > 1000.0f32
+        {
+            return .Err("center must be within +-1000 m")
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether an actor moved or has an active non-sleeping physics velocity (`sdk/dispatch.rs::stirs`, `c71528e14`).
+@deterministic
+pub fn actor_stirs(
+    body_enabled: bool,
+    body_sleeping: bool,
+    lin_vel: [f32; 3],
+    ang_vel: [f32; 3],
+    now_trs: BoneTrs,
+    prev_trs: BoneTrs,
+) -> bool {
+    if body_enabled && !body_sleeping {
+        if lin_vel[0u64] != 0.0f32 || lin_vel[1u64] != 0.0f32 || lin_vel[2u64] != 0.0f32
+            || ang_vel[0u64] != 0.0f32 || ang_vel[1u64] != 0.0f32 || ang_vel[2u64] != 0.0f32
+        {
+            return true
+        }
+    }
+    now_trs != prev_trs
+}
+
+/// Returns true when a behavior with a non-empty `watch` list can sleep because none of its watched actors stirred (`c71528e14`).
+@deterministic
+pub fn behavior_is_quiet(watched_stirred: [bool]) -> bool {
+    if watched_stirred.len() == 0u64 { return false }
+    for i in 0u64..watched_stirred.len() {
+        if watched_stirred[i] { return false }
+    }
+    true
+}
+
+/// Cutscene skip-press isolation (`arcade/cutscene.rs::spend`, `a591cc09e`):
+/// keeps the control press that skipped a cutscene away from gameplay scripts on that tick.
+pub struct CutsceneSkipIsolation {
+    pub held_input: bool
+    pub spent_control: Option<str>
+}
+
+pub fn CutsceneSkipIsolation.consume_for_script(iso: CutsceneSkipIsolation, control_name: str) -> bool {
+    if iso.held_input { return false }
+    match iso.spent_control {
+        .Some(spent) => control_name != spent
+        .None => true
+    }
+}
+
+/// Selective resting-island wake tracker (`physics/rest.rs` & `physics/groups.rs`,
+/// `c5999ab59`, `7c08db544`, `6fb71f74c`): only islands touching a changed/broken joint
+/// or reshaped static collider wake while unrelated islands stay asleep!
+pub struct RestingIslandTracker {
+    pub body_group: Vec<u32>
+    pub group_awake: Vec<bool>
+    pub joint_ends: Vec<[u32; 2]>
+}
+
+pub fn RestingIslandTracker.new(body_groups: [u32], num_groups: u64) -> RestingIslandTracker {
+    let bg = Vec.with_capacity<u32>(body_groups.len())
+    for i in 0u64..body_groups.len() { bg.push(body_groups[i]) }
+    RestingIslandTracker {
+        body_group: move bg
+        group_awake: Vec.filled<bool>(num_groups, false)
+        joint_ends: Vec.new<[u32; 2]>()
+    }
+}
+
+/// Wakes only the island groups containing either end of a linked/unlinked/broken joint.
+@deterministic
+pub fn RestingIslandTracker.link_joint(mut tr: RestingIslandTracker, body_a: u32, body_b: u32) -> u64 {
+    let j_idx = tr.joint_ends.len()
+    tr.joint_ends.push([body_a, body_b])
+    if body_a.to_u64() < tr.body_group.len() {
+        let g = tr.body_group[body_a.to_u64()].to_u64()
+        if g < tr.group_awake.len() { tr.group_awake[g] = true }
+    }
+    if body_b.to_u64() < tr.body_group.len() {
+        let g = tr.body_group[body_b.to_u64()].to_u64()
+        if g < tr.group_awake.len() { tr.group_awake[g] = true }
+    }
+    j_idx
+}
+
+@deterministic
+pub fn RestingIslandTracker.part_broken(mut tr: RestingIslandTracker, joint_index: u64) {
+    if joint_index >= tr.joint_ends.len() { return }
+    let ends = tr.joint_ends[joint_index]
+    for k in 0u64..2u64 {
+        let b = ends[k].to_u64()
+        if b < tr.body_group.len() {
+            let g = tr.body_group[b].to_u64()
+            if g < tr.group_awake.len() { tr.group_awake[g] = true }
+        }
+    }
+}
+
+/// Wakes only islands whose AABB overlaps a reshaped static wall's bounds (`c5999ab59`).
+@deterministic
+pub fn RestingIslandTracker.disturb_bounds(
+    mut tr: RestingIslandTracker,
+    group_mins: [[f32; 3]],
+    group_maxs: [[f32; 3]],
+    wall_min: [f32; 3],
+    wall_max: [f32; 3],
+) {
+    let n = if group_mins.len() < group_maxs.len() { group_mins.len() } else { group_maxs.len() }
+    for g in 0u64..n {
+        if g >= tr.group_awake.len() { break }
+        let lo = group_mins[g]
+        let hi = group_maxs[g]
+        if hi[0u64] >= wall_min[0u64] && lo[0u64] <= wall_max[0u64]
+            && hi[1u64] >= wall_min[1u64] && lo[1u64] <= wall_max[1u64]
+            && hi[2u64] >= wall_min[2u64] && lo[2u64] <= wall_max[2u64]
+        {
+            tr.group_awake[g] = true
+        }
+    }
+}
+
+/// GPU work broken-off listener (`crates/world/src/broken_off.rs`, `31bef08e4`).
+pub struct BrokenOffMonitor {
+    pub listening: bool
+    pub events: Vec<str>
+}
+
+pub fn BrokenOffMonitor.new() -> BrokenOffMonitor {
+    BrokenOffMonitor { listening: false, events: Vec.new<str>() }
+}
+
+pub fn BrokenOffMonitor.listen(mut m: BrokenOffMonitor) {
+    m.listening = true
+}
+
+pub fn BrokenOffMonitor.tell(mut m: BrokenOffMonitor, thread_name: str) {
+    if m.listening {
+        m.events.push(thread_name.clone())
+    }
+}
+
+/// Fast name-keyed actor index (`ca6c69c80`) backed by deterministic sorted binary search.
+pub struct ActorNameEntry {
+    pub name: str
+    pub index: u64
+}
+
+pub struct ActorNameMap {
+    pub entries: Vec<ActorNameEntry>
+}
+
+pub fn ActorNameMap.build(names: [str]) -> ActorNameMap {
+    let entries = Vec.with_capacity<ActorNameEntry>(names.len())
+    for i in 0u64..names.len() {
+        entries.push(ActorNameEntry { name: names[i].clone(), index: i })
+    }
+    // Insertion sort by name for deterministic binary search
+    for i in 1u64..entries.len() {
+        let key_name = entries[i].name.clone()
+        let key_idx = entries[i].index
+        let j = i
+        while j > 0u64 && entries[j - 1u64].name > key_name {
+            entries[j] = ActorNameEntry { name: entries[j - 1u64].name.clone(), index: entries[j - 1u64].index }
+            j -= 1u64
+        }
+        entries[j] = ActorNameEntry { name: key_name, index: key_idx }
+    }
+    ActorNameMap { entries: move entries }
+}
+
+pub fn ActorNameMap.find(m: ActorNameMap, name: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = m.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.entries[mid].name == name {
+            return .Some(m.entries[mid].index)
+        } else if m.entries[mid].name < name {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}

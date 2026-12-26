@@ -1,0 +1,830 @@
+/// Particle-sheet radiance encoding, ACES filmic tone curve, fire emission palette fit,
+/// heat spreading pyramid, and particle-shader software playback matching `plugins/fluid-studio/src/author/film.rs` (`f51dca77f`) 1:1.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const FILM_SUN: f32 = 0.42f32
+pub const FILM_SKY: f32 = 0.67f32
+pub const FILM_BODY: f32 = 1.5f32
+pub const FILM_FAINT: f32 = 0.03f32
+pub const FILM_FADE: f32 = 0.05f32
+priv const FILM_NEAR: u64 = 4u64
+priv const FILM_DARK: f32 = 0.3f32 / 255.0f32
+
+/// One rendered picture: sun, sky, cover (sun & sky premultiplied by cover), and RGB fire emission.
+pub struct Plane {
+    pub width: u32
+    pub height: u32
+    pub texels: Vec<[f32; 6]>
+}
+
+/// How the game particle emitter maps texel heat to fire glow.
+@derive(Copy, Eq, Show)
+pub struct Fire {
+    pub strength: f32
+    pub color: [u8; 3]
+}
+
+/// Packed atlas bytes of a particle sheet: RGBA color, heat (8-bit), and brightness (8-bit).
+pub struct FilmSheet {
+    pub edge: u32
+    pub rgba: Vec<u8>
+    pub heat: Vec<u8>
+    pub bright: Vec<u8>
+}
+
+/// Scene lighting and backdrop for judging baked sheets.
+@derive(Copy, Eq, Show)
+pub struct StudioScene {
+    pub sun: [f32; 3]
+    pub sky: [f32; 3]
+    pub back: [f32; 3]
+}
+
+pub fn StudioScene.day() -> StudioScene {
+    StudioScene {
+        sun: [3.6f32, 3.4f32, 3.0f32]
+        sky: [0.35f32, 0.45f32, 0.6f32]
+        back: [0.12f32, 0.14f32, 0.17f32]
+    }
+}
+
+@deterministic
+@inline
+priv fn rgb_lum(c: [f32; 3]) -> f32 {
+    0.2126f32 * c[0u64] + 0.7152f32 * c[1u64] + 0.0722f32 * c[2u64]
+}
+
+@deterministic
+@inline
+priv fn film_step(a: f32, b: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - a) / (b - a), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic
+@inline
+priv fn film_curve(x: f32) -> u8 {
+    std.f32.round(std.f32.sqrt(pe_math.f32_clamp(x, 0.0f32, 1.0f32)) * 255.0f32).to_u8()
+}
+
+@deterministic
+@inline
+priv fn film_linear(x: u8) -> f32 {
+    let f = x.to_f32() / 255.0f32
+    f * f
+}
+
+/// Share of fire brightness represented by a normalized texel value (`author/film.rs::share`).
+@deterministic
+pub fn film_share(x: f32) -> f32 {
+    let s = pe_math.f32_max((x * 255.0f32 - 4.0f32) / 251.0f32, 0.0f32)
+    s * s
+}
+
+@deterministic
+priv fn film_bright_byte(share_val: f32) -> u8 {
+    if share_val > 0.0f32 {
+        std.f32.round(4.0f32 + 251.0f32 * std.f32.sqrt(pe_math.f32_min(share_val, 1.0f32))).to_u8()
+    } else {
+        0u8
+    }
+}
+
+/// ACES filmic tone curve + sRGB transfer (`author/film.rs::film`).
+@deterministic
+pub fn film_tonemap(x: f32) -> f32 {
+    let y = pe_math.f32_clamp(
+        x * (2.51f32 * x + 0.03f32) / (x * (2.43f32 * x + 0.59f32) + 0.14f32),
+        0.0f32, 1.0f32,
+    )
+    if y <= 0.0031308f32 {
+        y * 12.92f32
+    } else {
+        1.055f32 * std.f32.pow(y, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+@deterministic
+pub fn film_screen(c: [f32; 3]) -> [u8; 3] {
+    [
+        (film_tonemap(c[0u64]) * 255.0f32 + 0.5f32).to_u8(),
+        (film_tonemap(c[1u64]) * 255.0f32 + 0.5f32).to_u8(),
+        (film_tonemap(c[2u64]) * 255.0f32 + 0.5f32).to_u8(),
+    ]
+}
+
+@deterministic
+pub fn film_color(c: [f32; 3]) -> [u8; 3] {
+    [film_curve(c[0u64]), film_curve(c[1u64]), film_curve(c[2u64])]
+}
+
+priv fn hex_digit_lower(n: u8) -> str {
+    if n == 0u8 { "0" } else if n == 1u8 { "1" } else if n == 2u8 { "2" } else if n == 3u8 { "3" }
+    else if n == 4u8 { "4" } else if n == 5u8 { "5" } else if n == 6u8 { "6" } else if n == 7u8 { "7" }
+    else if n == 8u8 { "8" } else if n == 9u8 { "9" } else if n == 10u8 { "a" } else if n == 11u8 { "b" }
+    else if n == 12u8 { "c" } else if n == 13u8 { "d" } else if n == 14u8 { "e" } else { "f" }
+}
+
+pub fn rgb_hex(c: [u8; 3]) -> str {
+    let s = "#"
+    for i in 0u64..3u64 {
+        s.push(hex_digit_lower(c[i] >> 4u8))
+        s.push(hex_digit_lower(c[i] & 15u8))
+    }
+    s
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { .Some(b - 48u8) }
+    else if b >= 65u8 && b <= 70u8 { .Some(b - 55u8) }
+    else if b >= 97u8 && b <= 102u8 { .Some(b - 87u8) }
+    else { .None }
+}
+
+pub fn parse_hex_bytes(hex_str: str) -> Option<[u8; 3]> {
+    let b: [u8] = hex_str
+    if b.len() != 7u64 || b[0u64] != 35u8 { return .None }
+    let out: [u8; 3] = [0u8; 3]
+    for i in 0u64..3u64 {
+        let hi = parse_hex_nibble(b[1u64 + i * 2u64])?
+        let lo = parse_hex_nibble(b[2u64 + i * 2u64])?
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+pub fn Fire.none() -> Fire {
+    Fire { strength: 0.0f32, color: [255u8, 126u8, 35u8] }
+}
+
+@deterministic
+pub fn Fire.glow(f: Fire, heat: f32) -> [f32; 3] {
+    let c0 = film_linear(f.color[0u64])
+    let c1 = film_linear(f.color[1u64])
+    let c2 = film_linear(f.color[2u64])
+    let p0 = film_step(0.02f32, 0.25f32, heat)
+    let p1 = film_step(0.22f32, 0.52f32, heat)
+    let p2 = film_step(0.48f32, 0.78f32, heat)
+    let p3 = film_step(0.76f32, 1.0f32, heat)
+    let sc0 = std.f32.sqrt(c0)
+    let sc1 = std.f32.sqrt(c1)
+    let sc2 = std.f32.sqrt(c2)
+    [
+        f.strength * (c0 * c0 * 0.09f32 * p0 + c0 * 0.36f32 * p1 + sc0 * 0.62f32 * p2 + (sc0 * 0.2f32 + 0.8f32) * 0.62f32 * p3),
+        f.strength * (c1 * c1 * 0.09f32 * p0 + c1 * 0.36f32 * p1 + sc1 * 0.62f32 * p2 + (sc1 * 0.2f32 + 0.8f32) * 0.62f32 * p3),
+        f.strength * (c2 * c2 * 0.09f32 * p0 + c2 * 0.36f32 * p1 + sc2 * 0.62f32 * p2 + (sc2 * 0.2f32 + 0.8f32) * 0.62f32 * p3),
+    ]
+}
+
+@deterministic
+pub fn Fire.shown(f: Fire, heat: u8, bright: u8) -> [f32; 3] {
+    let g = f.glow(heat.to_f32() / 255.0f32)
+    let sh = film_share(bright.to_f32() / 255.0f32)
+    [g[0u64] * sh, g[1u64] * sh, g[2u64] * sh]
+}
+
+/// Finds the single-channel heat byte whose luminance matches each RGB flame color.
+@deterministic
+pub fn Fire.heats(f: Fire, lights: [[f32; 3]]) -> Vec<u8> {
+    let scale = Vec.with_capacity<f32>(256u64)
+    for h in 0u32..256u32 {
+        scale.push(rgb_lum(f.glow(h.to_f32() / 255.0f32)))
+    }
+    let out = Vec.with_capacity<u8>(lights.len())
+    for i in 0u64..lights.len() {
+        let light = rgb_lum(lights[i])
+        let lo: u64 = 0u64
+        let hi: u64 = 256u64
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if scale[mid] < light { lo = mid + 1u64 } else { hi = mid }
+        }
+        let above = if lo > 255u64 { 255u64 } else { lo }
+        let below = if above > 0u64 { above - 1u64 } else { 0u64 }
+        let pick = if light - scale[below] < scale[above] - light { below } else { above }
+        out.push(pick.to_u8())
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv struct HueEntry {
+    pub heat: u8
+    pub lum: f32
+    pub sqrt_norm: [f32; 3]
+}
+
+priv struct Hues {
+    pub all: Vec<HueEntry>
+}
+
+@deterministic
+priv fn Hues.new(fire: Fire, each: u32) -> Hues {
+    let all = Vec.new<HueEntry>()
+    let step = if each < 1u32 { 1u32 } else { each }
+    let idx: u32 = 0u32
+    while idx <= 255u32 {
+        let h = (255u32 - idx).to_u8()
+        let c = fire.glow(h.to_f32() / 255.0f32)
+        let l = rgb_lum(c)
+        if l > 1.0e-6f32 {
+            all.push(HueEntry {
+                heat: h
+                lum: l
+                sqrt_norm: [
+                    std.f32.sqrt(pe_math.f32_max(c[0u64] / l, 0.0f32)),
+                    std.f32.sqrt(pe_math.f32_max(c[1u64] / l, 0.0f32)),
+                    std.f32.sqrt(pe_math.f32_max(c[2u64] / l, 0.0f32)),
+                ]
+            })
+        }
+        idx += step
+    }
+    Hues { all: move all }
+}
+
+@deterministic
+priv fn Hues.of(hues: Hues, light: [f32; 3]) -> (u8, u8) {
+    let all_lum = rgb_lum(light)
+    if hues.all.len() == 0u64 || all_lum <= 0.0f32 {
+        return (0u8, 0u8)
+    }
+    let color = [
+        std.f32.sqrt(pe_math.f32_max(light[0u64] / all_lum, 0.0f32)),
+        std.f32.sqrt(pe_math.f32_max(light[1u64] / all_lum, 0.0f32)),
+        std.f32.sqrt(pe_math.f32_max(light[2u64] / all_lum, 0.0f32)),
+    ]
+    let shows = [
+        (film_tonemap(light[0u64] * 1.1f32) - film_tonemap(light[0u64])) / pe_math.f32_max(color[0u64], 1.0e-3f32),
+        (film_tonemap(light[1u64] * 1.1f32) - film_tonemap(light[1u64])) / pe_math.f32_max(color[1u64], 1.0e-3f32),
+        (film_tonemap(light[2u64] * 1.1f32) - film_tonemap(light[2u64])) / pe_math.f32_max(color[2u64], 1.0e-3f32),
+    ]
+    let best_idx: u64 = 0u64
+    let best_err: f32 = 1.0e30f32
+    let found = false
+    for i in 0u64..hues.all.len() {
+        let e = hues.all[i]
+        if e.lum < all_lum { break }
+        let d0 = (e.sqrt_norm[0u64] - color[0u64]) * shows[0u64]
+        let d1 = (e.sqrt_norm[1u64] - color[1u64]) * shows[1u64]
+        let d2 = (e.sqrt_norm[2u64] - color[2u64]) * shows[2u64]
+        let err = d0 * d0 + d1 * d1 + d2 * d2
+        if !found || err < best_err {
+            best_err = err
+            best_idx = i
+            found = true
+        }
+    }
+    let near = hues.all[best_idx]
+    (near.heat, film_bright_byte(all_lum / near.lum))
+}
+
+@derive(Copy, Eq, Show)
+priv struct LumSample {
+    pub lum: f32
+    pub rgb: [f32; 3]
+}
+
+priv fn sort_lum_samples(mut arr: Vec<LumSample>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = arr[i]
+            let j = i
+            while j >= gap && arr[j - gap].lum > tmp.lum {
+                arr[j] = arr[j - gap]
+                j -= gap
+            }
+            arr[j] = tmp
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+/// Fits the closest `(strength, color)` fire palette to a sequence of rendered planes.
+@deterministic
+pub fn Fire.fit(planes: [Plane]) -> Fire {
+    let lights = Vec.new<LumSample>()
+    for pi in 0u64..planes.len() {
+        let p = planes[pi]
+        for ti in 0u64..p.texels.len() {
+            let t = p.texels[ti]
+            let c = [t[3u64] * FILM_BODY, t[4u64] * FILM_BODY, t[5u64] * FILM_BODY]
+            let l = rgb_lum(c)
+            if l > 2.0e-3f32 {
+                lights.push(LumSample { lum: l, rgb: c })
+            }
+        }
+    }
+    if lights.len() == 0u64 { return Fire.none() }
+    sort_lum_samples(mut lights)
+    let top_idx = (lights.len().to_f32() * 0.998f32).to_u64()
+    if top_idx >= lights.len() { return Fire.none() }
+    let top = lights[top_idx].lum
+    if top <= 0.02f32 { return Fire.none() }
+
+    let stride = lights.len() / 1000u64
+    let step = if stride < 1u64 { 1u64 } else { stride }
+    let some = Vec.new<[f32; 3]>()
+    let idx: u64 = 0u64
+    while idx < lights.len() {
+        some.push(lights[idx].rgb)
+        idx += step
+    }
+
+    let rooms: [f32; 5] = [1.0f32, 1.3f32, 1.7f32, 2.3f32, 3.2f32]
+    let best_err: f32 = 1.0e30f32
+    let best_fire = Fire.none()
+    let g: u32 = 30u32
+    while g <= 230u32 {
+        let b: u32 = 0u32
+        while b <= g {
+            let color = [255u8, g.to_u8(), b.to_u8()]
+            let one = Fire { strength: 1.0f32, color }
+            let one_lum = rgb_lum(one.glow(1.0f32))
+            for ri in 0u64..5u64 {
+                let fire = Fire { strength: rooms[ri] * top / one_lum, color }
+                let hues = Hues.new(fire, 8u32)
+                let err: f32 = 0.0f32
+                for si in 0u64..some.len() {
+                    let c = some[si]
+                    let (heat, br) = hues.of(c)
+                    let sh = fire.shown(heat, br)
+                    let d0 = film_tonemap(c[0u64]) - film_tonemap(sh[0u64])
+                    let d1 = film_tonemap(c[1u64]) - film_tonemap(sh[1u64])
+                    let d2 = film_tonemap(c[2u64]) - film_tonemap(sh[2u64])
+                    err += d0 * d0 + d1 * d1 + d2 * d2
+                }
+                if err < best_err {
+                    best_err = err
+                    best_fire = fire
+                }
+            }
+            b += 10u32
+        }
+        g += 8u32
+    }
+    Fire { strength: std.f32.round(best_fire.strength * 100.0f32) / 100.0f32, color: best_fire.color }
+}
+
+@deterministic
+@inline
+priv fn film_hides(cover: f32, flame: [f32; 3]) -> f32 {
+    let mf = pe_math.f32_max(pe_math.f32_max(flame[0u64], flame[1u64]), flame[2u64])
+    pe_math.f32_max(cover, 0.9f32 * pe_math.f32_clamp(mf * 1.4f32, 0.0f32, 1.0f32))
+}
+
+priv fn read_f16_le(bytes: [u8], at: u64) -> f32 {
+    let bits = bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+    pe_math.Half.from_bits(bits).to_f32()
+}
+
+/// Decodes RGBA16F `light` and optional `glow` buffers into a `Plane`.
+@deterministic
+pub fn Plane.from_rgba16f(width: u32, height: u32, light: [u8], glow: Option<[u8]>) -> Plane {
+    let count = light.len() / 8u64
+    let texels = Vec.with_capacity<[f32; 6]>(count)
+    for i in 0u64..count {
+        let base = i * 8u64
+        let l0 = read_f16_le(light, base)
+        let l2 = read_f16_le(light, base + 4u64)
+        let l3 = read_f16_le(light, base + 6u64)
+        let r: f32 = 0.0f32
+        let g: f32 = 0.0f32
+        let b: f32 = 0.0f32
+        if glow is .Some(gb) && base + 6u64 <= gb.len() {
+            r = read_f16_le(gb, base)
+            g = read_f16_le(gb, base + 2u64)
+            b = read_f16_le(gb, base + 4u64)
+        }
+        texels.push([l0, l2, l3, r, g, b])
+    }
+    Plane { width, height, texels: move texels }
+}
+
+/// Encodes all 6 channels per texel as IEEE 754 `f16` little-endian bytes (`12 B/texel`).
+@deterministic
+pub fn Plane.to_bytes(p: Plane) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(p.texels.len() * 12u64)
+    for i in 0u64..p.texels.len() {
+        let t = p.texels[i]
+        for k in 0u64..6u64 {
+            let bits = pe_math.Half.from_f32(t[k]).bits
+            out.push((bits & 0xffu16).to_u8())
+            out.push((bits >> 8u16).to_u8())
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn Plane.from_bytes(width: u32, height: u32, bytes: [u8]) -> Plane {
+    let count = bytes.len() / 12u64
+    let texels = Vec.with_capacity<[f32; 6]>(count)
+    for i in 0u64..count {
+        let base = i * 12u64
+        texels.push([
+            read_f16_le(bytes, base),
+            read_f16_le(bytes, base + 2u64),
+            read_f16_le(bytes, base + 4u64),
+            read_f16_le(bytes, base + 6u64),
+            read_f16_le(bytes, base + 8u64),
+            read_f16_le(bytes, base + 10u64),
+        ])
+    }
+    Plane { width, height, texels: move texels }
+}
+
+@deterministic
+pub fn Plane.sound(p: Plane) -> bool {
+    for i in 0u64..p.texels.len() {
+        let t = p.texels[i]
+        for k in 0u64..6u64 {
+            if !std.f32.is_finite(t[k]) { return false }
+        }
+    }
+    true
+}
+
+/// Extent `[side, down, up]` of visible gas relative to `(0.5, foot)` in normalized image units.
+@deterministic
+pub fn Plane.reach(p: Plane, foot: f32) -> Option<[f32; 3]> {
+    let has = false
+    let r: [f32; 3] = [0.0f32; 3]
+    let wf = p.width.to_f32()
+    let hf = p.height.to_f32()
+    for i in 0u64..p.texels.len() {
+        let t = p.texels[i]
+        if t[2u64] < FILM_FAINT && rgb_lum([t[3u64], t[4u64], t[5u64]]) < FILM_FAINT {
+            continue
+        }
+        let iu = i.to_u32()
+        let x = iu % p.width
+        let y = iu / p.width
+        let s0 = std.f32.abs(x.to_f32() / wf - 0.5f32)
+        let s1 = std.f32.abs((x + 1u32).to_f32() / wf - 0.5f32)
+        let side = pe_math.f32_max(s0, s1)
+        let low = 1.0f32 - (y + 1u32).to_f32() / hf
+        let high = 1.0f32 - y.to_f32() / hf
+        if !has {
+            r = [side, pe_math.f32_max(0.0f32, foot - low), pe_math.f32_max(0.0f32, high - foot)]
+            has = true
+        } else {
+            r[0u64] = pe_math.f32_max(r[0u64], side)
+            r[1u64] = pe_math.f32_max(r[1u64], foot - low)
+            r[2u64] = pe_math.f32_max(r[2u64], high - foot)
+        }
+    }
+    if has { .Some(r) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+priv struct AxisTap {
+    pub idx: u64
+    pub w: f32
+}
+
+priv fn cut_weights(from: f32, to: f32, all: u32, out_n: u32) -> Vec<Vec<AxisTap>> {
+    let one = (to - from) * all.to_f32() / out_n.to_f32()
+    let rows = Vec.with_capacity<Vec<AxisTap>>(out_n.to_u64())
+    for i in 0u32..out_n {
+        let a = from * all.to_f32() + one * i.to_f32()
+        let b = a + one
+        let k0 = pe_math.f32_max(std.f32.floor(a), 0.0f32).to_u32()
+        let k1_raw = pe_math.f32_max(std.f32.ceil(b), 0.0f32).to_u32()
+        let k1 = if k1_raw > all { all } else { k1_raw }
+        let taps = Vec.new<AxisTap>()
+        let k = k0
+        while k < k1 {
+            let lo = pe_math.f32_max(a, k.to_f32())
+            let hi = pe_math.f32_min(b, (k + 1u32).to_f32())
+            let w = pe_math.f32_max(hi - lo, 0.0f32) / one
+            taps.push(AxisTap { idx: k.to_u64(), w })
+            k += 1u32
+        }
+        rows.push(move taps)
+    }
+    rows
+}
+
+/// Area-weighted crop & resample matching `author/film.rs::Plane::cut`.
+@deterministic
+pub fn Plane.cut(p: Plane, rect: [f32; 4], out_w: u32, out_h: u32) -> Plane {
+    let across = cut_weights(rect[0u64], rect[2u64], p.width, out_w)
+    let down = cut_weights(rect[1u64], rect[3u64], p.height, out_h)
+    let texels = Vec.with_capacity<[f32; 6]>(out_w.to_u64() * out_h.to_u64())
+    let pw = p.width.to_u64()
+    for y in 0u64..out_h.to_u64() {
+        let ytaps = down[y]
+        for x in 0u64..out_w.to_u64() {
+            let xtaps = across[x]
+            let acc: [f32; 6] = [0.0f32; 6]
+            for yi in 0u64..ytaps.len() {
+                let j = ytaps[yi].idx
+                let v = ytaps[yi].w
+                for xi in 0u64..xtaps.len() {
+                    let i = xtaps[xi].idx
+                    let uv = xtaps[xi].w * v
+                    let t = p.texels[j * pw + i]
+                    for k in 0u64..6u64 {
+                        acc[k] += uv * t[k]
+                    }
+                }
+            }
+            texels.push(acc)
+        }
+    }
+    Plane { width: out_w, height: out_h, texels: move texels }
+}
+
+@deterministic
+pub fn Plane.fade(mut p: Plane, stands: bool) {
+    let wf = p.width.to_f32()
+    let hf = p.height.to_f32()
+    for i in 0u64..p.texels.len() {
+        let iu = i.to_u32()
+        let x = (iu % p.width).to_f32() + 0.5f32
+        let y = (iu / p.width).to_f32() + 0.5f32
+        let low = if stands { 1.0f32 } else { 1.0f32 - y / hf }
+        let edge_d = pe_math.f32_min(pe_math.f32_min(x / wf, 1.0f32 - x / wf), pe_math.f32_min(y / hf, low))
+        let part = film_step(0.0f32, FILM_FADE, edge_d)
+        let t = p.texels[i]
+        p.texels[i] = [t[0u64] * part, t[1u64] * part, t[2u64] * part, t[3u64] * part, t[4u64] * part, t[5u64] * part]
+    }
+}
+
+@deterministic
+pub fn Plane.half(p: Plane) -> Plane {
+    let w = p.width / 2u32
+    let h = p.height / 2u32
+    let pw = p.width.to_u64()
+    let texels = Vec.with_capacity<[f32; 6]>(w.to_u64() * h.to_u64())
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            let x2 = x * 2u64
+            let y2 = y * 2u64
+            let a = p.texels[y2 * pw + x2]
+            let b = p.texels[y2 * pw + x2 + 1u64]
+            let c = p.texels[(y2 + 1u64) * pw + x2]
+            let d = p.texels[(y2 + 1u64) * pw + x2 + 1u64]
+            let avg: [f32; 6] = [0.0f32; 6]
+            for k in 0u64..6u64 {
+                avg[k] = (a[k] + b[k] + c[k] + d[k]) * 0.25f32
+            }
+            texels.push(avg)
+        }
+    }
+    Plane { width: w, height: h, texels: move texels }
+}
+
+priv struct SpreadLevel {
+    pub w: u64
+    pub sums: Vec<[f32; 2]>
+}
+
+/// Multi-scale bright-weighted heat dilation (`author/film.rs::spread`).
+@deterministic
+priv fn spread_heats(hot: [[u8; 2]], width: u64) -> Vec<u8> {
+    let sums = Vec.with_capacity<[f32; 2]>(hot.len())
+    for i in 0u64..hot.len() {
+        let b = hot[i][1u64].to_f32()
+        sums.push([hot[i][0u64].to_f32() * b, b])
+    }
+    let levels = Vec.new<SpreadLevel>()
+    levels.push(SpreadLevel { w: width, sums: move sums })
+    while levels.len() > 0u64 && levels[levels.len() - 1u64].sums.len() > 1u64 {
+        let last_idx = levels.len() - 1u64
+        let w = levels[last_idx].w
+        let n = levels[last_idx].sums.len()
+        let h = n / w
+        let to_w = (w + 1u64) / 2u64
+        let tall = (h + 1u64) / 2u64
+        let next = Vec.filled<[f32; 2]>(to_w * tall, [0.0f32; 2])
+        for i in 0u64..n {
+            let s = levels[last_idx].sums[i]
+            let dst = (i / w / 2u64) * to_w + (i % w / 2u64)
+            next[dst] = [next[dst][0u64] + s[0u64], next[dst][1u64] + s[1u64]]
+        }
+        levels.push(SpreadLevel { w: to_w, sums: move next })
+    }
+    // Keep only the first `FILM_NEAR` levels plus the 1x1 global root.
+    let kept = Vec.new<SpreadLevel>()
+    if levels.len() > FILM_NEAR + 1u64 {
+        for li in 0u64..FILM_NEAR {
+            let lvl = levels[li]
+            let cp = Vec.with_capacity<[f32; 2]>(lvl.sums.len())
+            for k in 0u64..lvl.sums.len() { cp.push(lvl.sums[k]) }
+            kept.push(SpreadLevel { w: lvl.w, sums: move cp })
+        }
+        let root = levels[levels.len() - 1u64]
+        let rcp = Vec.with_capacity<[f32; 2]>(root.sums.len())
+        for k in 0u64..root.sums.len() { rcp.push(root.sums[k]) }
+        kept.push(SpreadLevel { w: root.w, sums: move rcp })
+    } else {
+        for li in 0u64..levels.len() {
+            let lvl = levels[li]
+            let cp = Vec.with_capacity<[f32; 2]>(lvl.sums.len())
+            for k in 0u64..lvl.sums.len() { cp.push(lvl.sums[k]) }
+            kept.push(SpreadLevel { w: lvl.w, sums: move cp })
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(hot.len())
+    for i in 0u64..hot.len() {
+        if hot[i][1u64] > 0u8 {
+            out.push(hot[i][0u64])
+        } else {
+            let x = i % width
+            let y = i / width
+            let picked: u8 = 0u8
+            for li in 0u64..kept.len() {
+                let lvl = kept[li]
+                let pair = if lvl.sums.len() == 1u64 { lvl.sums[0u64] } else { lvl.sums[y * lvl.w + x] }
+                if pair[1u64] > 0.0f32 {
+                    picked = std.f32.round(pair[0u64] / pair[1u64]).to_u8()
+                    break
+                }
+                x /= 2u64
+                y /= 2u64
+            }
+            out.push(picked)
+        }
+    }
+    out
+}
+
+/// Packs rendered planes into a square `FilmSheet` atlas (`author/film.rs::Sheet::new`).
+@deterministic
+pub fn FilmSheet.new(planes: [Plane], columns: u32, fire: Fire) -> FilmSheet {
+    let edge: u32 = if planes.len() > 0u64 { planes[0u64].width * columns } else { 0u32 }
+    let n = edge.to_u64() * edge.to_u64()
+    let rgba = Vec.filled<u8>(n * 4u64, 0u8)
+    let heat = Vec.filled<u8>(n, 0u8)
+    let bright = Vec.filled<u8>(n, 0u8)
+    let hues = Hues.new(fire, 1u32)
+
+    for pi in 0u64..planes.len() {
+        let plane = planes[pi]
+        let pu = pi.to_u32()
+        let x0 = (pu % columns) * plane.width
+        let y0 = (pu / columns) * plane.height
+        let hot = Vec.with_capacity<[u8; 2]>(plane.texels.len())
+        for ti in 0u64..plane.texels.len() {
+            let t = plane.texels[ti]
+            let l = [t[3u64] * FILM_BODY, t[4u64] * FILM_BODY, t[5u64] * FILM_BODY]
+            let ml = pe_math.f32_max(pe_math.f32_max(l[0u64], l[1u64]), l[2u64])
+            if film_tonemap(ml) > FILM_DARK {
+                let (h, b) = hues.of(l)
+                hot.push([h, b])
+            } else {
+                hot.push([0u8, 0u8])
+            }
+        }
+        let heats = spread_heats(hot.view_of(), plane.width.to_u64())
+        for ti in 0u64..plane.texels.len() {
+            let t = plane.texels[ti]
+            let iu = ti.to_u32()
+            let at = ((y0 + iu / plane.width) * edge + x0 + iu % plane.width).to_u64()
+            let cover = std.f32.round(pe_math.f32_clamp(t[2u64], 0.0f32, 1.0f32) * 255.0f32).to_u8()
+            let by = 1.0f32 / pe_math.f32_max(t[2u64], 1.0e-4f32)
+            let sun = film_curve(t[0u64] * by)
+            let sky = film_curve(t[1u64] * by)
+            rgba[4u64 * at] = sun
+            rgba[4u64 * at + 1u64] = ((sun.to_u16() + sky.to_u16()) / 2u16).to_u8()
+            rgba[4u64 * at + 2u64] = sky
+            rgba[4u64 * at + 3u64] = cover
+            heat[at] = heats[ti]
+            bright[at] = hot[ti][1u64]
+        }
+    }
+
+    let out = FilmSheet { edge, rgba: move rgba, heat: move heat, bright: move bright }
+    out.close_transparent_borders()
+    out
+}
+
+/// Prevents zero-alpha texels adjacent to glowing flames from inheriting bright flame RGB during mip compression.
+@deterministic
+priv fn FilmSheet.close_transparent_borders(mut s: FilmSheet) {
+    let e = s.edge.to_u64()
+    if e == 0u64 { return }
+    for at in 0u64..(e * e) {
+        if s.rgba[4u64 * at + 3u64] > 0u8 { continue }
+        let x = at % e
+        let y = at / e
+        let y0 = if y > 0u64 { y - 1u64 } else { 0u64 }
+        let y1 = if y + 1u64 < e { y + 1u64 } else { e - 1u64 }
+        let x0 = if x > 0u64 { x - 1u64 } else { 0u64 }
+        let x1 = if x + 1u64 < e { x + 1u64 } else { e - 1u64 }
+        let best_b: u8 = 0u8
+        let best_n: u64 = 0u64
+        for j in y0..=y1 {
+            for i in x0..=x1 {
+                let n = j * e + i
+                if s.bright[n] > best_b {
+                    best_b = s.bright[n]
+                    best_n = n
+                }
+            }
+        }
+        if best_b > 0u8 {
+            s.rgba[4u64 * at] = s.rgba[4u64 * best_n]
+            s.rgba[4u64 * at + 1u64] = s.rgba[4u64 * best_n + 1u64]
+            s.rgba[4u64 * at + 2u64] = s.rgba[4u64 * best_n + 2u64]
+            s.rgba[4u64 * at + 3u64] = 1u8
+        }
+    }
+}
+
+@deterministic
+pub fn StudioScene.show(
+    sc: StudioScene,
+    sun: f32,
+    sky: f32,
+    cover: f32,
+    flame: [f32; 3],
+    smoke: [f32; 3],
+) -> [f32; 3] {
+    let hide = film_hides(cover, flame)
+    [
+        smoke[0u64] * (sc.sun[0u64] * FILM_SUN * sun + sc.sky[0u64] * FILM_SKY * sky) * cover + flame[0u64] + sc.back[0u64] * (1.0f32 - hide),
+        smoke[1u64] * (sc.sun[1u64] * FILM_SUN * sun + sc.sky[1u64] * FILM_SKY * sky) * cover + flame[1u64] + sc.back[1u64] * (1.0f32 - hide),
+        smoke[2u64] * (sc.sun[2u64] * FILM_SUN * sun + sc.sky[2u64] * FILM_SKY * sky) * cover + flame[2u64] + sc.back[2u64] * (1.0f32 - hide),
+    ]
+}
+
+@deterministic
+pub fn StudioScene.studio(sc: StudioScene, plane: Plane, smoke: [f32; 3]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(plane.texels.len())
+    for i in 0u64..plane.texels.len() {
+        let t = plane.texels[i]
+        let by = 1.0f32 / pe_math.f32_max(t[2u64], 1.0e-4f32)
+        out.push(sc.show(
+            pe_math.f32_min(t[0u64] * by, 1.0f32),
+            pe_math.f32_min(t[1u64] * by, 1.0f32),
+            pe_math.f32_clamp(t[2u64], 0.0f32, 1.0f32),
+            [t[3u64] * FILM_BODY, t[4u64] * FILM_BODY, t[5u64] * FILM_BODY],
+            smoke,
+        ))
+    }
+    out
+}
+
+/// Evaluates frame `n` of a `FilmSheet` exactly as the particle shader renders it.
+@deterministic
+pub fn FilmSheet.play(
+    s: FilmSheet,
+    columns: u32,
+    rows: u32,
+    n: u32,
+    fire: Fire,
+    smoke: [f32; 3],
+    scene: StudioScene,
+) -> Vec<[f32; 3]> {
+    let w = s.edge / columns
+    let h = s.edge / rows
+    let x0 = (n % columns) * w
+    let y0 = (n / columns) * h
+    let out = Vec.with_capacity<[f32; 3]>(w.to_u64() * h.to_u64())
+    for i in 0u32..(w * h) {
+        let at = ((y0 + i / w) * s.edge + x0 + i % w).to_u64()
+        let p0 = s.rgba[4u64 * at]
+        let p2 = s.rgba[4u64 * at + 2u64]
+        let p3 = s.rgba[4u64 * at + 3u64]
+        let flame = fire.shown(s.heat[at], s.bright[at])
+        out.push(scene.show(film_linear(p0), film_linear(p2), p3.to_f32() / 255.0f32, flame, smoke))
+    }
+    out
+}
+
+/// Integrated isotropic emission per frame and luminance-weighted emission height above the particle foot.
+@deterministic
+pub fn film_shine(planes: [Plane], foot: f32, sizes: [[f32; 2]]) -> (Vec<[f32; 3]>, f32) {
+    let lights = Vec.with_capacity<[f32; 3]>(planes.len())
+    let high: f32 = 0.0f32
+    let all: f32 = 0.0f32
+    for i in 0u64..planes.len() {
+        let p = planes[i]
+        let sz = sizes[i]
+        let area = sz[0u64] * sz[1u64] / p.texels.len().to_f32() * FILM_BODY
+        let light: [f32; 3] = [0.0f32; 3]
+        let ph = p.height.to_f32()
+        for n in 0u64..p.texels.len() {
+            let t = p.texels[n]
+            let c = [t[3u64] * area, t[4u64] * area, t[5u64] * area]
+            light[0u64] += c[0u64]
+            light[1u64] += c[1u64]
+            light[2u64] += c[2u64]
+            let row = (n.to_u32() / p.width).to_f32()
+            high += rgb_lum(c) * (1.0f32 - foot - (row + 0.5f32) / ph) * sz[1u64]
+        }
+        all += rgb_lum(light)
+        lights.push(light)
+    }
+    (move lights, high / pe_math.f32_max(all, 1.0e-9f32))
+}

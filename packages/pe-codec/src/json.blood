@@ -1,0 +1,174 @@
+/// Canonical JSON serialization, `fingerprint()`, and `float_roundtrip` shortest-exact formatting
+/// matching `crates/world/src/lib.rs::fingerprint` and `crates/world/src/typed_json.rs`.
+namespace pe_codec
+
+/// Formats an IEEE-754 `f32` using shortest-exact round-trip decimal representation.
+pub fn fmt_f32_shortest(x: f32) -> str {
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, x)
+    s
+}
+
+/// Formats an IEEE-754 `f64` using shortest-exact round-trip decimal representation.
+pub fn fmt_f64_shortest(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+/// Verifies shortest-exact round-trip parity for `f32`: parsing the formatted text back into
+/// `f32` reproduces the exact IEEE-754 bit pattern (handling `-0.0` sign bit as well).
+pub fn verify_f32_roundtrip(x: f32) -> bool {
+    if !std.f32.is_finite(x) { return false }
+    let text = fmt_f32_shortest(x)
+    let parsed_f64 = std.num.parse_f64(text) catch { std.Malformed => return false }
+    let back = parsed_f64.to_f32()
+    std.f32.to_bits(back) == std.f32.to_bits(x)
+}
+
+/// Verifies shortest-exact round-trip parity for `f64`: parsing the formatted text back into
+/// `f64` reproduces the exact IEEE-754 64-bit pattern (including `-0.0`, subnormals, extremes).
+pub fn verify_f64_roundtrip(x: f64) -> bool {
+    if !std.f64.is_finite(x) { return false }
+    let text = fmt_f64_shortest(x)
+    let parsed = std.num.parse_f64(text) catch { std.Malformed => return false }
+    std.f64.to_bits(parsed) == std.f64.to_bits(x)
+}
+
+/// Canonical JSON `fingerprint<T: std.Json>` matching `world::fingerprint`: encodes `value` via
+/// compact RFC 8259 JSON and returns its 64-char lowercase hex BLAKE3 digest.
+pub fn fingerprint<T: std.Json>(value: T) -> str {
+    let text: str = std.json.encode<T>(value)
+    digest_str(text)
+}
+
+/// Typed JSON value preserving `F32` vs `F64` distinction (matching `crates/world/src/typed_json.rs`).
+pub enum TypedJson {
+    Null
+    Bool { value: bool }
+    I64 { value: i64 }
+    U64 { value: u64 }
+    F32 { value: f32 }
+    F64 { value: f64 }
+    Str { value: str }
+    Array { items: Vec<TypedJson> }
+    Object { entries: SortedMap<TypedJson> }
+}
+
+priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+priv fn push_typed_json(mut out: std.bytes.Bytes, v: TypedJson) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .I64 { value } => out.push_i64(value)
+        .U64 { value } => out.push_u64(value)
+        .F32 { value } => {
+            if !std.f32.is_finite(value) {
+                out.push_str("null")
+            } else {
+                out.push_str(fmt_f32_shortest(value))
+            }
+        }
+        .F64 { value } => {
+            if !std.f64.is_finite(value) {
+                out.push_str("null")
+            } else {
+                out.push_str(fmt_f64_shortest(value))
+            }
+        }
+        .Str { value } => push_json_escaped_str(mut out, value)
+        .Array { items } => {
+            out.push_byte(91u8) // '['
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) } // ','
+                push_typed_json(mut out, items[i])
+            }
+            out.push_byte(93u8) // ']'
+        }
+        .Object { entries } => {
+            out.push_byte(123u8) // '{'
+            let n: u64 = entries.len()
+            for i in 0u64..n {
+                if i > 0u64 { out.push_byte(44u8) } // ','
+                if entries.key_at(i) is .Some(k) && entries.val_at_view(i) is .Some(val) {
+                    push_json_escaped_str(mut out, k)
+                    out.push_byte(58u8) // ':'
+                    push_typed_json(mut out, val)
+                }
+            }
+            out.push_byte(125u8) // '}'
+        }
+    }
+}
+
+/// Encodes a `TypedJson` into compact canonical JSON (sorted object keys, exact `f32`/`f64` shortest decimal).
+pub fn encode_canonical(v: TypedJson) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_typed_json(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Canonical BLAKE3 fingerprint of a `TypedJson` value.
+pub fn fingerprint_canonical(v: TypedJson) -> str {
+    digest_str(encode_canonical(v))
+}
+
+priv fn push_std_json_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => push_json_escaped_str(mut out, value)
+        .List { items } => {
+            out.push_byte(91u8)
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_std_json_canonical(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let n: u64 = keys.len()
+            // Build index permutation sorted lexicographically by key bytes (last-key-wins on dupes)
+            let order = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { order.push(i) }
+            let i: u64 = 1u64
+            while i < n {
+                let j: u64 = i
+                while j > 0u64 && cmp_str_bytes(keys[order[j - 1u64]], keys[order[j]]) is .Greater {
+                    order.swap(j - 1u64, j)
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            out.push_byte(123u8)
+            for k in 0u64..n {
+                if k > 0u64 { out.push_byte(44u8) }
+                let idx = order[k]
+                push_json_escaped_str(mut out, keys[idx])
+                out.push_byte(58u8)
+                push_std_json_canonical(mut out, values[idx])
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+/// Parses arbitrary JSON text and re-emits it with deterministically sorted object keys
+/// and compact RFC 8259 formatting.
+pub fn canonicalize_json(text: str) -> str fails { std.json.Bad } {
+    let parsed = std.json.Value.parse(text)?
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    push_std_json_canonical(mut out, parsed)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Canonical BLAKE3 fingerprint of arbitrary JSON text (independent of key order and whitespace).
+pub fn fingerprint_json(text: str) -> str fails { std.json.Bad } {
+    digest_str(canonicalize_json(text)?)
+}

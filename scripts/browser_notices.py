@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Build the browser player's offline text from the locked runtime, never game data."""
+"""Build or verify the pure-Venom browser player's offline third-party notices."""
 import argparse
-from functools import lru_cache
-from html.parser import HTMLParser
-import sys
 from pathlib import Path
+import sys
 
 if __package__:
     from . import release_licenses as licenses
@@ -13,166 +11,178 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "THIRD-PARTY-NOTICES.txt"
-RUSTC = "58cf8f9c35b355199727627d07ae34a4e2846d67"
-LIBRARY = "rust/COPYRIGHT-library.html"
-LIBRARY_FILES = {
-    LIBRARY: "5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27",
-    "rust/licenses/Apache-2.0.txt": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
-    "rust/licenses/MIT.txt": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
-}
+DEFAULT_REL = "licenses/web/" + NAME
 require = licenses.require
 
 
 def read(root, name):
-    path = Path(root)
-    require(path.is_dir() and not path.is_symlink(), "invalid input directory")
-    for part in licenses.portable(name).split("/"):
-        path /= part
-        require(not path.is_symlink(), "symlink in " + name)
-    require(path.is_file(), "missing input " + name)
-    return path.read_bytes()
+    return licenses.safe_read(root, name)
 
 
 def append_text(lines, title, raw):
-    # Preserve the original UTF-8 text byte for byte, including its line endings.
-    text = raw.decode()
+    """Preserve original UTF-8 license text verbatim."""
+    text = raw.decode("utf-8")
     require(text.strip() and "\0" not in text, "invalid text for " + title)
-    lines.extend(["", title, "-" * len(title), text])
-
-
-class LibraryText(HTMLParser):
-    """Keep nested file exceptions and map each <pre> to its exact decoded text."""
-    def __init__(self):
-        super().__init__()
-        self.lines, self.texts = [], {}
-        self.inline, self.depth, self.pre = "", 0, None
-        self.headings = self.refs = 0
-
-    def flush(self):
-        if self.inline.strip():
-            self.lines.append("  " * self.depth + " ".join(self.inline.split()))
-        self.inline = ""
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("b", "a", "code"):
-            return
-        self.flush()
-        if tag in ("h1", "h2", "h3"):
-            self.lines.append("")
-            self.headings += int(tag == "h3")
-        elif tag == "div":
-            self.depth += 1
-        elif tag == "pre":
-            self.pre = ""
-
-    def handle_endtag(self, tag):
-        if tag in ("b", "a", "code"):
-            return
-        self.flush()
-        if tag == "div":
-            self.depth -= 1
-        elif tag == "pre":
-            ref = self.texts.setdefault(self.pre, f"R{len(self.texts) + 1:03d}")
-            self.lines.append(f"  See [{ref}] below.")
-            self.pre = None
-            self.refs += 1
-
-    def handle_data(self, data):
-        if self.pre is None:
-            self.inline += data
-        else:
-            self.pre += data
-
-
-@lru_cache(maxsize=1)
-def render_library(raw):
-    require(licenses.digest(raw) == LIBRARY_FILES[LIBRARY], "unrecognized Rust library notice")
-    parser = LibraryText()
-    parser.feed(raw.decode())
-    parser.close()
-    parser.flush()
-    require((parser.depth, parser.headings, parser.refs, len(parser.texts)) == (0, 141, 264, 66),
-            "incomplete Rust library notice")
-    for text, ref in parser.texts.items():
-        append_text(parser.lines, f"[{ref}] Rust library dependency", text.encode())
-    return "\n".join(parser.lines)
+    lines.extend(["", title, "-" * len(title), text.rstrip("\n")])
 
 
 def render(book, root=ROOT):
     first = read(root, "LICENSE")
-    require(first.startswith(b"MIT License\n") and b"Copyright (c) 2026 John Osman-Short\n" in first,
-            "review the first-party license change")
-    web = {k: p for k, p in licenses.packages(book.data).items()
-           if {"web", "web-build"}.intersection(p["uses"])}
-    require({"psychoscript", "wasm-bindgen"} <= {p["name"] for p in web.values()},
-            "incomplete WebGPU dependency graph")
-    lines = ["PsychoEngine WebGPU player", "==========================", "",
-             "This notice covers the engine software supplied with the game.",
-             "Game content, third-party plugins and imported assets keep their own terms.",
-             "First-party plugin code is included under the same MIT license as the engine."]
-    append_text(lines, "PsychoEngine and first-party code", first)
-    lines += ["", "Dependency index", "================",
-              "Each entry identifies the source archive, declared terms and the notices",
-              "reproduced below. Build dependencies are included for completeness.",
-              "Some source packages contain notices for optional features.", ""]
+    require(
+        first.startswith(b"MIT License\n") and b"Copyright (c) 2026 John Osman-Short\n" in first,
+        "review the first-party license change",
+    )
+
+    data = book.data
+    web_target = data["workspace"]["targets"]["web"]
+    require(
+        web_target["ffiPackages"] == 0
+        and web_target["rustCrates"] == 0
+        and web_target["wasmBindgen"] is False
+        and web_target["vendoredPackages"] == ["abi", "gpu"],
+        "browser player must be 100% pure Venom (zero Rust crates, zero C FFI, zero wasm-bindgen)",
+    )
+
+    web_vendored = [p for p in data["vendoredPackages"] if "web" in p["uses"]]
+    require(
+        {p["name"] for p in web_vendored} == {"abi", "gpu"},
+        "unexpected browser vendored package set",
+    )
+    web_stdlib = [a for a in data["stdlibAttributions"] if "web" in a["uses"]]
+    require(bool(web_stdlib), "missing Venom standard library attributions")
+    require(
+        bool(data["webRuntime"]["globs"]) and data["webRuntime"]["thirdPartyBundles"] == 0,
+        "unexpected third-party JS bundle in web/ runtime",
+    )
+
+    lines = [
+        "PsychoEngine WebGPU Browser Player",
+        "==================================",
+        "",
+        "This notice covers the engine software supplied with a web game export.",
+        "The WebAssembly player (targets/player-web, wasm32-unknown-unknown) is 100% pure Venom:",
+        "  - caps: [] (zero ambient capabilities)",
+        "  - 0 Rust crates, 0 Rust staticlibs, 0 wasm-bindgen",
+        "  - 0 native C/C++ libraries, 0 ffi/* packages, 0 host imports",
+        f"  - Workspace digest (SHA-256): {data['workspaceSha256']}",
+        f"  - Compiled packages: {web_target['totalPackages']} ({web_target['corePackages']} core, "
+        f"{web_target['pluginCount']} runtime plugins, vendored pkg/{{abi,gpu}})",
+        "",
+        "Game content, third-party plugins, and imported assets keep their own terms.",
+        "First-party engine core, 15 runtime plugins, and web/*.mjs host modules use the MIT license below.",
+    ]
+    append_text(lines, "PsychoEngine and First-Party Web Runtime", first)
+
     texts = {}
 
     def ref(key):
         raw = book.files[key]
         return texts.setdefault(raw, "N%03d" % (1 + len(texts)))
 
-    for identity, pkg in sorted(web.items()):
-        keys = (pkg["notices"] + [r["notice"] for r in pkg["embedded"]]
-                + pkg.get("upstream", []) + pkg.get("attributions", []))
-        require(keys and pkg["license"] and not pkg.get("sourceArchive"),
-                "review web dependency " + identity)
-        lines += [f"{identity}  ({pkg['license']})  {', '.join(r for r in pkg['uses'] if r.startswith('web'))}",
-                  "  " + pkg["source"], "  SHA-256 " + pkg["sourceSha256"]]
-        for path in keys:
-            lines.append(f"  [{ref(path)}] {path}")
-    lines += ["", "Additional source credits", "=========================",
-              "Taffy credits num-traits for no_std float helpers. The WebAssembly parser",
-              "cites the validation algorithm in the WebAssembly specification."]
-    lines += ["", "Fonts", "====="]
-    for font in sorted(book.data["fonts"], key=lambda f: f["face"]):
-        lines += [f"{font['face']}  [{ref(font['notice'])}]", *font["copyright"]]
-    rust = book.data["rust"]
-    require(rust["commit"] == RUSTC and
-            {k: licenses.digest(book.files[k]) for k in rust["notices"]} == LIBRARY_FILES,
-            "review the Rust library notices for this compiler")
-    lines += ["", "Rust " + rust["version"] + " · " + rust["commit"]]
-    for key in rust["notices"]:
-        if key != LIBRARY:
-            lines.append(f"  [{ref(key)}] {key}")
-    lines += ["", "License and attribution texts", "============================="]
+    venom = data["venom"]
+    lines += [
+        "",
+        "Venom Compiler Runtime, Standard Library & Vendored Packages",
+        "============================================================",
+        f"{venom['name']}  ({venom['license']})",
+        f"  {venom['upstream']}",
+        f"  {venom['copyright']}",
+    ]
+    for path in venom["notices"]:
+        lines.append(f"  [{ref(path)}] licenses/{path}")
+
+    lines += ["", "Vendored Venom packages linked into player-web.wasm:"]
+    for pkg in sorted(web_vendored, key=lambda item: item["name"]):
+        lines += [
+            f"  {pkg['workspacePath']} ({pkg['name']})  ({pkg['license']})  web",
+            f"    {pkg['upstream']}",
+            f"    manifest SHA-256 {pkg['manifestSha256']}",
+        ]
+        for path in pkg["notices"]:
+            lines.append(f"    [{ref(path)}] licenses/{path}")
+
+    lines += ["", "Venom standard library upstream attributions:"]
+    for attr in web_stdlib:
+        lines += [
+            f"  {attr['name']}  ({attr['license']})",
+            f"    {attr['source']}",
+            f"    {attr['copyright']}",
+            f"    Scope: {attr['scope']}",
+        ]
+        for path in attr["notices"]:
+            lines.append(f"    [{ref(path)}] licenses/{path}")
+
+    lines += [
+        "",
+        "First-Party Browser Host Runtime (web/*.mjs)",
+        "============================================",
+        "Covered by PsychoEngine's MIT License reproduced above (0 third-party JS bundles):",
+    ]
+    for pattern in data["webRuntime"]["globs"]:
+        lines.append(f"  {pattern}  ({data['webRuntime']['license']}, {data['webRuntime']['copyright']})")
+
+    lines += ["", "Interface Fonts", "==============="]
+    for font in sorted(data["fonts"], key=lambda item: item["face"]):
+        lines += [
+            f"{font['face']}  ({font['license']})  [{ref(font['notice'])}] licenses/{font['notice']}",
+            *("  " + line for line in font["copyright"]),
+        ]
+
+    lines += ["", "License and Attribution Texts", "============================="]
     for raw, label in texts.items():
         append_text(lines, f"[{label}]", raw)
-    lines += ["", "Rust library copyright and license details",
-              "==========================================",
-              render_library(book.files[LIBRARY])]
-    body = ("\n".join(lines) + "\n").encode()
-    require(not licenses.PRIVATE.search(body), "machine path in web notices")
+
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    require(not licenses.PRIVATE.search(body), "private machine path in browser notices")
     return body
 
 
-def check(root, book):
+def check(root, book, rel=DEFAULT_REL):
     body = render(book, root)
-    require(read(root, "web/" + NAME) == body,
-            "Web notices differ. Review then run scripts/browser_notices.py --write")
+    if isinstance(rel, Path) and rel.is_absolute():
+        require(not rel.is_symlink() and rel.is_file(), "missing browser notice file: " + str(rel))
+        actual = rel.read_bytes()
+    else:
+        actual = read(root, str(rel))
+    require(
+        actual == body,
+        f"Browser notices differ at {rel}. Review then run scripts/browser_notices.py --write",
+    )
     return body
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write", action="store_true", help="refresh the tracked file after review")
-    args = parser.parse_args()
+    parser.add_argument("--write", action="store_true", help="refresh the tracked browser notice file")
+    parser.add_argument("--check", action="store_true", help="verify the browser notice file (default)")
+    parser.add_argument("--verify", action="store_true", help="alias for --check")
+    parser.add_argument("--output", type=Path, help=f"notice file path (default: {DEFAULT_REL})")
+    args = parser.parse_args(argv)
+
     book = licenses.collect()
+    target_path = args.output if args.output is not None else (ROOT / DEFAULT_REL)
     if args.write:
-        path = ROOT / "web" / NAME
-        require(not path.is_symlink(), "linked browser notice")
-        path.write_bytes(render(book))
-    body = check(ROOT, book)
-    print(licenses.encoded(dict(bytes=len(body), sha256=licenses.digest(body), verified=True)).decode(), end="")
+        require(not args.check and not args.verify, "cannot combine --write with --check/--verify")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        require(not target_path.is_symlink(), "refusing to overwrite symlink browser notice")
+        target_path.write_bytes(render(book, ROOT))
+
+    rel = target_path.resolve() if args.output is not None else DEFAULT_REL
+    body = check(ROOT, book, rel=rel)
+    print(
+        licenses.encoded(
+            {
+                "bytes": len(body),
+                "sha256": licenses.digest(body),
+                "target": licenses.WEB,
+                "pureVenom": True,
+                "rustCrates": 0,
+                "ffiLibraries": 0,
+                "verified": True,
+            }
+        ).decode("utf-8"),
+        end="",
+    )
 
 
 if __name__ == "__main__":

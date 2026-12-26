@@ -1,0 +1,155 @@
+/// Sealed, zlib-compressed, content-addressed binary checkpoints matching
+/// `crates/engine/src/checkpoint.rs`.
+///
+/// Every checkpoint starts with a 32-byte BLAKE3 digest covering `(file_name || payload)`,
+/// so truncated, corrupted, or renamed checkpoint files are rejected deterministically.
+namespace engine
+
+pub const CHECKPOINT_DIGEST_BYTES: u64 = 32u64
+pub const CHECKPOINT_MAX_DECODED: u64 = 67_108_864u64
+
+pub struct CheckpointMark {
+    pub ledger_json: str
+    pub state_bytes: Vec<u8>
+}
+
+pub fn zlib_pack(bytes: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib_level(bytes, 1u8)
+}
+
+pub fn zlib_unpack(bytes: [u8]) -> Result<Vec<u8>, EngineFault> {
+    let opts = std.compress.deflate.Options { max_out: CHECKPOINT_MAX_DECODED }
+    let out = std.compress.deflate.inflate_zlib(bytes, opts) catch {
+        _ => return .Err(EngineFault.new("corrupt_checkpoint", "failed to decompress zlib checkpoint payload"))
+    }
+    .Ok(move out)
+}
+
+/// Computes the 32-byte BLAKE3 seal covering `(file_name || body)`.
+pub fn checkpoint_seal(file_name: str, body: [u8]) -> [u8; 32] {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(file_name)
+    h.update(body)
+    h.finish_bytes()
+}
+
+/// Seals `body` under `file_name` by prepending the 32-byte BLAKE3 digest.
+pub fn seal_checkpoint_bytes(file_name: str, body: [u8]) -> Vec<u8> {
+    let mac = checkpoint_seal(file_name, body)
+    let out = Vec.with_capacity<u8>(CHECKPOINT_DIGEST_BYTES + body.len())
+    for i in 0u64..CHECKPOINT_DIGEST_BYTES { out.push(mac[i]) }
+    out.push_bytes(body)
+    out
+}
+
+/// Verifies the 32-byte BLAKE3 seal for `file_name` and strips the header, returning `None` if tampered.
+pub fn unseal_checkpoint_bytes(file_name: str, raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < CHECKPOINT_DIGEST_BYTES { return .None }
+    let body = raw[CHECKPOINT_DIGEST_BYTES..raw.len()]
+    let expected = checkpoint_seal(file_name, body)
+    let diff: u8 = 0u8
+    for i in 0u64..CHECKPOINT_DIGEST_BYTES {
+        diff = diff | (raw[i] ^ expected[i])
+    }
+    if diff != 0u8 { return .None }
+    let out = Vec.with_capacity<u8>(body.len())
+    out.push_bytes(body)
+    .Some(move out)
+}
+
+/// Encodes a `CheckpointMark` (`u32_le(ledger_z.len) || zlib(ledger_json) || zlib(state_bytes)`)
+/// and seals it under `file_name`.
+pub fn encode_checkpoint_mark(file_name: str, mark: CheckpointMark) -> Vec<u8> {
+    let lb: [u8] = mark.ledger_json
+    let ledger_z = zlib_pack(lb)
+    let state_z = if mark.state_bytes.is_empty() {
+        Vec.new<u8>()
+    } else {
+        zlib_pack(mark.state_bytes.view_of())
+    }
+    let body = Vec.with_capacity<u8>(4u64 + ledger_z.len() + state_z.len())
+    let llen = ledger_z.len().to_u32()
+    body.push((llen & 0xffu32).to_u8())
+    body.push(((llen >> 8u32) & 0xffu32).to_u8())
+    body.push(((llen >> 16u32) & 0xffu32).to_u8())
+    body.push(((llen >> 24u32) & 0xffu32).to_u8())
+    body.push_bytes(ledger_z.view_of())
+    body.push_bytes(state_z.view_of())
+    seal_checkpoint_bytes(file_name, body.view_of())
+}
+
+/// Decodes and verifies a sealed `CheckpointMark` for `file_name`.
+pub fn decode_checkpoint_mark(file_name: str, raw: [u8]) -> Option<CheckpointMark> {
+    let body = unseal_checkpoint_bytes(file_name, raw)?
+    if body.len() < 4u64 { return .None }
+    let b = body.view_of()
+    let llen: u64 = b[0u64].to_u64()
+        | (b[1u64].to_u64() << 8u64)
+        | (b[2u64].to_u64() << 16u64)
+        | (b[3u64].to_u64() << 24u64)
+    if 4u64 + llen > b.len() { return .None }
+    let ledger_raw = match zlib_unpack(b[4u64..(4u64 + llen)]) {
+        .Ok(v) => move v
+        .Err(_) => return .None
+    }
+    let ledger_json = std.text.from_utf8_lossy(ledger_raw.view_of())
+    let state_z = b[(4u64 + llen)..b.len()]
+    let state_bytes = if state_z.len() == 0u64 {
+        Vec.new<u8>()
+    } else {
+        match zlib_unpack(state_z) {
+            .Ok(v) => move v
+            .Err(_) => return .None
+        }
+    }
+    .Some(CheckpointMark { ledger_json, state_bytes: move state_bytes })
+}
+
+/// Strips the state payload from a sealed checkpoint while keeping the ledger sealed (`checkpoint.rs::strip`).
+pub fn strip_checkpoint_state(file_name: str, raw: [u8]) -> Result<Vec<u8>, EngineFault> {
+    let .Some(body) = unseal_checkpoint_bytes(file_name, raw) else {
+        return .Err(EngineFault.new("corrupt_checkpoint", "damaged checkpoint seal"))
+    }
+    if body.len() < 4u64 {
+        return .Err(EngineFault.new("corrupt_checkpoint", "short checkpoint file"))
+    }
+    let b = body.view_of()
+    let llen: u64 = b[0u64].to_u64()
+        | (b[1u64].to_u64() << 8u64)
+        | (b[2u64].to_u64() << 16u64)
+        | (b[3u64].to_u64() << 24u64)
+    if 4u64 + llen > b.len() {
+        return .Err(EngineFault.new("corrupt_checkpoint", "short checkpoint ledger"))
+    }
+    .Ok(seal_checkpoint_bytes(file_name, b[0u64..(4u64 + llen)]))
+}
+
+priv fn basename(path: str) -> str {
+    match rsplit_once_byte(path, 47u8) {
+        .Some((_, leaf)) => leaf
+        .None => path.clone()
+    }
+}
+
+/// Atomically writes a sealed `CheckpointMark` to `path` via `std.sys.Fs`.
+pub fn write_checkpoint_file(path: str, mark: CheckpointMark) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if rsplit_once_byte(path, 47u8) is .Some((dir, _)) {
+        if dir.len() > 0u64 {
+            if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+                return .Err(EngineFault.new("io_error", "failed to create checkpoint directory '${dir}'"))
+            }
+        }
+    }
+    let leaf = basename(path)
+    let sealed = encode_checkpoint_mark(leaf, mark)
+    if (try std.sys.Fs.write(path, sealed)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to write checkpoint '${path}'"))
+    }
+    .Ok(())
+}
+
+/// Reads and verifies a sealed `CheckpointMark` from `path` via `std.sys.Fs`.
+pub fn read_checkpoint_file(path: str) -> Option<CheckpointMark> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    decode_checkpoint_mark(basename(path), raw.view_of())
+}

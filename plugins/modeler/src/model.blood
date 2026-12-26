@@ -1,0 +1,417 @@
+/// Evaluated `Model`: named parts in part space, joints, sockets, decals, colliders,
+/// animation clips, morph targets, and skeleton skin weights. Angles are radians here.
+/// 1:1 port of `plugins/modeler/src/kernel/model.rs` (`f51dca77f`).
+namespace pe_modeler
+
+@derive(Copy, Eq, Show)
+pub struct ModelJoint {
+    pub kind: JointKind
+    pub axis: DVec3
+    pub limits: Option<[f64; 2]>
+    pub pitch: f64
+}
+
+@inline
+@deterministic
+pub fn ModelJoint.about(j: ModelJoint) -> DVec3 {
+    if j.kind == .Ball {
+        let (x, _, _) = basis_mat(j.axis)
+        x
+    } else {
+        j.axis
+    }
+}
+
+@inline
+@deterministic
+pub fn ModelJoint.climb(j: ModelJoint, turn: f64) -> f64 {
+    j.pitch * turn / pe_math.TAU_F64
+}
+
+@deterministic
+pub fn ModelJoint.motion(j: ModelJoint, value: f64) -> DAffine3 {
+    match j.kind {
+        .Slider => DAffine3.from_translation(j.axis * value)
+        _ => {
+            let slide = DAffine3.from_translation(j.axis * j.climb(value))
+            let rot = DAffine3.from_axis_angle(j.about(), value)
+            slide.mul(rot)
+        }
+    }
+}
+
+pub struct ModelSocket {
+    pub name: str
+    pub frame: DAffine3
+    pub accepts: Vec<str>
+}
+
+pub struct ModelDecal {
+    pub origin: DVec3
+    pub right: DVec3
+    pub up: DVec3
+    pub normal: DVec3
+    pub text: Option<str>
+    pub sign: Option<Sign>
+    pub size: [f64; 2]
+    pub depth: f32
+    pub color: [f32; 3]
+    pub glow: Option<[f32; 3]>
+    pub strength: f32
+}
+
+pub struct ModelCollider {
+    pub kind: ColliderKind
+    pub solid: Option<Solid>
+}
+
+/// Vertex morph target displacement delta on a part.
+pub struct MorphTarget {
+    pub name: str
+    pub deltas: Vec<DVec3>
+}
+
+pub struct ModelPart {
+    pub name: str
+    pub parent: Option<u64>
+    pub origin: DVec3
+    pub solid: Solid
+    pub material: Option<u32>
+    pub joint: Option<ModelJoint>
+    pub sockets: Vec<ModelSocket>
+    pub decals: Vec<ModelDecal>
+    pub colliders: Vec<ModelCollider>
+    pub morphs: Vec<MorphTarget>
+    pub touches: Vec<str>
+    pub mass: Option<f64>
+    pub digest: str
+    pub reach: Option<ModelReach> = .None
+    pub follows: Option<ModelFollow> = .None
+}
+
+/// Apply morph weights to `part.solid`, returning a deformed solid with welded closure preserved.
+@deterministic
+pub fn ModelPart.apply_morphs(p: ModelPart, weights: [(str, f64)]) -> Solid {
+    let out = p.solid.clone_solid()
+    for wi in 0u64..weights.len() {
+        let (mname, w) = weights[wi]
+        if std.f64.abs(w) < 1.0e-12 { continue }
+        for mi in 0u64..p.morphs.len() {
+            if p.morphs[mi].name == mname {
+                let deltas = p.morphs[mi].deltas.view_of()
+                let n = if deltas.len() < out.points.len() { deltas.len() } else { out.points.len() }
+                for k in 0u64..n {
+                    out.points[k] = out.points[k] + deltas[k] * w
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackTarget {
+    Part(u64)
+    Bone(u64)
+}
+
+@derive(Eq, Show)
+pub struct TrackKey {
+    pub time: f64
+    pub translation: DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: DVec3
+}
+
+pub struct ModelTrack {
+    pub target: TrackTarget
+    pub keys: Vec<TrackKey>
+}
+
+/// Deterministic shortest-arc double-precision quaternion slerp.
+@deterministic
+pub fn dquat_slerp(a: pe_math.DQuat, b_in: pe_math.DQuat, x: f64) -> pe_math.DQuat {
+    let d = a.dot(b_in)
+    let (b, dot) = if d < 0.0 {
+        (pe_math.DQuat.from_xyzw(-b_in.x, -b_in.y, -b_in.z, -b_in.w), -d)
+    } else {
+        (b_in, d)
+    }
+    if dot > 0.999_999 {
+        let inv_x = 1.0 - x
+        let q = pe_math.DQuat.from_xyzw(
+            a.x * inv_x + b.x * x,
+            a.y * inv_x + b.y * x,
+            a.z * inv_x + b.z * x,
+            a.w * inv_x + b.w * x,
+        )
+        return q.normalize()
+    }
+    let angle = std.f64.acos(unwrap.f64_clamp(dot, -1.0, 1.0))
+    let sa = std.f64.sin((1.0 - x) * angle)
+    let sb = std.f64.sin(x * angle)
+    let q = pe_math.DQuat.from_xyzw(
+        a.x * sa + b.x * sb,
+        a.y * sa + b.y * sb,
+        a.z * sa + b.z * sb,
+        a.w * sa + b.w * sb,
+    )
+    q.normalize()
+}
+
+/// Sample track transform at `time` seconds.
+@deterministic
+pub fn ModelTrack.at(tr: ModelTrack, time: f64) -> DAffine3 {
+    let n = tr.keys.len()
+    if n == 0u64 { return DAffine3.identity() }
+    let idx: u64 = 0u64
+    while idx < n && tr.keys[idx].time <= time {
+        idx += 1u64
+    }
+    let ia = if idx > 0u64 { idx - 1u64 } else { 0u64 }
+    let ib = if idx < n { idx } else { n - 1u64 }
+    let ka = tr.keys[ia]
+    let kb = tr.keys[ib]
+    let x = if kb.time > ka.time {
+        unwrap.f64_clamp((time - ka.time) / (kb.time - ka.time), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let turn = dquat_slerp(ka.rotation, kb.rotation, x)
+    let sc = DVec3.lerp(ka.scale, kb.scale, x)
+    let pos = DVec3.lerp(ka.translation, kb.translation, x)
+    DAffine3.from_scale_rotation_translation(sc, turn, pos)
+}
+
+pub struct ModelClip {
+    pub name: str
+    pub seconds: f64
+    pub looping: bool
+    pub tracks: Vec<ModelTrack>
+}
+
+pub struct ModelBone {
+    pub name: str
+    pub parent: Option<u64>
+    pub head: DVec3
+    pub tail: DVec3
+    pub radius: f64
+}
+
+/// Four-bone skinning influence per vertex (`[bone_idx, weight]`).
+@derive(Copy, Eq, Show)
+pub struct SkinInfluence {
+    pub joints: [u16; 4]
+    pub weights: [f32; 4]
+}
+
+pub struct Skeleton {
+    pub bones: Vec<ModelBone>
+    /// Skin weights per part index (empty if part is not skinned).
+    pub weights: std.BTreeMap<u64, Vec<SkinInfluence>>
+    /// Vertex indices of each skinned part that no bone reached strongly.
+    pub loose: std.BTreeMap<u64, Vec<u32>>
+}
+
+pub fn Skeleton.empty() -> Skeleton {
+    Skeleton {
+        bones: Vec.new<ModelBone>()
+        weights: std.BTreeMap.new<u64, Vec<SkinInfluence>>()
+        loose: std.BTreeMap.new<u64, Vec<u32>>()
+    }
+}
+
+/// Closest distance from point `p` to bone segment `[a, b]`.
+@deterministic
+priv fn point_segment_dist(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let ab = b - a
+    let len2 = DVec3.length_sq(ab)
+    if len2 <= 1.0e-18 {
+        return unwrap.dvec3_distance(p, a)
+    }
+    let t = unwrap.f64_clamp(DVec3.dot(p - a, ab) / len2, 0.0, 1.0)
+    unwrap.dvec3_distance(p, a + ab * t)
+}
+
+/// Compute smooth normalized 4-bone capsule-falloff skinning weights for a skinned part.
+@deterministic
+pub fn compute_part_skin_weights(
+    bones: [ModelBone],
+    solid: Solid,
+    world_xform: DAffine3,
+) -> (Vec<SkinInfluence>, Vec<u32>) {
+    let np = solid.points.len()
+    let nb = bones.len()
+    let out = Vec.with_capacity<SkinInfluence>(np)
+    let loose = Vec.new<u32>()
+    if nb == 0u64 {
+        return (move out, move loose)
+    }
+    for pi in 0u64..np {
+        let p = world_xform.transform_point3(solid.points[pi])
+        let top_j: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+        let top_w: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let best_dist = unwrap.F64_POS_INF
+        let best_bi: u16 = 0u16
+        for bi in 0u64..nb {
+            let b = bones[bi]
+            if b.radius <= 0.0 { continue }
+            let d = point_segment_dist(p, b.head, b.tail)
+            if d < best_dist {
+                best_dist = d
+                best_bi = bi.to_u16()
+            }
+            let norm_d = d / unwrap.f64_max(b.radius, 1.0e-4)
+            let w = 1.0 / (0.01 + norm_d * norm_d * norm_d * norm_d)
+            // Insert into top-4 sorted descending.
+            if w > top_w[3u64] {
+                let slot: u64 = 3u64
+                while slot > 0u64 && w > top_w[slot - 1u64] {
+                    top_w[slot] = top_w[slot - 1u64]
+                    top_j[slot] = top_j[slot - 1u64]
+                    slot -= 1u64
+                }
+                top_w[slot] = w
+                top_j[slot] = bi.to_u16()
+            }
+        }
+        let sum = top_w[0u64] + top_w[1u64] + top_w[2u64] + top_w[3u64]
+        if sum <= 1.0e-12 || best_dist > 1.5 {
+            loose.push(pi.to_u32())
+        }
+        if sum <= 1.0e-12 {
+            out.push(SkinInfluence {
+                joints: [best_bi, 0u16, 0u16, 0u16]
+                weights: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+            })
+        } else {
+            let w0 = (top_w[0u64] / sum).to_f32()
+            let w1 = (top_w[1u64] / sum).to_f32()
+            let w2 = (top_w[2u64] / sum).to_f32()
+            let w3 = (top_w[3u64] / sum).to_f32()
+            out.push(SkinInfluence { joints: top_j, weights: [w0, w1, w2, w3] })
+        }
+    }
+    (move out, move loose)
+}
+
+/// Complete evaluated 3D model ready for checks, UV unwrap, painting/baking, preview, and export.
+pub struct Model {
+    pub name: str
+    pub parts: Vec<ModelPart>
+    pub materials: Vec<DocMaterial>
+    pub clips: Vec<ModelClip>
+    pub skeleton: Option<Skeleton>
+}
+
+pub fn Model.empty(name: str) -> Model {
+    Model {
+        name: name.clone()
+        parts: Vec.new<ModelPart>()
+        materials: Vec.new<DocMaterial>()
+        clips: Vec.new<ModelClip>()
+        skeleton: .None
+    }
+}
+
+pub fn Model.find(m: Model, name: str) -> Option<u64> {
+    for i in 0u64..m.parts.len() {
+        if m.parts[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Part-to-model transforms at `pose` (joint name -> radians or metres),
+/// automatically propagating coupled `follows` joints (`a93626778`) and `reach` parts (`333c7d491`).
+@deterministic
+pub fn Model.world(m: Model, pose: std.BTreeMap<str, f64>) -> Vec<DAffine3> {
+    let n = m.parts.len()
+    let own = Vec.filled<f64>(n, 0.0)
+    for i in 0u64..n {
+        if m.parts[i].joint is .Some(_) && m.parts[i].follows is .None {
+            if pose.get_cloned(m.parts[i].name) is .Some(val) {
+                own[i] = val
+            }
+        }
+    }
+    let vals = follow_values_from_slice(m.parts.view_of(), own.view_of())
+    world_from_joint_values(m.parts.view_of(), vals.view_of())
+}
+
+/// Part-to-model transforms at rest pose.
+@deterministic
+pub fn Model.world_rest(m: Model) -> Vec<DAffine3> {
+    let empty_pose = std.BTreeMap.new<str, f64>()
+    m.world(empty_pose)
+}
+
+/// Rigid body group index for each part (a joint starts a new body).
+@deterministic
+pub fn Model.bodies(m: Model) -> Vec<u64> {
+    let of = Vec.with_capacity<u64>(m.parts.len())
+    let count: u64 = 0u64
+    let base: Option<u64> = .None
+    for i in 0u64..m.parts.len() {
+        let has_joint = m.parts[i].joint is .Some(_)
+        let join: Option<u64> = if has_joint {
+            .None
+        } else {
+            match m.parts[i].parent {
+                .Some(par) => .Some(of[par])
+                .None => base
+            }
+        }
+        match join {
+            .Some(b) => of.push(b)
+            .None => {
+                of.push(count)
+                if !has_joint { base = .Some(count) }
+                count += 1u64
+            }
+        }
+    }
+    of
+}
+
+/// Overall rest-pose bounding box in model space.
+@deterministic
+pub fn Model.bounds(m: Model) -> Option<Bounds> {
+    let world = m.world_rest()
+    let acc: Option<Bounds> = .None
+    for i in 0u64..m.parts.len() {
+        let pts = m.parts[i].solid.points.view_of()
+        let xform = world[i]
+        for k in 0u64..pts.len() {
+            let wp = xform.transform_point3(pts[k])
+            acc = match acc {
+                .Some(b) => .Some(Bounds { min: dvec3_min(b.min, wp), max: dvec3_max(b.max, wp) })
+                .None => .Some(Bounds { min: wp, max: wp })
+            }
+        }
+    }
+    acc
+}
+
+@deterministic
+pub fn Model.triangles(m: Model) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..m.parts.len() {
+        total += m.parts[i].solid.triangles.len()
+    }
+    total
+}
+
+@deterministic
+pub fn Model.digest(m: Model) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(m.name)
+    h.update_u64_le(m.parts.len())
+    for i in 0u64..m.parts.len() {
+        h.update_str(m.parts[i].name)
+        h.update_str(m.parts[i].digest)
+        h.update_f64_le(m.parts[i].origin.x)
+        h.update_f64_le(m.parts[i].origin.y)
+        h.update_f64_le(m.parts[i].origin.z)
+    }
+    h.finish_hex()
+}

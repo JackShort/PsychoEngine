@@ -1,0 +1,804 @@
+/// Deterministic cross-platform math helpers, FNV-1a identifier hashing, `Ack`,
+/// binary `PECR` LE serialization primitives, and ergonomic JSON utilities for `pe-crowds`.
+/// 1:1 port of `plugins/crowds/src/math.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, `--fp-strict`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+pub const PLUGIN_ID: str = "crowds"
+pub const HZ: f32 = 60.0f32
+pub const HZ_U32: u32 = 60u32
+pub const DT: f32 = 1.0f32 / 60.0f32
+pub const ZERO: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+pub const Z_AXIS: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+pub const QUAT_IDENTITY: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+
+pub const F32_MAX: f32 = 3.4028234663852886e38f32
+pub const F32_MIN: f32 = -3.4028234663852886e38f32
+pub const U32_MAX: u32 = 4_294_967_295u32
+pub const U16_MAX: u32 = 65_535u32
+pub const SAFE_MAX_U32: u32 = 2_147_483_647u32
+pub const SAFE_MAX_COUNT: u64 = 2_147_483_647u64
+
+/// Unified error type for `pe-crowds` validation, snapshot restore, and authoring.
+@derive(Eq, Show)
+pub struct CrowdsError {
+    pub message: str
+}
+
+pub fn crowds_err(msg: str) -> CrowdsError {
+    CrowdsError { message: msg.clone() }
+}
+
+/// Runtime command acknowledgement (`Ok(detail)` or `Err(code, detail)`), matching `sim.rs::Ack`.
+@derive(Copy, Eq, Show)
+pub enum Ack {
+    Ok { detail: u32 }
+    Err { code: u32, detail: u32 }
+}
+
+@inline pub fn ack_ok(detail: u32) -> Ack { Ack.Ok { detail } }
+@inline pub fn ack_err(code: u32, detail: u32) -> Ack { Ack.Err { code, detail } }
+@inline pub fn Ack.is_ok(a: Ack) -> bool { match a { .Ok { .. } => true, .Err { .. } => false } }
+
+// ============================================================================
+// Scalar & Vector Math (Bit-Exact Parity with `plugins/crowds/src/math.rs`)
+// ============================================================================
+
+/// Normalize `-0.0` to `+0.0` for canonical deterministic snapshots and hashes.
+@deterministic
+@inline
+pub fn canon_f32(x: f32) -> f32 {
+    if x == 0.0f32 { 0.0f32 } else { x }
+}
+
+/// Normalize `-0.0` across a 3-component vector.
+@deterministic
+@inline
+pub fn canon_v3(v: [f32; 3]) -> [f32; 3] {
+    [canon_f32(v[0u64]), canon_f32(v[1u64]), canon_f32(v[2u64])]
+}
+
+/// Normalize `-0.0` across a 4-component row/quaternion.
+@deterministic
+@inline
+pub fn canon_row(r: [f32; 4]) -> [f32; 4] {
+    [
+        canon_f32(r[0u64]),
+        canon_f32(r[1u64]),
+        canon_f32(r[2u64]),
+        canon_f32(r[3u64]),
+    ]
+}
+
+/// FNV-1a 32-bit hash over UTF-8 identifier (matches core engine `key()` tokens).
+@deterministic
+@overflow(wrap)
+pub fn fnv1a_key(name: str) -> u32 {
+    let bytes: [u8] = name
+    let value: u32 = 2_166_136_261u32
+    for i in 0u64..bytes.len() {
+        value = (value ^ bytes[i].to_u32()) * 16_777_619u32
+    }
+    value
+}
+
+@deterministic
+@inline
+pub fn v_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+@deterministic
+@inline
+pub fn v_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+@deterministic
+@inline
+pub fn v_mul(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0u64] * s, a[1u64] * s, a[2u64] * s]
+}
+
+@deterministic
+@inline
+pub fn v_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0u64] * b[0u64]) + (a[1u64] * b[1u64]) + (a[2u64] * b[2u64])
+}
+
+@deterministic
+@inline
+pub fn v_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - b[1u64] * a[2u64],
+        a[2u64] * b[0u64] - b[2u64] * a[0u64],
+        a[0u64] * b[1u64] - b[0u64] * a[1u64],
+    ]
+}
+
+@deterministic
+@inline
+pub fn flat(a: [f32; 3]) -> [f32; 3] {
+    [a[0u64], 0.0f32, a[2u64]]
+}
+
+@deterministic
+@inline
+pub fn side(a: [f32; 3]) -> [f32; 3] {
+    [a[2u64], 0.0f32, -a[0u64]]
+}
+
+@deterministic
+@inline
+pub fn row(a: [f32; 3], w: f32) -> [f32; 4] {
+    [a[0u64], a[1u64], a[2u64], w]
+}
+
+@deterministic
+@inline
+pub fn sqrt_f32(v: f32) -> f32 {
+    if v <= 1.0e-16f32 { 0.0f32 } else { std.f32.sqrt(v) }
+}
+
+@deterministic
+@inline
+pub fn sin_f32(v: f32) -> f32 {
+    std.f32.sin(v)
+}
+
+@deterministic
+@inline
+pub fn cos_f32(v: f32) -> f32 {
+    std.f32.cos(v)
+}
+
+@deterministic
+@inline
+pub fn floor_i32(x: f32) -> i32 {
+    std.f32.floor(x).to_i32()
+}
+
+@deterministic
+@inline
+pub fn v_length(a: [f32; 3]) -> f32 {
+    sqrt_f32(v_dot(a, a))
+}
+
+@deterministic
+@inline
+pub fn v_unit(a: [f32; 3]) -> [f32; 3] {
+    let l = v_length(a)
+    let denom = if l > 1.0e-7f32 { l } else { 1.0e-7f32 }
+    v_mul(a, 1.0f32 / denom)
+}
+
+@deterministic
+@inline
+pub fn v_limit(a: [f32; 3], max_len: f32) -> [f32; 3] {
+    let d = v_dot(a, a)
+    if d > max_len * max_len {
+        let s = sqrt_f32(d)
+        let denom = if s > 1.0e-7f32 { s } else { 1.0e-7f32 }
+        v_mul(a, max_len / denom)
+    } else {
+        a
+    }
+}
+
+@deterministic
+@inline
+pub fn ramp(v: f32) -> f32 {
+    pe_math.f32_clamp(v, 0.0f32, 1.0f32)
+}
+
+@deterministic
+@inline
+pub fn smooth(v: f32) -> f32 {
+    let x = ramp(v)
+    x * x * (3.0f32 - 2.0f32 * x)
+}
+
+@deterministic
+@inline
+pub fn rotate(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    pe_math.Quat.from_array(q).mul_vec3(pe_math.Vec3.from_array(v)).to_array()
+}
+
+@deterministic
+@inline
+pub fn rotate_inv(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    let qi = pe_math.Quat.from_array([q[0u64], q[1u64], q[2u64], -q[3u64]])
+    qi.mul_vec3(pe_math.Vec3.from_array(v)).to_array()
+}
+
+@deterministic
+@inline
+pub fn local(v: [f32; 3], f: [f32; 3]) -> [f32; 3] {
+    v_add(v_mul(side(f), v[0u64]), [f[0u64] * v[2u64], v[1u64], f[2u64] * v[2u64]])
+}
+
+/// Deterministic unit-interval hash noise `[0, 1)`.
+@deterministic
+@overflow(wrap)
+@inline
+pub fn noise(n_in: u32) -> f32 {
+    let n: u32 = n_in
+    n = (n ^ (n >> 16u32)) * 0x21f0_aaadu32
+    n = (n ^ (n >> 15u32)) * 0x735a_2d97u32
+    ((n ^ (n >> 15u32)) >> 8u32).to_f32() / 16_777_216.0f32
+}
+
+/// Rotate local +Z forward vector by XYZW quaternion with canonical signed-zero cleanup.
+@deterministic
+@inline
+pub fn forward(q: [f32; 4]) -> [f32; 3] {
+    let quat = pe_math.Quat.from_array(q)
+    let f = if quat.is_finite() && quat.length_squared() > 1.0e-8f32 {
+        quat.normalize().mul_vec3(pe_math.Vec3.unit_z()).to_array()
+    } else {
+        Z_AXIS
+    }
+    canon_v3(f)
+}
+
+/// 2D horizontal determinant `a.x * b.z - a.z * b.x`.
+@deterministic
+@inline
+pub fn det_xz(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[2u64] - a[2u64] * b[0u64]
+}
+
+@deterministic
+@inline
+pub fn u32_min(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn u32_max(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn u32_sat_sub(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+@deterministic
+@inline
+pub fn u32_sat_add(a: u32, b: u32) -> u32 {
+    let sum = a.to_u64() + b.to_u64()
+    if sum > U32_MAX.to_u64() { U32_MAX } else { sum.to_u32() }
+}
+
+@deterministic
+@inline
+pub fn u32_abs_diff(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+@deterministic
+@inline
+pub fn u64_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn u64_max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn shift_v3(v: [f32; 3], delta: [f32; 3]) -> [f32; 3] {
+    [v[0u64] + delta[0u64], v[1u64] + delta[1u64], v[2u64] + delta[2u64]]
+}
+
+@deterministic
+@inline
+pub fn shift_row_xyz(r: [f32; 4], delta: [f32; 3]) -> [f32; 4] {
+    [r[0u64] + delta[0u64], r[1u64] + delta[1u64], r[2u64] + delta[2u64], r[3u64]]
+}
+
+// ============================================================================
+// Little-Endian Binary Writer & Reader (Exact `PECR` v1 Wire Format)
+// ============================================================================
+
+pub struct BinWriter {
+    pub buf: Vec<u8>
+}
+
+pub fn BinWriter.new() -> BinWriter {
+    BinWriter { buf: Vec.with_capacity<u8>(8192u64) }
+}
+
+pub fn BinWriter.write_raw(mut w: BinWriter, bytes: [u8]) {
+    for i in 0u64..bytes.len() { w.buf.push(bytes[i]) }
+}
+
+@inline pub fn BinWriter.u8(mut w: BinWriter, v: u8) { w.buf.push(v) }
+@inline pub fn BinWriter.bool(mut w: BinWriter, v: bool) { w.buf.push(if v { 1u8 } else { 0u8 }) }
+
+pub fn BinWriter.u16(mut w: BinWriter, v: u16) {
+    w.buf.push((v & 0xffu16).to_u8())
+    w.buf.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn BinWriter.u32(mut w: BinWriter, v: u32) {
+    w.buf.push((v & 0xffu32).to_u8())
+    w.buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn BinWriter.f32(mut w: BinWriter, v: f32) {
+    w.u32(std.f32.to_bits(canon_f32(v)))
+}
+
+pub fn BinWriter.f32_2(mut w: BinWriter, a: [f32; 2]) {
+    w.f32(a[0u64]); w.f32(a[1u64])
+}
+
+pub fn BinWriter.f32_3(mut w: BinWriter, a: [f32; 3]) {
+    w.f32(a[0u64]); w.f32(a[1u64]); w.f32(a[2u64])
+}
+
+pub fn BinWriter.f32_4(mut w: BinWriter, a: [f32; 4]) {
+    w.f32(a[0u64]); w.f32(a[1u64]); w.f32(a[2u64]); w.f32(a[3u64])
+}
+
+pub fn BinWriter.u32_2(mut w: BinWriter, a: [u32; 2]) {
+    w.u32(a[0u64]); w.u32(a[1u64])
+}
+
+pub fn BinWriter.u32_8(mut w: BinWriter, a: [u32; 8]) {
+    for i in 0u64..8u64 { w.u32(a[i]) }
+}
+
+pub fn BinWriter.bytes(mut w: BinWriter, b: [u8]) {
+    w.u32(b.len().to_u32())
+    w.write_raw(b)
+}
+
+pub fn BinWriter.string(mut w: BinWriter, s: str) {
+    let b: [u8] = s
+    w.bytes(b)
+}
+
+pub struct BinReader {
+    pub pos: u64
+}
+
+pub fn BinReader.new() -> BinReader { BinReader { pos: 0u64 } }
+
+pub fn BinReader.take_check(mut r: BinReader, data: [u8], n: u64) -> u64 fails { CrowdsError } {
+    if n > data.len() || r.pos > data.len() - n {
+        fail crowds_err("truncated PECR snapshot")
+    }
+    let start = r.pos
+    r.pos = r.pos + n
+    start
+}
+
+pub fn BinReader.u8(mut r: BinReader, data: [u8]) -> u8 fails { CrowdsError } {
+    let s = r.take_check(data, 1u64)?
+    data[s]
+}
+
+pub fn BinReader.bool(mut r: BinReader, data: [u8]) -> bool fails { CrowdsError } {
+    let b = r.u8(data)?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail crowds_err("invalid boolean byte in PECR snapshot")
+}
+
+pub fn BinReader.u16(mut r: BinReader, data: [u8]) -> u16 fails { CrowdsError } {
+    let s = r.take_check(data, 2u64)?
+    data[s].to_u16() | (data[s + 1u64].to_u16() << 8u16)
+}
+
+pub fn BinReader.u32(mut r: BinReader, data: [u8]) -> u32 fails { CrowdsError } {
+    let s = r.take_check(data, 4u64)?
+    data[s].to_u32()
+        | (data[s + 1u64].to_u32() << 8u32)
+        | (data[s + 2u64].to_u32() << 16u32)
+        | (data[s + 3u64].to_u32() << 24u32)
+}
+
+pub fn BinReader.f32(mut r: BinReader, data: [u8]) -> f32 fails { CrowdsError } {
+    let v = std.f32.from_bits(r.u32(data)?)
+    if !std.f32.is_finite(v) {
+        fail crowds_err("non-finite float in PECR snapshot")
+    }
+    canon_f32(v)
+}
+
+pub fn BinReader.f32_2(mut r: BinReader, data: [u8]) -> [f32; 2] fails { CrowdsError } {
+    let a = r.f32(data)?
+    let b = r.f32(data)?
+    [a, b]
+}
+
+pub fn BinReader.f32_3(mut r: BinReader, data: [u8]) -> [f32; 3] fails { CrowdsError } {
+    let a = r.f32(data)?
+    let b = r.f32(data)?
+    let c = r.f32(data)?
+    [a, b, c]
+}
+
+pub fn BinReader.f32_4(mut r: BinReader, data: [u8]) -> [f32; 4] fails { CrowdsError } {
+    let a = r.f32(data)?
+    let b = r.f32(data)?
+    let c = r.f32(data)?
+    let d = r.f32(data)?
+    [a, b, c, d]
+}
+
+pub fn BinReader.u32_2(mut r: BinReader, data: [u8]) -> [u32; 2] fails { CrowdsError } {
+    let a = r.u32(data)?
+    let b = r.u32(data)?
+    [a, b]
+}
+
+pub fn BinReader.u32_8(mut r: BinReader, data: [u8]) -> [u32; 8] fails { CrowdsError } {
+    let out: [u32; 8] = [0u32; 8]
+    for i in 0u64..8u64 { out[i] = r.u32(data)? }
+    out
+}
+
+pub fn BinReader.bytes(mut r: BinReader, data: [u8]) -> Vec<u8> fails { CrowdsError } {
+    let len = r.u32(data)?.to_u64()
+    let s = r.take_check(data, len)?
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { out.push(data[s + i]) }
+    out
+}
+
+pub fn BinReader.string(mut r: BinReader, data: [u8]) -> str fails { CrowdsError } {
+    let b = r.bytes(data)?
+    std.text.from_utf8(b) catch {
+        _ => fail crowds_err("invalid UTF-8 string in PECR snapshot")
+    }
+}
+
+pub fn BinReader.finish(r: BinReader, data: [u8]) fails { CrowdsError } {
+    if r.pos != data.len() {
+        fail crowds_err("trailing bytes in PECR snapshot")
+    }
+}
+
+// ============================================================================
+// JSON Construction, Extraction, Canonicalization & Serde-Exact Float Formatting
+// ============================================================================
+
+/// Formats an `f32` matching Rust `serde_json` / `ryu` (`0.0` -> `"0.0"`, `1.0` -> `"1.0"`).
+pub fn fmt_f32_serde(x: f32) -> str {
+    let s = pe_codec.fmt_f32_shortest(canon_f32(x))
+    let b: [u8] = s
+    let has_dot_or_exp: bool = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 46u8 || c == 101u8 || c == 69u8 { has_dot_or_exp = true; break }
+    }
+    if has_dot_or_exp { s } else { "${s}.0" }
+}
+
+pub fn fmt_f64_serde(x: f64) -> str {
+    let v = if x == 0.0 { 0.0 } else { x }
+    let s = pe_codec.fmt_f64_shortest(v)
+    let b: [u8] = s
+    let has_dot_or_exp: bool = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 46u8 || c == 101u8 || c == 69u8 { has_dot_or_exp = true; break }
+    }
+    if has_dot_or_exp { s } else { "${s}.0" }
+}
+
+pub fn jnull() -> std.json.Value { std.json.Value.Null }
+pub fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn ju32(v: u32) -> std.json.Value { std.json.Value.from_u64(v.to_u64()) }
+pub fn ju64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn jf32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    std.json.Value.Number { value: std.json.Number { text: fmt_f32_serde(v) } }
+}
+
+pub fn jf64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    std.json.Value.Number { value: std.json.Number { text: fmt_f64_serde(v) } }
+}
+
+/// Formats a normalized JSON number (integers without `.0`, matching cooker `normalize_document`).
+pub fn jnum_norm(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    let c = if v == 0.0 { 0.0 } else { v }
+    if std.f64.abs(c) <= 9_007_199_254_740_991.0 && std.f64.floor(c) == c {
+        return std.json.Value.from_i64(c.to_i64())
+    }
+    jf64(c)
+}
+
+pub fn jvec2(v: [f32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf32(v[0u64])); items.push(jf32(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf32(v[0u64])); items.push(jf32(v[1u64])); items.push(jf32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec4(v: [f32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jf32(v[0u64])); items.push(jf32(v[1u64]))
+    items.push(jf32(v[2u64])); items.push(jf32(v[3u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3_f64(v: [f64; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jnum_norm(v[0u64])); items.push(jnum_norm(v[1u64])); items.push(jnum_norm(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju32_slice(xs: [u32]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(ju32(xs[i])) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jstrs(xs: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(jstr(xs[i])) }
+    jlist(move items)
+}
+
+pub struct JObj {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn JObj.new() -> JObj {
+    JObj { keys: Vec.with_capacity<str>(16u64), values: Vec.with_capacity<std.json.Value>(16u64) }
+}
+
+pub fn JObj.put(mut o: JObj, key: str, move val: std.json.Value) {
+    for i in 0u64..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = move val
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(move val)
+}
+
+pub fn JObj.build(move o: JObj) -> std.json.Value {
+    std.json.Value.Object { keys: move o.keys.items, values: move o.values.items }
+}
+
+pub fn parse_json_str(text: str) -> std.json.Value fails { CrowdsError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail crowds_err("invalid JSON")
+    }
+}
+
+pub fn jclone(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value }
+        .Number { value } => std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            std.json.Value.List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let ks = Vec.with_capacity<str>(keys.len())
+            let vs = Vec.with_capacity<std.json.Value>(values.len())
+            for i in 0u64..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(jclone(values[i]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+pub fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return .Some(jclone(values[i])) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn jget_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    match jget(v, key) {
+        .Some(x) => x
+        .None => std.json.Value.Null
+    }
+}
+
+pub fn jhas(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn j_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let parsed = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+            if std.f64.is_finite(parsed) { .Some(parsed) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_u64(v: std.json.Value) -> Option<u64> {
+    let .Some(f) = j_as_f64(v) else { return .None }
+    if f >= 0.0 && std.f64.floor(f) == f && f <= 9_007_199_254_740_991.0 {
+        .Some(f.to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn j_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn j_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+/// Emits JSON preserving exact object key order (for Rust `serde_json::to_vec` lockstep).
+pub fn jencode_ordered(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_json_ordered(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_json_ordered(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => {
+            let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            std.json.push_str_with(mut out, value, opt)
+        }
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_ordered(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            out.push_byte(123u8)
+            for i in 0u64..keys.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+                std.json.push_str_with(mut out, keys[i], opt)
+                out.push_byte(58u8)
+                push_json_ordered(mut out, values[i])
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+/// Emits JSON with deterministically sorted object keys (matching Rust `serde_json::Map` BTreeMap!).
+pub fn jencode_sorted(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_json_sorted(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_json_sorted(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => {
+            let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            std.json.push_str_with(mut out, value, opt)
+        }
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_sorted(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let n = keys.len()
+            let order = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { order.push(i) }
+            let i: u64 = 1u64
+            while i < n {
+                let j: u64 = i
+                while j > 0u64 && pe_codec.cmp_str_bytes(keys[order[j - 1u64]], keys[order[j]]) is .Greater {
+                    order.swap(j - 1u64, j)
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            out.push_byte(123u8)
+            for k in 0u64..n {
+                if k > 0u64 { out.push_byte(44u8) }
+                let idx = order[k]
+                let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+                std.json.push_str_with(mut out, keys[idx], opt)
+                out.push_byte(58u8)
+                push_json_sorted(mut out, values[idx])
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn jeq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.Number { value: x }, .Number { value: y }) => {
+            if x.text == y.text { return true }
+            match (j_as_f64(a), j_as_f64(b)) {
+                (.Some(fx), .Some(fy)) => fx == fy
+                _ => false
+            }
+        }
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !jeq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            if ak.len() != bk.len() { return false }
+            for i in 0u64..ak.len() {
+                let .Some(bval) = jget(b, ak[i]) else { return false }
+                if !jeq(av[i], bval) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}

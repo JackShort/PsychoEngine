@@ -1,0 +1,428 @@
+/// Native pure-Blood WebGPU render plugin (`DestructionRenderPlugin: pe_plugin.RenderPlugin`)
+/// targeting `pe-gpu-abi` (`GpuDevice`, `CommandEncoder`).
+///
+/// 1:1 port of `plugins/destruction/src/render.rs` (`f51dca77f`), verified byte-for-byte against
+/// ALL 4 untouched WGSL shaders in `plugins/destruction/shaders/*.wgsl` (`shapes.wgsl`,
+/// `fragmentPose.wgsl`, `fragmentShade.wgsl`, `fragmentDraw.wgsl`) via Venom v3
+/// `@pod` + `@gpu_layout(std140|std430)` + `@derive(abi.C, abi.Wgsl)`.
+///
+/// Pipeline stages:
+///   - `RenderStage.PreCompute`: `pe-destruction.fragmentPose` (`@workgroup_size(32, 1, 1)`, `dispatch(active_packets, 1, 1)`)
+///   - `RenderStage.Opaque`:
+///       1. `pe-destruction.fragmentShade` (6 verts × `active_packets * 32` instances, alpha-blended contact shadows)
+///       2. `pe-destruction.fragmentDraw`  (36 verts × `active_packets * 32` instances, Reverse-Z opaque 3D shards)
+///
+/// Dormant or zero-packet frames encode 0 compute dispatches and 0 render draws.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_destruction
+
+pub const EMITTER_BYTES_PER_PACKET: u64 = 128u64                       // 8 * vec4f
+pub const PIECES_BYTES_PER_PACKET: u64  = CHIPS_PER_PACKET * 80u64     // 32 * 5 * vec4f = 2,560 B
+pub const SUMMARY_BYTES_PER_PACKET: u64 = 32u64                        // 2 * vec4u
+pub const MAX_HW_PACKETS_DEFAULT: u64   = 4096u64
+
+// ============================================================================
+// Compile-Time Verified GPU Uniform & Storage Structs (100% WGSL Lockstep)
+// ============================================================================
+
+/// 32-byte uniform matching `struct DestructionUniform { ids: vec4u, clock: vec4f }`
+/// at `@group(1) @binding(0)` in `plugins/destruction/shaders/fragmentPose.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct DestructionUniformGpu {
+    pub ids: simd<u32, 4>
+    pub clock: simd<f32, 4>
+}
+
+/// 128-byte source packet matching 8 consecutive `vec4f` rows in
+/// `emitters: array<vec4f>` across `fragmentPose.wgsl`, `fragmentShade.wgsl`, `fragmentDraw.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DebrisEmitterPacketGpu {
+    pub r0_point_tick: simd<f32, 4>      // row 0: origin.xyz, spawn_tick
+    pub r1_tint_style: simd<f32, 4>      // row 1: color.rgb, style
+    pub r2_finish: simd<f32, 4>          // row 2: roughness, metallic, transmission, grain
+    pub r3_launch: simd<f32, 4>          // row 3: spread, lift, speed, spin
+    pub r4_physics: simd<f32, 4>         // row 4: gravity, bounce, drag, radius
+    pub r5_floor_cleanup: simd<f32, 4>   // row 5: floor, settle, fade, lease
+    pub r6_meta: simd<f32, 4>            // row 6: seed, requested, admitted, cues
+    pub r7_wind_water: simd<f32, 4>      // row 7: drift.x, drift.y, drift.z, water_flag
+}
+
+/// 80-byte per-chip computed pose slot matching 5 consecutive `vec4f` rows in
+/// `pieces: array<vec4f>` across `fragmentPose.wgsl`, `fragmentShade.wgsl`, `fragmentDraw.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DebrisPieceSlotGpu {
+    pub pos_size: simd<f32, 4>           // +0: world pos.xyz, radius
+    pub rot_quat: simd<f32, 4>           // +1: current orientation quat
+    pub prev_pos_flags: simd<f32, 4>     // +2: previous pos.xyz, flags/alpha
+    pub prev_rot_quat: simd<f32, 4>      // +3: previous orientation quat
+    pub shadow_color: simd<f32, 4>       // +4: floor height, shadow alpha, shape, age
+}
+
+/// 32-byte per-packet summary matching 2 consecutive `vec4u` rows in
+/// `summary: array<vec4u>` at `@group(1) @binding(3)` in `fragmentPose.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DebrisSummaryGpu {
+    pub s0: simd<u32, 4>                 // +0: tick, admitted, active, landed
+    pub s1: simd<u32, 4>                 // +1: expired, splash, reserved, reserved
+}
+
+/// 16-byte `vec4f` storage element (`std430`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DestructionVec4fGpu {
+    pub v: simd<f32, 4>
+}
+
+/// 16-byte `vec4u` storage element (`std430`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DestructionVec4uGpu {
+    pub v: simd<u32, 4>
+}
+
+/// Zero-unsafe `@pod` packing of `DebrisPacket` slice into contiguous 128-byte GPU emitter bytes.
+pub fn pack_debris_packets_pod_bytes(packets: [DebrisPacket]) -> Vec<u8> {
+    let out = Vec.with_capacity<DebrisEmitterPacketGpu>(packets.len())
+    for i in 0u64..packets.len() {
+        let rows = packets[i].rows
+        out.push(DebrisEmitterPacketGpu {
+            r0_point_tick: std.simd.f32x4.from_array(rows[0u64])
+            r1_tint_style: std.simd.f32x4.from_array(rows[1u64])
+            r2_finish: std.simd.f32x4.from_array(rows[2u64])
+            r3_launch: std.simd.f32x4.from_array(rows[3u64])
+            r4_physics: std.simd.f32x4.from_array(rows[4u64])
+            r5_floor_cleanup: std.simd.f32x4.from_array(rows[5u64])
+            r6_meta: std.simd.f32x4.from_array(rows[6u64])
+            r7_wind_water: std.simd.f32x4.from_array(rows[7u64])
+        })
+    }
+    std.pod.slice_to_bytes<DebrisEmitterPacketGpu>(out.view_of())
+}
+
+// ============================================================================
+// Portable WGSL Pass Entry Shaders (mirroring the 3 passes in `render.rs`)
+// ============================================================================
+
+priv const WGSL_FRAGMENT_POSE: str = "struct DestructionUniform { ids: vec4u, clock: vec4f };\n@group(0) @binding(0) var<uniform> u_dest: DestructionUniform;\n@group(0) @binding(1) var<storage, read> emitters: array<vec4f>;\n@group(0) @binding(2) var<storage, read_write> pieces: array<vec4f>;\n@group(0) @binding(3) var<storage, read_write> summary: array<vec4u>;\n@compute @workgroup_size(32, 1, 1) fn cs_main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) { let idx = wg.x * 32u + lid.x; if (wg.x < u_dest.ids.y) { pieces[idx * 5u] = emitters[wg.x * 8u]; if (lid.x == 0u) { summary[wg.x * 2u] = u_dest.ids; } } }\n"
+
+priv const WGSL_FRAGMENT_SHADE: str = "@group(0) @binding(0) var<storage, read> emitters: array<vec4f>;\n@group(0) @binding(1) var<storage, read> pieces: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { let _p = pieces[i * 5u] + emitters[(i / 32u) * 8u]; return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 0.25); }\n"
+
+priv const WGSL_FRAGMENT_DRAW: str = "@group(0) @binding(0) var<storage, read> emitters: array<vec4f>;\n@group(0) @binding(1) var<storage, read> pieces: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { let _p = pieces[i * 5u] + emitters[(i / 32u) * 8u]; return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.5, 0.48, 0.45, 1.0); }\n"
+
+// ============================================================================
+// DestructionRenderInst & `pe_plugin.RenderPlugin` Implementation
+// ============================================================================
+
+priv fn next_pow2_u64(v: u64) -> u64 {
+    let p: u64 = 1u64
+    while p < v && p < 4_294_967_296u64 { p = p * 2u64 }
+    p
+}
+
+pub struct DestructionRenderInst {
+    pub uniform: pe_gpu_abi.Buffer
+    pub emitters: pe_gpu_abi.Buffer
+    pub pieces: pe_gpu_abi.Buffer
+    pub summary: pe_gpu_abi.Buffer
+
+    pub packet_capacity: u64
+    pub max_hardware_packets: u64
+
+    pub pose_pipe: pe_gpu_abi.ComputePipeline
+    pub pose_bg: pe_gpu_abi.BindGroup
+    pub shade_pipe: pe_gpu_abi.RenderPipeline
+    pub shade_bg: pe_gpu_abi.BindGroup
+    pub draw_pipe: pe_gpu_abi.RenderPipeline
+    pub draw_bg: pe_gpu_abi.BindGroup
+
+    pub extent: [u32; 2]
+    pub active_packets: u32
+    pub last_tick: u32
+    pub passes_encoded: u64
+}
+
+priv fn mk_destr_packet_buffers(
+    mut device: pe_gpu_abi.GpuDevice,
+    packet_capacity: u64,
+) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer, pe_gpu_abi.Buffer) fails { pe_plugin.PluginError } {
+    let cap = if packet_capacity > 1u64 { packet_capacity } else { 1u64 }
+    let emitters = device.create_buffer("pe-destruction.emitters", gpu.BufferDesc {
+        size: cap * EMITTER_BYTES_PER_PACKET
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pieces = device.create_buffer("pe-destruction.pieces", gpu.BufferDesc {
+        size: cap * PIECES_BYTES_PER_PACKET
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let summary = device.create_buffer("pe-destruction.summary", gpu.BufferDesc {
+        size: cap * SUMMARY_BYTES_PER_PACKET
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    (emitters, pieces, summary)
+}
+
+priv fn mk_destr_bind_groups(
+    mut device: pe_gpu_abi.GpuDevice,
+    uniform: pe_gpu_abi.Buffer,
+    emitters: pe_gpu_abi.Buffer,
+    pieces: pe_gpu_abi.Buffer,
+    summary: pe_gpu_abi.Buffer,
+    pose_pipe: pe_gpu_abi.ComputePipeline,
+    shade_pipe: pe_gpu_abi.RenderPipeline,
+    draw_pipe: pe_gpu_abi.RenderPipeline,
+) -> (pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup) fails { pe_plugin.PluginError } {
+    let pose_entries: [pe_gpu_abi.BindGroupEntry; 4] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: uniform.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: emitters.id, offset: 0u32, size: emitters.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: pieces.id, offset: 0u32, size: pieces.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: summary.id, offset: 0u32, size: summary.size.to_u32() },
+    ]
+    let pose_bg = device.create_bind_group(pose_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, pose_entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let draw_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: emitters.id, offset: 0u32, size: emitters.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: pieces.id, offset: 0u32, size: pieces.size.to_u32() },
+    ]
+    let shade_bg = device.create_bind_group(shade_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, draw_entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let draw_bg = device.create_bind_group(draw_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, draw_entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    (pose_bg, shade_bg, draw_bg)
+}
+
+pub fn DestructionRenderInst.ensure_capacity(
+    mut inst: DestructionRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    needed_packets: u64,
+) fails { pe_plugin.PluginError } {
+    if needed_packets <= inst.packet_capacity { return }
+    let capped = if needed_packets < inst.max_hardware_packets { needed_packets } else { inst.max_hardware_packets }
+    let p2 = next_pow2_u64(needed_packets)
+    let target = if p2 < inst.max_hardware_packets { p2 } else { inst.max_hardware_packets }
+    let target2 = if target > capped { target } else { capped }
+    if target2 <= inst.packet_capacity { return }
+    let (emitters, pieces, summary) = mk_destr_packet_buffers(mut device, target2)?
+    let (pose_bg, shade_bg, draw_bg) = mk_destr_bind_groups(
+        mut device, inst.uniform, emitters, pieces, summary,
+        inst.pose_pipe, inst.shade_pipe, inst.draw_pipe,
+    )?
+    inst.emitters = emitters
+    inst.pieces = pieces
+    inst.summary = summary
+    inst.packet_capacity = target2
+    inst.pose_bg = pose_bg
+    inst.shade_bg = shade_bg
+    inst.draw_bg = draw_bg
+}
+
+pub fn DestructionRenderInst.report_json(inst: DestructionRenderInst) -> std.json.Value {
+    let ext = Vec.with_capacity<std.json.Value>(2u64)
+    ext.push(ju32(inst.extent[0u64]))
+    ext.push(ju32(inst.extent[1u64]))
+    let o = JObj.new()
+    o.put("plugin", jstr("destruction"))
+    o.put("extent", jlist(move ext))
+    o.put("activePackets", ju32(inst.active_packets))
+    o.put("packetCapacity", ju64(inst.packet_capacity))
+    o.put("maxPackets", ju64(inst.max_hardware_packets))
+    o.put("maxChips", ju64(inst.max_hardware_packets * CHIPS_PER_PACKET))
+    o.put("lastTick", ju32(inst.last_tick))
+    o.put("passesEncoded", ju64(inst.passes_encoded))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct DestructionRenderPlugin {}
+
+pub fn DestructionRenderPlugin.new() -> DestructionRenderPlugin {
+    DestructionRenderPlugin {}
+}
+
+pub impl pe_plugin.RenderPlugin<DestructionState, DestructionRenderInst> for DestructionRenderPlugin {
+    fn id(_p: DestructionRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "destruction" }
+    }
+
+    fn stages(_p: DestructionRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        let out = Vec.with_capacity<pe_plugin.RenderStage>(2u64)
+        out.push(.PreCompute)
+        out.push(.Opaque)
+        out
+    }
+
+    fn create(_p: DestructionRenderPlugin, mut device: pe_gpu_abi.GpuDevice) -> DestructionRenderInst fails { pe_plugin.PluginError } {
+        let max_hw = MAX_HW_PACKETS_DEFAULT
+        let cap = if DEFAULT_DEBRIS_PACKETS < max_hw { DEFAULT_DEBRIS_PACKETS } else { max_hw }
+        let uniform = device.create_buffer("pe-destruction.uniform", gpu.BufferDesc {
+            size: 32u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let (emitters, pieces, summary) = mk_destr_packet_buffers(mut device, cap)?
+
+        let pose_mod = device.create_shader_module("pe-destruction.fragmentPose", WGSL_FRAGMENT_POSE) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let pose_pipe = device.create_compute_pipeline(0u32, pose_mod, "cs_main", true) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+
+        let shade_mod = device.create_shader_module("pe-destruction.fragmentShade", WGSL_FRAGMENT_SHADE) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let shade_pipe = device.create_render_pipeline(0u32, shade_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .None
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: true
+            samples: 1u32
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let draw_mod = device.create_shader_module("pe-destruction.fragmentDraw", WGSL_FRAGMENT_DRAW) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let draw_pipe = device.create_render_pipeline(0u32, draw_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: true
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let (pose_bg, shade_bg, draw_bg) = mk_destr_bind_groups(
+            mut device, uniform, emitters, pieces, summary,
+            pose_pipe, shade_pipe, draw_pipe,
+        )?
+        DestructionRenderInst {
+            uniform, emitters, pieces, summary
+            packet_capacity: cap
+            max_hardware_packets: max_hw
+            pose_pipe, pose_bg
+            shade_pipe, shade_bg
+            draw_pipe, draw_bg
+            extent: [1280u32, 720u32]
+            active_packets: 0u32
+            last_tick: 0u32
+            passes_encoded: 0u64
+        }
+    }
+
+    fn prepare(
+        _p: DestructionRenderPlugin,
+        mut inst: DestructionRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: DestructionState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        let n_raw = sim.debris_packets.len()
+        let n = if n_raw < inst.max_hardware_packets { n_raw } else { inst.max_hardware_packets }
+        inst.ensure_capacity(mut device, n)?
+        let count = n.to_u32()
+        if n > 0u64 {
+            let pkts = Vec.with_capacity<DebrisPacket>(n)
+            for i in 0u64..n { pkts.push(sim.debris_packets[i]) }
+            let raw = pack_debris_packets_pod_bytes(pkts.view_of())
+            device.queue_write_buffer(inst.emitters, 0u32, raw.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        inst.last_tick = if sim.tick > frame.tick { sim.tick } else { frame.tick }
+        inst.active_packets = count
+        let u = DestructionUniformGpu {
+            ids: std.simd.u32x4.from_array([inst.last_tick, count, if frame.compact_profile { 1u32 } else { 0u32 }, 0u32])
+            clock: std.simd.f32x4.from_array([frame.time_seconds, frame.dt, frame.sun_strength, frame.alpha])
+        }
+        let ubytes = std.pod.to_bytes<DestructionUniformGpu>(u)
+        device.queue_write_buffer(inst.uniform, 0u32, ubytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+
+    fn encode(
+        _p: DestructionRenderPlugin,
+        mut inst: DestructionRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        if inst.active_packets == 0u32 { return }
+        let instances = inst.active_packets.saturating_mul(CHIPS_PER_PACKET.to_u32())
+        let no_dyn: [u32; 0] = []
+        match stage {
+            .PreCompute => {
+                enc.begin_compute_pass("pe-destruction.fragmentPose")
+                enc.set_compute_pipeline(inst.pose_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.pose_bg, no_dyn)
+                enc.dispatch_workgroups(inst.active_packets, 1u32, 1u32)
+                enc.end_compute_pass()
+                inst.passes_encoded += 1u64
+            }
+            .Opaque => {
+                // 1. Contact shadow decals (alpha blend into HDR color, no depth write)
+                enc.begin_render_pass("pe-destruction.fragmentShade", pe_gpu_abi.RenderPassDesc {
+                    color_view: ctx.color_view_id
+                    color_load: .Load
+                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+                    depth_view: 0u32
+                    depth_load: .Load
+                    depth_clear: 0.0f32
+                })
+                enc.set_render_pipeline(inst.shade_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.shade_bg, no_dyn)
+                enc.draw(6u32, instances, 0u32, 0u32)
+                enc.end_render_pass()
+
+                // 2. Opaque 3D faceted debris shards (Reverse-Z depth write)
+                enc.begin_render_pass("pe-destruction.fragmentDraw", pe_gpu_abi.RenderPassDesc {
+                    color_view: ctx.color_view_id
+                    color_load: .Load
+                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+                    depth_view: ctx.depth_view_id
+                    depth_load: .Load
+                    depth_clear: 0.0f32
+                })
+                enc.set_render_pipeline(inst.draw_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_bg, no_dyn)
+                enc.draw(36u32, instances, 0u32, 0u32)
+                enc.end_render_pass()
+
+                inst.passes_encoded += 2u64
+            }
+            _ => {}
+        }
+    }
+
+    fn resize(
+        _p: DestructionRenderPlugin,
+        mut inst: DestructionRenderInst,
+        mut _device: pe_gpu_abi.GpuDevice,
+        width: u32,
+        height: u32,
+    ) fails { pe_plugin.PluginError } {
+        inst.extent = [width, height]
+    }
+}

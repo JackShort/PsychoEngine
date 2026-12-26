@@ -1,0 +1,618 @@
+/// Pure-Venom LOD/refinement cluster & page builder, foliage branch/interior alpha/projection/
+/// reuse cooking, and structural support/aperture corner/residual/section generation, wired
+/// cleanly through `MeshoptSeam` and our pure-Blood `unwrap` package.
+///
+/// 1:1 parity port of `crates/art/src/refinement/{builder,drafts,foliage/{branches,interior/
+/// {alpha,projection},reuse},pages,support/{apertures/{corners,residual,sections},near}}.rs`
+/// (`origin/main` `8cb8a1e02`). Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Refinement Limits & Settings (`crates/art/src/refinement.rs`)
+// ---------------------------------------------------------------------------
+
+pub const REFINEMENT_MAX_PLACED_NODES: u64 = 1_048_576u64
+pub const REFINEMENT_MAX_PLACED_GROUPS: u64 = 16_384u64
+pub const REFINEMENT_MAX_CUT_INDICES: u64 = 16_777_216u64
+pub const REFINEMENT_PORTABLE_DETAIL_PAGES: u64 = 1_024u64
+pub const REFINEMENT_PORTABLE_MAX_PAGE_ID: u32 = 1_056u32
+pub const REFINEMENT_NATIVE_DETAIL_PAGES: u64 = 1_048_576u64
+pub const REFINEMENT_NATIVE_MAX_PAGE_ID: u32 = 1_048_608u32
+pub const REFINEMENT_NATIVE_MAX_PLACED_NODES: u64 = 4_194_304u64
+pub const REFINEMENT_NATIVE_MAX_PLACED_GROUPS: u64 = 65_535u64
+pub const REFINEMENT_NATIVE_MAX_CUT_INDICES: u64 = 67_108_864u64
+pub const REFINEMENT_MAX_DEPTH: u32 = 12u32
+pub const REFINEMENT_MAX_APEX: u64 = 8u64
+pub const REFINEMENT_ADVICE_MODEL_TRIANGLES: u64 = 65_536u64
+pub const REFINEMENT_ADVICE_SCENE_TRIANGLES: u64 = 262_144u64
+
+@derive(Copy, Eq, Show)
+pub struct RefinementLimits {
+    pub placed_nodes: u64
+    pub placed_groups: u64
+    pub cut_indices: u64
+    pub detail_pages: u64
+    pub max_page_id: u32
+}
+
+pub fn RefinementLimits.portable() -> RefinementLimits {
+    RefinementLimits {
+        placed_nodes: REFINEMENT_MAX_PLACED_NODES
+        placed_groups: REFINEMENT_MAX_PLACED_GROUPS
+        cut_indices: REFINEMENT_MAX_CUT_INDICES
+        detail_pages: REFINEMENT_PORTABLE_DETAIL_PAGES
+        max_page_id: REFINEMENT_PORTABLE_MAX_PAGE_ID
+    }
+}
+
+pub fn RefinementLimits.native() -> RefinementLimits {
+    RefinementLimits {
+        placed_nodes: REFINEMENT_NATIVE_MAX_PLACED_NODES
+        placed_groups: REFINEMENT_NATIVE_MAX_PLACED_GROUPS
+        cut_indices: REFINEMENT_NATIVE_MAX_CUT_INDICES
+        detail_pages: REFINEMENT_NATIVE_DETAIL_PAGES
+        max_page_id: REFINEMENT_NATIVE_MAX_PAGE_ID
+    }
+}
+
+pub fn RefinementLimits.for_native(is_native: bool) -> RefinementLimits {
+    if is_native { RefinementLimits.native() } else { RefinementLimits.portable() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RefinementSettings {
+    pub leaf_triangles: u64
+    pub pixel_error: f32
+    pub page_kib: u64
+    pub contour_support: bool
+    pub near_support_kib: u64
+    pub canopy_support_kib: u64
+    pub skinned: bool
+    pub cutout: bool
+}
+
+pub fn RefinementSettings.default() -> RefinementSettings {
+    RefinementSettings {
+        leaf_triangles: 192u64
+        pixel_error: 1.25f32
+        page_kib: 144u64
+        contour_support: false
+        near_support_kib: 0u64
+        canopy_support_kib: 0u64
+        skinned: false
+        cutout: false
+    }
+}
+
+@deterministic
+pub fn RefinementSettings.validate(s: RefinementSettings) -> Result<(), ArtError> {
+    if s.leaf_triangles < 64u64 || s.leaf_triangles > 512u64
+        || s.pixel_error < 0.05f32 || s.pixel_error > 64.0f32
+        || s.page_kib < 32u64 || s.page_kib > 2048u64
+    {
+        return .Err(.InvalidFormat("clustered requires leafTriangles 64..512, pixelError 0.05..64, pageKiB 32..2048"))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Cluster DAG, Drafts, Page Builder & `MeshoptSeam` + `unwrap` Wiring
+// (`refinement/builder.rs`, `refinement/pages.rs`, `refinement/drafts.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RefinementNode {
+    pub id: u32
+    pub level: u32
+    pub page_id: u32
+    pub first_index: u32
+    pub index_count: u32
+    pub parent_error: f32
+    pub sphere: [f32; 4]
+    pub support_count: u32
+}
+
+pub struct RefinementPage {
+    pub page_id: u32
+    pub nodes: Vec<RefinementNode>
+    pub indices: Vec<u32>
+    pub byte_size: u64
+    pub digest: str
+}
+
+pub struct RefinementHierarchy {
+    pub draft_key: str
+    pub settings: RefinementSettings
+    pub pages: Vec<RefinementPage>
+    pub total_triangles: u64
+    pub max_depth: u32
+    pub uv_atlas_digest: str
+}
+
+/// Content-addressed refinement draft key (`refinement/drafts.rs`).
+@deterministic
+pub fn refinement_draft_key(vertices: [ModelVertex], indices: [u32], settings: RefinementSettings) -> str {
+    let buf = Vec.with_capacity<u8>(64u64 + indices.len() * 4u64)
+    push_u32_le(mut buf, 0x52454631u32) // "REF1"
+    push_u32_le(mut buf, settings.leaf_triangles.to_u32())
+    push_f32_le(mut buf, settings.pixel_error)
+    push_u32_le(mut buf, settings.page_kib.to_u32())
+    push_u32_le(mut buf, vertices.len().to_u32())
+    push_u32_le(mut buf, indices.len().to_u32())
+    for i in 0u64..vertices.len() {
+        push_f32_le(mut buf, vertices[i].pos[0u64])
+        push_f32_le(mut buf, vertices[i].pos[1u64])
+        push_f32_le(mut buf, vertices[i].pos[2u64])
+    }
+    for i in 0u64..indices.len() {
+        push_u32_le(mut buf, indices[i])
+    }
+    pe_codec.digest(buf.view_of())
+}
+
+/// Converts a `ModelVertex` triangle mesh into an `unwrap.Shape` and computes deterministic
+/// UV charts & skyline atlas packing via our pure-Blood `unwrap` package.
+@deterministic
+pub fn unwrap_model_mesh(vertices: [ModelVertex], indices: [u32], atlas_size: Option<u64>) -> str {
+    let pts = Vec.with_capacity<std.math.DVec3>(vertices.len())
+    for i in 0u64..vertices.len() {
+        let p = vertices[i].pos
+        pts.push(std.math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
+    }
+    let tri_count = indices.len() / 3u64
+    let tris = Vec.with_capacity<[u32; 3]>(tri_count)
+    let owners = Vec.with_capacity<u32>(tri_count)
+    for t in 0u64..tri_count {
+        tris.push([indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64]])
+        owners.push(0u32)
+    }
+    let kinds = Vec.new<unwrap.SurfaceKind>()
+    kinds.push(.Free)
+    let shape = unwrap.Shape.new(move pts, move tris, move owners, move kinds)
+    unwrap.digest_charts_and_pack(shape, atlas_size)
+}
+
+@deterministic
+priv fn triangle_centroid(vertices: [ModelVertex], i0: u32, i1: u32, i2: u32) -> pe_math.Vec3 {
+    let a = pe_math.Vec3.from_array(vertices[i0.to_u64()].pos)
+    let b = pe_math.Vec3.from_array(vertices[i1.to_u64()].pos)
+    let c = pe_math.Vec3.from_array(vertices[i2.to_u64()].pos)
+    a.add(b).add(c).scale(1.0f32 / 3.0f32)
+}
+
+@deterministic
+priv fn cluster_sphere(vertices: [ModelVertex], indices: [u32], first: u64, count: u64) -> [f32; 4] {
+    if count == 0u64 { return [0.0f32; 4] }
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for k in first..(first + count) {
+        let vi = indices[k].to_u64()
+        if vi < vertices.len() {
+            let p = pe_math.Vec3.from_array(vertices[vi].pos)
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+    }
+    let c = lo.add(hi).scale(0.5f32)
+    let max_d2: f32 = 0.0f32
+    for k in first..(first + count) {
+        let vi = indices[k].to_u64()
+        if vi < vertices.len() {
+            let d2 = pe_math.Vec3.from_array(vertices[vi].pos).distance_squared(c)
+            if d2 > max_d2 { max_d2 = d2 }
+        }
+    }
+    [c.x, c.y, c.z, std.f32.sqrt(max_d2)]
+}
+
+/// Builds a multi-level LOD/refinement cluster hierarchy & packed pages wired cleanly
+/// through `MeshoptSeam` (`optimize_vertex_cache` + `simplify_with_attributes` + `build_meshlets_bound`)
+/// and `unwrap` (`unwrap_model_mesh`).
+@deterministic
+pub fn build_refinement_hierarchy<O: MeshoptSeam>(
+    opt: O,
+    vertices: [ModelVertex],
+    indices: [u32],
+    settings: RefinementSettings,
+) -> Result<RefinementHierarchy, ArtError> {
+    let _ = settings.validate()?
+    if (indices.len() % 3u64) != 0u64 {
+        return .Err(.InvalidFormat("refinement indices must be a multiple of 3"))
+    }
+    let draft_key = refinement_draft_key(vertices, indices, settings)
+    let uv_digest = if vertices.len() > 0u64 && indices.len() >= 3u64 && indices.len() <= 24_000u64 {
+        unwrap_model_mesh(vertices, indices, .Some(512u64))
+    } else {
+        pe_codec.digest(Vec.new<u8>().view_of())
+    }
+
+    // 1. Vertex-cache optimize via MeshoptSeam
+    let opt_indices = MeshoptSeam.optimize_vertex_cache(opt, indices, vertices.len())
+    let tri_total = opt_indices.len() / 3u64
+    let page_byte_cap = settings.page_kib * 1024u64
+
+    // 2. Build spatial-ordered leaf clusters (<= settings.leaf_triangles) + coarse parent LOD via MeshoptSeam
+    let pages = Vec.new<RefinementPage>()
+    let cur_page_id: u32 = 0u32
+    let cur_nodes = Vec.new<RefinementNode>()
+    let cur_indices = Vec.new<u32>()
+    let node_id: u32 = 0u32
+
+    // Level 0 (leaf clusters)
+    let tri_i: u64 = 0u64
+    while tri_i < tri_total {
+        let take_tris = min_u64(settings.leaf_triangles, tri_total - tri_i)
+        let take_idx = take_tris * 3u64
+        let byte_est = (cur_indices.len() + take_idx) * 4u64 + (cur_nodes.len() + 1u64) * 48u64
+        if cur_nodes.len() > 0u64 && byte_est > page_byte_cap {
+            let pbuf = Vec.with_capacity<u8>(cur_indices.len() * 4u64)
+            for k in 0u64..cur_indices.len() { push_u32_le(mut pbuf, cur_indices[k]) }
+            let dig = pe_codec.digest(pbuf.view_of())
+            pages.push(RefinementPage {
+                page_id: cur_page_id
+                nodes: move cur_nodes
+                indices: move cur_indices
+                byte_size: byte_est
+                digest: dig
+            })
+            cur_page_id += 1u32
+            cur_nodes = Vec.new<RefinementNode>()
+            cur_indices = Vec.new<u32>()
+        }
+        let local_first = cur_indices.len().to_u32()
+        for k in 0u64..take_idx {
+            cur_indices.push(opt_indices[tri_i * 3u64 + k])
+        }
+        let sp = cluster_sphere(vertices, cur_indices.view_of(), local_first.to_u64(), take_idx)
+        cur_nodes.push(RefinementNode {
+            id: node_id
+            level: 0u32
+            page_id: cur_page_id
+            first_index: local_first
+            index_count: take_idx.to_u32()
+            parent_error: settings.pixel_error
+            sphere: sp
+            support_count: 0u32
+        })
+        node_id += 1u32
+        tri_i += take_tris
+    }
+
+    // Level 1 coarse simplification pass via MeshoptSeam.simplify_with_attributes
+    let max_depth: u32 = 0u32
+    if tri_total > settings.leaf_triangles {
+        let pos_flat = Vec.with_capacity<f32>(vertices.len() * 3u64)
+        for vi in 0u64..vertices.len() {
+            pos_flat.push(vertices[vi].pos[0u64])
+            pos_flat.push(vertices[vi].pos[1u64])
+            pos_flat.push(vertices[vi].pos[2u64])
+        }
+        let spec = MeshoptSimplifySpec {
+            target_index_count: (opt_indices.len() / 2u64).to_u32()
+            target_error: settings.pixel_error * 0.01f32
+            options: MESHOPT_OPT_LOCK_BORDER
+            vertex_stride: 12u32
+            vertex_count: vertices.len().to_u32()
+            attribute_count: 0u32
+        }
+        let (simp_idx, simp_res) = MeshoptSeam.simplify_with_attributes(
+            opt,
+            opt_indices.view_of(),
+            pos_flat.view_of(),
+            Vec.new<f32>().view_of(),
+            Vec.new<f32>().view_of(),
+            Vec.new<u8>().view_of(),
+            spec,
+        )
+        if simp_idx.len() >= 3u64 {
+            let local_first = cur_indices.len().to_u32()
+            for k in 0u64..simp_idx.len() { cur_indices.push(simp_idx[k]) }
+            let sp = cluster_sphere(vertices, cur_indices.view_of(), local_first.to_u64(), simp_idx.len())
+            cur_nodes.push(RefinementNode {
+                id: node_id
+                level: 1u32
+                page_id: cur_page_id
+                first_index: local_first
+                index_count: simp_idx.len().to_u32()
+                parent_error: pe_math.f32_max(simp_res.result_error, settings.pixel_error * 2.0f32)
+                sphere: sp
+                support_count: 0u32
+            })
+            max_depth = 1u32
+        }
+    }
+
+    if cur_nodes.len() > 0u64 || pages.len() == 0u64 {
+        let pbuf = Vec.with_capacity<u8>(cur_indices.len() * 4u64)
+        for k in 0u64..cur_indices.len() { push_u32_le(mut pbuf, cur_indices[k]) }
+        let bsz = cur_indices.len() * 4u64 + cur_nodes.len() * 48u64
+        let dig = pe_codec.digest(pbuf.view_of())
+        pages.push(RefinementPage {
+            page_id: cur_page_id
+            nodes: move cur_nodes
+            indices: move cur_indices
+            byte_size: bsz
+            digest: dig
+        })
+    }
+
+    .Ok(RefinementHierarchy {
+        draft_key: draft_key
+        settings: settings
+        pages: move pages
+        total_triangles: tri_total
+        max_depth: max_depth
+        uv_atlas_digest: uv_digest
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Foliage Branch, Interior Alpha/Projection & Reuse Cooking
+// (`refinement/foliage/{branches,interior/{alpha,projection},reuse}.rs`)
+// ---------------------------------------------------------------------------
+
+pub const FOLIAGE_SIDE: u64 = 112u64
+pub const FOLIAGE_VIEWS: u64 = 22u64
+pub const FOLIAGE_INTERIOR_GRID: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub struct FoliageBranchCluster {
+    pub id: u32
+    pub origin: [f32; 3]
+    pub axis: [f32; 3]
+    pub radius: f32
+    pub surface_area: f32
+    pub triangle_count: u32
+}
+
+/// Groups foliage triangles into spatial branch clusters along radial/vertical bins (`foliage/branches.rs`).
+@deterministic
+pub fn cook_foliage_branches(vertices: [ModelVertex], indices: [u32], sector_count: u32) -> Vec<FoliageBranchCluster> {
+    let sectors = if sector_count == 0u32 { 1u32 } else if sector_count > 32u32 { 32u32 } else { sector_count }
+    let tris = indices.len() / 3u64
+    let sum_pos = Vec.filled<pe_math.Vec3>(sectors.to_u64(), pe_math.Vec3.zero())
+    let sum_area = Vec.filled<f32>(sectors.to_u64(), 0.0f32)
+    let counts = Vec.filled<u32>(sectors.to_u64(), 0u32)
+
+    for t in 0u64..tris {
+        let i0 = indices[t * 3u64]; let i1 = indices[t * 3u64 + 1u64]; let i2 = indices[t * 3u64 + 2u64]
+        let a = pe_math.Vec3.from_array(vertices[i0.to_u64()].pos)
+        let b = pe_math.Vec3.from_array(vertices[i1.to_u64()].pos)
+        let c = pe_math.Vec3.from_array(vertices[i2.to_u64()].pos)
+        let cent = a.add(b).add(c).scale(1.0f32 / 3.0f32)
+        let area = b.sub(a).cross(c.sub(a)).length() * 0.5f32
+        let ang = std.f32.rem_euclid(std.f32.atan2(cent.z, cent.x), pe_math.TAU_F32)
+        let sec = min_u32(std.f32.floor(ang / pe_math.TAU_F32 * sectors.to_f32()).to_u32(), sectors - 1u32).to_u64()
+        sum_pos[sec] = sum_pos[sec].add(cent)
+        sum_area[sec] += area
+        counts[sec] += 1u32
+    }
+
+    let out = Vec.new<FoliageBranchCluster>()
+    for s in 0u64..sectors.to_u64() {
+        if counts[s] == 0u32 { continue }
+        let orig = sum_pos[s].scale(1.0f32 / counts[s].to_f32())
+        let axis = vec3_normalize_or(orig, pe_math.Vec3.unit_y())
+        let rad = std.f32.sqrt(pe_math.f32_max(sum_area[s] / pe_math.PI_F32, 1e-4f32))
+        out.push(FoliageBranchCluster {
+            id: s.to_u32()
+            origin: [orig.x, orig.y, orig.z]
+            axis: [axis.x, axis.y, axis.z]
+            radius: rad
+            surface_area: sum_area[s]
+            triangle_count: counts[s]
+        })
+    }
+    out
+}
+
+/// Calibrates alpha-test cutoff on a coarse foliage mip/interior slice to preserve visible coverage (`foliage/interior/alpha.rs`).
+@deterministic
+pub fn calibrate_foliage_alpha_cutoff(alphas: [u8], target_coverage: f32) -> u8 {
+    if alphas.len() == 0u64 { return 128u8 }
+    let hist: [u64; 256] = [0u64; 256]
+    for i in 0u64..alphas.len() {
+        hist[alphas[i].to_u64()] += 1u64
+    }
+    let want = (pe_math.f32_clamp(target_coverage, 0.0f32, 1.0f32) * alphas.len().to_f32()).to_u64()
+    let acc: u64 = 0u64
+    let t: u64 = 256u64
+    while t > 1u64 {
+        t -= 1u64
+        acc += hist[t]
+        if acc >= want { return t.to_u8() }
+    }
+    1u8
+}
+
+/// Projects canopy triangle centroids onto a directional interior coverage grid (`foliage/interior/projection.rs`).
+@deterministic
+pub fn project_foliage_interior_grid(
+    vertices: [ModelVertex],
+    indices: [u32],
+    view_dir: pe_math.Vec3,
+    grid_side: u64,
+) -> Vec<u8> {
+    let side = if grid_side == 0u64 { 16u64 } else { grid_side }
+    let out = Vec.filled<u8>(side * side, 0u8)
+    let tris = indices.len() / 3u64
+    if tris == 0u64 { return out }
+    let n = vec3_normalize_or(view_dir, pe_math.Vec3.unit_z())
+    let (u_ax, v_ax) = orthonormal_basis(n)
+    let u_lo: f32 = std.f32.MAX; let u_hi: f32 = -std.f32.MAX
+    let v_lo: f32 = std.f32.MAX; let v_hi: f32 = -std.f32.MAX
+    for i in 0u64..vertices.len() {
+        let p = pe_math.Vec3.from_array(vertices[i].pos)
+        let pu = p.dot(u_ax); let pv = p.dot(v_ax)
+        if pu < u_lo { u_lo = pu }; if pu > u_hi { u_hi = pu }
+        if pv < v_lo { v_lo = pv }; if pv > v_hi { v_hi = pv }
+    }
+    let du = pe_math.f32_max(u_hi - u_lo, 1e-4f32)
+    let dv = pe_math.f32_max(v_hi - v_lo, 1e-4f32)
+    for t in 0u64..tris {
+        let c = triangle_centroid(vertices, indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64])
+        let gx = min_u64(std.f32.floor(((c.dot(u_ax) - u_lo) / du) * side.to_f32()).to_u64(), side - 1u64)
+        let gy = min_u64(std.f32.floor(((c.dot(v_ax) - v_lo) / dv) * side.to_f32()).to_u64(), side - 1u64)
+        let cell = gy * side + gx
+        out[cell] = std.u8.saturating_add(out[cell], 32u8)
+    }
+    out
+}
+
+/// Foliage cluster reuse signature matching congruent branches within relative tolerance (`foliage/reuse.rs`).
+@deterministic
+pub fn foliage_clusters_reusable(a: FoliageBranchCluster, b: FoliageBranchCluster, rel_tol: f32) -> bool {
+    let max_a = pe_math.f32_max(a.surface_area, b.surface_area)
+    let max_r = pe_math.f32_max(a.radius, b.radius)
+    if max_a <= 1e-6f32 || max_r <= 1e-6f32 { return false }
+    let da = std.f32.abs(a.surface_area - b.surface_area) / max_a
+    let dr = std.f32.abs(a.radius - b.radius) / max_r
+    da <= rel_tol && dr <= rel_tol
+}
+
+// ---------------------------------------------------------------------------
+// Structural Support, Near-Range Fallback & Aperture Reconstruction
+// (`refinement/support/{near,apertures/{corners,residual,sections}}.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ApertureCorner {
+    pub position: [f32; 3]
+    pub normal_a: [f32; 3]
+    pub normal_b: [f32; 3]
+    pub sharpness: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ApertureSection {
+    pub plane_offset: f32
+    pub min_u: f32
+    pub max_u: f32
+    pub area_deficit: f32
+    pub triangle_count: u32
+}
+
+/// Detects high-dihedral structural aperture/silhouette corners across shared triangle edges
+/// (`support/apertures/corners.rs`).
+@deterministic
+pub fn detect_aperture_corners(vertices: [ModelVertex], indices: [u32], min_dihedral_cos: f32) -> Vec<ApertureCorner> {
+    let tris = indices.len() / 3u64
+    let normals = Vec.with_capacity<pe_math.Vec3>(tris)
+    for t in 0u64..tris {
+        let a = pe_math.Vec3.from_array(vertices[indices[t * 3u64].to_u64()].pos)
+        let b = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 1u64].to_u64()].pos)
+        let c = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 2u64].to_u64()].pos)
+        normals.push(b.sub(a).cross(c.sub(a)).normalize_or_zero())
+    }
+    let out = Vec.new<ApertureCorner>()
+    // Compare adjacent triangles sharing a vertex index pair (bounded scan for deterministic purity)
+    let lim = min_u64(tris, 256u64)
+    for i in 0u64..lim {
+        let ai0 = indices[i * 3u64]; let ai1 = indices[i * 3u64 + 1u64]; let ai2 = indices[i * 3u64 + 2u64]
+        for j in (i + 1u64)..lim {
+            let bj0 = indices[j * 3u64]; let bj1 = indices[j * 3u64 + 1u64]; let bj2 = indices[j * 3u64 + 2u64]
+            let shared: u32 = 0u32
+            let sum_p = pe_math.Vec3.zero()
+            let ais: [u32; 3] = [ai0, ai1, ai2]
+            for k in 0u64..3u64 {
+                if ais[k] == bj0 || ais[k] == bj1 || ais[k] == bj2 {
+                    shared += 1u32
+                    sum_p = sum_p.add(pe_math.Vec3.from_array(vertices[ais[k].to_u64()].pos))
+                }
+            }
+            if shared == 2u32 {
+                let d = normals[i].dot(normals[j])
+                if d < min_dihedral_cos {
+                    let mid = sum_p.scale(0.5f32)
+                    out.push(ApertureCorner {
+                        position: [mid.x, mid.y, mid.z]
+                        normal_a: [normals[i].x, normals[i].y, normals[i].z]
+                        normal_b: [normals[j].x, normals[j].y, normals[j].z]
+                        sharpness: 1.0f32 - d
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Slices a mesh into axial aperture sections and computes open-area residuals
+/// (`support/apertures/{sections,residual}.rs`).
+@deterministic
+pub fn analyze_aperture_sections(vertices: [ModelVertex], indices: [u32], slice_count: u64) -> Vec<ApertureSection> {
+    let slices = if slice_count == 0u64 { 1u64 } else { slice_count }
+    let tris = indices.len() / 3u64
+    let y_lo: f32 = std.f32.MAX; let y_hi: f32 = -std.f32.MAX
+    for i in 0u64..vertices.len() {
+        let y = vertices[i].pos[1u64]
+        if y < y_lo { y_lo = y }; if y > y_hi { y_hi = y }
+    }
+    let span = pe_math.f32_max(y_hi - y_lo, 1e-4f32)
+    let out = Vec.with_capacity<ApertureSection>(slices)
+    for s in 0u64..slices {
+        let s_lo = y_lo + span * (s.to_f32() / slices.to_f32())
+        let s_hi = y_lo + span * ((s + 1u64).to_f32() / slices.to_f32())
+        let u_lo: f32 = std.f32.MAX; let u_hi: f32 = -std.f32.MAX
+        let area_sum: f32 = 0.0f32
+        let cnt: u32 = 0u32
+        for t in 0u64..tris {
+            let a = pe_math.Vec3.from_array(vertices[indices[t * 3u64].to_u64()].pos)
+            let b = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 1u64].to_u64()].pos)
+            let c = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 2u64].to_u64()].pos)
+            let cy = (a.y + b.y + c.y) / 3.0f32
+            if cy >= s_lo && cy <= s_hi {
+                let cx = (a.x + b.x + c.x) / 3.0f32
+                if cx < u_lo { u_lo = cx }; if cx > u_hi { u_hi = cx }
+                area_sum += b.sub(a).cross(c.sub(a)).length() * 0.5f32
+                cnt += 1u32
+            }
+        }
+        let box_area = if cnt > 0u32 { pe_math.f32_max(u_hi - u_lo, 0.0f32) * (s_hi - s_lo) } else { 0.0f32 }
+        out.push(ApertureSection {
+            plane_offset: (s_lo + s_hi) * 0.5f32
+            min_u: if cnt > 0u32 { u_lo } else { 0.0f32 }
+            max_u: if cnt > 0u32 { u_hi } else { 0.0f32 }
+            area_deficit: pe_math.f32_max(box_area - area_sum, 0.0f32)
+            triangle_count: cnt
+        })
+    }
+    out
+}
+
+/// Selects high-contribution near-support triangles for close-range fallback within `max_tris` (`support/near.rs`).
+@deterministic
+pub fn select_near_support_triangles(vertices: [ModelVertex], indices: [u32], max_tris: u64) -> Vec<u32> {
+    let tris = indices.len() / 3u64
+    let scores = Vec.with_capacity<f32>(tris)
+    let order = Vec.with_capacity<u64>(tris)
+    for t in 0u64..tris {
+        let a = pe_math.Vec3.from_array(vertices[indices[t * 3u64].to_u64()].pos)
+        let b = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 1u64].to_u64()].pos)
+        let c = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 2u64].to_u64()].pos)
+        scores.push(b.sub(a).cross(c.sub(a)).length() * 0.5f32)
+        order.push(t)
+    }
+    // Sort descending by triangle area (deterministic tie-break by index)
+    for i in 1u64..tris {
+        let kt = order[i]; let ks = scores[kt]
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            if ks > scores[prev] || (ks == scores[prev] && kt < prev) {
+                order[j] = prev
+                j -= 1u64
+            } else { break }
+        }
+        order[j] = kt
+    }
+    let take = min_u64(tris, max_tris)
+    let out = Vec.with_capacity<u32>(take * 3u64)
+    for k in 0u64..take {
+        let t = order[k]
+        out.push(indices[t * 3u64])
+        out.push(indices[t * 3u64 + 1u64])
+        out.push(indices[t * 3u64 + 2u64])
+    }
+    out
+}

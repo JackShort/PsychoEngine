@@ -1,0 +1,563 @@
+/// Binary VFX Plan (`vfx.plan/2` through `vfx.plan/5`) shared by cooker and fixed-tick runtime.
+/// 1:1 port of `plugins/vfx/src/plan.rs` (`f51dca77f`) with exact LE binary encoding lockstep
+/// (`Plan.encode_bytes()` matches Rust `Plan::encoded()` byte-for-byte!).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+pub const PLAN_MAGIC: u32        = 0x3258_4656u32 // "VFX2"
+pub const PLAN_LIGHT_MAGIC: u32  = 0x3358_4656u32 // "VFX3"
+pub const PLAN_EVENT_MAGIC: u32  = 0x3458_4656u32 // "VFX4"
+pub const PLAN_CHOICE_MAGIC: u32 = 0x3558_4656u32 // "VFX5"
+
+pub const KIND_CURVE: u32          = 6u32
+pub const KIND_GRADIENT: u32       = 7u32
+pub const KIND_SPLINE: u32         = 8u32
+pub const KIND_MASK: u32           = 9u32
+pub const KIND_MESH: u32           = 10u32
+pub const KIND_VECTOR_FIELD: u32   = 11u32
+pub const KIND_DISTANCE_FIELD: u32 = 12u32
+
+pub const PLAN_LABELS: u64 = 16u64 * 256u64
+
+@deterministic
+@inline
+pub fn kind_is_named(kind: u32) -> bool {
+    kind == 3u32 || (kind >= KIND_CURVE && kind <= KIND_DISTANCE_FIELD)
+}
+
+pub const MODULE_EVENT: u32 = 4u32
+pub const NATIVE_LIGHT: u32 = 1u32 << 7u32
+pub const NATIVE_DRAW: u32  = 1u32 << 29u32
+pub const LAMP_CAPACITY: u64 = 1024u64
+pub const FLAG_PRESENTATION: u32 = 1u32 << 1u32
+pub const FLAG_VISUAL_GRID: u32  = 1u32 << 19u32
+pub const FLAG_FIXED_SEED: u32    = 1u32 << 3u32
+pub const FLAG_FIXED_QUALITY: u32 = 1u32 << 4u32
+
+// Collision qualifiers
+pub const COLL_SCENE: u32        = 1u32 << 7u32
+pub const COLL_SDF: u32          = 1u32 << 8u32
+pub const COLL_SENSORS: u32      = 1u32 << 9u32
+pub const COLL_IGNORE_OWNER: u32 = 1u32 << 10u32
+pub const COLL_GRID_SHIFT: u32   = 11u32
+pub const COLL_LIMIT_SHIFT: u32  = 16u32
+pub const COLL_PLANE_FALLBACK: u32 = 1u32 << 6u32
+
+pub const PLAN_EMITTERS: u64 = 16u64
+pub const PLAN_SLOTS: u64    = 2048u64
+pub const PLAN_MAX_SLOTS: u32 = SAFE_MAX_U32
+pub const PLAN_PROGRAMS: u64 = 32u64
+pub const PLAN_CURVES: u64   = 128u64
+
+// Module opcodes
+pub const OP_GRAVITY: u32          = 1u32
+pub const OP_COLLIDE: u32          = 2u32
+pub const OP_OPACITY: u32          = 3u32
+pub const OP_SIZE: u32             = 4u32
+pub const OP_COLOR: u32            = 5u32
+pub const OP_DRAG: u32             = 6u32
+pub const OP_LIMIT: u32            = 7u32
+pub const OP_ATTRACT: u32          = 8u32
+pub const OP_VORTEX: u32           = 9u32
+pub const OP_NOISE: u32            = 10u32
+pub const OP_WIND: u32             = 11u32
+pub const OP_STRETCH: u32          = 12u32
+pub const OP_CUSTOM: u32           = 13u32
+pub const OP_ORBIT: u32            = 14u32
+pub const OP_FOLLOW: u32           = 15u32
+pub const OP_FIELD: u32            = 16u32
+pub const OP_DRAG_CURVE: u32       = 17u32
+pub const OP_ROTATION: u32         = 18u32
+pub const OP_TEMPERATURE: u32      = 19u32
+pub const OP_BIRTH: u32            = 20u32
+pub const OP_RESPONSE: u32         = 21u32
+pub const OP_INSTANCE_GRAVITY: u32 = 22u32
+pub const OP_INSTANCE_ATTRACT: u32 = 23u32
+pub const OP_INSTANCE_VORTEX: u32  = 24u32
+pub const OP_INSTANCE_ORBIT: u32   = 25u32
+
+@deterministic
+@inline
+pub fn op_is_initializer(op: u32) -> bool {
+    op == OP_BIRTH || op == OP_RESPONSE
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanSignal {
+    pub key: u32
+    pub step: u32
+    pub lane: u32
+    pub falling: u32
+    pub threshold: f32
+    pub copy: [u32; 4]
+}
+
+pub fn PlanSignal.default() -> PlanSignal {
+    PlanSignal { key: 0u32, step: 0u32, lane: 0u32, falling: 0u32, threshold: 0.0f32, copy: [0u32; 4] }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NativeLight {
+    pub lumens: f32
+    pub radius: f32
+    pub scattering: f32
+    pub priority: u32
+}
+
+pub fn NativeLight.default() -> NativeLight {
+    NativeLight { lumens: 0.0f32, radius: 0.0f32, scattering: 0.0f32, priority: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanParam {
+    pub key: u32
+    pub default_val: [f32; 4]
+    pub min: [f32; 4]
+    pub max: [f32; 4]
+    pub smooth: f32
+    pub kind: u32
+    pub binding: u32
+}
+
+pub fn PlanParam.default() -> PlanParam {
+    PlanParam {
+        key: 0u32
+        default_val: [0.0f32; 4]
+        min: [0.0f32; 4]
+        max: [0.0f32; 4]
+        smooth: 0.0f32
+        kind: 0u32
+        binding: 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanModule {
+    pub op: u32
+    pub a: [f32; 4]
+    pub b: [f32; 4]
+    pub mode: u32
+    pub param: u32
+    pub curve: u32
+}
+
+pub fn PlanModule.default() -> PlanModule {
+    PlanModule { op: 0u32, a: [0.0f32; 4], b: [0.0f32; 4], mode: 0u32, param: 0u32, curve: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanCurve {
+    pub count: u32
+    pub mode: u32
+    pub x: [f32; 16]
+    pub y: [[f32; 4]; 16]
+}
+
+pub fn PlanCurve.default() -> PlanCurve {
+    PlanCurve {
+        count: 0u32
+        mode: 0u32
+        x: [0.0f32; 16]
+        y: [[0.0f32; 4]; 16]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanEvent {
+    pub on: u32
+    pub target: u32
+    pub count: u32
+    pub inherit: f32
+    pub flags: u32
+}
+
+pub fn PlanEvent.default() -> PlanEvent {
+    PlanEvent { on: 0u32, target: 0u32, count: 0u32, inherit: 0.0f32, flags: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanEmitter {
+    pub key: u32
+    pub first: u32
+    pub capacity: u32
+    pub flags: u32
+    pub start: u32
+    pub duration: u32
+    pub period: u32
+    pub rate: f32
+    pub rate_param: u32
+    pub per_metre: f32
+    pub teleport: f32
+    pub inherit: f32
+    pub burst_count: u32
+    pub bursts: [[u32; 2]; 8]
+    pub shape: u32
+    pub a: [f32; 3]
+    pub b: [f32; 3]
+    pub radius: f32
+    pub point_count: u32
+    pub shape_scale: f32
+    pub shape_scale_param: u32
+    pub soft_fade_distance: f32
+    pub life: f32
+    pub velocity: [f32; 3]
+    pub spread: [f32; 3]
+    pub tint: [f32; 4]
+    pub width: f32
+    pub stretch: f32
+    pub render: u32
+    pub width_param: u32
+    pub tint_param: u32
+    pub attributes: [f32; 4]
+    pub modules: [PlanModule; 16]
+    pub module_count: u32
+    pub events: [PlanEvent; 8]
+    pub event_count: u32
+}
+
+pub fn PlanEmitter.default() -> PlanEmitter {
+    PlanEmitter {
+        key: 0u32, first: 0u32, capacity: 0u32, flags: 0u32,
+        start: 0u32, duration: 0u32, period: 0u32,
+        rate: 0.0f32, rate_param: 0u32, per_metre: 0.0f32, teleport: 0.0f32, inherit: 0.0f32,
+        burst_count: 0u32, bursts: [[0u32; 2]; 8],
+        shape: 0u32, a: [0.0f32; 3], b: [0.0f32; 3], radius: 0.0f32, point_count: 0u32,
+        shape_scale: 0.0f32, shape_scale_param: 0u32, soft_fade_distance: 0.0f32,
+        life: 0.0f32, velocity: [0.0f32; 3], spread: [0.0f32; 3], tint: [0.0f32; 4],
+        width: 0.0f32, stretch: 0.0f32, render: 0u32, width_param: 0u32, tint_param: 0u32,
+        attributes: [0.0f32; 4],
+        modules: [PlanModule.default(); 16], module_count: 0u32,
+        events: [PlanEvent.default(); 8], event_count: 0u32,
+    }
+}
+
+/// V5 choice side-table (heap-backed vectors to keep `Plan` stack footprint tiny).
+pub struct PlanChoices {
+    pub shapes: [u32; 16]
+    pub curves: Vec<u32>       // len 128
+    pub fields: Vec<u32>       // len 16 * 32 = 512 (row-major [ei * 32 + pt])
+    pub ranges: [[u32; 2]; 16]
+    pub used: u32
+    pub labels: Vec<[u32; 3]>  // len PLAN_LABELS (4096)
+}
+
+pub fn PlanChoices.default() -> PlanChoices {
+    PlanChoices {
+        shapes: [0u32; 16]
+        curves: Vec.filled<u32>(PLAN_CURVES, 0u32)
+        fields: Vec.filled<u32>(PLAN_EMITTERS * 32u64, 0u32)
+        ranges: [[0u32; 2]; 16]
+        used: 0u32
+        labels: Vec.filled<[u32; 3]>(PLAN_LABELS, [0u32; 3])
+    }
+}
+
+pub fn PlanChoices.duplicate(c: PlanChoices) -> PlanChoices {
+    let cv = Vec.with_capacity<u32>(c.curves.len())
+    for i in 0u64..c.curves.len() { cv.push(c.curves[i]) }
+    let fv = Vec.with_capacity<u32>(c.fields.len())
+    for i in 0u64..c.fields.len() { fv.push(c.fields[i]) }
+    let lv = Vec.with_capacity<[u32; 3]>(c.labels.len())
+    for i in 0u64..c.labels.len() { lv.push(c.labels[i]) }
+    PlanChoices {
+        shapes: c.shapes, curves: move cv, fields: move fv,
+        ranges: c.ranges, used: c.used, labels: move lv,
+    }
+}
+
+/// Complete compiled VFX Plan (`vfx.plan/2..5`), heap-backed for compact stack frames on Native & Wasm32.
+pub struct Plan {
+    pub magic: u32
+    pub seed: u32
+    pub key: u32
+    pub flags: u32
+    pub emitter_count: u32
+    pub param_count: u32
+    pub program_count: u32
+    pub curve_count: u32
+    pub params: [PlanParam; 16]
+    pub emitters: Vec<PlanEmitter>  // len 16
+    pub programs: Vec<VirProgram>   // len 32
+    pub curves: Vec<PlanCurve>      // len 128
+    pub points: Vec<[f32; 4]>       // len 16 * 32 = 512 (row-major [ei * 32 + j])
+    pub members: [u32; 16]
+    pub emitter_salts: [u32; 16]
+    pub member_seeds: [u32; 16]
+    pub param_members: [u32; 16]
+    pub lights: [NativeLight; 16]
+    pub signals: Vec<PlanSignal>    // len 16 * 8 = 128 (row-major [ei * 8 + j])
+    pub choices: PlanChoices
+}
+
+pub fn Plan.default() -> Plan {
+    let progs = Vec.with_capacity<VirProgram>(PLAN_PROGRAMS)
+    for _ in 0u64..PLAN_PROGRAMS { progs.push(VirProgram.default()) }
+    Plan {
+        magic: 0u32, seed: 0u32, key: 0u32, flags: 0u32,
+        emitter_count: 0u32, param_count: 0u32, program_count: 0u32, curve_count: 0u32,
+        params: [PlanParam.default(); 16]
+        emitters: Vec.filled<PlanEmitter>(PLAN_EMITTERS, PlanEmitter.default())
+        programs: move progs
+        curves: Vec.filled<PlanCurve>(PLAN_CURVES, PlanCurve.default())
+        points: Vec.filled<[f32; 4]>(PLAN_EMITTERS * 32u64, [0.0f32; 4])
+        members: [0u32; 16]
+        emitter_salts: [0u32; 16]
+        member_seeds: [0u32; 16]
+        param_members: [0u32; 16]
+        lights: [NativeLight.default(); 16]
+        signals: Vec.filled<PlanSignal>(PLAN_EMITTERS * 8u64, PlanSignal.default())
+        choices: PlanChoices.default()
+    }
+}
+
+pub fn Plan.duplicate(p: Plan) -> Plan {
+    let ems = Vec.with_capacity<PlanEmitter>(p.emitters.len())
+    for i in 0u64..p.emitters.len() { ems.push(p.emitters[i]) }
+    let progs = Vec.with_capacity<VirProgram>(p.programs.len())
+    for i in 0u64..p.programs.len() { progs.push(p.programs[i].duplicate()) }
+    let crvs = Vec.with_capacity<PlanCurve>(p.curves.len())
+    for i in 0u64..p.curves.len() { crvs.push(p.curves[i]) }
+    let pts = Vec.with_capacity<[f32; 4]>(p.points.len())
+    for i in 0u64..p.points.len() { pts.push(p.points[i]) }
+    let sigs = Vec.with_capacity<PlanSignal>(p.signals.len())
+    for i in 0u64..p.signals.len() { sigs.push(p.signals[i]) }
+    Plan {
+        magic: p.magic, seed: p.seed, key: p.key, flags: p.flags,
+        emitter_count: p.emitter_count, param_count: p.param_count,
+        program_count: p.program_count, curve_count: p.curve_count,
+        params: p.params, emitters: move ems, programs: move progs,
+        curves: move crvs, points: move pts,
+        members: p.members, emitter_salts: p.emitter_salts,
+        member_seeds: p.member_seeds, param_members: p.param_members,
+        lights: p.lights, signals: move sigs, choices: p.choices.duplicate(),
+    }
+}
+
+@deterministic
+pub fn Plan.total_slots(p: Plan) -> u32 {
+    let ec = if p.emitter_count.to_u64() < PLAN_EMITTERS { p.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    let mx: u32 = 0u32
+    for i in 0u64..ec {
+        let e = p.emitters[i]
+        let end: u64 = e.first.to_u64() + e.capacity.to_u64()
+        let sat: u32 = if end > 0xffff_ffffu64 { 0xffff_ffffu32 } else { end.to_u32() }
+        if sat > mx { mx = sat }
+    }
+    mx
+}
+
+@deterministic
+pub fn Plan.visual_owner(p: Plan, member: u32) -> u32 {
+    let ec = if p.emitter_count.to_u64() < PLAN_EMITTERS { p.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    for i in 0u64..ec {
+        if p.members[i] == member { return i.to_u32() + 1u32 }
+    }
+    0u32
+}
+
+@deterministic
+pub fn Plan.names_slice(p: Plan, i: u64) -> [[u32; 3]] {
+    if p.magic != PLAN_CHOICE_MAGIC || i >= 16u64 {
+        return p.choices.labels.view_of()[0u64..0u64]
+    }
+    let first = p.choices.ranges[i][0u64].to_u64()
+    let n = p.choices.ranges[i][1u64].to_u64()
+    let end = first + n
+    if end > p.choices.labels.len() { return p.choices.labels.view_of()[0u64..0u64] }
+    p.choices.labels.view_of()[first..end]
+}
+
+@deterministic
+pub fn Plan.has_events(p: Plan) -> bool {
+    if p.magic == PLAN_EVENT_MAGIC { return true }
+    if p.magic == PLAN_CHOICE_MAGIC {
+        for i in 0u64..p.signals.len() {
+            if p.signals[i].key != 0u32 { return true }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn Plan.has_lights(p: Plan) -> bool {
+    if p.magic == PLAN_LIGHT_MAGIC { return true }
+    if p.magic == PLAN_EVENT_MAGIC || p.magic == PLAN_CHOICE_MAGIC {
+        for i in 0u64..16u64 {
+            if p.lights[i].radius > 0.0f32 { return true }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn Plan.version(p: Plan) -> u32 {
+    if p.magic == PLAN_MAGIC { return 2u32 }
+    if p.magic == PLAN_LIGHT_MAGIC { return 3u32 }
+    if p.magic == PLAN_EVENT_MAGIC { return 4u32 }
+    if p.magic == PLAN_CHOICE_MAGIC { return 5u32 }
+    0u32
+}
+
+/// Exact little-endian wire encoding matching Rust `#[repr(C)] Plan::encoded()` byte-for-byte!
+pub fn Plan.encode_bytes(p: Plan) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(200_000u64)
+    push_u32_le(mut out, p.magic)
+    push_u32_le(mut out, p.seed)
+    push_u32_le(mut out, p.key)
+    push_u32_le(mut out, p.flags)
+    push_u32_le(mut out, p.emitter_count)
+    push_u32_le(mut out, p.param_count)
+    push_u32_le(mut out, p.program_count)
+    push_u32_le(mut out, p.curve_count)
+
+    // params: [Param; 16]
+    for i in 0u64..16u64 {
+        let pm = p.params[i]
+        push_u32_le(mut out, pm.key)
+        for k in 0u64..4u64 { push_f32_raw_le(mut out, pm.default_val[k]) }
+        for k in 0u64..4u64 { push_f32_raw_le(mut out, pm.min[k]) }
+        for k in 0u64..4u64 { push_f32_raw_le(mut out, pm.max[k]) }
+        push_f32_raw_le(mut out, pm.smooth)
+        push_u32_le(mut out, pm.kind)
+        push_u32_le(mut out, pm.binding)
+    }
+
+    // emitters: [Emitter; 16]
+    for i in 0u64..16u64 {
+        let e = p.emitters[i]
+        push_u32_le(mut out, e.key)
+        push_u32_le(mut out, e.first)
+        push_u32_le(mut out, e.capacity)
+        push_u32_le(mut out, e.flags)
+        push_u32_le(mut out, e.start)
+        push_u32_le(mut out, e.duration)
+        push_u32_le(mut out, e.period)
+        push_f32_raw_le(mut out, e.rate)
+        push_u32_le(mut out, e.rate_param)
+        push_f32_raw_le(mut out, e.per_metre)
+        push_f32_raw_le(mut out, e.teleport)
+        push_f32_raw_le(mut out, e.inherit)
+        push_u32_le(mut out, e.burst_count)
+        for j in 0u64..8u64 {
+            push_u32_le(mut out, e.bursts[j][0u64])
+            push_u32_le(mut out, e.bursts[j][1u64])
+        }
+        push_u32_le(mut out, e.shape)
+        for k in 0u64..3u64 { push_f32_raw_le(mut out, e.a[k]) }
+        for k in 0u64..3u64 { push_f32_raw_le(mut out, e.b[k]) }
+        push_f32_raw_le(mut out, e.radius)
+        push_u32_le(mut out, e.point_count)
+        push_f32_raw_le(mut out, e.shape_scale)
+        push_u32_le(mut out, e.shape_scale_param)
+        push_f32_raw_le(mut out, e.soft_fade_distance)
+        push_f32_raw_le(mut out, e.life)
+        for k in 0u64..3u64 { push_f32_raw_le(mut out, e.velocity[k]) }
+        for k in 0u64..3u64 { push_f32_raw_le(mut out, e.spread[k]) }
+        for k in 0u64..4u64 { push_f32_raw_le(mut out, e.tint[k]) }
+        push_f32_raw_le(mut out, e.width)
+        push_f32_raw_le(mut out, e.stretch)
+        push_u32_le(mut out, e.render)
+        push_u32_le(mut out, e.width_param)
+        push_u32_le(mut out, e.tint_param)
+        for k in 0u64..4u64 { push_f32_raw_le(mut out, e.attributes[k]) }
+        for m_i in 0u64..16u64 {
+            let m = e.modules[m_i]
+            push_u32_le(mut out, m.op)
+            for k in 0u64..4u64 { push_f32_raw_le(mut out, m.a[k]) }
+            for k in 0u64..4u64 { push_f32_raw_le(mut out, m.b[k]) }
+            push_u32_le(mut out, m.mode)
+            push_u32_le(mut out, m.param)
+            push_u32_le(mut out, m.curve)
+        }
+        push_u32_le(mut out, e.module_count)
+        for ev_i in 0u64..8u64 {
+            let ev = e.events[ev_i]
+            push_u32_le(mut out, ev.on)
+            push_u32_le(mut out, ev.target)
+            push_u32_le(mut out, ev.count)
+            push_f32_raw_le(mut out, ev.inherit)
+            push_u32_le(mut out, ev.flags)
+        }
+        push_u32_le(mut out, e.event_count)
+    }
+
+    // programs: [Program; 32]
+    for i in 0u64..PLAN_PROGRAMS {
+        let w = p.programs[i].words.view_of()
+        for k in 0u64..VIR_WORDS { push_u32_le(mut out, w[k]) }
+    }
+
+    // curves: [Curve; 128]
+    for i in 0u64..PLAN_CURVES {
+        let c = p.curves[i]
+        push_u32_le(mut out, c.count)
+        push_u32_le(mut out, c.mode)
+        for k in 0u64..16u64 { push_f32_raw_le(mut out, c.x[k]) }
+        for k in 0u64..16u64 {
+            for l in 0u64..4u64 { push_f32_raw_le(mut out, c.y[k][l]) }
+        }
+    }
+
+    // points: [[Vec4; 32]; 16]
+    for i in 0u64..(PLAN_EMITTERS * 32u64) {
+        let pt = p.points[i]
+        for k in 0u64..4u64 { push_f32_raw_le(mut out, pt[k]) }
+    }
+
+    // members, emitter_salts, member_seeds, param_members
+    for i in 0u64..16u64 { push_u32_le(mut out, p.members[i]) }
+    for i in 0u64..16u64 { push_u32_le(mut out, p.emitter_salts[i]) }
+    for i in 0u64..16u64 { push_u32_le(mut out, p.member_seeds[i]) }
+    for i in 0u64..16u64 { push_u32_le(mut out, p.param_members[i]) }
+
+    if p.magic == PLAN_MAGIC { return out }
+
+    // lights: [NativeLight; 16]
+    for i in 0u64..16u64 {
+        let l = p.lights[i]
+        push_f32_raw_le(mut out, l.lumens)
+        push_f32_raw_le(mut out, l.radius)
+        push_f32_raw_le(mut out, l.scattering)
+        push_u32_le(mut out, l.priority)
+    }
+    if p.magic == PLAN_LIGHT_MAGIC { return out }
+
+    // signals: [[Signal; 8]; 16]
+    for i in 0u64..(PLAN_EMITTERS * 8u64) {
+        let sg = p.signals[i]
+        push_u32_le(mut out, sg.key)
+        push_u32_le(mut out, sg.step)
+        push_u32_le(mut out, sg.lane)
+        push_u32_le(mut out, sg.falling)
+        push_f32_raw_le(mut out, sg.threshold)
+        for k in 0u64..4u64 { push_u32_le(mut out, sg.copy[k]) }
+    }
+    if p.magic == PLAN_EVENT_MAGIC { return out }
+
+    // choices (v5)
+    for i in 0u64..16u64 { push_u32_le(mut out, p.choices.shapes[i]) }
+    for i in 0u64..PLAN_CURVES { push_u32_le(mut out, p.choices.curves[i]) }
+    for i in 0u64..(PLAN_EMITTERS * 32u64) { push_u32_le(mut out, p.choices.fields[i]) }
+    for i in 0u64..16u64 {
+        push_u32_le(mut out, p.choices.ranges[i][0u64])
+        push_u32_le(mut out, p.choices.ranges[i][1u64])
+    }
+    push_u32_le(mut out, p.choices.used)
+    let used_n = if p.magic == PLAN_CHOICE_MAGIC {
+        let u = p.choices.used.to_u64()
+        if u < PLAN_LABELS { u } else { PLAN_LABELS }
+    } else {
+        PLAN_LABELS
+    }
+    for i in 0u64..used_n {
+        let lbl = p.choices.labels[i]
+        push_u32_le(mut out, lbl[0u64])
+        push_u32_le(mut out, lbl[1u64])
+        push_u32_le(mut out, lbl[2u64])
+    }
+    out
+}
+
+pub fn Plan.encoded_len(p: Plan) -> u64 {
+    p.encode_bytes().len()
+}

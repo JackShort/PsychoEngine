@@ -3,7 +3,7 @@
 // Checks `local-floor`, stereo rendering, 6DoF controller/hand input, haptics,
 // keeping VR alive across pause via the curved diegetic 3D panel, and laser-
 // pointer clicking Resume inside VR without keyboard or mouse.
-// REPORT names the folder scripts/author.py wrote (tests/fixtures/split.psy).
+// REPORT names the folder scripts/author.py wrote (tests/fixtures/split.venom).
 import {exercise} from '../plugins/device.mjs'
 
 function simulate(){

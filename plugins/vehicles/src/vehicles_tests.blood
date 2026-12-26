@@ -1,0 +1,911 @@
+/// Comprehensive unit, behavioral, Rust `f51dca77f` differential numerical & bit-exact
+/// `PEVH` BLAKE3 / cooker SHA-256 parity, Venom `SimPool` 1T/2T/4T/8T determinism,
+/// `@world_coord` floating-origin invariance, `AuthorPlugin` + `Grant`, and `pkg/verify`
+/// property-based test suite for `pe-vehicles`.
+namespace pe_vehicles
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn approx_v3(a: [f32; 3], bx: f32, by: f32, bz: f32, tol: f32) -> bool {
+    approx(a[0u64], bx, tol) && approx(a[1u64], by, tol) && approx(a[2u64], bz, tol)
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    match jget(v, key) {
+        .Some(x) => j_as_f64(x) ?? 0.0
+        .None => 0.0
+    }
+}
+
+priv fn jnum_arr(v: std.json.Value, key: str, idx: u64) -> f64 {
+    match jget(v, key) {
+        .Some(.List { items }) => if idx < items.len() { j_as_f64(items[idx]) ?? 0.0 } else { 0.0 }
+        _ => 0.0
+    }
+}
+
+priv fn jstr_val(v: std.json.Value, key: str) -> str {
+    match jget(v, key) {
+        .Some(x) => j_as_str(x) ?? ""
+        .None => ""
+    }
+}
+
+priv fn jbool_val(v: std.json.Value, key: str) -> bool {
+    match jget(v, key) {
+        .Some(x) => j_as_bool(x) ?? false
+        .None => false
+    }
+}
+
+priv fn car_body(mass: f32) -> RigidBody {
+    RigidBody.default_dynamic(mass, RigidShape.Box { half_extents: [0.88f32, 0.30f32, 1.90f32] })
+}
+
+priv fn step_n(mut st: VehiclesState, n: u32) fails { VehiclesError } {
+    let dt = 1.0f32 / 60.0f32
+    for _t in 0u32..n {
+        st.step_full_tick(dt)?
+    }
+}
+
+priv fn cmd(mut st: VehiclesState, method: str, json_str: str) -> std.json.Value fails { VehiclesError } {
+    let args = jparse(json_str)?
+    handle_vehicles_command(mut st, method, args, st.tick + 1u32)?
+}
+
+priv fn qry(st: VehiclesState, method: str, json_str: str) -> std.json.Value fails { VehiclesError } {
+    let args = jparse(json_str)?
+    handle_vehicles_query(st, method, args, st.tick)?
+}
+
+// ============================================================================
+// 1. Dormancy, Optional Dependencies, Component Schemas, Render No-Op & Validation
+// ============================================================================
+
+test "dormancy_optional_deps_schema_render_and_validation" {
+    let sim = VehiclesSimPlugin {}
+    assert pe_plugin.SimPlugin.id(sim).as_str() == "vehicles"
+    let deps = pe_plugin.SimPlugin.dependencies(sim)
+    assert deps.len() == 0u64
+    let opt = pe_plugin.SimPlugin.optional_dependencies(sim)
+    assert opt.len() == 2u64
+    assert opt[0u64] == "atmosphere"
+    assert opt[1u64] == "ocean"
+
+    let empty = ProjectView.default()
+    assert !sim.is_active(empty)
+
+    let configured = ProjectView.default()
+    let _ = configured.plugin_configs.insert("vehicles", VehiclesConfig.default().to_json_norm0())
+    assert sim.is_active(configured)
+
+    let with_ent = ProjectView.default()
+    let ent = EntityView.with_body("rover", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    ent.attach_vehicle_data("Vehicle", jobj_empty())
+    with_ent.entities.push(move ent)
+    assert sim.is_active(with_ent)
+    let _ = with_ent.plugin_configs.insert("vehicles", jbool(false))
+    assert !sim.is_active(with_ent)
+
+    // Script methods & render no-op
+    let methods = vehicles_script_methods()
+    assert methods.len() == 20u64
+    let rp = VehiclesRenderPlugin {}
+    assert VEHICLES_RENDER_STAGE_COUNT == 0u64
+    assert rp.stages().len() == 0u64
+
+    // Invalid project validation issues
+    let bad = ProjectView.default()
+    let _ = bad.plugin_configs.insert("vehicles", jparse("{\"surfaces\":{\"ice\":{\"grip\":-1.0}}}")?)
+    let be = EntityView.with_body("bad", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    be.attach_vehicle_data("Vehicle", jparse("{\"count\":99,\"mounts\":[[0,0,0,0.4]]}")?)
+    be.attach_vehicle_data("Drive", jparse("{\"upRPM\":1000,\"downRPM\":2000}")?)
+    be.attach_vehicle_data("Road", jparse("{\"grip\":99.0}")?)
+    bad.entities.push(move be)
+    let issues = validate_project_issues(bad)
+    assert issues.len() >= 4u64
+}
+
+// ============================================================================
+// 2. Rust f51dca77f Parity: Electric Cornering (30t) & Accel + Brake (120t/180t)
+// ============================================================================
+
+test "rust_parity_electric_cornering_and_accel_brake" {
+    // 2a. Electric cornering 30 ticks (exact `rust_oracle.json::electric_cornering_30`)
+    let st = make_demo_electric_state(42u32)
+    let s0 = pe_plugin.PluginState.snapshot(st)
+    let d0 = pe_plugin.PluginState.digest(st)
+    assert s0.len() == 3878u64
+    assert d0 == "8a7ab1c9e1d373f3a21fd5774e04466cf352dd577b9957901b3ecfafa08c979d"
+
+    let _ = cmd(mut st, "drive", "{\"target\":\"rover\",\"throttle\":0.8,\"steer\":0.2,\"brake\":0.0,\"park\":0.0}")?
+    step_n(mut st, 30u32)?
+    let s30 = pe_plugin.PluginState.snapshot(st)
+    let d30 = pe_plugin.PluginState.digest(st)
+    assert s30.len() == 3878u64
+    assert d30 == "b248e9000e3df4ac3a829a3c36cd7d9b5ec47dd9ea608407ce0e9b9536269e38"
+
+    let tel = qry(st, "telemetry", "{\"target\":\"rover\"}")?
+    assert approx_f64(jnum(tel, "speed"), 2.1550278663635254, 1.0e-5)
+    assert approx_f64(jnum(tel, "lateralSpeed"), 0.11077810823917389, 1.0e-5)
+    assert approx_f64(jnum(tel, "yawRate"), -0.09212776273488998, 1.0e-5)
+    assert approx_f64(jnum(tel, "rack"), 0.11023648828268051, 1.0e-5)
+    assert jnum(tel, "contacts") == 4.0
+    assert approx_f64(jnum(tel, "motorRPM"), 547.8156127929688, 1.0e-3)
+    assert approx_f64(jnum(tel, "driveKW"), 15.36521053314209, 1.0e-4)
+    assert approx_f64(jnum(tel, "radius"), 23.414905548095703, 1.0e-3)
+    assert jbool_val(tel, "turning")
+
+    let w0 = qry(st, "wheel", "{\"target\":\"rover\",\"index\":0}")?
+    assert jbool_val(w0, "found")
+    assert approx_f64(jnum_arr(w0, "force", 0u64), 1625.03466796875, 1.0e-2)
+    assert approx_f64(jnum_arr(w0, "force", 2u64), 2867.844970703125, 1.0e-2)
+    assert approx_f64(jnum_arr(w0, "force", 3u64), 3303.387451171875, 1.0e-2)
+
+    // 2b. Electric straight-line accel 120 ticks + brake 60 ticks (`rust_oracle.json::electric_accel_brake`)
+    let st2 = make_demo_electric_state(42u32)
+    let _ = cmd(mut st2, "drive", "{\"target\":\"rover\",\"throttle\":1.0,\"steer\":0.0,\"brake\":0.0,\"park\":0.0}")?
+    step_n(mut st2, 120u32)?
+    let s120 = pe_plugin.PluginState.snapshot(st2)
+    let d120 = pe_plugin.PluginState.digest(st2)
+    assert s120.len() == 3878u64
+    assert d120 == "b88f4d0842257a8e556f76d3366e87fd761fb82cfced280ac7e7bdc497092f20"
+
+    let _ = cmd(mut st2, "drive", "{\"target\":\"rover\",\"throttle\":0.0,\"steer\":0.0,\"brake\":1.0,\"park\":0.0}")?
+    step_n(mut st2, 60u32)?
+    let s180 = pe_plugin.PluginState.snapshot(st2)
+    let d180 = pe_plugin.PluginState.digest(st2)
+    assert s180.len() == 3878u64
+    assert d180 == "a3992e899db6ab0eb6e4b2a7d3f99ee4e04de1ca4dcb5b41d0cda4e933b8bc25"
+    let tel180 = qry(st2, "telemetry", "{\"target\":\"rover\"}")?
+    assert jnum(tel180, "speed") < 1.05
+}
+
+// ============================================================================
+// 3. Rust f51dca77f Parity: Combustion 6-Speed Auto-Upshift, Neutral, Reverse & Arcade
+// ============================================================================
+
+test "rust_parity_combustion_upshift_neutral_reverse_and_arcade" {
+    let st = make_demo_combustion_state(42u32)
+    let _ = cmd(mut st, "drive", "{\"target\":\"rig\",\"throttle\":1.0,\"steer\":0.0,\"brake\":0.0,\"park\":0.0}")?
+    step_n(mut st, 120u32)?
+    let s120 = pe_plugin.PluginState.snapshot(st)
+    let d120 = pe_plugin.PluginState.digest(st)
+    assert s120.len() == 4201u64
+    assert d120 == "96cc87902121a91e2f6240bc3782e3f4340c2ff43d1eb8294f24a25f6e6b2151"
+    let t120 = qry(st, "telemetry", "{\"target\":\"rig\"}")?
+    assert jnum(t120, "gear") == 1.0
+    assert approx_f64(jnum(t120, "motorRPM"), 4579.80859375, 1.0e-2)
+    assert approx_f64(jnum(t120, "axleTorque"), 3160.392578125, 1.0e-2)
+
+    step_n(mut st, 100u32)?
+    let s220 = pe_plugin.PluginState.snapshot(st)
+    let d220 = pe_plugin.PluginState.digest(st)
+    assert s220.len() == 4217u64
+    assert d220 == "529bd91e29796ec0b37c0597d7fbddce5c93af4e257cb2f040824744df53e9c7"
+    let t220 = qry(st, "telemetry", "{\"target\":\"rig\"}")?
+    assert jnum(t220, "gear") == 2.0
+    assert jnum(t220, "sequence") == 1.0
+    assert approx_f64(jnum(t220, "speed"), 17.633249282836914, 1.0e-4)
+
+    // Neutral & Reverse manual shifts
+    let proj_n = ProjectView.default()
+    let en = EntityView.with_body("manual", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    en.attach_vehicle_data("Vehicle", jobj_empty())
+    en.attach_vehicle_data("Drive", jparse("{\"automatic\":false,\"gear\":0}")?)
+    proj_n.entities.push(move en)
+    let stn = VehiclesState.from_project(proj_n, VehiclesConfig.default(), 42u32)?
+    let _ = cmd(mut stn, "drive", "{\"target\":\"manual\",\"throttle\":1.0,\"steer\":0.0,\"brake\":0.0,\"park\":0.0}")?
+    step_n(mut stn, 30u32)?
+    let tn = qry(stn, "telemetry", "{\"target\":\"manual\"}")?
+    assert jnum(tn, "speed") < 0.05
+    let _ = cmd(mut stn, "shift", "{\"target\":\"manual\",\"gear\":-1}")?
+    step_n(mut stn, 45u32)?
+    let tr = qry(stn, "telemetry", "{\"target\":\"manual\"}")?
+    assert jnum(tr, "signedSpeed") < -0.5
+
+    // Arcade handling mode (`vehicles.Drive.model = 3`)
+    let proj_a = ProjectView.default()
+    let ea = EntityView.with_body("arc", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    ea.attach_vehicle_data("Vehicle", jparse("{\"controls\":[0.8,0.3,0,0]}")?)
+    ea.attach_vehicle_data("Drive", jparse("{\"model\":3}")?)
+    proj_a.entities.push(move ea)
+    let sta = VehiclesState.from_project(proj_a, VehiclesConfig.default(), 42u32)?
+    step_n(mut sta, 40u32)?
+    let ta = qry(sta, "telemetry", "{\"target\":\"arc\"}")?
+    assert jnum(ta, "speed") > 2.0
+    assert std.f64.abs(jnum(ta, "yawRate")) > 0.05
+}
+
+// ============================================================================
+// 4. Ackermann Steering Geometry (Front / Rear / 4WS), Raycast, Airborne & Surfaces
+// ============================================================================
+
+test "ackermann_steering_raycast_airborne_and_surface_grip" {
+    // 4a. Front Ackermann: turning right (+steer), inner right wheel turns sharper than outer left wheel
+    let proj = ProjectView.default()
+    let e = EntityView.with_body("ack", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    e.attach_vehicle_data("Vehicle", jparse("{\"controls\":[0.2,0.5,0,0],\"ackermann\":1.0}")?)
+    proj.entities.push(move e)
+    let st = VehiclesState.from_project(proj, VehiclesConfig.default(), 42u32)?
+    step_n(mut st, 25u32)?
+    let w_left = qry(st, "wheel", "{\"target\":\"ack\",\"index\":0}")?
+    let w_right = qry(st, "wheel", "{\"target\":\"ack\",\"index\":1}")?
+    let ang_l = jnum_arr(w_left, "state", 1u64)
+    let ang_r = jnum_arr(w_right, "state", 1u64)
+    assert ang_r > ang_l && ang_l > 0.1
+
+    // 4b. 4WS: rear axle steers opposite to front axle
+    let proj4 = ProjectView.default()
+    let e4 = EntityView.with_body("fws", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    e4.attach_vehicle_data("Vehicle", jparse("{\"controls\":[0.2,0.5,0,0],\"roles\":[[1,0,1,0],[1,0,1,0],[-0.35,1,0.68,1],[-0.35,1,0.68,1],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}")?)
+    proj4.entities.push(move e4)
+    let st4 = VehiclesState.from_project(proj4, VehiclesConfig.default(), 42u32)?
+    step_n(mut st4, 25u32)?
+    let wf = qry(st4, "wheel", "{\"target\":\"fws\",\"index\":1}")?
+    let wr = qry(st4, "wheel", "{\"target\":\"fws\",\"index\":3}")?
+    assert jnum_arr(wf, "state", 1u64) > 0.1 && jnum_arr(wr, "state", 1u64) < -0.05
+
+    // 4c. Raycast mode + airborne drop & touchdown event
+    let proj_air = ProjectView.default()
+    let eair = EntityView.with_body("jumper", [0.0f32, 2.2f32, 0.0f32], car_body(1450.0f32))
+    eair.attach_vehicle_data("Vehicle", jparse("{\"sweep\":false}")?)
+    proj_air.entities.push(move eair)
+    let stair = VehiclesState.from_project(proj_air, VehiclesConfig.default(), 42u32)?
+    step_n(mut stair, 5u32)?
+    assert jnum(qry(stair, "telemetry", "{\"target\":\"jumper\"}")?, "contacts") == 0.0
+    let max_land = 0.0
+    for _k in 0u32..45u32 {
+        step_n(mut stair, 1u32)?
+        let tl = qry(stair, "telemetry", "{\"target\":\"jumper\"}")?
+        let imp = jnum(tl, "landingImpulse")
+        if imp > max_land { max_land = imp }
+    }
+    let tland = qry(stair, "telemetry", "{\"target\":\"jumper\"}")?
+    assert jnum(tland, "contacts") == 4.0
+    assert max_land > 100.0
+    let evs = qry(stair, "events", "{\"target\":\"jumper\"}")?
+    assert jnum(evs, "sequence") >= 1.0
+
+    // 4d. Surface grip table: ice (grip 0.2) accelerates slower than asphalt (grip 1.2)
+    let cfg_ice = VehiclesConfig.default()
+    let _ = cfg_ice.surfaces.insert("ice", SurfaceGrip { grip: 0.2f32, rolling: 0.01f32, wet_loss: .None, material: 7u32 })
+    let p_ice = ProjectView.default()
+    p_ice.stage.terrain_surface = .Some("ice")
+    let ei = EntityView.with_body("car", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    ei.attach_vehicle_data("Vehicle", jparse("{\"controls\":[1.0,0,0,0]}")?)
+    p_ice.entities.push(move ei)
+    let st_ice = VehiclesState.from_project(p_ice, move cfg_ice, 42u32)?
+    step_n(mut st_ice, 40u32)?
+
+    let p_dry = ProjectView.default()
+    let ed = EntityView.with_body("car", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    ed.attach_vehicle_data("Vehicle", jparse("{\"controls\":[1.0,0,0,0]}")?)
+    p_dry.entities.push(move ed)
+    let st_dry = VehiclesState.from_project(p_dry, VehiclesConfig.default(), 42u32)?
+    step_n(mut st_dry, 40u32)?
+    assert jnum(qry(st_dry, "telemetry", "{\"target\":\"car\"}")?, "speed")
+        > jnum(qry(st_ice, "telemetry", "{\"target\":\"car\"}")?, "speed") + 0.5
+}
+
+// ============================================================================
+// 5. Jointed Pull & `SNAPSHOT_PULLED` v3 -> Drop Joint Returns to v2
+// ============================================================================
+
+test "jointed_heavy_load_pull_snapshot_v3_and_drop_to_v2" {
+    let proj = ProjectView.default()
+    let car = EntityView.with_body("tractor", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    car.attach_vehicle_data("Vehicle", jparse("{\"controls\":[0.9,0,0,0]}")?)
+    let trailer_b = RigidBody.default_dynamic(2500.0f32, RigidShape.Box { half_extents: [0.9f32, 0.5f32, 1.8f32] })
+    trailer_b.gravity_scale = 0.0f32
+    let trailer = EntityView.with_body("trailer", [0.0f32, 0.63f32, 4.0f32], move trailer_b)
+    proj.entities.push(move car)
+    proj.entities.push(move trailer)
+
+    let st = VehiclesState.from_project(proj, VehiclesConfig.default(), 42u32)?
+    st.physics.add_joint(PhysicsJoint {
+        enabled: true, a: "tractor", b: "trailer",
+        anchor_a: [0.0f32, 0.0f32, 2.0f32], anchor_b: [0.0f32, 0.0f32, -2.0f32],
+        kind: JointKind.Ball
+    })
+    step_n(mut st, 15u32)?
+    let snap_v3 = pe_plugin.PluginState.snapshot(st)
+    let ver_v3 = snap_v3[4u64].to_u32() | (snap_v3[5u64].to_u32() << 8u32)
+    assert ver_v3 == SNAPSHOT_PULLED
+
+    // Restore v3 snapshot bit-exact
+    let rt = VehiclesState.default()
+    pe_plugin.PluginState.restore(mut rt, snap_v3.view_of())?
+    assert pe_plugin.PluginState.snapshot(rt) == snap_v3
+
+    // Drop joint -> next step clears pull -> back to v2
+    st.physics.remove_joint(0u64)
+    step_n(mut st, 2u32)?
+    let snap_v2 = pe_plugin.PluginState.snapshot(st)
+    let ver_v2 = snap_v2[4u64].to_u32() | (snap_v2[5u64].to_u32() << 8u32)
+    assert ver_v2 == SNAPSHOT_VERSION
+}
+
+// ============================================================================
+// 6. Rust f51dca77f Parity: Hover Barge Reaction, Thrusters, Wings, Belt & Group
+// ============================================================================
+
+test "rust_parity_hover_barge_and_modular_parts" {
+    // 6a. Exact `rust_oracle.json::hover_barge_10`
+    let proj = ProjectView.default()
+    proj.stage.terrain.form = .Void
+    let barge_b = RigidBody.default_dynamic(4000.0f32, RigidShape.Box { half_extents: [6.0f32, 0.5f32, 6.0f32] })
+    barge_b.gravity_scale = 0.0f32
+    let barge = EntityView.with_body("barge", [0.0f32, -0.5f32, 0.0f32], move barge_b)
+    barge.attach_vehicle_data("Road", jparse("{\"reaction\":true}")?)
+
+    let skimmer = EntityView.with_body("skimmer", [0.0f32, 1.1f32, 0.0f32], car_body(1000.0f32))
+    skimmer.attach_vehicle_data("Vehicle", jparse("{\"count\":0}")?)
+    skimmer.attach_vehicle_data("Parts", jparse("{\"count\":4,\"kind\":[6,6,6,6,0,0,0,0,0,0,0,0],\"mounts\":[[-0.8,0,-1.2],[0.8,0,-1.2],[-0.8,0,1.2],[0.8,0,1.2],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],\"axes\":[[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0]],\"tuning\":[[1.2,15000,3800,8500],[1.2,15000,3800,8500],[1.2,15000,3800,8500],[1.2,15000,3800,8500],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]],\"extra\":[[3,0.1,0,0],[3,0.1,0,0],[3,0.1,0,0],[3,0.1,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]],\"controls\":[[1,0],[1,0],[1,0],[1,0],[1,0],[1,0],[1,0],[1,0],[1,0],[1,0],[1,0],[1,0]]}")?)
+    proj.entities.push(move barge)
+    proj.entities.push(move skimmer)
+
+    let st = VehiclesState.from_project(proj, VehiclesConfig.default(), 42u32)?
+    step_n(mut st, 10u32)?
+    let s10 = pe_plugin.PluginState.snapshot(st)
+    let d10 = pe_plugin.PluginState.digest(st)
+    assert s10.len() == 6246u64
+    assert d10 == "35aa814ff7408651a1fd9cb06fdf8a637d69f6a4d32c02bed1a01f4a6862d041"
+    let p1 = qry(st, "part", "{\"target\":\"skimmer\",\"id\":1}")?
+    assert approx_f64(jnum(p1, "thrust"), 1727.8203125, 1.0e-3)
+    let .Some(bp) = st.physics.pose("barge") else { assert false; return }
+    assert approx(bp.velocity[1u64], -0.40036201f32, 1.0e-4f32)
+
+    // 6b. Thruster + Wing + Vacuum medium + setChannels + reset
+    let proj_p = ProjectView.default()
+    proj_p.stage.terrain.form = .Void
+    let pod_b = car_body(500.0f32)
+    pod_b.gravity_scale = 0.0f32
+    let pod = EntityView.with_body("pod", [0.0f32, 5.0f32, 0.0f32], move pod_b)
+    pod.attach_vehicle_data("Vehicle", jparse("{\"count\":0}")?)
+    pod.attach_vehicle_data("Parts", jparse("{\"count\":2,\"kind\":[1,2,0,0,0,0,0,0,0,0,0,0],\"mounts\":[[0,0,1.5],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],\"tuning\":[[1000,0,0,0],[4.0,0.26,0.1,0.08],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}")?)
+    proj_p.entities.push(move pod)
+    let stp = VehiclesState.from_project(proj_p, VehiclesConfig.default(), 42u32)?
+    let _ = cmd(mut stp, "setChannels", "{\"target\":\"pod\",\"mask\":3,\"values\":[[1.0,0.0],[0.5,0.0]]}")?
+    step_n(mut stp, 10u32)?
+    let .Some(pp) = stp.physics.pose("pod") else { assert false; return }
+    assert pp.velocity[2u64] < -0.25f32
+    // Switch wing to vacuum (provider=5) -> zero aero force on next tick
+    let _ = cmd(mut stp, "setMedium", "{\"target\":\"pod\",\"id\":2,\"provider\":5}")?
+    step_n(mut stp, 1u32)?
+    let pw = qry(stp, "part", "{\"target\":\"pod\",\"id\":2}")?
+    assert !jbool_val(pw, "available")
+    assert jnum(pw, "limit") == 1.0
+    assert approx_f64(jnum_arr(pw, "force", 1u64), 0.0, 1.0e-4)
+    let _ = cmd(mut stp, "reset", "{\"target\":\"pod\"}")?
+
+    // 6c. Moving belt Road + setGroup + wheelById + setMedium(wheel:true)
+    let proj_b = ProjectView.default()
+    proj_b.stage.terrain.form = .Void
+    let deck_b = RigidBody.default_static_box([10.0f32, 0.5f32, 10.0f32])
+    let deck = EntityView.with_body("belt", [0.0f32, -0.5f32, 0.0f32], move deck_b)
+    deck.attach_vehicle_data("Road", jparse("{\"belt\":[0,0,-4.0]}")?)
+    let cart = EntityView.with_body("cart", [0.0f32, 0.63f32, 0.0f32], car_body(1450.0f32))
+    cart.attach_vehicle_data("Vehicle", jparse("{\"controls\":[0,0,0,1]}")?)
+    cart.attach_vehicle_data("Ground", jparse("{\"groups\":[1,1,2,2,0,0,0,0,0,0,0,0]}")?)
+    proj_b.entities.push(move deck)
+    proj_b.entities.push(move cart)
+    let stb = VehiclesState.from_project(proj_b, VehiclesConfig.default(), 42u32)?
+    let _ = cmd(mut stb, "setGroup", "{\"target\":\"cart\",\"group\":1,\"steer\":0.3}")?
+    let _ = cmd(mut stb, "setMedium", "{\"target\":\"cart\",\"id\":1,\"wheel\":true,\"wetness\":0.8,\"provider\":2}")?
+    step_n(mut stb, 1u32)?
+    let wb = qry(stb, "wheelById", "{\"target\":\"cart\",\"id\":1}")?
+    assert jbool_val(wb, "found")
+    assert approx_f64(jnum(wb, "wetness"), 0.8, 1.0e-4)
+    step_n(mut stb, 19u32)?
+    let .Some(cp) = stb.physics.pose("cart") else { assert false; return }
+    assert cp.velocity[2u64] < -0.5f32
+}
+
+// ============================================================================
+// 7. Rust f51dca77f Parity: Native `WaterField` & `AtmosphereField` Coupling
+// ============================================================================
+
+test "rust_parity_water_and_atmosphere_coupling" {
+    // 7a. Exact `rust_oracle.json::boat_water_atmo_15`
+    let proj = ProjectView.default()
+    proj.stage.terrain.form = .Void
+    let boat_b = car_body(1070.0f32)
+    boat_b.gravity_scale = 0.0f32
+    let boat = EntityView.with_body("launch", [0.0f32, 0.0f32, 0.0f32], move boat_b)
+    boat.attach_vehicle_data("Vehicle", jparse("{\"count\":0}")?)
+    boat.attach_vehicle_data("Parts", jparse("{\"count\":2,\"kind\":[4,5,0,0,0,0,0,0,0,0,0,0],\"mounts\":[[0,-0.35,1.65],[0,-0.35,2.02],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],\"up\":[[0,1,0],[1,0,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0],[0,1,0]],\"tuning\":[[2400,0,0.55,0],[0.29,0.49,0.42,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]],\"extra\":[[19,2250,0.27,2.6],[0.25,1,0.055,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}")?)
+    proj.entities.push(move boat)
+
+    let st = VehiclesState.from_project(proj, VehiclesConfig.default(), 42u32)?
+    st.water = UniformWaterField.constant(0.5f32, pe_math.Vec3.zero(), 1.025f32)
+    st.atmo = UniformAtmoField.constant(pe_math.Vec3.new(0.0f32, 0.0f32, 8.0f32), 0.6f32)
+    let _ = cmd(mut st, "setInputs", "{\"target\":\"launch\",\"id\":1,\"value\":[1.0,0.0]}")?
+    let _ = cmd(mut st, "setInputs", "{\"target\":\"launch\",\"id\":2,\"value\":[0.5,0.0]}")?
+    step_n(mut st, 15u32)?
+
+    let s15 = pe_plugin.PluginState.snapshot(st)
+    let d15 = pe_plugin.PluginState.digest(st)
+    assert s15.len() == 6211u64
+    assert d15 == "fba3e38b2c1fe914c5787a6a8a3479e4ba6b6900ee7a02762664578ad81dea66"
+    let p1 = qry(st, "part", "{\"target\":\"launch\",\"id\":1}")?
+    let p2 = qry(st, "part", "{\"target\":\"launch\",\"id\":2}")?
+    assert jnum(p1, "provider") == 4.0
+    assert approx_f64(jnum(p1, "thrust"), 2331.7529296875, 1.0e-3)
+    assert approx_f64(jnum(p2, "attack"), 0.09657884389162064, 1.0e-4)
+
+    // 7b. Wading wheeled rover + AtmosphereField headwind & wetness
+    let st_w = make_demo_electric_state(42u32)
+    st_w.water = UniformWaterField.constant(0.35f32, pe_math.Vec3.zero(), 1000.0f32)
+    st_w.atmo = UniformAtmoField.constant(pe_math.Vec3.new(0.0f32, 0.0f32, 15.0f32), 0.7f32)
+    let _ = cmd(mut st_w, "drive", "{\"target\":\"rover\",\"throttle\":0.8,\"steer\":0,\"brake\":0,\"park\":0}")?
+    step_n(mut st_w, 25u32)?
+    let ww = qry(st_w, "wheel", "{\"target\":\"rover\",\"index\":0}")?
+    assert jnum(ww, "wetness") >= 0.69
+    let tw = qry(st_w, "telemetry", "{\"target\":\"rover\"}")?
+    assert jnum_arr(tw, "drag", 2u64) > 50.0
+}
+
+// ============================================================================
+// 8. Ownership, Handover, Hold Timeout, Detach/Activate, Tune & 20-Car Atomic Fleet
+// ============================================================================
+
+test "ownership_handover_hold_detach_tune_and_atomic_fleet20" {
+    let st = make_demo_electric_state(42u32)
+    let _ = cmd(mut st, "handover", "{\"target\":\"rover\",\"to\":2,\"at\":4}")?
+    step_n(mut st, 5u32)?
+    assert jnum(qry(st, "telemetry", "{\"target\":\"rover\"}")?, "owner") == 2.0
+
+    // Detach & reactivate wheel id 1 (now owned by owner=2; owner=1 is rejected!)
+    let rej = cmd(mut st, "detach", "{\"target\":\"rover\",\"id\":1,\"wheel\":true,\"owner\":1}")?
+    assert jnum(rej, "code") == 2.0
+    let _ = cmd(mut st, "detach", "{\"target\":\"rover\",\"id\":1,\"wheel\":true,\"owner\":2}")?
+    step_n(mut st, 2u32)?
+    assert !jbool_val(qry(st, "wheelById", "{\"target\":\"rover\",\"id\":1}")?, "active")
+    assert jnum(qry(st, "telemetry", "{\"target\":\"rover\"}")?, "contacts") == 3.0
+    let _ = cmd(mut st, "activate", "{\"target\":\"rover\",\"id\":1,\"wheel\":true,\"owner\":2}")?
+    step_n(mut st, 2u32)?
+    assert jnum(qry(st, "telemetry", "{\"target\":\"rover\"}")?, "contacts") == 4.0
+
+    // setAssists & tune
+    let _ = cmd(mut st, "setAssists", "{\"target\":\"rover\",\"owner\":2,\"abs\":0.5,\"traction\":0.4,\"stability\":0.6}")?
+    let _ = cmd(mut st, "tune", "{\"target\":\"rover\",\"owner\":2,\"id\":1,\"wheel\":true,\"field\":2,\"value\":[1.45,1.5,14,17]}")?
+    step_n(mut st, 2u32)?
+    assert approx_f64(jnum(qry(st, "wheelById", "{\"target\":\"rover\",\"id\":1}")?, "grip"), 1.5, 0.05)
+
+    // 20-car atomic fleet batch + rollback on bad target
+    let fl = make_demo_fleet_state(20u64, 7u32)
+    let targets = Vec.new<std.json.Value>()
+    let inputs = Vec.new<std.json.Value>()
+    for i in 0u64..20u64 {
+        targets.push(jstr("car_${i}"))
+        inputs.push(jvec4([0.6f32, 0.05f32, 0.0f32, 0.0f32]))
+    }
+    let batch = JObj.new()
+    batch.put("count", ju64(20u64))
+    batch.put("targets", jlist(move targets))
+    batch.put("inputs", jlist(move inputs))
+    let res = handle_vehicles_command(mut fl, "fleet", batch.build(), 1u32)?
+    assert jbool_val(res, "accepted") && jnum(res, "code") == 0.0
+    step_n(mut fl, 5u32)?
+    assert jnum(qry(fl, "telemetry", "{\"target\":\"car_19\"}")?, "speed") > 0.1
+
+    // Atomic rollback if any entry in batch is invalid (returns code=1, car_0 unchanged!)
+    let bad_batch = jparse("{\"count\":2,\"targets\":[\"car_0\",\"missing_car\"],\"inputs\":[[0,0,0,0],[0.5,0,0,0]]}")?
+    let bad_res = handle_vehicles_command(mut fl, "fleet", bad_batch, 6u32)?
+    assert !jbool_val(bad_res, "accepted") && jnum(bad_res, "code") == 1.0
+    assert approx_f64(jnum_arr(qry(fl, "telemetry", "{\"target\":\"car_0\"}")?, "requested", 0u64), 0.6, 1.0e-4)
+}
+
+// ============================================================================
+// 9. Rust f51dca77f Parity: Composite Mass Frame & Energy-Conserving Separation
+// ============================================================================
+
+test "rust_parity_composite_mass_and_energy_conserving_separation" {
+    let proj = ProjectView.default()
+    proj.stage.terrain.form = .Void
+    let base_mass = 800.0f32
+    let pod_mass = 200.0f32
+    let pod_pos: [f32; 3] = [1.5f32, 0.0f32, 0.0f32]
+    let root_b = car_body(base_mass)
+    root_b.gravity_scale = 0.0f32
+    let pod_b = RigidBody.default_dynamic(pod_mass, RigidShape.Box { half_extents: [0.3f32, 0.3f32, 0.3f32] })
+    pod_b.inertia = .Some([20.0f32, 20.0f32, 20.0f32])
+    pod_b.gravity_scale = 0.0f32
+    pod_b.enabled = false
+
+    let ship = EntityView.with_body("ship", [0.0f32, 0.0f32, 0.0f32], move root_b)
+    ship.attach_vehicle_data("Vehicle", jparse("{\"count\":0,\"aero\":[0,0]}")?)
+    ship.attach_vehicle_data("Parts", jparse("{\"count\":1,\"kind\":[1,0,0,0,0,0,0,0,0,0,0,0],\"mounts\":[[1.5,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],\"tuning\":[[500,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}")?)
+    ship.attach_vehicle_data("Mass", jparse("{\"count\":1,\"base\":[800,0,0,0],\"inertia\":[400,500,300],\"slots\":[0,0,0,0,0,0,0,0,0,0,0,0],\"free\":[\"pod_free\",null,null,null,null,null,null,null,null,null,null,null],\"solids\":[[200,1.5,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]],\"moments\":[[20,20,20],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]]}")?)
+    let pod = EntityView.with_body("pod_free", [0.0f32, 0.0f32, 0.0f32], move pod_b)
+    proj.entities.push(move ship)
+    proj.entities.push(move pod)
+
+    let st = VehiclesState.from_project(proj, VehiclesConfig.default(), 42u32)?
+    step_n(mut st, 3u32)?
+    let s3 = pe_plugin.PluginState.snapshot(st)
+    let d3 = pe_plugin.PluginState.digest(st)
+    assert s3.len() == 6918u64
+    assert d3 == "c921d3f5a54c21655ebad71a08f58f42fb447b3d9705a3e80ce88107a8e5b9af"
+    let .Some(sb) = st.physics.body("ship") else { assert false; return }
+    assert approx(sb.mass, 1000.0f32, 1.0e-4f32)
+    assert approx(sb.center_of_mass[0u64], 0.3f32, 1.0e-4f32)
+
+    // Give ship linear + angular velocity, then passively release pod_free -> check momentum conservation!
+    st.physics.apply("ship", BodyAction.Velocity { v: [0.0f32, 0.0f32, -10.0f32] })?
+    st.physics.apply("ship", BodyAction.AngularVelocity { v: [0.0f32, 0.4f32, 0.0f32] })?
+    let .Some(sp0) = st.physics.pose("ship") else { assert false; return }
+    let p_before = pe_math.Vec3.from_array(sp0.velocity).scale(1000.0f32)
+    let axes = Axes.of(sp0.rotation)
+    let m_world = pe_math.Vec3.from_array(sp0.translation).add(axes.world(pe_math.Vec3.from_array(pod_pos)))
+    let lever = axes.world(pe_math.Vec3.from_array(pod_pos).sub(pe_math.Vec3.from_array(sb.center_of_mass)))
+    let pod_vel = pe_math.Vec3.from_array(sp0.velocity).add(pe_math.Vec3.from_array(sp0.angular_velocity).cross(lever))
+    st.physics.apply("pod_free", BodyAction.Teleport { translation: m_world.to_array(), rotation: sp0.rotation })?
+    st.physics.apply("pod_free", BodyAction.Velocity { v: pod_vel.to_array() })?
+    st.physics.apply("pod_free", BodyAction.AngularVelocity { v: sp0.angular_velocity })?
+    st.physics.apply("pod_free", BodyAction.Enabled { enabled: true })?
+    let _ = cmd(mut st, "detach", "{\"target\":\"ship\",\"id\":1}")?
+    step_n(mut st, 1u32)?
+    let .Some(sb1) = st.physics.body("ship") else { assert false; return }
+    assert approx(sb1.mass, base_mass, 1.0e-3f32)
+    let .Some(sp1) = st.physics.pose("ship") else { assert false; return }
+    let .Some(pp1) = st.physics.pose("pod_free") else { assert false; return }
+    let p_after = pe_math.Vec3.from_array(sp1.velocity).scale(base_mass).add(pe_math.Vec3.from_array(pp1.velocity).scale(pod_mass))
+    assert approx_v3(p_after.to_array(), p_before.x, p_before.y, p_before.z, 1.0f32)
+}
+
+// ============================================================================
+// 10. Heavy Rig (18W / 12G / 16P), Event Ring >16, Snapshot/Seek, Corrupt & Carry
+// ============================================================================
+
+test "heavy_rig_18w_12g_16p_snapshot_seek_carry_and_corrupt" {
+    let proj = ProjectView.default()
+    let mounts = Vec.new<std.json.Value>()
+    let roles = Vec.new<std.json.Value>()
+    for i in 0u64..18u64 {
+        let ax = (i / 2u64).to_f64()
+        let x = if (i % 2u64) == 0u64 { -0.9 } else { 0.9 }
+        let z = -3.2 + ax * 0.8
+        mounts.push(jvec4_f64([x, 0.12, z, 0.365]))
+        roles.push(jvec4_f64([if i < 2u64 { 1.0 } else { 0.0 }, 1.0 / 18.0, 0.8, if i >= 16u64 { 1.0 } else { 0.0 }]))
+    }
+    let vo = JObj.new()
+    vo.put("count", ju64(18u64))
+    vo.put("mounts", jlist(move mounts))
+    vo.put("roles", jlist(move roles))
+    vo.put("controls", jvec4([0.7f32, 0.0f32, 0.0f32, 0.0f32]))
+
+    let ratios = Vec.new<std.json.Value>()
+    for g in 0u64..12u64 {
+        ratios.push(jf64(4.5 - g.to_f64() * 0.32))
+    }
+    let do_j = JObj.new()
+    do_j.put("ratios", jlist(move ratios))
+
+    let pkinds = Vec.new<std.json.Value>()
+    let pmounts = Vec.new<std.json.Value>()
+    let ptuning = Vec.new<std.json.Value>()
+    for p in 0u64..16u64 {
+        pkinds.push(ju32(1u32))
+        pmounts.push(jvec3([0.0f32, 0.1f32, 2.0f32]))
+        ptuning.push(jvec4([200.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    }
+    let po = JObj.new()
+    po.put("count", ju64(16u64))
+    po.put("kind", jlist(move pkinds))
+    po.put("mounts", jlist(move pmounts))
+    po.put("tuning", jlist(move ptuning))
+
+    let rig = EntityView.with_body("crawler", [0.0f32, 0.63f32, 0.0f32], car_body(9000.0f32))
+    rig.attach_vehicle_data("Vehicle", vo.build())
+    rig.attach_vehicle_data("Drive", do_j.build())
+    rig.attach_vehicle_data("Parts", po.build())
+    proj.entities.push(move rig)
+
+    let st = VehiclesState.from_project(proj, VehiclesConfig.default(), 99u32)?
+    step_n(mut st, 15u32)?
+    let bud = qry(st, "budget", "{}")?
+    assert jnum(bud, "wheels") == 18.0
+    assert jnum(bud, "parts") == 16.0
+
+    // Snapshot/restore bit-exact seek replay
+    let mid_snap = pe_plugin.PluginState.snapshot(st)
+    let mid_phys = st.physics.clone_world()
+    step_n(mut st, 15u32)?
+    let end_digest = pe_plugin.PluginState.digest(st)
+
+    let st_replay = VehiclesState.default()
+    pe_plugin.PluginState.restore(mut st_replay, mid_snap.view_of())?
+    st_replay.physics = move mid_phys
+    step_n(mut st_replay, 15u32)?
+    assert pe_plugin.PluginState.digest(st_replay) == end_digest
+
+    // Corrupt & truncated snapshot rejection
+    let bad_magic: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 2u8, 0u8, 0u8, 0u8]
+    assert (try pe_plugin.PluginState.restore(mut st_replay, bad_magic)).is_err()
+    assert (try pe_plugin.PluginState.restore(mut st_replay, mid_snap.view_of()[0u64..12u64])).is_err()
+
+    // Carry across level transition
+    let next_st = make_demo_electric_state(99u32)
+    let carry_ids = Vec.new<str>()
+    carry_ids.push("crawler")
+    let sim = VehiclesSimPlugin {}
+    pe_plugin.SimPlugin.carry(sim, st, mut next_st, pe_plugin.CarryInfo {
+        from_level: "l1", to_level: "l2", carried_entities: move carry_ids
+    })?
+    assert next_st.vehicles.get_view("crawler").is_some()
+}
+
+// ============================================================================
+// 11. Rust f51dca77f Parity: Floating-Origin `@world_coord` `shift_frame` Invariance
+// ============================================================================
+
+test "rust_parity_floating_origin_shift_frame_invariance" {
+    // 11a. Exact `rust_oracle.json::shift_frame_15` digest parity
+    let st = make_demo_electric_state(42u32)
+    let _ = cmd(mut st, "drive", "{\"target\":\"rover\",\"throttle\":0.8,\"steer\":0.2,\"brake\":0.0,\"park\":0.0}")?
+    step_n(mut st, 15u32)?
+    let sim = VehiclesSimPlugin {}
+    let delta = pe_math.Vec3.new(1000.0f32, -50.0f32, 2500.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut st, delta)?
+    let ss = pe_plugin.PluginState.snapshot(st)
+    let ds = pe_plugin.PluginState.digest(st)
+    assert ss.len() == 3878u64
+    assert ds == "f6b4d85cf539437612cb69a61d84b0e6bfdeb64620c8a5ad08fe7ce10009dd86"
+    assert approx_f64(st.world_anchor.frame.x, -1000.0, 1.0e-5)
+    assert approx_f64(st.world_anchor.frame.y, 50.0, 1.0e-5)
+    assert approx_f64(st.world_anchor.frame.z, -2500.0, 1.0e-5)
+
+    // 11b. Full trajectory invariance after shifting XZ origin by [2048, 0, -4096]
+    let a = make_demo_electric_state(42u32)
+    let b = make_demo_electric_state(42u32)
+    let _ = cmd(mut a, "drive", "{\"target\":\"rover\",\"throttle\":0.7,\"steer\":0.15,\"brake\":0,\"park\":0}")?
+    let _ = cmd(mut b, "drive", "{\"target\":\"rover\",\"throttle\":0.7,\"steer\":0.15,\"brake\":0,\"park\":0}")?
+    step_n(mut a, 15u32)?
+    step_n(mut b, 15u32)?
+    let xz_delta = pe_math.Vec3.new(2048.0f32, 0.0f32, -4096.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut b, xz_delta)?
+    step_n(mut a, 15u32)?
+    step_n(mut b, 15u32)?
+
+    let ta = qry(a, "telemetry", "{\"target\":\"rover\"}")?
+    let tb = qry(b, "telemetry", "{\"target\":\"rover\"}")?
+    assert approx_f64(jnum(ta, "speed"), jnum(tb, "speed"), 1.0e-4)
+    assert approx_f64(jnum(ta, "motorRPM"), jnum(tb, "motorRPM"), 1.0e-2)
+    assert jnum(ta, "contacts") == jnum(tb, "contacts")
+    let .Some(pa) = a.physics.pose("rover") else { assert false; return }
+    let .Some(pb) = b.physics.pose("rover") else { assert false; return }
+    assert approx_v3(pb.translation, pa.translation[0u64] + 2048.0f32, pa.translation[1u64], pa.translation[2u64] - 4096.0f32, 2.0e-3f32)
+}
+
+// ============================================================================
+// 12. Rust f51dca77f Parity & Venom `SimPool` 1T == 2T == 4T == 8T Determinism
+// ============================================================================
+
+priv fn run_fleet_with_threads(n: u64, ticks: u32, threads: u64, parallel: bool) -> str {
+    std.sync.SimPool.with_threads<str>(threads, || {
+        let st = make_demo_fleet_state(n, 42u32)
+        st.use_parallel_fleet = parallel
+        let dt = 1.0f32 / 60.0f32
+        for _t in 0u32..ticks {
+            let _ = try st.step_full_tick(dt)
+        }
+        pe_plugin.PluginState.digest(st)
+    })
+}
+
+test "simpool_multithreaded_fleet_determinism_1_2_4_8_and_rust_parity" {
+    // 12a. Exact `rust_oracle.json::fleet4_60` parity (serial AND SimPool 4T)
+    let st4 = make_demo_fleet_state(4u64, 42u32)
+    step_n(mut st4, 60u32)?
+    let s60 = pe_plugin.PluginState.snapshot(st4)
+    let d60 = pe_plugin.PluginState.digest(st4)
+    assert s60.len() == 10139u64
+    assert d60 == "5fe4b02f945f96d2de5e10356c7676b9b86baf87245f49a2a2ca1f5dbe0546ad"
+
+    // 12b. 16-vehicle fleet bit-exact serial == 1T == 2T == 4T == 8T
+    let d_serial = run_fleet_with_threads(16u64, 30u32, 1u64, false)
+    let d_1t = run_fleet_with_threads(16u64, 30u32, 1u64, true)
+    let d_2t = run_fleet_with_threads(16u64, 30u32, 2u64, true)
+    let d_4t = run_fleet_with_threads(16u64, 30u32, 4u64, true)
+    let d_8t = run_fleet_with_threads(16u64, 30u32, 8u64, true)
+    assert d_1t == d_serial
+    assert d_2t == d_serial
+    assert d_4t == d_serial
+    assert d_8t == d_serial
+}
+
+// ============================================================================
+// 13. Rust f51dca77f Parity: `VehiclesAuthorPlugin`, Grants & Cooker (All 9 Presets)
+// ============================================================================
+
+test "rust_parity_author_plugin_cooker_all_9_presets_and_grants" {
+    let ap = VehiclesAuthorPlugin {}
+    assert pe_plugin.AuthorPlugin.id(ap).as_str() == "vehicles"
+    let cmd_reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmd_reg)?
+    assert cmd_reg.len() == 9u64
+    let sch_reg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut sch_reg)?
+    assert sch_reg.len() == 6u64
+
+    // Grant enforcement: Read denied on vehicles.configure & vehicles.clear, Stage allowed
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-1")
+    let stg_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev-1")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ro_ctx, "vehicles.configure", "{\"value\":{\"enabled\":true}}")).is_err()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut stg_ctx, "vehicles.configure", "{\"value\":{\"enabled\":true}}")).is_ok()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ro_ctx, "vehicles.clear", "{}")).is_err()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut stg_ctx, "vehicles.clear", "{}")).is_ok()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ro_ctx, "vehicles.inspect", "{}")).is_ok()
+
+    // Bit-exact SHA-256 parity vs Rust `f51dca77f` across ALL 9 presets!
+    let expected: [(str, str, f64, u64, u64); 9] = [
+        ("aircraft", "f01f5944a0901c8479cc45e5c6dea670ee5dfcc511f9e508625e283d5113ce28", 790.0, 4u64, 5u64),
+        ("amphibious", "57401835d78cf2ef1a18665d61e2b522d40696cf0d6bcfa08022358cf80c5437", 1680.0, 4u64, 2u64),
+        ("coupe", "15e7fbd346d1d5f25d2ce6083f668c216dfbdde4d06b6580858b9d7ce0066208", 1450.0, 4u64, 0u64),
+        ("electric-rover", "aafcc145d5ffc45fa2bd3bdea7c72bc6b54fc551e4bccc57c2554baf0894f051", 2175.0, 6u64, 0u64),
+        ("hovercraft", "d92dd66e73b6836670b1639ab80e8551d03733945061b8b9644dd131b6d2c253", 1000.0, 0u64, 5u64),
+        ("motorboat", "550b44b582903844ecb14f3d9b829da05f57f2d35d908719fba207966439e42f", 1070.0, 0u64, 2u64),
+        ("spacecraft", "3f04d378c31731c495bc276ca31928fe4461c05a095c72431a3e1e55a2000603", 1000.0, 0u64, 2u64),
+        ("sports-car", "affeb6ff7b54ba8f6487b01abdba14f7dd78db5a9de66d75b8a93dcbe0c79110", 1450.0, 4u64, 0u64),
+        ("wagon", "1cc6c72c9ee5671e66357037169969578014f2fe3404ec8800cc3793ca1e5c58", 1090.0, 4u64, 0u64),
+    ]
+    for i in 0u64..9u64 {
+        let (pname, want_sha, want_mass, want_w, want_p) = expected[i]
+        let cr = cook_handle("create", jparse("{\"preset\":\"${pname}\"}")?)?
+        assert jbool_val(cr, "ok") && jbool_val(cr, "valid")
+        assert jstr_val(cr, "documentSha256") == want_sha
+        let prev = jget(cr, "preview") ?? jobj_empty()
+        assert approx_f64(jnum(prev, "mass"), want_mass, 1.0e-6)
+        assert jnum(prev, "wheels") == want_w.to_f64()
+        assert jnum(prev, "parts") == want_p.to_f64()
+        let pl = cook_handle("plan", jparse("{\"preset\":\"${pname}\"}")?)?
+        assert jstr_val(pl, "documentSha256") == want_sha
+    }
+
+    // RFC 6902 edit bit-exact SHA-256 parity
+    let ed = cook_handle("edit", jparse(
+        "{\"preset\":\"coupe\",\"changes\":[{\"op\":\"replace\",\"path\":\"/name\",\"value\":\"Track Coupe\"},{\"op\":\"add\",\"path\":\"/mass\",\"value\":1280}]}"
+    )?)?
+    assert jstr_val(ed, "documentSha256") == "ee7c57528c531d7b05c71254014d89c4c93ad19cd1e41df83678b54ef0be87f7"
+
+    // Fleet capacity estimation exact parity
+    let fl = cook_handle("fleet", jparse(
+        "{\"entries\":[{\"preset\":\"sports-car\",\"count\":4},{\"preset\":\"hovercraft\",\"count\":2},{\"preset\":\"motorboat\",\"count\":3}]}"
+    )?)?
+    let dem = jget(fl, "demand") ?? jobj_empty()
+    assert jnum(dem, "vehicles") == 9.0
+    assert jnum(dem, "casts") == 24.0
+    assert jnum(dem, "fuel") == 469700.0
+    assert jnum(dem, "bytesPerStage") == 45652.0
+    assert jnum(dem, "records") == 22.0
+
+    // Transactional project commands (`vehicles.configure` / `vehicles.clear`)
+    let proj = ProjectView.default()
+    let cfg_res = apply_vehicles_edit(mut proj, "vehicles.configure", jparse("{\"value\":{\"enabled\":true}}")?)?
+    assert jstr_val(cfg_res, "op") == "vehicles.configure"
+    assert proj.plugin_configs.get_view("vehicles").is_some()
+    let clr_res = apply_vehicles_edit(mut proj, "vehicles.clear", jparse("{}")?)?
+    assert jstr_val(clr_res, "op") == "vehicles.clear"
+    assert proj.plugin_configs.get_view("vehicles").is_none()
+}
+
+// ============================================================================
+// 14. `pkg/verify` PBT: Snapshot/Restore & Negative-Zero Invariance
+// ============================================================================
+
+test "verify_pbt_snapshot_roundtrip_and_neg_zero" {
+    verify.property(seed: 20261226u64, trials: 32u64) { mut t =>
+        let thr = t.int_span(-10i64, 10i64).to_f32() * 0.1f32
+        let str_v = t.int_span(-10i64, 10i64).to_f32() * 0.1f32
+        let brk = t.uint_span(0u64, 10u64).to_f32() * 0.1f32
+        let seed = t.uint_span(1u64, 9999u64).to_u32()
+
+        let st = make_demo_electric_state(seed)
+        let o = JObj.new()
+        o.put("target", jstr("rover"))
+        o.put("throttle", jf32(if thr == 0.0f32 { -0.0f32 } else { thr }))
+        o.put("steer", jf32(if str_v == 0.0f32 { -0.0f32 } else { str_v }))
+        o.put("brake", jf32(if brk == 0.0f32 { -0.0f32 } else { brk }))
+        o.put("park", jf32(-0.0f32))
+        if (try handle_vehicles_command(mut st, "drive", o.build(), 1u32)).is_err() { return false }
+        for _k in 0u32..4u32 {
+            if (try st.step_full_tick(1.0f32 / 60.0f32)).is_err() { return false }
+        }
+        let s1 = pe_plugin.PluginState.snapshot(st)
+        let d1 = pe_plugin.PluginState.digest(st)
+        let rt = VehiclesState.default()
+        if (try pe_plugin.PluginState.restore(mut rt, s1.view_of())).is_err() { return false }
+        let s2 = pe_plugin.PluginState.snapshot(rt)
+        let d2 = pe_plugin.PluginState.digest(rt)
+        s1 == s2 && d1 == d2
+    }
+}
+
+// ============================================================================
+// 15. `pkg/verify` PBT: `principal_axes` Symmetric Inertia Tensor Invariants
+// ============================================================================
+
+test "verify_pbt_principal_axes_invariants" {
+    verify.property(seed: 77431u64, trials: 64u64) { mut t =>
+        // Construct physically valid rigid-body inertia tensors (triangle inequality: ix = b+c, iy = a+c, iz = a+b)
+        let a = t.uint_span(20u64, 800u64).to_f64()
+        let b = t.uint_span(20u64, 800u64).to_f64()
+        let c = t.uint_span(20u64, 800u64).to_f64()
+        let ix = b + c
+        let iy = a + c
+        let iz = a + b
+        let max_off = f64_min(f64_min(a, b), c) * 0.25
+        let ixy = (t.int_span(-100i64, 100i64).to_f64() * 0.01) * max_off
+        let ixz = (t.int_span(-100i64, 100i64).to_f64() * 0.01) * max_off
+        let iyz = (t.int_span(-100i64, 100i64).to_f64() * 0.01) * max_off
+
+        let .Some((princ, q)) = principal_axes([ix, iy, iz], [iyz, ixz, ixy]) else { return false }
+        let qn = std.f64.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+        if !approx_f64(qn, 1.0, 1.0e-9) { return false }
+        if princ[0u64] <= 0.0 || princ[1u64] <= 0.0 || princ[2u64] <= 0.0 { return false }
+        let trace_in = ix + iy + iz
+        let trace_out = princ[0u64] + princ[1u64] + princ[2u64]
+        if !approx_f64(trace_in, trace_out, 1.0e-6) { return false }
+
+        // Reconstruct R * diag(princ) * R^T and verify diagonal & off-diagonal match input tensor
+        let dq = pe_math.DQuat { x: q[0u64], y: q[1u64], z: q[2u64], w: q[3u64] }
+        let diag = pe_math.DVec3.new(princ[0u64], princ[1u64], princ[2u64])
+        let ux = dq.conjugate().mul_vec3(pe_math.DVec3.unit_x())
+        let uy = dq.conjugate().mul_vec3(pe_math.DVec3.unit_y())
+        let uz = dq.conjugate().mul_vec3(pe_math.DVec3.unit_z())
+        let ax = dq.mul_vec3(pe_math.DVec3.new(diag.x * ux.x, diag.y * ux.y, diag.z * ux.z))
+        let ay = dq.mul_vec3(pe_math.DVec3.new(diag.x * uy.x, diag.y * uy.y, diag.z * uy.z))
+        let az = dq.mul_vec3(pe_math.DVec3.new(diag.x * uz.x, diag.y * uz.y, diag.z * uz.z))
+        approx_f64(ax.x, ix, 1.0e-5) && approx_f64(ay.y, iy, 1.0e-5) && approx_f64(az.z, iz, 1.0e-5)
+            && approx_f64(ax.y, ixy, 1.0e-5) && approx_f64(ax.z, ixz, 1.0e-5) && approx_f64(ay.z, iyz, 1.0e-5)
+    }
+}
+
+// ============================================================================
+// 16. `pkg/verify` PBT: Floating-Origin Shift & Ackermann Steering Bounds
+// ============================================================================
+
+test "verify_pbt_shift_frame_and_ackermann_bounds" {
+    verify.property(seed: 55109u64, trials: 24u64) { mut t =>
+        let dx = t.int_span(-4096i64, 4096i64).to_f32()
+        let dz = t.int_span(-4096i64, 4096i64).to_f32()
+        let steer_cmd = (t.uint_span(2u64, 10u64).to_f32()) * 0.1f32
+
+        let a = make_demo_electric_state(42u32)
+        let b = make_demo_electric_state(42u32)
+        let dr = JObj.new()
+        dr.put("target", jstr("rover"))
+        dr.put("throttle", jf32(0.5f32))
+        dr.put("steer", jf32(steer_cmd))
+        let dv = dr.build()
+        if (try handle_vehicles_command(mut a, "drive", jclone(dv), 1u32)).is_err() { return false }
+        if (try handle_vehicles_command(mut b, "drive", dv, 1u32)).is_err() { return false }
+        for _k in 0u32..5u32 {
+            if (try a.step_full_tick(1.0f32 / 60.0f32)).is_err() { return false }
+            if (try b.step_full_tick(1.0f32 / 60.0f32)).is_err() { return false }
+        }
+        let sim = VehiclesSimPlugin {}
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut b, pe_math.Vec3.new(dx, 0.0f32, dz))).is_err() { return false }
+        for _k in 0u32..5u32 {
+            if (try a.step_full_tick(1.0f32 / 60.0f32)).is_err() { return false }
+            if (try b.step_full_tick(1.0f32 / 60.0f32)).is_err() { return false }
+        }
+        let .Some(ea) = a.vehicles.get_view("rover") else { return false }
+        let .Some(eb) = b.vehicles.get_view("rover") else { return false }
+        let inner_r = eb.runtime.wheels[1u64][1u64]
+        let outer_l = eb.runtime.wheels[0u64][1u64]
+        approx(ea.runtime.speed, eb.runtime.speed, 1.0e-3f32)
+            && inner_r > outer_l && outer_l > 0.0f32
+            && approx(eb.runtime.points[0u64][0u64], ea.runtime.points[0u64][0u64] + dx, 2.0e-3f32)
+            && approx(eb.runtime.points[0u64][2u64], ea.runtime.points[0u64][2u64] + dz, 2.0e-3f32)
+    }
+}

@@ -1,0 +1,1923 @@
+/// Local velocity-obstacle (ORCA) collision avoidance, follower state machine (`Agents`),
+/// incremental dynamic runtime rebaking (`rebakePerTick`), and isolated controller proof (`prove`).
+/// 1:1 port of `walk/avoid.rs`, `walk/drive.rs`, `walk/drive/stream.rs`, `walk/rebake.rs`, `walk/proof.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub const AVOID_STALL: u8 = 24u8
+pub const AVOID_GIVE: u16 = 150u16
+pub const AVOID_LOOSE: u8 = 45u8
+pub const AVOID_EPS: f32 = 0.0001f32
+pub const AVOID_WIDE_RADIUS: f32 = 1.5f32
+pub const AGENT_RETRY_TICKS: u8 = 60u8
+pub const AVOID_COMPASS: [[f32; 2]; 4] = [
+    [1.0f32, 0.0f32],
+    [0.9238795f32, 0.38268343f32],
+    [0.70710677f32, 0.70710677f32],
+    [0.38268343f32, 0.9238795f32],
+]
+
+// ============================================================================
+// Local Velocity-Obstacle (ORCA) Collision Avoidance (`walk/avoid.rs`)
+// ============================================================================
+
+@derive(Eq)
+pub struct SteerState {
+    pub sent: [f32; 2]
+    pub stall: u8
+    pub give: u16
+    pub loose: u8
+    pub pressed: bool
+    pub crowded: bool
+    pub neighbors: u8
+    pub nearest: Option<str>
+    pub free: bool
+}
+
+pub fn SteerState.default() -> SteerState {
+    SteerState {
+        sent: [0.0f32, 0.0f32], stall: 0u8, give: 0u16, loose: 0u8,
+        pressed: false, crowded: false, neighbors: 0u8, nearest: .None, free: false,
+    }
+}
+
+pub fn SteerState.clone_steer(s: SteerState) -> SteerState {
+    SteerState {
+        sent: s.sent, stall: s.stall, give: s.give, loose: s.loose,
+        pressed: s.pressed, crowded: s.crowded, neighbors: s.neighbors,
+        nearest: match s.nearest { .Some(n) => .Some(n.clone()), .None => .None },
+        free: s.free,
+    }
+}
+
+@derive(Eq)
+pub struct AvoidMover {
+    pub id: str
+    pub at: pe_math.Vec2
+    pub span: [f32; 2]
+    pub radius: f32
+    pub velocity: pe_math.Vec2
+    pub wish: pe_math.Vec2
+    pub priority: f32
+    pub layer: u32
+    pub mask: u32
+    pub steer: bool
+    pub give: bool
+}
+
+@deterministic
+pub fn AvoidMover.outranks(a: AvoidMover, b: AvoidMover) -> bool {
+    a.priority > b.priority || (a.priority == b.priority && pe_codec.cmp_str_bytes(a.id, b.id) is .Less)
+}
+
+@deterministic
+pub fn AvoidMover.from_other(mesh: NavMesh, e: NavBodyEntry) -> Option<AvoidMover> {
+    if !e.pose.enabled || e.body.sensor || e.body.kind is .Static { return .None }
+    let (radius, half) = match e.body.shape {
+        .Capsule { radius, half_height } => (radius, radius + half_height)
+        .Sphere { radius } => (radius, radius)
+        _ => return .None
+    }
+    if mesh.fixed.contains(e.id) { return .None }
+    let moved = match e.pose.movement {
+        .Some(m) => [m.displacement[0u64] * SIM_HZ, m.displacement[1u64] * SIM_HZ, m.displacement[2u64] * SIM_HZ]
+        .None => e.pose.velocity
+    }
+    let vel = pe_math.Vec2.new(moved[0u64], moved[2u64])
+    let t = e.pose.translation
+    .Some(AvoidMover {
+        id: e.id.clone()
+        at: pe_math.Vec2.new(t[0u64], t[2u64])
+        span: [t[1u64] - half, t[1u64] + half]
+        radius
+        velocity: vel
+        wish: vel
+        priority: 3.4e38f32
+        layer: e.body.layer
+        mask: e.body.mask
+        steer: false
+        give: false
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct AvoidLine {
+    pub point: pe_math.Vec2
+    pub normal: pe_math.Vec2
+}
+
+@deterministic
+@inline
+pub fn AvoidLine.depth(l: AvoidLine, v: pe_math.Vec2) -> f32 {
+    v.sub(l.point).dot(l.normal)
+}
+
+@derive(Copy, Eq, Show)
+priv struct AvoidLimit {
+    toward: pe_math.Vec2
+    most: f32
+}
+
+/// Exact f32 IEEE-754 half-plane escape vector (`avoid.rs::escape`).
+@deterministic
+pub fn avoid_escape(offset: pe_math.Vec2, relative: pe_math.Vec2, reach: f32, horizon: f32, flip: bool) -> (pe_math.Vec2, pe_math.Vec2) {
+    let dist2 = offset.length_squared()
+    let tie = if flip { pe_math.Vec2.new(-1.0f32, 0.0f32) } else { pe_math.Vec2.new(1.0f32, 0.0f32) }
+    if dist2 <= reach * reach {
+        let w = relative.sub(offset.scale(SIM_HZ))
+        let len = w.length()
+        let normal = if len > AVOID_EPS { w.scale(1.0f32 / len) } else { tie }
+        return (normal.scale(reach * SIM_HZ - len), normal)
+    }
+    let w = relative.sub(offset.scale(1.0f32 / horizon))
+    let along = w.dot(offset)
+    if along < 0.0f32 && along * along > reach * reach * w.length_squared() {
+        let len = w.length()
+        let normal = w.scale(1.0f32 / len)
+        return (normal.scale(reach / horizon - len), normal)
+    }
+    let leg = std.f32.sqrt(dist2 - reach * reach)
+    let cross = offset.x * w.y - offset.y * w.x
+    if cross >= 0.0f32 {
+        let side = pe_math.Vec2.new(
+            (offset.x * leg - offset.y * reach) / dist2,
+            (offset.x * reach + offset.y * leg) / dist2,
+        )
+        let normal = pe_math.Vec2.new(-side.y, side.x)
+        (side.scale(relative.dot(side)).sub(relative), normal)
+    } else {
+        let side = pe_math.Vec2.new(
+            (offset.x * leg + offset.y * reach) / dist2,
+            (-offset.x * reach + offset.y * leg) / dist2,
+        )
+        let normal = pe_math.Vec2.new(side.y, -side.x)
+        (side.scale(relative.dot(side)).sub(relative), normal)
+    }
+}
+
+@deterministic
+priv fn avoid_worst(lines: [AvoidLine], v: pe_math.Vec2) -> f32 {
+    let w = 0.0f32
+    for i in 0u64..lines.len() {
+        let d = -lines[i].depth(v)
+        if d > w { w = d }
+    }
+    w
+}
+
+@deterministic
+priv fn avoid_limits_ok(limits: [AvoidLimit], v: pe_math.Vec2) -> bool {
+    for i in 0u64..limits.len() {
+        if v.dot(limits[i].toward) > limits[i].most + AVOID_EPS { return false }
+    }
+    true
+}
+
+/// Checks if a steered step stays on the current cell or a directly joined plain neighbor (`avoid.rs::onto`).
+@deterministic
+pub fn avoid_onto(layer: NavLayer, here: u32, at: [f32; 3], step: pe_math.Vec2) -> bool {
+    let .Some(next) = layer.pick([at[0u64] + step.x, at[1u64], at[2u64] + step.y]) else { return false }
+    if next == here { return true }
+    let edges = layer.spans[here.to_u64()].edges
+    for i in 0u64..edges.len() {
+        if edges[i].to == next && edges[i].link is .None { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct AvoidMode {
+    pub use_layer_bound: bool
+    pub crossing: bool
+}
+
+pub fn AvoidMode.free() -> AvoidMode {
+    AvoidMode { use_layer_bound: false, crossing: false }
+}
+
+/// Exact half-plane LP optimum inside the speed disc (`avoid.rs::choose`).
+@deterministic
+pub fn avoid_choose(
+    lines: [AvoidLine],
+    wish: pe_math.Vec2,
+    speed: f32,
+    limits: [AvoidLimit],
+    mode: AvoidMode,
+    layer_opt: Option<view NavLayer>,
+    here_opt: Option<u32>,
+    at: [f32; 3],
+) -> pe_math.Vec2 {
+    let sp_lim = (speed + AVOID_EPS) * (speed + AVOID_EPS)
+    if wish.length_squared() <= sp_lim && avoid_worst(lines, wish) <= AVOID_EPS
+        && avoid_cand_allowed(wish, wish, limits, mode.use_layer_bound, layer_opt, here_opt, at, mode.crossing)
+    {
+        return wish
+    }
+    let options = Vec.with_capacity<pe_math.Vec2>(40u64 + lines.len() * (lines.len() + 5u64) / 2u64)
+    for i in 0u64..lines.len() {
+        let a = lines[i]
+        let along = pe_math.Vec2.new(a.normal.y, -a.normal.x)
+        options.push(wish.add(a.normal.scale(a.point.sub(wish).dot(a.normal))))
+        for j in (i + 1u64)..lines.len() {
+            let b = lines[j]
+            let turn = along.dot(b.normal)
+            if std.f32.abs(turn) > 0.000001f32 {
+                options.push(a.point.add(along.scale(b.point.sub(a.point).dot(b.normal) / turn)))
+            }
+        }
+        let mid = a.point.dot(along)
+        let reach = mid * mid - (a.point.length_squared() - speed * speed)
+        if reach >= 0.0f32 {
+            let root = std.f32.sqrt(reach)
+            options.push(a.point.add(along.scale(-mid + root)))
+            options.push(a.point.add(along.scale(-mid - root)))
+        }
+    }
+    for ci in 0u64..4u64 {
+        let cx = AVOID_COMPASS[ci][0u64]
+        let cy = AVOID_COMPASS[ci][1u64]
+        let quads: [[f32; 2]; 4] = [[cx, cy], [cy, -cx], [-cx, -cy], [-cy, cx]]
+        for qi in 0u64..4u64 {
+            let v = pe_math.Vec2.new(quads[qi][0u64], quads[qi][1u64])
+            options.push(v.scale(speed))
+            options.push(v.scale(speed * 0.5f32))
+        }
+    }
+    options.push(wish.scale(0.5f32))
+    options.push(pe_math.Vec2.zero())
+
+    let best_score = 0.0f32
+    let best_far = 0.0f32
+    let best_v = pe_math.Vec2.zero()
+    let found = false
+    for oi in 0u64..options.len() {
+        let v = options[oi]
+        if !v.is_finite() || v.length_squared() > sp_lim { continue }
+        if !avoid_cand_allowed(v, wish, limits, mode.use_layer_bound, layer_opt, here_opt, at, mode.crossing) { continue }
+        let score = pe_math.f32_max(avoid_worst(lines, v) - AVOID_EPS, 0.0f32)
+        let far = v.sub(wish).length_squared()
+        if !found || score < best_score || (score == best_score && far < best_far) {
+            found = true
+            best_score = score
+            best_far = far
+            best_v = v
+        }
+    }
+    if found { best_v } else { pe_math.Vec2.zero() }
+}
+
+@deterministic
+priv fn avoid_cand_allowed(
+    v: pe_math.Vec2,
+    wish: pe_math.Vec2,
+    limits: [AvoidLimit],
+    use_layer_bound: bool,
+    layer_opt: Option<view NavLayer>,
+    here_opt: Option<u32>,
+    at: [f32; 3],
+    crossing: bool,
+) -> bool {
+    if !avoid_limits_ok(limits, v) { return false }
+    if !use_layer_bound { return true }
+    if crossing && v.x == wish.x && v.y == wish.y { return true }
+    match (layer_opt, here_opt) {
+        (.Some(layer), .Some(here)) => avoid_onto(layer, here, at, v.scale(SIM_DT))
+        _ => true
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AvoidOutcome {
+    pub velocity: pe_math.Vec2
+    pub neighbors: u8
+    pub nearest: Option<u64>
+    pub pressed: bool
+    pub outranked: bool
+    pub crowded: bool
+}
+
+/// Solves deterministic local velocity-obstacle steering for `movers[me]` (`avoid.rs::solve`).
+@deterministic
+pub fn avoid_solve(
+    me: u64,
+    movers: [AvoidMover],
+    c: Avoidance,
+    speed: f32,
+    mode: AvoidMode,
+    layer_opt: Option<view NavLayer>,
+    here_opt: Option<u32>,
+    at: [f32; 3],
+) -> AvoidOutcome {
+    let a = movers[me]
+    let near_gap = Vec.new<f32>()
+    let near_idx = Vec.new<u64>()
+    for j in 0u64..movers.len() {
+        if j == me { continue }
+        let b = movers[j]
+        if a.span[0u64] > b.span[1u64] || b.span[0u64] > a.span[1u64]
+            || (a.mask & b.layer) == 0u32 || (b.mask & a.layer) == 0u32
+        {
+            continue
+        }
+        let reach = c.range + a.radius + b.radius
+        let gap = b.at.sub(a.at).length_squared()
+        if gap <= reach * reach {
+            near_gap.push(gap)
+            near_idx.push(j)
+        }
+    }
+    // Sort neighbors by (gap, id)
+    let nn = near_gap.len()
+    for i in 1u64..nn {
+        let j = i
+        while j > 0u64 {
+            let cmp_g = total_cmp_f32(near_gap[j], near_gap[j - 1u64])
+            let less = match cmp_g {
+                .Less => true
+                .Equal => pe_codec.cmp_str_bytes(movers[near_idx[j]].id, movers[near_idx[j - 1u64]].id) is .Less
+                .Greater => false
+            }
+            if less {
+                near_gap.swap(j, j - 1u64)
+                near_idx.swap(j, j - 1u64)
+                j -= 1u64
+            } else { break }
+        }
+    }
+    let kept = if nn > c.neighbors { c.neighbors } else { nn }
+    let lines = Vec.with_capacity<AvoidLine>(kept)
+    let limits = Vec.with_capacity<AvoidLimit>(kept)
+    let outranked = false
+    let crowded = false
+    for ni in 0u64..kept {
+        let gap = near_gap[ni]
+        let j = near_idx[ni]
+        let b = movers[j]
+        let reach = a.radius + b.radius
+        let close = gap <= (reach + 0.6f32) * (reach + 0.6f32)
+        if close { crowded = true }
+        let centres = std.f32.sqrt(gap)
+        if centres > AVOID_EPS {
+            let toward = b.at.sub(a.at).scale(1.0f32 / centres)
+            let room = pe_math.f32_max(centres - reach, 0.0f32) * SIM_HZ
+            let most = if b.steer {
+                room * 0.5f32
+            } else {
+                pe_math.f32_max(room + pe_math.f32_min(b.velocity.dot(toward), 0.0f32), 0.0f32)
+            }
+            limits.push(AvoidLimit { toward, most })
+        }
+        if b.steer && b.give && a.outranks(b) { continue }
+        let other = if !b.steer {
+            b.velocity
+        } else if a.give && b.outranks(a) {
+            b.wish
+        } else {
+            b.velocity
+        }
+        let share = if !b.steer || (a.give && b.outranks(a)) {
+            1.0f32
+        } else {
+            b.priority / (a.priority + b.priority)
+        }
+        if b.steer && close && b.outranks(a) { outranked = true }
+        let flip = pe_codec.cmp_str_bytes(a.id, b.id) is .Greater
+        let (change, normal) = avoid_escape(b.at.sub(a.at), a.velocity.sub(other), reach, c.horizon, flip)
+        lines.push(AvoidLine { point: a.velocity.add(change.scale(share)), normal })
+    }
+    let vel = avoid_choose(lines.view_of(), a.wish, speed, limits.view_of(), mode, layer_opt, here_opt, at)
+    AvoidOutcome {
+        velocity: vel
+        neighbors: kept.to_u8()
+        nearest: if kept > 0u64 { .Some(near_idx[0u64]) } else { .None }
+        pressed: vel.x != a.wish.x || vel.y != a.wish.y
+        outranked
+        crowded
+    }
+}
+
+@deterministic
+pub fn SteerState.settle(mut s: SteerState, out: AvoidOutcome, moved: f32, wish: f32) {
+    let slow = wish > 0.0005f32 && moved < 0.25f32 * wish
+    if s.give > 0u16 { s.give -= 1u16 }
+    if out.pressed && slow {
+        if s.stall < 255u8 { s.stall += 1u8 }
+    } else {
+        s.stall = if s.stall >= 2u8 { s.stall - 2u8 } else { 0u8 }
+    }
+    if s.stall >= AVOID_STALL && out.outranked {
+        s.give = AVOID_GIVE
+        s.stall = 0u8
+    }
+    s.loose = if out.pressed { AVOID_LOOSE } else if s.loose > 0u8 { s.loose - 1u8 } else { 0u8 }
+    s.pressed = out.pressed
+    s.crowded = out.crowded
+    s.neighbors = out.neighbors
+}
+
+// ============================================================================
+// Incremental Runtime Rebake (`walk/rebake.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct DirtyColumn {
+    pub ordinal: u8
+    pub column: u64
+}
+
+@deterministic
+priv fn dirty_less(a: DirtyColumn, b: DirtyColumn) -> bool {
+    if a.ordinal != b.ordinal { return a.ordinal < b.ordinal }
+    a.column < b.column
+}
+
+@deterministic
+priv fn insert_dirty(mut xs: Vec<DirtyColumn>, item: DirtyColumn) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if dirty_less(xs[mid], item) { lo = mid + 1u64 }
+        else if dirty_less(item, xs[mid]) { hi = mid }
+        else { return }
+    }
+    xs.push(item)
+    let j = xs.len() - 1u64
+    while j > lo { xs.swap(j, j - 1u64); j -= 1u64 }
+}
+
+@deterministic
+priv fn pop_first_dirty(mut xs: Vec<DirtyColumn>) -> Option<DirtyColumn> {
+    if xs.is_empty() { return .None }
+    let top = xs[0u64]
+    let n = xs.len()
+    for i in 1u64..n { xs[i - 1u64] = xs[i] }
+    xs.truncate(n - 1u64)
+    .Some(top)
+}
+
+pub struct RebakeState {
+    pub epoch: u32
+    pub jobs: u32
+    pub columns_rebuilt: u64
+    pub dirty: Vec<DirtyColumn>
+    pub sources: Vec<DirtyColumn>
+    pub relink: bool
+    pub moved_fixed: pe_codec.SortedMap<Option<([f32; 3], [f32; 4])>>
+    pub shape_versions: pe_codec.SortedMap<u64>
+    pub live_mesh: Option<NavMesh>
+}
+
+pub fn RebakeState.empty() -> RebakeState {
+    RebakeState {
+        epoch: 0u32, jobs: 0u32, columns_rebuilt: 0u64,
+        dirty: Vec.new<DirtyColumn>(), sources: Vec.new<DirtyColumn>(), relink: false,
+        moved_fixed: pe_codec.SortedMap.new<Option<([f32; 3], [f32; 4])>>(),
+        shape_versions: pe_codec.SortedMap.new<u64>(),
+        live_mesh: .None,
+    }
+}
+
+@deterministic
+pub fn RebakeState.busy(r: RebakeState) -> bool {
+    r.relink || !r.dirty.is_empty() || !r.sources.is_empty()
+}
+
+/// Clears columns in `layer`, removing dead spans and incident edges (`rebake.rs::Layer::clear`).
+@deterministic
+priv fn layer_clear_columns(mut layer: NavLayer, cols: [u64], authored: u64, mut touched: Vec<u32>) {
+    let dead = Vec.new<u32>()
+    for ci in 0u64..cols.len() {
+        let c = cols[ci]
+        for k in 0u64..layer.columns[c].len() {
+            let _ = sorted_u32_insert(mut dead, layer.columns[c][k])
+        }
+        layer.columns[c].clear()
+    }
+    if dead.is_empty() { return }
+    let near = Vec.new<u32>()
+    let dirs: [[i32; 2]; 8] = [
+        [-1i32, -1i32], [0i32, -1i32], [1i32, -1i32], [-1i32, 0i32],
+        [1i32, 0i32], [-1i32, 1i32], [0i32, 1i32], [1i32, 1i32],
+    ]
+    for ci in 0u64..cols.len() {
+        let c = cols[ci]
+        for di in 0u64..8u64 {
+            if layer.grid.offset(c, dirs[di][0u64], dirs[di][1u64]) is .Some(nc) {
+                for k in 0u64..layer.columns[nc].len() {
+                    let _ = sorted_u32_insert(mut near, layer.columns[nc][k])
+                }
+            }
+        }
+    }
+    for ni in 0u64..near.len() {
+        let id = near[ni]
+        let old = layer.spans[id.to_u64()].edges
+        let kept = Vec.with_capacity<NavEdge>(old.len())
+        for ei in 0u64..old.len() {
+            let e = old[ei]
+            let drop = if e.link is .Some(_) {
+                false
+            } else {
+                let d_to = sorted_u32_contains(dead.view_of(), e.to)
+                let d_side = match e.sides {
+                    .Some(s) => sorted_u32_contains(dead.view_of(), s[0u64]) || sorted_u32_contains(dead.view_of(), s[1u64])
+                    .None => false
+                }
+                d_to || d_side
+            }
+            if !drop { kept.push(e) }
+        }
+        if kept.len() != old.len() { let _ = sorted_u32_insert(mut touched, id) }
+        layer.spans[id.to_u64()].edges = move kept
+    }
+    for i in 0u64..layer.links.len() {
+        if layer.links[i] is .Resolved { pair } {
+            let a = pair[0u64]
+            let b = pair[1u64]
+            let da = sorted_u32_contains(dead.view_of(), a)
+            let db = sorted_u32_contains(dead.view_of(), b)
+            if !da && !db { continue }
+            let tag = i.to_u16()
+            if !da {
+                remove_edges_with_link(mut layer.spans[a.to_u64()].edges, tag)
+                let _ = sorted_u32_insert(mut touched, a)
+            }
+            if !db {
+                remove_edges_with_link(mut layer.spans[b.to_u64()].edges, tag)
+                let _ = sorted_u32_insert(mut touched, b)
+            }
+            if i >= authored {
+                layer.links[i] = .Failed { reason: "removed" }
+                layer.hops[i - authored] = generated_hop_link(.Passage, 0u32, 0u32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+                let _ = sorted_u16_insert(mut layer.spare_hops, (i - authored).to_u16())
+            } else {
+                layer.links[i] = .Failed { reason: "rebaking" }
+            }
+        }
+    }
+    for di in 0u64..dead.len() {
+        let id = dead[di]
+        layer.spans[id.to_u64()] = NavSpan.blank()
+        let _ = sorted_u32_insert(mut layer.free_ids, id)
+        let _ = sorted_u32_insert(mut touched, id)
+    }
+}
+
+@deterministic
+priv fn remove_edges_with_link(mut edges: Vec<NavEdge>, tag: u16) {
+    let out = Vec.with_capacity<NavEdge>(edges.len())
+    for i in 0u64..edges.len() {
+        let keep = match edges[i].link { .Some(l) => l != tag, .None => true }
+        if keep { out.push(edges[i]) }
+    }
+    edges = move out
+}
+
+@deterministic
+priv fn layer_cross_diag(mut layer: NavLayer, ctx: BakeContext, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
+    let w = layer.grid.width
+    let rm = layer.spans[m.to_u64()].column / w
+    let rn = layer.spans[n.to_u64()].column / w
+    let a = if rm < rn { m } else { n }
+    let b = if rm < rn { n } else { m }
+    let a_edges = layer.spans[a.to_u64()].edges
+    for i in 0u64..a_edges.len() {
+        if a_edges[i].to == b && a_edges[i].sides is .Some(_) { return }
+    }
+    let cfrom = layer.spans[a.to_u64()].column
+    let cto = layer.spans[b.to_u64()].column
+    let dx = (cto % w).to_i32() - (cfrom % w).to_i32()
+    let .Some(cx) = layer.grid.offset(cfrom, dx, 0i32) else { return }
+    let .Some(cz) = layer.grid.offset(cfrom, 0i32, 1i32) else { return }
+    let .Some(sx) = layer.through(a, b, cx) else { return }
+    let .Some(sz) = layer.through(a, b, cz) else { return }
+    let open = ctx.connect_spans(layer.profile, layer.span_place(a), layer.span_place(b), links)
+    if add_span_edges(a, b, mut layer, .Some([sx, sz]), open) {
+        let _ = sorted_u32_insert(mut touched, a)
+        let _ = sorted_u32_insert(mut touched, b)
+    }
+}
+
+@deterministic
+priv fn layer_rebuild_column(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, column: u64, mut touched: Vec<u32>) fails { NavError } {
+    let floors = Vec.new<([f32; 3], [f32; 3], str)>()
+    let dummy_stats = BakeStats.zero()
+    ctx.sample_column(layer.profile, layer.grid, column, mut dummy_stats, mut floors)?
+    let fresh = Vec.new<u32>()
+    for fi in 0u64..floors.len() {
+        let item = floors[fi]
+        let id = match sorted_u32_pop_first(mut layer.free_ids) {
+            .Some(fid) => fid
+            .None => {
+                let next_id = layer.spans.len().to_u32()
+                layer.spans.push(NavSpan.blank())
+                next_id
+            }
+        }
+        layer.spans[id.to_u64()] = NavSpan {
+            column, at: item.0, normal: item.1, support: item.2.clone(), poly: NO_POLY, edges: Vec.new<NavEdge>(),
+        }
+        layer.columns[column].push(id)
+        fresh.push(id)
+        let _ = sorted_u32_insert(mut touched, id)
+    }
+    if !layer.profile.medium.is_walk() {
+        for fi in 0u64..fresh.len() { layer.connect_lattice_cell(ctx, fresh[fi], mut touched) }
+        return
+    }
+    let ortho: [[i32; 3]; 4] = [[1i32, 0i32, 1i32], [-1i32, 0i32, 0i32], [0i32, 1i32, 1i32], [0i32, -1i32, 0i32]]
+    for di in 0u64..4u64 {
+        let dx = ortho[di][0u64]
+        let dz = ortho[di][1u64]
+        let fwd = ortho[di][2u64] == 1i32
+        let .Some(next) = layer.grid.offset(column, dx, dz) else { continue }
+        for fi in 0u64..fresh.len() {
+            let m = fresh[fi]
+            let ncol = layer.columns[next].len()
+            for slot in 0u64..ncol {
+                let n = layer.columns[next][slot]
+                let a = if fwd { m } else { n }
+                let b = if fwd { n } else { m }
+                let open = ctx.connect_spans(layer.profile, layer.span_place(a), layer.span_place(b), config.links.view_of())
+                if add_span_edges(a, b, mut layer, .None, open) {
+                    let _ = sorted_u32_insert(mut touched, n)
+                }
+            }
+        }
+    }
+    let diags: [[i32; 2]; 4] = [[1i32, 1i32], [-1i32, 1i32], [1i32, -1i32], [-1i32, -1i32]]
+    for di in 0u64..4u64 {
+        let dx = diags[di][0u64]
+        let dz = diags[di][1u64]
+        if layer.grid.offset(column, dx, dz) is .Some(next) {
+            for fi in 0u64..fresh.len() {
+                for slot in 0u64..layer.columns[next].len() {
+                    layer_cross_diag(mut layer, ctx, config.links.view_of(), fresh[fi], layer.columns[next][slot], mut touched)
+                }
+            }
+        }
+        if layer.grid.offset(column, dx, 0i32) is .Some(pcol) && layer.grid.offset(column, 0i32, dz) is .Some(qcol) {
+            for i in 0u64..layer.columns[pcol].len() {
+                for j in 0u64..layer.columns[qcol].len() {
+                    layer_cross_diag(mut layer, ctx, config.links.view_of(), layer.columns[pcol][i], layer.columns[qcol][j], mut touched)
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn layer_reoffer_column(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
+    let base = config.links.len()
+    let ncol = layer.columns[column].len()
+    for slot in 0u64..ncol {
+        let from = layer.columns[column][slot]
+        let old = layer.spans[from.to_u64()].edges
+        let kept = Vec.with_capacity<NavEdge>(old.len())
+        let gone = Vec.new<u64>()
+        for ei in 0u64..old.len() {
+            let e = old[ei]
+            if e.link is .Some(k) && k.to_u64() >= base {
+                gone.push(k.to_u64())
+            } else {
+                kept.push(e)
+            }
+        }
+        layer.spans[from.to_u64()].edges = move kept
+        for gi in 0u64..gone.len() {
+            let k = gone[gi]
+            layer.links[k] = .Failed { reason: "removed" }
+            layer.hops[k - base] = generated_hop_link(.Passage, 0u32, 0u32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+            let _ = sorted_u16_insert(mut layer.spare_hops, (k - base).to_u16())
+        }
+        let _ = layer.offer_hops_from(ctx, config, from)
+        layer.sort_edges()
+        let _ = sorted_u32_insert(mut touched, from)
+    }
+}
+
+// ============================================================================
+// Follower State Machine (`Agent` & `Agents`, `walk/drive.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AgentPhase {
+    Ground
+    Board
+    Ride
+    Depart
+    Hop
+    Fall
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spending {
+    pub spent: u64
+    pub wait: u8
+}
+
+@derive(Eq)
+pub struct AgentTrack {
+    pub status: str
+    pub phase: AgentPhase
+    pub link: Option<str>
+    pub next: Option<[f32; 3]>
+    pub navigation_revision: str
+    pub blocked: Option<Block>
+    pub invalidated: Option<Block>
+    pub expansions: u64
+    pub total_expansions: u64
+    pub plans: u32
+    pub invalidations: u32
+    pub index: u64
+    pub points: u64
+    pub stuck: u8
+    pub hop: u16
+    pub handoff: Option<Handoff>
+}
+
+pub fn AgentTrack.default() -> AgentTrack {
+    AgentTrack {
+        status: "", phase: .Ground, link: .None, next: .None, navigation_revision: "",
+        blocked: .None, invalidated: .None, expansions: 0u64, total_expansions: 0u64,
+        plans: 0u32, invalidations: 0u32, index: 0u64, points: 0u64, stuck: 0u8, hop: 0u16, handoff: .None,
+    }
+}
+
+pub fn AgentTrack.clone_track(t: AgentTrack) -> AgentTrack {
+    AgentTrack {
+        status: t.status.clone(), phase: t.phase,
+        link: match t.link { .Some(l) => .Some(l.clone()), .None => .None },
+        next: t.next, navigation_revision: t.navigation_revision.clone(),
+        blocked: match t.blocked { .Some(b) => .Some(b.clone_block()), .None => .None },
+        invalidated: match t.invalidated { .Some(b) => .Some(b.clone_block()), .None => .None },
+        expansions: t.expansions, total_expansions: t.total_expansions,
+        plans: t.plans, invalidations: t.invalidations, index: t.index, points: t.points,
+        stuck: t.stuck, hop: t.hop,
+        handoff: match t.handoff { .Some(h) => .Some(h.clone_handoff()), .None => .None },
+    }
+}
+
+@derive(Eq)
+pub struct NavAgent {
+    pub goal: Goal
+    pub track: AgentTrack
+    pub route: Option<Ticket>
+    pub search: Option<NavSearch>
+    pub board_offset: Option<[f32; 3]>
+    pub last: [f32; 3]
+    pub steer: SteerState
+    pub spending: Option<Spending>
+}
+
+pub fn NavAgent.new(goal: Goal) -> NavAgent {
+    NavAgent {
+        goal: goal.clone_goal()
+        track: AgentTrack.default()
+        route: .None
+        search: .None
+        board_offset: .None
+        last: [0.0f32, 0.0f32, 0.0f32]
+        steer: SteerState.default()
+        spending: match goal.budget { .Some(_) => .Some(Spending { spent: 0u64, wait: 0u8 }), .None => .None }
+    }
+}
+
+pub fn NavAgent.clone_agent(a: NavAgent) -> NavAgent {
+    NavAgent {
+        goal: a.goal.clone_goal()
+        track: a.track.clone_track()
+        route: match a.route { .Some(r) => .Some(r.clone_ticket()), .None => .None }
+        search: match a.search { .Some(s) => .Some(s.clone_search()), .None => .None }
+        board_offset: a.board_offset
+        last: a.last
+        steer: a.steer.clone_steer()
+        spending: a.spending
+    }
+}
+
+@deterministic
+pub fn NavAgent.exhausted(a: NavAgent) -> bool {
+    match a.track.blocked {
+        .Some(b) => b.reason == EXHAUSTED
+        .None => false
+    }
+}
+
+@deterministic
+priv fn NavAgent.fail_with(mut a: NavAgent, block: Block) {
+    a.track.blocked = .Some(block.clone_block())
+    a.track.status = "blocked"
+    a.track.handoff = .None
+    a.track.next = .None
+    a.track.link = .None
+    a.track.phase = .Ground
+    a.track.hop = 0u16
+    a.board_offset = .None
+    a.route = .None
+    a.search = .None
+}
+
+@deterministic
+priv fn NavAgent.invalidate_with(mut a: NavAgent, block: Block) {
+    a.track.invalidated = .Some(block.clone_block())
+    a.track.handoff = .None
+    a.track.invalidations += 1u32
+    a.track.stuck = 0u8
+    a.track.index = 0u64
+    a.track.points = 0u64
+    let airborne = (a.track.phase is .Hop) || (a.track.phase is .Fall)
+    a.track.phase = if airborne { .Fall } else { .Ground }
+    a.track.hop = 0u16
+    a.board_offset = .None
+    a.track.status = ""
+    a.route = .None
+    a.search = .None
+}
+
+@deterministic
+pub fn NavAgent.remesh(mut a: NavAgent, revision: str, touched_cells: [u32]) {
+    if a.search is .Some(s) {
+        if s.touches(touched_cells) { a.search = .None }
+    }
+    if a.route is .Some(r) {
+        let hit = for i in 0u64..r.cells.len() {
+            if sorted_u32_contains(touched_cells, r.cells[i]) { break true }
+        } else { false }
+        if hit {
+            a.invalidate_with(Block.new("meshChanged", .None, .None))
+        } else {
+            let next_r = r.clone_ticket()
+            next_r.mesh_revision = revision.clone()
+            a.route = .Some(move next_r)
+        }
+    }
+}
+
+@deterministic
+priv fn first_waypoint_index(v: LiveView, layer: NavLayer, at: [f32; 3], path: Ticket) -> u64 {
+    let first = path.cells[0u64]
+    if !layer.profile.medium.is_walk() || path.link_at_index(0u64) is .Some(_) { return 0u64 }
+    if !(layer.pick(at) is .Some(pc) && pc == first) { return 0u64 }
+    let origin = horiz_vec2(layer.at(first))
+    let next_pt = if path.cells.len() > 1u64 { layer.at(path.cells[1u64]) } else { path.to }
+    let edge = horiz_vec2(next_pt).sub(origin)
+    let offset = horiz_vec2(at).sub(origin)
+    let along = offset.dot(edge)
+    let tol = pe_math.f32_min(layer.profile.padding, 0.002f32)
+    let ahead = along > 0.0f32
+        && along <= edge.length_squared()
+        && std.f32.abs(vec2_perp_dot(offset, edge)) <= tol * edge.length()
+    if ahead && v.blocked(layer, at, next_pt, .None) is .None { 1u64 } else { 0u64 }
+}
+
+@deterministic
+priv fn NavAgent.on_crossing(a: NavAgent, layer: NavLayer, config: WalkConfig, at: [f32; 3]) -> bool {
+    if a.track.link is .None || !(a.track.phase is .Ground) { return false }
+    let .Some(path) = a.route else { return false }
+    if a.track.index == 0u64 { return false }
+    let .Some(lid) = path.link_at_index(a.track.index - 1u64) else { return false }
+    let link = layer.link_at(config, lid)
+    if link.kind.hop() || link.ride is .Some(_) { return false }
+    let pa = layer.at(path.cells[a.track.index - 1u64])
+    let pb = layer.at(path.cells[a.track.index])
+    let offset = horiz_vec2(at).sub(horiz_vec2(pa))
+    let edge = horiz_vec2(pb).sub(horiz_vec2(pa))
+    let l2 = edge.length_squared()
+    if l2 <= 1.0e-12f32 { return false }
+    let t = offset.dot(edge) / l2
+    t >= 0.0f32 && t <= 1.0f32
+        && offset.sub(edge.scale(t)).length() <= pe_math.f32_min(layer.profile.radius, 0.5f32 * link.width)
+        && std.f32.abs(at[1u64] - (pa[1u64] + (pb[1u64] - pa[1u64]) * t)) <= layer.height_tolerance()
+}
+
+@deterministic
+priv fn NavAgent.astray(a: NavAgent, layer: NavLayer, config: WalkConfig, at: [f32; 3]) -> bool {
+    let .Some(path) = a.route else { return false }
+    let .Some(here) = layer.pick(at) else { return false }
+    let from = if a.track.index < path.cells.len() { a.track.index } else { path.cells.len() - 1u64 }
+    let lo = if from > 0u64 { from - 1u64 } else { 0u64 }
+    let hi = if from + 4u64 < path.cells.len() { from + 4u64 } else { path.cells.len() }
+    for i in lo..hi {
+        if path.cells[i] == here { return false }
+    }
+    if a.on_crossing(layer, config, at) { return false }
+    let edges = layer.spans[here.to_u64()].edges
+    for i in 0u64..edges.len() {
+        if edges[i].link is .None && edges[i].to == path.cells[from] { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn NavAgent.direct(
+    mut a: NavAgent,
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    at: [f32; 3],
+    leave: Option<LeavePlan>,
+) -> CharacterMove fails { NavError } {
+    let profile = layer.profile
+    let stationary = profile.controller([0.0f32, 0.0f32, 0.0f32])
+    if a.steer.loose > 0u8 && !a.steer.crowded && (a.track.phase is .Ground) && a.astray(layer, mesh.config, at) {
+        a.invalidate_with(Block.new("displaced", .None, .None))
+        a.track.status = "planning"
+        return stationary
+    }
+    let .Some(path) = a.route else { return stationary }
+    let .Some(actor_id) = v.actor else { return stationary }
+    let .Some(entry) = physics.body_view(actor_id) else { return stationary }
+    let pose = entry.pose
+    let threshold = pe_math.f32_clamp(a.goal.speed / SIM_HZ * 0.26f32, 0.002f32, 0.035f32)
+    if a.goal.look_ahead > 0.0f32 && a.goal.acceptance > threshold { threshold = a.goal.acceptance }
+    let height_tol = layer.height_tolerance()
+    let volume = !profile.medium.is_walk()
+    let target = path.to
+    a.track.status = "moving"
+    a.track.handoff = .None
+    a.track.link = .None
+    a.steer.free = true
+
+    // Loose sidestep advancement
+    if a.steer.loose > 0u8 {
+        if layer.pick(at) is .Some(here) {
+            let from = a.track.index
+            let ahead = if from + 4u64 < path.cells.len() { from + 4u64 } else { path.cells.len() }
+            let k = ahead
+            while k > from {
+                k -= 1u64
+                if path.cells[k] == here {
+                    let all_plain = for m in from..=k {
+                        if path.link_at_index(m) is .Some(_) || (m > 0u64 && path.link_at_index(m - 1u64) is .Some(_)) {
+                            break false
+                        }
+                    } else { true }
+                    if all_plain { a.track.index = k + 1u64 }
+                    break
+                }
+            }
+        }
+    }
+
+    while a.track.index < path.cells.len() {
+        let i = a.track.index
+        let next = layer.at(path.cells[i])
+        if i > 0u64 {
+            if path.link_at_index(i - 1u64) is .Some(lid) {
+                let link = layer.link_at(mesh.config, lid)
+                a.track.link = .Some(link.id.clone())
+                if link.kind.hop() {
+                    a.steer.free = false
+                    let from_pt = layer.at(path.cells[i - 1u64])
+                    if a.track.phase is .Ground {
+                        if v.check_hop(layer, link, from_pt, next)? is .Some(hit) {
+                            a.track.status = "waiting"
+                            a.track.blocked = .Some(move hit)
+                            a.track.next = .Some(next)
+                            return stationary
+                        }
+                        a.track.blocked = .None
+                        a.track.phase = .Hop
+                        a.track.hop = 0u16
+                    }
+                    if a.track.phase is .Hop {
+                        let course = HopCourse.new(profile.traversal, link.kind, from_pt, next)?
+                        let total = course.ticks()
+                        let k = a.track.hop.to_u32() + 1u32
+                        let lag = pe_math.Vec3.from_array(course.at(k)).sub(pe_math.Vec3.from_array(at))
+                        if k > total + 30u32 || lag.length() > HOP_LAG {
+                            a.invalidate_with(Block.new("missedLanding", .None, .Some(link.id.clone())))
+                            a.track.status = "falling"
+                            return stationary
+                        }
+                        a.track.hop = k.to_u16()
+                        if k <= total {
+                            a.track.status = link.kind.verb()
+                            a.track.next = .Some(next)
+                            return hop_controller(profile, lag.to_array())
+                        }
+                    }
+                }
+                if link.ride is .Some(ride) {
+                    a.steer.free = false
+                    let pair = match layer.links[lid.to_u64()] {
+                        .Resolved { pair } => pair
+                        .Failed { reason } => fail nav_err(reason)
+                    }
+                    let forward = pair[0u64] == path.cells[i - 1u64]
+                    let board = if forward { ride.board } else { ride.exit }
+                    let exit_pt = if forward { ride.exit } else { ride.board }
+                    let aboard = pose.grounded && match (pose.support, link.body) {
+                        (.Some(s), .Some(b)) => s == b
+                        _ => false
+                    }
+                    if a.track.phase is .Ground {
+                        if !v.dock(layer, terrain, link, board, ride.tolerance) {
+                            a.track.next = .Some(board)
+                            a.track.status = "waiting"
+                            return stationary
+                        }
+                        let .Some(bid) = link.body else { fail nav_err("missing boarding platform") }
+                        let .Some(deck_e) = physics.body_view(bid) else { fail nav_err("missing boarding platform") }
+                        let orient = safe_quat(deck_e.pose.rotation)
+                        let rel = orient.conjugate().mul_vec3(pe_math.Vec3.from_array(board).sub(pe_math.Vec3.from_array(deck_e.pose.translation)))
+                        a.board_offset = .Some(rel.to_array())
+                        a.track.phase = .Board
+                    }
+                    if a.track.phase is .Board {
+                        let marker = if aboard && a.board_offset is .Some(off) {
+                            let .Some(bid) = link.body else { fail nav_err("missing occupied platform") }
+                            let .Some(deck_e) = physics.body_view(bid) else { fail nav_err("missing occupied platform") }
+                            let orient = safe_quat(deck_e.pose.rotation)
+                            pe_math.Vec3.from_array(deck_e.pose.translation).add(orient.mul_vec3(pe_math.Vec3.from_array(off))).to_array()
+                        } else { board }
+                        let board_tol = pe_math.f32_max(threshold, 0.04f32)
+                        if aboard && horiz_dist(at, marker) <= board_tol {
+                            a.track.phase = .Ride
+                        } else if !aboard && !v.dock(layer, terrain, link, board, ride.tolerance) {
+                            a.track.phase = .Ground
+                            a.board_offset = .None
+                            a.track.status = "waiting"
+                            a.track.next = .Some(board)
+                            return stationary
+                        } else {
+                            target = marker
+                            a.track.status = "boarding"
+                            break
+                        }
+                    }
+                    if a.track.phase is .Ride {
+                        if !aboard {
+                            a.fail_with(Block.new("lostPlatform", link.body, .Some(link.id.clone())))
+                            return stationary
+                        }
+                        a.track.blocked = .None
+                        let exit_tol = pe_math.f32_max(ride.tolerance, 0.08f32)
+                        if v.dock(layer, terrain, link, exit_pt, ride.tolerance) && horiz_dist(at, exit_pt) <= exit_tol {
+                            if v.blocked(layer, at, next, .Some(link.clone_link())) is .Some(hit) {
+                                a.track.status = "waiting"
+                                a.track.blocked = .Some(move hit)
+                                a.track.next = .Some(next)
+                                return stationary
+                            }
+                            a.track.phase = .Depart
+                        } else {
+                            a.track.next = .Some(exit_pt)
+                            a.track.status = "riding"
+                            return stationary
+                        }
+                    }
+                    a.track.status = "departing"
+                }
+            }
+        }
+        let is_reached = if volume {
+            pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(next)).length() <= threshold
+        } else {
+            horiz_dist(at, next) <= threshold && std.f32.abs(at[1u64] - next[1u64]) <= height_tol
+        }
+        if is_reached {
+            if a.track.phase is .Depart { a.track.navigation_revision = "" }
+            a.track.phase = .Ground
+            a.track.hop = 0u16
+            a.board_offset = .None
+            a.track.index += 1u64
+            a.track.link = .None
+            continue
+        }
+        target = next
+        break
+    }
+
+    let at_end = a.track.index >= path.cells.len()
+    let reached_goal = if volume {
+        pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(target)).length() <= a.goal.acceptance
+    } else {
+        horiz_dist(at, target) <= a.goal.acceptance && std.f32.abs(at[1u64] - target[1u64]) <= height_tol
+    }
+    if at_end && reached_goal && (volume || pose.grounded) {
+        a.track.next = .None
+        a.steer.free = false
+        if leave is .Some(lp) {
+            a.track.handoff = lp.handoff(layer, path.to)
+            a.track.status = "handoff"
+            return stationary
+        }
+        a.track.status = "arrived"
+        return stationary
+    }
+    a.track.next = .Some(target)
+    let step_speed = a.goal.speed / SIM_HZ
+    if volume {
+        let d = vec3_clamp_len_max(pe_math.Vec3.from_array(target).sub(pe_math.Vec3.from_array(at)), step_speed)
+        return hop_controller(profile, d.to_array())
+    }
+    let delta = horiz_vec2(target).sub(horiz_vec2(at))
+    let d2 = vec2_clamp_len_max(delta, step_speed)
+    profile.controller([d2.x, 0.0f32, d2.y])
+}
+
+@deterministic
+priv fn NavAgent.update_and_step(
+    mut a: NavAgent,
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    goal: Goal,
+    leave: Option<LeavePlan>,
+    budget: u64,
+) -> (CharacterMove, u64) fails { NavError } {
+    if a.goal.profile != goal.profile || a.goal.to != goal.to || a.goal.to_level != goal.to_level || a.goal.exit != goal.exit {
+        let airborne = (a.track.phase is .Hop) || (a.track.phase is .Fall)
+        let held: Option<Spending> = if a.goal.budget == goal.budget { a.spending } else { .None }
+        let prev_bl: Option<Block> = match held {
+            .Some(sp) => if sp.wait > 0u8 {
+                match a.track.blocked { .Some(b) => .Some(b.clone_block()), .None => .None }
+            } else { .None }
+            .None => .None
+        }
+        a = NavAgent.new(goal)
+        if held is .Some(sp) { a.spending = .Some(sp) }
+        if prev_bl is .Some(bl) {
+            a.track.status = "blocked"
+            a.track.blocked = .Some(move bl)
+        }
+        if airborne { a.track.phase = .Fall }
+    } else {
+        if a.goal.budget != goal.budget {
+            a.spending = match goal.budget { .Some(_) => .Some(Spending { spent: 0u64, wait: 0u8 }), .None => .None }
+            if a.exhausted() { a.track.navigation_revision = "" }
+        }
+        a.goal = goal.clone_goal()
+    }
+    if a.search is .Some(s) {
+        if !s.matches_tiles(mesh) { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
+    }
+    if a.route is .Some(r) {
+        if r.mesh_revision != mesh.revision { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
+    }
+    a.steer.free = false
+    let .Some(actor_id) = v.actor else { fail nav_err("missing actor id") }
+    let at = layer.profile.check_actor(physics, actor_id)?
+    if a.track.phase is .Fall {
+        a.last = at
+        a.track.expansions = 0u64
+        let grounded = match physics.body_view(actor_id) { .Some(e) => e.pose.grounded, .None => false }
+        if grounded || a.track.hop >= 600u16 {
+            a.track.phase = .Ground
+            a.track.hop = 0u16
+        } else {
+            a.track.hop += 1u16
+            a.track.status = "falling"
+            a.track.next = .None
+            a.track.link = .None
+            return (hop_fall(layer.profile, a.track.hop.to_u32()), 0u64)
+        }
+    }
+
+    let changed = a.track.navigation_revision != v.revision
+    a.track.navigation_revision = v.revision.clone()
+    a.track.expansions = 0u64
+    let shift = if layer.profile.medium.is_walk() {
+        horiz_dist(at, a.last)
+    } else {
+        pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(a.last)).length()
+    }
+    let jump = shift > a.goal.speed / SIM_HZ * 1.4f32 + 0.2f32
+    if a.track.phase is .Ground {
+        if a.route is .Some(_) && jump {
+            a.invalidate_with(Block.new("actorMoved", .None, .None))
+        } else if a.route is .Some(_) && a.track.status == "moving" && !a.steer.crowded && shift < a.goal.speed / SIM_HZ * 0.03f32 {
+            a.track.stuck += 1u8
+            if a.track.stuck >= 12u8 { a.invalidate_with(Block.new("noProgress", .None, .None)) }
+        } else {
+            a.track.stuck = 0u8
+        }
+        if a.route is .Some(r) && changed {
+            let st = if a.track.index > 0u64 { a.track.index - 1u64 } else { 0u64 }
+            let start_i = if st < r.cells.len() { st } else { r.cells.len() - 1u64 }
+            if r.verify(v, mesh, layer, terrain, physics, start_i)? is .Some((_, bl)) {
+                a.invalidate_with(bl)
+            }
+        }
+    }
+    a.last = at
+    if a.route is .Some(_) {
+        return (a.direct(v, mesh, layer, terrain, physics, at, leave)?, 0u64)
+    }
+    if a.spending is .Some(sp) && sp.wait > 0u8 {
+        if changed || jump { a.track.navigation_revision = "" }
+        let sp2 = sp
+        sp2.wait -= 1u8
+        a.spending = .Some(sp2)
+        return (a.direct(v, mesh, layer, terrain, physics, at, leave)?, 0u64)
+    }
+    let stay_blocked = a.track.status == "blocked" && !changed && !jump && match a.track.blocked {
+        .Some(b) => b.reason != "changedDuringSearch"
+        .None => false
+    }
+    if stay_blocked {
+        return (a.direct(v, mesh, layer, terrain, physics, at, leave)?, 0u64)
+    }
+    a.track.blocked = .None
+    a.track.link = .None
+    a.track.next = .None
+    a.track.status = "planning"
+    if a.search is .Some(s) {
+        let base_c = match s.stood { .Some(st) => st, .None => s.start }
+        if !(layer.pick(at) is .Some(pc) && pc == base_c) {
+            a.invalidate_with(Block.new("actorMoved", .None, .None))
+            a.track.status = "planning"
+        }
+    }
+    if a.search is .None {
+        a.track.plans += 1u32
+        let init = match leave {
+            .Some(lp) => match lp.exit {
+                .Some(ex) => NavSearch.new_direct(v, mesh, layer, at, ex)
+                .None => {
+                    let open: [bool; 4] = [lp.sides[0u64] is .Some(_), lp.sides[1u64] is .Some(_), lp.sides[2u64] is .Some(_), lp.sides[3u64] is .Some(_)]
+                    NavSearch.new_leave(v, mesh, layer, at, lp.toward, open, lp.half)
+                }
+            }
+            .None => if a.goal.partial { NavSearch.new_partial(v, mesh, layer, at, a.goal.to) } else { NavSearch.new_direct(v, mesh, layer, at, a.goal.to) }
+        }
+        match init {
+            .Started { search } => { a.search = .Some(move search) }
+            .Blocked { block } => {
+                a.fail_with(block)
+                return (a.direct(v, mesh, layer, terrain, physics, at, leave)?, 0u64)
+            }
+        }
+    }
+    // Advance open search
+    let .Some(search) = a.search else { return (a.direct(v, mesh, layer, terrain, physics, at, leave)?, 0u64) }
+    let s_mut = search.clone_search()
+    let prior = s_mut.expansions
+    let to_pt = match leave {
+        .Some(lp) => match lp.exit { .Some(ex) => ex, .None => match s_mut.near { .Some(np) => np, .None => a.goal.to } }
+        .None => match s_mut.near { .Some(np) => np, .None => a.goal.to }
+    }
+    let left_b = match (a.goal.budget, a.spending) {
+        (.Some(lim), .Some(sp)) => if lim > sp.spent { lim - sp.spent } else { 0u64 }
+        _ => MAX_SEARCH
+    }
+    let step_b = if budget < left_b { budget } else { left_b }
+    let outcome = if step_b == 0u64 && s_mut.waits(layer) {
+        SearchOutcome.Pending
+    } else {
+        s_mut.advance(v, mesh, layer, terrain, physics, a.goal.profile, to_pt, step_b, MAX_SEARCH)?
+    }
+    let spent = s_mut.expansions - prior
+    if a.spending is .Some(sp) {
+        let keep_open = match outcome {
+            .Pending => true
+            .Ready { .. } => false
+            .Failed { block } => block.reason == "changedDuringSearch"
+        }
+        let sp2 = sp
+        sp2.spent = if keep_open { sp.spent + spent } else { 0u64 }
+        a.spending = .Some(sp2)
+    }
+    a.track.expansions = spent
+    a.track.total_expansions += spent
+    match outcome {
+        .Ready { ticket, .. } => {
+            a.track.index = first_waypoint_index(v, layer, at, ticket)
+            a.track.points = ticket.cells.len()
+            a.route = .Some(move ticket)
+            a.search = .None
+        }
+        .Failed { block } => {
+            let bl = if block.reason == "disconnected" && !s_mut.blockers.is_empty() {
+                s_mut.blockers[0u64].clone_block()
+            } else {
+                block
+            }
+            a.fail_with(bl)
+        }
+        .Pending => {
+            if spent == left_b {
+                let whole = match a.goal.budget { .Some(lim) => s_mut.expansions >= lim, .None => true }
+                a.fail_with(Block.new(EXHAUSTED, .None, .None))
+                if !whole { a.track.navigation_revision = "" }
+                a.spending = .Some(Spending { spent: 0u64, wait: AGENT_RETRY_TICKS })
+            } else {
+                a.search = .Some(move s_mut)
+            }
+        }
+    }
+    let mv = a.direct(v, mesh, layer, terrain, physics, at, leave)?
+    (mv, spent)
+}
+
+/// Complete multi-agent crowd follower, local avoidance & runtime rebake coordinator (`walk/drive.rs::Agents`).
+pub struct NavAgents {
+    pub tick: u32
+    pub spent: u64
+    pub queries: u64
+    pub followers: pe_codec.SortedMap<NavAgent>
+    pub long_plans: pe_codec.SortedMap<CoarsePlan>
+    pub rebake: RebakeState
+    pub worked: u32
+}
+
+pub fn NavAgents.new() -> NavAgents {
+    NavAgents {
+        tick: 0u32, spent: 0u64, queries: 0u64,
+        followers: pe_codec.SortedMap.new<NavAgent>(),
+        long_plans: pe_codec.SortedMap.new<CoarsePlan>(),
+        rebake: RebakeState.empty(),
+        worked: 0u32,
+    }
+}
+
+pub fn NavAgents.begin(mut a: NavAgents, tick: u32) {
+    if a.tick != tick {
+        a.tick = tick
+        a.spent = 0u64
+        a.queries = 0u64
+    }
+}
+
+pub fn NavAgents.forget(mut a: NavAgents, id: str) {
+    let _ = a.followers.remove(id)
+    let _ = a.long_plans.remove(id)
+}
+
+/// Shifts every stored foot position on floating-origin rebase (`walk/drive/stream.rs`).
+@deterministic
+pub fn NavAgents.shift(mut a: NavAgents, d: [f32; 3]) {
+    let keys = a.followers.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(old) = a.followers.get_view(id) else { continue }
+        let ag = old.clone_agent()
+        for k in 0u64..3u64 {
+            ag.goal.to[k] = ag.goal.to[k] + d[k]
+            ag.last[k] = ag.last[k] + d[k]
+        }
+        if ag.track.next is .Some(np) {
+            ag.track.next = .Some([np[0u64] + d[0u64], np[1u64] + d[1u64], np[2u64] + d[2u64]])
+        }
+        if ag.route is .Some(r) {
+            let r2 = r.clone_ticket()
+            for k in 0u64..3u64 { r2.to[k] = r2.to[k] + d[k] }
+            ag.route = .Some(move r2)
+        }
+        let _ = a.followers.insert(id.clone(), move ag)
+    }
+}
+
+/// Detects moved/toggled static bodies and incrementally repairs `rebakePerTick` columns (`rebake.rs::Agents::sync`).
+@deterministic
+pub fn NavAgents.sync_rebake(mut a: NavAgents, base: NavMesh, terrain: NavTerrain, physics: NavPhysics, water: NavWaterSource) fails { NavError } {
+    let budget = base.config.rebake_per_tick
+    if budget == 0u64 || base.is_tiled { return }
+    // Detect moved/toggled/reshaped baked static bodies
+    let moved_ids = Vec.new<str>()
+    let moved_rects = Vec.new<[f32; 4]>()
+    for i in 0u64..base.fixed.len() {
+        let .Some(id) = base.fixed.key_at(i) else { continue }
+        let .Some(baked_pose) = base.fixed.val_at_view(i) else { continue }
+        let bp_owned: ([f32; 3], [f32; 4]) = (
+            [baked_pose.0[0u64], baked_pose.0[1u64], baked_pose.0[2u64]],
+            [baked_pose.1[0u64], baked_pose.1[1u64], baked_pose.1[2u64], baked_pose.1[3u64]],
+        )
+        let applied: Option<([f32; 3], [f32; 4])> = match a.rebake.moved_fixed.get_view(id) {
+            .Some(v) => match v {
+                .Some(p) => .Some(([p.0[0u64], p.0[1u64], p.0[2u64]], [p.1[0u64], p.1[1u64], p.1[2u64], p.1[3u64]]))
+                .None => .None
+            }
+            .None => .Some(bp_owned)
+        }
+        let applied_ver: u64 = match a.rebake.shape_versions.get_view(id) { .Some(v) => v + 0u64, .None => 0u64 }
+        let now: Option<([f32; 3], [f32; 4])> = match physics.body_view(id) {
+            .Some(e) => if e.pose.enabled { .Some((e.pose.translation, e.pose.rotation)) } else { .None }
+            .None => .None
+        }
+        let now_ver = physics.shape_version(id)
+        if now != applied || now_ver != applied_ver {
+            moved_ids.push(id.to_owned())
+            let rect: [f32; 4] = match base.fixed_bounds.get_view(id) {
+                .Some(fb) => [fb[0u64], fb[1u64], fb[2u64], fb[3u64]]
+                .None => [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
+            }
+            if physics.body_view(id) is .Some(e) {
+                if applied is .Some(op) { shape_footprint_xz(e.body.shape, op.0, op.1, mut rect) }
+                if now is .Some(np) { shape_footprint_xz(e.body.shape, np.0, np.1, mut rect) }
+            }
+            if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { moved_rects.push(rect) }
+            if now is .Some(np) && np == bp_owned {
+                let _ = a.rebake.moved_fixed.remove(id)
+            } else {
+                let _ = a.rebake.moved_fixed.insert(id.to_owned(), now)
+            }
+            if now_ver == 0u64 { let _ = a.rebake.shape_versions.remove(id) }
+            else { let _ = a.rebake.shape_versions.insert(id.to_owned(), now_ver) }
+        }
+    }
+    let due = a.worked != a.tick
+    if moved_ids.is_empty() && !(due && a.rebake.busy()) { return }
+    let mesh = match a.rebake.live_mesh {
+        .Some(m) => m.clone_mesh()
+        .None => base.clone_mesh()
+    }
+    let pkeys = mesh.layers.keys_cloned()
+    let authored = base.config.links.len()
+    let touched_by_prof = pe_codec.SortedMap.new<Vec<u32>>()
+    for pi in 0u64..pkeys.len() { let _ = touched_by_prof.insert(pkeys[pi].clone(), Vec.new<u32>()) }
+    // Update fixed pose map on mesh and clear affected columns
+    if !moved_ids.is_empty() {
+        for mi in 0u64..moved_ids.len() {
+            let id = moved_ids[mi]
+            match a.rebake.moved_fixed.get_view(id) {
+                .Some(.Some(np)) => {
+                    let np_c: ([f32; 3], [f32; 4]) = ([np.0[0u64], np.0[1u64], np.0[2u64]], [np.1[0u64], np.1[1u64], np.1[2u64], np.1[3u64]])
+                    let _ = mesh.fixed.insert(id.clone(), np_c)
+                }
+                .Some(.None) => { let _ = mesh.fixed.remove(id) }
+                .None => {
+                    if base.fixed.get_view(id) is .Some(bp) {
+                        let bp_c: ([f32; 3], [f32; 4]) = ([bp.0[0u64], bp.0[1u64], bp.0[2u64]], [bp.1[0u64], bp.1[1u64], bp.1[2u64], bp.1[3u64]])
+                        let _ = mesh.fixed.insert(id.clone(), bp_c)
+                    }
+                }
+            }
+        }
+        if !a.rebake.busy() { a.rebake.jobs += 1u32 }
+        for ord in 0u64..pkeys.len() {
+            let pname = pkeys[ord]
+            let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
+            let layer = old_l.clone_layer()
+            let grid = layer.grid
+            let reach = layer.profile.radius + layer.profile.padding + pe_math.Vec2.from_array(grid.spacing).length() + 0.01f32
+            let cols = Vec.new<u64>()
+            for ri in 0u64..moved_rects.len() {
+                let rect = moved_rects[ri]
+                if rect[0u64] - reach > grid.bounds[2u64] || rect[2u64] + reach < grid.bounds[0u64]
+                    || rect[1u64] - reach > grid.bounds[3u64] || rect[3u64] + reach < grid.bounds[1u64]
+                {
+                    continue
+                }
+                let x0 = std.f32.floor((rect[0u64] - reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
+                let x1 = std.f32.floor((rect[2u64] + reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
+                let z0 = std.f32.floor((rect[1u64] - reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
+                let z1 = std.f32.floor((rect[3u64] + reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
+                let cx0 = (if x0 < 0i64 { 0i64 } else if x0 >= grid.width.to_i64() { grid.width.to_i64() - 1i64 } else { x0 }).to_u64()
+                let cx1 = (if x1 < 0i64 { 0i64 } else if x1 >= grid.width.to_i64() { grid.width.to_i64() - 1i64 } else { x1 }).to_u64()
+                let cz0 = (if z0 < 0i64 { 0i64 } else if z0 >= grid.height.to_i64() { grid.height.to_i64() - 1i64 } else { z0 }).to_u64()
+                let cz1 = (if z1 < 0i64 { 0i64 } else if z1 >= grid.height.to_i64() { grid.height.to_i64() - 1i64 } else { z1 }).to_u64()
+                for row in cz0..=cz1 {
+                    for col in cx0..=cx1 {
+                        let c = row * grid.width + col
+                        let dup = for k in 0u64..cols.len() {
+                            if cols[k] == c { break true }
+                        } else { false }
+                        if !dup { cols.push(c) }
+                    }
+                }
+            }
+            if !cols.is_empty() {
+                let touched = Vec.new<u32>()
+                layer_clear_columns(mut layer, cols.view_of(), authored, mut touched)
+                for ci in 0u64..cols.len() {
+                    let c = cols[ci]
+                    insert_dirty(mut a.rebake.dirty, DirtyColumn { ordinal: ord.to_u8(), column: c })
+                    if layer.profile.medium.is_walk() && layer.profile.traversal.generates() {
+                        insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: c })
+                        let (_n0, f0) = layer.hop_scan(0u64)
+                        let (_n1, f1) = layer.hop_scan(1u64)
+                        let k0: i32 = 1i32
+                        while k0 <= f0 {
+                            if grid.offset(c, k0, 0i32) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
+                            if grid.offset(c, -k0, 0i32) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
+                            k0 += 1i32
+                        }
+                        let k1: i32 = 1i32
+                        while k1 <= f1 {
+                            if grid.offset(c, 0i32, k1) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
+                            if grid.offset(c, 0i32, -k1) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
+                            k1 += 1i32
+                        }
+                    }
+                }
+                let _ = touched_by_prof.insert(pname.clone(), move touched)
+                let _ = mesh.layers.insert(pname.clone(), move layer)
+            }
+        }
+        a.rebake.relink = true
+    }
+    let worked = a.rebake.busy() && due
+    if worked {
+        a.worked = a.tick
+        let fixed_ids = mesh.fixed.keys_cloned()
+        let idx = physics.query_index_ids(fixed_ids.view_of())
+        let vertical = vertical_bounds_from_physics(physics, mesh.fixed)
+        let left = budget
+        while left > 0u64 {
+            let .Some(dc) = pop_first_dirty(mut a.rebake.dirty) else { break }
+            left -= 1u64
+            a.rebake.columns_rebuilt += 1u64
+            let pname = pkeys[dc.ordinal.to_u64()]
+            let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
+            let layer = old_l.clone_layer()
+            let ctx = BakeContext {
+                terrain: terrain.clone_terrain()
+                index: NavQueryIndex { bodies: clone_entries_vec(idx.bodies.view_of()), terrain_layer: idx.terrain_layer }
+                simple: .None
+                water
+                empty: mesh.fixed.is_empty()
+                ground: (layer.profile.mask & physics.terrain_layer) != 0u32
+                vertical
+            }
+            let touched = match touched_by_prof.remove(pname) { .Some(v) => v, .None => Vec.new<u32>() }
+            layer_rebuild_column(mut layer, ctx, base.config, dc.column, mut touched)?
+            let _ = touched_by_prof.insert(pname.clone(), move touched)
+            let _ = mesh.layers.insert(pname.clone(), move layer)
+        }
+        while left > 0u64 && a.rebake.dirty.is_empty() {
+            let .Some(sc) = pop_first_dirty(mut a.rebake.sources) else { break }
+            left -= 1u64
+            let pname = pkeys[sc.ordinal.to_u64()]
+            let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
+            let layer = old_l.clone_layer()
+            let ctx = BakeContext {
+                terrain: terrain.clone_terrain()
+                index: NavQueryIndex { bodies: clone_entries_vec(idx.bodies.view_of()), terrain_layer: idx.terrain_layer }
+                simple: .None
+                water
+                empty: mesh.fixed.is_empty()
+                ground: (layer.profile.mask & physics.terrain_layer) != 0u32
+                vertical
+            }
+            let touched = match touched_by_prof.remove(pname) { .Some(v) => v, .None => Vec.new<u32>() }
+            layer_reoffer_column(mut layer, ctx, base.config, sc.column, mut touched)
+            let _ = touched_by_prof.insert(pname.clone(), move touched)
+            let _ = mesh.layers.insert(pname.clone(), move layer)
+        }
+        if a.rebake.dirty.is_empty() && a.rebake.sources.is_empty() && a.rebake.relink {
+            a.rebake.relink = false
+            if authored > 0u64 {
+                for ord in 0u64..pkeys.len() {
+                    let pname = pkeys[ord]
+                    let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
+                    if !old_l.profile.medium.is_walk() { continue }
+                    let layer = old_l.clone_layer()
+                    let ctx = BakeContext {
+                        terrain: terrain.clone_terrain()
+                        index: NavQueryIndex { bodies: clone_entries_vec(idx.bodies.view_of()), terrain_layer: idx.terrain_layer }
+                        simple: .None
+                        water
+                        empty: mesh.fixed.is_empty()
+                        ground: (layer.profile.mask & physics.terrain_layer) != 0u32
+                        vertical
+                    }
+                    let touched = match touched_by_prof.remove(pname) { .Some(v) => v, .None => Vec.new<u32>() }
+                    for li in 0u64..authored {
+                        if layer.links[li] is .Resolved { pair } {
+                            remove_edges_with_link(mut layer.spans[pair[0u64].to_u64()].edges, li.to_u16())
+                            remove_edges_with_link(mut layer.spans[pair[1u64].to_u64()].edges, li.to_u16())
+                            let _ = sorted_u32_insert(mut touched, pair[0u64])
+                            let _ = sorted_u32_insert(mut touched, pair[1u64])
+                        }
+                        layer.links[li] = layer.attach_link(ctx, base.config, li)
+                        if layer.links[li] is .Resolved { pair } {
+                            let _ = sorted_u32_insert(mut touched, pair[0u64])
+                            let _ = sorted_u32_insert(mut touched, pair[1u64])
+                        }
+                    }
+                    let _ = touched_by_prof.insert(pname.clone(), move touched)
+                    let _ = mesh.layers.insert(pname.clone(), move layer)
+                }
+            }
+        }
+    }
+    let any_changed = false
+    for pi in 0u64..pkeys.len() {
+        let pname = pkeys[pi]
+        if touched_by_prof.get_view(pname) is .Some(tv) {
+            if !tv.is_empty() { any_changed = true }
+        }
+        if mesh.layers.get_view(pname) is .Some(old_l) {
+            let layer = old_l.clone_layer()
+            layer.sort_edges()
+            layer.merge()
+            let _ = mesh.layers.insert(pname.clone(), move layer)
+        }
+    }
+    if any_changed {
+        a.rebake.epoch += 1u32
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_str(base.revision)
+        h.update_u32_le(a.rebake.epoch)
+        mesh.revision = h.finish_hex()
+        let fkeys = a.followers.keys_cloned()
+        for fi in 0u64..fkeys.len() {
+            let fid = fkeys[fi]
+            if a.followers.get_view(fid) is .Some(old_ag) {
+                let ag = old_ag.clone_agent()
+                if touched_by_prof.get_view(ag.goal.profile) is .Some(tv) {
+                    ag.remesh(mesh.revision, tv.view_of())
+                    let _ = a.followers.insert(fid.clone(), move ag)
+                }
+            }
+        }
+    }
+    a.rebake.live_mesh = .Some(move mesh)
+}
+
+/// Steps all followers one fixed 60 Hz tick, including rebake sync, round-robin bounded A*,
+/// and simultaneous velocity-obstacle (ORCA) local avoidance (`drive.rs::Agents::travel_with_water`).
+@deterministic
+pub fn NavAgents.travel(
+    mut a: NavAgents,
+    base: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    tick: u32,
+    goals: pe_codec.SortedMap<Goal>,
+    frame: LevelFrame,
+    water: NavWaterSource,
+) -> pe_codec.SortedMap<CharacterMove> fails { NavError } {
+    a.begin(tick)
+    a.sync_rebake(base, terrain, physics, water)?
+    let mesh = match a.rebake.live_mesh {
+        .Some(m) => m.clone_mesh()
+        .None => base.clone_mesh()
+    }
+    // Retain only active goals
+    let old_keys = a.followers.keys_cloned()
+    for i in 0u64..old_keys.len() {
+        if !goals.contains(old_keys[i]) {
+            let _ = a.followers.remove(old_keys[i])
+            let _ = a.long_plans.remove(old_keys[i])
+        }
+    }
+    let out = pe_codec.SortedMap.new<CharacterMove>()
+    let gkeys = goals.keys_cloned()
+    let ng = gkeys.len()
+    if ng == 0u64 { return out }
+
+    let steering = mesh.config.avoidance.enabled
+    let mobile = Vec.new<str>()
+    let others = Vec.new<AvoidMover>()
+    if steering {
+        for i in 0u64..ng {
+            let id = gkeys[i]
+            let is_mob = match a.followers.get_view(id) {
+                .None => true
+                .Some(ag) => {
+                    if ag.track.status == "arrived" || ag.track.status == "handoff" { false }
+                    else if ag.track.status == "blocked" {
+                        match ag.track.blocked {
+                            .Some(bl) => match bl.body { .Some(bid) => goals.contains(bid), .None => false }
+                            .None => false
+                        }
+                    } else { true }
+                }
+            }
+            if is_mob { mobile.push(id.clone()) }
+        }
+        for i in 0u64..physics.entries.len() {
+            let .Some(e) = physics.entries.val_at_view(i) else { continue }
+            if !goals.contains(e.id) {
+                if AvoidMover.from_other(mesh, e) is .Some(ov) {
+                    if ov.velocity.length_squared() > 0.0025f32 { mobile.push(e.id.clone()) }
+                    others.push(move ov)
+                }
+            }
+        }
+    }
+
+    // Collect shared obstacle views per profile
+    let crowds = pe_codec.SortedMap.new<LiveShared>()
+    let start_rot = tick.to_u64() % ng
+    for offset in 0u64..ng {
+        let idx = (start_rot + offset) % ng
+        let id = gkeys[idx]
+        let .Some(goal) = goals.get_view(id) else { continue }
+        goal.validate()?
+        if !crowds.contains(goal.profile) {
+            let sh = LiveShared.collect(mesh, physics, goal.profile, .None, mobile.view_of())?
+            let _ = crowds.insert(goal.profile.clone(), move sh)
+        }
+        let .Some(sh) = crowds.get_view(goal.profile) else { continue }
+        let view = LiveView.member(sh, mesh, physics, goal.profile, id)?
+        let layer = mesh.layer_view(goal.profile)?
+        let leave = frame.leave_plan(goal.to_level, goal.exit, goal.to)?
+        let ag = match a.followers.get_view(id) {
+            .Some(old) => old.clone_agent()
+            .None => NavAgent.new(goal)
+        }
+        let budget = if mesh.config.expansions_per_tick > a.spent { mesh.config.expansions_per_tick - a.spent } else { 0u64 }
+        let (mv, spent) = ag.update_and_step(view, mesh, layer, terrain, physics, goal, leave, budget)?
+        a.spent += spent
+        let _ = a.followers.insert(id.clone(), move ag)
+        let _ = out.insert(id.clone(), mv)
+    }
+
+    // Second pass: frozen-frame simultaneous local velocity-obstacle (ORCA) steering
+    if steering {
+        let movers = Vec.with_capacity<AvoidMover>(ng + others.len())
+        let any_steer = false
+        for i in 0u64..ng {
+            let id = gkeys[i]
+            let .Some(goal) = goals.get_view(id) else { continue }
+            let .Some(ag) = a.followers.get_view(id) else { continue }
+            let .Some(intent) = out.get_view(id) else { continue }
+            let layer = mesh.layer_view(goal.profile)?
+            let p = layer.profile
+            let moved_disp = match physics.body_view(id) {
+                .Some(e) => match e.pose.movement {
+                    .Some(m) => m.displacement
+                    .None => [0.0f32, 0.0f32, 0.0f32]
+                }
+                .None => [0.0f32, 0.0f32, 0.0f32]
+            }
+            let do_steer = goal.avoid && ag.steer.free
+            if do_steer { any_steer = true }
+            movers.push(AvoidMover {
+                id: id.clone()
+                at: pe_math.Vec2.new(ag.last[0u64], ag.last[2u64])
+                span: [ag.last[1u64], ag.last[1u64] + p.height]
+                radius: p.radius
+                velocity: pe_math.Vec2.new(moved_disp[0u64] * SIM_HZ, moved_disp[2u64] * SIM_HZ)
+                wish: pe_math.Vec2.new(intent.displacement[0u64] * SIM_HZ, intent.displacement[2u64] * SIM_HZ)
+                priority: goal.priority
+                layer: p.layer
+                mask: p.mask
+                steer: do_steer
+                give: ag.steer.give > 0u16
+            })
+        }
+        if any_steer {
+            for oi in 0u64..others.len() { movers.push(AvoidMover {
+                id: others[oi].id.clone(), at: others[oi].at, span: others[oi].span,
+                radius: others[oi].radius, velocity: others[oi].velocity, wish: others[oi].wish,
+                priority: others[oi].priority, layer: others[oi].layer, mask: others[oi].mask,
+                steer: others[oi].steer, give: others[oi].give,
+            }) }
+            for i in 0u64..ng {
+                let id = gkeys[i]
+                let .Some(goal) = goals.get_view(id) else { continue }
+                let .Some(old_ag) = a.followers.get_view(id) else { continue }
+                let .Some(old_mv) = out.get_view(id) else { continue }
+                let ag = old_ag.clone_agent()
+                let mv = CharacterMove {
+                    displacement: old_mv.displacement
+                    step_height: old_mv.step_height
+                    snap_distance: old_mv.snap_distance
+                    max_slope_degrees: old_mv.max_slope_degrees
+                    carry: old_mv.carry
+                }
+                if !movers[i].steer {
+                    ag.steer = SteerState.default()
+                    ag.steer.sent = [mv.displacement[0u64], mv.displacement[2u64]]
+                    let _ = a.followers.insert(id.clone(), move ag)
+                    continue
+                }
+                let layer = mesh.layer_view(goal.profile)?
+                let at = ag.last
+                let here = layer.pick(at)
+                let crossing = ag.on_crossing(layer, mesh.config, at)
+                let use_bound = ag.steer.loose > 0u8
+                let ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, goal.speed, AvoidMode { use_layer_bound: use_bound, crossing }, .Some(layer), here, at)
+                if ao.pressed && ag.steer.loose == 0u8 {
+                    ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, goal.speed, AvoidMode { use_layer_bound: true, crossing }, .Some(layer), here, at)
+                }
+                let moved_len = movers[i].velocity.length() / SIM_HZ
+                let wish_len = movers[i].wish.length() / SIM_HZ
+                ag.steer.settle(ao, moved_len, wish_len)
+                ag.steer.nearest = match ao.nearest { .Some(nj) => .Some(movers[nj].id.clone()), .None => .None }
+                let step = ao.velocity.scale(SIM_DT)
+                ag.steer.sent = [step.x, step.y]
+                if ao.pressed {
+                    mv.displacement[0u64] = step.x
+                    mv.displacement[2u64] = step.y
+                    let _ = out.insert(id.clone(), mv)
+                }
+                let _ = a.followers.insert(id.clone(), move ag)
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Isolated Physical Controller Proof (`walk/proof.rs`)
+// ============================================================================
+
+pub struct ProofResult {
+    pub controller_verified: bool
+    pub arrived: bool
+    pub duration: u32
+    pub start: [f32; 3]
+    pub end: [f32; 3]
+    pub distance: f32
+    pub remaining: f32
+    pub vertical_error: f32
+    pub unsupported_ticks: u32
+    pub stepped_ticks: u32
+    pub blocked_ticks: u32
+    pub max_penetration: f32
+    pub invalidations: u32
+    pub status: str
+}
+
+@deterministic
+pub fn NavMesh.prove(
+    m: NavMesh,
+    terrain: NavTerrain,
+    water_y: f32,
+    physics_in: NavPhysics,
+    clock: u32,
+    q: Proof,
+) -> ProofResult fails { NavError } {
+    if q.goal.to_level is .Some(_) || q.goal.exit is .Some(_) {
+        fail nav_err("navigation.prove drives one level and does not take toLevel or exit")
+    }
+    let layer = m.layer_view(q.goal.profile)?
+    let profile = layer.profile
+    let start = profile.check_actor(physics_in, q.actor)?
+    if q.ticks == 0u32 || q.ticks > 1200u32 || q.stride == 0u32 || q.stride > 1200u32 || q.changes.len() > 512u64 {
+        fail nav_err("proof accepts 1-1200 ticks, stride 1-1200, up to 512 actions")
+    }
+    let physics = physics_in.clone_physics()
+    let agents = NavAgents.new()
+    let goals = pe_codec.SortedMap.new<Goal>()
+    let _ = goals.insert(q.actor.clone(), q.goal.clone_goal())
+    let water = NavWaterSource.from_terrain(terrain, water_y)
+
+    let arrived = false
+    let elapsed: u32 = 0u32
+    let steps: u32 = 0u32
+    let unsupported: u32 = 0u32
+    let blocked: u32 = 0u32
+    let travel = 0.0f32
+    let max_pen = 0.0f32
+    let prev = start
+    let ends = start
+
+    for i in 1u32..=q.ticks {
+        let next_tick = clock + i
+        let intents = agents.travel(m, terrain, physics, next_tick, goals, LevelFrame.empty(), water)?
+        for ci in 0u64..q.changes.len() {
+            if q.changes[ci].tick == i {
+                physics.apply(q.changes[ci].id, q.changes[ci].action)?
+            }
+        }
+        if intents.get_view(q.actor) is .Some(mv) {
+            let mv_c = CharacterMove {
+                displacement: mv.displacement
+                step_height: mv.step_height
+                snap_distance: mv.snap_distance
+                max_slope_degrees: mv.max_slope_degrees
+                carry: mv.carry
+            }
+            physics.apply(q.actor, .MoveAndSlide { mv: mv_c })?
+        }
+        physics.step_at(terrain, water_y, next_tick)
+        elapsed = i
+        let .Some(e) = physics.body_view(q.actor) else { fail nav_err("proof lost actor") }
+        let .Some(mv_res) = e.pose.movement else { fail nav_err("proof controller unavailable") }
+        if mv_res.stepped { steps += 1u32 }
+        if !mv_res.grounded { unsupported += 1u32 }
+        if mv_res.blocked { blocked += 1u32 }
+        for hi in 0u64..mv_res.hits.len() {
+            if mv_res.hits[hi].penetration > max_pen { max_pen = mv_res.hits[hi].penetration }
+        }
+        ends = profile.check_actor(physics, q.actor)?
+        travel = travel + pe_math.Vec3.from_array(prev).sub(pe_math.Vec3.from_array(ends)).length()
+        prev = ends
+        let st = match agents.followers.get_view(q.actor) { .Some(ag) => ag.track.status.clone(), .None => "" }
+        arrived = st == "arrived" && mv_res.grounded && horiz_dist(ends, q.goal.to) <= q.goal.acceptance + 0.0001f32
+        if arrived { break }
+    }
+    let (status, inv) = match agents.followers.get_view(q.actor) {
+        .Some(ag) => (ag.track.status.clone(), ag.track.invalidations)
+        .None => ("", 0u32)
+    }
+    ProofResult {
+        controller_verified: arrived && unsupported == 0u32
+        arrived
+        duration: elapsed
+        start
+        end: ends
+        distance: travel
+        remaining: horiz_dist(ends, q.goal.to)
+        vertical_error: std.f32.abs(ends[1u64] - q.goal.to[1u64])
+        unsupported_ticks: unsupported
+        stepped_ticks: steps
+        blocked_ticks: blocked
+        max_penetration: max_pen
+        invalidations: inv
+        status
+    }
+}

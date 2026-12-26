@@ -1,9 +1,9 @@
 // Normal maps on scenery follow glTF, as on models: X along the texture's
-// +U and Y up its image. tests/fixtures/normal-frames.psy lays one
+// +U and Y up its image. tests/fixtures/normal-frames.venom lays one
 // constant normal map on the flat ground, under a decal and on the face of a
 // built-in wall, each laid its own way, and this reads the shading normal
 // there.
-//   python3 scripts/author.py tests/fixtures/normal-frames.psy --out target/normal-frames --browser
+//   python3 scripts/author.py tests/fixtures/normal-frames.venom --out target/normal-frames --browser
 //   node tests/e2e/normal-frames.mjs target/normal-frames
 import {strict as check} from 'node:assert'
 import {readFile,writeFile} from 'node:fs/promises'

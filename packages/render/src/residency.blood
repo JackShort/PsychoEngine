@@ -1,0 +1,483 @@
+/// Bounded GPU vertex/index residency pool with first-fit coalescing free runs,
+/// `HOLD = 8` frame protection, LRU eviction, and compaction sliding matching
+/// `crates/render/src/residency.rs` (`f51dca77f`).
+namespace pe_render
+
+pub const RESIDENCY_HOLD: u64        = 8u64
+pub const RESIDENCY_SPREAD: u32      = 4u32
+pub const RESIDENCY_SLIDE_PAGES: u64 = 8u64
+pub const RESIDENCY_SLIDE_BYTES: u64 = 8u64 * MIB_U64
+
+@derive(Copy, Eq, Show)
+pub struct FreeRun {
+    pub start: u32
+    pub len: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolOpening {
+    pub cost: u32
+    pub from: u32
+    pub to: u32
+}
+
+/// First-fit coalescing free-list over one linear GPU buffer (in elements),
+/// maintaining free runs sorted strictly by ascending `start`.
+pub struct FreePool {
+    pub runs: Vec<FreeRun>
+    pub capacity: u32
+}
+
+pub fn FreePool.new(capacity: u32) -> FreePool {
+    let runs = Vec.with_capacity<FreeRun>(16u64)
+    if capacity > 0u32 {
+        runs.push(FreeRun { start: 0u32, len: capacity })
+    }
+    FreePool { runs: move runs, capacity }
+}
+
+pub fn FreePool.free_total(p: FreePool) -> u32 {
+    let sum = 0u32
+    for i in 0u64..p.runs.len() { sum += p.runs[i].len }
+    sum
+}
+
+pub fn FreePool.used_total(p: FreePool) -> u32 {
+    p.capacity - p.free_total()
+}
+
+pub fn FreePool.largest(p: FreePool) -> u32 {
+    let best = 0u32
+    for i in 0u64..p.runs.len() {
+        if p.runs[i].len > best { best = p.runs[i].len }
+    }
+    best
+}
+
+/// One past the last allocated element, or `0` when empty.
+pub fn FreePool.end(p: FreePool) -> u32 {
+    let n = p.runs.len()
+    if n == 0u64 { return p.capacity }
+    let last = p.runs[n - 1u64]
+    if last.start + last.len == p.capacity { last.start } else { p.capacity }
+}
+
+/// First-fit allocation of `n` contiguous elements.
+pub fn FreePool.alloc(mut p: FreePool, n: u32) -> Option<u32> {
+    if n == 0u32 { return .Some(0u32) }
+    for i in 0u64..p.runs.len() {
+        let r = p.runs[i]
+        if r.len >= n {
+            let start = r.start
+            if r.len == n {
+                // Shift left preserving ascending order
+                let j = i
+                while j + 1u64 < p.runs.len() {
+                    p.runs[j] = p.runs[j + 1u64]
+                    j += 1u64
+                }
+                let _ = p.runs.pop() catch { NotFound => FreeRun { start: 0u32, len: 0u32 } }
+            } else {
+                p.runs[i] = FreeRun { start: r.start + n, len: r.len - n }
+            }
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+/// Releases `[start, start + n)` and coalesces with adjacent left/right free runs.
+pub fn FreePool.release(mut p: FreePool, start: u32, n: u32) {
+    if n == 0u32 { return }
+    let insert_at = p.runs.len()
+    for i in 0u64..p.runs.len() {
+        if p.runs[i].start >= start {
+            insert_at = i
+            break
+        }
+    }
+    // Insert while maintaining ascending start order
+    p.runs.push(FreeRun { start, len: n })
+    let k = p.runs.len() - 1u64
+    while k > insert_at {
+        p.runs[k] = p.runs[k - 1u64]
+        k -= 1u64
+    }
+    p.runs[insert_at] = FreeRun { start, len: n }
+
+    // Coalesce right neighbor if contiguous
+    if insert_at + 1u64 < p.runs.len()
+        && p.runs[insert_at].start + p.runs[insert_at].len == p.runs[insert_at + 1u64].start
+    {
+        p.runs[insert_at].len += p.runs[insert_at + 1u64].len
+        let j = insert_at + 1u64
+        while j + 1u64 < p.runs.len() {
+            p.runs[j] = p.runs[j + 1u64]
+            j += 1u64
+        }
+        let _ = p.runs.pop() catch { NotFound => FreeRun { start: 0u32, len: 0u32 } }
+    }
+    // Coalesce left neighbor if contiguous
+    if insert_at > 0u64
+        && p.runs[insert_at - 1u64].start + p.runs[insert_at - 1u64].len == p.runs[insert_at].start
+    {
+        p.runs[insert_at - 1u64].len += p.runs[insert_at].len
+        let j = insert_at
+        while j + 1u64 < p.runs.len() {
+            p.runs[j] = p.runs[j + 1u64]
+            j += 1u64
+        }
+        let _ = p.runs.pop() catch { NotFound => FreeRun { start: 0u32, len: 0u32 } }
+    }
+}
+
+/// Finds the minimal-relocation span containing at least `n` free elements (`residency.rs::Pool::opening`).
+/// Fast path (`b2abd7ce0`): returns immediately with `cost == 0` on the first free run `>= n`.
+pub fn FreePool.opening(p: FreePool, n: u32) -> Option<PoolOpening> {
+    if n == 0u32 { return .Some(PoolOpening { cost: 0u32, from: 0u32, to: 0u32 }) }
+    for i in 0u64..p.runs.len() {
+        let r = p.runs[i]
+        if r.len >= n {
+            return .Some(PoolOpening { cost: 0u32, from: r.start, to: r.start + r.len })
+        }
+    }
+    let low = 0u64
+    let free = 0u32
+    let best: Option<PoolOpening> = .None
+    for i in 0u64..p.runs.len() {
+        let r = p.runs[i]
+        free += r.len
+        while free > n && free - p.runs[low].len >= n {
+            free -= p.runs[low].len
+            low += 1u64
+        }
+        if free >= n {
+            let from = p.runs[low].start
+            let to = r.start + r.len
+            let cost = (to - from) - free
+            let better = match best {
+                .None => true
+                .Some(b) => cost < b.cost
+            }
+            if better {
+                best = .Some(PoolOpening { cost, from, to })
+            }
+        }
+    }
+    best
+}
+
+/// Incrementally updates free runs in `[from, to)` after sliding allocated entries to `[from, next_free)`
+/// (`residency.rs::Residency::gather`, `b2abd7ce0`), avoiding a full pool rebuild!
+pub fn FreePool.compact_range(mut p: FreePool, from: u32, to: u32, next_free: u32) {
+    if to <= from || next_free > to { return }
+    let kept = Vec.with_capacity<FreeRun>(p.runs.len() + 1u64)
+    let inserted = false
+    let new_len = to - next_free
+    for i in 0u64..p.runs.len() {
+        let r = p.runs[i]
+        if r.start >= from && r.start < to {
+            continue
+        }
+        if !inserted && new_len > 0u32 && r.start >= next_free {
+            kept.push(FreeRun { start: next_free, len: new_len })
+            inserted = true
+        }
+        kept.push(r)
+    }
+    if !inserted && new_len > 0u32 {
+        kept.push(FreeRun { start: next_free, len: new_len })
+    }
+    p.runs = move kept
+}
+
+/// Binary min-heap ordering eviction candidates by `(is_coarse, last_needed_frame, installed_frame, page_id)`
+/// (`residency.rs::Residency::ranked`, `b2abd7ce0`) so admitting a page pops only 1–2 victims
+/// instead of sorting the entire resident set!
+@derive(Copy, Eq, Show)
+pub struct EvictionCandidate {
+    pub is_coarse: bool
+    pub last_needed_frame: u64
+    pub installed_frame: u64
+    pub page_id: u32
+    pub resident_idx: u64
+}
+
+priv fn evict_cand_less(a: EvictionCandidate, b: EvictionCandidate) -> bool {
+    if a.is_coarse != b.is_coarse { return !a.is_coarse }
+    if a.last_needed_frame != b.last_needed_frame { return a.last_needed_frame < b.last_needed_frame }
+    if a.installed_frame != b.installed_frame { return a.installed_frame < b.installed_frame }
+    a.page_id < b.page_id
+}
+
+pub struct EvictionMinHeap {
+    pub items: Vec<EvictionCandidate>
+}
+
+pub fn EvictionMinHeap.new(cap: u64) -> EvictionMinHeap {
+    EvictionMinHeap { items: Vec.with_capacity<EvictionCandidate>(cap) }
+}
+
+pub fn EvictionMinHeap.push(mut h: EvictionMinHeap, c: EvictionCandidate) {
+    let i = h.items.len()
+    h.items.push(c)
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if evict_cand_less(h.items[i], h.items[parent]) {
+            let tmp = h.items[i]
+            h.items[i] = h.items[parent]
+            h.items[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+pub fn EvictionMinHeap.pop_min(mut h: EvictionMinHeap) -> Option<EvictionCandidate> {
+    let n = h.items.len()
+    if n == 0u64 { return .None }
+    let top = h.items[0u64]
+    let last = h.items[n - 1u64]
+    let _ = h.items.pop() catch { NotFound => top }
+    let m = h.items.len()
+    if m > 0u64 {
+        h.items[0u64] = last
+        let i = 0u64
+        while true {
+            let l = 2u64 * i + 1u64
+            let r = l + 1u64
+            let smallest = i
+            if l < m && evict_cand_less(h.items[l], h.items[smallest]) { smallest = l }
+            if r < m && evict_cand_less(h.items[r], h.items[smallest]) { smallest = r }
+            if smallest != i {
+                let tmp = h.items[i]
+                h.items[i] = h.items[smallest]
+                h.items[smallest] = tmp
+                i = smallest
+            } else {
+                break
+            }
+        }
+    }
+    .Some(top)
+}
+
+// ---------------------------------------------------------------------------
+// Clustered Page Residency Manager (`residency.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ResidentPage {
+    pub page_id: u32
+    pub vertex_first: u32
+    pub vertex_count: u32
+    pub index_first: u32
+    pub index_count: u32
+    pub bytes: u64
+    pub installed_frame: u64
+    pub last_needed_frame: u64
+}
+
+@derive(Eq, Show)
+pub struct PageAdmission {
+    pub vertex_first: u32
+    pub index_first: u32
+    pub evicted: Vec<u32>
+}
+
+/// Manages bounded residency for clustered geometry pages across vertex and index pools.
+pub struct PageResidency {
+    pub vertex_pool: FreePool
+    pub index_pool: FreePool
+    pub pages: Vec<ResidentPage>
+    pub observed_frame: u64
+    pub evictions_total: u64
+}
+
+pub fn PageResidency.new(vertex_capacity: u32, index_capacity: u32) -> PageResidency {
+    PageResidency {
+        vertex_pool: FreePool.new(vertex_capacity)
+        index_pool: FreePool.new(index_capacity)
+        pages: Vec.with_capacity<ResidentPage>(64u64)
+        observed_frame: 0u64
+        evictions_total: 0u64
+    }
+}
+
+pub fn PageResidency.touch(mut r: PageResidency, page_id: u32, frame: u64) {
+    if frame > r.observed_frame { r.observed_frame = frame }
+    for i in 0u64..r.pages.len() {
+        if r.pages[i].page_id == page_id {
+            if frame > r.pages[i].last_needed_frame {
+                r.pages[i].last_needed_frame = frame
+            }
+            return
+        }
+    }
+}
+
+pub fn PageResidency.is_resident(r: PageResidency, page_id: u32) -> bool {
+    for i in 0u64..r.pages.len() {
+        if r.pages[i].page_id == page_id { return true }
+    }
+    false
+}
+
+/// Admits a new clustered geometry page, evicting cold unpinned pages (`age >= RESIDENCY_HOLD`)
+/// in ascending `last_needed_frame` order when free pools are full.
+pub fn PageResidency.admit(
+    mut r: PageResidency,
+    page_id: u32,
+    v_count: u32,
+    i_count: u32,
+    bytes: u64,
+    frame: u64,
+) -> Option<PageAdmission> {
+    if frame > r.observed_frame { r.observed_frame = frame }
+    let evicted = Vec.new<u32>()
+    while true {
+        if r.vertex_pool.largest() >= v_count && r.index_pool.largest() >= i_count {
+            let .Some(vf) = r.vertex_pool.alloc(v_count) else { return .None }
+            let .Some(if_) = r.index_pool.alloc(i_count) else {
+                r.vertex_pool.release(vf, v_count)
+                return .None
+            }
+            r.pages.push(ResidentPage {
+                page_id
+                vertex_first: vf, vertex_count: v_count
+                index_first: if_, index_count: i_count
+                bytes
+                installed_frame: frame
+                last_needed_frame: frame
+            })
+            return .Some(PageAdmission { vertex_first: vf, index_first: if_, evicted: move evicted })
+        }
+        // Find oldest evictable page outside RESIDENCY_HOLD window
+        let victim_idx: Option<u64> = .None
+        let oldest_use: u64 = 0xffff_ffff_ffff_ffffu64
+        for i in 0u64..r.pages.len() {
+            let pg = r.pages[i]
+            let recent = if pg.last_needed_frame > pg.installed_frame { pg.last_needed_frame } else { pg.installed_frame }
+            if frame >= recent + RESIDENCY_HOLD && recent < oldest_use {
+                oldest_use = recent
+                victim_idx = .Some(i)
+            }
+        }
+        let .Some(vi) = victim_idx else { return .None }
+        let victim = r.pages[vi]
+        r.vertex_pool.release(victim.vertex_first, victim.vertex_count)
+        r.index_pool.release(victim.index_first, victim.index_count)
+        evicted.push(victim.page_id)
+        r.evictions_total += 1u64
+        let last = r.pages.len() - 1u64
+        if vi < last { r.pages[vi] = r.pages[last] }
+        let _ = r.pages.pop() catch { NotFound => victim }
+    }
+    .None
+}
+
+/// Fast-path page admission using `EvictionMinHeap` and incremental `compact_range` (`b2abd7ce0`).
+/// Preserves resident state unchanged if the page cannot be admitted within `RESIDENCY_HOLD`.
+pub fn PageResidency.admit_with_heap(
+    mut r: PageResidency,
+    page_id: u32,
+    v_count: u32,
+    i_count: u32,
+    bytes: u64,
+    frame: u64,
+) -> Option<PageAdmission> {
+    if frame > r.observed_frame { r.observed_frame = frame }
+    if r.vertex_pool.opening(v_count) is .Some(vo) && r.index_pool.opening(i_count) is .Some(io) {
+        if vo.cost == 0u32 && io.cost == 0u32 {
+            let .Some(vf) = r.vertex_pool.alloc(v_count) else { return .None }
+            let .Some(if_) = r.index_pool.alloc(i_count) else {
+                r.vertex_pool.release(vf, v_count)
+                return .None
+            }
+            r.pages.push(ResidentPage {
+                page_id, vertex_first: vf, vertex_count: v_count
+                index_first: if_, index_count: i_count
+                bytes, installed_frame: frame, last_needed_frame: frame
+            })
+            return .Some(PageAdmission { vertex_first: vf, index_first: if_, evicted: Vec.new<u32>() })
+        }
+    }
+    // Build min-heap lazily only when eviction is actually required
+    let heap = EvictionMinHeap.new(r.pages.len())
+    for i in 0u64..r.pages.len() {
+        let pg = r.pages[i]
+        let recent = if pg.last_needed_frame > pg.installed_frame { pg.last_needed_frame } else { pg.installed_frame }
+        if frame >= recent + RESIDENCY_HOLD {
+            heap.push(EvictionCandidate {
+                is_coarse: false
+                last_needed_frame: pg.last_needed_frame
+                installed_frame: pg.installed_frame
+                page_id: pg.page_id
+                resident_idx: i
+            })
+        }
+    }
+    let victims = Vec.new<u32>()
+    let v_free = r.vertex_pool.free_total()
+    let i_free = r.index_pool.free_total()
+    while v_free < v_count || i_free < i_count {
+        let .Some(c) = heap.pop_min() else { return .None }
+        let pg = r.pages[c.resident_idx]
+        victims.push(pg.page_id)
+        v_free += pg.vertex_count
+        i_free += pg.index_count
+    }
+    // Commit planned evictions
+    for vi in 0u64..victims.len() {
+        let vid = victims[vi]
+        for k in 0u64..r.pages.len() {
+            if r.pages[k].page_id == vid {
+                let pg = r.pages[k]
+                r.vertex_pool.release(pg.vertex_first, pg.vertex_count)
+                r.index_pool.release(pg.index_first, pg.index_count)
+                r.evictions_total += 1u64
+                let last = r.pages.len() - 1u64
+                if k < last { r.pages[k] = r.pages[last] }
+                let _ = r.pages.pop() catch { NotFound => pg }
+                break
+            }
+        }
+    }
+    // Compact scattered openings incrementally if needed
+    if r.vertex_pool.opening(v_count) is .Some(vo) {
+        if vo.cost > 0u32 {
+            let next_v = vo.from
+            for k in 0u64..r.pages.len() {
+                if r.pages[k].vertex_first >= vo.from && r.pages[k].vertex_first < vo.to {
+                    r.pages[k].vertex_first = next_v
+                    next_v += r.pages[k].vertex_count
+                }
+            }
+            r.vertex_pool.compact_range(vo.from, vo.to, next_v)
+        }
+    }
+    if r.index_pool.opening(i_count) is .Some(io) {
+        if io.cost > 0u32 {
+            let next_i = io.from
+            for k in 0u64..r.pages.len() {
+                if r.pages[k].index_first >= io.from && r.pages[k].index_first < io.to {
+                    r.pages[k].index_first = next_i
+                    next_i += r.pages[k].index_count
+                }
+            }
+            r.index_pool.compact_range(io.from, io.to, next_i)
+        }
+    }
+    let .Some(vf) = r.vertex_pool.alloc(v_count) else { return .None }
+    let .Some(if_) = r.index_pool.alloc(i_count) else {
+        r.vertex_pool.release(vf, v_count)
+        return .None
+    }
+    r.pages.push(ResidentPage {
+        page_id, vertex_first: vf, vertex_count: v_count
+        index_first: if_, index_count: i_count
+        bytes, installed_frame: frame, last_needed_frame: frame
+    })
+    .Some(PageAdmission { vertex_first: vf, index_first: if_, evicted: move victims })
+}

@@ -60,7 +60,9 @@ async function trial(source,number){
         }
         const raw=await (await fetch(name+'/'+prefix+'scenery.json')).text()
         const m=JSON.parse(raw)
-        const data=await r.prepareLevel(g,id,raw,await read('scenery/foundation.mesh'),
+        const base=await Promise.all(['foundation',...(m.pages[0]?.parts??[]).map(part=>part.name)]
+          .map(name=>read('scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
+        const data=await r.prepareLevel(g,id,raw,base,
           m.materials.length?await read('materials/coarse.mat'):new Uint8Array(),JSON.parse(g.levelHeader()).environment.sky?.asset?await read('world.sky'):new Uint8Array())
         r.commitLevel(g,data)
         for(const p of m.pages.slice(1))r.page(p.id,await read('scenery/'+p.name+'.mesh'))

@@ -1,0 +1,714 @@
+/// 3D camera ray unprojection (forward-Z & Reverse-Z), adaptive 100 km terrain
+/// raymarching, WebXR laser-pointer ray picking against curved/planar diegetic
+/// & world panels, and the standalone `Surface` UI orchestrator.
+/// Matches `crates/interface/src/{pick,lib}.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_RAYMARCH_DISTANCE: f32 = 100_000.0f32
+pub const NEAR_RAYMARCH_DISTANCE: f32 = 2000.0f32
+
+// ---------------------------------------------------------------------------
+// Unproject & Terrain / Physics Obstruction Abstractions
+// ---------------------------------------------------------------------------
+
+/// Unprojects CSS viewport coordinates into a WebGPU ray. Supports both
+/// forward-Z (near=0, far=1) and Reverse-Z (near=1, far=0) projections.
+pub fn pick_unproject_ray(matrix: [f32; 16], size: [f32; 2], point: [f32; 2]) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
+    if size[0u64] <= 0.0f32 || size[1u64] <= 0.0f32 { return .None }
+    let m = pe_math.Mat4.from_cols_array(matrix)
+    let inv = match mat4_inverse(m) { .Some(im) => im, .None => return .None }
+    let x = 2.0f32 * point[0u64] / size[0u64] - 1.0f32
+    let y = 1.0f32 - 2.0f32 * point[1u64] / size[1u64]
+    let h0 = inv.mul_vec4(pe_math.Vec4.new(x, y, 0.0f32, 1.0f32))
+    let h1 = inv.mul_vec4(pe_math.Vec4.new(x, y, 1.0f32, 1.0f32))
+    let near_z = if std.f32.abs(h1.w) > std.f32.abs(h0.w) { 1.0f32 } else { 0.0f32 }
+    let start = mat4_project_point3(inv, pe_math.Vec3.new(x, y, near_z))
+    let mid = mat4_project_point3(inv, pe_math.Vec3.new(x, y, 0.5f32))
+    let diff = mid.sub(start)
+    let len = diff.length()
+    if !std.f32.is_finite(len) || len <= 1.0e-7f32 { return .None }
+    let dir = diff.scale(1.0f32 / len)
+    if start.is_finite() && dir.is_finite() { .Some((start, dir)) } else { .None }
+}
+
+/// Decoupled heightfield terrain interface so `interface` does not depend on `world`.
+pub trait HeightfieldTerrain {
+    fn is_void(t: Self) -> bool
+    fn height(t: Self, x: f32, z: f32) -> f32
+    fn hole(t: Self, x: f32, z: f32) -> bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlatTerrain {
+    pub elevation: f32
+}
+
+pub fn FlatTerrain.default() -> FlatTerrain { FlatTerrain { elevation: 0.0f32 } }
+
+impl HeightfieldTerrain for FlatTerrain {
+    fn is_void(_t: Self) -> bool { false }
+    fn height(t: Self, _x: f32, _z: f32) -> f32 { t.elevation }
+    fn hole(_t: Self, _x: f32, _z: f32) -> bool { false }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VoidTerrain {}
+
+impl HeightfieldTerrain for VoidTerrain {
+    fn is_void(_t: Self) -> bool { true }
+    fn height(_t: Self, _x: f32, _z: f32) -> f32 { 0.0f32 }
+    fn hole(_t: Self, _x: f32, _z: f32) -> bool { false }
+}
+
+/// Decoupled physics raycast hit for 3D UI obstruction testing.
+pub struct PhysicsRayHit {
+    pub id: str
+    pub point: [f32; 3]
+    pub distance: f32
+}
+
+pub trait PhysicsRayCaster {
+    fn cast_ray(
+        p: Self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        distance: f32,
+        mask: u32,
+        ignore: Option<str>,
+    ) -> Option<PhysicsRayHit>
+}
+
+@derive(Copy, Eq, Show)
+pub struct NoPhysics {}
+
+impl PhysicsRayCaster for NoPhysics {
+    fn cast_ray(
+        _p: Self,
+        _origin: [f32; 3],
+        _direction: [f32; 3],
+        _distance: f32,
+        _mask: u32,
+        _ignore: Option<str>,
+    ) -> Option<PhysicsRayHit> {
+        .None
+    }
+}
+
+/// Adaptive raymarch against a heightfield terrain up to 100 km with 16-iteration binary refinement.
+pub fn pick_ground<T: HeightfieldTerrain>(terrain: T, origin: pe_math.Vec3, dir: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    if terrain.is_void() { return .None }
+    let last = 0.0f32
+    let p0 = origin
+    let h = p0.y - terrain.height(p0.x, p0.z)
+    if h <= 0.0f32 { return .None }
+    for _step in 0u64..768u64 {
+        let step = if last <= NEAR_RAYMARCH_DISTANCE {
+            f32_clamp(h * 0.33f32, 0.16f32, 32.0f32)
+        } else {
+            f32_clamp(h * 0.33f32, f32_max(last * 0.01f32, 4.0f32), f32_max(last * 0.05f32, 32.0f32))
+        }
+        let next = f32_min(last + step, MAX_RAYMARCH_DISTANCE)
+        let pn = origin.add(dir.scale(next))
+        h = pn.y - terrain.height(pn.x, pn.z)
+        if h <= 0.0f32 {
+            let hi = next
+            for _it in 0u64..16u64 {
+                let mid = (last + hi) * 0.5f32
+                let pm = origin.add(dir.scale(mid))
+                if pm.y - terrain.height(pm.x, pm.z) > 0.0f32 {
+                    last = mid
+                } else {
+                    hi = mid
+                }
+            }
+            let hit = origin.add(dir.scale(hi))
+            return if !terrain.hole(hit.x, hit.z) { .Some(hit) } else { .None }
+        }
+        if next >= MAX_RAYMARCH_DISTANCE { break }
+        last = next
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 3D Ray Picking (`RayTarget`, `RayPickOutcome`, `pick_ray`)
+// ---------------------------------------------------------------------------
+
+pub enum RayTarget {
+    Panel(RaySurfaceHit)
+    WorldNode {
+        root_id: str
+        distance: f32
+        point: pe_math.Vec3
+        uv: pe_math.Vec2
+        local: pe_math.Vec2
+        depth_test: bool
+    }
+}
+
+pub fn RayTarget.distance(t: RayTarget) -> f32 {
+    match t {
+        .Panel(h) => h.distance
+        .WorldNode { distance, .. } => distance
+    }
+}
+
+pub fn RayTarget.point(t: RayTarget) -> pe_math.Vec3 {
+    match t {
+        .Panel(h) => h.point
+        .WorldNode { point, .. } => point
+    }
+}
+
+pub fn RayTarget.surface_id(t: RayTarget) -> str {
+    match t {
+        .Panel(h) => h.id.clone()
+        .WorldNode { root_id, .. } => root_id.clone()
+    }
+}
+
+pub enum RayPickOutcome {
+    Hit(RayTarget)
+    Obstructed { surface: str, blocker: std.json.Value }
+    Miss
+}
+
+priv fn j_arr3(v: [f32; 3]) -> std.json.Value {
+    let xs = Vec.with_capacity<std.json.Value>(3u64)
+    xs.push(j_f64(v[0u64].to_f64()))
+    xs.push(j_f64(v[1u64].to_f64()))
+    xs.push(j_f64(v[2u64].to_f64()))
+    j_list(xs)
+}
+
+priv fn check_obstruction<P: PhysicsRayCaster>(
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    distance: f32,
+    terrain_hit: Option<pe_math.Vec3>,
+    physics: P,
+    mask: u32,
+    ignore: Option<str>,
+) -> Option<std.json.Value> {
+    let nearest = distance
+    let obstruction: Option<std.json.Value> = .None
+    if terrain_hit is .Some(p) {
+        let d = origin.distance(p)
+        if d + 0.001f32 < nearest {
+            nearest = d
+            let o = std.json.object()
+            o.push("kind", j_str("terrain"))
+            o.push("point", j_arr3(p.to_array()))
+            o.push("distance", j_f64(nearest.to_f64()))
+            obstruction = .Some(o.finish())
+        }
+    }
+    if mask != 0u32 {
+        if physics.cast_ray(origin.to_array(), dir.to_array(), f32_min(nearest, MAX_RAYMARCH_DISTANCE), mask, ignore) is .Some(b) {
+            if b.distance + 0.001f32 < nearest {
+                let o = std.json.object()
+                o.push("kind", j_str("body"))
+                o.push("id", j_str(b.id))
+                o.push("point", j_arr3(b.point))
+                o.push("distance", j_f64(b.distance.to_f64()))
+                obstruction = .Some(o.finish())
+            }
+        }
+    }
+    obstruction
+}
+
+/// Deterministic 3D ray-vs-UI-quad picking against diegetic headset panels,
+/// authored world `surface={...}` panels, and `world={[x,y,z]}` billboards.
+pub fn pick_ray<T: HeightfieldTerrain, P: PhysicsRayCaster>(
+    tree: Tree,
+    origin: pe_math.Vec3,
+    dir_in: pe_math.Vec3,
+    terrain: T,
+    physics: P,
+) -> RayPickOutcome {
+    if !origin.is_finite() || !dir_in.is_finite() { return .Miss }
+    let dlen = dir_in.length()
+    if !std.f32.is_finite(dlen) || dlen <= 1.0e-7f32 { return .Miss }
+    let dir = dir_in.scale(1.0f32 / dlen)
+
+    let best: Option<RayTarget> = .None
+
+    // 1. Diegetic 3D headset panel (planar or curved cylindrical).
+    if tree.diegetic is .Some(diegetic) {
+        let has_live = false
+        for i in 0u64..tree.nodes.len() {
+            let n = tree.nodes[i]
+            let is_d = match n.panel_id { .Some(pid) => pid == DIEGETIC_ID, .None => false }
+            if n.visible && tree.in_scope(i) && is_d { has_live = true; break }
+        }
+        if has_live {
+            if diegetic.ray_hit(origin, dir) is .Some(hit) {
+                best = .Some(.Panel(move hit))
+            }
+        }
+    }
+
+    // 2. Authored world-space `surface={...}` panels.
+    for pi in 0u64..tree.panels.len() {
+        let panel = tree.panels[pi]
+        if panel.diegetic { continue }
+        let oi = match tree.find_index(panel.id) { .Some(i) => i, .None => continue }
+        let owner = tree.nodes[oi]
+        if !tree.in_scope(oi) || !owner.paint.visible || owner.alpha <= 0.001f32 { continue }
+        if owner.parent is .Some(ppi) {
+            if !tree.nodes[ppi].visible { continue }
+        }
+        if panel.ray_hit(origin, dir) is .Some(hit) {
+            let closer = match best { .Some(cur) => hit.distance < cur.distance(), .None => true }
+            if closer { best = .Some(.Panel(move hit)) }
+        }
+    }
+
+    // 3. `world={[x,y,z]}` anchored billboard quads.
+    for ni in 0u64..tree.nodes.len() {
+        let n = tree.nodes[ni]
+        let anchor = match n.world_anchor { .Some(a) => a, .None => continue }
+        if !tree.in_scope(ni) || !n.paint.visible || n.alpha <= 0.001f32 || !n.picking || n.local.area() <= 0.0f32 {
+            continue
+        }
+        let center = pe_math.Vec3.from_array(anchor)
+        let to_eye = origin.sub(center)
+        let fwd_len = to_eye.length()
+        let forward = if fwd_len > 1.0e-7f32 { to_eye.scale(1.0f32 / fwd_len) } else { dir.neg() }
+        let up_ref = if std.f32.abs(forward.y) > 0.999f32 {
+            pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+        } else {
+            pe_math.Vec3.unit_y()
+        }
+        let right_dir = up_ref.cross(forward).normalize()
+        let up_dir = forward.cross(right_dir).normalize()
+        let denom = dir.dot(forward)
+        if denom >= -1.0e-6f32 { continue }
+        let t = center.sub(origin).dot(forward) / denom
+        if !std.f32.is_finite(t) || t <= 1.0e-4f32 { continue }
+        let width_m = match j_get_f64(n.props, "meters") {
+            .Some(v) => if std.f64.is_finite(v) && v > 0.001 { v.to_f32() } else { f32_clamp(n.local.width * 0.002f32, 0.01f32, 500.0f32) }
+            .None => f32_clamp(n.local.width * 0.002f32, 0.01f32, 500.0f32)
+        }
+        let height_m = width_m * (n.local.height / f32_max(n.local.width, 1.0f32))
+        let point = origin.add(dir.scale(t))
+        let rel = point.sub(center)
+        let u = 0.5f32 + rel.dot(right_dir) / width_m
+        let v = 0.5f32 - rel.dot(up_dir) / height_m
+        if u >= 0.0f32 && u <= 1.0f32 && v >= 0.0f32 && v <= 1.0f32 {
+            let local = pe_math.Vec2.new(
+                f32_min(u * n.local.width, f32_max(n.local.width - 1.0e-4f32, 0.0f32)),
+                f32_min(v * n.local.height, f32_max(n.local.height - 1.0e-4f32, 0.0f32)),
+            )
+            let depth_test = match n.attr("depth") { .Some(d) => d != "always", .None => true }
+            let closer = match best { .Some(cur) => t < cur.distance(), .None => true }
+            if closer {
+                best = .Some(.WorldNode {
+                    root_id: n.id.clone()
+                    distance: t
+                    point
+                    uv: pe_math.Vec2.new(u, v)
+                    local
+                    depth_test
+                })
+            }
+        }
+    }
+
+    let hit = match best { .Some(h) => h, .None => return .Miss }
+    let (depth_test, mask, ignore) = match hit {
+        .Panel(h) => (h.depth_test, h.mask, match h.ignore { .Some(s) => Option<str>.Some(s.clone()), .None => Option<str>.None })
+        .WorldNode { depth_test, .. } => (depth_test, 0xffff_ffffu32, Option<str>.None)
+    }
+    if depth_test {
+        let th = pick_ground(terrain, origin, dir)
+        if check_obstruction(origin, dir, hit.distance(), th, physics, mask, ignore) is .Some(blk) {
+            return .Obstructed { surface: hit.surface_id(), blocker: blk }
+        }
+    }
+    .Hit(move hit)
+}
+
+priv fn parse_xr_ray(val: std.json.Value) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
+    let o_arr = match j_get(val, "origin") { .List { items } => items, _ => return .None }
+    let d_arr = match j_get(val, "direction") { .List { items } => items, _ => return .None }
+    if o_arr.len() != 3u64 || d_arr.len() != 3u64 { return .None }
+    let ox = match o_arr.get(0u64).as_f64() { .Some(v) => v.to_f32(), .None => return .None }
+    let oy = match o_arr.get(1u64).as_f64() { .Some(v) => v.to_f32(), .None => return .None }
+    let oz = match o_arr.get(2u64).as_f64() { .Some(v) => v.to_f32(), .None => return .None }
+    let dx = match d_arr.get(0u64).as_f64() { .Some(v) => v.to_f32(), .None => return .None }
+    let dy = match d_arr.get(1u64).as_f64() { .Some(v) => v.to_f32(), .None => return .None }
+    let dz = match d_arr.get(2u64).as_f64() { .Some(v) => v.to_f32(), .None => return .None }
+    let origin = pe_math.Vec3.new(ox, oy, oz)
+    let raw_dir = pe_math.Vec3.new(dx, dy, dz)
+    if !origin.is_finite() || !raw_dir.is_finite() { return .None }
+    let dlen = raw_dir.length()
+    if !std.f32.is_finite(dlen) || dlen <= 1.0e-7f32 { return .None }
+    .Some((origin, raw_dir.scale(1.0f32 / dlen)))
+}
+
+// ---------------------------------------------------------------------------
+// Standalone `Surface` Orchestrator (`lib.rs` without `world::Rules` VM dep)
+// ---------------------------------------------------------------------------
+
+pub struct Surface {
+    pub package: Package
+    pub tree: Tree
+    pub router: Router
+    pub state: std.json.Value
+    pub local: std.json.Value
+    pub windows: std.json.Value
+    pub roots: Vec<Piece>
+    pub view: Viewport
+    pub requested_view: Viewport
+    pub revision: u32
+    pub state_version: u64
+    pub commands: Vec<std.json.Value>
+    pub overlays: Vec<std.json.Value>
+    pub last_matrix: Option<[f32; 16]>
+    pub diegetic: Option<Diegetic>
+    pub last_ms: f32
+    pub strings: Fields
+    pub shown_opening: Option<Opening>
+    pub opens_since: Option<f32>
+}
+
+pub fn Surface.new(move pkg: Package) -> Surface {
+    let init_state = pkg.config.initial.clone()
+    Surface {
+        package: move pkg
+        tree: Tree.empty()
+        router: Router.default()
+        state: init_state
+        local: j_empty_obj()
+        windows: j_empty_obj()
+        roots: Vec.new<Piece>()
+        view: Viewport.default()
+        requested_view: Viewport.default()
+        revision: 1u32
+        state_version: 1u64
+        commands: Vec.new<std.json.Value>()
+        overlays: Vec.new<std.json.Value>()
+        last_matrix: .None
+        diegetic: .None
+        last_ms: 0.0f32
+        strings: Fields.new()
+        shown_opening: .None
+        opens_since: .None
+    }
+}
+
+pub fn Surface.set_diegetic(mut s: Surface, diegetic: Option<Diegetic>) fails { UiError } {
+    if diegetic is .Some(d) { d.validate()? }
+    s.diegetic = match diegetic { .Some(d) => .Some(d.clone_d()), .None => .None }
+}
+
+pub fn Surface.resolve_viewport(s: Surface, view_in: Viewport) -> Viewport fails { UiError } {
+    let view = view_in.clone_vp()
+    view.validate()?
+    if view.theme.len() == 0u64 { view.theme = s.package.config.theme.clone() }
+    if view.locale.len() == 0u64 {
+        view.locale = if s.package.config.locale.len() == 0u64 { "en" } else { s.package.config.locale.clone() }
+    }
+    if s.package.config.themes.get_view(view.theme) is .Some(tv) {
+        for i in 0u64..tv.len() {
+            if tv.key_at(i) is .Some(k) && tv.val_at_view(i) is .Some(v) {
+                let kk = k.to_owned()
+                if !view.variables.contains(kk) {
+                    let _ = view.variables.insert(move kk, v.to_owned())
+                }
+            }
+        }
+    }
+    if view.variables.len() > MAX_VIEWPORT_VARS {
+        fail UiError.LimitExceeded("too many viewport CSS variables")
+    }
+    for i in 0u64..view.variables.len() {
+        if view.variables.key_at(i) is .Some(k) {
+            if !str_starts_with(k.to_owned(), "--") {
+                fail UiError.Invalid("viewport overrides must be CSS variables")
+            }
+        }
+    }
+    view
+}
+
+priv fn Surface.locale_strings(s: Surface, locale: str) -> Fields {
+    let out = match s.package.config.strings.get_view("en") {
+        .Some(f) => f.clone_map()
+        .None => Fields.new()
+    }
+    let lang = match str_find_byte_from(locale, 0u64, 45u8) {
+        .Some(dash) => locale[0u64..dash].clone()
+        .None => locale.clone()
+    }
+    if s.package.config.strings.get_view(lang) is .Some(rf) {
+        for i in 0u64..rf.len() {
+            if rf.key_at(i) is .Some(k) && rf.val_at_view(i) is .Some(v) {
+                let _ = out.insert(move k.to_owned(), v.to_owned())
+            }
+        }
+    }
+    if s.package.config.strings.get_view(locale) is .Some(lf) {
+        for i in 0u64..lf.len() {
+            if lf.key_at(i) is .Some(k) && lf.val_at_view(i) is .Some(v) {
+                let _ = out.insert(move k.to_owned(), v.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Mounts & resolves a piece tree for the given viewport, time, and optional camera VP matrix.
+pub fn Surface.update_pieces(
+    mut s: Surface,
+    move roots: Vec<Piece>,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    s.requested_view = view_in.clone_vp()
+    let view = s.resolve_viewport(view_in)?
+    s.strings = s.locale_strings(view.locale)
+    s.view = view.clone_vp()
+    s.roots = move roots
+
+    let effective = Vec.with_capacity<Piece>(s.roots.len() + 1u64)
+    for i in 0u64..s.roots.len() { effective.push(s.roots[i].clone_piece()) }
+    if s.shown_opening is .Some(op) {
+        effective.push(op.piece(view.locale))
+    }
+
+    s.tree.resolve(
+        mut s.package,
+        effective.view_of(),
+        s.router.input,
+        s.strings,
+        view.clone_vp(),
+        time,
+        matrix,
+        s.diegetic,
+    )?
+
+    let before_h = pe_codec.Blake3Hasher.new()
+    s.router.input.hash_into(mut before_h)
+    let before_sig = before_h.finish_hex()
+
+    s.router.reconcile(s.tree)
+
+    let after_h = pe_codec.Blake3Hasher.new()
+    s.router.input.hash_into(mut after_h)
+    let after_sig = after_h.finish_hex()
+
+    if before_sig != after_sig {
+        s.state_version += 1u64
+        s.tree.resolve(
+            mut s.package,
+            effective.view_of(),
+            s.router.input,
+            s.strings,
+            view,
+            time,
+            matrix,
+            s.diegetic,
+        )?
+    }
+
+    s.tree.time = time
+    s.last_ms = time
+    s.last_matrix = matrix
+}
+
+pub fn Surface.event(mut s: Surface, e: std.json.Value) -> bool fails { UiError } {
+    s.event_with_point(e, .None)?
+}
+
+pub fn Surface.event_with_point(mut s: Surface, e: std.json.Value, point: Option<RoutePoint>) -> bool fails { UiError } {
+    s.state_version += 1u64
+    let ty = match j_get_str(e, "type") { .Some(t) => t, .None => "" }
+    if ty == "push" {
+        if s.overlays.len() >= MAX_OVERLAYS { fail UiError.LimitExceeded("too many test screens") }
+        let ov = j_get(e, "screen")
+        let is_dialog = match j_get_str(ov, "tag") { .Some(t) => t == "dialog", .None => false }
+        if !is_dialog { fail UiError.Invalid("push requires a dialog descriptor") }
+        s.overlays.push(ov)
+        return true
+    }
+    if ty == "pop" {
+        if s.overlays.len() == 0u64 { fail UiError.Invalid("no test screen") }
+        s.overlays.truncate(s.overlays.len() - 1u64)
+        return true
+    }
+    let routed = s.router.route_point(s.tree, e, s.package.config.hot_keys, point)?
+    for i in 0u64..s.router.outbox.len() {
+        if s.commands.len() < MAX_COMMANDS {
+            s.commands.push(s.router.outbox[i].clone())
+        }
+    }
+    s.router.outbox = Vec.new<std.json.Value>()
+    routed
+}
+
+/// Routes a desktop pointer or WebXR 3D laser-pointer event against the UI tree + scene terrain/physics.
+pub fn Surface.event_in_scene<T: HeightfieldTerrain, P: PhysicsRayCaster>(
+    mut s: Surface,
+    event: std.json.Value,
+    terrain: T,
+    physics: P,
+) -> bool fails { UiError } {
+    let e1 = j_remove(event, "world")
+    let e2 = j_remove(e1, "ray")
+    let e3 = j_remove(e2, "surface")
+    let e4 = j_remove(e3, "terrainBlocked")
+    let e = j_remove(e4, "blocker")
+
+    if j_has(event, "xrRay") {
+        let (start, dir) = match parse_xr_ray(j_get(event, "xrRay")) {
+            .Some(pair) => pair
+            .None => fail UiError.Invalid("xrRay requires finite origin and nonzero direction")
+        }
+        let ro = std.json.object()
+        ro.push("origin", j_arr3(start.to_array()))
+        ro.push("direction", j_arr3(dir.to_array()))
+        e = j_set(e, "ray", ro.finish())
+
+        let device = match j_get_str(e, "device") { .Some(d) => d, .None => "xr-controller" }
+        let hand = match j_get_str(e, "hand") { .Some(h) => h, .None => "" }
+        let outcome = pick_ray(s.tree, start, dir, terrain, physics)
+        let route_pt: RoutePoint = match outcome {
+            .Hit(.Panel(hit)) => {
+                e = j_set(e, "world", j_arr3(hit.point.to_array()))
+                e = j_set(e, "surface", hit.detail())
+                s.router.input.ray_hit = .Some(RayHit {
+                    panel: hit.id.clone()
+                    local: hit.local.to_array()
+                    uv: hit.uv.to_array()
+                    point: hit.point.to_array()
+                    distance: hit.distance
+                    device
+                    hand
+                })
+                .Panel { panel_id: hit.id, local: hit.local }
+            }
+            .Hit(.WorldNode { root_id, distance, point, uv, local, .. }) => {
+                e = j_set(e, "world", j_arr3(point.to_array()))
+                s.router.input.ray_hit = .Some(RayHit {
+                    panel: root_id.clone()
+                    local: local.to_array()
+                    uv: uv.to_array()
+                    point: point.to_array()
+                    distance
+                    device
+                    hand
+                })
+                .WorldNode { root_id, local }
+            }
+            .Obstructed { surface, blocker } => {
+                s.router.input.ray_hit = .None
+                e = j_set(e, "terrainBlocked", j_bool(true))
+                e = j_set(e, "world", j_get(blocker, "point"))
+                let bo = std.json.object()
+                bo.push("surface", j_str(surface))
+                bo.push("hit", blocker)
+                e = j_set(e, "blocker", bo.finish())
+                .Miss
+            }
+            .Miss => {
+                s.router.input.ray_hit = .None
+                let miss_hit: Option<pe_math.Vec3> = match s.package.config.plane {
+                    .Some(pl) => pl.axis.hit(start, dir)
+                    .None => pick_ground(terrain, start, dir)
+                }
+                if miss_hit is .Some(mh) {
+                    e = j_set(e, "world", j_arr3(mh.to_array()))
+                }
+                .Miss
+            }
+        }
+        return s.event_with_point(e, .Some(move route_pt))?
+    }
+
+    if j_get_f64(e, "x") is .Some(x) && j_get_f64(e, "y") is .Some(y) {
+        if s.last_matrix is .Some(matrix) {
+            if pick_unproject_ray(matrix, s.view.size, [x.to_f32(), y.to_f32()]) is .Some((start, dir)) {
+                let ro = std.json.object()
+                ro.push("origin", j_arr3(start.to_array()))
+                ro.push("direction", j_arr3(dir.to_array()))
+                e = j_set(e, "ray", ro.finish())
+
+                let hit: Option<pe_math.Vec3> = match s.package.config.plane {
+                    .Some(pl) => pl.axis.hit(start, dir)
+                    .None => pick_ground(terrain, start, dir)
+                }
+                if hit is .Some(h) { e = j_set(e, "world", j_arr3(h.to_array())) }
+
+                if s.tree.panels.len() > 0u64 {
+                    let pt = pe_math.Vec2.new(x.to_f32(), y.to_f32()).scale(1.0f32 / s.view.scale)
+                    if s.tree.target_index(pt) is .Some(ti) {
+                        if s.tree.nodes[ti].panel_idx is .Some(pi) {
+                            if pi < s.tree.panels.len() {
+                                let panel = s.tree.panels[pi]
+                                if panel.pick(pt) is .Some((detail, loc)) {
+                                    let dist = start.distance(loc)
+                                    let obs: Option<std.json.Value> = if panel.depth is .Some(_) {
+                                        let ign: Option<str> = match panel.ignore { .Some(sv) => .Some(sv.clone()), .None => .None }
+                                        check_obstruction(start, dir, dist, hit, physics, panel.mask, ign)
+                                    } else { .None }
+                                    match obs {
+                                        .Some(blocker) => {
+                                            e = j_set(e, "terrainBlocked", j_bool(true))
+                                            e = j_set(e, "world", j_get(blocker, "point"))
+                                            let bo = std.json.object()
+                                            bo.push("surface", j_str(panel.id))
+                                            bo.push("hit", blocker)
+                                            e = j_set(e, "blocker", bo.finish())
+                                        }
+                                        .None => {
+                                            e = j_set(e, "world", j_arr3(loc.to_array()))
+                                            e = j_set(e, "surface", detail)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.event(e)?
+}
+
+pub fn Surface.take_commands(mut s: Surface) -> Vec<std.json.Value> {
+    let out = Vec.with_capacity<std.json.Value>(s.commands.len())
+    for i in 0u64..s.commands.len() { out.push(s.commands[i].clone()) }
+    s.commands = Vec.new<std.json.Value>()
+    out
+}
+
+priv fn canon_json_str(v: std.json.Value) -> str {
+    let raw = v.encode()
+    try { pe_codec.canonicalize_json(raw)? } catch { std.json.Bad { .. } => raw }
+}
+
+/// Deterministic BLAKE3 digest of UI state, interaction, focus stack, scope, and overlays.
+pub fn Surface.digest(s: Surface) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(canon_json_str(s.state))
+    h.update_str(canon_json_str(s.local))
+    s.router.input.hash_into(mut h)
+    h.update_u32_le(s.router.saved_focus.len().to_u32())
+    for i in 0u64..s.router.saved_focus.len() {
+        if s.router.saved_focus.key_at(i) is .Some(k) && s.router.saved_focus.val_at_view(i) is .Some(v) {
+            h.update_str(k)
+            h.update_str(v)
+        }
+    }
+    h.update_str(s.router.scope)
+    h.update_u32_le(s.overlays.len().to_u32())
+    for i in 0u64..s.overlays.len() {
+        h.update_str(canon_json_str(s.overlays[i]))
+    }
+    h.finish_hex()
+}

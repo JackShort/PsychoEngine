@@ -1,0 +1,2133 @@
+/// Unified authoring and recipe cooker plugin (`VehiclesAuthorPlugin: pe_plugin.AuthorPlugin`).
+///
+/// Exact 1:1 port of `plugins/vehicles/src/author.rs` (`f51dca77f`).
+/// Ports all 6 recipe cooker commands (`vehicles.describe`, `vehicles.create`, `vehicles.edit`,
+/// `vehicles.validate`, `vehicles.plan`, `vehicles.fleet`) plus transactional project commands
+/// (`vehicles.configure`, `vehicles.clear`, `vehicles.inspect`) with `Grant` enforcement and
+/// all 6 `@component` schema registrations.
+namespace pe_vehicles
+
+priv const COOK_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const ZERO64: [f64; 3] = [0.0, 0.0, 0.0]
+priv const IDENTITY64: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+
+// ============================================================================
+// `VehiclesAuthorPlugin: pe_plugin.AuthorPlugin`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct VehiclesAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for VehiclesAuthorPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.describe", domain: "vehicles", grant: .None, effect: .Read
+            signature: "type?"
+            result: "presets:array types:array capacity:object units:object assembly:object"
+            summary: "List public vehicle presets, coordinate conventions, units, capacity, and supported part defaults."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.create", domain: "vehicles", grant: .None, effect: .Read
+            signature: "preset? recipe?:object source?:object"
+            result: "ok:boolean valid:boolean source:object documentSha256 preview:object"
+            summary: "Create and validate an editable Vehicles recipe document from a preset or inline recipe."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.edit", domain: "vehicles", grant: .None, effect: .Read
+            signature: "preset? recipe?:object source?:object changes:array expected?"
+            result: "ok:boolean valid:boolean source:object documentSha256 preview:object"
+            summary: "Atomically apply 1-128 RFC 6902 JSON Pointer edits to a Vehicles recipe and revalidate the assembly."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.validate", domain: "vehicles", grant: .None, effect: .Read
+            signature: "preset? recipe?:object source?:object"
+            result: "ok:boolean valid:boolean errors:array preview?:object"
+            summary: "Validate a Vehicles recipe document against assembly rules, inertia invariants, and capacities."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.plan", domain: "vehicles", grant: .None, effect: .Read
+            signature: "preset? recipe?:object source?:object"
+            result: "ok:boolean valid:boolean plan:object documentSha256"
+            summary: "Resolve mount frames, mass/inertia tensors, power graph, channels, body records, and native pluginData."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.fleet", domain: "vehicles", grant: .None, effect: .Read
+            signature: "entries:array"
+            result: "ok:boolean valid:boolean demand:object capacity:object remaining:object entries:array"
+            summary: "Estimate combined vehicle, probe, fuel, byte, and record budgets across proposed assemblies."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.configure", domain: "vehicles", grant: .Some(.Stage), effect: .Edit
+            signature: "base level? value:object"
+            result: "revision details:object"
+            summary: "Configure game.pluginConfigs.vehicles (budgets, surface grip tables, water/wind coupling, inline rigs)."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.clear", domain: "vehicles", grant: .Some(.Stage), effect: .Edit
+            signature: "base level?"
+            result: "revision details:object"
+            summary: "Remove game.pluginConfigs.vehicles from the project."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vehicles.inspect", domain: "vehicles", grant: .Some(.Read), effect: .Read
+            signature: "revision? level?"
+            result: "revision configured:boolean config:any vehicles:array roads:array budgets:object"
+            summary: "Inspect authored vehicles plugin configuration, bound vehicle/road entities, and active budgets."
+        })?
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_VEHICLE, plugin: pid.clone()
+            summary: "Core vehicle chassis suspension, tires, brakes, electric powertrain, aerodynamics, and assists."
+            schema_json: std.Component.component_schema_json<VehicleMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_GROUND, plugin: pid.clone()
+            summary: "Per-wheel suspension axes, tire widths, axle pairs, slip falloff curves, steering groups, and aerodynamic reference."
+            schema_json: std.Component.component_schema_json<GroundMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_DRIVE, plugin: pid.clone()
+            summary: "Combustion (1), geared electric (2), or arcade (3) transmission, clutch, torque curve, gearbox, and differential."
+            schema_json: std.Component.component_schema_json<DriveMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_PARTS, plugin: pid.clone()
+            summary: "Modular thrusters (1), wings (2), air props (3), marine screws (4), rudders (5), and hover cushions (6)."
+            schema_json: std.Component.component_schema_json<PartsMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_ROAD, plugin: pid.clone()
+            summary: "Surface friction multiplier, rolling resistance, moving belt velocity, dynamic reaction opt-in, and material tag."
+            schema_json: std.Component.component_schema_json<RoadMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_MASS, plugin: pid
+            summary: "Composite rigid-body mass frame, off-diagonal inertia products, and prepared detachable child bodies."
+            schema_json: std.Component.component_schema_json<MassMeta>()
+        })?
+    }
+
+    fn execute_command(
+        _p: Self,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "malformed JSON args" }
+            }
+        }
+
+        if cmd == "vehicles.describe" {
+            let res = cook_handle("describe", args) catch { VehiclesError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            return jencode_sorted(res)
+        }
+        if cmd == "vehicles.create" {
+            let res = cook_handle("create", args) catch { VehiclesError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            return jencode_sorted(res)
+        }
+        if cmd == "vehicles.edit" {
+            let res = cook_handle("edit", args) catch { VehiclesError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            return jencode_sorted(res)
+        }
+        if cmd == "vehicles.validate" {
+            let res = cook_handle("validate", args) catch { VehiclesError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            return jencode_sorted(res)
+        }
+        if cmd == "vehicles.plan" {
+            let res = cook_handle("plan", args) catch { VehiclesError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            return jencode_sorted(res)
+        }
+        if cmd == "vehicles.fleet" {
+            let res = cook_handle("fleet", args) catch { VehiclesError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            return jencode_sorted(res)
+        }
+        if cmd == "vehicles.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(raw) = jget(args, "value") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "vehicles.configure requires value: object" }
+            }
+            let cfg = VehiclesConfig.from_json(raw) catch { VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+            cfg.validate() catch { VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+            let cfg_str = jencode_sorted(cfg.to_json_norm0())
+            let _ = ctx.plugin_configs.insert("vehicles", move cfg_str)
+            let o = JObj.new()
+            o.put("op", jstr(cmd))
+            o.put("enabled", jbool(cfg.enabled))
+            o.put("surfaces", ju64(cfg.surfaces.len()))
+            o.put("vehicles", ju64(cfg.vehicles.len()))
+            o.put("roads", ju64(cfg.roads.len()))
+            o.put("maxVehicles", ju64(cfg.budgets.max_vehicles))
+            return jencode_sorted(o.build())
+        }
+        if cmd == "vehicles.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            if ctx.plugin_configs.remove("vehicles").is_none() {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "no configured vehicles plugin to clear" }
+            }
+            let o = JObj.new()
+            o.put("op", jstr(cmd))
+            o.put("configured", jbool(false))
+            return jencode_sorted(o.build())
+        }
+        if cmd == "vehicles.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let configured = ctx.plugin_configs.contains("vehicles")
+            let o = JObj.new()
+            o.put("revision", jstr(ctx.revision))
+            o.put("configured", jbool(configured))
+            if ctx.plugin_configs.get_view("vehicles") is .Some(raw_str) {
+                let parsed = std.json.Value.parse(raw_str.to_owned()) catch { std.json.Bad { .. } => jnull() }
+                o.put("config", move parsed)
+            } else {
+                o.put("config", jnull())
+            }
+            o.put("budgets", VehiclesBudgets.default().to_json())
+            o.put("clockHz", ju32(WORLD_HZ))
+            return jencode_sorted(o.build())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}
+
+/// Apply transactional `vehicles.configure` or `vehicles.clear` directly to a `ProjectView`.
+pub fn apply_vehicles_edit(mut project: ProjectView, op: str, args: std.json.Value) -> std.json.Value fails { VehiclesError } {
+    if op == "vehicles.configure" {
+        let .Some(raw) = jget(args, "value") else { fail veh_err("vehicles.configure requires value: object") }
+        let cfg = VehiclesConfig.from_json(raw)?
+        cfg.validate()?
+        let _ = project.plugin_configs.insert("vehicles", cfg.to_json_norm0())
+        let o = JObj.new()
+        o.put("op", jstr(op))
+        o.put("enabled", jbool(cfg.enabled))
+        o.put("surfaces", ju64(cfg.surfaces.len()))
+        o.put("vehicles", ju64(cfg.vehicles.len()))
+        o.put("roads", ju64(cfg.roads.len()))
+        o.put("maxVehicles", ju64(cfg.budgets.max_vehicles))
+        return o.build()
+    }
+    if op == "vehicles.clear" {
+        if project.plugin_configs.remove("vehicles").is_none() {
+            fail veh_err("no configured vehicles plugin to clear")
+        }
+        let o = JObj.new()
+        o.put("op", jstr(op))
+        o.put("configured", jbool(false))
+        return o.build()
+    }
+    fail veh_err("unknown vehicles edit ${op}")
+}
+
+// ============================================================================
+// Native Recipe Cooker (Ported 1:1 from `plugins/vehicles/src/author.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct CookPose {
+    pub at: [f64; 3]
+    pub q: [f64; 4]
+}
+
+@deterministic
+priv fn add64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+@deterministic
+priv fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+@deterministic
+priv fn mul_q64(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let x = a[0u64]; let y = a[1u64]; let z = a[2u64]; let w = a[3u64]
+    let u = b[0u64]; let v = b[1u64]; let r = b[2u64]; let s = b[3u64]
+    [
+        w * u + x * s + y * r - z * v,
+        w * v - x * r + y * s + z * u,
+        w * r + x * v - y * u + z * s,
+        w * s - x * u - y * v - z * r,
+    ]
+}
+
+@deterministic
+priv fn rotate64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let t = mul_q64(mul_q64(q, [v[0u64], v[1u64], v[2u64], 0.0]), [-q[0u64], -q[1u64], -q[2u64], q[3u64]])
+    [t[0u64], t[1u64], t[2u64]]
+}
+
+/// FNV-1a 32-bit hash over UTF-16 code units matching `author.rs::hash_utf16` bit-for-bit.
+@deterministic
+@overflow(wrap)
+pub fn cook_hash_utf16(s: str) -> u32 {
+    let bytes: [u8] = s
+    let h: u32 = 2166136261u32
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        if b0 < 0x80u32 {
+            h = (h ^ b0) * 16777619u32
+            i += 1u64
+        } else if (b0 & 0xe0u32) == 0xc0u32 && i + 1u64 < n {
+            let cp = ((b0 & 0x1fu32) << 6u32) | (bytes[i + 1u64].to_u32() & 0x3fu32)
+            h = (h ^ cp) * 16777619u32
+            i += 2u64
+        } else if (b0 & 0xf0u32) == 0xe0u32 && i + 2u64 < n {
+            let cp = ((b0 & 0x0fu32) << 12u32) | ((bytes[i + 1u64].to_u32() & 0x3fu32) << 6u32) | (bytes[i + 2u64].to_u32() & 0x3fu32)
+            h = (h ^ cp) * 16777619u32
+            i += 3u64
+        } else if i + 3u64 < n {
+            let cp = ((b0 & 0x07u32) << 18u32) | ((bytes[i + 1u64].to_u32() & 0x3fu32) << 12u32) | ((bytes[i + 2u64].to_u32() & 0x3fu32) << 6u32) | (bytes[i + 3u64].to_u32() & 0x3fu32)
+            let off = cp - 0x10000u32
+            let hi = 0xd800u32 + (off >> 10u32)
+            let lo = 0xdc00u32 + (off & 0x3ffu32)
+            h = (h ^ hi) * 16777619u32
+            h = (h ^ lo) * 16777619u32
+            i += 4u64
+        } else {
+            i += 1u64
+        }
+    }
+    h
+}
+
+priv fn u32_to_lower_hex(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let db: [u8] = digits
+    if v == 0u32 { return "0" }
+    let tmp = Vec.with_capacity<u8>(8u64)
+    let x = v
+    while x > 0u32 {
+        tmp.push(db[(x & 0xfu32).to_u64()])
+        x = x >> 4u32
+    }
+    let out = Vec.with_capacity<u8>(tmp.len())
+    let n = tmp.len()
+    for i in 0u64..n { out.push(tmp[n - 1u64 - i]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn cook_document_digest(v: std.json.Value) -> str {
+    pe_codec.sha256_str(jencode_ordered(v))
+}
+
+priv fn ck_fields(v: std.json.Value, p: str, names: [str]) fails { VehiclesError } {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let key = keys[i]
+                let ok = false
+                for j in 0u64..names.len() { if names[j] == key { ok = true; break } }
+                if !ok { fail veh_err("${p}/${key} is not a supported field") }
+            }
+        }
+        _ => fail veh_err("${p} needs an object")
+    }
+}
+
+priv fn ck_number(v: std.json.Value, p: str, a: f64, b: f64) -> f64 fails { VehiclesError } {
+    let .Some(x) = j_as_f64(v) else { fail veh_err("${p} needs a number in [${a}, ${b}]") }
+    if !std.f64.is_finite(x) || x < a || x > b {
+        fail veh_err("${p} needs a number in [${a}, ${b}]")
+    }
+    x
+}
+
+priv fn ck_integer(v: std.json.Value, p: str, a: u32, b: u32) -> u32 fails { VehiclesError } {
+    let val = ck_number(v, p, a.to_f64(), b.to_f64())?
+    if val != std.f64.trunc(val) { fail veh_err("${p} needs an integer") }
+    val.to_u32()
+}
+
+priv fn ck_vec2(v: std.json.Value, p: str, a: f64, b: f64) -> [f64; 2] fails { VehiclesError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail veh_err("${p} needs 2 coordinates") }
+            [ck_number(items[0u64], "${p}/0", a, b)?, ck_number(items[1u64], "${p}/1", a, b)?]
+        }
+        _ => fail veh_err("${p} needs 2 coordinates")
+    }
+}
+
+priv fn ck_vec3(v: std.json.Value, p: str, a: f64, b: f64) -> [f64; 3] fails { VehiclesError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail veh_err("${p} needs 3 coordinates") }
+            [
+                ck_number(items[0u64], "${p}/0", a, b)?,
+                ck_number(items[1u64], "${p}/1", a, b)?,
+                ck_number(items[2u64], "${p}/2", a, b)?,
+            ]
+        }
+        _ => fail veh_err("${p} needs 3 coordinates")
+    }
+}
+
+priv fn ck_vec4(v: std.json.Value, p: str, a: f64, b: f64) -> [f64; 4] fails { VehiclesError } {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail veh_err("${p} needs 4 coordinates") }
+            [
+                ck_number(items[0u64], "${p}/0", a, b)?,
+                ck_number(items[1u64], "${p}/1", a, b)?,
+                ck_number(items[2u64], "${p}/2", a, b)?,
+                ck_number(items[3u64], "${p}/3", a, b)?,
+            ]
+        }
+        _ => fail veh_err("${p} needs 4 coordinates")
+    }
+}
+
+priv fn ck_text(v: std.json.Value, path: str) -> str fails { VehiclesError } {
+    let .Some(s) = j_as_str(v) else { fail veh_err("${path} needs a nonempty string up to 256 bytes") }
+    if s.trim().is_empty() || s.len() > 256u64 {
+        fail veh_err("${path} needs a nonempty string up to 256 bytes")
+    }
+    s
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn ck_ident(s: str, n: u64, p: str) fails { VehiclesError } {
+    let bs: [u8] = s
+    if bs.len() == 0u64 || bs.len() > n || !is_ascii_alpha(bs[0u64]) {
+        fail veh_err("${p} needs a name starting with a letter, with at most ${n} letters, digits, dashes or underscores")
+    }
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if !(is_ascii_alpha(b) || is_ascii_digit(b) || b == 45u8 || b == 95u8) {
+            fail veh_err("${p} needs a name starting with a letter, with at most ${n} letters, digits, dashes or underscores")
+        }
+    }
+    if s == "prototype" || s == "constructor" || s == "toString" || s == "valueOf"
+        || s == "hasOwnProperty" || s == "isPrototypeOf" || s == "toLocaleString" || s == "propertyIsEnumerable"
+    {
+        fail veh_err("${p} needs a non-reserved name")
+    }
+}
+
+priv fn ck_name(v: std.json.Value, path: str) -> str fails { VehiclesError } {
+    let s = ck_text(v, path)?
+    ck_ident(s, 63u64, path)?
+    s
+}
+
+priv fn ck_unit3(v: std.json.Value, p: str) -> [f64; 3] fails { VehiclesError } {
+    let a = ck_vec3(v, p, -1.001, 1.001)?
+    let len = std.f64.sqrt(a[0u64] * a[0u64] + a[1u64] * a[1u64] + a[2u64] * a[2u64])
+    if std.f64.abs(len - 1.0) >= 0.0001 { fail veh_err("${p} must have unit length") }
+    a
+}
+
+priv fn ck_unit4(v: std.json.Value, p: str) -> [f64; 4] fails { VehiclesError } {
+    let a = ck_vec4(v, p, -1.001, 1.001)?
+    let len = std.f64.sqrt(a[0u64] * a[0u64] + a[1u64] * a[1u64] + a[2u64] * a[2u64] + a[3u64] * a[3u64])
+    if std.f64.abs(len - 1.0) >= 0.0001 { fail veh_err("${p} must have unit length") }
+    a
+}
+
+priv fn ck_num_at(v: std.json.Value, k: str) -> f64 {
+    match jget(v, k) {
+        .Some(x) => j_as_f64(x) ?? 0.0
+        .None => 0.0
+    }
+}
+
+priv fn ck_shown(v: std.json.Value, keys: [str]) -> std.json.Value {
+    let o = JObj.new()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        o.put(k, jget(v, k) ?? jnull())
+    }
+    o.build()
+}
+
+priv fn ck_within(v: std.json.Value, p: str, k: str, lo: f64, hi: f64) -> f64 fails { VehiclesError } {
+    ck_number(jget(v, k) ?? jnull(), "${p}/${k}", lo, hi)?
+}
+
+priv fn ck_kind(v: std.json.Value) -> str {
+    match jget(v, "type") {
+        .Some(x) => j_as_str(x) ?? ""
+        .None => ""
+    }
+}
+
+priv fn ck_selected(s: str) -> bool {
+    s == "thruster" || s == "propeller" || s == "aerofoil" || s == "rudder" || s == "hover"
+}
+
+priv fn ck_powers(s: str) -> bool {
+    s == "engine" || s == "motor" || s == "gearbox" || s == "clutch" || s == "differential"
+}
+
+priv fn ck_shape(v: std.json.Value, depth: u64) fails { VehiclesError } {
+    if depth > 32u64 { fail veh_err("Recipe exceeds depth 32") }
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k.len() > 128u64 || k == "__proto__" || k == "constructor" || k == "prototype" {
+                    fail veh_err("Recipe has a reserved or oversized key")
+                }
+                ck_shape(values[i], depth + 1u64)?
+            }
+        }
+        .List { items } => {
+            for i in 0u64..items.len() { ck_shape(items[i], depth + 1u64)? }
+        }
+        _ => {}
+    }
+}
+
+// --- RFC 6902 JSON Pointer edits ---
+
+priv fn ck_pointer_token(s: str) -> str fails { VehiclesError } {
+    let bs: [u8] = s
+    let out = Vec.with_capacity<u8>(bs.len())
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i] != 126u8 {
+            out.push(bs[i])
+            i += 1u64
+        } else {
+            if i + 1u64 >= bs.len() { fail veh_err("Use ~0 for ~ or ~1 for /") }
+            let next = bs[i + 1u64]
+            if next == 48u8 { out.push(126u8) }
+            else if next == 49u8 { out.push(47u8) }
+            else { fail veh_err("Use ~0 for ~ or ~1 for /") }
+            i += 2u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ck_array_index(key: str) -> u64 fails { VehiclesError } {
+    let bs: [u8] = key
+    if bs.len() == 0u64 || (bs.len() > 1u64 && bs[0u64] == 48u8) {
+        fail veh_err("Invalid array index ${key}")
+    }
+    let acc = 0u64
+    for i in 0u64..bs.len() {
+        if !is_ascii_digit(bs[i]) { fail veh_err("Invalid array index ${key}") }
+        if acc > 1_000_000_000u64 { fail veh_err("Index outside document") }
+        acc = acc * 10u64 + (bs[i] - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn split_pointer_parts(path: str) -> Vec<str> fails { VehiclesError } {
+    let bs: [u8] = path
+    if bs.len() == 0u64 || bs[0u64] != 47u8 { fail veh_err("Use an absolute JSON Pointer path") }
+    let parts = Vec.new<str>()
+    let start = 1u64
+    for i in 1u64..=bs.len() {
+        if i == bs.len() || bs[i] == 47u8 {
+            let seg = std.text.from_utf8_lossy(bs[start..i])
+            parts.push(ck_pointer_token(seg)?)
+            start = i + 1u64
+        }
+    }
+    if parts.len() > 32u64 { fail veh_err("Path exceeds 32 levels") }
+    parts
+}
+
+priv fn apply_ptr_recursive(
+    node: std.json.Value,
+    parts: [str],
+    depth: u64,
+    verb: str,
+    val: std.json.Value,
+    full_path: str,
+) -> std.json.Value fails { VehiclesError } {
+    let key = parts[depth]
+    let is_last = depth + 1u64 == parts.len()
+    match node {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found_idx: i64 = -1i64
+            for i in 0u64..n { if keys[i] == key { found_idx = i.to_i64() } }
+            if !is_last {
+                if found_idx < 0i64 { fail veh_err("${full_path} does not exist") }
+                let fi = found_idx.to_u64()
+                let updated = apply_ptr_recursive(values[fi], parts, depth + 1u64, verb, val, full_path)?
+                let ks = Vec.with_capacity<str>(n)
+                let vs = Vec.with_capacity<std.json.Value>(n)
+                for i in 0u64..n {
+                    ks.push(keys[i].clone())
+                    if i == fi { vs.push(jclone(updated)) } else { vs.push(jclone(values[i])) }
+                }
+                return std.json.Value.Object { keys: move ks.items, values: move vs.items }
+            }
+            if verb != "add" && found_idx < 0i64 { fail veh_err("${full_path} does not exist") }
+            if verb == "test" {
+                let fi = found_idx.to_u64()
+                if !jeq(values[fi], val) { fail veh_err("${full_path} has changed") }
+                return jclone(node)
+            }
+            if verb == "remove" {
+                let fi = found_idx.to_u64()
+                let ks = Vec.with_capacity<str>(n - 1u64)
+                let vs = Vec.with_capacity<std.json.Value>(n - 1u64)
+                for i in 0u64..n {
+                    if i != fi { ks.push(keys[i].clone()); vs.push(jclone(values[i])) }
+                }
+                return std.json.Value.Object { keys: move ks.items, values: move vs.items }
+            }
+            // add or replace
+            let ks = Vec.with_capacity<str>(n + 1u64)
+            let vs = Vec.with_capacity<std.json.Value>(n + 1u64)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                if found_idx >= 0i64 && i == found_idx.to_u64() { vs.push(jclone(val)) }
+                else { vs.push(jclone(values[i])) }
+            }
+            if found_idx < 0i64 { ks.push(key.clone()); vs.push(jclone(val)) }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+        .List { items } => {
+            let n = items.len()
+            if !is_last {
+                let idx = ck_array_index(key)?
+                if idx >= n { fail veh_err("${full_path} does not exist") }
+                let updated = apply_ptr_recursive(items[idx], parts, depth + 1u64, verb, val, full_path)?
+                let out = Vec.with_capacity<std.json.Value>(n)
+                for i in 0u64..n {
+                    if i == idx { out.push(jclone(updated)) } else { out.push(jclone(items[i])) }
+                }
+                return std.json.Value.List { items: move out.items }
+            }
+            let idx = if key == "-" && verb == "add" { n } else { ck_array_index(key)? }
+            if idx > n || (idx == n && verb != "add") { fail veh_err("${full_path} does not exist") }
+            if verb == "test" {
+                if !jeq(items[idx], val) { fail veh_err("${full_path} has changed") }
+                return jclone(node)
+            }
+            if verb == "add" {
+                let out = Vec.with_capacity<std.json.Value>(n + 1u64)
+                for i in 0u64..idx { out.push(jclone(items[i])) }
+                out.push(jclone(val))
+                for i in idx..n { out.push(jclone(items[i])) }
+                return std.json.Value.List { items: move out.items }
+            }
+            if verb == "remove" {
+                let out = Vec.with_capacity<std.json.Value>(n - 1u64)
+                for i in 0u64..n { if i != idx { out.push(jclone(items[i])) } }
+                return std.json.Value.List { items: move out.items }
+            }
+            // replace
+            let out = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                if i == idx { out.push(jclone(val)) } else { out.push(jclone(items[i])) }
+            }
+            std.json.Value.List { items: move out.items }
+        }
+        _ => fail veh_err("${full_path} does not exist")
+    }
+}
+
+priv fn ck_apply_change(root: std.json.Value, op: std.json.Value) -> std.json.Value fails { VehiclesError } {
+    ck_fields(op, "operation", ["op", "path", "value"])?
+    let path = ck_text(jget(op, "path") ?? jnull(), "path")?
+    let verb = ck_text(jget(op, "op") ?? jnull(), "op")?
+    if verb != "add" && verb != "replace" && verb != "remove" && verb != "test" {
+        fail veh_err("op must be add, replace, remove or test")
+    }
+    let has_val = jhas(op, "value")
+    if has_val == (verb == "remove") {
+        fail veh_err("Supply value for add, replace and test only")
+    }
+    let parts = split_pointer_parts(path)?
+    let val = jget(op, "value") ?? jnull()
+    apply_ptr_recursive(root, parts.view_of(), 0u64, verb, val, path)?
+}
+
+priv fn ck_load_source(args: std.json.Value, cat: std.json.Value, method: str) -> std.json.Value fails { VehiclesError } {
+    if method == "edit" {
+        ck_fields(args, "args", ["preset", "recipe", "source", "changes", "expected"])?
+    } else {
+        ck_fields(args, "args", ["preset", "recipe", "source"])?
+    }
+    let hp = jhas(args, "preset")
+    let hr = jhas(args, "recipe")
+    let hs = jhas(args, "source")
+    let cnt = (if hp { 1u32 } else { 0u32 }) + (if hr { 1u32 } else { 0u32 }) + (if hs { 1u32 } else { 0u32 })
+    if cnt != 1u32 { fail veh_err("Supply exactly one of args.preset, args.recipe, or args.source") }
+    let doc = if hs {
+        jget(args, "source") ?? jnull()
+    } else if hp {
+        let pname = ck_text(jget(args, "preset") ?? jnull(), "args/preset")?
+        let presets = jget(cat, "presets") ?? jnull()
+        let .Some(pv) = jget(presets, pname) else { fail veh_err("Unknown preset ${pname}") }
+        move pv
+    } else {
+        jget(args, "recipe") ?? jnull()
+    }
+    doc = normalize_document(doc)
+    if method == "edit" {
+        if jget(args, "expected") is .Some(expected) {
+            let exp = ck_text(expected, "args/expected")?
+            let actual = cook_document_digest(doc)
+            if actual != exp {
+                fail veh_err("expected documentSha256 ${exp} does not match current ${actual}")
+            }
+        }
+        let steps = normalize_document(jget(args, "changes") ?? jnull())
+        match steps {
+            .List { items } => {
+                if items.len() == 0u64 || items.len() > 128u64 {
+                    fail veh_err("args/changes needs 1-128 ordered edits")
+                }
+                for i in 0u64..items.len() {
+                    doc = ck_apply_change(doc, items[i])?
+                }
+            }
+            _ => fail veh_err("args/changes needs 1-128 ordered edits")
+        }
+        doc = normalize_document(doc)
+    }
+    ck_shape(doc, 0u64)?
+    if !j_is_object(doc) { fail veh_err("source needs an object") }
+    if jencode_sorted(doc).len() > COOK_LIMIT { fail veh_err("source exceeds 16 MiB") }
+    doc
+}
+
+// --- Recipe expansion & mount transform hierarchy ---
+
+priv fn ck_check_header(r: std.json.Value, s: std.json.Value) fails { VehiclesError } {
+    if j_as_f64(jget(r, "schema") ?? jnull()) != .Some(1.0) {
+        fail veh_err("schema must be version 1")
+    }
+    let _ = ck_name(jget(r, "body") ?? jnull(), "body")?
+    if !j_is_object(jget(r, "nodes") ?? jnull()) { fail veh_err("nodes needs an object") }
+    if j_as_bool(jget(r, "sweep") ?? jnull()).is_none() { fail veh_err("sweep needs a boolean") }
+    let avail = jget(s, "capabilities") ?? jnull()
+    let req = jget(r, "required") ?? jnull()
+    match (avail, req) {
+        (.List { items: av }, .List { items: rq }) => {
+            for i in 0u64..rq.len() {
+                let ok = false
+                for j in 0u64..av.len() { if jeq(av[j], rq[i]) { ok = true; break } }
+                if !ok { fail veh_err("required/${i} is unavailable on this release") }
+            }
+        }
+        _ => fail veh_err("required needs a list of capabilities")
+    }
+    let _ = ck_within(r, "", "mass", 0.001, 1.0e6)?
+    let _ = ck_within(r, "", "gravityScale", -100.0, 100.0)?
+    let _ = ck_within(r, "", "rebound", 0.0, 5.0)?
+    let _ = ck_within(r, "", "bumpStop", 0.0, 10.0)?
+    let _ = ck_within(r, "", "steerLimit", 0.0, 1.25)?
+    let _ = ck_within(r, "", "speedFade", 0.0, 300.0)?
+    let _ = ck_within(r, "", "ackermann", 0.0, 1.0)?
+    let _ = ck_within(r, "", "wetLoss", 0.0, 1.0)?
+    let _ = ck_within(r, "", "brakeTorque", 0.0, 5.0e5)?
+    let _ = ck_within(r, "", "parkTorque", 0.0, 5.0e5)?
+    let _ = ck_within(r, "", "steerRate", 0.01, 40.0)?
+    let _ = ck_integer(jget(r, "owner") ?? jnull(), "owner", 1u32, 16_777_215u32)?
+    let _ = ck_integer(jget(r, "hold") ?? jnull(), "hold", 0u32, 36_000u32)?
+    let handling = j_as_str(jget(r, "handling") ?? jnull()) ?? ""
+    if handling != "simulation" && handling != "arcade" {
+        fail veh_err("handling must be simulation or arcade")
+    }
+    let arc = jget(r, "arcade") ?? jnull()
+    let _ = ck_within(arc, "arcade", "lateralAid", 0.0, 1.0)?
+    let _ = ck_within(arc, "arcade", "yawAid", 0.0, 1.0)?
+    let _ = ck_within(arc, "arcade", "topSpeed", 0.1, 500.0)?
+    let _ = ck_vec3(jget(r, "halfExtents") ?? jnull(), "halfExtents", 0.001, 500.0)?
+    let _ = ck_vec3(jget(r, "centerOfMass") ?? jnull(), "centerOfMass", -1000.0, 1000.0)?
+    let _ = ck_vec3(jget(r, "wind") ?? jnull(), "wind", -1000.0, 1000.0)?
+    let _ = ck_vec3(jget(r, "aids") ?? jnull(), "aids", 0.0, 1.0)?
+    let _ = ck_vec3(jget(r, "aeroPoint") ?? jnull(), "aeroPoint", -500.0, 500.0)?
+    let _ = ck_vec3(jget(r, "normalArea") ?? jnull(), "normalArea", 0.0, 1000.0)?
+    let io = jget(r, "inertiaOrientation") ?? jnull()
+    let iv = jget(r, "inertia") ?? jnull()
+    if !j_is_null(io) {
+        if j_is_null(iv) { fail veh_err("inertiaOrientation needs explicit inertia") }
+        let _ = ck_unit4(io, "inertiaOrientation")?
+    }
+    if !j_is_null(iv) {
+        let p = ck_vec3(iv, "inertia", 1.0e-12, 1.0e13)?
+        let sum = p[0u64] + p[1u64] + p[2u64]
+        if p[0u64] * 2.0 > sum || p[1u64] * 2.0 > sum || p[2u64] * 2.0 > sum {
+            fail veh_err("inertia violates the triangle inequalities")
+        }
+    }
+    match jget(r, "antiRoll") ?? jnull() {
+        .List { items } => {
+            if items.len() == 0u64 || items.len() > MAX_AXLES {
+                fail veh_err("antiRoll needs a non-empty array of stiffness values")
+            }
+            for i in 0u64..items.len() { let _ = ck_number(items[i], "antiRoll/${i}", 0.0, 100_000.0)? }
+        }
+        _ => fail veh_err("antiRoll needs a non-empty array of stiffness values")
+    }
+    let _ = ck_vec2(jget(r, "aero") ?? jnull(), "aero", 0.0, 25.0)?
+}
+
+priv fn ck_part_common(part: std.json.Value, path: str, recipe: std.json.Value) fails { VehiclesError } {
+    let _ = ck_within(part, path, "mass", 0.0, 1.0e6)?
+    let _ = ck_within(part, path, "gain", -100.0, 100.0)?
+    if ck_num_at(part, "owner") != ck_num_at(recipe, "owner") {
+        fail veh_err("${path}/owner must equal assembly owner")
+    }
+    if jget(part, "input") is .Some(v) { let _ = ck_name(v, "${path}/input")? }
+    if jget(part, "vector") is .Some(v) { let _ = ck_name(v, "${path}/vector")? }
+    if jget(part, "axis") is .Some(a) {
+        let dir = ck_unit3(a, "${path}/axis")?
+        if jget(part, "up") is .Some(u) {
+            let up_v = ck_unit3(u, "${path}/up")?
+            if std.f64.abs(dot64(dir, up_v)) >= 0.999 {
+                fail veh_err("${path}/up is parallel to the part axis")
+            }
+        }
+    }
+    let vis = jget(part, "visual") ?? jnull()
+    if !j_is_null(vis) {
+        let vp = "${path}/visual"
+        if !j_is_object(vis) { fail veh_err("${vp} needs an object") }
+        if jget(vis, "at") is .Some(at) { let _ = ck_vec3(at, "${vp}/at", -5000.0, 5000.0)? }
+        if jget(vis, "rotation") is .Some(q) { let _ = ck_unit4(q, "${vp}/rotation")? }
+        if jget(vis, "id") is .Some(cid) { let _ = ck_name(cid, "${vp}/id")? }
+        let node_ref: Option<std.json.Value> = match jget(vis, "node") { .Some(x) => Option<std.json.Value>.Some(move x), .None => jget(vis, "socket") }
+        if node_ref is .Some(n_val) {
+            let key = ck_text(n_val, vp)?
+            if !jhas(jget(recipe, "nodes") ?? jobj_empty(), key) {
+                fail veh_err("${vp} references unknown node ${key}")
+            }
+        } else if !jhas(vis, "id") && !jhas(vis, "at") {
+            fail veh_err("${vp} needs a node, socket, id or at")
+        }
+        if jget(vis, "axis") is .Some(va) {
+            let ref_v: [f64; 3] = if ck_kind(part) == "wheel" {
+                [1.0f64, 0.0, 0.0]
+            } else if jget(part, "axis") is .Some(px) {
+                ck_unit3(px, path)?
+            } else {
+                [0.0f64, 0.0, -1.0]
+            }
+            if std.f64.abs(dot64(ref_v, ck_unit3(va, "${vp}/axis")?)) <= 0.999 {
+                fail veh_err("${vp}/axis must align with the part")
+            }
+        }
+    }
+    let checks: [(str, f64, f64); 30] = [
+        ("bump", 0.0, 5.0e5), ("grip", 0.0, 300.0), ("longitudinal", 0.01, 300.0),
+        ("lateral", 0.01, 300.0), ("brake", 0.0, 4.0), ("parking", 0.0, 4.0),
+        ("powerScale", -1.0, 1.0), ("bias", 1.0, 20.0), ("capacity", 0.0, 50_000.0),
+        ("engagement", 0.0, 1.0), ("maxTorque", 0.0, 50_000.0), ("powerKW", 0.0, 5000.0),
+        ("rpmLimit", 100.0, 50_000.0), ("reduction", 0.1, 100.0), ("efficiency", 0.0, 1.0),
+        ("idleRPM", 100.0, 10_000.0), ("redline", 200.0, 50_000.0), ("engineBrake", 0.0, 10_000.0),
+        ("upRPM", 0.0, 50_000.0), ("downRPM", 0.0, 50_000.0), ("rise", 0.0, 1.0e5),
+        ("rpm", 0.0, 1.0e5), ("freeSpeed", 0.0, 1.0e5), ("wash", 0.0, 1.0e5),
+        ("stiffness", 0.0, 1.0e7), ("damping", 0.0, 1.0e7), ("cap", 0.001, 1.0e7),
+        ("deflect", 0.0, 1.4), ("incidence", -1.4, 1.4), ("induced", 0.0, 10.0),
+    ]
+    for ci in 0u64..30u64 {
+        let (k, lo, hi) = checks[ci]
+        if jhas(part, k) { let _ = ck_within(part, path, k, lo, hi)? }
+    }
+}
+
+priv fn ck_expand_recipe(c: std.json.Value, doc: std.json.Value) -> std.json.Value fails { VehiclesError } {
+    let s = jget(c, "schema") ?? jnull()
+    let base = jget(s, "base") ?? jobj_empty()
+    let seed = if jget(doc, "preset") is .Some(pk) {
+        let k = ck_text(pk, "preset")?
+        let presets = jget(c, "presets") ?? jobj_empty()
+        let .Some(pv) = jget(presets, k) else { fail veh_err("Unknown preset ${k}") }
+        move pv
+    } else {
+        jobj_empty()
+    }
+    let result = jclone(base)
+    let sources: [std.json.Value; 2] = [jclone(seed), jclone(doc)]
+    for si in 0u64..2u64 {
+        match sources[si] {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    if k == "preset" || k == "parts" { continue }
+                    if !jhas(base, k) { fail veh_err("${k} is not an assembly property") }
+                    jset(mut result, k, jclone(values[i]))
+                }
+            }
+            _ => fail veh_err("recipe needs an object")
+        }
+    }
+    let aids = jget(base, "arcade") ?? jobj_empty()
+    match jget(result, "arcade") ?? jnull() {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if !jhas(aids, keys[i]) { fail veh_err("arcade/${keys[i]} is not an aid") }
+                jset(mut aids, keys[i], jclone(values[i]))
+            }
+        }
+        _ => fail veh_err("arcade needs an object")
+    }
+    jset(mut result, "arcade", move aids)
+    ck_check_header(result, s)?
+
+    let seed_parts = jget(seed, "parts") ?? jobj_empty()
+    let changes = jget(doc, "parts") ?? jobj_empty()
+    if !j_is_object(seed_parts) || !j_is_object(changes) { fail veh_err("parts needs an object") }
+
+    // Sorted unique union of part names
+    let name_set = pe_codec.SortedMap.new<bool>()
+    let sks = jkeys(seed_parts)
+    for i in 0u64..sks.len() { let _ = name_set.insert(sks[i].clone(), true) }
+    let cks = jkeys(changes)
+    for i in 0u64..cks.len() { let _ = name_set.insert(cks[i].clone(), true) }
+    let names = name_set.keys_cloned()
+
+    let seen_ids = Vec.new<u32>()
+    let seen_names = Vec.new<str>()
+    let wheels = 0u64
+    let modules = 0u64
+    let out_parts = jobj_empty()
+    let types_obj = jget(s, "types") ?? jobj_empty()
+    let mount_tpl = jget(s, "mount") ?? jobj_empty()
+
+    for ni in 0u64..names.len() {
+        let key = names[ni]
+        let path = "parts/${key}"
+        ck_ident(key, 40u64, path)?
+        if key == "body" { fail veh_err("parts/body conflicts with the root") }
+        let prev = jget(seed_parts, key) ?? jobj_empty()
+        let patch = jget(changes, key) ?? jobj_empty()
+        if j_is_null(patch) { continue }
+        if !j_is_object(patch) { fail veh_err("${path} needs an object") }
+        let class_val = match jget(patch, "type") { .Some(x) => move x, .None => jget(prev, "type") ?? jnull() }
+        let t = ck_text(class_val, "${path}/type")?
+        let .Some(defaults) = jget(types_obj, t) else { fail veh_err("${path}/type ${t} is unknown") }
+        if t == "wheel" { wheels += 1u64 }
+        if ck_selected(t) { modules += 1u64 }
+        if wheels > MAX_WHEELS || modules > MAX_PARTS {
+            fail veh_err("parts permits up to ${MAX_WHEELS} wheels and ${MAX_PARTS} active modules")
+        }
+        let part = jclone(mount_tpl)
+        jset(mut part, "owner", jget(result, "owner") ?? ju32(1u32))
+        jset(mut part, "type", jstr(t))
+        let raw_id = cook_hash_utf16(key) & 0x00ff_ffffu32
+        jset(mut part, "id", ju32(if raw_id > 1u32 { raw_id } else { 1u32 }))
+        match defaults {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() { jset(mut part, keys[i], jclone(values[i])) }
+            }
+            _ => fail veh_err("${t} needs an object")
+        }
+        let prev_match = if (j_as_str(jget(prev, "type") ?? jnull()) ?? "") == t { jclone(prev) } else { jobj_empty() }
+        let srcs: [std.json.Value; 2] = [move prev_match, jclone(patch)]
+        for si in 0u64..2u64 {
+            match srcs[si] {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        if !jhas(part, keys[i]) { fail veh_err("${path}/${keys[i]} is not declared by ${t}") }
+                        jset(mut part, keys[i], jclone(values[i]))
+                    }
+                }
+                _ => {}
+            }
+        }
+        let numeric = ck_integer(jget(part, "id") ?? jnull(), "${path}/id", 1u32, 16_777_215u32)?
+        for k in 0u64..seen_ids.len() {
+            if seen_ids[k] == numeric { fail veh_err("${path}/id collides with ${seen_names[k]}") }
+        }
+        seen_ids.push(numeric)
+        seen_names.push(key.clone())
+        ck_part_common(part, path, result)?
+        jset(mut out_parts, key, move part)
+    }
+    jset(mut result, "parts", move out_parts)
+    result
+}
+
+priv fn ck_resolve_transforms(parts: std.json.Value) -> pe_codec.SortedMap<CookPose> fails { VehiclesError } {
+    let poses = pe_codec.SortedMap.new<CookPose>()
+    let pkeys = jkeys(parts)
+    for fi in 0u64..pkeys.len() {
+        let first = pkeys[fi]
+        if poses.contains(first) { continue }
+        let at = first.clone()
+        let stack = Vec.new<str>()
+        let seen = Vec.new<str>()
+        while at != "body" && !poses.contains(at) {
+            if str_vec_contains(seen.view_of(), at) {
+                fail veh_err("parts/${at}/parent creates a cycle")
+            }
+            seen.push(at.clone())
+            let .Some(row) = jget(parts, at) else { fail veh_err("Unknown mount parent ${at}") }
+            stack.push(at.clone())
+            at = ck_text(jget(row, "parent") ?? jnull(), "parts/${at}/parent")?
+        }
+        let frame = match poses.get_view(at) {
+            .Some(fp) => CookPose { at: fp.at, q: fp.q }
+            .None => CookPose { at: ZERO64, q: IDENTITY64 }
+        }
+        let sn = stack.len()
+        for rev in 0u64..sn {
+            let k = stack[sn - 1u64 - rev]
+            let row = jget(parts, k) ?? jobj_empty()
+            let offset = ck_vec3(jget(row, "at") ?? jnull(), "parts/${k}/at", -1.0e5, 1.0e5)?
+            let rotation = ck_unit4(jget(row, "rotation") ?? jnull(), "parts/${k}/rotation")?
+            frame = CookPose {
+                at: add64(frame.at, rotate64(frame.q, offset))
+                q: mul_q64(frame.q, rotation)
+            }
+            let _ = poses.insert(k.clone(), frame)
+        }
+    }
+    poses
+}
+
+priv fn ck_resolve_provenance(c: std.json.Value, doc: std.json.Value, recipe: std.json.Value) -> std.json.Value {
+    let seed = match jget(doc, "preset") {
+        .Some(pv) => match j_as_str(pv) {
+            .Some(ps) => jget(jget(c, "presets") ?? jobj_empty(), ps) ?? jnull()
+            .None => jnull()
+        }
+        .None => jnull()
+    }
+    let out = JObj.new()
+    let rkeys = jkeys(recipe)
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        let tag = if jhas(doc, k) { "project" } else if jhas(seed, k) { "preset" } else { "default" }
+        out.put(k, jstr(tag))
+    }
+    let rparts = jget(recipe, "parts") ?? jobj_empty()
+    let dparts = jget(doc, "parts") ?? jobj_empty()
+    let sparts = jget(seed, "parts") ?? jobj_empty()
+    let pkeys = jkeys(rparts)
+    for i in 0u64..pkeys.len() {
+        let pk = pkeys[i]
+        let part = jget(rparts, pk) ?? jobj_empty()
+        let dp = jget(dparts, pk) ?? jnull()
+        let sp = jget(sparts, pk) ?? jnull()
+        let fkeys = jkeys(part)
+        for fi in 0u64..fkeys.len() {
+            let fk = fkeys[fi]
+            let tag = if jhas(dp, fk) { "project" } else if jhas(sp, fk) { "preset" } else { "default" }
+            out.put("parts.${pk}.${fk}", jstr(tag))
+        }
+    }
+    out.build()
+}
+
+// --- Powertrain DAG routing ---
+
+priv struct CookDistribution {
+    pub driven: Vec<str>
+    pub shares: pe_codec.SortedMap<f64>
+    pub motor: std.json.Value
+    pub drive: std.json.Value
+}
+
+priv fn ck_compatible(from: str, to: str) -> bool {
+    if from == "engine" { return to == "clutch" || to == "gearbox" || to == "differential" || to == "wheel" }
+    if from == "motor" { return to == "gearbox" || to == "differential" || to == "wheel" }
+    if from == "clutch" { return to == "gearbox" }
+    if from == "gearbox" || from == "differential" { return to == "differential" || to == "wheel" }
+    false
+}
+
+priv fn ck_walk_power(parts: std.json.Value, source: str, mut dist: CookDistribution) fails { VehiclesError } {
+    let seen = Vec.new<str>()
+    let sk = Vec.new<str>()
+    let ss = Vec.new<f64>()
+    sk.push(source.clone())
+    ss.push(1.0)
+    let pcount = jlen(parts)
+    while !sk.is_empty() {
+        let last = sk.len() - 1u64
+        let key = sk[last].clone()
+        let share = ss[last]
+        sk.truncate(last)
+        ss.truncate(last)
+        let item = jget(parts, key) ?? jobj_empty()
+        let path = "parts/${key}"
+        if str_vec_contains(seen.view_of(), key) {
+            fail veh_err("${path} has duplicate inputs or a cycle in the power graph")
+        }
+        seen.push(key.clone())
+        if ck_kind(item) == "wheel" {
+            let _ = dist.shares.insert(key.clone(), share)
+            dist.driven.push(key.clone())
+            continue
+        }
+        let outputs_val = jget(item, "outputs") ?? jnull()
+        let out_items = match outputs_val {
+            .List { items } => {
+                if items.len() == 0u64 || items.len() > pcount {
+                    fail veh_err("${path}/outputs needs a list of distinct destinations")
+                }
+                let v = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() { v.push(jclone(items[i])) }
+                move v
+            }
+            _ => fail veh_err("${path}/outputs needs a list of distinct destinations")
+        }
+        let factors = Vec.new<f64>()
+        if jget(item, "weights") is .Some(wv) {
+            match wv {
+                .List { items } => {
+                    if items.len() > 0u64 && items.len() != out_items.len() {
+                        fail veh_err("${path}/weights needs one weight per output")
+                    }
+                    for i in 0u64..items.len() {
+                        factors.push(ck_number(items[i], "${path}/weights/${i}", 1.0e-300, 1.0e300)?)
+                    }
+                }
+                _ => fail veh_err("${path}/weights needs an array")
+            }
+        }
+        if factors.is_empty() {
+            for _i in 0u64..out_items.len() { factors.push(1.0) }
+        }
+        let total = 0.0
+        for i in 0u64..factors.len() { total = total + factors[i] }
+        if !std.f64.is_finite(total) || total <= 0.0 {
+            fail veh_err("${path}/weights exceeds the numeric range")
+        }
+        let on = out_items.len()
+        for rev in 0u64..on {
+            let i = on - 1u64 - rev
+            let edge_path = "${path}/outputs/${i}"
+            let next = ck_name(out_items[i], edge_path)?
+            let .Some(target) = jget(parts, next) else {
+                fail veh_err("${edge_path} references missing part ${next}")
+            }
+            if !ck_compatible(ck_kind(item), ck_kind(target)) {
+                fail veh_err("${edge_path} cannot connect ${ck_kind(item)} to ${ck_kind(target)}")
+            }
+            sk.push(next.clone())
+            ss.push(share * factors[i] / total)
+        }
+    }
+    let pkeys = jkeys(parts)
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let p = jget(parts, k) ?? jobj_empty()
+        if ck_powers(ck_kind(p)) && !str_vec_contains(seen.view_of(), k) {
+            fail veh_err("parts/${k} is disconnected from the power source")
+        }
+    }
+}
+
+priv fn ck_compile_gearing(mut d: std.json.Value, g: std.json.Value, path: str) fails { VehiclesError } {
+    let ratios = match jget(g, "ratios") ?? jnull() {
+        .List { items } => {
+            if items.len() == 0u64 || items.len() > MAX_GEARS {
+                fail veh_err("${path}/ratios requires at least one gear")
+            }
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                let _ = ck_number(items[i], "${path}/ratios/${i}", 0.01, 100.0)?
+                out.push(jclone(items[i]))
+            }
+            move out
+        }
+        _ => fail veh_err("${path}/ratios requires at least one gear")
+    }
+    let _ = ck_within(g, path, "finalDrive", 0.01, 100.0)?
+    let _ = ck_within(g, path, "reverse", 0.01, 100.0)?
+    let gear = ck_within(g, path, "gear", -1.0, ratios.len().to_f64())?
+    if gear != std.f64.trunc(gear) { fail veh_err("${path}/gear needs an integer") }
+    let _ = ck_integer(jget(g, "shiftTicks") ?? jnull(), "${path}/shiftTicks", 0u32, 300u32)?
+    let _ = ck_integer(jget(g, "lockout") ?? jnull(), "${path}/lockout", 0u32, 600u32)?
+    if j_as_bool(jget(g, "automatic") ?? jnull()).is_none() || ck_num_at(g, "upRPM") <= ck_num_at(g, "downRPM") {
+        fail veh_err("${path} needs an automatic flag and upRPM above downRPM")
+    }
+    let rlen = ratios.len()
+    jset(mut d, "gearCount", ju64(rlen))
+    let pad = if rlen > 8u64 { rlen } else { 8u64 }
+    while ratios.len() < pad { ratios.push(ju32(1u32)) }
+    jset(mut d, "ratios", jlist(move ratios))
+    let copy_keys: [str; 8] = ["automatic", "gear", "reverse", "finalDrive", "upRPM", "downRPM", "shiftTicks", "lockout"]
+    for i in 0u64..8u64 {
+        let k = copy_keys[i]
+        jset(mut d, k, jget(g, k) ?? jnull())
+    }
+    jset(mut d, "pendingGear", jget(g, "gear") ?? ju32(1u32))
+}
+
+priv fn ck_route_power(recipe: std.json.Value, parts: std.json.Value) -> CookDistribution fails { VehiclesError } {
+    let result = CookDistribution {
+        driven: Vec.new<str>()
+        shares: pe_codec.SortedMap.new<f64>()
+        motor: jnull()
+        drive: jnull()
+    }
+    let pkeys = jkeys(parts)
+    let sources = Vec.new<str>()
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let p = jget(parts, k) ?? jobj_empty()
+        let kd = ck_kind(p)
+        if kd == "engine" || kd == "motor" { sources.push(k.clone()) }
+    }
+    if sources.is_empty() {
+        for i in 0u64..pkeys.len() {
+            let k = pkeys[i]
+            let p = jget(parts, k) ?? jobj_empty()
+            if ck_powers(ck_kind(p)) { fail veh_err("parts/${k} has no power source") }
+        }
+        return result
+    }
+    if sources.len() > 1u64 { fail veh_err("parts allows only one source per common shaft") }
+    let source = sources[0u64]
+    let engine = jget(parts, source) ?? jobj_empty()
+    ck_walk_power(parts, source, mut result)?
+
+    let gb_count = 0u64
+    let cl_count = 0u64
+    let gb_key = ""
+    let cl_key = ""
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let kd = ck_kind(jget(parts, k) ?? jobj_empty())
+        if kd == "gearbox" { gb_count += 1u64; gb_key = k.clone() }
+        if kd == "clutch" { cl_count += 1u64; cl_key = k.clone() }
+    }
+    if gb_count > 1u64 { fail veh_err("parts allows one gearbox per common shaft") }
+    if cl_count > 1u64 { fail veh_err("parts allows one clutch per common shaft") }
+
+    let electric = ck_kind(engine) == "motor"
+    let arcade = (j_as_str(jget(recipe, "handling") ?? jnull()) ?? "") == "arcade"
+    let d = if arcade { jget(recipe, "arcade") ?? jobj_empty() } else { jobj_empty() }
+    jset(mut d, "model", ju32(if arcade { 3u32 } else if electric { 2u32 } else { 1u32 }))
+    if gb_count == 1u64 {
+        let g = jget(parts, gb_key) ?? jobj_empty()
+        ck_compile_gearing(mut d, g, "parts/${gb_key}")?
+    } else if electric {
+        jset(mut d, "gearCount", ju32(1u32))
+        jset(mut d, "gear", ju32(1u32))
+        jset(mut d, "pendingGear", ju32(1u32))
+        let ones = Vec.with_capacity<std.json.Value>(8u64)
+        for _i in 0u64..8u64 { ones.push(ju32(1u32)) }
+        jset(mut d, "ratios", jlist(move ones))
+        jset(mut d, "finalDrive", jget(engine, "reduction") ?? jf64(9.4))
+        jset(mut d, "automatic", jbool(false))
+        jset(mut d, "reverse", ju32(1u32))
+    }
+    if cl_count == 1u64 {
+        let cl = jget(parts, cl_key) ?? jobj_empty()
+        jset(mut d, "clutch", jget(cl, "engagement") ?? jf64(1.0))
+        jset(mut d, "capacity", jget(cl, "capacity") ?? jf64(510.0))
+    }
+    if electric {
+        let m = ck_shown(engine, ["powerKW", "rpmLimit", "efficiency", "reduction"])
+        jset(mut m, "motorTorque", jget(engine, "maxTorque") ?? jf64(360.0))
+        result.motor = move m
+    } else {
+        let sp = "parts/${source}"
+        let _ = ck_within(engine, sp, "inertia", 0.01, 500.0)?
+        match jget(engine, "curve") ?? jnull() {
+            .List { items } => {
+                if items.len() < 2u64 || items.len() > MAX_GEARS {
+                    fail veh_err("${sp}/curve needs at least two RPM and torque pairs")
+                }
+                let prev = -1.0
+                for i in 0u64..items.len() {
+                    let pair = ck_vec2(items[i], "${sp}/curve/${i}", 0.0, 50_000.0)?
+                    if pair[0u64] <= prev { fail veh_err("${sp}/curve/${i} needs strictly increasing RPM") }
+                    prev = pair[0u64]
+                }
+            }
+            _ => fail veh_err("${sp}/curve needs at least two RPM and torque pairs")
+        }
+        if ck_num_at(engine, "redline") <= ck_num_at(engine, "idleRPM") {
+            fail veh_err("${sp}/redline must exceed idleRPM")
+        }
+        let ekeys: [str; 5] = ["curve", "idleRPM", "redline", "engineBrake", "inertia"]
+        for i in 0u64..5u64 {
+            let ek = ekeys[i]
+            jset(mut d, ek, jget(engine, ek) ?? jnull())
+        }
+    }
+    let has_diff = false
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let v = jget(parts, k) ?? jobj_empty()
+        if ck_kind(v) != "differential" { continue }
+        let m_str = j_as_str(jget(v, "mode") ?? jnull()) ?? ""
+        let mode: u32 = if m_str == "open" { 0u32 }
+            else if m_str == "locked" { 1u32 }
+            else if m_str == "limitedSlip" { 2u32 }
+            else { fail veh_err("parts/${k}/mode must be open, locked or limitedSlip") }
+        if has_diff {
+            let prev_m = j_as_u32(jget(d, "differential") ?? jnull()) ?? 99u32
+            if prev_m != mode || ck_num_at(d, "bias") != ck_num_at(v, "bias") {
+                fail veh_err("parts/${k} must match differential bias and mode across axles")
+            }
+        }
+        has_diff = true
+        jset(mut d, "differential", ju32(mode))
+        jset(mut d, "bias", jget(v, "bias") ?? jf64(2.7))
+    }
+    if gb_count > 0u64 || !electric || has_diff || arcade {
+        result.drive = move d
+    }
+    result
+}
+
+// --- Rigid-body composite mass & principal inertia assembly ---
+
+@derive(Copy, Eq, Show)
+priv struct CookSolid {
+    pub kg: f64
+    pub at: [f64; 3]
+    pub diag: [f64; 3]
+    pub cross: [f64; 3]
+}
+
+@deterministic
+priv fn box_inertia64(m: f64, half: [f64; 3]) -> [f64; 3] {
+    let x2 = half[0u64] * half[0u64]
+    let y2 = half[1u64] * half[1u64]
+    let z2 = half[2u64] * half[2u64]
+    [m * (y2 + z2) / 3.0, m * (z2 + x2) / 3.0, m * (x2 + y2) / 3.0]
+}
+
+@deterministic
+priv fn CookSolid.new(kg: f64, p: CookPose, moments: [f64; 3]) -> CookSolid {
+    let ax0 = rotate64(p.q, [1.0, 0.0, 0.0])
+    let ax1 = rotate64(p.q, [0.0, 1.0, 0.0])
+    let ax2 = rotate64(p.q, [0.0, 0.0, 1.0])
+    let axes: [[f64; 3]; 3] = [ax0, ax1, ax2]
+    let diag: [f64; 3] = [0.0, 0.0, 0.0]
+    let cross: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3u64 {
+        let j = (i + 1u64) % 3u64
+        let k = (i + 2u64) % 3u64
+        let d_sum = 0.0
+        let c_sum = 0.0
+        for m in 0u64..3u64 {
+            d_sum = d_sum + moments[m] * axes[m][i] * axes[m][i]
+            c_sum = c_sum + moments[m] * axes[m][j] * axes[m][k]
+        }
+        diag[i] = d_sum
+        cross[i] = c_sum
+    }
+    CookSolid { kg, at: p.at, diag, cross }
+}
+
+@deterministic
+priv fn CookSolid.aggregate(items: [CookSolid]) -> CookSolid {
+    let kg = 0.0
+    for i in 0u64..items.len() { kg = kg + items[i].kg }
+    let at: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..items.len() {
+        for c in 0u64..3u64 { at[c] = at[c] + items[i].kg * items[i].at[c] }
+    }
+    for c in 0u64..3u64 { at[c] = at[c] / kg }
+    let diag: [f64; 3] = [0.0, 0.0, 0.0]
+    let cross: [f64; 3] = [0.0, 0.0, 0.0]
+    for idx in 0u64..items.len() {
+        let b = items[idx]
+        for i in 0u64..3u64 {
+            let j = (i + 1u64) % 3u64
+            let k = (i + 2u64) % 3u64
+            let x = b.at[j] - at[j]
+            let y = b.at[k] - at[k]
+            diag[i] = diag[i] + b.diag[i] + b.kg * (x * x + y * y)
+            cross[i] = cross[i] + b.cross[i] - b.kg * x * y
+        }
+    }
+    CookSolid { kg, at, diag, cross }
+}
+
+priv struct CookRigid {
+    pub body: std.json.Value
+    pub free: Vec<std.json.Value>
+    pub center: [f64; 3]
+    pub inertia: [f64; 3]
+    pub principal: [f64; 3]
+    pub orientation: [f64; 4]
+    pub offdiag: [f64; 3]
+    pub mass: f64
+}
+
+priv fn ck_assemble_rigid(
+    recipe: std.json.Value,
+    parts: std.json.Value,
+    poses: pe_codec.SortedMap<CookPose>,
+    capacity: std.json.Value,
+    module_count: u64,
+    mut bindings: std.json.Value,
+    mut ext: std.json.Value,
+) -> CookRigid fails { VehiclesError } {
+    let base = ck_num_at(recipe, "mass")
+    let half = ck_vec3(jget(recipe, "halfExtents") ?? jnull(), "halfExtents", 0.001, 500.0)?
+    let origin = ck_vec3(jget(recipe, "centerOfMass") ?? jnull(), "centerOfMass", -1000.0, 1000.0)?
+    let inv_val = jget(recipe, "inertia") ?? jnull()
+    let principal_in = if j_is_null(inv_val) { box_inertia64(base, half) } else { ck_vec3(inv_val, "inertia", 1.0e-12, 1.0e13)? }
+    let io_val = jget(recipe, "inertiaOrientation") ?? jnull()
+    let init_q = if j_is_null(io_val) { IDENTITY64 } else { ck_unit4(io_val, "inertiaOrientation")? }
+
+    let fixed = Vec.new<CookSolid>()
+    fixed.push(CookSolid.new(base, CookPose { at: origin, q: init_q }, principal_in))
+    let moving = Vec.new<CookSolid>()
+    let free = Vec.new<std.json.Value>()
+    let .Some(release_limit) = j_as_u64(jget(capacity, "releaseBodies") ?? jnull()) else {
+        fail veh_err("Missing release capacity")
+    }
+    let body_name = ck_text(jget(recipe, "body") ?? jnull(), "body")?
+    let targets = Vec.new<str>()
+    targets.push(body_name.clone())
+
+    let slots = Vec.new<std.json.Value>()
+    let ids = Vec.new<std.json.Value>()
+    let solids = Vec.new<std.json.Value>()
+    let moments = Vec.new<std.json.Value>()
+    let products = Vec.new<std.json.Value>()
+
+    let pkeys = jkeys(parts)
+    for pi in 0u64..pkeys.len() {
+        let key = pkeys[pi]
+        let p = jget(parts, key) ?? jobj_empty()
+        let .Some(pose_v) = poses.get_view(key) else { fail veh_err("missing pose for ${key}") }
+        let pose = CookPose { at: pose_v.at, q: pose_v.q }
+        let mass = ck_num_at(p, "mass")
+        let path = "parts/${key}"
+        let rel_val = jget(p, "release") ?? jnull()
+        if !j_is_null(rel_val) && (mass < 0.001 || !jhas(bindings, key)) {
+            fail veh_err("${path}/release needs a wheel or module with nonzero mass")
+        }
+        if mass == 0.0 { continue }
+        let _ = ck_within(p, path, "mass", 0.001, 1.0e6)?
+        let dim = ck_vec3(jget(p, "solid") ?? jnull(), "${path}/solid", 0.001, 500.0)?
+        let local = box_inertia64(mass, dim)
+        let item = CookSolid.new(mass, pose, local)
+        let .Some(link_cur) = jget(bindings, key) else {
+            fixed.push(item)
+            continue
+        }
+        if moving.len() >= release_limit {
+            fail veh_err("${path} exceeds the ${release_limit} removable body limit")
+        }
+        let target = if j_is_null(rel_val) {
+            let h = cook_hash_utf16("${body_name}-${key}")
+            "free-${u32_to_lower_hex(h)}"
+        } else {
+            ck_name(rel_val, "${path}/release")?
+        }
+        if str_vec_contains(targets.view_of(), target) {
+            fail veh_err("${path}/release duplicates body ${target}")
+        }
+        targets.push(target.clone())
+        for ki in 0u64..pkeys.len() {
+            let kid = jget(parts, pkeys[ki]) ?? jobj_empty()
+            if (j_as_str(jget(kid, "parent") ?? jnull()) ?? "") == key {
+                fail veh_err("${path} cannot have children when removable. Bind them to a permanent mount")
+            }
+        }
+        let rel_obj = JObj.new()
+        rel_obj.put("target", jstr(target))
+        rel_obj.put("at", jvec3_f64(pose.at))
+        rel_obj.put("rotation", jvec4_f64(pose.q))
+        rel_obj.put("visual", jget(jget(p, "visual") ?? jobj_empty(), "id") ?? jnull())
+        jset(mut link_cur, "release", rel_obj.build())
+        let wheel_slot_offset = if module_count > DEFAULT_SLOTS { module_count } else { DEFAULT_SLOTS }
+        let is_w = j_as_bool(jget(link_cur, "wheel") ?? jnull()) == .Some(true)
+        let offset = if is_w { wheel_slot_offset } else { 0u64 }
+        let .Some(idx_u) = j_as_u64(jget(link_cur, "index") ?? jnull()) else { fail veh_err("Missing slot index") }
+        jset(mut bindings, key, move link_cur)
+
+        slots.push(ju64(idx_u + offset))
+        ids.push(jstr(target))
+        solids.push(jvec4_f64([mass, pose.at[0u64], pose.at[1u64], pose.at[2u64]]))
+        moments.push(jvec3_f64(item.diag))
+        products.push(jvec3_f64(item.cross))
+        moving.push(item)
+
+        let shape_o = JObj.new()
+        shape_o.put("type", jstr("box"))
+        shape_o.put("halfExtents", jget(p, "solid") ?? jvec3_f64(dim))
+        let child = JObj.new()
+        child.put("kind", jstr("dynamic"))
+        child.put("enabled", jbool(false))
+        child.put("mass", jf64(mass))
+        child.put("gravityScale", jget(recipe, "gravityScale") ?? jf64(1.0))
+        child.put("canSleep", jbool(false))
+        child.put("shape", shape_o.build())
+        child.put("inertia", jvec3_f64(local))
+        child.put("ccd", jbool(true))
+        let f_ent = JObj.new()
+        f_ent.put("id", jstr(target))
+        f_ent.put("at", jvec3_f64(pose.at))
+        f_ent.put("rotation", jvec4_f64(pose.q))
+        f_ent.put("body", child.build())
+        f_ent.put("name", jstr(key))
+        free.push(f_ent.build())
+    }
+
+    if !moving.is_empty() {
+        let nom = CookSolid.aggregate(fixed.view_of())
+        let pad_len = if moving.len() > DEFAULT_SLOTS { moving.len() } else { DEFAULT_SLOTS }
+        let wheel_slot_offset = if module_count > DEFAULT_SLOTS { module_count } else { DEFAULT_SLOTS }
+        while slots.len() < pad_len { slots.push(ju32(0u32)) }
+        while ids.len() < pad_len { ids.push(jnull()) }
+        while solids.len() < pad_len { solids.push(jvec4_f64([0.0, 0.0, 0.0, 0.0])) }
+        while moments.len() < pad_len { moments.push(jvec3_f64(ZERO64)) }
+        while products.len() < pad_len { products.push(jvec3_f64(ZERO64)) }
+        let mo = JObj.new()
+        mo.put("count", ju64(moving.len()))
+        mo.put("base", jvec4_f64([nom.kg, nom.at[0u64], nom.at[1u64], nom.at[2u64]]))
+        mo.put("inertia", jvec3_f64(nom.diag))
+        mo.put("wheelSlotOffset", ju64(wheel_slot_offset))
+        mo.put("slots", jlist(move slots))
+        mo.put("free", jlist(move ids))
+        mo.put("solids", jlist(move solids))
+        mo.put("moments", jlist(move moments))
+        mo.put("fixedProducts", jvec3_f64(nom.cross))
+        mo.put("products", jlist(move products))
+        jset(mut ext, "Mass", mo.build())
+    }
+    for i in 0u64..moving.len() { fixed.push(moving[i]) }
+    let props = CookSolid.aggregate(fixed.view_of())
+    if props.kg < 0.001 || props.kg > 1.0e6 { fail veh_err("aggregate/mass must be 0.001 to 1000000 kg") }
+
+    let sh_o = JObj.new()
+    sh_o.put("type", jstr("box"))
+    sh_o.put("halfExtents", jvec3_f64(half))
+    let body = JObj.new()
+    body.put("kind", jstr("dynamic"))
+    body.put("shape", sh_o.build())
+    body.put("mass", jf64(props.kg))
+    body.put("canSleep", jbool(false))
+    body.put("gravityScale", jget(recipe, "gravityScale") ?? jf64(1.0))
+    body.put("ccd", jbool(true))
+
+    let .Some((moments_p, orientation)) = principal_axes(props.diag, props.cross) else {
+        fail veh_err("aggregate/inertia requires a positive definite mass tensor")
+    }
+    let body_v = body.build()
+    let origin_nonzero = origin[0u64] != 0.0 || origin[1u64] != 0.0 || origin[2u64] != 0.0
+    if props.kg != base || !j_is_null(inv_val) || origin_nonzero {
+        jset(mut body_v, "centerOfMass", jvec3_f64(props.at))
+        jset(mut body_v, "inertia", jvec3_f64(moments_p))
+        let is_id = orientation[0u64] == 0.0 && orientation[1u64] == 0.0 && orientation[2u64] == 0.0 && orientation[3u64] == 1.0
+        if !is_id {
+            jset(mut body_v, "inertiaOrientation", jvec4_f64(orientation))
+        }
+    }
+    CookRigid {
+        body: move body_v, free: move free, center: props.at, inertia: props.diag,
+        principal: moments_p, orientation, offdiag: props.cross, mass: props.kg,
+    }
+}
+
+// --- Assembly planning ---
+
+priv fn ck_register_channel(mut out: std.json.Value, recipe: std.json.Value, key: str, mode: str) fails { VehiclesError } {
+    if key == "none" || key.is_empty() { return }
+    if jget(out, key) is .Some(prev) {
+        if (j_as_str(jget(prev, "kind") ?? jnull()) ?? "") != mode {
+            fail veh_err("channels/${key} has conflicting input ranges")
+        }
+        return
+    }
+    let rng = Vec.with_capacity<std.json.Value>(2u64)
+    rng.push(ji32(if mode == "pedal" { 0i32 } else { -1i32 }))
+    rng.push(ji32(1i32))
+    let ch = JObj.new()
+    ch.put("owner", jget(recipe, "owner") ?? ju32(1u32))
+    ch.put("neutral", ju32(0u32))
+    ch.put("range", jlist(move rng))
+    ch.put("hold", jget(recipe, "hold") ?? ju32(0u32))
+    ch.put("kind", jstr(mode))
+    jset(mut out, key, ch.build())
+}
+
+priv fn ck_pack_columns(mut dst: std.json.Value, rows: [std.json.Value], defaults: std.json.Value, limit: u64) fails { VehiclesError } {
+    if rows.len() > limit { fail veh_err("parts exceeds ${limit} available slots") }
+    match defaults {
+        .Object { keys, values } => {
+            for ki in 0u64..keys.len() {
+                let k = keys[ki]
+                let fill = values[ki]
+                let col = Vec.with_capacity<std.json.Value>(limit)
+                for ri in 0u64..rows.len() { col.push(jget(rows[ri], k) ?? jclone(fill)) }
+                while col.len() < limit { col.push(jclone(fill)) }
+                jset(mut dst, k, jlist(move col))
+            }
+        }
+        _ => fail veh_err("columns needs an object")
+    }
+}
+
+priv fn ck_compile_wheel(p: std.json.Value, path: str, pose: CookPose, frac: f64) -> std.json.Value fails { VehiclesError } {
+    let rest_val = ck_within(p, path, "rest", 0.02, 4.0)?
+    let _ = ck_within(p, path, "radius", 0.03, 4.0)?
+    let _ = ck_within(p, path, "width", 0.01, 3.0)?
+    let _ = ck_within(p, path, "travel", 0.0, rest_val)?
+    let _ = ck_within(p, path, "inertia", 0.01, 300.0)?
+    let _ = ck_within(p, path, "spring", 0.01, 500_000.0)?
+    let _ = ck_within(p, path, "steer", -4.0, 4.0)?
+    let _ = ck_integer(jget(p, "group") ?? jnull(), "${path}/group", 0u32, 3u32)?
+    let _ = ck_integer(jget(p, "axle") ?? jnull(), "${path}/axle", 0u32, MAX_AXLES.to_u32())?
+    let axis = rotate64(pose.q, ck_unit3(jget(p, "axis") ?? jnull(), path)?)
+    if axis[1u64] >= -0.1 { fail veh_err("${path}/axis must face downward in body space") }
+    if std.f64.abs(pose.at[0u64]) > 500.0 || std.f64.abs(pose.at[1u64]) > 500.0 || std.f64.abs(pose.at[2u64]) > 500.0 {
+        fail veh_err("${path}/at exceeds 500 m in body space")
+    }
+    let curve = ck_vec4(jget(p, "curve") ?? jnull(), "${path}/curve", 0.0, 10.0)?
+    if curve[1u64] <= curve[0u64] || curve[2u64] > 1.0 {
+        fail veh_err("${path}/curve needs slide slip above peak and sliding grip at most 1")
+    }
+    let mounts_l = Vec.with_capacity<std.json.Value>(4u64)
+    mounts_l.push(jf64(pose.at[0u64])); mounts_l.push(jf64(pose.at[1u64]))
+    mounts_l.push(jf64(pose.at[2u64])); mounts_l.push(jget(p, "radius") ?? jf64(0.365))
+    let struts_l = Vec.with_capacity<std.json.Value>(4u64)
+    struts_l.push(jget(p, "rest") ?? jf64(0.48)); struts_l.push(jget(p, "travel") ?? jf64(0.27))
+    struts_l.push(jget(p, "spring") ?? jf64(36500.0)); struts_l.push(jget(p, "bump") ?? jf64(3200.0))
+    let rubber_l = Vec.with_capacity<std.json.Value>(4u64)
+    rubber_l.push(jget(p, "inertia") ?? jf64(1.45)); rubber_l.push(jget(p, "grip") ?? jf64(1.13))
+    rubber_l.push(jget(p, "longitudinal") ?? jf64(14.0)); rubber_l.push(jget(p, "lateral") ?? jf64(17.0))
+    let roles_l = Vec.with_capacity<std.json.Value>(4u64)
+    roles_l.push(jget(p, "steer") ?? jf64(0.0)); roles_l.push(jf64(frac))
+    roles_l.push(jget(p, "brake") ?? jf64(1.0)); roles_l.push(jget(p, "parking") ?? jf64(0.0))
+
+    let o = JObj.new()
+    o.put("mounts", jlist(move mounts_l))
+    o.put("struts", jlist(move struts_l))
+    o.put("rubber", jlist(move rubber_l))
+    o.put("roles", jlist(move roles_l))
+    o.put("ids", jget(p, "id") ?? ju32(1u32))
+    o.put("widths", jget(p, "width") ?? jf64(0.22))
+    o.put("axes", jvec3_f64(axis))
+    o.put("groups", jget(p, "group") ?? ju32(0u32))
+    o.put("axle", jget(p, "axle") ?? ju32(1u32))
+    o.put("curve", jvec4_f64(curve))
+    o.put("driveScale", jget(p, "powerScale") ?? jf64(1.0))
+    o.build()
+}
+
+priv fn ck_compile_module(parts: std.json.Value, p: std.json.Value, path: str, pose: CookPose) -> std.json.Value fails { VehiclesError } {
+    let med = j_as_str(jget(p, "medium") ?? jnull()) ?? ""
+    let wet = med == "water"
+    if jhas(p, "medium") && !wet && med != "air" { fail veh_err("${path}/medium must be air or water") }
+    let kd = ck_kind(p)
+    let foil = kd == "aerofoil" || kd == "rudder"
+    let code: u32 = if foil { if wet { 5u32 } else { 2u32 } }
+        else if kd == "thruster" { 1u32 }
+        else if kd == "hover" { 6u32 }
+        else { if wet { 4u32 } else { 3u32 } }
+    if std.f64.abs(pose.at[0u64]) > 5000.0 || std.f64.abs(pose.at[1u64]) > 5000.0 || std.f64.abs(pose.at[2u64]) > 5000.0 {
+        fail veh_err("${path}/at exceeds 5000 m in body space")
+    }
+    let _ = ck_within(p, path, "radius", if wet { 0.001 } else { 0.0 }, 1.0e5)?
+    let ax_rot = rotate64(pose.q, ck_unit3(jget(p, "axis") ?? jnull(), path)?)
+    let up_in: [f64; 3] = match jget(p, "up") { .Some(u) => ck_unit3(u, path)?, .None => [1.0f64, 0.0, 0.0] }
+    let up_rot = rotate64(pose.q, up_in)
+
+    let o = JObj.new()
+    o.put("kind", ju32(code))
+    o.put("ids", jget(p, "id") ?? ju32(1u32))
+    o.put("mounts", jvec3_f64(pose.at))
+    o.put("axes", jvec3_f64(ax_rot))
+    o.put("up", jvec3_f64(up_rot))
+    o.put("lift", jvec4_f64([0.0, 0.0, 0.0, 0.0]))
+    o.put("drag", jvec4_f64([0.0, 0.0, 0.0, 0.0]))
+    let row = o.build()
+
+    if foil {
+        let _ = ck_within(p, path, "stall", 0.01, 0.78)?
+        let _ = ck_within(p, path, "area", 0.001, 1.0e5)?
+        jset(mut row, "lift", jvec4_f64(ck_vec4(jget(p, "lift") ?? jnull(), "${path}/lift", -8.0, 8.0)?))
+        jset(mut row, "drag", jvec4_f64(ck_vec4(jget(p, "drag") ?? jnull(), "${path}/drag", 0.0, 10.0)?))
+        let wash = ju32(0u32)
+        let wf = jget(p, "washFrom") ?? jnull()
+        if !j_is_null(wf) && (j_as_str(wf) ?? "") != "" {
+            let other = ck_text(wf, "${path}/washFrom")?
+            let .Some(prop) = jget(parts, other) else {
+                fail veh_err("${path}/washFrom requires a propeller in the same medium")
+            }
+            if ck_kind(prop) != "propeller" || (j_as_str(jget(prop, "medium") ?? jnull()) ?? "") != med {
+                fail veh_err("${path}/washFrom requires a propeller in the same medium")
+            }
+            wash = jget(prop, "id") ?? ju32(0u32)
+        }
+        let tn = Vec.with_capacity<std.json.Value>(4u64)
+        tn.push(jget(p, "area") ?? jf64(1.0)); tn.push(jget(p, "stall") ?? jf64(0.26))
+        tn.push(jget(p, "deflect") ?? jf64(0.0)); tn.push(jget(p, "incidence") ?? jf64(0.0))
+        let ex = Vec.with_capacity<std.json.Value>(4u64)
+        ex.push(jget(p, "radius") ?? jf64(0.25)); ex.push(move wash)
+        ex.push(jget(p, "induced") ?? jf64(0.055)); ex.push(jget(p, "rise") ?? jf64(0.0))
+        jset(mut row, "tuning", jlist(move tn))
+        jset(mut row, "extra", jlist(move ex))
+    } else if code == 6u32 {
+        let clr = ck_within(p, path, "clearance", 0.001, 1000.0)?
+        let rng = ck_within(p, path, "range", 0.001, 1.0e5)?
+        if rng <= clr { fail veh_err("${path}/range must exceed clearance") }
+        let tn = Vec.with_capacity<std.json.Value>(4u64)
+        tn.push(jget(p, "clearance") ?? jf64(1.3)); tn.push(jget(p, "stiffness") ?? jf64(15000.0))
+        tn.push(jget(p, "damping") ?? jf64(3800.0)); tn.push(jget(p, "cap") ?? jf64(8500.0))
+        let ex = Vec.with_capacity<std.json.Value>(4u64)
+        ex.push(jget(p, "range") ?? jf64(3.0)); ex.push(jget(p, "radius") ?? jf64(0.1))
+        ex.push(ju32(0u32)); ex.push(ju32(0u32))
+        jset(mut row, "tuning", jlist(move tn))
+        jset(mut row, "extra", jlist(move ex))
+    } else {
+        let _ = ck_within(p, path, "maxForceN", 0.001, 1.0e7)?
+        let _ = ck_within(p, path, "reverse", 0.0, 1.0)?
+        let _ = ck_within(p, path, "steer", 0.0, 1.4)?
+        let tn = Vec.with_capacity<std.json.Value>(4u64)
+        tn.push(jget(p, "maxForceN") ?? jf64(500.0)); tn.push(jget(p, "rise") ?? jf64(0.0))
+        tn.push(jget(p, "reverse") ?? jf64(0.0)); tn.push(jget(p, "steer") ?? jf64(0.0))
+        let ex = Vec.with_capacity<std.json.Value>(4u64)
+        ex.push(jget(p, "freeSpeed") ?? jf64(0.0)); ex.push(jget(p, "rpm") ?? jf64(0.0))
+        ex.push(jget(p, "radius") ?? jf64(0.0)); ex.push(jget(p, "wash") ?? jf64(0.0))
+        jset(mut row, "tuning", jlist(move tn))
+        jset(mut row, "extra", jlist(move ex))
+    }
+    row
+}
+
+priv fn ck_budget_report(cap: std.json.Value, totals: [u64; 5]) -> std.json.Value {
+    let counts_k: [str; 5] = ["vehicles", "casts", "fuel", "bytesPerStage", "records"]
+    let errors = Vec.new<std.json.Value>()
+    let demand = JObj.new()
+    let left = JObj.new()
+    for i in 0u64..5u64 {
+        let k = counts_k[i]
+        let q = totals[i]
+        let hi = j_as_u64(jget(cap, k) ?? jnull()) ?? 0u64
+        demand.put(k, ju64(q))
+        left.put(k, ji64(hi.to_i64() - q.to_i64()))
+        if q > hi {
+            let e = JObj.new()
+            e.put("path", jstr("capacity.${k}"))
+            e.put("requested", ju64(q))
+            e.put("available", ju64(hi))
+            e.put("expected", jstr("up to ${hi}"))
+            e.put("fix", jstr("Reduce active demand by ${q - hi} or split the level"))
+            errors.push(e.build())
+        }
+    }
+    let o = JObj.new()
+    o.put("ok", jbool(errors.is_empty()))
+    o.put("demand", demand.build())
+    o.put("capacity", jclone(cap))
+    o.put("errors", jlist(move errors))
+    o.put("remaining", left.build())
+    o.build()
+}
+
+/// Plan one validated Vehicles recipe document into full body, component, and native `pluginData`.
+pub fn plan_recipe(c: std.json.Value, doc: std.json.Value) -> std.json.Value fails { VehiclesError } {
+    let recipe = ck_expand_recipe(c, doc)?
+    let parts = jget(recipe, "parts") ?? jobj_empty()
+    let poses = ck_resolve_transforms(parts)?
+    let power = ck_route_power(recipe, parts)?
+
+    let mounts = jobj_empty()
+    let wheels = Vec.new<str>()
+    let modules = Vec.new<str>()
+    let hover_cnt = 0u64
+    let pkeys = jkeys(parts)
+    for i in 0u64..pkeys.len() {
+        let key = pkeys[i]
+        let p = jget(parts, key) ?? jobj_empty()
+        let .Some(pose) = poses.get_view(key) else { fail veh_err("missing pose ${key}") }
+        let mo = JObj.new()
+        mo.put("at", jvec3_f64(pose.at))
+        mo.put("rotation", jvec4_f64(pose.q))
+        mo.put("id", jget(p, "id") ?? ju32(1u32))
+        mo.put("visual", jget(p, "visual") ?? jnull())
+        jset(mut mounts, key, mo.build())
+        let kd = ck_kind(p)
+        if kd == "wheel" { wheels.push(key.clone()) }
+        if ck_selected(kd) { modules.push(key.clone()) }
+        if kd == "hover" { hover_cnt += 1u64 }
+    }
+
+    // Sort wheels by (axle, x) deterministically
+    let wn = wheels.len()
+    let wi = 1u64
+    while wi < wn {
+        let wj = wi
+        while wj > 0u64 {
+            let a_k = wheels[wj - 1u64]
+            let b_k = wheels[wj]
+            let ax_a = ck_num_at(jget(parts, a_k) ?? jobj_empty(), "axle")
+            let ax_b = ck_num_at(jget(parts, b_k) ?? jobj_empty(), "axle")
+            let xa = match poses.get_view(a_k) { .Some(pp) => pp.at[0u64], .None => 0.0 }
+            let xb = match poses.get_view(b_k) { .Some(pp) => pp.at[0u64], .None => 0.0 }
+            let greater = ax_a > ax_b || (ax_a == ax_b && xa > xb)
+            if greater {
+                wheels.swap(wj - 1u64, wj)
+                wj -= 1u64
+            } else { break }
+        }
+        wi += 1u64
+    }
+
+    let count = wheels.len()
+    let slots = modules.len()
+    let probes = count + hover_cnt
+    let schema = jget(c, "schema") ?? jobj_empty()
+    let cap = jget(schema, "capacity") ?? jobj_empty()
+    let channels = jobj_empty()
+    let bindings = jobj_empty()
+    let ext = jobj_empty()
+
+    let rig = ck_shown(recipe, [
+        "owner", "hold", "sweep", "aero", "antiRoll", "rebound", "bumpStop",
+        "steerLimit", "steerRate", "speedFade", "ackermann", "wetLoss", "brakeTorque", "parkTorque",
+    ])
+    jset(mut rig, "count", ju64(count))
+    let aids_list = jget(recipe, "aids") ?? jnull()
+    match aids_list {
+        .List { items } => {
+            if items.len() == 3u64 {
+                jset(mut rig, "abs", jclone(items[0u64]))
+                jset(mut rig, "traction", jclone(items[1u64]))
+                jset(mut rig, "stability", jclone(items[2u64]))
+            }
+        }
+        _ => {}
+    }
+
+    if count > 0u64 {
+        let rows = Vec.with_capacity<std.json.Value>(count)
+        let axle_seen = pe_codec.SortedMap.new<u32>()
+        for i in 0u64..count {
+            let wid = wheels[i]
+            let p = jget(parts, wid) ?? jobj_empty()
+            let .Some(pose_v) = poses.get_view(wid) else { fail veh_err("missing pose ${wid}") }
+            let pose = CookPose { at: pose_v.at, q: pose_v.q }
+            let share: f64 = match power.shares.get_view(wid) { .Some(sh) => sh + 0.0, .None => 0.0 }
+            rows.push(ck_compile_wheel(p, "parts/${wid}", pose, share)?)
+            let axle_u = ck_num_at(p, "axle").to_u64()
+            let ak = "${axle_u}"
+            let prev_c: u32 = match axle_seen.get_view(ak) { .Some(x) => x + 0u32, .None => 0u32 }
+            let next_c = prev_c + 1u32
+            let _ = axle_seen.insert(ak, next_c)
+            if axle_u > 0u64 && next_c > 2u32 {
+                fail veh_err("parts/${wid}/axle may carry only two wheels")
+            }
+            let bo = JObj.new()
+            bo.put("id", jget(p, "id") ?? ju32(1u32))
+            bo.put("wheel", jbool(true))
+            bo.put("index", ju64(i))
+            bo.put("owner", jget(recipe, "owner") ?? ju32(1u32))
+            jset(mut bindings, wid, bo.build())
+        }
+        let wheel_pad = if rows.len() > DEFAULT_SLOTS { rows.len() } else { DEFAULT_SLOTS }
+        let rig_defs = JObj.new()
+        rig_defs.put("mounts", jvec4_f64([0.0, 0.0, 0.0, 0.3]))
+        rig_defs.put("struts", jvec4_f64([0.3, 0.2, 10000.0, 1000.0]))
+        rig_defs.put("rubber", jvec4_f64([1.0, 1.0, 10.0, 10.0]))
+        rig_defs.put("roles", jvec4_f64([0.0, 0.0, 0.0, 0.0]))
+        ck_pack_columns(mut rig, rows.view_of(), rig_defs.build(), wheel_pad)?
+
+        let g_obj = jobj_empty()
+        let g_defs = JObj.new()
+        g_defs.put("ids", ju32(0u32))
+        g_defs.put("widths", jf64(0.2))
+        g_defs.put("axes", jvec3_f64([0.0, -1.0, 0.0]))
+        g_defs.put("groups", ju32(0u32))
+        g_defs.put("axle", ju32(0u32))
+        g_defs.put("curve", jvec4_f64([0.11, 0.7, 0.9, 0.1]))
+        g_defs.put("driveScale", ju32(1u32))
+        ck_pack_columns(mut g_obj, rows.view_of(), g_defs.build(), wheel_pad)?
+        jset(mut ext, "Ground", move g_obj)
+
+        ck_register_channel(mut channels, recipe, "steer", "signed")?
+        ck_register_channel(mut channels, recipe, "brake", "pedal")?
+        ck_register_channel(mut channels, recipe, "park", "pedal")?
+        if power.driven.is_empty() {
+            jset(mut rig, "motorTorque", ju32(0u32))
+            jset(mut rig, "powerKW", ju32(0u32))
+        }
+    }
+
+    let need_ground_aero = count > 0u64
+    if !need_ground_aero {
+        let akeys: [str; 3] = ["normalArea", "aeroPoint", "wind"]
+        for ai in 0u64..3u64 {
+            match jget(recipe, akeys[ai]) ?? jnull() {
+                .List { items } => {
+                    for j in 0u64..items.len() {
+                        if (j_as_f64(items[j]) ?? 0.0) != 0.0 { need_ground_aero = true }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if need_ground_aero {
+        let g_cur = jget(ext, "Ground") ?? jobj_empty()
+        jset(mut g_cur, "aeroPoint", jget(recipe, "aeroPoint") ?? jvec3_f64(ZERO64))
+        jset(mut g_cur, "normalArea", jget(recipe, "normalArea") ?? jvec3_f64(ZERO64))
+        jset(mut g_cur, "ambient", jget(recipe, "wind") ?? jvec3_f64(ZERO64))
+        jset(mut ext, "Ground", move g_cur)
+    }
+
+    match power.motor {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() { jset(mut rig, keys[i], jclone(values[i])) }
+        }
+        _ => {}
+    }
+    jset(mut ext, "Vehicle", move rig)
+    let explicit = !j_is_null(power.drive)
+    if explicit { jset(mut ext, "Drive", jclone(power.drive)) }
+    if !power.driven.is_empty() {
+        ck_register_channel(mut channels, recipe, "throttle", if explicit { "pedal" } else { "signed" })?
+    }
+
+    if slots > 0u64 {
+        let rows = Vec.with_capacity<std.json.Value>(slots)
+        for i in 0u64..slots {
+            let mid = modules[i]
+            let p = jget(parts, mid) ?? jobj_empty()
+            let .Some(pose_v) = poses.get_view(mid) else { fail veh_err("missing pose ${mid}") }
+            let pose = CookPose { at: pose_v.at, q: pose_v.q }
+            let row = ck_compile_module(parts, p, "parts/${mid}", pose)?
+            let inp = j_as_str(jget(p, "input") ?? jnull()) ?? ""
+            let mode = if (j_as_str(jget(jget(channels, inp) ?? jobj_empty(), "kind") ?? jnull()) ?? "") == "pedal" {
+                "pedal"
+            } else { "signed" }
+            ck_register_channel(mut channels, recipe, inp, mode)?
+            let vec_ch = j_as_str(jget(p, "vector") ?? jnull()) ?? ""
+            ck_register_channel(mut channels, recipe, vec_ch, "signed")?
+            let bo = JObj.new()
+            bo.put("id", jget(p, "id") ?? ju32(1u32))
+            bo.put("wheel", jbool(false))
+            bo.put("index", ju64(i))
+            bo.put("owner", jget(p, "owner") ?? ju32(1u32))
+            bo.put("input", jget(p, "input") ?? jstr("none"))
+            bo.put("vector", jget(p, "vector") ?? jstr("none"))
+            bo.put("gain", jget(p, "gain") ?? jf64(1.0))
+            bo.put("kind", jget(row, "kind") ?? ju32(0u32))
+            jset(mut bindings, mid, bo.build())
+            rows.push(move row)
+        }
+        let po = ck_shown(recipe, ["hold", "owner", "wind"])
+        jset(mut po, "count", ju64(slots))
+        let part_pad = if rows.len() > DEFAULT_SLOTS { rows.len() } else { DEFAULT_SLOTS }
+        let p_defs = JObj.new()
+        p_defs.put("kind", ju32(0u32))
+        p_defs.put("ids", ju32(0u32))
+        p_defs.put("mounts", jvec3_f64(ZERO64))
+        p_defs.put("axes", jvec3_f64([0.0, 0.0, -1.0]))
+        p_defs.put("up", jvec3_f64([0.0, 1.0, 0.0]))
+        p_defs.put("tuning", jvec4_f64([0.0, 0.0, 0.0, 0.0]))
+        p_defs.put("extra", jvec4_f64([0.0, 0.0, 0.0, 0.0]))
+        p_defs.put("lift", jvec4_f64([0.0, 0.0, 0.0, 0.0]))
+        p_defs.put("drag", jvec4_f64([0.0, 0.0, 0.0, 0.0]))
+        ck_pack_columns(mut po, rows.view_of(), p_defs.build(), part_pad)?
+        jset(mut ext, "Parts", move po)
+    }
+
+    let props = ck_assemble_rigid(recipe, parts, poses, cap, slots, mut bindings, mut ext)?
+    let ext_keys = jkeys(ext)
+    let fuel = 22_500u64 + count * 12_500u64 + slots * 4_200u64
+    let cap_bytes = jget(cap, "bytes") ?? jobj_empty()
+    let bytes = 0u64
+    let plugin_data = JObj.new()
+    for i in 0u64..ext_keys.len() {
+        let ek = ext_keys[i]
+        bytes += j_as_u64(jget(cap_bytes, ek) ?? jnull()) ?? 0u64
+        plugin_data.put("vehicles.${ek}", jget(ext, ek) ?? jnull())
+    }
+
+    let totals = ck_budget_report(cap, [1u64, probes, fuel, bytes, ext_keys.len()])
+    let remaining = jget(totals, "remaining") ?? jobj_empty()
+    jremove(mut totals, "remaining")
+
+    let preview = JObj.new()
+    preview.put("mass", jf64(props.mass))
+    preview.put("center", jvec3_f64(props.center))
+    preview.put("inertia", jvec3_f64(props.inertia))
+    preview.put("offDiagonal", jvec3_f64(props.offdiag))
+    preview.put("principal", jvec3_f64(props.principal))
+    preview.put("inertiaOrientation", jvec4_f64(props.orientation))
+    preview.put("releases", ju64(props.free.len()))
+    preview.put("driven", jstr_slice(power.driven.view_of()))
+    preview.put("probes", ju64(probes))
+    preview.put("parts", ju64(slots))
+    preview.put("wheels", ju64(count))
+    preview.put("estimatedFuel", ju64(fuel))
+    preview.put("capacity", jclone(cap))
+    preview.put("units", jget(schema, "units") ?? jobj_empty())
+    preview.put("forward", jvec3_f64([0.0, 0.0, -1.0]))
+    preview.put("right", jvec3_f64([1.0, 0.0, 0.0]))
+    preview.put("inputs", jclone(channels))
+    preview.put("bytes", ju64(bytes))
+    preview.put("mutable", jget(schema, "mutable") ?? jobj_empty())
+    preview.put("handling", jget(recipe, "handling") ?? jstr("simulation"))
+    preview.put("plan", move totals)
+
+    let actor = JObj.new()
+    actor.put("target", jget(recipe, "body") ?? jstr("chassis"))
+    actor.put("owner", jget(recipe, "owner") ?? ju32(1u32))
+    actor.put("wheels", ju64(count))
+    actor.put("parts", ju64(slots))
+    actor.put("bindings", jclone(bindings))
+    actor.put("explicit", jbool(explicit))
+
+    let prov = ck_resolve_provenance(c, doc, recipe)
+    let out = JObj.new()
+    out.put("ok", jbool(true))
+    out.put("recipe", move recipe)
+    out.put("provenance", move prov)
+    out.put("preview", preview.build())
+    out.put("mounts", move mounts)
+    out.put("actor", actor.build())
+    out.put("bindings", move bindings)
+    out.put("body", move props.body)
+    out.put("freeBodies", jlist(move props.free))
+    out.put("components", move ext)
+    out.put("pluginData", plugin_data.build())
+    out.put("channels", move channels)
+    out.put("wheelOrder", jstr_slice(wheels.view_of()))
+    out.put("moduleOrder", jstr_slice(modules.view_of()))
+    out.put("remaining", move remaining)
+    out.build()
+}
+
+priv fn ck_describe(c: std.json.Value, args: std.json.Value) -> std.json.Value fails { VehiclesError } {
+    ck_fields(args, "args", ["type"])?
+    let schema = jget(c, "schema") ?? jobj_empty()
+    let report = ck_shown(schema, ["schema", "version", "capacity", "mutable", "capabilities", "units"])
+    let preset_names = jkeys(jget(c, "presets") ?? jobj_empty())
+    pe_codec.sort_strings(mut preset_names)
+    let type_names = jkeys(jget(schema, "types") ?? jobj_empty())
+    pe_codec.sort_strings(mut type_names)
+    jset(mut report, "presets", jstr_slice(preset_names.view_of()))
+    jset(mut report, "types", jstr_slice(type_names.view_of()))
+    jset(mut report, "assembly", jget(schema, "base") ?? jobj_empty())
+    jset(mut report, "workflow", jstr("Create or edit a source, inspect its plan, and attach plan.pluginData + plan.body to scene entities."))
+    if jget(args, "type") is .Some(key_v) {
+        let t = ck_text(key_v, "type")?
+        let .Some(defaults) = jget(jget(schema, "types") ?? jobj_empty(), t) else {
+            fail veh_err("Unknown part type")
+        }
+        let part = jget(schema, "mount") ?? jobj_empty()
+        match defaults {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() { jset(mut part, keys[i], jclone(values[i])) }
+            }
+            _ => {}
+        }
+        jset(mut part, "type", jstr(t))
+        jset(mut report, "part", move part)
+    }
+    report
+}
+
+priv fn ck_fleet(c: std.json.Value, args: std.json.Value) -> std.json.Value fails { VehiclesError } {
+    ck_fields(args, "args", ["entries"])?
+    let entries_val = jget(args, "entries") ?? jnull()
+    let entries = match entries_val {
+        .List { items } => {
+            if items.len() == 0u64 || items.len() > MAX_FLEET_BATCH {
+                fail veh_err("entries needs at least one proposed assembly")
+            }
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            move out
+        }
+        _ => fail veh_err("entries needs at least one proposed assembly")
+    }
+    let counts_k: [str; 5] = ["vehicles", "casts", "fuel", "bytesPerStage", "records"]
+    let totals: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let rows = Vec.with_capacity<std.json.Value>(entries.len())
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let path = "entries/${i}"
+        ck_fields(entry, path, ["count", "preset", "recipe", "source"])?
+        let qty = match jget(entry, "count") {
+            .Some(x) => ck_integer(x, path, 1u32, 65_535u32)?.to_u64()
+            .None => 1u64
+        }
+        let input = jclone(entry)
+        jremove(mut input, "count")
+        let doc = ck_load_source(input, c, "plan")?
+        let planned = plan_recipe(c, doc)?
+        let per = jget(jget(jget(planned, "preview") ?? jobj_empty(), "plan") ?? jobj_empty(), "demand") ?? jobj_empty()
+        for ci in 0u64..5u64 {
+            let .Some(q) = j_as_u64(jget(per, counts_k[ci]) ?? jnull()) else { fail veh_err("Bad budget field") }
+            totals[ci] = totals[ci] + q * qty
+        }
+        let ro = JObj.new()
+        ro.put("entry", ju64(i))
+        ro.put("count", ju64(qty))
+        ro.put("each", move per)
+        ro.put("name", jget(jget(planned, "recipe") ?? jobj_empty(), "name") ?? jstr(""))
+        rows.push(ro.build())
+    }
+    let cap = jget(jget(c, "schema") ?? jobj_empty(), "capacity") ?? jobj_empty()
+    let report = ck_budget_report(cap, totals)
+    jset(mut report, "valid", jget(report, "ok") ?? jbool(false))
+    jset(mut report, "entries", jlist(move rows))
+    jset(mut report, "scope", jstr("Vehicle component estimates at full update rate. Budget other plugins separately."))
+    report
+}
+
+/// Dispatch any of the 6 Vehicles cooker methods (`describe`, `create`, `edit`, `validate`, `plan`, `fleet`).
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { VehiclesError } {
+    let c = vehicles_catalog()?
+    if method == "describe" { return ck_describe(c, args)? }
+    if method == "fleet" { return ck_fleet(c, args)? }
+    if method != "create" && method != "edit" && method != "validate" && method != "plan" {
+        fail veh_err("Unknown Vehicles cooker method ${method}")
+    }
+    let doc = ck_load_source(args, c, method)?
+    let digest = cook_document_digest(doc)
+    match try plan_recipe(c, doc) {
+        .Err(e) => {
+            if method == "validate" {
+                let errs = Vec.with_capacity<std.json.Value>(1u64)
+                errs.push(jstr(e.message))
+                let o = JObj.new()
+                o.put("ok", jbool(false))
+                o.put("valid", jbool(false))
+                o.put("errors", jlist(move errs))
+                o.put("documentSha256", jstr(digest))
+                return o.build()
+            }
+            fail e
+        }
+        .Ok(q) => {
+            let empty_errs = Vec.new<std.json.Value>()
+            if method == "plan" {
+                let o = JObj.new()
+                o.put("ok", jbool(true))
+                o.put("valid", jbool(true))
+                o.put("errors", jlist(move empty_errs))
+                o.put("documentSha256", jstr(digest))
+                o.put("plan", move q)
+                return o.build()
+            }
+            let o = JObj.new()
+            o.put("ok", jbool(true))
+            o.put("valid", jbool(true))
+            o.put("errors", jlist(move empty_errs))
+            if method == "create" || method == "edit" { o.put("source", move doc) }
+            o.put("documentSha256", jstr(digest))
+            o.put("body", jget(jget(q, "actor") ?? jobj_empty(), "target") ?? jstr("chassis"))
+            o.put("preview", jget(q, "preview") ?? jobj_empty())
+            o.put("remaining", jget(q, "remaining") ?? jobj_empty())
+            o.put("wheelOrder", jget(q, "wheelOrder") ?? jlist(Vec.new<std.json.Value>()))
+            o.put("moduleOrder", jget(q, "moduleOrder") ?? jlist(Vec.new<std.json.Value>()))
+            o.build()
+        }
+    }
+}

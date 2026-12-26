@@ -1,0 +1,185 @@
+/// Deterministic contact approximation to the GPU coastal shoaling pass.
+/// 1:1 port of `plugins/ocean/src/shelf.rs` (`f51dca77f`), matching `coast_grids.wgsl` and `coast_force.wgsl`.
+/// Pure Blood (`caps: []`, `@deterministic`, `--fp-strict`).
+namespace pe_ocean
+
+/// How far from the middle of the detailed water its ground is looked up:
+/// 64 m on the grid, the 14 m that a wave came over, and 3 m ahead of the actor.
+pub const SHELF_SIGHT: f32 = 82.0f32
+
+@derive(Copy, Eq, Show)
+pub struct ShelfContact {
+    pub sample: WaveSample
+    pub bottom: f32
+    pub wet: bool
+}
+
+@deterministic
+@inline
+pub fn shelf_smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - a) / (b - a), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic
+priv fn shore_open(at: [f32; 4], x: f32, z: f32) -> f32 {
+    let rx = std.f32.abs(x - at[0u64] + 0.25f32)
+    let rz = std.f32.abs(z - at[1u64] + 0.25f32)
+    shelf_smooth(57.5f32, 63.75f32, std.f32.max(rx, rz))
+}
+
+/// How much of the detailed water reaches a point: 1.0 up to 57.5 m from a middle,
+/// and 0.0 past 63.75 m. Matches `coast_grids.wgsl` & `shelf.rs`.
+@deterministic
+pub fn shelf_share(sea: [[f32; 4]], x: f32, z: f32) -> f32 {
+    if sea.len() <= 7u64 { return 0.0f32 }
+    let s7 = sea[7u64]
+    let all = shore_open(s7, x, z)
+    let count = s7[2u64].to_u64()
+    let from = s7[3u64].to_u64()
+    for i in 0u64..count {
+        let idx = from + i
+        if idx < sea.len() {
+            let at = sea[idx]
+            all = all * (1.0f32 - at[2u64] * (1.0f32 - shore_open(at, x, z)))
+        }
+    }
+    1.0f32 - all
+}
+
+/// Whether a hull at `(x, z)` lies within 64 m of an active coast/shore grid and leaves a wake.
+@deterministic
+pub fn shelf_covers(sea: [[f32; 4]], x: f32, z: f32) -> bool {
+    if sea.len() <= 7u64 { return false }
+    let s7 = sea[7u64]
+    if std.f32.max(std.f32.abs(x - s7[0u64]), std.f32.abs(z - s7[1u64])) <= 64.0f32 {
+        return true
+    }
+    let count = s7[2u64].to_u64()
+    let from = s7[3u64].to_u64()
+    for i in 0u64..count {
+        let idx = from + i
+        if idx < sea.len() {
+            let at = sea[idx]
+            if at[2u64] > 0.0f32 && std.f32.max(std.f32.abs(x - at[0u64]), std.f32.abs(z - at[1u64])) <= 64.0f32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@deterministic
+@inline
+priv fn terrain_bed(terrain: TerrainSurface, level: f32, x: f32, z: f32) -> f32 {
+    match terrain.ground(x, z) {
+        .Some(g) => g
+        .None => level - 10000.0f32
+    }
+}
+
+/// Evaluates seafloor elevation including parabolic rock caps (`rr < 1.42^2`).
+@deterministic
+pub fn shelf_floor(packet: [[f32; 4]], terrain: TerrainSurface, x: f32, z: f32) -> f32 {
+    let level = packet[0u64][0u64]
+    let y = terrain_bed(terrain, level, x, z)
+    let rock_count = packet[5u64][2u64].to_u64()
+    let rock_off: u64 = if packet.len() > 6u64 { packet[6u64][2u64].to_u64() } else { 30u64 }
+    let end = if rock_off + rock_count < packet.len() { rock_off + rock_count } else { packet.len() }
+    let i = rock_off
+    while i < end {
+        let rock = packet[i]
+        let dx = x - rock[0u64]
+        let dz = z - rock[1u64]
+        let radius = std.f32.max(rock[2u64], 0.12f32)
+        let rr = (dx * dx + dz * dz) / (radius * radius)
+        if rr < 1.42f32 * 1.42f32 {
+            let cap = rock[3u64] - std.f32.max(rock[3u64] - level, 0.12f32) * rr
+            let blended = cap + (y - cap) * shelf_smooth(1.0f32, 1.42f32, sqrt_f32(rr))
+            y = std.f32.max(y, blended)
+        }
+        i += 1u64
+    }
+    y
+}
+
+/// Evaluates 8-step optical-path coastal shoaling matching `coast_force.wgsl` and `shelf.rs`.
+@deterministic
+pub fn shelf_contact(sea: [[f32; 4]], basis: WaveModes, terrain: TerrainSurface, x: f32, z: f32) -> ShelfContact {
+    let level = sea[0u64][0u64]
+    let shelf_on = (sea[4u64][1u64].to_u32() & 256u32) != 0u32
+    let taper = if shelf_on { shelf_share(sea, x, z) } else { 0.0f32 }
+    let bottom = if taper > 0.0f32 {
+        shelf_floor(sea, terrain, x, z)
+    } else {
+        terrain_bed(terrain, level, x, z)
+    }
+    let depth = level - bottom
+    if taper == 0.0f32 || depth >= 5.0f32 {
+        let s = waves_sample(basis, x, z)
+        return ShelfContact { sample: s, bottom, wet: s.height > bottom }
+    }
+
+    let d0 = 0.015f32 * sea[0u64][2u64] * sea[1u64][0u64] + sea[2u64][2u64] * sea[2u64][0u64] + sea[3u64][2u64] * sea[3u64][0u64]
+    let d1 = 0.015f32 * sea[0u64][2u64] * sea[1u64][1u64] + sea[2u64][2u64] * sea[2u64][1u64] + sea[3u64][2u64] * sea[3u64][1u64]
+    let b = bearing(d0, d1)
+    let u = b[0u64]
+    let v = b[1u64]
+    let shift = 0.0f32
+    if depth > -0.5f32 {
+        for i in 0u64..8u64 {
+            let s = (i.to_f32() + 0.5f32) * 1.75f32
+            let depth_i = level - shelf_floor(sea, terrain, x - u * s, z - v * s)
+            let c = sqrt_f32(pe_math.f32_clamp(depth_i * 0.2f32, 0.105f32, 1.0f32))
+            shift = shift + 1.75f32 * (1.0f32 / c - 1.0f32) * shelf_smooth(-0.05f32, 0.48f32, depth_i)
+        }
+        shift = shift * taper * (1.0f32 - shelf_smooth(3.6f32, 5.0f32, depth))
+    }
+
+    let arrival = waves_sample(basis, x + u * shift, z + v * shift)
+    let gain = 1.0f32 / sqrt_f32(sqrt_f32(pe_math.f32_clamp(depth * 0.2f32, 0.105f32, 1.0f32)))
+    let incident = (arrival.height - level) * gain
+    let limit = 0.43f32 * std.f32.max(depth, 0.1f32) + 0.045f32
+    let mix_k = taper * (1.0f32 - shelf_smooth(4.2f32, 5.0f32, depth))
+    let open = if shift == 0.0f32 {
+        arrival.height
+    } else if mix_k < 1.0f32 {
+        waves_height(basis, x, z)
+    } else {
+        level
+    }
+    let height = open * (1.0f32 - mix_k) + mix_k * (level + pe_math.f32_clamp(incident, -1.12f32 * limit, limit))
+    let g = 1.0f32 + mix_k * (gain - 1.0f32)
+    let ax = arrival.normal[0u64] * g
+    let az = arrival.normal[2u64] * g
+    let ny = arrival.normal[1u64]
+    let inv = 1.0f32 / std.f32.max(sqrt_f32(ax * ax + az * az + ny * ny), 1.0e-6f32)
+    let normal = [ax * inv, ny * inv, az * inv]
+    let flow_x = sea[1u64][2u64]
+    let flow_z = sea[1u64][3u64]
+    let vx = flow_x + (arrival.velocity[0u64] - flow_x) * g
+    let vy = arrival.velocity[1u64] * g
+    let vz = flow_z + (arrival.velocity[2u64] - flow_z) * g
+    if depth < -0.5f32 {
+        height = std.f32.min(height, bottom)
+    }
+    ShelfContact {
+        sample: WaveSample { height, normal, velocity: [vx, vy, vz] }
+        bottom
+        wet: height > bottom
+    }
+}
+
+/// `shelf_contact` for a 3D point; supports open sea continuing beneath terrain with holes.
+@deterministic
+pub fn shelf_contact_at(sea: [[f32; 4]], basis: WaveModes, terrain: TerrainSurface, p: [f32; 3]) -> ShelfContact {
+    let found = shelf_contact(sea, basis, terrain, p[0u64], p[2u64])
+    let level = sea[0u64][0u64]
+    let under_hole = terrain.has_holes() && p[1u64] < found.bottom - 0.5f32
+    if found.wet || level - found.bottom >= -0.5f32 || !under_hole {
+        return found
+    }
+    let s = waves_sample(basis, p[0u64], p[2u64])
+    s.height = std.f32.min(s.height, found.bottom - 0.06f32)
+    ShelfContact { sample: s, bottom: level - 10000.0f32, wet: true }
+}

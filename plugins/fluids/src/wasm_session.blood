@@ -1,0 +1,179 @@
+/// Pure-Blood linear-memory session harness uniting `FluidsSimPlugin`, `FluidsRenderPlugin`,
+/// `FluidsAuthorPlugin`, and `pe-gpu-abi` for freestanding `wasm32-unknown-unknown` execution
+/// via `web/player.mjs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_fluids
+
+pub struct FluidsWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: FluidsState
+    pub render_inst: Option<FluidsRenderInst>
+    pub tick: u32
+}
+
+priv fn preset_name_by_idx(idx: u32) -> str {
+    let i = idx.to_u64()
+    if i < 9u64 { PRESETS[i] } else { "flood" }
+}
+
+/// Runs any of the 9 built-in fluids presets (`0=fire..8=mud`) for `ticks` deterministic ticks
+/// and writes the 64-byte lowercase hex BLAKE3 digest of `PluginState.snapshot()` into `out_hex`.
+pub fn run_fluids_preset_digest(preset_idx: u32, ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let pname = preset_name_by_idx(preset_idx)
+    let raw = preset(pname) catch { FluidsError { .. } => return 0u32 }
+    let cfg = FluidsConfig.from_json(raw) catch { FluidsError { .. } => return 0u32 }
+    let proj = FluidsProjectView.default()
+    let state = FluidsState.from_project(proj, cfg, 41u32) catch { FluidsError { .. } => return 0u32 }
+    let sim_plugin = FluidsSimPlugin {}
+    for t in 1u32..=ticks {
+        let tctx = pe_plugin.SimTickCtx {
+            tick: t
+            dt: 1.0f32 / 60.0f32
+            seed: 41u32
+            origin: pe_math.Vec3.zero()
+        }
+        if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut state, tctx)).is_err() { return 0u32 }
+        if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut state, tctx)).is_err() { return 0u32 }
+    }
+    let hex: str = pe_plugin.PluginState.digest(state)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Opens a live fluids Wasm session initialized with preset `preset_idx`
+/// (`0=fire`, `1=flood` [coarse], `2=fountain` [coarse], `5=campfire` [detail+radiator], `8=mud` [detail]).
+pub fn fluids_session_open(width: u32, height: u32, preset_idx: u32) -> u64 {
+    let pname = preset_name_by_idx(preset_idx)
+    let sim = match try preset(pname) {
+        .Ok(raw) => match try FluidsConfig.from_json(raw) {
+            .Ok(cfg) => {
+                let proj = FluidsProjectView.default()
+                FluidsState.from_project(proj, cfg, 41u32) catch { FluidsError { .. } => FluidsState.default() }
+            }
+            .Err(_) => FluidsState.default()
+        }
+        .Err(_) => FluidsState.default()
+    }
+    std.hot.box_new<FluidsWasmSession>(FluidsWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: move sim
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn fluids_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<FluidsWasmSession>(handle)
+}
+
+/// Steps `FluidsSimPlugin` + `FluidsRenderPlugin` (`PreCompute` + `Translucent`)
+/// for one frame and writes the 12-word `pe_gpu_abi.FrameHeader`.
+pub fn fluids_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<FluidsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<FluidsWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    let sim_plugin = FluidsSimPlugin {}
+    let render_plugin = FluidsRenderPlugin {}
+
+    s.tick += 1u32
+    let tctx = pe_plugin.SimTickCtx {
+        tick: s.tick
+        dt: dt_sec
+        seed: 41u32
+        origin: pe_math.Vec3.zero()
+    }
+    if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+    if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(render_plugin, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 4.0f32, 10.0f32),
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.8f32, 0.35f32).normalize(),
+        sun_strength: 1.0f32,
+        weather: pe_math.Vec4.zero(),
+        storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: true, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: frame.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<FluidsRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(render_plugin, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let e1 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .PreCompute, mut enc, pass_ctx)).is_ok()
+        let e2 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .Translucent, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) { let _ = s.device.complete_fence(fence) }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && e1 && e2) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+pub fn fluids_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<FluidsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<FluidsWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn fluids_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<FluidsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<FluidsWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}
+
+/// Writes the 64-byte lowercase hex BLAKE3 digest of the live session's `FluidsState` snapshot.
+pub fn fluids_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<FluidsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<FluidsWasmSession>(handle, move s) }
+    let hex: str = pe_plugin.PluginState.digest(s.sim)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Returns 1 if the live session lazily allocated `DetailGpu`, else 0.
+pub fn fluids_session_has_detail(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<FluidsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<FluidsWasmSession>(handle, move s) }
+    match s.render_inst {
+        .Some(inst) => if inst.has_detail_gpu() { 1u32 } else { 0u32 }
+        .None => 0u32
+    }
+}

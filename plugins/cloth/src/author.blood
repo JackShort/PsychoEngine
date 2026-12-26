@@ -1,0 +1,2508 @@
+/// Unified authoring and cloth cooker plugin (`ClothAuthorPlugin: pe_plugin.AuthorPlugin`).
+///
+/// Exact 1:1 port of `plugins/cloth/src/author.rs` (`f51dca77f`):
+/// - All 6 cooker commands (`cloth.describe`, `cloth.create`, `cloth.edit`, `cloth.validate`,
+///   `cloth.compile`, `cloth.load`) supporting all 7 presets (`sheet`, `banner`, `curtain`,
+///   `cape`, `sail`, `net`, `mesh`), compact mini/full records, SHA-256 asset digests,
+///   manifold/fan/seam/anchor validation, and steady aerodynamic load estimation.
+/// - All 3 project commands (`cloth.configure`, `cloth.clear`, `cloth.inspect`) with `Grant` enforcement.
+/// - All 16 `@component` schema registrations (`cloth.Fabric`..`cloth.Emblem`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cloth
+
+priv const MAX_SOURCE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const COOK_PI: f64 = 3.141592653589793
+
+priv const PRESETS_JSON: str = "{\"silk\":{\"density\":0.07,\"thickness\":0.0015,\"friction\":0.22,\"damping\":0.9,\"warp\":0.00009,\"weft\":0.00011,\"shear\":0.00044,\"bend\":0.55,\"grain\":0},\"cotton\":{\"density\":0.18,\"thickness\":0.0030,\"friction\":0.48,\"damping\":1.3,\"warp\":0.00004,\"weft\":0.00007,\"shear\":0.00030,\"bend\":0.25,\"grain\":0},\"linen\":{\"density\":0.24,\"thickness\":0.0035,\"friction\":0.41,\"damping\":1.1,\"warp\":0.00002,\"weft\":0.00005,\"shear\":0.00018,\"bend\":0.12,\"grain\":0},\"wool\":{\"density\":0.35,\"thickness\":0.0060,\"friction\":0.62,\"damping\":1.8,\"warp\":0.00005,\"weft\":0.00009,\"shear\":0.00055,\"bend\":0.20,\"grain\":0},\"leather\":{\"density\":0.82,\"thickness\":0.0050,\"friction\":0.43,\"damping\":2.0,\"warp\":0.00001,\"weft\":0.00002,\"shear\":0.00009,\"bend\":0.04,\"grain\":0},\"canvas\":{\"density\":0.56,\"thickness\":0.0040,\"friction\":0.57,\"damping\":1.7,\"warp\":0.00001,\"weft\":0.000015,\"shear\":0.00015,\"bend\":0.06,\"grain\":0},\"elastic\":{\"density\":0.26,\"thickness\":0.0030,\"friction\":0.50,\"damping\":2.3,\"warp\":0.00250,\"weft\":0.00120,\"shear\":0.00340,\"bend\":0.31,\"grain\":0}}"
+
+priv const CONTROLS_JSON: str = "{\"Fabric\":{\"kind\":{\"type\":\"u32\",\"min\":0,\"max\":2,\"default\":0},\"motif\":{\"type\":\"u32\",\"min\":0,\"max\":6,\"default\":0},\"width\":{\"type\":\"f32\",\"min\":0.08,\"max\":10,\"default\":1.4},\"height\":{\"type\":\"f32\",\"min\":0.08,\"max\":10,\"default\":1.8},\"offset\":{\"type\":\"vec3\",\"min\":-20,\"max\":20},\"orientation\":{\"type\":\"quat\"},\"wind\":{\"type\":\"vec3\",\"min\":-40,\"max\":40},\"climate\":{\"type\":\"vec3\",\"min\":-15,\"max\":15,\"default\":[0,0,3]},\"advection\":{\"type\":\"f32\",\"min\":0,\"max\":3,\"default\":1},\"pressure\":{\"type\":\"f32\",\"min\":0,\"max\":3,\"default\":1.18},\"skin\":{\"type\":\"f32\",\"min\":0,\"max\":0.45,\"default\":0.03},\"terrain\":{\"type\":\"bool\",\"default\":true},\"collideOwner\":{\"type\":\"bool\"},\"supports\":{\"type\":\"entity\",\"count\":2},\"friction\":{\"type\":\"f32\",\"min\":0,\"max\":1,\"default\":0.35},\"clearance\":{\"type\":\"f32\",\"min\":0.001,\"max\":0.25,\"default\":0.018},\"transfer\":{\"type\":\"f32\",\"min\":0,\"max\":1,\"default\":0},\"tint\":{\"type\":\"vec3\",\"min\":0,\"max\":1,\"default\":[0.14,0.31,0.44]},\"trim\":{\"type\":\"vec3\",\"min\":0,\"max\":1,\"default\":[0.84,0.55,0.22]}},\"Surface\":{\"active\":{\"type\":\"bool\",\"default\":true},\"authority\":{\"type\":\"bool\",\"default\":true},\"substeps\":{\"type\":\"u32\",\"min\":1,\"max\":64,\"default\":2},\"iterations\":{\"type\":\"u32\",\"min\":1,\"max\":64,\"default\":2},\"selfContact\":{\"type\":\"bool\",\"default\":false},\"continuous\":{\"type\":\"bool\",\"default\":false},\"sceneContact\":{\"type\":\"bool\",\"default\":false},\"contactBudget\":{\"type\":\"u32\",\"min\":1,\"max\":2147483647,\"default\":64},\"collisionGroup\":{\"type\":\"u32\",\"min\":1,\"max\":4294967295,\"default\":1},\"collisionMask\":{\"type\":\"u32\",\"min\":0,\"max\":4294967295,\"default\":4294967295},\"quality\":{\"type\":\"u32\",\"min\":0,\"max\":2,\"default\":0},\"teleport\":{\"type\":\"f32\",\"min\":0.01,\"max\":10000.0,\"default\":3},\"lift\":{\"type\":\"f32\",\"min\":-3,\"max\":3,\"default\":0},\"overlay\":{\"type\":\"u32\",\"min\":0,\"max\":5,\"default\":0},\"rebase\":{\"type\":\"vec3\"},\"returnImpulse\":{\"type\":\"f32\",\"min\":0,\"max\":1,\"default\":0}},\"MiniSurface\":{\"rest\":16,\"uv\":16,\"faces\":72,\"links\":80,\"hinges\":144,\"directions\":40},\"MiniTextile\":{\"fabric\":16,\"mass\":16,\"compliance\":40,\"bend\":36,\"grain\":40,\"region\":16,\"edgeGroup\":40},\"MiniRender\":{\"uv\":64,\"mapA\":64,\"faces\":64},\"MiniAnchors\":{\"ids\":4,\"targets\":4,\"spaces\":4,\"nodes\":4,\"parts\":4,\"assets\":4,\"meshWords\":32,\"modes\":4,\"auto\":4,\"params\":4,\"slots\":16,\"local\":16,\"normal\":16,\"weight\":16},\"MiniStitches\":{\"seam\":8,\"segment\":8,\"pairs\":16,\"compliance\":8,\"load\":8,\"duration\":8}}"
+
+priv const TOOLS_JSON: str = "{\"describe\":{\"description\":\"Inspect supported patterns, indexed mesh fields, material presets, attachment modes, edit syntax, solver limits and companion products.\",\"example\":{}},\"create\":{\"description\":\"Create a Cloth v1 recipe document. Specify preset banner, sheet, cape, curtain, net, sail or mesh.\",\"example\":{\"preset\":\"banner\",\"shape\":{\"width\":1.2,\"height\":1.8},\"fabric\":{\"wind\":[2,0,3]}}},\"edit\":{\"description\":\"Apply a JSON merge patch to the source document, recalculate geometry and refuse invalid changes.\",\"example\":{\"source\":{\"schema\":1,\"preset\":\"sail\"},\"patch\":{\"shape\":{\"breakLoad\":90},\"material\":{\"damping\":1.8}}}},\"validate\":{\"description\":\"Validate one editable source against the actual Cloth capacities and report physical mass, panel boundaries, seam counts, work, bind identities and control ranges.\",\"example\":{\"source\":{\"schema\":1,\"preset\":\"net\"}}},\"compile\":{\"description\":\"Derive the component records and the tables of stable IDs.\",\"example\":{\"source\":{\"schema\":1,\"preset\":\"sheet\",\"shape\":{\"columns\":2,\"rows\":2},\"compact\":\"auto\"}}},\"load\":{\"description\":\"Estimate steady pressure and tangential drag on a stationary rest mesh under a supplied world-space wind in m/s.\",\"example\":{\"source\":{\"schema\":1,\"preset\":\"sail\"},\"wind\":[0,0,8]}}}"
+
+// ============================================================================
+// Pure Cloth Cooker Helpers (1:1 port of `plugins/cloth/src/author.rs`)
+// ============================================================================
+
+priv fn cook_err(field: str, why: str) -> ClothError {
+    cloth_err("${field}: ${why}")
+}
+
+priv fn mat_bounds(prop: str) -> Option<(f64, f64)> {
+    if prop == "density"   { return .Some((0.01, 20.0)) }
+    if prop == "thickness" { return .Some((0.0001, 0.25)) }
+    if prop == "friction"  { return .Some((0.0, 1.0)) }
+    if prop == "damping"   { return .Some((0.0, 50.0)) }
+    if prop == "warp"      { return .Some((0.0, 25.0)) }
+    if prop == "weft"      { return .Some((0.0, 25.0)) }
+    if prop == "shear"     { return .Some((0.0, 25.0)) }
+    if prop == "bend"      { return .Some((0.0, 25.0)) }
+    if prop == "grain"     { return .Some((-360.0, 360.0)) }
+    .None
+}
+
+priv fn all_mat_names() -> [str; 9] {
+    ["density", "thickness", "friction", "damping", "warp", "weft", "shear", "bend", "grain"]
+}
+
+priv fn cook_check_fields(v: std.json.Value, path: str, allowed: [str]) fails { ClothError } {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok = false
+                for j in 0u64..allowed.len() {
+                    if allowed[j] == k { ok = true; break }
+                }
+                if !ok { fail cook_err("${path}.${k}", "unknown field") }
+            }
+        }
+        _ => fail cook_err(path, "expected an object")
+    }
+}
+
+priv fn cook_name(v: std.json.Value, path: str) -> str fails { ClothError } {
+    let .Some(s) = j_as_str(v) else { fail cook_err(path, "expected a nonempty label up to 128 UTF-8 bytes") }
+    let bytes: [u8] = s
+    if s.trim().is_empty() || bytes.len() > 128u64 {
+        fail cook_err(path, "expected a nonempty label up to 128 UTF-8 bytes")
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] < 32u8 || bytes[i] == 127u8 {
+            fail cook_err(path, "expected a nonempty label up to 128 UTF-8 bytes")
+        }
+    }
+    s
+}
+
+priv fn cook_scalar(v: std.json.Value, path: str, lo: f64, hi: f64) -> f64 fails { ClothError } {
+    let .Some(n) = j_as_f64(v) else { fail cook_err(path, "number outside ${lo}..${hi}") }
+    if !std.f64.is_finite(n) || n < lo || n > hi {
+        fail cook_err(path, "number outside ${lo}..${hi}")
+    }
+    n
+}
+
+priv fn cook_uint(v: std.json.Value, path: str, lo: u64, hi: u64) -> u64 fails { ClothError } {
+    let .Some(n) = j_as_u64(v) else { fail cook_err(path, "integer outside ${lo}..${hi}") }
+    if n < lo || n > hi { fail cook_err(path, "integer outside ${lo}..${hi}") }
+    n
+}
+
+priv fn cook_flag(v: std.json.Value, path: str) -> bool fails { ClothError } {
+    let .Some(b) = j_as_bool(v) else { fail cook_err(path, "expected a boolean") }
+    b
+}
+
+priv fn cook_numeric(v: std.json.Value, key: str, def: f64, lo: f64, hi: f64) -> f64 fails { ClothError } {
+    match jget(v, key) {
+        .Some(x) => cook_scalar(x, key, lo, hi)?
+        .None => def
+    }
+}
+
+priv fn cook_integer(v: std.json.Value, key: str, def: u64, lo: u64, hi: u64) -> u64 fails { ClothError } {
+    match jget(v, key) {
+        .Some(x) => cook_uint(x, key, lo, hi)?
+        .None => def
+    }
+}
+
+priv fn cook_option(v: std.json.Value, key: str, def: str) -> str fails { ClothError } {
+    match jget(v, key) {
+        .Some(x) => cook_name(x, key)?
+        .None => def.clone()
+    }
+}
+
+priv fn cook_vec2(v: std.json.Value, path: str, lo: f64, hi: f64) -> [f64; 2] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail cook_err(path, "expected 2..2 entries") }
+            [cook_scalar(items[0u64], path, lo, hi)?, cook_scalar(items[1u64], path, lo, hi)?]
+        }
+        _ => fail cook_err(path, "expected 2..2 entries")
+    }
+}
+
+priv fn cook_vec3(v: std.json.Value, path: str, lo: f64, hi: f64) -> [f64; 3] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail cook_err(path, "expected 3..3 entries") }
+            [
+                cook_scalar(items[0u64], path, lo, hi)?,
+                cook_scalar(items[1u64], path, lo, hi)?,
+                cook_scalar(items[2u64], path, lo, hi)?,
+            ]
+        }
+        _ => fail cook_err(path, "expected 3..3 entries")
+    }
+}
+
+priv fn cook_vec4(v: std.json.Value, path: str, lo: f64, hi: f64) -> [f64; 4] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail cook_err(path, "expected 4..4 entries") }
+            [
+                cook_scalar(items[0u64], path, lo, hi)?,
+                cook_scalar(items[1u64], path, lo, hi)?,
+                cook_scalar(items[2u64], path, lo, hi)?,
+                cook_scalar(items[3u64], path, lo, hi)?,
+            ]
+        }
+        _ => fail cook_err(path, "expected 4..4 entries")
+    }
+}
+
+priv fn cook_point(v: std.json.Value, path: str) -> [f64; 3] fails { ClothError } {
+    cook_vec3(v, path, -10_000.0, 10_000.0)?
+}
+
+priv fn pt_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]] }
+priv fn pt_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]] }
+priv fn pt_mul(v: [f64; 3], n: f64) -> [f64; 3] { [v[0u64] * n, v[1u64] * n, v[2u64] * n] }
+priv fn pt_dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] }
+priv fn pt_len(v: [f64; 3]) -> f64 { std.f64.sqrt(pt_dot(v, v)) }
+priv fn pt_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+priv fn cook_rotation(v_opt: Option<std.json.Value>) -> [f64; 4] fails { ClothError } {
+    let .Some(v) = v_opt else { return [0.0, 0.0, 0.0, 1.0] }
+    let q = cook_vec4(v, "orientation", -1.0, 1.0)?
+    let mag = std.f64.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+    if std.f64.abs(mag - 1.0) >= 0.0001 {
+        fail cook_err("orientation", "expected a unit XYZW quaternion")
+    }
+    q
+}
+
+priv fn pt_rotate(v: [f64; 3], q: [f64; 4]) -> [f64; 3] {
+    let u = [q[0u64], q[1u64], q[2u64]]
+    let c = pt_mul(pt_cross(u, v), 2.0)
+    pt_add(v, pt_add(pt_mul(c, q[3u64]), pt_cross(u, c)))
+}
+
+pub fn stable_token(label: str) -> u32 fails { ClothError } {
+    let id = fnv1a_32(label)
+    if id == 0u32 { fail cook_err(label, "name resolved to the reserved zero ID") }
+    id
+}
+
+priv fn allocate_token(mut ids: pe_codec.SortedMap<u32>, label: str) -> u32 fails { ClothError } {
+    let key = stable_token(label)?
+    for i in 0u64..ids.len() {
+        if ids.val_at_view(i) is .Some(v) {
+            if v == key { fail cook_err(label, "repeated name or stable key collision") }
+        }
+    }
+    let _ = ids.insert(label.clone(), key)
+    key
+}
+
+pub fn canonical_sha256(v: std.json.Value) -> str {
+    let encoded = jencode_ordered(v)
+    let bs: [u8] = encoded
+    pe_codec.sha256(bs)
+}
+
+priv fn overlay_obj(mut base: std.json.Value, doc: std.json.Value, key: str) fails { ClothError } {
+    let .Some(changes) = jget(doc, key) else { return }
+    match changes {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                jset(mut base, keys[i], jclone(values[i]))
+            }
+        }
+        _ => fail cook_err(key, "expected an object")
+    }
+}
+
+priv fn check_controls(data: std.json.Value, schema: std.json.Value, label: str) fails { ClothError } {
+    match data {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                let v = values[i]
+                let path = "${label}.${k}"
+                let .Some(rule) = jget(schema, k) else { fail cook_err(path, "unsupported control") }
+                let lo = match jget(rule, "min") { .Some(x) => j_as_f64(x) ?? -10_000.0, .None => -10_000.0 }
+                let hi = match jget(rule, "max") { .Some(x) => j_as_f64(x) ?? 10_000.0, .None => 10_000.0 }
+                let ty = match jget(rule, "type") { .Some(x) => j_as_str(x) ?? "", .None => "" }
+                if ty == "bool" {
+                    let _ = cook_flag(v, path)?
+                } else if ty == "vec3" {
+                    let _ = cook_vec3(v, path, lo, hi)?
+                } else if ty == "quat" {
+                    let _ = cook_rotation(.Some(jclone(v)))?
+                } else if ty == "entity" {
+                    let cnt = match jget(rule, "count") { .Some(x) => j_as_u64(x) ?? 1u64, .None => 1u64 }
+                    match v {
+                        .List { items } => {
+                            if items.len() != cnt { fail cook_err(path, "expected ${cnt}..${cnt} entries") }
+                            for ti in 0u64..items.len() {
+                                if !j_is_null(items[ti]) { let _ = cook_name(items[ti], path)? }
+                            }
+                        }
+                        _ => fail cook_err(path, "expected ${cnt}..${cnt} entries")
+                    }
+                } else if ty == "u32" {
+                    let lo_u = if lo > 0.0 { lo.to_u64() } else { 0u64 }
+                    let _ = cook_uint(v, path, lo_u, hi.to_u64())?
+                } else if ty == "f32" {
+                    let _ = cook_scalar(v, path, lo, hi)?
+                } else {
+                    fail cook_err(path, "unsupported field type")
+                }
+            }
+        }
+        _ => fail cook_err(label, "expected an object")
+    }
+}
+
+priv struct CookedPattern {
+    pub mesh: std.json.Value
+    pub fabric: std.json.Value
+    pub solver: std.json.Value
+    pub material: std.json.Value
+    pub attachments: std.json.Value
+}
+
+priv fn cook_sail_chain(pfx: str, v: u64) -> std.json.Value {
+    let cs = Vec.with_capacity<std.json.Value>(v + 1u64)
+    for idx in 0u64..=v { cs.push(jstr("${pfx}_${idx}")) }
+    jlist(move cs)
+}
+
+priv fn generate_pattern(
+    kind: str,
+    shape: std.json.Value,
+    u: u64,
+    v: u64,
+    width: f64,
+    height: f64,
+) -> (std.json.Value, std.json.Value) fails { ClothError } {
+    let halves: u64 = if kind == "sail" { 2u64 } else { 1u64 }
+    let n = (u + 1u64) * (v + 1u64) * halves
+    let net_sub: u64 = if kind == "net" { 8u64 } else { 0u64 }
+    let tris = 2u64 * u * v * halves - net_sub
+    if n > SAFE_MAX_COUNT || tris > SAFE_MAX_COUNT {
+        fail cook_err("shape", "requested ${n} vertices and ${tris} triangles exceed safe integer capacity")
+    }
+    let folds = cook_integer(shape, "folds", 3u64, 1u64, 24u64)?
+    let depth = cook_numeric(shape, "depth", 0.095, 0.0, 2.0)?
+    let flare = cook_numeric(shape, "flare", 0.71, 0.0, 6.0)?
+    let trail = cook_numeric(shape, "trail", 0.32, -2.0, 2.0)?
+    let camber = cook_numeric(shape, "camber", 0.14, -2.0, 2.0)?
+
+    let positions = Vec.new<std.json.Value>()
+    let ids = Vec.new<std.json.Value>()
+    let uv = Vec.new<std.json.Value>()
+    let faces = Vec.new<std.json.Value>()
+    let panels = Vec.new<std.json.Value>()
+    let top = Vec.new<std.json.Value>()
+    let hem = Vec.new<std.json.Value>()
+
+    let ticks_net: [f64; 6] = [0.0, 0.05, 0.45, 0.55, 0.95, 1.0]
+
+    for side in 0u64..halves {
+        let prefix = if halves == 1u64 { "" } else if side == 0u64 { "p" } else { "s" }
+        let panel_name = if kind == "sail" {
+            if side == 0u64 { "port" } else { "starboard" }
+        } else if kind == "net" { "net" } else { "panel" }
+
+        for j in 0u64..=v {
+            for i in 0u64..=u {
+                let a = positions.len()
+                let b = a + u + 1u64
+                let x = i.to_f64() / u.to_f64()
+                let y = j.to_f64() / v.to_f64()
+                let tex = [x, 1.0 - y]
+                let p = if kind == "sail" {
+                    let edge = 0.69 + 0.08 * std.f64.sin(y * COOK_PI * 1.5)
+                    let sx = if side == 0u64 { edge * x - 0.5 } else { edge + (1.0 - edge) * x - 0.5 }
+                    tex = [sx + 0.5, y]
+                    [sx * width, -height * y, camber * (1.0 - 4.0 * sx * sx)]
+                } else if kind == "curtain" {
+                    [(x - 0.5) * width, -height * y, depth * std.f64.sin(x * 2.0 * folds.to_f64() * COOK_PI)]
+                } else if kind == "cape" {
+                    tex = [x, y]
+                    let bx = 2.0 * x - 1.0
+                    [
+                        (x - 0.5) * (width + flare * y),
+                        -height * y + 0.057 * y * y * std.f64.sin(3.0 * COOK_PI * x),
+                        trail * y * y - 0.07 * bx * bx + 0.047 * std.f64.sin(5.0 * COOK_PI * x),
+                    ]
+                } else if kind == "net" {
+                    [width * (ticks_net[i] - 0.5), -height * ticks_net[j], 0.0]
+                } else {
+                    [(x - 0.5) * width, -height * y, 0.0]
+                }
+                let label = "${prefix}${i}_${j}"
+                if j == 0u64 { top.push(jstr(label)) }
+                if j == v && i < u {
+                    let pair_v = Vec.with_capacity<std.json.Value>(2u64)
+                    pair_v.push(jstr(label))
+                    let next_i = i + 1u64
+                    pair_v.push(jstr("${prefix}${next_i}_${j}"))
+                    hem.push(jlist(move pair_v))
+                }
+                ids.push(jstr(label))
+                positions.push(jvec3_f64(p))
+                uv.push(jvec2_f64(tex))
+                let skip_net = kind == "net" && (i == 1u64 || i == 3u64) && (j == 1u64 || j == 3u64)
+                if i < u && j < v && !skip_net {
+                    let t1 = Vec.with_capacity<std.json.Value>(3u64)
+                    t1.push(ju64(a)); t1.push(ju64(b)); t1.push(ju64(a + 1u64))
+                    let t2 = Vec.with_capacity<std.json.Value>(3u64)
+                    t2.push(ju64(a + 1u64)); t2.push(ju64(b)); t2.push(ju64(b + 1u64))
+                    faces.push(jlist(move t1))
+                    faces.push(jlist(move t2))
+                    panels.push(jstr(panel_name))
+                    panels.push(jstr(panel_name))
+                }
+            }
+        }
+    }
+
+    let raw = JObj.new()
+    raw.put("positions", jlist(move positions))
+    raw.put("ids", jlist(move ids))
+    raw.put("uv", jlist(move uv))
+    raw.put("triangles", jlist(move faces))
+    raw.put("panels", jlist(move panels))
+
+    if kind == "sail" {
+        let tension = cook_numeric(shape, "tension", 0.018, 0.0, 1.0)?
+        let load = cook_numeric(shape, "breakLoad", 72.0, 0.0, 50_000.0)?
+        let duration = cook_integer(shape, "duration", 3u64, 1u64, 65535u64)?
+        let grps = JObj.new()
+        grps.put("port", cook_sail_chain("p0", v))
+        grps.put("starboard", cook_sail_chain("s${u}", v))
+        grps.put("yard", jlist(move top))
+        raw.put("groups", grps.build())
+        raw.put("edgeGroups", jobj_empty())
+
+        let seam = JObj.new()
+        seam.put("id", jstr("curved"))
+        seam.put("left", cook_sail_chain("p${u}", v))
+        seam.put("right", cook_sail_chain("s0", v))
+        seam.put("breakLoad", jf64(load))
+        seam.put("duration", ju64(duration))
+        let seams = Vec.new<std.json.Value>()
+        seams.push(seam.build())
+        raw.put("seams", jlist(move seams))
+
+        let a1 = JObj.new()
+        a1.put("id", jstr("yard")); a1.put("group", jstr("yard")); a1.put("transfer", jstr("script"))
+        let v_p = Vec.new<std.json.Value>(); v_p.push(jstr("p0_${v}"))
+        let a2 = JObj.new()
+        a2.put("id", jstr("clewPort")); a2.put("vertices", jlist(move v_p))
+        a2.put("local", jvec3_f64([-width / 2.0 - tension, -height, 0.0]))
+        a2.put("transfer", jstr("script"))
+        let v_s = Vec.new<std.json.Value>(); v_s.push(jstr("s${u}_${v}"))
+        let a3 = JObj.new()
+        a3.put("id", jstr("clewStarboard")); a3.put("vertices", jlist(move v_s))
+        a3.put("local", jvec3_f64([width / 2.0 + tension, -height, 0.0]))
+        a3.put("transfer", jstr("script"))
+        let anchors = Vec.with_capacity<std.json.Value>(3u64)
+        anchors.push(a1.build()); anchors.push(a2.build()); anchors.push(a3.build())
+        return (raw.build(), jlist(move anchors))
+    }
+
+    let grps = JObj.new()
+    let top_clone = Vec.with_capacity<std.json.Value>(top.len())
+    for i in 0u64..top.len() { top_clone.push(jclone(top[i])) }
+    grps.put("rail", jlist(move top_clone))
+    raw.put("groups", grps.build())
+    let egrps = JObj.new()
+    egrps.put("hem", jlist(move hem))
+    raw.put("edgeGroups", egrps.build())
+
+    if kind == "cape" {
+        let collar_vs = Vec.new<std.json.Value>()
+        for i in 1u64..top.len() { collar_vs.push(jclone(top[i])) }
+        let clasp_vs = Vec.new<std.json.Value>()
+        if !top.is_empty() { clasp_vs.push(jclone(top[0u64])) }
+        let a1 = JObj.new(); a1.put("id", jstr("collar")); a1.put("vertices", jlist(move collar_vs))
+        let a2 = JObj.new(); a2.put("id", jstr("clasp")); a2.put("vertices", jlist(move clasp_vs))
+        let anchors = Vec.with_capacity<std.json.Value>(2u64)
+        anchors.push(a1.build()); anchors.push(a2.build())
+        return (raw.build(), jlist(move anchors))
+    }
+
+    let label = if kind == "net" { "rope" } else if kind == "banner" { "head" } else { "rail" }
+    let a1 = JObj.new()
+    a1.put("id", jstr(label))
+    a1.put("group", jstr("rail"))
+    let anchors = Vec.new<std.json.Value>()
+    anchors.push(a1.build())
+    (raw.build(), jlist(move anchors))
+}
+
+priv fn build_pattern(doc: std.json.Value, contract: std.json.Value) -> CookedPattern fails { ClothError } {
+    let top_allowed: [str; 11] = [
+        "schema", "preset", "shape", "material", "fabric", "solver",
+        "attachments", "rig", "mesh", "maps", "compact",
+    ]
+    cook_check_fields(doc, "source", top_allowed)?
+    let schema_ok = match jget(doc, "schema") {
+        .Some(v) => j_as_u64(v) == .Some(1u64)
+        .None => false
+    }
+    if !schema_ok { fail cook_err("schema", "expected Cloth document version 1") }
+    let kind = cook_name(jget(doc, "preset") ?? jnull(), "preset")?
+
+    let shape = jobj_empty()
+    overlay_obj(mut shape, doc, "shape")?
+    let solver = jobj_empty()
+
+    let columns: u64 = 0u64
+    let rows: u64 = 0u64
+    let width: f64 = 1.0
+    let height: f64 = 1.0
+    let material = jobj_empty()
+    let fabric = jobj_empty()
+
+    if kind == "sheet" {
+        columns = 5u64; rows = 5u64; width = 1.0; height = 1.0
+        jset(mut material, "preset", jstr("cotton"))
+        jset(mut fabric, "terrain", jbool(false))
+        let z3 = Vec.with_capacity<std.json.Value>(3u64)
+        z3.push(ji32(0i32)); z3.push(ji32(0i32)); z3.push(ji32(0i32))
+        jset(mut fabric, "climate", jlist(move z3))
+    } else if kind == "banner" {
+        columns = 3u64; rows = 4u64; width = 1.15; height = 1.6
+        jset(mut material, "preset", jstr("linen"))
+        jset(mut fabric, "motif", ju32(1u32))
+        jset(mut fabric, "tint", jvec3_f64([0.75, 0.012, 0.037]))
+        jset(mut fabric, "trim", jvec3_f64([0.96, 0.62, 0.18]))
+        let z3 = Vec.with_capacity<std.json.Value>(3u64)
+        z3.push(ji32(0i32)); z3.push(ji32(0i32)); z3.push(ji32(0i32))
+        jset(mut fabric, "climate", jlist(move z3))
+        let w3 = Vec.with_capacity<std.json.Value>(3u64)
+        w3.push(jf64(1.25)); w3.push(ji32(0i32)); w3.push(jf64(2.5))
+        jset(mut fabric, "wind", jlist(move w3))
+        jset(mut fabric, "terrain", jbool(false))
+    } else if kind == "curtain" {
+        columns = 7u64; rows = 3u64; width = 1.7; height = 2.45
+        jset(mut material, "preset", jstr("silk"))
+        jset(mut fabric, "tint", jvec3_f64([0.18, 0.15, 0.54]))
+        let c3 = Vec.with_capacity<std.json.Value>(3u64)
+        c3.push(ji32(0i32)); c3.push(ji32(0i32)); c3.push(jf64(0.5))
+        jset(mut fabric, "climate", jlist(move c3))
+    } else if kind == "cape" {
+        jset(mut solver, "continuous", jbool(true))
+        columns = 6u64; rows = 6u64; width = 0.78; height = 1.82
+        jset(mut material, "preset", jstr("wool"))
+        jset(mut material, "density", jf64(0.34))
+        jset(mut material, "thickness", jf64(0.058))
+        jset(mut material, "bend", jf64(0.18))
+        jset(mut fabric, "kind", ju32(1u32))
+        jset(mut fabric, "motif", ju32(1u32))
+        let o3 = Vec.with_capacity<std.json.Value>(3u64)
+        o3.push(ji32(0i32)); o3.push(jf64(0.598)); o3.push(jf64(0.38))
+        jset(mut fabric, "offset", jlist(move o3))
+        jset(mut fabric, "collideOwner", jbool(true))
+        jset(mut fabric, "terrain", jbool(false))
+        jset(mut fabric, "tint", jvec3_f64([0.48, 0.022, 0.036]))
+        jset(mut fabric, "trim", jvec3_f64([0.94, 0.58, 0.16]))
+        let c3 = Vec.with_capacity<std.json.Value>(3u64)
+        c3.push(ji32(0i32)); c3.push(ji32(0i32)); c3.push(jf64(1.5))
+        jset(mut fabric, "climate", jlist(move c3))
+    } else if kind == "sail" {
+        columns = 2u64; rows = 8u64; width = 3.15; height = 2.5
+        jset(mut material, "preset", jstr("canvas"))
+        jset(mut material, "density", jf64(0.66))
+        jset(mut material, "damping", jf64(2.4))
+        jset(mut material, "bend", jf64(0.22))
+        jset(mut fabric, "kind", ju32(2u32))
+        jset(mut fabric, "motif", ju32(2u32))
+        jset(mut fabric, "tint", jvec3_f64([0.85, 0.72, 0.49]))
+        jset(mut fabric, "trim", jvec3_f64([0.032, 0.12, 0.16]))
+        let c3 = Vec.with_capacity<std.json.Value>(3u64)
+        c3.push(ji32(0i32)); c3.push(ji32(0i32)); c3.push(jf64(1.5))
+        jset(mut fabric, "climate", jlist(move c3))
+        jset(mut fabric, "terrain", jbool(false))
+    } else if kind == "net" {
+        jset(mut solver, "continuous", jbool(true))
+        columns = 5u64; rows = 5u64; width = 1.0; height = 1.0
+        jset(mut material, "preset", jstr("elastic"))
+        let z3 = Vec.with_capacity<std.json.Value>(3u64)
+        z3.push(ji32(0i32)); z3.push(ji32(0i32)); z3.push(ji32(0i32))
+        jset(mut fabric, "climate", jlist(move z3))
+        jset(mut fabric, "terrain", jbool(false))
+    } else if kind == "mesh" {
+        jset(mut material, "preset", jstr("cotton"))
+    } else {
+        fail cook_err("preset", "choose sheet, banner, cape, curtain, net, sail or mesh")
+    }
+
+    let allowed = Vec.new<str>()
+    if kind != "mesh" {
+        allowed.push("width"); allowed.push("height")
+        if kind != "net" { allowed.push("columns"); allowed.push("rows") }
+    }
+    if kind == "sail" {
+        allowed.push("breakLoad"); allowed.push("duration"); allowed.push("camber"); allowed.push("tension")
+    } else if kind == "curtain" {
+        allowed.push("folds"); allowed.push("depth")
+    } else if kind == "cape" {
+        allowed.push("flare"); allowed.push("trail")
+    }
+    cook_check_fields(shape, "shape", allowed.view_of())?
+
+    let (mesh, attachments) = if kind == "mesh" {
+        let .Some(data) = jget(doc, "mesh") else {
+            fail cook_err("mesh", "expected an indexed rest surface")
+        }
+        let empty_att = Vec.new<std.json.Value>()
+        (move data, jlist(move empty_att))
+    } else {
+        if jhas(doc, "mesh") { fail cook_err("mesh", "use preset mesh for an indexed source") }
+        let u = cook_integer(shape, "columns", columns, 1u64, SAFE_MAX_COUNT)?
+        let v = cook_integer(shape, "rows", rows, 1u64, SAFE_MAX_COUNT)?
+        let w = cook_numeric(shape, "width", width, 0.08, 10.0)?
+        let h = cook_numeric(shape, "height", height, 0.08, 10.0)?
+        jset(mut fabric, "width", jf64(w))
+        jset(mut fabric, "height", jf64(h))
+        generate_pattern(kind, shape, u, v, w, h)?
+    }
+
+    if jget(doc, "attachments") is .Some(list) {
+        attachments = move list
+    }
+    if jget(doc, "material") is .Some(dm) {
+        if jget(dm, "preset") is .Some(dp) {
+            let cur_p = jget(material, "preset") ?? jnull()
+            if j_as_str(dp) != j_as_str(cur_p) {
+                material = jobj_empty()
+            }
+        }
+    }
+    overlay_obj(mut material, doc, "material")?
+    overlay_obj(mut solver, doc, "solver")?
+    if kind != "mesh" {
+        if jget(doc, "fabric") is .Some(df) {
+            if jhas(df, "width") || jhas(df, "height") {
+                fail cook_err("fabric", "set pattern dimensions in shape.width and shape.height")
+            }
+        }
+    }
+    overlay_obj(mut fabric, doc, "fabric")?
+    check_controls(solver, jget(contract, "Surface") ?? jobj_empty(), "solver")?
+    check_controls(fabric, jget(contract, "Fabric") ?? jobj_empty(), "fabric")?
+    CookedPattern { mesh, fabric, solver, material, attachments }
+}
+
+// ============================================================================
+// Mesh, Material, Anchor, Budget, Records & Load Cooking
+// ============================================================================
+
+priv struct CookedWeightMap {
+    pub indices: Vec<u64>
+    pub weights: Vec<f64>
+}
+
+priv fn CookedWeightMap.new() -> CookedWeightMap {
+    CookedWeightMap { indices: Vec.new<u64>(), weights: Vec.new<f64>() }
+}
+
+priv fn CookedWeightMap.insert(mut m: CookedWeightMap, idx: u64, w: f64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = m.indices.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.indices[mid] < idx { lo = mid + 1u64 }
+        else if m.indices[mid] > idx { hi = mid }
+        else { m.weights[mid] = w; return true }
+    }
+    let ni = Vec.with_capacity<u64>(m.indices.len() + 1u64)
+    let nw = Vec.with_capacity<f64>(m.weights.len() + 1u64)
+    for i in 0u64..lo { ni.push(m.indices[i]); nw.push(m.weights[i]) }
+    ni.push(idx); nw.push(w)
+    for i in lo..m.indices.len() { ni.push(m.indices[i]); nw.push(m.weights[i]) }
+    m.indices = move ni
+    m.weights = move nw
+    false
+}
+
+priv fn CookedWeightMap.get(m: CookedWeightMap, idx: u64) -> Option<f64> {
+    let lo: u64 = 0u64
+    let hi: u64 = m.indices.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.indices[mid] < idx { lo = mid + 1u64 }
+        else if m.indices[mid] > idx { hi = mid }
+        else { return .Some(m.weights[mid]) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct SideEntry {
+    pub lo: u64
+    pub hi: u64
+    pub count: u64
+    pub p0: u64
+    pub q0: u64
+    pub f0: u64
+    pub p1: u64
+    pub q1: u64
+    pub f1: u64
+}
+
+priv fn add_side_entry(mut sides: Vec<SideEntry>, v: u64, w: u64, face: u64, path: str) fails { ClothError } {
+    let lo = if v < w { v } else { w }
+    let hi = if v < w { w } else { v }
+    let l: u64 = 0u64
+    let r: u64 = sides.len()
+    while l < r {
+        let mid = l + (r - l) / 2u64
+        let e = sides[mid]
+        if e.lo < lo || (e.lo == lo && e.hi < hi) { l = mid + 1u64 }
+        else if e.lo > lo || e.hi > hi { r = mid }
+        else {
+            if e.count >= 2u64 { fail cook_err(path, "non-manifold edge") }
+            sides[mid].p1 = v
+            sides[mid].q1 = w
+            sides[mid].f1 = face
+            sides[mid].count = 2u64
+            return
+        }
+    }
+    let next = Vec.with_capacity<SideEntry>(sides.len() + 1u64)
+    for i in 0u64..l { next.push(sides[i]) }
+    next.push(SideEntry { lo, hi, count: 1u64, p0: v, q0: w, f0: face, p1: 0u64, q1: 0u64, f1: 0u64 })
+    for i in l..sides.len() { next.push(sides[i]) }
+    sides = move next
+}
+
+priv fn find_side_entry(sides: [SideEntry], v: u64, w: u64) -> Option<u64> {
+    let lo = if v < w { v } else { w }
+    let hi = if v < w { w } else { v }
+    let l: u64 = 0u64
+    let r: u64 = sides.len()
+    while l < r {
+        let mid = l + (r - l) / 2u64
+        let e = sides[mid]
+        if e.lo < lo || (e.lo == lo && e.hi < hi) { l = mid + 1u64 }
+        else if e.lo > lo || e.hi > hi { r = mid }
+        else { return .Some(mid) }
+    }
+    .None
+}
+
+priv struct CookedMesh {
+    pub xyz: Vec<[f64; 3]>
+    pub labels: Vec<str>
+    pub index: pe_codec.SortedMap<u64>
+    pub faces: Vec<[u64; 3]>
+    pub links: Vec<[u64; 2]>
+    pub hinges: Vec<[u64; 4]>
+    pub areas: Vec<f64>
+    pub groups: pe_codec.SortedMap<CookedWeightMap>
+    pub edge_groups: pe_codec.SortedMap<Vec<u64>>
+    pub names: std.json.Value
+    pub surface: std.json.Value
+    pub render: std.json.Value
+    pub stitches: std.json.Value
+    pub diagnostics: std.json.Value
+}
+
+priv fn cook_label_str(v: std.json.Value, path: str) -> str fails { ClothError } {
+    if j_as_u64(v) is .Some(x) { return "${x}" }
+    cook_name(v, path)?
+}
+
+priv fn cook_parse_ids(raw: std.json.Value, key: str, n: u64, unique: bool) -> Vec<str> fails { ClothError } {
+    let .Some(list) = jget(raw, key) else {
+        let out = Vec.with_capacity<str>(n)
+        for i in 0u64..n {
+            if key == "panels" { out.push("panel") } else { out.push("${i}") }
+        }
+        return out
+    }
+    match list {
+        .List { items } => {
+            if items.len() != n { fail cook_err(key, "expected ${n}..${n} entries") }
+            let out = Vec.with_capacity<str>(n)
+            let seen = pe_codec.SortedMap.new<bool>()
+            for i in 0u64..n {
+                let s = cook_label_str(items[i], key)?
+                if unique && seen.contains(s) { fail cook_err(key, "duplicate ID") }
+                if unique { let _ = seen.insert(s.clone(), true) }
+                out.push(move s)
+            }
+            out
+        }
+        _ => fail cook_err(key, "expected ${n}..${n} entries")
+    }
+}
+
+priv fn cook_lookup_vertex(index: pe_codec.SortedMap<u64>, v: std.json.Value) -> u64 fails { ClothError } {
+    let id = cook_label_str(v, "vertex")?
+    let .Some(idx) = index.get_view(id) else { fail cook_err("vertex", "unknown ID ${id}") }
+    idx
+}
+
+priv fn cook_parse_chain(index: pe_codec.SortedMap<u64>, data: std.json.Value, path: str) -> Vec<u64> fails { ClothError } {
+    match data {
+        .List { items } => {
+            if items.len() < 1u64 || items.len() > index.len() {
+                fail cook_err(path, "expected 1..${index.len()} entries")
+            }
+            let out = Vec.with_capacity<u64>(items.len())
+            for i in 0u64..items.len() { out.push(cook_lookup_vertex(index, items[i])?) }
+            out
+        }
+        _ => fail cook_err(path, "expected 1..${index.len()} entries")
+    }
+}
+
+priv fn cook_parse_weights(index: pe_codec.SortedMap<u64>, raw: std.json.Value, path: str) -> CookedWeightMap fails { ClothError } {
+    let selected = CookedWeightMap.new()
+    match raw {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if n > index.len() { fail cook_err(path, "too many weights") }
+            for i in 0u64..n {
+                let id = keys[i]
+                let .Some(vi) = index.get_view(id) else { fail cook_err(path, "missing vertex ${id}") }
+                let w = cook_scalar(values[i], path, 0.0, 1.0)?
+                if w > 0.0 { let _ = selected.insert(vi, w) }
+            }
+        }
+        _ => {
+            let chain = cook_parse_chain(index, raw, path)?
+            for i in 0u64..chain.len() {
+                if selected.insert(chain[i], 1.0) { fail cook_err(path, "duplicate selected vertex") }
+            }
+        }
+    }
+    if selected.indices.is_empty() { fail cook_err(path, "empty selection") }
+    selected
+}
+
+priv fn cook_mesh(raw: std.json.Value) -> CookedMesh fails { ClothError } {
+    let mesh_allowed: [str; 10] = [
+        "positions", "triangles", "ids", "faceIds", "uv",
+        "cornerUV", "groups", "edgeGroups", "seams", "panels",
+    ]
+    cook_check_fields(raw, "mesh", mesh_allowed)?
+
+    let xyz = Vec.new<[f64; 3]>()
+    match jget(raw, "positions") ?? jnull() {
+        .List { items } => {
+            if items.len() < 3u64 || items.len() > SAFE_MAX_COUNT {
+                fail cook_err("mesh.positions", "expected 3..${SAFE_MAX_COUNT} entries")
+            }
+            for i in 0u64..items.len() { xyz.push(cook_point(items[i], "mesh.positions")?) }
+        }
+        _ => fail cook_err("mesh.positions", "expected 3..${SAFE_MAX_COUNT} entries")
+    }
+    let n = xyz.len()
+
+    let tri_items = match jget(raw, "triangles") ?? jnull() {
+        .List { items } => {
+            if items.len() < 1u64 || items.len() > SAFE_MAX_COUNT {
+                fail cook_err("mesh.triangles", "expected 1..${SAFE_MAX_COUNT} entries")
+            }
+            let copy = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { copy.push(jclone(items[i])) }
+            move copy
+        }
+        _ => fail cook_err("mesh.triangles", "expected 1..${SAFE_MAX_COUNT} entries")
+    }
+    let tri_n = tri_items.len()
+    let labels = cook_parse_ids(raw, "ids", n, true)?
+    let index = pe_codec.SortedMap.with_capacity<u64>(n)
+    for i in 0u64..n { let _ = index.insert(labels[i].clone(), i) }
+    let panels = cook_parse_ids(raw, "panels", tri_n, false)?
+    let face_ids = cook_parse_ids(raw, "faceIds", tri_n, true)?
+
+    let names = JObj.new()
+    let nodes_obj = JObj.new()
+    for i in 0u64..index.len() {
+        if index.key_at(i) is .Some(k) && index.val_at_view(i) is .Some(v) {
+            nodes_obj.put(k.to_owned(), ju64(v))
+        }
+    }
+    names.put("nodes", nodes_obj.build())
+    names.put("faces", jstr_slice(face_ids.view_of()))
+
+    let panel_ids = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..panels.len() {
+        if !panel_ids.contains(panels[i]) { let _ = allocate_token(mut panel_ids, panels[i])? }
+    }
+    let pids_obj = JObj.new()
+    for i in 0u64..panel_ids.len() {
+        if panel_ids.key_at(i) is .Some(k) && panel_ids.val_at_view(i) is .Some(v) {
+            pids_obj.put(k.to_owned(), ju32(v))
+        }
+    }
+    names.put("panels", pids_obj.build())
+
+    let has_uv = jhas(raw, "uv")
+    let uv_items = Vec.new<std.json.Value>()
+    if has_uv {
+        match jget(raw, "uv") ?? jnull() {
+            .List { items } => {
+                if items.len() != n { fail cook_err("mesh.uv", "expected ${n}..${n} entries") }
+                for i in 0u64..n { uv_items.push(jclone(items[i])) }
+            }
+            _ => fail cook_err("mesh.uv", "expected ${n}..${n} entries")
+        }
+    }
+    let has_cuv = jhas(raw, "cornerUV")
+    let cuv_items = Vec.new<std.json.Value>()
+    if has_cuv {
+        match jget(raw, "cornerUV") ?? jnull() {
+            .List { items } => {
+                if items.len() != tri_n { fail cook_err("mesh.cornerUV", "expected ${tri_n}..${tri_n} entries") }
+                for i in 0u64..tri_n { cuv_items.push(jclone(items[i])) }
+            }
+            _ => fail cook_err("mesh.cornerUV", "expected ${tri_n}..${tri_n} entries")
+        }
+    }
+
+    let faces = Vec.with_capacity<[u64; 3]>(tri_n)
+    let areas = Vec.with_capacity<f64>(tri_n)
+    let seen_faces = pe_codec.SortedMap.new<bool>()
+    let sides = Vec.new<SideEntry>()
+    let incident = Vec.new<Vec<u64>>()
+    for _ in 0u64..n { incident.push(Vec.new<u64>()) }
+    let uv = Vec.filled<[f64; 2]>(n, [0.0, 0.0])
+    let first = Vec.filled<[f64; 4]>(n, [0.0, 0.0, 0.0, 0.0])
+    let missing_uv = Vec.filled<bool>(n, false)
+    let split_uv = Vec.filled<bool>(n, false)
+    let views = pe_codec.SortedMap.new<u64>()
+    let mapping = Vec.new<[f64; 4]>()
+    let texcoords = Vec.new<[f64; 2]>()
+    let render_sources = Vec.new<str>()
+    let render_faces = Vec.new<u32>()
+    let render_indices = Vec.new<u32>()
+    let all_uv = Vec.with_capacity<[[f64; 2]; 3]>(tri_n)
+
+    for i in 0u64..tri_n {
+        let path = "mesh.triangles[${i}]"
+        let t: [u64; 3] = [0u64, 0u64, 0u64]
+        match tri_items[i] {
+            .List { items } => {
+                if items.len() != 3u64 { fail cook_err(path, "expected 3..3 entries") }
+                for k in 0u64..3u64 { t[k] = cook_uint(items[k], path, 0u64, n - 1u64)? }
+            }
+            _ => fail cook_err(path, "expected 3..3 entries")
+        }
+        // Sort triangle key for duplicate check
+        let k0 = t[0u64]; let k1 = t[1u64]; let k2 = t[2u64]
+        if k0 > k1 { let tmp = k0; k0 = k1; k1 = tmp }
+        if k1 > k2 { let tmp = k1; k1 = k2; k2 = tmp }
+        if k0 > k1 { let tmp = k0; k0 = k1; k1 = tmp }
+        let fkey = "${k0},${k1},${k2}"
+        if seen_faces.contains(fkey) { fail cook_err(path, "duplicate face") }
+        let _ = seen_faces.insert(move fkey, true)
+
+        let a = t[0u64]; let b = t[1u64]; let c = t[2u64]
+        let area = pt_len(pt_cross(pt_sub(xyz[b], xyz[a]), pt_sub(xyz[c], xyz[a]))) * 0.5
+        let pa = [xyz[a][0u64].to_f32().to_f64(), xyz[a][1u64].to_f32().to_f64(), xyz[a][2u64].to_f32().to_f64()]
+        let pb = [xyz[b][0u64].to_f32().to_f64(), xyz[b][1u64].to_f32().to_f64(), xyz[b][2u64].to_f32().to_f64()]
+        let pc = [xyz[c][0u64].to_f32().to_f64(), xyz[c][1u64].to_f32().to_f64(), xyz[c][2u64].to_f32().to_f64()]
+        if area < 3.0e-10 || pt_len(pt_cross(pt_sub(pb, pa), pt_sub(pc, pa))) < 6.0e-10 {
+            fail cook_err(path, "degenerate triangle at live precision")
+        }
+        areas.push(area)
+        faces.push(t)
+
+        let corner: [[f64; 2]; 3] = [[0.0f64, 0.0f64]; 3]
+        let packed_face: u32 = 0u32
+        let row_cuv = Vec.new<std.json.Value>()
+        if has_cuv {
+            match cuv_items[i] {
+                .List { items } => {
+                    if items.len() != 3u64 { fail cook_err("mesh.cornerUV", "expected 3..3 entries") }
+                    for k in 0u64..3u64 { row_cuv.push(jclone(items[k])) }
+                }
+                _ => fail cook_err("mesh.cornerUV", "expected 3..3 entries")
+            }
+        }
+        for k in 0u64..3u64 {
+            let v = t[k]
+            let w = t[(k + 1u64) % 3u64]
+            let pv = [xyz[v][0u64].to_f32().to_f64(), xyz[v][1u64].to_f32().to_f64(), xyz[v][2u64].to_f32().to_f64()]
+            let pw = [xyz[w][0u64].to_f32().to_f64(), xyz[w][1u64].to_f32().to_f64(), xyz[w][2u64].to_f32().to_f64()]
+            if pt_len(pt_sub(pv, pw)) < 1.0e-7 { fail cook_err(path, "collapsed edge at live precision") }
+            add_side_entry(mut sides, v, w, i, path)?
+
+            let tex_val = if has_cuv && !j_is_null(row_cuv[k]) {
+                jclone(row_cuv[k])
+            } else if has_uv {
+                jclone(uv_items[v])
+            } else {
+                jnull()
+            }
+            let coords: [f64; 2] = if !j_is_null(tex_val) {
+                cook_vec2(tex_val, "mesh.uv", -10_000.0, 10_000.0)?
+            } else {
+                missing_uv[v] = true
+                [0.0f64, 0.0f64]
+            }
+            corner[k] = coords
+            if incident[v].is_empty() {
+                first[v] = [i.to_f64(), if k == 1u64 { 1.0 } else { 0.0 }, if k == 2u64 { 1.0 } else { 0.0 }, 0.0]
+                uv[v] = coords
+            } else {
+                if panels[incident[v][0u64]] != panels[i] {
+                    fail cook_err(path, "a physical node spans different panels")
+                }
+                if uv[v][0u64] != coords[0u64] || uv[v][1u64] != coords[1u64] { split_uv[v] = true }
+            }
+            incident[v].push(i)
+            let bx = if coords[0u64] == 0.0 { 0u64 } else { std.f64.to_bits(coords[0u64]) }
+            let by = if coords[1u64] == 0.0 { 0u64 } else { std.f64.to_bits(coords[1u64]) }
+            let vkey = "${v}:${bx}:${by}"
+            let rid = match views.get_cloned(vkey) {
+                .Some(id_ref) => id_ref
+                .None => {
+                    texcoords.push(coords)
+                    mapping.push(first[v])
+                    render_sources.push(labels[v].clone())
+                    let nid = mapping.len() - 1u64
+                    let _ = views.insert(move vkey, nid)
+                    nid
+                }
+            }
+            render_indices.push(rid.to_u32())
+            packed_face = packed_face | ((rid.to_u32() & 1023u32) << (10u32 * k.to_u32()))
+        }
+        all_uv.push(corner)
+        render_faces.push(packed_face)
+    }
+
+    if sides.len() > SAFE_MAX_COUNT { fail cook_err("mesh.links", "physical edge count exceeds safe capacity") }
+    if mapping.len() > SAFE_MAX_COUNT { fail cook_err("mesh.render", "render vertex count exceeds safe capacity") }
+
+    // Sort `sides` by ascending `(lo, hi)` matching Rust `BTreeMap<[usize; 2], ...>` iteration order!
+    let sn = sides.len()
+    let s_i: u64 = 1u64
+    while s_i < sn {
+        let s_j: u64 = s_i
+        while s_j > 0u64 {
+            let prev = sides[s_j - 1u64]
+            let curr = sides[s_j]
+            let gt = prev.lo > curr.lo || (prev.lo == curr.lo && prev.hi > curr.hi)
+            if gt {
+                sides.swap(s_j - 1u64, s_j)
+                s_j -= 1u64
+            } else {
+                break
+            }
+        }
+        s_i += 1u64
+    }
+
+    let links = Vec.with_capacity<[u64; 2]>(sides.len())
+    let hinges = Vec.new<[u64; 4]>()
+    let rim_from = Vec.filled<i64>(n, -1i64)
+    let rim_count: u64 = 0u64
+    let fallback = Vec.new<std.json.Value>()
+    let directions = Vec.with_capacity<[f64; 2]>(sides.len())
+
+    for si in 0u64..sides.len() {
+        let s = sides[si]
+        let a = s.lo; let b = s.hi
+        let p = s.p0; let q = s.q0; let face = s.f0
+        if s.count == 1u64 {
+            if rim_from[p] >= 0i64 { fail cook_err(labels[p], "branching non-manifold rim") }
+            rim_from[p] = q.to_i64()
+            rim_count += 1u64
+        } else {
+            let u = s.p1; let v = s.q1; let other = s.f1
+            if p != v || q != u {
+                fail cook_err("mesh.winding", "faces ${face} and ${other} have the same edge direction")
+            }
+            let opp1 = if faces[face][0u64] != p && faces[face][0u64] != q { faces[face][0u64] }
+                else if faces[face][1u64] != p && faces[face][1u64] != q { faces[face][1u64] }
+                else { faces[face][2u64] }
+            let opp2 = if faces[other][0u64] != p && faces[other][0u64] != q { faces[other][0u64] }
+                else if faces[other][1u64] != p && faces[other][1u64] != q { faces[other][1u64] }
+                else { faces[other][2u64] }
+            hinges.push([p, q, opp1, opp2])
+        }
+        let pos_a = if faces[face][0u64] == a { 0u64 } else if faces[face][1u64] == a { 1u64 } else { 2u64 }
+        let pos_b = if faces[face][0u64] == b { 0u64 } else if faces[face][1u64] == b { 1u64 } else { 2u64 }
+        let uva = all_uv[face][pos_a]
+        let uvb = all_uv[face][pos_b]
+        let dx = uvb[0u64] - uva[0u64]
+        let dy = uvb[1u64] - uva[1u64]
+        let mag = std.f64.sqrt(dx * dx + dy * dy)
+        let dir: [f64; 2] = if mag <= 1.0e-10 || missing_uv[a] || missing_uv[b] {
+            let fb = Vec.with_capacity<std.json.Value>(2u64)
+            fb.push(jstr(labels[a])); fb.push(jstr(labels[b]))
+            fallback.push(jlist(move fb))
+            [1.0f64, 0.0f64]
+        } else {
+            [dx / mag, dy / mag]
+        }
+        directions.push(dir)
+        links.push([a, b])
+    }
+    if hinges.len() > SAFE_MAX_COUNT { fail cook_err("mesh.hinges", "bending hinge count exceeds safe capacity") }
+
+    // Check manifold triangle fans around every vertex
+    for v in 0u64..n {
+        if incident[v].is_empty() { fail cook_err(labels[v], "orphan vertex") }
+        let fan = incident[v].view_of()
+        let visited_f = Vec.filled<bool>(fan.len(), false)
+        let stack = Vec.new<u64>()
+        stack.push(fan[0u64])
+        while !stack.is_empty() {
+            let f = stack[stack.len() - 1u64]
+            stack.truncate(stack.len() - 1u64)
+            let slot: i64 = -1i64
+            for fi in 0u64..fan.len() { if fan[fi] == f { slot = fi.to_i64(); break } }
+            if slot < 0i64 || visited_f[slot.to_u64()] { continue }
+            visited_f[slot.to_u64()] = true
+            for k in 0u64..3u64 {
+                let u = faces[f][k]
+                if u != v {
+                    if find_side_entry(sides.view_of(), u, v) is .Some(si) {
+                        let se = sides[si]
+                        stack.push(se.f0)
+                        if se.count == 2u64 { stack.push(se.f1) }
+                    }
+                }
+            }
+        }
+        for fi in 0u64..fan.len() {
+            if !visited_f[fi] { fail cook_err(labels[v], "non-manifold vertex has disconnected triangle fans") }
+        }
+    }
+
+    // Extract boundary loops
+    let visited_rim = Vec.filled<bool>(n, false)
+    let loops_json = Vec.new<std.json.Value>()
+    for start in 0u64..n {
+        if rim_from[start] < 0i64 || visited_rim[start] { continue }
+        let at = start
+        let path = Vec.new<std.json.Value>()
+        while !visited_rim[at] {
+            visited_rim[at] = true
+            path.push(jstr(labels[at]))
+            let nxt = rim_from[at]
+            if nxt < 0i64 { fail cook_err("mesh.boundary", "open rim") }
+            at = nxt.to_u64()
+        }
+        if at != start || path.len() < 3u64 { fail cook_err("mesh.boundary", "inconsistent loop") }
+        loops_json.push(jlist(move path))
+    }
+    let loop_cnt = loops_json.len()
+    names.put("boundaryLoops", jlist(move loops_json))
+    names.put("renderSources", jstr_slice(render_sources.view_of()))
+
+    // Groups & EdgeGroups
+    let groups = pe_codec.SortedMap.new<CookedWeightMap>()
+    let edge_groups = pe_codec.SortedMap.new<Vec<u64>>()
+    for gi in 0u64..2u64 {
+        let key = if gi == 0u64 { "groups" } else { "edgeGroups" }
+        let tokens = pe_codec.SortedMap.new<u32>()
+        let src = jget(raw, key) ?? jobj_empty()
+        match src {
+            .Object { keys, values } => {
+                let m = if keys.len() < values.len() { keys.len() } else { values.len() }
+                if m > SAFE_MAX_COUNT { fail cook_err(key, "selection count exceeds safe capacity") }
+                for k_i in 0u64..m {
+                    let gname = cook_name(jstr(keys[k_i]), key)?
+                    let _ = allocate_token(mut tokens, gname)?
+                    if gi == 0u64 {
+                        let wm = cook_parse_weights(index, values[k_i], gname)?
+                        let _ = groups.insert(gname, move wm)
+                    } else {
+                        match values[k_i] {
+                            .List { items } => {
+                                if items.len() < 1u64 || items.len() > links.len() {
+                                    fail cook_err(gname, "expected 1..${links.len()} entries")
+                                }
+                                let sel = Vec.new<u64>()
+                                for ri in 0u64..items.len() {
+                                    match items[ri] {
+                                        .List { items: pair_items } => {
+                                            if pair_items.len() != 2u64 { fail cook_err(gname, "expected 2..2 entries") }
+                                            let va = cook_lookup_vertex(index, pair_items[0u64])?
+                                            let vb = cook_lookup_vertex(index, pair_items[1u64])?
+                                            let .Some(pos) = find_side_entry(sides.view_of(), va, vb) else {
+                                                fail cook_err(gname, "pair is not an edge")
+                                            }
+                                            for si in 0u64..sel.len() {
+                                                if sel[si] == pos { fail cook_err(gname, "duplicate edge") }
+                                            }
+                                            sel.push(pos)
+                                        }
+                                        _ => fail cook_err(gname, "expected 2..2 entries")
+                                    }
+                                }
+                                // Sort selected edge indices ascending
+                                for a_i in 0u64..sel.len() {
+                                    for b_i in (a_i + 1u64)..sel.len() {
+                                        if sel[b_i] < sel[a_i] {
+                                            let tmp = sel[a_i]; sel[a_i] = sel[b_i]; sel[b_i] = tmp
+                                        }
+                                    }
+                                }
+                                let _ = edge_groups.insert(gname, move sel)
+                            }
+                            _ => fail cook_err(gname, "expected 1..${links.len()} entries")
+                        }
+                    }
+                }
+            }
+            _ => fail cook_err(key, "expected an object")
+        }
+        let t_obj = JObj.new()
+        for ti in 0u64..tokens.len() {
+            if tokens.key_at(ti) is .Some(tk) && tokens.val_at_view(ti) is .Some(tv) {
+                t_obj.put(tk.to_owned(), ju32(tv))
+            }
+        }
+        names.put(key, t_obj.build())
+    }
+
+    // Seams & Stitches
+    let seam_ids = pe_codec.SortedMap.new<u32>()
+    let twins = pe_codec.SortedMap.new<bool>()
+    let st_keys = Vec.new<u32>()
+    let st_segs = Vec.new<u32>()
+    let st_pairs = Vec.new<u32>()
+    let st_comp = Vec.new<f64>()
+    let st_load = Vec.new<f64>()
+    let st_dur = Vec.new<u32>()
+    let seam_allowed: [str; 6] = ["id", "left", "right", "compliance", "breakLoad", "duration"]
+    let empty_list = Vec.new<std.json.Value>()
+    let seams_val = jget(raw, "seams") ?? jlist(move empty_list)
+    match seams_val {
+        .List { items } => {
+            if items.len() > SAFE_MAX_COUNT { fail cook_err("seams", "expected 0..${SAFE_MAX_COUNT} entries") }
+            for si in 0u64..items.len() {
+                let seam = items[si]
+                cook_check_fields(seam, "seam", seam_allowed)?
+                let id = cook_name(jget(seam, "id") ?? jnull(), "seam.id")?
+                let tok = allocate_token(mut seam_ids, id)?
+                let left = cook_parse_chain(index, jget(seam, "left") ?? jnull(), id)?
+                let right = cook_parse_chain(index, jget(seam, "right") ?? jnull(), id)?
+                let uniq_ok = left.len() >= 2u64 && left.len() == right.len()
+                if uniq_ok {
+                    let seen_v = pe_codec.SortedMap.new<bool>()
+                    for k in 0u64..left.len() {
+                        let _ = seen_v.insert("${left[k]}", true)
+                        let _ = seen_v.insert("${right[k]}", true)
+                    }
+                    if seen_v.len() != 2u64 * left.len() { uniq_ok = false }
+                }
+                if !uniq_ok { fail cook_err(id, "use equal, disjoint chains with at least two stitches") }
+                if st_keys.len() + left.len() > SAFE_MAX_COUNT { fail cook_err("stitches", "stitch segment count exceeds safe capacity") }
+                for k in 0u64..(left.len() - 1u64) {
+                    let s_l = find_side_entry(sides.view_of(), left[k], left[k + 1u64])
+                    let s_r = find_side_entry(sides.view_of(), right[k], right[k + 1u64])
+                    let ok_l = match s_l { .Some(idx) => sides[idx].count == 1u64, .None => false }
+                    let ok_r = match s_r { .Some(idx) => sides[idx].count == 1u64, .None => false }
+                    if !ok_l || !ok_r { fail cook_err(id, "stitch consecutive boundary nodes") }
+                }
+                let elastic = cook_numeric(seam, "compliance", 0.0, 0.0, 25.0)?
+                let threshold = cook_numeric(seam, "breakLoad", 0.0, 0.0, 50_000.0)?
+                let ticks = cook_integer(seam, "duration", 1u64, 1u64, 65535u64)?
+                for k in 0u64..left.len() {
+                    let a = left[k]; let b = right[k]
+                    let lo = if a < b { a } else { b }
+                    let hi = if a < b { b } else { a }
+                    let tkey = "${lo},${hi}"
+                    if find_side_entry(sides.view_of(), a, b).is_some() || twins.contains(tkey) {
+                        fail cook_err(id, "a stitch must connect separate unstretched boundaries exactly once")
+                    }
+                    let _ = twins.insert(move tkey, true)
+                    st_keys.push(tok)
+                    st_segs.push(k.to_u32())
+                    st_pairs.push(a.to_u32())
+                    st_pairs.push(b.to_u32())
+                    st_comp.push(elastic)
+                    st_load.push(threshold)
+                    st_dur.push(ticks.to_u32())
+                }
+            }
+        }
+        _ => fail cook_err("seams", "expected array")
+    }
+    let sids_obj = JObj.new()
+    for i in 0u64..seam_ids.len() {
+        if seam_ids.key_at(i) is .Some(k) && seam_ids.val_at_view(i) is .Some(v) {
+            sids_obj.put(k.to_owned(), ju32(v))
+        }
+    }
+    names.put("seams", sids_obj.build())
+
+    let st_comp_j = Vec.with_capacity<std.json.Value>(st_comp.len())
+    let st_load_j = Vec.with_capacity<std.json.Value>(st_load.len())
+    for i in 0u64..st_comp.len() { st_comp_j.push(jf64(st_comp[i])); st_load_j.push(jf64(st_load[i])) }
+    let stitches = JObj.new()
+    stitches.put("count", ju64(st_keys.len()))
+    stitches.put("seam", ju32_slice(st_keys.view_of()))
+    stitches.put("segment", ju32_slice(st_segs.view_of()))
+    stitches.put("pairs", ju32_slice(st_pairs.view_of()))
+    stitches.put("compliance", jlist(move st_comp_j))
+    stitches.put("load", jlist(move st_load_j))
+    stitches.put("duration", ju32_slice(st_dur.view_of()))
+
+    // Coincident vertex check on same panel
+    for i in 0u64..n {
+        for j in 0u64..i {
+            if panels[incident[i][0u64]] == panels[incident[j][0u64]] && !twins.contains("${j},${i}") {
+                let same_x = xyz[i][0u64].to_f32() == xyz[j][0u64].to_f32()
+                let same_y = xyz[i][1u64].to_f32() == xyz[j][1u64].to_f32()
+                let same_z = xyz[i][2u64].to_f32() == xyz[j][2u64].to_f32()
+                if same_x && same_y && same_z {
+                    fail cook_err(labels[i], "coincident with ${labels[j]} on the same panel")
+                }
+            }
+        }
+    }
+
+    // Build Surface, Render, and Diagnostics JSON
+    let rest_j = Vec.with_capacity<std.json.Value>(n)
+    let uv_j = Vec.with_capacity<std.json.Value>(n)
+    for i in 0u64..n { rest_j.push(jvec3_f64(xyz[i])); uv_j.push(jvec2_f64(uv[i])) }
+    let faces_flat = Vec.with_capacity<u32>(faces.len() * 3u64)
+    for i in 0u64..faces.len() {
+        faces_flat.push(faces[i][0u64].to_u32())
+        faces_flat.push(faces[i][1u64].to_u32())
+        faces_flat.push(faces[i][2u64].to_u32())
+    }
+    let links_flat = Vec.with_capacity<u32>(links.len() * 2u64)
+    let dirs_j = Vec.with_capacity<std.json.Value>(directions.len())
+    for i in 0u64..links.len() {
+        links_flat.push(links[i][0u64].to_u32())
+        links_flat.push(links[i][1u64].to_u32())
+        dirs_j.push(jvec2_f64(directions[i]))
+    }
+    let hinges_flat = Vec.with_capacity<u32>(hinges.len() * 4u64)
+    for i in 0u64..hinges.len() {
+        for k in 0u64..4u64 { hinges_flat.push(hinges[i][k].to_u32()) }
+    }
+    let surface = JObj.new()
+    surface.put("version", ju32(1u32))
+    surface.put("vertices", ju64(n))
+    surface.put("triangles", ju64(faces.len()))
+    surface.put("edges", ju64(links.len()))
+    surface.put("bends", ju64(hinges.len()))
+    surface.put("rest", jlist(move rest_j))
+    surface.put("uv", jlist(move uv_j))
+    surface.put("faces", ju32_slice(faces_flat.view_of()))
+    surface.put("links", ju32_slice(links_flat.view_of()))
+    surface.put("hinges", ju32_slice(hinges_flat.view_of()))
+    surface.put("directions", jlist(move dirs_j))
+
+    let r_cnt = mapping.len()
+    let tex_j = Vec.with_capacity<std.json.Value>(r_cnt)
+    for i in 0u64..r_cnt { tex_j.push(jvec2_f64(texcoords[i])) }
+    let render = JObj.new()
+    render.put("vertices", ju64(r_cnt))
+    render.put("triangles", ju64(faces.len()))
+    render.put("uv", jlist(move tex_j))
+    if r_cnt > 256u64 && r_cnt <= 512u64 {
+        let map_a = Vec.with_capacity<std.json.Value>(256u64)
+        let map_b = Vec.with_capacity<std.json.Value>(r_cnt - 256u64)
+        for i in 0u64..256u64 { map_a.push(jvec4_f64(mapping[i])) }
+        for i in 256u64..r_cnt { map_b.push(jvec4_f64(mapping[i])) }
+        render.put("mapA", jlist(move map_a))
+        render.put("mapB", jlist(move map_b))
+    } else {
+        let map_a = Vec.with_capacity<std.json.Value>(r_cnt)
+        for i in 0u64..r_cnt { map_a.push(jvec4_f64(mapping[i])) }
+        render.put("mapA", jlist(move map_a))
+    }
+    if r_cnt <= 1024u64 {
+        render.put("faces", ju32_slice(render_faces.view_of()))
+    } else {
+        render.put("indices", ju32_slice(render_indices.view_of()))
+    }
+
+    let split_cnt: u64 = 0u64
+    let miss_cnt: u64 = 0u64
+    for i in 0u64..n {
+        if split_uv[i] { split_cnt += 1u64 }
+        if missing_uv[i] { miss_cnt += 1u64 }
+    }
+    let map_diag = JObj.new()
+    map_diag.put("vertices", ju64(r_cnt))
+    map_diag.put("unmapped", ju32(0u32))
+    map_diag.put("signedOffsetM", ju32(0u32))
+    map_diag.put("maxRestErrorM", ju32(0u32))
+    let diag = JObj.new()
+    diag.put("boundaryLoops", ju64(loop_cnt))
+    diag.put("boundaryEdges", ju64(rim_count))
+    diag.put("uvSplitVertices", ju64(split_cnt))
+    diag.put("missingUvVertices", ju64(miss_cnt))
+    diag.put("uvFallbackLinks", jlist(move fallback))
+    diag.put("mapping", map_diag.build())
+
+    CookedMesh {
+        xyz: move xyz, labels: move labels, index: move index,
+        faces: move faces, links: move links, hinges: move hinges, areas: move areas,
+        groups: move groups, edge_groups: move edge_groups,
+        names: names.build(), surface: surface.build(), render: render.build(),
+        stitches: stitches.build(), diagnostics: diag.build(),
+    }
+}
+
+priv fn cook_material(p: CookedPattern, m: CookedMesh, doc: std.json.Value) -> (std.json.Value, std.json.Value) fails { ClothError } {
+    let palette = jparse(PRESETS_JSON)?
+    let preset = cook_name(jget(p.material, "preset") ?? jnull(), "material.preset")?
+    let .Some(chosen) = jget(palette, preset) else {
+        fail cook_err("material.preset", "unknown preset ${preset}")
+    }
+    match p.material {
+        .Object { keys, values } => {
+            let k_n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..k_n {
+                let k = keys[i]
+                if k == "preset" { continue }
+                if mat_bounds(k).is_none() { fail cook_err("material.${k}", "unknown property") }
+                jset(mut chosen, k, jclone(values[i]))
+            }
+        }
+        _ => fail cook_err("material", "expected an object")
+    }
+
+    let n = m.xyz.len()
+    let e = m.links.len()
+    let h = m.hinges.len()
+    let data = pe_codec.SortedMap.new<Vec<f64>>()
+    let mnames = all_mat_names()
+    for mi in 0u64..9u64 {
+        let prop = mnames[mi]
+        let .Some((lo, hi)) = mat_bounds(prop) else { continue }
+        let val = cook_scalar(jget(chosen, prop) ?? jnull(), prop, lo, hi)?
+        let sz = if prop == "weft" || prop == "warp" || prop == "shear" || prop == "grain" { e }
+            else if prop == "bend" { h } else { n }
+        let _ = data.insert(prop.clone(), Vec.filled<f64>(sz, val))
+    }
+
+    let regions = Vec.filled<u32>(n, 0u32)
+    let edge_grp = Vec.filled<u32>(e, 0u32)
+    let overlap: u64 = 0u64
+    for gi in 0u64..m.groups.len() {
+        if m.groups.key_at(gi) is .Some(gname) && m.groups.val_at_view(gi) is .Some(sel) {
+            let tok = stable_token(gname.to_owned())?
+            for k in 0u64..sel.indices.len() {
+                let vi = sel.indices[k]
+                if regions[vi] == 0u32 { regions[vi] = tok } else { overlap += 1u64 }
+            }
+        }
+    }
+    for gi in 0u64..m.edge_groups.len() {
+        if m.edge_groups.key_at(gi) is .Some(gname) && m.edge_groups.val_at_view(gi) is .Some(sel) {
+            let tok = stable_token(gname.to_owned())?
+            for k in 0u64..sel.len() {
+                let ei = sel[k]
+                if edge_grp[ei] != 0u32 { fail cook_err(gname.to_owned(), "an edge belongs to two material groups") }
+                edge_grp[ei] = tok
+            }
+        }
+    }
+
+    let written = pe_codec.SortedMap.new<bool>()
+    let maps_out = Vec.new<std.json.Value>()
+    let map_allowed: [str; 5] = ["property", "value", "group", "edgeGroup", "overwrite"]
+    let empty_m = Vec.new<std.json.Value>()
+    let maps_v = jget(doc, "maps") ?? jlist(move empty_m)
+    match maps_v {
+        .List { items } => {
+            if items.len() > SAFE_MAX_COUNT { fail cook_err("maps", "expected 0..${SAFE_MAX_COUNT} entries") }
+            for mi in 0u64..items.len() {
+                let entry = items[mi]
+                cook_check_fields(entry, "maps", map_allowed)?
+                let prop = cook_name(jget(entry, "property") ?? jnull(), "maps.property")?
+                let .Some((lo, hi)) = mat_bounds(prop) else { fail cook_err("maps.property", "unsupported property") }
+                let value = cook_scalar(jget(entry, "value") ?? jnull(), "maps.value", lo, hi)?
+                let replace = match jget(entry, "overwrite") { .Some(x) => cook_flag(x, "overwrite")?, .None => false }
+                let line = prop == "weft" || prop == "warp" || prop == "shear" || prop == "grain"
+                let aff_idx = Vec.new<u64>()
+                let aff_w = Vec.new<f64>()
+                let has_g = jhas(entry, "group")
+                let has_eg = jhas(entry, "edgeGroup")
+                if has_g && !has_eg {
+                    let g = cook_name(jget(entry, "group") ?? jnull(), "maps.group")?
+                    let .Some(wm) = m.groups.get_view(g) else { fail cook_err("maps.group", "missing ${g}") }
+                    if line || prop == "bend" {
+                        let cnt = if line { e } else { h }
+                        for j in 0u64..cnt {
+                            let a = if line { m.links[j][0u64] } else { m.hinges[j][0u64] }
+                            let b = if line { m.links[j][1u64] } else { m.hinges[j][1u64] }
+                            if wm.get(a) is .Some(wa) && wm.get(b) is .Some(wb) {
+                                aff_idx.push(j)
+                                aff_w.push(if wa < wb { wa } else { wb })
+                            }
+                        }
+                    } else {
+                        for k in 0u64..wm.indices.len() {
+                            aff_idx.push(wm.indices[k])
+                            aff_w.push(wm.weights[k])
+                        }
+                    }
+                } else if !has_g && has_eg && (line || prop == "bend") {
+                    let g = cook_name(jget(entry, "edgeGroup") ?? jnull(), "maps.edgeGroup")?
+                    let .Some(targs) = m.edge_groups.get_view(g) else { fail cook_err("maps.edgeGroup", "missing ${g}") }
+                    for k in 0u64..targs.len() {
+                        let j = targs[k]
+                        if line {
+                            aff_idx.push(j); aff_w.push(1.0)
+                        } else {
+                            let lk = m.links[j]
+                            for bi in 0u64..h {
+                                let ha = m.hinges[bi][0u64]; let hb = m.hinges[bi][1u64]
+                                let lo_h = if ha < hb { ha } else { hb }
+                                let hi_h = if ha < hb { hb } else { ha }
+                                if lo_h == lk[0u64] && hi_h == lk[1u64] {
+                                    aff_idx.push(bi); aff_w.push(1.0); break
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    fail cook_err("maps", "choose one compatible group or edgeGroup")
+                }
+                if aff_idx.is_empty() { fail cook_err(prop, "map selected no matching nodes or constraints") }
+                if data.remove(prop) is .Some(vals) {
+                    for k in 0u64..aff_idx.len() {
+                        let idx = aff_idx[k]; let w = aff_w[k]
+                        let wkey = "${prop}:${idx}"
+                        if written.contains(wkey) && !replace {
+                            let _ = data.insert(prop.clone(), move vals)
+                            fail cook_err(prop, "overlapping maps, set overwrite explicitly")
+                        }
+                        let _ = written.insert(move wkey, true)
+                        vals[idx] = vals[idx] * (1.0 - w) + value * w
+                    }
+                    let _ = data.insert(prop.clone(), move vals)
+                }
+                let mo = JObj.new()
+                mo.put("property", jstr(prop))
+                mo.put("affected", ju64(aff_idx.len()))
+                maps_out.push(mo.build())
+            }
+        }
+        _ => fail cook_err("maps", "expected array")
+    }
+
+    let .Some(dens) = data.get_view("density") else { fail cook_err("material", "missing density") }
+    let .Some(thick) = data.get_view("thickness") else { fail cook_err("material", "missing thickness") }
+    let .Some(fric) = data.get_view("friction") else { fail cook_err("material", "missing friction") }
+    let .Some(damp) = data.get_view("damping") else { fail cook_err("material", "missing damping") }
+    let .Some(weft) = data.get_view("weft") else { fail cook_err("material", "missing weft") }
+    let .Some(warp) = data.get_view("warp") else { fail cook_err("material", "missing warp") }
+    let .Some(shear) = data.get_view("shear") else { fail cook_err("material", "missing shear") }
+    let .Some(bend) = data.get_view("bend") else { fail cook_err("material", "missing bend") }
+    let .Some(grain) = data.get_view("grain") else { fail cook_err("material", "missing grain") }
+
+    let mass = Vec.filled<f64>(n, 0.0)
+    for fi in 0u64..m.faces.len() {
+        let face = m.faces[fi]
+        let area = m.areas[fi]
+        for k in 0u64..3u64 {
+            let vi = face[k]
+            mass[vi] = mass[vi] + area * dens[vi] / 3.0
+        }
+    }
+    let total: f64 = 0.0
+    for i in 0u64..n {
+        if mass[i] < 1.0e-10 || mass[i] > 1.0e6 {
+            fail cook_err("material.mass", "per-node mass outside the guest range")
+        }
+        total = total + mass[i]
+    }
+    let center: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0u64..n { center = pt_add(center, pt_mul(m.xyz[i], mass[i] / total)) }
+
+    let fab_j = Vec.with_capacity<std.json.Value>(n)
+    let mass_j = Vec.with_capacity<std.json.Value>(n)
+    for i in 0u64..n {
+        fab_j.push(jvec4_f64([dens[i], thick[i], fric[i], damp[i]]))
+        mass_j.push(jf64(mass[i]))
+    }
+    let comp_j = Vec.with_capacity<std.json.Value>(e)
+    let grain_j = Vec.with_capacity<std.json.Value>(e)
+    for i in 0u64..e {
+        comp_j.push(jvec4_f64([weft[i], warp[i], shear[i], 0.0]))
+        let rad = grain[i] * COOK_PI / 180.0
+        grain_j.push(jvec2_f64([std.f64.cos(rad), std.f64.sin(rad)]))
+    }
+    let bend_j = Vec.with_capacity<std.json.Value>(h)
+    for i in 0u64..h { bend_j.push(jf64(bend[i])) }
+
+    let rec = JObj.new()
+    rec.put("fabric", jlist(move fab_j))
+    rec.put("mass", jlist(move mass_j))
+    rec.put("compliance", jlist(move comp_j))
+    rec.put("bend", jlist(move bend_j))
+    rec.put("grain", jlist(move grain_j))
+    rec.put("region", ju32_slice(regions.view_of()))
+    rec.put("edgeGroup", ju32_slice(edge_grp.view_of()))
+
+    let facts = JObj.new()
+    facts.put("preset", jstr(preset))
+    facts.put("properties", move chosen)
+    facts.put("massKg", jf64(total))
+    facts.put("centreLocalM", jvec3_f64(center))
+    facts.put("maps", jlist(move maps_out))
+    facts.put("overlappingRegionSelections", ju64(overlap))
+    (rec.build(), facts.build())
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let bs: [u8] = s
+    if bs.len() != 8u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..8u64 {
+        let c = bs[i]
+        let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+            else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+priv fn swap_bytes_u32(v: u32) -> u32 {
+    ((v & 0x0000_00ffu32) << 24u32)
+        | ((v & 0x0000_ff00u32) << 8u32)
+        | ((v & 0x00ff_0000u32) >> 8u32)
+        | ((v & 0xff00_0000u32) >> 24u32)
+}
+
+priv fn fingerprint_mesh_id(raw: std.json.Value) -> [u32; 8] fails { ClothError } {
+    let val = cook_name(raw, "rig.meshId")?
+    let bs: [u8] = val
+    if bs.len() != 64u64 { fail cook_err("rig.meshId", "expected a 64-digit hexadecimal mesh identity") }
+    let words = [0u32; 8]
+    let any_nz = false
+    for k in 0u64..8u64 {
+        let chunk = std.text.from_utf8_lossy(bs[8u64 * k..8u64 * k + 8u64])
+        let .Some(n) = parse_hex_u32(chunk) else {
+            fail cook_err("rig.meshId", "expected a 64-digit hexadecimal mesh identity")
+        }
+        let sw = swap_bytes_u32(n)
+        words[k] = sw
+        if sw != 0u32 { any_nz = true }
+    }
+    if !any_nz { fail cook_err("rig.meshId", "zero is reserved") }
+    words
+}
+
+priv fn cook_anchors(p: CookedPattern, mut m: CookedMesh, doc: std.json.Value) -> std.json.Value fails { ClothError } {
+    let entries = match p.attachments {
+        .List { items } => {
+            if items.len() > SAFE_MAX_COUNT { fail cook_err("attachments", "expected 0..${SAFE_MAX_COUNT} entries") }
+            let cp = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { cp.push(jclone(items[i])) }
+            move cp
+        }
+        _ => fail cook_err("attachments", "expected array")
+    }
+    let n = m.xyz.len()
+    let count = entries.len()
+    let ids = pe_codec.SortedMap.new<u32>()
+    let slots = Vec.filled<u32>(n, 0u32)
+    let targets = Vec.new<std.json.Value>()
+    for _ in 0u64..count { targets.push(jnull()) }
+    let numbers = Vec.filled<u32>(count, 0u32)
+    let spaces = Vec.filled<u32>(count, 0u32)
+    let nodes = Vec.filled<u32>(count, 0u32)
+    let modes = Vec.filled<u32>(count, 0u32)
+    let automatic = Vec.filled<bool>(count, false)
+    let params = Vec.filled<[f64; 4]>(count, [0.0, 0.0, 0.0, 0.0])
+    let normal = Vec.filled<[f64; 3]>(n, [0.0, 0.0, 1.0])
+    let local = Vec.filled<[f64; 3]>(n, [0.0, 0.0, 0.0])
+    let weights = Vec.filled<f64>(n, 0.0)
+    let parts = Vec.filled<u32>(count, 0u32)
+    let assets = Vec.filled<u32>(count, 0u32)
+    let words = Vec.filled<u32>(count * 8u64, 0u32)
+    let animated = false
+
+    let has_rig = jhas(doc, "rig")
+    let rig = jget(doc, "rig") ?? jnull()
+    if has_rig {
+        if !j_is_object(rig) { fail cook_err("rig", "expected an object") }
+        if jget(rig, "stale") is .Some(v) {
+            if cook_flag(v, "stale")? { fail cook_err("rig", "renew the stale or unbound placement before attaching") }
+        }
+        if jget(rig, "bound") is .Some(v) {
+            if !cook_flag(v, "bound")? { fail cook_err("rig", "renew the stale or unbound placement before attaching") }
+        }
+    }
+
+    let att_allowed: [str; 18] = [
+        "id", "vertices", "group", "target", "local", "world", "bone", "socket",
+        "mode", "transform", "weight", "transfer", "compliance", "maxDistance",
+        "radius", "offset", "normal", "partKey",
+    ]
+    let auth_ok = match jget(p.solver, "authority") {
+        .Some(v) => j_as_bool(v) ?? true
+        .None => true
+    }
+
+    for k in 0u64..count {
+        let item = entries[k]
+        cook_check_fields(item, "attachment", att_allowed)?
+        let id = cook_name(jget(item, "id") ?? jnull(), "attachment.id")?
+        numbers[k] = allocate_token(mut ids, id)?
+        if jget(item, "target") is .Some(tv) {
+            if !j_is_null(tv) { targets[k] = jstr(cook_name(tv, id)?) }
+        }
+        let sp_cnt: u32 = (if jhas(item, "world") { 1u32 } else { 0u32 })
+            + (if jhas(item, "socket") { 1u32 } else { 0u32 })
+            + (if jhas(item, "bone") { 1u32 } else { 0u32 })
+        if sp_cnt > 1u32 { fail cook_err(id, "choose one attachment space") }
+        let space: u32 = if jhas(item, "world") { 1u32 } else if jhas(item, "socket") { 2u32 } else if jhas(item, "bone") { 3u32 } else { 0u32 }
+        spaces[k] = space
+        if space == 1u32 && !j_is_null(targets[k]) { fail cook_err(id, "world attachment has no target") }
+        let has_manual = jhas(item, "local")
+        let has_xform = jhas(item, "transform")
+        if has_xform {
+            let t_allowed: [str; 2] = ["offset", "orientation"]
+            cook_check_fields(jget(item, "transform") ?? jnull(), id, t_allowed)?
+        }
+        if (has_manual && has_xform) || (space == 1u32 && (has_manual || has_xform)) {
+            fail cook_err(id, "choose a single attachment coordinate source")
+        }
+        if space < 2u32 && jhas(item, "partKey") { fail cook_err(id, "partKey needs a joint") }
+        if space >= 2u32 {
+            let key = if space == 2u32 { "socket" } else { "bone" }
+            let label = cook_name(jget(item, key) ?? jnull(), id)?
+            if j_is_null(rig) || (!has_manual && !has_xform) {
+                fail cook_err(id, "skeletal anchors require an inspected rig and bind coordinates")
+            }
+            if j_is_null(targets[k]) { fail cook_err(id, "target must match the inspected actor") }
+            if jget(rig, "entity") is .Some(re) {
+                if j_as_str(re) != j_as_str(targets[k]) { fail cook_err(id, "target must match the inspected actor") }
+            }
+            let dict = jget(rig, key) ?? jnull()
+            let jinfo = jget(dict, label) ?? jnull()
+            nodes[k] = cook_uint(jget(jinfo, "poseKey") ?? jnull(), "rig.poseKey", 0u64, 4_294_967_295u64)?.to_u32()
+            let pk_val = jget(item, "partKey") ?? (jget(rig, "partKey") ?? jnull())
+            parts[k] = cook_uint(pk_val, "rig.partKey", 1u64, 4_294_967_295u64)?.to_u32()
+            assets[k] = cook_uint(jget(rig, "assetKey") ?? jnull(), "rig.assetKey", 1u64, 4_294_967_295u64)?.to_u32()
+            let mw = fingerprint_mesh_id(jget(rig, "meshId") ?? jnull())?
+            for wi in 0u64..8u64 { words[8u64 * k + wi] = mw[wi] }
+            animated = true
+        }
+        let mode_s = cook_option(item, "mode", "pin")?
+        modes[k] = if mode_s == "pin" { 0u32 }
+            else if mode_s == "tether" { 1u32 }
+            else if mode_s == "drive" { 2u32 }
+            else if mode_s == "backstop" { 3u32 }
+            else if mode_s == "maxDistance" { 4u32 }
+            else { fail cook_err(id, "unsupported attachment mode") }
+        let xfer = cook_option(item, "transfer", "none")?
+        if xfer == "auto" {
+            if !j_is_null(targets[k]) || space != 0u32 || !auth_ok {
+                fail cook_err(id, "automatic transfer requires the authoritative owner")
+            }
+            automatic[k] = true
+        } else if xfer == "script" || xfer == "none" {
+            automatic[k] = false
+        } else {
+            fail cook_err(id, "automatic transfer requires the authoritative owner")
+        }
+        params[k] = [
+            cook_numeric(item, "compliance", 0.0, 0.0, 25.0)?,
+            cook_numeric(item, "maxDistance", 0.0, 0.0, 10_000.0)?,
+            cook_numeric(item, "radius", 0.0, 0.0, 10_000.0)?,
+            cook_numeric(item, "offset", 0.0, -10_000.0, 10_000.0)?,
+        ]
+        let dir: [f64; 3] = match jget(item, "normal") {
+            .Some(nv) => cook_point(nv, id)?
+            .None => [0.0f64, 0.0f64, 1.0f64]
+        }
+        let dlen = pt_len(dir)
+        if dlen < 1.0e-9 { fail cook_err(id, "zero-length attachment normal") }
+        dir = pt_mul(dir, 1.0 / dlen)
+
+        let sel = if jhas(item, "group") && !jhas(item, "vertices") {
+            let g = cook_name(jget(item, "group") ?? jnull(), id)?
+            let .Some(wm) = m.groups.get_view(g) else { fail cook_err(id, "missing group") }
+            let cp = CookedWeightMap.new()
+            for ci in 0u64..wm.indices.len() { let _ = cp.insert(wm.indices[ci], wm.weights[ci]) }
+            move cp
+        } else if !jhas(item, "group") && jhas(item, "vertices") {
+            cook_parse_weights(m.index, jget(item, "vertices") ?? jnull(), id)?
+        } else {
+            fail cook_err(id, "select one group or a list of vertex IDs")
+        }
+        let wt = cook_numeric(item, "weight", 1.0, 0.0, 1.0)?
+        let xform_obj = match jget(item, "transform") {
+            .Some(tv) => if j_is_object(tv) && jlen(tv) > 0u64 { move tv } else { jclone(p.fabric) }
+            .None => jclone(p.fabric)
+        }
+        let q = cook_rotation(jget(xform_obj, "orientation"))?
+        let origin: [f64; 3] = match jget(xform_obj, "offset") {
+            .Some(ov) => cook_point(ov, id)?
+            .None => [0.0f64, 0.0f64, 0.0f64]
+        }
+        let supplied: Option<std.json.Value> = match jget(item, "local") {
+            .Some(lv) => .Some(move lv)
+            .None => jget(item, "world")
+        }
+        for si in 0u64..sel.indices.len() {
+            let vi = sel.indices[si]
+            let w = sel.weights[si]
+            if slots[vi] != 0u32 { fail cook_err(id, "node ${m.labels[vi]} already has an attachment") }
+            slots[vi] = (k + 1u64).to_u32()
+            weights[vi] = wt * w
+            normal[vi] = dir
+            local[vi] = match supplied {
+                .Some(sv) => if j_is_object(sv) {
+                    cook_point(jget(sv, m.labels[vi]) ?? jnull(), id)?
+                } else {
+                    cook_point(sv, id)?
+                }
+                .None => pt_add(pt_rotate(m.xyz[vi], q), origin)
+            }
+        }
+    }
+    if has_rig && !animated { fail cook_err("rig", "an inspected rig requires at least one matching bone or socket") }
+    let att_ids_obj = JObj.new()
+    for i in 0u64..ids.len() {
+        if ids.key_at(i) is .Some(k) && ids.val_at_view(i) is .Some(v) {
+            att_ids_obj.put(k.to_owned(), ju32(v))
+        }
+    }
+    jset(mut m.names, "attachments", att_ids_obj.build())
+
+    let params_j = Vec.with_capacity<std.json.Value>(count)
+    for k in 0u64..count { params_j.push(jvec4_f64(params[k])) }
+    let local_j = Vec.with_capacity<std.json.Value>(n)
+    let normal_j = Vec.with_capacity<std.json.Value>(n)
+    let weight_j = Vec.with_capacity<std.json.Value>(n)
+    for i in 0u64..n {
+        local_j.push(jvec3_f64(local[i]))
+        normal_j.push(jvec3_f64(normal[i]))
+        weight_j.push(jf64(weights[i]))
+    }
+    let rec = JObj.new()
+    rec.put("count", ju64(count))
+    rec.put("ids", ju32_slice(numbers.view_of()))
+    rec.put("targets", jlist(move targets))
+    rec.put("spaces", ju32_slice(spaces.view_of()))
+    rec.put("nodes", ju32_slice(nodes.view_of()))
+    rec.put("modes", ju32_slice(modes.view_of()))
+    rec.put("auto", jbool_slice(automatic.view_of()))
+    rec.put("params", jlist(move params_j))
+    rec.put("slots", ju32_slice(slots.view_of()))
+    rec.put("local", jlist(move local_j))
+    rec.put("normal", jlist(move normal_j))
+    rec.put("weight", jlist(move weight_j))
+    if animated {
+        rec.put("parts", ju32_slice(parts.view_of()))
+        rec.put("assets", ju32_slice(assets.view_of()))
+        rec.put("meshWords", ju32_slice(words.view_of()))
+    }
+    rec.build()
+}
+
+priv fn cook_budget(m: CookedMesh, p: CookedPattern, anchors: std.json.Value) -> std.json.Value fails { ClothError } {
+    let authority = match jget(p.solver, "authority") { .Some(v) => j_as_bool(v) ?? true, .None => true }
+    let any_auto = match jget(anchors, "auto") ?? jnull() {
+        .List { items } => {
+            let found = false
+            for i in 0u64..items.len() { if j_as_bool(items[i]) == .Some(true) { found = true; break } }
+            found
+        }
+        _ => false
+    }
+    let fab_xfer = match jget(p.fabric, "transfer") { .Some(v) => (j_as_f64(v) ?? 0.0) > 0.0, .None => false }
+    let ret_imp = match jget(p.solver, "returnImpulse") { .Some(v) => (j_as_f64(v) ?? 0.0) > 0.0, .None => false }
+    let transfer = fab_xfer || ret_imp || any_auto
+    if !authority && transfer {
+        fail cook_err("solver.authority", "reaction forces require an authoritative surface")
+    }
+    let qual = match jget(p.solver, "quality") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let reduced = !authority && qual > 0u64
+    let steps = if reduced { 1u64 } else { cook_integer(p.solver, "substeps", 2u64, 1u64, 64u64)? }
+    let iterations = if reduced { 1u64 } else { cook_integer(p.solver, "iterations", 2u64, 1u64, 64u64)? }
+    let n = m.xyz.len()
+    let triangles = m.faces.len()
+    let seams = match jget(m.stitches, "count") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let col_owner: u64 = if (match jget(p.fabric, "collideOwner") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let sup_cnt: u64 = match jget(p.fabric, "supports") ?? jnull() {
+        .List { items } => {
+            let c: u64 = 0u64
+            for i in 0u64..items.len() { if !j_is_null(items[i]) { c += 1u64 } }
+            c
+        }
+        _ => 0u64
+    }
+    let obstacles = col_owner + sup_cnt
+    let scene: u64 = if (match jget(p.solver, "sceneContact") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let continuous: u64 = if (match jget(p.solver, "continuous") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let paired: u64 = if (match jget(p.solver, "selfContact") { .Some(v) => j_as_bool(v) ?? false, .None => false }) { 1u64 } else { 0u64 }
+    let contacts = cook_integer(p.solver, "contactBudget", 64u64, 1u64, SAFE_MAX_COUNT)?
+    let extra_c = if contacts > 128u64 { contacts - 128u64 } else { 0u64 }
+    let work = 68_000u64
+        + extra_c * 3200u64
+        + n * 4800u64
+        + triangles * 1950u64
+        + steps * iterations * (m.links.len() * 520u64 + m.hinges.len() * 770u64 + seams * 500u64)
+        + steps * (
+            n * (1300u64 + obstacles * (640u64 + continuous * 1400u64) + scene * 850u64)
+            + continuous * obstacles * (n * 170u64 + triangles * 1380u64)
+            + paired * n * triangles * 780u64
+        )
+    let casts = steps * n * scene
+    if work > SAFE_MAX_U32.to_u64() { fail cook_err("solver", "work ${work} exceeds safe integer budget ${SAFE_MAX_U32}") }
+    if casts > SAFE_MAX_U32.to_u64() { fail cook_err("solver.sceneContact", "${casts} scene casts exceed safe integer budget ${SAFE_MAX_U32}") }
+    let active = match jget(p.solver, "active") { .Some(v) => j_as_bool(v) ?? true, .None => true }
+
+    let o = JObj.new()
+    o.put("active", jbool(active))
+    o.put("work", ju64(if active { work } else { 0u64 }))
+    o.put("activeWork", ju64(work))
+    o.put("contactCapacity", ju64(if active { contacts } else { 0u64 }))
+    o.put("activeContactCapacity", ju64(contacts))
+    o.put("sceneCasts", ju64(if active { casts } else { 0u64 }))
+    o.put("activeSceneCasts", ju64(casts))
+    o.put("substeps", ju64(steps))
+    o.put("iterations", ju64(iterations))
+    o.put("obstacles", ju64(obstacles))
+    o.put("authority", jbool(authority))
+    o.put("transfer", jbool(transfer))
+    o.put("scope", jstr("One surface. The running scene shares work, cast and vertex limits."))
+    o.build()
+}
+
+priv fn pad_mini_field(mut val: std.json.Value, id: str, field: str, target_len: u64) {
+    let .Some(cur) = jget(val, field) else { return }
+    match cur {
+        .List { items } => {
+            if items.len() >= target_len { return }
+            let out = Vec.with_capacity<std.json.Value>(target_len)
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            for _ in items.len()..target_len {
+                let filler = if (id == "Surface" && field == "rest") || (id == "Anchors" && field == "local") {
+                    jvec3_f64([0.0, 0.0, 0.0])
+                } else if id == "Anchors" && field == "normal" {
+                    jvec3_f64([0.0, 0.0, 1.0])
+                } else if (id == "Surface" && field == "uv") || (id == "Render" && field == "uv") {
+                    jvec2_f64([0.0, 0.0])
+                } else if (id == "Surface" && field == "directions") || (id == "Textile" && field == "grain") {
+                    jvec2_f64([1.0, 0.0])
+                } else if (id == "Textile" && (field == "fabric" || field == "compliance"))
+                    || (id == "Render" && field == "mapA")
+                    || (id == "Anchors" && field == "params")
+                {
+                    jvec4_f64([0.0, 0.0, 0.0, 0.0])
+                } else if id == "Anchors" && field == "targets" {
+                    jnull()
+                } else if id == "Anchors" && field == "auto" {
+                    jbool(false)
+                } else if (id == "Textile" && (field == "mass" || field == "bend"))
+                    || (id == "Anchors" && field == "weight")
+                    || (id == "Stitches" && (field == "compliance" || field == "load"))
+                {
+                    jf64(0.0)
+                } else {
+                    ju32(0u32)
+                }
+                out.push(move filler)
+            }
+            jset(mut val, field, jlist(move out))
+        }
+        _ => {}
+    }
+}
+
+priv fn cook_records(
+    m: CookedMesh,
+    p: CookedPattern,
+    anchors: std.json.Value,
+    textile: std.json.Value,
+    controls: std.json.Value,
+    doc: std.json.Value,
+) -> (std.json.Value, str) fails { ClothError } {
+    let att_cnt = match jget(anchors, "count") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let st_cnt = match jget(m.stitches, "count") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let ren_v = match jget(m.render, "vertices") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let ren_t = match jget(m.render, "triangles") { .Some(v) => j_as_u64(v) ?? 0u64, .None => 0u64 }
+    let fits = m.xyz.len() <= 16u64
+        && m.faces.len() <= 24u64
+        && m.links.len() <= 40u64
+        && m.hinges.len() <= 36u64
+        && att_cnt <= 4u64
+        && st_cnt <= 8u64
+        && ren_v <= 64u64
+        && ren_t <= 64u64
+    let mode = cook_option(doc, "compact", "auto")?
+    let compact = if mode == "auto" { fits }
+        else if mode == "mini" {
+            if !fits { fail cook_err("compact", "surface exceeds mini capacities") }
+            true
+        } else if mode == "full" { false }
+        else { fail cook_err("compact", "choose auto, mini or full") }
+
+    let records = jobj_empty()
+    jset(mut records, "Fabric", jclone(p.fabric))
+    let names: [str; 5] = ["Surface", "Textile", "Render", "Anchors", "Stitches"]
+    for i in 0u64..5u64 {
+        let id = names[i]
+        let payload = if i == 0u64 { jclone(m.surface) }
+            else if i == 1u64 { jclone(textile) }
+            else if i == 2u64 { jclone(m.render) }
+            else if i == 3u64 { jclone(anchors) }
+            else { jclone(m.stitches) }
+        if jget(payload, "count") is .Some(cv) {
+            if j_as_u64(cv) == .Some(0u64) { continue }
+        }
+        if compact {
+            let key = "Mini${id}"
+            if id == "Render" {
+                jremove(mut payload, "mapB")
+                jremove(mut payload, "indices")
+            }
+            if jget(controls, key) is .Some(mini_spec) {
+                match mini_spec {
+                    .Object { keys, values } => {
+                        let kn = if keys.len() < values.len() { keys.len() } else { values.len() }
+                        for ki in 0u64..kn {
+                            let lim = j_as_u64(values[ki]) ?? 0u64
+                            pad_mini_field(mut payload, id, keys[ki], lim)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            jset(mut records, key, move payload)
+        } else {
+            jset(mut records, id, move payload)
+        }
+    }
+    (move records, if compact { "mini" } else { "full" })
+}
+
+priv fn cook_load(p: CookedPattern, m: CookedMesh, textile: std.json.Value, wind_val: std.json.Value) -> std.json.Value fails { ClothError } {
+    let wind = cook_vec3(wind_val, "wind", -340.0, 340.0)?
+    if pt_len(wind) > 340.0 { fail cook_err("wind", "magnitude exceeds 340 m/s") }
+    let q = cook_rotation(jget(p.fabric, "orientation"))?
+    let origin: [f64; 3] = match jget(p.fabric, "offset") {
+        .Some(ov) => cook_point(ov, "fabric.offset")?
+        .None => [0.0f64, 0.0f64, 0.0f64]
+    }
+    let pressure = cook_numeric(p.fabric, "pressure", 1.18, 0.0, 3.0)?
+    let skin = cook_numeric(p.fabric, "skin", 0.03, 0.0, 0.45)?
+    let lift = cook_numeric(p.solver, "lift", 0.0, -3.0, 3.0)?
+
+    let fab_rows = jget(textile, "fabric") ?? jnull()
+    let dens = Vec.filled<f64>(m.xyz.len(), 0.2)
+    match fab_rows {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: row } => {
+                        if row.len() > 0u64 && i < dens.len() { dens[i] = j_as_f64(row[0u64]) ?? 0.2 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let force: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let torque: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let first: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let area_normal: f64 = 0.0
+    let total_area: f64 = 0.0
+    for fi in 0u64..m.faces.len() {
+        let f = m.faces[fi]
+        let area = m.areas[fi]
+        total_area = total_area + area
+        let a = pt_rotate(m.xyz[f[0u64]], q)
+        let b = pt_rotate(m.xyz[f[1u64]], q)
+        let c = pt_rotate(m.xyz[f[2u64]], q)
+        let normal = pt_mul(pt_cross(pt_sub(b, a), pt_sub(c, a)), 0.5 / area)
+        let vn = pt_dot(wind, normal)
+        let tangent = pt_sub(wind, pt_mul(normal, vn))
+        let vt = pt_len(tangent)
+        let k0 = 0.6125 * pressure * std.f64.abs(vn)
+        let k1 = 0.6125 * skin * vt
+        let lift_axis = pt_sub(pt_mul(normal, pt_dot(wind, wind)), pt_mul(wind, vn))
+        let la_len = pt_len(lift_axis)
+        let denom_la = if la_len > 1.0e-12 { la_len } else { 1.0e-12 }
+        let lift_load = pt_mul(lift_axis, 0.6125 * lift * vn * vt / denom_la)
+        let rho = (dens[f[0u64]] + dens[f[1u64]] + dens[f[2u64]]) / 3.0
+
+        let f0 = pt_mul(pt_add(pt_add(pt_mul(normal, vn * k0), pt_mul(tangent, k1)), lift_load), area)
+        let dt = 1.0 / 60.0
+        let f1_push = pt_mul(normal, vn * k0 / (1.0 + dt * k0 / rho))
+        let f1_drag = pt_mul(tangent, k1 / (1.0 + dt * k1 / rho))
+        let f1 = pt_mul(pt_add(pt_add(f1_push, f1_drag), lift_load), area)
+        let center = pt_add(origin, pt_mul(pt_add(a, pt_add(b, c)), 1.0 / 3.0))
+        force = pt_add(force, f0)
+        torque = pt_add(torque, pt_cross(center, f0))
+        first = pt_add(first, f1)
+        area_normal = area_normal + area * std.f64.abs(vn) * k0
+    }
+
+    let o = JObj.new()
+    o.put("windMps", jvec3_f64(wind))
+    o.put("forceN", jvec3_f64(force))
+    o.put("torqueNm", jvec3_f64(torque))
+    o.put("firstTick60HzN", jvec3_f64(first))
+    o.put("meanAbsPressurePa", jf64(if total_area > 0.0 { area_normal / total_area } else { 0.0 }))
+    o.put("reference", jstr("Fixed rest mesh, owner at origin with identity rotation. Uniform air. No shelter, gravity, motion, contact, or weather field."))
+    o.build()
+}
+
+pub fn describe_cloth() -> std.json.Value fails { ClothError } {
+    let controls = jparse(CONTROLS_JSON)?
+    let presets_list: [str; 6] = ["banner", "sheet", "cape", "curtain", "sail", "net"]
+    let patterns = JObj.new()
+    for pi in 0u64..6u64 {
+        let preset = presets_list[pi]
+        let doc = JObj.new()
+        doc.put("schema", ju32(1u32))
+        doc.put("preset", jstr(preset))
+        let pat = build_pattern(doc.build(), controls)?
+        let nodes = jlen(jget(pat.mesh, "positions") ?? jnull())
+        let grps = jget(pat.mesh, "groups") ?? jobj_empty()
+        let cols = if preset == "sail" {
+            jlen(jget(grps, "yard") ?? jnull()) / 2u64 - 1u64
+        } else {
+            jlen(jget(grps, "rail") ?? jnull()) - 1u64
+        }
+        let mult: u64 = if preset == "sail" { 2u64 } else { 1u64 }
+        let rows = nodes / ((cols + 1u64) * mult) - 1u64
+        let po = JObj.new()
+        po.put("width", jget(pat.fabric, "width") ?? jf64(1.0))
+        po.put("height", jget(pat.fabric, "height") ?? jf64(1.0))
+        po.put("columns", ju64(cols))
+        po.put("rows", ju64(rows))
+        po.put("nodes", ju64(nodes))
+        po.put("triangles", ju64(jlen(jget(pat.mesh, "triangles") ?? jnull())))
+        po.put("groups", jget(pat.mesh, "groups") ?? jobj_empty())
+        po.put("edgeGroups", jget(pat.mesh, "edgeGroups") ?? jobj_empty())
+        po.put("seams", jget(pat.mesh, "seams") ?? jnull())
+        po.put("attachments", move pat.attachments)
+        po.put("fabric", move pat.fabric)
+        po.put("solver", move pat.solver)
+        po.put("material", move pat.material)
+        patterns.put(preset, po.build())
+    }
+    let mnames = all_mat_names()
+    let mat_ranges = JObj.new()
+    for i in 0u64..9u64 {
+        if mat_bounds(mnames[i]) is .Some((lo, hi)) {
+            let b = JObj.new()
+            b.put("min", jf64(lo)); b.put("max", jf64(hi))
+            mat_ranges.put(mnames[i], b.build())
+        }
+    }
+    let all_presets: [str; 7] = ["banner", "sheet", "cape", "curtain", "sail", "net", "mesh"]
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("document", jstr("Cloth recipe"))
+    o.put("methods", jparse(TOOLS_JSON)?)
+    o.put("presets", jstr_slice(all_presets[0u64..7u64]))
+    o.put("patternDefaults", patterns.build())
+    o.put("materialRanges", mat_ranges.build())
+    o.put("materials", jparse(PRESETS_JSON)?)
+    let lim = JObj.new()
+    lim.put("vertices", ju64(SAFE_MAX_COUNT))
+    lim.put("triangles", ju64(SAFE_MAX_COUNT))
+    lim.put("edges", ju64(SAFE_MAX_COUNT))
+    lim.put("bends", ju64(SAFE_MAX_COUNT))
+    lim.put("work", ju32(SAFE_MAX_U32))
+    lim.put("documentBytes", ju64(MAX_SOURCE_BYTES))
+    o.put("limits", lim.build())
+    o.build()
+}
+
+/// Pure Blood Cloth cooker entry point supporting `describe`, `create`, `edit`, `validate`, `compile`, `load`.
+pub fn cook_tool(method: str, args: std.json.Value) -> std.json.Value fails { ClothError } {
+    if !j_is_object(args) { fail cook_err("args", "expected an object") }
+    if method == "describe" {
+        let empty_allowed: [str; 0] = []
+        cook_check_fields(args, "args", empty_allowed)?
+        return describe_cloth()?
+    }
+    if !(method == "create" || method == "edit" || method == "validate" || method == "compile" || method == "load") {
+        fail cook_err("method", "unknown Cloth tool")
+    }
+    let doc = if method == "create" {
+        let d = jclone(args)
+        if !jhas(d, "schema") { jset(mut d, "schema", ju32(1u32)) }
+        if !jhas(d, "preset") {
+            jset(mut d, "preset", jstr(if jhas(d, "mesh") { "mesh" } else { "banner" }))
+        }
+        move d
+    } else {
+        if method == "edit" {
+            let a_ed: [str; 3] = ["source", "patch", "expected"]
+            cook_check_fields(args, "args", a_ed)?
+        } else if method == "load" {
+            let a_ld: [str; 2] = ["source", "wind"]
+            cook_check_fields(args, "args", a_ld)?
+        } else {
+            let a_s: [str; 1] = ["source"]
+            cook_check_fields(args, "args", a_s)?
+        }
+        let .Some(d) = jget(args, "source") else {
+            fail cook_err("source", "attach an editable Cloth document")
+        }
+        if !j_is_object(d) { fail cook_err("source", "expected an object") }
+        let sch_ok = match jget(d, "schema") { .Some(v) => j_as_u64(v) == .Some(1u64), .None => false }
+        if !sch_ok { fail cook_err("schema", "expected Cloth document version 1") }
+        if method == "edit" {
+            if jget(args, "expected") is .Some(exp) {
+                if j_as_str(exp) != .Some(canonical_sha256(d)) {
+                    fail cook_err("expected", "source changed, inspect it again")
+                }
+            }
+            let patch = jget(args, "patch") ?? jnull()
+            if !j_is_object(patch) || jlen(patch) == 0u64 || jhas(patch, "schema") {
+                fail cook_err("patch", "edit at least one field and keep schema fixed")
+            }
+            jmerge(mut d, patch)
+        }
+        move d
+    }
+
+    let doc_enc = jencode_sorted_raw(doc)
+    let doc_bytes: [u8] = doc_enc
+    if doc_bytes.len() > MAX_SOURCE_BYTES { fail cook_err("source", "document exceeds maximum size") }
+    let controls = jparse(CONTROLS_JSON)?
+    let p = build_pattern(doc, controls)?
+    let m = cook_mesh(p.mesh)?
+    for i in 0u64..m.xyz.len() {
+        let px = m.xyz[i][0u64].to_f32()
+        let py = m.xyz[i][1u64].to_f32()
+        let pz = m.xyz[i][2u64].to_f32()
+        if px * px + py * py + pz * pz > 1.0e8f32 {
+            fail cook_err("mesh.positions", "a vertex is more than 10000 m from the origin")
+        }
+    }
+    let (textile, material) = cook_material(p, m, doc)?
+    let anchors = cook_anchors(p, mut m, doc)?
+    let cost = cook_budget(m, p, anchors)?
+
+    let idx_obj = JObj.new()
+    for ii in 0u64..m.index.len() {
+        if m.index.key_at(ii) is .Some(k) && m.index.val_at_view(ii) is .Some(vi) {
+            idx_obj.put(k.to_owned(), ju64(vi))
+        }
+    }
+    let rest_obj = JObj.new()
+    rest_obj.put("surface", jclone(m.surface))
+    rest_obj.put("ids", idx_obj.build())
+    rest_obj.put("panels", jget(p.mesh, "panels") ?? jnull())
+    rest_obj.put("faces", jget(m.names, "faces") ?? jnull())
+    rest_obj.put("pairs", jget(m.stitches, "pairs") ?? jnull())
+    rest_obj.put("seams", jget(m.stitches, "seam") ?? jnull())
+    let rest_sha = canonical_sha256(rest_obj.build())
+
+    let bind_obj = JObj.new()
+    bind_obj.put("rest", jstr(rest_sha))
+    bind_obj.put("render", jclone(m.render))
+    bind_obj.put("anchors", jclone(anchors))
+    let binding_sha = canonical_sha256(bind_obj.build())
+
+    let topo_tok = stable_token(rest_sha)?
+    let bind_tok = stable_token(binding_sha)?
+    jset(mut m.surface, "topology", ju32(topo_tok))
+    jset(mut m.surface, "binding", ju32(bind_tok))
+    jmerge(mut m.surface, p.solver)
+    let (records, layout) = cook_records(m, p, anchors, textile, controls, doc)?
+
+    let total_area: f64 = 0.0
+    for i in 0u64..m.areas.len() { total_area = total_area + m.areas[i] }
+    let cnt = JObj.new()
+    cnt.put("nodes", ju64(m.xyz.len()))
+    cnt.put("triangles", ju64(m.faces.len()))
+    cnt.put("links", ju64(m.links.len()))
+    cnt.put("hinges", ju64(m.hinges.len()))
+    cnt.put("stitches", jget(m.stitches, "count") ?? ju32(0u32))
+    cnt.put("mounts", jget(anchors, "count") ?? ju32(0u32))
+    cnt.put("renderVertices", jget(m.render, "vertices") ?? ju32(0u32))
+    cnt.put("renderFaces", jget(m.render, "triangles") ?? ju32(0u32))
+
+    let rep = JObj.new()
+    rep.put("valid", jbool(true))
+    rep.put("schema", ju32(1u32))
+    rep.put("preset", jget(doc, "preset") ?? jstr(""))
+    rep.put("layout", jstr(layout))
+    rep.put("sourceSha256", jstr(canonical_sha256(doc)))
+    rep.put("restSha256", jstr(rest_sha))
+    rep.put("bindingSha256", jstr(binding_sha))
+    rep.put("assetSha256", jstr(canonical_sha256(records)))
+    rep.put("topology", ju32(topo_tok))
+    rep.put("binding", ju32(bind_tok))
+    rep.put("counts", cnt.build())
+    rep.put("massKg", jget(material, "massKg") ?? jf64(0.0))
+    rep.put("material", move material)
+    rep.put("areaM2", jf64(total_area))
+    rep.put("diagnostics", jclone(m.diagnostics))
+    rep.put("cost", move cost)
+
+    if method == "load" {
+        rep.put("load", cook_load(p, m, textile, jget(args, "wind") ?? jnull())?)
+    }
+    if method == "create" || method == "edit" {
+        rep.put("source", move doc)
+    }
+    if method == "create" || method == "edit" || method == "compile" {
+        rep.put("records", move records)
+        rep.put("ids", move m.names)
+    }
+    rep.build()
+}
+
+// ============================================================================
+// `pe_plugin.AuthorPlugin` Implementation (9 Commands + 16 @component Schemas)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ClothAuthorPlugin {}
+
+pub impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
+    fn id(_p: ClothAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: ClothAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        // 6 Cooker commands (read-only)
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.describe", domain: "cloth", grant: .None, effect: .Read,
+            signature: "",
+            result: "version:integer document presets:array patternDefaults:object materials:object limits:object",
+            summary: "Inspect supported Cloth patterns, indexed mesh fields, material presets, attachment modes, edit syntax, and solver limits.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.create", domain: "cloth", grant: .None, effect: .Read,
+            signature: "preset? shape?:object material?:object fabric?:object solver?:object attachments?:array mesh?:object maps?:array compact?",
+            result: "valid:boolean source:object records:object ids:object assetSha256",
+            summary: "Create a Cloth v1 recipe document (banner, sheet, cape, curtain, net, sail, or mesh) and compile typed component records.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.edit", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object patch:object expected?",
+            result: "valid:boolean source:object records:object ids:object assetSha256",
+            summary: "Apply a JSON merge patch to a Cloth source document, recalculate geometry, and refuse invalid changes.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.validate", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object",
+            result: "valid:boolean counts:object material:object diagnostics:object cost:object",
+            summary: "Validate an editable Cloth source against solver capacities and report physical mass, panel boundaries, seam counts, and work cost.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.compile", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object",
+            result: "valid:boolean records:object ids:object assetSha256",
+            summary: "Derive typed Cloth component records and stable ID tables.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.load", domain: "cloth", grant: .None, effect: .Read,
+            signature: "source:object wind:array",
+            result: "valid:boolean load:object",
+            summary: "Estimate steady aerodynamic pressure and tangential drag force (N) and torque (N m) on a rest cloth mesh under a world wind vector.",
+        })?
+        // 3 Project commands with explicit Grants
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.configure", domain: "cloth", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level? value:object",
+            result: "revision details:object",
+            summary: "Set game.pluginConfigs.cloth with solver, wind, capacity, collider, panel, and garment configuration.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.clear", domain: "cloth", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level?",
+            result: "revision details:object",
+            summary: "Remove game.pluginConfigs.cloth so cloth becomes dormant unless entities declare cloth components.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "cloth.inspect", domain: "cloth", grant: .Some(.Read), effect: .Read,
+            signature: "revision? level?",
+            result: "revision configured:boolean active:boolean config:object limits:object",
+            summary: "Inspect authored game.pluginConfigs.cloth and runtime budget limits.",
+        })?
+    }
+
+    fn register_schemas(_p: ClothAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_FABRIC, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Physical cloth fabric material, aerodynamic pressure/skin drag, wind, obstacle collision, and reaction coupling.",
+            schema_json: std.Component.component_schema_json<FabricMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_REACTION_BODY, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Authorizes a dynamic rigid body to receive reaction force and torque impulses from attached cloth.",
+            schema_json: std.Component.component_schema_json<ReactionBodyMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_SURFACE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Indexed triangle-mesh cloth topology, solver substeps/iterations, contact budgets, and diagnostic overlay mode.",
+            schema_json: std.Component.component_schema_json<SurfaceMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_TEXTILE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Per-node physical density/thickness/friction/damping/mass and anisotropic warp/weft/shear/bend compliance.",
+            schema_json: std.Component.component_schema_json<TextileMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_ANCHORS, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Named cloth attachment groups binding mesh nodes to bodies, world space, sockets, or skeletal bones.",
+            schema_json: std.Component.component_schema_json<AnchorsMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_STITCHES, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Tearable seam stitches joining cloth boundary pairs with compliance, break load, and overload duration.",
+            schema_json: std.Component.component_schema_json<StitchesMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_RENDER, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Render-mesh UV and barycentric skinning map projecting simulated cloth triangles onto display geometry.",
+            schema_json: std.Component.component_schema_json<RenderMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_SCATTER, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "GPU vertex-scatter slot mapping indexed cloth deformation outputs into the core vertex-delta stream.",
+            schema_json: std.Component.component_schema_json<ScatterMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_PLAYBACK, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Deterministic keyframe playback and seek state for pre-recorded cloth timelines.",
+            schema_json: std.Component.component_schema_json<PlaybackMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_GARMENT, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Cosmetic GPU-draped garment (cape/cloak/banner) attached to an actor or skeletal joint.",
+            schema_json: std.Component.component_schema_json<GarmentMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_WARDROBE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Batched cosmetic wardrobe driving multiple actor garments from one shared wind and LOD range.",
+            schema_json: std.Component.component_schema_json<WardrobeMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_GARMENT_SET, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Grouped cosmetic garments sharing dimensions, orientation, wind, and optional skeletal joint.",
+            schema_json: std.Component.component_schema_json<GarmentSetMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_SUPPORT_START, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Initial velocity and angular velocity override for moving support obstacle bodies.",
+            schema_json: std.Component.component_schema_json<SupportStartMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_QUALITY_RANGE, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Distance-based cosmetic LOD and distant-clip representation switching for non-authoritative cloth.",
+            schema_json: std.Component.component_schema_json<QualityRangeMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_EDGE_CURVES, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "Signed cubic boundary curves smoothing open cloth rims in GPU shaders.",
+            schema_json: std.Component.component_schema_json<EdgeCurvesMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_EMBLEM, plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID),
+            summary: "32-bit-packed heraldic motif bitmask rendered onto indexed cloth surfaces.",
+            schema_json: std.Component.component_schema_json<EmblemMeta>(),
+        })?
+    }
+
+    fn execute_command(
+        _p: ClothAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+        }
+        let cooker_names: [str; 6] = [
+            "cloth.describe", "cloth.create", "cloth.edit",
+            "cloth.validate", "cloth.compile", "cloth.load",
+        ]
+        for i in 0u64..6u64 {
+            if cmd == cooker_names[i] {
+                let short_m = cmd[6u64..cmd.len()]
+                let res = cook_tool(short_m, args) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                return jencode_canonical(res)
+            }
+        }
+        if cmd == "cloth.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(raw_val) = jget(args, "value") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "cloth.configure requires value: object" }
+            }
+            let cfg = ClothConfig.from_json(raw_val) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            cfg.validate() catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            let serialized = jencode_canonical(cfg.to_json_norm0())
+            let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), serialized.clone())
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("configured", jbool(true))
+            out.put("panels", ju64(cfg.panels.len()))
+            out.put("garments", ju64(cfg.garments.len()))
+            out.put("colliders", ju64(cfg.colliders.len()))
+            out.put("config", cfg.to_json_norm0())
+            return jencode_canonical(out.build())
+        }
+        if cmd == "cloth.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            let removed = ctx.plugin_configs.remove(PLUGIN_ID)
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("cleared", jbool(removed.is_some()))
+            out.put("active", jbool(false))
+            return jencode_canonical(out.build())
+        }
+        if cmd == "cloth.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let cfg_opt = ctx.plugin_configs.get_cloned(PLUGIN_ID)
+            let configured = cfg_opt.is_some()
+            let cfg = match cfg_opt {
+                .Some(s) => {
+                    let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => jobj_empty() }
+                    ClothConfig.from_json(v) catch { ClothError { .. } => ClothConfig.default() }
+                }
+                .None => ClothConfig.default()
+            }
+            let lim = JObj.new()
+            lim.put("maxPanels", ju64(SAFE_MAX_COUNT))
+            lim.put("maxSheets", ju64(SAFE_MAX_COUNT))
+            lim.put("maxGarments", ju64(SAFE_MAX_COUNT))
+            lim.put("workBudget", ju32(SAFE_MAX_U32))
+            lim.put("defaultMaxPanels", ju64(DEFAULT_MAX_PANELS))
+            lim.put("defaultMaxSheets", ju64(DEFAULT_MAX_SHEETS))
+            lim.put("defaultMaxGarments", ju64(DEFAULT_MAX_GARMENTS))
+            lim.put("defaultWorkBudget", ju32(DEFAULT_WORK_BUDGET))
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("configured", jbool(configured))
+            out.put("active", jbool(configured))
+            out.put("config", cfg.to_json_norm0())
+            out.put("limits", lim.build())
+            return jencode_canonical(out.build())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}

@@ -1,0 +1,845 @@
+/// Unified authoring and cooker plugin (`OceanAuthorPlugin: pe_plugin.AuthorPlugin`).
+/// Implements all 12 commands (`ocean.describe/create/edit/validate/spectrum/trim/compile` +
+/// `water.configure/clear/inspect/sample/query`), RFC 6902 JSON Pointer atomic patching with
+/// SHA-256 `expected` guards, all 4 component schemas (`ocean.Hull`, `ocean.Piece`,
+/// `ocean.PieceParts`, `ocean.Rock`), and `Grant` enforcement.
+/// 1:1 port of `plugins/ocean/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_ocean
+
+pub const WATER_GUIDE: str = "Use water.configure with value {bodies:[{id:'bay',kind:'lake',center:[0,0],radius:[8,6],height:1,flow:[0.7,0],waves:[{direction:[1,0],amplitude:0.1,wavelength:6}]}]} or {spectral:{level:0,wind:[-10,0],fetch:90000}}. Use ocean.describe/create/edit/validate/spectrum/trim/compile for spectral ocean authoring."
+
+pub const OCEAN_SWITCHES: [str; 9] = [
+    "whitecaps", "surf", "hullWake", "ripples",
+    "crestSpray", "rockSpray", "bowSpray", "sternSpray", "bathymetry",
+]
+
+priv const AUTHOR_TAU: f64 = 6.28318530717958647692528676655900577
+
+// ============================================================================
+// Canonical Document Normalization, SHA-256 Digest & RFC 6902 JSON Patch
+// ============================================================================
+
+priv fn fmt_canonical_num_text(text: str) -> str {
+    let raw = std.num.parse_f64(text) catch { std.Malformed { .. } => return "null" }
+    let clean = canon_zero_f64(raw)
+    let fl = std.f64.floor(clean)
+    if std.f64.is_finite(clean) && clean == fl && clean >= -9007199254740991.0 && clean <= 9007199254740991.0 {
+        let iv: i64 = clean.to_i64()
+        "${iv}"
+    } else {
+        pe_codec.fmt_f64_shortest(clean)
+    }
+}
+
+priv fn json_str_literal(s: str) -> str {
+    std.text.show(std.json.Value.Str { value: s.clone() })
+}
+
+/// Converts `std.json.Value` to canonical compact JSON text (sorted object keys, normalized floats:
+/// `-0.0` -> `0`, integral floats like `1.0` -> `1`), matching `author.rs::normalize_document`.
+pub fn canonical_doc_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => fmt_canonical_num_text(value.text)
+        .Str { value } => json_str_literal(value)
+        .List { items } => {
+            let out: str = "["
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(canonical_doc_json(items[i]))
+            }
+            out.push("]")
+            out
+        }
+        .Object { keys, values } => {
+            let n = keys.len()
+            let idx = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { idx.push(i) }
+            // Deterministic insertion sort on keys
+            for i in 1u64..n {
+                let j = i
+                while j > 0u64 {
+                    if pe_codec.cmp_str_bytes(keys[idx[j]], keys[idx[j - 1u64]]) is .Less {
+                        idx.swap(j, j - 1u64)
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            let out: str = "{"
+            for i in 0u64..n {
+                if i > 0u64 { out.push(",") }
+                let k = idx[i]
+                out.push(json_str_literal(keys[k]))
+                out.push(":")
+                out.push(canonical_doc_json(values[k]))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+/// Canonical SHA-256 hex digest of a JSON document (matches `author.rs::document_digest`).
+pub fn document_digest(v: std.json.Value) -> str {
+    pe_codec.sha256_str(canonical_doc_json(v))
+}
+
+/// Normalizes numeric values inside a JSON tree in place (`-0.0 -> 0.0`).
+pub fn normalize_document(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => .Number { value: std.json.Number { text: fmt_canonical_num_text(value.text) } }
+        .Str { value } => .Str { value: value.clone() }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() { out.push(normalize_document(items[i])) }
+            .List { items: move out }
+        }
+        .Object { keys, values } => {
+            let ob = std.json.object()
+            for i in 0u64..keys.len() {
+                ob.push(keys[i], normalize_document(values[i]))
+            }
+            ob.finish()
+        }
+    }
+}
+
+priv fn split_pointer(path: str) -> Vec<str> fails { OceanError } {
+    if path.is_empty() { return Vec.new<str>() }
+    let bytes: [u8] = path
+    if bytes[0u64] != 47u8 { // '/'
+        fail ocean_err("JSON Pointer must start with '/'")
+    }
+    let out = Vec.new<str>()
+    let cur: str = ""
+    let i: u64 = 1u64
+    let n = bytes.len()
+    while i < n {
+        let c = bytes[i]
+        if c == 47u8 {
+            out.push(cur.clone())
+            cur = ""
+            i += 1u64
+        } else if c == 126u8 { // '~'
+            if i + 1u64 >= n { fail ocean_err("trailing '~' in JSON Pointer") }
+            let next = bytes[i + 1u64]
+            if next == 48u8 { // '0' -> '~'
+                cur.push("~")
+            } else if next == 49u8 { // '1' -> '/'
+                cur.push("/")
+            } else {
+                fail ocean_err("invalid '~' escape in JSON Pointer")
+            }
+            i += 2u64
+        } else {
+            let ch = std.text.from_utf8_lossy(bytes[i..(i + 1u64)])
+            cur.push(ch)
+            i += 1u64
+        }
+    }
+    out.push(cur)
+    out
+}
+
+/// Parses an RFC 6902 array index token, rejecting leading zeros (`"00"`, `"01"`).
+priv fn parse_rfc6902_index(tok: str) -> u64 fails { OceanError } {
+    let bytes: [u8] = tok
+    let n = bytes.len()
+    if n == 0u64 { fail ocean_err("empty array index") }
+    if n > 1u64 && bytes[0u64] == 48u8 {
+        fail ocean_err("RFC 6902 rejects leading zeros in array index '${tok}'")
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { fail ocean_err("non-digit array index '${tok}'") }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn json_get_ptr(doc: std.json.Value, tokens: [str], depth: u64) -> Option<std.json.Value> fails { OceanError } {
+    if depth == tokens.len() { return .Some(doc.clone()) }
+    let tok = tokens[depth]
+    match doc {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == tok {
+                    return json_get_ptr(values[i], tokens, depth + 1u64)?
+                }
+            }
+            .None
+        }
+        .List { items } => {
+            let idx = parse_rfc6902_index(tok)?
+            if idx >= items.len() { return .None }
+            json_get_ptr(items[idx], tokens, depth + 1u64)?
+        }
+        _ => .None
+    }
+}
+
+priv fn json_apply_op(
+    doc: std.json.Value,
+    op: str,
+    tokens: [str],
+    depth: u64,
+    new_val: Option<std.json.Value>,
+) -> std.json.Value fails { OceanError } {
+    if tokens.len() == 0u64 {
+        if op == "replace" || op == "add" {
+            let .Some(v) = new_val else { fail ocean_err("missing value") }
+            return v.clone()
+        }
+        fail ocean_err("cannot ${op} root document")
+    }
+    let last = depth + 1u64 == tokens.len()
+    let tok = tokens[depth]
+    match doc {
+        .Object { keys, values } => {
+            let ob = std.json.object()
+            let found = false
+            for i in 0u64..keys.len() {
+                if keys[i] == tok {
+                    found = true
+                    if last {
+                        if op == "remove" {
+                            // drop entry
+                        } else if op == "replace" || op == "add" {
+                            let .Some(v) = new_val else { fail ocean_err("missing value") }
+                            ob.push(keys[i], v)
+                        } else {
+                            fail ocean_err("unsupported op ${op}")
+                        }
+                    } else {
+                        let updated = json_apply_op(values[i], op, tokens, depth + 1u64, new_val)?
+                        ob.push(keys[i], updated)
+                    }
+                } else {
+                    ob.push(keys[i], values[i])
+                }
+            }
+            if !found {
+                if last && op == "add" {
+                    let .Some(v) = new_val else { fail ocean_err("missing value") }
+                    ob.push(tok, v)
+                } else {
+                    fail ocean_err("JSON Pointer target '${tok}' not found")
+                }
+            }
+            ob.finish()
+        }
+        .List { items } => {
+            if last && op == "add" && tok == "-" {
+                let .Some(v) = new_val else { fail ocean_err("missing value") }
+                let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0u64..items.len() { out.push(items[i].clone()) }
+                out.push(v.clone())
+                return .List { items: move out }
+            }
+            let idx = parse_rfc6902_index(tok)?
+            if last && op == "add" {
+                if idx > items.len() { fail ocean_err("array add index out of bounds") }
+                let .Some(v) = new_val else { fail ocean_err("missing value") }
+                let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0u64..idx { out.push(items[i].clone()) }
+                out.push(v.clone())
+                for i in idx..items.len() { out.push(items[i].clone()) }
+                return .List { items: move out }
+            }
+            if idx >= items.len() { fail ocean_err("array index ${idx} out of bounds") }
+            if last && op == "remove" {
+                let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0u64..items.len() {
+                    if i != idx { out.push(items[i].clone()) }
+                }
+                return .List { items: move out }
+            }
+            if last && op == "replace" {
+                let .Some(v) = new_val else { fail ocean_err("missing value") }
+                let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0u64..items.len() {
+                    out.push(if i == idx { v.clone() } else { items[i].clone() })
+                }
+                return .List { items: move out }
+            }
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                if i == idx {
+                    out.push(json_apply_op(items[i], op, tokens, depth + 1u64, new_val)?)
+                } else {
+                    out.push(items[i].clone())
+                }
+            }
+            .List { items: move out }
+        }
+        _ => fail ocean_err("cannot traverse scalar at '${tok}'")
+    }
+}
+
+/// Applies an atomic RFC 6902 JSON Patch (`add`, `remove`, `replace`, `test`) with optional
+/// SHA-256 `expected` precondition guard.
+pub fn patch_document(doc: std.json.Value, patch_args: std.json.Value) -> std.json.Value fails { OceanError } {
+    let cur = normalize_document(doc)
+    let expected: Option<str> = .None
+    let ops_arr = Vec.new<std.json.Value>()
+    match patch_args {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == "expected" {
+                    if values[i] is .Str { value } { expected = .Some(value.clone()) }
+                } else if keys[i] == "ops" {
+                    if values[i] is .List { items } {
+                        for j in 0u64..items.len() { ops_arr.push(items[j].clone()) }
+                    } else {
+                        fail ocean_err("ops must be an array")
+                    }
+                }
+            }
+        }
+        _ => fail ocean_err("patch args must be an object")
+    }
+    if expected is .Some(exp) {
+        let actual = document_digest(cur)
+        if actual != exp {
+            fail ocean_err("expected documentSha256 mismatch (got ${actual}, expected ${exp})")
+        }
+    }
+    for i in 0u64..ops_arr.len() {
+        let op_name: str = ""
+        let path: str = ""
+        let val_opt: Option<std.json.Value> = .None
+        match ops_arr[i] {
+            .Object { keys, values } => {
+                for j in 0u64..keys.len() {
+                    if keys[j] == "op" {
+                        if values[j] is .Str { value } { op_name = value.clone() }
+                    } else if keys[j] == "path" {
+                        if values[j] is .Str { value } { path = value.clone() }
+                    } else if keys[j] == "value" {
+                        val_opt = .Some(normalize_document(values[j]))
+                    }
+                }
+            }
+            _ => fail ocean_err("patch op must be an object")
+        }
+        let tokens = split_pointer(path)?
+        if op_name == "test" {
+            let .Some(want) = val_opt else { fail ocean_err("test op requires value") }
+            let .Some(got) = json_get_ptr(cur, tokens.view_of(), 0u64)? else {
+                fail ocean_err("test target '${path}' missing")
+            }
+            if canonical_doc_json(got) != canonical_doc_json(want) {
+                fail ocean_err("test op failed at '${path}'")
+            }
+        } else {
+            cur = json_apply_op(cur, op_name, tokens.view_of(), 0u64, val_opt)?
+        }
+    }
+    normalize_document(cur)
+}
+
+// ============================================================================
+// Cooker Methods (`ocean.describe/create/edit/validate/spectrum/trim/compile`)
+// ============================================================================
+
+/// Builds a stock editable ocean document JSON string for any of the 5 named presets.
+pub fn preset_document_json(name: str) -> str fails { OceanError } {
+    let .Some(p) = preset_by_name(name) else {
+        fail ocean_err("unknown ocean preset '${name}'")
+    }
+    let sp = p.to_spectral()
+    let hull_str = if name == "passage" || name == "crossing" {
+        "[{\"center\":[0,0,0],\"halfExtents\":[8,3,2.5],\"id\":\"vessel_0\",\"mass\":149500}]"
+    } else {
+        "[]"
+    }
+    let rip_str = if name == "shore" {
+        "[{\"amplitude\":0.35,\"point\":[4,-2],\"radius\":1.1,\"tick\":30}]"
+    } else {
+        "[]"
+    }
+    "{\"hulls\":${hull_str},\"preset\":\"${name}\",\"ripples\":${rip_str},\"rocks\":[],\"sea\":${sp.to_json_str()}}"
+}
+
+/// Snaps a swell `[dx, dz, amp, wavelength]` onto the 192 m / 48 m Fourier lattice bin
+/// (matches `author.rs::cook_swell`).
+@deterministic
+pub fn cook_swell_bin(sw: [f32; 4]) -> ([i32; 2], f32, f32, f32) {
+    let x = sw[0u64]
+    let z = sw[1u64]
+    let amp = sw[2u64]
+    let wl = sw[3u64]
+    let len = sqrt_f32(x * x + z * z)
+    if len < 1.0e-6f32 || wl <= 0.0f32 || amp <= 0.0f32 {
+        return ([0i32, 0i32], 0.0f32, 0.0f32, 0.0f32)
+    }
+    let mid = wl < 12.8f32
+    let period = if mid { 48.0f32 } else { 192.0f32 }
+    let radius = if mid { std.f32.min(48.0f32 / wl, 11.25f32) } else { std.f32.max(192.0f32 / wl, 1.0f32) }
+    let rx = x / len * radius
+    let rz = z / len * radius
+    let bx: i32 = (rx + (if rx < 0.0f32 { -0.5f32 } else { 0.5f32 })).to_i32()
+    let bz: i32 = (rz + (if rz < 0.0f32 { -0.5f32 } else { 0.5f32 })).to_i32()
+    let bmag = sqrt_f32((bx * bx + bz * bz).to_f32())
+    let actual_wl = if bmag > 0.0f32 { period / bmag } else { wl }
+    let k = 6.283185307179586f32 / std.f32.max(actual_wl, 0.1f32)
+    let speed = sqrt_f32(GRAVITY / k)
+    let t_period = actual_wl / std.f32.max(speed, 1.0e-5f32)
+    ([bx, bz], actual_wl, speed, t_period)
+}
+
+priv fn obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    if val is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn resolve_source_doc(args: std.json.Value) -> std.json.Value fails { OceanError } {
+    if obj_get(args, "source") is .Some(src) {
+        return normalize_document(src)
+    }
+    let pname: str = match obj_get(args, "preset") {
+        .Some(.Str { value }) => value
+        _ => "passage"
+    }
+    let doc_s = preset_document_json(pname)?
+    let parsed = std.json.Value.parse(doc_s) catch {
+        std.json.Bad { .. } => fail ocean_err("internal preset JSON error")
+    }
+    normalize_document(parsed)
+}
+
+priv fn validate_source_doc(doc: std.json.Value) -> (Vec<str>, SpectralConfig, Vec<ScheduledRipple>) {
+    let issues = Vec.new<str>()
+    let sp = match obj_get(doc, "sea") {
+        .Some(sea_v) => {
+            let res = try parse_spectral_json(sea_v)
+            match res {
+                .Ok(c) => {
+                    let vres = try c.validate()
+                    if vres is .Err(e) { issues.push(e.message) }
+                    c
+                }
+                .Err(e) => { issues.push(e.message); SpectralConfig.default() }
+            }
+        }
+        .None => { issues.push("ocean document missing `sea` object"); SpectralConfig.default() }
+    }
+    let ripples = Vec.new<ScheduledRipple>()
+    if obj_get(doc, "ripples") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let rr = items[i]
+            let tick: u32 = match obj_get(rr, "tick") { .Some(v) => json_as_u32(v) ?? 0u32, _ => 0u32 }
+            let amp: f32 = match obj_get(rr, "amplitude") { .Some(v) => json_as_f32(v) ?? 0.0f32, _ => 0.0f32 }
+            let rad: f32 = match obj_get(rr, "radius") { .Some(v) => json_as_f32(v) ?? 0.0f32, _ => 0.0f32 }
+            let pt: [f32; 2] = match obj_get(rr, "point") { .Some(v) => json_as_f32_2(v) ?? [0.0f32, 0.0f32], _ => [0.0f32, 0.0f32] }
+            if i > 0u64 && tick < ripples[i - 1u64].tick {
+                issues.push("ripples must be sorted by non-decreasing tick")
+            }
+            if !valid_xy(pt) || rad < 0.05f32 || rad > 100.0f32 {
+                issues.push("ripple ${i} has invalid point or radius")
+            }
+            ripples.push(ScheduledRipple { tick, point: pt, amplitude: amp, radius: rad })
+        }
+    }
+    (move issues, sp, move ripples)
+}
+
+priv fn estimate_hs_m(sp: SpectralConfig, weather_wind: f32, vol_vel: [f32; 2]) -> f32 {
+    let rt = SpectralRuntime.from_config(sp, sp.seed)
+    let wx = sp.wind[0u64] + sp.weather * (weather_wind * 5.0f32 * rt.wind_dir[0u64] + vol_vel[0u64] - sp.wind[0u64])
+    let wz = sp.wind[1u64] + sp.weather * (weather_wind * 5.0f32 * rt.wind_dir[1u64] + vol_vel[1u64] - sp.wind[1u64])
+    let adj = sp
+    adj.wind = [wx, wz]
+    let rt2 = SpectralRuntime.from_config(adj, sp.seed)
+    let sea = empty_sea()
+    let sl = sea.len()
+    rt2.pack_header(60u32, mut sea.items.slice_mut(0u64, sl))
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+    let m0 = 0.0f32
+    for i in 0u64..basis.count.to_u64() {
+        let a = basis.waves[i].a
+        let amp2 = a[0u64] * a[0u64] + a[1u64] * a[1u64]
+        m0 = m0 + 0.5f32 * amp2
+    }
+    4.0f32 * sqrt_f32(m0)
+}
+
+priv fn build_trim_hulls_json(doc: std.json.Value, sp: SpectralConfig) -> str {
+    let out: str = "["
+    let count: u64 = 0u64
+    if obj_get(doc, "hulls") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let h = items[i]
+            let id: str = match obj_get(h, "id") { .Some(.Str { value }) => value, _ => "vessel_${i}" }
+            let mass: f32 = match obj_get(h, "mass") { .Some(v) => json_as_f32(v) ?? 50000.0f32, _ => 50000.0f32 }
+            let half: [f32; 3] = match obj_get(h, "halfExtents") { .Some(v) => json_as_f32_3(v) ?? [8.0f32, 3.0f32, 2.5f32], _ => [8.0f32, 3.0f32, 2.5f32] }
+            // Match default 12-column tapered hull sealed volume & equilibrium trim
+            let widths: [f32; 6] = [0.66f32, 0.80f32, 0.91f32, 0.83f32, 0.64f32, 0.34f32]
+            let depths: [f32; 6] = [0.60f32, 0.84f32, 0.95f32, 0.94f32, 0.76f32, 0.49f32]
+            let cap_vol = 0.0f32
+            let area_total = 0.0f32
+            for k in 0u64..6u64 {
+                let area = 2.0f32 * (half[0u64] * half[2u64] * widths[k] / 3.0f32)
+                let col_h = half[1u64] * (1.0f32 + depths[k])
+                cap_vol = cap_vol + area * col_h
+                area_total = area_total + area
+            }
+            let max_mass = cap_vol * sp.density
+            let can_float = mass < max_mass
+            // Binary-search equilibrium origin height above water_level
+            let lo = -half[1u64]
+            let hi = half[1u64]
+            let eq_y = 0.0f32
+            if can_float {
+                for _ in 0u64..32u64 {
+                    let mid = 0.5f32 * (lo + hi)
+                    let sub_vol = 0.0f32
+                    for k in 0u64..6u64 {
+                        let area = 2.0f32 * (half[0u64] * half[2u64] * widths[k] / 3.0f32)
+                        let keel = mid - half[1u64] * depths[k]
+                        let col_h = half[1u64] * (1.0f32 + depths[k])
+                        let wet = pe_math.f32_clamp(-keel, 0.0f32, col_h)
+                        sub_vol = sub_vol + area * wet
+                    }
+                    if sub_vol * sp.density > mass { lo = mid } else { hi = mid }
+                }
+                eq_y = 0.5f32 * (lo + hi)
+            }
+            let cf_s = if can_float { "true" } else { "false" }
+            let eq_s = pe_codec.fmt_f32_shortest(eq_y)
+            let cap_s = pe_codec.fmt_f32_shortest(cap_vol)
+            let res_s = pe_codec.fmt_f32_shortest(std.f32.max(0.0f32, max_mass - mass))
+            if count > 0u64 { out.push(",") }
+            out.push("{\"canFloat\":${cf_s},\"capacityM3\":${cap_s},\"id\":\"${id}\",\"originAboveWaterM\":${eq_s},\"reserveMassKg\":${res_s}}")
+            count += 1u64
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn build_plan_json(doc: std.json.Value, sp: SpectralConfig, ripples: [ScheduledRipple]) -> (str, str) {
+    let cfg = OceanConfig {
+        spectral: .Some(sp)
+        bodies: Vec.new<WaterBody>()
+        dry: Vec.new<DryDeck>()
+        ripples: Vec.with_capacity<ScheduledRipple>(ripples.len())
+    }
+    for i in 0u64..ripples.len() { cfg.ripples.push(ripples[i]) }
+    let plugin_cfg_json = cfg.to_canonical_json()
+
+    let actors: str = "["
+    let ops: str = "[{\"op\":\"water.configure\",\"value\":${plugin_cfg_json}}"
+    let acount: u64 = 0u64
+    if obj_get(doc, "hulls") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let h = items[i]
+            let id: str = match obj_get(h, "id") { .Some(.Str { value }) => value, _ => "vessel_${i}" }
+            let ctr_s = match obj_get(h, "center") { .Some(c) => canonical_doc_json(c), .None => "[0,0,0]" }
+            if acount > 0u64 { actors.push(",") }
+            actors.push("{\"PluginData\":{\"ocean.Hull\":{}},\"center\":${ctr_s},\"id\":\"${id}\"}")
+            ops.push(",{\"at\":${ctr_s},\"components\":{\"PluginData\":{\"ocean.Hull\":{}}},\"id\":\"${id}\",\"op\":\"create\"}")
+            acount += 1u64
+        }
+    }
+    actors.push("]")
+    ops.push("]")
+    let plan = "{\"actors\":${actors},\"patchOps\":${ops}}"
+    (plan, plugin_cfg_json)
+}
+
+/// Executes any of the 7 `ocean.*` cooker methods (`describe`, `create`, `edit`, `validate`,
+/// `spectrum`, `trim`, `compile`).
+pub fn cook_handle(method: str, args_json: str) -> str fails { OceanError } {
+    let args = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => fail ocean_err("malformed ocean cooker JSON")
+    }
+    if method == "describe" {
+        let ps: str = "{"
+        for i in 0u64..5u64 {
+            let name = PRESET_NAMES[i]
+            if i > 0u64 { ps.push(",") }
+            if preset_by_name(name) is .Some(p) {
+                ps.push("\"${name}\":${p.to_spectral().to_json_str()}")
+            }
+        }
+        ps.push("}")
+        return "{\"id\":\"ocean\",\"limits\":{\"storageBytes\":${HYDRO_GPU_BYTES},\"maxSprayCapacity\":${MAX_SPRAY_CAPACITY}},\"methods\":{\"compile\":{},\"create\":{},\"describe\":{},\"edit\":{},\"spectrum\":{},\"trim\":{},\"validate\":{}},\"presets\":${ps}}"
+    }
+    if method == "create" {
+        let doc = resolve_source_doc(args)?
+        let (issues, sp, ripples) = validate_source_doc(doc)
+        if !issues.is_empty() { fail ocean_err(issues[0u64]) }
+        let (plan, _) = build_plan_json(doc, sp, ripples.view_of())
+        let sha = document_digest(doc)
+        let src_s = canonical_doc_json(doc)
+        return "{\"documentSha256\":\"${sha}\",\"ok\":true,\"plan\":${plan},\"source\":${src_s}}"
+    }
+    if method == "edit" {
+        let doc = resolve_source_doc(args)?
+        let patched = patch_document(doc, args)?
+        let (issues, sp, ripples) = validate_source_doc(patched)
+        if !issues.is_empty() { fail ocean_err(issues[0u64]) }
+        let (plan, _) = build_plan_json(patched, sp, ripples.view_of())
+        let sha = document_digest(patched)
+        let src_s = canonical_doc_json(patched)
+        return "{\"documentSha256\":\"${sha}\",\"ok\":true,\"plan\":${plan},\"source\":${src_s}}"
+    }
+    if method == "validate" {
+        let doc = resolve_source_doc(args)?
+        let (issues, _, _) = validate_source_doc(doc)
+        let ok_s = if issues.is_empty() { "true" } else { "false" }
+        let is_s: str = "["
+        for i in 0u64..issues.len() {
+            if i > 0u64 { is_s.push(",") }
+            is_s.push(json_str_literal(issues[i]))
+        }
+        is_s.push("]")
+        return "{\"issues\":${is_s},\"ok\":${ok_s},\"warnings\":[]}"
+    }
+    if method == "spectrum" {
+        let doc = resolve_source_doc(args)?
+        let (_, sp, _) = validate_source_doc(doc)
+        let ww: f32 = match obj_get(args, "weatherWind") { .Some(v) => json_as_f32(v) ?? 0.0f32, _ => 0.0f32 }
+        let vv: [f32; 2] = match obj_get(args, "volumeVelocity") { .Some(v) => json_as_f32_2(v) ?? [0.0f32, 0.0f32], _ => [0.0f32, 0.0f32] }
+        let hs = estimate_hs_m(sp, ww, vv)
+        let (bin_a, wl_a, spd_a, per_a) = cook_swell_bin(sp.swell_a)
+        let (bin_b, wl_b, spd_b, per_b) = cook_swell_bin(sp.swell_b)
+        let sha = document_digest(doc)
+        let hs_s = pe_codec.fmt_f32_shortest(hs)
+        let wla = pe_codec.fmt_f32_shortest(wl_a)
+        let spa = pe_codec.fmt_f32_shortest(spd_a)
+        let pea = pe_codec.fmt_f32_shortest(per_a)
+        let wlb = pe_codec.fmt_f32_shortest(wl_b)
+        let spb = pe_codec.fmt_f32_shortest(spd_b)
+        let peb = pe_codec.fmt_f32_shortest(per_b)
+        return "{\"documentSha256\":\"${sha}\",\"ok\":true,\"spectrum\":{\"estimatedSignificantHeightM\":${hs_s},\"swellA\":{\"bin\":[${bin_a[0u64]},${bin_a[1u64]}],\"periodS\":${pea},\"speedMps\":${spa},\"wavelengthM\":${wla}},\"swellB\":{\"bin\":[${bin_b[0u64]},${bin_b[1u64]}],\"periodS\":${peb},\"speedMps\":${spb},\"wavelengthM\":${wlb}}}}"
+    }
+    if method == "trim" {
+        let doc = resolve_source_doc(args)?
+        let (_, sp, _) = validate_source_doc(doc)
+        let hulls_json = build_trim_hulls_json(doc, sp)
+        let sha = document_digest(doc)
+        return "{\"documentSha256\":\"${sha}\",\"hulls\":${hulls_json},\"ok\":true}"
+    }
+    if method == "compile" {
+        let doc = resolve_source_doc(args)?
+        let (issues, sp, ripples) = validate_source_doc(doc)
+        if !issues.is_empty() { fail ocean_err(issues[0u64]) }
+        let (plan, plugin_cfg) = build_plan_json(doc, sp, ripples.view_of())
+        let sha = document_digest(doc)
+        return "{\"documentSha256\":\"${sha}\",\"ok\":true,\"plan\":${plan},\"pluginConfig\":${plugin_cfg}}"
+    }
+    fail ocean_err("unknown ocean cooker method '${method}'")
+}
+
+// ============================================================================
+// AuthorPlugin Implementation (`OceanAuthorPlugin`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct OceanAuthorPlugin {}
+
+priv fn mk_cmd(
+    name: str,
+    domain: str,
+    grant: Option<pe_plugin.Grant>,
+    effect: pe_plugin.CommandEffect,
+    sig: str,
+    res: str,
+    summary: str,
+) -> pe_plugin.CommandDef {
+    pe_plugin.CommandDef {
+        name: name.clone()
+        domain: domain.clone()
+        grant
+        effect
+        signature: sig.clone()
+        result: res.clone()
+        summary: summary.clone()
+    }
+}
+
+pub impl pe_plugin.AuthorPlugin for OceanAuthorPlugin {
+    fn id(_p: OceanAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(OCEAN_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: OceanAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        // 7 ocean.* cooker commands
+        reg.register(mk_cmd("ocean.describe", "ocean", .None, .Read, "", "id presets fields methods limits",
+            "Discover Ocean controls, presets, source switches, units and authoring actions."))?
+        reg.register(mk_cmd("ocean.create", "ocean", .None, .Read, "preset? source? weatherWind? volumeVelocity?", "ok source plan documentSha256",
+            "Create an editable spectral sea and optional vessels, rocks and timed ripples."))?
+        reg.register(mk_cmd("ocean.edit", "ocean", .None, .Read, "preset? source? ops expected?", "ok source plan documentSha256",
+            "Edit an Ocean source atomically with RFC 6902 JSON Pointer operations."))?
+        reg.register(mk_cmd("ocean.validate", "ocean", .None, .Read, "preset? source?", "ok issues warnings",
+            "Validate an Ocean document, including pressure geometry and ripple ordering."))?
+        reg.register(mk_cmd("ocean.spectrum", "ocean", .None, .Read, "preset? source? weatherWind? volumeVelocity?", "ok spectrum documentSha256",
+            "Predict coupled JONSWAP band energy, swell wavelengths, speeds and significant wave height."))?
+        reg.register(mk_cmd("ocean.trim", "ocean", .None, .Read, "preset? source?", "ok hulls documentSha256",
+            "Compute sealed displacement, equilibrium height, draft and reserve mass per hull."))?
+        reg.register(mk_cmd("ocean.compile", "ocean", .None, .Read, "preset? source?", "ok plan pluginConfig documentSha256",
+            "Compile an authored Ocean document into game.pluginConfigs.ocean and scene patchOps."))?
+
+        // 5 water.* authoring & query commands
+        reg.register(mk_cmd("water.configure", "water", .Some(.Stage), .Edit, "base level? value:object", "revision details",
+            "Set game.pluginConfigs.ocean with spectral ocean, lakes, rivers, waterfalls and dry decks."))?
+        reg.register(mk_cmd("water.clear", "water", .Some(.Stage), .Edit, "base level? keepSpectral?", "revision details",
+            "Clear game.pluginConfigs.ocean (or only bounded bodies/dry when keepSpectral is true)."))?
+        reg.register(mk_cmd("water.inspect", "water", .Some(.Read), .Read, "revision? level?", "revision configured limits",
+            "Read the authored ocean/hydrology config, fallback water mode and GPU limits."))?
+        reg.register(mk_cmd("water.sample", "water", .Some(.Read), .Read, "revision? tick? points:array", "revision tick samples",
+            "Sample up to 256 world XYZ points at the specified tick against authored ocean/hydrology."))?
+        reg.register(mk_cmd("water.query", "water", .Some(.Execute), .Read, "run points:array", "tick samples",
+            "Sample up to 256 world XYZ points against live ocean and hydrology simulation state."))?
+    }
+
+    fn register_schemas(_p: OceanAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(OCEAN_PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: "ocean.Hull"
+            plugin: pid.clone()
+            summary: "Distributed 12-column flotation, hydrodynamic lift/drag, ballast righting, and wake emission."
+            schema_json: std.Component.component_schema_json<OceanHullMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "ocean.Piece"
+            plugin: pid.clone()
+            summary: "Detached dynamic buoyant piece (exact convex/compound clipping or prepared prism)."
+            schema_json: std.Component.component_schema_json<OceanPieceMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "ocean.PieceParts"
+            plugin: pid.clone()
+            summary: "Prepared buoyancy prisms for compound ocean.Piece bodies."
+            schema_json: std.Component.component_schema_json<OceanPiecePartsMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "ocean.Rock"
+            plugin: pid
+            summary: "Parabolic rock cap for coastal bathymetry shoaling and emergent rock spray plumes."
+            schema_json: std.Component.component_schema_json<OceanRockMeta>()
+        })?
+    }
+
+    fn execute_command(_p: OceanAuthorPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        if cmd.starts_with("ocean.") {
+            let sub = cmd[6u64..cmd.len()]
+            return cook_handle(sub, args_json) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+            }
+        }
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "malformed water command JSON" }
+        }
+        if cmd == "water.configure" {
+            let .Some(val) = obj_get(args, "value") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "water.configure requires `value`" }
+            }
+            let cfg = OceanConfig.from_json_value(val) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+            }
+            cfg.validate_non_empty() catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+            }
+            let canon = cfg.to_canonical_json()
+            let _ = ctx.plugin_configs.insert("ocean", canon.clone())
+            let spec_s = if cfg.spectral is .Some(_) { "true" } else { "false" }
+            return "{\"bodies\":${cfg.bodies.len()},\"configured\":true,\"revision\":\"${ctx.revision}\",\"spectral\":${spec_s}}"
+        }
+        if cmd == "water.clear" {
+            let .Some(existing_s) = ctx.plugin_configs.get_cloned("ocean") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "ocean config is not present to clear" }
+            }
+            let keep_spec = match obj_get(args, "keepSpectral") { .Some(.Bool { value }) => value, _ => false }
+            if keep_spec {
+                let cfg = OceanConfig.from_json_str(existing_s) catch {
+                    e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+                }
+                if cfg.spectral is .Some(sp) {
+                    let next = OceanConfig {
+                        spectral: .Some(sp)
+                        bodies: Vec.new<WaterBody>()
+                        dry: Vec.new<DryDeck>()
+                        ripples: cfg.ripples
+                    }
+                    let _ = ctx.plugin_configs.insert("ocean", next.to_canonical_json())
+                    return "{\"bodies\":0,\"configured\":true,\"revision\":\"${ctx.revision}\",\"spectral\":true}"
+                }
+            }
+            let _ = ctx.plugin_configs.remove("ocean")
+            return "{\"bodies\":0,\"configured\":false,\"revision\":\"${ctx.revision}\",\"spectral\":false}"
+        }
+        if cmd == "water.inspect" {
+            match ctx.plugin_configs.get_cloned("ocean") {
+                .None => {
+                    return "{\"configured\":false,\"limits\":{\"storageBytes\":${HYDRO_GPU_BYTES}},\"revision\":\"${ctx.revision}\",\"spectral\":false}"
+                }
+                .Some(s) => {
+                    let cfg = OceanConfig.from_json_str(s) catch {
+                        e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+                    }
+                    let spec_s = if cfg.spectral is .Some(_) { "true" } else { "false" }
+                    return "{\"bodies\":${cfg.bodies.len()},\"configured\":true,\"limits\":{\"storageBytes\":${HYDRO_GPU_BYTES}},\"revision\":\"${ctx.revision}\",\"spectral\":${spec_s}}"
+                }
+            }
+        }
+        if cmd == "water.sample" || cmd == "water.query" {
+            let cfg = match ctx.plugin_configs.get_cloned("ocean") {
+                .Some(s) => OceanConfig.from_json_str(s) catch {
+                    e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+                }
+                .None => OceanConfig.default()
+            }
+            let tick: u32 = match obj_get(args, "tick") { .Some(v) => json_as_u32(v) ?? 0u32, _ => 0u32 }
+            let state = OceanState.new(TerrainSurface.void_dry(), cfg, 0u32, 0.0f32, .None) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+            }
+            state.tick = tick
+            state.rebuild_derived(.None)
+            let seconds = tick.to_f32() / SIM_HZ
+            let samples_s: str = "["
+            if obj_get(args, "points") is .Some(.List { items }) {
+                if items.len() > 256u64 {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "water.sample supports at most 256 points" }
+                }
+                for i in 0u64..items.len() {
+                    if i > 0u64 { samples_s.push(",") }
+                    let pt: [f32; 3] = json_as_f32_3(items[i]) ?? [0.0f32, 0.0f32, 0.0f32]
+                    validate_point(pt) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+                    // Check bounded body ID if hit
+                    let b_opt = state.compiled_hydrology.sample(state.terrain_snapshot, pt, seconds)
+                    if b_opt is .Some(hs) {
+                        let sub_s = if hs.submerged { "true" } else { "false" }
+                        let h_s = pe_codec.fmt_f32_shortest(hs.height)
+                        let d_s = pe_codec.fmt_f32_shortest(hs.depth)
+                        samples_s.push("{\"depth\":${d_s},\"height\":${h_s},\"id\":\"${hs.id}\",\"submerged\":${sub_s}}")
+                    } else if pe_plugin.WaterField.sample(state, pe_math.Vec3.from_array(pt), seconds) is .Some(ws) {
+                        let depth = std.f32.max(ws.height - pt[1u64], 0.0f32)
+                        let sub_s = if depth > 0.0f32 { "true" } else { "false" }
+                        let h_s = pe_codec.fmt_f32_shortest(ws.height)
+                        let d_s = pe_codec.fmt_f32_shortest(depth)
+                        samples_s.push("{\"depth\":${d_s},\"height\":${h_s},\"id\":\"ocean\",\"submerged\":${sub_s}}")
+                    } else {
+                        samples_s.push("null")
+                    }
+                }
+            }
+            samples_s.push("]")
+            return "{\"revision\":\"${ctx.revision}\",\"samples\":${samples_s},\"tick\":${tick}}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: OCEAN_PLUGIN_ID, method: cmd.clone() }
+    }
+}

@@ -1,0 +1,238 @@
+/// Pure-Blood linear-memory session harness uniting `OceanSimPlugin`, `OceanRenderPlugin`,
+/// `OceanAuthorPlugin`, `pe-gpu-abi`, and deterministic wave/hydro parity verification
+/// for freestanding `wasm32-unknown-unknown` execution via `web/player.mjs`.
+/// Pure Blood: `caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`.
+namespace pe_ocean
+
+pub struct OceanWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: OceanState
+    pub world: HydroWorld
+    pub render_inst: Option<OceanRenderInst>
+    pub tick: u32
+}
+
+/// Computes the deterministic BLAKE3 digest of `waves_pack_modes` for the requested preset
+/// (matching Rust `pe-ocean` `f51dca77f` golden vectors byte-for-byte!) and writes 64 lowercase
+/// hex bytes into `out_hex`.
+pub fn run_ocean_preset_digest(preset_name: str, tick: u32, mut out_hex: [u8]) -> u32 {
+    let .Some(preset) = preset_by_name(preset_name) else { return 0u32 }
+    let spec = preset.to_spectral()
+    let rt = SpectralRuntime.from_config(spec, spec.seed)
+    let sea = empty_sea()
+    let sea_len = sea.len()
+    rt.pack_header(tick, mut sea.items.slice_mut(0u64, sea_len))
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+    let packed = waves_pack_modes(basis)
+    let raw = std.bytes.Bytes.with_capacity(packed.len() * 16u64)
+    for i in 0u64..packed.len() {
+        let w = packed[i]
+        raw.push_u32_le(std.f32.to_bits(w[0u64]))
+        raw.push_u32_le(std.f32.to_bits(w[1u64]))
+        raw.push_u32_le(std.f32.to_bits(w[2u64]))
+        raw.push_u32_le(std.f32.to_bits(w[3u64]))
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let hex: str = pe_codec.digest(bytes.view_of())
+    let hb: [u8] = hex
+    if out_hex.len() < hb.len() { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..hb.len()], hb)
+    hb.len().to_u32()
+}
+
+/// Index-based wrapper (`0..5` -> `lagoon, passage, shore, crossing, still`) for Wasm32 parity calls.
+pub fn run_ocean_preset_digest_idx(preset_idx: u32, tick: u32, mut out_hex: [u8]) -> u32 {
+    if preset_idx.to_u64() >= 5u64 { return 0u32 }
+    run_ocean_preset_digest(PRESET_NAMES[preset_idx.to_u64()], tick, mut out_hex)
+}
+
+/// Evaluates `waves_sample` for preset `0..5` at `(x, z)` and writes 7 raw IEEE-754 `u32` bit words
+/// (`height, nx, ny, nz, vx, vy, vz`) plus `basis.count` (word 7) into `out_bits[0..8]`.
+pub fn run_ocean_sample_bits(preset_idx: u32, tick: u32, fx: f32, fz: f32, x: f32, z: f32, mut out_bits: [u32]) -> u32 {
+    if preset_idx.to_u64() >= 5u64 || out_bits.len() < 8u64 { return 0u32 }
+    let .Some(preset) = preset_by_name(PRESET_NAMES[preset_idx.to_u64()]) else { return 0u32 }
+    let spec = preset.to_spectral()
+    let rt = SpectralRuntime.from_config(spec, spec.seed)
+    let sea = empty_sea()
+    let sea_len = sea.len()
+    rt.pack_header(tick, mut sea.items.slice_mut(0u64, sea_len))
+    let basis = waves_prepare(sea.view_of(), [fx, fz])
+    let s = waves_sample(basis, x, z)
+    out_bits[0u64] = std.f32.to_bits(s.height)
+    out_bits[1u64] = std.f32.to_bits(s.normal[0u64])
+    out_bits[2u64] = std.f32.to_bits(s.normal[1u64])
+    out_bits[3u64] = std.f32.to_bits(s.normal[2u64])
+    out_bits[4u64] = std.f32.to_bits(s.velocity[0u64])
+    out_bits[5u64] = std.f32.to_bits(s.velocity[1u64])
+    out_bits[6u64] = std.f32.to_bits(s.velocity[2u64])
+    out_bits[7u64] = basis.count
+    8u32
+}
+
+/// Opens a live spectral + bounded-hydrology ocean session with a dynamic vessel hull and floating crate.
+pub fn ocean_session_open(width: u32, height: u32) -> u64 {
+    let spec = match preset_by_name("passage") {
+        .Some(p) => p.to_spectral()
+        .None => SpectralConfig.default()
+    }
+    let cfg = OceanConfig {
+        spectral: .Some(spec)
+        bodies: [
+            WaterBody {
+                id: "harbor"
+                flow: [0.2f32, 0.0f32]
+                density: 1.0f32
+                drag: 2.5f32
+                shore_foam: 0.8f32
+                waves: [
+                    HarmonicWave {
+                        amplitude: 0.12f32
+                        direction: [1.0f32, 0.0f32]
+                        wavelength: 8.0f32
+                        speed: .Some(2.0f32)
+                        phase: 0.0f32
+                    },
+                ]
+                shape: .Lake { height: .Some(0.5f32), center: [-25.0f32, 10.0f32], radius: [8.0f32, 6.0f32], yaw: 0.0f32 }
+            },
+        ]
+        dry: Vec.new<DryDeck>()
+        ripples: [
+            ScheduledRipple { tick: 1u32, point: [4.0f32, -2.0f32], amplitude: 0.35f32, radius: 1.2f32 },
+        ]
+    }
+    let world = HydroWorld.new()
+    world.insert(HydroBody.new_dynamic(
+        "packet",
+        50000.0f32,
+        [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [5.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] },
+    ))
+    world.insert(HydroBody.new_dynamic(
+        "crate1",
+        200.0f32,
+        [15.0f32, -0.8f32, 4.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [0.6f32, 0.6f32, 0.6f32] },
+    ))
+    let sim = OceanState.new(TerrainSurface.flat(-12.0f32, .Dry), cfg, 11u32, 0.0f32, .Some(world.clone())) catch {
+        OceanError { .. } => return 0u64
+    }
+    sim.add_hull("packet", HullComponent.default()) catch {
+        OceanError { .. } => return 0u64
+    }
+    let p_cfg = PieceComponent.default()
+    p_cfg.model = 1u32
+    p_cfg.column = [0.0f32, 0.0f32, 0.0f32, 1.728f32]
+    p_cfg.half_extents = [0.6f32, 0.6f32, 0.6f32]
+    sim.add_piece("crate1", p_cfg, .None) catch {
+        OceanError { .. } => return 0u64
+    }
+
+    std.hot.box_new<OceanWasmSession>(OceanWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: move sim
+        world: move world
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn ocean_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<OceanWasmSession>(handle)
+}
+
+/// Steps ocean physics + encodes `PreCompute` (FFT/coast/froth/spray) and `Water`
+/// (`bounded_water`, `surface_draw`, `water_film`, `spray_draw`) passes onto `pe-gpu-abi`.
+pub fn ocean_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<OceanWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<OceanWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    s.tick += 1u32
+    if (try s.sim.step_world(mut s.world, s.tick, dt_sec, .None)).is_err() {
+        return 0u32
+    }
+
+    let rp = OceanRenderPlugin {}
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(rp, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 8.0f32, 22.0f32),
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.8f32, 0.44f32).normalize(),
+        sun_strength: 1.0f32,
+        weather: fv.weather, storm: fv.storm,
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: pe_math.Vec3.from_array(s.sim.frame),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: pe_math.Vec3.from_array(s.sim.frame)
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<OceanRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let enc1_ok = (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)).is_ok()
+        let enc2_ok = (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Water, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) {
+            let _ = s.device.complete_fence(fence)
+        }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && enc1_ok && enc2_ok) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+/// Returns the 64-byte lowercase hex BLAKE3 state digest of the live session's `OceanState`.
+pub fn ocean_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<OceanWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<OceanWasmSession>(handle, move s) }
+    let hex = pe_plugin.PluginState.digest(s.sim)
+    let hb: [u8] = hex
+    if out_hex.len() < hb.len() { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..hb.len()], hb)
+    hb.len().to_u32()
+}
+
+pub fn ocean_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<OceanWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<OceanWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn ocean_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<OceanWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<OceanWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}

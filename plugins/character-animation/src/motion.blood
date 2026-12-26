@@ -1,0 +1,602 @@
+/// Legacy `MotionBank` + `Performer` motion search, C¹ wrist inertialization,
+/// procedural torso anticipation/breathing, and `SimPool` parallel multi-performer stepping.
+/// 1:1 port of `plugins/character-animation/src/motion.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+@derive(Copy, Eq)
+pub struct MotionIntent {
+    pub velocity: [f32; 2]
+    pub facing: [f32; 2]
+    pub path: [[f32; 2]; 3]
+    pub weights: [f32; 4]
+    pub style: f32
+    pub hold: u32
+    pub supported: bool
+    pub interval: u32
+    pub reach: [[f32; 4]; 2]
+}
+
+@deterministic
+pub fn extract_bank(bank: MotionBankComponent) -> Option<Vec<[[f32; 4]; 8]>> {
+    let n = bank.count.to_u64()
+    if n == 0u64 || n > MAX_BANK_SAMPLES { return .None }
+    let single_slice = bank.middle.is_empty() && bank.last.is_empty() && bank.first.len() >= n * 8u64
+    let out = Vec.with_capacity<[[f32; 4]; 8]>(n)
+    for i in 0u64..n {
+        let s: [[f32; 4]; 8] = [ZERO_V4; 8]
+        if single_slice || i < 32u64 {
+            let base = i * 8u64
+            if base + 8u64 > bank.first.len() { return .None }
+            for k in 0u64..8u64 { s[k] = bank.first[base + k] }
+        } else if i < 64u64 {
+            let base = (i - 32u64) * 8u64
+            if base + 8u64 > bank.middle.len() { return .None }
+            for k in 0u64..8u64 { s[k] = bank.middle[base + k] }
+        } else {
+            let base = (i - 64u64) * 8u64
+            if base + 8u64 > bank.last.len() { return .None }
+            for k in 0u64..8u64 { s[k] = bank.last[base + k] }
+        }
+        out.push(s)
+    }
+    if valid_bank(out.view_of()) { .Some(move out) } else { .None }
+}
+
+@deterministic
+pub fn valid_bank(bank: [[[f32; 4]; 8]]) -> bool {
+    let last: f32 = -1.0f32
+    let stamp: f32 = 0.0f32
+    let period: f32 = 0.0f32
+    for idx in 0u64..bank.len() {
+        let s = bank[idx]
+        let clip = s[0u64][0u64]
+        let t = s[0u64][1u64]
+        let duration = s[0u64][2u64]
+        let contact = s[0u64][3u64]
+        if clip < 0.0f32
+            || clip.to_u32().to_f32() != clip
+            || contact < 0.0f32
+            || contact.to_u32().to_f32() != contact
+            || contact > 3.0f32
+            || duration < 0.04f32
+            || t >= duration
+            || s[3u64][3u64] < 0.0f32 || s[3u64][3u64] > 1.0f32
+            || s[4u64][3u64] < 0.0f32
+        {
+            return false
+        }
+        if clip == last {
+            if t - stamp < 0.0001f32 || duration != period { return false }
+        } else if clip != last + 1.0f32 || t != 0.0f32 {
+            return false
+        }
+        last = clip
+        stamp = t
+        period = duration
+    }
+    !bank.is_empty()
+}
+
+@deterministic
+priv fn motion_rate(s: [[f32; 4]; 8], speed: f32) -> f32 {
+    let ref_speed = s[4u64][3u64]
+    if ref_speed < 0.08f32 { 1.0f32 } else { pe_math.f32_clamp(speed / ref_speed, 0.78f32, 1.24f32) }
+}
+
+@deterministic
+priv fn motion_path_cost(s: [[f32; 4]; 8], speed: f32, intent: MotionIntent) -> f32 {
+    let k = motion_rate(s, speed)
+    let sum: f32 = 0.0f32
+    for i in 0u64..3u64 {
+        let j = 2u64 * i
+        let point = s[1u64 + i / 2u64]
+        let px = point[j % 4u64] * k - intent.path[i][0u64]
+        let pz = point[(j % 4u64) + 1u64] * k - intent.path[i][1u64]
+        sum = sum + (sq(px) + sq(pz))
+    }
+    let heading = sq(s[2u64][2u64] - intent.facing[0u64]) + sq(s[2u64][3u64] - intent.facing[1u64])
+    sum + 0.52f32 * heading + 0.055f32 * sq(speed - s[4u64][3u64])
+}
+
+@deterministic
+priv fn v4_gap3(a: [f32; 4], b: [f32; 4]) -> f32 {
+    sq(a[0u64] - b[0u64]) + sq(a[1u64] - b[1u64]) + sq(a[2u64] - b[2u64])
+}
+
+@deterministic
+priv fn motion_pose_cost(a: [[f32; 4]; 8], b: [[f32; 4]; 8], v_a: f32, v_b: f32) -> f32 {
+    let feet = v4_gap3(a[3u64], b[3u64]) + v4_gap3(a[4u64], b[4u64])
+    let wrists = v4_gap3(a[6u64], b[6u64]) + v4_gap3(a[7u64], b[7u64])
+    let v = a[5u64]
+    let u = b[5u64]
+    let drift = sq(v[0u64] * v_a - u[0u64] * v_b)
+        + sq(v[1u64] * v_a - u[1u64] * v_b)
+        + sq(v[2u64] * v_a - u[2u64] * v_b)
+        + sq(v[3u64] * v_a - u[3u64] * v_b)
+    0.78f32 * feet + 0.47f32 * wrists + 0.018f32 * drift
+}
+
+@deterministic
+priv fn sum4(c: [f32; 4]) -> f32 {
+    ((c[0u64] + c[1u64]) + c[2u64]) + c[3u64]
+}
+
+@deterministic
+priv fn motion_score(
+    s: [[f32; 4]; 8],
+    speed: f32,
+    intent: MotionIntent,
+    reference: [[f32; 4]; 8],
+    continuing: bool,
+    previous_rate: f32,
+    incumbent: bool,
+    limit: f32,
+) -> [f32; 4] {
+    let path_w = intent.weights[0u64]
+    let pose_w = intent.weights[1u64]
+    let contact_w = intent.weights[2u64]
+    let style_w = intent.weights[3u64]
+    let contacts_d: f32 = 0.0f32
+    let continuity: f32 = 0.0f32
+    let mask = s[0u64][3u64].to_u32()
+    if continuing {
+        let last = reference[0u64][3u64].to_u32()
+        if !incumbent {
+            continuity = if s[0u64][0u64] == reference[0u64][0u64] { 0.012f32 } else { 0.042f32 }
+        }
+        contacts_d = contacts_d + 0.087f32 * popcount_u32(last ^ mask).to_f32()
+        contacts_d = contacts_d + 0.063f32 * popcount_u32(last & (mask ^ 0xffffffffu32)).to_f32()
+    }
+    contacts_d = contacts_d + 1.75f32 * popcount_u32(intent.hold & (mask ^ 0xffffffffu32)).to_f32()
+    let terms: [f32; 4] = [
+        path_w * motion_path_cost(s, speed, intent),
+        0.0f32,
+        if intent.supported { contact_w * contacts_d } else { 0.0f32 },
+        style_w * sq(s[3u64][3u64] - intent.style) + continuity,
+    ]
+    if continuing && !incumbent && pose_w > 0.0f32 && sum4(terms) < limit {
+        terms[1u64] = pose_w * motion_pose_cost(s, reference, motion_rate(s, speed), previous_rate)
+    }
+    terms
+}
+
+@deterministic
+priv fn sample_pose(bank: [[[f32; 4]; 8]], index: u64, at: f32) -> (u64, [[f32; 4]; 8]) {
+    let clip = bank[index][0u64][0u64]
+    let duration = bank[index][0u64][2u64]
+    let i = index
+    if at < bank[i][0u64][1u64] {
+        while i > 0u64 && bank[i - 1u64][0u64][0u64] == clip && at < bank[i][0u64][1u64] {
+            i -= 1u64
+        }
+    }
+    while i + 1u64 < bank.len() && bank[i + 1u64][0u64][0u64] == clip && bank[i + 1u64][0u64][1u64] <= at {
+        i += 1u64
+    }
+    let j = i + 1u64
+    let end = if j < bank.len() && bank[j][0u64][0u64] == clip {
+        bank[j][0u64][1u64]
+    } else {
+        j = i
+        while j > 0u64 && bank[j - 1u64][0u64][0u64] == clip {
+            j -= 1u64
+        }
+        duration
+    }
+    let start = bank[i][0u64][1u64]
+    let u = saturate((at - start) / pe_math.f32_max(end - start, 1.0e-5f32))
+    let blended = bank[i]
+    for k in 1u64..8u64 {
+        blended[k] = lerp4(bank[i][k], bank[j][k], u)
+    }
+    blended[0u64][1u64] = at
+    (i, blended)
+}
+
+@derive(Copy, Eq)
+pub struct Wrist {
+    pub last: [f32; 3]
+    pub velocity: [f32; 3]
+    pub offset: [f32; 3]
+    pub derivative: [f32; 3]
+    pub previous_base: [f32; 3]
+    pub weight: f32
+    pub target: [f32; 4]
+}
+
+pub fn Wrist.default() -> Wrist {
+    Wrist {
+        last: ZERO_V3, velocity: ZERO_V3, offset: ZERO_V3, derivative: ZERO_V3,
+        previous_base: ZERO_V3, weight: 0.0f32, target: ZERO_V4,
+    }
+}
+
+pub fn Wrist.encode(w_st: Wrist, mut w: BinWriter) {
+    w.v3(w_st.last); w.v3(w_st.velocity); w.v3(w_st.offset); w.v3(w_st.derivative)
+    w.v3(w_st.previous_base); w.f32(w_st.weight); w.v4(w_st.target)
+}
+
+pub fn Wrist.decode(mut r: BinReader, data: [u8]) -> Wrist fails { AnimError } {
+    Wrist {
+        last: r.v3(data)?, velocity: r.v3(data)?, offset: r.v3(data)?, derivative: r.v3(data)?,
+        previous_base: r.v3(data)?, weight: r.f32(data)?, target: r.v4(data)?,
+    }
+}
+
+@deterministic
+pub fn Wrist.update(
+    mut w: Wrist,
+    base: [f32; 3],
+    reach: [f32; 4],
+    travel: f32,
+    transition: bool,
+    first: bool,
+    anticipate: [f32; 3],
+    dt: f32,
+) -> (f32, f32) {
+    let rw = saturate(reach[3u64])
+    let goal = lerp3(base, xyz(reach), rw)
+    w.weight = w.weight + 0.24f32 * (rw - w.weight)
+    let prior = w.last
+    let diff = sub3(goal, prior)
+    if first {
+        w.offset = ZERO_V3
+        w.derivative = ZERO_V3
+    } else {
+        if transition {
+            w.offset = sub3(prior, goal)
+            let entry = scale3(sub3(anticipate, base), (1.0f32 - rw) / dt)
+            w.derivative = sub3(w.velocity, entry)
+        } else {
+            let adjustment = sub3(
+                scale3(sub3(base, w.previous_base), 1.0f32 - rw),
+                sub3(goal, sub3(prior, w.offset)),
+            )
+            w.offset = add3(w.offset, adjustment)
+        }
+        let decay = std.f32.exp(-21.0f32 * dt)
+        let slope = add3(w.derivative, scale3(w.offset, 21.0f32))
+        w.offset = scale3(add3(w.offset, scale3(slope, dt)), decay)
+        w.derivative = scale3(sub3(w.derivative, scale3(slope, 21.0f32 * dt)), decay)
+    }
+    w.last = add3(goal, w.offset)
+    w.previous_base = base
+    w.velocity = if first { ZERO_V3 } else { scale3(sub3(w.last, prior), 1.0f32 / dt) }
+    let correction = sqrt_f32(len_sq3(w.offset))
+    let mix = saturate(0.14f32 + 0.10f32 * travel + w.weight + 6.0f32 * correction)
+    w.target = [w.last[0u64], w.last[1u64], w.last[2u64], mix]
+    (sqrt_f32(len_sq3(diff)), sqrt_f32(len_sq3(sub3(w.last, prior))))
+}
+
+@derive(Copy, Eq)
+pub struct Motion {
+    pub index: u32
+    pub clip: u32
+    pub seconds: f32
+    pub period: f32
+    pub rate: f32
+    pub contacts: u32
+    pub transition: u32
+    pub switches: u32
+    pub searched: u32
+    pub costs: [f32; 4]
+    pub hands: [Wrist; 2]
+    pub torso: [f32; 3]
+    pub inertia: [f32; 4]
+    pub last_search: u32
+    pub last_hold: u32
+    pub last_speed: f32
+    pub last_facing: [f32; 2]
+    pub last_lead: [f32; 2]
+    pub last_style: f32
+    pub last_grounded: u32
+}
+
+pub fn Motion.default() -> Motion {
+    Motion {
+        index: 0u32, clip: 0u32, seconds: 0.0f32, period: 0.0f32, rate: 0.0f32,
+        contacts: 0u32, transition: 0u32, switches: 0u32, searched: 0u32,
+        costs: ZERO_V4, hands: [Wrist.default(), Wrist.default()], torso: ZERO_V3,
+        inertia: ZERO_V4, last_search: 0u32, last_hold: 0u32, last_speed: 0.0f32,
+        last_facing: ZERO_V2, last_lead: ZERO_V2, last_style: 0.0f32, last_grounded: 0u32,
+    }
+}
+
+pub fn Motion.encode(m: Motion, mut w: BinWriter) {
+    w.u32(m.index); w.u32(m.clip); w.f32(m.seconds); w.f32(m.period); w.f32(m.rate)
+    w.u32(m.contacts); w.u32(m.transition); w.u32(m.switches); w.u32(m.searched)
+    w.v4(m.costs); m.hands[0u64].encode(mut w); m.hands[1u64].encode(mut w)
+    w.v3(m.torso); w.v4(m.inertia)
+    w.u32(m.last_search); w.u32(m.last_hold); w.f32(m.last_speed)
+    w.v2(m.last_facing); w.v2(m.last_lead); w.f32(m.last_style); w.u32(m.last_grounded)
+}
+
+pub fn Motion.decode(mut r: BinReader, data: [u8]) -> Motion fails { AnimError } {
+    Motion {
+        index: r.u32(data)?, clip: r.u32(data)?, seconds: r.f32(data)?, period: r.f32(data)?,
+        rate: r.f32(data)?, contacts: r.u32(data)?, transition: r.u32(data)?, switches: r.u32(data)?,
+        searched: r.u32(data)?, costs: r.v4(data)?,
+        hands: [Wrist.decode(mut r, data)?, Wrist.decode(mut r, data)?],
+        torso: r.v3(data)?, inertia: r.v4(data)?,
+        last_search: r.u32(data)?, last_hold: r.u32(data)?, last_speed: r.f32(data)?,
+        last_facing: r.v2(data)?, last_lead: r.v2(data)?, last_style: r.f32(data)?,
+        last_grounded: r.u32(data)?,
+    }
+}
+
+@deterministic
+@overflow(wrap)
+pub fn Motion.update(mut m: Motion, tick: u32, dt: f32, bank: [[[f32; 4]; 8]], intent: MotionIntent) {
+    let speed = sqrt_f32(len_sq2(intent.velocity))
+    let first = m.period <= 0.0f32
+        || m.index.to_u64() >= bank.len()
+        || bank[m.index.to_u64()][0u64][0u64] != m.clip.to_f32()
+        || bank[m.index.to_u64()][0u64][2u64] != m.period
+    let index = m.index.to_u64()
+    let current: [[f32; 4]; 8] = [ZERO_V4; 8]
+    if !first {
+        m.seconds = (m.seconds + dt * m.rate) % m.period
+        let (ni, ns) = sample_pose(bank, index, m.seconds)
+        index = ni
+        current = ns
+    }
+    m.transition = 0u32
+    m.searched = 0u32
+    let grounded_u = if intent.supported { 1u32 } else { 0u32 }
+    if first
+        || (tick - m.last_search) >= intent.interval
+        || std.f32.abs(speed - m.last_speed) > 0.26f32
+        || intent.hold != m.last_hold
+        || grounded_u != m.last_grounded
+        || std.f32.abs(intent.style - m.last_style) > 0.15f32
+        || len_sq2(sub2(intent.facing, m.last_facing)) > 0.04f32
+        || len_sq2(sub2(intent.path[2u64], m.last_lead)) > 0.04f32
+    {
+        let cost = if first {
+            [F32_MAX, 0.0f32, 0.0f32, 0.0f32]
+        } else {
+            motion_score(current, speed, intent, current, true, m.rate, true, F32_MAX)
+        }
+        let best_found = false
+        let best_idx: u64 = 0u64
+        for i in 0u64..bank.len() {
+            let c = motion_score(bank[i], speed, intent, current, !first, m.rate, false, sum4(cost))
+            if sum4(c) + 1.0e-6f32 < sum4(cost) {
+                best_found = true
+                best_idx = i
+                cost = c
+            }
+        }
+        if best_found {
+            index = best_idx
+            current = bank[best_idx]
+            m.seconds = current[0u64][1u64]
+            m.period = current[0u64][2u64]
+            m.clip = current[0u64][0u64].to_u32()
+            m.transition = 1u32
+            if !first { m.switches = m.switches + 1u32 }
+        }
+        m.costs = cost
+        m.last_search = tick
+        m.last_speed = speed
+        m.last_hold = intent.hold
+        m.last_grounded = grounded_u
+        m.last_style = intent.style
+        m.last_facing = intent.facing
+        m.last_lead = intent.path[2u64]
+        m.searched = bank.len().to_u32()
+    }
+    m.index = index.to_u32()
+    m.contacts = if intent.supported { current[0u64][3u64].to_u32() } else { 0u32 }
+    m.rate = motion_rate(current, speed)
+    let upcoming = if m.transition > 0u32 && !first {
+        let (_, ns) = sample_pose(bank, index, (m.seconds + dt * m.rate) % m.period)
+        ns
+    } else {
+        current
+    }
+    let phase = m.seconds / pe_math.f32_max(m.period, 1.0e-4f32)
+    let pace = saturate(speed * 0.37f32)
+    let breath = wave((tick % 246u32).to_f32() / 246.0f32)
+    let anticipatory = 0.23f32 * intent.facing[0u64] + 0.048f32 * intent.path[2u64][0u64]
+    let goal: [f32; 3] = [
+        pe_math.f32_clamp(anticipatory, -0.32f32, 0.32f32) + wave(phase) * pace * 0.036f32,
+        1.0f32,
+        0.049f32 * pe_math.f32_clamp(intent.velocity[1u64], -3.5f32, 3.5f32) + 0.013f32 * breath,
+    ]
+    m.torso = if first { goal } else { lerp3(m.torso, goal, 0.18f32) }
+    m.inertia = ZERO_V4
+    for i in 0u64..2u64 {
+        let swing = if i == 0u64 { 1.0f32 } else { -1.0f32 }
+        let off: [f32; 3] = [
+            swing * 0.019f32 * pace,
+            0.008f32 * breath + 0.044f32 * pace,
+            0.045f32 * pace * wave(phase) * swing,
+        ]
+        let base = add3(xyz(current[6u64 + i]), off)
+        let entry = add3(xyz(upcoming[6u64 + i]), off)
+        let hand = m.hands[i]
+        let (gap, actual) = hand.update(base, intent.reach[i], pace, m.transition > 0u32, first, entry, dt)
+        m.hands[i] = hand
+        if m.transition > 0u32 && !first {
+            m.inertia[2u64 * i] = gap
+            m.inertia[2u64 * i + 1u64] = actual
+        }
+    }
+}
+
+@derive(Eq)
+pub struct PerformerTrack {
+    pub tick: u32
+    pub bank: Option<str>
+    pub status: u32
+    pub motion: Motion
+    pub face: Face
+}
+
+pub fn PerformerTrack.default() -> PerformerTrack {
+    PerformerTrack { tick: 0u32, bank: .None, status: 0u32, motion: Motion.default(), face: Face.default() }
+}
+
+pub fn PerformerTrack.clone_track(t: PerformerTrack) -> PerformerTrack {
+    PerformerTrack { tick: t.tick, bank: clone_opt_str(t.bank), status: t.status, motion: t.motion, face: t.face }
+}
+
+pub fn PerformerTrack.encode(t: PerformerTrack, mut w: BinWriter) {
+    w.u32(t.tick); w.opt_str(t.bank); w.u32(t.status); t.motion.encode(mut w); t.face.encode(mut w)
+}
+
+pub fn PerformerTrack.decode(mut r: BinReader, data: [u8]) -> PerformerTrack fails { AnimError } {
+    PerformerTrack {
+        tick: r.u32(data)?, bank: r.opt_str(data)?, status: r.u32(data)?,
+        motion: Motion.decode(mut r, data)?, face: Face.decode(mut r, data)?,
+    }
+}
+
+pub fn PerformerTrack.to_inspect_json(t: PerformerTrack, available: bool) -> str {
+    let m = t.motion
+    let phase = m.seconds / pe_math.f32_max(m.period, 0.001f32)
+    "{\"available\":${if available { "true" } else { "false" }},\"status\":${t.status},\"solvedTick\":${t.tick},\"clip\":${m.clip},\"seconds\":${json_fmt_f32(m.seconds)},\"period\":${json_fmt_f32(m.period)},\"phase\":${json_fmt_f32(phase)},\"rate\":${json_fmt_f32(m.rate)},\"contacts\":${m.contacts},\"sample\":${m.index},\"searched\":${m.searched},\"costs\":${json_fmt_v4(m.costs)},\"switches\":${m.switches},\"transition\":${if m.transition != 0u32 { "true" } else { "false" }},\"handL\":${json_fmt_v4(m.hands[0u64].target)},\"handR\":${json_fmt_v4(m.hands[1u64].target)},\"torso\":${json_fmt_v3(m.torso)},\"focus\":${json_fmt_v3(t.face.focus)},\"mouth\":${json_fmt_v4(t.face.mouth)},\"expression\":${json_fmt_v4(t.face.expression)},\"eyes\":${json_fmt_v4(t.face.eyes)},\"inertia\":${json_fmt_v4(m.inertia)}}"
+}
+
+@deterministic
+priv fn step_single_performer(
+    id: str,
+    tick: u32,
+    dt: f32,
+    seed: u32,
+    banks: pe_codec.SortedMap<MotionBankComponent>,
+    mut perf: PerformerComponent,
+    mut track: PerformerTrack,
+) {
+    let extracted: Option<Vec<[[f32; 4]; 8]>> = match perf.bank {
+        .Some(bank_id) => match banks.get_view(bank_id) {
+            .Some(b) => extract_bank(b)
+            .None => .None
+        }
+        .None => .None
+    }
+    let usable = extracted.is_some()
+    let same_bank = match (track.bank, perf.bank) {
+        (.Some(a), .Some(b)) => a == b
+        (.None, .None) => true
+        _ => false
+    }
+    let fresh = track.tick == 0u32 || !same_bank
+    if fresh || !usable { track.motion = Motion.default() }
+    if extracted is .Some(samples) {
+        let path: [[f32; 2]; 3] = if perf.manual_path {
+            perf.path
+        } else {
+            [scale2(perf.velocity, 0.2f32), scale2(perf.velocity, 0.4f32), scale2(perf.velocity, 0.7f32)]
+        }
+        let intent = MotionIntent {
+            velocity: perf.velocity,
+            path,
+            facing: normalized2(perf.facing, [0.0f32, 1.0f32]),
+            weights: perf.weights,
+            style: perf.style,
+            hold: perf.hold_feet,
+            supported: perf.grounded,
+            interval: if perf.interval < 1u32 { 1u32 } else { perf.interval },
+            reach: [perf.reach_l, perf.reach_r],
+        }
+        track.motion.update(tick, dt, samples.view_of(), intent)
+    }
+    let seconds = sat_sub_u32(tick, perf.speech_tick).to_f32() * dt * perf.speech_rate
+    let (mouth, _, valid_speech) = speech_articulate(seconds, perf.speech)
+    let actor_key = fnv1a_32(id)
+    track.face.drive(
+        tick,
+        seed ^ actor_key,
+        perf.gaze,
+        perf.mood,
+        perf.auto_blink,
+        perf.blink,
+        if tick >= perf.speech_tick { mouth } else { ZERO_V4 },
+        fresh,
+    )
+    track.tick = tick
+    track.bank = clone_opt_str(perf.bank)
+    track.status = if perf.bank is .None { 1u32 } else if !usable { 2u32 } else { 0u32 }
+    if !valid_speech { track.status = track.status | 4u32 }
+
+    let m = track.motion
+    perf.status = track.status
+    perf.solved_tick = track.tick
+    perf.clip = m.clip
+    perf.seconds = m.seconds
+    perf.period = m.period
+    perf.phase = m.seconds / pe_math.f32_max(m.period, 0.001f32)
+    perf.rate = m.rate
+    perf.contacts = m.contacts
+    perf.sample = m.index
+    perf.searched = m.searched
+    perf.costs = m.costs
+    perf.switches = m.switches
+    perf.transition = m.transition != 0u32
+    perf.hand_l = m.hands[0u64].target
+    perf.hand_r = m.hands[1u64].target
+    perf.torso = m.torso
+    perf.focus = track.face.focus
+    perf.mouth = track.face.mouth
+    perf.expression = track.face.expression
+    perf.eyes = track.face.eyes
+    perf.inertia = m.inertia
+}
+
+priv struct PerformerWorkItem {
+    id: str
+    perf: PerformerComponent
+    track: PerformerTrack
+}
+
+/// Advance all `Performer` actors during `PrePhysics`. Uses `std.sync.SimPool.par_chunks_mut`
+/// when 4+ performers exist for bit-exact multi-core evaluation (1T == 4T).
+@deterministic
+pub fn motion_update_performers(
+    tick: u32,
+    dt: f32,
+    seed: u32,
+    banks: pe_codec.SortedMap<MotionBankComponent>,
+    mut performers: pe_codec.SortedMap<PerformerComponent>,
+    mut tracks: pe_codec.SortedMap<PerformerTrack>,
+) {
+    // Retain only tracks belonging to active performers
+    let tkeys = tracks.keys_cloned()
+    for i in 0u64..tkeys.len() {
+        if !performers.contains(tkeys[i]) {
+            let _ = tracks.remove(tkeys[i])
+        }
+    }
+    let pkeys = performers.keys_cloned()
+    let n = pkeys.len()
+    if n == 0u64 { return }
+
+    let items = Vec.with_capacity<PerformerWorkItem>(n)
+    for i in 0u64..n {
+        let id = pkeys[i]
+        let .Some(perf) = performers.remove(id) else { continue }
+        let track = match tracks.remove(id) { .Some(t) => t, .None => PerformerTrack.default() }
+        items.push(PerformerWorkItem { id: id.clone(), perf: move perf, track: move track })
+    }
+
+    let item_count = items.len()
+    if item_count >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<PerformerWorkItem>(mut items.items.slice_mut(0u64, item_count), 1u64, |_idx, mut slice| {
+            let item_id = slice[0u64].id.clone()
+            step_single_performer(item_id, tick, dt, seed, banks, mut slice[0u64].perf, mut slice[0u64].track)
+        })
+    } else {
+        for i in 0u64..items.len() {
+            let item_id = items[i].id.clone()
+            step_single_performer(item_id, tick, dt, seed, banks, mut items[i].perf, mut items[i].track)
+        }
+    }
+
+    for i in 0u64..items.len() {
+        let _ = performers.insert(items[i].id.clone(), items[i].perf.clone_comp())
+        let _ = tracks.insert(items[i].id.clone(), items[i].track.clone_track())
+    }
+}

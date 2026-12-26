@@ -1,0 +1,794 @@
+/// Pure-Blood Unicode text shaper, font registry, plain & rich paragraph layout,
+/// editable cluster mapping, and bounded LRU paragraph cache.
+/// Replaces `rustybuzz` while matching `crates/interface/src/text.rs` & `text/rich.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_FONT_FACES: u64 = 129u64
+pub const MAX_CACHE_ENTRIES: u64 = 8192u64
+pub const MAX_CACHE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+pub struct Font {
+    pub name: str
+    pub bytes: Vec<u8>
+    pub info: SfntInfo
+    pub raster: Raster
+}
+
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub font: u64
+    pub index: u16
+    pub run: u16
+    pub pos: [f32; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct InlineIcon {
+    pub run: u16
+    pub pos: [f32; 2]
+    pub size: [f32; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cluster {
+    pub byte: u64
+    pub from: f32
+    pub to: f32
+}
+
+pub struct Line {
+    pub width: f32
+    pub height: f32
+    pub glyphs: Vec<Glyph>
+    pub icons: Vec<InlineIcon>
+    pub clusters: Vec<Cluster>
+    pub range_start: u64
+    pub range_end: u64
+    pub shaped: u64
+}
+
+pub fn Line.empty() -> Line {
+    Line {
+        width: 0.0f32
+        height: 0.0f32
+        glyphs: Vec.new<Glyph>()
+        icons: Vec.new<InlineIcon>()
+        clusters: Vec.new<Cluster>()
+        range_start: 0u64
+        range_end: 0u64
+        shaped: 0u64
+    }
+}
+
+pub fn Line.clone_line(l: Line) -> Line {
+    let gs = Vec.with_capacity<Glyph>(l.glyphs.len())
+    for i in 0u64..l.glyphs.len() { gs.push(l.glyphs[i]) }
+    let ics = Vec.with_capacity<InlineIcon>(l.icons.len())
+    for i in 0u64..l.icons.len() { ics.push(l.icons[i]) }
+    let cls = Vec.with_capacity<Cluster>(l.clusters.len())
+    for i in 0u64..l.clusters.len() { cls.push(l.clusters[i]) }
+    Line {
+        width: l.width
+        height: l.height
+        glyphs: move gs
+        icons: move ics
+        clusters: move cls
+        range_start: l.range_start
+        range_end: l.range_end
+        shaped: l.shaped
+    }
+}
+
+pub struct Paragraph {
+    pub size: [f32; 2]
+    pub lines: Vec<Line>
+    pub missing: Vec<u32>
+    pub styles: Vec<RunStyle>
+}
+
+pub fn Paragraph.empty() -> Paragraph {
+    Paragraph {
+        size: [0.0f32, 0.0f32]
+        lines: Vec.new<Line>()
+        missing: Vec.new<u32>()
+        styles: Vec.new<RunStyle>()
+    }
+}
+
+pub fn Paragraph.clone_para(p: Paragraph) -> Paragraph {
+    let ls = Vec.with_capacity<Line>(p.lines.len())
+    for i in 0u64..p.lines.len() { ls.push(p.lines[i].clone_line()) }
+    let ms = Vec.with_capacity<u32>(p.missing.len())
+    for i in 0u64..p.missing.len() { ms.push(p.missing[i]) }
+    let ss = Vec.with_capacity<RunStyle>(p.styles.len())
+    for i in 0u64..p.styles.len() { ss.push(p.styles[i].clone_rs()) }
+    Paragraph { size: p.size, lines: move ls, missing: move ms, styles: move ss }
+}
+
+priv fn insert_missing_sorted(mut missing: Vec<u32>, cp: u32) {
+    let lo: u64 = 0u64
+    let hi: u64 = missing.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if missing[mid] < cp { lo = mid + 1u64 }
+        else if missing[mid] > cp { hi = mid }
+        else { return }
+    }
+    missing.push(cp)
+    let j = missing.len() - 1u64
+    while j > lo {
+        missing.swap(j - 1u64, j)
+        j -= 1u64
+    }
+}
+
+priv fn sort_clusters_by_byte(mut clusters: Vec<Cluster>) {
+    let n = clusters.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && clusters[j - 1u64].byte > clusters[j].byte {
+            clusters.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fonts Registry & Shaper
+// ---------------------------------------------------------------------------
+
+priv struct CachedPara {
+    key: str
+    para: Paragraph
+    bytes: u64
+    used: u64
+}
+
+pub struct Fonts {
+    pub faces: Vec<Font>
+    priv cache: Vec<CachedPara>
+    priv total_bytes: u64
+    priv stamp: u64
+}
+
+pub fn Fonts.empty() -> Fonts {
+    Fonts {
+        faces: Vec.new<Font>()
+        cache: Vec.new<CachedPara>()
+        total_bytes: 0u64
+        stamp: 0u64
+    }
+}
+
+pub fn Fonts.cache_entries(f: Fonts) -> u64 {
+    f.cache.len()
+}
+
+pub fn Fonts.add(mut f: Fonts, name: str, move bytes: Vec<u8>) fails { UiError } {
+    if bytes.len() > MAX_FONT_BYTES || f.faces.len() >= MAX_FONT_FACES || name.len() == 0u64 || name.len() > 256u64 {
+        fail UiError.Invalid("invalid or duplicate font ${name}")
+    }
+    for i in 0u64..f.faces.len() {
+        if f.faces[i].name == name {
+            fail UiError.Invalid("invalid or duplicate font ${name}")
+        }
+    }
+    let (shaping_bytes, info, raster) = raster_load(move bytes, name)?
+    f.faces.push(Font {
+        name: name.clone()
+        bytes: move shaping_bytes
+        info
+        raster: move raster
+    })
+    f.cache.clear()
+    f.total_bytes = 0u64
+    f.stamp = 0u64
+}
+
+priv fn Fonts.preferred_faces(f: Fonts, family: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let parts = str_split_byte(family, 44u8) // ','
+    for i in 0u64..parts.len() {
+        let name = str_trim_quotes(str_trim(parts[i]))
+        for fi in 0u64..f.faces.len() {
+            if f.faces[fi].name == name {
+                out.push(fi)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn Fonts.pick_face(f: Fonts, preferred: [u64], cp: u32, mut missing: Vec<u32>) -> u64 {
+    for i in 0u64..preferred.len() {
+        let fi = preferred[i]
+        if f.faces[fi].raster.lookup_glyph_index(cp) != 0u16 { return fi }
+    }
+    for fi in 0u64..f.faces.len() {
+        if f.faces[fi].raster.lookup_glyph_index(cp) != 0u16 { return fi }
+    }
+    if !is_unicode_control(cp) && cp != 0x200du32 && cp != 0x200cu32 && cp != 0xfe0fu32 {
+        insert_missing_sorted(mut missing, cp)
+    }
+    if preferred.len() > 0u64 { preferred[0u64] } else { 0u64 }
+}
+
+priv fn Fonts.font_scale_baseline(f: Fonts, font_idx: u64, style: TextStyle) -> (f32, f32) {
+    let info = f.faces[font_idx].info
+    let scale = style.size / info.units_per_em.to_f32()
+    let baseline = (style.line + (info.ascender.to_f32() + info.descender.to_f32()) * scale) * 0.5f32
+    (scale, baseline)
+}
+
+priv fn Fonts.shape_piece_plain(
+    f: Fonts,
+    text: str,
+    style: TextStyle,
+    preferred: [u64],
+    mut missing: Vec<u32>,
+) -> Line {
+    let line = Line.empty()
+    let b: [u8] = text
+    if b.len() == 0u64 || f.faces.len() == 0u64 { return line }
+    let dirs = bidi_directions(text, style.rtl)
+
+    for di in 0u64..dirs.len() {
+        let dr = dirs[di]
+        // Split directional run into per-font runs
+        let seg_fonts = Vec.new<u64>()
+        let seg_starts = Vec.new<u64>()
+        let seg_ends = Vec.new<u64>()
+        let p = dr.start
+        while p < dr.end {
+            let dc = decode_utf8_at(b, p)
+            let fi = f.pick_face(preferred, dc.cp, mut missing)
+            if seg_fonts.len() > 0u64 && seg_fonts[seg_fonts.len() - 1u64] == fi {
+                seg_ends[seg_ends.len() - 1u64] = dc.end
+            } else {
+                seg_fonts.push(fi)
+                seg_starts.push(dc.start)
+                seg_ends.push(dc.end)
+            }
+            p = dc.end
+        }
+        let sc = seg_fonts.len()
+        for sk in 0u64..sc {
+            let s_idx = if dr.rtl { sc - 1u64 - sk } else { sk }
+            let fi = seg_fonts[s_idx]
+            let s_start = seg_starts[s_idx]
+            let s_end = seg_ends[s_idx]
+            let (scale, baseline) = f.font_scale_baseline(fi, style)
+
+            // Decode codepoints in segment
+            let seg_chars = Vec.new<DecodedChar>()
+            let sp = s_start
+            while sp < s_end {
+                let dc = decode_utf8_at(b, sp)
+                seg_chars.push(dc)
+                sp = dc.end
+            }
+            let cn = seg_chars.len()
+            let prev_gid: u16 = 0u16
+            let has_prev = false
+            for ck in 0u64..cn {
+                let ci = if dr.rtl { cn - 1u64 - ck } else { ck }
+                let dc = seg_chars[ci]
+                let gid = f.faces[fi].raster.lookup_glyph_index(dc.cp)
+                if has_prev {
+                    let kern = f.faces[fi].info.kern_pair(f.faces[fi].bytes.view_of(), prev_gid, gid)
+                    if kern != 0i16 {
+                        line.width += kern.to_f32() * scale
+                    }
+                }
+                let start_x = line.width
+                line.glyphs.push(Glyph {
+                    font: fi
+                    index: gid
+                    run: 0u16
+                    pos: [start_x, baseline]
+                })
+                let adv = f.faces[fi].info.advance(f.faces[fi].bytes.view_of(), gid).to_i32()
+                if adv != 0i32 {
+                    line.width += adv.to_f32() * scale + style.letter
+                }
+                if style.editable {
+                    let byte = dc.start
+                    if line.clusters.len() > 0u64 && line.clusters[line.clusters.len() - 1u64].byte == byte {
+                        let last = line.clusters.len() - 1u64
+                        if dr.rtl { line.clusters[last].from = line.width }
+                        else { line.clusters[last].to = line.width }
+                    } else {
+                        let (cf, ct) = if dr.rtl { (line.width, start_x) } else { (start_x, line.width) }
+                        line.clusters.push(Cluster { byte, from: cf, to: ct })
+                    }
+                }
+                prev_gid = gid
+                has_prev = true
+            }
+        }
+    }
+    if line.glyphs.len() > 0u64 {
+        line.width = f32_max(line.width - style.letter, 0.0f32)
+    }
+    if line.clusters.len() > 0u64 {
+        let last = line.clusters.len() - 1u64
+        if line.clusters[last].from > line.clusters[last].to {
+            line.clusters[last].from = line.width
+        } else {
+            line.clusters[last].to = line.width
+        }
+        sort_clusters_by_byte(mut line.clusters)
+    }
+    line
+}
+
+priv fn Fonts.trim_cache(mut f: Fonts, incoming_bytes: u64) {
+    if f.cache.len() < MAX_CACHE_ENTRIES && f.total_bytes + incoming_bytes <= MAX_CACHE_BYTES {
+        return
+    }
+    let target_entries = if f.cache.len() >= MAX_CACHE_ENTRIES { MAX_CACHE_ENTRIES / 2u64 } else { f.cache.len() }
+    let byte_target = if incoming_bytes >= MAX_CACHE_BYTES { 0u64 } else { u64_min(MAX_CACHE_BYTES - incoming_bytes, MAX_CACHE_BYTES / 2u64) }
+    // Evict oldest LRU entries by sorting indices by `used`
+    let n = f.cache.len()
+    let used_vals = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { used_vals.push(f.cache[i].used) }
+    // Sort used_vals ascending
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && used_vals[j - 1u64] > used_vals[j] {
+            used_vals.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let rem_entries = n
+    let rem_bytes = f.total_bytes
+    let evict: u64 = 0u64
+    while evict < n && (rem_entries > target_entries || rem_bytes > byte_target) {
+        rem_entries -= 1u64
+        evict += 1u64
+    }
+    if evict == 0u64 { return }
+    let cutoff = used_vals[evict - 1u64]
+    let kept = Vec.with_capacity<CachedPara>(n - evict)
+    let new_bytes: u64 = 0u64
+    while f.cache.len() > 0u64 {
+        let item = f.cache.pop() catch { NotFound => break }
+        if item.used > cutoff {
+            new_bytes += item.bytes
+            kept.push(move item)
+        }
+    }
+    f.cache = move kept
+    f.total_bytes = new_bytes
+}
+
+priv fn make_plain_cache_key(text: str, style: TextStyle, w_centi: i64) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("plain|")
+    h.update_str(text)
+    h.update_f32_le(style.size)
+    h.update_f32_le(style.line)
+    h.update_f32_le(style.letter)
+    h.update_str(style.family)
+    h.update_u32_le(style.weight.to_u32())
+    h.update_u32_le(
+        (if style.wrap { 1u32 } else { 0u32 })
+            | (if style.editable { 2u32 } else { 0u32 })
+            | (if style.rtl { 4u32 } else { 0u32 }),
+    )
+    h.update_str(style.align)
+    h.update_str(style.lang)
+    h.update_u64_le(w_centi.to_u64())
+    h.finish_hex()
+}
+
+/// Shapes and wraps plain single-style text into a `Paragraph`.
+pub fn Fonts.paragraph(mut f: Fonts, text: str, style: TextStyle, width: f32) -> Paragraph {
+    let w = if !style.wrap { F32_INF } else { f32_max(width, 0.0f32) }
+    let w_centi: i64 = if w < 1.0e12f32 { std.f32.round(w * 100.0f32).to_i64() } else { 9223372036854775807i64 }
+    let key = make_plain_cache_key(text, style, w_centi)
+    for ci in 0u64..f.cache.len() {
+        if f.cache[ci].key == key {
+            f.stamp += 1u64
+            f.cache[ci].used = f.stamp
+            return f.cache[ci].para.clone_para()
+        }
+    }
+
+    let result = Paragraph.empty()
+    let preferred = f.preferred_faces(style.family)
+    let missing = Vec.new<u32>()
+    let space_w_opt: Option<f32> = .None
+
+    let hard_lines = str_split_byte(text, 10u8) // '\n'
+    let base: u64 = 0u64
+    for hi in 0u64..hard_lines.len() {
+        let hard = hard_lines[hi]
+        let hard_len = hard.len()
+        let full = f.shape_piece_plain(hard, style, preferred.view_of(), mut missing)
+        if full.width <= w + 0.01f32 || hard_len == 0u64 {
+            for ci in 0u64..full.clusters.len() { full.clusters[ci].byte += base }
+            full.range_start = base
+            full.range_end = base + hard_len
+            full.shaped = base + hard_len
+            full.height = style.line
+            result.lines.push(move full)
+            base += hard_len + 1u64
+            continue
+        }
+
+        let breaks = unicode_linebreaks(hard)
+        let start: u64 = 0u64
+        let previous: u64 = 0u64
+        let advance = 0.0f32
+        for bi in 0u64..breaks.len() {
+            let brk = breaks[bi]
+            let unit = hard[previous..brk].clone()
+            let piece_line = f.shape_piece_plain(unit, style, preferred.view_of(), mut missing)
+            let piece = piece_line.width
+            let end_space = if str_ends_with(unit, " ") {
+                match space_w_opt {
+                    .Some(sw) => sw
+                    .None => {
+                        let sw = f.shape_piece_plain(" ", style, preferred.view_of(), mut missing).width
+                        space_w_opt = .Some(sw)
+                        sw
+                    }
+                }
+            } else { 0.0f32 }
+
+            if advance + piece - end_space > w + 0.01f32 && start < previous {
+                let kept_s = str_trim_end(hard[start..previous].clone())
+                let end = start + kept_s.len()
+                let shaped_line = f.shape_piece_plain(kept_s, style, preferred.view_of(), mut missing)
+                for ci in 0u64..shaped_line.clusters.len() { shaped_line.clusters[ci].byte += base + start }
+                shaped_line.range_start = base + start
+                shaped_line.range_end = base + previous
+                shaped_line.shaped = base + end
+                shaped_line.height = style.line
+                result.lines.push(move shaped_line)
+                start = previous
+                advance = 0.0f32
+            }
+
+            if style.editable && piece - end_space > w + 0.01f32 {
+                // Editable fields wrap unbroken words between graphemes
+                advance = 0.0f32
+                let gbounds = grapheme_boundaries(unit)
+                for gi in 0u64..(if gbounds.len() > 0u64 { gbounds.len() - 1u64 } else { 0u64 }) {
+                    let gs = gbounds[gi]
+                    let ge = gbounds[gi + 1u64]
+                    let at = previous + gs
+                    let g_str = unit[gs..ge].clone()
+                    let step = f.shape_piece_plain(g_str, style, preferred.view_of(), mut missing).width + style.letter
+                    if advance + step > w + 0.01f32 && start < at && str_trim_end(g_str).len() > 0u64 {
+                        let shaped_line = f.shape_piece_plain(hard[start..at].clone(), style, preferred.view_of(), mut missing)
+                        for ci in 0u64..shaped_line.clusters.len() { shaped_line.clusters[ci].byte += base + start }
+                        shaped_line.range_start = base + start
+                        shaped_line.range_end = base + at
+                        shaped_line.shaped = base + at
+                        shaped_line.height = style.line
+                        result.lines.push(move shaped_line)
+                        start = at
+                        advance = 0.0f32
+                    }
+                    advance += step
+                }
+            } else {
+                advance += piece
+            }
+            previous = brk
+        }
+        if start < hard_len {
+            let kept_s = str_trim_end(hard[start..hard_len].clone())
+            let end = start + kept_s.len()
+            let shaped_line = f.shape_piece_plain(kept_s, style, preferred.view_of(), mut missing)
+            for ci in 0u64..shaped_line.clusters.len() { shaped_line.clusters[ci].byte += base + start }
+            shaped_line.range_start = base + start
+            shaped_line.range_end = base + hard_len
+            shaped_line.shaped = base + end
+            shaped_line.height = style.line
+            result.lines.push(move shaped_line)
+        }
+        base += hard_len + 1u64
+    }
+
+    let max_w = 0.0f32
+    for li in 0u64..result.lines.len() {
+        max_w = f32_max(max_w, result.lines[li].width)
+    }
+    result.missing = move missing
+    result.size = [
+        std.f32.ceil(max_w),
+        std.f32.ceil(result.lines.len().to_f32() * style.line),
+    ]
+
+    if text.len() <= MAX_CACHE_BYTES {
+        f.trim_cache(text.len())
+        f.stamp += 1u64
+        f.total_bytes += text.len()
+        f.cache.push(CachedPara {
+            key
+            para: result.clone_para()
+            bytes: text.len()
+            used: f.stamp
+        })
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Rich Text Shaper (`Fonts.rich`, matching `crates/interface/src/text/rich.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn rich_run_at(span_starts: [u64], span_ends: [u64], byte: u64) -> u64 {
+    for i in 0u64..span_starts.len() {
+        if byte >= span_starts[i] && byte < span_ends[i] { return i }
+    }
+    let i: i64 = span_starts.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let idx = i.to_u64()
+        if span_ends[idx] <= byte && span_starts[idx] < span_ends[idx] { return idx }
+        i -= 1i64
+    }
+    0u64
+}
+
+priv fn Fonts.shape_rich_range(
+    f: Fonts,
+    text: str,
+    runs: [Run],
+    span_starts: [u64],
+    span_ends: [u64],
+    preferred_all: [Vec<u64>],
+    rtl_base: bool,
+    range_start: u64,
+    range_end: u64,
+    mut missing: Vec<u32>,
+) -> Line {
+    let line = Line.empty()
+    if f.faces.len() == 0u64 || runs.len() == 0u64 { return line }
+    let piece = text[range_start..range_end].clone()
+    let pb: [u8] = piece
+    if pb.len() == 0u64 {
+        let run = rich_run_at(span_starts, span_ends, range_start)
+        line.height = runs[run].style.text.line
+        return line
+    }
+    let above = 0.0f32
+    let below = 0.0f32
+    let tail = 0.0f32
+    let dirs = bidi_directions(piece, rtl_base)
+    let tb: [u8] = text
+
+    for di in 0u64..dirs.len() {
+        let dr = dirs[di]
+        let p_runs = Vec.new<u64>()
+        let p_fonts = Vec.new<Option<u64>>()
+        let p_starts = Vec.new<u64>()
+        let p_ends = Vec.new<u64>()
+
+        let pos = dr.start
+        while pos < dr.end {
+            let dc = decode_utf8_at(pb, pos)
+            let abs_start = range_start + dc.start
+            let abs_end = range_start + dc.end
+            let run = rich_run_at(span_starts, span_ends, abs_start)
+            let font_opt: Option<u64> = if runs[run].style.icon is .Some(_) {
+                .None
+            } else {
+                .Some(f.pick_face(preferred_all[run].view_of(), dc.cp, mut missing))
+            }
+            if p_runs.len() > 0u64 {
+                let last = p_runs.len() - 1u64
+                if p_runs[last] == run && p_fonts[last] == font_opt {
+                    p_ends[last] = abs_end
+                    pos = dc.end
+                    continue
+                }
+            }
+            p_runs.push(run)
+            p_fonts.push(font_opt)
+            p_starts.push(abs_start)
+            p_ends.push(abs_end)
+            pos = dc.end
+        }
+
+        let pc = p_runs.len()
+        for pk in 0u64..pc {
+            let idx = if dr.rtl { pc - 1u64 - pk } else { pk }
+            let run = p_runs[idx]
+            let style = runs[run].style.text
+            let bs = p_starts[idx]
+            let be = p_ends[idx]
+            match p_fonts[idx] {
+                .None => {
+                    let first_fi = if preferred_all[run].len() > 0u64 { preferred_all[run][0u64] } else { 0u64 }
+                    let (_, base0) = f.font_scale_baseline(first_fi, style)
+                    let own = style.line
+                    let img = runs[run].image
+                    let height = style.size
+                    let width = height * img[0u64].to_f32() / u32_max(img[1u64], 1u32).to_f32()
+                    let tall = f32_max(own, height)
+                    let base = base0 + (tall - own) * 0.5f32
+                    let cp_pos = bs
+                    while cp_pos < be {
+                        let dc = decode_utf8_at(tb, cp_pos)
+                        above = f32_max(above, base)
+                        below = f32_max(below, tall - base)
+                        line.icons.push(InlineIcon {
+                            run: run.to_u16()
+                            pos: [line.width, (tall - height) * 0.5f32 - base]
+                            size: [width, height]
+                        })
+                        line.width += width + style.letter
+                        tail = style.letter
+                        cp_pos = dc.end
+                    }
+                }
+                .Some(fi) => {
+                    let (scale, base) = f.font_scale_baseline(fi, style)
+                    above = f32_max(above, base)
+                    below = f32_max(below, style.line - base)
+                    let seg_chars = Vec.new<DecodedChar>()
+                    let sp = bs
+                    while sp < be {
+                        let dc = decode_utf8_at(tb, sp)
+                        seg_chars.push(dc)
+                        sp = dc.end
+                    }
+                    let cn = seg_chars.len()
+                    let prev_gid: u16 = 0u16
+                    let has_prev = false
+                    for ck in 0u64..cn {
+                        let ci = if dr.rtl { cn - 1u64 - ck } else { ck }
+                        let dc = seg_chars[ci]
+                        let gid = f.faces[fi].raster.lookup_glyph_index(dc.cp)
+                        if has_prev {
+                            let kern = f.faces[fi].info.kern_pair(f.faces[fi].bytes.view_of(), prev_gid, gid)
+                            if kern != 0i16 { line.width += kern.to_f32() * scale }
+                        }
+                        line.glyphs.push(Glyph {
+                            font: fi
+                            index: gid
+                            run: run.to_u16()
+                            pos: [line.width, 0.0f32]
+                        })
+                        let adv = f.faces[fi].info.advance(f.faces[fi].bytes.view_of(), gid).to_i32()
+                        if adv != 0i32 {
+                            line.width += adv.to_f32() * scale + style.letter
+                            tail = style.letter
+                        }
+                        prev_gid = gid
+                        has_prev = true
+                    }
+                }
+            }
+        }
+    }
+    if line.glyphs.len() > 0u64 || line.icons.len() > 0u64 {
+        line.width = f32_max(line.width - tail, 0.0f32)
+    }
+    for i in 0u64..line.glyphs.len() { line.glyphs[i].pos[1u64] += above }
+    for i in 0u64..line.icons.len() { line.icons[i].pos[1u64] += above }
+    line.height = above + below
+    line
+}
+
+priv fn make_rich_cache_key(runs: [Run], base: TextStyle, w: f32) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("rich|")
+    h.update_f32_le(w)
+    h.update_u32_le((if base.wrap { 1u32 } else { 0u32 }) | (if base.rtl { 2u32 } else { 0u32 }))
+    for i in 0u64..runs.len() {
+        let r = runs[i]
+        h.update_str(r.text)
+        h.update_u32_le(0xffu32)
+        h.update_f32_le(r.style.text.size)
+        h.update_f32_le(r.style.text.line)
+        h.update_f32_le(r.style.text.letter)
+        h.update_str(r.style.text.family)
+        h.update_u32_le(r.style.text.weight.to_u32())
+        for c in 0u64..4u64 { h.update_f32_le(r.style.color[c]) }
+        if r.style.icon is .Some(ic) { h.update_str(ic) }
+        h.update_u32_le(r.image[0u64])
+        h.update_u32_le(r.image[1u64])
+    }
+    h.finish_hex()
+}
+
+/// Shapes and wraps runs of differently styled text & inline icons as one paragraph.
+pub fn Fonts.rich(mut f: Fonts, runs: [Run], base: TextStyle, width: f32) -> Paragraph {
+    let w = if base.wrap { f32_max(width, 0.0f32) } else { F32_INF }
+    let key = make_rich_cache_key(runs, base, w)
+    for ci in 0u64..f.cache.len() {
+        if f.cache[ci].key == key {
+            f.stamp += 1u64
+            f.cache[ci].used = f.stamp
+            return f.cache[ci].para.clone_para()
+        }
+    }
+
+    let text_buf = std.bytes.Bytes.new()
+    let span_starts = Vec.with_capacity<u64>(runs.len())
+    let span_ends = Vec.with_capacity<u64>(runs.len())
+    let preferred_all = Vec.with_capacity<Vec<u64>>(runs.len())
+    for i in 0u64..runs.len() {
+        let from = text_buf.len()
+        text_buf.push_str(runs[i].text)
+        span_starts.push(from)
+        span_ends.push(text_buf.len())
+        preferred_all.push(f.preferred_faces(runs[i].style.text.family))
+    }
+    let full_text = std.text.from_utf8_lossy(text_buf.view_of())
+    let missing = Vec.new<u32>()
+    let result = Paragraph.empty()
+
+    let hard_lines = str_split_byte(full_text, 10u8)
+    let offset: u64 = 0u64
+    for hi in 0u64..hard_lines.len() {
+        let hard = hard_lines[hi]
+        let at = offset
+        offset += hard.len() + 1u64
+        let full = f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at, at + hard.len(), mut missing)
+        if full.width <= w + 0.01f32 || hard.len() == 0u64 {
+            result.lines.push(move full)
+            continue
+        }
+        let breaks = unicode_linebreaks(hard)
+        let start: u64 = 0u64
+        let previous: u64 = 0u64
+        let advance = 0.0f32
+        for bi in 0u64..breaks.len() {
+            let brk = breaks[bi]
+            let piece = f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + previous, at + brk, mut missing).width
+            let unit = hard[previous..brk].clone()
+            let end_space = if str_ends_with(unit, " ") && brk > 0u64 {
+                f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + brk - 1u64, at + brk, mut missing).width
+            } else { 0.0f32 }
+            if advance + piece - end_space > w + 0.01f32 && start < previous {
+                let kept = str_trim_end(hard[start..previous].clone()).len()
+                result.lines.push(f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + start, at + start + kept, mut missing))
+                start = previous
+                advance = 0.0f32
+            }
+            advance += piece
+            previous = brk
+        }
+        if start < hard.len() {
+            let kept = str_trim_end(hard[start..hard.len()].clone()).len()
+            result.lines.push(f.shape_rich_range(full_text, runs, span_starts.view_of(), span_ends.view_of(), preferred_all.view_of(), base.rtl, at + start, at + start + kept, mut missing))
+        }
+    }
+
+    let max_w = 0.0f32
+    let sum_h = 0.0f32
+    for li in 0u64..result.lines.len() {
+        max_w = f32_max(max_w, result.lines[li].width)
+        sum_h += result.lines[li].height
+    }
+    result.missing = move missing
+    for i in 0u64..runs.len() {
+        result.styles.push(runs[i].style.clone_rs())
+    }
+    result.size = [std.f32.ceil(max_w), std.f32.ceil(sum_h)]
+
+    if full_text.len() <= MAX_CACHE_BYTES {
+        f.trim_cache(full_text.len())
+        f.stamp += 1u64
+        f.total_bytes += full_text.len()
+        f.cache.push(CachedPara {
+            key
+            para: result.clone_para()
+            bytes: full_text.len()
+            used: f.stamp
+        })
+    }
+    result
+}

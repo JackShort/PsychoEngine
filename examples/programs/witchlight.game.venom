@@ -1,0 +1,173 @@
+// Pure-Venom gameplay script for Witchlight (`caps: []`, `@deterministic`).
+// Third-person over-the-shoulder boom walk, forest shrine channeling, mossy arch
+// level transition to `summit` with entity/state carry, dynamic weather shift, and beacon lighting.
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[${v.x},${v.y},${v.z}]")
+}
+
+priv fn push_quat(mut out: std.bytes.Bytes, q: Quat) {
+    out.push_str("[${q.x},${q.y},${q.z},${q.w}]")
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let stage = cs.u64_or("stage", 0u64) catch { _ => 0u64 }
+    let channel = cs.u64_or("channel", 0u64) catch { _ => 0u64 }
+    let celebrate = cs.u64_or("celebrate", 0u64) catch { _ => 0u64 }
+    let yaw = (cs.f64_or("yaw", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let pitch = (cs.f64_or("pitch", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let vx = (cs.f64_or("vx", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let vy = (cs.f64_or("vy", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let vz = (cs.f64_or("vz", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let heading = (cs.f64_or("heading", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let arm = (cs.f64_or("arm", 1.0f64) catch { _ => 1.0f64 }).to_f32()
+
+    let tick = ci.u64_or("tick", 1u64) catch { _ => 1u64 }
+    let dt = (ci.f64_or("dt", 0.0166667f64) catch { _ => 0.0166667f64 }).to_f32()
+    let level_id = ci.str_or("level", "forest") catch { _ => "forest" }
+    let pending = ci.bool_or("levelPending", false) catch { _ => false }
+    let cast_in = ci.bool_or("cast", false) catch { _ => false }
+    let run_in = ci.bool_or("run", false) catch { _ => false }
+    let grounded = ci.bool_or("grounded", true) catch { _ => true }
+    let look_x = (ci.f64_or("lookX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let look_y = (ci.f64_or("lookY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let move_x = (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let move_y = (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let p = Vec3.new(
+        (ci.f64_or("px", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (ci.f64_or("py", 0.86f64) catch { _ => 0.86f64 }).to_f32(),
+        (ci.f64_or("pz", 6.0f64) catch { _ => 6.0f64 }).to_f32(),
+    )
+
+    let summit = level_id == "summit"
+    let target = if summit { Vec3.new(0.0f32, 2.84f32, -5.4f32) }
+        else if stage == 0u64 { Vec3.new(1.22f32, 2.84f32, 3.0f32) }
+        else { Vec3.new(0.0f32, 2.9f32, -11.0f32) }
+    let to_xz = target.xz - p.xz
+    let distance = to_xz.length()
+    let near = distance < (if stage == 1u64 { 2.65f32 } else { 2.48f32 })
+    let charging = near && cast_in && stage != 1u64 && celebrate == 0u64
+    channel = if charging { channel + 1u64 } else { 0u64 }
+
+    let kindle_forest = false
+    let kindle_summit = false
+    let switch_summit = false
+    if channel == 48u64 {
+        channel = 0u64
+        if !summit {
+            stage = 1u64
+            kindle_forest = true
+        } else {
+            stage = 3u64
+            celebrate = 1u64
+            kindle_summit = true
+        }
+    }
+    if stage == 1u64 && near && !pending && target.z == -11.0f32 {
+        stage = 2u64
+        switch_summit = true
+    }
+
+    let waiting = pending || switch_summit
+    let locked = celebrate > 0u64 || channel > 0u64 || waiting
+    yaw += look_x * dt * 2.25f32
+    pitch = clamp_f32(pitch + look_y * dt * 1.33f32, -1.19f32, 1.14f32)
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let (sp, cp) = std.f32.sin_cos(pitch)
+    let move_len = Vec2.new(move_x, move_y).length()
+    let norm_div = if move_len > 1.0f32 { move_len } else { 1.0f32 }
+    let max_speed = if run_in { 6.27f32 } else { 3.96f32 }
+    let gain = if locked { 0.0f32 } else { max_speed / norm_div }
+    let approach = 1.0f32 - std.f32.exp(-19.0f32 * dt)
+    vx = vx * (1.0f32 - approach) + (cy * move_x + sy * move_y) * gain * approach
+    vz = vz * (1.0f32 - approach) + (sy * move_x - cy * move_y) * gain * approach
+    let speed = Vec2.new(vx, vz).length()
+    if speed < 0.008f32 {
+        vx = 0.0f32
+        vz = 0.0f32
+    }
+    vy = if grounded { 0.0f32 } else { clamp_f32(vy - dt * 19.0f32, -19.0f32, 19.0f32) }
+    if speed > 0.12f32 { heading = std.f32.atan2(vx, -vz) }
+
+    let facing = Vec3.new(sy * cp, sp, -cy * cp)
+    let pivot = Vec3.new(p.x + cy * 0.46f32, p.y + 1.41f32 - 0.86f32, p.z + sy * 0.46f32)
+    let boom = Vec3.new(-facing.x * 3.06f32, 0.71f32 - facing.y * 3.06f32, -facing.z * 3.06f32)
+    arm = arm + (1.0f32 - arm) * dt * 9.0f32
+    let cam_eye = pivot + boom * arm
+    let cam_target = pivot + facing * 1.4f32
+
+    let witch_yaw = 3.14159265f32 - (if channel > 0u64 { std.f32.atan2(to_xz.x, -to_xz.y) } else { heading })
+    let witch_rot = Quat.from_rotation_y(witch_yaw)
+    let feet = Vec3.new(p.x, p.y - 0.86f32, p.z)
+    let aura_pos = feet + Vec3.new(0.0f32, 0.64f32, 0.0f32)
+    let clip = if celebrate > 0u64 { "victory_celebration" }
+        else if channel > 0u64 { "cast_a_spell" }
+        else if speed > 4.6f32 { "run_inplace" }
+        else if speed > 0.19f32 { "walk_inplace" }
+        else { "idle" }
+
+    let finished = false
+    let won = false
+    if celebrate > 0u64 {
+        celebrate += 1u64
+        if celebrate == 115u64 {
+            finished = true
+            won = true
+        }
+    }
+    if p.y < -2.4f32 {
+        finished = true
+        won = false
+    }
+
+    let task = if waiting { "Beyond the clouds" }
+        else if celebrate > 0u64 { "The beacon burns" }
+        else if stage == 0u64 { "Find the forest shrine" }
+        else if summit { "Light the beacon" }
+        else { "Cross the mossy arch" }
+
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("{\"state\":{\"stage\":${stage},\"channel\":${channel},\"celebrate\":${celebrate},\"yaw\":${yaw},\"pitch\":${pitch},\"vx\":${vx},\"vy\":${vy},\"vz\":${vz},\"heading\":${heading},\"arm\":${arm},\"active\":\"${clip}\"},")
+    out.push_str("\"actors\":{\"player\":{\"actions\":[{\"type\":\"moveAndSlide\",\"value\":{\"displacement\":[${vx * dt},${vy * dt},${vz * dt}],\"stepHeight\":0.23,\"snapDistance\":0.12}}]},\"witch\":{\"clip\":\"${clip}\",\"translation\":")
+    push_vec3(mut out, feet)
+    out.push_str(",\"rotation\":")
+    push_quat(mut out, witch_rot)
+    out.push_str("},\"aura\":{\"visible\":${stage > 0u64 || channel > 5u64},\"translation\":")
+    push_vec3(mut out, aura_pos)
+    out.push_str("}},\"camera\":{\"eye\":")
+    push_vec3(mut out, cam_eye)
+    out.push_str(",\"target\":")
+    push_vec3(mut out, cam_target)
+    out.push_str(",\"fov\":48,\"cut\":${tick == 1u64}},")
+    out.push_str("\"level\":")
+    if switch_summit {
+        out.push_str("{\"to\":\"summit\",\"carry\":{\"entities\":[\"player\",\"witch\",\"aura\"],\"state\":[\"motion\",\"stage\"]},\"place\":{\"player\":{\"translation\":[0,0.86,5],\"stop\":true},\"witch\":{\"translation\":[0,0,5]},\"aura\":{\"translation\":[0,1.26,5]}}}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"weather\":")
+    if kindle_forest {
+        out.push_str("{\"sunStrength\":5.22,\"clouds\":0.12,\"wind\":1.2,\"durationTicks\":85}")
+    } else if kindle_summit {
+        out.push_str("{\"sunStrength\":6.3,\"fog\":0.4,\"wind\":1.34,\"durationTicks\":112}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"finish\":")
+    if finished {
+        let reason = if won { "Light returns to the tower. Below the clouds, the old road shines." } else { "The light sank beneath the mist." }
+        out.push_str("{\"win\":${won},\"reason\":\"${reason}\"}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"ui\":{\"task\":\"${task}\",\"near\":${near},\"distance\":${std.f32.round(distance).to_i64()},\"spell\":${near && !waiting && celebrate == 0u64 && stage != 1u64},\"waiting\":${waiting},\"grounded\":${grounded}}}")
+    .Ok(out.into_str_lossy())
+}

@@ -1,0 +1,773 @@
+/// Deterministic real-time 48 kHz multi-bus stereo & binaural HRTF audio mixer.
+/// Outputs canonical interleaved stereo `f32` PCM frames (`[L0, R0, L1, R1, ...]`)
+/// ready to feed `ffi/sdl3`'s lock-free `SDL_AudioStream` ring on native or
+/// Web Audio `AudioWorklet` on `wasm32`.
+/// Supports:
+/// - 5 mixer buses (`music`, `ambient`, `effects`, `dialogue`, `ui`) + `MixSnapshot` crossfade
+/// - Smooth envelope-following dialogue sidechain ducking (`MixRules.duck`)
+/// - PolyBLEP oscillators, WAV/Clip sample playback with fractional Doppler pitch rate,
+///   procedural surface Foley playback, ADSR envelopes, biquad occlusion low-pass filters
+/// - Distance attenuation, directional cone attenuation, equal-power stereo & binaural HRTF panning
+/// - Shared 8-line FDN reverb send + named convolution IR reverb send + master `SoftLimiter`
+/// - `SimPool` parallel multi-voice block rendering (100% bit-exact 1T == 4T == serial!)
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+@derive(Copy, Eq, Show)
+pub enum AudioBusId {
+    Music
+    Ambient
+    Effects
+    Dialogue
+    Ui
+}
+
+@deterministic
+pub fn AudioBusId.from_name(name: str) -> AudioBusId {
+    if name == "music" { return .Music }
+    if name == "ambient" { return .Ambient }
+    if name == "dialogue" { return .Dialogue }
+    if name == "ui" { return .Ui }
+    .Effects
+}
+
+@deterministic @inline
+pub fn AudioBusId.index(b: AudioBusId) -> u64 {
+    match b {
+        .Music => 0u64
+        .Ambient => 1u64
+        .Effects => 2u64
+        .Dialogue => 3u64
+        .Ui => 4u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceSourceKind {
+    Sine
+    Sawtooth
+    Square
+    Triangle
+    PinkNoise
+    SampleClip
+}
+
+/// One active synthesizer / sample / Foley voice in the real-time mixer.
+pub struct MixerVoice {
+    pub id: str
+    pub start_id: u64
+    pub bus: AudioBusId
+    pub kind: VoiceSourceKind
+    pub active: bool
+    pub spatial: bool
+    pub binaural: bool
+    pub looping: bool
+    pub freq_hz: f32
+    pub pitch_rate: f32
+    pub gain: f32
+    pub pan: f32
+    pub reverb_send: f32
+    pub cutoff_hz: f32
+    pub phase: f64
+    pub sample_pos: f64
+    pub sample_clip: Clip
+    pub env: EnvelopeAdsr
+    pub filter: Biquad
+    pub panner: BinauralPanner
+    pub noise_state: u32
+    pub position: [f32; 3]
+    pub forward: [f32; 3]
+    pub inner_cone_cos: f32
+    pub outer_cone_cos: f32
+    pub outer_cone_gain: f32
+    pub range: f32
+    pub reference: f32
+    pub start_delay_samples: u32
+}
+
+@deterministic
+pub fn MixerVoice.new_osc(
+    id: str,
+    start_id: u64,
+    bus: AudioBusId,
+    kind: VoiceSourceKind,
+    freq_hz: f32,
+    gain: f32,
+    pan: f32,
+) -> MixerVoice {
+    let env = EnvelopeAdsr.new(2.0f32, 0.0f32, 1.0f32, 15.0f32)
+    env.trigger()
+    MixerVoice {
+        id: id.clone(), start_id, bus, kind, active: true,
+        spatial: false, binaural: false, looping: true,
+        freq_hz, pitch_rate: 1.0f32, gain, pan, reverb_send: 0.0f32, cutoff_hz: 20_000.0f32,
+        phase: 0.0, sample_pos: 0.0, sample_clip: Clip.empty(),
+        env, filter: Biquad.filter(.Lowpass, 20_000.0f32, FRAC_1_SQRT_2_F32),
+        panner: BinauralPanner.new(), noise_state: (start_id & 0xffff_ffffu64).to_u32() ^ 0xa5a5_1234u32,
+        position: [0.0f32, 0.0f32, 0.0f32], forward: [0.0f32, 0.0f32, -1.0f32],
+        inner_cone_cos: -1.0f32, outer_cone_cos: -1.0f32, outer_cone_gain: 1.0f32,
+        range: 90.0f32, reference: 1.0f32, start_delay_samples: 0u32,
+    }
+}
+
+@deterministic
+pub fn MixerVoice.new_clip(
+    id: str,
+    start_id: u64,
+    bus: AudioBusId,
+    move clip: Clip,
+    gain: f32,
+    pan: f32,
+    looping: bool,
+) -> MixerVoice {
+    let env = EnvelopeAdsr.new(0.0f32, 0.0f32, 1.0f32, 10.0f32)
+    env.trigger()
+    MixerVoice {
+        id: id.clone(), start_id, bus, kind: .SampleClip, active: true,
+        spatial: false, binaural: false, looping,
+        freq_hz: 440.0f32, pitch_rate: 1.0f32, gain, pan, reverb_send: 0.0f32, cutoff_hz: 20_000.0f32,
+        phase: 0.0, sample_pos: 0.0, sample_clip: move clip,
+        env, filter: Biquad.filter(.Lowpass, 20_000.0f32, FRAC_1_SQRT_2_F32),
+        panner: BinauralPanner.new(), noise_state: (start_id & 0xffff_ffffu64).to_u32() ^ 0x1357_2468u32,
+        position: [0.0f32, 0.0f32, 0.0f32], forward: [0.0f32, 0.0f32, -1.0f32],
+        inner_cone_cos: -1.0f32, outer_cone_cos: -1.0f32, outer_cone_gain: 1.0f32,
+        range: 90.0f32, reference: 1.0f32, start_delay_samples: 0u32,
+    }
+}
+
+@deterministic
+pub fn MixerVoice.set_cutoff(mut v: MixerVoice, hz: f32) {
+    let clamped = pe_math.f32_clamp(hz, 80.0f32, 20_000.0f32)
+    if std.f32.abs(clamped - v.cutoff_hz) > 1.0f32 {
+        v.cutoff_hz = clamped
+        let next = Biquad.filter(.Lowpass, clamped, FRAC_1_SQRT_2_F32)
+        // Preserve filter state for click-free cutoff modulation
+        next.z0 = v.filter.z0
+        next.z1 = v.filter.z1
+        v.filter = next
+    }
+}
+
+@deterministic @overflow(wrap)
+priv fn voice_noise_tick(mut st: u32) -> f32 {
+    st = st + 0x9e37_79b9u32
+    let x = st
+    x = (x ^ (x >> 16u32)) * 0x7feb_352du32
+    x = (x ^ (x >> 15u32)) * 0x846c_a68bu32
+    x = x ^ (x >> 16u32)
+    (x >> 8u32).to_f32() * (1.0f32 / 8_388_608.0f32) - 1.0f32
+}
+
+/// Renders `frames` stereo samples for a single voice into `dry_out` and `wet_out`.
+@deterministic
+priv fn render_voice_block(
+    mut v: MixerVoice,
+    listener_at: [f32; 3],
+    listener_right: [f32; 3],
+    frames: u64,
+    mut dry_out: [[f32; 2]],
+    mut wet_out: [[f32; 2]],
+) {
+    if !v.active {
+        for i in 0u64..frames {
+            dry_out[i] = [0.0f32, 0.0f32]
+            wet_out[i] = [0.0f32, 0.0f32]
+        }
+        return
+    }
+    let eff_gain = v.gain
+    let eff_pan = v.pan
+    if v.spatial {
+        let lp = pe_math.Vec3.from_array(listener_at)
+        let sp = pe_math.Vec3.from_array(v.position)
+        let delta = sp.sub(lp)
+        let dist = delta.length()
+        let atten = inverse_distance(v.range, v.reference, dist)
+        let cone = cone_attenuation(sp, pe_math.Vec3.from_array(v.forward), lp, v.inner_cone_cos, v.outer_cone_cos, v.outer_cone_gain)
+        eff_gain = eff_gain * atten * cone
+        let right = pe_math.Vec3.from_array(listener_right).normalize_or_zero()
+        eff_pan = pe_math.f32_clamp(delta.dot(right) / pe_math.f32_max(dist, 0.00001f32), -1.0f32, 1.0f32)
+    }
+
+    let rate = pe_math.f32_clamp(v.pitch_rate, 0.0625f32, 4.0f32)
+    let angle = (pe_math.f32_clamp(eff_pan, -1.0f32, 1.0f32) + 1.0f32) * pe_math.FRAC_PI_4_F32
+    let (pan_r, pan_l) = std.f32.sin_cos(angle)
+    let use_filter = v.cutoff_hz < 19_900.0f32
+    let send = pe_math.f32_clamp(v.reverb_send, 0.0f32, 1.0f32)
+
+    for i in 0u64..frames {
+        if v.start_delay_samples > 0u32 {
+            v.start_delay_samples -= 1u32
+            dry_out[i] = [0.0f32, 0.0f32]
+            wet_out[i] = [0.0f32, 0.0f32]
+            continue
+        }
+        let env_g = v.env.next()
+        if v.env.stage is .Idle {
+            v.active = false
+            dry_out[i] = [0.0f32, 0.0f32]
+            wet_out[i] = [0.0f32, 0.0f32]
+            continue
+        }
+        let sl: f32 = 0.0f32
+        let sr: f32 = 0.0f32
+        match v.kind {
+            .SampleClip => {
+                let n = v.sample_clip.len()
+                if n == 0u64 {
+                    v.active = false
+                } else {
+                    let pos = v.sample_pos
+                    if pos >= n.to_f64() {
+                        if v.looping {
+                            let nf = n.to_f64()
+                            pos = pos - std.f64.floor(pos / nf) * nf
+                        } else {
+                            v.active = false
+                        }
+                    }
+                    if v.active {
+                        let idx = pos.to_u64()
+                        let frac = (pos - idx.to_f64()).to_f32()
+                        let idx2 = if idx + 1u64 < n { idx + 1u64 } else if v.looping { 0u64 } else { n - 1u64 }
+                        let a = v.sample_clip.data[idx]
+                        let b = v.sample_clip.data[idx2]
+                        let m0 = a[0u64] + frac * (b[0u64] - a[0u64])
+                        let m1 = a[1u64] + frac * (b[1u64] - a[1u64])
+                        if v.binaural {
+                            let bin = v.panner.process_mono((m0 + m1) * 0.5f32, eff_pan)
+                            sl = bin[0u64]
+                            sr = bin[1u64]
+                        } else {
+                            sl = m0 * pan_l
+                            sr = m1 * pan_r
+                        }
+                        v.sample_pos = pos + rate.to_f64()
+                    }
+                }
+            }
+            _ => {
+                let d = pe_math.f64_clamp((v.freq_hz * rate).to_f64(), 0.0001, 21_600.0) / RATE_F64
+                let ph = v.phase
+                let mono: f32 = match v.kind {
+                    .Sine => std.f64.sin(pe_math.TAU_F64 * ph).to_f32()
+                    .Sawtooth => (2.0 * ph - 1.0 - synth_blep(ph, d)).to_f32()
+                    .Square => {
+                        let h = synth_step_phase(ph, 0.5)
+                        let sq: f64 = if ph < 0.5 { 1.0 } else { -1.0 }
+                        (sq + synth_blep(ph, d) - synth_blep(h, d)).to_f32()
+                    }
+                    .Triangle => {
+                        let h = synth_step_phase(ph, 0.5)
+                        (1.0 - 4.0 * std.f64.abs(ph - 0.5) + synth_blamp(ph, d) - synth_blamp(h, d)).to_f32()
+                    }
+                    _ => voice_noise_tick(mut v.noise_state)
+                }
+                v.phase = synth_step_phase(ph, d)
+                if v.binaural {
+                    let bin = v.panner.process_mono(mono, eff_pan)
+                    sl = bin[0u64]
+                    sr = bin[1u64]
+                } else {
+                    sl = mono * pan_l
+                    sr = mono * pan_r
+                }
+            }
+        }
+        let g_tot = eff_gain * env_g
+        let fl = sl * g_tot
+        let fr = sr * g_tot
+        let out_pair: [f32; 2] = if use_filter {
+            let f2 = v.filter.tick([fl.to_f64(), fr.to_f64()])
+            [f2[0u64].to_f32(), f2[1u64].to_f32()]
+        } else {
+            [fl, fr]
+        }
+        dry_out[i] = out_pair
+        wet_out[i] = [out_pair[0u64] * send, out_pair[1u64] * send]
+    }
+}
+
+priv struct MixerVoiceBucket {
+    voice: MixerVoice
+    dry: Vec<[f32; 2]>
+    wet: Vec<[f32; 2]>
+}
+
+/// Renders one `MixerVoiceBucket` into its own `dry` and `wet` buffers without argument aliasing.
+@deterministic
+priv fn render_voice_bucket(
+    mut b: MixerVoiceBucket,
+    listener_at: [f32; 3],
+    listener_right: [f32; 3],
+    frames: u64,
+) {
+    if !b.voice.active {
+        for i in 0u64..frames {
+            b.dry[i] = [0.0f32, 0.0f32]
+            b.wet[i] = [0.0f32, 0.0f32]
+        }
+        return
+    }
+    let eff_gain = b.voice.gain
+    let eff_pan = b.voice.pan
+    if b.voice.spatial {
+        let lp = pe_math.Vec3.from_array(listener_at)
+        let sp = pe_math.Vec3.from_array(b.voice.position)
+        let delta = sp.sub(lp)
+        let dist = delta.length()
+        let atten = inverse_distance(b.voice.range, b.voice.reference, dist)
+        let cone = cone_attenuation(sp, pe_math.Vec3.from_array(b.voice.forward), lp, b.voice.inner_cone_cos, b.voice.outer_cone_cos, b.voice.outer_cone_gain)
+        eff_gain = eff_gain * atten * cone
+        let right = pe_math.Vec3.from_array(listener_right).normalize_or_zero()
+        eff_pan = pe_math.f32_clamp(delta.dot(right) / pe_math.f32_max(dist, 0.00001f32), -1.0f32, 1.0f32)
+    }
+
+    let rate = pe_math.f32_clamp(b.voice.pitch_rate, 0.0625f32, 4.0f32)
+    let angle = (pe_math.f32_clamp(eff_pan, -1.0f32, 1.0f32) + 1.0f32) * pe_math.FRAC_PI_4_F32
+    let (pan_r, pan_l) = std.f32.sin_cos(angle)
+    let use_filter = b.voice.cutoff_hz < 19_900.0f32
+    let send = pe_math.f32_clamp(b.voice.reverb_send, 0.0f32, 1.0f32)
+
+    for i in 0u64..frames {
+        if b.voice.start_delay_samples > 0u32 {
+            b.voice.start_delay_samples -= 1u32
+            b.dry[i] = [0.0f32, 0.0f32]
+            b.wet[i] = [0.0f32, 0.0f32]
+            continue
+        }
+        let env_g = b.voice.env.next()
+        if b.voice.env.stage is .Idle {
+            b.voice.active = false
+            b.dry[i] = [0.0f32, 0.0f32]
+            b.wet[i] = [0.0f32, 0.0f32]
+            continue
+        }
+        let sl: f32 = 0.0f32
+        let sr: f32 = 0.0f32
+        match b.voice.kind {
+            .SampleClip => {
+                let n = b.voice.sample_clip.len()
+                if n == 0u64 {
+                    b.voice.active = false
+                } else {
+                    let pos = b.voice.sample_pos
+                    if pos >= n.to_f64() {
+                        if b.voice.looping {
+                            let nf = n.to_f64()
+                            pos = pos - std.f64.floor(pos / nf) * nf
+                        } else {
+                            b.voice.active = false
+                        }
+                    }
+                    if b.voice.active {
+                        let idx = pos.to_u64()
+                        let frac = (pos - idx.to_f64()).to_f32()
+                        let idx2 = if idx + 1u64 < n { idx + 1u64 } else if b.voice.looping { 0u64 } else { n - 1u64 }
+                        let s0 = b.voice.sample_clip.data[idx]
+                        let s1 = b.voice.sample_clip.data[idx2]
+                        let m0 = s0[0u64] + frac * (s1[0u64] - s0[0u64])
+                        let m1 = s0[1u64] + frac * (s1[1u64] - s0[1u64])
+                        if b.voice.binaural {
+                            let bin = b.voice.panner.process_mono((m0 + m1) * 0.5f32, eff_pan)
+                            sl = bin[0u64]
+                            sr = bin[1u64]
+                        } else {
+                            sl = m0 * pan_l
+                            sr = m1 * pan_r
+                        }
+                        b.voice.sample_pos = pos + rate.to_f64()
+                    }
+                }
+            }
+            _ => {
+                let d = pe_math.f64_clamp((b.voice.freq_hz * rate).to_f64(), 0.0001, 21_600.0) / RATE_F64
+                let ph = b.voice.phase
+                let mono: f32 = match b.voice.kind {
+                    .Sine => std.f64.sin(pe_math.TAU_F64 * ph).to_f32()
+                    .Sawtooth => (2.0 * ph - 1.0 - synth_blep(ph, d)).to_f32()
+                    .Square => {
+                        let h = synth_step_phase(ph, 0.5)
+                        let sq: f64 = if ph < 0.5 { 1.0 } else { -1.0 }
+                        (sq + synth_blep(ph, d) - synth_blep(h, d)).to_f32()
+                    }
+                    .Triangle => {
+                        let h = synth_step_phase(ph, 0.5)
+                        (1.0 - 4.0 * std.f64.abs(ph - 0.5) + synth_blamp(ph, d) - synth_blamp(h, d)).to_f32()
+                    }
+                    _ => voice_noise_tick(mut b.voice.noise_state)
+                }
+                b.voice.phase = synth_step_phase(ph, d)
+                if b.voice.binaural {
+                    let bin = b.voice.panner.process_mono(mono, eff_pan)
+                    sl = bin[0u64]
+                    sr = bin[1u64]
+                } else {
+                    sl = mono * pan_l
+                    sr = mono * pan_r
+                }
+            }
+        }
+        let g_tot = eff_gain * env_g
+        let fl = sl * g_tot
+        let fr = sr * g_tot
+        let out_pair: [f32; 2] = if use_filter {
+            let f2 = b.voice.filter.tick([fl.to_f64(), fr.to_f64()])
+            [f2[0u64].to_f32(), f2[1u64].to_f32()]
+        } else {
+            [fl, fr]
+        }
+        b.dry[i] = out_pair
+        b.wet[i] = [out_pair[0u64] * send, out_pair[1u64] * send]
+    }
+}
+
+/// Real-time deterministic multi-bus stereo PCM audio mixer.
+pub struct AudioMixer {
+    pub mix: MixRules
+    pub target_mix: MixRules
+    pub mix_blend_remaining: u32
+    pub mix_blend_total: u32
+    pub listener_at: [f32; 3]
+    pub listener_right: [f32; 3]
+    pub voices: Vec<MixerVoice>
+    pub dialogue_env: f32
+    pub duck_gain: f32
+    pub convolver: StereoConvolver
+    pub convolver_preset: str
+    pub reverb_return_gain: f32
+    pub limiter: SoftLimiter
+    pub underwater_filter: Biquad
+    pub underwater_cutoff_hz: f32
+    pub total_frames_rendered: u64
+}
+
+@deterministic
+pub fn AudioMixer.new(mix: MixRules) -> AudioMixer {
+    AudioMixer {
+        mix, target_mix: mix, mix_blend_remaining: 0u32, mix_blend_total: 0u32,
+        listener_at: [0.0f32, 1.6f32, 0.0f32], listener_right: [1.0f32, 0.0f32, 0.0f32],
+        voices: Vec.new<MixerVoice>(), dialogue_env: 0.0f32, duck_gain: 1.0f32,
+        convolver: StereoConvolver.from_preset("hall", 256u64),
+        convolver_preset: "hall",
+        reverb_return_gain: 0.35f32,
+        limiter: SoftLimiter.default_master(),
+        underwater_filter: Biquad.filter(.Lowpass, 20_000.0f32, FRAC_1_SQRT_2_F32),
+        underwater_cutoff_hz: 20_000.0f32,
+        total_frames_rendered: 0u64,
+    }
+}
+
+@deterministic
+pub fn AudioMixer.set_ir_preset(mut m: AudioMixer, preset: str) {
+    if preset != m.convolver_preset {
+        m.convolver = StereoConvolver.from_preset(preset, 256u64)
+        m.convolver_preset = preset.clone()
+    }
+}
+
+@deterministic
+pub fn AudioMixer.apply_snapshot(mut m: AudioMixer, snap: BusSnapshot) {
+    m.target_mix = snap.mix
+    let samples = std.f32.round(pe_math.f32_max(snap.transition_ms, 0.0f32) * 48.0f32).to_u32()
+    if samples == 0u32 {
+        m.mix = snap.mix
+        m.mix_blend_remaining = 0u32
+        m.mix_blend_total = 0u32
+    } else {
+        m.mix_blend_remaining = samples
+        m.mix_blend_total = samples
+    }
+}
+
+@deterministic
+pub fn AudioMixer.add_voice(mut m: AudioMixer, move v: MixerVoice) {
+    let cap = m.mix.max_voices.to_u64()
+    if m.voices.len() >= cap && cap > 0u64 {
+        // Evict first inactive voice, else oldest voice (slot 0)
+        let evict: u64 = 0u64
+        for i in 0u64..m.voices.len() {
+            if !m.voices[i].active { evict = i; break }
+        }
+        m.voices[evict] = move v
+    } else {
+        m.voices.push(move v)
+    }
+}
+
+@deterministic
+pub fn AudioMixer.trigger_foley(mut m: AudioMixer, id: str, p: FoleyParams, pos: Option<[f32; 3]>, binaural: bool) {
+    let clip = synthesize_foley(p)
+    let sid = m.total_frames_rendered + m.voices.len() + 1u64
+    let v = MixerVoice.new_clip(id, sid, .Effects, move clip, 1.0f32, 0.0f32, false)
+    if pos is .Some(at) {
+        v.spatial = true
+        v.binaural = binaural
+        v.position = at
+    }
+    m.add_voice(move v)
+}
+
+/// Apply emitted `AudioCommand`s from one `AudioState` tick onto the live mixer.
+@deterministic
+pub fn AudioMixer.ingest_commands(mut m: AudioMixer, cmds: [AudioCommand]) {
+    for i in 0u64..cmds.len() {
+        match cmds[i] {
+            .Sound { cue, instance, bus, priority: _, offset_samples, start_id, at, gain, pitch } => {
+                // Release any previous instance of same ID
+                for vi in 0u64..m.voices.len() {
+                    if m.voices[vi].id == instance && m.voices[vi].active {
+                        m.voices[vi].env.release()
+                    }
+                }
+                let b_id = AudioBusId.from_name(bus)
+                let g = match gain { .Some(v) => v, .None => 0.35f32 }
+                let pr = match pitch { .Some(v) => v, .None => 1.0f32 }
+                // Deterministic pitch derived from cue FNV-1a key when synthesizing cue tone
+                let k = pe_plugin.entity_key(cue)
+                let hz = 160.0f32 + (k % 640u32).to_f32()
+                let v = MixerVoice.new_osc(instance, start_id, b_id, .Sine, hz, g, 0.0f32)
+                v.pitch_rate = pr
+                v.start_delay_samples = offset_samples
+                if at is .Some(pt) {
+                    v.spatial = true
+                    v.position = pt
+                }
+                m.add_voice(move v)
+            }
+            .StopSound { instance, offset_samples: _ } => {
+                for vi in 0u64..m.voices.len() {
+                    if m.voices[vi].id == instance && m.voices[vi].active {
+                        m.voices[vi].env.release()
+                    }
+                }
+            }
+            .SoundParameter { id, value, offset_samples: _ } => {
+                for vi in 0u64..m.voices.len() {
+                    let vn = m.voices[vi].id
+                    if id == "${vn}_amp" { m.voices[vi].gain = pe_math.f32_clamp(value, 0.0f32, 2.0f32) }
+                    else if id == "${vn}_pan" { m.voices[vi].pan = pe_math.f32_clamp(value, -1.0f32, 1.0f32) }
+                    else if id == "${vn}_tone" { m.voices[vi].set_cutoff(value) }
+                    else if id == "${vn}_rate" { m.voices[vi].pitch_rate = pe_math.f32_clamp(value, 0.0625f32, 4.0f32) }
+                    else if id == "${vn}_wide" || id == "${vn}_tight" { m.voices[vi].reverb_send = pe_math.f32_clamp(value, 0.0f32, 1.0f32) }
+                }
+            }
+        }
+    }
+}
+
+/// Vectorized 4-float (`std.simd.f32x4`) stereo voice-to-bus accumulation (2 stereo frames/iter).
+@deterministic @inline
+priv fn mix_add_stereo_simd(
+    mut bus: [[f32; 2]],
+    base: u64,
+    src_dry: [[f32; 2]],
+    mut wet_bus: [[f32; 2]],
+    src_wet: [[f32; 2]],
+    frames: u64,
+) {
+    let fi: u64 = 0u64
+    while fi + 2u64 <= frames {
+        let c0 = bus[base + fi]; let c1 = bus[base + fi + 1u64]
+        let d0 = src_dry[fi]; let d1 = src_dry[fi + 1u64]
+        let sd = std.simd.f32x4.to_array(
+            std.simd.f32x4.from_array([c0[0u64], c0[1u64], c1[0u64], c1[1u64]])
+            + std.simd.f32x4.from_array([d0[0u64], d0[1u64], d1[0u64], d1[1u64]])
+        )
+        bus[base + fi] = [sd[0u64], sd[1u64]]
+        bus[base + fi + 1u64] = [sd[2u64], sd[3u64]]
+
+        let wc0 = wet_bus[fi]; let wc1 = wet_bus[fi + 1u64]
+        let w0 = src_wet[fi]; let w1 = src_wet[fi + 1u64]
+        let sw = std.simd.f32x4.to_array(
+            std.simd.f32x4.from_array([wc0[0u64], wc0[1u64], wc1[0u64], wc1[1u64]])
+            + std.simd.f32x4.from_array([w0[0u64], w0[1u64], w1[0u64], w1[1u64]])
+        )
+        wet_bus[fi] = [sw[0u64], sw[1u64]]
+        wet_bus[fi + 1u64] = [sw[2u64], sw[3u64]]
+        fi += 2u64
+    }
+    while fi < frames {
+        let cur = bus[base + fi]
+        let d = src_dry[fi]
+        bus[base + fi] = [cur[0u64] + d[0u64], cur[1u64] + d[1u64]]
+        let wcur = wet_bus[fi]
+        let w = src_wet[fi]
+        wet_bus[fi] = [wcur[0u64] + w[0u64], wcur[1u64] + w[1u64]]
+        fi += 1u64
+    }
+}
+
+/// Render `frames` stereo samples into an interleaved `f32` PCM buffer (`frames * 2` floats),
+/// using `SimPool` parallel multi-voice rendering when `use_parallel` is true.
+/// Guaranteed **100% bit-exact** between `use_parallel = false` (serial) and `use_parallel = true`
+/// across 1T, 2T, 4T, 8T `SimPool` thread counts!
+@deterministic
+pub fn AudioMixer.render_interleaved_f32(mut m: AudioMixer, frames: u64, use_parallel: bool) -> Vec<f32> {
+    let n_voices = m.voices.len()
+    let bus_dry = Vec.filled<[f32; 2]>(5u64 * frames, [0.0f32, 0.0f32])
+    let wet_bus = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
+    let l_at = m.listener_at
+    let l_right = m.listener_right
+
+    if n_voices > 0u64 {
+        if use_parallel && n_voices > 1u64 {
+            // Move voices into per-voice parallel buckets, render concurrently via SimPool,
+            // then restore voices and accumulate in strict 0..n_voices order!
+            let buckets = Vec.with_capacity<MixerVoiceBucket>(n_voices)
+            while !m.voices.is_empty() {
+                let v = m.voices.pop() catch { NotFound => break }
+                buckets.push(MixerVoiceBucket {
+                    voice: move v,
+                    dry: Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32]),
+                    wet: Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32]),
+                })
+            }
+            // Reverse back to canonical 0..n_voices order after popping from back
+            let lo: u64 = 0u64
+            let hi: u64 = buckets.len()
+            while lo + 1u64 < hi {
+                buckets.swap(lo, hi - 1u64)
+                lo += 1u64
+                hi -= 1u64
+            }
+            let bcount = buckets.len()
+            std.sync.SimPool.par_chunks_mut<MixerVoiceBucket>(
+                mut buckets.items.slice_mut(0u64, bcount),
+                1u64,
+                |_ci, mut chunk| {
+                    render_voice_bucket(mut chunk[0u64], l_at, l_right, frames)
+                },
+            )
+            // Accumulate in exact canonical voice order and restore voices
+            for vi in 0u64..bcount {
+                let b_idx = buckets[vi].voice.bus.index()
+                mix_add_stereo_simd(
+                    mut bus_dry.items.slice_mut(0u64, 5u64 * frames),
+                    b_idx * frames,
+                    buckets[vi].dry.view_of(),
+                    mut wet_bus.items.slice_mut(0u64, frames),
+                    buckets[vi].wet.view_of(),
+                    frames,
+                )
+            }
+            // Restore voices back into m.voices in exact canonical order
+            let restored = Vec.with_capacity<MixerVoice>(bcount)
+            while !buckets.is_empty() {
+                let bk = buckets.pop() catch { NotFound => break }
+                restored.push(move bk.voice)
+            }
+            let rlo: u64 = 0u64
+            let rhi: u64 = restored.len()
+            while rlo + 1u64 < rhi {
+                restored.swap(rlo, rhi - 1u64)
+                rlo += 1u64
+                rhi -= 1u64
+            }
+            m.voices = move restored
+        } else {
+            let dry_tmp = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
+            let wet_tmp = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
+            for vi in 0u64..n_voices {
+                render_voice_block(
+                    mut m.voices[vi],
+                    l_at, l_right, frames,
+                    mut dry_tmp.items.slice_mut(0u64, frames),
+                    mut wet_tmp.items.slice_mut(0u64, frames),
+                )
+                let b_idx = m.voices[vi].bus.index()
+                mix_add_stereo_simd(
+                    mut bus_dry.items.slice_mut(0u64, 5u64 * frames),
+                    b_idx * frames,
+                    dry_tmp.view_of(),
+                    mut wet_bus.items.slice_mut(0u64, frames),
+                    wet_tmp.view_of(),
+                    frames,
+                )
+            }
+        }
+    }
+
+    // 8-wide hardware SIMD block FIR convolution over wet_bus (0-ULP bit-exact to per-frame tick!)
+    let rev_buf = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
+    m.convolver.process_block(wet_bus.view_of(), mut rev_buf.items.slice_mut(0u64, frames))
+
+    // Mix 5 buses with smooth dialogue sidechain ducking + IR reverb return + underwater filter + soft limiter
+    let out = Vec.with_capacity<f32>(frames * 2u64)
+    let duck_atk = -std.f32.expm1(-1000.0f32 / (10.0f32 * RATE_F32))
+    let duck_rel = -std.f32.expm1(-1000.0f32 / (140.0f32 * RATE_F32))
+    let use_uw = m.underwater_cutoff_hz < 19_900.0f32
+
+    for fi in 0u64..frames {
+        if m.mix_blend_remaining > 0u32 && m.mix_blend_total > 0u32 {
+            let step = 1.0f32 / m.mix_blend_remaining.to_f32()
+            m.mix.master = m.mix.master + (m.target_mix.master - m.mix.master) * step
+            m.mix.music = m.mix.music + (m.target_mix.music - m.mix.music) * step
+            m.mix.ambient = m.mix.ambient + (m.target_mix.ambient - m.mix.ambient) * step
+            m.mix.effects = m.mix.effects + (m.target_mix.effects - m.mix.effects) * step
+            m.mix.dialogue = m.mix.dialogue + (m.target_mix.dialogue - m.mix.dialogue) * step
+            m.mix.ui = m.mix.ui + (m.target_mix.ui - m.mix.ui) * step
+            m.mix.duck = m.mix.duck + (m.target_mix.duck - m.mix.duck) * step
+            m.mix_blend_remaining -= 1u32
+        }
+
+        let mus = bus_dry[fi]
+        let amb = bus_dry[frames + fi]
+        let sfx = bus_dry[2u64 * frames + fi]
+        let dlg = bus_dry[3u64 * frames + fi]
+        let ui  = bus_dry[4u64 * frames + fi]
+
+        let dlg_l = dlg[0u64] * m.mix.dialogue
+        let dlg_r = dlg[1u64] * m.mix.dialogue
+        let dlg_peak = pe_math.f32_max(std.f32.abs(dlg_l), std.f32.abs(dlg_r))
+        let dc = if dlg_peak > m.dialogue_env { duck_atk } else { duck_rel }
+        m.dialogue_env = m.dialogue_env + (dlg_peak - m.dialogue_env) * dc
+        // Smooth sidechain duck factor: when dialogue envelope exceeds -36 dBFS (0.015), duck non-dialogue buses
+        let target_duck: f32 = if m.dialogue_env > 0.015f32 {
+            let amt = pe_math.f32_clamp((m.dialogue_env - 0.015f32) * 8.0f32, 0.0f32, 1.0f32)
+            1.0f32 - amt * (1.0f32 - m.mix.duck)
+        } else {
+            1.0f32
+        }
+        m.duck_gain = m.duck_gain + (target_duck - m.duck_gain) * dc
+
+        let rev = rev_buf[fi]
+        let rev_g = m.reverb_return_gain * m.duck_gain
+
+        let mix_l = (mus[0u64] * m.mix.music * m.duck_gain
+            + amb[0u64] * m.mix.ambient * m.duck_gain
+            + sfx[0u64] * m.mix.effects * m.duck_gain
+            + dlg_l
+            + ui[0u64] * m.mix.ui
+            + rev[0u64] * rev_g) * m.mix.master
+        let mix_r = (mus[1u64] * m.mix.music * m.duck_gain
+            + amb[1u64] * m.mix.ambient * m.duck_gain
+            + sfx[1u64] * m.mix.effects * m.duck_gain
+            + dlg_r
+            + ui[1u64] * m.mix.ui
+            + rev[1u64] * rev_g) * m.mix.master
+
+        let pre_lim: [f32; 2] = if use_uw {
+            let uw = m.underwater_filter.tick([mix_l.to_f64(), mix_r.to_f64()])
+            [uw[0u64].to_f32(), uw[1u64].to_f32()]
+        } else {
+            [mix_l, mix_r]
+        }
+        let limited = m.limiter.process(pre_lim)
+        out.push(canon_f32(limited[0u64]))
+        out.push(canon_f32(limited[1u64]))
+    }
+    m.total_frames_rendered += frames
+    out
+}
+
+/// Deterministic BLAKE3 digest of an interleaved `f32` PCM buffer (canonical `-0.0` normalized LE bits).
+@deterministic
+pub fn pcm_block_digest(samples: [f32]) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(samples.len())
+    for i in 0u64..samples.len() {
+        h.update_f32_le(canon_f32(samples[i]))
+    }
+    h.finish_hex()
+}

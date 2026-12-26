@@ -1,0 +1,443 @@
+/// Contact-sheet composer with PsychoEngine's 5×9 bitmap font, magma scale ramp,
+/// pure-Blood deterministic PNG encoder (`std.compress.deflate.deflate_zlib_level` + IEEE CRC32),
+/// and `art` `MLB1`/BC7 particle-sheet material encoder.
+/// 1:1 port of `plugins/fluid-studio/src/author/sheet.rs` (`f51dca77f`) + pure-Blood PNG/art encoding.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const SHEET_ADVANCE: u32 = 6u32
+pub const SHEET_LINE: u32 = 9u32
+priv const SHEET_GAP: u32 = 4u32
+priv const SHEET_BAND: u32 = 24u32
+
+/// Exact 96-glyph 5×9 bitmap font from `plugins/fluid-studio/src/author/sheet.rs` (ASCII 32..=126 + `°`).
+pub const SHEET_GLYPHS: [[u8; 9]; 96] = [
+    [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 4u8, 0u8, 0u8],
+    [10u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [10u8, 10u8, 31u8, 10u8, 31u8, 10u8, 10u8, 0u8, 0u8],
+    [4u8, 15u8, 20u8, 14u8, 5u8, 30u8, 4u8, 0u8, 0u8],
+    [25u8, 25u8, 2u8, 4u8, 8u8, 19u8, 19u8, 0u8, 0u8],
+    [12u8, 18u8, 20u8, 8u8, 21u8, 18u8, 13u8, 0u8, 0u8],
+    [4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [2u8, 4u8, 8u8, 8u8, 8u8, 4u8, 2u8, 0u8, 0u8],
+    [8u8, 4u8, 2u8, 2u8, 2u8, 4u8, 8u8, 0u8, 0u8],
+    [0u8, 4u8, 21u8, 14u8, 21u8, 4u8, 0u8, 0u8, 0u8],
+    [0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8, 0u8, 0u8],
+    [0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8, 4u8, 8u8],
+    [0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8, 0u8, 0u8],
+    [1u8, 1u8, 2u8, 4u8, 8u8, 16u8, 16u8, 0u8, 0u8],
+    [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8, 0u8, 0u8],
+    [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8, 0u8, 0u8],
+    [14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8, 0u8, 0u8],
+    [31u8, 2u8, 4u8, 2u8, 1u8, 17u8, 14u8, 0u8, 0u8],
+    [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8, 0u8, 0u8],
+    [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8, 0u8, 0u8],
+    [6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8, 0u8, 0u8],
+    [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8, 0u8, 0u8],
+    [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8, 0u8, 0u8],
+    [14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8, 0u8, 0u8],
+    [0u8, 12u8, 12u8, 0u8, 12u8, 12u8, 0u8, 0u8, 0u8],
+    [0u8, 12u8, 12u8, 0u8, 12u8, 12u8, 4u8, 8u8, 0u8],
+    [2u8, 4u8, 8u8, 16u8, 8u8, 4u8, 2u8, 0u8, 0u8],
+    [0u8, 0u8, 31u8, 0u8, 31u8, 0u8, 0u8, 0u8, 0u8],
+    [8u8, 4u8, 2u8, 1u8, 2u8, 4u8, 8u8, 0u8, 0u8],
+    [14u8, 17u8, 1u8, 2u8, 4u8, 0u8, 4u8, 0u8, 0u8],
+    [14u8, 17u8, 23u8, 21u8, 22u8, 16u8, 15u8, 0u8, 0u8],
+    [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8, 0u8, 0u8],
+    [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8, 0u8, 0u8],
+    [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8, 0u8, 0u8],
+    [28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8, 0u8, 0u8],
+    [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8, 0u8, 0u8],
+    [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8, 0u8, 0u8],
+    [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8, 0u8, 0u8],
+    [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8, 0u8, 0u8],
+    [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8, 0u8, 0u8],
+    [7u8, 2u8, 2u8, 2u8, 2u8, 18u8, 12u8, 0u8, 0u8],
+    [17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8, 0u8, 0u8],
+    [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8, 0u8, 0u8],
+    [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8, 0u8, 0u8],
+    [17u8, 25u8, 25u8, 21u8, 19u8, 19u8, 17u8, 0u8, 0u8],
+    [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8, 0u8, 0u8],
+    [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8, 0u8, 0u8],
+    [14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8, 0u8, 0u8],
+    [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8, 0u8, 0u8],
+    [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8, 0u8, 0u8],
+    [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8],
+    [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8, 0u8, 0u8],
+    [17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8, 0u8, 0u8],
+    [17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8, 0u8, 0u8],
+    [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8, 0u8, 0u8],
+    [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8],
+    [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8, 0u8, 0u8],
+    [14u8, 8u8, 8u8, 8u8, 8u8, 8u8, 14u8, 0u8, 0u8],
+    [16u8, 16u8, 8u8, 4u8, 2u8, 1u8, 1u8, 0u8, 0u8],
+    [14u8, 2u8, 2u8, 2u8, 2u8, 2u8, 14u8, 0u8, 0u8],
+    [4u8, 10u8, 17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8, 0u8, 0u8],
+    [8u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    [0u8, 0u8, 14u8, 1u8, 15u8, 17u8, 15u8, 0u8, 0u8],
+    [16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 30u8, 0u8, 0u8],
+    [0u8, 0u8, 14u8, 16u8, 16u8, 17u8, 14u8, 0u8, 0u8],
+    [1u8, 1u8, 13u8, 19u8, 17u8, 17u8, 15u8, 0u8, 0u8],
+    [0u8, 0u8, 14u8, 17u8, 31u8, 16u8, 14u8, 0u8, 0u8],
+    [6u8, 9u8, 8u8, 28u8, 8u8, 8u8, 8u8, 0u8, 0u8],
+    [0u8, 0u8, 15u8, 17u8, 17u8, 17u8, 15u8, 1u8, 14u8],
+    [16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 17u8, 0u8, 0u8],
+    [4u8, 0u8, 12u8, 4u8, 4u8, 4u8, 14u8, 0u8, 0u8],
+    [2u8, 0u8, 6u8, 2u8, 2u8, 2u8, 2u8, 18u8, 12u8],
+    [16u8, 16u8, 18u8, 20u8, 24u8, 20u8, 18u8, 0u8, 0u8],
+    [12u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8, 0u8, 0u8],
+    [0u8, 0u8, 26u8, 21u8, 21u8, 17u8, 17u8, 0u8, 0u8],
+    [0u8, 0u8, 22u8, 25u8, 17u8, 17u8, 17u8, 0u8, 0u8],
+    [0u8, 0u8, 14u8, 17u8, 17u8, 17u8, 14u8, 0u8, 0u8],
+    [0u8, 0u8, 30u8, 17u8, 17u8, 17u8, 30u8, 16u8, 16u8],
+    [0u8, 0u8, 15u8, 17u8, 17u8, 17u8, 15u8, 1u8, 1u8],
+    [0u8, 0u8, 22u8, 25u8, 16u8, 16u8, 16u8, 0u8, 0u8],
+    [0u8, 0u8, 15u8, 16u8, 14u8, 1u8, 30u8, 0u8, 0u8],
+    [8u8, 8u8, 28u8, 8u8, 8u8, 9u8, 6u8, 0u8, 0u8],
+    [0u8, 0u8, 17u8, 17u8, 17u8, 19u8, 13u8, 0u8, 0u8],
+    [0u8, 0u8, 17u8, 17u8, 17u8, 10u8, 4u8, 0u8, 0u8],
+    [0u8, 0u8, 17u8, 17u8, 21u8, 21u8, 10u8, 0u8, 0u8],
+    [0u8, 0u8, 17u8, 10u8, 4u8, 10u8, 17u8, 0u8, 0u8],
+    [0u8, 0u8, 17u8, 17u8, 17u8, 17u8, 15u8, 1u8, 14u8],
+    [0u8, 0u8, 31u8, 2u8, 4u8, 8u8, 31u8, 0u8, 0u8],
+    [2u8, 4u8, 4u8, 8u8, 4u8, 4u8, 2u8, 0u8, 0u8],
+    [4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8],
+    [8u8, 4u8, 4u8, 2u8, 4u8, 4u8, 8u8, 0u8, 0u8],
+    [0u8, 0u8, 8u8, 21u8, 2u8, 0u8, 0u8, 0u8, 0u8],
+    [12u8, 18u8, 18u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+]
+
+pub struct StudioImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn StudioImage.filled(width: u32, height: u32, color: [u8; 4]) -> StudioImage {
+    let n = width.to_u64() * height.to_u64()
+    let pixels = Vec.with_capacity<u8>(n * 4u64)
+    for _ in 0u64..n {
+        pixels.push(color[0u64])
+        pixels.push(color[1u64])
+        pixels.push(color[2u64])
+        pixels.push(color[3u64])
+    }
+    StudioImage { width, height, pixels: move pixels }
+}
+
+pub fn StudioImage.from_rgba(width: u32, height: u32, move pixels: Vec<u8>) -> StudioImage {
+    StudioImage { width, height, pixels: move pixels }
+}
+
+pub fn StudioImage.get_pixel(img: StudioImage, x: u32, y: u32) -> [u8; 4] {
+    let at = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.pixels[at], img.pixels[at + 1u64], img.pixels[at + 2u64], img.pixels[at + 3u64]]
+}
+
+pub fn StudioImage.put_pixel(mut img: StudioImage, x: u32, y: u32, c: [u8; 4]) {
+    if x >= img.width || y >= img.height { return }
+    let at = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    img.pixels[at] = c[0u64]
+    img.pixels[at + 1u64] = c[1u64]
+    img.pixels[at + 2u64] = c[2u64]
+    img.pixels[at + 3u64] = c[3u64]
+}
+
+pub fn StudioImage.replace_at(mut dst: StudioImage, src: StudioImage, x0: u32, y0: u32) {
+    for y in 0u32..src.height {
+        let dy = y0 + y
+        if dy >= dst.height { break }
+        for x in 0u32..src.width {
+            let dx = x0 + x
+            if dx >= dst.width { break }
+            let sa = (y.to_u64() * src.width.to_u64() + x.to_u64()) * 4u64
+            let da = (dy.to_u64() * dst.width.to_u64() + dx.to_u64()) * 4u64
+            dst.pixels[da] = src.pixels[sa]
+            dst.pixels[da + 1u64] = src.pixels[sa + 1u64]
+            dst.pixels[da + 2u64] = src.pixels[sa + 2u64]
+            dst.pixels[da + 3u64] = src.pixels[sa + 3u64]
+        }
+    }
+}
+
+/// Bilinear resize (`author/bake.rs::strip` preview fit).
+@deterministic
+pub fn StudioImage.resize_bilinear(src: StudioImage, out_w: u32, out_h: u32) -> StudioImage {
+    let pixels = Vec.with_capacity<u8>(out_w.to_u64() * out_h.to_u64() * 4u64)
+    let sw = src.width.to_f32()
+    let sh = src.height.to_f32()
+    let dw = out_w.to_f32()
+    let dh = out_h.to_f32()
+    for y in 0u32..out_h {
+        let fy = pe_math.f32_clamp((y.to_f32() + 0.5f32) * sh / dh - 0.5f32, 0.0f32, sh - 1.0f32)
+        let y0 = fy.to_u32()
+        let y1 = if y0 + 1u32 < src.height { y0 + 1u32 } else { src.height - 1u32 }
+        let vy = fy - y0.to_f32()
+        for x in 0u32..out_w {
+            let fx = pe_math.f32_clamp((x.to_f32() + 0.5f32) * sw / dw - 0.5f32, 0.0f32, sw - 1.0f32)
+            let x0 = fx.to_u32()
+            let x1 = if x0 + 1u32 < src.width { x0 + 1u32 } else { src.width - 1u32 }
+            let ux = fx - x0.to_f32()
+            let p00 = src.get_pixel(x0, y0)
+            let p10 = src.get_pixel(x1, y0)
+            let p01 = src.get_pixel(x0, y1)
+            let p11 = src.get_pixel(x1, y1)
+            for k in 0u64..4u64 {
+                let top = p00[k].to_f32() * (1.0f32 - ux) + p10[k].to_f32() * ux
+                let bot = p01[k].to_f32() * (1.0f32 - ux) + p11[k].to_f32() * ux
+                pixels.push(std.f32.round(top * (1.0f32 - vy) + bot * vy).to_u8())
+            }
+        }
+    }
+    StudioImage { width: out_w, height: out_h, pixels: move pixels }
+}
+
+priv fn decode_glyph_indices(text: str) -> Vec<u64> {
+    let b: [u8] = text
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 0xc2u8 && i + 1u64 < b.len() && b[i + 1u64] == 0xb0u8 {
+            out.push(95u64) // degree sign
+            i += 2u64
+        } else if c >= 32u8 && c <= 126u8 {
+            out.push((c - 32u8).to_u64())
+            i += 1u64
+        } else {
+            out.push(31u64) // '?'
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn fill_rect(mut img: StudioImage, x: u32, y: u32, w: u32, h: u32, rgb: [u8; 3]) {
+    let x1 = if x + w < img.width { x + w } else { img.width }
+    let y1 = if y + h < img.height { y + h } else { img.height }
+    let j = y
+    while j < y1 {
+        let i = x
+        while i < x1 {
+            img.put_pixel(i, j, [rgb[0u64], rgb[1u64], rgb[2u64], 255u8])
+            i += 1u32
+        }
+        j += 1u32
+    }
+}
+
+priv fn draw_glyphs(mut img: StudioImage, x: u32, y: u32, scale: u32, glyphs: [u64], limit: u64, rgb: [u8; 3]) {
+    let count = if glyphs.len() < limit { glyphs.len() } else { limit }
+    for n in 0u64..count {
+        let g = SHEET_GLYPHS[glyphs[n]]
+        for row in 0u32..9u32 {
+            let bits = g[row.to_u64()]
+            for col in 0u32..5u32 {
+                if ((bits >> (4u32 - col).to_u8()) & 1u8) == 1u8 {
+                    fill_rect(mut img, x + (n.to_u32() * SHEET_ADVANCE + col) * scale, y + row * scale, scale, scale, rgb)
+                }
+            }
+        }
+    }
+}
+
+/// False-color magma ramp matching `draw.wgsl` and `author/sheet.rs::ramp`.
+@deterministic
+pub fn sheet_ramp(t: f32) -> [u8; 3] {
+    let c: [[f32; 3]; 6] = [
+        [0.02f32, 0.02f32, 0.06f32],
+        [0.16f32, 0.05f32, 0.35f32],
+        [0.5f32, 0.1f32, 0.42f32],
+        [0.85f32, 0.28f32, 0.2f32],
+        [0.98f32, 0.62f32, 0.12f32],
+        [1.0f32, 0.97f32, 0.75f32],
+    ]
+    let at = pe_math.f32_clamp(t, 0.0f32, 1.0f32) * 5.0f32
+    let i_raw = at.to_u64()
+    let i = if i_raw > 4u64 { 4u64 } else { i_raw }
+    let frac = at - i.to_f32()
+    [
+        ((c[i][0u64] + (c[i + 1u64][0u64] - c[i][0u64]) * frac) * 255.0f32).to_u8(),
+        ((c[i][1u64] + (c[i + 1u64][1u64] - c[i][1u64]) * frac) * 255.0f32).to_u8(),
+        ((c[i][2u64] + (c[i + 1u64][2u64] - c[i][2u64]) * frac) * 255.0f32).to_u8(),
+    ]
+}
+
+pub struct SheetTile {
+    pub image: StudioImage
+    pub label: str
+    pub top: Option<str>
+}
+
+/// Composes equal-sized tiles into a labelled contact sheet (`author/sheet.rs::sheet`).
+@deterministic
+pub fn compose_sheet(tiles: [SheetTile], columns_in: u64) -> StudioImage {
+    let w: u32 = if tiles.len() > 0u64 { tiles[0u64].image.width } else { 1u32 }
+    let h: u32 = if tiles.len() > 0u64 { tiles[0u64].image.height } else { 1u32 }
+    let max_cols = if tiles.len() > 1u64 { tiles.len() } else { 1u64 }
+    let cols_u64 = if columns_in < 1u64 { 1u64 } else if columns_in > max_cols { max_cols } else { columns_in }
+    let cols = cols_u64.to_u32()
+    let tile_n = tiles.len().to_u32()
+    let rows_raw = (tile_n + cols - 1u32) / cols
+    let rows = if rows_raw < 1u32 { 1u32 } else { rows_raw }
+    let out_w = cols * (w + SHEET_GAP) - SHEET_GAP
+    let out_h = rows * (h + SHEET_BAND + SHEET_GAP) - SHEET_GAP
+    let out = StudioImage.filled(out_w, out_h, [18u8, 20u8, 24u8, 255u8])
+
+    for n in 0u64..tiles.len() {
+        let nu = n.to_u32()
+        let x = (nu % cols) * (w + SHEET_GAP)
+        let y = (nu / cols) * (h + SHEET_BAND + SHEET_GAP)
+        out.replace_at(tiles[n].image, x, y)
+        let bar: u32 = if tiles[n].top is .Some(_) { w / 3u32 } else { 0u32 }
+        let avail = if w > bar + 12u32 { w - bar - 12u32 } else { 0u32 }
+        let room2 = avail / (SHEET_ADVANCE * 2u32)
+        let room1 = avail / SHEET_ADVANCE
+        let glyphs = decode_glyph_indices(tiles[n].label)
+        let scale: u32 = if glyphs.len().to_u32() <= room2 { 2u32 } else { 1u32 }
+        let lim = (if scale == 2u32 { room2 } else { room1 }).to_u64()
+        draw_glyphs(mut out, x + 6u32, y + h + (SHEET_BAND - 7u32 * scale) / 2u32, scale, glyphs.view_of(), lim, [235u8, 238u8, 242u8])
+        if tiles[n].top is .Some(top_str) {
+            let tg = decode_glyph_indices(top_str)
+            let wide = tg.len().to_u32() * SHEET_ADVANCE + 4u32
+            let long = if bar > wide + 8u32 { bar - wide - 8u32 } else { 0u32 }
+            let denom = if long > 1u32 { long.to_f32() } else { 1.0f32 }
+            for i in 0u32..long {
+                fill_rect(mut out, x + w - bar + i, y + h + 8u32, 1u32, SHEET_BAND - 16u32, sheet_ramp(i.to_f32() / denom))
+            }
+            draw_glyphs(mut out, x + w - wide, y + h + (SHEET_BAND - SHEET_LINE) / 2u32 + 1u32, 1u32, tg.view_of(), tg.len(), [235u8, 238u8, 242u8])
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Blood Deterministic PNG Encoder (`IHDR` + zlib `IDAT` + `IEND` + CRC32)
+// ============================================================================
+
+priv fn png_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+@deterministic
+priv fn png_crc32(tag: [u8; 4], data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for i in 0u64..4u64 {
+        crc = crc ^ tag[i].to_u32()
+        for _bit in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _bit in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+priv fn png_write_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    png_push_u32_be(mut out, data.len().to_u32())
+    for i in 0u64..4u64 { out.push(tag[i]) }
+    for i in 0u64..data.len() { out.push(data[i]) }
+    png_push_u32_be(mut out, png_crc32(tag, data))
+}
+
+/// Pure-Blood deterministic RGBA8 PNG encoder using `std.compress.deflate.deflate_zlib_level`.
+@deterministic
+pub fn encode_png_rgba(img: StudioImage) -> Vec<u8> {
+    let row_bytes = img.width.to_u64() * 4u64
+    let raw = Vec.with_capacity<u8>(img.height.to_u64() * (1u64 + row_bytes))
+    for y in 0u64..img.height.to_u64() {
+        raw.push(0u8) // Filter type 0 (None)
+        let base = y * row_bytes
+        for x in 0u64..row_bytes {
+            raw.push(img.pixels[base + x])
+        }
+    }
+    let zdata = std.compress.deflate.deflate_zlib_level(raw.view_of(), 6u8)
+
+    let out = Vec.with_capacity<u8>(64u64 + zdata.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8u64 { out.push(sig[i]) }
+
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    png_push_u32_be(mut ihdr, img.width)
+    png_push_u32_be(mut ihdr, img.height)
+    ihdr.push(8u8) // bit depth 8
+    ihdr.push(6u8) // color type 6 (RGBA)
+    ihdr.push(0u8) // compression 0
+    ihdr.push(0u8) // filter 0
+    ihdr.push(0u8) // interlace 0
+    png_write_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of()) // "IHDR"
+    png_write_chunk(mut out, [73u8, 68u8, 65u8, 84u8], zdata.view_of()) // "IDAT"
+    let empty: [u8; 0] = []
+    png_write_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty) // "IEND"
+    out
+}
+
+// ============================================================================
+// `art` Particle-Sheet Material Encoder (`MLB1` / BC7 + `detail_paired_bc7_bytes`)
+// ============================================================================
+
+pub const FILM_MATERIAL_FLAGS: u32 = art.MAT_FLAG_ALPHA | art.MAT_FLAG_MODEL
+
+/// Packs a `FilmSheet` (plus optional RG motion map) into an `art.MaterialTile` matching
+/// `author/bake.rs::maps` (`response = [motion_x, motion_y, bright, heat]`).
+@deterministic
+pub fn film_sheet_to_material_tile(sheet: FilmSheet, motion_rgba: Option<Vec<u8>>, slot: u32) -> art.MaterialTile {
+    let n = sheet.edge.to_u64() * sheet.edge.to_u64()
+    let color = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..(n * 4u64) { color.push(sheet.rgba[i]) }
+    let response = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..n {
+        let mx: u8 = match motion_rgba { .Some(m) => m[4u64 * i], .None => 128u8 }
+        let my: u8 = match motion_rgba { .Some(m) => m[4u64 * i + 1u64], .None => 128u8 }
+        response.push(mx)
+        response.push(my)
+        response.push(sheet.bright[i])
+        response.push(sheet.heat[i])
+    }
+    art.MaterialTile {
+        slot
+        edge: sheet.edge
+        flags: FILM_MATERIAL_FLAGS
+        color: move color
+        response: move response
+    }
+}
+
+/// Encodes a `FilmSheet` into an `art` `MLB1` (BC7) or `MLV1` (RGBA8) mip-pyramid packet
+/// and reports exact GPU `graphicsBytes` via `art.detail_paired_bc7_bytes`.
+@deterministic
+pub fn encode_film_material_packet(
+    sheet: FilmSheet,
+    motion_rgba: Option<Vec<u8>>,
+    slot: u32,
+    format: art.BlockFormat,
+) -> (Vec<u8>, u64) {
+    let edge = sheet.edge
+    let tile = film_sheet_to_material_tile(sheet, motion_rgba, slot)
+    let packet = art.prepare_material_from_tile(tile, format, edge)
+    let gfx_bytes = if edge > 512u32 {
+        art.detail_paired_bc7_bytes(edge) + art.detail_paired_bc7_bytes(512u32)
+    } else {
+        art.detail_paired_bc7_bytes(512u32)
+    }
+    (move packet, gfx_bytes)
+}

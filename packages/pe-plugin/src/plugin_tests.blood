@@ -1,0 +1,209 @@
+/// Unit tests for `pe-plugin`: FNV-1a `entity_key`, `WorldPos`/`shift_place`, topological
+/// dependency resolution & cycle rejection, `RenderStage` canonical ordering, `FrameView`
+/// floating-origin rebase, `PluginStateStore` atomic restore, and `Grant`/`CommandRegistry` checks.
+namespace pe_plugin
+
+test "entity_key_fnv1a_32bit_and_valid_id_match_rust_world" {
+    // Exact FNV-1a 32-bit values matching crates/world/src/plugin.rs::entity_key
+    assert entity_key("") == 2166136261u32
+    assert entity_key("a") == 0xe40c_292cu32
+    assert entity_key("foobar") == 0xbf9c_f968u32
+    assert entity_key("ocean") == entity_key("ocean")
+    assert entity_key("ocean") != entity_key("atmosphere")
+
+    assert valid_id("pe-ocean")
+    assert valid_id("a_b.c-1")
+    assert !valid_id("")
+    assert !valid_id("-bad-start")
+    assert !valid_id("has space")
+}
+
+test "world_pos_and_shift_place_floating_origin_rebase" {
+    let p = WorldPos.new(100.0f32, 5.0f32, -250.0f32)
+    let shifted = p.shift(pe_math.Vec3.new(-100.0f32, 0.0f32, 250.0f32))
+    assert shifted.x == 0.0f32 && shifted.y == 5.0f32 && shifted.z == 0.0f32
+
+    let row: [f32; 5] = [10.0f32, 20.0f32, 30.0f32, 99.0f32, 100.0f32]
+    shift_place(mut row, [-5.0f32, 2.0f32, -10.0f32])
+    assert row[0u64] == 5.0f32 && row[1u64] == 22.0f32 && row[2u64] == 20.0f32
+    // Non-XYZ tail untouched
+    assert row[3u64] == 99.0f32 && row[4u64] == 100.0f32
+
+    let fv = FrameView.default()
+    let moved = FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: fv.eye, sun_dir: fv.sun_dir, sun_strength: fv.sun_strength,
+        weather: fv.weather, storm: fv.storm, screen: fv.screen,
+        time_seconds: 1.0f32, dt: 0.016f32, tick: 60u32, alpha: 1.0f32, gpu_frame: 60u32,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: pe_math.Vec3.new(512.0f32, 0.0f32, -256.0f32),
+    }
+    let rebased = WorldPos.new(520.0f32, 3.0f32, -250.0f32).rebase_origin(pe_math.Vec3.zero(), moved.origin)
+    assert rebased.x == 8.0f32 && rebased.y == 3.0f32 && rebased.z == 6.0f32
+}
+
+test "sim_registry_topological_sort_rejects_cycles_and_missing_deps" {
+    let reg = SimRegistry.new()
+    // Register in reverse dependency order: c -> b -> a
+    let dep_c: Vec<str> = ["b"]
+    let dep_b: Vec<str> = ["a"]
+    let dep_a: Vec<str> = []
+    let no_opt: Vec<str> = []
+    reg.register("c", move dep_c, Vec.new<str>())?
+    reg.register("b", move dep_b, Vec.new<str>())?
+    reg.register("a", move dep_a, move no_opt)?
+
+    let order = reg.order()
+    assert order.len() == 3u64
+    assert order[0u64] == "a" && order[1u64] == "b" && order[2u64] == "c"
+
+    // Missing enabled dependency rejected
+    let bad_enabled: [str; 1] = ["c"]
+    let missing_res = try reg.validate_enabled(bad_enabled)
+    assert missing_res.is_err()
+
+    let good_enabled: [str; 3] = ["a", "b", "c"]
+    reg.validate_enabled(good_enabled)?
+
+    // Direct self-cycle rejected atomically
+    let self_dep: Vec<str> = ["self-loop"]
+    let self_res = try reg.register("self-loop", move self_dep, Vec.new<str>())
+    assert self_res.is_err()
+    assert !reg.contains("self-loop")
+
+    // Multi-hop cycle d -> c -> b -> a, and adding e where a -> e rejected
+    let cyc_reg = SimRegistry.new()
+    let d1: Vec<str> = ["y"]
+    let d2: Vec<str> = ["z"]
+    let d3: Vec<str> = ["x"]
+    cyc_reg.register("x", move d1, Vec.new<str>())?
+    cyc_reg.register("y", move d2, Vec.new<str>())?
+    let cyc_res = try cyc_reg.register("z", move d3, Vec.new<str>())
+    assert cyc_res.is_err()
+    assert cyc_reg.len() == 2u64
+}
+
+test "render_stage_canonical_ordering_and_dormant_filtering" {
+    let stages = RenderStage.all()
+    assert stages.len() == 9u64
+    for i in 0u64..8u64 {
+        assert RenderStage.cmp(stages[i], stages[i + 1u64]) is .Less
+        assert stages[i].ordinal() == i.to_u32()
+    }
+    assert RenderStage.PreCompute.name() == "preCompute"
+    assert RenderStage.PreCompute.kind() == "compute"
+    assert RenderStage.VertexDeform.kind() == "compute"
+    assert RenderStage.Water.name() == "water"
+    assert RenderStage.Water.kind() == "render"
+    assert RenderStage.Overlay.name() == "overlay"
+
+    let rreg = RenderRegistry.new()
+    let s1: Vec<RenderStage> = [.PreCompute, .Water]
+    let s2: Vec<RenderStage> = [.SkyAndAtmosphere]
+    rreg.register("pe-ocean", move s1)?
+    rreg.register("pe-atmosphere", move s2)?
+    assert rreg.ids()[0u64] == "pe-atmosphere"
+    assert rreg.ids()[1u64] == "pe-ocean"
+
+    let active_none: [str; 0] = []
+    assert rreg.active_ids(active_none).is_empty()
+    let active_one: [str; 1] = ["pe-ocean"]
+    let got = rreg.active_ids(active_one)
+    assert got.len() == 1u64 && got[0u64] == "pe-ocean"
+}
+
+test "plugin_state_store_base64_roundtrip_and_atomic_restore" {
+    let store = PluginStateStore.new()
+    let b1: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let b2: Vec<u8> = [9u8, 8u8, 7u8]
+    store.put_bytes("zebra", move b1)
+    store.put_bytes("alpha", move b2)
+    let json = store.to_base64_json()
+    let parsed = PluginStateStore.from_base64_json(json)?
+    assert parsed.digest() == store.digest()
+
+    // Atomic restore rejects unknown plugin without mutating store
+    let bad = PluginStateStore.new()
+    let b_ok: Vec<u8> = [42u8]
+    let b_bad: Vec<u8> = [99u8]
+    bad.put_bytes("alpha", move b_ok)
+    bad.put_bytes("unknown", move b_bad)
+    let orig_digest = store.digest()
+    let res = try store.restore_atomic(bad)
+    assert res.is_err()
+    assert store.digest() == orig_digest
+}
+
+test "author_command_registry_grants_and_mcp_collision_detection" {
+    let creg = CommandRegistry.new()
+    creg.register(CommandDef {
+        name: "ocean.inspect"
+        domain: "ocean"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision?"
+        result: "enabled:boolean"
+        summary: "Inspect ocean config."
+    })?
+    creg.register(CommandDef {
+        name: "ocean.configure"
+        domain: "ocean"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "seaLevel:number"
+        result: "revision"
+        summary: "Configure ocean parameters."
+    })?
+
+    // Edit command without grant must be rejected
+    let bad_edit = try creg.register(CommandDef {
+        name: "ocean.bad"
+        domain: "ocean"
+        grant: .None
+        effect: .Edit
+        signature: ""
+        result: ""
+        summary: "Missing grant."
+    })
+    assert bad_edit.is_err()
+
+    // MCP collision (`ocean_inspect` collides with `ocean.inspect`) rejected
+    let bad_mcp = try creg.register(CommandDef {
+        name: "ocean_inspect"
+        domain: "ocean"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: ""
+        result: ""
+        summary: "Collides with ocean.inspect."
+    })
+    assert bad_mcp.is_err()
+
+    // Grant enforcement
+    let read_only = AuthorCtx.new(GrantSet.empty().with(.Read), "rev-1")
+    creg.authorize(read_only, "ocean.inspect")?
+    let denied = try creg.authorize(read_only, "ocean.configure")
+    assert denied.is_err()
+
+    let with_stage = AuthorCtx.new(GrantSet.empty().with(.Read).with(.Stage), "rev-1")
+    creg.authorize(with_stage, "ocean.configure")?
+}
+
+test "water_sample_validation_enforces_finite_upward_normal" {
+    validate_water_point([0.0f32, 10.0f32, -50.0f32])?
+    let oob = try validate_water_point([20000.0f32, 0.0f32, 0.0f32])
+    assert oob.is_err()
+
+    let good = WaterSurfaceSample.default()
+    let n = validate_water_sample(good)?
+    assert n.y == 1.0f32
+    assert water_kind_name(good) == "ocean"
+
+    let inverted = WaterSurfaceSample {
+        height: 0.0f32, normal: pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        velocity: pe_math.Vec3.zero(), foam: 0.0f32, wake: 0.0f32, edge: 10.0f32,
+        density: 1.0f32, drag: 1.0f32, is_waterfall: false, kind: 1u8,
+    }
+    let bad_sample = try validate_water_sample(inverted)
+    assert bad_sample.is_err()
+}

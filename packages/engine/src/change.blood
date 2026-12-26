@@ -1,0 +1,580 @@
+/// Semantic project diff, invalidation classification, and three-way merge with order-preserving
+/// entity-list recombination and structured `merge_conflict` reporting matching `crates/engine/src/change.rs`.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind {
+    Add
+    Remove
+    Replace
+}
+
+pub fn ChangeKind.as_str(k: ChangeKind) -> str {
+    match k {
+        .Add => "add"
+        .Remove => "remove"
+        .Replace => "replace"
+    }
+}
+
+pub struct ChangeRow {
+    pub path: str
+    pub kind: ChangeKind
+    pub before_json: Option<str>
+    pub after_json: Option<str>
+}
+
+pub fn ChangeRow.to_json(r: ChangeRow) -> str {
+    let jb = JsonOut.with_capacity(192u64)
+    jb.push_raw("{\"path\":")
+    jb.push_str(r.path)
+    jb.push_raw(",\"kind\":")
+    jb.push_str(r.kind.as_str())
+    jb.push_raw(",\"before\":")
+    match r.before_json { .Some(b) => jb.push_raw(abbreviate_json(b)), .None => jb.push_raw("null") }
+    jb.push_raw(",\"after\":")
+    match r.after_json { .Some(a) => jb.push_raw(abbreviate_json(a)), .None => jb.push_raw("null") }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub struct MergeConflict {
+    pub path: str
+    pub base_json: Option<str>
+    pub ours_json: Option<str>
+    pub theirs_json: Option<str>
+}
+
+pub fn MergeConflict.to_json(c: MergeConflict) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"path\":")
+    jb.push_str(c.path)
+    jb.push_raw(",\"base\":")
+    match c.base_json { .Some(v) => jb.push_raw(abbreviate_json(v)), .None => jb.push_raw("null") }
+    jb.push_raw(",\"ours\":")
+    match c.ours_json { .Some(v) => jb.push_raw(abbreviate_json(v)), .None => jb.push_raw("null") }
+    jb.push_raw(",\"theirs\":")
+    match c.theirs_json { .Some(v) => jb.push_raw(abbreviate_json(v)), .None => jb.push_raw("null") }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn escape_pointer(seg: str) -> str {
+    seg.replace("~", "~0").replace("/", "~1")
+}
+
+priv fn child_path(root: str, key: str) -> str {
+    "${root}/${escape_pointer(key)}"
+}
+
+/// Normalizes a `Project` into a flat JSON object tree where `scene.entities` is keyed by `id`,
+/// `scene.entityOrder` preserves explicit order, and `scene.instances.<id>.removed` is a boolean map.
+pub fn normalize_project_json(p: Project) -> Result<std.json.Value, EngineFault> {
+    let jb = JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"assets\":{")
+    for i in 0u64..p.assets.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
+            jb.push_str(k)
+            jb.push_byte(58u8)
+            push_asset_json(mut jb, a)
+        }
+    }
+    jb.push_raw("},\"documents\":{")
+    for i in 0u64..p.documents.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.documents.key_at(i) is .Some(k) && p.documents.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"game\":")
+    jb.push_raw(p.game.to_json())
+    jb.push_raw(",\"kits\":{")
+    for i in 0u64..p.kits.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.kits.key_at(i) is .Some(k) && p.kits.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"materialFunctions\":{")
+    for i in 0u64..p.material_functions.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.material_functions.key_at(i) is .Some(k) && p.material_functions.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"materialInstances\":{")
+    for i in 0u64..p.material_instances.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.material_instances.key_at(i) is .Some(k) && p.material_instances.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"materials\":{")
+    for i in 0u64..p.materials.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.materials.key_at(i) is .Some(k) && p.materials.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"routes\":{")
+    for i in 0u64..p.routes.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.routes.key_at(i) is .Some(k) && p.routes.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"scene\":{\"entities\":{")
+    // Key entities by id in sorted order
+    let by_id = pe_codec.SortedMap.new<str>()
+    let order = Vec.with_capacity<str>(p.scene.entities.len())
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if by_id.contains(e.id) {
+            return .Err(EngineFault.new("validation_failed", "duplicate entity ID '${e.id}'"))
+        }
+        let ej = JsonOut.with_capacity(256u64)
+        push_entity_json(mut ej, e)
+        let _ = by_id.insert(e.id.clone(), ej.into_str())
+        order.push(e.id.clone())
+    }
+    for i in 0u64..by_id.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if by_id.key_at(i) is .Some(k) && by_id.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"entityOrder\":")
+    jb.push_str_list(order.view_of())
+    jb.push_raw(",\"instances\":{")
+    for i in 0u64..p.scene.instances.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.scene.instances.key_at(i) is .Some(k) && p.scene.instances.val_at_view(i) is .Some(inst) {
+            jb.push_str(k)
+            jb.push_raw(":{\"overrides\":{")
+            for oi in 0u64..inst.overrides.len() {
+                if oi > 0u64 { jb.push_byte(44u8) }
+                if inst.overrides.key_at(oi) is .Some(ok) && inst.overrides.val_at_view(oi) is .Some(ov) {
+                    jb.push_str(ok); jb.push_byte(58u8); jb.push_raw(ov)
+                }
+            }
+            jb.push_raw("},\"prefab\":")
+            jb.push_str(inst.prefab)
+            jb.push_raw(",\"removed\":{")
+            let rem_sorted = Vec.with_capacity<str>(inst.removed.len())
+            for ri in 0u64..inst.removed.len() { rem_sorted.push(inst.removed[ri].clone()) }
+            pe_codec.sort_strings(mut rem_sorted)
+            for ri in 0u64..rem_sorted.len() {
+                if ri > 0u64 { jb.push_byte(44u8) }
+                jb.push_str(rem_sorted[ri])
+                jb.push_raw(":true")
+            }
+            jb.push_raw("}}")
+        }
+    }
+    jb.push_raw("},\"prefabs\":{")
+    for i in 0u64..p.scene.prefabs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.scene.prefabs.key_at(i) is .Some(k) && p.scene.prefabs.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"recipes\":{")
+    for i in 0u64..p.scene.recipes.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.scene.recipes.key_at(i) is .Some(k) && p.scene.recipes.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(v)
+        }
+    }
+    jb.push_raw("},\"scene\":")
+    jb.push_str(p.scene.scene)
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(p.scene.schema.to_u64())
+    jb.push_raw("},\"scripts\":{")
+    for i in 0u64..p.scripts.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.scripts.key_at(i) is .Some(k) && p.scripts.val_at_view(i) is .Some(v) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_str(v)
+        }
+    }
+    jb.push_raw("},\"ui\":")
+    jb.push_raw(pe_codec.canonicalize_json(p.ui_json) catch { std.json.Bad { .. } => "null" })
+    jb.push_byte(125u8)
+    parse_json_obj(jb.into_str())
+}
+
+priv fn val_to_sorted_map(v: std.json.Value) -> pe_codec.SortedMap<str> {
+    let m = pe_codec.SortedMap.new<str>()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let enc = std.json.encode<std.json.Value>(values[i])
+            let canon = pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc }
+            let _ = m.insert(keys[i].clone(), canon)
+        }
+    }
+    m
+}
+
+priv fn collect_union_keys(a: pe_codec.SortedMap<str>, b: pe_codec.SortedMap<str>) -> Vec<str> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..a.len() {
+        if a.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
+    }
+    for i in 0u64..b.len() {
+        if b.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
+    }
+    seen.keys_cloned()
+}
+
+priv fn diff_values(a_opt: Option<str>, b_opt: Option<str>, root: str, mut rows: Vec<ChangeRow>) {
+    match (a_opt, b_opt) {
+        (.Some(a), .Some(b)) => {
+            if a == b { return }
+            let va_res = std.json.Value.parse(a) catch { std.json.Bad { .. } => {
+                rows.push(ChangeRow { path: root.clone(), kind: .Replace, before_json: .Some(a.clone()), after_json: .Some(b.clone()) })
+                return
+            }}
+            let vb_res = std.json.Value.parse(b) catch { std.json.Bad { .. } => {
+                rows.push(ChangeRow { path: root.clone(), kind: .Replace, before_json: .Some(a.clone()), after_json: .Some(b.clone()) })
+                return
+            }}
+            if va_res.is_object() && vb_res.is_object() {
+                let ma = val_to_sorted_map(va_res)
+                let mb = val_to_sorted_map(vb_res)
+                let keys = collect_union_keys(ma, mb)
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    let va: Option<str> = match ma.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+                    let vb: Option<str> = match mb.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+                    diff_values(va, vb, child_path(root, k), mut rows)
+                }
+            } else {
+                rows.push(ChangeRow { path: root.clone(), kind: .Replace, before_json: .Some(a.clone()), after_json: .Some(b.clone()) })
+            }
+        }
+        (.None, .Some(b)) => {
+            rows.push(ChangeRow { path: root.clone(), kind: .Add, before_json: .None, after_json: .Some(b.clone()) })
+        }
+        (.Some(a), .None) => {
+            rows.push(ChangeRow { path: root.clone(), kind: .Remove, before_json: .Some(a.clone()), after_json: .None })
+        }
+        (.None, .None) => {}
+    }
+}
+
+/// Computes semantic diff rows between two projects (`change.rs::diff`).
+pub fn diff_projects(a: Project, b: Project) -> Result<Vec<ChangeRow>, EngineFault> {
+    let na = normalize_project_json(a)?
+    let nb = normalize_project_json(b)?
+    let sa = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(na)) catch { std.json.Bad { .. } => "{}" }
+    let sb = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nb)) catch { std.json.Bad { .. } => "{}" }
+    let rows = Vec.new<ChangeRow>()
+    diff_values(.Some(sa), .Some(sb), "", mut rows)
+    .Ok(move rows)
+}
+
+priv fn push_unique(mut xs: Vec<str>, tag: str) {
+    for i in 0u64..xs.len() {
+        if xs[i] == tag { return }
+    }
+    xs.push(tag.clone())
+}
+
+/// Computes deterministic subsystem invalidation tags from a project diff (`change.rs::invalidated`).
+pub fn invalidated_subsystems(a: Project, b: Project, rows: [ChangeRow]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if a.simulation_id() != b.simulation_id() {
+        push_unique(mut out, "rules")
+        push_unique(mut out, "navigation")
+        push_unique(mut out, "recordings")
+    }
+    for i in 0u64..rows.len() {
+        let p = rows[i].path
+        if p.starts_with("/routes/") {
+            push_unique(mut out, "test")
+            continue
+        }
+        if p.starts_with("/game/pluginConfigs/ocean") || p.starts_with("/game/sunStrength") || p.starts_with("/game/fog") || p.starts_with("/game/skyAsset") {
+            push_unique(mut out, "landscape")
+            push_unique(mut out, "light")
+            push_unique(mut out, "history")
+        }
+        if p.contains("/Light/") || p.ends_with("/Light") {
+            push_unique(mut out, "light")
+            push_unique(mut out, "history")
+        } else if p.starts_with("/scene/") || p.starts_with("/assets/") {
+            push_unique(mut out, "geometry")
+            push_unique(mut out, "light")
+            push_unique(mut out, "history")
+        }
+        if p.starts_with("/materials/") || p.starts_with("/materialInstances/") || p.starts_with("/materialFunctions/") {
+            push_unique(mut out, "materials")
+            push_unique(mut out, "light")
+            push_unique(mut out, "history")
+        }
+        if p == "/ui" || p.starts_with("/ui/") {
+            push_unique(mut out, "interface")
+        }
+        if p.starts_with("/kits/") {
+            push_unique(mut out, "registry")
+        }
+        if !p.starts_with("/scene/prefabs/") {
+            push_unique(mut out, "package")
+        }
+    }
+    pe_codec.sort_strings(mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Three-Way Semantic Merge (`change.rs::merge`)
+// ---------------------------------------------------------------------------
+
+priv fn list_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn parse_str_array(raw: str) -> Option<Vec<str>> {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone())
+                    _ => return .None
+                }
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn combine_entity_order(base_raw: str, left_raw: str, right_raw: str) -> Option<str> {
+    let b = parse_str_array(base_raw)?
+    let l = parse_str_array(left_raw)?
+    let r = parse_str_array(right_raw)?
+
+    // Reject if either side reordered pre-existing entities relative to base
+    let b_in_l = Vec.new<str>()
+    for i in 0u64..b.len() { if list_contains(l.view_of(), b[i]) { b_in_l.push(b[i].clone()) } }
+    let l_in_b = Vec.new<str>()
+    for i in 0u64..l.len() { if list_contains(b.view_of(), l[i]) { l_in_b.push(l[i].clone()) } }
+    if b_in_l.len() != l_in_b.len() { return .None }
+    for i in 0u64..b_in_l.len() { if b_in_l[i] != l_in_b[i] { return .None } }
+
+    let b_in_r = Vec.new<str>()
+    for i in 0u64..b.len() { if list_contains(r.view_of(), b[i]) { b_in_r.push(b[i].clone()) } }
+    let r_in_b = Vec.new<str>()
+    for i in 0u64..r.len() { if list_contains(b.view_of(), r[i]) { r_in_b.push(r[i].clone()) } }
+    if b_in_r.len() != r_in_b.len() { return .None }
+    for i in 0u64..b_in_r.len() { if b_in_r[i] != r_in_b[i] { return .None } }
+
+    let out = Vec.new<str>()
+    for i in 0u64..b.len() {
+        if list_contains(l.view_of(), b[i]) && list_contains(r.view_of(), b[i]) {
+            out.push(b[i].clone())
+        }
+    }
+    for i in 0u64..l.len() {
+        if !list_contains(b.view_of(), l[i]) && !list_contains(out.view_of(), l[i]) {
+            out.push(l[i].clone())
+        }
+    }
+    for i in 0u64..r.len() {
+        if !list_contains(b.view_of(), r[i]) && !list_contains(out.view_of(), r[i]) {
+            out.push(r[i].clone())
+        }
+    }
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_str_list(out.view_of())
+    .Some(jb.into_str())
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn clone_opt_str(a: Option<str>) -> Option<str> {
+    match a { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+priv fn three_way_json(
+    base: Option<str>,
+    ours: Option<str>,
+    theirs: Option<str>,
+    root: str,
+    mut conflicts: Vec<MergeConflict>,
+) -> Option<str> {
+    if opt_str_eq(clone_opt_str(ours), clone_opt_str(theirs)) || opt_str_eq(clone_opt_str(base), clone_opt_str(theirs)) {
+        return clone_opt_str(ours)
+    }
+    if opt_str_eq(clone_opt_str(base), clone_opt_str(ours)) {
+        return clone_opt_str(theirs)
+    }
+
+    if base is .Some(bs) && ours is .Some(ls) && theirs is .Some(rs) {
+        if root == "/scene/entityOrder" {
+            if combine_entity_order(bs, ls, rs) is .Some(combined) {
+                return .Some(combined)
+            }
+        }
+        let vb_opt = std.json.Value.parse(bs) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let vl_opt = std.json.Value.parse(ls) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let vr_opt = std.json.Value.parse(rs) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if vb_opt.is_object() && vl_opt.is_object() && vr_opt.is_object() {
+            let mb = val_to_sorted_map(vb_opt)
+            let ml = val_to_sorted_map(vl_opt)
+            let mr = val_to_sorted_map(vr_opt)
+            let keys_seen = pe_codec.SortedMap.new<bool>()
+            for i in 0u64..mb.len() { if mb.key_at(i) is .Some(k) { let _ = keys_seen.insert(k.to_owned(), true) } }
+            for i in 0u64..ml.len() { if ml.key_at(i) is .Some(k) { let _ = keys_seen.insert(k.to_owned(), true) } }
+            for i in 0u64..mr.len() { if mr.key_at(i) is .Some(k) { let _ = keys_seen.insert(k.to_owned(), true) } }
+            let all_keys = keys_seen.keys_cloned()
+
+            let jb = JsonOut.with_capacity(256u64)
+            jb.push_byte(123u8)
+            let emitted: u64 = 0u64
+            for i in 0u64..all_keys.len() {
+                let k = all_keys[i]
+                let fb: Option<str> = match mb.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+                let fl: Option<str> = match ml.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+                let fr: Option<str> = match mr.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+                if three_way_json(fb, fl, fr, child_path(root, k), mut conflicts) is .Some(val_str) {
+                    if emitted > 0u64 { jb.push_byte(44u8) }
+                    jb.push_str(k)
+                    jb.push_byte(58u8)
+                    jb.push_raw(val_str)
+                    emitted += 1u64
+                }
+            }
+            jb.push_byte(125u8)
+            return .Some(jb.into_str())
+        }
+    }
+
+    conflicts.push(MergeConflict {
+        path: root.clone()
+        base_json: clone_opt_str(base)
+        ours_json: clone_opt_str(ours)
+        theirs_json: clone_opt_str(theirs)
+    })
+    clone_opt_str(ours)
+}
+
+priv fn denormalize_project(v: std.json.Value) -> Result<Project, EngineFault> {
+    let game = match v.get_view("game") {
+        .Some(gv) => parse_game_config(gv)?
+        .None => return .Err(EngineFault.new("merge_conflict", "merged project missing game"))
+    }
+    let sv = match v.get_view("scene") {
+        .Some(s) => s
+        .None => return .Err(EngineFault.new("merge_conflict", "merged project missing scene"))
+    }
+    let schema = (j_opt_u64(sv, "schema", ENGINE_API.to_u64())?).to_u32()
+    let scene_name = match j_opt_str(sv, "scene") { .Some(s) => s, .None => "main" }
+    let order = j_opt_str_list(sv, "entityOrder")
+    let ent_map = match sv.get_view("entities") {
+        .Some(em) => em
+        .None => return .Err(EngineFault.new("merge_conflict", "merged scene missing entities map"))
+    }
+    let entities = Vec.with_capacity<EntityDoc>(order.len())
+    for i in 0u64..order.len() {
+        let eid = order[i]
+        match ent_map.get_view(eid) {
+            .Some(ev) => entities.push(parse_entity_doc(ev)?)
+            .None => return .Err(EngineFault.new("merge_conflict", "missing entity '${eid}' in merged tree"))
+        }
+    }
+    let prefabs = parse_raw_json_map(sv, "prefabs")
+    let recipes = parse_raw_json_map(sv, "recipes")
+    let instances = pe_codec.SortedMap.new<PrefabInstanceDoc>()
+    if sv.get_view("instances") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let iv = values[i]
+            let prefab = j_req_str(iv, "prefab")?
+            let overrides = parse_raw_json_map(iv, "overrides")
+            let removed = Vec.new<str>()
+            if iv.get_view("removed") is .Some(.Object { keys: rk, values: rv }) {
+                for j in 0u64..rk.len() {
+                    if rv[j] is .Bool { value: true } { removed.push(rk[j].clone()) }
+                }
+            }
+            pe_codec.sort_strings(mut removed)
+            let _ = instances.insert(keys[i].clone(), PrefabInstanceDoc { prefab, overrides: move overrides, removed: move removed })
+        }
+    }
+
+    let ui_json = match j_field_json(v, "ui") { .Some(s) => s, .None => "null" }
+    let scripts = parse_text_map(v, "scripts")
+    let routes = parse_raw_json_map(v, "routes")
+    let kits = parse_raw_json_map(v, "kits")
+    let documents = parse_raw_json_map(v, "documents")
+    let materials = parse_raw_json_map(v, "materials")
+    let material_instances = parse_raw_json_map(v, "materialInstances")
+    let material_functions = parse_raw_json_map(v, "materialFunctions")
+    let assets = pe_codec.SortedMap.new<AssetRecord>()
+    if v.get_view("assets") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let rec = parse_asset_record(keys[i], values[i])?
+            let _ = assets.insert(keys[i].clone(), move rec)
+        }
+    }
+    .Ok(Project {
+        game: move game
+        scene: SceneDoc { schema, scene: scene_name, entities: move entities, prefabs: move prefabs, instances: move instances, recipes: move recipes }
+        ui_json
+        scripts: move scripts
+        routes: move routes
+        kits: move kits
+        documents: move documents
+        assets: move assets
+        materials: move materials
+        material_instances: move material_instances
+        material_functions: move material_functions
+    })
+}
+
+/// Three-way semantic project merge returning either the merged `Project` or a structured
+/// `merge_conflict` `EngineFault` listing up to 64 conflicting JSON pointer paths.
+pub fn merge_projects(base: Project, ours: Project, theirs: Project) -> Result<Project, EngineFault> {
+    let nb = normalize_project_json(base)?
+    let nl = normalize_project_json(ours)?
+    let nr = normalize_project_json(theirs)?
+    let sb = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nb)) catch { std.json.Bad { .. } => "{}" }
+    let sl = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nl)) catch { std.json.Bad { .. } => "{}" }
+    let sr = pe_codec.canonicalize_json(std.json.encode<std.json.Value>(nr)) catch { std.json.Bad { .. } => "{}" }
+
+    let conflicts = Vec.new<MergeConflict>()
+    let merged_opt = three_way_json(.Some(sb), .Some(sl), .Some(sr), "", mut conflicts)
+    if !conflicts.is_empty() {
+        let count = conflicts.len()
+        let show_n = if count < 64u64 { count } else { 64u64 }
+        let jb = JsonOut.with_capacity(512u64)
+        jb.push_raw("{\"count\":")
+        jb.push_u64(count)
+        jb.push_raw(",\"retry\":\"read_then_rebase\",\"conflicts\":[")
+        for i in 0u64..show_n {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw(conflicts[i].to_json())
+        }
+        jb.push_raw("]}")
+        return .Err(EngineFault.with_detail(
+            "merge_conflict",
+            "Resolve changed fields explicitly and retry",
+            jb.into_str(),
+        ))
+    }
+    let .Some(merged_str) = merged_opt else {
+        return .Err(EngineFault.new("merge_conflict", "merge removed entire project"))
+    }
+    denormalize_project(parse_json_obj(merged_str)?)
+}

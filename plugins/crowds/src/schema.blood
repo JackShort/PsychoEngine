@@ -1,0 +1,1537 @@
+/// Unified schema for `pe-crowds`: project-level configuration (`CrowdsConfig` for
+/// `game.pluginConfigs["crowds"]`), group/stream/audience profiles, avoidance/flow-field/LOD
+/// settings, dynamic capacity budgets, Venom `@component` / `@state` / `@world_coord`
+/// anchors, and entity components (`crowds.Member`, `crowds.Obstacle`).
+/// 1:1 port of `plugins/crowds/src/schema.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+// Default & configurable capacities matching `plugins/crowds/src/schema.rs`.
+pub const DEFAULT_MAX_MEMBERS: u64 = 4096u64
+pub const MAX_CONFIGURABLE_MEMBERS: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_GROUPS: u64 = 256u64
+pub const MAX_CONFIGURABLE_GROUPS: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_POINTS: u64 = 32u64
+pub const MAX_CONFIGURABLE_POINTS: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_FIELDS: u64 = 8u64
+pub const MAX_CONFIGURABLE_FIELDS: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_NODES: u64 = 256u64
+pub const MAX_CONFIGURABLE_NODES: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_EDGES: u64 = 2048u64
+pub const MAX_CONFIGURABLE_EDGES: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_LOGICAL: u64 = 65_536u64
+pub const MAX_CONFIGURABLE_LOGICAL: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_AMBIENT: u64 = 131_072u64
+pub const MAX_CONFIGURABLE_AMBIENT: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_STREAMS: u64 = 128u64
+pub const MAX_CONFIGURABLE_STREAMS: u64 = SAFE_MAX_COUNT
+pub const DEFAULT_MAX_OBSTACLES: u64 = 1024u64
+pub const MAX_CONFIGURABLE_OBSTACLES: u64 = SAFE_MAX_COUNT
+pub const EVENT_RING_SIZE: u64 = 1024u64
+
+// Member status codes (100% parity with Rust & Psychoscript contract).
+pub const STATUS_IDLE: u32        = 0u32
+pub const STATUS_MOVING: u32      = 1u32
+pub const STATUS_ARRIVED: u32     = 2u32
+pub const STATUS_PLANNING: u32    = 3u32
+pub const STATUS_UNREACHABLE: u32 = 4u32
+pub const STATUS_INVALIDATED: u32 = 5u32
+pub const STATUS_APPROACH: u32    = 6u32
+pub const STATUS_PASSAGE: u32     = 7u32
+pub const STATUS_QUEUED: u32      = 8u32
+pub const STATUS_OCCUPIED: u32    = 9u32
+pub const STATUS_YIELDING: u32    = 10u32
+pub const STATUS_STUCK: u32       = 11u32
+pub const STATUS_REVERSAL: u32    = 12u32
+pub const STATUS_CLOSED: u32      = 13u32
+pub const STATUS_RETIRED: u32     = 14u32
+pub const STATUS_EXPIRED: u32     = 15u32
+pub const STATUS_OVERSIZE: u32    = 16u32
+pub const STATUS_UNAVAILABLE: u32 = 17u32
+pub const STATUS_REGROUP: u32     = 18u32
+pub const STATUS_ASSIGNED: u32    = 19u32
+
+// Controller movement flag bits (matching simulation ABI 2).
+pub const MOVEMENT_READY: u32     = 1u32
+pub const MOVEMENT_GROUNDED: u32  = 2u32
+pub const MOVEMENT_BLOCKED: u32   = 4u32
+pub const MOVEMENT_STEPPED: u32   = 8u32
+pub const MOVEMENT_TRUNCATED: u32 = 16u32
+pub const MOVEMENT_LOCKED: u32    = 32u32
+
+// Navigation flags (matching simulation ABI 2).
+pub const NAV_LIVE: u32        = 1u32
+pub const NAV_BLOCKED: u32     = 2u32
+pub const NAV_TERRAIN: u32     = 4u32
+pub const NAV_WADE: u32        = 8u32
+pub const NAV_DIAGONAL: u32    = 16u32
+pub const NAV_LINK: u32        = 32u32
+pub const NAV_UNAVAILABLE: u32 = 64u32
+pub const NAV_VOLUME: u32      = 2048u32
+
+pub const MEMBER_COMPONENT_NAME: str = "crowds.Member"
+pub const MEMBER_COMPONENT_SUMMARY: str = "Crowd actor binding with stable numeric ID, group, slot, role, tags, ownership mode, and live steering diagnostics."
+pub const OBSTACLE_COMPONENT_NAME: str = "crowds.Obstacle"
+pub const OBSTACLE_COMPONENT_SUMMARY: str = "Explicit predictive crowd avoidance margin and repulsion weight on an entity Body."
+
+// ============================================================================
+// Venom v3 `@component`, `@state` & `@world_coord` Compiler-Verified Anchors
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed crowd worlds.
+/// `@derive(std.State, std.WorldCoord)` synthesizes `std.WorldCoord.shift_frame`
+/// over every `std.WorldPos` field so no world-space place can be missed during rebase.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct CrowdsWorldAnchor {
+    pub origin: std.WorldPos
+    pub member_places: Vec<std.WorldPos>
+    pub group_places: Vec<std.WorldPos>
+    pub point_places: Vec<std.WorldPos>
+    pub node_places: Vec<std.WorldPos>
+    pub district_places: Vec<std.WorldPos>
+    pub figure_places: Vec<std.WorldPos>
+}
+
+pub fn CrowdsWorldAnchor.zero() -> CrowdsWorldAnchor {
+    CrowdsWorldAnchor {
+        origin: std.WorldPos.zero()
+        member_places: Vec.new<std.WorldPos>()
+        group_places: Vec.new<std.WorldPos>()
+        point_places: Vec.new<std.WorldPos>()
+        node_places: Vec.new<std.WorldPos>()
+        district_places: Vec.new<std.WorldPos>()
+        figure_places: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Compiler-checked `@component` metadata anchor for `crowds.Member`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct MemberComponentMeta {
+    pub id: u32
+    pub group: u32
+    pub generation: u32
+    pub slot: u32
+    pub role: u32
+    pub tags: u32
+    pub priority: f32
+    pub owner: u32
+    pub partner: u32
+    pub monitor: u32
+    pub footprint_radius: f32
+    pub footprint_half: f32
+    pub status: u32
+    pub tick: u32
+}
+
+/// Compiler-checked `@component` metadata anchor for `crowds.Obstacle`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct ObstacleComponentMeta {
+    pub margin: f32
+    pub weight: f32
+}
+
+// ============================================================================
+// Range Validation Helpers
+// ============================================================================
+
+@deterministic
+@inline
+pub fn valid_range(v: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(v) && v >= lo && v <= hi
+}
+
+@deterministic
+@inline
+pub fn valid_vec2(v: [f32; 2], lo: f32, hi: f32) -> bool {
+    valid_range(v[0u64], lo, hi) && valid_range(v[1u64], lo, hi)
+}
+
+@deterministic
+@inline
+pub fn valid_vec3(v: [f32; 3], lo: f32, hi: f32) -> bool {
+    valid_range(v[0u64], lo, hi) && valid_range(v[1u64], lo, hi) && valid_range(v[2u64], lo, hi)
+}
+
+@deterministic
+@inline
+pub fn valid_vec4(v: [f32; 4], lo: f32, hi: f32) -> bool {
+    valid_range(v[0u64], lo, hi)
+        && valid_range(v[1u64], lo, hi)
+        && valid_range(v[2u64], lo, hi)
+        && valid_range(v[3u64], lo, hi)
+}
+
+// ============================================================================
+// Group, Stream, Audience, Avoidance, FlowField, LOD, Budgets & CrowdsConfig
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct GroupConfig {
+    pub group: u32
+    pub volume: bool
+    pub profile: u32
+    pub limits: [f32; 4]
+    pub bounds: [f32; 2]
+    pub weights: [f32; 4]
+    pub radii: [f32; 4]
+    pub current: [f32; 3]
+    pub seed: u32
+    pub stride: u32
+    pub style: u32
+    pub tint: [f32; 3]
+    pub scale: f32
+}
+
+pub fn GroupConfig.default() -> GroupConfig {
+    GroupConfig {
+        group: 1u32
+        volume: false
+        profile: 1u32
+        limits: [1.6f32, 5.0f32, 6.0f32, 0.08f32]
+        bounds: [-9999.0f32, 9999.0f32]
+        weights: [0.38f32, 0.0f32, 0.0f32, 0.84f32]
+        radii: [0.12f32, 2.6f32, 1.05f32, 1.2f32]
+        current: ZERO
+        seed: 73u32
+        stride: 1u32
+        style: 0u32
+        tint: [0.18f32, 0.36f32, 0.72f32]
+        scale: 1.0f32
+    }
+}
+
+pub fn GroupConfig.validate(g: GroupConfig, max_groups: u64, path: str) fails { CrowdsError } {
+    if g.group == 0u32 || g.group.to_u64() > max_groups {
+        fail crowds_err("${path}.group must be within 1..=${max_groups}")
+    }
+    if g.profile == 0u32 {
+        fail crowds_err("${path}.profile must be >= 1")
+    }
+    if !valid_vec4(g.limits, 0.001f32, 300.0f32) {
+        fail crowds_err("${path}.limits values must be within [0.001, 300]")
+    }
+    if !valid_vec2(g.bounds, -100_000.0f32, 100_000.0f32) || g.bounds[0u64] >= g.bounds[1u64] {
+        fail crowds_err("${path}.bounds must be finite increasing bounds within [-100000, 100000]")
+    }
+    if !valid_vec4(g.weights, 0.0f32, 10.0f32) {
+        fail crowds_err("${path}.weights values must be within [0, 10]")
+    }
+    if !valid_vec4(g.radii, 0.0f32, 20.0f32) || g.radii[1u64] < 0.05f32 {
+        fail crowds_err("${path}.radii values must be within [0, 20] with neighbour radius >= 0.05")
+    }
+    if !valid_vec3(g.current, -100_000.0f32, 100_000.0f32) {
+        fail crowds_err("${path}.current must be within [-100000, 100000]")
+    }
+    if g.stride < 1u32 || g.stride > 16u32 {
+        fail crowds_err("${path}.stride must be within 1..=16")
+    }
+    if g.style > 7u32 {
+        fail crowds_err("${path}.style must be within 0..=7")
+    }
+    if !valid_vec3(g.tint, 0.0f32, 4.0f32) {
+        fail crowds_err("${path}.tint channels must be within [0, 4]")
+    }
+    if !valid_range(g.scale, 0.02f32, 30.0f32) {
+        fail crowds_err("${path}.scale must be within [0.02, 30]")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamConfig {
+    pub stream: u32
+    pub count: u32
+    pub columns: u32
+    pub origin: [f32; 3]
+    pub direction: [f32; 3]
+    pub spacing: [f32; 2]
+    pub distance: f32
+    pub speed: [f32; 2]
+    pub acceleration: f32
+    pub radius: f32
+    pub stride: u32
+    pub seed: u32
+    pub tint: [f32; 3]
+    pub film_ids: bool
+}
+
+pub fn StreamConfig.default() -> StreamConfig {
+    StreamConfig {
+        stream: 1u32
+        count: 1u32
+        columns: 1u32
+        origin: ZERO
+        direction: Z_AXIS
+        spacing: [1.4f32, 1.55f32]
+        distance: 30.0f32
+        speed: [1.2f32, 1.85f32]
+        acceleration: 2.6f32
+        radius: 0.28f32
+        stride: 1u32
+        seed: 73u32
+        tint: [0.48f32, 0.18f32, 0.1f32]
+        film_ids: false
+    }
+}
+
+pub fn StreamConfig.validate(s: StreamConfig, max_streams: u64, max_logical: u64, path: str) fails { CrowdsError } {
+    if s.stream == 0u32 || s.stream.to_u64() > max_streams {
+        fail crowds_err("${path}.stream must be within 1..=${max_streams}")
+    }
+    if s.count == 0u32 || s.count.to_u64() > max_logical {
+        fail crowds_err("${path}.count must be within 1..=${max_logical}")
+    }
+    if s.columns == 0u32 || s.columns > s.count {
+        fail crowds_err("${path}.columns must be within 1..=count")
+    }
+    if !valid_vec3(s.origin, -100_000.0f32, 100_000.0f32) {
+        fail crowds_err("${path}.origin out of bounds")
+    }
+    if !valid_vec3(s.direction, -100_000.0f32, 100_000.0f32) || v_length(flat(s.direction)) < 1.0e-4f32 {
+        fail crowds_err("${path}.direction must have a nonzero XZ projection")
+    }
+    if !valid_range(s.radius, 0.06f32, 2.0f32) {
+        fail crowds_err("${path}.radius must be within [0.06, 2]")
+    }
+    let min_gap = 2.0f32 * s.radius + 0.04f32
+    if !valid_vec2(s.spacing, 0.1f32, 80.0f32) || s.spacing[0u64] < min_gap || s.spacing[1u64] < min_gap {
+        fail crowds_err("${path}.spacing must be within [0.1, 80] and >= min_gap")
+    }
+    if !valid_range(s.distance, 1.0f32, 10_000.0f32) {
+        fail crowds_err("${path}.distance must be within [1, 10000]")
+    }
+    if !valid_vec2(s.speed, 0.1f32, 12.0f32) || s.speed[0u64] > s.speed[1u64] {
+        fail crowds_err("${path}.speed must be non-decreasing within [0.1, 12]")
+    }
+    if !valid_range(s.acceleration, 0.1f32, 30.0f32) {
+        fail crowds_err("${path}.acceleration must be within [0.1, 30]")
+    }
+    if s.stride < 1u32 || s.stride > 16u32 {
+        fail crowds_err("${path}.stride must be within 1..=16")
+    }
+    if !valid_vec3(s.tint, 0.0f32, 4.0f32) {
+        fail crowds_err("${path}.tint channels must be within [0, 4]")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudienceConfig {
+    pub count: u32
+    pub columns: u32
+    pub origin: [f32; 3]
+    pub step: [f32; 3]
+    pub tint: [f32; 3]
+    pub seated: bool
+    pub film_ids: bool
+}
+
+pub fn AudienceConfig.default() -> AudienceConfig {
+    AudienceConfig {
+        count: 0u32
+        columns: 100u32
+        origin: ZERO
+        step: [1.0f32, 0.0f32, 1.0f32]
+        tint: [0.39f32, 0.18f32, 0.07f32]
+        seated: true
+        film_ids: false
+    }
+}
+
+pub fn AudienceConfig.validate(a: AudienceConfig, max_ambient: u64) fails { CrowdsError } {
+    if a.count.to_u64() > max_ambient {
+        fail crowds_err("crowds.audience.count must be <= ${max_ambient}")
+    }
+    if a.columns == 0u32 || a.columns.to_u64() > MAX_CONFIGURABLE_AMBIENT {
+        fail crowds_err("crowds.audience.columns must be within 1..=${MAX_CONFIGURABLE_AMBIENT}")
+    }
+    if !valid_vec3(a.origin, -100_000.0f32, 100_000.0f32) {
+        fail crowds_err("crowds.audience.origin out of bounds")
+    }
+    if !valid_vec3(a.step, -100_000.0f32, 100_000.0f32)
+        || std.f32.abs(a.step[0u64]) < 0.48f32
+        || std.f32.abs(a.step[2u64]) < 0.52f32
+    {
+        fail crowds_err("crowds.audience.step must be finite with |step.x| >= 0.48 and |step.z| >= 0.52")
+    }
+    if !valid_vec3(a.tint, 0.0f32, 4.0f32) {
+        fail crowds_err("crowds.audience.tint channels must be within [0, 4]")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AvoidanceConfig {
+    pub nav_coupling: bool
+    pub water_coupling: bool
+    pub wade_depth: f32
+    pub water_current_weight: f32
+}
+
+pub fn AvoidanceConfig.default() -> AvoidanceConfig {
+    AvoidanceConfig {
+        nav_coupling: true
+        water_coupling: true
+        wade_depth: 0.45f32
+        water_current_weight: 1.0f32
+    }
+}
+
+pub fn AvoidanceConfig.validate(a: AvoidanceConfig) fails { CrowdsError } {
+    if !valid_range(a.wade_depth, 0.0f32, 100.0f32) {
+        fail crowds_err("crowds.avoidance.wadeDepth must be within [0, 100] m")
+    }
+    if !valid_range(a.water_current_weight, 0.0f32, 4.0f32) {
+        fail crowds_err("crowds.avoidance.waterCurrentWeight must be within [0, 4]")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlowFieldDefaults {
+    pub expansions_per_tick: u32
+}
+
+pub fn FlowFieldDefaults.default() -> FlowFieldDefaults {
+    FlowFieldDefaults { expansions_per_tick: 24u32 }
+}
+
+pub fn FlowFieldDefaults.validate(f: FlowFieldDefaults) fails { CrowdsError } {
+    if f.expansions_per_tick == 0u32 || f.expansions_per_tick > SAFE_MAX_U32 {
+        fail crowds_err("crowds.flowField.expansionsPerTick must be within 1..=${SAFE_MAX_U32}")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LodConfig {
+    pub enter_distance: f32
+    pub compact_enter_distance: f32
+    pub hysteresis: f32
+    pub contact_shadows: bool
+}
+
+pub fn LodConfig.default() -> LodConfig {
+    LodConfig {
+        enter_distance: 14.0f32
+        compact_enter_distance: 10.0f32
+        hysteresis: 4.0f32
+        contact_shadows: true
+    }
+}
+
+pub fn LodConfig.validate(l: LodConfig) fails { CrowdsError } {
+    if !valid_range(l.enter_distance, 1.0f32, 500.0f32)
+        || !valid_range(l.compact_enter_distance, 1.0f32, 500.0f32)
+        || !valid_range(l.hysteresis, 0.0f32, 100.0f32)
+    {
+        fail crowds_err("crowds.lod distances must be within [1, 500] m with hysteresis in [0, 100] m")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CrowdsBudgets {
+    pub max_members: u32
+    pub max_groups: u32
+    pub max_points: u32
+    pub max_fields: u32
+    pub max_nodes: u32
+    pub max_edges: u32
+    pub max_logical: u32
+    pub max_ambient: u32
+    pub max_streams: u32
+    pub max_obstacles: u32
+}
+
+pub fn CrowdsBudgets.default() -> CrowdsBudgets {
+    CrowdsBudgets {
+        max_members: DEFAULT_MAX_MEMBERS.to_u32()
+        max_groups: DEFAULT_MAX_GROUPS.to_u32()
+        max_points: DEFAULT_MAX_POINTS.to_u32()
+        max_fields: DEFAULT_MAX_FIELDS.to_u32()
+        max_nodes: DEFAULT_MAX_NODES.to_u32()
+        max_edges: DEFAULT_MAX_EDGES.to_u32()
+        max_logical: DEFAULT_MAX_LOGICAL.to_u32()
+        max_ambient: DEFAULT_MAX_AMBIENT.to_u32()
+        max_streams: DEFAULT_MAX_STREAMS.to_u32()
+        max_obstacles: DEFAULT_MAX_OBSTACLES.to_u32()
+    }
+}
+
+pub fn CrowdsBudgets.validate(b: CrowdsBudgets) fails { CrowdsError } {
+    if b.max_members == 0u32 || b.max_members.to_u64() > MAX_CONFIGURABLE_MEMBERS {
+        fail crowds_err("crowds.budgets.maxMembers out of range")
+    }
+    if b.max_groups == 0u32 || b.max_groups.to_u64() > MAX_CONFIGURABLE_GROUPS {
+        fail crowds_err("crowds.budgets.maxGroups out of range")
+    }
+    if b.max_points == 0u32 || b.max_points.to_u64() > MAX_CONFIGURABLE_POINTS {
+        fail crowds_err("crowds.budgets.maxPoints out of range")
+    }
+    if b.max_fields == 0u32 || b.max_fields.to_u64() > MAX_CONFIGURABLE_FIELDS {
+        fail crowds_err("crowds.budgets.maxFields out of range")
+    }
+    if b.max_nodes == 0u32 || b.max_nodes.to_u64() > MAX_CONFIGURABLE_NODES {
+        fail crowds_err("crowds.budgets.maxNodes out of range")
+    }
+    if b.max_edges == 0u32 || b.max_edges.to_u64() > MAX_CONFIGURABLE_EDGES {
+        fail crowds_err("crowds.budgets.maxEdges out of range")
+    }
+    if b.max_logical == 0u32 || b.max_logical.to_u64() > MAX_CONFIGURABLE_LOGICAL {
+        fail crowds_err("crowds.budgets.maxLogical out of range")
+    }
+    if b.max_ambient == 0u32 || b.max_ambient.to_u64() > MAX_CONFIGURABLE_AMBIENT {
+        fail crowds_err("crowds.budgets.maxAmbient out of range")
+    }
+    if b.max_streams == 0u32 || b.max_streams.to_u64() > MAX_CONFIGURABLE_STREAMS {
+        fail crowds_err("crowds.budgets.maxStreams out of range")
+    }
+    if b.max_obstacles == 0u32 || b.max_obstacles.to_u64() > MAX_CONFIGURABLE_OBSTACLES {
+        fail crowds_err("crowds.budgets.maxObstacles out of range")
+    }
+}
+
+pub struct CrowdsConfig {
+    pub active: bool
+    pub seed: u32
+    pub groups: Vec<GroupConfig>
+    pub streams: Vec<StreamConfig>
+    pub audience: Option<AudienceConfig>
+    pub avoidance: AvoidanceConfig
+    pub flow_field: FlowFieldDefaults
+    pub lod: LodConfig
+    pub budgets: CrowdsBudgets
+}
+
+pub fn CrowdsConfig.default() -> CrowdsConfig {
+    CrowdsConfig {
+        active: true
+        seed: 0u32
+        groups: Vec.new<GroupConfig>()
+        streams: Vec.new<StreamConfig>()
+        audience: .None
+        avoidance: AvoidanceConfig.default()
+        flow_field: FlowFieldDefaults.default()
+        lod: LodConfig.default()
+        budgets: CrowdsBudgets.default()
+    }
+}
+
+pub fn CrowdsConfig.duplicate(c: CrowdsConfig) -> CrowdsConfig {
+    let gs = Vec.with_capacity<GroupConfig>(c.groups.len())
+    for i in 0u64..c.groups.len() { gs.push(c.groups[i]) }
+    let ss = Vec.with_capacity<StreamConfig>(c.streams.len())
+    for i in 0u64..c.streams.len() { ss.push(c.streams[i]) }
+    CrowdsConfig {
+        active: c.active
+        seed: c.seed
+        groups: move gs
+        streams: move ss
+        audience: c.audience
+        avoidance: c.avoidance
+        flow_field: c.flow_field
+        lod: c.lod
+        budgets: c.budgets
+    }
+}
+
+// ============================================================================
+// Entity Components: `crowds.Member` and `crowds.Obstacle`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct MemberComponent {
+    pub id: u32
+    pub group: u32
+    pub generation: u32
+    pub slot: u32
+    pub role: u32
+    pub tags: u32
+    pub priority: f32
+    pub owner: u32
+    pub partner: u32
+    pub monitor: u32
+    pub footprint: [f32; 2]
+    pub motion: [f32; 4]
+    pub pose: [f32; 4]
+    pub status: u32
+    pub social: [f32; 4]
+    pub tick: u32
+}
+
+pub fn MemberComponent.default() -> MemberComponent {
+    MemberComponent {
+        id: 1u32
+        group: 0u32
+        generation: 1u32
+        slot: 0u32
+        role: 0u32
+        tags: 0u32
+        priority: 1.0f32
+        owner: 0u32
+        partner: 0u32
+        monitor: 1u32
+        footprint: [0.27f32, 0.9f32]
+        motion: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        pose: [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+        status: 0u32
+        social: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        tick: 0u32
+    }
+}
+
+pub fn MemberComponent.to_meta(m: MemberComponent) -> MemberComponentMeta {
+    MemberComponentMeta {
+        id: m.id, group: m.group, generation: m.generation, slot: m.slot
+        role: m.role, tags: m.tags, priority: m.priority, owner: m.owner
+        partner: m.partner, monitor: m.monitor
+        footprint_radius: m.footprint[0u64], footprint_half: m.footprint[1u64]
+        status: m.status, tick: m.tick
+    }
+}
+
+pub fn MemberComponent.validate_for_budgets(m: MemberComponent, max_members: u64, max_groups: u64) fails { CrowdsError } {
+    if m.id == 0u32 || m.id.to_u64() > max_members {
+        fail crowds_err("crowds.Member.id must be within 1..=${max_members}")
+    }
+    if m.group.to_u64() > max_groups {
+        fail crowds_err("crowds.Member.group must be within 0..=${max_groups}")
+    }
+    if m.generation == 0u32 {
+        fail crowds_err("crowds.Member.generation must be >= 1")
+    }
+    if m.slot.to_u64() > max_members {
+        fail crowds_err("crowds.Member.slot must be within 0..=${max_members}")
+    }
+    if m.role > 65_535u32 {
+        fail crowds_err("crowds.Member.role must be <= 65535")
+    }
+    if !valid_range(m.priority, 0.05f32, 20.0f32) {
+        fail crowds_err("crowds.Member.priority must be within [0.05, 20]")
+    }
+    if m.owner > 2u32 {
+        fail crowds_err("crowds.Member.owner must be 0, 1, or 2")
+    }
+    if m.partner.to_u64() > max_members {
+        fail crowds_err("crowds.Member.partner must be within 0..=${max_members}")
+    }
+    if m.monitor < 1u32 || m.monitor > 16u32 {
+        fail crowds_err("crowds.Member.monitor must be within 1..=16")
+    }
+    if !valid_vec2(m.footprint, 0.01f32, 100.0f32) {
+        fail crowds_err("crowds.Member.footprint values must be within [0.01, 100] m")
+    }
+}
+
+pub fn MemberComponent.validate(m: MemberComponent) fails { CrowdsError } {
+    m.validate_for_budgets(MAX_CONFIGURABLE_MEMBERS, MAX_CONFIGURABLE_GROUPS)?
+}
+
+@derive(Copy, Eq, Show)
+pub struct ObstacleComponent {
+    pub margin: f32
+    pub weight: f32
+}
+
+pub fn ObstacleComponent.default() -> ObstacleComponent {
+    ObstacleComponent { margin: 0.0f32, weight: 1.0f32 }
+}
+
+pub fn ObstacleComponent.to_meta(o: ObstacleComponent) -> ObstacleComponentMeta {
+    ObstacleComponentMeta { margin: o.margin, weight: o.weight }
+}
+
+pub fn ObstacleComponent.validate(o: ObstacleComponent) fails { CrowdsError } {
+    if !valid_range(o.margin, 0.0f32, 10.0f32) {
+        fail crowds_err("crowds.Obstacle.margin must be within [0, 10] m")
+    }
+    if !valid_range(o.weight, 0.0f32, 5.0f32) {
+        fail crowds_err("crowds.Obstacle.weight must be within [0, 5]")
+    }
+}
+
+/// Canonical JSON Schema for `crowds.Member`.
+pub fn member_component_schema_json() -> str {
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2147483647},\"group\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647},\"generation\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295,\"default\":1},\"slot\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647},\"role\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535},\"tags\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"priority\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":20.0,\"default\":1.0},\"owner\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2},\"partner\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":2147483647},\"monitor\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16,\"default\":1},\"footprint\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0.01,\"maximum\":100.0},\"minItems\":2,\"maxItems\":2,\"default\":[0.27,0.9]},\"motion\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4},\"pose\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4},\"status\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":19},\"social\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4},\"tick\":{\"type\":\"integer\",\"minimum\":0}}}"
+}
+
+/// Canonical JSON Schema for `crowds.Obstacle`.
+pub fn obstacle_component_schema_json() -> str {
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"margin\":{\"type\":\"number\",\"minimum\":0.0,\"maximum\":10.0,\"default\":0.0},\"weight\":{\"type\":\"number\",\"minimum\":0.0,\"maximum\":5.0,\"default\":1.0}}}"
+}
+
+// ============================================================================
+// Portable Project / Entity / Terrain Views (Zero `world` Package Cycle)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CrowdBodyKind {
+    Static
+    Kinematic
+    Dynamic
+}
+
+@derive(Copy, Eq, Show)
+pub enum CrowdShape {
+    Sphere { radius: f32 }
+    Box { half_extents: [f32; 3] }
+    Capsule { radius: f32, half_height: f32 }
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct CrowdBodyDesc {
+    pub kind: CrowdBodyKind
+    pub shape: CrowdShape
+    pub mass: f32
+    pub enabled: bool
+    pub sensor: bool
+    pub terrain: bool
+}
+
+pub fn CrowdBodyDesc.dynamic_sphere(radius: f32, mass: f32) -> CrowdBodyDesc {
+    CrowdBodyDesc {
+        kind: .Dynamic
+        shape: .Sphere { radius }
+        mass
+        enabled: true
+        sensor: false
+        terrain: false
+    }
+}
+
+pub fn CrowdBodyDesc.kinematic_capsule(radius: f32, half_height: f32, mass: f32) -> CrowdBodyDesc {
+    CrowdBodyDesc {
+        kind: .Kinematic
+        shape: .Capsule { radius, half_height }
+        mass
+        enabled: true
+        sensor: false
+        terrain: true
+    }
+}
+
+pub fn CrowdBodyDesc.static_box(half_extents: [f32; 3]) -> CrowdBodyDesc {
+    CrowdBodyDesc {
+        kind: .Static
+        shape: .Box { half_extents }
+        mass: 0.0f32
+        enabled: true
+        sensor: false
+        terrain: false
+    }
+}
+
+pub struct CrowdEntityView {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub body: Option<CrowdBodyDesc>
+    pub member_raw: Option<str>
+    pub obstacle_raw: Option<str>
+}
+
+pub fn CrowdEntityView.duplicate(e: CrowdEntityView) -> CrowdEntityView {
+    CrowdEntityView {
+        id: e.id.clone()
+        translation: e.translation
+        rotation: e.rotation
+        body: e.body
+        member_raw: match e.member_raw { .Some(s) => .Some(s.clone()), .None => .None }
+        obstacle_raw: match e.obstacle_raw { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CrowdLandform {
+    Flat
+    Void
+}
+
+@derive(Copy, Eq, Show)
+pub struct CrowdTerrainView {
+    pub landform: CrowdLandform
+    pub elevation: f32
+    pub water_y: f32
+}
+
+pub fn CrowdTerrainView.flat(elevation: f32) -> CrowdTerrainView {
+    CrowdTerrainView { landform: .Flat, elevation, water_y: -10000.0f32 }
+}
+
+pub fn CrowdTerrainView.void_space() -> CrowdTerrainView {
+    CrowdTerrainView { landform: .Void, elevation: 0.0f32, water_y: -10000.0f32 }
+}
+
+@deterministic
+pub fn CrowdTerrainView.ground(t: CrowdTerrainView, _x: f32, _z: f32) -> Option<f32> {
+    match t.landform {
+        .Flat => .Some(t.elevation)
+        .Void => .None
+    }
+}
+
+/// Checks whether a point is strictly below a holed/void terrain ceiling (`terrain.under`).
+@deterministic
+pub fn CrowdTerrainView.under(t: CrowdTerrainView, pos: [f32; 3], margin: f32) -> bool {
+    match t.landform {
+        .Flat => pos[1u64] + margin < t.elevation
+        .Void => true
+    }
+}
+
+@derive(Eq, Show)
+pub struct CrowdIssue {
+    pub rule: str
+    pub path: str
+    pub message: str
+}
+
+pub struct CrowdProjectView {
+    pub config_present: bool
+    pub config_disabled: bool
+    pub config_json: Option<str>
+    pub terrain: CrowdTerrainView
+    pub entities: Vec<CrowdEntityView>
+}
+
+pub fn CrowdProjectView.empty() -> CrowdProjectView {
+    CrowdProjectView {
+        config_present: false
+        config_disabled: false
+        config_json: .None
+        terrain: CrowdTerrainView.flat(0.0f32)
+        entities: Vec.new<CrowdEntityView>()
+    }
+}
+
+pub fn CrowdProjectView.with_config(cfg_json: str) -> CrowdProjectView {
+    CrowdProjectView {
+        config_present: true
+        config_disabled: false
+        config_json: .Some(cfg_json.clone())
+        terrain: CrowdTerrainView.flat(0.0f32)
+        entities: Vec.new<CrowdEntityView>()
+    }
+}
+
+pub fn CrowdProjectView.position_on_ground(p: CrowdProjectView, e: CrowdEntityView) -> [f32; 3] {
+    let pos = e.translation
+    match p.terrain.ground(pos[0u64], pos[2u64]) {
+        .Some(gy) => [pos[0u64], pos[1u64] + gy, pos[2u64]]
+        .None => pos
+    }
+}
+
+// ============================================================================
+// JSON Parsing & Exact Serde-Order Serialization for `CrowdsConfig` & Components
+// ============================================================================
+
+priv fn reject_unknown_keys(obj: std.json.Value, allowed: [str], ctx: str) fails { CrowdsError } {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok: bool = false
+                for j in 0u64..allowed.len() {
+                    if allowed[j] == k { ok = true; break }
+                }
+                if !ok { fail crowds_err("unknown field '${k}' in ${ctx}") }
+            }
+        }
+        _ => fail crowds_err("expected JSON object for ${ctx}")
+    }
+}
+
+priv fn parse_opt_bool(obj: std.json.Value, key: str, def: bool) -> bool fails { CrowdsError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v is .Null { return def }
+    let .Some(b) = j_as_bool(v) else { fail crowds_err("${key} must be a boolean") }
+    b
+}
+
+priv fn parse_opt_u32(obj: std.json.Value, key: str, def: u32) -> u32 fails { CrowdsError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v is .Null { return def }
+    let .Some(n) = j_as_u64(v) else { fail crowds_err("${key} must be a u32") }
+    if n > U32_MAX.to_u64() { fail crowds_err("${key} exceeds u32::MAX") }
+    n.to_u32()
+}
+
+priv fn parse_opt_f32(obj: std.json.Value, key: str, def: f32) -> f32 fails { CrowdsError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v is .Null { return def }
+    let .Some(n) = j_as_f64(v) else { fail crowds_err("${key} must be a number") }
+    canon_f32(n.to_f32())
+}
+
+priv fn parse_opt_vec2(obj: std.json.Value, key: str, def: [f32; 2]) -> [f32; 2] fails { CrowdsError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v is .Null { return def }
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail crowds_err("${key} must have 2 elements") }
+            let .Some(a) = j_as_f64(items[0u64]) else { fail crowds_err("${key}[0] must be numeric") }
+            let .Some(b) = j_as_f64(items[1u64]) else { fail crowds_err("${key}[1] must be numeric") }
+            [canon_f32(a.to_f32()), canon_f32(b.to_f32())]
+        }
+        _ => fail crowds_err("${key} must be a 2-element array")
+    }
+}
+
+priv fn parse_opt_vec3(obj: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] fails { CrowdsError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v is .Null { return def }
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail crowds_err("${key} must have 3 elements") }
+            let .Some(a) = j_as_f64(items[0u64]) else { fail crowds_err("${key}[0] must be numeric") }
+            let .Some(b) = j_as_f64(items[1u64]) else { fail crowds_err("${key}[1] must be numeric") }
+            let .Some(c) = j_as_f64(items[2u64]) else { fail crowds_err("${key}[2] must be numeric") }
+            [canon_f32(a.to_f32()), canon_f32(b.to_f32()), canon_f32(c.to_f32())]
+        }
+        _ => fail crowds_err("${key} must be a 3-element array")
+    }
+}
+
+priv fn parse_opt_vec4(obj: std.json.Value, key: str, def: [f32; 4]) -> [f32; 4] fails { CrowdsError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v is .Null { return def }
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail crowds_err("${key} must have 4 elements") }
+            let .Some(a) = j_as_f64(items[0u64]) else { fail crowds_err("${key}[0] must be numeric") }
+            let .Some(b) = j_as_f64(items[1u64]) else { fail crowds_err("${key}[1] must be numeric") }
+            let .Some(c) = j_as_f64(items[2u64]) else { fail crowds_err("${key}[2] must be numeric") }
+            let .Some(d) = j_as_f64(items[3u64]) else { fail crowds_err("${key}[3] must be numeric") }
+            [canon_f32(a.to_f32()), canon_f32(b.to_f32()), canon_f32(c.to_f32()), canon_f32(d.to_f32())]
+        }
+        _ => fail crowds_err("${key} must be a 4-element array")
+    }
+}
+
+pub fn parse_group_config(v: std.json.Value) -> GroupConfig fails { CrowdsError } {
+    let allowed: [str; 13] = [
+        "group", "volume", "profile", "limits", "bounds", "weights",
+        "radii", "current", "seed", "stride", "style", "tint", "scale",
+    ]
+    reject_unknown_keys(v, allowed, "GroupConfig")?
+    let d = GroupConfig.default()
+    GroupConfig {
+        group: parse_opt_u32(v, "group", d.group)?
+        volume: parse_opt_bool(v, "volume", d.volume)?
+        profile: parse_opt_u32(v, "profile", d.profile)?
+        limits: parse_opt_vec4(v, "limits", d.limits)?
+        bounds: parse_opt_vec2(v, "bounds", d.bounds)?
+        weights: parse_opt_vec4(v, "weights", d.weights)?
+        radii: parse_opt_vec4(v, "radii", d.radii)?
+        current: parse_opt_vec3(v, "current", d.current)?
+        seed: parse_opt_u32(v, "seed", d.seed)?
+        stride: parse_opt_u32(v, "stride", d.stride)?
+        style: parse_opt_u32(v, "style", d.style)?
+        tint: parse_opt_vec3(v, "tint", d.tint)?
+        scale: parse_opt_f32(v, "scale", d.scale)?
+    }
+}
+
+pub fn parse_stream_config(v: std.json.Value) -> StreamConfig fails { CrowdsError } {
+    let allowed: [str; 14] = [
+        "stream", "count", "columns", "origin", "direction", "spacing", "distance",
+        "speed", "acceleration", "radius", "stride", "seed", "tint", "filmIds",
+    ]
+    reject_unknown_keys(v, allowed, "StreamConfig")?
+    let d = StreamConfig.default()
+    StreamConfig {
+        stream: parse_opt_u32(v, "stream", d.stream)?
+        count: parse_opt_u32(v, "count", d.count)?
+        columns: parse_opt_u32(v, "columns", d.columns)?
+        origin: parse_opt_vec3(v, "origin", d.origin)?
+        direction: parse_opt_vec3(v, "direction", d.direction)?
+        spacing: parse_opt_vec2(v, "spacing", d.spacing)?
+        distance: parse_opt_f32(v, "distance", d.distance)?
+        speed: parse_opt_vec2(v, "speed", d.speed)?
+        acceleration: parse_opt_f32(v, "acceleration", d.acceleration)?
+        radius: parse_opt_f32(v, "radius", d.radius)?
+        stride: parse_opt_u32(v, "stride", d.stride)?
+        seed: parse_opt_u32(v, "seed", d.seed)?
+        tint: parse_opt_vec3(v, "tint", d.tint)?
+        film_ids: parse_opt_bool(v, "filmIds", d.film_ids)?
+    }
+}
+
+pub fn parse_audience_config(v: std.json.Value) -> AudienceConfig fails { CrowdsError } {
+    let allowed: [str; 7] = ["count", "columns", "origin", "step", "tint", "seated", "filmIds"]
+    reject_unknown_keys(v, allowed, "AudienceConfig")?
+    let d = AudienceConfig.default()
+    AudienceConfig {
+        count: parse_opt_u32(v, "count", d.count)?
+        columns: parse_opt_u32(v, "columns", d.columns)?
+        origin: parse_opt_vec3(v, "origin", d.origin)?
+        step: parse_opt_vec3(v, "step", d.step)?
+        tint: parse_opt_vec3(v, "tint", d.tint)?
+        seated: parse_opt_bool(v, "seated", d.seated)?
+        film_ids: parse_opt_bool(v, "filmIds", d.film_ids)?
+    }
+}
+
+pub fn parse_avoidance_config(v: std.json.Value) -> AvoidanceConfig fails { CrowdsError } {
+    let allowed: [str; 4] = ["navCoupling", "waterCoupling", "wadeDepth", "waterCurrentWeight"]
+    reject_unknown_keys(v, allowed, "AvoidanceConfig")?
+    let d = AvoidanceConfig.default()
+    AvoidanceConfig {
+        nav_coupling: parse_opt_bool(v, "navCoupling", d.nav_coupling)?
+        water_coupling: parse_opt_bool(v, "waterCoupling", d.water_coupling)?
+        wade_depth: parse_opt_f32(v, "wadeDepth", d.wade_depth)?
+        water_current_weight: parse_opt_f32(v, "waterCurrentWeight", d.water_current_weight)?
+    }
+}
+
+pub fn parse_flow_field_defaults(v: std.json.Value) -> FlowFieldDefaults fails { CrowdsError } {
+    let allowed: [str; 1] = ["expansionsPerTick"]
+    reject_unknown_keys(v, allowed, "FlowFieldDefaults")?
+    let d = FlowFieldDefaults.default()
+    FlowFieldDefaults {
+        expansions_per_tick: parse_opt_u32(v, "expansionsPerTick", d.expansions_per_tick)?
+    }
+}
+
+pub fn parse_lod_config(v: std.json.Value) -> LodConfig fails { CrowdsError } {
+    let allowed: [str; 4] = ["enterDistance", "compactEnterDistance", "hysteresis", "contactShadows"]
+    reject_unknown_keys(v, allowed, "LodConfig")?
+    let d = LodConfig.default()
+    LodConfig {
+        enter_distance: parse_opt_f32(v, "enterDistance", d.enter_distance)?
+        compact_enter_distance: parse_opt_f32(v, "compactEnterDistance", d.compact_enter_distance)?
+        hysteresis: parse_opt_f32(v, "hysteresis", d.hysteresis)?
+        contact_shadows: parse_opt_bool(v, "contactShadows", d.contact_shadows)?
+    }
+}
+
+pub fn parse_budgets(v: std.json.Value) -> CrowdsBudgets fails { CrowdsError } {
+    let allowed: [str; 10] = [
+        "maxMembers", "maxGroups", "maxPoints", "maxFields", "maxNodes",
+        "maxEdges", "maxLogical", "maxAmbient", "maxStreams", "maxObstacles",
+    ]
+    reject_unknown_keys(v, allowed, "CrowdsBudgets")?
+    let d = CrowdsBudgets.default()
+    CrowdsBudgets {
+        max_members: parse_opt_u32(v, "maxMembers", d.max_members)?
+        max_groups: parse_opt_u32(v, "maxGroups", d.max_groups)?
+        max_points: parse_opt_u32(v, "maxPoints", d.max_points)?
+        max_fields: parse_opt_u32(v, "maxFields", d.max_fields)?
+        max_nodes: parse_opt_u32(v, "maxNodes", d.max_nodes)?
+        max_edges: parse_opt_u32(v, "maxEdges", d.max_edges)?
+        max_logical: parse_opt_u32(v, "maxLogical", d.max_logical)?
+        max_ambient: parse_opt_u32(v, "maxAmbient", d.max_ambient)?
+        max_streams: parse_opt_u32(v, "maxStreams", d.max_streams)?
+        max_obstacles: parse_opt_u32(v, "maxObstacles", d.max_obstacles)?
+    }
+}
+
+pub fn parse_member_component_value(v: std.json.Value) -> MemberComponent fails { CrowdsError } {
+    let allowed: [str; 16] = [
+        "id", "group", "generation", "slot", "role", "tags", "priority", "owner",
+        "partner", "monitor", "footprint", "motion", "pose", "status", "social", "tick",
+    ]
+    reject_unknown_keys(v, allowed, "crowds.Member")?
+    let d = MemberComponent.default()
+    MemberComponent {
+        id: parse_opt_u32(v, "id", d.id)?
+        group: parse_opt_u32(v, "group", d.group)?
+        generation: parse_opt_u32(v, "generation", d.generation)?
+        slot: parse_opt_u32(v, "slot", d.slot)?
+        role: parse_opt_u32(v, "role", d.role)?
+        tags: parse_opt_u32(v, "tags", d.tags)?
+        priority: parse_opt_f32(v, "priority", d.priority)?
+        owner: parse_opt_u32(v, "owner", d.owner)?
+        partner: parse_opt_u32(v, "partner", d.partner)?
+        monitor: parse_opt_u32(v, "monitor", d.monitor)?
+        footprint: parse_opt_vec2(v, "footprint", d.footprint)?
+        motion: parse_opt_vec4(v, "motion", d.motion)?
+        pose: parse_opt_vec4(v, "pose", d.pose)?
+        status: parse_opt_u32(v, "status", d.status)?
+        social: parse_opt_vec4(v, "social", d.social)?
+        tick: parse_opt_u32(v, "tick", d.tick)?
+    }
+}
+
+pub fn parse_member_component(text: str) -> MemberComponent fails { CrowdsError } {
+    parse_member_component_value(parse_json_str(text)?)?
+}
+
+pub fn parse_obstacle_component_value(v: std.json.Value) -> ObstacleComponent fails { CrowdsError } {
+    let allowed: [str; 2] = ["margin", "weight"]
+    reject_unknown_keys(v, allowed, "crowds.Obstacle")?
+    let d = ObstacleComponent.default()
+    ObstacleComponent {
+        margin: parse_opt_f32(v, "margin", d.margin)?
+        weight: parse_opt_f32(v, "weight", d.weight)?
+    }
+}
+
+pub fn parse_obstacle_component(text: str) -> ObstacleComponent fails { CrowdsError } {
+    parse_obstacle_component_value(parse_json_str(text)?)?
+}
+
+pub fn CrowdsConfig.auto_grow_budgets(mut c: CrowdsConfig) {
+    if c.budgets.max_groups >= 1u32 {
+        let max_g: u32 = 0u32
+        for i in 0u64..c.groups.len() { max_g = u32_max(max_g, c.groups[i].group) }
+        if max_g.to_u64() <= MAX_CONFIGURABLE_GROUPS {
+            c.budgets.max_groups = u32_max(c.budgets.max_groups, max_g)
+        }
+    }
+    if c.budgets.max_streams >= 1u32 {
+        let max_s: u32 = 0u32
+        for i in 0u64..c.streams.len() { max_s = u32_max(max_s, c.streams[i].stream) }
+        if max_s.to_u64() <= MAX_CONFIGURABLE_STREAMS {
+            c.budgets.max_streams = u32_max(c.budgets.max_streams, max_s)
+        }
+    }
+    if c.budgets.max_logical >= 1u32 {
+        let total_logical: u64 = 0u64
+        for i in 0u64..c.streams.len() { total_logical = total_logical + c.streams[i].count.to_u64() }
+        if total_logical <= MAX_CONFIGURABLE_LOGICAL {
+            c.budgets.max_logical = u32_max(c.budgets.max_logical, total_logical.to_u32())
+        }
+    }
+    if c.budgets.max_ambient >= 1u32 {
+        if c.audience is .Some(aud) {
+            if aud.count.to_u64() <= MAX_CONFIGURABLE_AMBIENT {
+                c.budgets.max_ambient = u32_max(c.budgets.max_ambient, aud.count)
+            }
+        }
+    }
+}
+
+pub fn CrowdsConfig.auto_grow_for_project(mut c: CrowdsConfig, project: CrowdProjectView) {
+    c.auto_grow_budgets()
+    let member_count: u64 = 0u64
+    let obstacle_count: u64 = 0u64
+    let max_member_ref: u32 = 0u32
+    let max_group: u32 = 0u32
+    for i in 0u64..project.entities.len() {
+        let ent = project.entities[i]
+        if ent.member_raw is .Some(raw) {
+            member_count += 1u64
+            let parsed = try parse_member_component(raw)
+            if parsed is .Ok(comp) {
+                max_member_ref = u32_max(max_member_ref, comp.id)
+                max_member_ref = u32_max(max_member_ref, comp.slot)
+                max_member_ref = u32_max(max_member_ref, comp.partner)
+                max_group = u32_max(max_group, comp.group)
+            }
+        }
+        if ent.obstacle_raw is .Some(_) {
+            obstacle_count += 1u64
+        }
+    }
+    if c.budgets.max_members >= 1u32 {
+        let need = u64_max(member_count, max_member_ref.to_u64())
+        if need <= MAX_CONFIGURABLE_MEMBERS {
+            c.budgets.max_members = u32_max(c.budgets.max_members, need.to_u32())
+        }
+    }
+    if c.budgets.max_groups >= 1u32 && max_group.to_u64() <= MAX_CONFIGURABLE_GROUPS {
+        c.budgets.max_groups = u32_max(c.budgets.max_groups, max_group)
+    }
+    if c.budgets.max_obstacles >= 1u32 && obstacle_count <= MAX_CONFIGURABLE_OBSTACLES {
+        c.budgets.max_obstacles = u32_max(c.budgets.max_obstacles, obstacle_count.to_u32())
+    }
+}
+
+pub fn CrowdsConfig.validate(c: CrowdsConfig) fails { CrowdsError } {
+    c.budgets.validate()?
+    c.avoidance.validate()?
+    c.flow_field.validate()?
+    c.lod.validate()?
+
+    let seen_groups = Vec.with_capacity<u32>(c.groups.len())
+    for i in 0u64..c.groups.len() {
+        let g = c.groups[i]
+        g.validate(c.budgets.max_groups.to_u64(), "crowds.groups[${i}]")?
+        for j in 0u64..seen_groups.len() {
+            if seen_groups[j] == g.group {
+                fail crowds_err("duplicate crowds.groups entry for group ${g.group}")
+            }
+        }
+        seen_groups.push(g.group)
+    }
+
+    let seen_streams = Vec.with_capacity<u32>(c.streams.len())
+    let total_logical: u64 = 0u64
+    for i in 0u64..c.streams.len() {
+        let s = c.streams[i]
+        s.validate(c.budgets.max_streams.to_u64(), c.budgets.max_logical.to_u64(), "crowds.streams[${i}]")?
+        for j in 0u64..seen_streams.len() {
+            if seen_streams[j] == s.stream {
+                fail crowds_err("duplicate crowds.streams entry for stream ${s.stream}")
+            }
+        }
+        seen_streams.push(s.stream)
+        total_logical = total_logical + s.count.to_u64()
+    }
+    if total_logical > c.budgets.max_logical.to_u64() {
+        fail crowds_err("crowds.streams total count exceeds budgets.maxLogical")
+    }
+    if c.audience is .Some(aud) {
+        aud.validate(c.budgets.max_ambient.to_u64())?
+    }
+}
+
+pub fn CrowdsConfig.from_value(v: std.json.Value) -> CrowdsConfig fails { CrowdsError } {
+    if v is .Null { return CrowdsConfig.default() }
+    let allowed: [str; 9] = [
+        "active", "seed", "groups", "streams", "audience",
+        "avoidance", "flowField", "lod", "budgets",
+    ]
+    reject_unknown_keys(v, allowed, "CrowdsConfig")?
+    let cfg = CrowdsConfig.default()
+    cfg.active = parse_opt_bool(v, "active", true)?
+    cfg.seed = parse_opt_u32(v, "seed", 0u32)?
+    if jget(v, "groups") is .Some(gv) {
+        if !(gv is .Null) {
+            match gv {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        cfg.groups.push(parse_group_config(items[i])?)
+                    }
+                }
+                _ => fail crowds_err("crowds.groups must be an array")
+            }
+        }
+    }
+    if jget(v, "streams") is .Some(sv) {
+        if !(sv is .Null) {
+            match sv {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        cfg.streams.push(parse_stream_config(items[i])?)
+                    }
+                }
+                _ => fail crowds_err("crowds.streams must be an array")
+            }
+        }
+    }
+    if jget(v, "audience") is .Some(av) {
+        if !(av is .Null) {
+            cfg.audience = .Some(parse_audience_config(av)?)
+        }
+    }
+    if jget(v, "avoidance") is .Some(av) {
+        if !(av is .Null) { cfg.avoidance = parse_avoidance_config(av)? }
+    }
+    if jget(v, "flowField") is .Some(fv) {
+        if !(fv is .Null) { cfg.flow_field = parse_flow_field_defaults(fv)? }
+    }
+    if jget(v, "lod") is .Some(lv) {
+        if !(lv is .Null) { cfg.lod = parse_lod_config(lv)? }
+    }
+    if jget(v, "budgets") is .Some(bv) {
+        if !(bv is .Null) { cfg.budgets = parse_budgets(bv)? }
+    }
+    cfg.auto_grow_budgets()
+    cfg.validate()?
+    cfg
+}
+
+pub fn CrowdsConfig.from_json(text: str) -> CrowdsConfig fails { CrowdsError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "null" { return CrowdsConfig.default() }
+    CrowdsConfig.from_value(parse_json_str(trimmed)?)?
+}
+
+/// Encodes `CrowdsConfig` in EXACT Rust `serde_json::to_vec` field order for 0-bit `PECR` v1 parity!
+pub fn CrowdsConfig.to_json_value(c: CrowdsConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("active", jbool(c.active))
+    o.put("seed", ju32(c.seed))
+    if !c.groups.is_empty() {
+        let gs = Vec.with_capacity<std.json.Value>(c.groups.len())
+        for i in 0u64..c.groups.len() {
+            let g = c.groups[i]
+            let go = JObj.new()
+            go.put("group", ju32(g.group))
+            go.put("volume", jbool(g.volume))
+            go.put("profile", ju32(g.profile))
+            go.put("limits", jvec4(g.limits))
+            go.put("bounds", jvec2(g.bounds))
+            go.put("weights", jvec4(g.weights))
+            go.put("radii", jvec4(g.radii))
+            go.put("current", jvec3(g.current))
+            go.put("seed", ju32(g.seed))
+            go.put("stride", ju32(g.stride))
+            go.put("style", ju32(g.style))
+            go.put("tint", jvec3(g.tint))
+            go.put("scale", jf32(g.scale))
+            gs.push(go.build())
+        }
+        o.put("groups", jlist(move gs))
+    }
+    if !c.streams.is_empty() {
+        let ss = Vec.with_capacity<std.json.Value>(c.streams.len())
+        for i in 0u64..c.streams.len() {
+            let s = c.streams[i]
+            let so = JObj.new()
+            so.put("stream", ju32(s.stream))
+            so.put("count", ju32(s.count))
+            so.put("columns", ju32(s.columns))
+            so.put("origin", jvec3(s.origin))
+            so.put("direction", jvec3(s.direction))
+            so.put("spacing", jvec2(s.spacing))
+            so.put("distance", jf32(s.distance))
+            so.put("speed", jvec2(s.speed))
+            so.put("acceleration", jf32(s.acceleration))
+            so.put("radius", jf32(s.radius))
+            so.put("stride", ju32(s.stride))
+            so.put("seed", ju32(s.seed))
+            so.put("tint", jvec3(s.tint))
+            so.put("filmIds", jbool(s.film_ids))
+            ss.push(so.build())
+        }
+        o.put("streams", jlist(move ss))
+    }
+    if c.audience is .Some(a) {
+        let ao = JObj.new()
+        ao.put("count", ju32(a.count))
+        ao.put("columns", ju32(a.columns))
+        ao.put("origin", jvec3(a.origin))
+        ao.put("step", jvec3(a.step))
+        ao.put("tint", jvec3(a.tint))
+        ao.put("seated", jbool(a.seated))
+        ao.put("filmIds", jbool(a.film_ids))
+        o.put("audience", ao.build())
+    }
+    let av = JObj.new()
+    av.put("navCoupling", jbool(c.avoidance.nav_coupling))
+    av.put("waterCoupling", jbool(c.avoidance.water_coupling))
+    av.put("wadeDepth", jf32(c.avoidance.wade_depth))
+    av.put("waterCurrentWeight", jf32(c.avoidance.water_current_weight))
+    o.put("avoidance", av.build())
+
+    let ff = JObj.new()
+    ff.put("expansionsPerTick", ju32(c.flow_field.expansions_per_tick))
+    o.put("flowField", ff.build())
+
+    let lo = JObj.new()
+    lo.put("enterDistance", jf32(c.lod.enter_distance))
+    lo.put("compactEnterDistance", jf32(c.lod.compact_enter_distance))
+    lo.put("hysteresis", jf32(c.lod.hysteresis))
+    lo.put("contactShadows", jbool(c.lod.contact_shadows))
+    o.put("lod", lo.build())
+
+    let bo = JObj.new()
+    bo.put("maxMembers", ju32(c.budgets.max_members))
+    bo.put("maxGroups", ju32(c.budgets.max_groups))
+    bo.put("maxPoints", ju32(c.budgets.max_points))
+    bo.put("maxFields", ju32(c.budgets.max_fields))
+    bo.put("maxNodes", ju32(c.budgets.max_nodes))
+    bo.put("maxEdges", ju32(c.budgets.max_edges))
+    bo.put("maxLogical", ju32(c.budgets.max_logical))
+    bo.put("maxAmbient", ju32(c.budgets.max_ambient))
+    bo.put("maxStreams", ju32(c.budgets.max_streams))
+    bo.put("maxObstacles", ju32(c.budgets.max_obstacles))
+    o.put("budgets", bo.build())
+    o.build()
+}
+
+pub fn CrowdsConfig.to_serde_json_str(c: CrowdsConfig) -> str {
+    jencode_ordered(c.to_json_value())
+}
+
+pub fn CrowdsConfig.from_project(project: CrowdProjectView) -> Option<CrowdsConfig> fails { CrowdsError } {
+    if !project.config_present || project.config_disabled { return .None }
+    match project.config_json {
+        .Some(txt) => .Some(CrowdsConfig.from_json(txt)?)
+        .None => .Some(CrowdsConfig.default())
+    }
+}
+
+pub fn CrowdsConfig.is_project_active(project: CrowdProjectView) -> bool {
+    if project.config_present {
+        return !project.config_disabled
+    }
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        if e.member_raw is .Some(_) || e.obstacle_raw is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Full project-level validation issues matching `schema.rs::validate_project_issues`.
+pub fn CrowdsConfig.validate_project_issues(project: CrowdProjectView) -> Vec<CrowdIssue> {
+    let issues = Vec.new<CrowdIssue>()
+    let cfg = match try CrowdsConfig.from_project(project) {
+        .Ok(.Some(c)) => c
+        .Ok(.None) => CrowdsConfig.default()
+        .Err(err) => {
+            issues.push(CrowdIssue {
+                rule: "crowds.config"
+                path: "game.pluginConfigs.crowds"
+                message: err.message
+            })
+            CrowdsConfig.default()
+        }
+    }
+    cfg.auto_grow_for_project(project)
+
+    let max_members = cfg.budgets.max_members.to_u64()
+    let max_groups = cfg.budgets.max_groups.to_u64()
+    let max_obstacles = cfg.budgets.max_obstacles.to_u64()
+
+    let member_ids = Vec.new<u32>()
+    let slot_groups = Vec.new<u32>()
+    let slot_nums = Vec.new<u32>()
+    let partner_a = Vec.new<u32>()
+    let partner_b = Vec.new<u32>()
+    let partner_ent = Vec.new<str>()
+    let member_count: u64 = 0u64
+    let obstacle_count: u64 = 0u64
+
+    for i in 0u64..project.entities.len() {
+        let ent = project.entities[i]
+        if ent.member_raw is .Some(raw) {
+            member_count += 1u64
+            match try parse_member_component(raw) {
+                .Ok(c) => {
+                    let vres = try c.validate_for_budgets(max_members, max_groups)
+                    match vres {
+                        .Err(e) => {
+                            issues.push(CrowdIssue {
+                                rule: "crowds.member"
+                                path: "scene.entities.${ent.id}.components.PluginData.crowds.Member"
+                                message: e.message
+                            })
+                        }
+                        .Ok(_) => {
+                            let dup_id: bool = false
+                            for k in 0u64..member_ids.len() {
+                                if member_ids[k] == c.id { dup_id = true; break }
+                            }
+                            if dup_id {
+                                issues.push(CrowdIssue {
+                                    rule: "crowds.member.duplicate"
+                                    path: "scene.entities.${ent.id}.components.PluginData.crowds.Member.id"
+                                    message: "duplicate crowds.Member id ${c.id}"
+                                })
+                            } else {
+                                member_ids.push(c.id)
+                            }
+                            if c.group != 0u32 && c.slot != 0u32 {
+                                let dup_slot: bool = false
+                                for k in 0u64..slot_groups.len() {
+                                    if slot_groups[k] == c.group && slot_nums[k] == c.slot { dup_slot = true; break }
+                                }
+                                if dup_slot {
+                                    issues.push(CrowdIssue {
+                                        rule: "crowds.member.slot"
+                                        path: "scene.entities.${ent.id}.components.PluginData.crowds.Member.slot"
+                                        message: "duplicate slot ${c.slot} in crowd group ${c.group}"
+                                    })
+                                } else {
+                                    slot_groups.push(c.group)
+                                    slot_nums.push(c.slot)
+                                }
+                            }
+                            if c.partner != 0u32 {
+                                partner_a.push(c.id)
+                                partner_b.push(c.partner)
+                                partner_ent.push(ent.id.clone())
+                            }
+                            if c.owner != 2u32 {
+                                match ent.body {
+                                    .None => {
+                                        issues.push(CrowdIssue {
+                                            rule: "crowds.member.body"
+                                            path: "scene.entities.${ent.id}.components.Body"
+                                            message: "crowds.Member with owner 0 or 1 requires a dynamic or kinematic sphere/capsule Body"
+                                        })
+                                    }
+                                    .Some(body) => {
+                                        if body.kind is .Static {
+                                            issues.push(CrowdIssue {
+                                                rule: "crowds.member.body"
+                                                path: "scene.entities.${ent.id}.components.Body.kind"
+                                                message: "crowds.Member Body must be dynamic or kinematic"
+                                            })
+                                        }
+                                        let valid_shape = match body.shape {
+                                            .Sphere { .. } | .Capsule { .. } => true
+                                            _ => false
+                                        }
+                                        if !valid_shape {
+                                            issues.push(CrowdIssue {
+                                                rule: "crowds.member.body"
+                                                path: "scene.entities.${ent.id}.components.Body.shape"
+                                                message: "crowds.Member Body shape must be a sphere or upright capsule"
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    issues.push(CrowdIssue {
+                        rule: "crowds.member"
+                        path: "scene.entities.${ent.id}.components.PluginData.crowds.Member"
+                        message: "invalid crowds.Member: ${e.message}"
+                    })
+                }
+            }
+        }
+        if ent.obstacle_raw is .Some(raw) {
+            obstacle_count += 1u64
+            match try parse_obstacle_component(raw) {
+                .Ok(c) => {
+                    let vres = try c.validate()
+                    if vres is .Err(e) {
+                        issues.push(CrowdIssue {
+                            rule: "crowds.obstacle"
+                            path: "scene.entities.${ent.id}.components.PluginData.crowds.Obstacle"
+                            message: e.message
+                        })
+                    }
+                }
+                .Err(e) => {
+                    issues.push(CrowdIssue {
+                        rule: "crowds.obstacle"
+                        path: "scene.entities.${ent.id}.components.PluginData.crowds.Obstacle"
+                        message: "invalid crowds.Obstacle: ${e.message}"
+                    })
+                }
+            }
+        }
+    }
+
+    // Verify reciprocal partner pairs.
+    for i in 0u64..partner_a.len() {
+        let id = partner_a[i]
+        let peer = partner_b[i]
+        let recip: bool = false
+        for j in 0u64..partner_a.len() {
+            if partner_a[j] == peer && partner_b[j] == id { recip = true; break }
+        }
+        if id == peer || !recip {
+            issues.push(CrowdIssue {
+                rule: "crowds.member.partner"
+                path: "scene.entities.${partner_ent[i]}.components.PluginData.crowds.Member.partner"
+                message: "crowds.Member ${id} partner ${peer} must be a distinct reciprocal member"
+            })
+        }
+    }
+
+    if member_count > max_members {
+        issues.push(CrowdIssue {
+            rule: "crowds.capacity"
+            path: "scene.entities"
+            message: "crowds supports at most ${max_members} Member entities (found ${member_count})"
+        })
+    }
+    if obstacle_count > max_obstacles {
+        issues.push(CrowdIssue {
+            rule: "crowds.capacity"
+            path: "scene.entities"
+            message: "crowds supports at most ${max_obstacles} Obstacle entities (found ${obstacle_count})"
+        })
+    }
+    issues
+}

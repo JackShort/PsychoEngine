@@ -1,0 +1,831 @@
+/// Psychoscript query, command, and schema parity for `pe-cloth` (all 22 methods & 16 components).
+/// Exact 1:1 port of `plugins/cloth/src/controls.rs` (`f51dca77f`).
+namespace pe_cloth
+
+priv fn ctrl_arg_str(args: std.json.Value, key: str) -> Option<str> {
+    match jget(args, key) {
+        .Some(v) => j_as_str(v)
+        .None => .None
+    }
+}
+
+priv fn ctrl_arg_u32(args: std.json.Value, key: str) -> u32 {
+    let .Some(v) = jget(args, key) else { return 0u32 }
+    if j_as_u64(v) is .Some(n) { return n.to_u32() }
+    if j_as_bool(v) is .Some(b) { return if b { 1u32 } else { 0u32 } }
+    if j_as_f64(v) is .Some(f) {
+        let clamped = if f > 0.0 { f } else { 0.0 }
+        return clamped.to_u32()
+    }
+    0u32
+}
+
+priv fn ctrl_arg_bool(args: std.json.Value, key: str) -> bool {
+    let .Some(v) = jget(args, key) else { return false }
+    if j_as_bool(v) is .Some(b) { return b }
+    if j_as_u64(v) is .Some(n) { return n != 0u64 }
+    false
+}
+
+priv fn ctrl_arg_f32(args: std.json.Value, key: str) -> f32 {
+    let .Some(v) = jget(args, key) else { return 0.0f32 }
+    match j_as_f64(v) {
+        .Some(f) => f.to_f32()
+        .None => 0.0f32
+    }
+}
+
+priv fn ctrl_arg_vec3(args: std.json.Value, key: str) -> pe_math.Vec3 {
+    let .Some(v) = jget(args, key) else { return pe_math.Vec3.zero() }
+    match v {
+        .List { items } => {
+            if items.len() < 3u64 { return pe_math.Vec3.zero() }
+            let x = (j_as_f64(items[0u64]) ?? 0.0).to_f32()
+            let y = (j_as_f64(items[1u64]) ?? 0.0).to_f32()
+            let z = (j_as_f64(items[2u64]) ?? 0.0).to_f32()
+            pe_math.Vec3.new(x, y, z)
+        }
+        _ => pe_math.Vec3.zero()
+    }
+}
+
+pub fn report_metrics(m: Metrics, tick: u32, broken: u32) -> std.json.Value {
+    let o = JObj.new()
+    o.put("ready", jbool(tick != 0u32))
+    o.put("tick", ju32(tick))
+    o.put("wind", jvec3(m.wind.to_array()))
+    o.put("air", jvec3(m.air.to_array()))
+    o.put("reaction", jvec3(m.reaction.to_array()))
+    o.put("torque", jvec3(m.torque.to_array()))
+    o.put("center", jvec3(m.center.to_array()))
+    o.put("strain", jvec3(m.strain))
+    o.put("tension", jf32(m.tension))
+    o.put("opening", jf32(m.opening))
+    o.put("area", jf32(m.area))
+    o.put("pascals", jf32(m.pascals))
+    o.put("projection", jf32(m.depth))
+    o.put("energy", jf32(m.kinetic))
+    o.put("speed", jf32(m.speed))
+    o.put("pins", ju32(m.fixed))
+    o.put("contacts", ju32(m.contacts))
+    o.put("torn", ju32(broken))
+    o.put("transferred", jbool(m.transferred != 0u32))
+    o.build()
+}
+
+pub fn is_indexed_only_method(method: str) -> bool {
+    method == "attach"
+        || method == "setDistance"
+        || method == "representation"
+        || method == "activate"
+        || method == "release"
+        || method == "setConstraint"
+        || method == "setMaterial"
+        || method == "submit"
+        || method == "attachment"
+        || method == "nodes"
+        || method == "contacts"
+        || method == "events"
+        || method == "stitch"
+        || method == "budget"
+}
+
+priv fn query_panel(p: Panel, method: str, args: std.json.Value) -> std.json.Value fails { ClothError } {
+    if method == "inspect" {
+        return report_metrics(p.m, p.tick, p.broken)
+    }
+    if method == "flow" {
+        return p.flow.report(p.m, p.tick)
+    }
+    if method == "vertex" {
+        let raw_row = ctrl_arg_u32(args, "row").to_u64()
+        let row = if raw_row < PAT_ROWS { raw_row } else { PAT_ROWS - 1u64 }
+        let raw_col = ctrl_arg_u32(args, "column").to_u64()
+        let col = if raw_col < 6u64 { raw_col } else { 6u64 }
+        let right = ctrl_arg_bool(args, "right")
+        let i = pattern_node(col, row, right)
+        let o = JObj.new()
+        o.put("ready", jbool(p.tick != 0u32))
+        o.put("position", jvec3(p.x[i].to_array()))
+        o.put("velocity", jvec3(p.v[i].to_array()))
+        o.put("pinned", jbool(pattern_fixed(p.pins, i)))
+        o.put("split", jbool(((p.broken >> row.to_u32()) & 1u32) != 0u32))
+        return o.build()
+    }
+    if method == "mesh" {
+        let positions = Vec.with_capacity<[f32; 3]>(PAT_N)
+        let velocities = Vec.with_capacity<[f32; 3]>(PAT_N)
+        let pinned = Vec.with_capacity<bool>(PAT_N)
+        for i in 0u64..PAT_N {
+            positions.push(p.x[i].to_array())
+            velocities.push(p.v[i].to_array())
+            pinned.push(pattern_fixed(p.pins, i))
+        }
+        let o = JObj.new()
+        o.put("ready", jbool(p.tick != 0u32))
+        o.put("tick", ju32(p.tick))
+        o.put("torn", ju32(p.broken))
+        o.put("positions", jvec3_slice(positions.view_of()))
+        o.put("velocities", jvec3_slice(velocities.view_of()))
+        o.put("pinned", jbool_slice(pinned.view_of()))
+        return o.build()
+    }
+    fail cloth_err("unknown cloth query method: ${method}")
+}
+
+priv fn query_sheet(
+    p: Sheet,
+    qr: Option<QualityRangeComponent>,
+    method: str,
+    args: std.json.Value,
+) -> std.json.Value fails { ClothError } {
+    let available = p.active && p.tick != 0u32 && p.authority
+    let instance_tok = if p.owner.is_empty() { 0u32 } else { fnv1a_32(p.owner) }
+
+    if method == "representation" {
+        return distance_query_json(p, qr)
+    }
+    if method == "inspect" {
+        if available { return report_metrics(p.m, p.tick, p.broken) }
+        return report_metrics(Metrics.default(), 0u32, 0u32)
+    }
+    if method == "flow" {
+        if available { return p.flow.report(p.m, p.tick) }
+        return Flow.default().report(Metrics.default(), 0u32)
+    }
+    if method == "nodes" {
+        let n = p.n.to_u64()
+        let pos = Vec.with_capacity<[f32; 3]>(n)
+        let vel = Vec.with_capacity<[f32; 3]>(n)
+        let pins = Vec.with_capacity<bool>(n)
+        let strain = Vec.with_capacity<f32>(n)
+        let mass = Vec.with_capacity<f32>(n)
+        for i in 0u64..n {
+            if available {
+                pos.push(p.origin.add(p.x[i]).to_array())
+                vel.push(p.v[i].to_array())
+                pins.push(p.pinned[i] != 0u32)
+                strain.push(p.strain[i])
+                mass.push(p.masses[i])
+            } else {
+                pos.push([0.0f32, 0.0f32, 0.0f32])
+                vel.push([0.0f32, 0.0f32, 0.0f32])
+                pins.push(false)
+                strain.push(0.0f32)
+                mass.push(0.0f32)
+            }
+        }
+        let o = JObj.new()
+        o.put("ready", jbool(available))
+        o.put("tick", ju32(p.tick))
+        o.put("instance", ju32(instance_tok))
+        o.put("authority", jbool(p.authority))
+        o.put("count", ju32(p.n))
+        o.put("positions", jvec3_slice(pos.view_of()))
+        o.put("velocities", jvec3_slice(vel.view_of()))
+        o.put("pinned", jbool_slice(pins.view_of()))
+        o.put("strain", jf32_slice(strain.view_of()))
+        o.put("mass", jf32_slice(mass.view_of()))
+        return o.build()
+    }
+    if method == "mesh" {
+        let n = p.n.to_u64()
+        let xs = Vec.with_capacity<[f32; 3]>(n)
+        let vs = Vec.with_capacity<[f32; 3]>(n)
+        let bs = Vec.with_capacity<bool>(n)
+        for i in 0u64..n {
+            if available {
+                xs.push(p.origin.add(p.x[i]).to_array())
+                vs.push(p.v[i].to_array())
+                bs.push(p.pinned[i] != 0u32)
+            } else {
+                xs.push([0.0f32, 0.0f32, 0.0f32])
+                vs.push([0.0f32, 0.0f32, 0.0f32])
+                bs.push(false)
+            }
+        }
+        let o = JObj.new()
+        o.put("ready", jbool(available))
+        o.put("tick", ju32(p.tick))
+        o.put("torn", ju32(if available { p.broken } else { 0u32 }))
+        o.put("positions", jvec3_slice(xs.view_of()))
+        o.put("velocities", jvec3_slice(vs.view_of()))
+        o.put("pinned", jbool_slice(bs.view_of()))
+        return o.build()
+    }
+    if method == "vertex" {
+        let index = ctrl_arg_u32(args, "index")
+        let i = index.to_u64()
+        let found = available && index < p.n
+        let split = false
+        for k in 0u64..p.seams.to_u64() {
+            let s = p.weld[k]
+            if s.cause != 0u32 && (s.a == index || s.b == index) {
+                split = true
+                break
+            }
+        }
+        let o = JObj.new()
+        o.put("ready", jbool(found))
+        o.put("position", jvec3(if found { p.origin.add(p.x[i]).to_array() } else { [0.0f32, 0.0f32, 0.0f32] }))
+        o.put("velocity", jvec3(if found { p.v[i].to_array() } else { [0.0f32, 0.0f32, 0.0f32] }))
+        o.put("pinned", jbool(found && p.pinned[i] != 0u32))
+        o.put("split", jbool(found && split))
+        return o.build()
+    }
+    if method == "attachment" {
+        let target = ctrl_arg_u32(args, "attachment")
+        let a = Attachment.default()
+        if available {
+            for k in 0u64..p.mounts.to_u64() {
+                if p.bind[k].id == target {
+                    a = p.bind[k].clone_att()
+                    break
+                }
+            }
+        }
+        let o = JObj.new()
+        o.put("ready", jbool(available))
+        o.put("tick", ju32(p.tick))
+        o.put("instance", ju32(instance_tok))
+        o.put("authority", jbool(p.authority))
+        o.put("available", jbool(a.id != 0u32))
+        o.put("attached", jbool(a.attached))
+        o.put("automatic", jbool(a.automatic))
+        o.put("submitted", jbool(a.submitted))
+        o.put("id", ju32(a.id))
+        o.put("entity", if a.body.is_empty() { jnull() } else { jstr(a.body) })
+        o.put("pinned", ju32(a.count))
+        o.put("point", jvec3(a.application.to_array()))
+        o.put("reaction", jvec3(a.reaction.to_array()))
+        o.put("torque", jvec3(a.torque.to_array()))
+        o.put("error", jf32(a.error))
+        o.put("strength", jf32(a.strength))
+        o.put("distance", jf32(a.distance))
+        o.put("compliance", jf32(a.compliance))
+        return o.build()
+    }
+    if method == "contacts" {
+        let s = if available { p.stats } else { Measured.default() }
+        let n = p.n.to_u64()
+        let depth = Vec.with_capacity<f32>(n)
+        for i in 0u64..n {
+            depth.push(if available { p.depth[i] } else { 0.0f32 })
+        }
+        let rem = if available {
+            if p.limit > s.contacts { p.limit - s.contacts } else { 0u32 }
+        } else { 0u32 }
+        let o = JObj.new()
+        o.put("ready", jbool(available))
+        o.put("tick", ju32(p.tick))
+        o.put("instance", ju32(instance_tok))
+        o.put("authority", jbool(p.authority))
+        o.put("hits", ju32(s.contacts))
+        o.put("checks", ju32(s.checks))
+        o.put("residual", jf32(s.residual))
+        o.put("projection", jf32(if available { p.m.depth } else { 0.0f32 }))
+        o.put("exhausted", jbool(s.exhausted != 0u32))
+        o.put("selfHits", ju32(s.self_hits))
+        o.put("contactLimit", ju32(if available { p.limit } else { 0u32 }))
+        o.put("remaining", ju32(rem))
+        o.put("requested", ju32(s.contacts + s.exhausted))
+        o.put("rejections", ju32(s.rejections))
+        o.put("firstRejected", ju32(s.first_rejected))
+        o.put("initialTests", ju32(s.initial_tests))
+        o.put("initialOverlaps", ju32(s.initial_overlaps))
+        o.put("initialDepth", jf32(s.initial_depth))
+        o.put("coupledHits", ju32(s.coupled_hits))
+        o.put("swept", ju32(s.sweeps))
+        o.put("depth", jf32_slice(depth.view_of()))
+        return o.build()
+    }
+    if method == "stitch" {
+        let seam = ctrl_arg_u32(args, "seam")
+        let segment = ctrl_arg_u32(args, "segment")
+        let s = Stitch.default()
+        if available {
+            for k in 0u64..p.seams.to_u64() {
+                if p.weld[k].id == seam && p.weld[k].segment == segment {
+                    s = p.weld[k]
+                    break
+                }
+            }
+        }
+        let dur = if s.duration > 1u32 { s.duration } else { 1u32 }
+        let damage = if s.cause != 0u32 { 1.0f32 } else { s.over.to_f32() / dur.to_f32() }
+        let o = JObj.new()
+        o.put("ready", jbool(available))
+        o.put("tick", ju32(p.tick))
+        o.put("instance", ju32(instance_tok))
+        o.put("authority", jbool(p.authority))
+        o.put("available", jbool(s.id != 0u32))
+        o.put("opened", jbool(s.cause != 0u32))
+        o.put("tension", jf32(s.tension))
+        o.put("damage", jf32(damage))
+        o.put("gap", jf32(s.gap))
+        o.put("openedTick", ju32(s.at))
+        o.put("cause", ju32(s.cause))
+        return o.build()
+    }
+    if method == "events" {
+        let times = [0u32; 16]
+        let causes = [0u32; 16]
+        let seams = [0u32; 16]
+        let segments = [0u32; 16]
+        let offset = ctrl_arg_u32(args, "offset")
+        let hist_len = p.history.len().to_u32()
+        let count = if available {
+            if p.events < hist_len { p.events } else { hist_len }
+        } else { 0u32 }
+        let rem = if count > offset { count - offset } else { 0u32 }
+        let n = if rem < 16u32 { rem } else { 16u32 }
+        for j in 0u64..n.to_u64() {
+            let idx = p.history[offset.to_u64() + j].to_u64()
+            let s = p.weld[idx]
+            times[j] = s.at
+            causes[j] = s.cause
+            seams[j] = s.id
+            segments[j] = s.segment
+        }
+        let o = JObj.new()
+        o.put("ready", jbool(available))
+        o.put("tick", ju32(p.tick))
+        o.put("instance", ju32(instance_tok))
+        o.put("authority", jbool(p.authority))
+        o.put("count", ju32(count))
+        o.put("returned", ju32(n))
+        o.put("timestamps", ju32_slice(times[0u64..16u64]))
+        o.put("causes", ju32_slice(causes[0u64..16u64]))
+        o.put("seams", ju32_slice(seams[0u64..16u64]))
+        o.put("segments", ju32_slice(segments[0u64..16u64]))
+        return o.build()
+    }
+    if method == "budget" {
+        let s = p.stats
+        let o = JObj.new()
+        o.put("ready", jbool(available || p.tick != 0u32))
+        o.put("tick", ju32(p.tick))
+        o.put("instance", ju32(instance_tok))
+        o.put("authority", jbool(p.authority))
+        o.put("version", ju32(1u32))
+        o.put("topology", ju32(p.topology))
+        o.put("binding", ju32(p.binding))
+        o.put("quality", ju32(p.quality))
+        o.put("vertices", ju32(p.n))
+        o.put("triangles", ju32(p.triangles))
+        o.put("constraints", ju32(p.constraints))
+        o.put("renderVertices", ju32(p.rv))
+        o.put("renderFaces", ju32(p.rf))
+        o.put("substeps", ju32(p.substeps))
+        o.put("iterations", ju32(p.iterations))
+        o.put("active", jbool(p.active))
+        o.put("bytes", ju32(if p.active { p.packet_bytes } else { 0u32 }))
+        o.put("mass", jf32(s.mass))
+        o.put("contactLimit", ju32(p.limit))
+        o.put("limitation", ju32(s.limiting))
+        o.put("requested", ju32(if s.exhausted != 0u32 { s.contacts + 1u32 } else { 0u32 }))
+        o.put("capacity", ju32(if s.exhausted != 0u32 { p.limit } else { 0u32 }))
+        o.put("work", ju32(s.work))
+        o.put("panels", ju32(s.panels))
+        o.put("samples", ju32(s.samples))
+        o.put("origin", jvec3(p.origin.to_array()))
+        o.put("limited", jbool((s.clipped | p.m.clipped) != 0u32))
+        o.put("teleported", jbool(s.teleported != 0u32))
+        o.put("tearCount", ju32(if available { p.events } else { 0u32 }))
+        o.put("anchorError", jf32(if available { s.pin_error } else { 0.0f32 }))
+        return o.build()
+    }
+    fail cloth_err("unknown cloth query method: ${method}")
+}
+
+pub fn handle_cloth_query(
+    state: ClothState,
+    method: str,
+    args: std.json.Value,
+) -> std.json.Value fails { ClothError } {
+    let target = ctrl_arg_str(args, "target") ?? ""
+    let has_sheet_rec = match state.entity_records.get_view(target) {
+        .Some(r) => r.has_indexed_surface()
+        .None => false
+    }
+    let is_sheet = state.sheets.contains(target) || has_sheet_rec
+    if is_sheet || is_indexed_only_method(method) {
+        let qr: Option<QualityRangeComponent> = match state.entity_records.get_view(target) {
+            .Some(r) => match r.quality_range {
+                .Some(q) => .Some(q.clone_comp())
+                .None => .None
+            }
+            .None => .None
+        }
+        match state.sheets.get_view(target) {
+            .Some(sh) => return query_sheet(sh.clone_sheet(), qr, method, args)?
+            .None => return query_sheet(Sheet.new(""), qr, method, args)?
+        }
+    }
+    match state.panels.get_view(target) {
+        .Some(p) => return query_panel(p.clone_panel(), method, args)?
+        .None => return query_panel(Panel.new(target), method, args)?
+    }
+}
+
+pub fn handle_cloth_command(
+    mut state: ClothState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> std.json.Value fails { ClothError } {
+    let target = ctrl_arg_str(args, "target") ?? ""
+    let has_sheet_rec = match state.entity_records.get_view(target) {
+        .Some(r) => r.has_indexed_surface()
+        .None => false
+    }
+    let is_sheet = state.sheets.contains(target) || has_sheet_rec
+    if is_sheet || is_indexed_only_method(method) {
+        return handle_sheet_command(mut state, target, method, args, tick)?
+    }
+    handle_panel_command(mut state, target, method, args)?
+}
+
+priv fn handle_panel_command(
+    mut state: ClothState,
+    target: str,
+    method: str,
+    args: std.json.Value,
+) -> std.json.Value fails { ClothError } {
+    let .Some(p) = state.panels.remove(target) else {
+        let o = JObj.new()
+        o.put("accepted", jbool(false))
+        return o.build()
+    }
+    let accepted = false
+    if method == "airflow" {
+        p.flow.set(
+            ctrl_arg_bool(args, "enabled"),
+            ctrl_arg_vec3(args, "mean"),
+            ctrl_arg_vec3(args, "gust"),
+            ctrl_arg_u32(args, "sourceTick"),
+            ctrl_arg_u32(args, "responseTicks"),
+        )
+        accepted = true
+    } else if method == "cut" {
+        let first = ctrl_arg_u32(args, "first")
+        let last = ctrl_arg_u32(args, "last")
+        let seam = ctrl_arg_u32(args, "seam")
+        if first <= last && last < PAT_ROWS.to_u32() && seam == 0u32 {
+            for row in first..=last {
+                p.broken = p.broken | (1u32 << row)
+            }
+            accepted = true
+        }
+    } else if method == "reset" {
+        p.tick = 0u32
+        if !ctrl_arg_bool(args, "preserve") {
+            p.broken = 0u32
+        }
+        p.m = Metrics.default()
+        accepted = true
+    } else if method == "pluck" {
+        let point = ctrl_arg_vec3(args, "point")
+        let delta = ctrl_arg_vec3(args, "delta")
+        let r = ctrl_arg_f32(args, "radius")
+        if p.tick != 0u32 && r > 0.0f32 {
+            let r2 = r * r
+            for i in 0u64..PAT_N {
+                let a = 1.0f32 - p.x[i].sub(point).length_squared() / r2
+                if a > 0.0f32 && !pattern_fixed(p.pins, i) {
+                    p.v[i] = vec_limit(p.v[i].add(delta.scale(a * a)), 32.0f32)
+                    accepted = true
+                }
+            }
+        }
+    } else {
+        let _ = state.panels.insert(target.clone(), move p)
+        fail cloth_err("unknown cloth command method: ${method}")
+    }
+    let _ = state.panels.insert(target.clone(), move p)
+    let o = JObj.new()
+    o.put("accepted", jbool(accepted))
+    o.build()
+}
+
+priv fn handle_sheet_command(
+    mut state: ClothState,
+    target: str,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+) -> std.json.Value fails { ClothError } {
+    let changed: u32 = 0u32
+    let has_rec = match state.entity_records.get_view(target) {
+        .Some(r) => r.has_indexed_surface()
+        .None => false
+    }
+    if has_rec {
+        let .Some(rec) = state.entity_records.remove(target) else {
+            fail cloth_err("missing entity record")
+        }
+        let d = rec.load_data(false) catch {
+            e => {
+                let _ = state.entity_records.insert(target.clone(), move rec)
+                fail e
+            }
+        }
+        let qr_clone: Option<QualityRangeComponent> = match rec.quality_range {
+            .Some(q) => .Some(q.clone_comp())
+            .None => .None
+        }
+        let sheet = match state.sheets.remove(target) {
+            .Some(sh) => move sh
+            .None => Sheet.new(target)
+        }
+        let init_res = try sheet.init(d, qr_clone)
+        match init_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = state.sheets.insert(target.clone(), move sheet)
+                let _ = state.entity_records.insert(target.clone(), move rec)
+                fail e
+            }
+        }
+
+        if method == "setDistance" {
+            if !sheet.authority && d.level != 0u32 {
+                let dist = ctrl_arg_f32(args, "distance")
+                if std.f32.is_finite(dist) {
+                    if rec.quality_range is .Some(qr_v) {
+                        let qr = qr_v.clone_comp()
+                        qr.distance = dist
+                        rec.quality_range = .Some(move qr)
+                        changed = 1u32
+                    }
+                }
+            }
+        } else if method == "activate" {
+            let active = ctrl_arg_bool(args, "active")
+            if rec.surface is .Some(surf_v) {
+                let surf = surf_v.clone_surf()
+                surf.active = active
+                rec.surface = .Some(move surf)
+                changed = 1u32
+            }
+        } else if method == "airflow" {
+            sheet.flow.set(
+                ctrl_arg_bool(args, "enabled"),
+                ctrl_arg_vec3(args, "mean"),
+                ctrl_arg_vec3(args, "gust"),
+                ctrl_arg_u32(args, "sourceTick"),
+                ctrl_arg_u32(args, "responseTicks"),
+            )
+            changed = 1u32
+        } else if method == "cut" {
+            let seam = ctrl_arg_u32(args, "seam")
+            let first = ctrl_arg_u32(args, "first")
+            let last = ctrl_arg_u32(args, "last")
+            if first <= last && seam != 0u32 {
+                let matches = Vec.new<u32>()
+                for k in 0u64..sheet.seams.to_u64() {
+                    let s = sheet.weld[k]
+                    if s.id == seam && s.segment >= first && s.segment <= last {
+                        let dup = false
+                        for mi in 0u64..matches.len() {
+                            if matches[mi] == s.segment { dup = true; break }
+                        }
+                        if !dup { matches.push(s.segment) }
+                    }
+                }
+                if matches.len() == (last.to_u64() - first.to_u64() + 1u64) {
+                    for k in 0u64..sheet.seams.to_u64() {
+                        let s = sheet.weld[k]
+                        if s.id == seam && s.segment >= first && s.segment <= last {
+                            sheet.tear(k, tick, 1u32)
+                        }
+                    }
+                    changed = 1u32
+                }
+            }
+        } else if method == "reset" {
+            if !ctrl_arg_bool(args, "preserve") {
+                sheet.broken = 0u32
+                sheet.events = 0u32
+                sheet.history.clear()
+                for k in 0u64..sheet.weld.len() {
+                    sheet.weld[k].at = 0u32
+                    sheet.weld[k].cause = 0u32
+                    sheet.weld[k].tension = 0.0f32
+                    sheet.weld[k].over = 0u32
+                    sheet.weld[k].gap = 0.0f32
+                }
+            }
+            sheet.restart = true
+            for k in 0u64..sheet.bind.len() {
+                sheet.bind[k].queued = false
+            }
+            changed = 1u32
+        } else if method == "pluck" {
+            let r = ctrl_arg_f32(args, "radius")
+            if sheet.tick != 0u32 && sheet.active && r > 0.0f32 {
+                let point = ctrl_arg_vec3(args, "point").sub(sheet.origin)
+                let dv = ctrl_arg_vec3(args, "delta")
+                let r2 = r * r
+                for i in 0u64..sheet.n.to_u64() {
+                    let s = 1.0f32 - sheet.x[i].sub(point).length_squared() / r2
+                    if s > 0.0f32 && sheet.pinned[i] == 0u32 {
+                        sheet.v[i] = vec_limit(sheet.v[i].add(dv.scale(s * s)), 48.0f32)
+                        changed += 1u32
+                    }
+                }
+            }
+        } else if method == "setMaterial" {
+            let reg_id = ctrl_arg_u32(args, "region")
+            let property = ctrl_arg_u32(args, "property")
+            let value = ctrl_arg_f32(args, "value")
+            let bounds_ok = if property == 1u32 {
+                value >= 0.01f32 && value <= 20.0f32
+            } else if property == 2u32 {
+                value >= 0.0001f32 && value <= 0.25f32
+            } else if property == 3u32 {
+                value >= 0.0f32 && value <= 1.0f32
+            } else if property == 4u32 {
+                value >= 0.0f32 && value <= 50.0f32
+            } else if property >= 5u32 && property <= 8u32 {
+                value >= 0.0f32 && value <= 25.0f32
+            } else if property == 9u32 {
+                value >= 0.0f32 && value <= 360.0f32
+            } else {
+                false
+            }
+            if bounds_ok && material_target(d, reg_id, property) {
+                let updated = false
+                for ei in 0u64..sheet.edits.len() {
+                    if sheet.edits[ei].property == property && sheet.edits[ei].region_id == reg_id {
+                        sheet.edits[ei].value = value
+                        updated = true
+                        break
+                    }
+                }
+                if !updated {
+                    sheet.edits.push(Edit { region_id: reg_id, property, value })
+                }
+                changed = 1u32
+            }
+        } else if method == "attach" || method == "release" || method == "setConstraint" || method == "submit" {
+            // Put rec back first so `surface_authorized` can read `state.entity_records`!
+            let _ = state.entity_records.insert(target.clone(), move rec)
+            let id = ctrl_arg_u32(args, "attachment")
+            let found_idx: i64 = -1i64
+            for k in 0u64..sheet.mounts.to_u64() {
+                if sheet.bind[k].id == id { found_idx = k.to_i64(); break }
+            }
+            if found_idx >= 0i64 {
+                let a_idx = found_idx.to_u64()
+                if method == "attach" {
+                    let body = match ctrl_arg_str(args, "entity") {
+                        .Some(s) => if s.is_empty() { target.clone() } else { s }
+                        .None => target.clone()
+                    }
+                    let space = ctrl_arg_u32(args, "space")
+                    let k_opt: i64 = -1i64
+                    for k in 0u64..sheet.mounts.to_u64() {
+                        if d.anchors.ids[k] == id { k_opt = k.to_i64(); break }
+                    }
+                    let valid = k_opt >= 0i64
+                    if valid && space >= 2u32 {
+                        let k = k_opt.to_u64()
+                        valid = (try probe_joint(state.pose_provider, body, d.anchors.nodes[k])).is_ok()
+                    }
+                    let has_pose = state.physics.pose(body).is_some()
+                        || state.live_poses.contains(body)
+                        || state.entity_poses.contains(body)
+                    let auto = sheet.bind[a_idx].automatic
+                    let auth_ok = !auto || surface_authorized(target, body, state.entity_records, state.physics)
+                    if valid && has_pose && auth_ok {
+                        for i in 0u64..sheet.n.to_u64() {
+                            let slot = d.anchors.slots[i].to_u64()
+                            if slot != 0u64 && d.anchors.ids[slot - 1u64] == id {
+                                sheet.target[i] = sheet.x[i]
+                            }
+                        }
+                        sheet.bind[a_idx].attached = true
+                        sheet.bind[a_idx].relocated = true
+                        sheet.bind[a_idx].mode = ctrl_arg_u32(args, "mode")
+                        sheet.bind[a_idx].space = space
+                        let pt = ctrl_arg_vec3(args, "point")
+                        sheet.bind[a_idx].point = if space == 1u32 { pt.sub(state.frame) } else { pt }
+                        sheet.bind[a_idx].body = body
+                        changed = 1u32
+                    }
+                } else if method == "release" {
+                    sheet.bind[a_idx].attached = false
+                    sheet.bind[a_idx].queued = false
+                    changed = 1u32
+                } else if method == "setConstraint" {
+                    sheet.bind[a_idx].strength = ctrl_arg_f32(args, "strength")
+                    sheet.bind[a_idx].distance = ctrl_arg_f32(args, "distance")
+                    sheet.bind[a_idx].compliance = ctrl_arg_f32(args, "compliance")
+                    changed = 1u32
+                } else if method == "submit" {
+                    let a = sheet.bind[a_idx].clone_att()
+                    let ok = sheet.authority
+                        && !a.automatic
+                        && !a.queued
+                        && !a.submitted
+                        && a.attached
+                        && sheet.tick != 0u32
+                        && ctrl_arg_u32(args, "tick") == sheet.tick
+                        && surface_authorized(target, a.body, state.entity_records, state.physics)
+                    if ok {
+                        sheet.bind[a_idx].queued = true
+                        sheet.bind[a_idx].scale = ctrl_arg_f32(args, "scale")
+                        changed = 1u32
+                    }
+                }
+            }
+            let _ = state.sheets.insert(target.clone(), move sheet)
+            let o = JObj.new()
+            o.put("accepted", jbool(changed > 0u32))
+            o.put("changed", ju32(changed))
+            o.put("recook", jbool(false))
+            return o.build()
+        } else {
+            let _ = state.sheets.insert(target.clone(), move sheet)
+            let _ = state.entity_records.insert(target.clone(), move rec)
+            fail cloth_err("unknown cloth command method: ${method}")
+        }
+
+        let _ = state.sheets.insert(target.clone(), move sheet)
+        let _ = state.entity_records.insert(target.clone(), move rec)
+    }
+
+    if is_indexed_only_method(method) && method != "setDistance" {
+        let o = JObj.new()
+        o.put("accepted", jbool(changed > 0u32))
+        o.put("changed", ju32(changed))
+        o.put("recook", jbool(false))
+        return o.build()
+    }
+    let o = JObj.new()
+    o.put("accepted", jbool(changed > 0u32))
+    o.build()
+}
+
+/// Metadata descriptor for one Psychoscript method on `pe-cloth`.
+@derive(Eq, Show)
+pub struct ClothScriptMethodDesc {
+    pub name: str
+    pub is_command: bool
+    pub summary: str
+}
+
+/// Complete Psychoscript schema descriptor (16 components + 22 methods: 11 queries + 11 commands).
+pub struct ClothScriptSchema {
+    pub components: Vec<str>
+    pub methods: Vec<ClothScriptMethodDesc>
+}
+
+pub fn build_cloth_script_schema() -> ClothScriptSchema {
+    let components: Vec<str> = [
+        COMP_FABRIC,
+        COMP_REACTION_BODY,
+        COMP_SURFACE,
+        COMP_TEXTILE,
+        COMP_ANCHORS,
+        COMP_STITCHES,
+        COMP_RENDER,
+        COMP_SCATTER,
+        COMP_PLAYBACK,
+        COMP_GARMENT,
+        COMP_WARDROBE,
+        COMP_GARMENT_SET,
+        COMP_SUPPORT_START,
+        COMP_QUALITY_RANGE,
+        COMP_EDGE_CURVES,
+        COMP_EMBLEM,
+    ]
+    let methods: Vec<ClothScriptMethodDesc> = [
+        // 11 Queries
+        ClothScriptMethodDesc { name: "inspect", is_command: false, summary: "Inspect physical telemetry for a cloth panel or indexed sheet." },
+        ClothScriptMethodDesc { name: "flow", is_command: false, summary: "Inspect script-mediated airflow filter state for a cloth target." },
+        ClothScriptMethodDesc { name: "vertex", is_command: false, summary: "Read world position, velocity, pin flag, and seam-split flag for one cloth vertex." },
+        ClothScriptMethodDesc { name: "mesh", is_command: false, summary: "Read all split-leaf or indexed node positions, velocities, and pin flags." },
+        ClothScriptMethodDesc { name: "nodes", is_command: false, summary: "Read all indexed cloth vertex positions, velocities, pin flags, strain, and nodal masses." },
+        ClothScriptMethodDesc { name: "contacts", is_command: false, summary: "Read collision contact counts, residual penetration, self-hits, swept counts, and contact depths." },
+        ClothScriptMethodDesc { name: "attachment", is_command: false, summary: "Inspect one named attachment group (reaction force, torque, pin error, compliance, target entity)." },
+        ClothScriptMethodDesc { name: "stitch", is_command: false, summary: "Inspect tension, damage fraction, opening gap, and tear cause for one seam stitch segment." },
+        ClothScriptMethodDesc { name: "events", is_command: false, summary: "Read chronological seam-tear event log for an indexed cloth sheet." },
+        ClothScriptMethodDesc { name: "budget", is_command: false, summary: "Read topology/binding IDs, vertex/triangle/constraint counts, solver work, and active budget diagnostics." },
+        ClothScriptMethodDesc { name: "representation", is_command: false, summary: "Read cosmetic LOD quality representation mode, distance thresholds, and clip refusal status." },
+        // 11 Commands
+        ClothScriptMethodDesc { name: "airflow", is_command: true, summary: "Supply a script-mediated mean and gust wind velocity override for a cloth entity." },
+        ClothScriptMethodDesc { name: "cut", is_command: true, summary: "Cut a contiguous range of seam segments on a split-leaf panel or indexed sheet." },
+        ClothScriptMethodDesc { name: "reset", is_command: true, summary: "Reset cloth particles to rest shape (optionally preserving torn seams)." },
+        ClothScriptMethodDesc { name: "pluck", is_command: true, summary: "Inject a smooth radial velocity impulse into unpinned cloth vertices." },
+        ClothScriptMethodDesc { name: "activate", is_command: true, summary: "Enable or pause simulation of an indexed cloth sheet." },
+        ClothScriptMethodDesc { name: "attach", is_command: true, summary: "Re-attach or relocate a named attachment group to a body, world point, socket, or bone." },
+        ClothScriptMethodDesc { name: "release", is_command: true, summary: "Release a named attachment group." },
+        ClothScriptMethodDesc { name: "setConstraint", is_command: true, summary: "Update strength, max distance, and compliance on a named attachment group." },
+        ClothScriptMethodDesc { name: "setMaterial", is_command: true, summary: "Override a bounded material property on a region or edge group." },
+        ClothScriptMethodDesc { name: "submit", is_command: true, summary: "Submit an attachment group's measured reaction force and torque to an authorized dynamic body." },
+        ClothScriptMethodDesc { name: "setDistance", is_command: true, summary: "Update the camera distance for cosmetic QualityRange LOD selection." },
+    ]
+    ClothScriptSchema { components, methods }
+}

@@ -1,0 +1,58 @@
+// Pure-Venom exact-length 48 kHz seamless audio loop cutter (`examples/programs/audio-loop.venom`, `caps: []`).
+// Validates musical grid (`beats` 1..=256, `bpm` 30..=300) or exact frame period (`192..=2_880_000`),
+// overlap/search/bridge bounds, and emits the `audio.edit` trim + correlation crossfade plan.
+
+pub const EDIT_SAMPLE_RATE: u64 = 48_000u64
+pub const MIN_PERIOD_FRAMES: u64 = 192u64
+pub const MAX_PERIOD_FRAMES: u64 = 2_880_000u64
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let cur = std.json.Cursor.new(input)
+    let asset = cur.str_or("asset", "") catch { _ => "" }
+    if asset.is_empty() {
+        return .Err("Supply the ID of a WAV asset")
+    }
+
+    let frames = cur.u64_or("frames", 0u64) catch { _ => 0u64 }
+    let beats = cur.u64_or("beats", 0u64) catch { _ => 0u64 }
+    let bpm = cur.f64_or("bpm", 0.0f64) catch { _ => 0.0f64 }
+
+    let period = frames
+    if beats > 0u64 || bpm > 0.0f64 {
+        if period > 0u64 {
+            return .Err("Use beats and bpm or an exact frame period")
+        }
+        if beats < 1u64 || beats > 256u64 {
+            return .Err("beats must be an integer in 1..256")
+        }
+        let milli = std.f64.round(bpm * 1000.0f64).to_u64()
+        if milli < 30_000u64 || milli > 300_000u64 {
+            return .Err("bpm must be 30..300 with up to three decimals")
+        }
+        let exact = beats.to_f64() * 2_880_000_000.0f64 / milli.to_f64()
+        period = std.f64.round(exact).to_u64()
+    }
+    if period < MIN_PERIOD_FRAMES || period > MAX_PERIOD_FRAMES {
+        return .Err("frames must be an integer in 192..2880000")
+    }
+
+    let half_n = period / 2u64
+    let max_overlap = if half_n < 8192u64 { half_n } else { 8192u64 }
+    let overlap = cur.u64_or("overlapFrames", 512u64) catch { _ => 512u64 }
+    if overlap < 96u64 || overlap > max_overlap {
+        return .Err("overlapFrames out of valid range")
+    }
+    let first_frame = cur.u64_or("firstFrame", overlap) catch { _ => overlap }
+    let search_frames = cur.u64_or("searchFrames", 0u64) catch { _ => 0u64 }
+    let lag_max = if overlap / 2u64 < 768u64 { overlap / 2u64 } else { 768u64 }
+    let bridge_default = if lag_max < 384u64 { lag_max } else { 384u64 }
+    let bridge_frames = cur.u64_or("bridgeFrames", bridge_default) catch { _ => bridge_default }
+
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"script\":\"examples/programs/audio-loop.venom\",\"asset\":\"${asset}\",\"sampleRate\":${EDIT_SAMPLE_RATE},")
+    out.push_str("\"periodFrames\":${period},\"firstFrame\":${first_frame},\"overlapFrames\":${overlap},\"searchFrames\":${search_frames},\"bridgeFrames\":${bridge_frames},")
+    out.push_str("\"steps\":[{\"op\":\"asset.inspect\",\"id\":\"${asset}\"},{\"op\":\"audio.edit\",\"revision\":\"handles-v1\",\"output\":\"range\"}]}")
+    .Ok(out.into_str_lossy())
+}

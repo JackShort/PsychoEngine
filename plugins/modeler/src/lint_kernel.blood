@@ -1,0 +1,2382 @@
+/// Complete pure-Blood geometric kernel for `scene.lint` (`7c0f22199` + `b79448f7d`):
+/// - Exact triangle geometry (`tri_closest`, `tri_segments`, `tri_pierce`, `tri_apart`,
+///   `tri_between`, `tri_ray`, `tri_shared_coplanar`)
+/// - Median-split BVH `CheckBody` with angle-weighted pseudonormals (Baerentzen & Aanaes 2005),
+///   curved-bore sag compensation, dual-BVH `gap`/`within`/`pairs`, and `check_depth`
+/// - `LintShape` closed-shell splitting, missing-underside closing, cavity nesting, open sheets
+/// - `lint_weigh` / `lint_close` / `lint_cross` / `lint_crossing` / `lint_swallowed`
+/// - `lint_flicker` coplanar z-fighting detector
+/// - `LintRays` accelerated scene raycaster
+/// - `lint_stand` / `lint_gap` / `lint_touches` floating & buried detector
+/// - `lint_outside` collider-vs-drawn plastic-number surface deviation (`fit.rs`)
+/// - `lint_grain` UV Jacobian texel density & stretch metric (`grain.rs`)
+/// - `lint_lamp` lamp housing occlusion & idle radius check (`lamp.rs`)
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_modeler
+
+/// Pairs of triangles one pair of things may bring together before giving up.
+pub const LINT_PAIRS: u64 = 2_000_000u64
+/// Pairs over this weight are measured sequentially to bound peak memory.
+pub const LINT_HEAVY: u64 = 100_000u64
+/// Total triangles across distinct shapes allowed in one scene lint pass.
+pub const LINT_TRIANGLES: u64 = 3_000_000u64
+
+priv const BVH_LEAF: u64 = 4u64
+priv const BVH_SHELLS: u64 = 64u64
+priv const BVH_SMOOTH: f64 = 1.05
+priv const DEPTH_PROBES: u64 = 600u64
+priv const LINT_WELD: f64 = 2.0e-5
+priv const LINT_LEVEL: f64 = 0.03
+priv const LINT_PLANE: f64 = 2.0e-4
+priv const LINT_LEAN: f64 = 0.99999
+priv const LINT_PLANES: u64 = 64u64
+pub const LINT_TOUCH: f64 = 3.0e-3
+pub const LINT_NEAR: f64 = 0.1
+priv const LINT_LOOKS: u64 = 400u64
+priv const FIT_PLACES: u64 = 1200u64
+priv const LAMP_HOUSING: f64 = 0.05
+priv const LAMP_RAYS: u64 = 200u64
+
+// ============================================================================
+// 1. Box Helpers & Exact Triangle Geometry (`check/scene.rs`, `check/tri.rs`)
+// ============================================================================
+
+@inline
+@deterministic
+priv fn dvec3_abs(v: DVec3) -> DVec3 {
+    DVec3.new(std.f64.abs(v.x), std.f64.abs(v.y), std.f64.abs(v.z))
+}
+
+@inline
+@deterministic
+priv fn dvec3_max_elem(v: DVec3) -> f64 {
+    unwrap.f64_max(unwrap.f64_max(v.x, v.y), v.z)
+}
+
+@inline
+@deterministic
+priv fn dvec3_ge_all(a: DVec3, b: DVec3) -> bool {
+    a.x >= b.x && a.y >= b.y && a.z >= b.z
+}
+
+@inline
+@deterministic
+priv fn dvec3_le_all(a: DVec3, b: DVec3) -> bool {
+    a.x <= b.x && a.y <= b.y && a.z <= b.z
+}
+
+@inline
+@deterministic
+priv fn dvec3_gt_all(a: DVec3, b: DVec3) -> bool {
+    a.x > b.x && a.y > b.y && a.z > b.z
+}
+
+@inline
+@deterministic
+priv fn dvec3_lt_all(a: DVec3, b: DVec3) -> bool {
+    a.x < b.x && a.y < b.y && a.z < b.z
+}
+
+@deterministic
+pub fn bounds_moved(b: Bounds, m: DAffine3) -> Bounds {
+    let c = m.transform_point3(b.center())
+    let h = b.size() * 0.5
+    let ex = dvec3_abs(m.x_axis) * h.x + dvec3_abs(m.y_axis) * h.y + dvec3_abs(m.z_axis) * h.z
+    Bounds { min: c - ex, max: c + ex }
+}
+
+/// Signed distance between two axis-aligned boxes: negative when they overlap on every axis.
+@deterministic
+pub fn bounds_apart(a: Bounds, b: Bounds) -> f64 {
+    let d = dvec3_max(a.min - b.max, b.min - a.max)
+    let most = dvec3_max_elem(d)
+    if most <= 0.0 {
+        most
+    } else {
+        DVec3.length(dvec3_max(d, DVec3.ZERO))
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TriFeature {
+    Face
+    Edge(u8)
+    Corner(u8)
+}
+
+/// Closest point on triangle `(a, b, c)` to `p` and which feature owns it (Ericson 5.1.5).
+@deterministic
+pub fn tri_closest(p: DVec3, tri: [DVec3; 3]) -> (DVec3, TriFeature) {
+    let a = tri[0u64]; let b = tri[1u64]; let c = tri[2u64]
+    let ab = b - a; let ac = c - a; let ap = p - a
+    let d1 = DVec3.dot(ab, ap); let d2 = DVec3.dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (a, .Corner(0u8)) }
+    let bp = p - b
+    let d3 = DVec3.dot(ab, bp); let d4 = DVec3.dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return (b, .Corner(1u8)) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return (a + ab * (d1 / (d1 - d3)), .Edge(0u8))
+    }
+    let cp = p - c
+    let d5 = DVec3.dot(ab, cp); let d6 = DVec3.dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return (c, .Corner(2u8)) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return (a + ac * (d2 / (d2 - d6)), .Edge(2u8))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return (b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6))), .Edge(1u8))
+    }
+    let sum = va + vb + vc
+    if sum <= 0.0 { return (a, .Corner(0u8)) }
+    (a + ab * (vb / sum) + ac * (vc / sum), .Face)
+}
+
+/// Closest points of two 3D line segments (Ericson 5.1.9).
+@deterministic
+pub fn tri_segments(p1: DVec3, q1: DVec3, p2: DVec3, q2: DVec3) -> (DVec3, DVec3) {
+    let d1 = q1 - p1; let d2 = q2 - p2; let r = p1 - p2
+    let a = DVec3.length_sq(d1); let e = DVec3.length_sq(d2); let f = DVec3.dot(d2, r)
+    if a <= 1.0e-30 && e <= 1.0e-30 { return (p1, p2) }
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= 1.0e-30 {
+        s = 0.0
+        t = unwrap.f64_clamp(f / e, 0.0, 1.0)
+    } else {
+        let c = DVec3.dot(d1, r)
+        if e <= 1.0e-30 {
+            t = 0.0
+            s = unwrap.f64_clamp(-c / a, 0.0, 1.0)
+        } else {
+            let b = DVec3.dot(d1, d2)
+            let denom = a * e - b * b
+            let s0: f64 = if denom > 1.0e-14 * a * e { unwrap.f64_clamp((b * f - c * e) / denom, 0.0, 1.0) } else { 0.0 }
+            let t0: f64 = (b * s0 + f) / e
+            if t0 < 0.0 {
+                t0 = 0.0
+                s0 = unwrap.f64_clamp(-c / a, 0.0, 1.0)
+            } else if t0 > 1.0 {
+                t0 = 1.0
+                s0 = unwrap.f64_clamp((b - c) / a, 0.0, 1.0)
+            }
+            s = s0
+            t = t0
+        }
+    }
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+/// Fraction along segment `[p, q]` where it pierces `tri` (with normal `normal`),
+/// returning `.None` if either endpoint lies within `slack` of the plane.
+@deterministic
+pub fn tri_pierce(p: DVec3, q: DVec3, tri: [DVec3; 3], normal: DVec3, slack: f64) -> Option<f64> {
+    let dp = DVec3.dot(p - tri[0u64], normal)
+    let dq = DVec3.dot(q - tri[0u64], normal)
+    if std.f64.abs(dp) <= slack || std.f64.abs(dq) <= slack || (dp > 0.0) == (dq > 0.0) {
+        return .None
+    }
+    let t = dp / (dp - dq)
+    let x = p + (q - p) * t
+    for k in 0u64..3u64 {
+        let a = tri[k]; let b = tri[(k + 1u64) % 3u64]
+        let side = DVec3.dot(DVec3.cross(b - a, x - a), normal)
+        if side < -1.0e-9 * DVec3.length(b - a) { return .None }
+    }
+    .Some(t)
+}
+
+/// Lower bound on distance between two triangles using separating planes and AABBs.
+@deterministic
+pub fn tri_apart(a: [DVec3; 3], b: [DVec3; 3], na: DVec3, nb: DVec3) -> f64 {
+    let side = |t: [DVec3; 3], o: DVec3, n: DVec3| -> f64 {
+        let d0 = DVec3.dot(t[0u64] - o, n)
+        let d1 = DVec3.dot(t[1u64] - o, n)
+        let d2 = DVec3.dot(t[2u64] - o, n)
+        let mn = unwrap.f64_min(unwrap.f64_min(d0, d1), d2)
+        let mx = unwrap.f64_max(unwrap.f64_max(d0, d1), d2)
+        unwrap.f64_max(mn, -mx)
+    }
+    let low = dvec3_min(dvec3_min(a[0u64], a[1u64]), a[2u64])
+    let high = dvec3_max(dvec3_max(a[0u64], a[1u64]), a[2u64])
+    let from = dvec3_min(dvec3_min(b[0u64], b[1u64]), b[2u64])
+    let to = dvec3_max(dvec3_max(b[0u64], b[1u64]), b[2u64])
+    let boxes = DVec3.length(dvec3_max(dvec3_max(from - high, low - to), DVec3.ZERO))
+    unwrap.f64_max(unwrap.f64_max(side(b, a[0u64], na), side(a, b[0u64], nb)), boxes) - 1.0e-12
+}
+
+/// Exact minimum distance between two 3D triangles and the realizing points `(dist, on_a, on_b)`.
+@deterministic
+pub fn tri_between(a: [DVec3; 3], b: [DVec3; 3], na: DVec3, nb: DVec3) -> (f64, DVec3, DVec3) {
+    let best_d2 = unwrap.F64_POS_INF
+    let best_p = a[0u64]
+    let best_q = b[0u64]
+    for i in 0u64..3u64 {
+        let p = a[i]
+        let (q, _) = tri_closest(p, b)
+        let d2 = unwrap.dvec3_distance_squared(p, q)
+        if d2 < best_d2 { best_d2 = d2; best_p = p; best_q = q }
+    }
+    for i in 0u64..3u64 {
+        let q = b[i]
+        let (p, _) = tri_closest(q, a)
+        let d2 = unwrap.dvec3_distance_squared(p, q)
+        if d2 < best_d2 { best_d2 = d2; best_p = p; best_q = q }
+    }
+    for i in 0u64..3u64 {
+        let a0 = a[i]; let a1 = a[(i + 1u64) % 3u64]
+        for j in 0u64..3u64 {
+            let b0 = b[j]; let b1 = b[(j + 1u64) % 3u64]
+            let (p, q) = tri_segments(a0, a1, b0, b1)
+            let d2 = unwrap.dvec3_distance_squared(p, q)
+            if d2 < best_d2 { best_d2 = d2; best_p = p; best_q = q }
+        }
+    }
+    if best_d2 > 0.0 {
+        for k in 0u64..3u64 {
+            let p0 = a[k]; let q0 = a[(k + 1u64) % 3u64]
+            if tri_pierce(p0, q0, b, nb, 0.0) is .Some(t) {
+                let x = p0 + (q0 - p0) * t
+                return (0.0, x, x)
+            }
+            let p1 = b[k]; let q1 = b[(k + 1u64) % 3u64]
+            if tri_pierce(p1, q1, a, na, 0.0) is .Some(t) {
+                let x = p1 + (q1 - p1) * t
+                return (0.0, x, x)
+            }
+        }
+    }
+    (std.f64.sqrt(best_d2), best_p, best_q)
+}
+
+/// Two-sided Möller-Trumbore ray-triangle intersection returning signed ray parameter `t`.
+@deterministic
+pub fn tri_ray(origin: DVec3, direction: DVec3, tri: [DVec3; 3]) -> Option<f64> {
+    let e1 = tri[1u64] - tri[0u64]
+    let e2 = tri[2u64] - tri[0u64]
+    let p = DVec3.cross(direction, e2)
+    let det = DVec3.dot(e1, p)
+    if std.f64.abs(det) < 1.0e-18 { return .None }
+    let s = origin - tri[0u64]
+    let u = DVec3.dot(s, p) / det
+    let q = DVec3.cross(s, e1)
+    let v = DVec3.dot(direction, q) / det
+    let slack = 1.0e-9
+    if u >= -slack && v >= -slack && u + v <= 1.0 + slack {
+        .Some(DVec3.dot(e2, q) / det)
+    } else {
+        .None
+    }
+}
+
+/// Shared area and centroid of two triangles lying in one plane with normal `n` (`flicker.rs::shared`).
+@deterministic
+pub fn tri_shared_coplanar(s: [DVec3; 3], t: [DVec3; 3], n: DVec3) -> Option<(f64, DVec3)> {
+    let piece = Vec.with_capacity<DVec3>(8u64)
+    piece.push(t[0u64]); piece.push(t[1u64]); piece.push(t[2u64])
+    for k in 0u64..3u64 {
+        let a = s[k]; let b = s[(k + 1u64) % 3u64]
+        let edge = b - a
+        let pn = piece.len()
+        let next = Vec.with_capacity<DVec3>(pn + 1u64)
+        for i in 0u64..pn {
+            let p = piece[i]
+            let q = piece[(i + 1u64) % pn]
+            let d = DVec3.dot(DVec3.cross(edge, p - a), n)
+            let e = DVec3.dot(DVec3.cross(edge, q - a), n)
+            if d >= 0.0 { next.push(p) }
+            if (d > 0.0 && e < 0.0) || (d < 0.0 && e > 0.0) {
+                next.push(DVec3.lerp(p, q, d / (d - e)))
+            }
+        }
+        piece = move next
+        if piece.len() < 3u64 { return .None }
+    }
+    let area = 0.0
+    let p0 = piece[0u64]
+    for i in 1u64..(piece.len() - 1u64) {
+        area += DVec3.dot(DVec3.cross(piece[i] - p0, piece[i + 1u64] - p0), n) * 0.5
+    }
+    if area > 1.0e-9 {
+        let sum = DVec3.ZERO
+        for i in 0u64..piece.len() { sum = sum + piece[i] }
+        .Some((area, sum / piece.len().to_f64()))
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// 2. `CheckBody` Median-Split BVH (`check/body.rs`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct BvhNode {
+    pub center: DVec3
+    pub half: DVec3
+    pub first: u32
+    pub count: u32
+    pub shell: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CheckNear {
+    /// Negative inside.
+    pub signed: f64
+    pub point: DVec3
+    pub triangle: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CheckGap {
+    pub distance: f64
+    pub from: DVec3
+    pub to: DVec3
+    pub triangles: [u32; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct CheckHit {
+    pub distance: f64
+    pub triangle: u32
+}
+
+pub struct CheckBody {
+    pub points: Vec<DVec3>
+    pub triangles: Vec<[u32; 3]>
+    pub normals: Vec<DVec3>
+    pub nodes: Vec<BvhNode>
+    pub order: Vec<u32>
+    pub face_corners: Vec<[DVec3; 3]>
+    pub face_normals: Vec<DVec3>
+    pub shell: Vec<u32>
+    pub shells: u64
+    pub sag: Vec<f64>
+    pub closed: bool
+    pub twins: Vec<[u32; 3]>
+    pub cores: Vec<DVec3>
+    pub heads: Vec<u32>
+    pub corner_normals: Vec<DVec3>
+    pub edge_normals: Vec<[DVec3; 3]>
+    pub starts: Vec<u32>
+    pub links: Vec<u32>
+}
+
+pub fn CheckBody.empty() -> CheckBody {
+    CheckBody {
+        points: Vec.new<DVec3>(), triangles: Vec.new<[u32; 3]>(), normals: Vec.new<DVec3>(),
+        nodes: Vec.new<BvhNode>(), order: Vec.new<u32>(),
+        face_corners: Vec.new<[DVec3; 3]>(), face_normals: Vec.new<DVec3>(),
+        shell: Vec.new<u32>(), shells: 0u64, sag: Vec.new<f64>(), closed: false,
+        twins: Vec.new<[u32; 3]>(), cores: Vec.new<DVec3>(), heads: Vec.new<u32>(),
+        corner_normals: Vec.new<DVec3>(), edge_normals: Vec.new<[DVec3; 3]>(),
+        starts: Vec.new<u32>(), links: Vec.new<u32>(),
+    }
+}
+
+pub fn CheckBody.clone_body(b: CheckBody) -> CheckBody {
+    let cp_pts = Vec.with_capacity<DVec3>(b.points.len()); for i in 0u64..b.points.len() { cp_pts.push(b.points[i]) }
+    let cp_tris = Vec.with_capacity<[u32; 3]>(b.triangles.len()); for i in 0u64..b.triangles.len() { cp_tris.push(b.triangles[i]) }
+    let cp_nrm = Vec.with_capacity<DVec3>(b.normals.len()); for i in 0u64..b.normals.len() { cp_nrm.push(b.normals[i]) }
+    let cp_nd = Vec.with_capacity<BvhNode>(b.nodes.len()); for i in 0u64..b.nodes.len() { cp_nd.push(b.nodes[i]) }
+    let cp_ord = Vec.with_capacity<u32>(b.order.len()); for i in 0u64..b.order.len() { cp_ord.push(b.order[i]) }
+    let cp_fc = Vec.with_capacity<[DVec3; 3]>(b.face_corners.len()); for i in 0u64..b.face_corners.len() { cp_fc.push(b.face_corners[i]) }
+    let cp_fn = Vec.with_capacity<DVec3>(b.face_normals.len()); for i in 0u64..b.face_normals.len() { cp_fn.push(b.face_normals[i]) }
+    let cp_sh = Vec.with_capacity<u32>(b.shell.len()); for i in 0u64..b.shell.len() { cp_sh.push(b.shell[i]) }
+    let cp_sg = Vec.with_capacity<f64>(b.sag.len()); for i in 0u64..b.sag.len() { cp_sg.push(b.sag[i]) }
+    let cp_tw = Vec.with_capacity<[u32; 3]>(b.twins.len()); for i in 0u64..b.twins.len() { cp_tw.push(b.twins[i]) }
+    let cp_cr = Vec.with_capacity<DVec3>(b.cores.len()); for i in 0u64..b.cores.len() { cp_cr.push(b.cores[i]) }
+    let cp_hd = Vec.with_capacity<u32>(b.heads.len()); for i in 0u64..b.heads.len() { cp_hd.push(b.heads[i]) }
+    let cp_cn = Vec.with_capacity<DVec3>(b.corner_normals.len()); for i in 0u64..b.corner_normals.len() { cp_cn.push(b.corner_normals[i]) }
+    let cp_en = Vec.with_capacity<[DVec3; 3]>(b.edge_normals.len()); for i in 0u64..b.edge_normals.len() { cp_en.push(b.edge_normals[i]) }
+    let cp_st = Vec.with_capacity<u32>(b.starts.len()); for i in 0u64..b.starts.len() { cp_st.push(b.starts[i]) }
+    let cp_lk = Vec.with_capacity<u32>(b.links.len()); for i in 0u64..b.links.len() { cp_lk.push(b.links[i]) }
+    CheckBody {
+        points: move cp_pts, triangles: move cp_tris, normals: move cp_nrm,
+        nodes: move cp_nd, order: move cp_ord,
+        face_corners: move cp_fc, face_normals: move cp_fn,
+        shell: move cp_sh, shells: b.shells, sag: move cp_sg, closed: b.closed,
+        twins: move cp_tw, cores: move cp_cr, heads: move cp_hd,
+        corner_normals: move cp_cn, edge_normals: move cp_en,
+        starts: move cp_st, links: move cp_lk,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct TwinEdgeRec {
+    pub lo: u32
+    pub hi: u32
+    pub rev: bool
+    pub half: u32
+}
+
+@deterministic
+priv fn compute_twins(solid: Solid) -> Vec<[u32; 3]> {
+    let n = solid.triangles.len()
+    let es = Vec.with_capacity<TwinEdgeRec>(n * 3u64)
+    for t in 0u64..n {
+        let c = solid.triangles[t]
+        for k in 0u64..3u64 {
+            let a = c[k]; let b = c[(k + 1u64) % 3u64]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            es.push(TwinEdgeRec { lo, hi, rev: a > b, half: (t * 3u64 + k).to_u32() })
+        }
+    }
+    es.sort_by(|x: TwinEdgeRec, y: TwinEdgeRec| -> Ordering {
+        match unwrap.u32_cmp(x.lo, y.lo) {
+            .Equal => match unwrap.u32_cmp(x.hi, y.hi) {
+                .Equal => unwrap.u32_cmp(x.half, y.half)
+                o => o
+            }
+            o => o
+        }
+    })
+    let out = Vec.filled<[u32; 3]>(n, [unwrap.NONE_U32, unwrap.NONE_U32, unwrap.NONE_U32])
+    let i: u64 = 0u64
+    let m = es.len()
+    while i < m {
+        let j = i + 1u64
+        while j < m && es[j].lo == es[i].lo && es[j].hi == es[i].hi { j += 1u64 }
+        if j - i == 2u64 && es[i].rev != es[i + 1u64].rev {
+            let ha = es[i].half; let hb = es[i + 1u64].half
+            out[(ha / 3u32).to_u64()][(ha % 3u32).to_u64()] = hb / 3u32
+            out[(hb / 3u32).to_u64()][(hb % 3u32).to_u64()] = ha / 3u32
+        }
+        i = j
+    }
+    out
+}
+
+@deterministic
+priv fn axis_val(v: DVec3, axis: u64) -> f64 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+@deterministic
+priv fn bvh_key_less(boxes_lo: [DVec3], boxes_hi: [DVec3], axis: u64, a: u32, b: u32) -> bool {
+    let ca = axis_val(boxes_lo[a.to_u64()], axis) + axis_val(boxes_hi[a.to_u64()], axis)
+    let cb = axis_val(boxes_lo[b.to_u64()], axis) + axis_val(boxes_hi[b.to_u64()], axis)
+    if ca < cb { true } else if ca > cb { false } else { a < b }
+}
+
+/// Deterministic in-place Floyd-Rivest / Hoare quickselect placing the `nth` smallest element
+/// in `order[start..end]` at index `start + nth`.
+@deterministic
+priv fn bvh_select_nth(mut order: Vec<u32>, start: u64, end: u64, target: u64, boxes_lo: [DVec3], boxes_hi: [DVec3], axis: u64) {
+    let lo = start
+    let hi = end - 1u64
+    while lo < hi {
+        // Median-of-three pivot
+        let mid = lo + (hi - lo) / 2u64
+        if bvh_key_less(boxes_lo, boxes_hi, axis, order[mid], order[lo]) { order.swap(lo, mid) }
+        if bvh_key_less(boxes_lo, boxes_hi, axis, order[hi], order[lo]) { order.swap(lo, hi) }
+        if bvh_key_less(boxes_lo, boxes_hi, axis, order[hi], order[mid]) { order.swap(mid, hi) }
+        let pivot = order[mid]
+        order.swap(mid, hi)
+        let store = lo
+        let i = lo
+        while i < hi {
+            if bvh_key_less(boxes_lo, boxes_hi, axis, order[i], pivot) {
+                order.swap(i, store)
+                store += 1u64
+            }
+            i += 1u64
+        }
+        order.swap(store, hi)
+        if store == target { return }
+        else if target < store { hi = store - 1u64 }
+        else { lo = store + 1u64 }
+    }
+}
+
+@deterministic
+priv fn bvh_build_split(
+    mut nodes: Vec<BvhNode>,
+    mut order: Vec<u32>,
+    shell: [u32],
+    boxes_lo: [DVec3],
+    boxes_hi: [DVec3],
+    start: u64,
+    len: u64,
+) {
+    let lo = DVec3.new(unwrap.F64_POS_INF, unwrap.F64_POS_INF, unwrap.F64_POS_INF)
+    let hi = DVec3.new(unwrap.F64_NEG_INF, unwrap.F64_NEG_INF, unwrap.F64_NEG_INF)
+    let near = lo
+    let far = hi
+    let first_sh = shell[order[start].to_u64()]
+    let one_sh = true
+    for k in start..(start + len) {
+        let t = order[k].to_u64()
+        let a = boxes_lo[t]; let b = boxes_hi[t]
+        lo = dvec3_min(lo, a)
+        hi = dvec3_max(hi, b)
+        let c = a + b
+        near = dvec3_min(near, c)
+        far = dvec3_max(far, c)
+        if shell[t] != first_sh { one_sh = false }
+    }
+    let at = nodes.len()
+    let half_raw = (hi - lo) * 0.5 * (1.0 + 1.0e-12)
+    nodes.push(BvhNode {
+        center: (lo + hi) * 0.5
+        half: DVec3.new(half_raw.x + 1.0e-15, half_raw.y + 1.0e-15, half_raw.z + 1.0e-15)
+        first: start.to_u32()
+        count: len.to_u32()
+        shell: if one_sh { first_sh } else { unwrap.NONE_U32 }
+    })
+    if len <= BVH_LEAF { return }
+    let spread = far - near
+    let axis: u64 = if spread.y > spread.x && spread.y >= spread.z { 1u64 } else if spread.z > spread.x { 2u64 } else { 0u64 }
+    let mid_off = len / 2u64
+    bvh_select_nth(mut order, start, start + len, start + mid_off, boxes_lo, boxes_hi, axis)
+    bvh_build_split(mut nodes, mut order, shell, boxes_lo, boxes_hi, start, mid_off)
+    nodes[at].first = nodes.len().to_u32()
+    nodes[at].count = 0u32
+    bvh_build_split(mut nodes, mut order, shell, boxes_lo, boxes_hi, start + mid_off, len - mid_off)
+}
+
+@deterministic
+pub fn CheckBody.new(solid: Solid) -> CheckBody {
+    let n = solid.triangles.len()
+    let np = solid.points.len()
+    let pts = Vec.with_capacity<DVec3>(np)
+    for i in 0u64..np { pts.push(solid.points[i]) }
+    let tris = Vec.with_capacity<[u32; 3]>(n)
+    let normals = Vec.with_capacity<DVec3>(n)
+    let order = Vec.with_capacity<u32>(n)
+    for t in 0u64..n {
+        tris.push(solid.triangles[t])
+        normals.push(solid.normal(t))
+        order.push(t.to_u32())
+    }
+    let shell_arr = Vec.filled<u32>(n, 0u32)
+    let sh_lists = solid.shells()
+    for si in 0u64..sh_lists.len() {
+        let list = sh_lists[si].view_of()
+        for k in 0u64..list.len() { shell_arr[list[k].to_u64()] = si.to_u32() }
+    }
+    let twins = compute_twins(solid)
+    let closed = n > 0u64
+    if closed {
+        for t in 0u64..n {
+            if twins[t][0u64] == unwrap.NONE_U32 || twins[t][1u64] == unwrap.NONE_U32 || twins[t][2u64] == unwrap.NONE_U32 {
+                closed = false
+                break
+            }
+        }
+    }
+
+    // Angle-weighted vertex & edge pseudonormals + curved-bore sag
+    let corner_normals = Vec.filled<DVec3>(np, DVec3.ZERO)
+    let edge_normals = Vec.filled<[DVec3; 3]>(n, [DVec3.ZERO, DVec3.ZERO, DVec3.ZERO])
+    let sag = Vec.filled<f64>(n, 0.0)
+    for t in 0u64..n {
+        let tri = tris[t]
+        let c0 = pts[tri[0u64].to_u64()]; let c1 = pts[tri[1u64].to_u64()]; let c2 = pts[tri[2u64].to_u64()]
+        let corners: [DVec3; 3] = [c0, c1, c2]
+        let owner = solid.owner[t]
+        let kind = solid.surfaces[owner.to_u64()].kind
+        let nt = normals[t]
+        for k in 0u64..3u64 {
+            let p = corners[k]; let q = corners[(k + 1u64) % 3u64]; let r = corners[(k + 2u64) % 3u64]
+            let u = q - p; let v = r - p
+            let angle = std.f64.atan2(DVec3.length(DVec3.cross(u, v)), DVec3.dot(u, v))
+            let vi = tri[k].to_u64()
+            corner_normals[vi] = corner_normals[vi] + nt * angle
+            edge_normals[t][k] = nt
+            let tw = twins[t][k]
+            if tw == unwrap.NONE_U32 { continue }
+            let other = normals[tw.to_u64()]
+            edge_normals[t][k] = nt + other
+            if kind == unwrap.SurfaceKind.Flat || solid.owner[tw.to_u64()] != owner { continue }
+            let bend = DVec3.cross(nt, other)
+            let turn = std.f64.atan2(DVec3.length(bend), DVec3.dot(nt, other))
+            if turn > BVH_SMOOTH || turn < 1.0e-6 { continue }
+            let ulen2 = DVec3.length_sq(u)
+            let v_rej = if ulen2 > 1.0e-30 { v - u * (DVec3.dot(v, u) / ulen2) } else { v }
+            let width = DVec3.length(v_rej)
+            let s_val = width * 0.5 * std.f64.tan(turn * 0.25)
+            let signed = if DVec3.dot(bend, u) >= 0.0 { s_val } else { -s_val }
+            if std.f64.abs(signed) > std.f64.abs(sag[t]) { sag[t] = signed }
+        }
+    }
+
+    // Build point adjacency CSR (`starts`, `links`)
+    let adj_pairs = Vec.with_capacity<u64>(n * 6u64)
+    for t in 0u64..n {
+        let tri = tris[t]
+        let a = tri[0u64].to_u64(); let b = tri[1u64].to_u64(); let c = tri[2u64].to_u64()
+        adj_pairs.push((a << 32u64) | b); adj_pairs.push((b << 32u64) | a)
+        adj_pairs.push((b << 32u64) | c); adj_pairs.push((c << 32u64) | b)
+        adj_pairs.push((c << 32u64) | a); adj_pairs.push((a << 32u64) | c)
+    }
+    adj_pairs.sort_by(|x: u64, y: u64| -> Ordering { unwrap.u64_cmp(x, y) })
+    let starts = Vec.filled<u32>(np + 1u64, 0u32)
+    let links = Vec.with_capacity<u32>(adj_pairs.len())
+    for i in 0u64..adj_pairs.len() {
+        if i > 0u64 && adj_pairs[i] == adj_pairs[i - 1u64] { continue }
+        let a = adj_pairs[i] >> 32u64
+        let b = (adj_pairs[i] & 0xffff_ffffu64).to_u32()
+        starts[a + 1u64] = starts[a + 1u64] + 1u32
+        links.push(b)
+    }
+    for i in 0u64..np { starts[i + 1u64] = starts[i + 1u64] + starts[i] }
+
+    // Build BVH
+    let nodes = Vec.with_capacity<BvhNode>(n)
+    let face_corners = Vec.with_capacity<[DVec3; 3]>(n)
+    let face_normals = Vec.with_capacity<DVec3>(n)
+    if n > 0u64 {
+        let boxes_lo = Vec.with_capacity<DVec3>(n)
+        let boxes_hi = Vec.with_capacity<DVec3>(n)
+        for t in 0u64..n {
+            let tri = tris[t]
+            let a = pts[tri[0u64].to_u64()]; let b = pts[tri[1u64].to_u64()]; let c = pts[tri[2u64].to_u64()]
+            boxes_lo.push(dvec3_min(dvec3_min(a, b), c))
+            boxes_hi.push(dvec3_max(dvec3_max(a, b), c))
+        }
+        bvh_build_split(mut nodes, mut order, shell_arr.view_of(), boxes_lo.view_of(), boxes_hi.view_of(), 0u64, n)
+        for k in 0u64..n {
+            let t = order[k].to_u64()
+            let tri = tris[t]
+            face_corners.push([pts[tri[0u64].to_u64()], pts[tri[1u64].to_u64()], pts[tri[2u64].to_u64()]])
+            face_normals.push(normals[t])
+        }
+    }
+
+    let body = CheckBody {
+        points: move pts, triangles: move tris, normals: move normals,
+        nodes: move nodes, order: move order,
+        face_corners: move face_corners, face_normals: move face_normals,
+        shell: move shell_arr, shells: sh_lists.len(), sag: move sag, closed,
+        twins: move twins, cores: Vec.new<DVec3>(), heads: Vec.new<u32>(),
+        corner_normals: move corner_normals, edge_normals: move edge_normals,
+        starts: move starts, links: move links,
+    }
+    // Mark shell heads & interior core probes
+    let seen: u32 = 0u32
+    for t in 0u64..n {
+        if body.shell[t] != seen || seen.to_u64() >= BVH_SHELLS { continue }
+        seen += 1u32
+        body.heads.push(body.triangles[t][0u64])
+        let c = body.corners(t.to_u32())
+        let from = (c[0u64] + c[1u64] + c[2u64]) / 3.0
+        let inward = -body.normals[t]
+        if body.ray(from, inward, 1.0e-9, unwrap.F64_POS_INF) is .Some(hit) {
+            body.cores.push(from + inward * (hit.distance * 0.5))
+        }
+    }
+    body
+}
+
+@inline
+@deterministic
+pub fn CheckBody.corners(b: CheckBody, t: u32) -> [DVec3; 3] {
+    let tri = b.triangles[t.to_u64()]
+    [b.points[tri[0u64].to_u64()], b.points[tri[1u64].to_u64()], b.points[tri[2u64].to_u64()]]
+}
+
+@inline
+@deterministic
+pub fn CheckBody.is_empty(b: CheckBody) -> bool {
+    b.nodes.is_empty()
+}
+
+@inline
+@deterministic
+pub fn CheckBody.bounds(b: CheckBody) -> Option<Bounds> {
+    if b.nodes.is_empty() { return .None }
+    let n = b.nodes[0u64]
+    .Some(Bounds { min: n.center - n.half, max: n.center + n.half })
+}
+
+@inline
+@deterministic
+pub fn CheckBody.chord(b: CheckBody, triangle: u32, edge: u64) -> f64 {
+    let own = unwrap.f64_min(b.sag[triangle.to_u64()], 0.0)
+    let tw = b.twins[triangle.to_u64()][edge]
+    if tw != unwrap.NONE_U32 && tw.to_u64() < b.sag.len() {
+        unwrap.f64_min(own, b.sag[tw.to_u64()])
+    } else {
+        own
+    }
+}
+
+@inline
+@deterministic
+priv fn body_before(b: CheckBody, p: DVec3, q: DVec3, feature: TriFeature, t: u32) -> bool {
+    let n = match feature {
+        .Face => b.normals[t.to_u64()]
+        .Edge(k) => b.edge_normals[t.to_u64()][k.to_u64()]
+        .Corner(k) => b.corner_normals[b.triangles[t.to_u64()][k.to_u64()].to_u64()]
+    }
+    DVec3.dot(p - q, n) >= 0.0
+}
+
+/// Nearest surface point within `limit`, signed negative inside via angle-weighted pseudonormals.
+@deterministic
+pub fn CheckBody.nearest(b: CheckBody, p: DVec3, limit: f64) -> Option<CheckNear> {
+    if b.nodes.is_empty() { return .None }
+    let best = limit * limit
+    let has_found = false
+    let found_q = DVec3.ZERO
+    let found_feat = TriFeature.Face
+    let found_t: u32 = 0u32
+
+    let node_d2 = |idx: u32| -> f64 {
+        let nd = b.nodes[idx.to_u64()]
+        let v = dvec3_max(dvec3_abs(p - nd.center) - nd.half, DVec3.ZERO)
+        DVec3.length_sq(v)
+    }
+
+    let stack_i = Vec.with_capacity<u32>(48u64)
+    let stack_d = Vec.with_capacity<f64>(48u64)
+    stack_i.push(0u32); stack_d.push(0.0)
+
+    while !stack_i.is_empty() {
+        let i = stack_i.pop() catch { NotFound {} => break }
+        let bound = stack_d.pop() catch { NotFound {} => break }
+        if bound > best { continue }
+        let nd = b.nodes[i.to_u64()]
+        if nd.count == 0u32 {
+            let ca = i + 1u32
+            let cb = nd.first
+            let da = node_d2(ca)
+            let db = node_d2(cb)
+            if db < da {
+                if da <= best { stack_i.push(ca); stack_d.push(da) }
+                stack_i.push(cb); stack_d.push(db)
+            } else {
+                if db <= best { stack_i.push(cb); stack_d.push(db) }
+                stack_i.push(ca); stack_d.push(da)
+            }
+            continue
+        }
+        let s0 = nd.first.to_u64()
+        let s1 = s0 + nd.count.to_u64()
+        for slot in s0..s1 {
+            let corners = b.face_corners[slot]
+            let fnrm = b.face_normals[slot]
+            let above = std.f64.abs(DVec3.dot(p - corners[0u64], fnrm)) - 1.0e-12
+            if above > 0.0 && above * above > best * (1.0 + 1.0e-9) { continue }
+            let t = b.order[slot]
+            let (q, feat) = tri_closest(p, corners)
+            let d = unwrap.dvec3_distance_squared(p, q)
+            if d < best || (!has_found && d <= best) {
+                best = d
+                has_found = true
+                found_q = q; found_feat = feat; found_t = t
+            } else if has_found && d <= best * (1.0 + 1.0e-12)
+                && b.shell[found_t.to_u64()] != b.shell[t.to_u64()]
+                && body_before(b, p, found_q, found_feat, found_t)
+                && !body_before(b, p, q, feat, t)
+            {
+                found_q = q; found_feat = feat; found_t = t
+            }
+        }
+    }
+    if !has_found { return .None }
+    let dist = std.f64.sqrt(best)
+    let signed = if body_before(b, p, found_q, found_feat, found_t) { dist } else { -dist }
+    .Some(CheckNear { signed, point: found_q, triangle: found_t })
+}
+
+/// First triangle hit along ray `(origin, direction)` in `[from, to)`.
+@deterministic
+pub fn CheckBody.ray(b: CheckBody, origin: DVec3, direction: DVec3, from: f64, to: f64) -> Option<CheckHit> {
+    if b.nodes.is_empty() { return .None }
+    let best_d = to
+    let best_t: u32 = unwrap.NONE_U32
+    let ix = 1.0 / direction.x
+    let iy = 1.0 / direction.y
+    let iz = 1.0 / direction.z
+    let stack = Vec.with_capacity<u32>(48u64)
+    stack.push(0u32)
+    while !stack.is_empty() {
+        let i = stack.pop() catch { NotFound {} => break }
+        let nd = b.nodes[i.to_u64()]
+        let ax = (nd.center.x - nd.half.x - origin.x) * ix
+        let bx = (nd.center.x + nd.half.x - origin.x) * ix
+        let ay = (nd.center.y - nd.half.y - origin.y) * iy
+        let by = (nd.center.y + nd.half.y - origin.y) * iy
+        let az = (nd.center.z - nd.half.z - origin.z) * iz
+        let bz = (nd.center.z + nd.half.z - origin.z) * iz
+        // NaN-discarding slab min/max (matches Rust `f64::min`/`f64::max` when ray lies on slab face!)
+        let min_f = |u: f64, v: f64| -> f64 { if std.f64.is_nan(u) { v } else if std.f64.is_nan(v) { u } else if u < v { u } else { v } }
+        let max_f = |u: f64, v: f64| -> f64 { if std.f64.is_nan(u) { v } else if std.f64.is_nan(v) { u } else if u > v { u } else { v } }
+        let enter = max_f(max_f(min_f(ax, bx), min_f(ay, by)), min_f(az, bz))
+        let leave = min_f(min_f(max_f(ax, bx), max_f(ay, by)), max_f(az, bz))
+        if enter > leave * (1.0 + 1.0e-12) + 1.0e-12 || leave < from || enter > best_d { continue }
+        if nd.count > 0u32 {
+            let s0 = nd.first.to_u64()
+            let s1 = s0 + nd.count.to_u64()
+            for slot in s0..s1 {
+                let t = b.order[slot]
+                if tri_ray(origin, direction, b.face_corners[slot]) is .Some(d) {
+                    if d >= from && d < best_d {
+                        best_d = d
+                        best_t = t
+                    }
+                }
+            }
+        } else {
+            stack.push(nd.first)
+            stack.push(i + 1u32)
+        }
+    }
+    if best_t != unwrap.NONE_U32 { .Some(CheckHit { distance: best_d, triangle: best_t }) } else { .None }
+}
+
+priv struct BoxPairs {
+    pub place: DAffine3
+    pub sx: DVec3
+    pub sy: DVec3
+    pub sz: DVec3
+}
+
+@inline
+@deterministic
+priv fn BoxPairs.new(place: DAffine3) -> BoxPairs {
+    BoxPairs { place: place.clone(), sx: dvec3_abs(place.x_axis), sy: dvec3_abs(place.y_axis), sz: dvec3_abs(place.z_axis) }
+}
+
+@inline
+@deterministic
+priv fn BoxPairs.slack(bp: BoxPairs, a: BvhNode, b: BvhNode) -> DVec3 {
+    let spread_h = bp.sx * b.half.x + bp.sy * b.half.y + bp.sz * b.half.z
+    dvec3_abs(bp.place.transform_point3(b.center) - a.center) - a.half - spread_h
+}
+
+@inline
+@deterministic
+priv fn BoxPairs.meets(bp: BoxPairs, a: BvhNode, b: BvhNode, reach: f64) -> bool {
+    dvec3_max_elem(bp.slack(a, b)) <= reach
+}
+
+@inline
+@deterministic
+priv fn BoxPairs.apart(bp: BoxPairs, a: BvhNode, b: BvhNode) -> f64 {
+    DVec3.length(dvec3_max(bp.slack(a, b), DVec3.ZERO))
+}
+
+@inline
+@deterministic
+priv fn dual_children(a: CheckBody, i: u32, b: CheckBody, j: u32) -> [(u32, u32); 2] {
+    let m = a.nodes[i.to_u64()]
+    let n = b.nodes[j.to_u64()]
+    if n.count > 0u32 || (m.count == 0u32 && dvec3_max_elem(m.half) >= dvec3_max_elem(n.half)) {
+        [(m.first, j), (i + 1u32, j)]
+    } else {
+        [(i, n.first), (i, j + 1u32)]
+    }
+}
+
+@deterministic
+priv fn body_approach(a: CheckBody, b: CheckBody, place: DAffine3, limit: f64, any: bool) -> Option<CheckGap> {
+    if a.nodes.is_empty() || b.nodes.is_empty() { return .None }
+    let best: Option<CheckGap> = .None
+    let bound = limit
+    let bp = BoxPairs.new(place)
+    let st_d = Vec.with_capacity<f64>(64u64)
+    let st_i = Vec.with_capacity<u32>(64u64)
+    let st_j = Vec.with_capacity<u32>(64u64)
+    st_d.push(bp.apart(a.nodes[0u64], b.nodes[0u64]))
+    st_i.push(0u32); st_j.push(0u32)
+
+    while !st_i.is_empty() {
+        let d = st_d.pop() catch { NotFound {} => break }
+        let i = st_i.pop() catch { NotFound {} => break }
+        let j = st_j.pop() catch { NotFound {} => break }
+        if d >= bound { continue }
+        let na = a.nodes[i.to_u64()]
+        let nb = b.nodes[j.to_u64()]
+        if na.count > 0u32 && nb.count > 0u32 {
+            let b0 = nb.first.to_u64(); let bn = nb.count.to_u64()
+            let m_corners = Vec.with_capacity<[DVec3; 3]>(bn)
+            let m_normals = Vec.with_capacity<DVec3>(bn)
+            for k in 0u64..bn {
+                let fc = b.face_corners[b0 + k]
+                m_corners.push([place.transform_point3(fc[0u64]), place.transform_point3(fc[1u64]), place.transform_point3(fc[2u64])])
+                m_normals.push(place.transform_vector3(b.face_normals[b0 + k]))
+            }
+            let a0 = na.first.to_u64(); let a1 = a0 + na.count.to_u64()
+            for slot in a0..a1 {
+                let p = a.face_corners[slot]
+                let m = a.face_normals[slot]
+                for k in 0u64..bn {
+                    let q = m_corners[k]; let n = m_normals[k]
+                    if tri_apart(p, q, m, n) > bound { continue }
+                    let (gd, from, to) = tri_between(p, q, m, n)
+                    if gd < bound {
+                        bound = gd
+                        best = .Some(CheckGap { distance: gd, from, to, triangles: [a.order[slot], b.order[b0 + k]] })
+                        if any { return best }
+                    }
+                }
+            }
+            if bound <= 0.0 { break }
+            continue
+        }
+        let ch = dual_children(a, i, b, j)
+        let d0 = bp.apart(a.nodes[ch[0u64].0.to_u64()], b.nodes[ch[0u64].1.to_u64()])
+        let d1 = bp.apart(a.nodes[ch[1u64].0.to_u64()], b.nodes[ch[1u64].1.to_u64()])
+        if d0 < d1 {
+            st_d.push(d1); st_i.push(ch[1u64].0); st_j.push(ch[1u64].1)
+            st_d.push(d0); st_i.push(ch[0u64].0); st_j.push(ch[0u64].1)
+        } else {
+            st_d.push(d0); st_i.push(ch[0u64].0); st_j.push(ch[0u64].1)
+            st_d.push(d1); st_i.push(ch[1u64].0); st_j.push(ch[1u64].1)
+        }
+    }
+    best
+}
+
+@deterministic
+pub fn CheckBody.gap(a: CheckBody, b: CheckBody, place: DAffine3, limit: f64) -> Option<CheckGap> {
+    body_approach(a, b, place, limit, false)
+}
+
+@deterministic
+pub fn CheckBody.within(a: CheckBody, b: CheckBody, place: DAffine3, limit: f64) -> bool {
+    body_approach(a, b, place, limit, true) is .Some(_)
+}
+
+/// Triangles of `b` whose bounds reach into `into` after `place`, sorted ascending.
+@deterministic
+pub fn CheckBody.reaching(b: CheckBody, place: DAffine3, into: Bounds) -> Vec<u32> {
+    let found = Vec.new<u32>()
+    if b.nodes.is_empty() { return found }
+    let bp = BoxPairs.new(place)
+    let box_nd = BvhNode { center: into.center(), half: into.size() * 0.5, first: 0u32, count: 0u32, shell: 0u32 }
+    let stack = Vec.with_capacity<u32>(48u64)
+    stack.push(0u32)
+    while !stack.is_empty() {
+        let i = stack.pop() catch { NotFound {} => break }
+        let nd = b.nodes[i.to_u64()]
+        if !bp.meets(box_nd, nd, 1.0e-9) { continue }
+        if nd.count > 0u32 {
+            let s0 = nd.first.to_u64(); let s1 = s0 + nd.count.to_u64()
+            for slot in s0..s1 { found.push(b.order[slot]) }
+        } else {
+            stack.push(nd.first)
+            stack.push(i + 1u32)
+        }
+    }
+    found.sort_by(|x: u32, y: u32| -> Ordering { unwrap.u32_cmp(x, y) })
+    found
+}
+
+/// Visit triangle pairs `(s, t)` whose BVH boxes come within `reach`. Stops when `visit` returns false.
+@deterministic
+pub fn CheckBody.pairs(
+    a: CheckBody,
+    b: CheckBody,
+    place: DAffine3,
+    reach: f64,
+    visit: |u32, u32| -> bool from { visit },
+) {
+    if a.nodes.is_empty() || b.nodes.is_empty() { return }
+    let bp = BoxPairs.new(place)
+    let st_i = Vec.with_capacity<u32>(64u64)
+    let st_j = Vec.with_capacity<u32>(64u64)
+    st_i.push(0u32); st_j.push(0u32)
+    while !st_i.is_empty() {
+        let i = st_i.pop() catch { NotFound {} => break }
+        let j = st_j.pop() catch { NotFound {} => break }
+        let na = a.nodes[i.to_u64()]; let nb = b.nodes[j.to_u64()]
+        if !bp.meets(na, nb, reach) { continue }
+        if na.count > 0u32 && nb.count > 0u32 {
+            let a0 = na.first.to_u64(); let a1 = a0 + na.count.to_u64()
+            let b0 = nb.first.to_u64(); let b1 = b0 + nb.count.to_u64()
+            for sa in a0..a1 {
+                let s = a.order[sa]
+                for sb in b0..b1 {
+                    if !visit(s, b.order[sb]) { return }
+                }
+            }
+        } else {
+            let ch = dual_children(a, i, b, j)
+            st_i.push(ch[0u64].0); st_j.push(ch[0u64].1)
+            st_i.push(ch[1u64].0); st_j.push(ch[1u64].1)
+        }
+    }
+}
+
+// ============================================================================
+// 3. Exact Penetration Depth (`check/depth.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CheckDepth {
+    pub depth: f64
+    pub at: DVec3
+}
+
+@derive(Copy)
+pub struct DepthAsk {
+    pub slack: f64
+    pub enough: f64
+    pub thorough: bool
+}
+
+@derive(Copy)
+priv struct EdgeCut {
+    pub e0: u32
+    pub e1: u32
+    pub at: f64
+    pub chord: f64
+}
+
+@inline
+@deterministic
+priv fn tri_straddles(tri: [DVec3; 3], from: DVec3, n: DVec3, slack: f64) -> bool {
+    let d0 = DVec3.dot(tri[0u64] - from, n)
+    let d1 = DVec3.dot(tri[1u64] - from, n)
+    let d2 = DVec3.dot(tri[2u64] - from, n)
+    let pos = d0 > slack || d1 > slack || d2 > slack
+    let neg = d0 < -slack || d1 < -slack || d2 < -slack
+    pos && neg
+}
+
+@deterministic
+priv fn collect_edge_cuts(body: CheckBody, t: u32, corners: [DVec3; 3], target: [DVec3; 3], normal: DVec3, slack: f64, mut out: Vec<EdgeCut>) {
+    let ids = body.triangles[t.to_u64()]
+    for k in 0u64..3u64 {
+        let l = (k + 1u64) % 3u64
+        if ids[k] < ids[l] {
+            if tri_pierce(corners[k], corners[l], target, normal, slack) is .Some(at) {
+                out.push(EdgeCut { e0: ids[k], e1: ids[l], at, chord: body.chord(t, k) })
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ClimbItem {
+    pub depth: f64
+    pub idx: u32
+}
+
+@deterministic
+priv fn climb_better(a: ClimbItem, b: ClimbItem) -> bool {
+    if a.depth > b.depth { true } else if a.depth < b.depth { false } else { a.idx < b.idx }
+}
+
+@deterministic
+priv fn climb_heap_push(mut heap: Vec<ClimbItem>, item: ClimbItem) {
+    heap.push(item)
+    let i = heap.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if climb_better(heap[i], heap[p]) {
+            heap.swap(i, p)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+@deterministic
+priv fn climb_heap_pop(mut heap: Vec<ClimbItem>) -> Option<ClimbItem> {
+    if heap.is_empty() { return .None }
+    let top = heap[0u64]
+    let last = heap.pop() catch { NotFound {} => return .None }
+    if !heap.is_empty() {
+        heap[0u64] = last
+        let n = heap.len()
+        let i: u64 = 0u64
+        while true {
+            let l = i * 2u64 + 1u64
+            let r = l + 1u64
+            let best = i
+            if l < n && climb_better(heap[l], heap[best]) { best = l }
+            if r < n && climb_better(heap[r], heap[best]) { best = r }
+            if best == i { break }
+            heap.swap(i, best)
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+@deterministic
+priv fn depth_search_one(
+    body: CheckBody,
+    other: CheckBody,
+    into: DAffine3,
+    out_xf: DAffine3,
+    ask: DepthAsk,
+    quiet: bool,
+    mut cuts: Vec<EdgeCut>,
+) -> Option<CheckDepth> {
+    let best: Option<CheckDepth> = .None
+    let left = DEPTH_PROBES
+    let seeds = Vec.new<u32>()
+    let spots_p = Vec.new<DVec3>()
+    let spots_c = Vec.new<f64>()
+
+    cuts.sort_by(|x: EdgeCut, y: EdgeCut| -> Ordering {
+        match unwrap.u32_cmp(x.e0, y.e0) {
+            .Equal => match unwrap.u32_cmp(x.e1, y.e1) {
+                .Equal => unwrap.f64_total_cmp(x.at, y.at)
+                o => o
+            }
+            o => o
+        }
+    })
+    let ci: u64 = 0u64
+    while ci < cuts.len() {
+        let e0 = cuts[ci].e0; let e1 = cuts[ci].e1; let chord = cuts[ci].chord
+        let cj = ci + 1u64
+        while cj < cuts.len() && cuts[cj].e0 == e0 && cuts[cj].e1 == e1 { cj += 1u64 }
+        let p = body.points[e0.to_u64()]; let q = body.points[e1.to_u64()]
+        let prev = 0.0
+        for k in ci..cj {
+            let cur = cuts[k].at
+            if cur - prev > 1.0e-9 {
+                spots_p.push(p + (q - p) * ((prev + cur) * 0.5))
+                spots_c.push(chord)
+            }
+            prev = cur
+        }
+        if 1.0 - prev > 1.0e-9 {
+            spots_p.push(p + (q - p) * ((prev + 1.0) * 0.5))
+            spots_c.push(chord)
+        }
+        seeds.push(e0); seeds.push(e1)
+        ci = cj
+    }
+    if quiet || ask.thorough {
+        for i in 0u64..body.cores.len() { spots_p.push(body.cores[i]); spots_c.push(0.0) }
+        // Sample face & edge middles inside other's bounds
+        let most_faces: u64 = if ask.thorough { 400u64 } else { 24u64 }
+        if other.bounds() is .Some(ob) {
+            let reach_ts = body.reaching(into, ob)
+            let f_pts = Vec.new<DVec3>()
+            let f_ch = Vec.new<f64>()
+            let slk = DVec3.new(ask.slack, ask.slack, ask.slack)
+            let lo_in = ob.min + slk
+            let hi_in = ob.max - slk
+            for ri in 0u64..reach_ts.len() {
+                let t = reach_ts[ri]
+                let ch = unwrap.f64_min(unwrap.f64_min(body.chord(t, 0u64), body.chord(t, 1u64)), body.chord(t, 2u64))
+                let c = body.corners(t)
+                let cand: [DVec3; 4] = [
+                    (c[0u64] + c[1u64] + c[2u64]) / 3.0,
+                    (c[0u64] + c[1u64]) * 0.5,
+                    (c[1u64] + c[2u64]) * 0.5,
+                    (c[2u64] + c[0u64]) * 0.5,
+                ]
+                for k in 0u64..4u64 {
+                    let y = into.transform_point3(cand[k])
+                    if dvec3_gt_all(y, lo_in) && dvec3_lt_all(y, hi_in) {
+                        f_pts.push(cand[k]); f_ch.push(ch)
+                    }
+                }
+            }
+            let step = (f_pts.len() + most_faces - 1u64) / most_faces
+            let stride = if step < 1u64 { 1u64 } else { step }
+            let idx: u64 = 0u64
+            while idx < f_pts.len() {
+                spots_p.push(f_pts[idx]); spots_c.push(f_ch[idx])
+                idx += stride
+            }
+        }
+        for i in 0u64..body.heads.len() { seeds.push(body.heads[i]) }
+    }
+    seeds.sort_by(|x: u32, y: u32| -> Ordering { unwrap.u32_cmp(x, y) })
+    let uniq_seeds = Vec.with_capacity<u32>(seeds.len())
+    for i in 0u64..seeds.len() {
+        if uniq_seeds.is_empty() || uniq_seeds[uniq_seeds.len() - 1u64] != seeds[i] { uniq_seeds.push(seeds[i]) }
+    }
+
+    let probe = |p: DVec3, chord: f64| -> Option<f64> {
+        let .Some(near) = other.nearest(into.transform_point3(p), unwrap.F64_POS_INF) else { return .None }
+        let d = -near.signed + unwrap.f64_min(other.sag[near.triangle.to_u64()], 0.0) + chord
+        if d > ask.slack { .Some(d) } else { .None }
+    }
+
+    let sp_step = (spots_p.len() + DEPTH_PROBES - 1u64) / DEPTH_PROBES
+    let sp_stride = if sp_step < 1u64 { 1u64 } else { sp_step }
+    let si: u64 = 0u64
+    while si < spots_p.len() {
+        if left > 0u64 { left -= 1u64 }
+        let p = spots_p[si]
+        if probe(p, spots_c[si]) is .Some(d) {
+            let better = match best { .Some(b) => d > b.depth, .None => true }
+            if better { best = .Some(CheckDepth { depth: d, at: out_xf.transform_point3(p) }) }
+            if d > ask.enough { return best }
+        }
+        si += sp_stride
+    }
+
+    let seen = std.BTreeSet.new<u32>()
+    for i in 0u64..uniq_seeds.len() { let _ = seen.insert(uniq_seeds[i]) }
+    let heap = Vec.new<ClimbItem>()
+    let next = move uniq_seeds
+    if left < DEPTH_PROBES / 4u64 { left = DEPTH_PROBES / 4u64 }
+    while true {
+        for ni in 0u64..next.len() {
+            if left == 0u64 { return best }
+            left -= 1u64
+            let vi = next[ni]
+            let p = body.points[vi.to_u64()]
+            if probe(p, 0.0) is .Some(d) {
+                let better = match best { .Some(b) => d > b.depth, .None => true }
+                if better { best = .Some(CheckDepth { depth: d, at: out_xf.transform_point3(p) }) }
+                if d > ask.enough { return best }
+                climb_heap_push(mut heap, ClimbItem { depth: d, idx: vi })
+            }
+        }
+        let .Some(top) = climb_heap_pop(mut heap) else { return best }
+        let nxt = Vec.new<u32>()
+        let s0 = body.starts[top.idx.to_u64()].to_u64()
+        let s1 = body.starts[top.idx.to_u64() + 1u64].to_u64()
+        for k in s0..s1 {
+            let nb = body.links[k]
+            if !seen.contains(nb) {
+                let _ = seen.insert(nb)
+                nxt.push(nb)
+            }
+        }
+        next = move nxt
+    }
+    best
+}
+
+/// Deepest penetration over `ask.slack` between `a` and `b` (`place` maps `b` into `a`'s space).
+@deterministic
+pub fn check_depth(a: CheckBody, b: CheckBody, place: DAffine3, ask: DepthAsk) -> Option<CheckDepth> {
+    let on_a = Vec.new<EdgeCut>()
+    let on_b = Vec.new<EdgeCut>()
+    a.pairs(b, place, 0.0, |s: u32, t: u32| -> bool {
+        let p = a.corners(s)
+        let qc = b.corners(t)
+        let q: [DVec3; 3] = [place.transform_point3(qc[0u64]), place.transform_point3(qc[1u64]), place.transform_point3(qc[2u64])]
+        let m = a.normals[s.to_u64()]
+        let n = place.transform_vector3(b.normals[t.to_u64()])
+        if tri_straddles(p, q[0u64], n, ask.slack) {
+            collect_edge_cuts(a, s, p, q, n, ask.slack, mut on_a)
+        }
+        if tri_straddles(q, p[0u64], m, ask.slack) {
+            collect_edge_cuts(b, t, q, p, m, ask.slack, mut on_b)
+        }
+        true
+    })
+    let back = place.inverse()
+    let quiet = on_a.is_empty() && on_b.is_empty()
+    let first = depth_search_one(a, b, back, DAffine3.identity(), ask, quiet, mut on_a)
+    if first is .Some(d) {
+        if d.depth > ask.enough { return first }
+    }
+    let second = depth_search_one(b, a, place, place, ask, quiet, mut on_b)
+    match (first, second) {
+        (.Some(x), .Some(y)) => if y.depth > x.depth { second } else { first }
+        (.Some(_), .None) => first
+        (.None, .Some(_)) => second
+        (.None, .None) => .None
+    }
+}
+
+// ============================================================================
+// 4. `LintShape`, Closed Shells, Underside Capping & Cavities (`lint/shape.rs`)
+// ============================================================================
+
+pub struct LintShell {
+    pub body: CheckBody
+    pub bounds: Bounds
+    pub volume: f64
+}
+
+pub fn LintShell.clone_shell(s: LintShell) -> LintShell {
+    LintShell { body: s.body.clone_body(), bounds: s.bounds, volume: s.volume }
+}
+
+pub struct LintShape {
+    pub shells: Vec<LintShell>
+    /// Leaves, cloth, planes and all open sheets that enclose nothing.
+    pub sheets: CheckBody
+    pub bounds: Option<Bounds>
+    pub area: f64
+    pub triangles: u64
+}
+
+pub fn LintShape.empty() -> LintShape {
+    LintShape {
+        shells: Vec.new<LintShell>()
+        sheets: CheckBody.empty()
+        bounds: .None
+        area: 0.0
+        triangles: 0u64
+    }
+}
+
+pub fn LintShape.clone_shape(s: LintShape) -> LintShape {
+    let shs = Vec.with_capacity<LintShell>(s.shells.len())
+    for i in 0u64..s.shells.len() { shs.push(s.shells[i].clone_shell()) }
+    LintShape {
+        shells: move shs
+        sheets: s.sheets.clone_body()
+        bounds: s.bounds
+        area: s.area
+        triangles: s.triangles
+    }
+}
+
+/// Extract subset of triangles from `solid`, keeping ONLY the surfaces used by those triangles (`shape.rs::part`).
+@deterministic
+pub fn lint_solid_part(solid: Solid, triangles: [u32]) -> Solid {
+    let out = Solid.empty()
+    let new_pt = std.BTreeMap.new<u32, u32>()
+    let new_sf = std.BTreeMap.new<u32, u32>()
+    for ti in 0u64..triangles.len() {
+        let t = triangles[ti].to_u64()
+        let tri = solid.triangles[t]
+        let corners: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0u64..3u64 {
+            let old = tri[k]
+            corners[k] = match new_pt.get_cloned(old) {
+                .Some(id) => id
+                .None => {
+                    let id = out.add_point(solid.points[old.to_u64()])
+                    new_pt.insert(old, id)
+                    id
+                }
+            }
+        }
+        let old_sf = solid.owner[t]
+        let sf = match new_sf.get_cloned(old_sf) {
+            .Some(id) => id
+            .None => {
+                let id = out.add_surface(solid.surfaces[old_sf.to_u64()].clone_surface())
+                new_sf.insert(old_sf, id)
+                id
+            }
+        }
+        out.add_triangle(corners, sf)
+    }
+    out
+}
+
+/// Close a single connected shell; an open rim along its flat bottom is capped (`shape.rs::closed`).
+@deterministic
+priv fn lint_closed_shell(solid: Solid, list: [u32]) -> Option<Solid> {
+    if list.len() < 4u64 { return .None }
+    let out = lint_solid_part(solid, list)
+    let edges = std.BTreeMap.new<u64, u32>()
+    for t in 0u64..out.triangles.len() {
+        let tri = out.triangles[t]
+        for k in 0u64..3u64 {
+            let a = tri[k]; let b = tri[(k + 1u64) % 3u64]
+            let ek = unwrap.edge_key(a, b)
+            let prev = match edges.get_cloned(ek) { .Some(v) => v, .None => 0u32 }
+            let add: u32 = if a < b { 1u32 } else { 0x1_0000u32 }
+            edges.insert(ek, prev + add)
+        }
+    }
+    let next = std.BTreeMap.new<u32, u32>()
+    let bad_edge = false
+    edges.for_each { ek, cnt =>
+        if cnt == 0x1_0001u32 {
+        } else if cnt == 1u32 {
+            let lo = (ek >> 32u64).to_u32(); let hi = (ek & 0xffff_ffffu64).to_u32()
+            if next.contains(hi) { bad_edge = true }
+            next.insert(hi, lo)
+        } else if cnt == 0x1_0000u32 {
+            let lo = (ek >> 32u64).to_u32(); let hi = (ek & 0xffff_ffffu64).to_u32()
+            if next.contains(lo) { bad_edge = true }
+            next.insert(lo, hi)
+        } else {
+            bad_edge = true
+        }
+    }
+    if bad_edge { return .None }
+
+    let floor_y = unwrap.F64_POS_INF
+    for i in 0u64..out.points.len() {
+        if out.points[i].y < floor_y { floor_y = out.points[i].y }
+    }
+    while !next.is_empty() {
+        let first_opt: Option<u32> = .None
+        next.for_each { k, _v =>
+            if first_opt is .None { first_opt = .Some(k) }
+        }
+        let .Some(first) = first_opt else { break }
+        let rim = Vec.new<u32>()
+        rim.push(first)
+        let .Some(at) = next.remove(first) else { return .None }
+        while at != first {
+            rim.push(at)
+            let .Some(nxt) = next.remove(at) else { return .None }
+            at = nxt
+        }
+        let middle = DVec3.ZERO
+        let low = unwrap.F64_POS_INF
+        let high = unwrap.F64_NEG_INF
+        for i in 0u64..rim.len() {
+            let p = out.points[rim[i].to_u64()]
+            middle = middle + p
+            if p.y < low { low = p.y }
+            if p.y > high { high = p.y }
+        }
+        middle = middle / rim.len().to_f64()
+        let wide = 0.0
+        let normal = DVec3.ZERO
+        for i in 0u64..rim.len() {
+            let p = out.points[rim[i].to_u64()]
+            let q = out.points[rim[(i + 1u64) % rim.len()].to_u64()]
+            let dist = unwrap.dvec3_distance(p, middle)
+            if dist > wide { wide = dist }
+            normal = normal + DVec3.cross(p - middle, q - middle)
+        }
+        let ny = DVec3.normalize_or_zero(normal).y
+        if high - low > LINT_LEVEL * wide || ny > -0.9 || low - floor_y > LINT_LEVEL * wide {
+            return .None
+        }
+        let owner = out.owner[0u64]
+        let c_idx = out.add_point(middle)
+        for i in 0u64..rim.len() {
+            out.add_triangle([rim[i], rim[(i + 1u64) % rim.len()], c_idx], owner)
+        }
+    }
+    let area = out.area()
+    let min_vol = 1.0e-6 * area * std.f64.sqrt(unwrap.f64_max(area, 0.0))
+    if std.f64.abs(out.volume()) > min_vol { .Some(move out) } else { .None }
+}
+
+@deterministic
+priv fn lint_cavities(move shells: Vec<Solid>) -> Vec<(Solid, f64)> {
+    let out_s = Vec.new<Solid>()
+    let out_v = Vec.new<f64>()
+    let hol_s = Vec.new<Solid>()
+    let hol_v = Vec.new<f64>()
+    for i in 0u64..shells.len() {
+        let v = shells[i].volume()
+        if v > 0.0 {
+            out_s.push(shells[i].clone_solid()); out_v.push(v)
+        } else {
+            hol_s.push(shells[i].clone_solid()); hol_v.push(-v)
+        }
+    }
+    if !hol_s.is_empty() {
+        let bodies = Vec.with_capacity<CheckBody>(out_s.len())
+        for i in 0u64..out_s.len() { bodies.push(CheckBody.new(out_s[i])) }
+        for hi in 0u64..hol_s.len() {
+            let s = hol_s[hi].clone_solid()
+            let v = hol_v[hi]
+            let p = s.points[0u64]
+            let best_i: Option<u64> = .None
+            let best_v = unwrap.F64_POS_INF
+            for oi in 0u64..bodies.len() {
+                if out_v[oi] <= v { continue }
+                let .Some(b) = bodies[oi].bounds() else { continue }
+                if !(dvec3_ge_all(p, b.min) && dvec3_le_all(p, b.max)) { continue }
+                if bodies[oi].nearest(p, unwrap.F64_POS_INF) is .Some(nr) {
+                    if nr.signed < 0.0 && out_v[oi] < best_v {
+                        best_v = out_v[oi]
+                        best_i = .Some(oi)
+                    }
+                }
+            }
+            match best_i {
+                .Some(oi) => {
+                    out_s[oi].append(s)
+                    out_v[oi] = out_v[oi] - v
+                }
+                .None => {
+                    s.turn()
+                    out_s.push(move s)
+                    out_v.push(v)
+                }
+            }
+        }
+    }
+    let res = Vec.with_capacity<(Solid, f64)>(out_s.len())
+    for i in 0u64..out_s.len() { res.push((out_s[i].clone_solid(), out_v[i])) }
+    res
+}
+
+@deterministic
+pub fn LintShape.new(solid_in: Solid) -> LintShape {
+    let solid = solid_in.clone_solid()
+    solid.weld(LINT_WELD)
+    let lists = solid.shells()
+    let whole = Vec.new<Solid>()
+    let open = Vec.new<u32>()
+    for i in 0u64..lists.len() {
+        match lint_closed_shell(solid, lists[i].view_of()) {
+            .Some(s) => whole.push(move s)
+            .None => {
+                let l = lists[i].view_of()
+                for k in 0u64..l.len() { open.push(l[k]) }
+            }
+        }
+    }
+    open.sort_by(|x: u32, y: u32| -> Ordering { unwrap.u32_cmp(x, y) })
+    let resolved = lint_cavities(move whole)
+    let shells = Vec.with_capacity<LintShell>(resolved.len())
+    for i in 0u64..resolved.len() {
+        let (s, vol) = resolved[i]
+        if s.bounds() is .Some(b) {
+            shells.push(LintShell { bounds: b, body: CheckBody.new(s), volume: vol })
+        }
+    }
+    // Sort shells descending by volume (insertion sort keeps move ownership clean)
+    let si: u64 = 1u64
+    while si < shells.len() {
+        let cur = shells[si].clone_shell()
+        let sj = si
+        while sj > 0u64 && cur.volume > shells[sj - 1u64].volume {
+            shells[sj] = shells[sj - 1u64].clone_shell()
+            sj -= 1u64
+        }
+        shells[sj] = move cur
+        si += 1u64
+    }
+    let sheets = CheckBody.new(lint_solid_part(solid, open.view_of()))
+    LintShape {
+        shells: move shells
+        sheets: move sheets
+        bounds: solid.bounds()
+        area: solid.area()
+        triangles: solid.triangles.len()
+    }
+}
+
+@deterministic
+pub fn LintShape.volume(s: LintShape) -> f64 {
+    let sum = 0.0
+    for i in 0u64..s.shells.len() { sum += s.shells[i].volume }
+    sum
+}
+
+@inline
+@deterministic
+pub fn LintShape.is_solid(s: LintShape) -> bool {
+    !s.shells.is_empty()
+}
+
+/// Depth of point `p` inside `s`, if it lies inside any closed shell.
+@deterministic
+pub fn LintShape.inside(s: LintShape, p: DVec3) -> Option<f64> {
+    let best: Option<f64> = .None
+    for i in 0u64..s.shells.len() {
+        let sh = s.shells[i]
+        if !(dvec3_ge_all(p, sh.bounds.min) && dvec3_le_all(p, sh.bounds.max)) { continue }
+        if sh.body.nearest(p, unwrap.F64_POS_INF) is .Some(nr) {
+            let d = -nr.signed
+            if d > 0.0 {
+                let keep = match best { .Some(b) => d > b, .None => true }
+                if keep { best = .Some(d) }
+            }
+        }
+    }
+    best
+}
+
+// ============================================================================
+// 5. `LintPlaced`, Effort Weighing, Pairs, Crossing, Swallowed, Flicker
+// ============================================================================
+
+pub struct LintPlaced {
+    pub shape: LintShape
+    pub place: DAffine3
+}
+
+pub fn LintPlaced.clone_placed(p: LintPlaced) -> LintPlaced {
+    LintPlaced { shape: p.shape.clone_shape(), place: p.place.clone() }
+}
+
+@deterministic
+pub fn LintPlaced.bounds(p: LintPlaced) -> Option<Bounds> {
+    match p.shape.bounds {
+        .Some(b) => .Some(bounds_moved(b, p.place))
+        .None => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LintCross {
+    pub depth: f64
+    pub at: DVec3
+    pub sheet: bool
+}
+
+/// Visit pairs of `(body_index_a, body_index_b)` (where index == shells.len() means `sheets`)
+/// whose boxes come within `reach`. Stops early when `visit` returns false (`effort.rs::couples`).
+@deterministic
+priv fn lint_couples(
+    a: LintPlaced,
+    b: LintPlaced,
+    reach: f64,
+    include_sheets: bool,
+    visit: |CheckBody, CheckBody, DAffine3| -> bool from { visit },
+) {
+    let .Some(whole_a) = a.shape.bounds else { return }
+    let .Some(whole_b) = b.shape.bounds else { return }
+    let place = a.place.inverse().mul(b.place)
+    let near = bounds_moved(whole_a, place.inverse())
+    let far = bounds_moved(whole_b, place)
+
+    let mine_idx = Vec.new<u64>()
+    let mine_box = Vec.new<Bounds>()
+    let na = a.shape.shells.len()
+    for i in 0u64..na {
+        if bounds_apart(a.shape.shells[i].bounds, far) <= reach {
+            mine_idx.push(i); mine_box.push(a.shape.shells[i].bounds)
+        }
+    }
+    if include_sheets {
+        if a.shape.sheets.bounds() is .Some(sb) {
+            if bounds_apart(sb, far) <= reach {
+                mine_idx.push(na); mine_box.push(sb)
+            }
+        }
+    }
+
+    let theirs_idx = Vec.new<u64>()
+    let theirs_box = Vec.new<Bounds>()
+    let nb = b.shape.shells.len()
+    for j in 0u64..nb {
+        if bounds_apart(b.shape.shells[j].bounds, near) <= reach {
+            theirs_idx.push(j); theirs_box.push(bounds_moved(b.shape.shells[j].bounds, place))
+        }
+    }
+    if include_sheets {
+        if b.shape.sheets.bounds() is .Some(sb) {
+            if bounds_apart(sb, near) <= reach {
+                theirs_idx.push(nb); theirs_box.push(bounds_moved(sb, place))
+            }
+        }
+    }
+    // Sort theirs by `min.x`
+    let ti: u64 = 1u64
+    while ti < theirs_idx.len() {
+        let ki = theirs_idx[ti]; let kb = theirs_box[ti]
+        let tj = ti
+        while tj > 0u64 && kb.min.x < theirs_box[tj - 1u64].min.x {
+            theirs_idx[tj] = theirs_idx[tj - 1u64]
+            theirs_box[tj] = theirs_box[tj - 1u64]
+            tj -= 1u64
+        }
+        theirs_idx[tj] = ki; theirs_box[tj] = kb
+        ti += 1u64
+    }
+
+    for mi in 0u64..mine_idx.len() {
+        let own = mine_box[mi]
+        let m_id = mine_idx[mi]
+        let body_a = if m_id < na { a.shape.shells[m_id].body } else { a.shape.sheets }
+        for tj in 0u64..theirs_idx.len() {
+            let other_b = theirs_box[tj]
+            if other_b.min.x > own.max.x + reach { break }
+            if bounds_apart(own, other_b) <= reach {
+                let n_id = theirs_idx[tj]
+                let body_b = if n_id < nb { b.shape.shells[n_id].body } else { b.shape.sheets }
+                if !visit(body_a, body_b, place) { return }
+            }
+        }
+    }
+}
+
+/// Count pairs of triangles within `reach`, stopping at `most + 1` (`effort.rs::weigh`).
+@deterministic
+pub fn lint_weigh(a: LintPlaced, b: LintPlaced, reach: f64, most: u64) -> u64 {
+    let count: u64 = 0u64
+    lint_couples(a, b, reach, false, |m: CheckBody, n: CheckBody, place: DAffine3| -> bool {
+        count += 1u64
+        m.pairs(n, place, reach, |_s: u32, _t: u32| -> bool {
+            count += 1u64
+            count <= most
+        })
+        count <= most
+    })
+    if count > most { most + 1u64 } else { count }
+}
+
+/// Pairs of boxes within `reach`, each ordered `[min, max]` and reported once (`pairs.rs::close`).
+@deterministic
+pub fn lint_close(boxes: [Option<Bounds>], reach: f64) -> Vec<[u64; 2]> {
+    let order = Vec.with_capacity<u64>(boxes.len())
+    for i in 0u64..boxes.len() {
+        if boxes[i] is .Some(_) { order.push(i) }
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let la = match boxes[a] { .Some(bb) => bb.min.x, .None => 0.0 }
+        let lb = match boxes[b] { .Some(bb) => bb.min.x, .None => 0.0 }
+        match unwrap.f64_total_cmp(la, lb) {
+            .Equal => unwrap.u64_cmp(a, b)
+            o => o
+        }
+    })
+    let open = Vec.new<u64>()
+    let out = Vec.new<[u64; 2]>()
+    for oi in 0u64..order.len() {
+        let i = order[oi]
+        let .Some(b) = boxes[i] else { continue }
+        let next_open = Vec.with_capacity<u64>(open.len() + 1u64)
+        for k in 0u64..open.len() {
+            let j = open[k]
+            if boxes[j] is .Some(o) {
+                if o.max.x + reach >= b.min.x {
+                    next_open.push(j)
+                    if bounds_apart(o, b) <= reach {
+                        let lo = if i < j { i } else { j }
+                        let hi = if i < j { j } else { i }
+                        out.push([lo, hi])
+                    }
+                }
+            }
+        }
+        next_open.push(i)
+        open = move next_open
+    }
+    out.sort_by(|x: [u64; 2], y: [u64; 2]| -> Ordering {
+        match unwrap.u64_cmp(x[0u64], y[0u64]) {
+            .Equal => unwrap.u64_cmp(x[1u64], y[1u64])
+            o => o
+        }
+    })
+    out
+}
+
+@deterministic
+priv fn lint_sheet_depth(of: LintShape, other: LintShape, place: DAffine3, there: Bounds, whole: Bounds, slack: f64, enough: f64) -> Option<(DVec3, f64)> {
+    let most: u64 = 4000u64
+    if of.sheets.is_empty() || !other.is_solid() || bounds_apart(there, whole) >= 0.0 {
+        return .None
+    }
+    let list = of.sheets.reaching(place, whole)
+    let step_raw = (list.len() + (most / 4u64) - 1u64) / (most / 4u64)
+    let step = if step_raw < 1u64 { 1u64 } else { step_raw }
+    let best: Option<(DVec3, f64)> = .None
+    let idx: u64 = 0u64
+    while idx < list.len() {
+        let c = of.sheets.corners(list[idx])
+        let pts: [DVec3; 4] = [c[0u64], c[1u64], c[2u64], (c[0u64] + c[1u64] + c[2u64]) / 3.0]
+        for k in 0u64..4u64 {
+            let p = pts[k]
+            if other.inside(place.transform_point3(p)) is .Some(d) {
+                let floor_d = match best { .Some(b) => b.1, .None => slack }
+                if d > floor_d {
+                    best = .Some((p, d))
+                    if d > enough { return best }
+                }
+            }
+        }
+        idx += step
+    }
+    best
+}
+
+/// Deepest penetration over `slack`, returning early once a place exceeds `enough` (`pairs.rs::crossing`).
+@deterministic
+pub fn lint_crossing(a: LintPlaced, b: LintPlaced, slack: f64, enough: f64) -> Option<LintCross> {
+    let .Some(whole_a) = a.shape.bounds else { return .None }
+    let .Some(whole_b) = b.shape.bounds else { return .None }
+    let place = a.place.inverse().mul(b.place)
+    let back = place.inverse()
+    let far = bounds_moved(whole_b, place)
+    let near = bounds_moved(whole_a, back)
+
+    let mine = Vec.new<u64>()
+    for i in 0u64..a.shape.shells.len() {
+        if bounds_apart(a.shape.shells[i].bounds, far) < 0.0 { mine.push(i) }
+    }
+    let theirs = Vec.new<u64>()
+    let theirs_b = Vec.new<Bounds>()
+    for j in 0u64..b.shape.shells.len() {
+        if bounds_apart(b.shape.shells[j].bounds, near) < 0.0 {
+            theirs.push(j)
+            theirs_b.push(bounds_moved(b.shape.shells[j].bounds, place))
+        }
+    }
+
+    let best: Option<LintCross> = .None
+    let ask = DepthAsk { slack, enough, thorough: true }
+    let done = false
+    for mi in 0u64..mine.len() {
+        if done { break }
+        let s = a.shape.shells[mine[mi]]
+        for ti in 0u64..theirs.len() {
+            if bounds_apart(s.bounds, theirs_b[ti]) < 0.0 {
+                let t = b.shape.shells[theirs[ti]]
+                if check_depth(s.body, t.body, place, ask) is .Some(d) {
+                    let better = match best { .Some(prev) => d.depth > prev.depth, .None => true }
+                    if better {
+                        best = .Some(LintCross { depth: d.depth, at: a.place.transform_point3(d.at), sheet: false })
+                    }
+                    if d.depth > enough { done = true; break }
+                }
+            }
+        }
+    }
+    if !done {
+        if lint_sheet_depth(a.shape, b.shape, back, near, whole_b, slack, enough) is .Some((p, d)) {
+            let better = match best { .Some(prev) => d > prev.depth, .None => true }
+            if better { best = .Some(LintCross { depth: d, at: a.place.transform_point3(p), sheet: true }) }
+            if d > enough { done = true }
+        }
+    }
+    if !done {
+        if lint_sheet_depth(b.shape, a.shape, place, far, whole_a, slack, enough) is .Some((p, d)) {
+            let better = match best { .Some(prev) => d > prev.depth, .None => true }
+            if better {
+                best = .Some(LintCross { depth: d, at: a.place.transform_point3(place.transform_point3(p)), sheet: true })
+            }
+        }
+    }
+    best
+}
+
+/// Deepest penetration over `slack` (`pairs.rs::cross`).
+@deterministic
+pub fn lint_cross(a: LintPlaced, b: LintPlaced, slack: f64) -> Option<LintCross> {
+    lint_crossing(a, b, slack, unwrap.F64_POS_INF)
+}
+
+/// Whether `a` lies completely inside `b` (`pairs.rs::swallowed`).
+@deterministic
+pub fn lint_swallowed(a: LintPlaced, b: LintPlaced) -> bool {
+    let place = b.place.inverse().mul(a.place)
+    let any_pt = false
+    for si in 0u64..a.shape.shells.len() {
+        let pts = a.shape.shells[si].body.points.view_of()
+        for k in 0u64..pts.len() {
+            any_pt = true
+            if b.shape.inside(place.transform_point3(pts[k])) is .None { return false }
+        }
+    }
+    let spts = a.shape.sheets.points.view_of()
+    for k in 0u64..spts.len() {
+        any_pt = true
+        if b.shape.inside(place.transform_point3(spts[k])) is .None { return false }
+    }
+    any_pt
+}
+
+/// Coplanar z-fighting overlap cluster in one plane (`flicker.rs::Flicker`).
+@derive(Copy, Eq, Show)
+pub struct LintFlicker {
+    pub area: f64
+    pub at: DVec3
+    pub normal: DVec3
+    pub largest: f64
+}
+
+/// Coplanar same-facing overlap planes, or `.Err(true)` if over `most` pairs (`flicker.rs::flicker`).
+@deterministic
+pub fn lint_flicker(a: LintPlaced, b: LintPlaced, most: u64) -> Result<Vec<LintFlicker>, bool> {
+    let out = Vec.new<LintFlicker>()
+    let left = if most < 1u64 { 1u64 } else { most }
+    lint_couples(a, b, LINT_PLANE, true, |m: CheckBody, n: CheckBody, place: DAffine3| -> bool {
+        m.pairs(n, place, LINT_PLANE, |i: u32, j: u32| -> bool {
+            if left > 0u64 { left -= 1u64 }
+            if left == 0u64 { return false }
+            let normal = m.normals[i.to_u64()]
+            if DVec3.dot(normal, place.transform_vector3(n.normals[j.to_u64()])) < LINT_LEAN {
+                return true
+            }
+            let s = m.corners(i)
+            let tc = n.corners(j)
+            let t: [DVec3; 3] = [place.transform_point3(tc[0u64]), place.transform_point3(tc[1u64]), place.transform_point3(tc[2u64])]
+            for k in 0u64..3u64 {
+                if std.f64.abs(DVec3.dot(t[k] - s[0u64], normal)) > LINT_PLANE { return true }
+            }
+            let .Some((area, at)) = tri_shared_coplanar(s, t, normal) else { return true }
+            let merged = false
+            for fi in 0u64..out.len() {
+                if DVec3.dot(out[fi].normal, normal) > LINT_LEAN
+                    && std.f64.abs(DVec3.dot(out[fi].at - at, normal)) < 2.0 * LINT_PLANE
+                {
+                    out[fi].area = out[fi].area + area
+                    if area > out[fi].largest {
+                        out[fi].largest = area
+                        out[fi].at = at
+                    }
+                    merged = true
+                    break
+                }
+            }
+            if !merged && out.len() < LINT_PLANES {
+                out.push(LintFlicker { area, at, normal, largest: area })
+            }
+            true
+        })
+        left > 0u64
+    })
+    if left == 0u64 { return .Err(true) }
+    for fi in 0u64..out.len() {
+        out[fi].at = a.place.transform_point3(out[fi].at)
+        out[fi].normal = a.place.transform_vector3(out[fi].normal)
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// 6. Scene Rays, Standing/Floating/Buried, Collider Fit, Grain & Lamps
+// ============================================================================
+
+@deterministic
+pub fn bounds_meets_ray(b: Bounds, from: DVec3, way: DVec3, most: f64) -> bool {
+    let min_f = |u: f64, v: f64| -> f64 { if std.f64.is_nan(u) { v } else if std.f64.is_nan(v) { u } else if u < v { u } else { v } }
+    let max_f = |u: f64, v: f64| -> f64 { if std.f64.is_nan(u) { v } else if std.f64.is_nan(v) { u } else if u > v { u } else { v } }
+    let ax = (b.min.x - from.x) / way.x; let bx = (b.max.x - from.x) / way.x
+    let ay = (b.min.y - from.y) / way.y; let by = (b.max.y - from.y) / way.y
+    let az = (b.min.z - from.z) / way.z; let bz = (b.max.z - from.z) / way.z
+    let enter = max_f(max_f(min_f(ax, bx), min_f(ay, by)), min_f(az, bz))
+    let leave = min_f(min_f(max_f(ax, bx), max_f(ay, by)), max_f(az, bz))
+    enter <= leave + 1.0e-9 && leave >= -1.0e-9 && enter <= most + 1.0e-9
+}
+
+/// Accelerated raycast over an indexed set of placed shapes (`lint/rays.rs`).
+pub struct LintRayEntry {
+    pub id: u64
+    pub bounds: Bounds
+    pub back: DAffine3
+    pub placed_idx: u64
+}
+
+pub struct LintRays {
+    pub entries: Vec<LintRayEntry>
+}
+
+@deterministic
+pub fn LintRays.from_placed(items: [LintPlaced], ids: [u64]) -> LintRays {
+    let entries = Vec.with_capacity<LintRayEntry>(items.len())
+    for i in 0u64..items.len() {
+        if items[i].bounds() is .Some(b) {
+            entries.push(LintRayEntry { id: ids[i], bounds: b, back: items[i].place.inverse(), placed_idx: i })
+        }
+    }
+    LintRays { entries: move entries }
+}
+
+/// First surface hit nearer than `reach`, returning `(distance, id)`.
+@deterministic
+pub fn LintRays.first(rays: LintRays, items: [LintPlaced], from: DVec3, way: DVec3, reach: f64) -> Option<(f64, u64)> {
+    let best: Option<(f64, u64)> = .None
+    for ei in 0u64..rays.entries.len() {
+        let e = rays.entries[ei]
+        let most = match best { .Some(b) => b.0, .None => reach }
+        if !bounds_meets_ray(e.bounds, from, way, most) { continue }
+        let lp = e.back.transform_point3(from)
+        let ld = e.back.transform_vector3(way)
+        let sh = items[e.placed_idx].shape
+        for si in 0u64..sh.shells.len() {
+            let cur_most = match best { .Some(b) => b.0, .None => reach }
+            if !bounds_meets_ray(sh.shells[si].bounds, lp, ld, cur_most) { continue }
+            if sh.shells[si].body.ray(lp, ld, 0.0, cur_most) is .Some(h) {
+                best = .Some((h.distance, e.id))
+            }
+        }
+        let cur_most = match best { .Some(b) => b.0, .None => reach }
+        if sh.sheets.ray(lp, ld, 0.0, cur_most) is .Some(h) {
+            best = .Some((h.distance, e.id))
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+pub enum LintStand {
+    Held
+    Floats { by: Option<f64>, at: DVec3, beside: Option<f64> }
+    Buried { share: f64, at: DVec3 }
+}
+
+/// Minimum distance between two placed things under `limit`, and point on `a` (`stand.rs::gap`).
+@deterministic
+pub fn lint_gap(a: LintPlaced, b: LintPlaced, limit: f64) -> Option<(f64, DVec3)> {
+    let best_d = limit
+    let best_p: Option<DVec3> = .None
+    lint_couples(a, b, limit, true, |m: CheckBody, n: CheckBody, place: DAffine3| -> bool {
+        if m.gap(n, place, best_d) is .Some(g) {
+            best_d = g.distance
+            best_p = .Some(g.from)
+        }
+        true
+    })
+    match best_p {
+        .Some(p) => .Some((best_d, a.place.transform_point3(p)))
+        .None => .None
+    }
+}
+
+/// Whether two placed things come within `LINT_TOUCH` or swallow each other (`stand.rs::touches`).
+@deterministic
+pub fn lint_touches(a: LintPlaced, b: LintPlaced) -> bool {
+    let found = false
+    lint_couples(a, b, LINT_TOUCH, true, |m: CheckBody, n: CheckBody, place: DAffine3| -> bool {
+        found = m.within(n, place, LINT_TOUCH)
+        !found
+    })
+    found || lint_swallowed(a, b) || lint_swallowed(b, a)
+}
+
+/// Whether `own` pieces stand on the ground or `others`, float above, or are buried (`stand.rs::stand`).
+@deterministic
+pub fn lint_stand(
+    own: [LintPlaced],
+    others: [LintPlaced],
+    ground: |f64, f64| -> Option<f64> from { ground },
+) -> LintStand {
+    let points = Vec.new<DVec3>()
+    for oi in 0u64..own.len() {
+        let p = own[oi]
+        for si in 0u64..p.shape.shells.len() {
+            let pts = p.shape.shells[si].body.points.view_of()
+            for k in 0u64..pts.len() { points.push(p.place.transform_point3(pts[k])) }
+        }
+        let spts = p.shape.sheets.points.view_of()
+        for k in 0u64..spts.len() { points.push(p.place.transform_point3(spts[k])) }
+    }
+    if points.is_empty() { return .Held }
+    let low = points[0u64]
+    let high = low.y
+    for i in 1u64..points.len() {
+        if points[i].y < low.y { low = points[i] }
+        if points[i].y > high { high = points[i].y }
+    }
+
+    let least: Option<(f64, DVec3)> = .None
+    let top = unwrap.F64_NEG_INF
+    let known = true
+    let g_step_raw = (points.len() + 19_999u64) / 20_000u64
+    let g_step = if g_step_raw < 1u64 { 1u64 } else { g_step_raw }
+    let pi: u64 = 0u64
+    while pi < points.len() {
+        let pt = points[pi]
+        match ground(pt.x, pt.z) {
+            .Some(h) => {
+                let d = pt.y - h
+                if d > top { top = d }
+                let keep = match least { .Some(l) => d < l.0, .None => true }
+                if keep { least = .Some((d, pt)) }
+            }
+            .None => { known = false }
+        }
+        pi += g_step
+    }
+    if least is .Some((d, at)) {
+        let height = unwrap.f64_max(high - low.y, 1.0e-6)
+        let share = unwrap.f64_min(-d / height, 1.0)
+        if known && share > 0.9 && top < 0.1 * height {
+            return .Buried { share: if top <= 0.0 { 1.0 } else { share }, at }
+        }
+        if d <= LINT_TOUCH { return .Held }
+    }
+
+    let whole_opt: Option<Bounds> = .None
+    for oi in 0u64..own.len() {
+        if own[oi].bounds() is .Some(b) {
+            whole_opt = match whole_opt { .Some(w) => .Some(Bounds.union(w, b)), .None => .Some(b) }
+        }
+    }
+    let .Some(whole) = whole_opt else { return .Held }
+
+    for oi in 0u64..own.len() {
+        for ji in 0u64..others.len() {
+            if others[ji].bounds() is .Some(ob) {
+                if bounds_apart(ob, whole) <= LINT_TOUCH && lint_touches(own[oi], others[ji]) {
+                    return .Held
+                }
+            }
+        }
+    }
+
+    // Look down from lowest points
+    points.sort_by(|a: DVec3, b: DVec3| -> Ordering { unwrap.f64_total_cmp(a.y, b.y) })
+    let third = points.len() / 3u64
+    let keep_n = if third > LINT_LOOKS { third } else { LINT_LOOKS }
+    if keep_n < points.len() { points.truncate(keep_n) }
+
+    let column = Bounds { min: DVec3.new(whole.min.x, unwrap.F64_NEG_INF, whole.min.z), max: whole.max }
+    let below_entries = Vec.new<LintRayEntry>()
+    for ji in 0u64..others.len() {
+        if others[ji].bounds() is .Some(ob) {
+            if bounds_apart(ob, column) <= 0.0 {
+                below_entries.push(LintRayEntry { id: ji, bounds: ob, back: others[ji].place.inverse(), placed_idx: ji })
+            }
+        }
+    }
+    let below = LintRays { entries: move below_entries }
+
+    let best = least
+    let u_step_raw = (points.len() + LINT_LOOKS - 1u64) / LINT_LOOKS
+    let u_step = if u_step_raw < 1u64 { 1u64 } else { u_step_raw }
+    let ui: u64 = 0u64
+    while ui < points.len() {
+        let pt = points[ui]
+        let most = match best { .Some(b) => b.0, .None => 1.0e4 }
+        if below.first(others, pt, -DVec3.Y, most) is .Some((d, _)) {
+            best = .Some((d, pt))
+        }
+        ui += u_step
+    }
+
+    let beside: Option<f64> = .None
+    for oi in 0u64..own.len() {
+        for ji in 0u64..others.len() {
+            if others[ji].bounds() is .Some(ob) {
+                if bounds_apart(ob, whole) <= LINT_NEAR {
+                    if lint_gap(own[oi], others[ji], LINT_NEAR) is .Some((gd, _)) {
+                        beside = match beside { .Some(cur) => .Some(unwrap.f64_min(cur, gd)), .None => .Some(gd) }
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        .Some((by, at)) => .Floats { by: .Some(by), at, beside }
+        .None => .Floats { by: .None, at: low, beside }
+    }
+}
+
+/// Surface deviation report for collider vs drawn geometry (`lint/fit.rs`).
+@derive(Copy, Eq, Show)
+pub struct LintSide {
+    pub worst: f64
+    pub at: DVec3
+    pub mean: f64
+}
+
+pub fn LintSide.zero() -> LintSide {
+    LintSide { worst: 0.0, at: DVec3.ZERO, mean: 0.0 }
+}
+
+@deterministic
+priv fn lint_fit_places(a: LintPlaced) -> Vec<DVec3> {
+    let out = Vec.new<DVec3>()
+    let step = a.shape.area / FIT_PLACES.to_f64()
+    if step <= 0.0 { return out }
+    let left = 0.0
+    let sample_body = |body: CheckBody, mut pts: Vec<DVec3>, mut rem: f64| {
+        for t in 0u64..body.triangles.len() {
+            let c = body.corners(t.to_u32())
+            rem += DVec3.length(DVec3.cross(c[1u64] - c[0u64], c[2u64] - c[0u64])) * 0.5
+            while rem > step {
+                rem -= step
+                let k = pts.len().to_f64()
+                let u_raw = 0.5 + k * 0.754_877_666_246_693
+                let v_raw = 0.5 + k * 0.569_840_290_998_053
+                let u = u_raw - std.f64.floor(u_raw)
+                let v = v_raw - std.f64.floor(v_raw)
+                if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v }
+                pts.push(a.place.transform_point3(c[0u64] + (c[1u64] - c[0u64]) * u + (c[2u64] - c[0u64]) * v))
+            }
+        }
+    }
+    for si in 0u64..a.shape.shells.len() {
+        sample_body(a.shape.shells[si].body, mut out, mut left)
+    }
+    sample_body(a.shape.sheets, mut out, mut left)
+    out
+}
+
+/// How far the surface of `a` lies outside all of `b`, ignoring points where `skip(p)` holds (`fit.rs::outside`).
+@deterministic
+pub fn lint_outside(a: LintPlaced, b: [LintPlaced], most: f64, skip: |DVec3| -> bool from { skip }) -> LintSide {
+    let .Some(own) = a.bounds() else { return LintSide.zero() }
+    let near_idx = Vec.new<u64>()
+    let near_inv = Vec.new<DAffine3>()
+    for i in 0u64..b.len() {
+        if b[i].bounds() is .Some(ob) {
+            if bounds_apart(own, ob) < most {
+                near_idx.push(i)
+                near_inv.push(b[i].place.inverse())
+            }
+        }
+    }
+    let out = LintSide.zero()
+    let sum = 0.0
+    let count: u64 = 0u64
+    let pts = lint_fit_places(a)
+    for pi in 0u64..pts.len() {
+        let p = pts[pi]
+        if skip(p) { continue }
+        let gap = most
+        for ni in 0u64..near_idx.len() {
+            let bi = near_idx[ni]
+            let local = near_inv[ni].transform_point3(p)
+            if b[bi].shape.inside(local) is .Some(_) {
+                gap = 0.0
+                break
+            }
+            let sh = b[bi].shape
+            for si in 0u64..sh.shells.len() {
+                if sh.shells[si].body.nearest(local, gap) is .Some(nr) {
+                    gap = unwrap.f64_min(gap, std.f64.abs(nr.signed))
+                }
+            }
+            if sh.sheets.nearest(local, gap) is .Some(nr) {
+                gap = unwrap.f64_min(gap, std.f64.abs(nr.signed))
+            }
+        }
+        sum += gap
+        count += 1u64
+        if gap > out.worst {
+            out.worst = gap
+            out.at = p
+        }
+    }
+    let denom = if count > 0u64 { count.to_f64() } else { 1.0 }
+    out.mean = sum / denom
+    out
+}
+
+/// UV mapping density & stretch metrics for one triangle (`lint/grain.rs`).
+@derive(Copy, Eq, Show)
+pub struct LintGrain {
+    /// Texels per metre (geometric mean along both axes).
+    pub texels: f64
+    /// Stretch ratio (longest / shortest singular value of UV Jacobian).
+    pub pulled: f64
+    /// Longest edge span in texels.
+    pub span: f64
+    /// Triangle area in square metres.
+    pub area: f64
+}
+
+/// Measure texel density & anisotropy on one 3D triangle with UV coordinates (`grain.rs::grain`).
+@deterministic
+pub fn lint_grain(at: [DVec3; 3], uv: [[f64; 2]; 3], size: [f64; 2]) -> Option<LintGrain> {
+    let a = at[1u64] - at[0u64]
+    let b = at[2u64] - at[0u64]
+    let n = DVec3.cross(a, b)
+    let area = DVec3.length(n) * 0.5
+    if !(area > 0.0 && std.f64.is_finite(area)) { return .None }
+    let x = DVec3.normalize(a)
+    let y = DVec3.cross(DVec3.normalize(n), x)
+    // 2x2 matrix flat = [[f00, f01], [f10, f11]] with columns (|a|, 0) and (b.x, b.y)
+    let f00 = DVec3.length(a)
+    let f01 = DVec3.dot(b, x)
+    let f11 = DVec3.dot(b, y)
+    let fdet = f00 * f11
+    if std.f64.abs(fdet) <= 1.0e-30 { return .None }
+    // Inverse of upper-triangular flat: [[1/f00, -f01/(f00*f11)], [0, 1/f11]]
+    let inv00 = 1.0 / f00
+    let inv01 = -f01 / fdet
+    let inv11 = 1.0 / f11
+
+    let on0x = (uv[1u64][0u64] - uv[0u64][0u64]) * size[0u64]
+    let on0y = (uv[1u64][1u64] - uv[0u64][1u64]) * size[1u64]
+    let on1x = (uv[2u64][0u64] - uv[0u64][0u64]) * size[0u64]
+    let on1y = (uv[2u64][1u64] - uv[0u64][1u64]) * size[1u64]
+
+    // m = [on0, on1] * flat^-1
+    let m00 = on0x * inv00
+    let m10 = on0y * inv00
+    let m01 = on0x * inv01 + on1x * inv11
+    let m11 = on0y * inv01 + on1y * inv11
+
+    let sum = m00 * m00 + m10 * m10 + m01 * m01 + m11 * m11
+    let det = std.f64.abs(m00 * m11 - m01 * m10)
+    let disc = unwrap.f64_max(sum * sum - 4.0 * det * det, 0.0)
+    let root = std.f64.sqrt(disc)
+    let long_s = std.f64.sqrt((sum + root) * 0.5)
+    let short_s = std.f64.sqrt(unwrap.f64_max((sum - root) * 0.5, 0.0))
+
+    let l0 = std.f64.sqrt(on0x * on0x + on0y * on0y)
+    let l1 = std.f64.sqrt(on1x * on1x + on1y * on1y)
+    let l2 = std.f64.sqrt((on1x - on0x) * (on1x - on0x) + (on1y - on0y) * (on1y - on0y))
+    let span = unwrap.f64_max(unwrap.f64_max(l0, l1), l2)
+    let pulled = if short_s > 0.0 { long_s / short_s } else { unwrap.F64_POS_INF }
+    .Some(LintGrain { texels: std.f64.sqrt(det), pulled, span, area })
+}
+
+/// Lamp visibility diagnosis (`lint/lamp.rs`).
+@derive(Copy, Eq, Show)
+pub enum LintLamp {
+    Inside { index: u64, depth: f64 }
+    Blocked { index: u64, share: f64 }
+    Idle
+}
+
+@deterministic
+priv fn lint_lamp_spread(k: u64, beam: Option<(DVec3, f64)>) -> DVec3 {
+    let (axis, half) = match beam {
+        .Some((ax, ha)) => (ax, ha)
+        .None => (DVec3.Y, pe_math.PI_F64)
+    }
+    let u = unwrap.dvec3_any_orthonormal_vector(axis)
+    let v = DVec3.cross(axis, u)
+    let height = 1.0 - (1.0 - std.f64.cos(half)) * (k.to_f64() + 0.5) / LAMP_RAYS.to_f64()
+    let turn = k.to_f64() * pe_math.PI_F64 * (3.0 - std.f64.sqrt(5.0))
+    let r = std.f64.sqrt(unwrap.f64_max(1.0 - height * height, 0.0))
+    let (sn, cs) = std.f64.sin_cos(turn)
+    axis * height + (u * cs + v * sn) * r
+}
+
+/// Check whether a lamp at `at` (optional spotlight `(direction, outer_half_rad)`) stands inside
+/// a shadow-casting solid, is blocked within 5 cm, or illuminates nothing within `radius` (`lamp.rs`).
+@deterministic
+pub fn lint_lamp(
+    at: DVec3,
+    beam: Option<(DVec3, f64)>,
+    radius: f64,
+    dark: [LintPlaced],
+    dark_active: [bool],
+    ground: |f64, f64| -> Option<f64> from { ground },
+) -> Option<LintLamp> {
+    let n = dark.len()
+    let best_in: Option<(u64, f64)> = .None
+    for i in 0u64..n {
+        if !dark_active[i] { continue }
+        let .Some(b) = dark[i].bounds() else { continue }
+        if !(dvec3_ge_all(at, b.min) && dvec3_le_all(at, b.max)) { continue }
+        if dark[i].shape.inside(dark[i].place.inverse().transform_point3(at)) is .Some(deep) {
+            let keep = match best_in { .Some(prev) => deep > prev.1, .None => true }
+            if keep { best_in = .Some((i, deep)) }
+        }
+    }
+    if best_in is .Some((idx, deep)) {
+        return .Some(.Inside { index: idx, depth: deep })
+    }
+
+    let entries = Vec.new<LintRayEntry>()
+    for i in 0u64..n {
+        if !dark_active[i] { continue }
+        if dark[i].bounds() is .Some(b) {
+            entries.push(LintRayEntry { id: i, bounds: b, back: dark[i].place.inverse(), placed_idx: i })
+        }
+    }
+    let rays = LintRays { entries: move entries }
+    let close_hits = Vec.filled<u64>(n, 0u64)
+    let lit = false
+    for k in 0u64..LAMP_RAYS {
+        let way = lint_lamp_spread(k, beam)
+        match rays.first(dark, at, way, radius) {
+            .Some((d, idx)) => {
+                if d < LAMP_HOUSING { close_hits[idx] = close_hits[idx] + 1u64 }
+                else { lit = true }
+            }
+            .None => {
+                let end = at + way * radius
+                if ground(end.x, end.z) is .Some(h) {
+                    if end.y < h { lit = true }
+                }
+            }
+        }
+    }
+    let sum: u64 = 0u64
+    let best_i: u64 = 0u64
+    let best_c: u64 = 0u64
+    for i in 0u64..n {
+        sum += close_hits[i]
+        if close_hits[i] > best_c { best_c = close_hits[i]; best_i = i }
+    }
+    let share = sum.to_f64() / LAMP_RAYS.to_f64()
+    if share > 0.9 && n > 0u64 {
+        return .Some(.Blocked { index: best_i, share })
+    }
+    if !lit && sum == 0u64 {
+        return .Some(.Idle)
+    }
+    .None
+}

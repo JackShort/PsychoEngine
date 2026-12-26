@@ -1,6 +1,6 @@
 """Two local players in the desktop player.
 
-Authors tests/fixtures/split.psy with scripts/author.py, exports it with
+Authors tests/fixtures/split.venom with scripts/author.py, exports it with
 export.native and plays it in a window. The keyboard is player one and a
 scripted controller joins as player two. Checks the two views, seats, the P2
 action names, rumble reaching the right seat, and a seat kept across an unplug.
@@ -77,7 +77,7 @@ def check(args, work):
         shutil.rmtree(work)
     work.mkdir(parents=True)
     env = dict(os.environ, ENGINE_NATIVE_PLAYER=str(PLAYER))
-    subprocess.run([sys.executable, "-B", str(ROOT/"scripts/author.py"), str(ROOT/"tests/fixtures/split.psy"),
+    subprocess.run([sys.executable, "-B", str(ROOT/"scripts/author.py"), str(ROOT/"tests/fixtures/split.venom"),
                     "--engine", str(args.engine), "--out", str(work/"author")], check=True, env=env, cwd=ROOT, timeout=900)
     report = json.loads((work/"author/author.json").read_text())
     call = dict(build=report["build"], path="dist/desktop", requestKey="native")

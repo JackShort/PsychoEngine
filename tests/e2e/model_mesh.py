@@ -1,4 +1,4 @@
-"""Reconstruct an original skinned glTF using only CLI, MCP and Psychoscript."""
+"""Reconstruct an original skinned glTF using only CLI, MCP and Venom scripts."""
 from pathlib import Path
 import argparse
 import base64
@@ -230,7 +230,7 @@ def check(client, names, revision):
     pose_binding = binding(client, derived["revision"], first)
     return dict(streams=stats, pages=count, nodes=len(nodes), joints=len(joints), morphs=len(names),
                 poseBinding=pose_binding,
-                meshId=first["meshId"], unchanged=True, adapters=["cli", "mcp", "psychoscript"])
+                meshId=first["meshId"], unchanged=True, adapters=["cli", "mcp", "venom"])
 
 
 if __name__ == "__main__":

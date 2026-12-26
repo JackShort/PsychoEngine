@@ -1,0 +1,511 @@
+/// Pure-Blood JSON value builders, cloning, equality, canonical encoding,
+/// hashing, and typed accessors over `std.json.Value` for `pe-cinema`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+/// Structured error returned by cinema validation, evaluation, and export routines.
+@derive(Eq, Show)
+pub struct CinemaError {
+    pub message: str
+}
+
+pub fn cin_err(message: str) -> CinemaError {
+    CinemaError { message: message.clone() }
+}
+
+pub fn jnull() -> std.json.Value { std.json.Value.Null }
+pub fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn ju32(v: u32) -> std.json.Value { std.json.Value.from_u64(v.to_u64()) }
+pub fn ju64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+pub fn ji32(v: i32) -> std.json.Value { std.json.Value.from_i64(v.to_i64()) }
+pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn jf32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    let c = if v == 0.0f32 { 0.0f32 } else { v }
+    let t = pe_codec.fmt_f32_shortest(c)
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jf64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    let c = if v == 0.0 { 0.0 } else { v }
+    let t = pe_codec.fmt_f64_shortest(c)
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jvec2_f32(v: [f32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3_f32(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    items.push(jf32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec4_f32(v: [f32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    items.push(jf32(v[2u64]))
+    items.push(jf32(v[3u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec2_f64(v: [f64; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf64(v[0u64]))
+    items.push(jf64(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3_f64(v: [f64; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf64(v[0u64]))
+    items.push(jf64(v[1u64]))
+    items.push(jf64(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec4_f64(v: [f64; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jf64(v[0u64]))
+    items.push(jf64(v[1u64]))
+    items.push(jf64(v[2u64]))
+    items.push(jf64(v[3u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju32_pair(a: u32, b: u32) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ju32(a))
+    items.push(ju32(b))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju64_pair(a: u64, b: u64) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ju64(a))
+    items.push(ju64(b))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju32_list(xs: [u32]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(ju32(xs[i])) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jstr_list(xs: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(jstr(xs[i])) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jobj_empty() -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+pub struct JObj {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn JObj.new() -> JObj {
+    JObj { keys: Vec.with_capacity<str>(8u64), values: Vec.with_capacity<std.json.Value>(8u64) }
+}
+
+pub fn JObj.put(mut o: JObj, key: str, move val: std.json.Value) {
+    for i in 0u64..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = move val
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(move val)
+}
+
+pub fn JObj.build(move o: JObj) -> std.json.Value {
+    std.json.Value.Object { keys: move o.keys.items, values: move o.values.items }
+}
+
+pub fn jclone(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value }
+        .Number { value } => std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            std.json.Value.List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                vs.push(jclone(values[i]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+pub fn jget(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found_idx: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found_idx = i.to_i64() }
+            }
+            if found_idx >= 0i64 { .Some(jclone(values[found_idx.to_u64()])) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn jhas(obj: std.json.Value, key: str) -> bool {
+    match obj {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn jset(mut obj: std.json.Value, key: str, move val: std.json.Value) {
+    let cur = std.mem.replace(mut obj, std.json.Value.Null)
+    match move cur {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found_idx: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key {
+                    found_idx = i.to_i64()
+                    break
+                }
+            }
+            if found_idx >= 0i64 {
+                values[found_idx.to_u64()] = move val
+            } else {
+                keys.push(key.clone())
+                values.push(move val)
+            }
+            obj = std.json.Value.Object { keys: move keys, values: move values }
+        }
+        other => {
+            obj = move other
+        }
+    }
+}
+
+pub fn jremove(mut obj: std.json.Value, key: str) -> bool {
+    let cur = std.mem.replace(mut obj, std.json.Value.Null)
+    match move cur {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let removed = false
+            let nk = Vec.with_capacity<str>(n)
+            let nv = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                if keys[i] == key {
+                    removed = true
+                } else {
+                    nk.push(keys[i].clone())
+                    nv.push(jclone(values[i]))
+                }
+            }
+            obj = std.json.Value.Object { keys: move nk.items, values: move nv.items }
+            removed
+        }
+        other => {
+            obj = move other
+            false
+        }
+    }
+}
+
+pub fn jequal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Number { .. }, .Number { .. }) => {
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(x), .Some(y)) => x == y
+                _ => false
+            }
+        }
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !jequal(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            let na = if ak.len() < av.len() { ak.len() } else { av.len() }
+            let nb = if bk.len() < bv.len() { bk.len() } else { bv.len() }
+            if na != nb { return false }
+            for i in 0u64..na {
+                let .Some(bv_item) = jget(b, ak[i]) else { return false }
+                if !jequal(av[i], bv_item) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn parse_json_str(text: str) -> std.json.Value fails { CinemaError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail cin_err("invalid JSON")
+    }
+}
+
+pub fn jencode_canonical(v: std.json.Value) -> str {
+    let raw = std.json.Value.encode(v)
+    pe_codec.canonicalize_json(raw) catch {
+        std.json.Bad { .. } => raw
+    }
+}
+
+pub fn jfingerprint(v: std.json.Value) -> str {
+    pe_codec.digest_str(jencode_canonical(v))
+}
+
+pub fn check_unknown_fields(obj: std.json.Value, allowed: [str], path: str) fails { CinemaError } {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let found: bool = for j in 0u64..allowed.len() {
+                    if allowed[j] == k { break true }
+                } else { false }
+                if !found {
+                    fail cin_err("unknown field ${path}.${k}")
+                }
+            }
+        }
+        _ => fail cin_err("${path}: expected a JSON object")
+    }
+}
+
+pub fn jread_bool(obj: std.json.Value, key: str, default: bool, path: str) -> bool fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    match v {
+        .Bool { value } => value
+        _ => fail cin_err("${path}.${key}: expected boolean")
+    }
+}
+
+pub fn jread_u32(obj: std.json.Value, key: str, default: u32, path: str) -> u32 fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    if v.as_u64() is .Some(u) {
+        if u <= 4_294_967_295u64 { return u.to_u32() }
+    }
+    fail cin_err("${path}.${key}: expected u32 integer")
+}
+
+pub fn jread_opt_u32(obj: std.json.Value, key: str, path: str) -> Option<u32> fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .Null => .None
+        _ => {
+            if v.as_u64() is .Some(u) {
+                if u <= 4_294_967_295u64 { return .Some(u.to_u32()) }
+            }
+            fail cin_err("${path}.${key}: expected u32 integer")
+        }
+    }
+}
+
+pub fn jread_f64(obj: std.json.Value, key: str, default: f64, path: str) -> f64 fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    if v.as_f64() is .Some(x) {
+        if std.f64.is_finite(x) { return x }
+    }
+    fail cin_err("${path}.${key}: expected finite number")
+}
+
+pub fn jread_f32(obj: std.json.Value, key: str, default: f32, path: str) -> f32 fails { CinemaError } {
+    let x = jread_f64(obj, key, default.to_f64(), path)?
+    let f = x.to_f32()
+    if !std.f32.is_finite(f) { fail cin_err("${path}.${key}: expected finite f32") }
+    f
+}
+
+pub fn jread_opt_f64(obj: std.json.Value, key: str, path: str) -> Option<f64> fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .Null => .None
+        _ => {
+            if v.as_f64() is .Some(x) {
+                if std.f64.is_finite(x) { return .Some(x) }
+            }
+            fail cin_err("${path}.${key}: expected finite number")
+        }
+    }
+}
+
+pub fn jread_str(obj: std.json.Value, key: str, default: str, path: str) -> str fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default.clone() }
+    match v {
+        .Str { value } => value.clone()
+        _ => fail cin_err("${path}.${key}: expected string")
+    }
+}
+
+pub fn jread_opt_str(obj: std.json.Value, key: str, path: str) -> Option<str> fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .Null => .None
+        .Str { value } => .Some(value.clone())
+        _ => fail cin_err("${path}.${key}: expected string")
+    }
+}
+
+pub fn jread_req_str(obj: std.json.Value, key: str, path: str) -> str fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { fail cin_err("${path}: missing ${key}") }
+    match v {
+        .Str { value } => value.clone()
+        _ => fail cin_err("${path}.${key}: expected string")
+    }
+}
+
+pub fn jread_u32_pair(obj: std.json.Value, key: str, default: [u32; 2], path: str) -> [u32; 2] fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail cin_err("${path}.${key}: expected 2 integers") }
+            let a = items[0u64].as_u64()
+            let b = items[1u64].as_u64()
+            match (a, b) {
+                (.Some(x), .Some(y)) => {
+                    if x <= 4_294_967_295u64 && y <= 4_294_967_295u64 {
+                        return [x.to_u32(), y.to_u32()]
+                    }
+                    fail cin_err("${path}.${key}: integer out of u32 range")
+                }
+                _ => fail cin_err("${path}.${key}: expected 2 u32 integers")
+            }
+        }
+        _ => fail cin_err("${path}.${key}: expected array of 2 integers")
+    }
+}
+
+pub fn jread_vec2_f64(obj: std.json.Value, key: str, default: [f64; 2], path: str) -> [f64; 2] fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail cin_err("${path}.${key}: expected 2 numbers") }
+            let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+            let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+            if !std.f64.is_finite(a) || !std.f64.is_finite(b) {
+                fail cin_err("${path}.${key}: expected finite numbers")
+            }
+            [a, b]
+        }
+        _ => fail cin_err("${path}.${key}: expected array of 2 numbers")
+    }
+}
+
+pub fn jread_vec3_f64(obj: std.json.Value, key: str, default: [f64; 3], path: str) -> [f64; 3] fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail cin_err("${path}.${key}: expected 3 numbers") }
+            let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+            let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+            let c = items[2u64].as_f64().unwrap_or(std.f64.NAN)
+            if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(c) {
+                fail cin_err("${path}.${key}: expected finite numbers")
+            }
+            [a, b, c]
+        }
+        _ => fail cin_err("${path}.${key}: expected array of 3 numbers")
+    }
+}
+
+pub fn jread_vec4_f64(obj: std.json.Value, key: str, default: [f64; 4], path: str) -> [f64; 4] fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail cin_err("${path}.${key}: expected 4 numbers") }
+            let a = items[0u64].as_f64().unwrap_or(std.f64.NAN)
+            let b = items[1u64].as_f64().unwrap_or(std.f64.NAN)
+            let c = items[2u64].as_f64().unwrap_or(std.f64.NAN)
+            let d = items[3u64].as_f64().unwrap_or(std.f64.NAN)
+            if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(c) || !std.f64.is_finite(d) {
+                fail cin_err("${path}.${key}: expected finite numbers")
+            }
+            [a, b, c, d]
+        }
+        _ => fail cin_err("${path}.${key}: expected array of 4 numbers")
+    }
+}
+
+pub fn jread_vec3_f32(obj: std.json.Value, key: str, default: [f32; 3], path: str) -> [f32; 3] fails { CinemaError } {
+    let d = jread_vec3_f64(obj, key, [default[0u64].to_f64(), default[1u64].to_f64(), default[2u64].to_f64()], path)?
+    [d[0u64].to_f32(), d[1u64].to_f32(), d[2u64].to_f32()]
+}
+
+pub fn jread_str_vec(obj: std.json.Value, key: str, path: str) -> Option<Vec<str>> fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .Null => .None
+        .List { items } => {
+            let out = Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone())
+                    _ => fail cin_err("${path}.${key}: expected array of strings")
+                }
+            }
+            .Some(move out)
+        }
+        _ => fail cin_err("${path}.${key}: expected array of strings")
+    }
+}
+
+pub fn jread_u32_vec(obj: std.json.Value, key: str, path: str) -> Option<Vec<u32>> fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .Null => .None
+        .List { items } => {
+            let out = Vec.with_capacity<u32>(items.len())
+            for i in 0u64..items.len() {
+                if items[i].as_u64() is .Some(u) {
+                    if u <= 4_294_967_295u64 {
+                        out.push(u.to_u32())
+                        continue
+                    }
+                }
+                fail cin_err("${path}.${key}: expected array of u32 integers")
+            }
+            .Some(move out)
+        }
+        _ => fail cin_err("${path}.${key}: expected array of u32 integers")
+    }
+}

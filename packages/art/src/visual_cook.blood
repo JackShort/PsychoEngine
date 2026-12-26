@@ -1,0 +1,787 @@
+/// Pure-Venom visual asset cooking pipeline: content-addressed identity & addressing,
+/// animation clip quantization, fibre flow encoding, glass depth / pane / multi-body
+/// back-to-front splitting (`origin/main` `visual/bodies.rs`), hair/fur groom cooking,
+/// Burley normalized diffusion subsurface skin & 8-influence skinning fallback, morph
+/// target snorm16 delta packing, vertex block packing, lightmap `LBP1`/`PELIGHT1` kept
+/// bakes & room atlas layout (wired to `unwrap.squarish`), voxel box-proxy fitting,
+/// foot sole measurement, wind sway packing, and strict mesh validation.
+///
+/// 1:1 parity port of `crates/art/src/visual/{address,bodies,clips,cook,flow,glass,groom,
+/// identity,kept,light,morph,pack,pane,proxy,room,shape,skin,soles,tangent,validation,wind}.rs`
+/// (`origin/main` `8cb8a1e02`). Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Visual Stream Magics & Limits (`visual.rs`, `cook.rs`, `morph.rs`, `light.rs`, `kept.rs`)
+// ---------------------------------------------------------------------------
+
+pub const VIZ3_MAGIC: u32 = 0x335a4956u32 // "VIZ3"
+pub const VIZ4_MAGIC: u32 = 0x345a4956u32 // "VIZ4"
+pub const VIZ5_MAGIC: u32 = 0x355a4956u32 // "VIZ5"
+pub const VIZ6_MAGIC: u32 = 0x365a4956u32 // "VIZ6"
+pub const RAY1_MAGIC: u32 = 0x31594152u32 // "RAY1"
+pub const LBP1_MAGIC: u32 = 0x4c425031u32 // "LBP1"
+pub const VISUAL_MAX_PARTS: u64 = 65_536u64
+pub const VISUAL_NATIVE_MAX_PARTS: u64 = 262_144u64
+pub const VISUAL_FIRST_DETAIL_PAGE: u32 = 32u32
+pub const VISUAL_MAX_PROXY_BOXES: u64 = 24u64
+pub const VISUAL_PACK_BLOCK: u64 = 64u64
+pub const VISUAL_PACK_GROUP: u64 = 1024u64
+pub const MAX_MORPH_DELTAS: u64 = 16_777_216u64
+pub const NATIVE_MAX_MORPH_DELTAS: u64 = 67_108_864u64
+pub const LIGHT_STEPS: u32 = 16u32
+pub const LIGHT_NOWHERE: u32 = 0xffff_ffffu32
+pub const LIGHT_MAX_EDGE: u32 = 16384u32
+pub const LIGHT_MAX_PAGES: u32 = 15u32
+pub const LIGHT_PROBE_WORDS: u64 = 16u64
+pub const LIGHT_MAX_PROBES: u64 = 131_072u64
+pub const GROOM_MIN_DENSITY_STRANDS: f32 = 200.0f32
+pub const GROOM_MAX_DENSITY_STRANDS: u32 = 1_000_000u32
+pub const GROOM_MAX_STRAND_SEGMENTS: u32 = 256u32
+
+// ---------------------------------------------------------------------------
+// Identity & Addressing (`visual/identity.rs`, `visual/address.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct VisualAddress {
+    pub mesh_id: str
+    pub page: u32
+    pub first_index: u32
+    pub index_count: u32
+    pub vertex_base: u32
+}
+
+/// Deterministic content-addressed mesh identity over vertices & indices (`identity.rs`).
+@deterministic
+pub fn compute_visual_mesh_id(vertices: [ModelVertex], indices: [u32]) -> str {
+    let buf = Vec.with_capacity<u8>(vertices.len() * MODEL_VERTEX_BYTES + indices.len() * 4u64 + 8u64)
+    push_u32_le(mut buf, VIZ6_MAGIC)
+    push_u32_le(mut buf, vertices.len().to_u32())
+    for i in 0u64..vertices.len() { push_model_vertex_le(mut buf, vertices[i]) }
+    for i in 0u64..indices.len() { push_u32_le(mut buf, indices[i]) }
+    pe_codec.digest(buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Animation Clip Cooking & Keyframe Precision (`visual/clips.rs`)
+// ---------------------------------------------------------------------------
+
+pub const CLIP_DEFAULT_ERROR: f32 = 1e-4f32
+pub const CLIP_WEIGHT_ERROR: f32 = 0.002f32
+pub const CLIP_STD_RATES: [f32; 9] = [24.0f32, 25.0f32, 30.0f32, 48.0f32, 50.0f32, 60.0f32, 90.0f32, 100.0f32, 120.0f32]
+
+@derive(Copy, Eq, Show)
+pub struct ClipPrecision {
+    pub pos_error_m: f32
+    pub rot_error_rad: f32
+    pub scale_error: f32
+    pub morph_error: f32
+    pub sample_rate: f32
+}
+
+pub fn ClipPrecision.default() -> ClipPrecision {
+    ClipPrecision {
+        pos_error_m: CLIP_DEFAULT_ERROR
+        rot_error_rad: 5e-4f32
+        scale_error: CLIP_DEFAULT_ERROR
+        morph_error: CLIP_WEIGHT_ERROR
+        sample_rate: 60.0f32
+    }
+}
+
+/// Decimates redundant linear keyframes within `error_tol` while preserving endpoints (`clips.rs`).
+@deterministic
+pub fn decimate_scalar_keyframes(times: [f32], values: [f32], error_tol: f32) -> (Vec<f32>, Vec<f32>) {
+    let n = min_u64(times.len(), values.len())
+    let out_t = Vec.new<f32>()
+    let out_v = Vec.new<f32>()
+    if n == 0u64 { return (move out_t, move out_v) }
+    out_t.push(times[0u64]); out_v.push(values[0u64])
+    if n == 1u64 { return (move out_t, move out_v) }
+    let anchor: u64 = 0u64
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        let t0 = times[anchor]; let v0 = values[anchor]
+        let t2 = times[i + 1u64]; let v2 = values[i + 1u64]
+        let span = pe_math.f32_max(t2 - t0, 1e-6f32)
+        let alpha = (times[i] - t0) / span
+        let interp = v0 + (v2 - v0) * alpha
+        if std.f32.abs(values[i] - interp) > error_tol {
+            out_t.push(times[i]); out_v.push(values[i])
+            anchor = i
+        }
+        i += 1u64
+    }
+    out_t.push(times[n - 1u64]); out_v.push(values[n - 1u64])
+    (move out_t, move out_v)
+}
+
+// ---------------------------------------------------------------------------
+// Fibre Flow Direction Encoding (`crates/art/src/visual/flow.rs`)
+// ---------------------------------------------------------------------------
+
+priv const FLOW_STEPS: f32 = 127.0f32
+
+@deterministic
+priv fn flow_unit(normal: [i8; 4]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(normal[0u64].to_f32() / FLOW_STEPS, normal[1u64].to_f32() / FLOW_STEPS, normal[2u64].to_f32() / FLOW_STEPS)
+}
+
+@deterministic
+priv fn flow_frame(normal: [i8; 4], n: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let ny_abs: i32 = abs_i32(normal[1u64].to_i32())
+    let axis = if ny_abs > 114i32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+    let side = vec3_normalize_or(n.cross(axis), pe_math.Vec3.unit_x())
+    (side, n.cross(side))
+}
+
+/// Encodes fibre root-to-tip direction into one signed byte around vertex normal (`visual/flow.rs::encode`).
+@deterministic
+pub fn flow_encode(normal: [i8; 4], direction: pe_math.Vec3) -> i8 {
+    let n0 = flow_unit(normal)
+    let len = n0.length()
+    if !(len > 0.0f32) || !direction.is_finite() { return 0i8 }
+    let n = n0.scale(1.0f32 / len)
+    let flat = direction.sub(n.scale(n.dot(direction)))
+    if flat.length_squared() <= 1e-10f32 * pe_math.f32_max(direction.length_squared(), 1e-30f32) {
+        return 0i8
+    }
+    let (side, up) = flow_frame(normal, n)
+    let turn = std.f32.atan2(flat.dot(up), flat.dot(side)) * FLOW_STEPS / pe_math.PI_F32
+    let step = pe_math.f32_clamp(std.f32.round(std.f32.abs(turn) + 0.5f32), 1.0f32, FLOW_STEPS)
+    let signed = if turn < 0.0f32 { -step } else { step }
+    signed.to_i8()
+}
+
+/// Decodes fibre direction tangent vector from `normal[3]` (`visual/flow.rs::decode`).
+@deterministic
+pub fn flow_decode(normal: [i8; 4]) -> Option<pe_math.Vec3> {
+    let byte = normal[3u64]
+    if byte == 0i8 { return .None }
+    let n0 = flow_unit(normal)
+    let len = n0.length()
+    if !(len > 1e-6f32) { return .None }
+    let n = n0.scale(1.0f32 / len)
+    let (side, up) = flow_frame(normal, n)
+    let sign: f32 = if byte < 0i8 { -1.0f32 } else { 1.0f32 }
+    let angle = (byte.to_f32() - 0.5f32 * sign) * pe_math.PI_F32 / FLOW_STEPS
+    let (s, c) = std.f32.sin_cos(angle)
+    .Some(side.scale(c).add(up.scale(s)))
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlowSummary {
+    pub kept: u64
+    pub assigned: u64
+    pub open: u64
+    pub collapsed: u64
+    pub mirrored: u64
+}
+
+/// Computes world-space direction of increasing V across one triangle (`visual/flow.rs::along_v`).
+@deterministic
+pub fn flow_along_v(p: [pe_math.Vec3; 3], uv: [pe_math.Vec2; 3]) -> Option<(pe_math.Vec3, bool)> {
+    let e1 = p[1u64].sub(p[0u64]); let e2 = p[2u64].sub(p[0u64])
+    let d1 = uv[1u64].sub(uv[0u64]); let d2 = uv[2u64].sub(uv[0u64])
+    let det = d1.x * d2.y - d1.y * d2.x
+    let span = d1.length_squared() * d2.length_squared()
+    if !(det * det > 1e-6f32 * span) || !std.f32.is_finite(det) { return .None }
+    let dir = e2.scale(d1.x).sub(e1.scale(d2.x)).scale(1.0f32 / det)
+    if dir.is_finite() { .Some((dir, det < 0.0f32)) } else { .None }
+}
+
+/// Fills missing flow bytes (`normal[3] == 0`) from UV V-gradient (`visual/flow.rs::from_uv`).
+@deterministic
+pub fn flow_from_uv(mut vertices: Vec<ModelVertex>, indices: [u32]) -> FlowSummary {
+    let nv = vertices.len()
+    let sum = Vec.filled<pe_math.Vec3>(nv, pe_math.Vec3.zero())
+    let collapsed: u64 = 0u64
+    let mirrored: u64 = 0u64
+    let tris = indices.len() / 3u64
+    for t in 0u64..tris {
+        let i0 = indices[t * 3u64].to_u64(); let i1 = indices[t * 3u64 + 1u64].to_u64(); let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p: [pe_math.Vec3; 3] = [
+            pe_math.Vec3.from_array(vertices[i0].pos),
+            pe_math.Vec3.from_array(vertices[i1].pos),
+            pe_math.Vec3.from_array(vertices[i2].pos),
+        ]
+        let uv: [pe_math.Vec2; 3] = [
+            pe_math.Vec2.from_array(vertices[i0].uv),
+            pe_math.Vec2.from_array(vertices[i1].uv),
+            pe_math.Vec2.from_array(vertices[i2].uv),
+        ]
+        match flow_along_v(p, uv) {
+            .Some((dir, mir)) => {
+                if mir { mirrored += 1u64 }
+                sum[i0] = sum[i0].add(dir); sum[i1] = sum[i1].add(dir); sum[i2] = sum[i2].add(dir)
+            }
+            .None => collapsed += 1u64
+        }
+    }
+    let kept: u64 = 0u64; let assigned: u64 = 0u64; let open: u64 = 0u64
+    for i in 0u64..nv {
+        if vertices[i].normal[3u64] != 0i8 {
+            kept += 1u64
+        } else {
+            let code = flow_encode(vertices[i].normal, sum[i])
+            if code != 0i8 {
+                vertices[i].normal[3u64] = code
+                assigned += 1u64
+            } else {
+                open += 1u64
+            }
+        }
+    }
+    FlowSummary { kept, assigned, open, collapsed, mirrored }
+}
+
+// ---------------------------------------------------------------------------
+// Subsurface Skin (Burley 2015 / Golubev 2019) & 8-Influence Skinning (`visual/skin.rs`)
+// ---------------------------------------------------------------------------
+
+pub const SKIN_SHAPE: [f32; 3] = [0.00045f32, 0.00009f32, 0.000072f32]
+pub const SKIN_MEAN_RADII: f32 = 2.5f32
+pub const SKIN_TAPS: u64 = 16u64
+pub const SKIN_REACH: f32 = 0.97f32
+pub const SKIN_THIN: f32 = 0.0005f32
+pub const SKIN_THICK: f32 = 0.064f32
+priv const SKIN_STEPS: f32 = 18.0f32
+
+@deterministic
+pub fn skin_through(distance: f32, d: f32) -> f32 {
+    let x = pe_math.f32_max(distance, 0.0f32) / d
+    0.25f32 * std.f32.exp(-x) + 0.75f32 * std.f32.exp(-x / 3.0f32)
+}
+
+@deterministic
+pub fn skin_enclosed(r: f32, d: f32) -> f32 {
+    1.0f32 - skin_through(r, d)
+}
+
+@deterministic
+pub fn skin_profile(r: f32, d: f32) -> f32 {
+    (std.f32.exp(-r / d) + std.f32.exp(-r / (3.0f32 * d))) / (8.0f32 * pe_math.PI_F32 * d * r)
+}
+
+/// Golubev (2019) closed-form inverse CDF radius enclosing energy share `u` (`visual/skin.rs::radius`).
+@deterministic
+pub fn skin_radius(u0: f32) -> f32 {
+    let u = pe_math.f32_clamp(1.0f32 - u0, 1e-6f32, 1.0f32).to_f64()
+    let g = 1.0 + 4.0 * u * (2.0 * u + std.f64.sqrt(1.0 + 4.0 * u * u))
+    let cbrt = std.f64.pow(g, 1.0 / 3.0)
+    let c = 1.0 + cbrt + 1.0 / cbrt
+    (3.0 * std.f64.ln(c / (4.0 * u))).to_f32()
+}
+
+/// Golden-angle 16-tap screen-space subsurface scattering kernel (`visual/skin.rs::taps`).
+@deterministic
+pub fn skin_taps() -> [[f32; 2]; 16] {
+    let out: [[f32; 2]; 16] = [[0.0f32; 2]; 16]
+    for i in 0u64..16u64 {
+        let u = (i.to_f32() + 0.5f32) / 16.0f32 * SKIN_REACH
+        out[i] = [skin_radius(u), i.to_f32() * 2.399_963_2f32]
+    }
+    out
+}
+
+/// Log-encoded skin thickness byte in `normal[3]` (`visual/skin.rs::encode` / `decode`).
+@deterministic
+pub fn skin_encode_thickness(metres: f32) -> i8 {
+    if !(metres > 0.0f32) { return 0i8 }
+    let ratio = pe_math.f32_max(metres / SKIN_THIN, 1.0f32)
+    let lg2 = std.f32.ln(ratio) / 0.69314718f32
+    pe_math.f32_min(std.f32.round(1.0f32 + SKIN_STEPS * lg2), 127.0f32).to_i8()
+}
+
+@deterministic
+pub fn skin_decode_thickness(byte: i8) -> Option<f32> {
+    if byte <= 0i8 { return .None }
+    .Some(SKIN_THIN * std.f32.pow(2.0f32, (byte.to_f32() - 1.0f32) / SKIN_STEPS))
+}
+
+/// High-fidelity 8-influence skin vertex with deterministic top-4 renormalized fallback.
+@derive(Copy, Eq, Show)
+pub struct Skin8Vertex {
+    pub joints: [u16; 8]
+    pub weights: [f32; 8]
+}
+
+@deterministic
+pub fn Skin8Vertex.to_top4_packed(s: Skin8Vertex) -> ([u16; 4], [u8; 4]) {
+    let idx: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    for i in 1u64..8u64 {
+        let k = idx[i]
+        let kw = s.weights[k]
+        let j = i
+        while j > 0u64 {
+            let p = idx[j - 1u64]
+            if kw > s.weights[p] || (kw == s.weights[p] && s.joints[k] < s.joints[p]) {
+                idx[j] = p; j -= 1u64
+            } else { break }
+        }
+        idx[j] = k
+    }
+    let j4: [u16; 4] = [s.joints[idx[0u64]], s.joints[idx[1u64]], s.joints[idx[2u64]], s.joints[idx[3u64]]]
+    let wsum = pe_math.f32_max(s.weights[idx[0u64]], 0.0f32) + pe_math.f32_max(s.weights[idx[1u64]], 0.0f32)
+        + pe_math.f32_max(s.weights[idx[2u64]], 0.0f32) + pe_math.f32_max(s.weights[idx[3u64]], 0.0f32)
+    if wsum <= 1e-8f32 { return (j4, [255u8, 0u8, 0u8, 0u8]) }
+    let w4: [u8; 4] = [0u8; 4]
+    let total: u32 = 0u32
+    for k in 0u64..4u64 {
+        let q = std.f32.round(pe_math.f32_max(s.weights[idx[k]], 0.0f32) / wsum * 255.0f32).to_u32()
+        w4[k] = min_u32(q, 255u32).to_u8()
+        total += w4[k].to_u32()
+    }
+    // Enforce exact sum == 255 on dominant weight
+    if total < 255u32 {
+        w4[0u64] = (w4[0u64].to_u32() + (255u32 - total)).to_u8()
+    } else if total > 255u32 && w4[0u64].to_u32() >= total - 255u32 {
+        w4[0u64] = (w4[0u64].to_u32() - (total - 255u32)).to_u8()
+    }
+    (j4, w4)
+}
+
+// ---------------------------------------------------------------------------
+// Wind Sway Packing (`crates/art/src/visual/wind.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct VisualWind {
+    pub amplitude: f32
+    pub flutter: f32
+    pub frequency: f32
+}
+
+pub fn VisualWind.default() -> VisualWind {
+    VisualWind { amplitude: 0.14f32, flutter: 0.035f32, frequency: 1.0f32 }
+}
+
+@deterministic
+pub fn VisualWind.valid(w: VisualWind) -> bool {
+    std.f32.is_finite(w.amplitude) && std.f32.is_finite(w.flutter) && std.f32.is_finite(w.frequency)
+        && w.amplitude > 0.0f32 && w.amplitude <= 2.0f32
+        && w.flutter >= 0.0f32 && w.flutter <= 0.5f32
+        && w.frequency >= 0.5f32 && w.frequency <= 4.0f32
+}
+
+/// Packs wind into bits 18..32 of `ModelInstance.refs.z` (`visual/wind.rs::Wind::pack`).
+@deterministic
+pub fn VisualWind.pack(w: VisualWind) -> u32 {
+    let amp = pe_math.f32_clamp(std.f32.round(std.f32.sqrt(pe_math.f32_clamp(w.amplitude / 2.0f32, 0.0f32, 1.0f32)) * 127.0f32), 1.0f32, 127.0f32).to_u32()
+    let flut = std.f32.round(pe_math.f32_clamp(w.flutter / 0.5f32, 0.0f32, 1.0f32) * 15.0f32).to_u32()
+    let freq = std.f32.round(pe_math.f32_clamp((w.frequency - 0.5f32) / 0.5f32, 0.0f32, 7.0f32)).to_u32()
+    (amp << 18u32) | (flut << 25u32) | (freq << 29u32)
+}
+
+@deterministic
+pub fn VisualWind.unpack(refs_z: u32) -> Option<VisualWind> {
+    let fam = (refs_z >> 8u32) & 7u32
+    if fam != 0u32 && fam != 6u32 { return .None }
+    let amp_bits = (refs_z >> 18u32) & 127u32
+    if amp_bits == 0u32 { return .None }
+    let a = amp_bits.to_f32() / 127.0f32
+    .Some(VisualWind {
+        amplitude: 2.0f32 * a * a
+        flutter: ((refs_z >> 25u32) & 15u32).to_f32() * (0.5f32 / 15.0f32)
+        frequency: 0.5f32 + ((refs_z >> 29u32) & 7u32).to_f32() * 0.5f32
+    })
+}
+
+@deterministic
+pub fn wind_encode_weight(weight: f32) -> i8 {
+    if !std.f32.is_finite(weight) || weight <= 0.0f32 { return 0i8 }
+    pe_math.f32_clamp(std.f32.round(weight * 127.0f32), 0.0f32, 127.0f32).to_i8()
+}
+
+// ---------------------------------------------------------------------------
+// Morph Target Snorm16 Packing (`crates/art/src/visual/morph.rs`)
+// ---------------------------------------------------------------------------
+
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct MorphDelta {
+    pub position: [i16; 3]
+    pub normal: [i16; 3]
+}
+
+@deterministic
+pub fn MorphDelta.pack(p: pe_math.Vec3, n: pe_math.Vec3, scale: f32) -> MorphDelta {
+    let inv = if scale > 1e-8f32 { 1.0f32 / scale } else { 0.0f32 }
+    MorphDelta {
+        position: [
+            std.f32.round(pe_math.f32_clamp(p.x * inv, -1.0f32, 1.0f32) * 32767.0f32).to_i16(),
+            std.f32.round(pe_math.f32_clamp(p.y * inv, -1.0f32, 1.0f32) * 32767.0f32).to_i16(),
+            std.f32.round(pe_math.f32_clamp(p.z * inv, -1.0f32, 1.0f32) * 32767.0f32).to_i16(),
+        ]
+        normal: [
+            std.f32.round(pe_math.f32_clamp(n.x * 0.5f32, -1.0f32, 1.0f32) * 32767.0f32).to_i16(),
+            std.f32.round(pe_math.f32_clamp(n.y * 0.5f32, -1.0f32, 1.0f32) * 32767.0f32).to_i16(),
+            std.f32.round(pe_math.f32_clamp(n.z * 0.5f32, -1.0f32, 1.0f32) * 32767.0f32).to_i16(),
+        ]
+    }
+}
+
+@deterministic
+pub fn MorphDelta.displacement(d: MorphDelta, scale: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        pe_math.f32_max(d.position[0u64].to_f32() / 32767.0f32, -1.0f32) * scale,
+        pe_math.f32_max(d.position[1u64].to_f32() / 32767.0f32, -1.0f32) * scale,
+        pe_math.f32_max(d.position[2u64].to_f32() / 32767.0f32, -1.0f32) * scale,
+    )
+}
+
+@deterministic
+pub fn MorphDelta.direction(d: MorphDelta) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        pe_math.f32_max(d.normal[0u64].to_f32() / 32767.0f32, -1.0f32) * 2.0f32,
+        pe_math.f32_max(d.normal[1u64].to_f32() / 32767.0f32, -1.0f32) * 2.0f32,
+        pe_math.f32_max(d.normal[2u64].to_f32() / 32767.0f32, -1.0f32) * 2.0f32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Glass Depth, Pane & Multi-Body Splitting (`visual/{glass,pane,bodies}.rs` — `origin/main`!)
+// ---------------------------------------------------------------------------
+
+pub const GLASS_MAX_BODIES: u64 = 32u64
+pub const GLASS_MAX_TRIANGLES: u64 = 20_000u64
+
+@derive(Copy, Eq, Show)
+pub struct GlassBody {
+    pub middle: pe_math.Vec3
+    pub first: u32
+    pub count: u32
+    pub thickness_m: f32
+    pub is_thin_pane: bool
+}
+
+priv fn uf_root(mut up: Vec<u32>, i0: u32) -> u32 {
+    let i = i0
+    while up[i.to_u64()] != i {
+        let p = up[i.to_u64()]
+        up[i.to_u64()] = up[p.to_u64()]
+        i = up[i.to_u64()]
+    }
+    i
+}
+
+/// Splits a glass mesh into connected bodies with nested containment (e.g., a bottle's inner wall
+/// merges into its outer wall, while a lantern's 4 panes become 4 independent back-to-front draw runs).
+/// Exact pure-Venom port of `origin/main:crates/art/src/visual/bodies.rs::split`!
+@deterministic
+pub fn split_glass_bodies(vertices: [ModelVertex], indices: [u32]) -> Option<(Vec<GlassBody>, Vec<u32>)> {
+    let tris = indices.len() / 3u64
+    if tris == 0u64 || tris > GLASS_MAX_TRIANGLES || (indices.len() % 3u64) != 0u64 {
+        return .None
+    }
+    let all = TraceBounds.empty()
+    for k in 0u64..indices.len() {
+        let vi = indices[k].to_u64()
+        if vi >= vertices.len() { return .None }
+        all = all.with(pe_math.Vec3.from_array(vertices[vi].pos))
+    }
+    let ext = all.hi.sub(all.lo)
+    let max_e = pe_math.f32_max(pe_math.f32_max(ext.x, ext.y), ext.z)
+    let cell = pe_math.f32_max(max_e * 1e-6f32, 1e-9f32)
+
+    let up = Vec.with_capacity<u32>(tris)
+    for t in 0u64..tris { up.push(t.to_u32()) }
+
+    // Quantize each corner position into (qx, qy, qz, tri_idx), sort to weld coincident points deterministically
+    let keys = Vec.with_capacity<[i64; 4]>(indices.len())
+    for k in 0u64..indices.len() {
+        let p = pe_math.Vec3.from_array(vertices[indices[k].to_u64()].pos)
+        let qx = std.f32.round((p.x - all.lo.x) / cell).to_i64()
+        let qy = std.f32.round((p.y - all.lo.y) / cell).to_i64()
+        let qz = std.f32.round((p.z - all.lo.z) / cell).to_i64()
+        keys.push([qx, qy, qz, (k / 3u64).to_i64()])
+    }
+    // Heapsort keys by (qx, qy, qz, tri)
+    let kn = keys.len()
+    let key_lt = |a: [i64; 4], b: [i64; 4]| -> bool {
+        if a[0u64] != b[0u64] { return a[0u64] < b[0u64] }
+        if a[1u64] != b[1u64] { return a[1u64] < b[1u64] }
+        if a[2u64] != b[2u64] { return a[2u64] < b[2u64] }
+        a[3u64] < b[3u64]
+    }
+    let st = kn / 2u64
+    while st > 0u64 {
+        st -= 1u64
+        let root = st
+        while true {
+            let ch = root * 2u64 + 1u64
+            if ch >= kn { break }
+            let sw = root
+            if key_lt(keys[sw], keys[ch]) { sw = ch }
+            if ch + 1u64 < kn && key_lt(keys[sw], keys[ch + 1u64]) { sw = ch + 1u64 }
+            if sw == root { break }
+            let tmp = keys[root]; keys[root] = keys[sw]; keys[sw] = tmp
+            root = sw
+        }
+    }
+    let end = kn
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = keys[end]; keys[end] = keys[0u64]; keys[0u64] = tmp
+        let root: u64 = 0u64
+        while true {
+            let ch = root * 2u64 + 1u64
+            if ch >= end { break }
+            let sw = root
+            if key_lt(keys[sw], keys[ch]) { sw = ch }
+            if ch + 1u64 < end && key_lt(keys[sw], keys[ch + 1u64]) { sw = ch + 1u64 }
+            if sw == root { break }
+            let t2 = keys[root]; keys[root] = keys[sw]; keys[sw] = t2
+            root = sw
+        }
+    }
+
+    for i in 1u64..kn {
+        let prev = keys[i - 1u64]; let cur = keys[i]
+        if prev[0u64] == cur[0u64] && prev[1u64] == cur[1u64] && prev[2u64] == cur[2u64] {
+            let ra = uf_root(mut up, prev[3u64].to_u32())
+            let rb = uf_root(mut up, cur[3u64].to_u32())
+            up[max_u32(ra, rb).to_u64()] = min_u32(ra, rb)
+        }
+    }
+
+    // Group triangles by root ID
+    let comp_roots = Vec.new<u32>()
+    let comp_bounds = Vec.new<TraceBounds>()
+    let comp_tris = Vec.new<Vec<u32>>()
+    for t in 0u64..tris {
+        let r = uf_root(mut up, t.to_u32())
+        let tb = TraceBounds.empty()
+            .with(pe_math.Vec3.from_array(vertices[indices[t * 3u64].to_u64()].pos))
+            .with(pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 1u64].to_u64()].pos))
+            .with(pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 2u64].to_u64()].pos))
+        let ci = for j in 0u64..comp_roots.len() {
+            if comp_roots[j] == r { break j }
+        } else { comp_roots.len() }
+        if ci == comp_roots.len() {
+            if comp_roots.len() >= GLASS_MAX_BODIES * 2u64 { return .None }
+            comp_roots.push(r)
+            comp_bounds.push(tb)
+            let lst = Vec.new<u32>()
+            lst.push(t.to_u32())
+            comp_tris.push(move lst)
+        } else {
+            comp_bounds[ci] = comp_bounds[ci].union(tb)
+            comp_tris[ci].push(t.to_u32())
+        }
+    }
+
+    // Sort components widest-first so outer shells absorb nested inner cavities (bottles)
+    let cn = comp_roots.len()
+    let c_ord = Vec.with_capacity<u64>(cn)
+    for i in 0u64..cn { c_ord.push(i) }
+    for i in 1u64..cn {
+        let k = c_ord[i]
+        let ks = comp_bounds[k].hi.sub(comp_bounds[k].lo).length_squared()
+        let j = i
+        while j > 0u64 {
+            let p = c_ord[j - 1u64]
+            let ps = comp_bounds[p].hi.sub(comp_bounds[p].lo).length_squared()
+            if ks > ps { c_ord[j] = p; j -= 1u64 } else { break }
+        }
+        c_ord[j] = k
+    }
+
+    let whole_b = Vec.new<TraceBounds>()
+    let whole_t = Vec.new<Vec<u32>>()
+    for oi in 0u64..cn {
+        let ci = c_ord[oi]
+        let cb = comp_bounds[ci]
+        let holder = for wi in 0u64..whole_b.len() {
+            let wb = whole_b[wi]
+            if wb.lo.x <= cb.lo.x && wb.lo.y <= cb.lo.y && wb.lo.z <= cb.lo.z
+                && wb.hi.x >= cb.hi.x && wb.hi.y >= cb.hi.y && wb.hi.z >= cb.hi.z
+            {
+                break wi
+            }
+        } else { whole_b.len() }
+        if holder < whole_b.len() {
+            for k in 0u64..comp_tris[ci].len() { whole_t[holder].push(comp_tris[ci][k]) }
+        } else {
+            whole_b.push(cb)
+            let copy_l = Vec.with_capacity<u32>(comp_tris[ci].len())
+            for k in 0u64..comp_tris[ci].len() { copy_l.push(comp_tris[ci][k]) }
+            whole_t.push(move copy_l)
+        }
+    }
+    if whole_b.len() > GLASS_MAX_BODIES { return .None }
+
+    // Emit contiguous triangle runs & measure thin-pane vs solid depth
+    let order = Vec.with_capacity<u32>(indices.len())
+    let bodies = Vec.with_capacity<GlassBody>(whole_b.len())
+    for wi in 0u64..whole_b.len() {
+        let b = whole_b[wi]
+        let first = order.len().to_u32()
+        for k in 0u64..whole_t[wi].len() {
+            let t = whole_t[wi][k].to_u64()
+            order.push(indices[t * 3u64])
+            order.push(indices[t * 3u64 + 1u64])
+            order.push(indices[t * 3u64 + 2u64])
+        }
+        let d = b.hi.sub(b.lo)
+        let min_d = pe_math.f32_min(pe_math.f32_min(d.x, d.y), d.z)
+        let max_d = pe_math.f32_max(pe_math.f32_max(d.x, d.y), d.z)
+        bodies.push(GlassBody {
+            middle: b.center()
+            first: first
+            count: (whole_t[wi].len() * 3u64).to_u32()
+            thickness_m: min_d
+            is_thin_pane: min_d <= 0.05f32 && max_d >= min_d * 12.0f32
+        })
+    }
+    .Some((move bodies, move order))
+}
+
+// ---------------------------------------------------------------------------
+// Groom, Light/Kept/Room, Soles, Proxy & Validation
+// (`groom.rs`, `light.rs`, `kept.rs`, `room.rs`, `soles.rs`, `validation.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct GroomSpec {
+    pub density_strands: u32
+    pub segments_per_strand: u32
+    pub length_m: f32
+    pub root_radius_m: f32
+    pub tip_radius_m: f32
+}
+
+@deterministic
+pub fn GroomSpec.validate(g: GroomSpec) -> Result<(), ArtError> {
+    if g.density_strands.to_f32() < GROOM_MIN_DENSITY_STRANDS || g.density_strands > GROOM_MAX_DENSITY_STRANDS
+        || g.segments_per_strand < 2u32 || g.segments_per_strand > GROOM_MAX_STRAND_SEGMENTS
+        || g.length_m <= 0.0f32 || g.root_radius_m <= 0.0f32 || g.tip_radius_m < 0.0f32
+    {
+        return .Err(.InvalidFormat("groom parameters out of range"))
+    }
+    .Ok(())
+}
+
+pub struct LightMirrorSpec {
+    pub side: u32
+    pub levels: u32
+    pub captures: Vec<[f32; 3]>
+}
+
+@deterministic
+pub fn LightMirrorSpec.level_texels(m: LightMirrorSpec, level: u32) -> u64 {
+    let s = (m.side >> level).to_u64()
+    6u64 * s * s
+}
+
+@deterministic
+pub fn LightMirrorSpec.total_texels(m: LightMirrorSpec) -> u64 {
+    let each: u64 = 0u64
+    for l in 0u32..m.levels { each += m.level_texels(l) }
+    each * m.captures.len()
+}
+
+@deterministic
+pub fn LightMirrorSpec.check(m: LightMirrorSpec) -> Result<(), ArtError> {
+    let pow2 = is_power_of_two_u64(m.side.to_u64()) && m.side >= 8u32 && m.side <= 1024u32
+    let lvls = m.levels >= 1u32 && m.levels <= ilog2_u32(m.side)
+    let caps = m.captures.len() >= 1u64 && m.captures.len() <= 341u64 && m.total_texels() <= (1u64 << 28u64)
+    if pow2 && lvls && caps { .Ok(()) } else { .Err(.InvalidFormat("invalid reflections of baked light")) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LightAirGrid {
+    pub dims: [u32; 3]
+    pub origin: [f32; 3]
+    pub step: [f32; 3]
+}
+
+@deterministic
+pub fn LightAirGrid.count(a: LightAirGrid) -> u64 {
+    a.dims[0u64].to_u64() * a.dims[1u64].to_u64() * a.dims[2u64].to_u64()
+}
+
+/// Probe `i` world position in X-then-Z-then-Y order (`visual/light.rs::Air::place`).
+@deterministic
+pub fn LightAirGrid.place(a: LightAirGrid, i: u64) -> [f32; 3] {
+    let w = a.dims[0u64].to_u64()
+    let d = a.dims[2u64].to_u64()
+    let cx = i % w
+    let cy = i / (w * d)
+    let cz = (i / w) % d
+    [
+        a.origin[0u64] + cx.to_f32() * a.step[0u64],
+        a.origin[1u64] + cy.to_f32() * a.step[1u64],
+        a.origin[2u64] + cz.to_f32() * a.step[2u64],
+    ]
+}
+
+/// Packs lightmap room rectangles into a near-square atlas using our pure-Blood `unwrap.squarish` (`visual/room.rs`).
+@deterministic
+pub fn pack_lightmap_room_atlas(part_sizes: [[u32; 2]], max_edge: u32) -> Option<([u32; 2], Vec<[u32; 2]>)> {
+    unwrap.squarish(part_sizes, LIGHT_STEPS, max_edge)
+}
+
+/// Foot sole plane extraction from lowest vertex support strip (`visual/soles.rs`).
+@derive(Copy, Eq, Show)
+pub struct SoleSurface {
+    pub sole_y: f32
+    pub center_xz: [f32; 2]
+    pub width_x: f32
+    pub length_z: f32
+    pub contact_vertices: u32
+}
+
+@deterministic
+pub fn measure_sole_surface(vertices: [ModelVertex], band_m: f32) -> Option<SoleSurface> {
+    if vertices.len() == 0u64 { return .None }
+    let min_y: f32 = std.f32.MAX
+    for i in 0u64..vertices.len() {
+        if vertices[i].pos[1u64] < min_y { min_y = vertices[i].pos[1u64] }
+    }
+    let lim = min_y + pe_math.f32_max(band_m, 0.005f32)
+    let x0: f32 = std.f32.MAX; let x1: f32 = -std.f32.MAX
+    let z0: f32 = std.f32.MAX; let z1: f32 = -std.f32.MAX
+    let cnt: u32 = 0u32
+    for i in 0u64..vertices.len() {
+        let p = vertices[i].pos
+        if p[1u64] <= lim {
+            if p[0u64] < x0 { x0 = p[0u64] }; if p[0u64] > x1 { x1 = p[0u64] }
+            if p[2u64] < z0 { z0 = p[2u64] }; if p[2u64] > z1 { z1 = p[2u64] }
+            cnt += 1u32
+        }
+    }
+    if cnt == 0u32 { return .None }
+    .Some(SoleSurface {
+        sole_y: min_y
+        center_xz: [(x0 + x1) * 0.5f32, (z0 + z1) * 0.5f32]
+        width_x: x1 - x0
+        length_z: z1 - z0
+        contact_vertices: cnt
+    })
+}
+
+/// Strict visual mesh validation (`visual/validation.rs`).
+@deterministic
+pub fn validate_visual_mesh(vertices: [ModelVertex], indices: [u32]) -> Result<(), ArtError> {
+    if (indices.len() % 3u64) != 0u64 {
+        return .Err(.InvalidFormat("index count must be a multiple of 3"))
+    }
+    for i in 0u64..vertices.len() {
+        let v = vertices[i]
+        if !std.f32.is_finite(v.pos[0u64]) || !std.f32.is_finite(v.pos[1u64]) || !std.f32.is_finite(v.pos[2u64])
+            || !std.f32.is_finite(v.uv[0u64]) || !std.f32.is_finite(v.uv[1u64])
+        {
+            return .Err(.InvalidData("non-finite vertex position or uv"))
+        }
+    }
+    let nv = vertices.len().to_u32()
+    for i in 0u64..indices.len() {
+        if indices[i] >= nv {
+            return .Err(.InvalidData("index out of vertex bounds"))
+        }
+    }
+    .Ok(())
+}

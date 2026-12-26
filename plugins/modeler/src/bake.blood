@@ -1,0 +1,247 @@
+/// High-to-low raycast texture baker (`bake_high_to_low`): transfers surface normals,
+/// ambient occlusion, and hit diagnostics from a detailed `high` solid onto a low-poly `low`
+/// solid using smooth-normal cage projection and `SimPool` 1T==4T parallelism.
+/// Matches `plugins/modeler/src/kernel/bake/` (`f51dca77f`).
+namespace pe_modeler
+
+@derive(Copy, Eq, Show)
+pub struct BakeSettings {
+    pub size: u32
+    pub extrude: f64
+    pub reach: f64
+}
+
+pub fn BakeSettings.default() -> BakeSettings {
+    BakeSettings { size: 128u32, extrude: 0.05, reach: 0.15 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BakeReport {
+    pub filled: f32
+    pub missed: f32
+    pub back: f32
+    pub steep: f32
+    pub max_away: f32
+}
+
+pub struct BakeResult {
+    pub size: u32
+    pub normal_rgba: Vec<u8>
+    pub ao_rgba: Vec<u8>
+    pub report: BakeReport
+}
+
+/// Möller-Trumbore ray-triangle intersection returning hit distance `t >= 0` if intersected.
+@deterministic
+pub fn ray_tri_hit(orig: DVec3, dir: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
+    let e1 = b - a
+    let e2 = c - a
+    let h = DVec3.cross(dir, e2)
+    let det = DVec3.dot(e1, h)
+    if std.f64.abs(det) < 1.0e-12 { return .None }
+    let inv = 1.0 / det
+    let s = orig - a
+    let u = inv * DVec3.dot(s, h)
+    if u < -1.0e-6 || u > 1.0 + 1.0e-6 { return .None }
+    let q = DVec3.cross(s, e1)
+    let v = inv * DVec3.dot(dir, q)
+    if v < -1.0e-6 || u + v > 1.0 + 1.0e-6 { return .None }
+    let t = inv * DVec3.dot(e2, q)
+    if t >= 0.0 { .Some(t) } else { .None }
+}
+
+priv struct BakeRow {
+    pub normal: Vec<u8>
+    pub ao: Vec<u8>
+    pub covered: u64
+    pub missed: u64
+    pub back: u64
+    pub steep: u64
+    pub max_away: f64
+}
+
+priv fn BakeRow.empty() -> BakeRow {
+    BakeRow { normal: Vec.new<u8>(), ao: Vec.new<u8>(), covered: 0u64, missed: 0u64, back: 0u64, steep: 0u64, max_away: 0.0 }
+}
+
+/// Bake high-poly tangent-space normal & AO maps onto `low` using `low_uvs` and `SimPool`.
+@deterministic
+pub fn bake_high_to_low(
+    low: Solid,
+    low_uvs: [[[f32; 2]; 3]],
+    high: Solid,
+    settings: BakeSettings,
+) -> BakeResult fails { Fault } {
+    if settings.size < 16u32 || settings.size > 4096u32 || (settings.size & (settings.size - 1u32)) != 0u32 {
+        fail Fault.new("bake_size", "Bake size ${settings.size} must be a power of two in 16..=4096.")
+    }
+    if high.is_empty() {
+        fail Fault.new("bake_source", "The detailed high-poly mesh has no triangles.")
+    }
+    if low.is_empty() || low_uvs.len() != low.triangles.len() {
+        fail Fault.new("bake_uvs", "Low-poly mesh must be non-empty with per-triangle UVs.")
+    }
+
+    // Precompute smooth vertex normals on `low` for gap-free cage rays.
+    let np = low.points.len()
+    let smooth_n = Vec.filled<DVec3>(np, DVec3.ZERO)
+    for t in 0u64..low.triangles.len() {
+        let cr = low.cross(t)
+        let tri = low.triangles[t]
+        for k in 0u64..3u64 { smooth_n[tri[k].to_u64()] = smooth_n[tri[k].to_u64()] + cr }
+    }
+    for i in 0u64..np { smooth_n[i] = unwrap.dvec3_normalize_or(smooth_n[i], DVec3.Y) }
+
+    // Precompute high-poly triangle normals & AABBs.
+    let nh = high.triangles.len()
+    let hi_norms = Vec.with_capacity<DVec3>(nh)
+    for t in 0u64..nh { hi_norms.push(high.normal(t)) }
+
+    let n_rows = settings.size.to_u64()
+    let sz_f = settings.size.to_f32()
+    let max_pix = (settings.size - 1u32).to_f32()
+
+    let row_buckets = Vec.with_capacity<Vec<u32>>(n_rows)
+    for _r in 0u64..n_rows { row_buckets.push(Vec.new<u32>()) }
+    for t in 0u64..low.triangles.len() {
+        let uvt = low_uvs[t]
+        let y0 = uvt[0u64][1u64] * sz_f; let y1 = uvt[1u64][1u64] * sz_f; let y2 = uvt[2u64][1u64] * sz_f
+        let lo_y = pe_math.f32_clamp(std.f32.floor(pe_math.f32_min(pe_math.f32_min(y0, y1), y2)), 0.0f32, max_pix).to_u64()
+        let hi_y = pe_math.f32_clamp(std.f32.ceil(pe_math.f32_max(pe_math.f32_max(y0, y1), y2)), 0.0f32, max_pix).to_u64()
+        let y = lo_y
+        while y <= hi_y {
+            row_buckets[y].push(t.to_u32())
+            y += 1u64
+        }
+    }
+
+    let rows = Vec.with_capacity<BakeRow>(n_rows)
+    for _r in 0u64..n_rows { rows.push(BakeRow.empty()) }
+    let max_dist = settings.extrude + settings.reach
+
+    std.sync.SimPool.par_chunks_mut<BakeRow>(mut rows.slice_mut(0u64, n_rows), 1u64, |row: u64, mut slot: [BakeRow]| {
+        let nr = Vec.filled<u8>(n_rows * 4u64, 0u8)
+        let ar = Vec.filled<u8>(n_rows * 4u64, 0u8)
+        let cov: u64 = 0u64; let mis: u64 = 0u64; let bck: u64 = 0u64; let stp: u64 = 0u64
+        let away = 0.0
+        let py = row.to_f32() + 0.5f32
+        let bucket = row_buckets[row].view_of()
+
+        for x in 0u64..n_rows {
+            let px = x.to_f32() + 0.5f32
+            let off = x * 4u64
+            let hit_low = false
+            let low_t: u64 = 0u64
+            let bu = 0.0f32; let bv = 0.0f32; let bw = 0.0f32
+            for bi in 0u64..bucket.len() {
+                let t = bucket[bi].to_u64()
+                let uvt = low_uvs[t]
+                let x0 = uvt[0u64][0u64] * sz_f; let y0 = uvt[0u64][1u64] * sz_f
+                let x1 = uvt[1u64][0u64] * sz_f; let y1 = uvt[1u64][1u64] * sz_f
+                let x2 = uvt[2u64][0u64] * sz_f; let y2 = uvt[2u64][1u64] * sz_f
+                let v0x = x1 - x0; let v0y = y1 - y0
+                let v1x = x2 - x0; let v1y = y2 - y0
+                let v2x = px - x0; let v2y = py - y0
+                let den = v0x * v1y - v1x * v0y
+                if std.f32.abs(den) < 1.0e-8f32 { continue }
+                let b1 = (v2x * v1y - v1x * v2y) / den
+                let b2 = (v0x * v2y - v2x * v0y) / den
+                let b0 = 1.0f32 - b1 - b2
+                if b0 >= -0.01f32 && b1 >= -0.01f32 && b2 >= -0.01f32 {
+                    hit_low = true; low_t = t
+                    bu = pe_math.f32_clamp(b0, 0.0f32, 1.0f32)
+                    bv = pe_math.f32_clamp(b1, 0.0f32, 1.0f32)
+                    bw = pe_math.f32_clamp(b2, 0.0f32, 1.0f32)
+                    break
+                }
+            }
+            if !hit_low {
+                nr[off] = 128u8; nr[off + 1u64] = 128u8; nr[off + 2u64] = 255u8; nr[off + 3u64] = 255u8
+                ar[off] = 255u8; ar[off + 1u64] = 255u8; ar[off + 2u64] = 255u8; ar[off + 3u64] = 255u8
+                continue
+            }
+            cov += 1u64
+            let tri = low.triangles[low_t]
+            let c = low.corners(low_t)
+            let p_low = c[0u64] * bu.to_f64() + c[1u64] * bv.to_f64() + c[2u64] * bw.to_f64()
+            let n_low = unwrap.dvec3_normalize_or(
+                smooth_n[tri[0u64].to_u64()] * bu.to_f64() + smooth_n[tri[1u64].to_u64()] * bv.to_f64() + smooth_n[tri[2u64].to_u64()] * bw.to_f64(),
+                low.normal(low_t),
+            )
+            let (tang, _, bitang) = basis_mat(n_low)
+            let ray_orig = p_low + n_low * settings.extrude
+            let ray_dir = -n_low
+
+            let best_found = false
+            let best_t = max_dist
+            let best_hn = n_low
+            let hit_back = false
+            for ht in 0u64..nh {
+                let hc = high.corners(ht)
+                if ray_tri_hit(ray_orig, ray_dir, hc[0u64], hc[1u64], hc[2u64]) is .Some(t_hit) {
+                    if t_hit <= best_t {
+                        let hn = hi_norms[ht]
+                        if DVec3.dot(hn, n_low) >= 0.0 {
+                            best_found = true
+                            best_t = t_hit
+                            best_hn = hn
+                        } else if !best_found {
+                            hit_back = true
+                        }
+                    }
+                }
+            }
+            if !best_found {
+                mis += 1u64
+                if hit_back { bck += 1u64 }
+                nr[off] = 128u8; nr[off + 1u64] = 128u8; nr[off + 2u64] = 255u8; nr[off + 3u64] = 255u8
+                ar[off] = 200u8; ar[off + 1u64] = 200u8; ar[off + 2u64] = 200u8; ar[off + 3u64] = 255u8
+                continue
+            }
+            let diff = std.f64.abs(best_t - settings.extrude)
+            if diff > away { away = diff }
+            let dot_nh = DVec3.dot(best_hn, n_low)
+            if dot_nh < 0.35 { stp += 1u64 }
+
+            let tx = DVec3.dot(best_hn, tang).to_f32()
+            let ty = DVec3.dot(best_hn, bitang).to_f32()
+            let tz = pe_math.f32_clamp(dot_nh.to_f32(), 0.0f32, 1.0f32)
+            nr[off] = f32_to_u8_clamped(tx * 0.5f32 + 0.5f32)
+            nr[off + 1u64] = f32_to_u8_clamped(ty * 0.5f32 + 0.5f32)
+            nr[off + 2u64] = f32_to_u8_clamped(tz * 0.5f32 + 0.5f32)
+            nr[off + 3u64] = 255u8
+
+            let ao_v = f32_to_u8_clamped(1.0f32 - pe_math.f32_clamp((diff / unwrap.f64_max(settings.reach, 1.0e-4)).to_f32() * 0.6f32, 0.0f32, 0.6f32))
+            ar[off] = ao_v; ar[off + 1u64] = ao_v; ar[off + 2u64] = ao_v; ar[off + 3u64] = 255u8
+        }
+        slot[0u64] = BakeRow { normal: move nr, ao: move ar, covered: cov, missed: mis, back: bck, steep: stp, max_away: away }
+    })
+
+    let total_bytes = n_rows * n_rows * 4u64
+    let normal_rgba = Vec.with_capacity<u8>(total_bytes)
+    let ao_rgba = Vec.with_capacity<u8>(total_bytes)
+    let cov_sum: u64 = 0u64; let mis_sum: u64 = 0u64; let bck_sum: u64 = 0u64; let stp_sum: u64 = 0u64
+    let max_away = 0.0
+    for r in 0u64..n_rows {
+        let rw = rows[r]
+        cov_sum += rw.covered; mis_sum += rw.missed; bck_sum += rw.back; stp_sum += rw.steep
+        if rw.max_away > max_away { max_away = rw.max_away }
+        for i in 0u64..rw.normal.len() {
+            normal_rgba.push(rw.normal[i])
+            ao_rgba.push(rw.ao[i])
+        }
+    }
+    let denom_cov = if cov_sum > 0u64 { cov_sum.to_f32() } else { 1.0f32 }
+    BakeResult {
+        size: settings.size
+        normal_rgba: move normal_rgba
+        ao_rgba: move ao_rgba
+        report: BakeReport {
+            filled: cov_sum.to_f32() / (n_rows * n_rows).to_f32()
+            missed: mis_sum.to_f32() / denom_cov
+            back: bck_sum.to_f32() / denom_cov
+            steep: stp_sum.to_f32() / denom_cov
+            max_away: max_away.to_f32()
+        }
+    }
+}

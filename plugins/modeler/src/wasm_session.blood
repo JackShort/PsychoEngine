@@ -1,0 +1,436 @@
+/// Pure-Blood linear-memory parity entrypoints for Native ARM64 == Wasm32 verification
+/// (zero `@export`, zero FFI; invoked directly by both native tests and scratch Wasm32 cdylib).
+namespace pe_modeler
+
+@derive(Eq)
+pub struct ModelerGeomDigestReport {
+    pub blake3_hex: str
+    pub box_vol: f64
+    pub cyl_vol: f64
+    pub union_vol: f64
+    pub cut_vol: f64
+    pub inter_vol: f64
+    pub bore_vol: f64
+    pub bevel_vol: f64
+    pub shell_vol: f64
+    pub slice_vol: f64
+    pub hull_vol: f64
+    pub all_closed: bool
+}
+
+@derive(Eq)
+pub struct ModelerPipelineDigestReport {
+    pub blake3_hex: str
+    pub crate_tris: u64
+    pub lantern_tris: u64
+    pub uv_charts: u64
+    pub uv_fill: f64
+    pub color_png_bytes: u64
+    pub bc7_bytes: u64
+    pub bake_filled: f32
+    pub preview_covered: u64
+    pub gpu_stream_words: u64
+    pub pemodel_bytes: u64
+    pub glb_bytes: u64
+    pub glb_issues: u64
+}
+
+@derive(Eq)
+pub struct ModelerAuthorDigestReport {
+    pub blake3_hex: str
+    pub command_count: u32
+    pub schema_count: u32
+    pub stock_presets_built: u32
+    pub stock_parts_built: u32
+    pub fuel_consumed: u64
+    pub anchor_hash: str
+}
+
+/// Scenario 1: Core Geometry, Profiles, 3D CSG Booleans (incl. cylinder bore through box),
+/// Bevel, Shell, Slice, Hull, Subdivide & Watertightness.
+@deterministic
+pub fn run_modeler_geom_csg_digest() -> ModelerGeomDigestReport fails { Fault } {
+    let h = pe_codec.Blake3Hasher.new()
+
+    // 1. Primitives & Extrude/Revolve/Sweep/Loft
+    let bx = shape_box([2.0, 2.0, 2.0], 0.0, .None)?
+    let cyl = shape_cylinder(0.4, .Some(0.4), 3.0, .Y, .Some(16u32))?
+    let gear = shape_extrude(.Gear { teeth: 8u32, radius: 0.5, depth: 0.08, bore: 0.15 }, 0.12, .Y, 1.0, 0.0, .None)?
+    let sphere = shape_sphere(0.6, .Some(16u32))?
+    let torus = shape_torus(0.6, 0.15, .Y, .Some(16u32))?
+
+    // 2. Overlapping Boxes CSG: Union, Cut, Intersect (exact inclusion-exclusion!)
+    let b1 = shape_box([2.0, 2.0, 2.0], 0.0, .None)?
+    let b2 = mod_transform(shape_box([2.0, 2.0, 2.0], 0.0, .None)?, [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0])?
+    let u_in = Vec.with_capacity<Solid>(2u64); u_in.push(b1.clone_solid()); u_in.push(b2.clone_solid())
+    let u_s = csg_union(u_in.view_of())?
+    let i_s = csg_intersect(u_in.view_of())?
+    let c_tools = Vec.with_capacity<Solid>(1u64); c_tools.push(b2.clone_solid())
+    let c_s = csg_cut(b1, c_tools.view_of(), .Some("notch"))?
+
+    // 3. Cylinder bore punched cleanly through the center of a 2x2x2 box!
+    let bore_tools = Vec.with_capacity<Solid>(1u64); bore_tools.push(cyl.clone_solid())
+    let bored = csg_cut(bx, bore_tools.view_of(), .Some("bore"))?
+
+    // 4. Bevel, Shell, Slice, Hull
+    let bev = mod_bevel(bx, .Word("all"), 0.15, .Some(1u32), .None, .None)?
+    let open_top: [str; 1] = ["top"]
+    let sh = mod_shell(bx, 0.2, open_top)?
+    let sl = csg_slice(bx, DVec3.new(0.0, 0.25, 0.0), DVec3.Y, .Some("cut"))?
+    let hl_in = Vec.with_capacity<Solid>(2u64); hl_in.push(bx.clone_solid()); hl_in.push(b2.clone_solid())
+    let hl = csg_hull(hl_in.view_of())?
+
+    let all_closed = bx.closure().is_closed()
+        && cyl.closure().is_closed()
+        && gear.closure().is_closed()
+        && sphere.closure().is_closed()
+        && torus.closure().is_closed()
+        && u_s.closure().is_closed()
+        && i_s.closure().is_closed()
+        && c_s.closure().is_closed()
+        && bored.closure().is_closed()
+        && bev.closure().is_closed()
+        && sh.closure().is_closed()
+        && sl.closure().is_closed()
+        && hl.closure().is_closed()
+
+    h.update_str(bx.digest())
+    h.update_str(cyl.digest())
+    h.update_str(gear.digest())
+    h.update_str(u_s.digest())
+    h.update_str(c_s.digest())
+    h.update_str(i_s.digest())
+    h.update_str(bored.digest())
+    h.update_str(bev.digest())
+    h.update_str(sh.digest())
+    h.update_str(sl.digest())
+    h.update_str(hl.digest())
+
+    ModelerGeomDigestReport {
+        blake3_hex: h.finish_hex()
+        box_vol: bx.volume()
+        cyl_vol: cyl.volume()
+        union_vol: u_s.volume()
+        cut_vol: c_s.volume()
+        inter_vol: i_s.volume()
+        bore_vol: bored.volume()
+        bevel_vol: bev.volume()
+        shell_vol: sh.volume()
+        slice_vol: sl.volume()
+        hull_vol: hl.volume()
+        all_closed
+    }
+}
+
+/// Scenario 2: Full Modeler Pipeline (Recipes -> Eval -> Check -> UV Unwrap -> PBR Paint ->
+/// PNG + BC7 Block Encoding -> Raycast Bake -> Preview Contact Sheet + `pe_gpu_abi` Stream ->
+/// `PEMODEL1` + GLB Export & Validate).
+@deterministic
+pub fn run_modeler_uv_finish_bake_digest() -> ModelerPipelineDigestReport fails { Fault } {
+    let h = pe_codec.Blake3Hasher.new()
+    let eval_cache = EvalCache.new()
+    let uv_cache = UnwrapCache.new()
+
+    // Build `crate` and `lantern` stock recipes deterministically (pure Venom, no host calls)
+    let rb_crate = RecipeBuilder.new("crate", DEFAULT_RECIPE_MEM_BYTES)
+    build_stock_recipe(mut rb_crate, "crate", 1.0)?
+    let crate_model = evaluate_doc(rb_crate.doc, mut eval_cache)?
+    let crate_rep = check_model(crate_model, rb_crate.doc)
+
+    let rb_lantern = RecipeBuilder.new("lantern", DEFAULT_RECIPE_MEM_BYTES)
+    build_stock_recipe(mut rb_lantern, "lantern", 1.0)?
+    let lantern_model = evaluate_doc(rb_lantern.doc, mut eval_cache)?
+
+    // UV unwrap + PBR texture paint + PNG + BC7 block compression
+    let fm = finish_model(crate_model, 64u32, mut uv_cache)?
+    let c_png = fm.color_png()?
+    let bc7 = fm.encode_blocks(.Bc7)?
+
+    // High-to-low raycast bake (beveled crate body onto plain box)
+    let low_box = shape_box([0.8, 0.8, 0.8], 0.0, .None)?
+    let low_m = Model.empty("low")
+    let low_dig = low_box.digest()
+    low_m.parts.push(ModelPart {
+        name: "low", parent: .None, origin: DVec3.new(0.0, 0.4, 0.0), solid: low_box.clone_solid(),
+        material: .None, joint: .None, sockets: Vec.new<ModelSocket>(), decals: Vec.new<ModelDecal>(),
+        colliders: Vec.new<ModelCollider>(), morphs: Vec.new<MorphTarget>(), touches: Vec.new<str>(),
+        mass: .None, digest: move low_dig,
+    })
+    let w_empty = Vec.new<f64>()
+    let low_uv = unwrap_model(low_m, w_empty.view_of(), .Some(32u64), mut uv_cache)?
+    let hi_shifted = crate_model.parts[0u64].solid.clone_solid()
+    hi_shifted.transform(DAffine3.from_translation(DVec3.new(0.0, -0.4, 0.0)))
+    let baked = bake_high_to_low(low_box, low_uv.uvs[0u64].view_of(), hi_shifted, BakeSettings { size: 32u32, extrude: 0.08, reach: 0.15 })?
+
+    // Software preview contact sheet + `pe_gpu_abi` WebGPU command stream
+    let shots = Vec.with_capacity<PreviewShot>(2u64)
+    shots.push(PreviewShot.hero())
+    shots.push(PreviewShot { lens: .Front, pass: .Normal, wireframe: false, section_y: .None })
+    let sheet = render_contact_sheet(crate_model, shots.view_of(), 48u32, 48u32)?
+    let gpu_words = encode_preview_gpu_stream(crate_model, 128u32, 128u32)
+
+    // `PEMODEL1` + validated self-contained `.glb`
+    let pem = write_pemodel1(model_to_pemodel(crate_model))
+    let glb = write_glb(crate_model, .Some(fm))?
+    let glb_issues = validate_glb(glb.view_of())
+
+    h.update_str(crate_model.digest())
+    h.update_str(lantern_model.digest())
+    h.update_str(if crate_rep.ok { "ok" } else { "bad" })
+    h.update(c_png.view_of())
+    h.update(bc7.data.view_of())
+    h.update(baked.normal_rgba.view_of())
+    h.update_str(sheet.digest())
+    h.update(pem.view_of())
+    h.update(glb.view_of())
+
+    ModelerPipelineDigestReport {
+        blake3_hex: h.finish_hex()
+        crate_tris: crate_model.triangles()
+        lantern_tris: lantern_model.triangles()
+        uv_charts: low_uv.chart_count
+        uv_fill: low_uv.filled
+        color_png_bytes: c_png.len()
+        bc7_bytes: bc7.data.len()
+        bake_filled: baked.report.filled
+        preview_covered: sheet.covered_pixels
+        gpu_stream_words: gpu_words.len()
+        pemodel_bytes: pem.len()
+        glb_bytes: glb.len()
+        glb_issues: glb_issues.len()
+    }
+}
+
+/// Scenario 3: `ModelerAuthorPlugin` (9 commands, 6 `@component` schemas, `@world_coord` + `@state`,
+/// Grant enforcement) + all stock presets & library parts.
+@deterministic
+pub fn run_modeler_author_digest() -> ModelerAuthorDigestReport fails { Fault } {
+    let h = pe_codec.Blake3Hasher.new()
+    let plugin = ModelerAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => fail Fault.new("plugin", "register_commands failed") }
+    pe_plugin.AuthorPlugin.register_schemas(plugin, mut sreg) catch { _ => fail Fault.new("plugin", "register_schemas failed") }
+
+    let defs = modeler_command_defs()
+    for i in 0u64..defs.len() { h.update_str(defs[i].name) }
+    let sdefs = modeler_schema_defs()
+    for i in 0u64..sdefs.len() { h.update_str(sdefs[i].schema_json) }
+
+    // Build all 8 stock presets + all 5 stock library parts
+    let eval_cache = EvalCache.new()
+    let built_presets: u32 = 0u32
+    for i in 0u64..8u64 {
+        let rb = RecipeBuilder.new(STOCK_RECIPES[i], DEFAULT_RECIPE_MEM_BYTES)
+        build_stock_recipe(mut rb, STOCK_RECIPES[i], 1.0)?
+        let m = evaluate_doc(rb.doc, mut eval_cache)?
+        h.update_str(m.digest())
+        built_presets += 1u32
+    }
+    let built_parts: u32 = 0u32
+    for i in 0u64..5u64 {
+        let rb = RecipeBuilder.new(STOCK_PARTS[i], DEFAULT_RECIPE_MEM_BYTES)
+        let n = build_stock_part(mut rb, STOCK_PARTS[i], 1.0)?
+        rb.add_part(STOCK_PARTS[i], n, .None, .None, .None)?
+        let m = evaluate_doc(rb.doc, mut eval_cache)?
+        h.update_str(m.digest())
+        built_parts += 1u32
+    }
+
+    // Floating-origin `@world_coord` + `@state` snapshot/digest check
+    let anchor = ModelerWorldAnchor.new()
+    anchor.origin = std.WorldPos.new(100.0, 2.0, -50.0)
+    anchor.socket_origins.push(std.WorldPos.new(101.0, 3.0, -49.0))
+    anchor.camera_eye = std.WorldPos.new(105.0, 6.0, -45.0)
+    anchor.rebase(std.WorldPos.new(100.0, 0.0, -50.0))
+    let st_hash = std.State.state_hash(anchor)
+    let st_buf = Vec.with_capacity<u8>(32u64)
+    for bi in 0u64..32u64 { st_buf.push(st_hash[bi]) }
+    let anchor_hash = pe_codec.hex_encode(st_buf.view_of())
+    h.update_str(anchor_hash)
+
+    ModelerAuthorDigestReport {
+        blake3_hex: h.finish_hex()
+        command_count: reg.len().to_u32()
+        schema_count: sreg.len().to_u32()
+        stock_presets_built: built_presets
+        stock_parts_built: built_parts
+        fuel_consumed: std.fuel.consumed()
+        anchor_hash: move anchor_hash
+    }
+}
+
+// ============================================================================
+// Pure-Blood Flat-Buffer Parity Entrypoints (for Native ARM64 == Wasm32 Harness)
+// ============================================================================
+
+@deterministic
+priv fn write_hex_out(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    let n = if hb.len() < out_hex.len() { hb.len() } else { out_hex.len() }
+    for i in 0u64..n { out_hex[i] = hb[i] }
+    n.to_u32()
+}
+
+/// Scenario 0 (`unwrap` crate parity): 1x2x3 box, 600-box `squarish`, curved cylinder, organic sphere.
+/// Writes 64-byte BLAKE3 hex digest to `out_hex` and 8 `u32` metrics to `out_metrics`.
+@deterministic
+pub fn run_modeler_unwrap_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    let h = pe_codec.Blake3Hasher.new()
+    let box_charts: u32 = 0u32
+    let box_area_bits: u32 = 0u32
+    let box_fill_bits: u32 = 0u32
+    let sq_w: u32 = 0u32
+    let sq_h: u32 = 0u32
+    let sq_fill_bits: u32 = 0u32
+    let cyl_charts: u32 = 0u32
+    let sph_charts: u32 = 0u32
+
+    // 1. 1x2x3 Box
+    if (try shape_box([1.0, 2.0, 3.0], 0.0, .None)) is .Ok(bx) {
+        let sh = bx.to_unwrap_shape()
+        let cs = unwrap.charts(sh, |_s: u32| -> bool { true }, 100.0)
+        box_charts = cs.len().to_u32()
+        let pieces = Vec.with_capacity<unwrap.Piece>(cs.len())
+        let area = 0.0
+        for i in 0u64..cs.len() {
+            cs[i].settle(1.0)
+            let p = unwrap.Piece.of(cs[i])
+            area += p.area
+            pieces.push(move p)
+        }
+        box_area_bits = std.f32.to_bits(area.to_f32())
+        if unwrap.pack(pieces.view_of(), .Some(1024u64)) is .Some((density, _places)) {
+            let grid_f = unwrap.GRID.to_f64()
+            let fill = area * density * density / (grid_f * grid_f)
+            box_fill_bits = std.f32.to_bits(fill.to_f32())
+        }
+        h.update_str(unwrap.digest_charts_and_pack(sh, .Some(1024u64)))
+    }
+
+    // 2. 600-box deterministic `squarish` (exact match to `crates/unwrap/src/rects.rs::six_hundred_boxes`)
+    let sizes = Vec.with_capacity<[u32; 2]>(600u64)
+    let state: u64 = 1u64
+    let sum_area: u64 = 0u64
+    for _i in 0u64..600u64 {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+        let w = (16u64 + ((state >> 33u64) % 96u64)).to_u32()
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+        let ht = (16u64 + ((state >> 33u64) % 96u64)).to_u32()
+        sizes.push([w, ht])
+        sum_area += w.to_u64() * ht.to_u64()
+    }
+    if unwrap.squarish(sizes.view_of(), 8u32, 4096u32) is .Some((sheet, places)) {
+        sq_w = sheet[0u64]
+        sq_h = sheet[1u64]
+        let fill = sum_area.to_f64() / (sq_w.to_f64() * sq_h.to_f64())
+        sq_fill_bits = std.f32.to_bits(fill.to_f32())
+        h.update_u32_le(sq_w)
+        h.update_u32_le(sq_h)
+        for i in 0u64..places.len() {
+            h.update_u32_le(places[i][0u64])
+            h.update_u32_le(places[i][1u64])
+        }
+    }
+
+    // 3. Curved cylinder (r=0.5, h=2.0, 24 segs)
+    if (try shape_cylinder(0.5, .Some(0.5), 2.0, .Y, .Some(24u32))) is .Ok(cyl) {
+        let sh = cyl.to_unwrap_shape()
+        let cs = unwrap.charts(sh, |_s: u32| -> bool { true }, 100.0)
+        cyl_charts = cs.len().to_u32()
+        h.update_str(unwrap.digest_charts_and_pack(sh, .Some(512u64)))
+    }
+
+    // 4. Organic sphere (r=1.0, 16 segs)
+    if (try shape_sphere(1.0, .Some(16u32))) is .Ok(sph) {
+        for i in 0u64..sph.surfaces.len() { sph.surfaces[i].kind = unwrap.SurfaceKind.Free }
+        let sh = sph.to_unwrap_shape()
+        let cs = unwrap.charts(sh, |_s: u32| -> bool { true }, 100.0)
+        sph_charts = cs.len().to_u32()
+        h.update_str(unwrap.digest_charts_and_pack(sh, .Some(512u64)))
+    }
+
+    if out_metrics.len() >= 8u64 {
+        out_metrics[0u64] = box_charts
+        out_metrics[1u64] = box_area_bits
+        out_metrics[2u64] = box_fill_bits
+        out_metrics[3u64] = sq_w
+        out_metrics[4u64] = sq_h
+        out_metrics[5u64] = sq_fill_bits
+        out_metrics[6u64] = cyl_charts
+        out_metrics[7u64] = sph_charts
+    }
+    write_hex_out(h.finish_hex(), mut out_hex)
+}
+
+/// Scenario 1 flat-buffer parity entrypoint (`geom + CSG + bore + bevel + shell + slice + hull`).
+@deterministic
+pub fn run_modeler_geom_csg_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    let rep = run_modeler_geom_csg_digest() catch { Fault { .. } => return 0u32 }
+    if out_metrics.len() >= 10u64 {
+        out_metrics[0u64] = std.f32.to_bits(rep.box_vol.to_f32())
+        out_metrics[1u64] = std.f32.to_bits(rep.union_vol.to_f32())
+        out_metrics[2u64] = std.f32.to_bits(rep.cut_vol.to_f32())
+        out_metrics[3u64] = std.f32.to_bits(rep.inter_vol.to_f32())
+        out_metrics[4u64] = std.f32.to_bits(rep.bore_vol.to_f32())
+        out_metrics[5u64] = std.f32.to_bits(rep.bevel_vol.to_f32())
+        out_metrics[6u64] = std.f32.to_bits(rep.shell_vol.to_f32())
+        out_metrics[7u64] = std.f32.to_bits(rep.slice_vol.to_f32())
+        out_metrics[8u64] = std.f32.to_bits(rep.hull_vol.to_f32())
+        out_metrics[9u64] = if rep.all_closed { 1u32 } else { 0u32 }
+    }
+    write_hex_out(rep.blake3_hex, mut out_hex)
+}
+
+/// Scenario 2 flat-buffer parity entrypoint (Recipes + UV + Finish + PNG + BC7 + Bake + Preview + PEMODEL1 + GLB).
+@deterministic
+pub fn run_modeler_pipeline_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    let rep = run_modeler_uv_finish_bake_digest() catch { Fault { .. } => return 0u32 }
+    if out_metrics.len() >= 10u64 {
+        out_metrics[0u64] = rep.crate_tris.to_u32()
+        out_metrics[1u64] = rep.lantern_tris.to_u32()
+        out_metrics[2u64] = rep.uv_charts.to_u32()
+        out_metrics[3u64] = std.f32.to_bits(rep.uv_fill.to_f32())
+        out_metrics[4u64] = rep.color_png_bytes.to_u32()
+        out_metrics[5u64] = rep.bc7_bytes.to_u32()
+        out_metrics[6u64] = std.f32.to_bits(rep.bake_filled)
+        out_metrics[7u64] = rep.preview_covered.to_u32()
+        out_metrics[8u64] = rep.gpu_stream_words.to_u32()
+        out_metrics[9u64] = rep.glb_bytes.to_u32()
+    }
+    write_hex_out(rep.blake3_hex, mut out_hex)
+}
+
+/// Scenario 3 flat-buffer parity entrypoint (`AuthorPlugin`, 9 cmds, 6 schemas, 8 presets, 5 parts, `@world_coord` + `@state`).
+@deterministic
+pub fn run_modeler_author_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    let rep = run_modeler_author_digest() catch { Fault { .. } => return 0u32 }
+    if out_metrics.len() >= 4u64 {
+        out_metrics[0u64] = rep.command_count
+        out_metrics[1u64] = rep.schema_count
+        out_metrics[2u64] = rep.stock_presets_built
+        out_metrics[3u64] = rep.stock_parts_built
+    }
+    write_hex_out(rep.blake3_hex, mut out_hex)
+}
+
+/// Hostile uncharged infinite-loop recipe proof for `--fuel` compiler backedge metering.
+/// Contains ZERO manual `std.fuel.charge(...)` calls — when compiled with `--fuel`, Venom v4's
+/// loop-backedge fuel instrumentation deterministically traps it and returns `"too_many_steps"`.
+pub fn run_hostile_uncharged_loop_proof(budget: u64) -> str {
+    let res: str = try {
+        let _ = run_recipe_metered("hostile_uncharged_loop", budget, DEFAULT_RECIPE_MEM_BYTES, |mut rb| {
+            let acc: u64 = 0u64
+            loop {
+                acc = acc + 1u64
+                if acc == 100_000_000_000u64 { break }
+            }
+            let _ = rb.doc.name
+            .Ok(())
+        })?
+        "escaped"
+    } catch {
+        f => f.code
+    }
+    res
+}

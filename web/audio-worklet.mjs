@@ -1,4 +1,4 @@
-// One persistent Rust sound bank for all five stereo buses. The rendering
+// One persistent Venom sound bank for all five stereo buses. The rendering
 // thread uses the precompiled release module and never loads a guest binary.
 // Under graphMix.spatial there are ten outputs: the five buses, then five of
 // 3D voices and zone returns that the page keeps out of its own room send.

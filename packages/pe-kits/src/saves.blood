@@ -1,0 +1,1237 @@
+/// Tier 2 Kit: `saves` (`1.1.0`) — Named save slots, versioned sections, schema migration
+/// hooks, BLAKE3-checksummed canonical payloads, autosave ring, corrupt-slot rollback,
+/// cross-run `progress`, and `PurseGame` (`kits/saves/{slots.psy, example.psy, 1.1.0.json}`).
+namespace pe_kits
+
+pub const SAVES_FORMAT: u32 = 1u32
+pub const SAVES_DEFAULT_SLOTS: u32 = 32u32
+pub const SAVES_MAX_SLOTS: u32 = 4096u32
+pub const SAVES_DEFAULT_BYTES: u64 = 1_048_576u64
+pub const SAVES_MAX_BYTES: u64 = 67_108_864u64
+pub const SAVES_MAX_SECTIONS: u64 = 256u64
+pub const SAVES_MAX_LABEL: u64 = 512u64
+
+/// Venom `@component` metadata describing one persisted save slot.
+@component
+@derive(Eq, Show)
+pub struct SaveSlotMeta {
+    pub name: str
+    pub label: str
+    pub tick: u32
+    pub serial: u32
+    pub bytes: u64
+    pub checksum: str
+}
+
+/// Venom `@state` canonical header summarizing a `SaveStore` directory.
+@state
+@derive(Copy, Eq, Show)
+pub struct SaveStoreMeta {
+    pub format: u32
+    pub serial: u32
+    pub slot_limit: u32
+    pub byte_limit: u64
+    pub slot_count: u32
+    pub autosave_ring_size: u32
+    pub autosave_cursor: u32
+}
+
+/// One versioned section stored inside a save slot (`{ version, data }`).
+@derive(Eq, Show)
+pub struct SaveSection {
+    pub version: u32
+    pub data_json: str
+}
+
+pub fn SaveSection.new(version: u32, data_json: str) -> SaveSection {
+    SaveSection { version, data_json: data_json.clone() }
+}
+
+pub fn SaveSection.clone_sec(s: SaveSection) -> SaveSection {
+    SaveSection { version: s.version, data_json: s.data_json.clone() }
+}
+
+/// Single step in a section schema migration (`from -> to`).
+pub struct SectionMigration {
+    pub from: u32
+    pub to: u32
+    pub rename: pe_codec.SortedMap<str>
+    pub remove: Vec<str>
+    /// Raw canonical JSON value literals for default fields (e.g. `"0"`, `"true"`, `"\"hi\""`).
+    pub defaults: pe_codec.SortedMap<str>
+}
+
+pub fn SectionMigration.new(from: u32, to: u32) -> SectionMigration {
+    SectionMigration {
+        from, to
+        rename: pe_codec.SortedMap.new<str>()
+        remove: Vec.new<str>()
+        defaults: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn SectionMigration.clone_mig(m: SectionMigration) -> SectionMigration {
+    SectionMigration {
+        from: m.from
+        to: m.to
+        rename: map_clone_str(m.rename)
+        remove: vec_str_clone(m.remove.view_of())
+        defaults: map_clone_str(m.defaults)
+    }
+}
+
+/// Reader contract for one section (`version`, `optional`, `migrations`).
+pub struct SectionContract {
+    pub has_version: bool
+    pub version: u32
+    pub optional: bool
+    pub migrations: Vec<SectionMigration>
+}
+
+pub fn SectionContract.exact(version: u32) -> SectionContract {
+    SectionContract {
+        has_version: true
+        version
+        optional: false
+        migrations: Vec.new<SectionMigration>()
+    }
+}
+
+pub fn SectionContract.any_version() -> SectionContract {
+    SectionContract {
+        has_version: false
+        version: 0u32
+        optional: false
+        migrations: Vec.new<SectionMigration>()
+    }
+}
+
+pub fn SectionContract.optional_v(version: u32) -> SectionContract {
+    SectionContract {
+        has_version: true
+        version
+        optional: true
+        migrations: Vec.new<SectionMigration>()
+    }
+}
+
+pub fn SectionContract.clone_contract(c: SectionContract) -> SectionContract {
+    let migs = Vec.with_capacity<SectionMigration>(c.migrations.len())
+    for i in 0u64..c.migrations.len() { migs.push(c.migrations[i].clone_mig()) }
+    SectionContract {
+        has_version: c.has_version
+        version: c.version
+        optional: c.optional
+        migrations: move migs
+    }
+}
+
+/// Stored save slot with BLAKE3 integrity checksum over canonical sections JSON.
+pub struct SaveSlot {
+    pub name: str
+    pub label: str
+    pub tick: u32
+    pub serial: u32
+    pub bytes: u64
+    pub checksum: str
+    pub sections: pe_codec.SortedMap<SaveSection>
+}
+
+pub fn SaveSlot.clone_slot(s: SaveSlot) -> SaveSlot {
+    let secs = pe_codec.SortedMap.with_capacity<SaveSection>(s.sections.len())
+    for i in 0u64..s.sections.len() {
+        let k = match s.sections.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if s.sections.val_at_view(i) is .Some(v) {
+            let _ = secs.insert(move k, v.clone_sec())
+        }
+    }
+    SaveSlot {
+        name: s.name.clone()
+        label: s.label.clone()
+        tick: s.tick
+        serial: s.serial
+        bytes: s.bytes
+        checksum: s.checksum.clone()
+        sections: move secs
+    }
+}
+
+/// Portable single-slot save document exported for host storage or cross-run transfer.
+pub struct SaveDocument {
+    pub format: u32
+    pub name: str
+    pub label: str
+    pub tick: u32
+    pub bytes: u64
+    pub checksum: str
+    pub sections: pe_codec.SortedMap<SaveSection>
+}
+
+pub fn SaveDocument.clone_doc(d: SaveDocument) -> SaveDocument {
+    let secs = pe_codec.SortedMap.with_capacity<SaveSection>(d.sections.len())
+    for i in 0u64..d.sections.len() {
+        let k = match d.sections.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if d.sections.val_at_view(i) is .Some(v) {
+            let _ = secs.insert(move k, v.clone_sec())
+        }
+    }
+    SaveDocument {
+        format: d.format
+        name: d.name.clone()
+        label: d.label.clone()
+        tick: d.tick
+        bytes: d.bytes
+        checksum: d.checksum.clone()
+        sections: move secs
+    }
+}
+
+/// Caller-owned multi-slot save directory with deterministic autosave ring support.
+pub struct SaveStore {
+    pub format: u32
+    pub serial: u32
+    pub slot_limit: u32
+    pub byte_limit: u64
+    pub slots: Vec<SaveSlot>
+    pub autosave_ring_size: u32
+    pub autosave_cursor: u32
+}
+
+pub fn SaveStore.clone_store(st: SaveStore) -> SaveStore {
+    let out = Vec.with_capacity<SaveSlot>(st.slots.len())
+    for i in 0u64..st.slots.len() { out.push(st.slots[i].clone_slot()) }
+    SaveStore {
+        format: st.format
+        serial: st.serial
+        slot_limit: st.slot_limit
+        byte_limit: st.byte_limit
+        slots: move out
+        autosave_ring_size: st.autosave_ring_size
+        autosave_cursor: st.autosave_cursor
+    }
+}
+
+pub fn SaveStore.meta(st: SaveStore) -> SaveStoreMeta {
+    SaveStoreMeta {
+        format: st.format
+        serial: st.serial
+        slot_limit: st.slot_limit
+        byte_limit: st.byte_limit
+        slot_count: st.slots.len().to_u32()
+        autosave_ring_size: st.autosave_ring_size
+        autosave_cursor: st.autosave_cursor
+    }
+}
+
+@derive(Eq, Show)
+pub struct MigratedNote {
+    pub id: str
+    pub from: u32
+    pub to: u32
+}
+
+pub struct SaveWriteReply {
+    pub slot: str
+    pub serial: u32
+    pub tick: u32
+    pub bytes: u64
+    pub checksum: str
+    pub created: bool
+    pub events: Vec<KitEvent>
+}
+
+pub struct UpgradeReply {
+    pub version: u32
+    pub from: u32
+    pub data_json: str
+}
+
+pub struct SaveLoadReply {
+    pub slot: str
+    pub label: str
+    pub tick: u32
+    pub serial: u32
+    pub sections: pe_codec.SortedMap<SaveSection>
+    pub migrated: Vec<MigratedNote>
+    pub events: Vec<KitEvent>
+}
+
+pub struct SaveRemoveReply {
+    pub slot: str
+    pub events: Vec<KitEvent>
+}
+
+@derive(Eq, Show)
+pub struct SectionSummary {
+    pub id: str
+    pub version: u32
+}
+
+pub struct SaveSlotRow {
+    pub name: str
+    pub label: str
+    pub tick: u32
+    pub serial: u32
+    pub bytes: u64
+    pub checksum: str
+    pub sections: Vec<SectionSummary>
+}
+
+pub struct SaveStoreView {
+    pub count: u64
+    pub limit: u32
+    pub bytes: u64
+    pub free: u64
+    pub latest: str
+    pub slots: Vec<SaveSlotRow>
+}
+
+pub struct ProgressReply {
+    pub ok: bool
+    pub sections: pe_codec.SortedMap<SaveSection>
+    pub migrated: Vec<MigratedNote>
+    pub refused: pe_codec.SortedMap<str>
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Section Encoding, Measurement, and BLAKE3 Checksum
+// ---------------------------------------------------------------------------
+
+/// Verifies `data_json` parses as a JSON object and returns its canonical sorted-key form.
+@deterministic
+priv fn canonical_json_object(data_json: str) -> Option<str> {
+    let parsed = std.json.Value.parse(data_json) catch { std.json.Bad { .. } => return .None }
+    match parsed {
+        .Object { .. } => {
+            let c = pe_codec.canonicalize_json(data_json) catch { std.json.Bad { .. } => return .None }
+            .Some(move c)
+        }
+        _ => .None
+    }
+}
+
+/// Serializes a sorted section table to canonical JSON (`{"sec":{"data":{...},"version":1}}`)
+/// and returns `(byte_len, canonical_json, blake3_hex)`.
+@deterministic
+pub fn saves_measure_sections(sections: pe_codec.SortedMap<SaveSection>) -> (u64, str, str) {
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_byte(123u8)
+    for i in 0u64..sections.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let k = match sections.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        jb.push_key(k)
+        if sections.val_at_view(i) is .Some(sec) {
+            // Canonical key order matching `slots.psy`: `{"version":V,"data":...}` -> sorted keys for BLAKE3
+            jb.push_raw("{\"version\":")
+            jb.push_u32(sec.version)
+            jb.push_raw(",\"data\":")
+            jb.push_raw(sec.data_json)
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_byte(125u8)
+    let raw = jb.into_str()
+    let len = raw.len()
+    let digest = pe_codec.digest_str(raw)
+    (len, move raw, move digest)
+}
+
+@deterministic
+priv fn saves_usable(store: SaveStore) -> bool {
+    store.format == SAVES_FORMAT
+        && store.slot_limit >= 1u32
+        && store.slot_limit <= SAVES_MAX_SLOTS
+        && store.byte_limit >= 256u64
+        && store.byte_limit <= SAVES_MAX_BYTES
+}
+
+@deterministic
+priv fn validate_and_clone_sections(
+    sections: pe_codec.SortedMap<SaveSection>,
+) -> Result<pe_codec.SortedMap<SaveSection>, KitError> {
+    let n = sections.len()
+    if n == 0u64 || n > SAVES_MAX_SECTIONS {
+        return .Err(KitError.of("sections"))
+    }
+    let out = pe_codec.SortedMap.with_capacity<SaveSection>(n)
+    for i in 0u64..n {
+        let id = match sections.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if !is_valid_id(id) {
+            return .Err(KitError.new("section", id))
+        }
+        match sections.val_at_view(i) {
+            .Some(sec) => {
+                if sec.version == 0u32 || !is_whole(sec.version.to_i64()) {
+                    return .Err(KitError.new("section", id))
+                }
+                let canon = match canonical_json_object(sec.data_json) {
+                    .Some(c) => move c
+                    .None => return .Err(KitError.new("section", id))
+                }
+                let _ = out.insert(move id, SaveSection { version: sec.version, data_json: move canon })
+            }
+            .None => return .Err(KitError.new("section", id))
+        }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Public `saves.slots` API
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn saves_initial(slots: u32, bytes: u64) -> Result<SaveStore, KitError> {
+    if slots < 1u32 || slots > SAVES_MAX_SLOTS || bytes < 256u64 || bytes > SAVES_MAX_BYTES {
+        return .Err(KitError.of("limit"))
+    }
+    .Ok(SaveStore {
+        format: SAVES_FORMAT
+        serial: 0u32
+        slot_limit: slots
+        byte_limit: bytes
+        slots: Vec.new<SaveSlot>()
+        autosave_ring_size: 4u32
+        autosave_cursor: 0u32
+    })
+}
+
+@deterministic
+pub fn saves_initial_default() -> SaveStore {
+    SaveStore {
+        format: SAVES_FORMAT
+        serial: 0u32
+        slot_limit: SAVES_DEFAULT_SLOTS
+        byte_limit: SAVES_DEFAULT_BYTES
+        slots: Vec.new<SaveSlot>()
+        autosave_ring_size: 4u32
+        autosave_cursor: 0u32
+    }
+}
+
+/// Emits the canonical JSON Schema for a `SaveStore` parameterized over caller section schemas.
+@deterministic
+pub fn saves_schema_json(section_schemas: pe_codec.SortedMap<str>, max_slots: u32) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"integer\",\"enum\":[")
+    jb.push_u32(SAVES_FORMAT)
+    jb.push_raw("]},\"limit\":{\"type\":\"object\",\"properties\":{\"bytes\":{\"type\":\"integer\",\"minimum\":0},\"slots\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"bytes\",\"slots\"]},\"serial\":{\"type\":\"integer\",\"minimum\":0},\"slots\":{\"type\":\"array\",\"maxItems\":")
+    jb.push_u32(max_slots)
+    jb.push_raw(",\"items\":{\"type\":\"object\",\"properties\":{\"bytes\":{\"type\":\"integer\",\"minimum\":0},\"checksum\":{\"type\":\"string\",\"maxLength\":64},\"label\":{\"type\":\"string\",\"maxLength\":512},\"name\":{\"type\":\"string\",\"maxLength\":64},\"sections\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..section_schemas.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let k = match section_schemas.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let sch = match section_schemas.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => "{}" }
+        jb.push_key(k)
+        jb.push_raw("{\"type\":\"object\",\"properties\":{\"data\":")
+        jb.push_raw(sch)
+        jb.push_raw(",\"version\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"data\",\"version\"]}")
+    }
+    jb.push_raw("}},\"serial\":{\"type\":\"integer\",\"minimum\":0},\"tick\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"bytes\",\"checksum\",\"label\",\"name\",\"sections\",\"serial\",\"tick\"]}}},\"required\":[\"format\",\"limit\",\"serial\",\"slots\"]}")
+    jb.into_str()
+}
+
+/// Brings a store written by an older release up to `SAVES_FORMAT` (rejects `"newer"` or `"format"`).
+@deterministic
+pub fn saves_adopt(store: SaveStore) -> Result<SaveStore, KitError> {
+    if store.format < 1u32 { return .Err(KitError.of("format")) }
+    if store.format > SAVES_FORMAT { return .Err(KitError.of("newer")) }
+    if !saves_usable(store) { return .Err(KitError.of("format")) }
+    .Ok(store.clone_store())
+}
+
+@deterministic
+priv fn find_slot_index(slots: [SaveSlot], name: str) -> Option<u64> {
+    for i in 0u64..slots.len() {
+        if slots[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+priv fn sort_slots_by_name(mut slots: Vec<SaveSlot>) {
+    let n = slots.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && pe_codec.cmp_str_bytes(slots[j - 1u64].name, slots[j].name) is .Greater {
+            slots.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+@deterministic
+priv fn store_slot_internal(
+    mut store: SaveStore,
+    name: str,
+    move sections: pe_codec.SortedMap<SaveSection>,
+    tick: u32,
+    label_opt: Option<str>,
+    event_kind: str,
+) -> Result<SaveWriteReply, KitError> {
+    kit_charge_fuel(4u64)
+    if !is_valid_id(name) {
+        return .Err(KitError.new("name", name))
+    }
+    let at = find_slot_index(store.slots.view_of(), name)
+    let label = match label_opt {
+        .Some(l) => l.clone()
+        .None => match at {
+            .Some(idx) => store.slots[idx].label.clone()
+            .None => ""
+        }
+    }
+    if !is_whole(tick.to_i64()) || label.len() > SAVES_MAX_LABEL {
+        return .Err(KitError.new("meta", name))
+    }
+    let created = at is .None
+    if created && store.slots.len() >= store.slot_limit.to_u64() {
+        return .Err(KitError.new("full", name))
+    }
+    let (bytes, _raw, checksum) = saves_measure_sections(sections)
+    if bytes > store.byte_limit {
+        return .Err(KitError.new("size", name))
+    }
+    let next_serial = store.serial + 1u32
+    store.serial = next_serial
+    let slot = SaveSlot {
+        name: name.clone()
+        label: move label
+        tick
+        serial: next_serial
+        bytes
+        checksum: checksum.clone()
+        sections: move sections
+    }
+    match at {
+        .Some(idx) => { store.slots[idx] = move slot }
+        .None => {
+            store.slots.push(move slot)
+            sort_slots_by_name(mut store.slots)
+        }
+    }
+    let ejb = world.JsonBuf.with_capacity(128u64)
+    ejb.push_raw("{\"bytes\":")
+    ejb.push_u64(bytes)
+    ejb.push_raw(",\"serial\":")
+    ejb.push_u32(next_serial)
+    ejb.push_raw(",\"slot\":")
+    ejb.push_str(name)
+    ejb.push_raw(",\"tick\":")
+    ejb.push_u32(tick)
+    ejb.push_byte(125u8)
+    let events = Vec.new<KitEvent>()
+    events.push(KitEvent.new(event_kind, ejb.into_str()))
+    .Ok(SaveWriteReply {
+        slot: name.clone()
+        serial: next_serial
+        tick
+        bytes
+        checksum
+        created
+        events: move events
+    })
+}
+
+/// Writes or updates a named save slot with BLAKE3-sealed canonical sections.
+@deterministic
+pub fn saves_write(
+    mut store: SaveStore,
+    name: str,
+    sections: pe_codec.SortedMap<SaveSection>,
+    tick: u32,
+    label_opt: Option<str>,
+) -> Result<SaveWriteReply, KitError> {
+    if !saves_usable(store) { return .Err(KitError.of("format")) }
+    let checked = validate_and_clone_sections(sections)?
+    store_slot_internal(mut store, name, move checked, tick, label_opt, "saves.written")
+}
+
+/// Applies declarative rename/remove/default migration steps to a JSON object,
+/// with an optional Venom local-closure hook `apply_hook(step_from, json) -> Result<str, str>`.
+@deterministic
+pub fn saves_upgrade_with_hook(
+    part: SaveSection,
+    contract: SectionContract,
+    apply_hook: |u32, str| -> Result<str, str>,
+) -> Result<UpgradeReply, KitError> {
+    kit_charge_fuel(3u64)
+    if part.version == 0u32 || !is_whole(part.version.to_i64()) {
+        return .Err(KitError.of("section"))
+    }
+    let data_str = match canonical_json_object(part.data_json) {
+        .Some(c) => move c
+        .None => return .Err(KitError.of("section"))
+    }
+    let target = if contract.has_version { contract.version } else { part.version }
+    if !is_whole(target.to_i64()) || part.version > target {
+        return .Err(KitError.of("newer"))
+    }
+    let ver = part.version
+    while ver < target {
+        kit_charge_fuel(2u64)
+        let step_idx: Option<u64> = .None
+        for i in 0u64..contract.migrations.len() {
+            if contract.migrations[i].from == ver {
+                step_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(si) = step_idx else {
+            return .Err(KitError.of("migration"))
+        }
+        let step = contract.migrations[si]
+        if step.to <= ver || step.to > target || !is_whole(step.to.to_i64()) {
+            return .Err(KitError.of("migration"))
+        }
+        // Parse object into SortedMap<str> of raw JSON values for deterministic rewrite.
+        let parsed = std.json.Value.parse(data_str) catch { std.json.Bad { .. } => return .Err(KitError.of("migration")) }
+        let fields = pe_codec.SortedMap.new<str>()
+        match parsed {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    let enc = std.json.encode<std.json.Value>(values[i])
+                    let canon_val = pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc }
+                    let _ = fields.insert(keys[i].clone(), move canon_val)
+                }
+            }
+            _ => return .Err(KitError.of("migration"))
+        }
+        // 1. Rename keys (reject collision with an existing key)
+        for ri in 0u64..step.rename.len() {
+            let old_k = match step.rename.key_at(ri) { .Some(k) => k.to_owned(), .None => "" }
+            let new_k = match step.rename.val_at_view(ri) { .Some(v) => v.to_owned(), .None => "" }
+            if !fields.contains(old_k) { continue }
+            if new_k.len() == 0u64 || fields.contains(new_k) {
+                return .Err(KitError.of("migration"))
+            }
+            if fields.remove(old_k) is .Some(val) {
+                let _ = fields.insert(move new_k, move val)
+            }
+        }
+        // 2. Remove dropped fields
+        for di in 0u64..step.remove.len() {
+            let _ = fields.remove(step.remove[di])
+        }
+        // 3. Apply defaults where key is absent
+        for fi in 0u64..step.defaults.len() {
+            let dk = match step.defaults.key_at(fi) { .Some(k) => k.to_owned(), .None => "" }
+            if !fields.contains(dk) {
+                let dv = match step.defaults.val_at_view(fi) { .Some(v) => v.to_owned(), .None => "null" }
+                let _ = fields.insert(move dk, move dv)
+            }
+        }
+        // Re-encode canonical JSON object
+        let jb = world.JsonBuf.with_capacity(128u64)
+        jb.push_byte(123u8)
+        for fi in 0u64..fields.len() {
+            if fi > 0u64 { jb.push_byte(44u8) }
+            let fk = match fields.key_at(fi) { .Some(k) => k.to_owned(), .None => "" }
+            let fv = match fields.val_at_view(fi) { .Some(v) => v.to_owned(), .None => "null" }
+            jb.push_key(fk)
+            jb.push_raw(fv)
+        }
+        jb.push_byte(125u8)
+        let after_decl = jb.into_str()
+        // 4. Optional custom Venom closure transform
+        let hooked = match apply_hook(ver, after_decl) {
+            .Ok(s) => move s
+            .Err(_) => return .Err(KitError.of("migration"))
+        }
+        data_str = match canonical_json_object(hooked) {
+            .Some(c) => move c
+            .None => return .Err(KitError.of("migration"))
+        }
+        ver = step.to
+    }
+    .Ok(UpgradeReply { version: ver, from: part.version, data_json: move data_str })
+}
+
+/// Upgrades a section using declarative migration steps (no custom closure transform).
+@deterministic
+pub fn saves_upgrade_section(part: SaveSection, contract: SectionContract) -> Result<UpgradeReply, KitError> {
+    saves_upgrade_with_hook(part, contract, |_v: u32, s: str| -> Result<str, str> { .Ok(s.clone()) })
+}
+
+/// Verifies a slot's BLAKE3 integrity checksum and byte length before loading.
+@deterministic
+pub fn saves_verify_slot_integrity(slot: SaveSlot) -> bool {
+    let (bytes, _raw, digest) = saves_measure_sections(slot.sections)
+    bytes == slot.bytes && digest == slot.checksum
+}
+
+/// Reads and migrates a named slot without mutating the stored slot.
+/// Fails closed with `"corrupt"` if the slot's BLAKE3 checksum does not match its payload.
+@deterministic
+pub fn saves_load(
+    store: SaveStore,
+    name: str,
+    contract_opt: Option<pe_codec.SortedMap<SectionContract>>,
+) -> Result<SaveLoadReply, KitError> {
+    kit_charge_fuel(4u64)
+    if !saves_usable(store) { return .Err(KitError.of("format")) }
+    let .Some(idx) = find_slot_index(store.slots.view_of(), name) else {
+        return .Err(KitError.new("missing", name))
+    }
+    let slot = store.slots[idx]
+    if !saves_verify_slot_integrity(slot) {
+        return .Err(KitError.new("corrupt", name))
+    }
+    let out = pe_codec.SortedMap.new<SaveSection>()
+    let migrated = Vec.new<MigratedNote>()
+    match contract_opt {
+        .Some(contract) => {
+            for i in 0u64..contract.len() {
+                let id = match contract.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+                let want = match contract.val_at_view(i) {
+                    .Some(wv) => wv.clone_contract()
+                    .None => SectionContract.any_version()
+                }
+                match slot.sections.get_view(id) {
+                    .None => {
+                        if want.optional { continue }
+                        return .Err(KitError.new("absent", id))
+                    }
+                    .Some(part) => {
+                        let up = match saves_upgrade_section(part.clone_sec(), want) {
+                            .Ok(r) => move r
+                            .Err(e) => return .Err(KitError.new(e.reason, id))
+                        }
+                        if up.from != up.version {
+                            migrated.push(MigratedNote { id: id.clone(), from: up.from, to: up.version })
+                        }
+                        let _ = out.insert(move id, SaveSection { version: up.version, data_json: up.data_json })
+                    }
+                }
+            }
+        }
+        .None => {
+            for i in 0u64..slot.sections.len() {
+                let id = match slot.sections.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+                if slot.sections.val_at_view(i) is .Some(part) {
+                    let _ = out.insert(move id, part.clone_sec())
+                }
+            }
+        }
+    }
+    let ejb = world.JsonBuf.with_capacity(96u64)
+    ejb.push_raw("{\"serial\":")
+    ejb.push_u32(slot.serial)
+    ejb.push_raw(",\"slot\":")
+    ejb.push_str(slot.name)
+    ejb.push_raw(",\"tick\":")
+    ejb.push_u32(slot.tick)
+    ejb.push_byte(125u8)
+    let events = Vec.new<KitEvent>()
+    events.push(KitEvent.new("saves.loaded", ejb.into_str()))
+    .Ok(SaveLoadReply {
+        slot: slot.name.clone()
+        label: slot.label.clone()
+        tick: slot.tick
+        serial: slot.serial
+        sections: move out
+        migrated: move migrated
+        events: move events
+    })
+}
+
+/// Deletes a named slot from the store.
+@deterministic
+pub fn saves_remove(mut store: SaveStore, name: str) -> Result<SaveRemoveReply, KitError> {
+    if !saves_usable(store) { return .Err(KitError.of("format")) }
+    let .Some(idx) = find_slot_index(store.slots.view_of(), name) else {
+        return .Err(KitError.new("missing", name))
+    }
+    let kept = Vec.with_capacity<SaveSlot>(store.slots.len() - 1u64)
+    for i in 0u64..store.slots.len() {
+        if i != idx { kept.push(store.slots[i].clone_slot()) }
+    }
+    store.slots = move kept
+    let ejb = world.JsonBuf.with_capacity(64u64)
+    ejb.push_raw("{\"slot\":")
+    ejb.push_str(name)
+    ejb.push_byte(125u8)
+    let events = Vec.new<KitEvent>()
+    events.push(KitEvent.new("saves.deleted", ejb.into_str()))
+    .Ok(SaveRemoveReply { slot: name.clone(), events: move events })
+}
+
+@deterministic
+pub fn saves_list(store: SaveStore) -> Vec<SaveSlotRow> {
+    let rows = Vec.with_capacity<SaveSlotRow>(store.slots.len())
+    for i in 0u64..store.slots.len() {
+        let s = store.slots[i]
+        let secs = Vec.with_capacity<SectionSummary>(s.sections.len())
+        for si in 0u64..s.sections.len() {
+            let sid = match s.sections.key_at(si) { .Some(kv) => kv.to_owned(), .None => "" }
+            let sver = match s.sections.val_at_view(si) { .Some(sv) => sv.version, .None => 0u32 }
+            secs.push(SectionSummary { id: move sid, version: sver })
+        }
+        rows.push(SaveSlotRow {
+            name: s.name.clone()
+            label: s.label.clone()
+            tick: s.tick
+            serial: s.serial
+            bytes: s.bytes
+            checksum: s.checksum.clone()
+            sections: move secs
+        })
+    }
+    rows
+}
+
+@deterministic
+pub fn saves_view(store: SaveStore) -> SaveStoreView {
+    let rows = saves_list(store)
+    let latest_name = ""
+    let best_serial: u32 = 0u32
+    for i in 0u64..rows.len() {
+        if rows[i].serial > best_serial {
+            best_serial = rows[i].serial
+            latest_name = rows[i].name.clone()
+        }
+    }
+    let cnt = rows.len()
+    let lim = store.slot_limit.to_u64()
+    SaveStoreView {
+        count: cnt
+        limit: store.slot_limit
+        bytes: store.byte_limit
+        free: if cnt >= lim { 0u64 } else { lim - cnt }
+        latest: move latest_name
+        slots: move rows
+    }
+}
+
+/// Exports a single named slot as a portable BLAKE3-sealed `SaveDocument`.
+@deterministic
+pub fn saves_export_slot(store: SaveStore, name: str) -> Result<SaveDocument, KitError> {
+    if !saves_usable(store) { return .Err(KitError.of("format")) }
+    let .Some(idx) = find_slot_index(store.slots.view_of(), name) else {
+        return .Err(KitError.new("missing", name))
+    }
+    let s = store.slots[idx]
+    if !saves_verify_slot_integrity(s) {
+        return .Err(KitError.new("corrupt", name))
+    }
+    let copy_slot = s.clone_slot()
+    .Ok(SaveDocument {
+        format: SAVES_FORMAT
+        name: copy_slot.name
+        label: copy_slot.label
+        tick: copy_slot.tick
+        bytes: copy_slot.bytes
+        checksum: copy_slot.checksum
+        sections: copy_slot.sections
+    })
+}
+
+/// Imports a portable `SaveDocument`, verifying format, byte size, AND BLAKE3 checksum.
+/// Rejects any tampered/damaged payload with `"damaged"` without touching the store.
+@deterministic
+pub fn saves_import_slot(
+    mut store: SaveStore,
+    doc: SaveDocument,
+    as_name: Option<str>,
+    overwrite: bool,
+) -> Result<SaveWriteReply, KitError> {
+    if !saves_usable(store) { return .Err(KitError.of("format")) }
+    if doc.format < 1u32 { return .Err(KitError.of("format")) }
+    if doc.format > SAVES_FORMAT { return .Err(KitError.of("newer")) }
+    let (actual_bytes, _raw, actual_checksum) = saves_measure_sections(doc.sections)
+    if actual_bytes != doc.bytes || actual_checksum != doc.checksum {
+        return .Err(KitError.new("damaged", doc.name))
+    }
+    let checked = validate_and_clone_sections(doc.sections)?
+    let target_name = match as_name {
+        .Some(n) => n.clone()
+        .None => doc.name.clone()
+    }
+    if !overwrite && (find_slot_index(store.slots.view_of(), target_name) is .Some(_)) {
+        return .Err(KitError.new("exists", target_name))
+    }
+    store_slot_internal(mut store, target_name, move checked, doc.tick, .Some(doc.label.clone()), "saves.imported")
+}
+
+/// Extracts persistent cross-run `progress` sections independently: valid sections migrate
+/// through while incompatible ones are named in `refused`.
+@deterministic
+pub fn saves_progress(
+    doc: SaveDocument,
+    contract: pe_codec.SortedMap<SectionContract>,
+) -> ProgressReply {
+    let sections = pe_codec.SortedMap.new<SaveSection>()
+    let migrated = Vec.new<MigratedNote>()
+    let refused = pe_codec.SortedMap.new<str>()
+    for i in 0u64..contract.len() {
+        let id = match contract.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let want = match contract.val_at_view(i) {
+            .Some(wv) => wv.clone_contract()
+            .None => SectionContract.any_version()
+        }
+        match doc.sections.get_view(id) {
+            .None => continue
+            .Some(part) => {
+                match saves_upgrade_section(part.clone_sec(), want) {
+                    .Ok(up) => {
+                        if up.from != up.version {
+                            migrated.push(MigratedNote { id: id.clone(), from: up.from, to: up.version })
+                        }
+                        let _ = sections.insert(move id, SaveSection { version: up.version, data_json: up.data_json })
+                    }
+                    .Err(e) => {
+                        let _ = refused.insert(move id, e.reason)
+                    }
+                }
+            }
+        }
+    }
+    let ok = refused.is_empty()
+    ProgressReply { ok, sections: move sections, migrated: move migrated, refused: move refused }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Autosave Ring & Corrupt-Slot Rollback
+// ---------------------------------------------------------------------------
+
+/// Writes into a rotating deterministic autosave ring (`autosave_0 .. autosave_{ring-1}`).
+@deterministic
+pub fn saves_autosave(
+    mut store: SaveStore,
+    sections: pe_codec.SortedMap<SaveSection>,
+    tick: u32,
+    label: str,
+) -> Result<SaveWriteReply, KitError> {
+    let ring = if store.autosave_ring_size == 0u32 { 1u32 } else { store.autosave_ring_size }
+    let idx = store.autosave_cursor % ring
+    let slot_name = "autosave_${idx}"
+    let res = saves_write(mut store, slot_name, sections, tick, .Some(label.clone()))?
+    store.autosave_cursor = (idx + 1u32) % ring
+    .Ok(move res)
+}
+
+/// Scans slots from newest `serial` downward and loads the newest slot whose BLAKE3 checksum
+/// verifies cleanly — automatically rolling back past any corrupted slot!
+@deterministic
+pub fn saves_load_latest_valid(
+    store: SaveStore,
+    contract_opt: Option<pe_codec.SortedMap<SectionContract>>,
+) -> Result<SaveLoadReply, KitError> {
+    let n = store.slots.len()
+    if n == 0u64 { return .Err(KitError.of("missing")) }
+    // Order indices by serial descending (stable deterministic insertion sort).
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && store.slots[order[j - 1u64]].serial < store.slots[order[j]].serial {
+            order.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let saw_corrupt = false
+    for k in 0u64..n {
+        let slot = store.slots[order[k]]
+        if !saves_verify_slot_integrity(slot) {
+            saw_corrupt = true
+            continue
+        }
+        match saves_load(store, slot.name, contract_opt) {
+            .Ok(r) => return .Ok(move r)
+            .Err(_) => continue
+        }
+    }
+    if saw_corrupt { .Err(KitError.of("corrupt")) } else { .Err(KitError.of("missing")) }
+}
+
+/// Canonical JSON snapshot of the entire `SaveStore` for deterministic BLAKE3 hashing.
+@deterministic
+pub fn saves_store_snapshot_json(store: SaveStore) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"format\":")
+    jb.push_u32(store.format)
+    jb.push_raw(",\"serial\":")
+    jb.push_u32(store.serial)
+    jb.push_raw(",\"limit\":{\"slots\":")
+    jb.push_u32(store.slot_limit)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(store.byte_limit)
+    jb.push_raw("},\"slots\":[")
+    for i in 0u64..store.slots.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let s = store.slots[i]
+        let (_b, secs_json, _d) = saves_measure_sections(s.sections)
+        jb.push_raw("{\"name\":")
+        jb.push_str(s.name)
+        jb.push_raw(",\"label\":")
+        jb.push_str(s.label)
+        jb.push_raw(",\"tick\":")
+        jb.push_u32(s.tick)
+        jb.push_raw(",\"serial\":")
+        jb.push_u32(s.serial)
+        jb.push_raw(",\"bytes\":")
+        jb.push_u64(s.bytes)
+        jb.push_raw(",\"checksum\":")
+        jb.push_str(s.checksum)
+        jb.push_raw(",\"sections\":")
+        jb.push_raw(secs_json)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Restores a complete `SaveStore` (including all slots, labels, ticks, serials, checksums,
+/// and sections) from its canonical JSON snapshot emitted by `saves_store_snapshot_json`.
+@deterministic
+pub fn saves_store_from_json(json: str) -> Result<SaveStore, KitError> {
+    let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return .Err(KitError.of("format")) }
+    let fmt = match v.get_view("format") {
+        .Some(fv) => match json_as_exact_i64(fv) { .Some(n) => n.to_u32(), .None => return .Err(KitError.of("format")) }
+        .None => return .Err(KitError.of("format"))
+    }
+    let serial = match v.get_view("serial") {
+        .Some(sv) => match json_as_exact_i64(sv) { .Some(n) => n.to_u32(), .None => return .Err(KitError.of("format")) }
+        .None => return .Err(KitError.of("format"))
+    }
+    let slot_limit = match v.get_view("limit") {
+        .Some(lv) => match lv.get_view("slots") {
+            .Some(sv) => match json_as_exact_i64(sv) { .Some(n) => n.to_u32(), .None => SAVES_DEFAULT_SLOTS }
+            .None => SAVES_DEFAULT_SLOTS
+        }
+        .None => SAVES_DEFAULT_SLOTS
+    }
+    let byte_limit = match v.get_view("limit") {
+        .Some(lv) => match lv.get_view("bytes") {
+            .Some(bv) => match json_as_exact_i64(bv) { .Some(n) => n.to_u64(), .None => SAVES_DEFAULT_BYTES }
+            .None => SAVES_DEFAULT_BYTES
+        }
+        .None => SAVES_DEFAULT_BYTES
+    }
+    let slots = Vec.new<SaveSlot>()
+    if v.get_view("slots") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let sl = items[i]
+            let name = match sl.get_view("name") { .Some(x) => match json_as_str(x) { .Some(s) => move s, .None => return .Err(KitError.of("slot")) }, .None => return .Err(KitError.of("slot")) }
+            let label = match sl.get_view("label") { .Some(x) => match json_as_str(x) { .Some(s) => move s, .None => "" }, .None => "" }
+            let tick = match sl.get_view("tick") { .Some(x) => match json_as_exact_i64(x) { .Some(n) => n.to_u32(), .None => 0u32 }, .None => 0u32 }
+            let s_ser = match sl.get_view("serial") { .Some(x) => match json_as_exact_i64(x) { .Some(n) => n.to_u32(), .None => 0u32 }, .None => 0u32 }
+            let bytes = match sl.get_view("bytes") { .Some(x) => match json_as_exact_i64(x) { .Some(n) => n.to_u64(), .None => 0u64 }, .None => 0u64 }
+            let checksum = match sl.get_view("checksum") { .Some(x) => match json_as_str(x) { .Some(s) => move s, .None => "" }, .None => "" }
+            let sections = pe_codec.SortedMap.new<SaveSection>()
+            if sl.get_view("sections") is .Some(.Object { keys, values }) {
+                for si in 0u64..keys.len() {
+                    let sv = values[si]
+                    let ver = match sv.get_view("version") { .Some(x) => match json_as_exact_i64(x) { .Some(n) => n.to_u32(), .None => 1u32 }, .None => 1u32 }
+                    let djson = match sv.get_view("data") {
+                        .Some(dv) => {
+                            let enc = std.json.encode<std.json.Value>(dv)
+                            pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc }
+                        }
+                        .None => "{}"
+                    }
+                    let _ = sections.insert(keys[si].clone(), SaveSection.new(ver, djson))
+                }
+            }
+            slots.push(SaveSlot { name: move name, label: move label, tick, serial: s_ser, bytes, checksum: move checksum, sections: move sections })
+        }
+    }
+    .Ok(SaveStore {
+        format: fmt, serial, slot_limit, byte_limit, slots: move slots,
+        autosave_ring_size: 4u32, autosave_cursor: 0u32,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Port of `kits/saves/example.psy` (`PurseGame`: `world.GameplayModule`)
+// ---------------------------------------------------------------------------
+
+pub enum PurseCmd {
+    Write { slot: str, label: str }
+    Load { slot: str }
+    Remove { slot: str }
+    ExportSlot { slot: str }
+    ImportSlot { doc: SaveDocument, as_name: Option<str>, overwrite: bool }
+}
+
+pub fn PurseCmd.clone_cmd(c: PurseCmd) -> PurseCmd {
+    match c {
+        .Write { slot, label } => .Write { slot: slot.clone(), label: label.clone() }
+        .Load { slot } => .Load { slot: slot.clone() }
+        .Remove { slot } => .Remove { slot: slot.clone() }
+        .ExportSlot { slot } => .ExportSlot { slot: slot.clone() }
+        .ImportSlot { doc, as_name, overwrite } => .ImportSlot {
+            doc: doc.clone_doc()
+            as_name: match as_name { .Some(s) => .Some(s.clone()), .None => .None }
+            overwrite
+        }
+    }
+}
+
+/// Faithful port of `kits/saves/example.psy`: purse fills by `tick` each step, driven by save commands.
+pub struct PurseGame {
+    pub coins: u64
+    pub last: str
+    pub saves: SaveStore
+    pub last_document: Option<SaveDocument>
+    pub pending: Vec<PurseCmd>
+}
+
+pub fn PurseGame.new(slot_limit: u32) -> PurseGame {
+    let st = match saves_initial(slot_limit, SAVES_DEFAULT_BYTES) {
+        .Ok(s) => move s
+        .Err(_) => saves_initial_default()
+    }
+    PurseGame {
+        coins: 0u64
+        last: ""
+        saves: move st
+        last_document: .None
+        pending: Vec.new<PurseCmd>()
+    }
+}
+
+pub fn PurseGame.enqueue(mut g: PurseGame, move cmd: PurseCmd) {
+    g.pending.push(move cmd)
+}
+
+priv fn purse_encode_coins(coins: u64) -> str {
+    let jb = world.JsonBuf.with_capacity(32u64)
+    jb.push_raw("{\"coins\":")
+    jb.push_u64(coins)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn purse_parse_coins(json: str) -> Option<u64> {
+    let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return .None }
+    match v.get_view("coins") {
+        .Some(cv) => match json_as_exact_i64(cv) {
+            .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+impl world.GameplayModule for PurseGame {
+    fn abi_tag(_m: PurseGame) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new(
+            "pe_kits.saves.purse",
+            "saves.purse.v1:coins,last,saves",
+            world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+        )
+    }
+    fn module_id(_m: PurseGame) -> str { "pe_kits.saves.purse" }
+    fn clone_module(m: PurseGame) -> PurseGame {
+        let pend = Vec.with_capacity<PurseCmd>(m.pending.len())
+        for i in 0u64..m.pending.len() { pend.push(m.pending[i].clone_cmd()) }
+        PurseGame {
+            coins: m.coins
+            last: m.last.clone()
+            saves: m.saves.clone_store()
+            last_document: match m.last_document { .Some(d) => .Some(d.clone_doc()), .None => .None }
+            pending: move pend
+        }
+    }
+    fn snapshot_state_json(m: PurseGame) -> str {
+        let jb = world.JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"coins\":")
+        jb.push_u64(m.coins)
+        jb.push_raw(",\"last\":")
+        jb.push_str(m.last)
+        jb.push_raw(",\"saves\":")
+        jb.push_raw(saves_store_snapshot_json(m.saves))
+        jb.push_byte(125u8)
+        jb.into_str()
+    }
+    fn restore_state_json(mut m: PurseGame, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid PurseGame JSON" })
+        }
+        if v.get_view("coins") is .Some(cv) {
+            if json_as_exact_i64(cv) is .Some(n) {
+                if n >= 0i64 { m.coins = n.to_u64() }
+            }
+        }
+        if v.get_view("last") is .Some(.Str { value }) {
+            m.last = value.clone()
+        }
+        if v.get_view("saves") is .Some(sv) {
+            let s = std.json.encode<std.json.Value>(sv)
+            match saves_store_from_json(s) {
+                .Ok(st) => { m.saves = move st }
+                .Err(e) => return .Err(.InvalidState { msg: e.reason })
+            }
+        }
+        .Ok(())
+    }
+    fn step(mut m: PurseGame, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(4u64)?
+        m.coins += ctx.view.tick.to_u64()
+        m.last_document = .None
+        let queue = Vec.with_capacity<PurseCmd>(m.pending.len())
+        for i in 0u64..m.pending.len() { queue.push(m.pending[i].clone_cmd()) }
+        m.pending.clear()
+
+        for i in 0u64..queue.len() {
+            match queue[i] {
+                .Write { slot, label } => {
+                    let secs = pe_codec.SortedMap.new<SaveSection>()
+                    let _ = secs.insert("purse", SaveSection.new(1u32, purse_encode_coins(m.coins)))
+                    match saves_write(mut m.saves, slot, secs, ctx.view.tick, .Some(label.clone())) {
+                        .Ok(r) => { publish_events_to_ctx(mut ctx, r.events.view_of()); m.last = "ok" }
+                        .Err(e) => { m.last = e.reason }
+                    }
+                }
+                .Load { slot } => {
+                    let contract = pe_codec.SortedMap.new<SectionContract>()
+                    let _ = contract.insert("purse", SectionContract.exact(1u32))
+                    match saves_load(m.saves, slot, .Some(move contract)) {
+                        .Ok(r) => {
+                            publish_events_to_ctx(mut ctx, r.events.view_of())
+                            if r.sections.get_view("purse") is .Some(psec) {
+                                if purse_parse_coins(psec.data_json) is .Some(c) { m.coins = c }
+                            }
+                            m.last = "ok"
+                        }
+                        .Err(e) => { m.last = e.reason }
+                    }
+                }
+                .Remove { slot } => {
+                    match saves_remove(mut m.saves, slot) {
+                        .Ok(r) => { publish_events_to_ctx(mut ctx, r.events.view_of()); m.last = "ok" }
+                        .Err(e) => { m.last = e.reason }
+                    }
+                }
+                .ExportSlot { slot } => {
+                    match saves_export_slot(m.saves, slot) {
+                        .Ok(doc) => { m.last_document = .Some(move doc); m.last = "ok" }
+                        .Err(e) => { m.last = e.reason }
+                    }
+                }
+                .ImportSlot { doc, as_name, overwrite } => {
+                    let as_opt: Option<str> = match as_name { .Some(s) => .Some(s.clone()), .None => .None }
+                    match saves_import_slot(mut m.saves, doc, as_opt, overwrite) {
+                        .Ok(r) => { publish_events_to_ctx(mut ctx, r.events.view_of()); m.last = "ok" }
+                        .Err(e) => { m.last = e.reason }
+                    }
+                }
+            }
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: PurseGame, mut _ctx: world.HookCtx, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: PurseGame, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: PurseGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: PurseGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: PurseGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: PurseGame, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: PurseGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: PurseGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: PurseGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}

@@ -1,0 +1,341 @@
+/// Live verification tests for `ffi/wgpu`:
+/// - `@derive(abi.C)` + C `_Static_assert` + live C `pe_wgpu_layout_report` lockstep
+/// - Live macOS Metal VRAM probe (`MTLCreateSystemDefaultDevice` + `recommendedMaxWorkingSetSize`)
+/// - Defensive `"device is lost"` scope matcher, 256B row striping planner, DX12 HRESULT decoder
+/// - REAL Apple Metal `wgpu-native v27.0.4.1` hardware GPU execution:
+///   1. Real adapter & device creation (`BACKEND_METAL`, real GPU name & limits)
+///   2. Real WGSL shader compilation (valid passes, invalid rejected cleanly without device loss)
+///   3. Real Metal compute shader dispatch + GPU buffer write/readback (`out[i] = in[i] * 3 + 7`)
+///   4. Real Metal offscreen 64x64 RGBA8 render pass via 36-opcode stream + 256B aligned readback!
+namespace pe.ffi.wgpu
+
+priv fn stream_push_hdr(mut cmds: Vec<u32>, op: u32, payload_words: u32) {
+    cmds.push((op & 0xffffu32) | ((1u32 + payload_words) << 16u32))
+}
+
+priv fn stream_push_bytes(mut pay: Vec<u8>, data: [u8]) -> (u32, u32) {
+    while (pay.len() & 15u64) != 0u64 { pay.push(0u8) }
+    let off = pay.len().to_u32()
+    for i in 0u64..data.len() { pay.push(data[i]) }
+    (off, data.len().to_u32())
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof report" {
+    provide { WgpuRaw } {
+        let rep = PeWgpuLayoutReport {
+            card_mem_size: 0u32, card_mem_align: 0u32,
+            limits_size: 0u32, limits_align: 0u32,
+            adapter_info_size: 0u32, adapter_info_align: 0u32,
+            surface_cfg_size: 0u32, surface_cfg_align: 0u32,
+            dxil_stats_size: 0u32, dxil_stats_align: 0u32,
+            row_copy_size: 0u32, row_copy_align: 0u32,
+            surf_ext_size: 0u32, surf_ext_align: 0u32,
+            tlas_inst_size: 0u32, tlas_inst_align: 0u32,
+        }
+        WgpuRaw.layout_report(mut rep)
+        assert rep.card_mem_size.to_u64()     == std.mem.size_of<PeWgpuCardMemory>()
+        assert rep.card_mem_align.to_u64()    == std.mem.align_of<PeWgpuCardMemory>()
+        assert rep.limits_size.to_u64()       == std.mem.size_of<PeWgpuLimits>()
+        assert rep.limits_align.to_u64()      == std.mem.align_of<PeWgpuLimits>()
+        assert rep.adapter_info_size.to_u64() == std.mem.size_of<PeWgpuAdapterInfo>()
+        assert rep.adapter_info_align.to_u64()== std.mem.align_of<PeWgpuAdapterInfo>()
+        assert rep.surface_cfg_size.to_u64()  == std.mem.size_of<PeWgpuSurfaceConfig>()
+        assert rep.surface_cfg_align.to_u64() == std.mem.align_of<PeWgpuSurfaceConfig>()
+        assert rep.dxil_stats_size.to_u64()   == std.mem.size_of<PeWgpuDxilStats>()
+        assert rep.dxil_stats_align.to_u64()  == std.mem.align_of<PeWgpuDxilStats>()
+        assert rep.row_copy_size.to_u64()     == std.mem.size_of<PeWgpuRowCopyLayout>()
+        assert rep.row_copy_align.to_u64()    == std.mem.align_of<PeWgpuRowCopyLayout>()
+        assert rep.surf_ext_size.to_u64()     == std.mem.size_of<PeWgpuSurfaceConfigExtras>()
+        assert rep.surf_ext_align.to_u64()    == std.mem.align_of<PeWgpuSurfaceConfigExtras>()
+        assert rep.tlas_inst_size.to_u64()    == std.mem.size_of<PeWgpuTlasInstanceDesc>()
+        assert rep.tlas_inst_align.to_u64()   == std.mem.align_of<PeWgpuTlasInstanceDesc>()
+        assert std.mem.size_of<PeWgpuExecReport>() == 64u64
+        assert std.mem.align_of<PeWgpuExecReport>() == 4u64
+
+        let hdr = wgpu_abi_header()
+        assert hdr.contains("PeWgpuCardMemory")
+        assert hdr.contains("PeWgpuLimits")
+        assert hdr.contains("PeWgpuTlasInstanceDesc")
+    }
+}
+
+test "defensive device-lost scope matcher, 256B row striping planner, and DX12 loss decoder" {
+    provide { WgpuRaw } {
+        assert WgpuRaw.msg_is_device_lost(b"Queue error: Device Is Lost during submit") == 1u32
+        assert WgpuRaw.msg_is_device_lost(b"DEVICE IS LOST") == 1u32
+        assert WgpuRaw.msg_is_device_lost(b"validation error: invalid texture") == 0u32
+        assert WgpuRaw.msg_is_device_lost(b"short") == 0u32
+
+        let lay = PeWgpuRowCopyLayout { bytes_per_row: 0u32, tight_row_bytes: 0u32, rows_per_stripe: 0u32, stripe_count: 0u32 }
+        assert WgpuRaw.plan_row_copy(300u32, 200u32, 4u32, 12800u64, mut lay) == 0i32
+        assert lay.tight_row_bytes == 1200u32
+        assert lay.bytes_per_row == 1280u32
+        assert lay.rows_per_stripe == 10u32
+        assert lay.stripe_count == 20u32
+        assert WgpuRaw.plan_row_copy(1920u32, 1080u32, 8u32, 268435456u64, mut lay) == 0i32
+        assert lay.bytes_per_row == 15360u32
+        assert lay.rows_per_stripe == 1080u32
+        assert lay.stripe_count == 1u32
+        assert WgpuRaw.plan_row_copy(300u32, 200u32, 4u32, 512u64, mut lay) == -2i32
+
+        assert dx12_removed_reason_text(0x887a0005u32) is .Some(_)
+        assert dx12_removed_reason_text(0x887a0006u32) is .Some(_)
+        assert dx12_removed_reason_text(0x887a0007u32) is .Some(_)
+        assert dx12_removed_reason_text(0x887a0002u32) is .None
+    }
+}
+
+test "live macOS Metal VRAM probe via pkg/objc returns real GPU working set" {
+    provide {
+        MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        elevate_pipeline_compiler_thread()
+        if std.os.target_os() == 1u8 {
+            let .Some(mem) = probe_macos_metal_vram() else {
+                assert false
+                return
+            }
+            assert mem.source == MEM_SRC_METAL_WORKING_SET
+            assert mem.has_total == 1u32 && mem.has_budget == 1u32 && mem.has_used == 1u32
+            assert mem.total_bytes >= (512u64 << 20u64)
+            assert mem.budget_bytes == mem.total_bytes
+            assert mem.kind == CARD_UNIFIED || mem.kind == CARD_DISCRETE || mem.kind == CARD_INTEGRATED
+
+            let capped = apply_pretend_memory(mem, .Some(1024u32))
+            assert capped.source == MEM_SRC_PRETENDED
+            assert capped.total_bytes == (1024u64 << 20u64)
+            assert capped.budget_bytes == (1024u64 << 20u64)
+            assert capped.used_bytes == mem.used_bytes
+        }
+    }
+}
+
+test "REAL Apple Metal wgpu-native adapter, WGSL compile, compute readback, and offscreen RGBA8 render pixels" {
+    provide { WgpuRaw } {
+        if std.os.target_os() != 1u8 { return }
+
+        // 1. Native backend MUST be active on macOS arm64; enable broken_off Metal lost-work listener
+        assert WgpuRaw.has_native_backend() == 1u32
+        WgpuRaw.broken_off_listen()
+        assert WgpuRaw.broken_off_is_listening() == 1u32
+        let lost_before = WgpuRaw.broken_off_total()
+
+        let empty_dxc: [u8; 0] = []
+        let ctx = WgpuRaw.context_create(
+            BACKEND_METAL,
+            FLAG_VALIDATION,
+            DX12_DXC,
+            empty_dxc,
+            0u32, // headless
+            0u64,
+            0u64,
+            0u32,
+            FEAT_TIMESTAMP_QUERY | FEAT_BC | FEAT_ASTC,
+            MEMORY_HINT_PERFORMANCE,
+        )
+        assert ctx != 0u64
+        defer { WgpuRaw.context_destroy(ctx) }
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+
+        // 2. Verify real Apple Metal adapter info & device limits
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
+        assert info.backend == BACKEND_METAL
+        assert info.name_len > 0u32
+
+        let lim = PeWgpuLimits {
+            max_buffer_size: 0u64, max_storage_buffer_binding_size: 0u64, max_uniform_buffer_binding_size: 0u64,
+            max_texture_dimension_2d: 0u32, max_storage_buffers_per_stage: 0u32,
+            max_sampled_textures_per_stage: 0u32, max_compute_workgroups_per_dim: 0u32,
+            max_tlas_instance_count: 0u32, _pad: 0u32,
+        }
+        assert WgpuRaw.context_limits(ctx, mut lim) == 0i32
+        assert lim.max_texture_dimension_2d >= 8192u32
+        assert lim.max_buffer_size >= (256u64 << 20u64)
+
+        // 3. Real WGSL shader compilation on Metal (valid passes, invalid rejected cleanly)
+        let good_wgsl = b"@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }"
+        assert WgpuRaw.compile_wgsl(ctx, b"valid_cs", good_wgsl) == 0i32
+        let bad_wgsl = b"@compute fn broken() { return not_a_valid_symbol_xyz; }"
+        assert WgpuRaw.compile_wgsl(ctx, b"invalid_cs", bad_wgsl) != 0i32
+        assert WgpuRaw.context_is_device_lost(ctx) == 0u32
+
+        // 4. REAL Metal compute pass via 36-opcode stream: out[i] = in[i] * 3u + 7u across 64 u32s
+        let cs_wgsl = b"@group(0) @binding(0) var<storage, read> src: array<u32>;\n@group(0) @binding(1) var<storage, read_write> dst: array<u32>;\n@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let i = gid.x;\n  if (i < 64u) { dst[i] = src[i] * 3u + 7u; }\n}\n"
+        let cmds = Vec.new<u32>()
+        let pay = Vec.new<u8>()
+
+        let (in_lbl_o, in_lbl_l) = stream_push_bytes(mut pay, b"cs_in")
+        let (out_lbl_o, out_lbl_l) = stream_push_bytes(mut pay, b"cs_out")
+        let (rb_lbl_o, rb_lbl_l) = stream_push_bytes(mut pay, b"cs_rb")
+        let (cs_code_o, cs_code_l) = stream_push_bytes(mut pay, cs_wgsl)
+        let (cs_lbl_o, cs_lbl_l) = stream_push_bytes(mut pay, b"cs_mod")
+        let (cs_ent_o, cs_ent_l) = stream_push_bytes(mut pay, b"cs_main")
+        let (cp_lbl_o, cp_lbl_l) = stream_push_bytes(mut pay, b"cs_pass")
+
+        let in_data = Vec.new<u8>()
+        for i in 0u32..64u32 { push_u32_le(mut in_data, i + 10u32) }
+        let (in_pay_o, in_pay_l) = stream_push_bytes(mut pay, in_data.view_of())
+
+        // OP_CREATE_BUFFER id=1 (STORAGE | COPY_DST, 256B)
+        stream_push_hdr(mut cmds, 1u32, 5u32)
+        cmds.push(1u32); cmds.push(256u32); cmds.push(0x80u32 | 0x08u32); cmds.push(in_lbl_o); cmds.push(in_lbl_l)
+        // OP_CREATE_BUFFER id=2 (STORAGE | COPY_SRC, 256B)
+        stream_push_hdr(mut cmds, 1u32, 5u32)
+        cmds.push(2u32); cmds.push(256u32); cmds.push(0x80u32 | 0x04u32); cmds.push(out_lbl_o); cmds.push(out_lbl_l)
+        // OP_CREATE_BUFFER id=3 (MAP_READ | COPY_DST, 256B)
+        stream_push_hdr(mut cmds, 1u32, 5u32)
+        cmds.push(3u32); cmds.push(256u32); cmds.push(0x01u32 | 0x08u32); cmds.push(rb_lbl_o); cmds.push(rb_lbl_l)
+        // OP_CREATE_SHADER_MODULE id=4
+        stream_push_hdr(mut cmds, 5u32, 5u32)
+        cmds.push(4u32); cmds.push(cs_code_o); cmds.push(cs_code_l); cmds.push(cs_lbl_o); cmds.push(cs_lbl_l)
+        // OP_CREATE_COMPUTE_PIPELINE id=5 (auto layout = 0)
+        stream_push_hdr(mut cmds, 10u32, 6u32)
+        cmds.push(5u32); cmds.push(0u32); cmds.push(4u32); cmds.push(cs_ent_o); cmds.push(cs_ent_l); cmds.push(0u32)
+        // OP_CREATE_BIND_GROUP id=6 (owner=5, owner_kind=2 COMPUTE_AUTO, group=0, 2 entries)
+        stream_push_hdr(mut cmds, 8u32, 15u32)
+        cmds.push(6u32); cmds.push(5u32); cmds.push(2u32); cmds.push(0u32); cmds.push(2u32)
+        cmds.push(0u32); cmds.push(1u32); cmds.push(1u32); cmds.push(0u32); cmds.push(256u32)
+        cmds.push(1u32); cmds.push(1u32); cmds.push(2u32); cmds.push(0u32); cmds.push(256u32)
+        // OP_WRITE_BUFFER id=1
+        stream_push_hdr(mut cmds, 14u32, 4u32)
+        cmds.push(1u32); cmds.push(0u32); cmds.push(in_pay_o); cmds.push(in_pay_l)
+        // OP_BEGIN_COMPUTE_PASS
+        stream_push_hdr(mut cmds, 18u32, 2u32)
+        cmds.push(cp_lbl_o); cmds.push(cp_lbl_l)
+        // OP_SET_PIPELINE (compute=1, id=5)
+        stream_push_hdr(mut cmds, 25u32, 2u32)
+        cmds.push(1u32); cmds.push(5u32)
+        // OP_SET_BIND_GROUP (compute=1, group=0, id=6, dyn=0)
+        stream_push_hdr(mut cmds, 26u32, 4u32)
+        cmds.push(1u32); cmds.push(0u32); cmds.push(6u32); cmds.push(0u32)
+        // OP_DISPATCH_WORKGROUPS (1, 1, 1)
+        stream_push_hdr(mut cmds, 34u32, 3u32)
+        cmds.push(1u32); cmds.push(1u32); cmds.push(1u32)
+        // OP_END_PASS (compute=1)
+        stream_push_hdr(mut cmds, 19u32, 1u32)
+        cmds.push(1u32)
+        // OP_COPY_BUFFER_TO_BUFFER (2 -> 3, 256B)
+        stream_push_hdr(mut cmds, 20u32, 5u32)
+        cmds.push(2u32); cmds.push(0u32); cmds.push(3u32); cmds.push(0u32); cmds.push(256u32)
+        // OP_MAP_ASYNC (req=101, buf=3, off=0, size=256)
+        stream_push_hdr(mut cmds, 36u32, 4u32)
+        cmds.push(101u32); cmds.push(3u32); cmds.push(0u32); cmds.push(256u32)
+        // OP_SUBMIT
+        stream_push_hdr(mut cmds, 16u32, 1u32)
+        cmds.push(1u32)
+
+        let cs_rep = PeWgpuExecReport.zero()
+        assert WgpuRaw.execute_stream(ctx, cmds.view_of(), pay.view_of(), mut cs_rep) == 0i32
+        assert cs_rep.validation_errors == 0u32
+        assert cs_rep.compute_pipelines_ok == 1u32
+        assert cs_rep.compute_dispatches == 1u32
+        assert cs_rep.readbacks_completed == 1u32
+
+        let cs_out: [u8; 256] = [0u8; 256]
+        assert WgpuRaw.take_readback(ctx, 101u32, mut cs_out) == 256i64
+        for i in 0u32..64u32 {
+            let got = read_u32_le(cs_out, (i * 4u32).to_u64())
+            assert got == (i + 10u32) * 3u32 + 7u32
+        }
+
+        // 5. REAL Metal offscreen 64x64 RGBA8 render pass via 36-opcode stream + 256B aligned readback
+        WgpuRaw.clear_resources(ctx)
+        let rs_wgsl = b"struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {\n  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n  let p = pts[vi];\n  var o: VOut;\n  o.pos = vec4<f32>(p, 0.0, 1.0);\n  o.uv = p * 0.5 + vec2<f32>(0.5, 0.5);\n  return o;\n}\n@fragment fn fs_main(i: VOut) -> @location(0) vec4<f32> {\n  let u = clamp(i.uv.x, 0.0, 1.0);\n  let v = clamp(i.uv.y, 0.0, 1.0);\n  return vec4<f32>(0.15 + 0.80 * u, 0.25 + 0.65 * v, 0.85 - 0.55 * u * v, 1.0);\n}\n"
+        let rcmds = Vec.new<u32>()
+        let rpay = Vec.new<u8>()
+        let (rs_code_o, rs_code_l) = stream_push_bytes(mut rpay, rs_wgsl)
+        let (rs_lbl_o, rs_lbl_l) = stream_push_bytes(mut rpay, b"rs_grad")
+        let (vs_o, vs_l) = stream_push_bytes(mut rpay, b"vs_main")
+        let (fs_o, fs_l) = stream_push_bytes(mut rpay, b"fs_main")
+        let (rp_lbl_o, rp_lbl_l) = stream_push_bytes(mut rpay, b"grad_pass")
+        let (px_lbl_o, px_lbl_l) = stream_push_bytes(mut rpay, b"px_rb")
+
+        // 64x64 RGBA8: tight_bpr = 256 (already 256B aligned), total = 16384B
+        // OP_CREATE_TEXTURE id=10 (64x64x1, mip=1, samples=1, fmt=4 RGBA8Unorm, RENDER_ATTACHMENT | COPY_SRC = 0x11)
+        stream_push_hdr(mut rcmds, 2u32, 8u32)
+        rcmds.push(10u32); rcmds.push(64u32); rcmds.push(64u32); rcmds.push(1u32)
+        rcmds.push(1u32); rcmds.push(1u32); rcmds.push(4u32); rcmds.push(0x11u32)
+        // OP_CREATE_TEXTURE_VIEW id=11
+        stream_push_hdr(mut rcmds, 3u32, 6u32)
+        rcmds.push(11u32); rcmds.push(10u32); rcmds.push(4u32); rcmds.push(0u32); rcmds.push(1u32); rcmds.push(0u32)
+        // OP_CREATE_BUFFER id=12 (16384B, MAP_READ | COPY_DST)
+        stream_push_hdr(mut rcmds, 1u32, 5u32)
+        rcmds.push(12u32); rcmds.push(16384u32); rcmds.push(0x01u32 | 0x08u32); rcmds.push(px_lbl_o); rcmds.push(px_lbl_l)
+        // OP_CREATE_SHADER_MODULE id=13
+        stream_push_hdr(mut rcmds, 5u32, 5u32)
+        rcmds.push(13u32); rcmds.push(rs_code_o); rcmds.push(rs_code_l); rcmds.push(rs_lbl_o); rcmds.push(rs_lbl_l)
+        // OP_CREATE_RENDER_PIPELINE id=14 (layout=0, shader=13, fmt=4 RGBA8, depth=0xff none, stride=0, cull=0)
+        stream_push_hdr(mut rcmds, 9u32, 14u32)
+        rcmds.push(14u32); rcmds.push(0u32); rcmds.push(13u32)
+        rcmds.push(vs_o); rcmds.push(vs_l); rcmds.push(fs_o); rcmds.push(fs_l)
+        rcmds.push(4u32); rcmds.push(0xffu32); rcmds.push(0u32); rcmds.push(0u32); rcmds.push(0u32); rcmds.push(1u32); rcmds.push(0u32)
+        // OP_BEGIN_RENDER_PASS (color_view=11, clear black)
+        stream_push_hdr(mut rcmds, 17u32, 11u32)
+        rcmds.push(11u32); rcmds.push(1u32)
+        rcmds.push(0u32); rcmds.push(0u32); rcmds.push(0u32); rcmds.push(std.f32.to_bits(1.0f32))
+        rcmds.push(0u32); rcmds.push(0u32); rcmds.push(0u32)
+        rcmds.push(rp_lbl_o); rcmds.push(rp_lbl_l)
+        // OP_SET_PIPELINE (render=0, id=14)
+        stream_push_hdr(mut rcmds, 25u32, 2u32)
+        rcmds.push(0u32); rcmds.push(14u32)
+        // OP_DRAW (3, 1, 0, 0)
+        stream_push_hdr(mut rcmds, 31u32, 4u32)
+        rcmds.push(3u32); rcmds.push(1u32); rcmds.push(0u32); rcmds.push(0u32)
+        // OP_END_PASS (render=0)
+        stream_push_hdr(mut rcmds, 19u32, 1u32)
+        rcmds.push(0u32)
+        // OP_COPY_TEXTURE_TO_BUFFER (tex=10, mip=0, buf=12, off=0, bpr=256, rows=64, w=64, h=64)
+        stream_push_hdr(mut rcmds, 21u32, 8u32)
+        rcmds.push(10u32); rcmds.push(0u32); rcmds.push(12u32); rcmds.push(0u32)
+        rcmds.push(256u32); rcmds.push(64u32); rcmds.push(64u32); rcmds.push(64u32)
+        // OP_MAP_ASYNC (req=202, buf=12, off=0, size=16384)
+        stream_push_hdr(mut rcmds, 36u32, 4u32)
+        rcmds.push(202u32); rcmds.push(12u32); rcmds.push(0u32); rcmds.push(16384u32)
+        // OP_SUBMIT
+        stream_push_hdr(mut rcmds, 16u32, 1u32)
+        rcmds.push(2u32)
+
+        let rs_rep = PeWgpuExecReport.zero()
+        assert WgpuRaw.execute_stream(ctx, rcmds.view_of(), rpay.view_of(), mut rs_rep) == 0i32
+        assert rs_rep.validation_errors == 0u32
+        assert rs_rep.render_pipelines_ok == 1u32
+        assert rs_rep.draw_calls == 1u32
+        assert rs_rep.readbacks_completed == 1u32
+
+        let px = Vec.filled<u8>(16384u64, 0u8)
+        assert WgpuRaw.take_readback(ctx, 202u32, mut px.items.slice_mut(0u64, 16384u64)) == 16384i64
+        // Verify non-zero RGBA8 pixels AND real spatial color gradient between corners!
+        let r_tl = px[0u64]
+        let g_tl = px[1u64]
+        let r_tr = px[63u64 * 4u64]
+        let g_bl = px[(63u64 * 64u64) * 4u64 + 1u64]
+        let a_mid = px[(32u64 * 64u64 + 32u64) * 4u64 + 3u64]
+        assert a_mid == 255u8
+        assert r_tr > r_tl + 100u8
+        assert g_tl != g_bl
+        assert WgpuRaw.broken_off_context_count(ctx) == 0u32
+        assert WgpuRaw.broken_off_total() == lost_before
+    }
+}

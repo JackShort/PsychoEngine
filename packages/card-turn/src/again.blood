@@ -1,0 +1,184 @@
+/// macOS broken-off GPU work retry coordinator (`crates/card-turn/src/again.rs`,
+/// `origin/main` commits `31bef08e4` & `71995c8f8`).
+///
+/// macOS breaks off work that keeps the graphics card from drawing windows. The renderer
+/// notices it, but by then a test may have compared half a picture, and passed or failed for
+/// nothing. So when the test program ends, such a test runs again in a program of its own.
+///
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace card_turn
+
+/// How often a test runs again at most.
+pub const AGAIN_TRIES: u32 = 3u32
+
+/// Tells a program that it is such a second run, which only says whether it lost work too.
+pub const AGAIN_ENV: str = "PSYCHOENGINE_TEST_AGAIN"
+
+/// Exit code signaling that a retry run also lost GPU work (no test runner uses 86).
+pub const EXIT_LOST: i32 = 86i32
+
+/// Exit code signaling a test failed on retry.
+pub const EXIT_FAILED: i32 = 101i32
+
+/// Diagnostic phrase describing macOS GPU work interruption.
+pub const LOST_WORK_MSG: str = "the system broke off its work on the graphics card"
+
+/// Captured output of a single re-invoked test binary (`again.rs::run`).
+@derive(Eq, Show)
+pub struct RetryRunOutput {
+    pub exit_code: Option<i32>
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Process exit decision produced by `AgainTracker.finish` (`again.rs::end`).
+@derive(Copy, Eq, Show)
+pub enum AgainExit {
+    /// Keep the test runner's own exit code (either no losses or all retried tests passed).
+    KeepRunnerResult
+    /// Exit immediately with `code` (`EXIT_LOST` on nested retry, or `EXIT_FAILED` on retry failure).
+    Exit { code: i32 }
+}
+
+/// Pure-Blood coordinator tracking tests whose GPU work was broken off by the OS,
+/// mirroring `crates/card-turn/src/again.rs` + `world.BrokenOffMonitor` (`31bef08e4`, `71995c8f8`).
+pub struct AgainTracker {
+    pub monitor: world.BrokenOffMonitor
+    pub apple_host: bool
+    priv lost_tests: Vec<str>
+    pub messages: Vec<str>
+}
+
+/// Creates a new tracker; `apple_host` controls whether broken-off losses trigger retries
+/// (`true` on macOS, `false` elsewhere where `world.BrokenOffMonitor.listen()` still arms
+/// listeners so tests may query loss counts without panicking, matching `71995c8f8`).
+pub fn AgainTracker.new(apple_host: bool) -> AgainTracker {
+    AgainTracker {
+        monitor: world.BrokenOffMonitor.new()
+        apple_host
+        lost_tests: Vec.new<str>()
+        messages: Vec.new<str>()
+    }
+}
+
+/// Arm the broken-off monitor (`again::listen` on Apple, `world::broken_off::listen` elsewhere).
+pub fn AgainTracker.listen(mut tr: AgainTracker) {
+    tr.monitor.listen()
+}
+
+/// Record a test thread name that lost GPU work (`again::lost` + `world::broken_off::tell`),
+/// maintaining canonical deduplicated sorted order matching `BTreeSet<String>`.
+pub fn AgainTracker.record_lost(mut tr: AgainTracker, test_name: str) {
+    tr.monitor.tell(test_name)
+    if !tr.apple_host || !tr.monitor.listening {
+        return
+    }
+    // Insert into sorted unique `lost_tests`
+    let lo: u64 = 0u64
+    let hi: u64 = tr.lost_tests.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tr.lost_tests[mid] == test_name {
+            return
+        } else if tr.lost_tests[mid] < test_name {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    tr.lost_tests.push(test_name.clone())
+    let idx = tr.lost_tests.len() - 1u64
+    while idx > lo {
+        tr.lost_tests.swap(idx - 1u64, idx)
+        idx -= 1u64
+    }
+}
+
+/// Returns the sorted unique test names currently queued for retry.
+pub fn AgainTracker.pending_count(tr: AgainTracker) -> u64 {
+    tr.lost_tests.len()
+}
+
+/// Re-run a single test up to `AGAIN_TRIES` times until it finishes without losing GPU work,
+/// mirroring `crates/card-turn/src/again.rs::whole` verbatim.
+pub fn retry_whole(
+    test_name: str,
+    mut messages: Vec<str>,
+    run: |str| -> Result<RetryRunOutput, str> from { run },
+) -> bool {
+    for _ in 0u32..AGAIN_TRIES {
+        let out = match run(test_name) {
+            .Ok(o) => move o
+            .Err(e) => {
+                messages.push("${test_name}: ${LOST_WORK_MSG}, and it could not run again: ${e}")
+                return false
+            }
+        }
+        if out.exit_code == .Some(EXIT_LOST) {
+            continue
+        }
+        if !out.stdout.contains("running 1 test\n") {
+            messages.push("a test lost work because ${LOST_WORK_MSG}. Its thread is called \"${test_name}\", which is no test. Run them again")
+            return false
+        }
+        if out.exit_code == .Some(0i32) {
+            messages.push("${test_name}: ${LOST_WORK_MSG}. It ran again and passed. If it failed before, that was the reason")
+            return true
+        }
+        messages.push("${test_name}: ${LOST_WORK_MSG}. It ran again and failed:\n${out.stdout}${out.stderr}")
+        return false
+    }
+    messages.push("${test_name}: ${LOST_WORK_MSG}, ${AGAIN_TRIES} more times. Run it again when less runs beside it")
+    false
+}
+
+/// Returns the `(args, env_pairs)` used when re-invoking a single test (`again.rs::run`).
+/// Uses `--test-threads=2` so the test runner names the worker thread after the test.
+pub fn retry_command_spec(test_name: str) -> (Vec<str>, Vec<(str, str)>) {
+    let args = Vec.with_capacity<str>(4u64)
+    args.push(test_name.clone())
+    args.push("--exact")
+    args.push("--include-ignored")
+    args.push("--test-threads=2")
+
+    let envs = Vec.with_capacity<(str, str)>(2u64)
+    envs.push((AGAIN_ENV, "1"))
+    envs.push((PARENT_ENV, "1"))
+    (move args, move envs)
+}
+
+/// Drain recorded lost tests and decide the process exit action (`again.rs::end`).
+///
+/// - No recorded losses -> `AgainExit.KeepRunnerResult`
+/// - Already inside a retry child (`is_again_run == true`) -> `AgainExit.Exit { code: EXIT_LOST }`
+/// - Otherwise re-runs each lost test via `run`; if all pass, keeps the runner's result;
+///   otherwise exits with `EXIT_FAILED (101)`.
+pub fn AgainTracker.finish(
+    mut tr: AgainTracker,
+    is_again_run: bool,
+    run: |str| -> Result<RetryRunOutput, str> from { run },
+) -> AgainExit {
+    if tr.lost_tests.is_empty() {
+        return .KeepRunnerResult
+    }
+    let pending = Vec.with_capacity<str>(tr.lost_tests.len())
+    for i in 0u64..tr.lost_tests.len() {
+        pending.push(tr.lost_tests[i].clone())
+    }
+    tr.lost_tests.clear()
+
+    if is_again_run {
+        return .Exit { code: EXIT_LOST }
+    }
+    let wrong: u64 = 0u64
+    for i in 0u64..pending.len() {
+        if !retry_whole(pending[i], mut tr.messages, run) {
+            wrong += 1u64
+        }
+    }
+    if wrong == 0u64 {
+        .KeepRunnerResult
+    } else {
+        .Exit { code: EXIT_FAILED }
+    }
+}

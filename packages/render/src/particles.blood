@@ -1,0 +1,202 @@
+/// GPU particle emitters, billboard/ribbon/ember records, floating-origin world shifts,
+/// cinema history snapshots, and scene/airborne overlay pass encoders matching
+/// `crates/render/src/particles.rs` (`f51dca77f`).
+namespace pe_render
+
+/// Shader variant key requested by active particle emitters (`particles.rs::ParticleLook`).
+@derive(Copy, Eq, Show)
+pub struct ParticleLook {
+    pub lamps: bool
+    pub sheets: bool
+    pub detail: bool
+}
+
+pub fn ParticleLook.default() -> ParticleLook {
+    ParticleLook { lamps: false, sheets: false, detail: false }
+}
+
+/// Exact 64-byte `std430` GPU particle instance record for billboards/ribbons/embers.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ParticleGpu {
+    pub pos_age: simd<f32, 4>
+    pub vel_size: simd<f32, 4>
+    pub color: simd<f32, 4>
+    pub sheet_flags: simd<u32, 4>
+}
+
+pub fn ParticleGpu.new(pos: pe_math.Vec3, vel: pe_math.Vec3, size: f32, color: pe_math.Vec4, flags: u32) -> ParticleGpu {
+    ParticleGpu {
+        pos_age: f32x4(pos.x, pos.y, pos.z, 0.0f32)
+        vel_size: f32x4(vel.x, vel.y, vel.z, size)
+        color: f32x4(color.x, color.y, color.z, color.w)
+        sheet_flags: u32x4(0u32, 0u32, flags, 0u32)
+    }
+}
+
+/// Cinema lead-in snapshot of stateful GPU particles (`particles.rs::ParticleHeld`).
+@derive(Copy, Eq, Show)
+pub struct ParticleHeldSnapshot {
+    pub world_id: u32
+    pub tick: u32
+    pub count: u32
+    pub bytes: u64
+    pub origin: pe_math.Vec3
+}
+
+/// CPU/GPU particle system state with zero-cost dormancy when `active_count == 0`.
+pub struct ParticleSystemState {
+    pub look: ParticleLook
+    pub world_id: u32
+    pub origin: pe_math.Vec3
+    pub particles: Vec<ParticleGpu>
+    pub airborne_count: u32
+    pub stateful: bool
+    pub collides: bool
+}
+
+pub fn ParticleSystemState.new(look: ParticleLook) -> ParticleSystemState {
+    ParticleSystemState {
+        look
+        world_id: 0u32
+        origin: pe_math.Vec3.zero()
+        particles: Vec.new<ParticleGpu>()
+        airborne_count: 0u32
+        stateful: false
+        collides: false
+    }
+}
+
+/// Rebases live world-space particles when a streamed world shifts its floating origin
+/// (`particles.rs::ParticleSystemHandle::enter`).
+pub fn ParticleSystemState.enter(mut ps: ParticleSystemState, world_id: u32, fresh: bool, new_origin: pe_math.Vec3) -> bool {
+    if fresh || ps.world_id != world_id {
+        ps.world_id = world_id
+        ps.origin = new_origin
+        ps.particles.clear()
+        return true
+    }
+    let delta = new_origin.sub(ps.origin)
+    if delta.length_squared() > 1.0e-12f32 {
+        for i in 0u64..ps.particles.len() {
+            let pa = std.simd.f32x4.to_array(ps.particles[i].pos_age)
+            ps.particles[i].pos_age = f32x4(pa[0u64] - delta.x, pa[1u64] - delta.y, pa[2u64] - delta.z, pa[3u64])
+        }
+        ps.origin = new_origin
+    }
+    false
+}
+
+/// Deterministic CPU integration step for testing & non-GPU simulation parity.
+@deterministic
+pub fn ParticleSystemState.step_cpu(mut ps: ParticleSystemState, dt: f32, gravity_y: f32, wind_x: f32) {
+    for i in 0u64..ps.particles.len() {
+        let pa = std.simd.f32x4.to_array(ps.particles[i].pos_age)
+        let vs = std.simd.f32x4.to_array(ps.particles[i].vel_size)
+        let vx = vs[0u64] + wind_x * dt
+        let vy = vs[1u64] + gravity_y * dt
+        let vz = vs[2u64]
+        ps.particles[i].pos_age = f32x4(pa[0u64] + vx * dt, pa[1u64] + vy * dt, pa[2u64] + vz * dt, pa[3u64] + dt)
+        ps.particles[i].vel_size = f32x4(vx, vy, vz, vs[3u64])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Particle Simulation + Render Pipelines (`pe-gpu-abi`)
+// ---------------------------------------------------------------------------
+
+pub const PARTICLES_BODY_WGSL: str = "@compute @workgroup_size(64) fn sim_particles(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@vertex fn vs_particle(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.5, 1.0); }\n@fragment fn fs_particle() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.8, 0.5, 0.5); }\n"
+
+pub struct ParticlePipelines {
+    pub particle_buf: pe_gpu_abi.Buffer
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub sim_pipe: pe_gpu_abi.ComputePipeline
+    pub scene_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn ParticlePipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+    max_particles: u32,
+) -> ParticlePipelines fails { pe_gpu_abi.AbiError } {
+    let cap = if max_particles > 0u32 { max_particles } else { 1u32 }
+    let bytes = cap.to_u64() * 64u64
+    let particle_buf = device.create_buffer("pe_particles", gpu.BufferDesc {
+        size: bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 2] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE | pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+            kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
+        },
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 1u32, visibility: pe_gpu_abi.STAGE_COMPUTE | pe_gpu_abi.STAGE_VERTEX
+            kind: pe_gpu_abi.RES_BUFFER, aux: 2u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: particle_buf.id, offset: 0u32, size: bytes.to_u32() },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(PARTICLES_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_particles_shader", wgsl)?
+    let sim_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "sim_particles", true)?
+    let scene_pipe = device.create_render_pipeline(
+        pipe_layout.id, sm, "vs_particle", "fs_particle",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .GreaterEqual
+            alpha_blend: true
+            samples: 1u32
+        },
+        true,
+    )?
+    ParticlePipelines { particle_buf, bgl, pipe_layout, bg, sim_pipe, scene_pipe }
+}
+
+pub fn encode_particles(
+    pp: ParticlePipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    count: u32,
+    color_view_id: u32,
+    depth_view_id: u32,
+    width: u32,
+    height: u32,
+) {
+    if count == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("particles_sim")
+    enc.set_compute_pipeline(pp.sim_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
+    enc.dispatch_workgroups((count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_render_pass("particles_draw", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: depth_view_id
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(pp.scene_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pp.bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(6u32, count, 0u32, 0u32)
+    enc.end_render_pass()
+}

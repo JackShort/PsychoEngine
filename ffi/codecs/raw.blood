@@ -1,0 +1,158 @@
+/// Isolated native author-only codec C-ABI structs & `extern service CodecsRaw`.
+/// Every struct carries `@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)` and is layout-locked
+/// against `c/pe_codecs_shim.h` via `_Static_assert` and `pe_codec_layout_report`.
+namespace pe.ffi.codecs
+
+pub const CODEC_OK: i32               = 0i32
+pub const CODEC_ERR_INVALID_ARG: i32  = -1i32
+pub const CODEC_ERR_DST_TOO_SMALL: i32 = -2i32
+pub const CODEC_ERR_CORRUPT_DATA: i32 = -3i32
+pub const CODEC_ERR_IO: i32           = -4i32
+pub const CODEC_ERR_UNAVAILABLE: i32  = -10i32
+
+pub const BROTLI_BACKEND_NONE: u32              = 0u32
+pub const BROTLI_BACKEND_LIBBROTLI: u32         = 1u32
+pub const BROTLI_BACKEND_APPLE_COMPRESSION: u32 = 2u32
+
+pub const MESHOPT_OPT_LOCK_BORDER: u32    = 1u32
+pub const MESHOPT_OPT_SPARSE: u32         = 2u32
+pub const MESHOPT_OPT_ERROR_ABSOLUTE: u32 = 4u32
+pub const MESHOPT_OPT_PRUNE: u32          = 8u32
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeCodecCaps {
+    pub brotli_backend: u32
+    pub has_meshopt: u32
+    pub has_ufbx: u32
+    pub has_miniaudio: u32
+    pub brotli_max_quality: u32
+    pub meshopt_abi_version: u32
+    pub ufbx_abi_version: u32
+    pub miniaudio_abi_version: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeBrotliResult {
+    pub written_bytes: u64
+    pub status: i32
+    pub backend: u32
+    pub quality_used: u32
+    pub _pad: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeMeshoptSimplifySpec {
+    pub target_index_count: u32
+    pub target_error: f32
+    pub options: u32
+    pub vertex_stride: u32
+    pub vertex_count: u32
+    pub attribute_count: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeMeshoptSimplifyResult {
+    pub out_index_count: u32
+    pub result_error: f32
+    pub status: i32
+    pub _pad: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeUfbxLoadOpts {
+    pub generate_missing_normals: u32
+    pub triangulate: u32
+    pub load_external_files: u32
+    pub target_unit_cm: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeUfbxSceneInfo {
+    pub scene_handle: u64
+    pub node_count: u32
+    pub mesh_count: u32
+    pub material_count: u32
+    pub anim_stack_count: u32
+    pub unit_meters: f32
+    pub status: i32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeMiniaudioDecodeResult {
+    pub pcm_ptr: u64
+    pub frame_count: u64
+    pub sample_rate: u32
+    pub channels: u32
+    pub status: i32
+    pub _pad: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeCodecLayoutReport {
+    pub caps_size: u32
+    pub caps_align: u32
+    pub brotli_res_size: u32
+    pub brotli_res_align: u32
+    pub simp_spec_size: u32
+    pub simp_spec_align: u32
+    pub simp_res_size: u32
+    pub simp_res_align: u32
+    pub ufbx_opts_size: u32
+    pub ufbx_opts_align: u32
+    pub ufbx_info_size: u32
+    pub ufbx_info_align: u32
+    pub ma_res_size: u32
+    pub ma_res_align: u32
+}
+
+@derive(abi.C)
+pub extern service CodecsRaw {
+    fn caps(mut out: PeCodecCaps) = "pe_codec_caps"
+    fn layout_report(mut out: PeCodecLayoutReport) = "pe_codec_layout_report"
+
+    fn brotli_compress(src: [u8], mut dst: [u8], quality: u32, mut out: PeBrotliResult) = "pe_codec_brotli_compress"
+    fn brotli_decompress(src: [u8], mut dst: [u8], mut out: PeBrotliResult) = "pe_codec_brotli_decompress"
+
+    fn meshopt_build_meshlets_bound(index_count: u64, max_vertices: u64, max_triangles: u64) -> u64 = "pe_codec_meshopt_build_meshlets_bound"
+    fn meshopt_optimize_vertex_cache(mut dst: [u32], src: [u32], vertex_count: u64) -> i32 = "pe_codec_meshopt_optimize_vertex_cache"
+    fn meshopt_optimize_vertex_cache_fifo(mut dst: [u32], src: [u32], vertex_count: u64, cache_size: u32) -> i32 = "pe_codec_meshopt_optimize_vertex_cache_fifo"
+    fn meshopt_simplify_with_attributes(
+        mut dst: [u32],
+        idx: [u32],
+        pos: [f32],
+        attr: [f32],
+        weights: [f32],
+        locks: [u8],
+        spec: PeMeshoptSimplifySpec,
+        mut out: PeMeshoptSimplifyResult,
+    ) = "pe_codec_meshopt_simplify_with_attributes"
+
+    fn ufbx_load_memory(data: [u8], opts: PeUfbxLoadOpts, mut out: PeUfbxSceneInfo) = "pe_codec_ufbx_load_memory"
+    fn ufbx_free_scene(scene_handle: u64) = "pe_codec_ufbx_free_scene"
+
+    fn miniaudio_decode_memory(data: [u8], target_channels: u32, target_sample_rate: u32, mut out: PeMiniaudioDecodeResult) = "pe_codec_miniaudio_decode_memory"
+    fn miniaudio_copy_pcm(pcm_ptr: u64, src_samples: u64, mut dst: [f32]) -> i32 = "pe_codec_miniaudio_copy_pcm"
+    fn miniaudio_free_pcm(pcm_ptr: u64) = "pe_codec_miniaudio_free_pcm"
+}
+
+/// Generates C11 struct declarations for all `pe.ffi.codecs` ABI structs via `@derive(abi.C)`.
+pub fn codecs_abi_header() -> str {
+    let s0: Option<PeCodecCaps> = .None
+    let s1: Option<PeBrotliResult> = .None
+    let s2: Option<PeMeshoptSimplifySpec> = .None
+    let s3: Option<PeMeshoptSimplifyResult> = .None
+    let s4: Option<PeUfbxLoadOpts> = .None
+    let s5: Option<PeUfbxSceneInfo> = .None
+    let s6: Option<PeMiniaudioDecodeResult> = .None
+    let s7: Option<PeCodecLayoutReport> = .None
+    abi.c_header("PE_CODECS_GEN_H", [
+        abi.C.c_decl(s0),
+        abi.C.c_decl(s1),
+        abi.C.c_decl(s2),
+        abi.C.c_decl(s3),
+        abi.C.c_decl(s4),
+        abi.C.c_decl(s5),
+        abi.C.c_decl(s6),
+        abi.C.c_decl(s7),
+    ])
+}

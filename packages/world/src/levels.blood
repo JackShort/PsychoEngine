@@ -1,0 +1,1535 @@
+/// Streamed world cell grid, sliding focus window, async-ready load/unload state machine,
+/// cross-cell entity transfer, floating-origin `@world_coord` rebase, and boundary collision
+/// queries.
+///
+/// Pure-Venom 1:1 parity port of `crates/world/src/levels/{cells,layout,loader,stream,transfer,window}.rs`
+/// (`f51dca77f`). Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, `@deterministic`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Constants (`crates/world/src/levels.rs`, `cells.rs`, `stream.rs`)
+// ---------------------------------------------------------------------------
+
+pub const LEVEL_MAX_SCENES: u64 = 4096u64
+pub const LEVEL_MAX_REFERENCES: u64 = 4096u64
+pub const LEVEL_MAX_TRANSFERS: u64 = 4096u64
+pub const LEVEL_MAX_LEAD: u32 = 600u32
+pub const LEVEL_LOCAL_LIMIT: f32 = 100_000.0f32
+pub const STREAM_MAX_NAMED: u64 = 4096u64
+pub const STREAM_MAX_CELLS: u64 = 1_048_576u64
+pub const STREAM_MAX_LIVE: u32 = 121u32
+pub const STREAM_DEPARTURE_HISTORY: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Integer-Addressed World Cells (`crates/world/src/levels/cells.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CellCoord {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@inline
+@deterministic
+pub fn CellCoord.new(x: i32, y: i32, z: i32) -> CellCoord {
+    CellCoord { x, y, z }
+}
+
+@inline
+@deterministic
+pub fn CellCoord.zero() -> CellCoord {
+    CellCoord { x: 0i32, y: 0i32, z: 0i32 }
+}
+
+@inline
+@deterministic
+pub fn CellCoord.to_array(c: CellCoord) -> [i32; 3] {
+    [c.x, c.y, c.z]
+}
+
+@inline
+@deterministic
+pub fn CellCoord.from_array(a: [i32; 3]) -> CellCoord {
+    CellCoord { x: a[0u64], y: a[1u64], z: a[2u64] }
+}
+
+@inline
+@deterministic
+pub fn cell_cmp(a: CellCoord, b: CellCoord) -> Ordering {
+    if a.x < b.x { return .Less }
+    if a.x > b.x { return .Greater }
+    if a.y < b.y { return .Less }
+    if a.y > b.y { return .Greater }
+    if a.z < b.z { return .Less }
+    if a.z > b.z { return .Greater }
+    .Equal
+}
+
+@inline
+@deterministic
+pub fn i32_abs_diff(a: i32, b: i32) -> u32 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    if d < 0i64 { (-d).to_u32() } else { d.to_u32() }
+}
+
+/// Chebyshev cell distance matching `levels::cells::distance`.
+@inline
+@deterministic
+pub fn cell_distance(a: CellCoord, b: CellCoord) -> u32 {
+    let dx = i32_abs_diff(a.x, b.x)
+    let dy = i32_abs_diff(a.y, b.y)
+    let dz = i32_abs_diff(a.z, b.z)
+    let mxy = if dx > dy { dx } else { dy }
+    if mxy > dz { mxy } else { dz }
+}
+
+@inline
+@deterministic
+pub fn valid_cell_size(size: u32) -> Result<(), str> {
+    if size < 8u32 || size > 2048u32 {
+        return .Err("cells.size must be 8-2048 metres")
+    }
+    .Ok(())
+}
+
+priv fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let sum: i64 = a.to_i64() + b.to_i64()
+    if sum < -2147483648i64 || sum > 2147483647i64 {
+        .None
+    } else {
+        .Some(sum.to_i32())
+    }
+}
+
+/// Canonical cell address: integer cell coordinate + local offset in `[-size/2, size/2)`.
+/// Positions never pass through a global f32 coordinate.
+@derive(Copy, Eq, Show)
+pub struct CellAddress {
+    pub cell: CellCoord
+    pub local: [f32; 3]
+}
+
+@deterministic
+pub fn CellAddress.new(cell: CellCoord, local: [f32; 3], size: u32) -> Result<CellAddress, str> {
+    let _ = valid_cell_size(size)?
+    let s: f64 = size.to_f64()
+    let c_arr: [i32; 3] = cell.to_array()
+    let out_c: [i32; 3] = [0i32; 3]
+    let out_l: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let x: f64 = local[i].to_f64()
+        if !std.f64.is_finite(x) || std.f64.abs(x) > LEVEL_LOCAL_LIMIT.to_f64() {
+            return .Err("cell offset must be finite and within 100000 m")
+        }
+        let n_f: f64 = std.f64.floor((x + s * 0.5) / s)
+        let n: i32 = n_f.to_i32()
+        match checked_add_i32(c_arr[i], n) {
+            .Some(next_c) => out_c[i] = next_c
+            .None => return .Err("cell address overflow")
+        }
+        out_l[i] = (x - n.to_f64() * s).to_f32()
+    }
+    .Ok(CellAddress { cell: CellCoord.from_array(out_c), local: out_l })
+}
+
+/// Express this address relative to another cell origin using 64-bit integer subtraction
+/// before converting to metres (exact even near opposite `i32` extremes).
+@deterministic
+pub fn CellAddress.relative(addr: CellAddress, origin: CellCoord, size: u32) -> Result<[f32; 3], str> {
+    let _ = valid_cell_size(size)?
+    let ca = addr.cell.to_array()
+    let oa = origin.to_array()
+    let s: f64 = size.to_f64()
+    let out: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let d: i64 = ca[i].to_i64() - oa[i].to_i64()
+        let x: f64 = d.to_f64() * s + addr.local[i].to_f64()
+        if !std.f64.is_finite(x) || std.f64.abs(x) > LEVEL_LOCAL_LIMIT.to_f64() {
+            return .Err("rebased point exceeds the 100000 m local frame")
+        }
+        out[i] = x.to_f32()
+    }
+    .Ok(out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CellPrefetch {
+    pub distance: f32
+    pub release: f32
+    pub linger_ticks: u32
+    pub max_bytes: u32
+}
+
+pub fn CellPrefetch.default() -> CellPrefetch {
+    CellPrefetch {
+        distance: 8.0f32
+        release: 14.0f32
+        linger_ticks: 24u32
+        max_bytes: 16u32 << 20u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CellRates {
+    pub neighbor_ticks: u32
+    pub distant_ticks: u32
+    pub neighbor_radius: u32
+}
+
+pub fn CellRates.default() -> CellRates {
+    CellRates {
+        neighbor_ticks: 15u32
+        distant_ticks: 120u32
+        neighbor_radius: 1u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackScope {
+    Always
+    Unloaded
+    Resident
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackCommand {
+    Pause
+    Resume
+    Restart
+}
+
+@derive(Eq, Show)
+pub struct ActivityTrack {
+    pub id: str
+    pub entity: str
+    pub owner_level: str
+    pub from: i32
+    pub to: i32
+    pub step: i32
+    pub every_ticks: u32
+    pub scope: TrackScope
+    pub paused: bool
+}
+
+/// Deterministic mission clock state for an unloaded/distant track (`cells.rs::Clock`).
+@derive(Copy, Eq, Show)
+pub struct TrackClockState {
+    pub value: i32
+    pub next_tick: u32
+    pub paused: bool
+    pub done: bool
+}
+
+@deterministic
+pub fn TrackClockState.from_track(t: ActivityTrack) -> TrackClockState {
+    TrackClockState {
+        value: t.from
+        next_tick: t.every_ticks
+        paused: t.paused
+        done: t.from == t.to
+    }
+}
+
+@deterministic
+pub fn TrackClockState.apply_command(mut st: TrackClockState, t: ActivityTrack, cmd: TrackCommand, tick: u32) -> TrackClockState {
+    match cmd {
+        .Pause => st.paused = true
+        .Resume => st.paused = false
+        .Restart => {
+            st.value = t.from
+            st.next_tick = tick + t.every_ticks
+            st.paused = false
+            st.done = t.from == t.to
+        }
+    }
+    st
+}
+
+/// Steps a persistent track clock using the distance-tiered cadence (`resident`, `neighbor`, `distant`).
+@deterministic
+pub fn step_track_clock(
+    mut st: TrackClockState,
+    t: ActivityTrack,
+    origin: CellCoord,
+    home: CellCoord,
+    rates: CellRates,
+    tick: u32,
+) -> (TrackClockState, bool) {
+    if st.paused || st.done {
+        return (st, false)
+    }
+    let d = cell_distance(origin, home)
+    let enabled = match t.scope {
+        .Always => true
+        .Resident => d == 0u32
+        .Unloaded => d != 0u32
+    }
+    if !enabled {
+        return (st, false)
+    }
+    let cadence = if d == 0u32 {
+        1u32
+    } else if d <= rates.neighbor_radius {
+        rates.neighbor_ticks
+    } else {
+        rates.distant_ticks
+    }
+    if (tick % cadence) != 0u32 || tick < st.next_tick {
+        return (st, false)
+    }
+    let next_val: i64 = st.value.to_i64() + t.step.to_i64()
+    if t.step > 0i32 {
+        if next_val >= t.to.to_i64() {
+            st.value = t.to
+            st.done = true
+        } else {
+            st.value = next_val.to_i32()
+        }
+    } else {
+        if next_val <= t.to.to_i64() {
+            st.value = t.to
+            st.done = true
+        } else {
+            st.value = next_val.to_i32()
+        }
+    }
+    st.next_tick = tick + t.every_ticks
+    (st, true)
+}
+
+// ---------------------------------------------------------------------------
+// Implicit Cell Naming & Distance Helpers (`crates/world/src/levels/stream.rs`)
+// ---------------------------------------------------------------------------
+
+/// Canonical implicit cell name: `c{x}_{y}_{z}`.
+pub fn stream_cell_name(c: CellCoord) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_byte(99u8) // 'c'
+    push_i32_dec(mut out, c.x)
+    out.push_byte(95u8) // '_'
+    push_i32_dec(mut out, c.y)
+    out.push_byte(95u8) // '_'
+    push_i32_dec(mut out, c.z)
+    out.into_str_lossy()
+}
+
+priv fn push_i32_dec(mut out: std.bytes.Bytes, v: i32) {
+    if v == 0i32 {
+        out.push_byte(48u8)
+        return
+    }
+    let n: i64 = v.to_i64()
+    if n < 0i64 {
+        out.push_byte(45u8)
+        n = -n
+    }
+    let digits: [u8; 16] = [0u8; 16]
+    let len: u64 = 0u64
+    while n > 0i64 {
+        digits[len] = (48i64 + (n % 10i64)).to_u8()
+        n = n / 10i64
+        len += 1u64
+    }
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn parse_canonical_i32(raw: [u8], start: u64, end: u64) -> Option<i32> {
+    if start >= end { return .None }
+    if end - start == 1u64 && raw[start] == 48u8 {
+        return .Some(0i32)
+    }
+    let neg = raw[start] == 45u8
+    let p = if neg { start + 1u64 } else { start }
+    if p >= end { return .None }
+    // No leading zeros, no `-0`, no `+1`.
+    if raw[p] < 49u8 || raw[p] > 57u8 { return .None }
+    let acc: i64 = 0i64
+    for i in p..end {
+        let ch = raw[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10i64 + (ch - 48u8).to_i64()
+        if acc > 2147483648i64 { return .None }
+    }
+    let val = if neg { -acc } else { acc }
+    if val < -2147483648i64 || val > 2147483647i64 { return .None }
+    .Some(val.to_i32())
+}
+
+/// Exact inverse of `stream_cell_name` (`c{x}_{y}_{z}` without `+1`, `01`, or `-0`).
+pub fn stream_parse_cell(s: str) -> Option<CellCoord> {
+    let raw: [u8] = s
+    if raw.len() < 6u64 || raw[0u64] != 99u8 { return .None }
+    let u1: u64 = 0u64
+    let u2: u64 = 0u64
+    let found: u32 = 0u32
+    for i in 1u64..raw.len() {
+        if raw[i] == 95u8 {
+            if found == 0u32 { u1 = i; found = 1u32 }
+            else if found == 1u32 { u2 = i; found = 2u32 }
+            else { return .None }
+        }
+    }
+    if found != 2u32 { return .None }
+    let .Some(x) = parse_canonical_i32(raw, 1u64, u1) else { return .None }
+    let .Some(y) = parse_canonical_i32(raw, u1 + 1u64, u2) else { return .None }
+    let .Some(z) = parse_canonical_i32(raw, u2 + 1u64, raw.len()) else { return .None }
+    .Some(CellCoord { x, y, z })
+}
+
+/// Squared distance in metres from a focus address to the box of `cell`.
+@deterministic
+pub fn stream_gap2(focus: CellAddress, cell: CellCoord, size: u32) -> f64 {
+    let s: f64 = size.to_f64()
+    let half: f64 = s * 0.5
+    let fc = focus.cell.to_array()
+    let cc = cell.to_array()
+    let sum: f64 = 0.0
+    for i in 0u64..3u64 {
+        let o: f64 = (cc[i].to_i64() - fc[i].to_i64()).to_f64() * s - focus.local[i].to_f64()
+        let gap: f64 = std.f64.abs(o) - half
+        if gap > 0.0 {
+            sum += gap * gap
+        }
+    }
+    sum
+}
+
+/// Offset in metres of a cell centre in a frame centred on `origin`.
+@deterministic
+pub fn stream_offset(cell: CellCoord, origin: CellCoord, size: u32) -> [f64; 3] {
+    let s: f64 = size.to_f64()
+    [
+        (cell.x.to_i64() - origin.x.to_i64()).to_f64() * s,
+        (cell.y.to_i64() - origin.y.to_i64()).to_f64() * s,
+        (cell.z.to_i64() - origin.z.to_i64()).to_f64() * s,
+    ]
+}
+
+/// A cell-local point expressed in the floating frame of `origin`.
+@deterministic
+pub fn stream_place(cell: CellCoord, local: [f32; 3], origin: CellCoord, size: u32) -> [f32; 3] {
+    let o = stream_offset(cell, origin, size)
+    [
+        (o[0u64] + local[0u64].to_f64()).to_f32(),
+        (o[1u64] + local[1u64].to_f64()).to_f32(),
+        (o[2u64] + local[2u64].to_f64()).to_f32(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Stream Config, Budget, Extent, Live Window & Floating-Origin Rebase
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct StreamExtent {
+    pub min: CellCoord
+    pub max: CellCoord
+}
+
+@deterministic
+pub fn StreamExtent.contains(e: StreamExtent, c: CellCoord) -> bool {
+    c.x >= e.min.x && c.x <= e.max.x
+        && c.y >= e.min.y && c.y <= e.max.y
+        && c.z >= e.min.z && c.z <= e.max.z
+}
+
+@deterministic
+pub fn StreamExtent.volume(e: StreamExtent) -> u64 {
+    let dx: i64 = e.max.x.to_i64() - e.min.x.to_i64() + 1i64
+    let dy: i64 = e.max.y.to_i64() - e.min.y.to_i64() + 1i64
+    let dz: i64 = e.max.z.to_i64() - e.min.z.to_i64() + 1i64
+    if dx <= 0i64 || dy <= 0i64 || dz <= 0i64 { return 0u64 }
+    let xy = std.u64.saturating_mul(dx.to_u64(), dy.to_u64())
+    std.u64.saturating_mul(xy, dz.to_u64())
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamBudget {
+    pub max_live: u32
+    pub loads_per_tick: u32
+    pub max_entities: u32
+    pub max_parked: u32
+    pub navigation_cache_kib: u32
+}
+
+pub fn StreamBudget.default() -> StreamBudget {
+    StreamBudget {
+        max_live: 25u32
+        loads_per_tick: 3u32
+        max_entities: 8192u32
+        max_parked: 256u32
+        navigation_cache_kib: 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamFar {
+    pub cells: u32
+    pub standins: u32
+}
+
+pub fn StreamFar.default() -> StreamFar {
+    StreamFar { cells: 24u32, standins: 2048u32 }
+}
+
+pub struct StreamConfig {
+    pub load: Option<f32>
+    pub release: Option<f32>
+    pub recenter: Option<u32>
+    pub focus: Vec<str>
+    pub extent: Option<StreamExtent>
+    pub assign: bool
+    pub budget: StreamBudget
+    pub far: StreamFar
+}
+
+pub fn StreamConfig.default() -> StreamConfig {
+    StreamConfig {
+        load: .None
+        release: .None
+        recenter: .None
+        focus: Vec.new<str>()
+        extent: .None
+        assign: false
+        budget: StreamBudget.default()
+        far: StreamFar.default()
+    }
+}
+
+@deterministic
+pub fn StreamConfig.load_radius(cfg: StreamConfig, size: u32) -> f64 {
+    match cfg.load {
+        .Some(v) => v.to_f64()
+        .None => size.to_f64()
+    }
+}
+
+@deterministic
+pub fn StreamConfig.release_radius(cfg: StreamConfig, size: u32) -> f64 {
+    match cfg.release {
+        .Some(v) => v.to_f64()
+        .None => cfg.load_radius(size) + size.to_f64() * 0.25
+    }
+}
+
+@deterministic
+pub fn StreamConfig.recenter_cells(cfg: StreamConfig) -> u32 {
+    match cfg.recenter {
+        .Some(r) => r
+        .None => 1u32
+    }
+}
+
+@deterministic
+pub fn StreamConfig.validate(cfg: StreamConfig, size: u32) -> Result<(), str> {
+    let _ = valid_cell_size(size)?
+    let sf = size.to_f32()
+    let load = cfg.load_radius(size).to_f32()
+    let release = cfg.release_radius(size).to_f32()
+    let rec = cfg.recenter_cells()
+    let b = cfg.budget
+    if load < 0.0f32 || load > sf * 4.0f32
+        || release < load || release > load + sf * 2.0f32
+        || rec < 1u32 || rec > 8u32
+        || b.max_live < 1u32 || b.max_live > STREAM_MAX_LIVE
+        || b.loads_per_tick < 1u32 || b.loads_per_tick > b.max_live
+        || b.max_entities < 1u32 || b.max_entities > 65536u32
+        || b.max_parked > 65536u32
+        || cfg.far.cells < 1u32 || cfg.far.cells > 256u32
+        || cfg.far.standins > 65536u32
+        || cfg.focus.len() > 256u64
+    {
+        return .Err("cells.stream config out of range")
+    }
+    let reach = (rec.to_f64() + 1.5) * size.to_f64() + cfg.release_radius(size)
+    if reach > LEVEL_LOCAL_LIMIT.to_f64() {
+        return .Err("cells.stream reach exceeds 100000 m local working range")
+    }
+    if cfg.extent is .Some(ext) {
+        if ext.min.x > ext.max.x || ext.min.y > ext.max.y || ext.min.z > ext.max.z || ext.volume() > STREAM_MAX_CELLS {
+            return .Err("cells.stream.extent invalid or exceeds 1,048,576 cells")
+        }
+    }
+    .Ok(())
+}
+
+/// Named level origin entry inside a `CellGrid`.
+pub struct NamedCellOrigin {
+    pub level: str
+    pub cell: CellCoord
+}
+
+/// Authoring grid associating named levels with integer cell coordinates (`cells.rs::Grid`).
+pub struct CellGrid {
+    pub size: u32
+    pub origins: Vec<NamedCellOrigin>
+    pub focus: Option<str>
+    pub prefetch: Option<CellPrefetch>
+    pub rates: CellRates
+    pub tracks: Vec<ActivityTrack>
+    pub stream: Option<StreamConfig>
+}
+
+pub fn CellGrid.new(size: u32) -> CellGrid {
+    CellGrid {
+        size: size
+        origins: Vec.new<NamedCellOrigin>()
+        focus: .None
+        prefetch: .None
+        rates: CellRates.default()
+        tracks: Vec.new<ActivityTrack>()
+        stream: .None
+    }
+}
+
+pub fn CellGrid.add_origin(mut g: CellGrid, level: str, cell: CellCoord) -> Result<(), str> {
+    for i in 0u64..g.origins.len() {
+        if g.origins[i].level == level {
+            return .Err("duplicate level origin name")
+        }
+        if g.origins[i].cell == cell {
+            return .Err("duplicate level origin cell coordinate")
+        }
+    }
+    g.origins.push(NamedCellOrigin { level: level.clone(), cell: cell })
+    .Ok(())
+}
+
+pub fn CellGrid.find_origin(g: CellGrid, level: str) -> Option<CellCoord> {
+    for i in 0u64..g.origins.len() {
+        if g.origins[i].level == level {
+            return .Some(g.origins[i].cell)
+        }
+    }
+    .None
+}
+
+pub fn CellGrid.find_name(g: CellGrid, cell: CellCoord) -> Option<str> {
+    for i in 0u64..g.origins.len() {
+        if g.origins[i].cell == cell {
+            return .Some(g.origins[i].level.clone())
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn CellGrid.exists(g: CellGrid, cell: CellCoord) -> bool {
+    if g.find_name(cell) is .Some(_) {
+        return true
+    }
+    if g.stream is .Some(sc) {
+        if sc.extent is .Some(ext) {
+            return ext.contains(cell)
+        }
+    }
+    false
+}
+
+/// Express a point in `old_level`'s local frame inside `next_level`'s local frame.
+@deterministic
+pub fn CellGrid.rebase_point(g: CellGrid, old_level: str, next_level: str, point: [f32; 3]) -> Result<[f32; 3], str> {
+    let .Some(from) = g.find_origin(old_level) else { return .Err("unknown source cell") }
+    let .Some(to) = g.find_origin(next_level) else { return .Err("unknown destination cell") }
+    let addr = CellAddress.new(from, point, g.size)?
+    addr.relative(to, g.size)
+}
+
+/// Immediate Chebyshev-1 neighbor level IDs.
+pub fn CellGrid.neighbors(g: CellGrid, level: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(origin) = g.find_origin(level) else { return out }
+    for i in 0u64..g.origins.len() {
+        if cell_distance(g.origins[i].cell, origin) == 1u32 {
+            out.push(g.origins[i].level.clone())
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct LevelResident {
+    pub cell: CellCoord
+    pub since: u32
+}
+
+@derive(Eq, Show)
+pub struct LevelWaiting {
+    pub cell: CellCoord
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct LevelDeparture {
+    pub cell: CellCoord
+    pub tick: u32
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct ParkedActor {
+    pub id: str
+    pub at: CellAddress
+    pub rotation: [f32; 4]
+    pub since: u32
+}
+
+/// Result of one deterministic streaming window step.
+pub struct StreamStepDelta {
+    pub added: Vec<CellCoord>
+    pub removed: Vec<CellCoord>
+    pub rebased_shift: Option<std.WorldPos>
+}
+
+/// Deterministic sliding focus window & live cell set (`levels/stream/live.rs::Live`).
+pub struct StreamLive {
+    pub origin: CellCoord
+    pub cells: Vec<LevelResident>
+    pub pending: Vec<LevelWaiting>
+    pub released: Vec<LevelDeparture>
+    pub parked: Vec<ParkedActor>
+    pub absent: Vec<str>
+    pub visitors: Vec<str>
+    pub rebases: u32
+    pub changes: u32
+}
+
+pub fn StreamLive.new(origin: CellCoord) -> StreamLive {
+    let cells = Vec.new<LevelResident>()
+    cells.push(LevelResident { cell: origin, since: 0u32 })
+    StreamLive {
+        origin: origin
+        cells: move cells
+        pending: Vec.new<LevelWaiting>()
+        released: Vec.new<LevelDeparture>()
+        parked: Vec.new<ParkedActor>()
+        absent: Vec.new<str>()
+        visitors: Vec.new<str>()
+        rebases: 0u32
+        changes: 0u32
+    }
+}
+
+pub fn StreamLive.is_resident(live: StreamLive, cell: CellCoord) -> bool {
+    for i in 0u64..live.cells.len() {
+        if live.cells[i].cell == cell { return true }
+    }
+    false
+}
+
+priv struct QualifiedCell {
+    cell: CellCoord
+    dist2: f64
+    retained: bool
+}
+
+priv fn sort_qualified(mut list: Vec<QualifiedCell>) {
+    // Deterministic insertion sort (bounded <= ~512 candidates): nearest first, then CellCoord order.
+    let n = list.len()
+    for i in 1u64..n {
+        let key = list[i]
+        let j = i
+        while j > 0u64 {
+            let prev = list[j - 1u64]
+            let swap = if key.dist2 < prev.dist2 {
+                true
+            } else if key.dist2 == prev.dist2 {
+                cell_cmp(key.cell, prev.cell) == .Less
+            } else {
+                false
+            }
+            if swap {
+                list[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        list[j] = key
+    }
+}
+
+priv fn sort_residents(mut list: Vec<LevelResident>) {
+    let n = list.len()
+    for i in 1u64..n {
+        let key = list[i]
+        let j = i
+        while j > 0u64 && cell_cmp(key.cell, list[j - 1u64].cell) == .Less {
+            list[j] = list[j - 1u64]
+            j -= 1u64
+        }
+        list[j] = key
+    }
+}
+
+/// Advances the sliding focus window deterministically for `foci` at `tick`.
+/// Re-centers the floating frame origin when primary focus exceeds `recenter_cells`,
+/// returning the exact `@world_coord` shift vector (`std.WorldPos`) to rebase actors!
+@deterministic
+pub fn StreamLive.step_focus(
+    mut live: StreamLive,
+    grid: CellGrid,
+    cfg: StreamConfig,
+    foci: [CellAddress],
+    tick: u32,
+) -> StreamStepDelta {
+    let size = grid.size
+    let load_r = cfg.load_radius(size)
+    let rel_r = cfg.release_radius(size)
+    let load2 = load_r * load_r
+    let rel2 = rel_r * rel_r
+    let max_r2 = if load2 > rel2 { load2 } else { rel2 }
+    let reach: i32 = std.f64.ceil(rel_r / size.to_f64()).to_i32() + 1i32
+    let limit: f64 = LEVEL_LOCAL_LIMIT.to_f64() - size.to_f64() * 0.5
+
+    // 1. Floating-origin recenter check on primary focus
+    let shift_out: Option<std.WorldPos> = .None
+    if foci.len() > 0u64 {
+        let primary_cell = foci[0u64].cell
+        if cell_distance(primary_cell, live.origin) > cfg.recenter_cells() {
+            let delta = stream_offset(primary_cell, live.origin, size)
+            live.origin = primary_cell
+            live.rebases += 1u32
+            shift_out = .Some(std.WorldPos { x: delta[0u64], y: delta[1u64], z: delta[2u64] })
+        }
+    }
+
+    // 2. Gather qualifying cells around all focus addresses (nearest-first with load/release hysteresis)
+    let qualified = Vec.new<QualifiedCell>()
+    for fi in 0u64..foci.len() {
+        let f = foci[fi]
+        let dy: i32 = -reach
+        while dy <= reach {
+            let dz: i32 = -reach
+            while dz <= reach {
+                let dx: i32 = -reach
+                while dx <= reach {
+                    let cx_o = checked_add_i32(f.cell.x, dx)
+                    let cy_o = checked_add_i32(f.cell.y, dy)
+                    let cz_o = checked_add_i32(f.cell.z, dz)
+                    if cx_o is .Some(cx) && cy_o is .Some(cy) && cz_o is .Some(cz) {
+                        let c = CellCoord { x: cx, y: cy, z: cz }
+                        let d2 = stream_gap2(f, c, size)
+                        if d2 <= max_r2 && grid.exists(c) {
+                            let off = stream_offset(c, live.origin, size)
+                            if std.f64.abs(off[0u64]) <= limit
+                                && std.f64.abs(off[1u64]) <= limit
+                                && std.f64.abs(off[2u64]) <= limit
+                            {
+                                let was_res = live.is_resident(c)
+                                let qualifies = (d2 <= load2) || (d2 <= rel2 && was_res)
+                                if qualifies {
+                                    let is_ret = d2 > load2
+                                    let existing_idx = for qi in 0u64..qualified.len() {
+                                        if qualified[qi].cell == c { break qi }
+                                    } else { qualified.len() }
+                                    if existing_idx == qualified.len() {
+                                        qualified.push(QualifiedCell { cell: c, dist2: d2, retained: is_ret })
+                                    } else if d2 < qualified[existing_idx].dist2 {
+                                        qualified[existing_idx] = QualifiedCell { cell: c, dist2: d2, retained: is_ret }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+            dy += 1i32
+        }
+    }
+    sort_qualified(mut qualified)
+
+    // 3. Retain residents that remain qualified; release those outside release radius
+    let next_cells = Vec.new<LevelResident>()
+    let removed = Vec.new<CellCoord>()
+    for i in 0u64..live.cells.len() {
+        let r = live.cells[i]
+        let keep = for qi in 0u64..qualified.len() {
+            if qualified[qi].cell == r.cell { break true }
+        } else { false }
+        if keep && next_cells.len() < cfg.budget.max_live.to_u64() {
+            next_cells.push(r)
+        } else {
+            removed.push(r.cell)
+            live.released.push(LevelDeparture { cell: r.cell, tick: tick, reason: "released" })
+            if live.released.len() > STREAM_DEPARTURE_HISTORY {
+                // Drop oldest entry while keeping order
+                let trimmed = Vec.with_capacity<LevelDeparture>(STREAM_DEPARTURE_HISTORY)
+                for k in 1u64..live.released.len() {
+                    trimmed.push(LevelDeparture {
+                        cell: live.released[k].cell
+                        tick: live.released[k].tick
+                        reason: live.released[k].reason.clone()
+                    })
+                }
+                live.released = move trimmed
+            }
+        }
+    }
+
+    // 4. Admit newly qualified cells nearest-first up to `loads_per_tick` and `max_live`
+    live.pending.clear()
+    let added = Vec.new<CellCoord>()
+    let admitted: u32 = 0u32
+    for qi in 0u64..qualified.len() {
+        let c = qualified[qi].cell
+        let already = for ri in 0u64..next_cells.len() {
+            if next_cells[ri].cell == c { break true }
+        } else { false }
+        if already { continue }
+        if next_cells.len() >= cfg.budget.max_live.to_u64() {
+            live.pending.push(LevelWaiting { cell: c, reason: "maxLive" })
+        } else if admitted >= cfg.budget.loads_per_tick {
+            live.pending.push(LevelWaiting { cell: c, reason: "loadsPerTick" })
+        } else {
+            next_cells.push(LevelResident { cell: c, since: tick })
+            added.push(c)
+            admitted += 1u32
+        }
+    }
+
+    sort_residents(mut next_cells)
+    if added.len() > 0u64 || removed.len() > 0u64 || !(shift_out is .None) {
+        live.changes += 1u32
+    }
+    live.cells = move next_cells
+    StreamStepDelta { added: move added, removed: move removed, rebased_shift: shift_out }
+}
+
+/// Applies a floating-origin rebase delta to a slice of `@world_coord` transforms atomically.
+@deterministic
+pub fn rebase_level_transforms(mut transforms: [WorldTransform], shift: std.WorldPos) {
+    rebase_world_transforms(mut transforms, shift)
+}
+
+/// Parks a moved actor when its cell unloads, enforcing `max_parked` deterministically.
+pub fn StreamLive.park_actor(mut live: StreamLive, id: str, at: CellAddress, rotation: [f32; 4], tick: u32, max_parked: u32) -> Result<(), str> {
+    for i in 0u64..live.parked.len() {
+        if live.parked[i].id == id {
+            live.parked[i] = ParkedActor { id: id.clone(), at: at, rotation: rotation, since: tick }
+            return .Ok(())
+        }
+    }
+    if live.parked.len() >= max_parked.to_u64() {
+        return .Err("maxParked capacity reached")
+    }
+    live.parked.push(ParkedActor { id: id.clone(), at: at, rotation: rotation, since: tick })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Async-Ready Level Load / Unload State Machine (`levels/loader.rs`, `levels.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum LevelLoaderPhase {
+    Idle
+    Queued
+    Loading
+    Preparing
+    Ready
+    Activated
+    Cancelled
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum LevelDirective {
+    Preload
+    Activate
+}
+
+pub struct LevelLoadRequest {
+    pub target_level: str
+    pub directive: LevelDirective
+    pub due_tick: u32
+    pub seed: u32
+    pub arrival: Option<[f32; 3]>
+}
+
+/// Deterministic pollable async-ready level transition & loader state machine.
+/// Supports preload -> prepare -> ready -> activate lifecycle, lead-tick scheduling,
+/// and cancellation without leaking tasks on seek/reset.
+pub struct LevelLoaderMachine {
+    pub active_level: str
+    pub phase: LevelLoaderPhase
+    pub pending: Option<LevelLoadRequest>
+    pub progress_steps: u32
+    pub total_steps: u32
+    pub last_error: Option<str>
+    pub transitions: u32
+}
+
+pub fn LevelLoaderMachine.new(initial_level: str) -> LevelLoaderMachine {
+    LevelLoaderMachine {
+        active_level: initial_level.clone()
+        phase: .Idle
+        pending: .None
+        progress_steps: 0u32
+        total_steps: 2u32
+        last_error: .None
+        transitions: 0u32
+    }
+}
+
+pub fn LevelLoaderMachine.request(mut m: LevelLoaderMachine, move req: LevelLoadRequest, current_tick: u32) -> Result<(), str> {
+    if !valid_id(req.target_level) {
+        return .Err("invalid target level id")
+    }
+    if req.due_tick > current_tick + LEVEL_MAX_LEAD {
+        return .Err("level request lead exceeds LEVEL_MAX_LEAD (600 ticks)")
+    }
+    m.pending = .Some(move req)
+    m.phase = .Queued
+    m.progress_steps = 0u32
+    m.last_error = .None
+    .Ok(())
+}
+
+pub fn LevelLoaderMachine.cancel(mut m: LevelLoaderMachine) {
+    m.pending = .None
+    m.phase = .Cancelled
+    m.progress_steps = 0u32
+}
+
+/// Polls one deterministic step of the load/prepare/activate state machine.
+/// Returns `Some(new_active_level)` on the exact tick a level activates.
+@deterministic
+pub fn LevelLoaderMachine.poll(mut m: LevelLoaderMachine, current_tick: u32, target_exists: bool) -> Option<str> {
+    let .Some(req) = m.pending else { return .None }
+    match m.phase {
+        .Queued => {
+            if !target_exists {
+                m.phase = .Failed
+                m.last_error = .Some("unknown target level")
+                m.pending = .None
+                return .None
+            }
+            m.phase = .Loading
+            m.progress_steps = 1u32
+            .None
+        }
+        .Loading => {
+            m.phase = .Preparing
+            m.progress_steps = m.total_steps
+            .None
+        }
+        .Preparing => {
+            m.phase = .Ready
+            .None
+        }
+        .Ready => {
+            if req.directive == .Activate && current_tick >= req.due_tick {
+                let next_name = req.target_level.clone()
+                m.active_level = next_name.clone()
+                m.phase = .Activated
+                m.pending = .None
+                m.transitions += 1u32
+                return .Some(next_name)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Cell Entity Transfer (`crates/world/src/levels/transfer.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct TransferEntitySpec {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub linear_velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub arrival_override: Option<[f32; 3]>
+}
+
+pub struct TransferReceipt {
+    pub entity_id: str
+    pub from_level: str
+    pub to_level: str
+    pub old_translation: [f32; 3]
+    pub new_translation: [f32; 3]
+    pub preserved_velocity: [f32; 3]
+}
+
+/// Transfers a batch of entities from `from_level` to `to_level`, rebasing every
+/// entity without an explicit `arrival_override` via exact 64-bit integer cell deltas.
+@deterministic
+pub fn transfer_entities_across_levels(
+    grid: CellGrid,
+    from_level: str,
+    to_level: str,
+    entities: [TransferEntitySpec],
+) -> Result<Vec<TransferReceipt>, str> {
+    if entities.len() > LEVEL_MAX_TRANSFERS {
+        return .Err("transfer count exceeds LEVEL_MAX_TRANSFERS")
+    }
+    let out = Vec.with_capacity<TransferReceipt>(entities.len())
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        let new_pos = match e.arrival_override {
+            .Some(pos) => pos
+            .None => grid.rebase_point(from_level, to_level, e.translation)?
+        }
+        out.push(TransferReceipt {
+            entity_id: e.id.clone()
+            from_level: from_level.clone()
+            to_level: to_level.clone()
+            old_translation: e.translation
+            new_translation: new_pos
+            preserved_velocity: e.linear_velocity
+        })
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Window Ground Tiles (`crates/world/src/levels/window/tiles.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WindowTilesConfig {
+    pub segments: u32
+    pub seed: u32
+    pub relief: f32
+    pub max_seam: f32
+    pub ridges: f32
+}
+
+pub fn WindowTilesConfig.default() -> WindowTilesConfig {
+    WindowTilesConfig {
+        segments: 32u32
+        seed: 83u32
+        relief: 0.0f32
+        max_seam: 0.02f32
+        ridges: 0.0f32
+    }
+}
+
+@inline
+@deterministic
+priv fn tile_mix_u32(x0: u32) -> u32 {
+    let x = x0
+    x ^= x >> 16u32
+    x = std.u32.wrapping_mul(x, 0x7feb352du32)
+    x ^= x >> 15u32
+    x = std.u32.wrapping_mul(x, 0x846ca68bu32)
+    x ^= x >> 16u32
+    x
+}
+
+@inline
+@deterministic
+priv fn tile_rotl(v: u32, k: u32) -> u32 {
+    (v << k) | (v >> (32u32 - k))
+}
+
+@inline
+@deterministic
+priv fn tile_key_i64(v: i64) -> u32 {
+    let lo = (v & 0xffff_ffffi64).to_u32()
+    let hi = ((v >> 32i64) & 0xffff_ffffi64).to_u32()
+    tile_mix_u32(lo) ^ tile_rotl(tile_mix_u32(hi), 13u32)
+}
+
+@inline
+@deterministic
+priv fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+@inline
+@deterministic
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+/// Exact integer-addressed smooth value noise matching `levels/window/tiles.rs::noise`.
+/// Seam-free across cell boundaries even near `i32` extremes!
+@deterministic
+pub fn window_tile_noise(x: i64, z: i64, period: i64, seed: u32) -> f32 {
+    let p = if period < 1i64 { 1i64 } else { period }
+    let ix = div_euclid_i64(x, p)
+    let iz = div_euclid_i64(z, p)
+    let tx = rem_euclid_i64(x, p).to_f32() / p.to_f32()
+    let tz = rem_euclid_i64(z, p).to_f32() / p.to_f32()
+    let u = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let v = tz * tz * (3.0f32 - 2.0f32 * tz)
+
+    let r00 = (tile_mix_u32(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r10 = (tile_mix_u32(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r01 = (tile_mix_u32(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r11 = (tile_mix_u32(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+
+    let row0 = r00 * (1.0f32 - u) + r10 * u
+    let row1 = r01 * (1.0f32 - u) + r11 * u
+    row0 * (1.0f32 - v) + row1 * v
+}
+
+/// Evaluates continuous globally-addressed ground relief + ridges at integer lattice point `(gx, gz)`.
+@deterministic
+pub fn window_tile_height(cfg: WindowTilesConfig, gx: i64, gz: i64) -> f32 {
+    let seg: i64 = if cfg.segments == 0u32 { 32i64 } else { cfg.segments.to_i64() }
+    let h: f32 = 0.0f32
+    if cfg.relief != 0.0f32 {
+        let n1 = window_tile_noise(gx, gz, seg, cfg.seed)
+        let n2 = window_tile_noise(gx, gz, if seg / 2i64 > 1i64 { seg / 2i64 } else { 1i64 }, cfg.seed ^ 0x9e3779b9u32)
+        h += cfg.relief * ((n1 * 0.7f32 + n2 * 0.3f32) * 2.0f32 - 1.0f32)
+    }
+    if cfg.ridges != 0.0f32 {
+        let r = window_tile_noise(gx, gz, seg * 4i64, cfg.seed ^ 0x517cc1b7u32)
+        let ridge = 1.0f32 - std.f32.abs(r * 2.0f32 - 1.0f32)
+        h += cfg.ridges * (ridge * ridge)
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Segment Cell-Plane Traversal (`crates/world/src/levels/window/segment.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WindowSegment {
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+}
+
+pub struct WindowInterval {
+    pub cell: CellCoord
+    pub owner: Option<str>
+    pub start: f64
+    pub end: f64
+    pub metres: f64
+    pub ground: Option<f32>
+}
+
+pub struct WindowTrace {
+    pub origin: CellCoord
+    pub from: CellAddress
+    pub to: CellAddress
+    pub metres: f64
+    pub intervals: Vec<WindowInterval>
+    pub lookups: u64
+    pub unowned_metres: f64
+}
+
+priv fn sort_dedup_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        if out.len() == 0u64 || xs[i] != out[out.len() - 1u64] {
+            out.push(xs[i])
+        }
+    }
+    xs.clear()
+    for i in 0u64..out.len() { xs.push(out[i]) }
+}
+
+/// Exact 3D cell-plane trace across a level grid (`levels/window/segment.rs::Layout::trace`).
+@deterministic
+pub fn trace_level_segment(
+    grid: CellGrid,
+    origin: CellCoord,
+    terrain: Terrain,
+    seg: WindowSegment,
+) -> Result<WindowTrace, str> {
+    let from = CellAddress.new(origin, seg.from, grid.size)?
+    let to = CellAddress.new(origin, seg.to, grid.size)?
+    let size: f64 = grid.size.to_f64()
+    let ax = seg.from[0u64].to_f64()
+    let ay = seg.from[1u64].to_f64()
+    let az = seg.from[2u64].to_f64()
+    let bx = seg.to[0u64].to_f64()
+    let by = seg.to[1u64].to_f64()
+    let bz = seg.to[2u64].to_f64()
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let metres = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if metres == 0.0 {
+        return .Err("segment endpoints must be distinct")
+    }
+
+    let cuts = Vec.new<f64>()
+    cuts.push(0.0)
+    cuts.push(1.0)
+    let fc = from.cell.to_array()
+    let tc = to.cell.to_array()
+    let oc = origin.to_array()
+    let a_arr: [f64; 3] = [ax, ay, az]
+    let b_arr: [f64; 3] = [bx, by, bz]
+
+    for axis in 0u64..3u64 {
+        let lo = if fc[axis] < tc[axis] { fc[axis] } else { tc[axis] }
+        let hi = if fc[axis] > tc[axis] { fc[axis] } else { tc[axis] }
+        let count = i32_abs_diff(lo, hi).to_u64()
+        if cuts.len() + count > 514u64 {
+            return .Err("segment exceeds 512 cell-plane crossings")
+        }
+        let span = b_arr[axis] - a_arr[axis]
+        if span != 0.0 {
+            for step in 1u64..(count + 1u64) {
+                let off: i64 = lo.to_i64() - oc[axis].to_i64() + step.to_i64()
+                let t = ((off.to_f64() - 0.5) * size - a_arr[axis]) / span
+                if t > 0.0 && t < 1.0 {
+                    cuts.push(t)
+                }
+            }
+        }
+    }
+    sort_dedup_f64(mut cuts)
+
+    let intervals = Vec.with_capacity<WindowInterval>(cuts.len())
+    let unowned: f64 = 0.0
+    for k in 0u64..(cuts.len() - 1u64) {
+        let s0 = cuts[k]
+        let s1 = cuts[k + 1u64]
+        let mid = (s0 + s1) * 0.5
+        let px = ax + dx * mid
+        let py = ay + dy * mid
+        let pz = az + dz * mid
+        let c_arr: [i32; 3] = [0i32; 3]
+        let p_arr: [f64; 3] = [px, py, pz]
+        for axis in 0u64..3u64 {
+            let off_i = std.f64.floor(p_arr[axis] / size + 0.5).to_i32()
+            match checked_add_i32(oc[axis], off_i) {
+                .Some(v) => c_arr[axis] = v
+                .None => return .Err("cell address overflow")
+            }
+        }
+        let cell = CellCoord.from_array(c_arr)
+        let owner = grid.find_name(cell)
+        let length = (s1 - s0) * metres
+        if owner is .None {
+            unowned += length
+        }
+        let ground: Option<f32> = if cell == origin || (cell.y == origin.y && cell_distance(origin, cell) <= 1u32) {
+            .Some(terrain.height(px.to_f32(), pz.to_f32()))
+        } else {
+            .None
+        }
+        intervals.push(WindowInterval {
+            cell: cell
+            owner: move owner
+            start: s0
+            end: s1
+            metres: length
+            ground: ground
+        })
+    }
+    let lookups = intervals.len()
+    .Ok(WindowTrace {
+        origin: origin
+        from: from
+        to: to
+        metres: metres
+        intervals: move intervals
+        lookups: lookups
+        unowned_metres: unowned
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Boundary Collision Window (`crates/world/src/levels/window/collision.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct WindowCollisionConfig {
+    pub tags: Vec<str>
+    pub margin: f32
+    pub limit: u64
+    pub max_triangles: u64
+    pub max_vertices: u64
+}
+
+pub fn WindowCollisionConfig.default() -> WindowCollisionConfig {
+    let tags = Vec.new<str>()
+    tags.push("solid")
+    WindowCollisionConfig {
+        tags: move tags
+        margin: 2.0f32
+        limit: 128u64
+        max_triangles: 32768u64
+        max_vertices: 65536u64
+    }
+}
+
+pub struct BoundarySolid {
+    pub entity_id: str
+    pub owner_cell: CellCoord
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub triangles: u64
+    pub vertices: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoundaryQueryHit {
+    pub solid_index: u64
+    pub t_enter: f32
+    pub t_exit: f32
+    pub hit: bool
+}
+
+/// Static solid index selecting neighboring boundary solids within `size/2 + margin`
+/// and running deterministic AABB/ray boundary queries (with `SimPool` batch support).
+pub struct BoundarySolidIndex {
+    pub cell_size: u32
+    pub margin: f32
+    pub solids: Vec<BoundarySolid>
+}
+
+pub fn BoundarySolidIndex.new(cell_size: u32, margin: f32) -> BoundarySolidIndex {
+    BoundarySolidIndex { cell_size, margin, solids: Vec.new<BoundarySolid>() }
+}
+
+pub fn BoundarySolidIndex.insert(mut idx: BoundarySolidIndex, move solid: BoundarySolid) {
+    idx.solids.push(move solid)
+}
+
+/// Selects solids from neighbor cells whose bounds reach inside `origin`'s boundary margin.
+pub fn BoundarySolidIndex.select_for_cell(
+    idx: BoundarySolidIndex,
+    origin: CellCoord,
+    cfg: WindowCollisionConfig,
+) -> Result<Vec<u64>, str> {
+    let half = idx.cell_size.to_f64() * 0.5
+    let edge = half + cfg.margin.to_f64()
+    let selected = Vec.new<u64>()
+    let total_tris: u64 = 0u64
+    let total_verts: u64 = 0u64
+
+    for i in 0u64..idx.solids.len() {
+        let s = idx.solids[i]
+        let dist = cell_distance(s.owner_cell, origin)
+        if dist == 0u32 || dist > 1u32 { continue }
+        let off = stream_offset(s.owner_cell, origin, idx.cell_size)
+        let lo0 = off[0u64] + s.min[0u64].to_f64()
+        let hi0 = off[0u64] + s.max[0u64].to_f64()
+        let lo1 = off[1u64] + s.min[1u64].to_f64()
+        let hi1 = off[1u64] + s.max[1u64].to_f64()
+        let lo2 = off[2u64] + s.min[2u64].to_f64()
+        let hi2 = off[2u64] + s.max[2u64].to_f64()
+        if hi0 >= -edge && lo0 <= edge && hi1 >= -edge && lo1 <= edge && hi2 >= -edge && lo2 <= edge {
+            if selected.len() >= cfg.limit {
+                return .Err("boundary collision solid count exceeds limit")
+            }
+            total_tris += s.triangles
+            total_verts += s.vertices
+            if total_tris > cfg.max_triangles || total_verts > cfg.max_vertices {
+                return .Err("boundary collision geometry budget exceeded")
+            }
+            selected.push(i)
+        }
+    }
+    .Ok(move selected)
+}
+
+/// Exact slab ray-vs-AABB intersection in `origin`'s frame.
+@deterministic
+priv fn slab_intersect_origin(
+    s: BoundarySolid,
+    origin: CellCoord,
+    cell_size: u32,
+    seg_from: [f32; 3],
+    seg_to: [f32; 3],
+) -> (bool, f32, f32) {
+    let off = stream_offset(s.owner_cell, origin, cell_size)
+    let lo: [f32; 3] = [
+        (off[0u64] + s.min[0u64].to_f64()).to_f32(),
+        (off[1u64] + s.min[1u64].to_f64()).to_f32(),
+        (off[2u64] + s.min[2u64].to_f64()).to_f32(),
+    ]
+    let hi: [f32; 3] = [
+        (off[0u64] + s.max[0u64].to_f64()).to_f32(),
+        (off[1u64] + s.max[1u64].to_f64()).to_f32(),
+        (off[2u64] + s.max[2u64].to_f64()).to_f32(),
+    ]
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = 1.0f32
+    for axis in 0u64..3u64 {
+        let d = seg_to[axis] - seg_from[axis]
+        if std.f32.abs(d) < 1e-8f32 {
+            if seg_from[axis] < lo[axis] || seg_from[axis] > hi[axis] {
+                return (false, 0.0f32, 0.0f32)
+            }
+        } else {
+            let inv = 1.0f32 / d
+            let t0 = (lo[axis] - seg_from[axis]) * inv
+            let t1 = (hi[axis] - seg_from[axis]) * inv
+            let ta = if t0 < t1 { t0 } else { t1 }
+            let tb = if t0 < t1 { t1 } else { t0 }
+            if ta > tmin { tmin = ta }
+            if tb < tmax { tmax = tb }
+            if tmin > tmax { return (false, 0.0f32, 0.0f32) }
+        }
+    }
+    (true, tmin, tmax)
+}
+
+/// Deterministic nearest boundary collision query for a segment in `origin`'s frame.
+@deterministic
+pub fn BoundarySolidIndex.query_segment(
+    idx: BoundarySolidIndex,
+    origin: CellCoord,
+    seg: WindowSegment,
+) -> BoundaryQueryHit {
+    let best = BoundaryQueryHit { solid_index: 0u64, t_enter: 2.0f32, t_exit: 0.0f32, hit: false }
+    for i in 0u64..idx.solids.len() {
+        let (ok, te, tx) = slab_intersect_origin(idx.solids[i], origin, idx.cell_size, seg.from, seg.to)
+        if ok && (!best.hit || te < best.t_enter) {
+            best = BoundaryQueryHit { solid_index: i, t_enter: te, t_exit: tx, hit: true }
+        }
+    }
+    best
+}
+
+/// Deterministic `SimPool`-parallel batch boundary collision query (`1T == 2T == 4T` bit-exact!).
+@deterministic
+pub fn BoundarySolidIndex.query_segments_batch(
+    idx: BoundarySolidIndex,
+    origin: CellCoord,
+    segments: [WindowSegment],
+) -> Vec<BoundaryQueryHit> {
+    let n = segments.len()
+    let out = Vec.filled<BoundaryQueryHit>(
+        n,
+        BoundaryQueryHit { solid_index: 0u64, t_enter: 2.0f32, t_exit: 0.0f32, hit: false },
+    )
+    if n >= 16u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = out.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<BoundaryQueryHit>(mut sl, 8u64, |chunk_idx: u64, mut chunk: [BoundaryQueryHit]| {
+            let base = chunk_idx * 8u64
+            for local in 0u64..chunk.len() {
+                chunk[local] = idx.query_segment(origin, segments[base + local])
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            out[i] = idx.query_segment(origin, segments[i])
+        }
+    }
+    out
+}

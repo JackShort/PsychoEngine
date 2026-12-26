@@ -1,0 +1,1083 @@
+/// Closed, welded, outward-facing 3D primitives and swept/lofted/organic solids.
+/// Covers: Box (cuboid + rounded), Wedge (with lip), Cylinder/Cone, Tube, Sphere,
+/// Capsule, Torus, Ellipsoid, Rock, Mesh, Extrude (with holes, taper, twist),
+/// Revolve (lathe, full & partial), Sweep (Line/Spline/Helix with Bishop frames), and Loft.
+/// Matches `plugins/modeler/src/kernel/shapes/` (`f51dca77f`).
+namespace pe_modeler
+
+@deterministic
+pub fn finish_solid(move s: Solid) -> Solid fails { Fault } {
+    s.validate()?
+    s.weld(WELD)
+    s.validate()?
+    let cl = s.closure()
+    if !cl.is_closed() || s.is_empty() || s.volume() <= 0.0 {
+        fail Fault.new(
+            "shape_folds",
+            "The shape does not close: ${cl.open} open and ${cl.shared} doubled edges, volume ${s.volume()} m^3.",
+        ).with_fix("Use positive sizes >= 0.0001 and keep separate parts of an outline apart.")
+    }
+    s
+}
+
+@deterministic
+priv fn shape_segments(radius: f64, explicit: Option<u32>, min_segs: u32) -> u32 fails { Fault } {
+    match explicit {
+        .Some(s) => {
+            if s < min_segs || s > 1024u32 {
+                fail Fault.new("out_of_range", "segments ${s} must be between ${min_segs} and 1024.")
+                    .with_fix("segments: 32")
+            }
+            s
+        }
+        .None => {
+            let r = unwrap.f64_max(std.f64.abs(radius), 1.0e-4)
+            let ratio = unwrap.f64_clamp(1.0 - PROFILE_TOLERANCE / r, -1.0, 1.0)
+            let ang = 2.0 * std.f64.acos(ratio)
+            let raw = if ang > 1.0e-5 { std.f64.ceil(pe_math.TAU_F64 / ang).to_u32() } else { 48u32 }
+            let lo = if min_segs > 16u32 { min_segs } else { 16u32 }
+            if raw < lo { lo } else if raw > 96u32 { 96u32 } else { raw }
+        }
+    }
+}
+
+@deterministic
+priv fn axis_to_y_transform(axis: Axis) -> DAffine3 {
+    match axis {
+        .Y => DAffine3.identity()
+        .X => DAffine3.from_mat3_translation(DVec3.new(0.0, -1.0, 0.0), DVec3.X, DVec3.Z, DVec3.ZERO)
+        .Z => DAffine3.from_mat3_translation(DVec3.X, DVec3.Z, DVec3.new(0.0, -1.0, 0.0), DVec3.ZERO)
+    }
+}
+
+/// Centred cuboid (or rounded cuboid when `round > 0`), naming all 6 faces:
+/// `right`, `left`, `top`, `bottom`, `back`, `front`.
+@deterministic
+pub fn shape_box(size: [f64; 3], round: f64, segments: Option<u32>) -> Solid fails { Fault } {
+    let sx = size[0u64]; let sy = size[1u64]; let sz = size[2u64]
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz)
+        || sx <= 0.0 || sy <= 0.0 || sz <= 0.0
+    {
+        fail Fault.new("bad_size", "Box size [${sx}, ${sy}, ${sz}] must have positive finite dimensions.")
+            .with_fix("box([1, 1, 1])")
+    }
+    let min_side = unwrap.f64_min(unwrap.f64_min(sx, sy), sz)
+    if !std.f64.is_finite(round) || round < 0.0 || round >= min_side * 0.5 {
+        fail Fault.new("out_of_range", "Box round ${round} must be in [0, ${min_side * 0.5}).")
+            .with_fix("Use a smaller round radius.")
+    }
+    if round > 1.0e-7 {
+        let segs = match segments {
+            .Some(n) => {
+                if n < 1u32 || n > 64u32 {
+                    fail Fault.new("out_of_range", "Box round segments ${n} must be in 1..=64.")
+                }
+                n
+            }
+            .None => 4u32
+        }
+        // Build rounded box by projecting an octant-subdivided unit cube onto Minkowski sum of inner box + sphere(round).
+        let inner = DVec3.new(sx * 0.5 - round, sy * 0.5 - round, sz * 0.5 - round)
+        let n_grid = segs * 2u32 + 1u32
+        let s = Solid.empty()
+        let face_names: [str; 6] = ["right", "left", "top", "bottom", "back", "front"]
+        let face_surfs: [u32; 6] = [0u32; 6]
+        for fi in 0u64..6u64 {
+            face_surfs[fi] = s.add_surface(Surface.new(face_names[fi], unwrap.SurfaceKind.Flat))
+        }
+        let bevel_surf = s.add_surface(Surface.new("bevel", unwrap.SurfaceKind.Bevel))
+        // Parametric cube-sphere grid on each of the 6 cube faces.
+        let coords = Vec.with_capacity<f64>((n_grid + 1u32).to_u64())
+        for i in 0u32..=n_grid {
+            let t = i.to_f64() / n_grid.to_f64()
+            coords.push(-1.0 + 2.0 * t)
+        }
+        let map_rounded = |cx: f64, cy: f64, cz: f64| -> DVec3 {
+            let dir = DVec3.normalize(DVec3.new(cx, cy, cz))
+            let sx_i = if cx >= 0.0 { inner.x } else { -inner.x }
+            let sy_i = if cy >= 0.0 { inner.y } else { -inner.y }
+            let sz_i = if cz >= 0.0 { inner.z } else { -inner.z }
+            let core_x = if std.f64.abs(cx) < 0.9999 { cx * inner.x } else { sx_i }
+            let core_y = if std.f64.abs(cy) < 0.9999 { cy * inner.y } else { sy_i }
+            let core_z = if std.f64.abs(cz) < 0.9999 { cz * inner.z } else { sz_i }
+            let _ = dir
+            // Smooth rounded-box projection from normalized corner direction.
+            let nx = if std.f64.abs(cx) > 0.5 { (cx - (if cx > 0.0 { 0.5 } else { -0.5 })) * 2.0 } else { 0.0 }
+            let ny = if std.f64.abs(cy) > 0.5 { (cy - (if cy > 0.0 { 0.5 } else { -0.5 })) * 2.0 } else { 0.0 }
+            let nz = if std.f64.abs(cz) > 0.5 { (cz - (if cz > 0.0 { 0.5 } else { -0.5 })) * 2.0 } else { 0.0 }
+            let _ = core_x; let _ = core_y; let _ = core_z
+            let bx = unwrap.f64_clamp(cx * 2.0, -1.0, 1.0) * inner.x
+            let by = unwrap.f64_clamp(cy * 2.0, -1.0, 1.0) * inner.y
+            let bz = unwrap.f64_clamp(cz * 2.0, -1.0, 1.0) * inner.z
+            let nrm = unwrap.dvec3_normalize_or(DVec3.new(nx, ny, nz), DVec3.Y)
+            DVec3.new(bx, by, bz) + nrm * round
+        }
+        // Build 6 grids on cube faces with consistent outward CCW winding.
+        let face_axes: [[DVec3; 3]; 6] = [
+            [DVec3.new(1.0, 0.0, 0.0), DVec3.new(0.0, 0.0, -1.0), DVec3.new(0.0, 1.0, 0.0)],  // +X right
+            [DVec3.new(-1.0, 0.0, 0.0), DVec3.new(0.0, 0.0, 1.0), DVec3.new(0.0, 1.0, 0.0)],  // -X left
+            [DVec3.new(0.0, 1.0, 0.0), DVec3.new(1.0, 0.0, 0.0), DVec3.new(0.0, 0.0, -1.0)],  // +Y top
+            [DVec3.new(0.0, -1.0, 0.0), DVec3.new(1.0, 0.0, 0.0), DVec3.new(0.0, 0.0, 1.0)],  // -Y bottom
+            [DVec3.new(0.0, 0.0, 1.0), DVec3.new(1.0, 0.0, 0.0), DVec3.new(0.0, 1.0, 0.0)],   // +Z back
+            [DVec3.new(0.0, 0.0, -1.0), DVec3.new(-1.0, 0.0, 0.0), DVec3.new(0.0, 1.0, 0.0)], // -Z front
+        ]
+        let g = (n_grid + 1u32).to_u64()
+        for fi in 0u64..6u64 {
+            let base_idx = s.points.len().to_u32()
+            let fnrm = face_axes[fi][0u64]
+            let fu = face_axes[fi][1u64]
+            let fv = face_axes[fi][2u64]
+            for j in 0u64..g {
+                for i in 0u64..g {
+                    let cp = fnrm + fu * coords[i] + fv * coords[j]
+                    let _ = s.add_point(map_rounded(cp.x, cp.y, cp.z))
+                }
+            }
+            let gu = g.to_u32()
+            for j in 0u32..n_grid {
+                for i in 0u32..n_grid {
+                    let a = base_idx + j * gu + i
+                    let b = a + 1u32
+                    let c = a + gu + 1u32
+                    let d = a + gu
+                    let is_flat_mid = i >= segs && i < segs + 1u32 && j >= segs && j < segs + 1u32
+                    let sf = if is_flat_mid { face_surfs[fi] } else { bevel_surf }
+                    s.add_triangle([a, b, c], sf)
+                    s.add_triangle([a, c, d], sf)
+                }
+            }
+        }
+        return finish_solid(move s)?
+    }
+
+    let hx = sx * 0.5; let hy = sy * 0.5; let hz = sz * 0.5
+    let s = Solid.empty()
+    let s_right = s.add_surface(Surface.new("right", unwrap.SurfaceKind.Flat))
+    let s_left = s.add_surface(Surface.new("left", unwrap.SurfaceKind.Flat))
+    let s_top = s.add_surface(Surface.new("top", unwrap.SurfaceKind.Flat))
+    let s_bottom = s.add_surface(Surface.new("bottom", unwrap.SurfaceKind.Flat))
+    let s_back = s.add_surface(Surface.new("back", unwrap.SurfaceKind.Flat))
+    let s_front = s.add_surface(Surface.new("front", unwrap.SurfaceKind.Flat))
+
+    // 8 box corners
+    let _ = s.add_point(DVec3.new(-hx, -hy, -hz)) // 0: L B F
+    let _ = s.add_point(DVec3.new(hx, -hy, -hz))  // 1: R B F
+    let _ = s.add_point(DVec3.new(hx, hy, -hz))   // 2: R T F
+    let _ = s.add_point(DVec3.new(-hx, hy, -hz))  // 3: L T F
+    let _ = s.add_point(DVec3.new(-hx, -hy, hz))  // 4: L B K
+    let _ = s.add_point(DVec3.new(hx, -hy, hz))   // 5: R B K
+    let _ = s.add_point(DVec3.new(hx, hy, hz))    // 6: R T K
+    let _ = s.add_point(DVec3.new(-hx, hy, hz))   // 7: L T K
+
+    // Outward CCW faces
+    let f_front: [u32; 4] = [0u32, 3u32, 2u32, 1u32]   // -Z
+    let f_back: [u32; 4] = [4u32, 5u32, 6u32, 7u32]    // +Z
+    let f_bottom: [u32; 4] = [0u32, 1u32, 5u32, 4u32]  // -Y
+    let f_top: [u32; 4] = [3u32, 7u32, 6u32, 2u32]     // +Y
+    let f_left: [u32; 4] = [0u32, 4u32, 7u32, 3u32]    // -X
+    let f_right: [u32; 4] = [1u32, 2u32, 6u32, 5u32]   // +X
+    s.add_fan(f_front, s_front)
+    s.add_fan(f_back, s_back)
+    s.add_fan(f_bottom, s_bottom)
+    s.add_fan(f_top, s_top)
+    s.add_fan(f_left, s_left)
+    s.add_fan(f_right, s_right)
+    finish_solid(move s)?
+}
+
+/// Wedge: full height at back (+Z), sloping down to `lip` at front (-Z).
+@deterministic
+pub fn shape_wedge(size: [f64; 3], lip: f64) -> Solid fails { Fault } {
+    let sx = size[0u64]; let sy = size[1u64]; let sz = size[2u64]
+    if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 || lip < 0.0 || lip >= sy {
+        fail Fault.new("bad_size", "Wedge needs positive size and 0 <= lip < height.")
+    }
+    let hx = sx * 0.5; let hy = sy * 0.5; let hz = sz * 0.5
+    let front_y = -hy + lip
+    let s = Solid.empty()
+    let s_bottom = s.add_surface(Surface.new("bottom", unwrap.SurfaceKind.Flat))
+    let s_back = s.add_surface(Surface.new("back", unwrap.SurfaceKind.Flat))
+    let s_top = s.add_surface(Surface.new("top", unwrap.SurfaceKind.Flat))
+    let s_left = s.add_surface(Surface.new("left", unwrap.SurfaceKind.Flat))
+    let s_right = s.add_surface(Surface.new("right", unwrap.SurfaceKind.Flat))
+
+    let _ = s.add_point(DVec3.new(-hx, -hy, -hz)) // 0
+    let _ = s.add_point(DVec3.new(hx, -hy, -hz))  // 1
+    let _ = s.add_point(DVec3.new(-hx, -hy, hz))  // 2
+    let _ = s.add_point(DVec3.new(hx, -hy, hz))   // 3
+    let _ = s.add_point(DVec3.new(-hx, hy, hz))   // 4
+    let _ = s.add_point(DVec3.new(hx, hy, hz))    // 5
+
+    let f_bot: [u32; 4] = [0u32, 1u32, 3u32, 2u32]
+    let f_bck: [u32; 4] = [2u32, 3u32, 5u32, 4u32]
+    s.add_fan(f_bot, s_bottom)
+    s.add_fan(f_bck, s_back)
+    if lip <= 1.0e-7 {
+        let f_slp: [u32; 4] = [0u32, 4u32, 5u32, 1u32]
+        s.add_fan(f_slp, s_top)
+        s.add_triangle([0u32, 2u32, 4u32], s_left)
+        s.add_triangle([1u32, 5u32, 3u32], s_right)
+    } else {
+        let s_front = s.add_surface(Surface.new("front", unwrap.SurfaceKind.Flat))
+        let _ = s.add_point(DVec3.new(-hx, front_y, -hz)) // 6
+        let _ = s.add_point(DVec3.new(hx, front_y, -hz))  // 7
+        let f_frt: [u32; 4] = [0u32, 6u32, 7u32, 1u32]
+        let f_slp: [u32; 4] = [6u32, 4u32, 5u32, 7u32]
+        let f_lft: [u32; 4] = [0u32, 2u32, 4u32, 6u32]
+        let f_rgt: [u32; 4] = [1u32, 7u32, 5u32, 3u32]
+        s.add_fan(f_frt, s_front)
+        s.add_fan(f_slp, s_top)
+        s.add_fan(f_lft, s_left)
+        s.add_fan(f_rgt, s_right)
+    }
+    finish_solid(move s)?
+}
+
+/// Cylinder (or frustum / cone when `top == Some(0.0)`).
+@deterministic
+pub fn shape_cylinder(radius: f64, top: Option<f64>, height: f64, axis: Axis, segments: Option<u32>) -> Solid fails { Fault } {
+    let r_top = match top { .Some(v) => v, .None => radius }
+    if !std.f64.is_finite(radius) || !std.f64.is_finite(r_top) || !std.f64.is_finite(height)
+        || radius < 0.0 || r_top < 0.0 || (radius <= 0.0 && r_top <= 0.0) || height <= 0.0
+    {
+        fail Fault.new("bad_size", "Cylinder needs positive height and at least one positive radius.")
+    }
+    let segs = shape_segments(unwrap.f64_max(radius, r_top), segments, 3u32)?
+    let hh = height * 0.5
+    let s = Solid.empty()
+    let s_side = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+    let s_bottom = s.add_surface(Surface.new("bottom", unwrap.SurfaceKind.Flat))
+    let s_top = s.add_surface(Surface.new("top", unwrap.SurfaceKind.Flat))
+
+    let bot_ring = Vec.with_capacity<u32>(segs.to_u64())
+    let top_ring = Vec.with_capacity<u32>(segs.to_u64())
+    if radius > 1.0e-9 {
+        for i in 0u32..segs {
+            let ang = pe_math.TAU_F64 * i.to_f64() / segs.to_f64()
+            let (sn, cs) = std.f64.sin_cos(ang)
+            bot_ring.push(s.add_point(DVec3.new(cs * radius, -hh, -sn * radius)))
+        }
+    }
+    if r_top > 1.0e-9 {
+        for i in 0u32..segs {
+            let ang = pe_math.TAU_F64 * i.to_f64() / segs.to_f64()
+            let (sn, cs) = std.f64.sin_cos(ang)
+            top_ring.push(s.add_point(DVec3.new(cs * r_top, hh, -sn * r_top)))
+        }
+    }
+
+    if radius > 1.0e-9 && r_top > 1.0e-9 {
+        let bot_c = s.add_point(DVec3.new(0.0, -hh, 0.0))
+        let top_c = s.add_point(DVec3.new(0.0, hh, 0.0))
+        for i in 0u32..segs {
+            let j = (i + 1u32) % segs
+            let b0 = bot_ring[i.to_u64()]; let b1 = bot_ring[j.to_u64()]
+            let t0 = top_ring[i.to_u64()]; let t1 = top_ring[j.to_u64()]
+            s.add_triangle([b0, b1, t1], s_side)
+            s.add_triangle([b0, t1, t0], s_side)
+            s.add_triangle([bot_c, b1, b0], s_bottom)
+            s.add_triangle([top_c, t0, t1], s_top)
+        }
+    } else if radius > 1.0e-9 {
+        let bot_c = s.add_point(DVec3.new(0.0, -hh, 0.0))
+        let apex = s.add_point(DVec3.new(0.0, hh, 0.0))
+        for i in 0u32..segs {
+            let j = (i + 1u32) % segs
+            let b0 = bot_ring[i.to_u64()]; let b1 = bot_ring[j.to_u64()]
+            s.add_triangle([b0, b1, apex], s_side)
+            s.add_triangle([bot_c, b1, b0], s_bottom)
+        }
+    } else {
+        let apex = s.add_point(DVec3.new(0.0, -hh, 0.0))
+        let top_c = s.add_point(DVec3.new(0.0, hh, 0.0))
+        for i in 0u32..segs {
+            let j = (i + 1u32) % segs
+            let t0 = top_ring[i.to_u64()]; let t1 = top_ring[j.to_u64()]
+            s.add_triangle([apex, t1, t0], s_side)
+            s.add_triangle([top_c, t0, t1], s_top)
+        }
+    }
+
+    if axis != .Y { s.transform(axis_to_y_transform(axis)) }
+    finish_solid(move s)?
+}
+
+/// Hollow circular tube with outer `radius`, `wall` thickness, and `height`.
+@deterministic
+pub fn shape_tube(radius: f64, wall: f64, height: f64, axis: Axis, segments: Option<u32>) -> Solid fails { Fault } {
+    if radius <= 0.0 || wall <= 0.0 || wall >= radius || height <= 0.0 {
+        fail Fault.new("bad_size", "Tube needs 0 < wall < radius and height > 0.")
+    }
+    let segs = shape_segments(radius, segments, 3u32)?
+    let inner_r = radius - wall
+    let hh = height * 0.5
+    let s = Solid.empty()
+    let s_out = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+    let s_in = s.add_surface(Surface.new("inner", unwrap.SurfaceKind.Curved))
+    let s_top = s.add_surface(Surface.new("top", unwrap.SurfaceKind.Flat))
+    let s_bot = s.add_surface(Surface.new("bottom", unwrap.SurfaceKind.Flat))
+
+    let ob = Vec.with_capacity<u32>(segs.to_u64())
+    let ot = Vec.with_capacity<u32>(segs.to_u64())
+    let ib = Vec.with_capacity<u32>(segs.to_u64())
+    let it = Vec.with_capacity<u32>(segs.to_u64())
+    for i in 0u32..segs {
+        let ang = pe_math.TAU_F64 * i.to_f64() / segs.to_f64()
+        let (sn, cs) = std.f64.sin_cos(ang)
+        ob.push(s.add_point(DVec3.new(cs * radius, -hh, -sn * radius)))
+        ot.push(s.add_point(DVec3.new(cs * radius, hh, -sn * radius)))
+        ib.push(s.add_point(DVec3.new(cs * inner_r, -hh, -sn * inner_r)))
+        it.push(s.add_point(DVec3.new(cs * inner_r, hh, -sn * inner_r)))
+    }
+    for i in 0u32..segs {
+        let j = (i + 1u32) % segs
+        let u = i.to_u64(); let v = j.to_u64()
+        s.add_triangle([ob[u], ob[v], ot[v]], s_out)
+        s.add_triangle([ob[u], ot[v], ot[u]], s_out)
+        s.add_triangle([ib[u], it[v], ib[v]], s_in)
+        s.add_triangle([ib[u], it[u], it[v]], s_in)
+        s.add_triangle([ot[u], ot[v], it[v]], s_top)
+        s.add_triangle([ot[u], it[v], it[u]], s_top)
+        s.add_triangle([ob[u], ib[v], ob[v]], s_bot)
+        s.add_triangle([ob[u], ib[u], ib[v]], s_bot)
+    }
+    if axis != .Y { s.transform(axis_to_y_transform(axis)) }
+    finish_solid(move s)?
+}
+
+/// UV sphere with welded poles (`SurfaceKind.Curved`).
+@deterministic
+pub fn shape_sphere(radius: f64, segments: Option<u32>) -> Solid fails { Fault } {
+    if !std.f64.is_finite(radius) || radius <= 0.0 {
+        fail Fault.new("bad_size", "Sphere radius ${radius} must be positive.")
+    }
+    let segs = shape_segments(radius, segments, 6u32)?
+    let rings = if segs / 2u32 < 4u32 { 4u32 } else { segs / 2u32 }
+    let s = Solid.empty()
+    let sf = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+    let south = s.add_point(DVec3.new(0.0, -radius, 0.0))
+    for r in 1u32..rings {
+        let phi = -pe_math.FRAC_PI_2_F64 + pe_math.PI_F64 * r.to_f64() / rings.to_f64()
+        let (sp, cp) = std.f64.sin_cos(phi)
+        for k in 0u32..segs {
+            let theta = pe_math.TAU_F64 * k.to_f64() / segs.to_f64()
+            let (st, ct) = std.f64.sin_cos(theta)
+            let _ = s.add_point(DVec3.new(ct * cp * radius, sp * radius, -st * cp * radius))
+        }
+    }
+    let north = s.add_point(DVec3.new(0.0, radius, 0.0))
+
+    for k in 0u32..segs {
+        let n = (k + 1u32) % segs
+        s.add_triangle([south, 1u32 + n, 1u32 + k], sf)
+    }
+    for r in 0u32..(rings - 2u32) {
+        let row0 = 1u32 + r * segs
+        let row1 = row0 + segs
+        for k in 0u32..segs {
+            let n = (k + 1u32) % segs
+            s.add_triangle([row0 + k, row0 + n, row1 + n], sf)
+            s.add_triangle([row0 + k, row1 + n, row1 + k], sf)
+        }
+    }
+    let last_row = 1u32 + (rings - 2u32) * segs
+    for k in 0u32..segs {
+        let n = (k + 1u32) % segs
+        s.add_triangle([last_row + k, last_row + n, north], sf)
+    }
+    finish_solid(move s)?
+}
+
+/// Capsule of total height `height` (including both hemispherical caps) and `radius`.
+@deterministic
+pub fn shape_capsule(radius: f64, height: f64, axis: Axis, segments: Option<u32>) -> Solid fails { Fault } {
+    if radius <= 0.0 || height <= 2.0 * radius {
+        fail Fault.new("bad_size", "Capsule needs height > 2 * radius > 0.")
+    }
+    let segs = shape_segments(radius, segments, 6u32)?
+    let hemi_rings = if segs / 4u32 < 3u32 { 3u32 } else { segs / 4u32 }
+    let half_cyl = height * 0.5 - radius
+    let s = Solid.empty()
+    let sf = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+
+    let south = s.add_point(DVec3.new(0.0, -half_cyl - radius, 0.0))
+    let total_rings = hemi_rings * 2u32
+    for r in 1u32..=hemi_rings {
+        let phi = -pe_math.FRAC_PI_2_F64 + pe_math.FRAC_PI_2_F64 * r.to_f64() / hemi_rings.to_f64()
+        let (sp, cp) = std.f64.sin_cos(phi)
+        let y = -half_cyl + sp * radius
+        for k in 0u32..segs {
+            let theta = pe_math.TAU_F64 * k.to_f64() / segs.to_f64()
+            let (st, ct) = std.f64.sin_cos(theta)
+            let _ = s.add_point(DVec3.new(ct * cp * radius, y, -st * cp * radius))
+        }
+    }
+    for r in 0u32..hemi_rings {
+        let phi = pe_math.FRAC_PI_2_F64 * r.to_f64() / hemi_rings.to_f64()
+        let (sp, cp) = std.f64.sin_cos(phi)
+        let y = half_cyl + sp * radius
+        for k in 0u32..segs {
+            let theta = pe_math.TAU_F64 * k.to_f64() / segs.to_f64()
+            let (st, ct) = std.f64.sin_cos(theta)
+            let _ = s.add_point(DVec3.new(ct * cp * radius, y, -st * cp * radius))
+        }
+    }
+    let north = s.add_point(DVec3.new(0.0, half_cyl + radius, 0.0))
+
+    for k in 0u32..segs {
+        let n = (k + 1u32) % segs
+        s.add_triangle([south, 1u32 + n, 1u32 + k], sf)
+    }
+    for r in 0u32..(total_rings - 1u32) {
+        let row0 = 1u32 + r * segs
+        let row1 = row0 + segs
+        for k in 0u32..segs {
+            let n = (k + 1u32) % segs
+            s.add_triangle([row0 + k, row0 + n, row1 + n], sf)
+            s.add_triangle([row0 + k, row1 + n, row1 + k], sf)
+        }
+    }
+    let last_row = 1u32 + (total_rings - 1u32) * segs
+    for k in 0u32..segs {
+        let n = (k + 1u32) % segs
+        s.add_triangle([last_row + k, last_row + n, north], sf)
+    }
+    if axis != .Y { s.transform(axis_to_y_transform(axis)) }
+    finish_solid(move s)?
+}
+
+/// Torus with major `radius` and minor `tube` radius.
+@deterministic
+pub fn shape_torus(radius: f64, tube: f64, axis: Axis, segments: Option<u32>) -> Solid fails { Fault } {
+    if radius <= 0.0 || tube <= 0.0 || tube >= radius {
+        fail Fault.new("bad_size", "Torus needs 0 < tube < radius.")
+    }
+    let major_s = shape_segments(radius, segments, 6u32)?
+    let minor_s = shape_segments(tube, segments, 6u32)?
+    let s = Solid.empty()
+    let sf = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+    for i in 0u32..major_s {
+        let u = pe_math.TAU_F64 * i.to_f64() / major_s.to_f64()
+        let (su, cu) = std.f64.sin_cos(u)
+        for j in 0u32..minor_s {
+            let v = pe_math.TAU_F64 * j.to_f64() / minor_s.to_f64()
+            let (sv, cv) = std.f64.sin_cos(v)
+            let r = radius + tube * cv
+            let _ = s.add_point(DVec3.new(cu * r, tube * sv, -su * r))
+        }
+    }
+    for i in 0u32..major_s {
+        let ni = (i + 1u32) % major_s
+        for j in 0u32..minor_s {
+            let nj = (j + 1u32) % minor_s
+            let a = i * minor_s + j
+            let b = ni * minor_s + j
+            let c = ni * minor_s + nj
+            let d = i * minor_s + nj
+            s.add_triangle([a, b, c], sf)
+            s.add_triangle([a, c, d], sf)
+        }
+    }
+    if axis != .Y { s.transform(axis_to_y_transform(axis)) }
+    finish_solid(move s)?
+}
+
+/// Ellipsoid scaled from a unit sphere.
+@deterministic
+pub fn shape_ellipsoid(radii: [f64; 3], segments: Option<u32>) -> Solid fails { Fault } {
+    if radii[0u64] <= 0.0 || radii[1u64] <= 0.0 || radii[2u64] <= 0.0 {
+        fail Fault.new("bad_size", "Ellipsoid radii must be positive.")
+    }
+    let max_r = unwrap.f64_max(unwrap.f64_max(radii[0u64], radii[1u64]), radii[2u64])
+    let s = shape_sphere(1.0, segments)?
+    let _ = max_r
+    s.transform(DAffine3.from_scale(DVec3.new(radii[0u64], radii[1u64], radii[2u64])))
+    for i in 0u64..s.surfaces.len() { s.surfaces[i].kind = unwrap.SurfaceKind.Free }
+    finish_solid(move s)?
+}
+
+/// Minimum triangles allowed for `rock` (lowered from 100 to 20 for small coals, `8f2bfbf2e`).
+pub const ROCK_MIN_TRIANGLES: u32 = 20u32
+pub const ROCK_MAX_TRIANGLES: u32 = 1_000_000u32
+
+/// Procedural faceted organic rock generated deterministically from `seed`.
+@deterministic
+pub fn shape_rock(size: [f64; 3], seed: u32, rough: f64, faces: u32) -> Solid fails { Fault } {
+    if size[0u64] <= 0.0 || size[1u64] <= 0.0 || size[2u64] <= 0.0 {
+        fail Fault.new("bad_size", "Rock size must be positive.")
+    }
+    let segs = if faces < 6u32 { 8u32 } else if faces > 48u32 { 48u32 } else { faces }
+    let s = shape_sphere(1.0, .Some(segs))?
+    let r_amt = unwrap.f64_clamp(rough, 0.0, 0.45)
+    for i in 0u64..s.points.len() {
+        let p = s.points[i]
+        let n1 = std.f64.sin(p.x * 3.1 + seed.to_f64() * 0.7) * std.f64.cos(p.y * 2.7 - seed.to_f64() * 1.1)
+        let n2 = std.f64.sin(p.z * 4.3 + p.x * 2.1 + seed.to_f64() * 0.3)
+        let d = 1.0 + r_amt * (0.6 * n1 + 0.4 * n2)
+        s.points[i] = DVec3.new(p.x * size[0u64] * 0.5 * d, p.y * size[1u64] * 0.5 * d, p.z * size[2u64] * 0.5 * d)
+    }
+    for i in 0u64..s.surfaces.len() { s.surfaces[i].kind = unwrap.SurfaceKind.Free }
+    finish_solid(move s)?
+}
+
+/// Procedural rock with explicit target `triangles` in `20..=1_000_000` (small coals down to 20 tris, `8f2bfbf2e`).
+@deterministic
+pub fn shape_rock_triangles(size: [f64; 3], seed: u32, rough: f64, faces: u32, triangles: u32) -> Solid fails { Fault } {
+    if triangles < ROCK_MIN_TRIANGLES || triangles > ROCK_MAX_TRIANGLES {
+        fail Fault.new(
+            "out_of_range",
+            "rock() triangles (${triangles}) must be between ${ROCK_MIN_TRIANGLES} and ${ROCK_MAX_TRIANGLES}.",
+        ).with_fix("rock(1.2, 0.8, 1, { seed: 3 })")
+    }
+    let s = shape_rock(size, seed, rough, faces)?
+    if s.triangles.len() > triangles.to_u64() {
+        mod_reduce(s, triangles)?
+    } else {
+        s
+    }
+}
+
+/// Explicit polygon-face mesh (`Op.Mesh`), triangulating polygonal faces and welding.
+@deterministic
+pub fn shape_mesh(points: [[f64; 3]], faces: [Vec<u32>], names: [str], crease: Option<f64>) -> Solid fails { Fault } {
+    if points.len() < 4u64 || faces.len() < 4u64 {
+        fail Fault.new("bad_mesh", "A closed mesh needs at least 4 points and 4 faces.")
+    }
+    let s = Solid.empty()
+    for i in 0u64..points.len() {
+        let p = points[i]
+        let _ = s.add_point(DVec3.new(p[0u64], p[1u64], p[2u64]))
+    }
+    let surf_map = std.BTreeMap.new<str, u32>()
+    for fi in 0u64..faces.len() {
+        let f = faces[fi].view_of()
+        if f.len() < 3u64 {
+            fail Fault.new("bad_mesh", "Face ${fi} has fewer than 3 vertices.")
+        }
+        for k in 0u64..f.len() {
+            if f[k].to_u64() >= points.len() {
+                fail Fault.new("out_of_range", "Face ${fi} vertex index ${f[k]} out of bounds.")
+            }
+        }
+        let sname: str = if names.is_empty() {
+            "side"
+        } else if names.len() == 1u64 {
+            names[0u64]
+        } else if fi < names.len() {
+            names[fi]
+        } else {
+            "side"
+        }
+        let sid: u32 = match surf_map.get_cloned(sname) {
+            .Some(id) => id
+            .None => {
+                let sf = Surface.new(sname, if crease is .Some(_) { unwrap.SurfaceKind.Free } else { unwrap.SurfaceKind.Flat })
+                sf.crease = crease
+                let nid = s.add_surface(move sf)
+                surf_map.insert(sname.clone(), nid)
+                nid
+            }
+        }
+        s.add_fan(f, sid)
+    }
+    finish_solid(move s)?
+}
+
+/// Extrude a 2D `Profile` along `axis` by `height` with optional `taper`, `twist` (degrees), and layers.
+/// Supports profiles with holes via pure-Blood `pe_pcg.earcut`!
+@deterministic
+pub fn shape_extrude(
+    profile: Profile,
+    height: f64,
+    axis: Axis,
+    taper: f64,
+    twist: f64,
+    segments: Option<u32>,
+) -> Solid fails { Fault } {
+    if !std.f64.is_finite(height) || height <= 0.0 {
+        fail Fault.new("bad_size", "Extrude height ${height} must be positive.")
+    }
+    if !std.f64.is_finite(taper) || taper <= 0.0 {
+        fail Fault.new("out_of_range", "Extrude taper ${taper} must be positive.")
+    }
+    let layers = match segments {
+        .Some(n) => {
+            if n < 1u32 || n > 256u32 { fail Fault.new("out_of_range", "Extrude segments must be in 1..=256.") }
+            n
+        }
+        .None => if std.f64.abs(twist) > 1.0 { 16u32 } else { 1u32 }
+    }
+    let contours = eval_profile(profile)?
+    let s = Solid.empty()
+    let s_bot = s.add_surface(Surface.new("bottom", unwrap.SurfaceKind.Flat))
+    let s_top = s.add_surface(Surface.new("top", unwrap.SurfaceKind.Flat))
+    let s_side = s.add_surface(Surface.new("side", if layers > 1u32 { unwrap.SurfaceKind.Curved } else { unwrap.SurfaceKind.Flat }))
+    let hh = height * 0.5
+    let twist_rad = std.math.rad64(twist)
+
+    let place_pt = |p: [f64; 2], frac: f64| -> DVec3 {
+        let sc = 1.0 + (taper - 1.0) * frac
+        let ang = twist_rad * frac
+        let (sn, cs) = std.f64.sin_cos(ang)
+        let x = (p[0u64] * cs - p[1u64] * sn) * sc
+        let z = (p[0u64] * sn + p[1u64] * cs) * sc
+        // In Y-axis convention, profile 2D (x, y) lies on XZ with +y -> -Z so CCW in 2D faces +Y.
+        DVec3.new(x, -hh + height * frac, -z)
+    }
+
+    for ci in 0u64..contours.len() {
+        let (cap_pts, cap_tris) = triangulate_contour(contours[ci])?
+        let n_cap = cap_pts.len()
+        // Emit all rings across layers 0..=layers
+        let base_pt = s.points.len().to_u32()
+        for l in 0u32..=layers {
+            let frac = l.to_f64() / layers.to_f64()
+            for k in 0u64..n_cap {
+                let _ = s.add_point(place_pt(cap_pts[k], frac))
+            }
+        }
+        let stride = n_cap.to_u32()
+        let top_base = base_pt + layers * stride
+        // Bottom cap (reversed so normal faces -Y) & top cap (faces +Y)
+        for ti in 0u64..cap_tris.len() {
+            let t = cap_tris[ti]
+            s.add_triangle([base_pt + t[0u64], base_pt + t[2u64], base_pt + t[1u64]], s_bot)
+            s.add_triangle([top_base + t[0u64], top_base + t[1u64], top_base + t[2u64]], s_top)
+        }
+        // Stitch outer ring and every hole ring across layers
+        let ring_offsets = Vec.with_capacity<u64>(1u64 + contours[ci].holes.len())
+        let ring_lens = Vec.with_capacity<u64>(1u64 + contours[ci].holes.len())
+        ring_offsets.push(0u64)
+        ring_lens.push(contours[ci].outer.pts.len())
+        let off = contours[ci].outer.pts.len()
+        for hi in 0u64..contours[ci].holes.len() {
+            ring_offsets.push(off)
+            let hl = contours[ci].holes[hi].pts.len()
+            ring_lens.push(hl)
+            off += hl
+        }
+        for ri in 0u64..ring_offsets.len() {
+            let ro = ring_offsets[ri].to_u32()
+            let rl = ring_lens[ri]
+            for l in 0u32..layers {
+                let row0 = base_pt + l * stride + ro
+                let row1 = row0 + stride
+                for k in 0u64..rl {
+                    let nk = (k + 1u64) % rl
+                    let a = row0 + k.to_u32()
+                    let b = row0 + nk.to_u32()
+                    let c = row1 + nk.to_u32()
+                    let d = row1 + k.to_u32()
+                    s.add_triangle([a, b, c], s_side)
+                    s.add_triangle([a, c, d], s_side)
+                }
+            }
+        }
+    }
+
+    if axis != .Y { s.transform(axis_to_y_transform(axis)) }
+    finish_solid(move s)?
+}
+
+/// Revolve (lathe) a 2D `[r, y]` profile around `axis` by `angle` degrees (full 360° or partial).
+@deterministic
+pub fn shape_revolve(profile: Profile, axis: Axis, angle: f64, segments: Option<u32>) -> Solid fails { Fault } {
+    if !std.f64.is_finite(angle) || angle <= 0.0 || angle > 360.0 {
+        fail Fault.new("out_of_range", "Revolve angle ${angle} must be in (0, 360].")
+    }
+    let contours = eval_profile(profile)?
+    if contours.is_empty() { fail Fault.new("bad_profile", "Revolve profile is empty.") }
+    let max_r = 0.0
+    for ci in 0u64..contours.len() {
+        let pts = contours[ci].outer.pts.view_of()
+        for k in 0u64..pts.len() {
+            if pts[k][0u64] < -1.0e-7 {
+                fail Fault.new("bad_profile", "Revolve profile must have radius r >= 0 (got ${pts[k][0u64]}).")
+            }
+            max_r = unwrap.f64_max(max_r, pts[k][0u64])
+        }
+    }
+    let segs = shape_segments(max_r, segments, 3u32)?
+    let full = std.f64.abs(angle - 360.0) < 1.0e-6
+    let ang_rad = std.math.rad64(angle)
+    let s = Solid.empty()
+    let s_side = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+    let s_start = s.add_surface(Surface.new("start", unwrap.SurfaceKind.Flat))
+    let s_end = s.add_surface(Surface.new("end", unwrap.SurfaceKind.Flat))
+
+    for ci in 0u64..contours.len() {
+        let (cap_pts, cap_tris) = triangulate_contour(contours[ci])?
+        let n_cap = cap_pts.len()
+        let ring_count = if full { segs } else { segs + 1u32 }
+        let base = s.points.len().to_u32()
+        for step in 0u32..ring_count {
+            let theta = ang_rad * step.to_f64() / segs.to_f64()
+            let (sn, cs) = std.f64.sin_cos(theta)
+            for k in 0u64..n_cap {
+                let r = unwrap.f64_max(cap_pts[k][0u64], 0.0)
+                let y = cap_pts[k][1u64]
+                let _ = s.add_point(DVec3.new(cs * r, y, -sn * r))
+            }
+        }
+        let stride = n_cap.to_u32()
+        let outer_n = contours[ci].outer.pts.len()
+        for step in 0u32..segs {
+            let next_step = if full { (step + 1u32) % segs } else { step + 1u32 }
+            let row0 = base + step * stride
+            let row1 = base + next_step * stride
+            for k in 0u64..outer_n {
+                let nk = (k + 1u64) % outer_n
+                let a = row0 + k.to_u32()
+                let b = row0 + nk.to_u32()
+                let c = row1 + nk.to_u32()
+                let d = row1 + k.to_u32()
+                s.add_triangle([a, c, b], s_side)
+                s.add_triangle([a, d, c], s_side)
+            }
+        }
+        if !full {
+            let end_base = base + segs * stride
+            for ti in 0u64..cap_tris.len() {
+                let t = cap_tris[ti]
+                s.add_triangle([base + t[0u64], base + t[1u64], base + t[2u64]], s_start)
+                s.add_triangle([end_base + t[0u64], end_base + t[2u64], end_base + t[1u64]], s_end)
+            }
+        }
+    }
+    if axis != .Y { s.transform(axis_to_y_transform(axis)) }
+    finish_solid(move s)?
+}
+
+/// Sample a 3D `Path3` into a polyline of points + closed flag.
+@deterministic
+priv fn sample_path(path: Path3, segments: Option<u32>) -> (Vec<DVec3>, bool) fails { Fault } {
+    let seg_n = match segments {
+        .Some(n) => if n < 1u32 || n > 512u32 { fail Fault.new("out_of_range", "Path segments must be 1..=512.") } else { n }
+        .None => 16u32
+    }
+    match path {
+        .Line { points, closed, round } => {
+            if points.len() < 2u64 { fail Fault.new("bad_path", "Line path needs at least 2 points.") }
+            let out = Vec.with_capacity<DVec3>(points.len())
+            for i in 0u64..points.len() {
+                let p = points[i]
+                out.push(DVec3.new(p[0u64], p[1u64], p[2u64]))
+            }
+            let _ = round
+            (move out, closed)
+        }
+        .Spline { points, closed } => {
+            if points.len() < 2u64 { fail Fault.new("bad_path", "Spline path needs at least 2 points.") }
+            let n = points.len()
+            let pts = Vec.with_capacity<DVec3>(n)
+            for i in 0u64..n { pts.push(DVec3.new(points[i][0u64], points[i][1u64], points[i][2u64])) }
+            let spans = if closed { n } else { n - 1u64 }
+            let out = Vec.with_capacity<DVec3>(spans * seg_n.to_u64() + 1u64)
+            for i in 0u64..spans {
+                let p0 = if i == 0u64 { if closed { pts[n - 1u64] } else { pts[0u64] } } else { pts[i - 1u64] }
+                let p1 = pts[i]
+                let p2 = pts[(i + 1u64) % n]
+                let p3 = if i + 2u64 < n { pts[i + 2u64] } else if closed { pts[(i + 2u64) % n] } else { pts[n - 1u64] }
+                let steps = seg_n.to_u64()
+                for s in 0u64..steps {
+                    let t = s.to_f64() / steps.to_f64()
+                    let t2 = t * t
+                    let t3 = t2 * t
+                    let q = (p1 * 2.0
+                        + (p2 - p0) * t
+                        + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+                        + (-p0 + p1 * 3.0 - p2 * 3.0 + p3) * t3) * 0.5
+                    out.push(q)
+                }
+            }
+            if !closed { out.push(pts[n - 1u64]) }
+            (move out, closed)
+        }
+        .Helix { radius, pitch, turns, axis } => {
+            if radius <= 0.0 || std.f64.abs(turns) <= 0.01 {
+                fail Fault.new("bad_path", "Helix needs radius > 0 and non-zero turns.")
+            }
+            let total_steps = unwrap.f64_max(std.f64.ceil(std.f64.abs(turns) * seg_n.to_f64()), 8.0).to_u64()
+            let total_h = pitch * std.f64.abs(turns)
+            let xf = axis_to_y_transform(axis)
+            let out = Vec.with_capacity<DVec3>(total_steps + 1u64)
+            for i in 0u64..=total_steps {
+                let frac = i.to_f64() / total_steps.to_f64()
+                let ang = pe_math.TAU_F64 * turns * frac
+                let (sn, cs) = std.f64.sin_cos(ang)
+                let p = DVec3.new(cs * radius, -total_h * 0.5 + total_h * frac, -sn * radius)
+                out.push(xf.transform_point3(p))
+            }
+            (move out, false)
+        }
+    }
+}
+
+/// Sweep a 2D `Profile` along a 3D `Path3` using parallel-transport Bishop frames.
+@deterministic
+pub fn shape_sweep(
+    profile: Profile,
+    path: Path3,
+    scale: [f64],
+    twist: f64,
+    segments: Option<u32>,
+) -> Solid fails { Fault } {
+    let contours = eval_profile(profile)?
+    let (stations, closed) = sample_path(path, segments)?
+    let ns = stations.len()
+    if ns < 2u64 { fail Fault.new("bad_path", "Sweep path needs at least 2 stations.") }
+
+    // Build parallel-transport Bishop frames along stations.
+    let tangents = Vec.with_capacity<DVec3>(ns)
+    for i in 0u64..ns {
+        let prev = if i == 0u64 { if closed { stations[ns - 1u64] } else { stations[0u64] } } else { stations[i - 1u64] }
+        let next = if i + 1u64 < ns { stations[i + 1u64] } else if closed { stations[0u64] } else { stations[ns - 1u64] }
+        tangents.push(unwrap.dvec3_normalize_or(next - prev, DVec3.Y))
+    }
+    let rights = Vec.with_capacity<DVec3>(ns)
+    let ups = Vec.with_capacity<DVec3>(ns)
+    let (r0, _, _) = basis_mat(tangents[0u64])
+    let u0 = DVec3.normalize(DVec3.cross(tangents[0u64], r0))
+    rights.push(r0)
+    ups.push(u0)
+    for i in 1u64..ns {
+        let t_prev = tangents[i - 1u64]
+        let t_cur = tangents[i]
+        let axis_rot = DVec3.cross(t_prev, t_cur)
+        let sin_a = DVec3.length(axis_rot)
+        let cos_a = unwrap.f64_clamp(DVec3.dot(t_prev, t_cur), -1.0, 1.0)
+        let r = if sin_a > 1.0e-8 {
+            let ang = std.f64.atan2(sin_a, cos_a)
+            let rot = DAffine3.from_axis_angle(axis_rot / sin_a, ang)
+            rot.transform_vector3(rights[i - 1u64])
+        } else {
+            rights[i - 1u64]
+        }
+        // Re-orthogonalize
+        let r_orth = unwrap.dvec3_normalize_or(r - t_cur * DVec3.dot(r, t_cur), rights[i - 1u64])
+        let u_orth = DVec3.normalize(DVec3.cross(t_cur, r_orth))
+        rights.push(r_orth)
+        ups.push(u_orth)
+    }
+
+    let s = Solid.empty()
+    let s_side = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+    let s_start = s.add_surface(Surface.new("start", unwrap.SurfaceKind.Flat))
+    let s_end = s.add_surface(Surface.new("end", unwrap.SurfaceKind.Flat))
+    let twist_rad = std.math.rad64(twist)
+
+    let eval_scale = |frac: f64| -> f64 {
+        if scale.is_empty() { return 1.0 }
+        if scale.len() == 1u64 { return scale[0u64] }
+        let pos = frac * (scale.len() - 1u64).to_f64()
+        let lo = std.f64.floor(pos).to_u64()
+        let hi = if lo + 1u64 < scale.len() { lo + 1u64 } else { scale.len() - 1u64 }
+        let t = pos - lo.to_f64()
+        scale[lo] + (scale[hi] - scale[lo]) * t
+    }
+
+    for ci in 0u64..contours.len() {
+        let (cap_pts, cap_tris) = triangulate_contour(contours[ci])?
+        let n_cap = cap_pts.len()
+        let base = s.points.len().to_u32()
+        for i in 0u64..ns {
+            let frac = i.to_f64() / (ns - 1u64).to_f64()
+            let sc = eval_scale(frac)
+            let ang = twist_rad * frac
+            let (sn, cs) = std.f64.sin_cos(ang)
+            let r_vec = rights[i] * cs + ups[i] * sn
+            let u_vec = -rights[i] * sn + ups[i] * cs
+            let center = stations[i]
+            for k in 0u64..n_cap {
+                let p = cap_pts[k]
+                let _ = s.add_point(center + r_vec * (p[0u64] * sc) + u_vec * (p[1u64] * sc))
+            }
+        }
+        let stride = n_cap.to_u32()
+        let outer_n = contours[ci].outer.pts.len()
+        let spans = if closed { ns } else { ns - 1u64 }
+        for i in 0u64..spans {
+            let ni = (i + 1u64) % ns
+            let row0 = base + i.to_u32() * stride
+            let row1 = base + ni.to_u32() * stride
+            for k in 0u64..outer_n {
+                let nk = (k + 1u64) % outer_n
+                let a = row0 + k.to_u32()
+                let b = row0 + nk.to_u32()
+                let c = row1 + nk.to_u32()
+                let d = row1 + k.to_u32()
+                s.add_triangle([a, b, c], s_side)
+                s.add_triangle([a, c, d], s_side)
+            }
+        }
+        if !closed {
+            let end_base = base + (ns - 1u64).to_u32() * stride
+            for ti in 0u64..cap_tris.len() {
+                let t = cap_tris[ti]
+                s.add_triangle([base + t[0u64], base + t[2u64], base + t[1u64]], s_start)
+                s.add_triangle([end_base + t[0u64], end_base + t[1u64], end_base + t[2u64]], s_end)
+            }
+        }
+    }
+    finish_solid(move s)?
+}
+
+/// Resample a 2D closed ring uniformly to `target_n` points by arc length (for Loft matching).
+@deterministic
+priv fn resample_ring_2d(pts: [[f64; 2]], target_n: u64) -> Vec<[f64; 2]> {
+    let n = pts.len()
+    let cum = Vec.with_capacity<f64>(n + 1u64)
+    cum.push(0.0)
+    let total = 0.0
+    for i in 0u64..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let dx = b[0u64] - a[0u64]; let dy = b[1u64] - a[1u64]
+        total += std.f64.sqrt(dx * dx + dy * dy)
+        cum.push(total)
+    }
+    let out = Vec.with_capacity<[f64; 2]>(target_n)
+    if total <= 1.0e-12 {
+        for _k in 0u64..target_n { out.push(pts[0u64]) }
+        return out
+    }
+    for k in 0u64..target_n {
+        let target_d = total * (k.to_f64() / target_n.to_f64())
+        let seg: u64 = 0u64
+        while seg + 1u64 < n && cum[seg + 1u64] < target_d { seg += 1u64 }
+        let d0 = cum[seg]; let d1 = cum[seg + 1u64]
+        let frac = if d1 > d0 { (target_d - d0) / (d1 - d0) } else { 0.0 }
+        let a = pts[seg]; let b = pts[(seg + 1u64) % n]
+        out.push([a[0u64] + (b[0u64] - a[0u64]) * frac, a[1u64] + (b[1u64] - a[1u64]) * frac])
+    }
+    out
+}
+
+/// Loft smoothly or linearly between two or more 3D-placed 2D profile sections.
+@deterministic
+pub fn shape_loft(sections: [LoftSection], smooth: bool, segments: Option<u32>) -> Solid fails { Fault } {
+    let ns = sections.len()
+    if ns < 2u64 {
+        fail Fault.new("bad_loft", "Loft requires at least 2 sections.")
+    }
+    let raw_rings = Vec.with_capacity<Vec<[f64; 2]>>(ns)
+    let max_n: u64 = 16u64
+    for i in 0u64..ns {
+        let cs = eval_profile(sections[i].profile)?
+        if cs.is_empty() { fail Fault.new("bad_loft", "Loft section ${i} is empty.") }
+        let n = cs[0u64].outer.pts.len()
+        if n > max_n { max_n = n }
+        let cp = Vec.with_capacity<[f64; 2]>(n)
+        for k in 0u64..n { cp.push(cs[0u64].outer.pts[k]) }
+        raw_rings.push(move cp)
+    }
+
+    // Place resampled 3D rings for each section.
+    let section_rings = Vec.with_capacity<Vec<DVec3>>(ns)
+    for i in 0u64..ns {
+        let rs = resample_ring_2d(raw_rings[i].view_of(), max_n)
+        let rot = DAffine3.from_euler_xyz_deg(sections[i].rotate)
+        let at = DVec3.new(sections[i].at[0u64], sections[i].at[1u64], sections[i].at[2u64])
+        let sc = sections[i].scale
+        let ring3 = Vec.with_capacity<DVec3>(max_n)
+        for k in 0u64..max_n {
+            let local = DVec3.new(rs[k][0u64] * sc, 0.0, -rs[k][1u64] * sc)
+            ring3.push(rot.transform_vector3(local) + at)
+        }
+        section_rings.push(move ring3)
+    }
+
+    // Optionally subdivide between sections with Catmull-Rom smoothing.
+    let sub_steps = match segments {
+        .Some(n) => if n < 1u32 || n > 64u32 { fail Fault.new("out_of_range", "Loft segments must be 1..=64.") } else { n.to_u64() }
+        .None => if smooth { 6u64 } else { 1u64 }
+    }
+    let all_rings = Vec.new<Vec<DVec3>>()
+    for i in 0u64..(ns - 1u64) {
+        let r0 = if i == 0u64 { section_rings[0u64].view_of() } else { section_rings[i - 1u64].view_of() }
+        let r1 = section_rings[i].view_of()
+        let r2 = section_rings[i + 1u64].view_of()
+        let r3 = if i + 2u64 < ns { section_rings[i + 2u64].view_of() } else { section_rings[ns - 1u64].view_of() }
+        for st in 0u64..sub_steps {
+            let t = st.to_f64() / sub_steps.to_f64()
+            let ring = Vec.with_capacity<DVec3>(max_n)
+            for k in 0u64..max_n {
+                let p = if smooth {
+                    let t2 = t * t; let t3 = t2 * t
+                    (r1[k] * 2.0
+                        + (r2[k] - r0[k]) * t
+                        + (r0[k] * 2.0 - r1[k] * 5.0 + r2[k] * 4.0 - r3[k]) * t2
+                        + (-r0[k] + r1[k] * 3.0 - r2[k] * 3.0 + r3[k]) * t3) * 0.5
+                } else {
+                    DVec3.lerp(r1[k], r2[k], t)
+                }
+                ring.push(p)
+            }
+            all_rings.push(move ring)
+        }
+    }
+    let last_ring = Vec.with_capacity<DVec3>(max_n)
+    for k in 0u64..max_n { last_ring.push(section_rings[ns - 1u64][k]) }
+    all_rings.push(move last_ring)
+
+    let s = Solid.empty()
+    let s_side = s.add_surface(Surface.new("side", unwrap.SurfaceKind.Curved))
+    let s_bot = s.add_surface(Surface.new("bottom", unwrap.SurfaceKind.Flat))
+    let s_top = s.add_surface(Surface.new("top", unwrap.SurfaceKind.Flat))
+
+    let nr = all_rings.len()
+    for ri in 0u64..nr {
+        for k in 0u64..max_n {
+            let _ = s.add_point(all_rings[ri][k])
+        }
+    }
+    let stride = max_n.to_u32()
+    for ri in 0u64..(nr - 1u64) {
+        let row0 = ri.to_u32() * stride
+        let row1 = (ri + 1u64).to_u32() * stride
+        for k in 0u64..max_n {
+            let nk = (k + 1u64) % max_n
+            s.add_triangle([row0 + k.to_u32(), row0 + nk.to_u32(), row1 + nk.to_u32()], s_side)
+            s.add_triangle([row0 + k.to_u32(), row1 + nk.to_u32(), row1 + k.to_u32()], s_side)
+        }
+    }
+    // Cap bottom & top using centroids.
+    let bc = DVec3.ZERO
+    let tc = DVec3.ZERO
+    for k in 0u64..max_n {
+        bc = bc + all_rings[0u64][k]
+        tc = tc + all_rings[nr - 1u64][k]
+    }
+    let bot_c = s.add_point(bc / max_n.to_f64())
+    let top_c = s.add_point(tc / max_n.to_f64())
+    let top_row = (nr - 1u64).to_u32() * stride
+    for k in 0u64..max_n {
+        let nk = (k + 1u64) % max_n
+        s.add_triangle([bot_c, nk.to_u32(), k.to_u32()], s_bot)
+        s.add_triangle([top_c, top_row + k.to_u32(), top_row + nk.to_u32()], s_top)
+    }
+    if s.volume() < 0.0 { s.turn() }
+    finish_solid(move s)?
+}
+
+/// Dispatch any leaf shape `Op`.
+@deterministic
+pub fn build_shape(op: Op) -> Solid fails { Fault } {
+    match op {
+        .Box { size, round, segments } => shape_box(size, round, segments)?
+        .Wedge { size, lip } => shape_wedge(size, lip)?
+        .Cylinder { radius, top, height, axis, segments } => shape_cylinder(radius, top, height, axis, segments)?
+        .Tube { radius, wall, height, axis, segments } => shape_tube(radius, wall, height, axis, segments)?
+        .Sphere { radius, segments } => shape_sphere(radius, segments)?
+        .Capsule { radius, height, axis, segments } => shape_capsule(radius, height, axis, segments)?
+        .Torus { radius, tube, axis, segments } => shape_torus(radius, tube, axis, segments)?
+        .Ellipsoid { radii, segments } => shape_ellipsoid(radii, segments)?
+        .Rock { size, seed, rough, faces } => shape_rock(size, seed, rough, faces)?
+        .Mesh { points, faces, names, crease } => shape_mesh(points.view_of(), faces.view_of(), names.view_of(), crease)?
+        .Extrude { profile, height, axis, taper, twist, segments } => shape_extrude(profile, height, axis, taper, twist, segments)?
+        .Revolve { profile, axis, angle, segments } => shape_revolve(profile, axis, angle, segments)?
+        .Sweep { profile, path, scale, twist, segments } => shape_sweep(profile, path, scale.view_of(), twist, segments)?
+        .Loft { sections, smooth, segments } => shape_loft(sections.view_of(), smooth, segments)?
+        _ => fail Fault.new("not_a_shape", "Operation is not a primitive shape.")
+    }
+}

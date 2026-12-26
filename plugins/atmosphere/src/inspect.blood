@@ -1,0 +1,421 @@
+/// The 13 read-only snapshot queries matching `plugins/atmosphere/src/inspect.rs` (`f51dca77f`).
+/// Pagination cursors are ordinals in the current committed version, never raw memory offsets.
+namespace pe_atmosphere
+
+priv fn insert_page(mut m: JObj, found: bool, item_id: u32, tick: u32, next: u32, more: bool) {
+    m.put("found", jbool(found))
+    m.put("id", ju32(item_id))
+    m.put("tick", ju32(tick))
+    m.put("next", ju32(next))
+    m.put("more", jbool(more))
+}
+
+pub fn AtmosphereState.query_json(s: AtmosphereState, method: str, args: std.json.Value) -> std.json.Value fails { AtmosphereError } {
+    if method == "attachment" { return s.attachment_query(args) }
+    if method == "sample" { return s.sample_query(args, false) }
+    if method == "sampleBatch" { return s.sample_query(args, true) }
+    if method == "status" { return s.status_query() }
+    if method == "budget" { return s.budget_query() }
+    if method == "field" { return s.field_query(args) }
+    if method == "events" { return s.events_query(args) }
+    if method == "branch" { return s.branch_query(args) }
+    if method == "inspect" { return s.inspect_query(REGION, false, args) }
+    if method == "profile" { return s.inspect_query(REGION, true, args) }
+    if method == "cloud" { return s.inspect_query(CLOUD, false, args) }
+    if method == "surface" { return s.inspect_query(SURFACE, false, args) }
+    if method == "contribution" { return s.contribution_query(args) }
+    fail atmo_err("unknown plugin query atmosphere.$method")
+}
+
+priv fn jf32x4(a: f32, b: f32, c: f32, d: f32) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jf32(a)); items.push(jf32(b)); items.push(jf32(c)); items.push(jf32(d))
+    jlist(move items)
+}
+
+priv fn ju32x4(a: u32, b: u32, c: u32, d: u32) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(ju32(a)); items.push(ju32(b)); items.push(ju32(c)); items.push(ju32(d))
+    jlist(move items)
+}
+
+priv fn jboolx4(a: bool, b: bool, c: bool, d: bool) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jbool(a)); items.push(jbool(b)); items.push(jbool(c)); items.push(jbool(d))
+    jlist(move items)
+}
+
+priv fn jvec3x4(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jvec3(a)); items.push(jvec3(b)); items.push(jvec3(c)); items.push(jvec3(d))
+    jlist(move items)
+}
+
+priv fn AtmosphereState.sample_query(s: AtmosphereState, args: std.json.Value, batch: bool) -> std.json.Value {
+    let m = JObj.new()
+    m.put("tick", ju32(s.tick))
+    m.put("active", jbool(s.active))
+    let r0 = Reading.default()
+    let r1 = Reading.default()
+    let r2 = Reading.default()
+    let r3 = Reading.default()
+    let v: [Reading; 4] = [r0, r1, r2, r3]
+    if batch {
+        let z: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let pts: [[f32; 3]; 4] = [z, z, z, z]
+        if jget(args, "points") is .Some(pv) {
+            if pv is .List { items } {
+                let lim = if items.len() < 4u64 { items.len() } else { 4u64 }
+                for j in 0u64..lim {
+                    if items[j] is .List { items: coords } {
+                        if coords.len() >= 3u64 {
+                            pts[j] = [
+                                (coords[0u64].as_f64() ?? 0.0).to_f32(),
+                                (coords[1u64].as_f64() ?? 0.0).to_f32(),
+                                (coords[2u64].as_f64() ?? 0.0).to_f32(),
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        let raw_n = arg_u32(args, "size", 0u32)
+        let n = if raw_n > 4u32 { 4u32 } else { raw_n }
+        for j in 0u64..n.to_u64() {
+            v[j] = s.evaluate(pts[j], false)
+        }
+        m.put("size", ju32(n))
+    } else {
+        let pt = arg_vec3(args, "point", [0.0f32, 0.0f32, 0.0f32])
+        v[0u64] = s.evaluate(pt, false)
+        m.put("scriptWind", jf32(s.baseline()[0u64]))
+        m.put("version", ju32(s.revision))
+        m.put("seed", ju32(s.seed()))
+        m.put("unsupported", ju32(UNSUPPORTED_FIELD_V1_BITS))
+    }
+
+    if batch {
+        m.put("mean", jvec3x4(v[0u64].mean, v[1u64].mean, v[2u64].mean, v[3u64].mean))
+        m.put("gust", jvec3x4(v[0u64].gust, v[1u64].gust, v[2u64].gust, v[3u64].gust))
+        m.put("flow", jvec3x4(v[0u64].flow, v[1u64].flow, v[2u64].flow, v[3u64].flow))
+        m.put("wind", jvec3x4(v[0u64].wind, v[1u64].wind, v[2u64].wind, v[3u64].wind))
+        m.put("windAvailable", jboolx4(v[0u64].vector != 0u32, v[1u64].vector != 0u32, v[2u64].vector != 0u32, v[3u64].vector != 0u32))
+        m.put("rain", jf32x4(v[0u64].rain, v[1u64].rain, v[2u64].rain, v[3u64].rain))
+        m.put("snow", jf32x4(v[0u64].snow, v[1u64].snow, v[2u64].snow, v[3u64].snow))
+        m.put("hail", jf32x4(v[0u64].hail, v[1u64].hail, v[2u64].hail, v[3u64].hail))
+        m.put("coverage", jf32x4(v[0u64].coverage, v[1u64].coverage, v[2u64].coverage, v[3u64].coverage))
+        m.put("density", jf32x4(v[0u64].density, v[1u64].density, v[2u64].density, v[3u64].density))
+        m.put("extinction", jf32x4(v[0u64].extinction, v[1u64].extinction, v[2u64].extinction, v[3u64].extinction))
+        m.put("direct", jf32x4(v[0u64].direct, v[1u64].direct, v[2u64].direct, v[3u64].direct))
+        m.put("ambient", jf32x4(v[0u64].ambient, v[1u64].ambient, v[2u64].ambient, v[3u64].ambient))
+        m.put("cloud", jf32x4(v[0u64].cloud, v[1u64].cloud, v[2u64].cloud, v[3u64].cloud))
+        m.put("shadow", jf32x4(v[0u64].shadow, v[1u64].shadow, v[2u64].shadow, v[3u64].shadow))
+        m.put("wetness", jf32x4(v[0u64].wet, v[1u64].wet, v[2u64].wet, v[3u64].wet))
+        m.put("standing", jf32x4(v[0u64].standing, v[1u64].standing, v[2u64].standing, v[3u64].standing))
+        m.put("snowCover", jf32x4(v[0u64].cover, v[1u64].cover, v[2u64].cover, v[3u64].cover))
+        m.put("surfaceAvailable", jboolx4(v[0u64].surface != 0u32, v[1u64].surface != 0u32, v[2u64].surface != 0u32, v[3u64].surface != 0u32))
+        m.put("sheltered", jboolx4(v[0u64].sheltered != 0u32, v[1u64].sheltered != 0u32, v[2u64].sheltered != 0u32, v[3u64].sheltered != 0u32))
+        m.put("clipped", ju32x4(v[0u64].clipped, v[1u64].clipped, v[2u64].clipped, v[3u64].clipped))
+    } else {
+        let a = v[0u64]
+        m.put("mean", jvec3(a.mean))
+        m.put("gust", jvec3(a.gust))
+        m.put("flow", jvec3(a.flow))
+        m.put("wind", jvec3(a.wind))
+        m.put("windAvailable", jbool(a.vector != 0u32))
+        m.put("rain", jf32(a.rain))
+        m.put("snow", jf32(a.snow))
+        m.put("hail", jf32(a.hail))
+        m.put("coverage", jf32(a.coverage))
+        m.put("density", jf32(a.density))
+        m.put("extinction", jf32(a.extinction))
+        m.put("direct", jf32(a.direct))
+        m.put("ambient", jf32(a.ambient))
+        m.put("cloud", jf32(a.cloud))
+        m.put("shadow", jf32(a.shadow))
+        m.put("wetness", jf32(a.wet))
+        m.put("standing", jf32(a.standing))
+        m.put("snowCover", jf32(a.cover))
+        m.put("surfaceAvailable", jbool(a.surface != 0u32))
+        m.put("sheltered", jbool(a.sheltered != 0u32))
+        m.put("clipped", ju32(a.clipped))
+    }
+    m.build()
+}
+
+pub fn AtmosphereState.status_query(s: AtmosphereState) -> std.json.Value {
+    let n = s.resolution
+    let span = xyz(s.p[1u64])
+    let spacing: [f32; 3] = [
+        if n[0u64] <= 1u32 { 0.0f32 } else { span[0u64] / (n[0u64] - 1u32).to_f32() },
+        if n[1u64] <= 1u32 { 0.0f32 } else { span[1u64] / (n[1u64] - 1u32).to_f32() },
+        if n[2u64] <= 1u32 { 0.0f32 } else { span[2u64] / (n[2u64] - 1u32).to_f32() },
+    ]
+    let au: u32 = if s.active { 1u32 } else { 0u32 }
+    let local_regions = if s.n[0u64] > 0u32 { s.n[0u64] - 1u32 } else { 0u32 }
+    let m = JObj.new()
+    m.put("tick", ju32(s.tick))
+    m.put("active", jbool(s.active))
+    m.put("published", ju32(s.published * au))
+    m.put("regions", ju32(local_regions))
+    m.put("clouds", ju32(s.n[1u64]))
+    m.put("surfaces", ju32(s.n[2u64]))
+    m.put("events", ju32(s.n[3u64]))
+    m.put("cells", ju32(s.cells()))
+    m.put("seed", ju32(s.seed()))
+    m.put("version", ju32(s.revision))
+    m.put("mask", ju32(s.mask * au))
+    m.put("effects", ju32(s.p[3u64][0u64].to_u32()))
+    m.put("layers", ju32(s.p[3u64][3u64].to_u32()))
+    m.put("rebuilds", ju32(s.rebuilds))
+    m.put("windAxis", jvec3(s.axis))
+    m.put("flashGain", jf32(s.p[3u64][1u64]))
+    m.put("resolution", jvec3([n[0u64].to_f32(), n[1u64].to_f32(), n[2u64].to_f32()]))
+    m.put("requested", jvec3([s.requested[0u64].to_f32(), s.requested[1u64].to_f32(), s.requested[2u64].to_f32()]))
+    m.put("center", jvec3(xyz(s.p[0u64])))
+    m.put("span", jvec3(span))
+    m.put("spacing", jvec3(spacing))
+    m.put("fade", jf32(s.p[5u64][3u64]))
+    m.put("clipped", ju32(s.clipped * au))
+    m.put("script", jvec4(s.baseline()))
+    m.put("unsupported", ju32(UNSUPPORTED_FIELD_V1_BITS))
+    m.put("owner", ju32(field_key("atmosphere")))
+    m.build()
+}
+
+pub fn AtmosphereState.budget_query(s: AtmosphereState) -> std.json.Value {
+    let au: u32 = if s.active { 1u32 } else { 0u32 }
+    let active_t: u32 = 0u32
+    for i in 0u64..s.transitions.len() {
+        if s.transitions[i].field != 0u32 { active_t += 1u32 }
+    }
+    let limited = s.resolution[0u64] != s.requested[0u64]
+        || s.resolution[1u64] != s.requested[1u64]
+        || s.resolution[2u64] != s.requested[2u64]
+    let m = JObj.new()
+    m.put("tick", ju32(s.tick))
+    m.put("steps", ju32(s.steps))
+    m.put("cells", ju32(s.cells()))
+    m.put("updates", ju32(s.updates))
+    m.put("work", ju32(s.work))
+    m.put("hostCalls", ju32(s.calls))
+    m.put("climateBytes", ju32(48u32 * au + 32u32 * s.cells()))
+    m.put("stormBytes", ju32(if s.active { (s.p.len() * 16u64).to_u32() } else { 0u32 }))
+    m.put("travelBytes", ju32(s.travel_len * 16u32))
+    m.put("lightBytes", ju32(s.light_count * 64u32))
+    m.put("rebuilds", ju32(s.rebuilds))
+    m.put("rendererCostAvailable", jbool(false))
+    m.put("limited", jbool(limited))
+    m.put("activeTransitions", ju32(active_t))
+    m.build()
+}
+
+priv fn AtmosphereState.field_query(s: AtmosphereState, args: std.json.Value) -> std.json.Value {
+    let pt = arg_vec3(args, "point", [0.0f32, 0.0f32, 0.0f32])
+    let r = s.sample_grid_field(pt)
+    let m = JObj.new()
+    m.put("tick", ju32(r.tick))
+    m.put("weight", jf32(r.weight))
+    m.put("inside", jbool(r.inside))
+    m.put("mask", ju32(r.mask))
+    m.put("clipped", ju32(r.clipped))
+    m.put("density", jf32(r.lanes[0u64]))
+    m.put("extinction", jf32(r.lanes[1u64]))
+    m.put("wind", jf32(r.lanes[2u64]))
+    m.put("clouds", jf32(r.lanes[3u64]))
+    m.put("rain", jf32(r.lanes[4u64]))
+    m.put("snow", jf32(r.lanes[5u64]))
+    m.put("direct", jf32(r.lanes[6u64]))
+    m.put("ambient", jf32(r.lanes[7u64]))
+    m.build()
+}
+
+priv fn AtmosphereState.inspect_query(s: AtmosphereState, g: u64, profile: bool, args: std.json.Value) -> std.json.Value {
+    let k = arg_u32(args, "id", 0u32)
+    let i_opt: Option<u64> = if k == 0u32 {
+        let cur = arg_u32(args, "cursor", 0u32).to_u64()
+        if cur < s.n[g].to_u64() { .Some(cur) } else { .None }
+    } else {
+        s.find(g, k)
+    }
+    let found = i_opt is .Some(_)
+    let row_buf = Vec.filled<[f32; 4]>(13u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    if g == REGION { row_buf[3u64][3u64] = 1.0f32 }
+    else if g == SURFACE { row_buf[2u64][3u64] = 1.0f32 }
+    let next: u32 = match i_opt {
+        .Some(idx) => {
+            let b = packet_at(s.p.view_of(), g, idx)
+            let stride = STRIDE[g]
+            for j in 0u64..stride { row_buf[j] = s.p[b + j] }
+            idx.to_u32() + 1u32
+        }
+        .None => s.n[g]
+    }
+    let m = JObj.new()
+    insert_page(mut m, found, row_buf[0u64][id_at(g)].to_u32(), s.tick, next, next < s.n[g])
+    if profile {
+        m.put("authored", jbool(row_buf[12u64][3u64] != 0.0f32))
+        let src = if found && row_buf[12u64][3u64] == 0.0f32 {
+            s.p.view_of()[12u64..25u64]
+        } else {
+            row_buf.view_of()
+        }
+        let pfields = precip_fields()
+        for fi in 0u64..pfields.len() { pfields[fi].inspect_to_obj(src, mut m) }
+    } else {
+        let fdefs = fields_for_group(g)
+        for fi in 0u64..fdefs.len() { fdefs[fi].inspect_to_obj(row_buf.view_of(), mut m) }
+        if g == REGION {
+            m.put("mask", ju32(row_buf[0u64][2u64].to_u32()))
+            m.put("seed", ju32(row_buf[2u64][3u64].to_u32()))
+            let fls = flow_fields()
+            for fi in 0u64..fls.len() { fls[fi].inspect_to_obj(row_buf.view_of(), mut m) }
+        }
+        if g == CLOUD {
+            m.put("featureSeed", ju32(row_buf[0u64][2u64].to_u32()))
+            m.put("rebuilds", ju32(row_buf[5u64][2u64].to_u32()))
+        }
+    }
+    m.build()
+}
+
+priv fn AtmosphereState.events_query(s: AtmosphereState, args: std.json.Value) -> std.json.Value {
+    let start = arg_u32(args, "from", 0u32)
+    let end = arg_u32(args, "to", U24)
+    let cursor = arg_u32(args, "cursor", 0u32).to_u64()
+    let found: Option<u64> = .None
+    let more = for j in cursor..s.n[EVENT].to_u64() {
+        let t = s.p[packet_at(s.p.view_of(), EVENT, j) + 1u64][0u64].to_u32()
+        if t >= start && t <= end {
+            if found is .None { found = .Some(j) }
+            else { break true }
+        }
+    } else { false }
+    let z: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let r: [[f32; 4]; 5] = [z, z, z, z, z]
+    let next = match found {
+        .Some(idx) => {
+            let b = packet_at(s.p.view_of(), EVENT, idx)
+            for k in 0u64..5u64 { r[k] = s.p[b + k] }
+            idx.to_u32() + 1u32
+        }
+        .None => s.n[EVENT]
+    }
+    let m = JObj.new()
+    insert_page(mut m, found is .Some(_), r[0u64][3u64].to_u32(), r[1u64][0u64].to_u32(), next, more)
+    m.put("point", jvec3(xyz(r[0u64])))
+    m.put("seed", ju32(r[1u64][1u64].to_u32()))
+    m.put("height", jf32(r[1u64][2u64]))
+    m.put("flash", jf32(r[1u64][3u64]))
+    m.put("intensity", jf32(r[2u64][0u64]))
+    m.put("attack", ju32(r[2u64][1u64].to_u32()))
+    m.put("decay", ju32(r[2u64][2u64].to_u32()))
+    m.put("thunderTick", ju32(r[2u64][3u64].to_u32()))
+    m.put("branchId", ju32(r[3u64][0u64].to_u32()))
+    m.put("flashId", ju32(r[3u64][1u64].to_u32()))
+    m.put("soundId", ju32(r[3u64][2u64].to_u32()))
+    m.put("cue", ju32(r[3u64][3u64].to_u32()))
+    m.put("lightLumens", jf32(r[4u64][1u64]))
+    m.put("lightRadius", jf32(r[4u64][2u64]))
+    m.put("emittedLumens", jf32(r[4u64][3u64]))
+    m.build()
+}
+
+priv fn AtmosphereState.branch_query(s: AtmosphereState, args: std.json.Value) -> std.json.Value {
+    let k = arg_u32(args, "id", 0u32)
+    let idx = arg_u32(args, "index", 0u32)
+    let found = s.find(EVENT, k)
+    let seed: u32 = 0u32
+    let branch: u32 = 0u32
+    let tick: u32 = 0u32
+    if found is .Some(i) {
+        let b = packet_at(s.p.view_of(), EVENT, i)
+        seed = s.p[b + 4u64][0u64].to_u32()
+        tick = s.p[b + 1u64][0u64].to_u32()
+        let raw_br = field_hash(seed ^ idx) & U24
+        branch = if raw_br < 1u32 { 1u32 } else { raw_br }
+    }
+    let m = JObj.new()
+    m.put("found", jbool(found is .Some(_)))
+    m.put("id", ju32(k))
+    m.put("tick", ju32(tick))
+    m.put("seed", ju32(seed))
+    m.put("branchId", ju32(branch))
+    m.build()
+}
+
+priv fn AtmosphereState.contribution_query(s: AtmosphereState, args: std.json.Value) -> std.json.Value {
+    let x = arg_vec3(args, "point", [0.0f32, 0.0f32, 0.0f32])
+    let cursor = arg_u32(args, "cursor", 0u32).to_u64()
+    let raw_kind = arg_u32(args, "kind", 1u32)
+    let kind = if raw_kind < 1u32 { 1u32 } else if raw_kind > 3u32 { 3u32 } else { raw_kind }
+    let g = (kind - 1u32).to_u64()
+    let found: Option<u64> = .None
+    let more = false
+    let t: f32 = 0.0f32
+    let cloud_v: f32 = 0.0f32
+    let shadow_v: f32 = 0.0f32
+    let pv = s.p.view_of()
+    if s.active {
+        for j in cursor..s.n[g].to_u64() {
+            let b = packet_at(pv, g, j)
+            let d_cloud: f32 = 0.0f32
+            let d_shadow: f32 = 0.0f32
+            let influence: f32 = if g == REGION {
+                region_weight(pv, b, x)
+            } else if g == CLOUD {
+                if pv[b][3u64] > pv[3u64][3u64] { continue }
+                let (dc, ds) = cloud_bank(pv, b, x, pv[3u64][2u64])
+                if dc <= 0.0f32 && ds <= 0.0f32 { continue }
+                d_cloud = dc; d_shadow = ds
+                1.0f32
+            } else {
+                let lp = local_vec(v3_sub(x, xyz(pv[b])), pv[b + 2u64])
+                if box_distance(lp, xyz(pv[b + 1u64])) < 0.0f32 { continue }
+                1.0f32
+            }
+            if influence == 0.0f32 { continue }
+            if found is .Some(_) { more = true; break }
+            t = influence; cloud_v = d_cloud; shadow_v = d_shadow; found = .Some(j)
+        }
+    }
+    let reg_rows = Vec.filled<[f32; 4]>(13u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let surf_rows = Vec.filled<[f32; 4]>(4u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let seed: u32 = 0u32
+    let item_id: u32 = 0u32
+    let next: u32 = s.n[g]
+    if found is .Some(j) {
+        let b = packet_at(pv, g, j)
+        item_id = packet_id(pv, g, j)
+        next = j.to_u32() + 1u32
+        if g == REGION {
+            for k in 0u64..13u64 { reg_rows[k] = pv[b + k] }
+            velocity = v3_scale(region_flow(pv, b, x), t)
+            seed = reg_rows[2u64][3u64].to_u32()
+        } else if g == CLOUD {
+            seed = pv[b][2u64].to_u32()
+        } else {
+            for k in 0u64..4u64 { surf_rows[k] = pv[b + k] }
+        }
+    }
+    let m = JObj.new()
+    insert_page(mut m, found is .Some(_), item_id, s.tick, next, more)
+    m.put("kind", ju32(kind))
+    m.put("weight", jf32(t))
+    m.put("mask", ju32(reg_rows[0u64][2u64].to_u32()))
+    m.put("priority", ji32(reg_rows[0u64][3u64].to_i32()))
+    m.put("flow", jvec3(velocity))
+    m.put("mean", jvec3(xyz(reg_rows[4u64])))
+    m.put("seed", ju32(seed))
+    m.put("rain", jf32(reg_rows[8u64][0u64]))
+    m.put("snow", jf32(reg_rows[8u64][1u64]))
+    m.put("hail", jf32(reg_rows[8u64][2u64]))
+    m.put("cloud", jf32(cloud_v))
+    m.put("shadow", jf32(shadow_v))
+    m.put("sheltered", jbool(surf_rows[1u64][3u64] != 0.0f32))
+    m.put("wetness", jf32(surf_rows[3u64][0u64]))
+    m.put("standing", jf32(surf_rows[3u64][1u64]))
+    m.put("snowCover", jf32(surf_rows[3u64][2u64]))
+    m.build()
+}

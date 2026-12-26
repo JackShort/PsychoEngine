@@ -1,0 +1,1165 @@
+/// Deterministic actor vision cones, proximity, hearing, gameplay light exposure,
+/// atmosphere sight extinction, spatial-grid (`Marks`) acceleration, and `SimPool`
+/// parallel batch perception (`observe` & `emit`, bit-exact across 1/2/4/8 threads).
+/// 1:1 port of `plugins/npc/src/runtime/perception.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+pub const MAX_PROBES: u64 = 64u64
+pub const MARKS_FEW: u64 = 16u64
+pub const NPC_PARALLEL_THRESHOLD: u64 = 4u64
+
+@derive(Eq)
+pub struct Sound {
+    pub category: str
+    pub source: Option<str>
+    pub origin: Option<[f32; 3]>
+    pub intensity: f32
+    pub range: Option<f32>
+}
+
+pub fn Sound.new(category: str, source: Option<str>, origin: Option<[f32; 3]>, intensity: f32, range: Option<f32>) -> Sound {
+    let src: Option<str> = match source { .Some(s) => .Some(s.clone()), .None => .None }
+    Sound { category: category.clone(), source: move src, origin, intensity, range }
+}
+
+pub fn Sound.clone_sound(s: Sound) -> Sound {
+    Sound {
+        category: s.category.clone()
+        source: match s.source { .Some(x) => .Some(x.clone()), .None => .None }
+        origin: s.origin
+        intensity: s.intensity
+        range: s.range
+    }
+}
+
+pub fn Sound.from_json(v: std.json.Value) -> Sound fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc.sounds item expects object") }
+    let cat_opt: Option<str> = .None
+    let source: Option<str> = .None
+    let origin: Option<[f32; 3]> = .None
+    let intensity = 1.0f32
+    let range: Option<f32> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "category" { cat_opt = .Some(json_as_str(val, k)?) }
+        else if k == "source" { match val { .Null => { source = .None }, _ => { source = .Some(json_as_str(val, k)?) } } }
+        else if k == "origin" { match val { .Null => { origin = .None }, _ => { origin = .Some(json_as_vec3(val, k)?) } } }
+        else if k == "intensity" { intensity = json_as_f32(val, k)? }
+        else if k == "range" { match val { .Null => { range = .None }, _ => { range = .Some(json_as_f32(val, k)?) } } }
+        else { fail npc_err("unknown npc.sounds field '${k}'") }
+    }
+    let .Some(category) = cat_opt else { fail npc_err("npc.sounds missing category") }
+    Sound { category, source: move source, origin, intensity, range }
+}
+
+@derive(Eq, Show)
+pub struct Heard {
+    pub tick: u32
+    pub sequence: u32
+    pub category: str
+    pub source: Option<str>
+    pub generation: Option<u32>
+    pub origin: [f32; 3]
+    pub distance: f32
+    pub emitted: f32
+    pub intensity: f32
+    pub attenuation: f32
+    pub obstructed: bool
+    pub blocker: Option<str>
+}
+
+pub fn Heard.clone_heard(h: Heard) -> Heard {
+    Heard {
+        tick: h.tick, sequence: h.sequence, category: h.category.clone(),
+        source: match h.source { .Some(s) => .Some(s.clone()), .None => .None },
+        generation: h.generation, origin: h.origin, distance: h.distance,
+        emitted: h.emitted, intensity: h.intensity, attenuation: h.attenuation,
+        obstructed: h.obstructed,
+        blocker: match h.blocker { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+pub fn push_json_heard(mut out: std.bytes.Bytes, h: Heard) {
+    out.push_str("{\"attenuation\":"); push_json_f32(mut out, h.attenuation)
+    out.push_str(",\"blocker\":")
+    match h.blocker { .Some(b) => push_json_str(mut out, b), .None => out.push_str("null") }
+    out.push_str(",\"category\":"); push_json_str(mut out, h.category)
+    out.push_str(",\"distance\":"); push_json_f32(mut out, h.distance)
+    out.push_str(",\"emitted\":"); push_json_f32(mut out, h.emitted)
+    out.push_str(",\"generation\":")
+    match h.generation { .Some(g) => out.push_u64(g.to_u64()), .None => out.push_str("null") }
+    out.push_str(",\"intensity\":"); push_json_f32(mut out, h.intensity)
+    out.push_str(",\"obstructed\":"); out.push_str(if h.obstructed { "true" } else { "false" })
+    out.push_str(",\"origin\":"); push_json_vec3(mut out, h.origin)
+    out.push_str(",\"sequence\":"); out.push_u64(h.sequence.to_u64())
+    out.push_str(",\"source\":")
+    match h.source { .Some(s) => push_json_str(mut out, s), .None => out.push_str("null") }
+    out.push_str(",\"tick\":"); out.push_u64(h.tick.to_u64())
+    out.push_byte(125u8)
+}
+
+@derive(Eq, Show)
+pub struct Near {
+    pub id: str
+    pub generation: u32
+    pub position: [f32; 3]
+    pub distance: f32
+}
+
+pub fn Near.clone_near(n: Near) -> Near {
+    Near { id: n.id.clone(), generation: n.generation, position: n.position, distance: n.distance }
+}
+
+pub fn push_json_near(mut out: std.bytes.Bytes, n: Near) {
+    out.push_str("{\"distance\":"); push_json_f32(mut out, n.distance)
+    out.push_str(",\"generation\":"); out.push_u64(n.generation.to_u64())
+    out.push_str(",\"id\":"); push_json_str(mut out, n.id)
+    out.push_str(",\"position\":"); push_json_vec3(mut out, n.position)
+    out.push_byte(125u8)
+}
+
+@derive(Eq, Show)
+pub struct Visible {
+    pub id: str
+    pub generation: u32
+    pub position: [f32; 3]
+    pub sample: [f32; 3]
+    pub distance: f32
+    pub angle: f32
+    pub exposure: f32
+}
+
+pub fn Visible.clone_visible(v: Visible) -> Visible {
+    Visible {
+        id: v.id.clone(), generation: v.generation, position: v.position, sample: v.sample,
+        distance: v.distance, angle: v.angle, exposure: v.exposure,
+    }
+}
+
+pub fn push_json_visible(mut out: std.bytes.Bytes, v: Visible) {
+    out.push_str("{\"angle\":"); push_json_f32(mut out, v.angle)
+    out.push_str(",\"distance\":"); push_json_f32(mut out, v.distance)
+    out.push_str(",\"exposure\":"); push_json_f32(mut out, v.exposure)
+    out.push_str(",\"generation\":"); out.push_u64(v.generation.to_u64())
+    out.push_str(",\"id\":"); push_json_str(mut out, v.id)
+    out.push_str(",\"position\":"); push_json_vec3(mut out, v.position)
+    out.push_str(",\"sample\":"); push_json_vec3(mut out, v.sample)
+    out.push_byte(125u8)
+}
+
+@derive(Eq, Show)
+pub struct Probe {
+    pub id: str
+    pub status: str
+    pub distance: Option<f32>
+    pub angle: Option<f32>
+    pub exposure: Option<f32>
+    pub transmittance: Option<f32>
+    pub blocker: Option<str>
+}
+
+pub fn Probe.new(id: str, status: str) -> Probe {
+    Probe { id: id.clone(), status: status.clone(), distance: .None, angle: .None, exposure: .None, transmittance: .None, blocker: .None }
+}
+
+pub fn Probe.clone_probe(p: Probe) -> Probe {
+    Probe {
+        id: p.id.clone(), status: p.status.clone(), distance: p.distance, angle: p.angle,
+        exposure: p.exposure, transmittance: p.transmittance,
+        blocker: match p.blocker { .Some(b) => .Some(b.clone()), .None => .None },
+    }
+}
+
+pub fn push_json_probe(mut out: std.bytes.Bytes, p: Probe) {
+    out.push_str("{\"id\":"); push_json_str(mut out, p.id)
+    out.push_str(",\"status\":"); push_json_str(mut out, p.status)
+    if p.distance is .Some(v) { out.push_str(",\"distance\":"); push_json_f32(mut out, v) }
+    if p.angle is .Some(v) { out.push_str(",\"angle\":"); push_json_f32(mut out, v) }
+    if p.exposure is .Some(v) { out.push_str(",\"exposure\":"); push_json_f32(mut out, v) }
+    if p.transmittance is .Some(v) { out.push_str(",\"transmittance\":"); push_json_f32(mut out, v) }
+    if p.blocker is .Some(b) { out.push_str(",\"blocker\":"); push_json_str(mut out, b) }
+    out.push_byte(125u8)
+}
+
+// ============================================================================
+// Ray Occlusion & Gameplay Exposure (`perception.rs`)
+// ============================================================================
+
+priv struct LineSpec {
+    from: pe_math.DVec3
+    to: pe_math.DVec3
+    owner: str
+    other: Option<str>
+    layer: u32
+    mask: u32
+    terrain: bool
+}
+
+@deterministic
+priv fn projected_point(plane: Option<Plane>, v: pe_math.DVec3) -> pe_math.DVec3 {
+    match plane {
+        .Some(pl) => project_plane(pl, v)
+        .None => v
+    }
+}
+
+@deterministic
+pub fn ray_blocker_indexed(
+    index: NpcQueryIndex,
+    terrain: NpcTerrain,
+    from_in: pe_math.DVec3,
+    to_in: pe_math.DVec3,
+    ignore_a: Option<str>,
+    ignore_b: Option<str>,
+    layer: u32,
+    mask: u32,
+    use_terrain: bool,
+) -> Option<str> {
+    let from = from_in
+    let to = to_in
+    if index.plane is .Some(plane) {
+        from = project_plane(plane, from)
+        to = project_plane(plane, to)
+    } else if use_terrain && !(terrain.form is .Void) {
+        let hf = terrain.height(from.x.to_f32(), from.z.to_f32()).to_f64()
+        if std.f64.abs(from.y - hf) <= 0.002 { from.y = hf + 0.003 }
+        let ht = terrain.height(to.x.to_f32(), to.z.to_f32()).to_f64()
+        if std.f64.abs(to.y - ht) <= 0.002 { to.y = ht + 0.003 }
+    }
+    let disp = to.sub(from)
+    let distance = disp.length()
+    if distance < 0.002 { return .None }
+    let ig_copy: Option<str> = match ignore_a { .Some(s) => .Some(s.clone()), .None => .None }
+    let filter = RayFilter {
+        limit: if ignore_b is .Some(_) { 2u64 } else { 1u64 }
+        ignore: move ig_copy
+        sensors: false
+        terrain: use_terrain
+        layer
+        mask
+    }
+    let hits = index.ray(
+        terrain,
+        position_f3(from),
+        position_f3(disp.scale(1.0 / distance)),
+        (distance - 0.001).to_f32(),
+        filter,
+    )
+    for i in 0u64..hits.len() {
+        let hid = hits[i].id
+        let is_other = match ignore_b { .Some(ob) => hid == ob, .None => false }
+        if !is_other { return .Some(hid.clone()) }
+    }
+    .None
+}
+
+@deterministic
+priv fn ray_first_indexed(index: NpcQueryIndex, terrain: NpcTerrain, line: LineSpec) -> Option<str> {
+    ray_blocker_indexed(
+        index, terrain, line.from, line.to,
+        .Some(line.owner.clone()), line.other, line.layer, line.mask, line.terrain,
+    )
+}
+
+@deterministic
+@inline
+pub fn light_falloff(distance: f64, radius: f32) -> f64 {
+    if radius <= 0.0f32 { return 0.0 }
+    let level = pe_math.f64_max(1.0 - distance / radius.to_f64(), 0.0)
+    level * level
+}
+
+/// Evaluate deterministic NPC gameplay light exposure at any world sample point
+/// (`perception.rs::point_exposure`, used by `spots` `Exposure` criterion).
+@deterministic
+pub fn point_exposure(
+    config_opt: Option<NpcConfig>,
+    moved: [f32; 3],
+    scene: NpcScene,
+    index: NpcQueryIndex,
+    ignore_owner: Option<str>,
+    sample: pe_math.DVec3,
+    mut rays_used: u64,
+    ray_limit: u64,
+) -> (f32, bool) fails { NpcError } {
+    let .Some(config) = config_opt else { return (1.0f32, false) }
+    let plane = scene.physics.plane
+    let light = config.ambient.to_f64()
+    let exhausted = false
+    if config.sun is .Some(sun) {
+        if rays_used >= ray_limit {
+            exhausted = true
+        } else {
+            let end = sample.add(vector_d3(sun.direction).normalize().scale(sun.distance.to_f64()))
+            rays_used += 1u64
+            let hit = ray_blocker_indexed(
+                index, scene.terrain, sample, end,
+                ignore_owner, .None, 0xffff_ffffu32, sun.mask, true,
+            )
+            if hit is .None { light += sun.intensity.to_f64() }
+        }
+    }
+    for i in 0u64..config.lights.len() {
+        let .Some(l) = config.lights.val_at_view(i) else { continue }
+        let to = pe_math.DVec3.zero()
+        let gain = 1.0
+        if l.source is .Some(sname) {
+            let .Some(pose) = scene.pose(sname) else { continue }
+            if !pose.visible || pose.emission <= 0.0f32 || pose.opacity <= 0.0f32 { continue }
+            to = local_point(pose, l.offset)
+            gain = pose.emission.to_f64() * pose.opacity.to_f64()
+        } else {
+            let .Some(orig) = l.origin else { fail npc_err("NPC lamp has no origin") }
+            to = vector_d3(orig).add(vector_d3(l.offset)).add(vector_d3(moved))
+            gain = 1.0
+        }
+        let dist = projected_point(plane, sample.sub(to)).length()
+        let contribution = l.intensity.to_f64() * gain * light_falloff(dist, l.radius)
+        if contribution <= 0.0 { continue }
+        if l.shadows {
+            if rays_used >= ray_limit {
+                exhausted = true
+                continue
+            }
+            rays_used += 1u64
+            let hit = ray_blocker_indexed(
+                index, scene.terrain, sample, to,
+                ignore_owner, l.source, 0xffff_ffffu32, l.mask, true,
+            )
+            if hit is .Some(_) { continue }
+        }
+        light += contribution
+    }
+    (zero_f32(pe_math.f64_clamp(light, 0.0, 100000.0).to_f32()), exhausted)
+}
+
+@deterministic
+priv fn exposure_with(
+    s: Scope,
+    index: NpcQueryIndex,
+    id: str,
+    sample: pe_math.DVec3,
+) -> (f32, u64) fails { NpcError } {
+    let config = s.plan.config
+    let plane = s.scene.physics.plane
+    let light = config.ambient.to_f64()
+    let light_rays: u64 = 0u64
+    if config.sun is .Some(sun) {
+        let end = sample.add(vector_d3(sun.direction).normalize().scale(sun.distance.to_f64()))
+        light_rays += 1u64
+        let hit = ray_first_indexed(index, s.scene.terrain, LineSpec {
+            from: sample, to: end, owner: id.clone(), other: .None,
+            layer: 0xffff_ffffu32, mask: sun.mask, terrain: true,
+        })
+        if hit is .None { light += sun.intensity.to_f64() }
+    }
+    for i in 0u64..config.lights.len() {
+        let .Some(l) = config.lights.val_at_view(i) else { continue }
+        let to = pe_math.DVec3.zero()
+        let gain = 1.0
+        if l.source is .Some(sname) {
+            let .Some(pose) = s.pose(sname) else { continue }
+            if !pose.visible || pose.emission <= 0.0f32 || pose.opacity <= 0.0f32 { continue }
+            to = local_point(pose, l.offset)
+            gain = pose.emission.to_f64() * pose.opacity.to_f64()
+        } else {
+            let .Some(orig) = l.origin else { fail npc_err("NPC lamp has no origin") }
+            to = vector_d3(orig).add(vector_d3(l.offset)).add(vector_d3(s.moved))
+            gain = 1.0
+        }
+        let dist = projected_point(plane, sample.sub(to)).length()
+        let contribution = l.intensity.to_f64() * gain * light_falloff(dist, l.radius)
+        if contribution <= 0.0 { continue }
+        if l.shadows {
+            light_rays += 1u64
+            let other_src: Option<str> = match l.source { .Some(x) => .Some(x.clone()), .None => .None }
+            let hit = ray_first_indexed(index, s.scene.terrain, LineSpec {
+                from: sample, to, owner: id.clone(), other: move other_src,
+                layer: 0xffff_ffffu32, mask: l.mask, terrain: true,
+            })
+            if hit is .Some(_) { continue }
+        }
+        light += contribution
+    }
+    let sensitivity = match config.targets.get_view(id) { .Some(v) => v.exposure, .None => 1.0f32 }
+    let alpha = match s.scene.poses.get_view(id) { .Some(p) => p.opacity, .None => 1.0f32 }
+    let res = pe_math.f64_clamp(light * sensitivity.to_f64() * alpha.to_f64(), 0.0, 100000.0).to_f32()
+    (zero_f32(res), light_rays)
+}
+
+// ============================================================================
+// Spatial Grid Acceleration (`Marks`, matching `perception.rs::Marks` 1:1)
+// ============================================================================
+
+pub struct Mark {
+    pub id: str
+    pub pose: Presentation
+    pub generation: u32
+    pub shown: bool
+    pub sample: pe_math.DVec3
+}
+
+@derive(Copy, Eq)
+pub struct MarkCell {
+    pub cx: i64
+    pub cz: i64
+    pub row: u32
+}
+
+pub struct Marks {
+    pub rows: Vec<Option<Mark>>
+    pub cell: f64
+    pub cells: Vec<MarkCell>
+    pub apart: f64
+}
+
+@deterministic
+priv fn cell_of_point(cell: f64, at: pe_math.DVec3) -> (i64, i64) {
+    (std.f64.floor(at.x / cell).to_i64(), std.f64.floor(at.z / cell).to_i64())
+}
+
+@deterministic
+priv fn cmp_mark_cell(a: MarkCell, b: MarkCell) -> Ordering {
+    if a.cx != b.cx { return if a.cx < b.cx { .Less } else { .Greater } }
+    if a.cz != b.cz { return if a.cz < b.cz { .Less } else { .Greater } }
+    if a.row != b.row { return if a.row < b.row { .Less } else { .Greater } }
+    .Equal
+}
+
+@deterministic
+priv fn sort_mark_cells(mut xs: Vec<MarkCell>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    // Deterministic bottom-up merge sort / quicksort fallback -> shell sort (O(N log N), 0 extra allocs)
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && (cmp_mark_cell(xs[j - gap], tmp) is .Greater) {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+@deterministic
+pub fn Marks.build(scope: Scope, reach_val: f64) -> Marks fails { NpcError } {
+    let watched = scope.plan.watched
+    let plane = scope.scene.physics.plane
+    let rows = Vec.with_capacity<Option<Mark>>(watched.len())
+    for row in 0u64..watched.len() {
+        let id = watched[row]
+        if scope.pose(id) is .Some(pose) {
+            let .Some(gen) = scope.generation(id) else { fail npc_err("Inactive observation target") }
+            let offset = match scope.plan.config.targets.get_view(id) {
+                .Some(t) => t.offset
+                .None => [0.0f32, 0.0f32, 0.0f32]
+            }
+            rows.push(.Some(Mark {
+                id: id.clone()
+                pose
+                generation: gen
+                shown: pose.visible && pose.opacity > 0.0f32
+                sample: projected_point(plane, local_point(pose, offset))
+            }))
+        } else {
+            rows.push(.None)
+        }
+    }
+    let cell = pe_math.f64_max(reach_val / 3.0, 1.0)
+    let cells = Vec.with_capacity<MarkCell>(rows.len())
+    let apart = 0.0
+    for row in 0u64..rows.len() {
+        if rows[row] is .Some(m) {
+            let place = projected_point(plane, vector_d3(m.pose.translation))
+            apart = pe_math.f64_max(apart, m.sample.sub(place).length())
+            let (cx, cz) = cell_of_point(cell, m.sample)
+            cells.push(MarkCell { cx, cz, row: row.to_u32() })
+        }
+    }
+    sort_mark_cells(mut cells)
+    Marks { rows: move rows, cell, cells: move cells, apart }
+}
+
+/// Partition point: first index where `cell.cx > tx || (cell.cx == tx && cell.cz >= tz)`.
+@deterministic
+priv fn marks_lower_bound(cells: [MarkCell], tx: i64, tz: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cells[mid]
+        if c.cx < tx || (c.cx == tx && c.cz < tz) { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Partition point: first index where `cell.cx > tx || (cell.cx == tx && cell.cz > tz)`.
+@deterministic
+priv fn marks_upper_bound(cells: [MarkCell], tx: i64, tz: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cells[mid]
+        if c.cx < tx || (c.cx == tx && c.cz <= tz) { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Returns rows within `reach_in` of `at`, or `.None` if more than `most` entries fall in range.
+@deterministic
+pub fn Marks.around_rows(m: Marks, at: pe_math.DVec3, reach_in: f64, most: u64) -> Option<Vec<u32>> {
+    let reach = reach_in * 1.001 + 0.001
+    let (x0, z0) = cell_of_point(m.cell, at.sub(pe_math.DVec3.splat(reach)))
+    let (x1, z1) = cell_of_point(m.cell, at.add(pe_math.DVec3.splat(reach)))
+    let out = Vec.new<u32>()
+    let count: u64 = 0u64
+    let x = x0
+    while x <= x1 {
+        let first = marks_lower_bound(m.cells.view_of(), x, z0)
+        let last = marks_upper_bound(m.cells.view_of(), x, z1)
+        let strip_len = if last > first { last - first } else { 0u64 }
+        count += strip_len
+        if count > most { return .None }
+        for k in first..last { out.push(m.cells[k].row) }
+        x += 1i64
+    }
+    .Some(move out)
+}
+
+// ============================================================================
+// Single-Agent Sensing (`sense_agent`) & Parallel `observe` / `emit`
+// ============================================================================
+
+priv struct SightCandidate {
+    id: str
+    generation: u32
+    position: [f32; 3]
+    sample: pe_math.DVec3
+    distance: f64
+    angle: f32
+}
+
+pub struct AgentPercept {
+    pub proximity: Vec<Near>
+    pub visible: Vec<Visible>
+    pub probes: Vec<Probe>
+    pub targets: u64
+    pub sight_rays: u64
+    pub light_queries: Vec<(str, u64)>
+    pub failed: Option<str>
+}
+
+pub fn AgentPercept.empty() -> AgentPercept {
+    AgentPercept {
+        proximity: Vec.new<Near>()
+        visible: Vec.new<Visible>()
+        probes: Vec.new<Probe>()
+        targets: 0u64
+        sight_rays: 0u64
+        light_queries: Vec.new<(str, u64)>()
+        failed: .None
+    }
+}
+
+@deterministic
+pub fn trim_sounds(mut list: Vec<Heard>, capacity: u64, mut dropped: u32) {
+    // Sort by (intensity desc, tick desc, sequence asc)
+    let n = list.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = list[j - 1u64]
+            let b = list[j]
+            let ic = total_cmp_f32(b.intensity, a.intensity)
+            let swap_needed = match ic {
+                .Greater => true
+                .Less => false
+                .Equal => if b.tick != a.tick { b.tick > a.tick } else { b.sequence < a.sequence }
+            }
+            if !swap_needed { break }
+            list.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    if list.len() > capacity {
+        dropped += (list.len() - capacity).to_u32()
+        list.truncate(capacity)
+    }
+}
+
+@deterministic
+priv fn binary_search_u32(xs: [u32], needle: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < needle { lo = mid + 1u64 }
+        else if xs[mid] > needle { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn binary_search_watched(xs: [str], needle: str) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(xs[mid], needle) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return mid.to_u32()
+        }
+    }
+    0xffff_ffffu32
+}
+
+@deterministic
+priv fn agent_reach(plane: Option<Plane>, p: Profile, owner: Presentation, eye: pe_math.DVec3, apart: f64) -> f64 {
+    let near = eye.sub(projected_point(plane, vector_d3(owner.translation))).length() + apart
+    pe_math.f64_max(p.range.to_f64(), p.proximity.to_f64() + near)
+}
+
+@deterministic
+priv fn sense_scan_row(
+    row: u32,
+    me: u32,
+    scope: Scope,
+    marks: Marks,
+    p: Profile,
+    owner: Presentation,
+    plane: Option<Plane>,
+    eye: pe_math.DVec3,
+    forward: pe_math.DVec3,
+    min_cos: f64,
+    mut proximity: Vec<Near>,
+    mut probes: Vec<Probe>,
+    mut candidates: Vec<SightCandidate>,
+) {
+    if row == me { return }
+    let row_i = row.to_u64()
+    let tid = scope.plan.watched[row_i]
+    let .Some(target) = marks.rows[row_i] else {
+        if probes.len() < MAX_PROBES { probes.push(Probe.new(tid, "inactive")) }
+        return
+    }
+    let pos = target.pose.translation
+    if p.proximity > 0.0f32 {
+        let d = projected_point(plane, vector_d3(pos).sub(vector_d3(owner.translation))).length()
+        if d <= p.proximity.to_f64() {
+            proximity.push(Near { id: target.id.clone(), generation: target.generation, position: pos, distance: d.to_f32() })
+        }
+    }
+    if !target.shown {
+        if probes.len() < MAX_PROBES { probes.push(Probe.new(tid, "hidden")) }
+        return
+    }
+    let delta = target.sample.sub(eye)
+    let distance = delta.length()
+    if p.range <= 0.0f32 || distance > p.range.to_f64() {
+        if probes.len() < MAX_PROBES {
+            let pr = Probe.new(tid, "range")
+            pr.distance = .Some(distance.to_f32())
+            probes.push(move pr)
+        }
+        return
+    }
+    let direction = match dvec3_try_normalize(delta) { .Some(v) => v, .None => forward }
+    let cos_v = pe_math.f64_clamp(direction.dot(forward), -1.0, 1.0)
+    let sin_v = direction.cross(forward).length()
+    let angle_deg = zero_f32((std.f64.atan2(sin_v, cos_v) * (180.0 / pe_math.PI_F64)).to_f32())
+    if p.fov == 0.0f32 || cos_v + 1.0e-10 < min_cos {
+        if probes.len() < MAX_PROBES {
+            let pr = Probe.new(tid, "cone")
+            pr.distance = .Some(distance.to_f32())
+            pr.angle = .Some(angle_deg)
+            probes.push(move pr)
+        }
+        return
+    }
+    candidates.push(SightCandidate {
+        id: target.id.clone(), generation: target.generation, position: pos,
+        sample: target.sample, distance, angle: angle_deg,
+    })
+}
+
+@deterministic
+pub fn sense_agent(
+    scope: Scope,
+    marks: Marks,
+    index: NpcQueryIndex,
+    tick: u32,
+    p: Profile,
+    a: Assignment,
+    owner: Presentation,
+    mut lights_cache: pe_codec.SortedMap<(f32, u64)>,
+) -> AgentPercept fails { NpcError } {
+    let plane = scope.scene.physics.plane
+    let proximity = Vec.new<Near>()
+    let visible = Vec.new<Visible>()
+    let probes = Vec.new<Probe>()
+    let sight_rays: u64 = 0u64
+    let light_queries = Vec.new<(str, u64)>()
+
+    let eye = projected_point(plane, local_point(owner, p.eye))
+    let owner_rot = dquat_from_f32_norm(owner.rotation)
+    let forward = if plane is .Some(pl) {
+        let facing = match dvec3_try_normalize(project_plane(pl, vector_d3(p.forward))) {
+            .Some(v) => v, .None => pe_math.DVec3.unit_x()
+        }
+        match dvec3_try_normalize(project_plane(pl, owner_rot.mul_vec3(facing))) {
+            .Some(v) => v, .None => pe_math.DVec3.unit_x()
+        }
+    } else {
+        owner_rot.mul_vec3(vector_d3(p.forward).normalize())
+    }
+    let half_fov_rad = (p.fov.to_f64() * (pe_math.PI_F64 / 180.0)) * 0.5
+    let min_cos = std.f64.cos(half_fov_rad)
+
+    let candidates = Vec.new<SightCandidate>()
+    let me = binary_search_watched(scope.plan.watched.view_of(), a.id)
+    let has_me = binary_search_u32(a.targets.view_of(), me)
+    let targets = if has_me && a.targets.len() > 0u64 { a.targets.len() - 1u64 } else { a.targets.len() }
+
+    let next: u64 = 0u64
+    while next < a.targets.len() {
+        let left = a.targets.len() - next
+        if probes.len() == MAX_PROBES && left >= MARKS_FEW {
+            if marks.around_rows(eye, agent_reach(plane, p, owner, eye, marks.apart), left) is .Some(rows_found) {
+                let from = a.targets[next]
+                let all = a.targets.len() == marks.rows.len()
+                for ri in 0u64..rows_found.len() {
+                    let row = rows_found[ri]
+                    if row >= from && (all || binary_search_u32(a.targets.view_of(), row)) {
+                        sense_scan_row(row, me, scope, marks, p, owner, plane, eye, forward, min_cos, mut proximity, mut probes, mut candidates)
+                    }
+                }
+                break
+            }
+            for k in next..a.targets.len() {
+                sense_scan_row(a.targets[k], me, scope, marks, p, owner, plane, eye, forward, min_cos, mut proximity, mut probes, mut candidates)
+            }
+            break
+        }
+        sense_scan_row(a.targets[next], me, scope, marks, p, owner, plane, eye, forward, min_cos, mut proximity, mut probes, mut candidates)
+        next += 1u64
+    }
+
+    // Sort candidates by (distance total_cmp asc, id asc)
+    let ci: u64 = 1u64
+    while ci < candidates.len() {
+        let cj = ci
+        while cj > 0u64 {
+            let ca = candidates[cj - 1u64]
+            let cb = candidates[cj]
+            let dc = total_cmp_f64(ca.distance, cb.distance)
+            let sw = match dc { .Greater => true, .Equal => pe_codec.cmp_str_bytes(ca.id, cb.id) is .Greater, .Less => false }
+            if !sw { break }
+            candidates.swap(cj - 1u64, cj)
+            cj -= 1u64
+        }
+        ci += 1u64
+    }
+
+    // Sort proximity by (distance total_cmp asc, id asc) & truncate
+    let pi: u64 = 1u64
+    while pi < proximity.len() {
+        let pj = pi
+        while pj > 0u64 {
+            let pa = proximity[pj - 1u64]
+            let pb = proximity[pj]
+            let dc = total_cmp_f32(pa.distance, pb.distance)
+            let sw = match dc { .Greater => true, .Equal => pe_codec.cmp_str_bytes(pa.id, pb.id) is .Greater, .Less => false }
+            if !sw { break }
+            proximity.swap(pj - 1u64, pj)
+            pj -= 1u64
+        }
+        pi += 1u64
+    }
+    if proximity.len() > p.max_signals { proximity.truncate(p.max_signals) }
+
+    for k in 0u64..candidates.len() {
+        if visible.len() >= p.max_signals && probes.len() == MAX_PROBES { break }
+        let c = candidates[k]
+        let probe = Probe.new(c.id, "")
+        probe.distance = .Some(c.distance.to_f32())
+        probe.angle = .Some(c.angle)
+        if visible.len() >= p.max_signals {
+            probe.status = "capacity"
+            if probes.len() < MAX_PROBES { probes.push(move probe) }
+            continue
+        }
+        if p.occlusion {
+            sight_rays += 1u64
+            let hit = ray_first_indexed(index, scope.scene.terrain, LineSpec {
+                from: eye, to: c.sample, owner: a.id.clone(), other: .Some(c.id.clone()),
+                layer: p.layer, mask: p.mask, terrain: p.terrain,
+            })
+            if hit is .Some(blocker) {
+                probe.status = "occluded"
+                probe.blocker = .Some(blocker)
+                if probes.len() < MAX_PROBES { probes.push(move probe) }
+                continue
+            }
+        }
+        let (base_light, rays) = match lights_cache.get_view(c.id) {
+            .Some(cached) => (cached.0, cached.1)
+            .None => {
+                let res = exposure_with(scope, index, c.id, c.sample)?
+                let _ = lights_cache.insert(c.id.clone(), res)
+                res
+            }
+        }
+        light_queries.push((c.id.clone(), rays))
+        let light = base_light
+        if scope.plan.sight is .Some(air) {
+            let weather = scope.weather()
+            let trans = scope.through_air(air, eye, c.sample, tick)
+            probe.transmittance = .Some(trans)
+            if trans < 0.02f32 {
+                probe.status = "atmosphere"
+                if probes.len() < MAX_PROBES { probes.push(move probe) }
+                continue
+            }
+            light = (base_light + 2.5f32 * weather.lightning) * trans
+        }
+        probe.exposure = .Some(light)
+        if light < p.min_exposure {
+            probe.status = "dark"
+            if probes.len() < MAX_PROBES { probes.push(move probe) }
+            continue
+        }
+        probe.status = "visible"
+        if probes.len() < MAX_PROBES { probes.push(move probe) }
+        visible.push(Visible {
+            id: c.id.clone(), generation: c.generation, position: c.position,
+            sample: position_f3(c.sample), distance: c.distance.to_f32(),
+            angle: c.angle, exposure: light,
+        })
+    }
+
+    AgentPercept {
+        proximity: move proximity, visible: move visible, probes: move probes,
+        targets, sight_rays, light_queries: move light_queries, failed: .None,
+    }
+}
+
+priv struct ObserveTask {
+    profile_name: str
+    assignment: Assignment
+    owner: Option<Presentation>
+}
+
+priv struct DueJob {
+    profile_name: str
+    assignment: Assignment
+    owner: Presentation
+}
+
+@deterministic
+pub fn NpcStorage.observe(mut st: NpcStorage, scope: Scope) fails { NpcError } {
+    let tick = st.tick
+    let tasks = Vec.new<ObserveTask>()
+    let due_jobs = Vec.new<DueJob>()
+
+    for gi in 0u64..scope.plan.groups.len() {
+        let .Some(pname_v) = scope.plan.groups.key_at(gi) else { continue }
+        let .Some(group) = scope.plan.groups.val_at_view(gi) else { continue }
+        let pname = pname_v.to_owned()
+        let .Some(profile) = scope.plan.config.profiles.get_view(pname) else { continue }
+        for ai in 0u64..group.len() {
+            let assign = group[ai]
+            if !st.agents.contains(assign.id) { continue }
+            let owner = scope.pose(assign.id)
+            tasks.push(ObserveTask { profile_name: pname.clone(), assignment: assign.clone_assignment(), owner })
+            if owner is .Some(ow) {
+                if (tick - 1u32) % profile.sense_every == assign.phase % profile.sense_every {
+                    due_jobs.push(DueJob { profile_name: pname.clone(), assignment: assign.clone_assignment(), owner: ow })
+                }
+            }
+        }
+    }
+
+    let n_due = due_jobs.len()
+    let percepts = Vec.with_capacity<AgentPercept>(n_due)
+    for _ in 0u64..n_due { percepts.push(AgentPercept.empty()) }
+
+    if n_due > 0u64 {
+        let far: f32 = 0.0f32
+        for i in 0u64..n_due {
+            if scope.plan.config.profiles.get_view(due_jobs[i].profile_name) is .Some(pr) {
+                let r = pe_math.f32_max(pr.range, pr.proximity)
+                if r > far { far = r }
+            }
+        }
+        let marks = Marks.build(scope, far.to_f64())?
+        let shared_index = scope.scene.physics.query_index()
+
+        if n_due >= NPC_PARALLEL_THRESHOLD {
+            let chunk_size: u64 = 2u64
+            std.sync.SimPool.par_chunks_mut<AgentPercept>(
+                mut percepts.items.slice_mut(0u64, n_due),
+                chunk_size,
+                |chunk_idx, mut chunk| {
+                    let base = chunk_idx * chunk_size
+                    let lights = pe_codec.SortedMap.new<(f32, u64)>()
+                    for li in 0u64..chunk.len() {
+                        let job = due_jobs[base + li]
+                        if scope.plan.config.profiles.get_view(job.profile_name) is .Some(pr) {
+                            let res = try sense_agent(scope, marks, shared_index, tick, pr, job.assignment, job.owner, mut lights)
+                            match res {
+                                .Ok(per) => { chunk[li] = move per }
+                                .Err(e) => {
+                                    let fail_p = AgentPercept.empty()
+                                    fail_p.failed = .Some(e.message)
+                                    chunk[li] = move fail_p
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        } else {
+            let lights = pe_codec.SortedMap.new<(f32, u64)>()
+            for i in 0u64..n_due {
+                let job = due_jobs[i]
+                if scope.plan.config.profiles.get_view(job.profile_name) is .Some(pr) {
+                    percepts[i] = sense_agent(scope, marks, shared_index, tick, pr, job.assignment, job.owner, mut lights)?
+                }
+            }
+        }
+    }
+
+    // Commit percepts in exact plan order with global light_rays deduplication
+    let p_cursor: u64 = 0u64
+    let seen_lights = pe_codec.SortedMap.new<bool>()
+    for ti in 0u64..tasks.len() {
+        let task = tasks[ti]
+        let .Some(profile) = scope.plan.config.profiles.get_view(task.profile_name) else { continue }
+        let .Some(state) = st.agents.remove(task.assignment.id) else { continue }
+        if state.view.decide { state.view.heard.clear() }
+        if task.owner is .None {
+            state.view.sense = false
+            state.view.decide = false
+            state.view.sense_tick = .None
+            state.view.visible.clear()
+            state.view.proximity.clear()
+            state.view.heard.clear()
+            state.probes.clear()
+            state.pending.clear()
+            let _ = st.agents.insert(task.assignment.id.clone(), move state)
+            continue
+        }
+        let sense_due = (tick - 1u32) % profile.sense_every == task.assignment.phase % profile.sense_every
+        let decide_due = (tick - 1u32) % profile.decide_every == task.assignment.phase % profile.decide_every
+        state.view.sense = sense_due
+        state.view.decide = decide_due
+        if decide_due { st.stats.scheduled += 1u64 }
+        if !sense_due {
+            let _ = st.agents.insert(task.assignment.id.clone(), move state)
+            continue
+        }
+        let per = percepts[p_cursor]
+        p_cursor += 1u64
+        if per.failed is .Some(msg) {
+            let _ = st.agents.insert(task.assignment.id.clone(), move state)
+            fail npc_err(msg)
+        }
+        st.stats.sensed += 1u64
+        state.view.sense_tick = .Some(tick)
+        st.stats.delivered += state.pending.len()
+        for hi in 0u64..state.pending.len() { state.view.heard.push(state.pending[hi].clone_heard()) }
+        state.pending.clear()
+        trim_sounds(mut state.view.heard, profile.max_signals, mut state.dropped_sounds)
+        state.view.proximity = per.proximity
+        state.view.visible = per.visible
+        state.probes = per.probes
+        st.stats.targets += per.targets
+        st.stats.sight_rays += per.sight_rays
+        for li in 0u64..per.light_queries.len() {
+            let (tid, rays) = per.light_queries[li]
+            if !seen_lights.contains(tid) {
+                let _ = seen_lights.insert(tid.clone(), true)
+                st.stats.light_rays += rays
+            }
+        }
+        let _ = st.agents.insert(task.assignment.id.clone(), move state)
+    }
+}
+
+priv struct ResolvedSound {
+    sequence: u32
+    event: Sound
+    generation: Option<u32>
+    origin: [f32; 3]
+    to: pe_math.DVec3
+}
+
+priv struct ListenerOutput {
+    heard: Vec<Heard>
+    sound_rays: u64
+}
+
+priv fn ListenerOutput.empty() -> ListenerOutput {
+    ListenerOutput { heard: Vec.new<Heard>(), sound_rays: 0u64 }
+}
+
+@deterministic
+priv fn eval_sound_listener(
+    id: str,
+    profile_name: str,
+    scope: Scope,
+    shared_index: NpcQueryIndex,
+    resolved: [ResolvedSound],
+    tick: u32,
+    plane: Option<Plane>,
+) -> ListenerOutput {
+    let .Some(p) = scope.plan.config.profiles.get_view(profile_name) else { return ListenerOutput.empty() }
+    if p.hearing <= 0.0f32 { return ListenerOutput.empty() }
+    let .Some(listener) = scope.pose(id) else { return ListenerOutput.empty() }
+    let from = local_point(listener, p.eye)
+    let out = Vec.new<Heard>()
+    let sound_rays: u64 = 0u64
+    for si in 0u64..resolved.len() {
+        let rs = resolved[si]
+        if rs.event.source is .Some(src) {
+            if src == id { continue }
+        }
+        if !p.categories.is_empty() && !vec_contains_str(p.categories.view_of(), rs.event.category) { continue }
+        let distance = projected_point(plane, rs.to.sub(from)).length()
+        let eff_range = match rs.event.range {
+            .Some(er) => pe_math.f32_min(p.hearing, er)
+            .None => p.hearing
+        }
+        let atten = light_falloff(distance, eff_range)
+        let minimum = p.threshold.to_f64()
+        let emitted = rs.event.intensity.to_f64()
+        if emitted * atten < minimum || emitted * atten <= 0.0 { continue }
+        let blocker: Option<str> = .None
+        if p.occlusion {
+            sound_rays += 1u64
+            let other_src: Option<str> = match rs.event.source { .Some(x) => .Some(x.clone()), .None => .None }
+            blocker = ray_first_indexed(shared_index, scope.scene.terrain, LineSpec {
+                from, to: rs.to, owner: id.clone(), other: move other_src,
+                layer: p.layer, mask: p.mask, terrain: p.terrain,
+            })
+            if blocker is .Some(_) { atten = atten * p.obstruction.to_f64() }
+        }
+        let intensity = emitted * atten
+        if intensity < minimum || intensity <= 0.0 { continue }
+        out.push(Heard {
+            tick, sequence: rs.sequence, category: rs.event.category.clone(),
+            source: match rs.event.source { .Some(s) => .Some(s.clone()), .None => .None },
+            generation: rs.generation, origin: rs.origin, distance: distance.to_f32(),
+            emitted: rs.event.intensity, intensity: intensity.to_f32(),
+            attenuation: atten.to_f32(), obstructed: blocker is .Some(_), blocker: move blocker,
+        })
+    }
+    ListenerOutput { heard: move out, sound_rays }
+}
+
+@deterministic
+pub fn NpcStorage.emit(mut st: NpcStorage, scope: Scope, sounds: [Sound]) fails { NpcError } {
+    if sounds.is_empty() { return }
+    st.stats.emitted = sounds.len()
+    let resolved = Vec.with_capacity<ResolvedSound>(sounds.len())
+    for i in 0u64..sounds.len() {
+        let ev = sounds[i]
+        let bad_range = match ev.range { .Some(v) => !f32_in_range(v, 0.001f32, 100000.0f32), .None => false }
+        let bad_origin = match ev.origin { .Some(v) => !coordinate_valid(v), .None => false }
+        if !valid_npc_name(ev.category) || !f32_in_range(ev.intensity, 0.0f32, 1000000.0f32) || bad_range || bad_origin {
+            fail npc_err("npc.sounds[${i}]: invalid category, intensity, range or origin")
+        }
+        let gen: Option<u32> = match ev.source {
+            .Some(sid) => {
+                let h = scope.handle(sid)?
+                .Some(h.generation)
+            }
+            .None => .None
+        }
+        let orig_opt: Option<[f32; 3]> = match ev.origin {
+            .Some(o) => .Some(o)
+            .None => match ev.source {
+                .Some(sid) => match scope.scene.poses.get_view(sid) {
+                    .Some(p) => .Some(p.translation)
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        let .Some(orig_raw) = orig_opt else {
+            fail npc_err("npc.sounds[${i}]: supply source or origin")
+        }
+        let origin = zero_vec3(orig_raw)
+        resolved.push(ResolvedSound {
+            sequence: i.to_u32()
+            event: ev.clone_sound()
+            generation: gen
+            origin
+            to: vector_d3(origin)
+        })
+    }
+
+    let listener_ids = st.agents.keys_cloned()
+    let n_listeners = listener_ids.len()
+    let listener_profiles = Vec.with_capacity<str>(n_listeners)
+    for i in 0u64..n_listeners {
+        if st.agents.get_view(listener_ids[i]) is .Some(ag) {
+            listener_profiles.push(ag.view.profile.clone())
+        } else {
+            listener_profiles.push("")
+        }
+    }
+
+    let shared_index = scope.scene.physics.query_index()
+    let tick = st.tick
+    let plane = scope.scene.physics.plane
+    let outputs = Vec.with_capacity<ListenerOutput>(n_listeners)
+    for _ in 0u64..n_listeners { outputs.push(ListenerOutput.empty()) }
+
+    if n_listeners >= NPC_PARALLEL_THRESHOLD {
+        let chunk_size: u64 = 4u64
+        std.sync.SimPool.par_chunks_mut<ListenerOutput>(
+            mut outputs.items.slice_mut(0u64, n_listeners),
+            chunk_size,
+            |chunk_idx, mut chunk| {
+                let base = chunk_idx * chunk_size
+                for li in 0u64..chunk.len() {
+                    let idx = base + li
+                    chunk[li] = eval_sound_listener(listener_ids[idx], listener_profiles[idx], scope, shared_index, resolved.view_of(), tick, plane)
+                }
+            },
+        )
+    } else {
+        for i in 0u64..n_listeners {
+            outputs[i] = eval_sound_listener(listener_ids[i], listener_profiles[i], scope, shared_index, resolved.view_of(), tick, plane)
+        }
+    }
+
+    // Commit pending sounds and ray counts in deterministic sorted agent order
+    for i in 0u64..n_listeners {
+        let id = listener_ids[i]
+        let out = outputs[i]
+        st.stats.sound_rays += out.sound_rays
+        let .Some(p) = scope.plan.config.profiles.get_view(listener_profiles[i]) else { continue }
+        let .Some(state) = st.agents.remove(id) else { continue }
+        for hi in 0u64..out.heard.len() {
+            state.pending.push(out.heard[hi].clone_heard())
+            if state.pending.len() > p.max_signals {
+                trim_sounds(mut state.pending, p.max_signals, mut state.dropped_sounds)
+            }
+        }
+        let _ = st.agents.insert(id.clone(), move state)
+    }
+}

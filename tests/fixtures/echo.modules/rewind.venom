@@ -1,0 +1,44 @@
+// G12 Conformance Behavior Module `rewind` (`tests/fixtures/echo.modules/rewind.venom`, `caps: []`).
+// Retraces recorded positions backwards one point per tick, schedules `dissolve` timer for `hold`
+// ticks (default 48) on completion, then emits `dissolve` event and sends `expired` to `world`.
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let remaining = cs.u64_or("remaining", 0u64) catch { _ => 0u64 }
+    let started = cs.bool_or("started", false) catch { _ => false }
+    let done = cs.bool_or("done", false) catch { _ => false }
+    let hold = cs.u64_or("hold", 48u64) catch { _ => 48u64 }
+
+    let hook = ci.str_or("hook", "onTick") catch { _ => "onTick" }
+    let generation = ci.u64_or("generation", 1u64) catch { _ => 1u64 }
+
+    if hook == "onSpawn" {
+        return .Ok("{\"event\":{\"kind\":\"appeared\",\"generation\":${generation}},\"state\":{\"remaining\":${remaining},\"started\":${started},\"done\":${done},\"hold\":${hold}}}")
+    }
+    if hook == "onMessage" {
+        let count = ci.u64_or("positionsLen", 0u64) catch { _ => 0u64 }
+        return .Ok("{\"state\":{\"remaining\":${count},\"started\":true,\"done\":false,\"hold\":${hold}}}")
+    }
+    if hook == "onTimer" {
+        let key = ci.str_or("key", "") catch { _ => "" }
+        let destroy_now = key == "dissolve"
+        return .Ok("{\"destroy\":${destroy_now},\"state\":{\"remaining\":${remaining},\"started\":${started},\"done\":${done},\"hold\":${hold}}}")
+    }
+    if hook == "onDestroy" {
+        return .Ok("{\"event\":{\"kind\":\"dissolve\",\"generation\":${generation}},\"send\":{\"to\":\"world\",\"name\":\"expired\"}}")
+    }
+
+    let schedule_dissolve = false
+    if started && !done {
+        if remaining > 0u64 {
+            remaining -= 1u64
+        } else {
+            schedule_dissolve = true
+            done = true
+        }
+    }
+    .Ok("{\"hooks\":[\"onSpawn\",\"onMessage\",\"onTimer\",\"onTick\",\"onDestroy\"],\"scheduleDissolve\":${schedule_dissolve},\"hold\":${hold},\"state\":{\"remaining\":${remaining},\"started\":${started},\"done\":${done},\"hold\":${hold}}}")
+}

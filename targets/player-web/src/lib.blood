@@ -1,0 +1,541 @@
+/// 100% Pure-Venom freestanding `wasm32-unknown-unknown` cdylib target uniting the FULL
+/// Wave 3A/3B Stock Player (`caps: []`, ZERO `allow_ffi`, ZERO Rust staticlibs, ZERO host imports!):
+/// - `art`: procedural shapes + GPU BC7/ASTC 4x4/ETC2 `MLB1`/`MVP1`/`MBG1` codecs
+/// - `world`: deterministic 60 Hz rigid-body physics + `WaterField` buoyancy + pure-Venom G12 `EchoGame`
+/// - `interface`: `fontdue`-exact TTF rasterizer + `taffy`-exact Flexbox/Grid + CSS + `UiDraw` quads
+/// - `render`: full Wave 3A `FullRenderer` (38,752 B `global.wgsl::Frame`, VisBuffer, 5 cascades,
+///   3D froxels, GI probes, TSR, glossy, medium, particles, debug draw, UI pass, path tracer)
+/// - ALL 15 runtime/visual/network Tier 1 plugins (`pe-ocean`, `pe-atmosphere`, `pe-vfx`, `pe-cloth`,
+///   `pe-fluids`, `pe-vegetation`, `pe-audio`, `pe-animation`, `pe-vehicles`, `pe-destruction`,
+///   `pe-crowds`, `pe-navigation`, `pe-npc`, `pe-ui`, `pe-network`)!
+namespace pe_player_web
+
+priv fn hex64(v: u64) -> str {
+    let digits: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[(v >> (i * 4u64)) & 15u64])
+    }
+    out.into_str_lossy()
+}
+
+priv fn write_str_out(s: str, mut out: [u8]) -> u32 {
+    let b: [u8] = s
+    let n = b.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], b)
+    }
+    n.to_u32()
+}
+
+pub fn build_real_ocean_world() -> Option<(pe_ocean.OceanState, pe_ocean.HydroWorld)> {
+    let spec = match pe_ocean.preset_by_name("passage") {
+        .Some(p) => p.to_spectral()
+        .None => pe_ocean.SpectralConfig.default()
+    }
+    let cfg = pe_ocean.OceanConfig {
+        spectral: .Some(spec)
+        bodies: [
+            pe_ocean.WaterBody {
+                id: "harbor"
+                flow: [0.2f32, 0.0f32]
+                density: 1.0f32
+                drag: 2.5f32
+                shore_foam: 0.8f32
+                waves: [
+                    pe_ocean.HarmonicWave {
+                        amplitude: 0.12f32
+                        direction: [1.0f32, 0.0f32]
+                        wavelength: 8.0f32
+                        speed: .Some(2.0f32)
+                        phase: 0.0f32
+                    },
+                ]
+                shape: .Lake { height: .Some(0.5f32), center: [-25.0f32, 10.0f32], radius: [8.0f32, 6.0f32], yaw: 0.0f32 }
+            },
+        ]
+        dry: Vec.new<pe_ocean.DryDeck>()
+        ripples: [
+            pe_ocean.ScheduledRipple { tick: 1u32, point: [4.0f32, -2.0f32], amplitude: 0.35f32, radius: 1.2f32 },
+        ]
+    }
+    let hworld = pe_ocean.HydroWorld.new()
+    hworld.insert(pe_ocean.HydroBody.new_dynamic(
+        "packet",
+        50000.0f32,
+        [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [5.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] },
+    ))
+    hworld.insert(pe_ocean.HydroBody.new_dynamic(
+        "crate1",
+        200.0f32,
+        [15.0f32, -0.8f32, 4.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [0.6f32, 0.6f32, 0.6f32] },
+    ))
+    let sim = pe_ocean.OceanState.new(
+        pe_ocean.TerrainSurface.flat(-12.0f32, .Dry),
+        cfg,
+        11u32,
+        0.0f32,
+        .Some(hworld.clone()),
+    ) catch {
+        pe_ocean.OceanError { .. } => return .None
+    }
+    sim.add_hull("packet", pe_ocean.HullComponent.default()) catch {
+        pe_ocean.OceanError { .. } => return .None
+    }
+    let p_cfg = pe_ocean.PieceComponent.default()
+    p_cfg.model = 1u32
+    p_cfg.column = [0.0f32, 0.0f32, 0.0f32, 1.728f32]
+    p_cfg.half_extents = [0.6f32, 0.6f32, 0.6f32]
+    sim.add_piece("crate1", p_cfg, .None) catch {
+        pe_ocean.OceanError { .. } => return .None
+    }
+    .Some((move sim, move hworld))
+}
+
+pub struct WebPlayerSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub graph: pe_render.FrameGraph
+    pub camera: pe_render.CameraState
+    pub input: pe_render.InputQueue
+    pub sim: StockSimWorld
+    pub rhost: StockRenderHost
+    pub tick: u32
+    pub time_seconds: f32
+}
+
+priv fn open_session_impl(width: u32, height: u32) -> u64 {
+    let .Ok(sim) = StockSimWorld.new(73u32) else { return 0u64 }
+    let dt: f32 = 1.0f32 / 60.0f32
+    // Advance 5 ticks so Frame 1 matches player-desktop's tick 6 multi-plugin frame bit-for-bit!
+    for tk in 1u32..6u32 {
+        if sim.step_tick(tk, dt, 73u32) is .Err(_) { return 0u64 }
+    }
+    let fg_cfg = pe_render.FrameGraphConfig {
+        width
+        height
+        headless_readback: true
+        enable_shadow_pass: true
+        enable_transparent_pass: true
+        enable_ui_pass: true
+    }
+    let fg = pe_render.FrameGraph.new(fg_cfg)
+    if register_9_gpu_render_plugins(mut fg) is .Err(_) { return 0u64 }
+
+    std.hot.box_new<WebPlayerSession>(WebPlayerSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        graph: move fg
+        camera: pe_render.CameraState.default(width, height)
+        input: pe_render.InputQueue.new()
+        sim: move sim
+        rhost: StockRenderHost.new()
+        tick: 5u32
+        time_seconds: 5.0f32 * dt
+    })
+}
+
+priv fn step_frame_impl(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+
+    s.tick += 1u32
+    s.time_seconds = s.tick.to_f32() * dt_sec
+
+    // 1. Sample and commit player input
+    let inp = s.input.sample()
+    if inp.move_x != 0.0f32 || inp.move_y != 0.0f32 {
+        s.camera.eye = std.WorldPos.new(
+            s.camera.eye.x + (inp.move_x * dt_sec).to_f64(),
+            s.camera.eye.y,
+            s.camera.eye.z - (inp.move_y * dt_sec).to_f64(),
+        )
+    }
+    s.input.commit()
+
+    // 2. Step ALL 15 runtime/visual/network plugins in topological SimRegistry order!
+    if s.sim.step_tick(s.tick, dt_sec, 73u32) is .Err(_) {
+        return 0u32
+    }
+
+    // 3. Execute unified 9-stage FrameGraph with ALL 9 GPU-bearing runtime RenderPlugins!
+    let res = try s.rhost.execute_frame(
+        mut s.graph, mut s.device, mut s.camera, s.sim, s.time_seconds, dt_sec, s.tick, s.tick == 6u32,
+    )
+    match res {
+        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Err(_) => 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Wave 3A/3B & Phase 2 Native == Wasm32 Bit-Exact Parity Proofs
+// ---------------------------------------------------------------------------
+
+@export("pe_integ_art_slice")
+pub fn pe_integ_art_slice(mut out: [u8]) -> u32 {
+    let echo_ground = art.Mesh.new()
+    echo_ground.slab(0.0f32, -0.5f32, 0.0f32, 24.0f32, 1.0f32, 14.0f32, art.surface_mat(0x3a424du32, art.MAT_GROUND))
+
+    let echo_gate = art.Mesh.new()
+    let gate_s = art.surface_mat(0x6d7c8eu32, art.MAT_METAL)
+    echo_gate.cuboid(pe_math.Vec3.new(-1.8f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.5f32, 3.0f32, 0.5f32), gate_s)
+    echo_gate.cuboid(pe_math.Vec3.new(1.8f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.5f32, 3.0f32, 0.5f32), gate_s)
+    echo_gate.cuboid(pe_math.Vec3.new(0.0f32, 3.2f32, 0.0f32), pe_math.Vec3.new(4.2f32, 0.5f32, 0.6f32), gate_s)
+
+    let echo_line = art.Mesh.new()
+    echo_line.beam(
+        pe_math.Vec3.new(-6.0f32, 0.04f32, 0.0f32),
+        pe_math.Vec3.new(6.0f32, 0.04f32, 0.0f32),
+        0.18f32,
+        0.06f32,
+        art.surface_mat(0xa4f0ffu32, art.MAT_GLOW),
+    )
+
+    let combined = art.Mesh.new()
+    combined.join(echo_ground)
+    combined.join(echo_gate)
+    combined.join(echo_line)
+    let v_count = combined.verts.len()
+    let i_count = combined.indices.len()
+    let vbytes = Vec.with_capacity<u8>(v_count * art.VERTEX_BYTES)
+    for vi in 0u64..v_count {
+        art.push_vertex_le(mut vbytes, combined.verts[vi])
+    }
+    let shapes_b3 = pe_codec.digest(vbytes.view_of())
+
+    let edge: u32 = 16u32
+    let texels: u64 = edge.to_u64() * edge.to_u64()
+    let color = Vec.with_capacity<u8>(texels * 4u64)
+    let response = Vec.with_capacity<u8>(texels * 4u64)
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            let r = ((x * 15u32 + y * 3u32 + 24u32) & 255u32).to_u8()
+            let g = ((y * 14u32 + x * 5u32 + 40u32) & 255u32).to_u8()
+            let b = (((x ^ y) * 16u32 + 64u32) & 255u32).to_u8()
+            color.push(r); color.push(g); color.push(b); color.push(255u8)
+            response.push(128u8); response.push(128u8); response.push(160u8); response.push(16u8)
+        }
+    }
+    let tile = art.MaterialTile { slot: 1u32, edge, flags: 0u32, color: move color, response: move response }
+    let mlb1_bc7 = art.prepare_material_from_tile(tile, .Bc7, edge)
+    let mlb1_astc = art.prepare_material_from_tile(tile, .Astc4x4, edge)
+    let mlb1_etc2 = art.prepare_material_from_tile(tile, .Etc2Rgba8, edge)
+    let bc7_b3 = pe_codec.digest(mlb1_bc7.view_of())
+
+    let json = "{\"shapeVerts\":${v_count},\"shapeIndices\":${i_count},\"shapesBlake3\":\"${shapes_b3}\",\"bc7Bytes\":${mlb1_bc7.len()},\"astcBytes\":${mlb1_astc.len()},\"etc2Bytes\":${mlb1_etc2.len()},\"mlb1Bc7Blake3\":\"${bc7_b3}\"}"
+    write_str_out(json, mut out)
+}
+
+@export("pe_integ_interface_slice")
+pub fn pe_integ_interface_slice(mut out: [u8]) -> u32 {
+    let .Ok((rep, _quads)) = run_interface_vertical_slice() else { return 0u32 }
+    let json = "{\"quadCount\":${rep.quad_count},\"patchCount\":${rep.patch_count},\"puiBytes\":${rep.pui_bytes},\"drawListBlake3\":\"${rep.draw_list_blake3}\"}"
+    write_str_out(json, mut out)
+}
+
+@export("pe_integ_physics_boxes")
+pub fn pe_integ_physics_boxes(mut out_hex: [u8]) -> u32 {
+    let hex = hex64(world.physics_portable_digest("boxes", 16u64, 60u64))
+    write_str_out(hex, mut out_hex)
+}
+
+@export("pe_integ_ocean_buoyancy")
+pub fn pe_integ_ocean_buoyancy(mut out: [u8]) -> u32 {
+    let .Some((ocean, hworld)) = build_real_ocean_world() else { return 0u32 }
+    let terr = world.Terrain.default()
+    let phys = world.Physics.default()
+
+    let sphere = world.Body.default()
+    sphere.kind = .Dynamic
+    sphere.shape = .Sphere { radius: 0.5f32 }
+    sphere.buoyancy = 2.4f32
+    if phys.insert("buoy_sphere", sphere, [0.0f32, -0.6f32, 0.0f32], world.IDENTITY_QUAT) is .Err(_) { return 0u32 }
+
+    let crate_b = world.Body.default()
+    crate_b.kind = .Dynamic
+    crate_b.shape = .Box { half_extents: [0.6f32, 0.5f32, 0.6f32] }
+    crate_b.buoyancy = 2.0f32
+    if phys.insert("buoy_crate", crate_b, [4.0f32, -0.5f32, -2.0f32], world.IDENTITY_QUAT) is .Err(_) { return 0u32 }
+
+    let dt: f32 = 1.0f32 / 60.0f32
+    for tk in 1u32..31u32 {
+        if (try ocean.step_world(mut hworld, tk, dt, .None)).is_err() { return 0u32 }
+        if phys.step_at_with_water(terr, 2.0f32, tk, ocean) is .Err(_) { return 0u32 }
+    }
+
+    let (ok_s, idx_s) = phys.find_body("buoy_sphere")
+    let (ok_c, idx_c) = phys.find_body("buoy_crate")
+    if !ok_s || !ok_c { return 0u32 }
+    let y_s = phys.entries[idx_s].pose.translation[1u64]
+    let y_c = phys.entries[idx_c].pose.translation[1u64]
+    let phys_hex = hex64(phys.digest_u64())
+    let snap_b = pe_plugin.PluginState.snapshot(ocean)
+    let snap_b3 = pe_codec.digest(snap_b.view_of())
+
+    let json = "{\"coupledPhysicsHex\":\"${phys_hex}\",\"oceanSnapshotBlake3\":\"${snap_b3}\",\"buoySphereY\":${y_s},\"buoyCrateY\":${y_c}}"
+    write_str_out(json, mut out)
+}
+
+@export("pe_integ_echo_switches")
+pub fn pe_integ_echo_switches(mut out: [u8]) -> u32 {
+    let routes_ok: u32 = 0u32
+
+    let arc1 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+    let run1 = match world.Run.new(world.SimState.new(move arc1, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-switches") {
+        .Ok(r) => move r
+        .Err(_) => return 0u32
+    }
+    if run1.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return 0u32 }
+    if run1.input(world.Command.input("m61", 61u32, 0u8, "{}")) is .Err(_) { return 0u32 }
+    if run1.step_n(88u32) is .Err(_) { return 0u32 }
+    let mid_digest = run1.digest()
+    let snap = run1.save_snapshot()
+
+    run1.step_budget = 5u64
+    let budget_failed = run1.step() is .Err(_)
+    let budget_rolled_back = budget_failed && run1.state.tick == 88u32 && run1.digest() == mid_digest
+    run1.step_budget = world.DEFAULT_GAMEPLAY_MAX_STEPS
+
+    let compat_rev2 = world.EchoGame.with_revision(2u32, run1.module.layout_schema)
+    let reload_ok = run1.hot_reload(move compat_rev2) is .Ok(_) && run1.module.revision == 2u32 && run1.digest() == mid_digest
+    let bad_rev3 = world.EchoGame.with_revision(3u32, "echo.state.v2.incompatible")
+    let bad_rejected = run1.hot_reload(move bad_rev3) is .Err(_) && run1.module.revision == 2u32 && run1.digest() == mid_digest
+    let hot_reload_ok = reload_ok && bad_rejected
+
+    let forked = match run1.fork(88u32) { .Ok(f) => move f, .Err(_) => return 0u32 }
+    if forked.input(world.Command.input("esc", 89u32, 0u8, "{\"moveX\":-1}")) is .Err(_) { return 0u32 }
+    if forked.step_n(72u32) is .Err(_) { return 0u32 }
+    let fork_diverged = forked.state.result is .None
+
+    if run1.step_n(72u32) is .Err(_) { return 0u32 }
+    let won = match run1.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
+    let end_tick = run1.state.tick
+    let dhex = hex64(run1.state.digest_u64())
+    let spawns = run1.count_events("entity.spawn")
+    let cancels = run1.count_events("timer.cancelled")
+    if won && end_tick < 160u32 && run1.module.state.open && spawns == 1u64 && cancels == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let restore_d = match run1.restore_snapshot(snap) { .Ok(d) => d, .Err(_) => return 0u32 }
+    if run1.seek(34u32) is .Err(_) { return 0u32 }
+    if run1.step_n(54u32) is .Err(_) { return 0u32 }
+    let snap_seek_fork_ok = fork_diverged && restore_d == mid_digest && run1.digest() == mid_digest
+
+    let arc2 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+    let run2 = match world.Run.new(world.SimState.new(move arc2, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-release-early") {
+        .Ok(r) => move r
+        .Err(_) => return 0u32
+    }
+    if run2.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return 0u32 }
+    if run2.input(world.Command.input("m22", 22u32, 0u8, "{}")) is .Err(_) { return 0u32 }
+    if run2.step_n(145u32) is .Err(_) { return 0u32 }
+    if (run2.state.result is .None) && !run2.module.state.open && run2.count_events("entity.destroy") == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let arc3 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+    let run3 = match world.Run.new(world.SimState.new(move arc3, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-same-switch") {
+        .Ok(r) => move r
+        .Err(_) => return 0u32
+    }
+    if run3.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}")) is .Err(_) { return 0u32 }
+    if run3.input(world.Command.input("m28", 28u32, 0u8, "{}")) is .Err(_) { return 0u32 }
+    if run3.step_n(106u32) is .Err(_) { return 0u32 }
+    if (run3.state.result is .None) && run3.count_events("game.dissolve") == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let arc4 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+    let run4 = match world.Run.new(world.SimState.new(move arc4, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-reuse") {
+        .Ok(r) => move r
+        .Err(_) => return 0u32
+    }
+    if run4.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}")) is .Err(_) { return 0u32 }
+    if run4.input(world.Command.input("m28", 28u32, 0u8, "{}")) is .Err(_) { return 0u32 }
+    if run4.input(world.Command.input("m115", 115u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return 0u32 }
+    if run4.input(world.Command.input("m175", 175u32, 0u8, "{}")) is .Err(_) { return 0u32 }
+    if run4.step_n(220u32) is .Err(_) { return 0u32 }
+    if run4.count_events("entity.spawn") == 2u64 && run4.module.state.stale {
+        routes_ok += 1u32
+    }
+
+    let json = "{\"digestHex\":\"${dhex}\",\"won\":${won},\"endTick\":${end_tick},\"spawns\":${spawns},\"cancels\":${cancels},\"routesPassed\":${routes_ok},\"snapshotSeekForkOk\":${snap_seek_fork_ok},\"budgetRollbackOk\":${budget_rolled_back},\"hotReloadOk\":${hot_reload_ok}}"
+    write_str_out(json, mut out)
+}
+
+/// Wave 3B Parity Export: ALL 15 runtime plugins in topological `SimRegistry` + 5 services + `pe-audio` PCM!
+@export("pe_integ_sim_15_plugins")
+pub fn pe_integ_sim_15_plugins(mut out: [u8]) -> u32 {
+    let .Ok((rep, _sim)) = run_sim_15_plugins_slice() else { return 0u32 }
+    let json = "{\"pluginCount\":${rep.plugin_count},\"servicesVerified\":${rep.services_verified},\"topoOrder\":\"${rep.topo_order_csv}\",\"aggregateBlake3\":\"${rep.aggregate_blake3}\",\"audioPcmBlake3\":\"${rep.audio_pcm_blake3}\",\"audioSamples\":${rep.audio_samples}}"
+    write_str_out(json, mut out)
+}
+
+/// Wave 3A Parity Export: Full `pe_render.FullRenderer` (38,752 B `Frame`, VisBuffer, 5 cascades,
+/// 3D froxels, GI probes, TSR, debug draw, real `interface` UI quads, and 256B readback)!
+@export("pe_integ_full_pipeline")
+pub fn pe_integ_full_pipeline(width: u32, height: u32, mut out: [u8]) -> u32 {
+    let .Ok((_irep, ui_quads)) = run_interface_vertical_slice() else { return 0u32 }
+    let .Ok(d) = run_wave3_full_pipeline_slice(width, height, ui_quads.view_of(), 1u32) else { return 0u32 }
+    let json = "{\"cmdCount\":${d.cmd_count},\"drawCalls\":${d.draw_calls},\"computeDispatches\":${d.compute_dispatches},\"readbackCount\":${d.readback_count},\"frameUniformBlake3\":\"${d.frame_uniform_blake3}\",\"clusterBlake3\":\"${d.cluster_blake3}\",\"cullBlake3\":\"${d.cull_blake3}\",\"cmdStreamBlake3\":\"${d.cmd_stream_blake3}\",\"readbackBlake3\":\"${d.readback_blake3}\"}"
+    write_str_out(json, mut out)
+}
+
+/// Wave 3A/3B Parity Export: Reads the BLAKE3 digest of the active session's last encoded GPU command stream!
+@export("pe_gpu_cmd_stream_blake3")
+pub fn pe_gpu_cmd_stream_blake3(handle: u64, mut out_hex: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    write_str_out(digest_cmd_stream_words(s.device.stream.cmds.view_of()), mut out_hex)
+}
+
+@export("pe_integ_readback_digest")
+pub fn pe_integ_readback_digest(width: u32, height: u32, tick: u32, mut out_hex: [u8]) -> u32 {
+    let .Some(plan) = pe_render.plan_readback(width, height, 4u32, 268435456u64) else { return 0u32 }
+    let tight = pe_render.synthesize_headless_rgba8(width, height, tick)
+    let padded = Vec.filled<u8>(plan.stripe_bytes, 0u8)
+    let ok = gpu.copy_rows(
+        mut padded.items.slice_mut(0u64, plan.stripe_bytes),
+        plan.aligned_bpr.to_u64(),
+        tight.view_of(),
+        plan.tight_bpr.to_u64(),
+        plan.tight_bpr.to_u64(),
+        height,
+    )
+    if !ok { return 0u32 }
+    let .Some(d) = pe_render.digest_padded_readback(plan, padded.view_of()) else { return 0u32 }
+    write_str_out(d.blake3_hex, mut out_hex)
+}
+
+// ---------------------------------------------------------------------------
+// Core `web/player.mjs` Exports (0 Host Imports, 100% Pure Venom)
+// ---------------------------------------------------------------------------
+
+@export("pe_verify_golden_math")
+pub fn pe_verify_golden_math(mut out_hex: [u8]) -> u32 {
+    test_plugin.run_verify_golden_math(mut out_hex)
+}
+
+@export("pe_codec_blake3_hex")
+pub fn pe_codec_blake3_hex(src: [u8], mut out_hex: [u8]) -> u32 {
+    test_plugin.run_codec_blake3_hex(src, mut out_hex)
+}
+
+@export("pe_gpu_open")
+pub fn pe_gpu_open(width: u32, height: u32) -> u64 {
+    open_session_impl(width, height)
+}
+
+@export("pe_gpu_close")
+pub fn pe_gpu_close(handle: u64) -> bool {
+    std.hot.try_box_drop<WebPlayerSession>(handle)
+}
+
+@export("pe_gpu_resize")
+pub fn pe_gpu_resize(handle: u64, width: u32, height: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    s.graph.config.width = width
+    s.graph.config.height = height
+    s.device.width = width
+    s.device.height = height
+    1u32
+}
+
+@export("pe_gpu_frame")
+pub fn pe_gpu_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    step_frame_impl(handle, dt_sec, mut header)
+}
+
+@export("pe_gpu_frame_all36")
+pub fn pe_gpu_frame_all36(handle: u64, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+
+    let res = try pe_gpu_abi.encode_all_36_opcodes_demo(mut s.device)
+    match res {
+        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Err(_) => 0u32
+    }
+}
+
+@export("pe_gpu_read_cmds")
+pub fn pe_gpu_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+@export("pe_gpu_read_payload")
+pub fn pe_gpu_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}
+
+@export("pe_gpu_read_graph_json")
+pub fn pe_gpu_read_graph_json(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    write_str_out(s.graph.describe_json(), mut out)
+}
+
+@export("pe_input_key")
+pub fn pe_input_key(handle: u64, code: [u8], down: u32, mods: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    let key = std.text.from_utf8_lossy(code)
+    if down != 0u32 {
+        s.input.on_key_down(key, mods)
+    } else {
+        s.input.on_key_up(key, mods)
+    }
+    1u32
+}
+
+@export("pe_input_pointer")
+pub fn pe_input_pointer(handle: u64, dx: f32, dy: f32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    s.input.on_pointer_delta(dx, dy)
+    1u32
+}
+
+/// Real `art` GPU block-encoded worker codecs (`MLB1`, `MVP1`, `MBG1`, BC7/ASTC/ETC2)
+@export("pe_prepare_tile")
+pub fn pe_prepare_tile(src: [u8], format: u32, edge: u32, mut out: [u8]) -> i64 {
+    art.prepare_tile_into(src, format, edge, mut out)
+}
+
+@export("pe_prepare_virtual_page")
+pub fn pe_prepare_virtual_page(src: [u8], mask: u32, format: u32, mut out: [u8]) -> i64 {
+    art.prepare_virtual_page_into(src, mask, format, mut out)
+}
+
+@export("pe_prepare_background")
+pub fn pe_prepare_background(src: [u8], mut out: [u8]) -> i64 {
+    art.prepare_background_into(src, mut out)
+}
+
+@export("pe_encode_blocks")
+pub fn pe_encode_blocks(rgba: [u8], format: u32, width: u32, height: u32, mut out: [u8]) -> i64 {
+    art.encode_blocks_into(rgba, format, width, height, mut out)
+}

@@ -1,0 +1,963 @@
+/// Canonical lightmap, SH air probe, and reflection volume asset types (`Light`, `Air`, `Mirror`,
+/// `Sheet`, `Ask`, `Block`, `Left`, `Part`, `Kept`), `rgb9e5ufloat` packing, `@gpu_layout(std430)`
+/// `AirProbeGpu`, and byte-exact `PELIGHT1` / `PBL1` binary codecs.
+/// 1:1 port of `crates/art/src/visual/{light,kept,room}.rs` for `pe-light-baker` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_light_baker
+
+pub const MAGIC_LIGHT: u32 = 0x4c42_5031u32
+pub const MAGIC_KEPT: [u8; 8] = [80u8, 69u8, 76u8, 73u8, 71u8, 72u8, 84u8, 49u8] // "PELIGHT1"
+pub const STEPS: u32 = 16u32
+pub const NOWHERE: u32 = 0xffff_ffffu32
+pub const MAX_EDGE: u32 = 16_384u32
+pub const MAX_PAGES: u32 = 15u32
+pub const PROBE_WORDS: u64 = 16u64
+pub const MAX_PROBES: u64 = 131_072u64
+pub const MOST_VOLUMES: u64 = 42u64
+pub const MAX_REFLECTION_PROBES: u64 = 64u64
+pub const BAKED_LIGHT_FORMAT: str = "baked-light"
+
+// ============================================================================
+// Compile-Time Verified GPU Probe Layout (`light.wgsl::Probe`, 64 B `std430`)
+// ============================================================================
+
+/// Exact 64-byte (`16 x u32`) `std430` air probe record matching renderer `light.wgsl::Probe`:
+/// - `pos_flags`: `[f32::to_bits(x), f32::to_bits(y), f32::to_bits(z), flags]` (`flags & 1 == valid`)
+/// - `sh_l0_l1a`: 4 `u32` words holding L0/L1 SH irradiance packed as 8 × `f16` (`pe_math.Half`)
+/// - `sh_l1b`: 2 `u32` words holding remaining L1 SH coeffs + 2 `u32` words holding +x/+y/+z/-x distances
+/// - `dist_meta`: remaining wall distance `f16` pairs + probe metadata
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct AirProbeGpu {
+    pub pos_flags: simd<u32, 4>
+    pub sh_a: simd<u32, 4>
+    pub sh_b_dist0: simd<u32, 4>
+    pub dist1_pad: simd<u32, 4>
+}
+
+pub fn AirProbeGpu.from_words(w: [u32; 16]) -> AirProbeGpu {
+    AirProbeGpu {
+        pos_flags: std.simd.u32x4.from_array([w[0u64], w[1u64], w[2u64], w[3u64]])
+        sh_a: std.simd.u32x4.from_array([w[4u64], w[5u64], w[6u64], w[7u64]])
+        sh_b_dist0: std.simd.u32x4.from_array([w[8u64], w[9u64], w[10u64], w[11u64]])
+        dist1_pad: std.simd.u32x4.from_array([w[12u64], w[13u64], w[14u64], w[15u64]])
+    }
+}
+
+pub fn AirProbeGpu.to_words(p: AirProbeGpu) -> [u32; 16] {
+    let a = std.simd.u32x4.to_array(p.pos_flags)
+    let b = std.simd.u32x4.to_array(p.sh_a)
+    let c = std.simd.u32x4.to_array(p.sh_b_dist0)
+    let d = std.simd.u32x4.to_array(p.dist1_pad)
+    [
+        a[0u64], a[1u64], a[2u64], a[3u64],
+        b[0u64], b[1u64], b[2u64], b[3u64],
+        c[0u64], c[1u64], c[2u64], c[3u64],
+        d[0u64], d[1u64], d[2u64], d[3u64],
+    ]
+}
+
+// ============================================================================
+// Exact IEEE-754 `rgb9e5ufloat` Packing & Atlas Corner Addressing
+// ============================================================================
+
+@deterministic
+@inline
+priv fn pow2_i32_f32(exp: i32) -> f32 {
+    // Exact power of 2 via IEEE-754 exponent bits (`exp in -126..=127`).
+    let biased = (exp + 127i32).to_u32()
+    std.f32.from_bits(biased << 23u32)
+}
+
+@deterministic
+@inline
+priv fn floor_log2_pos_f32(x: f32) -> i32 {
+    let bits = std.f32.to_bits(x)
+    let exp = ((bits >> 23u32) & 0xffu32).to_i32()
+    exp - 127i32
+}
+
+/// Packs three positive HDR floats into `rgb9e5ufloat` (matching `art::visual::light::pack` 1:1).
+@deterministic
+pub fn pack_rgb9e5(c_in: [f32; 3]) -> u32 {
+    let r0 = if c_in[0u64] > 0.0f32 { pe_math.f32_min(c_in[0u64], 65408.0f32) } else { 0.0f32 }
+    let g0 = if c_in[1u64] > 0.0f32 { pe_math.f32_min(c_in[1u64], 65408.0f32) } else { 0.0f32 }
+    let b0 = if c_in[2u64] > 0.0f32 { pe_math.f32_min(c_in[2u64], 65408.0f32) } else { 0.0f32 }
+    let most = pe_math.f32_max(pe_math.f32_max(r0, g0), b0)
+    let min_pos = pow2_i32_f32(-24i32)
+    if most < min_pos {
+        return 0u32
+    }
+    let fl = floor_log2_pos_f32(most)
+    let e: i32 = (if fl > -16i32 { fl } else { -16i32 }) + 16i32
+    let sc = pow2_i32_f32(e - 24i32)
+    if std.f32.floor(most / sc + 0.5f32) >= 512.0f32 {
+        e += 1i32
+    }
+    let sc2 = pow2_i32_f32(e - 24i32)
+    let rq = std.f32.floor(r0 / sc2 + 0.5f32).to_u32()
+    let gq = std.f32.floor(g0 / sc2 + 0.5f32).to_u32()
+    let bq = std.f32.floor(b0 / sc2 + 0.5f32).to_u32()
+    let rc = if rq > 511u32 { 511u32 } else { rq }
+    let gc = if gq > 511u32 { 511u32 } else { gq }
+    let bc = if bq > 511u32 { 511u32 } else { bq }
+    rc | (gc << 9u32) | (bc << 18u32) | (e.to_u32() << 27u32)
+}
+
+/// Unpacks `rgb9e5ufloat` back to linear RGB (matching `art::visual::light::unpack` 1:1).
+@deterministic
+pub fn unpack_rgb9e5(v: u32) -> [f32; 3] {
+    let e = (v >> 27u32).to_i32()
+    let scale = pow2_i32_f32(e - 24i32)
+    [
+        (v & 511u32).to_f32() * scale,
+        ((v >> 9u32) & 511u32).to_f32() * scale,
+        ((v >> 18u32) & 511u32).to_f32() * scale,
+    ]
+}
+
+/// Encodes `(page, [x, y])` into a non-zero atlas placement word (`page < 15`, `x,y < 16384`).
+@inline
+pub fn encode_place(page: u32, at: [u32; 2]) -> u32 {
+    ((page + 1u32) << 28u32) | (at[1u64] << 14u32) | at[0u64]
+}
+
+/// Decodes a non-zero placement word back to `(page, [x, y])`.
+@inline
+pub fn decode_corner(place: u32) -> (u32, [u32; 2]) {
+    ((place >> 28u32) - 1u32, [place & (MAX_EDGE - 1u32), (place >> 14u32) & (MAX_EDGE - 1u32)])
+}
+
+/// Packs two `f16` values into one `u32` (low 16 = `a`, high 16 = `b`).
+@inline
+pub fn pack_f16x2(a: f32, b: f32) -> u32 {
+    let lo = pe_math.Half.from_f32(a).to_bits().to_u32()
+    let hi = pe_math.Half.from_f32(b).to_bits().to_u32()
+    lo | (hi << 16u32)
+}
+
+/// Unpacks two `f16` values from one `u32`.
+@inline
+pub fn unpack_f16x2(w: u32) -> [f32; 2] {
+    [
+        pe_math.Half.from_bits((w & 0xffffu32).to_u16()).to_f32(),
+        pe_math.Half.from_bits((w >> 16u32).to_u16()).to_f32(),
+    ]
+}
+
+// ============================================================================
+// Binary & JSON Helpers
+// ============================================================================
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@inline pub fn j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+@inline pub fn j_bool(b: bool) -> std.json.Value { .Bool { value: b } }
+@inline pub fn j_u64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+@inline pub fn j_f64(v: f64) -> std.json.Value { std.json.Value.from_f64(v) }
+@inline pub fn j_f32(v: f32) -> std.json.Value { std.json.Value.from_f64(v.to_f64()) }
+
+pub fn j_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0u64..items.len() { b.push(items[i].clone()) }
+    .List { items: b }
+}
+
+pub fn j_u32_arr2(a: [u32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(j_u64(a[0u64].to_u64()))
+    items.push(j_u64(a[1u64].to_u64()))
+    j_list(items)
+}
+
+pub fn j_u32_arr3(a: [u32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(j_u64(a[0u64].to_u64()))
+    items.push(j_u64(a[1u64].to_u64()))
+    items.push(j_u64(a[2u64].to_u64()))
+    j_list(items)
+}
+
+pub fn j_f32_arr3(a: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(j_f32(a[0u64]))
+    items.push(j_f32(a[1u64]))
+    items.push(j_f32(a[2u64]))
+    j_list(items)
+}
+
+pub fn j_f32_arr4(a: [f32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(j_f32(a[0u64]))
+    items.push(j_f32(a[1u64]))
+    items.push(j_f32(a[2u64]))
+    items.push(j_f32(a[3u64]))
+    j_list(items)
+}
+
+pub fn j_f32_arr6(a: [f32; 6]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(6u64)
+    for i in 0u64..6u64 { items.push(j_f32(a[i])) }
+    j_list(items)
+}
+
+pub fn j_read_u32_arr2(v: std.json.Value) -> Option<[u32; 2]> {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { return .None }
+            let a = items.get(0u64).as_u64()?
+            let b = items.get(1u64).as_u64()?
+            .Some([a.to_u32(), b.to_u32()])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_read_u32_arr3(v: std.json.Value) -> Option<[u32; 3]> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { return .None }
+            let a = items.get(0u64).as_u64()?
+            let b = items.get(1u64).as_u64()?
+            let c = items.get(2u64).as_u64()?
+            .Some([a.to_u32(), b.to_u32(), c.to_u32()])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_read_f32_arr3(v: std.json.Value) -> Option<[f32; 3]> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { return .None }
+            let a = items.get(0u64).as_f64()?
+            let b = items.get(1u64).as_f64()?
+            let c = items.get(2u64).as_f64()?
+            .Some([a.to_f32(), b.to_f32(), c.to_f32()])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_read_f32_arr4(v: std.json.Value) -> Option<[f32; 4]> {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { return .None }
+            let a = items.get(0u64).as_f64()?
+            let b = items.get(1u64).as_f64()?
+            let c = items.get(2u64).as_f64()?
+            let d = items.get(3u64).as_f64()?
+            .Some([a.to_f32(), b.to_f32(), c.to_f32(), d.to_f32()])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_read_f32_arr6(v: std.json.Value) -> Option<[f32; 6]> {
+    match v {
+        .List { items } => {
+            if items.len() != 6u64 { return .None }
+            let out: [f32; 6] = [0.0f32; 6]
+            for i in 0u64..6u64 {
+                let x = items.get(i).as_f64()?
+                out[i] = x.to_f32()
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+// ============================================================================
+// `Air`, `Mirror`, `Ask`, `Light`, `Sheet`
+// ============================================================================
+
+/// 3D grid of irradiance probes in the air (`x` first, then `z`, then `y`).
+@derive(Copy, Eq, Show)
+pub struct Air {
+    pub dims: [u32; 3]
+    pub origin: [f32; 3]
+    pub step: [f32; 3]
+}
+
+pub fn Air.default() -> Air {
+    Air { dims: [0u32, 0u32, 0u32], origin: [0.0f32; 3], step: [0.0f32; 3] }
+}
+
+@inline
+pub fn Air.count(a: Air) -> u64 {
+    a.dims[0u64].to_u64() * a.dims[1u64].to_u64() * a.dims[2u64].to_u64()
+}
+
+/// World-space position of probe `i` (x first, then z, then y; matches `Air::place` 1:1).
+@deterministic
+pub fn Air.place(a: Air, i: u64) -> [f32; 3] {
+    let w = a.dims[0u64].to_u64()
+    let d = a.dims[2u64].to_u64()
+    let cx = i % w
+    let cy = i / (w * d)
+    let cz = (i / w) % d
+    [
+        a.origin[0u64] + cx.to_f32() * a.step[0u64],
+        a.origin[1u64] + cy.to_f32() * a.step[1u64],
+        a.origin[2u64] + cz.to_f32() * a.step[2u64],
+    ]
+}
+
+pub fn Air.check(a: Air) fails { pe_plugin.PluginError } {
+    for k in 0u64..3u64 {
+        if a.dims[k] < 2u32 || a.dims[k] > 4096u32 {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "invalid probes of baked light" }
+        }
+        if !std.f32.is_finite(a.origin[k]) || !std.f32.is_finite(a.step[k]) || a.step[k] <= 0.0f32 {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "invalid probes of baked light" }
+        }
+    }
+    if a.count() > MAX_PROBES {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "invalid probes of baked light" }
+    }
+}
+
+pub fn Air.to_json(a: Air) -> std.json.Value {
+    let o = std.json.object()
+    o.push("dims", j_u32_arr3(a.dims))
+    o.push("origin", j_f32_arr3(a.origin))
+    o.push("step", j_f32_arr3(a.step))
+    o.finish()
+}
+
+pub fn Air.from_json(v: std.json.Value) -> Option<Air> {
+    let d = match v.get_view("dims") { .Some(x) => j_read_u32_arr3(x.to_owned())?, .None => return .None }
+    let o = match v.get_view("origin") { .Some(x) => j_read_f32_arr3(x.to_owned())?, .None => return .None }
+    let s = match v.get_view("step") { .Some(x) => j_read_f32_arr3(x.to_owned())?, .None => return .None }
+    .Some(Air { dims: d, origin: o, step: s })
+}
+
+/// Reflection volume cubemap pyramid metadata.
+@derive(Eq)
+pub struct Mirror {
+    pub side: u32
+    pub levels: u32
+    pub captures: Vec<[f32; 3]>
+}
+
+pub fn Mirror.clone_m(m: Mirror) -> Mirror {
+    let caps = Vec.with_capacity<[f32; 3]>(m.captures.len())
+    for i in 0u64..m.captures.len() { caps.push(m.captures[i]) }
+    Mirror { side: m.side, levels: m.levels, captures: move caps }
+}
+
+@inline
+pub fn Mirror.level_texels(m: Mirror, level: u32) -> u64 {
+    let s = (m.side >> level).to_u64()
+    6u64 * s * s
+}
+
+pub fn Mirror.each(m: Mirror) -> u64 {
+    let sum: u64 = 0u64
+    for l in 0u32..m.levels {
+        sum += m.level_texels(l)
+    }
+    sum
+}
+
+pub fn Mirror.texels(m: Mirror) -> u64 {
+    m.each() * m.captures.len()
+}
+
+priv fn is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn ilog2_u32(v: u32) -> u32 {
+    let k: u32 = 0u32
+    let x = v
+    while x > 1u32 {
+        x = x >> 1u32
+        k += 1u32
+    }
+    k
+}
+
+pub fn Mirror.check(m: Mirror) fails { pe_plugin.PluginError } {
+    let side_ok = is_pow2_u32(m.side) && m.side >= 8u32 && m.side <= 1024u32
+        && m.levels >= 1u32 && m.levels <= ilog2_u32(m.side)
+    let cap_ok = m.captures.len() >= 1u64 && m.captures.len() <= MAX_REFLECTION_PROBES
+        && m.texels() <= (1u64 << 28u64)
+    if !(side_ok && cap_ok) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "invalid reflections of baked light" }
+    }
+}
+
+pub fn Mirror.to_json(m: Mirror) -> std.json.Value {
+    let o = std.json.object()
+    o.push("side", j_u64(m.side.to_u64()))
+    o.push("levels", j_u64(m.levels.to_u64()))
+    let caps = Vec.with_capacity<std.json.Value>(m.captures.len())
+    for i in 0u64..m.captures.len() { caps.push(j_f32_arr3(m.captures[i])) }
+    o.push("captures", j_list(caps))
+    o.finish()
+}
+
+pub fn Mirror.from_json(v: std.json.Value) -> Option<Mirror> {
+    let side = match v.get_view("side") { .Some(x) => x.as_u64()?.to_u32(), .None => return .None }
+    let levels = match v.get_view("levels") { .Some(x) => x.as_u64()?.to_u32(), .None => return .None }
+    let caps = Vec.new<[f32; 3]>()
+    match v.get_view("captures") {
+        .Some(cv) => match cv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    caps.push(j_read_f32_arr3(items.get(i))?)
+                }
+            }
+            _ => return .None
+        }
+        .None => return .None
+    }
+    .Some(Mirror { side, levels, captures: move caps })
+}
+
+/// Atlas packing parameters matching `art::visual::room::Ask`.
+@derive(Copy, Eq, Show)
+pub struct Ask {
+    pub texels_per_meter: f32
+    pub margin: u32
+    pub triangles: u32
+    pub edge: u32
+}
+
+pub fn Ask.default() -> Ask {
+    Ask { texels_per_meter: 12.0f32, margin: 2u32, triangles: 65_536u32, edge: 4096u32 }
+}
+
+pub fn Ask.check(a: Ask) fails { pe_plugin.PluginError } {
+    if !(a.texels_per_meter >= 0.05f32 && a.texels_per_meter <= 512.0f32)
+        || !(a.margin >= 1u32 && a.margin <= 16u32)
+        || !(a.edge >= 256u32 && a.edge <= 8192u32)
+        || a.triangles == 0u32
+    {
+        fail pe_plugin.PluginError.ValidationFailed {
+            reason: "baked light takes texelsPerMeter from 0.05 to 512, margin from 1 to 16, edge from 256 to 8192 and at least one triangle"
+        }
+    }
+}
+
+pub fn Ask.to_json(a: Ask) -> std.json.Value {
+    let o = std.json.object()
+    o.push("texelsPerMeter", j_f32(a.texels_per_meter))
+    o.push("margin", j_u64(a.margin.to_u64()))
+    o.push("triangles", j_u64(a.triangles.to_u64()))
+    o.push("edge", j_u64(a.edge.to_u64()))
+    o.finish()
+}
+
+pub fn Ask.from_json(v: std.json.Value) -> Ask {
+    let a = Ask.default()
+    if v.get_view("texelsPerMeter") is .Some(x) { if x.as_f64() is .Some(f) { a.texels_per_meter = f.to_f32() } }
+    if v.get_view("margin") is .Some(x) { if x.as_u64() is .Some(u) { a.margin = u.to_u32() } }
+    if v.get_view("triangles") is .Some(x) { if x.as_u64() is .Some(u) { a.triangles = u.to_u32() } }
+    if v.get_view("edge") is .Some(x) { if x.as_u64() is .Some(u) { a.edge = u.to_u32() } }
+    a
+}
+
+/// Baked light atlas header + resident stream codec (`PBL1`).
+pub struct Light {
+    pub page: u32
+    pub size: [u32; 2]
+    pub pages: u32
+    pub layers: u32
+    pub first: u32
+    pub count: u32
+    pub places: Vec<u32>
+    pub sun: [f32; 4]
+    pub air: Option<Air>
+    pub mirror: Option<Mirror>
+}
+
+pub fn Light.default() -> Light {
+    Light {
+        page: 0u32
+        size: [0u32, 0u32]
+        pages: 0u32
+        layers: 0u32
+        first: 0u32
+        count: 0u32
+        places: Vec.new<u32>()
+        sun: [0.0f32; 4]
+        air: .None
+        mirror: .None
+    }
+}
+
+pub fn Light.texel_count(l: Light) -> u64 {
+    l.size[0u64].to_u64() * l.size[1u64].to_u64() * l.pages.to_u64() * l.layers.to_u64()
+}
+
+pub fn Light.check(l: Light, slots: u64) fails { pe_plugin.PluginError } {
+    let w = l.size[0u64]
+    let h = l.size[1u64]
+    if w > MAX_EDGE || h > MAX_EDGE || l.pages > MAX_PAGES || l.layers > 4u32 || l.places.len() != slots {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "invalid baked light" }
+    }
+    for i in 0u64..l.places.len() {
+        let p = l.places[i]
+        if p != 0u32 {
+            if (p >> 28u32) == 0u32 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "invalid baked light" }
+            }
+            let (pg, at) = decode_corner(p)
+            if pg >= l.pages || at[0u64] >= w || at[1u64] >= h {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "invalid baked light" }
+            }
+        }
+    }
+    if l.air is .Some(a) { a.check()? }
+    if l.mirror is .Some(m) { m.check()? }
+}
+
+pub fn Light.head(l: Light) -> [u32; 8] {
+    let air_n: u32 = match l.air { .Some(a) => a.count().to_u32(), .None => 0u32 }
+    let mir_n: u32 = match l.mirror { .Some(m) => m.texels().to_u32(), .None => 0u32 }
+    [MAGIC_LIGHT, l.count, l.layers, l.size[0u64], l.size[1u64], l.pages, air_n, mir_n]
+}
+
+@derive(Eq, Show)
+pub struct LightSheet {
+    pub coordinates: Vec<u32>
+    pub texels: Vec<u32>
+    pub air: Vec<u32>
+    pub mirror: Vec<u32>
+}
+
+pub fn Light.write_sheet(l: Light, sheet: LightSheet) -> Vec<u8> {
+    let h = l.head()
+    let total_words = 8u64 + sheet.coordinates.len() + sheet.texels.len() + sheet.air.len() + sheet.mirror.len()
+    let out = Vec.with_capacity<u8>(total_words * 4u64)
+    for i in 0u64..8u64 { push_u32_le(mut out, h[i]) }
+    for i in 0u64..sheet.coordinates.len() { push_u32_le(mut out, sheet.coordinates[i]) }
+    for i in 0u64..sheet.texels.len() { push_u32_le(mut out, sheet.texels[i]) }
+    for i in 0u64..sheet.air.len() { push_u32_le(mut out, sheet.air[i]) }
+    for i in 0u64..sheet.mirror.len() { push_u32_le(mut out, sheet.mirror[i]) }
+    out
+}
+
+pub fn Light.read_sheet(l: Light, bytes: [u8]) -> LightSheet fails { pe_plugin.PluginError } {
+    if (bytes.len() % 4u64) != 0u64 {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "the page of baked light does not fit its level" }
+    }
+    let h = l.head()
+    let air_words = h[6u64].to_u64() * PROBE_WORDS
+    let expected_words = 8u64 + l.count.to_u64() + l.texel_count() + air_words + h[7u64].to_u64()
+    if bytes.len() / 4u64 != expected_words {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "the page of baked light does not fit its level" }
+    }
+    for i in 0u64..8u64 {
+        if read_u32_le(bytes, i * 4u64) != h[i] {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "the page of baked light does not fit its level" }
+        }
+    }
+    let off: u64 = 32u64
+    let coords = Vec.with_capacity<u32>(l.count.to_u64())
+    for _i in 0u64..l.count.to_u64() { coords.push(read_u32_le(bytes, off)); off += 4u64 }
+    let tex_n = l.texel_count()
+    let texels = Vec.with_capacity<u32>(tex_n)
+    for _i in 0u64..tex_n { texels.push(read_u32_le(bytes, off)); off += 4u64 }
+    let air = Vec.with_capacity<u32>(air_words)
+    for _i in 0u64..air_words { air.push(read_u32_le(bytes, off)); off += 4u64 }
+    let mir_n = h[7u64].to_u64()
+    let mirror = Vec.with_capacity<u32>(mir_n)
+    for _i in 0u64..mir_n { mirror.push(read_u32_le(bytes, off)); off += 4u64 }
+    LightSheet { coordinates: move coords, texels: move texels, air: move air, mirror: move mirror }
+}
+
+/// Copies one baked part's layers into the full atlas buffer at `place`.
+pub fn Light.put_part(l: Light, mut atlas: Vec<u32>, place: u32, size: [u32; 2], texels: [u32]) {
+    let (page, at) = decode_corner(place)
+    let wide = l.size[0u64].to_u64()
+    let high = l.size[1u64].to_u64()
+    let across = size[0u64].to_u64()
+    let tall = size[1u64].to_u64()
+    for layer in 0u64..l.layers.to_u64() {
+        for y in 0u64..tall {
+            let to = ((page.to_u64() * l.layers.to_u64() + layer) * high + at[1u64].to_u64() + y) * wide + at[0u64].to_u64()
+            let from = (layer * tall + y) * across
+            for x in 0u64..across {
+                atlas[to + x] = texels[from + x]
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Canonical `PELIGHT1` Stored Bake Format (`Kept`, `Part`, `Block`, `Left`)
+// Exact byte-for-byte 4-plane delta-coded + raw deflate codec!
+// ============================================================================
+
+@derive(Eq)
+pub struct Part {
+    pub digest: str
+    pub size: [u32; 2]
+    pub bounds: Option<[f32; 6]>
+}
+
+pub fn Part.clone_p(p: Part) -> Part {
+    Part { digest: p.digest.clone(), size: p.size, bounds: p.bounds }
+}
+
+pub fn Part.to_json(p: Part) -> std.json.Value {
+    let o = std.json.object()
+    o.push("digest", j_str(p.digest))
+    o.push("size", j_u32_arr2(p.size))
+    if p.bounds is .Some(b) { o.push("bounds", j_f32_arr6(b)) }
+    o.finish()
+}
+
+pub fn Part.from_json(v: std.json.Value) -> Option<Part> {
+    let digest = match v.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => return .None }
+    let size = match v.get_view("size") { .Some(x) => j_read_u32_arr2(x.to_owned())?, .None => return .None }
+    let bounds: Option<[f32; 6]> = match v.get_view("bounds") {
+        .Some(b) => if b.is_null() { Option<[f32; 6]>.None } else { j_read_f32_arr6(b.to_owned()) }
+        .None => .None
+    }
+    .Some(Part { digest: move digest, size, bounds })
+}
+
+pub struct Block {
+    pub entity: str
+    pub part: u32
+    pub slot: u32
+    pub place: u32
+    pub size: [u32; 2]
+    pub charts: u32
+    pub texels_per_meter: f32
+    pub digest: str
+}
+
+pub struct Left {
+    pub entity: str
+    pub part: u32
+    pub why: str
+}
+
+/// Stored project bake (`PELIGHT1`) matching `crates/art/src/visual/kept.rs::Kept` 1:1.
+pub struct Kept {
+    pub layers: u32
+    pub sun: [f32; 4]
+    pub around: pe_codec.SortedMap<str>
+    pub blocks: Vec<Part>
+    pub air: Option<Air>
+    pub probes: Vec<u32>
+    pub mirror: Option<Mirror>
+    pub cubes: Vec<u32>
+    pub texels: Vec<u32>
+}
+
+pub fn Kept.default() -> Kept {
+    Kept {
+        layers: 0u32
+        sun: [0.0f32; 4]
+        around: pe_codec.SortedMap.new<str>()
+        blocks: Vec.new<Part>()
+        air: .None
+        probes: Vec.new<u32>()
+        mirror: .None
+        cubes: Vec.new<u32>()
+        texels: Vec.new<u32>()
+    }
+}
+
+pub fn Kept.part_words(k: Kept, size: [u32; 2]) -> u64 {
+    size[0u64].to_u64() * size[1u64].to_u64() * k.layers.to_u64()
+}
+
+pub fn Kept.push(mut k: Kept, digest: str, size: [u32; 2], texels: [u32]) fails { pe_plugin.PluginError } {
+    if texels.len() != k.part_words(size) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "the light of a part has the wrong size" }
+    }
+    k.blocks.push(Part { digest: digest.clone(), size, bounds: .None })
+    for i in 0u64..texels.len() { k.texels.push(texels[i]) }
+}
+
+/// Splits an `rgb9e5` word into 4 smooth byte planes matching `kept.rs::split` bit-for-bit.
+@inline
+priv fn split_rgb9e5(t: u32) -> [u8; 4] {
+    let c0 = t & 511u32
+    let c1 = (t >> 9u32) & 511u32
+    let c2 = (t >> 18u32) & 511u32
+    [
+        (c0 >> 1u32).to_u8(),
+        (c1 >> 1u32).to_u8(),
+        (c2 >> 1u32).to_u8(),
+        ((c0 & 1u32) | ((c1 & 1u32) << 1u32) | ((c2 & 1u32) << 2u32) | ((t >> 27u32) << 3u32)).to_u8(),
+    ]
+}
+
+/// Rejoins 4 smooth byte planes into an `rgb9e5` word matching `kept.rs::join` bit-for-bit.
+@inline
+priv fn join_rgb9e5(b: [u8; 4]) -> u32 {
+    let r = b[0u64].to_u32()
+    let g = b[1u64].to_u32()
+    let bl = b[2u64].to_u32()
+    let rest = b[3u64].to_u32()
+    ((r << 1u32) | (rest & 1u32))
+        | (((g << 1u32) | ((rest >> 1u32) & 1u32)) << 9u32)
+        | (((bl << 1u32) | ((rest >> 2u32) & 1u32)) << 18u32)
+        | ((rest >> 3u32) << 27u32)
+}
+
+@overflow(wrap)
+@inline
+priv fn u8_wrap_sub(a: u8, b: u8) -> u8 { a - b }
+
+@overflow(wrap)
+@inline
+priv fn u8_wrap_add(a: u8, b: u8) -> u8 { a + b }
+
+pub fn Kept.header_json(k: Kept) -> std.json.Value {
+    let o = std.json.object()
+    o.push("layers", j_u64(k.layers.to_u64()))
+    o.push("sun", j_f32_arr4(k.sun))
+    let ar = std.json.object()
+    for i in 0u64..k.around.len() {
+        if k.around.key_at(i) is .Some(key) && k.around.val_at_view(i) is .Some(val) {
+            ar.push(key.to_owned(), j_str(val.to_owned()))
+        }
+    }
+    o.push("around", ar.finish())
+    let bs = Vec.with_capacity<std.json.Value>(k.blocks.len())
+    for i in 0u64..k.blocks.len() { bs.push(k.blocks[i].to_json()) }
+    o.push("blocks", j_list(bs))
+    if k.air is .Some(a) { o.push("air", a.to_json()) }
+    if k.mirror is .Some(m) { o.push("mirror", m.to_json()) }
+    o.finish()
+}
+
+/// Encodes `Kept` into canonical `PELIGHT1` bytes (header JSON + 4-plane delta + raw deflate level 6).
+pub fn Kept.write(k: Kept) -> Vec<u8> {
+    let head_str = k.header_json().encode()
+    let head_bytes: [u8] = head_str
+
+    let total = k.texels.len()
+    let p0 = Vec.with_capacity<u8>(total)
+    let p1 = Vec.with_capacity<u8>(total)
+    let p2 = Vec.with_capacity<u8>(total)
+    let p3 = Vec.with_capacity<u8>(total)
+
+    let at: u64 = 0u64
+    for bi in 0u64..k.blocks.len() {
+        let blk = k.blocks[bi]
+        let row_w = if blk.size[0u64] > 0u32 { blk.size[0u64].to_u64() } else { 1u64 }
+        let rows = blk.size[1u64].to_u64() * k.layers.to_u64()
+        for _r in 0u64..rows {
+            let last: [u8; 4] = [0u8; 4]
+            for _x in 0u64..row_w {
+                let now = split_rgb9e5(k.texels[at])
+                p0.push(u8_wrap_sub(now[0u64], last[0u64]))
+                p1.push(u8_wrap_sub(now[1u64], last[1u64]))
+                p2.push(u8_wrap_sub(now[2u64], last[2u64]))
+                p3.push(u8_wrap_sub(now[3u64], last[3u64]))
+                last = now
+                at += 1u64
+            }
+        }
+    }
+
+    let body = Vec.with_capacity<u8>(total * 4u64 + k.probes.len() * 4u64 + k.cubes.len() * 4u64)
+    for i in 0u64..p0.len() { body.push(p0[i]) }
+    for i in 0u64..p1.len() { body.push(p1[i]) }
+    for i in 0u64..p2.len() { body.push(p2[i]) }
+    for i in 0u64..p3.len() { body.push(p3[i]) }
+
+    // Byte-interleaved probes: each byte k of every probe together
+    let probe_cnt = k.probes.len() / PROBE_WORDS
+    for byte_k in 0u64..(PROBE_WORDS * 4u64) {
+        let word_idx = byte_k / 4u64
+        let shift = ((byte_k % 4u64) * 8u64).to_u32()
+        for pi in 0u64..probe_cnt {
+            let w = k.probes[pi * PROBE_WORDS + word_idx]
+            body.push(((w >> shift) & 0xffu32).to_u8())
+        }
+    }
+
+    // 4-plane delta-coded reflection cubemap texels
+    for plane in 0u64..4u64 {
+        let last: u8 = 0u8
+        for ci in 0u64..k.cubes.len() {
+            let now = split_rgb9e5(k.cubes[ci])[plane]
+            body.push(u8_wrap_sub(now, last))
+            last = now
+        }
+    }
+
+    let compressed = std.compress.deflate.deflate_level(body.view_of(), 6u8)
+    let out = Vec.with_capacity<u8>(12u64 + head_bytes.len() + compressed.len())
+    for i in 0u64..8u64 { out.push(MAGIC_KEPT[i]) }
+    push_u32_le(mut out, head_bytes.len().to_u32())
+    for i in 0u64..head_bytes.len() { out.push(head_bytes[i]) }
+    for i in 0u64..compressed.len() { out.push(compressed[i]) }
+    out
+}
+
+priv fn parse_kept_head(bytes: [u8]) -> (Kept, u64) fails { pe_plugin.PluginError } {
+    if bytes.len() < 12u64 {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "this is no baked light, or of another version" }
+    }
+    for i in 0u64..8u64 {
+        if bytes[i] != MAGIC_KEPT[i] {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "this is no baked light, or of another version" }
+        }
+    }
+    let hlen = read_u32_le(bytes, 8u64).to_u64()
+    if bytes.len() - 12u64 < hlen {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "this is no baked light, or of another version" }
+    }
+    let hvec = Vec.with_capacity<u8>(hlen)
+    for i in 0u64..hlen { hvec.push(bytes[12u64 + i]) }
+    let hstr = std.text.from_utf8(hvec) catch {
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "this is no baked light, or of another version" }
+    }
+    let hv = std.json.Value.parse(hstr) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.RestoreFailed { reason: "this is no baked light, or of another version" }
+    }
+    let out = Kept.default()
+    out.layers = match hv.get_view("layers") {
+        .Some(v) => match v.as_u64() { .Some(n) => n.to_u32(), .None => 0u32 }
+        .None => 0u32
+    }
+    if hv.get_view("sun") is .Some(sv) {
+        if j_read_f32_arr4(sv.to_owned()) is .Some(s) { out.sun = s }
+    }
+    if hv.get_view("around") is .Some(av) {
+        if av is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if values[i] is .Str { value } {
+                    let _ = out.around.insert(keys[i].clone(), value.clone())
+                }
+            }
+        }
+    }
+    if hv.get_view("blocks") is .Some(bv) {
+        if bv is .List { items } {
+            for i in 0u64..items.len() {
+                let .Some(part) = Part.from_json(items.get(i)) else {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+                }
+                out.blocks.push(move part)
+            }
+        }
+    }
+    if hv.get_view("air") is .Some(airv) {
+        if !airv.is_null() {
+            let .Some(a) = Air.from_json(airv.to_owned()) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+            }
+            out.air = .Some(a)
+        }
+    }
+    if hv.get_view("mirror") is .Some(mirv) {
+        if !mirv.is_null() {
+            let .Some(m) = Mirror.from_json(mirv.to_owned()) else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+            }
+            out.mirror = .Some(move m)
+        }
+    }
+    (move out, 12u64 + hlen)
+}
+
+pub fn Kept.describe(bytes: [u8]) -> Kept fails { pe_plugin.PluginError } {
+    let (out, _body_off) = parse_kept_head(bytes)?
+    out
+}
+
+pub fn Kept.read(bytes: [u8]) -> Kept fails { pe_plugin.PluginError } {
+    let (out, body_off) = parse_kept_head(bytes)?
+    if out.layers != 2u32 && out.layers != 4u32 {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+    }
+    let total: u64 = 0u64
+    for i in 0u64..out.blocks.len() {
+        let s = out.blocks[i].size
+        if s[0u64] < 1u32 || s[0u64] > MAX_EDGE || s[1u64] < 1u32 || s[1u64] > MAX_EDGE {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+        }
+        let w = out.part_words(s)
+        if total > (1u64 << 30u64) - w {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+        }
+        total += w
+    }
+    if out.air is .Some(a) { a.check()? }
+    if out.mirror is .Some(m) { m.check()? }
+
+    let probes: u64 = match out.air { .Some(a) => a.count(), .None => 0u64 }
+    let cubes: u64 = match out.mirror { .Some(m) => m.texels(), .None => 0u64 }
+    let expected_size = total * 4u64 + probes * PROBE_WORDS * 4u64 + cubes * 4u64
+
+    let body = bytes[body_off..bytes.len()]
+    let planes = std.compress.deflate.inflate_raw(body, expected_size) catch {
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+    }
+    if planes.len() != expected_size {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "this baked light is damaged" }
+    }
+
+    let texels = Vec.with_capacity<u32>(total)
+    for bi in 0u64..out.blocks.len() {
+        let b = out.blocks[bi]
+        let rows = b.size[1u64].to_u64() * out.layers.to_u64()
+        for _r in 0u64..rows {
+            let last: [u8; 4] = [0u8; 4]
+            for _x in 0u64..b.size[0u64].to_u64() {
+                let at = texels.len()
+                last[0u64] = u8_wrap_add(last[0u64], planes[at])
+                last[1u64] = u8_wrap_add(last[1u64], planes[total + at])
+                last[2u64] = u8_wrap_add(last[2u64], planes[total * 2u64 + at])
+                last[3u64] = u8_wrap_add(last[3u64], planes[total * 3u64 + at])
+                texels.push(join_rgb9e5(last))
+            }
+        }
+    }
+    out.texels = move texels
+
+    let probe_base = total * 4u64
+    let probe_out = Vec.with_capacity<u32>(probes * PROBE_WORDS)
+    for i in 0u64..(probes * PROBE_WORDS) {
+        let w_idx = i % PROBE_WORDS
+        let p_idx = i / PROBE_WORDS
+        let b0 = planes[probe_base + (w_idx * 4u64 + 0u64) * probes + p_idx].to_u32()
+        let b1 = planes[probe_base + (w_idx * 4u64 + 1u64) * probes + p_idx].to_u32()
+        let b2 = planes[probe_base + (w_idx * 4u64 + 2u64) * probes + p_idx].to_u32()
+        let b3 = planes[probe_base + (w_idx * 4u64 + 3u64) * probes + p_idx].to_u32()
+        probe_out.push(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+    }
+    out.probes = move probe_out
+
+    let cube_base = probe_base + probes * PROBE_WORDS * 4u64
+    let cube_out = Vec.with_capacity<u32>(cubes)
+    let clast: [u8; 4] = [0u8; 4]
+    for ci in 0u64..cubes {
+        clast[0u64] = u8_wrap_add(clast[0u64], planes[cube_base + ci])
+        clast[1u64] = u8_wrap_add(clast[1u64], planes[cube_base + cubes + ci])
+        clast[2u64] = u8_wrap_add(clast[2u64], planes[cube_base + cubes * 2u64 + ci])
+        clast[3u64] = u8_wrap_add(clast[3u64], planes[cube_base + cubes * 3u64 + ci])
+        cube_out.push(join_rgb9e5(clast))
+    }
+    out.cubes = move cube_out
+    out
+}

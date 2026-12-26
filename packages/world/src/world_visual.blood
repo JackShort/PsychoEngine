@@ -1,0 +1,1177 @@
+/// Pure-Venom character visual presentation, hierarchical bone kinematics, C² quintic
+/// inertialization, 2-bone & FABRIK IK, look-at/bone constraints, animation state graphs
+/// & fade history, locomotion & motion matching, foot-plant supports, ragdoll pose bridge,
+/// material overrides, pieces, and placement anchors.
+///
+/// 1:1 parity port of `crates/world/src/visual/{animation,bones,evaluator/*,fades,film,
+/// graph/*,joints,locomotion,matching,material_override,pieces,placement,ragdoll,supports}.rs`
+/// (`f51dca77f`). Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, `@deterministic`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Visual & Animation Constants (`visual.rs`, `animation.rs`, `graph.rs`, `locomotion.rs`)
+// ---------------------------------------------------------------------------
+
+pub const VISUAL_MAX_CLIP_NAME: u64 = 512u64
+pub const VISUAL_MAX_SORT_OFFSET: f32 = 10_000.0f32
+pub const VISUAL_MORPH_LIMIT: f32 = 32.0f32
+pub const VISUAL_MAX_LAYERS: u64 = 64u64
+pub const VISUAL_MAX_LOOK_TARGETS: u64 = 64u64
+pub const VISUAL_MAX_IK_CHAINS: u64 = 64u64
+pub const VISUAL_MAX_MORPH_CONTROLS: u64 = 2048u64
+pub const VISUAL_MAX_FBIK_EFFECTORS: u64 = 128u64
+pub const VISUAL_MAX_BONE_LIMITS: u64 = 1024u64
+pub const VISUAL_MAX_CONSTRAINTS: u64 = 256u64
+pub const VISUAL_MAX_PRIOR_FADES: u64 = 32u64
+pub const VISUAL_MAX_MATERIAL_OVERRIDES: u64 = 256u64
+pub const VISUAL_MAX_MATERIAL_SLOT_LEN: u64 = 256u64
+pub const VISUAL_MAX_RAGDOLL_BONES: u64 = 1024u64
+pub const VISUAL_MAX_MOTION_SAMPLES: u64 = 262_144u64
+pub const VISUAL_MOTION_HORIZONS: [f32; 3] = [0.2f32, 0.4f32, 0.7f32]
+pub const VISUAL_MAX_LIN_VEL: f32 = 200.0f32
+pub const VISUAL_MAX_ANG_VEL: f32 = 40.0f32
+pub const VISUAL_PLANT_SETTLE: f32 = 0.70710678f32 // 1 / sqrt(2)
+
+// ---------------------------------------------------------------------------
+// Bones, Skeleton Forward Kinematics & Film Pose (`bones/asset.rs`, `film.rs`, `joints.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct BoneTrs {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn BoneTrs.identity() -> BoneTrs {
+    BoneTrs {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: IDENTITY_QUAT
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+@deterministic
+pub fn BoneTrs.to_mat4(b: BoneTrs) -> pe_math.Mat4 {
+    let t = pe_math.Vec3.new(b.translation[0u64], b.translation[1u64], b.translation[2u64])
+    let q = pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64]).normalize()
+    let s = pe_math.Vec3.new(b.scale[0u64], b.scale[1u64], b.scale[2u64])
+    pe_math.Mat4.from_scale_rotation_translation(s, q, t)
+}
+
+@deterministic
+pub fn BoneTrs.lerp(a: BoneTrs, b: BoneTrs, alpha: f32) -> BoneTrs {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let qa = pe_math.Quat.from_xyzw(a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64]).normalize()
+    let qb = pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64]).normalize()
+    let qr = qa.slerp(qb, t)
+    BoneTrs {
+        translation: [
+            a.translation[0u64] + (b.translation[0u64] - a.translation[0u64]) * t,
+            a.translation[1u64] + (b.translation[1u64] - a.translation[1u64]) * t,
+            a.translation[2u64] + (b.translation[2u64] - a.translation[2u64]) * t,
+        ]
+        rotation: [qr.x, qr.y, qr.z, qr.w]
+        scale: [
+            a.scale[0u64] + (b.scale[0u64] - a.scale[0u64]) * t,
+            a.scale[1u64] + (b.scale[1u64] - a.scale[1u64]) * t,
+            a.scale[2u64] + (b.scale[2u64] - a.scale[2u64]) * t,
+        ]
+    }
+}
+
+pub struct SkeletonNode {
+    pub name: str
+    pub parent: i32
+    pub bind_local: BoneTrs
+    pub inv_bind: pe_math.Mat4
+}
+
+pub struct SkeletonRig {
+    pub nodes: Vec<SkeletonNode>
+}
+
+pub fn SkeletonRig.new() -> SkeletonRig {
+    SkeletonRig { nodes: Vec.new<SkeletonNode>() }
+}
+
+pub fn SkeletonRig.add_node(mut rig: SkeletonRig, name: str, parent: i32, bind_local: BoneTrs) -> u32 {
+    let idx = rig.nodes.len().to_u32()
+    rig.nodes.push(SkeletonNode {
+        name: name.clone()
+        parent: parent
+        bind_local: bind_local
+        inv_bind: pe_math.Mat4.identity()
+    })
+    idx
+}
+
+/// Evaluates world-space bone matrices in topological parent-before-child order.
+@deterministic
+pub fn SkeletonRig.evaluate_world_matrices(rig: SkeletonRig, local_poses: [BoneTrs]) -> Vec<pe_math.Mat4> {
+    let n = rig.nodes.len()
+    let out = Vec.filled<pe_math.Mat4>(n, pe_math.Mat4.identity())
+    for i in 0u64..n {
+        let local_m = if i < local_poses.len() { local_poses[i].to_mat4() } else { rig.nodes[i].bind_local.to_mat4() }
+        let p = rig.nodes[i].parent
+        if p >= 0i32 && p.to_u64() < i {
+            out[i] = out[p.to_u64()].mul_mat4(local_m)
+        } else {
+            out[i] = local_m
+        }
+    }
+    out
+}
+
+/// Exact affine 4x4 inverse of a TRS `Mat4` (handles rotation, translation, and non-uniform scale).
+priv fn mat4_affine_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let m3 = pe_math.Mat3.from_cols(m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+    let inv3 = m3.inverse()
+    let t = m.w_axis.truncate()
+    let nt = inv3.mul_vec3(t).neg()
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(inv3.x_axis.x, inv3.x_axis.y, inv3.x_axis.z, 0.0f32)
+        y_axis: pe_math.Vec4.new(inv3.y_axis.x, inv3.y_axis.y, inv3.y_axis.z, 0.0f32)
+        z_axis: pe_math.Vec4.new(inv3.z_axis.x, inv3.z_axis.y, inv3.z_axis.z, 0.0f32)
+        w_axis: pe_math.Vec4.new(nt.x, nt.y, nt.z, 1.0f32)
+    }
+}
+
+/// Computes inverse-bind matrices from bind pose and stores them on the rig.
+@deterministic
+pub fn SkeletonRig.bake_inverse_binds(mut rig: SkeletonRig) {
+    let binds = Vec.with_capacity<BoneTrs>(rig.nodes.len())
+    for i in 0u64..rig.nodes.len() { binds.push(rig.nodes[i].bind_local) }
+    let world_m = rig.evaluate_world_matrices(binds.view_of())
+    for i in 0u64..rig.nodes.len() {
+        rig.nodes[i].inv_bind = mat4_affine_inverse(world_m[i])
+    }
+}
+
+/// Computes GPU skinning palette (`world[i] * inv_bind[i]`) for a posed skeleton.
+@deterministic
+pub fn SkeletonRig.skin_palette(rig: SkeletonRig, local_poses: [BoneTrs]) -> Vec<pe_math.Mat4> {
+    let world_m = rig.evaluate_world_matrices(local_poses)
+    let out = Vec.with_capacity<pe_math.Mat4>(world_m.len())
+    for i in 0u64..world_m.len() {
+        out.push(world_m[i].mul_mat4(rig.nodes[i].inv_bind))
+    }
+    out
+}
+
+/// Film-recorded pose sample (`visual/film.rs`).
+pub struct FilmPose {
+    pub tick: u32
+    pub joints: Vec<BoneTrs>
+    pub morph_weights: Vec<f32>
+}
+
+@deterministic
+pub fn FilmPose.validate(pose: FilmPose) -> Result<(), str> {
+    if pose.joints.len() > VISUAL_MAX_RAGDOLL_BONES {
+        return .Err("film pose exceeds MAX_BONES")
+    }
+    if pose.morph_weights.len() > VISUAL_MAX_MORPH_CONTROLS {
+        return .Err("film pose exceeds MAX_MORPH_CONTROLS")
+    }
+    for i in 0u64..pose.morph_weights.len() {
+        let w = pose.morph_weights[i]
+        if !std.f32.is_finite(w) || std.f32.abs(w) > VISUAL_MORPH_LIMIT {
+            return .Err("morph weight out of range")
+        }
+    }
+    .Ok(())
+}
+
+/// Blends two consecutive tick `FilmPose`s at subframe `alpha` (`visual/joints.rs`).
+@deterministic
+pub fn blend_film_poses(prev: FilmPose, cur: FilmPose, alpha: f32) -> FilmPose {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let n = if prev.joints.len() < cur.joints.len() { prev.joints.len() } else { cur.joints.len() }
+    let joints = Vec.with_capacity<BoneTrs>(n)
+    for i in 0u64..n {
+        joints.push(BoneTrs.lerp(prev.joints[i], cur.joints[i], t))
+    }
+    let m = if prev.morph_weights.len() < cur.morph_weights.len() { prev.morph_weights.len() } else { cur.morph_weights.len() }
+    let morphs = Vec.with_capacity<f32>(m)
+    for i in 0u64..m {
+        morphs.push(prev.morph_weights[i] + (cur.morph_weights[i] - prev.morph_weights[i]) * t)
+    }
+    FilmPose { tick: cur.tick, joints: move joints, morph_weights: move morphs }
+}
+
+// ---------------------------------------------------------------------------
+// C² Quintic Inertialization (`visual/evaluator/inertialize.rs`)
+// ---------------------------------------------------------------------------
+
+@inline
+@deterministic
+pub fn visual_quat_axis_angle(axis: pe_math.Vec3, angle: f32) -> pe_math.Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5f32)
+    pe_math.Quat.from_xyzw(axis.x * s, axis.y * s, axis.z * s, c)
+}
+
+/// Exponential map from 3D rotation vector `axis * angle` to unit quaternion.
+@inline
+@deterministic
+pub fn visual_quat_exp(v: pe_math.Vec3) -> pe_math.Quat {
+    let angle = v.length()
+    if angle < 1e-7f32 { return pe_math.Quat.identity() }
+    visual_quat_axis_angle(v.scale(1.0f32 / angle), angle)
+}
+
+/// Logarithmic map from unit quaternion to shortest-arc 3D rotation vector.
+@inline
+@deterministic
+pub fn visual_quat_log(q0: pe_math.Quat) -> pe_math.Vec3 {
+    let q = if q0.w < 0.0f32 { pe_math.Quat.from_xyzw(-q0.x, -q0.y, -q0.z, -q0.w) } else { q0 }
+    let v = pe_math.Vec3.new(q.x, q.y, q.z)
+    let sin_half = v.length()
+    if sin_half < 1e-7f32 { return pe_math.Vec3.zero() }
+    let angle = 2.0f32 * std.f32.atan2(sin_half, q.w)
+    v.scale(angle / sin_half)
+}
+
+/// Exact C² quintic decay `(x(t), x'(t))` from initial offset `x0` and velocity `v0`
+/// over `duration`, matching `visual/evaluator/inertialize.rs::quintic_decay` bit-for-bit!
+@inline
+@deterministic
+pub fn quintic_decay(x0: f32, v0: f32, elapsed: f32, duration: f32) -> (f32, f32) {
+    if !(duration > 1e-7f32) || (x0 == 0.0f32 && v0 == 0.0f32) {
+        return (0.0f32, 0.0f32)
+    }
+    let t = pe_math.f32_max(elapsed, 0.0f32)
+    let t1 = if x0 * v0 < 0.0f32 {
+        pe_math.f32_min(duration, pe_math.f32_max(-2.5f32 * x0 / v0, 1e-5f32))
+    } else {
+        duration
+    }
+    if t >= t1 { return (0.0f32, 0.0f32) }
+    let u = t / t1
+    let om = 1.0f32 - u
+    let om2 = om * om
+    let om3 = om2 * om
+    let vt = v0 * t1
+    let c0 = x0
+    let c1 = 3.0f32 * x0 + vt
+    let c2 = 6.0f32 * x0 + 3.0f32 * vt
+    let poly = c0 + u * (c1 + u * c2)
+    let x = om3 * poly
+    let dpoly = c1 + 2.0f32 * c2 * u
+    let dx_du = -3.0f32 * om2 * poly + om3 * dpoly
+    (x, dx_du / t1)
+}
+
+pub struct NodeInertialOffset {
+    pub pos: pe_math.Vec3
+    pub pos_vel: pe_math.Vec3
+    pub rot: pe_math.Vec3
+    pub rot_vel: pe_math.Vec3
+    pub scale: pe_math.Vec3
+    pub scale_vel: pe_math.Vec3
+}
+
+/// Captures cut-boundary pose & velocity offsets between outgoing (`from`) and incoming (`to`) poses.
+@deterministic
+pub fn capture_inertial_offset(
+    from_pose: BoneTrs,
+    from_vel_pos: pe_math.Vec3,
+    from_vel_ang: pe_math.Vec3,
+    to_pose: BoneTrs,
+    to_vel_pos: pe_math.Vec3,
+    to_vel_ang: pe_math.Vec3,
+) -> NodeInertialOffset {
+    let fp = pe_math.Vec3.new(from_pose.translation[0u64], from_pose.translation[1u64], from_pose.translation[2u64])
+    let tp = pe_math.Vec3.new(to_pose.translation[0u64], to_pose.translation[1u64], to_pose.translation[2u64])
+    let fq = pe_math.Quat.from_xyzw(from_pose.rotation[0u64], from_pose.rotation[1u64], from_pose.rotation[2u64], from_pose.rotation[3u64]).normalize()
+    let tq = pe_math.Quat.from_xyzw(to_pose.rotation[0u64], to_pose.rotation[1u64], to_pose.rotation[2u64], to_pose.rotation[3u64]).normalize()
+    let q_rel = fq.mul_quat(tq.conjugate())
+    let fs = pe_math.Vec3.new(from_pose.scale[0u64], from_pose.scale[1u64], from_pose.scale[2u64])
+    let ts = pe_math.Vec3.new(to_pose.scale[0u64], to_pose.scale[1u64], to_pose.scale[2u64])
+
+    let pv = from_vel_pos.sub(to_vel_pos)
+    let av = from_vel_ang.sub(to_vel_ang)
+    let clamp_v = |v: pe_math.Vec3, lim: f32| -> pe_math.Vec3 {
+        let len = v.length()
+        if len > lim { v.scale(lim / len) } else { v }
+    }
+    NodeInertialOffset {
+        pos: fp.sub(tp)
+        pos_vel: clamp_v(pv, VISUAL_MAX_LIN_VEL)
+        rot: visual_quat_log(q_rel)
+        rot_vel: clamp_v(av, VISUAL_MAX_ANG_VEL)
+        scale: fs.sub(ts)
+        scale_vel: pe_math.Vec3.zero()
+    }
+}
+
+/// Applies C² quintic inertialized offset decay onto destination `target` at `elapsed` seconds.
+@deterministic
+pub fn apply_inertial_offset(target: BoneTrs, off: NodeInertialOffset, elapsed: f32, duration: f32) -> BoneTrs {
+    let (dx, _) = quintic_decay(off.pos.x, off.pos_vel.x, elapsed, duration)
+    let (dy, _) = quintic_decay(off.pos.y, off.pos_vel.y, elapsed, duration)
+    let (dz, _) = quintic_decay(off.pos.z, off.pos_vel.z, elapsed, duration)
+    let (rx, _) = quintic_decay(off.rot.x, off.rot_vel.x, elapsed, duration)
+    let (ry, _) = quintic_decay(off.rot.y, off.rot_vel.y, elapsed, duration)
+    let (rz, _) = quintic_decay(off.rot.z, off.rot_vel.z, elapsed, duration)
+    let (sx, _) = quintic_decay(off.scale.x, off.scale_vel.x, elapsed, duration)
+    let (sy, _) = quintic_decay(off.scale.y, off.scale_vel.y, elapsed, duration)
+    let (sz, _) = quintic_decay(off.scale.z, off.scale_vel.z, elapsed, duration)
+
+    let dq = visual_quat_exp(pe_math.Vec3.new(rx, ry, rz))
+    let tq = pe_math.Quat.from_xyzw(target.rotation[0u64], target.rotation[1u64], target.rotation[2u64], target.rotation[3u64]).normalize()
+    let rq = dq.mul_quat(tq).normalize()
+    BoneTrs {
+        translation: [target.translation[0u64] + dx, target.translation[1u64] + dy, target.translation[2u64] + dz]
+        rotation: [rq.x, rq.y, rq.z, rq.w]
+        scale: [target.scale[0u64] + sx, target.scale[1u64] + sy, target.scale[2u64] + sz]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2-Bone IK, Iterative FABRIK FBIK & Aim/Limit Constraints (`evaluator/{fbik,constraints}.rs`)
+// ---------------------------------------------------------------------------
+
+/// Analytic 2-bone limb IK solver (root -> mid -> tip toward `target` with `pole` bend hint).
+/// Returns `(solved_mid, solved_tip)`.
+@deterministic
+pub fn solve_two_bone_ik(
+    root: pe_math.Vec3,
+    mid: pe_math.Vec3,
+    tip: pe_math.Vec3,
+    target: pe_math.Vec3,
+    pole: pe_math.Vec3,
+) -> (pe_math.Vec3, pe_math.Vec3) {
+    let l1 = pe_math.f32_max(mid.sub(root).length(), 1e-4f32)
+    let l2 = pe_math.f32_max(tip.sub(mid).length(), 1e-4f32)
+    let to_t = target.sub(root)
+    let dist_raw = to_t.length()
+    let dir = if dist_raw > 1e-5f32 { to_t.scale(1.0f32 / dist_raw) } else { pe_math.Vec3.unit_z() }
+    let min_d = std.f32.abs(l1 - l2) + 1e-4f32
+    let max_d = (l1 + l2) - 1e-4f32
+    let d = pe_math.f32_clamp(dist_raw, min_d, max_d)
+
+    // Law of cosines for angle at root between target axis and upper bone
+    let cos_a = pe_math.f32_clamp((l1 * l1 + d * d - l2 * l2) / (2.0f32 * l1 * d), -1.0f32, 1.0f32)
+    let sin_a = std.f32.sqrt(pe_math.f32_max(1.0f32 - cos_a * cos_a, 0.0f32))
+
+    // Orthonormal bend direction projected from `pole - root` perpendicular to `dir`
+    let pole_vec = pole.sub(root)
+    let bend_raw = pole_vec.sub(dir.scale(pole_vec.dot(dir)))
+    let bend_dir = if bend_raw.length_squared() > 1e-8f32 {
+        bend_raw.normalize()
+    } else {
+        let alt = if std.f32.abs(dir.y) < 0.9f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+        alt.sub(dir.scale(alt.dot(dir))).normalize()
+    }
+    let solved_mid = root.add(dir.scale(l1 * cos_a)).add(bend_dir.scale(l1 * sin_a))
+    let solved_tip = root.add(dir.scale(d))
+    (solved_mid, solved_tip)
+}
+
+/// Iterative Forward-And-Backward Reaching Inverse Kinematics (`visual/evaluator/fbik.rs`).
+@deterministic
+pub fn solve_fabrik(positions: [pe_math.Vec3], target: pe_math.Vec3, iterations: u32, tolerance: f32) -> Vec<pe_math.Vec3> {
+    let n = positions.len()
+    let out = Vec.with_capacity<pe_math.Vec3>(n)
+    for i in 0u64..n { out.push(positions[i]) }
+    if n < 2u64 { return out }
+
+    let lengths = Vec.with_capacity<f32>(n - 1u64)
+    let total_len: f32 = 0.0f32
+    for i in 0u64..(n - 1u64) {
+        let l = out[i + 1u64].sub(out[i]).length()
+        lengths.push(l)
+        total_len += l
+    }
+    let root = out[0u64]
+    let to_target = target.sub(root)
+    let dist = to_target.length()
+    if dist >= total_len {
+        let dir = if dist > 1e-6f32 { to_target.scale(1.0f32 / dist) } else { pe_math.Vec3.unit_y() }
+        for i in 0u64..(n - 1u64) {
+            out[i + 1u64] = out[i].add(dir.scale(lengths[i]))
+        }
+        return out
+    }
+
+    for _ in 0u32..iterations {
+        if out[n - 1u64].sub(target).length() <= tolerance { break }
+        // Backward pass: pin end effector to target
+        out[n - 1u64] = target
+        let k = n - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            let seg = out[k].sub(out[k + 1u64])
+            let d = pe_math.f32_max(seg.length(), 1e-6f32)
+            out[k] = out[k + 1u64].add(seg.scale(lengths[k] / d))
+        }
+        // Forward pass: re-pin root
+        out[0u64] = root
+        for i in 0u64..(n - 1u64) {
+            let seg = out[i + 1u64].sub(out[i])
+            let d = pe_math.f32_max(seg.length(), 1e-6f32)
+            out[i + 1u64] = out[i].add(seg.scale(lengths[i] / d))
+        }
+    }
+    out
+}
+
+/// Clamps a local bone rotation quaternion inside a symmetric cone `max_angle_rad` (`constraints.rs`).
+@deterministic
+pub fn clamp_bone_cone(q: pe_math.Quat, max_angle_rad: f32) -> pe_math.Quat {
+    let rv = visual_quat_log(q.normalize())
+    let ang = rv.length()
+    if ang <= max_angle_rad || ang < 1e-7f32 {
+        q.normalize()
+    } else {
+        visual_quat_exp(rv.scale(max_angle_rad / ang))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fade History & Animation State Graph (`visual/fades.rs`, `visual/graph.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct AnimTransition {
+    pub clip: Option<str>
+    pub seconds: f32
+    pub rate: f32
+    pub elapsed: f32
+    pub duration: f32
+}
+
+@deterministic
+pub fn AnimTransition.weight(tr: AnimTransition) -> f32 {
+    if tr.duration <= 1e-6f32 { 1.0f32 } else { pe_math.f32_clamp(tr.elapsed / tr.duration, 0.0f32, 1.0f32) }
+}
+
+@deterministic
+pub fn AnimTransition.step(mut tr: AnimTransition, dt: f32) {
+    tr.seconds += dt * tr.rate
+    tr.elapsed += dt
+}
+
+pub struct FadeSource {
+    pub clip: AnimTransition
+    pub looping: Option<bool>
+    pub retain: f32
+}
+
+@deterministic
+pub fn FadeSource.weight(src: FadeSource) -> f32 {
+    let t = src.clip.weight()
+    if src.retain == 1.0f32 { t } else { 1.0f32 - (1.0f32 - t) * src.retain }
+}
+
+pub struct FadeHistory {
+    pub sources: Vec<FadeSource>
+}
+
+pub fn FadeHistory.new() -> FadeHistory {
+    FadeHistory { sources: Vec.new<FadeSource>() }
+}
+
+/// Pushes a superseded transition into bounded prior fade history (<= 32), compacting oldest if full.
+@deterministic
+pub fn FadeHistory.push_source(mut fh: FadeHistory, move src: FadeSource) {
+    if fh.sources.len() >= VISUAL_MAX_PRIOR_FADES {
+        let next = Vec.with_capacity<FadeSource>(VISUAL_MAX_PRIOR_FADES)
+        for i in 1u64..fh.sources.len() {
+            let s = fh.sources[i]
+            next.push(FadeSource {
+                clip: AnimTransition {
+                    clip: match s.clip.clip { .Some(c) => .Some(c.clone()), .None => .None }
+                    seconds: s.clip.seconds, rate: s.clip.rate, elapsed: s.clip.elapsed, duration: s.clip.duration
+                }
+                looping: s.looping
+                retain: s.retain * 0.9f32
+            })
+        }
+        fh.sources = move next
+    }
+    fh.sources.push(move src)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimGraphOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimParamVal {
+    Bool(bool)
+    Int(i32)
+    Float(f32)
+}
+
+pub struct AnimCondition {
+    pub param: str
+    pub op: AnimGraphOp
+    pub rhs: AnimParamVal
+}
+
+pub struct AnimGraphEdge {
+    pub from_state: str
+    pub to_state: str
+    pub conditions: Vec<AnimCondition>
+    pub fade_duration: f32
+    pub priority: i32
+}
+
+pub struct AnimGraphState {
+    pub name: str
+    pub clip: str
+    pub looping: bool
+    pub speed: f32
+}
+
+pub struct AnimParamEntry {
+    pub name: str
+    pub val: AnimParamVal
+}
+
+pub struct AnimGraphMachine {
+    pub states: Vec<AnimGraphState>
+    pub edges: Vec<AnimGraphEdge>
+    pub params: Vec<AnimParamEntry>
+    pub current_state: str
+    pub state_time: f32
+    pub transition_count: u32
+}
+
+pub fn AnimGraphMachine.new(initial_state: str) -> AnimGraphMachine {
+    AnimGraphMachine {
+        states: Vec.new<AnimGraphState>()
+        edges: Vec.new<AnimGraphEdge>()
+        params: Vec.new<AnimParamEntry>()
+        current_state: initial_state.clone()
+        state_time: 0.0f32
+        transition_count: 0u32
+    }
+}
+
+pub fn AnimGraphMachine.set_param(mut g: AnimGraphMachine, name: str, val: AnimParamVal) {
+    for i in 0u64..g.params.len() {
+        if g.params[i].name == name {
+            g.params[i].val = val
+            return
+        }
+    }
+    g.params.push(AnimParamEntry { name: name.clone(), val: val })
+}
+
+priv fn eval_anim_cond(lhs: AnimParamVal, op: AnimGraphOp, rhs: AnimParamVal) -> bool {
+    match (lhs, rhs) {
+        (.Bool(a), .Bool(b)) => match op { .Eq => a == b, .Ne => a != b, _ => false }
+        (.Int(a), .Int(b)) => match op {
+            .Eq => a == b, .Ne => a != b, .Lt => a < b, .Le => a <= b, .Gt => a > b, .Ge => a >= b
+        }
+        (.Float(a), .Float(b)) => match op {
+            .Eq => a == b, .Ne => a != b, .Lt => a < b, .Le => a <= b, .Gt => a > b, .Ge => a >= b
+        }
+        _ => false
+    }
+}
+
+/// Evaluates deterministic animation graph transitions (wildcard `"*"` + current state, highest priority first).
+/// Returns `Some((new_state, fade_duration))` if a transition fires.
+@deterministic
+pub fn AnimGraphMachine.step(mut g: AnimGraphMachine, dt: f32) -> Option<(str, f32)> {
+    g.state_time += dt
+    let best_idx: u64 = g.edges.len()
+    let best_prio: i32 = -2147483647i32
+    for ei in 0u64..g.edges.len() {
+        let e = g.edges[ei]
+        if e.from_state != g.current_state && e.from_state != "*" { continue }
+        if e.to_state == g.current_state { continue }
+        let all_ok = for ci in 0u64..e.conditions.len() {
+            let cond = e.conditions[ci]
+            let found = for pi in 0u64..g.params.len() {
+                if g.params[pi].name == cond.param {
+                    break eval_anim_cond(g.params[pi].val, cond.op, cond.rhs)
+                }
+            } else { false }
+            if !found { break false }
+        } else { true }
+        if all_ok && (best_idx == g.edges.len() || e.priority > best_prio) {
+            best_idx = ei
+            best_prio = e.priority
+        }
+    }
+    if best_idx < g.edges.len() {
+        let next = g.edges[best_idx].to_state.clone()
+        let fade = g.edges[best_idx].fade_duration
+        g.current_state = next.clone()
+        g.state_time = 0.0f32
+        g.transition_count += 1u32
+        return .Some((next, fade))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Locomotion, Motion Matching & Foot-Plant Supports
+// (`visual/locomotion.rs`, `visual/matching.rs`, `visual/supports.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum GaitKind {
+    Idle
+    Cycle
+    Start
+    Stop
+    Turn
+    Action
+}
+
+@inline
+pub fn GaitKind.loops(k: GaitKind) -> bool {
+    k == .Idle || k == .Cycle
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionMatchCost {
+    pub pose: f32
+    pub speed: f32
+    pub contact: f32
+    pub trajectory: f32
+    pub facing: f32
+    pub transition: f32
+    pub total: f32
+}
+
+pub struct MotionDescriptor {
+    pub clip_index: u32
+    pub frame: u32
+    pub kind: GaitKind
+    pub future_pos: [[f32; 3]; 3] // horizons [0.2, 0.4, 0.7]s (x, z, heading)
+    pub pose_vec: [f32; 6]        // compact pelvis + left/right foot offsets
+    pub speed: f32
+    pub contacts: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionQuery {
+    pub desired_future: [[f32; 3]; 3]
+    pub current_pose: [f32; 6]
+    pub current_speed: f32
+    pub current_contacts: u8
+    pub active_clip: u32
+    pub active_frame: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionMatchHit {
+    pub descriptor_index: u64
+    pub clip_index: u32
+    pub frame: u32
+    pub cost: MotionMatchCost
+}
+
+@deterministic
+pub fn score_motion_candidate(q: MotionQuery, d: MotionDescriptor) -> MotionMatchCost {
+    let traj: f32 = 0.0f32
+    let facing: f32 = 0.0f32
+    for h in 0u64..3u64 {
+        let dx = d.future_pos[h][0u64] - q.desired_future[h][0u64]
+        let dz = d.future_pos[h][1u64] - q.desired_future[h][1u64]
+        let dyaw = d.future_pos[h][2u64] - q.desired_future[h][2u64]
+        traj += dx * dx + dz * dz
+        facing += dyaw * dyaw
+    }
+    let pose: f32 = 0.0f32
+    for k in 0u64..6u64 {
+        let dp = d.pose_vec[k] - q.current_pose[k]
+        pose += dp * dp
+    }
+    let dv = d.speed - q.current_speed
+    let speed = dv * dv
+    let xor_bits = d.contacts ^ q.current_contacts
+    let bits_cnt: u32 = 0u32
+    for bit in 0u8..8u8 {
+        if ((xor_bits >> bit) & 1u8) != 0u8 { bits_cnt += 1u32 }
+    }
+    let contact_diff = bits_cnt.to_f32()
+    let transition = if d.clip_index == q.active_clip && d.frame == q.active_frame + 1u32 { 0.0f32 } else { 0.05f32 }
+    let total = pose * 1.0f32 + speed * 0.5f32 + contact_diff * 0.25f32 + traj * 2.0f32 + facing * 0.75f32 + transition
+    MotionMatchCost { pose, speed, contact: contact_diff, trajectory: traj, facing, transition, total }
+}
+
+/// Exhaustive deterministic motion-matching search in stable candidate order (`matching.rs`).
+@deterministic
+pub fn motion_match_search(database: [MotionDescriptor], query: MotionQuery) -> Option<MotionMatchHit> {
+    if database.len() == 0u64 { return .None }
+    let best_idx: u64 = 0u64
+    let best_cost = score_motion_candidate(query, database[0u64])
+    for i in 1u64..database.len() {
+        let c = score_motion_candidate(query, database[i])
+        if c.total < best_cost.total {
+            best_idx = i
+            best_cost = c
+        }
+    }
+    .Some(MotionMatchHit {
+        descriptor_index: best_idx
+        clip_index: database[best_idx].clip_index
+        frame: database[best_idx].frame
+        cost: best_cost
+    })
+}
+
+/// Deterministic `SimPool` batch motion-matching across a crowd of actors (`1T == 2T == 4T` bit-exact!).
+@deterministic
+pub fn motion_match_batch(database: [MotionDescriptor], queries: [MotionQuery]) -> Vec<Option<MotionMatchHit>> {
+    let n = queries.len()
+    let out = Vec.filled<Option<MotionMatchHit>>(n, .None)
+    if n >= 16u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = out.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<Option<MotionMatchHit>>(mut sl, 8u64, |ci: u64, mut chunk: [Option<MotionMatchHit>]| {
+            let base = ci * 8u64
+            for k in 0u64..chunk.len() {
+                chunk[k] = motion_match_search(database, queries[base + k])
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            out[i] = motion_match_search(database, queries[i])
+        }
+    }
+    out
+}
+
+/// Foot-plant contact lock & support-local anchor (`visual/supports.rs`).
+pub struct FootPlantState {
+    pub support_id: str
+    pub planted: bool
+    pub weight: f32
+    pub local_anchor: [f32; 3]
+    pub normal: [f32; 3]
+    pub landed_tick: u32
+}
+
+/// Advances foot plant locking against a moving support body transform.
+@deterministic
+pub fn step_foot_plant(
+    mut state: FootPlantState,
+    contact_active: bool,
+    foot_world: pe_math.Vec3,
+    support_origin: pe_math.Vec3,
+    support_rot: pe_math.Quat,
+    tick: u32,
+    dt: f32,
+) -> pe_math.Vec3 {
+    let inv_rot = support_rot.normalize().conjugate()
+    if contact_active {
+        if !state.planted {
+            let loc = inv_rot.mul_vec3(foot_world.sub(support_origin))
+            state.local_anchor = [loc.x, loc.y, loc.z]
+            state.planted = true
+            state.landed_tick = tick
+        }
+        state.weight = pe_math.f32_min(state.weight + dt * 12.0f32, 1.0f32)
+    } else {
+        state.planted = false
+        state.weight = pe_math.f32_max(state.weight - dt * 10.0f32, 0.0f32)
+    }
+    let anchor_local = pe_math.Vec3.new(state.local_anchor[0u64], state.local_anchor[1u64], state.local_anchor[2u64])
+    let pinned_world = support_origin.add(support_rot.normalize().mul_vec3(anchor_local))
+    foot_world.add(pinned_world.sub(foot_world).scale(state.weight))
+}
+
+// ---------------------------------------------------------------------------
+// Ragdoll Pose Bridge (`visual/ragdoll.rs`)
+// ---------------------------------------------------------------------------
+
+pub const VISUAL_RAGDOLL_REGIONS: [str; 10] = [
+    "pelvis", "spine", "chest", "head", "upperArm", "forearm", "hand", "thigh", "shin", "foot",
+]
+
+pub fn valid_ragdoll_region(name: str) -> bool {
+    for i in 0u64..10u64 {
+        if VISUAL_RAGDOLL_REGIONS[i] == name { return true }
+    }
+    false
+}
+
+priv fn ascii_alnum_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        if ch >= 65u8 && ch <= 90u8 {
+            out.push_byte(ch + 32u8)
+        } else if (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) {
+            out.push_byte(ch)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ascii_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let lim = hb.len() - nb.len() + 1u64
+    for i in 0u64..lim {
+        let matched = for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+/// Classifies a bone name into one of the 10 canonical ragdoll regions (`visual/ragdoll.rs::guess_region`).
+pub fn guess_ragdoll_region(name: str) -> Option<str> {
+    let n = ascii_alnum_lower(name)
+    let skip: [str; 17] = [
+        "thumb", "index", "middle", "ring", "pinky", "finger", "toe", "twist", "roll",
+        "pole", "eye", "jaw", "shoulder", "clavicle", "collar", "neck", "end",
+    ]
+    for i in 0u64..17u64 {
+        if ascii_contains(n, skip[i]) { return .None }
+    }
+    let nb: [u8] = n
+    if nb.len() >= 2u64 {
+        if (nb[0u64] == 105u8 && nb[1u64] == 107u8)
+            || (nb[nb.len() - 2u64] == 105u8 && nb[nb.len() - 1u64] == 107u8)
+        {
+            return .None
+        }
+    }
+    if ascii_contains(n, "head") { return .Some("head") }
+    if ascii_contains(n, "forearm") || ascii_contains(n, "lowerarm") || ascii_contains(n, "elbow") { return .Some("forearm") }
+    if ascii_contains(n, "arm") { return .Some("upperArm") }
+    if ascii_contains(n, "hand") || ascii_contains(n, "wrist") { return .Some("hand") }
+    if ascii_contains(n, "upleg") || ascii_contains(n, "thigh") || ascii_contains(n, "upperleg") { return .Some("thigh") }
+    if ascii_contains(n, "shin") || ascii_contains(n, "calf") || ascii_contains(n, "lowerleg") || ascii_contains(n, "knee") || ascii_contains(n, "leg") { return .Some("shin") }
+    if ascii_contains(n, "foot") || ascii_contains(n, "ankle") { return .Some("foot") }
+    if ascii_contains(n, "hips") || ascii_contains(n, "pelvis") { return .Some("pelvis") }
+    if ascii_contains(n, "chest") { return .Some("chest") }
+    if ascii_contains(n, "spine") || ascii_contains(n, "torso") || ascii_contains(n, "abdomen") || ascii_contains(n, "waist") { return .Some("spine") }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct RagdollDriveParams {
+    pub frequency: f32
+    pub damping_ratio: f32
+    pub max_acceleration: f32
+}
+
+@deterministic
+pub fn RagdollDriveParams.validate(p: RagdollDriveParams) -> Result<(), str> {
+    if p.frequency < 0.0f32 || p.frequency > 30.0f32
+        || p.damping_ratio < 0.0f32 || p.damping_ratio > 100.0f32
+        || p.max_acceleration < 0.0f32 || p.max_acceleration > 1.0e6f32
+    {
+        return .Err("ragdoll drive requires frequency 0..30 Hz, dampingRatio 0..100, maxAcceleration 0..1e6")
+    }
+    .Ok(())
+}
+
+/// Blends animated skeleton poses with simulated ragdoll bone poses using per-bone weights.
+@deterministic
+pub fn blend_ragdoll_pose(anim: [BoneTrs], phys: [BoneTrs], weights: [f32]) -> Vec<BoneTrs> {
+    let n = anim.len()
+    let out = Vec.with_capacity<BoneTrs>(n)
+    for i in 0u64..n {
+        let w = if i < weights.len() { pe_math.f32_clamp(weights[i], 0.0f32, 1.0f32) } else { 0.0f32 }
+        if i < phys.len() && w > 0.0f32 {
+            out.push(BoneTrs.lerp(anim[i], phys[i], w))
+        } else {
+            out.push(anim[i])
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Material Overrides, Pieces & Placement (`material_override.rs`, `pieces.rs`, `placement.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct MaterialOverride {
+    pub tint: Option<[f32; 3]>
+    pub emission: Option<f32>
+    pub emission_color: Option<[f32; 3]>
+    pub opacity: Option<f32>
+    pub roughness: Option<f32>
+    pub metallic: Option<f32>
+    pub wetness: Option<f32>
+    pub wetness_direct: Option<bool>
+    pub layer_blend: Option<f32>
+    pub uv_offset: Option<[f32; 2]>
+    pub uv_scale: Option<[f32; 2]>
+    pub coat_weight: Option<f32>
+    pub coat_roughness: Option<f32>
+    pub sheen_weight: Option<f32>
+    pub sheen_roughness: Option<f32>
+    pub render_target: Option<str>
+}
+
+pub fn MaterialOverride.default() -> MaterialOverride {
+    MaterialOverride {
+        tint: .None, emission: .None, emission_color: .None, opacity: .None,
+        roughness: .None, metallic: .None, wetness: .None, wetness_direct: .None,
+        layer_blend: .None, uv_offset: .None, uv_scale: .None,
+        coat_weight: .None, coat_roughness: .None, sheen_weight: .None, sheen_roughness: .None,
+        render_target: .None,
+    }
+}
+
+pub fn valid_material_slot(slot: str) -> bool {
+    let raw: [u8] = slot
+    if raw.len() == 0u64 || raw.len() > VISUAL_MAX_MATERIAL_SLOT_LEN { return false }
+    for i in 0u64..raw.len() {
+        if raw[i] < 32u8 || raw[i] == 127u8 { return false }
+    }
+    true
+}
+
+/// Parses `#RRGGBB` sRGB hex color into linear RGB using the engine gamma-2 curve (`material_override.rs`).
+@deterministic
+pub fn parse_hex_color_linear(s: str) -> Result<[f32; 3], str> {
+    if !valid_color(s) {
+        return .Err("color must be #RRGGBB")
+    }
+    let raw: [u8] = s
+    let hex: u32 = 0u32
+    for i in 1u64..7u64 {
+        let ch = raw[i]
+        let d: u32 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u32() }
+            else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_u32() }
+            else { (ch - 87u8).to_u32() }
+        hex = (hex << 4u32) | d
+    }
+    let r = ((hex >> 16u32) & 0xffu32).to_f32() / 255.0f32
+    let g = ((hex >> 8u32) & 0xffu32).to_f32() / 255.0f32
+    let b = (hex & 0xffu32).to_f32() / 255.0f32
+    .Ok([r * r, g * g, b * b])
+}
+
+priv fn lerp_opt_f32(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(x + (y - x) * t)
+        (_, cur) => cur
+    }
+}
+
+priv fn lerp_opt_vec3(a: Option<[f32; 3]>, b: Option<[f32; 3]>, t: f32) -> Option<[f32; 3]> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some([
+            x[0u64] + (y[0u64] - x[0u64]) * t,
+            x[1u64] + (y[1u64] - x[1u64]) * t,
+            x[2u64] + (y[2u64] - x[2u64]) * t,
+        ])
+        (_, cur) => cur
+    }
+}
+
+/// Interpolates numeric override fields across tick `alpha`, snapping discrete fields (`material_override.rs`).
+@deterministic
+pub fn MaterialOverride.interpolate(old: MaterialOverride, cur: MaterialOverride, alpha: f32) -> MaterialOverride {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    MaterialOverride {
+        tint: lerp_opt_vec3(old.tint, cur.tint, t)
+        emission: lerp_opt_f32(old.emission, cur.emission, t)
+        emission_color: lerp_opt_vec3(old.emission_color, cur.emission_color, t)
+        opacity: lerp_opt_f32(old.opacity, cur.opacity, t)
+        roughness: lerp_opt_f32(old.roughness, cur.roughness, t)
+        metallic: lerp_opt_f32(old.metallic, cur.metallic, t)
+        wetness: lerp_opt_f32(old.wetness, cur.wetness, t)
+        wetness_direct: cur.wetness_direct
+        layer_blend: lerp_opt_f32(old.layer_blend, cur.layer_blend, t)
+        uv_offset: match (old.uv_offset, cur.uv_offset) {
+            (.Some(a), .Some(b)) => .Some([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
+            (_, c) => c
+        }
+        uv_scale: match (old.uv_scale, cur.uv_scale) {
+            (.Some(a), .Some(b)) => .Some([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
+            (_, c) => c
+        }
+        coat_weight: lerp_opt_f32(old.coat_weight, cur.coat_weight, t)
+        coat_roughness: lerp_opt_f32(old.coat_roughness, cur.coat_roughness, t)
+        sheen_weight: lerp_opt_f32(old.sheen_weight, cur.sheen_weight, t)
+        sheen_roughness: lerp_opt_f32(old.sheen_roughness, cur.sheen_roughness, t)
+        render_target: match cur.render_target { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PieceForm {
+    Whole
+    Part
+}
+
+@derive(Copy, Eq, Show)
+pub struct PiecesState {
+    pub broken: bool
+}
+
+/// Determines whether a whole or fragmented visual piece is visible (`visual/pieces.rs::Pieces::shows`).
+@deterministic
+pub fn PiecesState.shows(broken: bool, form: Option<PieceForm>) -> bool {
+    match form {
+        .None => true
+        .Some(.Whole) => !broken
+        .Some(.Part) => broken
+    }
+}
+
+/// Computes fitted visual placement matrix from parent transform, scale size, and optional correction (`placement.rs`).
+@deterministic
+pub fn visual_placement_fit(local_m: pe_math.Mat4, size: [f32; 3], correction: Option<pe_math.Mat4>) -> pe_math.Mat4 {
+    let sc = pe_math.Mat4.from_scale(pe_math.Vec3.new(size[0u64], size[1u64], size[2u64]))
+    let m = local_m.mul_mat4(sc)
+    match correction {
+        .Some(c) => m.mul_mat4(c)
+        .None => m
+    }
+}
+
+// ---------------------------------------------------------------------------
+// origin/main (8cb8a1e02) Parity: Reach Links (Chains/Hoses/Rams), Coupled Joints
+// & Cutscene Staged Poses (`333c7d491`, `a93626778`, `3b025e53c`)
+// ---------------------------------------------------------------------------
+
+/// Specification for a reaching part (chain, hose, or hydraulic ram) connecting two anchors.
+/// Segments slide over one another without non-uniform scaling (`333c7d491`).
+@derive(Copy, Eq, Show)
+pub struct ReachLinkSpec {
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+    pub link_length: f32
+    pub link_count: u32
+}
+
+/// Evaluates world TRS transforms for sliding rigid links along `from -> to` without scaling.
+@deterministic
+pub fn solve_reach_links(spec: ReachLinkSpec) -> Vec<BoneTrs> {
+    let n = if spec.link_count == 0u32 { 1u32 } else { spec.link_count }
+    let a = pe_math.Vec3.new(spec.from[0u64], spec.from[1u64], spec.from[2u64])
+    let b = pe_math.Vec3.new(spec.to[0u64], spec.to[1u64], spec.to[2u64])
+    let span = b.sub(a)
+    let dist = span.length()
+    let dir = if dist > 1e-6f32 { span.scale(1.0f32 / dist) } else { pe_math.Vec3.unit_z() }
+    // Align local +Z along `dir`
+    let dot_z = pe_math.f32_clamp(dir.z, -1.0f32, 1.0f32)
+    let q = if dot_z > 0.99999f32 {
+        pe_math.Quat.identity()
+    } else if dot_z < -0.99999f32 {
+        pe_math.Quat.from_xyzw(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    } else {
+        let axis = pe_math.Vec3.unit_z().cross(dir).normalize()
+        visual_quat_axis_angle(axis, std.f32.acos(dot_z))
+    }
+    let out = Vec.with_capacity<BoneTrs>(n.to_u64())
+    let denom = if n > 1u32 { (n - 1u32).to_f32() } else { 1.0f32 }
+    let usable = pe_math.f32_max(dist - spec.link_length, 0.0f32)
+    for i in 0u32..n {
+        let frac = if n == 1u32 { 0.5f32 } else { i.to_f32() / denom }
+        let p = a.add(dir.scale(usable * frac))
+        out.push(BoneTrs {
+            translation: [p.x, p.y, p.z]
+            rotation: [q.x, q.y, q.z, q.w]
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })
+    }
+    out
+}
+
+/// Coupled joint follower rule (`a93626778`: ratio, piecewise key-pairs, or reach-length linkage).
+pub enum JointCouplingRule {
+    Ratio { scale: f32, offset: f32, lo: f32, hi: f32 }
+    Pairs { keys: Vec<[f32; 2]> }
+    KeepLength { rest_length: f32, lever_arm: f32 }
+}
+
+@deterministic
+pub fn evaluate_coupled_joint(rule: JointCouplingRule, driver_value: f32) -> f32 {
+    match rule {
+        .Ratio { scale, offset, lo, hi } => pe_math.f32_clamp(driver_value * scale + offset, lo, hi)
+        .Pairs { keys } => {
+            let n = keys.len()
+            if n == 0u64 { return 0.0f32 }
+            if driver_value <= keys[0u64][0u64] { return keys[0u64][1u64] }
+            if driver_value >= keys[n - 1u64][0u64] { return keys[n - 1u64][1u64] }
+            for i in 0u64..(n - 1u64) {
+                let x0 = keys[i][0u64]; let x1 = keys[i + 1u64][0u64]
+                if driver_value >= x0 && driver_value <= x1 {
+                    let t = (driver_value - x0) / pe_math.f32_max(x1 - x0, 1e-6f32)
+                    return keys[i][1u64] + (keys[i + 1u64][1u64] - keys[i][1u64]) * t
+                }
+            }
+            keys[n - 1u64][1u64]
+        }
+        .KeepLength { rest_length, lever_arm } => {
+            let arm = pe_math.f32_max(lever_arm, 1e-4f32)
+            let s = pe_math.f32_clamp((rest_length - driver_value) / arm, -1.0f32, 1.0f32)
+            std.f32.asin(s)
+        }
+    }
+}
+
+/// Sequence-staged actor pose overlay (`visual/film.rs::Pose` + `visual/joints.rs::Blend::staged`, `3b025e53c`).
+pub struct StagedActorPose {
+    pub asset: str
+    pub part: str
+    pub inherit: bool
+    pub joints: Vec<BoneTrs>
+    pub look_targets: Vec<[f32; 3]>
+    pub ik_targets: Vec<[f32; 3]>
+    pub morph_weights: Vec<f32>
+}
+
+/// Clamps overshoot between spline keys in place (`visual/film.rs::Pose::bounded`).
+@deterministic
+pub fn StagedActorPose.clamp_bounds(mut p: StagedActorPose) {
+    for i in 0u64..p.joints.len() {
+        let j = p.joints[i]
+        p.joints[i] = BoneTrs {
+            translation: [
+                pe_math.f32_clamp(j.translation[0u64], -1e5f32, 1e5f32),
+                pe_math.f32_clamp(j.translation[1u64], -1e5f32, 1e5f32),
+                pe_math.f32_clamp(j.translation[2u64], -1e5f32, 1e5f32),
+            ]
+            rotation: j.rotation
+            scale: [
+                pe_math.f32_clamp(j.scale[0u64], 0.0001f32, 1000.0f32),
+                pe_math.f32_clamp(j.scale[1u64], 0.0001f32, 1000.0f32),
+                pe_math.f32_clamp(j.scale[2u64], 0.0001f32, 1000.0f32),
+            ]
+        }
+    }
+    for i in 0u64..p.morph_weights.len() {
+        p.morph_weights[i] = pe_math.f32_clamp(p.morph_weights[i], -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+    }
+    for i in 0u64..p.look_targets.len() {
+        let t = p.look_targets[i]
+        p.look_targets[i] = [pe_math.f32_clamp(t[0u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[1u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[2u64], -1e5f32, 1e5f32)]
+    }
+    for i in 0u64..p.ik_targets.len() {
+        let t = p.ik_targets[i]
+        p.ik_targets[i] = [pe_math.f32_clamp(t[0u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[1u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[2u64], -1e5f32, 1e5f32)]
+    }
+}
+
+/// Shifts all world-space look/IK target anchors in a staged cutscene pose on floating-origin rebase (`levels/stream/live.rs` + `transfer.rs`).
+@deterministic
+pub fn StagedActorPose.shift_places(mut p: StagedActorPose, delta: [f32; 3]) {
+    for i in 0u64..p.look_targets.len() {
+        p.look_targets[i][0u64] += delta[0u64]
+        p.look_targets[i][1u64] += delta[1u64]
+        p.look_targets[i][2u64] += delta[2u64]
+    }
+    for i in 0u64..p.ik_targets.len() {
+        p.ik_targets[i][0u64] += delta[0u64]
+        p.ik_targets[i][1u64] += delta[1u64]
+        p.ik_targets[i][2u64] += delta[2u64]
+    }
+}

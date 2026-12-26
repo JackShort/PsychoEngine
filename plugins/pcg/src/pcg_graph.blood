@@ -1,0 +1,1160 @@
+/// Flat, declarative deterministic PCG graph over world geometry
+/// (`sample` -> `filter` -> `transform` / `merge` -> `spawnPrefab`) with 3D mesh terrain
+/// layer support, `std.fuel` metered evaluation, and `SimPool`-parallel tiled region
+/// evaluation (1:1 port of `plugins/pcg/src/gen/pcg.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const MAX_PCG_NODES: u64 = 4096u64
+pub const MAX_PCG_POINTS: u64 = 1_048_576u64
+pub const MAX_PCG_SPAWNS: u64 = 262_144u64
+
+@derive(Eq)
+pub struct PcgPoint {
+    pub slot: u32
+    pub variation: u32
+    pub transform: Transform
+    pub tags: Vec<str>
+    pub surface: Option<TerrainSurfaceSample>
+    pub surface_mode: SurfaceMode
+}
+
+pub fn PcgPoint.clone_point(p: PcgPoint) -> PcgPoint {
+    let tags = Vec.with_capacity<str>(p.tags.len())
+    for i in 0u64..p.tags.len() { tags.push(p.tags[i].clone()) }
+    let surf: Option<TerrainSurfaceSample> = match p.surface {
+        .Some(s) => .Some(s.clone_sample())
+        .None => .None
+    }
+    PcgPoint { slot: p.slot, variation: p.variation, transform: p.transform, tags: move tags, surface: move surf, surface_mode: p.surface_mode }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SampleMode {
+    Random
+    Grid
+    Terrain
+    Spline
+}
+
+pub fn SampleMode.from_str(s: str) -> SampleMode fails { PcgError } {
+    if s == "random" { return .Random }
+    if s == "grid" { return .Grid }
+    if s == "terrain" { return .Terrain }
+    if s == "spline" { return .Spline }
+    fail pcg_err("Unknown SampleMode $s")
+}
+
+pub enum PcgNode {
+    Sample {
+        id: str
+        mode: SampleMode
+        bounds: Option<[f32; 4]>
+        regions: Vec<Region>
+        spline: Option<Curve>
+        count: Option<u64>
+        spacing: Option<f32>
+        attempts: u16
+        conform_terrain: bool
+        align_normal: bool
+        seed_offset: u32
+        tags: Vec<str>
+        surface_mode: SurfaceMode
+    }
+    Filter {
+        id: str
+        input: Option<str>
+        inputs: Vec<str>
+        max_slope_degrees: Option<f32>
+        min_slope_degrees: Option<f32>
+        height_range: Option<[f32; 2]>
+        max_water_depth: Option<f32>
+        clear_paths: bool
+        include_regions: Vec<Region>
+        exclude_regions: Vec<Region>
+        exclude_tags: Vec<str>
+        exclude_radius: f32
+        require_tags: Vec<str>
+        clearance: Option<f32>
+        filter: QueryFilter
+        density: Option<f32>
+        spacing: Option<f32>
+        surface_mode: Option<SurfaceMode>
+        min_flow: Option<f32>
+        max_flow: Option<f32>
+        min_wear: Option<f32>
+        max_wear: Option<f32>
+        min_sediment: Option<f32>
+        min_talus: Option<f32>
+        min_wetness: Option<f32>
+        max_wetness: Option<f32>
+        cave_interior: Option<bool>
+        overhang: Option<bool>
+        terrain_material: Option<str>
+        terrain_region: Option<str>
+        avoid_roads: Option<bool>
+    }
+    Transform {
+        id: str
+        input: str
+        offset: [f32; 3]
+        jitter_translation: [f32; 3]
+        yaw_degrees: Option<[f32; 2]>
+        pitch_degrees: Option<[f32; 2]>
+        roll_degrees: Option<[f32; 2]>
+        scale: Option<[f32; 2]>
+        align_normal: bool
+        snap_terrain: bool
+        add_tags: Vec<str>
+        surface_mode: Option<SurfaceMode>
+    }
+    Merge {
+        id: str
+        inputs: Vec<str>
+    }
+    SpawnPrefab {
+        id: str
+        input: str
+        prefab: str
+        overrides: pe_codec.SortedMap<std.json.Value>
+        tags: Vec<str>
+        max_instances: Option<u64>
+    }
+}
+
+pub fn PcgNode.id(n: PcgNode) -> str {
+    match n {
+        .Sample { id, .. } => id.clone()
+        .Filter { id, .. } => id.clone()
+        .Transform { id, .. } => id.clone()
+        .Merge { id, .. } => id.clone()
+        .SpawnPrefab { id, .. } => id.clone()
+    }
+}
+
+pub fn PcgNode.from_json(v: std.json.Value) -> PcgNode fails { PcgError } {
+    let .Some(ty) = jget_str(v, "type") else { fail pcg_err("PcgNode requires type") }
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("PcgNode requires id") }
+    if ty == "sample" {
+        jcheck_fields(v, [
+            "type", "id", "mode", "bounds", "regions", "spline", "count", "spacing",
+            "attempts", "conformTerrain", "alignNormal", "seedOffset", "tags", "surfaceMode",
+        ], "PcgNode.sample")?
+        let mode: SampleMode = match jget_str(v, "mode") { .Some(s) => SampleMode.from_str(s)?, .None => .Random }
+        let bounds: Option<[f32; 4]> = match jget(v, "bounds") { .Some(bv) => if bv is .Null { .None } else { j_as_vec4_f32(bv) }, .None => .None }
+        let regions = match jget(v, "regions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+        let spline: Option<Curve> = match jget(v, "spline") { .Some(sv) => if sv is .Null { .None } else { .Some(Curve.from_json(sv)?) }, .None => .None }
+        let tags = match jget(v, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let surface_mode: SurfaceMode = match jget_str(v, "surfaceMode") { .Some(s) => SurfaceMode.from_str(s)?, .None => .Top }
+        return .Sample {
+            id, mode, bounds, regions: move regions, spline: move spline,
+            count: jget_u64(v, "count"), spacing: jget_f32(v, "spacing"),
+            attempts: (jget_u64(v, "attempts") ?? 8u64).to_u16(),
+            conform_terrain: jget_bool(v, "conformTerrain") ?? true,
+            align_normal: jget_flag(v, "alignNormal"),
+            seed_offset: (jget_u64(v, "seedOffset") ?? 0u64).to_u32(),
+            tags: move tags, surface_mode,
+        }
+    }
+    if ty == "filter" {
+        jcheck_fields(v, [
+            "type", "id", "input", "inputs", "maxSlopeDegrees", "minSlopeDegrees", "heightRange",
+            "maxWaterDepth", "clearPaths", "includeRegions", "excludeRegions", "excludeTags",
+            "excludeRadius", "requireTags", "clearance", "filter", "density", "spacing",
+            "surfaceMode", "minFlow", "maxFlow", "minWear", "maxWear", "minSediment", "minTalus",
+            "minWetness", "maxWetness", "caveInterior", "overhang", "terrainMaterial",
+            "terrainRegion", "avoidRoads",
+        ], "PcgNode.filter")?
+        let inputs = match jget(v, "inputs") { .Some(iv) => j_as_str_vec(iv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let height_range: Option<[f32; 2]> = match jget(v, "heightRange") { .Some(hv) => if hv is .Null { .None } else { j_as_vec2_f32(hv) }, .None => .None }
+        let inc = match jget(v, "includeRegions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+        let exc = match jget(v, "excludeRegions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+        let exc_tags = match jget(v, "excludeTags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let req_tags = match jget(v, "requireTags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let filter = match jget(v, "filter") { .Some(fv) => QueryFilter.from_json(fv)?, .None => QueryFilter.default() }
+        let surface_mode: Option<SurfaceMode> = match jget_str(v, "surfaceMode") { .Some(s) => .Some(SurfaceMode.from_str(s)?), .None => .None }
+        return .Filter {
+            id, input: jget_str(v, "input"), inputs: move inputs,
+            max_slope_degrees: jget_f32(v, "maxSlopeDegrees"),
+            min_slope_degrees: jget_f32(v, "minSlopeDegrees"),
+            height_range, max_water_depth: jget_f32(v, "maxWaterDepth"),
+            clear_paths: jget_flag(v, "clearPaths"),
+            include_regions: move inc, exclude_regions: move exc,
+            exclude_tags: move exc_tags, exclude_radius: jget_f32(v, "excludeRadius") ?? 2.0f32,
+            require_tags: move req_tags, clearance: jget_f32(v, "clearance"),
+            filter: move filter, density: jget_f32(v, "density"), spacing: jget_f32(v, "spacing"),
+            surface_mode, min_flow: jget_f32(v, "minFlow"), max_flow: jget_f32(v, "maxFlow"),
+            min_wear: jget_f32(v, "minWear"), max_wear: jget_f32(v, "maxWear"),
+            min_sediment: jget_f32(v, "minSediment"), min_talus: jget_f32(v, "minTalus"),
+            min_wetness: jget_f32(v, "minWetness"), max_wetness: jget_f32(v, "maxWetness"),
+            cave_interior: jget_bool(v, "caveInterior"), overhang: jget_bool(v, "overhang"),
+            terrain_material: jget_str(v, "terrainMaterial"), terrain_region: jget_str(v, "terrainRegion"),
+            avoid_roads: jget_bool(v, "avoidRoads"),
+        }
+    }
+    if ty == "transform" {
+        jcheck_fields(v, [
+            "type", "id", "input", "offset", "jitterTranslation", "yawDegrees", "pitchDegrees",
+            "rollDegrees", "scale", "alignNormal", "snapTerrain", "addTags", "surfaceMode",
+        ], "PcgNode.transform")?
+        let .Some(input) = jget_str(v, "input") else { fail pcg_err("PcgNode.transform requires input") }
+        let offset = match jget(v, "offset") { .Some(ov) => j_as_vec3_f32(ov) ?? [0.0f32; 3], .None => [0.0f32; 3] }
+        let jitter = match jget(v, "jitterTranslation") { .Some(jv) => j_as_vec3_f32(jv) ?? [0.0f32; 3], .None => [0.0f32; 3] }
+        let yaw: Option<[f32; 2]> = match jget(v, "yawDegrees") { .Some(yv) => if yv is .Null { .None } else { j_as_vec2_f32(yv) }, .None => .None }
+        let pitch: Option<[f32; 2]> = match jget(v, "pitchDegrees") { .Some(pv) => if pv is .Null { .None } else { j_as_vec2_f32(pv) }, .None => .None }
+        let roll: Option<[f32; 2]> = match jget(v, "rollDegrees") { .Some(rv) => if rv is .Null { .None } else { j_as_vec2_f32(rv) }, .None => .None }
+        let scale: Option<[f32; 2]> = match jget(v, "scale") { .Some(sv) => if sv is .Null { .None } else { j_as_vec2_f32(sv) }, .None => .None }
+        let add_tags = match jget(v, "addTags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        let surface_mode: Option<SurfaceMode> = match jget_str(v, "surfaceMode") { .Some(s) => .Some(SurfaceMode.from_str(s)?), .None => .None }
+        return .Transform {
+            id, input, offset, jitter_translation: jitter, yaw_degrees: yaw, pitch_degrees: pitch,
+            roll_degrees: roll, scale, align_normal: jget_flag(v, "alignNormal"),
+            snap_terrain: jget_flag(v, "snapTerrain"), add_tags: move add_tags, surface_mode,
+        }
+    }
+    if ty == "merge" {
+        jcheck_fields(v, ["type", "id", "inputs"], "PcgNode.merge")?
+        let .Some(iv) = jget(v, "inputs") else { fail pcg_err("PcgNode.merge requires inputs") }
+        let .Some(inputs) = j_as_str_vec(iv) else { fail pcg_err("Invalid merge inputs") }
+        return .Merge { id, inputs: move inputs }
+    }
+    if ty == "spawnPrefab" {
+        jcheck_fields(v, ["type", "id", "input", "prefab", "overrides", "tags", "maxInstances"], "PcgNode.spawnPrefab")?
+        let .Some(input) = jget_str(v, "input") else { fail pcg_err("PcgNode.spawnPrefab requires input") }
+        let .Some(prefab) = jget_str(v, "prefab") else { fail pcg_err("PcgNode.spawnPrefab requires prefab") }
+        let ovs = pe_codec.SortedMap.new<std.json.Value>()
+        if jget(v, "overrides") is .Some(ov) {
+            match ov {
+                .Object { keys, values } => {
+                    let n = min_u64(keys.len(), values.len())
+                    for i in 0u64..n { let _ = ovs.insert(keys[i].clone(), jclone(values[i])) }
+                }
+                _ => {}
+            }
+        }
+        let tags = match jget(v, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+        return .SpawnPrefab { id, input, prefab, overrides: move ovs, tags: move tags, max_instances: jget_u64(v, "maxInstances") }
+    }
+    fail pcg_err("Unknown PCG node type $ty")
+}
+
+pub struct PcgGraph {
+    pub seed: u32
+    pub nodes: Vec<PcgNode>
+}
+
+pub fn PcgGraph.from_json(v: std.json.Value) -> PcgGraph fails { PcgError } {
+    jcheck_fields(v, ["seed", "nodes"], "PcgGraph")?
+    let seed = (jget_u64(v, "seed") ?? 42u64).to_u32()
+    let .Some(nv) = jget(v, "nodes") else { fail pcg_err("PcgGraph requires nodes") }
+    let nodes = Vec.new<PcgNode>()
+    match nv {
+        .List { items } => { for i in 0u64..items.len() { nodes.push(PcgNode.from_json(items[i])?) } }
+        _ => fail pcg_err("PcgGraph.nodes must be an array")
+    }
+    PcgGraph { seed, nodes: move nodes }
+}
+
+pub struct PcgSpawn {
+    pub node_id: str
+    pub slot: u32
+    pub variation: u32
+    pub prefab: str
+    pub transform: Transform
+    pub overrides: pe_codec.SortedMap<std.json.Value>
+    pub tags: Vec<str>
+}
+
+pub struct PcgNodeStats {
+    pub input: u64
+    pub output: u64
+    pub rejected: pe_codec.SortedMap<u64>
+}
+
+pub fn PcgNodeStats.to_json(s: PcgNodeStats) -> std.json.Value {
+    let o = JObj.new()
+    o.put("input", ju64(s.input))
+    o.put("output", ju64(s.output))
+    if !s.rejected.is_empty() {
+        let ro = JObj.new()
+        let ks = s.rejected.keys_cloned()
+        for i in 0u64..ks.len() {
+            if s.rejected.get_cloned(ks[i]) is .Some(cnt) { ro.put(ks[i], ju64(cnt)) }
+        }
+        o.put("rejected", ro.build())
+    }
+    o.build()
+}
+
+pub struct PcgResult {
+    pub spawns: Vec<PcgSpawn>
+    pub stats: pe_codec.SortedMap<PcgNodeStats>
+    pub bounds: [f32; 4]
+    pub sink_count: u64
+}
+
+@deterministic
+pub fn pcg_node_seed(graph_seed: u32, node_id: str, extra: u32) -> u32 {
+    let hash = pe_codec.digest_str(node_id)
+    let h = parse_hex8_u32(hash)
+    pe_math.mix(graph_seed ^ h ^ pe_math.mix(extra))
+}
+
+@deterministic
+priv fn bounds_of_regions(regions: [Region]) -> [f32; 4] fails { PcgError } {
+    let min_x = 1.0e38f32; let min_z = 1.0e38f32; let max_x = -1.0e38f32; let max_z = -1.0e38f32
+    for i in 0u64..regions.len() {
+        let poly = regions[i].normalized()?
+        for k in 0u64..poly.outer.pts.len() {
+            let p = poly.outer.pts[k]
+            min_x = pe_math.f32_min(min_x, p[0u64].to_f32())
+            min_z = pe_math.f32_min(min_z, p[1u64].to_f32())
+            max_x = pe_math.f32_max(max_x, p[0u64].to_f32())
+            max_z = pe_math.f32_max(max_z, p[1u64].to_f32())
+        }
+    }
+    if !(std.f32.is_finite(min_x) && std.f32.is_finite(min_z) && max_x > min_x && max_z > min_z) {
+        fail pcg_err("PCG regions must enclose positive area")
+    }
+    [min_x, min_z, max_x, max_z]
+}
+
+priv fn check_ordered_range_f32(r: [f32; 2], lo: f32, hi: f32, label: str) fails { PcgError } {
+    if !ordered_f32_pair(r, lo, hi) {
+        fail pcg_err("$label must be an ordered finite range in [$lo, $hi]")
+    }
+}
+
+@deterministic
+priv fn nearest_hit_idx(column: [TerrainSurfaceSample], allowed: [u64], target_y: f32) -> Option<u64> {
+    if allowed.is_empty() { return .None }
+    let best = allowed[0u64]
+    let best_d = std.f32.abs(column[best].point[1u64] - target_y)
+    for i in 1u64..allowed.len() {
+        let idx = allowed[i]
+        let d = std.f32.abs(column[idx].point[1u64] - target_y)
+        if d < best_d { best_d = d; best = idx }
+    }
+    .Some(best)
+}
+
+@deterministic
+priv fn nearest_col_idx(column: [TerrainSurfaceSample], target_y: f32) -> Option<u64> {
+    if column.is_empty() { return .None }
+    let best: u64 = 0u64
+    let best_d = std.f32.abs(column[0u64].point[1u64] - target_y)
+    for i in 1u64..column.len() {
+        let d = std.f32.abs(column[i].point[1u64] - target_y)
+        if d < best_d { best_d = d; best = i }
+    }
+    .Some(best)
+}
+
+priv fn bump_rej(mut map: pe_codec.SortedMap<u64>, key: str) {
+    let cur = map.get_cloned(key) ?? 0u64
+    let _ = map.insert(key.clone(), cur + 1u64)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn grid_variation(seed: u32, slot: u32) -> u32 {
+    pe_math.mix(seed ^ (slot * 73856093u32))
+}
+
+@deterministic
+pub fn PcgGraph.evaluate(g: PcgGraph, project: PcgProject, space: Option<AuthoredSpace>) -> PcgResult fails { PcgError } {
+    if g.nodes.is_empty() || g.nodes.len() > MAX_PCG_NODES {
+        fail pcg_err("PCG graph requires 1–$MAX_PCG_NODES nodes")
+    }
+    let terrain = project.terrain
+    terrain.validate()?
+    let use_mesh = !(project.mesh_terrain is .None)
+    let streams = pe_codec.SortedMap.new<Vec<PcgPoint>>()
+    let seen = pe_codec.SortedMap.new<bool>()
+    let stats = pe_codec.SortedMap.new<PcgNodeStats>()
+    let spawns = Vec.new<PcgSpawn>()
+    let sink_count: u64 = 0u64
+    let min_x = 1.0e38f32; let min_z = 1.0e38f32; let max_x = -1.0e38f32; let max_z = -1.0e38f32
+
+    for ni in 0u64..g.nodes.len() {
+        std.fuel.charge(1u64)
+        let node = g.nodes[ni]
+        let nid = node.id()
+        if !pe_plugin.valid_id(nid) || seen.contains(nid) {
+            fail pcg_err("invalid or duplicate PCG node ID $nid")
+        }
+        let _ = seen.insert(nid.clone(), true)
+
+        match node {
+            .Sample { id, mode, bounds, regions, spline, count, spacing, attempts, conform_terrain, align_normal, seed_offset, tags, surface_mode } => {
+                let eff_mode = if spline is .Some(_) { SampleMode.Spline } else { mode }
+                let pts = Vec.new<PcgPoint>()
+                let seed = pcg_node_seed(g.seed, id, seed_offset)
+                let root_rng = RandomStream.new(RandomState.new(seed, id, 0u32))?
+
+                if eff_mode == .Spline {
+                    let .Some(curve) = spline else { fail pcg_err("PCG sample $id: spline mode requires a spline curve") }
+                    let arc = curve.prepare(terrain)?
+                    let len = arc.length()
+                    let n: u64 = match (count, spacing) {
+                        (.Some(cnt), _) => cnt
+                        (.None, .Some(sp)) => {
+                            if sp < 0.05f32 { fail pcg_err("PCG sample $id: spline requires count or spacing >= 0.05") }
+                            min_u64(std.f64.floor(len / sp.to_f64()).to_u64() + 1u64, MAX_PCG_POINTS)
+                        }
+                        _ => fail pcg_err("PCG sample $id: spline requires count or spacing >= 0.05")
+                    }
+                    if n < 1u64 || n > MAX_PCG_POINTS { fail pcg_err("PCG sample $id: count must be 1–$MAX_PCG_POINTS") }
+                    for i in 0u64..n {
+                        std.fuel.charge(1u64)
+                        let frac = if n == 1u64 { 0.5 } else if curve.closed { i.to_f64() / n.to_f64() } else { i.to_f64() / (n - 1u64).to_f64() }
+                        let sample = arc.at_distance(len * frac)?
+                        let pos = sample.position
+                        let tcopy = Vec.with_capacity<str>(tags.len())
+                        for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
+                        if use_mesh && conform_terrain {
+                            let col = sample_mesh_terrain_column(project.mesh_terrain, pos[0u64], pos[2u64])
+                            let allowed = select_surface_hit_indices(col.view_of(), surface_mode)
+                            let .Some(hi) = nearest_hit_idx(col.view_of(), allowed.view_of(), pos[1u64]) else { continue }
+                            let hit = col[hi]
+                            pos[1u64] = hit.point[1u64]
+                            let rot = if align_normal {
+                                let up = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), normalized_surface_normal(hit.normal))
+                                let bq = dquat_from_f32_array(sample.rotation).normalize()
+                                dquat_to_f32_array(up.mul_quat(bq).normalize())
+                            } else { sample.rotation }
+                            min_x = pe_math.f32_min(min_x, pos[0u64]); min_z = pe_math.f32_min(min_z, pos[2u64])
+                            max_x = pe_math.f32_max(max_x, pos[0u64]); max_z = pe_math.f32_max(max_z, pos[2u64])
+                            pts.push(PcgPoint {
+                                slot: i.to_u32(), variation: grid_variation(seed, i.to_u32()),
+                                transform: Transform { translation: pos, rotation: rot, scale: [1.0f32; 3] },
+                                tags: move tcopy, surface: .Some(hit.clone_sample()), surface_mode,
+                            })
+                        } else {
+                            if conform_terrain && terrain.hole(pos[0u64], pos[2u64]) { continue }
+                            if conform_terrain && terrain.form != .Void { pos[1u64] = terrain.height(pos[0u64], pos[2u64]) }
+                            let rot = if align_normal && terrain.form != .Void {
+                                let up = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), terrain.normal(pos[0u64], pos[2u64]).as_dvec3().normalize())
+                                let bq = dquat_from_f32_array(sample.rotation).normalize()
+                                dquat_to_f32_array(up.mul_quat(bq).normalize())
+                            } else { sample.rotation }
+                            min_x = pe_math.f32_min(min_x, pos[0u64]); min_z = pe_math.f32_min(min_z, pos[2u64])
+                            max_x = pe_math.f32_max(max_x, pos[0u64]); max_z = pe_math.f32_max(max_z, pos[2u64])
+                            pts.push(PcgPoint {
+                                slot: i.to_u32(), variation: grid_variation(seed, i.to_u32()),
+                                transform: Transform { translation: pos, rotation: rot, scale: [1.0f32; 3] },
+                                tags: move tcopy, surface: .None, surface_mode,
+                            })
+                        }
+                    }
+                } else {
+                    let masks = Vec.with_capacity<Region>(regions.len())
+                    for i in 0u64..regions.len() { masks.push(regions[i].normalized()?) }
+                    let rect: [f32; 4] = match bounds {
+                        .Some(b) => b
+                        .None => {
+                            if regions.is_empty() { fail pcg_err("PCG sample $id: supply bounds, regions or spline") }
+                            bounds_of_regions(regions.view_of())?
+                        }
+                    }
+                    let x0 = rect[0u64]; let z0 = rect[1u64]; let x1 = rect[2u64]; let z1 = rect[3u64]
+                    if !std.f32.is_finite(x0) || !std.f32.is_finite(z0) || !std.f32.is_finite(x1) || !std.f32.is_finite(z1)
+                        || std.f32.abs(x0) > 2000.0f32 || std.f32.abs(z0) > 2000.0f32 || std.f32.abs(x1) > 2000.0f32 || std.f32.abs(z1) > 2000.0f32
+                        || !(x0 < x1 && z0 < z1)
+                    {
+                        fail pcg_err("PCG sample $id: invalid XZ bounds")
+                    }
+                    min_x = pe_math.f32_min(min_x, x0); min_z = pe_math.f32_min(min_z, z0)
+                    max_x = pe_math.f32_max(max_x, x1); max_z = pe_math.f32_max(max_z, z1)
+
+                    if eff_mode == .Grid || eff_mode == .Terrain {
+                        let step = match spacing {
+                            .Some(sp) => sp
+                            .None => {
+                                let tgt = max_u64(count ?? 64u64, 1u64).to_f64()
+                                let area = (x1 - x0).to_f64() * (z1 - z0).to_f64()
+                                pe_math.f64_max(std.f64.sqrt(area / tgt), 0.25).to_f32()
+                            }
+                        }
+                        if !std.f32.is_finite(step) || step < 0.1f32 || step > 1024.0f32 {
+                            fail pcg_err("PCG sample $id: grid spacing must be 0.1–1024 m")
+                        }
+                        let nx = min_u64(std.f32.floor((x1 - x0) / step).to_u64() + 1u64, MAX_PCG_POINTS)
+                        let nz = min_u64(std.f32.floor((z1 - z0) / step).to_u64() + 1u64, MAX_PCG_POINTS)
+                        if nx * nz > MAX_PCG_POINTS * 4u64 { fail pcg_err("PCG sample $id: grid exceeds point budget") }
+                        let cap = min_u64(count ?? MAX_PCG_POINTS, MAX_PCG_POINTS)
+                        let slot: u32 = 0u32
+                        let done = false
+                        for iz in 0u64..nz {
+                            let z = z0 + iz.to_f32() * step
+                            if z > z1 + 1.0e-4f32 || done { break }
+                            for ix in 0u64..nx {
+                                std.fuel.charge(1u64)
+                                let x = x0 + ix.to_f32() * step
+                                if x > x1 + 1.0e-4f32 || done { break }
+                                if !masks.is_empty() {
+                                    let in_m = false
+                                    for mi in 0u64..masks.len() { if masks[mi].contains([x.to_f64(), z.to_f64()]) { in_m = true; break } }
+                                    if !in_m { continue }
+                                }
+                                if use_mesh && conform_terrain {
+                                    let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                                    let allowed = select_surface_hit_indices(col.view_of(), surface_mode)
+                                    if allowed.is_empty() { slot += 1u32; continue }
+                                    for hi in 0u64..allowed.len() {
+                                        let hit = col[allowed[hi]]
+                                        let rot = if align_normal { align_y_to_normal(hit.normal) } else { UNIT_QUAT_F32 }
+                                        let tcopy = Vec.with_capacity<str>(tags.len())
+                                        for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
+                                        pts.push(PcgPoint {
+                                            slot, variation: grid_variation(seed, slot),
+                                            transform: Transform { translation: [x, hit.point[1u64], z], rotation: rot, scale: [1.0f32; 3] },
+                                            tags: move tcopy, surface: .Some(hit.clone_sample()), surface_mode,
+                                        })
+                                        slot += 1u32
+                                        if pts.len() >= cap { done = true; break }
+                                    }
+                                } else {
+                                    if conform_terrain && terrain.hole(x, z) { slot += 1u32; continue }
+                                    let y = if conform_terrain && terrain.form != .Void { terrain.height(x, z) } else { 0.0f32 }
+                                    let rot = if align_normal && terrain.form != .Void {
+                                        dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), terrain.normal(x, z).as_dvec3().normalize()))
+                                    } else { UNIT_QUAT_F32 }
+                                    let tcopy = Vec.with_capacity<str>(tags.len())
+                                    for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
+                                    pts.push(PcgPoint {
+                                        slot, variation: grid_variation(seed, slot),
+                                        transform: Transform { translation: [x, y, z], rotation: rot, scale: [1.0f32; 3] },
+                                        tags: move tcopy, surface: .None, surface_mode,
+                                    })
+                                    slot += 1u32
+                                    if pts.len() >= cap { done = true; break }
+                                }
+                            }
+                        }
+                    } else {
+                        // Random seeded scatter
+                        let n = count ?? 32u64
+                        if n < 1u64 || n > MAX_PCG_POINTS || attempts < 1u16 || attempts > 256u16 {
+                            fail pcg_err("PCG sample $id: count must be 1–$MAX_PCG_POINTS and attempts 1–256")
+                        }
+                        let sp = (spacing ?? 0.0f32).to_f64()
+                        if !std.f64.is_finite(sp) || sp < 0.0 || sp > 1024.0 {
+                            fail pcg_err("PCG sample $id: spacing must be 0–1024 m")
+                        }
+                        if use_mesh && conform_terrain {
+                            let cells3 = pe_codec.SortedMap.new<Vec<pe_math.DVec3>>()
+                            let spacing_3d = !surface_mode.is_top()
+                            for idx in 0u64..n {
+                                std.fuel.charge(1u64)
+                                let stream = root_rng.fork(idx.to_u32())
+                                let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
+                                for att in 0u16..attempts {
+                                    let x = (x0.to_f64() + (x1 - x0).to_f64() * stream.unit()?).to_f32()
+                                    let z = (z0.to_f64() + (z1 - z0).to_f64() * stream.unit()?).to_f32()
+                                    let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
+                                    if !masks.is_empty() {
+                                        let in_m = false
+                                        for mi in 0u64..masks.len() { if masks[mi].contains([pt2.x, pt2.y]) { in_m = true; break } }
+                                        if !in_m { continue }
+                                    }
+                                    let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                                    let allowed = select_surface_hit_indices(col.view_of(), surface_mode)
+                                    if allowed.is_empty() { continue }
+                                    let cx = if sp > 0.0 { std.f64.floor(pt2.x / sp).to_i32() } else { 0i32 }
+                                    let cz = if sp > 0.0 { std.f64.floor(pt2.y / sp).to_i32() } else { 0i32 }
+                                    let vh_idx = Vec.new<u64>()
+                                    let vh_pt3 = Vec.new<pe_math.DVec3>()
+                                    for hi in 0u64..allowed.len() {
+                                        let h = col[allowed[hi]]
+                                        let pt3 = pe_math.DVec3.new(x.to_f64(), h.point[1u64].to_f64(), z.to_f64())
+                                        if sp > 0.0 {
+                                            let sp2 = sp * sp
+                                            let close = false
+                                            for da in -1i32..=1i32 {
+                                                for db in -1i32..=1i32 {
+                                                    if cells3.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
+                                                        for k in 0u64..v.len() {
+                                                            let d2 = if spacing_3d { dvec3_dist_sq(v[k], pt3) } else { dvec2_dist_sq(pe_math.DVec2.new(v[k].x, v[k].z), pt2) }
+                                                            if d2 < sp2 { close = true; break }
+                                                        }
+                                                    }
+                                                    if close { break }
+                                                }
+                                                if close { break }
+                                            }
+                                            if close { continue }
+                                        }
+                                        vh_idx.push(allowed[hi])
+                                        vh_pt3.push(pt3)
+                                    }
+                                    if vh_idx.is_empty() { continue }
+                                    let pick = (variation.to_u64() + att.to_u64()) % vh_idx.len()
+                                    let hit = col[vh_idx[pick]]
+                                    let pt3 = vh_pt3[pick]
+                                    if sp > 0.0 {
+                                        let ck = cell_key(cx, cz)
+                                        let vc = cells3.remove(ck) ?? Vec.new<pe_math.DVec3>()
+                                        vc.push(pt3)
+                                        let _ = cells3.insert(move ck, move vc)
+                                    }
+                                    let rot = if align_normal { align_y_to_normal(hit.normal) } else { UNIT_QUAT_F32 }
+                                    let tcopy = Vec.with_capacity<str>(tags.len())
+                                    for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
+                                    pts.push(PcgPoint {
+                                        slot: idx.to_u32(), variation,
+                                        transform: Transform { translation: [x, hit.point[1u64], z], rotation: rot, scale: [1.0f32; 3] },
+                                        tags: move tcopy, surface: .Some(hit.clone_sample()), surface_mode,
+                                    })
+                                    break
+                                }
+                            }
+                        } else {
+                            let cells = pe_codec.SortedMap.new<Vec<pe_math.DVec2>>()
+                            for idx in 0u64..n {
+                                std.fuel.charge(1u64)
+                                let stream = root_rng.fork(idx.to_u32())
+                                let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
+                                for _ in 0u16..attempts {
+                                    let x = (x0.to_f64() + (x1 - x0).to_f64() * stream.unit()?).to_f32()
+                                    let z = (z0.to_f64() + (z1 - z0).to_f64() * stream.unit()?).to_f32()
+                                    let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
+                                    if !masks.is_empty() {
+                                        let in_m = false
+                                        for mi in 0u64..masks.len() { if masks[mi].contains([pt2.x, pt2.y]) { in_m = true; break } }
+                                        if !in_m { continue }
+                                    }
+                                    if conform_terrain && terrain.hole(x, z) { continue }
+                                    if sp > 0.0 {
+                                        let cx = std.f64.floor(pt2.x / sp).to_i32()
+                                        let cz = std.f64.floor(pt2.y / sp).to_i32()
+                                        let sp2 = sp * sp
+                                        let close = false
+                                        for da in -1i32..=1i32 {
+                                            for db in -1i32..=1i32 {
+                                                if cells.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
+                                                    for k in 0u64..v.len() { if dvec2_dist_sq(v[k], pt2) < sp2 { close = true; break } }
+                                                }
+                                                if close { break }
+                                            }
+                                            if close { break }
+                                        }
+                                        if close { continue }
+                                        let ck = cell_key(cx, cz)
+                                        let vc = cells.remove(ck) ?? Vec.new<pe_math.DVec2>()
+                                        vc.push(pt2)
+                                        let _ = cells.insert(move ck, move vc)
+                                    }
+                                    let y = if conform_terrain && terrain.form != .Void { terrain.height(x, z) } else { 0.0f32 }
+                                    let rot = if align_normal && terrain.form != .Void {
+                                        dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), terrain.normal(x, z).as_dvec3().normalize()))
+                                    } else { UNIT_QUAT_F32 }
+                                    let tcopy = Vec.with_capacity<str>(tags.len())
+                                    for ti in 0u64..tags.len() { tcopy.push(tags[ti].clone()) }
+                                    pts.push(PcgPoint {
+                                        slot: idx.to_u32(), variation,
+                                        transform: Transform { translation: [x, y, z], rotation: rot, scale: [1.0f32; 3] },
+                                        tags: move tcopy, surface: .None, surface_mode,
+                                    })
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = stats.insert(id.clone(), PcgNodeStats { input: 0u64, output: pts.len(), rejected: pe_codec.SortedMap.new<u64>() })
+                let _ = streams.insert(id.clone(), move pts)
+            }
+
+            .Filter {
+                id, input, inputs, max_slope_degrees, min_slope_degrees, height_range, max_water_depth,
+                clear_paths, include_regions, exclude_regions, exclude_tags, exclude_radius, require_tags,
+                clearance, filter, density, spacing, surface_mode, min_flow, max_flow, min_wear, max_wear,
+                min_sediment, min_talus, min_wetness, max_wetness, cave_interior, overhang,
+                terrain_material, terrain_region, avoid_roads,
+            } => {
+                let mask_filter = SurfaceMaskFilter {
+                    min_flow, max_flow, min_wear, max_wear, min_sediment, min_talus, min_wetness, max_wetness,
+                    cave_interior, overhang,
+                    terrain_material: match terrain_material { .Some(m) => .Some(m.clone()), .None => .None },
+                    terrain_region: match terrain_region { .Some(r) => .Some(r.clone()), .None => .None },
+                    avoid_roads, clear_paths,
+                }
+                mask_filter.validate()?
+                let srcs = Vec.new<str>()
+                if input is .Some(s) { srcs.push(s.clone()) }
+                for i in 0u64..inputs.len() { srcs.push(inputs[i].clone()) }
+                if srcs.is_empty() { fail pcg_err("PCG filter $id: provide input or inputs") }
+                let incoming = Vec.new<PcgPoint>()
+                for si in 0u64..srcs.len() {
+                    let src_name = srcs[si]
+                    let .Some(list) = streams.get_view(src_name) else {
+                        fail pcg_err("PCG filter $id: unknown input node $src_name")
+                    }
+                    for k in 0u64..list.len() { incoming.push(list[k].clone_point()) }
+                }
+                let in_count = incoming.len()
+                if max_slope_degrees is .Some(d) && (!std.f32.is_finite(d) || d < 0.0f32 || d > 90.0f32) {
+                    fail pcg_err("PCG filter $id: maxSlopeDegrees must be 0–90")
+                }
+                if min_slope_degrees is .Some(d) && (!std.f32.is_finite(d) || d < 0.0f32 || d > 90.0f32) {
+                    fail pcg_err("PCG filter $id: minSlopeDegrees must be 0–90")
+                }
+                if height_range is .Some(r) { check_ordered_range_f32(r, -4096.0f32, 4096.0f32, "heightRange")? }
+                if max_water_depth is .Some(w) && (!std.f32.is_finite(w) || w < 0.0f32 || w > 4096.0f32) {
+                    fail pcg_err("PCG filter $id: maxWaterDepth must be 0–4096")
+                }
+                if density is .Some(d) && (!std.f32.is_finite(d) || d < 0.0f32 || d > 1.0f32) {
+                    fail pcg_err("PCG filter $id: density must be 0–1")
+                }
+                if clearance is .Some(r) && (!std.f32.is_finite(r) || r < 0.001f32 || r > 100.0f32) {
+                    fail pcg_err("PCG filter $id: clearance must be 0.001–100 m")
+                }
+                if !std.f32.is_finite(exclude_radius) || exclude_radius < 0.0f32 || exclude_radius > 512.0f32 {
+                    fail pcg_err("PCG filter $id: excludeRadius must be 0–512 m")
+                }
+                let inc_masks = Vec.with_capacity<Region>(include_regions.len())
+                for i in 0u64..include_regions.len() { inc_masks.push(include_regions[i].normalized()?) }
+                let exc_masks = Vec.with_capacity<Region>(exclude_regions.len())
+                for i in 0u64..exclude_regions.len() { exc_masks.push(exclude_regions[i].normalized()?) }
+                let excluded_pos = Vec.new<[f32; 2]>()
+                if !exclude_tags.is_empty() {
+                    for ei in 0u64..project.entities.len() {
+                        let e = project.entities[ei]
+                        let hit_tag = false
+                        for ti in 0u64..exclude_tags.len() { if e.has_tag(exclude_tags[ti]) { hit_tag = true; break } }
+                        if hit_tag {
+                            let wp = project.entity_world_pos(e)
+                            excluded_pos.push([wp[0u64], wp[2u64]])
+                        }
+                    }
+                }
+                let exc_r2 = exclude_radius.to_f64() * exclude_radius.to_f64()
+                if clearance is .Some(_) && space is .None {
+                    fail pcg_err("PCG clearance filter requires authored scene physics")
+                }
+                let seed = pcg_node_seed(g.seed, id, 0u32)
+                let rng = RandomStream.new(RandomState.new(seed, id, 0u32))?
+                let sp = (spacing ?? 0.0f32).to_f64()
+                let cells = pe_codec.SortedMap.new<Vec<pe_math.DVec2>>()
+                let cells3 = pe_codec.SortedMap.new<Vec<pe_math.DVec3>>()
+                let rejected = pe_codec.SortedMap.new<u64>()
+                let out = Vec.new<PcgPoint>()
+                let skip_paths = mask_filter.skips_roads()
+
+                for pi in 0u64..incoming.len() {
+                    std.fuel.charge(1u64)
+                    let pt = incoming[pi].clone_point()
+                    let x = pt.transform.translation[0u64]
+                    let y = pt.transform.translation[1u64]
+                    let z = pt.transform.translation[2u64]
+                    let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
+                    if !require_tags.is_empty() {
+                        let ok = false
+                        for ti in 0u64..require_tags.len() {
+                            if str_vec_contains(pt.tags.view_of(), require_tags[ti]) { ok = true; break }
+                        }
+                        if !ok { bump_rej(mut rejected, "tags"); continue }
+                    }
+                    if !inc_masks.is_empty() {
+                        let ok = false
+                        for mi in 0u64..inc_masks.len() { if inc_masks[mi].contains([pt2.x, pt2.y]) { ok = true; break } }
+                        if !ok { bump_rej(mut rejected, "includeRegion"); continue }
+                    }
+                    let in_exc = false
+                    for mi in 0u64..exc_masks.len() { if exc_masks[mi].contains([pt2.x, pt2.y]) { in_exc = true; break } }
+                    if in_exc { bump_rej(mut rejected, "excludeRegion"); continue }
+                    if !excluded_pos.is_empty() {
+                        let too_close = false
+                        for ei in 0u64..excluded_pos.len() {
+                            let dx = x.to_f64() - excluded_pos[ei][0u64].to_f64()
+                            let dz = z.to_f64() - excluded_pos[ei][1u64].to_f64()
+                            if dx * dx + dz * dz <= exc_r2 { too_close = true; break }
+                        }
+                        if too_close { bump_rej(mut rejected, "excludeTag"); continue }
+                    }
+                    if height_range is .Some(hr) && (y < hr[0u64] || y > hr[1u64]) {
+                        bump_rej(mut rejected, "height"); continue
+                    }
+
+                    if use_mesh {
+                        let cached_valid = match pt.surface {
+                            .Some(s) => std.f32.abs(s.point[0u64] - x) <= 1.0e-3f32 && std.f32.abs(s.point[2u64] - z) <= 1.0e-3f32
+                            .None => false
+                        }
+                        let resolved: Option<TerrainSurfaceSample> = if cached_valid && surface_mode is .None {
+                            match pt.surface { .Some(s) => .Some(s.clone_sample()), .None => .None }
+                        } else {
+                            let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                            if col.is_empty() {
+                                .None
+                            } else if surface_mode is .Some(mode) {
+                                let allowed = select_surface_hit_indices(col.view_of(), mode)
+                                if allowed.is_empty() {
+                                    .None
+                                } else if pt.surface is .Some(_) {
+                                    match nearest_col_idx(col.view_of(), y) {
+                                        .Some(idx) => {
+                                            let ok = false
+                                            for k in 0u64..allowed.len() { if allowed[k] == idx { ok = true; break } }
+                                            if ok { .Some(col[idx].clone_sample()) } else { .None }
+                                        }
+                                        .None => .None
+                                    }
+                                } else {
+                                    match nearest_hit_idx(col.view_of(), allowed.view_of(), y) {
+                                        .Some(idx) => .Some(col[idx].clone_sample())
+                                        .None => .None
+                                    }
+                                }
+                            } else if pt.surface is .Some(_) {
+                                match nearest_col_idx(col.view_of(), y) {
+                                    .Some(idx) => .Some(col[idx].clone_sample())
+                                    .None => .None
+                                }
+                            } else {
+                                .Some(col[col.len() - 1u64].clone_sample())
+                            }
+                        }
+                        let .Some(sample) = resolved else { bump_rej(mut rejected, "surface"); continue }
+                        let mres = mask_filter.check(sample)
+                        if !(mres is .Ok) {
+                            let reason = match mres {
+                                .Path => "path", .Mask => "mask", .Material => "material", .TerrainRegion => "terrainRegion", .Ok => ""
+                            }
+                            bump_rej(mut rejected, reason)
+                            continue
+                        }
+                        if max_water_depth is .Some(lim) {
+                            if terrain.rest_water_height(project.water_y, x, z) is .Some(wh) && (wh - sample.point[1u64] > lim) {
+                                bump_rej(mut rejected, "water"); continue
+                            }
+                        }
+                        let eff_mode = surface_mode ?? pt.surface_mode
+                        if max_slope_degrees is .Some(_) || min_slope_degrees is .Some(_) {
+                            let sdeg = effective_slope_deg(sample, eff_mode)
+                            if (max_slope_degrees is .Some(mx) && sdeg > mx + 1.0e-4f32)
+                                || (min_slope_degrees is .Some(mn) && sdeg + 1.0e-4f32 < mn)
+                            {
+                                bump_rej(mut rejected, "slope"); continue
+                            }
+                        }
+                        if clearance is .Some(r) && space is .Some(sp_auth) {
+                            let f = filter.clone_filter(); f.limit = 1u64; f.terrain = false
+                            let ov = PhysicsQuery.Overlap {
+                                shape: .Sphere { radius: r }
+                                translation: clearance_sphere_center([x, y, z], normalized_surface_normal(sample.normal), r)
+                                rotation: UNIT_QUAT_F32
+                                filter: move f
+                            }
+                            if !sp_auth.physics.query(terrain, ov)?.is_empty() {
+                                bump_rej(mut rejected, "clearance"); continue
+                            }
+                        }
+                        if density is .Some(d) {
+                            let s = rng.fork(pt.slot)
+                            if s.unit()?.to_f32() > d { bump_rej(mut rejected, "density"); continue }
+                        }
+                        if sp > 0.0 {
+                            let pt3 = pe_math.DVec3.new(x.to_f64(), y.to_f64(), z.to_f64())
+                            let cx = std.f64.floor(pt2.x / sp).to_i32()
+                            let cz = std.f64.floor(pt2.y / sp).to_i32()
+                            let sp2 = sp * sp
+                            let close = false
+                            for da in -1i32..=1i32 {
+                                for db in -1i32..=1i32 {
+                                    if cells3.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
+                                        for k in 0u64..v.len() { if dvec3_dist_sq(v[k], pt3) < sp2 { close = true; break } }
+                                    }
+                                    if close { break }
+                                }
+                                if close { break }
+                            }
+                            if close { bump_rej(mut rejected, "spacing"); continue }
+                            let ck = cell_key(cx, cz)
+                            let vc = cells3.remove(ck) ?? Vec.new<pe_math.DVec3>()
+                            vc.push(pt3)
+                            let _ = cells3.insert(move ck, move vc)
+                        }
+                        pt.surface = .Some(move sample)
+                        if surface_mode is .Some(m) { pt.surface_mode = m }
+                        out.push(move pt)
+                        continue
+                    }
+
+                    // Legacy terrain filter
+                    if skip_paths && terrain.road(x, z) < 1.0f32 { bump_rej(mut rejected, "path"); continue }
+                    if max_water_depth is .Some(lim) {
+                        let gh = if terrain.form == .Void { y } else { terrain.height(x, z) }
+                        if terrain.rest_water_height(project.water_y, x, z) is .Some(wh) && (wh - gh > lim) {
+                            bump_rej(mut rejected, "water"); continue
+                        }
+                    }
+                    if max_slope_degrees is .Some(_) || min_slope_degrees is .Some(_) {
+                        let n = if terrain.form == .Void { pe_math.DVec3.unit_y() } else { terrain.normal(x, z).as_dvec3().normalize() }
+                        let sdeg = f64_to_deg(std.f64.acos(pe_math.f64_clamp(n.y, -1.0, 1.0))).to_f32()
+                        if (max_slope_degrees is .Some(mx) && sdeg > mx + 1.0e-4f32)
+                            || (min_slope_degrees is .Some(mn) && sdeg + 1.0e-4f32 < mn)
+                        {
+                            bump_rej(mut rejected, "slope"); continue
+                        }
+                    }
+                    if clearance is .Some(r) && space is .Some(sp_auth) {
+                        let f = filter.clone_filter(); f.limit = 1u64; f.terrain = false
+                        let ov = PhysicsQuery.Overlap {
+                            shape: .Sphere { radius: r }, translation: [x, y + r + 0.001f32, z],
+                            rotation: UNIT_QUAT_F32, filter: move f,
+                        }
+                        if !sp_auth.physics.query(terrain, ov)?.is_empty() {
+                            bump_rej(mut rejected, "clearance"); continue
+                        }
+                    }
+                    if density is .Some(d) {
+                        let s = rng.fork(pt.slot)
+                        if s.unit()?.to_f32() > d { bump_rej(mut rejected, "density"); continue }
+                    }
+                    if sp > 0.0 {
+                        let cx = std.f64.floor(pt2.x / sp).to_i32()
+                        let cz = std.f64.floor(pt2.y / sp).to_i32()
+                        let sp2 = sp * sp
+                        let close = false
+                        for da in -1i32..=1i32 {
+                            for db in -1i32..=1i32 {
+                                if cells.get_view(cell_key(cx + da, cz + db)) is .Some(v) {
+                                    for k in 0u64..v.len() { if dvec2_dist_sq(v[k], pt2) < sp2 { close = true; break } }
+                                }
+                                if close { break }
+                            }
+                            if close { break }
+                        }
+                        if close { bump_rej(mut rejected, "spacing"); continue }
+                        let ck = cell_key(cx, cz)
+                        let vc = cells.remove(ck) ?? Vec.new<pe_math.DVec2>()
+                        vc.push(pt2)
+                        let _ = cells.insert(move ck, move vc)
+                    }
+                    out.push(move pt)
+                }
+                let _ = stats.insert(id.clone(), PcgNodeStats { input: in_count, output: out.len(), rejected: move rejected })
+                let _ = streams.insert(id.clone(), move out)
+            }
+
+            .Transform { id, input, offset, jitter_translation, yaw_degrees, pitch_degrees, roll_degrees, scale, align_normal, snap_terrain, add_tags, surface_mode } => {
+                let .Some(src_list) = streams.get_view(input) else {
+                    fail pcg_err("PCG transform $id: unknown input node $input")
+                }
+                let incoming = Vec.with_capacity<PcgPoint>(src_list.len())
+                for k in 0u64..src_list.len() { incoming.push(src_list[k].clone_point()) }
+                let in_count = incoming.len()
+                for k in 0u64..3u64 {
+                    if !std.f32.is_finite(offset[k]) || std.f32.abs(offset[k]) > 1024.0f32
+                        || !std.f32.is_finite(jitter_translation[k]) || std.f32.abs(jitter_translation[k]) > 1024.0f32
+                    {
+                        fail pcg_err("PCG transform $id: offset and jitter must be finite within ±1024 m")
+                    }
+                }
+                if yaw_degrees is .Some(r) { check_ordered_range_f32(r, -36000.0f32, 36000.0f32, "yawDegrees")? }
+                if pitch_degrees is .Some(r) { check_ordered_range_f32(r, -180.0f32, 180.0f32, "pitchDegrees")? }
+                if roll_degrees is .Some(r) { check_ordered_range_f32(r, -180.0f32, 180.0f32, "rollDegrees")? }
+                if scale is .Some(r) { check_ordered_range_f32(r, 0.001f32, 200.0f32, "scale")? }
+
+                let seed = pcg_node_seed(g.seed, id, 0u32)
+                let rng = RandomStream.new(RandomState.new(seed, id, 0u32))?
+                let out = Vec.with_capacity<PcgPoint>(in_count)
+                for pi in 0u64..in_count {
+                    std.fuel.charge(1u64)
+                    let pt = incoming[pi].clone_point()
+                    let s = rng.fork(pt.slot)
+                    let jx = if jitter_translation[0u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[0u64].to_f64() } else { 0.0 }
+                    let jy = if jitter_translation[1u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[1u64].to_f64() } else { 0.0 }
+                    let jz = if jitter_translation[2u64] > 0.0f32 { (s.unit()? * 2.0 - 1.0) * jitter_translation[2u64].to_f64() } else { 0.0 }
+                    let x = pt.transform.translation[0u64] + offset[0u64] + jx.to_f32()
+                    let z = pt.transform.translation[2u64] + offset[2u64] + jz.to_f32()
+                    let snapped_normal = Option<pe_math.DVec3>.None
+                    let y: f32 = if use_mesh && (snap_terrain || align_normal) {
+                        let col = sample_mesh_terrain_column(project.mesh_terrain, x, z)
+                        let mode = surface_mode ?? (if pt.surface is .Some(_) { SurfaceMode.All } else { SurfaceMode.Top })
+                        let allowed = select_surface_hit_indices(col.view_of(), mode)
+                        let m_idx = nearest_hit_idx(col.view_of(), allowed.view_of(), pt.transform.translation[1u64])
+                        if snap_terrain {
+                            let .Some(hi) = m_idx else { continue }
+                            let hit = col[hi]
+                            snapped_normal = .Some(normalized_surface_normal(hit.normal))
+                            let hy = hit.point[1u64] + offset[1u64] + jy.to_f32()
+                            pt.surface = .Some(hit.clone_sample())
+                            if surface_mode is .Some(m) { pt.surface_mode = m }
+                            hy
+                        } else {
+                            if m_idx is .Some(hi) {
+                                let hit = col[hi]
+                                snapped_normal = .Some(normalized_surface_normal(hit.normal))
+                                pt.surface = .Some(hit.clone_sample())
+                            }
+                            pt.transform.translation[1u64] + offset[1u64] + jy.to_f32()
+                        }
+                    } else {
+                        if snap_terrain && terrain.hole(x, z) { continue }
+                        if snap_terrain && terrain.form != .Void {
+                            terrain.height(x, z) + offset[1u64] + jy.to_f32()
+                        } else {
+                            pt.transform.translation[1u64] + offset[1u64] + jy.to_f32()
+                        }
+                    }
+                    pt.transform.translation = [canonical_f32(x), canonical_f32(y), canonical_f32(z)]
+                    min_x = pe_math.f32_min(min_x, x); min_z = pe_math.f32_min(min_z, z)
+                    max_x = pe_math.f32_max(max_x, x); max_z = pe_math.f32_max(max_z, z)
+
+                    let q = dquat_from_f32_array(pt.transform.rotation).normalize()
+                    if align_normal {
+                        if snapped_normal is .Some(n) {
+                            q = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), n).mul_quat(q)
+                        } else if !use_mesh && terrain.form != .Void {
+                            let n = terrain.normal(x, z).as_dvec3().normalize()
+                            q = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), n).mul_quat(q)
+                        }
+                    }
+                    if yaw_degrees is .Some(r) {
+                        let deg = r[0u64].to_f64() + (r[1u64].to_f64() - r[0u64].to_f64()) * s.unit()?
+                        q = q.mul_quat(spin(pe_math.DVec3.unit_y(), f64_to_rad(deg))).normalize()
+                    }
+                    if pitch_degrees is .Some(r) {
+                        let deg = r[0u64].to_f64() + (r[1u64].to_f64() - r[0u64].to_f64()) * s.unit()?
+                        q = q.mul_quat(spin(pe_math.DVec3.unit_x(), f64_to_rad(deg))).normalize()
+                    }
+                    if roll_degrees is .Some(r) {
+                        let deg = r[0u64].to_f64() + (r[1u64].to_f64() - r[0u64].to_f64()) * s.unit()?
+                        q = q.mul_quat(spin(pe_math.DVec3.unit_z(), f64_to_rad(deg))).normalize()
+                    }
+                    pt.transform.rotation = dquat_to_f32_array(q.normalize())
+                    if scale is .Some(r) {
+                        let sc = (r[0u64].to_f64() + (r[1u64].to_f64() - r[0u64].to_f64()) * s.unit()?).to_f32()
+                        pt.transform.scale = [
+                            canonical_f32(pt.transform.scale[0u64] * sc),
+                            canonical_f32(pt.transform.scale[1u64] * sc),
+                            canonical_f32(pt.transform.scale[2u64] * sc),
+                        ]
+                    }
+                    for ti in 0u64..add_tags.len() {
+                        if !str_vec_contains(pt.tags.view_of(), add_tags[ti]) { pt.tags.push(add_tags[ti].clone()) }
+                    }
+                    out.push(move pt)
+                }
+                let _ = stats.insert(id.clone(), PcgNodeStats { input: in_count, output: out.len(), rejected: pe_codec.SortedMap.new<u64>() })
+                let _ = streams.insert(id.clone(), move out)
+            }
+
+            .Merge { id, inputs } => {
+                if inputs.is_empty() { fail pcg_err("PCG merge $id: inputs must be nonempty") }
+                let out = Vec.new<PcgPoint>()
+                for si in 0u64..inputs.len() {
+                    let src_name = inputs[si]
+                    let .Some(list) = streams.get_view(src_name) else {
+                        fail pcg_err("PCG merge $id: unknown input node $src_name")
+                    }
+                    for k in 0u64..list.len() {
+                        if out.len() >= MAX_PCG_POINTS { fail pcg_err("PCG merge $id: exceeds $MAX_PCG_POINTS points") }
+                        let nxt = list[k].clone_point()
+                        nxt.slot = out.len().to_u32()
+                        out.push(move nxt)
+                    }
+                }
+                let n_out = out.len()
+                let _ = stats.insert(id.clone(), PcgNodeStats { input: n_out, output: n_out, rejected: pe_codec.SortedMap.new<u64>() })
+                let _ = streams.insert(id.clone(), move out)
+            }
+
+            .SpawnPrefab { id, input, prefab, overrides, tags, max_instances } => {
+                sink_count += 1u64
+                let .Some(incoming) = streams.get_view(input) else {
+                    fail pcg_err("PCG spawnPrefab $id: unknown input node $input")
+                }
+                if !project.prefabs.contains(prefab) && !project.prefab_trees.contains(prefab) {
+                    fail pcg_err("PCG spawnPrefab $id: unknown prefab $prefab")
+                }
+                let cap = min_u64(max_instances ?? 512u64, MAX_PCG_SPAWNS)
+                let take_n = min_u64(incoming.len(), cap)
+                for pi in 0u64..take_n {
+                    if spawns.len() >= MAX_PCG_SPAWNS {
+                        fail pcg_err("PCG graph exceeds $MAX_PCG_SPAWNS total spawned instances")
+                    }
+                    let pt = incoming[pi]
+                    let merged_tags = Vec.with_capacity<str>(pt.tags.len() + tags.len())
+                    for ti in 0u64..pt.tags.len() { merged_tags.push(pt.tags[ti].clone()) }
+                    for ti in 0u64..tags.len() {
+                        if !str_vec_contains(merged_tags.view_of(), tags[ti]) { merged_tags.push(tags[ti].clone()) }
+                    }
+                    min_x = pe_math.f32_min(min_x, pt.transform.translation[0u64])
+                    min_z = pe_math.f32_min(min_z, pt.transform.translation[2u64])
+                    max_x = pe_math.f32_max(max_x, pt.transform.translation[0u64])
+                    max_z = pe_math.f32_max(max_z, pt.transform.translation[2u64])
+                    let ovs = pe_codec.SortedMap.new<std.json.Value>()
+                    let ok = overrides.keys_cloned()
+                    for k in 0u64..ok.len() {
+                        if overrides.get_view(ok[k]) is .Some(val) { let _ = ovs.insert(ok[k].clone(), jclone(val)) }
+                    }
+                    spawns.push(PcgSpawn {
+                        node_id: id.clone(), slot: pt.slot, variation: pt.variation,
+                        prefab: prefab.clone(), transform: pt.transform, overrides: move ovs, tags: move merged_tags,
+                    })
+                }
+                let rej = pe_codec.SortedMap.new<u64>()
+                if incoming.len() > take_n {
+                    let _ = rej.insert("maxInstances", incoming.len() - take_n)
+                }
+                let _ = stats.insert(id.clone(), PcgNodeStats { input: incoming.len(), output: take_n, rejected: move rej })
+                let _ = streams.insert(id.clone(), Vec.new<PcgPoint>())
+            }
+        }
+    }
+
+    if sink_count == 0u64 {
+        fail pcg_err("PCG graph requires at least one spawnPrefab node")
+    }
+    let bounds: [f32; 4] = if std.f32.is_finite(min_x) && min_x < 1.0e37f32 {
+        [min_x, min_z, pe_math.f32_max(max_x, min_x + 0.01f32), pe_math.f32_max(max_z, min_z + 0.01f32)]
+    } else {
+        [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    }
+    PcgResult { spawns: move spawns, stats: move stats, bounds, sink_count }
+}
+
+/// Evaluates `graph` under a deterministic Venom `--fuel` / `std.fuel.run_metered` step budget.
+/// Returns `(PcgResult, fuel_consumed)` or fails cleanly if the fuel limit is exceeded.
+@deterministic
+pub fn PcgGraph.evaluate_metered(
+    g: PcgGraph,
+    project: PcgProject,
+    fuel_budget: u64,
+) -> (PcgResult, u64) fails { PcgError } {
+    let metered = std.fuel.run_metered<Option<PcgResult>>(fuel_budget, || {
+        match try g.evaluate(project, .None) {
+            .Ok(res) => .Some(move res)
+            .Err(_) => .None
+        }
+    })
+    let used = std.fuel.consumed()
+    match metered {
+        .Ok(opt_res) => {
+            match opt_res {
+                .Some(res) => (move res, used)
+                .None => fail pcg_err("PCG graph evaluation failed under metered fuel")
+            }
+        }
+        .Err(_) => fail pcg_err("PCG graph exceeded fuel budget of $fuel_budget steps")
+    }
+}
+
+/// Deterministic `SimPool`-parallel multi-tile PCG graph evaluator (bit-exact across 1/2/4/8 threads).
+@deterministic
+pub fn evaluate_pcg_tiles_parallel(graphs: [PcgGraph], project: PcgProject) -> Vec<Option<PcgResult>> {
+    let n = graphs.len()
+    let out = Vec.with_capacity<Option<PcgResult>>(n)
+    for _ in 0u64..n { out.push(.None) }
+    if n == 0u64 { return out }
+    std.sync.SimPool.par_chunks_mut<Option<PcgResult>>(mut out.items.slice_mut(0u64, n), 1u64, |chunk_idx, mut dst| {
+        if (try graphs[chunk_idx].evaluate(project, .None)) is .Ok(res) {
+            dst[0u64] = .Some(move res)
+        }
+    })
+    out
+}

@@ -1,0 +1,249 @@
+/// Quad aerodynamic pressure and skin-drag integration with `AtmosphereField`
+/// and stage weather/volume coupling.
+/// Exact 1:1 port of `plugins/cloth/src/air.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@derive(Copy, Eq, Show)
+pub struct AirSample {
+    pub weather_wind: f32
+    pub volume_velocity: pe_math.Vec3
+    pub atmosphere_wind: Option<pe_math.Vec3>
+}
+
+pub fn AirSample.default() -> AirSample {
+    AirSample {
+        weather_wind: 0.0f32
+        volume_velocity: pe_math.Vec3.zero()
+        atmosphere_wind: .None
+    }
+}
+
+/// Sample wind from any `pe_plugin.AtmosphereField` (when active) or fall back to
+/// `stage.weather` + `stage.volumes`.
+@deterministic
+pub fn sample_air_generic<A: pe_plugin.AtmosphereField>(
+    point: pe_math.Vec3,
+    seconds: f32,
+    stage: ClothStage,
+    atmo: Option<A>,
+) -> AirSample {
+    if atmo is .Some(field) {
+        let s = pe_plugin.AtmosphereField.sample(field, point, seconds)
+        return AirSample {
+            weather_wind: stage.weather.wind
+            volume_velocity: s.wind
+            atmosphere_wind: .Some(s.wind)
+        }
+    }
+    let w = stage.weather
+    let sum: f32 = 0.0f32
+    let drift = pe_math.Vec3.zero()
+    for i in 0u64..stage.volumes.len() {
+        let v = stage.volumes[i]
+        let d = v.sample(point, seconds, w.wind)
+        sum += d
+        drift = drift.add(pe_math.Vec3.from_array(v.velocity).scale(d))
+    }
+    if sum > 0.0f32 {
+        drift = drift.scale(1.0f32 / sum)
+    }
+    AirSample {
+        weather_wind: w.wind
+        volume_velocity: drift
+        atmosphere_wind: .None
+    }
+}
+
+/// Concrete convenience wrapper using `UniformAtmoField` (active flag selects direct field vs stage fallback).
+@deterministic
+pub fn sample_air(
+    point: pe_math.Vec3,
+    seconds: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+) -> AirSample {
+    if atmo.active {
+        sample_air_generic<UniformAtmoField>(point, seconds, stage, .Some(atmo))
+    } else {
+        sample_air_generic<UniformAtmoField>(point, seconds, stage, .None)
+    }
+}
+
+/// Combine fabric wind, climate scaling, advection, and global `wind_coupling` for one point.
+@deterministic @inline
+pub fn combine_wind(c: PanelFabric, sample: AirSample, wind_coupling: f32) -> pe_math.Vec3 {
+    if sample.atmosphere_wind is .Some(atmo_wind) {
+        let clim_on = if c.climate.x != 0.0f32 || c.climate.y != 0.0f32 || c.climate.z != 0.0f32 { 1.0f32 } else { 0.0f32 }
+        let scale = wind_coupling * pe_math.f32_max(c.advection, clim_on)
+        c.wind.add(atmo_wind.scale(scale))
+    } else {
+        let term = c.climate.scale(sample.weather_wind).add(sample.volume_velocity.scale(c.advection))
+        c.wind.add(term.scale(wind_coupling))
+    }
+}
+
+/// Integrate aerodynamic pressure and tangential skin drag on each quad of the 7×8 split-leaf grid.
+@deterministic
+pub fn air_integrate(
+    c: PanelFabric,
+    x: [pe_math.Vec3; 56],
+    v: [pe_math.Vec3; 56],
+    mut loads: [pe_math.Vec3; 56],
+    mut m: Metrics,
+    dt: f32,
+    seconds: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    wind_coupling: f32,
+) {
+    let spatial = (c.climate.x != 0.0f32 || c.climate.y != 0.0f32 || c.climate.z != 0.0f32) || c.advection > 0.0f32
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let qtr4 = std.simd.f32x4.splat(0.25f32)
+    let half4 = std.simd.f32x4.splat(0.5f32)
+    let eps9 = std.simd.f32x4.splat(1.0e-9f32)
+    let cp4 = std.simd.f32x4.splat(0.6125f32 * c.pressure)
+    let cs4 = std.simd.f32x4.splat(0.6125f32 * c.skin)
+    let dt4 = std.simd.f32x4.splat(dt)
+    let dens4 = std.simd.f32x4.splat(c.density)
+    let wind_const = vec_limit(c.wind, 48.0f32)
+    let wind_clipped = c.wind.length_squared() > 48.0f32 * 48.0f32
+    let k: u64 = 0u64
+    while k + 4u64 <= PAT_CELLS {
+        let k0 = k; let k1 = k + 1u64; let k2 = k + 2u64; let k3 = k + 3u64
+        let i0 = (k0 / PAT_SIZE) * PAT_STRIDE + (k0 % PAT_SIZE) + (if (k0 % PAT_SIZE) >= PAT_HALF { 1u64 } else { 0u64 })
+        let i1 = (k1 / PAT_SIZE) * PAT_STRIDE + (k1 % PAT_SIZE) + (if (k1 % PAT_SIZE) >= PAT_HALF { 1u64 } else { 0u64 })
+        let i2 = (k2 / PAT_SIZE) * PAT_STRIDE + (k2 % PAT_SIZE) + (if (k2 % PAT_SIZE) >= PAT_HALF { 1u64 } else { 0u64 })
+        let i3 = (k3 / PAT_SIZE) * PAT_STRIDE + (k3 % PAT_SIZE) + (if (k3 % PAT_SIZE) >= PAT_HALF { 1u64 } else { 0u64 })
+        let j0 = i0 + 1u64; let l0 = i0 + PAT_STRIDE; let h0 = l0 + 1u64
+        let j1 = i1 + 1u64; let l1 = i1 + PAT_STRIDE; let h1 = l1 + 1u64
+        let j2 = i2 + 1u64; let l2 = i2 + PAT_STRIDE; let h2 = l2 + 1u64
+        let j3 = i3 + 1u64; let l3 = i3 + PAT_STRIDE; let h3 = l3 + 1u64
+        let w0 = wind_const; let w1 = wind_const; let w2 = wind_const; let w3 = wind_const
+        if spatial {
+            let r0 = combine_wind(c, sample_air(x[i0].add(x[j0]).add(x[l0]).add(x[h0]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
+            let r1 = combine_wind(c, sample_air(x[i1].add(x[j1]).add(x[l1]).add(x[h1]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
+            let r2 = combine_wind(c, sample_air(x[i2].add(x[j2]).add(x[l2]).add(x[h2]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
+            let r3 = combine_wind(c, sample_air(x[i3].add(x[j3]).add(x[l3]).add(x[h3]).scale(0.25f32), seconds, stage, atmo), wind_coupling)
+            m.requested = m.requested.add(r0).add(r1).add(r2).add(r3)
+            if r0.length_squared() > 48.0f32 * 48.0f32 || r1.length_squared() > 48.0f32 * 48.0f32
+                || r2.length_squared() > 48.0f32 * 48.0f32 || r3.length_squared() > 48.0f32 * 48.0f32
+            {
+                m.clipped = m.clipped | 1u32
+            }
+            w0 = vec_limit(r0, 48.0f32); w1 = vec_limit(r1, 48.0f32)
+            w2 = vec_limit(r2, 48.0f32); w3 = vec_limit(r3, 48.0f32)
+        } else {
+            m.requested = m.requested.add(c.wind).add(c.wind).add(c.wind).add(c.wind)
+            if wind_clipped { m.clipped = m.clipped | 1u32 }
+        }
+        let wx4 = std.simd.f32x4.from_array([w0.x, w1.x, w2.x, w3.x])
+        let wy4 = std.simd.f32x4.from_array([w0.y, w1.y, w2.y, w3.y])
+        let wz4 = std.simd.f32x4.from_array([w0.z, w1.z, w2.z, w3.z])
+        let vavg_x = (((std.simd.f32x4.from_array([v[i0].x, v[i1].x, v[i2].x, v[i3].x])
+            + std.simd.f32x4.from_array([v[j0].x, v[j1].x, v[j2].x, v[j3].x]))
+            + std.simd.f32x4.from_array([v[l0].x, v[l1].x, v[l2].x, v[l3].x]))
+            + std.simd.f32x4.from_array([v[h0].x, v[h1].x, v[h2].x, v[h3].x])) * qtr4
+        let vavg_y = (((std.simd.f32x4.from_array([v[i0].y, v[i1].y, v[i2].y, v[i3].y])
+            + std.simd.f32x4.from_array([v[j0].y, v[j1].y, v[j2].y, v[j3].y]))
+            + std.simd.f32x4.from_array([v[l0].y, v[l1].y, v[l2].y, v[l3].y]))
+            + std.simd.f32x4.from_array([v[h0].y, v[h1].y, v[h2].y, v[h3].y])) * qtr4
+        let vavg_z = (((std.simd.f32x4.from_array([v[i0].z, v[i1].z, v[i2].z, v[i3].z])
+            + std.simd.f32x4.from_array([v[j0].z, v[j1].z, v[j2].z, v[j3].z]))
+            + std.simd.f32x4.from_array([v[l0].z, v[l1].z, v[l2].z, v[l3].z]))
+            + std.simd.f32x4.from_array([v[h0].z, v[h1].z, v[h2].z, v[h3].z])) * qtr4
+        let rel_x = wx4 - vavg_x; let rel_y = wy4 - vavg_y; let rel_z = wz4 - vavg_z
+        let d1x = std.simd.f32x4.from_array([x[h0].x, x[h1].x, x[h2].x, x[h3].x]) - std.simd.f32x4.from_array([x[i0].x, x[i1].x, x[i2].x, x[i3].x])
+        let d1y = std.simd.f32x4.from_array([x[h0].y, x[h1].y, x[h2].y, x[h3].y]) - std.simd.f32x4.from_array([x[i0].y, x[i1].y, x[i2].y, x[i3].y])
+        let d1z = std.simd.f32x4.from_array([x[h0].z, x[h1].z, x[h2].z, x[h3].z]) - std.simd.f32x4.from_array([x[i0].z, x[i1].z, x[i2].z, x[i3].z])
+        let d2x = std.simd.f32x4.from_array([x[j0].x, x[j1].x, x[j2].x, x[j3].x]) - std.simd.f32x4.from_array([x[l0].x, x[l1].x, x[l2].x, x[l3].x])
+        let d2y = std.simd.f32x4.from_array([x[j0].y, x[j1].y, x[j2].y, x[j3].y]) - std.simd.f32x4.from_array([x[l0].y, x[l1].y, x[l2].y, x[l3].y])
+        let d2z = std.simd.f32x4.from_array([x[j0].z, x[j1].z, x[j2].z, x[j3].z]) - std.simd.f32x4.from_array([x[l0].z, x[l1].z, x[l2].z, x[l3].z])
+        let crx = d1y * d2z - d1z * d2y
+        let cry = d1z * d2x - d1x * d2z
+        let crz = d1x * d2y - d1y * d2x
+        let mag = ((crx * crx + cry * cry) + crz * crz).max(z4).sqrt()
+        let area = half4 * mag
+        let inv_mag = one4 / mag.max(eps9)
+        let nx = crx * inv_mag; let ny = cry * inv_mag; let nz = crz * inv_mag
+        let nspd = (rel_x * nx + rel_y * ny) + rel_z * nz
+        let tx = rel_x - nx * nspd; let ty = rel_y - ny * nspd; let tz = rel_z - nz * nspd
+        let tmag = ((tx * tx + ty * ty) + tz * tz).max(z4).sqrt()
+        let a4 = cp4 * nspd.abs()
+        let b4 = cs4 * tmag
+        let p4 = (nspd * a4) / (one4 + (dt4 * a4) / dens4)
+        let sh4 = b4 / (one4 + (dt4 * b4) / dens4)
+        let fx = (nx * p4 + tx * sh4) * area
+        let fy = (ny * p4 + ty * sh4) * area
+        let fz = (nz * p4 + tz * sh4) * area
+        let sx = (fx * qtr4).to_array(); let sy = (fy * qtr4).to_array(); let sz = (fz * qtr4).to_array()
+        let fxa = fx.to_array(); let fya = fy.to_array(); let fza = fz.to_array()
+        let pa_arr = (area * p4.abs()).to_array()
+        let ar_arr = area.to_array()
+        m.wind = m.wind.add(w0).add(w1).add(w2).add(w3)
+        m.air = m.air
+            .add(pe_math.Vec3.new(fxa[0u64], fya[0u64], fza[0u64]))
+            .add(pe_math.Vec3.new(fxa[1u64], fya[1u64], fza[1u64]))
+            .add(pe_math.Vec3.new(fxa[2u64], fya[2u64], fza[2u64]))
+            .add(pe_math.Vec3.new(fxa[3u64], fya[3u64], fza[3u64]))
+        m.pascals = (((m.pascals + pa_arr[0u64]) + pa_arr[1u64]) + pa_arr[2u64]) + pa_arr[3u64]
+        m.area = (((m.area + ar_arr[0u64]) + ar_arr[1u64]) + ar_arr[2u64]) + ar_arr[3u64]
+        let s0 = pe_math.Vec3.new(sx[0u64], sy[0u64], sz[0u64])
+        loads[i0] = loads[i0].add(s0); loads[j0] = loads[j0].add(s0); loads[l0] = loads[l0].add(s0); loads[h0] = loads[h0].add(s0)
+        let s1 = pe_math.Vec3.new(sx[1u64], sy[1u64], sz[1u64])
+        loads[i1] = loads[i1].add(s1); loads[j1] = loads[j1].add(s1); loads[l1] = loads[l1].add(s1); loads[h1] = loads[h1].add(s1)
+        let s2 = pe_math.Vec3.new(sx[2u64], sy[2u64], sz[2u64])
+        loads[i2] = loads[i2].add(s2); loads[j2] = loads[j2].add(s2); loads[l2] = loads[l2].add(s2); loads[h2] = loads[h2].add(s2)
+        let s3 = pe_math.Vec3.new(sx[3u64], sy[3u64], sz[3u64])
+        loads[i3] = loads[i3].add(s3); loads[j3] = loads[j3].add(s3); loads[l3] = loads[l3].add(s3); loads[h3] = loads[h3].add(s3)
+        k += 4u64
+    }
+    while k < PAT_CELLS {
+        let bump: u64 = if (k % PAT_SIZE) >= PAT_HALF { 1u64 } else { 0u64 }
+        let i = (k / PAT_SIZE) * PAT_STRIDE + (k % PAT_SIZE) + bump
+        let j = i + 1u64
+        let l = i + PAT_STRIDE
+        let h = l + 1u64
+        let raw = if spatial {
+            let center = x[i].add(x[j]).add(x[l]).add(x[h]).scale(0.25f32)
+            let sample = sample_air(center, seconds, stage, atmo)
+            combine_wind(c, sample, wind_coupling)
+        } else {
+            c.wind
+        }
+        m.requested = m.requested.add(raw)
+        if raw.length_squared() > 48.0f32 * 48.0f32 {
+            m.clipped = m.clipped | 1u32
+        }
+        let wind = vec_limit(raw, 48.0f32)
+        let rel = wind.sub(v[i].add(v[j]).add(v[l]).add(v[h]).scale(0.25f32))
+        let cross = x[h].sub(x[i]).cross(x[j].sub(x[l]))
+        let mag = vec_len(cross)
+        let area = 0.5f32 * mag
+        let n = cross.scale(1.0f32 / pe_math.f32_max(mag, 1.0e-9f32))
+        let normal_speed = rel.dot(n)
+        let tangent = rel.sub(n.scale(normal_speed))
+        let a = 0.6125f32 * c.pressure * std.f32.abs(normal_speed)
+        let b = 0.6125f32 * c.skin * vec_len(tangent)
+        let p = normal_speed * a / (1.0f32 + dt * a / c.density)
+        let shear = b / (1.0f32 + dt * b / c.density)
+        let force = n.scale(p).add(tangent.scale(shear)).scale(area)
+        m.wind = m.wind.add(wind)
+        m.air = m.air.add(force)
+        m.pascals = m.pascals + area * std.f32.abs(p)
+        m.area = m.area + area
+        let share = force.scale(0.25f32)
+        loads[i] = loads[i].add(share)
+        loads[j] = loads[j].add(share)
+        loads[l] = loads[l].add(share)
+        loads[h] = loads[h].add(share)
+        k += 1u64
+    }
+    m.pascals = m.pascals / pe_math.f32_max(m.area, 1.0e-7f32)
+    m.requested = m.requested.scale(1.0f32 / PAT_CELLS.to_f32())
+    m.wind = if !spatial {
+        vec_limit(c.wind, 48.0f32)
+    } else {
+        m.wind.scale(1.0f32 / PAT_CELLS.to_f32())
+    }
+}

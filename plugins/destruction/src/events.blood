@@ -1,0 +1,613 @@
+/// Stable event journal (`HistoryComponent` ring + `ContactTailComponent` overflow appendix),
+/// pagination cursor (`Cursor`), deterministic contact ranking (`rank_strongest`),
+/// and normalized idempotent request signatures (`requests`).
+///
+/// 1:1 port of `events.rs`, `pages.rs`, `rank.rs`, and `requests.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+// Event kinds (exact Psychoscript ABI)
+pub const EV_BREAK: u32   = 1u32
+pub const EV_DETACH: u32  = 2u32
+pub const EV_RESTORE: u32 = 3u32
+pub const EV_LAND: u32    = 4u32
+pub const EV_CONTACT: u32 = 5u32
+pub const EV_SLEEP: u32   = 6u32
+pub const EV_WAKE: u32    = 7u32
+pub const EV_REPAIR: u32  = 8u32
+pub const EV_ANCHOR: u32  = 9u32
+pub const EV_HIT: u32     = 10u32
+pub const EV_ENTER: u32   = 11u32
+pub const EV_BURST: u32   = 12u32
+
+// Request method IDs (exact `requests.rs` parity)
+pub const METHOD_APPLY: u32         = 1u32
+pub const METHOD_DETACH: u32        = 2u32
+pub const METHOD_ANCHOR: u32        = 3u32
+pub const METHOD_CONNECT: u32       = 4u32
+pub const METHOD_RESTORE: u32       = 5u32
+pub const METHOD_IMPULSE: u32       = 6u32
+pub const METHOD_CUE: u32           = 7u32
+pub const METHOD_RETIRE: u32        = 8u32
+pub const METHOD_CANCEL: u32        = 9u32
+pub const METHOD_COMMIT: u32        = 10u32
+pub const METHOD_ABORT_RESTORE: u32 = 11u32
+
+pub fn method_id(name: str) -> u32 {
+    if name == "apply" { return METHOD_APPLY }
+    if name == "detach" { return METHOD_DETACH }
+    if name == "anchor" { return METHOD_ANCHOR }
+    if name == "connect" { return METHOD_CONNECT }
+    if name == "restore" { return METHOD_RESTORE }
+    if name == "impulse" { return METHOD_IMPULSE }
+    if name == "cue" { return METHOD_CUE }
+    if name == "retire" { return METHOD_RETIRE }
+    if name == "cancel" { return METHOD_CANCEL }
+    if name == "commit" { return METHOD_COMMIT }
+    if name == "abortRestore" { return METHOD_ABORT_RESTORE }
+    0u32
+}
+
+/// Canonical float bits (`-0.0` -> `0`).
+@inline
+@deterministic
+pub fn f32_bits_canon(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+@inline
+@deterministic
+pub fn vec3_bits_canon(v: [f32; 3]) -> [u32; 3] {
+    [f32_bits_canon(v[0u64]), f32_bits_canon(v[1u64]), f32_bits_canon(v[2u64])]
+}
+
+pub fn arg_u32(args: std.json.Value, key: str) -> u32 {
+    let .Some(v) = jget(args, key) else { return 0u32 }
+    j_as_u32_exact(v) ?? 0u32
+}
+
+pub fn arg_set(args: std.json.Value, key: str) -> Result<PartSet, u32> {
+    match jget(args, key) {
+        .Some(v) => {
+            if v is .List { .. } {
+                match PartSet.from_json(v) {
+                    .Some(s) => .Ok(move s)
+                    .None => .Err(RANGE)
+                }
+            } else {
+                .Ok(PartSet.from_u32(j_as_u32_exact(v) ?? 0u32))
+            }
+        }
+        .None => .Ok(PartSet.from_u32(0u32))
+    }
+}
+
+pub fn arg_bool(args: std.json.Value, key: str) -> bool {
+    let .Some(v) = jget(args, key) else { return false }
+    v.as_bool() ?? false
+}
+
+pub fn arg_f32(args: std.json.Value, key: str) -> f32 {
+    let .Some(v) = jget(args, key) else { return 0.0f32 }
+    j_as_f32_finite(v) ?? 0.0f32
+}
+
+pub fn arg_vec3(args: std.json.Value, key: str) -> [f32; 3] {
+    let .Some(v) = jget(args, key) else { return [0.0f32, 0.0f32, 0.0f32] }
+    j_as_vec3_f32(v) ?? [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Builds the exact normalized idempotent request signature (`requests.rs::signature`).
+pub fn request_signature(method: str, args: std.json.Value) -> Vec<u32> {
+    let words = Vec.filled<u32>(PAYLOAD_WORDS, 0u32)
+    let group = match arg_set(args, "group") {
+        .Ok(g) => move g
+        .Err(_) => PartSet.default()
+    }
+    if method == "apply" || method == "detach" || method == "anchor" || method == "restore" || method == "impulse" {
+        words[0u64] = group.word_at(0u64)
+        let upper = group.upper_words()
+        for i in 0u64..upper.len() { words.push(upper[i]) }
+    }
+    if method == "apply" {
+        words[1u64] = arg_u32(args, "bond")
+        let pb = vec3_bits_canon(arg_vec3(args, "point"))
+        words[2u64] = pb[0u64]; words[3u64] = pb[1u64]; words[4u64] = pb[2u64]
+        let eb = vec3_bits_canon(arg_vec3(args, "extent"))
+        words[5u64] = eb[0u64]; words[6u64] = eb[1u64]; words[7u64] = eb[2u64]
+        words[8u64] = if arg_bool(args, "world") { 1u32 } else { 0u32 }
+        words[9u64] = arg_u32(args, "shape")
+        words[10u64] = f32_bits_canon(arg_f32(args, "falloff"))
+        words[11u64] = arg_u32(args, "material")
+        words[12u64] = arg_u32(args, "mode")
+        words[13u64] = f32_bits_canon(arg_f32(args, "amount"))
+        words[14u64] = arg_u32(args, "cause")
+        words[15u64] = arg_u32(args, "delay")
+        words[16u64] = arg_u32(args, "duration")
+    } else if method == "detach" {
+        words[1u64] = arg_u32(args, "bond")
+        words[2u64] = arg_u32(args, "cause")
+    } else if method == "anchor" {
+        words[1u64] = if arg_bool(args, "release") { 1u32 } else { 0u32 }
+    } else if method == "connect" {
+        words[0u64] = arg_u32(args, "bond")
+    } else if method == "impulse" {
+        let pb = vec3_bits_canon(arg_vec3(args, "point"))
+        words[1u64] = pb[0u64]; words[2u64] = pb[1u64]; words[3u64] = pb[2u64]
+        let vb = vec3_bits_canon(arg_vec3(args, "vector"))
+        words[4u64] = vb[0u64]; words[5u64] = vb[1u64]; words[6u64] = vb[2u64]
+    } else if method == "cue" {
+        let pb = vec3_bits_canon(arg_vec3(args, "point"))
+        words[0u64] = pb[0u64]; words[1u64] = pb[1u64]; words[2u64] = pb[2u64]
+        words[3u64] = arg_u32(args, "material")
+        words[4u64] = arg_u32(args, "part")
+        words[5u64] = arg_u32(args, "cause")
+        words[6u64] = if arg_bool(args, "water") { 1u32 } else { 0u32 }
+    } else if method == "retire" {
+        let pb = vec3_bits_canon(arg_vec3(args, "point"))
+        words[0u64] = pb[0u64]; words[1u64] = pb[1u64]; words[2u64] = pb[2u64]
+        let eb = vec3_bits_canon(arg_vec3(args, "extent"))
+        words[3u64] = eb[0u64]; words[4u64] = eb[1u64]; words[5u64] = eb[2u64]
+        words[6u64] = arg_u32(args, "material")
+        words[7u64] = arg_u32(args, "shape")
+        words[8u64] = arg_u32(args, "through")
+    } else if method == "cancel" {
+        words[0u64] = arg_u32(args, "field")
+    }
+    words
+}
+
+// ============================================================================
+// Rank: Min-Heap Top-16 Contact Selector (`rank.rs::strongest`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ContactRankRow {
+    pub index: u64
+    pub begin: bool
+    pub impulse: f32
+}
+
+/// Selects up to `RANK_KEEP` (16) strongest contacts from at most 64 rows, preferring
+/// contact starts (`begin == true`), then larger normal impulses, then earlier index.
+/// Returns `(selected_bitmask_u64, omitted_count)`.
+@deterministic
+pub fn rank_strongest(rows: [ContactRankRow]) -> (u64, u32) {
+    let keys: [u64; 16] = [0u64; 16]
+    let count: u64 = 0u64
+    let mask: u64 = 0u64
+    for r_idx in 0u64..rows.len() {
+        let row = rows[r_idx]
+        if row.index >= 64u64 { continue }
+        let mag: u64 = if row.impulse > 0.0f32 { std.f32.to_bits(row.impulse).to_u64() } else { 0u64 }
+        let beg: u64 = if row.begin { 1u64 } else { 0u64 }
+        let score: u64 = (beg << 38u64) | (mag << 6u64) | (63u64 - row.index)
+        count += 1u64
+        if count <= RANK_KEEP {
+            let k = count - 1u64
+            while k > 0u64 {
+                let parent = (k - 1u64) / 2u64
+                if keys[parent] <= score { break }
+                keys[k] = keys[parent]
+                k = parent
+            }
+            keys[k] = score
+        } else {
+            if score <= keys[0u64] { continue }
+            let evict_idx = 63u64 - (keys[0u64] & 63u64)
+            mask = mask ^ (1u64 << evict_idx)
+            let k: u64 = 0u64
+            while k < RANK_KEEP / 2u64 {
+                let left = k * 2u64 + 1u64
+                let right = left + 1u64
+                let best = if right < RANK_KEEP && keys[right] < keys[left] { right } else { left }
+                if keys[best] >= score { break }
+                keys[k] = keys[best]
+                k = best
+            }
+            keys[k] = score
+        }
+        mask = mask | (1u64 << row.index)
+    }
+    let omitted: u32 = if count > RANK_KEEP { (count - RANK_KEEP).to_u32() } else { 0u32 }
+    (mask, omitted)
+}
+
+// ============================================================================
+// Events & Ring/Overflow Cursor (`events.rs` + `pages.rs`)
+// ============================================================================
+
+/// Bit-exact stable event ID (`events.rs::event_id`).
+@deterministic
+@overflow(wrap)
+pub fn event_id(target_id: str, seq: u32) -> u32 {
+    let salt: u32 = entity_key(target_id) * 0x045d9f3bu32
+    (((salt.to_u64() + seq.to_u64()) % 0xffff_ffffu64).to_u32()) + 1u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DestructionEvent {
+    pub kind: u32
+    pub part: u32
+    pub bond: u32
+    pub point: [f32; 3]
+    pub cause: u32
+    pub material: u32
+    pub input: f32
+    pub applied: f32
+}
+
+pub fn DestructionEvent.default() -> DestructionEvent {
+    DestructionEvent {
+        kind: 0u32
+        part: 0u32
+        bond: 0u32
+        point: [0.0f32, 0.0f32, 0.0f32]
+        cause: 0u32
+        material: 0u32
+        input: 0.0f32
+        applied: 0.0f32
+    }
+}
+
+pub fn count_this_tick(history: HistoryComponent, tick: u32) -> u64 {
+    let rows = history.rows()
+    let reg = history.regular.to_u64()
+    let n = if reg < rows { reg } else { rows }
+    let cnt: u64 = 0u64
+    for off in 0u64..n {
+        let idx = (reg - 1u64 - off) % rows
+        if idx < history.tick.len() && history.tick[idx] == tick {
+            cnt += 1u64
+        } else {
+            break
+        }
+    }
+    cnt
+}
+
+priv fn history_gap(h: HistoryComponent) -> u32 {
+    let diff = if h.sequence >= h.extra_to { h.sequence - h.extra_to } else { 0u32 }
+    if diff.to_u64() < h.rows() {
+        if h.extra_to >= h.extra_from { h.extra_to - h.extra_from } else { 0u32 }
+    } else {
+        0u32
+    }
+}
+
+@overflow(wrap)
+pub fn push_regular_event(mut h: HistoryComponent, tick: u32, ev: DestructionEvent) {
+    h.normalize()
+    let rows = h.rows()
+    let k = h.regular.to_u64() % rows
+    h.regular = h.regular + 1u32
+    h.sequence = h.sequence + 1u32
+    let cap_keep = rows.to_u32() + history_gap(h)
+    let maybe_lost = if h.sequence > cap_keep { h.sequence - cap_keep } else { 0u32 }
+    if maybe_lost > h.lost { h.lost = maybe_lost }
+    h.tick[k] = tick
+    h.kind[k] = ev.kind
+    h.part[k] = ev.part
+    h.bond[k] = ev.bond
+    h.point[k] = ev.point
+    h.cause[k] = ev.cause
+    h.material[k] = ev.material
+    h.input[k] = ev.input
+    h.applied[k] = ev.applied
+}
+
+/// Collector for post-physics observations reserving lifecycle slots and spilling extra
+/// `EV_CONTACT` rows cleanly into `ContactTailComponent`.
+pub struct Observations {
+    pub tick: u32
+    pub size: AssemblySize
+    pub remaining: u64
+    pub initialized: bool
+    pub has_overflow: bool
+    pub overflow_count: u32
+    pub overflow_rows: ContactTailComponent
+}
+
+pub fn Observations.new(tick: u32, size: AssemblySize) -> Observations {
+    Observations {
+        tick
+        size
+        remaining: 0u64
+        initialized: false
+        has_overflow: false
+        overflow_count: 0u32
+        overflow_rows: ContactTailComponent.default()
+    }
+}
+
+pub fn Observations.push(mut o: Observations, mut history: HistoryComponent, ev: DestructionEvent) {
+    if !o.initialized {
+        history.normalize()
+        let taken = o.size.reserve() + count_this_tick(history, o.tick)
+        let rows = history.rows()
+        o.remaining = if rows > taken { rows - taken } else { 0u64 }
+        o.initialized = true
+    }
+    if ev.kind == EV_CONTACT {
+        if o.remaining == 0u64 {
+            if !o.has_overflow {
+                let rows = ContactTailComponent.default()
+                rows.tick = o.tick
+                rows.fit(o.size)
+                o.overflow_rows = move rows
+                o.has_overflow = true
+                o.overflow_count = 0u32
+            }
+            let idx = o.overflow_count.to_u64()
+            if idx < o.overflow_rows.part.len() {
+                o.overflow_count += 1u32
+                o.overflow_rows.part[idx] = ev.part
+                o.overflow_rows.cause[idx] = ev.cause
+                o.overflow_rows.material[idx] = ev.material
+                o.overflow_rows.input[idx] = ev.input
+                o.overflow_rows.x[idx] = ev.point[0u64]
+                o.overflow_rows.y[idx] = ev.point[1u64]
+                o.overflow_rows.z[idx] = ev.point[2u64]
+            }
+            return
+        }
+        o.remaining -= 1u64
+    }
+    push_regular_event(mut history, o.tick, ev)
+}
+
+pub fn Observations.finish(
+    mut o: Observations,
+    mut history: HistoryComponent,
+    mut tail_comp: ContactTailComponent,
+) -> u32 {
+    if !o.has_overflow || o.overflow_count == 0u32 { return 0u32 }
+    if history.extra_to > history.lost { history.lost = history.extra_to }
+    history.extra_from = history.sequence
+    history.sequence = history.sequence + o.overflow_count
+    history.extra_to = history.sequence
+    tail_comp = o.overflow_rows.duplicate()
+    o.has_overflow = false
+    o.overflow_count
+}
+
+// ============================================================================
+// Cursor over History Ring + ContactTail Appendix (`pages.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EventStore {
+    Ring
+    Extra
+}
+
+pub struct HistoryCursor {
+    pub target_id: str
+    pub seq: u32
+    pub lost: u32
+    pub regular: u32
+    pub begin: u32
+    pub end: u32
+    pub rows: u32
+}
+
+pub fn HistoryCursor.new(target_id: str, history: HistoryComponent) -> HistoryCursor {
+    HistoryCursor {
+        target_id: target_id.clone()
+        seq: history.sequence
+        lost: history.lost
+        regular: history.regular
+        begin: history.extra_from
+        end: history.extra_to
+        rows: history.rows().to_u32()
+    }
+}
+
+/// Visit only regular ring records in descending logical order.
+pub fn HistoryCursor.latest_regular(c: HistoryCursor, offset: u32) -> Option<(u32, u64)> {
+    let cap = if c.regular < c.rows { c.regular } else { c.rows }
+    if offset >= cap { return .None }
+    if c.seq < offset { return .None }
+    let raw = c.seq - offset
+    let diff_end = if c.seq >= c.end { c.seq - c.end } else { 0u32 }
+    let seq = if raw <= c.end && diff_end < c.rows {
+        let gap = if c.end >= c.begin { c.end - c.begin } else { 0u32 }
+        if raw >= gap { raw - gap } else { 0u32 }
+    } else {
+        raw
+    }
+    if seq > c.lost {
+        let at = ((c.regular - offset - 1u32).to_u64()) % c.rows.to_u64()
+        .Some((seq, at))
+    } else {
+        .None
+    }
+}
+
+pub fn HistoryCursor.slot(c: HistoryCursor, sequence: u32, tail_len: u64) -> Option<(EventStore, u64)> {
+    if sequence <= c.lost || sequence > c.seq { return .None }
+    if sequence > c.begin && sequence <= c.end {
+        let at = (sequence - c.begin - 1u32).to_u64()
+        if at < tail_len { return .Some((.Extra, at)) }
+        return .None
+    }
+    let diff_end = if c.seq >= c.end { c.seq - c.end } else { 0u32 }
+    let skip = if sequence <= c.begin && diff_end < c.rows {
+        if c.end >= c.begin { c.end - c.begin } else { 0u32 }
+    } else {
+        0u32
+    }
+    if c.seq < sequence { return .None }
+    let d0 = c.seq - sequence
+    if d0 < skip { return .None }
+    let distance = d0 - skip
+    let cap = if c.regular < c.rows { c.regular } else { c.rows }
+    if distance >= cap { return .None }
+    let at = ((c.regular - distance - 1u32).to_u64()) % c.rows.to_u64()
+    .Some((.Ring, at))
+}
+
+pub fn read_history_one(
+    store: EventStore,
+    at: u64,
+    h: HistoryComponent,
+    t: ContactTailComponent,
+) -> (u32, DestructionEvent) {
+    match store {
+        .Ring => {
+            let tick = if at < h.tick.len() { h.tick[at] } else { 0u32 }
+            let ev = DestructionEvent {
+                kind: if at < h.kind.len() { h.kind[at] } else { 0u32 }
+                part: if at < h.part.len() { h.part[at] } else { 0u32 }
+                bond: if at < h.bond.len() { h.bond[at] } else { 0u32 }
+                point: if at < h.point.len() { h.point[at] } else { [0.0f32, 0.0f32, 0.0f32] }
+                cause: if at < h.cause.len() { h.cause[at] } else { 0u32 }
+                material: if at < h.material.len() { h.material[at] } else { 0u32 }
+                input: if at < h.input.len() { h.input[at] } else { 0.0f32 }
+                applied: if at < h.applied.len() { h.applied[at] } else { 0.0f32 }
+            }
+            (tick, ev)
+        }
+        .Extra => {
+            let ev = DestructionEvent {
+                kind: EV_CONTACT
+                part: if at < t.part.len() { t.part[at] } else { 0u32 }
+                bond: 0u32
+                point: [
+                    if at < t.x.len() { t.x[at] } else { 0.0f32 },
+                    if at < t.y.len() { t.y[at] } else { 0.0f32 },
+                    if at < t.z.len() { t.z[at] } else { 0.0f32 },
+                ]
+                cause: if at < t.cause.len() { t.cause[at] } else { 0u32 }
+                material: if at < t.material.len() { t.material[at] } else { 0u32 }
+                input: if at < t.input.len() { t.input[at] } else { 0.0f32 }
+                applied: 0.0f32
+            }
+            (t.tick, ev)
+        }
+    }
+}
+
+pub fn cursor_emitter(
+    target_id: str,
+    h: HistoryComponent,
+    t: ContactTailComponent,
+    seq: u32,
+) -> Option<(u32, u32, u64, DestructionEvent)> {
+    let c = HistoryCursor.new(target_id, h)
+    let .Some((store, at)) = c.slot(seq, t.part.len()) else { return .None }
+    if !(store is .Ring) { return .None }
+    let (tick, ev) = read_history_one(.Ring, at, h, t)
+    .Some((tick, event_id(target_id, seq), at, ev))
+}
+
+pub fn query_event_json(
+    target_id: str,
+    h_opt: Option<view HistoryComponent>,
+    t_opt: Option<view ContactTailComponent>,
+    seq: u32,
+) -> std.json.Value {
+    let found = false
+    let tick: u32 = 0u32
+    let ev = DestructionEvent.default()
+    if h_opt is .Some(h) && t_opt is .Some(t) {
+        let c = HistoryCursor.new(target_id, h)
+        if c.slot(seq, t.part.len()) is .Some((store, at)) {
+            let (tk, e) = read_history_one(store, at, h, t)
+            found = true
+            tick = tk
+            ev = e
+        }
+    }
+    let o = JObj.new()
+    o.put("available", jbool(found))
+    o.put("id", ju32(if found { event_id(target_id, seq) } else { 0u32 }))
+    o.put("sequence", ju32(seq))
+    o.put("tick", ju32(tick))
+    o.put("cosmetic", jbool(ev.kind == EV_BURST || ev.kind == EV_ENTER))
+    o.put("kind", ju32(ev.kind))
+    o.put("part", ju32(ev.part))
+    o.put("bond", ju32(ev.bond))
+    o.put("cause", ju32(ev.cause))
+    o.put("material", ju32(ev.material))
+    o.put("input", jf32(ev.input))
+    o.put("applied", jf32(ev.applied))
+    o.put("point", jvec3(ev.point))
+    o.build()
+}
+
+pub fn query_events_page_json(
+    target_id: str,
+    h_opt: Option<view HistoryComponent>,
+    t_opt: Option<view ContactTailComponent>,
+    after: u32,
+) -> std.json.Value {
+    let sequence = Vec.filled<u32>(32u64, 0u32)
+    let ids = Vec.filled<u32>(32u64, 0u32)
+    let ticks = Vec.filled<u32>(32u64, 0u32)
+    let cosmetic = Vec.filled<bool>(32u64, false)
+    let kind = Vec.filled<u32>(32u64, 0u32)
+    let part = Vec.filled<u32>(32u64, 0u32)
+    let bond = Vec.filled<u32>(32u64, 0u32)
+    let cause = Vec.filled<u32>(32u64, 0u32)
+    let material = Vec.filled<u32>(32u64, 0u32)
+    let input = Vec.filled<f32>(32u64, 0.0f32)
+    let applied = Vec.filled<f32>(32u64, 0.0f32)
+    let points = Vec.with_capacity<std.json.Value>(32u64)
+
+    let oldest: u32 = 0u32
+    let through: u32 = 0u32
+    let missed: u32 = 0u32
+    let ahead: bool = after > 0u32
+    let count: u32 = 0u32
+    let pts_raw = Vec.filled<[f32; 3]>(32u64, [0.0f32, 0.0f32, 0.0f32])
+
+    if h_opt is .Some(h) && t_opt is .Some(t) {
+        let log = HistoryCursor.new(target_id, h)
+        let base = if after > log.lost { after } else { log.lost }
+        let rem = if log.seq > base { log.seq - base } else { 0u32 }
+        count = if rem > 32u32 { 32u32 } else { rem }
+        oldest = if log.seq == 0u32 { 0u32 } else { log.lost + 1u32 }
+        through = log.seq
+        missed = if log.lost > after { log.lost - after } else { 0u32 }
+        ahead = after > log.seq
+        for j in 0u64..count.to_u64() {
+            let seq = base + j.to_u32() + 1u32
+            sequence[j] = seq
+            ids[j] = event_id(target_id, seq)
+            if log.slot(seq, t.part.len()) is .Some((store, at)) {
+                let (tk, e) = read_history_one(store, at, h, t)
+                ticks[j] = tk
+                cosmetic[j] = e.kind == EV_BURST || e.kind == EV_ENTER
+                kind[j] = e.kind
+                part[j] = e.part
+                bond[j] = e.bond
+                cause[j] = e.cause
+                material[j] = e.material
+                input[j] = e.input
+                applied[j] = e.applied
+                pts_raw[j] = e.point
+            }
+        }
+    }
+    for j in 0u64..32u64 { points.push(jvec3(pts_raw[j])) }
+    let o = JObj.new()
+    o.put("oldest", ju32(oldest))
+    o.put("through", ju32(through))
+    o.put("missed", ju32(missed))
+    o.put("ahead", jbool(ahead))
+    o.put("count", ju32(count))
+    o.put("sequence", ju32_list(sequence.view_of()))
+    o.put("id", ju32_list(ids.view_of()))
+    o.put("tick", ju32_list(ticks.view_of()))
+    o.put("cosmetic", jbool_list(cosmetic.view_of()))
+    o.put("kind", ju32_list(kind.view_of()))
+    o.put("part", ju32_list(part.view_of()))
+    o.put("bond", ju32_list(bond.view_of()))
+    o.put("cause", ju32_list(cause.view_of()))
+    o.put("material", ju32_list(material.view_of()))
+    o.put("input", jf32_list(input.view_of()))
+    o.put("applied", jf32_list(applied.view_of()))
+    o.put("point", jlist(move points))
+    o.build()
+}

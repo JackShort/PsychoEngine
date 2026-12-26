@@ -1,0 +1,58 @@
+// Pure-Venom `saves` kit slot manager (`kits/saves/slots.venom`, `caps: []`, `@deterministic`).
+// Named caller-owned save slots with versioned kit sections and deterministic byte-budget checks,
+// backed by `blood/packages/pe-kits/src/saves.blood`.
+
+pub const FORMAT: u64 = 1u64
+pub const DEFAULT_SLOTS: u64 = 32u64
+pub const MAX_SLOTS: u64 = 4096u64
+pub const DEFAULT_BYTES: u64 = 1_048_576u64
+pub const MAX_BYTES: u64 = 67_108_864u64
+pub const MAX_SECTIONS: u64 = 256u64
+pub const MAX_LABEL: u64 = 512u64
+
+@deterministic
+pub fn valid_slot_name(k: str) -> bool {
+    let b: [u8] = k
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    let f = b[0u64]
+    let first_ok = (f >= 48u8 && f <= 57u8) || (f >= 65u8 && f <= 90u8) || (f >= 97u8 && f <= 122u8)
+    if !first_ok { return false }
+    for i in 1u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let kind = ci.str_or("kind", "list") catch { _ => "list" }
+    let slot = ci.str_or("slot", "auto") catch { _ => "auto" }
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let count = cs.u64_or("slotCount", 0u64) catch { _ => 0u64 }
+
+    if kind == "write" {
+        if !valid_slot_name(slot) {
+            return .Ok("{\"ok\":false,\"reason\":\"slot\",\"id\":\"${slot}\"}")
+        }
+        let next_count = if count < MAX_SLOTS { count + 1u64 } else { MAX_SLOTS }
+        return .Ok("{\"ok\":true,\"format\":${FORMAT},\"slot\":\"${slot}\",\"tick\":${tick},\"events\":[{\"kind\":\"saves.written\",\"detail\":{\"slot\":\"${slot}\",\"tick\":${tick}}}],\"state\":{\"format\":${FORMAT},\"slotCount\":${next_count},\"lastSlot\":\"${slot}\"}}")
+    }
+    if kind == "load" {
+        if !valid_slot_name(slot) {
+            return .Ok("{\"ok\":false,\"reason\":\"slot\",\"id\":\"${slot}\"}")
+        }
+        return .Ok("{\"ok\":true,\"format\":${FORMAT},\"slot\":\"${slot}\",\"events\":[{\"kind\":\"saves.loaded\",\"detail\":{\"slot\":\"${slot}\"}}],\"state\":{\"format\":${FORMAT},\"slotCount\":${count},\"lastSlot\":\"${slot}\"}}")
+    }
+    if kind == "remove" {
+        let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+        return .Ok("{\"ok\":true,\"removed\":\"${slot}\",\"events\":[{\"kind\":\"saves.removed\",\"detail\":{\"slot\":\"${slot}\"}}],\"state\":{\"format\":${FORMAT},\"slotCount\":${next_count}}}")
+    }
+    .Ok("{\"ok\":true,\"kit\":\"saves\",\"format\":${FORMAT},\"bounds\":{\"defaultSlots\":${DEFAULT_SLOTS},\"maxSlots\":${MAX_SLOTS},\"defaultBytes\":${DEFAULT_BYTES},\"maxBytes\":${MAX_BYTES},\"maxSections\":${MAX_SECTIONS},\"maxLabel\":${MAX_LABEL}},\"exports\":[\"FORMAT\",\"initial\",\"schema\",\"adopt\",\"write\",\"load\",\"remove\",\"list\",\"view\",\"upgrade\",\"exportSlot\",\"importSlot\",\"progress\",\"command\",\"exercise\",\"publish\"]}")
+}

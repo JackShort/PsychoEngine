@@ -1,0 +1,1423 @@
+/// Pure-Blood Wavefront OBJ/MTL, Binary & ASCII STL, ASCII/Binary PLY parsers,
+/// polygon ear-clipping triangulation, and deterministic image/audio metadata probing helpers.
+/// Faithful port of `plugins/importers/src/model/obj_scene.rs` + STL/PLY/media helpers.
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_importers
+
+pub const MAX_EAR_CORNERS: u64 = 32u64
+pub const OBJ_MAX_LINE: u64    = 1_048_576u64
+pub const OBJ_MAX_CORNERS: u64 = 65_536u64
+pub const OBJ_NONE: u32        = 0xffff_ffffu32
+pub const OBJ_FLAT_BIT: u32    = 0x8000_0000u32
+
+// ============================================================================
+// Ear-Clipping Polygon Triangulation (1:1 with `obj_scene.rs::triangulate`)
+// ============================================================================
+
+@inline
+priv fn perp_dot_2d(a: pe_math.Vec2, b: pe_math.Vec2, c: pe_math.Vec2) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    ab.x * ac.y - ab.y * ac.x
+}
+
+/// Ear clipping in the polygon's own Newell plane; falls back to fan triangulation
+/// for degenerate input or polygons with `> MAX_EAR_CORNERS` (32) corners.
+/// Returns `true` if exact ear clipping succeeded (or `n <= 3`), `false` if fanned for >32 corners.
+@deterministic
+pub fn triangulate_polygon(points: [pe_math.Vec3], mut out: Vec<[u64; 3]>) -> bool {
+    out.clear()
+    let n = points.len()
+    if n < 3u64 { return true }
+    if n == 3u64 {
+        out.push([0u64, 1u64, 2u64])
+        return true
+    }
+
+    // Newell polygon normal
+    let normal = pe_math.Vec3.zero()
+    for i in 0u64..n {
+        let a = points[i]
+        let b = points[(i + 1u64) % n]
+        normal = normal.add(pe_math.Vec3.new(
+            (a.y - b.y) * (a.z + b.z),
+            (a.z - b.z) * (a.x + b.x),
+            (a.x - b.x) * (a.y + b.y),
+        ))
+    }
+    if n > MAX_EAR_CORNERS || !normal.is_finite() || normal.length_squared() <= 1.0e-30f32 {
+        for i in 1u64..(n - 1u64) {
+            out.push([0u64, i, i + 1u64])
+        }
+        return n <= MAX_EAR_CORNERS
+    }
+
+    let ax = std.f32.abs(normal.x)
+    let ay = std.f32.abs(normal.y)
+    let az = std.f32.abs(normal.z)
+    let sx: f32 = if normal.x < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let sy: f32 = if normal.y < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let sz: f32 = if normal.z < 0.0f32 { -1.0f32 } else { 1.0f32 }
+
+    let plane = Vec.with_capacity<pe_math.Vec2>(n)
+    for i in 0u64..n {
+        let p = points[i]
+        let q = if ax >= ay && ax >= az {
+            pe_math.Vec2.new(p.y * sx, p.z)
+        } else if ay >= az {
+            pe_math.Vec2.new(p.z * sy, p.x)
+        } else {
+            pe_math.Vec2.new(p.x * sz, p.y)
+        }
+        plane.push(q)
+    }
+
+    let left = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { left.push(i) }
+
+    while left.len() > 3u64 {
+        let m = left.len()
+        let found_ear: Option<u64> = .None
+        for i in 0u64..m {
+            let prev = left[(i + m - 1u64) % m]
+            let curr = left[i]
+            let next = left[(i + 1u64) % m]
+            let a = plane[prev]
+            let b = plane[curr]
+            let c = plane[next]
+            if perp_dot_2d(a, b, c) <= 0.0f32 { continue }
+            let empty = for ki in 0u64..m {
+                let k = left[ki]
+                let p = plane[k]
+                if (p.x == a.x && p.y == a.y) || (p.x == b.x && p.y == b.y) || (p.x == c.x && p.y == c.y) {
+                    continue
+                }
+                if perp_dot_2d(a, b, p) >= 0.0f32 && perp_dot_2d(b, c, p) >= 0.0f32 && perp_dot_2d(c, a, p) >= 0.0f32 {
+                    break false
+                }
+            } else { true }
+            if empty {
+                found_ear = .Some(i)
+                break
+            }
+        }
+        let .Some(ear_i) = found_ear else {
+            // Degenerate fallback: fan remaining vertices
+            for j in 1u64..(left.len() - 1u64) {
+                out.push([left[0u64], left[j], left[j + 1u64]])
+            }
+            return true
+        }
+        let prev = left[(ear_i + m - 1u64) % m]
+        let curr = left[ear_i]
+        let next = left[(ear_i + 1u64) % m]
+        out.push([prev, curr, next])
+        // Remove element at `ear_i` preserving order
+        let new_left = Vec.with_capacity<u64>(m - 1u64)
+        for j in 0u64..m {
+            if j != ear_i { new_left.push(left[j]) }
+        }
+        left = move new_left
+    }
+    out.push([left[0u64], left[1u64], left[2u64]])
+    true
+}
+
+// ============================================================================
+// Wavefront MTL Library Parser (`obj_scene.rs::library`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct MtlTexLink {
+    pub path: str
+    pub strength: f32
+    pub scale: [f32; 2]
+    pub offset: [f32; 2]
+}
+
+@derive(Eq, Show)
+pub struct MtlMaterial {
+    pub name: str
+    pub diffuse: Option<[f32; 3]>
+    pub emission: Option<[f32; 3]>
+    pub exponent: Option<f32>
+    pub opacity: Option<f32>
+    pub roughness: Option<f32>
+    pub metallic: Option<f32>
+    pub map_color: Option<MtlTexLink>
+    pub map_normal: Option<MtlTexLink>
+    pub map_roughness: Option<MtlTexLink>
+    pub map_metallic: Option<MtlTexLink>
+    pub map_emissive: Option<MtlTexLink>
+    pub map_alpha: Option<MtlTexLink>
+    pub map_ao: Option<MtlTexLink>
+}
+
+pub fn MtlMaterial.default_named(name: str) -> MtlMaterial {
+    MtlMaterial {
+        name: name.clone()
+        diffuse: .None
+        emission: .None
+        exponent: .None
+        opacity: .None
+        roughness: .None
+        metallic: .None
+        map_color: .None
+        map_normal: .None
+        map_roughness: .None
+        map_metallic: .None
+        map_emissive: .None
+        map_alpha: .None
+        map_ao: .None
+    }
+}
+
+priv fn split_logical_lines(bytes: [u8]) -> Vec<str> fails { ImportError } {
+    let lines = Vec.new<str>()
+    let pending: str = ""
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i <= n {
+        let start = i
+        while i < n && bytes[i] != 10u8 { i += 1u64 }
+        if i - start > OBJ_MAX_LINE {
+            fail .LimitExceeded { reason: "OBJ/MTL line exceeds 1 MiB" }
+        }
+        let raw_line = std.text.from_utf8_lossy(bytes[start..i])
+        // Trim trailing CR/spaces/tabs
+        let rb: [u8] = raw_line
+        let end = rb.len()
+        while end > 0u64 && (rb[end - 1u64] == 13u8 || rb[end - 1u64] == 32u8 || rb[end - 1u64] == 9u8) {
+            end -= 1u64
+        }
+        if end > 0u64 && rb[end - 1u64] == 92u8 {
+            // Trailing backslash continues the statement
+            let head = std.text.from_utf8_lossy(rb[0u64..end - 1u64])
+            pending = "${pending}${head} "
+            if pending.len() > OBJ_MAX_LINE {
+                fail .LimitExceeded { reason: "continued OBJ/MTL line exceeds 1 MiB" }
+            }
+        } else {
+            let tail = std.text.from_utf8_lossy(rb[0u64..end])
+            let full = if pending.is_empty() { move tail } else { let s = "${pending}${tail}"; pending = ""; move s }
+            let trimmed = full.trim()
+            // Strip `#` comments (only at index 0 or after ASCII whitespace, matching `obj_scene.rs`)
+            let tb: [u8] = trimmed
+            let cut = tb.len()
+            for k in 0u64..tb.len() {
+                if tb[k] == 35u8 && (k == 0u64 || is_ascii_ws(tb[k - 1u64])) {
+                    cut = k
+                    break
+                }
+            }
+            let clean = std.text.from_utf8_lossy(tb[0u64..cut]).trim()
+            if !clean.is_empty() {
+                lines.push(move clean)
+            }
+        }
+        if i == n { break }
+        i += 1u64
+    }
+    lines
+}
+
+priv fn split_key_rest(line: str) -> (str, str) {
+    let rb: [u8] = line
+    let i: u64 = 0u64
+    while i < rb.len() && !is_ascii_ws(rb[i]) { i += 1u64 }
+    let key = std.text.from_utf8_lossy(rb[0u64..i])
+    let rest = if i < rb.len() { std.text.from_utf8_lossy(rb[i..rb.len()]).trim() } else { "" }
+    (move key, move rest)
+}
+
+priv fn parse_mtl_tex_link(rest: str) -> MtlTexLink fails { ImportError } {
+    let toks = str_split_ws(rest)
+    let strength: f32 = 1.0f32
+    let scale: [f32; 2] = [1.0f32, 1.0f32]
+    let offset: [f32; 2] = [0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < toks.len() && toks[i].starts_with("-") {
+        let opt = ascii_lower(toks[i])
+        i += 1u64
+        if opt == "-bm" {
+            if i >= toks.len() { fail .InvalidData { reason: "MTL -bm lacks value" } }
+            strength = parse_f32_finite(toks[i])?
+            i += 1u64
+        } else if opt == "-s" || opt == "-o" || opt == "-t" {
+            let vals: [f32; 3] = [0.0f32, if opt == "-s" { 1.0f32 } else { 0.0f32 }, 0.0f32]
+            let got: u64 = 0u64
+            while got < 3u64 && i < toks.len() {
+                let parsed = try std.num.parse_f64(toks[i])
+                if parsed is .Ok(v) {
+                    vals[got] = v.to_f32()
+                    got += 1u64
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            if got == 0u64 { fail .InvalidData { reason: "MTL ${opt} lacks value" } }
+            if opt == "-s" { scale = [vals[0u64], vals[1u64]] }
+            if opt == "-o" { offset = [vals[0u64], vals[1u64]] }
+        } else if opt == "-mm" {
+            i += 2u64
+        } else if opt == "-blendu" || opt == "-blendv" || opt == "-clamp" || opt == "-cc"
+            || opt == "-imfchan" || opt == "-type" || opt == "-texres" || opt == "-boost"
+        {
+            i += 1u64
+        } else {
+            i -= 1u64
+            break
+        }
+    }
+    let path: str = ""
+    while i < toks.len() {
+        if path.is_empty() { path = toks[i].clone() } else { path = "${path} ${toks[i]}" }
+        i += 1u64
+    }
+    if path.is_empty() { fail .InvalidData { reason: "MTL map statement lacks filename" } }
+    MtlTexLink { path, strength, scale, offset }
+}
+
+/// Parses a Wavefront `.mtl` file into `Vec<MtlMaterial>` (matching `obj_scene.rs::library`).
+pub fn parse_mtl_library(bytes: [u8]) -> Vec<MtlMaterial> fails { ImportError } {
+    let lines = split_logical_lines(bytes)?
+    let out = Vec.new<MtlMaterial>()
+    let cur_idx: Option<u64> = .None
+
+    for li in 0u64..lines.len() {
+        std.fuel.charge(1u64)
+        let (raw_key, rest) = split_key_rest(lines[li])
+        let key = ascii_lower(raw_key)
+        if key == "newmtl" {
+            let name = rest.trim()
+            if name.is_empty() { fail .InvalidData { reason: "newmtl needs a name" } }
+            // First definition wins (matching `obj_scene.rs`)
+            let existing: Option<u64> = .None
+            for k in 0u64..out.len() {
+                if out[k].name == name { existing = .Some(k); break }
+            }
+            match existing {
+                .Some(idx) => cur_idx = .Some(idx)
+                .None => {
+                    if out.len() >= MAX_IMPORT_MATERIALS { fail .LimitExceeded { reason: "too many MTL materials" } }
+                    out.push(MtlMaterial.default_named(name))
+                    cur_idx = .Some(out.len() - 1u64)
+                }
+            }
+            continue
+        }
+        let .Some(mi) = cur_idx else { continue }
+        if key == "kd" || key == "ke" {
+            let toks = str_split_ws(rest)
+            if toks.is_empty() { continue }
+            let low0 = ascii_lower(toks[0u64])
+            if low0 == "spectral" || low0 == "xyz" { continue }
+            let r = parse_f32_finite(toks[0u64])?
+            let rgb = if toks.len() >= 3u64 {
+                [r, parse_f32_finite(toks[1u64])?, parse_f32_finite(toks[2u64])?]
+            } else {
+                [r, r, r]
+            }
+            if key == "kd" { out[mi].diffuse = .Some(rgb) } else { out[mi].emission = .Some(rgb) }
+        } else if key == "ns" {
+            let toks = str_split_ws(rest)
+            if !toks.is_empty() { out[mi].exponent = .Some(parse_f32_finite(toks[0u64])?) }
+        } else if key == "d" {
+            let clean = if rest.starts_with("-halo") { str_slice(rest, 5u64, rest.len()).trim() } else { rest }
+            let toks = str_split_ws(clean)
+            if !toks.is_empty() { out[mi].opacity = .Some(parse_f32_finite(toks[0u64])?) }
+        } else if key == "tr" {
+            let toks = str_split_ws(rest)
+            if !toks.is_empty() { out[mi].opacity = .Some(1.0f32 - parse_f32_finite(toks[0u64])?) }
+        } else if key == "pr" {
+            let toks = str_split_ws(rest)
+            if !toks.is_empty() { out[mi].roughness = .Some(parse_f32_finite(toks[0u64])?) }
+        } else if key == "pm" {
+            let toks = str_split_ws(rest)
+            if !toks.is_empty() { out[mi].metallic = .Some(parse_f32_finite(toks[0u64])?) }
+        } else if key == "map_kd" {
+            out[mi].map_color = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "map_ke" {
+            out[mi].map_emissive = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "map_d" {
+            out[mi].map_alpha = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "norm" {
+            out[mi].map_normal = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "map_bump" || key == "bump" || key == "map_kn" {
+            if out[mi].map_normal is .None {
+                out[mi].map_normal = .Some(parse_mtl_tex_link(rest)?)
+            }
+        } else if key == "map_pr" {
+            out[mi].map_roughness = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "map_pm" {
+            out[mi].map_metallic = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "map_ka" {
+            out[mi].map_ao = .Some(parse_mtl_tex_link(rest)?)
+        }
+    }
+    out
+}
+
+/// Converts an `MtlMaterial` to a normalized `PbrMaterial` (matching `obj_scene.rs::material`).
+@deterministic
+pub fn mtl_to_pbr(name: str, mtl_opt: Option<view MtlMaterial>) -> PbrMaterial {
+    let mat = PbrMaterial.default_named(name)
+    mat.roughness = 0.65f32
+    mat.metallic = 0.0f32
+    mat.base_color = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+    if mtl_opt is .Some(m) {
+        if m.diffuse is .Some(d) {
+            mat.base_color[0u64] = pe_math.f32_clamp(d[0u64], 0.0f32, 1.0f32)
+            mat.base_color[1u64] = pe_math.f32_clamp(d[1u64], 0.0f32, 1.0f32)
+            mat.base_color[2u64] = pe_math.f32_clamp(d[2u64], 0.0f32, 1.0f32)
+        }
+        let op = match m.opacity { .Some(o) => pe_math.f32_clamp(o, 0.0f32, 1.0f32), .None => 1.0f32 }
+        mat.base_color[3u64] = op
+        if op < 0.999f32 { mat.alpha_mode = .Blend }
+        // Blender Ns = 1000 * (1 - roughness)^2; explicit Pr overrides Ns
+        if m.exponent is .Some(ns) {
+            let clamped = pe_math.f32_clamp(ns, 0.0f32, 1000.0f32)
+            mat.roughness = 1.0f32 - std.f32.sqrt(clamped / 1000.0f32)
+        }
+        if m.roughness is .Some(pr) {
+            mat.roughness = pe_math.f32_clamp(pr, 0.0f32, 1.0f32)
+        }
+        if m.metallic is .Some(pm) {
+            mat.metallic = pe_math.f32_clamp(pm, 0.0f32, 1.0f32)
+        }
+        if m.emission is .Some(ke) {
+            mat.emissive = [
+                pe_math.f32_clamp(ke[0u64], 0.0f32, 128.0f32),
+                pe_math.f32_clamp(ke[1u64], 0.0f32, 128.0f32),
+                pe_math.f32_clamp(ke[2u64], 0.0f32, 128.0f32),
+            ]
+        }
+        if m.map_normal is .Some(nl) { mat.normal_scale = nl.strength }
+    }
+    mat
+}
+
+// ============================================================================
+// Wavefront OBJ Parser (1:1 with `plugins/importers/src/model/obj_scene.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct ObjCorner {
+    v: u32
+    t: u32
+    n: u32
+    tag: u32
+}
+
+priv struct ObjGroupBucket {
+    part_idx: u32
+    mat_idx: u32
+    corners: Vec<ObjCorner>
+}
+
+priv fn resolve_obj_index(tok: str, count: u64) -> u32 fails { ImportError } {
+    let i = parse_i64_strict(tok)?
+    let resolved = if i < 0i64 { count.to_i64() + i } else { i - 1i64 }
+    if i == 0i64 || resolved < 0i64 || resolved >= count.to_i64() {
+        fail .ValidationFailed { reason: "OBJ face index ${i} outside 1..=${count}" }
+    }
+    resolved.to_u32()
+}
+
+priv fn parse_obj_corner(tok: str, v_count: u64, vt_count: u64, vn_count: u64) -> ObjCorner fails { ImportError } {
+    let raw: [u8] = tok
+    let slash1: Option<u64> = .None
+    let slash2: Option<u64> = .None
+    for k in 0u64..raw.len() {
+        if raw[k] == 47u8 {
+            if slash1 is .None {
+                slash1 = .Some(k)
+            } else if slash2 is .None {
+                slash2 = .Some(k)
+            } else {
+                fail .InvalidFormat { reason: "OBJ face corner has more than three indices" }
+            }
+        }
+    }
+    match slash1 {
+        .None => ObjCorner { v: resolve_obj_index(tok, v_count)?, t: OBJ_NONE, n: OBJ_NONE, tag: 0u32 }
+        .Some(s1) => {
+            let v_str = std.text.from_utf8_lossy(raw[0u64..s1])
+            let v = resolve_obj_index(v_str, v_count)?
+            match slash2 {
+                .None => {
+                    let t_str = std.text.from_utf8_lossy(raw[s1 + 1u64..raw.len()])
+                    let t = if t_str.is_empty() { OBJ_NONE } else { resolve_obj_index(t_str, vt_count)? }
+                    ObjCorner { v, t, n: OBJ_NONE, tag: 0u32 }
+                }
+                .Some(s2) => {
+                    let t_str = std.text.from_utf8_lossy(raw[s1 + 1u64..s2])
+                    let n_str = std.text.from_utf8_lossy(raw[s2 + 1u64..raw.len()])
+                    let t = if t_str.is_empty() { OBJ_NONE } else { resolve_obj_index(t_str, vt_count)? }
+                    let n = if n_str.is_empty() { OBJ_NONE } else { resolve_obj_index(n_str, vn_count)? }
+                    ObjCorner { v, t, n, tag: 0u32 }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a Wavefront OBJ file (plus optional companion MTL files via `archive`) into `ImportedScene`.
+pub fn parse_obj_scene(
+    file: str,
+    bytes: [u8],
+    archive: Option<view ArchiveMap>,
+    limits: ImportLimits,
+) -> ImportedScene fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes {
+        fail .LimitExceeded { reason: "OBJ file exceeds limit" }
+    }
+    let lines = split_logical_lines(bytes)?
+    let positions = Vec.new<pe_math.Vec3>()
+    let colors = Vec.new<[u8; 3]>()
+    let uvs = Vec.new<pe_math.Vec2>()
+    let normals = Vec.new<pe_math.Vec3>()
+    let part_names = Vec.new<str>()
+    let mat_names = Vec.new<str>()
+    let mtl_libs = Vec.new<str>()
+    let buckets = Vec.new<ObjGroupBucket>()
+
+    // Smooth normal accumulators keyed by (v, smoothing_group) stored in sorted search or flat list
+    let smooth_keys = Vec.new<u64>() // (v << 32) | sg
+    let smooth_vals = Vec.new<pe_math.Vec3>()
+
+    let cur_part: Option<u32> = .None
+    let cur_mat: Option<u32> = .None
+    let smoothing: u32 = 0u32
+    let tri_total: u64 = 0u64
+    let skipped_lines: bool = false
+    let skipped_points: bool = false
+    let skipped_freeform: bool = false
+    let fanned: bool = false
+
+    let face_corners = Vec.new<ObjCorner>()
+    let face_pts = Vec.new<pe_math.Vec3>()
+    let tri_order = Vec.new<[u64; 3]>()
+
+    for li in 0u64..lines.len() {
+        if (li & 127u64) == 0u64 { std.fuel.charge(1u64) }
+        let (key, rest) = split_key_rest(lines[li])
+        if key == "v" {
+            let toks = str_split_ws(rest)
+            if toks.len() < 3u64 { fail .InvalidData { reason: "OBJ vertex needs at least 3 coordinates" } }
+            let x = parse_f32_finite(toks[0u64])?
+            let y = parse_f32_finite(toks[1u64])?
+            let z = parse_f32_finite(toks[2u64])?
+            positions.push(pe_math.Vec3.new(x, y, z))
+            if toks.len() >= 6u64 {
+                while colors.len() + 1u64 < positions.len() { colors.push([255u8, 255u8, 255u8]) }
+                let cr = pe_math.f32_clamp(parse_f32_finite(toks[3u64])?, 0.0f32, 1.0f32)
+                let cg = pe_math.f32_clamp(parse_f32_finite(toks[4u64])?, 0.0f32, 1.0f32)
+                let cb = pe_math.f32_clamp(parse_f32_finite(toks[5u64])?, 0.0f32, 1.0f32)
+                colors.push([
+                    std.f32.round(cr * 255.0f32).to_u8(),
+                    std.f32.round(cg * 255.0f32).to_u8(),
+                    std.f32.round(cb * 255.0f32).to_u8(),
+                ])
+            } else if !colors.is_empty() {
+                colors.push([255u8, 255u8, 255u8])
+            }
+        } else if key == "vt" {
+            let toks = str_split_ws(rest)
+            if toks.is_empty() { fail .InvalidData { reason: "OBJ vt needs at least 1 coordinate" } }
+            let u = parse_f32_finite(toks[0u64])?
+            let v = if toks.len() >= 2u64 { parse_f32_finite(toks[1u64])? } else { 0.0f32 }
+            uvs.push(pe_math.Vec2.new(u, v))
+        } else if key == "vn" {
+            let toks = str_split_ws(rest)
+            if toks.len() < 3u64 { fail .InvalidData { reason: "OBJ vn needs 3 coordinates" } }
+            normals.push(pe_math.Vec3.new(
+                parse_f32_finite(toks[0u64])?,
+                parse_f32_finite(toks[1u64])?,
+                parse_f32_finite(toks[2u64])?,
+            ))
+        } else if key == "o" || key == "g" {
+            let pname = if rest.is_empty() { "default" } else { rest }
+            let found: Option<u32> = .None
+            for k in 0u64..part_names.len() {
+                if part_names[k] == pname { found = .Some(k.to_u32()); break }
+            }
+            cur_part = match found {
+                .Some(idx) => .Some(idx)
+                .None => {
+                    part_names.push(move pname)
+                    .Some((part_names.len() - 1u64).to_u32())
+                }
+            }
+        } else if key == "usemtl" {
+            let mname = if rest.is_empty() { "default" } else { rest }
+            let found: Option<u32> = .None
+            for k in 0u64..mat_names.len() {
+                if mat_names[k] == mname { found = .Some(k.to_u32()); break }
+            }
+            cur_mat = match found {
+                .Some(idx) => .Some(idx)
+                .None => {
+                    mat_names.push(move mname)
+                    .Some((mat_names.len() - 1u64).to_u32())
+                }
+            }
+        } else if key == "s" {
+            let low = ascii_lower(rest)
+            if low.is_empty() || low == "off" || low == "0" {
+                smoothing = 0u32
+            } else {
+                let sg = parse_u64_strict(rest)?
+                if sg >= OBJ_FLAT_BIT.to_u64() { fail .InvalidData { reason: "invalid OBJ smoothing group" } }
+                smoothing = sg.to_u32()
+            }
+        } else if key == "mtllib" {
+            if !rest.is_empty() { mtl_libs.push(rest.clone()) }
+        } else if key == "f" {
+            let toks = str_split_ws(rest)
+            if toks.len() < 3u64 { fail .InvalidData { reason: "OBJ face needs at least 3 corners" } }
+            if toks.len() > OBJ_MAX_CORNERS { fail .LimitExceeded { reason: "OBJ face exceeds corner limit" } }
+            face_corners.clear()
+            face_pts.clear()
+            for ti in 0u64..toks.len() {
+                let c = parse_obj_corner(toks[ti], positions.len(), uvs.len(), normals.len())?
+                face_pts.push(positions[c.v.to_u64()])
+                face_corners.push(c)
+            }
+            let new_tris = face_corners.len() - 2u64
+            if tri_total + new_tris > limits.max_triangles {
+                fail .LimitExceeded { reason: "OBJ exceeds triangle limit" }
+            }
+            if !triangulate_polygon(face_pts.view_of(), mut tri_order) { fanned = true }
+
+            // Smoothing group Newell normal contribution
+            if smoothing != 0u32 {
+                let has_unauthored = for ci in 0u64..face_corners.len() {
+                    if face_corners[ci].n == OBJ_NONE { break true }
+                } else { false }
+                if has_unauthored {
+                    let fnorm = pe_math.Vec3.zero()
+                    let fc = face_pts.len()
+                    for ci in 0u64..fc {
+                        let a = face_pts[ci]
+                        let b = face_pts[(ci + 1u64) % fc]
+                        fnorm = fnorm.add(pe_math.Vec3.new(
+                            (a.y - b.y) * (a.z + b.z),
+                            (a.z - b.z) * (a.x + b.x),
+                            (a.x - b.x) * (a.y + b.y),
+                        ))
+                    }
+                    for ci in 0u64..face_corners.len() {
+                        if face_corners[ci].n == OBJ_NONE {
+                            let skey = (face_corners[ci].v.to_u64() << 32u64) | smoothing.to_u64()
+                            let sfound = for si in 0u64..smooth_keys.len() {
+                                if smooth_keys[si] == skey {
+                                    smooth_vals[si] = smooth_vals[si].add(fnorm)
+                                    break true
+                                }
+                            } else { false }
+                            if !sfound {
+                                smooth_keys.push(skey)
+                                smooth_vals.push(fnorm)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let pid = match cur_part {
+                .Some(p) => p
+                .None => {
+                    part_names.push("default")
+                    let p = (part_names.len() - 1u64).to_u32()
+                    cur_part = .Some(p)
+                    p
+                }
+            }
+            let mid = match cur_mat {
+                .Some(m) => m
+                .None => {
+                    mat_names.push("default")
+                    let m = (mat_names.len() - 1u64).to_u32()
+                    cur_mat = .Some(m)
+                    m
+                }
+            }
+
+            let bidx: Option<u64> = .None
+            for bi in 0u64..buckets.len() {
+                if buckets[bi].part_idx == pid && buckets[bi].mat_idx == mid {
+                    bidx = .Some(bi)
+                    break
+                }
+            }
+            let target_bi = match bidx {
+                .Some(bi) => bi
+                .None => {
+                    buckets.push(ObjGroupBucket { part_idx: pid, mat_idx: mid, corners: Vec.new<ObjCorner>() })
+                    buckets.len() - 1u64
+                }
+            }
+            for ti in 0u64..tri_order.len() {
+                let tri = tri_order[ti]
+                let tag = if smoothing == 0u32 { OBJ_FLAT_BIT | tri_total.to_u32() } else { smoothing }
+                for k in 0u64..3u64 {
+                    let c = face_corners[tri[k]]
+                    if c.n == OBJ_NONE { c.tag = tag }
+                    buckets[target_bi].corners.push(c)
+                }
+                tri_total += 1u64
+            }
+        } else if key == "l" {
+            skipped_lines = true
+        } else if key == "p" {
+            skipped_points = true
+        } else if key == "curv" || key == "curv2" || key == "surf" || key == "cstype" || key == "vp" {
+            skipped_freeform = true
+        }
+    }
+
+    let scene = ImportedScene.new(.Obj, file)
+    if skipped_lines { scene.add_warning("Line elements omitted from the OBJ.") }
+    if skipped_points { scene.add_warning("Point elements omitted from the OBJ.") }
+    if skipped_freeform { scene.add_warning("Free-form curve and surface elements omitted from the OBJ.") }
+    if fanned { scene.add_warning("Faces above 32 corners use fan triangulation.") }
+
+    // Load referenced MTL libraries from archive
+    let mtl_lib = Vec.new<MtlMaterial>()
+    for li in 0u64..mtl_libs.len() {
+        let lib_ref = mtl_libs[li]
+        match archive {
+            .Some(arch) => match arch.lookup_view(file, lib_ref) {
+                .Some(mbytes) => {
+                    let parsed = parse_mtl_library(mbytes.view_of())?
+                    for pm in move parsed {
+                        mtl_lib.push(move pm)
+                    }
+                }
+                .None => scene.add_warning("Material library ${lib_ref} is missing from the archive.")
+            }
+            .None => scene.add_warning("Material library ${lib_ref} is missing from the archive.")
+        }
+    }
+
+    // Build PBR materials for each referenced OBJ material name
+    for mi in 0u64..mat_names.len() {
+        let mname = mat_names[mi]
+        let matched: Option<u64> = .None
+        for k in 0u64..mtl_lib.len() {
+            if mtl_lib[k].name == mname { matched = .Some(k); break }
+        }
+        let pbr = match matched {
+            .Some(idx) => mtl_to_pbr(mname, .Some(mtl_lib[idx]))
+            .None => mtl_to_pbr(mname, .None)
+        }
+        scene.materials.push(move pbr)
+    }
+
+    // Create one rigid SceneNode per part
+    for pi in 0u64..part_names.len() {
+        scene.nodes.push(SceneNode.new(part_names[pi], .None))
+    }
+
+    // Emit meshes per (part, material) bucket
+    for bi in 0u64..buckets.len() {
+        let b = buckets[bi]
+        if b.corners.is_empty() { continue }
+        let im = ImportMesh.new("${part_names[b.part_idx.to_u64()]}/${mat_names[b.mat_idx.to_u64()]}")
+        im.node_index = .Some(b.part_idx)
+        im.material_index = .Some(b.mat_idx)
+        im.material_name = .Some(mat_names[b.mat_idx.to_u64()].clone())
+        let seen_corners = Vec.new<ObjCorner>()
+        let tris = b.corners.len() / 3u64
+        for ti in 0u64..tris {
+            let c0 = b.corners[ti * 3u64]
+            let c1 = b.corners[ti * 3u64 + 1u64]
+            let c2 = b.corners[ti * 3u64 + 2u64]
+            let p0 = positions[c0.v.to_u64()]
+            let p1 = positions[c1.v.to_u64()]
+            let p2 = positions[c2.v.to_u64()]
+            let facet = p1.sub(p0).cross(p2.sub(p0))
+            let tri_c: [ObjCorner; 3] = [c0, c1, c2]
+            for k in 0u64..3u64 {
+                let c = tri_c[k]
+                let found_v: Option<u32> = .None
+                if (c.tag & OBJ_FLAT_BIT) == 0u32 {
+                    for si in 0u64..seen_corners.len() {
+                        let sc = seen_corners[si]
+                        if sc.v == c.v && sc.t == c.t && sc.n == c.n && sc.tag == c.tag {
+                            found_v = .Some(si.to_u32())
+                            break
+                        }
+                    }
+                }
+                match found_v {
+                    .Some(idx) => im.indices.push(idx)
+                    .None => {
+                        let vi = im.positions.len().to_u32()
+                        im.positions.push(positions[c.v.to_u64()].to_array())
+                        let nrm = if c.n != OBJ_NONE {
+                            art.vec3_normalize_or(normals[c.n.to_u64()], pe_math.Vec3.unit_y())
+                        } else if (c.tag & OBJ_FLAT_BIT) == 0u32 && c.tag != 0u32 {
+                            let skey = (c.v.to_u64() << 32u64) | c.tag.to_u64()
+                            let sv = facet
+                            for si in 0u64..smooth_keys.len() {
+                                if smooth_keys[si] == skey { sv = smooth_vals[si]; break }
+                            }
+                            art.vec3_normalize_or(sv, pe_math.Vec3.unit_y())
+                        } else {
+                            art.vec3_normalize_or(facet, pe_math.Vec3.unit_y())
+                        }
+                        im.normals.push(nrm.to_array())
+                        if c.t != OBJ_NONE {
+                            let uv = uvs[c.t.to_u64()]
+                            // Match PsychoEngine / glTF V-down convention (`1.0 - v`)
+                            im.uv0.push([uv.x, 1.0f32 - uv.y])
+                        } else {
+                            im.uv0.push([0.0f32, 0.0f32])
+                        }
+                        if !colors.is_empty() {
+                            let col = colors[c.v.to_u64()]
+                            im.colors.push([col[0u64], col[1u64], col[2u64], 255u8])
+                        }
+                        seen_corners.push(c)
+                        im.indices.push(vi)
+                    }
+                }
+            }
+        }
+        im.recompute_bounds()
+        scene.meshes.push(move im)
+    }
+
+    let _ = normalize_scene_bounds(mut scene, NormalizeSettings.default())?
+    scene
+}
+
+// ============================================================================
+// STL (Binary & ASCII) Pure-Blood Parser
+// ============================================================================
+
+/// Parses a binary STL file (80-byte header + u32 LE count + 50-byte triangle records).
+pub fn parse_stl_binary(file: str, bytes: [u8], limits: ImportLimits) -> ImportedScene fails { ImportError } {
+    if bytes.len() < 84u64 {
+        fail .Truncated { reason: "binary STL shorter than 84-byte header" }
+    }
+    let tri_count = read_u32_le(bytes, 80u64)?.to_u64()
+    if tri_count == 0u64 {
+        fail .InvalidData { reason: "binary STL contains zero triangles" }
+    }
+    if tri_count > limits.max_triangles {
+        fail .LimitExceeded { reason: "binary STL triangle count exceeds limit" }
+    }
+    if 84u64 + tri_count * 50u64 > bytes.len() {
+        fail .Truncated { reason: "binary STL truncated before declared triangle count" }
+    }
+
+    let scene = ImportedScene.new(.StlBinary, file)
+    scene.nodes.push(SceneNode.new("stl_root", .None))
+    scene.materials.push(mtl_to_pbr("default", .None))
+    let im = ImportMesh.new("stl_mesh")
+    im.node_index = .Some(0u32)
+    im.material_index = .Some(0u32)
+    im.material_name = .Some("default")
+    im.positions = Vec.with_capacity<[f32; 3]>(tri_count * 3u64)
+    im.normals = Vec.with_capacity<[f32; 3]>(tri_count * 3u64)
+    im.uv0 = Vec.with_capacity<[f32; 2]>(tri_count * 3u64)
+    im.indices = Vec.with_capacity<u32>(tri_count * 3u64)
+
+    let has_color = false
+    let raw_colors = Vec.with_capacity<[u8; 4]>(tri_count * 3u64)
+
+    for ti in 0u64..tri_count {
+        if (ti & 127u64) == 0u64 { std.fuel.charge(1u64) }
+        let at = 84u64 + ti * 50u64
+        let nx = read_f32_le(bytes, at)?
+        let ny = read_f32_le(bytes, at + 4u64)?
+        let nz = read_f32_le(bytes, at + 8u64)?
+        let p0 = pe_math.Vec3.new(read_f32_le(bytes, at + 12u64)?, read_f32_le(bytes, at + 16u64)?, read_f32_le(bytes, at + 20u64)?)
+        let p1 = pe_math.Vec3.new(read_f32_le(bytes, at + 24u64)?, read_f32_le(bytes, at + 28u64)?, read_f32_le(bytes, at + 32u64)?)
+        let p2 = pe_math.Vec3.new(read_f32_le(bytes, at + 36u64)?, read_f32_le(bytes, at + 40u64)?, read_f32_le(bytes, at + 44u64)?)
+        if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+            fail .ValidationFailed { reason: "binary STL contains non-finite vertex" }
+        }
+        let n_in = pe_math.Vec3.new(nx, ny, nz)
+        let n_use = if n_in.is_finite() && n_in.length_squared() > 1.0e-12f32 {
+            n_in.normalize()
+        } else {
+            art.vec3_normalize_or(p1.sub(p0).cross(p2.sub(p0)), pe_math.Vec3.unit_y())
+        }
+        let attr = read_u16_le(bytes, at + 48u64)?
+        let col: [u8; 4] = if (attr & 0x8000u16) != 0u16 {
+            has_color = true
+            // VisCAM / SolidView 15-bit RGB555
+            let r5 = ((attr >> 10u16) & 31u16).to_u32() * 255u32 / 31u32
+            let g5 = ((attr >> 5u16) & 31u16).to_u32() * 255u32 / 31u32
+            let b5 = (attr & 31u16).to_u32() * 255u32 / 31u32
+            [r5.to_u8(), g5.to_u8(), b5.to_u8(), 255u8]
+        } else {
+            [255u8, 255u8, 255u8, 255u8]
+        }
+        let base = im.positions.len().to_u32()
+        im.positions.push(p0.to_array()); im.positions.push(p1.to_array()); im.positions.push(p2.to_array())
+        let na = n_use.to_array()
+        im.normals.push(na); im.normals.push(na); im.normals.push(na)
+        im.uv0.push([0.0f32, 0.0f32]); im.uv0.push([0.0f32, 0.0f32]); im.uv0.push([0.0f32, 0.0f32])
+        raw_colors.push(col); raw_colors.push(col); raw_colors.push(col)
+        im.indices.push(base); im.indices.push(base + 1u32); im.indices.push(base + 2u32)
+    }
+    if has_color { im.colors = move raw_colors }
+    im.recompute_bounds()
+    scene.meshes.push(move im)
+    let _ = normalize_scene_bounds(mut scene, NormalizeSettings.default())?
+    scene
+}
+
+/// Parses an ASCII STL file (`solid ... facet normal ... outer loop ... vertex ... endloop endfacet endsolid`).
+pub fn parse_stl_ascii(file: str, bytes: [u8], limits: ImportLimits) -> ImportedScene fails { ImportError } {
+    let lines = split_logical_lines(bytes)?
+    let scene = ImportedScene.new(.StlAscii, file)
+    let solid_name = "stl_root"
+    let im = ImportMesh.new("stl_mesh")
+    im.node_index = .Some(0u32)
+    im.material_index = .Some(0u32)
+    im.material_name = .Some("default")
+
+    let facet_normal = pe_math.Vec3.zero()
+    let tri_verts = Vec.new<pe_math.Vec3>()
+    for li in 0u64..lines.len() {
+        if (li & 127u64) == 0u64 { std.fuel.charge(1u64) }
+        let toks = str_split_ws(lines[li])
+        if toks.is_empty() { continue }
+        let k0 = ascii_lower(toks[0u64])
+        if k0 == "solid" {
+            if toks.len() >= 2u64 { solid_name = toks[1u64].clone() }
+        } else if k0 == "facet" && toks.len() >= 5u64 && ascii_lower(toks[1u64]) == "normal" {
+            facet_normal = pe_math.Vec3.new(
+                parse_f32_finite(toks[2u64])?,
+                parse_f32_finite(toks[3u64])?,
+                parse_f32_finite(toks[4u64])?,
+            )
+            tri_verts.clear()
+        } else if k0 == "vertex" {
+            if toks.len() < 4u64 { fail .InvalidData { reason: "ASCII STL vertex requires 3 coordinates" } }
+            tri_verts.push(pe_math.Vec3.new(
+                parse_f32_finite(toks[1u64])?,
+                parse_f32_finite(toks[2u64])?,
+                parse_f32_finite(toks[3u64])?,
+            ))
+        } else if k0 == "endfacet" {
+            if tri_verts.len() != 3u64 {
+                fail .InvalidData { reason: "ASCII STL facet must contain exactly 3 vertices" }
+            }
+            if im.indices.len() / 3u64 >= limits.max_triangles {
+                fail .LimitExceeded { reason: "ASCII STL exceeds triangle limit" }
+            }
+            let p0 = tri_verts[0u64]
+            let p1 = tri_verts[1u64]
+            let p2 = tri_verts[2u64]
+            let n_use = if facet_normal.length_squared() > 1.0e-12f32 {
+                facet_normal.normalize()
+            } else {
+                art.vec3_normalize_or(p1.sub(p0).cross(p2.sub(p0)), pe_math.Vec3.unit_y())
+            }
+            let base = im.positions.len().to_u32()
+            im.positions.push(p0.to_array()); im.positions.push(p1.to_array()); im.positions.push(p2.to_array())
+            let na = n_use.to_array()
+            im.normals.push(na); im.normals.push(na); im.normals.push(na)
+            im.uv0.push([0.0f32, 0.0f32]); im.uv0.push([0.0f32, 0.0f32]); im.uv0.push([0.0f32, 0.0f32])
+            im.indices.push(base); im.indices.push(base + 1u32); im.indices.push(base + 2u32)
+            tri_verts.clear()
+        }
+    }
+    if im.indices.is_empty() {
+        fail .InvalidData { reason: "ASCII STL contains no triangles" }
+    }
+    scene.nodes.push(SceneNode.new(solid_name, .None))
+    scene.materials.push(mtl_to_pbr("default", .None))
+    im.recompute_bounds()
+    scene.meshes.push(move im)
+    let _ = normalize_scene_bounds(mut scene, NormalizeSettings.default())?
+    scene
+}
+
+/// Auto-disambiguating STL parser (Binary vs ASCII).
+pub fn parse_stl(file: str, bytes: [u8], limits: ImportLimits) -> ImportedScene fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes { fail .LimitExceeded { reason: "STL file exceeds limit" } }
+    match detect_format(file, bytes) {
+        .StlBinary => parse_stl_binary(file, bytes, limits)?
+        .StlAscii => parse_stl_ascii(file, bytes, limits)?
+        _ => fail .InvalidFormat { reason: "input is not a valid STL file" }
+    }
+}
+
+// ============================================================================
+// PLY (ASCII, Binary Little-Endian, Binary Big-Endian) Pure-Blood Parser
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum PlyType {
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    F32
+    F64
+}
+
+priv fn parse_ply_type(s: str) -> PlyType fails { ImportError } {
+    if s == "char" || s == "int8" { return .I8 }
+    if s == "uchar" || s == "uint8" { return .U8 }
+    if s == "short" || s == "int16" { return .I16 }
+    if s == "ushort" || s == "uint16" { return .U16 }
+    if s == "int" || s == "int32" { return .I32 }
+    if s == "uint" || s == "uint32" { return .U32 }
+    if s == "float" || s == "float32" { return .F32 }
+    if s == "double" || s == "float64" { return .F64 }
+    fail .Unsupported { reason: "unsupported PLY property type ${s}" }
+}
+
+priv fn ply_read_bin_f64(bytes: [u8], mut pos: u64, t: PlyType, be: bool) -> f64 fails { ImportError } {
+    match t {
+        .I8 => { if pos >= bytes.len() { fail .Truncated { reason: "PLY EOF" } }; let v = bytes[pos].to_i8().to_f64(); pos += 1u64; v }
+        .U8 => { if pos >= bytes.len() { fail .Truncated { reason: "PLY EOF" } }; let v = bytes[pos].to_f64(); pos += 1u64; v }
+        .I16 => { let v = (if be { read_i16_be(bytes, pos)? } else { read_i16_le(bytes, pos)? }).to_f64(); pos += 2u64; v }
+        .U16 => { let v = (if be { read_u16_be(bytes, pos)? } else { read_u16_le(bytes, pos)? }).to_f64(); pos += 2u64; v }
+        .I32 => { let v = (if be { read_i32_be(bytes, pos)? } else { read_i32_le(bytes, pos)? }).to_f64(); pos += 4u64; v }
+        .U32 => { let v = (if be { read_u32_be(bytes, pos)? } else { read_u32_le(bytes, pos)? }).to_f64(); pos += 4u64; v }
+        .F32 => { let v = (if be { read_f32_be(bytes, pos)? } else { read_f32_le(bytes, pos)? }).to_f64(); pos += 4u64; v }
+        .F64 => { let v = if be { read_f64_be(bytes, pos)? } else { read_f64_le(bytes, pos)? }; pos += 8u64; v }
+    }
+}
+
+priv struct PlyProp {
+    name: str
+    is_list: bool
+    count_type: PlyType
+    item_type: PlyType
+}
+
+priv struct PlyElement {
+    name: str
+    count: u64
+    props: Vec<PlyProp>
+}
+
+/// Parses ASCII, binary little-endian, or binary big-endian PLY meshes into `ImportedScene`.
+pub fn parse_ply(file: str, bytes: [u8], limits: ImportLimits) -> ImportedScene fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes { fail .LimitExceeded { reason: "PLY file exceeds limit" } }
+    if bytes.len() < 16u64 || !bytes_starts_with_str(bytes, "ply") {
+        fail .InvalidFormat { reason: "not a PLY file" }
+    }
+
+    // Parse header line-by-line until `end_header`
+    let pos: u64 = 0u64
+    let n = bytes.len()
+    let fmt = AssetFormat.PlyAscii
+    let elements = Vec.new<PlyElement>()
+    let found_end = false
+
+    while pos < n {
+        let start = pos
+        while pos < n && bytes[pos] != 10u8 { pos += 1u64 }
+        let end = pos
+        if pos < n { pos += 1u64 }
+        let line = std.text.from_utf8_lossy(bytes[start..end]).trim()
+        if line == "end_header" {
+            found_end = true
+            break
+        }
+        let toks = str_split_ws(line)
+        if toks.is_empty() || toks[0u64] == "comment" || toks[0u64] == "ply" || toks[0u64] == "obj_info" {
+            continue
+        }
+        if toks[0u64] == "format" && toks.len() >= 2u64 {
+            if toks[1u64] == "ascii" { fmt = .PlyAscii }
+            else if toks[1u64] == "binary_little_endian" { fmt = .PlyBinaryLe }
+            else if toks[1u64] == "binary_big_endian" { fmt = .PlyBinaryBe }
+            else { fail .Unsupported { reason: "unsupported PLY format ${toks[1u64]}" } }
+        } else if toks[0u64] == "element" && toks.len() >= 3u64 {
+            let cnt = parse_u64_strict(toks[2u64])?
+            elements.push(PlyElement { name: toks[1u64].clone(), count: cnt, props: Vec.new<PlyProp>() })
+        } else if toks[0u64] == "property" && !elements.is_empty() {
+            let ei = elements.len() - 1u64
+            if toks.len() >= 5u64 && toks[1u64] == "list" {
+                elements[ei].props.push(PlyProp {
+                    name: toks[4u64].clone()
+                    is_list: true
+                    count_type: parse_ply_type(toks[2u64])?
+                    item_type: parse_ply_type(toks[3u64])?
+                })
+            } else if toks.len() >= 3u64 {
+                elements[ei].props.push(PlyProp {
+                    name: toks[2u64].clone()
+                    is_list: false
+                    count_type: .U8
+                    item_type: parse_ply_type(toks[1u64])?
+                })
+            }
+        }
+    }
+    if !found_end { fail .Truncated { reason: "PLY missing end_header" } }
+
+    let scene = ImportedScene.new(fmt, file)
+    scene.nodes.push(SceneNode.new("ply_root", .None))
+    scene.materials.push(mtl_to_pbr("default", .None))
+    let im = ImportMesh.new("ply_mesh")
+    im.node_index = .Some(0u32)
+    im.material_index = .Some(0u32)
+    im.material_name = .Some("default")
+
+    let has_normals = false
+    let has_uv = false
+    let has_color = false
+    let poly_pts = Vec.new<pe_math.Vec3>()
+    let poly_ids = Vec.new<u32>()
+    let tri_order = Vec.new<[u64; 3]>()
+
+    if fmt == .PlyAscii {
+        let body_lines = split_logical_lines(bytes[pos..n])?
+        let cur_line: u64 = 0u64
+        for ei in 0u64..elements.len() {
+            let el = elements[ei]
+            if el.name == "vertex" {
+                if el.count > limits.max_vertices { fail .LimitExceeded { reason: "PLY vertex count exceeds limit" } }
+                for _ in 0u64..el.count {
+                    std.fuel.charge(1u64)
+                    if cur_line >= body_lines.len() { fail .Truncated { reason: "PLY ASCII vertex EOF" } }
+                    let toks = str_split_ws(body_lines[cur_line])
+                    cur_line += 1u64
+                    let px: f32 = 0.0f32; let py: f32 = 0.0f32; let pz: f32 = 0.0f32
+                    let nx: f32 = 0.0f32; let ny: f32 = 0.0f32; let nz: f32 = 0.0f32
+                    let u: f32 = 0.0f32; let v: f32 = 0.0f32
+                    let cr: u8 = 255u8; let cg: u8 = 255u8; let cb: u8 = 255u8; let ca: u8 = 255u8
+                    for pi in 0u64..el.props.len() {
+                        if pi >= toks.len() { fail .Truncated { reason: "PLY vertex row missing property" } }
+                        let val = parse_f64_finite(toks[pi])?
+                        let pn = el.props[pi].name
+                        let is_float = el.props[pi].item_type == .F32 || el.props[pi].item_type == .F64
+                        if pn == "x" { px = val.to_f32() }
+                        else if pn == "y" { py = val.to_f32() }
+                        else if pn == "z" { pz = val.to_f32() }
+                        else if pn == "nx" { nx = val.to_f32(); has_normals = true }
+                        else if pn == "ny" { ny = val.to_f32(); has_normals = true }
+                        else if pn == "nz" { nz = val.to_f32(); has_normals = true }
+                        else if pn == "u" || pn == "s" || pn == "texture_u" { u = val.to_f32(); has_uv = true }
+                        else if pn == "v" || pn == "t" || pn == "texture_v" { v = val.to_f32(); has_uv = true }
+                        else if pn == "red" || pn == "r" {
+                            has_color = true
+                            cr = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        } else if pn == "green" || pn == "g" {
+                            has_color = true
+                            cg = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        } else if pn == "blue" || pn == "b" {
+                            has_color = true
+                            cb = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        } else if pn == "alpha" || pn == "a" {
+                            has_color = true
+                            ca = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        }
+                    }
+                    im.positions.push([px, py, pz])
+                    im.normals.push([nx, ny, nz])
+                    im.uv0.push([u, v])
+                    im.colors.push([cr, cg, cb, ca])
+                }
+            } else if el.name == "face" {
+                for _ in 0u64..el.count {
+                    std.fuel.charge(1u64)
+                    if cur_line >= body_lines.len() { fail .Truncated { reason: "PLY ASCII face EOF" } }
+                    let toks = str_split_ws(body_lines[cur_line])
+                    cur_line += 1u64
+                    if toks.is_empty() { continue }
+                    let cnt = parse_u64_strict(toks[0u64])?
+                    if cnt < 3u64 || 1u64 + cnt > toks.len() {
+                        fail .InvalidData { reason: "invalid PLY face vertex count" }
+                    }
+                    poly_pts.clear()
+                    poly_ids.clear()
+                    for k in 0u64..cnt {
+                        let vi = parse_u64_strict(toks[1u64 + k])?
+                        if vi >= im.positions.len() { fail .ValidationFailed { reason: "PLY face index out of bounds" } }
+                        poly_ids.push(vi.to_u32())
+                        poly_pts.push(pe_math.Vec3.from_array(im.positions[vi]))
+                    }
+                    let _ = triangulate_polygon(poly_pts.view_of(), mut tri_order)
+                    for ti in 0u64..tri_order.len() {
+                        let t = tri_order[ti]
+                        im.indices.push(poly_ids[t[0u64]])
+                        im.indices.push(poly_ids[t[1u64]])
+                        im.indices.push(poly_ids[t[2u64]])
+                    }
+                }
+            } else {
+                cur_line += el.count
+            }
+        }
+    } else {
+        let be = fmt == .PlyBinaryBe
+        for ei in 0u64..elements.len() {
+            let el = elements[ei]
+            if el.name == "vertex" {
+                if el.count > limits.max_vertices { fail .LimitExceeded { reason: "PLY vertex count exceeds limit" } }
+                for _ in 0u64..el.count {
+                    std.fuel.charge(1u64)
+                    let px: f32 = 0.0f32; let py: f32 = 0.0f32; let pz: f32 = 0.0f32
+                    let nx: f32 = 0.0f32; let ny: f32 = 0.0f32; let nz: f32 = 0.0f32
+                    let u: f32 = 0.0f32; let v: f32 = 0.0f32
+                    let cr: u8 = 255u8; let cg: u8 = 255u8; let cb: u8 = 255u8; let ca: u8 = 255u8
+                    for pi in 0u64..el.props.len() {
+                        let prop = el.props[pi]
+                        let val = ply_read_bin_f64(bytes, mut pos, prop.item_type, be)?
+                        let is_float = prop.item_type == .F32 || prop.item_type == .F64
+                        let pn = prop.name
+                        if pn == "x" { px = val.to_f32() }
+                        else if pn == "y" { py = val.to_f32() }
+                        else if pn == "z" { pz = val.to_f32() }
+                        else if pn == "nx" { nx = val.to_f32(); has_normals = true }
+                        else if pn == "ny" { ny = val.to_f32(); has_normals = true }
+                        else if pn == "nz" { nz = val.to_f32(); has_normals = true }
+                        else if pn == "u" || pn == "s" || pn == "texture_u" { u = val.to_f32(); has_uv = true }
+                        else if pn == "v" || pn == "t" || pn == "texture_v" { v = val.to_f32(); has_uv = true }
+                        else if pn == "red" || pn == "r" {
+                            has_color = true
+                            cr = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        } else if pn == "green" || pn == "g" {
+                            has_color = true
+                            cg = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        } else if pn == "blue" || pn == "b" {
+                            has_color = true
+                            cb = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        } else if pn == "alpha" || pn == "a" {
+                            has_color = true
+                            ca = pe_math.f32_clamp(if is_float { val.to_f32() * 255.0f32 } else { val.to_f32() }, 0.0f32, 255.0f32).to_u8()
+                        }
+                    }
+                    im.positions.push([px, py, pz])
+                    im.normals.push([nx, ny, nz])
+                    im.uv0.push([u, v])
+                    im.colors.push([cr, cg, cb, ca])
+                }
+            } else if el.name == "face" {
+                for _ in 0u64..el.count {
+                    std.fuel.charge(1u64)
+                    for pi in 0u64..el.props.len() {
+                        let prop = el.props[pi]
+                        if prop.is_list {
+                            let cnt = ply_read_bin_f64(bytes, mut pos, prop.count_type, be)?.to_u64()
+                            poly_pts.clear()
+                            poly_ids.clear()
+                            for _ in 0u64..cnt {
+                                let vi = ply_read_bin_f64(bytes, mut pos, prop.item_type, be)?.to_u64()
+                                if prop.name == "vertex_indices" || prop.name == "vertex_index" {
+                                    if vi >= im.positions.len() { fail .ValidationFailed { reason: "PLY binary face index OOB" } }
+                                    poly_ids.push(vi.to_u32())
+                                    poly_pts.push(pe_math.Vec3.from_array(im.positions[vi]))
+                                }
+                            }
+                            if poly_ids.len() >= 3u64 {
+                                let _ = triangulate_polygon(poly_pts.view_of(), mut tri_order)
+                                for ti in 0u64..tri_order.len() {
+                                    let t = tri_order[ti]
+                                    im.indices.push(poly_ids[t[0u64]])
+                                    im.indices.push(poly_ids[t[1u64]])
+                                    im.indices.push(poly_ids[t[2u64]])
+                                }
+                            }
+                        } else {
+                            let _ = ply_read_bin_f64(bytes, mut pos, prop.item_type, be)?
+                        }
+                    }
+                }
+            } else {
+                // Skip non-vertex/face elements
+                for _ in 0u64..el.count {
+                    for pi in 0u64..el.props.len() {
+                        let prop = el.props[pi]
+                        if prop.is_list {
+                            let cnt = ply_read_bin_f64(bytes, mut pos, prop.count_type, be)?.to_u64()
+                            for _ in 0u64..cnt {
+                                let _ = ply_read_bin_f64(bytes, mut pos, prop.item_type, be)?
+                            }
+                        } else {
+                            let _ = ply_read_bin_f64(bytes, mut pos, prop.item_type, be)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_normals {
+        im.normals = compute_vertex_normals(im.positions.view_of(), im.indices.view_of())
+    }
+    if !has_uv {
+        im.uv0 = Vec.filled<[f32; 2]>(im.positions.len(), [0.0f32, 0.0f32])
+    }
+    if !has_color {
+        im.colors.clear()
+    }
+    im.recompute_bounds()
+    scene.meshes.push(move im)
+    let _ = normalize_scene_bounds(mut scene, NormalizeSettings.default())?
+    scene
+}
+
+// ============================================================================
+// Pure-Blood Image & Audio Metadata Probing Helpers
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ImageMeta {
+    pub format: AssetFormat
+    pub width: u32
+    pub height: u32
+    pub channels: u8
+    pub bits_per_channel: u8
+    pub has_alpha: bool
+    pub is_hdr: bool
+}
+
+/// Pure-Blood header probe for PNG, JPEG (via `art.jpeg_probe`), and KTX2 (via `validate_ktx2_header`).
+pub fn probe_image_metadata(bytes: [u8]) -> ImageMeta fails { ImportError } {
+    let fmt = detect_format("", bytes)
+    if fmt == .Png {
+        if bytes.len() < 29u64 { fail .Truncated { reason: "truncated PNG header" } }
+        let w = read_u32_be(bytes, 16u64)?
+        let h = read_u32_be(bytes, 20u64)?
+        let bit_depth = bytes[24u64]
+        let color_type = bytes[25u64]
+        let ch: u8 = if color_type == 0u8 { 1u8 }
+            else if color_type == 2u8 { 3u8 }
+            else if color_type == 3u8 { 4u8 }
+            else if color_type == 4u8 { 2u8 }
+            else if color_type == 6u8 { 4u8 }
+            else { 4u8 }
+        let alpha = color_type == 4u8 || color_type == 6u8
+        return ImageMeta { format: .Png, width: w, height: h, channels: ch, bits_per_channel: bit_depth, has_alpha: alpha, is_hdr: false }
+    }
+    if fmt == .Jpeg {
+        let info = art.jpeg_probe(bytes) catch {
+            _ => fail .InvalidData { reason: "invalid JPEG header" }
+        }
+        return ImageMeta {
+            format: .Jpeg
+            width: info.width
+            height: info.height
+            channels: info.components
+            bits_per_channel: 8u8
+            has_alpha: false
+            is_hdr: false
+        }
+    }
+    if fmt == .Ktx2 {
+        let kh = validate_ktx2_header(bytes)?
+        return ImageMeta {
+            format: .Ktx2
+            width: kh.width
+            height: kh.height
+            channels: 4u8
+            bits_per_channel: if kh.vk_format >= 70u32 && kh.vk_format <= 91u32 { 16u8 } else { 8u8 }
+            has_alpha: true
+            is_hdr: false
+        }
+    }
+    fail .Unsupported { reason: "unsupported image format for metadata probe" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioMeta {
+    pub format: AssetFormat
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub total_frames: u64
+    pub duration_secs: f32
+    pub format_tag: u16
+}
+
+/// Pure-Blood header probe for WAV (`RIFF`/`WAVE`), FLAC (`fLaC` STREAMINFO), and Ogg (`OggS`).
+pub fn probe_audio_metadata(bytes: [u8]) -> AudioMeta fails { ImportError } {
+    let fmt = detect_format("", bytes)
+    if fmt == .Wav {
+        if bytes.len() < 44u64 { fail .Truncated { reason: "truncated WAV header" } }
+        let pos: u64 = 12u64
+        let sr: u32 = 0u32
+        let ch: u16 = 0u16
+        let bps: u16 = 0u16
+        let tag: u16 = 0u16
+        let data_bytes: u64 = 0u64
+        while pos + 8u64 <= bytes.len() {
+            let cid = std.text.from_utf8_lossy(bytes[pos..pos + 4u64])
+            let clen = read_u32_le(bytes, pos + 4u64)?.to_u64()
+            let cstart = pos + 8u64
+            if cstart + clen > bytes.len() { break }
+            if cid == "fmt " && clen >= 16u64 {
+                tag = read_u16_le(bytes, cstart)?
+                ch = read_u16_le(bytes, cstart + 2u64)?
+                sr = read_u32_le(bytes, cstart + 4u64)?
+                bps = read_u16_le(bytes, cstart + 14u64)?
+            } else if cid == "data" {
+                data_bytes = clen
+            }
+            pos = cstart + clen + (clen & 1u64)
+        }
+        if sr == 0u32 || ch == 0u16 || bps == 0u16 {
+            fail .InvalidFormat { reason: "WAV missing valid fmt chunk" }
+        }
+        let frame_bytes = ch.to_u64() * (bps.to_u64() / 8u64)
+        let frames = if frame_bytes > 0u64 { data_bytes / frame_bytes } else { 0u64 }
+        let dur = frames.to_f64() / sr.to_f64()
+        return AudioMeta {
+            format: .Wav, sample_rate: sr, channels: ch, bits_per_sample: bps,
+            total_frames: frames, duration_secs: dur.to_f32(), format_tag: tag,
+        }
+    }
+    if fmt == .Flac {
+        if bytes.len() < 42u64 { fail .Truncated { reason: "truncated FLAC STREAMINFO" } }
+        let b10 = bytes[18u64].to_u64()
+        let b11 = bytes[19u64].to_u64()
+        let b12 = bytes[20u64].to_u64()
+        let b13 = bytes[21u64].to_u64()
+        let b14 = bytes[22u64].to_u64()
+        let b15 = bytes[23u64].to_u64()
+        let b16 = bytes[24u64].to_u64()
+        let b17 = bytes[25u64].to_u64()
+        let sr = ((b10 << 12u64) | (b11 << 4u64) | (b12 >> 4u64)).to_u32()
+        let ch = (((b12 >> 1u64) & 7u64) + 1u64).to_u16()
+        let bps = ((((b12 & 1u64) << 4u64) | (b13 >> 4u64)) + 1u64).to_u16()
+        let frames = ((b13 & 0x0fu64) << 32u64) | (b14 << 24u64) | (b15 << 16u64) | (b16 << 8u64) | b17
+        let dur = if sr > 0u32 { frames.to_f64() / sr.to_f64() } else { 0.0 }
+        return AudioMeta {
+            format: .Flac, sample_rate: sr, channels: ch, bits_per_sample: bps,
+            total_frames: frames, duration_secs: dur.to_f32(), format_tag: 0u16,
+        }
+    }
+    if fmt == .Ogg {
+        if bytes.len() < 58u64 { fail .Truncated { reason: "truncated Ogg page" } }
+        // Check Vorbis identification header ("\x01vorbis") or OpusHead
+        let sr: u32 = 48000u32
+        let ch: u16 = 2u16
+        for i in 26u64..(bytes.len() - 16u64) {
+            if bytes[i] == 1u8 && bytes_starts_with_str(bytes[i + 1u64..bytes.len()], "vorbis") && i + 16u64 <= bytes.len() {
+                ch = bytes[i + 11u64].to_u16()
+                sr = read_u32_le(bytes, i + 12u64)?
+                break
+            }
+            if bytes_starts_with_str(bytes[i..bytes.len()], "OpusHead") && i + 16u64 <= bytes.len() {
+                ch = bytes[i + 9u64].to_u16()
+                sr = read_u32_le(bytes, i + 12u64)?
+                if sr == 0u32 { sr = 48000u32 }
+                break
+            }
+        }
+        return AudioMeta {
+            format: .Ogg, sample_rate: sr, channels: ch, bits_per_sample: 16u16,
+            total_frames: 0u64, duration_secs: 0.0f32, format_tag: 0u16,
+        }
+    }
+    fail .Unsupported { reason: "unsupported audio format for metadata probe" }
+}

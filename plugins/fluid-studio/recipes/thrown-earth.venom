@@ -1,0 +1,45 @@
+// Fluid Studio recipe: Thrown Earth (`plugins/fluid-studio/recipes/thrown-earth.venom`, `caps: []`).
+// Shell impact dirt plume (25 m tall at size=1.0; size=0.2 for a grenade): deterministic PRNG
+// ballistic streak trajectories, central core ejecta, and radial dust skirt.
+
+priv fn next_lcg(mut seed: u64) -> f32 {
+    seed = (seed * 6364136223846793005u64 + 1442695040888963407u64) & 0xffffffffu64
+    seed.to_f32() / 4294967296.0f32
+}
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let cur = std.json.Cursor.new(input)
+    let m = (cur.f64_or("size", 1.0f64) catch { _ => 1.0f64 }).to_f32()
+    let seed = cur.u64_or("seed", 8u64) catch { _ => 8u64 }
+    let streaks = cur.u64_or("streaks", 340u64) catch { _ => 340u64 }
+    let spikes = cur.u64_or("spikes", 30u64) catch { _ => 30u64 }
+    let far_v = (cur.f64_or("far", 105.0f64) catch { _ => 105.0f64 }).to_f32()
+    let near_v = (cur.f64_or("near", 20.0f64) catch { _ => 20.0f64 }).to_f32()
+    let slow = (cur.f64_or("slow", 4.0f64) catch { _ => 4.0f64 }).to_f32()
+    let apart = (cur.f64_or("apart", 0.24f64) catch { _ => 0.24f64 }).to_f32()
+    let soil = cur.str_or("soil", "#8f8373") catch { _ => "#8f8373" }
+
+    let rng = seed + 1u64
+    let first_spike_peak = 0.0f32
+    let safe_spikes = if spikes > 0u64 { spikes } else { 1u64 }
+    for i in 0u64..16u64 {
+        let _ = next_lcg(mut rng)
+        let sp = i % safe_spikes
+        let low = sp.to_f32() / safe_spikes.to_f32()
+        let tilt = 0.08f32 + 1.15f32 * std.f32.pow(low, 1.1f32)
+        let h = m * (near_v + (far_v - near_v) * 0.5f32) * std.f32.cos(tilt) / slow
+        if h > first_spike_peak { first_spike_peak = h }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"recipe\":\"thrown-earth\",\"params\":{\"size\":${m},\"seed\":${seed},\"streaks\":${streaks},\"spikes\":${safe_spikes},\"far\":${far_v},\"near\":${near_v},\"slow\":${slow},\"apart\":${apart},\"soil\":\"${soil}\"},")
+    out.push_str("\"fluid\":{\"cell\":${0.1f32 * m},\"seconds\":5.5,\"seed\":${seed}},\"ground\":true,")
+    out.push_str("\"counts\":{\"streaks\":${streaks},\"core\":6,\"skirt\":16,\"peakHeightEstimate\":${first_spike_peak}},")
+    out.push_str("\"gas\":{\"weight\":0.15,\"swirl\":0.8,\"fade\":0.1},")
+    out.push_str("\"turbulence\":{\"strength\":${10.0f32 * m},\"scale\":${2.0f32 * m},\"speed\":0.8,\"settle\":0.2},")
+    out.push_str("\"breakup\":{\"strength\":${5.0f32 * m},\"scale\":${0.6f32 * m},\"speed\":1.5,\"settle\":0.2},")
+    out.push_str("\"look\":{\"smoke\":\"${soil}\",\"density\":${12.0f32 / m},\"stage\":\"day\"},\"detail\":{\"size\":${1.4f32 * m},\"depth\":0.9,\"rough\":1,\"crisp\":0.15}}")
+    .Ok(out.into_str_lossy())
+}

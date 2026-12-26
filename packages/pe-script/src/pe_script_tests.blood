@@ -1,0 +1,229 @@
+/// Unit and live end-to-end compile -> `dlopen` -> cache-hit -> hot-reload -> rollback tests
+/// for `packages/pe-script/`.
+namespace pe_script
+
+test "@derive(abi.C) PeScriptAbiTagC & PeScriptCallResult layout lockstep with C shim" {
+    provide { ScriptDlRaw } {
+        assert std.mem.size_of<PeScriptAbiTagC>() == 24u64
+        assert std.mem.align_of<PeScriptAbiTagC>() == 8u64
+        assert std.mem.size_of<PeScriptAbiTagC>() == std.mem.size_of<world.ScriptAbiTag>()
+        assert std.mem.size_of<PeScriptCallResult>() == 24u64
+        assert std.mem.align_of<PeScriptCallResult>() == 8u64
+        assert ScriptDlRaw.layout_check(
+            std.mem.size_of<PeScriptAbiTagC>(),
+            std.mem.align_of<PeScriptAbiTagC>(),
+            std.mem.size_of<PeScriptCallResult>(),
+            std.mem.align_of<PeScriptCallResult>(),
+        ) == 0i32
+    }
+}
+
+test "compile-time confinement validator blocks unsafe/FFI/OS scripts before compiling" {
+    let good_run = "pub fn run(state: str, input: str) -> Result<str, str> { .Ok(state) }"
+    assert validate_confinement(good_run) is .Ok(.Run)
+
+    // Comments and string literals mentioning forbidden words must NOT false-positive
+    let good_comment = "// mentions std.Unsafe and extern service safely\npub fn step(state: str, input: str) -> Result<str, str> { .Ok(\"std.sys.Fs ok\") }"
+    assert validate_confinement(good_comment) is .Ok(.Step)
+
+    let bad_unsafe = "pub fn run(s: str, i: str) -> Result<str, str> { let _ = std.Unsafe.null_ptr(); .Ok(s) }"
+    assert validate_confinement(bad_unsafe) is .Err(_)
+
+    let bad_extern = "extern service Evil { fn system(c: [u8]) -> i32 }\npub fn run(s: str, i: str) -> Result<str, str> { .Ok(s) }"
+    assert validate_confinement(bad_extern) is .Err(_)
+
+    let bad_fs = "pub fn run(s: str, i: str) -> Result<str, str> needs { std.sys.Fs } { .Ok(s) }"
+    assert validate_confinement(bad_fs) is .Err(_)
+
+    let bad_provide = "pub fn run(s: str, i: str) -> Result<str, str> { provide { std.sys.Host } { .Ok(s) } }"
+    assert validate_confinement(bad_provide) is .Err(_)
+
+    let bad_no_entry = "pub fn helper(x: u64) -> u64 { x + 1u64 }"
+    assert validate_confinement(bad_no_entry) is .Err(_)
+}
+
+test "BLAKE3 cache key is deterministic and sensitive to source, schema, and fuel" {
+    let opts1 = CompileOptions.default("/tmp/pe-script-test-cache", "demo.venom", "counter.state.v1")
+    let opts2 = CompileOptions.default("/tmp/pe-script-test-cache", "demo.venom", "counter.state.v1")
+    let opts_schema = CompileOptions.default("/tmp/pe-script-test-cache", "demo.venom", "counter.state.v2")
+    let opts_fuel = CompileOptions.default("/tmp/pe-script-test-cache", "demo.venom", "counter.state.v1")
+    opts_fuel.fuel_limit = 50000u64
+
+    let src_a = "pub fn run(state: str, input: str) -> Result<str, str> { .Ok(state) }"
+    let src_b = "pub fn run(state: str, input: str) -> Result<str, str> { .Ok(input) }"
+
+    let k1 = compute_cache_key(opts1, src_a)
+    let k2 = compute_cache_key(opts2, src_a)
+    let k_src = compute_cache_key(opts1, src_b)
+    let k_sch = compute_cache_key(opts_schema, src_a)
+    let k_fuel = compute_cache_key(opts_fuel, src_a)
+
+    assert k1.len() == 64u64
+    assert k1 == k2
+    assert k1 != k_src
+    assert k1 != k_sch
+    assert k1 != k_fuel
+}
+
+test "LIVE end-to-end compile -> dlopen -> cache-hit -> v1->v2 hot-reload -> ABI rejection -> v3 atomic rollback" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        ScriptDlRaw,
+    } {
+        let cache_dir = "/tmp/pe-script-e2e-live"
+        let _ = try std.sys.Fs.remove_tree(cache_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(cache_dir) }
+
+        let schema_v1 = "counter.state.v1:count:u64"
+        let opts = CompileOptions.default(cache_dir, "live_counter.venom", schema_v1)
+
+        let dl = std.text.from_utf8_lossy([36u8]) // literal '$' for inner script interpolation
+
+        // Script v1: adds +10 to state counter
+        let src_v1 = "pub fn run(state: str, input: str) -> Result<str, str> {\n    let cur = std.num.parse_u64(state.trim()) catch { _ => return .Err(\"bad_state\") }\n    let delta = std.num.parse_u64(input.trim()) catch { _ => 1u64 }\n    .Ok(\"${dl}{cur + delta * 10u64}\")\n}\n"
+
+        // Script v2: same state schema, updated rule (adds +100 instead of +10!)
+        let src_v2 = "pub fn run(state: str, input: str) -> Result<str, str> {\n    let cur = std.num.parse_u64(state.trim()) catch { _ => return .Err(\"bad_state\") }\n    let delta = std.num.parse_u64(input.trim()) catch { _ => 1u64 }\n    .Ok(\"${dl}{cur + delta * 100u64}\")\n}\n"
+
+        // Script v3: same state schema, intentionally fails on "boom" to prove atomic rollback!
+        let src_v3 = "pub fn run(state: str, input: str) -> Result<str, str> {\n    if input == \"boom\" { return .Err(\"simulated_script_fault\") }\n    .Ok(state.clone())\n}\n"
+
+        // Script bad_abi: incompatible state_layout_hash must be rejected before invocation!
+        let opts_bad_abi = CompileOptions.default(cache_dir, "live_counter.venom", "counter.state.v2.INCOMPATIBLE")
+
+        // 0. Hostile script rejected at confinement gate BEFORE compiling
+        let hostile = "pub fn run(s: str, i: str) -> Result<str, str> { let _ = std.Unsafe.null_ptr(); .Ok(s) }"
+        assert compile_script(opts, hostile) is .Err(.Confined { .. })
+
+        // 1. Compile v1 (cold build -> cache_hit == false)
+        let art_v1 = match compile_script(opts, src_v1) {
+            .Ok(a) => move a
+            .Err(_) => { assert false; return }
+        }
+        assert !art_v1.cache_hit
+
+        // 2. Re-compile identical v1 -> instant BLAKE3 cache hit (< 1 ms, zero compiler spawn!)
+        let t_hit0 = std.sys.Clock.now()
+        let art_v1_cached = match compile_script(opts, src_v1) {
+            .Ok(a) => move a
+            .Err(_) => { assert false; return }
+        }
+        let hit_ns = std.sys.Clock.now() - t_hit0
+        assert art_v1_cached.cache_hit
+        assert art_v1_cached.cache_key == art_v1.cache_key
+        assert art_v1_cached.path == art_v1.path
+        assert hit_ns < 50_000_000u64 // well under 50 ms (typically < 1 ms)
+
+        // 3. Load v1 in-process via dlopen, verify ABI tag, and execute (5 + 2*10 = 25)
+        let host_abi = world.ScriptAbiTag.new(
+            "live_counter.venom",
+            schema_v1,
+            world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+        )
+        let sess = match ScriptSession.load(host_abi, art_v1.path, "5") {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        defer sess.close()
+
+        let r1 = match sess.invoke("2") {
+            .Ok(o) => move o
+            .Err(_) => { assert false; return }
+        }
+        assert r1.next_state == "25"
+        assert r1.generation == 1u32
+        assert sess.canonical_state == "25"
+
+        // 4. Compile & hot-reload v2 into the SAME running process, preserving state "25"!
+        let art_v2 = match compile_script(opts, src_v2) {
+            .Ok(a) => move a
+            .Err(_) => { assert false; return }
+        }
+        assert !art_v2.cache_hit
+        assert art_v2.cache_key != art_v1.cache_key
+        assert sess.hot_reload(art_v2.path) is .Ok(_)
+        assert sess.generation == 2u32
+        assert sess.canonical_state == "25" // canonical state preserved verbatim across dylib swap!
+
+        // Execute v2: 25 + 3*100 = 325!
+        let r2 = match sess.invoke("3") {
+            .Ok(o) => move o
+            .Err(_) => { assert false; return }
+        }
+        assert r2.next_state == "325"
+        assert r2.generation == 2u32
+        assert sess.canonical_state == "325"
+
+        // 5. Compile incompatible ABI dylib and verify hot_reload rejects it WITHOUT disturbing live v2!
+        let art_bad = match compile_script(opts_bad_abi, src_v1) {
+            .Ok(a) => move a
+            .Err(_) => { assert false; return }
+        }
+        assert sess.hot_reload(art_bad.path) is .Err(.AbiMismatch { .. })
+        assert sess.generation == 2u32
+        assert sess.canonical_state == "325"
+
+        // 6. Hot-reload v3 and verify atomic checkpoint/rollback when v3 returns an error!
+        let art_v3 = match compile_script(opts, src_v3) {
+            .Ok(a) => move a
+            .Err(_) => { assert false; return }
+        }
+        assert sess.hot_reload(art_v3.path) is .Ok(_)
+        assert sess.generation == 3u32
+        assert sess.canonical_state == "325"
+
+        let r3_err = sess.invoke("boom")
+        assert r3_err is .Err(.ScriptError { .. })
+        assert sess.canonical_state == "325" // atomically rolled back!
+        assert sess.total_rollbacks == 1u64
+    }
+}
+
+test "Phase 5.3 HotPatchSession validation, stdout metadata parser, and live compile_def_patch" {
+    assert validate_def_fqn("gameplay.eval_damage") is .Ok(())
+    assert validate_def_fqn("pe.sim.step_impulse") is .Ok(())
+    assert validate_def_fqn("") is .Err(.InvalidDefFqn { .. })
+    assert validate_def_fqn("unqualified_fn") is .Err(.InvalidDefFqn { .. })
+    assert validate_def_fqn("bad..dots") is .Err(.InvalidDefFqn { .. })
+    assert validate_def_fqn("bad;shell") is .Err(.InvalidDefFqn { .. })
+
+    let (sig, ms) = parse_patch_stdout_meta("ok: hot-patch demo.compute (sig=4763010435978296694, 152ms) -> /tmp/p.dylib\n")
+    assert sig == .Some(4763010435978296694u64)
+    assert ms == .Some(152u64)
+
+    // Non-hotswap test runner attaches cleanly with 0 slots and rejects apply/rollback safely
+    let sess = HotPatchSession.attach()
+    assert sess.active_patch_depth() == 0u64
+    assert rollback_def_patch(mut sess) is .Err(.NoActivePatch)
+    if sess.slot_count() == 0u64 {
+        assert apply_def_patch(mut sess, "demo.compute", "/tmp/nonexistent.dylib", .None) is .Err(.NotHotSwapHost)
+        assert sess.total_rejected == 1u64
+    }
+
+    // Live single-definition `--emit patch-dylib` compile through `pe-script.compile_def_patch`!
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+    } {
+        let root = "/tmp/pe-script-hotpatch-unit"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.make_dir_all("${root}/src")).is_ok()
+        assert (try std.sys.Fs.write("${root}/package.blood", std.bytes.of_str("Package {\n    name: \"hp_unit\"\n    deps: []\n}\n"))).is_ok()
+        assert (try std.sys.Fs.write("${root}/src/main.blood", std.bytes.of_str("namespace hp_unit;\n\n@hot_swappable\npub fn tune_force(a: f32, b: f32) -> f32 {\n    a * b + 1.5f32\n}\n\npub fn main() {\n    let _ = tune_force(2.0f32, 3.0f32)\n}\n"))).is_ok()
+
+        let opts = HotPatchOptions.default(root, "hp_unit.main", "${root}/db")
+        let out_dylib = "${root}/tune_force${host_dylib_ext()}"
+        let compiled = match compile_def_patch(opts, "hp_unit.tune_force", out_dylib) {
+            .Ok(c) => move c
+            .Err(_) => { assert false; return }
+        }
+        assert compiled.def_fqn == "hp_unit.tune_force"
+        assert compiled.sig_hash is .Some(_)
+        assert ((try std.sys.Fs.exists(out_dylib)).ok() ?? false)
+    }
+}

@@ -114,3 +114,28 @@ test('runtime loads compressed-only .br asset even when world.json uses Content-
   await assert.rejects(() => rt.asset('scenery/bunker.mesh'), /Content has changed/)
   assert.ok(seen.every(p => p.endsWith('/scenery/bunker.mesh.br')))
 })
+
+// A model's file goes straight to its place among the others. Not every browser has streams that
+// fill the room they are given, so the ordinary ones have to do the same.
+test('a file is read into the room that it is given', async () => {
+  const plain = new Uint8Array(700_000).map((_, i) => (i * 31 + (i >> 9)) & 255)
+  const file = {path: 'scenery/part.mesh', bytes: plain.length, transfer: plain.length, sha256: sha(plain), startup: true}
+  const manifest = {files: {'scenery/part.mesh': file}}
+  const steps = bytes => new ReadableStream({start(c) {
+    for (let at = 0; at < bytes.length; at += 90_001) c.enqueue(bytes.slice(at, at + 90_001))
+    c.close()
+  }})
+  for (const body of [bytes => bytes, steps]) {
+    let sent = plain
+    const rt = loadRuntimeHelpers('https://psychoengine.ai/app-0123456789abcdef0123/', manifest, async () => new Response(body(sent)))
+    const read = into => rt.asset('scenery/part.mesh', false, undefined, null, undefined, into)
+    const whole = new Uint8Array(plain.length + 20).fill(7), place = whole.subarray(10, 10 + plain.length)
+    assert.equal(await read(place), place)
+    assert.ok(Buffer.from(place).equals(plain))
+    assert.ok([...whole.subarray(0, 10), ...whole.subarray(-10)].every(v => v === 7), 'nothing beside it is touched')
+    for (const [wrong, message] of [[plain.slice(0, -1), /Incomplete/], [new Uint8Array([...plain, 1]), /Oversized/], [plain.slice().fill(3, 9, 12), /Content has changed/]]) {
+      sent = wrong
+      await assert.rejects(() => read(new Uint8Array(plain.length)), message)
+    }
+  }
+})

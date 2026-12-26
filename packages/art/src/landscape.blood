@@ -1,0 +1,546 @@
+/// Analytic terrain height/normal/road/stream queries (`crates/world/src/terrain.rs`)
+/// and deterministic landscape mesh/cell/foliage builders (`crates/art/src/landscape.rs`
+/// and `crates/art/src/landscape/cells.rs`). Standalone without depending on `packages/world`.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Analytic Valley Terrain Queries (Exact port of `crates/world/src/terrain.rs`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+@inline
+pub fn terrain_smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - lo) / (hi - lo), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic
+@overflow(wrap)
+@inline
+priv fn terrain_rand(x: i32, y: i32) -> f32 {
+    let h = pe_math.mix((x.to_u32() * 381201u32) ^ (y.to_u32() * 47993u32))
+    (h >> 8u32).to_f32() / 16777216.0f32
+}
+
+@deterministic
+pub fn terrain_noise(x: f32, z: f32) -> f32 {
+    let i = std.f32.floor(x).to_i32()
+    let j = std.f32.floor(z).to_i32()
+    let a = terrain_smooth(0.0f32, 1.0f32, x - i.to_f32())
+    let b = terrain_smooth(0.0f32, 1.0f32, z - j.to_f32())
+    let lower = terrain_rand(i, j) * (1.0f32 - a) + terrain_rand(i + 1i32, j) * a
+    let upper = terrain_rand(i, j + 1i32) * (1.0f32 - a) + terrain_rand(i + 1i32, j + 1i32) * a
+    lower * (1.0f32 - b) + upper * b
+}
+
+@deterministic
+@inline
+priv fn terrain_radial(x: f32, z: f32) -> f32 {
+    pe_math.DVec2.new(x.to_f64(), z.to_f64()).length().to_f32()
+}
+
+@deterministic
+pub fn terrain_stream(z: f32) -> f32 {
+    47.7f32 + 2.71f32 * std.f32.sin(z * 0.093f32) + 1.18f32 * std.f32.cos(z * 0.15f32)
+}
+
+@deterministic
+pub fn terrain_channel(x: f32, z: f32) -> f32 {
+    let bridge = 1.0f32 - terrain_smooth(2.3f32, 6.0f32, std.f32.abs(z + 4.0f32))
+    pe_math.f32_max(std.f32.abs(x - terrain_stream(z)) - 1.75f32 - 0.8f32 * std.f32.cos(z * 0.22f32) + bridge * 0.54f32, -1.0f32)
+}
+
+@deterministic
+pub fn terrain_height(x: f32, z: f32) -> f32 {
+    let radius = terrain_radial(x, z)
+    let mild = 0.22f32 * std.f32.sin(x * 0.19f32 + z * 0.075f32)
+        + 0.17f32 * std.f32.cos(z * 0.27f32 - 0.4f32)
+        + 0.31f32 * std.f32.cos(z * 0.103f32 + x * 0.06f32)
+        + 0.16f32 * std.f32.cos(x * 0.36f32 + z * 0.09f32)
+        + 0.15f32 * terrain_noise(x * 0.4f32, z * 0.4f32)
+    let ridge = if radius <= 13.0f32 {
+        0.0f32
+    } else {
+        1.17f32 * (0.5f32 + 0.5f32 * std.f32.sin(x * 0.175f32 + z * 0.03f32 + 1.0f32)) * terrain_smooth(13.0f32, 37.0f32, radius)
+    }
+    let hills = if radius <= 52.0f32 {
+        0.0f32
+    } else {
+        terrain_smooth(52.0f32, 109.0f32, radius)
+            * (1.0f32
+                + 13.8f32 * terrain_noise(x * 0.022f32 + 4.0f32, z * 0.024f32 + 5.0f32)
+                + 2.74f32 * terrain_noise(x * 0.058f32 - 7.0f32, z * 0.061f32)
+                + 1.31f32 * terrain_noise(x * 0.14f32, z * 0.13f32))
+    }
+    let base = pe_math.f32_max(mild + ridge, -0.278f32) + hills
+    if std.f32.abs(x - 47.7f32) >= 9.0f32 || std.f32.abs(z) >= 77.0f32 {
+        return base
+    }
+    let banks = 1.0f32 - terrain_smooth(-0.8f32, 2.4f32, terrain_channel(x, z))
+    base + (-1.77f32 - base) * banks * (1.0f32 - terrain_smooth(56.0f32, 77.0f32, std.f32.abs(z)))
+}
+
+@deterministic
+pub fn terrain_normal(x: f32, z: f32) -> pe_math.Vec3 {
+    let h = 0.14f32
+    pe_math.Vec3.new(
+        terrain_height(x - h, z) - terrain_height(x + h, z),
+        h * 2.0f32,
+        terrain_height(x, z - h) - terrain_height(x, z + h),
+    ).normalize()
+}
+
+@deterministic
+pub fn terrain_road(x: f32, z: f32) -> f32 {
+    let a = std.f32.abs(x * 0.81f32 - z * 0.69f32 + 1.65f32 * std.f32.sin(z * 0.09f32) - 1.0f32)
+    let b = std.f32.abs(x * 0.65f32 + z * 0.75f32 + 2.15f32 * std.f32.sin(x * 0.074f32) + 0.8f32)
+    let c = std.f32.abs(z + 4.0f32 + 1.6f32 * std.f32.sin(x * 0.155f32)) + pe_math.f32_max(17.0f32 - x, 0.0f32)
+    pe_math.f32_min(pe_math.f32_min(pe_math.f32_min(a, b), c), std.f32.abs(terrain_radial(x, z) - 4.2f32) + 0.2f32)
+}
+
+@deterministic
+pub fn ground(x: f32, z: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(x, terrain_height(x, z), z)
+}
+
+// ---------------------------------------------------------------------------
+// Standalone TerrainSpec & CellPatchSpec (Zero `packages/world` Dependency)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum LandformSpec { Flat, Hills, Island, Valley, Void }
+
+@derive(Copy, Eq, Show)
+pub enum WaterKindSpec { Dry, Sea, River }
+
+@derive(Copy, Eq, Show)
+pub struct TerrainBrushSpec {
+    pub center: [f32; 2]
+    pub radius: f32
+    pub core: f32
+    pub add: f32
+    pub level: Option<f32>
+}
+
+pub struct HeightFieldSpec {
+    pub origin: [f32; 2]
+    pub spacing: f32
+    pub columns: u64
+    pub rows: u64
+    pub cm: Vec<i16>
+}
+
+pub struct TerrainSpec {
+    pub form: LandformSpec
+    pub water: WaterKindSpec
+    pub seed: u32
+    pub elevation: f32
+    pub relief: f32
+    pub wavelength: f32
+    pub center: [f32; 2]
+    pub radius: [f32; 2]
+    pub shore: f32
+    pub turf_rgb: u32
+    pub beach_rgb: u32
+    pub water_level: f32
+    pub brushes: Vec<TerrainBrushSpec>
+    pub field: Option<HeightFieldSpec>
+}
+
+pub fn TerrainSpec.flat(elevation: f32) -> TerrainSpec {
+    TerrainSpec {
+        form: .Flat
+        water: .Dry
+        seed: 83u32
+        elevation
+        relief: 1.65f32
+        wavelength: 19.0f32
+        center: [0.0f32, 0.0f32]
+        radius: [32.0f32, 32.0f32]
+        shore: 8.0f32
+        turf_rgb: 0x789741u32
+        beach_rgb: 0xd8be81u32
+        water_level: 0.0f32
+        brushes: Vec.new<TerrainBrushSpec>()
+        field: .None
+    }
+}
+
+pub fn TerrainSpec.valley() -> TerrainSpec {
+    let t = TerrainSpec.flat(0.0f32)
+    t.form = .Valley
+    t.water = .River
+    t
+}
+
+@deterministic
+pub fn TerrainSpec.height(t: TerrainSpec, x: f32, z: f32) -> f32 {
+    if t.form == .Valley { return terrain_height(x, z) }
+    let y = t.elevation
+    if t.form == .Hills || t.form == .Island {
+        let u = x / t.wavelength + (pe_math.mix(t.seed) & 4095u32).to_f32() / 16.0f32
+        let v = z / t.wavelength + (pe_math.mix(t.seed ^ 997u32) & 4095u32).to_f32() / 16.0f32
+        let hills = (terrain_noise(u, v) - 0.5f32) * 1.22f32
+            + (terrain_noise(u * 2.22f32, v * 2.22f32) - 0.5f32) * 0.58f32
+            + (terrain_noise(u * 4.171f32, v * 4.171f32) - 0.5f32) * 0.2f32
+        y += hills * t.relief
+        if t.form == .Island {
+            let a = (x - t.center[0u64]) / t.radius[0u64]
+            let b = (z - t.center[1u64]) / t.radius[1u64]
+            let edge = (std.f32.sqrt(a * a + b * b) - 1.0f32) * pe_math.f32_min(t.radius[0u64], t.radius[1u64])
+            let sea = terrain_smooth(-t.shore * 0.52f32, t.shore * 0.48f32, edge + hills * t.shore * 0.31f32)
+            y += sea * (t.elevation - 4.0f32 - y)
+        }
+    }
+    if t.field is .Some(f) {
+        let u = pe_math.f32_clamp((x - f.origin[0u64]) / f.spacing, 0.0f32, (f.columns - 1u64).to_f32())
+        let v = pe_math.f32_clamp((z - f.origin[1u64]) / f.spacing, 0.0f32, (f.rows - 1u64).to_f32())
+        let i = min_u64(u.to_u64(), f.columns - 2u64)
+        let j = min_u64(v.to_u64(), f.rows - 2u64)
+        let a = u - i.to_f32()
+        let b = v - j.to_f32()
+        let f0 = f.columns * j + i
+        let f1 = f.columns * (j + 1u64) + i
+        let r0 = f.cm[f0].to_f32() * (1.0f32 - a) + f.cm[f0 + 1u64].to_f32() * a
+        let r1 = f.cm[f1].to_f32() * (1.0f32 - a) + f.cm[f1 + 1u64].to_f32() * a
+        y += (r0 * (1.0f32 - b) + r1 * b) * 0.01f32
+    }
+    for bi in 0u64..t.brushes.len() {
+        let br = t.brushes[bi]
+        let dx = x - br.center[0u64]
+        let dz = z - br.center[1u64]
+        let d = dx * dx + dz * dz
+        if d >= br.radius * br.radius { continue }
+        let k = 1.0f32 - terrain_smooth(br.core * br.radius, br.radius, std.f32.sqrt(d))
+        let base_y = match br.level { .Some(lv) => lv, .None => y }
+        y += (base_y + br.add - y) * k
+    }
+    pe_math.f32_clamp(y, -10000.0f32, 10000.0f32)
+}
+
+@deterministic
+pub fn TerrainSpec.normal(t: TerrainSpec, x: f32, z: f32) -> pe_math.Vec3 {
+    if t.form == .Valley { return terrain_normal(x, z) }
+    let h = 0.25f32
+    pe_math.Vec3.new(
+        t.height(x - h, z) - t.height(x + h, z),
+        h * 2.0f32,
+        t.height(x, z - h) - t.height(x, z + h),
+    ).normalize()
+}
+
+@deterministic
+pub fn TerrainSpec.position(t: TerrainSpec, x: f32, z: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(x, t.height(x, z), z)
+}
+
+@deterministic
+pub fn TerrainSpec.sand_fraction(t: TerrainSpec, x: f32, z: f32, y: f32, k: f32) -> f32 {
+    match t.water {
+        .Dry => 0.0f32
+        .River => 1.0f32 - terrain_smooth(0.15f32, 2.2f32, terrain_channel(x, z) + k * 0.6f32)
+        .Sea => 1.0f32 - terrain_smooth(-0.35f32, 1.45f32, y - t.water_level - k * 0.45f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Landscape Tile, Cell Ground & Foliage Builders (`landscape.rs` + `cells.rs`)
+// ---------------------------------------------------------------------------
+
+priv const PATH_REACH: f32 = 4.0f32
+
+@deterministic
+pub fn landscape_tile(
+    t: TerrainSpec,
+    mut g: Geometry,
+    x: f32,
+    z: f32,
+    w: f32,
+    n: u32,
+    kind: u32,
+    mut dice: pe_math.Dice,
+    id: u32,
+) {
+    let m = Mesh.new()
+    m.tag = id
+    let spacing = w / n.to_f32()
+    let far = kind == SCENE_BACKDROP
+    let legacy = t.form == .Valley
+    for j in 0u32..(n + 1u32) {
+        for i in 0u32..(n + 1u32) {
+            let edge = i == 0u32 || i == n || j == 0u32 || j == n
+            let jitter: f32 = if edge { 0.0f32 } else { spacing * 0.1f32 }
+            let px = x + i.to_f32() * spacing + dice.f(-jitter, jitter)
+            let pz = z + j.to_f32() * spacing + dice.f(-jitter, jitter)
+            let pos = t.position(px, pz)
+            let k = terrain_noise(px * 0.085f32, pz * 0.085f32) * 0.4f32
+                + terrain_noise(px * 0.31f32, pz * 0.31f32) * 0.17f32
+                + terrain_noise(px * 0.035f32, pz * 0.035f32) * 0.38f32
+            let grass: u32 = if k < 0.33f32 { 0x44814bu32 }
+                else if k < 0.45f32 { 0x639341u32 }
+                else if k < 0.55f32 { 0x7da843u32 }
+                else if k < 0.61f32 { 0x8fa547u32 }
+                else { 0xb2aa4bu32 }
+            let base_rgb = if far { shade(0x557745u32, 0.8f32 + 0.4f32 * k) } else { shade(grass, dice.f(0.95f32, 1.04f32)) }
+            let sand = t.sand_fraction(px, pz, pos.y, k)
+            let rgb: u32 = 0u32
+            let mat_cls: u8 = MAT_GROUND
+            let uv = pe_math.Vec2.zero()
+            if legacy {
+                rgb = if sand > 0.0f32 { tint(base_rgb, t.beach_rgb, sand) } else { base_rgb }
+                mat_cls = if far && std.f32.hypot(px, pz) > 90.0f32 { MAT_CLIFF } else { MAT_GROUND }
+            } else {
+                let col = tint(t.turf_rgb, t.beach_rgb, sand)
+                rgb = shade(col, 0.77f32 + 0.49f32 * k)
+                let pshare = pe_math.f32_min(terrain_road(px, pz) / PATH_REACH, 1.0f32)
+                uv = pe_math.Vec2.new(pshare, sand)
+            }
+            let a = m.vert(pos, t.normal(px, pz), surface_mat(rgb, mat_cls), uv)
+            if j > 0u32 && i > 0u32 {
+                if ((i + j) % 2u32) == 0u32 {
+                    m.face(a - n - 2u32, a - 1u32, a, a - n - 1u32)
+                } else {
+                    m.face(a - 1u32, a, a - n - 1u32, a - n - 2u32)
+                }
+            }
+        }
+    }
+    if far {
+        for i in 0u32..(n + 1u32) {
+            let rim: [u32; 4] = [i, n * (n + 1u32) + i, i * (n + 1u32), i * (n + 1u32) + n]
+            for ri in 0u64..4u64 {
+                let idx = rim[ri]
+                let v = m.verts[idx.to_u64()]
+                v.pos[1u64] = v.pos[1u64] - 5.0f32
+                let start = m.verts.len().to_u32()
+                m.verts.push(v)
+                if i > 0u32 {
+                    let step = if ri < 2u64 { 1u32 } else { n + 1u32 }
+                    m.face(idx, start, start - 4u32, idx - step)
+                }
+            }
+        }
+    }
+    let flags = kind | SCENE_FIXED | (if far { 0u32 } else { SCENE_CAST })
+    g.add(m, id, 0u32, flags, 0u32)
+}
+
+/// Generate fixed-lattice cell terrain tiles matching `crates/art/src/landscape/cells.rs`.
+@deterministic
+pub fn landscape_cell_ground(t: TerrainSpec, segments: u32, spacing: f32) -> Geometry {
+    let g = Geometry.new()
+    let half = (segments.to_i32() * 3i32) / 2i32
+    let edge = min_u32(segments, 16u32)
+    let edge_i = edge.to_i32()
+    let row = -half
+    while row < half {
+        let col = -half
+        while col < half {
+            let mesh = Mesh.new()
+            mesh.tag = 1000u32
+            for j in 0u32..(edge + 1u32) {
+                for i in 0u32..(edge + 1u32) {
+                    let x = col + i.to_i32()
+                    let z = row + j.to_i32()
+                    let px = x.to_f32() * spacing
+                    let pz = z.to_f32() * spacing
+                    let pt = t.position(px, pz)
+                    let k = terrain_noise(px * 0.085f32, pz * 0.085f32) * 0.4f32
+                        + terrain_noise(px * 0.31f32, pz * 0.31f32) * 0.17f32
+                        + terrain_noise(px * 0.035f32, pz * 0.035f32) * 0.38f32
+                    let sand = t.sand_fraction(px, pz, pt.y, k)
+                    let color = shade(tint(t.turf_rgb, t.beach_rgb, sand), 0.77f32 + 0.49f32 * k)
+                    let uv = pe_math.Vec2.new(pe_math.f32_min(terrain_road(px, pz) / PATH_REACH, 1.0f32), sand)
+                    let a = mesh.vert(pt, t.normal(px, pz), surface_mat(color, MAT_GROUND), uv)
+                    if i > 0u32 && j > 0u32 {
+                        mesh.face(a - edge - 2u32, a - 1u32, a, a - edge - 1u32)
+                    }
+                }
+            }
+            g.add(mesh, 1000u32, 0u32, SCENE_FIXED | SCENE_CAST, 0u32)
+            col += edge_i
+        }
+        row += edge_i
+    }
+    g
+}
+
+@deterministic
+pub fn blade_side(side: pe_math.Vec3, ground_n: pe_math.Vec3) -> pe_math.Vec3 {
+    let y = -(ground_n.x * side.x + ground_n.z * side.z) / pe_math.f32_max(ground_n.y, 0.001f32)
+    pe_math.Vec3.new(side.x, y, side.z).normalize_or_zero().scale(side.length())
+}
+
+@deterministic
+pub fn spray(
+    mut m: Mesh,
+    base: pe_math.Vec3,
+    tip: pe_math.Vec3,
+    side: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    uv: [f32; 4],
+    color: Surface,
+) {
+    let u = uv[0u64]
+    let v = uv[1u64]
+    let x = uv[2u64]
+    let y = uv[3u64]
+    let lo = normal.add(pe_math.Vec3.unit_y().scale(0.06f32))
+    let top = normal.add(pe_math.Vec3.unit_y().scale(0.37f32))
+    let grass = (color.class >= 29u8 && color.class <= 31u8) || color.class == 44u8 || color.class == 52u8
+    let foot = side
+    let leaf = side
+    if grass {
+        if tip.sub(base).length_squared() > 4.0f32 * side.length_squared() {
+            foot = side.scale(0.5f32)
+            leaf = side.scale(1.17f32)
+        } else {
+            foot = side.scale(0.95f32)
+            leaf = side.scale(1.035f32)
+        }
+    }
+    let root_c = color.shade_by(0.67f32).with_ao(0.64f32)
+    let i = m.vert(base.sub(foot), lo.sub(side.scale(0.12f32)), root_c, pe_math.Vec2.new(u, y))
+    let _ = m.vert(base.add(foot), lo.add(side.scale(0.12f32)), root_c, pe_math.Vec2.new(x, y))
+    let _ = m.vert(tip.add(leaf), top.add(side.scale(0.22f32)), color, pe_math.Vec2.new(x, v))
+    let _ = m.vert(tip.sub(leaf), top.sub(side.scale(0.22f32)), color, pe_math.Vec2.new(u, v))
+    if grass {
+        let base_idx = i.to_u64()
+        let markers: [i8; 4] = [32i8, 127i8, 127i8, 32i8]
+        for k in 0u64..4u64 {
+            m.verts[base_idx + k].normal[3u64] = markers[k]
+        }
+    }
+    m.face(i, i + 1u32, i + 2u32, i + 3u32)
+}
+
+@deterministic
+pub fn landscape_pine(mut m: Mesh, p: pe_math.Vec3, h: f32, col: u32, mut d: pe_math.Dice, near: bool) {
+    let lean = pe_math.Vec3.new(d.f(-0.099f32, 0.095f32), 1.0f32, d.f(-0.083f32, 0.079f32))
+    if near {
+        m.frustum(p, p.add(lean.scale(h * 0.771f32)), 0.031f32 * h, 0.006f32 * h, surface_mat(0x553729u32, MAT_WOOD), 5u32)
+    }
+    let levels: u32 = if near { 5u32 } else { 3u32 }
+    let sides: u32 = if near { 8u32 } else { 6u32 }
+    let width = d.f(0.106f32, 0.198f32) * h
+    let first = d.f(0.09f32, 0.213f32)
+    let init = d.f(0.0f32, pe_math.TAU_F32)
+    for i in 0u32..levels {
+        let f = i.to_f32() / levels.to_f32()
+        let length = (1.0f32 - f * 0.82f32) * width * d.f(0.92f32, 1.14f32)
+        let y = (first + f * (0.98f32 - first)) * h
+        let base = p.add(lean.scale(y))
+        let crown = base.add(lean.scale(h * (if near { 0.347f32 - f * 0.166f32 } else { 0.49f32 - f * 0.222f32 })))
+        let c = surface_mat(shade(col, 0.69f32 + f * 0.52f32), MAT_PINE)
+        let last: u32 = 0u32
+        let root = pe_math.Vec3.zero()
+        let last_tip = pe_math.Vec3.zero()
+        let top = m.vert(crown, pe_math.Vec3.unit_y(), c.shade_by(1.25f32), pe_math.Vec2.unit_y())
+        for j in 0u32..sides {
+            let (x, z) = std.f32.sin_cos(pe_math.TAU_F32 * j.to_f32() / sides.to_f32() + f * 1.76f32 + init)
+            let r = pe_math.Vec3.new(x, 0.0f32, z)
+            let tip = base.add(r.scale(length * d.f(0.76f32, 1.16f32))).sub(pe_math.Vec3.unit_y().scale(d.f(-0.03f32, 0.036f32) * h))
+            let k = m.vert(tip, r.add(pe_math.Vec3.unit_y().scale(0.53f32)), c.shade_by(d.f(0.84f32, 1.064f32)).with_ao(0.76f32), pe_math.Vec2.zero())
+            if j != 0u32 {
+                m.indices.push(top); m.indices.push(last); m.indices.push(k)
+            } else {
+                root = tip
+            }
+            if near && (j % 2u32) == 1u32 {
+                let left = pe_math.Vec3.new(-z, 0.0f32, x).scale(length * 0.49f32)
+                let pivot = base.add(r.scale(0.12f32 * h * (if f > 0.45f32 { 0.21f32 } else { 0.54f32 })))
+                let peak = pivot.add(pe_math.Vec3.unit_y().scale(h * 0.121f32))
+                let color = c.shade_by(d.f(0.836f32, 1.14f32))
+                m.quad_n([tip.sub(left), tip.add(r.scale(length * 0.27f32)).sub(pe_math.Vec3.unit_y().scale(h * 0.076f32)), tip.add(left), peak], r.add(pe_math.Vec3.unit_y().scale(0.76f32)).normalize(), color)
+            }
+            last = k
+            last_tip = tip
+        }
+        m.indices.push(top); m.indices.push(last); m.indices.push(top + 1u32)
+        if near {
+            m.triangle(root, base.sub(pe_math.Vec3.unit_y().scale(h * 0.081f32)), last_tip, c.with_ao(0.57f32))
+        }
+    }
+}
+
+/// Exact port of `crates/art/src/landscape.rs::spruce`.
+@deterministic
+pub fn landscape_spruce(mut d: pe_math.Dice, detail: bool) -> Mesh {
+    let m = Mesh.new()
+    let h = 8.0f32
+    let trunk = surface_mat(0x988370u32, 50u8)
+    let lean = pe_math.Vec3.new(d.f(-0.027f32, 0.023f32), 1.0f32, d.f(-0.026f32, 0.023f32))
+    m.frustum(lean.scale(-0.38f32), lean.scale(7.6f32), 0.18f32, 0.025f32, trunk, if detail { 12u32 } else { 6u32 })
+    let rings: u32 = if detail { 16u32 } else { 9u32 }
+    let palette: [u32; 5] = [0xa2c594u32, 0xabc696u32, 0x889c80u32, 0xc3c28bu32, 0x94b98fu32]
+    for k in 0u32..rings {
+        let f = k.to_f32() / rings.to_f32()
+        let y = (0.115f32 + f * 0.868f32) * h
+        let count = ((if detail { 11.0f32 } else { 6.0f32 }) - f * 3.1f32).to_u32()
+        let init = d.unit() * pe_math.TAU_F32
+        let width = std.f32.pow(1.0f32 - f, 0.715f32) * h * 0.199f32 * (1.0f32 + 0.085f32 * std.f32.cos(f * 20.0f32))
+        for j in 0u32..count {
+            let (s, c) = std.f32.sin_cos(init + j.to_f32() * pe_math.TAU_F32 / count.to_f32() + d.f(-0.24f32, 0.24f32))
+            let dir = pe_math.Vec3.new(c, 0.0f32, s)
+            let right = pe_math.Vec3.new(-s, 0.0f32, c)
+            let start = lean.scale(y + d.f(-0.12f32, 0.13f32))
+            let length = width * d.f(0.742f32, 1.193f32)
+            let tip = start.add(dir.scale(length)).add(pe_math.Vec3.unit_y().scale(d.f(-0.36f32 + 0.39f32 * f, 0.02f32 + 0.31f32 * f) * length))
+            let bright = d.f(0.78f32, 1.032f32) * (0.82f32 + f * 0.232f32)
+            let code = surface_mat(d.choose(palette), 53u8).shade_by(bright)
+            let idx = d.next_u32() % 6u32
+            let x = (idx % 3u32).to_f32() / 3.0f32
+            let v = (idx / 3u32).to_f32() * 0.5f32
+            let uv: [f32; 4] = [x + 0.02f32, v + 0.009f32, x + 0.321f32, v + 0.489f32]
+            if detail {
+                m.frustum(start, tip, 0.024f32 * (1.0f32 - f * 0.523f32), 0.005f32, trunk, 4u32)
+                for branch in 0u32..3u32 {
+                    let sign: f32 = if (branch % 2u32) == 0u32 { 1.0f32 } else { -1.0f32 }
+                    let t = 0.23f32 + branch.to_f32() * 0.18f32
+                    let a = start.lerp(tip, t)
+                    let b = a.add(dir.scale(0.85f32).add(right.scale(sign * 0.51f32)).add(pe_math.Vec3.unit_y().scale(d.f(-0.64f32, 0.24f32))).scale(length * 0.733f32))
+                    let side = right.scale(sign * 0.82f32).add(pe_math.Vec3.unit_y().scale(d.f(-0.56f32, 0.76f32))).scale(length * 0.292f32)
+                    spray(mut m, a, b, side, dir.scale(0.56f32).add(pe_math.Vec3.unit_y().scale(0.426f32)), uv, code.shade_by(d.f(0.786f32, 1.126f32)))
+                }
+            }
+            let side = right.add(pe_math.Vec3.unit_y().scale(d.f(-0.68f32, 0.69f32))).scale(length * (if detail { 0.48f32 } else { 0.78f32 }))
+            spray(mut m, start.sub(dir.scale(0.1f32)), tip.add(dir.scale(length * 0.21f32)), side, pe_math.Vec3.unit_y().scale(0.53f32).add(dir.scale(0.46f32)), uv, code)
+            let a_uv: [f32; 4] = if (j % 2u32) == 0u32 { [0.016f32, 0.289f32, 0.407f32, 0.831f32] } else { [0.467f32, 0.128f32, 0.894f32, 0.656f32] }
+            let b_off: f32 = if (j % 2u32) == 0u32 { 0.38f32 } else { 0.26f32 }
+            let n = dir.scale(0.78f32).add(pe_math.Vec3.unit_y().scale(0.45f32))
+            let p = tip.sub(pe_math.Vec3.unit_y().scale(b_off * length)).sub(dir.scale(length * 0.52f32))
+            spray(mut m, p, p.add(dir.scale(length * 0.44f32)).add(pe_math.Vec3.unit_y().scale(length * 0.827f32 + 0.29f32)), right.scale(length * 0.63f32 + 0.061f32), n, a_uv, surface_mat(0xaac48eu32, 54u8).shade_by(bright))
+        }
+    }
+    let apex: [f32; 4] = [0.015f32, 0.013f32, 0.337f32, 0.487f32]
+    for i in 0u32..4u32 {
+        let (c, s) = std.f32.sin_cos(i.to_f32() * 1.243f32)
+        let p = lean.scale(7.23f32)
+        spray(mut m, p, lean.scale(h).add(pe_math.Vec3.new(s * 0.284f32, d.f(0.0f32, 0.38f32), c * 0.284f32)), pe_math.Vec3.new(c, 0.0f32, -s).scale(0.346f32), pe_math.Vec3.new(s, 0.72f32, c), apex, surface_mat(0xa4bf8cu32, 53u8))
+    }
+    m
+}
+
+@deterministic
+pub fn landscape_thicket(mut m: Mesh, p: pe_math.Vec3, r: f32, mut d: pe_math.Dice, high: bool) {
+    let count: u32 = if high { 64u32 } else { 16u32 }
+    let cols: [u32; 4] = [0xbab487u32, 0x8ea181u32, 0xc9c7a4u32, 0xb6b586u32]
+    let uvs: [[f32; 4]; 5] = [
+        [0.02f32, 0.054f32, 0.327f32, 0.434f32],
+        [0.374f32, 0.122f32, 0.642f32, 0.434f32],
+        [0.709f32, 0.032f32, 0.985f32, 0.414f32],
+        [0.02f32, 0.577f32, 0.506f32, 0.879f32],
+        [0.513f32, 0.572f32, 0.975f32, 0.897f32],
+    ]
+    for i in 0u32..count {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() * 2.399f32)
+        let dir = pe_math.Vec3.new(cos, 0.0f32, sin)
+        let y = d.f(0.07f32, 0.98f32)
+        let tip = p.add(dir.scale(1.11f32 - y * y).add(pe_math.Vec3.unit_y().scale(y)).scale(r * d.f(0.64f32, 1.27f32)))
+        let base = tip.sub(pe_math.Vec3.unit_y().scale(r * 0.668f32)).sub(dir.scale(r * 0.316f32))
+        let c = surface_mat(d.choose(cols), 45u8)
+        let uv = d.choose(uvs)
+        let n = dir.scale(0.66f32).add(pe_math.Vec3.unit_y().scale(0.645f32))
+        spray(mut m, base, tip, pe_math.Vec3.new(-sin, d.f(-0.46f32, 0.46f32), cos).scale(r * 0.426f32), n, uv, c)
+    }
+}

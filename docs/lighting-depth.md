@@ -195,7 +195,7 @@ Glass showed the scene straight behind it, whatever its shape or index of refrac
 
 When glass is in view, the forward pass ends after the sky. The renderer copies the opaque color target into `refractionScene` and draws every transparent surface in a second pass, the `refraction` stage, which reads that copy and the scene depth. A frame without visible glass makes no copy, and keeps the single pass unless a custom material [fades near the scene](custom-materials.md#soft-edges-near-the-scene).
 
-For each glass pixel that faces the eye, the shader refracts the view ray into the surface and follows it for the thickness of the piece. The point it reaches, projected back to the frame, is where it reads the scene. The thickness is measured when the model loads, by rays from the faces of the piece to its other side, and is at most 0.75 m. The four panes of a lantern are therefore as thick as one pane, and a hollow bottle is as thick as its wall, even though each is a single piece. A piece has one thickness, that behind its largest faces, so give a lens and the panes around it materials of their own. A piece that the scene turns into glass with an override uses the thinnest extent of its bounds:
+For each glass pixel that faces the eye, the shader refracts the view ray into the surface and follows it for the thickness of the piece. The point it reaches, projected back to the frame, is where it reads the scene. The thickness is measured when the model loads, by rays from the faces of the piece to its other side, and is at most 0.75 m. The four panes of a lantern are therefore as thick as one pane, and a hollow bottle is as thick as its wall, even though each is a single piece. Each body of a piece has one thickness, that behind its largest faces. A piece that the scene turns into glass with an override uses the thinnest extent of its bounds:
 
 * Behind a flat face the piece is a sheet that deep. A window seen head on is unchanged and shifts the view by a few millimetres at a slant.
 * Behind a curved face the piece is a solid that wide, crossed fully at its middle and not at all at its rim, so a ball or a bottle acts as a lens.
@@ -206,10 +206,9 @@ The blend keeps the scene straight behind, scaled by what the glass lets through
 
 Both broad sides of a thin pane get the same light, because the normal of the far side is turned to the eye. So the near side draws what the two add up to, and the far side is dropped before it is lit. From the place of a pixel on the pane, the shader works out where the view ray leaves the glass. Where it enters or leaves through the narrow rim, both faces draw as before.
 
-The player finds these panes itself when the level loads (`crates/art/src/visual/pane.rs`), so a project has nothing to set. A pane is a closed mesh with two equal, parallel rectangles across one of its axes. It is at most 5 cm deep, at least 12 times as wide as that, and has at most 12 percent of its surface in its rim. A unit box that the scene stretches into a window counts. Every other piece still draws both of its sides:
+The player finds these panes itself when the level loads (`crates/art/src/visual/pane.rs`), so a project has nothing to set. A pane is a closed mesh with two equal, parallel rectangles across one of its axes. It is at most 5 cm deep, at least 12 times as wide as that, and has at most 12 percent of its surface in its rim. A unit box that the scene stretches into a window counts. Where a piece has several [bodies](#from-back-to-front), each can be a pane. Everything else still draws both of its sides:
 
 * a single sheet, a bent, round or arched pane, a thick block, and a pane that stands askew in its own axes
-* a piece of several panes, such as a lantern or double glazing, so give each large window a piece of its own
 * glass with a texture, changing vertex colours, a second layer, a custom material or a skin, and glass that a simulation or a morph bends
 * a piece whose detail page has loaded, and a view model
 * a pane within a few centimetres of an eye, where the near plane could cut its near side away
@@ -218,17 +217,36 @@ On an RTX 4090 Laptop GPU at 2560 × 1440, a pane 3 cm deep that nearly fills th
 
 Coloured glass absorbs the scene it shows. Its colour, times the base colour of its texture if it has one, is raised to a power that sets how much light passes: 0.43 × the path length at full layer weight, down to 0.18 × the path length at weight 0. The path length is how far the bent ray travels through the piece relative to its thickness, at most 3. Head on through a flat piece it is 1, so a red pane at full weight keeps `color^0.43`. A slanted view through a flat piece travels farther and absorbs more. The rim of a curved piece is thinner and absorbs less.
 
-Where a glass pixel reads the scene in a single tap, the red and blue channels bend with an index lower and higher than `ior` by 0.024 × weight × (1 − roughness). Sharp glass therefore splits colours slightly where it bends the view most, and a flat pane seen head on does not.
+Where glass is too smooth to blur the scene, the red and blue channels bend with an index lower and higher than `ior` by 0.024 × weight × (1 − roughness). Sharp glass therefore splits colours slightly where it bends the view most, and a flat pane seen head on does not.
 
 Glass whose layer roughness is under 0.35 and that lies within 64 m also reflects the opaque scene. The shader marches along the reflected ray through the scene depth, 12 steps in the standard profile, 6 in compact and 24 in film, and refines the first crossing in 3 halving steps. Closer than 4 m the steps shrink with the distance to the glass, so a lantern in the hand is searched as finely as a window across the room. The hit, weighted by the Fresnel term, replaces up to 78 percent of the lit surface. It fades out with roughness from 0.08 to 0.35, with distance from 44 to 64 m and toward the frame border. A ray that turns back toward the camera or leaves the frame finds nothing, and the glass keeps its probe and sky reflections. Debug views draw glass without refraction, tint or these reflections.
 
-Polished glass at full layer weight scatters no light, whatever its colour: it shows what it lets through and what it reflects. Rough glass also shows light from wider around than its blur reaches. An even pale veil on its surface stands in for that: 12 × roughness² of the full veil, all of it from roughness 0.29. A lower weight lets that share of the surface catch light as paint does.
+Polished glass at full layer weight scatters no light, whatever its colour: it shows what it lets through and what it reflects. Rough glass is hazy as well. Light that meets a rough face from within, too flat to leave, comes back out in front, spread in every direction. Each face throws `0.22 × x² / (x² + 0.28)` of the light back as matte light in the colour of the glass and holds the same share of the view back, with x = roughness² / cos of the angle to the eye. Head on that is 1 percent at roughness 0.35, 4 at 0.5, 13 at 0.8 and 17 at 1. The formula is fitted to rays traced through a pane with two rough faces. A lower weight lets that share of the surface catch light as paint does.
 
-Layer roughness spreads the ray by 0.35 × roughness² radians. The blur grows with the distance from the glass to the scene behind it, up to 3 percent of the frame height. When any visible glass is rough, the copy gets four half-size levels from a tent filter, and each tap reads the level that matches its share of the blur disk.
+What a lower weight holds back and the matte light it catches count once for a closed piece, at the side that faces the eye. The other side only reflects. Each side of polished glass takes away what it reflects and nothing else, so a clear pane lets 92 percent through. Both sides used to catch light and hold it back, and each took another 5.5 percent. A white pane in a room, seen head on, in steps of 255 for green:
+
+| Pane | Behind it | Before | Now | Path tracer |
+| --- | --- | --- | --- | --- |
+| Weight 1, polished | pale wall | 136 | 143 | 152 |
+| Weight 1, polished | dark wall | 51 | 53 | 37 |
+| Weight 0.65, polished | pale wall | 142 | 139 | 136 |
+| Weight 0.65, polished | dark wall | 122 | 99 | 88 |
+| Weight 1, roughness 0.35 | pale wall | 141 | 149 | 152 |
+| Weight 1, roughness 0.35 | dark wall | 80 | 65 | 62 |
+| Weight 1, roughness 0.5 | pale wall | 141 | 155 | 141 |
+| Weight 1, roughness 0.5 | dark wall | 74 | 74 | 73 |
+| Weight 1, roughness 0.8 | pale wall | 125 | 152 | 153 |
+| Weight 1, roughness 0.8 | dark wall | 68 | 111 | 129 |
+
+Glass that glows itself looks as before. For shadows and bounce light clear glass keeps 13 percent, about what a pane holds back from light that comes from everywhere (about 15 percent).
+
+Layer roughness spreads the ray. Of the rays that cross a pane with two rough faces, half stay within a slope of `0.835 × a / (1 + 0.85 × a²)`, with a = roughness², and the rest go much wider. Two bells come within 1.2 percent of that: one with 65 percent of the light and a width of 0.65 of that slope, and one with the rest and a width of 1.8. The blur grows with the distance from the glass to the scene behind it, and half of the light stays within a quarter of the frame height at most. When any visible glass is rough, the copy gets half-size levels down to a few texels, each from a ring of eight reads that comes close to a bell. Their alpha holds the mean depth, so the width of the blur follows what lies as far around as it reaches and leaves no outlines. Each bell is a ring of taps on the level whose texels close the gaps between them. More taps on a finer level are rounder: even the faint rim around a lamp is then within 10 to 15 percent of a circle. The rings stand still, because glass keeps next to no history and would show a changing pattern as grain. A tap that lands on a surface in front of the glass doesn't count, but such a surface can still bleed into the coarse levels around it.
+
+The [composite](#separated-specular-ssr--screen-space-near-field-gi-ssgi) adds the finest shade, bounced light and mirror images of the surface that a pixel shows. Glass that blurs its background hides all of that, because it would stay sharp and draw the outline of what the glass blurs. So the shade in corners is missing behind frosted glass. The air counts up to the mean distance of the blurred scene.
 
 | | Compact | Standard | Film |
 | --- | --- | --- | --- |
-| Scene taps per glass pixel | 1 | 6 where blurred, else 1 | 16 where blurred, else 1 |
+| Scene taps per pixel of rough glass; smooth glass takes 1 | 8 | 8 | 16 |
 
 The copy and its levels take 9.4 MiB at 1280 × 720. Neither the copy nor the level passes carry a timestamp, so compare whole GPU frame times for the full cost. The figures below are the median difference between adjacent 14-frame blocks with and without `refraction: false`, on an integrated Radeon 890M at 1280 × 720:
 
@@ -240,9 +258,21 @@ The copy and its levels take 9.4 MiB at 1280 × 720. Neither the copy nor the le
 
 Most of the frame with the full-screen pane is the shading of the glass itself, which costs the same with refraction off. A view without glass costs nothing.
 
+### From back to front
+
+Glass draws from back to front. The panes of a lantern, or all windows of a house, are often one piece, so the player splits the mesh of a glass piece into its bodies when the level loads (`crates/art/src/visual/bodies.rs`). A body is what hangs together by shared points, along with anything inside its bounds, such as the inner wall of a bottle. The bodies are sorted by their middles, among each other and with all other glass. A body that draws both of its sides draws the faces that look away from the eye first and the others over them. In a small lantern whose four panes are one piece, the light of the glass was 1 to 8 percent off before, and is now within 0.2 percent of a lantern with four pieces.
+
+For a model with a page of its own in a cell of a [streamed world](streaming.md), the cook puts the triangles of each body in one run (`bodies::arrange`). Such a page comes and goes, and has no room for a second list of them.
+
+These draw in the order of the mesh:
+
+* a piece of more than 32 bodies or 20,000 triangles
+* a piece whose bodies are less than about 24 pixels wide, since each body is a draw of its own
+* a piece of several bodies with a custom material, a skin, a morph or a loaded detail page
+
 ### Limits
 
-Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. A thin pane that draws one side for both shows the highlight of a lamp once, not twice side by side. Pieces that draw both sides draw them in the order of the mesh, so from one side the far face covers the near one. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it or reflected in it. Absorption applies only to the opaque scene: a blended surface farther back keeps its colour. With `refraction: false`, glass neither tints nor reflects the scene.
+Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. A thin pane that draws one side for both shows the highlight of a lamp once, not twice side by side. Where several faces of one body look toward the eye, as on a ring or a bent tube, the order of the mesh decides which covers the other. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it or reflected in it. Frosted glass blurs by the mean distance of what lies around a place, so something that touches the glass looks as blurred as if it stood farther back. Clouds are drawn into the finished picture and stay sharp behind it. Absorption applies only to the opaque scene: a blended surface farther back keeps its colour. With `refraction: false`, glass neither tints nor reflects the scene.
 
 ## Decals
 

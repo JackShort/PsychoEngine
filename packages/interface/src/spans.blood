@@ -1,0 +1,230 @@
+/// Turns inline children (`span`, `icon`, `br`, strings) of a text element into styled `Run`s
+/// with full CSS cascade and plain screen-reader text.
+/// Matches `crates/interface/src/spans.rs` (`f51dca77f`).
+namespace interface
+
+priv const MAX_INLINE_RUNS: u64 = 4096u64
+priv const MAX_SPAN_DEPTH: u64 = 64u64
+
+pub struct InlineImageDim {
+    pub name: str
+    pub size: [u32; 2]
+}
+
+pub struct InlineResult {
+    pub runs: Vec<Run>
+    pub plain: str
+}
+
+priv fn lookup_inline_image(images: [InlineImageDim], name: str) -> Option<[u32; 2]> {
+    for i in 0u64..images.len() {
+        if images[i].name == name { return .Some(images[i].size) }
+    }
+    .None
+}
+
+priv fn apply_text_transform(text: str, fields: Fields) -> str {
+    match fields.get_cloned("text-transform") {
+        .Some(tf) => {
+            if tf == "uppercase" { std.text.upper(text) }
+            else if tf == "lowercase" { std.text.lower(text) }
+            else { text.clone() }
+        }
+        .None => text.clone()
+    }
+}
+
+priv fn push_inline_run(
+    mut runs: Vec<Run>,
+    mut plain: std.bytes.Bytes,
+    id: str,
+    text: str,
+    fields: Fields,
+    style: RunStyle,
+) fails { UiError } {
+    if text.len() == 0u64 { return }
+    if runs.len() >= MAX_INLINE_RUNS {
+        fail UiError.LimitExceeded("text holds at most ${fmt_u64(MAX_INLINE_RUNS)} inline runs")
+    }
+    let transformed = apply_text_transform(text, fields)
+    plain.push_str(transformed)
+    runs.push(Run {
+        id: id.clone()
+        text: transformed
+        style: style.clone_rs()
+        image: [0u32, 0u32]
+    })
+}
+
+/// Parses inline `style` prop (object or CSS declaration string) matching `tree::inline`.
+pub fn parse_inline_style(props: std.json.Value) -> Fields fails { UiError } {
+    let style_v = match props.get_view("style") {
+        .Some(v) => v.to_owned()
+        .None => return Fields.new()
+    }
+    if style_v.as_str() is .Some(s) {
+        return css_declarations(s, 1u64)?
+    }
+    match style_v {
+        .Object { keys, values } => {
+            let out = Fields.new()
+            let n = u64_min(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if v.is_null() { continue }
+                let css_key = std.text.camel_case(k, 45u8) // '-'
+                if !css_property(css_key) {
+                    fail UiError.Invalid("unknown inline style ${k}")
+                }
+                let val_str = if v.as_str() is .Some(s) {
+                    s
+                } else if v.is_number() {
+                    match v {
+                        .Number { value } => value.text.clone()
+                        _ => fail UiError.Invalid("invalid inline style ${k}")
+                    }
+                } else {
+                    fail UiError.Invalid("invalid inline style ${k}")
+                }
+                let _ = out.insert(move css_key, move val_str)
+            }
+            out
+        }
+        _ => fail UiError.Invalid("style needs a record or declaration list")
+    }
+}
+
+priv fn flatten_inline_rec(
+    sheet: Sheet,
+    images: [InlineImageDim],
+    strings: Fields,
+    view: Viewport,
+    list: [std.json.Value],
+    id: str,
+    fields: Fields,
+    style: RunStyle,
+    mut ancestors: Vec<CascadeEntry>,
+    depth: u64,
+    mut runs: Vec<Run>,
+    mut plain: std.bytes.Bytes,
+) fails { UiError } {
+    if depth > MAX_SPAN_DEPTH {
+        fail UiError.LimitExceeded("spans nest at most ${fmt_u64(MAX_SPAN_DEPTH)} deep")
+    }
+    for i in 0u64..list.len() {
+        let item = list[i]
+        if item.as_str() is .Some(txt) {
+            push_inline_run(mut runs, mut plain, id, txt, fields, style)?
+            continue
+        }
+        let tag = match j_get_str(item, "tag") { .Some(t) => t, .None => "" }
+        if tag == "br" {
+            push_inline_run(mut runs, mut plain, id, "\n", fields, style)?
+            continue
+        }
+        let props = j_get(item, "props")
+        let own = match j_get_str(props, "id") { .Some(oid) => oid, .None => id.clone() }
+        let target = Target {
+            tag: tag.clone()
+            id: match j_get_str(props, "id") { .Some(s) => s, .None => "" }
+            class_name: match j_get_str(props, "class") { .Some(s) => s, .None => "" }
+            active: false
+            focus: false
+            hover: false
+            disabled: false
+            selected: false
+            dragging: false
+            dragover: false
+        }
+        let inl = parse_inline_style(props)?
+        let resolved = sheet.resolve(target, ancestors.view_of(), inl, view)?
+        let (_, paint) = compute_style(resolved, view, "span")?
+        let col = paint.color
+        col[3u64] = col[3u64] * paint.alpha
+        let inner = RunStyle {
+            text: paint.text
+            color: col
+            icon: .None
+            tint: false
+        }
+        if tag == "icon" {
+            let src = match j_get_str(props, "src") {
+                .Some(s) => s
+                .None => fail UiError.Invalid("icon needs src")
+            }
+            let img_size = match lookup_inline_image(images, src) {
+                .Some(sz) => sz
+                .None => fail UiError.NotFound("unknown image ${src}")
+            }
+            if runs.len() >= MAX_INLINE_RUNS {
+                fail UiError.LimitExceeded("text holds at most ${fmt_u64(MAX_INLINE_RUNS)} inline runs")
+            }
+            inner.icon = .Some(src)
+            inner.tint = j_get_flag(props, "tint")
+            let alt = match j_get_str(props, "alt") {
+                .Some(a) => a
+                .None => match j_get_str(props, "aria-label") { .Some(a) => a, .None => "" }
+            }
+            plain.push_str(alt)
+            runs.push(Run {
+                id: own
+                text: OBJECT_CHAR.clone()
+                style: move inner
+                image: img_size
+            })
+        } else if tag == "span" {
+            let nested_opt: Option<Vec<std.json.Value>> = match item.get_view("runs") {
+                .Some(rv) => match rv {
+                    .List { items } => {
+                        let sub = Vec.with_capacity<std.json.Value>(items.len())
+                        for k in 0u64..items.len() { sub.push(items.get(k).clone()) }
+                        .Some(move sub)
+                    }
+                    _ => .None
+                }
+                .None => .None
+            }
+            match nested_opt {
+                .Some(nested) => {
+                    ancestors.push(CascadeEntry.from_style(target, resolved))
+                    flatten_inline_rec(sheet, images, strings, view, nested.view_of(), own, resolved, inner, mut ancestors, depth + 1u64, mut runs, mut plain)?
+                    if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+                }
+                .None => {
+                    let raw_text = match j_get_str(item, "text") { .Some(s) => s, .None => "" }
+                    let localized = match j_get_str(props, "stringKey") {
+                        .Some(sk) => match strings.get_cloned(sk) { .Some(v) => v, .None => raw_text }
+                        .None => raw_text
+                    }
+                    push_inline_run(mut runs, mut plain, own, localized, resolved, inner)?
+                }
+            }
+        } else {
+            fail UiError.Invalid("${tag} cannot sit inside text")
+        }
+    }
+}
+
+/// Flattens a JSON array of inline runs inside a `<text>` element.
+pub fn flatten_inline_runs(
+    sheet: Sheet,
+    images: [InlineImageDim],
+    strings: Fields,
+    view: Viewport,
+    list: [std.json.Value],
+    id: str,
+    fields: Fields,
+    style: RunStyle,
+    ancestors: [CascadeEntry],
+) -> InlineResult fails { UiError } {
+    let anc = Vec.with_capacity<CascadeEntry>(ancestors.len() + 4u64)
+    for i in 0u64..ancestors.len() { anc.push(ancestors[i].clone_entry()) }
+    let runs = Vec.new<Run>()
+    let plain = std.bytes.Bytes.new()
+    flatten_inline_rec(sheet, images, strings, view, list, id, fields, style, mut anc, 0u64, mut runs, mut plain)?
+    InlineResult {
+        runs: move runs
+        plain: std.text.from_utf8_lossy(plain.view_of())
+    }
+}

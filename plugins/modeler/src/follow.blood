@@ -1,0 +1,897 @@
+/// Coupled model joints & closed-loop linkages: ratio (`times`), piecewise table (`values`),
+/// and exact closed-loop length-preserving linkage solver (`keeps`) producing smooth cubic
+/// Hermite curves.
+///
+/// 1:1 pure-Venom port of `origin/main` (`a93626778`) commits:
+/// - `plugins/modeler/src/kernel/follow.rs`
+/// - `plugins/modeler/src/kernel/eval/follows.rs`
+namespace pe_modeler
+
+pub const FOLLOW_MAX_PAIRS: u64    = 256u64
+pub const FOLLOW_CURVE_MISS: f64   = 2.0e-5
+pub const FOLLOW_CURVE_POINTS: u64 = 96u64
+
+/// Recipe document specification for a joint that follows another (`doc.rs::Follows`, `a93626778`).
+pub struct DocFollows {
+    pub joint: str
+    pub times: Option<f64>
+    pub values: Option<Vec<[f64; 2]>>
+    pub keeps: Option<str>
+}
+
+pub fn DocFollows.by_times(joint: str, times: f64) -> DocFollows {
+    DocFollows { joint: joint.clone(), times: .Some(times), values: .None, keeps: .None }
+}
+
+pub fn DocFollows.by_values(joint: str, move pairs: Vec<[f64; 2]>) -> DocFollows {
+    DocFollows { joint: joint.clone(), times: .None, values: .Some(move pairs), keeps: .None }
+}
+
+pub fn DocFollows.by_keeps(joint: str, link_part: str) -> DocFollows {
+    DocFollows { joint: joint.clone(), times: .None, values: .None, keeps: .Some(link_part.clone()) }
+}
+
+/// Functional coupling law between leader and follower joint in radians or metres (`follow.rs::Way`).
+pub enum FollowWay {
+    Times(f64)
+    /// Sorted `[leader, follower]` pairs interpolated linearly.
+    Values(Vec<[f64; 2]>)
+    /// Sorted `[leader, follower, slope]` Hermite spline control points.
+    Curve(Vec<[f64; 3]>)
+}
+
+pub fn FollowWay.clone_way(w: FollowWay) -> FollowWay {
+    match w {
+        .Times(k) => .Times(k)
+        .Values(ps) => {
+            let v = Vec.with_capacity<[f64; 2]>(ps.len())
+            for i in 0u64..ps.len() { v.push(ps[i]) }
+            .Values(move v)
+        }
+        .Curve(ps) => {
+            let v = Vec.with_capacity<[f64; 3]>(ps.len())
+            for i in 0u64..ps.len() { v.push(ps[i]) }
+            .Curve(move v)
+        }
+    }
+}
+
+/// Cubic Hermite interpolation through `(x0, y0, s0)` and `(x1, y1, s1)` (`follow.rs::bend`).
+@deterministic
+pub fn follow_bend(p0: [f64; 3], p1: [f64; 3], x: f64) -> f64 {
+    let h = p1[0u64] - p0[0u64]
+    if std.f64.abs(h) <= 1.0e-18 { return p0[1u64] }
+    let t = (x - p0[0u64]) / h
+    let a = t * t * (3.0 - 2.0 * t)
+    let b = t * (1.0 - t)
+    p0[1u64] + (p1[1u64] - p0[1u64]) * a + h * b * ((1.0 - t) * p0[2u64] - t * p1[2u64])
+}
+
+@deterministic
+priv fn way_ends(w: FollowWay) -> Option<[[f64; 2]; 2]> {
+    match w {
+        .Times(_) => .None
+        .Values(ps) => {
+            if ps.is_empty() { return .None }
+            .Some([ps[0u64], ps[ps.len() - 1u64]])
+        }
+        .Curve(ps) => {
+            if ps.is_empty() { return .None }
+            let a = ps[0u64]
+            let b = ps[ps.len() - 1u64]
+            .Some([[a[0u64], a[1u64]], [b[0u64], b[1u64]]])
+        }
+    }
+}
+
+@deterministic
+priv fn way_at(w: FollowWay, x: f64) -> f64 {
+    match w {
+        .Times(k) => k * x
+        .Values(ps) => {
+            let n = ps.len()
+            if n == 0u64 { return 0.0 }
+            if x <= ps[0u64][0u64] { return ps[0u64][1u64] }
+            if x >= ps[n - 1u64][0u64] { return ps[n - 1u64][1u64] }
+            let lo = 0u64
+            let hi = n - 1u64
+            while lo + 1u64 < hi {
+                let mid = (lo + hi) / 2u64
+                if ps[mid][0u64] <= x { lo = mid } else { hi = mid }
+            }
+            let a = ps[lo]
+            let b = ps[hi]
+            a[1u64] + (b[1u64] - a[1u64]) * (x - a[0u64]) / (b[0u64] - a[0u64])
+        }
+        .Curve(ps) => {
+            let n = ps.len()
+            if n == 0u64 { return 0.0 }
+            if x <= ps[0u64][0u64] { return ps[0u64][1u64] }
+            if x >= ps[n - 1u64][0u64] { return ps[n - 1u64][1u64] }
+            let lo = 0u64
+            let hi = n - 1u64
+            while lo + 1u64 < hi {
+                let mid = (lo + hi) / 2u64
+                if ps[mid][0u64] <= x { lo = mid } else { hi = mid }
+            }
+            follow_bend(ps[lo], ps[hi], x)
+        }
+    }
+}
+
+/// Evaluated coupled-joint follow rule attached to a `ModelPart` (`follow.rs::Follow`, `a93626778`).
+pub struct ModelFollow {
+    pub leader: u64
+    pub way: FollowWay
+    /// Leader rotates endlessly so values wrap per `TAU` turn.
+    pub round: bool
+    /// Optional reach part whose length this linkage preserves.
+    pub keeps: Option<u64>
+}
+
+pub fn ModelFollow.clone_follow(f: ModelFollow) -> ModelFollow {
+    ModelFollow { leader: f.leader, way: f.way.clone_way(), round: f.round, keeps: f.keeps }
+}
+
+/// Change added by one full `TAU` turn of the leader (`follow.rs::Follow::rise`).
+@deterministic
+pub fn ModelFollow.rise(f: ModelFollow) -> f64 {
+    match f.way {
+        .Times(k) => k * pe_math.TAU_F64
+        _ => match way_ends(f.way) {
+            .Some(ends) => if f.round { ends[1u64][1u64] - ends[0u64][1u64] } else { 0.0 }
+            .None => 0.0
+        }
+    }
+}
+
+/// Follower joint value for a given `leader` value (`follow.rs::Follow::value`).
+@deterministic
+pub fn ModelFollow.value(f: ModelFollow, leader: f64) -> f64 {
+    if f.round {
+        if way_ends(f.way) is .Some(ends) {
+            let turns = std.f64.floor((leader - ends[0u64][0u64]) / pe_math.TAU_F64)
+            return way_at(f.way, leader - turns * pe_math.TAU_F64) + turns * f.rise()
+        }
+    }
+    way_at(f.way, leader)
+}
+
+/// Minimum and maximum follower value over leader interval `[lo, hi]` (`follow.rs::Follow::range`).
+@deterministic
+pub fn ModelFollow.range(f: ModelFollow, bounds: [f64; 2]) -> [f64; 2] {
+    let lo = bounds[0u64]
+    let hi = bounds[1u64]
+    let min_v = f.value(lo)
+    let max_v = min_v
+    let v_hi = f.value(hi)
+    if v_hi < min_v { min_v = v_hi }
+    if v_hi > max_v { max_v = v_hi }
+    let steps = 64u64
+    for k in 1u64..steps {
+        let x = lo + (hi - lo) * k.to_f64() / steps.to_f64()
+        let y = f.value(x)
+        if y < min_v { min_v = y }
+        if y > max_v { max_v = y }
+    }
+    match f.way {
+        .Values(ps) => {
+            for i in 0u64..ps.len() {
+                let x = ps[i][0u64]
+                if x >= lo && x <= hi {
+                    let y = f.value(x)
+                    if y < min_v { min_v = y }
+                    if y > max_v { max_v = y }
+                }
+            }
+        }
+        .Curve(ps) => {
+            for i in 0u64..ps.len() {
+                let x = ps[i][0u64]
+                if x >= lo && x <= hi {
+                    let y = f.value(x)
+                    if y < min_v { min_v = y }
+                    if y > max_v { max_v = y }
+                }
+            }
+        }
+        .Times(_) => {}
+    }
+    [min_v, max_v]
+}
+
+/// Maximum rate `|dy/dx|` of the follower relative to its leader (`follow.rs::Follow::steepest`).
+@deterministic
+pub fn ModelFollow.steepest(f: ModelFollow) -> f64 {
+    match f.way {
+        .Times(k) => std.f64.abs(k)
+        .Values(ps) => {
+            let best = 0.0
+            if ps.len() >= 2u64 {
+                for i in 0u64..(ps.len() - 1u64) {
+                    let dx = ps[i + 1u64][0u64] - ps[i][0u64]
+                    if std.f64.abs(dx) > 1.0e-12 {
+                        let s = std.f64.abs((ps[i + 1u64][1u64] - ps[i][1u64]) / dx)
+                        if s > best { best = s }
+                    }
+                }
+            }
+            best
+        }
+        .Curve(ps) => {
+            let best = 0.0
+            if ps.len() >= 2u64 {
+                for i in 0u64..(ps.len() - 1u64) {
+                    let dx = ps[i + 1u64][0u64] - ps[i][0u64]
+                    if std.f64.abs(dx) > 1.0e-12 {
+                        let sec = (ps[i + 1u64][1u64] - ps[i][1u64]) / dx
+                        let s0 = std.f64.abs(ps[i][2u64])
+                        let s1 = std.f64.abs(ps[i + 1u64][2u64])
+                        let sm = std.f64.abs(1.5 * sec - (ps[i][2u64] + ps[i + 1u64][2u64]) * 0.25)
+                        let local = unwrap.f64_max(s0, unwrap.f64_max(s1, sm))
+                        if local > best { best = local }
+                    }
+                }
+            }
+            best * 1.05
+        }
+    }
+}
+
+/// Root leader joint index at the head of a follower chain (`follow.rs::head`).
+@deterministic
+pub fn follow_head(parts: [ModelPart], start: u64) -> u64 {
+    let cur = start
+    let guard = 0u64
+    while guard < parts.len() {
+        match parts[cur].follows {
+            .Some(f) => { cur = f.leader }
+            .None => { return cur }
+        }
+        guard += 1u64
+    }
+    cur
+}
+
+@deterministic
+priv fn resolve_follow_one(parts: [ModelPart], i: u64, own: [f64], depth: u64) -> f64 {
+    if depth > parts.len() { return 0.0 }
+    match parts[i].follows {
+        .Some(f) => f.value(resolve_follow_one(parts, f.leader, own, depth + 1u64))
+        .None => if i < own.len() { own[i] } else { 0.0 }
+    }
+}
+
+/// Computes every joint's effective value given leader values `own` (`follow.rs::values`).
+@deterministic
+pub fn follow_values_from_slice(parts: [ModelPart], own: [f64]) -> Vec<f64> {
+    let n = parts.len()
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        if parts[i].joint is .Some(_) {
+            out.push(resolve_follow_one(parts, i, own, 0u64))
+        } else {
+            out.push(0.0)
+        }
+    }
+    out
+}
+
+/// Finds the leader value bringing follower `part` closest to `goal` (`follow.rs::back`).
+@deterministic
+pub fn follow_back(parts: [ModelPart], part: u64, goal: f64) -> Option<(u64, f64)> {
+    let head = follow_head(parts, part)
+    let .Some(j) = parts[head].joint else { return .None }
+    let bounds: [f64; 2] = match j.limits {
+        .Some(l) => l
+        .None => if j.kind == .Slider { [-1.0f64, 1.0] } else { [0.0f64, pe_math.TAU_F64] }
+    }
+    let lo = bounds[0u64]
+    let hi = bounds[1u64]
+    let best_x = lo
+    let best_err = 1.0e30
+    let own = Vec.filled<f64>(parts.len(), 0.0)
+    for k in 0u64..721u64 {
+        let x = lo + (hi - lo) * k.to_f64() / 720.0
+        own[head] = x
+        let v = resolve_follow_one(parts, part, own.view_of(), 0u64)
+        let err = std.f64.abs(v - goal)
+        if err < best_err || (err == best_err && std.f64.abs(x) < std.f64.abs(best_x)) {
+            best_err = err
+            best_x = x
+        }
+    }
+    .Some((head, best_x))
+}
+
+// ---------------------------------------------------------------------------
+// Closed-Loop Linkage Solver & Follow Evaluator (`eval/follows.rs`, `a93626778`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn part_slides(p: ModelPart) -> bool {
+    match p.joint { .Some(j) => j.kind == .Slider, .None => false }
+}
+
+@deterministic
+priv fn part_free_spin(p: ModelPart) -> bool {
+    match p.joint { .Some(j) => j.limits is .None && j.kind != .Slider, .None => false }
+}
+
+@deterministic
+priv fn part_unit(p: ModelPart) -> f64 {
+    if part_slides(p) { 1.0 } else { pe_math.PI_F64 / 180.0 }
+}
+
+@deterministic
+priv fn part_same_tol(p: ModelPart) -> f64 {
+    if part_slides(p) { 1.0e-4 } else { 0.05 }
+}
+
+/// Evaluates world transform of part `i` recursively using an explicit `(driver, follower)` value pair.
+@deterministic
+priv fn part_world_at_pair(
+    parts: [ModelPart],
+    i: u64,
+    driver: u64,
+    follower: u64,
+    x: f64,
+    y: f64,
+    depth: u64,
+) -> DAffine3 {
+    if depth > parts.len() + 2u64 { return DAffine3.identity() }
+    let p = parts[i]
+    let above = match p.parent {
+        .Some(k) => part_world_at_pair(parts, k, driver, follower, x, y, depth + 1u64)
+        .None => DAffine3.identity()
+    }
+    if p.reach is .Some(r) {
+        let other = part_world_at_pair(parts, r.to, driver, follower, x, y, depth + 1u64)
+        return above.mul(r.local(above, other))
+    }
+    let rest = above.mul(DAffine3.from_translation(p.origin))
+    match p.joint {
+        .Some(j) => {
+            let val = resolve_pair_val(parts, i, driver, follower, x, y, 0u64)
+            rest.mul(j.motion(val))
+        }
+        .None => rest
+    }
+}
+
+@deterministic
+priv fn resolve_pair_val(parts: [ModelPart], i: u64, driver: u64, follower: u64, x: f64, y: f64, depth: u64) -> f64 {
+    if depth > parts.len() { return 0.0 }
+    if i == driver { return x }
+    if i == follower { return y }
+    match parts[i].follows {
+        .Some(f) => f.value(resolve_pair_val(parts, f.leader, driver, follower, x, y, depth + 1u64))
+        .None => 0.0
+    }
+}
+
+/// Signed length residual `distance(from, at) - rest_len` for closed-loop linkage `link`.
+@deterministic
+priv fn loop_residual(parts: [ModelPart], driver: u64, follower: u64, link: u64, rest_len: f64, x: f64, y: f64) -> f64 {
+    let .Some(r) = parts[link].reach else { return 0.0 }
+    let .Some(up) = parts[link].parent else { return 0.0 }
+    let a = part_world_at_pair(parts, up, driver, follower, x, y, 0u64).transform_point3(r.from)
+    let b = part_world_at_pair(parts, r.to, driver, follower, x, y, 0u64).transform_point3(r.at)
+    unwrap.dvec3_distance(a, b) - rest_len
+}
+
+/// Finds up to 2 roots of `loop_residual(x, y) == 0` nearest to `guess` (`eval/follows.rs::Loop::near`).
+priv fn loop_find_near(
+    parts: [ModelPart],
+    driver: u64,
+    follower: u64,
+    link: u64,
+    rest_len: f64,
+    step: f64,
+    most: f64,
+    x: f64,
+    guess: f64,
+) -> Vec<f64> {
+    let count = std.f64.ceil(most / step).to_i64()
+    let tight = rest_len * 1.0e-10
+    let here = loop_residual(parts, driver, follower, link, rest_len, x, guess)
+    if std.f64.abs(here) <= tight {
+        let one = Vec.with_capacity<f64>(1u64)
+        one.push(guess)
+        return one
+    }
+    let out = Vec.with_capacity<f64>(2u64)
+    let close_err = std.f64.abs(here)
+    let close_y = guess
+    let dirs: [f64; 2] = [1.0, -1.0]
+    for di in 0u64..2u64 {
+        let dir = dirs[di]
+        let last_y = guess
+        let last_off = here
+        let k = 1i64
+        while k <= count {
+            let y = guess + dir * step * k.to_f64()
+            let off = loop_residual(parts, driver, follower, link, rest_len, x, y)
+            if std.f64.abs(off) < close_err {
+                close_err = std.f64.abs(off)
+                close_y = y
+            }
+            if (off < 0.0) != (last_off < 0.0) {
+                let a = last_y
+                let b = y
+                for _it in 0u64..48u64 {
+                    let mid = (a + b) * 0.5
+                    if (loop_residual(parts, driver, follower, link, rest_len, x, mid) < 0.0) == (last_off < 0.0) {
+                        a = mid
+                    } else {
+                        b = mid
+                    }
+                }
+                out.push((a + b) * 0.5)
+                break
+            }
+            last_y = y
+            last_off = off
+            k += 1i64
+        }
+    }
+    if out.is_empty() {
+        // Tangent fold point: ternary search minimizing `|residual|`
+        let a = close_y - step
+        let b = close_y + step
+        for _it in 0u64..60u64 {
+            let p = a + (b - a) / 3.0
+            let q = b - (b - a) / 3.0
+            if std.f64.abs(loop_residual(parts, driver, follower, link, rest_len, x, p))
+                < std.f64.abs(loop_residual(parts, driver, follower, link, rest_len, x, q))
+            {
+                b = q
+            } else {
+                a = p
+            }
+        }
+        let y = (a + b) * 0.5
+        let tol = unwrap.f64_max(rest_len, 0.01) * 2.0e-6
+        if std.f64.abs(loop_residual(parts, driver, follower, link, rest_len, x, y)) < tol {
+            out.push(y)
+        }
+    }
+    if out.len() == 2u64 && std.f64.abs(out[1u64] - guess) < std.f64.abs(out[0u64] - guess) {
+        let tmp = out[0u64]
+        out[0u64] = out[1u64]
+        out[1u64] = tmp
+    }
+    out
+}
+
+/// Thins dense `[x, y]` closed-loop samples into `<= FOLLOW_CURVE_POINTS` cubic Hermite control points (`eval/follows.rs::thin`).
+priv fn thin_loop_curve(
+    parts: [ModelPart],
+    driver: u64,
+    follower: u64,
+    link: u64,
+    rest_len: f64,
+    row: [[f64; 2]],
+) -> Vec<[f64; 3]> {
+    let n = row.len()
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    for k in 0u64..n {
+        let slope = if n < 2u64 {
+            0.0
+        } else if n == 2u64 {
+            (row[1u64][1u64] - row[0u64][1u64]) / (row[1u64][0u64] - row[0u64][0u64])
+        } else {
+            let m = if k < 1u64 { 1u64 } else if k > n - 2u64 { n - 2u64 } else { k }
+            let a = row[m - 1u64]; let b = row[m]; let c = row[m + 1u64]
+            let p = (b[1u64] - a[1u64]) / (b[0u64] - a[0u64])
+            let q = (c[1u64] - b[1u64]) / (c[0u64] - b[0u64])
+            let sec = (q - p) / (c[0u64] - a[0u64])
+            p + sec * (2.0 * row[k][0u64] - a[0u64] - b[0u64])
+        }
+        pts.push([row[k][0u64], row[k][1u64], slope])
+    }
+    let fine = if part_slides(parts[follower]) { FOLLOW_CURVE_MISS * 2.0 } else { 2.0e-4 }
+    let round9 = |v: f64| -> f64 {
+        let s = v * 1.0e9
+        let fl = std.f64.floor(s)
+        let r = if s - fl >= 0.5 { fl + 1.0 } else { fl }
+        r / 1.0e9
+    }
+    for loose in 0u32..8u32 {
+        let mult = (1u32 << loose).to_f64()
+        let kept = Vec.with_capacity<u64>(FOLLOW_CURVE_POINTS + 4u64)
+        kept.push(0u64)
+        while kept[kept.len() - 1u64] + 1u64 < n {
+            let from = kept[kept.len() - 1u64]
+            let to = from + 1u64
+            let far = 1u64
+            while to + 1u64 < n {
+                let next = if to + far < n { to + far } else { n - 1u64 }
+                let fits = true
+                for k in (from + 1u64)..next {
+                    let y = follow_bend(pts[from], pts[next], pts[k][0u64])
+                    if std.f64.abs(y - pts[k][1u64]) >= fine * mult
+                        || std.f64.abs(loop_residual(parts, driver, follower, link, rest_len, pts[k][0u64], y)) >= FOLLOW_CURVE_MISS * mult
+                    {
+                        fits = false
+                        break
+                    }
+                }
+                if fits { to = next; far = far * 2u64 } else if far > 1u64 { far = 1u64 } else { break }
+            }
+            kept.push(to)
+        }
+        // Ensure rest x == 0 is kept explicitly
+        let rest_idx: Option<u64> = .None
+        for k in 0u64..n { if pts[k][0u64] == 0.0 { rest_idx = .Some(k); break } }
+        if rest_idx is .Some(ri) {
+            let has_r = false
+            for ki in 0u64..kept.len() { if kept[ki] == ri { has_r = true; break } }
+            if !has_r {
+                kept.push(ri)
+                let si = 1u64
+                while si < kept.len() {
+                    let kv = kept[si]
+                    let sj = si
+                    while sj > 0u64 && kv < kept[sj - 1u64] { kept[sj] = kept[sj - 1u64]; sj -= 1u64 }
+                    kept[sj] = kv
+                    si += 1u64
+                }
+            }
+        }
+        if kept.len() <= FOLLOW_CURVE_POINTS || loose == 7u32 {
+            let out = Vec.with_capacity<[f64; 3]>(kept.len())
+            for ki in 0u64..kept.len() {
+                let pt = pts[kept[ki]]
+                out.push([round9(pt[0u64]), round9(pt[1u64]), round9(pt[2u64])])
+            }
+            return out
+        }
+    }
+    pts
+}
+
+priv fn solve_follow_keeps(
+    parts: [ModelPart],
+    follower: u64,
+    leader: u64,
+    link: u64,
+    stretches: bool,
+    whole_opt: Option<[f64; 2]>,
+) -> FollowWay fails { Fault } {
+    let fname = parts[follower].name
+    let lname = parts[leader].name
+    let rname = parts[link].name
+    let .Some(r) = parts[link].reach else {
+        fail Fault.new("follow_link", "`${fname}` keeps length of `${rname}`, which has no reach.").with_part(fname)
+    }
+    let .Some(up) = parts[link].parent else {
+        fail Fault.new("follow_link", "`${fname}` keeps length of `${rname}`, which has no parent.").with_part(fname)
+    }
+    if stretches {
+        fail Fault.new("follow_link", "`${fname}` keeps length of `${rname}`, but `${rname}` stretches.").with_part(fname)
+    }
+    let .Some(whole) = whole_opt else {
+        fail Fault.new("follow_endless", "`${lname}` slides without limits, so `${fname}` has no finite range.").with_part(fname)
+    }
+    let paths = reach_paths(parts)
+    let between = reach_between(paths[up].view_of(), paths[r.to].view_of())
+    let has_f = false
+    let has_l = false
+    for k in 0u64..between.len() {
+        let j = between[k]
+        if j == follower {
+            has_f = true
+        } else if follow_head(parts, j) == leader || j == leader {
+            has_l = true
+        } else {
+            fail Fault.new(
+                "follow_loop",
+                "Length of `${rname}` also depends on independent joint `${parts[j].name}`.",
+            ).with_part(fname)
+        }
+    }
+    if !has_f {
+        fail Fault.new("follow_loop", "Moving `${fname}` does not change the length of `${rname}`.").with_part(fname)
+    }
+    if !has_l {
+        fail Fault.new("follow_loop", "Moving `${lname}` does not change the length of `${rname}`.").with_part(fname)
+    }
+    let rest_len = DVec3.length(r.way)
+    let (step_f, most_f) = if part_slides(parts[follower]) {
+        (rest_len * 2.0e-3, rest_len * 0.4)
+    } else {
+        (std.math.rad64(0.5), std.math.rad64(45.0))
+    }
+    let probe_pos = std.f64.abs(loop_residual(parts, leader, follower, link, rest_len, 0.0, step_f))
+    let probe_neg = std.f64.abs(loop_residual(parts, leader, follower, link, rest_len, 0.0, -step_f))
+    if rest_len < 1.0e-6 || unwrap.f64_max(probe_pos, probe_neg) < rest_len * 1.0e-9 {
+        fail Fault.new("follow_loop", "Moving `${fname}` does not change the length of `${rname}` at rest.").with_part(fname)
+    }
+
+    let lo = whole[0u64]; let hi = whole[1u64]
+    let step_l = if part_slides(parts[leader]) { (hi - lo) / 200.0 } else { std.math.rad64(1.0) }
+    let stops: Option<[f64; 2]> = match parts[follower].joint { .Some(j) => j.limits, .None => .None }
+    let row = Vec.new<[f64; 2]>()
+    row.push([0.0, 0.0])
+
+    let ends = Vec.with_capacity<f64>(2u64)
+    if part_free_spin(parts[leader]) {
+        ends.push(pe_math.TAU_F64)
+    } else {
+        if hi > 0.0 { ends.push(hi) }
+        if lo < 0.0 { ends.push(lo) }
+    }
+    for ei in 0u64..ends.len() {
+        let end = ends[ei]
+        let count = std.f64.ceil(std.f64.abs(end) / step_l).to_u64()
+        if count == 0u64 { continue }
+        let done = Vec.with_capacity<[f64; 2]>(count + 1u64)
+        done.push([0.0, 0.0])
+        for k in 1u64..(count + 1u64) {
+            let x = end * k.to_f64() / count.to_f64()
+            let guess = if done.len() >= 2u64 {
+                done[done.len() - 1u64][1u64] * 2.0 - done[done.len() - 2u64][1u64]
+            } else {
+                0.0
+            }
+            let found = loop_find_near(parts, leader, follower, link, rest_len, step_f, most_f, x, guess)
+            if k == 1u64 && found.len() >= 2u64 && std.f64.abs(found[0u64]) > 0.25 * std.f64.abs(found[1u64]) {
+                let in0 = match stops { .Some(st) => found[0u64] >= st[0u64] && found[0u64] <= st[1u64], .None => false }
+                let in1 = match stops { .Some(st) => found[1u64] >= st[0u64] && found[1u64] <= st[1u64], .None => false }
+                if !in0 && in1 {
+                    let tmp = found[0u64]; found[0u64] = found[1u64]; found[1u64] = tmp
+                } else if in0 == in1 {
+                    fail Fault.new("follow_either", "At rest `${rname}` is collinear with `${fname}`, so it could bend either way.")
+                        .with_part(fname)
+                }
+            }
+            if found.is_empty() {
+                fail Fault.new("follow_reach", "`${rname}` cannot bridge its ends across `${lname}`'s full travel.").with_part(fname)
+            }
+            done.push([x, found[0u64]])
+        }
+        if end > 0.0 {
+            for k in 1u64..done.len() { row.push(done[k]) }
+        } else {
+            let prep = Vec.with_capacity<[f64; 2]>(done.len() - 1u64 + row.len())
+            let k = done.len() - 1u64
+            while k >= 1u64 { prep.push(done[k]); k -= 1u64 }
+            for ri in 0u64..row.len() { prep.push(row[ri]) }
+            row = move prep
+        }
+    }
+
+    if part_free_spin(parts[leader]) && !row.is_empty() {
+        let last_i = row.len() - 1u64
+        let turns = if part_slides(parts[follower]) {
+            0.0
+        } else {
+            let t = row[last_i][1u64] / pe_math.TAU_F64
+            let fl = std.f64.floor(t)
+            (if t - fl >= 0.5 { fl + 1.0 } else { fl }) * pe_math.TAU_F64
+        }
+        if std.f64.abs(row[last_i][1u64] - turns) < part_same_tol(parts[follower]) * part_unit(parts[follower]) {
+            row[last_i][1u64] = turns
+        } else {
+            fail Fault.new("follow_reach", "After one full turn of `${lname}`, `${fname}` did not return to start.").with_part(fname)
+        }
+    }
+    .Curve(thin_loop_curve(parts, leader, follower, link, rest_len, row.view_of()))
+}
+
+/// Validates and settles all coupled `follows` joints (`eval/follows.rs::settle`, `a93626778`).
+pub fn settle_follows(doc: Doc, mut parts: Vec<ModelPart>) fails { Fault } {
+    // Map doc part names -> DocFollows indices
+    let n = parts.len()
+    let has_any = false
+    for di in 0u64..doc.parts.len() {
+        if doc.parts[di].joint is .Some(dj) {
+            if dj.follows is .Some(_) { has_any = true; break }
+        }
+    }
+    if !has_any { return }
+
+    let doc_name_map = std.BTreeMap.new<str, u64>()
+    for di in 0u64..doc.parts.len() {
+        doc_name_map.insert(doc.parts[di].name.clone(), di)
+    }
+    let part_name_map = std.BTreeMap.new<str, u64>()
+    for pi in 0u64..parts.len() {
+        part_name_map.insert(parts[pi].name.clone(), pi)
+    }
+
+    // Topological order & cycle detection (`follow_cycle`)
+    let order = Vec.with_capacity<u64>(n)
+    let in_order = Vec.filled<bool>(n, false)
+    for i in 0u64..n {
+        let row = Vec.new<u64>()
+        row.push(i)
+        while true {
+            let k = row[row.len() - 1u64]
+            if in_order[k] { break }
+            let .Some(di) = doc_name_map.get_cloned(parts[k].name) else { break }
+            let .Some(dj) = doc.parts[di].joint else { break }
+            let .Some(ask) = dj.follows else { break }
+            let .Some(to) = part_name_map.get_cloned(ask.joint) else {
+                fail Fault.new("unknown_part", "Joint of `${parts[k].name}` follows unknown part `${ask.joint}`.")
+                    .with_part(parts[k].name)
+            }
+            for ri in 0u64..row.len() {
+                if row[ri] == to {
+                    fail Fault.new("follow_cycle", "Joints follow each other in a cycle involving `${parts[to].name}`.")
+                        .with_part(parts[k].name)
+                }
+            }
+            row.push(to)
+        }
+        let ri = row.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let k = row[ri]
+            if !in_order[k] {
+                in_order[k] = true
+                order.push(k)
+            }
+        }
+    }
+
+    for oi in 0u64..order.len() {
+        let i = order[oi]
+        let .Some(di) = doc_name_map.get_cloned(parts[i].name) else { continue }
+        let .Some(dj) = doc.parts[di].joint else { continue }
+        let .Some(ask) = dj.follows else { continue }
+        let .Some(leader) = part_name_map.get_cloned(ask.joint) else { continue }
+        let fname = parts[i].name.clone()
+        let lname = parts[leader].name.clone()
+
+        let .Some(own_j) = parts[i].joint else {
+            fail Fault.new("follow_joint", "Only a part with a joint can follow another.").with_part(fname)
+        }
+        if own_j.kind == .Ball || own_j.kind == .Screw {
+            fail Fault.new("follow_joint", "`${fname}` uses a ball/screw joint which cannot follow another.").with_part(fname)
+        }
+        match parts[leader].joint {
+            .None => {
+                fail Fault.new("follow_joint", "`${fname}` follows `${lname}`, which has no joint.").with_part(fname)
+            }
+            .Some(lj) => {
+                if lj.kind == .Ball {
+                    fail Fault.new("follow_joint", "`${fname}` cannot follow ball joint `${lname}`.").with_part(fname)
+                }
+            }
+        }
+        let spec_count = (if ask.times is .Some(_) { 1u32 } else { 0u32 })
+            + (if ask.values is .Some(_) { 1u32 } else { 0u32 })
+            + (if ask.keeps is .Some(_) { 1u32 } else { 0u32 })
+        if spec_count > 1u32 {
+            fail Fault.new("follow_way", "`${fname}` specifies more than one of times, values, keeps.").with_part(fname)
+        }
+
+        let round = part_free_spin(parts[leader])
+        let scale = part_unit(parts[i]) / part_unit(parts[leader])
+        let whole: Option<[f64; 2]> = match parts[leader].joint {
+            .Some(lj) => match lj.limits {
+                .Some(l) => .Some(l)
+                .None => if round { .Some([0.0, pe_math.TAU_F64]) } else { .None }
+            }
+            .None => .None
+        }
+
+        let keeps_idx: Option<u64> = .None
+        let way: FollowWay = if ask.keeps is .Some(link_name) {
+            let .Some(li) = part_name_map.get_cloned(link_name) else {
+                fail Fault.new("unknown_part", "Joint `${fname}` keeps length of unknown part `${link_name}`.").with_part(fname)
+            }
+            let stretches = match doc_name_map.get_cloned(link_name) {
+                .Some(ldi) => match doc.parts[ldi].reach { .Some(dr) => dr.stretch is .Some(_), .None => false }
+                .None => false
+            }
+            keeps_idx = .Some(li)
+            solve_follow_keeps(parts.view_of(), i, leader, li, stretches, whole)?
+        } else if ask.values is .Some(pairs) {
+            if pairs.len() < 2u64 || pairs.len() > FOLLOW_MAX_PAIRS {
+                fail Fault.new("follow_values", "Values of `${fname}` need 2 to ${FOLLOW_MAX_PAIRS} pairs.").with_part(fname)
+            }
+            let ul = part_unit(parts[leader])
+            let up = part_unit(parts[i])
+            let all = Vec.with_capacity<[f64; 2]>(pairs.len())
+            for k in 0u64..pairs.len() {
+                let px = pairs[k][0u64]; let py = pairs[k][1u64]
+                if !(std.f64.is_finite(px) && std.f64.is_finite(py) && std.f64.abs(px) <= 1.0e6 && std.f64.abs(py) <= 1.0e6) {
+                    fail Fault.new("follow_values", "Values of `${fname}` must be finite numbers.").with_part(fname)
+                }
+                all.push([px * ul, py * up])
+            }
+            let si = 1u64
+            while si < all.len() {
+                let key = all[si]
+                let sj = si
+                while sj > 0u64 && key[0u64] < all[sj - 1u64][0u64] { all[sj] = all[sj - 1u64]; sj -= 1u64 }
+                all[sj] = key
+                si += 1u64
+            }
+            for k in 1u64..all.len() {
+                if all[k][0u64] - all[k - 1u64][0u64] < 1.0e-9 {
+                    fail Fault.new("follow_values", "Values of `${fname}` contain duplicate leader value.").with_part(fname)
+                }
+            }
+            let first_p = all[0u64]; let last_p = all[all.len() - 1u64]
+            let l_slack = part_same_tol(parts[leader]) * ul
+            if whole is .Some(wb) {
+                if round {
+                    if std.f64.abs(last_p[0u64] - first_p[0u64] - pe_math.TAU_F64) > l_slack {
+                        fail Fault.new("follow_values", "Values for endless `${lname}` must span one full 360° turn.").with_part(fname)
+                    }
+                    let rise = (last_p[1u64] - first_p[1u64]) / pe_math.TAU_F64
+                    let r_round = std.f64.floor(rise + 0.5)
+                    if std.f64.abs(last_p[1u64] - first_p[1u64]) > part_same_tol(parts[i]) * up && (part_slides(parts[i]) || std.f64.abs(rise - r_round) > 1.0e-3) {
+                        fail Fault.new("follow_values", "After one full turn of `${lname}`, `${fname}` jumps.").with_part(fname)
+                    }
+                } else if first_p[0u64] > wb[0u64] + l_slack || last_p[0u64] < wb[1u64] - l_slack {
+                    fail Fault.new("follow_values", "Values of `${fname}` do not cover full limits of `${lname}`.").with_part(fname)
+                }
+            }
+            let made_w = FollowWay.Values(move all)
+            let probe_f = ModelFollow { leader, way: made_w.clone_way(), round, keeps: .None }
+            if std.f64.abs(probe_f.value(0.0)) > part_same_tol(parts[i]) * up {
+                fail Fault.new("follow_values", "Values must place `${fname}` at 0 when `${lname}` is at 0.").with_part(fname)
+            }
+            made_w
+        } else {
+            if ask.times is .None && part_slides(parts[i]) != part_slides(parts[leader]) {
+                fail Fault.new("follow_way", "`${fname}` and `${lname}` use different units; specify `times`.").with_part(fname)
+            }
+            let times = match ask.times { .Some(t) => t, .None => 1.0 }
+            if !std.f64.is_finite(times) || std.f64.abs(times) < 1.0e-9 || std.f64.abs(times) > 1.0e6 {
+                fail Fault.new("follow_way", "`${fname}` has invalid ratio `times: ${times}`.").with_part(fname)
+            }
+            .Times(times * scale)
+        }
+
+        let made = ModelFollow { leader, way: move way, round, keeps: keeps_idx }
+        let endless = if round {
+            std.f64.abs(made.rise()) > 1.0e-6
+        } else {
+            whole is .None && (made.way is .Times(_))
+        }
+        let derived_limits: Option<[f64; 2]> = if endless {
+            if round && part_slides(parts[i]) {
+                fail Fault.new("follow_endless", "`${lname}` spins endlessly so slider `${fname}` would drift forever.").with_part(fname)
+            }
+            if own_j.limits is .Some(_) {
+                fail Fault.new("follow_limits", "`${fname}` has limits while following unlimited `${lname}`.").with_part(fname)
+            }
+            .None
+        } else {
+            let span: [f64; 2] = match whole {
+                .Some(w) => w
+                .None => match way_ends(made.way) {
+                    .Some(ends) => [ends[0u64][0u64], ends[1u64][0u64]]
+                    .None => [0.0f64, 0.0]
+                }
+            }
+            let rng = made.range(span)
+            let slack = part_same_tol(parts[i]) * part_unit(parts[i])
+            if own_j.limits is .Some(ol) {
+                if rng[0u64] < ol[0u64] - slack || rng[1u64] > ol[1u64] + slack {
+                    fail Fault.new("follow_limits", "`${lname}` drives `${fname}` outside its declared limits.").with_part(fname)
+                }
+            }
+            if own_j.kind == .Hinge && rng[1u64] - rng[0u64] > pe_math.TAU_F64 + 1.0e-6 {
+                fail Fault.new("follow_turns", "`${lname}` turns hinge `${fname}` past 360°; use a spin joint.").with_part(fname)
+            }
+            .Some(rng)
+        }
+
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_str("modeler joint that follows")
+        h.update_str(parts[i].digest)
+        h.update_str(lname)
+        parts[i].digest = h.finish_hex()
+        parts[i].joint = .Some(ModelJoint {
+            kind: own_j.kind, axis: own_j.axis, limits: derived_limits, pitch: own_j.pitch
+        })
+        parts[i].follows = .Some(move made)
+    }
+}

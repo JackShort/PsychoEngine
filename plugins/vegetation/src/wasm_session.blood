@@ -1,0 +1,234 @@
+/// Pure-Blood linear-memory session harness uniting `VegetationSimPlugin`,
+/// `VegetationRenderPlugin`, `VegetationAuthorPlugin`, and `pe-gpu-abi`
+/// for freestanding `wasm32-unknown-unknown` execution via `web/player.mjs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_vegetation
+
+pub struct VegetationWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: VegetationState
+    pub render_inst: Option<VegetationRenderInst>
+    pub tick: u32
+}
+
+/// Builds a deterministic test vegetation scene with live plots (oak + poppy species profiles),
+/// an authored woodland stand, a canopy cluster, groundcover, and an active trampler so every
+/// subsystem (ecology growth, wind coupling, swept-disk trampling, GPU scatter & 3-stage WebGPU
+/// passes) executes deterministically on Native ARM64 and Wasm32.
+pub fn build_demo_vegetation_state() -> VegetationState {
+    let proj = VegProject.flat()
+    let cfg_json = "{\"groundcover\":{\"enabled\":true,\"density\":0.25,\"maxDistanceM\":24.0},\"stands\":[{\"id\":\"grove\",\"biome\":\"woodland\",\"bounds\":[-12,-12,12,12],\"density\":0.5}],\"canopies\":[{\"id\":\"oak_crown\",\"center\":[4,0,-3],\"radiusM\":5.0,\"heightM\":8.0,\"guild\":1,\"density\":1.0}]}"
+    let cfg_val = parse_json_str(cfg_json) catch { VegError { .. } => jobj_empty() }
+    let cfg = VegetationConfig.from_json(cfg_val) catch { VegError { .. } => VegetationConfig.default() }
+
+    for i in 0u32..8u32 {
+        let x = ((i % 4u32).to_f32() - 1.5f32) * 4.0f32
+        let z = ((i / 4u32).to_f32() - 0.5f32) * 4.0f32
+        let ent = VegEntity.new("plot_${i}", [x, 0.0f32, z])
+        let p_o = JObj.new()
+        p_o.put("stable", ju32(5000u32 + i))
+        p_o.put("guild", ju32(if (i % 2u32) == 0u32 { 1u32 } else { 3u32 }))
+        p_o.put("initial", jf32(0.72f32))
+        p_o.put("patch", jbool((i % 2u32) == 1u32))
+        ent.with_component(COMP_PLOT, p_o.build())
+        proj.entities.push(move ent)
+    }
+    let tr = VegEntity.new("walker", [0.0f32, 0.0f32, 0.0f32])
+    let t_o = JObj.new()
+    t_o.put("radius", jf32(1.1f32))
+    t_o.put("strength", jf32(0.9f32))
+    tr.with_component(COMP_TRAMPLER, t_o.build())
+    proj.entities.push(move tr)
+
+    VegetationState.from_project(proj, move cfg, 73u32) catch {
+        VegError { .. } => VegetationState.default()
+    }
+}
+
+/// Runs a deterministic multi-tick vegetation simulation (calendar growth pulses + wind airflow +
+/// disturbance + sowing + swept-disk trampling) and writes the 64-byte lowercase hex BLAKE3 digest
+/// of `PluginState.snapshot()` into `out_hex`, returning `64` on success.
+pub fn run_vegetation_sim_digest(ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let state = build_demo_vegetation_state()
+    let stage = VegStage.flat()
+    let phys = VegPhysics.new()
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+
+    for t in 1u32..=ticks {
+        if t == 1u32 {
+            let cal = parse_json_str("{\"day\":140,\"interval\":4,\"days\":5}") catch { VegError { .. } => jobj_empty() }
+            let _ = state.execute_command("calendar", cal, t) catch { VegError { .. } => jnull() }
+            let air = parse_json_str("{\"enabled\":true,\"mean\":[3.5,0,-1.2],\"gust\":[1.5,0,0.8],\"sourceTick\":0,\"responseTicks\":2}") catch { VegError { .. } => jobj_empty() }
+            let _ = state.execute_command("airflow", air, t) catch { VegError { .. } => jnull() }
+        }
+        if t == 5u32 {
+            let tr = parse_json_str("{\"from\":[-2.0,0.0],\"to\":[2.0,0.5],\"radius\":1.4,\"strength\":0.95}") catch { VegError { .. } => jobj_empty() }
+            let _ = state.execute_command("trample", tr, t) catch { VegError { .. } => jnull() }
+        }
+        if t == 10u32 {
+            let dst = parse_json_str("{\"center\":[-2.0,-2.0],\"radius\":5.0,\"amount\":0.45}") catch { VegError { .. } => jobj_empty() }
+            let _ = state.execute_command("disturb", dst, t) catch { VegError { .. } => jnull() }
+            let sow = parse_json_str("{\"center\":[2.0,2.0],\"radius\":6.0,\"amount\":0.7,\"guild\":3}") catch { VegError { .. } => jobj_empty() }
+            let _ = state.execute_command("sow", sow, t) catch { VegError { .. } => jnull() }
+        }
+        if (try state.step_tick_plain(t, 73u32, stage, phys, poses)).is_err() { return 0u32 }
+    }
+    let hex: str = pe_plugin.PluginState.digest(state)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Runs deterministic species + woodland population cooking across presets and writes
+/// the 64-byte lowercase hex BLAKE3 digest of all compiled outputs into `out_hex`.
+pub fn run_vegetation_cook_digest(mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let h = pe_codec.Blake3Hasher.new()
+    let oak_args = parse_json_str("{\"preset\":\"valley-oak\"}") catch { VegError { .. } => jobj_empty() }
+    let oak_created = cook_handle("create", oak_args) catch { VegError { .. } => return 0u32 }
+    let oak_src = jget(oak_created, "source").unwrap_or(jnull())
+    let oak_cmp_o = JObj.new()
+    oak_cmp_o.put("source", jclone(oak_src))
+    oak_cmp_o.put("slot", ju32(2u32))
+    oak_cmp_o.put("species", ju32(936u32))
+    let oak_cmp = cook_handle("compile", oak_cmp_o.build()) catch { VegError { .. } => return 0u32 }
+    h.update_str(jencode_canonical(oak_cmp))
+
+    let wood_args = parse_json_str("{\"preset\":\"woodland\"}") catch { VegError { .. } => jobj_empty() }
+    let wood_created = cook_handle("create", wood_args) catch { VegError { .. } => return 0u32 }
+    let wood_src = jget(wood_created, "source").unwrap_or(jnull())
+    let wood_cmp_o = JObj.new()
+    wood_cmp_o.put("source", move wood_src)
+    let wood_cmp = cook_handle("compile", wood_cmp_o.build()) catch { VegError { .. } => return 0u32 }
+    h.update_str(jencode_canonical(wood_cmp))
+
+    let hex = h.finish_hex()
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+pub fn vegetation_session_open(width: u32, height: u32) -> u64 {
+    let sim = build_demo_vegetation_state()
+    std.hot.box_new<VegetationWasmSession>(VegetationWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: move sim
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn vegetation_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<VegetationWasmSession>(handle)
+}
+
+/// Steps `VegetationSimPlugin` + `VegetationRenderPlugin` (`.PreCompute` clear_indirect +
+/// cull_compact, `.PreShadow` shadow_cast, `.Opaque` foliage_draw) for one frame, writing the
+/// 12-word `pe_gpu_abi.FrameHeader`.
+pub fn vegetation_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<VegetationWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VegetationWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    let sim_plugin = VegetationSimPlugin.new()
+    let render_plugin = VegetationRenderPlugin.new()
+
+    s.tick += 1u32
+    if s.tick == 1u32 {
+        let cal = parse_json_str("{\"day\":145,\"interval\":4,\"days\":3}") catch { VegError { .. } => jobj_empty() }
+        let _ = s.sim.execute_command("calendar", cal, s.tick) catch { VegError { .. } => jnull() }
+        let tr = parse_json_str("{\"from\":[-1.5,0.0],\"to\":[1.5,0.2],\"radius\":1.2,\"strength\":0.9}") catch { VegError { .. } => jobj_empty() }
+        let _ = s.sim.execute_command("trample", tr, s.tick) catch { VegError { .. } => jnull() }
+    }
+
+    let tctx = pe_plugin.SimTickCtx {
+        tick: s.tick
+        dt: dt_sec
+        seed: 73u32
+        origin: pe_math.Vec3.zero()
+    }
+    if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+    if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(render_plugin, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 4.0f32, 12.0f32),
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.8f32, 0.35f32).normalize(),
+        sun_strength: 1.0f32,
+        weather: pe_math.Vec4.zero(),
+        storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: frame.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<VegetationRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(render_plugin, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let e1 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .PreCompute, mut enc, pass_ctx)).is_ok()
+        let e2 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .PreShadow, mut enc, pass_ctx)).is_ok()
+        let e3 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .Opaque, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) { let _ = s.device.complete_fence(fence) }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && e1 && e2 && e3) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+pub fn vegetation_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VegetationWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VegetationWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn vegetation_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VegetationWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VegetationWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}
+
+/// Writes the 64-byte lowercase hex BLAKE3 digest of the live session's `VegetationState` snapshot.
+pub fn vegetation_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<VegetationWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VegetationWasmSession>(handle, move s) }
+    let hex: str = pe_plugin.PluginState.digest(s.sim)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}

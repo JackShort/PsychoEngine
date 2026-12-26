@@ -1,0 +1,977 @@
+/// Hair forward program (`hair_surface`), conditional level shader compilation,
+/// Beer-Lambert thickness self-shadowing under sun & local lamps, progressive
+/// AABB-tree dense hair guide binding (with `SimPool` parallel evaluation), and
+/// `liveGroom: false` rest-pose freeze.
+///
+/// 1:1 pure-Venom port of `origin/main` (`8cb8a1e02`) commits:
+/// - `27e1d619c`: Give hair a forward program of its own
+/// - `092300546`: Let hair shade itself by its thickness under lamps
+/// - `6020dcf22`: Compile the program of hair only for a level that has some
+/// - `69514b322`: Tie dense hair to its guides without stopping the game
+/// - `01b906f6a`: Let hair keep still when its settings say so
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 1. Dedicated Forward Hair Program & Conditional Level Compilation
+//    (`crates/render/src/{visual,surfaces,surfaces_later,custom_pipelines}.rs`)
+// ---------------------------------------------------------------------------
+
+/// Shading family constants matching `world::shading::Family` and `main.wgsl`.
+pub const SHADING_FAMILY_STANDARD: u32  = 0u32
+pub const SHADING_FAMILY_CLEARCOAT: u32 = 1u32
+pub const SHADING_FAMILY_GLASS: u32     = 2u32
+pub const SHADING_FAMILY_SKIN: u32      = 3u32
+pub const SHADING_FAMILY_HAIR: u32      = 4u32
+pub const SHADING_FAMILY_FABRIC: u32    = 5u32
+pub const SHADING_FAMILY_FOLIAGE: u32   = 6u32
+pub const SHADING_FAMILY_EYE: u32       = 7u32
+
+/// Built-in opaque forward shader programs in drawing order (`visual.rs::Program`, `27e1d619c`, `342480d83`).
+@derive(Copy, Eq, Show)
+pub enum SurfaceProgram {
+    Plain
+    Deep
+    Living
+    Hair
+    Coat
+}
+
+pub const SURFACE_PROGRAM_COUNT: u64 = 5u64
+
+pub fn SurfaceProgram.all() -> [SurfaceProgram; 5] {
+    [.Plain, .Deep, .Living, .Hair, .Coat]
+}
+
+pub fn SurfaceProgram.index(p: SurfaceProgram) -> u64 {
+    match p {
+        .Plain  => 0u64
+        .Deep   => 1u64
+        .Living => 2u64
+        .Hair   => 3u64
+        .Coat   => 4u64
+    }
+}
+
+/// Selects the forward program for a shading family, relief-map presence, and clearcoat presence
+/// (`crates/render/src/visual.rs::Program::of`, `342480d83`).
+@deterministic
+pub fn SurfaceProgram.of_coated(family: u32, relief: bool, coat: bool) -> SurfaceProgram {
+    match family {
+        3u32 => .Living
+        4u32 => .Hair
+        7u32 => .Deep
+        _    => if relief { .Deep } else if coat { .Coat } else { .Plain }
+    }
+}
+
+/// Selects the forward program for an uncoated shading family and whether it carries a relief map.
+@deterministic
+pub fn SurfaceProgram.of(family: u32, relief: bool) -> SurfaceProgram {
+    SurfaceProgram.of_coated(family, relief, false)
+}
+
+/// WGSL fragment entry point name in `shaders/main.wgsl` (`27e1d619c`, `342480d83`).
+pub fn SurfaceProgram.entry_point(p: SurfaceProgram) -> str {
+    match p {
+        .Plain  => "model_surface"
+        .Deep   => "deep_surface"
+        .Living => "living_surface"
+        .Hair   => "hair_surface"
+        .Coat   => "coat_surface"
+    }
+}
+
+/// All 12 surface pipeline kinds (`surfaces.rs::Kind::ALL`, `27e1d619c`, `342480d83`).
+@derive(Copy, Eq, Show)
+pub enum SurfaceKind {
+    Solid
+    Deep
+    Living
+    Hair
+    Coat
+    Sheer
+    Blend
+    ViewmodelBlend
+    Resolve
+    Clouds
+    LitGround
+    Cloth
+}
+
+pub const SURFACE_KIND_COUNT: u64 = 12u64
+
+pub const SURFACE_KIND_ALL: [SurfaceKind; 12] = [
+    .Solid, .Deep, .Living, .Hair, .Coat, .Sheer, .Blend, .ViewmodelBlend,
+    .Resolve, .Clouds, .LitGround, .Cloth,
+]
+
+pub const SURFACE_KIND_OPAQUE: [(SurfaceProgram, SurfaceKind); 5] = [
+    (.Plain, .Solid),
+    (.Deep, .Deep),
+    (.Living, .Living),
+    (.Hair, .Hair),
+    (.Coat, .Coat),
+]
+
+pub fn SurfaceKind.index(k: SurfaceKind) -> u64 {
+    match k {
+        .Solid          => 0u64
+        .Deep           => 1u64
+        .Living         => 2u64
+        .Hair           => 3u64
+        .Coat           => 4u64
+        .Sheer          => 5u64
+        .Blend          => 6u64
+        .ViewmodelBlend => 7u64
+        .Resolve        => 8u64
+        .Clouds         => 9u64
+        .LitGround      => 10u64
+        .Cloth          => 11u64
+    }
+}
+
+pub fn SurfaceKind.bit(k: SurfaceKind) -> u16 {
+    1u16 << k.index().to_u16()
+}
+
+pub fn SurfaceKind.of_program(p: SurfaceProgram) -> SurfaceKind {
+    match p {
+        .Plain  => .Solid
+        .Deep   => .Deep
+        .Living => .Living
+        .Hair   => .Hair
+        .Coat   => .Coat
+    }
+}
+
+/// What draws a see-through piece that `p` would draw opaque (`surfaces.rs::Kind::blended`, `342480d83`).
+@deterministic
+pub fn SurfaceKind.blended(p: SurfaceProgram, force_one_blend: bool) -> SurfaceKind {
+    if p == .Plain && !force_one_blend { .Sheer } else { .Blend }
+}
+
+/// WGSL fragment entry point name for forward surface kinds (`render.rs::kind_pipeline`, `342480d83`).
+pub fn SurfaceKind.fragment_entry(k: SurfaceKind) -> Option<str> {
+    match k {
+        .Solid          => .Some("model_surface")
+        .Deep           => .Some("deep_surface")
+        .Living         => .Some("living_surface")
+        .Hair           => .Some("hair_surface")
+        .Coat           => .Some("coat_surface")
+        .Sheer          => .Some("transparent_plain")
+        .Blend          => .Some("transparent")
+        .ViewmodelBlend => .Some("transparent_held")
+        .Resolve        => .Some("vis_resolve")
+        _               => .None
+    }
+}
+
+/// Bitset of `SurfaceKind`s (`surfaces.rs::Kinds`, `342480d83`).
+@derive(Copy, Eq, Show)
+pub struct SurfaceKindSet {
+    pub bits: u16
+}
+
+pub const SURFACE_KINDS_ALL_BITS: u16    = (1u16 << 12u16) - 1u16
+pub const SURFACE_KINDS_MODELS_BITS: u16 = (1u16 << 9u16) - 1u16 // Solid..Resolve
+
+pub fn SurfaceKindSet.empty() -> SurfaceKindSet { SurfaceKindSet { bits: 0u16 } }
+pub fn SurfaceKindSet.all() -> SurfaceKindSet { SurfaceKindSet { bits: SURFACE_KINDS_ALL_BITS } }
+pub fn SurfaceKindSet.models() -> SurfaceKindSet { SurfaceKindSet { bits: SURFACE_KINDS_MODELS_BITS } }
+pub fn SurfaceKindSet.from_bits(bits: u16) -> SurfaceKindSet { SurfaceKindSet { bits: bits & SURFACE_KINDS_ALL_BITS } }
+pub fn SurfaceKindSet.one(k: SurfaceKind) -> SurfaceKindSet { SurfaceKindSet { bits: k.bit() } }
+pub fn SurfaceKindSet.is_empty(s: SurfaceKindSet) -> bool { s.bits == 0u16 }
+pub fn SurfaceKindSet.has(s: SurfaceKindSet, k: SurfaceKind) -> bool { (s.bits & k.bit()) != 0u16 }
+pub fn SurfaceKindSet.union(a: SurfaceKindSet, b: SurfaceKindSet) -> SurfaceKindSet { SurfaceKindSet { bits: a.bits | b.bits } }
+pub fn SurfaceKindSet.shared(a: SurfaceKindSet, b: SurfaceKindSet) -> SurfaceKindSet { SurfaceKindSet { bits: a.bits & b.bits } }
+pub fn SurfaceKindSet.without(a: SurfaceKindSet, b: SurfaceKindSet) -> SurfaceKindSet { SurfaceKindSet { bits: a.bits & ~b.bits } }
+
+pub fn SurfaceKindSet.add(mut s: SurfaceKindSet, k: SurfaceKind, on: bool) {
+    if on { s.bits = s.bits | k.bit() }
+}
+
+pub fn SurfaceKindSet.to_vec(s: SurfaceKindSet) -> Vec<SurfaceKind> {
+    let out = Vec.new<SurfaceKind>()
+    for i in 0u64..SURFACE_KIND_COUNT {
+        let k = SURFACE_KIND_ALL[i]
+        if s.has(k) { out.push(k) }
+    }
+    out
+}
+
+/// Classifies the surface pipeline kind required by a piece's material (`surfaces.rs`, `342480d83`).
+@deterministic
+pub fn classify_piece_surface_kind(family: u32, transparent: bool, has_relief: bool) -> SurfaceKind {
+    let prog = SurfaceProgram.of_coated(family, has_relief, false)
+    if transparent || family == SHADING_FAMILY_GLASS {
+        return SurfaceKind.blended(prog, false)
+    }
+    SurfaceKind.of_program(prog)
+}
+
+/// Conditional background pipeline compilation planner (`surfaces_later.rs`, `6020dcf22`, `342480d83`).
+/// When switching levels, `Cloth`, `Hair`, and `Coat` are excluded from eager upfront compilation
+/// and compiled only when a level actually contains them via `expect_level(...)`.
+@derive(Copy, Eq, Show)
+pub struct SurfaceCompilePlan {
+    pub held: SurfaceKindSet
+    pub possible: SurfaceKindSet
+    pub asked: SurfaceKindSet
+    pub first: SurfaceKindSet
+    pub lighting_gen: u32
+    pub worker_gen: u32
+    pub worker_done: bool
+}
+
+/// Initial possible kinds for a project (`surfaces_later.rs::possible`, `6020dcf22`, `342480d83`).
+pub fn possible_surface_kinds(switching: bool, has_cloth: bool, has_hair: bool) -> SurfaceKindSet {
+    if switching {
+        let excluded = SurfaceKindSet.one(.Cloth)
+            .union(SurfaceKindSet.one(.Hair))
+            .union(SurfaceKindSet.one(.Coat))
+        return SurfaceKindSet.all().without(excluded)
+    }
+    let k = SurfaceKindSet.one(.Solid).union(SurfaceKindSet.one(.Sheer))
+    k.add(.Cloth, has_cloth)
+    k.add(.Hair, has_hair)
+    k
+}
+
+pub fn SurfaceCompilePlan.new(held: SurfaceKindSet, switching: bool) -> SurfaceCompilePlan {
+    SurfaceCompilePlan {
+        held
+        possible: possible_surface_kinds(switching, false, false)
+        asked: SurfaceKindSet.empty()
+        first: SurfaceKindSet.empty()
+        lighting_gen: 1u32
+        worker_gen: 1u32
+        worker_done: true
+    }
+}
+
+pub fn SurfaceCompilePlan.missing(plan: SurfaceCompilePlan) -> SurfaceKindSet {
+    plan.possible.without(plan.held)
+}
+
+/// Registers the surface kinds required by an incoming level (`surfaces_later.rs::expect`, `6020dcf22`, `342480d83`).
+/// Returns the bitmask of kinds the level must wait on before drawing.
+pub fn SurfaceCompilePlan.expect_level(
+    mut plan: SurfaceCompilePlan,
+    level_kinds: SurfaceKindSet,
+    needs_sim: bool,
+) -> SurfaceKindSet {
+    let k = level_kinds
+    k.add(.Cloth, needs_sim)
+    plan.possible.add(.Cloth, needs_sim)
+    plan.possible.add(.Hair, k.has(.Hair))
+    plan.possible.add(.Coat, k.has(.Coat))
+    plan.first = k.shared(plan.missing())
+    k
+}
+
+/// Returns `true` if `waits` contains any required surface kind not yet compiled
+/// (or not yet requested from the active compile worker, matching `6020dcf22`).
+pub fn SurfaceCompilePlan.is_compiling(plan: SurfaceCompilePlan, waits: SurfaceKindSet) -> bool {
+    let pending = plan.missing().shared(waits)
+    if pending.is_empty() {
+        return false
+    }
+    !plan.worker_done || plan.worker_gen != plan.lighting_gen || !pending.without(plan.asked).is_empty()
+}
+
+/// Advances one compilation step, compiling any missing kinds in `possible`.
+pub fn SurfaceCompilePlan.step_compile(mut plan: SurfaceCompilePlan) -> SurfaceKindSet {
+    let need = plan.missing()
+    plan.asked = plan.asked.union(need)
+    plan.worker_gen = plan.lighting_gen
+    plan.held = plan.held.union(need)
+    plan.first = plan.first.without(need)
+    plan.worker_done = true
+    need
+}
+
+/// Custom master forward pipeline demand flags (`custom_pipelines.rs::ForwardNeed`, `27e1d619c`, `342480d83`).
+@derive(Copy, Eq, Show)
+pub struct CustomForwardNeed {
+    pub solid: bool
+    pub deep: bool
+    pub living: bool
+    pub hair: bool
+    pub blend: bool
+    pub viewmodel_blend: bool
+    pub terrain_scenery: bool
+}
+
+pub fn CustomForwardNeed.empty() -> CustomForwardNeed {
+    CustomForwardNeed {
+        solid: false, deep: false, living: false, hair: false
+        blend: false, viewmodel_blend: false, terrain_scenery: false
+    }
+}
+
+pub fn CustomForwardNeed.is_empty(n: CustomForwardNeed) -> bool {
+    !(n.solid || n.deep || n.living || n.hair || n.blend || n.viewmodel_blend || n.terrain_scenery)
+}
+
+pub fn CustomForwardNeed.merge(mut a: CustomForwardNeed, b: CustomForwardNeed) {
+    a.solid = a.solid || b.solid
+    a.deep = a.deep || b.deep
+    a.living = a.living || b.living
+    a.hair = a.hair || b.hair
+    a.blend = a.blend || b.blend
+    a.viewmodel_blend = a.viewmodel_blend || b.viewmodel_blend
+    a.terrain_scenery = a.terrain_scenery || b.terrain_scenery
+}
+
+pub fn CustomForwardNeed.note_program(mut n: CustomForwardNeed, p: SurfaceProgram) {
+    match p {
+        .Plain  => { n.solid = true }
+        .Coat   => { n.solid = true }
+        .Deep   => { n.deep = true }
+        .Living => { n.living = true }
+        .Hair   => { n.hair = true }
+    }
+}
+
+/// Multi-program opaque draw batch partitioned into 5 contiguous spans:
+/// `[Plain, Deep, Living, Hair, Coat]` (`visual.rs::Batch`, `27e1d619c`, `342480d83`).
+@derive(Copy, Eq, Show)
+pub struct ProgramDrawItem {
+    pub program: SurfaceProgram
+    pub masked: bool
+    pub start_index: u32
+    pub index_count: u32
+    pub distance_sq: f32
+    pub object_index: u32
+}
+
+pub struct ProgramDrawBatch {
+    pub items: Vec<ProgramDrawItem>
+    pub starts: [u64; 5]
+    pub counts: [u64; 5]
+}
+
+pub fn ProgramDrawBatch.new() -> ProgramDrawBatch {
+    ProgramDrawBatch {
+        items: Vec.with_capacity<ProgramDrawItem>(32u64)
+        starts: [0u64; 5]
+        counts: [0u64; 5]
+    }
+}
+
+pub fn ProgramDrawBatch.push(mut b: ProgramDrawBatch, item: ProgramDrawItem) {
+    b.items.push(item)
+}
+
+priv fn program_item_before(a: ProgramDrawItem, b: ProgramDrawItem) -> bool {
+    let pa = a.program.index()
+    let pb = b.program.index()
+    if pa != pb { return pa < pb }
+    if a.masked != b.masked { return !a.masked }
+    if a.start_index != b.start_index { return a.start_index < b.start_index }
+    a.distance_sq < b.distance_sq
+}
+
+/// Sorts draws by `(program, masked, start_index, distance_sq)` and computes per-program spans.
+pub fn ProgramDrawBatch.compile(mut b: ProgramDrawBatch) {
+    let n = b.items.len()
+    let i = 1u64
+    while i < n {
+        let key = b.items[i]
+        let j = i
+        while j > 0u64 && program_item_before(key, b.items[j - 1u64]) {
+            b.items[j] = b.items[j - 1u64]
+            j -= 1u64
+        }
+        b.items[j] = key
+        i += 1u64
+    }
+    b.counts = [0u64; 5]
+    for k in 0u64..n {
+        let pi = b.items[k].program.index()
+        b.counts[pi] += 1u64
+    }
+    let off = 0u64
+    for p in 0u64..SURFACE_PROGRAM_COUNT {
+        b.starts[p] = off
+        off += b.counts[p]
+    }
+}
+
+/// Dedicated `pe-gpu-abi` forward hair pipeline (`hair_surface`) compiled on demand.
+pub struct HairPass {
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub hair_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn HairPass.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+) -> HairPass fails { pe_gpu_abi.AbiError } {
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32
+            visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+            kind: pe_gpu_abi.RES_BUFFER
+            aux: 0u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32
+            res_kind: pe_gpu_abi.RES_BUFFER
+            res_id: frame_buf.id
+            offset: 0u32
+            size: std.Pod.pod_size<FrameUniforms>().to_u32()
+        },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(HAIR_SURFACE_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_hair_surface", wgsl)?
+    let hair_pipe = device.create_render_pipeline(
+        pipe_layout.id,
+        sm,
+        "vs_hair",
+        "hair_surface",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 24u32
+            cull: .None
+            depth_write: false
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        },
+        true,
+    )?
+    HairPass { bgl, pipe_layout, bg, hair_pipe }
+}
+
+pub fn encode_hair_pass(
+    pass: HairPass,
+    pipes: OpaquePipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    depth_view_id: u32,
+    width: u32,
+    height: u32,
+    index_count: u32,
+    instance_count: u32,
+) {
+    if index_count == 0u32 || instance_count == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("pe_hair_surface", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: depth_view_id
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(pass.hair_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pass.bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.set_vertex_buffer(0u32, pipes.default_vbuf, 0u32, 192u32)
+    enc.set_index_buffer(pipes.default_ibuf, .U16, 0u32, 72u32)
+    enc.draw_indexed(index_count, instance_count, 0u32, 0i32, 0u32)
+    enc.end_render_pass()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Hair Thickness Self-Shadowing Under Lamps & Sun (`092300546`, `736491d4b`)
+//    Locked to `shaders/main.wgsl::hair_takes` and `shaders/sources.wgsl::lamp_soft`
+// ---------------------------------------------------------------------------
+
+/// Black hair absorbs 1/e of incident light over 1/300 m (`main.wgsl::HAIR_STOP`, `736491d4b`).
+pub const HAIR_STOP: f32 = 300.0f32
+/// Metres to each side from which scattered hair light arrives (`sources.wgsl::HAIR_SPREAD`).
+pub const HAIR_SPREAD: f32 = 0.02f32
+/// Depth in metres beyond which hair under a lamp is fully occluded (`sources.wgsl::lamp_soft`).
+pub const HAIR_LAMP_MAX_DEPTH: f32 = 0.12f32
+/// Lamp shadow lookup offset toward the lamp so a lock does not self-shadow (`736491d4b`).
+pub const HAIR_LAMP_OFFSET_M: f32 = 0.001f32
+
+/// Exact `[through(deep), through(deep - 1 mm)]` transmittance band expected by
+/// `lamp_shadow_tests.rs::hair_shades_itself_by_its_thickness_under_a_lamp` (`736491d4b`).
+@deterministic
+pub fn hair_lamp_thickness_band(dye: pe_math.Vec3, deep_m: f32, opaque_blocker: bool) -> (pe_math.Vec3, pe_math.Vec3) {
+    if opaque_blocker {
+        return (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    }
+    (
+        hair_thickness_transmittance(dye, deep_m),
+        hair_thickness_transmittance(dye, pe_math.f32_max(deep_m - HAIR_LAMP_OFFSET_M, 0.0f32)),
+    )
+}
+
+@deterministic
+priv fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - edge0) / pe_math.f32_max(edge1 - edge0, 1.0e-7f32), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Absorption coefficient per metre for hair pigment `dye` (`main.wgsl::hair_takes`, `092300546`).
+@deterministic
+pub fn hair_takes(dye: pe_math.Vec3) -> pe_math.Vec3 {
+    let r = pe_math.f32_clamp(dye.x, 0.0f32, 1.0f32)
+    let g = pe_math.f32_clamp(dye.y, 0.0f32, 1.0f32)
+    let b = pe_math.f32_clamp(dye.z, 0.0f32, 1.0f32)
+    pe_math.Vec3.new(
+        HAIR_STOP * (1.0f32 - 0.75f32 * std.f32.sqrt(r)),
+        HAIR_STOP * (1.0f32 - 0.75f32 * std.f32.sqrt(g)),
+        HAIR_STOP * (1.0f32 - 0.75f32 * std.f32.sqrt(b)),
+    )
+}
+
+/// Beer-Lambert RGB transmittance through `depth_m` metres of hair (`092300546`).
+@deterministic
+pub fn hair_thickness_transmittance(dye: pe_math.Vec3, depth_m: f32) -> pe_math.Vec3 {
+    let d = pe_math.f32_max(depth_m, 0.0f32)
+    let stop = hair_takes(dye)
+    pe_math.Vec3.new(
+        std.f32.exp(-stop.x * d),
+        std.f32.exp(-stop.y * d),
+        std.f32.exp(-stop.z * d),
+    )
+}
+
+/// Blend weight `known` of thickness self-shadowing vs ordinary PCF shadow as a function
+/// of lamp shadow map texel footprint `metre` (`sources.wgsl::lamp_unshaded`, `092300546`).
+@deterministic
+pub fn hair_lamp_known_weight(texel_metres: f32) -> f32 {
+    1.0f32 - smoothstep_f32(0.012f32, 0.03f32, texel_metres)
+}
+
+/// Evaluates scalar visibility `lit` and normalized colour tint `hair_tint` over depth taps
+/// behind the first shadow-map blocker (`sources.wgsl::lamp_soft`, `092300546`).
+/// Invariant: `lit * hair_tint` equals the channel-wise transmitted fraction `through`.
+@deterministic
+pub fn hair_lamp_shadow_eval(
+    dye: pe_math.Vec3,
+    depth_taps_m: [f32],
+    texel_metres: f32,
+    pcf_visibility: f32,
+) -> (f32, pe_math.Vec3) {
+    let n = depth_taps_m.len()
+    if n == 0u64 {
+        return (pcf_visibility, pe_math.Vec3.one())
+    }
+    let known = hair_lamp_known_weight(texel_metres)
+    if known <= 0.0f32 {
+        return (pcf_visibility, pe_math.Vec3.one())
+    }
+    let sum = pe_math.Vec3.zero()
+    for i in 0u64..n {
+        sum = sum.add(hair_thickness_transmittance(dye, depth_taps_m[i]))
+    }
+    let inv_n = 1.0f32 / n.to_f32()
+    let mean_t = sum.scale(inv_n)
+    let pcf = pe_math.f32_clamp(pcf_visibility, 0.0f32, 1.0f32)
+    let through = pe_math.Vec3.new(
+        pcf + (mean_t.x - pcf) * known,
+        pcf + (mean_t.y - pcf) * known,
+        pcf + (mean_t.z - pcf) * known,
+    )
+    let lit = (through.x + through.y + through.z) / 3.0f32
+    let denom = pe_math.f32_max(lit, 1.0e-6f32)
+    let tint = pe_math.Vec3.new(through.x / denom, through.y / denom, through.z / denom)
+    (lit, tint)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Progressive AABB-Tree Dense Hair Guide Binding (`69514b322`)
+//    Port of `plugins/cloth/src/xpbd/hair_ties.rs` & `crates/render/src/{gpu_sim,visual}.rs`
+// ---------------------------------------------------------------------------
+
+pub const HAIR_GUIDE_TIES_MAX: u64 = 4u64
+pub const HAIR_BVH_LEAF_MAX: u64   = 8u64
+
+@derive(Copy, Eq, Show)
+pub struct HairGuideSegment {
+    pub guide_id: u32
+    pub seg_id: u32
+    pub p0: pe_math.Vec3
+    pub p1: pe_math.Vec3
+    pub mid: pe_math.Vec3
+}
+
+@derive(Copy, Eq, Show)
+pub struct HairBvhNode {
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+    /// For leaf: `count > 0` and `first` indexes `segments`. For inner: `count == 0`, children are `first` and `right`.
+    pub first: u32
+    pub right: u32
+    pub count: u32
+}
+
+/// Four nearest guide segment ties for one dense hair vertex (`69514b322`).
+@derive(Copy, Eq, Show)
+pub struct HairVertexTie {
+    pub guide: [u32; 4]
+    pub segment: [u32; 4]
+    pub t: [f32; 4]
+    pub weight: [f32; 4]
+}
+
+pub fn HairVertexTie.empty() -> HairVertexTie {
+    HairVertexTie {
+        guide: [0u32; 4], segment: [0u32; 4], t: [0.0f32; 4], weight: [0.0f32; 4]
+    }
+}
+
+@deterministic
+priv fn seg_closest_dist_sq(p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3) -> (f32, f32) {
+    let ab = b.sub(a)
+    let len2 = ab.dot(ab)
+    let t = if len2 > 1.0e-12f32 {
+        pe_math.f32_clamp(p.sub(a).dot(ab) / len2, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let diff = p.sub(a.add(ab.scale(t)))
+    (diff.dot(diff), t)
+}
+
+@deterministic
+priv fn point_box_dist_sq(p: pe_math.Vec3, lo: pe_math.Vec3, hi: pe_math.Vec3) -> f32 {
+    let dx = pe_math.f32_max(pe_math.f32_max(lo.x - p.x, p.x - hi.x), 0.0f32)
+    let dy = pe_math.f32_max(pe_math.f32_max(lo.y - p.y, p.y - hi.y), 0.0f32)
+    let dz = pe_math.f32_max(pe_math.f32_max(lo.z - p.z, p.z - hi.z), 0.0f32)
+    (dx * dx + dy * dy) + dz * dz
+}
+
+@deterministic
+priv fn vec3_min(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(pe_math.f32_min(a.x, b.x), pe_math.f32_min(a.y, b.y), pe_math.f32_min(a.z, b.z))
+}
+
+@deterministic
+priv fn vec3_max(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(pe_math.f32_max(a.x, b.x), pe_math.f32_max(a.y, b.y), pe_math.f32_max(a.z, b.z))
+}
+
+@deterministic
+priv fn seg_bounds(segs: [HairGuideSegment], start: u64, end: u64) -> (pe_math.Vec3, pe_math.Vec3) {
+    if start >= end {
+        return (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    }
+    let lo = vec3_min(segs[start].p0, segs[start].p1)
+    let hi = vec3_max(segs[start].p0, segs[start].p1)
+    for i in (start + 1u64)..end {
+        lo = vec3_min(lo, vec3_min(segs[i].p0, segs[i].p1))
+        hi = vec3_max(hi, vec3_max(segs[i].p0, segs[i].p1))
+    }
+    (lo, hi)
+}
+
+@deterministic
+priv fn axis_val(v: pe_math.Vec3, axis: u32) -> f32 {
+    match axis {
+        0u32 => v.x
+        1u32 => v.y
+        _    => v.z
+    }
+}
+
+priv fn sort_segs_by_axis(mut segs: Vec<HairGuideSegment>, start: u64, end: u64, axis: u32) {
+    // Deterministic in-place insertion sort for small ranges, shellsort gap sequence for large ranges.
+    let n = end - start
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = start + gap
+        while i < end {
+            let key = segs[i]
+            let kv = axis_val(key.mid, axis)
+            let j = i
+            while j >= start + gap {
+                let pv = axis_val(segs[j - gap].mid, axis)
+                if kv < pv || (kv == pv && (key.guide_id < segs[j - gap].guide_id || (key.guide_id == segs[j - gap].guide_id && key.seg_id < segs[j - gap].seg_id))) {
+                    segs[j] = segs[j - gap]
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            segs[j] = key
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn build_bvh_recursive(mut segs: Vec<HairGuideSegment>, mut nodes: Vec<HairBvhNode>, start: u64, end: u64) -> u32 {
+    let idx = nodes.len().to_u32()
+    let (lo, hi) = seg_bounds(segs.view_of(), start, end)
+    let count = end - start
+    if count <= HAIR_BVH_LEAF_MAX {
+        nodes.push(HairBvhNode { lo, hi, first: start.to_u32(), right: 0u32, count: count.to_u32() })
+        return idx
+    }
+    let ext = hi.sub(lo)
+    let axis: u32 = if ext.x >= ext.y && ext.x >= ext.z { 0u32 } else if ext.y >= ext.z { 1u32 } else { 2u32 }
+    sort_segs_by_axis(mut segs, start, end, axis)
+    let mid = start + count / 2u64
+    nodes.push(HairBvhNode { lo, hi, first: 0u32, right: 0u32, count: 0u32 })
+    let left = build_bvh_recursive(mut segs, mut nodes, start, mid)
+    let right = build_bvh_recursive(mut segs, mut nodes, mid, end)
+    nodes[idx.to_u64()].first = left
+    nodes[idx.to_u64()].right = right
+    idx
+}
+
+/// Spatial AABB tree over hair guide segments for fast exact 4-nearest-guide queries (`69514b322`).
+pub struct HairGuideTree {
+    pub segments: Vec<HairGuideSegment>
+    pub nodes: Vec<HairBvhNode>
+}
+
+pub fn HairGuideTree.build(guides: [HairGuideSegment]) -> HairGuideTree {
+    let segs = Vec.with_capacity<HairGuideSegment>(guides.len())
+    for i in 0u64..guides.len() { segs.push(guides[i]) }
+    let nodes = Vec.with_capacity<HairBvhNode>(guides.len() / 2u64 + 4u64)
+    if !segs.is_empty() {
+        let _ = build_bvh_recursive(mut segs, mut nodes, 0u64, segs.len())
+    }
+    HairGuideTree { segments: move segs, nodes: move nodes }
+}
+
+/// Finds up to 4 nearest distinct guides to `p` using exact AABB branch-and-bound pruning.
+/// Ties break deterministically by `(dist_sq, guide_id, seg_id)`, matching brute-force to the bit!
+@deterministic
+pub fn HairGuideTree.bind_vertex(tree: HairGuideTree, p: pe_math.Vec3) -> HairVertexTie {
+    if tree.nodes.is_empty() { return HairVertexTie.empty() }
+    let best_d2: [f32; 4] = [1.0e30f32; 4]
+    let best_g: [u32; 4]  = [0xffff_ffffu32; 4]
+    let best_s: [u32; 4]  = [0u32; 4]
+    let best_t: [f32; 4]  = [0.0f32; 4]
+    let found: u64 = 0u64
+
+    let stack = Vec.with_capacity<u32>(64u64)
+    stack.push(0u32)
+    while !stack.is_empty() {
+        let top_idx = stack.len() - 1u64
+        let ni = stack[top_idx]
+        let _ = stack.pop() catch { NotFound => 0u32 }
+        let node = tree.nodes[ni.to_u64()]
+        let worst = if found < 4u64 { 1.0e30f32 } else { best_d2[3u64] }
+        if point_box_dist_sq(p, node.lo, node.hi) > worst {
+            continue
+        }
+        if node.count > 0u32 {
+            let start = node.first.to_u64()
+            let end = start + node.count.to_u64()
+            for si in start..end {
+                let seg = tree.segments[si]
+                let (d2, t) = seg_closest_dist_sq(p, seg.p0, seg.p1)
+                let cur_worst = if found < 4u64 { 1.0e30f32 } else { best_d2[3u64] }
+                if d2 > cur_worst { continue }
+                // Check if same guide already present: keep closer segment of that guide
+                let dup: Option<u64> = .None
+                for k in 0u64..found {
+                    if best_g[k] == seg.guide_id { dup = .Some(k); break }
+                }
+                if dup is .Some(dk) {
+                    if d2 < best_d2[dk] || (d2 == best_d2[dk] && seg.seg_id < best_s[dk]) {
+                        best_d2[dk] = d2; best_s[dk] = seg.seg_id; best_t[dk] = t
+                        // Bubble up to maintain sorted order
+                        let j = dk
+                        while j > 0u64 && (best_d2[j] < best_d2[j - 1u64] || (best_d2[j] == best_d2[j - 1u64] && best_g[j] < best_g[j - 1u64])) {
+                            let td = best_d2[j]; best_d2[j] = best_d2[j - 1u64]; best_d2[j - 1u64] = td
+                            let tg = best_g[j]; best_g[j] = best_g[j - 1u64]; best_g[j - 1u64] = tg
+                            let ts = best_s[j]; best_s[j] = best_s[j - 1u64]; best_s[j - 1u64] = ts
+                            let tt = best_t[j]; best_t[j] = best_t[j - 1u64]; best_t[j - 1u64] = tt
+                            j -= 1u64
+                        }
+                    }
+                    continue
+                }
+                // Insert new guide into sorted top-4
+                let slot = if found < 4u64 {
+                    let s_idx = found
+                    found += 1u64
+                    s_idx
+                } else {
+                    if d2 > best_d2[3u64] || (d2 == best_d2[3u64] && seg.guide_id >= best_g[3u64]) {
+                        continue
+                    }
+                    3u64
+                }
+                best_d2[slot] = d2; best_g[slot] = seg.guide_id; best_s[slot] = seg.seg_id; best_t[slot] = t
+                let j = slot
+                while j > 0u64 && (best_d2[j] < best_d2[j - 1u64] || (best_d2[j] == best_d2[j - 1u64] && best_g[j] < best_g[j - 1u64])) {
+                    let td = best_d2[j]; best_d2[j] = best_d2[j - 1u64]; best_d2[j - 1u64] = td
+                    let tg = best_g[j]; best_g[j] = best_g[j - 1u64]; best_g[j - 1u64] = tg
+                    let ts = best_s[j]; best_s[j] = best_s[j - 1u64]; best_s[j - 1u64] = ts
+                    let tt = best_t[j]; best_t[j] = best_t[j - 1u64]; best_t[j - 1u64] = tt
+                    j -= 1u64
+                }
+            }
+        } else {
+            let l_idx = node.first
+            let r_idx = node.right
+            let ld = point_box_dist_sq(p, tree.nodes[l_idx.to_u64()].lo, tree.nodes[l_idx.to_u64()].hi)
+            let rd = point_box_dist_sq(p, tree.nodes[r_idx.to_u64()].lo, tree.nodes[r_idx.to_u64()].hi)
+            // Push farther child first so nearer child pops first and prunes tightly!
+            if ld <= rd {
+                if rd <= worst { stack.push(r_idx) }
+                if ld <= worst { stack.push(l_idx) }
+            } else {
+                if ld <= worst { stack.push(l_idx) }
+                if rd <= worst { stack.push(r_idx) }
+            }
+        }
+    }
+
+    // Compute normalized inverse-distance weights
+    let w: [f32; 4] = [0.0f32; 4]
+    let w_sum = 0.0f32
+    for k in 0u64..found {
+        let inv = 1.0f32 / (std.f32.sqrt(best_d2[k]) + 1.0e-4f32)
+        w[k] = inv
+        w_sum += inv
+    }
+    if w_sum > 0.0f32 {
+        for k in 0u64..found { w[k] = w[k] / w_sum }
+    }
+    for k in found..4u64 { best_g[k] = 0u32 }
+    HairVertexTie { guide: best_g, segment: best_s, t: best_t, weight: w }
+}
+
+/// Progressive dense-hair guide-binding job (`69514b322`).
+/// Binds `batch_size` vertices per interactive frame (or all at once for stills/films via
+/// `finish_fitting`) while `is_tying()` keeps hair rendering cards without stalling!
+pub struct HairTyingJob {
+    pub model_slot: u32
+    pub tree: HairGuideTree
+    pub vertices: Vec<pe_math.Vec3>
+    pub ties: Vec<HairVertexTie>
+    pub cursor: u64
+}
+
+pub fn HairTyingJob.new(model_slot: u32, guides: [HairGuideSegment], vertices: [pe_math.Vec3]) -> HairTyingJob {
+    let vs = Vec.with_capacity<pe_math.Vec3>(vertices.len())
+    for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+    let ties = Vec.filled<HairVertexTie>(vs.len(), HairVertexTie.empty())
+    HairTyingJob {
+        model_slot
+        tree: HairGuideTree.build(guides)
+        vertices: move vs
+        ties: move ties
+        cursor: 0u64
+    }
+}
+
+pub fn HairTyingJob.is_tying(job: HairTyingJob) -> bool {
+    job.cursor < job.vertices.len()
+}
+
+/// Advances guide binding by up to `budget_vertices` vertices (parallelized via `SimPool` when large).
+pub fn HairTyingJob.step(mut job: HairTyingJob, budget_vertices: u64) -> u64 {
+    let total = job.vertices.len()
+    if job.cursor >= total { return 0u64 }
+    let remain = total - job.cursor
+    let take = if budget_vertices < remain { budget_vertices } else { remain }
+    let start = job.cursor
+    let end = start + take
+
+    if take >= 64u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let batch = Vec.filled<HairVertexTie>(take, HairVertexTie.empty())
+        let sl = batch.items.slice_mut(0u64, take)
+        std.sync.SimPool.par_chunks_mut<HairVertexTie>(mut sl, 64u64, |chunk_idx, mut chunk| {
+            let base = start + chunk_idx * 64u64
+            for j in 0u64..chunk.len() {
+                chunk[j] = job.tree.bind_vertex(job.vertices[base + j])
+            }
+        })
+        for k in 0u64..take {
+            job.ties[start + k] = batch[k]
+        }
+    } else {
+        for i in start..end {
+            job.ties[i] = job.tree.bind_vertex(job.vertices[i])
+        }
+    }
+    job.cursor = end
+    take
+}
+
+/// Finishes all remaining hair guide binding immediately (`Visuals::finish_fitting`, `69514b322`).
+pub fn HairTyingJob.finish_fitting(mut job: HairTyingJob) -> u64 {
+    let remain = job.vertices.len() - job.cursor
+    job.step(remain)
+}
+
+/// Strand visibility gating (`visual.rs`, `69514b322`): hair draws its cards until tying finishes.
+@derive(Copy, Eq, Show)
+pub struct StrandVisibilityQuery {
+    pub strands_enabled: bool
+    pub high_lod: bool
+    pub is_tying: bool
+    pub screen_px: f32
+    pub threshold_px: f32
+    pub prev_tress: f32
+}
+
+@deterministic
+pub fn strand_visibility_wanted(q: StrandVisibilityQuery) -> bool {
+    let limit = q.threshold_px * (if q.prev_tress > 0.0f32 { 0.82f32 } else { 1.0f32 })
+    q.strands_enabled && q.high_lod && q.screen_px >= limit && !q.is_tying
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hair Rest Freeze Settings (`01b906f6a`)
+//    Port of `plugins/cloth/src/xpbd/mod.rs::asset_groom_disabled`
+// ---------------------------------------------------------------------------
+
+/// Asset-level hair/cloth simulation toggles (`01b906f6a`).
+@derive(Copy, Eq, Show)
+pub struct HairSimSettings {
+    pub live_groom: Option<bool>
+    pub groom_sim: Option<bool>
+    pub live_cloth: Option<bool>
+    pub is_strands: bool
+    pub has_detail_mesh: bool
+}
+
+/// Returns `true` when asset settings explicitly freeze hair strands at rest (`01b906f6a`).
+@deterministic
+pub fn HairSimSettings.is_groom_disabled(s: HairSimSettings) -> bool {
+    match s.live_groom {
+        .Some(v) => !v
+        .None => match s.groom_sim {
+            .Some(v) => !v
+            .None => false
+        }
+    }
+}
+
+/// Determines whether a hair strand piece should run live XPBD groom simulation (`01b906f6a`).
+/// Returns `false` when disabled, and never falls back to cloth simulation even if `live_cloth == Some(true)`.
+@deterministic
+pub fn HairSimSettings.should_simulate_hair(s: HairSimSettings) -> bool {
+    s.is_strands && !s.is_groom_disabled()
+}
+
+/// Filters false `"too few triangles"` diagnostics on coarse strand placeholder meshes (`01b906f6a`).
+pub fn HairSimSettings.filter_still_reason(s: HairSimSettings, reason: Option<str>) -> Option<str> {
+    match reason {
+        .Some(why) => {
+            if why == "too few triangles" && s.is_strands && s.has_detail_mesh {
+                .None
+            } else {
+                .Some(why.clone())
+            }
+        }
+        .None => .None
+    }
+}

@@ -1,0 +1,186 @@
+/// Coupled dual-capsule front-plane separation for continuous swept cloth collision.
+/// Exact 1:1 `@deterministic` port of `plugins/cloth/src/coupled.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@deterministic
+pub fn coupled_begin(mut world: CollisionWorld, mut panel: Sheet) {
+    let a = world.shapes[1u64]
+    let b = world.shapes[2u64]
+    if a.body.shape != .Capsule || b.body.shape != .Capsule { return }
+    let x = a.body.center.sub(a.before)
+    let y = b.body.center.sub(b.before)
+    let v = x.add(y)
+    if x.dot(y) <= 0.0f32 || v.length_squared() < 1.0e-10f32 { return }
+    let n = v.scale(1.0f32 / vec_len(v))
+    if n.dot(x) <= a.body.half.x || n.dot(y) <= b.body.half.x { return }
+    let far = a.body.half.x + a.body.half.y + b.body.half.x + b.body.half.y
+    let d1 = a.before.sub(b.before).length_squared()
+    let d2 = a.body.center.sub(b.body.center).length_squared()
+    if pe_math.f32_min(d1, d2) > far * far { return }
+    let n0 = pe_math.f32_max(n.dot(a.before), n.dot(b.before))
+    let count = panel.n.to_u64()
+    for i in 0u64..count {
+        if n.dot(panel.x[i]) <= n0 { return }
+    }
+    panel.stats.initial_tests = 2u32 * panel.n
+    let probes: [Motion; 2] = [a, b]
+    for pi in 0u64..2u64 {
+        let probe = probes[pi]
+        let axis = rotate_xyzw(pe_math.Vec3.unit_y(), quat_nlerp(probe.rotation, probe.rotation, 0.0f32))
+        let half = probe.body.half.y
+        let r = probe.body.half.x
+        for i in 0u64..count {
+            let arm = panel.x[i].sub(probe.before)
+            let radial = arm.sub(axis.scale(pe_math.f32_clamp(arm.dot(axis), -half, half)))
+            if radial.length_squared() < r * r {
+                panel.stats.initial_overlaps += 1u32
+                panel.stats.initial_depth = pe_math.f32_max(panel.stats.initial_depth, r - vec_len(radial))
+            }
+        }
+    }
+    for i in 0u64..count {
+        world.initial[i] = panel.x[i]
+    }
+    world.group_normal = n
+}
+
+@deterministic @inline
+priv fn coupled_excluded(a: f32, b: f32, reach: f32) -> u32 {
+    let b0: u32 = if pe_math.f32_min(a, b) > reach { 1u32 } else { 0u32 }
+    let b1: u32 = if pe_math.f32_max(a, b) < -reach { 1u32 } else { 0u32 }
+    b0 | (b1 << 1u32)
+}
+
+@deterministic @inline
+priv fn coupled_slanted(a: f32, b: f32, x: f32, y: f32, t0: f32, t1: f32, pad: f32) -> u32 {
+    let b0: u32 = if pe_math.f32_min(a + x, b + y) > t0 + pad { 1u32 } else { 0u32 }
+    let b1: u32 = if pe_math.f32_min(a - x, b - y) > t1 + pad { 1u32 } else { 0u32 }
+    b0 | (b1 << 1u32)
+}
+
+@deterministic
+priv fn capsule_reach(dir: pe_math.Vec3, first: pe_math.Vec3, last: pe_math.Vec3, mid: pe_math.Vec3, least: f32, half: f32, radius: f32) -> f32 {
+    let a = dir.dot(first)
+    let z = dir.dot(last)
+    let b = 2.0f32 * least * dir.dot(mid) - 0.5f32 * (a + z)
+    let m = pe_math.f32_max(pe_math.f32_max(std.f32.abs(a), std.f32.abs(z)), std.f32.abs(b))
+    pe_math.f32_min(m / least, half) + radius + 1.0e-5f32
+}
+
+@deterministic
+pub fn coupled_finish(
+    mut w: SurfaceWork,
+    mut panel: Sheet,
+    s: Surface,
+    c: PanelFabric,
+    h: f32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut physics: ClothPhysicsWorld,
+) {
+    let n = w.collisions.group_normal
+    let count = panel.n.to_u64()
+    let mask = Vec.filled<u32>(count, 0u32)
+    let needs = Vec.filled<bool>(count, false)
+    for k in 1u64..3u64 {
+        let mot = w.collisions.shapes[k]
+        let body = mot.body
+        let before = mot.before
+        let radius = body.half.x
+        let half = body.half.y
+        let from = quat_nlerp(mot.rotation, mot.rotation, 0.0f32)
+        let to = quat_nlerp(body.q, body.q, 0.0f32)
+        let spine = rotate_xyzw(pe_math.Vec3.unit_y(), from)
+        let tangent = spine.sub(n.scale(n.dot(spine)))
+        let u = if tangent.length_squared() > 1.0e-8f32 {
+            tangent.scale(1.0f32 / vec_len(tangent))
+        } else {
+            let basis = if std.f32.abs(n.x) < 0.8f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+            let tg = n.cross(basis)
+            tg.scale(1.0f32 / vec_len(tg))
+        }
+        let v = n.cross(u)
+        let first = spine.scale(half)
+        let axis = pe_math.Vec3.new(0.0f32, half, 0.0f32)
+        let last = rotate_xyzw(axis, to)
+        let mid = rotate_xyzw(axis, quat_nlerp(from, to, 0.5f32))
+        let dot = from[0u64] * to[0u64] + from[1u64] * to[1u64] + from[2u64] * to[2u64] + from[3u64] * to[3u64]
+        let least = (1.0f32 + pe_math.f32_min(std.f32.abs(dot), 1.0f32)) * 0.5f32
+        let height = capsule_reach(n, first, last, mid, least, half, radius)
+        let side = capsule_reach(v, first, last, mid, least, half, radius)
+        let cap = half + radius + 1.0e-5f32
+        let flank0 = capsule_reach(n.scale(0.8f32).add(v.scale(0.6f32)), first, last, mid, least, half, radius)
+        let flank1 = capsule_reach(n.scale(0.8f32).sub(v.scale(0.6f32)), first, last, mid, least, half, radius)
+        let tip0 = capsule_reach(n.scale(0.6f32).add(u.scale(0.8f32)), first, last, mid, least, half, radius)
+        let tip1 = capsule_reach(n.scale(0.6f32).sub(u.scale(0.8f32)), first, last, mid, least, half, radius)
+        let candidates: u32 = 0u32
+        for i in 0u64..count {
+            let a = w.collisions.initial[i].sub(before)
+            let b = w.x[i].sub(body.center)
+            let pad = w.materials[i][1u64]
+            let av = a.dot(v); let bv = b.dot(v)
+            let au = a.dot(u); let bu = b.dot(u)
+            let an = a.dot(n); let bn = b.dot(n)
+            let flag = coupled_excluded(av, bv, side + pad)
+                | (coupled_excluded(au, bu, cap + pad) << 2u32)
+                | (coupled_slanted(an * 0.8f32, bn * 0.8f32, av * 0.6f32, bv * 0.6f32, flank0, flank1, pad) << 5u32)
+                | (coupled_slanted(an * 0.6f32, bn * 0.6f32, au * 0.8f32, bu * 0.8f32, tip0, tip1, pad) << 7u32)
+            let pbit: u32 = if !w.collisions.paired[i] { 16u32 } else { 0u32 }
+            mask[i] = flag | pbit
+            needs[i] = false
+            if bn < height + pad { candidates += 1u32 }
+        }
+        if candidates == 0u32 { continue }
+        panel.stats.checks += s.triangles
+        for f in 0u64..s.triangles.to_u64() {
+            let i = s.faces[f * 3u64].to_u64()
+            let j = s.faces[f * 3u64 + 1u64].to_u64()
+            let l = s.faces[f * 3u64 + 2u64].to_u64()
+            if (mask[i] & mask[j] & mask[l]) == 0u32 {
+                needs[i] = true
+                needs[j] = true
+                needs[l] = true
+            }
+        }
+        let support_id = c.support_at(k - 1u64)
+        let feedback = s.return_impulse > 0.0f32 && panel.authority && match support_id {
+            .Some(sid) => surface_authorized(panel.owner, sid, records, physics)
+            .None => false
+        }
+        let reaction: f32 = 0.0f32
+        let mass: f32 = 0.0f32
+        for i in 0u64..count {
+            if !needs[i] { continue }
+            let arm = w.x[i].sub(body.center)
+            let depth = height + w.materials[i][1u64] - n.dot(arm)
+            if depth <= 2.0e-5f32 { continue }
+            if w.inverse[i] == 0.0f32 {
+                panel.stats.residual = pe_math.f32_max(panel.stats.residual, depth)
+                continue
+            }
+            let hit = Contact {
+                normal: n
+                depth
+                motion: body.linear.add(body.angular.cross(arm))
+            }
+            if !collision_record(mut w, mut panel, i, hit) { break }
+            panel.stats.coupled_hits += 1u32
+            panel.stats.sweeps += 1u32
+            w.x[i] = w.x[i].add(n.scale(depth))
+            if feedback {
+                let m = panel.masses[i]
+                mass += m
+                reaction += m * (depth / h)
+            }
+        }
+        if feedback && mass > 0.0f32 {
+            if support_id is .Some(sid) {
+                if physics.body(sid) is .Some(rigid) {
+                    let bm = rigid.mass
+                    let delta = vec_limit(n.scale(-reaction * s.return_impulse * bm / (bm + mass)), 150.0f32)
+                    let _ = physics.apply(sid, .Impulse { v: delta.to_array() })
+                }
+            }
+        }
+        if panel.stats.exhausted != 0u32 { break }
+    }
+}

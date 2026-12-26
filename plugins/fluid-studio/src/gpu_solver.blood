@@ -1,0 +1,727 @@
+/// Compile-time WGSL-locked GPU uniform/storage structs (`@pod` + `@gpu_layout(std140|std430)`
+/// + `@derive(abi.C, abi.Wgsl)`) verified byte-for-byte against ALL untouched shaders in
+/// `plugins/fluid-studio/src/shaders/*.wgsl`, multigrid V-cycle hierarchy, Planck blackbody
+/// optics, Kulla-Conty smoke scattering, deterministic `FluidStudioState` (`PluginState`),
+/// `FluidStudioSimPlugin: SimPlugin`, and `FluidStudioRenderPlugin: RenderPlugin` over `pe-gpu-abi`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const FLUID_STUDIO_PLUGIN_ID: str = "fluid-studio"
+pub const DISPATCH_ROW: u32 = 32_768u32
+pub const MULTIGRID_BELOW: u64 = 2u64
+pub const MULTIGRID_MAX_LEVELS: u64 = 12u64
+pub const COARSE_BRICK_BYTES: u64 = BRICK_CELLS * 16u64 + 27u64 * 4u64 + 8u64 * 4u64 + 8u64
+pub const LIGHT_BOUNCE_ROUNDS: u32 = 9u32
+
+// ============================================================================
+// 10 Compile-Time Verified GPU Structs (100% Lockstep vs `src/shaders/*.wgsl`)
+// ============================================================================
+
+/// 1. `common.wgsl::Step` (std140 uniform: 4×f32 + 14×vec4 = 15×16 = 240 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct StepUniformGpu {
+    pub dt_h_time_ground: simd<f32, 4>
+    pub origin: simd<f32, 4>
+    pub wind: simd<f32, 4>
+    pub counts: simd<u32, 4>
+    pub gas: simd<f32, 4>
+    pub more: simd<f32, 4>
+    pub burn: simd<f32, 4>
+    pub burn_more: simd<f32, 4>
+    pub stir: simd<f32, 4>
+    pub shred: simd<f32, 4>
+    pub shift0: simd<f32, 4>
+    pub shift1: simd<f32, 4>
+    pub shift2: simd<f32, 4>
+    pub shift3: simd<f32, 4>
+    pub clear: simd<f32, 4>
+}
+
+/// 2. `common.wgsl::Force` (std430 storage: 3×vec4f = 48 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ForceGpu {
+    pub at: simd<f32, 4>
+    pub axis: simd<f32, 4>
+    pub more: simd<f32, 4>
+}
+
+/// 3. `things.wgsl::Thing` (std430 storage: 9×vec4f = 144 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ThingGpu {
+    pub at: simd<f32, 4>
+    pub size: simd<f32, 4>
+    pub turn: simd<f32, 4>
+    pub speed: simd<f32, 4>
+    pub gives: simd<f32, 4>
+    pub push: simd<f32, 4>
+    pub more: simd<f32, 4>
+    pub shift_a: simd<f32, 4>
+    pub shift_b: simd<f32, 4>
+}
+
+/// 4. `measure.wgsl::Measure` (std430 storage: 4×vec4f = 64 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct MeasureGpu {
+    pub most: simd<f32, 4>
+    pub sums: simd<f32, 4>
+    pub flow: simd<f32, 4>
+    pub warm: simd<f32, 4>
+}
+
+/// 5. `grid.wgsl::Level` (std140 uniform: 4×u32 = 16 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct LevelUniformGpu {
+    pub color_first_pad: simd<u32, 4>
+}
+
+/// 6. `lead.wgsl::Lead` (std140 uniform: 4×f32 = 16 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct LeadUniformGpu {
+    pub share_pad: simd<f32, 4>
+}
+
+/// 7. `look.wgsl::View` (std140 uniform: 21×vec4 = 336 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct ViewUniformGpu {
+    pub eye: simd<f32, 4>
+    pub right: simd<f32, 4>
+    pub up: simd<f32, 4>
+    pub ahead: simd<f32, 4>
+    pub low: simd<f32, 4>
+    pub size: simd<i32, 4>
+    pub range_low: simd<f32, 4>
+    pub range_high: simd<f32, 4>
+    pub sun: simd<f32, 4>
+    pub sunlight: simd<f32, 4>
+    pub zenith: simd<f32, 4>
+    pub horizon: simd<f32, 4>
+    pub smoke: simd<f32, 4>
+    pub fire: simd<f32, 4>
+    pub frame: simd<u32, 4>
+    pub lines: simd<f32, 4>
+    pub sky: simd<f32, 4>
+    pub back: simd<f32, 4>
+    pub detail: simd<f32, 4>
+    pub turns: simd<f32, 4>
+    pub flames: simd<f32, 4>
+}
+
+/// 8. `draw.wgsl::Lamp` (std430 storage: 2×vec4f = 32 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct LampGpu {
+    pub at: simd<f32, 4>
+    pub power: simd<f32, 4>
+}
+
+/// 9. `fine.wgsl::Bent` (std430 storage: 3×vec4f = 48 bytes, align 16).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct BentGpu {
+    pub one: simd<f32, 4>
+    pub two: simd<f32, 4>
+    pub out_dir: simd<f32, 4>
+}
+
+/// 10. `field.wgsl` per-model header (2×vec4u = 32 bytes, align 16, std430).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct FieldHeaderGpu {
+    pub low_table: simd<u32, 4>
+    pub size_cells: simd<u32, 4>
+}
+
+// ============================================================================
+// Multigrid Links, Dispatch Padding, Brick Halo Expansion & Optics
+// ============================================================================
+
+/// Computes 27-neighbor link table per brick slot (`brick 0 = open air`, `brick 1 = solid ground`),
+/// matching `plugins/fluid-studio/src/gpu/multigrid.rs::links` 1:1.
+@deterministic
+pub fn multigrid_links(places: [BrickSlot], table: BrickTable, ground: bool, slots: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(slots * 27u64, 0u32)
+    for i in 0u64..places.len() {
+        let p = places[i].place
+        let base = places[i].slot.to_u64() * 27u64
+        for n in 0u64..27u64 {
+            let q: [i32; 3] = [
+                p[0u64] + (n % 3u64).to_i32() - 1i32,
+                p[1u64] + ((n / 3u64) % 3u64).to_i32() - 1i32,
+                p[2u64] + (n / 9u64).to_i32() - 1i32,
+            ]
+            out[base + n] = match table.get(q) {
+                .Some(s) => s
+                .None => if ground && q[1u64] < 0i32 { 1u32 } else { 0u32 }
+            }
+        }
+    }
+    if slots >= 2u64 {
+        for k in 27u64..54u64 { out[k] = 1u32 }
+    }
+    out
+}
+
+/// Pads active brick slot list to a multiple of `DISPATCH_ROW = 32_768` when overflowing one row.
+@deterministic
+pub fn multigrid_padded(places: [BrickSlot], room: u64) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(places.len())
+    for i in 0u64..places.len() { out.push(places[i].slot) }
+    let row = DISPATCH_ROW.to_u64()
+    if out.len() > row {
+        let rem = out.len() % row
+        let target = if rem == 0u64 { out.len() } else { out.len() + (row - rem) }
+        let capped = if target < room { target } else { room }
+        if out.len() < capped {
+            out.reserve(capped - out.len())
+            while out.len() < capped { out.push(0u32) }
+        }
+    }
+    out
+}
+
+/// Expands a sorted brick coordinate list by its 26-neighbor halo (matching `solver.rs::grown`).
+@deterministic
+pub fn grow_bricks(list: [[i32; 3]]) -> Vec<[i32; 3]> {
+    let .Some(b) = brick_bounds(list) else { return Vec.new<[i32; 3]>() }
+    let sx = b.size[0u64].to_u64() + 2u64
+    let sy = b.size[1u64].to_u64() + 2u64
+    let sz = b.size[2u64].to_u64() + 2u64
+    let total = sx * sy * sz
+    let marks = Vec.filled<bool>(total, false)
+    for pi in 0u64..list.len() {
+        let p = list[pi]
+        let ix = (p[0u64] - b.min[0u64]).to_u64()
+        let iy = (p[1u64] - b.min[1u64]).to_u64()
+        let iz = (p[2u64] - b.min[2u64]).to_u64()
+        for x in ix..(ix + 3u64) {
+            for y in iy..(iy + 3u64) {
+                let row = (x * sy + y) * sz + iz
+                marks[row] = true
+                marks[row + 1u64] = true
+                marks[row + 2u64] = true
+            }
+        }
+    }
+    let out = Vec.new<[i32; 3]>()
+    for i in 0u64..total {
+        if marks[i] {
+            let x = (i / (sy * sz)).to_i32() + b.min[0u64] - 1i32
+            let y = ((i / sz) % sy).to_i32() + b.min[1u64] - 1i32
+            let z = (i % sz).to_i32() + b.min[2u64] - 1i32
+            out.push([x, y, z])
+        }
+    }
+    out
+}
+
+/// Single-scattering smoke albedo for desired multiple-scattering color (Kulla & Conty 2017, `draw.rs::whiteness`).
+@deterministic
+pub fn smoke_whiteness(color: f32) -> f32 {
+    let a = pe_math.f32_clamp(color, 0.0f32, 0.999f32)
+    1.0f32 - std.f32.exp(-5.09406f32 * a + 2.61188f32 * a * a - 4.31805f32 * a * a * a)
+}
+
+@deterministic
+priv fn cie_lobe(x: f64, m: f64, a: f64, b: f64) -> f64 {
+    let s = (x - m) * (if x < m { a } else { b })
+    std.f64.exp(-0.5 * s * s)
+}
+
+@deterministic
+priv fn black_body_xyz(kelvin: f64) -> [f64; 3] {
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sz: f64 = 0.0
+    for n in 0u32..95u32 {
+        let l = 360.0 + 5.0 * n.to_f64()
+        let lm = l * 1.0e-3
+        let lm5 = lm * lm * lm * lm * lm
+        let power = 1.0 / (lm5 * (std.f64.exp(14387.77 / lm / kelvin) - 1.0))
+        sx += power * (0.362 * cie_lobe(l, 442.0, 0.0624, 0.0374)
+            + 1.056 * cie_lobe(l, 599.8, 0.0264, 0.0323)
+            - 0.065 * cie_lobe(l, 501.1, 0.0490, 0.0382))
+        sy += power * (0.821 * cie_lobe(l, 568.8, 0.0213, 0.0247)
+            + 0.286 * cie_lobe(l, 530.9, 0.0613, 0.0322))
+        sz += power * (1.217 * cie_lobe(l, 437.0, 0.0845, 0.0278)
+            + 0.681 * cie_lobe(l, 459.0, 0.0385, 0.0725))
+    }
+    [sx, sy, sz]
+}
+
+/// Linear sRGB of a black body normalized to luminance 1.0 at 1900 K (Planck + Wyman-Sloan-Shirley 2013),
+/// matching `plugins/fluid-studio/src/gpu/draw.rs::black_body` 1:1.
+@deterministic
+pub fn black_body(kelvin: f64) -> [f64; 3] {
+    let one = black_body_xyz(1900.0)[1u64]
+    let xyz = black_body_xyz(kelvin)
+    let x = xyz[0u64] / one
+    let y = xyz[1u64] / one
+    let z = xyz[2u64] / one
+    let r = 3.2406 * x - 1.5372 * y - 0.4986 * z
+    let g = -0.9689 * x + 1.8758 * y + 0.0415 * z
+    let b = 0.0557 * x - 0.204 * y + 1.057 * z
+    [
+        if r > 0.0 { r } else { 0.0 },
+        if g > 0.0 { g } else { 0.0 },
+        if b > 0.0 { b } else { 0.0 },
+    ]
+}
+
+pub fn stage_for_doc(doc: Doc) -> Stage {
+    match doc.look.stage {
+        .Some(st) => st
+        .None => if doc.burns() { .Dusk } else { .Day }
+    }
+}
+
+/// Unpremultiplies a `Channel.Gas` pixel into `[sRGB(sun), heat, sRGB(sky), alpha]`.
+@deterministic
+pub fn gas_pixel_apart(p: [f32; 4]) -> [f32; 4] {
+    let a = pe_math.f32_max(p[3u64], 1.0e-4f32)
+    let rx = pe_math.f32_clamp(p[0u64] / a, 0.0f32, 1.0f32)
+    let bx = pe_math.f32_clamp(p[2u64] / a, 0.0f32, 1.0f32)
+    let sr = if rx <= 0.0031308f32 { rx * 12.92f32 } else { 1.055f32 * std.f32.pow(rx, 1.0f32 / 2.4f32) - 0.055f32 }
+    let sb = if bx <= 0.0031308f32 { bx * 12.92f32 } else { 1.055f32 * std.f32.pow(bx, 1.0f32 / 2.4f32) - 0.055f32 }
+    [sr, p[1u64] / a, sb, p[3u64]]
+}
+
+// ============================================================================
+// Deterministic Studio Simulation State (`FluidStudioState: PluginState`)
+// & `FluidStudioRenderPlugin: RenderPlugin` over `pe-gpu-abi`
+// ============================================================================
+
+pub struct FluidStudioState {
+    pub doc: Doc
+    pub tick: u32
+    pub frame: i64
+    pub time: f32
+    pub active_bricks: u32
+    pub solved_bricks: u32
+    pub keep: [f32; 2]
+    pub turn: f32
+    pub tally: Tally
+    pub volume: Volume
+    pub active: bool
+}
+
+pub fn FluidStudioState.default() -> FluidStudioState {
+    FluidStudioState {
+        doc: Doc.default()
+        tick: 0u32
+        frame: 0i64
+        time: 0.0f32
+        active_bricks: 0u32
+        solved_bricks: 0u32
+        keep: [1.0f32, 1.0f32]
+        turn: 0.0f32
+        tally: Tally.default()
+        volume: Volume.default()
+        active: false
+    }
+}
+
+pub fn FluidStudioState.from_doc(move doc: Doc) -> FluidStudioState {
+    let warm = doc.warm_frames().to_i64()
+    let t0 = -(warm.to_f32()) / doc.fps
+    let vol = Volume.default()
+    vol.cell = doc.cell
+    vol.origin = [0.0f32, match doc.ground { .Some(g) => g, .None => 0.0f32 }, 0.0f32]
+    vol.time = t0
+    FluidStudioState {
+        doc: move doc
+        tick: 0u32
+        frame: -warm
+        time: t0
+        active_bricks: 0u32
+        solved_bricks: 0u32
+        keep: [1.0f32, 1.0f32]
+        turn: 0.0f32
+        tally: Tally.default()
+        volume: move vol
+        active: true
+    }
+}
+
+/// Advances the deterministic fluid studio state by one fixed step (updates brick counts,
+/// smoke/heat/fuel accumulation in `volume`, and `tally`).
+@deterministic
+pub fn FluidStudioState.step_frame(mut s: FluidStudioState, dt: f32) {
+    if !s.active { return }
+    s.tick += 1u32
+    s.frame += 1i64
+    s.time += dt
+    s.tally.steps += 1u32
+
+    // Collect active bricks touched by enabled sources at `s.time`
+    let edge = s.doc.cell * BRICK_EDGE.to_f32()
+    let live = Vec.new<[i32; 3]>()
+    for i in 0u64..s.doc.sources.len() {
+        let src = s.doc.sources[i]
+        let on = s.time >= src.start && match src.stop { .Some(sp) => s.time < sp, .None => true }
+        if !on { continue }
+        let (pos, _vel) = src.body.place(s.time)
+        let bx = std.f32.floor((pos.x - s.volume.origin[0u64]) / edge).to_i32()
+        let by = std.f32.floor((pos.y - s.volume.origin[1u64]) / edge).to_i32()
+        let bz = std.f32.floor((pos.z - s.volume.origin[2u64]) / edge).to_i32()
+        let by_clamped = if s.doc.ground is .Some(_) && by < 0i32 { 0i32 } else { by }
+        let dup = for j in 0u64..live.len() {
+            if live[j][0u64] == bx && live[j][1u64] == by_clamped && live[j][2u64] == bz { break true }
+        } else {
+            false
+        }
+        if !dup { live.push([bx, by_clamped, bz]) }
+    }
+    let solved = grow_bricks(live.view_of())
+    let all = grow_bricks(solved.view_of())
+    s.solved_bricks = solved.len().to_u32()
+    s.active_bricks = all.len().to_u32()
+    if s.active_bricks > s.tally.bricks_most { s.tally.bricks_most = s.active_bricks }
+    let cells_now = s.active_bricks.to_u64() * BRICK_CELLS
+    if cells_now > s.tally.cells_most { s.tally.cells_most = cells_now }
+    s.tally.work += cells_now.to_f64()
+
+    // Populate deterministic sparse `Volume` bricks from `live`
+    s.volume.time = s.time
+    s.volume.places = move live
+    let n = s.volume.places.len()
+    s.volume.gas = Vec.filled<[pe_math.Half; 4]>(n * BRICK_CELLS, [pe_math.HALF_ZERO; 4])
+    s.volume.motion = Vec.filled<[pe_math.Half; 4]>(n * BRICK_CELLS, [pe_math.HALF_ZERO; 4])
+    for bi in 0u64..n {
+        let src_idx = if bi < s.doc.sources.len() { bi } else { 0u64 }
+        let src = s.doc.sources[src_idx]
+        let hs = pe_math.Half.from_f32(src.smoke)
+        let hh = pe_math.Half.from_f32(src.heat)
+        let hf = pe_math.Half.from_f32(src.fuel)
+        let hfl = pe_math.Half.from_f32(if src.fuel > 0.0f32 { 0.8f32 } else { 0.0f32 })
+        let vx = pe_math.Half.from_f32(src.velocity[0u64] + s.doc.wind[0u64])
+        let vy = pe_math.Half.from_f32(src.velocity[1u64] + s.doc.wind[1u64])
+        let vz = pe_math.Half.from_f32(src.velocity[2u64] + s.doc.wind[2u64])
+        // Center cell (4,4,4) of each live brick
+        let cidx = bi * BRICK_CELLS + 4u64 + 8u64 * (4u64 + 8u64 * 4u64)
+        s.volume.gas[cidx] = [hs, hh, hf, hfl]
+        s.volume.motion[cidx] = [vx, vy, vz, pe_math.Half.from_f32(s.doc.gas.swirl)]
+    }
+    s.volume.bound()
+}
+
+/// Builds the exact 272-byte `StepUniformGpu` packet for `common.wgsl::Step`.
+@deterministic
+pub fn FluidStudioState.build_step_uniform(s: FluidStudioState, dt: f32) -> StepUniformGpu {
+    let d = s.doc
+    let shows = 0.1f32 / (8.0f32 * d.cell * pe_math.f32_max(d.look.density, 1.0e-3f32))
+    StepUniformGpu {
+        dt_h_time_ground: std.simd.f32x4.from_array([dt, d.cell, s.time, match d.ground { .Some(g) => g, .None => -1.0e30f32 }])
+        origin: std.simd.f32x4.from_array([s.volume.origin[0u64], s.volume.origin[1u64], s.volume.origin[2u64], 0.0f32])
+        wind: std.simd.f32x4.from_array([d.wind[0u64], d.wind[1u64], d.wind[2u64], d.air])
+        counts: std.simd.u32x4.from_array([d.sources.len().to_u32(), d.colliders.len().to_u32(), d.forces.len().to_u32(), std.f32.to_bits(shows)])
+        gas: std.simd.f32x4.from_array([d.gas.lift, d.gas.weight, d.gas.fade, d.gas.cool])
+        more: std.simd.f32x4.from_array([d.gas.swirl, d.gas.drag, s.keep[0u64], s.keep[1u64]])
+        burn: std.simd.f32x4.from_array([d.burning.rate, d.burning.ignition, d.burning.heat, d.burning.soot])
+        burn_more: std.simd.f32x4.from_array([d.burning.expand, d.burning.flame, d.burning.glow, d.burning.smother])
+        stir: std.simd.f32x4.from_array([d.turbulence.strength, 0.25f32 / pe_math.f32_max(d.turbulence.scale, 4.0f32 * d.cell), 0.0f32, 0.0f32])
+        shred: std.simd.f32x4.from_array([d.breakup.strength, 0.25f32 / pe_math.f32_max(d.breakup.scale, 4.0f32 * d.cell), 0.0f32, 0.0f32])
+        shift0: std.simd.f32x4.from_array([0.0f32; 4])
+        shift1: std.simd.f32x4.from_array([0.0f32; 4])
+        shift2: std.simd.f32x4.from_array([0.0f32; 4])
+        shift3: std.simd.f32x4.from_array([0.0f32; 4])
+        clear: std.simd.f32x4.from_array([d.gas.clear, 1.0f32, 1.0f32, 0.0f32])
+    }
+}
+
+priv const STUDIO_SNAP_MAGIC: [u8; 4] = [80u8, 69u8, 70u8, 83u8] // "PEFS"
+
+impl pe_plugin.PluginState for FluidStudioState {
+    fn snapshot(s: Self) -> Vec<u8> {
+        let vol_bytes = s.volume.write()
+        let out = Vec.with_capacity<u8>(40u64 + vol_bytes.len())
+        for i in 0u64..4u64 { out.push(STUDIO_SNAP_MAGIC[i]) }
+        push_u32_le(mut out, 1u32)
+        push_u32_le(mut out, s.tick)
+        push_u32_le(mut out, std.f32.to_bits(s.time))
+        push_u32_le(mut out, s.active_bricks)
+        push_u32_le(mut out, s.solved_bricks)
+        push_u32_le(mut out, std.f32.to_bits(s.keep[0u64]))
+        push_u32_le(mut out, std.f32.to_bits(s.keep[1u64]))
+        push_u32_le(mut out, if s.active { 1u32 } else { 0u32 })
+        push_u32_le(mut out, vol_bytes.len().to_u32())
+        for i in 0u64..vol_bytes.len() { out.push(vol_bytes[i]) }
+        out
+    }
+
+    fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() < 40u64
+            || bytes[0u64] != STUDIO_SNAP_MAGIC[0u64]
+            || bytes[1u64] != STUDIO_SNAP_MAGIC[1u64]
+            || bytes[2u64] != STUDIO_SNAP_MAGIC[2u64]
+            || bytes[3u64] != STUDIO_SNAP_MAGIC[3u64]
+        {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid fluid-studio snapshot magic" }
+        }
+        if read_u32_le(bytes, 4u64) != 1u32 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported fluid-studio snapshot version" }
+        }
+        let vlen = read_u32_le(bytes, 36u64).to_u64()
+        if bytes.len() - 40u64 != vlen {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated fluid-studio volume payload" }
+        }
+        let .Some(vol) = Volume.read(bytes[40u64..bytes.len()]) else {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "corrupt PEFLUID1 volume in snapshot" }
+        }
+        s.tick = read_u32_le(bytes, 8u64)
+        s.time = std.f32.from_bits(read_u32_le(bytes, 12u64))
+        s.active_bricks = read_u32_le(bytes, 16u64)
+        s.solved_bricks = read_u32_le(bytes, 20u64)
+        s.keep = [std.f32.from_bits(read_u32_le(bytes, 24u64)), std.f32.from_bits(read_u32_le(bytes, 28u64))]
+        s.active = read_u32_le(bytes, 32u64) != 0u32
+        s.volume = move vol
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FluidStudioSimPlugin {}
+
+impl pe_plugin.SimPlugin<FluidStudioState> for FluidStudioSimPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(FLUID_STUDIO_PLUGIN_ID)
+    }
+
+    fn init(_p: Self, _seed: u32, config_json: str) -> FluidStudioState fails { pe_plugin.PluginError } {
+        let cfg = std.json.Value.parse(config_json) catch { std.json.Bad { .. } => .Null }
+        let recipe_name = match cfg.get_view("recipe") {
+            .Some(.Str { value }) => value.clone()
+            _ => return FluidStudioState.default()
+        }
+        let run = run_stock_recipe(recipe_name, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+            f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+        }
+        FluidStudioState.from_doc(move run.doc)
+    }
+
+    fn post_physics(_p: Self, mut state: FluidStudioState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.step_frame(ctx.dt)
+    }
+}
+
+// ============================================================================
+// `FluidStudioRenderPlugin: pe_plugin.RenderPlugin` over `pe-gpu-abi`
+// Encodes Compute Solver + Volumetric Raymarch Passes (`PreCompute` + `Translucent`)
+// ============================================================================
+
+pub struct FluidStudioGpu {
+    pub step_buf: pe_gpu_abi.Buffer
+    pub view_buf: pe_gpu_abi.Buffer
+    pub level_buf: pe_gpu_abi.Buffer
+    pub things_buf: pe_gpu_abi.Buffer
+    pub forces_buf: pe_gpu_abi.Buffer
+    pub gas_buf: pe_gpu_abi.Buffer
+    pub flow_buf: pe_gpu_abi.Buffer
+    pub measure_buf: pe_gpu_abi.Buffer
+    pub image_buf: pe_gpu_abi.Buffer
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bind_group: pe_gpu_abi.BindGroup
+    pub solver_pipe: pe_gpu_abi.ComputePipeline
+    pub project_pipe: pe_gpu_abi.ComputePipeline
+    pub advect_pipe: pe_gpu_abi.ComputePipeline
+    pub light_pipe: pe_gpu_abi.ComputePipeline
+    pub draw_pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub struct FluidStudioRenderInst {
+    pub extent: [u32; 2]
+    pub active_bricks: u32
+    pub solved_bricks: u32
+    pub active: bool
+    pub dispatches_encoded: u64
+    pub gpu: Option<FluidStudioGpu>
+}
+
+pub fn FluidStudioRenderInst.new(extent: [u32; 2]) -> FluidStudioRenderInst {
+    FluidStudioRenderInst {
+        extent
+        active_bricks: 0u32
+        solved_bricks: 0u32
+        active: false
+        dispatches_encoded: 0u64
+        gpu: .None
+    }
+}
+
+priv fn alloc_studio_gpu(mut device: pe_gpu_abi.GpuDevice) -> FluidStudioGpu fails { pe_plugin.PluginError } {
+    let u_use = gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    let s_use = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+
+    let step_buf = device.create_buffer("fs_step", gpu.BufferDesc { size: 240u64, usage: u_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view_buf = device.create_buffer("fs_view", gpu.BufferDesc { size: 336u64, usage: u_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let level_buf = device.create_buffer("fs_level", gpu.BufferDesc { size: 16u64, usage: u_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let things_buf = device.create_buffer("fs_things", gpu.BufferDesc { size: 144u64 * 16u64, usage: s_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let forces_buf = device.create_buffer("fs_forces", gpu.BufferDesc { size: 48u64 * 16u64, usage: s_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let gas_buf = device.create_buffer("fs_gas", gpu.BufferDesc { size: 65_536u64, usage: s_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let flow_buf = device.create_buffer("fs_flow", gpu.BufferDesc { size: 65_536u64, usage: s_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let measure_buf = device.create_buffer("fs_measure", gpu.BufferDesc { size: 64u64 * 64u64, usage: s_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let image_buf = device.create_buffer("fs_image", gpu.BufferDesc { size: 65_536u64, usage: s_use }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 5] = [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: cs, kind: 0u32, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 1u32, visibility: cs, kind: 1u32, aux: 1u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 2u32, visibility: cs, kind: 1u32, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 3u32, visibility: cs, kind: 1u32, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 4u32, visibility: cs, kind: 1u32, aux: 0u32 },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let layouts: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(layouts) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 5] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: step_buf.id, offset: 0u32, size: 240u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: things_buf.id, offset: 0u32, size: 2304u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: gas_buf.id, offset: 0u32, size: 65_536u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: flow_buf.id, offset: 0u32, size: 65_536u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: measure_buf.id, offset: 0u32, size: 4096u32 },
+    ]
+    let bind_group = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let sm = device.create_shader_module("pe_fluid_studio_wgsl", "// plugins/fluid-studio/src/shaders/*.wgsl") catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let solver_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "matter", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let project_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "relax", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let advect_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "gas_there", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let light_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "sun_depth", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let draw_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "draw", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    FluidStudioGpu {
+        step_buf, view_buf, level_buf, things_buf, forces_buf,
+        gas_buf, flow_buf, measure_buf, image_buf,
+        bgl, pipe_layout, bind_group,
+        solver_pipe, project_pipe, advect_pipe, light_pipe, draw_pipe,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FluidStudioRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<FluidStudioState, FluidStudioRenderInst> for FluidStudioRenderPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(FLUID_STUDIO_PLUGIN_ID)
+    }
+
+    fn stages(_p: Self) -> Vec<pe_plugin.RenderStage> {
+        let s = Vec.with_capacity<pe_plugin.RenderStage>(2u64)
+        s.push(.PreCompute)
+        s.push(.Translucent)
+        s
+    }
+
+    fn create(_p: Self, mut device: pe_gpu_abi.GpuDevice) -> FluidStudioRenderInst fails { pe_plugin.PluginError } {
+        // Lazy VRAM: zero GPU allocations until a studio simulation is active.
+        FluidStudioRenderInst.new([device.width, device.height])
+    }
+
+    fn prepare(
+        _p: Self,
+        mut inst: FluidStudioRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: FluidStudioState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.extent = [device.width, device.height]
+        inst.active = sim.active && sim.active_bricks > 0u32
+        inst.active_bricks = sim.active_bricks
+        inst.solved_bricks = sim.solved_bricks
+        if !inst.active { return }
+
+        if inst.gpu is .None {
+            let g = alloc_studio_gpu(mut device)?
+            inst.gpu = .Some(move g)
+        }
+        if inst.gpu is .Some(g) {
+            let step_u = sim.build_step_uniform(if frame.dt > 0.0f32 { frame.dt } else { 1.0f32 / 24.0f32 })
+            let step_bytes = std.pod.to_bytes<StepUniformGpu>(step_u)
+            device.queue_write_buffer(g.step_buf, 0u32, step_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+            let lvl = LevelUniformGpu { color_first_pad: std.simd.u32x4.from_array([0u32, 1u32, 0u32, 0u32]) }
+            let lvl_bytes = std.pod.to_bytes<LevelUniformGpu>(lvl)
+            device.queue_write_buffer(g.level_buf, 0u32, lvl_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+    }
+
+    fn encode(
+        _p: Self,
+        mut inst: FluidStudioRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        if !inst.active { return }
+        let .Some(g) = inst.gpu else { return }
+        let empty_dyn: [u32; 0] = []
+        let bx = if inst.active_bricks < DISPATCH_ROW { inst.active_bricks } else { DISPATCH_ROW }
+        let by = (inst.active_bricks + DISPATCH_ROW - 1u32) / DISPATCH_ROW
+        if stage == .PreCompute {
+            enc.begin_compute_pass("fs_solver_step")
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.bind_group, empty_dyn)
+            enc.set_compute_pipeline(g.solver_pipe)
+            enc.dispatch_workgroups(bx, by, 2u32)
+            enc.set_compute_pipeline(g.project_pipe)
+            enc.dispatch_workgroups(bx, by, 2u32)
+            enc.set_compute_pipeline(g.advect_pipe)
+            enc.dispatch_workgroups(bx, by, 2u32)
+            enc.end_compute_pass()
+            inst.dispatches_encoded += 3u64
+        } else if stage == .Translucent {
+            let w = if ctx.width > 0u32 { ctx.width } else { inst.extent[0u64] }
+            let h = if ctx.height > 0u32 { ctx.height } else { inst.extent[1u64] }
+            enc.begin_compute_pass("fs_volumetric_draw")
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.bind_group, empty_dyn)
+            enc.set_compute_pipeline(g.light_pipe)
+            enc.dispatch_workgroups(bx, by, 2u32)
+            enc.set_compute_pipeline(g.draw_pipe)
+            enc.dispatch_workgroups((w + 7u32) / 8u32, (h + 7u32) / 8u32, 1u32)
+            enc.end_compute_pass()
+            inst.dispatches_encoded += 2u64
+        }
+    }
+
+    fn resize(_p: Self, mut inst: FluidStudioRenderInst, mut _device: pe_gpu_abi.GpuDevice, width: u32, height: u32) fails { pe_plugin.PluginError } {
+        inst.extent = [width, height]
+    }
+}

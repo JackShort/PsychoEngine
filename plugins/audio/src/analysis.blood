@@ -1,0 +1,446 @@
+/// Deterministic ITU-R BS.1770 K-weighted LUFS loudness, stereo-packed 4096-pt
+/// radix-2 FFT spectrogram & spectral features, loop-seam measurement, and A/B delta.
+/// 1:1 port of `plugins/audio/src/analysis.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const ANALYSIS_FFT: u64 = 4096u64
+priv const ANALYSIS_HOP: u64 = 512u64
+priv const ANALYSIS_MAX_WINDOWS: u64 = 96u64
+priv const LOUD_STEP: u64 = 4800u64 // RATE / 10
+
+@deterministic
+priv fn power_db(power: f64) -> Option<f64> {
+    if power > 0.0 { .Some(10.0 * std.f64.log10(power)) } else { .None }
+}
+
+@deterministic
+priv fn lufs_units(v: f64) -> f64 {
+    10.0 * std.f64.log10(v) - 0.691
+}
+
+priv struct LoudnessMeter {
+    shelf: Biquad
+    highpass: Biquad
+    sum: f64
+    pending: f64
+    count: u64
+    hops: Vec<f64>
+}
+
+@deterministic
+priv fn LoudnessMeter.new() -> LoudnessMeter {
+    LoudnessMeter {
+        shelf: Biquad.new(
+            [1.53512485958697, -2.69169618940638, 1.19839281085285],
+            [-1.69065929318241, 0.73248077421585],
+        ),
+        highpass: Biquad.new([1.0, -2.0, 1.0], [-1.99004745483398, 0.99007225036621]),
+        sum: 0.0,
+        pending: 0.0,
+        count: 0u64,
+        hops: Vec.new<f64>(),
+    }
+}
+
+@deterministic
+priv fn LoudnessMeter.observe(mut lm: LoudnessMeter, f: [f64; 2]) {
+    let s1 = lm.shelf.tick(f)
+    let ab = lm.highpass.tick(s1)
+    let a = ab[0u64]
+    let b = ab[1u64]
+    lm.pending = lm.pending + (a * a + b * b)
+    lm.count += 1u64
+    if (lm.count % LOUD_STEP) == 0u64 {
+        lm.hops.push(lm.pending)
+        lm.sum = lm.sum + lm.pending
+        lm.pending = 0.0
+    }
+}
+
+@deterministic
+priv fn LoudnessMeter.report(lm: LoudnessMeter) -> std.json.Value {
+    let ungated = (lm.sum + lm.pending) / lm.count.to_f64()
+    let windows = sat_sub_u64(lm.hops.len(), 3u64)
+    let absolute = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let blocks = Vec.new<f64>()
+    let win_den = (4u64 * LOUD_STEP).to_f64()
+    for i in 0u64..windows {
+        let mean_e = (lm.hops[i] + lm.hops[i + 1u64] + lm.hops[i + 2u64] + lm.hops[i + 3u64]) / win_den
+        if mean_e > absolute { blocks.push(mean_e) }
+    }
+    let passed: u64 = 0u64
+    let final_energy: f64 = 0.0
+    if !blocks.is_empty() {
+        let sum_b: f64 = 0.0
+        for i in 0u64..blocks.len() { sum_b = sum_b + blocks[i] }
+        let relative = 0.1 * sum_b / blocks.len().to_f64()
+        for i in 0u64..blocks.len() {
+            if blocks[i] > relative {
+                passed += 1u64
+                final_energy = final_energy + blocks[i]
+            }
+        }
+    }
+    let status: str = if windows == 0u64 {
+        "shorterThanWindow"
+    } else if passed == 0u64 {
+        "belowGate"
+    } else {
+        "measured"
+    }
+    let o = JObj.new()
+    o.put("lufs", if passed > 0u64 { jf64(lufs_units(final_energy / passed.to_f64())) } else { jnull() })
+    o.put("ungatedLufs", if ungated > 0.0 { jf64(lufs_units(ungated)) } else { jnull() })
+    o.put("status", jstr(status))
+    o.put("windowFrames", ju64(4u64 * LOUD_STEP))
+    o.put("hopFrames", ju64(LOUD_STEP))
+    o.put("gateLufs", ji32(-70i32))
+    o.put("relativeGateLu", ji32(-10i32))
+    o.put("windows", ju64(windows))
+    o.put("accepted", ju64(passed))
+    o.build()
+}
+
+pub struct AnalysisKernel {
+    pub hann: Vec<f64>
+    pub reverse: Vec<u64>
+    pub roots: Vec<[f64; 2]>
+}
+
+@deterministic
+pub fn AnalysisKernel.new() -> AnalysisKernel {
+    let hann = Vec.with_capacity<f64>(ANALYSIS_FFT)
+    for i in 0u64..ANALYSIS_FFT {
+        hann.push(0.5 - 0.5 * std.f64.cos(pe_math.TAU_F64 * i.to_f64() / (ANALYSIS_FFT - 1u64).to_f64()))
+    }
+    let shift: u64 = 64u64 - 12u64 // log2(4096) == 12
+    let reverse = Vec.with_capacity<u64>(ANALYSIS_FFT)
+    for i in 0u64..ANALYSIS_FFT {
+        reverse.push(std.u64.reverse_bits(i) >> shift)
+    }
+    let half = ANALYSIS_FFT / 2u64
+    let roots = Vec.with_capacity<[f64; 2]>(half)
+    for i in 0u64..half {
+        let (s, c) = std.f64.sin_cos(-pe_math.TAU_F64 * i.to_f64() / ANALYSIS_FFT.to_f64())
+        roots.push([c, s])
+    }
+    AnalysisKernel { hann: move hann, reverse: move reverse, roots: move roots }
+}
+
+@deterministic
+priv fn AnalysisKernel.transform(k: AnalysisKernel, mut z: [[f64; 2]]) {
+    let n: u64 = 2u64
+    while n <= ANALYSIS_FFT {
+        let half = n / 2u64
+        let stride = ANALYSIS_FFT / n
+        let block_start: u64 = 0u64
+        while block_start < ANALYSIS_FFT {
+            for i in 0u64..half {
+                let root = k.roots[i * stride]
+                let c = root[0u64]
+                let s = root[1u64]
+                let a = z[block_start + i]
+                let b = z[block_start + half + i]
+                let x = c * b[0u64] - s * b[1u64]
+                let y = s * b[0u64] + c * b[1u64]
+                z[block_start + half + i] = [a[0u64] - x, a[1u64] - y]
+                z[block_start + i] = [a[0u64] + x, a[1u64] + y]
+            }
+            block_start += n
+        }
+        n *= 2u64
+    }
+}
+
+@deterministic
+priv fn AnalysisKernel.spectrum(
+    k: AnalysisKernel,
+    data: [[f32; 2]],
+    dc: [f64; 2],
+    images: bool,
+) -> (std.json.Value, Vec<Vec<f32>>) {
+    let n = data.len()
+    let raw_cols = (n + ANALYSIS_HOP - 1u64) / ANALYSIS_HOP
+    let columns = if raw_cols < 1u64 { 1u64 } else if raw_cols > ANALYSIS_MAX_WINDOWS { ANALYSIS_MAX_WINDOWS } else { raw_cols }
+    let spacing = RATE_F64 / ANALYSIS_FFT.to_f64()
+    let half_fft = ANALYSIS_FFT / 2u64
+    let bins = half_fft + 1u64
+    let grid = Vec.with_capacity<Vec<f32>>(if images { columns } else { 0u64 })
+    let power = Vec.filled<f64>(bins, 0.0)
+    let z = Vec.filled<[f64; 2]>(ANALYSIS_FFT, [0.0, 0.0])
+
+    for col in 0u64..columns {
+        let center = (2u64 * col + 1u64) * n / (2u64 * columns)
+        let start = sat_sub_u64(center, half_fft)
+        let end_raw = center + half_fft
+        let end = if end_raw < n { end_raw } else { n }
+        let energy: f64 = 0.0
+        let coherent: f64 = 0.0
+        for zi in 0u64..ANALYSIS_FFT { z[zi] = [0.0, 0.0] }
+        for j in 0u64..(end - start) {
+            let idx = j + start + half_fft - center
+            let w = k.hann[idx]
+            coherent = coherent + w
+            energy = energy + w * w
+            let fr = data[start + j]
+            z[k.reverse[idx]] = [w * (fr[0u64].to_f64() - dc[0u64]), w * (fr[1u64].to_f64() - dc[1u64])]
+        }
+        k.transform(mut z.items.slice_mut(0u64, ANALYSIS_FFT))
+        let scale = 1.0 / (2.0 * ANALYSIS_FFT.to_f64() * energy * columns.to_f64())
+        let amp = 1.0 / (coherent * coherent)
+        let row = if images { Vec.with_capacity<f32>(bins) } else { Vec.new<f32>() }
+        for bi in 0u64..bins {
+            let zb = z[bi]
+            let m0 = zb[0u64] * zb[0u64] + zb[1u64] * zb[1u64]
+            let e: f64 = if bi == 0u64 || bi == half_fft {
+                m0
+            } else {
+                let zm = z[ANALYSIS_FFT - bi]
+                m0 + (zm[0u64] * zm[0u64] + zm[1u64] * zm[1u64])
+            }
+            power[bi] = power[bi] + scale * e
+            if images {
+                row.push((e * amp).to_f32())
+            }
+        }
+        if images { grid.push(move row) }
+    }
+
+    let edges: [u64; 9] = [0u64, 80u64, 250u64, 500u64, 2000u64, 5000u64, 12000u64, 20000u64, 24000u64]
+    let levels: [f64; 8] = [0.0; 8]
+    let strongest: u64 = 1u64
+    let total: f64 = 0.0
+    let moment: f64 = 0.0
+    let band: u64 = 0u64
+    for i in 1u64..bins {
+        let p = power[i]
+        let hz = i.to_f64() * spacing
+        if p > power[strongest] { strongest = i }
+        if band + 1u64 < 8u64 && hz >= edges[band + 1u64].to_f64() {
+            band += 1u64
+        }
+        levels[band] = levels[band] + p
+        total = total + p
+        moment = moment + p * hz
+    }
+    let rolloff: Option<f64> = if total > 0.0 {
+        let cumulative: f64 = 0.0
+        let found: Option<f64> = .None
+        for i in 1u64..bins {
+            cumulative = cumulative + power[i]
+            if cumulative >= total * 0.95 {
+                found = .Some(i.to_f64() * spacing)
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+    let dominant: Option<f64> = if n < 128u64 || total <= 1.0e-18 {
+        .None
+    } else {
+        let kk = strongest
+        let delta: f64 = 0.0
+        if kk > 1u64 && kk + 1u64 < bins {
+            let pl = std.f64.ln(pe_math.f64_max(power[kk - 1u64], 1.0e-30))
+            let pc = std.f64.ln(pe_math.f64_max(power[kk], 1.0e-30))
+            let pr = std.f64.ln(pe_math.f64_max(power[kk + 1u64], 1.0e-30))
+            let h = pl + pr - 2.0 * pc
+            if h < 0.0 {
+                delta = pe_math.f64_clamp(0.5 * (pl - pr) / h, -0.5, 0.5)
+            }
+        }
+        .Some((kk.to_f64() + delta) * spacing)
+    }
+
+    let bands = Vec.with_capacity<std.json.Value>(8u64)
+    for i in 0u64..8u64 {
+        let bo = JObj.new()
+        bo.put("loHz", ju64(edges[i]))
+        bo.put("hiHz", ju64(edges[i + 1u64]))
+        bo.put("rmsDbfs", jopt_f64(power_db(levels[i])))
+        bands.push(bo.build())
+    }
+
+    let res = JObj.new()
+    res.put("window", jstr("hann"))
+    res.put("fftFrames", ju64(ANALYSIS_FFT))
+    res.put("windowCenters", jstr("uniformMidpoints"))
+    res.put("windows", ju64(columns))
+    res.put("binHz", jf64(spacing))
+    res.put("dcRemoved", jbool(true))
+    res.put("dominantHz", jopt_f64(dominant))
+    res.put("centroidHz", if total > 0.0 { jf64(moment / total) } else { jnull() })
+    res.put("rolloff95Hz", jopt_f64(rolloff))
+    res.put("bands", jlist(move bands))
+    (res.build(), move grid)
+}
+
+@deterministic
+priv fn measure_seam(data: [[f32; 2]]) -> std.json.Value {
+    let n = data.len()
+    if n < 2u64 { return jnull() }
+    let step_v: f64 = 0.0
+    let residual: f64 = 0.0
+    let energy: f64 = 0.0
+    let w_lim = RATE / 500u64
+    let width = if n - 1u64 < w_lim { n - 1u64 } else { w_lim }
+    for c in 0u64..2u64 {
+        let jump = (data[0u64][c] - data[n - 1u64][c]).to_f64()
+        let l = (data[n - 1u64][c] - data[n - 2u64][c]).to_f64()
+        let r = (data[1u64][c] - data[0u64][c]).to_f64()
+        let aj = std.f64.abs(jump)
+        if aj > step_v { step_v = aj }
+        let ar = std.f64.abs(jump - 0.5 * (l + r))
+        if ar > residual { residual = ar }
+        for i in 0u64..width {
+            let a = (data[i + 1u64][c] - data[i][c]).to_f64()
+            let b = (data[n - 1u64 - i][c] - data[n - 2u64 - i][c]).to_f64()
+            energy = energy + (a * a + b * b)
+        }
+    }
+    let rms = std.f64.sqrt(energy / (4u64 * width).to_f64())
+    let o = JObj.new()
+    o.put("step", jf64(step_v))
+    o.put("residual", jf64(residual))
+    o.put("neighborRmsStep", jf64(rms))
+    o.put("relativeStep", if rms > 0.0 { jf64(step_v / rms) } else { jnull() })
+    o.put("windowFrames", ju64(width))
+    o.build()
+}
+
+pub struct Measurement {
+    pub report: std.json.Value
+    pub grid: Vec<Vec<f32>>
+}
+
+@deterministic
+pub fn analysis_measure(k: AnalysisKernel, clip: Clip, encoded: Bake, images: bool) -> Measurement {
+    let n = clip.len()
+    let loud = LoudnessMeter.new()
+    let sum0: f64 = 0.0
+    let sum1: f64 = 0.0
+    let energy0: f64 = 0.0
+    let energy1: f64 = 0.0
+    let peak0: f64 = 0.0
+    let peak1: f64 = 0.0
+    let product: f64 = 0.0
+    let rails: u64 = 0u64
+    let pos_rail = 32767.0 / 32768.0
+
+    for i in 0u64..n {
+        let x0 = clip.data[i][0u64].to_f64()
+        let x1 = clip.data[i][1u64].to_f64()
+        loud.observe([x0, x1])
+        product = product + x0 * x1
+        let a0 = std.f64.abs(x0)
+        let a1 = std.f64.abs(x1)
+        if a0 > peak0 { peak0 = a0 }
+        if a1 > peak1 { peak1 = a1 }
+        sum0 = sum0 + x0
+        sum1 = sum1 + x1
+        energy0 = energy0 + x0 * x0
+        energy1 = energy1 + x1 * x1
+        if x0 == -1.0 || x0 == pos_rail { rails += 1u64 }
+        if x1 == -1.0 || x1 == pos_rail { rails += 1u64 }
+    }
+    let nf = n.to_f64()
+    let dc: [f64; 2] = [sum0 / nf, sum1 / nf]
+    let norm = std.f64.sqrt(energy0 * energy1)
+    let max_p = if peak0 > peak1 { peak0 } else { peak1 }
+    let mean = (energy0 + energy1) / (2u64 * n).to_f64()
+    let (spectrum, grid) = k.spectrum(clip.data.view_of(), dc, images)
+
+    let loops_arr = Vec.with_capacity<std.json.Value>(clip.marks.loops.len())
+    for i in 0u64..clip.marks.loops.len() {
+        let r = clip.marks.loops[i]
+        let lo = JObj.new()
+        lo.put("start", ju64(r.start))
+        lo.put("end", ju64(r.end))
+        lo.put("seam", measure_seam(clip.data.view_of()[r.start..r.end]))
+        loops_arr.push(lo.build())
+    }
+
+    let ch_peak = Vec.with_capacity<std.json.Value>(2u64)
+    ch_peak.push(jf64(peak0)); ch_peak.push(jf64(peak1))
+    let ch_rms = Vec.with_capacity<std.json.Value>(2u64)
+    ch_rms.push(jopt_f64(power_db(energy0 / nf)))
+    ch_rms.push(jopt_f64(power_db(energy1 / nf)))
+    let dc_arr = Vec.with_capacity<std.json.Value>(2u64)
+    dc_arr.push(jf64(dc[0u64])); dc_arr.push(jf64(dc[1u64]))
+
+    let rep = JObj.new()
+    rep.put("frames", ju64(n))
+    rep.put("seconds", jf64(nf / RATE_F64))
+    rep.put("sampleRate", ju64(RATE))
+    rep.put("channels", ju64(2u64))
+    rep.put("peak", jf64(max_p))
+    rep.put("peakDbfs", jopt_f64(power_db(max_p * max_p)))
+    rep.put("rms", jf64(std.f64.sqrt(mean)))
+    rep.put("rmsDbfs", jopt_f64(power_db(mean)))
+    rep.put("crestDb", if mean > 0.0 { jopt_f64(power_db(max_p * max_p / mean)) } else { jnull() })
+    rep.put("preEncodePeak", jf32(encoded.peak))
+    rep.put("clippedSamples", ju64(encoded.clipped))
+    rep.put("fullScaleSamples", ju64(rails))
+    rep.put("channelPeak", jlist(move ch_peak))
+    rep.put("channelRmsDbfs", jlist(move ch_rms))
+    rep.put("dc", jlist(move dc_arr))
+    rep.put("stereoCorrelation", if norm > 0.0 { jf64(pe_math.f64_clamp(product / norm, -1.0, 1.0)) } else { jnull() })
+    rep.put("loudness", loud.report())
+    rep.put("spectrum", move spectrum)
+    rep.put("seam", measure_seam(clip.data.view_of()))
+    rep.put("markers", markers_to_json(clip.marks.markers.view_of()))
+    rep.put("loops", jlist(move loops_arr))
+    Measurement { report: rep.build(), grid: move grid }
+}
+
+priv fn ptr_delta(before: std.json.Value, after: std.json.Value, ptr: str) -> std.json.Value {
+    let .Some(av) = jpointer(after, ptr) else { return jnull() }
+    let .Some(bv) = jpointer(before, ptr) else { return jnull() }
+    let .Some(af) = jas_f64(av) else { return jnull() }
+    let .Some(bf) = jas_f64(bv) else { return jnull() }
+    jf64(af - bf)
+}
+
+@deterministic
+pub fn analysis_delta(a: Clip, b: Clip, before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let sum: f64 = 0.0
+    let peak: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    for i in 0u64..n {
+        for ch in 0u64..2u64 {
+            let x = a.data[i][ch].to_f64()
+            let y = b.data[i][ch].to_f64()
+            let e = y - x
+            sum = sum + e * e
+            let ae = std.f64.abs(e)
+            if ae > peak { peak = ae }
+            xx = xx + x * x
+            yy = yy + y * y
+            xy = xy + x * y
+        }
+    }
+    let rms = sum / (2u64 * n).to_f64()
+    let o = JObj.new()
+    o.put("frames", ji64(b.len().to_i64() - a.len().to_i64()))
+    o.put("seconds", ptr_delta(before, after, "/seconds"))
+    o.put("peakDb", ptr_delta(before, after, "/peakDbfs"))
+    o.put("rmsDb", ptr_delta(before, after, "/rmsDbfs"))
+    o.put("loudnessLu", ptr_delta(before, after, "/loudness/lufs"))
+    o.put("clippedSamples", ptr_delta(before, after, "/clippedSamples"))
+    o.put("dominantHz", ptr_delta(before, after, "/spectrum/dominantHz"))
+    o.put("centroidHz", ptr_delta(before, after, "/spectrum/centroidHz"))
+    o.put("seamStep", ptr_delta(before, after, "/seam/step"))
+    o.put("seamResidual", ptr_delta(before, after, "/seam/residual"))
+    o.put("alignedFrames", ju64(n))
+    o.put("differencePeak", jf64(peak))
+    o.put("differenceRms", jf64(std.f64.sqrt(rms)))
+    o.put("differenceRmsDbfs", jopt_f64(power_db(rms)))
+    o.put("correlation", if xx * yy > 0.0 { jf64(pe_math.f64_clamp(xy / std.f64.sqrt(xx * yy), -1.0, 1.0)) } else { jnull() })
+    o.build()
+}

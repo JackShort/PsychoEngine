@@ -1,0 +1,491 @@
+/// Interaction points, fair priority/aging reservation queues, and physical occupancy tracking.
+/// Booking leases and physical occupancy maintain separate lifetimes; moving owner bodies
+/// update seat and queue transforms directly from `CrowdPhysicsWorld`.
+/// 1:1 port of `plugins/crowds/src/service.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+pub struct InteractionPoint {
+    pub capacity: u32
+    pub owner_entity: Option<str>
+    pub owner_key: u32
+    pub origin: [f32; 3]
+    pub offsets: [[f32; 3]; 8]
+    pub direction: [f32; 3]
+    pub wait: [f32; 3]
+    pub step: [f32; 3]
+    pub tolerance: [f32; 2]
+    pub closed: u32
+    pub tags: u32
+    pub aging: u32
+    pub pos: [f32; 3]
+    pub rotation: [f32; 4]
+    pub owners: [u32; 8]
+    pub blocked: u32
+    pub invalidations: u32
+    pub active: u32
+}
+
+pub fn InteractionPoint.default() -> InteractionPoint {
+    InteractionPoint {
+        capacity: 0u32
+        owner_entity: .None
+        owner_key: 0u32
+        origin: ZERO
+        offsets: [ZERO; 8]
+        direction: Z_AXIS
+        wait: [0.0f32, 0.0f32, -1.0f32]
+        step: [0.0f32, 0.0f32, -1.0f32]
+        tolerance: [0.12f32, 0.2f32]
+        closed: 0u32
+        tags: 0u32
+        aging: 120u32
+        pos: ZERO
+        rotation: QUAT_IDENTITY
+        owners: [0u32; 8]
+        blocked: 0u32
+        invalidations: 0u32
+        active: 0u32
+    }
+}
+
+@deterministic
+pub fn InteractionPoint.seat(p: InteractionPoint, j: u64) -> [f32; 3] {
+    v_add(p.pos, rotate(p.offsets[j], p.rotation))
+}
+
+@deterministic
+pub fn InteractionPoint.world_direction(p: InteractionPoint) -> [f32; 3] {
+    rotate(p.direction, p.rotation)
+}
+
+@deterministic
+pub fn InteractionPoint.queue_pos(p: InteractionPoint, rank: u32) -> [f32; 3] {
+    let steps = u32_sat_sub(rank, 1u32).to_f32()
+    v_add(p.pos, rotate(v_add(p.wait, v_mul(p.step, steps)), p.rotation))
+}
+
+@deterministic
+pub fn service_edit_point(
+    mut state: CrowdsState,
+    physics: CrowdPhysicsWorld,
+    point_id: u64,
+    capacity: u64,
+    owner_entity: Option<str>,
+    origin: [f32; 3],
+    offsets: [[f32; 3]; 8],
+    facing: [f32; 2],
+    wait: [f32; 3],
+    step_vec: [f32; 3],
+    tolerances: [f32; 2],
+    closed: u32,
+    tags: u32,
+    aging: u32,
+) -> Ack {
+    if point_id == 0u64 || point_id > state.max_points {
+        return ack_err(10u32, point_id.to_u32())
+    }
+    if capacity < 1u64 || capacity > 8u64 {
+        return ack_err(4u32, capacity.to_u32())
+    }
+    let direction = v_unit([facing[0u64], 0.0f32, facing[1u64]])
+    if v_length(direction) < 0.99f32 {
+        return ack_err(4u32, point_id.to_u32())
+    }
+    for a in 0u64..capacity {
+        for b in 0u64..a {
+            if v_length(v_sub(offsets[a], offsets[b])) < 0.001f32 {
+                return ack_err(8u32, (a + 1u64).to_u32())
+            }
+        }
+    }
+    let owner_clean: Option<str> = match owner_entity {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+    let pos = origin
+    let rotation = QUAT_IDENTITY
+    let owner_key: u32 = 0u32
+    if owner_clean is .Some(owner_id) {
+        let .Some(pose) = physics.pose(owner_id) else {
+            return ack_err(1u32, fnv1a_key(owner_id))
+        }
+        pos = v_add(pose.translation, rotate(origin, pose.rotation))
+        rotation = pose.rotation
+        owner_key = fnv1a_key(owner_id)
+    }
+    state.ensure_point(point_id)
+    state.points[point_id].capacity = capacity.to_u32()
+    state.points[point_id].owner_entity = move owner_clean
+    state.points[point_id].owner_key = owner_key
+    state.points[point_id].origin = origin
+    state.points[point_id].offsets = offsets
+    state.points[point_id].direction = direction
+    state.points[point_id].wait = wait
+    state.points[point_id].step = step_vec
+    state.points[point_id].tolerance = tolerances
+    state.points[point_id].closed = closed
+    state.points[point_id].tags = tags
+    state.points[point_id].aging = u32_max(aging, 1u32)
+    state.points[point_id].pos = pos
+    state.points[point_id].rotation = rotation
+    state.points[point_id].active = 1u32
+    ack_ok(point_id.to_u32())
+}
+
+@deterministic
+pub fn service_reserve(
+    mut state: CrowdsState,
+    id: u64,
+    generation: u32,
+    point_id: u64,
+    preferred_slot: u32,
+    priority: u32,
+    ttl: u32,
+) -> Ack {
+    let chk = state.check_member_active(id, generation)
+    if chk is .Err { code, detail } { return ack_err(code, detail) }
+    if point_id == 0u64 || point_id > state.max_points || point_id >= state.points.len() {
+        return ack_err(10u32, point_id.to_u32())
+    }
+    let m = state.members[id]
+    let b = m.booking
+    let p = state.points[point_id]
+    if p.capacity == 0u32 || preferred_slot > p.capacity {
+        return ack_err(10u32, point_id.to_u32())
+    }
+    if b.point != 0u32 {
+        if b.point == point_id.to_u32() && b.preferred == preferred_slot {
+            return ack_ok(b.token)
+        }
+        return ack_err(12u32, b.point)
+    }
+    if (p.tags & (m.tags ^ U32_MAX)) != 0u32 {
+        return ack_err(13u32, p.tags)
+    }
+    let g = state.groups[m.group.to_u64()]
+    let reachable: bool = false
+    for j in 0u64..p.capacity.to_u64() {
+        if preferred_slot != 0u32 && preferred_slot != (j + 1u64).to_u32() { continue }
+        let y = p.seat(j)[1u64]
+        if g.volume == 0u32 || (g.bounds[0u64] <= y && y <= g.bounds[1u64]) {
+            reachable = true
+            break
+        }
+    }
+    if !reachable { return ack_err(14u32, point_id.to_u32()) }
+    state.members[id].booking = Booking {
+        point: point_id.to_u32()
+        preferred: preferred_slot
+        priority
+        requested: state.tick
+        ttl: u32_max(ttl, 1u32)
+        rank: 0u32
+        seat: 0u32
+        token: 0u32
+        expiry: 0u32
+        occupied: 0u32
+    }
+    ack_ok(0u32)
+}
+
+@deterministic
+pub fn service_release(mut state: CrowdsState, id: u64, reason: u32) {
+    let b = state.members[id].booking
+    if b.point == 0u32 { return }
+    let pi = b.point.to_u64()
+    if pi < state.points.len() {
+        if b.seat != 0u32 && b.seat <= 8u32 {
+            state.points[pi].owners[(b.seat - 1u32).to_u64()] = 0u32
+        }
+        if reason != 5u32 {
+            state.points[pi].invalidations = state.points[pi].invalidations + 1u32
+        }
+    }
+    state.members[id].booking = Booking.default()
+    state.members[id].stall = 0u32
+    state.members[id].order = 0u32
+    state.emit_event(id, reason, b.point, b.token)
+}
+
+@deterministic
+pub fn service_release_cmd(mut state: CrowdsState, id: u64, generation: u32, token: u32) -> Ack {
+    let chk = state.check_member_active(id, generation)
+    if chk is .Err { code, detail } { return ack_err(code, detail) }
+    let b = state.members[id].booking
+    if b.point == 0u32 || b.token != token || (b.expiry != 0u32 && state.tick >= b.expiry) {
+        return ack_err(11u32, token)
+    }
+    service_release(mut state, id, 5u32)
+    ack_ok(token)
+}
+
+@deterministic
+priv fn service_near(m: Member, pos: [f32; 3], ground: bool) -> f32 {
+    let d = v_sub(m.pos, pos)
+    v_length(if ground { flat(d) } else { d })
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingReq {
+    pub point: u32
+    pub inv_score: u32
+    pub requested: u32
+    pub id: u32
+}
+
+@deterministic
+priv fn pending_less(a: PendingReq, b: PendingReq) -> bool {
+    if a.point != b.point { return a.point < b.point }
+    if a.inv_score != b.inv_score { return a.inv_score < b.inv_score }
+    if a.requested != b.requested { return a.requested < b.requested }
+    a.id < b.id
+}
+
+@deterministic
+priv fn sort_pending(mut xs: Vec<PendingReq>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && pending_less(xs[j], xs[j - 1u64]) {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+@deterministic
+@overflow(wrap)
+priv fn next_token(tok: u32) -> u32 {
+    let n = tok + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+@deterministic
+pub fn service_step(mut state: CrowdsState, physics: CrowdPhysicsWorld) {
+    let configured: bool = false
+    for pi in 1u64..state.points.len() {
+        if state.points[pi].capacity == 0u32 { continue }
+        configured = true
+        state.points[pi].blocked = 0u32
+        if state.points[pi].owner_entity is .Some(owner_id) {
+            state.points[pi].active = 0u32
+            if physics.pose(owner_id) is .Some(pose) {
+                if pose.enabled {
+                    state.points[pi].pos = v_add(pose.translation, rotate(state.points[pi].origin, pose.rotation))
+                    state.points[pi].rotation = pose.rotation
+                    state.points[pi].active = 1u32
+                }
+            }
+        }
+    }
+    if !configured { return }
+
+    let pending = Vec.new<PendingReq>()
+    for k in 0u64..state.ids.len() {
+        let id = state.ids[k].to_u64()
+        let b = state.members[id].booking
+        if b.point == 0u32 { continue }
+        if b.expiry != 0u32 && state.tick >= b.expiry {
+            service_release(mut state, id, 6u32)
+            state.set_member_status(id, STATUS_EXPIRED)
+            continue
+        }
+        let point_idx = b.point.to_u64()
+        if b.seat != 0u32 {
+            let p_active = state.points[point_idx].active
+            let p_cap = state.points[point_idx].capacity
+            let p_closed = state.points[point_idx].closed
+            if p_active != 0u32 && b.seat <= p_cap && (p_closed & (1u32 << (b.seat - 1u32))) == 0u32 {
+                let seat_pos = state.points[point_idx].seat((b.seat - 1u32).to_u64())
+                let seat_dir = state.points[point_idx].world_direction()
+                let tol = state.points[point_idx].tolerance
+                let m = state.members[id]
+                let ground = state.groups[m.group.to_u64()].volume == 0u32
+                let inside = service_near(m, seat_pos, ground) <= tol[0u64]
+                let facing_ok = v_dot(m.facing, seat_dir) >= cos_f32(pe_math.f32_min(tol[1u64], pe_math.PI_F32))
+                let m_next = m.next
+                if inside && facing_ok && b.occupied == 0u32 && m_next == 0u32 {
+                    state.members[id].booking.occupied = 1u32
+                    state.emit_event(id, 7u32, b.point, b.token)
+                } else if !inside && b.occupied != 0u32 {
+                    state.members[id].booking.occupied = 0u32
+                    state.emit_event(id, 8u32, b.point, b.token)
+                }
+                continue
+            }
+            // Invalidating a seat retains the original waiting timestamp.
+            service_release(mut state, id, 9u32)
+            state.members[id].booking = Booking {
+                point: b.point
+                preferred: b.preferred
+                priority: b.priority
+                requested: b.requested
+                ttl: b.ttl
+                rank: b.rank
+                seat: 0u32
+                token: 0u32
+                expiry: 0u32
+                occupied: 0u32
+            }
+        }
+        let aging = u32_max(state.points[point_idx].aging, 1u32)
+        let score = u32_sat_add(b.priority, u32_sat_sub(state.tick, b.requested) / aging)
+        pending.push(PendingReq {
+            point: b.point
+            inv_score: U32_MAX - score
+            requested: b.requested
+            id: id.to_u32()
+        })
+    }
+    sort_pending(mut pending)
+
+    let ranks = Vec.filled<u32>(state.points.len(), 0u32)
+    for pi in 0u64..pending.len() {
+        let req = pending[pi]
+        let i = req.point.to_u64()
+        let id = req.id.to_u64()
+        if state.members[id].booking.requested == state.tick {
+            state.emit_event(id, 3u32, req.point, 0u32)
+        }
+        let pref = state.members[id].booking.preferred
+        let m_radius = state.members[id].radius
+        let m_half = state.members[id].half
+        let m_pos = state.members[id].pos
+
+        let best: f32 = F32_MAX
+        let seat: u64 = 0u64
+        if state.points[i].active != 0u32 {
+            let cap = state.points[i].capacity.to_u64()
+            for j in 0u64..cap {
+                if (pref != 0u32 && pref != (j + 1u64).to_u32())
+                    || state.points[i].owners[j] != 0u32
+                    || (state.points[i].closed & (1u32 << j.to_u32())) != 0u32
+                {
+                    continue
+                }
+                let goal = state.points[i].seat(j)
+                let clear: bool = true
+                for oi in 0u64..state.ids.len() {
+                    let other = state.ids[oi].to_u64()
+                    if other == id { continue }
+                    let z = state.members[other]
+                    if z.enabled == 0u32 { continue }
+                    let d = v_sub(z.pos, goal)
+                    let gap = m_radius + z.radius + 0.015f32
+                    if std.f32.abs(d[1u64]) < m_half + z.half
+                        && d[0u64] * d[0u64] + d[2u64] * d[2u64] < gap * gap
+                    {
+                        clear = false
+                        break
+                    }
+                }
+                if !clear {
+                    state.points[i].blocked = state.points[i].blocked | (1u32 << j.to_u32())
+                    continue
+                }
+                let distance = v_length(v_sub(m_pos, goal))
+                if distance < best {
+                    best = distance
+                    seat = j + 1u64
+                }
+            }
+        }
+        if seat == 0u64 {
+            ranks[i] = ranks[i] + 1u32
+            state.members[id].booking.rank = ranks[i]
+            continue
+        }
+        state.points[i].owners[seat - 1u64] = id.to_u32()
+        state.token = next_token(state.token)
+        let tok = state.token
+        state.members[id].booking.seat = seat.to_u32()
+        state.members[id].booking.token = tok
+        state.members[id].booking.expiry = u32_sat_add(state.tick, state.members[id].booking.ttl)
+        state.members[id].booking.rank = 0u32
+        state.emit_event(id, 4u32, req.point, tok)
+    }
+}
+
+@deterministic
+pub fn service_aim(state: CrowdsState, id: u64) -> ([f32; 3], u32) {
+    let m = state.members[id]
+    let b = m.booking
+    let p = state.points[b.point.to_u64()]
+    if p.active == 0u32 { return (m.pos, STATUS_UNAVAILABLE) }
+    if b.seat == 0u32 { return (p.queue_pos(b.rank), STATUS_QUEUED) }
+    (
+        p.seat((b.seat - 1u32).to_u64()),
+        if b.occupied != 0u32 { STATUS_OCCUPIED } else { STATUS_ASSIGNED },
+    )
+}
+
+@deterministic
+pub fn service_face(state: CrowdsState, id: u64) -> [f32; 3] {
+    let b = state.members[id].booking
+    if b.point.to_u64() < state.points.len() {
+        state.points[b.point.to_u64()].world_direction()
+    } else {
+        Z_AXIS
+    }
+}
+
+pub fn service_inspect_queue(state: CrowdsState, point_id: u64, offset: u32) -> std.json.Value {
+    if point_id == 0u64 || point_id >= state.points.len() {
+        let zero8: [u32; 8] = [0u32; 8]
+        let zero16: [u32; 16] = [0u32; 16]
+        let o = JObj.new()
+        o.put("owners", ju32_slice(zero8))
+        o.put("tokens", ju32_slice(zero8))
+        o.put("occupied", ju32(0u32))
+        o.put("blocked", ju32(0u32))
+        o.put("capacity", ju32(0u32))
+        o.put("closed", ju32(0u32))
+        o.put("oldest", ju32(0u32))
+        o.put("waiting", ju32(0u32))
+        o.put("invalidations", ju32(0u32))
+        o.put("ids", ju32_slice(zero16))
+        o.put("ages", ju32_slice(zero16))
+        return o.build()
+    }
+    let p = state.points[point_id]
+    let ids: [u32; 16] = [0u32; 16]
+    let ages: [u32; 16] = [0u32; 16]
+    let tokens: [u32; 8] = [0u32; 8]
+    let occupied: u32 = 0u32
+    let oldest: u32 = 0u32
+    let waiting: u32 = 0u32
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx]
+        let b = state.members[id.to_u64()].booking
+        if b.point != point_id.to_u32() { continue }
+        if b.seat != 0u32 && b.seat <= 8u32 {
+            tokens[(b.seat - 1u32).to_u64()] = b.token
+            occupied = occupied | (b.occupied << (b.seat - 1u32))
+        } else {
+            let age = u32_sat_sub(state.tick, b.requested)
+            oldest = u32_max(oldest, age)
+            waiting += 1u32
+            if b.rank > offset && b.rank <= offset + 16u32 {
+                let slot = (b.rank - offset - 1u32).to_u64()
+                ids[slot] = id
+                ages[slot] = age
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("owners", ju32_slice(p.owners))
+    o.put("tokens", ju32_slice(tokens))
+    o.put("occupied", ju32(occupied))
+    o.put("blocked", ju32(p.blocked))
+    o.put("capacity", ju32(p.capacity))
+    o.put("closed", ju32(p.closed))
+    o.put("oldest", ju32(oldest))
+    o.put("waiting", ju32(waiting))
+    o.put("invalidations", ju32(p.invalidations))
+    o.put("ids", ju32_slice(ids))
+    o.put("ages", ju32_slice(ages))
+    o.build()
+}

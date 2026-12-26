@@ -1,0 +1,437 @@
+/// Stateless continuous world-space weather field evaluation.
+///
+/// 1:1 deterministic port of `plugins/atmosphere/src/field.rs` (`f51dca77f`).
+/// Uses exact IEEE-754 scalar arithmetic matching `glam::Vec3` + `libm::sqrtf`/`floorf`
+/// and mirrors the GPU `storm` packet layout (`[[f32; 4]; >= 256]`) so CPU gameplay/services
+/// and WebGPU presentation stay bit-consistent.
+namespace pe_atmosphere
+
+
+/// FNV-1a 32-bit hash over UTF-8 bytes (exact match to `plugins/atmosphere/src/field.rs::key`).
+@deterministic
+@overflow(wrap)
+@inline
+pub fn field_key(s: str) -> u32 {
+    let bytes: [u8] = s
+    let h: u32 = 0x811c_9dc5u32
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u32()) * 0x0100_0193u32
+    }
+    h
+}
+
+@deterministic
+@inline
+pub fn group_begin(p: [[f32; 4]], g: u64) -> u64 {
+    if p.len() > 6u64 && p[6u64][g] >= 12.0f32 {
+        p[6u64][g].to_u64()
+    } else {
+        BEGIN[g]
+    }
+}
+
+@deterministic
+@inline
+pub fn packet_at(p: [[f32; 4]], g: u64, j: u64) -> u64 {
+    group_begin(p, g) + STRIDE[g] * j
+}
+
+@deterministic
+@inline
+pub fn id_at(g: u64) -> u64 {
+    if g < SURFACE { 0u64 } else { 3u64 }
+}
+
+@deterministic
+@inline
+pub fn packet_id(p: [[f32; 4]], g: u64, j: u64) -> u32 {
+    p[packet_at(p, g, j)][id_at(g)].to_u32()
+}
+
+@deterministic @inline
+pub fn row(v: [f32; 3], w: f32) -> [f32; 4] {
+    [v[0u64], v[1u64], v[2u64], w]
+}
+
+@deterministic @inline
+pub fn xyz(v: [f32; 4]) -> [f32; 3] {
+    [v[0u64], v[1u64], v[2u64]]
+}
+
+@deterministic @inline
+pub fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+@deterministic @inline
+pub fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+@deterministic @inline
+pub fn v3_scale(a: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0u64] * t, a[1u64] * t, a[2u64] * t]
+}
+
+@deterministic @inline
+pub fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0u64] * b[0u64]) + (a[1u64] * b[1u64]) + (a[2u64] * b[2u64])
+}
+
+@deterministic @inline
+pub fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - b[1u64] * a[2u64],
+        a[2u64] * b[0u64] - b[2u64] * a[0u64],
+        a[0u64] * b[1u64] - b[0u64] * a[1u64],
+    ]
+}
+
+@deterministic @inline
+pub fn v3_shortest(a: [f32; 3]) -> f32 {
+    pe_math.f32_min(pe_math.f32_min(a[0u64], a[1u64]), a[2u64])
+}
+
+@deterministic @inline
+pub fn v3_length(v: [f32; 3]) -> f32 {
+    let n = v3_dot(v, v)
+    if n < 1.0e-20f32 { 0.0f32 } else { std.f32.sqrt(n) }
+}
+
+@deterministic @inline
+pub fn sat(x: f32) -> f32 {
+    pe_math.f32_clamp(x, 0.0f32, 1.0f32)
+}
+
+@deterministic @inline
+pub fn smooth(x: f32) -> f32 {
+    let t = sat(x)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic @inline
+pub fn blend(a: f32, b: f32, t: f32) -> f32 {
+    if t >= 1.0f32 { b } else { a + (b - a) * t }
+}
+
+@deterministic @inline
+pub fn v3_mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    if t >= 1.0f32 { b } else { v3_add(a, v3_scale(v3_sub(b, a), t)) }
+}
+
+@deterministic @inline
+pub fn inward(d: f32, f: f32) -> f32 {
+    if d < 0.0f32 {
+        0.0f32
+    } else if f == 0.0f32 {
+        1.0f32
+    } else {
+        smooth(d / f)
+    }
+}
+
+@deterministic
+@overflow(wrap)
+@inline
+pub fn field_hash(a_in: u32) -> u32 {
+    let a = a_in
+    a = (a ^ (a >> 16u32)) * 0x7feb_352du32
+    a = (a ^ (a >> 15u32)) * 0x846c_a68bu32
+    a ^ (a >> 16u32)
+}
+
+@deterministic @inline
+priv fn fract(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+@deterministic @inline
+priv fn wave(x: f32) -> f32 {
+    let y = 2.0f32 * fract(x) - 1.0f32
+    2.0f32 * smooth(std.f32.abs(y)) - 1.0f32
+}
+
+/// Rotate vector `p` by the inverse of unit XYZW quaternion `q` (world -> local).
+@deterministic @inline
+pub fn local_vec(p: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    let v = xyz(q)
+    let t = v3_cross(v, p)
+    v3_add(p, v3_scale(v3_sub(v3_cross(v, t), v3_scale(t, q[3u64])), 2.0f32))
+}
+
+/// Rotate vector `p` by unit XYZW quaternion `q` (local -> world).
+@deterministic @inline
+pub fn rotate_by(p: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    local_vec(p, [-q[0u64], -q[1u64], -q[2u64], q[3u64]])
+}
+
+@deterministic @inline
+pub fn box_distance(p: [f32; 3], r: [f32; 3]) -> f32 {
+    v3_shortest(v3_sub(r, [std.f32.abs(p[0u64]), std.f32.abs(p[1u64]), std.f32.abs(p[2u64])]))
+}
+
+@deterministic
+pub fn region_weight(p: [[f32; 4]], b: u64, x: [f32; 3]) -> f32 {
+    if b == group_begin(p, REGION) { return 1.0f32 }
+    let shape = p[b][1u64].to_u32()
+    let delta = v3_sub(x, xyz(p[b + 1u64]))
+    let r = xyz(p[b + 2u64])
+    let d = if shape == 2u32 {
+        r[0u64] - v3_length(delta)
+    } else {
+        let v = local_vec(delta, p[b + 3u64])
+        if shape == 3u32 {
+            (1.0f32 - v3_length([v[0u64] / r[0u64], v[1u64] / r[1u64], v[2u64] / r[2u64]])) * v3_shortest(r)
+        } else {
+            box_distance(v, r)
+        }
+    }
+    inward(d, p[b + 1u64][3u64])
+}
+
+@deterministic
+pub fn region_flow(p: [[f32; 4]], b: u64, x: [f32; 3]) -> [f32; 3] {
+    let row6 = p[b + 6u64]
+    let radial = row6[1u64]
+    let swirl = row6[2u64]
+    let radius = row6[3u64]
+    if radial == 0.0f32 && swirl == 0.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let a = xyz(p[b + 7u64])
+    let d = v3_sub(x, xyz(p[b + 1u64]))
+    let planar = v3_sub(d, v3_scale(a, v3_dot(d, a)))
+    let r = v3_length(planar)
+    if r < 0.00001f32 || r >= radius {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    let u = r / radius
+    let f = (1.0f32 - smooth(u)) / (1.0f32 + p[b + 7u64][3u64] * u) * smooth(u * 20.0f32) / r
+    v3_scale(v3_add(v3_scale(planar, radial), v3_scale(v3_cross(a, planar), swirl)), f)
+}
+
+@deterministic
+pub fn gust_vec(v: [f32; 3], turb: f32, scale_m: f32, period: f32, x: [f32; 3], time: f32, seed: f32) -> [f32; 3] {
+    let phase = time / period + (seed / 16_777_216.0f32)
+    let g = v3_scale(v, wave(phase))
+    if turb > 0.0f32 {
+        let q = v3_scale(x, 1.0f32 / scale_m)
+        for i in 0u64..3u64 {
+            let a = q[i]
+            let b = q[(i + 1u64) % 3u64]
+            let c = q[(i + 2u64) % 3u64]
+            let k = phase * (1.5f32 + i.to_f32() * 0.31f32)
+            g[i] = g[i] + turb
+                * (0.65f32 * wave(a + 0.4f32 * b + k) + 0.35f32 * wave(1.7f32 * c - 0.8f32 * b - 1.3f32 * k))
+        }
+    }
+    g
+}
+
+/// Cloud bank shape primitive shared by traversal and the projected climate grid.
+@deterministic
+pub fn cloud_bank(p: [[f32; 4]], b: u64, x: [f32; 3], time: f32) -> (f32, f32) {
+    let c = p[b + 1u64]
+    let e = p[b + 2u64]
+    let d = v3_sub(x, xyz(c))
+    let h = d[1u64] / e[1u64]
+    let u = d[0u64] / e[0u64]
+    let v = d[2u64] / e[2u64]
+    if std.f32.abs(u) > 2.3f32 || std.f32.abs(v) > 2.3f32 || h >= 1.0f32 || c[3u64] == 0.0f32 || e[3u64] == 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let row3 = p[b + 3u64]
+    let anvil = row3[0u64]
+    let erosion = row3[1u64]
+    let softness = row3[2u64]
+    let deform = row3[3u64]
+    let s = p[b][2u64] / 16_777_216.0f32
+    let drift = deform * wave(s + time * 0.033f32)
+    let shape = p[b][1u64].to_u32()
+    let edge = pe_math.f32_max(softness, 0.006f32)
+    let range = match shape {
+        1u32 => 1.0f32 - pe_math.f32_max(std.f32.abs(u), std.f32.abs(v))
+        2u32 => 1.0f32 - u * u - v * v
+        3u32 => 1.0f32 - u * u - v * v + 0.15f32 * wave(1.35f32 * u + 1.8f32 * v + s)
+        _ => 1.0f32 - (u * u + v * v) * 1.55f32
+    }
+    let f = wave(s + u * 1.5f32 + 0.23f32 * v + drift * 0.24f32)
+    let g = wave(2.0f32 * s - u * 0.42f32 + 1.7f32 * v)
+    let cells = if p[b + 5u64][0u64] > 0.0f32 {
+        smooth((c[3u64] - 0.5f32 + 0.32f32 * f + 0.24f32 * g) / edge + 0.5f32)
+    } else {
+        c[3u64]
+    }
+    let shape_noise = 0.09f32 * (f + g) * erosion
+    let shadow = smooth((range + shape_noise + anvil * 0.35f32) / edge) * cells * sat(e[3u64]) * p[b + 4u64][3u64]
+    if h <= 0.0f32 {
+        return (0.0f32, shadow)
+    }
+    let r = range + anvil * smooth((h - 0.58f32) / 0.32f32) * 1.45f32 + shape_noise
+    let profile = match shape {
+        1u32 => 0.0f32
+        2u32 => 0.5f32
+        3u32 => 1.0f32
+        _ => 0.55f32
+    }
+    let k = (h - 0.5f32) * 2.0f32
+    let edge_xz = smooth((r - k * k * profile) / edge)
+    if edge_xz == 0.0f32 {
+        return (0.0f32, shadow)
+    }
+    let edge_y = smooth(pe_math.f32_min(h, 1.0f32 - h) / edge)
+    let detail = 0.5f32 + 0.26f32 * f + 0.14f32 * g + 0.10f32 * wave(4.0f32 * h - 2.15f32 * v + u + s + drift)
+    let density = e[3u64] * cells * edge_xz * edge_y * sat(1.0f32 - erosion * detail)
+    (density, shadow * smooth((1.0f32 - h) / edge))
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub mean: [f32; 3]
+    pub gust: [f32; 3]
+    pub flow: [f32; 3]
+    pub wind: [f32; 3]
+    pub vector: u32
+    pub rain: f32
+    pub snow: f32
+    pub hail: f32
+    pub coverage: f32
+    pub density: f32
+    pub extinction: f32
+    pub direct: f32
+    pub ambient: f32
+    pub cloud: f32
+    pub shadow: f32
+    pub wet: f32
+    pub standing: f32
+    pub cover: f32
+    pub surface: u32
+    pub sheltered: u32
+    pub clipped: u32
+}
+
+pub fn Reading.default() -> Reading {
+    Reading {
+        mean: [0.0f32, 0.0f32, 0.0f32]
+        gust: [0.0f32, 0.0f32, 0.0f32]
+        flow: [0.0f32, 0.0f32, 0.0f32]
+        wind: [0.0f32, 0.0f32, 0.0f32]
+        vector: 0u32
+        rain: 0.0f32
+        snow: 0.0f32
+        hail: 0.0f32
+        coverage: 0.0f32
+        density: 0.0f32
+        extinction: 0.0f32
+        direct: 0.0f32
+        ambient: 0.0f32
+        cloud: 0.0f32
+        shadow: 0.0f32
+        wet: 0.0f32
+        standing: 0.0f32
+        cover: 0.0f32
+        surface: 0u32
+        sheltered: 0u32
+        clipped: 0u32
+    }
+}
+
+@deterministic
+pub fn AtmosphereState.evaluate(s: AtmosphereState, x: [f32; 3], grid: bool) -> Reading {
+    s.evaluate_at(x, s.p[3u64][2u64], grid)
+}
+
+@deterministic
+pub fn AtmosphereState.evaluate_at(s: AtmosphereState, x: [f32; 3], time: f32, grid: bool) -> Reading {
+    let w = s.baseline()
+    let a = Reading.default()
+    a.rain = w[1u64]
+    a.snow = w[2u64]
+    a.coverage = w[3u64]
+    a.density = 1.0f32
+    a.direct = 1.0f32
+    a.ambient = 1.0f32
+    if !s.active {
+        return a
+    }
+    let pv = s.p.view_of()
+    let amplitude: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let turb: f32 = 0.0f32
+    let scale_m: f32 = 50.0f32
+    let period: f32 = 6.0f32
+    let feature: f32 = s.seed().to_f32()
+    let vectors: bool = !grid || (s.mask & 4u32) != 0u32
+    for j in 0u64..s.n[REGION].to_u64() {
+        let b = packet_at(pv, REGION, j)
+        let t = region_weight(pv, b, x)
+        if t <= 0.0f32 { continue }
+        let m = pv[b][2u64].to_u32()
+        if (m & 1u32) != 0u32   { a.density    = blend(a.density,    pv[b + 9u64][0u64], t) }
+        if (m & 2u32) != 0u32   { a.extinction = blend(a.extinction, pv[b + 9u64][1u64], t) }
+        if (m & 8u32) != 0u32   { a.coverage   = blend(a.coverage,   pv[b + 8u64][3u64], t) }
+        if (m & 16u32) != 0u32  { a.rain       = blend(a.rain,       pv[b + 8u64][0u64], t) }
+        if (m & 32u32) != 0u32  { a.snow       = blend(a.snow,       pv[b + 8u64][1u64], t) }
+        if (m & 64u32) != 0u32  { a.direct     = blend(a.direct,     pv[b + 9u64][2u64], t) }
+        if (m & 128u32) != 0u32 { a.ambient    = blend(a.ambient,    pv[b + 9u64][3u64], t) }
+        if (m & 256u32) != 0u32 { a.hail       = blend(a.hail,       pv[b + 8u64][2u64], t) }
+        if vectors {
+            if (m & 4u32) != 0u32 {
+                a.mean = v3_mix(a.mean, xyz(pv[b + 4u64]), t)
+                if t >= 1.0f32 { a.vector = 1u32 }
+            }
+            if (m & 512u32) != 0u32 {
+                amplitude = v3_mix(amplitude, xyz(pv[b + 5u64]), t)
+            }
+            if (m & 1024u32) != 0u32 { turb    = blend(turb,    pv[b + 5u64][3u64], t) }
+            if (m & 2048u32) != 0u32 { scale_m = blend(scale_m, pv[b + 6u64][0u64], t) }
+            if (m & 4096u32) != 0u32 { period  = blend(period,  pv[b + 4u64][3u64], t) }
+            if (m & (512u32 | 1024u32)) != 0u32 {
+                feature = blend(feature, pv[b + 2u64][3u64], t)
+            }
+            a.flow = v3_add(a.flow, v3_scale(region_flow(pv, b, x), t))
+        }
+    }
+    if vectors {
+        let authored = v3_sub(x, s.frame)
+        a.gust = gust_vec(amplitude, turb, scale_m, period, authored, time, feature)
+        a.wind = v3_add(v3_add(a.mean, a.gust), a.flow)
+    }
+    for j in 0u64..s.n[CLOUD].to_u64() {
+        let b = packet_at(pv, CLOUD, j)
+        if pv[b][3u64] > pv[3u64][3u64] { continue }
+        let (cl, sh) = cloud_bank(pv, b, x, time)
+        a.cloud = a.cloud + cl
+        a.shadow = blend(a.shadow, 1.0f32, sh)
+    }
+    if a.cloud > 0.0f32 {
+        if a.density + a.cloud > 4.0f32 { a.clipped = a.clipped | 1u32 }
+        if a.extinction + a.cloud * 0.035f32 > 1.0f32 { a.clipped = a.clipped | 2u32 }
+        a.density = pe_math.f32_min(a.density + a.cloud, 4.0f32)
+        a.extinction = sat(a.extinction + a.cloud * 0.035f32)
+        a.coverage = blend(a.coverage, 1.0f32, sat(a.cloud))
+    }
+    a.direct = a.direct * (1.0f32 - a.shadow)
+    if !grid {
+        for j in 0u64..s.n[SURFACE].to_u64() {
+            let b = packet_at(pv, SURFACE, j)
+            let d = local_vec(v3_sub(x, xyz(pv[b])), pv[b + 2u64])
+            if box_distance(d, xyz(pv[b + 1u64])) >= 0.0f32 {
+                a.surface = 1u32
+                a.sheltered = a.sheltered | pv[b + 1u64][3u64].to_u32()
+                let r3 = pv[b + 3u64]
+                a.wet = r3[0u64]
+                a.standing = r3[1u64]
+                a.cover = r3[2u64]
+            }
+        }
+        if a.sheltered != 0u32 {
+            a.rain = 0.0f32
+            a.snow = 0.0f32
+            a.hail = 0.0f32
+        }
+    }
+    if (s.mask & 4u32) != 0u32 && a.vector != 0u32 && std.f32.abs(v3_dot(a.wind, s.axis)) > 10.0f32 {
+        a.clipped = a.clipped | 4u32
+    }
+    a
+}

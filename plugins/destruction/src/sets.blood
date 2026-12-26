@@ -1,0 +1,787 @@
+/// Constants, rejection codes, deterministic `entity_key`, `Reply`, `PartSet`, `Flags`,
+/// `Edge`, `Size`, and JSON schemas for `pe-destruction`.
+/// 1:1 port of `plugins/destruction/src/lib.rs` and `plugins/destruction/src/sets.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+pub const PLUGIN_ID: str = "destruction"
+pub const SIM_HZ: f32 = 60.0f32
+
+/// Parts that fit one integer mask (small assembly layout).
+pub const N: u64 = 32u64
+/// Bonds that fit the three flag words of a small assembly.
+pub const B: u64 = 96u64
+/// Pool rows a small assembly is padded to.
+pub const P: u64 = 64u64
+/// Event ring rows of a small assembly.
+pub const H: u64 = 336u64
+/// Retained contacts per owner in ranking.
+pub const RANK_KEEP: u64 = 16u64
+/// Rows for contacts beyond the ring in a small assembly (`96 + 4*32 + 64 + 16*32 - 336 = 464`).
+pub const T: u64 = B + 4u64 * N + 64u64 + RANK_KEEP * N - H
+/// Ceilings of one assembly.
+pub const MAX_PARTS: u64 = 4096u64
+pub const MAX_BONDS: u64 = 16_384u64
+pub const MAX_POOL: u64 = 2u64 * MAX_PARTS
+/// Default/minimum concurrent scheduled damage field slots per assembly.
+pub const S: u64 = 4u64
+pub const MAX_SCHEDULED_FIELDS: u64 = 64u64
+/// Material palette slots per debris emitter.
+pub const DEBRIS_PALETTE: u64 = 16u64
+pub const MAX_DEBRIS_PALETTE: u64 = 256u64
+/// Fixed words of a normalized request signature.
+pub const PAYLOAD_WORDS: u64 = 20u64
+/// Cosmetic chip lanes simulated per debris packet workgroup.
+pub const CHIPS_PER_PACKET: u64 = 32u64
+pub const DEFAULT_DEBRIS_PACKETS: u64 = 64u64
+pub const MAX_DEBRIS_PACKETS: u64 = 4096u64
+pub const MAX_DEBRIS_CHIPS: u64 = MAX_DEBRIS_PACKETS * CHIPS_PER_PACKET
+
+// Authoritative status / rejection codes (exact Psychoscript ABI parity).
+pub const ABSENT: u32 = 1u32
+pub const STALE: u32 = 2u32
+pub const ID: u32 = 3u32
+pub const RANGE: u32 = 4u32
+pub const NO_MATCH: u32 = 5u32
+pub const POOL: u32 = 6u32
+pub const LIMIT: u32 = 7u32
+pub const BLOCKED: u32 = 8u32
+pub const CONFLICT: u32 = 9u32
+pub const BUSY: u32 = 10u32
+pub const MISSING: u32 = 11u32
+pub const AUTHORITY: u32 = 12u32
+pub const MALFORMED: u32 = 13u32
+
+/// Deterministic 32-bit non-zero FNV-1a key for string entity IDs
+/// (bit-exact match to `plugins/destruction/src/lib.rs::entity_key`).
+@deterministic
+@overflow(wrap)
+pub fn entity_key(id: str) -> u32 {
+    let bytes: [u8] = id
+    if bytes.len() == 0u64 { return 0u32 }
+    let h: u32 = 0x811c9dc5u32
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u32()) * 0x01000193u32
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+/// Canonicalize `-0.0` and non-finite floats to `+0.0` for bit-exact snapshots and cross-platform digests.
+@inline
+@deterministic
+pub fn canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 || !std.f32.is_finite(v) { 0.0f32 } else { v }
+}
+
+@inline
+@deterministic
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 0u64 } else { (a - 1u64) / b + 1u64 }
+}
+
+@inline
+@deterministic
+pub fn low_mask(n: u32) -> u32 {
+    if n >= 32u32 { 0xffff_ffffu32 } else { (1u32 << n) - 1u32 }
+}
+
+@inline
+@deterministic
+pub fn popcount_u32(v: u32) -> u32 {
+    let x = v - ((v >> 1u32) & 0x5555_5555u32)
+    let y = (x & 0x3333_3333u32) + ((x >> 2u32) & 0x3333_3333u32)
+    let z = (y + (y >> 4u32)) & 0x0f0f_0f0fu32
+    let w = z + (z >> 8u32)
+    (w + (w >> 16u32)) & 0x3fu32
+}
+
+@inline
+@deterministic
+pub fn ctz_u32(v: u32) -> u32 {
+    if v == 0u32 { return 32u32 }
+    let n: u32 = 0u32
+    let x = v
+    if (x & 0x0000_ffffu32) == 0u32 { n += 16u32; x = x >> 16u32 }
+    if (x & 0x0000_00ffu32) == 0u32 { n += 8u32; x = x >> 8u32 }
+    if (x & 0x0000_000fu32) == 0u32 { n += 4u32; x = x >> 4u32 }
+    if (x & 0x0000_0003u32) == 0u32 { n += 2u32; x = x >> 2u32 }
+    if (x & 0x0000_0001u32) == 0u32 { n += 1u32 }
+    n
+}
+
+@inline
+@deterministic
+pub fn clz_u32(v: u32) -> u32 {
+    if v == 0u32 { return 32u32 }
+    let n: u32 = 0u32
+    let x = v
+    if (x & 0xffff_0000u32) == 0u32 { n += 16u32; x = x << 16u32 }
+    if (x & 0xff00_0000u32) == 0u32 { n += 8u32; x = x << 8u32 }
+    if (x & 0xf000_0000u32) == 0u32 { n += 4u32; x = x << 4u32 }
+    if (x & 0xc000_0000u32) == 0u32 { n += 2u32; x = x << 2u32 }
+    if (x & 0x8000_0000u32) == 0u32 { n += 1u32 }
+    n
+}
+
+@inline
+@deterministic
+pub fn ctz_u64(v: u64) -> u32 {
+    let lo = (v & 0xffff_ffffu64).to_u32()
+    if lo != 0u32 { ctz_u32(lo) } else { 32u32 + ctz_u32((v >> 32u64).to_u32()) }
+}
+
+/// Command acknowledgment returned by all mutating destruction methods.
+@derive(Copy, Eq, Show)
+pub struct Reply {
+    pub code: u32
+    pub count: u32
+    pub tick: u32
+}
+
+pub fn Reply.fail(code: u32) -> Reply { Reply { code, count: 0u32, tick: 0u32 } }
+pub fn Reply.ok(count: u32, tick: u32) -> Reply { Reply { code: 0u32, count, tick } }
+
+pub fn Reply.to_json(r: Reply) -> std.json.Value {
+    let o = JObj.new()
+    o.put("accepted", jbool(r.code == 0u32))
+    o.put("code", ju32(r.code))
+    o.put("affected", ju32(r.count))
+    o.put("effective", ju32(r.tick))
+    o.build()
+}
+
+// ============================================================================
+// PartSet (min 1 u32 word; integer mask when <= 32 parts, word array when > 32)
+// ============================================================================
+
+@derive(Show)
+pub struct PartSet {
+    pub words: Vec<u32>
+}
+
+pub fn PartSet.default() -> PartSet {
+    PartSet { words: Vec.filled<u32>(1u64, 0u32) }
+}
+
+pub fn PartSet.sized(count: u64) -> PartSet {
+    let w = div_ceil_u64(count, 32u64)
+    let len = if w < 1u64 { 1u64 } else { w }
+    PartSet { words: Vec.filled<u32>(len, 0u32) }
+}
+
+pub fn PartSet.from_u32(mask: u32) -> PartSet {
+    let v = Vec.with_capacity<u32>(1u64)
+    v.push(mask)
+    PartSet { words: move v }
+}
+
+pub fn PartSet.from_words(ws: [u32]) -> PartSet {
+    if ws.len() == 0u64 { return PartSet.default() }
+    let v = Vec.with_capacity<u32>(ws.len())
+    for i in 0u64..ws.len() { v.push(ws[i]) }
+    PartSet { words: move v }
+}
+
+pub fn PartSet.one(count: u64, member: u64) -> PartSet {
+    let out = PartSet.sized(count)
+    out.mark(member, true)
+    out
+}
+
+pub fn PartSet.first_n(count: u64) -> PartSet {
+    let out = PartSet.sized(count)
+    for k in 0u64..out.words.len() {
+        let rem = if count > k * 32u64 { count - k * 32u64 } else { 0u64 }
+        let clamped = if rem > 32u64 { 32u32 } else { rem.to_u32() }
+        out.words[k] = low_mask(clamped)
+    }
+    out
+}
+
+pub fn PartSet.duplicate(s: PartSet) -> PartSet {
+    PartSet.from_words(s.words.view_of())
+}
+
+pub fn PartSet.fit(mut s: PartSet, count: u64) {
+    let used: u64 = 0u64
+    let i: u64 = s.words.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.words[i] != 0u32 {
+            used = i + 1u64
+            break
+        }
+    }
+    let need = div_ceil_u64(count, 32u64)
+    let target = if need < 1u64 { 1u64 } else { need }
+    let words = if used > target { used } else { target }
+    if words < s.words.len() {
+        s.words.truncate(words)
+    } else {
+        while s.words.len() < words { s.words.push(0u32) }
+    }
+}
+
+@inline
+@deterministic
+pub fn PartSet.word_at(s: PartSet, idx: u64) -> u32 {
+    if idx < s.words.len() { s.words[idx] } else { 0u32 }
+}
+
+@inline
+@deterministic
+pub fn PartSet.has(s: PartSet, i: u64) -> bool {
+    let wi = i / 32u64
+    if wi >= s.words.len() { return false }
+    ((s.words[wi] >> (i % 32u64).to_u32()) & 1u32) != 0u32
+}
+
+@inline
+@deterministic
+pub fn PartSet.mark(mut s: PartSet, i: u64, yes: bool) {
+    let wi = i / 32u64
+    if wi >= s.words.len() { return }
+    let bit = 1u32 << (i % 32u64).to_u32()
+    if yes {
+        s.words[wi] = s.words[wi] | bit
+    } else {
+        s.words[wi] = s.words[wi] & (bit ^ 0xffff_ffffu32)
+    }
+}
+
+@deterministic
+pub fn PartSet.count(s: PartSet) -> u32 {
+    let total: u32 = 0u32
+    for i in 0u64..s.words.len() {
+        total += popcount_u32(s.words[i])
+    }
+    total
+}
+
+@deterministic
+pub fn PartSet.is_empty(s: PartSet) -> bool {
+    for i in 0u64..s.words.len() {
+        if s.words[i] != 0u32 { return false }
+    }
+    true
+}
+
+pub fn PartSet.clear(mut s: PartSet) {
+    for i in 0u64..s.words.len() { s.words[i] = 0u32 }
+}
+
+@deterministic
+pub fn PartSet.first(s: PartSet) -> Option<u64> {
+    for k in 0u64..s.words.len() {
+        let w = s.words[k]
+        if w != 0u32 {
+            return .Some(k * 32u64 + ctz_u32(w).to_u64())
+        }
+    }
+    .None
+}
+
+/// Returns all set member indices in strictly ascending order.
+@deterministic
+pub fn PartSet.members(s: PartSet) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(s.count().to_u64())
+    for k in 0u64..s.words.len() {
+        let left = s.words[k]
+        while left != 0u32 {
+            let b = ctz_u32(left).to_u64()
+            left = left & (left - 1u32)
+            out.push(k * 32u64 + b)
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn PartSet.eq_set(a: PartSet, b: PartSet) -> bool {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    for i in 0u64..n {
+        if a.word_at(i) != b.word_at(i) { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn PartSet.cmp_set(a: PartSet, b: PartSet) -> Ordering {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let wa = a.word_at(i)
+        let wb = b.word_at(i)
+        if wa < wb { return .Less }
+        if wa > wb { return .Greater }
+    }
+    .Equal
+}
+
+@deterministic
+pub fn PartSet.overlaps(a: PartSet, b: PartSet) -> bool {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    for i in 0u64..n {
+        if (a.word_at(i) & b.word_at(i)) != 0u32 { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn PartSet.within(a: PartSet, b: PartSet) -> bool {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    for i in 0u64..n {
+        let wa = a.word_at(i)
+        let wb = b.word_at(i)
+        if (wa & (wb ^ 0xffff_ffffu32)) != 0u32 { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn PartSet.changed(a: PartSet, b: PartSet) -> PartSet {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        out.push(a.word_at(i) ^ b.word_at(i))
+    }
+    PartSet { words: move out }
+}
+
+@deterministic
+pub fn PartSet.difference_count(a: PartSet, b: PartSet) -> u32 {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    let total: u32 = 0u32
+    for i in 0u64..n {
+        total += popcount_u32(a.word_at(i) ^ b.word_at(i))
+    }
+    total
+}
+
+pub fn PartSet.add(mut a: PartSet, b: PartSet) {
+    let n = if a.words.len() < b.words.len() { a.words.len() } else { b.words.len() }
+    for i in 0u64..n {
+        a.words[i] = a.words[i] | b.words[i]
+    }
+}
+
+pub fn PartSet.remove(mut a: PartSet, b: PartSet) {
+    let n = if a.words.len() < b.words.len() { a.words.len() } else { b.words.len() }
+    for i in 0u64..n {
+        a.words[i] = a.words[i] & (b.words[i] ^ 0xffff_ffffu32)
+    }
+}
+
+pub fn PartSet.keep(mut a: PartSet, b: PartSet) {
+    for i in 0u64..a.words.len() {
+        a.words[i] = a.words[i] & b.word_at(i)
+    }
+}
+
+/// Words from index 1 up to the last non-zero word (matches `sets.rs::upper_words`).
+pub fn PartSet.upper_words(s: PartSet) -> Vec<u32> {
+    let end: u64 = 1u64
+    let i = s.words.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.words[i] != 0u32 {
+            end = i + 1u64
+            break
+        }
+    }
+    let out = Vec.new<u32>()
+    if end > 1u64 {
+        for j in 1u64..end {
+            out.push(s.words[j])
+        }
+    }
+    out
+}
+
+pub fn PartSet.to_json(s: PartSet) -> std.json.Value {
+    if s.words.len() == 1u64 {
+        ju32(s.words[0u64])
+    } else {
+        ju32_list(s.words.view_of())
+    }
+}
+
+pub fn PartSet.from_json(v: std.json.Value) -> Option<PartSet> {
+    match v {
+        .List { items } => {
+            if items.len() > div_ceil_u64(MAX_PARTS, 32u64) { return .None }
+            let ws = Vec.with_capacity<u32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(w) = j_as_u32_exact(items[i]) else { return .None }
+                ws.push(w)
+            }
+            .Some(PartSet.from_words(ws.view_of()))
+        }
+        _ => {
+            let .Some(mask) = j_as_u32_exact(v) else { return .None }
+            .Some(PartSet.from_u32(mask))
+        }
+    }
+}
+
+// ============================================================================
+// Flags (min 3 u32 words = 96 bonds, always serialized as JSON array of u32)
+// ============================================================================
+
+@derive(Show)
+pub struct Flags {
+    pub words: Vec<u32>
+}
+
+pub fn Flags.default() -> Flags {
+    Flags { words: Vec.filled<u32>(3u64, 0u32) }
+}
+
+pub fn Flags.sized(count: u64) -> Flags {
+    let w = div_ceil_u64(count, 32u64)
+    let len = if w < 3u64 { 3u64 } else { w }
+    Flags { words: Vec.filled<u32>(len, 0u32) }
+}
+
+pub fn Flags.from_words(ws: [u32]) -> Flags {
+    let len = if ws.len() < 3u64 { 3u64 } else { ws.len() }
+    let v = Vec.filled<u32>(len, 0u32)
+    for i in 0u64..ws.len() { v[i] = ws[i] }
+    Flags { words: move v }
+}
+
+pub fn Flags.duplicate(f: Flags) -> Flags {
+    Flags.from_words(f.words.view_of())
+}
+
+pub fn Flags.fit(mut f: Flags, count: u64) {
+    let used: u64 = 0u64
+    let i = f.words.len()
+    while i > 0u64 {
+        i -= 1u64
+        if f.words[i] != 0u32 {
+            used = i + 1u64
+            break
+        }
+    }
+    let need = div_ceil_u64(count, 32u64)
+    let target = if need < 3u64 { 3u64 } else { need }
+    let words = if used > target { used } else { target }
+    if words < f.words.len() {
+        f.words.truncate(words)
+    } else {
+        while f.words.len() < words { f.words.push(0u32) }
+    }
+}
+
+@inline
+@deterministic
+pub fn Flags.word_at(f: Flags, idx: u64) -> u32 {
+    if idx < f.words.len() { f.words[idx] } else { 0u32 }
+}
+
+@inline
+@deterministic
+pub fn Flags.has(f: Flags, i: u64) -> bool {
+    let wi = i / 32u64
+    if wi >= f.words.len() { return false }
+    ((f.words[wi] >> (i % 32u64).to_u32()) & 1u32) != 0u32
+}
+
+@inline
+@deterministic
+pub fn Flags.mark(mut f: Flags, i: u64, yes: bool) {
+    let wi = i / 32u64
+    if wi >= f.words.len() { return }
+    let bit = 1u32 << (i % 32u64).to_u32()
+    if yes {
+        f.words[wi] = f.words[wi] | bit
+    } else {
+        f.words[wi] = f.words[wi] & (bit ^ 0xffff_ffffu32)
+    }
+}
+
+@deterministic
+pub fn Flags.count(f: Flags) -> u32 {
+    let total: u32 = 0u32
+    for i in 0u64..f.words.len() { total += popcount_u32(f.words[i]) }
+    total
+}
+
+@deterministic
+pub fn Flags.first(f: Flags) -> Option<u64> {
+    for k in 0u64..f.words.len() {
+        let w = f.words[k]
+        if w != 0u32 { return .Some(k * 32u64 + ctz_u32(w).to_u64()) }
+    }
+    .None
+}
+
+@deterministic
+pub fn Flags.members(f: Flags) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(f.count().to_u64())
+    for k in 0u64..f.words.len() {
+        let left = f.words[k]
+        while left != 0u32 {
+            let b = ctz_u32(left).to_u64()
+            left = left & (left - 1u32)
+            out.push(k * 32u64 + b)
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn Flags.eq_flags(a: Flags, b: Flags) -> bool {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    for i in 0u64..n {
+        if a.word_at(i) != b.word_at(i) { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn Flags.changed(a: Flags, b: Flags) -> Flags {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { out.push(a.word_at(i) ^ b.word_at(i)) }
+    Flags { words: move out }
+}
+
+@deterministic
+pub fn Flags.difference_count(a: Flags, b: Flags) -> u32 {
+    let n = if a.words.len() > b.words.len() { a.words.len() } else { b.words.len() }
+    let total: u32 = 0u32
+    for i in 0u64..n { total += popcount_u32(a.word_at(i) ^ b.word_at(i)) }
+    total
+}
+
+pub fn Flags.to_json(f: Flags) -> std.json.Value {
+    ju32_list(f.words.view_of())
+}
+
+pub fn Flags.from_json(v: std.json.Value) -> Option<Flags> {
+    match v {
+        .List { items } => {
+            if items.len() < 3u64 || items.len() > div_ceil_u64(MAX_BONDS, 32u64) { return .None }
+            let ws = Vec.with_capacity<u32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(w) = j_as_u32_exact(items[i]) else { return .None }
+                ws.push(w)
+            }
+            .Some(Flags.from_words(ws.view_of()))
+        }
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Edge (Mask(u32) for <= 32 parts, Pair([u32; 2]) for wider assemblies)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Edge {
+    Mask { mask: u32 }
+    Pair { ends: [u32; 2] }
+}
+
+pub fn Edge.default() -> Edge { Edge.Mask { mask: 0u32 } }
+
+@deterministic
+pub fn Edge.ends(e: Edge) -> Option<[u32; 2]> {
+    match e {
+        .Mask { mask } => {
+            if popcount_u32(mask) == 2u32 {
+                .Some([ctz_u32(mask), 31u32 - clz_u32(mask)])
+            } else {
+                .None
+            }
+        }
+        .Pair { ends } => {
+            let a = ends[0u64]
+            let b = ends[1u64]
+            if a == b {
+                .None
+            } else if a < b {
+                .Some([a, b])
+            } else {
+                .Some([b, a])
+            }
+        }
+    }
+}
+
+pub fn Edge.fit(mut e: Edge, parts: u64) {
+    if parts > N {
+        match e.ends() {
+            .Some(pair) => { e = Edge.Pair { ends: pair } }
+            .None => {
+                if e is .Mask { mask } && mask == 0u32 {
+                    e = Edge.Pair { ends: [0u32, 0u32] }
+                }
+            }
+        }
+    } else if e is .Pair { ends } {
+        match e.ends() {
+            .Some(pair) => {
+                if pair[1u64] < 32u32 {
+                    e = Edge.Mask { mask: (1u32 << pair[0u64]) | (1u32 << pair[1u64]) }
+                }
+            }
+            .None => {
+                if ends[0u64] == 0u32 && ends[1u64] == 0u32 {
+                    e = Edge.Mask { mask: 0u32 }
+                }
+            }
+        }
+    }
+}
+
+pub fn Edge.to_json(e: Edge) -> std.json.Value {
+    match e {
+        .Mask { mask } => ju32(mask)
+        .Pair { ends } => {
+            let xs = Vec.with_capacity<std.json.Value>(2u64)
+            xs.push(ju32(ends[0u64]))
+            xs.push(ju32(ends[1u64]))
+            jlist(move xs)
+        }
+    }
+}
+
+pub fn Edge.from_json(v: std.json.Value) -> Option<Edge> {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { return .None }
+            let .Some(a) = j_as_u32_exact(items[0u64]) else { return .None }
+            let .Some(b) = j_as_u32_exact(items[1u64]) else { return .None }
+            .Some(Edge.Pair { ends: [a, b] })
+        }
+        _ => {
+            let .Some(mask) = j_as_u32_exact(v) else { return .None }
+            .Some(Edge.Mask { mask })
+        }
+    }
+}
+
+// ============================================================================
+// Size (exact narrow vs wide sizing rules matching `sets.rs::Size`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AssemblySize {
+    pub parts: u64
+    pub bonds: u64
+}
+
+pub const SIZE_SMALL: AssemblySize = AssemblySize { parts: N, bonds: B }
+
+@inline
+@deterministic
+pub fn AssemblySize.small(s: AssemblySize) -> bool {
+    s.parts <= N && s.bonds <= B
+}
+
+@inline
+@deterministic
+pub fn AssemblySize.part_rows(s: AssemblySize) -> u64 {
+    if s.parts > N { s.parts } else { N }
+}
+
+@inline
+@deterministic
+pub fn AssemblySize.bond_rows(s: AssemblySize) -> u64 {
+    if s.bonds > B { s.bonds } else { B }
+}
+
+@inline
+@deterministic
+pub fn AssemblySize.flag_words(s: AssemblySize) -> u64 {
+    div_ceil_u64(s.bond_rows(), 32u64)
+}
+
+@inline
+@deterministic
+pub fn AssemblySize.ring_rows(s: AssemblySize) -> u64 {
+    let calc = s.bond_rows() + 5u64 * s.part_rows() + 64u64
+    if calc > H { calc } else { H }
+}
+
+@inline
+@deterministic
+pub fn AssemblySize.tail_rows(s: AssemblySize) -> u64 {
+    if s.small() { T } else { RANK_KEEP * s.part_rows() }
+}
+
+@inline
+@deterministic
+pub fn AssemblySize.reserve(s: AssemblySize) -> u64 {
+    s.parts * if s.small() { 2u64 } else { 3u64 }
+}
+
+// ============================================================================
+// JSON Schema Helpers (exact parity with `sets.rs`)
+// ============================================================================
+
+pub fn part_set_schema() -> std.json.Value {
+    let int_s = JObj.new()
+    int_s.put("type", jstr("integer"))
+    int_s.put("minimum", ju32(0u32))
+    int_s.put("maximum", ju32(0xffff_ffffu32))
+
+    let arr_s = JObj.new()
+    arr_s.put("type", jstr("array"))
+    arr_s.put("items", jclone(int_s.build()))
+    arr_s.put("maxItems", ju64(div_ceil_u64(MAX_PARTS, 32u64)))
+
+    let int_s2 = JObj.new()
+    int_s2.put("type", jstr("integer"))
+    int_s2.put("minimum", ju32(0u32))
+    int_s2.put("maximum", ju32(0xffff_ffffu32))
+
+    let alts = Vec.with_capacity<std.json.Value>(2u64)
+    alts.push(int_s2.build())
+    alts.push(arr_s.build())
+    let o = JObj.new()
+    o.put("anyOf", jlist(move alts))
+    o.build()
+}
+
+pub fn flags_schema() -> std.json.Value {
+    let item = JObj.new()
+    item.put("type", jstr("integer"))
+    item.put("minimum", ju32(0u32))
+    item.put("maximum", ju32(0xffff_ffffu32))
+    let o = JObj.new()
+    o.put("type", jstr("array"))
+    o.put("items", item.build())
+    o.put("minItems", ju32(3u32))
+    o.put("maxItems", ju64(div_ceil_u64(MAX_BONDS, 32u64)))
+    o.build()
+}
+
+pub fn edge_schema() -> std.json.Value {
+    let m = JObj.new()
+    m.put("type", jstr("integer"))
+    m.put("minimum", ju32(0u32))
+    m.put("maximum", ju32(0xffff_ffffu32))
+
+    let pi = JObj.new()
+    pi.put("type", jstr("integer"))
+    pi.put("minimum", ju32(0u32))
+    pi.put("maximum", ju64(MAX_PARTS - 1u64))
+
+    let p = JObj.new()
+    p.put("type", jstr("array"))
+    p.put("items", pi.build())
+    p.put("minItems", ju32(2u32))
+    p.put("maxItems", ju32(2u32))
+
+    let alts = Vec.with_capacity<std.json.Value>(2u64)
+    alts.push(m.build())
+    alts.push(p.build())
+    let o = JObj.new()
+    o.put("anyOf", jlist(move alts))
+    o.build()
+}

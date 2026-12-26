@@ -1,0 +1,419 @@
+/// Venom Phase 5.3 — Sub-second definition-level live hot-swap (`@hot_swappable`) runtime
+/// and compiler driver for `pe-script`, sitting alongside Baku whole-script `cdylib` hot-loading.
+///
+/// Wraps Venom v5's `--hot-swap` host trampoline registry, `--emit patch-dylib --patch-def <fqn>`
+/// single-definition compiler path, and `std.hot_swap` atomic `sig_hash`-verified slot swapping
+/// + instantaneous LIFO `HotPatchTxn.rollback()` without restarting or losing host state.
+namespace pe_script
+
+/// Configuration for compiling a single `@hot_swappable` definition into a patch `.dylib`/`.so`.
+pub struct HotPatchOptions {
+    /// Optional explicit Venom v5 compiler binary path (falls back to `VENOM_BIN`, then
+    /// `$HOME/.blood/toolchains/venom-v5/venom`, then `$HOME/.blood/bin/venom`).
+    pub compiler_bin: str
+    /// Optional explicit `BLOOD_STD_STORE` path (falls back to `BLOOD_STD_STORE` env var, then
+    /// `$HOME/.blood/toolchains/venom-v5/std-store`).
+    pub std_store: str
+    /// Package or workspace directory containing the edited `.blood`/`.venom` sources.
+    pub workspace_dir: str
+    /// Entry target passed to `venom build` (e.g. `"gameplay_pkg.main"`).
+    pub entry_target: str
+    /// Incremental `--db` cache directory shared with the `--hot-swap` host build for sub-300ms warm patches.
+    pub db_dir: str
+    /// Compile patch with `--release` (`-O2` clang dynamiclib).
+    pub release: bool
+    /// Pass `--fp-strict` for deterministic IEEE-754 arithmetic parity.
+    pub fp_strict: bool
+}
+
+pub fn HotPatchOptions.default(workspace_dir: str, entry_target: str, db_dir: str) -> HotPatchOptions {
+    HotPatchOptions {
+        compiler_bin: ""
+        std_store: ""
+        workspace_dir: workspace_dir.clone()
+        entry_target: entry_target.clone()
+        db_dir: db_dir.clone()
+        release: true
+        fp_strict: true
+    }
+}
+
+/// Output of `compile_def_patch(...)`: the compiled patch dylib path plus parsed ABI metadata.
+@derive(std.Eq, std.Show)
+pub struct CompiledDefPatch {
+    pub def_fqn: str
+    pub dylib_path: str
+    /// 64-bit canonical ABI `sig_hash` reported by Venom v5 `--emit patch-dylib`, if parsed.
+    pub sig_hash: Option<u64>
+    /// Internal emit+clang latency in milliseconds reported by Venom v5, if parsed.
+    pub compiler_ms: Option<u64>
+    pub compiler_stdout: str
+    pub compiler_stderr: str
+}
+
+/// Outcome of a validated, atomically committed definition hot-patch.
+@derive(std.Eq, std.Show)
+pub struct HotPatchApplied {
+    pub def_fqn: str
+    pub dylib_path: str
+    pub host_sig_hash: u64
+    pub patched_count: u64
+    pub generation: u32
+}
+
+/// Outcome of rolling back the most recent live definition hot-patch.
+@derive(std.Eq, std.Show)
+pub struct HotPatchRolledBack {
+    pub def_fqn: str
+    pub restored_count: u64
+    pub generation: u32
+    pub remaining_depth: u64
+}
+
+/// Structured errors for definition-level compilation, signature verification, swapping, and rollback.
+@derive(std.Eq, std.Show)
+pub enum HotPatchError {
+    InvalidDefFqn { fqn: str, reason: str }
+    Io { msg: str }
+    CompilerFailed { exit_code: i32, stdout: str, stderr: str }
+    NotHotSwapHost
+    SlotNotFound { fqn: str }
+    ExpectedSigMismatch { fqn: str, expected: u64, actual: u64 }
+    HostSwap { err: std.hot_swap.HotSwapError }
+    NoActivePatch
+}
+
+priv struct ActiveHotPatch {
+    def_fqn: str
+    txn: std.hot_swap.HotPatchTxn
+}
+
+/// Live in-process definition-level hot-patch session attached to the current `--hot-swap` host's
+/// `std.hot_swap.HotSwapTable`, maintaining an atomic rollback stack (`active`) and audit counters.
+pub struct HotPatchSession {
+    priv table: std.hot_swap.HotSwapTable
+    priv active: Vec<ActiveHotPatch>
+    pub generation: u32
+    pub total_applied: u64
+    pub total_rollbacks: u64
+    pub total_rejected: u64
+}
+
+/// Discovers all `@hot_swappable` dispatch slots registered in the running `--hot-swap` host.
+pub fn HotPatchSession.attach() -> HotPatchSession {
+    HotPatchSession {
+        table: std.hot_swap.HotSwapTable.host()
+        active: []
+        generation: 0u32
+        total_applied: 0u64
+        total_rollbacks: 0u64
+        total_rejected: 0u64
+    }
+}
+
+pub fn HotPatchSession.slot_count(s: HotPatchSession) -> u64 {
+    s.table.slot_count()
+}
+
+pub fn HotPatchSession.registered_defs(s: HotPatchSession) -> Vec<str> {
+    s.table.names()
+}
+
+pub fn HotPatchSession.has_def(s: HotPatchSession, def_fqn: str) -> bool {
+    s.table.has_fn(def_fqn)
+}
+
+pub fn HotPatchSession.sig_hash_of(s: HotPatchSession, def_fqn: str) -> Option<u64> {
+    s.table.sig_hash_of(def_fqn)
+}
+
+pub fn HotPatchSession.active_ptr_of(s: HotPatchSession, def_fqn: str) -> Option<u64> {
+    s.table.active_ptr_of(def_fqn)
+}
+
+pub fn HotPatchSession.active_patch_depth(s: HotPatchSession) -> u64 {
+    s.active.len()
+}
+
+/// Validates a `--patch-def <fqn>` identifier before spawning the compiler.
+pub fn validate_def_fqn(fqn: str) -> Result<(), HotPatchError> {
+    let trimmed = fqn.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(.InvalidDefFqn { fqn: fqn.clone(), reason: "definition FQN must not be empty" })
+    }
+    let bytes: [u8] = trimmed
+    let has_dot = false
+    for i in 0u64..bytes.len() {
+        let ch = bytes[i]
+        let is_alnum = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8 // '_'
+        if ch == 46u8 { // '.'
+            if i == 0u64 || i + 1u64 == bytes.len() || bytes[i - 1u64] == 46u8 {
+                return .Err(.InvalidDefFqn { fqn: fqn.clone(), reason: "malformed dot separator in FQN" })
+            }
+            has_dot = true
+        } else if !is_alnum {
+            return .Err(.InvalidDefFqn { fqn: fqn.clone(), reason: "FQN contains invalid characters" })
+        }
+    }
+    if !has_dot {
+        return .Err(.InvalidDefFqn { fqn: fqn.clone(), reason: "FQN must be namespace-qualified (e.g. `ns.fn_name`)" })
+    }
+    .Ok(())
+}
+
+/// Parses an unsigned base-10 integer immediately following `prefix` inside `text`.
+priv fn parse_u64_after(text: str, prefix: str) -> Option<u64> {
+    let tb: [u8] = text
+    let pb: [u8] = prefix
+    if pb.len() == 0u64 || tb.len() < pb.len() { return .None }
+    let limit = tb.len() - pb.len()
+    for i in 0u64..(limit + 1u64) {
+        let matched = for j in 0u64..pb.len() {
+            if tb[i + j] != pb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            let k = i + pb.len()
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while k < tb.len() {
+                let ch = tb[k]
+                if ch >= 48u8 && ch <= 57u8 {
+                    val = val * 10u64 + (ch - 48u8).to_u64()
+                    digits += 1u64
+                    k += 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 { return .Some(val) }
+        }
+    }
+    .None
+}
+
+/// Parses compiler-reported `(sig=<u64>, <ms>ms)` from Venom v5 `--emit patch-dylib` stdout.
+pub fn parse_patch_stdout_meta(stdout: str) -> (Option<u64>, Option<u64>) {
+    let sig = parse_u64_after(stdout, "sig=")
+    // Format is `(sig=<digits>, <ms>ms)`
+    let ms = parse_u64_after(stdout, ", ")
+    (sig, ms)
+}
+
+/// Resolves Venom v5 binary & std-store path (`opts` -> `VENOM_BIN`/`BLOOD_STD_STORE` ->
+/// `$HOME/.blood/toolchains/venom-v5/{venom,std-store}` -> `$HOME/.blood/bin/venom`).
+priv fn resolve_hot_patch_toolchain(opts: HotPatchOptions) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let home = match std.sys.Env.var("HOME") { .Some(v) => v, .None => "" }
+    let v5_bin = if home.len() > 0u64 { "${home}/.blood/toolchains/venom-v5/venom" } else { "" }
+    let v5_store = if home.len() > 0u64 { "${home}/.blood/toolchains/venom-v5/std-store" } else { "" }
+
+    let bin = if opts.compiler_bin.len() > 0u64 {
+        opts.compiler_bin.clone()
+    } else {
+        match std.sys.Env.var("VENOM_BIN") {
+            .Some(v) if v.len() > 0u64 => v
+            _ => {
+                let has_v5 = if v5_bin.len() > 0u64 {
+                    (try std.sys.Fs.exists(v5_bin)).ok() ?? false
+                } else {
+                    false
+                }
+                if has_v5 {
+                    v5_bin
+                } else if home.len() > 0u64 {
+                    "${home}/.blood/bin/venom"
+                } else {
+                    "venom"
+                }
+            }
+        }
+    }
+
+    let store = if opts.std_store.len() > 0u64 {
+        opts.std_store.clone()
+    } else {
+        match std.sys.Env.var("BLOOD_STD_STORE") {
+            .Some(v) if v.len() > 0u64 => v
+            _ => {
+                let has_v5s = if v5_store.len() > 0u64 {
+                    (try std.sys.Fs.exists(v5_store)).ok() ?? false
+                } else {
+                    false
+                }
+                if has_v5s { v5_store } else { "" }
+            }
+        }
+    }
+    (bin, store)
+}
+
+/// Compiles ONLY the single `@hot_swappable` definition `def_fqn` into a native patch
+/// `.dylib`/`.so` via Venom v5 `build --emit patch-dylib --patch-def <fqn>`.
+pub fn compile_def_patch(
+    opts: HotPatchOptions,
+    def_fqn: str,
+    out_dylib_path: str,
+) -> Result<CompiledDefPatch, HotPatchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    validate_def_fqn(def_fqn)?
+    if opts.workspace_dir.trim().len() == 0u64 || opts.entry_target.trim().len() == 0u64 {
+        return .Err(.Io { msg: "HotPatchOptions requires non-empty workspace_dir and entry_target" })
+    }
+    if out_dylib_path.trim().len() == 0u64 {
+        return .Err(.Io { msg: "out_dylib_path must not be empty" })
+    }
+
+    let (compiler_bin, std_store) = resolve_hot_patch_toolchain(opts)
+    let cmd = if std_store.len() > 0u64 {
+        let c = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut c, "BLOOD_STD_STORE=${std_store}")
+        std.sys.arg(mut c, compiler_bin)
+        c
+    } else {
+        std.sys.command(compiler_bin)
+    }
+    std.sys.arg(mut cmd, "build")
+    if opts.release {
+        std.sys.arg(mut cmd, "--release")
+    }
+    if opts.fp_strict {
+        std.sys.arg(mut cmd, "--fp-strict")
+    }
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "patch-dylib")
+    std.sys.arg(mut cmd, "--patch-def")
+    std.sys.arg(mut cmd, def_fqn)
+    if opts.db_dir.len() > 0u64 {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, opts.db_dir)
+    }
+    std.sys.arg(mut cmd, opts.entry_target)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_dylib_path)
+    std.sys.in_dir(mut cmd, opts.workspace_dir)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err(.Io { msg: "failed to spawn Venom v5 --emit patch-dylib compiler process" })
+    }
+    let exit_code: i32 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i32()
+        std.sys.Exit.Signal { number } => -(number.to_i32())
+        _ => -1i32
+    }
+    if exit_code != 0i32 {
+        return .Err(.CompilerFailed {
+            exit_code
+            stdout: out.stdout
+            stderr: out.stderr
+        })
+    }
+
+    let (sig_hash, compiler_ms) = parse_patch_stdout_meta(out.stdout)
+    .Ok(CompiledDefPatch {
+        def_fqn: def_fqn.clone()
+        dylib_path: out_dylib_path.clone()
+        sig_hash
+        compiler_ms
+        compiler_stdout: out.stdout
+        compiler_stderr: out.stderr
+    })
+}
+
+/// Verifies host slot existence & `sig_hash` equality BEFORE atomically swapping `def_fqn`
+/// inside the live running process via `std.hot_swap.HotSwapTable.apply_patch`.
+///
+/// If `expected_sig_hash` is `.Some(h)`, verifies `h == host_sig_hash` up front AND relies on
+/// `std.hot_swap`'s all-or-nothing `sig_hash` check on every exported entry in `dylib_path`.
+/// Any mismatch leaves all live dispatch slots 100% untouched and increments `sess.total_rejected`.
+pub fn apply_def_patch(
+    mut sess: HotPatchSession,
+    def_fqn: str,
+    dylib_path: str,
+    expected_sig_hash: Option<u64>,
+) -> Result<HotPatchApplied, HotPatchError> {
+    if sess.table.slot_count() == 0u64 {
+        sess.total_rejected += 1u64
+        return .Err(.NotHotSwapHost)
+    }
+    let .Some(host_sig) = sess.table.sig_hash_of(def_fqn) else {
+        sess.total_rejected += 1u64
+        return .Err(.SlotNotFound { fqn: def_fqn.clone() })
+    }
+    if expected_sig_hash is .Some(exp) && exp != host_sig {
+        sess.total_rejected += 1u64
+        return .Err(.ExpectedSigMismatch { fqn: def_fqn.clone(), expected: exp, actual: host_sig })
+    }
+
+    let txn = match sess.table.apply_patch(dylib_path) {
+        .Ok(t) => move t
+        .Err(err) => {
+            sess.total_rejected += 1u64
+            return .Err(.HostSwap { err })
+        }
+    }
+    let patched_count = txn.patched_count()
+    sess.active.push(ActiveHotPatch { def_fqn: def_fqn.clone(), txn: move txn })
+    sess.generation += 1u32
+    sess.total_applied += 1u64
+
+    .Ok(HotPatchApplied {
+        def_fqn: def_fqn.clone()
+        dylib_path: dylib_path.clone()
+        host_sig_hash: host_sig
+        patched_count
+        generation: sess.generation
+    })
+}
+
+/// Atomically rolls back the most recently applied definition patch in `sess`, restoring the
+/// exact previous function pointer without disturbing host memory or state.
+pub fn rollback_def_patch(mut sess: HotPatchSession) -> Result<HotPatchRolledBack, HotPatchError> {
+    if sess.active.len() == 0u64 {
+        return .Err(.NoActivePatch)
+    }
+    let entry = sess.active.pop() catch {
+        _ => return .Err(.NoActivePatch)
+    }
+    let fqn = entry.def_fqn.clone()
+    let restored_count = match entry.txn.rollback() {
+        .Ok(n) => n
+        .Err(err) => return .Err(.HostSwap { err })
+    }
+    sess.total_rollbacks += 1u64
+    .Ok(HotPatchRolledBack {
+        def_fqn: fqn
+        restored_count
+        generation: sess.generation
+        remaining_depth: sess.active.len()
+    })
+}
+
+/// Method convenience wrapper for `apply_def_patch`.
+pub fn HotPatchSession.apply_def_patch(
+    mut sess: HotPatchSession,
+    def_fqn: str,
+    dylib_path: str,
+    expected_sig_hash: Option<u64>,
+) -> Result<HotPatchApplied, HotPatchError> {
+    apply_def_patch(mut sess, def_fqn, dylib_path, expected_sig_hash)
+}
+
+/// Method convenience wrapper for `rollback_def_patch`.
+pub fn HotPatchSession.rollback_def_patch(mut sess: HotPatchSession) -> Result<HotPatchRolledBack, HotPatchError> {
+    rollback_def_patch(mut sess)
+}
+
+/// Atomically rolls back every stacked definition patch in reverse application order.
+pub fn HotPatchSession.rollback_all(mut sess: HotPatchSession) -> Result<u64, HotPatchError> {
+    let total: u64 = 0u64
+    while sess.active.len() > 0u64 {
+        let rb = rollback_def_patch(mut sess)?
+        total += rb.restored_count
+    }
+    .Ok(total)
+}

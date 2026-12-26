@@ -1,0 +1,632 @@
+/// Self-contained pure-Blood deterministic physics, contact, overlap query, and terrain bridge
+/// (`PhysicsWorld`, `BodyDef`, `BodyPose`, `ContactEvent`, `TerrainSurface`) matching the exact
+/// `crates/world/src/physics` surface used by `pe-destruction` (assemblies & breakables).
+/// Zero `packages/world` dependency, zero `std.Unsafe`, zero FFI, `@deterministic`, Wasm32-clean.
+namespace pe_destruction
+
+pub const GROUND_ID: str = "__ground__"
+
+@derive(Copy, Eq, Show)
+pub enum BodyKind {
+    Static
+    Kinematic
+    Dynamic
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContactPhase {
+    Begin
+    Stay
+    End
+}
+
+@derive(Eq, Show)
+pub struct ContactEvent {
+    pub a: str
+    pub b: str
+    pub phase: ContactPhase
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub impulse: f32
+    pub closing_speed: f32
+    pub sensor: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodyPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub enabled: bool
+    pub sleeping: bool
+}
+
+pub fn BodyPose.default() -> BodyPose {
+    BodyPose {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        enabled: true
+        sleeping: false
+    }
+}
+
+/// Conservative collision shape for destruction physics queries and breakable lumps.
+@derive(Eq)
+pub enum PhysShape {
+    Box { half_extents: [f32; 3] }
+    Convex { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+    Compound { parts: Vec<PhysShape> }
+    Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+}
+
+pub fn PhysShape.duplicate(s: PhysShape) -> PhysShape {
+    match s {
+        .Box { half_extents } => PhysShape.Box { half_extents }
+        .Convex { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            PhysShape.Convex { vertices: move vs, triangles: move ts }
+        }
+        .Compound { parts } => {
+            let ps = Vec.with_capacity<PhysShape>(parts.len())
+            for i in 0u64..parts.len() { ps.push(parts[i].duplicate()) }
+            PhysShape.Compound { parts: move ps }
+        }
+        .Mesh { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            PhysShape.Mesh { vertices: move vs, triangles: move ts }
+        }
+    }
+}
+
+/// Computes local AABB half-extents of a `PhysShape` for conservative overlap/ground tests.
+@deterministic
+pub fn PhysShape.local_half_extents(s: PhysShape) -> [f32; 3] {
+    match s {
+        .Box { half_extents } => half_extents
+        .Convex { vertices, .. } => {
+            let m = [0.02f32, 0.02f32, 0.02f32]
+            for i in 0u64..vertices.len() {
+                let v = vertices[i]
+                m[0u64] = pe_math.f32_max(m[0u64], std.f32.abs(v[0u64]))
+                m[1u64] = pe_math.f32_max(m[1u64], std.f32.abs(v[1u64]))
+                m[2u64] = pe_math.f32_max(m[2u64], std.f32.abs(v[2u64]))
+            }
+            m
+        }
+        .Mesh { vertices, .. } => {
+            let m = [0.02f32, 0.02f32, 0.02f32]
+            for i in 0u64..vertices.len() {
+                let v = vertices[i]
+                m[0u64] = pe_math.f32_max(m[0u64], std.f32.abs(v[0u64]))
+                m[1u64] = pe_math.f32_max(m[1u64], std.f32.abs(v[1u64]))
+                m[2u64] = pe_math.f32_max(m[2u64], std.f32.abs(v[2u64]))
+            }
+            m
+        }
+        .Compound { parts } => {
+            let m = [0.02f32, 0.02f32, 0.02f32]
+            for i in 0u64..parts.len() {
+                let h = parts[i].local_half_extents()
+                m[0u64] = pe_math.f32_max(m[0u64], h[0u64])
+                m[1u64] = pe_math.f32_max(m[1u64], h[1u64])
+                m[2u64] = pe_math.f32_max(m[2u64], h[2u64])
+            }
+            m
+        }
+    }
+}
+
+pub struct BodyDef {
+    pub kind: BodyKind
+    pub shape: PhysShape
+    pub mass: f32
+    pub friction: f32
+    pub restitution: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub layer: u32
+    pub mask: u32
+    pub group: u32
+    pub sensor: bool
+    pub center_of_mass: [f32; 3]
+    pub triangle_sections: Vec<u16>
+}
+
+pub fn BodyDef.default() -> BodyDef {
+    BodyDef {
+        kind: .Static
+        shape: .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+        mass: 1.0f32
+        friction: 0.6f32
+        restitution: 0.15f32
+        linear_damping: 0.03f32
+        angular_damping: 0.25f32
+        layer: 1u32
+        mask: 0xffff_ffffu32
+        group: 0u32
+        sensor: false
+        center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+        triangle_sections: Vec.new<u16>()
+    }
+}
+
+pub fn BodyDef.duplicate(b: BodyDef) -> BodyDef {
+    let ts = Vec.with_capacity<u16>(b.triangle_sections.len())
+    for i in 0u64..b.triangle_sections.len() { ts.push(b.triangle_sections[i]) }
+    BodyDef {
+        kind: b.kind
+        shape: b.shape.duplicate()
+        mass: b.mass
+        friction: b.friction
+        restitution: b.restitution
+        linear_damping: b.linear_damping
+        angular_damping: b.angular_damping
+        layer: b.layer
+        mask: b.mask
+        group: b.group
+        sensor: b.sensor
+        center_of_mass: b.center_of_mass
+        triangle_sections: move ts
+    }
+}
+
+pub struct BodyRecord {
+    pub def: BodyDef
+    pub pose: BodyPose
+    pub piece_owner: Option<str>
+    pub quiet_ticks: u32
+}
+
+pub fn BodyRecord.duplicate(r: BodyRecord) -> BodyRecord {
+    let po: Option<str> = match r.piece_owner {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    BodyRecord {
+        def: r.def.duplicate()
+        pose: r.pose
+        piece_owner: move po
+        quiet_ticks: r.quiet_ticks
+    }
+}
+
+@derive(Eq, Show)
+pub struct OverlapHit {
+    pub id: str
+    pub penetration: f32
+}
+
+/// Deterministic terrain height sampler (`flat` or tilted slope).
+@derive(Copy, Eq, Show)
+pub struct TerrainSurface {
+    pub base_height: f32
+    pub slope_x: f32
+    pub slope_z: f32
+}
+
+pub fn TerrainSurface.flat(y: f32) -> TerrainSurface {
+    TerrainSurface { base_height: y, slope_x: 0.0f32, slope_z: 0.0f32 }
+}
+
+@inline
+@deterministic
+pub fn TerrainSurface.height(t: TerrainSurface, x: f32, z: f32) -> f32 {
+    t.base_height + t.slope_x * x + t.slope_z * z
+}
+
+/// Minimal deterministic entity presentation pose for breakables.
+@derive(Copy, Eq, Show)
+pub struct EntityPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn EntityPose.identity() -> EntityPose {
+    EntityPose {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+/// Deterministic pure-Blood rigid-body & query world supporting assembly handoffs,
+/// overlap clearance tests, impulses, contacts, and breakable piece lifecycles.
+pub struct PhysicsWorld {
+    pub gravity: [f32; 3]
+    pub max_bodies: u64
+    pub bodies: pe_codec.SortedMap<BodyRecord>
+    pub events: Vec<ContactEvent>
+    pub poses: pe_codec.SortedMap<EntityPose>
+    pub terrain: TerrainSurface
+}
+
+pub fn PhysicsWorld.new() -> PhysicsWorld {
+    PhysicsWorld {
+        gravity: [0.0f32, -9.81f32, 0.0f32]
+        max_bodies: 8192u64
+        bodies: pe_codec.SortedMap.new<BodyRecord>()
+        events: Vec.new<ContactEvent>()
+        poses: pe_codec.SortedMap.new<EntityPose>()
+        terrain: TerrainSurface.flat(0.0f32)
+    }
+}
+
+@inline
+pub fn PhysicsWorld.len(w: PhysicsWorld) -> u64 { w.bodies.len() }
+
+pub fn PhysicsWorld.entity_pose(w: PhysicsWorld, id: str) -> Option<EntityPose> {
+    match w.poses.get_view(id) {
+        .Some(ep) => .Some(ep.to_owned())
+        .None => .None
+    }
+}
+
+pub fn PhysicsWorld.insert(mut w: PhysicsWorld, id: str, move def: BodyDef, pose: BodyPose) {
+    let _ = w.bodies.insert(id.clone(), BodyRecord {
+        def: move def
+        pose
+        piece_owner: .None
+        quiet_ticks: 0u32
+    })
+}
+
+pub fn PhysicsWorld.insert_piece(
+    mut w: PhysicsWorld,
+    owner: str,
+    name: str,
+    move def: BodyDef,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    velocity: [f32; 3],
+    angular_velocity: [f32; 3],
+) {
+    let pose = BodyPose {
+        translation
+        rotation
+        velocity
+        angular_velocity
+        enabled: true
+        sleeping: false
+    }
+    let _ = w.bodies.insert(name.clone(), BodyRecord {
+        def: move def
+        pose
+        piece_owner: .Some(owner.clone())
+        quiet_ticks: 0u32
+    })
+}
+
+pub fn PhysicsWorld.remove_pieces(mut w: PhysicsWorld, names: [str]) {
+    for i in 0u64..names.len() {
+        let _ = w.bodies.remove(names[i])
+    }
+}
+
+pub fn PhysicsWorld.replace_own(
+    mut w: PhysicsWorld,
+    id: str,
+    move replacement: Option<BodyDef>,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) {
+    match move replacement {
+        .Some(def) => {
+            let pose = BodyPose {
+                translation
+                rotation
+                velocity: [0.0f32, 0.0f32, 0.0f32]
+                angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+                enabled: true
+                sleeping: false
+            }
+            let _ = w.bodies.insert(id.clone(), BodyRecord {
+                def: move def
+                pose
+                piece_owner: .Some(id.clone())
+                quiet_ticks: 0u32
+            })
+        }
+        .None => {
+            let _ = w.bodies.remove(id)
+        }
+    }
+}
+
+pub fn PhysicsWorld.return_own(
+    mut w: PhysicsWorld,
+    id: str,
+    move original: Option<BodyDef>,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) {
+    match move original {
+        .Some(def) => {
+            let pose = BodyPose {
+                translation
+                rotation
+                velocity: [0.0f32, 0.0f32, 0.0f32]
+                angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+                enabled: true
+                sleeping: false
+            }
+            let _ = w.bodies.insert(id.clone(), BodyRecord {
+                def: move def
+                pose
+                piece_owner: .None
+                quiet_ticks: 0u32
+            })
+        }
+        .None => {
+            let _ = w.bodies.remove(id)
+        }
+    }
+}
+
+pub fn PhysicsWorld.body_view(w: PhysicsWorld, id: str) -> Option<view BodyRecord> {
+    w.bodies.get_view(id)
+}
+
+pub fn PhysicsWorld.pose(w: PhysicsWorld, id: str) -> Option<BodyPose> {
+    match w.bodies.get_view(id) {
+        .Some(r) => .Some(r.pose)
+        .None => .None
+    }
+}
+
+pub fn PhysicsWorld.piece_owner(w: PhysicsWorld, id: str) -> Option<str> {
+    match w.bodies.get_view(id) {
+        .Some(r) => match r.piece_owner {
+            .Some(o) => .Some(o.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn PhysicsWorld.set_pose(mut w: PhysicsWorld, id: str, pose: BodyPose) -> bool {
+    let .Some(old) = w.bodies.remove(id) else { return false }
+    let next = BodyRecord {
+        def: move old.def
+        pose
+        piece_owner: move old.piece_owner
+        quiet_ticks: old.quiet_ticks
+    }
+    let _ = w.bodies.insert(id.clone(), move next)
+    true
+}
+
+pub fn PhysicsWorld.set_collision_group(mut w: PhysicsWorld, id: str, group: u32) -> bool {
+    let .Some(old) = w.bodies.remove(id) else { return false }
+    let nd = old.def
+    nd.group = group
+    let _ = w.bodies.insert(id.clone(), BodyRecord {
+        def: move nd
+        pose: old.pose
+        piece_owner: move old.piece_owner
+        quiet_ticks: old.quiet_ticks
+    })
+    true
+}
+
+/// Apply linear impulse (N·s) to a dynamic body (`BodyAction::Impulse`).
+@deterministic
+pub fn PhysicsWorld.apply_impulse(mut w: PhysicsWorld, id: str, impulse: [f32; 3]) -> bool {
+    let .Some(old) = w.bodies.remove(id) else { return false }
+    let p = old.pose
+    if old.def.kind is .Dynamic && old.def.mass > 0.0f32 {
+        let inv_m = 1.0f32 / old.def.mass
+        p.velocity[0u64] = p.velocity[0u64] + impulse[0u64] * inv_m
+        p.velocity[1u64] = p.velocity[1u64] + impulse[1u64] * inv_m
+        p.velocity[2u64] = p.velocity[2u64] + impulse[2u64] * inv_m
+        p.sleeping = false
+    }
+    let _ = w.bodies.insert(id.clone(), BodyRecord {
+        def: move old.def
+        pose: p
+        piece_owner: move old.piece_owner
+        quiet_ticks: 0u32
+    })
+    true
+}
+
+/// Apply world-space impulse at `point` (`BodyAction::ImpulseAt`).
+@deterministic
+pub fn PhysicsWorld.apply_impulse_at(
+    mut w: PhysicsWorld,
+    id: str,
+    impulse: [f32; 3],
+    point: [f32; 3],
+) -> bool {
+    let .Some(old) = w.bodies.remove(id) else { return false }
+    let p = old.pose
+    if old.def.kind is .Dynamic && old.def.mass > 0.0f32 {
+        let inv_m = 1.0f32 / old.def.mass
+        p.velocity[0u64] = p.velocity[0u64] + impulse[0u64] * inv_m
+        p.velocity[1u64] = p.velocity[1u64] + impulse[1u64] * inv_m
+        p.velocity[2u64] = p.velocity[2u64] + impulse[2u64] * inv_m
+        let q = pe_math.Quat.from_array(p.rotation).normalize_or_identity()
+        let com = pe_math.Vec3.from_array(p.translation).add(q.mul_vec3(pe_math.Vec3.from_array(old.def.center_of_mass)))
+        let r = pe_math.Vec3.from_array(point).sub(com)
+        let torque = r.cross(pe_math.Vec3.from_array(impulse))
+        let h = old.def.shape.local_half_extents()
+        let rad2 = pe_math.f32_max(0.05f32, (h[0u64] * h[0u64] + h[1u64] * h[1u64] + h[2u64] * h[2u64]) * 0.4f32)
+        let inv_i = inv_m / rad2
+        p.angular_velocity[0u64] = p.angular_velocity[0u64] + torque.x * inv_i
+        p.angular_velocity[1u64] = p.angular_velocity[1u64] + torque.y * inv_i
+        p.angular_velocity[2u64] = p.angular_velocity[2u64] + torque.z * inv_i
+        p.sleeping = false
+    }
+    let _ = w.bodies.insert(id.clone(), BodyRecord {
+        def: move old.def
+        pose: p
+        piece_owner: move old.piece_owner
+        quiet_ticks: 0u32
+    })
+    true
+}
+
+/// Oriented box overlap query matching `PhysicsQuery::Overlap` for restoration clearance checks.
+@deterministic
+pub fn PhysicsWorld.overlap_box(
+    w: PhysicsWorld,
+    half_extents: [f32; 3],
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    layer: u32,
+    mask: u32,
+    ignore: Option<str>,
+    limit: u64,
+) -> Vec<OverlapHit> {
+    let hits = Vec.new<OverlapHit>()
+    let q = pe_math.Quat.from_array(rotation).normalize_or_identity()
+    let m = pe_math.Mat3.from_quat(q)
+    // Conservative world AABB of the query box
+    let qh = pe_math.Vec3.from_array(half_extents)
+    let q_ext = pe_math.Vec3.new(
+        std.f32.abs(m.x_axis.x) * qh.x + std.f32.abs(m.y_axis.x) * qh.y + std.f32.abs(m.z_axis.x) * qh.z,
+        std.f32.abs(m.x_axis.y) * qh.x + std.f32.abs(m.y_axis.y) * qh.y + std.f32.abs(m.z_axis.y) * qh.z,
+        std.f32.abs(m.x_axis.z) * qh.x + std.f32.abs(m.y_axis.z) * qh.y + std.f32.abs(m.z_axis.z) * qh.z,
+    )
+    let n = w.bodies.len()
+    for i in 0u64..n {
+        if hits.len() >= limit { break }
+        let .Some(id) = w.bodies.key_at(i) else { continue }
+        if ignore is .Some(ig) && id == ig { continue }
+        let .Some(rec) = w.bodies.val_at_view(i) else { continue }
+        if !rec.pose.enabled || rec.def.sensor { continue }
+        if (rec.def.layer & mask) == 0u32 || (layer & rec.def.mask) == 0u32 { continue }
+        let bq = pe_math.Quat.from_array(rec.pose.rotation).normalize_or_identity()
+        let bm = pe_math.Mat3.from_quat(bq)
+        let bh = pe_math.Vec3.from_array(rec.def.shape.local_half_extents())
+        let b_ext = pe_math.Vec3.new(
+            std.f32.abs(bm.x_axis.x) * bh.x + std.f32.abs(bm.y_axis.x) * bh.y + std.f32.abs(bm.z_axis.x) * bh.z,
+            std.f32.abs(bm.x_axis.y) * bh.x + std.f32.abs(bm.y_axis.y) * bh.y + std.f32.abs(bm.z_axis.y) * bh.z,
+            std.f32.abs(bm.x_axis.z) * bh.x + std.f32.abs(bm.y_axis.z) * bh.y + std.f32.abs(bm.z_axis.z) * bh.z,
+        )
+        let px = (q_ext.x + b_ext.x) - std.f32.abs(translation[0u64] - rec.pose.translation[0u64])
+        let py = (q_ext.y + b_ext.y) - std.f32.abs(translation[1u64] - rec.pose.translation[1u64])
+        let pz = (q_ext.z + b_ext.z) - std.f32.abs(translation[2u64] - rec.pose.translation[2u64])
+        if px > 0.0f32 && py > 0.0f32 && pz > 0.0f32 {
+            let pen = pe_math.f32_min(pe_math.f32_min(px, py), pz)
+            hits.push(OverlapHit { id: id.to_owned(), penetration: pen })
+        }
+    }
+    hits
+}
+
+/// Deterministic rigid-body step integrating dynamic bodies under gravity, ground collision,
+/// and sleeping, emitting deterministic `ContactEvent`s for `pe-destruction` post-physics hooks.
+@deterministic
+pub fn PhysicsWorld.step(mut w: PhysicsWorld, dt: f32) {
+    w.events.clear()
+    let keys = w.bodies.keys_cloned()
+    let grav = pe_math.Vec3.from_array(w.gravity)
+    for i in 0u64..keys.len() {
+        let id = keys[i].clone()
+        let .Some(rec) = w.bodies.remove(id) else { continue }
+        let p = rec.pose
+        let qt = rec.quiet_ticks
+        if p.enabled && rec.def.kind is .Dynamic && !p.sleeping {
+            let damp_l = pe_math.f32_max(0.0f32, 1.0f32 - rec.def.linear_damping * dt)
+            let damp_a = pe_math.f32_max(0.0f32, 1.0f32 - rec.def.angular_damping * dt)
+            let v = pe_math.Vec3.from_array(p.velocity).add(grav.scale(dt)).scale(damp_l)
+            let av = pe_math.Vec3.from_array(p.angular_velocity).scale(damp_a)
+            let pos = pe_math.Vec3.from_array(p.translation).add(v.scale(dt))
+            let q = pe_math.Quat.from_array(p.rotation).normalize_or_identity()
+            let dq = pe_math.Quat.from_xyzw(av.x * dt * 0.5f32, av.y * dt * 0.5f32, av.z * dt * 0.5f32, 0.0f32)
+            let q_delta = dq.mul_quat(q)
+            let q_next = pe_math.Quat.from_xyzw(
+                q.x + q_delta.x, q.y + q_delta.y, q.z + q_delta.z, q.w + q_delta.w,
+            ).normalize_or_identity()
+
+            let h = rec.def.shape.local_half_extents()
+            let floor_y = w.terrain.height(pos.x, pos.z)
+            let low = pos.y - h[1u64]
+            if low <= floor_y {
+                let closing = if v.y < 0.0f32 { -v.y } else { 0.0f32 }
+                pos.y = floor_y + h[1u64]
+                if closing > 0.05f32 {
+                    let e = rec.def.restitution
+                    let j = (1.0f32 + e) * closing * rec.def.mass
+                    w.events.push(ContactEvent {
+                        a: id.clone()
+                        b: GROUND_ID.clone()
+                        phase: .Begin
+                        point: [pos.x, floor_y, pos.z]
+                        normal: [0.0f32, 1.0f32, 0.0f32]
+                        impulse: j
+                        closing_speed: closing
+                        sensor: false
+                    })
+                    v.y = closing * e
+                    if v.y < 0.15f32 { v.y = 0.0f32 }
+                } else {
+                    v.y = 0.0f32
+                }
+                let fric = pe_math.f32_max(0.0f32, 1.0f32 - rec.def.friction * dt * 8.0f32)
+                v.x = v.x * fric
+                v.z = v.z * fric
+                av = av.scale(fric)
+            }
+            p.translation = pos.to_array()
+            p.rotation = q_next.to_array()
+            p.velocity = v.to_array()
+            p.angular_velocity = av.to_array()
+            if v.length_squared() < 1.0e-4f32 && av.length_squared() < 1.0e-4f32 && pos.y - h[1u64] <= floor_y + 0.01f32 {
+                qt += 1u32
+                if qt >= 15u32 {
+                    p.sleeping = true
+                    p.velocity = [0.0f32, 0.0f32, 0.0f32]
+                    p.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+                }
+            } else {
+                qt = 0u32
+            }
+        }
+        let _ = w.bodies.insert(id, BodyRecord {
+            def: move rec.def
+            pose: p
+            piece_owner: move rec.piece_owner
+            quiet_ticks: qt
+        })
+    }
+}
+
+/// Shift all body translations, entity poses, and contact points by `delta` metres.
+pub fn PhysicsWorld.shift_frame(mut w: PhysicsWorld, delta: [f32; 3]) {
+    let keys = w.bodies.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i].clone()
+        let .Some(rec) = w.bodies.remove(id) else { continue }
+        let p = rec.pose
+        p.translation[0u64] = p.translation[0u64] + delta[0u64]
+        p.translation[1u64] = p.translation[1u64] + delta[1u64]
+        p.translation[2u64] = p.translation[2u64] + delta[2u64]
+        let _ = w.bodies.insert(id, BodyRecord {
+            def: move rec.def
+            pose: p
+            piece_owner: move rec.piece_owner
+            quiet_ticks: rec.quiet_ticks
+        })
+    }
+    let pkeys = w.poses.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        let id = pkeys[i].clone()
+        let .Some(ep) = w.poses.remove(id) else { continue }
+        ep.translation[0u64] = ep.translation[0u64] + delta[0u64]
+        ep.translation[1u64] = ep.translation[1u64] + delta[1u64]
+        ep.translation[2u64] = ep.translation[2u64] + delta[2u64]
+        let _ = w.poses.insert(id, ep)
+    }
+    w.terrain.base_height = w.terrain.base_height + delta[1u64]
+}

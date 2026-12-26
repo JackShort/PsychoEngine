@@ -1,0 +1,1509 @@
+/// Core constants, embedded DSP library / examples / runtime template, error type,
+/// canonical LE/BE binary codecs, strict JSON helpers, and exact 128-bit integer math
+/// for `pe-audio`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const AUDIO_PLUGIN_ID: str = "audio"
+pub const RATE: u64 = 48_000u64
+pub const RATE_U32: u32 = 48_000u32
+pub const RATE_F32: f32 = 48_000.0f32
+pub const RATE_F64: f64 = 48_000.0
+pub const TICK_SAMPLES: u64 = 800u64
+pub const TICK_SAMPLES_U32: u32 = 800u32
+pub const WORLD_HZ: f32 = 60.0f32
+pub const MAX_FRAMES: u64 = 172_800_000u64   // RATE * 3600 (1 hour)
+pub const MAX_LIVE: u64 = 345_600_000u64     // RATE * 7200 (2 hours)
+pub const MAX_WORK: u64 = 10_000_000_000u64
+pub const WORLD_MAX_VOICES: u32 = 1024u32
+pub const SAFE_MAX_COUNT: u64 = 1_000_000u64
+
+pub const FRAC_1_SQRT_2_F32: f32 = 0.70710678118654752440f32
+pub const FRAC_1_SQRT_2_F64: f64 = 0.70710678118654752440
+
+/// Unified error type across audio DSP, simulation, acoustics, cooker, and authoring.
+@derive(Eq, Show)
+pub struct AudioError {
+    pub message: str
+}
+
+pub fn audio_err(msg: str) -> AudioError {
+    AudioError { message: msg.clone() }
+}
+
+// ============================================================================
+// Embedded Version 1 Audio DSP Library (`plugins/audio/dsp.json`)
+// ============================================================================
+
+pub const DSP_LIBRARY_JSON: str = """
+{
+  "version": 1,
+  "nodes": {
+    "reed": {
+      "controls": {
+        "hz": {"min": 16, "max": 12000, "default": 220},
+        "vibrato": {"min": 0, "max": 30, "default": 4.8},
+        "depth": {"min": 0, "max": 1200, "default": 2.5},
+        "cutoff": {"min": 30, "max": 18000, "default": 1750},
+        "level": {"min": 0, "max": 1, "default": 0.23}
+      },
+      "nodes": [
+        {"id":"lfo","type":"oscillator","hz":{"control":"vibrato"}},
+        {"id":"tone","type":"oscillator","wave":"sawtooth","hz":{"control":"hz"},"modulator":"lfo","depth":{"control":"depth"}},
+        {"id":"high","type":"filter","mode":"highpass","hz":55,"input":"tone"},
+        {"id":"bell","type":"filter","mode":"lowpass","hz":{"control":"cutoff"},"input":"high","q":0.98},
+        {"id":"out","type":"gain","gain":{"control":"level"},"input":"bell"}
+      ],
+      "output":"out"
+    },
+    "glass": {
+      "controls": {
+        "hz": {"min": 0, "max": 12000, "default": 440},
+        "overtone": {"min": 0, "max": 18000, "default": 1256},
+        "depth": {"min": 0, "max": 3200, "default": 330},
+        "level": {"min": 0, "max": 1, "default": 0.24}
+      },
+      "nodes": [
+        {"id":"mod","type":"oscillator","wave":"sine","hz":{"control":"overtone"}},
+        {"id":"tone","type":"oscillator","wave":"sine","hz":{"control":"hz"},"modulator":"mod","depth":{"control":"depth"}},
+        {"id":"out","type":"gain","gain":{"control":"level"},"input":"tone"}
+      ],
+      "output":"out"
+    },
+    "air": {
+      "controls": {
+        "center": {"min": 50, "max": 18000, "default": 1850},
+        "level": {"min": 0, "max": 4, "default": 0.28}
+      },
+      "nodes": [
+        {"id":"stream","type":"noise","color":"pink"},
+        {"id":"resonance","type":"filter","mode":"bandpass","hz":{"control":"center"},"input":"stream","q":1.3},
+        {"id":"out","type":"gain","gain":{"control":"level"},"input":"resonance"}
+      ],
+      "output":"out"
+    },
+    "echo": {
+      "inputs": ["dry"],
+      "controls": {
+        "tone": {"min": 100, "max": 18000, "default": 2900},
+        "send": {"min": 0, "max": 1, "default": 0.35}
+      },
+      "nodes": [
+        {"id":"pan","type":"gain","input":"dry","pan":-0.6},
+        {"id":"band","type":"filter","mode":"lowpass","hz":{"control":"tone"},"input":"pan"},
+        {"id":"repeats","type":"delay","input":"band","mix":1,"pingPong":true,"feedback":0.43,"seconds":0.1875},
+        {"id":"return","type":"gain","input":"repeats","gain":{"control":"send"}},
+        {"id":"out","type":"mix","inputs":["dry","return"]}
+      ],
+      "output":"out"
+    },
+    "bloom": {
+      "inputs": ["dry"],
+      "controls": {
+        "drive": {"min": 0, "max": 12, "default": 1.8},
+        "cutoff": {"min": 80, "max": 18000, "default": 6200},
+        "wet": {"min": 0, "max": 1, "default": 0.21}
+      },
+      "nodes": [
+        {"id":"color","type":"drive","amount":{"control":"drive"},"mix":0.22,"input":"dry"},
+        {"id":"body","type":"filter","mode":"lowpass","input":"color","hz":{"control":"cutoff"}},
+        {"id":"out","type":"reverb","room":0.74,"damping":0.52,"mix":{"control":"wet"},"input":"body"}
+      ],
+      "output":"out"
+    },
+    "tremolo": {
+      "inputs": ["dry"],
+      "controls": {
+        "speed": {"min": 0, "max": 80, "default": 6.25},
+        "depth": {"min": 0, "max": 1, "default": 0.65}
+      },
+      "nodes": [
+        {"id":"lfo","type":"oscillator","wave":"sine","hz":{"control":"speed"}},
+        {"id":"ring","type":"multiply","a":"dry","b":"lfo"},
+        {"id":"mod","type":"gain","input":"ring","gain":{"control":"depth"}},
+        {"id":"combined","type":"mix","inputs":["dry","mod"]},
+        {"id":"out","type":"gain","gain":0.5,"input":"combined"}
+      ],
+      "output":"out"
+    }
+  }
+}
+"""
+
+pub const EXAMPLE_LOOP_JSON: str = """
+{
+  "version": 1,
+  "revision": "circle-v1",
+  "name": "circle",
+  "steps": [
+    {"id":"middle","op":"trim","input":"take","start":2400,"end":45600},
+    {"id":"smooth","op":"loop","input":"middle","crossfade":3840,"curve":"smooth"},
+    {"id":"looped","op":"normalize","input":"smooth","targetDbfs":-3}
+  ],
+  "output": "looped",
+  "compare": "middle"
+}
+"""
+
+pub const EXAMPLE_CLICKS_JSON: str = """
+{
+  "version":1, "revision":"restore-1", "scanClicks":true,
+  "steps":[
+    {"id":"fixed", "op":"repairClicks", "input":"take",
+     "regions":[{"channel":"left","start":7392,"end":7393},
+                {"channel":"right","start":16512,"end":16516}]}
+  ]
+}
+"""
+
+pub const EXAMPLE_HALL_JSON: str = """
+{
+  "version": 1, "name": "hall", "revision": "gate-v1",
+  "music": {
+    "bpm": 120, "beatsPerBar": 4, "quantizeBeats": 1, "fadeBeats": 0.25, "offsetSamples": 117,
+    "initial": "waiting",
+    "stems": {
+      "drone": {"source":{"type":"patch","node":"reed","controls":{"hz":110,"cutoff":420}}},
+      "bells": {"source":{"type":"patch","node":"glass","controls":{"hz":330,"depth":40}}}
+    },
+    "sections": {
+      "waiting":{"drone":0.52}, "crossing":{"drone":0.22,"bells":0.57}, "end":{}
+    }
+  },
+  "acoustics": {
+    "speedMps": 343, "roomMs": 180, "motionMs": 20, "rays": 5, "mask": 1, "terrain": false,
+    "rooms": {
+      "street": {"size":0.12,"send":0.03}, "nave":{"size":0.94,"send":0.62}
+    },
+    "portals": {
+      "gate":{"from":"street","to":"nave","at":[0,1,3],"open":false,"lossDb":1.4}
+    },
+    "barriers":{"partition":{"lossDb":26,"cutoffHz":530}},
+    "emitters": {
+      "organ": {"at":[4,1,0],"room":"nave","source":{"type":"oscillator","hz":960},"gain":0.32,
+                "radius":0.25,"range":40,"reference":2}
+    }
+  }
+}
+"""
+
+pub const EXAMPLE_FLYBY_JSON: str = """
+{
+  "version": 1, "name": "flyby", "revision": "terrace-1",
+  "acoustics": {
+    "speedMps": 343, "everyTicks": 2, "motionMs": 30, "rays": 1, "terrain": false,
+    "rooms": {"terrace":{"size":0.38,"send":0.08}},
+    "emitters": {
+      "motor": {
+        "room":"terrace", "at":[-110.4,13,-12], "range":190, "reference":16,
+        "doppler":{"maxRatio":1.5,"smoothMs":24},
+        "source":{"type":"patch","node":"reed",
+                  "controls":{"hz":137,"vibrato":0.52,"depth":1.4,"cutoff":820,"level":0.56}}
+      },
+      "wake": {
+        "room":"terrace", "at":[-110.4,13,-12], "range":160, "reference":15,
+        "doppler":{},
+        "source":{"type":"patch","node":"air","controls":{"center":980,"level":1.3}}
+      }
+    }
+  }
+}
+"""
+
+pub const EXAMPLE_CHORD_JSON: str = """
+{
+  "version":1, "revision":"moss-v1", "name":"moss",
+  "steps":[
+    {"id":"glass","op":"synth","frames":52800,"seed":4731,"voices":[
+      {"wave":"sine","hz":523.25,"fm":{"hz":1397,"depth":18},
+       "gain":{"keys":[[0,0],[298,0.34],[12600,0.12],[45800,0.008],[52799,0]]},"pan":-0.28},
+      {"wave":"sine","at":9600,"hz":659.26,
+       "gain":{"keys":[[0,0],[350,0.24],[13200,0.076],[43199,0]]},"pan":0.26},
+      {"wave":"triangle","at":16200,"hz":{"keys":[[0,770],[1540,783.99]]},
+       "gain":{"keys":[[0,0],[500,0.12],[12400,0.048],[36599,0]]},"pan":0.08},
+      {"wave":"pink","frames":3800,"gain":0.042,"fadeIn":120,"fadeOut":3200}
+    ]},
+    {"id":"haze","op":"reverb","input":"glass","decaySeconds":0.95,"predelayMs":19,
+     "damping":0.44,"mix":0.33,"tailFrames":31200},
+    {"id":"level","op":"normalize","input":"haze","targetDbfs":-4},
+    {"id":"marked","op":"markers","input":"level","markers":[
+      {"frame":0,"name":"C5"},{"frame":9600,"name":"E5"},{"frame":16200,"name":"G5"}
+    ]}
+  ],
+  "compare":"glass", "output":"marked"
+}
+"""
+
+pub const EXAMPLE_GLASS_JSON: str = """
+{
+  "reverb": 0,
+  "parameters": {
+    "toneHz": {"min": 75, "max": 1200, "default": 220, "smoothMs": 20},
+    "brightness": {"min": 0, "max": 1, "default": 0.20, "smoothMs": 180}
+  },
+  "graphs": {
+    "chime": {
+      "bus": "effects", "continuous": true, "fade": 0.006,
+      "nodes": [
+        {"id":"body","type":"plugin","plugin":"audio","node":"glass","controls":{
+          "hz":{"parameter":"toneHz"},
+          "overtone":{"parameter":"toneHz","scale":2.136},
+          "depth":{"parameter":"brightness","scale":440}
+        }},
+        {"id":"taps","type":"plugin","plugin":"audio","node":"echo","inputs":{"dry":"body"},"controls":{"send":0.21}},
+        {"id":"space","type":"plugin","plugin":"audio","node":"bloom","inputs":{"dry":"taps"},"controls":{"wet":0.15}}
+      ]
+    }
+  }
+}
+"""
+
+/// Embedded deterministic controller template (`plugins/audio/src/runtime.psy`).
+pub const RUNTIME_PSY_TEMPLATE: str = """
+// Deterministic audio controller. All durable state belongs to the caller.
+// The compiler prefixes this library with its bounded configuration C.
+const M=C.music, A=C.acoustics
+function insist(ok,detail) {
+  if(!ok)throw new Error("audio "+detail)
+}
+function has(object,key) {
+  return !!object && typeof key==="string" && Object.keys(object).includes(key)
+}
+function integer(n) {
+  return Number.isFinite(n)&&Math.floor(n)===n
+}
+
+// Split the beat index into quotient and remainder before multiplying.
+// Even long sessions keep integral millibpm timing within exact integers.
+function sampleAt(beat,anchor=0) {
+  insist(M&&integer(beat)&&beat>=0&&integer(anchor)&&anchor>=0,"invalid beat or anchor")
+  const k=Math.floor(beat/M.milliBpm), rem=beat-k*M.milliBpm
+  return anchor+k*2880000000+Math.floor((rem*2880000000+M.milliBpm*0.5)/M.milliBpm)
+}
+function beatAt(now,anchor) {
+  const i=Math.max(0,Math.floor((now-anchor)/2880000000*M.milliBpm))
+  if(i>0&&sampleAt(i,anchor)>now)return i-1
+  if(sampleAt(i+1,anchor)<=now)return i+1
+  return i
+}
+function boundary(now,anchor,quantum) {
+  insist(integer(quantum)&&quantum>=1&&quantum<=64,"quantizeBeats outside 1..64")
+  let beat=Math.floor(beatAt(now,anchor)/quantum)*quantum
+  if(sampleAt(beat,anchor)<now)beat+=quantum
+  return {beat,sample:sampleAt(beat,anchor)}
+}
+function score(f,prior,args,now) {
+  const s=prior||{current:M.initial,wanted:true,playing:false,anchor:0,pending:null,
+    last:null,changes:0,starts:0,activeVoices:0}
+  if(args.music!==undefined){
+    insist(typeof args.music==="boolean","music needs a boolean")
+    s.wanted=args.music
+  }
+  if(args.section!==undefined)insist(has(M.sections,args.section),"unknown score section")
+  if(!s.wanted) {
+    if(s.playing)for(const m of M.stems)f.stopSound(m.voice)
+    s.playing=false
+    s.pending=null
+    s.activeVoices=0
+    return s
+  }
+  if(!s.playing){
+    s.anchor=now+M.offset
+    s.starts+=1
+    s.playing=true
+    for(const m of M.stems){
+      f.sound(m.voice,{instance:m.voice,offsetSamples:M.offset,bus:"music",priority:5})
+    }
+    s.activeVoices=M.stems.length
+  }
+  if(args.section!==undefined){
+    if(args.section===s.current)s.pending=null
+    else if(!s.pending||s.pending.section!==args.section){
+      const q=args.quantizeBeats??M.quantum
+      s.pending={section:args.section,...boundary(now,s.anchor,q)}
+    }
+  }
+  const due=s.pending
+  if(due && due.sample<now+800){
+    insist(due.sample>=now,"late score transition")
+    const next=M.sections[due.section], previous=M.sections[s.current]
+    for(const m of M.stems){
+      const gain=next[m.id]??0
+      if(gain!==(previous[m.id]??0))f.soundParameter(m.level,gain,due.sample-now)
+    }
+    s.last={from:s.current,to:due.section,beat:due.beat,sample:due.sample,
+      end:due.sample+M.fadeFrames}
+    s.changes+=1
+    s.current=due.section
+    s.pending=null
+  }
+  s.beat=beatAt(now+799,s.anchor)
+  s.bar=Math.floor(s.beat/M.meter)
+  s.beatInBar=s.beat%M.meter
+  return s
+}
+
+function point(p) {
+  insist(Array.isArray(p)&&p.length===3&&p.every(x=>Number.isFinite(x)&&Math.abs(x)<=100000),"world point required")
+  return [p[0],p[1],p[2]]
+}
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+function sub(a,b){return [a[0]-b[0],a[1]-b[1],a[2]-b[2]]}
+function add(a,b,r){return [a[0]+r*b[0],a[1]+r*b[1],a[2]+r*b[2]]}
+function size(v){return Math.sqrt(dot(v,v))}
+function unit(p){
+  const n=size(p)
+  insist(n>0.000001,"zero length direction")
+  return [p[0]/n,p[1]/n,p[2]/n]
+}
+function inverse(e,meters) {
+  const k=Math.max(0,1-meters*meters/(e.range*e.range))
+  return k*k*e.reference/Math.max(e.reference,meters)
+}
+function ray(start,end,body) {
+  const delta=sub(end,start),d=size(delta)
+  if(d<0.001)return null
+  const filter={mask:A.mask,terrain:A.terrain,limit:8}
+  if(body)filter.ignore=body
+  return {type:"ray",origin:start,direction:unit(delta),distance:d,filter}
+}
+function material(hits,listener,facts) {
+  let gain=1,cutoff=20000,count=0
+  if(hits.length===8)facts.hitLimit=true
+  for(const h of hits){
+    if(h.id===listener.body)continue
+    const m=A.barriers[h.id]||A.unknown
+    // A hit can also have a built-in property name. Only use records.
+    const item=typeof m.gain==="number"?m:A.unknown
+    gain*=item.gain
+    cutoff=Math.min(cutoff,item.cutoff)
+    count+=1
+    if(facts.hits.length<12&&!facts.hits.includes(h.id))facts.hits.push(h.id)
+  }
+  return {gain,cutoff,count}
+}
+
+// Trace a fan from the listener to the apparent area of a source. Combine
+// powers so an edge gradually affects the dry level and low-pass cutoff.
+function probe(f,e,position,room,listener,open) {
+  const ear=listener.at
+  const delta=sub(position,ear)
+  const distance=size(delta)
+  const facts={hits:[],queries:0,hitLimit:false,directMetres:distance,obstruction:0}
+  const targets=[position]
+  if(A.rays>1&&e.radius>0&&distance>0.001){
+    const v=unit(delta)
+    const side=Math.abs(v[1])>0.9999?[1,0,0]:unit([-v[2],0,v[0]])
+    const r=Math.min(distance*0.45,e.radius)
+    targets.push(add(position,side,r),add(position,side,-r))
+    if(A.rays===5){
+      const up=[v[1]*side[2],v[2]*side[0]-v[0]*side[2],-v[1]*side[0]]
+      targets.push(add(position,up,r),add(position,up,-r))
+    }
+  }
+  const requests=targets.map(t=>ray(ear,t,e.body)).filter(Boolean)
+  const rows=requests.length?f.scene(requests):[[]]
+  let power=0,treble=0,blocked=0
+  facts.queries=rows.length===1&&!requests.length?0:rows.length
+  for(const hits of rows){
+    const x=material(hits,listener,facts),w=x.gain*x.gain
+    if(x.count>0)blocked+=1
+    power+=w
+    treble+=w*x.cutoff*x.cutoff
+  }
+  facts.obstruction=blocked/rows.length
+  let meters=distance,panPoint=position
+  let gain=Math.sqrt(power/rows.length)*inverse(e,distance)
+  let cutoff=power>0?Math.sqrt(treble/power):80
+  let path=[]
+
+  // Compare the attenuated direct path with open routes. Query every
+  // candidate segment before accepting an audible bypass.
+  if(blocked>0 && listener.room!==room){
+    const paths=A.routes[listener.room]?.[room]||[]
+    for(const labels of paths){
+      if(!labels.every(k=>open[k]))continue
+      let start=ear, length=0, through=1, tone=20000
+      const segments=[]
+      for(const key of labels){
+        const p=A.portals[key]
+        length+=size(sub(p.at,start))
+        through*=p.gain
+        tone=Math.min(tone,p.cutoff)
+        const q=ray(start,p.at,e.body)
+        if(q)segments.push(q)
+        start=p.at
+      }
+      const last=ray(start,position,e.body)
+      if(last)segments.push(last)
+      length+=size(sub(position,start))
+      through*=inverse(e,length)
+      if(through<=gain)continue
+      facts.queries+=segments.length
+      if(segments.length){
+        for(const hits of f.scene(segments)){
+          const w=material(hits,listener,facts)
+          through*=w.gain
+          tone=Math.min(tone,w.cutoff)
+        }
+      }
+      if(through>gain){
+        gain=through
+        cutoff=tone
+        meters=length
+        panPoint=A.portals[labels[0]].at
+        path=labels.slice()
+      }
+    }
+  }
+  const panAxis=sub(panPoint,ear)
+  const pan=dot(panAxis,listener.right)/Math.max(0.00001,size(panAxis))
+  const zone=A.rooms[listener.room]
+  facts.path=path
+  facts.metres=meters
+  facts.delaySamples=Math.round(meters*48000/A.speed)
+  facts.controls={amp:Math.round(gain*e.gain*10000)/10000,
+    pan:Math.max(-1,Math.min(1,Math.round(pan*10000)/10000)),
+    tone:Math.max(80,Math.min(20000,Math.round(cutoff))),
+    tight:Math.round(zone.tight*100000)/100000,
+    wide:Math.round(zone.wide*100000)/100000}
+  if(A.irCount&&zone.ir){
+    for(let k=0;k<A.irCount;k++){
+      facts.controls["ir_"+k]=Math.round((zone.ir[k]||0)*100000)/100000
+    }
+  }
+  return facts
+}
+
+// The two endpoint velocities, relative to stationary air. Fixed portals
+// bend the ray. A change in route length is never interpreted as movement.
+function motion(f,e,s,listener,cut,audible){
+  const prev=s.doppler, at=s.at, ear=listener.at, path=s.facts.path
+  const d={tick:f.tick,at,ear,ratio:1,limited:false,reason:"initial"}
+  s.doppler=d
+  if(!audible){d.reason="inactive";return}
+  if(cut)d.reason="cut"
+  else if(prev){
+    const a=sub(at,prev.at), b=sub(ear,prev.ear)
+    const from=sub(at,path.length?A.portals[path[path.length-1]].at:ear)
+    const to=sub(path.length?A.portals[path[0]].at:at,ear)
+    if(60*Math.max(size(a),size(b))>=0.95*A.speed)d.reason="speed"
+    else if(Math.min(size(from),size(to))<0.001)d.reason="coincident"
+    else {
+      d.sourceAwayMps=60*dot(a,unit(from))
+      d.listenerTowardMps=60*dot(b,unit(to))
+      d.unclamped=(A.speed+d.listenerTowardMps)/(A.speed+d.sourceAwayMps)
+      const range=e.doppler
+      d.ratio=Math.max(range.min,Math.min(range.max,Math.round(d.unclamped*1e6)/1e6))
+      d.limited=d.unclamped<range.min||d.unclamped>range.max
+      d.reason=path.length?"portal":"direct"
+    }
+  }
+}
+
+// Keep every authored start, stop and beat on time while bounding per-tick
+// command bursts across large stem and emitter arrangements. Only pitch targets
+// wait, always using the newest pose.
+const moving=A&&A.emitters.some(e=>!!e.doppler)
+const CMD_LIMIT=4096
+function transport(f){
+  let left=CMD_LIMIT
+  return {
+    tick:f.tick,scene:q=>f.scene(q),remaining:()=>left,
+    sound(cue,options){left-=1;f.sound(cue,options)},
+    stopSound(id,offset=0){left-=1;f.stopSound(id,offset)},
+    soundParameter(id,value,offset=0){left-=1;f.soundParameter(id,value,offset)}
+  }
+}
+function applyMotion(bus,state){
+  for(const e of A.emitters){
+    if(!e.doppler)continue
+    const s=state.sources[e.id],d=s.doppler
+    d.deferred=false
+    // Unity is the graph default. Repeating a target would reset its ramp.
+    if(d.reason==="inactive"||d.ratio===(s.controls.rate??1))continue
+    if(bus.remaining()===0){d.deferred=true;continue}
+    bus.soundParameter(e.voice+"_rate",d.ratio)
+    s.controls.rate=d.ratio
+  }
+  state.commands=CMD_LIMIT-bus.remaining()
+}
+
+function queueGate(s,on,now,transit){
+  insist(s.queue.length<512,"too many source gate changes in flight")
+  const raw=now+transit
+  const previous=s.queue.length?s.queue[s.queue.length-1].sample:s.last?.sample
+  // Prevent a discontinuous teleport from delivering starts and stops out
+  // of order, or exhausting a tick with a large burst of late commands.
+  const due=previous===undefined?raw:Math.max(raw,(Math.floor(previous/800)+1)*800)
+  s.queue.push({on,sent:now,sample:due,adjustment:due-raw})
+}
+function source(f,s,e,request,listener,open,changed,now,state){
+  if(!s)s={enabled:false,playing:false,room:e.room,at:e.at,queue:[],last:null,total:0,controls:{}}
+  if(e.pulse){
+    insist(request.enabled===undefined,"a pulse uses trigger")
+    insist(request.trigger===undefined||typeof request.trigger==="boolean","trigger needs a boolean")
+  }else insist(request.trigger===undefined,"only pulse sources have trigger")
+  const fire=request.trigger===true
+  const offset=request.offsetSamples??0
+  insist(integer(offset)&&offset>=0&&offset<800,"offsetSamples outside 0..799")
+  const on=!e.pulse&&(request.enabled??(s.facts?s.enabled:e.enabled))
+  insist(typeof on==="boolean","enabled needs a boolean")
+  if(request.room!==undefined){
+    insist(has(A.rooms,request.room),"unknown emitter room")
+    changed=changed||request.room!==s.room
+    s.room=request.room
+  }
+  if(request.at)s.at=point(request.at)
+  if(e.doppler){
+    insist(request.cut===undefined||typeof request.cut==="boolean","source cut needs a boolean")
+    insist(listener.cut===undefined||typeof listener.cut==="boolean","listener cut needs a boolean")
+    if(request.cut||listener.cut)changed=true
+  }
+  const monitor=on||s.playing||s.queue.length
+  if(!s.facts||changed||fire||on!==s.enabled||(monitor&&f.tick>=s.nextProbe)){
+    s.facts=probe(f,e,s.at,s.room,listener,open)
+    s.nextProbe=f.tick+A.every
+    state.queries+=s.facts.queries
+    if(fire||s.enabled!==on)queueGate(s,fire||on,now+offset,s.facts.delaySamples)
+    s.enabled=on
+    if(monitor||s.queue.length){
+      const params=A.hasAlgo===false?["tone","amp","pan"]:["tone","amp","pan","tight","wide"]
+      if(A.irCount)for(let k=0;k<A.irCount;k++)params.push("ir_"+k)
+      for(const name of params){
+        const value=s.facts.controls[name]
+        // Snapshot serialization rounds game numbers. A constant target
+        // must not restart its smoothing ramp after each scene probe.
+        if(s.controls[name]===undefined||Math.abs(s.controls[name]-value)>0.0000001){
+          f.soundParameter(e.voice+"_"+name,value)
+          s.controls[name]=value
+        }
+      }
+    }
+  }
+  if(e.doppler)motion(f,e,s,listener,request.cut||listener.cut,monitor||s.queue.length)
+  function finishBefore(end){
+    if(s.end&&s.end<end){
+      insist(s.end>=now,"late sample release")
+      f.stopSound(e.voice,s.end-now)
+      s.last={on:false,sample:s.end,natural:true}
+      s.playing=false
+      s.total+=1
+      s.end=null
+    }
+  }
+  if(s.queue.length&&s.queue[0].sample<now+800){
+    const item=s.queue.shift()
+    insist(item.sample>=now,"late gate arrival")
+    finishBefore(item.sample)
+    if(e.pulse)s.end=item.sample+e.pulse
+    if(item.on)f.sound(e.voice,{instance:e.voice,priority:2,bus:"effects",offsetSamples:item.sample-now})
+    else f.stopSound(e.voice,item.sample-now)
+    s.last=item
+    s.playing=item.on
+    s.total+=1
+  }
+  finishBefore(now+800)
+  return s
+}
+
+function step(f,prior,options={}) {
+  const s=prior||{revision:C.revision,music:null,sources:{},room:null,portals:{},totalQueries:0}
+  insist(s.revision===C.revision,"arrangement changed, initialize the new controller")
+  if(prior)insist(f.tick===s.tick+1,"call step once per committed tick")
+  const now=f.tick*800
+  s.tick=f.tick
+  s.queries=0
+  const bus=moving?transport(f):f
+  if(M)s.music=score(bus,s.music,options,now)
+  if(A){
+    const l=options.listener
+    insist(l&&has(A.rooms,l.room),"listener needs a declared room")
+    const listener={room:l.room,at:point(l.at),right:l.right?unit(point(l.right)):[1,0,0],body:l.body,cut:l.cut}
+    let changed=s.room!==l.room
+    s.room=l.room
+    if(!prior)for(const id of Object.keys(A.portals))s.portals[id]=A.portals[id].open
+    const switches=options.portals||{}
+    for(const id of Object.keys(switches)){
+      const open=switches[id]
+      insist(has(A.portals,id)&&typeof open==="boolean","invalid portal update")
+      if(s.portals[id]!==open)changed=true
+      s.portals[id]=open
+    }
+    const emit=options.sources||{}
+    for(const id of Object.keys(emit))insist(A.emitters.some(v=>v.id===id),"unknown source")
+    for(const e of A.emitters){
+      s.sources[e.id]=source(bus,s.sources[e.id],e,emit[e.id]||{},listener,s.portals,changed,now,s)
+    }
+    if(moving)applyMotion(bus,s)
+    s.totalQueries+=s.queries
+  }
+  return s
+}
+return {step,sampleAt,boundary,describe(){return C}}
+"""
+
+pub fn dsp_library() -> std.json.Value {
+    std.json.Value.parse(DSP_LIBRARY_JSON) catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+// ============================================================================
+// Identifiers, Floats & 128-bit Unsigned Arithmetic
+// ============================================================================
+
+@deterministic @inline
+pub fn canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@deterministic @inline
+pub fn canon_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+@deterministic @inline
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@deterministic @inline
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@deterministic @inline
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// Recipe/clip identifier rule (`1..=96` ASCII alphanumeric/`_`/`-`/`.`, not `.` or `..`).
+@deterministic
+pub fn valid_cook_id(id: str) -> bool {
+    let bytes: [u8] = id
+    let n = bytes.len()
+    if n == 0u64 || n > 96u64 { return false }
+    if id == "." || id == ".." { return false }
+    for i in 0u64..n {
+        let b = bytes[i]
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8) { return false }
+    }
+    true
+}
+
+/// Strict identifier rule for rooms/stems/sections/portals/emitters (`1..=32`, alpha start,
+/// alphanumeric + `_`, not JS Object.prototype reserved names).
+@deterministic
+pub fn valid_ident_name(s: str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0u64 || n > 32u64 { return false }
+    if !is_ascii_alpha(bytes[0u64]) { return false }
+    for i in 0u64..n {
+        let c = bytes[i]
+        if !(is_ascii_alnum(c) || c == 95u8) { return false }
+    }
+    if s == "constructor" || s == "prototype" || s == "toString" || s == "hasOwnProperty"
+        || s == "valueOf" || s == "toLocaleString" || s == "isPrototypeOf"
+        || s == "propertyIsEnumerable"
+    {
+        return false
+    }
+    true
+}
+
+@deterministic
+pub fn valid_entity_id(s: str) -> bool {
+    if !valid_cook_id(s) { return false }
+    let bytes: [u8] = s
+    if !is_ascii_alnum(bytes[0u64]) { return false }
+    if s == "constructor" || s == "prototype" || s == "toString" || s == "valueOf" || s == "hasOwnProperty" {
+        return false
+    }
+    true
+}
+
+@deterministic
+pub fn valid_point3(p: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        let v = p[i]
+        if !std.f32.is_finite(v) || std.f32.abs(v) > 100_000.0f32 { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn valid_point3_f64(p: [f64; 3]) -> bool {
+    for i in 0u64..3u64 {
+        let v = p[i]
+        if !std.f64.is_finite(v) || std.f64.abs(v) > 100_000.0 { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn valid_bus(bus: str) -> bool {
+    bus == "music" || bus == "ambient" || bus == "effects" || bus == "dialogue" || bus == "ui"
+}
+
+@deterministic
+pub fn is_sha256_hex(value: str) -> bool {
+    let b: [u8] = value
+    if b.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = b[i]
+        if !(is_ascii_digit(c) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+pub fn check_f32_range(v: f32, lo: f32, hi: f32, label: str) fails { AudioError } {
+    if !std.f32.is_finite(v) || v < lo || v > hi {
+        fail audio_err("${label} must be finite within [${pe_codec.fmt_f32_shortest(lo)}, ${pe_codec.fmt_f32_shortest(hi)}]")
+    }
+}
+
+/// Exact 128-bit unsigned multiplication `(hi, lo) = a * b`.
+@deterministic @overflow(wrap)
+pub fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let hi = std.u64.mul_hi(a, b)
+    let lo = a * b
+    (hi, lo)
+}
+
+/// Exact 128-bit unsigned division `((hi << 64) | lo) / d` (assumes `d > 0` and quotient fits in `u64`).
+/// Uses binary long division on the upper 64 bits + exact remainder shift.
+@deterministic @overflow(wrap)
+pub fn div_u128_by_u64(hi: u64, lo: u64, d: u64) -> u64 {
+    if hi == 0u64 { return lo / d }
+    // Restoring binary long division over 64 steps (after reducing hi mod d).
+    let rem: u64 = hi % d
+    let q: u64 = 0u64
+    for bit_idx in 0u64..64u64 {
+        let shift: u64 = 63u64 - bit_idx
+        let bit: u64 = (lo >> shift) & 1u64
+        let overflow_rem: bool = (rem >> 63u64) != 0u64
+        rem = (rem << 1u64) | bit
+        q = q << 1u64
+        if overflow_rem || rem >= d {
+            rem = rem - d
+            q = q | 1u64
+        }
+    }
+    q
+}
+
+/// Exact `floor((a * b) / d)` using 128-bit intermediate product (never overflows `u64`).
+@deterministic
+pub fn mul_div_u128(a: u64, b: u64, d: u64) -> u64 {
+    let (hi, lo) = mul_u64_wide(a, b)
+    div_u128_by_u64(hi, lo, d)
+}
+
+/// Saturating `u64` addition.
+@deterministic @inline
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > 0xffff_ffff_ffff_ffffu64 - b { 0xffff_ffff_ffff_ffffu64 } else { a + b }
+}
+
+/// Saturating `u64` subtraction.
+@deterministic @inline
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Saturating `u32` addition.
+@deterministic @inline
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > 0xffff_ffffu32 - b { 0xffff_ffffu32 } else { a + b }
+}
+
+/// Saturating `u32` subtraction.
+@deterministic @inline
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+/// Saturating `u64` multiplication.
+@deterministic
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    let (hi, lo) = mul_u64_wide(a, b)
+    if hi != 0u64 { 0xffff_ffff_ffff_ffffu64 } else { lo }
+}
+
+// ============================================================================
+// Binary Little-Endian / Big-Endian Reader & Writer (`PEAU` v1 & WAV/PNG)
+// ============================================================================
+
+pub struct BinWriter {
+    pub data: Vec<u8>
+}
+
+pub fn BinWriter.with_capacity(cap: u64) -> BinWriter {
+    BinWriter { data: Vec.with_capacity<u8>(cap) }
+}
+
+pub fn BinWriter.push_bytes(mut w: BinWriter, b: [u8]) {
+    for i in 0u64..b.len() { w.data.push(b[i]) }
+}
+
+pub fn BinWriter.push_u8(mut w: BinWriter, v: u8) { w.data.push(v) }
+pub fn BinWriter.push_bool(mut w: BinWriter, v: bool) { w.data.push(if v { 1u8 } else { 0u8 }) }
+
+pub fn BinWriter.push_u16_le(mut w: BinWriter, v: u16) {
+    w.data.push((v & 0xffu16).to_u8())
+    w.data.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn BinWriter.push_u32_le(mut w: BinWriter, v: u32) {
+    w.data.push((v & 0xffu32).to_u8())
+    w.data.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn BinWriter.push_u32_be(mut w: BinWriter, v: u32) {
+    w.data.push(((v >> 24u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.data.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.data.push((v & 0xffu32).to_u8())
+}
+
+pub fn BinWriter.push_u64_le(mut w: BinWriter, v: u64) {
+    w.data.push((v & 0xffu64).to_u8())
+    w.data.push(((v >> 8u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 16u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 24u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 32u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 40u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 48u64) & 0xffu64).to_u8())
+    w.data.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+pub fn BinWriter.push_f32_le(mut w: BinWriter, v: f32) {
+    let bits: u32 = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    w.push_u32_le(bits)
+}
+
+pub fn BinWriter.push_f64_le(mut w: BinWriter, v: f64) {
+    let bits: u64 = if v == 0.0 { 0u64 } else { std.f64.to_bits(v) }
+    w.push_u64_le(bits)
+}
+
+pub fn BinWriter.push_f32x3_le(mut w: BinWriter, a: [f32; 3]) {
+    w.push_f32_le(a[0u64]); w.push_f32_le(a[1u64]); w.push_f32_le(a[2u64])
+}
+
+pub fn BinWriter.push_str(mut w: BinWriter, s: str) {
+    let b: [u8] = s
+    w.push_u32_le(b.len().to_u32())
+    w.push_bytes(b)
+}
+
+pub fn BinWriter.push_opt_str(mut w: BinWriter, opt: Option<str>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_str(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_opt_u64(mut w: BinWriter, opt: Option<u64>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_u64_le(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_opt_f32(mut w: BinWriter, opt: Option<f32>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_f32_le(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_opt_f64(mut w: BinWriter, opt: Option<f64>) {
+    match opt {
+        .Some(v) => { w.push_bool(true); w.push_f64_le(v) }
+        .None => w.push_bool(false)
+    }
+}
+
+pub fn BinWriter.push_json_blob(mut w: BinWriter, v: std.json.Value) {
+    let norm = jnormalize_floats(v)
+    let text = jencode_canonical(norm)
+    let b: [u8] = text
+    w.push_u32_le(b.len().to_u32())
+    w.push_bytes(b)
+}
+
+@derive(Copy)
+pub struct BinReader {
+    pub pos: u64
+}
+
+pub fn BinReader.new() -> BinReader { BinReader { pos: 0u64 } }
+
+pub fn BinReader.take_slice(mut r: BinReader, data: [u8], n: u64) -> [u8] fails { AudioError } {
+    if n > data.len() || r.pos > data.len() - n {
+        fail audio_err("truncated audio snapshot")
+    }
+    let start = r.pos
+    r.pos = start + n
+    data[start..r.pos]
+}
+
+pub fn BinReader.u8(mut r: BinReader, data: [u8]) -> u8 fails { AudioError } {
+    let s = r.take_slice(data, 1u64)?
+    s[0u64]
+}
+
+pub fn BinReader.bool(mut r: BinReader, data: [u8]) -> bool fails { AudioError } {
+    let b = r.u8(data)?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail audio_err("invalid bool byte in audio snapshot")
+}
+
+pub fn BinReader.u32_le(mut r: BinReader, data: [u8]) -> u32 fails { AudioError } {
+    let s = r.take_slice(data, 4u64)?
+    s[0u64].to_u32()
+        | (s[1u64].to_u32() << 8u32)
+        | (s[2u64].to_u32() << 16u32)
+        | (s[3u64].to_u32() << 24u32)
+}
+
+pub fn BinReader.u64_le(mut r: BinReader, data: [u8]) -> u64 fails { AudioError } {
+    let s = r.take_slice(data, 8u64)?
+    s[0u64].to_u64()
+        | (s[1u64].to_u64() << 8u64)
+        | (s[2u64].to_u64() << 16u64)
+        | (s[3u64].to_u64() << 24u64)
+        | (s[4u64].to_u64() << 32u64)
+        | (s[5u64].to_u64() << 40u64)
+        | (s[6u64].to_u64() << 48u64)
+        | (s[7u64].to_u64() << 56u64)
+}
+
+pub fn BinReader.f32_le(mut r: BinReader, data: [u8]) -> f32 fails { AudioError } {
+    let v = std.f32.from_bits(r.u32_le(data)?)
+    if !std.f32.is_finite(v) { fail audio_err("non-finite f32 in audio snapshot") }
+    canon_f32(v)
+}
+
+pub fn BinReader.f64_le(mut r: BinReader, data: [u8]) -> f64 fails { AudioError } {
+    let v = std.f64.from_bits(r.u64_le(data)?)
+    if !std.f64.is_finite(v) { fail audio_err("non-finite f64 in audio snapshot") }
+    canon_f64(v)
+}
+
+pub fn BinReader.f32x3_le(mut r: BinReader, data: [u8]) -> [f32; 3] fails { AudioError } {
+    [r.f32_le(data)?, r.f32_le(data)?, r.f32_le(data)?]
+}
+
+pub fn BinReader.string(mut r: BinReader, data: [u8], max_len: u64) -> str fails { AudioError } {
+    let len = r.u32_le(data)?.to_u64()
+    if len > max_len { fail audio_err("string exceeds limit in audio snapshot") }
+    let slice = r.take_slice(data, len)?
+    let copy = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { copy.push(slice[i]) }
+    std.text.from_utf8(copy) catch {
+        _ => fail audio_err("invalid utf-8 in audio snapshot")
+    }
+}
+
+pub fn BinReader.opt_str(mut r: BinReader, data: [u8], max_len: u64) -> Option<str> fails { AudioError } {
+    if r.bool(data)? { .Some(r.string(data, max_len)?) } else { .None }
+}
+
+pub fn BinReader.opt_u64(mut r: BinReader, data: [u8]) -> Option<u64> fails { AudioError } {
+    if r.bool(data)? { .Some(r.u64_le(data)?) } else { .None }
+}
+
+pub fn BinReader.opt_f32(mut r: BinReader, data: [u8]) -> Option<f32> fails { AudioError } {
+    if r.bool(data)? { .Some(r.f32_le(data)?) } else { .None }
+}
+
+pub fn BinReader.opt_f64(mut r: BinReader, data: [u8]) -> Option<f64> fails { AudioError } {
+    if r.bool(data)? { .Some(r.f64_le(data)?) } else { .None }
+}
+
+pub fn BinReader.json_blob(mut r: BinReader, data: [u8], max_len: u64) -> std.json.Value fails { AudioError } {
+    let s = r.string(data, max_len)?
+    jparse_str(s)?
+}
+
+// ============================================================================
+// JSON Builders, Canonical Serialization & Strict Extraction Helpers
+// ============================================================================
+
+pub fn jnull() -> std.json.Value { std.json.Value.Null }
+pub fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn ju32(v: u32) -> std.json.Value { std.json.Value.from_u64(v.to_u64()) }
+pub fn ju64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+pub fn ji32(v: i32) -> std.json.Value { std.json.Value.from_i64(v.to_i64()) }
+pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn jf32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f32_shortest(canon_f32(v))
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jf64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f64_shortest(canon_f64(v))
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jopt_f64(opt: Option<f64>) -> std.json.Value {
+    match opt { .Some(v) => jf64(v), .None => jnull() }
+}
+
+pub fn jopt_f32(opt: Option<f32>) -> std.json.Value {
+    match opt { .Some(v) => jf32(v), .None => jnull() }
+}
+
+pub fn jopt_str(opt: Option<str>) -> std.json.Value {
+    match opt { .Some(v) => jstr(v), .None => jnull() }
+}
+
+pub fn jvec3(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf32(v[0u64])); items.push(jf32(v[1u64])); items.push(jf32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3_f64(v: [f64; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf64(v[0u64])); items.push(jf64(v[1u64])); items.push(jf64(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jstrs(xs: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(jstr(xs[i])) }
+    jlist(move items)
+}
+
+pub struct JObj {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn JObj.new() -> JObj {
+    JObj { keys: Vec.with_capacity<str>(12u64), values: Vec.with_capacity<std.json.Value>(12u64) }
+}
+
+pub fn JObj.put(mut o: JObj, key: str, move val: std.json.Value) {
+    for i in 0u64..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = move val
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(move val)
+}
+
+pub fn JObj.build(move o: JObj) -> std.json.Value {
+    std.json.Value.Object { keys: move o.keys.items, values: move o.values.items }
+}
+
+pub fn jobj_empty() -> std.json.Value {
+    let o = JObj.new()
+    o.build()
+}
+
+pub fn jclone(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value }
+        .Number { value } => std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            std.json.Value.List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                vs.push(jclone(values[i]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+pub fn jget(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let idx: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { idx = i.to_i64() }
+            }
+            if idx >= 0i64 { .Some(jclone(values[idx.to_u64()])) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn jhas(obj: std.json.Value, key: str) -> bool {
+    match obj {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn jset(mut obj: std.json.Value, key: str, move val: std.json.Value) {
+    let cur = std.mem.replace(mut obj, std.json.Value.Null)
+    match move cur {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found = i.to_i64(); break }
+            }
+            let ks = Vec.with_capacity<str>(n + 1u64)
+            let vs = Vec.with_capacity<std.json.Value>(n + 1u64)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                if i.to_i64() == found {
+                    vs.push(jclone(val))
+                } else {
+                    vs.push(jclone(values[i]))
+                }
+            }
+            if found < 0i64 {
+                ks.push(key.clone())
+                vs.push(move val)
+            }
+            obj = std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+        _ => {
+            let o = JObj.new()
+            o.put(key, move val)
+            obj = o.build()
+        }
+    }
+}
+
+pub fn jparse_str(s: str) -> std.json.Value fails { AudioError } {
+    std.json.Value.parse(s) catch {
+        std.json.Bad { .. } => fail audio_err("invalid JSON document")
+    }
+}
+
+pub fn jparse_bytes(b: [u8]) -> std.json.Value fails { AudioError } {
+    let copy = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() { copy.push(b[i]) }
+    let s = std.text.from_utf8(copy) catch {
+        _ => fail audio_err("invalid UTF-8 JSON document")
+    }
+    jparse_str(s)?
+}
+
+priv fn push_json_str_escaped(mut out: std.bytes.Bytes, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+}
+
+priv fn push_json_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => push_json_str_escaped(mut out, value)
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_canonical(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let order = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { order.push(i) }
+            let i: u64 = 1u64
+            while i < n {
+                let j = i
+                while j > 0u64 && pe_codec.cmp_str_bytes(keys[order[j - 1u64]], keys[order[j]]) is .Greater {
+                    order.swap(j - 1u64, j)
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            out.push_byte(123u8)
+            for k in 0u64..n {
+                if k > 0u64 { out.push_byte(44u8) }
+                let idx = order[k]
+                push_json_str_escaped(mut out, keys[idx])
+                out.push_byte(58u8)
+                push_json_canonical(mut out, values[idx])
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn jencode_canonical(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_json_canonical(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn jencode_canonical_bytes(v: std.json.Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_json_canonical(mut out, v)
+    let raw = out.view_of()
+    let vec = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { vec.push(raw[i]) }
+    vec
+}
+
+pub fn jnormalize_floats(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value }
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .Number { value } => {
+            let parsed = try std.num.parse_f64(value.text)
+            if parsed is .Ok(f) && f == 0.0 {
+                return std.json.Value.Number { value: std.json.Number { text: "0" } }
+            }
+            std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jnormalize_floats(items[i])) }
+            std.json.Value.List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                vs.push(jnormalize_floats(values[i]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+pub fn jas_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let r = try std.num.parse_f64(value.text)
+            match r { .Ok(f) => .Some(f), .Err(_) => .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn jas_f32(v: std.json.Value) -> Option<f32> {
+    match jas_f64(v) { .Some(f) => .Some(f.to_f32()), .None => .None }
+}
+
+pub fn jas_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let u = std.num.parse_u64(value.text) catch {
+                std.Malformed => return .None
+                std.Overflow => return .None
+            }
+            .Some(u)
+        }
+        _ => .None
+    }
+}
+
+pub fn jas_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let i = std.num.parse_i64(value.text) catch {
+                std.Malformed => return .None
+                std.Overflow => return .None
+            }
+            .Some(i)
+        }
+        _ => .None
+    }
+}
+
+pub fn jas_bool(v: std.json.Value) -> Option<bool> {
+    match v { .Bool { value } => .Some(value), _ => .None }
+}
+
+pub fn jas_str(v: std.json.Value) -> Option<str> {
+    match v { .Str { value } => .Some(value.clone()), _ => .None }
+}
+
+pub fn jreq_str(obj: std.json.Value, key: str, label: str) -> str fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { fail audio_err("${label} requires string ${key}") }
+    let .Some(s) = jas_str(v) else { fail audio_err("${label}.${key} must be a string") }
+    s
+}
+
+pub fn jreq_f32(obj: std.json.Value, key: str, label: str) -> f32 fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { fail audio_err("${label} requires number ${key}") }
+    let .Some(x) = jas_f32(v) else { fail audio_err("${label}.${key} must be a number") }
+    x
+}
+
+pub fn jreq_f64(obj: std.json.Value, key: str, label: str) -> f64 fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { fail audio_err("${label} requires number ${key}") }
+    let .Some(x) = jas_f64(v) else { fail audio_err("${label}.${key} must be a number") }
+    x
+}
+
+pub fn jreq_u64(obj: std.json.Value, key: str, label: str) -> u64 fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { fail audio_err("${label} requires integer ${key}") }
+    let .Some(x) = jas_u64(v) else { fail audio_err("${label}.${key} must be a non-negative integer") }
+    x
+}
+
+pub fn jopt_f32_field(obj: std.json.Value, key: str, def: f32, label: str) -> f32 fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v.is_null() { return def }
+    let .Some(x) = jas_f32(v) else { fail audio_err("${label}.${key} must be a number") }
+    x
+}
+
+pub fn jopt_f64_field(obj: std.json.Value, key: str, def: f64, label: str) -> f64 fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v.is_null() { return def }
+    let .Some(x) = jas_f64(v) else { fail audio_err("${label}.${key} must be a number") }
+    x
+}
+
+pub fn jopt_u64_field(obj: std.json.Value, key: str, def: u64, label: str) -> u64 fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v.is_null() { return def }
+    let .Some(x) = jas_u64(v) else { fail audio_err("${label}.${key} must be a non-negative integer") }
+    x
+}
+
+pub fn jopt_bool_field(obj: std.json.Value, key: str, def: bool, label: str) -> bool fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if v.is_null() { return def }
+    let .Some(b) = jas_bool(v) else { fail audio_err("${label}.${key} must be a boolean") }
+    b
+}
+
+pub fn jopt_str_field(obj: std.json.Value, key: str, def: str, label: str) -> str fails { AudioError } {
+    let .Some(v) = jget(obj, key) else { return def.clone() }
+    if v.is_null() { return def.clone() }
+    let .Some(s) = jas_str(v) else { fail audio_err("${label}.${key} must be a string") }
+    s
+}
+
+pub fn jparse_vec3(v: std.json.Value, label: str) -> [f32; 3] fails { AudioError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail audio_err("${label} must be [x, y, z]") }
+            let .Some(x) = jas_f32(items[0u64]) else { fail audio_err("${label}[0] must be a number") }
+            let .Some(y) = jas_f32(items[1u64]) else { fail audio_err("${label}[1] must be a number") }
+            let .Some(z) = jas_f32(items[2u64]) else { fail audio_err("${label}[2] must be a number") }
+            [x, y, z]
+        }
+        _ => fail audio_err("${label} must be [x, y, z]")
+    }
+}
+
+pub fn jparse_vec3_f64(v: std.json.Value, label: str) -> [f64; 3] fails { AudioError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail audio_err("${label} must be [x, y, z]") }
+            let .Some(x) = jas_f64(items[0u64]) else { fail audio_err("${label}[0] must be a number") }
+            let .Some(y) = jas_f64(items[1u64]) else { fail audio_err("${label}[1] must be a number") }
+            let .Some(z) = jas_f64(items[2u64]) else { fail audio_err("${label}[2] must be a number") }
+            [x, y, z]
+        }
+        _ => fail audio_err("${label} must be [x, y, z]")
+    }
+}
+
+/// Enforces `#[serde(deny_unknown_fields)]` on a JSON object.
+pub fn jdeny_unknown(obj: std.json.Value, allowed: [str], label: str) fails { AudioError } {
+    match obj {
+        .Object { keys, values: _ } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok: bool = for j in 0u64..allowed.len() {
+                    if allowed[j] == k { break true }
+                } else { false }
+                if !ok {
+                    fail audio_err("unknown field `${k}` in ${label}")
+                }
+            }
+        }
+        _ => fail audio_err("${label} must be a JSON object")
+    }
+}
+
+/// Simple JSON pointer lookup (`/a/b/c`) returning `Option<std.json.Value>`.
+pub fn jpointer(root: std.json.Value, ptr: str) -> Option<std.json.Value> {
+    let b: [u8] = ptr
+    if b.len() == 0u64 { return .Some(jclone(root)) }
+    if b[0u64] != 47u8 { return .None }
+    let cur = jclone(root)
+    let start: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == 47u8 {
+            let seg = std.text.from_utf8_lossy(b[start..i])
+            let .Some(next) = jget(cur, seg) else { return .None }
+            cur = move next
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Some(move cur)
+}
+
+/// Format an `f64` with `decimals` decimal digits (e.g., 1, 2, or 3) matching Rust `{n:.1}` / `{n:.2}` / `{n:.3}`.
+@deterministic
+pub fn fmt_fixed_f64(val: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(val) { return "--" }
+    let neg = val < 0.0
+    let a = if neg { -val } else { val }
+    let scale: u64 = if decimals == 1u32 { 10u64 } else if decimals == 2u32 { 100u64 } else { 1000u64 }
+    let rounded = std.f64.round(a * scale.to_f64()).to_u64()
+    let whole = rounded / scale
+    let frac = rounded % scale
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    if neg && rounded > 0u64 { out.push_byte(45u8) }
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    if decimals == 3u32 {
+        out.push_byte((48u64 + (frac / 100u64) % 10u64).to_u8())
+        out.push_byte((48u64 + (frac / 10u64) % 10u64).to_u8())
+        out.push_byte((48u64 + frac % 10u64).to_u8())
+    } else if decimals == 2u32 {
+        out.push_byte((48u64 + (frac / 10u64) % 10u64).to_u8())
+        out.push_byte((48u64 + frac % 10u64).to_u8())
+    } else {
+        out.push_byte((48u64 + frac % 10u64).to_u8())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

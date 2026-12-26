@@ -43,7 +43,9 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
     if(!/^levels\/[0-9a-f]{20}\/$/.test(prefix)&&prefix!=='')throw Error('Unknown active scene')
     const optional=k=>resources.includes(prefix+k)?get(prefix+k):new Uint8Array()
     const raw=decode(await get(prefix+'scenery.json'))
-    const staged=await r.prepareLevel(g,destination,raw,await get(prefix+'scenery/foundation.mesh'),
+    const base=await Promise.all(['foundation',...(JSON.parse(raw).pages[0]?.parts??[]).map(part=>part.name)]
+      .map(name=>get(prefix+'scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
+    const staged=await r.prepareLevel(g,destination,raw,base,
       await optional('materials/coarse.mat'),await optional('world.sky'))
     r.commitLevel(g,staged)
     current=destination
@@ -80,7 +82,7 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
   await follow(null,now,restBefore(tick))
   await settlePages(first=>draw({...before,cut:first}),held)
   let tiles=await stream(before)
-  await draw({...before,cut:true,clearGi:true},args.warmup)
+  await drawStill({...before,clearGi:true},args.warmup)
   if(tick>0)g.advance(1)
   if(g.tick()!==tick)return {ended:g.tick(),requested:tick}
   const cut=current!==level()
@@ -92,7 +94,7 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
   if(cut){
     await settlePages(first=>draw({...camera,cut:first}),held)
     tiles=await stream(camera)
-    await draw({...camera,cut:true,clearGi:true},args.warmup)
+    await drawStill({...camera,clearGi:true},args.warmup)
   }
   const fingerprint=()=>[g.tick(),g.digest(),g.save(),g.game_camera(alpha),JSON.stringify(authored()),level()]
   const state=fingerprint()

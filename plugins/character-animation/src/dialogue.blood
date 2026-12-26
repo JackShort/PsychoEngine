@@ -1,0 +1,388 @@
+/// Source-time speech tracks (`Utterance` + `SpeechPage` + `Dialogue`).
+/// Supports quality tier negotiation (1 = amplitude, 2 = authored visemes, 3 = full spectral
+/// + gesture), cross-page 64-frame interpolation, eye/head/expression synthesis, and
+/// 4-channel timed direct overrides with bilabial seal priority.
+/// 1:1 port of `plugins/character-animation/src/dialogue.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+@deterministic
+pub fn choose_quality(
+    dlg: DialogueComponent,
+    utterances: pe_codec.SortedMap<UtteranceComponent>,
+    line: Option<str>,
+    request: u32,
+    allowed: u32,
+) -> (u32, u32) {
+    let available: u32 = match line {
+        .Some(id) => match utterances.get_view(id) { .Some(u) => u.quality, .None => 0u32 }
+        .None => 0u32
+    }
+    let mask = dlg.channels
+    let reason: u32 = 0u32
+    let level = request
+    while level >= 1u32 {
+        let bit = 1u32 << (level - 1u32)
+        if (available & bit) == 0u32 {
+            reason = reason | 1u32
+            level -= 1u32
+            continue
+        }
+        if (allowed & bit) == 0u32 {
+            reason = reason | 2u32
+            level -= 1u32
+            continue
+        }
+        let required: u32 = if level == 3u32 { 15u32 } else if level == 2u32 { 9u32 } else { 1u32 }
+        if (mask & required) != required {
+            reason = reason | 4u32
+            level -= 1u32
+            continue
+        }
+        if level == 1u32 { reason = reason | 8u32 }
+        return (level, reason)
+    }
+    (0u32, reason | 16u32)
+}
+
+@deterministic
+priv fn fetch_speech_frame(
+    utterance: UtteranceComponent,
+    pages: pe_codec.SortedMap<SpeechPageComponent>,
+    single_large_page: bool,
+    idx: u64,
+) -> Option<[[f32; 4]; 4]> {
+    let page_idx = if single_large_page { 0u64 } else { idx / 64u64 }
+    let off = if single_large_page { 4u64 * idx } else { 4u64 * (idx % 64u64) }
+    if page_idx >= utterance.pages.len() { return .None }
+    let .Some(page_id) = opt_str_nonempty(utterance.pages[page_idx]) else { return .None }
+    let .Some(page) = pages.get_view(page_id) else { return .None }
+    if off + 4u64 > page.frames.len() { return .None }
+    .Some([
+        page.frames[off],
+        page.frames[off + 1u64],
+        page.frames[off + 2u64],
+        page.frames[off + 3u64],
+    ])
+}
+
+@deterministic
+priv fn read_frame_pair(
+    utterance: UtteranceComponent,
+    pages: pe_codec.SortedMap<SpeechPageComponent>,
+    first: u64,
+    last: u64,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if last >= MAX_UTTERANCE_FRAMES || last < first || last > first + 1u64 { return .None }
+    let single_large_page = utterance.pages.len() == 1u64 && match opt_str_nonempty(utterance.pages[0u64]) {
+        .Some(pid) => match pages.get_view(pid) { .Some(p) => p.frames.len() > 256u64, .None => false }
+        .None => false
+    }
+    let .Some(a) = fetch_speech_frame(utterance, pages, single_large_page, first) else { return .None }
+    let b = if first == last { a } else {
+        let .Some(fb) = fetch_speech_frame(utterance, pages, single_large_page, last) else { return .None }
+        fb
+    }
+    .Some([a, b])
+}
+
+/// Advance all `Dialogue` components during `PrePhysics`.
+@deterministic
+@overflow(wrap)
+pub fn dialogue_update(
+    tick: u32,
+    seed: u32,
+    utterances: pe_codec.SortedMap<UtteranceComponent>,
+    pages: pe_codec.SortedMap<SpeechPageComponent>,
+    mut dialogues: pe_codec.SortedMap<DialogueComponent>,
+) fails { AnimError } {
+    let keys = dialogues.keys_cloned()
+    for ki in 0u64..keys.len() {
+        let id = keys[ki]
+        let .Some(dlg) = dialogues.remove(id) else { continue }
+        let line_id = opt_str_nonempty(dlg.line)
+        let (level, reason) = choose_quality(dlg, utterances, clone_opt_str(line_id), dlg.requested, dlg.allowed)
+        let rate: f32 = match line_id {
+            .Some(l) => match utterances.get_view(l) { .Some(u) => u.fps.to_f32(), .None => 0.0f32 }
+            .None => 0.0f32
+        }
+        let size: u64 = match line_id {
+            .Some(l) => match utterances.get_view(l) { .Some(u) => u.size.to_u64(), .None => 0u64 }
+            .None => 0u64
+        }
+        let time = dlg.source
+        let previous = dlg.source_tick
+        let dur_frames = if size > 0u64 { size - 1u64 } else { 0u64 }
+        let duration = dur_frames.to_f32() / pe_math.f32_max(rate, 1.0f32)
+
+        if previous > 0u32 && tick != dlg.start && !dlg.manual && !dlg.pause {
+            time = time + dlg.speed / HZ.to_f32()
+        }
+        if dlg.looping && duration > 0.0f32 {
+            time = time % duration
+        }
+        dlg.sample = (time * 48000.0f32).to_u32()
+        dlg.source_rate = 48000u32
+
+        let active = time <= duration && level != 0u32 && size > 0u64
+        time = pe_math.f32_min(time, 86400.0f32)
+        let index = (time * rate).to_u64()
+        let cue: u32 = 0u32
+        let confidence: f32 = 0.0f32
+        let mouth: [f32; 4] = ZERO_V4
+        let gesture: [f32; 4] = ZERO_V4
+
+        if active {
+            let .Some(lid) = line_id else {
+                let _ = dialogues.insert(id.clone(), move dlg)
+                fail anim_err("dialogue ${id}: missing Utterance")
+            }
+            let .Some(utt) = utterances.get_view(lid) else {
+                let _ = dialogues.insert(id.clone(), move dlg)
+                fail anim_err("dialogue ${id}: missing Utterance")
+            }
+            let i = if index < size - 1u64 { index } else { size - 1u64 }
+            let j = if i + 1u64 < size - 1u64 { i + 1u64 } else { size - 1u64 }
+            let .Some(pair) = read_frame_pair(utt, pages, i, j) else {
+                let _ = dialogues.insert(id.clone(), move dlg)
+                fail anim_err("dialogue ${id}: missing or truncated SpeechPage at frame ${i}")
+            }
+            let a = pair[0u64]
+            let b = pair[1u64]
+            let t = saturate(time * rate - i.to_f32())
+            let meta = lerp4(a[2u64], b[2u64], t)
+            cue = (if t < 0.5f32 { a[2u64][2u64] } else { b[2u64][2u64] }).to_u32()
+            if level == 1u32 {
+                mouth = [saturate(meta[0u64]), 0.0f32, 0.0f32, 0.0f32]
+            } else if level == 2u32 {
+                mouth = lerp4(a[0u64], b[0u64], t)
+            } else {
+                confidence = meta[1u64]
+                gesture = lerp4(a[3u64], b[3u64], t)
+                mouth = lerp4(a[1u64], b[1u64], t)
+            }
+            if level != 2u32 { cue = 0u32 }
+        }
+
+        let face = Face { focus: dlg.focus, mouth: dlg.mouth, eyes: dlg.eyes, expression: dlg.expression }
+        let mood = dlg.mood
+        mood[1u64] = pe_math.f32_clamp(mood[1u64] + gesture[0u64], -1.0f32, 1.0f32)
+        let actor_key = fnv1a_32(id)
+        face.drive(tick, seed ^ actor_key, dlg.aim, mood, dlg.auto_blink, dlg.blink, mouth, previous == 0u32)
+        let aim = normalized3(lerp3(FORWARD, face.focus, dlg.head_weight), FORWARD)
+        gesture[2u64] = gesture[2u64] + 0.018f32 * wave(tick.to_f32() / 171.0f32)
+        gesture[3u64] = gesture[3u64] + 0.012f32 * wave(tick.to_f32() / 101.0f32)
+
+        let fields: [[f32; 4]; 4] = [mouth, face.expression, face.eyes, gesture]
+        let channels: u32 = 0u32
+        let mask = dlg.channels
+        for i in 0u64..4u64 {
+            let ov = dlg.overrides[i]
+            let start = ov[0u64].to_u32()
+            let span = ov[1u64]
+            let fade = ov[2u64]
+            let lanes = ov[3u64].to_u32()
+            let elapsed = ((tick - start) & 0x00ffffffu32).to_f32()
+            let gain = if elapsed < span {
+                1.0f32
+            } else if fade > 0.0f32 {
+                1.0f32 - smooth((elapsed - span) / fade)
+            } else {
+                0.0f32
+            }
+            for k in 0u64..4u64 {
+                let bit = 1u32 << (i * 4u64 + k).to_u32()
+                if (mask & bit) == 0u32 {
+                    fields[i][k] = 0.0f32
+                    continue
+                }
+                if gain > 0.0f32 && (lanes & (1u32 << k.to_u32())) != 0u32 {
+                    fields[i][k] = fields[i][k] + gain * (dlg.values[i][k] - fields[i][k])
+                    channels = channels | bit
+                }
+            }
+        }
+        let seal = saturate(fields[0u64][3u64])
+        for j in 0u64..3u64 {
+            fields[0u64][j] = pe_math.f32_min(saturate(fields[0u64][j]), 1.0f32 - seal)
+        }
+        fields[0u64][3u64] = seal
+
+        dlg.source = time
+        dlg.source_tick = tick
+        dlg.cue = cue
+        dlg.confidence = confidence
+        dlg.active = active
+        dlg.frame = index.to_u32()
+        dlg.on = channels
+        dlg.delivered = level
+        dlg.reason = reason
+        dlg.mouth = fields[0u64]
+        dlg.expression = fields[1u64]
+        dlg.eyes = fields[2u64]
+        dlg.gesture = fields[3u64]
+        dlg.focus = aim
+        let _ = dialogues.insert(id.clone(), move dlg)
+    }
+}
+
+/// Handle Psychoscript commands: `line`, `transport`, `gaze`, `expression`, `direct`.
+pub fn dialogue_handle_command(
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    utterances: pe_codec.SortedMap<UtteranceComponent>,
+    mut dialogues: pe_codec.SortedMap<DialogueComponent>,
+) -> str fails { AnimError } {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let .Some(dlg) = dialogues.remove(actor) else {
+        return "{\"accepted\":false,\"code\":1}"
+    }
+    if dlg.requested == 0u32 {
+        let _ = dialogues.insert(actor.clone(), move dlg)
+        return "{\"accepted\":false,\"code\":1}"
+    }
+    let code: u32 = 0u32
+    if method == "line" {
+        let line: Option<str> = match json_get(args, "line") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+        let level = match json_get(args, "quality") {
+            .Some(v) => json_parse_u32(v, "quality") catch { AnimError { .. } => 0u32 }
+            .None => dlg.requested
+        }
+        let allowed = match json_get(args, "allowed") {
+            .Some(v) => json_parse_u32(v, "allowed") catch { AnimError { .. } => 99u32 }
+            .None => 7u32
+        }
+        let source = match json_get(args, "source") {
+            .Some(v) => json_parse_f32(v, "source") catch { AnimError { .. } => -1.0f32 }
+            .None => 0.0f32
+        }
+        let speed = match json_get(args, "speed") {
+            .Some(v) => json_parse_f32(v, "speed") catch { AnimError { .. } => -1.0f32 }
+            .None => 1.0f32
+        }
+        if level < 1u32 || level > 3u32 || allowed > 7u32
+            || !std.f32.is_finite(source) || source < 0.0f32 || source > 86400.0f32
+            || !std.f32.is_finite(speed) || speed < 0.0f32 || speed > 4.0f32
+        {
+            let _ = dialogues.insert(actor.clone(), move dlg)
+            fail anim_err("character-animation.line: invalid arguments")
+        }
+        let (ql, _) = choose_quality(dlg, utterances, clone_opt_str(line), level, allowed)
+        if ql == 0u32 {
+            code = 2u32
+        } else {
+            dlg.line = move line
+            dlg.requested = level
+            dlg.allowed = allowed
+            dlg.source = source
+            dlg.speed = speed
+            dlg.pause = false
+            dlg.start = tick
+        }
+    } else if method == "transport" {
+        let seconds = match json_get(args, "source") {
+            .Some(v) => json_parse_f32(v, "source") catch { AnimError { .. } => -2.0f32 }
+            .None => -1.0f32
+        }
+        let speed = match json_get(args, "speed") {
+            .Some(v) => json_parse_f32(v, "speed") catch { AnimError { .. } => -1.0f32 }
+            .None => 1.0f32
+        }
+        let pause = match json_get(args, "pause") { .Some(.Bool { value }) => value, _ => false }
+        if !std.f32.is_finite(seconds) || seconds < -1.0f32 || seconds > 86400.0f32
+            || !std.f32.is_finite(speed) || speed < 0.0f32 || speed > 4.0f32
+        {
+            let _ = dialogues.insert(actor.clone(), move dlg)
+            fail anim_err("character-animation.transport: invalid arguments")
+        }
+        if seconds >= 0.0f32 { dlg.source = seconds }
+        dlg.speed = speed
+        dlg.pause = pause
+        dlg.start = tick
+    } else if method == "gaze" {
+        let aim = match json_get(args, "aim") {
+            .Some(v) => json_parse_v3(v, "character-animation.gaze.aim")?
+            .None => FORWARD
+        }
+        let hw = match json_get(args, "headWeight") {
+            .Some(v) => json_parse_f32(v, "headWeight")?
+            .None => 0.44f32
+        }
+        if !std.f32.is_finite(hw) || hw < 0.0f32 || hw > 1.0f32
+            || std.f32.abs(aim[0u64]) > 10000.0f32 || std.f32.abs(aim[1u64]) > 10000.0f32 || std.f32.abs(aim[2u64]) > 10000.0f32
+        {
+            let _ = dialogues.insert(actor.clone(), move dlg)
+            fail anim_err("character-animation.gaze: invalid aim or headWeight")
+        }
+        dlg.aim = aim
+        dlg.head_weight = hw
+    } else if method == "expression" {
+        let mood = match json_get(args, "mood") {
+            .Some(v) => json_parse_v4(v, "character-animation.expression.mood")?
+            .None => ZERO_V4
+        }
+        let blink = match json_get(args, "blink") {
+            .Some(v) => json_parse_f32(v, "blink")?
+            .None => 0.0f32
+        }
+        if !std.f32.is_finite(blink) || blink < 0.0f32 || blink > 1.0f32
+            || std.f32.abs(mood[0u64]) > 1.0f32 || std.f32.abs(mood[1u64]) > 1.0f32
+            || std.f32.abs(mood[2u64]) > 1.0f32 || std.f32.abs(mood[3u64]) > 1.0f32
+        {
+            let _ = dialogues.insert(actor.clone(), move dlg)
+            fail anim_err("character-animation.expression: invalid mood or blink")
+        }
+        dlg.mood = mood
+        dlg.blink = blink
+    } else if method == "direct" {
+        let channel = match json_get(args, "channel") {
+            .Some(v) => json_parse_u32(v, "channel")?.to_u64()
+            .None => 0u64
+        }
+        let value = match json_get(args, "value") {
+            .Some(v) => json_parse_v4(v, "character-animation.direct.value")?
+            .None => ZERO_V4
+        }
+        let mask = match json_get(args, "mask") {
+            .Some(v) => json_parse_u32(v, "mask")?
+            .None => 15u32
+        }
+        let ticks = match json_get(args, "ticks") {
+            .Some(v) => json_parse_u32(v, "ticks")?
+            .None => 1u32
+        }
+        let fade_ticks = match json_get(args, "fadeTicks") {
+            .Some(v) => json_parse_u32(v, "fadeTicks")?
+            .None => 6u32
+        }
+        if channel >= 4u64 || mask < 1u32 || mask > 15u32 || ticks < 1u32 || ticks > 36000u32 || fade_ticks > 600u32
+            || std.f32.abs(value[0u64]) > 1.0f32 || std.f32.abs(value[1u64]) > 1.0f32
+            || std.f32.abs(value[2u64]) > 1.0f32 || std.f32.abs(value[3u64]) > 1.0f32
+        {
+            let _ = dialogues.insert(actor.clone(), move dlg)
+            fail anim_err("character-animation.direct: invalid channel/value/mask/ticks")
+        }
+        dlg.overrides[channel] = [
+            (tick & 0x00ffffffu32).to_f32(),
+            ticks.to_f32(),
+            fade_ticks.to_f32(),
+            mask.to_f32(),
+        ]
+        dlg.values[channel] = value
+    } else {
+        let _ = dialogues.insert(actor.clone(), move dlg)
+        fail anim_err("unknown dialogue command ${method}")
+    }
+    let _ = dialogues.insert(actor.clone(), move dlg)
+    "{\"accepted\":${if code == 0u32 { "true" } else { "false" }},\"code\":${code}}"
+}
+
+/// Handle Psychoscript `face` query.
+pub fn dialogue_query_face(args: std.json.Value, dialogues: pe_codec.SortedMap<DialogueComponent>) -> str {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let .Some(d) = dialogues.get_view(actor) else {
+        return "{\"found\":false,\"requested\":0,\"delivered\":0,\"reason\":0,\"cue\":0,\"frame\":0,\"source\":0,\"sourceTick\":0,\"active\":false,\"instance\":0,\"generation\":0,\"revision\":0,\"sourceRate\":0,\"frames\":0,\"audioFlags\":0,\"sampleRemainder\":0,\"sample\":0,\"confidence\":0,\"mouth\":[0,0,0,0],\"expression\":[0,0,0,0],\"eyes\":[0,0,0,0],\"focus\":[0,0,0],\"gesture\":[0,0,0,0],\"on\":0}"
+    }
+    "{\"found\":${if d.requested != 0u32 { "true" } else { "false" }},\"requested\":${d.requested},\"delivered\":${d.delivered},\"reason\":${d.reason},\"cue\":${d.cue},\"frame\":${d.frame},\"source\":${json_fmt_f32(d.source)},\"sourceTick\":${d.source_tick},\"active\":${if d.active { "true" } else { "false" }},\"instance\":${d.instance},\"generation\":${d.generation},\"revision\":${d.revision},\"sourceRate\":${d.source_rate},\"frames\":${d.frames},\"audioFlags\":${d.audio_flags},\"sampleRemainder\":${d.sample_remainder},\"sample\":${d.sample},\"confidence\":${json_fmt_f32(d.confidence)},\"mouth\":${json_fmt_v4(d.mouth)},\"expression\":${json_fmt_v4(d.expression)},\"eyes\":${json_fmt_v4(d.eyes)},\"focus\":${json_fmt_v3(d.focus)},\"gesture\":${json_fmt_v4(d.gesture)},\"on\":${d.on}}"
+}

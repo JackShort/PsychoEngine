@@ -1,0 +1,1418 @@
+/// Deterministic landform, semantic region, physical mask, and material weight
+/// evaluator for Partitioned 3D Mesh Terrain (`pe-terrain`).
+///
+/// 1:1 port of `plugins/terrain/src/field.rs` (`f51dca77f`), accelerated with
+/// deterministic `std.sync.SimPool.par_chunks_mut` (bit-exact across 1/2/4/8 threads!),
+/// floating-origin `shift_frame(delta)`, and canonical `PETR` v1 binary snapshots.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`).
+namespace pe_terrain
+
+/// Hard ceiling on per-axis authoring grid samples (`8193 x 8193`).
+pub const MAX_FIELD_AXIS_SAMPLES: u64 = 8193u64
+priv const FIELD_PAR_ROW_THRESHOLD: u64 = 16u64
+priv const FIELD_PAR_ROWS_PER_CHUNK: u64 = 4u64
+
+/// Interpolated physical erosion and occlusion masks sampled at a world `(x, z)` point.
+@derive(Copy, Eq, Show)
+pub struct SurfaceMasks {
+    pub flow: f32
+    pub wear: f32
+    pub sediment: f32
+    pub talus: f32
+    pub wetness: f32
+    pub sky_occlusion: f32
+}
+
+pub fn SurfaceMasks.default() -> SurfaceMasks {
+    SurfaceMasks {
+        flow: 0.0f32
+        wear: 0.0f32
+        sediment: 0.0f32
+        talus: 0.0f32
+        wetness: 0.0f32
+        sky_occlusion: 0.0f32
+    }
+}
+
+/// Authoring-grid representation of a terrain's base elevation field, derivatives,
+/// physical erosion/occlusion masks, and per-cell normalized material weights.
+pub struct TerrainField {
+    pub bounds: TerrainBounds
+    pub cols: u64
+    pub rows: u64
+    pub step_x: f32
+    pub step_z: f32
+    pub heights: Vec<f32>
+    pub normals: Vec<[f32; 3]>
+    pub slope_deg: Vec<f32>
+    pub curvature: Vec<f32>
+    pub flow: Vec<f32>
+    pub wear: Vec<f32>
+    pub sediment: Vec<f32>
+    pub talus: Vec<f32>
+    pub wetness: Vec<f32>
+    pub sky_occlusion: Vec<f32>
+    pub material_count: u64
+    pub weights: Vec<f32>
+    pub road_mask: Vec<f32>
+}
+
+/// Summary of modifier-stack evaluation (cache hits, erosion telemetry, and constraint reports).
+pub struct EvaluateReport {
+    pub cache_hit_prefix: u64
+    pub erosion_backend: str
+    pub erosion_passes: Vec<ErosionStats>
+    pub constraints: ConstraintReport
+}
+
+pub fn EvaluateReport.default() -> EvaluateReport {
+    EvaluateReport {
+        cache_hit_prefix: 0u64
+        erosion_backend: "none"
+        erosion_passes: Vec.new<ErosionStats>()
+        constraints: ConstraintReport.default()
+    }
+}
+
+pub fn EvaluateReport.to_json(r: EvaluateReport) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(4u64)
+    let vs = Vec.with_capacity<std.json.Value>(4u64)
+    jpush_kv(mut ks, mut vs, "cacheHitPrefix", ju64(r.cache_hit_prefix))
+    jpush_kv(mut ks, mut vs, "erosionBackend", jstr(r.erosion_backend))
+    let passes = Vec.with_capacity<std.json.Value>(r.erosion_passes.len())
+    for i in 0u64..r.erosion_passes.len() { passes.push(r.erosion_passes[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "erosionPasses", jlist(move passes))
+    jpush_kv(mut ks, mut vs, "constraints", r.constraints.to_json())
+    jobj(move ks, move vs)
+}
+
+pub fn TerrainField.clone_field(f: TerrainField) -> TerrainField {
+    TerrainField {
+        bounds: f.bounds
+        cols: f.cols
+        rows: f.rows
+        step_x: f.step_x
+        step_z: f.step_z
+        heights: clone_f32_vec(f.heights)
+        normals: clone_vec3_vec(f.normals)
+        slope_deg: clone_f32_vec(f.slope_deg)
+        curvature: clone_f32_vec(f.curvature)
+        flow: clone_f32_vec(f.flow)
+        wear: clone_f32_vec(f.wear)
+        sediment: clone_f32_vec(f.sediment)
+        talus: clone_f32_vec(f.talus)
+        wetness: clone_f32_vec(f.wetness)
+        sky_occlusion: clone_f32_vec(f.sky_occlusion)
+        material_count: f.material_count
+        weights: clone_f32_vec(f.weights)
+        road_mask: clone_f32_vec(f.road_mask)
+    }
+}
+
+priv fn clone_f32_vec(xs: Vec<f32>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn clone_vec3_vec(xs: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+/// Shift world-space coordinates and vertical heights of `field` by `delta` (`[dx, dy, dz]`).
+@deterministic
+pub fn TerrainField.shift_frame(mut f: TerrainField, delta: [f32; 3]) {
+    f.bounds = f.bounds.shift(delta)
+    let dy = delta[1u64]
+    if dy != 0.0f32 {
+        for i in 0u64..f.heights.len() {
+            f.heights[i] += dy
+        }
+    }
+}
+
+/// Canonical BLAKE3 digest of `TerrainField` state (dimensions, bounds, heights, normals,
+/// slope, curvature, physical masks, material weights, and road mask).
+@deterministic
+pub fn TerrainField.digest(f: TerrainField) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("PETR1")
+    h.update_u64_le(f.cols)
+    h.update_u64_le(f.rows)
+    h.update_u64_le(f.material_count)
+    h.update_f32_le(canon_f32(f.bounds.min[0u64]))
+    h.update_f32_le(canon_f32(f.bounds.min[1u64]))
+    h.update_f32_le(canon_f32(f.bounds.max[0u64]))
+    h.update_f32_le(canon_f32(f.bounds.max[1u64]))
+    h.update_f32_le(canon_f32(f.bounds.min_y))
+    h.update_f32_le(canon_f32(f.bounds.max_y))
+    h.update_f32_le(canon_f32(f.step_x))
+    h.update_f32_le(canon_f32(f.step_z))
+    for i in 0u64..f.heights.len() { h.update_f32_le(canon_f32(f.heights[i])) }
+    for i in 0u64..f.normals.len() {
+        h.update_f32_le(canon_f32(f.normals[i][0u64]))
+        h.update_f32_le(canon_f32(f.normals[i][1u64]))
+        h.update_f32_le(canon_f32(f.normals[i][2u64]))
+    }
+    for i in 0u64..f.slope_deg.len() { h.update_f32_le(canon_f32(f.slope_deg[i])) }
+    for i in 0u64..f.curvature.len() { h.update_f32_le(canon_f32(f.curvature[i])) }
+    for i in 0u64..f.flow.len() { h.update_f32_le(canon_f32(f.flow[i])) }
+    for i in 0u64..f.wear.len() { h.update_f32_le(canon_f32(f.wear[i])) }
+    for i in 0u64..f.sediment.len() { h.update_f32_le(canon_f32(f.sediment[i])) }
+    for i in 0u64..f.talus.len() { h.update_f32_le(canon_f32(f.talus[i])) }
+    for i in 0u64..f.wetness.len() { h.update_f32_le(canon_f32(f.wetness[i])) }
+    for i in 0u64..f.sky_occlusion.len() { h.update_f32_le(canon_f32(f.sky_occlusion[i])) }
+    for i in 0u64..f.weights.len() { h.update_f32_le(canon_f32(f.weights[i])) }
+    for i in 0u64..f.road_mask.len() { h.update_f32_le(canon_f32(f.road_mask[i])) }
+    h.finish_hex()
+}
+
+/// Compact BLAKE3 digest of ONLY `heights` (for direct Rust differential parity).
+@deterministic
+pub fn TerrainField.heights_digest(f: TerrainField) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(f.cols)
+    h.update_u64_le(f.rows)
+    for i in 0u64..f.heights.len() { h.update_f32_le(canon_f32(f.heights[i])) }
+    h.finish_hex()
+}
+
+/// Deterministic `(cols, rows, step_x, step_z)` dimensions without allocating buffers.
+@deterministic
+pub fn TerrainField.planned_dimensions(spec: TerrainSpec) -> (u64, u64, f32, f32) fails { TerrainError } {
+    spec.validate()?
+    let bounds = spec.bounds
+    let res = spec.resolution.resolve()
+    let target_step = pe_math.f32_max(res.grid_step, 0.125f32)
+    let raw_cells_x = pe_math.f32_max(std.f32.ceil(bounds.width() / target_step), 1.0f32).to_u64()
+    let raw_cells_z = pe_math.f32_max(std.f32.ceil(bounds.depth() / target_step), 1.0f32).to_u64()
+    let cells_x = min_u64(raw_cells_x, MAX_FIELD_AXIS_SAMPLES - 1u64)
+    let cells_z = min_u64(raw_cells_z, MAX_FIELD_AXIS_SAMPLES - 1u64)
+    let cols = cells_x + 1u64
+    let rows = cells_z + 1u64
+    let step_x = bounds.width() / cells_x.to_f32()
+    let step_z = bounds.depth() / cells_z.to_f32()
+    (cols, rows, step_x, step_z)
+}
+
+/// Allocate an empty zero-initialized field sized deterministically from `spec`.
+@deterministic
+pub fn TerrainField.allocate(spec: TerrainSpec) -> TerrainField fails { TerrainError } {
+    let (cols, rows, step_x, step_z) = TerrainField.planned_dimensions(spec)?
+    let bounds = spec.bounds
+    let len = cols * rows
+    let material_count = spec.materials.len()
+    let weight_len = len * material_count
+    TerrainField {
+        bounds
+        cols
+        rows
+        step_x
+        step_z
+        heights: Vec.filled<f32>(len, 0.0f32)
+        normals: Vec.filled<[f32; 3]>(len, [0.0f32, 1.0f32, 0.0f32])
+        slope_deg: Vec.filled<f32>(len, 0.0f32)
+        curvature: Vec.filled<f32>(len, 0.0f32)
+        flow: Vec.filled<f32>(len, 0.0f32)
+        wear: Vec.filled<f32>(len, 0.0f32)
+        sediment: Vec.filled<f32>(len, 0.0f32)
+        talus: Vec.filled<f32>(len, 0.0f32)
+        wetness: Vec.filled<f32>(len, 0.0f32)
+        sky_occlusion: Vec.filled<f32>(len, 0.0f32)
+        material_count
+        weights: Vec.filled<f32>(weight_len, 0.0f32)
+        road_mask: Vec.filled<f32>(len, 0.0f32)
+    }
+}
+
+/// Evaluate the full modifier stack (landforms, erosion, constraints, masks, weights, paint)
+/// with optional BLAKE3 prefix stage caching.
+pub fn TerrainField.evaluate_stack(
+    spec: TerrainSpec,
+    mut cache: Option<ErosionStageCache>,
+) -> (TerrainField, EvaluateReport) fails { TerrainError } {
+    let digests = PrefixDigests.compute(spec)
+    let report = EvaluateReport.default()
+
+    let field_opt: Option<TerrainField> = .None
+    let cstate_opt: Option<ConstraintState> = .None
+    let cache_taken = std.mem.replace(mut cache, .None)
+    match move cache_taken {
+        .Some(c) => {
+            if c.lookup_longest_prefix_with_state(digests) is .Some((prefix_len, snap, saved_cs)) {
+                report.cache_hit_prefix = prefix_len
+                for i in 0u64..prefix_len {
+                    if spec.modifiers[i] is .Erosion { .. } {
+                        report.erosion_backend = "cached"
+                    }
+                }
+                let st = match move saved_cs {
+                    .Some(cs) => move cs
+                    .None => ConstraintState.for_field(snap)
+                }
+                field_opt = .Some(move snap)
+                cstate_opt = .Some(move st)
+            }
+            cache = .Some(move c)
+        }
+        .None => {}
+    }
+
+    let field = match move field_opt {
+        .Some(f) => move f
+        .None => TerrainField.allocate(spec)?
+    }
+    let constraint_state = match move cstate_opt {
+        .Some(cs) => move cs
+        .None => ConstraintState.for_field(field)
+    }
+
+    let bounds = field.bounds
+    let derived_masks: bool = report.cache_hit_prefix > 0u64
+    let height_dirty: bool = false
+
+    for idx in report.cache_hit_prefix..spec.modifiers.len() {
+        let modifier = spec.modifiers[idx]
+        match modifier {
+            .Landform { m } => {
+                field.apply_landform(spec, m)?
+                for i in 0u64..field.heights.len() {
+                    field.heights[i] = pe_math.f32_clamp(field.heights[i], bounds.min_y, bounds.max_y)
+                }
+                height_dirty = true
+                derived_masks = false
+                let c_take1 = std.mem.replace(mut cache, .None)
+                match move c_take1 {
+                    .Some(c) => {
+                        field.recompute_derivatives()
+                        height_dirty = false
+                        c.insert_field_with_state(digests.stages[idx], field, constraint_state)
+                        cache = .Some(move c)
+                    }
+                    .None => {}
+                }
+            }
+            .Erosion { m } => {
+                if height_dirty {
+                    field.recompute_derivatives()
+                    height_dirty = false
+                }
+                let stats = apply_erosion_cpu(mut field, spec, m)
+                report.erosion_backend = stats.backend.clone()
+                report.erosion_passes.push(stats)
+                derived_masks = true
+                let c_take2 = std.mem.replace(mut cache, .None)
+                match move c_take2 {
+                    .Some(c) => {
+                        c.insert_field_with_state(digests.stages[idx], field, constraint_state)
+                        cache = .Some(move c)
+                    }
+                    .None => {}
+                }
+            }
+            .Pad { .. } | .Road { .. } | .River { .. } | .Lake { .. } => {
+                if height_dirty {
+                    field.recompute_derivatives()
+                }
+                let is_autoflow = match modifier {
+                    .River { m } => match m.source { .AutoFlow { .. } => true, _ => false }
+                    _ => false
+                }
+                if !derived_masks && is_autoflow {
+                    derive_physical_masks(mut field, .None)
+                    derived_masks = true
+                }
+                let _ = apply_constraint_modifier(mut field, spec, modifier, mut constraint_state)?
+                for i in 0u64..field.heights.len() {
+                    field.heights[i] = pe_math.f32_clamp(field.heights[i], bounds.min_y, bounds.max_y)
+                }
+                field.recompute_derivatives()
+                height_dirty = false
+                constraint_state.ensure_mask_len(field.len())
+                for i in 0u64..field.len() {
+                    field.road_mask[i] = constraint_state.road_exclusion_mask[i]
+                }
+                let c_take2 = std.mem.replace(mut cache, .None)
+                match move c_take2 {
+                    .Some(c) => {
+                        c.insert_field_with_state(digests.stages[idx], field, constraint_state)
+                        cache = .Some(move c)
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for i in 0u64..field.heights.len() {
+        field.heights[i] = pe_math.f32_clamp(field.heights[i], bounds.min_y, bounds.max_y)
+    }
+    if height_dirty || report.cache_hit_prefix == 0u64 {
+        field.recompute_derivatives()
+    }
+    if !derived_masks {
+        derive_physical_masks(mut field, .None)
+    }
+    constraint_state.ensure_mask_len(field.len())
+    while field.road_mask.len() < field.len() { field.road_mask.push(0.0f32) }
+    for i in 0u64..field.len() {
+        field.road_mask[i] = pe_math.f32_max(field.road_mask[i], constraint_state.road_exclusion_mask[i])
+    }
+    field.evaluate_weights_with_constraints(spec, constraint_state)
+    report.constraints = move constraint_state.report
+    (move field, move report)
+}
+
+/// Evaluate the base landform stack, erosion (CPU), physical masks, derivatives, and weights/paint.
+pub fn TerrainField.evaluate_base(spec: TerrainSpec) -> TerrainField fails { TerrainError } {
+    let none_cache: Option<ErosionStageCache> = .None
+    let (field, _rep) = TerrainField.evaluate_stack(spec, mut none_cache)?
+    move field
+}
+
+@inline pub fn TerrainField.len(f: TerrainField) -> u64 { f.cols * f.rows }
+@inline pub fn TerrainField.is_empty(f: TerrainField) -> bool { f.heights.is_empty() }
+@inline pub fn TerrainField.index(f: TerrainField, x: u64, z: u64) -> u64 { z * f.cols + x }
+
+@deterministic
+@inline
+pub fn TerrainField.cell_world_xz(f: TerrainField, ix: u64, iz: u64) -> [f32; 2] {
+    cell_world_xz_raw(f.bounds, f.cols, f.rows, f.step_x, f.step_z, ix, iz)
+}
+
+@deterministic
+@inline
+priv fn cell_world_xz_raw(bounds: TerrainBounds, cols: u64, rows: u64, step_x: f32, step_z: f32, ix: u64, iz: u64) -> [f32; 2] {
+    let wx = if ix + 1u64 >= cols { bounds.max[0u64] } else { bounds.min[0u64] + ix.to_f32() * step_x }
+    let wz = if iz + 1u64 >= rows { bounds.max[1u64] } else { bounds.min[1u64] + iz.to_f32() * step_z }
+    [wx, wz]
+}
+
+/// Recompute unit outward normals, slope angles in degrees, and discrete curvature
+/// from `heights`. Uses `std.sync.SimPool.par_chunks_mut` on row chunks (100% bit-exact!).
+@deterministic
+pub fn TerrainField.recompute_derivatives(mut f: TerrainField) {
+    let cols = f.cols
+    let rows = f.rows
+    let len = cols * rows
+    if len == 0u64 { return }
+    let inv_step_x = 1.0f32 / f.step_x
+    let inv_step_z = 1.0f32 / f.step_z
+    let inv_two_step_x = 0.5f32 * inv_step_x
+    let inv_two_step_z = 0.5f32 * inv_step_z
+    let h_ro = f.heights.view_of()
+
+    if rows >= FIELD_PAR_ROW_THRESHOLD && cols >= 2u64 {
+        let chunk_cells = FIELD_PAR_ROWS_PER_CHUNK * cols
+        let pack_out = Vec.filled<[f32; 5]>(len, [0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32])
+        std.sync.SimPool.par_chunks_mut<[f32; 5]>(mut pack_out.items.slice_mut(0u64, len), chunk_cells, |chunk_idx, mut dst| {
+            let z0 = chunk_idx * FIELD_PAR_ROWS_PER_CHUNK
+            let n_dst = dst.len()
+            let row_cnt = n_dst / cols
+            for dz in 0u64..row_cnt {
+                let iz = z0 + dz
+                let row_off = iz * cols
+                let z_prev = if iz > 0u64 { iz - 1u64 } else { 0u64 }
+                let z_next = min_u64(iz + 1u64, rows - 1u64)
+                for ix in 0u64..cols {
+                    let idx = row_off + ix
+                    let x_prev = if ix > 0u64 { ix - 1u64 } else { 0u64 }
+                    let x_next = min_u64(ix + 1u64, cols - 1u64)
+                    let dh_dx = if ix == 0u64 {
+                        (h_ro[row_off + x_next] - h_ro[idx]) * inv_step_x
+                    } else if ix + 1u64 == cols {
+                        (h_ro[idx] - h_ro[row_off + x_prev]) * inv_step_x
+                    } else {
+                        (h_ro[row_off + x_next] - h_ro[row_off + x_prev]) * inv_two_step_x
+                    }
+                    let dh_dz = if iz == 0u64 {
+                        (h_ro[z_next * cols + ix] - h_ro[idx]) * inv_step_z
+                    } else if iz + 1u64 == rows {
+                        (h_ro[idx] - h_ro[z_prev * cols + ix]) * inv_step_z
+                    } else {
+                        (h_ro[z_next * cols + ix] - h_ro[z_prev * cols + ix]) * inv_two_step_z
+                    }
+                    let n = vec3_normalize_or(pe_math.Vec3.new(-dh_dx, 1.0f32, -dh_dz), pe_math.Vec3.unit_y())
+                    let slope = to_degrees_f32(std.f32.acos(pe_math.f32_clamp(n.y, -1.0f32, 1.0f32)))
+                    let (hl, hcx, hr) = if ix == 0u64 && cols >= 3u64 {
+                        (h_ro[row_off], h_ro[row_off + 1u64], h_ro[row_off + 2u64])
+                    } else if ix + 1u64 == cols && cols >= 3u64 {
+                        (h_ro[row_off + cols - 3u64], h_ro[row_off + cols - 2u64], h_ro[row_off + cols - 1u64])
+                    } else {
+                        (h_ro[row_off + x_prev], h_ro[idx], h_ro[row_off + x_next])
+                    }
+                    let (hd, hcz, hu) = if iz == 0u64 && rows >= 3u64 {
+                        (h_ro[ix], h_ro[cols + ix], h_ro[2u64 * cols + ix])
+                    } else if iz + 1u64 == rows && rows >= 3u64 {
+                        (h_ro[(rows - 3u64) * cols + ix], h_ro[(rows - 2u64) * cols + ix], h_ro[(rows - 1u64) * cols + ix])
+                    } else {
+                        (h_ro[z_prev * cols + ix], h_ro[idx], h_ro[z_next * cols + ix])
+                    }
+                    let lap_x = (2.0f32 * hcx - hl - hr) * inv_two_step_x
+                    let lap_z = (2.0f32 * hcz - hd - hu) * inv_two_step_z
+                    dst[dz * cols + ix] = [n.x, n.y, n.z, slope, 0.5f32 * (lap_x + lap_z)]
+                }
+            }
+        })
+        for i in 0u64..len {
+            let p = pack_out[i]
+            f.normals[i] = [p[0u64], p[1u64], p[2u64]]
+            f.slope_deg[i] = p[3u64]
+            f.curvature[i] = p[4u64]
+        }
+        return
+    }
+
+    for iz in 0u64..rows {
+        let row_off = iz * cols
+        let z_prev = if iz > 0u64 { iz - 1u64 } else { 0u64 }
+        let z_next = min_u64(iz + 1u64, rows - 1u64)
+        for ix in 0u64..cols {
+            let idx = row_off + ix
+            let x_prev = if ix > 0u64 { ix - 1u64 } else { 0u64 }
+            let x_next = min_u64(ix + 1u64, cols - 1u64)
+            let dh_dx = if ix == 0u64 {
+                (h_ro[row_off + x_next] - h_ro[idx]) * inv_step_x
+            } else if ix + 1u64 == cols {
+                (h_ro[idx] - h_ro[row_off + x_prev]) * inv_step_x
+            } else {
+                (h_ro[row_off + x_next] - h_ro[row_off + x_prev]) * inv_two_step_x
+            }
+            let dh_dz = if iz == 0u64 {
+                (h_ro[z_next * cols + ix] - h_ro[idx]) * inv_step_z
+            } else if iz + 1u64 == rows {
+                (h_ro[idx] - h_ro[z_prev * cols + ix]) * inv_step_z
+            } else {
+                (h_ro[z_next * cols + ix] - h_ro[z_prev * cols + ix]) * inv_two_step_z
+            }
+            let n = vec3_normalize_or(pe_math.Vec3.new(-dh_dx, 1.0f32, -dh_dz), pe_math.Vec3.unit_y())
+            f.normals[idx] = n.to_array()
+            f.slope_deg[idx] = to_degrees_f32(std.f32.acos(pe_math.f32_clamp(n.y, -1.0f32, 1.0f32)))
+
+            let (hl, hcx, hr) = if ix == 0u64 && cols >= 3u64 {
+                (h_ro[row_off], h_ro[row_off + 1u64], h_ro[row_off + 2u64])
+            } else if ix + 1u64 == cols && cols >= 3u64 {
+                (h_ro[row_off + cols - 3u64], h_ro[row_off + cols - 2u64], h_ro[row_off + cols - 1u64])
+            } else {
+                (h_ro[row_off + x_prev], h_ro[idx], h_ro[row_off + x_next])
+            }
+            let (hd, hcz, hu) = if iz == 0u64 && rows >= 3u64 {
+                (h_ro[ix], h_ro[cols + ix], h_ro[2u64 * cols + ix])
+            } else if iz + 1u64 == rows && rows >= 3u64 {
+                (h_ro[(rows - 3u64) * cols + ix], h_ro[(rows - 2u64) * cols + ix], h_ro[(rows - 1u64) * cols + ix])
+            } else {
+                (h_ro[z_prev * cols + ix], h_ro[idx], h_ro[z_next * cols + ix])
+            }
+            let lap_x = (2.0f32 * hcx - hl - hr) * inv_two_step_x
+            let lap_z = (2.0f32 * hcz - hd - hu) * inv_two_step_z
+            f.curvature[idx] = 0.5f32 * (lap_x + lap_z)
+        }
+    }
+}
+
+pub fn TerrainField.evaluate_weights(mut f: TerrainField, spec: TerrainSpec) {
+    let empty_cs = ConstraintState.default()
+    f.evaluate_weights_with_constraints(spec, empty_cs)
+}
+
+pub fn TerrainField.evaluate_weights_with_constraints(
+    mut f: TerrainField,
+    spec: TerrainSpec,
+    constraints: ConstraintState,
+) {
+    let len = f.len()
+    let mat_count = f.material_count
+    if len == 0u64 || mat_count == 0u64 { return }
+
+    for i in 0u64..f.weights.len() { f.weights[i] = 0.0f32 }
+
+    let has_weights_mod: bool = for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Weights { .. } { break true }
+    } else { false }
+    let auto_rock: Option<u64> = if !has_weights_mod {
+        match spec.material_index("rock") {
+            .Some(idx) => if idx != 0u64 { .Some(idx) } else { .None }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    for i in 0u64..len {
+        let base = i * mat_count
+        if auto_rock is .Some(rock_idx) {
+            let rock_w = smoothstep_f32(34.0f32, 42.0f32, f.slope_deg[i])
+            f.weights[base] = 1.0f32 - rock_w
+            f.weights[base + rock_idx] = rock_w
+        } else {
+            f.weights[base] = 1.0f32
+        }
+    }
+
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Weights { m } {
+            f.apply_weights(spec, m)
+        }
+    }
+
+    if !constraints.material_stamps.is_empty() {
+        constraints.reapply_materials(mut f)
+    }
+
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Paint { m } {
+            f.apply_paint(spec, m)
+        }
+    }
+
+    f.normalize_weights()
+}
+
+@deterministic
+pub fn TerrainField.normalize_weights(mut f: TerrainField) {
+    let mat_count = f.material_count
+    let len = f.len()
+    if mat_count == 0u64 || len == 0u64 { return }
+    let w_len = len * mat_count
+    if f.rows >= FIELD_PAR_ROW_THRESHOLD {
+        let chunk_elems = FIELD_PAR_ROWS_PER_CHUNK * f.cols * mat_count
+        std.sync.SimPool.par_chunks_mut<f32>(mut f.weights.items.slice_mut(0u64, w_len), chunk_elems, |_ci, mut dst| {
+            let cells_in_chunk = dst.len() / mat_count
+            for c in 0u64..cells_in_chunk {
+                let base = c * mat_count
+                let sum: f32 = 0.0f32
+                for m in 0u64..mat_count {
+                    let w = dst[base + m]
+                    if !std.f32.is_finite(w) || w < 0.0f32 {
+                        dst[base + m] = 0.0f32
+                    } else {
+                        sum += w
+                    }
+                }
+                if sum > 1.0e-6f32 {
+                    let inv = 1.0f32 / sum
+                    for m in 0u64..mat_count { dst[base + m] *= inv }
+                } else {
+                    for m in 0u64..mat_count { dst[base + m] = 0.0f32 }
+                    dst[base] = 1.0f32
+                }
+            }
+        })
+        return
+    }
+    for c in 0u64..len {
+        let base = c * mat_count
+        let sum: f32 = 0.0f32
+        for m in 0u64..mat_count {
+            let w = f.weights[base + m]
+            if !std.f32.is_finite(w) || w < 0.0f32 {
+                f.weights[base + m] = 0.0f32
+            } else {
+                sum += w
+            }
+        }
+        if sum > 1.0e-6f32 {
+            let inv = 1.0f32 / sum
+            for m in 0u64..mat_count { f.weights[base + m] *= inv }
+        } else {
+            for m in 0u64..mat_count { f.weights[base + m] = 0.0f32 }
+            f.weights[base] = 1.0f32
+        }
+    }
+}
+
+@deterministic
+@inline
+priv fn TerrainField.bilinear_indices(f: TerrainField, x: f32, z: f32) -> (u64, u64, u64, u64, f32, f32) {
+    let max_x = (f.cols - 1u64).to_f32()
+    let max_z = (f.rows - 1u64).to_f32()
+    let fx = pe_math.f32_clamp((x - f.bounds.min[0u64]) / f.step_x, 0.0f32, max_x)
+    let fz = pe_math.f32_clamp((z - f.bounds.min[1u64]) / f.step_z, 0.0f32, max_z)
+    let x0 = min_u64(std.f32.floor(fx).to_u64(), f.cols - 1u64)
+    let z0 = min_u64(std.f32.floor(fz).to_u64(), f.rows - 1u64)
+    let x1 = min_u64(x0 + 1u64, f.cols - 1u64)
+    let z1 = min_u64(z0 + 1u64, f.rows - 1u64)
+    let tx = pe_math.f32_clamp(fx - x0.to_f32(), 0.0f32, 1.0f32)
+    let tz = pe_math.f32_clamp(fz - z0.to_f32(), 0.0f32, 1.0f32)
+    (z0 * f.cols + x0, z0 * f.cols + x1, z1 * f.cols + x0, z1 * f.cols + x1, tx, tz)
+}
+
+@deterministic
+pub fn TerrainField.sample_height(f: TerrainField, x: f32, z: f32) -> f32 {
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    bilerp_f32(f.heights[i00], f.heights[i10], f.heights[i01], f.heights[i11], tx, tz)
+}
+
+@deterministic
+pub fn TerrainField.sample_normal(f: TerrainField, x: f32, z: f32) -> [f32; 3] {
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    let n00 = f.normals[i00]
+    let n10 = f.normals[i10]
+    let n01 = f.normals[i01]
+    let n11 = f.normals[i11]
+    let nx = bilerp_f32(n00[0u64], n10[0u64], n01[0u64], n11[0u64], tx, tz)
+    let ny = bilerp_f32(n00[1u64], n10[1u64], n01[1u64], n11[1u64], tx, tz)
+    let nz = bilerp_f32(n00[2u64], n10[2u64], n01[2u64], n11[2u64], tx, tz)
+    vec3_normalize_or(pe_math.Vec3.new(nx, ny, nz), pe_math.Vec3.unit_y()).to_array()
+}
+
+@deterministic
+pub fn TerrainField.sample_slope_deg(f: TerrainField, x: f32, z: f32) -> f32 {
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    bilerp_f32(f.slope_deg[i00], f.slope_deg[i10], f.slope_deg[i01], f.slope_deg[i11], tx, tz)
+}
+
+@deterministic
+pub fn TerrainField.sample_curvature(f: TerrainField, x: f32, z: f32) -> f32 {
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    bilerp_f32(f.curvature[i00], f.curvature[i10], f.curvature[i01], f.curvature[i11], tx, tz)
+}
+
+@deterministic
+pub fn TerrainField.sample_weights(f: TerrainField, x: f32, z: f32, mut out: [f32]) {
+    for i in 0u64..out.len() { out[i] = 0.0f32 }
+    let count = min_u64(out.len(), f.material_count)
+    if count == 0u64 { return }
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    let b00 = i00 * f.material_count
+    let b10 = i10 * f.material_count
+    let b01 = i01 * f.material_count
+    let b11 = i11 * f.material_count
+    let sum: f32 = 0.0f32
+    for m in 0u64..count {
+        let v = pe_math.f32_max(
+            bilerp_f32(f.weights[b00 + m], f.weights[b10 + m], f.weights[b01 + m], f.weights[b11 + m], tx, tz),
+            0.0f32,
+        )
+        out[m] = v
+        sum += v
+    }
+    if sum > 1.0e-6f32 {
+        let inv = 1.0f32 / sum
+        for m in 0u64..count { out[m] *= inv }
+    } else {
+        out[0u64] = 1.0f32
+    }
+}
+
+@deterministic
+pub fn TerrainField.sample_masks(f: TerrainField, x: f32, z: f32) -> SurfaceMasks {
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    SurfaceMasks {
+        flow: bilerp_f32(f.flow[i00], f.flow[i10], f.flow[i01], f.flow[i11], tx, tz)
+        wear: bilerp_f32(f.wear[i00], f.wear[i10], f.wear[i01], f.wear[i11], tx, tz)
+        sediment: bilerp_f32(f.sediment[i00], f.sediment[i10], f.sediment[i01], f.sediment[i11], tx, tz)
+        talus: bilerp_f32(f.talus[i00], f.talus[i10], f.talus[i01], f.talus[i11], tx, tz)
+        wetness: bilerp_f32(f.wetness[i00], f.wetness[i10], f.wetness[i01], f.wetness[i11], tx, tz)
+        sky_occlusion: bilerp_f32(f.sky_occlusion[i00], f.sky_occlusion[i10], f.sky_occlusion[i01], f.sky_occlusion[i11], tx, tz)
+    }
+}
+
+@deterministic
+pub fn TerrainField.sample_road_mask(f: TerrainField, x: f32, z: f32) -> f32 {
+    if f.road_mask.len() != f.len() || f.is_empty() { return 0.0f32 }
+    let (i00, i10, i01, i11, tx, tz) = f.bilinear_indices(x, z)
+    pe_math.f32_clamp(
+        bilerp_f32(f.road_mask[i00], f.road_mask[i10], f.road_mask[i01], f.road_mask[i11], tx, tz),
+        0.0f32,
+        1.0f32,
+    )
+}
+
+@overflow(wrap)
+@inline
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+priv fn TerrainField.apply_landform(mut f: TerrainField, spec: TerrainSpec, lf: LandformModifier) fails { TerrainError } {
+    let reg_idx: Option<u64> = match lf.region_id {
+        .Some(id) => match spec.region_index(id) {
+            .Some(idx) => .Some(idx)
+            .None => fail terrain_err("unknown landform region \"$id\"")
+        }
+        .None => .None
+    }
+    if lf.primitive == .Heightmap && lf.heightmap is .None {
+        fail terrain_err("heightmap landform requires an inline heightmap")
+    }
+
+    let seed = wrap_add_u32(spec.seed, lf.seed_offset)
+    let (frame_center, frame_half) = match reg_idx {
+        .Some(ri) => {
+            let r = spec.regions[ri]
+            let (lo, hi) = r.shape.aabb_xz()
+            let cx = 0.5f32 * (lo[0u64] + hi[0u64])
+            let cz = 0.5f32 * (lo[1u64] + hi[1u64])
+            let hx = pe_math.f32_max(0.5f32 * (hi[0u64] - lo[0u64]) + r.falloff, 1.0f32)
+            let hz = pe_math.f32_max(0.5f32 * (hi[1u64] - lo[1u64]) + r.falloff, 1.0f32)
+            ([cx, cz], [hx, hz])
+        }
+        .None => (
+            f.bounds.center_xz(),
+            [pe_math.f32_max(0.5f32 * f.bounds.width(), 1.0f32), pe_math.f32_max(0.5f32 * f.bounds.depth(), 1.0f32)],
+        )
+    }
+
+    let cols = f.cols
+    let rows = f.rows
+    let len = cols * rows
+    let bounds = f.bounds
+    let step_x = f.step_x
+    let step_z = f.step_z
+
+    // Parallelize unmasked non-heightmap landforms via deterministic SimPool row chunks!
+    let can_par = rows >= FIELD_PAR_ROW_THRESHOLD && reg_idx is .None && lf.primitive != .Heightmap
+    if can_par {
+        let prim = lf.primitive
+        let blend = lf.blend
+        let amp = lf.amplitude
+        let wl = lf.wavelength
+        let octs = lf.octaves
+        let lac = lf.lacunarity
+        let gain = lf.gain
+        let off_y = lf.offset_y
+        let t_steps = lf.terrace_steps
+        let chunk_cells = FIELD_PAR_ROWS_PER_CHUNK * cols
+        std.sync.SimPool.par_chunks_mut<f32>(mut f.heights.items.slice_mut(0u64, len), chunk_cells, |chunk_idx, mut dst| {
+            let z0 = chunk_idx * FIELD_PAR_ROWS_PER_CHUNK
+            let row_cnt = dst.len() / cols
+            for dz in 0u64..row_cnt {
+                let iz = z0 + dz
+                for ix in 0u64..cols {
+                    let p = cell_world_xz_raw(bounds, cols, rows, step_x, step_z, ix, iz)
+                    let val = eval_landform_scalar(prim, amp, wl, octs, lac, gain, off_y, t_steps, p[0u64], p[1u64], seed, frame_center, frame_half)
+                    let di = dz * cols + ix
+                    let cur = dst[di]
+                    dst[di] = blend_height(cur, val, 1.0f32, blend)
+                }
+            }
+        })
+        return
+    }
+
+    for iz in 0u64..rows {
+        for ix in 0u64..cols {
+            let p = f.cell_world_xz(ix, iz)
+            let mask: f32 = match reg_idx {
+                .Some(ri) => region_mask(spec.regions[ri], p[0u64], p[1u64])
+                .None => 1.0f32
+            }
+            if mask <= 0.0f32 { continue }
+            let val = eval_landform_sample(lf, p[0u64], p[1u64], seed, bounds, frame_center, frame_half)
+            let idx = iz * cols + ix
+            f.heights[idx] = blend_height(f.heights[idx], val, mask, lf.blend)
+        }
+    }
+}
+
+@deterministic
+@inline
+priv fn blend_height(cur: f32, val: f32, mask: f32, blend: BlendMode) -> f32 {
+    match blend {
+        .Add => cur + val * mask
+        .Replace => cur + (val - cur) * mask
+        .Max => cur + (pe_math.f32_max(cur, val) - cur) * mask
+        .Min => cur + (pe_math.f32_min(cur, val) - cur) * mask
+        .Multiply => cur + (cur * val - cur) * mask
+    }
+}
+
+priv fn TerrainField.apply_weights(mut f: TerrainField, spec: TerrainSpec, modifier: WeightsModifier) {
+    let mat_count = f.material_count
+    let elev_span = pe_math.f32_clamp(f.bounds.height() * 0.06f32, 1.0f32, 12.0f32)
+    let cols = f.cols
+    let rows = f.rows
+
+    for ri in 0u64..modifier.rules.len() {
+        let rule = modifier.rules[ri]
+        let .Some(mat_idx) = spec.material_index(rule.material) else { continue }
+        let reg_idx: Option<u64> = match rule.region_id {
+            .Some(id) => spec.region_index(id)
+            .None => .None
+        }
+        let soft = pe_math.f32_max(1.0f32 - pe_math.f32_clamp(rule.sharpness, 0.0f32, 1.0f32), 0.02f32)
+        for iz in 0u64..rows {
+            for ix in 0u64..cols {
+                let idx = iz * cols + ix
+                let p = f.cell_world_xz(ix, iz)
+                let factor = f.eval_weight_rule(spec, rule, reg_idx, idx, p[0u64], p[1u64], soft, elev_span)
+                let alpha = pe_math.f32_clamp(factor * rule.strength, 0.0f32, 1.0f32)
+                if alpha <= 0.0f32 { continue }
+                let base = idx * mat_count
+                let keep = 1.0f32 - alpha
+                for m in 0u64..mat_count { f.weights[base + m] *= keep }
+                f.weights[base + mat_idx] += alpha
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn mask_gate_f32(val: f32, thresh: f32, soft: f32) -> f32 {
+    if thresh <= 0.0f32 { return 1.0f32 }
+    let w = pe_math.f32_max(pe_math.f32_min(0.2f32 * soft, thresh), 1.0e-4f32)
+    smoothstep_f32(thresh - w, thresh + w, val)
+}
+
+@deterministic
+priv fn TerrainField.eval_weight_rule(
+    f: TerrainField,
+    spec: TerrainSpec,
+    rule: WeightRule,
+    reg_idx: Option<u64>,
+    idx: u64,
+    wx: f32,
+    wz: f32,
+    soft: f32,
+    elev_span: f32,
+) -> f32 {
+    let factor: f32 = 1.0f32
+    if reg_idx is .Some(ri) {
+        factor *= region_mask(spec.regions[ri], wx, wz)
+        if factor <= 0.0f32 { return 0.0f32 }
+    }
+    let h = f.heights[idx]
+    if rule.min_elevation is .Some(min_e) {
+        let w = pe_math.f32_max(elev_span * soft, 1.0e-4f32)
+        factor *= smoothstep_f32(min_e - w, min_e + w, h)
+    }
+    if rule.max_elevation is .Some(max_e) {
+        let w = pe_math.f32_max(elev_span * soft, 1.0e-4f32)
+        factor *= 1.0f32 - smoothstep_f32(max_e - w, max_e + w, h)
+    }
+    let slope = f.slope_deg[idx]
+    if rule.min_slope_deg is .Some(min_s) {
+        let w = pe_math.f32_max(12.0f32 * soft, 1.0e-3f32)
+        factor *= smoothstep_f32(pe_math.f32_max(min_s - w, 0.0f32), pe_math.f32_min(min_s + w, 90.0f32), slope)
+    }
+    if rule.max_slope_deg is .Some(max_s) {
+        let w = pe_math.f32_max(12.0f32 * soft, 1.0e-3f32)
+        factor *= 1.0f32 - smoothstep_f32(pe_math.f32_max(max_s - w, 0.0f32), pe_math.f32_min(max_s + w, 90.0f32), slope)
+    }
+    let curv = f.curvature[idx]
+    if rule.min_curvature is .Some(min_c) {
+        let w = pe_math.f32_max(0.25f32 * soft, 1.0e-4f32)
+        factor *= smoothstep_f32(min_c - w, min_c + w, curv)
+    }
+    if rule.max_curvature is .Some(max_c) {
+        let w = pe_math.f32_max(0.25f32 * soft, 1.0e-4f32)
+        factor *= 1.0f32 - smoothstep_f32(max_c - w, max_c + w, curv)
+    }
+    if rule.min_flow is .Some(t) { factor *= mask_gate_f32(f.flow[idx], t, soft) }
+    if rule.min_wear is .Some(t) { factor *= mask_gate_f32(f.wear[idx], t, soft) }
+    if rule.min_sediment is .Some(t) { factor *= mask_gate_f32(f.sediment[idx], t, soft) }
+    if rule.min_talus is .Some(t) { factor *= mask_gate_f32(f.talus[idx], t, soft) }
+    if rule.min_wetness is .Some(t) { factor *= mask_gate_f32(f.wetness[idx], t, soft) }
+    if rule.cave_interior {
+        factor *= smoothstep_f32(0.5f32, 0.85f32, 1.0f32 - f.sky_occlusion[idx])
+    }
+    if rule.ceiling {
+        factor *= smoothstep_f32(0.0f32, 0.35f32, -f.normals[idx][1u64])
+    }
+    pe_math.f32_clamp(factor, 0.0f32, 1.0f32)
+}
+
+priv fn TerrainField.apply_paint(mut f: TerrainField, spec: TerrainSpec, pt: PaintModifier) {
+    let .Some(mat_idx) = spec.material_index(pt.material) else { return }
+    if pt.points.is_empty() || pt.radius <= 0.0f32 || pt.weight <= 0.0f32 { return }
+    let mat_count = f.material_count
+    let inner = pt.radius * pe_math.f32_clamp(pt.core, 0.0f32, 1.0f32)
+    let cols = f.cols
+    let rows = f.rows
+
+    let lx: f32 = std.f32.INFINITY
+    let lz: f32 = std.f32.INFINITY
+    let hx: f32 = std.f32.NEG_INFINITY
+    let hz: f32 = std.f32.NEG_INFINITY
+    for i in 0u64..pt.points.len() {
+        lx = pe_math.f32_min(lx, pt.points[i][0u64])
+        lz = pe_math.f32_min(lz, pt.points[i][1u64])
+        hx = pe_math.f32_max(hx, pt.points[i][0u64])
+        hz = pe_math.f32_max(hz, pt.points[i][1u64])
+    }
+    let ix0 = clamp_i64(std.f32.floor((lx - pt.radius - f.bounds.min[0u64]) / f.step_x).to_i64(), 0i64, cols.to_i64() - 1i64).to_u64()
+    let ix1 = clamp_i64(std.f32.ceil((hx + pt.radius - f.bounds.min[0u64]) / f.step_x).to_i64(), 0i64, cols.to_i64() - 1i64).to_u64()
+    let iz0 = clamp_i64(std.f32.floor((lz - pt.radius - f.bounds.min[1u64]) / f.step_z).to_i64(), 0i64, rows.to_i64() - 1i64).to_u64()
+    let iz1 = clamp_i64(std.f32.ceil((hz + pt.radius - f.bounds.min[1u64]) / f.step_z).to_i64(), 0i64, rows.to_i64() - 1i64).to_u64()
+
+    for iz in iz0..(iz1 + 1u64) {
+        for ix in ix0..(ix1 + 1u64) {
+            let p = f.cell_world_xz(ix, iz)
+            let dist = distance_to_polyline_2d(p, pt.points.view_of())
+            if dist >= pt.radius { continue }
+            let brush = if dist <= inner { 1.0f32 } else { 1.0f32 - smoothstep_f32(inner, pt.radius, dist) }
+            let alpha = pe_math.f32_clamp(brush * pt.weight, 0.0f32, 1.0f32)
+            if alpha <= 0.0f32 { continue }
+            let base = (iz * cols + ix) * mat_count
+            match pt.mode {
+                .Set => {
+                    let keep = 1.0f32 - alpha
+                    for m in 0u64..mat_count { f.weights[base + m] *= keep }
+                    f.weights[base + mat_idx] += alpha
+                }
+                .Add => { f.weights[base + mat_idx] += alpha }
+                .Erase => { f.weights[base + mat_idx] *= 1.0f32 - alpha }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic Region Masks & Exact 2D Signed Distance
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn region_mask(r: SemanticRegion, x: f32, z: f32) -> f32 {
+    let sd = region_signed_distance(r.shape, x, z)
+    if sd <= 0.0f32 { return 1.0f32 }
+    if r.falloff <= 1.0e-6f32 || sd >= r.falloff { return 0.0f32 }
+    let t = pe_math.f32_clamp(sd / r.falloff, 0.0f32, 1.0f32)
+    1.0f32 - t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic
+pub fn region_signed_distance(shape: RegionShape, x: f32, z: f32) -> f32 {
+    match shape {
+        .Circle { center, radius } => {
+            let dx = x - center[0u64]
+            let dz = z - center[1u64]
+            std.f32.sqrt(dx * dx + dz * dz) - radius
+        }
+        .Rect { min, max } => {
+            let cx = 0.5f32 * (min[0u64] + max[0u64])
+            let cz = 0.5f32 * (min[1u64] + max[1u64])
+            let hx = 0.5f32 * (max[0u64] - min[0u64])
+            let hz = 0.5f32 * (max[1u64] - min[1u64])
+            let qx = std.f32.abs(x - cx) - hx
+            let qz = std.f32.abs(z - cz) - hz
+            let ox = pe_math.f32_max(qx, 0.0f32)
+            let oz = pe_math.f32_max(qz, 0.0f32)
+            std.f32.sqrt(ox * ox + oz * oz) + pe_math.f32_min(pe_math.f32_max(qx, qz), 0.0f32)
+        }
+        .Polygon { points } => {
+            let n = points.len()
+            if n < 3u64 { return std.f32.INFINITY }
+            let min_dist_sq: f32 = std.f32.INFINITY
+            let inside: bool = false
+            for i in 0u64..n {
+                let a = points[i]
+                let b = points[(i + 1u64) % n]
+                let d_sq = point_segment_dist_sq([x, z], a, b)
+                if d_sq < min_dist_sq { min_dist_sq = d_sq }
+                if (a[1u64] > z) != (b[1u64] > z) {
+                    let x_int = a[0u64] + (z - a[1u64]) * (b[0u64] - a[0u64]) / (b[1u64] - a[1u64])
+                    if x < x_int { inside = !inside }
+                }
+            }
+            let dist = std.f32.sqrt(min_dist_sq)
+            if inside { -dist } else { dist }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portable Deterministic Scalar Noise Primitives (Bit-Exact with Rust)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+@inline
+pub fn i32_to_u32_bits(v: i32) -> u32 {
+    if v >= 0i32 { v.to_u32() } else { 0u32 - (-(v.to_i64())).to_u32() }
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn mix32(h_in: u32) -> u32 {
+    let h: u32 = h_in ^ (h_in >> 16u32)
+    h = h * 0x7feb_352du32
+    h = h ^ (h >> 15u32)
+    h = h * 0x846c_a68bu32
+    h ^ (h >> 16u32)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn hash2_u32(ix: i32, iz: i32, seed: u32) -> u32 {
+    let h: u32 = seed * 0x9e37_79b9u32
+    h = h ^ (i32_to_u32_bits(ix) * 0x85eb_ca6bu32)
+    h = mix32(h)
+    h = h ^ (i32_to_u32_bits(iz) * 0xc2b2_ae35u32)
+    mix32(h)
+}
+
+@overflow(wrap)
+@deterministic
+@inline
+pub fn hash3_u32(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    let h: u32 = seed * 0x9e37_79b9u32
+    h = h ^ (i32_to_u32_bits(ix) * 0x85eb_ca6bu32)
+    h = mix32(h)
+    h = h ^ (i32_to_u32_bits(iy) * 0xc2b2_ae35u32)
+    h = mix32(h)
+    h = h ^ (i32_to_u32_bits(iz) * 0x27d4_eb2fu32)
+    mix32(h)
+}
+
+@deterministic @inline priv fn u32_to_unit_f32(h: u32) -> f32 {
+    (h >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@deterministic @inline priv fn u32_to_signed_f32(h: u32) -> f32 {
+    u32_to_unit_f32(h) * 2.0f32 - 1.0f32
+}
+
+@deterministic @inline priv fn quintic(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+@deterministic @inline pub fn bilerp_f32(v00: f32, v10: f32, v01: f32, v11: f32, tx: f32, tz: f32) -> f32 {
+    let a = v00 + (v10 - v00) * tx
+    let b = v01 + (v11 - v01) * tx
+    a + (b - a) * tz
+}
+
+@overflow(wrap)
+@deterministic
+pub fn value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let ux = quintic(x - fx)
+    let uz = quintic(z - fz)
+    let v00 = u32_to_signed_f32(hash2_u32(ix, iz, seed))
+    let v10 = u32_to_signed_f32(hash2_u32(ix + 1i32, iz, seed))
+    let v01 = u32_to_signed_f32(hash2_u32(ix, iz + 1i32, seed))
+    let v11 = u32_to_signed_f32(hash2_u32(ix + 1i32, iz + 1i32, seed))
+    bilerp_f32(v00, v10, v01, v11, ux, uz)
+}
+
+@overflow(wrap)
+@deterministic
+pub fn value_noise_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let iz = fz.to_i32()
+    let ux = quintic(x - fx)
+    let uy = quintic(y - fy)
+    let uz = quintic(z - fz)
+    let v000 = u32_to_signed_f32(hash3_u32(ix, iy, iz, seed))
+    let v100 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy, iz, seed))
+    let v010 = u32_to_signed_f32(hash3_u32(ix, iy + 1i32, iz, seed))
+    let v110 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy + 1i32, iz, seed))
+    let v001 = u32_to_signed_f32(hash3_u32(ix, iy, iz + 1i32, seed))
+    let v101 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy, iz + 1i32, seed))
+    let v011 = u32_to_signed_f32(hash3_u32(ix, iy + 1i32, iz + 1i32, seed))
+    let v111 = u32_to_signed_f32(hash3_u32(ix + 1i32, iy + 1i32, iz + 1i32, seed))
+    let c0 = bilerp_f32(v000, v100, v010, v110, ux, uy)
+    let c1 = bilerp_f32(v001, v101, v011, v111, ux, uy)
+    c0 + (c1 - c0) * uz
+}
+
+@overflow(wrap)
+@deterministic
+pub fn fbm_2d(x: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    if octaves == 0u8 { return 0.0f32 }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octaves {
+        let oct_seed = seed + oct.to_u32() * 1013u32
+        sum += amp * value_noise_2d(x * freq, z * freq, oct_seed)
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { sum / norm } else { 0.0f32 }
+}
+
+@overflow(wrap)
+@deterministic
+pub fn fbm_3d(x: f32, y: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    if octaves == 0u8 { return 0.0f32 }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octaves {
+        let oct_seed = seed + oct.to_u32() * 1619u32
+        sum += amp * value_noise_3d(x * freq, y * freq, z * freq, oct_seed)
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { sum / norm } else { 0.0f32 }
+}
+
+@overflow(wrap)
+@deterministic
+pub fn ridged_2d(x: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    if octaves == 0u8 { return 0.0f32 }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let weight: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octaves {
+        let oct_seed = seed + oct.to_u32() * 2027u32
+        let n = 1.0f32 - std.f32.abs(value_noise_2d(x * freq, z * freq, oct_seed))
+        let signal = (n * n) * weight
+        weight = pe_math.f32_clamp(signal * 1.6f32, 0.15f32, 1.0f32)
+        sum += signal * amp
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { pe_math.f32_clamp(sum / norm, 0.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+@overflow(wrap)
+@deterministic
+priv fn voronoi_cell_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let cx = std.f32.floor(x).to_i32()
+    let cz = std.f32.floor(z).to_i32()
+    let f1: f32 = std.f32.INFINITY
+    let f2: f32 = std.f32.INFINITY
+    for dz_u in 0u32..3u32 {
+        let dz = dz_u.to_i32() - 1i32
+        for dx_u in 0u32..3u32 {
+            let dx = dx_u.to_i32() - 1i32
+            let nx = cx + dx
+            let nz = cz + dz
+            let h1 = hash2_u32(nx, nz, seed)
+            let h2 = hash2_u32(nx, nz, seed + 0x51f1_5e7du32)
+            let px = nx.to_f32() + 0.1f32 + 0.8f32 * u32_to_unit_f32(h1)
+            let pz = nz.to_f32() + 0.1f32 + 0.8f32 * u32_to_unit_f32(h2)
+            let d = std.f32.sqrt((px - x) * (px - x) + (pz - z) * (pz - z))
+            if d < f1 {
+                f2 = f1
+                f1 = d
+            } else if d < f2 {
+                f2 = d
+            }
+        }
+    }
+    let peak = std.f32.pow(1.0f32 - pe_math.f32_clamp(f1, 0.0f32, 1.0f32), 1.4f32)
+    let edge = pe_math.f32_clamp(f2 - f1, 0.0f32, 1.0f32)
+    pe_math.f32_clamp(0.65f32 * peak + 0.35f32 * edge, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+@deterministic
+pub fn voronoi_crags_2d(x: f32, z: f32, wavelength: f32, octaves: u8, lacunarity: f32, gain: f32, seed: u32) -> f32 {
+    let octs: u8 = if octaves < 1u8 { 1u8 } else if octaves > 4u8 { 4u8 } else { octaves }
+    let freq: f32 = 1.0f32 / pe_math.f32_max(wavelength, 1.0e-4f32)
+    let amp: f32 = 1.0f32
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    for oct in 0u8..octs {
+        let oct_seed = seed + oct.to_u32() * 3079u32
+        sum += amp * voronoi_cell_2d(x * freq, z * freq, oct_seed)
+        norm += amp
+        freq *= lacunarity
+        amp *= gain
+    }
+    if norm > 1.0e-6f32 { pe_math.f32_clamp(sum / norm, 0.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+@deterministic
+priv fn apply_terrace(unit_val: f32, steps: u8, tread_start: f32, tread_end: f32) -> f32 {
+    let s = steps.to_f32()
+    let scaled = unit_val * s
+    let k = std.f32.floor(scaled)
+    let frac = scaled - k
+    (k + smoothstep_f32(tread_start, tread_end, frac)) / s
+}
+
+@deterministic
+priv fn sample_inline_heightmap(hm: InlineHeightmap, bounds: TerrainBounds, x: f32, z: f32) -> f32 {
+    let cols = hm.columns.to_u64()
+    let rows = hm.rows.to_u64()
+    if cols < 2u64 || rows < 2u64 || hm.values.len() < cols * rows { return hm.low }
+    let u = pe_math.f32_clamp((x - bounds.min[0u64]) / pe_math.f32_max(bounds.width(), 1.0e-6f32), 0.0f32, 1.0f32)
+    let v = pe_math.f32_clamp((z - bounds.min[1u64]) / pe_math.f32_max(bounds.depth(), 1.0e-6f32), 0.0f32, 1.0f32)
+    let fx = u * (cols - 1u64).to_f32()
+    let fz = v * (rows - 1u64).to_f32()
+    let x0 = min_u64(std.f32.floor(fx).to_u64(), cols - 1u64)
+    let z0 = min_u64(std.f32.floor(fz).to_u64(), rows - 1u64)
+    let x1 = min_u64(x0 + 1u64, cols - 1u64)
+    let z1 = min_u64(z0 + 1u64, rows - 1u64)
+    let tx = pe_math.f32_clamp(fx - x0.to_f32(), 0.0f32, 1.0f32)
+    let tz = pe_math.f32_clamp(fz - z0.to_f32(), 0.0f32, 1.0f32)
+    let norm_h = bilerp_f32(
+        hm.values[z0 * cols + x0], hm.values[z0 * cols + x1],
+        hm.values[z1 * cols + x0], hm.values[z1 * cols + x1],
+        tx, tz,
+    )
+    hm.low + norm_h * (hm.high - hm.low)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn eval_landform_scalar(
+    primitive: LandformPrimitive,
+    amplitude: f32,
+    wavelength: f32,
+    octaves_in: u8,
+    lacunarity: f32,
+    gain: f32,
+    offset_y: f32,
+    terrace_steps: u8,
+    wx: f32,
+    wz: f32,
+    seed: u32,
+    frame_center: [f32; 2],
+    frame_half: [f32; 2],
+) -> f32 {
+    let octs: u8 = if octaves_in < 1u8 { 1u8 } else { octaves_in }
+    match primitive {
+        .Flat | .Heightmap => offset_y
+        .Fbm => {
+            let n = fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            if terrace_steps > 0u8 {
+                let u = apply_terrace(0.5f32 + 0.5f32 * n, terrace_steps, 0.65f32, 0.92f32)
+                n = u * 2.0f32 - 1.0f32
+            }
+            n * amplitude + offset_y
+        }
+        .Ridged => {
+            let n = ridged_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            if terrace_steps > 0u8 { n = apply_terrace(n, terrace_steps, 0.65f32, 0.92f32) }
+            n * amplitude + offset_y
+        }
+        .VoronoiCrags => {
+            let n = voronoi_crags_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            if terrace_steps > 0u8 { n = apply_terrace(n, terrace_steps, 0.65f32, 0.92f32) }
+            n * amplitude + offset_y
+        }
+        .Mesa => {
+            let base = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let steps: u8 = if terrace_steps < 3u8 { 3u8 } else { terrace_steps }
+            let plateau = apply_terrace(base, steps, 0.38f32, 0.62f32)
+            let micro = 0.035f32 * value_noise_2d(
+                wx / pe_math.f32_max(wavelength * 0.25f32, 1.0f32),
+                wz / pe_math.f32_max(wavelength * 0.25f32, 1.0f32),
+                seed + 409u32,
+            )
+            (plateau + micro) * amplitude + offset_y
+        }
+        .Island => {
+            let nx = (wx - frame_center[0u64]) / frame_half[0u64]
+            let nz = (wz - frame_center[1u64]) / frame_half[1u64]
+            let r = std.f32.sqrt(nx * nx + nz * nz)
+            let o4: u8 = if octs < 4u8 { octs } else { 4u8 }
+            let o5: u8 = if octs < 5u8 { octs } else { 5u8 }
+            let coast_warp = 0.14f32 * fbm_2d(wx, wz, wavelength * 1.25f32, o4, lacunarity, gain, seed + 701u32)
+            let env = 1.0f32 - smoothstep_f32(0.22f32, 0.96f32, r + coast_warp)
+            let fbm = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let ridge = ridged_2d(wx, wz, wavelength * 0.75f32, o5, lacunarity, gain, seed + 919u32)
+            let relief = 0.35f32 + 0.45f32 * fbm + 0.20f32 * ridge
+            if terrace_steps > 0u8 { relief = apply_terrace(relief, terrace_steps, 0.65f32, 0.92f32) }
+            let shaped = env * relief - (1.0f32 - env) * 0.12f32
+            shaped * amplitude + offset_y
+        }
+        .Valley => {
+            let span_x = 2.0f32 * frame_half[0u64]
+            let wl = pe_math.f32_max(wavelength, 1.0f32)
+            let meander = std.f32.sin((wz - frame_center[1u64]) / wl * pe_math.PI_F32) * 0.14f32 * span_x
+                + 0.08f32 * span_x * value_noise_2d(0.0f32, wz / wl, seed + 313u32)
+            let dist = pe_math.f32_clamp(std.f32.abs(wx - (frame_center[0u64] + meander)) / (0.85f32 * frame_half[0u64]), 0.0f32, 1.0f32)
+            let wall = std.f32.pow(smoothstep_f32(0.08f32, 0.95f32, dist), 1.35f32)
+            let detail = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let shaped = wall * (0.55f32 + 0.45f32 * detail) + (1.0f32 - wall) * 0.08f32 * detail
+            if terrace_steps > 0u8 { shaped = apply_terrace(shaped, terrace_steps, 0.65f32, 0.92f32) }
+            shaped * amplitude + offset_y
+        }
+        .Dune => {
+            let angle = u32_to_unit_f32(mix32(seed + 557u32)) * pe_math.TAU_F32
+            let (sin_a, cos_a) = std.f32.sin_cos(angle)
+            let wl = pe_math.f32_max(wavelength, 1.0f32)
+            let u = (wx * cos_a + wz * sin_a) / wl
+            let v = (-wx * sin_a + wz * cos_a) / (wl * 2.5f32)
+            let o4: u8 = if octs < 4u8 { octs } else { 4u8 }
+            let warp = 0.42f32 * fbm_2d(wx, wz, wl * 2.0f32, o4, lacunarity, gain, seed + 617u32)
+            let phase = std.f32.rem_euclid(u + warp, 1.0f32)
+            let skew: f32 = 0.65f32
+            let wave = if phase < skew {
+                smoothstep_f32(0.0f32, skew, phase)
+            } else {
+                1.0f32 - smoothstep_f32(skew, 1.0f32, phase)
+            }
+            let barchan = 0.72f32 + 0.28f32 * (0.5f32 + 0.5f32 * value_noise_2d(u * 0.4f32, v, seed + 733u32))
+            let shaped = wave * barchan
+            if terrace_steps > 0u8 { shaped = apply_terrace(shaped, terrace_steps, 0.65f32, 0.92f32) }
+            shaped * amplitude + offset_y
+        }
+        .Terrace => {
+            let base = 0.5f32 + 0.5f32 * fbm_2d(wx, wz, wavelength, octs, lacunarity, gain, seed)
+            let steps: u8 = if terrace_steps < 5u8 { 5u8 } else { terrace_steps }
+            let terraced = apply_terrace(base, steps, 0.70f32, 0.95f32)
+            terraced * amplitude + offset_y
+        }
+    }
+}
+
+@deterministic
+priv fn eval_landform_sample(
+    lf: LandformModifier,
+    wx: f32,
+    wz: f32,
+    seed: u32,
+    bounds: TerrainBounds,
+    frame_center: [f32; 2],
+    frame_half: [f32; 2],
+) -> f32 {
+    if lf.primitive == .Heightmap {
+        let base = match lf.heightmap {
+            .Some(hm) => sample_inline_heightmap(hm, bounds, wx, wz)
+            .None => 0.0f32
+        }
+        return base + lf.offset_y
+    }
+    eval_landform_scalar(
+        lf.primitive, lf.amplitude, lf.wavelength, lf.octaves, lf.lacunarity,
+        lf.gain, lf.offset_y, lf.terrace_steps, wx, wz, seed, frame_center, frame_half,
+    )
+}
+
+@deterministic
+@inline
+pub fn point_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let ex = b[0u64] - a[0u64]
+    let ez = b[1u64] - a[1u64]
+    let wx = p[0u64] - a[0u64]
+    let wz = p[1u64] - a[1u64]
+    let len_sq = ex * ex + ez * ez
+    let t = if len_sq > 1.0e-12f32 {
+        pe_math.f32_clamp((wx * ex + wz * ez) / len_sq, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let dx = wx - ex * t
+    let dz = wz - ez * t
+    dx * dx + dz * dz
+}
+
+@deterministic
+pub fn distance_to_polyline_2d(p: [f32; 2], points: [[f32; 2]]) -> f32 {
+    if points.is_empty() { return std.f32.INFINITY }
+    if points.len() == 1u64 {
+        let dx = p[0u64] - points[0u64][0u64]
+        let dz = p[1u64] - points[0u64][1u64]
+        return std.f32.sqrt(dx * dx + dz * dz)
+    }
+    let min_sq: f32 = std.f32.INFINITY
+    for i in 0u64..(points.len() - 1u64) {
+        let d_sq = point_segment_dist_sq(p, points[i], points[i + 1u64])
+        if d_sq < min_sq { min_sq = d_sq }
+    }
+    std.f32.sqrt(min_sq)
+}

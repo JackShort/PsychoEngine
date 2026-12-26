@@ -1,0 +1,711 @@
+/// Physical fire-to-ground illumination, self-extinguishing 4-side gas emission (`draw.rs::sent`),
+/// `draw.wgsl` sphere-lamp floor lighting & shading attenuation, and broken-off GPU work retry
+/// tracking (`origin/main` commits `2932a9d15`, `1f0feb1bc`, `f2c7c1923`).
+///
+/// 1:1 port of `plugins/fluid-studio/src/gpu/{ground.rs,draw.rs,device.rs}` (`8cb8a1e02`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+/// Rays to each ring (`ground.rs::RAYS`). The sum is good to about a fiftieth.
+pub const GROUND_RAYS: u64 = 2048u64
+/// Angular sectors distinguished around the fire (`ground.rs::SIDES`).
+pub const GROUND_SIDES: u64 = 16u64
+/// Minimum unoccluded fraction for a sector not behind a wall (`ground.rs::OPEN`).
+pub const GROUND_OPEN: f32 = 0.25f32
+/// Raymarch step size in grid cells (`ground.rs::STEP`).
+pub const GROUND_STEP: f32 = 0.75f32
+
+/// Maximum retry attempts when the OS breaks off GPU compute work (`2932a9d15`).
+pub const BROKEN_OFF_TRIES: u32 = 5u32
+/// Diagnostic text when the system preempts GPU work (`2932a9d15`).
+pub const BROKEN_OFF_WHY: str = "the system broke off work of the graphics card, because other programs needed the card"
+
+/// 2 / (3 * pi) factor used in `draw.wgsl::surface` for finite-radius fire lamps (`1f0feb1bc`).
+pub const LAMP_HORIZON_SHARE: f32 = 0.2122f32
+
+// ============================================================================
+// 1. Broken-Off GPU Work Loss Tracker (`2932a9d15`, `gpu/device.rs`)
+// ============================================================================
+
+/// Tracks external GPU work losses (replacing the legacy atomic shader pass counter)
+/// and retries `whole` operations up to `BROKEN_OFF_TRIES` times with backoff (`2932a9d15`).
+pub struct GpuBrokenOffTracker {
+    pub lost_seen: u32
+    pub cut: bool
+    pub pretend_losses: u32
+    pub retry_rests: Vec<u32>
+}
+
+pub fn GpuBrokenOffTracker.new() -> GpuBrokenOffTracker {
+    GpuBrokenOffTracker {
+        lost_seen: 0u32
+        cut: false
+        pretend_losses: 0u32
+        retry_rests: Vec.new<u32>()
+    }
+}
+
+/// Simulates a lost command submission in tests (`device_tests.rs::pretend`).
+pub fn GpuBrokenOffTracker.pretend_loss(mut tr: GpuBrokenOffTracker) {
+    tr.pretend_losses += 1u32
+}
+
+/// Checks whether total GPU loss count advanced since the previous `fetch` (`device.rs::fetch`).
+pub fn GpuBrokenOffTracker.check_fetch(mut tr: GpuBrokenOffTracker, device_losses: u32) -> Result<(), str> {
+    let total = device_losses + tr.pretend_losses
+    if tr.lost_seen != total {
+        tr.lost_seen = total
+        tr.cut = true
+    }
+    if tr.cut {
+        .Err(BROKEN_OFF_WHY)
+    } else {
+        .Ok(())
+    }
+}
+
+/// Retries a multi-pass GPU work unit up to `BROKEN_OFF_TRIES` times if the OS breaks off work (`device.rs::whole`).
+pub fn GpuBrokenOffTracker.whole<T>(
+    mut tr: GpuBrokenOffTracker,
+    what: |mut GpuBrokenOffTracker| -> Result<T, str> from { what },
+) -> Result<T, str> {
+    for n in 0u32..BROKEN_OFF_TRIES {
+        tr.cut = false
+        let done = what(mut tr)
+        if !tr.cut {
+            return done
+        }
+        tr.retry_rests.push(n)
+    }
+    tr.cut = false
+    .Err("${BROKEN_OFF_WHY}, ${BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it, or with larger cells")
+}
+
+// ============================================================================
+// 2. Blackbody Table, Flame Emission & 4-Side Beer-Lambert `sent` (`1f0feb1bc`)
+// ============================================================================
+
+/// Precomputed 256-entry blackbody table at 500 K + 40*i K (`draw.rs::bodies`).
+@deterministic
+pub fn black_body_table() -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(256u64)
+    for i in 0u32..256u32 {
+        let rgb = black_body(500.0 + 40.0 * i.to_f64())
+        out.push([rgb[0u64].to_f32(), rgb[1u64].to_f32(), rgb[2u64].to_f32(), 0.0f32])
+    }
+    out
+}
+
+/// What a metre of gas emits at cell state `g = [smoke, heat, fuel, soot]` (`draw.rs::flames`).
+@deterministic
+pub fn flame_emission_cell(bodies: [[f32; 4]], doc: Doc, g: [f32; 4]) -> pe_math.Vec3 {
+    if g[1u64] < 250.0f32 {
+        return pe_math.Vec3.zero()
+    }
+    let w0 = smoke_whiteness(doc.look.smoke[0u64])
+    let w1 = smoke_whiteness(doc.look.smoke[1u64])
+    let w2 = smoke_whiteness(doc.look.smoke[2u64])
+    let dark = 1.0f32 - (w0 + w1 + w2) / 3.0f32
+    let hotter = doc.look.warmer + doc.air - 500.0f32
+    let x = pe_math.f32_clamp((g[1u64] + hotter) / 40.0f32, 0.0f32, 254.99f32)
+    let ix = std.f32.floor(x).to_u64()
+    let fx = x - ix.to_f32()
+    let a = pe_math.Vec3.new(bodies[ix][0u64], bodies[ix][1u64], bodies[ix][2u64])
+    let b = pe_math.Vec3.new(bodies[ix + 1u64][0u64], bodies[ix + 1u64][1u64], bodies[ix + 1u64][2u64])
+    a.lerp(b, fx).scale(doc.look.density * (g[3u64] + g[0u64] * dark))
+}
+
+priv struct SideRowEntry {
+    key0: i32
+    key1: i32
+    clear: [f32; 64]
+}
+
+priv fn find_or_insert_side_row(mut rows: Vec<SideRowEntry>, k0: i32, k1: i32) -> u64 {
+    for i in 0u64..rows.len() {
+        if rows[i].key0 == k0 && rows[i].key1 == k1 {
+            return i
+        }
+    }
+    let idx = rows.len()
+    rows.push(SideRowEntry { key0: k0, key1: k1, clear: [1.0f32; 64] })
+    idx
+}
+
+priv fn sort_brick_indices_by_axis(mut order: Vec<u64>, places: [[i32; 3]], axis: u64, far: bool) {
+    let n = order.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = order[i]
+        let kv = if far { -places[key][axis] } else { places[key][axis] }
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let pv = if far { -places[prev][axis] } else { places[prev][axis] }
+            if pv <= kv { break }
+            order[j] = prev
+            j -= 1u64
+        }
+        order[j] = key
+        i += 1u64
+    }
+}
+
+/// Light leaving each cell averaged over the 4 horizontal sides (`-X, +X, -Z, +Z`)
+/// accounting for Beer-Lambert self-extinction (`draw.rs::sent`, `1f0feb1bc`).
+@deterministic
+pub fn volume_light_sent(
+    v: Volume,
+    density: f32,
+    glow: |[f32; 4]| -> pe_math.Vec3 from { glow },
+) -> Vec<pe_math.Vec3> {
+    let steps: [u64; 3] = [1u64, 8u64, 64u64]
+    let out = Vec.filled<pe_math.Vec3>(v.gas.len(), pe_math.Vec3.zero())
+    let any_hot = for b in 0u64..v.most.len() {
+        if v.most[b][1u64] > 250.0f32 { break true }
+    } else { false }
+    if !any_hot {
+        return out
+    }
+    let order = Vec.new<u64>()
+    for b in 0u64..v.places.len() {
+        if v.most[b][0u64] + v.most[b][3u64] > 0.0f32 {
+            order.push(b)
+        }
+    }
+    let dirs: [(u64, bool); 4] = [(0u64, false), (0u64, true), (2u64, false), (2u64, true)]
+    for di in 0u64..4u64 {
+        let (axis, far) = dirs[di]
+        let across = (axis + 1u64) % 3u64
+        let along = (axis + 2u64) % 3u64
+        sort_brick_indices_by_axis(mut order, v.places.view_of(), axis, far)
+        let left = Vec.new<SideRowEntry>()
+        for oi in 0u64..order.len() {
+            let b = order[oi]
+            let ri = find_or_insert_side_row(mut left, v.places[b][across], v.places[b][along])
+            for row in 0u64..64u64 {
+                let clear = left[ri].clear[row]
+                let first = b * BRICK_CELLS + (row % 8u64) * steps[across] + (row / 8u64) * steps[along]
+                for n in 0u64..8u64 {
+                    let step_n = if far { 7u64 - n } else { n }
+                    let idx = first + step_n * steps[axis]
+                    let gh = v.gas[idx]
+                    let g: [f32; 4] = [gh[0u64].to_f32(), gh[1u64].to_f32(), gh[2u64].to_f32(), gh[3u64].to_f32()]
+                    let thick = density * (g[0u64] + g[3u64])
+                    if thick > 1.0e-4f32 {
+                        let passes = std.f32.exp(-thick * v.cell)
+                        let emitted = glow(g).scale(clear * (1.0f32 - passes) / thick)
+                        out[idx] = out[idx].add(emitted)
+                        clear = clear * passes
+                    }
+                }
+                left[ri].clear[row] = clear
+            }
+        }
+    }
+    let factor = v.cell * v.cell * 0.25f32
+    for i in 0u64..out.len() {
+        out[i] = out[i].scale(factor)
+    }
+    out
+}
+
+/// Evaluates the exact `plugins/fluid-studio/src/shaders/draw.wgsl::surface` finite-size
+/// lamp irradiance contribution (`1f0feb1bc`):
+/// `power * (max(dot(n, d), 0) + 0.2122 * radius) / (r * sqrt(r))` with `r = dot(d, d) + radius^2`.
+@deterministic
+pub fn draw_wgsl_floor_lamp_contrib(
+    lamp: LampGpu,
+    surface_pt: pe_math.Vec3,
+    normal: pe_math.Vec3,
+) -> pe_math.Vec3 {
+    let at = std.simd.f32x4.to_array(lamp.at)
+    let pw = std.simd.f32x4.to_array(lamp.power)
+    let d = pe_math.Vec3.new(at[0u64] - surface_pt.x, at[1u64] - surface_pt.y, at[2u64] - surface_pt.z)
+    let rad = at[3u64]
+    let r = d.length_squared() + rad * rad
+    let numer = pe_math.f32_max(normal.dot(d), 0.0f32) + LAMP_HORIZON_SHARE * rad
+    let denom = r * std.f32.sqrt(r)
+    let s = if denom > 1.0e-20f32 { numer / denom } else { 0.0f32 }
+    pe_math.Vec3.new(pw[0u64] * s, pw[1u64] * s, pw[2u64] * s)
+}
+
+@derive(Copy)
+priv struct LampCluster {
+    key: [i32; 3]
+    light: pe_math.Vec3
+    weighted_pos: pe_math.Vec3
+}
+
+/// Clusters per-brick `volume_light_sent` into `<= 40` finite-radius `LampGpu` entries (`draw.rs::lamps`, `1f0feb1bc`).
+@deterministic
+pub fn build_fire_lamps(doc: Doc, v: Volume, bright: f32, bodies: [[f32; 4]]) -> Vec<LampGpu> {
+    let cell_sent = volume_light_sent(v, doc.look.density, |g| flame_emission_cell(bodies, doc, g))
+    let brick_sent = Vec.with_capacity<pe_math.Vec3>(v.places.len())
+    for b in 0u64..v.places.len() {
+        let s = pe_math.Vec3.zero()
+        let base = b * BRICK_CELLS
+        for c in 0u64..BRICK_CELLS { s = s.add(cell_sent[base + c]) }
+        brick_sent.push(s)
+    }
+    let shift: u32 = 0u32
+    let orig = pe_math.Vec3.from_array(v.origin)
+    loop {
+        let groups = Vec.new<LampCluster>()
+        for b in 0u64..v.places.len() {
+            let l = brick_sent[b]
+            let wsum = l.x + l.y + l.z
+            if wsum <= 0.0f32 { continue }
+            let p = v.places[b]
+            let sh = shift.to_i32()
+            let k: [i32; 3] = [p[0u64] >> sh, p[1u64] >> sh, p[2u64] >> sh]
+            let mid = orig.add(pe_math.Vec3.new(p[0u64].to_f32() + 0.5f32, p[1u64].to_f32() + 0.5f32, p[2u64].to_f32() + 0.5f32).scale(v.cell * BRICK_EDGE.to_f32()))
+            let found = for gi in 0u64..groups.len() {
+                if groups[gi].key[0u64] == k[0u64] && groups[gi].key[1u64] == k[1u64] && groups[gi].key[2u64] == k[2u64] {
+                    groups[gi].light = groups[gi].light.add(l)
+                    groups[gi].weighted_pos = groups[gi].weighted_pos.add(mid.scale(wsum))
+                    break true
+                }
+            } else { false }
+            if !found {
+                groups.push(LampCluster { key: k, light: l, weighted_pos: mid.scale(wsum) })
+            }
+        }
+        if groups.len() > 40u64 && shift < 20u32 {
+            shift += 1u32
+            continue
+        }
+        let wide = v.cell * (BRICK_EDGE << shift.to_i32()).to_f32()
+        let out = Vec.with_capacity<LampGpu>(groups.len())
+        for gi in 0u64..groups.len() {
+            let g = groups[gi]
+            let wsum = g.light.x + g.light.y + g.light.z
+            let pos = g.weighted_pos.scale(1.0f32 / wsum)
+            let pwr = g.light.scale(bright)
+            out.push(LampGpu {
+                at: std.simd.f32x4.from_array([pos.x, pos.y, pos.z, wide * 0.35f32])
+                power: std.simd.f32x4.from_array([pwr.x, pwr.y, pwr.z, 0.0f32])
+            })
+        }
+        return out
+    }
+}
+
+/// Scales fire lamps so their combined RGB power matches the drawn `Channel.Glow` integral (`draw.rs::as_bright_as_drawn`).
+@deterministic
+pub fn scale_lamps_as_bright_as_drawn(mut lamps: Vec<LampGpu>, drawn_rgb: pe_math.Vec3) {
+    let all = pe_math.Vec3.zero()
+    for i in 0u64..lamps.len() {
+        let pw = std.simd.f32x4.to_array(lamps[i].power)
+        all = all.add(pe_math.Vec3.new(pw[0u64], pw[1u64], pw[2u64]))
+    }
+    let rx = drawn_rgb.x / pe_math.f32_max(all.x, 1.0e-9f32)
+    let ry = drawn_rgb.y / pe_math.f32_max(all.y, 1.0e-9f32)
+    let rz = drawn_rgb.z / pe_math.f32_max(all.z, 1.0e-9f32)
+    for i in 0u64..lamps.len() {
+        let pw = std.simd.f32x4.to_array(lamps[i].power)
+        lamps[i].power = std.simd.f32x4.from_array([pw[0u64] * rx, pw[1u64] * ry, pw[2u64] * rz, 0.0f32])
+    }
+}
+
+// ============================================================================
+// 3. Physical Fire Light on the Ground Around It (`f2c7c1923`, `gpu/ground.rs`)
+// ============================================================================
+
+priv struct GroundSolid {
+    at: pe_math.Vec3
+    back: pe_math.Quat
+    reach: f32
+    shape: Shape
+}
+
+@deterministic
+priv fn GroundSolid.holds(s: GroundSolid, p: pe_math.Vec3) -> bool {
+    let d = p.sub(s.at)
+    if d.length_squared() > s.reach * s.reach {
+        return false
+    }
+    let q = s.back.mul_vec3(d)
+    let out = std.f32.sqrt(q.x * q.x + q.z * q.z)
+    match s.shape {
+        .Sphere { .. } => true
+        .Box { size } => {
+            let ex = std.f32.abs(q.x) - size[0u64] * 0.5f32
+            let ey = std.f32.abs(q.y) - size[1u64] * 0.5f32
+            let ez = std.f32.abs(q.z) - size[2u64] * 0.5f32
+            pe_math.f32_max(pe_math.f32_max(ex, ey), ez) < 0.0f32
+        }
+        .Capsule { radius, height } => {
+            let cy = pe_math.f32_clamp(q.y, -height * 0.5f32, height * 0.5f32)
+            let dx = q.x
+            let dy = q.y - cy
+            let dz = q.z
+            std.f32.sqrt(dx * dx + dy * dy + dz * dz) < radius
+        }
+        .Ring { radius, thick } => {
+            let dr = out - radius
+            std.f32.sqrt(dr * dr + q.y * q.y) < thick
+        }
+        .Cone { radius, top, height } => {
+            std.f32.abs(q.y) < height * 0.5f32 && out < radius + (top - radius) * (q.y / height + 0.5f32)
+        }
+        .Model(_) => false
+    }
+}
+
+/// Result of `ground_light`: per-ring irradiance + open-direction share, plus side exitance (`ground.rs::Found`).
+pub struct FoundGround {
+    pub rings: Vec<(pe_math.Vec3, f32)>
+    pub sides: pe_math.Vec3
+}
+
+@deterministic
+priv fn cell_corner(v: Volume, idx: u64) -> [i32; 3] {
+    let b = idx / BRICK_CELLS
+    let l = (idx % BRICK_CELLS).to_i32()
+    let p = v.places[b]
+    [
+        p[0u64] * BRICK_EDGE + (l % BRICK_EDGE),
+        p[1u64] * BRICK_EDGE + ((l / BRICK_EDGE) % BRICK_EDGE),
+        p[2u64] * BRICK_EDGE + (l / (BRICK_EDGE * BRICK_EDGE)),
+    ]
+}
+
+@deterministic
+priv fn div_euclid_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r < 0i32 { q - 1i32 } else { q }
+}
+
+@deterministic
+priv fn rem_euclid_i32(a: i32, b: i32) -> i32 {
+    let r = a % b
+    if r < 0i32 { r + b } else { r }
+}
+
+@deterministic
+priv fn cell_index(table: BrickTable, c: [i32; 3]) -> Option<u64> {
+    let bx = div_euclid_i32(c[0u64], BRICK_EDGE)
+    let by = div_euclid_i32(c[1u64], BRICK_EDGE)
+    let bz = div_euclid_i32(c[2u64], BRICK_EDGE)
+    let .Some(b) = table.get([bx, by, bz]) else { return .None }
+    let lx = rem_euclid_i32(c[0u64], BRICK_EDGE)
+    let ly = rem_euclid_i32(c[1u64], BRICK_EDGE)
+    let lz = rem_euclid_i32(c[2u64], BRICK_EDGE)
+    .Some(b.to_u64() * BRICK_CELLS + (lx + BRICK_EDGE * (ly + BRICK_EDGE * lz)).to_u64())
+}
+
+@deterministic
+priv fn sample_gas_trilinear(v: Volume, table: BrickTable, origin: pe_math.Vec3, p: pe_math.Vec3) -> [f32; 4] {
+    let qx = (p.x - origin.x) / v.cell - 0.5f32
+    let qy = (p.y - origin.y) / v.cell - 0.5f32
+    let qz = (p.z - origin.z) / v.cell - 0.5f32
+    let cx = std.f32.floor(qx)
+    let cy = std.f32.floor(qy)
+    let cz = std.f32.floor(qz)
+    let fx = qx - cx
+    let fy = qy - cy
+    let fz = qz - cz
+    let cxi = cx.to_i32()
+    let cyi = cy.to_i32()
+    let czi = cz.to_i32()
+    let out: [f32; 4] = [0.0f32; 4]
+    for k in 0i32..8i32 {
+        let dx = k & 1i32
+        let dy = (k >> 1i32) & 1i32
+        let dz = (k >> 2i32) & 1i32
+        let wx = if dx == 1i32 { fx } else { 1.0f32 - fx }
+        let wy = if dy == 1i32 { fy } else { 1.0f32 - fy }
+        let wz = if dz == 1i32 { fz } else { 1.0f32 - fz }
+        let w = wx * wy * wz
+        if cell_index(table, [cxi + dx, cyi + dy, czi + dz]) is .Some(idx) {
+            let gh = v.gas[idx]
+            out[0u64] += w * gh[0u64].to_f32()
+            out[1u64] += w * gh[1u64].to_f32()
+            out[2u64] += w * gh[2u64].to_f32()
+            out[3u64] += w * gh[3u64].to_f32()
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn roberts_spread(n: u64, by: f64) -> f32 {
+    let x = (n.to_f64() + 0.5) * by
+    (x - std.f64.floor(x)).to_f32()
+}
+
+@derive(Copy)
+priv struct EmittingCell {
+    cdf: f64
+    idx: u32
+}
+
+/// Computes the physical light a fire delivers to horizontal ground rings around `at` past
+/// its own soot, smoke, and colliders (`plugins/fluid-studio/src/gpu/ground.rs::light`, `f2c7c1923`).
+@deterministic
+pub fn ground_light(
+    doc: Doc,
+    v: Volume,
+    at: pe_math.Vec3,
+    rings: [f32],
+    glow: |[f32; 4]| -> pe_math.Vec3 from { glow },
+) -> FoundGround {
+    let floor = match doc.ground { .Some(g) => g, .None => at.y }
+    let origin = pe_math.Vec3.from_array(v.origin)
+    let table = v.table()
+
+    let sent_v = volume_light_sent(v, doc.look.density, glow)
+    let sent_sum_arr = Vec.with_capacity<f32>(sent_v.len())
+    let sum0: f32 = 0.0f32
+    let sum1: f32 = 0.0f32
+    let bright_arr = Vec.with_capacity<f32>(v.gas.len())
+    for i in 0u64..v.gas.len() {
+        let sv = sent_v[i].x + sent_v[i].y + sent_v[i].z
+        sent_sum_arr.push(sv)
+        sum0 += sv
+        let gh = v.gas[i]
+        let gv = glow([gh[0u64].to_f32(), gh[1u64].to_f32(), gh[2u64].to_f32(), gh[3u64].to_f32()])
+        let bv = gv.x + gv.y + gv.z
+        bright_arr.push(bv)
+        sum1 += bv
+    }
+    let s0 = pe_math.f32_max(sum0, 1.0e-20f32)
+    let s1 = pe_math.f32_max(sum1, 1.0e-20f32)
+
+    let worth_at = |c: [i32; 3]| -> f32 {
+        match cell_index(table, c) {
+            .Some(i) => 0.95f32 * sent_sum_arr[i] / s0 + 0.05f32 * bright_arr[i] / s1
+            .None => 0.0f32
+        }
+    }
+
+    let cells = Vec.new<EmittingCell>()
+    let all_cdf: f64 = 0.0
+    for b in 0u64..v.places.len() {
+        if v.most[b][1u64] <= 250.0f32 || v.most[b][0u64] + v.most[b][3u64] <= 0.0f32 {
+            continue
+        }
+        let base = b * BRICK_CELLS
+        for i in base..(base + BRICK_CELLS) {
+            let c = cell_corner(v, i)
+            let most = worth_at(c)
+            let m1 = worth_at([c[0u64] + 1i32, c[1u64], c[2u64]])
+            let m2 = worth_at([c[0u64] - 1i32, c[1u64], c[2u64]])
+            let m3 = worth_at([c[0u64], c[1u64] + 1i32, c[2u64]])
+            let m4 = worth_at([c[0u64], c[1u64] - 1i32, c[2u64]])
+            let m5 = worth_at([c[0u64], c[1u64], c[2u64] + 1i32])
+            let m6 = worth_at([c[0u64], c[1u64], c[2u64] - 1i32])
+            most = pe_math.f32_max(most, pe_math.f32_max(pe_math.f32_max(m1, m2), pe_math.f32_max(pe_math.f32_max(m3, m4), pe_math.f32_max(m5, m6))))
+            if most > 0.0f32 {
+                all_cdf += most.to_f64()
+                cells.push(EmittingCell { cdf: all_cdf, idx: i.to_u32() })
+            }
+        }
+    }
+    if cells.is_empty() {
+        let zeros = Vec.with_capacity<(pe_math.Vec3, f32)>(rings.len())
+        for _ in 0u64..rings.len() { zeros.push((pe_math.Vec3.zero(), 0.0f32)) }
+        return FoundGround { rings: move zeros, sides: pe_math.Vec3.zero() }
+    }
+
+    let solids = Vec.with_capacity<GroundSolid>(doc.colliders.len())
+    for ci in 0u64..doc.colliders.len() {
+        let col = doc.colliders[ci]
+        let (pos, _vel) = col.body.place(v.time)
+        let turn = col.body.rotation()
+        solids.push(GroundSolid {
+            at: pos
+            back: turn.conjugate()
+            reach: col.body.shape.reach() + v.cell
+            shape: col.body.shape.clone_s()
+        })
+    }
+
+    let edge = v.cell * BRICK_EDGE.to_f32()
+    let (low, high) = match brick_bounds(v.places.view_of()) {
+        .Some(bb) => (
+            origin.add(pe_math.Vec3.new(bb.min[0u64].to_f32() * edge, bb.min[1u64].to_f32() * edge, bb.min[2u64].to_f32() * edge)),
+            origin.add(pe_math.Vec3.new((bb.min[0u64] + bb.size[0u64]).to_f32() * edge, (bb.min[1u64] + bb.size[1u64]).to_f32() * edge, (bb.min[2u64] + bb.size[2u64]).to_f32() * edge)),
+        )
+        .None => (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    }
+    for si in 0u64..solids.len() {
+        let s = solids[si]
+        let sr = pe_math.Vec3.splat(s.reach)
+        low = low.min(s.at.sub(sr))
+        high = high.max(s.at.add(sr))
+    }
+
+    let ray_way = |from: pe_math.Vec3, to: pe_math.Vec3| -> (f32, bool) {
+        let diff = to.sub(from)
+        let dist = diff.length()
+        if dist <= 1.0e-7f32 { return (1.0f32, true) }
+        let ahead = diff.scale(1.0f32 / dist)
+        let ends = dist
+        let ax_a = [ahead.x, ahead.y, ahead.z]
+        let from_a = [from.x, from.y, from.z]
+        let low_a = [low.x, low.y, low.z]
+        let high_a = [high.x, high.y, high.z]
+        for k in 0u64..3u64 {
+            if std.f32.abs(ax_a[k]) >= 1.0e-6f32 {
+                let bound = if ax_a[k] > 0.0f32 { high_a[k] } else { low_a[k] }
+                let t = (bound - from_a[k]) / ax_a[k]
+                if t < ends { ends = t }
+            }
+        }
+        if ends <= 0.0f32 { return (1.0f32, true) }
+        let steps_f = pe_math.f32_max(std.f32.ceil(ends / (v.cell * GROUND_STEP)), 1.0f32)
+        let steps_n = steps_f.to_u64()
+        let thick: f32 = 0.0f32
+        let open = true
+        for n in 0u64..steps_n {
+            let p = from.add(ahead.scale(ends * (n.to_f32() + 0.5f32) / steps_f))
+            let g = sample_gas_trilinear(v, table, origin, p)
+            thick += g[0u64] + g[3u64]
+            if open {
+                for si in 0u64..solids.len() {
+                    if solids[si].holds(p) {
+                        open = false
+                        break
+                    }
+                }
+            }
+        }
+        (std.f32.exp(-thick * doc.look.density * ends / steps_f), open)
+    }
+
+    let cell3 = v.cell * v.cell * v.cell
+    let sample_source = |n: u64| -> (pe_math.Vec3, pe_math.Vec3) {
+        let pick = (n.to_f64() + 0.5) / GROUND_RAYS.to_f64() * all_cdf
+        let lo: u64 = 0u64
+        let hi: u64 = cells.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if cells[mid].cdf < pick { lo = mid + 1u64 } else { hi = mid }
+        }
+        let k = if lo < cells.len() { lo } else { cells.len() - 1u64 }
+        let prev_cdf = if k > 0u64 { cells[k - 1u64].cdf } else { 0.0 }
+        let share = (cells[k].cdf - prev_cdf) / all_cdf
+        let wx = roberts_spread(n, 0.8566748838545029)
+        let wy = roberts_spread(n, 0.7338918566271260)
+        let wz = roberts_spread(n, 0.6287067210378087)
+        let cc = cell_corner(v, cells[k].idx.to_u64())
+        let from = origin.add(pe_math.Vec3.new(cc[0u64].to_f32() + wx, cc[1u64].to_f32() + wy, cc[2u64].to_f32() + wz).scale(v.cell))
+        let light = glow(sample_gas_trilinear(v, table, origin, from)).scale(cell3 / (share * GROUND_RAYS.to_f64()).to_f32())
+        (from, light)
+    }
+
+    // Evaluate all rings and side exitance
+    let ring_out = Vec.with_capacity<(pe_math.Vec3, f32)>(rings.len())
+    for ri in 0u64..rings.len() {
+        let far = rings[ri]
+        let s_gas: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
+        let s_past: [pe_math.Vec3; 16] = [pe_math.Vec3.zero(); 16]
+        for n in 0u64..GROUND_RAYS {
+            let (from, light) = sample_source(n)
+            let up = from.y - floor
+            if up <= 0.0f32 || (light.x == 0.0f32 && light.y == 0.0f32 && light.z == 0.0f32) {
+                continue
+            }
+            let turn = roberts_spread(n, 0.5385972572236101)
+            let (sz, cx) = std.f32.sin_cos(turn * pe_math.TAU_F32)
+            let to = pe_math.Vec3.new(at.x + cx * far, floor, at.z + sz * far)
+            let sq = from.sub(to).length_squared()
+            let (clear, open) = ray_way(from, to)
+            let gets = light.scale(clear * up / (sq * std.f32.sqrt(sq)))
+            let bin = (turn * GROUND_SIDES.to_f32()).to_u64() % GROUND_SIDES
+            s_gas[bin] = s_gas[bin].add(gets)
+            if open {
+                s_past[bin] = s_past[bin].add(gets)
+            }
+        }
+        let open_cnt: u64 = 0u64
+        let open_sum = pe_math.Vec3.zero()
+        let gas_sum = pe_math.Vec3.zero()
+        for b in 0u64..GROUND_SIDES {
+            gas_sum = gas_sum.add(s_gas[b])
+            let gp = s_past[b].x + s_past[b].y + s_past[b].z
+            let gg = s_gas[b].x + s_gas[b].y + s_gas[b].z
+            if gp > GROUND_OPEN * gg {
+                open_cnt += 1u64
+                open_sum = open_sum.add(s_past[b])
+            }
+        }
+        if open_cnt == 0u64 {
+            ring_out.push((gas_sum, 0.0f32))
+        } else {
+            let share = open_cnt.to_f32() / GROUND_SIDES.to_f32()
+            ring_out.push((open_sum.scale(1.0f32 / share), share))
+        }
+    }
+
+    let sides_sum = pe_math.Vec3.zero()
+    for n in 0u64..GROUND_RAYS {
+        let (from, light) = sample_source(n)
+        let turn = roberts_spread(n, 0.5385972572236101)
+        let (sz, cx) = std.f32.sin_cos(turn * pe_math.TAU_F32)
+        let dir = pe_math.Vec3.new(cx, 0.0f32, sz)
+        let (clear, _) = ray_way(from, from.add(dir.scale(1.0e4f32)))
+        sides_sum = sides_sum.add(light.scale(clear))
+    }
+
+    FoundGround { rings: move ring_out, sides: sides_sum }
+}
+
+/// Attenuates floor fire lamps so average ground irradiance matches `ground_light` (`draw.rs::shaded`, `1f0feb1bc`).
+@deterministic
+pub fn shade_fire_lamps(doc: Doc, v: Volume, mut lamps: Vec<LampGpu>, bodies: [[f32; 4]]) {
+    let lum = |c: pe_math.Vec3| -> f32 { 0.2126f32 * c.x + 0.7152f32 * c.y + 0.0722f32 * c.z }
+    let floor = match doc.ground { .Some(g) => g, .None => 0.0f32 }
+    let all: f32 = 0.0f32
+    let mid_acc = pe_math.Vec3.zero()
+    for i in 0u64..lamps.len() {
+        let at = std.simd.f32x4.to_array(lamps[i].at)
+        let pw = std.simd.f32x4.to_array(lamps[i].power)
+        let lw = lum(pe_math.Vec3.new(pw[0u64], pw[1u64], pw[2u64]))
+        all += lw
+        mid_acc = mid_acc.add(pe_math.Vec3.new(at[0u64], at[1u64], at[2u64]).scale(lw))
+    }
+    if all <= 0.0f32 { return }
+    let middle = mid_acc.scale(1.0f32 / all)
+    let wide = middle.y - floor
+    for i in 0u64..lamps.len() {
+        let at = std.simd.f32x4.to_array(lamps[i].at)
+        let w = pe_math.Vec3.new(at[0u64], at[1u64], at[2u64]).sub(middle).length() + at[3u64]
+        if w > wide { wide = w }
+    }
+    let rings: [f32; 3] = [2.0f32 * wide, 3.0f32 * wide, 4.5f32 * wide]
+    let found = ground_light(doc, v, middle, rings, |g| flame_emission_cell(bodies, doc, g))
+    let share_sum: f32 = 0.0f32
+    let share_cnt: u64 = 0u64
+    let up_n = pe_math.Vec3.unit_y()
+    for ri in 0u64..3u64 {
+        let (light, share) = found.rings[ri]
+        if share <= 0.0f32 { continue }
+        let far = rings[ri]
+        let gets: f32 = 0.0f32
+        for n in 0u64..16u64 {
+            let (sz, cx) = std.f32.sin_cos(n.to_f32() / 16.0f32 * pe_math.TAU_F32)
+            let pt = pe_math.Vec3.new(middle.x + cx * far, floor, middle.z + sz * far)
+            for li in 0u64..lamps.len() {
+                gets += lum(draw_wgsl_floor_lamp_contrib(lamps[li], pt, up_n))
+            }
+        }
+        if gets > 0.0f32 {
+            share_sum += lum(light) * 16.0f32 / gets
+            share_cnt += 1u64
+        }
+    }
+    let sides_lum = lum(found.sides)
+    if share_cnt > 0u64 && sides_lum > 0.0f32 {
+        let by = (share_sum / share_cnt.to_f32()) * all / sides_lum
+        if std.f32.is_finite(by) && by > 0.0f32 {
+            for i in 0u64..lamps.len() {
+                let pw = std.simd.f32x4.to_array(lamps[i].power)
+                lamps[i].power = std.simd.f32x4.from_array([pw[0u64] * by, pw[1u64] * by, pw[2u64] * by, 0.0f32])
+            }
+        }
+    }
+}

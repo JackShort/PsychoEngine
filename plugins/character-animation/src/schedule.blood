@@ -1,0 +1,449 @@
+/// Deterministic spatial budget scheduler for attention gaze layers.
+/// No camera state, real time, or frame rate affects selection. Supports reserved slots,
+/// hysteresis margin, distance radius, disjoint partner pairs, and optional 2-epoch
+/// root heading history for bearing reconstruction upon re-entry.
+/// 1:1 port of `plugins/character-animation/src/schedule.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+priv struct ScheduleUnit {
+    first: str
+    second: Option<str>
+    cost: f32
+}
+
+priv fn ScheduleUnit.len(u: ScheduleUnit) -> u64 {
+    if u.second.is_some() { 2u64 } else { 1u64 }
+}
+
+priv fn ScheduleUnit.clone_unit(u: ScheduleUnit) -> ScheduleUnit {
+    ScheduleUnit { first: u.first.clone(), second: clone_opt_str(u.second), cost: u.cost }
+}
+
+priv fn ScheduleUnit.append(u: ScheduleUnit, mut out: Vec<str>) {
+    out.push(u.first.clone())
+    if u.second is .Some(sec) { out.push(sec.clone()) }
+}
+
+priv struct ScheduleRanked {
+    units: Vec<ScheduleUnit>
+}
+
+priv fn ScheduleRanked.new() -> ScheduleRanked {
+    ScheduleRanked { units: Vec.new<ScheduleUnit>() }
+}
+
+@deterministic
+priv fn ScheduleRanked.visit(mut r: ScheduleRanked, move unit: ScheduleUnit, cap: u64) {
+    let pos = r.units.len()
+    for i in 0u64..r.units.len() {
+        let other = r.units[i]
+        if unit.cost < other.cost || (unit.cost == other.cost && pe_codec.cmp_str_bytes(unit.first, other.first) is .Less) {
+            pos = i
+            break
+        }
+    }
+    if pos < cap {
+        r.units.push(move unit)
+        let j = r.units.len() - 1u64
+        while j > pos {
+            r.units.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        if r.units.len() > cap { r.units.truncate(cap) }
+    }
+}
+
+@deterministic
+priv fn ScheduleRanked.pack(r: ScheduleRanked, slots: u64) -> Vec<str> {
+    let actors = Vec.new<str>()
+    for i in 0u64..r.units.len() {
+        if actors.len() + r.units[i].len() <= slots {
+            r.units[i].append(mut actors)
+        }
+    }
+    actors
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn build_pair_map(
+    actors: [str],
+    pairs: [Option<str>],
+) -> Result<pe_codec.SortedMap<str>, i32> {
+    let out = pe_codec.SortedMap.new<str>()
+    let i: u64 = 0u64
+    while i + 1u64 < pairs.len() {
+        let a = opt_str_nonempty(pairs[i])
+        let b = opt_str_nonempty(pairs[i + 1u64])
+        match (a, b) {
+            (.None, .None) => {}
+            (.Some(x), .Some(y)) => {
+                if x == y || !str_vec_contains(actors, x) || !str_vec_contains(actors, y)
+                    || out.contains(x) || out.contains(y)
+                {
+                    return .Err(78i32)
+                }
+                let _ = out.insert(x.clone(), y.clone())
+                let _ = out.insert(y.clone(), x.clone())
+            }
+            _ => return .Err(78i32)
+        }
+        i += 2u64
+    }
+    .Ok(move out)
+}
+
+@derive(Eq)
+pub struct ScheduleWindow {
+    pub active: Vec<str>
+    pub entering: Vec<str>
+    pub leaving: Vec<str>
+    pub epoch: u32
+    pub start: u32
+    pub fade: u32
+}
+
+pub fn ScheduleWindow.default() -> ScheduleWindow {
+    ScheduleWindow {
+        active: Vec.new<str>(), entering: Vec.new<str>(), leaving: Vec.new<str>(),
+        epoch: 0u32, start: 0u32, fade: 0u32,
+    }
+}
+
+priv fn collect_opt_strs(v: [Option<str>]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..v.len() {
+        if opt_str_nonempty(v[i]) is .Some(s) { out.push(move s) }
+    }
+    out
+}
+
+pub fn ScheduleWindow.load(plan: AttentionPlanComponent) -> ScheduleWindow {
+    ScheduleWindow {
+        active: collect_opt_strs(plan.active.view_of()),
+        entering: collect_opt_strs(plan.entering.view_of()),
+        leaving: collect_opt_strs(plan.leaving.view_of()),
+        epoch: plan.epoch,
+        start: plan.sample_tick,
+        fade: plan.blend_ticks,
+    }
+}
+
+pub fn ScheduleWindow.store(w: ScheduleWindow, mut plan: AttentionPlanComponent) {
+    let act = Vec.with_capacity<Option<str>>(w.active.len())
+    for i in 0u64..w.active.len() { act.push(.Some(w.active[i].clone())) }
+    let ent = Vec.with_capacity<Option<str>>(w.entering.len())
+    for i in 0u64..w.entering.len() { ent.push(.Some(w.entering[i].clone())) }
+    let lvg = Vec.with_capacity<Option<str>>(w.leaving.len())
+    for i in 0u64..w.leaving.len() { lvg.push(.Some(w.leaving[i].clone())) }
+    plan.active = move act
+    plan.entering = move ent
+    plan.leaving = move lvg
+    plan.epoch = w.epoch
+    plan.sample_tick = w.start
+    plan.blend_ticks = w.fade
+}
+
+/// Root pose sample retained from distance ranking for upright horizontal bearing reconstruction.
+@derive(Copy, Eq, Show)
+pub struct RootSample {
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub fn RootSample.default() -> RootSample {
+    RootSample { position: ZERO_V3, rotation: ZERO_V4 }
+}
+
+pub fn RootSample.encode(s: RootSample, mut w: BinWriter) {
+    w.v3(s.position); w.v4(s.rotation)
+}
+
+pub fn RootSample.decode(mut r: BinReader, data: [u8]) -> RootSample fails { AnimError } {
+    RootSample { position: r.v3(data)?, rotation: r.v4(data)? }
+}
+
+@deterministic
+pub fn RootSample.local_direction(s: RootSample, point: [f32; 3]) -> Option<[f32; 2]> {
+    let front = rot3(s.rotation, FORWARD)
+    let d = sub3(point, s.position)
+    let q: [f32; 2] = [
+        d[0u64] * front[2u64] - d[2u64] * front[0u64],
+        d[0u64] * front[0u64] + d[2u64] * front[2u64],
+    ]
+    if len_sq2(q) < 1.0e-6f32 { .None } else { .Some(q) }
+}
+
+pub struct EpochRecord {
+    pub tick: u32
+    pub roots: pe_codec.SortedMap<RootSample>
+}
+
+pub fn EpochRecord.default() -> EpochRecord {
+    EpochRecord { tick: 0u32, roots: pe_codec.SortedMap.new<RootSample>() }
+}
+
+pub fn EpochRecord.clone_rec(r: EpochRecord) -> EpochRecord {
+    let roots = pe_codec.SortedMap.with_capacity<RootSample>(r.roots.len())
+    for i in 0u64..r.roots.len() {
+        if r.roots.key_at(i) is .Some(k) && r.roots.val_at_view(i) is .Some(v) {
+            let copy = RootSample { position: v.position, rotation: v.rotation }
+            let _ = roots.insert(k.to_owned(), copy)
+        }
+    }
+    EpochRecord { tick: r.tick, roots: move roots }
+}
+
+pub fn EpochRecord.encode(rec: EpochRecord, mut w: BinWriter) {
+    w.u32(rec.tick)
+    w.u32(rec.roots.len().to_u32())
+    for i in 0u64..rec.roots.len() {
+        if rec.roots.key_at(i) is .Some(k) && rec.roots.val_at_view(i) is .Some(v) {
+            w.str(k)
+            v.encode(mut w)
+        }
+    }
+}
+
+pub fn EpochRecord.decode(mut r: BinReader, data: [u8]) -> EpochRecord fails { AnimError } {
+    let tick = r.u32(data)?
+    let len = r.seq_len(data, 4u64)?
+    let roots = pe_codec.SortedMap.with_capacity<RootSample>(len)
+    for _ in 0u64..len {
+        let k = r.string(data, MAX_STRING_LEN)?
+        let v = RootSample.decode(mut r, data)?
+        let _ = roots.insert(move k, v)
+    }
+    EpochRecord { tick, roots: move roots }
+}
+
+/// Two-epoch root pose history for optional `headingHistory` reconstruction.
+pub struct HeadingHistory {
+    pub owner: Option<str>
+    pub index: u32
+    pub rec0: EpochRecord
+    pub rec1: EpochRecord
+}
+
+pub fn HeadingHistory.default() -> HeadingHistory {
+    HeadingHistory { owner: .None, index: 0u32, rec0: EpochRecord.default(), rec1: EpochRecord.default() }
+}
+
+pub fn HeadingHistory.clone_hist(h: HeadingHistory) -> HeadingHistory {
+    HeadingHistory {
+        owner: clone_opt_str(h.owner), index: h.index,
+        rec0: h.rec0.clone_rec(), rec1: h.rec1.clone_rec(),
+    }
+}
+
+pub fn HeadingHistory.encode(h: HeadingHistory, mut w: BinWriter) {
+    w.opt_str(h.owner); w.u32(h.index); h.rec0.encode(mut w); h.rec1.encode(mut w)
+}
+
+pub fn HeadingHistory.decode(mut r: BinReader, data: [u8]) -> HeadingHistory fails { AnimError } {
+    HeadingHistory {
+        owner: r.opt_str(data)?, index: r.u32(data)?,
+        rec0: EpochRecord.decode(mut r, data)?, rec1: EpochRecord.decode(mut r, data)?,
+    }
+}
+
+@deterministic
+pub fn HeadingHistory.begin(mut h: HeadingHistory, owner: str, tick: u32, enabled: bool, reset: bool) {
+    let current_tick = if h.index == 0u32 { h.rec0.tick } else { h.rec1.tick }
+    if !enabled {
+        if current_tick != tick { h.owner = .None }
+        return
+    }
+    if current_tick == tick && h.owner.is_some() { return }
+    if h.owner.is_none() || (reset && current_tick != tick) {
+        h.owner = .Some(owner.clone())
+        h.rec0 = EpochRecord.default()
+        h.rec1 = EpochRecord.default()
+    }
+    h.index = h.index ^ 1u32
+    if h.index == 0u32 {
+        h.rec0.roots.clear()
+        h.rec0.tick = tick
+    } else {
+        h.rec1.roots.clear()
+        h.rec1.tick = tick
+    }
+}
+
+@deterministic
+pub fn HeadingHistory.observe(mut h: HeadingHistory, actor: str, pose: ActorPose) {
+    if h.owner.is_none() { return }
+    let sample = RootSample { position: pose.translation.to_array(), rotation: pose.rotation.to_array() }
+    if h.index == 0u32 {
+        let _ = h.rec0.roots.insert(actor.clone(), sample)
+    } else {
+        let _ = h.rec1.roots.insert(actor.clone(), sample)
+    }
+}
+
+@deterministic
+pub fn HeadingHistory.bearing(h: HeadingHistory, actor: str, tick: u32, point: [f32; 3]) -> Option<(u32, f32)> {
+    if h.owner.is_none() { return .None }
+    let cur_tick = if h.index == 0u32 { h.rec0.tick } else { h.rec1.tick }
+    let pri_tick = if h.index == 0u32 { h.rec1.tick } else { h.rec0.tick }
+    if cur_tick != tick || pri_tick == 0u32 || pri_tick >= tick || tick - pri_tick > 60u32 {
+        return .None
+    }
+    let now_found = false
+    let now_root = RootSample.default()
+    if h.index == 0u32 {
+        if h.rec0.roots.get_view(actor) is .Some(s) { now_root = RootSample { position: s.position, rotation: s.rotation }; now_found = true }
+    } else {
+        if h.rec1.roots.get_view(actor) is .Some(s) { now_root = RootSample { position: s.position, rotation: s.rotation }; now_found = true }
+    }
+    if !now_found { return .None }
+    let then_found = false
+    let then_root = RootSample.default()
+    if h.index == 0u32 {
+        if h.rec1.roots.get_view(actor) is .Some(s) { then_root = RootSample { position: s.position, rotation: s.rotation }; then_found = true }
+    } else {
+        if h.rec0.roots.get_view(actor) is .Some(s) { then_root = RootSample { position: s.position, rotation: s.rotation }; then_found = true }
+    }
+    if !then_found { return .None }
+    let .Some(now) = now_root.local_direction(point) else { return .None }
+    let .Some(then_d) = then_root.local_direction(point) else { return .None }
+    let delta = signed_angle_2d(now, then_d)
+    if std.f32.abs(delta) > FRAC_PI_2_F32 { return .None }
+    .Some((tick - pri_tick, delta))
+}
+
+@deterministic
+pub fn schedule_select(
+    owner_id: str,
+    mut plan: AttentionPlanComponent,
+    tick: u32,
+    actors: [str],
+    committed: bool,
+    mut history: HeadingHistory,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> Result<ScheduleWindow, i32> {
+    let prior = ScheduleWindow.load(plan)
+    if committed { return .Ok(move prior) }
+    let step = if plan.interval > prior.fade { plan.interval } else { prior.fade }
+    if prior.epoch != 0u32 && sat_sub_u32(tick, prior.start) < step {
+        return .Ok(move prior)
+    }
+
+    let focus = match opt_str_nonempty(plan.anchor) {
+        .None => plan.point
+        .Some(anchor) => {
+            let .Some(p) = actor_pose(anchor, physics, poses) else { return .Err(75i32) }
+            p.world_point(plan.point)
+        }
+    }
+
+    let keep = collect_opt_strs(plan.keep.view_of())
+    let slots = plan.slots.to_u64()
+    let exchanges = plan.changes.to_u64()
+    let margin = plan.margin
+    if slots == 0u64 || slots > MAX_ATTENTION_SLOTS || exchanges == 0u64 || exchanges > MAX_ATTENTION_CHANGES {
+        return .Err(76i32)
+    }
+    let radius = plan.radius
+    let mates = match build_pair_map(actors, plan.pairs.view_of()) {
+        .Ok(m) => m
+        .Err(code) => return .Err(code)
+    }
+    history.begin(owner_id, tick, plan.heading_history, prior.epoch == 0u32)
+
+    let best = ScheduleRanked.new()
+    let retained = ScheduleRanked.new()
+    let fixed: u64 = 0u64
+    let eligible: u64 = 0u64
+    let matched: u64 = 0u64
+
+    for ai in 0u64..actors.len() {
+        let actor = actors[ai]
+        let mate: Option<str> = if mates.get_view(actor) is .Some(m) { .Some(m.to_owned()) } else { .None }
+        if mate is .Some(m) {
+            if pe_codec.cmp_str_bytes(m, actor) is .Less { continue }
+        }
+        let already = str_vec_contains(prior.active.view_of(), actor)
+        if mate is .Some(m) {
+            if slots < 2u64 || exchanges < 2u64 { return .Err(76i32) }
+            if already != str_vec_contains(prior.active.view_of(), m) { return .Err(78i32) }
+        }
+        let actor_kept = str_vec_contains(keep.view_of(), actor)
+        let mate_kept = match mate { .Some(m) => str_vec_contains(keep.view_of(), m), .None => false }
+        let pinned = actor_kept || mate_kept
+        let size: u64 = if mate.is_some() { 2u64 } else { 1u64 }
+        let score: f32 = if pinned {
+            fixed += size
+            matched += (if actor_kept { 1u64 } else { 0u64 }) + (if mate_kept { 1u64 } else { 0u64 })
+            -1.0f32
+        } else {
+            let .Some(pose_a) = actor_pose(actor, physics, poses) else { return .Err(75i32) }
+            history.observe(actor, pose_a)
+            let d = len_sq3(sub3(pose_a.translation.to_array(), focus))
+            if mate is .Some(m) {
+                let .Some(pose_m) = actor_pose(m, physics, poses) else { return .Err(75i32) }
+                history.observe(m, pose_m)
+                let dm = len_sq3(sub3(pose_m.translation.to_array(), focus))
+                if dm < d { d = dm }
+            }
+            if !already && radius > 0.0f32 && d > radius * radius { continue }
+            pe_math.f32_max(sqrt_f32(d) - (if already { margin } else { 0.0f32 }), 0.0f32)
+        }
+        let unit = ScheduleUnit { first: actor.clone(), second: clone_opt_str(mate), cost: score }
+        if radius <= 0.0f32 || score <= radius {
+            eligible += size
+            best.visit(unit.clone_unit(), slots)
+        }
+        if already {
+            retained.visit(move unit, MAX_ATTENTION_SLOTS)
+        }
+    }
+    if fixed > slots || matched != keep.len() { return .Err(77i32) }
+
+    let wanted = best.pack(slots)
+    let next = ScheduleWindow {
+        active: Vec.new<str>(),
+        entering: Vec.new<str>(),
+        leaving: Vec.new<str>(),
+        epoch: sat_add_u32(prior.epoch, 1u32),
+        start: tick,
+        fade: plan.fade,
+    }
+    if prior.epoch == 0u32 {
+        next.active = move wanted
+    } else {
+        let ri = retained.units.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let u = retained.units[ri]
+            if next.leaving.len() + u.len() <= exchanges && !str_vec_contains(wanted.view_of(), u.first) {
+                u.append(mut next.leaving)
+            } else {
+                u.append(mut next.active)
+            }
+        }
+        for bi in 0u64..best.units.len() {
+            let u = best.units[bi]
+            if !str_vec_contains(wanted.view_of(), u.first) || str_vec_contains(next.active.view_of(), u.first) {
+                continue
+            }
+            if next.active.len() + u.len() <= slots && next.entering.len() + u.len() <= exchanges {
+                u.append(mut next.active)
+                u.append(mut next.entering)
+            }
+        }
+    }
+    plan.eligible = eligible.to_u32()
+    next.store(mut plan)
+    plan.focus = focus
+    plan.population = actors.len().to_u32()
+    .Ok(move next)
+}

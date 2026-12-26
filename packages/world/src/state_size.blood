@@ -1,0 +1,65 @@
+/// Size checks on saved game state and audio JSON matching `crates/world/src/state_size.rs`.
+namespace world
+
+pub fn check_object_json(name: str, json_text: str) -> Result<(), str> {
+    let val = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => return .Err("state must be valid JSON")
+    }
+    match val {
+        .Object { .. } => .Ok(())
+        _ => .Err(name.clone())
+    }
+}
+
+pub fn check_state_size(name: str, json_text: str, kib: u64) -> Result<(), str> {
+    let val = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => return .Err("state must be valid JSON")
+    }
+    match val {
+        .Object { .. } => {}
+        _ => return .Err("state must be an object")
+    }
+    let canonical = pe_codec.canonicalize_json(json_text) catch {
+        std.json.Bad { .. } => return .Err("state must be valid JSON")
+    }
+    let limit: u64 = kib * 1024u64
+    if canonical.len() <= limit {
+        .Ok(())
+    } else {
+        .Err(name.clone())
+    }
+}
+
+pub fn check_state_for_budgets(name: str, json_text: str, web_kib: u64, budgets: ResolvedBudgets) -> Result<(), str> {
+    if budgets.simulation.is_unconstrained() {
+        check_object_json(name, json_text)
+    } else {
+        let kib = web_kib * budgets.simulation.vm_scale().to_u64()
+        check_state_size(name, json_text, kib)
+    }
+}
+
+pub fn check_audio_size(json_text: str) -> Result<(), str> {
+    let val = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => return .Err("play.audio must be valid JSON")
+    }
+    let has_graphs: bool = false
+    match val {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == "graphs" { has_graphs = true }
+            }
+        }
+        _ => return .Err("play.audio must be an object")
+    }
+    let kib: u64 = if has_graphs { 128u64 } else { 32u64 }
+    check_state_size("play.audio", json_text, kib)
+}
+
+pub fn check_audio_for_budgets(json_text: str, budgets: ResolvedBudgets) -> Result<(), str> {
+    if budgets.simulation.is_unconstrained() {
+        check_object_json("play.audio", json_text)
+    } else {
+        check_audio_size(json_text)
+    }
+}

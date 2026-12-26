@@ -1,0 +1,575 @@
+/// Pure-Venom `@deterministic` port of `examples/programs/low-signal.game.psy` + `examples/low-signal/game.json`.
+///
+/// First-person corridor stealth & flashlight survival horror: `walk_step` locomotion + sneak,
+/// battery-limited high-beam flashlight (`boost`), wraith sight/hearing/memory perception AI
+/// (`listen`/`recall`/`investigate`/`pursue`/`retreat`), 18-tick beam banishment (`banish = 274`),
+/// two circuit breakers (`fuse0`, `fuse1`), flickering bulbs (`bulb0..bulb5`), and flood door escape.
+namespace pe_examples
+
+pub const LOW_SIGNAL_STATE_SCHEMA: str = "low_signal.state.v1:links,energy,banish,stage,contact,shock,door,z,soundAt,notice,seen,heard,repelled,pos,wraith,motion"
+
+@derive(Copy, Eq, Show)
+pub struct LowSignalInput {
+    pub move_x: f64
+    pub move_y: f64
+    pub look_x: f64
+    pub look_y: f64
+    pub use_btn: bool
+    pub boost: bool
+    pub quiet: bool
+}
+
+@deterministic
+pub fn LowSignalInput.default() -> LowSignalInput {
+    LowSignalInput {
+        move_x: 0.0
+        move_y: 0.0
+        look_x: 0.0
+        look_y: 0.0
+        use_btn: false
+        boost: false
+        quiet: false
+    }
+}
+
+/// Canonical persistent simulation state for `LowSignalGame`.
+pub struct LowSignalState {
+    pub links: i32
+    pub energy: f64
+    pub banish: i32
+    pub stage: str
+    pub contact: i32
+    pub shock: i32
+    pub door: i32
+    pub z: f64
+    pub distance: f64
+    pub sound_at: i32
+    pub notice: i32
+    pub seen: i32
+    pub heard: i32
+    pub repelled: i32
+    pub player_pos: Vec3
+    pub wraith_pos: Vec3
+    pub wraith_rot: Quat
+    pub gate_y: f32
+    pub prey_pos: Vec3
+    pub prey_ttl: i32
+    pub heard_pos: Vec3
+    pub heard_ttl: i32
+    pub motion: WalkMotion
+    pub camera: CameraOut
+    pub input: LowSignalInput
+    pub use_route_input: bool
+}
+
+pub fn LowSignalState.default() -> LowSignalState {
+    LowSignalState {
+        links: 0i32
+        energy: 1.0
+        banish: 0i32
+        stage: "listen"
+        contact: 0i32
+        shock: 0i32
+        door: 0i32
+        z: 10.8
+        distance: 15.6
+        sound_at: -120i32
+        notice: 0i32
+        seen: 0i32
+        heard: 0i32
+        repelled: 0i32
+        player_pos: Vec3.new(0.0f32, 0.86f32, 10.8f32)
+        wraith_pos: Vec3.new(0.13f32, 0.015f32, -4.8f32)
+        wraith_rot: Quat.IDENTITY
+        gate_y: 0.0f32
+        prey_pos: Vec3.ZERO
+        prey_ttl: 0i32
+        heard_pos: Vec3.ZERO
+        heard_ttl: 0i32
+        motion: WalkMotion.default()
+        camera: CameraOut.default()
+        input: LowSignalInput.default()
+        use_route_input: false
+    }
+}
+
+pub fn LowSignalState.clone_ls(s: LowSignalState) -> LowSignalState {
+    LowSignalState {
+        links: s.links
+        energy: s.energy
+        banish: s.banish
+        stage: s.stage.clone()
+        contact: s.contact
+        shock: s.shock
+        door: s.door
+        z: s.z
+        distance: s.distance
+        sound_at: s.sound_at
+        notice: s.notice
+        seen: s.seen
+        heard: s.heard
+        repelled: s.repelled
+        player_pos: s.player_pos
+        wraith_pos: s.wraith_pos
+        wraith_rot: s.wraith_rot
+        gate_y: s.gate_y
+        prey_pos: s.prey_pos
+        prey_ttl: s.prey_ttl
+        heard_pos: s.heard_pos
+        heard_ttl: s.heard_ttl
+        motion: s.motion.clone_wm()
+        camera: s.camera
+        input: s.input
+        use_route_input: s.use_route_input
+    }
+}
+
+/// Pure-Venom `world.GameplayModule` implementing `Low Signal`.
+pub struct LowSignalGame {
+    pub state: LowSignalState
+    pub revision: u32
+    pub layout_schema: str
+}
+
+pub fn LowSignalGame.new() -> LowSignalGame {
+    LowSignalGame {
+        state: LowSignalState.default()
+        revision: 1u32
+        layout_schema: LOW_SIGNAL_STATE_SCHEMA
+    }
+}
+
+pub fn LowSignalGame.with_revision(rev: u32, schema: str) -> LowSignalGame {
+    LowSignalGame {
+        state: LowSignalState.default()
+        revision: rev
+        layout_schema: schema.clone()
+    }
+}
+
+impl world.GameplayModule for LowSignalGame {
+    fn abi_tag(m: LowSignalGame) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new(
+            "low-signal.game.venom",
+            m.layout_schema,
+            world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+        )
+    }
+
+    fn module_id(_m: LowSignalGame) -> str { "low-signal.game.venom" }
+
+    fn clone_module(m: LowSignalGame) -> LowSignalGame {
+        LowSignalGame {
+            state: m.state.clone_ls()
+            revision: m.revision
+            layout_schema: m.layout_schema.clone()
+        }
+    }
+
+    fn snapshot_state_json(m: LowSignalGame) -> str {
+        let s = m.state
+        let jb = world.JsonBuf.with_capacity(768u64)
+        jb.push_raw("{\"links\":")
+        jb.push_i64(s.links.to_i64())
+        jb.push_raw(",\"energy\":")
+        jb.push_f64(s.energy)
+        jb.push_raw(",\"banish\":")
+        jb.push_i64(s.banish.to_i64())
+        jb.push_raw(",\"stage\":")
+        jb.push_str(s.stage)
+        jb.push_raw(",\"contact\":")
+        jb.push_i64(s.contact.to_i64())
+        jb.push_raw(",\"shock\":")
+        jb.push_i64(s.shock.to_i64())
+        jb.push_raw(",\"door\":")
+        jb.push_i64(s.door.to_i64())
+        jb.push_raw(",\"z\":")
+        jb.push_f64(s.z)
+        jb.push_raw(",\"distance\":")
+        jb.push_f64(s.distance)
+        jb.push_raw(",\"soundAt\":")
+        jb.push_i64(s.sound_at.to_i64())
+        jb.push_raw(",\"notice\":")
+        jb.push_i64(s.notice.to_i64())
+        jb.push_raw(",\"seen\":")
+        jb.push_i64(s.seen.to_i64())
+        jb.push_raw(",\"heard\":")
+        jb.push_i64(s.heard.to_i64())
+        jb.push_raw(",\"repelled\":")
+        jb.push_i64(s.repelled.to_i64())
+        jb.push_raw(",\"pos\":")
+        push_vec3_json(mut jb, s.player_pos)
+        jb.push_raw(",\"wraith\":")
+        push_vec3_json(mut jb, s.wraith_pos)
+        jb.push_raw(",\"gateY\":")
+        jb.push_f32(s.gate_y)
+        jb.push_raw(",\"prey\":")
+        push_vec3_json(mut jb, s.prey_pos)
+        jb.push_raw(",\"preyTtl\":")
+        jb.push_i64(s.prey_ttl.to_i64())
+        jb.push_raw(",\"heardPos\":")
+        push_vec3_json(mut jb, s.heard_pos)
+        jb.push_raw(",\"heardTtl\":")
+        jb.push_i64(s.heard_ttl.to_i64())
+        jb.push_raw(",\"motion\":")
+        s.motion.append_json(mut jb)
+        jb.push_raw(",\"camera\":")
+        push_camera_json(mut jb, s.camera)
+        jb.push_raw(",\"in\":{\"mx\":")
+        jb.push_f64(s.input.move_x)
+        jb.push_raw(",\"my\":")
+        jb.push_f64(s.input.move_y)
+        jb.push_raw(",\"lx\":")
+        jb.push_f64(s.input.look_x)
+        jb.push_raw(",\"ly\":")
+        jb.push_f64(s.input.look_y)
+        jb.push_raw(",\"use\":")
+        jb.push_bool(s.input.use_btn)
+        jb.push_raw(",\"boost\":")
+        jb.push_bool(s.input.boost)
+        jb.push_raw(",\"quiet\":")
+        jb.push_bool(s.input.quiet)
+        jb.push_raw(",\"route\":")
+        jb.push_bool(s.use_route_input)
+        jb.push_raw("}}")
+        jb.into_str()
+    }
+
+    fn restore_state_json(mut m: LowSignalGame, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid LowSignalState JSON" })
+        }
+        let next = LowSignalState.default()
+        next.links = j_i64(v, "links", 0i64).to_i32()
+        next.energy = j_f64(v, "energy", 1.0)
+        next.banish = j_i64(v, "banish", 0i64).to_i32()
+        next.stage = j_str(v, "stage", "listen")
+        next.contact = j_i64(v, "contact", 0i64).to_i32()
+        next.shock = j_i64(v, "shock", 0i64).to_i32()
+        next.door = j_i64(v, "door", 0i64).to_i32()
+        next.z = j_f64(v, "z", 10.8)
+        next.distance = j_f64(v, "distance", 15.6)
+        next.sound_at = j_i64(v, "soundAt", -120i64).to_i32()
+        next.notice = j_i64(v, "notice", 0i64).to_i32()
+        next.seen = j_i64(v, "seen", 0i64).to_i32()
+        next.heard = j_i64(v, "heard", 0i64).to_i32()
+        next.repelled = j_i64(v, "repelled", 0i64).to_i32()
+        next.player_pos = j_vec3(v, "pos", Vec3.new(0.0f32, 0.86f32, 10.8f32))
+        next.wraith_pos = j_vec3(v, "wraith", Vec3.new(0.13f32, 0.015f32, -4.8f32))
+        next.gate_y = j_f64(v, "gateY", 0.0).to_f32()
+        next.prey_pos = j_vec3(v, "prey", Vec3.ZERO)
+        next.prey_ttl = j_i64(v, "preyTtl", 0i64).to_i32()
+        next.heard_pos = j_vec3(v, "heardPos", Vec3.ZERO)
+        next.heard_ttl = j_i64(v, "heardTtl", 0i64).to_i32()
+        if v.get_view("motion") is .Some(mv) {
+            next.motion = WalkMotion.from_json(mv)
+        }
+        if v.get_view("in") is .Some(iv) {
+            next.input.move_x = j_f64(iv, "mx", 0.0)
+            next.input.move_y = j_f64(iv, "my", 0.0)
+            next.input.look_x = j_f64(iv, "lx", 0.0)
+            next.input.look_y = j_f64(iv, "ly", 0.0)
+            next.input.use_btn = j_bool(iv, "use", false)
+            next.input.boost = j_bool(iv, "boost", false)
+            next.input.quiet = j_bool(iv, "quiet", false)
+            next.use_route_input = j_bool(iv, "route", false)
+        }
+        m.state = move next
+        .Ok(())
+    }
+
+    fn on_world_timer(mut m: LowSignalGame, mut ctx: world.HookCtx, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(2u64)?
+        if is_route_input_timer(timer.key) {
+            let v = std.json.Value.parse(timer.data_json) catch {
+                std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid low-signal input JSON" })
+            }
+            m.state.use_route_input = true
+            m.state.input.move_x = j_f64(v, "moveX", 0.0)
+            m.state.input.move_y = j_f64(v, "moveY", 0.0)
+            m.state.input.look_x = j_f64(v, "lookX", 0.0)
+            m.state.input.look_y = j_f64(v, "lookY", 0.0)
+            m.state.input.use_btn = j_bool(v, "use", false)
+            m.state.input.boost = j_bool(v, "boost", false)
+            m.state.input.quiet = j_bool(v, "quiet", false)
+        }
+        .Ok(())
+    }
+
+    fn on_world_message(mut _m: LowSignalGame, mut ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(1u64)
+    }
+
+    /// 1:1 pure-Venom port of `examples/programs/low-signal.game.psy::step`.
+    fn step(mut m: LowSignalGame, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(14u64)?
+        let tick = ctx.view.tick
+        let dt = ctx.view.dt
+        let _noise = tick_noise(ctx.view.seed, tick)
+
+        let move_x: f64 = if m.state.use_route_input { m.state.input.move_x } else { ctx.view.controls.move_x.to_f64() }
+        let move_y: f64 = if m.state.use_route_input { m.state.input.move_y } else { ctx.view.controls.move_y.to_f64() }
+        let look_x: f64 = if m.state.use_route_input { m.state.input.look_x } else { 0.0 }
+        let look_y: f64 = if m.state.use_route_input { m.state.input.look_y } else { 0.0 }
+        let use_in: bool = if m.state.use_route_input { m.state.input.use_btn } else { ctx.view.controls.record }
+        let boost_in: bool = if m.state.use_route_input { m.state.input.boost } else { false }
+        let quiet_in: bool = if m.state.use_route_input { m.state.input.quiet } else { false }
+
+        let link = m.state.links
+        let goal = if link == 0i32 {
+            Vec3.new(1.79f32, 1.97f32, 4.0f32)
+        } else if link == 1i32 {
+            Vec3.new(-1.79f32, 1.97f32, -6.0f32)
+        } else {
+            Vec3.new(0.0f32, 1.8f32, -16.1f32)
+        }
+
+        let p = m.state.player_pos
+        let a = m.state.wraith_pos
+        let range = (goal.xz - p.xz).length().to_f64()
+        let near = range < (if link < 2i32 { 2.65 } else { 2.46 })
+
+        let opts = WalkOptions {
+            height: 0.86
+            eye_height: 1.62
+            look_speed: 2.25
+            speed: if quiet_in { 1.78 } else { 3.84 }
+            response: 19.0
+            stride: 1.77
+            sway: 0.012
+            fov: 66.0
+            face_motion: false
+            locked: m.state.door > 0i32
+            distance: 0.0
+            pivot: 1.22
+            lift: 0.72
+            shoulder: 0.0
+            jump: 0.0
+            has_camera_arm: false
+        }
+        let w = walk_step(
+            mut m.state.motion,
+            p,
+            true,
+            WalkInput { move_x, move_y, look_x, look_y },
+            tick,
+            dt,
+            opts,
+        )
+        // Corridor wall bounds (`x in [-1.85, 1.85]`, `z in [-16.2, 12.2]`)
+        m.state.player_pos = Vec3.new(
+            clamp32(w.next_pos.x, -1.85f32, 1.85f32),
+            w.next_pos.y,
+            clamp32(w.next_pos.z, -16.2f32, 12.2f32),
+        )
+        let cur_p = m.state.player_pos
+
+        let eye = w.camera.eye
+        let dir = w.forward
+        let to_wraith_xz: Vec2 = a.xz - cur_p.xz
+        let d = to_wraith_xz.length().to_f64()
+        let aiming_dot = (to_wraith_xz.x.to_f64() * dir.x.to_f64() + to_wraith_xz.y.to_f64() * dir.z.to_f64()) / max64(0.01, d)
+        let aiming = aiming_dot > 0.81
+        let boost = boost_in && m.state.energy > 0.006 && m.state.door == 0i32
+        let e_rate = if boost { -0.325 } else if boost_in { 0.0 } else { 0.229 }
+        m.state.energy = clamp64(m.state.energy + dt * e_rate, 0.0, 1.0)
+
+        let lamp_pos = Vec3.new(
+            (eye.x.to_f64() + 0.17 * std.f64.cos(m.state.motion.yaw)).to_f32(),
+            (eye.y.to_f64() - 0.183).to_f32(),
+            (eye.z.to_f64() + 0.17 * std.f64.sin(m.state.motion.yaw)).to_f32(),
+        )
+        ctx.change_actor_translation("player", vec3_to_arr(cur_p))
+        ctx.change_actor_translation("lamp", vec3_to_arr(lamp_pos))
+
+        // Footstep sound emission -> wraith hearing sensor (`hearing = 19.0`)
+        if w.footstep && !quiet_in && d <= 19.0 {
+            m.state.heard_pos = cur_p
+            m.state.heard_ttl = 12i32
+        }
+
+        // Breaker switches & flood gate activation
+        if near && use_in && m.state.door == 0i32 {
+            if link < 2i32 {
+                m.state.links += 1i32
+                ctx.sound("player", "power", 1.0f32, 0.7f32)
+                if d <= 19.0 {
+                    m.state.heard_pos = cur_p
+                    m.state.heard_ttl = 24i32
+                }
+                ctx.event("breaker", "{\"index\":${link}}")
+                m.state.notice = 38i32
+            } else {
+                ctx.sound("player", "ring", 1.0f32, 0.7f32)
+                m.state.door = 1i32
+                ctx.event("escape", "{\"links\":${m.state.links}}")
+            }
+        }
+
+        // Wraith perception & memory TTL decay (`range = 10.2`, `decideEvery = 6`, `ttl = 175`)
+        if m.state.banish > 0i32 { m.state.banish -= 1i32 }
+        if m.state.shock > 0i32 { m.state.shock -= 1i32 }
+        if m.state.notice > 0i32 { m.state.notice -= 1i32 }
+        if m.state.prey_ttl > 0i32 { m.state.prey_ttl -= 1i32 }
+        if m.state.heard_ttl > 0i32 { m.state.heard_ttl -= 1i32 }
+
+        let visible = d <= 10.2
+        let has_noise = m.state.heard_ttl > 0i32
+        let has_memory = m.state.prey_ttl > 0i32
+        let has_tracking = visible || has_noise || has_memory
+        let tracking = if visible {
+            cur_p
+        } else if has_noise {
+            m.state.heard_pos
+        } else {
+            m.state.prey_pos
+        }
+
+        if tick % 6u32 == 0u32 {
+            if visible { m.state.seen += 1i32 }
+            if has_noise { m.state.heard += 1i32 }
+            let hiding = m.state.banish > 0i32 || m.state.door > 0i32
+            m.state.stage = if hiding {
+                "retreat"
+            } else if visible {
+                "pursue"
+            } else if has_noise {
+                "investigate"
+            } else if has_memory {
+                "recall"
+            } else {
+                "listen"
+            }
+            if visible || has_noise {
+                m.state.prey_pos = tracking
+                m.state.prey_ttl = 175i32
+            }
+        }
+
+        // Flashlight beam banish accumulation (`18` ticks -> `banish = 274`)
+        if m.state.door == 0i32 && boost && aiming && d < 8.2 && m.state.banish == 0i32 {
+            m.state.contact += 1i32
+            if m.state.contact == 18i32 {
+                m.state.banish = 274i32
+                m.state.contact = 0i32
+                m.state.shock = 16i32
+                m.state.repelled += 1i32
+                ctx.event("drivenOff", "{\"repelled\":${m.state.repelled}}")
+                ctx.sound("wraith", "fear", 0.78f32, 0.7f32)
+            }
+        } else {
+            m.state.contact = if m.state.contact > 0i32 { m.state.contact - 1i32 } else { 0i32 }
+        }
+
+        // Wraith pursuit movement
+        let wx = a.x.to_f64()
+        let wz = a.z.to_f64()
+        if m.state.banish == 0i32 && has_tracking && m.state.door == 0i32 {
+            let vx = tracking.x.to_f64() - wx
+            let vz = tracking.z.to_f64() - wz
+            let span = std.f64.sqrt(vx * vx + vz * vz)
+            if span > 0.18 {
+                let speed = if visible { 1.83 } else { 1.02 }
+                wx = wx + vx * dt * speed / span
+                wz = wz + vz * dt * speed / span
+                let angle = std.f64.atan2(vx, vz)
+                m.state.wraith_rot = Quat.new(0.0f32, std.f64.sin(angle * 0.5).to_f32(), 0.0f32, std.f64.cos(angle * 0.5).to_f32())
+            }
+        }
+
+        let banish_lift = if m.state.banish > 243i32 { (m.state.banish - 243i32).to_f64() * 0.017 } else { 0.0 }
+        m.state.wraith_pos = Vec3.new(wx.to_f32(), (0.018 + banish_lift).to_f32(), wz.to_f32())
+        ctx.change_actor_translation("wraith", vec3_to_arr(m.state.wraith_pos))
+
+        let post_d = (m.state.wraith_pos.xz - cur_p.xz).length().to_f64()
+        m.state.z = cur_p.z.to_f64()
+        m.state.distance = post_d
+
+        if m.state.door == 0i32 && m.state.banish == 0i32 && post_d < 6.42 && (tick.to_i32() - m.state.sound_at) > 146i32 {
+            ctx.sound("wraith", "fear", 1.0f32, 0.7f32)
+            m.state.sound_at = tick.to_i32()
+        }
+
+        // Flood gate opening or wraith catch
+        if m.state.door > 0i32 {
+            m.state.door += 1i32
+            m.state.gate_y = min64(3.2, m.state.door.to_f64() * 0.048).to_f32()
+            ctx.change_actor_translation("gate", [0.0f32, m.state.gate_y, -16.54f32])
+            if m.state.door == 64i32 {
+                ctx.finish(true, "You got the flood door open. Outside, the radio picks up a voice.")
+            }
+        } else if m.state.banish == 0i32 && post_d < 0.89 {
+            ctx.finish(false, "It found you. Hold the beam on it before it reaches you. Move quietly to draw less attention.")
+        }
+
+        m.state.camera = w.camera
+        let task = if m.state.door > 0i32 {
+            "Evacuating"
+        } else if m.state.notice > 0i32 {
+            "Circuit restored"
+        } else if m.state.links < 2i32 {
+            "Reset both breakers"
+        } else {
+            "Open the flood door"
+        }
+        let sig_pct = js_round_i64(m.state.energy * 100.0)
+        let range_i = js_round_i64(range)
+        ctx.set_ui("{\"task\":\"${task}\",\"stage\":\"${m.state.stage}\",\"links\":${m.state.links},\"signal\":${sig_pct},\"distance\":${range_i}}")
+        .Ok(())
+    }
+
+    fn on_behavior_spawn(mut _m: LowSignalGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: LowSignalGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: LowSignalGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: LowSignalGame, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: LowSignalGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: LowSignalGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: LowSignalGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+pub fn low_signal_build_arcade(route: str) -> Result<world.Arcade, str> {
+    let cfg = world.PhysicsConfig.default()
+    let phys = world.Physics.new(move cfg)?
+    let sdk = world.SdkStore.new("main")
+
+    sdk.register_actor(make_sdk_actor("player", Vec3.new(0.0f32, 0.86f32, 10.8f32)))
+    sdk.register_actor(make_sdk_actor("lamp", Vec3.new(0.22f32, 1.42f32, 10.6f32)))
+    sdk.register_actor(make_sdk_actor("wraith", Vec3.new(0.13f32, 0.015f32, -4.8f32)))
+    sdk.register_actor(make_sdk_actor("gate", Vec3.new(0.0f32, 0.0f32, -16.54f32)))
+
+    if route == "encounter" {
+        schedule_route_input(mut sdk, 1u32, "{\"moveY\":1}")
+    } else if route == "flood" || route == "soak_300" {
+        schedule_route_input(mut sdk, 1u32, "{\"moveY\":1}")
+        schedule_route_input(mut sdk, 106u32, "{\"moveY\":1,\"use\":1}")
+        schedule_route_input(mut sdk, 121u32, "{\"moveY\":1}")
+        schedule_route_input(mut sdk, 137u32, "{\"moveY\":1,\"boost\":1}")
+        schedule_route_input(mut sdk, 195u32, "{\"moveY\":1}")
+        schedule_route_input(mut sdk, 265u32, "{\"moveY\":1,\"use\":1}")
+        schedule_route_input(mut sdk, 299u32, "{\"moveY\":1}")
+        schedule_route_input(mut sdk, 410u32, "{\"moveY\":1,\"use\":1}")
+    }
+
+    let init_state = LowSignalGame.new().snapshot_state_json()
+    .Ok(world.Arcade {
+        physics: move phys
+        terrain: world.Terrain.default()
+        water_y: -0.6f32
+        sdk: move sdk
+        previous: pe_codec.SortedMap.new<world.Presentation>()
+        locals: pe_codec.SortedMap.new<world.Transform>()
+        state_json: init_state
+        ui_json: "null"
+        controls: world.ControlsState.default()
+        params: world.ParamStore.new()
+        plugins: world.WorldPlugins.new()
+        telemetry: world.BudgetTelemetry.default()
+        last_steps_used: 0u64
+    })
+}
+
+pub fn low_signal_new_run(route: str) -> Result<world.Run<LowSignalGame>, str> {
+    let arc = low_signal_build_arcade(route)?
+    let sim = world.SimState.new(move arc, 1u32, 36000u32, 0u8)
+    world.Run.new(move sim, LowSignalGame.new(), "low-signal:${route}")
+}

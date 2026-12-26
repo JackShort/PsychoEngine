@@ -1,5 +1,5 @@
 // Spot light profiles against their source data. Three spots point down
-// 4.46 m above a white floor (light-profile.psy). Each floor point is read
+// 4.46 m above a white floor (light-profile.venom). Each floor point is read
 // with profiles on and off: the ratio cancels distance, cosine, the cone
 // and the floor, and leaves the profile's value towards that point. Divided
 // by the ratio straight below, it must follow the IES file's intensity,

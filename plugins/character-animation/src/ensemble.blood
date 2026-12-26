@@ -1,0 +1,366 @@
+/// Shared normalized clip clocks and marker choreography for 2–512 participating `Role` actors.
+/// 1:1 port of `plugins/character-animation/src/ensemble.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+@deterministic
+priv fn ensemble_endpoint(
+    actor: str,
+    owner: str,
+    offset: [f32; 4],
+    q: [f32; 4],
+    roles: pe_codec.SortedMap<RoleComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> Option<ActorPose> {
+    let .Some(anchor) = actor_pose(owner, physics, poses) else { return .None }
+    if roles.get_view(actor) is .Some(role) {
+        let sock_pos = anchor.world_point(role.socket)
+        anchor.translation = pe_math.Vec3.from_array(sock_pos)
+        anchor.rotation = anchor.rotation.mul_quat(norm_quat(role.socket_orientation)).normalize()
+    }
+    let final_pos = anchor.world_point(xyz(offset))
+    anchor.translation = pe_math.Vec3.from_array(final_pos)
+    anchor.rotation = anchor.rotation.mul_quat(norm_quat(q)).normalize()
+    .Some(anchor)
+}
+
+@deterministic
+priv fn marker_mask_bits(mask: f32, extra: f32) -> u64 {
+    let lo: u64 = if std.f32.is_finite(mask) && mask >= 0.0f32 { mask.to_u64() } else { 0u64 }
+    let hi: u64 = if std.f32.is_finite(extra) && extra >= 0.0f32 { extra.to_u64() << 32u64 } else { 0u64 }
+    lo | hi
+}
+
+@deterministic
+priv fn ensemble_preflight(
+    group_id: str,
+    ens: EnsembleComponent,
+    roles: pe_codec.SortedMap<RoleComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> u32 {
+    let n = ens.count.to_u64()
+    if n < 2u64 || n > MAX_ENSEMBLE_PARTICIPANTS { return 1u32 }
+    let span = ens.duration.to_f32()
+    let lead = false
+    for i in 0u64..n {
+        if i >= ens.people.len() { return 2u32 }
+        let .Some(a) = ens.people[i] else { return 2u32 }
+        if i >= ens.anchors.len() { return 3u32 }
+        let .Some(owner) = ens.anchors[i] else { return 3u32 }
+        for prev in 0u64..i {
+            if ens.people[prev] is .Some(pa) && pa == a { return 2u32 }
+        }
+        let role_ok = match roles.get_view(a) {
+            .Some(r) => match r.group { .Some(g) => g == group_id, .None => false }
+            .None => false
+        }
+        if !role_ok { return 2u32 }
+        let .Some(p) = actor_pose(a, physics, poses) else { return 2u32 }
+        let offset = if i < ens.offsets.len() { ens.offsets[i] } else { ZERO_V4 }
+        let rotation = if i < ens.rotations.len() { ens.rotations[i] } else { IDENTITY }
+        let .Some(q) = ensemble_endpoint(a, owner, offset, rotation, roles, physics, poses) else { return 3u32 }
+        let win = if i < ens.windows.len() { ens.windows[i] } else { ZERO_V4 }
+        let from_t = win[0u64]; let to_t = win[1u64]; let in_t = win[2u64]; let out_t = win[3u64]
+        let clip = if i < ens.clips.len() { ens.clips[i] } else { 0u32 }
+        let secs = if i < ens.seconds.len() { ens.seconds[i] } else { 0.0f32 }
+        if clip == 0u32 || secs <= 0.0f32 || from_t < 0.0f32 || to_t <= from_t || to_t > span
+            || in_t < 0.0f32 || out_t < 0.0f32 || in_t + out_t > to_t - from_t
+        {
+            return 4u32
+        }
+        if owner == a {
+            lead = true
+            continue
+        }
+        let movement = length3(sub3(p.translation.to_array(), q.translation.to_array()))
+        let r = qmul(qinv(q.rotation.to_array()), p.rotation.to_array())
+        let yaw = signed_angle_2d(
+            [0.0f32, 1.0f32],
+            [
+                2.0f32 * (r[0u64] * r[2u64] + r[3u64] * r[1u64]),
+                1.0f32 - 2.0f32 * (r[0u64] * r[0u64] + r[1u64] * r[1u64]),
+            ],
+        )
+        if movement > ens.limits[0u64] || std.f32.abs(yaw) > ens.limits[1u64] { return 5u32 }
+    }
+    for j in 0u64..ens.markers.len() {
+        let mk = ens.markers[j]
+        let at = mk[0u64]; let name_v = mk[1u64]; let mask = mk[2u64]; let extra = mk[3u64]
+        if name_v == 0.0f32 { continue }
+        let bits = marker_mask_bits(mask, extra)
+        let mask_ok = bits >= 1u64 && (n >= 64u64 || bits < (1u64 << n))
+        let dup = for prev in 0u64..j {
+            if ens.markers[prev][1u64] == name_v { break true }
+        } else { false }
+        if at < 0.0f32 || at > span || !mask_ok || dup { return 6u32 }
+    }
+    if !lead && ens.anchors.len() >= n && ens.people.len() >= n {
+        let all_in = for i in 0u64..n {
+            let found = for k in 0u64..n {
+                if ens.anchors[i] == ens.people[k] { break true }
+            } else { false }
+            if !found { break false }
+        } else { true }
+        if all_in { return 7u32 }
+    }
+    0u32
+}
+
+@deterministic
+priv fn ensemble_gain(t: f32, w: [f32; 4]) -> f32 {
+    let a = w[0u64]; let b = w[1u64]; let start = w[2u64]; let end = w[3u64]
+    if t < a || t >= b { return 0.0f32 }
+    let attack = if start <= 0.0f32 { 1.0f32 } else { smooth((t - a) / start) }
+    let decay = if end <= 0.0f32 { 1.0f32 } else { smooth((b - t) / end) }
+    pe_math.f32_min(attack, decay)
+}
+
+/// Advance all active `Ensemble` groups during `PostPhysics`.
+@deterministic
+pub fn ensemble_update(
+    tick: u32,
+    mut ensembles: pe_codec.SortedMap<EnsembleComponent>,
+    mut roles: pe_codec.SortedMap<RoleComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    let keys = ensembles.keys_cloned()
+    for ki in 0u64..keys.len() {
+        let group_id = keys[ki]
+        let .Some(ens) = ensembles.remove(group_id) else { continue }
+        if ens.status == 0u32 {
+            let _ = ensembles.insert(group_id.clone(), move ens)
+            continue
+        }
+        let count = if ens.count.to_u64() < MAX_ENSEMBLE_PARTICIPANTS { ens.count.to_u64() } else { MAX_ENSEMBLE_PARTICIPANTS }
+        if ens.status == 3u32 || ens.status == 4u32 {
+            for i in 0u64..count {
+                if i < ens.people.len() {
+                    if ens.people[i] is .Some(a) {
+                        if roles.remove(a) is .Some(role) {
+                            if role.raised != 0u32 { role.raised = 0u32 }
+                            let _ = roles.insert(a.clone(), move role)
+                        }
+                    }
+                }
+            }
+            let _ = ensembles.insert(group_id.clone(), move ens)
+            continue
+        }
+        if ens.seen.len() < count {
+            ens.seen.reserve(count - ens.seen.len())
+            while ens.seen.len() < count { ens.seen.push(0u32) }
+        }
+        if ens.held.len() < count {
+            ens.held.reserve(count - ens.held.len())
+            while ens.held.len() < count { ens.held.push(0.0f32) }
+        }
+        let words_per_actor = (ens.markers.len() + 63u64) / 64u64
+        let need_words = count * words_per_actor
+        if words_per_actor > 0u64 && ens.seen_words.len() < need_words {
+            ens.seen_words.reserve(need_words - ens.seen_words.len())
+            while ens.seen_words.len() < need_words { ens.seen_words.push(0u64) }
+            for i in 0u64..count {
+                ens.seen_words[i * words_per_actor] = ens.seen_words[i * words_per_actor] | ens.seen[i].to_u64()
+            }
+        }
+        let duration = (if ens.duration < 1u32 { 1u32 } else { ens.duration }).to_f32()
+        let now = pe_math.f32_min(ens.cursor, duration)
+        let first = ens.seed == tick
+        let delay = sat_sub_u32(tick, ens.interrupt_tick).to_f32()
+        let stopping = ens.status == 2u32
+        let active = false
+
+        for i in 0u64..count {
+            if i >= ens.people.len() {
+                let _ = ensembles.insert(group_id.clone(), move ens)
+                fail anim_err("ensemble ${group_id}: missing participant ${i}")
+            }
+            let .Some(a_raw) = ens.people[i] else {
+                let _ = ensembles.insert(group_id.clone(), move ens)
+                fail anim_err("ensemble ${group_id}: missing participant ${i}")
+            }
+            let a = a_raw.clone()
+            if i >= ens.anchors.len() {
+                let _ = ensembles.insert(group_id.clone(), move ens)
+                fail anim_err("ensemble ${group_id}: missing anchor ${i}")
+            }
+            let .Some(o_raw) = ens.anchors[i] else {
+                let _ = ensembles.insert(group_id.clone(), move ens)
+                fail anim_err("ensemble ${group_id}: missing anchor ${i}")
+            }
+            let owner = o_raw.clone()
+            let offset = if i < ens.offsets.len() { ens.offsets[i] } else { ZERO_V4 }
+            let rotation = if i < ens.rotations.len() { ens.rotations[i] } else { IDENTITY }
+            let .Some(goal) = ensemble_endpoint(a, owner, offset, rotation, roles, physics, poses) else {
+                let _ = ensembles.insert(group_id.clone(), move ens)
+                fail anim_err("ensemble ${group_id}: unable to resolve anchor pose for ${owner}")
+            }
+            let w = if i < ens.windows.len() { ens.windows[i] } else { ZERO_V4 }
+            let amount = if stopping {
+                let elapsed = pe_math.f32_max(delay - offset[3u64], 0.0f32)
+                pe_math.f32_min(ens.held[i], 1.0f32 - smooth(elapsed / pe_math.f32_max(w[3u64], 1.0f32)))
+            } else {
+                ensemble_gain(now, w)
+            }
+            let owns = amount > 0.0f32
+            active = active || owns
+
+            let raised: u32 = 0u32
+            if !stopping && words_per_actor > 0u64 && i < 64u64 {
+                let actor_bit = 1u64 << i
+                for j in 0u64..ens.markers.len() {
+                    let mk = ens.markers[j]
+                    let at = mk[0u64]; let name_v = mk[1u64]; let mask = mk[2u64]; let extra = mk[3u64]
+                    if name_v <= 0.0f32 || at > now { continue }
+                    let bits = marker_mask_bits(mask, extra)
+                    if (bits & actor_bit) == 0u64 { continue }
+                    let word_idx = i * words_per_actor + (j / 64u64)
+                    let marker_bit = 1u64 << (j % 64u64)
+                    if (ens.seen_words[word_idx] & marker_bit) == 0u64 {
+                        ens.seen_words[word_idx] = ens.seen_words[word_idx] | marker_bit
+                        if j < 32u64 {
+                            ens.seen[i] = ens.seen[i] | (1u32 << j.to_u32())
+                            raised = raised | (1u32 << j.to_u32())
+                        }
+                        ens.events = sat_add_u32(ens.events, 1u32)
+                    }
+                }
+            }
+
+            let role = match roles.remove(a) { .Some(r) => r, .None => RoleComponent.default() }
+            let contacts: [[f32; 4]; 4] = [ZERO_V4; 4]
+            for c_i in 0u64..4u64 {
+                let t = role.contact[c_i]
+                if t[3u64] > 0.0f32 {
+                    contacts[c_i] = row(goal.world_point(xyz(t)), amount * saturate(t[3u64]))
+                }
+            }
+            if first {
+                role.started = ens.epoch
+                role.released = 0u32
+            }
+            if ens.held[i] > 0.0f32 && !owns {
+                role.released = ens.epoch
+            }
+            ens.held[i] = amount
+            role.index = i.to_u32()
+            role.owner = if owns { .Some(owner.clone()) } else { .None }
+            role.goal = goal.translation.to_array()
+            role.orientation = goal.rotation.to_array()
+            role.clip = if i < ens.clips.len() { ens.clips[i] } else { 0u32 }
+            role.seconds = (if i < ens.seconds.len() { ens.seconds[i] } else { 0.0f32 }) * (now / duration)
+            role.lock = amount
+            role.driver = a == owner
+            role.active = owns
+            role.raised = raised
+            role.reached = contacts
+            role.source_tick = tick
+            let _ = roles.insert(a.clone(), move role)
+        }
+        ens.phase = now / duration
+        if stopping {
+            if !active { ens.status = 4u32 }
+        } else if now >= duration {
+            ens.status = 3u32
+        } else {
+            ens.cursor = pe_math.f32_min(now + ens.speed, duration)
+        }
+        let _ = ensembles.insert(group_id.clone(), move ens)
+    }
+}
+
+/// Handle `enter`, `interrupt`, and `retime` Psychoscript commands.
+pub fn ensemble_handle_command(
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    mut ensembles: pe_codec.SortedMap<EnsembleComponent>,
+    roles: pe_codec.SortedMap<RoleComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> str fails { AnimError } {
+    let group_id = match json_get(args, "group") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let want: u32 = match json_get(args, "occurrence") {
+        .Some(v) => json_parse_u32(v, "occurrence") catch { AnimError { .. } => 0u32 }
+        .None => 0u32
+    }
+    if want < 1u32 || want > 16777215u32 {
+        fail anim_err("character-animation.${method}: occurrence must be in [1, 16777215]")
+    }
+    let .Some(ens) = ensembles.remove(group_id) else {
+        return "{\"accepted\":false,\"code\":1}"
+    }
+    let code: u32 = 0u32
+    if method == "enter" {
+        if want <= ens.epoch || ens.status == 1u32 || ens.status == 2u32 {
+            code = 8u32
+        } else {
+            let pf = ensemble_preflight(group_id, ens, roles, physics, poses)
+            if pf != 0u32 {
+                code = pf
+            } else {
+                let count = if ens.count.to_u64() < MAX_ENSEMBLE_PARTICIPANTS { ens.count.to_u64() } else { MAX_ENSEMBLE_PARTICIPANTS }
+                let words = (ens.markers.len() + 63u64) / 64u64
+                ens.cursor = 0.0f32
+                ens.phase = 0.0f32
+                ens.status = 1u32
+                ens.epoch = want
+                ens.seed = tick
+                ens.interrupt_tick = 0u32
+                ens.events = 0u32
+                ens.seen = Vec.filled<u32>(count, 0u32)
+                ens.seen_words = Vec.filled<u64>(count * words, 0u64)
+                ens.held = Vec.filled<f32>(count, 0.0f32)
+            }
+        }
+    } else if method == "interrupt" {
+        if ens.status != 1u32 || want != ens.epoch {
+            code = 9u32
+        } else {
+            ens.status = 2u32
+            ens.interrupt_tick = tick
+        }
+    } else if method == "retime" {
+        if ens.status != 1u32 || want != ens.epoch {
+            code = 9u32
+        } else {
+            let t = match json_get(args, "tick") {
+                .Some(v) => json_parse_f32(v, "tick")?
+                .None => -1.0f32
+            }
+            let rate = match json_get(args, "speed") {
+                .Some(v) => json_parse_f32(v, "speed")?
+                .None => 1.0f32
+            }
+            if !std.f32.is_finite(t) || t < -1.0f32 || t > 86400.0f32
+                || !std.f32.is_finite(rate) || rate < 0.0f32 || rate > 4.0f32
+            {
+                let _ = ensembles.insert(group_id.clone(), move ens)
+                fail anim_err("character-animation.retime: invalid tick or speed")
+            }
+            if t > ens.duration.to_f32() {
+                code = 10u32
+            } else {
+                if t >= 0.0f32 { ens.cursor = t }
+                ens.speed = rate
+            }
+        }
+    } else {
+        let _ = ensembles.insert(group_id.clone(), move ens)
+        fail anim_err("unknown ensemble command ${method}")
+    }
+    let _ = ensembles.insert(group_id.clone(), move ens)
+    "{\"accepted\":${if code == 0u32 { "true" } else { "false" }},\"code\":${code}}"
+}
+
+/// Handle Psychoscript `phase` query.
+pub fn ensemble_query_phase(args: std.json.Value, ensembles: pe_codec.SortedMap<EnsembleComponent>) -> str {
+    let group_id = match json_get(args, "group") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let .Some(e) = ensembles.get_view(group_id) else {
+        return "{\"playing\":false,\"status\":0,\"cursor\":0,\"phase\":0,\"events\":0,\"occurrence\":0,\"participants\":[null,null,null,null],\"locks\":[0,0,0,0],\"seen\":[0,0,0,0]}"
+    }
+    "{\"playing\":${if e.status == 1u32 { "true" } else { "false" }},\"status\":${e.status},\"cursor\":${json_fmt_f32(e.cursor)},\"phase\":${json_fmt_f32(e.phase)},\"events\":${e.events},\"occurrence\":${e.epoch},\"participants\":${json_fmt_opt_str_slice(e.people.view_of())},\"locks\":${json_fmt_f32_slice(e.held.view_of())},\"seen\":${json_fmt_u32_slice(e.seen.view_of())}}"
+}

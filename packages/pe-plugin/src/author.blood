@@ -1,0 +1,279 @@
+/// Authoring plugin contract (`AuthorPlugin`, `CommandDef`, `SchemaDef`, `CommandRegistry`)
+/// and typed `Grant` capability markers (`Read`, `Stage`, `Commit`, `Execute`, `Acquire`, `Native`)
+/// matching `crates/engine/src/plugin.rs` and `crates/engine/src/service.rs::GRANTS` 1:1.
+namespace pe_plugin
+
+/// Capability grants enforced on authoring operations (`crates/engine/src/service.rs::GRANTS`).
+@derive(Copy, Eq, Show)
+pub enum Grant {
+    Read
+    Stage
+    Commit
+    Execute
+    Acquire
+    Native
+}
+
+pub fn Grant.name(g: Grant) -> str {
+    match g {
+        .Read => "read"
+        .Stage => "stage"
+        .Commit => "commit"
+        .Execute => "execute"
+        .Acquire => "acquire"
+        .Native => "native"
+    }
+}
+
+pub fn Grant.from_name(s: str) -> Option<Grant> {
+    if s == "read" { return .Some(.Read) }
+    if s == "stage" { return .Some(.Stage) }
+    if s == "commit" { return .Some(.Commit) }
+    if s == "execute" { return .Some(.Execute) }
+    if s == "acquire" { return .Some(.Acquire) }
+    if s == "native" { return .Some(.Native) }
+    .None
+}
+
+@inline
+pub fn Grant.bit(g: Grant) -> u32 {
+    match g {
+        .Read => 0x01u32
+        .Stage => 0x02u32
+        .Commit => 0x04u32
+        .Execute => 0x08u32
+        .Acquire => 0x10u32
+        .Native => 0x20u32
+    }
+}
+
+/// Typed zero-sized capability markers and effect services for static grant checking (`needs { GrantStage }`).
+@derive(Copy, Eq, Show) pub struct ReadGrant {}
+@derive(Copy, Eq, Show) pub struct StageGrant {}
+@derive(Copy, Eq, Show) pub struct CommitGrant {}
+@derive(Copy, Eq, Show) pub struct ExecuteGrant {}
+@derive(Copy, Eq, Show) pub struct AcquireGrant {}
+@derive(Copy, Eq, Show) pub struct NativeGrant {}
+
+pub service GrantRead    { fn check_read() -> ReadGrant }
+pub service GrantStage   { fn check_stage() -> StageGrant }
+pub service GrantCommit  { fn check_commit() -> CommitGrant }
+pub service GrantExecute { fn check_execute() -> ExecuteGrant }
+pub service GrantAcquire { fn check_acquire() -> AcquireGrant }
+pub service GrantNative  { fn check_native() -> NativeGrant }
+
+/// Bitset of grants held by an authoring session.
+@derive(Copy, Eq, Show)
+pub struct GrantSet {
+    pub bits: u32
+}
+
+@inline pub fn GrantSet.empty() -> GrantSet { GrantSet { bits: 0u32 } }
+@inline pub fn GrantSet.all() -> GrantSet { GrantSet { bits: 0x3fu32 } }
+@inline pub fn GrantSet.with(s: GrantSet, g: Grant) -> GrantSet { GrantSet { bits: s.bits | g.bit() } }
+@inline pub fn GrantSet.has(s: GrantSet, g: Grant) -> bool { (s.bits & g.bit()) != 0u32 }
+
+pub fn GrantSet.require(s: GrantSet, g: Grant, command: str) fails { PluginError } {
+    if !s.has(g) {
+        fail PluginError.GrantDenied { required: g.name(), command: command.clone() }
+    }
+}
+
+/// Authoring command side-effect class matching `crates/engine/src/plugin.rs`.
+@derive(Copy, Eq, Show)
+pub enum CommandEffect {
+    Read
+    Edit
+    Preview
+    Run
+    Live
+    Export
+}
+
+pub fn CommandEffect.name(e: CommandEffect) -> str {
+    match e {
+        .Read => "read"
+        .Edit => "edit"
+        .Preview => "preview"
+        .Run => "run"
+        .Live => "live"
+        .Export => "export"
+    }
+}
+
+@inline
+pub fn CommandEffect.requires_grant(e: CommandEffect) -> bool {
+    match e {
+        .Edit | .Preview | .Run | .Live => true
+        .Read | .Export => false
+    }
+}
+
+/// Metadata for a dynamically registered plugin authoring command.
+@derive(Eq, Show)
+pub struct CommandDef {
+    pub name: str
+    pub domain: str
+    pub grant: Option<Grant>
+    pub effect: CommandEffect
+    pub signature: str
+    pub result: str
+    pub summary: str
+}
+
+/// Metadata for a plugin-contributed JSON component schema.
+@derive(Eq, Show)
+pub struct SchemaDef {
+    pub name: str
+    pub plugin: PluginId
+    pub summary: str
+    pub schema_json: str
+}
+
+/// Authoring execution context passed to `AuthorPlugin.execute_command`.
+pub struct AuthorCtx {
+    pub grants: GrantSet
+    pub revision: str
+    pub plugin_configs: pe_codec.SortedMap<str>
+}
+
+pub fn AuthorCtx.new(grants: GrantSet, revision: str) -> AuthorCtx {
+    AuthorCtx {
+        grants
+        revision: revision.clone()
+        plugin_configs: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn AuthorCtx.require_grant(ctx: AuthorCtx, g: Grant, cmd: str) fails { PluginError } {
+    ctx.grants.require(g, cmd)?
+}
+
+priv fn valid_command_name(name: str) -> bool {
+    let bytes: [u8] = name
+    let n: u64 = bytes.len()
+    if n == 0u64 || bytes[0u64] == 46u8 || bytes[n - 1u64] == 46u8 { return false }
+    let prev_dot: bool = false
+    for i in 0u64..n {
+        let c = bytes[i]
+        let is_alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !(is_alnum || c == 46u8 || c == 95u8) { return false }
+        if c == 46u8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+priv fn mcp_tool_name(name: str) -> str {
+    name.replace(".", "_")
+}
+
+/// Dynamic registry of plugin-contributed authoring commands with validation and MCP collision checks.
+pub struct CommandRegistry {
+    priv commands: pe_codec.SortedMap<CommandDef>
+}
+
+pub fn CommandRegistry.new() -> CommandRegistry {
+    CommandRegistry { commands: pe_codec.SortedMap.new<CommandDef>() }
+}
+
+@inline pub fn CommandRegistry.len(r: CommandRegistry) -> u64 { r.commands.len() }
+@inline pub fn CommandRegistry.is_empty(r: CommandRegistry) -> bool { r.commands.is_empty() }
+@inline pub fn CommandRegistry.contains(r: CommandRegistry, name: str) -> bool { r.commands.contains(name) }
+
+pub fn CommandRegistry.get_view(r: CommandRegistry, name: str) -> Option<view CommandDef> {
+    r.commands.get_view(name)
+}
+
+pub fn CommandRegistry.register(mut r: CommandRegistry, move cmd: CommandDef) fails { PluginError } {
+    if !valid_command_name(cmd.name) {
+        fail PluginError.InvalidCommand { reason: "invalid command name" }
+    }
+    if !valid_id(cmd.domain) {
+        fail PluginError.InvalidCommand { reason: "invalid command domain" }
+    }
+    if cmd.effect.requires_grant() && cmd.grant is .None {
+        fail PluginError.InvalidCommand { reason: "mutating/live command requires a grant" }
+    }
+    if cmd.summary.trim().is_empty() {
+        fail PluginError.InvalidCommand { reason: "command summary cannot be empty" }
+    }
+    if r.commands.contains(cmd.name) {
+        fail PluginError.InvalidCommand { reason: "duplicate command registration" }
+    }
+    let mcp = mcp_tool_name(cmd.name)
+    let existing = r.commands.keys_cloned()
+    for i in 0u64..existing.len() {
+        if mcp_tool_name(existing[i]) == mcp {
+            fail PluginError.InvalidCommand { reason: "MCP tool name collision" }
+        }
+    }
+    let key = cmd.name.clone()
+    let _ = r.commands.insert(move key, move cmd)
+}
+
+/// Checks whether `ctx` holds the grant required by `cmd_name`.
+pub fn CommandRegistry.authorize(r: CommandRegistry, ctx: AuthorCtx, cmd_name: str) fails { PluginError } {
+    let .Some(def) = r.commands.get_view(cmd_name) else {
+        fail PluginError.UnknownMethod { plugin: "author", method: cmd_name.clone() }
+    }
+    if def.grant is .Some(g) {
+        ctx.grants.require(g, cmd_name)?
+    }
+}
+
+/// Dynamic registry of plugin-contributed JSON component schemas.
+pub struct SchemaRegistry {
+    priv schemas: pe_codec.SortedMap<SchemaDef>
+}
+
+pub fn SchemaRegistry.new() -> SchemaRegistry {
+    SchemaRegistry { schemas: pe_codec.SortedMap.new<SchemaDef>() }
+}
+
+@inline pub fn SchemaRegistry.len(r: SchemaRegistry) -> u64 { r.schemas.len() }
+@inline pub fn SchemaRegistry.contains(r: SchemaRegistry, name: str) -> bool { r.schemas.contains(name) }
+
+pub fn SchemaRegistry.register(mut r: SchemaRegistry, move def: SchemaDef) fails { PluginError } {
+    if !valid_id(def.name) || !valid_id(def.plugin.raw) {
+        fail PluginError.InvalidSchema { reason: "invalid schema or plugin id" }
+    }
+    if def.summary.trim().is_empty() {
+        fail PluginError.InvalidSchema { reason: "schema summary cannot be empty" }
+    }
+    let parsed = std.json.Value.parse(def.schema_json) catch {
+        std.json.Bad { .. } => fail PluginError.InvalidSchema { reason: "invalid JSON schema" }
+    }
+    if !parsed.is_object() {
+        fail PluginError.InvalidSchema { reason: "schema must be a JSON object" }
+    }
+    if r.schemas.contains(def.name) {
+        fail PluginError.InvalidSchema { reason: "duplicate schema registration" }
+    }
+    let key = def.name.clone()
+    let _ = r.schemas.insert(move key, move def)
+}
+
+/// Authoring-side trait implemented by compiled Tier 1 plugins.
+pub trait AuthorPlugin {
+    fn id(p: Self) -> PluginId
+    fn register_commands(p: Self, mut reg: CommandRegistry) fails { PluginError }
+    fn register_schemas(_p: Self, mut _reg: SchemaRegistry) fails { PluginError } {}
+    fn execute_command(p: Self, mut ctx: AuthorCtx, cmd: str, args_json: str) -> str fails { PluginError }
+}
+
+/// Authorizes `cmd` against `reg` and `ctx.grants`, then dispatches to `plugin.execute_command`.
+pub fn dispatch_author_command<P: AuthorPlugin>(
+    plugin: P,
+    reg: CommandRegistry,
+    mut ctx: AuthorCtx,
+    cmd: str,
+    args_json: str,
+) -> str fails { PluginError } {
+    reg.authorize(ctx, cmd)?
+    AuthorPlugin.execute_command(plugin, mut ctx, cmd, args_json)?
+}

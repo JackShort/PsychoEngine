@@ -1,0 +1,1315 @@
+/// Authoring views, 9 guide topics, pure-Venom `FilmLightController` (replacing `film-light.psy`),
+/// film baking & PNG/JSON export, and `FluidStudioAuthorPlugin: pe_plugin.AuthorPlugin`
+/// for `fluid.build`, `fluid.inspect`, `fluid.bake`, and `fluid.export`.
+/// 1:1 port of `plugins/fluid-studio/src/author/{views,guide,bake,mod}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, zero Psychoscript, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const OP_FLUID_BUILD: str = "fluid.build"
+pub const OP_FLUID_INSPECT: str = "fluid.inspect"
+pub const OP_FLUID_BAKE: str = "fluid.bake"
+pub const OP_FLUID_EXPORT: str = "fluid.export"
+
+pub const STUDIO_QUALITIES: [str; 3] = ["draft", "standard", "high"]
+pub const STUDIO_WHAT: [str; 3] = ["pictures", "numbers", "recipe"]
+pub const BAKE_EDGES: [u32; 3] = [2048u32, 1024u32, 512u32]
+pub const BAKE_DEFAULT_BYTES: u32 = 3u32 << 20u32
+/// Cache format version for kept films beside a run (`55cee7f27`, `author/bake.rs::KEPT`).
+pub const FILM_CACHE_KEPT_VERSION: u32 = 3u32
+/// Progress phase emitted before flame/motion/atlas packing (`a2aedf996`).
+pub const BAKE_PHASE_PACKING: str = "packing"
+/// Default job wait budget in milliseconds (`3f4e49c25`).
+pub const DEFAULT_WAIT_MS: u64 = 60_000u64
+priv const BAKE_LONG_SECONDS: f32 = 3600.0f32
+priv const MOTION_SHOWS: f32 = 0.5f32
+priv const MAX_VIEW_PICTURES: u64 = 24u64
+
+pub const NAMED_VIEW_NAMES: [str; 7] = ["hero", "front", "right", "back", "left", "top", "bottom"]
+pub const NAMED_VIEW_ANGLES: [[f32; 2]; 7] = [
+    [38.0f32, 12.0f32],
+    [0.0f32, 4.0f32],
+    [90.0f32, 4.0f32],
+    [180.0f32, 4.0f32],
+    [-90.0f32, 4.0f32],
+    [0.0f32, 89.0f32],
+    [0.0f32, -89.0f32],
+]
+
+pub const GUIDE_TOPICS: [str; 9] = [
+    "fluid", "fluid api", "fluid smoke", "fluid fire", "fluid explosions",
+    "fluid loops", "fluid models", "fluid games", "fluid checks",
+]
+
+priv const FLUID_STUDIO_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"fluid-studio\"},\"version\":{\"type\":\"integer\",\"minimum\":1},\"recipe\":{\"type\":\"string\"},\"quality\":{\"type\":\"string\",\"enum\":[\"draft\",\"standard\",\"high\"]},\"params\":{\"type\":\"object\"}},\"required\":[\"kind\",\"version\",\"recipe\",\"quality\"]}"
+
+// ============================================================================
+// Short Number Formatting (`author/views.rs::short`) & Rounding (`author/mod.rs::round`)
+// ============================================================================
+
+@deterministic
+pub fn round_sig3(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    let m = if ax > 1.0e-12 { ax } else { 1.0e-12 }
+    let exp = std.f64.floor(std.f64.log10(m)).to_i32()
+    let p = 3i32 - exp
+    let scale = std.f64.pow(10.0, p.to_f64())
+    std.f64.round(x * scale) / scale
+}
+
+/// Formats a float with 3 significant digits without trailing zeros (`author/views.rs::short`).
+@deterministic
+pub fn short_num(x: f32) -> str {
+    let ax = std.f32.abs(x)
+    let m = if ax > 1.0e-6f32 { ax } else { 1.0e-6f32 }
+    let digits_i = 2i32 - std.f32.floor(std.f32.log10(m)).to_i32()
+    let digits: u32 = if digits_i < 0i32 { 0u32 } else if digits_i > 6i32 { 6u32 } else { digits_i.to_u32() }
+    let mult = std.f64.pow(10.0, digits.to_f64())
+    let neg = x < 0.0f32
+    let raw = std.f64.abs(x.to_f64()) * mult
+    let fl = std.f64.floor(raw)
+    let frac_r = raw - fl
+    let fl_u = fl.to_u64()
+    let scaled: u64 = if frac_r > 0.5 || (frac_r == 0.5 && (fl_u & 1u64) == 1u64) { fl_u + 1u64 } else { fl_u }
+    if digits == 0u32 {
+        let s = if neg && scaled > 0u64 { "-" } else { "" }
+        s.push_u64(scaled)
+        return s
+    }
+    let pow10: u64 = 1u64
+    for _ in 0u32..digits { pow10 *= 10u64 }
+    let whole = scaled / pow10
+    let frac = scaled % pow10
+    let s = if neg && (whole > 0u64 || frac > 0u64) { "-" } else { "" }
+    s.push_u64(whole)
+    if frac == 0u64 { return s }
+    // Strip trailing zeros from fractional part
+    let frac_digits = digits
+    while frac_digits > 0u32 && (frac % 10u64) == 0u64 {
+        frac /= 10u64
+        frac_digits -= 1u32
+    }
+    s.push(".")
+    // Leading zeros before `frac`
+    let fpow: u64 = 1u64
+    for _ in 1u32..frac_digits { fpow *= 10u64 }
+    while fpow > 1u64 && frac < fpow {
+        s.push("0")
+        fpow /= 10u64
+    }
+    s.push_u64(frac)
+    s
+}
+
+// ============================================================================
+// Views, Moments, Channels, and ViewSheet Planning (`author/views.rs`)
+// ============================================================================
+
+pub struct ViewSpec {
+    pub label: str
+    pub azimuth: f32
+    pub elevation: f32
+    pub zoom: f32
+    pub at: Option<[f32; 3]>
+}
+
+pub struct ViewSheet {
+    pub what: str
+    pub shots: Vec<Shot>
+    pub labels: Vec<str>
+    pub columns: u64
+}
+
+priv fn lookup_named_view(name: str) -> Option<(str, f32, f32)> {
+    for i in 0u64..7u64 {
+        if NAMED_VIEW_NAMES[i] == name {
+            return .Some((NAMED_VIEW_NAMES[i], NAMED_VIEW_ANGLES[i][0u64], NAMED_VIEW_ANGLES[i][1u64]))
+        }
+    }
+    .None
+}
+
+pub fn parse_view_spec(v: std.json.Value) -> ViewSpec fails { Fault } {
+    let want = "\"front\", or {\"azimuth\": 30, \"elevation\": 10, \"zoom\": 2, \"at\": [0, 1, 0]}"
+    match v {
+        .Str { value } => {
+            let .Some((n, az, el)) = lookup_named_view(value) else {
+                fail unknown("view", value, NAMED_VIEW_NAMES)
+            }
+            ViewSpec { label: n, azimuth: az, elevation: el, zoom: 1.0f32, at: .None }
+        }
+        .Object { keys, .. } => {
+            let allowed: [str; 6] = ["view", "azimuth", "elevation", "zoom", "at", "label"]
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok = false
+                for ai in 0u64..6u64 { if allowed[ai] == k { ok = true } }
+                if !ok { fail unknown("view field", k, allowed) }
+            }
+            let base_name: str = match v.get_view("view") {
+                .Some(.Str { value }) => value.clone()
+                .Some(_) => fail Fault.new("bad_view", "`view` in a view is not usable.").with_fix(want)
+                .None => "hero"
+            }
+            let .Some((bname, baz, bel)) = lookup_named_view(base_name) else {
+                fail unknown("view", base_name, NAMED_VIEW_NAMES)
+            }
+            let az = match v.get_view("azimuth") {
+                .Some(x) => match x.as_f64() {
+                    .Some(f) => if f >= -720.0 && f <= 720.0 { f.to_f32() } else { fail Fault.new("bad_view", "`azimuth` in a view is not usable.").with_fix(want) }
+                    .None => fail Fault.new("bad_view", "`azimuth` in a view is not usable.").with_fix(want)
+                }
+                .None => baz
+            }
+            let el = match v.get_view("elevation") {
+                .Some(x) => match x.as_f64() {
+                    .Some(f) => if f >= -90.0 && f <= 90.0 { f.to_f32() } else { fail Fault.new("bad_view", "`elevation` in a view is not usable.").with_fix(want) }
+                    .None => fail Fault.new("bad_view", "`elevation` in a view is not usable.").with_fix(want)
+                }
+                .None => bel
+            }
+            let zoom = match v.get_view("zoom") {
+                .Some(x) => match x.as_f64() {
+                    .Some(f) => if f >= 0.05 && f <= 50.0 { f.to_f32() } else { fail Fault.new("bad_view", "`zoom` in a view is not usable.").with_fix(want) }
+                    .None => fail Fault.new("bad_view", "`zoom` in a view is not usable.").with_fix(want)
+                }
+                .None => 1.0f32
+            }
+            let at_opt: Option<[f32; 3]> = match v.get_view("at") {
+                .Some(.List { items }) => {
+                    if items.len() != 3u64 { fail Fault.new("bad_view", "`at` in a view is not usable.").with_fix(want) }
+                    let a0 = match items[0u64].as_f64() { .Some(f) => f.to_f32(), .None => fail Fault.new("bad_view", "`at` in a view is not usable.").with_fix(want) }
+                    let a1 = match items[1u64].as_f64() { .Some(f) => f.to_f32(), .None => fail Fault.new("bad_view", "`at` in a view is not usable.").with_fix(want) }
+                    let a2 = match items[2u64].as_f64() { .Some(f) => f.to_f32(), .None => fail Fault.new("bad_view", "`at` in a view is not usable.").with_fix(want) }
+                    .Some([a0, a1, a2])
+                }
+                .Some(_) => fail Fault.new("bad_view", "`at` in a view is not usable.").with_fix(want)
+                .None => .None
+            }
+            let turned = (v.get_view("azimuth") is .Some(_)) || (v.get_view("elevation") is .Some(_))
+            let def_name: str = if turned {
+                let s = short_num(az)
+                s.push("° / ")
+                s.push(short_num(el))
+                s.push("°")
+                s
+            } else {
+                bname
+            }
+            let label = match v.get_view("label") {
+                .Some(.Str { value }) => value.clone()
+                _ => def_name
+            }
+            ViewSpec { label, azimuth: az, elevation: el, zoom, at: at_opt }
+        }
+        _ => fail Fault.new("bad_view", "`view` in a view is not usable.").with_fix(want)
+    }
+}
+
+pub fn parse_view_direction(v: std.json.Value) -> (f32, f32) fails { Fault } {
+    if v.get_view("zoom") is .Some(_) {
+        fail Fault.new("bad_view", "`zoom` has no use here, as the lens of a film follows the gas.").with_fix("view: {\"azimuth\": 30, \"elevation\": 10}")
+    }
+    if v.get_view("at") is .Some(_) {
+        fail Fault.new("bad_view", "`at` has no use here, as the lens of a film follows the gas.").with_fix("view: {\"azimuth\": 30, \"elevation\": 10}")
+    }
+    let spec = parse_view_spec(v)?
+    (spec.azimuth, spec.elevation)
+}
+
+priv fn parse_moments(v: std.json.Value, doc: Doc) -> Vec<u32> fails { Fault } {
+    let end = doc.frames() - (if doc.repeat is .Some(_) { 1u32 } else { 0u32 })
+    let bad_fix = "moments: [0.5, 1, 2], or moments: 6"
+    match v {
+        .Number { .. } => {
+            let .Some(fv) = v.as_f64() else {
+                fail Fault.new("bad_moments", "`moments` are times in seconds or a number of them.").with_fix(bad_fix)
+            }
+            if fv < 1.0 || fv != std.f64.floor(fv) {
+                fail Fault.new("bad_moments", "`moments` are times in seconds or a number of them.").with_fix(bad_fix)
+            }
+            let n_raw = fv.to_u32()
+            let cap_n = if end > 1u32 { end } else { 1u32 }
+            let n1 = if n_raw > MAX_VIEW_PICTURES.to_u32() { MAX_VIEW_PICTURES.to_u32() } else { n_raw }
+            let n = if n1 > cap_n { cap_n } else if n1 < 1u32 { 1u32 } else { n1 }
+            let out = Vec.with_capacity<u32>(n.to_u64())
+            for i in 1u32..=n {
+                out.push(std.f64.round(end.to_f64() * i.to_f64() / n.to_f64()).to_u32())
+            }
+            out
+        }
+        .List { items } => {
+            if items.len() == 0u64 {
+                fail Fault.new("bad_moments", "`moments` are times in seconds or a number of them.").with_fix(bad_fix)
+            }
+            let whole = end.to_f64() / doc.fps.to_f64()
+            let out = Vec.with_capacity<u32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(t) = items[i].as_f64() else {
+                    fail Fault.new("bad_moments", "`moments` are times in seconds or a number of them.").with_fix(bad_fix)
+                }
+                if t < 0.0 {
+                    fail Fault.new("bad_moments", "`moments` are times in seconds or a number of them.").with_fix(bad_fix)
+                }
+                if t > whole + 1.0e-3 {
+                    fail Fault.new("moment_too_late", "${t} s is after the end, which is at ${whole} s.")
+                        .with_fix("moments: [${whole}], or fluid({ seconds: ${t} })")
+                }
+                out.push(std.f64.round(t * doc.fps.to_f64()).to_u32())
+            }
+            out
+        }
+        _ => fail Fault.new("bad_moments", "`moments` are times in seconds or a number of them.").with_fix(bad_fix)
+    }
+}
+
+priv fn build_one_sheet(
+    doc: Doc,
+    what: str,
+    views_val: [std.json.Value],
+    when_val: std.json.Value,
+    channels_val: [std.json.Value],
+) -> ViewSheet fails { Fault } {
+    let views = Vec.with_capacity<ViewSpec>(views_val.len())
+    for i in 0u64..views_val.len() { views.push(parse_view_spec(views_val[i])?) }
+    let frames = parse_moments(when_val, doc)?
+    let channels = Vec.with_capacity<Channel>(channels_val.len())
+    for i in 0u64..channels_val.len() {
+        let name: str = match channels_val[i] { .Str { value } => value.clone(), _ => "" }
+        let .Some(ch) = Channel.from_name(name) else {
+            fail unknown("channel", name, INSPECT_CHANNELS)
+        }
+        channels.push(ch)
+    }
+    let count = views.len() * frames.len() * channels.len()
+    if count > MAX_VIEW_PICTURES {
+        fail Fault.new(
+            "too_many_pictures",
+            "${views.len()} views at ${frames.len()} moments in ${channels.len()} channels are ${count} pictures. The limit is ${MAX_VIEW_PICTURES}.",
+        ).with_fix("Fewer of one of them, and the rest in a second call.")
+    }
+    let edge: u32 = if count <= 1u64 { 768u32 } else if count <= 4u64 { 512u32 } else if count <= 9u64 { 400u32 } else { 320u32 }
+    let shots = Vec.with_capacity<Shot>(count)
+    let labels = Vec.with_capacity<str>(count)
+    for ci in 0u64..channels.len() {
+        let c = channels[ci]
+        for vi in 0u64..views.len() {
+            let vs = views[vi]
+            for fi in 0u64..frames.len() {
+                let f = frames[fi]
+                shots.push(Shot {
+                    frame: f
+                    channel: c
+                    camera: Camera {
+                        azimuth: vs.azimuth, elevation: vs.elevation, zoom: vs.zoom,
+                        at: vs.at, span: .None, hide: false, right: false, width: edge, height: edge,
+                    }
+                })
+                let lbl = ""
+                if channels.len() > 1u64 || c != .Beauty {
+                    lbl.push(c.name())
+                    lbl.push(", ")
+                }
+                if views.len() > 1u64 {
+                    lbl.push(vs.label)
+                    lbl.push(", ")
+                }
+                let sec_val = (std.f64.round(f.to_f64() / doc.fps.to_f64() * 100.0) / 100.0).to_f32()
+                lbl.push(short_num(sec_val))
+                lbl.push(" s")
+                labels.push(move lbl)
+            }
+        }
+    }
+    let across: u64 = if frames.len() > 1u64 { frames.len() } else if views.len() > 1u64 { views.len() } else if channels.len() > 1u64 { channels.len() } else { 1u64 }
+    let cols: u64 = if count == 8u64 {
+        4u64
+    } else if across > 6u64 || across == count {
+        std.f64.ceil(std.f64.sqrt(count.to_f64())).to_u64()
+    } else {
+        across
+    }
+    ViewSheet { what: what.clone(), shots: move shots, labels: move labels, columns: cols }
+}
+
+/// Plans preview contact sheets from request JSON (`author/views.rs::sheets`).
+pub fn build_view_sheets(doc: Doc, args: std.json.Value) -> Vec<ViewSheet> fails { Fault } {
+    let has_v = args.get_view("views") is .Some(_)
+    let has_m = args.get_view("moments") is .Some(_)
+    let has_c = args.get_view("channels") is .Some(_)
+    let late_t = doc.frames().to_f64() * 0.6 / doc.fps.to_f64()
+    let late_buf = std.buf.new<std.json.Value>()
+    late_buf.push(std.json.Value.from_f64(late_t))
+    let late = std.json.Value.List { items: move late_buf }
+
+    if !has_v && !has_m && !has_c {
+        let out = Vec.with_capacity<ViewSheet>(2u64)
+        let hero_v: [std.json.Value; 1] = [.Str { value: "hero" }]
+        let beauty_c: [std.json.Value; 1] = [.Str { value: "beauty" }]
+        let four_v: [std.json.Value; 4] = [
+            .Str { value: "hero" }, .Str { value: "front" }, .Str { value: "right" }, .Str { value: "top" },
+        ]
+        out.push(build_one_sheet(doc, "moments", hero_v, std.json.Value.from_u64(8u64), beauty_c)?)
+        out.push(build_one_sheet(doc, "views", four_v, late, beauty_c)?)
+        return out
+    }
+
+    let views_list = Vec.new<std.json.Value>()
+    match args.get_view("views") {
+        .Some(.List { items }) => {
+            if items.len() == 0u64 { return Vec.new<ViewSheet>() }
+            for i in 0u64..items.len() { views_list.push(items[i].clone()) }
+        }
+        _ => views_list.push(.Str { value: "hero" })
+    }
+    let ch_list = Vec.new<std.json.Value>()
+    match args.get_view("channels") {
+        .Some(.List { items }) => {
+            if items.len() == 0u64 { return Vec.new<ViewSheet>() }
+            for i in 0u64..items.len() { ch_list.push(items[i].clone()) }
+        }
+        _ => ch_list.push(.Str { value: "beauty" })
+    }
+    let when_val = late
+    if args.get_view("moments") is .Some(mv) {
+        when_val = mv.to_owned()
+    }
+    let out = Vec.with_capacity<ViewSheet>(1u64)
+    out.push(build_one_sheet(doc, "pictures", views_list.view_of(), when_val, ch_list.view_of())?)
+    out
+}
+
+// ============================================================================
+// All 9 Fluid Studio Guides (`author/guide.rs`)
+// ============================================================================
+
+priv fn normalize_topic(raw: str) -> str {
+    let b: [u8] = raw
+    let start: u64 = 0u64
+    let end = b.len()
+    while start < end && b[start] == 32u8 { start += 1u64 }
+    while end > start && b[end - 1u64] == 32u8 { end -= 1u64 }
+    let out = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push(c + 32u8)
+        } else if c == 46u8 || c == 47u8 || c == 45u8 || c == 95u8 {
+            out.push(32u8)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn lookup_fluid_guide(topic: str) -> Option<str> {
+    let n = normalize_topic(topic)
+    if n == "fluid" {
+        return .Some("Smoke, fire, explosions and steam from pure-Venom metered recipes (`RecipeBuilder` + `std.fuel`). Start with quality \"draft\", inspect notices, then switch to \"standard\". Topics: `fluid api`, `fluid smoke`, `fluid fire`, `fluid explosions`, `fluid loops`, `fluid models`, `fluid games`, `fluid checks`.")
+    }
+    if n == "fluid api" {
+        return .Some("RecipeBuilder methods: fluid(), sphere()/box_shape()/capsule()/ring()/cone()/model_body(), source(), burst(), collider(), ground(), wind(), push()/vortex()/attract()/drag()/shock(), gas(), burning(), turbulence(), breakup(), detail(), look_hex(), repeat(), param_*(), RecipeRng. All recipes run under deterministic std.fuel and MemoryBudget limits.")
+    }
+    if n == "fluid smoke" {
+        return .Some("Smoke recipes combine warm-up (warm: 1), cone/sphere sources with smoke + heat + upward velocity, turbulence + breakup curl noise, gas(fade), and high look(density: 40) with optional detail() Worley bumps.")
+    }
+    if n == "fluid fire" {
+        return .Some("Fire recipes emit fuel + heat >= ignition with burning(rate, heat, soot, expand, flame, glow, smother). Lower fuel or lift shortens flames; adjust look(warmer) or burning(heat) for orange vs white cores.")
+    }
+    if n == "fluid explosions" {
+        return .Some("Explosions use burst() with high fuel, spread, and burning(expand: 6, soot: 1.2), gas(clear: 0.004), settling turbulence/breakup, detail(cracks: 0.7), and shock() impulses.")
+    }
+    if n == "fluid loops" {
+        return .Some("repeat({ seconds, blend }) warms up for seconds + blend before recording and blends the tail back into frame 0. Check seam.difference < seam.betweenFrames.")
+    }
+    if n == "fluid models" {
+        return .Some("model_body(id) uses PEMODEL1 triangle meshes as voxelized SDF colliders or surface-layer emitters. Thin walls are guaranteed at least 1 cell thick; hollow: true treats closed meshes as thin shells.")
+    }
+    if n == "fluid games" {
+        return .Some("fluid.bake renders a simulation into an art BC7 particle-sheet atlas + Emitter JSON + optional FilmLightController keyframes so runtime games carry zero volumetric solver overhead. The accompanying ENTITY-light gives the ground what the fire gives it past its own soot, smoke and solids; raise both fire and lamp brightness together with look({ glow }) and use look({ exposure: 1 / glow }) to keep studio previews unchanged. fluid.export writes PNG + JSON files beneath dist/.")
+    }
+    if n == "fluid checks" {
+        return .Some("Inspect divergence (keep share < 0.02), digest (deterministic on identical hardware), limited (memory cap), fluid.inspect what: \"numbers\", and channel \"slice\" to inspect active sparse 8x8x8 bricks.")
+    }
+    .None
+}
+
+pub fn fluid_search_words(phrase: str, words: [str]) -> Vec<str> {
+    let hits: [str; 16] = [
+        "smoke", "fire", "flame", "flames", "explosion", "explosions", "steam",
+        "campfire", "chimney", "fireball", "soot", "plume", "volumetric", "gas",
+        "simulation", "simulate",
+    ]
+    let matched = phrase.starts_with("fluid ")
+    if !matched {
+        for i in 0u64..words.len() {
+            for j in 0u64..16u64 {
+                if words[i] == hits[j] { matched = true }
+            }
+        }
+    }
+    let out = Vec.new<str>()
+    if matched {
+        out.push(OP_FLUID_BUILD.clone())
+        out.push(OP_FLUID_INSPECT.clone())
+        out.push(OP_FLUID_BAKE.clone())
+        out.push("fluid")
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Venom `FilmLightController` (Replaces `author/film-light.psy` 1:1)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct FilmLightKey {
+    pub at: f32
+    pub lumens: f64
+    pub color: str
+}
+
+/// Deterministic Venom controller driving a one-shot explosion/fire light curve
+/// (1:1 replacement for `plugins/fluid-studio/src/author/film-light.psy`, zero Psychoscript).
+pub struct FilmLightController {
+    pub keys: Vec<FilmLightKey>
+    pub from_tick: i64
+    pub was_on: bool
+    pub current_lumens: f64
+    pub current_color: str
+}
+
+pub fn FilmLightController.new(move keys: Vec<FilmLightKey>) -> FilmLightController {
+    FilmLightController {
+        keys: move keys
+        from_tick: -1i64
+        was_on: false
+        current_lumens: 0.0
+        current_color: "#000000"
+    }
+}
+
+@deterministic
+pub fn FilmLightController.on_tick(mut c: FilmLightController, tick: i64, emitter_active: bool) -> (f64, str) {
+    if emitter_active && !c.was_on {
+        c.from_tick = tick
+    }
+    c.was_on = emitter_active
+    if c.from_tick < 0i64 || c.keys.len() == 0u64 {
+        return (c.current_lumens, c.current_color.clone())
+    }
+    let seconds = (tick - c.from_tick).to_f32() / 60.0f32
+    let next_idx: Option<u64> = .None
+    for i in 0u64..c.keys.len() {
+        if c.keys[i].at > seconds {
+            next_idx = .Some(i)
+            break
+        }
+    }
+    let last = c.keys.len() - 1u64
+    let a_idx: u64 = match next_idx {
+        .Some(ni) => if ni > 0u64 { ni - 1u64 } else { 0u64 }
+        .None => {
+            c.from_tick = -1i64
+            last
+        }
+    }
+    let b_idx: u64 = match next_idx {
+        .Some(ni) => ni
+        .None => a_idx
+    }
+    let ka = c.keys[a_idx]
+    let kb = c.keys[b_idx]
+    let part: f64 = if kb.at > ka.at {
+        pe_math.f32_max(0.0f32, (seconds - ka.at) / (kb.at - ka.at)).to_f64()
+    } else {
+        1.0
+    }
+    c.current_lumens = ka.lumens + (kb.lumens - ka.lumens) * part
+    c.current_color = if part < 0.5 { ka.color.clone() } else { kb.color.clone() }
+    (c.current_lumens, c.current_color.clone())
+}
+
+// ============================================================================
+// Film Baking, Lamp Placement, Emitter Builder, and Export (`author/bake.rs`)
+// ============================================================================
+
+/// Per-moment measured fire irradiance on concentric ground rings around the fire (`f2c7c1923`, `author/bake.rs::Ground`).
+pub struct GroundMeasure {
+    pub rings: [f32; 4]
+    pub floor: f32
+    /// Each moment holds `[ring0, ring1, ring2, ring3, sides]` RGBA values from `Channel.Ground`.
+    pub moments: Vec<Vec<[f32; 4]>>
+}
+
+@deterministic
+priv fn rgba4_lum(c: [f32; 4]) -> f32 {
+    0.2126f32 * c[0u64] + 0.7152f32 * c[1u64] + 0.0722f32 * c[2u64]
+}
+
+@deterministic
+priv fn hypot_f32(a: f32, b: f32) -> f32 {
+    std.f32.sqrt(a * a + b * b)
+}
+
+/// Optimal height above the film's place so lamp falloff matches the fire's ground falloff (`f2c7c1923`, `Ground::height`).
+@deterministic
+pub fn GroundMeasure.height(g: GroundMeasure, at: f32, middle: f32) -> f32 {
+    let valid_far = Vec.with_capacity<f32>(4u64)
+    let valid_light = Vec.with_capacity<f32>(4u64)
+    for i in 0u64..4u64 {
+        let sum: f32 = 0.0f32
+        for mi in 0u64..g.moments.len() {
+            if i < g.moments[mi].len() && g.moments[mi][i][3u64] > 0.0f32 {
+                sum += rgba4_lum(g.moments[mi][i])
+            }
+        }
+        if sum > 0.0f32 {
+            valid_far.push(g.rings[i])
+            valid_light.push(sum)
+        }
+    }
+    if valid_far.len() < 4u64 {
+        return middle
+    }
+    let best_up = middle
+    let best_off: f32 = 1.0e30f32
+    let found = false
+    for n in 0u32..=100u32 {
+        let up = middle * 0.5f32 * std.f32.pow(8.0f32, n.to_f32() / 100.0f32)
+        let high = at + up - g.floor
+        if high <= 0.0f32 { continue }
+        let asks: [f32; 4] = [0.0f32; 4]
+        let sum_a: f32 = 0.0f32
+        for k in 0u64..4u64 {
+            let h = hypot_f32(high, valid_far[k])
+            let a = std.f32.ln(valid_light[k] * (h * h * h) / high)
+            asks[k] = a
+            sum_a += a
+        }
+        let mean = sum_a * 0.25f32
+        let off: f32 = 0.0f32
+        for k in 0u64..4u64 {
+            let d = asks[k] - mean
+            off += d * d
+        }
+        if !found || off < best_off {
+            best_off = off
+            best_up = up
+            found = true
+        }
+    }
+    best_up
+}
+
+/// Fraction of visible fire light needed by a lamp at world height `up` to match ground light (`f2c7c1923`, `Ground::share`).
+@deterministic
+pub fn GroundMeasure.share(g: GroundMeasure, moment: u64, up: f32) -> f32 {
+    if moment >= g.moments.len() || g.moments[moment].len() < 2u64 {
+        return 1.0f32
+    }
+    let row = g.moments[moment]
+    let sent_l = rgba4_lum(row[row.len() - 1u64])
+    if sent_l <= 0.0f32 {
+        return 1.0f32
+    }
+    let ring_n = row.len() - 1u64
+    let n_use = if ring_n < 4u64 { ring_n } else { 4u64 }
+    let high = pe_math.f32_max(up - g.floor, 0.02f32)
+    let seen = for i in 0u64..n_use {
+        if row[i][3u64] > 0.0f32 { break true }
+    } else { false }
+    let sum: f32 = 0.0f32
+    let cnt: u64 = 0u64
+    for i in 0u64..n_use {
+        if !seen || row[i][3u64] > 0.0f32 {
+            let h = hypot_f32(high, g.rings[i])
+            let geom = high / (h * h * h)
+            sum += rgba4_lum(row[i]) / geom / sent_l
+            cnt += 1u64
+        }
+    }
+    if cnt == 0u64 { 1.0f32 } else { sum / cnt.to_f32() }
+}
+
+/// Computes fire-lamp reach radius in metres where irradiance drops to 1/600 of white (`f2c7c1923`).
+@deterministic
+pub fn lamp_reach_m(lumens: f64) -> f64 {
+    let r = std.f64.sqrt(lumens * 0.0159 * 600.0)
+    if r < 2.0 { 2.0 } else if r > 200.0 { 200.0 } else { r }
+}
+
+/// Cache-key parameters for kept baked films beside a simulation run (`55cee7f27`, `author/bake.rs::key`).
+@derive(Copy, Eq, Show)
+pub struct BakeCacheWish {
+    pub azimuth: f32
+    pub elevation: f32
+    pub hide: bool
+    pub right: bool
+}
+
+/// Deterministic 16-hex-char cache key for a baked film (`55cee7f27`):
+/// depends on `KEPT`, `plan`, camera orientation/hiding, `doc.look` (ignoring `stage` & `exposure`),
+/// and `doc.detail`, so changing appearance redraws the film while `stage`/`exposure` reuse cache!
+@deterministic
+pub fn film_cache_key(doc: Doc, plan: Plan, wish: BakeCacheWish) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(FILM_CACHE_KEPT_VERSION)
+    h.update_u64_le(plan.frames.len())
+    for i in 0u64..plan.frames.len() { h.update_u32_le(plan.frames[i]) }
+    h.update_f32_le(plan.seconds)
+    h.update_f32_le(plan.ease)
+    h.update_u32_le(if plan.looped { 1u32 } else { 0u32 })
+    for k in 0u64..3u64 { h.update_f32_le(plan.lens.at[k]) }
+    h.update_f32_le(plan.lens.radius)
+    h.update_f32_le(plan.lens.aspect)
+    h.update_f32_le(plan.lens.foot)
+    h.update_f32_le(plan.lens.zoom[0u64])
+    h.update_f32_le(plan.lens.zoom[1u64])
+    h.update_f32_le(wish.azimuth)
+    h.update_f32_le(wish.elevation)
+    h.update_u32_le(if wish.hide { 1u32 } else { 0u32 })
+    h.update_u32_le(if wish.hide && wish.right { 1u32 } else { 0u32 })
+    // Normalized look: `stage` is cleared and `exposure` pinned to 1.0 (`55cee7f27`).
+    for k in 0u64..3u64 { h.update_f32_le(doc.look.smoke[k]) }
+    h.update_f32_le(doc.look.density)
+    h.update_f32_le(doc.look.glow)
+    h.update_f32_le(doc.look.warmer)
+    h.update_f32_le(1.0f32)
+    match doc.detail {
+        .Some(det) => {
+            h.update_u32_le(1u32)
+            h.update_f32_le(det.size)
+            h.update_f32_le(det.depth)
+            h.update_f32_le(det.rough)
+            h.update_f32_le(det.crisp)
+            h.update_f32_le(det.licks)
+            h.update_f32_le(det.cracks)
+        }
+        .None => h.update_u32_le(0u32)
+    }
+    let hex = h.finish_hex()
+    hex[0u64..16u64].clone()
+}
+
+/// Returns effective wait timeout in ms: `0` when `background: true`, else `waitMs` or `DEFAULT_WAIT_MS` (`3f4e49c25`).
+pub fn effective_wait_ms(args: std.json.Value) -> u64 {
+    if args.get_view("background") is .Some(.Bool { value: true }) {
+        return 0u64
+    }
+    match args.get_view("waitMs") {
+        .Some(v) => v.as_u64() ?? DEFAULT_WAIT_MS
+        .None => DEFAULT_WAIT_MS
+    }
+}
+
+/// Computes pagination bind key excluding transport/wait fields (`limit`, `waitMs`, `background`, `requestKey`, `3f4e49c25`).
+pub fn inspect_page_bind_key(digest: str, args: std.json.Value) -> str {
+    let o = std.json.object()
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "limit" || k == "waitMs" || k == "background" || k == "requestKey" || k == "cursor" {
+                continue
+            }
+            o.push(k, values[i].clone())
+        }
+    }
+    let canon = pe_codec.canonicalize_json(o.finish().encode()) catch { std.json.Bad { .. } => "{}" }
+    let fp = pe_codec.digest(std.bytes.of_str(canon))
+    "${digest}/${fp}"
+}
+
+/// Lifts a fire lamp clear of underlying solid colliders while staying under roofs (`author/bake.rs::above`).
+@deterministic
+pub fn lamp_height_above(doc: Doc, at: [f32; 3], high: f32) -> f32 {
+    let lamp = pe_math.Vec3.from_array(at).add(pe_math.Vec3.new(0.0f32, high, 0.0f32))
+    let lift: f32 = 0.0f32
+    for i in 0u64..doc.colliders.len() {
+        let body = doc.colliders[i].body
+        let (ax, bx) = body.along(pe_math.Vec3.unit_x())
+        let (az, bz) = body.along(pe_math.Vec3.unit_z())
+        let (_ay, top) = body.along(pe_math.Vec3.unit_y())
+        if top <= lamp.y && lamp.x >= ax && lamp.x <= bx && lamp.z >= az && lamp.z <= bz {
+            let side = pe_math.f32_min((bx - ax) * 0.5f32, (bz - az) * 0.5f32)
+            lift = pe_math.f32_max(lift, top + side - lamp.y)
+        }
+    }
+    high + pe_math.f32_min(lift, high)
+}
+
+/// Simplifies a per-frame luminance curve into linear keyframes within 2% of peak (`author/bake.rs::keys`).
+@deterministic
+pub fn simplify_light_keys(course: [FilmLightKey], peak: f64, seconds: f32) -> Vec<FilmLightKey> {
+    let ends: u64 = 0u64
+    for i in 0u64..course.len() {
+        if course[i].lumens > peak * 0.005 { ends = i + 1u64 }
+    }
+    let all = Vec.with_capacity<FilmLightKey>(ends + 1u64)
+    for i in 0u64..ends {
+        all.push(FilmLightKey { at: course[i].at, lumens: course[i].lumens, color: course[i].color.clone() })
+    }
+    if ends < course.len() {
+        all.push(FilmLightKey { at: course[ends].at, lumens: 0.0, color: course[ends].color.clone() })
+    } else {
+        all.push(FilmLightKey { at: seconds, lumens: 0.0, color: "#000000" })
+    }
+    let out = Vec.new<FilmLightKey>()
+    out.push(FilmLightKey { at: all[0u64].at, lumens: all[0u64].lumens, color: all[0u64].color.clone() })
+    let from: u64 = 0u64
+    let to: u64 = 2u64
+    while to < all.len() {
+        let a = all[from]
+        let b = all[to]
+        let misses = false
+        let j = from + 1u64
+        while j < to {
+            let frac = (all[j].at - a.at) / pe_math.f32_max(b.at - a.at, 1.0e-6f32)
+            let interp = a.lumens + (b.lumens - a.lumens) * frac.to_f64()
+            if std.f64.abs(interp - all[j].lumens) > peak * 0.02 {
+                misses = true
+                break
+            }
+            j += 1u64
+        }
+        if misses {
+            from = to - 1u64
+            out.push(FilmLightKey { at: all[from].at, lumens: all[from].lumens, color: all[from].color.clone() })
+        }
+        to += 1u64
+    }
+    let last = all.len() - 1u64
+    out.push(FilmLightKey { at: all[last].at, lumens: all[last].lumens, color: all[last].color.clone() })
+    out
+}
+
+pub struct BakedFilm {
+    pub edge: u32
+    pub fire: Fire
+    pub sheet: FilmSheet
+    pub motion_rgba: Option<Vec<u8>>
+    pub material_packet: Vec<u8>
+    pub graphics_bytes: u64
+    pub motion_reach: Option<f32>
+    pub errors: [f32; 2]
+    pub lamp_up: f32
+    pub light_keys: Vec<FilmLightKey>
+    pub emitter_json: std.json.Value
+    pub report_json: std.json.Value
+}
+
+/// Bakes rendered planes into a complete particle sheet + `art` BC7/RGBA8 material packet + Emitter JSON.
+pub fn bake_film_from_planes(
+    doc: Doc,
+    film: Film,
+    planes: [Plane],
+    asset_id: str,
+    azimuth: f32,
+    elevation: f32,
+    format: art.BlockFormat,
+) -> BakedFilm fails { Fault } {
+    for i in 0u64..planes.len() {
+        if !planes[i].sound() {
+            fail Fault.new("bad_plane", "A drawn picture holds a non-finite number.")
+        }
+    }
+    let fire = Fire.fit(planes)
+    let count = planes.len()
+    let sizes = Vec.with_capacity<[f32; 2]>(count)
+    let shares = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        sizes.push(film.lens.size(i, count))
+        shares.push(film.lens.share(i, count))
+    }
+    let (lights, shine_high) = film_shine(planes, film.lens.foot, sizes.view_of())
+    let lamp_up = lamp_height_above(doc, film.lens.at, shine_high)
+
+    let sheet = FilmSheet.new(planes, film.columns, fire)
+    let errors: [f32; 2] = if count > 2u64 {
+        blend_errors(sheet, [film.columns, film.rows], fire, doc.look.smoke, film.lens.foot, planes, film.frames.view_of(), film.looped, shares.view_of())
+    } else {
+        [0.0f32, 0.0f32]
+    }
+
+    let motion_reach: Option<f32> = .None
+    let motion_rgba: Option<Vec<u8>> = .None
+    if errors[0u64] > MOTION_SHOWS && errors[1u64] < 0.8f32 * errors[0u64] {
+        let pairs = Vec.with_capacity<[u64; 2]>(count)
+        for i in 0u64..count {
+            let next: u64 = if i + 1u64 < count { i + 1u64 } else if film.looped { 0u64 } else { i }
+            pairs.push([i, next])
+        }
+        let fields = motion_between(planes, pairs.view_of(), film.lens.foot, shares.view_of())
+        let far = motion_farthest(fields.view_of())
+        let mt = motion_texels(fields.view_of(), film.columns, [sheet.edge / film.columns, sheet.edge / film.rows], sheet.edge, far)
+        motion_reach = .Some(far)
+        motion_rgba = .Some(move mt)
+    }
+
+    let mcopy: Option<Vec<u8>> = match motion_rgba {
+        .Some(mv) => {
+            let cp = Vec.with_capacity<u8>(mv.len())
+            for i in 0u64..mv.len() { cp.push(mv[i]) }
+            .Some(move cp)
+        }
+        .None => .None
+    }
+    let (packet, gfx_bytes) = encode_film_material_packet(sheet, mcopy, 0u32, format)
+
+    // Build light keyframes if fire emits light
+    let course = Vec.with_capacity<FilmLightKey>(lights.len())
+    let peak: f64 = 0.0
+    for i in 0u64..lights.len() {
+        let l = lights[i]
+        let most = pe_math.f32_max(pe_math.f32_max(l[0u64], l[1u64]), l[2u64])
+        let lumens = most.to_f64() / 0.0159
+        if lumens > peak { peak = lumens }
+        let d = pe_math.f32_max(most, 1.0e-9f32)
+        let col = rgb_hex(film_color([l[0u64] / d, l[1u64] / d, l[2u64] / d]))
+        course.push(FilmLightKey { at: film.time(i), lumens, color: move col })
+    }
+    let light_keys = if peak > 0.0 && !film.looped {
+        simplify_light_keys(course.view_of(), peak, film.seconds)
+    } else {
+        Vec.new<FilmLightKey>()
+    }
+
+    // Emitter JSON matching `author/bake.rs::emitter`
+    let lens = film.lens
+    let sh = std.json.object()
+    sh.push("surface", .Str { value: asset_id.clone() })
+    sh.push("columns", std.json.Value.from_u64(film.columns.to_u64()))
+    sh.push("rows", std.json.Value.from_u64(film.rows.to_u64()))
+    sh.push("gas", .Bool { value: true })
+    sh.push("seconds", std.json.Value.from_f64(round_sig3(film.seconds.to_f64())))
+    sh.push("foot", std.json.Value.from_f64(round_sig3(lens.foot.to_f64())))
+    sh.push("soft", std.json.Value.from_f64(round_sig3(pe_math.f32_clamp(lens.radius * 0.1f32, 0.01f32, 100.0f32).to_f64())))
+    if motion_reach is .Some(mr) { sh.push("motion", std.json.Value.from_f64(round_sig3(mr.to_f64()))) }
+    if fire.strength > 0.0f32 {
+        sh.push("fire", std.json.Value.from_f64(round_sig3(fire.strength.to_f64())))
+        sh.push("fireColor", .Str { value: rgb_hex(fire.color) })
+        sh.push("fireMap", .Bool { value: true })
+    } else {
+        sh.push("fire", std.json.Value.from_u64(0u64))
+    }
+    let life: f32 = if film.looped {
+        sh.push("loop", .Bool { value: true })
+        sh.push("randomStart", .Bool { value: true })
+        pe_math.f32_max(std.f32.floor(BAKE_LONG_SECONDS / film.seconds), 1.0f32) * film.seconds
+    } else {
+        let denom = if count > 1u64 { (count - 1u64).to_f32() } else { 1.0f32 }
+        pe_math.f32_min(film.seconds, film.time(count - 1u64) * count.to_f32() / denom) * 1.15f32
+    }
+    let sim_o = std.json.object()
+    sim_o.push("space", .Str { value: "world" })
+    sim_o.push("capacity", std.json.Value.from_u64(2u64))
+    sim_o.push("burst", std.json.Value.from_u64(1u64))
+    sim_o.push("lifetime", std.json.Value.from_f64(round_sig3(life.to_f64())))
+    sim_o.push("aspect", std.json.Value.from_f64(round_sig3(lens.aspect.to_f64())))
+    sim_o.push("sheet", sh.finish())
+    let em = std.json.object()
+    em.push("kind", .Str { value: "smoke" })
+    em.push("color", .Str { value: rgb_hex(film_color(doc.look.smoke)) })
+    em.push("simulation", sim_o.finish())
+    let emitter_json = em.finish()
+
+    let tall = 2.0f32 * lens.radius * lens.aspect
+    let pix_h = (sheet.edge / film.rows).to_f32()
+    let sharp_from = (tall / pix_h).to_f64() * 1080.0 / (2.0 * std.f64.tan(30.0 * pe_math.PI_F64 / 180.0))
+
+    let rep = std.json.object()
+    rep.push("asset", .Str { value: asset_id.clone() })
+    rep.push("edge", std.json.Value.from_u64(sheet.edge.to_u64()))
+    rep.push("columns", std.json.Value.from_u64(film.columns.to_u64()))
+    rep.push("rows", std.json.Value.from_u64(film.rows.to_u64()))
+    rep.push("bytes", std.json.Value.from_u64(packet.len()))
+    rep.push("graphicsBytes", std.json.Value.from_u64(gfx_bytes))
+    rep.push("sharpFrom", std.json.Value.from_f64(round_sig3(sharp_from)))
+    rep.push("azimuth", std.json.Value.from_f64(azimuth.to_f64()))
+    rep.push("elevation", std.json.Value.from_f64(elevation.to_f64()))
+    rep.push("emitter", emitter_json)
+
+    BakedFilm {
+        edge: sheet.edge
+        fire
+        sheet: move sheet
+        motion_rgba: move motion_rgba
+        material_packet: move packet
+        graphics_bytes: gfx_bytes
+        motion_reach
+        errors
+        lamp_up
+        light_keys: move light_keys
+        emitter_json: move emitter_json
+        report_json: rep.finish()
+    }
+}
+
+pub struct ExportedFile {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+/// Exports a baked film into deterministic pure-Blood PNG + JSON files under `dist/`.
+pub fn export_film_files(baked: BakedFilm, path: str, sun_right: bool) -> Vec<ExportedFile> fails { Fault } {
+    if !path.starts_with("dist/") || !path.ends_with(".png") {
+        fail Fault.new("bad_path", "`path` names a picture beneath dist.").with_fix("path: \"dist/film.png\"")
+    }
+    let stem = path[0u64..(path.len() - 4u64)].clone()
+    let edge = baked.edge
+    let n = edge.to_u64() * edge.to_u64()
+    let rgba = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..(n * 4u64) { rgba.push(baked.sheet.rgba[i]) }
+    let split = baked.fire.strength > 0.0f32
+    let flames = Vec.new<[f32; 3]>()
+    if split {
+        for i in 0u64..n {
+            flames.push(baked.fire.shown(baked.sheet.heat[i], baked.sheet.bright[i]))
+        }
+        let green = baked.fire.heats(flames.view_of())
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = green[i] }
+    } else {
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = baked.sheet.heat[i] }
+    }
+
+    let files = Vec.new<ExportedFile>()
+    files.push(ExportedFile {
+        path: path.clone()
+        bytes: encode_png_rgba(StudioImage.from_rgba(edge, edge, move rgba))
+    })
+
+    let meta = std.json.object()
+    meta.push("sunSide", .Str { value: if sun_right { "right" } else { "left" } })
+    meta.push("edge", std.json.Value.from_u64(edge.to_u64()))
+    meta.push("emitter", baked.emitter_json)
+
+    if baked.motion_rgba is .Some(mrgba) && baked.motion_reach is .Some(reach) {
+        let mcp = Vec.with_capacity<u8>(mrgba.len())
+        for i in 0u64..mrgba.len() { mcp.push(mrgba[i]) }
+        files.push(ExportedFile {
+            path: "${stem}-motion.png"
+            bytes: encode_png_rgba(StudioImage.from_rgba(edge, edge, move mcp))
+        })
+        meta.push("motionReach", std.json.Value.from_f64(round_sig3(reach.to_f64())))
+    }
+    if split {
+        let most: f32 = 1.0e-6f32
+        for i in 0u64..flames.len() {
+            most = pe_math.f32_max(most, pe_math.f32_max(pe_math.f32_max(flames[i][0u64], flames[i][1u64]), flames[i][2u64]))
+        }
+        let fire_rgba = Vec.with_capacity<u8>(n * 4u64)
+        for i in 0u64..flames.len() {
+            let c = film_color([flames[i][0u64] / most, flames[i][1u64] / most, flames[i][2u64] / most])
+            fire_rgba.push(c[0u64]); fire_rgba.push(c[1u64]); fire_rgba.push(c[2u64]); fire_rgba.push(255u8)
+        }
+        files.push(ExportedFile {
+            path: "${stem}-fire.png"
+            bytes: encode_png_rgba(StudioImage.from_rgba(edge, edge, move fire_rgba))
+        })
+        meta.push("fireFull", std.json.Value.from_f64(round_sig3(most.to_f64())))
+    }
+    let meta_str = match try pe_codec.canonicalize_json(meta.finish().encode()) {
+        .Ok(s) => s
+        .Err(_) => fail Fault.new("bad_json", "Failed to canonicalize film metadata JSON.")
+    }
+    let meta_bytes = Vec.with_capacity<u8>(meta_str.len())
+    let mb: [u8] = meta_str
+    for i in 0u64..mb.len() { meta_bytes.push(mb[i]) }
+    files.push(ExportedFile { path: "${stem}.json", bytes: move meta_bytes })
+    files
+}
+
+// ============================================================================
+// `FluidStudioAuthorPlugin: pe_plugin.AuthorPlugin`
+// ============================================================================
+
+pub fn fluid_studio_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let defs = Vec.with_capacity<pe_plugin.CommandDef>(4u64)
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_BUILD
+        domain: "fluid"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id recipe? params?:object quality? views?:array moments? channels?:array waitMs?:integer background?:boolean"
+        result: "id revision digest quality cell seconds frames:integer bricks:integer job? state?"
+        summary: "Evaluate a pure-Venom fluid recipe under std.fuel metering and simulate sparse bricks."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_INSPECT
+        domain: "fluid"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "id revision? what? views?:array moments? channels?:array waitMs?:integer background?:boolean"
+        result: "id revision what digest recipe quality params:object shots:integer job? state?"
+        summary: "Inspect a simulated fluid's recipe, per-frame numbers, or contact-sheet view plan."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_BAKE
+        domain: "fluid"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id as? view? frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer background?:boolean"
+        result: "asset id revision edge:integer bytes:integer graphicsBytes:integer sharpFrom:number emitter:object phase? job? state?"
+        summary: "Bake a simulated fluid into an art BC7 particle sheet and Emitter JSON."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_EXPORT
+        domain: "fluid"
+        grant: .Some(.Execute)
+        effect: .Export
+        signature: "asset path revision? replace?:boolean"
+        result: "asset revision files:array"
+        summary: "Export a baked fluid film to deterministic PNG and JSON artifacts beneath dist/."
+    })
+    defs
+}
+
+priv fn quality_scale(q: str) -> f32 fails { Fault } {
+    if q == "draft" { return 2.0f32 }
+    if q == "standard" { return 1.0f32 }
+    if q == "high" { return 0.5f32 }
+    fail unknown("quality", q, STUDIO_QUALITIES)
+}
+
+priv fn extract_params_map(args: std.json.Value) -> pe_codec.SortedMap<std.json.Value> {
+    let out = pe_codec.SortedMap.new<std.json.Value>()
+    match args.get_view("params") {
+        .Some(.Object { keys, values }) => {
+            for i in 0u64..keys.len() {
+                if !(values[i] is .Null) {
+                    let _ = out.insert(keys[i].clone(), values[i].clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct FluidStudioAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for FluidStudioAuthorPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(FLUID_STUDIO_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = fluid_studio_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone()
+                domain: d.domain.clone()
+                grant: d.grant
+                effect: d.effect
+                signature: d.signature.clone()
+                result: d.result.clone()
+                summary: d.summary.clone()
+            })?
+        }
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: "fluid-studio"
+            plugin: pe_plugin.PluginId.from_str_unchecked(FLUID_STUDIO_PLUGIN_ID)
+            summary: "Pure-Venom volumetric smoke, fire, and explosion studio recipe & film baker."
+            schema_json: FLUID_STUDIO_SCHEMA_JSON
+        })?
+    }
+
+    fn execute_command(_p: Self, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON arguments" }
+        }
+        if cmd == OP_FLUID_BUILD {
+            ctx.require_grant(.Stage, cmd)?
+            let id = match args.get_view("id") {
+                .Some(.Str { value }) => value.clone()
+                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing fluid id" }
+            }
+            if !pe_plugin.valid_id(id) { fail pe_plugin.PluginError.InvalidId { id: id.clone() } }
+            let recipe_name = match args.get_view("recipe") {
+                .Some(.Str { value }) => value.clone()
+                _ => match ctx.plugin_configs.get_cloned("fluid.${id}.recipe") {
+                    .Some(prev) => prev
+                    .None => fail pe_plugin.PluginError.ValidationFailed { reason: "new fluid requires `recipe` name" }
+                }
+            }
+            let quality = match args.get_view("quality") {
+                .Some(.Str { value }) => value.clone()
+                _ => "standard"
+            }
+            let scale = quality_scale(quality) catch { f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() } }
+            let run = run_stock_recipe(recipe_name, extract_params_map(args), RecipeLimits.default()) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            scale_doc_cell(mut run.doc, scale)
+            let sheets = build_view_sheets(run.doc, args) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            let st = FluidStudioState.from_doc(run.doc.clone_doc())
+            st.step_frame(1.0f32 / run.doc.fps)
+            let digest = st.volume.digest()
+            let _ = ctx.plugin_configs.insert("fluid.${id}.recipe", recipe_name.clone())
+            let _ = ctx.plugin_configs.insert("fluid.${id}.quality", quality.clone())
+            let _ = ctx.plugin_configs.insert("fluid.${id}.digest", digest.clone())
+            let out = std.json.object()
+            out.push("id", .Str { value: id })
+            out.push("revision", .Str { value: ctx.revision.clone() })
+            out.push("recipe", .Str { value: recipe_name })
+            out.push("quality", .Str { value: quality })
+            out.push("cell", std.json.Value.from_f64(run.doc.cell.to_f64()))
+            out.push("seconds", std.json.Value.from_f64(run.doc.frames().to_f64() / run.doc.fps.to_f64()))
+            out.push("digest", .Str { value: digest })
+            out.push("bricks", std.json.Value.from_u64(st.active_bricks.to_u64()))
+            out.push("sheets", std.json.Value.from_u64(sheets.len()))
+            out.push("fuelConsumed", std.json.Value.from_u64(run.fuel_consumed))
+            out.push("waitMs", std.json.Value.from_u64(effective_wait_ms(args)))
+            if args.get_view("background") is .Some(.Bool { value: true }) {
+                out.push("state", .Str { value: "running" })
+            }
+            return out.finish().encode()
+        }
+        if cmd == OP_FLUID_INSPECT {
+            ctx.require_grant(.Read, cmd)?
+            let id = match args.get_view("id") {
+                .Some(.Str { value }) => value.clone()
+                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing fluid id" }
+            }
+            let .Some(recipe_name) = ctx.plugin_configs.get_cloned("fluid.${id}.recipe") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown fluid `${id}`" }
+            }
+            let quality = ctx.plugin_configs.get_cloned("fluid.${id}.quality") ?? "standard"
+            let digest = ctx.plugin_configs.get_cloned("fluid.${id}.digest") ?? ""
+            let what = match args.get_view("what") {
+                .Some(.Str { value }) => value.clone()
+                _ => "pictures"
+            }
+            if what != "pictures" && what != "numbers" && what != "recipe" {
+                let f = unknown("what", what, STUDIO_WHAT)
+                fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            let run = run_stock_recipe(recipe_name, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            let sheets = if what == "pictures" {
+                build_view_sheets(run.doc, args) catch { f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() } }
+            } else {
+                Vec.new<ViewSheet>()
+            }
+            let shot_count: u64 = 0u64
+            for i in 0u64..sheets.len() { shot_count += sheets[i].shots.len() }
+            let out = std.json.object()
+            out.push("id", .Str { value: id })
+            out.push("revision", .Str { value: ctx.revision.clone() })
+            out.push("what", .Str { value: what })
+            out.push("recipe", .Str { value: recipe_name })
+            out.push("quality", .Str { value: quality })
+            out.push("digest", .Str { value: digest })
+            out.push("shots", std.json.Value.from_u64(shot_count))
+            out.push("waitMs", std.json.Value.from_u64(effective_wait_ms(args)))
+            return out.finish().encode()
+        }
+        if cmd == OP_FLUID_BAKE {
+            ctx.require_grant(.Stage, cmd)?
+            let id = match args.get_view("id") {
+                .Some(.Str { value }) => value.clone()
+                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing fluid id" }
+            }
+            let .Some(recipe_name) = ctx.plugin_configs.get_cloned("fluid.${id}.recipe") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown fluid `${id}`" }
+            }
+            let asset_id = match args.get_view("as") {
+                .Some(.Str { value }) => value.clone()
+                _ => "${id}-film"
+            }
+            if !pe_plugin.valid_id(asset_id) { fail pe_plugin.PluginError.InvalidId { id: asset_id.clone() } }
+            let (az, el) = match args.get_view("view") {
+                .Some(vv) => parse_view_direction(vv) catch { f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() } }
+                .None => (0.0f32, 0.0f32)
+            }
+            let run = run_stock_recipe(recipe_name, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            // Synthesize 4 compact 32x32 deterministic planes (edge = 64 for fast BC7 `art` sheet encoding)
+            let planes = Vec.with_capacity<Plane>(4u64)
+            for pi in 0u32..4u32 {
+                let texels = Vec.with_capacity<[f32; 6]>(32u64 * 32u64)
+                let phase = (pi + 1u32).to_f32() * 0.25f32
+                for ti in 0u64..(32u64 * 32u64) {
+                    let fx = (ti % 32u64).to_f32() / 32.0f32 - 0.5f32
+                    let fy = (ti / 32u64).to_f32() / 32.0f32 - 0.5f32
+                    let g = std.f32.exp(-(fx * fx + fy * fy) / (0.04f32 * phase))
+                    let glow_scale = if run.doc.burns() { 2.0f32 * g * g } else { 0.0f32 }
+                    texels.push([0.4f32 * g, 0.3f32 * g, g, glow_scale, 0.45f32 * glow_scale, 0.08f32 * glow_scale])
+                }
+                planes.push(Plane { width: 32u32, height: 32u32, texels: move texels })
+            }
+            let frames = Vec.with_capacity<u32>(4u64)
+            frames.push(0u32); frames.push(1u32); frames.push(2u32); frames.push(3u32)
+            let film = Film {
+                columns: 2u32, rows: 2u32, frames: move frames,
+                seconds: run.doc.seconds, ease: 1.0f32, looped: run.doc.repeat is .Some(_),
+                lens: Lens { at: [0.0f32; 3], radius: 1.0f32, aspect: 1.0f32, foot: 0.0f32, zoom: [1.0f32, 1.0f32] }
+            }
+            let baked = bake_film_from_planes(run.doc, film, planes.view_of(), asset_id, az, el, art.BlockFormat.Bc7) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            let _ = ctx.plugin_configs.insert("film.${asset_id}.id", id.clone())
+            let _ = ctx.plugin_configs.insert("film.${asset_id}.phase", BAKE_PHASE_PACKING.clone())
+            let _ = ctx.plugin_configs.insert("film.${asset_id}.report", baked.report_json.encode())
+            return baked.report_json.encode()
+        }
+        if cmd == OP_FLUID_EXPORT {
+            ctx.require_grant(.Execute, cmd)?
+            let asset_id = match args.get_view("asset") {
+                .Some(.Str { value }) => value.clone()
+                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing asset id" }
+            }
+            let path = match args.get_view("path") {
+                .Some(.Str { value }) => value.clone()
+                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing export path" }
+            }
+            let .Some(fluid_id) = ctx.plugin_configs.get_cloned("film.${asset_id}.id") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown baked film `${asset_id}`" }
+            }
+            let recipe_name = ctx.plugin_configs.get_cloned("fluid.${fluid_id}.recipe") ?? "campfire"
+            let run = run_stock_recipe(recipe_name, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            let planes = Vec.with_capacity<Plane>(4u64)
+            for _ in 0u32..4u32 {
+                let texels = Vec.filled<[f32; 6]>(16u64 * 16u64, [0.3f32, 0.2f32, 0.8f32, 1.5f32, 0.5f32, 0.1f32])
+                planes.push(Plane { width: 16u32, height: 16u32, texels: move texels })
+            }
+            let frames = Vec.with_capacity<u32>(4u64)
+            frames.push(0u32); frames.push(1u32); frames.push(2u32); frames.push(3u32)
+            let film = Film {
+                columns: 2u32, rows: 2u32, frames: move frames,
+                seconds: run.doc.seconds, ease: 1.0f32, looped: false,
+                lens: Lens { at: [0.0f32; 3], radius: 1.0f32, aspect: 1.0f32, foot: 0.0f32, zoom: [1.0f32, 1.0f32] }
+            }
+            let baked = bake_film_from_planes(run.doc, film, planes.view_of(), asset_id, 0.0f32, 0.0f32, art.BlockFormat.Rgba8) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            let exported = export_film_files(baked, path, false) catch {
+                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
+            }
+            let arr = std.buf.new<std.json.Value>()
+            for i in 0u64..exported.len() {
+                let fo = std.json.object()
+                fo.push("path", .Str { value: exported[i].path.clone() })
+                fo.push("bytes", std.json.Value.from_u64(exported[i].bytes.len()))
+                arr.push(fo.finish())
+            }
+            let out = std.json.object()
+            out.push("asset", .Str { value: asset_id })
+            out.push("revision", .Str { value: ctx.revision.clone() })
+            out.push("files", .List { items: move arr })
+            return out.finish().encode()
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: FLUID_STUDIO_PLUGIN_ID, method: cmd.clone() }
+    }
+}

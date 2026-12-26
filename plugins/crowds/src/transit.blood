@@ -1,0 +1,736 @@
+/// Explicit logical pedestrian strips (`stream`), planar two-way crossings (`junction`),
+/// barriers, redirects, and decorative audience banks (`audience`).
+/// Uses dynamic `Vec` storage sized from `CrowdsBudgets` while preserving exact GPU
+/// `district` and `drawRows` packet layouts for `plugins/crowds/shaders/district.wgsl`.
+/// 1:1 port of `plugins/crowds/src/transit.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+pub const DISTRICT_HEADER_ROWS: u64 = 8u64
+pub const STREAM_HEADER_ROWS: u64 = 5u64
+pub const DRAW_LAYERS: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+pub struct Lane {
+    pub first: u32
+    pub n: u32
+    pub columns: u32
+    pub created: u32
+    pub seed: u32
+    pub stride: u32
+    pub origin: [f32; 3]
+    pub heading: [f32; 3]
+    pub step: [f32; 2]
+    pub travel: f32
+    pub speed: [f32; 2]
+    pub accel: f32
+    pub radius: f32
+    pub tint: [f32; 3]
+    pub film_ids: bool
+    pub closed: u32
+    pub stop: f32
+    pub revision: u32
+    pub changed: u32
+    pub replans: u32
+    pub checked: u32
+    pub updated: u32
+    pub age: u32
+    pub held: u32
+    pub reached: u32
+    pub busiest: u32
+    pub least: f32
+}
+
+pub fn Lane.default() -> Lane {
+    Lane {
+        first: 0u32, n: 0u32, columns: 0u32, created: 0u32, seed: 0u32, stride: 0u32
+        origin: ZERO, heading: ZERO, step: [0.0f32, 0.0f32], travel: 0.0f32
+        speed: [0.0f32, 0.0f32], accel: 0.0f32, radius: 0.0f32, tint: ZERO
+        film_ids: false, closed: 0u32, stop: 0.0f32, revision: 0u32, changed: 0u32
+        replans: 0u32, checked: 0u32, updated: 0u32, age: 0u32, held: 0u32
+        reached: 0u32, busiest: 0u32, least: 0.0f32
+    }
+}
+
+pub struct District {
+    pub max_logical: u64
+    pub max_ambient: u64
+    pub max_streams: u64
+    pub base_id: u32
+    /// Fixed 8-row audience/summary header packed ahead of dynamic stream descriptors on GPU.
+    pub header: [[f32; 4]; 8]
+    pub balance: Vec<Vec<[u16; 2]>>
+    /// Logical traveller records `[0..n]`.
+    pub records: Vec<[f32; 4]>
+    pub lanes: Vec<Lane>
+    pub n: u32
+    pub ambient: u32
+    pub paused: u32
+    pub arms: Vec<Arm>
+    pub zones: Vec<Zone>
+    pub integrated: u32
+    pub had_gpu_data: bool
+}
+
+pub fn District.with_capacities(
+    max_logical: u64,
+    max_ambient: u64,
+    max_streams: u64,
+    base_id: u32,
+) -> District {
+    District {
+        max_logical
+        max_ambient
+        max_streams: if max_streams > 1u64 { max_streams } else { 1u64 }
+        base_id
+        header: [[0.0f32; 4]; 8]
+        balance: Vec.new<Vec<[u16; 2]>>()
+        records: Vec.new<[f32; 4]>()
+        lanes: Vec.new<Lane>()
+        n: 0u32
+        ambient: 0u32
+        paused: 0u32
+        arms: Vec.new<Arm>()
+        zones: Vec.new<Zone>()
+        integrated: 0u32
+        had_gpu_data: false
+    }
+}
+
+pub fn District.default() -> District {
+    District.with_capacities(
+        DEFAULT_MAX_LOGICAL,
+        DEFAULT_MAX_AMBIENT,
+        DEFAULT_MAX_STREAMS,
+        DEFAULT_MAX_MEMBERS.to_u32() + 1u32,
+    )
+}
+
+@deterministic
+@inline
+priv fn district_phase(column: u32, stride: u32, tick: u32) -> u32 {
+    let s = if stride > 1u32 { stride } else { 1u32 }
+    (tick + column) % s
+}
+
+@deterministic
+@inline
+priv fn lane_position(l: Lane, i: u32, d: f32) -> [f32; 3] {
+    let cols = if l.columns > 0u32 { l.columns } else { 1u32 }
+    let x = ((i % cols).to_f32() - 0.5f32 * (cols - 1u32).to_f32()) * l.step[0u64]
+    v_add(l.origin, v_add(v_mul(side(l.heading), x), v_mul(l.heading, d)))
+}
+
+@deterministic
+pub fn District.active_stream_count(d: District) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..d.lanes.len() {
+        if d.lanes[i].n != 0u32 { c += 1u64 }
+    }
+    c
+}
+
+/// Move the seats, the lanes and the crossings by `delta` metres.
+@deterministic
+pub fn District.shift(mut d: District, delta: [f32; 3]) {
+    if d.ambient != 0u32 {
+        d.header[1u64] = shift_row_xyz(d.header[1u64], delta)
+    }
+    for i in 0u64..d.lanes.len() {
+        if d.lanes[i].n != 0u32 {
+            d.lanes[i].origin = shift_v3(d.lanes[i].origin, delta)
+        }
+    }
+    for i in 0u64..d.zones.len() {
+        if d.zones[i].pair[0u64] != 0u32 || d.zones[i].pair[1u64] != 0u32 {
+            d.zones[i].center = shift_v3(d.zones[i].center, delta)
+        }
+    }
+}
+
+pub fn District.pause(mut d: District, value: u32) {
+    d.paused = value
+}
+
+@deterministic
+pub fn District.set_audience(
+    mut d: District,
+    count: u32,
+    columns: u32,
+    origin: [f32; 3],
+    step: [f32; 3],
+    tint: [f32; 3],
+    seated: bool,
+    film_ids: bool,
+) -> Ack {
+    if count.to_u64() > d.max_ambient {
+        return ack_err(6u32, d.max_ambient.to_u32())
+    }
+    if columns == 0u32 || columns > SAFE_MAX_U32 {
+        return ack_err(4u32, columns)
+    }
+    if std.f32.abs(step[0u64]) < 0.48f32 || std.f32.abs(step[2u64]) < 0.52f32 {
+        return ack_err(8u32, columns)
+    }
+    d.header[1u64] = row(origin, count.to_f32())
+    d.header[2u64] = row(step, columns.to_f32())
+    d.header[3u64] = row(tint, if seated { 1.0f32 } else { 0.0f32 })
+    d.ambient = count
+    d.header[4u64][0u64] = if film_ids { 1.0f32 } else { 0.0f32 }
+    ack_ok(count)
+}
+
+@deterministic
+pub fn District.add_stream(
+    mut d: District,
+    stream: u64,
+    count: u32,
+    columns: u32,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    spacing: [f32; 2],
+    distance: f32,
+    speed: [f32; 2],
+    acceleration: f32,
+    radius: f32,
+    stride: u32,
+    seed: u32,
+    tint: [f32; 3],
+    film_ids: bool,
+    tick: u32,
+) -> Ack {
+    if stream == 0u64 || stream > d.max_streams {
+        return ack_err(6u32, d.max_streams.to_u32())
+    }
+    let index = stream - 1u64
+    let heading = v_unit(flat(direction))
+    if index < d.lanes.len() && d.lanes[index].n != 0u32 {
+        return ack_err(15u32, stream.to_u32())
+    }
+    if d.n.to_u64() + count.to_u64() > d.max_logical {
+        return ack_err(6u32, d.max_logical.to_u32())
+    }
+    if spacing[0u64] < radius * 2.0f32 + 0.04f32
+        || spacing[1u64] < radius * 2.0f32 + 0.04f32
+        || columns == 0u32
+        || columns > count
+    {
+        return ack_err(8u32, columns)
+    }
+    if speed[0u64] > speed[1u64] || v_length(heading) < 0.99f32 {
+        return ack_err(4u32, columns)
+    }
+
+    while d.lanes.len() <= index {
+        d.lanes.push(Lane.default())
+        d.arms.push(Arm.default())
+        d.balance.push(Vec.new<[u16; 2]>())
+    }
+    d.balance[index].clear()
+    for _ in 0u32..columns { d.balance[index].push([0u16, 0u16]) }
+
+    let first = d.n + d.base_id
+    d.lanes[index] = Lane {
+        first
+        n: count
+        columns
+        created: tick
+        seed
+        stride: u32_max(stride, 1u32)
+        origin
+        heading
+        step: spacing
+        travel: distance
+        speed
+        accel: acceleration
+        radius
+        tint
+        film_ids
+        closed: 0u32
+        stop: 0.0f32
+        revision: 1u32
+        changed: tick
+        replans: 0u32
+        checked: 0u32
+        updated: 0u32
+        age: 0u32
+        held: 0u32
+        reached: 0u32
+        busiest: 0u32
+        least: spacing[1u64]
+    }
+    let variability = (spacing[1u64] - 2.0f32 * radius - 0.04f32) * 0.62f32
+    let start_row = d.n.to_u64()
+    let needed = start_row + count.to_u64()
+    while d.records.len() < needed { d.records.push([0.0f32; 4]) }
+    for i in 0u32..count {
+        let home = -((i / columns).to_f32()) * spacing[1u64]
+        let jitter = noise((first + i) ^ seed) * variability
+        d.records[start_row + i.to_u64()] = [home, 0.0f32, home + distance + jitter, 0.0f32]
+    }
+    d.n = d.n + count
+    ack_ok(first)
+}
+
+@deterministic
+pub fn District.connect_junction(
+    mut d: District,
+    stream_a: u64,
+    stream_b: u64,
+    quantum: u32,
+    clearance: f32,
+    tick: u32,
+) -> Ack {
+    if stream_a == 0u64 || stream_a > d.max_streams || stream_b == 0u64 || stream_b > d.max_streams {
+        return ack_err(1u32, stream_a.to_u32())
+    }
+    let ia = stream_a - 1u64
+    let ib = stream_b - 1u64
+    let i = u64_min(ia, ib)
+    let j = u64_max(ia, ib)
+    let pair: [u32; 2] = [(i + 1u64).to_u32(), (j + 1u64).to_u32()]
+    if i == j { return ack_err(4u32, pair[0u64]) }
+
+    for k in [i, j] {
+        let id = (k + 1u64).to_u32()
+        if k >= d.lanes.len() || d.lanes[k].n == 0u32 { return ack_err(1u32, id) }
+        if d.arms[k].zone != 0u32 { return ack_err(15u32, id) }
+        if d.lanes[k].stride != 1u32 { return ack_err(21u32, id) }
+    }
+    let a = d.lanes[i]
+    let b = d.lanes[j]
+    let delta = v_sub(b.origin, a.origin)
+    let sine = det_xz(a.heading, b.heading)
+    if std.f32.abs(delta[1u64]) > 0.02f32 || std.f32.abs(sine) < 0.1f32 {
+        return ack_err(21u32, pair[0u64])
+    }
+    let dist_arr: [f32; 2] = [
+        det_xz(delta, b.heading) / sine,
+        det_xz(delta, a.heading) / sine,
+    ]
+    let center = v_add(a.origin, v_mul(a.heading, dist_arr[0u64]))
+    let cosine = std.f32.abs(v_dot(a.heading, b.heading))
+    let max_zones = u64_max(d.max_streams / 2u64, 1u64)
+    let found_slot: Option<u64> = .None
+    for s in 0u64..d.zones.len() {
+        if d.zones[s].pair[0u64] == 0u32 { found_slot = .Some(s); break }
+    }
+    let slot = match found_slot {
+        .Some(s) => s
+        .None => {
+            if d.zones.len() < max_zones {
+                d.zones.push(Zone.default())
+                d.zones.len() - 1u64
+            } else {
+                return ack_err(6u32, max_zones.to_u32())
+            }
+        }
+    }
+    let margin = clearance + a.radius + b.radius + 0.05f32
+    let widths: [f32; 2] = [
+        0.5f32 * (a.columns - 1u32).to_f32() * a.step[0u64],
+        0.5f32 * (b.columns - 1u32).to_f32() * b.step[0u64],
+    ]
+    let new_arms: [Arm; 2] = [Arm.default(), Arm.default()]
+    for k in 0u64..2u64 {
+        let id = pair[k]
+        let l = d.lanes[(id - 1u32).to_u64()]
+        let half = (widths[1u64 - k] + widths[k] * cosine + margin) / std.f32.abs(sine)
+        let lo = dist_arr[k] - half
+        let hi = dist_arr[k] + half
+        if lo <= 0.01f32 || hi >= l.travel || (l.closed != 0u32 && l.stop >= lo) {
+            return ack_err(22u32, id)
+        }
+        let t_a = lo - 0.6f32 * l.speed[1u64]
+        let t_b = lo * 0.2f32
+        let trigger = if t_a > t_b { t_a } else { t_b }
+        let base = (l.first - d.base_id).to_u64()
+        for c in 0u32..l.columns {
+            let back = c + ((l.n - 1u32 - c) / l.columns) * l.columns
+            if d.records[base + c.to_u64()][0u64] >= trigger
+                || d.records[base + back.to_u64()][2u64] <= hi + 0.02f32
+            {
+                return ack_err(22u32, id)
+            }
+        }
+        let na = Arm.default()
+        na.zone = (slot + 1u64).to_u32()
+        na.other = pair[1u64 - k]
+        na.lo = lo
+        na.hi = hi
+        na.trigger = trigger
+        new_arms[k] = na
+    }
+    let zn = Zone.default()
+    zn.pair = pair
+    zn.center = center
+    zn.clearance = clearance
+    zn.quantum = u32_max(quantum, 1u32)
+    d.zones[slot] = zn
+    d.arms[i] = new_arms[0u64]
+    d.arms[j] = new_arms[1u64]
+    for k in [i, j] {
+        d.lanes[k].revision = d.lanes[k].revision + 1u32
+        d.lanes[k].changed = tick
+    }
+    ack_ok((slot + 1u64).to_u32())
+}
+
+@deterministic
+pub fn District.set_admission(mut d: District, stream: u64, open: bool, tick: u32) -> Ack {
+    if stream == 0u64 || stream > d.lanes.len() { return ack_err(1u32, stream.to_u32()) }
+    let index = stream - 1u64
+    if d.arms[index].zone == 0u32 { return ack_err(1u32, stream.to_u32()) }
+    let closed: u32 = if open { 0u32 } else { 1u32 }
+    if d.arms[index].closed != closed {
+        d.arms[index].closed = closed
+        d.lanes[index].revision = d.lanes[index].revision + 1u32
+        d.lanes[index].replans = d.lanes[index].replans + u32_sat_sub(d.lanes[index].n, d.arms[index].entered)
+        d.lanes[index].changed = tick
+    }
+    ack_ok(d.lanes[index].revision)
+}
+
+@deterministic
+pub fn District.set_barrier(mut d: District, stream: u64, distance: f32, closed: bool, tick: u32) -> Ack {
+    if stream == 0u64 || stream > d.lanes.len() { return ack_err(1u32, stream.to_u32()) }
+    let index = stream - 1u64
+    if d.lanes[index].n == 0u32 { return ack_err(1u32, stream.to_u32()) }
+    if distance < d.lanes[index].radius || distance > d.lanes[index].travel {
+        return ack_err(4u32, stream.to_u32())
+    }
+    if d.arms[index].zone != 0u32 && closed && distance >= d.arms[index].lo {
+        return ack_err(22u32, stream.to_u32())
+    }
+    let closed_u: u32 = if closed { 1u32 } else { 0u32 }
+    if d.lanes[index].closed != closed_u || d.lanes[index].stop != distance {
+        d.lanes[index].closed = closed_u
+        d.lanes[index].stop = distance
+        d.lanes[index].changed = tick
+        d.lanes[index].revision = d.lanes[index].revision + 1u32
+        d.lanes[index].replans = d.lanes[index].replans + u32_sat_sub(d.lanes[index].n, d.lanes[index].reached)
+    }
+    ack_ok(d.lanes[index].revision)
+}
+
+@deterministic
+pub fn District.redirect(mut d: District, stream: u64, id: u32, goal: f32) -> Ack {
+    if stream == 0u64 || stream > d.lanes.len() { return ack_err(1u32, id) }
+    let index = stream - 1u64
+    let l = d.lanes[index]
+    if l.n == 0u32 || id < l.first || id >= l.first + l.n { return ack_err(1u32, id) }
+    if d.arms[index].zone != 0u32 && goal <= d.arms[index].hi + 0.02f32 { return ack_err(22u32, id) }
+    let loc = id - l.first
+    let k = (id - d.base_id).to_u64()
+    let gap = l.radius * 2.0f32 + 0.04f32
+    if goal < d.records[k][0u64]
+        || (loc >= l.columns && goal > d.records[k - l.columns.to_u64()][2u64] - gap)
+        || (loc + l.columns < l.n && goal < d.records[k + l.columns.to_u64()][2u64] + gap)
+    {
+        return ack_err(8u32, id)
+    }
+    d.records[k][2u64] = goal
+    d.records[k][3u64] = 0.0f32
+    d.lanes[index].replans = d.lanes[index].replans + 1u32
+    d.lanes[index].revision = d.lanes[index].revision + 1u32
+    ack_ok(id)
+}
+
+@deterministic
+@overflow(wrap)
+priv fn mul_271_wrap(id: u32) -> u32 {
+    id * 271u32
+}
+
+@deterministic
+pub fn District.advance(mut d: District, tick: u32) {
+    let active = d.n.to_u64() + d.ambient.to_u64()
+    if active == 0u64 {
+        if d.had_gpu_data || d.header[0u64][1u64] > 0.0f32 {
+            d.header[0u64] = [0.0f32; 4]
+            d.had_gpu_data = false
+        }
+        return
+    }
+    d.had_gpu_data = true
+    d.integrated = tick
+    if d.paused == 0u32 {
+        let arms_len = d.arms.len()
+        for zi in 0u64..d.zones.len() {
+            if d.zones[zi].pair[0u64] != 0u32 {
+                let zn = d.zones[zi]
+                zn.decide(mut d.arms.items.slice_mut(0u64, arms_len))
+                d.zones[zi] = zn
+            }
+        }
+    }
+    let active_streams = d.active_stream_count()
+    d.header[0u64] = [
+        d.n.to_f32(),
+        d.ambient.to_f32(),
+        tick.to_f32(),
+        active_streams.to_f32(),
+    ]
+    for index in 0u64..d.lanes.len() {
+        let l = d.lanes[index]
+        if l.n == 0u32 { continue }
+        while d.balance[index].len() < l.columns.to_u64() {
+            d.balance[index].push([0u16, 0u16])
+        }
+        let arm = d.arms[index]
+        let controlled = arm.zone != 0u32 && d.paused == 0u32
+        if controlled { arm.reset() }
+        l.updated = 0u32
+        l.checked = 0u32
+        l.age = 0u32
+        l.held = 0u32
+        l.reached = 0u32
+        l.busiest = 0u32
+        let gap = 2.0f32 * l.radius + 0.04f32
+        let age = u32_sat_sub(tick, l.created)
+        for column in 0u32..l.columns {
+            let lag = u32_min(district_phase(column, l.stride, age), age)
+            l.age = u32_max(l.age, lag)
+            let cnt = d.balance[index][column.to_u64()]
+            if lag > 0u32 && d.paused == 0u32 {
+                l.held = l.held + cnt[0u64].to_u32()
+                l.reached = l.reached + cnt[1u64].to_u32()
+                l.busiest = u32_max(l.busiest, cnt[0u64].to_u32())
+                continue
+            }
+            let before = l.reached
+            let dt = u32_min(l.stride, u32_max(age, 1u32)).to_f32() * DT
+            let upper: f32 = 1.0e8f32
+            let i: u32 = column
+            let backlog: u32 = 0u32
+            while i < l.n {
+                let id = l.first + i
+                let rec_idx = (id - d.base_id).to_u64()
+                let sample = d.records[rec_idx]
+                if sample[3u64] <= 0.0f32 {
+                    l.updated = l.updated + 1u32
+                    let desired = sample[2u64]
+                    let current = sample[0u64]
+                    let goal = pe_math.f32_min(desired, upper)
+                    if l.closed != 0u32 && current < l.stop {
+                        goal = pe_math.f32_min(goal, l.stop - l.radius)
+                    }
+                    if controlled && arm.grant == 0u32 && current <= arm.lo {
+                        goal = pe_math.f32_min(goal, arm.lo)
+                    }
+                    let max_speed = l.speed[0u64]
+                        + (l.speed[1u64] - l.speed[0u64]) * noise(l.seed ^ mul_271_wrap(id))
+                    let velocity = pe_math.f32_min(sample[1u64] + dt * l.accel, max_speed)
+                    let advance = if d.paused != 0u32 {
+                        0.0f32
+                    } else {
+                        let rem = goal - current
+                        pe_math.f32_min(velocity * dt, if rem > 0.0f32 { rem } else { 0.0f32 })
+                    }
+                    sample[0u64] = sample[0u64] + advance
+                    if controlled && current < arm.hi {
+                        if arm.grant == 0u32 && current <= arm.lo {
+                            sample[0u64] = pe_math.f32_min(sample[0u64], arm.lo)
+                        }
+                        sample = arm.observe(current, sample, l.closed == 0u32 || sample[0u64] >= l.stop)
+                    }
+                    sample[1u64] = advance / dt
+                    if desired - sample[0u64] <= 0.0001f32 {
+                        sample[3u64] = tick.to_f32()
+                        sample[1u64] = 0.0f32
+                    }
+                    if i >= l.columns {
+                        l.checked = l.checked + 1u32
+                        l.least = pe_math.f32_min(l.least, upper + gap - sample[0u64])
+                    }
+                    d.records[rec_idx] = sample
+                }
+                if sample[3u64] > 0.0f32 {
+                    l.reached = l.reached + 1u32
+                } else if sample[1u64] < 0.018f32 {
+                    l.held = l.held + 1u32
+                    backlog = backlog + 1u32
+                }
+                upper = sample[0u64] - gap
+                i = i + l.columns
+            }
+            let b0 = u32_min(backlog, U16_MAX).to_u16()
+            let b1 = u32_min(l.reached - before, U16_MAX).to_u16()
+            d.balance[index][column.to_u64()] = [b0, b1]
+            l.busiest = u32_max(l.busiest, backlog)
+        }
+        d.arms[index] = arm
+        d.lanes[index] = l
+    }
+}
+
+/// Build dense GPU district buffer slice & dense `drawRows` index table for `district.wgsl`.
+@deterministic
+pub fn District.build_gpu_packets(
+    d: District,
+    mut out_district: Vec<[f32; 4]>,
+    mut out_draw_rows: Vec<u32>,
+) {
+    let active = d.n.to_u64() + d.ambient.to_u64()
+    out_district.clear()
+    out_draw_rows.clear()
+    if active == 0u64 { return }
+
+    let active_streams = d.active_stream_count()
+    let record_offset = DISTRICT_HEADER_ROWS + active_streams * STREAM_HEADER_ROWS
+    let rec_count = u64_min(d.n.to_u64(), d.records.len())
+
+    out_district.push([
+        d.n.to_f32(),
+        d.ambient.to_f32(),
+        d.integrated.to_f32(),
+        active_streams.to_f32(),
+    ])
+    out_district.push(d.header[1u64])
+    out_district.push(d.header[2u64])
+    out_district.push(d.header[3u64])
+    out_district.push([d.header[4u64][0u64], record_offset.to_f32(), 0.0f32, 0.0f32])
+    out_district.push([0.0f32; 4])
+    out_district.push([0.0f32; 4])
+    out_district.push([0.0f32; 4])
+
+    for i in 0u64..d.lanes.len() {
+        let l = d.lanes[i]
+        if l.n == 0u32 { continue }
+        let age = u32_sat_sub(d.integrated, l.created)
+        out_district.push(row(l.origin, (l.first - d.base_id).to_f32()))
+        out_district.push(row(l.heading, l.n.to_f32()))
+        out_district.push([l.step[0u64], l.columns.to_f32(), l.stride.to_f32(), age.to_f32()])
+        out_district.push(row(l.tint, l.radius))
+        out_district.push([
+            l.closed.to_f32(),
+            l.stop,
+            l.revision.to_f32(),
+            if l.film_ids { 1.0f32 } else { 0.0f32 },
+        ])
+    }
+
+    for i in 0u64..rec_count {
+        out_district.push(d.records[i])
+    }
+
+    let used = (active + DRAW_LAYERS - 1u64) / DRAW_LAYERS
+    for i in 0u64..used {
+        out_draw_rows.push(i.to_u32())
+    }
+}
+
+pub fn District.query_crossing(d: District, stream: u64, tick: u32) -> std.json.Value {
+    let a = if stream > 0u64 && stream - 1u64 < d.arms.len() {
+        d.arms[stream - 1u64]
+    } else {
+        Arm.default()
+    }
+    let zone = if a.zone != 0u32 && (a.zone - 1u32).to_u64() < d.zones.len() {
+        d.zones[(a.zone - 1u32).to_u64()]
+    } else {
+        Zone.default()
+    }
+    let o = JObj.new()
+    o.put("integrated", ju32(d.integrated))
+    o.put("other", ju32(a.other))
+    o.put("owner", ju32(zone.owner))
+    o.put("token", ju32(zone.token))
+    o.put("draining", jbool(zone.draining != 0u32))
+    o.put("quantum", ju32(zone.quantum))
+    o.put("elapsed", ju32(zone.elapsed))
+    o.put("center", jvec3(zone.center))
+    o.put("section", jvec2([a.lo, a.hi]))
+    o.put("clearance", jf32(zone.clearance))
+    o.put("open", jbool(a.zone != 0u32 && a.closed == 0u32))
+    o.put("grant", jbool(a.grant != 0u32 && a.closed == 0u32 && d.paused == 0u32))
+    o.put("inside", ju32(u32_sat_sub(a.entered, a.exited)))
+    o.put("admitted", ju32(a.entered))
+    o.put("exited", ju32(a.exited))
+    o.put("grants", ju32(a.grants))
+    o.put("demand", ju32(a.demand))
+    o.put("waiting", ju32(a.waiting))
+    o.put("oldest", ju32(a.oldest))
+    o.put("peak", ju32(a.peak))
+    o.put("checks", ju32(a.checks))
+    o.put("tick", ju32(tick))
+    o.build()
+}
+
+pub fn District.query_population(d: District, stream: u64, tick: u32) -> std.json.Value {
+    let l = if stream > 0u64 && stream - 1u64 < d.lanes.len() {
+        d.lanes[stream - 1u64]
+    } else {
+        Lane.default()
+    }
+    let o = JObj.new()
+    o.put("integrated", ju32(d.integrated))
+    o.put("count", ju32(l.n))
+    o.put("first", ju32(l.first))
+    o.put("columns", ju32(l.columns))
+    o.put("tier", ju32(if l.stride > 1u32 { 3u32 } else { 2u32 }))
+    o.put("stride", ju32(l.stride))
+    o.put("logical", ju32(d.n))
+    o.put("ambient", ju32(d.ambient))
+    o.put("revision", ju32(l.revision))
+    o.put("replans", ju32(l.replans))
+    o.put("checks", ju32(l.checked))
+    o.put("updated", ju32(l.updated))
+    o.put("age", ju32(l.age))
+    o.put("waiting", ju32(l.held))
+    o.put("arrived", ju32(l.reached))
+    o.put("longest", ju32(l.busiest))
+    o.put("minimum", jf32(l.least))
+    o.put("tick", ju32(tick))
+    o.build()
+}
+
+pub fn District.query_pedestrians(d: District, stream: u64, offset: u32, tick: u32) -> std.json.Value {
+    let l = if stream > 0u64 && stream - 1u64 < d.lanes.len() {
+        d.lanes[stream - 1u64]
+    } else {
+        Lane.default()
+    }
+    let ids = Vec.with_capacity<std.json.Value>(32u64)
+    let positions = Vec.with_capacity<std.json.Value>(32u64)
+    let goals = Vec.with_capacity<std.json.Value>(32u64)
+    let states = Vec.with_capacity<std.json.Value>(32u64)
+    let held = Vec.with_capacity<std.json.Value>(32u64)
+    for j in 0u32..32u32 {
+        let loc = offset + j
+        if loc >= l.n {
+            ids.push(ju32(0u32))
+            positions.push(jvec3(ZERO))
+            goals.push(jvec3(ZERO))
+            states.push(jvec4([0.0f32; 4]))
+            held.push(ju32(0u32))
+            continue
+        }
+        let id = l.first + loc
+        let rec_idx = (id - d.base_id).to_u64()
+        let q = if rec_idx < d.records.len() { d.records[rec_idx] } else { [0.0f32; 4] }
+        let age = u32_sat_sub(d.integrated, l.created)
+        let cols = u32_max(l.columns, 1u32)
+        let neg_q3 = if -q[3u64] > 0.0f32 { -q[3u64] } else { 0.0f32 }
+        let pos_q3 = if q[3u64] > 0.0f32 { q[3u64] } else { 0.0f32 }
+        ids.push(ju32(id))
+        held.push(ju32(neg_q3.to_u32()))
+        positions.push(jvec3(lane_position(l, loc, q[0u64])))
+        goals.push(jvec3(lane_position(l, loc, q[2u64])))
+        states.push(jvec4([
+            q[1u64],
+            q[2u64] - q[0u64],
+            u32_min(district_phase(loc % cols, l.stride, age), age).to_f32(),
+            pos_q3,
+        ]))
+    }
+    let o = JObj.new()
+    o.put("integrated", ju32(d.integrated))
+    o.put("ids", jlist(move ids))
+    o.put("positions", jlist(move positions))
+    o.put("goals", jlist(move goals))
+    o.put("state", jlist(move states))
+    o.put("heldTicks", jlist(move held))
+    o.put("tick", ju32(tick))
+    o.build()
+}

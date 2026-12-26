@@ -1,0 +1,191 @@
+/// Pure-Blood core input state queue matching `crates/render/src/input.rs` and
+/// `ffi/sdl3/scancode.blood` (`KeyboardEvent.code`, pointer deltas, W3C gamepad seats).
+namespace pe_render
+
+pub const MAX_GAMEPAD_SEATS: u64 = 4u64
+
+/// Quantizes an analog input level to thousandths without negative zero (matching `input.rs::round3`).
+pub fn round3(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    let scaled = v * 1000.0
+    let fl = std.f64.floor(scaled)
+    let r = if scaled - fl >= 0.5 { fl + 1.0 } else { fl }
+    let q = r / 1000.0
+    if q == 0.0 { 0.0 } else { q }
+}
+
+/// Radial stick deadzone matching `web/player.mjs::radial` & `crates/render/src/input/pads.rs::radial`.
+pub fn radial_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
+    let m = std.f32.sqrt(x * x + y * y)
+    if m <= deadzone || !std.f32.is_finite(m) || m <= 1.0e-7f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let span = 1.0f32 - deadzone
+    if span <= 1.0e-6f32 { return (0.0f32, 0.0f32) }
+    let mag = pe_math.f32_clamp((m - deadzone) / span, 0.0f32, 1.0f32)
+    let s = mag / m
+    (x * s, y * s)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GamepadState {
+    pub connected: bool
+    pub buttons: [f32; 16]
+    pub axes: [f32; 4]
+}
+
+pub fn GamepadState.disconnected() -> GamepadState {
+    GamepadState {
+        connected: false
+        buttons: [0.0f32; 16]
+        axes: [0.0f32; 4]
+    }
+}
+
+/// Snapshot sampled for one deterministic simulation/render tick.
+@derive(Copy, Eq, Show)
+pub struct InputSample {
+    pub move_x: f32
+    pub move_y: f32
+    pub look_dx: f32
+    pub look_dy: f32
+    pub wheel_x: f32
+    pub wheel_y: f32
+    pub pointer_buttons: u32
+    pub modifiers: u32
+    pub jump_held: bool
+    pub sprint_held: bool
+}
+
+/// Mutable per-frame input accumulator fed by `ffi/sdl3` (desktop) or DOM events (web).
+pub struct InputQueue {
+    priv keys_down: Vec<str>
+    priv keys_pressed: Vec<str>
+    pub pointer_dx: f32
+    pub pointer_dy: f32
+    pub wheel_x: f32
+    pub wheel_y: f32
+    pub pointer_buttons: u32
+    pub modifiers: u32
+    pub move_deadzone: f32
+    pub look_deadzone: f32
+    pub pads: [GamepadState; 4]
+}
+
+pub fn InputQueue.new() -> InputQueue {
+    InputQueue {
+        keys_down: Vec.with_capacity<str>(16u64)
+        keys_pressed: Vec.with_capacity<str>(16u64)
+        pointer_dx: 0.0f32
+        pointer_dy: 0.0f32
+        wheel_x: 0.0f32
+        wheel_y: 0.0f32
+        pointer_buttons: 0u32
+        modifiers: 0u32
+        move_deadzone: 0.17f32
+        look_deadzone: 0.17f32
+        pads: [
+            GamepadState.disconnected(),
+            GamepadState.disconnected(),
+            GamepadState.disconnected(),
+            GamepadState.disconnected(),
+        ]
+    }
+}
+
+pub fn InputQueue.is_key_down(q: InputQueue, code: str) -> bool {
+    for i in 0u64..q.keys_down.len() {
+        if q.keys_down[i] == code { return true }
+    }
+    false
+}
+
+pub fn InputQueue.was_key_pressed(q: InputQueue, code: str) -> bool {
+    for i in 0u64..q.keys_pressed.len() {
+        if q.keys_pressed[i] == code { return true }
+    }
+    false
+}
+
+pub fn InputQueue.on_key_down(mut q: InputQueue, code: str, mods: u32) {
+    q.modifiers = mods
+    if !q.is_key_down(code) {
+        q.keys_down.push(code.clone())
+        q.keys_pressed.push(code.clone())
+    }
+}
+
+pub fn InputQueue.on_key_up(mut q: InputQueue, code: str, mods: u32) {
+    q.modifiers = mods
+    let n = q.keys_down.len()
+    let i = 0u64
+    while i < n {
+        if q.keys_down[i] == code {
+            let last = n - 1u64
+            if i < last { q.keys_down.swap(i, last) }
+            let _ = try q.keys_down.pop()
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn InputQueue.on_pointer_delta(mut q: InputQueue, dx: f32, dy: f32) {
+    if std.f32.is_finite(dx) { q.pointer_dx = q.pointer_dx + dx }
+    if std.f32.is_finite(dy) { q.pointer_dy = q.pointer_dy + dy }
+}
+
+pub fn InputQueue.on_wheel(mut q: InputQueue, dx: f32, dy: f32) {
+    if std.f32.is_finite(dx) { q.wheel_x = q.wheel_x + dx }
+    if std.f32.is_finite(dy) { q.wheel_y = q.wheel_y + dy }
+}
+
+pub fn InputQueue.set_gamepad(mut q: InputQueue, seat: u64, state: GamepadState) {
+    if seat < MAX_GAMEPAD_SEATS {
+        q.pads[seat] = state
+    }
+}
+
+/// Samples normalized movement/look controls (combining WASD/Arrows + seat-0 gamepad deadzone).
+pub fn InputQueue.sample(q: InputQueue) -> InputSample {
+    let kx: f32 = (if q.is_key_down("KeyD") || q.is_key_down("ArrowRight") { 1.0f32 } else { 0.0f32 })
+        - (if q.is_key_down("KeyA") || q.is_key_down("ArrowLeft") { 1.0f32 } else { 0.0f32 })
+    let ky: f32 = (if q.is_key_down("KeyW") || q.is_key_down("ArrowUp") { 1.0f32 } else { 0.0f32 })
+        - (if q.is_key_down("KeyS") || q.is_key_down("ArrowDown") { 1.0f32 } else { 0.0f32 })
+
+    let mx = kx
+    let my = ky
+    let lx = q.pointer_dx
+    let ly = q.pointer_dy
+
+    if q.pads[0u64].connected {
+        let (gx, gy) = radial_deadzone(q.pads[0u64].axes[0u64], -q.pads[0u64].axes[1u64], q.move_deadzone)
+        let (rx, ry) = radial_deadzone(q.pads[0u64].axes[2u64], q.pads[0u64].axes[3u64], q.look_deadzone)
+        mx = pe_math.f32_clamp(mx + gx, -1.0f32, 1.0f32)
+        my = pe_math.f32_clamp(my + gy, -1.0f32, 1.0f32)
+        lx = lx + rx
+        ly = ly + ry
+    }
+
+    InputSample {
+        move_x: round3(mx.to_f64()).to_f32()
+        move_y: round3(my.to_f64()).to_f32()
+        look_dx: round3(lx.to_f64()).to_f32()
+        look_dy: round3(ly.to_f64()).to_f32()
+        wheel_x: round3(q.wheel_x.to_f64()).to_f32()
+        wheel_y: round3(q.wheel_y.to_f64()).to_f32()
+        pointer_buttons: q.pointer_buttons
+        modifiers: q.modifiers
+        jump_held: q.is_key_down("Space") || (q.pads[0u64].connected && q.pads[0u64].buttons[0u64] > 0.5f32)
+        sprint_held: q.is_key_down("ShiftLeft") || q.is_key_down("ShiftRight")
+    }
+}
+
+/// Clears edge-triggered deltas after a tick consumes the sampled input.
+pub fn InputQueue.commit(mut q: InputQueue) {
+    q.keys_pressed.clear()
+    q.pointer_dx = 0.0f32
+    q.pointer_dy = 0.0f32
+    q.wheel_x = 0.0f32
+    q.wheel_y = 0.0f32
+}

@@ -1,0 +1,1527 @@
+/// Unified authoring and cooker plugin (`CrowdsAuthorPlugin: pe_plugin.AuthorPlugin`).
+/// Ports ALL 5 cooker tools (`crowds.describe`, `crowds.create`, `crowds.edit`,
+/// `crowds.validate`, `crowds.plan`) with embedded `CATALOG_JSON` (all 10 presets),
+/// RFC 6902 atomic JSON Pointer edits + SHA-256 `documentSha256`, footprint/crossing
+/// validation, and all 4 project authoring/inspection commands (`crowds.configure`,
+/// `crowds.clear`, `crowds.inspect`, `crowds.query`) with `pe_plugin.Grant` checks.
+/// 1:1 port of `plugins/crowds/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+priv const DOC_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+
+// ============================================================================
+// Cooker Document Normalization, SHA-256 Digest & Validation Helpers
+// ============================================================================
+
+priv fn cook_limits() -> std.json.Value {
+    let o = JObj.new()
+    o.put("members", ju64(MAX_CONFIGURABLE_MEMBERS))
+    o.put("groups", ju64(MAX_CONFIGURABLE_GROUPS))
+    o.put("fields", ju64(MAX_CONFIGURABLE_FIELDS))
+    o.put("points", ju64(MAX_CONFIGURABLE_POINTS))
+    o.put("obstacles", ju64(MAX_CONFIGURABLE_OBSTACLES))
+    o.put("perTick", ju64(MAX_CONFIGURABLE_MEMBERS))
+    o.put("logical", ju64(MAX_CONFIGURABLE_LOGICAL))
+    o.put("ambient", ju64(MAX_CONFIGURABLE_AMBIENT))
+    o.put("streams", ju64(MAX_CONFIGURABLE_STREAMS))
+    o.build()
+}
+
+pub fn normalize_document(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(normalize_document(items[i])) }
+            jlist(move out)
+        }
+        .Object { keys, values } => {
+            // Sort keys lexicographically (matching Rust serde_json::Map BTreeMap!)
+            let n = keys.len()
+            let order = Vec.with_capacity<u64>(n)
+            for i in 0u64..n { order.push(i) }
+            let i: u64 = 1u64
+            while i < n {
+                let j: u64 = i
+                while j > 0u64 && pe_codec.cmp_str_bytes(keys[order[j - 1u64]], keys[order[j]]) is .Greater {
+                    order.swap(j - 1u64, j)
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for k in 0u64..n {
+                let idx = order[k]
+                ks.push(keys[idx].clone())
+                vs.push(normalize_document(values[idx]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+        .Number { value } => {
+            if j_as_f64(v) is .Some(x) {
+                return jnum_norm(x)
+            }
+            std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        }
+        _ => jclone(v)
+    }
+}
+
+pub fn document_digest(v: std.json.Value) -> str {
+    let norm = normalize_document(v)
+    pe_codec.sha256_str(jencode_sorted(norm))
+}
+
+priv fn cook_fields(v: std.json.Value, p: str, names: [str]) fails { CrowdsError } {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok: bool = false
+                for j in 0u64..names.len() { if names[j] == k { ok = true; break } }
+                if !ok { fail crowds_err("${p}/${k} is not a supported field") }
+            }
+        }
+        _ => fail crowds_err("${p} needs an object")
+    }
+}
+
+priv fn cook_number(v: std.json.Value, p: str, a: f64, b: f64) -> f64 fails { CrowdsError } {
+    let .Some(x) = j_as_f64(v) else { fail crowds_err("${p} needs a number in [${a}, ${b}]") }
+    if x < a || x > b { fail crowds_err("${p} needs a number in [${a}, ${b}]") }
+    x
+}
+
+priv fn cook_integer(v: std.json.Value, p: str, a: u32, b: u32) -> u32 fails { CrowdsError } {
+    let n = cook_number(v, p, a.to_f64(), b.to_f64())?
+    if std.f64.floor(n) != n { fail crowds_err("${p} needs an integer") }
+    n.to_u32()
+}
+
+priv fn cook_vec2(v: std.json.Value, p: str, a: f64, b: f64) -> [f64; 2] fails { CrowdsError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail crowds_err("${p} needs 2 coordinates") }
+            let x0 = cook_number(items[0u64], "${p}/0", a, b)?
+            let x1 = cook_number(items[1u64], "${p}/1", a, b)?
+            [x0, x1]
+        }
+        _ => fail crowds_err("${p} needs 2 coordinates")
+    }
+}
+
+priv fn cook_vec3_r(v: std.json.Value, p: str, a: f64, b: f64) -> [f64; 3] fails { CrowdsError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail crowds_err("${p} needs 3 coordinates") }
+            let x0 = cook_number(items[0u64], "${p}/0", a, b)?
+            let x1 = cook_number(items[1u64], "${p}/1", a, b)?
+            let x2 = cook_number(items[2u64], "${p}/2", a, b)?
+            [x0, x1, x2]
+        }
+        _ => fail crowds_err("${p} needs 3 coordinates")
+    }
+}
+
+priv fn cook_vec3(v: std.json.Value, p: str) -> [f64; 3] fails { CrowdsError } {
+    cook_vec3_r(v, p, -100_000.0, 100_000.0)?
+}
+
+priv fn cook_vec4(v: std.json.Value, p: str, a: f64, b: f64) -> [f64; 4] fails { CrowdsError } {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail crowds_err("${p} needs 4 coordinates") }
+            let x0 = cook_number(items[0u64], "${p}/0", a, b)?
+            let x1 = cook_number(items[1u64], "${p}/1", a, b)?
+            let x2 = cook_number(items[2u64], "${p}/2", a, b)?
+            let x3 = cook_number(items[3u64], "${p}/3", a, b)?
+            [x0, x1, x2, x3]
+        }
+        _ => fail crowds_err("${p} needs 4 coordinates")
+    }
+}
+
+priv fn cook_text(v: std.json.Value, p: str) -> str fails { CrowdsError } {
+    let .Some(s) = j_as_str(v) else { fail crowds_err("${p} needs a nonempty string up to 256 bytes") }
+    if s.trim().is_empty() || s.len() > 256u64 {
+        fail crowds_err("${p} needs a nonempty string up to 256 bytes")
+    }
+    s
+}
+
+priv fn cook_flag(v: std.json.Value, p: str) -> bool fails { CrowdsError } {
+    let .Some(b) = j_as_bool(v) else { fail crowds_err("${p} needs a boolean") }
+    b
+}
+
+priv fn cook_id(v: std.json.Value, p: str) -> str fails { CrowdsError } {
+    let t = cook_text(v, p)?
+    if t.len() > 64u64
+        || t == "__proto__" || t == "prototype" || t == "constructor"
+        || t == "valueOf" || t == "toString" || t == "hasOwnProperty"
+        || t == "isPrototypeOf" || t == "propertyIsEnumerable" || t == "toLocaleString"
+    {
+        fail crowds_err("${p} needs an unambiguous name of up to 64 bytes")
+    }
+    let bytes: [u8] = t
+    for i in 0u64..bytes.len() {
+        if bytes[i] < 32u8 || bytes[i] == 127u8 {
+            fail crowds_err("${p} needs an unambiguous name of up to 64 bytes")
+        }
+    }
+    t
+}
+
+priv fn cook_array(v: std.json.Value, k: str, max_len: u64) -> Vec<std.json.Value> fails { CrowdsError } {
+    let .Some(val) = jget(v, k) else { return Vec.new<std.json.Value>() }
+    match val {
+        .List { items } => {
+            if items.len() > max_len { fail crowds_err("${k} needs an array with at most ${max_len} entries") }
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            out
+        }
+        _ => fail crowds_err("${k} needs an array with at most ${max_len} entries")
+    }
+}
+
+priv fn cook_shape(v: std.json.Value, depth: u64) fails { CrowdsError } {
+    if depth > 32u64 { fail crowds_err("Recipe exceeds depth 32") }
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k.len() > 128u64 || k == "__proto__" || k == "constructor" || k == "prototype" {
+                    fail crowds_err("Recipe has a reserved or oversized key")
+                }
+                cook_shape(values[i], depth + 1u64)?
+            }
+        }
+        .List { items } => {
+            for i in 0u64..items.len() { cook_shape(items[i], depth + 1u64)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn nonzero64(x: [f64; 3]) -> bool {
+    x[0u64] * x[0u64] + x[1u64] * x[1u64] + x[2u64] * x[2u64] > 1.0e-12
+}
+
+priv fn delta64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn det64(u: [f64; 3], v: [f64; 3]) -> f64 {
+    u[0u64] * v[2u64] - u[2u64] * v[0u64]
+}
+
+priv fn foot_gap64(a: [f64; 3], ra: f64, b: [f64; 3], rb: f64) -> f64 {
+    let d = delta64(a, b)
+    std.f64.sqrt(d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]) - ra - rb
+}
+
+priv fn local_pos64(origin: [f64; 3], fwd: [f64; 2], off: [f64; 3]) -> [f64; 3] {
+    let a = fwd[0u64]; let b = fwd[1u64]
+    [
+        origin[0u64] + b * off[0u64] + a * off[2u64],
+        origin[1u64] + off[1u64],
+        origin[2u64] - a * off[0u64] + b * off[2u64],
+    ]
+}
+
+// ============================================================================
+// RFC 6902 Atomic JSON Pointer Patch (`add` / `replace` / `remove` / `test`)
+// ============================================================================
+
+priv fn decode_ptr_token(s: str) -> str fails { CrowdsError } {
+    let bytes: [u8] = s
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] != 126u8 {
+            out.push(bytes[i])
+            i += 1u64
+        } else {
+            if i + 1u64 >= bytes.len() { fail crowds_err("Use ~0 for ~ or ~1 for /") }
+            if bytes[i + 1u64] == 48u8 { out.push(126u8) }
+            else if bytes[i + 1u64] == 49u8 { out.push(47u8) }
+            else { fail crowds_err("Use ~0 for ~ or ~1 for /") }
+            i += 2u64
+        }
+    }
+    std.text.from_utf8(out) catch { _ => fail crowds_err("invalid UTF-8 pointer token") }
+}
+
+priv fn split_pointer(path: str) -> Vec<str> fails { CrowdsError } {
+    let bytes: [u8] = path
+    if bytes.is_empty() || bytes[0u64] != 47u8 {
+        fail crowds_err("Use an absolute JSON Pointer path")
+    }
+    let parts = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    for i in 1u64..bytes.len() {
+        if bytes[i] == 47u8 {
+            let raw = std.text.from_utf8(cur) catch { _ => fail crowds_err("bad pointer") }
+            parts.push(decode_ptr_token(raw)?)
+            cur.clear()
+        } else {
+            cur.push(bytes[i])
+        }
+    }
+    let raw_last = std.text.from_utf8(cur) catch { _ => fail crowds_err("bad pointer") }
+    parts.push(decode_ptr_token(raw_last)?)
+    if parts.len() > 32u64 { fail crowds_err("Path exceeds 32 levels") }
+    parts
+}
+
+priv fn parse_ptr_index(key: str) -> u64 fails { CrowdsError } {
+    let bytes: [u8] = key
+    if bytes.is_empty() || (bytes.len() > 1u64 && bytes[0u64] == 48u8) {
+        fail crowds_err("Invalid array index ${key}")
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c < 48u8 || c > 57u8 { fail crowds_err("Invalid array index ${key}") }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn apply_ptr_at(
+    node: std.json.Value,
+    parts: [str],
+    depth: u64,
+    verb: str,
+    val: std.json.Value,
+    full_path: str,
+) -> std.json.Value fails { CrowdsError } {
+    let key = parts[depth]
+    let is_last = depth + 1u64 == parts.len()
+    match node {
+        .Object { keys, values } => {
+            let found_idx: Option<u64> = .None
+            for i in 0u64..keys.len() {
+                if keys[i] == key { found_idx = .Some(i); break }
+            }
+            if is_last {
+                if verb != "add" && found_idx is .None { fail crowds_err("${full_path} does not exist") }
+                if verb == "test" {
+                    let .Some(fi) = found_idx else { fail crowds_err("${full_path} does not exist") }
+                    if !jeq(values[fi], val) { fail crowds_err("${full_path} has changed") }
+                    return jclone(node)
+                }
+                let ks = Vec.with_capacity<str>(keys.len() + 1u64)
+                let vs = Vec.with_capacity<std.json.Value>(values.len() + 1u64)
+                for i in 0u64..keys.len() {
+                    if verb == "remove" && found_idx == .Some(i) { continue }
+                    ks.push(keys[i].clone())
+                    if found_idx == .Some(i) { vs.push(jclone(val)) } else { vs.push(jclone(values[i])) }
+                }
+                if verb != "remove" && found_idx is .None {
+                    ks.push(key.clone())
+                    vs.push(jclone(val))
+                }
+                return std.json.Value.Object { keys: move ks.items, values: move vs.items }
+            }
+            let .Some(fi) = found_idx else { fail crowds_err("${full_path} does not exist") }
+            let updated = apply_ptr_at(values[fi], parts, depth + 1u64, verb, val, full_path)?
+            let ks = Vec.with_capacity<str>(keys.len())
+            let vs = Vec.with_capacity<std.json.Value>(values.len())
+            for i in 0u64..keys.len() {
+                ks.push(keys[i].clone())
+                if i == fi { vs.push(jclone(updated)) } else { vs.push(jclone(values[i])) }
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+        .List { items } => {
+            if is_last {
+                let idx = if key == "-" && verb == "add" { items.len() } else { parse_ptr_index(key)? }
+                if idx > items.len() || (idx == items.len() && verb != "add") {
+                    fail crowds_err("${full_path} does not exist")
+                }
+                if verb == "test" {
+                    if !jeq(items[idx], val) { fail crowds_err("${full_path} has changed") }
+                    return jclone(node)
+                }
+                let out = Vec.with_capacity<std.json.Value>(items.len() + 1u64)
+                if verb == "add" {
+                    for i in 0u64..idx { out.push(jclone(items[i])) }
+                    out.push(jclone(val))
+                    for i in idx..items.len() { out.push(jclone(items[i])) }
+                } else if verb == "remove" {
+                    for i in 0u64..items.len() { if i != idx { out.push(jclone(items[i])) } }
+                } else {
+                    for i in 0u64..items.len() {
+                        if i == idx { out.push(jclone(val)) } else { out.push(jclone(items[i])) }
+                    }
+                }
+                return jlist(move out)
+            }
+            let idx = parse_ptr_index(key)?
+            if idx >= items.len() { fail crowds_err("${full_path} does not exist") }
+            let updated = apply_ptr_at(items[idx], parts, depth + 1u64, verb, val, full_path)?
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                if i == idx { out.push(jclone(updated)) } else { out.push(jclone(items[i])) }
+            }
+            jlist(move out)
+        }
+        _ => fail crowds_err("${full_path} does not exist")
+    }
+}
+
+priv fn apply_change(root: std.json.Value, op: std.json.Value) -> std.json.Value fails { CrowdsError } {
+    let allowed: [str; 3] = ["op", "path", "value"]
+    cook_fields(op, "operation", allowed)?
+    let path = cook_text(jget_or_null(op, "path"), "path")?
+    let verb = cook_text(jget_or_null(op, "op"), "op")?
+    if !(verb == "add" || verb == "replace" || verb == "remove" || verb == "test") {
+        fail crowds_err("op must be add, replace, remove or test")
+    }
+    let has_val = jhas(op, "value")
+    if has_val == (verb == "remove") {
+        fail crowds_err("Supply value for add, replace and test only")
+    }
+    let parts = split_pointer(path)?
+    let val = jget_or_null(op, "value")
+    apply_ptr_at(root, parts.view_of(), 0u64, verb, val, path)?
+}
+
+priv fn resolve_source(args: std.json.Value, cat: std.json.Value, method: str) -> std.json.Value fails { CrowdsError } {
+    if method == "edit" {
+        let allowed: [str; 5] = ["preset", "recipe", "source", "changes", "expected"]
+        cook_fields(args, "args", allowed)?
+    } else {
+        let allowed: [str; 3] = ["preset", "recipe", "source"]
+        cook_fields(args, "args", allowed)?
+    }
+    let has_preset = jhas(args, "preset")
+    let has_recipe = jhas(args, "recipe")
+    let has_source = jhas(args, "source")
+    let count: u32 = (if has_preset { 1u32 } else { 0u32 })
+        + (if has_recipe { 1u32 } else { 0u32 })
+        + (if has_source { 1u32 } else { 0u32 })
+    if count != 1u32 {
+        fail crowds_err("Supply one of args.preset, args.recipe or args.source")
+    }
+    let doc = if has_source {
+        jget_or_null(args, "source")
+    } else if has_preset {
+        let name = cook_text(jget_or_null(args, "preset"), "args/preset")?
+        let presets = jget_or_null(cat, "presets")
+        let .Some(pv) = jget(presets, name) else { fail crowds_err("Unknown preset ${name}") }
+        pv
+    } else {
+        jget_or_null(args, "recipe")
+    }
+    doc = normalize_document(doc)
+    if method == "edit" {
+        if jget(args, "expected") is .Some(exp) {
+            let exp_str = cook_text(exp, "args/expected")?
+            let actual = document_digest(doc)
+            if actual != exp_str {
+                fail crowds_err("expected documentSha256 ${exp_str} does not match current ${actual}")
+            }
+        }
+        let changes_val = jget_or_null(args, "changes")
+        match changes_val {
+            .List { items } => {
+                if items.len() == 0u64 || items.len() > 4096u64 {
+                    fail crowds_err("args/changes needs 1-4096 ordered edits")
+                }
+                for i in 0u64..items.len() {
+                    let norm_op = normalize_document(items[i])
+                    doc = apply_change(doc, norm_op) catch {
+                        CrowdsError { message } => fail crowds_err("changes/${i}: ${message}")
+                    }
+                }
+            }
+            _ => fail crowds_err("args/changes needs 1-4096 ordered edits")
+        }
+        doc = normalize_document(doc)
+    }
+    cook_shape(doc, 0u64)?
+    if !(doc is .Object { .. }) { fail crowds_err("source needs an object") }
+    let encoded = jencode_sorted(doc)
+    if encoded.len() > DOC_LIMIT { fail crowds_err("source exceeds ${DOC_LIMIT} bytes") }
+    doc
+}
+
+// ============================================================================
+// Cooker Schema Validation, Schedule Builder & Crossing Checker
+// ============================================================================
+
+priv fn cook_scalar(spec: std.json.Value, x: std.json.Value, path: str) fails { CrowdsError } {
+    let lo = match jget(spec, "min") { .Some(v) => match j_as_f64(v) { .Some(f) => f, .None => -3.4028234663852886e38 }, .None => -3.4028234663852886e38 }
+    let hi = match jget(spec, "max") { .Some(v) => match j_as_f64(v) { .Some(f) => f, .None => 3.4028234663852886e38 }, .None => 3.4028234663852886e38 }
+    let ty = match jget(spec, "type") { .Some(v) => match j_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+    if ty == "u32" {
+        let lo_u: u32 = if lo > 0.0 { lo.to_u32() } else { 0u32 }
+        let hi_u: u32 = if hi < U32_MAX.to_f64() { hi.to_u32() } else { U32_MAX }
+        let _ = cook_integer(x, path, lo_u, hi_u)?
+    } else if ty == "f32" {
+        let _ = cook_number(x, path, lo, hi)?
+    } else if ty == "bool" {
+        let _ = cook_flag(x, path)?
+    } else if ty == "entity" {
+        if !(x is .Null) { let _ = cook_id(x, path)? }
+    } else if ty == "vec2" {
+        let _ = cook_vec2(x, path, lo, hi)?
+    } else if ty == "vec3" {
+        let _ = cook_vec3_r(x, path, lo, hi)?
+    } else if ty == "vec4" {
+        let _ = cook_vec4(x, path, lo, hi)?
+    } else {
+        fail crowds_err("${path} has no known guest type")
+    }
+}
+
+priv fn cook_typed(schema: std.json.Value, args: std.json.Value, p: str, required: bool) fails { CrowdsError } {
+    if !(schema is .Object { .. }) { fail crowds_err("${p} needs an object") }
+    match args {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let path = "${p}/${k}"
+                let .Some(spec) = jget(schema, k) else {
+                    fail crowds_err("${path} is not declared by Crowds")
+                }
+                if jget(spec, "count") is .Some(cv) && j_as_u64(cv) is .Some(n) {
+                    match values[i] {
+                        .List { items } => {
+                            if items.len() != n { fail crowds_err("${path} needs exactly ${n} entries") }
+                            for j in 0u64..items.len() {
+                                cook_scalar(spec, items[j], "${path}/${j}")?
+                            }
+                        }
+                        _ => fail crowds_err("${path} needs exactly ${n} entries")
+                    }
+                } else {
+                    cook_scalar(spec, values[i], path)?
+                }
+            }
+            if required {
+                match schema {
+                    .Object { keys: sk, values: sv } => {
+                        for i in 0u64..sk.len() {
+                            let k = sk[i]
+                            let s = sv[i]
+                            let is_entity = match jget(s, "type") { .Some(v) => j_as_str(v) == .Some("entity"), .None => false }
+                            if !jhas(s, "default") && !is_entity && !jhas(args, k) {
+                                fail crowds_err("${p}/${k} is required")
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => fail crowds_err("${p} needs an object")
+    }
+}
+
+priv struct CookTickStat {
+    pub tick: u32
+    pub calls: u64
+    pub fuel: u64
+}
+
+priv struct CookStreamStat {
+    pub id: u32
+    pub count: u32
+    pub stride: u32
+}
+
+priv struct CookSchedRow {
+    pub tick: u32
+    pub method: str
+    pub args: std.json.Value
+    pub generated: bool
+}
+
+priv struct CookSchedule {
+    pub ticks: Vec<CookTickStat>
+    pub rows: Vec<CookSchedRow>
+    pub logical: u32
+    pub ambient: u32
+    pub streams: Vec<CookStreamStat>
+}
+
+priv fn CookSchedule.new() -> CookSchedule {
+    CookSchedule {
+        ticks: Vec.new<CookTickStat>()
+        rows: Vec.new<CookSchedRow>()
+        logical: 0u32
+        ambient: 0u32
+        streams: Vec.new<CookStreamStat>()
+    }
+}
+
+priv fn CookSchedule.add_tick_usage(mut sc: CookSchedule, tick: u32, fuel_add: u64) {
+    for i in 0u64..sc.ticks.len() {
+        if sc.ticks[i].tick == tick {
+            sc.ticks[i].calls = sc.ticks[i].calls + 1u64
+            sc.ticks[i].fuel = sc.ticks[i].fuel + fuel_add
+            return
+        }
+    }
+    sc.ticks.push(CookTickStat { tick, calls: 1u64, fuel: fuel_add })
+}
+
+priv fn CookSchedule.push(
+    mut sc: CookSchedule,
+    cat: std.json.Value,
+    tick: u32,
+    method: str,
+    args: std.json.Value,
+    path: str,
+    generated: bool,
+) fails { CrowdsError } {
+    let cmds = jget_or_null(cat, "commands")
+    let .Some(schema) = jget(cmds, method) else {
+        fail crowds_err("${path}/method needs a public command")
+    }
+    cook_typed(schema, args, "${path}/args", true)?
+
+    if method == "stream" {
+        let sv = match jget(args, "stream") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "stream"), "default") }
+        let stream = j_as_u64(sv).unwrap_or(1u64).to_u32()
+        let count = j_as_u64(jget_or_null(args, "count")).unwrap_or(0u64).to_u32()
+        let cols = j_as_u64(jget_or_null(args, "columns")).unwrap_or(0u64).to_u32()
+        for i in 0u64..sc.streams.len() {
+            if sc.streams[i].id == stream { fail crowds_err("${path}/args/stream repeats stream ${stream}") }
+        }
+        if cols > count { fail crowds_err("${path}/args/columns exceeds the stream population") }
+        let dir_v = match jget(args, "direction") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "direction"), "default") }
+        if !nonzero64(cook_vec3(dir_v, "direction")?) { fail crowds_err("${path}/args/direction must be nonzero") }
+        let rad_v = match jget(args, "radius") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "radius"), "default") }
+        let gap = 2.0 * j_as_f64(rad_v).unwrap_or(0.28) + 0.04
+        let sp_v = match jget(args, "spacing") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "spacing"), "default") }
+        let sp = cook_vec2(sp_v, "spacing", 0.0, 80.0)?
+        if sp[0u64] < gap || sp[1u64] < gap {
+            fail crowds_err("${path}/args/spacing overlaps lane footprints")
+        }
+        let spd_v = match jget(args, "speed") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "speed"), "default") }
+        let spd = cook_vec2(spd_v, "speed", 0.0, 12.0)?
+        if spd[0u64] > spd[1u64] { fail crowds_err("${path}/args/speed needs increasing limits") }
+        let next_log = sc.logical.to_u64() + count.to_u64()
+        if next_log > MAX_CONFIGURABLE_LOGICAL { fail crowds_err("Streams exceed max logical members") }
+        sc.logical = next_log.to_u32()
+        let str_v = match jget(args, "stride") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "stride"), "default") }
+        sc.streams.push(CookStreamStat { id: stream, count, stride: j_as_u64(str_v).unwrap_or(1u64).to_u32() })
+    } else if method == "audience" {
+        let cv = match jget(args, "count") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "count"), "default") }
+        sc.ambient = u32_max(sc.ambient, j_as_u64(cv).unwrap_or(0u64).to_u32())
+    } else if method == "configure" {
+        let bv = match jget(args, "bounds") { .Some(v) => v, .None => jget_or_null(jget_or_null(schema, "bounds"), "default") }
+        let b = cook_vec2(bv, "bounds", -100_000.0, 100_000.0)?
+        if b[0u64] > b[1u64] { fail crowds_err("${path}/args/bounds needs increasing limits") }
+    }
+
+    let fuel_tbl = jget_or_null(cat, "fuel")
+    let .Some(fv) = jget(fuel_tbl, method) else { fail crowds_err("Missing method budget") }
+    let fuel_cost = j_as_u64(fv).unwrap_or(0u64)
+    sc.add_tick_usage(tick, fuel_cost)
+    sc.rows.push(CookSchedRow { tick, method: method.clone(), args: jclone(args), generated })
+}
+
+priv fn CookSchedule.extra(mut sc: CookSchedule, cat: std.json.Value, d: std.json.Value, label: str) fails { CrowdsError } {
+    let arr = cook_array(d, label, MAX_CONFIGURABLE_MEMBERS)?
+    let allowed: [str; 3] = ["tick", "method", "args"]
+    for i in 0u64..arr.len() {
+        let row = arr[i]
+        let p = "${label}/${i}"
+        cook_fields(row, p, allowed)?
+        let tick = cook_integer(jget_or_null(row, "tick"), "${p}/tick", 1u32, U32_MAX)?
+        let method = cook_text(jget_or_null(row, "method"), "${p}/method")?
+        sc.push(cat, tick, method, jget_or_null(row, "args"), p, false)?
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct CookStrip {
+    pub id: u32
+    pub origin: [f64; 3]
+    pub fwd: [f64; 3]
+    pub radius: f64
+    pub half: f64
+    pub travel: f64
+    pub last: f64
+    pub allowance: f64
+    pub stride: u32
+    pub first_id: u32
+    pub count: u32
+    pub has_barrier: bool
+    pub barrier: f64
+    pub has_edit: bool
+    pub nearest_edit: f64
+    pub has_occ: bool
+    pub occ_entry: f64
+    pub occ_exit: f64
+}
+
+priv fn row_field(cat: std.json.Value, method: str, args: std.json.Value, key: str) -> std.json.Value {
+    if jget(args, key) is .Some(v) { return v }
+    jget_or_null(jget_or_null(jget_or_null(jget_or_null(cat, "commands"), method), key), "default")
+}
+
+priv fn find_strip(lanes: [CookStrip], id: u32) -> Option<u64> {
+    for i in 0u64..lanes.len() { if lanes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn check_crossings(
+    cat: std.json.Value,
+    d: std.json.Value,
+    rows: [CookSchedRow],
+    count: u64,
+) -> Vec<std.json.Value> fails { CrowdsError } {
+    let lanes = Vec.new<CookStrip>()
+    let zones = Vec.new<std.json.Value>()
+    let first_id: u32 = (u64_max(count, DEFAULT_MAX_MEMBERS) + 1u64).to_u32()
+    let has_point1: bool = false
+
+    for ri in 0u64..rows.len() {
+        let method = rows[ri].method
+        let args = rows[ri].args
+        let id = j_as_f64(row_field(cat, method, args, "stream")).unwrap_or(0.0).to_u32()
+        if method == "stream" {
+            let dir = cook_vec3(row_field(cat, method, args, "direction"), "stream direction")?
+            let len = std.f64.sqrt(dir[0u64] * dir[0u64] + dir[2u64] * dir[2u64])
+            if len < 1.0e-7 { fail crowds_err("Stream ${id} needs a horizontal direction") }
+            let step = cook_vec2(row_field(cat, method, args, "spacing"), "spacing", 0.0, 80.0)?
+            let n = j_as_f64(row_field(cat, method, args, "count")).unwrap_or(0.0).to_u32()
+            let cols = j_as_f64(row_field(cat, method, args, "columns")).unwrap_or(1.0).to_u32()
+            let radius = j_as_f64(row_field(cat, method, args, "radius")).unwrap_or(0.28)
+            let travel = j_as_f64(row_field(cat, method, args, "distance")).unwrap_or(30.0)
+            let stride = j_as_f64(row_field(cat, method, args, "stride")).unwrap_or(1.0).to_u32()
+            let origin = cook_vec3(row_field(cat, method, args, "origin"), "origin")?
+            let gap_allow = step[1u64] - 2.0 * radius - 0.04
+            let allowance = (if gap_allow > 0.0 { gap_allow } else { 0.0 }) * 0.62
+            let strip = CookStrip {
+                id, origin, fwd: [dir[0u64] / len, 0.0, dir[2u64] / len]
+                radius
+                half: 0.5 * (cols - 1u32).to_f64() * step[0u64]
+                travel
+                last: travel - ((n - 1u32) / cols).to_f64() * step[1u64]
+                allowance, stride, first_id, count: n
+                has_barrier: false, barrier: 0.0
+                has_edit: false, nearest_edit: 0.0
+                has_occ: false, occ_entry: 0.0, occ_exit: 0.0
+            }
+            match find_strip(lanes.view_of(), id) {
+                .Some(idx) => { lanes[idx] = strip }
+                .None => { lanes.push(strip) }
+            }
+            first_id = first_id + n
+        } else if method == "junction" {
+            let other = j_as_f64(row_field(cat, method, args, "other")).unwrap_or(0.0).to_u32()
+            let lo_id = u32_min(id, other)
+            let hi_id = u32_max(id, other)
+            let .Some(ia) = find_strip(lanes.view_of(), lo_id) else { fail crowds_err("junction needs an existing stream ${lo_id}") }
+            let .Some(ib) = find_strip(lanes.view_of(), hi_id) else { fail crowds_err("Unknown junction arm ${hi_id}") }
+            let a = lanes[ia]
+            let b = lanes[ib]
+            if a.id == b.id || a.has_occ || b.has_occ {
+                fail crowds_err("Crossing ${a.id} and ${b.id} needs two unassigned streams")
+            }
+            let diff = delta64(b.origin, a.origin)
+            let sine = det64(a.fwd, b.fwd)
+            let cos = std.f64.abs(a.fwd[0u64] * b.fwd[0u64] + a.fwd[2u64] * b.fwd[2u64])
+            if a.stride != 1u32 || b.stride != 1u32 || std.f64.abs(diff[1u64]) > 0.02 || std.f64.abs(sine) < 0.1 {
+                fail crowds_err("Crossing ${a.id} and ${b.id} needs stride 1, coplanar paths and a transverse angle")
+            }
+            let clearance = j_as_f64(row_field(cat, method, args, "clearance")).unwrap_or(0.12)
+            let quantum = j_as_f64(row_field(cat, method, args, "quantum")).unwrap_or(180.0).to_u32()
+            let margin = a.radius + b.radius + clearance + 0.05
+            let strips_json = Vec.with_capacity<std.json.Value>(2u64)
+            let pair_idx: [u64; 2] = [ia, ib]
+            for k in 0u64..2u64 {
+                let li = pair_idx[k]
+                let oi = pair_idx[1u64 - k]
+                let lane = lanes[li]
+                let oth = lanes[oi]
+                let center = det64(diff, oth.fwd) / sine
+                let half = (oth.half + cos * lane.half + margin) / std.f64.abs(sine)
+                let entry = center - half
+                let exit = center + half
+                if entry <= 0.01 || exit >= lane.travel || exit + 0.02 >= lane.last + lane.allowance {
+                    fail crowds_err("Crossing lacks entry or exit clearance in stream ${lane.id}")
+                }
+                if (lane.has_barrier && lane.barrier >= entry) || (lane.has_edit && lane.nearest_edit <= exit + 0.02) {
+                    fail crowds_err("Crossing cannot drain stream ${lane.id}")
+                }
+                lanes[li].has_occ = true
+                lanes[li].occ_entry = entry
+                lanes[li].occ_exit = exit
+                let so = JObj.new()
+                so.put("stream", ju32(lane.id))
+                so.put("entry", jnum_norm(entry))
+                so.put("exit", jnum_norm(exit))
+                so.put("checkIndividualDestinations", jbool(exit + 0.02 >= lane.last))
+                strips_json.push(so.build())
+            }
+            let zo = JObj.new()
+            zo.put("streams", ju32_slice([a.id, b.id]))
+            zo.put("strips", jlist(move strips_json))
+            zo.put("quantum", ju32(quantum))
+            zones.push(zo.build())
+        } else if method == "admission" {
+            let .Some(li) = find_strip(lanes.view_of(), id) else { fail crowds_err("admission needs an existing stream ${id}") }
+            if !lanes[li].has_occ { fail crowds_err("Admission needs a junction on stream ${id}") }
+        } else if method == "barrier" {
+            let .Some(li) = find_strip(lanes.view_of(), id) else { fail crowds_err("barrier needs an existing stream ${id}") }
+            let at = j_as_f64(row_field(cat, method, args, "distance")).unwrap_or(0.0)
+            let closed = j_as_bool(row_field(cat, method, args, "closed")).unwrap_or(true)
+            if at < lanes[li].radius || at > lanes[li].travel || (closed && lanes[li].has_occ && at >= lanes[li].occ_entry) {
+                fail crowds_err("Barrier outside the approach to stream ${id}")
+            }
+            lanes[li].has_barrier = closed
+            lanes[li].barrier = at
+        } else if method == "redirect" {
+            let .Some(li) = find_strip(lanes.view_of(), id) else { fail crowds_err("redirect needs an existing stream ${id}") }
+            let target = j_as_f64(row_field(cat, method, args, "id")).unwrap_or(0.0).to_u32()
+            let to = j_as_f64(row_field(cat, method, args, "distance")).unwrap_or(0.0)
+            if target < lanes[li].first_id || target >= lanes[li].first_id + lanes[li].count {
+                fail crowds_err("Traveller ${target} is not in stream ${id}")
+            }
+            if lanes[li].has_occ && to <= lanes[li].occ_exit + 0.02 {
+                fail crowds_err("Traveller ${target} needs a destination beyond the junction")
+            }
+            if !lanes[li].has_edit || to < lanes[li].nearest_edit {
+                lanes[li].has_edit = true
+                lanes[li].nearest_edit = to
+            }
+        } else if method == "interactionPoint" {
+            if j_as_f64(row_field(cat, method, args, "point")).unwrap_or(0.0) == 1.0 { has_point1 = true }
+        }
+    }
+
+    if jget(d, "counter") is .Some(counter) {
+        let c_allowed: [str; 3] = ["point", "dwell", "exit"]
+        cook_fields(counter, "counter", c_allowed)?
+        let _ = cook_integer(jget_or_null(counter, "point"), "counter/point", 1u32, 1u32)?
+        if j_as_str(jget_or_null(d, "scene")) != .Some("junction") || !has_point1 {
+            fail crowds_err("counter requires a junction project with point 1")
+        }
+        let dwell = cook_integer(jget_or_null(counter, "dwell"), "counter/dwell", 6u32, 36_000u32)?
+        if dwell % 6u32 != 0u32 { fail crowds_err("counter/dwell must be a multiple of six ticks") }
+        let goals = cook_array(counter, "exit", MAX_CONFIGURABLE_MEMBERS)?
+        if goals.len() != count { fail crowds_err("counter/exit needs a destination per physical member") }
+        for i in 0u64..goals.len() { let _ = cook_vec3(goals[i], "counter/exit/${i}")? }
+    }
+    zones
+}
+
+priv fn check_camera(c: std.json.Value, p: str) fails { CrowdsError } {
+    let eye = cook_vec3(jget_or_null(c, "eye"), "${p}/eye")?
+    let target = cook_vec3(jget_or_null(c, "target"), "${p}/target")?
+    if !nonzero64(delta64(eye, target)) { fail crowds_err("${p} needs distinct eye and target") }
+    if jget(c, "fov") is .Some(f) { let _ = cook_number(f, "${p}/fov", 1.0, 179.0)? }
+}
+
+priv fn cook_scalar_opt(doc: std.json.Value, k: str, fallback: f64, lo: f64, hi: f64, p: str) -> f64 fails { CrowdsError } {
+    match jget(doc, k) {
+        .Some(x) => cook_number(x, "${p}/${k}", lo, hi)?
+        .None => fallback
+    }
+}
+
+priv fn group_arg(group: u32, v: std.json.Value, p: str) -> std.json.Value fails { CrowdsError } {
+    match v {
+        .Object { keys, values } => {
+            if jhas(v, "group") { fail crowds_err("${p}/group is assigned from group order") }
+            let o = JObj.new()
+            for i in 0u64..keys.len() { o.put(keys[i], jclone(values[i])) }
+            o.put("group", ju32(group))
+            o.build()
+        }
+        _ => fail crowds_err("${p} needs an object")
+    }
+}
+
+priv fn fmt_walker_serial(serial: u64) -> str {
+    if serial < 10u64 { "walker00${serial}" }
+    else if serial < 100u64 { "walker0${serial}" }
+    else { "walker${serial}" }
+}
+
+priv fn build_plan(cat: std.json.Value, d: std.json.Value) -> std.json.Value fails { CrowdsError } {
+    let top_allowed: [str; 15] = [
+        "scene", "title", "description", "ticks", "seed", "captures", "view", "angles",
+        "terrain", "groups", "prepare", "events", "logical", "ambient", "counter",
+    ]
+    cook_fields(d, "source", top_allowed)?
+    if jget(d, "view") is .Some(q) { check_camera(q, "view")? }
+    let angles = cook_array(d, "angles", 128u64)?
+    for i in 0u64..angles.len() { check_camera(angles[i], "angles/${i}")? }
+    if jget(d, "ticks") is .Some(v) { let _ = cook_integer(v, "ticks", 1u32, U32_MAX)? }
+    if jget(d, "seed") is .Some(v) { let _ = cook_integer(v, "seed", 0u32, U32_MAX)? }
+    if jget(d, "title") is .Some(v) { let _ = cook_text(v, "title")? }
+    if jget(d, "scene") is .Some(v) { let _ = cook_id(v, "scene")? }
+    let caps = cook_array(d, "captures", 1024u64)?
+    for i in 0u64..caps.len() { let _ = cook_integer(caps[i], "captures", 0u32, U32_MAX)? }
+
+    let schedule = CookSchedule.new()
+    schedule.extra(cat, d, "prepare")?
+
+    let groups_obj = JObj.new()
+    let group_names = Vec.new<str>()
+    let names_obj = JObj.new()
+    let actor_names = Vec.new<str>()
+    let bindings_obj = JObj.new()
+    let actors = Vec.new<std.json.Value>()
+    let slots = Vec.new<std.json.Value>()
+    let spawn_pts = Vec.new<[f64; 3]>()
+    let spawn_rads = Vec.new<f64>()
+    let low: [f64; 3] = [1.0e300, 1.0e300, 1.0e300]
+    let high: [f64; 3] = [-1.0e300, -1.0e300, -1.0e300]
+    let min_dist: f64 = 1.0e300
+    let link_a = Vec.new<u64>()
+    let link_b = Vec.new<u64>()
+    let controllers: u64 = 0u64
+    let custom: u64 = 0u64
+    let group_configs = Vec.new<std.json.Value>()
+
+    let grp_allowed: [str; 16] = [
+        "name", "count", "members", "formation", "from", "to", "start", "field",
+        "profile", "gate", "offsets", "steering", "radius", "halfHeight", "controller", "mass",
+    ]
+    let mem_allowed: [str; 7] = ["at", "to", "name", "radius", "halfHeight", "existing", "binding"]
+    let bind_allowed: [str; 8] = ["priority", "generation", "role", "tags", "owner", "monitor", "partner", "footprint"]
+
+    let definitions = cook_array(d, "groups", MAX_CONFIGURABLE_GROUPS)?
+    for n in 0u64..definitions.len() {
+        let p = definitions[n]
+        let group = (n + 1u64).to_u32()
+        let path = "groups/${n}"
+        cook_fields(p, path, grp_allowed)?
+        let name = cook_id(jget_or_null(p, "name"), "${path}/name")?
+        for gi in 0u64..group_names.len() {
+            if group_names[gi] == name { fail crowds_err("${path}/name repeats group ${name}") }
+        }
+        group_names.push(name.clone())
+        groups_obj.put(name, ju32(group))
+
+        let members = cook_array(p, "members", MAX_CONFIGURABLE_MEMBERS)?
+        let count: u64 = match jget(p, "count") {
+            .Some(v) => cook_integer(v, "${path}/count", 0u32, MAX_CONFIGURABLE_MEMBERS.to_u32())?.to_u64()
+            .None => members.len()
+        }
+        if members.len() > count { fail crowds_err("${path}/members has more entries than count") }
+        if actors.len() + count > MAX_CONFIGURABLE_MEMBERS {
+            fail crowds_err("${path}/count exceeds max members across groups")
+        }
+        let is_project_ctrl: bool = false
+        let controller: bool = match jget(p, "controller") {
+            .None => false
+            .Some(cv) => match cv {
+                .Bool { value } => value
+                .Str { value } => {
+                    if value == "project" { is_project_ctrl = true; true }
+                    else { fail crowds_err("${path}/controller needs a boolean or project") }
+                }
+                _ => fail crowds_err("${path}/controller needs a boolean or project")
+            }
+        }
+        if controller { controllers += count }
+        let mass = cook_scalar_opt(p, "mass", 70.0, 0.001, 1.0e6, path)?
+        let radius = cook_scalar_opt(p, "radius", 0.27, 0.01, 100.0, path)?
+        let half = cook_scalar_opt(p, "halfHeight", 0.0, 0.0, 100.0, path)?
+        let form = jget_or_null(p, "formation")
+        let columns: u64 = match jget(form, "columns") {
+            .Some(v) => cook_integer(v, "${path}/formation/columns", 1u32, MAX_CONFIGURABLE_MEMBERS.to_u32())?.to_u64()
+            .None => 1u64
+        }
+        let sp: [f64; 2] = match jget(form, "spacing") {
+            .Some(v) => cook_vec2(v, "${path}/formation/spacing", 0.001, 100_000.0)?
+            .None => [1.2, 1.5]
+        }
+        let fac: [f64; 2] = match jget(form, "facing") {
+            .Some(v) => cook_vec2(v, "${path}/formation/facing", -100_000.0, 100_000.0)?
+            .None => [0.0, 1.0]
+        }
+        let norm = std.f64.sqrt(fac[0u64] * fac[0u64] + fac[1u64] * fac[1u64])
+        if norm < 1.0e-4 { fail crowds_err("${path}/formation/facing needs a nonzero direction") }
+        let fwd: [f64; 2] = [fac[0u64] / norm, fac[1u64] / norm]
+
+        let prof = match jget(p, "profile") {
+            .Some(v) => group_arg(group, v, "${path}/profile")?
+            .None => { let o = JObj.new(); o.put("group", ju32(group)); o.build() }
+        }
+        group_configs.push(jclone(prof))
+        schedule.push(cat, 1u32, "configure", prof, "${path}/profile", true)?
+        if jget(p, "gate") is .Some(v) {
+            schedule.push(cat, 1u32, "gate", group_arg(group, v, path)?, "${path}/gate", true)?
+        }
+        let offsets = cook_array(p, "offsets", MAX_CONFIGURABLE_MEMBERS)?
+        custom += offsets.len()
+        if custom > MAX_CONFIGURABLE_MEMBERS { fail crowds_err("${path}/offsets exceeds shared table") }
+        if !offsets.is_empty() && offsets.len() < count { fail crowds_err("${path}/offsets leaves unassigned slots") }
+        let off_i: u64 = 0u64
+        while off_i < offsets.len() {
+            let batch_len = u64_min(16u64, offsets.len() - off_i)
+            let rows = Vec.with_capacity<std.json.Value>(16u64)
+            for bi in 0u64..batch_len { rows.push(jclone(offsets[off_i + bi])) }
+            while rows.len() < 16u64 { rows.push(jvec3_f64([0.0, 0.0, 0.0])) }
+            let oo = JObj.new()
+            oo.put("group", ju32(group))
+            oo.put("first", ju64(1u64 + off_i))
+            oo.put("count", ju64(batch_len))
+            oo.put("points", jlist(move rows))
+            schedule.push(cat, 1u32, "offsets", oo.build(), "${path}/offsets", true)?
+            off_i += 16u64
+        }
+        if jget(p, "formation") is .Some(v) {
+            schedule.push(cat, 1u32, "formation", group_arg(group, v, path)?, "${path}/formation", true)?
+        }
+        if jget(p, "steering") is .Some(v) {
+            schedule.push(cat, 1u32, "steering", group_arg(group, v, path)?, "${path}/steering", true)?
+        }
+        let goal_opt: Option<[f64; 3]> = match jget(p, "to") {
+            .Some(v) => .Some(cook_vec3(v, "${path}/to")?)
+            .None => .None
+        }
+        let origin_opt: Option<[f64; 3]> = match jget(p, "from") {
+            .Some(v) => .Some(cook_vec3(v, "${path}/from")?)
+            .None => .None
+        }
+        let start = match jget(p, "start") {
+            .Some(x) => cook_integer(x, "${path}/start", 1u32, U32_MAX)?
+            .None => 1u32
+        }
+        let field = match jget(p, "field") {
+            .Some(x) => cook_integer(x, "${path}/field", 0u32, MAX_CONFIGURABLE_FIELDS.to_u32())?
+            .None => 0u32
+        }
+        if goal_opt is .Some(to) {
+            let mo = JObj.new()
+            mo.put("group", ju32(group))
+            mo.put("destination", jvec3_f64(to))
+            mo.put("field", ju32(field))
+            schedule.push(cat, start, "move", mo.build(), path, true)?
+        }
+
+        let target_pts = Vec.new<[f64; 3]>()
+        let target_rads = Vec.new<f64>()
+        for k in 0u64..count {
+            let mp = "${path}/members/${k}"
+            let a = if k < members.len() { jclone(members[k]) } else { JObj.new().build() }
+            cook_fields(a, mp, mem_allowed)?
+            let serial = actors.len() + 1u64
+            let label = match jget(a, "name") {
+                .Some(v) => cook_id(v, "${mp}/name")?
+                .None => fmt_walker_serial(serial)
+            }
+            for ni in 0u64..actor_names.len() {
+                if actor_names[ni] == label { fail crowds_err("${mp}/name duplicates ${label}") }
+            }
+            actor_names.push(label.clone())
+            names_obj.put(label, ju64(serial))
+
+            let off: [f64; 3] = [
+                (k % columns).to_f64() * sp[0u64] - (columns - 1u64).to_f64() * sp[0u64] / 2.0,
+                0.0,
+                -((k / columns).to_f64()) * sp[1u64],
+            ]
+            let at = match jget(a, "at") {
+                .Some(v) => cook_vec3(v, "${mp}/at")?
+                .None => match origin_opt {
+                    .Some(orig) => local_pos64(orig, fwd, off)
+                    .None => fail crowds_err("${path}/from required when members omit at")
+                }
+            }
+            let r = cook_scalar_opt(a, "radius", radius, 0.01, 100.0, mp)?
+            let h = cook_scalar_opt(a, "halfHeight", half, 0.0, 100.0, mp)?
+            let existing = match jget(a, "existing") {
+                .Some(v) => cook_flag(v, "${mp}/existing")?
+                .None => false
+            }
+            let bind_obj = JObj.new()
+            let owner_val: u32 = if is_project_ctrl { 1u32 } else { 0u32 }
+            bind_obj.put("owner", ju32(owner_val))
+            if jget(a, "binding") is .Some(spec) {
+                cook_fields(spec, "${mp}/binding", bind_allowed)?
+                cook_typed(jget_or_null(cat, "member"), spec, "${mp}/binding", false)?
+                if spec is .Object { keys: sk, values: sv } {
+                    for bi in 0u64..sk.len() {
+                        bind_obj.put(sk[bi], jclone(sv[bi]))
+                        if sk[bi] == "owner" { owner_val = j_as_u64(sv[bi]).unwrap_or(0u64).to_u32() }
+                    }
+                }
+                if jget(spec, "partner") is .Some(pv) {
+                    let other = cook_integer(pv, "partner", 0u32, MAX_CONFIGURABLE_MEMBERS.to_u32())?.to_u64()
+                    if other != 0u64 { link_a.push(serial); link_b.push(other) }
+                }
+            }
+            if owner_val == 2u32 && !existing {
+                fail crowds_err("${mp} needs an existing actor for passive monitoring")
+            }
+            if owner_val == 1u32 && !controller {
+                fail crowds_err("${mp} requires a project controller")
+            }
+            bind_obj.put("id", ju64(serial))
+            bind_obj.put("group", ju32(group))
+            bind_obj.put("slot", ju64(k + 1u64))
+            let binding_val = bind_obj.build()
+
+            let shape_obj = JObj.new()
+            if h > 0.0 {
+                shape_obj.put("type", jstr("capsule"))
+                shape_obj.put("radius", jnum_norm(r))
+                shape_obj.put("halfHeight", jnum_norm(h))
+            } else {
+                shape_obj.put("type", jstr("sphere"))
+                shape_obj.put("radius", jnum_norm(r))
+            }
+            let body_obj = JObj.new()
+            body_obj.put("kind", jstr(if controller { "kinematic" } else { "dynamic" }))
+            body_obj.put("shape", shape_obj.build())
+            body_obj.put("gravityScale", ju32(0u32))
+            body_obj.put("friction", ju32(0u32))
+            body_obj.put("mass", jnum_norm(mass))
+            body_obj.put("terrain", jbool(controller))
+
+            if existing {
+                let eo = JObj.new()
+                eo.put("crowds.Member", jclone(binding_val))
+                bindings_obj.put(label, eo.build())
+            }
+            for j in 0u64..spawn_pts.len() {
+                let g = foot_gap64(at, r, spawn_pts[j], spawn_rads[j])
+                if g < min_dist { min_dist = g }
+                if g < -0.0001 { fail crowds_err("${mp}/at overlaps member ${j + 1u64}") }
+            }
+            spawn_pts.push(at); spawn_rads.push(r)
+            for ci in 0u64..3u64 {
+                let sz = r + (if ci == 1u64 { h } else { 0.0 })
+                if at[ci] - sz < low[ci] { low[ci] = at[ci] - sz }
+                if at[ci] + sz > high[ci] { high[ci] = at[ci] + sz }
+            }
+            let pd = JObj.new()
+            pd.put("crowds.Member", jclone(binding_val))
+            let comps = JObj.new()
+            comps.put("Body", body_obj.build())
+            comps.put("PluginData", pd.build())
+            let act = JObj.new()
+            act.put("label", jstr(label))
+            act.put("id", ju64(serial))
+            act.put("at", jvec3_f64(at))
+            act.put("radius", jnum_norm(r))
+            act.put("components", comps.build())
+            act.put("existing", jbool(existing))
+            actors.push(act.build())
+
+            if jget(a, "to") is .Some(to_v) {
+                let go = JObj.new()
+                go.put("id", ju64(serial))
+                go.put("destination", jclone(to_v))
+                schedule.push(cat, 2u32, "goal", go.build(), mp, true)?
+            }
+            if goal_opt is .Some(target) {
+                let t_off = if offsets.is_empty() { off } else { cook_vec3(offsets[k], "${path}/offsets/${k}")? }
+                let pt = local_pos64(target, fwd, t_off)
+                if !offsets.is_empty() {
+                    for ti in 0u64..target_pts.len() {
+                        if foot_gap64(pt, r, target_pts[ti], target_rads[ti]) < -0.0001 {
+                            fail crowds_err("${path}/offsets/${k} overlaps another destination")
+                        }
+                    }
+                }
+                target_pts.push(pt); target_rads.push(r)
+                let sl = JObj.new()
+                sl.put("group", ju32(group))
+                sl.put("slot", ju64(k + 1u64))
+                sl.put("point", jvec3_f64(pt))
+                sl.put("radius", jnum_norm(r))
+                slots.push(sl.build())
+            }
+        }
+    }
+
+    for i in 0u64..link_a.len() {
+        let s = link_a[i]; let peer = link_b[i]
+        let recip: bool = false
+        for j in 0u64..link_a.len() {
+            if link_a[j] == peer && link_b[j] == s { recip = true; break }
+        }
+        if s == peer || !recip { fail crowds_err("Member ${s} needs a distinct, reciprocal partner") }
+    }
+
+    schedule.extra(cat, d, "events")?
+    if jget(d, "logical") is .Some(x) {
+        if cook_integer(x, "logical", 0u32, MAX_CONFIGURABLE_AMBIENT.to_u32())? != schedule.logical {
+            fail crowds_err("logical must agree with scheduled count ${schedule.logical}")
+        }
+    }
+    if jget(d, "ambient") is .Some(x) {
+        if cook_integer(x, "ambient", 0u32, MAX_CONFIGURABLE_AMBIENT.to_u32())? != schedule.ambient {
+            fail crowds_err("ambient must agree with scheduled count ${schedule.ambient}")
+        }
+    }
+
+    // Stable sort schedule rows by tick.
+    let rn = schedule.rows.len()
+    let si: u64 = 1u64
+    while si < rn {
+        let sj: u64 = si
+        while sj > 0u64 && schedule.rows[sj - 1u64].tick > schedule.rows[sj].tick {
+            schedule.rows.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+
+    let n = actors.len()
+    let zones = check_crossings(cat, d, schedule.rows.view_of(), n)?
+
+    let tick_calls = JObj.new()
+    let reserved_fuel = JObj.new()
+    let peak_fuel: u64 = 0u64
+    for i in 0u64..schedule.ticks.len() {
+        let ts = schedule.ticks[i]
+        tick_calls.put("${ts.tick}", ju64(ts.calls))
+        reserved_fuel.put("${ts.tick}", ju64(ts.fuel))
+        if ts.fuel > peak_fuel { peak_fuel = ts.fuel }
+    }
+    let streams_obj = JObj.new()
+    for i in 0u64..schedule.streams.len() {
+        let st = schedule.streams[i]
+        let so = JObj.new()
+        so.put("count", ju32(st.count))
+        so.put("stride", ju32(st.stride))
+        streams_obj.put("${st.id}", so.build())
+    }
+
+    let budget = JObj.new()
+    budget.put("controllers", ju64(controllers))
+    budget.put("groups", ju64(definitions.len()))
+    budget.put("records", ju64(n))
+    budget.put("commands", ju64(schedule.rows.len()))
+    budget.put("tickCalls", tick_calls.build())
+    budget.put("logical", ju32(schedule.logical))
+    budget.put("ambient", ju32(schedule.ambient))
+    budget.put("streams", streams_obj.build())
+    budget.put("samples", ju64(n * 30u64))
+    budget.put("neighbours", ju64(n * 8u64))
+    if !zones.is_empty() { budget.put("junctions", jlist(move zones)) }
+
+    let empty_issues = Vec.new<std.json.Value>()
+    let preview = JObj.new()
+    preview.put("accepted", jbool(true))
+    preview.put("groups", groups_obj.build())
+    preview.put("names", names_obj.build())
+    preview.put("limits", cook_limits())
+    preview.put("issues", jlist(move empty_issues))
+    preview.put("slots", jlist(move slots))
+    preview.put("budget", budget.build())
+
+    let bounds = if n > 0u64 {
+        let bo = JObj.new()
+        bo.put("min", jvec3_f64(low))
+        bo.put("max", jvec3_f64(high))
+        bo.build()
+    } else {
+        jnull()
+    }
+    let seed = match jget(d, "seed") { .Some(v) => j_as_u64(v).unwrap_or(0u64).to_u32(), .None => 0u32 }
+    let plugin_cfg = JObj.new()
+    plugin_cfg.put("active", jbool(true))
+    plugin_cfg.put("seed", ju32(seed))
+    plugin_cfg.put("groups", jlist(move group_configs))
+
+    let gen_cmds = Vec.new<std.json.Value>()
+    let all_cmds = Vec.with_capacity<std.json.Value>(schedule.rows.len())
+    for i in 0u64..schedule.rows.len() {
+        let r = schedule.rows[i]
+        let ro = JObj.new()
+        ro.put("tick", ju32(r.tick))
+        ro.put("method", jstr(r.method))
+        ro.put("args", jclone(r.args))
+        let rv = ro.build()
+        if r.generated { gen_cmds.push(jclone(rv)) }
+        all_cmds.push(move rv)
+    }
+
+    let out = JObj.new()
+    out.put("actors", jlist(move actors))
+    out.put("commands", jlist(move gen_cmds))
+    out.put("bindings", bindings_obj.build())
+    out.put("preview", preview.build())
+    out.put("schedule", jlist(move all_cmds))
+    out.put("reservedByTick", reserved_fuel.build())
+    out.put("peakMethodFuel", ju64(peak_fuel))
+    out.put("spawnBounds", bounds)
+    out.put("nearestSurfaceGapM", if min_dist < 1.0e299 { jnum_norm(min_dist) } else { jnull() })
+    out.put("pluginConfig", plugin_cfg.build())
+    out.build()
+}
+
+priv fn cook_describe(cat: std.json.Value, args: std.json.Value) -> std.json.Value fails { CrowdsError } {
+    let allowed: [str; 1] = ["command"]
+    cook_fields(args, "args", allowed)?
+    let units = JObj.new()
+    units.put("distance", jstr("m"))
+    units.put("position", jstr("XYZ, +Y up"))
+    units.put("speed", jstr("m/s"))
+    units.put("time", jstr("60 Hz ticks"))
+
+    let preset_keys = Vec.new<str>()
+    if jget_or_null(cat, "presets") is .Object { keys, .. } {
+        for i in 0u64..keys.len() { preset_keys.push(keys[i].clone()) }
+    }
+    pe_codec.sort_strings(mut preset_keys)
+    let cmd_keys = Vec.new<str>()
+    if jget_or_null(cat, "commands") is .Object { keys, .. } {
+        for i in 0u64..keys.len() { cmd_keys.push(keys[i].clone()) }
+    }
+    pe_codec.sort_strings(mut cmd_keys)
+
+    let report = JObj.new()
+    report.put("format", jstr("crowdPlan"))
+    report.put("units", units.build())
+    report.put("limits", cook_limits())
+    report.put("methodFuelPerTick", ju32(16_000_000u32))
+    report.put("member", jget_or_null(cat, "member"))
+    report.put("presets", jstrs(preset_keys.view_of()))
+    report.put("commands", jstrs(cmd_keys.view_of()))
+    report.put("usage", jstr("Use crowds.create or crowds.edit to obtain source. Review with crowds.plan. Apply pluginConfig via crowds.configure."))
+    if jget(args, "command") is .Some(v) {
+        let method = cook_text(v, "command")?
+        let .Some(params) = jget(jget_or_null(cat, "commands"), method) else {
+            fail crowds_err("Unknown command")
+        }
+        let sel = JObj.new()
+        sel.put("method", jstr(method))
+        sel.put("params", params)
+        sel.put("fuel", jget_or_null(jget_or_null(cat, "fuel"), method))
+        report.put("selected", sel.build())
+    }
+    report.build()
+}
+
+/// Pure native entry point for all 5 crowds cooker methods (`describe`, `create`, `edit`, `validate`, `plan`).
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { CrowdsError } {
+    let cat = parse_json_str(CATALOG_JSON)?
+    if method == "describe" { return cook_describe(cat, args)? }
+    if !(method == "create" || method == "edit" || method == "plan" || method == "validate") {
+        fail crowds_err("Unknown Crowds tool ${method}")
+    }
+    let doc = resolve_source(args, cat, method)?
+    let sha = document_digest(doc)
+    match try build_plan(cat, doc) {
+        .Err(e) => {
+            if method == "validate" {
+                let errs = Vec.with_capacity<std.json.Value>(1u64)
+                errs.push(jstr(e.message))
+                let o = JObj.new()
+                o.put("valid", jbool(false))
+                o.put("errors", jlist(move errs))
+                o.put("documentSha256", jstr(sha))
+                return o.build()
+            }
+            fail e
+        }
+        .Ok(plan) => {
+            let empty_errs = Vec.new<std.json.Value>()
+            let preview = jget_or_null(plan, "preview")
+            let o = JObj.new()
+            o.put("valid", jbool(true))
+            o.put("errors", jlist(move empty_errs))
+            o.put("groups", jget_or_null(preview, "groups"))
+            o.put("budget", jget_or_null(preview, "budget"))
+            o.put("peakMethodFuel", jget_or_null(plan, "peakMethodFuel"))
+            o.put("spawnBounds", jget_or_null(plan, "spawnBounds"))
+            o.put("nearestSurfaceGapM", jget_or_null(plan, "nearestSurfaceGapM"))
+            o.put("documentSha256", jstr(sha))
+            o.put("scope", jstr("Authored spawn footprints and initial schedule. Live collision tests and subsequent dynamic commands remain project checks."))
+            if method == "create" || method == "edit" {
+                o.put("source", doc)
+            } else if method == "plan" {
+                o.put("pluginConfig", jget_or_null(plan, "pluginConfig"))
+                o.put("plan", plan)
+            }
+            o.build()
+        }
+    }
+}
+
+// ============================================================================
+// `CrowdsAuthorPlugin`: `pe_plugin.AuthorPlugin` (All 9 Commands + 2 Schemas)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CrowdsAuthorPlugin {}
+
+priv fn reg_cmd(
+    mut reg: pe_plugin.CommandRegistry,
+    name: str,
+    grant: Option<pe_plugin.Grant>,
+    effect: pe_plugin.CommandEffect,
+    signature: str,
+    result: str,
+    summary: str,
+) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.CommandDef {
+        name: name.clone()
+        domain: PLUGIN_ID.clone()
+        grant
+        effect
+        signature: signature.clone()
+        result: result.clone()
+        summary: summary.clone()
+    })?
+}
+
+impl pe_plugin.AuthorPlugin for CrowdsAuthorPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        // 5 Cooker commands
+        reg_cmd(mut reg, "crowds.describe", .None, .Read, "command?",
+            "format units:object limits:object presets:array commands:array member:object",
+            "List editable crowd profiles, units, capacities, member fields, and optionally inspect a command signature.")?
+        reg_cmd(mut reg, "crowds.create", .None, .Read, "preset? recipe?:object source?:object",
+            "valid:boolean source:object documentSha256 groups:object budget:object",
+            "Create and validate an editable crowd recipe source from a preset or inline recipe.")?
+        reg_cmd(mut reg, "crowds.edit", .None, .Read, "preset? recipe?:object source?:object changes:array expected?",
+            "valid:boolean source:object documentSha256 groups:object budget:object",
+            "Apply 1-4096 atomic JSON Pointer changes (add/replace/remove/test) to a crowd recipe and revalidate the full plan.")?
+        reg_cmd(mut reg, "crowds.validate", .None, .Read, "preset? recipe?:object source?:object",
+            "valid:boolean errors:array groups?:object budget?:object",
+            "Validate a crowd recipe or preset against footprint overlaps, controller ownership, crossings, command ranges, and budgets.")?
+        reg_cmd(mut reg, "crowds.plan", .None, .Read, "preset? recipe?:object source?:object",
+            "valid:boolean plan:object pluginConfig:object documentSha256",
+            "Compile a crowd recipe into actors, native PluginData bindings, slot previews, command schedules, junction geometry, and pluginConfig.")?
+        // 4 Project authoring & inspection commands
+        reg_cmd(mut reg, "crowds.configure", .Some(.Stage), .Edit, "base level? value:object",
+            "revision details:object",
+            "Set game.pluginConfigs.crowds with groups, streams, audience, avoidance, flowField, lod, and budgets.")?
+        reg_cmd(mut reg, "crowds.clear", .Some(.Stage), .Edit, "base level?",
+            "revision details:object",
+            "Clear game.pluginConfigs.crowds so the scene remains dormant when no crowds entity components are present.")?
+        reg_cmd(mut reg, "crowds.inspect", .Some(.Read), .Read, "revision? level?",
+            "revision configured:boolean active:boolean limits:object",
+            "Inspect authored game.pluginConfigs.crowds, entity crowds.Member/crowds.Obstacle bindings, and capacity limits.")?
+        reg_cmd(mut reg, "crowds.query", .Some(.Execute), .Read, "run group?:integer stream?:integer",
+            "tick:integer active:boolean members:integer logical:integer ambient:integer",
+            "Inspect committed live crowds simulation state (group metrics, stream population, crossing, planner) on a run.")?
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: MEMBER_COMPONENT_NAME
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: MEMBER_COMPONENT_SUMMARY
+            schema_json: member_component_schema_json()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: OBSTACLE_COMPONENT_NAME
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: OBSTACLE_COMPONENT_SUMMARY
+            schema_json: obstacle_component_schema_json()
+        })?
+    }
+
+    fn execute_command(
+        _p: Self,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+            CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        if cmd == "crowds.describe" || cmd == "crowds.create" || cmd == "crowds.edit"
+            || cmd == "crowds.validate" || cmd == "crowds.plan"
+        {
+            let short = if cmd == "crowds.describe" { "describe" }
+                else if cmd == "crowds.create" { "create" }
+                else if cmd == "crowds.edit" { "edit" }
+                else if cmd == "crowds.validate" { "validate" }
+                else { "plan" }
+            let res = cook_handle(short, args) catch {
+                CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_sorted(res)
+        }
+        if cmd == "crowds.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(raw) = jget(args, "value") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "crowds.configure requires value: object" }
+            }
+            let cfg = CrowdsConfig.from_value(raw) catch {
+                CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let serialized = cfg.to_serde_json_str()
+            let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), move serialized)
+            let details = JObj.new()
+            details.put("op", jstr(cmd))
+            details.put("active", jbool(cfg.active))
+            details.put("groups", ju64(cfg.groups.len()))
+            details.put("streams", ju64(cfg.streams.len()))
+            details.put("audience", ju32(match cfg.audience { .Some(a) => a.count, .None => 0u32 }))
+            details.put("maxMembers", ju32(cfg.budgets.max_members))
+            let resp = JObj.new()
+            resp.put("revision", jstr(ctx.revision))
+            resp.put("details", details.build())
+            return jencode_sorted(resp.build())
+        }
+        if cmd == "crowds.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            if ctx.plugin_configs.remove(PLUGIN_ID) is .None {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "no configured crowds plugin to clear" }
+            }
+            let details = JObj.new()
+            details.put("op", jstr(cmd))
+            details.put("cleared", jbool(true))
+            let resp = JObj.new()
+            resp.put("revision", jstr(ctx.revision))
+            resp.put("details", details.build())
+            return jencode_sorted(resp.build())
+        }
+        if cmd == "crowds.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let configured = ctx.plugin_configs.contains(PLUGIN_ID)
+            let cfg_val = match ctx.plugin_configs.get_view(PLUGIN_ID) {
+                .Some(s) => match try parse_json_str(s.to_owned()) { .Ok(v) => v, .Err(_) => jnull() }
+                .None => jnull()
+            }
+            let lim = JObj.new()
+            lim.put("members", ju64(DEFAULT_MAX_MEMBERS))
+            lim.put("groups", ju64(DEFAULT_MAX_GROUPS))
+            lim.put("points", ju64(DEFAULT_MAX_POINTS))
+            lim.put("fields", ju64(DEFAULT_MAX_FIELDS))
+            lim.put("nodes", ju64(DEFAULT_MAX_NODES))
+            lim.put("edges", ju64(DEFAULT_MAX_EDGES))
+            lim.put("logical", ju64(DEFAULT_MAX_LOGICAL))
+            lim.put("ambient", ju64(DEFAULT_MAX_AMBIENT))
+            lim.put("streams", ju64(DEFAULT_MAX_STREAMS))
+            lim.put("obstacles", ju64(DEFAULT_MAX_OBSTACLES))
+            let resp = JObj.new()
+            resp.put("revision", jstr(ctx.revision))
+            resp.put("configured", jbool(configured))
+            resp.put("active", jbool(configured))
+            resp.put("config", cfg_val)
+            resp.put("limits", lim.build())
+            resp.put("clockHz", ju32(HZ_U32))
+            return jencode_sorted(resp.build())
+        }
+        if cmd == "crowds.query" {
+            ctx.require_grant(.Execute, cmd)?
+            let resp = JObj.new()
+            resp.put("tick", ju32(0u32))
+            resp.put("active", jbool(ctx.plugin_configs.contains(PLUGIN_ID)))
+            resp.put("members", ju32(0u32))
+            resp.put("logical", ju32(0u32))
+            resp.put("ambient", ju32(0u32))
+            return jencode_sorted(resp.build())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}

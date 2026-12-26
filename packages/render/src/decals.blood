@@ -1,0 +1,271 @@
+/// Projected 2-level tiled decal grid (`4 m` to `128 m`, `16 m` to `512 m`), scene-priority +
+/// newest-runtime eviction, and `DecalRowGpu` packing matching `crates/render/src/decals.rs`
+/// and `shaders/main.wgsl::decals()` (`f51dca77f`).
+namespace pe_render
+
+pub const DECAL_MAX: u64                = 4096u64
+pub const DECAL_ROW_WORDS: u64          = 24u64
+pub const DECAL_SIDE: u64               = 64u64
+pub const DECAL_CELLS_PER_LEVEL: u64    = DECAL_SIDE * DECAL_SIDE
+pub const DECAL_LEVELS: u64             = 2u64
+pub const DECAL_SIZES: [f32; 2]         = [4.0f32, 16.0f32]
+pub const DECAL_COUNT_BITS: u32         = 12u32
+pub const DECAL_CELL_LIMIT: u64         = 4095u64
+pub const DECAL_COMPACT_CELL_LIMIT: u64 = 32u64
+pub const DECAL_POOL: u64               = 65_536u64
+pub const DECAL_GRID_WORDS: u64         = DECAL_LEVELS * DECAL_CELLS_PER_LEVEL + DECAL_POOL
+
+pub const DECAL_PACKED_FLAG: u32  = 0x8000_0000u32
+pub const DECAL_PACKED_DISC: u32  = 1u32
+pub const DECAL_PACKED_LOCAL: u32 = 2u32
+
+/// Exact 96-byte (24-word) `std430` decal row matching `decals.rs::ROW_WORDS` & `main.wgsl::decals()`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct DecalRowGpu {
+    pub inv_row0: simd<f32, 4>
+    pub inv_row1: simd<f32, 4>
+    pub inv_row2: simd<f32, 4>
+    pub color_opacity: simd<f32, 4>
+    pub shape_edge_rough_slot: simd<u32, 4>
+    pub emissive_norm_metal: simd<u32, 4>
+}
+
+/// Packs decal shape/local-space/target-tag word 16 matching `decals.rs::pack_shape_word`.
+@deterministic
+pub fn pack_decal_shape_word(disc: bool, local_space: bool, target_tag: u32) -> u32 {
+    if target_tag == 0u32 && !local_space {
+        return std.f32.to_bits(if disc { 1.0f32 } else { 0.0f32 })
+    }
+    DECAL_PACKED_FLAG
+        | ((target_tag & 0x00ff_ffffu32) << 2u32)
+        | (if local_space { DECAL_PACKED_LOCAL } else { 0u32 })
+        | (if disc { DECAL_PACKED_DISC } else { 0u32 })
+}
+
+@derive(Copy, Eq, Show)
+pub struct DecalFootprint {
+    pub x: f32
+    pub z: f32
+    pub half_w: f32
+    pub half_l: f32
+    pub active: bool
+}
+
+@deterministic
+priv fn decal_round_f32(v: f32) -> f32 {
+    let fl = std.f32.floor(v)
+    if v - fl >= 0.5f32 { fl + 1.0f32 } else { fl }
+}
+
+@deterministic
+priv fn decal_span(at: f32, reach: f32, origin: f32, cell: f32, half: f32) -> (u64, u64) {
+    let max_c = (DECAL_SIDE - 1u64).to_f32()
+    let lo = pe_math.f32_clamp(std.f32.floor(((at - reach) - origin + half) / cell), 0.0f32, max_c).to_u64()
+    let hi = pe_math.f32_clamp(std.f32.floor(((at + reach) - origin + half) / cell), 0.0f32, max_c).to_u64()
+    (lo, hi)
+}
+
+@deterministic
+priv fn decal_cell_covered(i: u64, origin: f32, cell: f32, half: f32, fine_o: f32, fine_reach: f32) -> bool {
+    if i == 0u64 || i >= DECAL_SIDE - 1u64 { return false }
+    let start = origin - half + i.to_f32() * cell
+    start >= fine_o - fine_reach && start + cell <= fine_o + fine_reach
+}
+
+/// 2-level tiled decal column grid (`decals.rs::Columns`).
+pub struct DecalColumns {
+    pub grids: [[f32; 4]; 2]
+    pub words: Vec<u32>
+    pub largest: u64
+    pub overflow: u64
+}
+
+pub fn DecalColumns.new() -> DecalColumns {
+    let g0 = [0.0f32, 0.0f32, DECAL_SIZES[0u64], DECAL_SIZES[0u64] * DECAL_SIDE.to_f32() * 0.5f32]
+    let g1 = [0.0f32, 0.0f32, DECAL_SIZES[1u64], DECAL_SIZES[1u64] * DECAL_SIDE.to_f32() * 0.5f32]
+    DecalColumns {
+        grids: [g0, g1]
+        words: Vec.filled<u32>(DECAL_LEVELS * DECAL_CELLS_PER_LEVEL, 0u32)
+        largest: 0u64
+        overflow: 0u64
+    }
+}
+
+priv fn count_decal_cells(grids: [[f32; 4]; 2], fp: DecalFootprint) -> u64 {
+    let n = 0u64
+    for level in 0u64..DECAL_LEVELS {
+        let g = grids[level]
+        let ox = g[0u64]; let oz = g[1u64]; let cell = g[2u64]; let half = g[3u64]
+        if level + 1u64 < DECAL_LEVELS
+            && (std.f32.abs(fp.x - ox) - fp.half_w >= half || std.f32.abs(fp.z - oz) - fp.half_l >= half)
+        {
+            continue
+        }
+        let (a, b) = decal_span(fp.x, fp.half_w, ox, cell, half)
+        let (c, d) = decal_span(fp.z, fp.half_l, oz, cell, half)
+        for row in c..(d + 1u64) {
+            for col in a..(b + 1u64) {
+                let hidden = level > 0u64
+                    && decal_cell_covered(col, ox, cell, half, grids[0u64][0u64], grids[0u64][3u64])
+                    && decal_cell_covered(row, oz, cell, half, grids[0u64][1u64], grids[0u64][3u64])
+                if !hidden { n += 1u64 }
+            }
+        }
+    }
+    n
+}
+
+/// Builds the 2-level decal column grid preserving scene decals (`0..fixed`) first and newest
+/// runtime decals (`fixed..len`) next (`decals.rs::Columns::build`).
+pub fn DecalColumns.build(
+    mut dc: DecalColumns,
+    focus_x: f32,
+    focus_z: f32,
+    footprints: [DecalFootprint],
+    fixed_count: u64,
+    cell_limit: u64,
+) {
+    let half0 = DECAL_SIZES[0u64] * DECAL_SIDE.to_f32() * 0.5f32
+    let half1 = DECAL_SIZES[1u64] * DECAL_SIDE.to_f32() * 0.5f32
+    dc.grids = [
+        [decal_round_f32(focus_x / DECAL_SIZES[0u64]) * DECAL_SIZES[0u64], decal_round_f32(focus_z / DECAL_SIZES[0u64]) * DECAL_SIZES[0u64], DECAL_SIZES[0u64], half0],
+        [decal_round_f32(focus_x / DECAL_SIZES[1u64]) * DECAL_SIZES[1u64], decal_round_f32(focus_z / DECAL_SIZES[1u64]) * DECAL_SIZES[1u64], DECAL_SIZES[1u64], half1],
+    ]
+    let total_fps = footprints.len()
+    let fixed = if fixed_count < total_fps { fixed_count } else { total_fps }
+    let limit = if cell_limit > DECAL_CELL_LIMIT { DECAL_CELL_LIMIT } else { cell_limit }
+    let kept = Vec.filled<bool>(total_fps, false)
+    let used = 0u64
+    dc.overflow = 0u64
+
+    // First admit scene decals (0..fixed), then newest runtime decals (total_fps-1 down to fixed)
+    for i in 0u64..fixed {
+        if !footprints[i].active { continue }
+        let n = count_decal_cells(dc.grids, footprints[i])
+        if used + n > DECAL_POOL { dc.overflow += n } else { used += n; kept[i] = true }
+    }
+    let ri = total_fps
+    while ri > fixed {
+        ri -= 1u64
+        if !footprints[ri].active { continue }
+        let n = count_decal_cells(dc.grids, footprints[ri])
+        if used + n > DECAL_POOL { dc.overflow += n } else { used += n; kept[ri] = true }
+    }
+
+    let hdr_count = DECAL_LEVELS * DECAL_CELLS_PER_LEVEL
+    let scene_cnt = Vec.filled<u32>(hdr_count, 0u32)
+    let dyn_cnt = Vec.filled<u32>(hdr_count, 0u32)
+    for i in 0u64..total_fps {
+        if !kept[i] { continue }
+        let fp = footprints[i]
+        for level in 0u64..DECAL_LEVELS {
+            let g = dc.grids[level]
+            let ox = g[0u64]; let oz = g[1u64]; let cell = g[2u64]; let half = g[3u64]
+            if level + 1u64 < DECAL_LEVELS
+                && (std.f32.abs(fp.x - ox) - fp.half_w >= half || std.f32.abs(fp.z - oz) - fp.half_l >= half)
+            {
+                continue
+            }
+            let (a, b) = decal_span(fp.x, fp.half_w, ox, cell, half)
+            let (c, d) = decal_span(fp.z, fp.half_l, oz, cell, half)
+            for row in c..(d + 1u64) {
+                for col in a..(b + 1u64) {
+                    let hidden = level > 0u64
+                        && decal_cell_covered(col, ox, cell, half, dc.grids[0u64][0u64], dc.grids[0u64][3u64])
+                        && decal_cell_covered(row, oz, cell, half, dc.grids[0u64][1u64], dc.grids[0u64][3u64])
+                    if !hidden {
+                        let k = level * DECAL_CELLS_PER_LEVEL + row * DECAL_SIDE + col
+                        if i < fixed { scene_cnt[k] += 1u32 } else { dyn_cnt[k] += 1u32 }
+                    }
+                }
+            }
+        }
+    }
+
+    let next_pos = Vec.filled<u32>(hdr_count, 0u32)
+    let scene_room = Vec.filled<u32>(hdr_count, 0u32)
+    let dyn_skip = Vec.filled<u32>(hdr_count, 0u32)
+    dc.words.clear()
+    let start = hdr_count
+    dc.largest = 0u64
+    for k in 0u64..hdr_count {
+        let sc = scene_cnt[k]
+        let dy = dyn_cnt[k]
+        let tot = (sc + dy).to_u64()
+        let n = if tot < limit { tot } else { limit }
+        dc.words.push((start.to_u32() << DECAL_COUNT_BITS) | n.to_u32())
+        next_pos[k] = start.to_u32()
+        start += n
+        if n > dc.largest { dc.largest = n }
+        dc.overflow += tot - n
+        let room_u32 = limit.to_u32()
+        scene_room[k] = if sc < room_u32 { sc } else { room_u32 }
+        let over = if sc + dy > room_u32 { (sc + dy) - room_u32 } else { 0u32 }
+        dyn_skip[k] = if over < dy { over } else { dy }
+    }
+    while dc.words.len() < start { dc.words.push(0u32) }
+
+    for i in 0u64..total_fps {
+        if !kept[i] { continue }
+        let fp = footprints[i]
+        for level in 0u64..DECAL_LEVELS {
+            let g = dc.grids[level]
+            let ox = g[0u64]; let oz = g[1u64]; let cell = g[2u64]; let half = g[3u64]
+            if level + 1u64 < DECAL_LEVELS
+                && (std.f32.abs(fp.x - ox) - fp.half_w >= half || std.f32.abs(fp.z - oz) - fp.half_l >= half)
+            {
+                continue
+            }
+            let (a, b) = decal_span(fp.x, fp.half_w, ox, cell, half)
+            let (c, d) = decal_span(fp.z, fp.half_l, oz, cell, half)
+            for row in c..(d + 1u64) {
+                for col in a..(b + 1u64) {
+                    let hidden = level > 0u64
+                        && decal_cell_covered(col, ox, cell, half, dc.grids[0u64][0u64], dc.grids[0u64][3u64])
+                        && decal_cell_covered(row, oz, cell, half, dc.grids[0u64][1u64], dc.grids[0u64][3u64])
+                    if !hidden {
+                        let k = level * DECAL_CELLS_PER_LEVEL + row * DECAL_SIDE + col
+                        if i < fixed {
+                            if scene_room[k] == 0u32 { continue }
+                            scene_room[k] -= 1u32
+                        } else if dyn_skip[k] > 0u32 {
+                            dyn_skip[k] -= 1u32
+                            continue
+                        }
+                        let dst = next_pos[k].to_u64()
+                        if dst < dc.words.len() { dc.words[dst] = i.to_u32() }
+                        next_pos[k] += 1u32
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact CPU mirror of `main.wgsl::decals()` column lookup at world `(x, z)`.
+pub fn DecalColumns.lookup(dc: DecalColumns, x: f32, z: f32) -> Vec<u32> {
+    let level = if std.f32.abs(x - dc.grids[0u64][0u64]) < dc.grids[0u64][3u64]
+        && std.f32.abs(z - dc.grids[0u64][1u64]) < dc.grids[0u64][3u64]
+    {
+        0u64
+    } else {
+        1u64
+    }
+    let g = dc.grids[level]
+    let (cx, _) = decal_span(x, 0.0f32, g[0u64], g[2u64], g[3u64])
+    let (cz, _) = decal_span(z, 0.0f32, g[1u64], g[2u64], g[3u64])
+    let k = level * DECAL_CELLS_PER_LEVEL + cz * DECAL_SIDE + cx
+    if k >= dc.words.len() { return Vec.new<u32>() }
+    let w = dc.words[k]
+    let start = (w >> DECAL_COUNT_BITS).to_u64()
+    let count = (w & DECAL_CELL_LIMIT.to_u32()).to_u64()
+    let out = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        if start + i < dc.words.len() { out.push(dc.words[start + i]) }
+    }
+    out
+}

@@ -1,0 +1,232 @@
+/// Floating-origin `@world_coord` camera controller producing Reverse-Z `clip`, `inv_clip`,
+/// `previous_clip`, and `pe_plugin.FrameView` snapshots via `pe-math`.
+namespace pe_render
+
+/// Floating-origin camera state annotated with Venom Fork v1 `@world_coord`.
+/// Calling `std.WorldCoord.shift_frame(mut cam, delta)` shifts `eye` and `target` automatically
+/// while accumulating total world shift in `origin_accum`.
+@world_coord
+@derive(Copy, Eq, Show)
+pub struct CameraState {
+    pub eye: std.WorldPos
+    pub target: std.WorldPos
+    pub up: pe_math.Vec3
+    pub fov_y_rad: f32
+    pub near_m: f32
+    pub far_m: f32
+    pub aspect: f32
+    pub jitter_x: f32
+    pub jitter_y: f32
+    pub previous_clip: pe_math.Mat4
+    pub origin_accum: pe_math.Vec3
+}
+
+pub fn CameraState.default(width: u32, height: u32) -> CameraState {
+    let aspect = if height == 0u32 { 1.0f32 } else { width.to_f32() / height.to_f32() }
+    let cam = CameraState {
+        eye: std.WorldPos.new(0.0, 6.0, 14.0)
+        target: std.WorldPos.new(0.0, 1.0, 0.0)
+        up: pe_math.Vec3.unit_y()
+        fov_y_rad: 1.04719755f32 // 60 deg
+        near_m: 0.07f32
+        far_m: 490.0f32
+        aspect
+        jitter_x: 0.0f32
+        jitter_y: 0.0f32
+        previous_clip: pe_math.Mat4.identity()
+        origin_accum: pe_math.Vec3.zero()
+    }
+    cam.previous_clip = cam.clip_matrix()
+    cam
+}
+
+pub fn CameraState.eye_vec3(c: CameraState) -> pe_math.Vec3 {
+    pe_math.Vec3.new(c.eye.x.to_f32(), c.eye.y.to_f32(), c.eye.z.to_f32())
+}
+
+pub fn CameraState.target_vec3(c: CameraState) -> pe_math.Vec3 {
+    pe_math.Vec3.new(c.target.x.to_f32(), c.target.y.to_f32(), c.target.z.to_f32())
+}
+
+pub fn CameraState.forward(c: CameraState) -> pe_math.Vec3 {
+    c.target_vec3().sub(c.eye_vec3()).normalize()
+}
+
+/// Applies a floating-origin rebase using Venom's compiler-checked `@world_coord` `shift_frame`
+/// and records the cumulative world-origin shift in metres (for `global.wgsl::Frame.origin`).
+pub fn CameraState.rebase_origin(mut c: CameraState, delta: pe_math.Vec3) {
+    let wdelta = std.WorldPos.new(delta.x.to_f64(), delta.y.to_f64(), delta.z.to_f64())
+    std.WorldCoord.shift_frame(mut c, wdelta)
+    c.origin_accum = c.origin_accum.add(delta)
+}
+
+/// Right-handed Reverse-Z finite perspective projection matching WebGPU depth `[0, 1]`
+/// (`z = -near` -> NDC `1.0`, `z = -far` -> NDC `0.0`, exact match with `global.wgsl::camera_axial`).
+pub fn perspective_reverse_rh(fov_y_radians: f32, aspect_ratio: f32, z_near: f32, z_far: f32) -> pe_math.Mat4 {
+    let f = 1.0f32 / std.f32.tan(0.5f32 * fov_y_radians)
+    let inv_span = 1.0f32 / (z_far - z_near)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(f / aspect_ratio, 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, f, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, z_near * inv_span, -1.0f32)
+        w_axis: pe_math.Vec4.new(0.0f32, 0.0f32, (z_near * z_far) * inv_span, 0.0f32)
+    }
+}
+
+/// Analytic 4x4 matrix inverse (cofactor expansion) for Reverse-Z `inv_clip`.
+pub fn mat4_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let a = m.to_cols_array()
+    let m00 = a[0u64]; let m01 = a[1u64]; let m02 = a[2u64]; let m03 = a[3u64]
+    let m10 = a[4u64]; let m11 = a[5u64]; let m12 = a[6u64]; let m13 = a[7u64]
+    let m20 = a[8u64]; let m21 = a[9u64]; let m22 = a[10u64]; let m23 = a[11u64]
+    let m30 = a[12u64]; let m31 = a[13u64]; let m32 = a[14u64]; let m33 = a[15u64]
+
+    let c00 = m22 * m33 - m32 * m23
+    let c02 = m12 * m33 - m32 * m13
+    let c03 = m12 * m23 - m22 * m13
+    let c04 = m21 * m33 - m31 * m23
+    let c06 = m11 * m33 - m31 * m13
+    let c07 = m11 * m23 - m21 * m13
+    let c08 = m21 * m32 - m31 * m22
+    let c10 = m11 * m32 - m31 * m12
+    let c11 = m11 * m22 - m21 * m12
+    let c12 = m20 * m33 - m30 * m23
+    let c14 = m10 * m33 - m30 * m13
+    let c15 = m10 * m23 - m20 * m13
+    let c16 = m20 * m32 - m30 * m22
+    let c18 = m10 * m32 - m30 * m12
+    let c19 = m10 * m22 - m20 * m12
+    let c20 = m20 * m31 - m30 * m21
+    let c22 = m10 * m31 - m30 * m11
+    let c23 = m10 * m21 - m20 * m11
+
+    let i00 =  (m11 * c00 - m12 * c04 + m13 * c08)
+    let i01 = -(m01 * c00 - m02 * c04 + m03 * c08)
+    let i02 =  (m01 * c02 - m02 * c06 + m03 * c10)
+    let i03 = -(m01 * c03 - m02 * c07 + m03 * c11)
+
+    let i10 = -(m10 * c00 - m12 * c12 + m13 * c16)
+    let i11 =  (m00 * c00 - m02 * c12 + m03 * c16)
+    let i12 = -(m00 * c02 - m02 * c14 + m03 * c18)
+    let i13 =  (m00 * c03 - m02 * c15 + m03 * c19)
+
+    let i20 =  (m10 * c04 - m11 * c12 + m13 * c20)
+    let i21 = -(m00 * c04 - m01 * c12 + m03 * c20)
+    let i22 =  (m00 * c06 - m01 * c14 + m03 * c22)
+    let i23 = -(m00 * c07 - m01 * c15 + m03 * c23)
+
+    let i30 = -(m10 * c08 - m11 * c16 + m12 * c20)
+    let i31 =  (m00 * c08 - m01 * c16 + m02 * c20)
+    let i32 = -(m00 * c10 - m01 * c18 + m02 * c22)
+    let i33 =  (m00 * c11 - m01 * c19 + m02 * c23)
+
+    let det = ((m00 * i00 + m10 * i01) + m20 * i02) + m30 * i03
+    if std.f32.abs(det) < 1.0e-20f32 {
+        return pe_math.Mat4.identity()
+    }
+    let inv_det = 1.0f32 / det
+    pe_math.Mat4.from_cols_array([
+        i00 * inv_det, i01 * inv_det, i02 * inv_det, i03 * inv_det,
+        i10 * inv_det, i11 * inv_det, i12 * inv_det, i13 * inv_det,
+        i20 * inv_det, i21 * inv_det, i22 * inv_det, i23 * inv_det,
+        i30 * inv_det, i31 * inv_det, i32 * inv_det, i33 * inv_det,
+    ])
+}
+
+pub fn CameraState.view_matrix(c: CameraState) -> pe_math.Mat4 {
+    pe_math.Mat4.look_at_rh(c.eye_vec3(), c.target_vec3(), c.up)
+}
+
+pub fn CameraState.proj_matrix(c: CameraState) -> pe_math.Mat4 {
+    let p = perspective_reverse_rh(c.fov_y_rad, c.aspect, c.near_m, c.far_m)
+    if c.jitter_x == 0.0f32 && c.jitter_y == 0.0f32 {
+        return p
+    }
+    let j = pe_math.Mat4.from_translation(pe_math.Vec3.new(c.jitter_x, c.jitter_y, 0.0f32))
+    j.mul_mat4(p)
+}
+
+pub fn CameraState.clip_matrix(c: CameraState) -> pe_math.Mat4 {
+    c.proj_matrix().mul_mat4(c.view_matrix())
+}
+
+/// Builds a `pe_plugin.FrameView` snapshot and rotates `previous_clip` for the next frame.
+pub fn CameraState.build_frame_view(
+    mut c: CameraState,
+    width: u32,
+    height: u32,
+    time_seconds: f32,
+    dt: f32,
+    tick: u32,
+    gpu_frame: u32,
+    camera_cut: bool,
+) -> pe_plugin.FrameView {
+    if height > 0u32 {
+        c.aspect = width.to_f32() / height.to_f32()
+    }
+    let clip = c.clip_matrix()
+    let inv_clip = mat4_inverse(clip)
+    let prev = if camera_cut { clip } else { c.previous_clip }
+    c.previous_clip = clip
+
+    let sun_dir = pe_math.Vec3.new(0.4f32, 0.85f32, 0.34f32).normalize()
+    pe_plugin.FrameView {
+        clip
+        previous_clip: prev
+        inverse_clip: inv_clip
+        eye: c.eye_vec3()
+        sun_dir
+        sun_strength: 3.0f32
+        weather: pe_math.Vec4.new(0.0f32, 0.25f32, 0.0f32, 0.0f32)
+        storm: pe_math.Vec4.zero()
+        screen: pe_math.Vec4.new(width.to_f32(), height.to_f32(), width.to_f32(), height.to_f32())
+        time_seconds
+        dt
+        tick
+        alpha: 1.0f32
+        gpu_frame
+        reset: camera_cut
+        camera_cut
+        restart: false
+        compact_profile: false
+        offline: false
+        origin: c.origin_accum
+    }
+}
+
+/// Builds `FrameUniforms` + `LightingParams` + `FrameTailBlock` directly from a `CameraState` and `FrameView`.
+pub fn build_gpu_frame_blocks(
+    c: CameraState,
+    fv: pe_plugin.FrameView,
+    width: u32,
+    height: u32,
+) -> (FrameUniforms, LightingParams, FrameTailBlock) {
+    let u = FrameUniforms.default_for(width, height)
+    u.clip = Mat4Gpu.from_mat4(fv.clip)
+    u.previous = Mat4Gpu.from_mat4(fv.previous_clip)
+    u.inv_clip = Mat4Gpu.from_mat4(fv.inverse_clip)
+    u.eye = f32x4(fv.eye.x, fv.eye.y, fv.eye.z, fv.time_seconds)
+    let tgt = c.target_vec3()
+    u.view = f32x4(tgt.x, tgt.y, tgt.z, fv.time_seconds - fv.dt)
+    u.sun = f32x4(fv.sun_dir.x, fv.sun_dir.y, fv.sun_dir.z, fv.sun_strength)
+    u.weather = f32x4(fv.weather.x, fv.weather.y, fv.weather.z, fv.weather.w)
+    u.storm = f32x4(fv.storm.x, fv.storm.y, fv.storm.z, fv.storm.w)
+    u.screen = f32x4(fv.screen.x, fv.screen.y, fv.screen.z, fv.screen.w)
+    u.counts = u32x4(0u32, 0u32, 0u32, fv.gpu_frame)
+    u.settings = u32x4(
+        if fv.compact_profile { 1u32 } else { 0u32 },
+        if fv.reset { 1u32 } else { 0u32 },
+        0u32,
+        0u32,
+    )
+
+    let fwd = c.forward()
+    let light = LightingParams {
+        clip_planes: f32x4(c.near_m, c.far_m, 1.0f32 / c.near_m, 1.0f32 / c.far_m)
+        camera_dir: f32x4(fwd.x, fwd.y, fwd.z, 1.0f32)
+        direct: f32x4(3.2f32, 3.0f32, 2.7f32, 1.0f32)
+        aerial: f32x4(0.0004f32, 1200.0f32, 0.0f32, 0.0001f32)
+    }
+    let tail = FrameTailBlock.from_origin(fv.origin, 0.0f32)
+    (u, light, tail)
+}

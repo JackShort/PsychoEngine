@@ -1,0 +1,304 @@
+/// Clean pure-Blood `NetTransport` trait seam + deterministic simulated impaired link
+/// (`plugins/network/src/wire.rs`) + in-memory loopback bus.
+///
+/// Native hosts (`targets/pe`, `targets/player-desktop`) implement `NetTransport` over
+/// `ffi/net-tls` (`pe.ffi.net-tls` UDP/TCP/TLS/QUIC), while `pe-network` itself stays
+/// 100% pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+pub const MAX_PACKET_BYTES: u64  = 4u64 * 1024u64 * 1024u64
+pub const CHANNEL_MAX_QUEUE: u64 = 256u64
+pub const CHANNEL_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+@derive(Eq, Show)
+pub struct NetEndpoint {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+pub fn NetEndpoint.loopback(port: u16) -> NetEndpoint {
+    NetEndpoint { scheme: "loopback", host: "127.0.0.1", port, path: "/" }
+}
+
+/// Wire counters matching `plugins/network/src/wire.rs::Counts`.
+@derive(Eq, Show)
+pub struct TransportCounts {
+    pub transmissions: u64
+    pub sent_bytes: u64
+    pub dropped: u64
+    pub retried: u64
+    pub duplicated: u64
+    pub reordered: u64
+    pub delivered: u64
+    pub received_bytes: u64
+    pub max_latency: u32
+}
+
+pub fn TransportCounts.zero() -> TransportCounts {
+    TransportCounts {
+        transmissions: 0u64
+        sent_bytes: 0u64
+        dropped: 0u64
+        retried: 0u64
+        duplicated: 0u64
+        reordered: 0u64
+        delivered: 0u64
+        received_bytes: 0u64
+        max_latency: 0u32
+    }
+}
+
+/// Abstract transport seam separating pure-Blood replication from native OS sockets/TLS/QUIC
+/// (`ffi/net-tls`) and browser WebSocket/WebTransport.
+pub trait NetTransport {
+    fn send_packet(mut t: Self, now_tick: u32, extra_delay: u32, data: [u8]) fails { NetworkError }
+    fn recv_packet(mut t: Self, now_tick: u32) -> Option<Vec<u8>>
+    fn pending_count(t: Self) -> u64
+    fn mtu_bytes(t: Self) -> u64
+    fn is_connected(t: Self) -> bool
+    fn counts(t: Self) -> TransportCounts
+}
+
+/// Native FFI transport binding descriptor (zero FFI dependency inside `pe-network`).
+@derive(Eq, Show)
+pub struct NativeTransportSpec {
+    pub backend: str
+    pub endpoint: NetEndpoint
+    pub require_tls: bool
+    pub require_mtls: bool
+    pub spki_pin_sha256_hex: Option<str>
+    pub enable_datagrams: bool
+    pub max_datagram_bytes: u32
+}
+
+pub fn NativeTransportSpec.webtransport_local(port: u16, spki_pin_hex: str) -> NativeTransportSpec {
+    NativeTransportSpec {
+        backend: "pe.ffi.net-tls"
+        endpoint: NetEndpoint { scheme: "https", host: "127.0.0.1", port, path: "/wt" }
+        require_tls: true
+        require_mtls: false
+        spki_pin_sha256_hex: .Some(spki_pin_hex.clone())
+        enable_datagrams: true
+        max_datagram_bytes: 1100u32
+    }
+}
+
+// ============================================================================
+// Deterministic Simulated Impaired Channel (`wire.rs::Channel` + dup/reorder)
+// ============================================================================
+
+priv struct SimPacket {
+    pub data: Vec<u8>
+    pub id: u32
+    pub start: u32
+    pub at: u32
+    pub attempt: u32
+    pub dropped: bool
+}
+
+/// Reliable or lossy virtual byte channel with seeded latency, jitter, loss, retry,
+/// duplication, and out-of-order reordering for deterministic offline/loopback soak tests.
+pub struct SimulatedChannel {
+    pub link: Impairment
+    pub direction: str
+    pub client: str
+    pub salt: u32
+    pub number: u32
+    pub reliable: bool
+    pub connected: bool
+    pub mtu: u64
+    priv queue: Vec<SimPacket>
+    pub queued_bytes: u64
+    pub stats: TransportCounts
+}
+
+priv fn compute_channel_salt(seed: u32, client: str, direction: str) -> u32 {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(seed)
+    h.update_str("|")
+    h.update_str(client)
+    h.update_str("|")
+    h.update_str(direction)
+    let dig = h.finish_bytes()
+    u32_from_be_bytes_at(dig, 0u64)
+}
+
+pub fn SimulatedChannel.new(client: str, direction: str, link: Impairment, seed: u32) -> SimulatedChannel {
+    SimulatedChannel {
+        link
+        direction: direction.clone()
+        client: client.clone()
+        salt: compute_channel_salt(seed, client, direction)
+        number: 0u32
+        reliable: true
+        connected: true
+        mtu: DATAGRAM_FRAG_BYTES
+        queue: Vec.new<SimPacket>()
+        queued_bytes: 0u64
+        stats: TransportCounts.zero()
+    }
+}
+
+pub fn SimulatedChannel.new_unreliable(client: str, direction: str, link: Impairment, seed: u32) -> SimulatedChannel {
+    let c = SimulatedChannel.new(client, direction, link, seed)
+    c.reliable = false
+    c
+}
+
+pub fn SimulatedChannel.available(c: SimulatedChannel) -> bool {
+    c.queue.len() < CHANNEL_MAX_QUEUE && c.queued_bytes < CHANNEL_MAX_BYTES
+}
+
+priv fn SimulatedChannel.schedule_packet(mut c: SimulatedChannel, now: u32, extra: u32, mut p: SimPacket) {
+    let link = c.link
+    let seed = mix_u32(link.seed ^ c.salt ^ mix_u32(p.id) ^ mix_u32(p.attempt))
+    let jitter_span = 2u32 * link.jitter + 1u32
+    let jitter_i = (mix_u32(seed ^ 0xeb4573u32) % jitter_span).to_i64() - link.jitter.to_i64()
+    let base_delay_i = link.latency.to_i64() + jitter_i
+    let base_delay: u32 = if base_delay_i > 0i64 { base_delay_i.to_u32() } else { 0u32 }
+    let reorder_extra: u32 = if link.reorder_window > 0u32 {
+        let r = mix_u32(seed ^ 0x9e3779b9u32) % (link.reorder_window + 1u32)
+        if r > 0u32 { c.stats.reordered += 1u64 }
+        r
+    } else {
+        0u32
+    }
+    let delay = base_delay + extra + reorder_extra
+    p.dropped = seed.to_f64() < link.loss * 4294967296.0
+    p.at = now + (if p.dropped { delay + link.retry } else { delay })
+    c.stats.sent_bytes += p.data.len()
+    c.stats.transmissions += 1u64
+    if p.dropped { c.stats.dropped += 1u64 }
+    if p.attempt > 0u32 { c.stats.retried += 1u64 }
+    p.attempt += 1u32
+}
+
+priv fn SimulatedChannel.pop_front(mut c: SimulatedChannel) -> Option<SimPacket> {
+    if c.queue.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i + 1u64 < c.queue.len() {
+        c.queue.swap(i, i + 1u64)
+        i += 1u64
+    }
+    match try c.queue.pop() {
+        .Ok(pkt) => .Some(move pkt)
+        .Err(_) => .None
+    }
+}
+
+priv fn SimulatedChannel.push_front(mut c: SimulatedChannel, move pkt: SimPacket) {
+    c.queue.push(move pkt)
+    let i = c.queue.len() - 1u64
+    while i > 0u64 {
+        c.queue.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+/// Inserts by delivery timestamp `at` when `reorder_window > 0` or unreliable, or FIFO when reliable ordered.
+priv fn SimulatedChannel.enqueue_pkt(mut c: SimulatedChannel, move pkt: SimPacket) {
+    let at = pkt.at
+    c.queued_bytes += pkt.data.len()
+    c.queue.push(move pkt)
+    if !c.reliable || c.link.reorder_window > 0u32 {
+        let i = c.queue.len() - 1u64
+        while i > 0u64 && c.queue[i - 1u64].at > at {
+            c.queue.swap(i - 1u64, i)
+            i -= 1u64
+        }
+    }
+}
+
+impl NetTransport for SimulatedChannel {
+    fn send_packet(mut t: SimulatedChannel, now_tick: u32, extra_delay: u32, data: [u8]) fails { NetworkError } {
+        if !t.connected { fail net_err("transport disconnected") }
+        if !t.available() { fail net_err("peer channel full, reconnect to fetch a baseline") }
+        if data.len() > MAX_PACKET_BYTES { fail net_err("replication packet exceeds 4 MiB") }
+        t.number += 1u32
+        let copy = Vec.with_capacity<u8>(data.len())
+        push_bytes(mut copy, data)
+        let pkt = SimPacket {
+            data: move copy
+            id: t.number
+            start: now_tick
+            at: now_tick
+            attempt: 0u32
+            dropped: false
+        }
+        t.schedule_packet(now_tick, extra_delay, mut pkt)
+        if !t.reliable && pkt.dropped {
+            // Unreliable link truly drops the packet
+            return
+        }
+        let dup_seed = mix_u32(t.link.seed ^ t.salt ^ mix_u32(t.number) ^ 0x517cc1b7u32)
+        let should_dup = t.link.duplicate_rate > 0.0
+            && (dup_seed.to_f64() < t.link.duplicate_rate * 4294967296.0)
+            && !pkt.dropped
+        if should_dup && t.available() {
+            let dup_data = Vec.with_capacity<u8>(data.len())
+            push_bytes(mut dup_data, data)
+            let dup_pkt = SimPacket {
+                data: move dup_data
+                id: t.number
+                start: now_tick
+                at: pkt.at + 1u32
+                attempt: 1u32
+                dropped: false
+            }
+            t.stats.duplicated += 1u64
+            t.enqueue_pkt(move dup_pkt)
+        }
+        t.enqueue_pkt(move pkt)
+    }
+
+    fn recv_packet(mut t: SimulatedChannel, now_tick: u32) -> Option<Vec<u8>> {
+        if t.queue.is_empty() || t.queue[0u64].at > now_tick {
+            return .None
+        }
+        let .Some(pkt) = t.pop_front() else { return .None }
+        if pkt.dropped {
+            t.schedule_packet(now_tick, 0u32, mut pkt)
+            t.push_front(move pkt)
+            return .None
+        }
+        let plen = pkt.data.len()
+        t.queued_bytes = if t.queued_bytes >= plen { t.queued_bytes - plen } else { 0u64 }
+        t.stats.delivered += 1u64
+        t.stats.received_bytes += plen
+        let lat = if now_tick >= pkt.start { now_tick - pkt.start } else { 0u32 }
+        if lat > t.stats.max_latency { t.stats.max_latency = lat }
+        .Some(move pkt.data)
+    }
+
+    fn pending_count(t: SimulatedChannel) -> u64 { t.queue.len() }
+    fn mtu_bytes(t: SimulatedChannel) -> u64 { t.mtu }
+    fn is_connected(t: SimulatedChannel) -> bool { t.connected }
+    fn counts(t: SimulatedChannel) -> TransportCounts {
+        TransportCounts {
+            transmissions: t.stats.transmissions
+            sent_bytes: t.stats.sent_bytes
+            dropped: t.stats.dropped
+            retried: t.stats.retried
+            duplicated: t.stats.duplicated
+            reordered: t.stats.reordered
+            delivered: t.stats.delivered
+            received_bytes: t.stats.received_bytes
+            max_latency: t.stats.max_latency
+        }
+    }
+}
+
+/// Bidirectional deterministic simulated link connecting one peer and an authority.
+pub struct SimulatedLinkPair {
+    pub upstream: SimulatedChannel
+    pub downstream: SimulatedChannel
+}
+
+pub fn SimulatedLinkPair.new(client: str, link: Impairment, seed: u32) -> SimulatedLinkPair {
+    SimulatedLinkPair {
+        upstream: SimulatedChannel.new(client, "input", link, seed)
+        downstream: SimulatedChannel.new(client, "state", link, seed)
+    }
+}

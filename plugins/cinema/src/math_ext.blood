@@ -1,0 +1,667 @@
+/// Deterministic double-precision geometry & linear algebra extensions (`DVec4`,
+/// `DMat4`, `DQuat` slerp/matrix/axis-angle, `Box3`, `Pose`, color/sRGB helpers)
+/// matching `glam` (`scalar-math`) + `std::f64` bit-for-bit across native & Wasm32.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_cinema
+
+pub const DEG_TO_RAD_F64: f64 = 0.017453292519943295769236907684886127
+pub const RAD_TO_DEG_F64: f64 = 57.2957795130823208767981548141051703
+pub const F64_MIN_POSITIVE: f64 = 2.2250738585072014e-308
+pub const F64_MAX_VAL: f64 = 1.7976931348623157e308
+pub const F64_EPSILON: f64 = 2.2204460492503131e-16
+pub const F32_MAX_VAL: f32 = 3.40282347e38f32
+
+@deterministic
+@inline
+pub fn f64_inf() -> f64 { std.f64.from_bits(std.f64.INF) }
+
+@deterministic
+@inline
+pub fn f64_neg_inf() -> f64 { std.f64.from_bits(0xfff0_0000_0000_0000u64) }
+
+@deterministic
+@inline
+pub fn f64_fract(x: f64) -> f64 {
+    x - std.f64.trunc(x)
+}
+
+@deterministic
+@inline
+pub fn f64_fract_pos(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+@deterministic
+@inline
+pub fn f64_copysign(mag: f64, sign: f64) -> f64 {
+    let mb = std.f64.to_bits(mag) & 0x7fff_ffff_ffff_ffffu64
+    let sb = std.f64.to_bits(sign) & 0x8000_0000_0000_0000u64
+    std.f64.from_bits(mb | sb)
+}
+
+@deterministic
+@inline
+pub fn f64_hypot(a: f64, b: f64) -> f64 {
+    let xa = std.f64.abs(a)
+    let xb = std.f64.abs(b)
+    let hi = pe_math.f64_max(xa, xb)
+    let lo = pe_math.f64_min(xa, xb)
+    if hi == 0.0 { return 0.0 }
+    if !std.f64.is_finite(hi) { return hi }
+    let r = lo / hi
+    hi * std.f64.sqrt(1.0 + r * r)
+}
+
+/// IEEE-754 total ordering comparison matching `f64::total_cmp`.
+@deterministic
+pub fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a)
+    let bb = std.f64.to_bits(b)
+    let ka: i64 = ab.to_i64()
+    let kb: i64 = bb.to_i64()
+    let ma: i64 = ka ^ (((ka >> 63i64).to_u64() >> 1u64).to_i64())
+    let mb: i64 = kb ^ (((kb >> 63i64).to_u64() >> 1u64).to_i64())
+    if ma < mb { .Less } else if ma > mb { .Greater } else { .Equal }
+}
+
+@deterministic
+pub fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let ka: i32 = ab.to_i32()
+    let kb: i32 = bb.to_i32()
+    let ma: i32 = ka ^ (((ka >> 31i32).to_u32() >> 1u32).to_i32())
+    let mb: i32 = kb ^ (((kb >> 31i32).to_u32() >> 1u32).to_i32())
+    if ma < mb { .Less } else if ma > mb { .Greater } else { .Equal }
+}
+
+@deterministic
+@inline
+pub fn f64_to_radians(deg: f64) -> f64 { deg * DEG_TO_RAD_F64 }
+
+@deterministic
+@inline
+pub fn f64_to_degrees(rad: f64) -> f64 { rad * RAD_TO_DEG_F64 }
+
+@deterministic
+@inline
+pub fn f32_to_radians(deg: f32) -> f32 { deg * (pe_math.PI_F32 / 180.0f32) }
+
+@deterministic
+@inline
+pub fn f32_exp2(x: f32) -> f32 { std.f64.exp2(x.to_f64()).to_f32() }
+
+@deterministic
+@inline
+pub fn f32_powf(x: f32, y: f32) -> f32 {
+    if x <= 0.0f32 {
+        if y == 0.0f32 { return 1.0f32 }
+        return 0.0f32
+    }
+    std.f64.pow(x.to_f64(), y.to_f64()).to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// DVec2 / DVec3 helpers
+// ---------------------------------------------------------------------------
+
+@deterministic
+@inline
+pub fn dvec2_div(a: pe_math.DVec2, b: pe_math.DVec2) -> pe_math.DVec2 {
+    pe_math.DVec2 { x: a.x / b.x, y: a.y / b.y }
+}
+
+@deterministic
+@inline
+pub fn dvec2_min(a: pe_math.DVec2, b: pe_math.DVec2) -> pe_math.DVec2 {
+    pe_math.DVec2 { x: pe_math.f64_min(a.x, b.x), y: pe_math.f64_min(a.y, b.y) }
+}
+
+@deterministic
+@inline
+pub fn dvec2_max(a: pe_math.DVec2, b: pe_math.DVec2) -> pe_math.DVec2 {
+    pe_math.DVec2 { x: pe_math.f64_max(a.x, b.x), y: pe_math.f64_max(a.y, b.y) }
+}
+
+@deterministic
+@inline
+pub fn dvec2_extend(v: pe_math.DVec2, z: f64) -> pe_math.DVec3 {
+    pe_math.DVec3 { x: v.x, y: v.y, z }
+}
+
+@deterministic
+@inline
+pub fn dvec3_truncate(v: pe_math.DVec3) -> pe_math.DVec2 {
+    pe_math.DVec2 { x: v.x, y: v.y }
+}
+
+@deterministic
+@inline
+pub fn dvec3_distance(a: pe_math.DVec3, b: pe_math.DVec3) -> f64 {
+    a.sub(b).length()
+}
+
+@deterministic
+@inline
+pub fn dvec3_min_element(v: pe_math.DVec3) -> f64 {
+    pe_math.f64_min(pe_math.f64_min(v.x, v.y), v.z)
+}
+
+@deterministic
+@inline
+pub fn dvec3_max_element(v: pe_math.DVec3) -> f64 {
+    pe_math.f64_max(pe_math.f64_max(v.x, v.y), v.z)
+}
+
+@deterministic
+@inline
+pub fn dvec3_max_position(v: pe_math.DVec3) -> u64 {
+    if v.x >= v.y && v.x >= v.z { 0u64 } else if v.y >= v.z { 1u64 } else { 2u64 }
+}
+
+@deterministic
+@inline
+pub fn dvec3_get(v: pe_math.DVec3, axis: u64) -> f64 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+@deterministic
+@inline
+pub fn dvec3_set(v: pe_math.DVec3, axis: u64, val: f64) -> pe_math.DVec3 {
+    if axis == 0u64 {
+        pe_math.DVec3 { x: val, y: v.y, z: v.z }
+    } else if axis == 1u64 {
+        pe_math.DVec3 { x: v.x, y: val, z: v.z }
+    } else {
+        pe_math.DVec3 { x: v.x, y: v.y, z: val }
+    }
+}
+
+@deterministic
+@inline
+pub fn dvec3_clamp(v: pe_math.DVec3, lo: pe_math.DVec3, hi: pe_math.DVec3) -> pe_math.DVec3 {
+    pe_math.DVec3 {
+        x: pe_math.f64_clamp(v.x, lo.x, hi.x)
+        y: pe_math.f64_clamp(v.y, lo.y, hi.y)
+        z: pe_math.f64_clamp(v.z, lo.z, hi.z)
+    }
+}
+
+@deterministic
+pub fn dvec3_try_normalize(v: pe_math.DVec3) -> Option<pe_math.DVec3> {
+    let rcp = 1.0 / v.length()
+    if std.f64.is_finite(rcp) && rcp > 0.0 {
+        .Some(v.scale(rcp))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DVec4 (f64)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct DVec4 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+@deterministic @inline pub fn dvec4(x: f64, y: f64, z: f64, w: f64) -> DVec4 { DVec4 { x, y, z, w } }
+@deterministic @inline pub fn DVec4.zero() -> DVec4 { DVec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+@deterministic @inline pub fn DVec4.splat(v: f64) -> DVec4 { DVec4 { x: v, y: v, z: v, w: v } }
+@deterministic @inline pub fn DVec4.from_array(a: [f64; 4]) -> DVec4 { DVec4 { x: a[0u64], y: a[1u64], z: a[2u64], w: a[3u64] } }
+@deterministic @inline pub fn DVec4.to_array(v: DVec4) -> [f64; 4] { [v.x, v.y, v.z, v.w] }
+@deterministic @inline pub fn DVec4.add(a: DVec4, b: DVec4) -> DVec4 { DVec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+@deterministic @inline pub fn DVec4.sub(a: DVec4, b: DVec4) -> DVec4 { DVec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w } }
+@deterministic @inline pub fn DVec4.scale(v: DVec4, s: f64) -> DVec4 { DVec4 { x: v.x * s, y: v.y * s, z: v.z * s, w: v.w * s } }
+@deterministic @inline pub fn DVec4.dot(a: DVec4, b: DVec4) -> f64 { (((a.x * b.x) + (a.y * b.y)) + (a.z * b.z)) + (a.w * b.w) }
+@deterministic @inline pub fn DVec4.length(v: DVec4) -> f64 { std.f64.sqrt(v.dot(v)) }
+@deterministic @inline pub fn DVec4.normalize(v: DVec4) -> DVec4 { v.scale(1.0 / v.length()) }
+@deterministic @inline pub fn DVec4.lerp(a: DVec4, b: DVec4, t: f64) -> DVec4 { a.add(b.sub(a).scale(t)) }
+@deterministic @inline pub fn DVec4.truncate(v: DVec4) -> pe_math.DVec3 { pe_math.DVec3 { x: v.x, y: v.y, z: v.z } }
+@deterministic @inline pub fn DVec4.as_vec4(v: DVec4) -> pe_math.Vec4 { pe_math.Vec4 { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32(), w: v.w.to_f32() } }
+@deterministic @inline pub fn DVec4.is_finite(v: DVec4) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z) && std.f64.is_finite(v.w)
+}
+
+// ---------------------------------------------------------------------------
+// DQuat extensions matching `glam::DQuat` (`scalar-math`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+@inline
+pub fn dquat_is_finite(q: pe_math.DQuat) -> bool {
+    std.f64.is_finite(q.x) && std.f64.is_finite(q.y) && std.f64.is_finite(q.z) && std.f64.is_finite(q.w)
+}
+
+@deterministic
+@inline
+pub fn dquat_neg(q: pe_math.DQuat) -> pe_math.DQuat {
+    pe_math.DQuat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+}
+
+@deterministic
+pub fn dquat_slerp(a: pe_math.DQuat, b_in: pe_math.DQuat, s: f64) -> pe_math.DQuat {
+    let dot_raw = a.dot(b_in)
+    let b = if dot_raw < 0.0 { dquat_neg(b_in) } else { b_in }
+    let dot = std.f64.abs(dot_raw)
+    if dot > 0.9995 {
+        let q = pe_math.DQuat {
+            x: a.x + (b.x - a.x) * s
+            y: a.y + (b.y - a.y) * s
+            z: a.z + (b.z - a.z) * s
+            w: a.w + (b.w - a.w) * s
+        }
+        return q.normalize()
+    }
+    let theta = std.f64.acos(pe_math.f64_clamp(dot, -1.0, 1.0))
+    let sin_theta = std.f64.sin(theta)
+    let w1 = std.f64.sin((1.0 - s) * theta) / sin_theta
+    let w2 = std.f64.sin(s * theta) / sin_theta
+    pe_math.DQuat {
+        x: a.x * w1 + b.x * w2
+        y: a.y * w1 + b.y * w2
+        z: a.z * w1 + b.z * w2
+        w: a.w * w1 + b.w * w2
+    }
+}
+
+/// Exact `glam::DQuat::from_rotation_axes` (Shepperd's method matching `DQuat::from_mat3`).
+@deterministic
+pub fn dquat_from_dmat3(m: pe_math.DMat3) -> pe_math.DQuat {
+    let m00 = m.x_axis.x
+    let m01 = m.x_axis.y
+    let m02 = m.x_axis.z
+    let m10 = m.y_axis.x
+    let m11 = m.y_axis.y
+    let m12 = m.y_axis.z
+    let m20 = m.z_axis.x
+    let m21 = m.z_axis.y
+    let m22 = m.z_axis.z
+    if m22 <= 0.0 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0 - m22
+        if dif10 <= 0.0 {
+            let four_xsq = omm22 - dif10
+            let inv4x = 0.5 / std.f64.sqrt(four_xsq)
+            return pe_math.DQuat {
+                x: four_xsq * inv4x
+                y: (m01 + m10) * inv4x
+                z: (m02 + m20) * inv4x
+                w: (m12 - m21) * inv4x
+            }
+        } else {
+            let four_ysq = omm22 + dif10
+            let inv4y = 0.5 / std.f64.sqrt(four_ysq)
+            return pe_math.DQuat {
+                x: (m01 + m10) * inv4y
+                y: four_ysq * inv4y
+                z: (m12 + m21) * inv4y
+                w: (m20 - m02) * inv4y
+            }
+        }
+    } else {
+        let sum10 = m11 + m00
+        let opm22 = 1.0 + m22
+        if sum10 <= 0.0 {
+            let four_zsq = opm22 - sum10
+            let inv4z = 0.5 / std.f64.sqrt(four_zsq)
+            return pe_math.DQuat {
+                x: (m02 + m20) * inv4z
+                y: (m12 + m21) * inv4z
+                z: four_zsq * inv4z
+                w: (m01 - m10) * inv4z
+            }
+        } else {
+            let four_wsq = opm22 + sum10
+            let inv4w = 0.5 / std.f64.sqrt(four_wsq)
+            return pe_math.DQuat {
+                x: (m12 - m21) * inv4w
+                y: (m20 - m02) * inv4w
+                z: (m01 - m10) * inv4w
+                w: four_wsq * inv4w
+            }
+        }
+    }
+}
+
+/// Exact `glam::DQuat::to_scaled_axis`.
+@deterministic
+pub fn dquat_to_scaled_axis(q_in: pe_math.DQuat) -> pe_math.DVec3 {
+    let q = if q_in.w < 0.0 { dquat_neg(q_in) } else { q_in }
+    let v = pe_math.DVec3 { x: q.x, y: q.y, z: q.z }
+    let v_len = v.length()
+    if v_len <= 1e-12 {
+        return pe_math.DVec3.zero()
+    }
+    let angle = 2.0 * std.f64.atan2(v_len, q.w)
+    v.scale(angle / v_len)
+}
+
+@deterministic
+@inline
+pub fn dquat_from_rotation_y(angle: f64) -> pe_math.DQuat {
+    let (s, c) = std.f64.sin_cos(angle * 0.5)
+    pe_math.DQuat { x: 0.0, y: s, z: 0.0, w: c }
+}
+
+// ---------------------------------------------------------------------------
+// DMat4 (f64, column-major)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DMat4 {
+    pub x_axis: DVec4
+    pub y_axis: DVec4
+    pub z_axis: DVec4
+    pub w_axis: DVec4
+}
+
+@deterministic
+@inline
+pub fn DMat4.identity() -> DMat4 {
+    DMat4 {
+        x_axis: DVec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+        y_axis: DVec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+        z_axis: DVec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+        w_axis: DVec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    }
+}
+
+@deterministic
+pub fn DMat4.from_mat4(m: pe_math.Mat4) -> DMat4 {
+    DMat4 {
+        x_axis: DVec4 { x: m.x_axis.x.to_f64(), y: m.x_axis.y.to_f64(), z: m.x_axis.z.to_f64(), w: m.x_axis.w.to_f64() }
+        y_axis: DVec4 { x: m.y_axis.x.to_f64(), y: m.y_axis.y.to_f64(), z: m.y_axis.z.to_f64(), w: m.y_axis.w.to_f64() }
+        z_axis: DVec4 { x: m.z_axis.x.to_f64(), y: m.z_axis.y.to_f64(), z: m.z_axis.z.to_f64(), w: m.z_axis.w.to_f64() }
+        w_axis: DVec4 { x: m.w_axis.x.to_f64(), y: m.w_axis.y.to_f64(), z: m.w_axis.z.to_f64(), w: m.w_axis.w.to_f64() }
+    }
+}
+
+@deterministic
+pub fn DMat4.from_scale_rotation_translation(scale: pe_math.DVec3, rotation: pe_math.DQuat, translation: pe_math.DVec3) -> DMat4 {
+    let r = pe_math.DMat3.from_quat(rotation)
+    let sx = r.x_axis.scale(scale.x)
+    let sy = r.y_axis.scale(scale.y)
+    let sz = r.z_axis.scale(scale.z)
+    DMat4 {
+        x_axis: DVec4 { x: sx.x, y: sx.y, z: sx.z, w: 0.0 }
+        y_axis: DVec4 { x: sy.x, y: sy.y, z: sy.z, w: 0.0 }
+        z_axis: DVec4 { x: sz.x, y: sz.y, z: sz.z, w: 0.0 }
+        w_axis: DVec4 { x: translation.x, y: translation.y, z: translation.z, w: 1.0 }
+    }
+}
+
+@deterministic
+@inline
+pub fn DMat4.mul_vec4(m: DMat4, v: DVec4) -> DVec4 {
+    DVec4 {
+        x: ((m.x_axis.x * v.x + m.y_axis.x * v.y) + m.z_axis.x * v.z) + m.w_axis.x * v.w
+        y: ((m.x_axis.y * v.x + m.y_axis.y * v.y) + m.z_axis.y * v.z) + m.w_axis.y * v.w
+        z: ((m.x_axis.z * v.x + m.y_axis.z * v.y) + m.z_axis.z * v.z) + m.w_axis.z * v.w
+        w: ((m.x_axis.w * v.x + m.y_axis.w * v.y) + m.z_axis.w * v.z) + m.w_axis.w * v.w
+    }
+}
+
+@deterministic
+@inline
+pub fn DMat4.mul_mat4(a: DMat4, b: DMat4) -> DMat4 {
+    DMat4 {
+        x_axis: a.mul_vec4(b.x_axis)
+        y_axis: a.mul_vec4(b.y_axis)
+        z_axis: a.mul_vec4(b.z_axis)
+        w_axis: a.mul_vec4(b.w_axis)
+    }
+}
+
+@deterministic
+@inline
+pub fn DMat4.transform_point3(m: DMat4, p: pe_math.DVec3) -> pe_math.DVec3 {
+    pe_math.DVec3 {
+        x: ((m.x_axis.x * p.x + m.y_axis.x * p.y) + m.z_axis.x * p.z) + m.w_axis.x
+        y: ((m.x_axis.y * p.x + m.y_axis.y * p.y) + m.z_axis.y * p.z) + m.w_axis.y
+        z: ((m.x_axis.z * p.x + m.y_axis.z * p.y) + m.z_axis.z * p.z) + m.w_axis.z
+    }
+}
+
+@deterministic
+pub fn DMat4.determinant(m: DMat4) -> f64 {
+    let a = m.x_axis.truncate()
+    let b = m.y_axis.truncate()
+    let c = m.z_axis.truncate()
+    let d = m.w_axis.truncate()
+    let x = m.x_axis.w
+    let y = m.y_axis.w
+    let z = m.z_axis.w
+    let w = m.w_axis.w
+    let s = a.cross(b)
+    let t = c.cross(d)
+    let u = a.scale(y).sub(b.scale(x))
+    let v = c.scale(w).sub(d.scale(z))
+    s.dot(v) + t.dot(u)
+}
+
+/// Exact cofactor-based 4x4 matrix inverse matching `glam::DMat4::inverse`.
+@deterministic
+pub fn DMat4.inverse(m: DMat4) -> DMat4 {
+    let a = m.x_axis.truncate()
+    let b = m.y_axis.truncate()
+    let c = m.z_axis.truncate()
+    let d = m.w_axis.truncate()
+    let x = m.x_axis.w
+    let y = m.y_axis.w
+    let z = m.z_axis.w
+    let w = m.w_axis.w
+    let s = a.cross(b)
+    let t = c.cross(d)
+    let u = a.scale(y).sub(b.scale(x))
+    let v = c.scale(w).sub(d.scale(z))
+    let inv_det = 1.0 / (s.dot(v) + t.dot(u))
+    let s2 = s.scale(inv_det)
+    let t2 = t.scale(inv_det)
+    let u2 = u.scale(inv_det)
+    let v2 = v.scale(inv_det)
+    let r0 = b.cross(v2).add(t2.scale(y))
+    let r1 = v2.cross(a).sub(t2.scale(x))
+    let r2 = d.cross(u2).add(s2.scale(w))
+    let r3 = u2.cross(c).sub(s2.scale(z))
+    DMat4 {
+        x_axis: DVec4 { x: r0.x, y: r1.x, z: r2.x, w: r3.x }
+        y_axis: DVec4 { x: r0.y, y: r1.y, z: r2.y, w: r3.y }
+        z_axis: DVec4 { x: r0.z, y: r1.z, z: r2.z, w: r3.z }
+        w_axis: DVec4 { x: -b.dot(t2), y: a.dot(t2), z: -d.dot(s2), w: c.dot(s2) }
+    }
+}
+
+@deterministic
+pub fn DMat4.is_finite(m: DMat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+// ---------------------------------------------------------------------------
+// Pose & Box3 (matching `plugins/cinema/src/clock.rs` & `world/src/sequence/framing.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Pose {
+    pub at: pe_math.DVec3
+    pub q: pe_math.DQuat
+    pub scale: pe_math.DVec3
+}
+
+@deterministic
+@inline
+pub fn Pose.identity() -> Pose {
+    Pose { at: pe_math.DVec3.zero(), q: pe_math.DQuat.identity(), scale: pe_math.DVec3.one() }
+}
+
+@deterministic
+@inline
+pub fn Pose.clone_pose(p: Pose) -> Pose {
+    Pose { at: p.at, q: p.q, scale: p.scale }
+}
+
+@deterministic
+@inline
+pub fn Pose.transform(p: Pose, local: pe_math.DVec3) -> pe_math.DVec3 {
+    p.at.add(p.q.mul_vec3(local.mul(p.scale)))
+}
+
+@deterministic
+pub fn Pose.from_dmat4(m: DMat4) -> Pose {
+    let det = m.determinant()
+    let sx = m.x_axis.truncate().length() * (if det < 0.0 { -1.0 } else { 1.0 })
+    let sy = m.y_axis.truncate().length()
+    let sz = m.z_axis.truncate().length()
+    let rx = if std.f64.abs(sx) > 1e-18 { m.x_axis.truncate().scale(1.0 / sx) } else { pe_math.DVec3.unit_x() }
+    let ry = if std.f64.abs(sy) > 1e-18 { m.y_axis.truncate().scale(1.0 / sy) } else { pe_math.DVec3.unit_y() }
+    let rz = if std.f64.abs(sz) > 1e-18 { m.z_axis.truncate().scale(1.0 / sz) } else { pe_math.DVec3.unit_z() }
+    let rot_m = pe_math.DMat3.from_cols(rx, ry, rz)
+    Pose {
+        at: m.w_axis.truncate()
+        q: dquat_from_dmat3(rot_m).normalize()
+        scale: pe_math.DVec3 { x: sx, y: sy, z: sz }
+    }
+}
+
+@deterministic
+pub fn Pose.from_mat4(m: pe_math.Mat4) -> Pose {
+    Pose.from_dmat4(DMat4.from_mat4(m))
+}
+
+@deterministic
+@inline
+pub fn Pose.lerp(a: Pose, b: Pose, t: f64) -> Pose {
+    Pose {
+        at: a.at.lerp(b.at, t)
+        q: dquat_slerp(a.q, b.q, t)
+        scale: a.scale.lerp(b.scale, t)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Box3 {
+    pub lo: pe_math.DVec3
+    pub hi: pe_math.DVec3
+}
+
+@deterministic
+@inline
+pub fn Box3.empty() -> Box3 {
+    Box3 { lo: pe_math.DVec3.splat(f64_inf()), hi: pe_math.DVec3.splat(f64_neg_inf()) }
+}
+
+@deterministic
+@inline
+pub fn Box3.add(mut b: Box3, v: pe_math.DVec3) {
+    b.lo = b.lo.min(v)
+    b.hi = b.hi.max(v)
+}
+
+@deterministic
+@inline
+pub fn Box3.size(b: Box3) -> pe_math.DVec3 {
+    b.hi.sub(b.lo)
+}
+
+@deterministic
+@inline
+pub fn Box3.center(b: Box3) -> pe_math.DVec3 {
+    b.hi.add(b.lo).scale(0.5)
+}
+
+@deterministic
+pub fn Box3.points(b: Box3) -> [pe_math.DVec3; 8] {
+    [
+        pe_math.DVec3 { x: b.lo.x, y: b.lo.y, z: b.lo.z },
+        pe_math.DVec3 { x: b.hi.x, y: b.lo.y, z: b.lo.z },
+        pe_math.DVec3 { x: b.lo.x, y: b.hi.y, z: b.lo.z },
+        pe_math.DVec3 { x: b.hi.x, y: b.hi.y, z: b.lo.z },
+        pe_math.DVec3 { x: b.lo.x, y: b.lo.y, z: b.hi.z },
+        pe_math.DVec3 { x: b.hi.x, y: b.lo.y, z: b.hi.z },
+        pe_math.DVec3 { x: b.lo.x, y: b.hi.y, z: b.hi.z },
+        pe_math.DVec3 { x: b.hi.x, y: b.hi.y, z: b.hi.z },
+    ]
+}
+
+@deterministic
+pub fn Box3.transform_pose(b: Box3, pose: Pose) -> Box3 {
+    let half = b.size().scale(0.5)
+    let ex = pose.q.mul_vec3(pe_math.DVec3.unit_x()).abs().scale(half.x * std.f64.abs(pose.scale.x))
+    let ey = pose.q.mul_vec3(pe_math.DVec3.unit_y()).abs().scale(half.y * std.f64.abs(pose.scale.y))
+    let ez = pose.q.mul_vec3(pe_math.DVec3.unit_z()).abs().scale(half.z * std.f64.abs(pose.scale.z))
+    let e = ex.add(ey).add(ez)
+    let center = pose.transform(b.center())
+    Box3 { lo: center.sub(e), hi: center.add(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Color & hex parsing helpers (`world::valid_color`, `art::to_rgb`, `art::linear`)
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+pub fn valid_hex_color(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() != 7u64 || bs[0u64] != 35u8 { return false }
+    for i in 1u64..7u64 {
+        if hex_nibble(bs[i]) is .None { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn hex_color_to_linear_rgb(s: str) -> pe_math.Vec3 {
+    let bs: [u8] = s
+    if bs.len() != 7u64 || bs[0u64] != 35u8 { return pe_math.Vec3.one() }
+    let r = (hex_nibble(bs[1u64]).unwrap_or(15u8).to_u32() * 16u32 + hex_nibble(bs[2u64]).unwrap_or(15u8).to_u32()).to_f32() / 255.0f32
+    let g = (hex_nibble(bs[3u64]).unwrap_or(15u8).to_u32() * 16u32 + hex_nibble(bs[4u64]).unwrap_or(15u8).to_u32()).to_f32() / 255.0f32
+    let b = (hex_nibble(bs[5u64]).unwrap_or(15u8).to_u32() * 16u32 + hex_nibble(bs[6u64]).unwrap_or(15u8).to_u32()).to_f32() / 255.0f32
+    pe_math.Vec3 {
+        x: srgb_channel_to_linear(r)
+        y: srgb_channel_to_linear(g)
+        z: srgb_channel_to_linear(b)
+    }
+}
+
+@deterministic
+@inline
+pub fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.04045f32 {
+        c / 12.92f32
+    } else {
+        f32_powf((c + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+/// Zero-padded decimal string helper (e.g., `pad_u32(42, 6) == "000042"`).
+pub fn pad_u32(v: u32, width: u64) -> str {
+    let s = "${v}"
+    let sb: [u8] = s
+    if sb.len() >= width { return s }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let zeros = width - sb.len()
+    for _ in 0u64..zeros { out.push_byte(48u8) }
+    out.push_str(s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses 8 lowercase/uppercase hex chars to a `u32` (matching `u32::from_str_radix(&hex[..8], 16)`).
+pub fn parse_hex_u32_prefix(hex: str) -> u32 fails { CinemaError } {
+    let bs: [u8] = hex
+    if bs.len() < 8u64 { fail cin_err("hex string shorter than 8 chars") }
+    let acc: u32 = 0u32
+    for i in 0u64..8u64 {
+        let .Some(nib) = hex_nibble(bs[i]) else { fail cin_err("invalid hex digit") }
+        acc = (acc << 4u32) | nib.to_u32()
+    }
+    acc
+}

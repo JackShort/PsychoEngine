@@ -1,0 +1,327 @@
+/// Live verification tests for `ffi/codecs`:
+/// - `@derive(abi.C)` + C `_Static_assert` + live C `pe_codec_layout_report` lockstep
+/// - Live RFC 7932 Brotli compress/decompress roundtrip
+/// - Live vendored `meshoptimizer v0.22` vertex-cache optimization, FIFO, meshlet bounds, & simplification
+/// - Live vendored `ufbx v0.16.0` real FBX 7.4 scene parsing & cleanup
+/// - Live vendored `miniaudio 0.11.21` real RIFF/WAVE -> `f32` PCM decoding & sample verification
+namespace pe.ffi.codecs
+
+test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof report" {
+    provide { CodecsRaw } {
+        let rep = PeCodecLayoutReport {
+            caps_size: 0u32, caps_align: 0u32,
+            brotli_res_size: 0u32, brotli_res_align: 0u32,
+            simp_spec_size: 0u32, simp_spec_align: 0u32,
+            simp_res_size: 0u32, simp_res_align: 0u32,
+            ufbx_opts_size: 0u32, ufbx_opts_align: 0u32,
+            ufbx_info_size: 0u32, ufbx_info_align: 0u32,
+            ma_res_size: 0u32, ma_res_align: 0u32,
+        }
+        CodecsRaw.layout_report(mut rep)
+        assert rep.caps_size.to_u64()        == std.mem.size_of<PeCodecCaps>()
+        assert rep.caps_align.to_u64()       == std.mem.align_of<PeCodecCaps>()
+        assert rep.brotli_res_size.to_u64()  == std.mem.size_of<PeBrotliResult>()
+        assert rep.brotli_res_align.to_u64() == std.mem.align_of<PeBrotliResult>()
+        assert rep.simp_spec_size.to_u64()   == std.mem.size_of<PeMeshoptSimplifySpec>()
+        assert rep.simp_spec_align.to_u64()  == std.mem.align_of<PeMeshoptSimplifySpec>()
+        assert rep.simp_res_size.to_u64()    == std.mem.size_of<PeMeshoptSimplifyResult>()
+        assert rep.simp_res_align.to_u64()   == std.mem.align_of<PeMeshoptSimplifyResult>()
+        assert rep.ufbx_opts_size.to_u64()   == std.mem.size_of<PeUfbxLoadOpts>()
+        assert rep.ufbx_opts_align.to_u64()  == std.mem.align_of<PeUfbxLoadOpts>()
+        assert rep.ufbx_info_size.to_u64()   == std.mem.size_of<PeUfbxSceneInfo>()
+        assert rep.ufbx_info_align.to_u64()  == std.mem.align_of<PeUfbxSceneInfo>()
+        assert rep.ma_res_size.to_u64()      == std.mem.size_of<PeMiniaudioDecodeResult>()
+        assert rep.ma_res_align.to_u64()     == std.mem.align_of<PeMiniaudioDecodeResult>()
+
+        let hdr = codecs_abi_header()
+        assert hdr.contains("PeCodecCaps")
+        assert hdr.contains("PeMeshoptSimplifySpec")
+        assert hdr.contains("PeUfbxSceneInfo")
+        assert hdr.contains("PeMiniaudioDecodeResult")
+    }
+}
+
+test "all 4 native codecs report live vendored capabilities with zero stubs" {
+    provide { CodecsRaw } {
+        let caps = PeCodecCaps {
+            brotli_backend: 0u32, has_meshopt: 0u32, has_ufbx: 0u32, has_miniaudio: 0u32,
+            brotli_max_quality: 0u32, meshopt_abi_version: 0u32, ufbx_abi_version: 0u32, miniaudio_abi_version: 0u32,
+        }
+        CodecsRaw.caps(mut caps)
+
+        if std.os.target_os() == 1u8 {
+            assert caps.brotli_backend == BROTLI_BACKEND_LIBBROTLI || caps.brotli_backend == BROTLI_BACKEND_APPLE_COMPRESSION
+            assert caps.has_meshopt == 1u32
+            assert caps.meshopt_abi_version >= 220u32
+        }
+        assert caps.has_ufbx == 1u32
+        assert caps.ufbx_abi_version > 0u32
+        assert caps.has_miniaudio == 1u32
+        assert caps.miniaudio_abi_version == 1121u32
+    }
+}
+
+test "live RFC 7932 Brotli compress and decompress roundtrip" {
+    provide { CodecsRaw } {
+        let caps = PeCodecCaps {
+            brotli_backend: 0u32, has_meshopt: 0u32, has_ufbx: 0u32, has_miniaudio: 0u32,
+            brotli_max_quality: 0u32, meshopt_abi_version: 0u32, ufbx_abi_version: 0u32, miniaudio_abi_version: 0u32,
+        }
+        CodecsRaw.caps(mut caps)
+
+        if std.os.target_os() == 1u8 {
+            assert caps.brotli_backend == BROTLI_BACKEND_LIBBROTLI || caps.brotli_backend == BROTLI_BACKEND_APPLE_COMPRESSION
+        }
+
+        if caps.brotli_backend != BROTLI_BACKEND_NONE {
+            let src: [u8; 4096] = [0u8; 4096]
+            let pattern = b"PsychoEngine-Venom-SceneChunk-Transform-Mesh-Material-0123456789"
+            let i = 0u64
+            while i < 4096u64 {
+                src[i] = pattern[i % 62u64]
+                i = i + 1u64
+            }
+
+            let compressed: [u8; 4096] = [0u8; 4096]
+            let enc = PeBrotliResult { written_bytes: 0u64, status: -99i32, backend: 0u32, quality_used: 0u32, _pad: 0u32 }
+            CodecsRaw.brotli_compress(src, mut compressed, 6u32, mut enc)
+            assert enc.status == CODEC_OK
+            assert enc.written_bytes > 0u64
+            assert enc.written_bytes < 512u64
+
+            let decoded: [u8; 4096] = [0u8; 4096]
+            let dec = PeBrotliResult { written_bytes: 0u64, status: -99i32, backend: 0u32, quality_used: 0u32, _pad: 0u32 }
+            CodecsRaw.brotli_decompress(compressed[0u64..enc.written_bytes], mut decoded, mut dec)
+            assert dec.status == CODEC_OK
+            assert dec.written_bytes == 4096u64
+            let j = 0u64
+            while j < 4096u64 {
+                assert decoded[j] == src[j]
+                j = j + 1u64
+            }
+
+            let bin_src: [u8; 512] = [0u8; 512]
+            let k = 0u64
+            while k < 512u64 {
+                bin_src[k] = ((k * 131u64 + 17u64) & 255u64).to_u8()
+                k = k + 1u64
+            }
+            let bin_cmp: [u8; 1024] = [0u8; 1024]
+            CodecsRaw.brotli_compress(bin_src, mut bin_cmp, 4u32, mut enc)
+            assert enc.status == CODEC_OK
+            let bin_dec: [u8; 512] = [0u8; 512]
+            CodecsRaw.brotli_decompress(bin_cmp[0u64..enc.written_bytes], mut bin_dec, mut dec)
+            assert dec.status == CODEC_OK
+            assert dec.written_bytes == 512u64
+            let m = 0u64
+            while m < 512u64 {
+                assert bin_dec[m] == bin_src[m]
+                m = m + 1u64
+            }
+
+            let tiny: [u8; 8] = [0u8; 8]
+            CodecsRaw.brotli_decompress(compressed[0u64..enc.written_bytes], mut tiny, mut dec)
+            assert dec.status == CODEC_ERR_DST_TOO_SMALL || dec.status == CODEC_ERR_CORRUPT_DATA
+
+            let empty_in: [u8; 0] = []
+            let empty_cmp: [u8; 16] = [0u8; 16]
+            CodecsRaw.brotli_compress(empty_in, mut empty_cmp, 4u32, mut enc)
+            assert enc.status == CODEC_OK
+            assert enc.written_bytes == 1u64
+            assert empty_cmp[0] == 6u8
+            let empty_out: [u8; 16] = [0u8; 16]
+            CodecsRaw.brotli_decompress(empty_cmp[0u64..1u64], mut empty_out, mut dec)
+            assert dec.status == CODEC_OK
+            assert dec.written_bytes == 0u64
+        }
+    }
+}
+
+test "live vendored meshoptimizer v0.22 vertex-cache, FIFO, meshlets bound, and simplification" {
+    provide { CodecsRaw } {
+        // Exact conservative meshlet bound via real meshopt_buildMeshletsBound
+        assert CodecsRaw.meshopt_build_meshlets_bound(3000u64, 64u64, 124u64) == 49u64
+        assert CodecsRaw.meshopt_build_meshlets_bound(0u64, 64u64, 124u64) == 0u64
+
+        // Build a 9x9 vertex grid (81 vertices, 8x8 quads = 128 tris = 384 indices)
+        let pos: [f32; 243] = [0.0f32; 243]
+        let locks: [u8; 81] = [0u8; 81]
+        for gy in 0u64..9u64 {
+            for gx in 0u64..9u64 {
+                let v = gy * 9u64 + gx
+                let xf = gx.to_f32()
+                let zf = gy.to_f32()
+                // Smooth gentle hill in the interior so simplification is non-trivial
+                let dx = xf - 4.0f32
+                let dz = zf - 4.0f32
+                let yf = 0.05f32 * (16.0f32 - (dx * dx + dz * dz))
+                pos[v * 3u64 + 0u64] = xf
+                pos[v * 3u64 + 1u64] = if yf > 0.0f32 { yf } else { 0.0f32 }
+                pos[v * 3u64 + 2u64] = zf
+                if gx == 0u64 || gx == 8u64 || gy == 0u64 || gy == 8u64 {
+                    locks[v] = 1u8
+                }
+            }
+        }
+
+        let src_idx: [u32; 384] = [0u32; 384]
+        let w = 0u64
+        for qy in 0u64..8u64 {
+            for qx in 0u64..8u64 {
+                let v00 = (qy * 9u64 + qx).to_u32()
+                let v10 = v00 + 1u32
+                let v01 = v00 + 9u32
+                let v11 = v01 + 1u32
+                src_idx[w + 0u64] = v00
+                src_idx[w + 1u64] = v10
+                src_idx[w + 2u64] = v11
+                src_idx[w + 3u64] = v00
+                src_idx[w + 4u64] = v11
+                src_idx[w + 5u64] = v01
+                w += 6u64
+            }
+        }
+
+        // 1. Live Forsyth vertex cache optimization
+        let dst_vcache: [u32; 384] = [0u32; 384]
+        assert CodecsRaw.meshopt_optimize_vertex_cache(mut dst_vcache, src_idx, 81u64) == CODEC_OK
+        let sum_src = 0u64
+        let sum_vc = 0u64
+        for i in 0u64..384u64 {
+            assert dst_vcache[i] < 81u32
+            sum_src += src_idx[i].to_u64()
+            sum_vc += dst_vcache[i].to_u64()
+        }
+        assert sum_vc == sum_src
+
+        // 2. Live FIFO vertex cache optimization
+        let dst_fifo: [u32; 384] = [0u32; 384]
+        assert CodecsRaw.meshopt_optimize_vertex_cache_fifo(mut dst_fifo, src_idx, 81u64, 16u32) == CODEC_OK
+        let sum_fifo = 0u64
+        for i in 0u64..384u64 {
+            assert dst_fifo[i] < 81u32
+            sum_fifo += dst_fifo[i].to_u64()
+        }
+        assert sum_fifo == sum_src
+
+        // 3. Live mesh simplification with border vertex locks (384 -> <= 192 indices)
+        let dst_simp: [u32; 384] = [0u32; 384]
+        let attr: [f32; 0] = []
+        let weights: [f32; 0] = []
+        let spec = PeMeshoptSimplifySpec {
+            target_index_count: 96u32
+            target_error: 0.5f32
+            options: MESHOPT_OPT_LOCK_BORDER
+            vertex_stride: 12u32
+            vertex_count: 81u32
+            attribute_count: 0u32
+        }
+        let sres = PeMeshoptSimplifyResult { out_index_count: 0u32, result_error: 0.0f32, status: -99i32, _pad: 0u32 }
+        CodecsRaw.meshopt_simplify_with_attributes(mut dst_simp, src_idx, pos, attr, weights, locks, spec, mut sres)
+        assert sres.status == CODEC_OK
+        assert sres.out_index_count >= 6u32
+        assert sres.out_index_count < 384u32
+        assert (sres.out_index_count % 3u32) == 0u32
+        for i in 0u64..sres.out_index_count.to_u64() {
+            assert dst_simp[i] < 81u32
+        }
+    }
+}
+
+test "live vendored ufbx v0.16.0 parses real FBX 7.4 scene in memory" {
+    provide { CodecsRaw } {
+        let fbx = b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}\nGlobalSettings:  {\n\tVersion: 1000\n\tProperties70:  {\n\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100\n\t}\n}\nObjects:  {\n\tGeometry: 1001, \"Geometry::TriMesh\", \"Mesh\" {\n\t\tVertices: *9 {\n\t\t\ta: 0,0,0, 1,0,0, 0,1,0\n\t\t}\n\t\tPolygonVertexIndex: *3 {\n\t\t\ta: 0,1,-3\n\t\t}\n\t}\n\tModel: 2001, \"Model::TriNode\", \"Mesh\" {\n\t\tVersion: 232\n\t}\n\tMaterial: 3001, \"Material::StoneMat\", \"\" {\n\t\tVersion: 102\n\t}\n}\nConnections:  {\n\tC: \"OO\",1001,2001\n\tC: \"OO\",3001,2001\n\tC: \"OO\",2001,0\n}\n"
+        let opts = PeUfbxLoadOpts {
+            generate_missing_normals: 1u32
+            triangulate: 1u32
+            load_external_files: 0u32
+            target_unit_cm: 0u32
+        }
+        let info = PeUfbxSceneInfo {
+            scene_handle: 0u64, node_count: 0u32, mesh_count: 0u32,
+            material_count: 0u32, anim_stack_count: 0u32, unit_meters: 0.0f32, status: -99i32,
+        }
+        CodecsRaw.ufbx_load_memory(fbx, opts, mut info)
+        assert info.status == CODEC_OK
+        assert info.scene_handle != 0u64
+        assert info.mesh_count == 1u32
+        assert info.material_count == 1u32
+        assert info.node_count >= 2u32
+        CodecsRaw.ufbx_free_scene(info.scene_handle)
+
+        // Corrupt input returns CODEC_ERR_CORRUPT_DATA (never UNAVAILABLE)
+        let bad_info = PeUfbxSceneInfo {
+            scene_handle: 0u64, node_count: 0u32, mesh_count: 0u32,
+            material_count: 0u32, anim_stack_count: 0u32, unit_meters: 0.0f32, status: 0i32,
+        }
+        CodecsRaw.ufbx_load_memory(b"NOT_AN_FBX_FILE", opts, mut bad_info)
+        assert bad_info.status == CODEC_ERR_CORRUPT_DATA
+        assert bad_info.scene_handle == 0u64
+    }
+}
+
+priv fn wav_put_u16_le(mut buf: [u8], off: u64, v: u16) {
+    buf[off + 0u64] = (v & 255u16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
+}
+
+priv fn wav_put_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off + 0u64] = (v & 255u32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+test "live vendored miniaudio 0.11.21 decodes real 48kHz stereo WAV to f32 PCM" {
+    provide { CodecsRaw } {
+        // Build a real 480-frame (10ms) 48kHz 16-bit stereo RIFF/WAVE file in memory (44 + 1920 = 1964 bytes)
+        let wav: [u8; 1964] = [0u8; 1964]
+        // "RIFF"
+        wav[0u64] = 82u8; wav[1u64] = 73u8; wav[2u64] = 70u8; wav[3u64] = 70u8
+        wav_put_u32_le(mut wav, 4u64, 1956u32) // 36 + data_bytes (1920)
+        // "WAVEfmt "
+        wav[8u64] = 87u8; wav[9u64] = 65u8; wav[10u64] = 86u8; wav[11u64] = 69u8
+        wav[12u64] = 102u8; wav[13u64] = 109u8; wav[14u64] = 116u8; wav[15u64] = 32u8
+        wav_put_u32_le(mut wav, 16u64, 16u32)    // PCM fmt chunk size
+        wav_put_u16_le(mut wav, 20u64, 1u16)     // PCM format = 1
+        wav_put_u16_le(mut wav, 22u64, 2u16)     // channels = 2
+        wav_put_u32_le(mut wav, 24u64, 48000u32) // sample rate
+        wav_put_u32_le(mut wav, 28u64, 192000u32)// byte rate = 48000 * 2 * 2
+        wav_put_u16_le(mut wav, 32u64, 4u16)     // block align = 4
+        wav_put_u16_le(mut wav, 34u64, 16u16)    // bits per sample = 16
+        // "data"
+        wav[36u64] = 100u8; wav[37u64] = 97u8; wav[38u64] = 116u8; wav[39u64] = 97u8
+        wav_put_u32_le(mut wav, 40u64, 1920u32)  // 480 frames * 4 bytes
+
+        // Write deterministic stereo waveform: L = +-16384 (~+-0.5), R = +-8192 (~+-0.25)
+        for f in 0u64..480u64 {
+            let half = ((f / 24u64) & 1u64) == 0u64
+            let l_s16: i16 = if half { 16384i16 } else { -16384i16 }
+            let r_s16: i16 = if half { 8192i16 } else { -8192i16 }
+            let off = 44u64 + f * 4u64
+            wav_put_u16_le(mut wav, off, l_s16.to_u16())
+            wav_put_u16_le(mut wav, off + 2u64, r_s16.to_u16())
+        }
+
+        let mres = PeMiniaudioDecodeResult {
+            pcm_ptr: 0u64, frame_count: 0u64, sample_rate: 0u32, channels: 0u32, status: -99i32, _pad: 0u32,
+        }
+        CodecsRaw.miniaudio_decode_memory(wav, 2u32, 48000u32, mut mres)
+        assert mres.status == CODEC_OK
+        assert mres.pcm_ptr != 0u64
+        assert mres.frame_count == 480u64
+        assert mres.sample_rate == 48000u32
+        assert mres.channels == 2u32
+
+        // Copy decoded f32 PCM samples and verify exact normalized amplitudes
+        let pcm: [f32; 960] = [0.0f32; 960]
+        assert CodecsRaw.miniaudio_copy_pcm(mres.pcm_ptr, 960u64, mut pcm) == CODEC_OK
+        // Frame 0: L = +0.5, R = +0.25; Frame 24: L = -0.5, R = -0.25
+        assert pcm[0u64] > 0.49f32 && pcm[0u64] < 0.51f32
+        assert pcm[1u64] > 0.24f32 && pcm[1u64] < 0.26f32
+        assert pcm[48u64] < -0.49f32 && pcm[48u64] > -0.51f32
+        assert pcm[49u64] < -0.24f32 && pcm[49u64] > -0.26f32
+
+        CodecsRaw.miniaudio_free_pcm(mres.pcm_ptr)
+    }
+}

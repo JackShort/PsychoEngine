@@ -1,0 +1,113 @@
+/// Bit-exact IEEE-754 binary16 (`f16`) half-precision encode/decode matching Rust `half`.
+/// Pure integer bit manipulation: zero target-specific instructions, bit-exact across
+/// ARM64, x86-64, and `wasm32-unknown-unknown`.
+namespace pe_math
+
+@derive(Copy, Eq, Show)
+pub struct Half {
+    pub bits: u16
+}
+
+pub const HALF_ZERO: Half = Half { bits: 0x0000u16 }
+pub const HALF_NEG_ZERO: Half = Half { bits: 0x8000u16 }
+pub const HALF_ONE: Half = Half { bits: 0x3c00u16 }
+pub const HALF_INFINITY: Half = Half { bits: 0x7c00u16 }
+pub const HALF_NEG_INFINITY: Half = Half { bits: 0xfc00u16 }
+pub const HALF_NAN: Half = Half { bits: 0x7e00u16 }
+
+@inline pub fn Half.from_bits(bits: u16) -> Half { Half { bits } }
+@inline pub fn Half.to_bits(h: Half) -> u16 { h.bits }
+@inline pub fn Half.from_f32(x: f32) -> Half { Half { bits: f16_from_f32(x) } }
+@inline pub fn Half.to_f32(h: Half) -> f32 { f16_to_f32(h.bits) }
+@inline pub fn Half.from_f64(x: f64) -> Half { Half { bits: f16_from_f32(x.to_f32()) } }
+@inline pub fn Half.to_f64(h: Half) -> f64 { f16_to_f32(h.bits).to_f64() }
+
+@inline
+pub fn Half.is_nan(h: Half) -> bool {
+    (h.bits & 0x7fffu16) > 0x7c00u16
+}
+
+@inline
+pub fn Half.is_infinite(h: Half) -> bool {
+    (h.bits & 0x7fffu16) == 0x7c00u16
+}
+
+@inline
+pub fn Half.is_finite(h: Half) -> bool {
+    (h.bits & 0x7c00u16) != 0x7c00u16
+}
+
+/// Encodes an IEEE-754 `f32` into IEEE-754 binary16 bits using round-to-nearest-even.
+pub fn f16_from_f32(x: f32) -> u16 {
+    let u: u32 = std.f32.to_bits(x)
+    let sign: u32 = (u >> 16u32) & 0x8000u32
+    let exp: u32 = (u >> 23u32) & 0xffu32
+    let mant: u32 = u & 0x007f_ffffu32
+
+    if exp == 0xffu32 {
+        if mant == 0u32 {
+            return (sign | 0x7c00u32).to_u16()
+        }
+        // Quiet NaN preserving upper 10 payload bits
+        return (sign | 0x7e00u32 | ((mant >> 13u32) & 0x03ffu32)).to_u16()
+    }
+
+    let unbiased: i32 = exp.to_i32() - 127i32
+    if unbiased > 15i32 {
+        return (sign | 0x7c00u32).to_u16()
+    }
+
+    if unbiased >= -14i32 {
+        let h_exp: u32 = (unbiased + 15i32).to_u32() << 10u32
+        let h_mant: u32 = mant >> 13u32
+        let rem: u32 = mant & 0x1fffu32
+        let round_up: bool = rem > 0x1000u32 || (rem == 0x1000u32 && (h_mant & 1u32) != 0u32)
+        let res: u32 = h_exp + h_mant + (if round_up { 1u32 } else { 0u32 })
+        return (sign | res).to_u16()
+    }
+
+    if unbiased >= -25i32 {
+        let full_mant: u32 = mant | 0x0080_0000u32
+        let shift: u32 = (-14i32 - unbiased).to_u32() + 13u32
+        let h_mant: u32 = full_mant >> shift
+        let half_bit: u32 = 1u32 << (shift - 1u32)
+        let rem_mask: u32 = (1u32 << shift) - 1u32
+        let rem: u32 = full_mant & rem_mask
+        let round_up: bool = rem > half_bit || (rem == half_bit && (h_mant & 1u32) != 0u32)
+        let res: u32 = h_mant + (if round_up { 1u32 } else { 0u32 })
+        return (sign | res).to_u16()
+    }
+
+    sign.to_u16()
+}
+
+/// Decodes IEEE-754 binary16 bits into exact IEEE-754 `f32` (preserving `-0.0`, subnormals, Inf, NaN).
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let h: u32 = bits.to_u32()
+    let sign: u32 = (h & 0x8000u32) << 16u32
+    let exp: u32 = (h >> 10u32) & 0x1fu32
+    let mant: u32 = h & 0x03ffu32
+
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let e: u32 = 113u32
+        let m: u32 = mant
+        while (m & 0x0400u32) == 0u32 {
+            m = m << 1u32
+            e -= 1u32
+        }
+        m = m & 0x03ffu32
+        return std.f32.from_bits(sign | (e << 23u32) | (m << 13u32))
+    }
+
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7f80_0000u32)
+        }
+        return std.f32.from_bits(sign | 0x7fc0_0000u32 | (mant << 13u32))
+    }
+
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}

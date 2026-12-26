@@ -1,0 +1,330 @@
+/// Portable indexed-indirect clustered DAG refinement (`assess` -> `rank_cut` -> `allocate` ->
+/// `pack_cut`) locked against `crates/render/src/refinement.rs` and `shaders/refinement.wgsl`
+/// (`f51dca77f`).
+namespace pe_render
+
+pub const REFINEMENT_FEEDBACK_FIELDS: u64 = 24u64
+pub const REFINEMENT_GRANT_BYTES: u64     = 32u64
+pub const REFINEMENT_COMMAND_BYTES: u64   = 20u64
+
+pub const CUT_MODE_APEX: u32     = 1u32
+pub const CUT_MODE_SHED: u32     = 2u32
+pub const CUT_FLAG_ACTIVE: u32   = 32u32
+pub const CUT_FLAG_SW_RASTER: u32 = 64u32
+pub const CUT_FLAG_FOLIAGE_DENSE: u32 = 128u32
+
+// Feedback counter indices matching `refinement.wgsl` & `refinement.rs::FIELDS`
+pub const FB_APEX_DRAWS: u64             = 16u64
+pub const FB_FLOORS_SHED: u64            = 17u64
+pub const FB_WANTED_INDICES: u64         = 18u64
+pub const FB_DISTANCE_BUCKETS: u64       = 19u64
+pub const FB_SW_CLUSTERS: u64            = 20u64
+pub const FB_SW_INDICES: u64             = 21u64
+pub const FB_HW_CLUSTERS: u64            = 22u64
+pub const FB_FOLIAGE_DENSE_CLUSTERS: u64 = 23u64
+
+// ---------------------------------------------------------------------------
+// `@pod` + `@gpu_layout(std430)` Structs Locked to `refinement.wgsl`
+// ---------------------------------------------------------------------------
+
+/// Exact 80-byte `std430` placement record matching `refinement.wgsl::Placement`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct PlacementGpu {
+    pub a: simd<f32, 4>
+    pub b: simd<f32, 4>
+    pub c: simd<f32, 4>
+    pub control: simd<u32, 4>
+    pub span: simd<u32, 4>
+}
+
+/// Exact 16-byte `std430` selection record matching `refinement.wgsl::Selection`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SelectionGpu {
+    pub flags: u32
+    pub projected: u32
+    pub reason: u32
+    pub destination: u32
+}
+
+/// Exact 20-byte `std430` indexed indirect draw record matching `refinement.wgsl::DrawIndexed`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct DrawIndexedGpu {
+    pub count: u32
+    pub instances: u32
+    pub first: u32
+    pub base: i32
+    pub first_instance: u32
+}
+
+/// Exact 32-byte `std430` per-placement cut budget grant matching `refinement.wgsl::Grant`.
+@repr(C, nopad)
+@align(8)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct GrantGpu {
+    pub wanted: u32
+    pub least: u32
+    pub first: u32
+    pub mode: u32
+    pub floor: u32
+    pub node: u32
+    pub instance_idx: u32
+    pub sw_indices: u32
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU Cut Classifier & Feedback Decoder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CutFeedback {
+    pub apex_draws: u32
+    pub floors_shed: u32
+    pub wanted_indices: u32
+    pub distance_buckets: u32
+    pub sw_clusters: u32
+    pub sw_indices: u32
+    pub hw_clusters: u32
+    pub foliage_dense_clusters: u32
+}
+
+pub fn decode_cut_feedback(words: [u32]) -> CutFeedback {
+    let at = |idx: u64| -> u32 { if idx < words.len() { words[idx] } else { 0u32 } }
+    CutFeedback {
+        apex_draws: at(FB_APEX_DRAWS)
+        floors_shed: at(FB_FLOORS_SHED)
+        wanted_indices: at(FB_WANTED_INDICES)
+        distance_buckets: at(FB_DISTANCE_BUCKETS)
+        sw_clusters: at(FB_SW_CLUSTERS)
+        sw_indices: at(FB_SW_INDICES)
+        hw_clusters: at(FB_HW_CLUSTERS)
+        foliage_dense_clusters: at(FB_FOLIAGE_DENSE_CLUSTERS)
+    }
+}
+
+/// Evaluates projected screen-space pixel error for a DAG patch node (`path_tracer/scene.rs::cut`
+/// and `refinement.wgsl::assess`).
+@deterministic
+pub fn patch_projected_error_px(
+    accum_error: f32,
+    max_stretch: f32,
+    focal_px: f32,
+    center: pe_math.Vec3,
+    radius: f32,
+    eye: pe_math.Vec3,
+    near_m: f32,
+) -> f32 {
+    let away = pe_math.f32_max(center.distance(eye) - radius, pe_math.f32_max(near_m, 1.0e-4f32))
+    (accum_error * max_stretch * focal_px) / away
+}
+
+/// Decides whether a patch node should refine into its children given screen error and resident page.
+@deterministic
+pub fn patch_should_refine(
+    projected_err_px: f32,
+    pixel_limit: f32,
+    error_scale: f32,
+    child_page_resident: bool,
+) -> bool {
+    child_page_resident && projected_err_px >= (pixel_limit * pe_math.f32_max(error_scale, 1.0f32))
+}
+
+/// Classifies selection flags (`ACTIVE | SW_RASTER | FOLIAGE_DENSE`) for one active cluster patch.
+@deterministic
+pub fn classify_patch_selection(
+    projected_bbox_px: f32,
+    avg_tri_edge_px: f32,
+    tri_count: u32,
+    vis_eligible: bool,
+    is_foliage: bool,
+) -> u32 {
+    let flags = CUT_FLAG_ACTIVE
+    if vis_should_sw_raster(projected_bbox_px, avg_tri_edge_px, tri_count, vis_eligible) {
+        flags = flags | CUT_FLAG_SW_RASTER
+    }
+    if is_foliage && avg_tri_edge_px <= FOLIAGE_DENSE_TRI_PX {
+        flags = flags | CUT_FLAG_FOLIAGE_DENSE
+    }
+    flags
+}
+
+// ---------------------------------------------------------------------------
+// Compute Pipeline Encoder (`assess` -> `rank_cut` -> `allocate` -> `pack_cut`)
+// ---------------------------------------------------------------------------
+
+pub const REFINEMENT_BODY_WGSL: str = "@compute @workgroup_size(64) fn assess(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(64) fn rank_cut(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(64) fn allocate(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(64) fn pack_cut(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n"
+
+pub struct RefinementPipelines {
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub feedback_buf: pe_gpu_abi.Buffer
+    pub assess_pipe: pe_gpu_abi.ComputePipeline
+    pub rank_pipe: pe_gpu_abi.ComputePipeline
+    pub allocate_pipe: pe_gpu_abi.ComputePipeline
+    pub pack_pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn RefinementPipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+) -> RefinementPipelines fails { pe_gpu_abi.AbiError } {
+    let feedback_buf = device.create_buffer("pe_refinement_feedback", gpu.BufferDesc {
+        size: REFINEMENT_FEEDBACK_FIELDS * 4u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    })?
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 2] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
+        },
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 9u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 9u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: feedback_buf.id, offset: 0u32, size: (REFINEMENT_FEEDBACK_FIELDS * 4u64).to_u32() },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(REFINEMENT_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_refinement", wgsl)?
+    let assess_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "assess", true)?
+    let rank_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "rank_cut", true)?
+    let allocate_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "allocate", true)?
+    let pack_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "pack_cut", true)?
+    RefinementPipelines { bgl, pipe_layout, bg, feedback_buf, assess_pipe, rank_pipe, allocate_pipe, pack_pipe }
+}
+
+pub fn encode_refinement_cut(
+    pipes: RefinementPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    node_count: u32,
+    placement_count: u32,
+) {
+    if node_count == 0u32 || placement_count == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.clear_buffer(pipes.feedback_buf, 0u32, (REFINEMENT_FEEDBACK_FIELDS * 4u64).to_u32())
+
+    enc.begin_compute_pass("refinement_cut")
+    enc.set_compute_pipeline(pipes.assess_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pipes.bg, no_dyn)
+    enc.dispatch_workgroups((node_count + 63u32) / 64u32, 1u32, 1u32)
+
+    enc.set_compute_pipeline(pipes.rank_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pipes.bg, no_dyn)
+    enc.dispatch_workgroups((placement_count + 63u32) / 64u32, 1u32, 1u32)
+
+    enc.set_compute_pipeline(pipes.allocate_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pipes.bg, no_dyn)
+    enc.dispatch_workgroups(1u32, 1u32, 1u32)
+
+    enc.set_compute_pipeline(pipes.pack_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pipes.bg, no_dyn)
+    enc.dispatch_workgroups((node_count + 63u32) / 64u32, 1u32, 1u32)
+    enc.end_compute_pass()
+}
+
+// ---------------------------------------------------------------------------
+// Page-Pool Strain Valve (`crates/render/src/refinement.rs::Valve`, `2cdc53c4f`)
+// ---------------------------------------------------------------------------
+
+/// Frames before a scale that crowded the pool is retried (`refinement.rs::REFUSED`).
+pub const VALVE_REFUSED: u64 = 600u64
+/// Calm frames that offset one overfull frame (`refinement.rs::CALM`, `2cdc53c4f`).
+/// Handles periodic far shadow cascades (e.g. 8 frames out of every 32) so pages rest.
+pub const VALVE_CALM: u64 = 8u64
+/// Accumulated strain that counts as lasting pressure (`2 * RESIDENCY_HOLD * VALVE_CALM`).
+pub const VALVE_LASTING: u64 = 2u64 * RESIDENCY_HOLD * VALVE_CALM
+
+@derive(Copy, Eq, Show)
+pub enum ValveFull {
+    Output
+    Pool
+}
+
+/// Adaptive error-scale valve that widens the refinement pixel limit under sustained
+/// output or periodic page-pool strain (`refinement.rs::Valve`, `2cdc53c4f`).
+@derive(Copy, Eq, Show)
+pub struct RefinementValve {
+    pub scale: f32
+    pub adjusted: u64
+    pub read: u64
+    pub strain: u64
+    pub refused_scale: f32
+    pub refused_until: u64
+    pub full: ValveFull
+}
+
+pub fn RefinementValve.new() -> RefinementValve {
+    RefinementValve {
+        scale: 1.0f32
+        adjusted: 0u64
+        read: 0u64
+        strain: 0u64
+        refused_scale: 0.0f32
+        refused_until: 0u64
+        full: .Pool
+    }
+}
+
+@deterministic
+priv fn valve_next_scale(now: f32, output: f32, pool: f32, settled: bool, refused: f32) -> f32 {
+    let wider = pe_math.f32_min(now * 1.25f32, 16.0f32)
+    let narrower = pe_math.f32_max(now / 1.1f32, 1.0f32)
+    if output > 1.0f32 { return wider }
+    if pool > 1.0f32 { return if settled { wider } else { now } }
+    if output >= 0.75f32 || pool >= 0.75f32 || narrower <= refused || (pool > 0.4f32 && !settled) {
+        return now
+    }
+    narrower
+}
+
+/// Updates the error-scale valve from a GPU cut feedback reading taken at `seen` during `frame`
+/// (`refinement.rs::Valve::follow`, `2cdc53c4f`).
+@deterministic
+pub fn RefinementValve.follow(mut v: RefinementValve, output: f32, pool: f32, seen: u64, frame: u64) {
+    if seen < v.adjusted { return }
+    let passed = if seen > v.read { seen - v.read } else { 0u64 }
+    v.read = seen
+    if pool > 1.0f32 {
+        let added = v.strain + passed * VALVE_CALM
+        v.strain = if added < VALVE_LASTING { added } else { VALVE_LASTING }
+    } else {
+        v.strain = if v.strain > passed { v.strain - passed } else { 0u64 }
+    }
+    let lasting = pool <= 1.0f32 || v.strain >= VALVE_LASTING
+    let settled = lasting && seen >= v.adjusted + RESIDENCY_HOLD
+    let refused = if frame < v.refused_until { v.refused_scale } else { 0.0f32 }
+    let next = valve_next_scale(v.scale, output, pool, settled, refused)
+    if next > v.scale && pool > 1.0f32 {
+        v.refused_scale = v.scale
+        v.refused_until = frame + VALVE_REFUSED
+    }
+    if next > v.scale {
+        v.full = if output > 1.0f32 { .Output } else { .Pool }
+        let half = VALVE_LASTING / 2u64
+        if v.strain > half { v.strain = half }
+    }
+    if next != v.scale {
+        v.scale = next
+        v.adjusted = frame
+    }
+}

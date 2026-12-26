@@ -1,0 +1,282 @@
+/// Unit and full Wave 3A/3B 15-plugin Stock Player integration tests for `targets/player-desktop`.
+namespace pe_player_desktop
+
+test "CLI parser handles --headless, --preview-worker, --screenshot, --graphics-memory, and --frames" {
+    let args: [str; 9] = [
+        "--preview-worker", "/tmp/pe-worker", "--screenshot", "/tmp/out.png", "--self-test",
+        "--graphics-memory", "2048", "--frames", "5",
+    ]
+    let cli = parse_cli(args)
+    assert cli.headless
+    assert cli.self_test
+    assert cli.preview_worker_dir == .Some("/tmp/pe-worker")
+    assert cli.screenshot_path == .Some("/tmp/out.png")
+    assert cli.graphics_memory_mib == .Some(2048u32)
+    assert cli.frames == 5u32
+    assert pe.ffi.sdl3.should_bypass_sdl(args)
+}
+
+test "live Wave 3A/3B full 15-plugin stock player integrates all 15 plugins, 5 services, 9 render plugins, FullRenderer, interface, audio ring, net-tls, Metal VRAM, real Metal GPU pixels, and crash handler" {
+    provide {
+        std.sys.SystemFs,
+        pe.ffi.sdl3.Sdl3Raw,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.crash.CrashRaw,
+        pe.ffi.codecs.CodecsRaw,
+        pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let cli = DesktopCli {
+            headless: true
+            self_test: true
+            preview_worker_dir: .None
+            screenshot_path: .None
+            graphics_memory_mib: .None
+            frames: 3u32
+            max_frames: 0u32
+            width: 320u32
+            height: 180u32
+        }
+        let res = run_headless_vertical_slice(cli)
+        let .Ok(summary) = res else {
+            assert false
+            return
+        }
+        assert !summary.sdl_initialized
+        assert summary.crash_installed_and_cleaned
+        // Art + Interface
+        assert summary.art_report.shape_verts == 120u64
+        assert summary.art_report.mlb1_bc7_blake3.len() == 64u64
+        assert summary.interface_report.quad_count >= 10u64
+        assert summary.interface_report.patch_count >= 2u64
+        assert summary.interface_report.draw_list_blake3.len() == 64u64
+        // World + Ocean Buoyancy + EchoGame G12
+        assert summary.buoyancy_report.boxes_16_60_hex == "e2a7de6a2f172365"
+        assert summary.buoyancy_report.buoy_sphere_y > -0.3f32
+        assert summary.buoyancy_report.buoy_crate_y > -0.3f32
+        assert summary.echo_report.won
+        assert summary.echo_report.routes_passed == 4u32
+        assert summary.echo_report.snapshot_seek_fork_ok
+        assert summary.echo_report.budget_rollback_ok
+        assert summary.echo_report.hot_reload_ok
+        assert summary.echo_report.switches_digest_hex == "6485c8558934857e"
+        // All 15 Runtime Plugins + 5 Cross-Domain Services
+        assert summary.sim15_report.plugin_count == 15u64
+        assert summary.sim15_report.services_verified == 5u32
+        assert summary.sim15_report.aggregate_blake3.len() == 64u64
+        assert summary.sim15_report.audio_pcm_blake3.len() == 64u64
+        assert summary.sim15_report.audio_samples == 1600u64
+        // Wave 3A FullRenderer
+        assert summary.full_render_digest.compute_dispatches >= 20u32
+        assert summary.full_render_digest.draw_calls >= 12u32
+        assert summary.full_render_digest.readback_count == 1u32
+        assert summary.full_render_digest.frame_uniform_blake3.len() == 64u64
+        assert summary.full_render_digest.cmd_stream_blake3.len() == 64u64
+        // 9 GPU-Bearing Runtime RenderPlugins on 9-stage FrameGraph
+        assert summary.render_plugins_registered == 9u64
+        assert summary.frames_rendered == 3u32
+        assert summary.last_compute_dispatches >= 11u32
+        assert summary.last_draw_calls >= 7u32
+        assert summary.multi_cmd_stream_blake3.len() == 64u64
+        assert summary.readback_blake3.len() == 64u64
+        assert summary.graph_json.contains("plugin.ocean.water")
+        assert summary.graph_json.contains("plugin.atmosphere.skyAndAtmosphere")
+        // Desktop-only native FFI proofs: SDL3 audio ring + net-tls UDP loopback + Metal VRAM
+        assert summary.audio_ring_samples == 1600u64
+        assert summary.audio_ring_pcm_match
+        assert summary.net_loopback_ok
+        assert summary.net_loopback_bytes > 0u64
+        if std.os.target_os() == 1u8 {
+            assert summary.metal_vram_mib >= 512u64
+            // REAL Apple Metal hardware GPU pixels, compute LUT, WGSL compilation & PNG encoding!
+            assert summary.metal_report.gpu_backend == "wgpu-native-metal"
+            assert summary.metal_report.gpu_adapter.len() > 0u64
+            assert summary.metal_report.wgsl_shaders_compiled >= 5u32
+            assert summary.metal_report.compute_verified
+            assert summary.metal_report.validation_errors == 0u32
+            assert summary.metal_report.width == 512u32 && summary.metal_report.height == 512u32
+            assert summary.metal_report.non_black_pixels > 200000u32
+            assert summary.metal_report.unique_colors >= 64u32
+            assert summary.metal_report.max_luma > summary.metal_report.min_luma + 80u32
+            assert summary.metal_report.blake3_hex.len() == 64u64
+            let .Ok(png_bytes) = encode_rgba8_png(
+                summary.metal_report.width,
+                summary.metal_report.height,
+                summary.metal_report.rgba_pixels.view_of(),
+            ) else {
+                assert false
+                return
+            }
+            assert png_bytes.len() > 1000000u64
+            assert png_bytes[0u64] == 137u8 && png_bytes[1u64] == 80u8 && png_bytes[2u64] == 78u8 && png_bytes[3u64] == 71u8
+            assert summary.metal_broken_off_losses == 0u32
+            assert summary.frame_times_json.contains("\"namedPassCapacity\":30")
+            assert summary.frame_times_json.contains("\"culling\"")
+            assert summary.frame_times_json.contains("\"depthPrepass\"")
+            assert summary.frame_times_json.contains("\"unnamedMs\"")
+        }
+    }
+}
+
+test "origin/main 8cb8a1e02: all 30 named GPU timed passes have distinct names and overlapping intervals sum to exact span" {
+    // 1. All 30 pass names are distinct
+    for i in 0u64..GPU_PART_COUNT {
+        for j in (i + 1u64)..GPU_PART_COUNT {
+            assert GPU_PART_NAMES[i] != GPU_PART_NAMES[j]
+        }
+    }
+    // 2. Pair mapping parity with crates/render/src/gpu_parts.rs
+    assert gpu_part_for_pair(0u64) == .Some(0u64)   // culling
+    assert gpu_part_for_pair(9u64) == .Some(9u64)   // transfer
+    assert gpu_part_for_pair(10u64) == .Some(10u64) // interface
+    assert gpu_part_for_pair(11u64) == .Some(11u64) // screenPrograms
+    assert gpu_part_for_pair(14u64) == .None        // frame start mark
+    assert gpu_part_for_pair(15u64) == .Some(12u64) // particles
+    assert gpu_part_for_pair(16u64) == .Some(13u64) // fogLight
+    assert gpu_part_for_pair(17u64) == .Some(14u64) // depthPrepass
+    assert gpu_part_for_pair(18u64) == .Some(15u64) // lampShadows
+    assert gpu_part_for_pair(26u64) == .Some(16u64) // occlusion
+    assert gpu_part_for_pair(39u64) == .Some(29u64) // sunCasters
+
+    // 3. Gap at start, between passes, and at end
+    let p1: [GpuPassSpan; 2] = [
+        GpuPassSpan { from_tick: 150u64, to_tick: 180u64, part: 4u64 },
+        GpuPassSpan { from_tick: 110u64, to_tick: 140u64, part: 0u64 },
+    ]
+    let r1 = split_gpu_parts(7u32, 100u64, 200u64, p1, 1.0f32)
+    assert r1.frame == 7u32
+    assert r1.span_ms == 100.0f32
+    assert r1.unnamed_ms == 40.0f32
+    assert r1.has_part[0u64] && r1.parts_ms[0u64] == 30.0f32
+    assert r1.has_part[4u64] && r1.parts_ms[4u64] == 30.0f32
+    assert !r1.has_part[1u64]
+
+    // 4. Overlapping passes charged once so sum(parts) + unnamed == span
+    let p2: [GpuPassSpan; 3] = [
+        GpuPassSpan { from_tick: 0u64, to_tick: 60u64, part: 0u64 },
+        GpuPassSpan { from_tick: 20u64, to_tick: 40u64, part: 1u64 },
+        GpuPassSpan { from_tick: 50u64, to_tick: 100u64, part: 2u64 },
+    ]
+    let r2 = split_gpu_parts(1u32, 0u64, 100u64, p2, 1.0f32)
+    assert r2.unnamed_ms == 0.0f32
+    assert r2.parts_ms[0u64] == 60.0f32
+    assert r2.parts_ms[1u64] == 0.0f32
+    assert r2.parts_ms[2u64] == 40.0f32
+    assert r2.parts_sum_ms() + r2.unnamed_ms == r2.span_ms
+
+    // 5. FrameTimesTracker JSON report names active passes and computes unnamedMs
+    let ft = FrameTimesTracker.new()
+    ft.record_frame(1u32, 16.667f64, 2.0f64, 1.0f64, 4.0f64, 1.0f64, 0.5f64, move r1)
+    let j = ft.report_json()
+    assert j.contains("\"culling\":30.000")
+    assert j.contains("\"forward\":30.000")
+    assert j.contains("\"unnamedMs\":40.000")
+    assert j.contains("\"unexplainedMs\":0.000")
+}
+
+test "origin/main 31bef08e4: Metal broken_off lost-work retries up to 4 times and fails with exact message" {
+    provide { pe.ffi.wgpu.WgpuRaw } {
+        pe.ffi.wgpu.WgpuRaw.broken_off_listen()
+        assert pe.ffi.wgpu.WgpuRaw.broken_off_is_listening() == 1u32
+
+        // 1. Recover on attempt 2 (attempts 0 and 1 lose work, attempt 2 succeeds cleanly in fresh scene #3)
+        let wr = WholeRetry.new(pe.ffi.wgpu.WgpuRaw.broken_off_total())
+        let runs: u32 = 0u32
+        let recovered = false
+        for attempt in 0u32..BROKEN_OFF_TRIES {
+            let _ = wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total())
+            runs += 1u32
+            if attempt < 2u32 {
+                pe.ffi.wgpu.WgpuRaw.broken_off_inject_for_test(0u64, 1u32)
+            }
+            if wr.completed_whole(pe.ffi.wgpu.WgpuRaw.broken_off_total(), false) {
+                recovered = true
+                break
+            }
+        }
+        assert recovered
+        assert runs == 3u32
+        assert wr.scenes_built == 3u32
+        assert !wr.spent
+
+        // 2. Persistent losses give up after 4 tries with exact BROKEN_OFF_WHY message
+        let runs2: u32 = 0u32
+        let ok2 = false
+        for _attempt in 0u32..BROKEN_OFF_TRIES {
+            let _ = wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total())
+            runs2 += 1u32
+            pe.ffi.wgpu.WgpuRaw.broken_off_inject_for_test(0u64, 1u32)
+            if wr.completed_whole(pe.ffi.wgpu.WgpuRaw.broken_off_total(), false) {
+                ok2 = true
+                break
+            }
+        }
+        assert !ok2
+        assert runs2 == BROKEN_OFF_TRIES
+        let msg = wr.exhausted_error()
+        assert wr.spent
+        assert msg.contains("other programs needed the card")
+        assert msg.contains("4 times in a row")
+    }
+}
+
+test "a_foundation_is_read_from_all_its_files_and_level_pins" {
+    let scenery_raw = "{\"pages\":[{\"id\":0,\"name\":\"foundation\",\"parts\":[{\"name\":\"foundation-aa\",\"bytes\":2,\"models\":[\"office\"]},{\"name\":\"foundation-bb\",\"bytes\":1,\"models\":[\"tower\"]}]},{\"id\":6,\"name\":\"imports\"}]}"
+    let scenery = std.json.Value.parse(scenery_raw) catch { std.json.Bad { .. } => { assert false; return } }
+    assert page_file(scenery, "cave/", 0u32) == .Some("cave/scenery/foundation.mesh")
+    assert page_file(scenery, "cave/", 6u32) == .Some("cave/scenery/imports.mesh")
+
+    match read_foundation(scenery, "cave/", |name: str| -> Result<Vec<u8>, str> {
+        if name == "cave/scenery/foundation.mesh" { return .Ok(std.bytes.of_str("base")) }
+        if name == "cave/scenery/foundation-aa.mesh" { return .Ok(std.bytes.of_str("aa")) }
+        if name == "cave/scenery/foundation-bb.mesh" { return .Ok(std.bytes.of_str("b")) }
+        .Err("Missing file in this build • ${name}")
+    }) {
+        .Ok(bytes) => assert std.text.from_utf8_lossy(bytes.view_of()) == "baseaab"
+        .Err(_) => assert false
+    }
+    let empty_scenery = std.json.Value.parse("{}") catch { std.json.Bad { .. } => { assert false; return } }
+    match read_foundation(empty_scenery, "cave/", |name: str| -> Result<Vec<u8>, str> {
+        if name == "cave/scenery/foundation.mesh" { return .Ok(std.bytes.of_str("base")) }
+        .Err("Missing file in this build • ${name}")
+    }) {
+        .Ok(bytes) => assert std.text.from_utf8_lossy(bytes.view_of()) == "base"
+        .Err(_) => assert false
+    }
+    match read_foundation(scenery, "cave/", |name: str| -> Result<Vec<u8>, str> {
+        if name.contains("-bb") { return .Err("changed") }
+        if name == "cave/scenery/foundation.mesh" { return .Ok(std.bytes.of_str("base")) }
+        if name == "cave/scenery/foundation-aa.mesh" { return .Ok(std.bytes.of_str("aa")) }
+        .Err("Missing file in this build • ${name}")
+    }) {
+        .Ok(_) => assert false
+        .Err(err) => assert err == "Geometry of tower • changed"
+    }
+
+    // Level foundation pin collection includes per-model foundation-* part files
+    let files = pe_codec.SortedMap.new<u64>()
+    let _ = files.insert("cave/scenery.json", 16u64)
+    let _ = files.insert("cave/scenery/foundation.mesh", 4u64)
+    let _ = files.insert("cave/scenery/foundation-aa.mesh", 2u64)
+    let _ = files.insert("cave/scenery/foundation-bb.mesh", 1u64)
+    let _ = files.insert("cave/scenery/detail.mesh", 99u64)
+    let _ = files.insert("cave/world.sky", 12u64)
+    let keys = collect_level_foundation_keys(files, "cave/")
+    assert keys.len() == 5u64
+    assert keys[0u64] == "cave/scenery.json"
+    assert keys[1u64] == "cave/scenery/foundation.mesh"
+    assert keys[2u64] == "cave/world.sky"
+    assert keys[3u64] == "cave/scenery/foundation-aa.mesh"
+    assert keys[4u64] == "cave/scenery/foundation-bb.mesh"
+
+    // split_foundation_sections uses art.Geometry.fixed_bytes on real ART1 foundation bytes
+    let g = art.Geometry.new()
+    g.mesh.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.one(), art.surface_mat(0xabcdefu32, art.MAT_ROCK))
+    let (_p, raw_art) = g.encode(0u32, "foundation", 0u32)
+    let (fixed_len, vis_len) = split_foundation_sections(raw_art.view_of())
+    assert fixed_len == raw_art.len() && vis_len == 0u64
+}

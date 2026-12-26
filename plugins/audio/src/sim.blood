@@ -1,0 +1,1833 @@
+/// Unified deterministic audio simulation runtime (`AudioState`), canonical `PEAU` v1
+/// binary `PluginState` snapshot/restore/digest, `AudioSimPlugin: pe_plugin.SimPlugin`,
+/// `@world_coord` floating-origin `shift_frame(delta)`, all 18 Psychoscript methods,
+/// and zero-GPU-allocation `AudioRenderPlugin: pe_plugin.RenderPlugin`.
+/// 1:1 port of `plugins/audio/src/sim.rs` & `render.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const SNAPSHOT_VERSION: u32 = 1u32
+
+/// Tracked active cue/instance with monotonic ER-78 start identity.
+@derive(Eq)
+pub struct ActiveCueState {
+    pub cue: str
+    pub bus: str
+    pub start_id: u64
+    pub started_sample: u64
+    pub at: Option<[f32; 3]>
+    pub gain: f32
+    pub pitch: f32
+    pub playing: bool
+    pub restarts: u32
+}
+
+pub fn ActiveCueState.clone_c(c: ActiveCueState) -> ActiveCueState {
+    ActiveCueState {
+        cue: c.cue.clone(), bus: c.bus.clone(), start_id: c.start_id,
+        started_sample: c.started_sample, at: c.at, gain: c.gain, pitch: c.pitch,
+        playing: c.playing, restarts: c.restarts,
+    }
+}
+
+/// Lightweight pure-Blood scene entity descriptor (carries `plugin_data["audio.*"]`).
+pub struct AudioEntity {
+    pub id: str
+    pub translation: [f32; 3]
+    pub plugin_data: pe_codec.SortedMap<std.json.Value>
+}
+
+pub fn AudioEntity.new(id: str, translation: [f32; 3]) -> AudioEntity {
+    AudioEntity {
+        id: id.clone(), translation, plugin_data: pe_codec.SortedMap.new<std.json.Value>(),
+    }
+}
+
+pub fn AudioEntity.read_component(e: AudioEntity, short_name: str) -> Option<std.json.Value> {
+    let key = "audio.${short_name}"
+    match e.plugin_data.get_view(key) {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
+}
+
+pub fn AudioEntity.has_audio_component(e: AudioEntity) -> bool {
+    e.plugin_data.contains("audio.Emitter")
+        || e.plugin_data.contains("audio.Zone")
+        || e.plugin_data.contains("audio.Portal")
+        || e.plugin_data.contains("audio.Barrier")
+        || e.plugin_data.contains("audio.Listener")
+}
+
+/// Pure-Blood project descriptor for audio activation, init, validation, and authoring.
+pub struct AudioProject {
+    pub seed: u32
+    pub plugin_configs: pe_codec.SortedMap<std.json.Value>
+    pub play_audio: Option<std.json.Value>
+    pub web_constrained: bool
+    pub entities: Vec<AudioEntity>
+    pub terrain_flat: bool
+    pub terrain_elevation: f32
+}
+
+pub fn AudioProject.blank() -> AudioProject {
+    AudioProject {
+        seed: 0u32,
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>(),
+        play_audio: .None,
+        web_constrained: false,
+        entities: Vec.new<AudioEntity>(),
+        terrain_flat: false,
+        terrain_elevation: 0.0f32,
+    }
+}
+
+pub fn AudioProject.position_on_ground(p: AudioProject, e: AudioEntity) -> [f32; 3] {
+    if p.terrain_flat && e.translation[1u64] < p.terrain_elevation {
+        [e.translation[0u64], p.terrain_elevation, e.translation[2u64]]
+    } else {
+        e.translation
+    }
+}
+
+/// Zero-cost dormancy check matching `sim.rs::AudioPlugin::is_active`.
+pub fn audio_is_active(proj: AudioProject) -> bool {
+    let configured: bool = match proj.plugin_configs.get_view("audio") {
+        .None => false
+        .Some(v) => {
+            if jas_bool(v) is .Some(b) { b }
+            else if jget(v, "enabled") is .Some(ev) && jas_bool(ev) is .Some(b) { b }
+            else { true }
+        }
+    }
+    if configured { return true }
+    for i in 0u64..proj.entities.len() {
+        if proj.entities[i].has_audio_component() { return true }
+    }
+    false
+}
+
+/// Plugin-use check matching `sim.rs::AudioPlugin::is_used` (true when active OR `play.audio` links plugin DSP nodes).
+pub fn audio_is_used(proj: AudioProject) -> bool {
+    if audio_is_active(proj) { return true }
+    if proj.play_audio is .Some(pa) {
+        return play_audio_uses_plugin(pa)
+    }
+    false
+}
+
+/// Full project validation matching `schema.rs::AudioPluginConfig::validate_project_issues`.
+pub fn validate_audio_project_issues(proj: AudioProject) -> Vec<AudioIssue> {
+    let issues = Vec.new<AudioIssue>()
+    if proj.plugin_configs.get_view("audio") is .Some(raw) {
+        let is_false = match jas_bool(raw) { .Some(b) => !b, .None => false }
+        if !is_false {
+            let parsed = try AudioPluginConfig.from_value(jclone(raw))
+            match parsed {
+                .Ok(cfg) => {
+                    let vres = try cfg.validate()
+                    if vres is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.config", path: "game.pluginConfigs.audio", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.config", path: "game.pluginConfigs.audio", message })
+                }
+            }
+        }
+    }
+
+    if proj.play_audio is .Some(pa) && pa.is_object() {
+        let bres = try check_play_audio_budget(pa, proj.web_constrained)
+        if bres is .Err(AudioError { message }) {
+            issues.push(AudioIssue { rule: "audio.play_size", path: "game.play.audio", message })
+        }
+    }
+
+    let emitters: u64 = 0u64
+    let zones: u64 = 0u64
+    let portals: u64 = 0u64
+    let barriers: u64 = 0u64
+    let listeners: u64 = 0u64
+
+    for i in 0u64..proj.entities.len() {
+        let ent = proj.entities[i]
+        if ent.read_component("Emitter") is .Some(val) {
+            emitters += 1u64
+            let p = try EmitterComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.emitter", path: "scene.entities.${ent.id}.components.PluginData.audio.Emitter", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.emitter", path: "scene.entities.${ent.id}.components.PluginData.audio.Emitter", message: "invalid audio.Emitter: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Zone") is .Some(val) {
+            zones += 1u64
+            let p = try ZoneComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.zone", path: "scene.entities.${ent.id}.components.PluginData.audio.Zone", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.zone", path: "scene.entities.${ent.id}.components.PluginData.audio.Zone", message: "invalid audio.Zone: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Portal") is .Some(val) {
+            portals += 1u64
+            let p = try PortalComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.portal", path: "scene.entities.${ent.id}.components.PluginData.audio.Portal", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.portal", path: "scene.entities.${ent.id}.components.PluginData.audio.Portal", message: "invalid audio.Portal: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Barrier") is .Some(val) {
+            barriers += 1u64
+            let p = try BarrierComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.barrier", path: "scene.entities.${ent.id}.components.PluginData.audio.Barrier", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.barrier", path: "scene.entities.${ent.id}.components.PluginData.audio.Barrier", message: "invalid audio.Barrier: ${message}" })
+                }
+            }
+        }
+        if ent.read_component("Listener") is .Some(val) {
+            listeners += 1u64
+            let p = try ListenerComponent.parse(val)
+            match p {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(AudioError { message }) {
+                        issues.push(AudioIssue { rule: "audio.listener", path: "scene.entities.${ent.id}.components.PluginData.audio.Listener", message })
+                    }
+                }
+                .Err(AudioError { message }) => {
+                    issues.push(AudioIssue { rule: "audio.listener", path: "scene.entities.${ent.id}.components.PluginData.audio.Listener", message: "invalid audio.Listener: ${message}" })
+                }
+            }
+        }
+    }
+
+    if emitters > MAX_EMITTERS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_EMITTERS} Emitter entities (found ${emitters})" }) }
+    if zones > MAX_ZONES { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_ZONES} Zone entities (found ${zones})" }) }
+    if portals > MAX_PORTALS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_PORTALS} Portal entities (found ${portals})" }) }
+    if barriers > MAX_BARRIERS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_BARRIERS} Barrier entities (found ${barriers})" }) }
+    if listeners > MAX_LISTENERS { issues.push(AudioIssue { rule: "audio.capacity", path: "scene.entities", message: "audio supports at most ${MAX_LISTENERS} Listener entities (found ${listeners})" }) }
+    issues
+}
+
+// ============================================================================
+// Complete Deterministic Simulation State (`AudioState`)
+// ============================================================================
+
+pub struct AudioState {
+    pub tick: u32
+    pub world_seed: u32
+    pub next_start_id: u64
+    pub config: AudioPluginConfig
+    pub listener: ListenerState
+    pub listener_auto_room: bool
+    pub score: Option<ScoreRuntime>
+    pub rooms: pe_codec.SortedMap<RoomConfig>
+    pub portals: pe_codec.SortedMap<PortalConfig>
+    pub portal_open: pe_codec.SortedMap<bool>
+    pub barriers: pe_codec.SortedMap<BarrierMaterial>
+    pub emitters: pe_codec.SortedMap<EmitterRuntime>
+    pub zones: Vec<AcousticZoneConfig>
+    pub zone_entities: pe_codec.SortedMap<str>
+    pub portal_entities: pe_codec.SortedMap<str>
+    pub parameters: pe_codec.SortedMap<f32>
+    pub active_cues: pe_codec.SortedMap<ActiveCueState>
+    pub last_zone_eval: ZoneEvaluation
+    pub environment: EnvironmentAudio
+    pub last_commands: Vec<AudioCommand>
+    pub tick_queries: u32
+    pub total_queries: u64
+    pub total_commands: u64
+    pub stepped_this_tick: bool
+
+    // Derived deterministic caches (rebuilt on init/restore/carry)
+    pub routes: Routes
+    pub compiled_rooms: pe_codec.SortedMap<CompiledRoom>
+    pub ir_presets: Vec<str>
+    pub has_algo: bool
+
+    // Compiler-checked `@world_coord` floating-origin anchor
+    pub anchor: AudioWorldAnchor
+}
+
+pub fn AudioState.default() -> AudioState {
+    AudioState {
+        tick: 0u32, world_seed: 0u32, next_start_id: 1u64,
+        config: AudioPluginConfig.default(),
+        listener: ListenerState.default(), listener_auto_room: true,
+        score: .None,
+        rooms: pe_codec.SortedMap.new<RoomConfig>(),
+        portals: pe_codec.SortedMap.new<PortalConfig>(),
+        portal_open: pe_codec.SortedMap.new<bool>(),
+        barriers: pe_codec.SortedMap.new<BarrierMaterial>(),
+        emitters: pe_codec.SortedMap.new<EmitterRuntime>(),
+        zones: Vec.new<AcousticZoneConfig>(),
+        zone_entities: pe_codec.SortedMap.new<str>(),
+        portal_entities: pe_codec.SortedMap.new<str>(),
+        parameters: pe_codec.SortedMap.new<f32>(),
+        active_cues: pe_codec.SortedMap.new<ActiveCueState>(),
+        last_zone_eval: ZoneEvaluation.empty(),
+        environment: EnvironmentAudio.default(),
+        last_commands: Vec.new<AudioCommand>(),
+        tick_queries: 0u32, total_queries: 0u64, total_commands: 0u64, stepped_this_tick: false,
+        routes: Routes.empty(),
+        compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>(),
+        ir_presets: Vec.new<str>(), has_algo: true,
+        anchor: AudioWorldAnchor.zero(),
+    }
+}
+
+pub fn AudioState.rebuild_derived(mut s: AudioState) {
+    let (cr, irs, ha) = compile_rooms(s.rooms)
+    let rt = compile_routes(s.rooms, s.portals)
+    s.compiled_rooms = move cr
+    s.ir_presets = move irs
+    s.has_algo = ha
+    s.routes = move rt
+}
+
+pub fn AudioState.effective_acoustics(s: AudioState) -> AcousticsConfig {
+    match s.config.acoustics {
+        .Some(a) => a.clone_a()
+        .None => AcousticsConfig.default()
+    }
+}
+
+pub fn AudioState.from_project(proj: AudioProject, move config: AudioPluginConfig, seed: u32) -> AudioState fails { AudioError } {
+    config.validate()?
+
+    let rooms = pe_codec.SortedMap.new<RoomConfig>()
+    let portals = pe_codec.SortedMap.new<PortalConfig>()
+    let barriers = pe_codec.SortedMap.new<BarrierMaterial>()
+    let emitters = pe_codec.SortedMap.new<EmitterRuntime>()
+    if config.acoustics is .Some(ac) {
+        for i in 0u64..ac.rooms.len() {
+            if ac.rooms.key_at(i) is .Some(k) && ac.rooms.val_at_view(i) is .Some(v) { let _ = rooms.insert(k.to_owned(), v.clone_r()) }
+        }
+        for i in 0u64..ac.portals.len() {
+            if ac.portals.key_at(i) is .Some(k) && ac.portals.val_at_view(i) is .Some(v) { let _ = portals.insert(k.to_owned(), v.clone_p()) }
+        }
+        for i in 0u64..ac.barriers.len() {
+            if ac.barriers.key_at(i) is .Some(k) && ac.barriers.val_at_view(i) is .Some(v) { let _ = barriers.insert(k.to_owned(), v.to_owned()) }
+        }
+        for i in 0u64..ac.emitters.len() {
+            if ac.emitters.key_at(i) is .Some(k) && ac.emitters.val_at_view(i) is .Some(e) {
+                let id = k.to_owned()
+                let voice = match e.voice { .Some(v) => v.clone(), .None => id.clone() }
+                let pulse: Option<u64> = if e.pulse {
+                    let tm = match e.tail_ms { .Some(t) => t, .None => 1200.0f32 }
+                    let tf_f = std.f32.round(tm * 48.0f32)
+                    let tf: u64 = if tf_f > 0.0f32 { tf_f.to_u64() } else { 0u64 }
+                    let pf = match e.pulse_frames { .Some(u) => u, .None => 0u64 }
+                    .Some(sat_add_u64(pf, tf))
+                } else { .None }
+                let _ = emitters.insert(id.clone(), EmitterRuntime {
+                    id: id.clone(), voice: move voice, entity: .None,
+                    body: match e.body { .Some(b) => .Some(b.clone()), .None => .None },
+                    room: e.room.clone(), at: e.at, bus: e.bus.clone(),
+                    initial_enabled: e.enabled, enabled: false, playing: false, pulse,
+                    radius: e.radius, range: e.range, reference: e.reference, gain: e.gain,
+                    doppler_cfg: e.doppler, next_probe: 0u32, end_sample: .None,
+                    queue: Vec.new<GateItem>(), last: .None, total: 0u32, active_start_id: .None,
+                    controls: pe_codec.SortedMap.new<f32>(), facts: .None, doppler: .None,
+                })
+            }
+        }
+    }
+
+    let zones = Vec.with_capacity<AcousticZoneConfig>(config.zones.len())
+    for i in 0u64..config.zones.len() { zones.push(config.zones[i].clone_z()) }
+    let zone_entities = pe_codec.SortedMap.new<str>()
+    let portal_entities = pe_codec.SortedMap.new<str>()
+    let listener = ListenerState.default()
+    let listener_set: bool = false
+    let listener_count: u64 = 0u64
+
+    // Pass 1: Zone, Barrier, Portal, Listener components
+    for i in 0u64..proj.entities.len() {
+        let entity = proj.entities[i]
+        let pos = proj.position_on_ground(entity)
+        if entity.read_component("Zone") is .Some(raw) {
+            if zones.len() >= MAX_ZONES { fail audio_err("audio supports at most ${MAX_ZONES} Zone volumes") }
+            let comp = ZoneComponent.parse(raw)?
+            comp.validate()?
+            let room_id = match comp.room_id { .Some(r) => r.clone(), .None => entity.id.clone() }
+            zones.push(AcousticZoneConfig {
+                id: room_id.clone(), center: pos, half_extents: comp.half_extents,
+                fade: comp.fade, send: comp.send, room: .Some(comp.size), damping: .Some(comp.damping),
+                ir: match comp.ir { .Some(v) => .Some(v.clone()), .None => .None },
+                lowpass_hz: .None,
+                soundscape: match comp.soundscape { .Some(v) => .Some(v.clone()), .None => .None },
+                priority: comp.priority,
+            })
+            let _ = zone_entities.insert(room_id.clone(), entity.id.clone())
+            if !rooms.contains(room_id) {
+                let _ = rooms.insert(room_id.clone(), RoomConfig {
+                    size: if comp.ir is .Some(_) { .None } else { .Some(comp.size) },
+                    send: comp.send,
+                    ir: match comp.ir { .Some(v) => .Some(v.clone()), .None => .None },
+                    center: .Some(pos), half_extents: .Some(comp.half_extents), fade: comp.fade,
+                })
+            }
+        }
+        if entity.read_component("Barrier") is .Some(raw) {
+            if barriers.len() >= MAX_BARRIERS { fail audio_err("audio supports at most ${MAX_BARRIERS} Barrier entries") }
+            let comp = BarrierComponent.parse(raw)?
+            comp.validate()?
+            let _ = barriers.insert(entity.id.clone(), BarrierMaterial { loss_db: comp.loss_db, cutoff_hz: comp.cutoff_hz })
+        }
+        if entity.read_component("Portal") is .Some(raw) {
+            if portals.len() >= MAX_PORTALS { fail audio_err("audio supports at most ${MAX_PORTALS} Portal entries") }
+            let comp = PortalComponent.parse(raw)?
+            comp.validate()?
+            let _ = portals.insert(entity.id.clone(), PortalConfig {
+                from: comp.from.clone(), to: comp.to.clone(), at: pos,
+                open: comp.open, loss_db: comp.loss_db, cutoff_hz: comp.cutoff_hz,
+            })
+            let _ = portal_entities.insert(entity.id.clone(), entity.id.clone())
+        }
+        if entity.read_component("Listener") is .Some(raw) {
+            listener_count += 1u64
+            if listener_count > MAX_LISTENERS { fail audio_err("audio supports at most ${MAX_LISTENERS} Listener entities") }
+            let comp = ListenerComponent.parse(raw)?
+            comp.validate()?
+            if comp.active && !listener_set {
+                let ear: [f32; 3] = [pos[0u64] + comp.offset[0u64], pos[1u64] + comp.offset[1u64], pos[2u64] + comp.offset[2u64]]
+                listener = ListenerState {
+                    entity: .Some(entity.id.clone()),
+                    room: match comp.room { .Some(r) => r.clone(), .None => "" },
+                    at: ear, right: [1.0f32, 0.0f32, 0.0f32], offset: comp.offset,
+                    body: if comp.ignore_self { .Some(entity.id.clone()) } else { .None },
+                    cut: false,
+                }
+                listener_set = true
+            }
+        }
+    }
+
+    // Pass 2: Emitter components (after rooms from Zones exist)
+    for i in 0u64..proj.entities.len() {
+        let entity = proj.entities[i]
+        if entity.read_component("Emitter") is .Some(raw) {
+            if emitters.len() >= MAX_EMITTERS { fail audio_err("audio supports at most ${MAX_EMITTERS} Emitter entries") }
+            let comp = EmitterComponent.parse(raw)?
+            comp.validate()?
+            let pos = proj.position_on_ground(entity)
+            let room: str = match comp.room {
+                .Some(r) => r.clone()
+                .None => match detect_room_at(rooms, zones.view_of(), pos) {
+                    .Some(r) => move r
+                    .None => if rooms.key_at(0u64) is .Some(fk) { fk.to_owned() } else { "" }
+                }
+            }
+            let pulse: Option<u64> = if comp.pulse {
+                let tf_f = std.f32.round(comp.tail_ms * 48.0f32)
+                let tf: u64 = if tf_f > 0.0f32 { tf_f.to_u64() } else { 0u64 }
+                .Some(sat_add_u64(comp.pulse_frames.to_u64(), tf))
+            } else { .None }
+            let dcfg: Option<DopplerConfig> = if comp.doppler {
+                .Some(DopplerConfig { max_ratio: comp.doppler_max_ratio.to_f64(), smooth_ms: comp.doppler_smooth_ms })
+            } else { .None }
+            let _ = emitters.insert(entity.id.clone(), EmitterRuntime {
+                id: entity.id.clone(), voice: comp.cue.clone(), entity: .Some(entity.id.clone()),
+                body: if comp.ignore_self { .Some(entity.id.clone()) } else { .None },
+                room: move room, at: pos, bus: comp.bus.clone(),
+                initial_enabled: comp.enabled, enabled: false, playing: false, pulse,
+                radius: comp.radius, range: comp.range, reference: comp.reference, gain: comp.gain,
+                doppler_cfg: dcfg, next_probe: 0u32, end_sample: .None,
+                queue: Vec.new<GateItem>(), last: .None, total: 0u32, active_start_id: .None,
+                controls: pe_codec.SortedMap.new<f32>(), facts: .None, doppler: .None,
+            })
+        }
+    }
+
+    let listener_auto_room = listener.room.is_empty()
+    if listener.room.is_empty() {
+        listener.room = match detect_room_at(rooms, zones.view_of(), listener.at) {
+            .Some(r) => move r
+            .None => if rooms.key_at(0u64) is .Some(fk) { fk.to_owned() } else { "" }
+        }
+    }
+
+    let portal_open = pe_codec.SortedMap.with_capacity<bool>(portals.len())
+    for i in 0u64..portals.len() {
+        if portals.key_at(i) is .Some(k) && portals.val_at_view(i) is .Some(p) {
+            let _ = portal_open.insert(k.to_owned(), p.open)
+        }
+    }
+
+    let parameters = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..config.parameters.len() {
+        if config.parameters.key_at(i) is .Some(k) && config.parameters.val_at_view(i) is .Some(spec) {
+            if jget(spec, "default") is .Some(dv) && jas_f32(dv) is .Some(df) {
+                let _ = parameters.insert(k.to_owned(), df)
+            }
+        }
+    }
+
+    let score: Option<ScoreRuntime> = match config.music {
+        .Some(mc) => .Some(ScoreRuntime.from_config(mc))
+        .None => .None
+    }
+    let last_zone_eval = evaluate_zones(zones.view_of(), listener.at)
+
+    let state = AudioState {
+        tick: 0u32, world_seed: seed, next_start_id: 1u64,
+        config: move config, listener: move listener, listener_auto_room, score: move score,
+        rooms: move rooms, portals: move portals, portal_open: move portal_open,
+        barriers: move barriers, emitters: move emitters, zones: move zones,
+        zone_entities: move zone_entities, portal_entities: move portal_entities,
+        parameters: move parameters, active_cues: pe_codec.SortedMap.new<ActiveCueState>(),
+        last_zone_eval: move last_zone_eval, environment: EnvironmentAudio.default(),
+        last_commands: Vec.new<AudioCommand>(), tick_queries: 0u32, total_queries: 0u64,
+        total_commands: 0u64, stepped_this_tick: false,
+        routes: Routes.empty(),
+        compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>(),
+        ir_presets: Vec.new<str>(), has_algo: true,
+        anchor: AudioWorldAnchor.zero(),
+    }
+    state.rebuild_derived()
+    state.sync_anchor()
+    move state
+}
+
+/// Populate the `@world_coord` `AudioWorldAnchor` from all world-space positions in `AudioState`.
+pub fn AudioState.sync_anchor(mut s: AudioState) {
+    s.anchor.listener_at = std.WorldPos.new(s.listener.at[0u64].to_f64(), s.listener.at[1u64].to_f64(), s.listener.at[2u64].to_f64())
+    s.anchor.room_centers.clear()
+    for i in 0u64..s.rooms.len() {
+        if s.rooms.val_at_view(i) is .Some(r) && r.center is .Some(c) {
+            s.anchor.room_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+        }
+    }
+    s.anchor.portal_positions.clear()
+    for i in 0u64..s.portals.len() {
+        if s.portals.val_at_view(i) is .Some(p) {
+            s.anchor.portal_positions.push(std.WorldPos.new(p.at[0u64].to_f64(), p.at[1u64].to_f64(), p.at[2u64].to_f64()))
+        }
+    }
+    s.anchor.zone_centers.clear()
+    for i in 0u64..s.zones.len() {
+        let c = s.zones[i].center
+        s.anchor.zone_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+    }
+    s.anchor.emitter_positions.clear()
+    s.anchor.doppler_emitter_positions.clear()
+    s.anchor.doppler_ear_positions.clear()
+    for i in 0u64..s.emitters.len() {
+        if s.emitters.val_at_view(i) is .Some(e) {
+            s.anchor.emitter_positions.push(std.WorldPos.new(e.at[0u64].to_f64(), e.at[1u64].to_f64(), e.at[2u64].to_f64()))
+            if e.doppler is .Some(d) {
+                s.anchor.doppler_emitter_positions.push(std.WorldPos.new(d.at[0u64].to_f64(), d.at[1u64].to_f64(), d.at[2u64].to_f64()))
+                s.anchor.doppler_ear_positions.push(std.WorldPos.new(d.ear[0u64].to_f64(), d.ear[1u64].to_f64(), d.ear[2u64].to_f64()))
+            }
+        }
+    }
+    s.anchor.cue_positions.clear()
+    for i in 0u64..s.active_cues.len() {
+        if s.active_cues.val_at_view(i) is .Some(c) && c.at is .Some(p) {
+            s.anchor.cue_positions.push(std.WorldPos.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
+        }
+    }
+}
+
+/// Shift every world-space coordinate in `AudioState` by `delta` metres via compiler-checked
+/// `@world_coord` (`std.WorldCoord.shift_frame`), matching `sim.rs::AudioState::shift` bit-for-bit!
+@deterministic
+pub fn AudioState.shift(mut s: AudioState, delta: [f32; 3]) {
+    s.sync_anchor()
+    // `std.WorldPos.shift` subtracts delta, so pass `-delta` to add `delta`.
+    let neg = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+    std.WorldCoord.shift_frame(mut s.anchor, neg)
+
+    s.listener.at = [s.anchor.listener_at.x.to_f32(), s.anchor.listener_at.y.to_f32(), s.anchor.listener_at.z.to_f32()]
+
+    let r_idx: u64 = 0u64
+    let rkeys = s.rooms.keys_cloned()
+    for i in 0u64..rkeys.len() {
+        if s.rooms.remove(rkeys[i]) is .Some(r) {
+            if r.center is .Some(_) && r_idx < s.anchor.room_centers.len() {
+                let wp = s.anchor.room_centers[r_idx]
+                r.center = .Some([wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()])
+                r_idx += 1u64
+            }
+            let _ = s.rooms.insert(rkeys[i].clone(), move r)
+        }
+    }
+
+    let pkeys = s.portals.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        if s.portals.remove(pkeys[i]) is .Some(p) {
+            if i < s.anchor.portal_positions.len() {
+                let wp = s.anchor.portal_positions[i]
+                p.at = [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+            }
+            let _ = s.portals.insert(pkeys[i].clone(), move p)
+        }
+    }
+
+    for i in 0u64..s.zones.len() {
+        if i < s.anchor.zone_centers.len() {
+            let wp = s.anchor.zone_centers[i]
+            let z = s.zones[i].clone_z()
+            z.center = [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+            s.zones[i] = move z
+        }
+    }
+
+    let d_idx: u64 = 0u64
+    let ekeys = s.emitters.keys_cloned()
+    for i in 0u64..ekeys.len() {
+        if s.emitters.remove(ekeys[i]) is .Some(em) {
+            if i < s.anchor.emitter_positions.len() {
+                let wp = s.anchor.emitter_positions[i]
+                em.at = [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+            }
+            if em.doppler is .Some(d_orig) && d_idx < s.anchor.doppler_emitter_positions.len() {
+                let d = d_orig.clone_d()
+                let dw = s.anchor.doppler_emitter_positions[d_idx]
+                let ew = s.anchor.doppler_ear_positions[d_idx]
+                d.at = [dw.x.to_f32(), dw.y.to_f32(), dw.z.to_f32()]
+                d.ear = [ew.x.to_f32(), ew.y.to_f32(), ew.z.to_f32()]
+                em.doppler = .Some(move d)
+                d_idx += 1u64
+            }
+            let _ = s.emitters.insert(ekeys[i].clone(), move em)
+        }
+    }
+
+    let c_idx: u64 = 0u64
+    let ckeys = s.active_cues.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        if s.active_cues.remove(ckeys[i]) is .Some(cue) {
+            if cue.at is .Some(_) && c_idx < s.anchor.cue_positions.len() {
+                let wp = s.anchor.cue_positions[c_idx]
+                cue.at = .Some([wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()])
+                c_idx += 1u64
+            }
+            let _ = s.active_cues.insert(ckeys[i].clone(), move cue)
+        }
+    }
+
+    for i in 0u64..s.last_commands.len() {
+        let cmd = s.last_commands[i].clone_cmd()
+        if cmd is .Sound { cue, instance, bus, priority, offset_samples, start_id, at: .Some(p), gain, pitch } {
+            s.last_commands[i] = AudioCommand.Sound {
+                cue: move cue, instance: move instance, bus: move bus, priority, offset_samples, start_id,
+                at: .Some([p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64]]),
+                gain, pitch,
+            }
+        }
+    }
+}
+
+pub fn AudioState.refresh_entity_poses(mut s: AudioState, scene: AudioScene) {
+    if s.listener.entity is .Some(ent_id) {
+        if scene.poses.get_view(ent_id) is .Some(pose) {
+            let t = pose.translation
+            let q = pe_math.Quat.from_array(pose.rotation)
+            let off = q.mul_vec3(pe_math.Vec3.from_array(s.listener.offset))
+            s.listener.at = pe_math.Vec3.from_array(t).add(off).to_array()
+            let r = q.mul_vec3(pe_math.Vec3.unit_x()).normalize_or_zero()
+            if r.length_squared() > 0.5f32 { s.listener.right = r.to_array() }
+        }
+    }
+    for i in 0u64..s.zones.len() {
+        let zid = s.zones[i].id.clone()
+        if s.zone_entities.get_view(zid) is .Some(eid) && scene.poses.get_view(eid) is .Some(pose) {
+            let t = pose.translation
+            let z = s.zones[i].clone_z()
+            z.center = t
+            s.zones[i] = move z
+            if s.rooms.remove(zid) is .Some(r) {
+                r.center = .Some(t)
+                let _ = s.rooms.insert(zid.clone(), move r)
+            }
+        }
+    }
+    let pkeys = s.portal_entities.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        let pid = pkeys[i]
+        if s.portal_entities.get_view(pid) is .Some(eid) && scene.poses.get_view(eid) is .Some(pose) {
+            let t = pose.translation
+            if s.portals.remove(pid) is .Some(p) {
+                p.at = t
+                let _ = s.portals.insert(pid.clone(), move p)
+            }
+        }
+    }
+    let ekeys = s.emitters.keys_cloned()
+    for i in 0u64..ekeys.len() {
+        let ek = ekeys[i]
+        if s.emitters.remove(ek) is .Some(em) {
+            if em.entity is .Some(eid) && scene.poses.get_view(eid) is .Some(pose) {
+                em.at = pose.translation
+            }
+            let _ = s.emitters.insert(ek.clone(), move em)
+        }
+    }
+}
+
+@deterministic
+pub fn AudioState.update_zones_and_env(
+    mut s: AudioState,
+    scene: AudioScene,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+    mut bus: CommandBus,
+) {
+    s.last_zone_eval = evaluate_zones(s.zones.view_of(), s.listener.at)
+    if s.listener_auto_room {
+        if detect_room_at(s.rooms, s.zones.view_of(), s.listener.at) is .Some(det) {
+            s.listener.room = move det
+        }
+    }
+    let prev_gains = pe_codec.SortedMap.with_capacity<f32>(s.environment.soundscape_gains.len())
+    for i in 0u64..s.environment.soundscape_gains.len() {
+        if s.environment.soundscape_gains.key_at(i) is .Some(k) && s.environment.soundscape_gains.val_at_view(i) is .Some(v) {
+            let _ = prev_gains.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    s.environment = evaluate_environment_samples(
+        s.config.environment, s.config.soundscapes.view_of(),
+        s.last_zone_eval.active_zone, s.listener.at,
+        scene.weather, atmo_sample, water_sample, bank_dist, waterfall_sample,
+    )
+    for i in 0u64..s.environment.soundscape_gains.len() {
+        if s.environment.soundscape_gains.key_at(i) is .Some(id) && s.environment.soundscape_gains.val_at_view(i) is .Some(g_v) {
+            let gain = g_v.to_owned()
+            let need = match prev_gains.get_view(id) {
+                .None => true
+                .Some(p) => std.f32.abs(p.clone() - gain) > 1.0e-6f32
+            }
+            if need {
+                let param_id = "soundscape_${id}_gain"
+                bus.emit_param(param_id, gain, 0u32)
+                let _ = s.parameters.insert(move param_id, gain)
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn AudioState.execute_step(
+    mut s: AudioState,
+    tick: u32,
+    scene: AudioScene,
+    score_req: ScoreStepRequest,
+    emitter_reqs: pe_codec.SortedMap<EmitterStepRequest>,
+    room_or_portal_changed: bool,
+    mut bus: CommandBus,
+) fails { AudioError } {
+    let now = tick.to_u64() * TICK_SAMPLES
+    if s.config.music is .Some(mc) {
+        let sc = match s.score {
+            .Some(cur) => cur.clone_s()
+            .None => ScoreRuntime.from_config(mc)
+        }
+        sc.step(mc, score_req, now, mut bus)?
+        s.score = .Some(move sc)
+    }
+    if !s.emitters.is_empty() {
+        let ac = s.effective_acoustics()
+        let listener = s.listener.clone_l()
+        let has_algo = s.has_algo
+        let ir_cnt = s.ir_presets.len()
+        let ekeys = s.emitters.keys_cloned()
+        for i in 0u64..ekeys.len() {
+            let id = ekeys[i]
+            let .Some(em) = s.emitters.remove(id) else { continue }
+            let req = match emitter_reqs.get_view(id) {
+                .Some(r) => EmitterStepRequest {
+                    at: r.at,
+                    room: match r.room { .Some(v) => .Some(v.clone()), .None => .None },
+                    enabled: r.enabled, trigger: r.trigger, offset_samples: r.offset_samples, cut: r.cut,
+                }
+                .None => EmitterStepRequest.empty()
+            }
+            let q = step_emitter(
+                ac, s.barriers, s.portals, s.portal_open, s.routes, s.compiled_rooms, ir_cnt, scene,
+                tick, now, mut em, req, listener, EmitterStepFlags { changed: room_or_portal_changed, has_algo }, mut bus,
+            ) catch {
+                AudioError { message } => {
+                    let _ = s.emitters.insert(id.clone(), move em)
+                    fail audio_err(message)
+                }
+            }
+            let _ = s.emitters.insert(id.clone(), move em)
+            s.tick_queries = sat_add_u32(s.tick_queries, q)
+            s.total_queries = sat_add_u64(s.total_queries, q.to_u64())
+        }
+        apply_doppler_commands(mut s.emitters, mut bus)
+    }
+}
+
+pub fn AudioState.commit_bus(mut s: AudioState, move bus: CommandBus) {
+    s.next_start_id = bus.next_start_id
+    s.total_commands = sat_add_u64(s.total_commands, bus.count().to_u64())
+    for i in 0u64..bus.commands.len() {
+        s.last_commands.push(bus.commands[i].clone_cmd())
+    }
+}
+
+pub fn AudioState.pre_physics_tick(mut s: AudioState, tick: u32) {
+    s.tick = tick
+    s.tick_queries = 0u32
+    s.last_commands.clear()
+    s.stepped_this_tick = false
+}
+
+pub fn AudioState.post_physics_tick(
+    mut s: AudioState,
+    tick: u32,
+    scene: AudioScene,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) fails { AudioError } {
+    s.tick = tick
+    s.refresh_entity_poses(scene)
+    let bus = CommandBus.new(s.config.mix.command_budget, s.next_start_id)
+    s.update_zones_and_env(scene, atmo_sample, water_sample, bank_dist, waterfall_sample, mut bus)
+    if !s.stepped_this_tick {
+        s.execute_step(tick, scene, ScoreStepRequest.empty(), pe_codec.SortedMap.new<EmitterStepRequest>(), false, mut bus)?
+    }
+    s.commit_bus(move bus)
+    s.listener.cut = false
+}
+
+pub fn AudioState.status_json(s: AudioState) -> std.json.Value {
+    let po = JObj.new()
+    for i in 0u64..s.portal_open.len() {
+        if s.portal_open.key_at(i) is .Some(k) && s.portal_open.val_at_view(i) is .Some(v) {
+            po.put(k.to_owned(), jbool(v.clone()))
+        }
+    }
+    let o = JObj.new()
+    o.put("tick", ju32(s.tick))
+    o.put("sampleClock", ju64(s.tick.to_u64() * TICK_SAMPLES))
+    o.put("revision", jopt_str(match s.config.revision { .Some(r) => .Some(r.clone()), .None => .None }))
+    o.put("mix", s.config.mix.to_json())
+    o.put("listener", s.listener.to_json())
+    o.put("score", match s.score { .Some(sc) => sc.to_json(), .None => jnull() })
+    o.put("room", jstr(s.listener.room))
+    o.put("rooms", ju64(s.rooms.len()))
+    o.put("portals", po.build())
+    o.put("emitters", ju64(s.emitters.len()))
+    o.put("zones", s.last_zone_eval.to_json())
+    o.put("environment", s.environment.to_json())
+    o.put("activeCues", ju64(s.active_cues.len()))
+    o.put("queries", ju32(s.tick_queries))
+    o.put("totalQueries", ju64(s.total_queries))
+    o.put("commands", ju64(s.last_commands.len()))
+    o.put("totalCommands", ju64(s.total_commands))
+    o.build()
+}
+
+// ============================================================================
+// All 18 Psychoscript Methods (9 Queries + 9 Commands)
+// ============================================================================
+
+pub fn audio_script_method_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(18u64)
+    // 9 commands
+    out.push("step"); out.push("configure"); out.push("setListener"); out.push("setPortal")
+    out.push("setSection"); out.push("setEmitter"); out.push("trigger"); out.push("stop"); out.push("setParameter")
+    // 9 queries
+    out.push("status"); out.push("sampleAt"); out.push("boundary"); out.push("emitter")
+    out.push("zone"); out.push("environment"); out.push("probe"); out.push("commands"); out.push("dspLibrary")
+    out
+}
+
+pub fn AudioState.script_query(s: AudioState, method: str, args: std.json.Value, tick: u32, scene: AudioScene) -> std.json.Value fails { AudioError } {
+    if method == "status" { return s.status_json() }
+    if method == "sampleAt" {
+        let .Some(music) = s.config.music else { fail audio_err("audio.sampleAt requires configured music score") }
+        let beat = jreq_u64(args, "beat", "audio.sampleAt")?
+        let def_anchor = match s.score { .Some(sc) => sc.anchor, .None => 0u64 }
+        let anchor = jopt_u64_field(args, "anchor", def_anchor, "audio.sampleAt")?
+        let sample = score_sample_at(music.milli_bpm(), beat, anchor)?
+        let o = JObj.new()
+        o.put("beat", ju64(beat)); o.put("anchor", ju64(anchor)); o.put("sample", ju64(sample))
+        return o.build()
+    }
+    if method == "boundary" {
+        let .Some(music) = s.config.music else { fail audio_err("audio.boundary requires configured music score") }
+        let now = jopt_u64_field(args, "now", tick.to_u64() * TICK_SAMPLES, "audio.boundary")?
+        let def_anchor = match s.score { .Some(sc) => sc.anchor, .None => 0u64 }
+        let anchor = jopt_u64_field(args, "anchor", def_anchor, "audio.boundary")?
+        let q = jopt_u64_field(args, "quantizeBeats", music.quantize_beats.to_u64(), "audio.boundary")?.to_u32()
+        let (beat, sample) = score_boundary(music.milli_bpm(), now, anchor, q)?
+        let o = JObj.new()
+        o.put("beat", ju64(beat)); o.put("sample", ju64(sample))
+        return o.build()
+    }
+    if method == "emitter" {
+        let id = jreq_str(args, "id", "audio.emitter")?
+        let .Some(em) = s.emitters.get_view(id) else { fail audio_err("unknown audio emitter ${id}") }
+        return em.to_json()
+    }
+    if method == "zone" {
+        let .Some(pv) = jget(args, "point") else { fail audio_err("audio.zone requires point: [x, y, z]") }
+        let pt = jparse_vec3(pv, "audio.zone.point")?
+        if !valid_point3(pt) { fail audio_err("audio.zone.point must be finite within +-100000 m") }
+        let eval = evaluate_zones(s.zones.view_of(), pt)
+        let room = detect_room_at(s.rooms, s.zones.view_of(), pt)
+        let o = JObj.new()
+        o.put("room", jopt_str(room))
+        o.put("activeZone", jopt_str(match eval.active_zone { .Some(v) => .Some(v.clone()), .None => .None }))
+        o.put("activeSoundscape", jopt_str(match eval.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None }))
+        o.put("peakSend", jf32(eval.peak_send))
+        o.put("lowpassHz", jopt_f32(eval.lowpass_hz))
+        let ss = JObj.new()
+        for i in 0u64..eval.sends.len() {
+            if eval.sends.key_at(i) is .Some(k) && eval.sends.val_at_view(i) is .Some(v) { ss.put(k.to_owned(), jf32(v.to_owned())) }
+        }
+        o.put("sends", ss.build())
+        return o.build()
+    }
+    if method == "environment" { return s.environment.to_json() }
+    if method == "probe" {
+        let .Some(pv) = jget(args, "point") else { fail audio_err("audio.probe requires point: [x, y, z]") }
+        let pt = jparse_vec3(pv, "audio.probe.point")?
+        if !valid_point3(pt) { fail audio_err("audio.probe.point must be finite within +-100000 m") }
+        let listener = s.listener.clone_l()
+        if jget(args, "from") is .Some(fv) && !fv.is_null() {
+            let f = jparse_vec3(fv, "audio.probe.from")?
+            if !valid_point3(f) { fail audio_err("audio.probe.from out of bounds") }
+            listener.at = f
+        }
+        if jget(args, "fromRoom") is .Some(fr) && jas_str(fr) is .Some(frs) { listener.room = move frs }
+        let room: str = match jget(args, "room") {
+            .Some(rv) => match jas_str(rv) {
+                .Some(rs) => move rs
+                .None => match detect_room_at(s.rooms, s.zones.view_of(), pt) { .Some(d) => move d, .None => listener.room.clone() }
+            }
+            .None => match detect_room_at(s.rooms, s.zones.view_of(), pt) { .Some(d) => move d, .None => listener.room.clone() }
+        }
+        let radius = jopt_f32_field(args, "radius", 0.32f32, "audio.probe")?
+        let range = jopt_f32_field(args, "range", 90.0f32, "audio.probe")?
+        let reference = jopt_f32_field(args, "reference", 1.0f32, "audio.probe")?
+        if !std.f32.is_finite(radius) || radius < 0.0f32 || radius > 50.0f32
+            || !std.f32.is_finite(range) || range < 0.1f32 || range > 10_000.0f32
+            || !std.f32.is_finite(reference) || reference < 0.05f32 || reference > range
+        {
+            fail audio_err("audio.probe invalid radius, range, or reference")
+        }
+        let facts = probe_emitter(
+            s.effective_acoustics(), s.barriers, s.portals, s.portal_open, s.routes,
+            s.compiled_rooms, s.ir_presets.len(), scene, pt, room, .None, radius, range, reference, 1.0f32, listener,
+        )
+        return facts.to_json()
+    }
+    if method == "commands" {
+        let cs = Vec.with_capacity<std.json.Value>(s.last_commands.len())
+        for i in 0u64..s.last_commands.len() { cs.push(s.last_commands[i].to_json()) }
+        let o = JObj.new()
+        o.put("tick", ju32(s.tick)); o.put("commands", jlist(move cs))
+        return o.build()
+    }
+    if method == "dspLibrary" { return dsp_library() }
+    fail audio_err("unknown audio query audio.${method}")
+}
+
+priv fn accepted_json() -> std.json.Value {
+    let o = JObj.new(); o.put("accepted", jbool(true)); o.build()
+}
+
+pub fn AudioState.script_command(
+    mut s: AudioState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    scene: AudioScene,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) -> std.json.Value fails { AudioError } {
+    s.tick = tick
+    if method == "configure" {
+        let mix = s.config.mix
+        mix.master = jopt_f32_field(args, "master", mix.master, "audio.configure")?
+        mix.music = jopt_f32_field(args, "music", mix.music, "audio.configure")?
+        mix.ambient = jopt_f32_field(args, "ambient", mix.ambient, "audio.configure")?
+        mix.effects = jopt_f32_field(args, "effects", mix.effects, "audio.configure")?
+        mix.dialogue = jopt_f32_field(args, "dialogue", mix.dialogue, "audio.configure")?
+        mix.ui = jopt_f32_field(args, "ui", mix.ui, "audio.configure")?
+        mix.duck = jopt_f32_field(args, "duck", mix.duck, "audio.configure")?
+        mix.validate()?
+        s.config.mix = mix
+        if jget(args, "speedMps") is .Some(sv) && jas_f32(sv) is .Some(spd) {
+            check_f32_range(spd, 50.0f32, 3000.0f32, "audio.configure.speedMps")?
+            let ac = s.effective_acoustics()
+            ac.speed_mps = spd
+            s.config.acoustics = .Some(move ac)
+        }
+        if jget(args, "environmentEnabled") is .Some(ev) && jas_bool(ev) is .Some(en) {
+            s.config.environment.enabled = en
+        }
+        return accepted_json()
+    }
+    if method == "setListener" {
+        let .Some(atv) = jget(args, "at") else { fail audio_err("audio.setListener requires at: [x, y, z]") }
+        let at = jparse_vec3(atv, "audio.setListener.at")?
+        if !valid_point3(at) { fail audio_err("audio.setListener.at out of bounds") }
+        s.listener.at = at
+        if jget(args, "right") is .Some(rv) && !rv.is_null() {
+            let r = jparse_vec3(rv, "audio.setListener.right")?
+            let v = pe_math.Vec3.from_array(r)
+            if !v.is_finite() || v.length() <= 1.0e-6f32 { fail audio_err("audio.setListener.right requires non-zero direction") }
+            s.listener.right = v.normalize().to_array()
+        }
+        if jget(args, "room") is .Some(rv) && jas_str(rv) is .Some(room) {
+            if !s.rooms.is_empty() && !s.rooms.contains(room) { fail audio_err("unknown listener room ${room}") }
+            s.listener.room = move room
+            s.listener_auto_room = false
+        }
+        if jget(args, "body") is .Some(bv) && jas_str(bv) is .Some(b) { s.listener.body = .Some(move b) }
+        if jget(args, "cut") is .Some(cv) && jas_bool(cv) is .Some(c) { s.listener.cut = c }
+        return accepted_json()
+    }
+    if method == "setPortal" {
+        let id = jreq_str(args, "id", "audio.setPortal")?
+        let .Some(ov) = jget(args, "open") else { fail audio_err("audio.setPortal requires boolean open") }
+        let .Some(open) = jas_bool(ov) else { fail audio_err("audio.setPortal requires boolean open") }
+        if !s.portals.contains(id) { fail audio_err("unknown audio portal ${id}") }
+        let _ = s.portal_open.insert(id.clone(), open)
+        if s.portals.remove(id) is .Some(p) {
+            p.open = open
+            let _ = s.portals.insert(id.clone(), move p)
+        }
+        return accepted_json()
+    }
+    if method == "setSection" {
+        let .Some(mc) = s.config.music else { fail audio_err("audio.setSection requires configured music score") }
+        let req = ScoreStepRequest {
+            music: match jget(args, "music") { .Some(v) => jas_bool(v), .None => .None },
+            section: match jget(args, "section") { .Some(v) => jas_str(v), .None => .None },
+            quantize_beats: match jget(args, "quantizeBeats") { .Some(v) => match jas_u64(v) { .Some(u) => .Some(u.to_u32()), .None => .None }, .None => .None },
+        }
+        let bus = CommandBus.new(s.config.mix.command_budget, s.next_start_id)
+        let now = tick.to_u64() * TICK_SAMPLES
+        let sc = match s.score { .Some(cur) => cur.clone_s(), .None => ScoreRuntime.from_config(mc) }
+        sc.step(mc, req, now, mut bus)?
+        let snap = sc.to_json()
+        s.score = .Some(move sc)
+        s.commit_bus(move bus)
+        return snap
+    }
+    if method == "setEmitter" {
+        let id = jreq_str(args, "id", "audio.setEmitter")?
+        if jget(args, "room") is .Some(rv) && jas_str(rv) is .Some(rm) {
+            if !s.rooms.is_empty() && !s.rooms.contains(rm) { fail audio_err("unknown emitter room ${rm}") }
+        }
+        let .Some(em) = s.emitters.remove(id) else { fail audio_err("unknown audio emitter ${id}") }
+        if jget(args, "at") is .Some(av) && !av.is_null() {
+            let at = jparse_vec3(av, "audio.setEmitter.at") catch {
+                AudioError { message } => { let _ = s.emitters.insert(id.clone(), move em); fail audio_err(message) }
+            }
+            if !valid_point3(at) { let _ = s.emitters.insert(id.clone(), move em); fail audio_err("audio.setEmitter.at out of bounds") }
+            em.at = at
+        }
+        if jget(args, "room") is .Some(rv) && jas_str(rv) is .Some(rm) {
+            em.room = move rm; em.next_probe = 0u32
+        }
+        if jget(args, "enabled") is .Some(ev) && jas_bool(ev) is .Some(en) {
+            if em.pulse is .Some(_) {
+                let _ = s.emitters.insert(id.clone(), move em)
+                fail audio_err("pulse emitters use trigger instead of enabled")
+            }
+            em.initial_enabled = en
+        }
+        if jget(args, "gain") is .Some(gv) && jas_f32(gv) is .Some(g) {
+            if !std.f32.is_finite(g) || g < 0.0f32 || g > 2.0f32 {
+                let _ = s.emitters.insert(id.clone(), move em)
+                fail audio_err("audio.setEmitter.gain must be within 0..=2")
+            }
+            em.gain = g; em.next_probe = 0u32
+        }
+        if jget(args, "cut") is .Some(cv) && jas_bool(cv) is .Some(c) && c { em.next_probe = 0u32 }
+        let _ = s.emitters.insert(id.clone(), move em)
+        return accepted_json()
+    }
+    if method == "trigger" {
+        let id = jreq_str(args, "id", "audio.trigger")?
+        let offset_u64 = jopt_u64_field(args, "offsetSamples", 0u64, "audio.trigger")?
+        if offset_u64 >= TICK_SAMPLES { fail audio_err("audio.trigger.offsetSamples outside 0..=799") }
+        let offset = offset_u64.to_u32()
+        let bus = CommandBus.new(s.config.mix.command_budget, s.next_start_id)
+
+        let is_pulse = match s.emitters.get_view(id) { .Some(e) => e.pulse is .Some(_), .None => false }
+        if is_pulse {
+            let reqs = pe_codec.SortedMap.new<EmitterStepRequest>()
+            let _ = reqs.insert(id.clone(), EmitterStepRequest {
+                at: .None, room: .None, enabled: .None, trigger: .Some(true), offset_samples: .Some(offset), cut: .None,
+            })
+            s.execute_step(tick, scene, ScoreStepRequest.empty(), reqs, false, mut bus)?
+            let sid = match s.emitters.get_view(id) {
+                .Some(e) => match e.active_start_id { .Some(u) => u, .None => sat_sub_u64(bus.next_start_id, 1u64) }
+                .None => sat_sub_u64(bus.next_start_id, 1u64)
+            }
+            s.commit_bus(move bus)
+            let o = JObj.new(); o.put("accepted", jbool(true)); o.put("startId", ju64(sid))
+            return o.build()
+        }
+
+        if !pe_plugin.valid_id(id) { fail audio_err("invalid cue id ${id}") }
+        let instance = jopt_str_field(args, "instance", id, "audio.trigger")?
+        let bus_name = jopt_str_field(args, "bus", "effects", "audio.trigger")?
+        if !valid_bus(bus_name) { fail audio_err("audio.trigger unknown bus ${bus_name}") }
+        let at: Option<[f32; 3]> = match jget(args, "at") {
+            .Some(v) => if v.is_null() { .None } else {
+                let p = jparse_vec3(v, "audio.trigger.at")?
+                if !valid_point3(p) { fail audio_err("audio.trigger.at out of bounds") }
+                .Some(p)
+            }
+            .None => .None
+        }
+        let gain = jopt_f32_field(args, "gain", 1.0f32, "audio.trigger")?
+        let pitch = jopt_f32_field(args, "pitch", 1.0f32, "audio.trigger")?
+        if !std.f32.is_finite(gain) || gain < 0.0f32 || gain > 4.0f32
+            || !std.f32.is_finite(pitch) || pitch < 0.0625f32 || pitch > 4.0f32
+        {
+            fail audio_err("audio.trigger gain [0..4] or pitch [0.0625..4] out of range")
+        }
+        let start_id = bus.emit_sound(id, instance, bus_name, 2u8, offset, at, .Some(gain), .Some(pitch))
+        let started_sample = tick.to_u64() * TICK_SAMPLES + offset.to_u64()
+        let restarts = match s.active_cues.get_view(instance) {
+            .Some(prev) => sat_add_u32(prev.restarts, 1u32)
+            .None => 0u32
+        }
+        let _ = s.active_cues.insert(instance.clone(), ActiveCueState {
+            cue: id.clone(), bus: move bus_name, start_id, started_sample, at, gain, pitch, playing: true, restarts,
+        })
+        s.commit_bus(move bus)
+        let o = JObj.new(); o.put("accepted", jbool(true)); o.put("startId", ju64(start_id))
+        return o.build()
+    }
+    if method == "stop" {
+        let id = jreq_str(args, "id", "audio.stop")?
+        let offset = jopt_u64_field(args, "offsetSamples", 0u64, "audio.stop")?
+        if offset >= TICK_SAMPLES { fail audio_err("audio.stop.offsetSamples outside 0..=799") }
+        let bus = CommandBus.new(s.config.mix.command_budget, s.next_start_id)
+        bus.emit_stop(id, offset.to_u32())
+        if s.active_cues.remove(id) is .Some(c) {
+            c.playing = false
+            let _ = s.active_cues.insert(id.clone(), move c)
+        }
+        if s.emitters.remove(id) is .Some(em) {
+            em.enabled = false; em.playing = false; em.active_start_id = .None
+            let _ = s.emitters.insert(id.clone(), move em)
+        }
+        s.commit_bus(move bus)
+        return accepted_json()
+    }
+    if method == "setParameter" {
+        let id = jreq_str(args, "id", "audio.setParameter")?
+        if !pe_plugin.valid_id(id) { fail audio_err("invalid parameter id ${id}") }
+        let value = jreq_f32(args, "value", "audio.setParameter")?
+        if !std.f32.is_finite(value) { fail audio_err("audio.setParameter value must be finite") }
+        let offset = jopt_u64_field(args, "offsetSamples", 0u64, "audio.setParameter")?
+        if offset >= TICK_SAMPLES { fail audio_err("audio.setParameter.offsetSamples outside 0..=799") }
+        let bus = CommandBus.new(s.config.mix.command_budget, s.next_start_id)
+        bus.emit_param(id, value, offset.to_u32())
+        let _ = s.parameters.insert(id.clone(), value)
+        s.commit_bus(move bus)
+        return accepted_json()
+    }
+    if method == "step" {
+        let score_req = ScoreStepRequest {
+            music: match jget(args, "music") { .Some(v) => jas_bool(v), .None => .None },
+            section: match jget(args, "section") { .Some(v) => jas_str(v), .None => .None },
+            quantize_beats: match jget(args, "quantizeBeats") { .Some(v) => match jas_u64(v) { .Some(u) => .Some(u.to_u32()), .None => .None }, .None => .None },
+        }
+        let changed: bool = false
+        if jget(args, "listener") is .Some(l) && l.is_object() {
+            if jget(l, "room") is .Some(rv) && jas_str(rv) is .Some(room) {
+                if !s.rooms.is_empty() && !s.rooms.contains(room) { fail audio_err("listener needs a declared room, got ${room}") }
+                if s.listener.room != room { changed = true; s.listener.room = move room }
+                s.listener_auto_room = false
+            }
+            if jget(l, "at") is .Some(av) && !av.is_null() {
+                let at = jparse_vec3(av, "audio.step.listener.at")?
+                if !valid_point3(at) { fail audio_err("audio.step.listener.at out of bounds") }
+                s.listener.at = at
+            }
+            if jget(l, "right") is .Some(rv) && !rv.is_null() {
+                let r = jparse_vec3(rv, "audio.step.listener.right")?
+                let v = pe_math.Vec3.from_array(r)
+                if !v.is_finite() || v.length() <= 1.0e-6f32 { fail audio_err("audio.step.listener.right requires non-zero vector") }
+                s.listener.right = v.normalize().to_array()
+            }
+            if jget(l, "body") is .Some(bv) && jas_str(bv) is .Some(b) { s.listener.body = .Some(move b) }
+            if jget(l, "cut") is .Some(cv) && jas_bool(cv) is .Some(c) { s.listener.cut = c }
+        }
+        if jget(args, "portals") is .Some(pv) && pv is .Object { keys: pks, values: pvs } {
+            let pn = if pks.len() < pvs.len() { pks.len() } else { pvs.len() }
+            for i in 0u64..pn {
+                let pid = pks[i]
+                let .Some(open) = jas_bool(pvs[i]) else { fail audio_err("invalid portal update for ${pid}") }
+                if !s.portals.contains(pid) { fail audio_err("unknown portal ${pid}") }
+                let was = match s.portal_open.get_view(pid) { .Some(v) => v.to_owned(), .None => !open }
+                if was != open { changed = true }
+                let _ = s.portal_open.insert(pid.clone(), open)
+                if s.portals.remove(pid) is .Some(p) { p.open = open; let _ = s.portals.insert(pid.clone(), move p) }
+            }
+        }
+        let emitter_reqs = pe_codec.SortedMap.new<EmitterStepRequest>()
+        if jget(args, "sources") is .Some(sv) && sv is .Object { keys: sks, values: svs } {
+            let sn = if sks.len() < svs.len() { sks.len() } else { svs.len() }
+            for i in 0u64..sn {
+                let sid = sks[i]
+                if !s.emitters.contains(sid) { fail audio_err("unknown source ${sid}") }
+                let obj = svs[i]
+                if !obj.is_object() { fail audio_err("source ${sid} update must be an object") }
+                let at: Option<[f32; 3]> = match jget(obj, "at") {
+                    .Some(av) => if av.is_null() { .None } else {
+                        let p = jparse_vec3(av, "source ${sid}.at")?
+                        if !valid_point3(p) { fail audio_err("source ${sid}.at out of bounds") }
+                        .Some(p)
+                    }
+                    .None => .None
+                }
+                let _ = emitter_reqs.insert(sid.clone(), EmitterStepRequest {
+                    at,
+                    room: match jget(obj, "room") { .Some(v) => jas_str(v), .None => .None },
+                    enabled: match jget(obj, "enabled") { .Some(v) => jas_bool(v), .None => .None },
+                    trigger: match jget(obj, "trigger") { .Some(v) => jas_bool(v), .None => .None },
+                    offset_samples: match jget(obj, "offsetSamples") { .Some(v) => match jas_u64(v) { .Some(u) => .Some(u.to_u32()), .None => .None }, .None => .None },
+                    cut: match jget(obj, "cut") { .Some(v) => jas_bool(v), .None => .None },
+                })
+            }
+        }
+        let bus = CommandBus.new(s.config.mix.command_budget, s.next_start_id)
+        s.execute_step(tick, scene, score_req, emitter_reqs, changed, mut bus)?
+        s.update_zones_and_env(scene, atmo_sample, water_sample, bank_dist, waterfall_sample, mut bus)
+        s.stepped_this_tick = true
+        s.commit_bus(move bus)
+        return s.status_json()
+    }
+    fail audio_err("unknown audio command audio.${method}")
+}
+
+// ============================================================================
+// Canonical `PEAU` v1 Binary Snapshot / Restore (`pe_plugin.PluginState`)
+// ============================================================================
+
+priv fn write_gate_bin(mut w: BinWriter, g: GateItem) {
+    w.push_bool(g.on); w.push_u64_le(g.sent); w.push_u64_le(g.sample)
+    w.push_u64_le(g.adjustment); w.push_bool(g.natural)
+}
+
+priv fn read_gate_bin(mut r: BinReader, data: [u8]) -> GateItem fails { AudioError } {
+    GateItem {
+        on: r.bool(data)?, sent: r.u64_le(data)?, sample: r.u64_le(data)?,
+        adjustment: r.u64_le(data)?, natural: r.bool(data)?,
+    }
+}
+
+priv fn str_map_to_json(m: pe_codec.SortedMap<str>) -> std.json.Value {
+    let o = JObj.new()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) { o.put(k.to_owned(), jstr(v.to_owned())) }
+    }
+    o.build()
+}
+
+priv fn parse_str_map(v: std.json.Value) -> pe_codec.SortedMap<str> fails { AudioError } {
+    let out = pe_codec.SortedMap.new<str>()
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let .Some(s) = jas_str(values[i]) else { fail audio_err("expected string map value") }
+                let _ = out.insert(keys[i].clone(), move s)
+            }
+        }
+        _ => fail audio_err("expected string map object")
+    }
+    out
+}
+
+impl pe_plugin.PluginState for AudioState {
+    fn snapshot(s: AudioState) -> Vec<u8> {
+        let w = BinWriter.with_capacity(2048u64)
+        // "PEAU" = 80, 69, 65, 85
+        w.push_u8(80u8); w.push_u8(69u8); w.push_u8(65u8); w.push_u8(85u8)
+        w.push_u32_le(SNAPSHOT_VERSION)
+        w.push_u32_le(s.tick)
+        w.push_u32_le(s.world_seed)
+        w.push_u64_le(s.next_start_id)
+        w.push_u32_le(s.tick_queries)
+        w.push_u64_le(s.total_queries)
+        w.push_u64_le(s.total_commands)
+        w.push_bool(s.stepped_this_tick)
+
+        // Authoritative config & topology blobs
+        w.push_json_blob(s.config.to_json())
+        let rooms_o = JObj.new()
+        for i in 0u64..s.rooms.len() {
+            if s.rooms.key_at(i) is .Some(k) && s.rooms.val_at_view(i) is .Some(v) { rooms_o.put(k.to_owned(), v.to_json()) }
+        }
+        w.push_json_blob(rooms_o.build())
+        let portals_o = JObj.new()
+        for i in 0u64..s.portals.len() {
+            if s.portals.key_at(i) is .Some(k) && s.portals.val_at_view(i) is .Some(v) { portals_o.put(k.to_owned(), v.to_json()) }
+        }
+        w.push_json_blob(portals_o.build())
+        let barriers_o = JObj.new()
+        for i in 0u64..s.barriers.len() {
+            if s.barriers.key_at(i) is .Some(k) && s.barriers.val_at_view(i) is .Some(v) { barriers_o.put(k.to_owned(), v.to_json()) }
+        }
+        w.push_json_blob(barriers_o.build())
+        let zones_l = Vec.with_capacity<std.json.Value>(s.zones.len())
+        for i in 0u64..s.zones.len() { zones_l.push(s.zones[i].to_json()) }
+        w.push_json_blob(jlist(move zones_l))
+        w.push_json_blob(str_map_to_json(s.zone_entities))
+        w.push_json_blob(str_map_to_json(s.portal_entities))
+
+        // Listener
+        w.push_bool(s.listener_auto_room)
+        w.push_opt_str(match s.listener.entity { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_str(s.listener.room)
+        w.push_f32x3_le(s.listener.at)
+        w.push_f32x3_le(s.listener.right)
+        w.push_f32x3_le(s.listener.offset)
+        w.push_opt_str(match s.listener.body { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_bool(s.listener.cut)
+
+        // Score runtime
+        match s.score {
+            .None => w.push_bool(false)
+            .Some(sc) => {
+                w.push_bool(true)
+                w.push_str(sc.current); w.push_bool(sc.wanted); w.push_bool(sc.playing); w.push_u64_le(sc.anchor)
+                match sc.pending {
+                    .None => w.push_bool(false)
+                    .Some(p) => { w.push_bool(true); w.push_str(p.section); w.push_u64_le(p.beat); w.push_u64_le(p.sample) }
+                }
+                match sc.last {
+                    .None => w.push_bool(false)
+                    .Some(l) => { w.push_bool(true); w.push_str(l.from); w.push_str(l.to); w.push_u64_le(l.beat); w.push_u64_le(l.sample); w.push_u64_le(l.end) }
+                }
+                w.push_u32_le(sc.changes); w.push_u32_le(sc.starts); w.push_u32_le(sc.active_voices)
+                w.push_u64_le(sc.beat); w.push_u64_le(sc.bar); w.push_u32_le(sc.beat_in_bar)
+            }
+        }
+
+        // Portal open states
+        w.push_u32_le(s.portal_open.len().to_u32())
+        for i in 0u64..s.portal_open.len() {
+            if s.portal_open.key_at(i) is .Some(k) && s.portal_open.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_bool(v.clone())
+            }
+        }
+
+        // Emitters
+        w.push_u32_le(s.emitters.len().to_u32())
+        for i in 0u64..s.emitters.len() {
+            if s.emitters.key_at(i) is .Some(id) && s.emitters.val_at_view(i) is .Some(em) {
+                w.push_str(id.to_owned()); w.push_str(em.voice)
+                w.push_opt_str(match em.entity { .Some(v) => .Some(v.clone()), .None => .None })
+                w.push_opt_str(match em.body { .Some(v) => .Some(v.clone()), .None => .None })
+                w.push_str(em.room); w.push_f32x3_le(em.at); w.push_str(em.bus)
+                w.push_bool(em.initial_enabled); w.push_bool(em.enabled); w.push_bool(em.playing)
+                w.push_opt_u64(em.pulse); w.push_f32_le(em.radius); w.push_f32_le(em.range)
+                w.push_f32_le(em.reference); w.push_f32_le(em.gain)
+                match em.doppler_cfg {
+                    .None => w.push_bool(false)
+                    .Some(dc) => { w.push_bool(true); w.push_f64_le(dc.max_ratio); w.push_f32_le(dc.smooth_ms) }
+                }
+                w.push_u32_le(em.next_probe); w.push_opt_u64(em.end_sample)
+                w.push_u32_le(em.queue.len().to_u32())
+                for qi in 0u64..em.queue.len() { write_gate_bin(mut w, em.queue[qi]) }
+                match em.last {
+                    .None => w.push_bool(false)
+                    .Some(g) => { w.push_bool(true); write_gate_bin(mut w, g) }
+                }
+                w.push_u32_le(em.total); w.push_opt_u64(em.active_start_id)
+                w.push_u32_le(em.controls.len().to_u32())
+                for ci in 0u64..em.controls.len() {
+                    if em.controls.key_at(ci) is .Some(ck) && em.controls.val_at_view(ci) is .Some(cv) {
+                        w.push_str(ck.to_owned()); w.push_f32_le(cv.clone())
+                    }
+                }
+                match em.facts {
+                    .None => w.push_bool(false)
+                    .Some(f) => {
+                        w.push_bool(true)
+                        w.push_u32_le(f.hits.len().to_u32())
+                        for hi in 0u64..f.hits.len() { w.push_str(f.hits[hi]) }
+                        w.push_u32_le(f.queries); w.push_bool(f.hit_limit)
+                        w.push_f32_le(f.direct_metres); w.push_f32_le(f.metres); w.push_f32_le(f.obstruction)
+                        w.push_u32_le(f.path.len().to_u32())
+                        for pi in 0u64..f.path.len() { w.push_str(f.path[pi]) }
+                        w.push_u64_le(f.delay_samples)
+                        w.push_u32_le(f.controls.len().to_u32())
+                        for ci in 0u64..f.controls.len() {
+                            if f.controls.key_at(ci) is .Some(ck) && f.controls.val_at_view(ci) is .Some(cv) {
+                                w.push_str(ck.to_owned()); w.push_f32_le(cv.clone())
+                            }
+                        }
+                    }
+                }
+                match em.doppler {
+                    .None => w.push_bool(false)
+                    .Some(d) => {
+                        w.push_bool(true); w.push_u32_le(d.tick); w.push_f32x3_le(d.at); w.push_f32x3_le(d.ear)
+                        w.push_f64_le(d.ratio); w.push_bool(d.limited); w.push_bool(d.deferred); w.push_str(d.reason)
+                        w.push_opt_f64(d.source_away_mps); w.push_opt_f64(d.listener_toward_mps); w.push_opt_f64(d.unclamped)
+                    }
+                }
+            }
+        }
+
+        // Parameters
+        w.push_u32_le(s.parameters.len().to_u32())
+        for i in 0u64..s.parameters.len() {
+            if s.parameters.key_at(i) is .Some(k) && s.parameters.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_f32_le(v.clone())
+            }
+        }
+
+        // Active cues
+        w.push_u32_le(s.active_cues.len().to_u32())
+        for i in 0u64..s.active_cues.len() {
+            if s.active_cues.key_at(i) is .Some(id) && s.active_cues.val_at_view(i) is .Some(c) {
+                w.push_str(id.to_owned()); w.push_str(c.cue); w.push_str(c.bus)
+                w.push_u64_le(c.start_id); w.push_u64_le(c.started_sample)
+                match c.at {
+                    .None => w.push_bool(false)
+                    .Some(p) => { w.push_bool(true); w.push_f32x3_le(p) }
+                }
+                w.push_f32_le(c.gain); w.push_f32_le(c.pitch); w.push_bool(c.playing); w.push_u32_le(c.restarts)
+            }
+        }
+
+        // Last zone eval
+        w.push_opt_str(match s.last_zone_eval.active_zone { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_opt_str(match s.last_zone_eval.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None })
+        w.push_f32_le(s.last_zone_eval.peak_send)
+        w.push_opt_f32(s.last_zone_eval.lowpass_hz)
+        w.push_u32_le(s.last_zone_eval.sends.len().to_u32())
+        for i in 0u64..s.last_zone_eval.sends.len() {
+            if s.last_zone_eval.sends.key_at(i) is .Some(k) && s.last_zone_eval.sends.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_f32_le(v.clone())
+            }
+        }
+
+        // Environment
+        let e = s.environment
+        w.push_f32_le(e.wind_speed); w.push_f32_le(e.wind_norm); w.push_f32_le(e.rain); w.push_f32_le(e.snow)
+        w.push_f32_le(e.wetness); w.push_f32_le(e.fog); w.push_bool(e.submerged); w.push_f32_le(e.submersion_depth)
+        w.push_f32_le(e.water_proximity); w.push_f32_le(e.water_speed); w.push_f32_le(e.water_foam)
+        w.push_f32_le(e.waterfall_proximity); w.push_f32_le(e.underwater_cutoff_hz); w.push_f32_le(e.underwater_gain)
+        w.push_u32_le(e.soundscape_gains.len().to_u32())
+        for i in 0u64..e.soundscape_gains.len() {
+            if e.soundscape_gains.key_at(i) is .Some(k) && e.soundscape_gains.val_at_view(i) is .Some(v) {
+                w.push_str(k.to_owned()); w.push_f32_le(v.clone())
+            }
+        }
+
+        // Last commands
+        let cmds_l = Vec.with_capacity<std.json.Value>(s.last_commands.len())
+        for i in 0u64..s.last_commands.len() { cmds_l.push(s.last_commands[i].to_json()) }
+        w.push_json_blob(jlist(move cmds_l))
+        move w.data
+    }
+
+    fn restore(mut s: AudioState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        AudioState.restore_inner(mut s, bytes) catch {
+            AudioError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+    }
+}
+
+priv fn AudioState.restore_inner(mut s: AudioState, bytes: [u8]) fails { AudioError } {
+    let r = BinReader.new()
+    let magic = r.take_slice(bytes, 4u64)?
+    if !(magic[0u64] == 80u8 && magic[1u64] == 69u8 && magic[2u64] == 65u8 && magic[3u64] == 85u8) {
+        fail audio_err("invalid pe-audio snapshot magic")
+    }
+    let version = r.u32_le(bytes)?
+    if version != SNAPSHOT_VERSION { fail audio_err("unsupported pe-audio snapshot version ${version}") }
+    let tick = r.u32_le(bytes)?
+    let world_seed = r.u32_le(bytes)?
+    let next_start_id = r.u64_le(bytes)?
+    let tick_queries = r.u32_le(bytes)?
+    let total_queries = r.u64_le(bytes)?
+    let total_commands = r.u64_le(bytes)?
+    let stepped_this_tick = r.bool(bytes)?
+
+    let config = AudioPluginConfig.from_value(r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)?)?
+    config.validate()?
+
+    let rooms = pe_codec.SortedMap.new<RoomConfig>()
+    if r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n { let _ = rooms.insert(keys[i].clone(), RoomConfig.parse(values[i])?) }
+    }
+    let portals = pe_codec.SortedMap.new<PortalConfig>()
+    if r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n { let _ = portals.insert(keys[i].clone(), PortalConfig.parse(values[i])?) }
+    }
+    let barriers = pe_codec.SortedMap.new<BarrierMaterial>()
+    if r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n { let _ = barriers.insert(keys[i].clone(), BarrierMaterial.parse(values[i])?) }
+    }
+    let zones = Vec.new<AcousticZoneConfig>()
+    if r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? is .List { items } {
+        for i in 0u64..items.len() { zones.push(AcousticZoneConfig.parse(items[i])?) }
+    }
+    let zone_entities = parse_str_map(r.json_blob(bytes, 4u64 * 1024u64 * 1024u64)?)?
+    let portal_entities = parse_str_map(r.json_blob(bytes, 4u64 * 1024u64 * 1024u64)?)?
+
+    let listener_auto_room = r.bool(bytes)?
+    let listener = ListenerState {
+        entity: r.opt_str(bytes, 128u64)?,
+        room: r.string(bytes, 128u64)?,
+        at: r.f32x3_le(bytes)?,
+        right: r.f32x3_le(bytes)?,
+        offset: r.f32x3_le(bytes)?,
+        body: r.opt_str(bytes, 128u64)?,
+        cut: r.bool(bytes)?,
+    }
+
+    let score: Option<ScoreRuntime> = if r.bool(bytes)? {
+        let current = r.string(bytes, 128u64)?
+        let wanted = r.bool(bytes)?
+        let playing = r.bool(bytes)?
+        let anchor = r.u64_le(bytes)?
+        let pending: Option<PendingTransition> = if r.bool(bytes)? {
+            .Some(PendingTransition { section: r.string(bytes, 128u64)?, beat: r.u64_le(bytes)?, sample: r.u64_le(bytes)? })
+        } else { .None }
+        let last: Option<CompletedTransition> = if r.bool(bytes)? {
+            .Some(CompletedTransition { from: r.string(bytes, 128u64)?, to: r.string(bytes, 128u64)?, beat: r.u64_le(bytes)?, sample: r.u64_le(bytes)?, end: r.u64_le(bytes)? })
+        } else { .None }
+        .Some(ScoreRuntime {
+            current: move current, wanted, playing, anchor, pending: move pending, last: move last,
+            changes: r.u32_le(bytes)?, starts: r.u32_le(bytes)?, active_voices: r.u32_le(bytes)?,
+            beat: r.u64_le(bytes)?, bar: r.u64_le(bytes)?, beat_in_bar: r.u32_le(bytes)?,
+        })
+    } else { .None }
+
+    let portal_count = r.u32_le(bytes)?.to_u64()
+    if portal_count > MAX_PORTALS { fail audio_err("portal_open count exceeds limit") }
+    let portal_open = pe_codec.SortedMap.with_capacity<bool>(portal_count)
+    for _ in 0u64..portal_count {
+        let k = r.string(bytes, 128u64)?
+        let v = r.bool(bytes)?
+        let _ = portal_open.insert(move k, v)
+    }
+
+    let emitter_count = r.u32_le(bytes)?.to_u64()
+    if emitter_count > MAX_EMITTERS { fail audio_err("emitter count exceeds limit") }
+    let emitters = pe_codec.SortedMap.with_capacity<EmitterRuntime>(emitter_count)
+    for _ in 0u64..emitter_count {
+        let id = r.string(bytes, 128u64)?
+        let voice = r.string(bytes, 128u64)?
+        let entity = r.opt_str(bytes, 128u64)?
+        let body = r.opt_str(bytes, 128u64)?
+        let room = r.string(bytes, 128u64)?
+        let at = r.f32x3_le(bytes)?
+        let bus = r.string(bytes, 32u64)?
+        let initial_enabled = r.bool(bytes)?
+        let enabled = r.bool(bytes)?
+        let playing = r.bool(bytes)?
+        let pulse = r.opt_u64(bytes)?
+        let radius = r.f32_le(bytes)?
+        let range = r.f32_le(bytes)?
+        let reference = r.f32_le(bytes)?
+        let gain = r.f32_le(bytes)?
+        let doppler_cfg: Option<DopplerConfig> = if r.bool(bytes)? {
+            .Some(DopplerConfig { max_ratio: r.f64_le(bytes)?, smooth_ms: r.f32_le(bytes)? })
+        } else { .None }
+        let next_probe = r.u32_le(bytes)?
+        let end_sample = r.opt_u64(bytes)?
+        let q_len = r.u32_le(bytes)?.to_u64()
+        if q_len > MAX_QUEUE_PER_EMITTER { fail audio_err("emitter queue exceeds limit") }
+        let queue = Vec.with_capacity<GateItem>(q_len)
+        for _ in 0u64..q_len { queue.push(read_gate_bin(mut r, bytes)?) }
+        let last: Option<GateItem> = if r.bool(bytes)? { .Some(read_gate_bin(mut r, bytes)?) } else { .None }
+        let total = r.u32_le(bytes)?
+        let active_start_id = r.opt_u64(bytes)?
+        let ctrl_len = r.u32_le(bytes)?.to_u64()
+        if ctrl_len > 1024u64 { fail audio_err("emitter controls exceed limit") }
+        let controls = pe_codec.SortedMap.with_capacity<f32>(ctrl_len)
+        for _ in 0u64..ctrl_len {
+            let ck = r.string(bytes, 64u64)?
+            let cv = r.f32_le(bytes)?
+            let _ = controls.insert(move ck, cv)
+        }
+        let facts: Option<ProbeFacts> = if r.bool(bytes)? {
+            let h_len = r.u32_le(bytes)?.to_u64()
+            if h_len > 1024u64 { fail audio_err("probe hits exceed limit") }
+            let hits = Vec.with_capacity<str>(h_len)
+            for _ in 0u64..h_len { hits.push(r.string(bytes, 128u64)?) }
+            let queries = r.u32_le(bytes)?
+            let hit_limit = r.bool(bytes)?
+            let direct_metres = r.f32_le(bytes)?
+            let metres = r.f32_le(bytes)?
+            let obstruction = r.f32_le(bytes)?
+            let p_len = r.u32_le(bytes)?.to_u64()
+            if p_len > 64u64 { fail audio_err("probe path exceeds limit") }
+            let path = Vec.with_capacity<str>(p_len)
+            for _ in 0u64..p_len { path.push(r.string(bytes, 128u64)?) }
+            let delay_samples = r.u64_le(bytes)?
+            let fc_len = r.u32_le(bytes)?.to_u64()
+            if fc_len > 1024u64 { fail audio_err("probe controls exceed limit") }
+            let f_controls = pe_codec.SortedMap.with_capacity<f32>(fc_len)
+            for _ in 0u64..fc_len {
+                let ck = r.string(bytes, 64u64)?
+                let cv = r.f32_le(bytes)?
+                let _ = f_controls.insert(move ck, cv)
+            }
+            .Some(ProbeFacts { hits: move hits, queries, hit_limit, direct_metres, metres, obstruction, path: move path, delay_samples, controls: move f_controls })
+        } else { .None }
+        let doppler: Option<DopplerState> = if r.bool(bytes)? {
+            .Some(DopplerState {
+                tick: r.u32_le(bytes)?, at: r.f32x3_le(bytes)?, ear: r.f32x3_le(bytes)?,
+                ratio: r.f64_le(bytes)?, limited: r.bool(bytes)?, deferred: r.bool(bytes)?,
+                reason: r.string(bytes, 32u64)?, source_away_mps: r.opt_f64(bytes)?,
+                listener_toward_mps: r.opt_f64(bytes)?, unclamped: r.opt_f64(bytes)?,
+            })
+        } else { .None }
+        let _ = emitters.insert(id.clone(), EmitterRuntime {
+            id: move id, voice: move voice, entity: move entity, body: move body, room: move room,
+            at, bus: move bus, initial_enabled, enabled, playing, pulse, radius, range, reference, gain,
+            doppler_cfg, next_probe, end_sample, queue: move queue, last, total, active_start_id,
+            controls: move controls, facts: move facts, doppler: move doppler,
+        })
+    }
+
+    let param_len = r.u32_le(bytes)?.to_u64()
+    if param_len > 65_536u64 { fail audio_err("parameters exceed limit") }
+    let parameters = pe_codec.SortedMap.with_capacity<f32>(param_len)
+    for _ in 0u64..param_len {
+        let k = r.string(bytes, 128u64)?
+        let v = r.f32_le(bytes)?
+        let _ = parameters.insert(move k, v)
+    }
+
+    let cue_len = r.u32_le(bytes)?.to_u64()
+    if cue_len > 65_536u64 { fail audio_err("active cues exceed limit") }
+    let active_cues = pe_codec.SortedMap.with_capacity<ActiveCueState>(cue_len)
+    for _ in 0u64..cue_len {
+        let id = r.string(bytes, 128u64)?
+        let cue = r.string(bytes, 128u64)?
+        let bus = r.string(bytes, 32u64)?
+        let start_id = r.u64_le(bytes)?
+        let started_sample = r.u64_le(bytes)?
+        let at: Option<[f32; 3]> = if r.bool(bytes)? { .Some(r.f32x3_le(bytes)?) } else { .None }
+        let gain = r.f32_le(bytes)?
+        let pitch = r.f32_le(bytes)?
+        let playing = r.bool(bytes)?
+        let restarts = r.u32_le(bytes)?
+        let _ = active_cues.insert(move id, ActiveCueState { cue: move cue, bus: move bus, start_id, started_sample, at, gain, pitch, playing, restarts })
+    }
+
+    let active_zone = r.opt_str(bytes, 128u64)?
+    let active_soundscape = r.opt_str(bytes, 128u64)?
+    let peak_send = r.f32_le(bytes)?
+    let lowpass_hz = r.opt_f32(bytes)?
+    let send_len = r.u32_le(bytes)?.to_u64()
+    if send_len > MAX_ZONES * 2u64 { fail audio_err("zone sends exceed limit") }
+    let sends = pe_codec.SortedMap.with_capacity<f32>(send_len)
+    for _ in 0u64..send_len {
+        let k = r.string(bytes, 128u64)?
+        let v = r.f32_le(bytes)?
+        let _ = sends.insert(move k, v)
+    }
+    let last_zone_eval = ZoneEvaluation { active_zone: move active_zone, active_soundscape: move active_soundscape, peak_send, lowpass_hz, sends: move sends }
+
+    let wind_speed = r.f32_le(bytes)?
+    let wind_norm = r.f32_le(bytes)?
+    let rain = r.f32_le(bytes)?
+    let snow = r.f32_le(bytes)?
+    let wetness = r.f32_le(bytes)?
+    let fog = r.f32_le(bytes)?
+    let submerged = r.bool(bytes)?
+    let submersion_depth = r.f32_le(bytes)?
+    let water_proximity = r.f32_le(bytes)?
+    let water_speed = r.f32_le(bytes)?
+    let water_foam = r.f32_le(bytes)?
+    let waterfall_proximity = r.f32_le(bytes)?
+    let underwater_cutoff_hz = r.f32_le(bytes)?
+    let underwater_gain = r.f32_le(bytes)?
+    let sc_len = r.u32_le(bytes)?.to_u64()
+    if sc_len > MAX_SOUNDSCAPES { fail audio_err("soundscape gains exceed limit") }
+    let soundscape_gains = pe_codec.SortedMap.with_capacity<f32>(sc_len)
+    for _ in 0u64..sc_len {
+        let k = r.string(bytes, 128u64)?
+        let v = r.f32_le(bytes)?
+        let _ = soundscape_gains.insert(move k, v)
+    }
+    let environment = EnvironmentAudio {
+        wind_speed, wind_norm, rain, snow, wetness, fog, submerged, submersion_depth,
+        water_proximity, water_speed, water_foam, waterfall_proximity,
+        underwater_cutoff_hz, underwater_gain, soundscape_gains: move soundscape_gains,
+    }
+
+    let last_commands = Vec.new<AudioCommand>()
+    if r.json_blob(bytes, 16u64 * 1024u64 * 1024u64)? is .List { items } {
+        for i in 0u64..items.len() { last_commands.push(AudioCommand.parse(items[i])?) }
+    }
+    if r.pos != bytes.len() { fail audio_err("trailing bytes in pe-audio snapshot") }
+
+    s = AudioState {
+        tick, world_seed, next_start_id, config: move config, listener: move listener,
+        listener_auto_room, score: move score, rooms: move rooms, portals: move portals,
+        portal_open: move portal_open, barriers: move barriers, emitters: move emitters,
+        zones: move zones, zone_entities: move zone_entities, portal_entities: move portal_entities,
+        parameters: move parameters, active_cues: move active_cues, last_zone_eval: move last_zone_eval,
+        environment: move environment, last_commands: move last_commands, tick_queries, total_queries,
+        total_commands, stepped_this_tick,
+        routes: Routes.empty(),
+        compiled_rooms: pe_codec.SortedMap.new<CompiledRoom>(),
+        ir_presets: Vec.new<str>(), has_algo: true,
+        anchor: AudioWorldAnchor.zero(),
+    }
+    s.rebuild_derived()
+    s.sync_anchor()
+}
+
+// ============================================================================
+// `pe_plugin.SimPlugin<AudioState>` & Zero-GPU `pe_plugin.RenderPlugin`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AudioSimPlugin {}
+
+impl pe_plugin.SimPlugin<AudioState> for AudioSimPlugin {
+    fn id(_p: AudioSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(AUDIO_PLUGIN_ID)
+    }
+
+    fn dependencies(_p: AudioSimPlugin) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: AudioSimPlugin) -> Vec<str> {
+        let deps = Vec.with_capacity<str>(2u64)
+        deps.push("atmosphere")
+        deps.push("ocean")
+        deps
+    }
+
+    fn init(_p: AudioSimPlugin, seed: u32, config_json: str) -> AudioState fails { pe_plugin.PluginError } {
+        let val = if config_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            jparse_str(config_json) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        let cfg = AudioPluginConfig.from_value(val) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        AudioState.from_project(AudioProject.blank(), move cfg, seed) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: AudioSimPlugin, mut state: AudioState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.pre_physics_tick(ctx.tick)
+    }
+
+    fn post_physics(_p: AudioSimPlugin, mut state: AudioState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.post_physics_tick(ctx.tick, AudioScene.empty(), .None, .None, .None, .None) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn carry(_p: AudioSimPlugin, prev: AudioState, mut next: AudioState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        if prev.next_start_id > next.next_start_id { next.next_start_id = prev.next_start_id }
+        if prev.config.music is .Some(om) && next.config.music is .Some(nm) && MusicConfig.eq_music(om, nm) {
+            next.score = match prev.score { .Some(sc) => .Some(sc.clone_s()), .None => .None }
+        }
+        let params = pe_codec.SortedMap.with_capacity<f32>(prev.parameters.len())
+        for i in 0u64..prev.parameters.len() {
+            if prev.parameters.key_at(i) is .Some(k) && prev.parameters.val_at_view(i) is .Some(v) {
+                let _ = params.insert(k.to_owned(), v.to_owned())
+            }
+        }
+        next.parameters = move params
+        for i in 0u64..info.carried_entities.len() {
+            let id = info.carried_entities[i]
+            if prev.emitters.get_view(id) is .Some(em) {
+                if next.emitters.len() < MAX_EMITTERS || next.emitters.contains(id) {
+                    let cloned = em.clone_rt()
+                    cloned.queue.clear()
+                    cloned.facts = .None
+                    cloned.doppler = .None
+                    let _ = next.emitters.insert(id.clone(), move cloned)
+                }
+            }
+        }
+        next.last_commands.clear()
+        next.tick_queries = 0u32
+        next.rebuild_derived()
+        next.sync_anchor()
+    }
+
+    fn shift_frame(_p: AudioSimPlugin, mut state: AudioState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift(delta.to_array())
+    }
+}
+
+/// Zero-GPU-allocation `RenderPluginInstance` for `pe-audio` (`render.rs`).
+@derive(Copy, Eq, Show)
+pub struct AudioRenderInstance {}
+
+pub fn AudioRenderInstance.report_json(_r: AudioRenderInstance) -> std.json.Value {
+    let o = JObj.new(); o.put("gpuBytes", ju32(0u32)); o.put("passes", ju32(0u32)); o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<AudioState, AudioRenderInstance> for AudioRenderPlugin {
+    fn id(_p: AudioRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(AUDIO_PLUGIN_ID)
+    }
+
+    fn stages(_p: AudioRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        Vec.new<pe_plugin.RenderStage>()
+    }
+
+    fn create(_p: AudioRenderPlugin, mut _device: pe_gpu_abi.GpuDevice) -> AudioRenderInstance fails { pe_plugin.PluginError } {
+        AudioRenderInstance {}
+    }
+
+    fn prepare(_p: AudioRenderPlugin, mut _inst: AudioRenderInstance, mut _device: pe_gpu_abi.GpuDevice, _sim: AudioState, _frame: pe_plugin.FrameView) fails { pe_plugin.PluginError } {}
+
+    fn encode(_p: AudioRenderPlugin, mut _inst: AudioRenderInstance, _stage: pe_plugin.RenderStage, mut _enc: pe_gpu_abi.CommandEncoder, _ctx: pe_plugin.RenderPassCtx) fails { pe_plugin.PluginError } {}
+}

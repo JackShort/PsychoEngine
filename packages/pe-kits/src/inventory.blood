@@ -1,0 +1,1120 @@
+/// Tier 2 Kit: `inventory` (`1.0.0`) — Item stacks, max-stack/weight/slot limits,
+/// equipment slots, crafting recipes, atomic transfer/swap/drop/consume, player reach
+/// guards, and save/restore integration (`kits/inventory/{rules,example}.psy`, `example.json`).
+namespace pe_kits
+
+pub const INV_VERSION: u32 = 1u32
+pub const INV_MAX_ITEMS: u64 = 4096u64
+pub const INV_MAX_HOLDERS: u64 = 1024u64
+pub const INV_MAX_SLOTS: i64 = 4096i64
+pub const INV_MAX_EQUIP: u64 = 64u64
+pub const INV_MAX_TAGS: u64 = 64u64
+pub const INV_MAX_STACK: i64 = 100_000_000i64
+pub const INV_MAX_WEIGHT: i64 = 100_000_000i64
+
+/// Venom `@component` summarizing one holder's slot & weight load.
+@component
+@derive(Eq, Show)
+pub struct InventoryHolderMeta {
+    pub holder_id: str
+    pub slots_used: u32
+    pub slots_limit: u32
+    pub weight_used: i64
+    pub weight_limit: i64
+}
+
+/// Venom `@state` canonical header summarizing an entire `InventoryState`.
+@state
+@derive(Copy, Eq, Show)
+pub struct InventoryStateHeader {
+    pub version: u32
+    pub holder_count: u32
+    pub total_items: i64
+    pub total_weight: i64
+}
+
+/// Item definition in an inventory catalog.
+pub struct ItemDef {
+    pub stack: i64
+    pub weight: i64
+    pub tags: Vec<str>
+}
+
+pub fn ItemDef.new(stack: i64, weight: i64, move tags: Vec<str>) -> ItemDef {
+    ItemDef { stack, weight, tags: move tags }
+}
+
+pub fn ItemDef.clone_def(d: ItemDef) -> ItemDef {
+    ItemDef { stack: d.stack, weight: d.weight, tags: vec_str_clone(d.tags.view_of()) }
+}
+
+/// Holder definition in an inventory catalog.
+pub struct HolderDef {
+    pub slots: i64
+    pub weight: i64 // 0 means unlimited
+    pub equip: pe_codec.SortedMap<Vec<str>>
+    pub start: pe_codec.SortedMap<i64>
+    pub worn: pe_codec.SortedMap<str>
+}
+
+pub fn HolderDef.new(slots: i64, weight: i64) -> HolderDef {
+    HolderDef {
+        slots
+        weight
+        equip: pe_codec.SortedMap.new<Vec<str>>()
+        start: pe_codec.SortedMap.new<i64>()
+        worn: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn HolderDef.clone_def(h: HolderDef) -> HolderDef {
+    let eq = pe_codec.SortedMap.with_capacity<Vec<str>>(h.equip.len())
+    for i in 0u64..h.equip.len() {
+        let k = match h.equip.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let tags = match h.equip.val_at_view(i) { .Some(tv) => vec_str_clone(tv.view_of()), .None => Vec.new<str>() }
+        let _ = eq.insert(move k, move tags)
+    }
+    HolderDef {
+        slots: h.slots
+        weight: h.weight
+        equip: move eq
+        start: map_clone_i64(h.start)
+        worn: map_clone_str(h.worn)
+    }
+}
+
+/// Validated inventory catalog (`version`, `items`, `holders`).
+pub struct InventoryCatalog {
+    pub version: u32
+    pub items: pe_codec.SortedMap<ItemDef>
+    pub holders: pe_codec.SortedMap<HolderDef>
+}
+
+pub fn InventoryCatalog.new() -> InventoryCatalog {
+    InventoryCatalog {
+        version: INV_VERSION
+        items: pe_codec.SortedMap.new<ItemDef>()
+        holders: pe_codec.SortedMap.new<HolderDef>()
+    }
+}
+
+pub fn InventoryCatalog.clone_cat(b: InventoryCatalog) -> InventoryCatalog {
+    let items = pe_codec.SortedMap.with_capacity<ItemDef>(b.items.len())
+    for i in 0u64..b.items.len() {
+        let k = match b.items.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if b.items.val_at_view(i) is .Some(v) { let _ = items.insert(move k, v.clone_def()) }
+    }
+    let holders = pe_codec.SortedMap.with_capacity<HolderDef>(b.holders.len())
+    for i in 0u64..b.holders.len() {
+        let k = match b.holders.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if b.holders.val_at_view(i) is .Some(v) { let _ = holders.insert(move k, v.clone_def()) }
+    }
+    InventoryCatalog { version: b.version, items: move items, holders: move holders }
+}
+
+/// One occupied stack slot inside a holder.
+@derive(Eq, Show)
+pub struct ItemStack {
+    pub item: str
+    pub count: i64
+}
+
+pub fn ItemStack.clone_stack(s: ItemStack) -> ItemStack {
+    ItemStack { item: s.item.clone(), count: s.count }
+}
+
+/// Per-holder runtime inventory state (`stacks` + `equip` slot map).
+pub struct HolderState {
+    pub stacks: Vec<ItemStack>
+    pub equip: pe_codec.SortedMap<str>
+}
+
+pub fn HolderState.clone_holder(h: HolderState) -> HolderState {
+    let st = Vec.with_capacity<ItemStack>(h.stacks.len())
+    for i in 0u64..h.stacks.len() { st.push(h.stacks[i].clone_stack()) }
+    HolderState { stacks: move st, equip: map_clone_str(h.equip) }
+}
+
+/// Complete caller-owned inventory state (`version` + sorted `holders`).
+pub struct InventoryState {
+    pub version: u32
+    pub holders: pe_codec.SortedMap<HolderState>
+}
+
+pub fn InventoryState.clone_state(s: InventoryState) -> InventoryState {
+    let hs = pe_codec.SortedMap.with_capacity<HolderState>(s.holders.len())
+    for i in 0u64..s.holders.len() {
+        let k = match s.holders.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if s.holders.val_at_view(i) is .Some(v) { let _ = hs.insert(move k, v.clone_holder()) }
+    }
+    InventoryState { version: s.version, holders: move hs }
+}
+
+/// Atomic crafting recipe (inputs consumed and outputs granted as a single transaction).
+pub struct CraftingLine {
+    pub item: str
+    pub count: i64
+}
+
+pub struct CraftingRecipe {
+    pub id: str
+    pub inputs: Vec<CraftingLine>
+    pub outputs: Vec<CraftingLine>
+}
+
+pub enum InvCommand {
+    Add { holder: str, item: str, count: i64, partial: bool }
+    Remove { holder: str, item: str, count: i64 }
+    Transfer { from: str, to: str, item: str, count: i64 }
+    Equip { holder: str, slot: str, item: str }
+    Unequip { holder: str, slot: str }
+}
+
+pub struct InvAddReply {
+    pub holder: str
+    pub item: str
+    pub added: i64
+    pub left: i64
+    pub count: i64
+    pub events: Vec<KitEvent>
+}
+
+pub struct InvRemoveReply {
+    pub holder: str
+    pub item: str
+    pub removed: i64
+    pub count: i64
+    pub events: Vec<KitEvent>
+}
+
+pub struct InvTransferReply {
+    pub from: str
+    pub to: str
+    pub item: str
+    pub moved: i64
+    pub events: Vec<KitEvent>
+}
+
+pub struct InvEquipReply {
+    pub holder: str
+    pub slot: str
+    pub item: str
+    pub previous: str
+    pub events: Vec<KitEvent>
+}
+
+pub struct InvStackView {
+    pub item: str
+    pub count: i64
+    pub stack: i64
+    pub weight: i64
+    pub tags: Vec<str>
+}
+
+pub struct InvEquipView {
+    pub slot: str
+    pub item: str
+    pub accepts: Vec<str>
+}
+
+pub struct InvHolderView {
+    pub holder: str
+    pub slots_used: u64
+    pub slots_limit: i64
+    pub weight_used: i64
+    pub weight_limit: i64
+    pub stacks: Vec<InvStackView>
+    pub equip: Vec<InvEquipView>
+}
+
+pub struct InvRestoreReply {
+    pub state: InventoryState
+    pub events: Vec<KitEvent>
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn item_fits_slot(accepts: [str], item: ItemDef) -> bool {
+    if accepts.len() == 0u64 { return true }
+    for i in 0u64..accepts.len() {
+        if vec_str_contains(item.tags.view_of(), accepts[i]) { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn valid_tags(tags: [str]) -> bool {
+    if tags.len() > INV_MAX_TAGS { return false }
+    for i in 0u64..tags.len() {
+        if !is_valid_id(tags[i]) { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn inv_empty(book: InventoryCatalog) -> InventoryState {
+    let hs = pe_codec.SortedMap.with_capacity<HolderState>(book.holders.len())
+    for i in 0u64..book.holders.len() {
+        let id = match book.holders.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if book.holders.val_at_view(i) is .Some(h) {
+            let eq = pe_codec.SortedMap.with_capacity<str>(h.equip.len())
+            for si in 0u64..h.equip.len() {
+                let slot = match h.equip.key_at(si) { .Some(kv) => kv.to_owned(), .None => "" }
+                let worn_item = map_get_str(h.worn, slot, "")
+                let _ = eq.insert(move slot, move worn_item)
+            }
+            let _ = hs.insert(move id, HolderState { stacks: Vec.new<ItemStack>(), equip: move eq })
+        }
+    }
+    InventoryState { version: INV_VERSION, holders: move hs }
+}
+
+@deterministic
+priv fn slack_in_stacks(stacks: [ItemStack], item: str, slots: i64, stack_lim: i64) -> i64 {
+    let free_slots = slots - stacks.len().to_i64()
+    let space = if free_slots > 0i64 { free_slots * stack_lim } else { 0i64 }
+    for i in 0u64..stacks.len() {
+        if stacks[i].item == item && stacks[i].count < stack_lim {
+            space += stack_lim - stacks[i].count
+        }
+    }
+    space
+}
+
+@deterministic
+priv fn put_into_stacks(mut stacks: Vec<ItemStack>, item: str, amount: i64, stack_lim: i64) {
+    let rem = amount
+    for i in 0u64..stacks.len() {
+        if rem <= 0i64 { break }
+        if stacks[i].item != item || stacks[i].count >= stack_lim { continue }
+        let room_here = stack_lim - stacks[i].count
+        let part = if rem < room_here { rem } else { room_here }
+        stacks[i].count += part
+        rem -= part
+    }
+    while rem > 0i64 {
+        let part = if rem < stack_lim { rem } else { stack_lim }
+        stacks.push(ItemStack { item: item.clone(), count: part })
+        rem -= part
+    }
+}
+
+/// Takes from the newest stack first so that at most one stack stays partial.
+@deterministic
+priv fn take_from_stacks(mut stacks: Vec<ItemStack>, item: str, amount: i64) {
+    let rem = amount
+    let i = stacks.len()
+    while i > 0u64 && rem > 0i64 {
+        i -= 1u64
+        if stacks[i].item != item { continue }
+        let part = if rem < stacks[i].count { rem } else { stacks[i].count }
+        stacks[i].count -= part
+        rem -= part
+        if stacks[i].count == 0i64 {
+            // Remove index `i` preserving order of remaining stacks.
+            let kept = Vec.with_capacity<ItemStack>(stacks.len() - 1u64)
+            for k in 0u64..stacks.len() {
+                if k != i { kept.push(stacks[k].clone_stack()) }
+            }
+            stacks = move kept
+        }
+    }
+}
+
+@deterministic
+priv fn inv_changed_event(book: InventoryCatalog, s: InventoryState, holder: str, item: str, delta: i64) -> KitEvent {
+    let cnt = inv_count(book, s, holder, item)
+    let jb = world.JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"count\":")
+    jb.push_i64(cnt)
+    jb.push_raw(",\"delta\":")
+    jb.push_i64(delta)
+    jb.push_raw(",\"holder\":")
+    jb.push_str(holder)
+    jb.push_raw(",\"item\":")
+    jb.push_str(item)
+    jb.push_byte(125u8)
+    KitEvent.new("inventory.changed", jb.into_str())
+}
+
+priv struct EquipEventInfo {
+    holder: str
+    slot: str
+    item: str
+    previous: str
+}
+
+@deterministic
+priv fn inv_equipped_event(info: EquipEventInfo) -> KitEvent {
+    let jb = world.JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"holder\":")
+    jb.push_str(info.holder)
+    jb.push_raw(",\"item\":")
+    jb.push_str(info.item)
+    jb.push_raw(",\"previous\":")
+    jb.push_str(info.previous)
+    jb.push_raw(",\"slot\":")
+    jb.push_str(info.slot)
+    jb.push_byte(125u8)
+    KitEvent.new("inventory.equipped", jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// Public `inventory.rules` API
+// ---------------------------------------------------------------------------
+
+/// Validates an inventory catalog (items, holders, equip tags, worn items, initial fit).
+@deterministic
+pub fn inv_inspect(book: InventoryCatalog) -> InspectReport {
+    kit_charge_fuel(5u64)
+    let issues = Vec.new<KitIssue>()
+    if book.version != INV_VERSION {
+        issues.push(KitIssue.new("version", "version"))
+        return InspectReport.from_issues(move issues)
+    }
+    let n_items = book.items.len()
+    let n_holders = book.holders.len()
+    if n_items == 0u64 || n_items > INV_MAX_ITEMS { issues.push(KitIssue.new("count", "items")) }
+    if n_holders == 0u64 || n_holders > INV_MAX_HOLDERS { issues.push(KitIssue.new("count", "holders")) }
+
+    for i in 0u64..n_items {
+        let id = match book.items.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if !is_valid_id(id) { issues.push(KitIssue.new("identifier", id)) }
+        if book.items.val_at_view(i) is .Some(it) {
+            if !is_whole(it.stack) || it.stack < 1i64 || it.stack > INV_MAX_STACK
+                || !is_whole(it.weight) || it.weight > INV_MAX_WEIGHT
+            {
+                issues.push(KitIssue.new("item_bounds", id))
+            }
+            if !valid_tags(it.tags.view_of()) {
+                issues.push(KitIssue.new("tag", id))
+            }
+        }
+    }
+
+    for i in 0u64..n_holders {
+        let id = match book.holders.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if !is_valid_id(id) { issues.push(KitIssue.new("identifier", id)) }
+        if book.holders.val_at_view(i) is .Some(h) {
+            if !is_whole(h.slots) || h.slots < 1i64 || h.slots > INV_MAX_SLOTS || !is_whole(h.weight) {
+                issues.push(KitIssue.new("holder_bounds", id))
+            }
+            if h.equip.len() > INV_MAX_EQUIP {
+                issues.push(KitIssue.new("count", "${id}.equip"))
+            }
+            for si in 0u64..h.equip.len() {
+                let slot = match h.equip.key_at(si) { .Some(kv) => kv.to_owned(), .None => "" }
+                let acc_ok = match h.equip.val_at_view(si) { .Some(av) => valid_tags(av.view_of()), .None => false }
+                if !is_valid_id(slot) || !acc_ok {
+                    issues.push(KitIssue.new("equip", "${id}.${slot}"))
+                }
+            }
+            for si in 0u64..h.start.len() {
+                let item_id = match h.start.key_at(si) { .Some(kv) => kv.to_owned(), .None => "" }
+                let qty = match h.start.val_at_view(si) { .Some(v) => v.to_owned(), .None => 0i64 }
+                if !book.items.contains(item_id) {
+                    issues.push(KitIssue.new("item", "${id}.start.${item_id}"))
+                } else if !is_whole(qty) || qty <= 0i64 {
+                    issues.push(KitIssue.new("quantity", "${id}.start.${item_id}"))
+                }
+            }
+            for wi in 0u64..h.worn.len() {
+                let slot = match h.worn.key_at(wi) { .Some(kv) => kv.to_owned(), .None => "" }
+                let item_id = match h.worn.val_at_view(wi) { .Some(vv) => vv.to_owned(), .None => "" }
+                if !h.equip.contains(slot) {
+                    issues.push(KitIssue.new("slot", "${id}.worn.${slot}"))
+                } else if !book.items.contains(item_id) {
+                    issues.push(KitIssue.new("item", "${id}.worn.${slot}"))
+                } else if h.equip.get_view(slot) is .Some(acc) && book.items.get_view(item_id) is .Some(it) {
+                    if valid_tags(acc.view_of()) && !item_fits_slot(acc.view_of(), it) {
+                        issues.push(KitIssue.new("unfit", "${id}.worn.${slot}"))
+                    }
+                }
+            }
+        }
+    }
+
+    if issues.len() == 0u64 {
+        let s = inv_empty(book)
+        for i in 0u64..n_holders {
+            let id = match book.holders.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+            if book.holders.val_at_view(i) is .Some(h) {
+                for si in 0u64..h.start.len() {
+                    let item_id = match h.start.key_at(si) { .Some(kv) => kv.to_owned(), .None => "" }
+                    let qty = match h.start.val_at_view(si) { .Some(v) => v.to_owned(), .None => 0i64 }
+                    if inv_add(book, mut s, id, item_id, qty, false) is .Err(_) {
+                        issues.push(KitIssue.new("start", "${id}.start.${item_id}"))
+                    }
+                }
+            }
+        }
+        for i in 0u64..n_holders {
+            let id = match book.holders.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+            if book.holders.val_at_view(i) is .Some(h) {
+                if h.weight > 0i64 && inv_weight(book, s, id) > h.weight {
+                    issues.push(KitIssue.new("start", "${id}.worn"))
+                }
+            }
+        }
+    }
+    InspectReport.from_issues(move issues)
+}
+
+@deterministic
+pub fn inv_initial(book: InventoryCatalog) -> Result<InventoryState, KitError> {
+    let s = inv_empty(book)
+    for i in 0u64..book.holders.len() {
+        let id = match book.holders.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if book.holders.val_at_view(i) is .Some(h) {
+            for si in 0u64..h.start.len() {
+                let item_id = match h.start.key_at(si) { .Some(kv) => kv.to_owned(), .None => "" }
+                let qty = match h.start.val_at_view(si) { .Some(v) => v.to_owned(), .None => 0i64 }
+                let _ = inv_add(book, mut s, id, item_id, qty, false)?
+            }
+        }
+    }
+    .Ok(move s)
+}
+
+@deterministic
+pub fn inv_schema_json(book: InventoryCatalog) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"type\":\"object\",\"properties\":{\"holders\":{\"type\":\"object\",\"properties\":{")
+    for hi in 0u64..book.holders.len() {
+        if hi > 0u64 { jb.push_byte(44u8) }
+        let hid = match book.holders.key_at(hi) { .Some(kv) => kv.to_owned(), .None => "" }
+        jb.push_key(hid)
+        if book.holders.val_at_view(hi) is .Some(h) {
+            jb.push_raw("{\"type\":\"object\",\"properties\":{\"equip\":{\"type\":\"object\",\"properties\":{")
+            for ei in 0u64..h.equip.len() {
+                if ei > 0u64 { jb.push_byte(44u8) }
+                let slot = match h.equip.key_at(ei) { .Some(kv) => kv.to_owned(), .None => "" }
+                jb.push_key(slot)
+                jb.push_raw("{\"type\":\"string\",\"enum\":[\"\"")
+                for ii in 0u64..book.items.len() {
+                    jb.push_byte(44u8)
+                    jb.push_str(match book.items.key_at(ii) { .Some(k) => k.to_owned(), .None => "" })
+                }
+                jb.push_raw("]}")
+            }
+            jb.push_raw("}},\"stacks\":{\"type\":\"array\",\"maxItems\":")
+            jb.push_i64(h.slots)
+            jb.push_raw(",\"items\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":")
+            jb.push_i64(INV_MAX_STACK)
+            jb.push_raw("},\"item\":{\"type\":\"string\",\"enum\":[")
+            for ii in 0u64..book.items.len() {
+                if ii > 0u64 { jb.push_byte(44u8) }
+                jb.push_str(match book.items.key_at(ii) { .Some(k) => k.to_owned(), .None => "" })
+            }
+            jb.push_raw("]}},\"required\":[\"count\",\"item\"]}}},\"required\":[\"equip\",\"stacks\"]}")
+        }
+    }
+    jb.push_raw("}},\"version\":{\"type\":\"integer\",\"enum\":[1]}},\"required\":[\"holders\",\"version\"]}")
+    jb.into_str()
+}
+
+@deterministic
+priv fn inv_within(book: InventoryCatalog, s: InventoryState, holder: str) -> bool {
+    book.holders.contains(holder) && s.holders.contains(holder)
+}
+
+@deterministic
+pub fn inv_count(book: InventoryCatalog, s: InventoryState, holder: str, item: str) -> i64 {
+    if !inv_within(book, s, holder) { return 0i64 }
+    let n: i64 = 0i64
+    if s.holders.get_view(holder) is .Some(h) {
+        for i in 0u64..h.stacks.len() {
+            if h.stacks[i].item == item { n += h.stacks[i].count }
+        }
+    }
+    n
+}
+
+/// Total carried + worn weight of a holder (worn items weigh as much as carried ones).
+@deterministic
+pub fn inv_weight(book: InventoryCatalog, s: InventoryState, holder: str) -> i64 {
+    if !inv_within(book, s, holder) { return 0i64 }
+    let w: i64 = 0i64
+    if s.holders.get_view(holder) is .Some(h) {
+        for i in 0u64..h.stacks.len() {
+            if book.items.get_view(h.stacks[i].item) is .Some(it) {
+                w += h.stacks[i].count * it.weight
+            }
+        }
+        for ei in 0u64..h.equip.len() {
+            if h.equip.val_at_view(ei) is .Some(worn_id) {
+                if worn_id.len() > 0u64 {
+                    if book.items.get_view(worn_id) is .Some(it) { w += it.weight }
+                }
+            }
+        }
+    }
+    w
+}
+
+@deterministic
+priv fn inv_space(book: InventoryCatalog, s: InventoryState, holder: str, item: str) -> (i64, i64, i64) {
+    let .Some(def) = book.items.get_view(item) else { return (0i64, 0i64, 0i64) }
+    let .Some(hdef) = book.holders.get_view(holder) else { return (0i64, 0i64, 0i64) }
+    let .Some(hst) = s.holders.get_view(holder) else { return (0i64, 0i64, 0i64) }
+    let by_slots = slack_in_stacks(hst.stacks.view_of(), item, hdef.slots, def.stack)
+    let by_weight: i64 = if hdef.weight > 0i64 && def.weight > 0i64 {
+        let avail = hdef.weight - inv_weight(book, s, holder)
+        if avail <= 0i64 { 0i64 } else { avail / def.weight }
+    } else {
+        MAX_WHOLE
+    }
+    let free = if by_slots < by_weight { by_slots } else { by_weight }
+    (by_slots, by_weight, free)
+}
+
+@deterministic
+pub fn inv_room(book: InventoryCatalog, s: InventoryState, holder: str, item: str) -> i64 {
+    if !inv_within(book, s, holder) || !book.items.contains(item) { return 0i64 }
+    let (_s, _w, free) = inv_space(book, s, holder, item)
+    free
+}
+
+/// Computes total count of all items (carried stacks + worn equipment) across every holder.
+@deterministic
+pub fn inv_total_item_count(s: InventoryState) -> i64 {
+    let total: i64 = 0i64
+    for hi in 0u64..s.holders.len() {
+        if s.holders.val_at_view(hi) is .Some(h) {
+            for si in 0u64..h.stacks.len() { total += h.stacks[si].count }
+            for ei in 0u64..h.equip.len() {
+                if h.equip.val_at_view(ei) is .Some(w) {
+                    if w.len() > 0u64 { total += 1i64 }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Builds the Venom `@state` canonical summary header for an `InventoryState`.
+@deterministic
+pub fn inv_state_header(book: InventoryCatalog, s: InventoryState) -> InventoryStateHeader {
+    let tw: i64 = 0i64
+    for hi in 0u64..s.holders.len() {
+        let hid = match s.holders.key_at(hi) { .Some(kv) => kv.to_owned(), .None => "" }
+        tw += inv_weight(book, s, hid)
+    }
+    InventoryStateHeader {
+        version: s.version
+        holder_count: s.holders.len().to_u32()
+        total_items: inv_total_item_count(s)
+        total_weight: tw
+    }
+}
+
+@deterministic
+priv fn inv_known(book: InventoryCatalog, s: InventoryState, holder: str, item: str, n: i64) -> Option<KitError> {
+    if !inv_within(book, s, holder) { return .Some(KitError.new("holder", holder)) }
+    if !book.items.contains(item) { return .Some(KitError.new("item", item)) }
+    if !is_whole(n) || n <= 0i64 { return .Some(KitError.new("quantity", item)) }
+    .None
+}
+
+@deterministic
+pub fn inv_add(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    holder: str,
+    item: str,
+    n: i64,
+    partial: bool,
+) -> Result<InvAddReply, KitError> {
+    kit_charge_fuel(3u64)
+    if inv_known(book, s, holder, item, n) is .Some(e) { return .Err(move e) }
+    let (by_slots, _by_weight, free) = inv_space(book, s, holder, item)
+    let added = if partial { if n < free { n } else { free } } else { n }
+    if free < added || added <= 0i64 {
+        return .Err(KitError.new(if by_slots < n { "capacity" } else { "weight" }, item))
+    }
+    let stack_lim = match book.items.get_view(item) { .Some(it) => it.stack, .None => 1i64 }
+    let h_next = match s.holders.get_view(holder) {
+        .Some(hv) => hv.clone_holder()
+        .None => return .Err(KitError.new("holder", holder))
+    }
+    put_into_stacks(mut h_next.stacks, item, added, stack_lim)
+    let _ = s.holders.insert(holder.clone(), move h_next)
+    let ev = inv_changed_event(book, s, holder, item, added)
+    let events = Vec.new<KitEvent>()
+    events.push(move ev)
+    .Ok(InvAddReply {
+        holder: holder.clone()
+        item: item.clone()
+        added
+        left: n - added
+        count: inv_count(book, s, holder, item)
+        events: move events
+    })
+}
+
+@deterministic
+pub fn inv_remove(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    holder: str,
+    item: str,
+    n: i64,
+) -> Result<InvRemoveReply, KitError> {
+    kit_charge_fuel(3u64)
+    if inv_known(book, s, holder, item, n) is .Some(e) { return .Err(move e) }
+    if inv_count(book, s, holder, item) < n {
+        return .Err(KitError.new("insufficient", item))
+    }
+    let h_next = match s.holders.get_view(holder) {
+        .Some(hv) => hv.clone_holder()
+        .None => return .Err(KitError.new("holder", holder))
+    }
+    take_from_stacks(mut h_next.stacks, item, n)
+    let _ = s.holders.insert(holder.clone(), move h_next)
+    let ev = inv_changed_event(book, s, holder, item, -n)
+    let events = Vec.new<KitEvent>()
+    events.push(move ev)
+    .Ok(InvRemoveReply {
+        holder: holder.clone()
+        item: item.clone()
+        removed: n
+        count: inv_count(book, s, holder, item)
+        events: move events
+    })
+}
+
+/// Atomic drop/consume helper (semantic alias over `inv_remove` with explicit count).
+@deterministic
+pub fn inv_consume(book: InventoryCatalog, mut s: InventoryState, holder: str, item: str, n: i64) -> Result<InvRemoveReply, KitError> {
+    inv_remove(book, mut s, holder, item, n)
+}
+
+/// Atomic transfer between two distinct holders: both sides change or neither does.
+@deterministic
+pub fn inv_transfer(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    from: str,
+    to: str,
+    item: str,
+    n: i64,
+) -> Result<InvTransferReply, KitError> {
+    kit_charge_fuel(4u64)
+    if inv_known(book, s, from, item, n) is .Some(e) { return .Err(move e) }
+    if inv_known(book, s, to, item, n) is .Some(e) { return .Err(move e) }
+    if from == to { return .Err(KitError.new("same", from)) }
+    if inv_count(book, s, from, item) < n {
+        return .Err(KitError.new("insufficient", item))
+    }
+    let (by_slots, _by_weight, free) = inv_space(book, s, to, item)
+    if free < n {
+        return .Err(KitError.new(if by_slots < n { "capacity" } else { "weight" }, item))
+    }
+    let stack_lim = match book.items.get_view(item) { .Some(it) => it.stack, .None => 1i64 }
+    let hf = match s.holders.get_view(from) { .Some(hv) => hv.clone_holder(), .None => return .Err(KitError.new("holder", from)) }
+    let ht = match s.holders.get_view(to) { .Some(hv) => hv.clone_holder(), .None => return .Err(KitError.new("holder", to)) }
+    take_from_stacks(mut hf.stacks, item, n)
+    put_into_stacks(mut ht.stacks, item, n, stack_lim)
+    let _ = s.holders.insert(from.clone(), move hf)
+    let _ = s.holders.insert(to.clone(), move ht)
+    let events = Vec.new<KitEvent>()
+    events.push(inv_changed_event(book, s, from, item, -n))
+    events.push(inv_changed_event(book, s, to, item, n))
+    .Ok(InvTransferReply { from: from.clone(), to: to.clone(), item: item.clone(), moved: n, events: move events })
+}
+
+/// Equips one item from carried stacks into `slot`, atomically returning any previous worn item.
+@deterministic
+pub fn inv_equip(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    holder: str,
+    slot: str,
+    item: str,
+) -> Result<InvEquipReply, KitError> {
+    kit_charge_fuel(4u64)
+    if !inv_within(book, s, holder) { return .Err(KitError.new("holder", holder)) }
+    let .Some(hdef) = book.holders.get_view(holder) else { return .Err(KitError.new("holder", holder)) }
+    let .Some(accepts) = hdef.equip.get_view(slot) else { return .Err(KitError.new("slot", slot)) }
+    let .Some(idef) = book.items.get_view(item) else { return .Err(KitError.new("item", item)) }
+    if !item_fits_slot(accepts.view_of(), idef) {
+        return .Err(KitError.new("unfit", item))
+    }
+    let h_next = match s.holders.get_view(holder) {
+        .Some(hv) => hv.clone_holder()
+        .None => return .Err(KitError.new("holder", holder))
+    }
+    let previous = map_get_str(h_next.equip, slot, "")
+    if previous == item { return .Err(KitError.new("equipped", item)) }
+    if inv_count(book, s, holder, item) < 1i64 {
+        return .Err(KitError.new("insufficient", item))
+    }
+    take_from_stacks(mut h_next.stacks, item, 1i64)
+    if previous.len() > 0u64 {
+        let prev_stack = match book.items.get_view(previous) { .Some(p) => p.stack, .None => 1i64 }
+        if slack_in_stacks(h_next.stacks.view_of(), previous, hdef.slots, prev_stack) < 1i64 {
+            return .Err(KitError.new("capacity", previous))
+        }
+        put_into_stacks(mut h_next.stacks, previous, 1i64, prev_stack)
+    }
+    let _ = h_next.equip.insert(slot.clone(), item.clone())
+    let _ = s.holders.insert(holder.clone(), move h_next)
+    let events = Vec.new<KitEvent>()
+    events.push(inv_equipped_event(EquipEventInfo { holder: holder.clone(), slot: slot.clone(), item: item.clone(), previous: previous.clone() }))
+    events.push(inv_changed_event(book, s, holder, item, -1i64))
+    if previous.len() > 0u64 {
+        events.push(inv_changed_event(book, s, holder, previous, 1i64))
+    }
+    .Ok(InvEquipReply { holder: holder.clone(), slot: slot.clone(), item: item.clone(), previous, events: move events })
+}
+
+/// Unequips an item from `slot` back into carried stacks (refuses if pack has no slot capacity).
+@deterministic
+pub fn inv_unequip(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    holder: str,
+    slot: str,
+) -> Result<InvEquipReply, KitError> {
+    kit_charge_fuel(3u64)
+    if !inv_within(book, s, holder) { return .Err(KitError.new("holder", holder)) }
+    let .Some(hdef) = book.holders.get_view(holder) else { return .Err(KitError.new("holder", holder)) }
+    if !hdef.equip.contains(slot) { return .Err(KitError.new("slot", slot)) }
+    let h_next = match s.holders.get_view(holder) {
+        .Some(hv) => hv.clone_holder()
+        .None => return .Err(KitError.new("holder", holder))
+    }
+    let previous = map_get_str(h_next.equip, slot, "")
+    if previous.len() == 0u64 { return .Err(KitError.new("empty", slot)) }
+    let prev_stack = match book.items.get_view(previous) { .Some(p) => p.stack, .None => 1i64 }
+    if slack_in_stacks(h_next.stacks.view_of(), previous, hdef.slots, prev_stack) < 1i64 {
+        return .Err(KitError.new("capacity", previous))
+    }
+    put_into_stacks(mut h_next.stacks, previous, 1i64, prev_stack)
+    let _ = h_next.equip.insert(slot.clone(), "")
+    let _ = s.holders.insert(holder.clone(), move h_next)
+    let events = Vec.new<KitEvent>()
+    events.push(inv_equipped_event(EquipEventInfo { holder: holder.clone(), slot: slot.clone(), item: "", previous: previous.clone() }))
+    events.push(inv_changed_event(book, s, holder, previous, 1i64))
+    .Ok(InvEquipReply { holder: holder.clone(), slot: slot.clone(), item: "", previous, events: move events })
+}
+
+/// Atomically swaps two stack positions inside a holder's pack.
+@deterministic
+pub fn inv_swap_stacks(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    holder: str,
+    idx_a: u64,
+    idx_b: u64,
+) -> Result<(), KitError> {
+    if !inv_within(book, s, holder) { return .Err(KitError.new("holder", holder)) }
+    let h_next = match s.holders.get_view(holder) {
+        .Some(hv) => hv.clone_holder()
+        .None => return .Err(KitError.new("holder", holder))
+    }
+    if idx_a >= h_next.stacks.len() || idx_b >= h_next.stacks.len() {
+        return .Err(KitError.new("slot", holder))
+    }
+    if idx_a != idx_b {
+        h_next.stacks.swap(idx_a, idx_b)
+        let _ = s.holders.insert(holder.clone(), move h_next)
+    }
+    .Ok(())
+}
+
+/// Atomic crafting: removes all `recipe.inputs` and adds all `recipe.outputs` on a draft copy,
+/// committing only if every step succeeds (zero mutation on failure!).
+@deterministic
+pub fn inv_craft(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    holder: str,
+    recipe: CraftingRecipe,
+) -> Result<Vec<KitEvent>, KitError> {
+    kit_charge_fuel(5u64)
+    if !inv_within(book, s, holder) { return .Err(KitError.new("holder", holder)) }
+    let draft = s.clone_state()
+    let events = Vec.new<KitEvent>()
+    for i in 0u64..recipe.inputs.len() {
+        let r = inv_remove(book, mut draft, holder, recipe.inputs[i].item, recipe.inputs[i].count)?
+        append_events(mut events, r.events.view_of())
+    }
+    for i in 0u64..recipe.outputs.len() {
+        let r = inv_add(book, mut draft, holder, recipe.outputs[i].item, recipe.outputs[i].count, false)?
+        append_events(mut events, r.events.view_of())
+    }
+    s = move draft
+    .Ok(move events)
+}
+
+/// Player-safe request dispatcher: only allows `Transfer`/`Equip`/`Unequip` on holders in `reach`.
+@deterministic
+pub fn inv_request(
+    book: InventoryCatalog,
+    mut s: InventoryState,
+    cmd: InvCommand,
+    reach: [str],
+) -> Result<Vec<KitEvent>, KitError> {
+    match cmd {
+        .Transfer { from, to, item, count } => {
+            if !vec_str_contains(reach, from) { return .Err(KitError.new("reach", from)) }
+            if !vec_str_contains(reach, to) { return .Err(KitError.new("reach", to)) }
+            let r = inv_transfer(book, mut s, from, to, item, count)?
+            .Ok(move r.events)
+        }
+        .Equip { holder, slot, item } => {
+            if !vec_str_contains(reach, holder) { return .Err(KitError.new("reach", holder)) }
+            let r = inv_equip(book, mut s, holder, slot, item)?
+            .Ok(move r.events)
+        }
+        .Unequip { holder, slot } => {
+            if !vec_str_contains(reach, holder) { return .Err(KitError.new("reach", holder)) }
+            let r = inv_unequip(book, mut s, holder, slot)?
+            .Ok(move r.events)
+        }
+        .Add { .. } => .Err(KitError.new("command", "add"))
+        .Remove { .. } => .Err(KitError.new("command", "remove"))
+    }
+}
+
+/// Plain UI view for one holder (`slots`, `weight`, `stacks`, `equip`).
+@deterministic
+pub fn inv_view(book: InventoryCatalog, s: InventoryState, holder: str) -> Option<InvHolderView> {
+    if !inv_within(book, s, holder) { return .None }
+    let .Some(hdef) = book.holders.get_view(holder) else { return .None }
+    let .Some(hst) = s.holders.get_view(holder) else { return .None }
+    let stacks = Vec.with_capacity<InvStackView>(hst.stacks.len())
+    for i in 0u64..hst.stacks.len() {
+        let st = hst.stacks[i]
+        let (sl, wt, tags) = match book.items.get_view(st.item) {
+            .Some(it) => (it.stack, it.weight, vec_str_clone(it.tags.view_of()))
+            .None => (1i64, 0i64, Vec.new<str>())
+        }
+        stacks.push(InvStackView { item: st.item.clone(), count: st.count, stack: sl, weight: wt, tags: move tags })
+    }
+    let equip = Vec.with_capacity<InvEquipView>(hdef.equip.len())
+    for ei in 0u64..hdef.equip.len() {
+        let slot = match hdef.equip.key_at(ei) { .Some(kv) => kv.to_owned(), .None => "" }
+        let acc = match hdef.equip.val_at_view(ei) { .Some(av) => vec_str_clone(av.view_of()), .None => Vec.new<str>() }
+        let worn_item = map_get_str(hst.equip, slot, "")
+        equip.push(InvEquipView { slot: move slot, item: move worn_item, accepts: move acc })
+    }
+    .Some(InvHolderView {
+        holder: holder.clone()
+        slots_used: hst.stacks.len()
+        slots_limit: hdef.slots
+        weight_used: inv_weight(book, s, holder)
+        weight_limit: hdef.weight
+        stacks: move stacks
+        equip: move equip
+    })
+}
+
+/// Rejects any `InventoryState` that `book` could not have produced.
+@deterministic
+pub fn inv_check(book: InventoryCatalog, s: InventoryState) -> Result<(), KitError> {
+    if s.version != INV_VERSION { return .Err(KitError.of("state")) }
+    if !maps_same_keys(book.holders, s.holders) { return .Err(KitError.of("holder")) }
+    for hi in 0u64..book.holders.len() {
+        let hid = match book.holders.key_at(hi) { .Some(kv) => kv.to_owned(), .None => "" }
+        let .Some(hdef) = book.holders.val_at_view(hi) else { return .Err(KitError.new("holder", hid)) }
+        let .Some(hst) = s.holders.get_view(hid) else { return .Err(KitError.new("holder", hid)) }
+        if hst.stacks.len().to_i64() > hdef.slots {
+            return .Err(KitError.new("capacity", hid))
+        }
+        for si in 0u64..hst.stacks.len() {
+            let st = hst.stacks[si]
+            let .Some(idef) = book.items.get_view(st.item) else {
+                return .Err(KitError.new("item", st.item))
+            }
+            if !is_whole(st.count) || st.count <= 0i64 || st.count > idef.stack {
+                return .Err(KitError.new("quantity", st.item))
+            }
+        }
+        if !maps_same_keys(hdef.equip, hst.equip) {
+            return .Err(KitError.new("slot", hid))
+        }
+        for ei in 0u64..hdef.equip.len() {
+            let slot = match hdef.equip.key_at(ei) { .Some(kv) => kv.to_owned(), .None => "" }
+            let item = map_get_str(hst.equip, slot, "")
+            if item.len() == 0u64 { continue }
+            let .Some(idef) = book.items.get_view(item) else {
+                return .Err(KitError.new("item", item))
+            }
+            if hdef.equip.val_at_view(ei) is .Some(acc) {
+                if !item_fits_slot(acc.view_of(), idef) {
+                    return .Err(KitError.new("unfit", item))
+                }
+            }
+        }
+        if hdef.weight > 0i64 && inv_weight(book, s, hid) > hdef.weight {
+            return .Err(KitError.new("weight", hid))
+        }
+    }
+    .Ok(())
+}
+
+/// Canonical JSON serialization of `InventoryState` for save sections and BLAKE3 hashing.
+@deterministic
+pub fn inv_state_to_json(s: InventoryState) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"holders\":{")
+    for hi in 0u64..s.holders.len() {
+        if hi > 0u64 { jb.push_byte(44u8) }
+        let hid = match s.holders.key_at(hi) { .Some(kv) => kv.to_owned(), .None => "" }
+        jb.push_key(hid)
+        if s.holders.val_at_view(hi) is .Some(h) {
+            jb.push_raw("{\"equip\":{")
+            for ei in 0u64..h.equip.len() {
+                if ei > 0u64 { jb.push_byte(44u8) }
+                let sk = match h.equip.key_at(ei) { .Some(kv) => kv.to_owned(), .None => "" }
+                let sv = match h.equip.val_at_view(ei) { .Some(vv) => vv.to_owned(), .None => "" }
+                jb.push_key(sk)
+                jb.push_str(sv)
+            }
+            jb.push_raw("},\"stacks\":[")
+            for si in 0u64..h.stacks.len() {
+                if si > 0u64 { jb.push_byte(44u8) }
+                jb.push_raw("{\"count\":")
+                jb.push_i64(h.stacks[si].count)
+                jb.push_raw(",\"item\":")
+                jb.push_str(h.stacks[si].item)
+                jb.push_byte(125u8)
+            }
+            jb.push_raw("]}")
+        }
+    }
+    jb.push_raw("},\"version\":")
+    jb.push_u32(s.version)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+@deterministic
+pub fn inv_state_from_json(json: str) -> Result<InventoryState, KitError> {
+    let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return .Err(KitError.of("state")) }
+    let ver = match v.get_view("version") {
+        .Some(vv) => match json_as_exact_i64(vv) {
+            .Some(n) => if n >= 0i64 && n <= MAX_WHOLE { n.to_u32() } else { return .Err(KitError.of("state")) }
+            .None => return .Err(KitError.of("state"))
+        }
+        .None => return .Err(KitError.of("state"))
+    }
+    let holders = pe_codec.SortedMap.new<HolderState>()
+    match v.get_view("holders") {
+        .Some(.Object { keys, values }) => {
+            for hi in 0u64..keys.len() {
+                let hid = keys[hi].clone()
+                let hv = values[hi]
+                let stacks = Vec.new<ItemStack>()
+                match hv.get_view("stacks") {
+                    .Some(.List { items }) => {
+                        for si in 0u64..items.len() {
+                            let item_name = match items[si].get_view("item") {
+                                .Some(iv) => match json_as_str(iv) { .Some(s) => move s, .None => return .Err(KitError.new("item", "")) }
+                                .None => return .Err(KitError.new("item", ""))
+                            }
+                            let cnt = match items[si].get_view("count") {
+                                .Some(cv) => match json_as_exact_i64(cv) { .Some(n) => n, .None => return .Err(KitError.new("quantity", item_name)) }
+                                .None => return .Err(KitError.new("quantity", item_name))
+                            }
+                            stacks.push(ItemStack { item: move item_name, count: cnt })
+                        }
+                    }
+                    _ => return .Err(KitError.new("holder", hid))
+                }
+                let equip = pe_codec.SortedMap.new<str>()
+                match hv.get_view("equip") {
+                    .Some(.Object { keys: ekeys, values: evals }) => {
+                        for ei in 0u64..ekeys.len() {
+                            let worn_s = match json_as_str(evals[ei]) {
+                                .Some(s) => move s
+                                .None => return .Err(KitError.new("slot", hid))
+                            }
+                            let _ = equip.insert(ekeys[ei].clone(), move worn_s)
+                        }
+                    }
+                    _ => return .Err(KitError.new("holder", hid))
+                }
+                let _ = holders.insert(move hid, HolderState { stacks: move stacks, equip: move equip })
+            }
+        }
+        _ => return .Err(KitError.of("state"))
+    }
+    .Ok(InventoryState { version: ver, holders: move holders })
+}
+
+@deterministic
+pub fn inv_save(s: InventoryState) -> SaveSection {
+    SaveSection.new(INV_VERSION, inv_state_to_json(s))
+}
+
+@deterministic
+pub fn inv_contract() -> SectionContract {
+    SectionContract.exact(INV_VERSION)
+}
+
+@deterministic
+pub fn inv_restore(book: InventoryCatalog, section: SaveSection) -> Result<InvRestoreReply, KitError> {
+    let up = saves_upgrade_section(section, inv_contract())?
+    let parsed = inv_state_from_json(up.data_json)?
+    inv_check(book, parsed)?
+    let jb = world.JsonBuf.with_capacity(48u64)
+    jb.push_raw("{\"holders\":")
+    jb.push_u64(parsed.holders.len())
+    jb.push_byte(125u8)
+    let events = Vec.new<KitEvent>()
+    events.push(KitEvent.new("inventory.restored", jb.into_str()))
+    .Ok(InvRestoreReply { state: move parsed, events: move events })
+}
+
+// ---------------------------------------------------------------------------
+// Port of `kits/inventory/example.json`
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn inv_example_catalog() -> InventoryCatalog {
+    let b = InventoryCatalog.new()
+    let _ = b.items.insert("coin", ItemDef.new(99i64, 0i64, Vec.new<str>()))
+    let t_herb = Vec.new<str>(); t_herb.push("reagent")
+    let _ = b.items.insert("herb", ItemDef.new(10i64, 1i64, move t_herb))
+    let t_sword = Vec.new<str>(); t_sword.push("weapon")
+    let _ = b.items.insert("sword", ItemDef.new(1i64, 8i64, move t_sword))
+    let t_lantern = Vec.new<str>(); t_lantern.push("light"); t_lantern.push("tool")
+    let _ = b.items.insert("lantern", ItemDef.new(1i64, 2i64, move t_lantern))
+    let t_letter = Vec.new<str>(); t_letter.push("paper")
+    let _ = b.items.insert("letter", ItemDef.new(1i64, 0i64, move t_letter))
+    let _ = b.items.insert("anvil", ItemDef.new(1i64, 40i64, Vec.new<str>()))
+
+    // hero
+    let hero = HolderDef.new(5i64, 30i64)
+    let hand_acc = Vec.new<str>(); hand_acc.push("weapon"); hand_acc.push("tool")
+    let belt_acc = Vec.new<str>(); belt_acc.push("light")
+    let _ = hero.equip.insert("hand", move hand_acc)
+    let _ = hero.equip.insert("belt", move belt_acc)
+    let _ = hero.start.insert("coin", 12i64)
+    let _ = hero.start.insert("lantern", 1i64)
+    let _ = b.holders.insert("hero", move hero)
+
+    // chest
+    let chest = HolderDef.new(4i64, 0i64)
+    let _ = chest.start.insert("sword", 1i64)
+    let _ = chest.start.insert("herb", 14i64)
+    let _ = chest.start.insert("anvil", 1i64)
+    let _ = b.holders.insert("chest", move chest)
+
+    // merchant
+    let merchant = HolderDef.new(8i64, 0i64)
+    let _ = merchant.equip.insert("hand", Vec.new<str>())
+    let _ = merchant.start.insert("coin", 40i64)
+    let _ = merchant.start.insert("herb", 20i64)
+    let _ = merchant.start.insert("letter", 1i64)
+    let _ = merchant.worn.insert("hand", "sword")
+    let _ = b.holders.insert("merchant", move merchant)
+
+    b
+}

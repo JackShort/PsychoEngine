@@ -1,0 +1,1408 @@
+/// Deterministic 3D volumetric terrain SDF evaluator for caves, arches,
+/// cliff overhangs, CSG booleans, and 3D rock noise.
+///
+/// Exact 1:1 port of `plugins/terrain/src/volume/sdf.rs`.
+///
+/// Sign Convention (strict):
+/// - `sdf < 0.0` — solid rock / ground interior
+/// - `sdf > 0.0` — open air / carved cavity
+/// - `sdf == 0.0` — terrain surface, with outward gradient `normalize(grad(sdf))`
+///   pointing from solid into air (`+Y` on ground and cave floors, `-Y` on cave
+///   ceilings, arch undersides, and overhanging cliff ledges).
+namespace pe_terrain
+
+const CAVE_INFLUENCE_BAND: f32 = 0.8f32
+const ARCH_INFLUENCE_BAND: f32 = 1.0f32
+const OVERHANG_INFLUENCE_BAND: f32 = 1.0f32
+const BOOLEAN_INFLUENCE_BAND: f32 = 0.8f32
+
+/// Result of evaluating the 3D volumetric terrain field at a world point.
+@derive(Copy, Eq)
+pub struct VolumeSample {
+    pub sdf: f32
+    pub cave_interior: f32
+    pub overhang_mask: f32
+    pub material_override: Option<(u64, f32)>
+}
+
+pub fn VolumeSample.default() -> VolumeSample {
+    VolumeSample {
+        sdf: 0.0f32
+        cave_interior: 0.0f32
+        overhang_mask: 0.0f32
+        material_override: .None
+    }
+}
+
+/// Vertical zero-crossing along an `(x, z)` column detected by `raycast_column`.
+@derive(Copy, Eq)
+pub struct ColumnHit {
+    pub y: f32
+    pub normal: pe_math.Vec3
+    pub cave_interior: f32
+    pub overhang_mask: f32
+    pub material_override: Option<(u64, f32)>
+}
+
+/// Polynomial smooth minimum (`min(a, b)` when `k <= 1e-5` or `|a - b| >= k`).
+@deterministic
+@inline
+pub fn smin(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 1.0e-5f32 {
+        return pe_math.f32_min(a, b)
+    }
+    let h = pe_math.f32_max(k - std.f32.abs(a - b), 0.0f32) / k
+    pe_math.f32_min(a, b) - h * h * k * 0.25f32
+}
+
+/// Polynomial smooth maximum (`-smin(-a, -b, k)`).
+@deterministic
+@inline
+pub fn smax(a: f32, b: f32, k: f32) -> f32 {
+    -smin(-a, -b, k)
+}
+
+@derive(Copy, Eq)
+priv struct Aabb3 {
+    min: pe_math.Vec3
+    max: pe_math.Vec3
+}
+
+priv fn Aabb3.empty() -> Aabb3 {
+    Aabb3 {
+        min: pe_math.Vec3.splat(std.f32.INFINITY)
+        max: pe_math.Vec3.splat(std.f32.NEG_INFINITY)
+    }
+}
+
+priv fn Aabb3.from_min_max(lo: pe_math.Vec3, hi: pe_math.Vec3) -> Aabb3 {
+    Aabb3 { min: lo, max: hi }
+}
+
+priv fn Aabb3.expand_point(mut a: Aabb3, p: pe_math.Vec3) {
+    a.min = a.min.min(p)
+    a.max = a.max.max(p)
+}
+
+priv fn Aabb3.union(a: Aabb3, other: Aabb3) -> Aabb3 {
+    Aabb3 {
+        min: a.min.min(other.min)
+        max: a.max.max(other.max)
+    }
+}
+
+priv fn Aabb3.expand(a: Aabb3, margin: f32) -> Aabb3 {
+    let m = pe_math.Vec3.splat(pe_math.f32_max(margin, 0.0f32))
+    Aabb3 {
+        min: a.min.sub(m)
+        max: a.max.add(m)
+    }
+}
+
+@deterministic
+@inline
+priv fn Aabb3.distance_to_point(a: Aabb3, p: pe_math.Vec3) -> f32 {
+    let d1 = a.min.sub(p).max(pe_math.Vec3.zero())
+    let d2 = p.sub(a.max)
+    d1.max(d2).length()
+}
+
+@inline
+priv fn Aabb3.contains_with_margin(a: Aabb3, p: pe_math.Vec3, margin: f32) -> bool {
+    let m = pe_math.f32_max(margin, 0.0f32)
+    p.x >= a.min.x - m
+        && p.x <= a.max.x + m
+        && p.y >= a.min.y - m
+        && p.y <= a.max.y + m
+        && p.z >= a.min.z - m
+        && p.z <= a.max.z + m
+}
+
+@inline
+priv fn Aabb3.overlaps_xz(a: Aabb3, min_xz: [f32; 2], max_xz: [f32; 2], pad: f32) -> bool {
+    let m = pe_math.f32_max(pad, 0.0f32)
+    a.max.x + m >= min_xz[0u64]
+        && a.min.x - m <= max_xz[0u64]
+        && a.max.z + m >= min_xz[1u64]
+        && a.min.z - m <= max_xz[1u64]
+}
+
+@derive(Eq)
+priv struct CompiledCave {
+    mod_idx: u64
+    core_aabb: Aabb3
+    active_aabb: Aabb3
+    max_sub_k: f32
+    roughness_amp: f32
+    wall_mat: Option<u64>
+    floor_mat: Option<u64>
+    seed: u32
+}
+
+@derive(Eq)
+priv struct CompiledArch {
+    mod_idx: u64
+    core_aabb: Aabb3
+    active_aabb: Aabb3
+    start: pe_math.Vec3
+    delta: pe_math.Vec3
+    rise: f32
+    rx: f32
+    ry: f32
+    r_cap: f32
+    lip_scale: f32
+    union_k: f32
+    roughness_amp: f32
+    side: pe_math.Vec3
+    material: Option<u64>
+    seed: u32
+}
+
+@derive(Eq)
+priv struct CompiledOverhang {
+    mod_idx: u64
+    combined_aabb: Aabb3
+    active_aabb: Aabb3
+    dir: pe_math.Vec2
+    lip_min_y: f32
+    lip_out: f32
+    lip_back: f32
+    cut_out: f32
+    lip_k: f32
+    cut_k: f32
+    roughness_amp: f32
+    material: Option<u64>
+    seed: u32
+}
+
+@derive(Eq)
+priv struct CompiledBoolean {
+    mod_idx: u64
+    world_aabb: Aabb3
+    active_aabb: Aabb3
+    center: pe_math.Vec3
+    inv_rot: pe_math.Quat
+    half: pe_math.Vec3
+    lip_scale: f32
+    eff_k: f32
+    is_sub: bool
+    material: Option<u64>
+}
+
+@derive(Copy, Eq)
+priv struct CompiledNoise3d {
+    mod_idx: u64
+    region_idx: Option<u64>
+    region_xz_aabb: Option<([f32; 2], [f32; 2])>
+    amplitude: f32
+    seed: u32
+}
+
+@derive(Eq)
+priv enum CompiledVolumeOp {
+    Cave(CompiledCave)
+    Arch(CompiledArch)
+    Overhang(CompiledOverhang)
+    Boolean(CompiledBoolean)
+    Noise3d(CompiledNoise3d)
+}
+
+/// Pre-compiled stack of volumetric 3D terrain modifiers with resolved material
+/// indices, local transforms, and tight 3D AABBs for O(1) spatial culling.
+pub struct CompiledVolumeModifiers {
+    ops: Vec<CompiledVolumeOp>
+}
+
+pub fn CompiledVolumeModifiers.empty() -> CompiledVolumeModifiers {
+    CompiledVolumeModifiers { ops: Vec.new<CompiledVolumeOp>() }
+}
+
+priv fn clone_volume_op(op: CompiledVolumeOp) -> CompiledVolumeOp {
+    match op {
+        .Cave(cv) => .Cave(CompiledCave {
+            mod_idx: cv.mod_idx, core_aabb: cv.core_aabb, active_aabb: cv.active_aabb,
+            max_sub_k: cv.max_sub_k, roughness_amp: cv.roughness_amp,
+            wall_mat: cv.wall_mat, floor_mat: cv.floor_mat, seed: cv.seed,
+        })
+        .Arch(ar) => .Arch(CompiledArch {
+            mod_idx: ar.mod_idx, core_aabb: ar.core_aabb, active_aabb: ar.active_aabb,
+            start: ar.start, delta: ar.delta, rise: ar.rise, rx: ar.rx, ry: ar.ry,
+            r_cap: ar.r_cap, lip_scale: ar.lip_scale, union_k: ar.union_k,
+            roughness_amp: ar.roughness_amp, side: ar.side, material: ar.material, seed: ar.seed,
+        })
+        .Overhang(ov) => .Overhang(CompiledOverhang {
+            mod_idx: ov.mod_idx, combined_aabb: ov.combined_aabb, active_aabb: ov.active_aabb,
+            dir: ov.dir, lip_min_y: ov.lip_min_y, lip_out: ov.lip_out, lip_back: ov.lip_back,
+            cut_out: ov.cut_out, lip_k: ov.lip_k, cut_k: ov.cut_k,
+            roughness_amp: ov.roughness_amp, material: ov.material, seed: ov.seed,
+        })
+        .Boolean(bm) => .Boolean(CompiledBoolean {
+            mod_idx: bm.mod_idx, world_aabb: bm.world_aabb, active_aabb: bm.active_aabb,
+            center: bm.center, inv_rot: bm.inv_rot, half: bm.half,
+            lip_scale: bm.lip_scale, eff_k: bm.eff_k, is_sub: bm.is_sub, material: bm.material,
+        })
+        .Noise3d(nm) => .Noise3d(nm)
+    }
+}
+
+pub fn CompiledVolumeModifiers.clone_compiled(c: CompiledVolumeModifiers) -> CompiledVolumeModifiers {
+    let ops = Vec.with_capacity<CompiledVolumeOp>(c.ops.len())
+    for i in 0u64..c.ops.len() { ops.push(clone_volume_op(c.ops[i])) }
+    CompiledVolumeModifiers { ops: move ops }
+}
+
+/// Compile all volumetric 3D modifiers from `spec` in exact stack order.
+pub fn CompiledVolumeModifiers.compile(spec: TerrainSpec) -> CompiledVolumeModifiers {
+    let ops = Vec.new<CompiledVolumeOp>()
+    for mod_idx in 0u64..spec.modifiers.len() {
+        match spec.modifiers[mod_idx] {
+            .Cave { m } => {
+                if compile_cave(spec, mod_idx, m) is .Some(compiled) {
+                    ops.push(.Cave(compiled))
+                }
+            }
+            .Arch { m } => {
+                if compile_arch(spec, mod_idx, m) is .Some(compiled) {
+                    ops.push(.Arch(compiled))
+                }
+            }
+            .Overhang { m } => {
+                if compile_overhang(spec, mod_idx, m) is .Some(compiled) {
+                    ops.push(.Overhang(compiled))
+                }
+            }
+            .Boolean { m } => {
+                if compile_boolean(spec, mod_idx, m) is .Some(compiled) {
+                    ops.push(.Boolean(compiled))
+                }
+            }
+            .Noise3d { m } => {
+                if compile_noise3d(spec, mod_idx, m) is .Some(compiled) {
+                    ops.push(.Noise3d(compiled))
+                }
+            }
+            _ => {}
+        }
+    }
+    CompiledVolumeModifiers { ops: move ops }
+}
+
+@inline
+pub fn CompiledVolumeModifiers.is_empty(c: CompiledVolumeModifiers) -> bool {
+    c.ops.is_empty()
+}
+
+@inline
+pub fn CompiledVolumeModifiers.len(c: CompiledVolumeModifiers) -> u64 {
+    c.ops.len()
+}
+
+/// Evaluate the full 3D volumetric terrain SDF and auxiliary masks at world point `p`.
+@deterministic
+pub fn CompiledVolumeModifiers.evaluate(
+    c: CompiledVolumeModifiers,
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+) -> VolumeSample {
+    c.evaluate_internal(spec, field, p, true)
+}
+
+/// Unculled evaluation for testing bit-exact culling equivalence.
+@deterministic
+pub fn CompiledVolumeModifiers.evaluate_unculled(
+    c: CompiledVolumeModifiers,
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+) -> VolumeSample {
+    c.evaluate_internal(spec, field, p, false)
+}
+
+/// Compute the unit outward surface normal at world point `p` via isotropic
+/// 4-sample tetrahedral finite differences (`normalize(grad(sdf))`).
+@deterministic
+pub fn CompiledVolumeModifiers.normal(
+    c: CompiledVolumeModifiers,
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+    eps: f32,
+) -> pe_math.Vec3 {
+    let e = pe_math.f32_max(eps, 1.0e-4f32)
+    let k0 = pe_math.Vec3.new(1.0f32, -1.0f32, -1.0f32)
+    let k1 = pe_math.Vec3.new(-1.0f32, -1.0f32, 1.0f32)
+    let k2 = pe_math.Vec3.new(-1.0f32, 1.0f32, -1.0f32)
+    let k3 = pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+    let s0 = c.evaluate(spec, field, p.add(k0.scale(e))).sdf
+    let s1 = c.evaluate(spec, field, p.add(k1.scale(e))).sdf
+    let s2 = c.evaluate(spec, field, p.add(k2.scale(e))).sdf
+    let s3 = c.evaluate(spec, field, p.add(k3.scale(e))).sdf
+    let g = k0.scale(s0).add(k1.scale(s1)).add(k2.scale(s2)).add(k3.scale(s3))
+    vec3_normalize_or(g, pe_math.Vec3.unit_y())
+}
+
+/// Compute tight vertical `[min_y, max_y]` bounds covering both the base
+/// heightfield and all overlapping 3D volumetric modifiers over `[min_xz, max_xz]`.
+@deterministic
+pub fn CompiledVolumeModifiers.partition_y_range(
+    c: CompiledVolumeModifiers,
+    field: TerrainField,
+    min_xz: [f32; 2],
+    max_xz: [f32; 2],
+    pad_in: f32,
+) -> (f32, f32) {
+    let pad = pe_math.f32_max(pad_in, 0.0f32)
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+
+    if !field.is_empty() {
+        let max_col = (field.cols - 1u64).to_f32()
+        let max_row = (field.rows - 1u64).to_f32()
+        let ix0 = pe_math.f32_clamp(std.f32.floor((min_xz[0u64] - field.bounds.min[0u64]) / field.step_x), 0.0f32, max_col).to_u64()
+        let ix1 = pe_math.f32_clamp(std.f32.ceil((max_xz[0u64] - field.bounds.min[0u64]) / field.step_x), 0.0f32, max_col).to_u64()
+        let iz0 = pe_math.f32_clamp(std.f32.floor((min_xz[1u64] - field.bounds.min[1u64]) / field.step_z), 0.0f32, max_row).to_u64()
+        let iz1 = pe_math.f32_clamp(std.f32.ceil((max_xz[1u64] - field.bounds.min[1u64]) / field.step_z), 0.0f32, max_row).to_u64()
+
+        for iz in iz0..(iz1 + 1u64) {
+            let row = iz * field.cols
+            for ix in ix0..(ix1 + 1u64) {
+                let h = field.heights[row + ix]
+                min_y = pe_math.f32_min(min_y, h)
+                max_y = pe_math.f32_max(max_y, h)
+            }
+        }
+    }
+
+    if !std.f32.is_finite(min_y) || !std.f32.is_finite(max_y) {
+        min_y = field.bounds.min_y
+        max_y = field.bounds.max_y
+    }
+
+    let noise_pad: f32 = 0.0f32
+    for oi in 0u64..c.ops.len() {
+        match c.ops[oi] {
+            .Cave(cv) => {
+                if cv.active_aabb.overlaps_xz(min_xz, max_xz, pad) {
+                    min_y = pe_math.f32_min(min_y, cv.active_aabb.min.y)
+                    max_y = pe_math.f32_max(max_y, cv.active_aabb.max.y)
+                }
+            }
+            .Arch(ar) => {
+                if ar.active_aabb.overlaps_xz(min_xz, max_xz, pad) {
+                    min_y = pe_math.f32_min(min_y, ar.active_aabb.min.y)
+                    max_y = pe_math.f32_max(max_y, ar.active_aabb.max.y)
+                }
+            }
+            .Overhang(ov) => {
+                if ov.active_aabb.overlaps_xz(min_xz, max_xz, pad) {
+                    min_y = pe_math.f32_min(min_y, ov.active_aabb.min.y)
+                    max_y = pe_math.f32_max(max_y, ov.active_aabb.max.y)
+                }
+            }
+            .Boolean(bm) => {
+                if bm.active_aabb.overlaps_xz(min_xz, max_xz, pad) {
+                    min_y = pe_math.f32_min(min_y, bm.active_aabb.min.y)
+                    max_y = pe_math.f32_max(max_y, bm.active_aabb.max.y)
+                }
+            }
+            .Noise3d(nm) => {
+                let overlaps = match nm.region_xz_aabb {
+                    .Some((lo, hi)) => {
+                        hi[0u64] + pad >= min_xz[0u64]
+                            && lo[0u64] - pad <= max_xz[0u64]
+                            && hi[1u64] + pad >= min_xz[1u64]
+                            && lo[1u64] - pad <= max_xz[1u64]
+                    }
+                    .None => true
+                }
+                if overlaps {
+                    noise_pad += std.f32.abs(nm.amplitude)
+                }
+            }
+        }
+    }
+
+    let total_pad = pad + noise_pad
+    let lo = pe_math.f32_max(min_y - total_pad, field.bounds.min_y - pad)
+    let hi = pe_math.f32_min(max_y + total_pad, field.bounds.max_y + pad)
+    if hi > lo { (lo, hi) } else { (lo, lo + 1.0f32) }
+}
+
+/// Returns `true` if any compiled 3D modifier overlaps `(x, z)` within `pad` metres.
+pub fn CompiledVolumeModifiers.affects_xz(c: CompiledVolumeModifiers, x: f32, z: f32, pad: f32) -> bool {
+    let lo: [f32; 2] = [x, z]
+    let hi: [f32; 2] = [x, z]
+    let p = pe_math.f32_max(pad, 0.0f32)
+    for oi in 0u64..c.ops.len() {
+        let overlaps = match c.ops[oi] {
+            .Cave(cv) => cv.active_aabb.overlaps_xz(lo, hi, p)
+            .Arch(ar) => ar.active_aabb.overlaps_xz(lo, hi, p)
+            .Overhang(ov) => ov.active_aabb.overlaps_xz(lo, hi, p)
+            .Boolean(bm) => bm.active_aabb.overlaps_xz(lo, hi, p)
+            .Noise3d(nm) => match nm.region_xz_aabb {
+                .Some((rlo, rhi)) => {
+                    x >= rlo[0u64] - p && x <= rhi[0u64] + p && z >= rlo[1u64] - p && z <= rhi[1u64] + p
+                }
+                .None => true
+            }
+        }
+        if overlaps { return true }
+    }
+    false
+}
+
+/// Returns `true` if any compiled 3D modifier's active bounds (expanded by `margin`)
+/// contain world point `p`.
+pub fn CompiledVolumeModifiers.is_3d_active_at(c: CompiledVolumeModifiers, p: pe_math.Vec3, margin: f32) -> bool {
+    let m = pe_math.f32_max(margin, 0.0f32)
+    for oi in 0u64..c.ops.len() {
+        let active = match c.ops[oi] {
+            .Cave(cv) => cv.active_aabb.contains_with_margin(p, m)
+            .Arch(ar) => ar.active_aabb.contains_with_margin(p, m)
+            .Overhang(ov) => ov.active_aabb.contains_with_margin(p, m)
+            .Boolean(bm) => bm.active_aabb.contains_with_margin(p, m)
+            .Noise3d(nm) => match nm.region_xz_aabb {
+                .Some((lo, hi)) => {
+                    p.x >= lo[0u64] - m && p.x <= hi[0u64] + m && p.z >= lo[1u64] - m && p.z <= hi[1u64] + m
+                }
+                .None => true
+            }
+        }
+        if active { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn CompiledVolumeModifiers.evaluate_internal(
+    c: CompiledVolumeModifiers,
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+    use_culling: bool,
+) -> VolumeSample {
+    let base_h = field.sample_height(p.x, p.z)
+    let sample = VolumeSample {
+        sdf: p.y - base_h
+        cave_interior: 0.0f32
+        overhang_mask: 0.0f32
+        material_override: .None
+    }
+
+    if c.ops.is_empty() {
+        return sample
+    }
+
+    let cached_slope_deg: Option<f32> = .None
+
+    for oi in 0u64..c.ops.len() {
+        match c.ops[oi] {
+            .Cave(cv) => {
+                if use_culling {
+                    let d_lb = cv.core_aabb.distance_to_point(p) - cv.roughness_amp
+                    if d_lb >= pe_math.f32_max(cv.max_sub_k - sample.sdf, CAVE_INFLUENCE_BAND) {
+                        continue
+                    }
+                }
+                if cv.mod_idx < spec.modifiers.len() {
+                    if spec.modifiers[cv.mod_idx] is .Cave { m } {
+                        eval_cave(cv, m, p, mut sample)
+                    }
+                }
+            }
+            .Arch(ar) => {
+                if use_culling {
+                    let d_lb = ar.lip_scale * ar.core_aabb.distance_to_point(p) - ar.roughness_amp
+                    if d_lb >= pe_math.f32_max(sample.sdf + ar.union_k, ARCH_INFLUENCE_BAND) {
+                        continue
+                    }
+                }
+                if ar.mod_idx < spec.modifiers.len() {
+                    if spec.modifiers[ar.mod_idx] is .Arch { m } {
+                        eval_arch(ar, m, p, mut sample)
+                    }
+                }
+            }
+            .Overhang(ov) => {
+                if use_culling {
+                    let d_lb = ov.combined_aabb.distance_to_point(p) - ov.roughness_amp
+                    let threshold = pe_math.f32_max(
+                        pe_math.f32_max(sample.sdf + ov.lip_k, ov.cut_k - sample.sdf),
+                        OVERHANG_INFLUENCE_BAND,
+                    )
+                    if d_lb >= threshold {
+                        continue
+                    }
+                }
+                if ov.mod_idx < spec.modifiers.len() {
+                    if spec.modifiers[ov.mod_idx] is .Overhang { m } {
+                        eval_overhang(ov, m, p, mut sample)
+                    }
+                }
+            }
+            .Boolean(bm) => {
+                if use_culling {
+                    let d_lb = bm.lip_scale * bm.world_aabb.distance_to_point(p)
+                    let threshold = if bm.is_sub {
+                        pe_math.f32_max(bm.eff_k - sample.sdf, BOOLEAN_INFLUENCE_BAND)
+                    } else {
+                        pe_math.f32_max(sample.sdf + bm.eff_k, BOOLEAN_INFLUENCE_BAND)
+                    }
+                    if d_lb >= threshold {
+                        continue
+                    }
+                }
+                if bm.mod_idx < spec.modifiers.len() {
+                    if spec.modifiers[bm.mod_idx] is .Boolean { m } {
+                        eval_boolean(bm, m, p, base_h, mut sample)
+                    }
+                }
+            }
+            .Noise3d(nm) => {
+                if use_culling {
+                    if nm.region_xz_aabb is .Some((lo, hi)) {
+                        if p.x < lo[0u64] || p.x > hi[0u64] || p.z < lo[1u64] || p.z > hi[1u64] {
+                            continue
+                        }
+                    }
+                }
+                if nm.mod_idx < spec.modifiers.len() {
+                    if spec.modifiers[nm.mod_idx] is .Noise3d { m } {
+                        eval_noise3d(nm, m, spec, field, p, mut cached_slope_deg, mut sample)
+                    }
+                }
+            }
+        }
+    }
+
+    sample
+}
+
+/// Convenience free function delegating to `CompiledVolumeModifiers.evaluate`.
+@deterministic
+@inline
+pub fn evaluate_volume(
+    compiled: CompiledVolumeModifiers,
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+) -> VolumeSample {
+    compiled.evaluate(spec, field, p)
+}
+
+/// March vertically from `y_min` to `y_max` along column `(x, z)` in increments of
+/// `step`, returning every air-to-solid and solid-to-air transition in ascending `y`
+/// order with bisection-refined elevations and outward surface normals.
+@deterministic
+pub fn raycast_column(
+    compiled: CompiledVolumeModifiers,
+    spec: TerrainSpec,
+    field: TerrainField,
+    x: f32,
+    z: f32,
+    y_min: f32,
+    y_max: f32,
+    step: f32,
+) -> Vec<ColumnHit> {
+    if !std.f32.is_finite(x)
+        || !std.f32.is_finite(z)
+        || !std.f32.is_finite(y_min)
+        || !std.f32.is_finite(y_max)
+        || !std.f32.is_finite(step)
+        || y_max <= y_min
+        || step <= 1.0e-4f32
+    {
+        return Vec.new<ColumnHit>()
+    }
+
+    let steps = pe_math.f32_max(std.f32.ceil((y_max - y_min) / step), 1.0f32).to_u64()
+    let normal_eps = pe_math.f32_clamp(step * 0.25f32, 0.02f32, 0.15f32)
+    let hits = Vec.new<ColumnHit>()
+
+    let y0 = y_min
+    let s0 = compiled.evaluate(spec, field, pe_math.Vec3.new(x, y0, z)).sdf
+
+    for i in 1u64..(steps + 1u64) {
+        let y1 = if i == steps {
+            y_max
+        } else {
+            pe_math.f32_min(y_min + i.to_f32() * step, y_max)
+        }
+        let s1 = compiled.evaluate(spec, field, pe_math.Vec3.new(x, y1, z)).sdf
+
+        if (s0 <= 0.0f32) != (s1 <= 0.0f32) {
+            let a = y0
+            let sa = s0
+            let b = y1
+            let sb = s1
+            for _ in 0u32..8u32 {
+                let mid = 0.5f32 * (a + b)
+                let sm = compiled.evaluate(spec, field, pe_math.Vec3.new(x, mid, z)).sdf
+                if (sa <= 0.0f32) != (sm <= 0.0f32) {
+                    b = mid
+                    sb = sm
+                } else {
+                    a = mid
+                    sa = sm
+                }
+            }
+            let denom = sa - sb
+            let t = if std.f32.abs(denom) > 1.0e-8f32 {
+                pe_math.f32_clamp(sa / denom, 0.0f32, 1.0f32)
+            } else {
+                0.5f32
+            }
+            let y_hit = a + (b - a) * t
+            let p_hit = pe_math.Vec3.new(x, y_hit, z)
+            let sample = compiled.evaluate(spec, field, p_hit)
+            let normal = compiled.normal(spec, field, p_hit, normal_eps)
+            hits.push(ColumnHit {
+                y: y_hit
+                normal
+                cave_interior: sample.cave_interior
+                overhang_mask: sample.overhang_mask
+                material_override: sample.material_override
+            })
+        }
+
+        y0 = y1
+        s0 = s1
+    }
+
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Compilation helpers
+// ---------------------------------------------------------------------------
+
+priv fn compile_cave(spec: TerrainSpec, mod_idx: u64, cave: CaveModifier) -> Option<CompiledCave> {
+    if cave.points.len() < 2u64 || !std.f32.is_finite(cave.radius) || cave.radius <= 0.0f32 {
+        return .None
+    }
+    let core_aabb = Aabb3.empty()
+    let max_r: f32 = 0.0f32
+    for i in 0u64..cave.points.len() {
+        let p = pe_math.Vec3.from_array(cave.points[i])
+        let r_raw = if i < cave.radii.len() { cave.radii[i] } else { cave.radius }
+        let r = pe_math.f32_max(r_raw, 0.05f32)
+        max_r = pe_math.f32_max(max_r, r)
+        let rv = pe_math.Vec3.splat(r)
+        core_aabb.expand_point(p.sub(rv))
+        core_aabb.expand_point(p.add(rv))
+    }
+    let max_sub_k = 0.35f32 * pe_math.f32_min(max_r, 2.0f32)
+    let roughness_amp = pe_math.f32_max(cave.roughness_amplitude, 0.0f32)
+    let active_aabb = core_aabb.expand(roughness_amp + pe_math.f32_max(max_sub_k, CAVE_INFLUENCE_BAND))
+    let wall_mat: Option<u64> = match cave.wall_material {
+        .Some(id) => spec.material_index(id)
+        .None => .None
+    }
+    let floor_mat: Option<u64> = match cave.floor_material {
+        .Some(id) => spec.material_index(id)
+        .None => .None
+    }
+    let seed = modifier_seed(spec.seed, cave.id, mod_idx)
+
+    .Some(CompiledCave {
+        mod_idx
+        core_aabb
+        active_aabb
+        max_sub_k
+        roughness_amp
+        wall_mat
+        floor_mat
+        seed
+    })
+}
+
+priv fn compile_arch(spec: TerrainSpec, mod_idx: u64, arch: ArchModifier) -> Option<CompiledArch> {
+    if arch.thickness <= 0.0f32 || arch.width <= 0.0f32 || !std.f32.is_finite(arch.rise) {
+        return .None
+    }
+    let start = pe_math.Vec3.from_array(arch.start)
+    let end = pe_math.Vec3.from_array(arch.end)
+    let delta = end.sub(start)
+    let rise = arch.rise
+    let rx = 0.5f32 * arch.width
+    let ry = 0.5f32 * arch.thickness
+    let r_cap = pe_math.f32_min(rx, ry)
+    let r_max = pe_math.f32_max(rx, ry)
+    let lip_scale = pe_math.f32_clamp(r_cap / r_max, 1.0e-4f32, 1.0f32)
+
+    let curve_aabb = Aabb3.empty()
+    curve_aabb.expand_point(start)
+    curve_aabb.expand_point(end)
+    if std.f32.abs(rise) > 1.0e-6f32 {
+        let t_peak = pe_math.f32_clamp(0.5f32 + delta.y / (8.0f32 * rise), 0.0f32, 1.0f32)
+        let peak = start.add(delta.scale(t_peak)).add(pe_math.Vec3.unit_y().scale(4.0f32 * t_peak * (1.0f32 - t_peak) * rise))
+        curve_aabb.expand_point(peak)
+    }
+
+    let core_aabb = curve_aabb.expand(r_max)
+    let union_k = 0.5f32 * pe_math.f32_min(arch.thickness, 2.5f32)
+    let roughness_amp = pe_math.f32_max(arch.roughness_amplitude, 0.0f32)
+    let active_aabb = core_aabb.expand(roughness_amp + pe_math.f32_max(union_k, ARCH_INFLUENCE_BAND))
+
+    let horiz = vec3_normalize_or(pe_math.Vec3.new(delta.x, 0.0f32, delta.z), pe_math.Vec3.unit_x())
+    let side = vec3_normalize_or(pe_math.Vec3.unit_y().cross(horiz), pe_math.Vec3.unit_z())
+    let material: Option<u64> = match arch.material {
+        .Some(id) => spec.material_index(id)
+        .None => .None
+    }
+    let seed = modifier_seed(spec.seed, arch.id, mod_idx)
+
+    .Some(CompiledArch {
+        mod_idx
+        core_aabb
+        active_aabb
+        start
+        delta
+        rise
+        rx
+        ry
+        r_cap
+        lip_scale
+        union_k
+        roughness_amp
+        side
+        material
+        seed
+    })
+}
+
+priv fn compile_overhang(
+    spec: TerrainSpec,
+    mod_idx: u64,
+    ov: OverhangModifier,
+) -> Option<CompiledOverhang> {
+    if ov.points.len() < 2u64 || ov.crest_y <= ov.base_y || ov.depth <= 0.0f32 || ov.lip_thickness <= 0.0f32 {
+        return .None
+    }
+    let raw_dir = pe_math.Vec2.from_array(ov.direction)
+    let dir_len = raw_dir.length()
+    if dir_len <= 1.0e-6f32 {
+        return .None
+    }
+    let dir = raw_dir.scale(1.0f32 / dir_len)
+
+    let total_h = ov.crest_y - ov.base_y
+    let effective_lip = pe_math.f32_max(pe_math.f32_min(ov.lip_thickness, total_h * 0.45f32), 0.05f32)
+    let lip_min_y = pe_math.f32_max(ov.crest_y - effective_lip, ov.base_y)
+    let undercut_h = pe_math.f32_max(lip_min_y - ov.base_y, 0.05f32)
+
+    let lip_out = ov.depth * 0.45f32
+    let lip_back = pe_math.f32_max(ov.depth * 0.6f32, effective_lip)
+    let cut_out = ov.depth
+
+    let lip_k = 0.25f32 * pe_math.f32_min(effective_lip, 2.0f32)
+    let cut_k = 0.25f32 * pe_math.f32_min(pe_math.f32_min(undercut_h, ov.depth), 2.0f32)
+    let roughness_amp = pe_math.f32_max(ov.roughness_amplitude, 0.0f32)
+
+    let poly_min: [f32; 2] = [std.f32.INFINITY, std.f32.INFINITY]
+    let poly_max: [f32; 2] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..ov.points.len() {
+        let p = ov.points[i]
+        poly_min[0u64] = pe_math.f32_min(poly_min[0u64], p[0u64])
+        poly_min[1u64] = pe_math.f32_min(poly_min[1u64], p[1u64])
+        poly_max[0u64] = pe_math.f32_max(poly_max[0u64], p[0u64])
+        poly_max[1u64] = pe_math.f32_max(poly_max[1u64], p[1u64])
+    }
+
+    let lip_aabb = overhang_box_aabb(poly_min, poly_max, dir, -lip_back, lip_out, lip_min_y, ov.crest_y)
+    let cut_aabb = overhang_box_aabb(poly_min, poly_max, dir, -ov.depth, cut_out, ov.base_y, lip_min_y)
+    let combined_aabb = lip_aabb.union(cut_aabb)
+    let active_aabb = combined_aabb.expand(
+        roughness_amp + pe_math.f32_max(pe_math.f32_max(lip_k, cut_k), OVERHANG_INFLUENCE_BAND),
+    )
+
+    let material: Option<u64> = match ov.material {
+        .Some(id) => spec.material_index(id)
+        .None => .None
+    }
+    let seed = modifier_seed(spec.seed, ov.id, mod_idx)
+
+    .Some(CompiledOverhang {
+        mod_idx
+        combined_aabb
+        active_aabb
+        dir
+        lip_min_y
+        lip_out
+        lip_back
+        cut_out
+        lip_k
+        cut_k
+        roughness_amp
+        material
+        seed
+    })
+}
+
+priv fn overhang_box_aabb(
+    poly_min: [f32; 2],
+    poly_max: [f32; 2],
+    dir: pe_math.Vec2,
+    u_min: f32,
+    u_max: f32,
+    y_min: f32,
+    y_max: f32,
+) -> Aabb3 {
+    let u_half = 0.5f32 * (u_max - u_min)
+    let y_half = 0.5f32 * (y_max - y_min)
+    let max_in = pe_math.f32_max(pe_math.f32_min(u_half, y_half), 0.0f32)
+
+    let dx_lo = pe_math.f32_min(u_min * dir.x, u_max * dir.x)
+    let dx_hi = pe_math.f32_max(u_min * dir.x, u_max * dir.x)
+    let dz_lo = pe_math.f32_min(u_min * dir.y, u_max * dir.y)
+    let dz_hi = pe_math.f32_max(u_min * dir.y, u_max * dir.y)
+
+    Aabb3.from_min_max(
+        pe_math.Vec3.new(poly_min[0u64] + dx_lo - max_in, y_min, poly_min[1u64] + dz_lo - max_in),
+        pe_math.Vec3.new(poly_max[0u64] + dx_hi + max_in, y_max, poly_max[1u64] + dz_hi + max_in),
+    )
+}
+
+priv fn compile_boolean(
+    spec: TerrainSpec,
+    mod_idx: u64,
+    b: BooleanModifier,
+) -> Option<CompiledBoolean> {
+    for k in 0u64..3u64 {
+        let v = b.size[k]
+        if !std.f32.is_finite(v) || v <= 0.0f32 { return .None }
+    }
+    let center = pe_math.Vec3.from_array(b.center)
+    let half = pe_math.Vec3.from_array(b.size).scale(0.5f32)
+    let deg2rad = pe_math.PI_F32 / 180.0f32
+    let rot = quat_from_euler_xyz(
+        b.rotation_deg[0u64] * deg2rad,
+        b.rotation_deg[1u64] * deg2rad,
+        b.rotation_deg[2u64] * deg2rad,
+    )
+    let inv_rot = rot.conjugate()
+
+    let (world_aabb, lip_scale) = match b.shape {
+        .Sphere => {
+            let r = half.min_element()
+            let rv = pe_math.Vec3.splat(r)
+            (Aabb3.from_min_max(center.sub(rv), center.add(rv)), 1.0f32)
+        }
+        .Ellipsoid => {
+            let m = pe_math.Mat3.from_quat(rot)
+            let wh = rotated_box_half_extents(m, half)
+            let scale = pe_math.f32_clamp(half.min_element() / half.max_element(), 1.0e-4f32, 1.0f32)
+            (Aabb3.from_min_max(center.sub(wh), center.add(wh)), scale)
+        }
+        .Box | .Capsule | .Cylinder => {
+            let m = pe_math.Mat3.from_quat(rot)
+            let wh = rotated_box_half_extents(m, half)
+            (Aabb3.from_min_max(center.sub(wh), center.add(wh)), 1.0f32)
+        }
+    }
+
+    let (is_sub, eff_k) = match b.op {
+        .Add => (false, 0.0f32)
+        .Subtract => (true, 0.0f32)
+        .SmoothAdd => (false, pe_math.f32_max(b.smooth_k, 0.0f32))
+        .SmoothSubtract => (true, pe_math.f32_max(b.smooth_k, 0.0f32))
+    }
+
+    let active_aabb = world_aabb.expand(pe_math.f32_max(eff_k, BOOLEAN_INFLUENCE_BAND))
+    let material: Option<u64> = match b.material {
+        .Some(id) => spec.material_index(id)
+        .None => .None
+    }
+
+    .Some(CompiledBoolean {
+        mod_idx
+        world_aabb
+        active_aabb
+        center
+        inv_rot
+        half
+        lip_scale
+        eff_k
+        is_sub
+        material
+    })
+}
+
+@overflow(wrap)
+priv fn compile_noise3d(
+    spec: TerrainSpec,
+    mod_idx: u64,
+    n: Noise3dModifier,
+) -> Option<CompiledNoise3d> {
+    if n.octaves == 0u32 || std.f32.abs(n.amplitude) <= 1.0e-6f32 || !std.f32.is_finite(n.wavelength) || n.wavelength <= 0.0f32 {
+        return .None
+    }
+    let region_idx: Option<u64> = .None
+    let region_xz_aabb: Option<([f32; 2], [f32; 2])> = .None
+    if n.region_id is .Some(id) {
+        let found: Option<u64> = .None
+        for ri in 0u64..spec.regions.len() {
+            if spec.regions[ri].id == id {
+                found = .Some(ri)
+                break
+            }
+        }
+        let .Some(idx) = found else { return .None }
+        let r = spec.regions[idx]
+        let (lo, hi) = r.shape.aabb_xz()
+        let f = pe_math.f32_max(r.falloff, 0.0f32)
+        region_idx = .Some(idx)
+        region_xz_aabb = .Some(([lo[0u64] - f, lo[1u64] - f], [hi[0u64] + f, hi[1u64] + f]))
+    }
+    let seed = spec.seed + n.seed_offset
+    .Some(CompiledNoise3d {
+        mod_idx
+        region_idx
+        region_xz_aabb
+        amplitude: n.amplitude
+        seed
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Modifier evaluators
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn eval_cave(c: CompiledCave, cave: CaveModifier, p: pe_math.Vec3, mut sample: VolumeSample) {
+    let ff = pe_math.f32_clamp(cave.floor_flatness, 0.0f32, 1.0f32)
+    let flat_blend = smoothstep_f32(0.0f32, 0.15f32, ff)
+
+    let best_shaped: f32 = std.f32.INFINITY
+    let best_seg_r = cave.radius
+    let best_floor_y = p.y
+
+    for i in 0u64..(cave.points.len() - 1u64) {
+        let a = pe_math.Vec3.from_array(cave.points[i])
+        let b = pe_math.Vec3.from_array(cave.points[i + 1u64])
+        let r_a = if i < cave.radii.len() { cave.radii[i] } else { cave.radius }
+        let r_b = if i + 1u64 < cave.radii.len() { cave.radii[i + 1u64] } else { cave.radius }
+
+        let ab = b.sub(a)
+        let len_sq = ab.length_squared()
+        let t = if len_sq > 1.0e-12f32 {
+            pe_math.f32_clamp(p.sub(a).dot(ab) / len_sq, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let closest = a.add(ab.scale(t))
+        let seg_r = pe_math.f32_max(r_a + (r_b - r_a) * t, 0.05f32)
+        let tube_dist = p.sub(closest).length() - seg_r
+
+        let (shaped, floor_y) = if ff > 1.0e-5f32 {
+            let fy = closest.y - seg_r * (1.0f32 - 0.32f32 * ff)
+            let floor_k = 0.25f32 * seg_r * (1.0f32 - 0.7f32 * ff)
+            let flat_sdf = smax(tube_dist, fy - p.y, floor_k)
+            (tube_dist + (flat_sdf - tube_dist) * flat_blend, fy)
+        } else {
+            (tube_dist, closest.y - seg_r)
+        }
+
+        if shaped < best_shaped {
+            best_shaped = shaped
+            best_seg_r = seg_r
+            best_floor_y = floor_y
+        }
+    }
+
+    let floor_suppress = if ff > 1.0e-5f32 {
+        let ramp = smoothstep_f32(best_floor_y, best_floor_y + 0.35f32 * best_seg_r, p.y)
+        1.0f32 - flat_blend * (1.0f32 - ramp)
+    } else {
+        1.0f32
+    }
+
+    let noise = if c.roughness_amp > 1.0e-5f32 && floor_suppress > 1.0e-5f32 {
+        let wl = pe_math.f32_max(cave.roughness_wavelength, 0.25f32)
+        fbm_3d(p.x, p.y, p.z, wl, 3u8, 2.0f32, 0.5f32, c.seed) * c.roughness_amp * floor_suppress
+    } else {
+        0.0f32
+    }
+
+    let sdf_tube = best_shaped + noise
+    let sub_k = 0.35f32 * pe_math.f32_min(best_seg_r, 2.0f32)
+    let sdf_before = sample.sdf
+    sample.sdf = smax(sample.sdf, -sdf_tube, sub_k)
+
+    if sdf_tube < CAVE_INFLUENCE_BAND {
+        let cavity_prox = 1.0f32 - smoothstep_f32(0.0f32, CAVE_INFLUENCE_BAND, sdf_tube)
+        let underground = 1.0f32 - smoothstep_f32(-0.2f32, 0.8f32, sdf_before)
+        let weight = cavity_prox * underground
+        if weight > 0.0f32 {
+            sample.cave_interior = pe_math.f32_max(sample.cave_interior, weight)
+            let is_floor = p.y <= best_floor_y + 0.35f32 * best_seg_r
+            let mat = if is_floor && (c.floor_mat is .Some(_)) {
+                c.floor_mat
+            } else {
+                c.wall_mat
+            }
+            if mat is .Some(mat_idx) {
+                apply_material_override(mut sample.material_override, mat_idx, weight)
+            }
+        }
+    }
+}
+
+@deterministic
+@inline
+priv fn arch_curve(a: CompiledArch, t: f32) -> pe_math.Vec3 {
+    a.start.add(a.delta.scale(t)).add(pe_math.Vec3.unit_y().scale(4.0f32 * t * (1.0f32 - t) * a.rise))
+}
+
+@deterministic
+@inline
+priv fn arch_curve_d1(a: CompiledArch, t: f32) -> pe_math.Vec3 {
+    a.delta.add(pe_math.Vec3.unit_y().scale(4.0f32 * (1.0f32 - 2.0f32 * t) * a.rise))
+}
+
+@deterministic
+priv fn eval_arch(a: CompiledArch, arch: ArchModifier, p: pe_math.Vec3, mut sample: VolumeSample) {
+    let curve_d2 = pe_math.Vec3.new(0.0f32, -8.0f32 * a.rise, 0.0f32)
+
+    let coarse_segments: u64 = 16u64
+    let best_k: u64 = 0u64
+    let best_d2: f32 = std.f32.INFINITY
+    for k in 0u64..(coarse_segments + 1u64) {
+        let t = k.to_f32() / coarse_segments.to_f32()
+        let d2 = arch_curve(a, t).sub(p).length_squared()
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_k = k
+        }
+    }
+
+    let inv_n = 1.0f32 / coarse_segments.to_f32()
+    let lo = if best_k == 0u64 { 0.0f32 } else { (best_k - 1u64).to_f32() * inv_n }
+    let hi = if best_k == coarse_segments { 1.0f32 } else { (best_k + 1u64).to_f32() * inv_n }
+
+    let inv_phi: f32 = 0.618034f32
+    let x1 = hi - inv_phi * (hi - lo)
+    let x2 = lo + inv_phi * (hi - lo)
+    let f1 = arch_curve(a, x1).sub(p).length_squared()
+    let f2 = arch_curve(a, x2).sub(p).length_squared()
+    for _ in 0u32..6u32 {
+        if f1 < f2 {
+            hi = x2
+            x2 = x1
+            f2 = f1
+            x1 = hi - inv_phi * (hi - lo)
+            f1 = arch_curve(a, x1).sub(p).length_squared()
+        } else {
+            lo = x1
+            x1 = x2
+            f1 = f2
+            x2 = lo + inv_phi * (hi - lo)
+            f2 = arch_curve(a, x2).sub(p).length_squared()
+        }
+    }
+
+    let t = if f1 < f2 { x1 } else { x2 }
+    let best_f = pe_math.f32_min(f1, f2)
+    if best_d2 < best_f {
+        t = best_k.to_f32() * inv_n
+        best_f = best_d2
+    }
+
+    for _ in 0u32..2u32 {
+        let d = arch_curve(a, t).sub(p)
+        let c1 = arch_curve_d1(a, t)
+        let g = d.dot(c1)
+        let h = c1.dot(c1) + d.dot(curve_d2)
+        if h > 1.0e-6f32 {
+            let cand = pe_math.f32_clamp(t - g / h, 0.0f32, 1.0f32)
+            let f_cand = arch_curve(a, cand).sub(p).length_squared()
+            if f_cand < best_f {
+                t = cand
+                best_f = f_cand
+            }
+        }
+    }
+
+    let center = arch_curve(a, t)
+    let tangent = vec3_normalize_or(arch_curve_d1(a, t), pe_math.Vec3.unit_x())
+    let up_n = vec3_normalize_or(tangent.cross(a.side), pe_math.Vec3.unit_y())
+
+    let rel = p.sub(center)
+    let d_side = rel.dot(a.side)
+    let d_up = rel.dot(up_n)
+    let d_tan = rel.dot(tangent)
+
+    let base_sdf = sd_ellipsoid(
+        pe_math.Vec3.new(d_side, d_up, d_tan),
+        pe_math.Vec3.new(a.rx, a.ry, a.r_cap),
+    )
+    let noise = if a.roughness_amp > 1.0e-5f32 {
+        let wl = pe_math.f32_max(arch.thickness * 1.2f32, 2.0f32)
+        fbm_3d(p.x, p.y, p.z, wl, 3u8, 2.0f32, 0.5f32, a.seed) * a.roughness_amp
+    } else {
+        0.0f32
+    }
+    let sdf_arch = base_sdf + noise
+
+    sample.sdf = smin(sample.sdf, sdf_arch, a.union_k)
+
+    if sdf_arch < ARCH_INFLUENCE_BAND {
+        let prox = 1.0f32 - smoothstep_f32(0.0f32, ARCH_INFLUENCE_BAND, sdf_arch)
+        if prox > 0.0f32 {
+            sample.overhang_mask = pe_math.f32_max(sample.overhang_mask, prox)
+            if a.material is .Some(mat_idx) {
+                apply_material_override(mut sample.material_override, mat_idx, prox)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn eval_overhang(o: CompiledOverhang, ov: OverhangModifier, p: pe_math.Vec3, mut sample: VolumeSample) {
+    let p_xz = pe_math.Vec2.new(p.x, p.z)
+    let c_xz = closest_point_on_polyline_2d(p_xz, ov.points.view_of())
+    let delta_xz = p_xz.sub(c_xz)
+    let u = delta_xz.dot(o.dir)
+    let perp = delta_xz.sub(o.dir.scale(u)).length()
+
+    let lip_u_center = 0.5f32 * (o.lip_out - o.lip_back)
+    let lip_u_half = 0.5f32 * (o.lip_out + o.lip_back)
+    let lip_y_center = 0.5f32 * (ov.crest_y + o.lip_min_y)
+    let lip_y_half = 0.5f32 * (ov.crest_y - o.lip_min_y)
+    let lip_round = pe_math.f32_min(0.25f32 * pe_math.f32_min(lip_y_half, lip_u_half), 0.6f32)
+
+    let d_lip_2d = sd_box_2d_rounded(
+        std.f32.abs(u - lip_u_center) - lip_u_half,
+        std.f32.abs(p.y - lip_y_center) - lip_y_half,
+        lip_round,
+    )
+    let d_lip_base = pe_math.Vec2.new(pe_math.f32_max(d_lip_2d, 0.0f32), perp).length() + pe_math.f32_min(d_lip_2d, 0.0f32)
+
+    let cut_u_center = 0.5f32 * (o.cut_out - ov.depth)
+    let cut_u_half = 0.5f32 * (o.cut_out + ov.depth)
+    let cut_y_center = 0.5f32 * (o.lip_min_y + ov.base_y)
+    let cut_y_half = 0.5f32 * (o.lip_min_y - ov.base_y)
+    let cut_round = pe_math.f32_min(0.35f32 * pe_math.f32_min(cut_y_half, cut_u_half), 1.5f32)
+
+    let d_cut_2d = sd_box_2d_rounded(
+        std.f32.abs(u - cut_u_center) - cut_u_half,
+        std.f32.abs(p.y - cut_y_center) - cut_y_half,
+        cut_round,
+    )
+    let d_cut_base = pe_math.Vec2.new(pe_math.f32_max(d_cut_2d, 0.0f32), perp).length() + pe_math.f32_min(d_cut_2d, 0.0f32)
+
+    let strata = if o.roughness_amp > 1.0e-5f32 {
+        let wl = pe_math.f32_max(ov.lip_thickness * 1.4f32, 2.0f32)
+        fbm_3d(p.x * 0.6f32, p.y * 1.6f32, p.z * 0.6f32, wl, 3u8, 2.0f32, 0.5f32, o.seed) * o.roughness_amp
+    } else {
+        0.0f32
+    }
+
+    let d_cut = d_cut_base - strata
+    let d_lip = d_lip_base + strata
+
+    let sdf_before = sample.sdf
+    sample.sdf = smax(sample.sdf, -d_cut, o.cut_k)
+    sample.sdf = smin(sample.sdf, d_lip, o.lip_k)
+
+    let lip_prox = if d_lip < OVERHANG_INFLUENCE_BAND {
+        1.0f32 - smoothstep_f32(0.0f32, OVERHANG_INFLUENCE_BAND, d_lip)
+    } else {
+        0.0f32
+    }
+    let cut_prox = if d_cut < OVERHANG_INFLUENCE_BAND {
+        (1.0f32 - smoothstep_f32(0.0f32, OVERHANG_INFLUENCE_BAND, d_cut))
+            * (1.0f32 - smoothstep_f32(-0.2f32, 0.8f32, sdf_before))
+    } else {
+        0.0f32
+    }
+    let mask = pe_math.f32_max(lip_prox, cut_prox)
+    if mask > 0.0f32 {
+        sample.overhang_mask = pe_math.f32_max(sample.overhang_mask, mask)
+        if o.material is .Some(mat_idx) {
+            apply_material_override(mut sample.material_override, mat_idx, mask)
+        }
+    }
+}
+
+@deterministic
+priv fn eval_boolean(
+    b: CompiledBoolean,
+    bm: BooleanModifier,
+    p: pe_math.Vec3,
+    base_h: f32,
+    mut sample: VolumeSample,
+) {
+    let local = b.inv_rot.mul_vec3(p.sub(b.center))
+    let d = match bm.shape {
+        .Sphere => local.length() - b.half.min_element()
+        .Box => {
+            let q = local.abs().sub(b.half)
+            q.max(pe_math.Vec3.zero()).length() + pe_math.f32_min(q.max_element(), 0.0f32)
+        }
+        .Capsule => {
+            let r = pe_math.f32_min(pe_math.f32_min(b.half.x, b.half.z), b.half.y)
+            let h = pe_math.f32_max(b.half.y - r, 0.0f32)
+            let cy = pe_math.f32_clamp(local.y, -h, h)
+            local.sub(pe_math.Vec3.new(0.0f32, cy, 0.0f32)).length() - r
+        }
+        .Cylinder => {
+            let r = pe_math.f32_min(b.half.x, b.half.z)
+            let dx = pe_math.Vec2.new(local.x, local.z).length() - r
+            let dy = std.f32.abs(local.y) - b.half.y
+            pe_math.Vec2.new(pe_math.f32_max(dx, 0.0f32), pe_math.f32_max(dy, 0.0f32)).length()
+                + pe_math.f32_min(pe_math.f32_max(dx, dy), 0.0f32)
+        }
+        .Ellipsoid => sd_ellipsoid(local, b.half)
+    }
+
+    let sdf_before = sample.sdf
+    match bm.op {
+        .Add => sample.sdf = pe_math.f32_min(sample.sdf, d)
+        .Subtract => sample.sdf = pe_math.f32_max(sample.sdf, -d)
+        .SmoothAdd => sample.sdf = smin(sample.sdf, d, b.eff_k)
+        .SmoothSubtract => sample.sdf = smax(sample.sdf, -d, b.eff_k)
+    }
+
+    if d < BOOLEAN_INFLUENCE_BAND {
+        let prox = 1.0f32 - smoothstep_f32(0.0f32, BOOLEAN_INFLUENCE_BAND, d)
+        if prox > 0.0f32 {
+            if b.is_sub {
+                if p.y < base_h - 0.5f32 {
+                    sample.cave_interior = pe_math.f32_max(sample.cave_interior, prox)
+                }
+                if b.material is .Some(mat_idx) {
+                    let underground = 1.0f32 - smoothstep_f32(-0.2f32, 0.8f32, sdf_before)
+                    apply_material_override(mut sample.material_override, mat_idx, prox * underground)
+                }
+            } else {
+                if b.material is .Some(mat_idx) {
+                    apply_material_override(mut sample.material_override, mat_idx, prox)
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn eval_noise3d(
+    n: CompiledNoise3d,
+    nm: Noise3dModifier,
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+    mut cached_slope_deg: Option<f32>,
+    mut sample: VolumeSample,
+) {
+    let weight: f32 = 1.0f32
+    if n.region_idx is .Some(reg_idx) {
+        let r = spec.regions[reg_idx]
+        weight *= region_mask(r, p.x, p.z)
+        if weight <= 1.0e-6f32 { return }
+    }
+    if nm.min_slope_deg > 0.0f32 {
+        let slope = match cached_slope_deg {
+            .Some(v) => v
+            .None => {
+                let s = field.sample_slope_deg(p.x, p.z)
+                cached_slope_deg = .Some(s)
+                s
+            }
+        }
+        weight *= smoothstep_f32(nm.min_slope_deg - 5.0f32, nm.min_slope_deg + 5.0f32, slope)
+        if weight <= 1.0e-6f32 { return }
+    }
+    let disp = fbm_3d(p.x, p.y, p.z, nm.wavelength, nm.octaves, 2.0f32, 0.5f32, n.seed) * nm.amplitude * weight
+    sample.sdf += disp
+}
+
+// ---------------------------------------------------------------------------
+// Scalar / geometry primitives
+// ---------------------------------------------------------------------------
+
+@deterministic
+@inline
+priv fn sd_ellipsoid(p: pe_math.Vec3, r_in: pe_math.Vec3) -> f32 {
+    let r = r_in.max(pe_math.Vec3.splat(1.0e-4f32))
+    let k0 = p.div(r).length()
+    if k0 < 1.0e-6f32 {
+        return -r.min_element()
+    }
+    let k1 = p.div(r.mul(r)).length()
+    k0 * (k0 - 1.0f32) / k1
+}
+
+@deterministic
+@inline
+priv fn sd_box_2d_rounded(u_dist: f32, y_dist: f32, r: f32) -> f32 {
+    let qu = u_dist + r
+    let qy = y_dist + r
+    pe_math.Vec2.new(pe_math.f32_max(qu, 0.0f32), pe_math.f32_max(qy, 0.0f32)).length()
+        + pe_math.f32_min(pe_math.f32_max(qu, qy), 0.0f32)
+        - r
+}
+
+@deterministic
+@inline
+priv fn rotated_box_half_extents(m: pe_math.Mat3, half: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        std.f32.abs(m.x_axis.x) * half.x + std.f32.abs(m.y_axis.x) * half.y + std.f32.abs(m.z_axis.x) * half.z,
+        std.f32.abs(m.x_axis.y) * half.x + std.f32.abs(m.y_axis.y) * half.y + std.f32.abs(m.z_axis.y) * half.z,
+        std.f32.abs(m.x_axis.z) * half.x + std.f32.abs(m.y_axis.z) * half.y + std.f32.abs(m.z_axis.z) * half.z,
+    )
+}
+
+@deterministic
+priv fn closest_point_on_polyline_2d(p: pe_math.Vec2, points: [[f32; 2]]) -> pe_math.Vec2 {
+    let best = pe_math.Vec2.from_array(points[0u64])
+    let best_d2 = p.sub(best).length_squared()
+    for i in 0u64..(points.len() - 1u64) {
+        let a = pe_math.Vec2.from_array(points[i])
+        let b = pe_math.Vec2.from_array(points[i + 1u64])
+        let ab = b.sub(a)
+        let len_sq = ab.length_squared()
+        let t = if len_sq > 1.0e-12f32 {
+            pe_math.f32_clamp(p.sub(a).dot(ab) / len_sq, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let q = a.add(ab.scale(t))
+        let d2 = p.sub(q).length_squared()
+        if d2 < best_d2 {
+            best_d2 = d2
+            best = q
+        }
+    }
+    best
+}
+
+@inline
+priv fn apply_material_override(mut slot: Option<(u64, f32)>, mat_idx: u64, weight: f32) {
+    let w = pe_math.f32_clamp(weight, 0.0f32, 1.0f32)
+    if w <= 1.0e-4f32 { return }
+    match slot {
+        .None => slot = .Some((mat_idx, w))
+        .Some((cur_idx, cur_w)) => {
+            if cur_idx == mat_idx {
+                slot = .Some((mat_idx, pe_math.f32_max(cur_w, w)))
+            } else if w >= cur_w {
+                slot = .Some((mat_idx, w))
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn modifier_seed(base_seed: u32, id: str, mod_idx: u64) -> u32 {
+    let h: u32 = base_seed * 0x9e37_79b9u32 + (mod_idx.to_u32() * 0x85eb_ca6bu32)
+    let raw: [u8] = id
+    for i in 0u64..raw.len() {
+        h ^= raw[i].to_u32()
+        h *= 0x0100_0193u32
+    }
+    h ^= h >> 16u32
+    h *= 0x7feb_352du32
+    h ^= h >> 15u32
+    h
+}

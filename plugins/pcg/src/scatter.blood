@@ -1,0 +1,659 @@
+/// Bounded deterministic scatter over both 3D multi-layer mesh terrain (caves, ceilings,
+/// erosion/material/region/road masks, 3D spacing) and legacy heightfield terrain, plus
+/// `SimPool`-parallel tiled region scatter (1:1 port of `plugins/pcg/src/gen/scatter.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceMode {
+    Top
+    All
+    CaveFloor
+    Ceiling
+}
+
+pub fn SurfaceMode.is_top(m: SurfaceMode) -> bool { m == .Top }
+
+pub fn SurfaceMode.from_str(s: str) -> SurfaceMode fails { PcgError } {
+    if s == "top" { return .Top }
+    if s == "all" { return .All }
+    if s == "caveFloor" { return .CaveFloor }
+    if s == "ceiling" { return .Ceiling }
+    fail pcg_err("Unknown SurfaceMode $s")
+}
+
+pub struct SurfaceMaskFilter {
+    pub min_flow: Option<f32>
+    pub max_flow: Option<f32>
+    pub min_wear: Option<f32>
+    pub max_wear: Option<f32>
+    pub min_sediment: Option<f32>
+    pub min_talus: Option<f32>
+    pub min_wetness: Option<f32>
+    pub max_wetness: Option<f32>
+    pub cave_interior: Option<bool>
+    pub overhang: Option<bool>
+    pub terrain_material: Option<str>
+    pub terrain_region: Option<str>
+    pub avoid_roads: Option<bool>
+    pub clear_paths: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceMaskReject {
+    Ok
+    Path
+    Mask
+    Material
+    TerrainRegion
+}
+
+priv fn check_unit_opt(v: Option<f32>, label: str) fails { PcgError } {
+    if v is .Some(x) {
+        if !std.f32.is_finite(x) || x < 0.0f32 || x > 1.0f32 {
+            fail pcg_err("$label must be a finite value in [0, 1]")
+        }
+    }
+}
+
+priv fn check_pair_opt(lo: Option<f32>, hi: Option<f32>, label: str) fails { PcgError } {
+    if lo is .Some(a) && hi is .Some(b) {
+        if a > b { fail pcg_err("$label minimum must not exceed maximum") }
+    }
+}
+
+pub fn SurfaceMaskFilter.validate(f: SurfaceMaskFilter) fails { PcgError } {
+    check_unit_opt(f.min_flow, "minFlow")?
+    check_unit_opt(f.max_flow, "maxFlow")?
+    check_pair_opt(f.min_flow, f.max_flow, "flow")?
+    check_unit_opt(f.min_wear, "minWear")?
+    check_unit_opt(f.max_wear, "maxWear")?
+    check_pair_opt(f.min_wear, f.max_wear, "wear")?
+    check_unit_opt(f.min_sediment, "minSediment")?
+    check_unit_opt(f.min_talus, "minTalus")?
+    check_unit_opt(f.min_wetness, "minWetness")?
+    check_unit_opt(f.max_wetness, "maxWetness")?
+    check_pair_opt(f.min_wetness, f.max_wetness, "wetness")?
+}
+
+@inline
+pub fn SurfaceMaskFilter.skips_roads(f: SurfaceMaskFilter) -> bool {
+    f.avoid_roads ?? f.clear_paths
+}
+
+@deterministic
+pub fn SurfaceMaskFilter.check(f: SurfaceMaskFilter, s: TerrainSurfaceSample) -> SurfaceMaskReject {
+    if f.skips_roads() && s.road_mask > 0.25f32 { return .Path }
+    if (f.min_flow is .Some(lo) && s.flow < lo)
+        || (f.max_flow is .Some(hi) && s.flow > hi)
+        || (f.min_wear is .Some(lo) && s.wear < lo)
+        || (f.max_wear is .Some(hi) && s.wear > hi)
+        || (f.min_sediment is .Some(lo) && s.sediment < lo)
+        || (f.min_talus is .Some(lo) && s.talus < lo)
+        || (f.min_wetness is .Some(lo) && s.wetness < lo)
+        || (f.max_wetness is .Some(hi) && s.wetness > hi)
+        || (f.cave_interior is .Some(w) && ((s.cave_interior > 0.25f32) != w))
+        || (f.overhang is .Some(w) && ((s.overhang > 0.25f32) != w))
+    {
+        return .Mask
+    }
+    if f.terrain_material is .Some(m) && s.dominant_material != m {
+        return .Material
+    }
+    if f.terrain_region is .Some(r) {
+        let found = false
+        for i in 0u64..s.regions.len() { if s.regions[i] == r { found = true; break } }
+        if !found { return .TerrainRegion }
+    }
+    .Ok
+}
+
+@deterministic
+pub fn normalized_surface_normal(normal: [f32; 3]) -> pe_math.DVec3 {
+    let v = vector(normal)
+    let l2 = v.length_squared()
+    if std.f64.is_finite(l2) && l2 > 1.0e-12 { v.scale(1.0 / std.f64.sqrt(l2)) } else { pe_math.DVec3.unit_y() }
+}
+
+@deterministic
+pub fn align_y_to_normal(normal: [f32; 3]) -> [f32; 4] {
+    let n = normalized_surface_normal(normal)
+    dquat_to_f32_array(dquat_from_rotation_arc(pe_math.DVec3.unit_y(), n).normalize())
+}
+
+@deterministic
+pub fn effective_slope_deg(sample: TerrainSurfaceSample, mode: SurfaceMode) -> f32 {
+    let n = normalized_surface_normal(sample.normal)
+    match mode {
+        .Ceiling => f64_to_deg(std.f64.acos(pe_math.f64_clamp(-n.y, -1.0, 1.0))).to_f32()
+        _ => {
+            let from_n = f64_to_deg(std.f64.acos(pe_math.f64_clamp(n.y, -1.0, 1.0))).to_f32()
+            if from_n > 1.0e-3f32 || sample.slope_deg <= 0.0f32 { from_n } else { sample.slope_deg }
+        }
+    }
+}
+
+@deterministic
+pub fn select_surface_hit_indices(column: [TerrainSurfaceSample], mode: SurfaceMode) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if column.is_empty() { return out }
+    match mode {
+        .Top => { out.push(column.len() - 1u64) }
+        .All => { for i in 0u64..column.len() { out.push(i) } }
+        .CaveFloor => {
+            for idx in 0u64..column.len() {
+                let ny = normalized_surface_normal(column[idx].normal).y
+                let under_roof = false
+                for j in (idx + 1u64)..column.len() {
+                    if normalized_surface_normal(column[j].normal).y < -0.25 { under_roof = true; break }
+                }
+                if ny > 0.25 && (column[idx].cave_interior > 0.25f32 || under_roof) {
+                    out.push(idx)
+                }
+            }
+        }
+        .Ceiling => {
+            for idx in 0u64..column.len() {
+                if normalized_surface_normal(column[idx].normal).y < -0.25 { out.push(idx) }
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn clearance_sphere_center(translation: [f32; 3], normal: pe_math.DVec3, radius: f32) -> [f32; 3] {
+    if normal.y < -0.25 {
+        [
+            translation[0u64] + normal.x.to_f32() * (radius + 0.001f32),
+            translation[1u64] + normal.y.to_f32() * (radius + 0.001f32),
+            translation[2u64] + normal.z.to_f32() * (radius + 0.001f32),
+        ]
+    } else {
+        [translation[0u64], translation[1u64] + radius + 0.001f32, translation[2u64]]
+    }
+}
+
+@derive(Eq)
+pub struct Scatter {
+    pub state: RandomState
+    pub bounds: [f32; 4]
+    pub count: u64
+    pub regions: Vec<Region>
+    pub spacing: f32
+    pub attempts: u8
+    pub scale: [f32; 2]
+    pub yaw_degrees: [f32; 2]
+    pub offset: f32
+    pub align_normal: bool
+    pub max_slope_degrees: Option<f32>
+    pub max_water_depth: Option<f32>
+    pub height_range: Option<[f32; 2]>
+    pub clear_paths: bool
+    pub clearance: Option<f32>
+    pub filter: QueryFilter
+    pub surface_mode: SurfaceMode
+    pub min_flow: Option<f32>
+    pub max_flow: Option<f32>
+    pub min_wear: Option<f32>
+    pub max_wear: Option<f32>
+    pub min_sediment: Option<f32>
+    pub min_talus: Option<f32>
+    pub min_wetness: Option<f32>
+    pub max_wetness: Option<f32>
+    pub cave_interior: Option<bool>
+    pub overhang: Option<bool>
+    pub terrain_material: Option<str>
+    pub terrain_region: Option<str>
+    pub avoid_roads: Option<bool>
+}
+
+pub fn Scatter.from_json(v: std.json.Value) -> Scatter fails { PcgError } {
+    jcheck_fields(v, [
+        "state", "bounds", "count", "regions", "spacing", "attempts", "scale", "yawDegrees",
+        "offset", "alignNormal", "maxSlopeDegrees", "maxWaterDepth", "heightRange", "clearPaths",
+        "clearance", "filter", "surfaceMode", "minFlow", "maxFlow", "minWear", "maxWear",
+        "minSediment", "minTalus", "minWetness", "maxWetness", "caveInterior", "overhang",
+        "terrainMaterial", "terrainRegion", "avoidRoads",
+    ], "Scatter")?
+    let .Some(sv) = jget(v, "state") else { fail pcg_err("Scatter requires state") }
+    let .Some(bv) = jget(v, "bounds") else { fail pcg_err("Scatter requires bounds") }
+    let .Some(bounds) = j_as_vec4_f32(bv) else { fail pcg_err("Invalid Scatter.bounds") }
+    let .Some(count) = jget_u64(v, "count") else { fail pcg_err("Scatter requires count") }
+    let regions = match jget(v, "regions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+    let scale = match jget(v, "scale") { .Some(scv) => j_as_vec2_f32(scv) ?? [1.0f32, 1.0f32], .None => [1.0f32, 1.0f32] }
+    let yaw_degrees = match jget(v, "yawDegrees") { .Some(yv) => j_as_vec2_f32(yv) ?? [0.0f32, 360.0f32], .None => [0.0f32, 360.0f32] }
+    let height_range: Option<[f32; 2]> = match jget(v, "heightRange") {
+        .Some(hv) => if hv is .Null { .None } else { j_as_vec2_f32(hv) }
+        .None => .None
+    }
+    let filter = match jget(v, "filter") { .Some(fv) => QueryFilter.from_json(fv)?, .None => QueryFilter.default() }
+    let surface_mode: SurfaceMode = match jget_str(v, "surfaceMode") { .Some(s) => SurfaceMode.from_str(s)?, .None => .Top }
+    Scatter {
+        state: RandomState.from_json(sv)?
+        bounds, count, regions: move regions
+        spacing: jget_f32(v, "spacing") ?? 0.0f32
+        attempts: (jget_u64(v, "attempts") ?? 10u64).to_u8()
+        scale, yaw_degrees
+        offset: jget_f32(v, "offset") ?? 0.0f32
+        align_normal: jget_flag(v, "alignNormal")
+        max_slope_degrees: jget_f32(v, "maxSlopeDegrees")
+        max_water_depth: jget_f32(v, "maxWaterDepth")
+        height_range
+        clear_paths: jget_flag(v, "clearPaths")
+        clearance: jget_f32(v, "clearance")
+        filter: move filter
+        surface_mode
+        min_flow: jget_f32(v, "minFlow"), max_flow: jget_f32(v, "maxFlow")
+        min_wear: jget_f32(v, "minWear"), max_wear: jget_f32(v, "maxWear")
+        min_sediment: jget_f32(v, "minSediment"), min_talus: jget_f32(v, "minTalus")
+        min_wetness: jget_f32(v, "minWetness"), max_wetness: jget_f32(v, "maxWetness")
+        cave_interior: jget_bool(v, "caveInterior"), overhang: jget_bool(v, "overhang")
+        terrain_material: jget_str(v, "terrainMaterial"), terrain_region: jget_str(v, "terrainRegion")
+        avoid_roads: jget_bool(v, "avoidRoads")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub slot: u32
+    pub transform: Transform
+    pub variation: u32
+}
+
+pub fn Placement.to_json(p: Placement) -> std.json.Value {
+    let o = JObj.new()
+    o.put("slot", ju32(p.slot))
+    o.put("transform", p.transform.to_json())
+    o.put("variation", ju32(p.variation))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rejections {
+    pub region_rej: u32
+    pub hole: u32
+    pub spacing: u32
+    pub height: u32
+    pub slope: u32
+    pub water: u32
+    pub path: u32
+    pub body: u32
+    pub surface: u32
+    pub mask: u32
+    pub material: u32
+    pub terrain_region: u32
+}
+
+pub fn Rejections.default() -> Rejections {
+    Rejections {
+        region_rej: 0u32, hole: 0u32, spacing: 0u32, height: 0u32, slope: 0u32, water: 0u32,
+        path: 0u32, body: 0u32, surface: 0u32, mask: 0u32, material: 0u32, terrain_region: 0u32,
+    }
+}
+
+pub fn Rejections.to_json(r: Rejections) -> std.json.Value {
+    let o = JObj.new()
+    o.put("region", ju32(r.region_rej))
+    if r.hole != 0u32 { o.put("hole", ju32(r.hole)) }
+    o.put("spacing", ju32(r.spacing))
+    o.put("height", ju32(r.height))
+    o.put("slope", ju32(r.slope))
+    o.put("water", ju32(r.water))
+    o.put("path", ju32(r.path))
+    o.put("body", ju32(r.body))
+    if r.surface != 0u32 { o.put("surface", ju32(r.surface)) }
+    if r.mask != 0u32 { o.put("mask", ju32(r.mask)) }
+    if r.material != 0u32 { o.put("material", ju32(r.material)) }
+    if r.terrain_region != 0u32 { o.put("terrainRegion", ju32(r.terrain_region)) }
+    o.build()
+}
+
+@derive(Eq)
+pub struct ScatterResult {
+    pub placements: Vec<Placement>
+    pub requested: u64
+    pub attempts: u32
+    pub rejected: Rejections
+    pub next: RandomState
+}
+
+priv fn Scatter.surface_mask_filter(s: Scatter) -> SurfaceMaskFilter {
+    SurfaceMaskFilter {
+        min_flow: s.min_flow, max_flow: s.max_flow,
+        min_wear: s.min_wear, max_wear: s.max_wear,
+        min_sediment: s.min_sediment, min_talus: s.min_talus,
+        min_wetness: s.min_wetness, max_wetness: s.max_wetness,
+        cave_interior: s.cave_interior, overhang: s.overhang,
+        terrain_material: match s.terrain_material { .Some(m) => .Some(m.clone()), .None => .None },
+        terrain_region: match s.terrain_region { .Some(r) => .Some(r.clone()), .None => .None },
+        avoid_roads: s.avoid_roads, clear_paths: s.clear_paths,
+    }
+}
+
+priv fn cell_key(i: i32, j: i32) -> str { "${i}:${j}" }
+
+priv fn ordered_f32_pair(r: [f32; 2], lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(r[0u64]) && std.f32.is_finite(r[1u64]) && lo <= r[0u64] && r[0u64] <= r[1u64] && r[1u64] <= hi
+}
+
+@deterministic
+pub fn Scatter.build(s: Scatter, t: Terrain, water_y: f32, physics: Option<PhysicsWorld>) -> ScatterResult fails { PcgError } {
+    s.build_inner(t, water_y, physics, .None)?
+}
+
+@deterministic
+pub fn Scatter.build_for_project(s: Scatter, p: PcgProject, physics: Option<PhysicsWorld>) -> ScatterResult fails { PcgError } {
+    s.build_inner(p.terrain, p.water_y, physics, p.mesh_terrain)?
+}
+
+@deterministic
+priv fn Scatter.build_inner(
+    s: Scatter,
+    t: Terrain,
+    water_y: f32,
+    physics: Option<PhysicsWorld>,
+    mesh_mode: MeshTerrainMode,
+) -> ScatterResult fails { PcgError } {
+    t.validate()?
+    let mask_filter = s.surface_mask_filter()
+    mask_filter.validate()?
+    let x0 = s.bounds[0u64]; let z0 = s.bounds[1u64]; let x1 = s.bounds[2u64]; let z1 = s.bounds[3u64]
+    let bounds_ok = std.f32.is_finite(x0) && std.f32.abs(x0) <= 2000.0f32
+        && std.f32.is_finite(z0) && std.f32.abs(z0) <= 2000.0f32
+        && std.f32.is_finite(x1) && std.f32.abs(x1) <= 2000.0f32
+        && std.f32.is_finite(z1) && std.f32.abs(z1) <= 2000.0f32
+        && x0 < x1 && z0 < z1
+    let slope_ok = match s.max_slope_degrees { .Some(x) => std.f32.is_finite(x) && x >= 0.0f32 && x <= 90.0f32, .None => true }
+    let water_ok = match s.max_water_depth { .Some(x) => std.f32.is_finite(x) && x >= 0.0f32 && x <= 4096.0f32, .None => true }
+    let hr_ok = match s.height_range { .Some(r) => ordered_f32_pair(r, -4096.0f32, 4096.0f32), .None => true }
+    let clr_ok = match s.clearance { .Some(r) => std.f32.is_finite(r) && r >= 0.001f32 && r <= 100.0f32, .None => true }
+    if !bounds_ok || s.count < 1u64 || s.count > 8192u64 || s.attempts < 1u8 || s.attempts > 32u8
+        || !ordered_f32_pair(s.scale, 0.001f32, 200.0f32)
+        || !ordered_f32_pair(s.yaw_degrees, -36000.0f32, 36000.0f32)
+        || !std.f32.is_finite(s.spacing) || s.spacing < 0.0f32 || s.spacing > 1024.0f32
+        || (s.spacing > 0.0f32 && s.spacing < 0.001f32)
+        || !std.f32.is_finite(s.offset) || std.f32.abs(s.offset) > 1024.0f32
+        || !std.f32.is_finite(water_y)
+        || !slope_ok || !water_ok || !hr_ok || !clr_ok
+    {
+        fail pcg_err("Expected ordered XZ bounds within ±2000 m, 1–8192 slots, attempts 1–32, nonnegative spacing, ordered scale and yaw ranges, and finite constraints")
+    }
+    let reg_verts: u64 = 0u64
+    for i in 0u64..s.regions.len() { reg_verts += s.regions[i].vertices() }
+    if s.regions.len() > 128u64 || reg_verts > 4096u64 {
+        fail pcg_err("Scatter mask exceeds 128 regions or 4096 points")
+    }
+    let masks = Vec.with_capacity<Region>(s.regions.len())
+    for i in 0u64..s.regions.len() { masks.push(s.regions[i].normalized()?) }
+
+    if s.state.cursor.to_u64() + s.count > 0xffff_ffffu64 {
+        fail pcg_err("Scatter stream exhausted")
+    }
+    let next = s.state.clone_state()
+    next.cursor = (s.state.cursor.to_u64() + s.count).to_u32()
+    let root = RandomStream.new(s.state.clone_state())?
+    let result = ScatterResult {
+        placements: Vec.new<Placement>()
+        requested: s.count
+        attempts: 0u32
+        rejected: Rejections.default()
+        next: move next
+    }
+    if s.clearance is .Some(_) && physics is .None {
+        fail pcg_err("A scene is required for Body clearance")
+    }
+    let spacing = s.spacing.to_f64()
+
+    if !(mesh_mode is .None) {
+        let cells3 = pe_codec.SortedMap.new<Vec<pe_math.DVec3>>()
+        let spacing_3d = !s.surface_mode.is_top()
+        for idx in 0u64..s.count {
+            std.fuel.charge(1u64)
+            let slot = s.state.cursor + idx.to_u32()
+            let stream = root.fork(slot)
+            let sc = (s.scale[0u64].to_f64() + (s.scale[1u64].to_f64() - s.scale[0u64].to_f64()) * stream.unit()?).to_f32()
+            let yaw = f64_to_rad(s.yaw_degrees[0u64].to_f64() + (s.yaw_degrees[1u64].to_f64() - s.yaw_degrees[0u64].to_f64()) * stream.unit()?)
+            let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
+            for att in 0u8..s.attempts {
+                result.attempts += 1u32
+                let x = (x0.to_f64() + (x1.to_f64() - x0.to_f64()) * stream.unit()?).to_f32()
+                let z = (z0.to_f64() + (z1.to_f64() - z0.to_f64()) * stream.unit()?).to_f32()
+                let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
+                if !masks.is_empty() {
+                    let in_m = false
+                    for mi in 0u64..masks.len() { if masks[mi].contains([pt2.x, pt2.y]) { in_m = true; break } }
+                    if !in_m { result.rejected.region_rej += 1u32; continue }
+                }
+                let column = sample_mesh_terrain_column(mesh_mode, x, z)
+                if column.is_empty() { result.rejected.hole += 1u32; continue }
+                let hit_idxs = select_surface_hit_indices(column.view_of(), s.surface_mode)
+                if hit_idxs.is_empty() { result.rejected.surface += 1u32; continue }
+                let ci = if spacing > 0.0 { std.f64.floor(pt2.x / spacing).to_i32() } else { 0i32 }
+                let cj = if spacing > 0.0 { std.f64.floor(pt2.y / spacing).to_i32() } else { 0i32 }
+
+                let valid_trans = Vec.new<[f32; 3]>()
+                let valid_norm = Vec.new<pe_math.DVec3>()
+                let valid_pt3 = Vec.new<pe_math.DVec3>()
+                let first_rej: u8 = 0u8 // 0=none,1=surface,2=height,3=path,4=mask,5=mat,6=treg,7=water,8=slope,9=spacing,10=body
+
+                for hi in 0u64..hit_idxs.len() {
+                    let hit = column[hit_idxs[hi]]
+                    let height = hit.point[1u64]
+                    if s.height_range is .Some(hr) && (height < hr[0u64] || height > hr[1u64]) {
+                        if first_rej == 0u8 { first_rej = 2u8 }
+                        continue
+                    }
+                    let mres = mask_filter.check(hit)
+                    if !(mres is .Ok) {
+                        if first_rej == 0u8 {
+                            first_rej = match mres {
+                                .Path => 3u8, .Mask => 4u8, .Material => 5u8, .TerrainRegion => 6u8, .Ok => 0u8
+                            }
+                        }
+                        continue
+                    }
+                    if s.max_water_depth is .Some(lim) {
+                        if t.rest_water_height(water_y, x, z) is .Some(wh) && (wh - height > lim) {
+                            if first_rej == 0u8 { first_rej = 7u8 }
+                            continue
+                        }
+                    }
+                    if s.max_slope_degrees is .Some(mx) && effective_slope_deg(hit, s.surface_mode) > mx + 1.0e-4f32 {
+                        if first_rej == 0u8 { first_rej = 8u8 }
+                        continue
+                    }
+                    let pt3 = pe_math.DVec3.new(x.to_f64(), height.to_f64(), z.to_f64())
+                    if spacing > 0.0 {
+                        let sp2 = spacing * spacing
+                        let close = false
+                        for da in -1i32..=1i32 {
+                            for db in -1i32..=1i32 {
+                                if cells3.get_view(cell_key(ci + da, cj + db)) is .Some(v) {
+                                    for k in 0u64..v.len() {
+                                        let d2 = if spacing_3d {
+                                            dvec3_dist_sq(v[k], pt3)
+                                        } else {
+                                            dvec2_dist_sq(pe_math.DVec2.new(v[k].x, v[k].z), pt2)
+                                        }
+                                        if d2 < sp2 { close = true; break }
+                                    }
+                                }
+                                if close { break }
+                            }
+                            if close { break }
+                        }
+                        if close {
+                            if first_rej == 0u8 { first_rej = 9u8 }
+                            continue
+                        }
+                    }
+                    let normal = normalized_surface_normal(hit.normal)
+                    let translation: [f32; 3] = [x, height + s.offset, z]
+                    if s.clearance is .Some(r) && physics is .Some(pw) {
+                        let f = s.filter.clone_filter()
+                        f.limit = 1u64
+                        f.terrain = false
+                        let ov = PhysicsQuery.Overlap {
+                            shape: .Sphere { radius: r }
+                            translation: clearance_sphere_center(translation, normal, r)
+                            rotation: UNIT_QUAT_F32
+                            filter: move f
+                        }
+                        if !pw.query(t, ov)?.is_empty() {
+                            if first_rej == 0u8 { first_rej = 10u8 }
+                            continue
+                        }
+                    }
+                    valid_trans.push(translation)
+                    valid_norm.push(normal)
+                    valid_pt3.push(pt3)
+                }
+
+                if valid_trans.is_empty() {
+                    if first_rej == 2u8 { result.rejected.height += 1u32 }
+                    else if first_rej == 3u8 { result.rejected.path += 1u32 }
+                    else if first_rej == 4u8 { result.rejected.mask += 1u32 }
+                    else if first_rej == 5u8 { result.rejected.material += 1u32 }
+                    else if first_rej == 6u8 { result.rejected.terrain_region += 1u32 }
+                    else if first_rej == 7u8 { result.rejected.water += 1u32 }
+                    else if first_rej == 8u8 { result.rejected.slope += 1u32 }
+                    else if first_rej == 9u8 { result.rejected.spacing += 1u32 }
+                    else if first_rej == 10u8 { result.rejected.body += 1u32 }
+                    else { result.rejected.surface += 1u32 }
+                    continue
+                }
+                let pick = (variation.to_u64() + att.to_u64()) % valid_trans.len()
+                let trans = valid_trans[pick]
+                let norm = valid_norm[pick]
+                let pt3 = valid_pt3[pick]
+                if spacing > 0.0 {
+                    let ck = cell_key(ci, cj)
+                    let vec_c = cells3.remove(ck) ?? Vec.new<pe_math.DVec3>()
+                    vec_c.push(pt3)
+                    let _ = cells3.insert(move ck, move vec_c)
+                }
+                let up = if s.align_normal { dquat_from_rotation_arc(pe_math.DVec3.unit_y(), norm) } else { pe_math.DQuat.identity() }
+                let q = up.mul_quat(spin(pe_math.DVec3.unit_y(), yaw)).normalize()
+                result.placements.push(Placement {
+                    slot, variation,
+                    transform: Transform { translation: trans, rotation: dquat_to_f32_array(q), scale: [sc, sc, sc] },
+                })
+                break
+            }
+        }
+        return result
+    }
+
+    // Legacy heightfield path
+    let cells = pe_codec.SortedMap.new<Vec<pe_math.DVec2>>()
+    let floor_y: Option<f64> = match s.max_slope_degrees {
+        .Some(v) => .Some(dvec2_from_angle(f64_to_rad(v.to_f64())).x)
+        .None => .None
+    }
+    let skip_paths = mask_filter.skips_roads()
+    for idx in 0u64..s.count {
+        std.fuel.charge(1u64)
+        let slot = s.state.cursor + idx.to_u32()
+        let stream = root.fork(slot)
+        let sc = (s.scale[0u64].to_f64() + (s.scale[1u64].to_f64() - s.scale[0u64].to_f64()) * stream.unit()?).to_f32()
+        let yaw = f64_to_rad(s.yaw_degrees[0u64].to_f64() + (s.yaw_degrees[1u64].to_f64() - s.yaw_degrees[0u64].to_f64()) * stream.unit()?)
+        let variation = stream.integer(-2147483648i32, 2147483647i32)?.to_u32()
+        for _ in 0u8..s.attempts {
+            result.attempts += 1u32
+            let x = (x0.to_f64() + (x1.to_f64() - x0.to_f64()) * stream.unit()?).to_f32()
+            let z = (z0.to_f64() + (z1.to_f64() - z0.to_f64()) * stream.unit()?).to_f32()
+            let pt2 = pe_math.DVec2.new(x.to_f64(), z.to_f64())
+            if !masks.is_empty() {
+                let in_m = false
+                for mi in 0u64..masks.len() { if masks[mi].contains([pt2.x, pt2.y]) { in_m = true; break } }
+                if !in_m { result.rejected.region_rej += 1u32; continue }
+            }
+            if t.hole(x, z) { result.rejected.hole += 1u32; continue }
+            let ci: i32 = 0i32
+            let cj: i32 = 0i32
+            if spacing > 0.0 {
+                ci = std.f64.floor(pt2.x / spacing).to_i32()
+                cj = std.f64.floor(pt2.y / spacing).to_i32()
+                let sp2 = spacing * spacing
+                let close = false
+                for da in -1i32..=1i32 {
+                    for db in -1i32..=1i32 {
+                        if cells.get_view(cell_key(ci + da, cj + db)) is .Some(v) {
+                            for k in 0u64..v.len() {
+                                if dvec2_dist_sq(v[k], pt2) < sp2 { close = true; break }
+                            }
+                        }
+                        if close { break }
+                    }
+                    if close { break }
+                }
+                if close { result.rejected.spacing += 1u32; continue }
+            }
+            let height = if t.form == .Void { 0.0f32 } else { t.height(x, z) }
+            if s.height_range is .Some(hr) && (height < hr[0u64] || height > hr[1u64]) {
+                result.rejected.height += 1u32; continue
+            }
+            if skip_paths && t.road(x, z) < 1.0f32 {
+                result.rejected.path += 1u32; continue
+            }
+            if s.max_water_depth is .Some(lim) {
+                if t.rest_water_height(water_y, x, z) is .Some(wh) && (wh - height > lim) {
+                    result.rejected.water += 1u32; continue
+                }
+            }
+            let normal = if (s.align_normal || floor_y is .Some(_)) && t.form != .Void {
+                t.normal(x, z).as_dvec3().normalize()
+            } else {
+                pe_math.DVec3.unit_y()
+            }
+            if floor_y is .Some(grade) && normal.y + 1.0e-7 < grade {
+                result.rejected.slope += 1u32; continue
+            }
+            let translation: [f32; 3] = [x, height + s.offset, z]
+            if s.clearance is .Some(r) && physics is .Some(pw) {
+                let f = s.filter.clone_filter()
+                f.limit = 1u64
+                f.terrain = false
+                let ov = PhysicsQuery.Overlap {
+                    shape: .Sphere { radius: r }
+                    translation: [x, translation[1u64] + r + 0.001f32, z]
+                    rotation: UNIT_QUAT_F32
+                    filter: move f
+                }
+                if !pw.query(t, ov)?.is_empty() {
+                    result.rejected.body += 1u32; continue
+                }
+            }
+            if spacing > 0.0 {
+                let ck = cell_key(ci, cj)
+                let vec_c = cells.remove(ck) ?? Vec.new<pe_math.DVec2>()
+                vec_c.push(pt2)
+                let _ = cells.insert(move ck, move vec_c)
+            }
+            let up = if s.align_normal { dquat_from_rotation_arc(pe_math.DVec3.unit_y(), normal) } else { pe_math.DQuat.identity() }
+            let q = up.mul_quat(spin(pe_math.DVec3.unit_y(), yaw)).normalize()
+            result.placements.push(Placement {
+                slot, variation,
+                transform: Transform { translation, rotation: dquat_to_f32_array(q), scale: [sc, sc, sc] },
+            })
+            break
+        }
+    }
+    result
+}
+
+/// Deterministic `SimPool`-parallel tiled region scatter (bit-exact across 1/2/4/8 threads).
+@deterministic
+pub fn scatter_tiles_parallel(tiles: [Scatter], p: PcgProject) -> Vec<Option<ScatterResult>> {
+    let n = tiles.len()
+    let out = Vec.with_capacity<Option<ScatterResult>>(n)
+    for _ in 0u64..n { out.push(.None) }
+    if n == 0u64 { return out }
+    std.sync.SimPool.par_chunks_mut<Option<ScatterResult>>(mut out.items.slice_mut(0u64, n), 1u64, |chunk_idx, mut dst| {
+        if (try tiles[chunk_idx].build_for_project(p, .None)) is .Ok(res) {
+            dst[0u64] = .Some(move res)
+        }
+    })
+    out
+}

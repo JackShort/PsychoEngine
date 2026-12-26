@@ -1,0 +1,244 @@
+/// Model diagnostics (`check_model`): watertightness, outward winding, part bounds, budget,
+/// rest-pose & joint-motion overlaps, off-ground standing check, rig skin loose vertices, and clip limits.
+/// Matches `plugins/modeler/src/kernel/check/` (`f51dca77f`).
+namespace pe_modeler
+
+@derive(Copy, Eq, Show)
+pub enum FindingLevel {
+    Problem
+    Warning
+    Note
+}
+
+@inline
+@deterministic
+pub fn FindingLevel.rank(l: FindingLevel) -> u32 {
+    match l {
+        .Problem => 0u32
+        .Warning => 1u32
+        .Note => 2u32
+    }
+}
+
+@derive(Eq, Show)
+pub struct Finding {
+    pub level: FindingLevel
+    pub code: str
+    pub message: str
+    pub fix: str
+    pub parts: Vec<str>
+    pub at: Option<[f64; 3]>
+}
+
+pub fn Finding.new(level: FindingLevel, code: str, message: str, fix: str) -> Finding {
+    Finding {
+        level
+        code: code.clone()
+        message: message.clone()
+        fix: fix.clone()
+        parts: Vec.new<str>()
+        at: .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct PartCheckRow {
+    pub name: str
+    pub triangles: u64
+    pub volume_m3: f64
+    pub area_m2: f64
+    pub closed: bool
+    pub size: [f64; 3]
+}
+
+pub struct CheckReport {
+    pub ok: bool
+    pub findings: Vec<Finding>
+    pub size: [f64; 3]
+    pub triangles: u64
+    pub parts: Vec<PartCheckRow>
+}
+
+@deterministic
+priv fn parts_touch_declared(a: ModelPart, b: ModelPart) -> bool {
+    for i in 0u64..a.touches.len() { if a.touches[i] == b.name { return true } }
+    for i in 0u64..b.touches.len() { if b.touches[i] == a.name { return true } }
+    false
+}
+
+/// Inspect `model` against `doc` and return an ordered diagnostic `CheckReport`.
+@deterministic
+pub fn check_model(model: Model, doc: Doc) -> CheckReport {
+    let findings = Vec.new<Finding>()
+    let rows = Vec.with_capacity<PartCheckRow>(model.parts.len())
+
+    if model.parts.is_empty() || model.triangles() == 0u64 {
+        findings.push(Finding.new(.Problem, "model_empty", "The model has no triangles.", "Add at least one part with a closed solid."))
+    }
+
+    let world = model.world_rest()
+    let world_solids = Vec.with_capacity<Solid>(model.parts.len())
+    let part_bounds = Vec.with_capacity<Option<Bounds>>(model.parts.len())
+
+    for i in 0u64..model.parts.len() {
+        let p = model.parts[i]
+        let ws = p.solid.clone_solid()
+        ws.transform(world[i])
+        let cl = ws.closure()
+        let vol = ws.volume()
+        let area = ws.area()
+        let b = ws.bounds()
+        let sz: [f64; 3] = match b {
+            .Some(bb) => { let s = bb.size(); [s.x, s.y, s.z] }
+            .None => [0.0f64, 0.0, 0.0]
+        }
+        rows.push(PartCheckRow {
+            name: p.name.clone()
+            triangles: ws.triangles.len()
+            volume_m3: vol
+            area_m2: area
+            closed: cl.is_closed()
+            size: sz
+        })
+        if ws.is_empty() {
+            let f = Finding.new(.Problem, "part_empty", "Part `${p.name}` has no triangles.", "Give the part a non-empty solid.")
+            f.parts.push(p.name.clone())
+            findings.push(move f)
+        } else {
+            if !cl.is_closed() {
+                let f = Finding.new(.Problem, "part_open", "Part `${p.name}` is not watertight (${cl.open} open, ${cl.shared} non-manifold edges).", "Check CSG cuts or polygon windings.")
+                f.parts.push(p.name.clone())
+                findings.push(move f)
+            }
+            if vol <= 0.0 {
+                let f = Finding.new(.Problem, "part_inside_out", "Part `${p.name}` has non-positive volume (${vol} m^3).", "Ensure faces wind counter-clockwise from outside.")
+                f.parts.push(p.name.clone())
+                findings.push(move f)
+            }
+            if cl.degenerate > 0u64 {
+                let f = Finding.new(.Note, "thin_triangles", "Part `${p.name}` has ${cl.degenerate} near-degenerate sliver triangles.", "Increase segment tolerances or remove tiny overlaps.")
+                f.parts.push(p.name.clone())
+                findings.push(move f)
+            }
+        }
+        part_bounds.push(b)
+        world_solids.push(move ws)
+    }
+
+    // Rest-pose inter-part overlap check (respecting `touches` declarations).
+    let np = model.parts.len()
+    for i in 0u64..np {
+        let .Some(bi) = part_bounds[i] else { continue }
+        for j in (i + 1u64)..np {
+            let .Some(bj) = part_bounds[j] else { continue }
+            if parts_touch_declared(model.parts[i], model.parts[j]) { continue }
+            if !Bounds.overlaps(bi, bj, -1.0e-4) { continue }
+            let ov = csg_overlap(world_solids[i], world_solids[j])
+            if ov > 1.0e-6 {
+                let f = Finding.new(
+                    .Warning,
+                    "parts_overlap",
+                    "Parts `${model.parts[i].name}` and `${model.parts[j].name}` overlap by ${ov} m^3.",
+                    "Move them apart or add touches: [\"${model.parts[j].name}\"].",
+                )
+                f.parts.push(model.parts[i].name.clone())
+                f.parts.push(model.parts[j].name.clone())
+                findings.push(move f)
+            }
+        }
+    }
+
+    // Budget checks (triangles, materials, expected size) & standing-on-ground check.
+    let total_tris = model.triangles()
+    if doc.budget.triangles is .Some(lim) {
+        if total_tris > lim.to_u64() {
+            findings.push(Finding.new(
+                .Warning,
+                "too_many_triangles",
+                "Model has ${total_tris} triangles, exceeding budget of ${lim}.",
+                "Lower `segments` or apply `.reduce(...)`.",
+            ))
+        }
+    }
+    if doc.budget.materials is .Some(lim) {
+        if model.materials.len() > lim.to_u64() {
+            findings.push(Finding.new(
+                .Warning,
+                "too_many_materials",
+                "Model defines ${model.materials.len()} materials, exceeding budget of ${lim}.",
+                "Reuse materials across parts.",
+            ))
+        }
+    }
+    let overall_b = model.bounds()
+    let overall_sz: [f64; 3] = match overall_b {
+        .Some(b) => {
+            let s = b.size()
+            if !doc.is_held() && std.f64.abs(b.min.y) > 0.02 {
+                findings.push(Finding.new(
+                    .Warning,
+                    "off_ground",
+                    "Model bottom sits at y = ${b.min.y} m instead of y = 0.",
+                    "Move the model vertically by ${-b.min.y} m or set budget.held = true.",
+                ))
+            }
+            [s.x, s.y, s.z]
+        }
+        .None => [0.0, 0.0, 0.0]
+    }
+    if doc.budget.size is .Some(want) {
+        for ax in 0u64..3u64 {
+            if want[ax] > 0.0 && (overall_sz[ax] > want[ax] * 2.5 || overall_sz[ax] < want[ax] * 0.4) {
+                findings.push(Finding.new(
+                    .Warning,
+                    "wrong_size",
+                    "Model size [${overall_sz[0u64]}, ${overall_sz[1u64]}, ${overall_sz[2u64]}] differs sharply from expected [${want[0u64]}, ${want[1u64]}, ${want[2u64]}].",
+                    "Check metre vs millimetre units.",
+                ))
+                break
+            }
+        }
+    }
+
+    // Skeleton loose-vertex check.
+    if model.skeleton is .Some(sk) {
+        for pi in 0u64..np {
+            if sk.loose.get_view(pi) is .Some(lv) {
+                if !lv.is_empty() {
+                    let f = Finding.new(
+                        .Warning,
+                        "loose_skin",
+                        "Part `${model.parts[pi].name}` has ${lv.len()} vertices far from any bone.",
+                        "Increase bone radius or add a bone covering that region.",
+                    )
+                    f.parts.push(model.parts[pi].name.clone())
+                    findings.push(move f)
+                }
+            }
+        }
+    }
+
+    // Reach gap & overhang checks (`kernel/check/reach.rs`, `333c7d491`).
+    let reach_findings = check_model_reaches(model)
+    for ri in 0u64..reach_findings.len() {
+        let rf = reach_findings[ri]
+        let f = Finding.new(rf.level, rf.code, rf.message, rf.fix)
+        for pi in 0u64..rf.parts.len() { f.parts.push(rf.parts[pi].clone()) }
+        f.at = rf.at
+        findings.push(move f)
+    }
+
+    findings.sort_by(|a: Finding, b: Finding| -> Ordering {
+        unwrap.u32_cmp(a.level.rank(), b.level.rank())
+    })
+    let ok = for i in 0u64..findings.len() {
+        if findings[i].level == .Problem { break false }
+    } else { true }
+    CheckReport {
+        ok
+        findings: move findings
+        size: overall_sz
+        triangles: total_tris
+        parts: move rows
+    }
+}

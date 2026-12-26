@@ -1,0 +1,285 @@
+/// Canonical 36-opcode linear-memory WebGPU wire protocol, `FrameHeader`, `FrameUniforms`,
+/// and 16-byte-aligned payload stream encoder.
+namespace pe_gpu_abi
+
+pub const ABI_VERSION: u32 = 2u32
+pub const HEADER_WORDS: u64 = 12u64
+pub const OPCODE_COUNT: u32 = 36u32
+
+// ---------------------------------------------------------------------------
+// Complete 36-Opcode WebGPU Command Stream Table (word0 = op | (total_words << 16))
+// ---------------------------------------------------------------------------
+
+// Resource Creation & Lifecycle (1..=12)
+pub const OP_CREATE_BUFFER: u32            = 1u32
+pub const OP_CREATE_TEXTURE: u32           = 2u32
+pub const OP_CREATE_TEXTURE_VIEW: u32      = 3u32
+pub const OP_CREATE_SAMPLER: u32           = 4u32
+pub const OP_CREATE_SHADER_MODULE: u32     = 5u32
+pub const OP_CREATE_BIND_GROUP_LAYOUT: u32 = 6u32
+pub const OP_CREATE_PIPELINE_LAYOUT: u32   = 7u32
+pub const OP_CREATE_BIND_GROUP: u32        = 8u32
+pub const OP_CREATE_RENDER_PIPELINE: u32   = 9u32
+pub const OP_CREATE_COMPUTE_PIPELINE: u32  = 10u32
+pub const OP_CREATE_QUERY_SET: u32         = 11u32
+pub const OP_DESTROY_RESOURCE: u32         = 12u32
+
+// Queue & Surface (13..=16)
+pub const OP_CONFIGURE_SURFACE: u32        = 13u32
+pub const OP_WRITE_BUFFER: u32             = 14u32
+pub const OP_WRITE_TEXTURE: u32            = 15u32
+pub const OP_SUBMIT: u32                   = 16u32
+
+// Command Encoder & Transfers (17..=24)
+pub const OP_BEGIN_RENDER_PASS: u32        = 17u32
+pub const OP_BEGIN_COMPUTE_PASS: u32       = 18u32
+pub const OP_END_PASS: u32                 = 19u32
+pub const OP_COPY_BUFFER_TO_BUFFER: u32    = 20u32
+pub const OP_COPY_TEXTURE_TO_BUFFER: u32   = 21u32
+pub const OP_COPY_TEXTURE_TO_TEXTURE: u32  = 22u32
+pub const OP_CLEAR_BUFFER: u32             = 23u32
+pub const OP_RESOLVE_QUERY_SET: u32        = 24u32
+
+// Pass Commands (25..=34)
+pub const OP_SET_PIPELINE: u32             = 25u32
+pub const OP_SET_BIND_GROUP: u32           = 26u32
+pub const OP_SET_VERTEX_BUFFER: u32        = 27u32
+pub const OP_SET_INDEX_BUFFER: u32         = 28u32
+pub const OP_SET_VIEWPORT: u32             = 29u32
+pub const OP_SET_SCISSOR_RECT: u32         = 30u32
+pub const OP_DRAW: u32                     = 31u32
+pub const OP_DRAW_INDEXED: u32             = 32u32
+pub const OP_DRAW_INDIRECT: u32            = 33u32
+pub const OP_DISPATCH_WORKGROUPS: u32      = 34u32
+
+// Async / Diagnostics (35..=36)
+pub const OP_ERROR_SCOPE: u32              = 35u32
+pub const OP_MAP_ASYNC: u32                = 36u32
+
+// Pass kind discriminants
+pub const PASS_RENDER: u32  = 0u32
+pub const PASS_COMPUTE: u32 = 1u32
+
+// Resource kinds (for OP_DESTROY_RESOURCE and bind group entries)
+pub const RES_BUFFER: u32            = 1u32
+pub const RES_TEXTURE: u32           = 2u32
+pub const RES_TEXTURE_VIEW: u32      = 3u32
+pub const RES_SAMPLER: u32           = 4u32
+pub const RES_SHADER_MODULE: u32     = 5u32
+pub const RES_BIND_GROUP_LAYOUT: u32 = 6u32
+pub const RES_PIPELINE_LAYOUT: u32   = 7u32
+pub const RES_BIND_GROUP: u32        = 8u32
+pub const RES_RENDER_PIPELINE: u32   = 9u32
+pub const RES_COMPUTE_PIPELINE: u32  = 10u32
+pub const RES_QUERY_SET: u32         = 11u32
+
+// Bind group layout owner kinds (for OP_CREATE_BIND_GROUP)
+pub const BG_LAYOUT_EXPLICIT: u32     = 0u32
+pub const BG_LAYOUT_RENDER_AUTO: u32  = 1u32
+pub const BG_LAYOUT_COMPUTE_AUTO: u32 = 2u32
+
+// Texture format wire codes (matching `web/player.mjs` FORMATS table)
+pub const FMT_SWAPCHAIN: u32       = 0u32
+pub const FMT_R8UNORM: u32         = 1u32
+pub const FMT_RG8UINT: u32         = 2u32
+pub const FMT_R16FLOAT: u32        = 3u32
+pub const FMT_RGBA8UNORM: u32      = 4u32
+pub const FMT_RGBA8UNORM_SRGB: u32 = 5u32
+pub const FMT_BGRA8UNORM: u32      = 6u32
+pub const FMT_BGRA8UNORM_SRGB: u32 = 7u32
+pub const FMT_RGBA16FLOAT: u32     = 8u32
+pub const FMT_RGBA32FLOAT: u32     = 9u32
+pub const FMT_DEPTH32FLOAT: u32    = 10u32
+pub const FMT_NONE: u32            = 0xffu32
+
+// Shader stage visibility bits (matching WebGPU GPUShaderStage)
+pub const STAGE_VERTEX: u32   = 0x1u32
+pub const STAGE_FRAGMENT: u32 = 0x2u32
+pub const STAGE_COMPUTE: u32  = 0x4u32
+
+// Error scope modes & filters
+pub const ERR_SCOPE_PUSH: u32 = 0u32
+pub const ERR_SCOPE_POP: u32  = 1u32
+pub const ERR_FILTER_VALIDATION: u32 = 0u32
+pub const ERR_FILTER_OOM: u32        = 1u32
+pub const ERR_FILTER_INTERNAL: u32   = 2u32
+
+// Query types
+pub const QUERY_OCCLUSION: u32 = 0u32
+pub const QUERY_TIMESTAMP: u32 = 1u32
+
+/// Maps `pkg/gpu`'s `TextureFormat` to the canonical Wasm/JS wire format code.
+@inline
+pub fn texture_format_code(f: gpu.TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => FMT_R8UNORM
+        .Rg8Uint => FMT_RG8UINT
+        .R16Float => FMT_R16FLOAT
+        .Rgba8Unorm => FMT_RGBA8UNORM
+        .Rgba8UnormSrgb => FMT_RGBA8UNORM_SRGB
+        .Bgra8Unorm => FMT_BGRA8UNORM
+        .Bgra8UnormSrgb => FMT_BGRA8UNORM_SRGB
+        .Rgba16Float => FMT_RGBA16FLOAT
+        .Rgba32Float => FMT_RGBA32FLOAT
+        .Depth32Float => FMT_DEPTH32FLOAT
+    }
+}
+
+@inline
+pub fn cull_mode_code(c: gpu.CullMode) -> u32 {
+    match c {
+        .None => 0u32
+        .Front => 1u32
+        .Back => 2u32
+    }
+}
+
+@inline
+pub fn compare_op_code(c: gpu.CompareOp) -> u32 {
+    match c {
+        .Never => 0u32
+        .Less => 1u32
+        .Equal => 2u32
+        .LessEqual => 3u32
+        .Greater => 4u32
+        .NotEqual => 5u32
+        .GreaterEqual => 6u32
+        .Always => 7u32
+    }
+}
+
+/// Fixed 12-word (48-byte) frame header shared across Blood Wasm linear memory and `web/player.mjs`.
+/// Layout verified at compile time via `@derive(abi.C, abi.Wgsl)`.
+@repr(C, nopad)
+@derive(abi.C, abi.Wgsl, Copy, Eq, Show)
+pub struct FrameHeader {
+    pub abi_version: u32
+    pub cmd_words: u32
+    pub payload_bytes: u32
+    pub cmd_count: u32
+    pub frame_num: u32
+    pub draw_calls: u32
+    pub compute_dispatches: u32
+    pub live_resources: u32
+    pub readback_count: u32
+    pub error_scope_count: u32
+    pub flags: u32
+    pub checksum: u32
+}
+
+pub fn FrameHeader.write_words(h: FrameHeader, mut out: [u32]) -> bool {
+    if out.len() < HEADER_WORDS { return false }
+    out[0u64] = h.abi_version
+    out[1u64] = h.cmd_words
+    out[2u64] = h.payload_bytes
+    out[3u64] = h.cmd_count
+    out[4u64] = h.frame_num
+    out[5u64] = h.draw_calls
+    out[6u64] = h.compute_dispatches
+    out[7u64] = h.live_resources
+    out[8u64] = h.readback_count
+    out[9u64] = h.error_scope_count
+    out[10u64] = h.flags
+    out[11u64] = h.checksum
+    true
+}
+
+/// Canonical 80-byte frame uniform block verified for both C11 and WGSL ABI layout (`pkg/abi`).
+@repr(C, nopad)
+@derive(abi.C, abi.Wgsl, Copy, Eq)
+pub struct FrameUniforms {
+    pub mvp: [f32; 16]
+    pub origin_and_time: [f32; 4]
+}
+
+/// Packed two-stream command buffer (`cmds: Vec<u32>` + 16-byte-aligned `payload: Vec<u8>`).
+pub struct CommandStream {
+    pub cmds: Vec<u32>
+    pub payload: Vec<u8>
+    pub cmd_count: u32
+    pub draw_calls: u32
+    pub compute_dispatches: u32
+    pub readback_count: u32
+    pub error_scope_count: u32
+}
+
+pub fn CommandStream.new() -> CommandStream {
+    CommandStream {
+        cmds: Vec.with_capacity<u32>(256u64)
+        payload: Vec.with_capacity<u8>(4096u64)
+        cmd_count: 0u32
+        draw_calls: 0u32
+        compute_dispatches: 0u32
+        readback_count: 0u32
+        error_scope_count: 0u32
+    }
+}
+
+pub fn CommandStream.clear(mut s: CommandStream) {
+    s.cmds.clear()
+    s.payload.clear()
+    s.cmd_count = 0u32
+    s.draw_calls = 0u32
+    s.compute_dispatches = 0u32
+    s.readback_count = 0u32
+    s.error_scope_count = 0u32
+}
+
+@inline
+pub fn CommandStream.push_hdr(mut s: CommandStream, op: u32, payload_words: u32) {
+    let total_words: u32 = 1u32 + payload_words
+    s.cmds.push((op & 0xffffu32) | (total_words << 16u32))
+    s.cmd_count += 1u32
+}
+
+@inline
+pub fn CommandStream.push_word(mut s: CommandStream, w: u32) {
+    s.cmds.push(w)
+}
+
+/// Appends `data` to `s.payload` padded to 16-byte alignment so JS `writeBuffer`/`writeTexture`
+/// always receives properly aligned byte offsets.
+pub fn CommandStream.push_payload_bytes(mut s: CommandStream, data: [u8]) -> (u32, u32) {
+    while (s.payload.len() & 15u64) != 0u64 {
+        s.payload.push(0u8)
+    }
+    let off: u32 = s.payload.len().to_u32()
+    let n: u64 = data.len()
+    for i in 0u64..n {
+        s.payload.push(data[i])
+    }
+    (off, n.to_u32())
+}
+
+pub fn CommandStream.push_payload_str(mut s: CommandStream, text: str) -> (u32, u32) {
+    let bytes: [u8] = text
+    s.push_payload_bytes(bytes)
+}
+
+/// Deterministic FNV-1a 32-bit checksum over the packed command stream words.
+@overflow(wrap)
+pub fn CommandStream.checksum(s: CommandStream) -> u32 {
+    let h: u32 = 2166136261u32
+    for i in 0u64..s.cmds.len() {
+        h = (h ^ s.cmds[i]) * 16777619u32
+    }
+    h
+}
+
+/// Validates packet framing of a command word slice, returning the decoded command count or `.None`.
+pub fn validate_command_words(cmds: [u32]) -> Option<u32> {
+    let ip: u64 = 0u64
+    let n: u64 = cmds.len()
+    let count: u32 = 0u32
+    while ip < n {
+        let hdr: u32 = cmds[ip]
+        let op: u32 = hdr & 0xffffu32
+        let words: u64 = (hdr >> 16u32).to_u64()
+        if op == 0u32 || op > OPCODE_COUNT || words == 0u64 || ip + words > n {
+            return .None
+        }
+        ip += words
+        count += 1u32
+    }
+    .Some(count)
+}

@@ -1,0 +1,567 @@
+/// Pure-Blood Unicode BiDi (UAX #9), Line Breaking (UAX #14), Word Segmentation (UAX #29),
+/// and Rich Inline Text Run Shaping (`Run`, `RunStyle`, `OBJECT`, `Fonts.rich`).
+/// Replaces `unicode-bidi`, `unicode-linebreak`, and `unicode-segmentation` word splits
+/// (reusing Blood `std.text.next_grapheme` for UAX #29 extended grapheme clusters).
+namespace interface
+
+pub const OBJECT_CHAR: str = "\u{fffc}"
+pub const OBJECT_CP: u32 = 0xfffcu32
+
+// ---------------------------------------------------------------------------
+// UTF-8 Scalar Decoding Helper
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct DecodedChar {
+    pub cp: u32
+    pub start: u64
+    pub end: u64
+}
+
+pub fn decode_utf8_at(bytes: [u8], pos: u64) -> DecodedChar {
+    let n = bytes.len()
+    if pos >= n { return DecodedChar { cp: 0u32, start: pos, end: pos } }
+    let b0 = bytes[pos]
+    if b0 < 0x80u8 {
+        return DecodedChar { cp: b0.to_u32(), start: pos, end: pos + 1u64 }
+    }
+    if b0 < 0xe0u8 && pos + 1u64 < n {
+        let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (bytes[pos + 1u64] & 0x3fu8).to_u32()
+        return DecodedChar { cp, start: pos, end: pos + 2u64 }
+    }
+    if b0 < 0xf0u8 && pos + 2u64 < n {
+        let cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((bytes[pos + 1u64] & 0x3fu8).to_u32() << 6u32)
+            | (bytes[pos + 2u64] & 0x3fu8).to_u32()
+        return DecodedChar { cp, start: pos, end: pos + 3u64 }
+    }
+    if pos + 3u64 < n {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((bytes[pos + 1u64] & 0x3fu8).to_u32() << 12u32)
+            | ((bytes[pos + 2u64] & 0x3fu8).to_u32() << 6u32)
+            | (bytes[pos + 3u64] & 0x3fu8).to_u32()
+        return DecodedChar { cp, start: pos, end: pos + 4u64 }
+    }
+    DecodedChar { cp: 0xfffdu32, start: pos, end: pos + 1u64 }
+}
+
+pub fn is_unicode_control(cp: u32) -> bool {
+    cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32)
+}
+
+pub fn is_unicode_alnum(cp: u32) -> bool {
+    if cp < 128u32 {
+        return std.text.is_ascii_alnum(cp.to_u8())
+    }
+    // Latin-1/Extended, Greek, Cyrillic, Hebrew, Arabic, Devanagari, CJK, Hangul, Hiragana, Katakana
+    (cp >= 0x00c0u32 && cp <= 0x024fu32 && cp != 0x00d7u32 && cp != 0x00f7u32)
+        || (cp >= 0x0370u32 && cp <= 0x052fu32)
+        || (cp >= 0x0590u32 && cp <= 0x06ffu32)
+        || (cp >= 0x0900u32 && cp <= 0x1fffu32)
+        || (cp >= 0x3040u32 && cp <= 0x30ffu32)
+        || (cp >= 0x3400u32 && cp <= 0x9fffu32)
+        || (cp >= 0xac00u32 && cp <= 0xd7afu32)
+        || (cp >= 0xff10u32 && cp <= 0xff5au32)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood UAX #9 Bidirectional Algorithm (`bidi_directions`)
+// ---------------------------------------------------------------------------
+
+/// Visual direction run `[start..end)` in byte offsets plus `rtl` flag.
+@derive(Copy, Eq, Show)
+pub struct DirRun {
+    pub start: u64
+    pub end: u64
+    pub rtl: bool
+}
+
+/// Fast-path left-to-right range check matching `crates/interface/src/text.rs::left_to_right`.
+pub fn is_left_to_right_fast(cp: u32) -> bool {
+    if cp == 0x0au32 || cp == 0x0du32 || (cp >= 0x1cu32 && cp <= 0x1eu32) || cp == 0x85u32 {
+        return false
+    }
+    cp < 0x0590u32
+        || (cp >= 0x2010u32 && cp < 0x2027u32)
+        || (cp >= 0x2e80u32 && cp < 0xd7ffu32)
+        || (cp >= 0xff00u32 && cp < 0xffefu32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum BidiClass {
+    L    // Left-to-Right
+    R    // Right-to-Left (Hebrew, etc.)
+    AL   // Right-to-Left Arabic
+    EN   // European Number
+    ES   // European Separator (+, -)
+    ET   // European Terminator ($, %, #)
+    AN   // Arabic Number
+    CS   // Common Separator (,, ., :)
+    NSM  // Nonspacing Mark
+    BN   // Boundary Neutral
+    B    // Paragraph Separator
+    S    // Segment Separator
+    WS   // Whitespace
+    ON   // Other Neutral
+}
+
+pub fn bidi_class(cp: u32) -> BidiClass {
+    if cp == 0x0au32 || cp == 0x0du32 || (cp >= 0x1cu32 && cp <= 0x1eu32) || cp == 0x85u32 || cp == 0x2029u32 {
+        return .B
+    }
+    if cp == 0x09u32 || cp == 0x0bu32 || cp == 0x1fu32 { return .S }
+    if cp == 0x20u32 || cp == 0x0cu32 || (cp >= 0x2000u32 && cp <= 0x200au32) || cp == 0x2028u32 || cp == 0x3000u32 {
+        return .WS
+    }
+    if cp >= 0x30u32 && cp <= 0x39u32 { return .EN }
+    if cp == 0x2bu32 || cp == 0x2du32 { return .ES }
+    if cp == 0x23u32 || cp == 0x24u32 || cp == 0x25u32 || cp == 0xb0u32 || cp == 0xb1u32 || cp == 0x20acu32 {
+        return .ET
+    }
+    if cp == 0x2cu32 || cp == 0x2eu32 || cp == 0x2fu32 || cp == 0x3au32 || cp == 0xa0u32 { return .CS }
+    if (cp >= 0x41u32 && cp <= 0x5au32) || (cp >= 0x61u32 && cp <= 0x7au32) { return .L }
+    if cp < 0x80u32 { return .ON }
+    // Combining marks (NSM)
+    if (cp >= 0x0300u32 && cp <= 0x036fu32) || (cp >= 0x0591u32 && cp <= 0x05bdu32)
+        || (cp >= 0x064bu32 && cp <= 0x065fu32) || (cp >= 0xfe00u32 && cp <= 0xfe0fu32)
+    {
+        return .NSM
+    }
+    if cp == 0x200cu32 || cp == 0x200du32 || cp == 0x00adu32 { return .BN }
+    // Hebrew (R)
+    if (cp >= 0x0590u32 && cp <= 0x05ffu32) || (cp >= 0xfb1du32 && cp <= 0xfb4fu32) { return .R }
+    // Arabic digits (AN)
+    if (cp >= 0x0660u32 && cp <= 0x0669u32) || (cp >= 0x06f0u32 && cp <= 0x06f9u32) { return .AN }
+    // Arabic letters (AL)
+    if (cp >= 0x0600u32 && cp <= 0x07bfu32) || (cp >= 0x08a0u32 && cp <= 0x08ffu32)
+        || (cp >= 0xfb50u32 && cp <= 0xfdffu32) || (cp >= 0xfe70u32 && cp <= 0xfeffu32)
+    {
+        return .AL
+    }
+    if cp == 0x200eu32 { return .L } // LRM
+    if cp == 0x200fu32 { return .R } // RLM
+    if cp == 0x061cu32 { return .AL } // ALM
+    if (cp >= 0x2000u32 && cp <= 0x206fu32) || (cp >= 0x3001u32 && cp <= 0x303fu32) || cp == 0xfffcu32 {
+        return .ON
+    }
+    .L
+}
+
+/// Computes UAX #9 visual directional runs for `text` under base paragraph direction `rtl`.
+/// Matches `crates/interface/src/text.rs::directions`.
+pub fn bidi_directions(text: str, rtl: bool) -> Vec<DirRun> {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0u64 { return Vec.new<DirRun>() }
+
+    // Fast path for pure LTR text
+    if !rtl {
+        let all_ltr = true
+        let p: u64 = 0u64
+        while p < n {
+            let dc = decode_utf8_at(b, p)
+            if !is_left_to_right_fast(dc.cp) { all_ltr = false; break }
+            p = dc.end
+        }
+        if all_ltr {
+            let out = Vec.with_capacity<DirRun>(1u64)
+            out.push(DirRun { start: 0u64, end: n, rtl: false })
+            return out
+        }
+    }
+
+    // Decode scalars & original classes
+    let chars = Vec.new<DecodedChar>()
+    let orig = Vec.new<BidiClass>()
+    let cls = Vec.new<BidiClass>()
+    let p: u64 = 0u64
+    while p < n {
+        let dc = decode_utf8_at(b, p)
+        let bc = bidi_class(dc.cp)
+        chars.push(dc)
+        orig.push(bc)
+        cls.push(bc)
+        p = dc.end
+    }
+    let m = chars.len()
+    let base_level: u8 = if rtl { 1u8 } else { 0u8 }
+    let sos: BidiClass = if rtl { .R } else { .L }
+    let eos: BidiClass = sos
+
+    // W1: Examine each nonspacing mark (NSM)
+    let prev = sos
+    for i in 0u64..m {
+        if cls[i] == .NSM { cls[i] = prev }
+        else { prev = cls[i] }
+    }
+    // W2: Change EN to AN if previous strong type is AL
+    let last_strong = sos
+    for i in 0u64..m {
+        let c = cls[i]
+        if c == .L || c == .R || c == .AL { last_strong = c }
+        else if c == .EN && last_strong == .AL { cls[i] = .AN }
+    }
+    // W3: Change all ALs to R
+    for i in 0u64..m {
+        if cls[i] == .AL { cls[i] = .R }
+    }
+    // W4: Single ES between two ENs becomes EN; single CS between two ENs/ANs becomes EN/AN
+    for i in 1u64..(if m > 1u64 { m - 1u64 } else { 1u64 }) {
+        if i >= m - 1u64 { break }
+        if cls[i] == .ES && cls[i - 1u64] == .EN && cls[i + 1u64] == .EN {
+            cls[i] = .EN
+        } else if cls[i] == .CS {
+            if cls[i - 1u64] == .EN && cls[i + 1u64] == .EN { cls[i] = .EN }
+            else if cls[i - 1u64] == .AN && cls[i + 1u64] == .AN { cls[i] = .AN }
+        }
+    }
+    // W5: Sequence of ETs adjacent to EN becomes EN
+    for i in 0u64..m {
+        if cls[i] == .ET {
+            let has_en = (i > 0u64 && cls[i - 1u64] == .EN)
+            let j = i
+            while j < m && cls[j] == .ET { j += 1u64 }
+            if !has_en && j < m && cls[j] == .EN { has_en = true }
+            if has_en {
+                for k in i..j { cls[k] = .EN }
+            }
+        }
+    }
+    // W6: Remaining separators & terminators become ON
+    for i in 0u64..m {
+        if cls[i] == .ES || cls[i] == .ET || cls[i] == .CS { cls[i] = .ON }
+    }
+    // W7: Change EN to L if previous strong type is L
+    last_strong = sos
+    for i in 0u64..m {
+        if cls[i] == .L || cls[i] == .R { last_strong = cls[i] }
+        else if cls[i] == .EN && last_strong == .L { cls[i] = .L }
+    }
+
+    // N1 & N2: Resolve neutrals (B, S, WS, ON, BN)
+    let i: u64 = 0u64
+    while i < m {
+        let c = cls[i]
+        let is_neut = c == .ON || c == .WS || c == .S || c == .B || c == .BN
+        if !is_neut { i += 1u64; continue }
+        let start_n = i
+        while i < m && (cls[i] == .ON || cls[i] == .WS || cls[i] == .S || cls[i] == .B || cls[i] == .BN) {
+            i += 1u64
+        }
+        let left_t: BidiClass = if start_n == 0u64 { sos } else {
+            let lc = cls[start_n - 1u64]
+            if lc == .EN || lc == .AN { BidiClass.R } else { lc }
+        }
+        let right_t: BidiClass = if i >= m { eos } else {
+            let rc = cls[i]
+            if rc == .EN || rc == .AN { BidiClass.R } else { rc }
+        }
+        let resolved = if left_t == right_t && (left_t == .L || left_t == .R) { left_t } else { sos }
+        for k in start_n..i { cls[k] = resolved }
+    }
+
+    // I1 & I2: Implicit embedding levels
+    let levels = Vec.filled<u8>(m, base_level)
+    for k in 0u64..m {
+        let c = cls[k]
+        if (base_level & 1u8) == 0u8 {
+            if c == .R { levels[k] = base_level + 1u8 }
+            else if c == .AN || c == .EN { levels[k] = base_level + 2u8 }
+        } else {
+            if c == .L || c == .EN || c == .AN { levels[k] = base_level + 1u8 }
+        }
+    }
+
+    // L1: Reset whitespace/separators at end of line to paragraph level
+    let back: i64 = m.to_i64() - 1i64
+    while back >= 0i64 {
+        let oc = orig[back.to_u64()]
+        if oc == .WS || oc == .S || oc == .B || oc == .BN {
+            levels[back.to_u64()] = base_level
+            back -= 1i64
+        } else {
+            break
+        }
+    }
+
+    // Group adjacent scalars with identical level into logical runs
+    let runs_start = Vec.new<u64>()
+    let runs_end = Vec.new<u64>()
+    let runs_lvl = Vec.new<u8>()
+    let max_lvl: u8 = 0u8
+    let min_odd: u8 = 255u8
+    let r_i: u64 = 0u64
+    while r_i < m {
+        let lvl = levels[r_i]
+        if lvl > max_lvl { max_lvl = lvl }
+        if (lvl & 1u8) == 1u8 && lvl < min_odd { min_odd = lvl }
+        let rs = chars[r_i].start
+        while r_i + 1u64 < m && levels[r_i + 1u64] == lvl { r_i += 1u64 }
+        let re = chars[r_i].end
+        runs_start.push(rs)
+        runs_end.push(re)
+        runs_lvl.push(lvl)
+        r_i += 1u64
+    }
+
+    // L2: Reverse contiguous sequences at each level from max_lvl down to min_odd
+    let rc = runs_start.len()
+    let order = Vec.with_capacity<u64>(rc)
+    for k in 0u64..rc { order.push(k) }
+    if min_odd <= max_lvl {
+        let lvl_cur: i32 = max_lvl.to_i32()
+        while lvl_cur >= min_odd.to_i32() {
+            let threshold = lvl_cur.to_u8()
+            let pos: u64 = 0u64
+            while pos < rc {
+                if runs_lvl[order[pos]] >= threshold {
+                    let seg_start = pos
+                    while pos < rc && runs_lvl[order[pos]] >= threshold { pos += 1u64 }
+                    let lo = seg_start
+                    let hi = pos - 1u64
+                    while lo < hi {
+                        order.swap(lo, hi)
+                        lo += 1u64
+                        hi -= 1u64
+                    }
+                } else {
+                    pos += 1u64
+                }
+            }
+            lvl_cur -= 1i32
+        }
+    }
+
+    let out = Vec.with_capacity<DirRun>(rc)
+    for k in 0u64..rc {
+        let idx = order[k]
+        out.push(DirRun {
+            start: runs_start[idx]
+            end: runs_end[idx]
+            rtl: (runs_lvl[idx] & 1u8) == 1u8
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood UAX #14 Line Breaking (`unicode_linebreaks`)
+// ---------------------------------------------------------------------------
+
+priv fn is_cjk_ideograph(cp: u32) -> bool {
+    (cp >= 0x3040u32 && cp <= 0x30ffu32)
+        || (cp >= 0x3400u32 && cp <= 0x4dbfu32)
+        || (cp >= 0x4e00u32 && cp <= 0x9fffu32)
+        || (cp >= 0xac00u32 && cp <= 0xd7afu32)
+        || (cp >= 0xf900u32 && cp <= 0xfaffu32)
+        || (cp >= 0xff00u32 && cp <= 0xffefu32)
+}
+
+priv fn is_opening_punct(cp: u32) -> bool {
+    cp == 0x28u32 || cp == 0x5bu32 || cp == 0x7bu32 || cp == 0x2018u32 || cp == 0x201cu32
+        || cp == 0x3008u32 || cp == 0x300au32 || cp == 0x300cu32 || cp == 0x300eu32
+        || cp == 0x3010u32 || cp == 0xff08u32 || cp == 0xff3bu32
+}
+
+priv fn is_closing_or_no_start(cp: u32) -> bool {
+    cp == 0x29u32 || cp == 0x5du32 || cp == 0x7du32 || cp == 0x21u32 || cp == 0x2cu32
+        || cp == 0x2eu32 || cp == 0x3au32 || cp == 0x3bu32 || cp == 0x3fu32
+        || cp == 0x2019u32 || cp == 0x201du32 || cp == 0x2026u32
+        || cp == 0x3001u32 || cp == 0x3002u32 || cp == 0x3009u32 || cp == 0x300bu32
+        || cp == 0x300du32 || cp == 0x300fu32 || cp == 0x3011u32
+        || cp == 0xff01u32 || cp == 0xff09u32 || cp == 0xff0cu32 || cp == 0xff0eu32
+        || cp == 0xff1au32 || cp == 0xff1bu32 || cp == 0xff1fu32 || cp == 0xff3du32
+}
+
+priv fn is_break_after_char(cp: u32) -> bool {
+    cp == 0x2du32 || cp == 0x2fu32 || cp == 0x00adu32 || cp == 0x200bu32
+        || cp == 0x2010u32 || cp == 0x2013u32 || cp == 0x2014u32
+}
+
+/// Returns byte offsets where a line break is allowed in `text` (always ending with `text.len()`
+/// for non-empty text), matching `unicode_linebreak::linebreaks`.
+pub fn unicode_linebreaks(text: str) -> Vec<u64> {
+    let b: [u8] = text
+    let n = b.len()
+    let out = Vec.new<u64>()
+    if n == 0u64 { return out }
+
+    let chars = Vec.new<DecodedChar>()
+    let p: u64 = 0u64
+    while p < n {
+        let dc = decode_utf8_at(b, p)
+        chars.push(dc)
+        p = dc.end
+    }
+    let m = chars.len()
+    for i in 0u64..m {
+        if i + 1u64 == m {
+            out.push(n)
+            break
+        }
+        let cur = chars[i].cp
+        let nxt = chars[i + 1u64].cp
+        // Never break before combining marks, ZWJ, or inside CRLF
+        if (nxt >= 0x0300u32 && nxt <= 0x036fu32) || nxt == 0x200du32 || nxt == 0xfe0fu32 || cur == 0x200du32 {
+            continue
+        }
+        if cur == 0x0du32 && nxt == 0x0au32 { continue }
+        // Hard break
+        if cur == 0x0au32 || cur == 0x0du32 || cur == 0x2028u32 || cur == 0x2029u32 {
+            out.push(chars[i].end)
+            continue
+        }
+        // NBSP glues both sides
+        if cur == 0x00a0u32 || nxt == 0x00a0u32 { continue }
+        // Space / tab breaks after trailing run of spaces
+        if cur == 0x20u32 || cur == 0x09u32 {
+            if nxt != 0x20u32 && nxt != 0x09u32 {
+                out.push(chars[i].end)
+            }
+            continue
+        }
+        if nxt == 0x20u32 || nxt == 0x09u32 { continue }
+        // Never break after opening punctuation or before closing punctuation
+        if is_opening_punct(cur) || is_closing_or_no_start(nxt) { continue }
+        // Break after hyphen/dash/slash/ZWSP (except numeric negative or slash before digit)
+        if is_break_after_char(cur) {
+            if cur == 0x2du32 && nxt >= 0x30u32 && nxt <= 0x39u32 { continue }
+            out.push(chars[i].end)
+            continue
+        }
+        // Inline object replacement character allows breaking before/after
+        if cur == OBJECT_CP || nxt == OBJECT_CP {
+            out.push(chars[i].end)
+            continue
+        }
+        // CJK ideographs break between adjacent ideographs or transitions
+        if is_cjk_ideograph(cur) || is_cjk_ideograph(nxt) {
+            out.push(chars[i].end)
+            continue
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// UAX #29 Extended Grapheme & Word Boundaries
+// ---------------------------------------------------------------------------
+
+/// Returns all extended grapheme cluster byte boundaries `[0, ..., text.len()]` using
+/// Blood's built-in UAX #29 `std.text.next_grapheme`.
+pub fn grapheme_boundaries(text: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let n = text.len()
+    let at: u64 = 0u64
+    out.push(0u64)
+    while at < n {
+        let nxt = std.text.next_grapheme(text, at)
+        if nxt <= at { at += 1u64 } else { at = nxt }
+        out.push(at)
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct WordSpan {
+    pub start: u64
+    pub end: u64
+    pub is_word: bool
+}
+
+/// Splits `text` into word/whitespace/punctuation segments (matching `split_word_bound_indices`).
+pub fn word_bound_spans(text: str) -> Vec<WordSpan> {
+    let b: [u8] = text
+    let n = b.len()
+    let out = Vec.new<WordSpan>()
+    let p: u64 = 0u64
+    while p < n {
+        let dc = decode_utf8_at(b, p)
+        if dc.cp == 0x0au32 {
+            out.push(WordSpan { start: p, end: dc.end, is_word: false })
+            p = dc.end
+        } else if is_unicode_alnum(dc.cp) || dc.cp == 0x5fu32 {
+            let start = p
+            p = dc.end
+            while p < n {
+                let d2 = decode_utf8_at(b, p)
+                if is_unicode_alnum(d2.cp) || d2.cp == 0x5fu32 || (d2.cp >= 0x0300u32 && d2.cp <= 0x036fu32) {
+                    p = d2.end
+                } else {
+                    break
+                }
+            }
+            out.push(WordSpan { start, end: p, is_word: true })
+        } else if dc.cp == 0x20u32 || dc.cp == 0x09u32 {
+            let start = p
+            p = dc.end
+            while p < n {
+                let d2 = decode_utf8_at(b, p)
+                if d2.cp == 0x20u32 || d2.cp == 0x09u32 { p = d2.end } else { break }
+            }
+            out.push(WordSpan { start, end: p, is_word: false })
+        } else {
+            let g_end = std.text.next_grapheme(text, p)
+            let end = if g_end > p { g_end } else { dc.end }
+            out.push(WordSpan { start: p, end, is_word: false })
+            p = end
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Rich Text Inline Runs (`RunStyle`, `Run`)
+// ---------------------------------------------------------------------------
+
+pub struct RunStyle {
+    pub text: TextStyle
+    pub color: [f32; 4]
+    pub icon: Option<str>
+    pub tint: bool
+}
+
+pub fn RunStyle.clone_rs(s: RunStyle) -> RunStyle {
+    RunStyle {
+        text: s.text.clone_ts()
+        color: s.color
+        icon: match s.icon { .Some(ic) => .Some(ic.clone()), .None => .None }
+        tint: s.tint
+    }
+}
+
+pub fn RunStyle.eq_rs(a: RunStyle, b: RunStyle) -> bool {
+    let icon_eq = match (a.icon, b.icon) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+    a.text.eq_ts(b.text)
+        && std.f32.to_bits(a.color[0u64]) == std.f32.to_bits(b.color[0u64])
+        && std.f32.to_bits(a.color[1u64]) == std.f32.to_bits(b.color[1u64])
+        && std.f32.to_bits(a.color[2u64]) == std.f32.to_bits(b.color[2u64])
+        && std.f32.to_bits(a.color[3u64]) == std.f32.to_bits(b.color[3u64])
+        && icon_eq
+        && a.tint == b.tint
+}
+
+pub struct Run {
+    pub id: str
+    pub text: str
+    pub style: RunStyle
+    pub image: [u32; 2]
+}
+
+pub fn Run.clone_r(r: Run) -> Run {
+    Run {
+        id: r.id.clone()
+        text: r.text.clone()
+        style: r.style.clone_rs()
+        image: r.image
+    }
+}
+
+pub fn Run.eq_r(a: Run, b: Run) -> bool {
+    a.id == b.id && a.text == b.text && a.style.eq_rs(b.style)
+        && a.image[0u64] == b.image[0u64] && a.image[1u64] == b.image[1u64]
+}

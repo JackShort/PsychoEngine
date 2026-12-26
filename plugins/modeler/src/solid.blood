@@ -1,0 +1,814 @@
+/// `Solid`: the canonical welded manifold triangle mesh exchanged between all modeler steps,
+/// plus `DAffine3` (double-precision 3D affine transform), `Bounds`, `Closure`, and `Surface`.
+/// 1:1 port of `plugins/modeler/src/kernel/solid.rs` (`f51dca77f`).
+namespace pe_modeler
+
+/// Positions closer than this are welded into one point.
+pub const WELD: f64 = 1.0e-7
+
+/// Hard triangle limit for one evaluated solid.
+pub const MAX_TRIANGLES: u64 = 2_000_000u64
+
+/// Coordinates outside `[-MAX_COORDINATE, MAX_COORDINATE]` are rejected.
+pub const MAX_COORDINATE: f64 = 10_000.0
+
+// ============================================================================
+// Double-precision 3D affine transform (`DAffine3`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DAffine3 {
+    pub x_axis: DVec3
+    pub y_axis: DVec3
+    pub z_axis: DVec3
+    pub translation: DVec3
+}
+
+@inline
+@deterministic
+pub fn DAffine3.identity() -> DAffine3 {
+    DAffine3 {
+        x_axis: DVec3.X
+        y_axis: DVec3.Y
+        z_axis: DVec3.Z
+        translation: DVec3.ZERO
+    }
+}
+
+@inline
+@deterministic
+pub fn DAffine3.from_translation(t: DVec3) -> DAffine3 {
+    DAffine3 { x_axis: DVec3.X, y_axis: DVec3.Y, z_axis: DVec3.Z, translation: t }
+}
+
+@inline
+@deterministic
+pub fn DAffine3.from_scale(s: DVec3) -> DAffine3 {
+    DAffine3 {
+        x_axis: DVec3.new(s.x, 0.0, 0.0)
+        y_axis: DVec3.new(0.0, s.y, 0.0)
+        z_axis: DVec3.new(0.0, 0.0, s.z)
+        translation: DVec3.ZERO
+    }
+}
+
+@inline
+@deterministic
+pub fn DAffine3.from_mat3_translation(x_axis: DVec3, y_axis: DVec3, z_axis: DVec3, translation: DVec3) -> DAffine3 {
+    DAffine3 { x_axis, y_axis, z_axis, translation }
+}
+
+@deterministic
+pub fn DAffine3.from_dquat(q: pe_math.DQuat) -> DAffine3 {
+    let m = pe_math.DMat3.from_quat(q)
+    DAffine3 {
+        x_axis: DVec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+        y_axis: DVec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+        z_axis: DVec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+        translation: DVec3.ZERO
+    }
+}
+
+@deterministic
+pub fn DAffine3.from_axis_angle(axis: DVec3, angle_rad: f64) -> DAffine3 {
+    let u = unwrap.dvec3_normalize_or(axis, DVec3.Y)
+    let q = pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(u.x, u.y, u.z), angle_rad)
+    DAffine3.from_dquat(q)
+}
+
+@deterministic
+pub fn DAffine3.from_euler_xyz_deg(deg: [f64; 3]) -> DAffine3 {
+    let rx = DAffine3.from_axis_angle(DVec3.X, std.math.rad64(deg[0u64]))
+    let ry = DAffine3.from_axis_angle(DVec3.Y, std.math.rad64(deg[1u64]))
+    let rz = DAffine3.from_axis_angle(DVec3.Z, std.math.rad64(deg[2u64]))
+    rz.mul(ry.mul(rx))
+}
+
+@deterministic
+pub fn DAffine3.from_scale_rotation_translation(scale: DVec3, q: pe_math.DQuat, translation: DVec3) -> DAffine3 {
+    let r = DAffine3.from_dquat(q)
+    DAffine3 {
+        x_axis: r.x_axis * scale.x
+        y_axis: r.y_axis * scale.y
+        z_axis: r.z_axis * scale.z
+        translation
+    }
+}
+
+@inline
+@deterministic
+pub fn DAffine3.transform_vector3(m: DAffine3, v: DVec3) -> DVec3 {
+    m.x_axis * v.x + m.y_axis * v.y + m.z_axis * v.z
+}
+
+@inline
+@deterministic
+pub fn DAffine3.transform_point3(m: DAffine3, p: DVec3) -> DVec3 {
+    m.transform_vector3(p) + m.translation
+}
+
+@inline
+@deterministic
+pub fn DAffine3.mul(a: DAffine3, b: DAffine3) -> DAffine3 {
+    DAffine3 {
+        x_axis: a.transform_vector3(b.x_axis)
+        y_axis: a.transform_vector3(b.y_axis)
+        z_axis: a.transform_vector3(b.z_axis)
+        translation: a.transform_point3(b.translation)
+    }
+}
+
+@inline
+@deterministic
+pub fn DAffine3.determinant(m: DAffine3) -> f64 {
+    DVec3.dot(m.z_axis, DVec3.cross(m.x_axis, m.y_axis))
+}
+
+/// Invert a rigid or non-singular affine transform.
+@deterministic
+pub fn DAffine3.inverse(m: DAffine3) -> DAffine3 {
+    let tmp0 = DVec3.cross(m.y_axis, m.z_axis)
+    let tmp1 = DVec3.cross(m.z_axis, m.x_axis)
+    let tmp2 = DVec3.cross(m.x_axis, m.y_axis)
+    let det = DVec3.dot(m.z_axis, tmp2)
+    if std.f64.abs(det) < 1.0e-30 {
+        return DAffine3.identity()
+    }
+    let inv = 1.0 / det
+    let ix = DVec3.new(tmp0.x * inv, tmp1.x * inv, tmp2.x * inv)
+    let iy = DVec3.new(tmp0.y * inv, tmp1.y * inv, tmp2.y * inv)
+    let iz = DVec3.new(tmp0.z * inv, tmp1.z * inv, tmp2.z * inv)
+    let lin = DAffine3 { x_axis: ix, y_axis: iy, z_axis: iz, translation: DVec3.ZERO }
+    let t = -lin.transform_vector3(m.translation)
+    DAffine3 { x_axis: ix, y_axis: iy, z_axis: iz, translation: t }
+}
+
+/// Rotation taking +Y to `axis`, with a stable choice of the other two axes.
+@deterministic
+pub fn basis_mat(axis: DVec3) -> (DVec3, DVec3, DVec3) {
+    let y = unwrap.dvec3_normalize_or(axis, DVec3.Y)
+    let hint = if std.f64.abs(y.x) < 0.9 { DVec3.X } else { DVec3.Z }
+    let z = DVec3.normalize(DVec3.cross(hint, y))
+    let x = DVec3.cross(y, z)
+    (x, y, z)
+}
+
+@deterministic
+pub fn basis_affine(axis: DVec3, origin: DVec3) -> DAffine3 {
+    let (x, y, z) = basis_mat(axis)
+    DAffine3 { x_axis: x, y_axis: y, z_axis: z, translation: origin }
+}
+
+// ============================================================================
+// Surface, Bounds, Closure, Solid
+// ============================================================================
+
+/// Named surface metadata attached to triangles of a `Solid`.
+@derive(Eq, Show)
+pub struct Surface {
+    pub name: str
+    pub kind: unwrap.SurfaceKind
+    pub material: Option<u32>
+    pub grain: Option<DVec3>
+    pub crease: Option<f64>
+}
+
+pub fn Surface.new(name: str, kind: unwrap.SurfaceKind) -> Surface {
+    Surface { name: name.clone(), kind, material: .None, grain: .None, crease: .None }
+}
+
+pub fn Surface.clone_surface(s: Surface) -> Surface {
+    Surface {
+        name: s.name.clone()
+        kind: s.kind
+        material: s.material
+        grain: s.grain
+        crease: s.crease
+    }
+}
+
+/// Selections match the whole name or dotted segments (`side` matches `bore.side`).
+@deterministic
+pub fn Surface.answers(s: Surface, query: str) -> bool {
+    if s.name == query { return true }
+    let nb: [u8] = s.name
+    let qb: [u8] = query
+    let nl = nb.len()
+    let ql = qb.len()
+    if ql == 0u64 || ql >= nl { return false }
+    // Check suffix after '.'
+    if nb[nl - ql - 1u64] == 46u8 {
+        let ok = for i in 0u64..ql {
+            if nb[nl - ql + i] != qb[i] { break false }
+        } else { true }
+        if ok { return true }
+    }
+    // Check prefix before '.'
+    if nb[ql] == 46u8 {
+        let ok = for i in 0u64..ql {
+            if nb[i] != qb[i] { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+/// Axis-aligned bounding box in double precision.
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub min: DVec3
+    pub max: DVec3
+}
+
+@inline
+@deterministic
+pub fn dvec3_min(a: DVec3, b: DVec3) -> DVec3 {
+    DVec3.new(unwrap.f64_min(a.x, b.x), unwrap.f64_min(a.y, b.y), unwrap.f64_min(a.z, b.z))
+}
+
+@inline
+@deterministic
+pub fn dvec3_max(a: DVec3, b: DVec3) -> DVec3 {
+    DVec3.new(unwrap.f64_max(a.x, b.x), unwrap.f64_max(a.y, b.y), unwrap.f64_max(a.z, b.z))
+}
+
+@inline
+@deterministic
+pub fn dvec3_abs_max(v: DVec3) -> f64 {
+    unwrap.f64_max(unwrap.f64_max(std.f64.abs(v.x), std.f64.abs(v.y)), std.f64.abs(v.z))
+}
+
+@inline
+@deterministic
+pub fn dvec3_is_finite(v: DVec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+@inline
+@deterministic
+pub fn Bounds.center(b: Bounds) -> DVec3 {
+    (b.min + b.max) * 0.5
+}
+
+@inline
+@deterministic
+pub fn Bounds.size(b: Bounds) -> DVec3 {
+    b.max - b.min
+}
+
+@inline
+@deterministic
+pub fn Bounds.union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { min: dvec3_min(a.min, b.min), max: dvec3_max(a.max, b.max) }
+}
+
+@inline
+@deterministic
+pub fn Bounds.overlaps(a: Bounds, b: Bounds, eps: f64) -> bool {
+    a.min.x <= b.max.x + eps && a.max.x + eps >= b.min.x
+        && a.min.y <= b.max.y + eps && a.max.y + eps >= b.min.y
+        && a.min.z <= b.max.z + eps && a.max.z + eps >= b.min.z
+}
+
+/// Manifold closure report for a `Solid`.
+@derive(Copy, Eq, Show)
+pub struct Closure {
+    pub open: u64
+    pub shared: u64
+    pub degenerate: u64
+}
+
+@inline
+@deterministic
+pub fn Closure.is_closed(c: Closure) -> bool {
+    c.open == 0u64 && c.shared == 0u64
+}
+
+/// Half-edge record `(lo_point, hi_point, half_edge_id)` sorted by `(lo, hi, half_edge)`.
+@derive(Copy, Eq)
+pub struct SortedHalfEdge {
+    pub lo: u32
+    pub hi: u32
+    pub half_edge: u32
+}
+
+/// Every half edge as `(min(a, b), max(a, b), 3*t + k)` sorted canonically.
+@deterministic
+pub fn solid_edges(triangles: [[u32; 3]]) -> Vec<SortedHalfEdge> {
+    let n = triangles.len()
+    let out = Vec.with_capacity<SortedHalfEdge>(n * 3u64)
+    for t in 0u64..n {
+        let tri = triangles[t]
+        for k in 0u64..3u64 {
+            let a = tri[k]
+            let b = tri[(k + 1u64) % 3u64]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            out.push(SortedHalfEdge { lo, hi, half_edge: (t * 3u64 + k).to_u32() })
+        }
+    }
+    out.sort_by(|x: SortedHalfEdge, y: SortedHalfEdge| -> Ordering {
+        match unwrap.u32_cmp(x.lo, y.lo) {
+            .Equal => match unwrap.u32_cmp(x.hi, y.hi) {
+                .Equal => unwrap.u32_cmp(x.half_edge, y.half_edge)
+                ord => ord
+            }
+            ord => ord
+        }
+    })
+    out
+}
+
+/// Welded counter-clockwise manifold triangle mesh with per-triangle surface ownership.
+pub struct Solid {
+    pub points: Vec<DVec3>
+    pub triangles: Vec<[u32; 3]>
+    pub owner: Vec<u32>
+    pub surfaces: Vec<Surface>
+}
+
+pub fn Solid.empty() -> Solid {
+    Solid {
+        points: Vec.new<DVec3>()
+        triangles: Vec.new<[u32; 3]>()
+        owner: Vec.new<u32>()
+        surfaces: Vec.new<Surface>()
+    }
+}
+
+pub fn Solid.clone_solid(s: Solid) -> Solid {
+    let pts = Vec.with_capacity<DVec3>(s.points.len())
+    for i in 0u64..s.points.len() { pts.push(s.points[i]) }
+    let tris = Vec.with_capacity<[u32; 3]>(s.triangles.len())
+    for i in 0u64..s.triangles.len() { tris.push(s.triangles[i]) }
+    let own = Vec.with_capacity<u32>(s.owner.len())
+    for i in 0u64..s.owner.len() { own.push(s.owner[i]) }
+    let surfs = Vec.with_capacity<Surface>(s.surfaces.len())
+    for i in 0u64..s.surfaces.len() { surfs.push(s.surfaces[i].clone_surface()) }
+    Solid { points: move pts, triangles: move tris, owner: move own, surfaces: move surfs }
+}
+
+@inline
+@deterministic
+pub fn Solid.is_empty(s: Solid) -> bool {
+    s.triangles.is_empty()
+}
+
+@inline
+@deterministic
+pub fn Solid.corners(s: Solid, t: u64) -> [DVec3; 3] {
+    let tri = s.triangles[t]
+    [s.points[tri[0u64].to_u64()], s.points[tri[1u64].to_u64()], s.points[tri[2u64].to_u64()]]
+}
+
+@inline
+@deterministic
+pub fn Solid.cross(s: Solid, t: u64) -> DVec3 {
+    let c = s.corners(t)
+    DVec3.cross(c[1u64] - c[0u64], c[2u64] - c[0u64])
+}
+
+@inline
+@deterministic
+pub fn Solid.normal(s: Solid, t: u64) -> DVec3 {
+    DVec3.normalize_or_zero(s.cross(t))
+}
+
+@deterministic
+pub fn Solid.bounds(s: Solid) -> Option<Bounds> {
+    if s.triangles.is_empty() { return .None }
+    let first = s.points[s.triangles[0u64][0u64].to_u64()]
+    let lo = first
+    let hi = first
+    for t in 0u64..s.triangles.len() {
+        let tri = s.triangles[t]
+        for k in 0u64..3u64 {
+            let p = s.points[tri[k].to_u64()]
+            lo = dvec3_min(lo, p)
+            hi = dvec3_max(hi, p)
+        }
+    }
+    .Some(Bounds { min: lo, max: hi })
+}
+
+@deterministic
+pub fn Solid.area(s: Solid) -> f64 {
+    let sum = 0.0
+    for t in 0u64..s.triangles.len() {
+        sum += DVec3.length(s.cross(t)) * 0.5
+    }
+    sum
+}
+
+/// Signed volume in cubic metres (positive for closed outward-facing solids).
+@deterministic
+pub fn Solid.volume(s: Solid) -> f64 {
+    let origin = match s.bounds() {
+        .Some(b) => b.center()
+        .None => DVec3.ZERO
+    }
+    let sum = 0.0
+    for t in 0u64..s.triangles.len() {
+        let c = s.corners(t)
+        let a = c[0u64] - origin
+        let b = c[1u64] - origin
+        let p2 = c[2u64] - origin
+        sum += DVec3.dot(a, DVec3.cross(b, p2))
+    }
+    sum / 6.0
+}
+
+pub fn Solid.add_surface(mut s: Solid, move surf: Surface) -> u32 {
+    let idx = s.surfaces.len().to_u32()
+    s.surfaces.push(move surf)
+    idx
+}
+
+pub fn Solid.add_point(mut s: Solid, p: DVec3) -> u32 {
+    let idx = s.points.len().to_u32()
+    s.points.push(p)
+    idx
+}
+
+pub fn Solid.add_triangle(mut s: Solid, corners: [u32; 3], surface: u32) {
+    s.triangles.push(corners)
+    s.owner.push(surface)
+}
+
+/// Add a convex planar polygon fan, counter-clockwise from outside.
+pub fn Solid.add_fan(mut s: Solid, corners: [u32], surface: u32) {
+    if corners.len() < 3u64 { return }
+    for i in 1u64..(corners.len() - 1u64) {
+        s.add_triangle([corners[0u64], corners[i], corners[i + 1u64]], surface)
+    }
+}
+
+/// Reverse winding of every triangle.
+@deterministic
+pub fn Solid.turn(mut s: Solid) {
+    for t in 0u64..s.triangles.len() {
+        let tri = s.triangles[t]
+        s.triangles[t] = [tri[0u64], tri[2u64], tri[1u64]]
+    }
+}
+
+/// Apply affine transform `m`, flipping winding automatically if `det(m) < 0`.
+@deterministic
+pub fn Solid.transform(mut s: Solid, m: DAffine3) {
+    for i in 0u64..s.points.len() {
+        s.points[i] = m.transform_point3(s.points[i])
+    }
+    for i in 0u64..s.surfaces.len() {
+        if s.surfaces[i].grain is .Some(g) {
+            s.surfaces[i].grain = .Some(unwrap.dvec3_normalize_or(m.transform_vector3(g), g))
+        }
+    }
+    if m.determinant() < 0.0 {
+        s.turn()
+    }
+}
+
+/// Append `other` into `s` without boolean merging.
+@deterministic
+pub fn Solid.append(mut s: Solid, other: Solid) {
+    let p_off = s.points.len().to_u32()
+    let s_off = s.surfaces.len().to_u32()
+    for i in 0u64..other.points.len() { s.points.push(other.points[i]) }
+    for i in 0u64..other.surfaces.len() { s.surfaces.push(other.surfaces[i].clone_surface()) }
+    for i in 0u64..other.triangles.len() {
+        let t = other.triangles[i]
+        s.triangles.push([t[0u64] + p_off, t[1u64] + p_off, t[2u64] + p_off])
+        s.owner.push(other.owner[i] + s_off)
+    }
+}
+
+/// Compact unused points and unused surfaces while preserving stable order.
+@deterministic
+pub fn Solid.compact(mut s: Solid) {
+    let np = s.points.len()
+    let used_p = Vec.filled<u32>(np, unwrap.NONE_U32)
+    let new_pts = Vec.with_capacity<DVec3>(np)
+    for t in 0u64..s.triangles.len() {
+        let tri = s.triangles[t]
+        for k in 0u64..3u64 {
+            let idx = tri[k].to_u64()
+            let mapped = used_p[idx]
+            if mapped == unwrap.NONE_U32 {
+                let nid = new_pts.len().to_u32()
+                used_p[idx] = nid
+                new_pts.push(s.points[idx])
+                tri[k] = nid
+            } else {
+                tri[k] = mapped
+            }
+        }
+        s.triangles[t] = tri
+    }
+    s.points = move new_pts
+
+    let ns = s.surfaces.len()
+    let used_s = Vec.filled<bool>(ns, false)
+    for t in 0u64..s.owner.len() {
+        used_s[s.owner[t].to_u64()] = true
+    }
+    let map_s = Vec.filled<u32>(ns, 0u32)
+    let new_surfs = Vec.with_capacity<Surface>(ns)
+    for i in 0u64..ns {
+        if used_s[i] {
+            map_s[i] = new_surfs.len().to_u32()
+            new_surfs.push(s.surfaces[i].clone_surface())
+        }
+    }
+    for t in 0u64..s.owner.len() {
+        s.owner[t] = map_s[s.owner[t].to_u64()]
+    }
+    s.surfaces = move new_surfs
+}
+
+/// Keep triangles satisfying `keep(tri_index, corners)`, then compact.
+@deterministic
+pub fn Solid.retain_tris(mut s: Solid, keep: |u64, [u32; 3]| -> bool from { keep }) {
+    let n: u64 = 0u64
+    for i in 0u64..s.triangles.len() {
+        if keep(i, s.triangles[i]) {
+            s.triangles[n] = s.triangles[i]
+            s.owner[n] = s.owner[i]
+            n += 1u64
+        }
+    }
+    s.triangles.truncate(n)
+    s.owner.truncate(n)
+    s.compact()
+}
+
+@derive(Copy, Eq)
+priv struct Cell3 {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+impl Ord for Cell3 {
+    fn cmp(a: Cell3, b: Cell3) -> Ordering {
+        if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else if a.y < b.y { .Less }
+        else if a.y > b.y { .Greater }
+        else if a.z < b.z { .Less }
+        else if a.z > b.z { .Greater }
+        else { .Equal }
+    }
+    fn unordered(_v: Cell3) -> bool { false }
+}
+
+/// Merge positions within `tolerance`, then drop collapsed triangles, unused points, and unused surfaces.
+@deterministic
+pub fn Solid.weld(mut s: Solid, tolerance: f64) {
+    let tol = unwrap.f64_max(tolerance, 1.0e-12)
+    let seen = std.BTreeMap.new<Cell3, Vec<u32>>()
+    let remap = Vec.with_capacity<u32>(s.points.len())
+    let kept = Vec.with_capacity<DVec3>(s.points.len())
+
+    for pi in 0u64..s.points.len() {
+        let p = s.points[pi]
+        let cx = std.f64.round(p.x / tol).to_i64()
+        let cy = std.f64.round(p.y / tol).to_i64()
+        let cz = std.f64.round(p.z / tol).to_i64()
+        let found = false
+        let found_id: u32 = 0u32
+        let dx: i64 = -1i64
+        while dx <= 1i64 && !found {
+            let dy: i64 = -1i64
+            while dy <= 1i64 && !found {
+                let dz: i64 = -1i64
+                while dz <= 1i64 && !found {
+                    let ck = Cell3 { x: cx + dx, y: cy + dy, z: cz + dz }
+                    if seen.get_view(ck) is .Some(bucket) {
+                        for bi in 0u64..bucket.len() {
+                            let id = bucket[bi]
+                            if unwrap.dvec3_distance(kept[id.to_u64()], p) <= tolerance {
+                                found = true
+                                found_id = id
+                                break
+                            }
+                        }
+                    }
+                    dz += 1i64
+                }
+                dy += 1i64
+            }
+            dx += 1i64
+        }
+        if found {
+            remap.push(found_id)
+        } else {
+            let nid = kept.len().to_u32()
+            kept.push(p)
+            let ck = Cell3 { x: cx, y: cy, z: cz }
+            let bucket = match seen.remove(ck) {
+                .Some(v) => move v
+                .None => Vec.new<u32>()
+            }
+            bucket.push(nid)
+            seen.insert(ck, move bucket)
+            remap.push(nid)
+        }
+    }
+
+    s.points = move kept
+    for t in 0u64..s.triangles.len() {
+        let tri = s.triangles[t]
+        s.triangles[t] = [remap[tri[0u64].to_u64()], remap[tri[1u64].to_u64()], remap[tri[2u64].to_u64()]]
+    }
+    s.retain_tris(|_idx: u64, tri: [u32; 3]| -> bool {
+        tri[0u64] != tri[1u64] && tri[1u64] != tri[2u64] && tri[0u64] != tri[2u64]
+    })
+}
+
+/// Check manifold closure: open boundary edges, non-manifold shared edges, and degenerate triangles.
+@deterministic
+pub fn Solid.closure(s: Solid) -> Closure {
+    let degen: u64 = 0u64
+    for t in 0u64..s.triangles.len() {
+        if DVec3.length_sq(s.cross(t)) < 1.0e-24 {
+            degen += 1u64
+        }
+    }
+    let es = solid_edges(s.triangles.view_of())
+    let open: u64 = 0u64
+    let shared: u64 = 0u64
+    let i: u64 = 0u64
+    let m = es.len()
+    while i < m {
+        let lo = es[i].lo
+        let hi = es[i].hi
+        let j = i
+        let up: u64 = 0u64
+        while j < m && es[j].lo == lo && es[j].hi == hi {
+            let h = es[j].half_edge
+            if s.triangles[(h / 3u32).to_u64()][(h % 3u32).to_u64()] == lo {
+                up += 1u64
+            }
+            j += 1u64
+        }
+        let run_len = j - i
+        let down = run_len - up
+        if up > 1u64 { shared += up - 1u64 }
+        if down > 1u64 { shared += down - 1u64 }
+        if (up == 0u64 || down == 0u64) && lo != hi {
+            open += 1u64
+        }
+        i = j
+    }
+    Closure { open, shared, degenerate: degen }
+}
+
+@deterministic
+priv fn solid_uf_find(mut root: Vec<u32>, start: u32) -> u32 {
+    let i = start
+    while root[i.to_u64()] != i {
+        let p = root[i.to_u64()]
+        root[i.to_u64()] = root[p.to_u64()]
+        i = root[i.to_u64()]
+    }
+    i
+}
+
+/// Connected triangle shells in order of their first triangle.
+@deterministic
+pub fn Solid.shells(s: Solid) -> Vec<Vec<u32>> {
+    let np = s.points.len()
+    let root = Vec.with_capacity<u32>(np)
+    for i in 0u64..np { root.push(i.to_u32()) }
+    for t in 0u64..s.triangles.len() {
+        let tri = s.triangles[t]
+        let a = solid_uf_find(mut root, tri[0u64])
+        for k in 1u64..3u64 {
+            let b = solid_uf_find(mut root, tri[k])
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            root[hi.to_u64()] = lo
+            a = lo
+        }
+    }
+    let groups = std.BTreeMap.new<u32, u64>()
+    let out = Vec.new<Vec<u32>>()
+    for t in 0u64..s.triangles.len() {
+        let r = solid_uf_find(mut root, s.triangles[t][0u64])
+        let slot: u64 = match groups.get_cloned(r) {
+            .Some(idx) => idx
+            .None => {
+                let idx = out.len()
+                out.push(Vec.new<u32>())
+                groups.insert(r, idx)
+                idx
+            }
+        }
+        out[slot].push(t.to_u32())
+    }
+    out
+}
+
+/// Reject corrupted indices, NaN/Inf/out-of-range coordinates, or excessive triangle counts.
+@deterministic
+pub fn Solid.validate(s: Solid) fails { Fault } {
+    if s.triangles.len() > MAX_TRIANGLES {
+        fail Fault.new(
+            "too_many_triangles",
+            "${s.triangles.len()} triangles is over the limit of ${MAX_TRIANGLES} for one solid.",
+        ).with_fix("Lower `segments`, or split the shape into parts.")
+    }
+    if s.owner.len() != s.triangles.len() {
+        fail Fault.new("invalid_solid", "Triangle surface ownership length does not match triangle count.")
+    }
+    let ns = s.surfaces.len()
+    let np = s.points.len()
+    for t in 0u64..s.triangles.len() {
+        if s.owner[t].to_u64() >= ns {
+            fail Fault.new("invalid_solid", "A triangle refers to a missing surface.")
+        }
+        let tri = s.triangles[t]
+        if tri[0u64].to_u64() >= np || tri[1u64].to_u64() >= np || tri[2u64].to_u64() >= np {
+            fail Fault.new("invalid_solid", "A triangle refers to a missing point.")
+        }
+    }
+    for i in 0u64..np {
+        let p = s.points[i]
+        if !dvec3_is_finite(p) || dvec3_abs_max(p) > MAX_COORDINATE {
+            fail Fault.new(
+                "coordinate_range",
+                "A point is not finite or is more than ${MAX_COORDINATE} m from the origin.",
+            ).with_fix("Recipes use metres. For millimetres scale by 0.001.")
+        }
+    }
+}
+
+/// Convert `Solid` into an `unwrap.Shape` for UV chart cutting & flattening.
+@deterministic
+pub fn Solid.to_unwrap_shape(s: Solid) -> unwrap.Shape {
+    let pts = Vec.with_capacity<DVec3>(s.points.len())
+    for i in 0u64..s.points.len() { pts.push(s.points[i]) }
+    let tris = Vec.with_capacity<[u32; 3]>(s.triangles.len())
+    for i in 0u64..s.triangles.len() { tris.push(s.triangles[i]) }
+    let own = Vec.with_capacity<u32>(s.owner.len())
+    for i in 0u64..s.owner.len() { own.push(s.owner[i]) }
+    let kinds = Vec.with_capacity<unwrap.SurfaceKind>(s.surfaces.len())
+    for i in 0u64..s.surfaces.len() { kinds.push(s.surfaces[i].kind) }
+    unwrap.Shape.new(move pts, move tris, move own, move kinds)
+}
+
+/// Deterministic BLAKE3 content digest of a `Solid`.
+@deterministic
+pub fn Solid.digest(s: Solid) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(s.points.len())
+    h.update_u64_le(s.triangles.len())
+    h.update_u64_le(s.surfaces.len())
+    for i in 0u64..s.points.len() {
+        h.update_f64_le(s.points[i].x)
+        h.update_f64_le(s.points[i].y)
+        h.update_f64_le(s.points[i].z)
+    }
+    for i in 0u64..s.triangles.len() {
+        let t = s.triangles[i]
+        h.update_u32_le(t[0u64])
+        h.update_u32_le(t[1u64])
+        h.update_u32_le(t[2u64])
+        h.update_u32_le(s.owner[i])
+    }
+    for i in 0u64..s.surfaces.len() {
+        h.update_str(s.surfaces[i].name)
+        let tag: [u8; 1] = [s.surfaces[i].kind.tag()]
+        h.update(tag)
+        match s.surfaces[i].material {
+            .Some(m) => h.update_u32_le(m + 1u32)
+            .None => h.update_u32_le(0u32)
+        }
+    }
+    h.finish_hex()
+}
+
+/// Structural shape equivalence within `1e-7 m` (used for UV chart twin sharing).
+@deterministic
+pub fn same_shape(a: Solid, b: Solid) -> bool {
+    if a.points.len() != b.points.len()
+        || a.triangles.len() != b.triangles.len()
+        || a.surfaces.len() != b.surfaces.len()
+    {
+        return false
+    }
+    for i in 0u64..a.points.len() {
+        if dvec3_abs_max(a.points[i] - b.points[i]) >= WELD { return false }
+    }
+    for i in 0u64..a.triangles.len() {
+        if a.triangles[i] != b.triangles[i] || a.owner[i] != b.owner[i] { return false }
+    }
+    for i in 0u64..a.surfaces.len() {
+        let sa = a.surfaces[i]
+        let sb = b.surfaces[i]
+        if sa.name != sb.name || sa.kind != sb.kind || sa.material != sb.material {
+            return false
+        }
+    }
+    true
+}

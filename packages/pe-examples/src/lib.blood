@@ -1,0 +1,220 @@
+/// Shared pure-Venom utilities for the 4 shipped example games (`pe_examples`, `caps: []`).
+///
+/// Uses Venom v4's first-class engine math types (`Vec2`, `Vec3`, `Quat`, native operators,
+/// WGSL/Godot swizzles) and pure-Blood `std.math` transcendentals for 100% bit-exact
+/// Native ARM64 == Freestanding Wasm32 simulation under `--fp-strict`.
+namespace pe_examples
+
+/// Canonical 60 Hz simulation step (`1 / 60`).
+pub const FIXED_DT: f64 = 1.0 / 60.0
+pub const FIXED_DT_F32: f32 = 1.0f32 / 60.0f32
+
+/// Deterministic per-tick pseudo-random noise in `[0.0, 1.0)` matching `f.noise` in PsychoEngine.
+@deterministic
+@overflow(wrap)
+pub fn tick_noise(seed: u32, tick: u32) -> f64 {
+    let x: u64 = (seed.to_u64() << 32u64) | tick.to_u64()
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15u64
+    let a: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let b: u64 = (a ^ (a >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    let out: u64 = b ^ (b >> 31u64)
+    ((out >> 11u64).to_f64()) * (1.0 / 9007199254740992.0)
+}
+
+/// Deterministic `f64` round-half-away-from-zero matching JS `Math.round` for non-negative & negative inputs.
+@deterministic
+pub fn js_round_i64(x: f64) -> i64 {
+    std.f64.floor(x + 0.5).to_i64()
+}
+
+/// Deterministic `f64` floor as `i64`.
+@deterministic
+pub fn js_floor_i64(x: f64) -> i64 {
+    std.f64.floor(x).to_i64()
+}
+
+/// Deterministic scalar clamp (`f64`).
+@inline @deterministic
+pub fn clamp64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Deterministic scalar clamp (`f32`).
+@inline @deterministic
+pub fn clamp32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Deterministic `f64` absolute value.
+@inline @deterministic
+pub fn abs64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// Deterministic `f64` minimum.
+@inline @deterministic
+pub fn min64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+/// Deterministic `f64` maximum.
+@inline @deterministic
+pub fn max64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Deterministic `pow(base, exp)` for `base >= 0.0` built solely on pure-Blood `std.math.{ln, exp}`.
+@deterministic
+pub fn pow_pos64(base: f64, exp: f64) -> f64 {
+    if base <= 0.0 { return 0.0 }
+    std.f64.exp(exp * std.f64.ln(base))
+}
+
+/// Converts a Venom v4 `Vec3` into `[f32; 3]`.
+@inline @deterministic
+pub fn vec3_to_arr(v: Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+/// Converts `[f32; 3]` into a Venom v4 `Vec3`.
+@inline @deterministic
+pub fn arr_to_vec3(a: [f32; 3]) -> Vec3 {
+    Vec3.new(a[0u64], a[1u64], a[2u64])
+}
+
+/// Converts a Venom v4 `Quat` into `[f32; 4]`.
+@inline @deterministic
+pub fn quat_to_arr(q: Quat) -> [f32; 4] {
+    [q.x, q.y, q.z, q.w]
+}
+
+/// Formats a `u64` into 16 lowercase hexadecimal characters.
+@deterministic
+pub fn hex_u64(v: u64) -> str {
+    let digits: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[(v >> (i * 4u64)) & 15u64])
+    }
+    out.into_str_lossy()
+}
+
+/// JSON field extraction helpers matching `world.EchoGame` conventions.
+pub fn j_bool(v: std.json.Value, key: str, def: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        .Some(.Number { value }) => (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }) != 0.0
+        _ => def
+    }
+}
+
+pub fn j_f64(v: std.json.Value, key: str, def: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(.Number { value }) => std.num.parse_f64(value.text) catch { std.Malformed => def }
+        .Some(.Bool { value }) => if value { 1.0 } else { 0.0 }
+        _ => def
+    }
+}
+
+pub fn j_i64(v: std.json.Value, key: str, def: i64) -> i64 {
+    let f = j_f64(v, key, def.to_f64())
+    js_round_i64(f)
+}
+
+pub fn j_u32(v: std.json.Value, key: str, def: u32) -> u32 {
+    let f = j_f64(v, key, def.to_f64())
+    if f < 0.0 { 0u32 } else { f.to_u32() }
+}
+
+pub fn j_str(v: std.json.Value, key: str, def: str) -> str {
+    match v.get_view(key) {
+        .Some(.Str { value }) => value.clone()
+        _ => def.clone()
+    }
+}
+
+pub fn j_vec3(v: std.json.Value, key: str, def: Vec3) -> Vec3 {
+    match v.get_view(key) {
+        .Some(.List { items }) => {
+            if items.len() >= 3u64 {
+                let x = match items[0u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => def.x.to_f64() }, _ => def.x.to_f64() }
+                let y = match items[1u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => def.y.to_f64() }, _ => def.y.to_f64() }
+                let z = match items[2u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => def.z.to_f64() }, _ => def.z.to_f64() }
+                Vec3.new(x.to_f32(), y.to_f32(), z.to_f32())
+            } else {
+                def
+            }
+        }
+        _ => def
+    }
+}
+
+/// Schedules a multi-key input JSON command at `tick` via `world.SdkStore` timers so `Run.seek`,
+/// `Run.fork`, `save_snapshot`, and `restore_snapshot` preserve every route command deterministically.
+pub fn schedule_route_input(mut sdk: world.SdkStore, tick: u32, input_json: str) {
+    let key = "in_${tick}"
+    sdk.schedule_timer("", "", key, tick, 0u32, input_json)
+}
+
+/// Checks if a timer event key is a scheduled route input (`in_<tick>`).
+pub fn is_route_input_timer(key: str) -> bool {
+    let b: [u8] = key
+    b.len() >= 3u64 && b[0u64] == 105u8 && b[1u64] == 110u8 && b[2u64] == 95u8
+}
+
+/// Shared camera output recorded in canonical game state snapshots.
+@derive(Copy, Eq, Show)
+pub struct CameraOut {
+    pub eye: Vec3
+    pub target: Vec3
+    pub fov: f32
+    pub roll: f32
+    pub cut: bool
+}
+
+@deterministic
+pub fn CameraOut.default() -> CameraOut {
+    CameraOut {
+        eye: Vec3.new(0.0f32, 2.0f32, 6.0f32)
+        target: Vec3.ZERO
+        fov: 54.0f32
+        roll: 0.0f32
+        cut: true
+    }
+}
+
+pub fn push_vec3_json(mut jb: world.JsonBuf, v: Vec3) {
+    jb.push_f32_3([v.x, v.y, v.z])
+}
+
+pub fn push_camera_json(mut jb: world.JsonBuf, c: CameraOut) {
+    jb.push_raw("{\"eye\":")
+    push_vec3_json(mut jb, c.eye)
+    jb.push_raw(",\"target\":")
+    push_vec3_json(mut jb, c.target)
+    jb.push_raw(",\"fov\":")
+    jb.push_f32(c.fov)
+    jb.push_raw(",\"roll\":")
+    jb.push_f32(c.roll)
+    jb.push_raw(",\"cut\":")
+    jb.push_bool(c.cut)
+    jb.push_byte(125u8)
+}
+
+/// Helper to create a minimal kinematic/static actor in `world.SdkStore`.
+pub fn make_sdk_actor(id: str, translation: Vec3) -> world.SdkActor {
+    world.SdkActor {
+        id: id.clone()
+        pool: .None
+        active: true
+        generation: 1u32
+        translation: vec3_to_arr(translation)
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        visible: true
+        components: pe_codec.SortedMap.new<str>()
+        bindings: Vec.new<world.BehaviorBinding>()
+    }
+}

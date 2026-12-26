@@ -1,0 +1,302 @@
+/// Reusable Kits (`kit.rs`), multi-game WebGPU `CollectionManifest` (`collection.rs`),
+/// sealed `CookShelf` cache (`shelf.rs`), and private content-addressed `AssetLibrary` (`library.rs`).
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Kits (`kit.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn apply_kit(mut p: Project, kit_id: str, kit_json: str) -> Result<str, EngineFault> {
+    let _ = check_id(kit_id)?
+    let kv = parse_json_obj(kit_json)?
+    let canon = pe_codec.canonicalize_json(kit_json) catch { std.json.Bad { .. } => kit_json.clone() }
+    let _ = p.kits.insert(kit_id.clone(), canon.clone())
+
+    // Register requirement if not present
+    let has_req = false
+    for i in 0u64..p.game.requirements.len() {
+        if p.game.requirements[i] == kit_id { has_req = true; break }
+    }
+    if !has_req { p.game.requirements.push(kit_id.clone()) }
+
+    // Install any pure-Venom scripts contributed by the kit (`sdk.scripts`)
+    let scripts_added: u64 = 0u64
+    if kv.get_view("scripts") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Str { value } {
+                if pe_script.validate_confinement(value) is .Err(ce) {
+                    return .Err(EngineFault.new("confinement_denied", "kit script '${keys[i]}': ${ce.reason}"))
+                }
+                let _ = p.scripts.insert(keys[i].clone(), value.clone())
+                scripts_added += 1u64
+            }
+        }
+    }
+    // Install prefabs contributed by the kit
+    let prefabs_added: u64 = 0u64
+    if kv.get_view("prefabs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let enc = std.json.encode<std.json.Value>(values[i])
+            let _ = p.scene.prefabs.insert(keys[i].clone(), pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc })
+            prefabs_added += 1u64
+        }
+    }
+    .Ok("{\"kit\":\"${kit_id}\",\"digest\":\"${pe_codec.digest_str(canon)}\",\"scriptsAdded\":${scripts_added},\"prefabsAdded\":${prefabs_added}}")
+}
+
+pub fn remove_kit(mut p: Project, kit_id: str) -> Result<str, EngineFault> {
+    if p.kits.remove(kit_id) is .None {
+        return .Err(EngineFault.new("not_found", "unknown kit '${kit_id}'"))
+    }
+    let kept = Vec.with_capacity<str>(p.game.requirements.len())
+    for i in 0u64..p.game.requirements.len() {
+        if p.game.requirements[i] != kit_id { kept.push(p.game.requirements[i].clone()) }
+    }
+    p.game.requirements = move kept
+    .Ok("{\"removed\":\"${kit_id}\"}")
+}
+
+// ---------------------------------------------------------------------------
+// Sealed Cook Shelf (`shelf.rs`)
+// ---------------------------------------------------------------------------
+
+/// Content-addressed LRU cache for cook parts and navigation tiles using BLAKE3 seals.
+pub struct CookShelf {
+    pub limit_bytes: u64
+    pub total_bytes: u64
+    pub clock: u64
+    pub entries: pe_codec.SortedMap<Vec<u8>>
+    pub last_used: pe_codec.SortedMap<u64>
+}
+
+pub fn CookShelf.new(limit_bytes: u64) -> CookShelf {
+    CookShelf {
+        limit_bytes
+        total_bytes: 0u64
+        clock: 0u64
+        entries: pe_codec.SortedMap.new<Vec<u8>>()
+        last_used: pe_codec.SortedMap.new<u64>()
+    }
+}
+
+pub fn CookShelf.keep(mut s: CookShelf, name: str, data: [u8]) {
+    let sealed = seal_checkpoint_bytes(name, data)
+    let sz = sealed.len()
+    if s.entries.remove(name) is .Some(old) {
+        if s.total_bytes >= old.len() { s.total_bytes -= old.len() } else { s.total_bytes = 0u64 }
+    }
+    s.clock += 1u64
+    let _ = s.entries.insert(name.clone(), move sealed)
+    let _ = s.last_used.insert(name.clone(), s.clock)
+    s.total_bytes += sz
+    s.trim()
+}
+
+pub fn CookShelf.find(mut s: CookShelf, name: str) -> Option<Vec<u8>> {
+    let raw_copy = match s.entries.get_view(name) {
+        .Some(v) => {
+            let c = Vec.with_capacity<u8>(v.len())
+            c.push_bytes(v.view_of())
+            move c
+        }
+        .None => return .None
+    }
+    let unpacked = unseal_checkpoint_bytes(name, raw_copy.view_of())?
+    s.clock += 1u64
+    let _ = s.last_used.insert(name.clone(), s.clock)
+    .Some(move unpacked)
+}
+
+/// Evicts the least-recently-used entries until `total_bytes <= limit_bytes`.
+pub fn CookShelf.trim(mut s: CookShelf) {
+    while s.total_bytes > s.limit_bytes && s.entries.len() > 0u64 {
+        let oldest_key: Option<str> = .None
+        let oldest_ts: u64 = std.u64.MAX
+        for i in 0u64..s.last_used.len() {
+            if s.last_used.key_at(i) is .Some(k) && s.last_used.val_at_view(i) is .Some(ts) {
+                let t = ts.to_owned()
+                if t < oldest_ts {
+                    oldest_ts = t
+                    oldest_key = .Some(k.to_owned())
+                }
+            }
+        }
+        match oldest_key {
+            .Some(k) => {
+                let _ = s.last_used.remove(k)
+                if s.entries.remove(k) is .Some(removed) {
+                    if s.total_bytes >= removed.len() { s.total_bytes -= removed.len() } else { s.total_bytes = 0u64 }
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Game WebGPU Collection Verification (`collection.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DeliveryEncoding {
+    Plain
+    Gzip
+    Brotli
+}
+
+pub struct CollectionGame {
+    pub id: str
+    pub build: str
+    pub manifest_sha256: str
+    pub cover_sha256: str
+}
+
+pub struct CollectionManifest {
+    pub schema: u32
+    pub kind: str
+    pub index_sha256: str
+    pub games: Vec<CollectionGame>
+}
+
+pub fn verify_collection_manifest(m: CollectionManifest) -> Result<str, EngineFault> {
+    if m.schema != 1u32 || m.kind != "webgpu-collection" {
+        return .Err(EngineFault.new("invalid_collection", "unrecognized collection schema or kind"))
+    }
+    if m.games.len() == 0u64 || m.games.len() > 64u64 {
+        return .Err(EngineFault.new("invalid_collection", "a collection holds 1 to 64 games"))
+    }
+    if !is_hex_64(m.index_sha256) {
+        return .Err(EngineFault.new("invalid_collection", "invalid indexSha256"))
+    }
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..m.games.len() {
+        let g = m.games[i]
+        if !world.valid_id(g.id) || seen.contains(g.id) {
+            return .Err(EngineFault.new("invalid_collection", "invalid or duplicate collection game id '${g.id}'"))
+        }
+        if !is_hex_64(g.manifest_sha256) || !is_hex_64(g.cover_sha256) {
+            return .Err(EngineFault.new("invalid_collection", "invalid SHA-256 seals for game '${g.id}'"))
+        }
+        let _ = seen.insert(g.id.clone(), true)
+    }
+    .Ok("{\"kind\":\"webgpu-collection\",\"games\":${m.games.len()},\"verified\":true}")
+}
+
+// ---------------------------------------------------------------------------
+// Private Content-Addressed Asset Library (`library.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct LibraryItem {
+    pub key: str
+    pub owner: str
+    pub scope: str
+    pub project_id: str
+    pub location_digest: str
+    pub revision: str
+    pub asset: AssetRecord
+    pub tags: Vec<str>
+    pub payload: Vec<u8>
+}
+
+pub fn LibraryItem.clone_item(it: LibraryItem) -> LibraryItem {
+    let t = Vec.with_capacity<str>(it.tags.len())
+    for i in 0u64..it.tags.len() { t.push(it.tags[i].clone()) }
+    let p = Vec.with_capacity<u8>(it.payload.len())
+    p.push_bytes(it.payload.view_of())
+    LibraryItem {
+        key: it.key.clone()
+        owner: it.owner.clone()
+        scope: it.scope.clone()
+        project_id: it.project_id.clone()
+        location_digest: it.location_digest.clone()
+        revision: it.revision.clone()
+        asset: it.asset.clone_asset()
+        tags: move t
+        payload: move p
+    }
+}
+
+pub struct AssetLibrary {
+    pub items: pe_codec.SortedMap<LibraryItem>
+}
+
+pub fn AssetLibrary.new() -> AssetLibrary {
+    AssetLibrary { items: pe_codec.SortedMap.new<LibraryItem>() }
+}
+
+/// Adds a project asset and its verified payload into the private library (`library.add`).
+pub fn AssetLibrary.add_item(
+    mut lib: AssetLibrary,
+    owner: str,
+    scope: str,
+    project_id: str,
+    root_label: str,
+    revision: str,
+    asset: AssetRecord,
+    tags: [str],
+    payload: [u8],
+) -> Result<str, EngineFault> {
+    if scope != "project" && scope != "actor" {
+        return .Err(EngineFault.new("invalid_request", "library scope must be 'project' or 'actor'"))
+    }
+    if pe_codec.digest(payload) != asset.digest {
+        return .Err(EngineFault.new("digest_mismatch", "content digest mismatch, no change was applied"))
+    }
+    let key = pe_codec.digest_str("${owner}:${scope}:${project_id}:${asset.id}:${asset.digest}")
+    let tag_vec = Vec.with_capacity<str>(tags.len())
+    for i in 0u64..tags.len() { tag_vec.push(tags[i].clone()) }
+    let pay_vec = Vec.with_capacity<u8>(payload.len())
+    pay_vec.push_bytes(payload)
+
+    let _ = lib.items.insert(key.clone(), LibraryItem {
+        key: key.clone()
+        owner: owner.clone()
+        scope: scope.clone()
+        project_id: project_id.clone()
+        location_digest: pe_codec.digest_str(root_label)
+        revision: revision.clone()
+        asset: asset.clone_asset()
+        tags: move tag_vec
+        payload: move pay_vec
+    })
+    .Ok(key)
+}
+
+/// Checks scope and Fab provenance eligibility before inserting a library item into a project (`library.use`).
+pub fn AssetLibrary.use_item(
+    lib: AssetLibrary,
+    item_key: str,
+    actor: str,
+    grants: pe_plugin.GrantSet,
+    target_root: str,
+    fab_consent: Option<FabConsentRecord>,
+    mut target_project: Project,
+    new_asset_id: str,
+) -> Result<AssetRecord, EngineFault> {
+    let _ = check_id(new_asset_id)?
+    if target_project.assets.contains(new_asset_id) {
+        return .Err(EngineFault.new("asset_exists", "asset ID '${new_asset_id}' already exists"))
+    }
+    let .Some(item) = lib.items.get_view(item_key) else {
+        return .Err(EngineFault.new("not_found", "unknown library item '${item_key}'"))
+    }
+    if item.owner != actor {
+        return .Err(EngineFault.new("capability_denied", "library item belongs to another actor"))
+    }
+    if item.scope != "actor" && item.location_digest != pe_codec.digest_str(target_root) {
+        return .Err(EngineFault.new("library_scope", "This item is restricted to its original project"))
+    }
+    if !asset_origins(item.asset).is_empty() {
+        if !grants.has(.Acquire) {
+            return .Err(EngineFault.new("capability_denied", "Fab-derived library items require the 'acquire' grant"))
+        }
+        verify_fab_consent(fab_consent, target_project.game.id, target_root, actor)?
+    }
+    if pe_codec.digest(item.payload.view_of()) != item.asset.digest {
+        return .Err(EngineFault.new("digest_mismatch", "library payload integrity check failed"))
+    }
+    let cloned = item.asset.clone_asset()
+    cloned.id = new_asset_id.clone()
+    let _ = target_project.assets.insert(new_asset_id.clone(), cloned.clone_asset())
+    .Ok(move cloned)
+}

@@ -1,0 +1,213 @@
+/// Portable UI GPU overlay & 3D world-space/diegetic panel renderer bridging
+/// `packages/interface/` (`UiDraw`, `UiDisplayUniform`, `Diegetic`, `ATLAS_EDGE`,
+/// `GLYPH_PAGE`) directly onto `pe-gpu-abi`, matching `crates/render/src/ui.rs` and
+/// `shaders/{ui,ui-surface}.wgsl` (`f51dca77f`).
+namespace pe_render
+
+pub const UI_DISPLAY_BYTES: u64 = 32u64
+
+/// Computes next power-of-two quad buffer capacity bounded by `max_cap` (`ui.rs::grow_quad_capacity`).
+@deterministic
+pub fn grow_ui_quad_capacity(current: u64, needed: u64, max_cap: u64) -> u64 {
+    let cap_hi = if max_cap < 1u64 { 1u64 } else { max_cap }
+    let target = if needed < cap_hi { needed } else { cap_hi }
+    let def_cap = if interface.DEFAULT_QUAD_CAPACITY < cap_hi { interface.DEFAULT_QUAD_CAPACITY } else { cap_hi }
+    let cap = if current > def_cap { current } else { def_cap }
+    if cap < 1u64 { cap = 1u64 }
+    while cap < target && cap < cap_hi {
+        cap = if cap * 2u64 < cap_hi { cap * 2u64 } else { cap_hi }
+    }
+    if cap > cap_hi { cap_hi } else { cap }
+}
+
+/// View projection & viewport context for drawing screen-space and 3D world-panel UI
+/// (`crates/render/src/ui.rs::OverlayView`).
+@derive(Copy, Eq, Show)
+pub struct UiOverlayView {
+    pub vp: [f32; 16]
+    pub port: [u32; 4]
+    pub depth_view_id: u32
+    pub depth_offset: [f32; 2]
+}
+
+pub fn UiOverlayView.screen_default(width: u32, height: u32, depth_view_id: u32) -> UiOverlayView {
+    UiOverlayView {
+        vp: pe_math.Mat4.identity().to_cols_array()
+        port: [0u32, 0u32, width, height]
+        depth_view_id
+        depth_offset: [0.0f32, 0.0f32]
+    }
+}
+
+pub const UI_OVERLAY_BODY_WGSL: str = "struct Draw { rect: vec4<f32>, x: vec4<f32>, y: vec4<f32>, clip: vec4<f32>, sprite: vec4<f32>, fill: vec4<f32>, edge: vec4<f32>, shape: vec4<f32> }\nstruct Display { inverseSize: vec2<f32>, srgb: f32, planar: f32, sceneDepthOffset: vec2<f32>, panelShift: f32, padding: f32 }\n@group(0) @binding(0) var<storage, read> draws: array<Draw>;\n@group(0) @binding(3) var<uniform> screen: Display;\n@vertex fn uiVertex(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }\n@fragment fn uiFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n@vertex fn surfaceVertex(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }\n@fragment fn surfaceFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n"
+
+/// GPU resources and dual pipelines (2D screen overlay + 3D world/diegetic panel surface)
+/// for portable `interface` rendering over `pe-gpu-abi`.
+pub struct UiOverlayPipelines {
+    pub quad_buf: pe_gpu_abi.Buffer
+    pub quad_capacity: u64
+    pub screen_buf: pe_gpu_abi.Buffer
+    pub atlas_tex: pe_gpu_abi.Texture
+    pub atlas_view: pe_gpu_abi.TextureView
+    pub glyph_tex: pe_gpu_abi.Texture
+    pub glyph_view: pe_gpu_abi.TextureView
+    pub sampler: pe_gpu_abi.Sampler
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub ui_pipe: pe_gpu_abi.RenderPipeline
+    pub surface_pipe: pe_gpu_abi.RenderPipeline
+    pub memory_bytes: u64
+}
+
+pub fn UiOverlayPipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    atlas_w: u32,
+    atlas_h: u32,
+    glyph_pages: u32,
+    initial_quads: u64,
+) -> UiOverlayPipelines fails { pe_gpu_abi.AbiError } {
+    let aw = if atlas_w > 0u32 { atlas_w } else { 64u32 }
+    let ah = if atlas_h > 0u32 { atlas_h } else { 64u32 }
+    let gp = if glyph_pages > 0u32 { glyph_pages } else { 1u32 }
+    let qcap = if initial_quads > 0u64 { initial_quads } else { 256u64 }
+    let q_bytes = qcap * 128u64
+
+    let quad_buf = device.create_buffer("pe_ui_quads", gpu.BufferDesc {
+        size: q_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let screen_buf = device.create_buffer("pe_ui_display", gpu.BufferDesc {
+        size: UI_DISPLAY_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let atlas_tex = device.create_texture(gpu.TextureDesc {
+        width: aw, height: ah, format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)
+    }, 1u32)?
+    let atlas_view = device.create_texture_view(atlas_tex, 0u32, 1u32, 0u32)?
+    let glyph_tex = device.create_texture(gpu.TextureDesc {
+        width: 256u32, height: 256u32, format: .R8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)
+    }, 1u32)?
+    let glyph_view = device.create_texture_view(glyph_tex, 0u32, 1u32, 0u32)?
+    let sampler = device.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32
+    })?
+
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 5] = [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 1u32, visibility: pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_TEXTURE_VIEW, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 2u32, visibility: pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_SAMPLER, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 3u32, visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 5u32, visibility: pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_TEXTURE_VIEW, aux: 0u32 },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 5] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: quad_buf.id, offset: 0u32, size: q_bytes.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: atlas_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: sampler.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: screen_buf.id, offset: 0u32, size: UI_DISPLAY_BYTES.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: glyph_view.id, offset: 0u32, size: 0u32 },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+
+    let sm = device.create_shader_module("pe_portable_ui", UI_OVERLAY_BODY_WGSL)?
+    let ui_pipe = device.create_render_pipeline(
+        pipe_layout.id, sm, "uiVertex", "uiFragment",
+        gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .None
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: true
+            samples: 1u32
+        },
+        true,
+    )?
+    let surface_pipe = device.create_render_pipeline(
+        pipe_layout.id, sm, "surfaceVertex", "surfaceFragment",
+        gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .None
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: true
+            samples: 1u32
+        },
+        true,
+    )?
+
+    let memory_bytes = q_bytes + UI_DISPLAY_BYTES
+        + aw.to_u64() * ah.to_u64() * 4u64
+        + 256u64 * 256u64 * gp.to_u64()
+    UiOverlayPipelines {
+        quad_buf, quad_capacity: qcap, screen_buf
+        atlas_tex, atlas_view, glyph_tex, glyph_view, sampler
+        bgl, pipe_layout, bg, ui_pipe, surface_pipe, memory_bytes
+    }
+}
+
+/// Uploads `interface.UiDisplayUniform` + `interface.UiDraw` quads/world-panels and encodes
+/// the UI pass (screen-space or 3D world-panel surface shader) onto `pe-gpu-abi`.
+pub fn encode_ui_overlay(
+    ui: UiOverlayPipelines,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view_id: u32,
+    view: UiOverlayView,
+    quads: [interface.UiDraw],
+    panels: [interface.UiDraw],
+    planar: bool,
+    clear_target: bool,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let q_count = quads.len()
+    let p_count = panels.len()
+    let total = q_count + p_count
+    let disp = interface.UiDisplayUniform.new(
+        [view.port[2u64].to_f32(), view.port[3u64].to_f32()],
+        0.0f32,
+        planar,
+        view.depth_offset,
+        0.0f32,
+    )
+    let disp_bytes = std.pod.to_bytes<interface.UiDisplayUniform>(disp)
+    let q = device.queue()
+    q.write_buffer(mut device, ui.screen_buf, 0u32, disp_bytes.view_of())?
+
+    if total > 0u64 {
+        let draw_bytes = interface.pack_ui_draws_bytes(quads, panels)
+        let cap_bytes = ui.quad_capacity * 128u64
+        let upload_len = if draw_bytes.len() <= cap_bytes { draw_bytes.len() } else { cap_bytes }
+        q.write_buffer(mut device, ui.quad_buf, 0u32, draw_bytes.view_of()[0u64..upload_len])?
+    }
+
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("pe_ui_overlay", pe_gpu_abi.RenderPassDesc {
+        color_view: target_view_id
+        color_load: if clear_target { .Clear } else { .Load }
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: 0u32
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    let pipe = if p_count > 0u64 { ui.surface_pipe } else { ui.ui_pipe }
+    enc.set_render_pipeline(pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, ui.bg, no_dyn)
+    enc.set_viewport(
+        view.port[0u64].to_f32(), view.port[1u64].to_f32(),
+        view.port[2u64].to_f32(), view.port[3u64].to_f32(),
+        0.0f32, 1.0f32,
+    )
+    if q_count > 0u64 {
+        let draw_n = if q_count <= ui.quad_capacity { q_count.to_u32() } else { ui.quad_capacity.to_u32() }
+        enc.draw(6u32, draw_n, 0u32, 0u32)
+    }
+    enc.end_render_pass()
+    q_count.to_u32()
+}

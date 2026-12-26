@@ -1,0 +1,70 @@
+// Pure-Venom landing scene for `landing/bunker/engine/bunker.venom` (`caps: []`, `@deterministic`).
+// Authors the PsychoEngine abandoned shelter scene: camera, dark sky/neutral grade, `fuse.progress`
+// param + `bunker.ignite` trigger, imported bunker room models, and four point lights.
+
+@derive(Copy, Eq, Show)
+pub struct BunkerLight {
+    pub pos: Vec3
+    pub lumens: f32
+    pub range: f32
+}
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[${v.x},${v.y},${v.z}]")
+}
+
+priv fn push_light(mut out: std.bytes.Bytes, id: str, color: str, l: BunkerLight) {
+    out.push_str(",{\"op\":\"create\",\"id\":\"${id}\",\"tags\":[\"staged\"],\"at\":")
+    push_vec3(mut out, l.pos)
+    out.push_str(",\"components\":{\"Light\":{\"kind\":\"point\",\"color\":\"${color}\",\"lumens\":${l.lumens},\"range\":${l.range}}}}")
+}
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let eye = Vec3.new(-0.204f32, 1.518f32, 2.605f32)
+    let target = Vec3.new(-0.23f32, -0.025f32, -3.6f32)
+    let fov = 63.48f32
+    let sun = Vec3.new(0.1f32, 0.9f32, 0.4f32)
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"op\":\"scene.patch\",\"name\":\"Bunker\",\"description\":\"Psycho Engine abandoned shelter\",\"ops\":[")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"name\",\"value\":\"Bunker\"},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"description\",\"value\":\"Psycho Engine abandoned shelter\"},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"environment\",\"value\":{\"sun\":")
+    push_vec3(mut out, sun)
+    out.push_str(",\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0,\"tint\":\"#07090b\"},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1,\"grade\":{\"curve\":\"neutral\",\"bloom\":0.045,\"grain\":0.85,\"vignette\":0,\"sharpen\":0.12}}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"play\",\"value\":{\"params\":{\"fuse.progress\":{\"type\":\"number\",\"default\":0,\"min\":0,\"max\":1,\"slot\":0}},\"triggers\":{\"bunker.ignite\":{\"slot\":0}},\"state\":{},\"controls\":{\"move\":false},\"sdk\":{\"version\":1},\"ui\":{\"title\":\"Bunker\"}}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"},")
+    out.push_str("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":")
+    push_vec3(mut out, eye)
+    out.push_str("},{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"target\",\"value\":")
+    push_vec3(mut out, target)
+    out.push_str("},{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"fov\",\"value\":${fov}},")
+    out.push_str("{\"op\":\"terrain.configure\",\"value\":{\"form\":\"void\",\"water\":\"dry\"}}")
+
+    // Emit dynamic room model placements when `models` array is provided in input JSON.
+    let cur = std.json.Cursor.new(input)
+    let models_opt = cur.opt_field("models") catch { _ => .None }
+    if models_opt is .Some(mc) {
+        let iter = mc
+        while true {
+            let elem = iter.next_elem() catch { _ => .None }
+            if elem is .Some(ec) {
+                let mid = ec.as_str() catch { _ => "" }
+                if !mid.is_empty() {
+                    out.push_str(",{\"op\":\"create\",\"id\":\"room_${mid}\",\"tags\":[\"staged\"],\"at\":[0,0,0],\"components\":{\"Visual\":{\"kind\":\"model\",\"asset\":\"${mid}\",\"castsShadow\":true,\"gi\":false}}}")
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    push_light(mut out, "overhead", "#c4e5ef", BunkerLight { pos: Vec3.new(0.0f32, 2.52f32, -1.625f32), lumens: 72.0f32, range: 5.3f32 })
+    push_light(mut out, "bunks", "#bce1e4", BunkerLight { pos: Vec3.new(0.0f32, 2.5f32, -4.25f32), lumens: 96.0f32, range: 4.2f32 })
+    push_light(mut out, "vent", "#d7efff", BunkerLight { pos: Vec3.new(-2.07f32, 1.95f32, -0.45f32), lumens: 49.0f32, range: 3.4f32 })
+    push_light(mut out, "entry", "#d6eef3", BunkerLight { pos: Vec3.new(-0.1f32, 2.43f32, 1.6f32), lumens: 31.0f32, range: 4.3f32 })
+    out.push_str("]}")
+    .Ok(out.into_str_lossy())
+}

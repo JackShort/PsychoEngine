@@ -1,0 +1,155 @@
+/// Topological edge extraction and `EdgeQuery` / `EdgeRule` selection on a `Solid`.
+/// 1:1 port of `plugins/modeler/src/kernel/edges.rs` (`f51dca77f`).
+namespace pe_modeler
+
+/// One undirected sharp/boundary mesh edge between two adjacent triangles `tri_a` and `tri_b`.
+@derive(Eq, Show)
+pub struct SolidEdge {
+    pub a: u32
+    pub b: u32
+    pub tri_a: u32
+    pub tri_b: u32
+    pub surf_a: u32
+    pub surf_b: u32
+    /// Dihedral angle in degrees between the two face normals (`0..=180`).
+    pub angle_deg: f64
+    /// `true` for convex edge, `false` for concave edge.
+    pub convex: bool
+    pub length: f64
+    pub mid: DVec3
+}
+
+/// Extract all non-coplanar manifold edges of `solid` (dihedral angle > 1.0 deg).
+@deterministic
+pub fn extract_feature_edges(solid: Solid) -> Vec<SolidEdge> {
+    let es = solid_edges(solid.triangles.view_of())
+    let out = Vec.new<SolidEdge>()
+    let i: u64 = 0u64
+    let m = es.len()
+    while i < m {
+        let lo = es[i].lo
+        let hi = es[i].hi
+        let j = i + 1u64
+        while j < m && es[j].lo == lo && es[j].hi == hi { j += 1u64 }
+        if j - i == 2u64 {
+            let h0 = es[i].half_edge
+            let h1 = es[i + 1u64].half_edge
+            let t0 = h0 / 3u32
+            let t1 = h1 / 3u32
+            if t0 != t1 {
+                let n0 = solid.normal(t0.to_u64())
+                let n1 = solid.normal(t1.to_u64())
+                let dot = unwrap.f64_clamp(DVec3.dot(n0, n1), -1.0, 1.0)
+                let ang_rad = std.f64.acos(dot)
+                let ang_deg = std.math.deg64(ang_rad)
+                if ang_deg > 1.0 {
+                    let pa = solid.points[lo.to_u64()]
+                    let pb = solid.points[hi.to_u64()]
+                    let dir = pb - pa
+                    let len = DVec3.length(dir)
+                    // Check convexity: if half-edge h0 runs lo -> hi, then t0 is on the left.
+                    let t0_tri = solid.triangles[t0.to_u64()]
+                    let k0 = (h0 % 3u32).to_u64()
+                    let fwd = t0_tri[k0] == lo
+                    let edge_dir = if fwd { dir } else { -dir }
+                    let convex = DVec3.dot(DVec3.cross(n0, n1), edge_dir) > 0.0
+                    out.push(SolidEdge {
+                        a: lo
+                        b: hi
+                        tri_a: t0
+                        tri_b: t1
+                        surf_a: solid.owner[t0.to_u64()]
+                        surf_b: solid.owner[t1.to_u64()]
+                        angle_deg: ang_deg
+                        convex
+                        length: len
+                        mid: (pa + pb) * 0.5
+                    })
+                }
+            }
+        }
+        i = j
+    }
+    out
+}
+
+@deterministic
+priv fn edge_matches_query(solid: Solid, e: SolidEdge, q: EdgeQuery) -> bool {
+    match q {
+        .Word(w) => {
+            if w == "all" { return true }
+            if w == "convex" { return e.convex }
+            if w == "concave" { return !e.convex }
+            let dir = unwrap.dvec3_normalize_or(solid.points[e.b.to_u64()] - solid.points[e.a.to_u64()], DVec3.Y)
+            if w == "vertical" { return std.f64.abs(dir.y) > 0.95 }
+            if w == "horizontal" { return std.f64.abs(dir.y) < 0.05 }
+            solid.surfaces[e.surf_a.to_u64()].answers(w) || solid.surfaces[e.surf_b.to_u64()].answers(w)
+        }
+        .Any(list) => {
+            for i in 0u64..list.len() {
+                if edge_matches_query(solid, e, list[i]) { return true }
+            }
+            false
+        }
+        .Rule(r) => {
+            if r.between is .Some(pair) {
+                let sa = solid.surfaces[e.surf_a.to_u64()]
+                let sb = solid.surfaces[e.surf_b.to_u64()]
+                let match_ab = sa.answers(pair[0u64]) && sb.answers(pair[1u64])
+                let match_ba = sa.answers(pair[1u64]) && sb.answers(pair[0u64])
+                if !(match_ab || match_ba) { return false }
+            }
+            if r.of is .Some(name) {
+                let sa = solid.surfaces[e.surf_a.to_u64()]
+                let sb = solid.surfaces[e.surf_b.to_u64()]
+                if !(sa.answers(name) || sb.answers(name)) { return false }
+            }
+            if r.convex is .Some(want) {
+                if e.convex != want { return false }
+            }
+            if r.axis is .Some(ax) {
+                let dir = unwrap.dvec3_normalize_or(solid.points[e.b.to_u64()] - solid.points[e.a.to_u64()], DVec3.Y)
+                if std.f64.abs(DVec3.dot(dir, ax.vector())) < 0.95 { return false }
+            }
+            if r.angle is .Some(rng) {
+                if e.angle_deg < rng[0u64] || e.angle_deg > rng[1u64] { return false }
+            }
+            if r.longer is .Some(min_l) {
+                if e.length < min_l { return false }
+            }
+            if r.min is .Some(lo) {
+                if e.mid.x < lo[0u64] || e.mid.y < lo[1u64] || e.mid.z < lo[2u64] { return false }
+            }
+            if r.max is .Some(hi) {
+                if e.mid.x > hi[0u64] || e.mid.y > hi[1u64] || e.mid.z > hi[2u64] { return false }
+            }
+            for ni in 0u64..r.not_query.len() {
+                if edge_matches_query(solid, e, r.not_query[ni]) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Select all feature edges matching `query`, returning a `Fault("no_edges", ...)` if empty.
+@deterministic
+pub fn select_edges(solid: Solid, query: EdgeQuery) -> Vec<SolidEdge> fails { Fault } {
+    let all = extract_feature_edges(solid)
+    let matched = Vec.new<SolidEdge>()
+    for i in 0u64..all.len() {
+        let e = all[i]
+        if edge_matches_query(solid, e, query) {
+            matched.push(SolidEdge {
+                a: e.a, b: e.b, tri_a: e.tri_a, tri_b: e.tri_b,
+                surf_a: e.surf_a, surf_b: e.surf_b,
+                angle_deg: e.angle_deg, convex: e.convex,
+                length: e.length, mid: e.mid,
+            })
+        }
+    }
+    if matched.is_empty() {
+        fail Fault.new("no_edges", "No edges matched the selection query.")
+            .with_fix("Use \"all\", \"convex\", \"vertical\", or a surface name present on the solid.")
+    }
+    matched
+}

@@ -161,9 +161,10 @@ export function installStudio() {
     hoverBar.className = 'hoverbar hidden'
     shadow.appendChild(hoverBar)
 
+    const inspectorBox = document.createElement('div')
+    inspectorBox.className = 'inspector hidden'
+    shadow.appendChild(inspectorBox)
     const inspector = document.createElement('div')
-    inspector.className = 'inspector hidden'
-    shadow.appendChild(inspector)
 
     const historyDrawer = document.createElement('div')
     historyDrawer.className = 'history-drawer hidden'
@@ -182,7 +183,8 @@ export function installStudio() {
       toastEl.style.borderColor = isErr ? '#ff6464' : '#38e8ff'
       toastEl.classList.remove('hidden')
       clearTimeout(toastTimer)
-      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 3200)
+      // Longer lines stay long enough to be read.
+      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), Math.max(3200, msg.length * 60))
     }
 
     let feedState = {
@@ -222,19 +224,25 @@ export function installStudio() {
       return `${Math.floor(deltaSec / 3600)}h ago`
     }
 
+    const CHANGES = ['patch', 'bakePose', 'undo', 'redo', 'revertRevision', 'showNewest']
+    let running = 0
     const callBroker = async (payload, { silentError = false } = {}) => {
       if (typeof globalThis.__peStudioAction !== 'function') {
         if (!silentError) notify('Live broker edits unavailable in read-only mode', true)
         return null
       }
+      const changes = CHANGES.includes(payload?.op)
+      if (changes) running++
       try {
         const res = await globalThis.__peStudioAction(payload)
         if (res?.error) {
           if (!silentError) notify(res.error, true)
+          // Somebody else has changed the project. The picture follows.
+          if (res.outdated) callBroker({ op: 'showNewest' })
           return res
         }
         if (res?.ok && (res.revision || res.build)) edit.setMeta(res)
-        if (res?.ok && ['patch', 'bakePose', 'undo', 'redo'].includes(payload?.op)) {
+        if (res?.ok && CHANGES.includes(payload?.op) && payload.op !== 'revertRevision') {
           diffCache.clear()
           if (edit.state().historyOpen) refreshFeed()
         }
@@ -243,7 +251,15 @@ export function installStudio() {
         const msg = String(e?.message || e)
         if (!silentError) notify(msg, true)
         return { error: msg }
-      }
+      } finally { if (changes) running-- }
+    }
+
+    // What the host finds out by itself, after its answer: that a build behind a change failed, for example.
+    globalThis.__studioTold = news => {
+      if (news.revision || news.build) edit.setMeta(news)
+      if (news.error) notify(news.error, true)
+      diffCache.clear()
+      if (edit.state().historyOpen) refreshFeed()
     }
 
     const refreshFeed = async () => {
@@ -336,12 +352,14 @@ export function installStudio() {
     }
 
     globalThis.__studioUndo = async () => {
+      notify('Undo …')
       const res = await callBroker({ op: 'undo' })
-      if (res?.ok) notify('Undo → ' + (res.revision || 'reverted'))
+      if (res?.ok) notify(res.did?.split(/: (?=\S+,)/)[0] ?? 'Undo → ' + (res.revision || 'reverted'))
     }
     globalThis.__studioRedo = async () => {
+      notify('Redo …')
       const res = await callBroker({ op: 'redo' })
-      if (res?.ok) notify('Redo → ' + (res.revision || 'reapplied'))
+      if (res?.ok) notify(res.did?.split(/: (?=\S+,)/)[0] ?? 'Redo → ' + (res.revision || 'reapplied'))
     }
     globalThis.__studioHistoryApi = {
       refreshFeed,
@@ -373,11 +391,12 @@ export function installStudio() {
     const isoBtn = mkBtn('Isolate (I)', () => edit.setIsolate(!edit.state().isolate))
     const xrayBtn = mkBtn('X-Ray (X)', () => edit.setXray(!edit.state().xray))
     const frameBtn = mkBtn('Frame (F)', () => edit.frameSelection())
-    const bakeBtn = mkBtn('Bake Pose', async () => {
+    globalThis.__studioBake = async () => {
       const res = await callBroker({ op: 'bakePose' })
-      if (res?.ok) notify('Baked ' + (res.count ?? 0) + ' settled poses')
-    }, 'pill warn')
-    const undoBtn = mkBtn('Undo (⌘Z)', () => globalThis.__studioUndo())
+      if (res?.ok) notify(res.count ? `Baked the poses of ${res.count} object${res.count === 1 ? '' : 's'}` : 'Every object is where the project has it')
+    }
+    const bakeBtn = mkBtn('Bake Pose (K)', () => globalThis.__studioBake(), 'pill warn')
+    const undoBtn = mkBtn(/Mac/.test(globalThis.navigator?.platform || '') ? 'Undo (⌘Z)' : 'Undo (Ctrl+Z)', () => globalThis.__studioUndo())
     const redoBtn = mkBtn('Redo', () => globalThis.__studioRedo())
     const historyBtn = mkBtn('History (H)', () => edit.toggleHistory())
     historyBtn.setAttribute('data-action', 'toggle-history')
@@ -768,92 +787,10 @@ export function installStudio() {
       }
     }).observe({type: 'mark', buffered: true})
 
-    // Screen-space transform gizmo projection + drag
-    let gizmoHandles = []
-    let activeDrag = null
-    const project3 = (p, m, w, h) => {
-      if (!m || m.length !== 16 || !p) return null
-      const cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]
-      const cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]
-      const cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15]
-      if (cw <= 1e-4) return null
-      return [(cx / cw * 0.5 + 0.5) * w, (0.5 - cy / cw * 0.5) * h, cw]
-    }
-
-    function renderGizmo(st) {
-      gizmoHandles = []
-      gizmoSvg.replaceChildren()
-      if (!st.paused || !st.selection.length || !st.matrix) return
-      const primary = st.selection[0]
-      const origin = primary.components?.Transform?.translation || primary.worldPos
-      if (!origin) return
-      const w = innerWidth, h = innerHeight
-      const o2 = project3(origin, st.matrix, w, h)
-      if (!o2) return
-      const scaleLen = Math.max(0.6, o2[2] * 0.14)
-      const axes = [
-        { name: 'x', vec: [1, 0, 0], color: '#ff5c6c' },
-        { name: 'y', vec: [0, 1, 0], color: '#5be37d' },
-        { name: 'z', vec: [0, 0, 1], color: '#59a6ff' },
-      ]
-      for (const a of axes) {
-        const tipW = [origin[0] + a.vec[0] * scaleLen, origin[1] + a.vec[1] * scaleLen, origin[2] + a.vec[2] * scaleLen]
-        const t2 = project3(tipW, st.matrix, w, h)
-        if (!t2) continue
-        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line')
-        line.setAttribute('x1', o2[0].toFixed(1)); line.setAttribute('y1', o2[1].toFixed(1))
-        line.setAttribute('x2', t2[0].toFixed(1)); line.setAttribute('y2', t2[1].toFixed(1))
-        line.setAttribute('stroke', a.color); line.setAttribute('stroke-width', '2.6')
-        const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
-        dot.setAttribute('cx', t2[0].toFixed(1)); dot.setAttribute('cy', t2[1].toFixed(1))
-        dot.setAttribute('r', '6'); dot.setAttribute('fill', a.color)
-        gizmoSvg.append(line, dot)
-        gizmoHandles.push({
-          axis: a.name, vec: a.vec, origin: [...origin],
-          ox: o2[0], oy: o2[1], tx: t2[0], ty: t2[1], scaleLen, entity: primary.entity,
-          baseTransform: primary.components?.Transform || { translation: [...origin], rotation: [0, 0, 0, 1], scale: [1, 1, 1] },
-        })
-      }
-    }
-
-    globalThis.__studioHitGizmo = e => {
-      if (e.button !== 0 || !gizmoHandles.length) return false
-      for (const h of gizmoHandles) {
-        if (Math.hypot(e.clientX - h.tx, e.clientY - h.ty) <= 13) {
-          activeDrag = { ...h, startX: e.clientX, startY: e.clientY, deltaWorld: 0 }
-          return true
-        }
-      }
-      return false
-    }
-    globalThis.__studioDragGizmo = e => {
-      if (!activeDrag) return false
-      const dx = e.clientX - activeDrag.startX
-      const dy = e.clientY - activeDrag.startY
-      const ax = activeDrag.tx - activeDrag.ox
-      const ay = activeDrag.ty - activeDrag.oy
-      const al = Math.max(8, Math.hypot(ax, ay))
-      const projPx = (dx * ax + dy * ay) / al
-      activeDrag.deltaWorld = (projPx / al) * activeDrag.scaleLen
-      notify(`Move ${activeDrag.entity || 'item'} ${activeDrag.axis.toUpperCase()}: ${activeDrag.deltaWorld >= 0 ? '+' : ''}${activeDrag.deltaWorld.toFixed(2)}m`)
-      return true
-    }
-    globalThis.__studioEndGizmo = () => {
-      if (!activeDrag) return false
-      const d = activeDrag
-      activeDrag = null
-      if (!d.entity || Math.abs(d.deltaWorld) < 1e-3) return true
-      const nextPos = [
-        d.baseTransform.translation[0] + d.vec[0] * d.deltaWorld,
-        d.baseTransform.translation[1] + d.vec[1] * d.deltaWorld,
-        d.baseTransform.translation[2] + d.vec[2] * d.deltaWorld,
-      ]
-      callBroker({
-        op: 'patch',
-        ops: [{ op: 'set', entity: d.entity, component: 'Transform', field: 'translation', value: nextPos }],
-      }).then(res => { if (res?.ok) notify('Moved ' + d.entity + ' → ' + res.revision) })
-      return true
-    }
+    // The handles, their numbers and their keys live in handles.mjs.
+    const hands = globalThis.__studioHands?.({ shadow, svg: gizmoSvg, edit, callBroker, notify, mkBtn, running: () => running > 0 })
+    globalThis.__studioHandState = hands?.state
+    inspectorBox.append(...(hands ? [hands.panel] : []), inspector)
 
     let lastSelectionSig = ''
     let paramSpecs = null
@@ -865,12 +802,13 @@ export function installStudio() {
 
     function renderInspector(st) {
       if (!st.paused || !st.selection.length) {
-        inspector.classList.add('hidden')
+        inspectorBox.classList.add('hidden')
         lastSelectionSig = ''
         return
       }
-      inspector.classList.remove('hidden')
-      const sig = JSON.stringify(st.selection.map(s => [s.entity, s.tag, s.materialSlot, s.components?.Prop?.tint, s.components?.Transform?.translation])) + ':' + st.gizmoMode
+      inspectorBox.classList.remove('hidden')
+      const sig = JSON.stringify(st.selection.map(s => [s.entity, s.tag, s.materialSlot, s.components?.Prop?.tint, s.components?.Prop?.roughness, s.components?.Prop?.metallic,
+        s.components?.Visual?.color, s.components?.Visual?.roughness, s.components?.Visual?.metallic, s.components?.Light?.lumens]))
       if (sig === lastSelectionSig) return
       lastSelectionSig = sig
       inspector.replaceChildren()
@@ -881,88 +819,66 @@ export function installStudio() {
       selHdr.textContent = `Selection (${st.selection.length})`
       selSec.appendChild(selHdr)
       const chips = document.createElement('div'); chips.className = 'chips'
-      for (const s of st.selection) {
+      const CHIPS = 12
+      for (const s of st.selection.slice(0, CHIPS)) {
         const c = document.createElement('span'); c.className = 'chip'
         c.textContent = (s.entity || ('#' + s.tag)) + (s.materialSlot != null ? ` · m${s.materialSlot}` : '')
         const x = document.createElement('button'); x.textContent = '×'
+        x.setAttribute('aria-label', `Leave out ${s.entity || '#' + s.tag}`)
         x.onclick = () => edit.selectItem(s, true)
         c.appendChild(x)
         chips.appendChild(c)
+      }
+      if (st.selection.length > CHIPS) {
+        const more = document.createElement('span'); more.className = 'chip'
+        more.textContent = `and ${st.selection.length - CHIPS} more`
+        chips.appendChild(more)
       }
       selSec.appendChild(chips)
       inspector.appendChild(selSec)
 
       const primary = st.selection[0]
-      const entityIds = st.selection.map(s => s.entity).filter(Boolean)
 
-      // Transform editor for primary entity
-      if (primary.entity) {
-        const tr = primary.components?.Transform || { translation: primary.worldPos || [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] }
-        const trSec = document.createElement('div'); trSec.className = 'sec'
-        const trHdr = document.createElement('div'); trHdr.className = 'hdr'
-        trHdr.textContent = 'Transform'
-        trSec.appendChild(trHdr)
-        const posGrid = document.createElement('div'); posGrid.className = 'grid3'
-        const posInputs = [0, 1, 2].map(i => {
-          const inp = document.createElement('input')
-          inp.type = 'number'; inp.step = '0.1'; inp.value = Number(tr.translation[i] || 0).toFixed(2)
-          inp.onchange = async () => {
-            const nextPos = posInputs.map(el => Number(el.value) || 0)
-            const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Transform', field: 'translation', value: nextPos }] })
-            if (res?.ok) notify('Transform updated → ' + res.revision)
-          }
-          posGrid.appendChild(inp)
-          return inp
-        })
-        trSec.appendChild(posGrid)
-        inspector.appendChild(trSec)
+      // Color / Material controls across all selected objects that have a surface.
+      const surface = s => s.components?.Prop ? 'Prop' : s.components?.Visual && s.components.Visual.kind !== 'group' ? 'Visual' : null
+      const painted = st.selection.filter(s => s.entity && surface(s))
+      const seen = items => ({ seen: st.revision, was: Object.fromEntries(items.map(s => [s.entity, { name: hands?.name(s.entity) }])) })
+      const paint = async (key, value, what, shown) => {
+        const ops = painted.map(s => ({
+          op: 'set', entity: s.entity, component: surface(s), field: key === 'tint' && surface(s) === 'Visual' ? 'color' : key, value,
+        }))
+        const res = await callBroker({ op: 'patch', ops, message: hands?.say(what, painted.map(s => s.entity), shown), ...seen(painted) })
+        if (res?.ok) notify(`${what[0].toUpperCase() + what.slice(1)} ${shown} → ${res.revision}`)
       }
-
-      // Color / Material controls across all selected Prop entities
-      if (entityIds.length) {
-        const prop = primary.components?.Prop
+      if (painted.length) {
+        const look = painted[0].components[surface(painted[0])]
         const matSec = document.createElement('div'); matSec.className = 'sec'
         const matHdr = document.createElement('div'); matHdr.className = 'hdr'
-        matHdr.textContent = entityIds.length > 1 ? `Material (${entityIds.length} items)` : 'Material / Tint'
+        matHdr.textContent = painted.length > 1 ? `Material (${painted.length} items)` : 'Material / Tint'
         matSec.appendChild(matHdr)
 
         const colorRow = document.createElement('div')
         colorRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:6px'
         const colorInp = document.createElement('input')
         colorInp.type = 'color'
-        colorInp.value = /^#[0-9a-f]{6}$/i.test(prop?.tint || '') ? prop.tint : '#cccccc'
+        colorInp.setAttribute('aria-label', 'Colour')
+        const color = look.tint ?? look.color
+        colorInp.value = /^#[0-9a-f]{6}$/i.test(color || '') ? color : '#cccccc'
         const hexInp = document.createElement('input')
         hexInp.type = 'text'; hexInp.value = colorInp.value
-        const applyTint = async hex => {
-          if (!/^#[0-9a-f]{6}$/i.test(hex)) return
-          const ops = st.selection.filter(s => s.entity).map(s => ({
-            op: 'set',
-            entity: s.entity,
-            component: 'Prop',
-            field: 'tint',
-            value: hex,
-          }))
-          const res = await callBroker({ op: 'patch', ops })
-          if (res?.ok) notify(`Tint ${hex} → ${res.revision}`)
-        }
-        colorInp.onchange = () => { hexInp.value = colorInp.value; applyTint(colorInp.value) }
-        hexInp.onchange = () => { if (/^#[0-9a-f]{6}$/i.test(hexInp.value)) { colorInp.value = hexInp.value; applyTint(hexInp.value) } }
+        hexInp.setAttribute('aria-label', 'Colour as #RRGGBB')
+        colorInp.onchange = () => { hexInp.value = colorInp.value; paint('tint', colorInp.value, 'colour', colorInp.value) }
+        hexInp.onchange = () => { if (/^#[0-9a-f]{6}$/i.test(hexInp.value)) { colorInp.value = hexInp.value; paint('tint', hexInp.value, 'colour', hexInp.value) } }
         colorRow.append(colorInp, hexInp)
         matSec.appendChild(colorRow)
 
-        for (const [label, key, defVal] of [['Roughness', 'roughness', prop?.roughness ?? 0.72], ['Metallic', 'metallic', prop?.metallic ?? 0]]) {
+        for (const [label, key, defVal] of [['Roughness', 'roughness', look.roughness ?? 0.72], ['Metallic', 'metallic', look.metallic ?? 0]]) {
           const f = document.createElement('div'); f.className = 'field'
           const l = document.createElement('label'); l.textContent = `${label}: ${Number(defVal).toFixed(2)}`
           const r = document.createElement('input'); r.type = 'range'; r.min = '0'; r.max = '1'; r.step = '0.02'; r.value = String(defVal)
+          r.setAttribute('aria-label', label)
           r.oninput = () => { l.textContent = `${label}: ${Number(r.value).toFixed(2)}` }
-          r.onchange = async () => {
-            const val = Number(r.value)
-            const ops = st.selection.filter(s => s.entity).map(s => ({
-              op: 'set', entity: s.entity, component: 'Prop', field: key, value: val,
-            }))
-            const res = await callBroker({ op: 'patch', ops })
-            if (res?.ok) notify(`${label} ${val.toFixed(2)} → ${res.revision}`)
-          }
+          r.onchange = () => paint(key, Number(r.value), label.toLowerCase(), Number(r.value).toFixed(2))
           f.append(l, r); matSec.appendChild(f)
         }
         inspector.appendChild(matSec)
@@ -979,7 +895,8 @@ export function installStudio() {
         const lumR = document.createElement('input'); lumR.type = 'range'; lumR.min = '0'; lumR.max = '20000'; lumR.step = '50'; lumR.value = String(light.lumens || 800)
         lumR.oninput = () => { lumL.textContent = `Lumens: ${Math.round(Number(lumR.value))}` }
         lumR.onchange = async () => {
-          const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Light', field: 'lumens', value: Number(lumR.value) }] })
+          const res = await callBroker({ op: 'patch', ops: [{ op: 'set', entity: primary.entity, component: 'Light', field: 'lumens', value: Number(lumR.value) }],
+            message: hands?.say('light', [primary.entity], Math.round(Number(lumR.value)) + ' lumens'), ...seen([primary]) })
           if (res?.ok) notify('Light updated → ' + res.revision)
         }
         lumF.append(lumL, lumR); lSec.appendChild(lumF)
@@ -1413,6 +1330,14 @@ export function installStudio() {
       badgeBtn.textContent = `F1 Edit · T:${st.tick}`
       topbar.classList.toggle('hidden', !st.paused)
       hoverBar.classList.toggle('hidden', !st.paused)
+      // The bar takes more lines in a narrow window. What hangs below it starts after them.
+      if (st.paused && topbar.offsetHeight) {
+        const top = topbar.offsetTop + topbar.offsetHeight + 8
+        for (const [box, below] of [[inspectorBox, 56], [historyDrawer, 84]]) {
+          box.style.top = top + 'px'
+          box.style.maxHeight = `calc(100vh - ${top + below}px)`
+        }
+      }
       if (st.paused) {
         statusTag.textContent = `PAUSED · T:${st.tick}${st.revision ? ' · ' + st.revision.slice(0, 8) : ''}`
         isoBtn.classList.toggle('on', st.isolate)
@@ -1432,7 +1357,7 @@ export function installStudio() {
           hoverBar.textContent = `Hover canvas to inspect · WASD/QE fly · Right-drag look · Scroll speed (${st.camera.speed.toFixed(1)}m/s) · Click/Shift-click pick · F frame · H history`
         }
       }
-      renderGizmo(st)
+      hands?.update(st)
       renderInspector(st)
       renderHistory(st)
       renderShadowCasters()

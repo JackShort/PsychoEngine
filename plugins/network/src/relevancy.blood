@@ -1,0 +1,871 @@
+/// Server-Projected Replication:
+/// - Deterministic 3D spatial hash grid (`SpatialGrid`, exact brute-force parity)
+/// - Declarative visibility redaction (`all | owner | team | serverOnly`)
+/// - Dormancy filtering for unchanged/sleeping entities
+/// - Deterministic prioritizer with view-cone, distance, owner boost & starvation accumulation
+/// - Per-seat byte-budget packing (QUIC datagram friendly)
+/// - Parent-before-child topological updates & child-before-parent removals
+/// - Venom `std.sync.SimPool.par_chunks_mut` parallel multi-seat projection (bit-exact 1T == 2T == 4T == 8T!)
+/// 1:1 port of `plugins/network/src/relevancy.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_network
+
+// ============================================================================
+// 1. Deterministic 3D Spatial Hash Grid (`SpatialGrid`)
+// ============================================================================
+
+priv struct GridCellEntry {
+    pub cx: i32
+    pub cy: i32
+    pub cz: i32
+    pub ids: Vec<u32>
+}
+
+pub struct SpatialGrid {
+    pub cell_size: f32
+    priv cells: Vec<GridCellEntry>
+}
+
+@deterministic
+priv fn floor_cell_i32(x: f32) -> i32 {
+    std.f32.floor(x).to_i32()
+}
+
+@deterministic
+priv fn cell_key_cmp(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> i32 {
+    if ax < bx { return -1i32 }
+    if ax > bx { return 1i32 }
+    if ay < by { return -1i32 }
+    if ay > by { return 1i32 }
+    if az < bz { return -1i32 }
+    if az > bz { return 1i32 }
+    0i32
+}
+
+priv fn SpatialGrid.find_cell(g: SpatialGrid, cx: i32, cy: i32, cz: i32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = g.cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = g.cells[mid]
+        let cmp = cell_key_cmp(c.cx, c.cy, c.cz, cx, cy, cz)
+        if cmp == 0i32 { return .Some(mid) }
+        if cmp < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn SpatialGrid.insert_into_cell(mut g: SpatialGrid, cx: i32, cy: i32, cz: i32, net_id: u32) {
+    let lo: u64 = 0u64
+    let hi: u64 = g.cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = g.cells[mid]
+        let cmp = cell_key_cmp(c.cx, c.cy, c.cz, cx, cy, cz)
+        if cmp == 0i32 {
+            g.cells[mid].ids.push(net_id)
+            return
+        }
+        if cmp < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    let ids = Vec.with_capacity<u32>(4u64)
+    ids.push(net_id)
+    g.cells.push(GridCellEntry { cx, cy, cz, ids: move ids })
+    let pos = g.cells.len() - 1u64
+    while pos > lo {
+        g.cells.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
+/// Builds a deterministic spatial hash grid from `TickSlab` in `O(entities)`.
+pub fn SpatialGrid.build(slab: TickSlab, cell_size_in: f32) -> SpatialGrid {
+    let cell_size = pe_math.f32_max(cell_size_in, 1.0f32)
+    let g = SpatialGrid { cell_size, cells: Vec.new<GridCellEntry>() }
+    for i in 0u64..slab.current.len() {
+        let ent = slab.current[i]
+        let p = ent.world_pos()
+        let cx = floor_cell_i32(p[0u64] / cell_size)
+        let cy = floor_cell_i32(p[1u64] / cell_size)
+        let cz = floor_cell_i32(p[2u64] / cell_size)
+        g.insert_into_cell(cx, cy, cz, ent.net_id)
+    }
+    g
+}
+
+priv fn sorted_u32_insert(mut xs: Vec<u32>, v: u32) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == v { return }
+        if xs[mid] < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    xs.push(v)
+    let pos = xs.len() - 1u64
+    while pos > lo {
+        xs.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
+priv fn sorted_u32_contains(xs: [u32], v: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == v { return true }
+        if xs[mid] < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Returns sorted unique `net_id`s within `radius` metres of `center` (exact match to `relevancy.rs`).
+@deterministic
+pub fn SpatialGrid.query_radius(g: SpatialGrid, slab: TickSlab, center: [f32; 3], radius: f32) -> Vec<u32> {
+    let r = pe_math.f32_max(radius, 0.0f32)
+    let r_sq = r * r
+    let min_x = floor_cell_i32((center[0u64] - r) / g.cell_size)
+    let min_y = floor_cell_i32((center[1u64] - r) / g.cell_size)
+    let min_z = floor_cell_i32((center[2u64] - r) / g.cell_size)
+    let max_x = floor_cell_i32((center[0u64] + r) / g.cell_size)
+    let max_y = floor_cell_i32((center[1u64] + r) / g.cell_size)
+    let max_z = floor_cell_i32((center[2u64] + r) / g.cell_size)
+    let out = Vec.new<u32>()
+
+    let dx_c = max_x.to_i64() - min_x.to_i64() + 1i64
+    let dy_c = max_y.to_i64() - min_y.to_i64() + 1i64
+    let dz_c = max_z.to_i64() - min_z.to_i64() + 1i64
+    let large_span = dx_c > 64i64 || dy_c > 64i64 || dz_c > 64i64 || (dx_c * dy_c * dz_c) > 4096i64
+    if large_span {
+        for i in 0u64..slab.current.len() {
+            let ent = slab.current[i]
+            let p = ent.world_pos()
+            let dx = p[0u64] - center[0u64]
+            let dy = p[1u64] - center[1u64]
+            let dz = p[2u64] - center[2u64]
+            if (dx * dx + dy * dy + dz * dz) <= r_sq {
+                sorted_u32_insert(mut out, ent.net_id)
+            }
+        }
+        return out
+    }
+
+    let cx = min_x
+    while cx <= max_x {
+        let cy = min_y
+        while cy <= max_y {
+            let cz = min_z
+            while cz <= max_z {
+                if g.find_cell(cx, cy, cz) is .Some(ci) {
+                    let list = g.cells[ci].ids
+                    for li in 0u64..list.len() {
+                        let nid = list[li]
+                        if slab.get_view(nid) is .Some(ent) {
+                            let p = ent.world_pos()
+                            let dx = p[0u64] - center[0u64]
+                            let dy = p[1u64] - center[1u64]
+                            let dz = p[2u64] - center[2u64]
+                            if (dx * dx + dy * dy + dz * dz) <= r_sq {
+                                sorted_u32_insert(mut out, nid)
+                            }
+                        }
+                    }
+                }
+                cz += 1i32
+            }
+            cy += 1i32
+        }
+        cx += 1i32
+    }
+    out
+}
+
+// ============================================================================
+// 2. Per-Seat Projection Baseline, Starvation Accumulator & Topological Sorter
+// ============================================================================
+
+priv struct BaselineSlot {
+    pub net_id: u32
+    pub entity: QuantizedEntity
+    pub components: ComponentMap
+}
+
+@derive(Copy, Eq, Show)
+priv struct StarvationSlot {
+    pub net_id: u32
+    pub score: f32
+}
+
+/// Per-seat persistent projection state (`relevancy.rs::SeatProjectionState`).
+pub struct SeatProjectionState {
+    pub known_names: Vec<u32>
+    priv baselines: Vec<BaselineSlot>
+    priv starvation: Vec<StarvationSlot>
+    pub last_state_hash: Option<u64>
+    pub last_tick: u32
+    pub total_delivered: u64
+    pub total_deferred: u64
+    pub dormant_skipped: u64
+}
+
+pub fn SeatProjectionState.new() -> SeatProjectionState {
+    SeatProjectionState {
+        known_names: Vec.new<u32>()
+        baselines: Vec.new<BaselineSlot>()
+        starvation: Vec.new<StarvationSlot>()
+        last_state_hash: .None
+        last_tick: 0u32
+        total_delivered: 0u64
+        total_deferred: 0u64
+        dormant_skipped: 0u64
+    }
+}
+
+pub fn SeatProjectionState.duplicate(s: SeatProjectionState) -> SeatProjectionState {
+    let kn = Vec.with_capacity<u32>(s.known_names.len())
+    for i in 0u64..s.known_names.len() { kn.push(s.known_names[i]) }
+    let bl = Vec.with_capacity<BaselineSlot>(s.baselines.len())
+    for i in 0u64..s.baselines.len() {
+        bl.push(BaselineSlot {
+            net_id: s.baselines[i].net_id
+            entity: s.baselines[i].entity.duplicate()
+            components: s.baselines[i].components.duplicate()
+        })
+    }
+    let st = Vec.with_capacity<StarvationSlot>(s.starvation.len())
+    for i in 0u64..s.starvation.len() {
+        st.push(StarvationSlot { net_id: s.starvation[i].net_id, score: s.starvation[i].score })
+    }
+    SeatProjectionState {
+        known_names: move kn
+        baselines: move bl
+        starvation: move st
+        last_state_hash: s.last_state_hash
+        last_tick: s.last_tick
+        total_delivered: s.total_delivered
+        total_deferred: s.total_deferred
+        dormant_skipped: s.dormant_skipped
+    }
+}
+
+pub fn SeatProjectionState.reset(mut s: SeatProjectionState) {
+    s.known_names.clear()
+    s.baselines.clear()
+    s.starvation.clear()
+    s.last_state_hash = .None
+    s.last_tick = 0u32
+}
+
+pub fn SeatProjectionState.baseline_count(s: SeatProjectionState) -> u64 { s.baselines.len() }
+
+priv fn SeatProjectionState.find_baseline(s: SeatProjectionState, net_id: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = s.baselines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let id = s.baselines[mid].net_id
+        if id == net_id { return .Some(mid) }
+        if id < net_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn SeatProjectionState.upsert_baseline(
+    mut s: SeatProjectionState,
+    net_id: u32,
+    move entity: QuantizedEntity,
+    move components: ComponentMap,
+) {
+    let lo: u64 = 0u64
+    let hi: u64 = s.baselines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let id = s.baselines[mid].net_id
+        if id == net_id {
+            s.baselines[mid].entity = move entity
+            s.baselines[mid].components = move components
+            return
+        }
+        if id < net_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    s.baselines.push(BaselineSlot { net_id, entity: move entity, components: move components })
+    let pos = s.baselines.len() - 1u64
+    while pos > lo {
+        s.baselines.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
+priv fn SeatProjectionState.remove_baseline(mut s: SeatProjectionState, net_id: u32) {
+    let .Some(idx) = s.find_baseline(net_id) else { return }
+    let i = idx
+    while i + 1u64 < s.baselines.len() {
+        s.baselines.swap(i, i + 1u64)
+        i += 1u64
+    }
+    s.baselines.truncate(s.baselines.len() - 1u64)
+}
+
+priv fn SeatProjectionState.get_starvation(s: SeatProjectionState, net_id: u32) -> f32 {
+    for i in 0u64..s.starvation.len() {
+        if s.starvation[i].net_id == net_id { return s.starvation[i].score }
+    }
+    0.0f32
+}
+
+priv fn SeatProjectionState.set_starvation(mut s: SeatProjectionState, net_id: u32, score: f32) {
+    for i in 0u64..s.starvation.len() {
+        if s.starvation[i].net_id == net_id {
+            s.starvation[i].score = score
+            return
+        }
+    }
+    s.starvation.push(StarvationSlot { net_id, score })
+}
+
+priv fn SeatProjectionState.remove_starvation(mut s: SeatProjectionState, net_id: u32) {
+    for i in 0u64..s.starvation.len() {
+        if s.starvation[i].net_id == net_id {
+            let last = s.starvation.len() - 1u64
+            if i != last { s.starvation.swap(i, last) }
+            s.starvation.truncate(last)
+            return
+        }
+    }
+}
+
+/// Viewer descriptor for server-projected delta emission.
+pub struct ViewerContext {
+    pub client_id: str
+    pub seat: Option<u64>
+    pub generation: u32
+    pub team: Option<str>
+    pub anchor_pos: [f32; 3]
+    pub anchor_fwd: [f32; 3]
+    pub radius_override: Option<f32>
+    pub explicit_ids: Vec<str>
+    pub ack: u32
+    pub ack_seq: Option<u32>
+    pub ack_tick: Option<u32>
+    pub next_seq: u32
+}
+
+pub fn ViewerContext.for_seat(
+    client_id: str,
+    seat: u64,
+    team: Option<str>,
+    anchor_pos: [f32; 3],
+    anchor_fwd: [f32; 3],
+) -> ViewerContext {
+    ViewerContext {
+        client_id: client_id.clone()
+        seat: .Some(seat)
+        generation: 1u32
+        team: match team { .Some(t) => .Some(t.clone()), .None => .None }
+        anchor_pos
+        anchor_fwd
+        radius_override: .None
+        explicit_ids: Vec.new<str>()
+        ack: 0u32
+        ack_seq: .None
+        ack_tick: .None
+        next_seq: 1u32
+    }
+}
+
+pub struct ProjectedPacket {
+    pub binary: BinaryDeltaFrame
+    pub wire_bytes: Vec<u8>
+    pub projected_digest: str
+    pub selected_ids: Vec<str>
+    pub deferred_ids: Vec<str>
+    pub removed_ids: Vec<str>
+}
+
+priv fn hierarchy_depth_of(slab: TickSlab, net_id: u32) -> u64 {
+    let depth: u64 = 0u64
+    let cur = net_id
+    let limit = slab.current.len()
+    while depth <= limit {
+        let .Some(ent) = slab.get_view(cur) else { break }
+        if ent.parent_net_id == 0u32 { break }
+        cur = ent.parent_net_id
+        depth += 1u64
+    }
+    depth
+}
+
+priv fn owner_seat_of(cfg: RoomConfig, entity_id: str) -> Option<u64> {
+    for si in 0u64..cfg.seats.len() {
+        if cfg.seats[si].owns_entity(entity_id) { return .Some(si) }
+    }
+    .None
+}
+
+priv fn filter_components(
+    rules: NetworkRules,
+    ent: QuantizedEntity,
+    owner: Option<u64>,
+    target_team: Option<str>,
+    viewer: ViewerContext,
+) -> ComponentMap {
+    let out = ComponentMap.new()
+    for i in 0u64..ent.components.entries.len() {
+        if ent.components.entries.key_at(i) is .Some(k) && ent.components.entries.val_at_view(i) is .Some(v) {
+            let vis = rules.effective_component_visibility(ent.id, k)
+            if can_see(vis, owner, target_team, viewer.seat, viewer.team) {
+                out.insert(k.to_owned(), v.to_owned())
+            }
+        }
+    }
+    out
+}
+
+priv struct ProjCandidate {
+    pub net_id: u32
+    pub delta: BinaryEntityDelta
+    pub components: ComponentMap
+    pub quantized_score: u64
+}
+
+/// Projects one tick from shared `TickSlab` + `SpatialGrid` for one viewer, updating
+/// `seat_state` under `cfg.relevancy.byte_budget` with parent-before-child integrity.
+pub fn project_for_seat(
+    cfg: RoomConfig,
+    rules: NetworkRules,
+    slab: TickSlab,
+    grid: SpatialGrid,
+    viewer: ViewerContext,
+    mut seat_state: SeatProjectionState,
+    from_tick: u32,
+    is_baseline: bool,
+    rewound: bool,
+    move visible_events: Vec<BinaryEvent>,
+) -> ProjectedPacket {
+    if is_baseline {
+        seat_state.reset()
+    }
+    let rel = cfg.relevancy
+    let radius = viewer.radius_override.unwrap_or(rel.radius)
+
+    // 1. Visibility-authorized entities.
+    let allowed_ids = Vec.new<u32>()
+    let allowed_owners = Vec.new<Option<u64>>()
+    let allowed_teams = Vec.new<Option<str>>()
+    for i in 0u64..slab.current.len() {
+        let ent = slab.current[i]
+        let owner = owner_seat_of(cfg, ent.id)
+        let owner_team: Option<str> = match owner {
+            .Some(si) => match cfg.seats[si].team { .Some(t) => .Some(t.clone()), .None => .None }
+            .None => .None
+        }
+        let team = rules.entity_team(ent.id, owner_team)
+        let vis = rules.effective_entity_visibility(ent.id)
+        if can_see(vis, owner, team, viewer.seat, viewer.team) {
+            allowed_ids.push(ent.net_id)
+            allowed_owners.push(owner)
+            allowed_teams.push(move team)
+        }
+    }
+
+    // 2. Spatial relevancy + owned entity guarantee + explicit IDs.
+    let spatial_hits = grid.query_radius(slab, viewer.anchor_pos, radius)
+    let relevant = Vec.new<u32>()
+    for i in 0u64..allowed_ids.len() {
+        let nid = allowed_ids[i]
+        let owner = allowed_owners[i]
+        let is_owned = viewer.seat is .Some(vs) && owner == .Some(vs)
+        if !is_owned {
+            if !viewer.explicit_ids.is_empty() {
+                let name = slab.table.get_name(nid).unwrap_or("")
+                let listed = for ei in 0u64..viewer.explicit_ids.len() {
+                    if viewer.explicit_ids[ei] == name { break true }
+                } else { false }
+                if !listed { continue }
+            }
+            if !sorted_u32_contains(spatial_hits.view_of(), nid) {
+                continue
+            }
+        }
+        sorted_u32_insert(mut relevant, nid)
+    }
+
+    // 3. Enforce parent-before-child integrity (promote visible ancestors, prune forbidden children).
+    let promoted = Vec.new<u32>()
+    let forbidden = Vec.new<u32>()
+    for i in 0u64..relevant.len() {
+        let nid = relevant[i]
+        let .Some(ent) = slab.get_view(nid) else { continue }
+        let cur = ent.parent_net_id
+        let chain = Vec.new<u32>()
+        let blocked: bool = false
+        while cur != 0u32 && !sorted_u32_contains(promoted.view_of(), cur) && chain.len() <= slab.current.len() {
+            if !sorted_u32_contains(allowed_ids.view_of(), cur) {
+                blocked = true
+                break
+            }
+            chain.push(cur)
+            cur = match slab.get_view(cur) { .Some(pe) => pe.parent_net_id, .None => 0u32 }
+        }
+        if blocked {
+            sorted_u32_insert(mut forbidden, nid)
+        } else {
+            for ci in 0u64..chain.len() { sorted_u32_insert(mut promoted, chain[ci]) }
+        }
+    }
+    let clean_relevant = Vec.with_capacity<u32>(relevant.len() + promoted.len())
+    for i in 0u64..relevant.len() {
+        if !sorted_u32_contains(forbidden.view_of(), relevant[i]) {
+            sorted_u32_insert(mut clean_relevant, relevant[i])
+        }
+    }
+    for i in 0u64..promoted.len() {
+        sorted_u32_insert(mut clean_relevant, promoted[i])
+    }
+
+    // 4. Removals ordered child-before-parent (depth descending, net_id ascending).
+    let removed_net_ids = Vec.new<u32>()
+    for i in 0u64..seat_state.baselines.len() {
+        let nid = seat_state.baselines[i].net_id
+        if !sorted_u32_contains(clean_relevant.view_of(), nid) {
+            removed_net_ids.push(nid)
+        }
+    }
+    let ri: u64 = 1u64
+    while ri < removed_net_ids.len() {
+        let rj = ri
+        while rj > 0u64 {
+            let a = removed_net_ids[rj - 1u64]
+            let b = removed_net_ids[rj]
+            let da = hierarchy_depth_of(slab, a)
+            let db = hierarchy_depth_of(slab, b)
+            if da < db || (da == db && a > b) {
+                removed_net_ids.swap(rj - 1u64, rj)
+                rj -= 1u64
+            } else {
+                break
+            }
+        }
+        ri += 1u64
+    }
+    let removed_ids = Vec.with_capacity<str>(removed_net_ids.len())
+    for i in 0u64..removed_net_ids.len() {
+        let nid = removed_net_ids[i]
+        if slab.table.get_name(nid) is .Some(nm) { removed_ids.push(move nm) }
+        seat_state.remove_baseline(nid)
+        seat_state.remove_starvation(nid)
+    }
+
+    // 5. Build candidate deltas + deterministic priority scores (distance, view cone, owner, starvation).
+    let cos_cone = std.f32.cos(rel.view_cone_degrees * (pe_math.PI_F32 / 180.0f32))
+    let fwd = pe_math.Vec3.from_array(viewer.anchor_fwd).normalize_or_zero()
+    let candidates = Vec.new<ProjCandidate>()
+
+    for i in 0u64..clean_relevant.len() {
+        let nid = clean_relevant[i]
+        let .Some(ent) = slab.get_view(nid) else { continue }
+        let prev_idx = seat_state.find_baseline(nid)
+        let already_in_sync = match prev_idx {
+            .Some(pi) => seat_state.baselines[pi].entity.state_hash == ent.state_hash
+            .None => false
+        }
+        if !is_baseline && already_in_sync && slab.is_dormant(nid, rel.dormancy_ticks) {
+            seat_state.remove_starvation(nid)
+            seat_state.dormant_skipped += 1u64
+            continue
+        }
+
+        // Lookup owner & team in allowed arrays
+        let a_idx: u64 = 0u64
+        for ai in 0u64..allowed_ids.len() {
+            if allowed_ids[ai] == nid { a_idx = ai; break }
+        }
+        let owner = allowed_owners[a_idx]
+        let target_team: Option<str> = match allowed_teams[a_idx] { .Some(t) => .Some(t.clone()), .None => .None }
+        let filtered_comps = filter_components(rules, ent, owner, target_team, viewer)
+
+        let delta_opt = if is_baseline {
+            BinaryEntityDelta.from_quantized(ent, .None, .Some(filtered_comps), .None)
+        } else {
+            match prev_idx {
+                .Some(pi) => BinaryEntityDelta.from_quantized(
+                    ent,
+                    .Some(seat_state.baselines[pi].entity),
+                    .Some(filtered_comps),
+                    .Some(seat_state.baselines[pi].components),
+                )
+                .None => BinaryEntityDelta.from_quantized(ent, .None, .Some(filtered_comps), .None)
+            }
+        }
+        let .Some(delta) = delta_opt else {
+            seat_state.remove_starvation(nid)
+            continue
+        }
+
+        let p = ent.world_pos()
+        let diff = pe_math.Vec3.from_array(p).sub(pe_math.Vec3.from_array(viewer.anchor_pos))
+        let dist = diff.length()
+        let dist_score = 1.0f32 / (1.0f32 + dist / rel.cell_size)
+        let in_cone = if dist > 0.01f32 && fwd.length_squared() > 0.5f32 {
+            diff.scale(1.0f32 / dist).dot(fwd) >= cos_cone
+        } else {
+            true
+        }
+        let cone_mult = if in_cone { rel.view_cone_boost } else { 1.0f32 }
+        let owner_mult = if viewer.seat is .Some(vs) && owner == .Some(vs) { rel.owner_boost } else { 1.0f32 }
+        let creation_bonus = if prev_idx is .None { 2.0f32 } else { 0.0f32 }
+        let base_prio = dist_score * cone_mult * owner_mult + creation_bonus
+        let acc = seat_state.get_starvation(nid) + base_prio
+        seat_state.set_starvation(nid, acc)
+        let q_score = round_f32_ties_away(acc * 1000.0f32).to_u64()
+        candidates.push(ProjCandidate {
+            net_id: nid
+            delta: move delta
+            components: move filtered_comps
+            quantized_score: q_score
+        })
+    }
+
+    // 6. Rank candidates descending by quantized accumulated priority, tie-break net_id ascending.
+    let ranked = Vec.with_capacity<u64>(candidates.len())
+    for i in 0u64..candidates.len() { ranked.push(i) }
+    let ci: u64 = 1u64
+    while ci < ranked.len() {
+        let cj = ci
+        while cj > 0u64 {
+            let ca = candidates[ranked[cj - 1u64]]
+            let cb = candidates[ranked[cj]]
+            if ca.quantized_score < cb.quantized_score
+                || (ca.quantized_score == cb.quantized_score && ca.net_id > cb.net_id)
+            {
+                ranked.swap(cj - 1u64, cj)
+                cj -= 1u64
+            } else {
+                break
+            }
+        }
+        ci += 1u64
+    }
+
+    // 7. Pack under per-seat byte budget with atomic ancestor bundling.
+    let ack_overhead: u64 = if viewer.ack_seq is .Some(_) { 10u64 } else { 0u64 }
+    let ev_bytes: u64 = 0u64
+    for i in 0u64..visible_events.len() {
+        ev_bytes += 8u64 + visible_events[i].id.len() + visible_events[i].kind.len() + visible_events[i].detail.len()
+    }
+    let used_bytes: u64 = 56u64 + ack_overhead + removed_net_ids.len() * 2u64 + ev_bytes
+    let budget: u64 = if is_baseline { 100_000_000u64 } else { rel.byte_budget }
+
+    let selected_set = Vec.new<u32>()
+    let deferred_ids = Vec.new<str>()
+
+    for rk in 0u64..ranked.len() {
+        let c_idx = ranked[rk]
+        let nid = candidates[c_idx].net_id
+        if sorted_u32_contains(selected_set.view_of(), nid) { continue }
+
+        // Gather entity + unsent candidate ancestors.
+        let bundle = Vec.new<u64>()
+        let cur = nid
+        let steps: u64 = 0u64
+        while cur != 0u32 && steps <= slab.current.len() {
+            if !sorted_u32_contains(selected_set.view_of(), cur) {
+                for ci2 in 0u64..candidates.len() {
+                    if candidates[ci2].net_id == cur {
+                        bundle.push(ci2)
+                        break
+                    }
+                }
+            }
+            cur = match slab.get_view(cur) { .Some(pe) => pe.parent_net_id, .None => 0u32 }
+            steps += 1u64
+        }
+
+        let cost: u64 = 0u64
+        for bi in 0u64..bundle.len() {
+            let cand = candidates[bundle[bi]]
+            cost += cand.delta.estimated_bytes()
+            if !sorted_u32_contains(seat_state.known_names.view_of(), cand.net_id) {
+                if slab.table.get_name(cand.net_id) is .Some(nm) {
+                    cost += 3u64 + nm.len()
+                }
+            }
+        }
+        if used_bytes + cost <= budget {
+            used_bytes += cost
+            for bi in 0u64..bundle.len() {
+                sorted_u32_insert(mut selected_set, candidates[bundle[bi]].net_id)
+            }
+        } else {
+            if slab.table.get_name(nid) is .Some(nm) { deferred_ids.push(move nm) }
+            seat_state.total_deferred += 1u64
+        }
+    }
+
+    // 8. Topological parent-before-child ordering of selected updates (depth ASC, rank ASC, net_id ASC).
+    let selected_ordered = Vec.with_capacity<u32>(selected_set.len())
+    for i in 0u64..selected_set.len() { selected_ordered.push(selected_set[i]) }
+    let si: u64 = 1u64
+    while si < selected_ordered.len() {
+        let sj = si
+        while sj > 0u64 {
+            let a = selected_ordered[sj - 1u64]
+            let b = selected_ordered[sj]
+            let da = hierarchy_depth_of(slab, a)
+            let db = hierarchy_depth_of(slab, b)
+            if da > db || (da == db && a > b) {
+                selected_ordered.swap(sj - 1u64, sj)
+                sj -= 1u64
+            } else {
+                break
+            }
+        }
+        si += 1u64
+    }
+
+    // 9. Commit selected entities into seat baseline, introduce new names, encode 0xB1 frame.
+    let names = Vec.new<WireNameBinding>()
+    let bin_entities = Vec.with_capacity<BinaryEntityDelta>(selected_ordered.len())
+    let selected_ids = Vec.with_capacity<str>(selected_ordered.len())
+
+    for i in 0u64..selected_ordered.len() {
+        let nid = selected_ordered[i]
+        let .Some(ent) = slab.get_view(nid) else { continue }
+        if !sorted_u32_contains(seat_state.known_names.view_of(), nid) {
+            sorted_u32_insert(mut seat_state.known_names, nid)
+            names.push(WireNameBinding { net_id: nid, name: ent.id.clone() })
+        }
+        if ent.parent_net_id != 0u32 && !sorted_u32_contains(seat_state.known_names.view_of(), ent.parent_net_id) {
+            sorted_u32_insert(mut seat_state.known_names, ent.parent_net_id)
+            if slab.table.get_name(ent.parent_net_id) is .Some(pname) {
+                names.push(WireNameBinding { net_id: ent.parent_net_id, name: move pname })
+            }
+        }
+        for ci2 in 0u64..candidates.len() {
+            if candidates[ci2].net_id == nid {
+                bin_entities.push(candidates[ci2].delta.duplicate())
+                seat_state.upsert_baseline(nid, ent.duplicate(), candidates[ci2].components.duplicate())
+                seat_state.remove_starvation(nid)
+                seat_state.total_delivered += 1u64
+                selected_ids.push(ent.id.clone())
+                break
+            }
+        }
+    }
+
+    seat_state.last_tick = slab.tick
+    let flags: u8 = FLAG_PROJECTED
+        | (if is_baseline { FLAG_BASELINE } else { 0u8 })
+        | (if rewound { FLAG_REWOUND } else { 0u8 })
+
+    let frame = BinaryDeltaFrame {
+        flags
+        from_tick
+        to_tick: slab.tick
+        server_tick: slab.tick
+        ack: viewer.ack
+        next_seq: viewer.next_seq
+        seat: match viewer.seat { .Some(s) => s.to_u8(), .None => PLAYER_NONE }
+        generation: viewer.generation
+        digest: ""
+        names: move names
+        entities: move bin_entities
+        removed: move removed_net_ids
+        state_json: .None
+        events: move visible_events
+        clock_json: .None
+        commits: Vec.new<WireCommit>()
+        ack_seq: viewer.ack_seq
+        ack_tick: viewer.ack_tick
+    }
+    let wire_bytes = encode_delta(frame)
+    let projected_digest = pe_codec.digest(wire_bytes.view_of())
+    frame.digest = projected_digest.clone()
+
+    ProjectedPacket {
+        binary: move frame
+        wire_bytes: move wire_bytes
+        projected_digest: move projected_digest
+        selected_ids: move selected_ids
+        deferred_ids: move deferred_ids
+        removed_ids: move removed_ids
+    }
+}
+
+// ============================================================================
+// 3. Venom `SimPool` Parallel Multi-Seat Interest & Delta Projection (1T == 2T == 4T == 8T!)
+// ============================================================================
+
+/// Disjoint per-seat output record computed inside `SimPool.par_chunks_mut`.
+@derive(Copy, Eq, Show)
+pub struct SimPoolSeatOut {
+    pub seat_idx: u32
+    pub selected_count: u32
+    pub deferred_count: u32
+    pub wire_bytes: u32
+    pub digest_lo: u64
+    pub digest_hi: u64
+}
+
+pub fn SimPoolSeatOut.zero() -> SimPoolSeatOut {
+    SimPoolSeatOut {
+        seat_idx: 0u32
+        selected_count: 0u32
+        deferred_count: 0u32
+        wire_bytes: 0u32
+        digest_lo: 0u64
+        digest_hi: 0u64
+    }
+}
+
+/// Projects `N` seats in parallel across Venom's spin-then-park `std.sync.SimPool`
+/// (`par_chunks_mut`), returning bit-exact per-seat wire byte digests & counts
+/// independent of worker thread count (`1 / 2 / 4 / 8` threads).
+pub fn project_seats_simpool(
+    cfg: RoomConfig,
+    rules: NetworkRules,
+    slab: TickSlab,
+    grid: SpatialGrid,
+    viewers: [ViewerContext],
+    from_tick: u32,
+    is_baseline: bool,
+) -> Vec<SimPoolSeatOut> {
+    let n = viewers.len()
+    let out = Vec.filled<SimPoolSeatOut>(n, SimPoolSeatOut.zero())
+    if n == 0u64 { return out }
+    let chunk_sz: u64 = if n >= 8u64 { 2u64 } else { 1u64 }
+    std.sync.SimPool.par_chunks_mut<SimPoolSeatOut>(
+        mut out.items.slice_mut(0u64, n),
+        chunk_sz,
+        |start, mut slice| {
+            for k in 0u64..slice.len() {
+                let idx = start + k
+                let seat_st = SeatProjectionState.new()
+                let empty_evs = Vec.new<BinaryEvent>()
+                let pkt = project_for_seat(
+                    cfg,
+                    rules,
+                    slab,
+                    grid,
+                    viewers[idx],
+                    mut seat_st,
+                    from_tick,
+                    is_baseline,
+                    false,
+                    move empty_evs,
+                )
+                let dig = pe_codec.digest_bytes(pkt.wire_bytes.view_of())
+                slice[k] = SimPoolSeatOut {
+                    seat_idx: idx.to_u32()
+                    selected_count: pkt.selected_ids.len().to_u32()
+                    deferred_count: pkt.deferred_ids.len().to_u32()
+                    wire_bytes: pkt.wire_bytes.len().to_u32()
+                    digest_lo: u64_from_le_bytes_at(dig, 0u64)
+                    digest_hi: u64_from_le_bytes_at(dig, 8u64)
+                }
+            }
+        },
+    )
+    out
+}

@@ -1,0 +1,1755 @@
+/// Agent-native visual and quantitative topographic inspection for Partitioned
+/// 3D Mesh Terrain (`render_topo_png` via `art.png_encode_rgba`, `sample_profile`
+/// 3D sightlines, and automated `audit_terrain` gameplay invariant checks).
+///
+/// Exact 1:1 port of `plugins/terrain/src/inspect.rs`.
+namespace pe_terrain
+
+pub const DEFAULT_TOPO_SIZE: u32 = 512u32
+pub const MIN_TOPO_SIZE: u32 = 128u32
+pub const MAX_TOPO_SIZE: u32 = 4096u32
+pub const DEFAULT_EYE_HEIGHT_M: f32 = 1.7f32
+pub const DEFAULT_MIN_CAVE_HEADROOM_M: f32 = 2.2f32
+pub const MAX_PAD_SLOPE_DEG: f32 = 3.0f32
+pub const MIN_PAD_FLOOD_CLEARANCE_M: f32 = 0.25f32
+pub const ROAD_GRADE_TOLERANCE: f32 = 0.005f32
+
+@derive(Copy, Eq, Show)
+pub enum TopoMode {
+    Composite
+    Relief
+    Slope
+    Flow
+    Wear
+    Sediment
+    Talus
+    Wetness
+    SkyOcclusion
+}
+
+pub fn TopoMode.from_str(s: str) -> TopoMode fails { TerrainError } {
+    if s == "composite" { return .Composite }
+    if s == "relief" { return .Relief }
+    if s == "slope" { return .Slope }
+    if s == "flow" { return .Flow }
+    if s == "wear" { return .Wear }
+    if s == "sediment" { return .Sediment }
+    if s == "talus" { return .Talus }
+    if s == "wetness" { return .Wetness }
+    if s == "skyOcclusion" { return .SkyOcclusion }
+    fail terrain_err("unknown topo mode: ${s}")
+}
+
+pub struct TopoOverlay {
+    pub road_paths: Vec<Vec<[f32; 2]>>
+    pub river_paths: Vec<Vec<[f32; 2]>>
+    pub violation_points: Vec<[f32; 2]>
+}
+
+pub fn TopoOverlay.default() -> TopoOverlay {
+    TopoOverlay {
+        road_paths: Vec.new<Vec<[f32; 2]>>()
+        river_paths: Vec.new<Vec<[f32; 2]>>()
+        violation_points: Vec.new<[f32; 2]>()
+    }
+}
+
+pub struct SightlineQuery {
+    pub name: str
+    pub from: [f32; 2]
+    pub to: [f32; 2]
+    pub eye_height: f32
+}
+
+pub fn SightlineQuery.from_json(v: std.json.Value) -> SightlineQuery fails { TerrainError } {
+    let name = jreq_str(v, "name", "SightlineQuery")?
+    let from = jreq_vec2(v, "from", "SightlineQuery")?
+    let to = jreq_vec2(v, "to", "SightlineQuery")?
+    let eye_height = jdef_f32(v, "eyeHeight", DEFAULT_EYE_HEIGHT_M, "SightlineQuery")?
+    SightlineQuery { name: move name, from, to, eye_height }
+}
+
+pub struct ProfileReport {
+    pub name: str
+    pub from: [f32; 2]
+    pub to: [f32; 2]
+    pub length_m: f32
+    pub min_y: f32
+    pub max_y: f32
+    pub max_grade: f32
+    pub mean_grade: f32
+    pub sightline_clear: bool
+    pub blocked_at: Option<[f32; 3]>
+    pub samples: Vec<[f32; 3]>
+}
+
+pub fn ProfileReport.to_json(p: ProfileReport) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "name", jstr(p.name))
+    jpush_kv(mut ks, mut vs, "from", jvec2(p.from))
+    jpush_kv(mut ks, mut vs, "to", jvec2(p.to))
+    jpush_kv(mut ks, mut vs, "lengthM", jf32(p.length_m))
+    jpush_kv(mut ks, mut vs, "minY", jf32(p.min_y))
+    jpush_kv(mut ks, mut vs, "maxY", jf32(p.max_y))
+    jpush_kv(mut ks, mut vs, "maxGrade", jf32(p.max_grade))
+    jpush_kv(mut ks, mut vs, "meanGrade", jf32(p.mean_grade))
+    jpush_kv(mut ks, mut vs, "sightlineClear", jbool(p.sightline_clear))
+    if p.blocked_at is .Some(b) {
+        jpush_kv(mut ks, mut vs, "blockedAt", jvec3(b))
+    }
+    let ss = Vec.with_capacity<std.json.Value>(p.samples.len())
+    for i in 0u64..p.samples.len() { ss.push(jvec3(p.samples[i])) }
+    jpush_kv(mut ks, mut vs, "samples", jlist(move ss))
+    jobj(move ks, move vs)
+}
+
+pub struct RoadAuditCheck {
+    pub id: str
+    pub observed_max_grade: f32
+    pub max_grade_limit: f32
+    pub centerline: Vec<[f32; 2]>
+}
+
+pub struct RiverAuditCheck {
+    pub id: str
+    pub monotonic: bool
+}
+
+pub struct AuditInput {
+    pub road_checks: Vec<RoadAuditCheck>
+    pub river_monotonic: Vec<RiverAuditCheck>
+    pub sightlines: Vec<SightlineQuery>
+    pub min_cave_headroom_m: f32
+}
+
+pub fn AuditInput.default() -> AuditInput {
+    AuditInput {
+        road_checks: Vec.new<RoadAuditCheck>()
+        river_monotonic: Vec.new<RiverAuditCheck>()
+        sightlines: Vec.new<SightlineQuery>()
+        min_cave_headroom_m: DEFAULT_MIN_CAVE_HEADROOM_M
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuditSeverity {
+    Error
+    Warning
+}
+
+pub struct AuditIssue {
+    pub severity: AuditSeverity
+    pub category: str
+    pub target: str
+    pub message: str
+    pub location: Option<[f32; 3]>
+}
+
+pub fn AuditIssue.to_json(i: AuditIssue) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "severity", jstr(match i.severity { .Error => "error", .Warning => "warning" }))
+    jpush_kv(mut ks, mut vs, "category", jstr(i.category))
+    jpush_kv(mut ks, mut vs, "target", jstr(i.target))
+    jpush_kv(mut ks, mut vs, "message", jstr(i.message))
+    if i.location is .Some(loc) { jpush_kv(mut ks, mut vs, "location", jvec3(loc)) }
+    jobj(move ks, move vs)
+}
+
+pub struct RegionStats {
+    pub id: str
+    pub kind: str
+    pub sample_count: u64
+    pub min_y: f32
+    pub max_y: f32
+    pub mean_y: f32
+    pub mean_slope_deg: f32
+    pub max_slope_deg: f32
+}
+
+pub fn RegionStats.to_json(r: RegionStats) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "id", jstr(r.id))
+    jpush_kv(mut ks, mut vs, "kind", jstr(r.kind))
+    jpush_kv(mut ks, mut vs, "sampleCount", ju64(r.sample_count))
+    jpush_kv(mut ks, mut vs, "minY", jf32(r.min_y))
+    jpush_kv(mut ks, mut vs, "maxY", jf32(r.max_y))
+    jpush_kv(mut ks, mut vs, "meanY", jf32(r.mean_y))
+    jpush_kv(mut ks, mut vs, "meanSlopeDeg", jf32(r.mean_slope_deg))
+    jpush_kv(mut ks, mut vs, "maxSlopeDeg", jf32(r.max_slope_deg))
+    jobj(move ks, move vs)
+}
+
+@derive(Copy, Eq)
+pub struct SlopeHistogram {
+    pub flat_0_15: f32
+    pub gentle_15_30: f32
+    pub steep_30_45: f32
+    pub cliff_45_plus: f32
+}
+
+pub fn SlopeHistogram.default() -> SlopeHistogram {
+    SlopeHistogram { flat_0_15: 0.0f32, gentle_15_30: 0.0f32, steep_30_45: 0.0f32, cliff_45_plus: 0.0f32 }
+}
+
+pub fn SlopeHistogram.to_json(h: SlopeHistogram) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "flat015", jf32(h.flat_0_15))
+    jpush_kv(mut ks, mut vs, "gentle1530", jf32(h.gentle_15_30))
+    jpush_kv(mut ks, mut vs, "steep3045", jf32(h.steep_30_45))
+    jpush_kv(mut ks, mut vs, "cliff45Plus", jf32(h.cliff_45_plus))
+    jobj(move ks, move vs)
+}
+
+pub struct CaveClearanceCheck {
+    pub id: str
+    pub ok: bool
+    pub stations_checked: u64
+    pub min_headroom_m: f32
+    pub required_headroom_m: f32
+    pub worst_location: Option<[f32; 3]>
+}
+
+pub fn CaveClearanceCheck.to_json(c: CaveClearanceCheck) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "id", jstr(c.id))
+    jpush_kv(mut ks, mut vs, "ok", jbool(c.ok))
+    jpush_kv(mut ks, mut vs, "stationsChecked", ju64(c.stations_checked))
+    jpush_kv(mut ks, mut vs, "minHeadroomM", jf32(c.min_headroom_m))
+    jpush_kv(mut ks, mut vs, "requiredHeadroomM", jf32(c.required_headroom_m))
+    if c.worst_location is .Some(loc) { jpush_kv(mut ks, mut vs, "worstLocation", jvec3(loc)) }
+    jobj(move ks, move vs)
+}
+
+pub struct TerrainAudit {
+    pub ok: bool
+    pub issues: Vec<AuditIssue>
+    pub region_stats: Vec<RegionStats>
+    pub elevation_range: [f32; 2]
+    pub slope_histogram: SlopeHistogram
+    pub cave_checks: Vec<CaveClearanceCheck>
+    pub sightline_checks: Vec<ProfileReport>
+}
+
+pub fn TerrainAudit.violation_points(a: TerrainAudit) -> Vec<[f32; 2]> {
+    let out = Vec.new<[f32; 2]>()
+    for i in 0u64..a.issues.len() {
+        if a.issues[i].location is .Some(p) {
+            out.push([p[0u64], p[2u64]])
+        }
+    }
+    out
+}
+
+pub fn TerrainAudit.to_json(a: TerrainAudit) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "ok", jbool(a.ok))
+    let iss = Vec.with_capacity<std.json.Value>(a.issues.len())
+    for i in 0u64..a.issues.len() { iss.push(a.issues[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "issues", jlist(move iss))
+    let rs = Vec.with_capacity<std.json.Value>(a.region_stats.len())
+    for i in 0u64..a.region_stats.len() { rs.push(a.region_stats[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "regionStats", jlist(move rs))
+    jpush_kv(mut ks, mut vs, "elevationRange", jvec2(a.elevation_range))
+    jpush_kv(mut ks, mut vs, "slopeHistogram", a.slope_histogram.to_json())
+    let ccs = Vec.with_capacity<std.json.Value>(a.cave_checks.len())
+    for i in 0u64..a.cave_checks.len() { ccs.push(a.cave_checks[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "caveChecks", jlist(move ccs))
+    let sls = Vec.with_capacity<std.json.Value>(a.sightline_checks.len())
+    for i in 0u64..a.sightline_checks.len() { sls.push(a.sightline_checks[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "sightlineChecks", jlist(move sls))
+    jobj(move ks, move vs)
+}
+
+// ---------------------------------------------------------------------------
+// Topographic Map Rendering (RGBA8 -> PNG via `art.png_encode_rgba`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum HeatmapChannel {
+    Slope
+    Flow
+    Wear
+    Sediment
+    Talus
+    Wetness
+    SkyOcclusion
+}
+
+@derive(Copy, Eq)
+priv struct ResolvedLakeRef {
+    mod_idx: u64
+    region_idx: Option<u64>
+    water_y: f32
+    depth: f32
+}
+
+priv fn collect_lakes(spec: TerrainSpec) -> Vec<ResolvedLakeRef> {
+    let out = Vec.new<ResolvedLakeRef>()
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Lake { m } {
+            if m.shape is .Some(_) {
+                out.push(ResolvedLakeRef {
+                    mod_idx: i
+                    region_idx: .None
+                    water_y: m.water_y
+                    depth: pe_math.f32_max(m.depth, 0.25f32)
+                })
+            } else if m.region_id is .Some(rid) {
+                if spec.region_index(rid) is .Some(ri) {
+                    out.push(ResolvedLakeRef {
+                        mod_idx: i
+                        region_idx: .Some(ri)
+                        water_y: m.water_y
+                        depth: pe_math.f32_max(m.depth, 0.25f32)
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn lake_signed_dist(spec: TerrainSpec, lref: ResolvedLakeRef, wx: f32, wz: f32) -> f32 {
+    if lref.region_idx is .Some(ri) {
+        return region_signed_distance(spec.regions[ri].shape, wx, wz)
+    }
+    if spec.modifiers[lref.mod_idx] is .Lake { m } {
+        if m.shape is .Some(sh) {
+            return region_signed_distance(sh, wx, wz)
+        }
+    }
+    1.0f32
+}
+
+priv fn resolve_material_linear_colors(spec: TerrainSpec) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    if spec.materials.is_empty() {
+        out.push([0.25f32, 0.30f32, 0.20f32])
+        return out
+    }
+    for i in 0u64..spec.materials.len() {
+        let c: [f32; 3] = try { parse_hex_color(spec.materials[i].color)? } catch { TerrainError { .. } => [0.32f32, 0.32f32, 0.30f32] }
+        out.push(c)
+    }
+    out
+}
+
+/// Render a deterministic top-down topographic or physical-mask visualization of
+/// `field` and encode it as PNG bytes via `art.png_encode_rgba`.
+pub fn render_topo_png(
+    spec: TerrainSpec,
+    field: TerrainField,
+    mode: TopoMode,
+    size: u32,
+    contour_interval: f32,
+    overlay: TopoOverlay,
+) -> Vec<u8> fails { TerrainError } {
+    if field.is_empty() {
+        fail terrain_err("cannot render topographic map of empty terrain field")
+    }
+    let edge = if size == 0u32 {
+        DEFAULT_TOPO_SIZE
+    } else if size < MIN_TOPO_SIZE {
+        MIN_TOPO_SIZE
+    } else if size > MAX_TOPO_SIZE {
+        MAX_TOPO_SIZE
+    } else {
+        size
+    }
+    let w = edge.to_u64()
+    let h = edge.to_u64()
+
+    let mat_linear = resolve_material_linear_colors(spec)
+    let lakes = collect_lakes(spec)
+    let has_sky_occ = for i in 0u64..field.sky_occlusion.len() {
+        if field.sky_occlusion[i] > 1.0e-4f32 { break true }
+    } else { false }
+
+    let pixels = match mode {
+        .Composite => render_composite_sheet(spec, field, edge, contour_interval, overlay, mat_linear.view_of(), lakes.view_of(), has_sky_occ)
+        .Relief => render_relief_panel(spec, field, w, h, contour_interval, overlay, mat_linear.view_of(), lakes.view_of(), has_sky_occ)
+        .Slope => render_heatmap_panel(field, w, h, .Slope)
+        .Flow => render_heatmap_panel(field, w, h, .Flow)
+        .Wear => render_heatmap_panel(field, w, h, .Wear)
+        .Sediment => render_heatmap_panel(field, w, h, .Sediment)
+        .Talus => render_heatmap_panel(field, w, h, .Talus)
+        .Wetness => render_heatmap_panel(field, w, h, .Wetness)
+        .SkyOcclusion => render_heatmap_panel(field, w, h, .SkyOcclusion)
+    }
+
+    let flat = Vec.with_capacity<u8>(pixels.len() * 4u64)
+    for i in 0u64..pixels.len() {
+        let p = pixels[i]
+        flat.push(p[0u64]); flat.push(p[1u64]); flat.push(p[2u64]); flat.push(p[3u64])
+    }
+    let png_bytes = try {
+        art.png_encode_rgba(flat.view_of(), edge, edge)?
+    } catch {
+        _ => fail terrain_err("PNG encoding failed for topographic render")
+    }
+    png_bytes
+}
+
+priv fn render_composite_sheet(
+    spec: TerrainSpec,
+    field: TerrainField,
+    size: u32,
+    contour_interval: f32,
+    overlay: TopoOverlay,
+    mat_linear: [[f32; 3]],
+    lakes: [ResolvedLakeRef],
+    has_sky_occ: bool,
+) -> Vec<[u8; 4]> {
+    let s = size.to_u64()
+    let mid = s / 2u64
+    let w_left = mid - 1u64
+    let w_right = s - (mid + 1u64)
+    let h_top = mid - 1u64
+    let h_bottom = s - (mid + 1u64)
+
+    let tl = render_relief_panel(spec, field, w_left, h_top, contour_interval, overlay, mat_linear, lakes, has_sky_occ)
+    let tr = render_heatmap_panel(field, w_right, h_top, .Slope)
+    let bl = render_hydrology_panel(spec, field, w_left, h_bottom, overlay, lakes)
+    let br = render_erosion_rgb_panel(field, w_right, h_bottom)
+
+    let divider: [u8; 4] = [16u8, 18u8, 22u8, 255u8]
+    let out = Vec.filled<[u8; 4]>(s * s, divider)
+
+    blit_panel(mut out, s, 0u64, 0u64, tl.view_of(), w_left, h_top)
+    blit_panel(mut out, s, mid + 1u64, 0u64, tr.view_of(), w_right, h_top)
+    blit_panel(mut out, s, 0u64, mid + 1u64, bl.view_of(), w_left, h_bottom)
+    blit_panel(mut out, s, mid + 1u64, mid + 1u64, br.view_of(), w_right, h_bottom)
+    out
+}
+
+priv fn blit_panel(
+    mut dst: Vec<[u8; 4]>,
+    dst_w: u64,
+    ox: u64,
+    oy: u64,
+    src: [[u8; 4]],
+    src_w: u64,
+    src_h: u64,
+) {
+    for y in 0u64..src_h {
+        let d_off = (oy + y) * dst_w + ox
+        let s_off = y * src_w
+        for x in 0u64..src_w {
+            dst[d_off + x] = src[s_off + x]
+        }
+    }
+}
+
+priv fn render_relief_panel(
+    spec: TerrainSpec,
+    field: TerrainField,
+    w: u64,
+    h: u64,
+    contour_interval: f32,
+    overlay: TopoOverlay,
+    mat_linear: [[f32; 3]],
+    lakes: [ResolvedLakeRef],
+    has_sky_occ: bool,
+) -> Vec<[u8; 4]> {
+    let sun = pe_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize()
+    let bounds = field.bounds
+    let span_x = bounds.width()
+    let span_z = bounds.depth()
+    let mat_count = art.max_u64(field.material_count, 1u64)
+    let w_buf = Vec.filled<f32>(mat_count, 0.0f32)
+
+    let pixels = Vec.filled<[u8; 4]>(w * h, [0u8, 0u8, 0u8, 255u8])
+    let heights_px = Vec.filled<f32>(w * h, 0.0f32)
+
+    for py in 0u64..h {
+        let wz = bounds.min[1u64] + ((py.to_f32() + 0.5f32) / h.to_f32()) * span_z
+        let row_off = py * w
+        for px in 0u64..w {
+            let wx = bounds.min[0u64] + ((px.to_f32() + 0.5f32) / w.to_f32()) * span_x
+            let elev = field.sample_height(wx, wz)
+            heights_px[row_off + px] = elev
+
+            let n = pe_math.Vec3.from_array(field.sample_normal(wx, wz))
+            let masks = field.sample_masks(wx, wz)
+            field.sample_weights(wx, wz, mut w_buf.items.slice_mut(0u64, mat_count))
+
+            let lin: [f32; 3] = [0.0f32; 3]
+            for i in 0u64..mat_count {
+                let weight = w_buf[i]
+                if weight <= 0.0f32 { continue }
+                let c = if i < mat_linear.len() { mat_linear[i] } else { mat_linear[0u64] }
+                lin[0u64] += weight * c[0u64]
+                lin[1u64] += weight * c[1u64]
+                lin[2u64] += weight * c[2u64]
+            }
+
+            let ndotl = pe_math.f32_clamp(n.dot(sun), 0.0f32, 1.0f32)
+            let ao = if has_sky_occ { pe_math.f32_clamp(masks.sky_occlusion, 0.0f32, 1.0f32) } else { 1.0f32 }
+            let shade = (0.24f32 + 0.86f32 * ndotl) * (0.35f32 + 0.65f32 * ao)
+
+            let rgb: [u8; 4] = [
+                lin_to_srgb_u8(lin[0u64] * shade),
+                lin_to_srgb_u8(lin[1u64] * shade),
+                lin_to_srgb_u8(lin[2u64] * shade),
+                255u8,
+            ]
+
+            for li in 0u64..lakes.len() {
+                let lake = lakes[li]
+                if elev <= lake.water_y + 0.05f32 && lake_signed_dist(spec, lake, wx, wz) <= 0.0f32 {
+                    let depth_t = pe_math.f32_clamp(pe_math.f32_max(lake.water_y - elev, 0.0f32) / lake.depth, 0.0f32, 1.0f32)
+                    let water_rgb = lerp_rgb([68u8, 162u8, 224u8], [22u8, 82u8, 166u8], depth_t)
+                    rgb = blend_rgba(rgb, [water_rgb[0u64], water_rgb[1u64], water_rgb[2u64], 215u8])
+                    break
+                }
+            }
+
+            if masks.flow > 0.55f32 {
+                let t = pe_math.f32_clamp((masks.flow - 0.55f32) / 0.45f32, 0.0f32, 1.0f32)
+                let flow_rgb = lerp_rgb([36u8, 128u8, 220u8], [114u8, 218u8, 255u8], t)
+                let alpha = pe_math.f32_clamp(std.f32.round(232.0f32 * std.f32.pow(t, 1.25f32)), 0.0f32, 232.0f32).to_u8()
+                rgb = blend_rgba(rgb, [flow_rgb[0u64], flow_rgb[1u64], flow_rgb[2u64], alpha])
+            }
+
+            pixels[row_off + px] = rgb
+        }
+    }
+
+    if std.f32.is_finite(contour_interval) && contour_interval > 1.0e-4f32 {
+        let index_interval = contour_interval * 5.0f32
+        let minor_color: [u8; 4] = [32u8, 26u8, 22u8, 118u8]
+        let index_color: [u8; 4] = [18u8, 14u8, 12u8, 224u8]
+
+        for py in 0u64..h {
+            let row_off = py * w
+            for px in 0u64..w {
+                let h0 = heights_px[row_off + px]
+                let b0 = std.f32.floor(h0 / contour_interval).to_i64()
+                let ib0 = std.f32.floor(h0 / index_interval).to_i64()
+                let is_index: bool = false
+                let is_minor: bool = false
+
+                if px + 1u64 < w {
+                    let hr = heights_px[row_off + px + 1u64]
+                    if std.f32.floor(hr / index_interval).to_i64() != ib0 {
+                        is_index = true
+                    } else if std.f32.floor(hr / contour_interval).to_i64() != b0 {
+                        is_minor = true
+                    }
+                }
+                if !is_index && py + 1u64 < h {
+                    let hd = heights_px[(py + 1u64) * w + px]
+                    if std.f32.floor(hd / index_interval).to_i64() != ib0 {
+                        is_index = true
+                    } else if std.f32.floor(hd / contour_interval).to_i64() != b0 {
+                        is_minor = true
+                    }
+                }
+                if is_index {
+                    pixels[row_off + px] = blend_rgba(pixels[row_off + px], index_color)
+                } else if is_minor {
+                    pixels[row_off + px] = blend_rgba(pixels[row_off + px], minor_color)
+                }
+            }
+        }
+    }
+
+    let river_color: [u8; 4] = [42u8, 160u8, 252u8, 235u8]
+    let river_halo: [u8; 4] = [16u8, 48u8, 92u8, 165u8]
+    let river_w = pe_math.f32_clamp(w.to_f32() / 256.0f32, 1.25f32, 2.5f32)
+    if !overlay.river_paths.is_empty() {
+        for i in 0u64..overlay.river_paths.len() {
+            let pts = world_poly_to_px(bounds, w, h, overlay.river_paths[i].view_of())
+            draw_polyline(mut pixels, w, h, pts.view_of(), river_w + 1.2f32, river_halo)
+            draw_polyline(mut pixels, w, h, pts.view_of(), river_w, river_color)
+        }
+    } else {
+        for mi in 0u64..spec.modifiers.len() {
+            if spec.modifiers[mi] is .River { m } {
+                if m.source is .Spline { points } {
+                    let pts = world_poly_to_px(bounds, w, h, points.view_of())
+                    draw_polyline(mut pixels, w, h, pts.view_of(), river_w + 1.2f32, river_halo)
+                    draw_polyline(mut pixels, w, h, pts.view_of(), river_w, river_color)
+                }
+            }
+        }
+    }
+
+    let reg_halo: [u8; 4] = [14u8, 36u8, 44u8, 175u8]
+    let reg_color: [u8; 4] = [208u8, 250u8, 255u8, 235u8]
+    let reg_w = pe_math.f32_clamp(w.to_f32() / 320.0f32, 1.1f32, 2.0f32)
+    for ri in 0u64..spec.regions.len() {
+        let outline = region_outline_px(bounds, w, h, spec.regions[ri].shape)
+        if outline.len() >= 2u64 {
+            draw_closed_polyline(mut pixels, w, h, outline.view_of(), reg_w + 1.0f32, reg_halo)
+            draw_closed_polyline(mut pixels, w, h, outline.view_of(), reg_w, reg_color)
+        }
+    }
+
+    let road_halo: [u8; 4] = [48u8, 32u8, 10u8, 190u8]
+    let road_color: [u8; 4] = [248u8, 194u8, 52u8, 245u8]
+    let road_w = pe_math.f32_clamp(w.to_f32() / 240.0f32, 1.4f32, 2.8f32)
+    for i in 0u64..overlay.road_paths.len() {
+        let pts = world_poly_to_px(bounds, w, h, overlay.road_paths[i].view_of())
+        draw_polyline(mut pixels, w, h, pts.view_of(), road_w + 1.4f32, road_halo)
+        draw_polyline(mut pixels, w, h, pts.view_of(), road_w, road_color)
+    }
+
+    let cave_halo: [u8; 4] = [44u8, 10u8, 42u8, 185u8]
+    let cave_color: [u8; 4] = [248u8, 66u8, 224u8, 245u8]
+    let arch_halo: [u8; 4] = [10u8, 42u8, 52u8, 190u8]
+    let arch_color: [u8; 4] = [52u8, 238u8, 248u8, 245u8]
+    let vol_w = pe_math.f32_clamp(w.to_f32() / 240.0f32, 1.5f32, 2.8f32)
+    let dash_on = pe_math.f32_clamp(w.to_f32() / 48.0f32, 4.0f32, 9.0f32)
+    let dash_off = pe_math.f32_clamp(w.to_f32() / 72.0f32, 3.0f32, 6.0f32)
+
+    for mi in 0u64..spec.modifiers.len() {
+        match spec.modifiers[mi] {
+            .Cave { m } => {
+                if m.points.len() >= 2u64 {
+                    let pts = Vec.with_capacity<pe_math.Vec2>(m.points.len())
+                    for pi in 0u64..m.points.len() {
+                        pts.push(world_to_px(bounds, w, h, [m.points[pi][0u64], m.points[pi][2u64]]))
+                    }
+                    draw_dashed_polyline(mut pixels, w, h, pts.view_of(), vol_w + 1.2f32, dash_on, dash_off, cave_halo)
+                    draw_dashed_polyline(mut pixels, w, h, pts.view_of(), vol_w, dash_on, dash_off, cave_color)
+                }
+            }
+            .Arch { m } => {
+                let p0 = world_to_px(bounds, w, h, [m.start[0u64], m.start[2u64]])
+                let p1 = world_to_px(bounds, w, h, [m.end[0u64], m.end[2u64]])
+                draw_segment(mut pixels, w, h, p0, p1, vol_w + 1.4f32, arch_halo)
+                draw_segment(mut pixels, w, h, p0, p1, vol_w, arch_color)
+                draw_disc(mut pixels, w, h, p0, vol_w * 1.15f32, arch_color)
+                draw_disc(mut pixels, w, h, p1, vol_w * 1.15f32, arch_color)
+            }
+            _ => {}
+        }
+    }
+
+    let marker_r = pe_math.f32_clamp(w.to_f32() / 46.0f32, 4.5f32, 8.5f32)
+    for i in 0u64..overlay.violation_points.len() {
+        let p = world_to_px(bounds, w, h, overlay.violation_points[i])
+        draw_violation_marker(mut pixels, w, h, p, marker_r)
+    }
+
+    pixels
+}
+
+priv fn render_heatmap_panel(field: TerrainField, w: u64, h: u64, channel: HeatmapChannel) -> Vec<[u8; 4]> {
+    let bounds = field.bounds
+    let span_x = bounds.width()
+    let span_z = bounds.depth()
+    let pixels = Vec.filled<[u8; 4]>(w * h, [0u8, 0u8, 0u8, 255u8])
+
+    for py in 0u64..h {
+        let wz = bounds.min[1u64] + ((py.to_f32() + 0.5f32) / h.to_f32()) * span_z
+        let row_off = py * w
+        for px in 0u64..w {
+            let wx = bounds.min[0u64] + ((px.to_f32() + 0.5f32) / w.to_f32()) * span_x
+            let rgb = match channel {
+                .Slope => ramp_slope(field.sample_slope_deg(wx, wz))
+                .Flow => ramp_flow(field.sample_masks(wx, wz).flow)
+                .Wetness => ramp_wetness(field.sample_masks(wx, wz).wetness)
+                .Wear => ramp_wear(field.sample_masks(wx, wz).wear)
+                .Sediment => ramp_sediment(field.sample_masks(wx, wz).sediment)
+                .Talus => ramp_talus(field.sample_masks(wx, wz).talus)
+                .SkyOcclusion => ramp_sky_occlusion(field.sample_masks(wx, wz).sky_occlusion)
+            }
+            pixels[row_off + px] = [rgb[0u64], rgb[1u64], rgb[2u64], 255u8]
+        }
+    }
+    pixels
+}
+
+priv fn render_hydrology_panel(
+    spec: TerrainSpec,
+    field: TerrainField,
+    w: u64,
+    h: u64,
+    overlay: TopoOverlay,
+    lakes: [ResolvedLakeRef],
+) -> Vec<[u8; 4]> {
+    let bounds = field.bounds
+    let span_x = bounds.width()
+    let span_z = bounds.depth()
+    let sun = pe_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize()
+    let pixels = Vec.filled<[u8; 4]>(w * h, [0u8, 0u8, 0u8, 255u8])
+
+    for py in 0u64..h {
+        let wz = bounds.min[1u64] + ((py.to_f32() + 0.5f32) / h.to_f32()) * span_z
+        let row_off = py * w
+        for px in 0u64..w {
+            let wx = bounds.min[0u64] + ((px.to_f32() + 0.5f32) / w.to_f32()) * span_x
+            let elev = field.sample_height(wx, wz)
+            let masks = field.sample_masks(wx, wz)
+            let ndotl = pe_math.f32_clamp(pe_math.Vec3.from_array(field.sample_normal(wx, wz)).dot(sun), 0.0f32, 1.0f32)
+
+            let wet_rgb = ramp_wetness(masks.wetness)
+            let flow_rgb = ramp_flow(masks.flow)
+            let flow_mix = pe_math.f32_clamp(masks.flow * 1.15f32, 0.0f32, 1.0f32)
+            let rgb = lerp_rgb(wet_rgb, flow_rgb, flow_mix)
+            let hill = 0.80f32 + 0.28f32 * ndotl
+            let px_rgba: [u8; 4] = [
+                pe_math.f32_clamp(std.f32.round(rgb[0u64].to_f32() * hill), 0.0f32, 255.0f32).to_u8(),
+                pe_math.f32_clamp(std.f32.round(rgb[1u64].to_f32() * hill), 0.0f32, 255.0f32).to_u8(),
+                pe_math.f32_clamp(std.f32.round(rgb[2u64].to_f32() * hill), 0.0f32, 255.0f32).to_u8(),
+                255u8,
+            ]
+            for li in 0u64..lakes.len() {
+                let lake = lakes[li]
+                if elev <= lake.water_y + 0.05f32 && lake_signed_dist(spec, lake, wx, wz) <= 0.0f32 {
+                    px_rgba = blend_rgba(px_rgba, [56u8, 178u8, 250u8, 180u8])
+                    break
+                }
+            }
+            pixels[row_off + px] = px_rgba
+        }
+    }
+
+    let river_w = pe_math.f32_clamp(w.to_f32() / 220.0f32, 1.2f32, 2.2f32)
+    if !overlay.river_paths.is_empty() {
+        for i in 0u64..overlay.river_paths.len() {
+            let pts = world_poly_to_px(bounds, w, h, overlay.river_paths[i].view_of())
+            draw_polyline(mut pixels, w, h, pts.view_of(), river_w, [196u8, 246u8, 255u8, 240u8])
+        }
+    } else {
+        for mi in 0u64..spec.modifiers.len() {
+            if spec.modifiers[mi] is .River { m } {
+                if m.source is .Spline { points } {
+                    let pts = world_poly_to_px(bounds, w, h, points.view_of())
+                    draw_polyline(mut pixels, w, h, pts.view_of(), river_w, [196u8, 246u8, 255u8, 240u8])
+                }
+            }
+        }
+    }
+    pixels
+}
+
+priv fn render_erosion_rgb_panel(field: TerrainField, w: u64, h: u64) -> Vec<[u8; 4]> {
+    let bounds = field.bounds
+    let span_x = bounds.width()
+    let span_z = bounds.depth()
+    let sun = pe_math.Vec3.new(0.55f32, 0.72f32, 0.42f32).normalize()
+    let pixels = Vec.filled<[u8; 4]>(w * h, [0u8, 0u8, 0u8, 255u8])
+
+    for py in 0u64..h {
+        let wz = bounds.min[1u64] + ((py.to_f32() + 0.5f32) / h.to_f32()) * span_z
+        let row_off = py * w
+        for px in 0u64..w {
+            let wx = bounds.min[0u64] + ((px.to_f32() + 0.5f32) / w.to_f32()) * span_x
+            let masks = field.sample_masks(wx, wz)
+            let ndotl = pe_math.f32_clamp(pe_math.Vec3.from_array(field.sample_normal(wx, wz)).dot(sun), 0.0f32, 1.0f32)
+            let base = 16.0f32 + 26.0f32 * ndotl
+            let wear = pe_math.f32_clamp(masks.wear, 0.0f32, 1.0f32)
+            let sed = pe_math.f32_clamp(masks.sediment, 0.0f32, 1.0f32)
+            let talus = pe_math.f32_clamp(masks.talus, 0.0f32, 1.0f32)
+            let r = pe_math.f32_clamp(base + wear * 232.0f32 + talus * 228.0f32 + sed * 28.0f32, 0.0f32, 255.0f32)
+            let g = pe_math.f32_clamp(base + wear * 44.0f32 + talus * 164.0f32 + sed * 116.0f32, 0.0f32, 255.0f32)
+            let b = pe_math.f32_clamp(base + wear * 36.0f32 + talus * 32.0f32 + sed * 238.0f32, 0.0f32, 255.0f32)
+            pixels[row_off + px] = [std.f32.round(r).to_u8(), std.f32.round(g).to_u8(), std.f32.round(b).to_u8(), 255u8]
+        }
+    }
+    pixels
+}
+
+// ---------------------------------------------------------------------------
+// Perceptual Color Ramps & 2D Vector Rasterizers
+// ---------------------------------------------------------------------------
+
+priv fn ramp_multi(ts: [f32], cs: [[u8; 3]], t: f32) -> [u8; 3] {
+    let x = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
+    for i in 0u64..(ts.len() - 1u64) {
+        let t0 = ts[i]; let t1 = ts[i + 1u64]
+        if x <= t1 {
+            let u = if std.f32.abs(t1 - t0) > 1.0e-6f32 {
+                pe_math.f32_clamp((x - t0) / (t1 - t0), 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            return lerp_rgb(cs[i], cs[i + 1u64], u)
+        }
+    }
+    cs[cs.len() - 1u64]
+}
+
+priv fn ramp_slope(slope_deg: f32) -> [u8; 3] {
+    let ts: [f32; 6] = [0.0f32, 0.25f32, 0.50f32, 0.583f32, 0.75f32, 1.0f32]
+    let cs: [[u8; 3]; 6] = [
+        [34u8, 136u8, 62u8], [132u8, 198u8, 58u8], [246u8, 206u8, 48u8],
+        [242u8, 108u8, 32u8], [224u8, 34u8, 34u8], [255u8, 28u8, 96u8],
+    ]
+    ramp_multi(ts, cs, pe_math.f32_clamp(slope_deg / 60.0f32, 0.0f32, 1.0f32))
+}
+
+priv fn ramp_flow(v: f32) -> [u8; 3] {
+    let ts: [f32; 5] = [0.0f32, 0.30f32, 0.60f32, 0.85f32, 1.0f32]
+    let cs: [[u8; 3]; 5] = [
+        [10u8, 18u8, 42u8], [18u8, 68u8, 158u8], [32u8, 158u8, 226u8],
+        [92u8, 232u8, 250u8], [244u8, 252u8, 255u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_wetness(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.40f32, 0.78f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [14u8, 22u8, 38u8], [22u8, 104u8, 134u8], [68u8, 214u8, 208u8], [232u8, 255u8, 250u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_wear(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.35f32, 0.75f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [20u8, 24u8, 34u8], [156u8, 54u8, 36u8], [246u8, 166u8, 44u8], [255u8, 248u8, 232u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_sediment(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.35f32, 0.75f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [20u8, 26u8, 36u8], [148u8, 114u8, 58u8], [242u8, 204u8, 96u8], [255u8, 250u8, 236u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_talus(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.38f32, 0.76f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [22u8, 24u8, 32u8], [186u8, 102u8, 42u8], [248u8, 188u8, 66u8], [255u8, 248u8, 236u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+priv fn ramp_sky_occlusion(v: f32) -> [u8; 3] {
+    let ts: [f32; 4] = [0.0f32, 0.45f32, 0.80f32, 1.0f32]
+    let cs: [[u8; 3]; 4] = [
+        [16u8, 14u8, 36u8], [54u8, 98u8, 156u8], [148u8, 206u8, 242u8], [242u8, 248u8, 255u8],
+    ]
+    ramp_multi(ts, cs, v)
+}
+
+@inline
+priv fn lin_to_srgb_u8(v: f32) -> u8 {
+    pe_math.f32_clamp(std.f32.round(std.f32.sqrt(pe_math.f32_clamp(v, 0.0f32, 1.0f32)) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+}
+
+@inline
+priv fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let u = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
+    [
+        std.f32.round(a[0u64].to_f32() + (b[0u64].to_f32() - a[0u64].to_f32()) * u).to_u8(),
+        std.f32.round(a[1u64].to_f32() + (b[1u64].to_f32() - a[1u64].to_f32()) * u).to_u8(),
+        std.f32.round(a[2u64].to_f32() + (b[2u64].to_f32() - a[2u64].to_f32()) * u).to_u8(),
+    ]
+}
+
+@inline
+priv fn blend_rgba(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    let a = src[3u64].to_f32() / 255.0f32
+    let inv = 1.0f32 - a
+    [
+        pe_math.f32_clamp(std.f32.round(src[0u64].to_f32() * a + dst[0u64].to_f32() * inv), 0.0f32, 255.0f32).to_u8(),
+        pe_math.f32_clamp(std.f32.round(src[1u64].to_f32() * a + dst[1u64].to_f32() * inv), 0.0f32, 255.0f32).to_u8(),
+        pe_math.f32_clamp(std.f32.round(src[2u64].to_f32() * a + dst[2u64].to_f32() * inv), 0.0f32, 255.0f32).to_u8(),
+        255u8,
+    ]
+}
+
+@inline
+priv fn world_to_px(bounds: TerrainBounds, w: u64, h: u64, p: [f32; 2]) -> pe_math.Vec2 {
+    let u = (p[0u64] - bounds.min[0u64]) / pe_math.f32_max(bounds.width(), 1.0e-6f32)
+    let v = (p[1u64] - bounds.min[1u64]) / pe_math.f32_max(bounds.depth(), 1.0e-6f32)
+    pe_math.Vec2.new(u * w.to_f32() - 0.5f32, v * h.to_f32() - 0.5f32)
+}
+
+priv fn world_poly_to_px(bounds: TerrainBounds, w: u64, h: u64, pts: [[f32; 2]]) -> Vec<pe_math.Vec2> {
+    let out = Vec.with_capacity<pe_math.Vec2>(pts.len())
+    for i in 0u64..pts.len() { out.push(world_to_px(bounds, w, h, pts[i])) }
+    out
+}
+
+priv fn region_outline_px(bounds: TerrainBounds, w: u64, h: u64, shape: RegionShape) -> Vec<pe_math.Vec2> {
+    match shape {
+        .Circle { center, radius } => {
+            let rx_px = (radius / pe_math.f32_max(bounds.width(), 1.0e-6f32)) * w.to_f32()
+            let rz_px = (radius / pe_math.f32_max(bounds.depth(), 1.0e-6f32)) * h.to_f32()
+            let approx_circ = pe_math.TAU_F32 * pe_math.f32_max(rx_px, rz_px)
+            let segs = pe_math.f32_clamp(std.f32.ceil(approx_circ * 0.5f32), 24.0f32, 1024.0f32).to_u64()
+            let pts = Vec.with_capacity<pe_math.Vec2>(segs)
+            for i in 0u64..segs {
+                let ang = pe_math.TAU_F32 * i.to_f32() / segs.to_f32()
+                let (s, c) = std.f32.sin_cos(ang)
+                pts.push(world_to_px(bounds, w, h, [center[0u64] + radius * c, center[1u64] + radius * s]))
+            }
+            pts
+        }
+        .Rect { min, max } => {
+            let pts = Vec.with_capacity<pe_math.Vec2>(4u64)
+            pts.push(world_to_px(bounds, w, h, [min[0u64], min[1u64]]))
+            pts.push(world_to_px(bounds, w, h, [max[0u64], min[1u64]]))
+            pts.push(world_to_px(bounds, w, h, [max[0u64], max[1u64]]))
+            pts.push(world_to_px(bounds, w, h, [min[0u64], max[1u64]]))
+            pts
+        }
+        .Polygon { points } => world_poly_to_px(bounds, w, h, points.view_of())
+    }
+}
+
+priv fn draw_segment(
+    mut pixels: Vec<[u8; 4]>,
+    w: u64,
+    h: u64,
+    a: pe_math.Vec2,
+    b: pe_math.Vec2,
+    thickness: f32,
+    rgba: [u8; 4],
+) {
+    let half = pe_math.f32_max(thickness * 0.5f32, 0.5f32)
+    let pad = half + 1.0f32
+    let x0 = pe_math.f32_max(std.f32.floor(pe_math.f32_min(a.x, b.x) - pad), 0.0f32).to_i64()
+    let x1 = pe_math.f32_min(std.f32.ceil(pe_math.f32_max(a.x, b.x) + pad), (w - 1u64).to_f32()).to_i64()
+    let y0 = pe_math.f32_max(std.f32.floor(pe_math.f32_min(a.y, b.y) - pad), 0.0f32).to_i64()
+    let y1 = pe_math.f32_min(std.f32.ceil(pe_math.f32_max(a.y, b.y) + pad), (h - 1u64).to_f32()).to_i64()
+    if x0 > x1 || y0 > y1 { return }
+
+    let ab = b.sub(a)
+    let len_sq = ab.length_squared()
+    let base_a = rgba[3u64].to_f32()
+
+    let py = y0
+    while py <= y1 {
+        let row_off = py.to_u64() * w
+        let px = x0
+        while px <= x1 {
+            let p = pe_math.Vec2.new(px.to_f32(), py.to_f32())
+            let t = if len_sq > 1.0e-8f32 {
+                pe_math.f32_clamp(p.sub(a).dot(ab) / len_sq, 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            let d = p.sub(a.add(ab.scale(t))).length()
+            let cov = pe_math.f32_clamp(half + 0.5f32 - d, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                let a_u8 = pe_math.f32_clamp(std.f32.round(base_a * cov), 0.0f32, 255.0f32).to_u8()
+                let idx = row_off + px.to_u64()
+                pixels[idx] = blend_rgba(pixels[idx], [rgba[0u64], rgba[1u64], rgba[2u64], a_u8])
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn draw_polyline(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, pts: [pe_math.Vec2], thickness: f32, rgba: [u8; 4]) {
+    if pts.len() < 2u64 { return }
+    for i in 0u64..(pts.len() - 1u64) {
+        draw_segment(mut pixels, w, h, pts[i], pts[i + 1u64], thickness, rgba)
+    }
+}
+
+priv fn draw_closed_polyline(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, pts: [pe_math.Vec2], thickness: f32, rgba: [u8; 4]) {
+    if pts.len() < 2u64 { return }
+    for i in 0u64..pts.len() {
+        draw_segment(mut pixels, w, h, pts[i], pts[(i + 1u64) % pts.len()], thickness, rgba)
+    }
+}
+
+priv fn draw_dashed_polyline(
+    mut pixels: Vec<[u8; 4]>,
+    w: u64,
+    h: u64,
+    pts: [pe_math.Vec2],
+    thickness: f32,
+    dash_on: f32,
+    dash_off: f32,
+    rgba: [u8; 4],
+) {
+    if pts.len() < 2u64 { return }
+    let cycle = pe_math.f32_max(dash_on + dash_off, 1.0f32)
+    let dist_accum: f32 = 0.0f32
+    for i in 0u64..(pts.len() - 1u64) {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let len = b.sub(a).length()
+        if len <= 1.0e-5f32 { continue }
+        let dir = b.sub(a).scale(1.0f32 / len)
+        let s: f32 = 0.0f32
+        while s < len {
+            let phase = std.f32.rem_euclid(dist_accum + s, cycle)
+            if phase < dash_on {
+                let step = pe_math.f32_min(dash_on - phase, len - s)
+                draw_segment(mut pixels, w, h, a.add(dir.scale(s)), a.add(dir.scale(s + step)), thickness, rgba)
+                s += step
+            } else {
+                let skip = pe_math.f32_min(cycle - phase, len - s)
+                s += pe_math.f32_max(skip, 1.0e-3f32)
+            }
+        }
+        dist_accum += len
+    }
+}
+
+priv fn draw_disc(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, center: pe_math.Vec2, radius: f32, rgba: [u8; 4]) {
+    let pad = radius + 1.0f32
+    let x0 = pe_math.f32_max(std.f32.floor(center.x - pad), 0.0f32).to_i64()
+    let x1 = pe_math.f32_min(std.f32.ceil(center.x + pad), (w - 1u64).to_f32()).to_i64()
+    let y0 = pe_math.f32_max(std.f32.floor(center.y - pad), 0.0f32).to_i64()
+    let y1 = pe_math.f32_min(std.f32.ceil(center.y + pad), (h - 1u64).to_f32()).to_i64()
+    if x0 > x1 || y0 > y1 { return }
+    let base_a = rgba[3u64].to_f32()
+    let py = y0
+    while py <= y1 {
+        let row_off = py.to_u64() * w
+        let px = x0
+        while px <= x1 {
+            let d = pe_math.Vec2.new(px.to_f32(), py.to_f32()).sub(center).length()
+            let cov = pe_math.f32_clamp(radius + 0.5f32 - d, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                let a_u8 = pe_math.f32_clamp(std.f32.round(base_a * cov), 0.0f32, 255.0f32).to_u8()
+                let idx = row_off + px.to_u64()
+                pixels[idx] = blend_rgba(pixels[idx], [rgba[0u64], rgba[1u64], rgba[2u64], a_u8])
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn draw_ring(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, center: pe_math.Vec2, radius: f32, thickness: f32, rgba: [u8; 4]) {
+    let half = pe_math.f32_max(thickness * 0.5f32, 0.5f32)
+    let pad = radius + half + 1.0f32
+    let x0 = pe_math.f32_max(std.f32.floor(center.x - pad), 0.0f32).to_i64()
+    let x1 = pe_math.f32_min(std.f32.ceil(center.x + pad), (w - 1u64).to_f32()).to_i64()
+    let y0 = pe_math.f32_max(std.f32.floor(center.y - pad), 0.0f32).to_i64()
+    let y1 = pe_math.f32_min(std.f32.ceil(center.y + pad), (h - 1u64).to_f32()).to_i64()
+    if x0 > x1 || y0 > y1 { return }
+    let base_a = rgba[3u64].to_f32()
+    let py = y0
+    while py <= y1 {
+        let row_off = py.to_u64() * w
+        let px = x0
+        while px <= x1 {
+            let d = std.f32.abs(pe_math.Vec2.new(px.to_f32(), py.to_f32()).sub(center).length() - radius)
+            let cov = pe_math.f32_clamp(half + 0.5f32 - d, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                let a_u8 = pe_math.f32_clamp(std.f32.round(base_a * cov), 0.0f32, 255.0f32).to_u8()
+                let idx = row_off + px.to_u64()
+                pixels[idx] = blend_rgba(pixels[idx], [rgba[0u64], rgba[1u64], rgba[2u64], a_u8])
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn draw_violation_marker(mut pixels: Vec<[u8; 4]>, w: u64, h: u64, center: pe_math.Vec2, radius: f32) {
+    let arm = radius * 1.45f32
+    let halo: [u8; 4] = [38u8, 6u8, 6u8, 225u8]
+    let red: [u8; 4] = [255u8, 38u8, 38u8, 255u8]
+    draw_ring(mut pixels, w, h, center, radius, 3.2f32, halo)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(-arm, 0.0f32)), center.add(pe_math.Vec2.new(arm, 0.0f32)), 3.0f32, halo)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(0.0f32, -arm)), center.add(pe_math.Vec2.new(0.0f32, arm)), 3.0f32, halo)
+    draw_ring(mut pixels, w, h, center, radius, 1.8f32, red)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(-arm, 0.0f32)), center.add(pe_math.Vec2.new(arm, 0.0f32)), 1.6f32, red)
+    draw_segment(mut pixels, w, h, center.add(pe_math.Vec2.new(0.0f32, -arm)), center.add(pe_math.Vec2.new(0.0f32, arm)), 1.6f32, red)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Section Elevation & 3D Sightline Profiles
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn sample_profile(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    name: str,
+    from: [f32; 2],
+    to: [f32; 2],
+    eye_height: f32,
+    steps: u64,
+) -> ProfileReport {
+    let station_count = art.clamp_u64(steps, 4u64, 4096u64)
+    let eye = if std.f32.is_finite(eye_height) { pe_math.f32_max(eye_height, 0.0f32) } else { DEFAULT_EYE_HEIGHT_M }
+
+    let dx = to[0u64] - from[0u64]
+    let dz = to[1u64] - from[1u64]
+    let length_m = std.f32.sqrt(dx * dx + dz * dz)
+
+    let samples = Vec.with_capacity<[f32; 3]>(station_count)
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+
+    for i in 0u64..station_count {
+        let t = i.to_f32() / (station_count - 1u64).to_f32()
+        let wx = from[0u64] + dx * t
+        let wz = from[1u64] + dz * t
+        let wy = field.sample_height(wx, wz)
+        min_y = pe_math.f32_min(min_y, wy)
+        max_y = pe_math.f32_max(max_y, wy)
+        samples.push([wx, wy, wz])
+    }
+
+    if !std.f32.is_finite(min_y) { min_y = 0.0f32; max_y = 0.0f32 }
+
+    let max_grade: f32 = 0.0f32
+    let grade_sum: f32 = 0.0f32
+    let segs = station_count - 1u64
+    let ds = if segs > 0u64 { length_m / segs.to_f32() } else { 0.0f32 }
+    if ds > 1.0e-6f32 {
+        for i in 0u64..segs {
+            let grade = std.f32.abs(samples[i + 1u64][1u64] - samples[i][1u64]) / ds
+            if grade > max_grade { max_grade = grade }
+            grade_sum += grade
+        }
+    }
+    let mean_grade = if ds > 1.0e-6f32 && segs > 0u64 { grade_sum / segs.to_f32() } else { 0.0f32 }
+
+    let (sightline_clear, blocked_at) = if length_m <= 1.0e-6f32 {
+        (true, Option<[f32; 3]>.None)
+    } else {
+        let p0 = pe_math.Vec3.new(from[0u64], samples[0u64][1u64] + eye, from[1u64])
+        let p1 = pe_math.Vec3.new(to[0u64], samples[station_count - 1u64][1u64] + eye, to[1u64])
+        check_sightline(spec, field, compiled_vol, p0, p1, station_count)
+    }
+
+    ProfileReport {
+        name: name.clone()
+        from
+        to
+        length_m
+        min_y
+        max_y
+        max_grade
+        mean_grade
+        sightline_clear
+        blocked_at
+        samples: move samples
+    }
+}
+
+@deterministic
+priv fn eval_sightline_sdf(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    p: pe_math.Vec3,
+) -> f32 {
+    match compiled_vol {
+        .Some(vol) => vol.evaluate(spec, field, p).sdf
+        .None => p.y - field.sample_height(p.x, p.z)
+    }
+}
+
+@deterministic
+priv fn check_sightline(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    p0: pe_math.Vec3,
+    p1: pe_math.Vec3,
+    min_steps: u64,
+) -> (bool, Option<[f32; 3]>) {
+    let solid_eps: f32 = -1.0e-4f32
+    let ray_len = p1.sub(p0).length()
+    if ray_len <= 1.0e-6f32 { return (true, .None) }
+
+    let grid_step = pe_math.f32_max(pe_math.f32_min(field.step_x, field.step_z), 0.25f32)
+    let target_step = if compiled_vol is .Some(_) {
+        pe_math.f32_min(grid_step * 0.5f32, 0.4f32)
+    } else {
+        pe_math.f32_min(grid_step * 0.5f32, 0.5f32)
+    }
+    let march_steps = art.clamp_u64(
+        art.max_u64(std.f32.ceil(ray_len / target_step).to_u64(), min_steps),
+        8u64,
+        65_536u64,
+    )
+
+    let prev_t: f32 = 0.0f32
+    let s0 = eval_sightline_sdf(spec, field, compiled_vol, p0)
+    if s0 < solid_eps {
+        return (false, .Some([p0.x, p0.y, p0.z]))
+    }
+
+    for i in 1u64..(march_steps + 1u64) {
+        let t = i.to_f32() / march_steps.to_f32()
+        let p = p0.lerp(p1, t)
+        let s = eval_sightline_sdf(spec, field, compiled_vol, p)
+        if s < solid_eps {
+            let lo = prev_t
+            let hi = t
+            for _ in 0u32..8u32 {
+                let mid = 0.5f32 * (lo + hi)
+                let pm = p0.lerp(p1, mid)
+                if eval_sightline_sdf(spec, field, compiled_vol, pm) < solid_eps {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            let hit = p0.lerp(p1, hi)
+            return (false, .Some([hit.x, hit.y, hit.z]))
+        }
+        prev_t = t
+    }
+    (true, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Automated Gameplay Invariant Audit (`audit_terrain`)
+// ---------------------------------------------------------------------------
+
+pub fn audit_terrain(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    input: AuditInput,
+) -> TerrainAudit {
+    let vol: Option<CompiledVolumeModifiers> = match compiled_vol {
+        .Some(c) => .Some(c.clone_compiled())
+        .None => if spec.has_volumetric_3d() { .Some(CompiledVolumeModifiers.compile(spec)) } else { .None }
+    }
+
+    let issues = Vec.new<AuditIssue>()
+    let region_stats = Vec.new<RegionStats>()
+
+    let elevation_range = compute_elevation_range(field)
+    let slope_histogram = compute_slope_histogram(field)
+
+    for ri in 0u64..spec.regions.len() {
+        let r = spec.regions[ri]
+        let m = measure_shape_stats(field, r.id, "region", r.shape, false)
+        region_stats.push(move m.stats)
+    }
+
+    let lakes = collect_lakes(spec)
+
+    for mi in 0u64..spec.modifiers.len() {
+        if spec.modifiers[mi] is .Pad { m } {
+            let pad = m
+            let pad_shape_opt: Option<RegionShape> = match pad.shape {
+                .Some(sh) => .Some(sh.clone_shape())
+                .None => match pad.region_id {
+                    .Some(rid) => match spec.region_view(rid) {
+                        .Some(r) => .Some(r.shape.clone_shape())
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            }
+            let .Some(shape) = move pad_shape_opt else { continue }
+            let measured = measure_shape_stats(field, pad.id, "pad", shape, true)
+            if measured.stats.max_slope_deg > MAX_PAD_SLOPE_DEG {
+                issues.push(AuditIssue {
+                    severity: .Error
+                    category: "pad_flatness"
+                    target: pad.id.clone()
+                    message: "pad ${pad.id} max slope exceeds ${MAX_PAD_SLOPE_DEG} deg flatness limit"
+                    location: .Some(measured.worst_slope_pos)
+                })
+            }
+
+            for li in 0u64..lakes.len() {
+                let lref = lakes[li]
+                if spec.modifiers[lref.mod_idx] is .Lake { m } {
+                    let lake = m
+                    let lshape_opt: Option<RegionShape> = match lref.region_idx {
+                        .Some(ri) => .Some(spec.regions[ri].shape.clone_shape())
+                        .None => match lake.shape {
+                            .Some(sh) => .Some(sh.clone_shape())
+                            .None => .None
+                        }
+                    }
+                    let .Some(lake_shape) = move lshape_opt else { continue }
+                    let ang = pe_math.f32_clamp(lake.shore_slope_deg, 5.0f32, 85.0f32) * DEG_TO_RAD_F32
+                    let shore_run = pe_math.f32_clamp(lake.depth / std.f32.tan(ang), 4.0f32, 64.0f32)
+                    let near_margin = pe_math.f32_max(pad.skirt_width, 0.0f32) + shore_run + 8.0f32
+                    if pad_near_lake(field, shape, lake_shape, near_margin) {
+                        let min_allowed = lake.water_y + MIN_PAD_FLOOD_CLEARANCE_M
+                        if measured.stats.min_y < min_allowed {
+                            issues.push(AuditIssue {
+                                severity: .Error
+                                category: "pad_flood"
+                                target: pad.id.clone()
+                                message: "pad ${pad.id} min elevation is below flood clearance for lake ${lake.id}"
+                                location: .Some(measured.min_y_pos)
+                            })
+                        }
+                    }
+                }
+            }
+            region_stats.push(move measured.stats)
+        }
+    }
+
+    for ri in 0u64..input.road_checks.len() {
+        let rc = input.road_checks[ri]
+        if rc.observed_max_grade > rc.max_grade_limit + ROAD_GRADE_TOLERANCE {
+            let loc = steepest_point_on_polyline(field, rc.centerline.view_of())
+            issues.push(AuditIssue {
+                severity: .Error
+                category: "road_grade"
+                target: rc.id.clone()
+                message: "road ${rc.id} max grade exceeds limit"
+                location: loc
+            })
+        }
+    }
+
+    for ri in 0u64..input.river_monotonic.len() {
+        let rv = input.river_monotonic[ri]
+        if !rv.monotonic {
+            let loc = locate_river_issue(spec, field, rv.id)
+            issues.push(AuditIssue {
+                severity: .Error
+                category: "river_monotonicity"
+                target: rv.id.clone()
+                message: "river ${rv.id} fails downhill monotonicity invariant"
+                location: loc
+            })
+        }
+    }
+
+    let min_headroom_req = if std.f32.is_finite(input.min_cave_headroom_m) && input.min_cave_headroom_m > 0.0f32 {
+        input.min_cave_headroom_m
+    } else {
+        DEFAULT_MIN_CAVE_HEADROOM_M
+    }
+
+    let cave_checks = Vec.new<CaveClearanceCheck>()
+    for mi in 0u64..spec.modifiers.len() {
+        if spec.modifiers[mi] is .Cave { m } {
+            let cave = m
+            let check = audit_cave_clearance(spec, field, vol, cave, min_headroom_req)
+            if !check.ok {
+                issues.push(AuditIssue {
+                    severity: .Error
+                    category: "cave_clearance"
+                    target: cave.id.clone()
+                    message: "cave ${cave.id} vertical headroom is below required clearance"
+                    location: check.worst_location
+                })
+            }
+            cave_checks.push(move check)
+        }
+    }
+
+    let sightline_checks = Vec.with_capacity<ProfileReport>(input.sightlines.len())
+    for si in 0u64..input.sightlines.len() {
+        let q = input.sightlines[si]
+        let rep = sample_profile(spec, field, vol, q.name, q.from, q.to, q.eye_height, 64u64)
+        if !rep.sightline_clear {
+            issues.push(AuditIssue {
+                severity: .Error
+                category: "sightline"
+                target: q.name.clone()
+                message: "sightline ${q.name} is occluded"
+                location: rep.blocked_at
+            })
+        }
+        sightline_checks.push(move rep)
+    }
+
+    let ok = for i in 0u64..issues.len() {
+        if issues[i].severity is .Error { break false }
+    } else { true }
+
+    TerrainAudit {
+        ok
+        issues: move issues
+        region_stats: move region_stats
+        elevation_range
+        slope_histogram
+        cave_checks: move cave_checks
+        sightline_checks: move sightline_checks
+    }
+}
+
+priv struct MeasuredShape {
+    stats: RegionStats
+    min_y_pos: [f32; 3]
+    worst_slope_pos: [f32; 3]
+}
+
+priv fn measure_shape_stats(
+    field: TerrainField,
+    id: str,
+    kind: str,
+    shape: RegionShape,
+    interior_slope_inset: bool,
+) -> MeasuredShape {
+    let (lo, hi) = shape.aabb_xz()
+    let max_col = if field.cols > 0u64 { (field.cols - 1u64).to_f32() } else { 0.0f32 }
+    let max_row = if field.rows > 0u64 { (field.rows - 1u64).to_f32() } else { 0.0f32 }
+
+    let ix0 = pe_math.f32_clamp(std.f32.floor((lo[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let ix1 = pe_math.f32_clamp(std.f32.ceil((hi[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let iz0 = pe_math.f32_clamp(std.f32.floor((lo[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+    let iz1 = pe_math.f32_clamp(std.f32.ceil((hi[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+
+    let inset = pe_math.f32_max(field.step_x, field.step_z)
+
+    let count: u64 = 0u64
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+    let sum_y: f64 = 0.0f64
+    let min_y_pos: [f32; 3] = [0.0f32; 3]
+
+    let all_slope_sum: f64 = 0.0f64
+    let all_max_slope: f32 = 0.0f32
+    let all_worst_slope_pos: [f32; 3] = [0.0f32; 3]
+
+    let inner_count: u64 = 0u64
+    let inner_slope_sum: f64 = 0.0f64
+    let inner_max_slope: f32 = 0.0f32
+    let inner_worst_slope_pos: [f32; 3] = [0.0f32; 3]
+
+    if !field.is_empty() {
+        for iz in iz0..(iz1 + 1u64) {
+            for ix in ix0..(ix1 + 1u64) {
+                let w = field.cell_world_xz(ix, iz)
+                let sd = region_signed_distance(shape, w[0u64], w[1u64])
+                if sd > 0.0f32 { continue }
+                let idx = field.index(ix, iz)
+                let y = field.heights[idx]
+                let slope = field.slope_deg[idx]
+
+                count += 1u64
+                sum_y += y.to_f64()
+                if y < min_y { min_y = y; min_y_pos = [w[0u64], y, w[1u64]] }
+                if y > max_y { max_y = y }
+
+                all_slope_sum += slope.to_f64()
+                if slope >= all_max_slope {
+                    all_max_slope = slope
+                    all_worst_slope_pos = [w[0u64], y, w[1u64]]
+                }
+
+                if interior_slope_inset && sd <= -inset {
+                    inner_count += 1u64
+                    inner_slope_sum += slope.to_f64()
+                    if slope >= inner_max_slope {
+                        inner_max_slope = slope
+                        inner_worst_slope_pos = [w[0u64], y, w[1u64]]
+                    }
+                }
+            }
+        }
+    }
+
+    if count == 0u64 {
+        let c = shape.center_xz()
+        let cy = field.sample_height(c[0u64], c[1u64])
+        let cs = field.sample_slope_deg(c[0u64], c[1u64])
+        return MeasuredShape {
+            stats: RegionStats {
+                id: id.clone()
+                kind: kind.clone()
+                sample_count: 1u64
+                min_y: cy
+                max_y: cy
+                mean_y: cy
+                mean_slope_deg: cs
+                max_slope_deg: cs
+            }
+            min_y_pos: [c[0u64], cy, c[1u64]]
+            worst_slope_pos: [c[0u64], cy, c[1u64]]
+        }
+    }
+
+    let (mean_slope_deg, max_slope_deg, worst_slope_pos) = if interior_slope_inset && inner_count > 0u64 {
+        ((inner_slope_sum / inner_count.to_f64()).to_f32(), inner_max_slope, inner_worst_slope_pos)
+    } else {
+        ((all_slope_sum / count.to_f64()).to_f32(), all_max_slope, all_worst_slope_pos)
+    }
+
+    MeasuredShape {
+        stats: RegionStats {
+            id: id.clone()
+            kind: kind.clone()
+            sample_count: count
+            min_y
+            max_y
+            mean_y: (sum_y / count.to_f64()).to_f32()
+            mean_slope_deg
+            max_slope_deg
+        }
+        min_y_pos
+        worst_slope_pos
+    }
+}
+
+priv fn pad_near_lake(field: TerrainField, pad_shape: RegionShape, lake_shape: RegionShape, margin: f32) -> bool {
+    let (p_lo, p_hi) = pad_shape.aabb_xz()
+    let (l_lo, l_hi) = lake_shape.aabb_xz()
+    if p_hi[0u64] + margin < l_lo[0u64]
+        || p_lo[0u64] - margin > l_hi[0u64]
+        || p_hi[1u64] + margin < l_lo[1u64]
+        || p_lo[1u64] - margin > l_hi[1u64]
+    {
+        return false
+    }
+    let pc = pad_shape.center_xz()
+    if region_signed_distance(lake_shape, pc[0u64], pc[1u64]) <= margin { return true }
+    let lc = lake_shape.center_xz()
+    if region_signed_distance(pad_shape, lc[0u64], lc[1u64]) <= margin { return true }
+    if field.is_empty() { return false }
+
+    let max_col = (field.cols - 1u64).to_f32()
+    let max_row = (field.rows - 1u64).to_f32()
+    let ix0 = pe_math.f32_clamp(std.f32.floor((p_lo[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let ix1 = pe_math.f32_clamp(std.f32.ceil((p_hi[0u64] - field.bounds.min[0u64]) / pe_math.f32_max(field.step_x, 1.0e-6f32)), 0.0f32, max_col).to_u64()
+    let iz0 = pe_math.f32_clamp(std.f32.floor((p_lo[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+    let iz1 = pe_math.f32_clamp(std.f32.ceil((p_hi[1u64] - field.bounds.min[1u64]) / pe_math.f32_max(field.step_z, 1.0e-6f32)), 0.0f32, max_row).to_u64()
+
+    for iz in iz0..(iz1 + 1u64) {
+        for ix in ix0..(ix1 + 1u64) {
+            let w = field.cell_world_xz(ix, iz)
+            if region_signed_distance(pad_shape, w[0u64], w[1u64]) <= 0.0f32
+                && region_signed_distance(lake_shape, w[0u64], w[1u64]) <= margin
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_elevation_range(field: TerrainField) -> [f32; 2] {
+    if field.heights.is_empty() { return [0.0f32, 0.0f32] }
+    let lo: f32 = std.f32.INFINITY
+    let hi: f32 = std.f32.NEG_INFINITY
+    for i in 0u64..field.heights.len() {
+        let h = field.heights[i]
+        if std.f32.is_finite(h) {
+            lo = pe_math.f32_min(lo, h)
+            hi = pe_math.f32_max(hi, h)
+        }
+    }
+    if std.f32.is_finite(lo) && std.f32.is_finite(hi) { [lo, hi] } else { [0.0f32, 0.0f32] }
+}
+
+priv fn compute_slope_histogram(field: TerrainField) -> SlopeHistogram {
+    if field.slope_deg.is_empty() { return SlopeHistogram.default() }
+    let c0: u64 = 0u64; let c1: u64 = 0u64; let c2: u64 = 0u64; let c3: u64 = 0u64
+    for i in 0u64..field.slope_deg.len() {
+        let s = field.slope_deg[i]
+        if s < 15.0f32 { c0 += 1u64 }
+        else if s < 30.0f32 { c1 += 1u64 }
+        else if s < 45.0f32 { c2 += 1u64 }
+        else { c3 += 1u64 }
+    }
+    let inv = 100.0f32 / field.slope_deg.len().to_f32()
+    SlopeHistogram {
+        flat_0_15: c0.to_f32() * inv
+        gentle_15_30: c1.to_f32() * inv
+        steep_30_45: c2.to_f32() * inv
+        cliff_45_plus: c3.to_f32() * inv
+    }
+}
+
+priv fn steepest_point_on_polyline(field: TerrainField, pts: [[f32; 2]]) -> Option<[f32; 3]> {
+    if pts.is_empty() { return .None }
+    if pts.len() == 1u64 {
+        let x = pts[0u64][0u64]; let z = pts[0u64][1u64]
+        return .Some([x, field.sample_height(x, z), z])
+    }
+    let best_grade: f32 = -1.0f32
+    let best_pos: [f32; 3] = [pts[0u64][0u64], field.sample_height(pts[0u64][0u64], pts[0u64][1u64]), pts[0u64][1u64]]
+    for i in 0u64..(pts.len() - 1u64) {
+        let a = pts[i]; let b = pts[i + 1u64]
+        let dx = b[0u64] - a[0u64]; let dz = b[1u64] - a[1u64]
+        let ds = std.f32.sqrt(dx * dx + dz * dz)
+        if ds <= 1.0e-6f32 { continue }
+        let h0 = field.sample_height(a[0u64], a[1u64])
+        let h1 = field.sample_height(b[0u64], b[1u64])
+        let grade = std.f32.abs(h1 - h0) / ds
+        if grade > best_grade {
+            best_grade = grade
+            let mx = 0.5f32 * (a[0u64] + b[0u64])
+            let mz = 0.5f32 * (a[1u64] + b[1u64])
+            best_pos = [mx, field.sample_height(mx, mz), mz]
+        }
+    }
+    .Some(best_pos)
+}
+
+priv fn locate_river_issue(spec: TerrainSpec, field: TerrainField, river_id: str) -> Option<[f32; 3]> {
+    for mi in 0u64..spec.modifiers.len() {
+        if spec.modifiers[mi] is .River { m } {
+            let r = m
+            if r.id != river_id { continue }
+            if r.source is .Spline { points } {
+                if points.is_empty() { return .None }
+                for i in 0u64..(points.len() - 1u64) {
+                    let h0 = field.sample_height(points[i][0u64], points[i][1u64])
+                    let h1 = field.sample_height(points[i + 1u64][0u64], points[i + 1u64][1u64])
+                    if h1 > h0 + 0.05f32 {
+                        return .Some([points[i + 1u64][0u64], h1, points[i + 1u64][1u64]])
+                    }
+                }
+                let mid = points[points.len() / 2u64]
+                return .Some([mid[0u64], field.sample_height(mid[0u64], mid[1u64]), mid[1u64]])
+            }
+        }
+    }
+    .None
+}
+
+priv fn audit_cave_clearance(
+    spec: TerrainSpec,
+    field: TerrainField,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    cave: CaveModifier,
+    required_headroom_m: f32,
+) -> CaveClearanceCheck {
+    let first_pt: Option<[f32; 3]> = if !cave.points.is_empty() { .Some(cave.points[0u64]) } else { .None }
+    let .Some(vol) = compiled_vol else {
+        return CaveClearanceCheck {
+            id: cave.id.clone(), ok: false, stations_checked: 0u64,
+            min_headroom_m: 0.0f32, required_headroom_m, worst_location: first_pt,
+        }
+    }
+    if cave.points.len() < 2u64 {
+        return CaveClearanceCheck {
+            id: cave.id.clone(), ok: false, stations_checked: 0u64,
+            min_headroom_m: 0.0f32, required_headroom_m, worst_location: first_pt,
+        }
+    }
+
+    let stations = Vec.new<([f32; 3], f32)>()
+    for i in 0u64..(cave.points.len() - 1u64) {
+        let a = pe_math.Vec3.from_array(cave.points[i])
+        let b = pe_math.Vec3.from_array(cave.points[i + 1u64])
+        let ra = pe_math.f32_max(if i < cave.radii.len() { cave.radii[i] } else { cave.radius }, 0.25f32)
+        let rb = pe_math.f32_max(if i + 1u64 < cave.radii.len() { cave.radii[i + 1u64] } else { cave.radius }, 0.25f32)
+        let seg_len = b.sub(a).length()
+        let target_ds = pe_math.f32_clamp(pe_math.f32_min(ra, rb) * 0.6f32, 1.0f32, 3.0f32)
+        let sub = art.clamp_u64(std.f32.ceil(seg_len / target_ds).to_u64(), 1u64, 1024u64)
+        let start_k: u64 = if i == 0u64 { 0u64 } else { 1u64 }
+        for k in start_k..(sub + 1u64) {
+            let t = k.to_f32() / sub.to_f32()
+            let p = a.lerp(b, t)
+            let r = ra + (rb - ra) * t
+            stations.push(([p.x, p.y, p.z], r))
+        }
+    }
+
+    let enclosed_min: f32 = std.f32.INFINITY
+    let worst_loc: Option<[f32; 3]> = .None
+
+    for si in 0u64..stations.len() {
+        let pt = stations[si].0
+        let r = stations[si].1
+        let x = pt[0u64]; let cy = pt[1u64]; let z = pt[2u64]
+        let ground_y = field.sample_height(x, z)
+        let margin = r + pe_math.f32_max(cave.roughness_amplitude, 0.0f32) + 4.0f32
+        let y_lo = pe_math.f32_min(cy - margin, spec.bounds.min_y - 2.0f32)
+        let y_hi = pe_math.f32_min(pe_math.f32_max(cy + margin, ground_y + 2.0f32), spec.bounds.max_y + 4.0f32)
+        let step = pe_math.f32_clamp(r * 0.12f32, 0.1f32, 0.25f32)
+
+        let hits = raycast_column(vol, spec, field, x, z, y_lo, y_hi, step)
+        let s_start = vol.evaluate(spec, field, pe_math.Vec3.new(x, y_lo, z)).sdf
+
+        let in_air = s_start > 0.0f32
+        let air_start: Option<f32> = if in_air { .Some(y_lo) } else { .None }
+        let cavities = Vec.new<(f32, f32)>()
+        for hi in 0u64..hits.len() {
+            if !in_air {
+                in_air = true
+                air_start = .Some(hits[hi].y)
+            } else {
+                in_air = false
+                if air_start is .Some(yf) {
+                    cavities.push((yf, hits[hi].y))
+                    air_start = .None
+                }
+            }
+        }
+        let open_sky_floor: Option<f32> = if in_air { air_start } else { .None }
+
+        let found_containing: Option<f32> = .None
+        for ci in 0u64..cavities.len() {
+            let yf = cavities[ci].0; let yc = cavities[ci].1
+            if cy >= yf - 0.05f32 && cy <= yc + 0.05f32 {
+                found_containing = .Some(pe_math.f32_max(yc - yf, 0.0f32))
+                break
+            }
+        }
+
+        let station_headroom: Option<f32> = if found_containing is .Some(h) {
+            .Some(h)
+        } else if open_sky_floor is .Some(yf) {
+            if cy >= yf - 0.05f32 {
+                .None
+            } else {
+                let band_lo = cy - r
+                let band_hi = cy + r
+                let best_ov: Option<f32> = .None
+                for ci in 0u64..cavities.len() {
+                    let cyf = cavities[ci].0; let cyc = cavities[ci].1
+                    if cyc >= band_lo && cyf <= band_hi {
+                        let hh = pe_math.f32_max(cyc - cyf, 0.0f32)
+                        best_ov = match best_ov {
+                            .Some(a) => .Some(pe_math.f32_max(a, hh))
+                            .None => .Some(hh)
+                        }
+                    }
+                }
+                if best_ov is .Some(h) { .Some(h) }
+                else if yf <= band_hi && cy >= ground_y - 0.25f32 { .None }
+                else { .Some(0.0f32) }
+            }
+        } else {
+            let band_lo = cy - r
+            let band_hi = cy + r
+            let best_ov: Option<f32> = .None
+            for ci in 0u64..cavities.len() {
+                let cyf = cavities[ci].0; let cyc = cavities[ci].1
+                if cyc >= band_lo && cyf <= band_hi {
+                    let hh = pe_math.f32_max(cyc - cyf, 0.0f32)
+                    best_ov = match best_ov {
+                        .Some(a) => .Some(pe_math.f32_max(a, hh))
+                        .None => .Some(hh)
+                    }
+                }
+            }
+            match best_ov {
+                .Some(h) => .Some(h)
+                .None => .Some(0.0f32)
+            }
+        }
+
+        if station_headroom is .Some(headroom) {
+            if headroom < enclosed_min {
+                enclosed_min = headroom
+                worst_loc = .Some(pt)
+            }
+        }
+    }
+
+    let (min_headroom_m, ok) = if std.f32.is_finite(enclosed_min) {
+        (enclosed_min, enclosed_min >= required_headroom_m)
+    } else {
+        (pe_math.f32_max(spec.bounds.height(), required_headroom_m), true)
+    }
+
+    CaveClearanceCheck {
+        id: cave.id.clone()
+        ok
+        stations_checked: stations.len()
+        min_headroom_m
+        required_headroom_m
+        worst_location: if ok { .None } else { worst_loc }
+    }
+}

@@ -1,0 +1,119 @@
+/// Structured actionable errors (`Fault`) and fuzzy suggestion matcher (`nearest`, `unknown`)
+/// matching `plugins/fluid-studio/src/fault.rs` (`f51dca77f`) 1:1.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+@derive(Eq, Show)
+pub struct Fault {
+    pub code: str
+    pub message: str
+    pub fix: str
+    pub line: Option<u32>
+}
+
+pub fn Fault.new(code: str, message: str) -> Fault {
+    Fault { code: code.clone(), message: message.clone(), fix: "", line: .None }
+}
+
+pub fn Fault.with_fix(f: Fault, fix: str) -> Fault {
+    Fault { code: f.code.clone(), message: f.message.clone(), fix: fix.clone(), line: f.line }
+}
+
+pub fn Fault.with_line(f: Fault, line: Option<u32>) -> Fault {
+    let l: Option<u32> = match f.line { .Some(v) => .Some(v), .None => line }
+    Fault { code: f.code.clone(), message: f.message.clone(), fix: f.fix.clone(), line: l }
+}
+
+pub fn Fault.format(f: Fault) -> str {
+    let s = "${f.code}: ${f.message}"
+    if f.line is .Some(l) {
+        s.push(" Line ")
+        s.push_u64(l.to_u64())
+        s.push(".")
+    }
+    if f.fix.len() > 0u64 {
+        s.push(" Try: ")
+        s.push(f.fix)
+    }
+    s
+}
+
+pub fn Fault.to_json(f: Fault) -> std.json.Value {
+    let o = std.json.object()
+    o.push("code", .Str { value: f.code.clone() })
+    o.push("message", .Str { value: f.message.clone() })
+    if f.fix.len() > 0u64 { o.push("fix", .Str { value: f.fix.clone() }) }
+    if f.line is .Some(l) { o.push("line", std.json.Value.from_u64(l.to_u64())) }
+    o.finish()
+}
+
+priv fn ascii_lower_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    out
+}
+
+/// Deterministic Levenshtein edit distance (matching `fault.rs::distance` 1:1).
+@deterministic
+pub fn edit_distance(a: [u8], b: [u8]) -> u64 {
+    let nb = b.len()
+    let row = Vec.with_capacity<u64>(nb + 1u64)
+    for j in 0u64..=nb { row.push(j) }
+    for i in 0u64..a.len() {
+        let corner = row[0u64]
+        row[0u64] = i + 1u64
+        for j in 0u64..nb {
+            let sub_cost = corner + (if a[i] != b[j] { 1u64 } else { 0u64 })
+            let ins_cost = row[j] + 1u64
+            let del_cost = row[j + 1u64] + 1u64
+            let best = if sub_cost < ins_cost { sub_cost } else { ins_cost }
+            let next = if del_cost < best { del_cost } else { best }
+            corner = row[j + 1u64]
+            row[j + 1u64] = next
+        }
+    }
+    row[nb]
+}
+
+/// Finds the closest name in `known` within `1 + max(k.len, word.len) / 3` edits.
+@deterministic
+pub fn nearest(word: str, known: [str]) -> Option<str> {
+    let wb = ascii_lower_bytes(word)
+    let best_idx: Option<u64> = .None
+    let best_d: u64 = std.u64.MAX
+    for i in 0u64..known.len() {
+        let kb = ascii_lower_bytes(known[i])
+        let d = edit_distance(wb.view_of(), kb.view_of())
+        let mlen = if kb.len() > wb.len() { kb.len() } else { wb.len() }
+        if d <= 1u64 + mlen / 3u64 && d < best_d {
+            best_d = d
+            best_idx = .Some(i)
+        }
+    }
+    match best_idx {
+        .Some(i) => .Some(known[i].clone())
+        .None => .None
+    }
+}
+
+/// Produces an `unknown_<what>` `Fault` naming the allowed list and closest match.
+pub fn unknown(what: str, name: str, known: [str]) -> Fault {
+    let nb: [u8] = name
+    let cap = if nb.len() > 60u64 { 60u64 } else { nb.len() }
+    let short_name = name[0u64..cap].clone()
+    let joined = ""
+    for i in 0u64..known.len() {
+        if i > 0u64 { joined.push(", ") }
+        joined.push(known[i])
+    }
+    let code_suffix = what.replace(" ", "_")
+    let f = Fault.new("unknown_${code_suffix}", "There is no ${what} `${short_name}`. There is ${joined}.")
+    match nearest(short_name, known) {
+        .Some(best) => f.with_fix(best)
+        .None => f
+    }
+}

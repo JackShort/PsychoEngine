@@ -1,0 +1,62 @@
+/// Live macOS Metal VRAM probe (`crates/render/src/card.rs:metal`) built directly over
+/// `pkg/objc` (`MTLCreateSystemDefaultDevice` + `recommendedMaxWorkingSetSize` +
+/// `currentAllocatedSize` + `hasUnifiedMemory`), plus macOS pipeline-compiler thread QoS helper
+/// (`crates/render/src/pipeline_batch.rs:awaited`).
+namespace pe.ffi.wgpu
+
+/// macOS `QOS_CLASS_USER_INITIATED` (`0x19`) for awaited shader compilation threads.
+pub const MACOS_QOS_USER_INITIATED: u32 = 0x19u32
+
+pub extern service MetalVramObjc {
+    fn default_device() -> Option<objc.Retained<objc.MtlDevice>> = "MTLCreateSystemDefaultDevice"
+    @objc("recommendedMaxWorkingSetSize") fn recommended_max_working_set(dev: objc.Id<objc.MtlDevice>) -> u64
+    @objc("currentAllocatedSize") fn current_allocated_size(dev: objc.Id<objc.MtlDevice>) -> u64
+    @objc("hasUnifiedMemory") fn has_unified_memory(dev: objc.Id<objc.MtlDevice>) -> u8
+    @objc("isLowPower") fn is_low_power(dev: objc.Id<objc.MtlDevice>) -> u8
+    fn set_thread_qos(qos_class: u32, relative_priority: i32) -> i32 = "pthread_set_qos_class_self_np"
+}
+
+/// Raises the calling macOS worker thread to `QOS_CLASS_USER_INITIATED` so Metal's shader
+/// compiler runs at foreground priority (no-op on non-macOS).
+pub fn elevate_pipeline_compiler_thread() needs { MetalVramObjc } {
+    if std.os.target_os() == 1u8 {
+        let _ = MetalVramObjc.set_thread_qos(MACOS_QOS_USER_INITIATED, 0i32)
+    }
+}
+
+/// Queries Apple Metal's system default GPU working set & allocated bytes directly via `pkg/objc`.
+/// Matches `crates/render/src/card.rs:metal`. Returns `.None` on non-macOS or headless VM without Metal.
+pub fn probe_macos_metal_vram() -> Option<PeWgpuCardMemory> needs { MetalVramObjc, objc.ObjcArc } {
+    if std.os.target_os() != 1u8 { return .None }
+    match MetalVramObjc.default_device() {
+        .Some(dev) => {
+            let mem = objc.with_id<objc.MtlDevice, PeWgpuCardMemory>(dev, |id| {
+                let max_ws = MetalVramObjc.recommended_max_working_set(id)
+                let used   = MetalVramObjc.current_allocated_size(id)
+                let unified = MetalVramObjc.has_unified_memory(id) != 0u8
+                let low_pwr = MetalVramObjc.is_low_power(id) != 0u8
+                let kind = if unified {
+                    CARD_UNIFIED
+                } else if low_pwr {
+                    CARD_INTEGRATED
+                } else {
+                    CARD_DISCRETE
+                }
+                PeWgpuCardMemory {
+                    total_bytes: max_ws
+                    budget_bytes: max_ws
+                    used_bytes: used
+                    kind
+                    source: MEM_SRC_METAL_WORKING_SET
+                    has_total: if max_ws > 0u64 { 1u32 } else { 0u32 }
+                    has_budget: if max_ws > 0u64 { 1u32 } else { 0u32 }
+                    has_used: 1u32
+                    _pad: 0u32
+                }
+            })
+            objc.release<objc.MtlDevice>(move dev)
+            .Some(mem)
+        }
+        .None => .None
+    }
+}

@@ -1,0 +1,218 @@
+/// Authoring patch operation descriptors, `id`/`entity` aliasing, and single-pass
+/// missing/unknown field validation matching `crates/engine/src/ops.rs`.
+namespace engine
+
+pub struct OpFieldSpec {
+    pub name: str
+    pub kind: str
+    pub required: bool
+}
+
+pub struct OpSpec {
+    pub name: str
+    pub fields: Vec<OpFieldSpec>
+    pub example_json: str
+}
+
+priv fn parse_signature_fields(sig: str) -> Vec<OpFieldSpec> {
+    let out = Vec.new<OpFieldSpec>()
+    let b: [u8] = sig
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != 32u8 && b[i] != 9u8 { i += 1u64 }
+        let tok = std.text.from_utf8_lossy(b[start..i])
+        let (raw_name, kind) = match split_once_byte(tok, 58u8) {
+            .Some((k, ty)) => (k, ty)
+            .None => (tok, "string")
+        }
+        let nb: [u8] = raw_name
+        let required = !(nb.len() > 0u64 && nb[nb.len() - 1u64] == 63u8)
+        let clean_name = if !required {
+            std.text.from_utf8_lossy(nb[0u64..(nb.len() - 1u64)])
+        } else {
+            raw_name.clone()
+        }
+        if clean_name != "base" {
+            out.push(OpFieldSpec { name: clean_name, kind, required })
+        }
+    }
+    out
+}
+
+priv fn mk_op(name: str, sig: str, ex: str) -> OpSpec {
+    OpSpec { name: name.clone(), fields: parse_signature_fields(sig), example_json: ex.clone() }
+}
+
+pub fn builtin_patch_ops() -> Vec<OpSpec> {
+    let out = Vec.with_capacity<OpSpec>(32u64)
+    out.push(mk_op("create", "id components?:object name? at?:[x,y,z] tags?:array parent?", "{\"op\":\"create\",\"id\":\"lamp\",\"at\":[0,2,0],\"components\":{\"Light\":{\"color\":\"#fff5e0\",\"radius\":8,\"lumens\":200}}}"))
+    out.push(mk_op("remove", "entity recursive?:boolean", "{\"op\":\"remove\",\"entity\":\"lamp\"}"))
+    out.push(mk_op("duplicate", "entity id name? at?:[x,y,z] recursive?:boolean", "{\"op\":\"duplicate\",\"entity\":\"lamp\",\"id\":\"lamp-2\",\"at\":[2,2,0]}"))
+    out.push(mk_op("rename", "entity name", "{\"op\":\"rename\",\"entity\":\"lamp\",\"name\":\"Desk lamp\"}"))
+    out.push(mk_op("tags", "entity tags:array", "{\"op\":\"tags\",\"entity\":\"lamp\",\"tags\":[\"light\"]}"))
+    out.push(mk_op("reparent", "entity parent? preserveWorld?:boolean", "{\"op\":\"reparent\",\"entity\":\"lamp\",\"parent\":\"desk\"}"))
+    out.push(mk_op("set", "entity component field value:any", "{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Light\",\"field\":\"lumens\",\"value\":400}"))
+    out.push(mk_op("component.set", "entity component value:any", "{\"op\":\"component.set\",\"entity\":\"lamp\",\"component\":\"Light\",\"value\":{\"color\":\"#ffd48a\",\"radius\":6,\"lumens\":300}}"))
+    out.push(mk_op("component.remove", "entity component", "{\"op\":\"component.remove\",\"entity\":\"lamp\",\"component\":\"Light\"}"))
+    out.push(mk_op("game.set", "field value:any", "{\"op\":\"game.set\",\"field\":\"sunStrength\",\"value\":3.2}"))
+    out.push(mk_op("script.set", "id source", "{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }\"}"))
+    out.push(mk_op("script.remove", "id", "{\"op\":\"script.remove\",\"id\":\"rules\"}"))
+    out.push(mk_op("route.set", "id route:object", "{\"op\":\"route.set\",\"id\":\"own-order\",\"route\":{\"steps\":[]}}"))
+    out.push(mk_op("route.remove", "id", "{\"op\":\"route.remove\",\"id\":\"own-order\"}"))
+    out.push(mk_op("prefab.define", "prefab components?:object tree?:object", "{\"op\":\"prefab.define\",\"prefab\":\"post\",\"components\":{\"Visual\":{\"kind\":\"box\"}}}"))
+    out.push(mk_op("prefab.instantiate", "prefab id at?:[x,y,z]", "{\"op\":\"prefab.instantiate\",\"prefab\":\"post\",\"id\":\"post-1\",\"at\":[1,0,0]}"))
+    out.push(mk_op("prefab.remove", "prefab", "{\"op\":\"prefab.remove\",\"prefab\":\"post\"}"))
+    out.push(mk_op("prefab.detach", "entity", "{\"op\":\"prefab.detach\",\"entity\":\"post-1\"}"))
+    out.push(mk_op("scatter", "recipe prefab bounds?:[minX,minZ,maxX,maxZ] seed?:integer count?:integer tags?:array", "{\"op\":\"scatter\",\"recipe\":\"posts\",\"prefab\":\"post\",\"bounds\":[-20,-20,20,20],\"count\":12,\"seed\":7}"))
+    out.push(mk_op("asset.remove", "id", "{\"op\":\"asset.remove\",\"id\":\"crate\"}"))
+    out.push(mk_op("material.set", "id spec:object", "{\"op\":\"material.set\",\"id\":\"brass\",\"spec\":{\"baseColor\":\"#c9a24b\",\"roughness\":0.3,\"metallic\":1.0}}"))
+    out.push(mk_op("material.instance", "id parent params?:object", "{\"op\":\"material.instance\",\"id\":\"brass_worn\",\"parent\":\"brass\",\"params\":{\"roughness\":0.55}}"))
+    out.push(mk_op("material.remove", "id", "{\"op\":\"material.remove\",\"id\":\"brass\"}"))
+    out.push(mk_op("level.configure", "config:object", "{\"op\":\"level.configure\",\"config\":{\"start\":\"courtyard\"}}"))
+    out.push(mk_op("level.set", "id spec:object", "{\"op\":\"level.set\",\"id\":\"courtyard\",\"spec\":{\"spawn\":[0,0,0]}}"))
+    out.push(mk_op("level.remove", "id", "{\"op\":\"level.remove\",\"id\":\"courtyard\"}"))
+    out.push(mk_op("level.clear", "", "{\"op\":\"level.clear\"}"))
+    out.push(mk_op("audio.set", "id spec:object", "{\"op\":\"audio.set\",\"id\":\"chime\",\"spec\":{\"gain\":0.8}}"))
+    out.push(mk_op("audio.remove", "id", "{\"op\":\"audio.remove\",\"id\":\"chime\"}"))
+    out.push(mk_op("animation.set", "id spec:object", "{\"op\":\"animation.set\",\"id\":\"door_open\",\"spec\":{\"duration\":1.2}}"))
+    out.push(mk_op("animation.remove", "id", "{\"op\":\"animation.remove\",\"id\":\"door_open\"}"))
+    out.push(mk_op("grading.set", "grading:object", "{\"op\":\"grading.set\",\"grading\":{\"exposure\":1.1,\"contrast\":1.05,\"saturation\":1.0}}"))
+    out.push(mk_op("kit.apply", "id kit:object", "{\"op\":\"kit.apply\",\"id\":\"doors\",\"kit\":{\"version\":1}}"))
+    out.push(mk_op("kit.remove", "id", "{\"op\":\"kit.remove\",\"id\":\"doors\"}"))
+    out.push(mk_op("ui.set", "ui:object", "{\"op\":\"ui.set\",\"ui\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\"}}"))
+    out
+}
+
+pub fn OpSpec.has_field(spec: OpSpec, field: str) -> bool {
+    for i in 0u64..spec.fields.len() {
+        if spec.fields[i].name == field { return true }
+    }
+    false
+}
+
+pub fn find_patch_op(name: str) -> Option<OpSpec> {
+    let ops = builtin_patch_ops()
+    for i in 0u64..ops.len() {
+        if ops[i].name == name {
+            let fields = Vec.with_capacity<OpFieldSpec>(ops[i].fields.len())
+            for j in 0u64..ops[i].fields.len() {
+                let f = ops[i].fields[j]
+                fields.push(OpFieldSpec { name: f.name.clone(), kind: f.kind.clone(), required: f.required })
+            }
+            return .Some(OpSpec { name: ops[i].name.clone(), fields: move fields, example_json: ops[i].example_json.clone() })
+        }
+    }
+    .None
+}
+
+pub fn describe_patch_ops_json() -> str {
+    let ops = builtin_patch_ops()
+    let jb = JsonOut.with_capacity(2048u64)
+    jb.push_byte(91u8)
+    for i in 0u64..ops.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let spec = ops[i]
+        jb.push_raw("{\"op\":")
+        jb.push_str(spec.name)
+        jb.push_raw(",\"fields\":{")
+        for j in 0u64..spec.fields.len() {
+            if j > 0u64 { jb.push_byte(44u8) }
+            let f = spec.fields[j]
+            let key = if f.required { f.name.clone() } else { "${f.name}?" }
+            jb.push_str(key)
+            jb.push_byte(58u8)
+            jb.push_str(f.kind)
+        }
+        jb.push_raw("},\"example\":")
+        jb.push_raw(spec.example_json)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+/// Validates a single `scene.patch` operation object against its `OpSpec`, normalizing
+/// `id`/`entity` aliases and naming every missing & unexpected field in one error (`ops.rs::check`).
+pub fn validate_patch_op(op_val: std.json.Value) -> Result<(), EngineFault> {
+    let op_name = j_req_str(op_val, "op")?
+    let .Some(spec) = find_patch_op(op_name) else {
+        return .Err(EngineFault.new("unknown_operation", "unknown scene.patch operation '${op_name}'"))
+    }
+    let has_entity = spec.has_field("entity")
+    let has_id = spec.has_field("id")
+
+    // Check conflicting alias usage when only one of entity/id is accepted
+    if has_entity && !has_id {
+        if j_opt_str(op_val, "entity") is .Some(ev) && j_opt_str(op_val, "id") is .Some(iv) {
+            if ev != iv {
+                return .Err(EngineFault.new("invalid_request", "entity and id name different things, give only entity"))
+            }
+        }
+    } else if has_id && !has_entity {
+        if j_opt_str(op_val, "entity") is .Some(ev) && j_opt_str(op_val, "id") is .Some(iv) {
+            if ev != iv {
+                return .Err(EngineFault.new("invalid_request", "id and entity name different things, give only id"))
+            }
+        }
+    }
+
+    let missing = Vec.new<str>()
+    for i in 0u64..spec.fields.len() {
+        let f = spec.fields[i]
+        if !f.required { continue }
+        let present = match op_val.get_view(f.name) {
+            .Some(.Null) => f.kind == "any"
+            .Some(_) => true
+            .None => {
+                if f.name == "entity" && !has_id {
+                    op_val.get_view("id") is .Some(_)
+                } else if f.name == "id" && !has_entity {
+                    op_val.get_view("entity") is .Some(_)
+                } else {
+                    false
+                }
+            }
+        }
+        if !present {
+            missing.push("${f.name} (${f.kind})")
+        }
+    }
+
+    let extra = Vec.new<str>()
+    if op_val is .Object { keys, values: _ } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "op" || spec.has_field(k) { continue }
+            if (k == "id" && has_entity && !has_id) || (k == "entity" && has_id && !has_entity) { continue }
+            extra.push(k.clone())
+        }
+    }
+
+    if !missing.is_empty() {
+        let m_buf = std.bytes.Bytes.with_capacity(128u64)
+        for i in 0u64..missing.len() {
+            if i > 0u64 { m_buf.push_str(", ") }
+            m_buf.push_str(missing[i])
+        }
+        let msg = if extra.is_empty() {
+            "${op_name} needs ${m_buf.into_str_lossy()}"
+        } else {
+            let e_buf = std.bytes.Bytes.with_capacity(64u64)
+            for i in 0u64..extra.len() {
+                if i > 0u64 { e_buf.push_str(", ") }
+                e_buf.push_str(extra[i])
+            }
+            "${op_name} needs ${m_buf.into_str_lossy()}. It does not take ${e_buf.into_str_lossy()}"
+        }
+        return .Err(EngineFault.with_detail(
+            "invalid_request",
+            msg,
+            "{\"example\":${spec.example_json}}",
+        ))
+    }
+    .Ok(())
+}

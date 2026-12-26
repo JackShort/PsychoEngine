@@ -1,0 +1,72 @@
+// Pure-Venom gameplay script for Bell Yard (`tests/fixtures/bell-yard/scripts/game.venom`, `caps: []`).
+// Hold throw button to charge (up to 60 ticks), release to lob ball toward the bell,
+// track bell hits (`rung` + `rung` event), and reset ball after 90 ticks in flight.
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let air = cs.u64_or("air", 0u64) catch { _ => 0u64 }
+    let charge = cs.u64_or("charge", 0u64) catch { _ => 0u64 }
+    let attempts = cs.u64_or("attempts", 0u64) catch { _ => 0u64 }
+    let rung = cs.u64_or("rung", 0u64) catch { _ => 0u64 }
+    let hit = cs.bool_or("hit", false) catch { _ => false }
+
+    let throw_btn = ci.bool_or("throw", false) catch { _ => false }
+    let bell_hit = ci.bool_or("bellContact", false) catch { _ => false }
+    let bounce_hit = ci.bool_or("bounceContact", false) catch { _ => false }
+
+    let has_ball = false
+    let ball_pos = Vec3.new(0.0f32, 0.38f32, 5.0f32)
+    let ball_vel = Vec3.ZERO
+    let ball_ang = Vec3.ZERO
+    let sound = ""
+    let rung_now = false
+
+    if air == 0u64 {
+        if throw_btn && charge < 60u64 {
+            charge += 1u64
+        } else if charge > 0u64 {
+            let power = 4.0f32 + charge.to_f32() * 0.12f32
+            has_ball = true
+            ball_pos = Vec3.new(0.0f32, 1.4f32, 5.0f32)
+            ball_vel = Vec3.new(0.0f32, power * 0.62f32, -power)
+            ball_ang = Vec3.new(-6.0f32, 0.0f32, 1.5f32)
+            attempts += 1u64
+            air = 1u64
+            charge = 0u64
+            hit = false
+            sound = "throw"
+        }
+    } else {
+        air += 1u64
+        if bell_hit && !hit {
+            hit = true
+            rung += 1u64
+            sound = "bell"
+            rung_now = true
+        } else if bounce_hit {
+            sound = "bounce"
+        }
+        if air > 90u64 {
+            air = 0u64
+            has_ball = true
+            ball_pos = Vec3.new(0.0f32, 0.38f32, 5.0f32)
+            ball_vel = Vec3.ZERO
+            ball_ang = Vec3.ZERO
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"air\":${air},\"charge\":${charge},\"attempts\":${attempts},\"rung\":${rung},\"hit\":${hit}},\"actors\":{")
+    if has_ball {
+        out.push_str("\"ball\":{\"translation\":[${ball_pos.x},${ball_pos.y},${ball_pos.z}],\"velocity\":[${ball_vel.x},${ball_vel.y},${ball_vel.z}],\"angularVelocity\":[${ball_ang.x},${ball_ang.y},${ball_ang.z}]}")
+    }
+    out.push_str("},\"events\":[")
+    if rung_now { out.push_str("{\"kind\":\"rung\",\"detail\":{\"after\":${air}}}") }
+    out.push_str("],\"sounds\":[")
+    if !sound.is_empty() { out.push_str("\"${sound}\"") }
+    out.push_str("],\"ui\":{\"rung\":${rung},\"attempts\":${attempts}}}")
+    .Ok(out.into_str_lossy())
+}

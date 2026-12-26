@@ -1,0 +1,1247 @@
+/// GeoGen-class Shallow-Water Virtual-Pipe Hydraulic Erosion (Mei, Decaudin & Hu 2007),
+/// Thermal/Talus Erosion & Rock Crumble, Hydrological Physical Mask Derivation
+/// (Holmgren MFD p=1.2 flow, TWI wetness, 8-ray horizon sky occlusion, p98 normalization),
+/// and bounded LRU modifier-prefix stage caching (`ErosionStageCache`).
+///
+/// 1:1 port of `plugins/terrain/src/erosion/{cpu.rs, masks.rs, mod.rs}` (`f51dca77f`),
+/// accelerated via `std.sync.SimPool.par_chunks_mut` (100% bit-exact across 1/2/4/8 threads!).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`).
+namespace pe_terrain
+
+pub const EROSION_GRAVITY: f32 = 9.81f32
+pub const EROSION_PIPE_HEIGHT: f32 = 0.5f32
+pub const EROSION_PIPE_DAMPING: f32 = 0.96f32
+pub const EROSION_VEL_WATER_REG: f32 = 0.015f32
+pub const EROSION_WATER_CAPACITY_HALF: f32 = 0.05f32
+pub const EROSION_MIN_SIN_ALPHA: f32 = 0.02f32
+pub const EROSION_BEDROCK_HARDNESS_MULT: f32 = 0.25f32
+pub const EROSION_STRATA_FREQ: f32 = 0.45f32
+pub const EROSION_EDGE_DRAIN_RATE: f32 = 0.5f32
+pub const EROSION_CRUMBLE_RELIEF: f32 = 0.35f32
+
+pub const DEFAULT_STAGE_CACHE_CAPACITY: u64 = 8u64
+
+priv const HOLMGREN_P: f64 = 1.2
+priv const HORIZON_MARCH_STEPS: u64 = 12u64
+priv const TWI_MIN_TAN_SLOPE: f32 = 0.03f32
+priv const EROSION_PAR_ROW_THRESHOLD: u64 = 16u64
+priv const EROSION_PAR_ROWS_PER_CHUNK: u64 = 4u64
+
+priv const COMPASS_8_DX: [i64; 8] = [-1i64, 1i64, 0i64, 0i64, -1i64, 1i64, -1i64, 1i64]
+priv const COMPASS_8_DZ: [i64; 8] = [0i64, 0i64, -1i64, 1i64, -1i64, -1i64, 1i64, 1i64]
+
+/// Summary statistics returned by hydraulic + thermal erosion passes.
+@derive(Eq, Show)
+pub struct ErosionStats {
+    pub backend: str
+    pub iterations: u32
+    pub total_eroded: f64
+    pub total_deposited: f64
+    pub total_talus_moved: f64
+    pub max_wear: f32
+    pub max_sediment: f32
+    pub max_talus: f32
+}
+
+pub fn ErosionStats.to_json(s: ErosionStats) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(8u64)
+    let vs = Vec.with_capacity<std.json.Value>(8u64)
+    jpush_kv(mut ks, mut vs, "backend", jstr(s.backend))
+    jpush_kv(mut ks, mut vs, "iterations", ju32(s.iterations))
+    jpush_kv(mut ks, mut vs, "totalEroded", jf64(s.total_eroded))
+    jpush_kv(mut ks, mut vs, "totalDeposited", jf64(s.total_deposited))
+    jpush_kv(mut ks, mut vs, "totalTalusMoved", jf64(s.total_talus_moved))
+    jpush_kv(mut ks, mut vs, "maxWear", jf32(s.max_wear))
+    jpush_kv(mut ks, mut vs, "maxSediment", jf32(s.max_sediment))
+    jpush_kv(mut ks, mut vs, "maxTalus", jf32(s.max_talus))
+    jobj(move ks, move vs)
+}
+
+/// CFL-stable shallow-water virtual-pipe timestep `dt` matching `cpu.rs::compute_stable_dt`.
+@deterministic
+@inline
+pub fn compute_stable_dt(step_x: f32, step_z: f32) -> f32 {
+    let min_step = pe_math.f32_max(pe_math.f32_min(step_x, step_z), 0.125f32)
+    pe_math.f32_clamp(0.05f32 * min_step, 0.01f32, 0.125f32)
+}
+
+/// Deterministic cell + iteration hash in `[0.0, 1.0)` matching `shaders.wgsl::hash_cell_iter`.
+@overflow(wrap)
+@deterministic
+@inline
+pub fn hash_cell_iter(gx: u32, gy: u32, seed: u32, iter: u32) -> f32 {
+    let h: u32 = seed * 0x9e37_79b9u32
+    h = mix32(h ^ (gx * 0x85eb_ca6bu32))
+    h = mix32(h ^ (gy * 0xc2b2_ae35u32))
+    h = mix32(h ^ (iter * 0x27d4_eb2fu32))
+    (h >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+@deterministic
+@inline
+priv fn screen_blend(base: f32, added: f32) -> f32 {
+    let a = pe_math.f32_clamp(base, 0.0f32, 1.0f32)
+    let b = pe_math.f32_clamp(added, 0.0f32, 1.0f32)
+    pe_math.f32_clamp(a + b - a * b, 0.0f32, 1.0f32)
+}
+
+priv fn evaluate_region_mask_grid(field: TerrainField, spec: TerrainSpec, region_id: Option<str>) -> Vec<f32> {
+    let len = field.len()
+    let .Some(rid) = region_id else { return Vec.filled<f32>(len, 1.0f32) }
+    let .Some(ri) = spec.region_index(rid) else { return Vec.filled<f32>(len, 0.0f32) }
+    let r = spec.regions[ri]
+    let mask = Vec.filled<f32>(len, 0.0f32)
+    for iz in 0u64..field.rows {
+        let row_off = iz * field.cols
+        for ix in 0u64..field.cols {
+            let p = field.cell_world_xz(ix, iz)
+            mask[row_off + ix] = region_mask(r, p[0u64], p[1u64])
+        }
+    }
+    mask
+}
+
+/// Per-cell thermal transfer packet (48 bytes) for bit-exact `SimPool` parallelization.
+@derive(Copy)
+priv struct ThermalCellOut {
+    pub total_out: f32
+    pub amt: [f32; 8]
+    pub dir_k: [u8; 8]
+    pub count: u8
+}
+
+priv fn ThermalCellOut.zero() -> ThermalCellOut {
+    ThermalCellOut { total_out: 0.0f32, amt: [0.0f32; 8], dir_k: [0u8; 8], count: 0u8 }
+}
+
+/// Evaluate an `ErosionModifier` deterministically on CPU with bit-exact `SimPool` acceleration.
+@deterministic
+pub fn apply_erosion_cpu(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    modifier: ErosionModifier,
+) -> ErosionStats {
+    let cols = field.cols
+    let rows = field.rows
+    let len = field.len()
+    if len == 0u64 || cols < 2u64 || rows < 2u64 {
+        return ErosionStats {
+            backend: "cpu", iterations: 0u32,
+            total_eroded: 0.0, total_deposited: 0.0, total_talus_moved: 0.0,
+            max_wear: 0.0f32, max_sediment: 0.0f32, max_talus: 0.0f32,
+        }
+    }
+
+    let step_x = pe_math.f32_max(field.step_x, 1.0e-3f32)
+    let step_z = pe_math.f32_max(field.step_z, 1.0e-3f32)
+    let min_step = pe_math.f32_min(step_x, step_z)
+    let cell_area = step_x * step_z
+    let dt = compute_stable_dt(step_x, step_z)
+    let min_y = field.bounds.min_y
+    let max_y = field.bounds.max_y
+    let mask = evaluate_region_mask_grid(field, spec, modifier.region_id)
+
+    let hyd = modifier.hydraulic
+    let thm = modifier.thermal
+
+    let water = Vec.filled<f32>(len, 0.0f32)
+    let sediment = Vec.filled<f32>(len, 0.0f32)
+    let sediment_next = Vec.filled<f32>(len, 0.0f32)
+    let flux = Vec.filled<[f32; 4]>(len, [0.0f32; 4])
+    let vel = Vec.filled<[f32; 2]>(len, [0.0f32; 2])
+    let delta_h = Vec.filled<f32>(len, 0.0f32)
+
+    let bedrock = Vec.with_capacity<f32>(len)
+    for i in 0u64..len { bedrock.push(field.heights[i] - hyd.bedrock_depth) }
+
+    let wear_acc = Vec.filled<f32>(len, 0.0f32)
+    let sediment_acc = Vec.filled<f32>(len, 0.0f32)
+    let talus_acc = Vec.filled<f32>(len, 0.0f32)
+    let flux_acc = Vec.filled<f32>(len, 0.0f32)
+
+    let pipe_x_coeff = dt * (EROSION_PIPE_HEIGHT * step_z) * EROSION_GRAVITY / step_x
+    let pipe_z_coeff = dt * (EROSION_PIPE_HEIGHT * step_x) * EROSION_GRAVITY / step_z
+    let max_vx = step_x / pe_math.f32_max(dt, 1.0e-4f32)
+    let max_vz = step_z / pe_math.f32_max(dt, 1.0e-4f32)
+    let max_step_dh = 0.5f32 * min_step
+    let evap_keep = pe_math.f32_clamp(1.0f32 - hyd.evaporation * dt, 0.0f32, 1.0f32)
+    let edge_keep = pe_math.f32_clamp(1.0f32 - EROSION_EDGE_DRAIN_RATE * dt, 0.0f32, 1.0f32)
+
+    let talus_max_slope = std.f32.tan(to_radians_f32(thm.talus_angle_deg))
+    let crumble_thresh_slope = std.f32.tan(to_radians_f32(thm.talus_angle_deg * 0.85f32))
+    let diag_dist = std.f32.sqrt(step_x * step_x + step_z * step_z)
+    let nbr_dists: [f32; 8] = [step_x, step_x, step_z, step_z, diag_dist, diag_dist, diag_dist, diag_dist]
+
+    let total_eroded: f64 = 0.0
+    let total_deposited: f64 = 0.0
+    let total_talus_moved: f64 = 0.0
+    let use_par = rows >= EROSION_PAR_ROW_THRESHOLD
+    let chunk_cells = EROSION_PAR_ROWS_PER_CHUNK * cols
+    let thm_buf = if thm.enabled && thm.rate > 0.0f32 && use_par {
+        Vec.filled<ThermalCellOut>(len, ThermalCellOut.zero())
+    } else {
+        Vec.new<ThermalCellOut>()
+    }
+
+    for iter in 0u32..modifier.iterations {
+        if hyd.enabled {
+            let rain_dt = hyd.rain_rate * dt
+
+            // Step 1: Add rainfall.
+            for i in 0u64..len { water[i] += rain_dt * mask[i] }
+
+            // Step 2: Update 4 outflow virtual pipes and scale by K <= 1.0.
+            let h_ro = field.heights.view_of()
+            let w_ro = water.view_of()
+            if use_par {
+                std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut flux.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
+                    let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
+                    let rcnt = dst.len() / cols
+                    for dz in 0u64..rcnt {
+                        let iz = z0 + dz
+                        let row_off = iz * cols
+                        for ix in 0u64..cols {
+                            let i = row_off + ix
+                            let di = dz * cols + ix
+                            let prev = dst[di]
+                            let w_self = w_ro[i]
+                            let head_self = h_ro[i] + w_self
+                            let f_l = if ix > 0u64 {
+                                pe_math.f32_max(prev[0u64] * EROSION_PIPE_DAMPING + pipe_x_coeff * (head_self - (h_ro[i - 1u64] + w_ro[i - 1u64])), 0.0f32)
+                            } else { 0.0f32 }
+                            let f_r = if ix + 1u64 < cols {
+                                pe_math.f32_max(prev[1u64] * EROSION_PIPE_DAMPING + pipe_x_coeff * (head_self - (h_ro[i + 1u64] + w_ro[i + 1u64])), 0.0f32)
+                            } else { 0.0f32 }
+                            let f_t = if iz > 0u64 {
+                                pe_math.f32_max(prev[2u64] * EROSION_PIPE_DAMPING + pipe_z_coeff * (head_self - (h_ro[i - cols] + w_ro[i - cols])), 0.0f32)
+                            } else { 0.0f32 }
+                            let f_b = if iz + 1u64 < rows {
+                                pe_math.f32_max(prev[3u64] * EROSION_PIPE_DAMPING + pipe_z_coeff * (head_self - (h_ro[i + cols] + w_ro[i + cols])), 0.0f32)
+                            } else { 0.0f32 }
+                            let sum_f = f_l + f_r + f_t + f_b
+                            let sc = if sum_f * dt > 1.0e-12f32 {
+                                pe_math.f32_min((w_self * cell_area) / (sum_f * dt), 1.0f32)
+                            } else { 1.0f32 }
+                            dst[di] = [f_l * sc, f_r * sc, f_t * sc, f_b * sc]
+                        }
+                    }
+                })
+            } else {
+                for iz in 0u64..rows {
+                    let row_off = iz * cols
+                    for ix in 0u64..cols {
+                        let i = row_off + ix
+                        let prev = flux[i]
+                        let w_self = w_ro[i]
+                        let head_self = h_ro[i] + w_self
+                        let f_l = if ix > 0u64 {
+                            pe_math.f32_max(prev[0u64] * EROSION_PIPE_DAMPING + pipe_x_coeff * (head_self - (h_ro[i - 1u64] + w_ro[i - 1u64])), 0.0f32)
+                        } else { 0.0f32 }
+                        let f_r = if ix + 1u64 < cols {
+                            pe_math.f32_max(prev[1u64] * EROSION_PIPE_DAMPING + pipe_x_coeff * (head_self - (h_ro[i + 1u64] + w_ro[i + 1u64])), 0.0f32)
+                        } else { 0.0f32 }
+                        let f_t = if iz > 0u64 {
+                            pe_math.f32_max(prev[2u64] * EROSION_PIPE_DAMPING + pipe_z_coeff * (head_self - (h_ro[i - cols] + w_ro[i - cols])), 0.0f32)
+                        } else { 0.0f32 }
+                        let f_b = if iz + 1u64 < rows {
+                            pe_math.f32_max(prev[3u64] * EROSION_PIPE_DAMPING + pipe_z_coeff * (head_self - (h_ro[i + cols] + w_ro[i + cols])), 0.0f32)
+                        } else { 0.0f32 }
+                        let sum_f = f_l + f_r + f_t + f_b
+                        let sc = if sum_f * dt > 1.0e-12f32 {
+                            pe_math.f32_min((w_self * cell_area) / (sum_f * dt), 1.0f32)
+                        } else { 1.0f32 }
+                        flux[i] = [f_l * sc, f_r * sc, f_t * sc, f_b * sc]
+                    }
+                }
+            }
+
+            // Step 3: Update water depth from net inflow - outflow, compute 2D velocity, accumulate flux.
+            let flux_ro = flux.view_of()
+            if use_par {
+                let w_step_out = Vec.filled<[f32; 4]>(len, [0.0f32; 4])
+                let w_old_ro = water.view_of()
+                std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut w_step_out.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
+                    let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
+                    let rcnt = dst.len() / cols
+                    for dz in 0u64..rcnt {
+                        let iz = z0 + dz
+                        let row_off = iz * cols
+                        for ix in 0u64..cols {
+                            let i = row_off + ix
+                            let w_old = w_old_ro[i]
+                            let fs = flux_ro[i]
+                            let f_out = fs[0u64] + fs[1u64] + fs[2u64] + fs[3u64]
+                            let in_l = if ix > 0u64 { flux_ro[i - 1u64][1u64] } else { 0.0f32 }
+                            let in_r = if ix + 1u64 < cols { flux_ro[i + 1u64][0u64] } else { 0.0f32 }
+                            let in_t = if iz > 0u64 { flux_ro[i - cols][3u64] } else { 0.0f32 }
+                            let in_b = if iz + 1u64 < rows { flux_ro[i + cols][2u64] } else { 0.0f32 }
+                            let f_in = in_l + in_r + in_t + in_b
+                            let w_new = pe_math.f32_max(w_old + dt * (f_in - f_out) / cell_area, 0.0f32)
+                            let avg_w = 0.5f32 * (w_old + w_new)
+                            let q_x = 0.5f32 * (in_l - fs[0u64] + fs[1u64] - in_r)
+                            let q_z = 0.5f32 * (in_t - fs[2u64] + fs[3u64] - in_b)
+                            let vx = pe_math.f32_clamp(q_x / (step_z * (avg_w + EROSION_VEL_WATER_REG)), -max_vx, max_vx)
+                            let vz = pe_math.f32_clamp(q_z / (step_x * (avg_w + EROSION_VEL_WATER_REG)), -max_vz, max_vz)
+                            dst[dz * cols + ix] = [w_new, vx, vz, f_out * 0.25f32]
+                        }
+                    }
+                })
+                for i in 0u64..len {
+                    let r = w_step_out[i]
+                    water[i] = r[0u64]
+                    vel[i] = [r[1u64], r[2u64]]
+                    flux_acc[i] += r[3u64]
+                }
+            } else {
+                for iz in 0u64..rows {
+                    let row_off = iz * cols
+                    for ix in 0u64..cols {
+                        let i = row_off + ix
+                        let w_old = water[i]
+                        let fs = flux_ro[i]
+                        let f_out = fs[0u64] + fs[1u64] + fs[2u64] + fs[3u64]
+                        let in_l = if ix > 0u64 { flux_ro[i - 1u64][1u64] } else { 0.0f32 }
+                        let in_r = if ix + 1u64 < cols { flux_ro[i + 1u64][0u64] } else { 0.0f32 }
+                        let in_t = if iz > 0u64 { flux_ro[i - cols][3u64] } else { 0.0f32 }
+                        let in_b = if iz + 1u64 < rows { flux_ro[i + cols][2u64] } else { 0.0f32 }
+                        let f_in = in_l + in_r + in_t + in_b
+                        let w_new = pe_math.f32_max(w_old + dt * (f_in - f_out) / cell_area, 0.0f32)
+                        water[i] = w_new
+                        let avg_w = 0.5f32 * (w_old + w_new)
+                        let q_x = 0.5f32 * (in_l - fs[0u64] + fs[1u64] - in_r)
+                        let q_z = 0.5f32 * (in_t - fs[2u64] + fs[3u64] - in_b)
+                        vel[i] = [
+                            pe_math.f32_clamp(q_x / (step_z * (avg_w + EROSION_VEL_WATER_REG)), -max_vx, max_vx),
+                            pe_math.f32_clamp(q_z / (step_x * (avg_w + EROSION_VEL_WATER_REG)), -max_vz, max_vz),
+                        ]
+                        flux_acc[i] += f_out * 0.25f32
+                    }
+                }
+            }
+
+            // Step 4: Slope-capacity erosion & deposition (buffered into `delta_h`).
+            let h_ro4 = field.heights.view_of()
+            let w_ro4 = water.view_of()
+            let v_ro4 = vel.view_of()
+            let s_ro4 = sediment.view_of()
+            let b_ro4 = bedrock.view_of()
+            let m_ro4 = mask.view_of()
+            if use_par {
+                std.sync.SimPool.par_chunks_mut<f32>(mut delta_h.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
+                    let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
+                    let rcnt = dst.len() / cols
+                    for dz in 0u64..rcnt {
+                        let iz = z0 + dz
+                        let row_off = iz * cols
+                        let z_prev = if iz > 0u64 { iz - 1u64 } else { 0u64 }
+                        let z_next = min_u64(iz + 1u64, rows - 1u64)
+                        for ix in 0u64..cols {
+                            let i = row_off + ix
+                            let m = m_ro4[i]
+                            if m <= 0.0f32 {
+                                dst[dz * cols + ix] = 0.0f32
+                                continue
+                            }
+                            let h = h_ro4[i]
+                            let x_prev = if ix > 0u64 { ix - 1u64 } else { 0u64 }
+                            let x_next = min_u64(ix + 1u64, cols - 1u64)
+                            let dh_dx = if ix == 0u64 {
+                                (h_ro4[row_off + x_next] - h) / step_x
+                            } else if ix + 1u64 == cols {
+                                (h - h_ro4[row_off + x_prev]) / step_x
+                            } else {
+                                (h_ro4[row_off + x_next] - h_ro4[row_off + x_prev]) / (2.0f32 * step_x)
+                            }
+                            let dh_dz = if iz == 0u64 {
+                                (h_ro4[z_next * cols + ix] - h) / step_z
+                            } else if iz + 1u64 == rows {
+                                (h - h_ro4[z_prev * cols + ix]) / step_z
+                            } else {
+                                (h_ro4[z_next * cols + ix] - h_ro4[z_prev * cols + ix]) / (2.0f32 * step_z)
+                            }
+                            let grad_sq = dh_dx * dh_dx + dh_dz * dh_dz
+                            let sin_alpha = pe_math.f32_max(std.f32.sqrt(grad_sq / (1.0f32 + grad_sq)), EROSION_MIN_SIN_ALPHA)
+                            let vv = v_ro4[i]
+                            let speed = std.f32.sqrt(vv[0u64] * vv[0u64] + vv[1u64] * vv[1u64])
+                            let wi = w_ro4[i]
+                            let water_factor = pe_math.f32_clamp(wi / (wi + EROSION_WATER_CAPACITY_HALF), 0.0f32, 1.0f32)
+                            let capacity = hyd.sediment_capacity * sin_alpha * speed * water_factor
+                            let sed = s_ro4[i]
+                            if capacity > sed {
+                                let resistance = if hyd.strata_strength > 0.0f32 {
+                                    1.0f32 + hyd.strata_strength * (0.5f32 + 0.5f32 * std.f32.sin(h * EROSION_STRATA_FREQ))
+                                } else { 1.0f32 }
+                                let hardness_mult = if h < b_ro4[i] { EROSION_BEDROCK_HARDNESS_MULT } else { 1.0f32 }
+                                let raw_erode = (hyd.erosion_rate * hardness_mult / resistance) * (capacity - sed) * m * dt
+                                let max_erode = pe_math.f32_min(pe_math.f32_max(h - min_y, 0.0f32), max_step_dh)
+                                dst[dz * cols + ix] = -pe_math.f32_clamp(raw_erode, 0.0f32, max_erode)
+                            } else {
+                                let raw_dep = hyd.deposition_rate * (sed - capacity) * m * dt
+                                let max_dep = pe_math.f32_min(pe_math.f32_min(sed, pe_math.f32_max(max_y - h, 0.0f32)), max_step_dh)
+                                dst[dz * cols + ix] = pe_math.f32_clamp(raw_dep, 0.0f32, max_dep)
+                            }
+                        }
+                    }
+                })
+                // Deterministic reduction in exact row-major index order!
+                for i in 0u64..len {
+                    let dh = delta_h[i]
+                    if dh < 0.0f32 {
+                        let erode = -dh
+                        sediment[i] += erode
+                        wear_acc[i] += erode
+                        total_eroded += erode.to_f64() * cell_area.to_f64()
+                    } else if dh > 0.0f32 {
+                        sediment[i] -= dh
+                        sediment_acc[i] += dh
+                        total_deposited += dh.to_f64() * cell_area.to_f64()
+                    }
+                }
+            } else {
+                for i in 0u64..len { delta_h[i] = 0.0f32 }
+                for iz in 0u64..rows {
+                    let row_off = iz * cols
+                    let z_prev = if iz > 0u64 { iz - 1u64 } else { 0u64 }
+                    let z_next = min_u64(iz + 1u64, rows - 1u64)
+                    for ix in 0u64..cols {
+                        let i = row_off + ix
+                        let m = m_ro4[i]
+                        if m <= 0.0f32 { continue }
+                        let h = h_ro4[i]
+                        let x_prev = if ix > 0u64 { ix - 1u64 } else { 0u64 }
+                        let x_next = min_u64(ix + 1u64, cols - 1u64)
+                        let dh_dx = if ix == 0u64 {
+                            (h_ro4[row_off + x_next] - h) / step_x
+                        } else if ix + 1u64 == cols {
+                            (h - h_ro4[row_off + x_prev]) / step_x
+                        } else {
+                            (h_ro4[row_off + x_next] - h_ro4[row_off + x_prev]) / (2.0f32 * step_x)
+                        }
+                        let dh_dz = if iz == 0u64 {
+                            (h_ro4[z_next * cols + ix] - h) / step_z
+                        } else if iz + 1u64 == rows {
+                            (h - h_ro4[z_prev * cols + ix]) / step_z
+                        } else {
+                            (h_ro4[z_next * cols + ix] - h_ro4[z_prev * cols + ix]) / (2.0f32 * step_z)
+                        }
+                        let grad_sq = dh_dx * dh_dx + dh_dz * dh_dz
+                        let sin_alpha = pe_math.f32_max(std.f32.sqrt(grad_sq / (1.0f32 + grad_sq)), EROSION_MIN_SIN_ALPHA)
+                        let vv = v_ro4[i]
+                        let speed = std.f32.sqrt(vv[0u64] * vv[0u64] + vv[1u64] * vv[1u64])
+                        let wi = w_ro4[i]
+                        let water_factor = pe_math.f32_clamp(wi / (wi + EROSION_WATER_CAPACITY_HALF), 0.0f32, 1.0f32)
+                        let capacity = hyd.sediment_capacity * sin_alpha * speed * water_factor
+                        let sed = sediment[i]
+                        if capacity > sed {
+                            let resistance = if hyd.strata_strength > 0.0f32 {
+                                1.0f32 + hyd.strata_strength * (0.5f32 + 0.5f32 * std.f32.sin(h * EROSION_STRATA_FREQ))
+                            } else { 1.0f32 }
+                            let hardness_mult = if h < b_ro4[i] { EROSION_BEDROCK_HARDNESS_MULT } else { 1.0f32 }
+                            let raw_erode = (hyd.erosion_rate * hardness_mult / resistance) * (capacity - sed) * m * dt
+                            let max_erode = pe_math.f32_min(pe_math.f32_max(h - min_y, 0.0f32), max_step_dh)
+                            let erode = pe_math.f32_clamp(raw_erode, 0.0f32, max_erode)
+                            delta_h[i] = -erode
+                            sediment[i] = sed + erode
+                            wear_acc[i] += erode
+                            total_eroded += erode.to_f64() * cell_area.to_f64()
+                        } else {
+                            let raw_dep = hyd.deposition_rate * (sed - capacity) * m * dt
+                            let max_dep = pe_math.f32_min(pe_math.f32_min(sed, pe_math.f32_max(max_y - h, 0.0f32)), max_step_dh)
+                            let deposit = pe_math.f32_clamp(raw_dep, 0.0f32, max_dep)
+                            delta_h[i] = deposit
+                            sediment[i] = sed - deposit
+                            sediment_acc[i] += deposit
+                            total_deposited += deposit.to_f64() * cell_area.to_f64()
+                        }
+                    }
+                }
+            }
+
+            // Step 5 & 6: Apply hydraulic delta_h, semi-Lagrangian sediment advection, evaporation + border drain.
+            for i in 0u64..len {
+                field.heights[i] = pe_math.f32_clamp(field.heights[i] + delta_h[i], min_y, max_y)
+            }
+            let max_fx = (cols - 1u64).to_f32()
+            let max_fz = (rows - 1u64).to_f32()
+            let sed_ro = sediment.view_of()
+            let vel_ro5 = vel.view_of()
+            if use_par {
+                let w_ro5 = water.view_of()
+                let adv_out = Vec.filled<[f32; 2]>(len, [0.0f32; 2])
+                std.sync.SimPool.par_chunks_mut<[f32; 2]>(mut adv_out.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
+                    let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
+                    let rcnt = dst.len() / cols
+                    for dz in 0u64..rcnt {
+                        let iz = z0 + dz
+                        let row_off = iz * cols
+                        let is_z_border = iz == 0u64 || iz + 1u64 == rows
+                        for ix in 0u64..cols {
+                            let i = row_off + ix
+                            let vv = vel_ro5[i]
+                            let sx = pe_math.f32_clamp(ix.to_f32() - vv[0u64] * dt / step_x, 0.0f32, max_fx)
+                            let sz = pe_math.f32_clamp(iz.to_f32() - vv[1u64] * dt / step_z, 0.0f32, max_fz)
+                            let x0 = min_u64(std.f32.floor(sx).to_u64(), cols - 1u64)
+                            let z0s = min_u64(std.f32.floor(sz).to_u64(), rows - 1u64)
+                            let x1 = min_u64(x0 + 1u64, cols - 1u64)
+                            let z1s = min_u64(z0s + 1u64, rows - 1u64)
+                            let tx = pe_math.f32_clamp(sx - x0.to_f32(), 0.0f32, 1.0f32)
+                            let tz = pe_math.f32_clamp(sz - z0s.to_f32(), 0.0f32, 1.0f32)
+                            let adv = pe_math.f32_max(
+                                bilerp_f32(sed_ro[z0s * cols + x0], sed_ro[z0s * cols + x1], sed_ro[z1s * cols + x0], sed_ro[z1s * cols + x1], tx, tz),
+                                0.0f32,
+                            )
+                            let w_after = w_ro5[i] * evap_keep
+                            if is_z_border || ix == 0u64 || ix + 1u64 == cols {
+                                w_after *= edge_keep
+                                adv *= edge_keep
+                            }
+                            dst[dz * cols + ix] = [w_after, adv]
+                        }
+                    }
+                })
+                for i in 0u64..len {
+                    water[i] = adv_out[i][0u64]
+                    sediment_next[i] = adv_out[i][1u64]
+                }
+            } else {
+                for iz in 0u64..rows {
+                    let row_off = iz * cols
+                    let is_z_border = iz == 0u64 || iz + 1u64 == rows
+                    for ix in 0u64..cols {
+                        let i = row_off + ix
+                        let vv = vel_ro5[i]
+                        let sx = pe_math.f32_clamp(ix.to_f32() - vv[0u64] * dt / step_x, 0.0f32, max_fx)
+                        let sz = pe_math.f32_clamp(iz.to_f32() - vv[1u64] * dt / step_z, 0.0f32, max_fz)
+                        let x0 = min_u64(std.f32.floor(sx).to_u64(), cols - 1u64)
+                        let z0s = min_u64(std.f32.floor(sz).to_u64(), rows - 1u64)
+                        let x1 = min_u64(x0 + 1u64, cols - 1u64)
+                        let z1s = min_u64(z0s + 1u64, rows - 1u64)
+                        let tx = pe_math.f32_clamp(sx - x0.to_f32(), 0.0f32, 1.0f32)
+                        let tz = pe_math.f32_clamp(sz - z0s.to_f32(), 0.0f32, 1.0f32)
+                        let adv = pe_math.f32_max(
+                            bilerp_f32(sed_ro[z0s * cols + x0], sed_ro[z0s * cols + x1], sed_ro[z1s * cols + x0], sed_ro[z1s * cols + x1], tx, tz),
+                            0.0f32,
+                        )
+                        let w_after = water[i] * evap_keep
+                        if is_z_border || ix == 0u64 || ix + 1u64 == cols {
+                            w_after *= edge_keep
+                            adv *= edge_keep
+                        }
+                        water[i] = w_after
+                        sediment_next[i] = adv
+                    }
+                }
+            }
+            for i in 0u64..len { sediment[i] = sediment_next[i] }
+        }
+
+        // Thermal / Talus erosion & rock crumble (double-buffered, symmetric).
+        if thm.enabled && thm.rate > 0.0f32 {
+            for i in 0u64..len { delta_h[i] = 0.0f32 }
+            let cols_i = cols.to_i64()
+            let rows_i = rows.to_i64()
+            let h_ro_t = field.heights.view_of()
+            let m_ro_t = mask.view_of()
+            let seed_val = spec.seed
+
+            if use_par {
+                std.sync.SimPool.par_chunks_mut<ThermalCellOut>(mut thm_buf.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
+                    let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
+                    let rcnt = dst.len() / cols
+                    for dz in 0u64..rcnt {
+                        let iz = z0 + dz
+                        let iz_i = iz.to_i64()
+                        let row_off = iz * cols
+                        for ix in 0u64..cols {
+                            let i = row_off + ix
+                            let mask_i = m_ro_t[i]
+                            if mask_i <= 0.0f32 {
+                                dst[dz * cols + ix] = ThermalCellOut.zero()
+                                continue
+                            }
+                            let ix_i = ix.to_i64()
+                            let h_i = h_ro_t[i]
+                            let eff_slope = if thm.crumble > 0.0f32 {
+                                let steepest: f32 = 0.0f32
+                                for k in 0u64..8u64 {
+                                    let nx = ix_i + COMPASS_8_DX[k]
+                                    let nz = iz_i + COMPASS_8_DZ[k]
+                                    if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                                        let n_idx = nz.to_u64() * cols + nx.to_u64()
+                                        let s = (h_i - h_ro_t[n_idx]) / nbr_dists[k]
+                                        if s > steepest { steepest = s }
+                                    }
+                                }
+                                if steepest > crumble_thresh_slope {
+                                    let rnd = hash_cell_iter(ix.to_u32(), iz.to_u32(), seed_val, iter)
+                                    let destab = pe_math.f32_clamp(thm.crumble * EROSION_CRUMBLE_RELIEF * rnd, 0.0f32, 0.5f32)
+                                    talus_max_slope * (1.0f32 - destab)
+                                } else { talus_max_slope }
+                            } else { talus_max_slope }
+
+                            let excess: [f32; 8] = [0.0f32; 8]
+                            let nbr_k: [u8; 8] = [0u8; 8]
+                            let count: u64 = 0u64
+                            let sum_excess: f32 = 0.0f32
+                            let max_excess: f32 = 0.0f32
+                            for k in 0u64..8u64 {
+                                let nx = ix_i + COMPASS_8_DX[k]
+                                let nz = iz_i + COMPASS_8_DZ[k]
+                                if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                                    let n_idx = nz.to_u64() * cols + nx.to_u64()
+                                    let pair_mask = pe_math.f32_min(mask_i, m_ro_t[n_idx])
+                                    if pair_mask > 0.0f32 {
+                                        let raw_ex = h_i - h_ro_t[n_idx] - eff_slope * nbr_dists[k]
+                                        if raw_ex > 0.0f32 {
+                                            let ex = raw_ex * pair_mask
+                                            excess[count] = ex
+                                            nbr_k[count] = k.to_u8()
+                                            sum_excess += ex
+                                            if ex > max_excess { max_excess = ex }
+                                            count += 1u64
+                                        }
+                                    }
+                                }
+                            }
+                            let rec = ThermalCellOut.zero()
+                            if count > 0u64 && sum_excess > 1.0e-12f32 {
+                                let total_out = thm.rate * 0.5f32 * max_excess
+                                let inv_sum = 1.0f32 / sum_excess
+                                rec.total_out = total_out
+                                rec.count = count.to_u8()
+                                for j in 0u64..count {
+                                    rec.dir_k[j] = nbr_k[j]
+                                    rec.amt[j] = total_out * (excess[j] * inv_sum)
+                                }
+                            }
+                            dst[dz * cols + ix] = rec
+                        }
+                    }
+                })
+                for iz in 0u64..rows {
+                    let iz_i = iz.to_i64()
+                    let row_off = iz * cols
+                    for ix in 0u64..cols {
+                        let i = row_off + ix
+                        let rec = thm_buf[i]
+                        if rec.count > 0u8 {
+                            let ix_i = ix.to_i64()
+                            delta_h[i] -= rec.total_out
+                            let cnt = rec.count.to_u64()
+                            for j in 0u64..cnt {
+                                let k = rec.dir_k[j].to_u64()
+                                let nx = (ix_i + COMPASS_8_DX[k]).to_u64()
+                                let nz = (iz_i + COMPASS_8_DZ[k]).to_u64()
+                                let d = nz * cols + nx
+                                let tr = rec.amt[j]
+                                delta_h[d] += tr
+                                talus_acc[d] += tr
+                            }
+                            total_talus_moved += rec.total_out.to_f64() * cell_area.to_f64()
+                        }
+                    }
+                }
+            } else {
+                for iz in 0u64..rows {
+                    let iz_i = iz.to_i64()
+                    let row_off = iz * cols
+                    for ix in 0u64..cols {
+                        let i = row_off + ix
+                        let mask_i = m_ro_t[i]
+                        if mask_i <= 0.0f32 { continue }
+                        let ix_i = ix.to_i64()
+                        let h_i = h_ro_t[i]
+                        let eff_slope = if thm.crumble > 0.0f32 {
+                            let steepest: f32 = 0.0f32
+                            for k in 0u64..8u64 {
+                                let nx = ix_i + COMPASS_8_DX[k]
+                                let nz = iz_i + COMPASS_8_DZ[k]
+                                if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                                    let n_idx = nz.to_u64() * cols + nx.to_u64()
+                                    let s = (h_i - h_ro_t[n_idx]) / nbr_dists[k]
+                                    if s > steepest { steepest = s }
+                                }
+                            }
+                            if steepest > crumble_thresh_slope {
+                                let rnd = hash_cell_iter(ix.to_u32(), iz.to_u32(), seed_val, iter)
+                                let destab = pe_math.f32_clamp(thm.crumble * EROSION_CRUMBLE_RELIEF * rnd, 0.0f32, 0.5f32)
+                                talus_max_slope * (1.0f32 - destab)
+                            } else { talus_max_slope }
+                        } else { talus_max_slope }
+
+                        let excess: [f32; 8] = [0.0f32; 8]
+                        let nbr_idx: [u64; 8] = [0u64; 8]
+                        let count: u64 = 0u64
+                        let sum_excess: f32 = 0.0f32
+                        let max_excess: f32 = 0.0f32
+                        for k in 0u64..8u64 {
+                            let nx = ix_i + COMPASS_8_DX[k]
+                            let nz = iz_i + COMPASS_8_DZ[k]
+                            if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                                let n_idx = nz.to_u64() * cols + nx.to_u64()
+                                let pair_mask = pe_math.f32_min(mask_i, m_ro_t[n_idx])
+                                if pair_mask > 0.0f32 {
+                                    let raw_ex = h_i - h_ro_t[n_idx] - eff_slope * nbr_dists[k]
+                                    if raw_ex > 0.0f32 {
+                                        let ex = raw_ex * pair_mask
+                                        excess[count] = ex
+                                        nbr_idx[count] = n_idx
+                                        sum_excess += ex
+                                        if ex > max_excess { max_excess = ex }
+                                        count += 1u64
+                                    }
+                                }
+                            }
+                        }
+                        if count > 0u64 && sum_excess > 1.0e-12f32 {
+                            let total_out = thm.rate * 0.5f32 * max_excess
+                            delta_h[i] -= total_out
+                            let inv_sum = 1.0f32 / sum_excess
+                            for j in 0u64..count {
+                                let transfer = total_out * (excess[j] * inv_sum)
+                                let d = nbr_idx[j]
+                                delta_h[d] += transfer
+                                talus_acc[d] += transfer
+                            }
+                            total_talus_moved += total_out.to_f64() * cell_area.to_f64()
+                        }
+                    }
+                }
+            }
+            for i in 0u64..len {
+                field.heights[i] = pe_math.f32_clamp(field.heights[i] + delta_h[i], min_y, max_y)
+            }
+        }
+    }
+
+    for i in 0u64..len { field.heights[i] = pe_math.f32_clamp(field.heights[i], min_y, max_y) }
+
+    normalize_mask_percentile(mut wear_acc.items.slice_mut(0u64, len))
+    normalize_mask_percentile(mut sediment_acc.items.slice_mut(0u64, len))
+    normalize_mask_percentile(mut talus_acc.items.slice_mut(0u64, len))
+
+    for i in 0u64..len {
+        field.wear[i] = screen_blend(field.wear[i], wear_acc[i])
+        field.sediment[i] = screen_blend(field.sediment[i], sediment_acc[i])
+        field.talus[i] = screen_blend(field.talus[i], talus_acc[i])
+    }
+
+    field.recompute_derivatives()
+    let flux_opt: Option<[f32]> = if hyd.enabled { .Some(flux_acc.view_of()) } else { .None }
+    derive_physical_masks(mut field, flux_opt)
+
+    let max_wear: f32 = 0.0f32
+    let max_sediment: f32 = 0.0f32
+    let max_talus: f32 = 0.0f32
+    for i in 0u64..len {
+        max_wear = pe_math.f32_max(max_wear, field.wear[i])
+        max_sediment = pe_math.f32_max(max_sediment, field.sediment[i])
+        max_talus = pe_math.f32_max(max_talus, field.talus[i])
+    }
+
+    ErosionStats {
+        backend: "cpu"
+        iterations: modifier.iterations
+        total_eroded
+        total_deposited
+        total_talus_moved
+        max_wear
+        max_sediment
+        max_talus
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hydrological & Physical Mask Derivation (`erosion/masks.rs`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn derive_physical_masks(mut field: TerrainField, hydraulic_flux: Option<[f32]>) {
+    let len = field.len()
+    if len == 0u64 || field.cols < 2u64 || field.rows < 2u64 { return }
+
+    let mfd_accum = compute_mfd_accumulation(field)
+
+    let flux_norm = Vec.new<f32>()
+    let has_flux: bool = false
+    if hydraulic_flux is .Some(f_slice) && f_slice.len() == len {
+        flux_norm = normalize_flux_log(f_slice)
+        for i in 0u64..len {
+            if flux_norm[i] > 1.0e-6f32 { has_flux = true; break }
+        }
+    }
+
+    let mfd_log = Vec.with_capacity<f32>(len)
+    for i in 0u64..len {
+        mfd_log.push(std.f32.ln(pe_math.f32_max(mfd_accum[i].to_f32(), 1.0f32)))
+    }
+    let flow_scale = percentile_positive(mfd_log.view_of(), 0.99)
+    for i in 0u64..len {
+        let mfd_n = if flow_scale > 1.0e-6f32 {
+            pe_math.f32_clamp(mfd_log[i] / flow_scale, 0.0f32, 1.0f32)
+        } else { 0.0f32 }
+        field.flow[i] = if has_flux {
+            pe_math.f32_clamp(0.65f32 * mfd_n + 0.35f32 * flux_norm[i], 0.0f32, 1.0f32)
+        } else { mfd_n }
+    }
+
+    let cell_area = pe_math.f32_max(field.step_x * field.step_z, 1.0e-4f32)
+    let twi_raw = Vec.with_capacity<f32>(len)
+    for i in 0u64..len {
+        let slope_rad = to_radians_f32(pe_math.f32_clamp(field.slope_deg[i], 0.0f32, 89.0f32))
+        let tan_slope = pe_math.f32_max(std.f32.tan(slope_rad), TWI_MIN_TAN_SLOPE)
+        let accum_area = pe_math.f32_max(mfd_accum[i].to_f32(), 1.0f32) * cell_area
+        twi_raw.push(std.f32.ln((1.0f32 + accum_area) / tan_slope))
+    }
+    let (twi_lo, twi_hi) = percentile_range(twi_raw.view_of(), 0.02, 0.98)
+    let twi_span = twi_hi - twi_lo
+    for i in 0u64..len {
+        let twi_n = if twi_span > 1.0e-4f32 {
+            pe_math.f32_clamp((twi_raw[i] - twi_lo) / twi_span, 0.0f32, 1.0f32)
+        } else { 0.0f32 }
+        field.wetness[i] = if has_flux {
+            pe_math.f32_clamp(0.70f32 * twi_n + 0.30f32 * flux_norm[i], 0.0f32, 1.0f32)
+        } else { twi_n }
+    }
+
+    compute_horizon_sky_occlusion(mut field)
+
+    normalize_mask_percentile(mut field.wear.items.slice_mut(0u64, len))
+    normalize_mask_percentile(mut field.sediment.items.slice_mut(0u64, len))
+    normalize_mask_percentile(mut field.talus.items.slice_mut(0u64, len))
+}
+
+@deterministic
+pub fn normalize_mask_percentile(mut values: [f32]) {
+    let n = values.len()
+    if n == 0u64 { return }
+    let max_val: f32 = 0.0f32
+    for i in 0u64..n {
+        let v = values[i]
+        if !std.f32.is_finite(v) || v <= 0.0f32 {
+            values[i] = 0.0f32
+        } else if v > max_val {
+            max_val = v
+        }
+    }
+    if max_val <= 1.0e-7f32 {
+        for i in 0u64..n { values[i] = 0.0f32 }
+        return
+    }
+    let noise_floor = pe_math.f32_max(max_val * 1.0e-5f32, 1.0e-7f32)
+    let active = Vec.new<f32>()
+    for i in 0u64..n {
+        if values[i] <= noise_floor {
+            values[i] = 0.0f32
+        } else {
+            active.push(values[i])
+        }
+    }
+    if active.is_empty() {
+        for i in 0u64..n { values[i] = 0.0f32 }
+        return
+    }
+    sort_f32_total(mut active)
+    let pos = std.f64.floor((active.len() - 1u64).to_f64() * 0.98).to_u64()
+    let p98 = active[min_u64(pos, active.len() - 1u64)]
+    if p98 <= 1.0e-7f32 {
+        for i in 0u64..n { values[i] = 0.0f32 }
+        return
+    }
+    if std.f32.abs(p98 - 1.0f32) <= 1.0e-6f32 && max_val <= 1.0f32 { return }
+    let inv = 1.0f32 / p98
+    for i in 0u64..n {
+        if values[i] > 0.0f32 {
+            values[i] = pe_math.f32_clamp(values[i] * inv, 0.0f32, 1.0f32)
+        }
+    }
+}
+
+@deterministic
+priv fn compute_mfd_accumulation(field: TerrainField) -> Vec<f64> {
+    let cols = field.cols
+    let rows = field.rows
+    let len = cols * rows
+    let order = Vec.with_capacity<u64>(len)
+    for i in 0u64..len { order.push(i) }
+    sort_indices_by_height_desc(mut order, field.heights.view_of())
+
+    let sx = pe_math.f32_max(field.step_x, 1.0e-4f32).to_f64()
+    let sz = pe_math.f32_max(field.step_z, 1.0e-4f32).to_f64()
+    let s_diag = std.f64.sqrt(sx * sx + sz * sz)
+    let dists: [f64; 8] = [sx, sx, sz, sz, s_diag, s_diag, s_diag, s_diag]
+
+    let accum = Vec.filled<f64>(len, 1.0)
+    let cols_i = cols.to_i64()
+    let rows_i = rows.to_i64()
+
+    for oi in 0u64..len {
+        let idx = order[oi]
+        let ix = (idx % cols).to_i64()
+        let iz = (idx / cols).to_i64()
+        let h = field.heights[idx].to_f64()
+
+        let nbr_idx: [u64; 8] = [0u64; 8]
+        let nbr_w: [f64; 8] = [0.0; 8]
+        let count: u64 = 0u64
+        let sum_w: f64 = 0.0
+
+        for k in 0u64..8u64 {
+            let nx = ix + COMPASS_8_DX[k]
+            let nz = iz + COMPASS_8_DZ[k]
+            if nx >= 0i64 && nx < cols_i && nz >= 0i64 && nz < rows_i {
+                let n_idx = nz.to_u64() * cols + nx.to_u64()
+                let dh = h - field.heights[n_idx].to_f64()
+                if dh > 0.0 {
+                    let slope = dh / dists[k]
+                    let w = std.f64.pow(slope, HOLMGREN_P)
+                    if w > 0.0 {
+                        nbr_idx[count] = n_idx
+                        nbr_w[count] = w
+                        sum_w += w
+                        count += 1u64
+                    }
+                }
+            }
+        }
+        if count > 0u64 && sum_w > 0.0 {
+            let flow = accum[idx]
+            let inv_sum = 1.0 / sum_w
+            for j in 0u64..count {
+                accum[nbr_idx[j]] += flow * (nbr_w[j] * inv_sum)
+            }
+        }
+    }
+    accum
+}
+
+@deterministic
+priv fn compute_horizon_sky_occlusion(mut field: TerrainField) {
+    let cols = field.cols
+    let rows = field.rows
+    let len = cols * rows
+    let cols_i = cols.to_i64()
+    let rows_i = rows.to_i64()
+    let sx = pe_math.f32_max(field.step_x, 1.0e-4f32)
+    let sz = pe_math.f32_max(field.step_z, 1.0e-4f32)
+    let s_diag = std.f32.sqrt(sx * sx + sz * sz)
+    let dir_step: [f32; 8] = [sx, sx, sz, sz, s_diag, s_diag, s_diag, s_diag]
+    let h_ro = field.heights.view_of()
+
+    if rows >= EROSION_PAR_ROW_THRESHOLD {
+        let chunk_cells = EROSION_PAR_ROWS_PER_CHUNK * cols
+        std.sync.SimPool.par_chunks_mut<f32>(mut field.sky_occlusion.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
+            let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
+            let rcnt = dst.len() / cols
+            for dz in 0u64..rcnt {
+                let iz = z0 + dz
+                let iz_i = iz.to_i64()
+                let row_off = iz * cols
+                for ix in 0u64..cols {
+                    let ix_i = ix.to_i64()
+                    let h0 = h_ro[row_off + ix]
+                    let sum_sin: f32 = 0.0f32
+                    for k in 0u64..8u64 {
+                        let d_step = dir_step[k]
+                        let dx = COMPASS_8_DX[k]
+                        let dz_k = COMPASS_8_DZ[k]
+                        let max_sin: f32 = 0.0f32
+                        for step_n in 1u64..(HORIZON_MARCH_STEPS + 1u64) {
+                            let s_i = step_n.to_i64()
+                            let nx = ix_i + dx * s_i
+                            let nz = iz_i + dz_k * s_i
+                            if nx < 0i64 || nx >= cols_i || nz < 0i64 || nz >= rows_i { break }
+                            let dh = h_ro[nz.to_u64() * cols + nx.to_u64()] - h0
+                            if dh > 0.0f32 {
+                                let dist = d_step * step_n.to_f32()
+                                let sin_theta = dh / std.f32.sqrt(dh * dh + dist * dist)
+                                if sin_theta > max_sin { max_sin = sin_theta }
+                            }
+                        }
+                        sum_sin += max_sin
+                    }
+                    dst[dz * cols + ix] = pe_math.f32_clamp(1.0f32 - sum_sin * 0.125f32, 0.0f32, 1.0f32)
+                }
+            }
+        })
+        return
+    }
+
+    for iz in 0u64..rows {
+        let iz_i = iz.to_i64()
+        let row_off = iz * cols
+        for ix in 0u64..cols {
+            let ix_i = ix.to_i64()
+            let idx = row_off + ix
+            let h0 = h_ro[idx]
+            let sum_sin: f32 = 0.0f32
+            for k in 0u64..8u64 {
+                let d_step = dir_step[k]
+                let dx = COMPASS_8_DX[k]
+                let dz_k = COMPASS_8_DZ[k]
+                let max_sin: f32 = 0.0f32
+                for step_n in 1u64..(HORIZON_MARCH_STEPS + 1u64) {
+                    let s_i = step_n.to_i64()
+                    let nx = ix_i + dx * s_i
+                    let nz = iz_i + dz_k * s_i
+                    if nx < 0i64 || nx >= cols_i || nz < 0i64 || nz >= rows_i { break }
+                    let dh = h_ro[nz.to_u64() * cols + nx.to_u64()] - h0
+                    if dh > 0.0f32 {
+                        let dist = d_step * step_n.to_f32()
+                        let sin_theta = dh / std.f32.sqrt(dh * dh + dist * dist)
+                        if sin_theta > max_sin { max_sin = sin_theta }
+                    }
+                }
+                sum_sin += max_sin
+            }
+            field.sky_occlusion[idx] = pe_math.f32_clamp(1.0f32 - sum_sin * 0.125f32, 0.0f32, 1.0f32)
+        }
+    }
+}
+
+@deterministic
+priv fn normalize_flux_log(flux: [f32]) -> Vec<f32> {
+    let n = flux.len()
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let p98 = percentile_positive(flux, 0.98)
+    if p98 <= 1.0e-10f32 { return out }
+    let inv_p98 = 1.0f32 / p98
+    let inv_log5 = 1.0f32 / std.f32.ln(5.0f32)
+    for i in 0u64..n {
+        let src = flux[i]
+        if std.f32.is_finite(src) && src > 0.0f32 {
+            let ratio = pe_math.f32_max(src * inv_p98, 0.0f32)
+            out[i] = pe_math.f32_clamp(std.f32.ln(1.0f32 + 4.0f32 * ratio) * inv_log5, 0.0f32, 1.0f32)
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn percentile_positive(values: [f32], q: f64) -> f32 {
+    let max_val: f32 = 0.0f32
+    for i in 0u64..values.len() {
+        let v = values[i]
+        if std.f32.is_finite(v) && v > max_val { max_val = v }
+    }
+    if max_val <= 1.0e-7f32 { return 0.0f32 }
+    let noise_floor = pe_math.f32_max(max_val * 1.0e-4f32, 1.0e-7f32)
+    let active = Vec.new<f32>()
+    for i in 0u64..values.len() {
+        let v = values[i]
+        if std.f32.is_finite(v) && v > noise_floor { active.push(v) }
+    }
+    if active.is_empty() { return 0.0f32 }
+    sort_f32_total(mut active)
+    let pos = std.f64.floor((active.len() - 1u64).to_f64() * pe_math.f64_clamp(q, 0.0, 1.0)).to_u64()
+    active[min_u64(pos, active.len() - 1u64)]
+}
+
+@deterministic
+priv fn percentile_range(values: [f32], q_lo: f64, q_hi: f64) -> (f32, f32) {
+    let sorted = Vec.new<f32>()
+    for i in 0u64..values.len() {
+        if std.f32.is_finite(values[i]) { sorted.push(values[i]) }
+    }
+    if sorted.is_empty() { return (0.0f32, 0.0f32) }
+    sort_f32_total(mut sorted)
+    let last = (sorted.len() - 1u64).to_f64()
+    let i_lo = std.f64.floor(last * pe_math.f64_clamp(q_lo, 0.0, 1.0)).to_u64()
+    let i_hi = std.f64.floor(last * pe_math.f64_clamp(q_hi, 0.0, 1.0)).to_u64()
+    (sorted[min_u64(i_lo, sorted.len() - 1u64)], sorted[min_u64(i_hi, sorted.len() - 1u64)])
+}
+
+// ---------------------------------------------------------------------------
+// Modifier-Prefix LRU Stage Cache (`ErosionStageCache` & `FieldSnapshot`)
+// ---------------------------------------------------------------------------
+
+pub struct FieldSnapshot {
+    pub field: TerrainField
+    pub constraint_state: Option<ConstraintState>
+}
+
+pub fn FieldSnapshot.from_field(f: TerrainField) -> FieldSnapshot {
+    FieldSnapshot { field: f.clone_field(), constraint_state: .None }
+}
+
+pub fn FieldSnapshot.from_field_with_state(f: TerrainField, cs: ConstraintState) -> FieldSnapshot {
+    FieldSnapshot { field: f.clone_field(), constraint_state: .Some(cs.clone_state()) }
+}
+
+pub fn FieldSnapshot.approx_bytes(s: FieldSnapshot) -> u64 {
+    let f32_len = s.field.heights.len() + s.field.slope_deg.len() + s.field.curvature.len()
+        + s.field.flow.len() + s.field.wear.len() + s.field.sediment.len()
+        + s.field.talus.len() + s.field.wetness.len() + s.field.sky_occlusion.len()
+        + s.field.weights.len()
+    f32_len * 4u64 + s.field.normals.len() * 12u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct StageCacheStats {
+    pub entries: u64
+    pub capacity: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+priv struct StageCacheEntry {
+    pub key: str
+    pub snapshot: FieldSnapshot
+    pub last_used: u64
+}
+
+pub struct ErosionStageCache {
+    priv capacity: u64
+    priv tick: u64
+    priv entries: Vec<StageCacheEntry>
+    priv hits: u64
+    priv misses: u64
+    priv evictions: u64
+}
+
+pub fn ErosionStageCache.new(capacity: u64) -> ErosionStageCache {
+    ErosionStageCache {
+        capacity: if capacity < 1u64 { 1u64 } else { capacity }
+        tick: 0u64
+        entries: Vec.new<StageCacheEntry>()
+        hits: 0u64
+        misses: 0u64
+        evictions: 0u64
+    }
+}
+
+pub fn ErosionStageCache.default() -> ErosionStageCache {
+    ErosionStageCache.new(DEFAULT_STAGE_CACHE_CAPACITY)
+}
+
+pub fn ErosionStageCache.len(c: ErosionStageCache) -> u64 { c.entries.len() }
+pub fn ErosionStageCache.is_empty(c: ErosionStageCache) -> bool { c.entries.is_empty() }
+
+pub fn ErosionStageCache.contains(c: ErosionStageCache, digest: str) -> bool {
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].key == digest { return true }
+    }
+    false
+}
+
+pub fn ErosionStageCache.clear(mut c: ErosionStageCache) {
+    c.entries.clear()
+}
+
+pub fn ErosionStageCache.stats(c: ErosionStageCache) -> StageCacheStats {
+    StageCacheStats {
+        entries: c.entries.len()
+        capacity: c.capacity
+        hits: c.hits
+        misses: c.misses
+        evictions: c.evictions
+    }
+}
+
+priv fn ErosionStageCache.evict_lru(mut c: ErosionStageCache) {
+    if c.entries.is_empty() { return }
+    let victim: u64 = 0u64
+    for i in 1u64..c.entries.len() {
+        let a = c.entries[i]
+        let b = c.entries[victim]
+        let better = if a.last_used != b.last_used {
+            a.last_used < b.last_used
+        } else {
+            pe_codec.cmp_str_bytes(a.key, b.key) == .Less
+        }
+        if better { victim = i }
+    }
+    let next = Vec.with_capacity<StageCacheEntry>(c.entries.len() - 1u64)
+    let old = std.mem.replace(mut c.entries, Vec.new<StageCacheEntry>())
+    let idx: u64 = 0u64
+    for e in move old {
+        if idx != victim { next.push(move e) }
+        idx += 1u64
+    }
+    c.entries = move next
+    c.evictions += 1u64
+}
+
+pub fn ErosionStageCache.insert(mut c: ErosionStageCache, digest: str, move snapshot: FieldSnapshot) {
+    c.tick += 1u64
+    let t = c.tick
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].key == digest {
+            c.entries[i].snapshot = move snapshot
+            c.entries[i].last_used = t
+            return
+        }
+    }
+    while c.entries.len() >= c.capacity {
+        c.evict_lru()
+    }
+    c.entries.push(StageCacheEntry { key: digest.clone(), snapshot: move snapshot, last_used: t })
+}
+
+pub fn ErosionStageCache.insert_field(mut c: ErosionStageCache, digest: str, f: TerrainField) {
+    c.insert(digest, FieldSnapshot.from_field(f))
+}
+
+pub fn ErosionStageCache.insert_field_with_state(mut c: ErosionStageCache, digest: str, f: TerrainField, cs: ConstraintState) {
+    c.insert(digest, FieldSnapshot.from_field_with_state(f, cs))
+}
+
+pub fn ErosionStageCache.get_field(mut c: ErosionStageCache, digest: str) -> Option<TerrainField> {
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].key == digest {
+            c.tick += 1u64
+            c.hits += 1u64
+            c.entries[i].last_used = c.tick
+            return .Some(c.entries[i].snapshot.field.clone_field())
+        }
+    }
+    c.misses += 1u64
+    .None
+}
+
+pub fn ErosionStageCache.lookup_longest_prefix(mut c: ErosionStageCache, digests: PrefixDigests) -> Option<(u64, TerrainField)> {
+    match c.lookup_longest_prefix_with_state(digests) {
+        .Some((p, f, _)) => .Some((p, move f))
+        .None => .None
+    }
+}
+
+pub fn ErosionStageCache.lookup_longest_prefix_with_state(
+    mut c: ErosionStageCache,
+    digests: PrefixDigests,
+) -> Option<(u64, TerrainField, Option<ConstraintState>)> {
+    let idx: u64 = digests.stages.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let key = digests.stages[idx]
+        for j in 0u64..c.entries.len() {
+            if c.entries[j].key == key {
+                c.tick += 1u64
+                c.hits += 1u64
+                c.entries[j].last_used = c.tick
+                let f = c.entries[j].snapshot.field.clone_field()
+                let cs = match c.entries[j].snapshot.constraint_state {
+                    .Some(s) => Option<ConstraintState>.Some(s.clone_state())
+                    .None => Option<ConstraintState>.None
+                }
+                return .Some((idx + 1u64, move f, move cs))
+            }
+        }
+    }
+    for j in 0u64..c.entries.len() {
+        if c.entries[j].key == digests.base {
+            c.tick += 1u64
+            c.hits += 1u64
+            c.entries[j].last_used = c.tick
+            let f = c.entries[j].snapshot.field.clone_field()
+            let cs = match c.entries[j].snapshot.constraint_state {
+                .Some(s) => Option<ConstraintState>.Some(s.clone_state())
+                .None => Option<ConstraintState>.None
+            }
+            return .Some((0u64, move f, move cs))
+        }
+    }
+    c.misses += 1u64
+    .None
+}

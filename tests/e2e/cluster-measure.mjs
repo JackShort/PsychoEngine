@@ -83,7 +83,7 @@ async function others(){
   const {stdout}=await promisify(execFile)(...processes,{encoding:'utf8',maxBuffer:64e6,windowsHide:true})
   return stdout.replaceAll('\\','/').split('\n').map(l=>l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean)
     .filter(m=>+m[1]!==process.pid&&+m[2]!==process.pid)
-    .map(m=>m[3]).filter(c=>/node(?:\.exe)?"?\s+\S*tests\/\S+\.mjs|psychoengine-player|cargo test.*-p (?:player|render)/.test(c)&&!/cluster-measure\.mjs|^(grep|ps)\s/.test(c))
+    .map(m=>m[3]).filter(c=>/node(?:\.exe)?"?\s+\S*tests\/\S+\.mjs|psychoengine-player|venom test.*(?:player|render)/.test(c)&&!/cluster-measure\.mjs|^(grep|ps)\s/.test(c))
     .map(c=>c.slice(0,120))
 }
 async function quiet(){

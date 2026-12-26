@@ -1,0 +1,118 @@
+/// Procedural 7×8 split-leaf cloth grid topology.
+///
+/// Exact 1:1 port of `plugins/cloth/src/pattern.rs` (`f51dca77f`).
+/// Each grid has two independent leaves sharing a breakable central seam.
+/// Each leaf owns its own copy of the seam nodes so no triangles, bending
+/// stencils, or shear links ever span a torn seam row.
+namespace pe_cloth
+
+pub const PAT_SIZE: u64 = 6u64
+pub const PAT_HALF: u64 = PAT_SIZE / 2u64
+pub const PAT_LEAF: u64 = PAT_HALF + 1u64
+pub const PAT_STRIDE: u64 = PAT_SIZE + 2u64
+pub const PAT_ROWS: u64 = PAT_SIZE + 1u64
+pub const PAT_N: u64 = PAT_ROWS * PAT_STRIDE       // 56
+pub const PAT_CELLS: u64 = PAT_SIZE * PAT_SIZE     // 36
+pub const PAT_EDGES: u64 = PAT_SIZE * (PAT_ROWS + PAT_STRIDE) + 2u64 * PAT_CELLS // 162
+pub const PAT_CURVES: u64 = (PAT_SIZE - 2u64) * PAT_ROWS + (PAT_SIZE - 1u64) * PAT_STRIDE // 86
+
+@derive(Copy, Eq, Show)
+pub struct PatternLink {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+/// Build the 162 deterministic structural/shear links of the 7×8 split-leaf cloth grid.
+@deterministic
+pub fn pattern_links() -> [PatternLink; 162] {
+    let out = [PatternLink { a: 0u64, b: 0u64, c: 0u64 }; 162]
+    let i: u64 = 0u64
+    let k: u64 = 0u64
+    while i < PAT_N {
+        let boundary = (i % PAT_LEAF) == PAT_HALF
+        if !boundary {
+            out[k] = PatternLink { a: i, b: i + 1u64, c: 0u64 }
+            k += 1u64
+        }
+        if i + PAT_STRIDE < PAT_N {
+            out[k] = PatternLink { a: i, b: i + PAT_STRIDE, c: 1u64 }
+            k += 1u64
+            if !boundary {
+                out[k] = PatternLink { a: i, b: i + PAT_STRIDE + 1u64, c: 2u64 }
+                out[k + 1u64] = PatternLink { a: i + 1u64, b: i + PAT_STRIDE, c: 2u64 }
+                k += 2u64
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Build the 86 deterministic bending triples of the 7×8 split-leaf cloth grid.
+@deterministic
+pub fn pattern_triples() -> [PatternLink; 86] {
+    let out = [PatternLink { a: 0u64, b: 0u64, c: 0u64 }; 86]
+    let i: u64 = 0u64
+    let k: u64 = 0u64
+    while i < PAT_N {
+        if (i % PAT_LEAF) < (PAT_HALF - 1u64) {
+            out[k] = PatternLink { a: i, b: i + 1u64, c: i + 2u64 }
+            k += 1u64
+        }
+        if i + 2u64 * PAT_STRIDE < PAT_N {
+            out[k] = PatternLink { a: i, b: i + PAT_STRIDE, c: i + 2u64 * PAT_STRIDE }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+@deterministic
+pub fn pattern_fixed(mask: u32, i: u64) -> bool {
+    let x = i % PAT_STRIDE
+    let y = i / PAT_STRIDE
+    let f_row: u32 = if y == 0u64 { 1u32 } else if y == PAT_SIZE { 8u32 } else { 0u32 }
+    let f_col: u32 = if x == 0u64 { 2u32 } else if x == PAT_STRIDE - 1u64 { 4u32 } else { 0u32 }
+    let f_cor: u32 = if y == PAT_SIZE && x == 0u64 { 16u32 }
+        else if y == PAT_SIZE && x == PAT_STRIDE - 1u64 { 32u32 }
+        else if y == 0u64 && x == 0u64 { 64u32 }
+        else if y == 0u64 && x == PAT_STRIDE - 1u64 { 128u32 }
+        else { 0u32 }
+    (mask & (f_row | f_col | f_cor)) != 0u32
+}
+
+@deterministic @inline
+pub fn pattern_node(column: u64, row: u64, right: bool) -> u64 {
+    let bump: u64 = if column > PAT_HALF || (column == PAT_HALF && right) { 1u64 } else { 0u64 }
+    row * PAT_STRIDE + column + bump
+}
+
+@deterministic
+pub fn pattern_shape(c: PanelFabric, i: u64) -> pe_math.Vec3 {
+    let x = i % PAT_STRIDE
+    let bump: u64 = if x >= PAT_LEAF { 1u64 } else { 0u64 }
+    let col = x - bump
+    let u = col.to_f32() / PAT_HALF.to_f32() - 1.0f32
+    let v = (i / PAT_STRIDE).to_f32() / PAT_SIZE.to_f32()
+    let width = c.width + (c.hem - c.width) * v
+    let pleat_s: f32 = if col == 0u64 || col == PAT_SIZE { 0.0f32 }
+        else if (col % 2u64) == 0u64 { -1.0f32 }
+        else { 1.0f32 }
+    let pleat = pleat_s * c.pleat
+    let z = c.trail * v * v - c.wrap * u * u + c.camber * (1.0f32 - u * u) + pleat
+    pe_math.Vec3.new(u * width * 0.5f32, -c.height * v, z)
+}
+
+@deterministic
+pub fn pattern_mass(c: PanelFabric, i: u64) -> f32 {
+    let row = i / PAT_STRIDE
+    let col = i % PAT_LEAF
+    let v = row.to_f32() / PAT_SIZE.to_f32()
+    let dx = (c.width + (c.hem - c.width) * v) / PAT_SIZE.to_f32()
+    let dy = c.height / PAT_SIZE.to_f32()
+    let wr: f32 = if row == 0u64 || row == PAT_SIZE { 0.5f32 } else { 1.0f32 }
+    let wc: f32 = if col == 0u64 || col == PAT_HALF { 0.5f32 } else { 1.0f32 }
+    c.density * dx * dy * wr * wc
+}

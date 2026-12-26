@@ -1,0 +1,588 @@
+/// Core NPC runtime storage (`NpcStorage`, `AgentState`, `Observation`, `Stats`, `NpcChanges`, `Scope`),
+/// fixed-tick `sense` / `commit` pipeline, `@world_coord` floating-origin `shift`, level `carry_from`,
+/// inspection JSON, and deterministic BLAKE3 state digest.
+/// 1:1 port of `plugins/npc/src/runtime.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+/// Runtime-facing evidence for one actor (`plugins/npc/src/runtime.rs::Observation`).
+pub struct Observation {
+    pub profile: str
+    pub team: Option<str>
+    pub sense: bool
+    pub decide: bool
+    pub sense_tick: Option<u32>
+    pub visible: Vec<Visible>
+    pub proximity: Vec<Near>
+    pub heard: Vec<Heard>
+    pub facts: pe_codec.SortedMap<Fact>
+    pub policy: Option<PolicyCursor>
+    pub claims: Vec<ClaimedSpot>
+}
+
+pub fn Observation.default() -> Observation {
+    Observation {
+        profile: "", team: .None, sense: false, decide: false, sense_tick: .None,
+        visible: Vec.new<Visible>(), proximity: Vec.new<Near>(), heard: Vec.new<Heard>(),
+        facts: pe_codec.SortedMap.new<Fact>(), policy: .None, claims: Vec.new<ClaimedSpot>(),
+    }
+}
+
+pub fn Observation.clone_obs(o: Observation) -> Observation {
+    let vis = Vec.with_capacity<Visible>(o.visible.len())
+    for i in 0u64..o.visible.len() { vis.push(o.visible[i].clone_visible()) }
+    let prox = Vec.with_capacity<Near>(o.proximity.len())
+    for i in 0u64..o.proximity.len() { prox.push(o.proximity[i].clone_near()) }
+    let hrd = Vec.with_capacity<Heard>(o.heard.len())
+    for i in 0u64..o.heard.len() { hrd.push(o.heard[i].clone_heard()) }
+    let facts = pe_codec.SortedMap.with_capacity<Fact>(o.facts.len())
+    for i in 0u64..o.facts.len() {
+        if o.facts.key_at(i) is .Some(k) && o.facts.val_at_view(i) is .Some(v) {
+            let _ = facts.insert(k.to_owned(), v.clone_fact())
+        }
+    }
+    let pol: Option<PolicyCursor> = match o.policy { .Some(c) => .Some(c.clone_cursor()), .None => .None }
+    let cls = Vec.with_capacity<ClaimedSpot>(o.claims.len())
+    for i in 0u64..o.claims.len() { cls.push(o.claims[i].clone_cs()) }
+    Observation {
+        profile: o.profile.clone()
+        team: match o.team { .Some(s) => .Some(s.clone()), .None => .None }
+        sense: o.sense, decide: o.decide, sense_tick: o.sense_tick,
+        visible: move vis, proximity: move prox, heard: move hrd,
+        facts: move facts, policy: move pol, claims: move cls,
+    }
+}
+
+pub fn push_json_observation(mut out: std.bytes.Bytes, o: Observation) {
+    out.push_str("{\"claims\":[")
+    for i in 0u64..o.claims.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_claimed_spot(mut out, o.claims[i])
+    }
+    out.push_str("],\"decide\":"); out.push_str(if o.decide { "true" } else { "false" })
+    out.push_str(",\"facts\":{")
+    for i in 0u64..o.facts.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if o.facts.key_at(i) is .Some(k) && o.facts.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            push_json_fact(mut out, v)
+        }
+    }
+    out.push_str("},\"heard\":[")
+    for i in 0u64..o.heard.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_heard(mut out, o.heard[i])
+    }
+    out.push_byte(93u8)
+    if o.policy is .Some(pol) {
+        out.push_str(",\"policy\":")
+        push_json_policy_cursor(mut out, pol)
+    }
+    out.push_str(",\"profile\":"); push_json_str(mut out, o.profile)
+    out.push_str(",\"proximity\":[")
+    for i in 0u64..o.proximity.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_near(mut out, o.proximity[i])
+    }
+    out.push_str("],\"sense\":"); out.push_str(if o.sense { "true" } else { "false" })
+    out.push_str(",\"senseTick\":")
+    match o.sense_tick { .Some(t) => out.push_u64(t.to_u64()), .None => out.push_str("null") }
+    if o.team is .Some(tm) { out.push_str(",\"team\":"); push_json_str(mut out, tm) }
+    out.push_str(",\"visible\":[")
+    for i in 0u64..o.visible.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_visible(mut out, o.visible[i])
+    }
+    out.push_str("]}")
+}
+
+pub struct AgentState {
+    pub generation: u32
+    pub view: Observation
+    pub probes: Vec<Probe>
+    pub pending: Vec<Heard>
+    pub history: Vec<Trace>
+    pub dropped_sounds: u32
+    pub cooldown_until: pe_codec.SortedMap<u32>
+    pub pending_decision: Option<Decision>
+}
+
+pub fn AgentState.default() -> AgentState {
+    AgentState {
+        generation: 0u32, view: Observation.default(), probes: Vec.new<Probe>(),
+        pending: Vec.new<Heard>(), history: Vec.new<Trace>(), dropped_sounds: 0u32,
+        cooldown_until: pe_codec.SortedMap.new<u32>(), pending_decision: .None,
+    }
+}
+
+pub fn AgentState.clone_agent_state(a: AgentState) -> AgentState {
+    let prs = Vec.with_capacity<Probe>(a.probes.len())
+    for i in 0u64..a.probes.len() { prs.push(a.probes[i].clone_probe()) }
+    let pnd = Vec.with_capacity<Heard>(a.pending.len())
+    for i in 0u64..a.pending.len() { pnd.push(a.pending[i].clone_heard()) }
+    let hist = Vec.with_capacity<Trace>(a.history.len())
+    for i in 0u64..a.history.len() { hist.push(a.history[i].clone_trace()) }
+    let cds = pe_codec.SortedMap.with_capacity<u32>(a.cooldown_until.len())
+    for i in 0u64..a.cooldown_until.len() {
+        if a.cooldown_until.key_at(i) is .Some(k) && a.cooldown_until.val_at_view(i) is .Some(v) {
+            let uv: u32 = v.to_owned()
+            let _ = cds.insert(k.to_owned(), move uv)
+        }
+    }
+    let pd: Option<Decision> = match a.pending_decision { .Some(d) => .Some(d.clone_decision()), .None => .None }
+    AgentState {
+        generation: a.generation, view: a.view.clone_obs(), probes: move prs,
+        pending: move pnd, history: move hist, dropped_sounds: a.dropped_sounds,
+        cooldown_until: move cds, pending_decision: move pd,
+    }
+}
+
+pub fn AgentState.inspect_json(a: AgentState) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"generation\":"); out.push_u64(a.generation.to_u64())
+    out.push_str(",\"droppedSounds\":"); out.push_u64(a.dropped_sounds.to_u64())
+    out.push_str(",\"pendingSounds\":"); out.push_u64(a.pending.len())
+    out.push_str(",\"probes\":[")
+    for i in 0u64..a.probes.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_probe(mut out, a.probes[i])
+    }
+    out.push_str("],\"traces\":[")
+    for i in 0u64..a.history.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_trace(mut out, a.history[i])
+    }
+    out.push_str("],\"view\":")
+    push_json_observation(mut out, a.view)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@derive(Eq, Show)
+pub struct Stats {
+    pub active: u64
+    pub sensed: u64
+    pub scheduled: u64
+    pub targets: u64
+    pub sight_rays: u64
+    pub light_rays: u64
+    pub sound_rays: u64
+    pub emitted: u64
+    pub delivered: u64
+    pub expired: u64
+    pub invalidated: u64
+    pub shared: u64
+    pub decisions: u64
+}
+
+pub fn Stats.default() -> Stats {
+    Stats {
+        active: 0u64, sensed: 0u64, scheduled: 0u64, targets: 0u64,
+        sight_rays: 0u64, light_rays: 0u64, sound_rays: 0u64, emitted: 0u64,
+        delivered: 0u64, expired: 0u64, invalidated: 0u64, shared: 0u64, decisions: 0u64,
+    }
+}
+
+pub fn push_json_stats(mut out: std.bytes.Bytes, s: Stats) {
+    out.push_str("{\"active\":"); out.push_u64(s.active)
+    out.push_str(",\"decisions\":"); out.push_u64(s.decisions)
+    out.push_str(",\"delivered\":"); out.push_u64(s.delivered)
+    out.push_str(",\"emitted\":"); out.push_u64(s.emitted)
+    out.push_str(",\"expired\":"); out.push_u64(s.expired)
+    out.push_str(",\"invalidated\":"); out.push_u64(s.invalidated)
+    out.push_str(",\"lightRays\":"); out.push_u64(s.light_rays)
+    out.push_str(",\"scheduled\":"); out.push_u64(s.scheduled)
+    out.push_str(",\"sensed\":"); out.push_u64(s.sensed)
+    out.push_str(",\"shared\":"); out.push_u64(s.shared)
+    out.push_str(",\"sightRays\":"); out.push_u64(s.sight_rays)
+    out.push_str(",\"soundRays\":"); out.push_u64(s.sound_rays)
+    out.push_str(",\"targets\":"); out.push_u64(s.targets)
+    out.push_byte(125u8)
+}
+
+/// Per-tick NPC intents submitted by scripts (`plugins/npc/src/runtime.rs::NpcChanges`).
+pub struct NpcChanges {
+    pub write: Vec<Write>
+    pub forget: Vec<Forget>
+    pub share: Vec<Share>
+    pub sounds: Vec<Sound>
+    pub decisions: Vec<Decision>
+    pub claims: Vec<ClaimRequest>
+    pub releases: Vec<ReleaseRequest>
+}
+
+pub fn NpcChanges.default() -> NpcChanges {
+    NpcChanges {
+        write: Vec.new<Write>(), forget: Vec.new<Forget>(), share: Vec.new<Share>(),
+        sounds: Vec.new<Sound>(), decisions: Vec.new<Decision>(),
+        claims: Vec.new<ClaimRequest>(), releases: Vec.new<ReleaseRequest>(),
+    }
+}
+
+pub fn NpcChanges.from_json(v: std.json.Value) -> NpcChanges fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc changes expects object") }
+    let ch = NpcChanges.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .List { items } = values[i] else { fail npc_err("npc.${k} expects array") }
+        if k == "write" { for j in 0u64..items.len() { ch.write.push(Write.from_json(items[j])?) } }
+        else if k == "forget" { for j in 0u64..items.len() { ch.forget.push(Forget.from_json(items[j])?) } }
+        else if k == "share" { for j in 0u64..items.len() { ch.share.push(Share.from_json(items[j])?) } }
+        else if k == "sounds" { for j in 0u64..items.len() { ch.sounds.push(Sound.from_json(items[j])?) } }
+        else if k == "decisions" { for j in 0u64..items.len() { ch.decisions.push(Decision.from_json(items[j])?) } }
+        else if k == "claims" { for j in 0u64..items.len() { ch.claims.push(ClaimRequest.from_json(items[j])?) } }
+        else if k == "releases" { for j in 0u64..items.len() { ch.releases.push(ReleaseRequest.from_json(items[j])?) } }
+        else { fail npc_err("unknown npc changes field '${k}'") }
+    }
+    ch
+}
+
+pub fn NpcChanges.from_json_str(text: str) -> NpcChanges fails { NpcError } {
+    NpcChanges.from_json(parse_json_str(text)?)?
+}
+
+/// Complete live deterministic NPC storage (`plugins/npc/src/runtime.rs::NpcStorage`).
+pub struct NpcStorage {
+    pub tick: u32
+    pub agents: pe_codec.SortedMap<AgentState>
+    pub stats: Stats
+    pub claims: pe_codec.SortedMap<Vec<Claim>>
+    pub moved: [f32; 3]
+    /// Compiler-checked `@world_coord` floating-origin coordinate anchor.
+    pub anchor: NpcWorldAnchor
+}
+
+pub fn NpcStorage.default() -> NpcStorage {
+    NpcStorage {
+        tick: 0u32
+        agents: pe_codec.SortedMap.new<AgentState>()
+        stats: Stats.default()
+        claims: pe_codec.SortedMap.new<Vec<Claim>>()
+        moved: [0.0f32, 0.0f32, 0.0f32]
+        anchor: NpcWorldAnchor.zero()
+    }
+}
+
+pub fn NpcStorage.clone_storage(st: NpcStorage) -> NpcStorage {
+    let agents = pe_codec.SortedMap.with_capacity<AgentState>(st.agents.len())
+    for i in 0u64..st.agents.len() {
+        if st.agents.key_at(i) is .Some(k) && st.agents.val_at_view(i) is .Some(v) {
+            let _ = agents.insert(k.to_owned(), v.clone_agent_state())
+        }
+    }
+    let claims = pe_codec.SortedMap.with_capacity<Vec<Claim>>(st.claims.len())
+    for i in 0u64..st.claims.len() {
+        if st.claims.key_at(i) is .Some(k) && st.claims.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<Claim>(v.len())
+            for j in 0u64..v.len() { copy.push(v[j].clone_claim()) }
+            let _ = claims.insert(k.to_owned(), move copy)
+        }
+    }
+    let anc = NpcWorldAnchor.zero()
+    anc.moved = st.anchor.moved
+    NpcStorage {
+        tick: st.tick, agents: move agents,
+        stats: Stats {
+            active: st.stats.active, sensed: st.stats.sensed, scheduled: st.stats.scheduled,
+            targets: st.stats.targets, sight_rays: st.stats.sight_rays, light_rays: st.stats.light_rays,
+            sound_rays: st.stats.sound_rays, emitted: st.stats.emitted, delivered: st.stats.delivered,
+            expired: st.stats.expired, invalidated: st.stats.invalidated, shared: st.stats.shared,
+            decisions: st.stats.decisions,
+        },
+        claims: move claims, moved: st.moved, anchor: move anc,
+    }
+}
+
+/// Read-only simulation barrier scope (`plugins/npc/src/runtime.rs::Scope`).
+pub struct Scope {
+    pub scene: NpcScene
+    pub plan: NpcPlan
+    pub moved: [f32; 3]
+}
+
+@deterministic
+pub fn Scope.weather(s: Scope) -> NpcWeather {
+    s.scene.weather
+}
+
+@deterministic
+pub fn Scope.through_air(s: Scope, air: NpcAtmosphere, a: pe_math.DVec3, b: pe_math.DVec3, tick: u32) -> f32 {
+    let mv = vector_d3(s.moved)
+    let pa = position_f3(a.sub(mv))
+    let pb = position_f3(b.sub(mv))
+    air.visibility(pa, pb, tick, s.weather())
+}
+
+@deterministic
+pub fn Scope.generation(s: Scope, id: str) -> Option<u32> {
+    s.scene.generation(id)
+}
+
+@deterministic
+pub fn Scope.pose(s: Scope, id: str) -> Option<Presentation> {
+    s.scene.pose(id)
+}
+
+pub fn Scope.handle(s: Scope, id: str) -> Handle fails { NpcError } {
+    let .Some(gen) = s.generation(id) else {
+        fail npc_err("npc: actor ${id} does not exist or is inactive")
+    }
+    Handle { world: s.plan.world.clone(), id: id.clone(), generation: gen }
+}
+
+@deterministic
+pub fn Scope.live(s: Scope, h: Handle) -> bool {
+    s.plan.world == h.world && s.generation(h.id) == .Some(h.generation)
+}
+
+// ============================================================================
+// Lifecycle, Floating-Origin `@world_coord` Shift, Frame & Digest
+// ============================================================================
+
+pub fn NpcStorage.start(plan: NpcPlan, scene: NpcScene) -> NpcStorage fails { NpcError } {
+    plan.check_actors(scene)?
+    let st = NpcStorage.default()
+    let sc = Scope { scene: scene.clone_scene(), plan: plan.clone_plan(), moved: [0.0f32, 0.0f32, 0.0f32] }
+    st.sync(sc)
+    st
+}
+
+@deterministic
+pub fn NpcStorage.sync(mut st: NpcStorage, s: Scope) {
+    let kept = pe_codec.SortedMap.new<AgentState>()
+    let existing_keys = st.agents.keys_cloned()
+    for i in 0u64..existing_keys.len() {
+        let id = existing_keys[i]
+        let .Some(ag) = st.agents.remove(id) else { continue }
+        if s.generation(id) == .Some(ag.generation) && s.plan.config.agents.contains(id) {
+            let _ = kept.insert(id.clone(), move ag)
+        }
+    }
+    st.agents = move kept
+
+    for i in 0u64..s.plan.config.agents.len() {
+        let .Some(id_v) = s.plan.config.agents.key_at(i) else { continue }
+        let .Some(a) = s.plan.config.agents.val_at_view(i) else { continue }
+        let id = id_v.to_owned()
+        let .Some(gen) = s.generation(id) else { continue }
+        if !st.agents.contains(id) {
+            let pol: Option<PolicyCursor> = match s.plan.policies.get_view(id) {
+                .Some(bp) => .Some(bp.initial_cursor())
+                .None => .None
+            }
+            let view = Observation.default()
+            view.profile = a.profile.clone()
+            view.team = match a.team { .Some(tm) => .Some(tm.clone()), .None => .None }
+            view.policy = move pol
+            let ag = AgentState.default()
+            ag.generation = gen
+            ag.view = move view
+            let _ = st.agents.insert(id, move ag)
+        }
+    }
+    st.stats.active = st.agents.len()
+}
+
+/// Floating-origin rebase (`shift_frame(delta)`): uses compiler-checked `@world_coord`
+/// `std.WorldCoord.shift_frame` on `st.anchor` plus shifts all cached perception positions,
+/// sounds, claims, and `Position` fact memories cleanly (traces stay as recorded).
+@deterministic
+pub fn NpcStorage.shift(mut st: NpcStorage, delta: [f32; 3]) {
+    st.anchor.moved = std.WorldPos.new(st.moved[0u64].to_f64(), st.moved[1u64].to_f64(), st.moved[2u64].to_f64())
+    let neg_delta = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+    std.WorldCoord.shift_frame(mut st.anchor, neg_delta)
+    st.moved = [zero_f32(st.anchor.moved.x.to_f32()), zero_f32(st.anchor.moved.y.to_f32()), zero_f32(st.anchor.moved.z.to_f32())]
+
+    let akeys = st.agents.keys_cloned()
+    for i in 0u64..akeys.len() {
+        let id = akeys[i]
+        let .Some(agent) = st.agents.remove(id) else { continue }
+        for vi in 0u64..agent.view.visible.len() {
+            pe_plugin.shift_place(mut agent.view.visible[vi].position, delta)
+            pe_plugin.shift_place(mut agent.view.visible[vi].sample, delta)
+        }
+        for pi in 0u64..agent.view.proximity.len() {
+            pe_plugin.shift_place(mut agent.view.proximity[pi].position, delta)
+        }
+        for hi in 0u64..agent.view.heard.len() {
+            pe_plugin.shift_place(mut agent.view.heard[hi].origin, delta)
+        }
+        for hi in 0u64..agent.pending.len() {
+            pe_plugin.shift_place(mut agent.pending[hi].origin, delta)
+        }
+        for ci in 0u64..agent.view.claims.len() {
+            pe_plugin.shift_place(mut agent.view.claims[ci].position, delta)
+        }
+        let fkeys = agent.view.facts.keys_cloned()
+        for fi in 0u64..fkeys.len() {
+            let fk = fkeys[fi]
+            if agent.view.facts.remove(fk) is .Some(fact) {
+                if fact.value is .Position { value: place } {
+                    let shifted = place
+                    pe_plugin.shift_place(mut shifted, delta)
+                    fact.value = FactValue.Position { value: zero_vec3(shifted) }
+                }
+                let _ = agent.view.facts.insert(fk.clone(), move fact)
+            }
+        }
+        let _ = st.agents.insert(id.clone(), move agent)
+    }
+}
+
+/// Level transition carry (`runtime.rs::NpcStorageHandle::carry_from`):
+/// carries typed facts for `carried` actors; perception & queued sounds belong to the old space.
+@deterministic
+pub fn NpcStorage.carry_from(mut st: NpcStorage, old: Option<NpcStorage>, carried: [str], tick: u32) {
+    st.tick = if tick > 0u32 { tick - 1u32 } else { 0u32 }
+    let .Some(prev) = old else { return }
+    for i in 0u64..carried.len() {
+        let id = carried[i]
+        let .Some(before) = prev.agents.get_view(id) else { continue }
+        let .Some(agent) = st.agents.remove(id) else { continue }
+        let copied = pe_codec.SortedMap.with_capacity<Fact>(before.view.facts.len())
+        for fi in 0u64..before.view.facts.len() {
+            if before.view.facts.key_at(fi) is .Some(k) && before.view.facts.val_at_view(fi) is .Some(v) {
+                let _ = copied.insert(k.to_owned(), v.clone_fact())
+            }
+        }
+        agent.view.facts = move copied
+        let _ = st.agents.insert(id.clone(), move agent)
+    }
+}
+
+/// Runs the fixed-tick frozen-world sense + claim refresh + declarative policy evaluation barrier.
+@deterministic
+pub fn NpcStorage.sense(mut st: NpcStorage, plan: NpcPlan, scene: NpcScene, tick: u32) fails { NpcError } {
+    if st.tick.to_u64() + 1u64 != tick.to_u64() || tick > MAX_PLAY_TICKS {
+        fail npc_err("Out-of-order NPC tick")
+    }
+    let s = Scope { scene: scene.clone_scene(), plan: plan.clone_plan(), moved: st.moved }
+    st.tick = tick
+    st.stats = Stats.default()
+    st.sync(s)
+    st.prune(s, tick)
+    st.prune_claims(s, tick)
+    st.observe(s)?
+    st.refresh_agent_claims(s)
+    st.evaluate_policies(s)
+}
+
+/// Commits per-tick script intents atomically: rolls back `st` completely on any validation error!
+pub fn NpcStorage.commit(mut st: NpcStorage, plan: NpcPlan, scene: NpcScene, changes: NpcChanges) fails { NpcError } {
+    let checkpoint = st.clone_storage()
+    let s = Scope { scene: scene.clone_scene(), plan: plan.clone_plan(), moved: st.moved }
+    let res = try st.commit_inner(s, changes)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            st = move checkpoint
+            fail e
+        }
+    }
+}
+
+priv fn NpcStorage.commit_inner(mut st: NpcStorage, s: Scope, changes: NpcChanges) fails { NpcError } {
+    // Trace the exact evidence seen by policy before writes or referrals
+    st.record(s.plan, changes.decisions.view_of())?
+    st.write_facts(s, changes.write.view_of(), changes.forget.view_of(), changes.share.view_of())?
+    st.apply_claims(s, changes.claims.view_of(), changes.releases.view_of())?
+    st.emit(s, changes.sounds.view_of())?
+    st.sync(s)
+    st.prune(s, st.tick)
+    st.prune_claims(s, st.tick)
+    st.refresh_agent_claims(s)
+}
+
+/// Canonical JSON serialization of `NpcStorage` for replay digest & snapshot equivalence.
+pub fn NpcStorage.to_canonical_json(st: NpcStorage) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"agents\":{")
+    for i in 0u64..st.agents.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if st.agents.key_at(i) is .Some(k) && st.agents.val_at_view(i) is .Some(a) {
+            push_json_str(mut out, k.to_owned())
+            out.push_str(":{\"cooldownUntil\":{")
+            for ci in 0u64..a.cooldown_until.len() {
+                if ci > 0u64 { out.push_byte(44u8) }
+                if a.cooldown_until.key_at(ci) is .Some(ck) && a.cooldown_until.val_at_view(ci) is .Some(cv) {
+                    push_json_str(mut out, ck.to_owned())
+                    out.push_byte(58u8)
+                    let uv: u32 = cv.to_owned()
+                    out.push_u64(uv.to_u64())
+                }
+            }
+            out.push_str("},\"droppedSounds\":"); out.push_u64(a.dropped_sounds.to_u64())
+            out.push_str(",\"generation\":"); out.push_u64(a.generation.to_u64())
+            out.push_str(",\"history\":[")
+            for hi in 0u64..a.history.len() {
+                if hi > 0u64 { out.push_byte(44u8) }
+                push_json_trace(mut out, a.history[hi])
+            }
+            out.push_str("],\"pending\":[")
+            for pi in 0u64..a.pending.len() {
+                if pi > 0u64 { out.push_byte(44u8) }
+                push_json_heard(mut out, a.pending[pi])
+            }
+            out.push_str("],\"probes\":[")
+            for pri in 0u64..a.probes.len() {
+                if pri > 0u64 { out.push_byte(44u8) }
+                push_json_probe(mut out, a.probes[pri])
+            }
+            out.push_str("],\"view\":")
+            push_json_observation(mut out, a.view)
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("},\"claims\":{")
+    for i in 0u64..st.claims.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if st.claims.key_at(i) is .Some(k) && st.claims.val_at_view(i) is .Some(hs) {
+            push_json_str(mut out, k.to_owned())
+            out.push_str(":[")
+            for hi in 0u64..hs.len() {
+                if hi > 0u64 { out.push_byte(44u8) }
+                push_json_claim(mut out, hs[hi])
+            }
+            out.push_byte(93u8)
+        }
+    }
+    out.push_str("},\"moved\":"); push_json_vec3(mut out, st.moved)
+    out.push_str(",\"stats\":"); push_json_stats(mut out, st.stats)
+    out.push_str(",\"tick\":"); out.push_u64(st.tick.to_u64())
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn NpcStorage.digest(st: NpcStorage) -> str {
+    pe_codec.digest_str(st.to_canonical_json())
+}
+
+pub fn NpcStorage.frame_json(st: NpcStorage) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let sense_ids = Vec.new<str>()
+    let decide_ids = Vec.new<str>()
+    out.push_str("{\"agents\":{")
+    for i in 0u64..st.agents.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if st.agents.key_at(i) is .Some(k) && st.agents.val_at_view(i) is .Some(a) {
+            let id = k.to_owned()
+            if a.view.sense { sense_ids.push(id.clone()) }
+            if a.view.decide { decide_ids.push(id.clone()) }
+            push_json_str(mut out, id)
+            out.push_byte(58u8)
+            push_json_observation(mut out, a.view)
+        }
+    }
+    out.push_str("},\"decide\":"); push_json_str_vec(mut out, decide_ids.view_of())
+    out.push_str(",\"sense\":"); push_json_str_vec(mut out, sense_ids.view_of())
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn NpcStorage.inspect(st: NpcStorage, id: str) -> Option<str> {
+    match st.agents.get_view(id) {
+        .Some(a) => .Some(a.inspect_json())
+        .None => .None
+    }
+}

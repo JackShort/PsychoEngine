@@ -74,7 +74,7 @@ def check(client, base):
                       requestKey="automatic")
     assert restored["details"]["previous"] is False
     assert inspect(restored["revision"])["asset"] == asset
-    return {"adapters": ["cli", "mcp", "psychoscript"], "invalid": 5, "restored": True,
+    return {"adapters": ["cli", "mcp", "venom"], "invalid": 5, "restored": True,
             "asset": asset["digest"], "sha256": original["sha256"], "policy": near["details"]["configured"]}
 
 

@@ -1,0 +1,498 @@
+/// Polyhedron hydrostatics directly from validated local `HydroShape` geometry.
+/// 1:1 port of `plugins/ocean/src/geometry.rs` (`f51dca77f`).
+/// Computes exact submerged volume, centroid, and waterplane second-moment tensor for closed
+/// convex polyhedra (`HydroShape.Convex`) and analytic `prism_cut` for prepared assembly members.
+namespace pe_ocean
+
+pub const GEOM_VERTICES: u64 = 256u64
+pub const GEOM_TRIANGLES: u64 = 508u64
+priv const GEOM_SECTIONS: u64 = 4u64
+priv const GEOM_BINS: u64 = 8u64
+
+pub const GEOM_CLIPPED: u32 = 2u32
+pub const GEOM_OPEN_MESH: u32 = 3u32
+pub const GEOM_SIZE: u32 = 4u32
+pub const GEOM_READ: u32 = 5u32
+pub const GEOM_FLAT: u32 = 6u32
+pub const GEOM_INDEX: u32 = 7u32
+
+@deterministic
+@inline
+pub fn geom_is_poly(shape: HydroShape) -> bool {
+    match shape {
+        .Convex { .. } => true
+        _ => false
+    }
+}
+
+@deterministic
+@inline
+priv fn geom_rotated(v: [f32; 3], minus_z: bool) -> [f32; 3] {
+    if minus_z { [-v[2u64], v[1u64], v[0u64]] } else { v }
+}
+
+/// Waterplane integration summary produced by `geom_measure` / `geom_load`.
+@derive(Eq, Show)
+pub struct GeomPlane {
+    pub status: u32
+    pub mask: DipoleSet
+    pub capacity: f32
+    pub area: f32
+    pub second: [f32; 3]
+    pub incident: WaveSample
+}
+
+pub fn GeomPlane.empty() -> GeomPlane {
+    GeomPlane {
+        status: 0u32
+        mask: DipoleSet.empty()
+        capacity: 0.0f32
+        area: 0.0f32
+        second: [0.0f32, 0.0f32, 0.0f32]
+        incident: WaveSample {
+            height: 0.0f32
+            normal: [0.0f32, 1.0f32, 0.0f32]
+            velocity: [0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+}
+
+/// Sub-shape descriptor for multi-part compound flotation (`compound.blood`).
+@derive(Eq)
+pub struct GeomPart {
+    pub vertices: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub pivot: [f32; 3]
+    pub principal: [[f32; 3]; 3]
+    pub orientation: [f32; 4]
+}
+
+@deterministic
+pub fn geom_measure(
+    mut b: HydroBodyView,
+    minus_z: bool,
+    prepared: bool,
+    axes_mat: [[f32; 3]; 3],
+    mut h: SolvedHull,
+    mut bounds: [[f32; 3]; 3],
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) -> GeomPlane {
+    let result = GeomPlane.empty()
+    if !geom_is_poly(b.shape) && !prepared {
+        if b.kind is .Dynamic {
+            bounds[2u64] = geom_rotated(b.center_of_mass, minus_z)
+        }
+        result.status = if h.custom { 1u32 } else { 0u32 }
+        return result
+    }
+    let st = geom_load(
+        mut b,
+        minus_z,
+        prepared,
+        axes_mat,
+        mut h,
+        mut bounds,
+        mut result,
+        .None,
+        receiving,
+        sample,
+    )
+    if st != 0u32 {
+        h.columns = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 12]
+        h.heights = [0.0f32; 12]
+        h.area = 0.0f32
+        b.dimensions = [0.0f32, 0.0f32, 0.0f32]
+        bounds = [[0.0f32, 0.0f32, 0.0f32]; 3]
+        result = GeomPlane.empty()
+        result.status = st
+    }
+    result
+}
+
+/// Returns `0` on success or a non-zero `GEOM_*` error status code.
+@deterministic
+pub fn geom_load(
+    mut b: HydroBodyView,
+    minus_z: bool,
+    prepared: bool,
+    a: [[f32; 3]; 3],
+    mut h: SolvedHull,
+    mut bounds: [[f32; 3]; 3],
+    mut plane: GeomPlane,
+    part: Option<GeomPart>,
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) -> u32 {
+    if prepared {
+        if part is .Some(member) {
+            if geom_prism_cut(mut b, member, a, mut h, mut bounds, mut plane, receiving, sample) {
+                return 0u32
+            }
+        }
+    }
+
+    let has_part = part is .Some(_)
+    let src_verts = Vec.new<[f32; 3]>()
+    let src_tris = Vec.new<[u32; 3]>()
+    if !prepared {
+        match part {
+            .Some(p) => {
+                for i in 0u64..p.vertices.len() { src_verts.push(p.vertices[i]) }
+                for i in 0u64..p.triangles.len() { src_tris.push(p.triangles[i]) }
+            }
+            .None => {
+                match b.shape {
+                    .Convex { part: cp } => {
+                        for i in 0u64..cp.vertices.len() { src_verts.push(cp.vertices[i]) }
+                        for i in 0u64..cp.triangles.len() { src_tris.push(cp.triangles[i]) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let count: u64 = if prepared { 8u64 } else { src_verts.len() }
+    let facets: u64 = if prepared { 12u64 } else { src_tris.len() }
+    if count < 4u64 || count > GEOM_VERTICES || (!h.custom && (facets < 4u64 || facets > GEOM_TRIANGLES)) {
+        return GEOM_SIZE
+    }
+
+    let v = Vec.filled<[f32; 3]>(count, [0.0f32, 0.0f32, 0.0f32])
+    if prepared {
+        let bx = bounds[1u64][0u64]
+        let by = bounds[1u64][1u64]
+        let bz = bounds[1u64][2u64]
+        let points: [[f32; 3]; 8] = [
+            [-bx, -by, -bz],
+            [bx, -by, -bz],
+            [bx, by, -bz],
+            [-bx, by, -bz],
+            [-bx, -by, bz],
+            [bx, -by, bz],
+            [bx, by, bz],
+            [-bx, by, bz],
+        ]
+        let rot: [f32; 4] = match part {
+            .Some(p) => p.orientation
+            .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        }
+        if rot[0u64] == 0.0f32 && rot[1u64] == 0.0f32 && rot[2u64] == 0.0f32 {
+            for i in 0u64..8u64 {
+                v[i] = h_add(bounds[0u64], points[i])
+            }
+        } else {
+            let basis = h_axes(rot)
+            for i in 0u64..8u64 {
+                v[i] = h_add(bounds[0u64], h_world_vec(basis, points[i]))
+            }
+        }
+    } else {
+        for i in 0u64..count {
+            v[i] = src_verts[i]
+        }
+    }
+
+    let balance: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let low: [f32; 3] = [3.40282347e38f32, 3.40282347e38f32, 3.40282347e38f32]
+    let high: [f32; 3] = [-3.40282347e38f32, -3.40282347e38f32, -3.40282347e38f32]
+    for i in 0u64..count {
+        let w = geom_rotated(v[i], minus_z)
+        v[i] = w
+        balance = h_add(balance, w)
+        for j in 0u64..3u64 {
+            if w[j] < low[j] { low[j] = w[j] }
+            if w[j] > high[j] { high[j] = w[j] }
+        }
+    }
+    let center = h_mul(h_add(low, high), 0.5f32)
+    let half = h_mul(h_sub(high, low), 0.5f32)
+    if half[0u64] < 1.0e-5f32 || half[1u64] < 1.0e-5f32 || half[2u64] < 1.0e-5f32 {
+        return GEOM_FLAT
+    }
+    let pivot: [f32; 3] = match part {
+        .Some(p) => p.pivot
+        .None => if b.kind is .Dynamic { geom_rotated(b.center_of_mass, minus_z) } else { [0.0f32, 0.0f32, 0.0f32] }
+    }
+    bounds = [center, half, pivot]
+    b.dimensions = half
+    if h.custom {
+        for i in 0u64..12u64 {
+            if h.heights[i] <= 0.0f32 {
+                h.heights[i] = 2.0f32 * half[1u64]
+            }
+        }
+        plane.status = 1u32
+        return 0u32
+    }
+
+    let tris = Vec.with_capacity<[u32; 3]>(facets)
+    if prepared {
+        let box_tris: [[u32; 3]; 12] = [
+            [0u32, 3u32, 2u32], [0u32, 2u32, 1u32],
+            [4u32, 5u32, 6u32], [4u32, 6u32, 7u32],
+            [0u32, 1u32, 5u32], [0u32, 5u32, 4u32],
+            [3u32, 7u32, 6u32], [3u32, 6u32, 2u32],
+            [0u32, 4u32, 7u32], [0u32, 7u32, 3u32],
+            [1u32, 2u32, 6u32], [1u32, 6u32, 5u32],
+        ]
+        for i in 0u64..12u64 { tris.push(box_tris[i]) }
+    } else {
+        for i in 0u64..facets { tris.push(src_tris[i]) }
+    }
+
+    let reference = center
+    if has_part && !prepared {
+        let origin_ref = h_mul(balance, 1.0f32 / count.to_f32())
+        let vol6 = 0.0f32
+        let weighted: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        for fi in 0u64..facets {
+            let face = tris[fi]
+            if face[0u64].to_u64() >= count || face[1u64].to_u64() >= count || face[2u64].to_u64() >= count {
+                return GEOM_INDEX
+            }
+            let x = h_sub(v[face[0u64].to_u64()], origin_ref)
+            let y = h_sub(v[face[1u64].to_u64()], origin_ref)
+            let z = h_sub(v[face[2u64].to_u64()], origin_ref)
+            let six = std.f32.max(h_dot(x, h_cross(y, z)), 0.0f32)
+            vol6 = vol6 + six
+            weighted = h_add(weighted, h_mul(h_add(x, h_add(y, z)), six))
+        }
+        if vol6 < 1.0e-8f32 { return GEOM_FLAT }
+        reference = h_add(origin_ref, h_mul(weighted, 0.25f32 / vol6))
+    }
+
+    let p = h_add(b.translation, h_world_vec(a, reference))
+    let reach: [f32; 3] = if has_part {
+        let diff = h_sub(reference, center)
+        h_add(half, [std.f32.abs(diff[0u64]), std.f32.abs(diff[1u64]), std.f32.abs(diff[2u64])])
+    } else {
+        half
+    }
+    let rx = std.f32.abs(a[0u64][0u64]) * reach[0u64] + std.f32.abs(a[1u64][0u64]) * reach[1u64] + std.f32.abs(a[2u64][0u64]) * reach[2u64]
+    let rz = std.f32.abs(a[0u64][2u64]) * reach[0u64] + std.f32.abs(a[1u64][2u64]) * reach[1u64] + std.f32.abs(a[2u64][2u64]) * reach[2u64]
+    let radii: [f32; 2] = [rx, rz]
+    if !(prepared && has_part) {
+        if b.kind is .Dynamic {
+            plane.mask = receiving(b.owner, p, radii)
+        }
+        plane.incident = sample(plane.mask, p)
+    }
+    let level = plane.incident.height
+    let slope = plane.incident.normal
+    let n = h_local_vec(a, slope)
+    let distance = (level - p[1u64]) * slope[1u64]
+    let signed = Vec.filled<f32>(count, 0.0f32)
+    let min_idx: u64 = 0u64
+    let max_idx: u64 = 0u64
+    for j in 0u64..count {
+        signed[j] = h_dot(h_sub(v[j], reference), n) - distance
+        if signed[j] < signed[min_idx] { min_idx = j }
+        if signed[j] > signed[max_idx] { max_idx = j }
+    }
+    let dry = signed[min_idx] >= 0.0f32
+    let full = signed[max_idx] <= 0.0f32
+    let origin: [f32; 3] = if full || dry {
+        h_mul(balance, 1.0f32 / count.to_f32())
+    } else {
+        h_add(
+            v[min_idx],
+            h_mul(h_sub(v[max_idx], v[min_idx]), signed[min_idx] / (signed[min_idx] - signed[max_idx])),
+        )
+    }
+
+    let vertical = h_local_vec(a, [0.0f32, 1.0f32, 0.0f32])
+    let use_principal = has_part
+    let princ_axes: [[f32; 3]; 3] = match part {
+        .Some(pt) => pt.principal
+        .None => [[1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    }
+    let base_raw = h_cross(h_sub(origin, pivot), vertical)
+    let base = if use_principal { h_local_vec(princ_axes, base_raw) } else { base_raw }
+
+    let volume6 = 0.0f32
+    let wet6 = 0.0f32
+    let moment: [[f32; 4]; 8] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 8]
+    for ti in 0u64..facets {
+        let t = tris[ti]
+        let i = t[0u64].to_u64()
+        let j = t[1u64].to_u64()
+        let k = t[2u64].to_u64()
+        if i >= count || j >= count || k >= count { return GEOM_INDEX }
+        let q0 = signed[i] <= 0.0f32
+        let q1 = signed[j] <= 0.0f32
+        let q2 = signed[k] <= 0.0f32
+        let all = q0 == q1 && q1 == q2
+        if !all {
+            if q0 == q2 {
+                let tmp = i; i = j; j = k; k = tmp
+            } else if q0 == q1 {
+                let tmp = k; k = j; j = i; i = tmp
+            }
+        }
+        let x = h_sub(v[i], origin)
+        let y = h_sub(v[j], origin)
+        let z = h_sub(v[k], origin)
+        let six = std.f32.max(h_dot(x, h_cross(y, z)), 0.0f32)
+        volume6 = volume6 + six
+        if dry || (all && !q0) { continue }
+        let frac: f32 = 1.0f32
+        let weighted: [f32; 3] = h_add(x, h_add(y, z))
+        if !all {
+            let f = signed[i] / (signed[i] - signed[j])
+            let g = signed[i] / (signed[i] - signed[k])
+            let u = h_add(x, h_mul(h_sub(y, x), f))
+            let w = h_add(x, h_mul(h_sub(z, x), g))
+            let area = 0.5f32 * std.f32.abs(h_dot(h_cross(u, w), n))
+            plane.area = plane.area + area
+            let tu_raw = h_cross(u, vertical)
+            let tw_raw = h_cross(w, vertical)
+            let left = h_add(base, if use_principal { h_local_vec(princ_axes, tu_raw) } else { tu_raw })
+            let right = h_add(base, if use_principal { h_local_vec(princ_axes, tw_raw) } else { tw_raw })
+            for axis in 0u64..3u64 {
+                let lo = left[axis]
+                let hi = right[axis]
+                let mid = base[axis]
+                let sum = lo + hi + mid
+                plane.second[axis] = plane.second[axis] + area * (sum * sum + lo * lo + hi * hi + mid * mid) / 12.0f32
+            }
+            let fraction = f * g
+            let small = h_mul(h_add(x, h_add(u, w)), fraction)
+            if signed[i] <= 0.0f32 {
+                frac = fraction
+                weighted = small
+            } else {
+                frac = 1.0f32 - fraction
+                weighted = h_sub(h_add(x, h_add(y, z)), small)
+            }
+        }
+        let displaced = six * frac
+        if displaced <= 0.0f32 { continue }
+        wet6 = wet6 + displaced
+        let centroid = h_add(origin, h_mul(weighted, 0.25f32 / frac))
+        let along_f = (centroid[0u64] - low[0u64]) * (0.5f32 * GEOM_SECTIONS.to_f32()) / half[0u64]
+        let along_clamped: u64 = if along_f <= 0.0f32 {
+            0u64
+        } else {
+            let a_u = along_f.to_u64()
+            if a_u >= GEOM_SECTIONS { GEOM_SECTIONS - 1u64 } else { a_u }
+        }
+        let bin: u64 = if has_part {
+            0u64
+        } else {
+            2u64 * along_clamped + (if centroid[2u64] > center[2u64] { 1u64 } else { 0u64 })
+        }
+        for dim in 0u64..3u64 {
+            moment[bin][dim] = moment[bin][dim] + centroid[dim] * displaced
+        }
+        moment[bin][3u64] = moment[bin][3u64] + displaced
+    }
+    if volume6 < 1.0e-8f32 { return GEOM_FLAT }
+    plane.status = if prepared { PIECE_COLUMN } else { GEOM_CLIPPED }
+    plane.capacity = volume6 / 6.0f32
+    h.area = std.f32.max(plane.area, plane.capacity / (2.0f32 * half[1u64]))
+    let thickness = (wet6 / 6.0f32) / h.area
+    if thickness > 1.0e-9f32 {
+        for idx in 0u64..GEOM_BINS {
+            let mw = moment[idx][3u64]
+            if mw > 0.0f32 {
+                h.columns[idx] = [
+                    moment[idx][0u64] / mw,
+                    moment[idx][1u64] / mw - 0.5f32 * thickness,
+                    moment[idx][2u64] / mw,
+                    (mw / 6.0f32) / thickness,
+                ]
+                h.heights[idx] = thickness
+            }
+        }
+    }
+    0u32
+}
+
+/// Analytic prism integration when the wet boundary spans two complete box axes.
+@deterministic
+pub fn geom_prism_cut(
+    mut b: HydroBodyView,
+    member: GeomPart,
+    a: [[f32; 3]; 3],
+    mut h: SolvedHull,
+    mut bounds: [[f32; 3]; 3],
+    mut plane: GeomPlane,
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) -> bool {
+    let origin = bounds[0u64]
+    let extent = bounds[1u64]
+    let basis = h_axes(member.orientation)
+    let edge0 = h_mul(basis[0u64], extent[0u64])
+    let edge1 = h_mul(basis[1u64], extent[1u64])
+    let edge2 = h_mul(basis[2u64], extent[2u64])
+    let edges: [[f32; 3]; 3] = [edge0, edge1, edge2]
+    let half: [f32; 3] = [
+        std.f32.abs(edge0[0u64]) + std.f32.abs(edge1[0u64]) + std.f32.abs(edge2[0u64]),
+        std.f32.abs(edge0[1u64]) + std.f32.abs(edge1[1u64]) + std.f32.abs(edge2[1u64]),
+        std.f32.abs(edge0[2u64]) + std.f32.abs(edge1[2u64]) + std.f32.abs(edge2[2u64]),
+    ]
+    let p = h_add(b.translation, h_world_vec(a, origin))
+    let radii: [f32; 2] = [
+        std.f32.abs(a[0u64][0u64]) * half[0u64] + std.f32.abs(a[1u64][0u64]) * half[1u64] + std.f32.abs(a[2u64][0u64]) * half[2u64],
+        std.f32.abs(a[0u64][2u64]) * half[0u64] + std.f32.abs(a[1u64][2u64]) * half[1u64] + std.f32.abs(a[2u64][2u64]) * half[2u64],
+    ]
+    plane.mask = receiving(b.owner, p, radii)
+    plane.incident = sample(plane.mask, p)
+    let level = plane.incident.height
+    let normal = plane.incident.normal
+    let n = h_local_vec(a, normal)
+    let d = (level - p[1u64]) * normal[1u64]
+    let span: [f32; 3] = [h_dot(edge0, n), h_dot(edge1, n), h_dot(edge2, n)]
+    let ax = std.f32.abs(span[0u64])
+    let ay = std.f32.abs(span[1u64])
+    let az = std.f32.abs(span[2u64])
+    let support = ax + ay + az
+    let volume = 8.0f32 * extent[0u64] * extent[1u64] * extent[2u64]
+    let displaced = volume
+    let center = origin
+    if d <= -support {
+        displaced = 0.0f32
+    } else if d < support {
+        let k: u64 = if ax > std.f32.max(ay, az) { 0u64 } else if ay > az { 1u64 } else { 2u64 }
+        let u: u64 = (k + 1u64) % 3u64
+        let v_idx: u64 = (k + 2u64) % 3u64
+        let r = std.f32.abs(span[k])
+        if std.f32.abs(d) + std.f32.abs(span[u]) + std.f32.abs(span[v_idx]) > r || r < 1.0e-8f32 {
+            return false
+        }
+        let major = if span[k] < 0.0f32 { h_mul(edges[k], -1.0f32) } else { edges[k] }
+        let t = d / r
+        let b_slope = -span[u] / r
+        let c_slope = -span[v_idx] / r
+        let q = 1.0f32 + t
+        if q < 1.0e-5f32 { return false }
+        displaced = 0.5f32 * q * volume
+        let w = 0.5f32 * (t - 1.0f32) + (b_slope * b_slope + c_slope * c_slope) / (6.0f32 * q)
+        let lateral = h_mul(h_add(h_mul(edges[u], b_slope), h_mul(edges[v_idx], c_slope)), 1.0f32 / (3.0f32 * q))
+        center = h_add(origin, h_add(h_mul(major, w), lateral))
+        let up = h_local_vec(a, [0.0f32, 1.0f32, 0.0f32])
+        let base = h_local_vec(member.principal, h_cross(h_add(h_sub(origin, member.pivot), h_mul(major, t)), up))
+        let du = h_local_vec(member.principal, h_cross(h_add(edges[u], h_mul(major, b_slope)), up))
+        let dv = h_local_vec(member.principal, h_cross(h_add(edges[v_idx], h_mul(major, c_slope)), up))
+        plane.area = 0.5f32 * volume / r
+        plane.second = [
+            plane.area * (base[0u64] * base[0u64] + (du[0u64] * du[0u64] + dv[0u64] * dv[0u64]) / 3.0f32),
+            plane.area * (base[1u64] * base[1u64] + (du[1u64] * du[1u64] + dv[1u64] * dv[1u64]) / 3.0f32),
+            plane.area * (base[2u64] * base[2u64] + (du[2u64] * du[2u64] + dv[2u64] * dv[2u64]) / 3.0f32),
+        ]
+    }
+    b.dimensions = half
+    bounds = [origin, half, member.pivot]
+    plane.capacity = volume
+    plane.status = PIECE_COLUMN
+    h.area = std.f32.max(plane.area, volume / (2.0f32 * half[1u64]))
+    if displaced > 0.0f32 {
+        let depth = displaced / h.area
+        h.columns[0u64] = [center[0u64], center[1u64] - 0.5f32 * depth, center[2u64], h.area]
+        h.heights[0u64] = depth
+    }
+    true
+}

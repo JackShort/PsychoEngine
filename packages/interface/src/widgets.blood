@@ -1,0 +1,108 @@
+/// Slider (`Scale`) and toggle (`checkbox`, `switch`, `radio`) interaction logic.
+/// Matches `crates/interface/src/widgets.rs` (`f51dca77f`).
+namespace interface
+
+@derive(Copy, Eq, Show)
+pub struct SliderScale {
+    pub min: f64
+    pub max: f64
+    pub step: f64
+    pub value: f64
+    pub vertical: bool
+}
+
+priv fn slider_num(props: std.json.Value, id: str, fallback: f64) -> f64 fails { UiError } {
+    if !j_has(props, id) { return fallback }
+    match j_get_f64(props, id) {
+        .Some(n) => {
+            if std.f64.is_finite(n) && std.f64.abs(n) <= 1.0e12 { n }
+            else { fail UiError.Invalid("slider ${id} requires a finite number") }
+        }
+        .None => fail UiError.Invalid("slider ${id} requires a finite number")
+    }
+}
+
+pub fn SliderScale.read(props: std.json.Value) -> SliderScale fails { UiError } {
+    let min = slider_num(props, "min", 0.0)?
+    let max = slider_num(props, "max", 100.0)?
+    let step = slider_num(props, "step", 1.0)?
+    let value = slider_num(props, "value", min)?
+    let vertical = match j_get_str(props, "orientation") {
+        .Some(o) => {
+            if o == "vertical" { true }
+            else if o == "horizontal" { false }
+            else { fail UiError.Invalid("slider orientation must be horizontal or vertical") }
+        }
+        .None => false
+    }
+    if step <= 0.0 || max <= min || value < min || value > max || (max - min) / step > 1.0e9 {
+        fail UiError.Invalid("slider requires min < max, an in-range value and a positive step")
+    }
+    SliderScale { min, max, step, value, vertical }
+}
+
+pub fn SliderScale.change(s: SliderScale, request: f64) -> std.json.Value {
+    let value = if request >= s.max {
+        s.max
+    } else {
+        f64_clamp(s.min + std.f64.round((request - s.min) / s.step) * s.step, s.min, s.max)
+    }
+    let o = std.json.object()
+    o.push("value", j_f64(value))
+    o.push("previous", j_f64(s.value))
+    o.push("fraction", j_f64((value - s.min) / (s.max - s.min)))
+    o.finish()
+}
+
+pub fn widget_check(role: str, props: std.json.Value) fails { UiError } {
+    if !j_has(props, "onChange") { return }
+    if role == "slider" {
+        let _ = SliderScale.read(props)?
+    }
+    if (role == "checkbox" || role == "switch" || role == "radio") && j_has(props, "checked") {
+        if j_get_bool(props, "checked") is .None {
+            fail UiError.Invalid("checked must be a boolean")
+        }
+    }
+}
+
+pub fn slider_range_key(r: SliderScale, key: str, rtl: bool) -> Option<std.json.Value> {
+    let plus = if rtl { -r.step } else { r.step }
+    let to: f64 = if key == "Home" { r.min }
+        else if key == "End" { r.max }
+        else if key == "PageDown" { r.value - 10.0 * r.step }
+        else if key == "PageUp" { r.value + 10.0 * r.step }
+        else if key == "ArrowLeft" || key == "DPadLeft" { r.value - plus }
+        else if key == "ArrowRight" || key == "DPadRight" { r.value + plus }
+        else if key == "ArrowDown" { r.value - r.step }
+        else if key == "ArrowUp" { r.value + r.step }
+        else if key == "DPadDown" && r.vertical { r.value - r.step }
+        else if key == "DPadUp" && r.vertical { r.value + r.step }
+        else { return .None }
+    .Some(r.change(to))
+}
+
+pub fn slider_range_at_local(r: SliderScale, matrix: Affine2, local_box: Box2, rtl: bool, point: pe_math.Vec2) -> Option<std.json.Value> {
+    if std.f32.abs(matrix.determinant()) <= 1.0e-8f32 { return .None }
+    let local = matrix.inverse().transform_point2(point).sub(local_box.lo())
+    let pos = if r.vertical {
+        1.0f32 - local.y / local_box.height
+    } else {
+        local.x / local_box.width
+    }
+    if !r.vertical && rtl { pos = 1.0f32 - pos }
+    if !std.f32.is_finite(pos) { return .None }
+    .Some(r.change(r.min + f32_clamp(pos, 0.0f32, 1.0f32).to_f64() * (r.max - r.min)))
+}
+
+pub fn widget_toggled(role: str, props: std.json.Value) -> Option<std.json.Value> {
+    if !j_has(props, "onChange") { return .None }
+    if role != "switch" && role != "radio" && role != "checkbox" { return .None }
+    let old = j_get_flag(props, "checked")
+    let value = role == "radio" || !old
+    let o = std.json.object()
+    o.push("checked", j_bool(value))
+    o.push("value", j_bool(value))
+    o.push("previous", j_bool(old))
+    .Some(o.finish())
+}

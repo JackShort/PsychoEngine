@@ -1,0 +1,1621 @@
+/// Comprehensive end-to-end verification suite and `pkg/verify` property-based tests for
+/// `packages/engine/` (`name: "engine"`):
+/// 1. Store revisions, branches, 3-way semantic merge, revert, stage/commit, undo/redo,
+///    atomic checkpoint/rollback, sealed checkpoints, and `std.sys.Fs` disk persistence roundtrip.
+/// 2. Dependency DAG traversal, staleness/invalidation, provenance/Fab consent & credits,
+///    domain authoring ops (scene/prefab/scatter/assets/materials+MLB1/levels/audio/anim/UI+PUI/kits/shelf/library/collection).
+/// 3. MCP JSON-RPC 2.0 server (`initialize`, `tools/list`, `tools/call`, `resources/*`, `prompts/*`,
+///    batching, error codes), registered custom `pe_plugin.AuthorPlugin` + `Grant` matrix enforcement,
+///    daemon framing transport, HTTP/1.1 framing, `pe.ffi.net-tls` config, and leased `JobQueue`.
+/// 4. Metered authoring via `std.fuel.run_metered` + `MemoryBudget` (verifying trap + atomic
+///    store rollback!) AND live Baku-style `pe-script` `.venom` compile, `dlopen`, BLAKE3 cache-hit,
+///    `v1 -> v2` hot-reload, ABI rejection, and fault rollback against an in-memory project!
+/// 5. Deterministic bundle packer + live Brotli (`pe.ffi.codecs`) + Gzip + pure-Venom ZIP/TAR +
+///    BLAKE3 deduplication + incremental reuse + browser lockfile + desktop header/marker checks.
+/// 6. Headless `world.Run` runner + counterfactual `run_sweep` + all 4 G12 `world.EchoGame` QA
+///    routes + `profile_triage` + preview worker CLI/JSON protocol + diagnostic image/evidence/clip.
+/// 7. `pkg/verify` PBT suites on store checkpoint/rollback invariants & pack dedup/ZIP/TAR roundtrips.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Custom Test `pe_plugin.AuthorPlugin` Exercising `Grant` Matrix + MCP Dispatch
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct DemoAuthorPlugin {
+    tag: u32
+}
+
+impl pe_plugin.AuthorPlugin for DemoAuthorPlugin {
+    fn id(_p: DemoAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("demo")
+    }
+
+    fn register_commands(_p: DemoAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "demo.inspect"
+            domain: "demo"
+            grant: .Some(.Read)
+            effect: .Read
+            signature: "session"
+            result: "object"
+            summary: "Inspect demo plugin state."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "demo.stamp"
+            domain: "demo"
+            grant: .Some(.Commit)
+            effect: .Edit
+            signature: "session label"
+            result: "object"
+            summary: "Stamp a label via demo plugin (requires commit grant)."
+        })?
+    }
+
+    fn register_schemas(_p: DemoAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: "DemoBadge"
+            plugin: pe_plugin.PluginId.from_str_unchecked("demo")
+            summary: "Demo plugin badge component."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"}}}"
+        })?
+    }
+
+    fn execute_command(p: DemoAuthorPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        if cmd == "demo.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            return "{\"plugin\":\"demo\",\"tag\":${p.tag},\"revision\":\"${ctx.revision}\"}"
+        }
+        if cmd == "demo.stamp" {
+            ctx.require_grant(.Commit, cmd)?
+            return "{\"plugin\":\"demo\",\"stamped\":true,\"revision\":\"${ctx.revision}\",\"argsBytes\":${args_json.len()}}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "demo", method: cmd.clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Store Revisions, Branches, 3-Way Merge, Undo/Redo, Checkpoint/Rollback & Disk Roundtrip
+// ---------------------------------------------------------------------------
+
+test "store_revisions_branches_three_way_merge_undo_redo_and_checkpoint_rollback" {
+    let base_proj = Project.blank("demo-store", "Demo Store")
+    let st = ProjectStore.open_in_memory("/projects/demo-store", base_proj, "alice")
+    let main_head0 = match st.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    let (s_main, _) = match st.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+
+    // Fork feature branch at root
+    assert st.fork_branch(s_main, "feat", .None, false) is .Ok(_)
+    let (s_feat, _) = match st.open_session("alice", .Some("feat"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+
+    // Commit entity `lamp_a` on main
+    let p_main = match st.read_revision(main_head0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    let op_a = match parse_json_obj("{\"ops\":[{\"op\":\"create\",\"id\":\"lamp_a\",\"at\":[1,2,3]}]}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert apply_patch_batch(mut p_main, op_a) is .Ok(_)
+    let rev_main1 = match st.commit_tree(s_main, main_head0, .None, p_main, "add lamp_a") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+
+    // Stale CAS base check must return revision_conflict
+    let dummy = match st.read_revision(main_head0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    assert st.commit_tree(s_main, main_head0, .None, dummy, "stale") is .Err(EngineFault { code: "revision_conflict", .. })
+
+    // Commit independent entity `lamp_b` on feat
+    let p_feat = match st.read_revision(main_head0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    let op_b = match parse_json_obj("{\"ops\":[{\"op\":\"create\",\"id\":\"lamp_b\",\"at\":[-1,2,3]}]}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert apply_patch_batch(mut p_feat, op_b) is .Ok(_)
+    let _rev_feat1 = match st.commit_tree(s_feat, main_head0, .None, p_feat, "add lamp_b") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+
+    // 3-way semantic merge feat -> main combines both independent additions cleanly!
+    let (rev_merged, common) = match st.merge_branch(s_main, "feat", "merge feat") { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert common == main_head0
+    let p_merged = match st.read_revision(rev_merged.id) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    assert p_merged.find_entity_index("lamp_a") is .Some(_)
+    assert p_merged.find_entity_index("lamp_b") is .Some(_)
+    assert p_merged.scene.entities.len() == 3u64
+
+    // Linear undo -> back to rev_main1; redo -> back to rev_merged
+    let undone = match st.undo(s_main) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert undone == rev_main1.id
+    let redone = match st.redo(s_main) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert redone == rev_merged.id
+
+    // tx.stage + tx.commit
+    let p_st = match st.read_revision(rev_merged.id) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    p_st.game.name = "Staged Title"
+    let stage_rec = match st.stage_tree(s_main, rev_merged.id, p_st) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    let rev_staged = match st.commit_stage(s_main, stage_rec.id, "commit staged") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    let p_after_stage = match st.read_revision(rev_staged.id) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    assert p_after_stage.game.name == "Staged Title"
+
+    // Atomic store checkpoint + rollback restores exact store state digest!
+    let digest_before = st.state_digest()
+    st.checkpoint()
+    let p_mut = p_after_stage.clone_project()
+    p_mut.game.name = "Aborted Experiment"
+    assert st.commit_tree(s_main, rev_staged.id, .None, p_mut, "aborted") is .Ok(_)
+    assert st.state_digest() != digest_before
+    assert st.rollback()
+    assert st.state_digest() == digest_before
+    assert st.rollback_count == 1u64
+}
+
+test "store_disk_persistence_and_sealed_checkpoint_roundtrip" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/pe-engine-disk-roundtrip-test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let p = Project.blank("disk-game", "Disk Game")
+        let st = ProjectStore.open_in_memory(dir, p, "bob")
+        let (sess, _) = match st.open_session("bob", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let h0 = match st.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let p1 = match st.read_revision(h0) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        let patch = match parse_json_obj("{\"ops\":[{\"op\":\"create\",\"id\":\"pillar\",\"at\":[4,0,-2]},{\"op\":\"material.set\",\"id\":\"granite\",\"spec\":{\"baseColor\":\"#666b70\",\"roughness\":0.8,\"metallic\":0.0}}]}") {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        assert apply_patch_batch(mut p1, patch) is .Ok(_)
+        let r1 = match st.commit_tree(sess, h0, .None, p1, "add pillar & granite") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+        let orig_digest = st.state_digest()
+
+        // Save full store + working project files to disk and reload cleanly
+        assert st.save_to_disk(dir) is .Ok(())
+        let reloaded_store = match ProjectStore.load_from_disk(dir) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        assert reloaded_store.state_digest() == orig_digest
+        let reloaded_head = match reloaded_store.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert reloaded_head == r1.id
+
+        // Read materialized working tree back from disk and verify exact fingerprint
+        let disk_proj = match read_project_dir(dir) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        let store_proj = match reloaded_store.read_revision(reloaded_head) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        assert disk_proj.fingerprint() == store_proj.fingerprint()
+
+        // Sealed zlib+BLAKE3 checkpoint file roundtrip + tamper rejection
+        let cp_path = "${dir}/.engine/runs/cp_tick_60.mark"
+        let mark = CheckpointMark { ledger_json: "{\"tick\":60,\"events\":4}", state_bytes: std.bytes.of_str("binary-run-state-payload-0123456789") }
+        assert write_checkpoint_file(cp_path, mark) is .Ok(())
+        let read_back = match read_checkpoint_file(cp_path) { .Some(m) => move m, .None => { assert false; return } }
+        assert read_back.ledger_json == "{\"tick\":60,\"events\":4}"
+        assert std.text.from_utf8_lossy(read_back.state_bytes.view_of()) == "binary-run-state-payload-0123456789"
+
+        // Flip 1 byte in checkpoint file -> seal MUST reject it!
+        let raw_cp = std.sys.Fs.read(cp_path) catch { _ => { assert false; return } }
+        let last_idx = raw_cp.len() - 1u64
+        raw_cp[last_idx] = raw_cp[last_idx] ^ 1u8
+        assert (try std.sys.Fs.write(cp_path, raw_cp)).is_ok()
+        assert read_checkpoint_file(cp_path) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dependencies, Provenance, Authoring Domain Ops (Materials+MLB1, UI+PUI, Shelf, Library)
+// ---------------------------------------------------------------------------
+
+test "dependencies_dag_provenance_and_domain_authoring_ops" {
+    let p = Project.blank("domain-test", "Domain Test")
+    let patch_args = match parse_json_obj("{\"ops\":[{\"op\":\"prefab.define\",\"prefab\":\"crate\",\"components\":{\"Visual\":{\"kind\":\"box\"}}},{\"op\":\"scatter\",\"recipe\":\"crates\",\"prefab\":\"crate\",\"count\":5,\"seed\":42,\"tags\":[\"prop\"]},{\"op\":\"material.set\",\"id\":\"steel\",\"spec\":{\"baseColor\":\"#aeb6bf\",\"roughness\":0.3,\"metallic\":1.0}},{\"op\":\"material.instance\",\"id\":\"steel_dark\",\"parent\":\"steel\",\"params\":{\"roughness\":0.6}},{\"op\":\"level.set\",\"id\":\"dock\",\"spec\":{\"spawn\":[0,0,0]}},{\"op\":\"audio.set\",\"id\":\"bell\",\"spec\":{\"gain\":0.75}},{\"op\":\"animation.set\",\"id\":\"lift\",\"spec\":{\"duration\":2.0}},{\"op\":\"grading.set\",\"grading\":{\"exposure\":1.2,\"contrast\":1.05,\"saturation\":0.95}},{\"op\":\"kit.apply\",\"id\":\"starter\",\"kit\":{\"version\":1}},{\"op\":\"ui.set\",\"ui\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\"}}]}") {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    let before = p.clone_project()
+    assert apply_patch_batch(mut p, patch_args) is .Ok(_)
+    assert p.scene.entities.len() == 6u64 // camera + 5 scattered crates
+
+    // Import an asset with Fab provenance and reference it from an entity
+    let fab_settings = "{\"provenance\":{\"uid\":\"fab-123\",\"provider\":\"Fab\",\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"title\":\"Harbor Crate\",\"seller\":\"DockWorks\",\"url\":\"https://www.fab.com/listings/fab-123\",\"licenseUrl\":\"https://www.fab.com/eula\",\"free\":true}}"
+    let asset = match import_asset_bytes(mut p, "crate_mesh", "glb", b"fake-glb-mesh-bytes", "DockWorks", "Fab Standard", true, fab_settings) {
+        .Ok(a) => move a
+        .Err(_) => { assert false; return }
+    }
+    let ref_op = match parse_json_obj("{\"ops\":[{\"op\":\"component.set\",\"entity\":\"crates_0\",\"component\":\"Prop\",\"value\":{\"asset\":\"crate_mesh\"}}]}") {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    assert apply_patch_batch(mut p, ref_op) is .Ok(_)
+
+    // Dependency DAG walk + invalidation check
+    let diff = match diff_projects(before, p) { .Ok(d) => move d, .Err(_) => { assert false; return } }
+    let inv = invalidated_subsystems(before, p, diff.view_of())
+    assert inv.len() >= 4u64
+    let g = DependencyGraph.from_project(p)
+    let users = match g.walk("asset:crate_mesh", true, 8u64) { .Ok(u) => move u, .Err(_) => { assert false; return } }
+    assert users.len() >= 1u64
+
+    // Fab human consent + attribution credits
+    assert record_fab_consent("domain-test", "/root", "alice", "yes", 10u64) is .Err(EngineFault { code: "fab_consent_required", .. })
+    let consent = match record_fab_consent("domain-test", "/root", "alice", FAB_EULA_ACCEPT, 10u64) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    assert verify_fab_consent(.Some(consent), "domain-test", "/root", "alice") is .Ok(())
+    let credits = generate_credit_text(p)
+    assert credits.contains("Harbor Crate") && credits.contains("DockWorks")
+
+    // Real art.prepare_material_from_tile MLB1 BC7/ASTC/ETC2 bake + interface.pui cook
+    let baked = match bake_material_tile(1u32, 16u32, 180u8, 120u8, 80u8, 140u8, 20u8) {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    assert baked.bc7_bytes > 0u64 && baked.astc_bytes > 0u64 && baked.etc2_bytes > 0u64
+    let ui_cook = match validate_and_cook_ui(p) { .Ok(u) => move u, .Err(_) => { assert false; return } }
+    assert ui_cook.valid && ui_cook.pui_bytes > 0u64
+
+    // Sealed CookShelf LRU + AssetLibrary scope/grant check
+    let shelf = CookShelf.new(100u64)
+    shelf.keep("part_a", b"0123456789abcdef")
+    shelf.keep("part_b", b"fedcba9876543210")
+    assert shelf.find("part_a") is .Some(_)
+    let lib = AssetLibrary.new()
+    let lib_key = match lib.add_item("alice", "project", "domain-test", "/root", "r_1", asset, ["harbor"], b"fake-glb-mesh-bytes") {
+        .Ok(k) => k
+        .Err(_) => { assert false; return }
+    }
+    // Cross-project reuse blocked for project-scoped item!
+    let other_proj = Project.blank("other", "Other")
+    assert lib.use_item(lib_key, "alice", pe_plugin.GrantSet.all(), "/other-root", .None, mut other_proj, "reused") is .Err(EngineFault { code: "library_scope", .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. MCP JSON-RPC 2.0 End-to-End + Custom AuthorPlugin + Grant Matrix + Daemon Transport
+// ---------------------------------------------------------------------------
+
+test "mcp_jsonrpc_end_to_end_with_author_plugin_grant_enforcement_and_transport" {
+    let svc = EngineService.local("/projects/mcp-demo", Project.blank("mcp-demo", "MCP Demo"))
+    let demo_plugin = DemoAuthorPlugin { tag: 77u32 }
+
+    // Register AuthorPlugin + index commands for dynamic MCP discovery
+    let added = match svc.plugins.register_plugin<DemoAuthorPlugin>(demo_plugin) {
+        .Ok(n) => n
+        .Err(_) => { assert false; return }
+    }
+    assert added == 2u64
+    assert svc.plugins.index_command("demo", "demo.inspect") is .Ok(())
+    assert svc.plugins.index_command("demo", "demo.stamp") is .Ok(())
+    assert svc.plugins.schemas.contains("DemoBadge")
+
+    // Built-in command collision must be rejected!
+    assert svc.plugins.register_command("evil", pe_plugin.CommandDef {
+        name: "scene.patch", domain: "evil", grant: .Some(.Commit), effect: .Edit,
+        signature: "", result: "", summary: "collides"
+    }) is .Err(EngineFault { code: "invalid_command", .. })
+
+    let mcp = McpServer.new(["scene"], .None)
+
+    // 1. initialize
+    let init_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    assert init_reply.contains("\"protocolVersion\":\"2025-11-25\"") && init_reply.contains("\"psychoengine\"")
+
+    // 2. tools/list dynamically surfaces demo_inspect, demo_stamp, scene_patch, and call!
+    let list_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    assert list_reply.contains("\"demo_inspect\"") && list_reply.contains("\"demo_stamp\"") && list_reply.contains("\"scene_patch\"") && list_reply.contains("\"call\"")
+
+    // 3. Open READ-ONLY session via tools/call
+    let ro_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    let ro_v = match parse_json_obj(ro_reply) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    let ro_sid = match ro_v.get_view("result") {
+        .Some(rv) => match rv.get_view("structuredContent") {
+            .Some(sc) => match j_opt_str(sc, "session") { .Some(s) => s, .None => { assert false; return } }
+            .None => { assert false; return }
+        }
+        .None => { assert false; return }
+    }
+
+    // 4. Grant enforcement: demo_inspect (Grant.Read) SUCCEEDS; demo_stamp (Grant.Commit) DENIED!
+    let ok_insp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_inspect\",\"arguments\":{\"session\":\"${ro_sid}\"}}}") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    assert ok_insp.contains("\"isError\":false") && ok_insp.contains("\"tag\":77")
+
+    let denied_stamp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_stamp\",\"arguments\":{\"session\":\"${ro_sid}\",\"label\":\"gold\"}}}") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    assert denied_stamp.contains("\"isError\":true") && denied_stamp.contains("capability_denied")
+
+    // 5. Open FULL session and verify demo_stamp SUCCEEDS!
+    let rw_reply = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    let rw_v = match parse_json_obj(rw_reply) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    let rw_sid = match rw_v.get_view("result") {
+        .Some(rv) => match rv.get_view("structuredContent") {
+            .Some(sc) => match j_opt_str(sc, "session") { .Some(s) => s, .None => { assert false; return } }
+            .None => { assert false; return }
+        }
+        .None => { assert false; return }
+    }
+    let ok_stamp = match mcp.handle_raw_with_plugin<DemoAuthorPlugin>(mut svc, .Some(demo_plugin), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"demo_stamp\",\"arguments\":{\"session\":\"${rw_sid}\",\"label\":\"gold\"}}}") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    assert ok_stamp.contains("\"isError\":false") && ok_stamp.contains("\"stamped\":true")
+
+    // 6. resources/list & resources/read + missing resource (-32002)
+    let res_list = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/list\"}") { .Some(r) => r, .None => { assert false; return } }
+    assert res_list.contains("psychoengine://guide/scripts") && res_list.contains("psychoengine://session/${rw_sid}/project")
+    let res_read = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://guide/scripts\"}}") { .Some(r) => r, .None => { assert false; return } }
+    assert res_read.contains("Psychoscript is retired")
+    let res_miss = match mcp.handle_raw(mut svc, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"psychoengine://nope\"}}") { .Some(r) => r, .None => { assert false; return } }
+    assert res_miss.contains("-32002")
+
+    // 7. JSON-RPC 2.0 batching + notification suppression + parse error (-32700) + unknown method (-32601)
+    let batch = match mcp.handle_raw(mut svc, "[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}},{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"no_such_method\"}]") {
+        .Some(r) => r
+        .None => { assert false; return }
+    }
+    assert batch.contains("\"id\":11") && batch.contains("-32601") && mcp.cancelled_ids.len() == 1u64
+    let bad_json = match mcp.handle_raw(mut svc, "{not-valid-json") { .Some(r) => r, .None => { assert false; return } }
+    assert bad_json.contains("-32700")
+
+    // 8. Daemon envelope framing + Windows pipe/SDDL + HTTP/1.1 framing + TLS endpoint + Leased JobQueue
+    let req_env = "{\"api\":1,\"id\":\"req-1\",\"actor\":\"local\",\"op\":\"capabilities\",\"args\":{}}"
+    let framed = match encode_framed_line(req_env) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+    let (decoded_line, consumed) = match decode_framed_line(framed.view_of()) { .Ok(.Some(x)) => move x, _ => { assert false; return } }
+    assert consumed == framed.len()
+    let resp_env = handle_daemon_envelope(mut svc, decoded_line)
+    assert resp_env.contains("Venom (pe-script + --fuel)")
+    assert validate_windows_pipe_name("\\\\.\\pipe\\psychoengine-local") is .Ok(_)
+    assert validate_windows_pipe_name("\\\\server\\pipe\\bad") is .Err(_)
+    assert build_pipe_sddl("S-1-5-21-1000") is .Ok("O:S-1-5-21-1000D:P(A;;GA;;;S-1-5-21-1000)")
+    let http_req = match parse_http_request("POST /rpc HTTP/1.1\r\nHost: localhost\r\n\r\n{\"ping\":true}") { .Ok(h) => move h, .Err(_) => { assert false; return } }
+    assert http_req.method == "POST" && http_req.path == "/rpc" && http_req.body == "{\"ping\":true}"
+    let http_wire = encode_http_response(HttpResponse { status: 200u32, reason: "OK", content_type: "application/json", body: "{\"ok\":true}" })
+    assert http_wire.contains("Content-Length: 11")
+    let (tls_addr, tls_cfg) = local_tls_daemon_endpoint(8443u16, true)
+    assert tls_addr.port == 8443u16 && tls_cfg.require_client_auth == 1u32
+
+    // Leased job queue lifecycle
+    let job = match svc.jobs.enqueue("local", rw_sid, "r_0", "build.create", "{}") { .Ok(j) => move j, .Err(_) => { assert false; return } }
+    let lease = match svc.jobs.acquire_lease(job.id) { .Ok(l) => l, .Err(_) => { assert false; return } }
+    assert svc.jobs.report_progress(job.id, lease, 50u32) is .Ok(())
+    assert svc.jobs.report_progress(job.id, "wrong_lease", 75u32) is .Err(EngineFault { code: "lease_lost", .. })
+    assert svc.jobs.complete_job(job.id, lease, "{\"build\":\"ok\"}") is .Ok(_)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Metered Authoring (`std.fuel.run_metered` + `MemoryBudget`) & LIVE `pe-script` `.venom` Execution
+// ---------------------------------------------------------------------------
+
+test "metered_authoring_fuel_exhaustion_and_memory_budget_rollback_project_store" {
+    if std.perf.steps() != 0u64 { return }
+    let st = ProjectStore.open_in_memory("/projects/fuel-test", Project.blank("fuel-test", "Fuel Test"), "alice")
+    let (sess, _) = match st.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    let h0 = match st.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+    let clean_digest = st.state_digest()
+
+    // 1. Simulate a hostile infinite loop that mutates the store AND exhausts deterministic fuel!
+    let tiny_budget = AuthorBudget {
+        background: false
+        max_steps: 25u64
+        max_heap_bytes: 1024u64 * 1024u64
+        timeout_ms: 5000u64
+        max_calls: 16u64
+    }
+    let res_loop = run_metered_authoring(mut st, tiny_budget, |mut store, mut _mem| -> Result<str, EngineFault> {
+        let p = store.read_revision(h0)?
+        p.game.name = "Corrupted Half-Written Title"
+        let _ = store.commit_tree(sess, h0, .None, p, "mutated before trap")?
+        // Hostile infinite loop charging 1 fuel step per iteration (mirrors --fuel backedges!)
+        while true {
+            std.fuel.charge(1u64)
+        }
+        .Ok("{}")
+    })
+    assert res_loop is .Err(EngineFault { code: "fuel_exhausted", .. })
+    // Verify atomic checkpoint rollback restored ProjectStore bit-for-bit!
+    assert st.state_digest() == clean_digest
+    assert st.rollback_count == 1u64
+    let h_after = match st.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert h_after == h0
+
+    // 2. Exceed deterministic MemoryBudget -> returns memory_limit_exceeded AND rolls back!
+    let mem_budget = AuthorBudget {
+        background: false
+        max_steps: 1000u64
+        max_heap_bytes: 4096u64
+        timeout_ms: 5000u64
+        max_calls: 16u64
+    }
+    let res_mem = run_metered_authoring(mut st, mem_budget, |mut store, mut mem| -> Result<str, EngineFault> {
+        let p = store.read_revision(h0)?
+        p.game.name = "OOM Mutated Title"
+        let _ = store.commit_tree(sess, h0, .None, p, "before oom")?
+        reserve_author_memory(mut mem, 2048u64)?
+        reserve_author_memory(mut mem, 4096u64)?
+        .Ok("{}")
+    })
+    assert res_mem is .Err(EngineFault { code: "memory_limit_exceeded", .. })
+    assert st.state_digest() == clean_digest
+    assert st.rollback_count == 2u64
+
+    // 3. Well-behaved metered script commits cleanly and reports exact fuel + memory usage!
+    let ok_res = run_metered_authoring(mut st, mem_budget, |mut store, mut mem| -> Result<str, EngineFault> {
+        std.fuel.charge(7u64)
+        reserve_author_memory(mut mem, 512u64)?
+        let p = store.read_revision(h0)?
+        p.game.name = "Clean Metered Title"
+        let rev = store.commit_tree(sess, h0, .None, p, "clean commit")?
+        .Ok("{\"revision\":\"${rev.id}\"}")
+    })
+    match ok_res {
+        .Ok(out) => {
+            assert out.fuel_consumed == 7u64
+            assert out.memory_used == 512u64
+            assert !out.rolled_back
+        }
+        .Err(_) => assert false
+    }
+    assert st.state_digest() != clean_digest
+}
+
+test "live_pe_script_venom_execution_and_hot_reload_against_project_store" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        pe_script.ScriptDlRaw,
+    } {
+        let cache_dir = "/tmp/pe-engine-live-script-cache"
+        let _ = try std.sys.Fs.remove_tree(cache_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(cache_dir) }
+
+        let st = ProjectStore.open_in_memory("/projects/script-demo", Project.blank("script-demo", "Script Demo"), "alice")
+        let host = VenomScriptHost.default_v4(cache_dir)
+        let dl = std.text.from_utf8_lossy([36u8])
+
+        // Confinement rejects hostile std.Unsafe script BEFORE invoking compiler!
+        let hostile = "pub fn run(s: str, _i: str) -> Result<str, str> { let _ = std.Unsafe.null_ptr(); .Ok(s) }"
+        assert host.execute_against_store(mut st, "author.venom", "proj.v1", hostile, "10", "1", AuthorBudget.interactive()) is .Err(EngineFault { code: "confinement_denied", .. })
+
+        // Live .venom script v1: multiplies input by 10 and adds to counter state
+        let src_v1 = "pub fn run(state: str, input: str) -> Result<str, str> {\n    let cur = std.num.parse_u64(state.trim()) catch { _ => return .Err(\"bad_state\") }\n    let add = std.num.parse_u64(input.trim()) catch { _ => 1u64 }\n    .Ok(\"${dl}{cur + add * 10u64}\")\n}\n"
+        // Live .venom script v2: updated authoring rule (+100x instead of +10x), same schema!
+        let src_v2 = "pub fn run(state: str, input: str) -> Result<str, str> {\n    let cur = std.num.parse_u64(state.trim()) catch { _ => return .Err(\"bad_state\") }\n    let add = std.num.parse_u64(input.trim()) catch { _ => 1u64 }\n    .Ok(\"${dl}{cur + add * 100u64}\")\n}\n"
+        // Live .venom script v3: returns Err on "fault" to verify atomic rollback!
+        let src_v3 = "pub fn run(state: str, input: str) -> Result<str, str> {\n    if input == \"fault\" { return .Err(\"boom\") }\n    .Ok(state.clone())\n}\n"
+
+        // 1. Execute v1 against in-memory ProjectStore (cold compile -> cache_hit == false)
+        let r1 = match host.execute_against_store(mut st, "author.venom", "proj.v1", src_v1, "10", "3", AuthorBudget.interactive()) {
+            .Ok(o) => move o
+            .Err(_) => { assert false; return }
+        }
+        assert !r1.cache_hit && r1.next_state == "40"
+
+        // 2. Re-execute identical v1 -> instant BLAKE3 cache hit!
+        let r1_hit = match host.execute_against_store(mut st, "author.venom", "proj.v1", src_v1, "40", "2", AuthorBudget.interactive()) {
+            .Ok(o) => move o
+            .Err(_) => { assert false; return }
+        }
+        assert r1_hit.cache_hit && r1_hit.next_state == "60"
+
+        // 3. Drive LiveSessionHost v1 -> v2 state-preserving hot-reload + ABI rejection + v3 fault rollback!
+        let live_host = LiveSessionHost.new()
+        let inst = live_host.open_instance("s_live", "r_head", true, true, "5")
+        let hr = match live_host.run_live_script_hot_reload(
+            inst.id, host, "author.venom", "proj.v1",
+            src_v1, "2",
+            src_v2, "4",
+            .Some(src_v3), "fault",
+        ) {
+            .Ok(rep) => move rep
+            .Err(_) => { assert false; return }
+        }
+        assert hr.v1_state == "25"         // 5 + 2*10 = 25
+        assert hr.v2_state == "425"        // 25 + 4*100 = 425 (state preserved across hot-reload!)
+        assert hr.v1_cache_hit             // reused BLAKE3 cache from step 1!
+        assert hr.abi_mismatch_rejected
+        assert hr.fault_rolled_back
+        assert hr.final_state == "425"     // rolled back cleanly after v3 fault!
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deterministic Bundle Packer + Live Brotli + Pure-Venom ZIP/TAR + Browser & Desktop
+// ---------------------------------------------------------------------------
+
+test "deterministic_packer_brotli_roundtrip_zip_tar_browser_and_desktop" {
+    provide { pe.ffi.codecs.CodecsRaw } {
+        let p = Project.blank("pack-demo", "Pack Demo")
+        let extras = pe_codec.SortedMap.new<Vec<u8>>()
+        let shared_payload = std.bytes.of_str("PsychoEngine-Shared-Asset-Payload-0123456789-Repeated-Block-PsychoEngine-Shared-Asset-Payload-0123456789")
+        let copy_a = Vec.with_capacity<u8>(shared_payload.len()); copy_a.push_bytes(shared_payload.view_of())
+        let copy_b = Vec.with_capacity<u8>(shared_payload.len()); copy_b.push_bytes(shared_payload.view_of())
+        let _ = extras.insert("assets/a.bin", move copy_a)
+        let _ = extras.insert("assets/b.bin", move copy_b)
+
+        // Pack deterministically twice -> identical build_id and manifest_sha256!
+        let b1 = match pack_project_bundle(p, extras, ExportOptions.default()) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let b2 = match pack_project_bundle(p, extras, ExportOptions.default()) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        assert b1.build_id == b2.build_id
+        assert b1.manifest_sha256 == b2.manifest_sha256
+        assert b1.dedup.unique_count() < b1.dedup.logical_count()
+        assert b1.dedup.saved_bytes() >= shared_payload.len()
+        assert verify_packed_bundle(b1) is .Ok(_)
+
+        // Live Brotli compress + decompress roundtrip via pe.ffi.codecs.CodecsRaw
+        let big_text = "${b1.manifest_json}${b1.manifest_json}${b1.manifest_json}"
+        let big_bytes = std.bytes.of_str(big_text)
+        let br = match brotli_compress_bytes(big_bytes.view_of(), 6u32) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert br.len() < big_bytes.len()
+        let restored_br = match brotli_decompress_bytes(br.view_of(), big_bytes.len()) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert pe_codec.digest(restored_br.view_of()) == pe_codec.digest(big_bytes.view_of())
+
+        // Pure-Venom Gzip roundtrip
+        let gz = gzip_compress_bytes(big_bytes.view_of())
+        let restored_gz = match gzip_decompress_bytes(gz.view_of(), 1048576u64) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert pe_codec.digest(restored_gz.view_of()) == pe_codec.digest(big_bytes.view_of())
+
+        // Pure-Venom PKZIP write + read + CRC-32 verification
+        let zip_bytes = write_zip_archive(b1.files)
+        let zip_read = match read_zip_archive(zip_bytes.view_of()) { .Ok(m) => move m, .Err(_) => { assert false; return } }
+        assert zip_read.len() == b1.files.len()
+        let zip_man = match zip_read.get_view("manifest.json") { .Some(v) => v.view_of(), .None => { assert false; return } }
+        assert pe_codec.sha256(zip_man) == b1.manifest_sha256
+
+        // Pure-Venom POSIX USTAR TAR write + read + header checksum verification
+        let tar_bytes = match write_tar_archive(b1.files) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let tar_read = match read_tar_archive(tar_bytes.view_of()) { .Ok(m) => move m, .Err(_) => { assert false; return } }
+        assert tar_read.len() == b1.files.len()
+        let tar_man = match tar_read.get_view("manifest.json") { .Some(v) => v.view_of(), .None => { assert false; return } }
+        assert pe_codec.sha256(tar_man) == b1.manifest_sha256
+
+        // Web bundle lockfile & media URI encoding
+        let lockfile = generate_web_bundle_lockfile(b1)
+        assert lockfile.to_json().contains(b1.manifest_sha256)
+        assert encode_file_uri("/tmp/my game/ev 1.mp4") == "file:///tmp/my%20game/ev%201.mp4"
+        assert media_mime_for_path("clip.webm") is .Some("video/webm")
+
+        // Desktop binary header identification (Mach-O 64 arm64 + ELF64 x64) + Windows reserved names + authoring marker audit
+        let macho_arm64: [u8; 32] = [
+            0xcfu8, 0xfau8, 0xedu8, 0xfeu8, // 0xfeedfacf
+            0x0cu8, 0x00u8, 0x00u8, 0x01u8, // CPU_TYPE_ARM64
+            0u8, 0u8, 0u8, 0u8,
+            0x02u8, 0x00u8, 0x00u8, 0x00u8, // MH_EXECUTE
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        assert identify_binary(macho_arm64) is .Some((DesktopTarget { os: .Macos, arm64: true }, false))
+        let elf_x64: [u8; 24] = [
+            0x7fu8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            2u8, 0u8, 62u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        assert identify_binary(elf_x64) is .Some((DesktopTarget { os: .Linux, arm64: false }, false))
+        assert is_windows_reserved_name("CON") && is_windows_reserved_name("lpt3") && !is_windows_reserved_name("arcade")
+        assert DesktopTarget { os: .Windows, arm64: false }.executable_name("con") == "con-game.exe"
+
+        let tainted = std.bytes.of_str("binary // pe-authoring-only: studio-gizmo\nfn path_trace(ray) {}")
+        let markers = scan_authoring_markers(tainted.view_of())
+        assert !markers.is_clean() && markers.has_path_tracer && markers.authoring_tools.len() == 1u64
+
+        // Assemble clean macOS arm64 desktop ZIP package!
+        let pkg = match assemble_desktop_bundle(p, DesktopTarget { os: .Macos, arm64: true }, macho_arm64) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        assert pkg.archive_format == "zip" && pkg.executable == "pack-demo" && pkg.file_count >= 4u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Headless Runner, Counterfactual Sweep, All 4 G12 EchoGame QA Routes, Preview & Diagnostics
+// ---------------------------------------------------------------------------
+
+test "headless_runner_counterfactual_sweep_g12_echo_qa_preview_and_diagnostics" {
+    let host = RunnerHost.new()
+    let (rid, _) = match host.start_echo_run("s1", "r_1", 1u32, 0u8, 3600u32) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert host.schedule_input("s1", rid, "m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}") is .Ok(_)
+    assert host.schedule_input("s1", rid, "m61", 61u32, 0u8, "{}") is .Ok(_)
+    assert host.step_run("s1", rid, 88u32) is .Ok(_)
+
+    // Counterfactual sweep with 2 variants at tick 88: continue winning vs reverse away!
+    let v_win = SweepVariantSpec { name: "continue_win", fork_tick: 88u32, advance_ticks: 72u32, seed_override: .None, extra_inputs: Vec.new<world.Command>() }
+    let esc_cmds = Vec.new<world.Command>()
+    esc_cmds.push(world.Command.input("esc", 89u32, 0u8, "{\"moveX\":-1}"))
+    let v_esc = SweepVariantSpec { name: "escape_left", fork_tick: 88u32, advance_ticks: 72u32, seed_override: .None, extra_inputs: move esc_cmds }
+    let specs = Vec.new<SweepVariantSpec>()
+    specs.push(move v_win)
+    specs.push(move v_esc)
+
+    let sweep = match host.run_sweep("s1", rid, specs.view_of()) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert sweep.variants.len() == 2u64
+    assert sweep.variants[0u64].won
+    assert !sweep.variants[1u64].won
+    assert sweep.variants[0u64].digest != sweep.variants[1u64].digest
+
+    // All 4 G12 world.EchoGame QA routes PASS!
+    let qa = match run_echo_qa_checks(.None) { .Ok(q) => move q, .Err(_) => { assert false; return } }
+    assert qa.verdict == "pass" && qa.passed == 4u64 && qa.total == 4u64
+
+    // Deterministic profile triage
+    let tri = match run_profile_triage(60u32) { .Ok(t) => move t, .Err(_) => { assert false; return } }
+    assert tri.ticks == 60u32 && tri.status == "healthy" && tri.physics_boxes_digest != 0u64
+
+    // Preview worker CLI protocol matching targets/player-desktop/src/preview_worker.blood
+    let preq = PreviewRequest {
+        id: "cap_1", session_id: "s1", revision: "r_1", stage_key: "stg_demo",
+        worker_dir: "/tmp/pe-worker-1", width: 320u32, height: 180u32, frames: 3u32,
+        graphics_memory_mib: .Some(512u32), self_test: true,
+        camera_eye: [0.0f32, 8.0f32, 16.0f32], camera_target: [0.0f32, 1.0f32, 0.0f32],
+    }
+    let argv = build_preview_worker_argv(preq)
+    assert argv[0u64] == "--preview-worker" && argv[1u64] == "/tmp/pe-worker-1" && argv[2u64] == "--headless"
+    let pres = PreviewResponse {
+        id: "cap_1", mode: "preview-worker", ok: true, frames_rendered: 3u32,
+        draw_calls: 12u32, compute_dispatches: 6u32, readback_blake3: "deadbeef", shapes_blake3: "cafebabe", error: .None,
+    }
+    let pres_rt = match PreviewResponse.from_json(pres.to_json()) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert pres_rt.ok && pres_rt.frames_rendered == 3u32 && pres_rt.readback_blake3 == "deadbeef"
+
+    // EvidenceStore + diagnostic image tone/edge_alignment + ClipPlan validation
+    let evs = EvidenceStore.new()
+    let desc = match evs.retain("r_1", "application/json", b"{\"score\":100}", "{\"operation\":\"qa.check\"}") {
+        .Ok(d) => move d
+        .Err(_) => { assert false; return }
+    }
+    assert desc.id.starts_with("ev_")
+    assert evs.pin(desc.id, true) is .Ok(_)
+    let read_ev = match evs.read_artifact_json(desc.id, .None, .None) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert read_ev.contains("\"score\":100")
+
+    let img_a = RgbaImage.solid(8u32, 8u32, 64u8, 128u8, 192u8, 255u8)
+    let img_b = RgbaImage.solid(8u32, 8u32, 64u8, 128u8, 192u8, 255u8)
+    let tone = measure_image_tone(img_a)
+    assert tone.pixels == 64u64 && tone.mean_luma > 0.3 && tone.mean_luma < 0.7
+    let diff_eq = match compare_rgba_images(img_a, img_b, 2.0) { .Ok(m) => m, .Err(_) => { assert false; return } }
+    assert diff_eq.changed_pixels == 0u64 && diff_eq.edge_alignment == 1.0
+
+    let clip = ClipPlan { id: "flythrough", fps: 30u32, width: 1280u32, height: 720u32, start_tick: 0u32, end_tick: 120u32, keyframes: Vec.new<ClipKeyframe>() }
+    assert clip.validate() is .Ok(60u64)
+}
+
+// ---------------------------------------------------------------------------
+// 7. `pkg/verify` Property-Based Tests (PBT) on Store Rollback & Pack Dedup/ZIP/TAR
+// ---------------------------------------------------------------------------
+
+test "verify_pbt_store_revision_checkpoint_rollback_invariants" {
+    verify.property(seed: 20260401u64, trials: 64u64) { mut t =>
+        let st = ProjectStore.open_in_memory("/pbt/store", Project.blank("pbt", "PBT"), "tester")
+        let (sess, _) = match st.open_session("tester", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => return false
+        }
+        let steps = t.uint_span(1u64, 6u64)
+        for i in 0u64..steps {
+            let head = match st.branch_head("main") { .Ok(r) => r, .Err(_) => return false }
+            let p = match st.read_revision(head) { .Ok(x) => move x, .Err(_) => return false }
+            let eid = "e_${i}_${t.uint_span(1u64, 999u64)}"
+            if p.find_entity_index(eid) is .None {
+                p.scene.entities.push(EntityDoc.new(eid.clone(), eid))
+            }
+            if st.commit_tree(sess, head, .None, p, "step ${i}") is .Err(_) { return false }
+        }
+        // Checkpoint, perform N speculative mutations, then rollback -> exact digest match!
+        let snap_digest = st.state_digest()
+        let snap_head = match st.branch_head("main") { .Ok(r) => r, .Err(_) => return false }
+        st.checkpoint()
+
+        let spec_steps = t.uint_span(1u64, 4u64)
+        for j in 0u64..spec_steps {
+            let head = match st.branch_head("main") { .Ok(r) => r, .Err(_) => return false }
+            let p = match st.read_revision(head) { .Ok(x) => move x, .Err(_) => return false }
+            let eid = "spec_${j}_${t.uint_span(1u64, 999u64)}"
+            if p.find_entity_index(eid) is .None {
+                p.scene.entities.push(EntityDoc.new(eid.clone(), eid))
+            }
+            if st.commit_tree(sess, head, .None, p, "spec ${j}") is .Err(_) { return false }
+        }
+        if !st.rollback() { return false }
+        let after_head = match st.branch_head("main") { .Ok(r) => r, .Err(_) => return false }
+        if st.state_digest() != snap_digest || after_head != snap_head { return false }
+
+        // Undo then redo on main must preserve head identically!
+        if st.undo(sess) is .Err(_) { return false }
+        let redone = match st.redo(sess) { .Ok(r) => r, .Err(_) => return false }
+        redone == snap_head
+    }
+}
+
+test "verify_pbt_pack_content_dedup_and_zip_tar_roundtrip" {
+    verify.property(seed: 20260402u64, trials: 48u64) { mut t =>
+        let unique_n = t.uint_span(1u64, 4u64)
+        let dup_factor = t.uint_span(2u64, 4u64)
+        let dedup = ContentDedupStore.new()
+        let files = pe_codec.SortedMap.new<Vec<u8>>()
+
+        for u in 0u64..unique_n {
+            let len = t.uint_span(16u64, 192u64)
+            let payload = Vec.with_capacity<u8>(len)
+            let base = t.uint_span(1u64, 200u64).to_u8()
+            for bi in 0u64..len {
+                payload.push(((base.to_u64() + bi * 7u64 + u * 31u64) & 255u64).to_u8())
+            }
+            for d in 0u64..dup_factor {
+                let path = "blobs/u${u}_copy${d}.bin"
+                let _ = dedup.put(path, payload.view_of())
+                let copy = Vec.with_capacity<u8>(len)
+                copy.push_bytes(payload.view_of())
+                let _ = files.insert(path, move copy)
+            }
+        }
+
+        // Exact content deduplication invariant
+        if dedup.logical_count() != unique_n * dup_factor { return false }
+        if dedup.unique_count() != unique_n { return false }
+
+        // Pure-Venom ZIP roundtrip bit-for-bit invariant
+        let zip = write_zip_archive(files)
+        let zip_back = match read_zip_archive(zip.view_of()) { .Ok(m) => move m, .Err(_) => return false }
+        if zip_back.len() != files.len() { return false }
+
+        // Pure-Venom TAR roundtrip bit-for-bit invariant
+        let tar = match write_tar_archive(files) { .Ok(v) => move v, .Err(_) => return false }
+        let tar_back = match read_tar_archive(tar.view_of()) { .Ok(m) => move m, .Err(_) => return false }
+        if tar_back.len() != files.len() { return false }
+
+        for i in 0u64..files.len() {
+            if files.key_at(i) is .Some(k) && files.val_at_view(i) is .Some(orig) {
+                let orig_d = pe_codec.digest(orig.view_of())
+                let ok_z = match zip_back.get_view(k) { .Some(v) => pe_codec.digest(v.view_of()) == orig_d, .None => false }
+                let ok_t = match tar_back.get_view(k) { .Some(v) => pe_codec.digest(v.view_of()) == orig_d, .None => false }
+                if !ok_z || !ok_t { return false }
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Real SQLite WAL ACID Store, Crash/Rollback Recovery & Reopen Parity
+// ---------------------------------------------------------------------------
+
+test "sqlite_wal_store_acid_commits_branches_rollback_and_reopen" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-engine-test-sqlite-wal"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let initial = Project.blank("wal-demo", "SQLite WAL Demo")
+        let db = match SqliteProjectStore.open(root, .Some(initial), "alice", .Normal) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        assert db.journal_mode == "wal"
+        assert db.user_version == 3u32
+
+        // Open session + commit entity on main
+        let (sess, _) = match db.open_session("alice", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let r0 = match db.store.branch_head("main") { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let p1 = match db.store.read_revision(r0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        p1.scene.entities.push(EntityDoc.new("tower", "Tower"))
+        let rev1 = match db.commit_tree(sess, r0, .None, p1, "add tower") {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+
+        // CAS conflict on stale base MUST fail
+        let p_stale = match db.store.read_revision(r0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        p_stale.scene.entities.push(EntityDoc.new("conflict", "Conflict"))
+        assert db.commit_tree(sess, r0, .None, p_stale, "stale") is .Err(EngineFault { code: "revision_conflict", .. })
+
+        // Fork feature branch + commit + undo/redo + receipt
+        assert db.fork_branch(sess, "feat", .None, true) is .Ok(_)
+        let (fsess, _) = match db.open_session("alice", .Some("feat"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let pf = match db.store.read_revision(rev1.id) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        pf.scene.entities.push(EntityDoc.new("beacon", "Beacon"))
+        let rev_feat = match db.commit_tree(fsess, rev1.id, .None, pf, "add beacon") {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert db.save_receipt("alice", "scene.patch", "rk-wal-1", "hash-1", "{\"ok\":true}") is .Ok(())
+
+        // Simulate aborted/rolled-back write transaction (crash before COMMIT) -> DB stays 100% consistent!
+        let abort_sql = "PRAGMA foreign_keys=ON;\nBEGIN IMMEDIATE;\nINSERT INTO events(sequence,kind,who,data,created) VALUES(9999,'crash.uncommitted','alice','{}',9999);\nROLLBACK;\n"
+        assert sqlite3_exec_script(db.sqlite_bin, db.db_path, abort_sql) is .Ok(_)
+
+        // Verify live WAL status + integrity_check + explicit WAL checkpoint
+        let st_before = match db.status() { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        assert st_before.integrity_ok
+        assert st_before.journal_mode == "wal"
+        assert st_before.user_version == 3u32
+        assert st_before.revisions_count == 3u64
+        assert st_before.branches_count == 2u64
+        assert st_before.receipts_count == 1u64
+        let chk = match db.wal_checkpoint() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert chk.busy == 0u64
+
+        // Reopen completely fresh SqliteProjectStore from disk -> verify crash recovery & BLAKE3 tree integrity!
+        let reopened = match SqliteProjectStore.open(root, .None, "alice", .Normal) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.journal_mode == "wal"
+        assert reopened.store.branch_head("main") == .Ok(rev1.id)
+        assert reopened.store.branch_head("feat") == .Ok(rev_feat.id.clone())
+        let proj_feat = match reopened.store.read_revision(rev_feat.id) {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        assert proj_feat.scene.entities.len() == 3u64 // default camera + tower + beacon
+        assert reopened.store.check_receipt("alice", "scene.patch", "rk-wal-1", "hash-1") == .Ok(.Some("{\"ok\":true}"))
+        // Uncommitted crash event must NOT exist!
+        let has_crash_ev = false
+        for i in 0u64..reopened.store.events.len() {
+            if reopened.store.events[i].kind == "crash.uncommitted" { has_crash_ev = true }
+        }
+        assert !has_crash_ev
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Real Media Pipeline (`clip.blood`: WAV + Pure-Venom PNG + Real ffmpeg MP4)
+// ---------------------------------------------------------------------------
+
+test "clip_wav_png_and_real_ffmpeg_mp4_assembly" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        // 1. 48 kHz stereo PCM WAV + resample + validator
+        let pcm: [[f32; 2]; 480] = [[0.25f32, -0.25f32]; 480]
+        let wav = match encode_wav_48k_stereo(pcm) { .Ok(w) => move w, .Err(_) => { assert false; return } }
+        assert validate_wav_48k_stereo(wav.view_of(), 480u64) is .Ok(())
+
+        let src_24k = Vec.with_capacity<f32>(480u64)
+        for i in 0u64..240u64 {
+            let v = (i.to_f32() / 240.0f32) * 0.5f32
+            src_24k.push(v); src_24k.push(-v)
+        }
+        let resampled = match resample_stereo_wav(src_24k.view_of(), 24000u32, 480u64) {
+            .Ok(w) => move w
+            .Err(_) => { assert false; return }
+        }
+        assert validate_wav_48k_stereo(resampled.view_of(), 480u64) is .Ok(())
+
+        // 2. Pure-Venom RGBA PNG encoding + real ffmpeg H.264 MP4 clip assembly
+        let work = "/tmp/pe-engine-test-clip-mp4"
+        let _ = try std.sys.Fs.remove_tree(work)
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        assert (try std.sys.Fs.make_dir_all(work)).is_ok()
+
+        for f in 1u32..7u32 {
+            let img = RgbaImage.solid(64u32, 64u32, (f * 35u32).to_u8(), 96u8, (255u32 - f * 30u32).to_u8(), 255u8)
+            let png = match encode_rgba_png(img) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+            assert png.len() > 64u64 && png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+            let fpath = "${work}/${clip_frame_filename(f)}"
+            assert (try std.sys.Fs.write(fpath, png)).is_ok()
+        }
+        let wav_path = "${work}/audio.wav"
+        assert (try std.sys.Fs.write(wav_path, wav)).is_ok()
+
+        if discover_ffmpeg_bin() is .Some(_) {
+            let out_mp4 = "${work}/delivery.mp4"
+            let res = match encode_clip_mp4(ClipEncodeOptions {
+                frames_dir: work.clone()
+                wav_path: .Some(wav_path)
+                output_mp4: out_mp4.clone()
+                fps: 24u32
+                width: 64u32
+                height: 64u32
+                frame_count: 6u32
+                start_index: 1u32
+                prefer_swift: false
+                swift_adapter_path: .None
+            }) {
+                .Ok(r) => move r
+                .Err(_) => { assert false; return }
+            }
+            assert res.encoder == "ffmpeg"
+            assert res.bytes > 256u64
+            assert res.frames == 6u32
+            assert res.has_audio
+            assert is_hex_64(res.blake3) && is_hex_64(res.sha256)
+            assert res.to_json().contains("\"ok\":true")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Live Subprocess Preview Worker & Binary HTTP/1.1 Framing
+// ---------------------------------------------------------------------------
+
+test "preview_worker_live_subprocess_and_binary_http_framing" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        // Binary HTTP/1.1 Content-Length framing & MIME types
+        assert mime_type_for_path("/player_bg.wasm") == "application/wasm"
+        assert mime_type_for_path("/web/player.mjs") == "application/javascript; charset=utf-8"
+        assert strip_http_query("/player_bg.wasm?v=42#top") == "/player_bg.wasm"
+
+        let partial = "POST /api/mcp HTTP/1.1\r\nContent-Length: 10\r\n\r\n{\"a\":"
+        assert try_parse_complete_http_request(partial) is .Ok(.None)
+        let full = "POST /api/mcp HTTP/1.1\r\nContent-Length: 10\r\n\r\n{\"a\":1234}"
+        match try_parse_complete_http_request(full) {
+            .Ok(.Some(r)) => assert r.method == "POST" && r.path == "/api/mcp" && r.body == "{\"a\":1234}"
+            _ => assert false
+        }
+        let bin_body = Vec.new<u8>()
+        bin_body.push(0u8); bin_body.push(97u8); bin_body.push(115u8); bin_body.push(109u8)
+        let wire = encode_http_binary_response(HttpBinaryResponse {
+            status: 200u32
+            reason: "OK"
+            content_type: "application/wasm"
+            extra_headers: ""
+            body: move bin_body
+        }, false)
+        let wire_txt = std.text.from_utf8_lossy(wire.view_of())
+        assert wire_txt.contains("Content-Type: application/wasm\r\n")
+        assert wire_txt.contains("Content-Length: 4\r\n")
+
+        // Real subprocess preview worker roundtrip if target/native/psychoengine-player is present
+        let repo_root = "/Users/aster/Documents/PsychoEngine"
+        if discover_native_player_bin(repo_root) is .Some(bin) {
+            let wdir = "/tmp/pe-engine-test-preview-worker"
+            let _ = try std.sys.Fs.remove_tree(wdir)
+            defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+            let req = PreviewRequest {
+                id: "cap-live-1"
+                session_id: "s_test"
+                revision: "r_0"
+                stage_key: "stg_live"
+                worker_dir: wdir.clone()
+                width: 320u32
+                height: 180u32
+                frames: 2u32
+                graphics_memory_mib: .Some(512u32)
+                self_test: true
+                camera_eye: [0.0f32, 6.0f32, 14.0f32]
+                camera_target: [0.0f32, 1.0f32, 0.0f32]
+            }
+            let resp = match invoke_preview_worker(bin, req) {
+                .Ok(r) => move r
+                .Err(_) => { assert false; return }
+            }
+            assert resp.ok
+            assert resp.mode == "preview-worker"
+            assert resp.frames_rendered == 2u32
+            assert resp.draw_calls > 0u32
+            assert is_hex_64(resp.readback_blake3)
+            assert is_hex_64(resp.shapes_blake3)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. `origin/main` (`8cb8a1e02`) Parity: Browser Layers, Hand Tools, Jobs Sweep & Faults
+// ---------------------------------------------------------------------------
+
+test "origin_main_browser_layers_hand_tools_jobs_and_harness_fault_parity" {
+    provide { std.sys.SystemFs } {
+        // 1. browser_layers.blood (`0af3367f3`)
+        assert browser_layers_scene_name("scenery.json") == .Some("initial")
+        assert browser_layers_scene_name("levels/a/scenery.json") == .Some("levels/a")
+        assert browser_layers_scene_name("levels/a/notscenery.json") is .None
+        assert browser_layers_needed([0u32, 1u32, 400u32]) == 401u64
+
+        let scenes: [SceneLayerCount; 3] = [
+            SceneLayerCount { scene: "levels/a", layers: 300u64 },
+            SceneLayerCount { scene: "levels/c", layers: 401u64 },
+            SceneLayerCount { scene: "initial", layers: 257u64 },
+        ]
+        let holders: [LayerHolder; 2] = [
+            LayerHolder { name: "tower", layers: 9u64 },
+            LayerHolder { name: "hut", layers: 120u64 },
+        ]
+        // Native desktop target suppresses browser layer warning
+        assert browser_layers_warning_json(true, scenes, holders) is .None
+        match browser_layers_warning_json(false, scenes, holders) {
+            .Some(w) => {
+                assert w.contains("The scene levels/c needs 401 material layers, but a browser has 256.")
+                assert w.contains("2 more scenes have too many as well.")
+                assert w.contains("hut (120), tower (9)")
+            }
+            .None => assert false
+        }
+        assert browser_layers_plan_sentence(256u64, holders) is .None
+        assert browser_layers_plan_sentence(259u64, holders) is .Some(_)
+
+        // 2. desktop.blood player_script_misfit + explain_script_mismatch (`d36e4a569`, `039a9500c`)
+        assert player_script_misfit(b"bin pe-script-modules:v4 ok", "pe-script-modules:v4") is .None
+        assert player_script_misfit(b"bin pe-script-modules:v3 old", "pe-script-modules:v4") is .Some(_)
+        assert player_script_misfit(b"legacy unmarked binary", "pe-script-modules:v4") is .Some(_)
+        match explain_script_mismatch("Incompatible module bytes", true) {
+            .Some(s) => assert s.contains("PSYCHOENGINE_PLAYER_BIN") && s.contains("./scripts/build.sh")
+            .None => assert false
+        }
+
+        // 3. diagnostics.blood extract_harness_fault (`719f10576`)
+        let node_err = "file:///e/measure.mjs:11\nError: Build pin does not match manifest\n    at file:///e/measure.mjs:11:41\n"
+        assert extract_harness_fault(node_err) == "Error: Build pin does not match manifest"
+        assert extract_harness_fault("") == "it gave no message"
+
+        // 4. jobs.blood forgotten work folder sweep (`10160f553`) + adaptive wait
+        assert is_forgotten_work_folder_name("cinema_00112233445566778899aabbccddeeff")
+        assert !is_forgotten_work_folder_name("lease_00112233445566778899aabbccddeeff")
+        assert !is_forgotten_work_folder_name("trial-stage")
+        assert adaptive_job_wait_ms(0u64) == 5u64
+        assert adaptive_job_wait_ms(2000u64) == 60u64
+
+        let work_root = "/tmp/pe-engine-test-forgotten-work"
+        let _ = try std.sys.Fs.remove_tree(work_root)
+        defer { let _ = try std.sys.Fs.remove_tree(work_root) }
+        assert (try std.sys.Fs.make_dir_all("${work_root}/.engine/work/cinema_00112233445566778899aabbccddeeff")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${work_root}/.engine/work/lease_00112233445566778899aabbccddeeff")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${work_root}/.engine/work/trial-stage")).is_ok()
+        let no_active: [str; 0] = []
+        let swept = match sweep_forgotten_work_dirs(work_root, no_active) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert swept.len() == 1u64 && swept[0u64] == "cinema_00112233445566778899aabbccddeeff"
+        assert (std.sys.Fs.exists("${work_root}/.engine/work/lease_00112233445566778899aabbccddeeff") catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists("${work_root}/.engine/work/trial-stage") catch { std.sys.IoError { .. } => false })
+
+        // 5. live.blood hand tools: multi-select, rotate/scale/snap, place, duplicate/delete, concurrent agent merge!
+        let proj = Project.blank("hand-test", "Hand Test")
+        let hand = HandEditorState.new()
+        hand.snap = HandSnapConfig { grid_step: 0.5f32, edge_snap_dist: 0.0f32, ground_y: .Some(0.0f32), align_surface: true }
+        assert hand.place_entity(mut proj, "box_a", "Box A", "crate.glb", [1.2f32, 3.0f32, 0.2f32]) is .Ok(_)
+        assert hand.place_entity(mut proj, "box_b", "Box B", "crate.glb", [3.1f32, 3.0f32, 0.1f32]) is .Ok(_)
+        // Ground & grid snap applied (entities[0] is default camera; box_a is entities[1], box_b is entities[2])
+        assert proj.scene.entities[1u64].transform.translation[1u64] == 0.0f32
+        assert proj.scene.entities[1u64].transform.translation[0u64] == 1.0f32
+
+        // Multi-select + batch move/rotate/scale around centroid
+        assert hand.select(["box_a", "box_b"], false) == .Ok(2u64)
+        assert hand.apply_transform_batch(mut proj, [1.0f32, 0.0f32, 0.0f32], 90.0f32, [2.0f32, 2.0f32, 2.0f32]) == .Ok(2u64)
+        assert proj.scene.entities[1u64].transform.scale[0u64] == 2.0f32
+
+        // Concurrent agent-vs-hand merge (`103d6708b`): agent adds Light component while hand moves entity
+        let seen_base = proj.clone_project()
+        let latest = proj.clone_project()
+        let _ = latest.scene.entities[1u64].components.insert("Light", "{\"intensity\":5}")
+        let new_tr = seen_base.scene.entities[1u64].transform
+        new_tr.translation = [5.0f32, 0.0f32, 5.0f32]
+        let (merged, outcome) = merge_hand_transform_onto_latest(seen_base, latest, "box_a", new_tr)
+        assert outcome.applied && outcome.agent_edits_preserved == 1u64 && !outcome.hand_overrode_transform
+        assert merged.scene.entities[1u64].components.contains("Light")
+        assert merged.scene.entities[1u64].transform.translation[0u64] == 5.0f32
+
+        // Duplicate & delete + build check cache + parameter reload
+        let dups = hand.duplicate_selected(mut proj, [2.0f32, 0.0f32, 0.0f32])
+        assert dups.len() == 2u64 && proj.scene.entities.len() == 5u64
+        assert hand.delete_selected(mut proj) == 2u64 && proj.scene.entities.len() == 3u64
+        hand.mark_build_checked("b_1")
+        assert hand.is_build_checked("b_1") && !hand.is_build_checked("b_2")
+        hand.record_parameter_reload("gravity=9.81")
+        assert hand.last_parameter_line == "gravity=9.81"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `913ba58a0` (`--text` guide), `03609a768` (`scene.lint` -> `modeler`),
+//    & `0bb59db6d` (Scene Foundation in pack, preview/pages, deps, levels, project)
+// ---------------------------------------------------------------------------
+
+test "only_a_guide_is_asked_for_as_plain_text" {
+    let cases_text: [[str; 3]; 2] = [
+        ["guide", "ui", "--text"],
+        ["guide", "--text", "ui"],
+    ]
+    for i in 0u64..2u64 {
+        match parse_cli(cases_text[i]) {
+            .Ok(.Run(run)) => {
+                assert run.op == "guide"
+                assert run.text
+                assert run.data_json == "{\"topic\":\"ui\"}"
+            }
+            _ => assert false
+        }
+    }
+    match parse_cli(["guide", "ui"]) {
+        .Ok(.Run(run)) => {
+            assert !run.text
+            assert run.data_json == "{\"topic\":\"ui\"}"
+        }
+        _ => assert false
+    }
+    // Elsewhere `--text` stays a normal command option!
+    match parse_cli(["search", "--text", "ui"]) {
+        .Ok(.Run(run)) => {
+            assert !run.text
+            assert run.data_json == "{\"text\":\"ui\"}"
+        }
+        _ => assert false
+    }
+}
+
+test "scene_lint_names_modeler_when_missing" {
+    assert missing_plugin_for_operation("scene.lint") == .Some("modeler")
+    assert missing_plugin_for_operation("model.build") == .Some("modeler")
+    assert missing_plugin_for_operation("scene.bake") == .Some("light-baker")
+    assert missing_plugin_for_operation("scene.bakes") == .Some("light-baker")
+    assert missing_plugin_for_operation("scene.patch") is .None
+
+    let svc = EngineService.local("/tmp/pe-missing-modeler", Project.blank("lint-check", "Lint Check"))
+    match svc.call("scene.lint", "{}") {
+        .Ok(_) => assert false
+        .Err(f) => {
+            assert f.code == "missing_plugin"
+            assert f.message.contains("scene.lint") && f.message.contains("modeler")
+        }
+    }
+}
+
+test "only_pages_named_by_their_contents_belong_in_preview_pages" {
+    let name = "0123456789abcdef0123456789abcdef.mesh"
+    assert preview_page_cache_name("levels/ab/scenery/${name}") == .Some(name.clone())
+    let part = "foundation-${name}"
+    assert preview_page_cache_name("scenery/${part}") == .Some(part.clone())
+    let others: [str; 6] = [
+        "scenery/foundation.mesh",
+        "scenery/foundation-.mesh",
+        "scenery/models-32.mesh",
+        "123456789abcdef0123456789abcdef.mesh",
+        "0123456789ABCDEF0123456789abcdef.mesh",
+        "0123456789abcdef0123456789abcdef.mat",
+    ]
+    for i in 0u64..6u64 {
+        assert preview_page_cache_name(others[i]) is .None
+    }
+
+    let sample = std.bytes.of_str("part-geometry-payload")
+    let dig = pe_codec.digest(sample.view_of())
+    let db: [u8] = dig
+    let short32 = std.text.from_utf8_lossy(db[0u64..32u64])
+    assert verify_preview_page_digest("foundation-${short32}.mesh", sample.view_of())
+    assert verify_preview_page_digest("${short32}.mesh", sample.view_of())
+    assert !verify_preview_page_digest("foundation-00000000000000000000000000000000.mesh", sample.view_of())
+}
+
+test "pack_dependencies_levels_and_project_handle_foundation_parts" {
+    provide { pe.ffi.codecs.CodecsRaw } {
+        // 1. Startup classification: foundation + foundation-*.mesh are startup; detail pages are not
+        assert is_startup_bundle_file("scenery/foundation.mesh", false)
+        assert is_startup_bundle_file("scenery/foundation-aa.mesh", false)
+        assert !is_startup_bundle_file("scenery/bunker.mesh", false)
+        assert !is_startup_bundle_file("scenery/foundation-aa.mesh", true)
+
+        // 2. Pack bundle with foundation-aa.mesh passes verification, missing part fails naming tower
+        let proj = Project.blank("city-pack", "City Pack")
+        let scenery_json = "{\"pages\":[{\"parts\":[{\"name\":\"foundation-aa\",\"bytes\":64,\"models\":[\"tower\"],\"at\":[]}]}],\"materials\":[],\"actors\":[]}"
+        let extra = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = extra.insert("scenery.json", std.bytes.of_str(scenery_json))
+        let _ = extra.insert("scenery/foundation.mesh", Vec.filled<u8>(32u64, 1u8))
+        let _ = extra.insert("scenery/foundation-aa.mesh", Vec.filled<u8>(64u64, 2u8))
+        let _ = extra.insert("scenery/bunker.mesh", Vec.filled<u8>(128u64, 3u8))
+        let bundle = match pack_project_bundle(proj, extra, ExportOptions.default()) {
+            .Ok(b) => move b
+            .Err(_) => { assert false; return }
+        }
+        assert verify_packed_bundle(bundle) is .Ok(_)
+        // Check startup flags recorded in manifest entries
+        let found_aa_startup = false
+        let found_bunker_deferred = false
+        for i in 0u64..bundle.entries.len() {
+            if bundle.entries[i].logical_path == "scenery/foundation-aa.mesh" {
+                found_aa_startup = bundle.entries[i].startup
+            }
+            if bundle.entries[i].logical_path == "scenery/bunker.mesh" {
+                found_bunker_deferred = !bundle.entries[i].startup
+            }
+        }
+        assert found_aa_startup && found_bunker_deferred
+
+        // Missing foundation part refused with file name AND model name "tower"
+        let missing_map = pe_codec.SortedMap.new<bool>()
+        let _ = missing_map.insert("scenery/foundation.mesh", true)
+        match verify_scenery_foundation_parts(scenery_json, missing_map) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.message.contains("scenery/foundation-aa.mesh") && f.message.contains("tower")
+        }
+
+        // 3. Levels verify + cell index + collect_cooked_scenery_pages + dependencies
+        let m = art.SceneManifest.new()
+        let g = art.Geometry.new()
+        let (p0, b0) = g.encode(0u32, "foundation", 0u32)
+        p0.parts.push(art.FoundationPart { name: "foundation-aa", bytes: 64u64, models: ["tower"], at: Vec.new<[u32; 6]>() })
+        let (p1, b1) = g.encode(32u32, "detail-0", 1u32)
+        m.pages.push(move p0)
+        m.pages.push(move p1)
+        let (fnd_list, det_list) = cell_level_file_lists(m, "levels/a/", "levels/a/scenery.json")
+        assert fnd_list.len() == 3u64 && fnd_list[1u64] == "levels/a/scenery/foundation.mesh" && fnd_list[2u64] == "levels/a/scenery/foundation-aa.mesh"
+        assert det_list.len() == 1u64 && det_list[0u64] == "levels/a/scenery/detail-0.mesh"
+
+        let entries_ok = pe_codec.SortedMap.new<str>()
+        let _ = entries_ok.insert("levels/a/scenery.json", "ok")
+        let _ = entries_ok.insert("levels/a/scenery/foundation.mesh", "ok")
+        let _ = entries_ok.insert("levels/a/scenery/foundation-aa.mesh", "ok")
+        let _ = entries_ok.insert("levels/a/scenery/detail-0.mesh", "ok")
+        assert verify_level_scenery_files(m, "a", "levels/a/", entries_ok) is .Ok(_)
+        let _ = entries_ok.remove("levels/a/scenery/foundation-aa.mesh")
+        assert verify_level_scenery_files(m, "a", "levels/a/", entries_ok) is .Err(_)
+
+        let pkg = art.ScenePackage { index: move m, pages: [move b0, move b1], parts: [Vec.filled<u8>(64u64, 2u8)] }
+        let cooked_files = collect_cooked_scenery_pages(pkg)
+        assert cooked_files.len() == 3u64 && cooked_files[2u64].0 == "scenery/foundation-aa.mesh"
+
+        // Dependencies attach model asset directly to its own foundation part chunk
+        let dep_proj = Project.blank("dep-city", "Dep City")
+        let _ = dep_proj.assets.insert("tower", AssetRecord {
+            id: "tower", format: "glb", digest: pe_codec.digest_str("tower"), bytes: 64u64,
+            source: "assets/tower.glb", author: "local", license: "CC0-1.0", distribute: true, settings_json: "{}",
+        })
+        let dg = DependencyGraph.from_project(dep_proj)
+        let build_files = pe_codec.SortedMap.new<(str, u64)>()
+        let _ = build_files.insert("scenery.json", ("sha1", 10u64))
+        let _ = build_files.insert("scenery/foundation.mesh", ("sha2", 32u64))
+        let _ = build_files.insert("scenery/foundation-aa.mesh", ("sha3", 64u64))
+        dg.attach_build_chunks("b1", build_files)
+        let dep_scenery = "{\"pages\":[{\"parts\":[{\"name\":\"foundation-aa\",\"bytes\":64,\"models\":[\"tower\"],\"at\":[]}]}],\"visuals\":{\"models\":[{\"source\":\"tower\"}]}}"
+        dg.attach_scene_foundation("b1", .None, "", dep_scenery, build_files, dep_proj)
+        let users = match dg.walk("asset:tower", true, 4u64) {
+            .Ok(rows) => move rows
+            .Err(_) => { assert false; return }
+        }
+        let linked_part = false
+        for i in 0u64..users.len() {
+            if users[i].node.id == "chunk:b1/scenery/foundation-aa.mesh" { linked_part = true }
+        }
+        assert linked_part
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. `91c947034` (`runtime.draft`: BuildParts, obstacle, ID parity, tidy & rollback)
+// ---------------------------------------------------------------------------
+
+priv fn draft_test_scene() -> Project {
+    let p = Project.blank("draft-city", "Draft City")
+    let desk = EntityDoc.new("desk", "desk")
+    desk.transform.translation = [1.0f32, 0.4f32, 0.0f32]
+    let _ = desk.components.insert("Visual", "{\"kind\":\"box\",\"size\":[1.6,0.8,0.8],\"color\":\"#b5723c\",\"gi\":true}")
+    p.scene.entities.push(move desk)
+
+    let lamp = EntityDoc.new("lamp", "lamp")
+    lamp.parent = .Some("desk")
+    lamp.transform.translation = [0.0f32, 0.5f32, 0.0f32]
+    let _ = lamp.components.insert("Visual", "{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02}]}")
+    p.scene.entities.push(move lamp)
+
+    let crate_e = EntityDoc.new("crate", "crate")
+    crate_e.transform.translation = [2.0f32, 0.5f32, 3.0f32]
+    let _ = crate_e.components.insert("Visual", "{\"kind\":\"box\",\"bevel\":0.03,\"gi\":true}")
+    p.scene.entities.push(move crate_e)
+
+    let rock = EntityDoc.new("rock", "rock")
+    rock.transform.translation = [4.0f32, 0.0f32, 1.0f32]
+    let _ = rock.components.insert("Prop", "{\"kind\":\"rock\"}")
+    p.scene.entities.push(move rock)
+
+    let post = EntityDoc.new("post", "post")
+    post.transform.translation = [-3.0f32, 1.0f32, 0.0f32]
+    let _ = post.components.insert("Visual", "{\"kind\":\"box\"}")
+    p.scene.entities.push(move post)
+
+    let glow = EntityDoc.new("glow", "glow")
+    glow.parent = .Some("post")
+    glow.transform.translation = [0.0f32, 1.0f32, 0.0f32]
+    let _ = glow.components.insert("Light", "{\"color\":\"#ffffff\",\"lumens\":400,\"radius\":6}")
+    p.scene.entities.push(move glow)
+    p
+}
+
+test "a_draft_has_the_id_and_the_files_of_the_whole_build" {
+    provide { pe.ffi.codecs.CodecsRaw, std.sys.SystemFs } {
+        let old = draft_test_scene()
+        let extra = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = extra.insert("player.js", std.bytes.of_str("export {}"))
+        let _ = extra.insert("player_bg.wasm", std.bytes.of_str("player"))
+        let base_bundle = match pack_project_bundle(old, extra, ExportOptions.default()) {
+            .Ok(b) => move b
+            .Err(_) => { assert false; return }
+        }
+        assert is_valid_build_id(base_bundle.build_id)
+
+        // parts.b3 binary encode/decode & disk roundtrip
+        let tmp_dir = "/tmp/pe-engine-test-draft-parts"
+        let _ = try std.sys.Fs.remove_tree(tmp_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        assert (try std.sys.Fs.make_dir_all(tmp_dir)).is_ok()
+        assert base_bundle.parts.write_dir(tmp_dir) is .Ok(_)
+        let parts = match BuildParts.read_dir(tmp_dir) {
+            .Ok(.Some(p)) => move p
+            _ => { assert false; return }
+        }
+        assert parts.digests.len() == base_bundle.parts.digests.len() && !parts.coarse
+        // Missing parts.b3 returns Ok(None)
+        assert (match BuildParts.read_dir("/tmp/pe-engine-test-no-parts-here") { .Ok(.None) => true, _ => false })
+
+        // 1. Five draft-eligible edits: moved, turned, scaled, painted, a part
+        let moved = old.clone_project()
+        let .Some(di) = moved.find_entity_index("desk") else { assert false; return }
+        moved.scene.entities[di].transform.translation = [2.0f32, 1.0f32, -3.0f32]
+
+        let turned = old.clone_project()
+        let .Some(ti) = turned.find_entity_index("desk") else { assert false; return }
+        turned.scene.entities[ti].transform.rotation = [0.0f32, 0.6f32, 0.0f32, 0.8f32]
+
+        let scaled = old.clone_project()
+        let .Some(ci) = scaled.find_entity_index("crate") else { assert false; return }
+        scaled.scene.entities[ci].transform.rotation = [0.0f32, 0.6f32, 0.0f32, 0.8f32]
+        scaled.scene.entities[ci].transform.scale = [2.0f32, 1.0f32, 0.5f32]
+
+        let painted = old.clone_project()
+        let .Some(pi) = painted.find_entity_index("post") else { assert false; return }
+        let _ = painted.scene.entities[pi].components.insert("Visual", "{\"kind\":\"box\",\"color\":\"#1658ff\",\"roughness\":0.2,\"metallic\":1.0}")
+
+        let a_part = old.clone_project()
+        let .Some(li) = a_part.find_entity_index("lamp") else { assert false; return }
+        let _ = a_part.scene.entities[li].components.insert("Visual", "{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02,\"translation\":[0,2,0],\"color\":\"#00ff00\"}]}")
+
+        let eligible: [Project; 5] = [move moved, move turned, move scaled, move painted, move a_part]
+        for idx in 0u64..5u64 {
+            let next = eligible[idx]
+            assert draft_obstacle(old, next, false) is .None
+            let ex2 = pe_codec.SortedMap.new<Vec<u8>>()
+            let _ = ex2.insert("player.js", std.bytes.of_str("export {}"))
+            let _ = ex2.insert("player_bg.wasm", std.bytes.of_str("player"))
+            let built = match pack_project_bundle(next, ex2, ExportOptions.default()) {
+                .Ok(b) => move b
+                .Err(_) => { assert false; return }
+            }
+            let world_bytes = std.bytes.of_str(next.to_json())
+            let predicted = match parts.with_world(base_bundle.manifest_json, next, world_bytes.view_of(), base_bundle.template, false) {
+                .Ok(.Some(id)) => id
+                _ => { assert false; return }
+            }
+            assert predicted == built.build_id
+            assert built.build_id != base_bundle.build_id
+            // Only world.json digest differs from base build
+            for ei in 0u64..built.entries.len() {
+                let be = built.entries[ei]
+                let oe = base_bundle.entries[ei]
+                assert (be.sha256 == oe.sha256) == (be.logical_path != DRAFT_WORLD_FILE)
+            }
+        }
+
+        // 2. Rejected edits: moving Prop, moving parent of Light, bevel/size, scripts, deleted, renamed, levels, baked light
+        let moved_rock = old.clone_project()
+        let .Some(ri) = moved_rock.find_entity_index("rock") else { assert false; return }
+        moved_rock.scene.entities[ri].transform.translation[0u64] = 5.0f32
+        assert draft_obstacle(old, moved_rock, false) == .Some("what moved is part of the shared geometry or light")
+
+        let moved_post = old.clone_project()
+        let .Some(poi) = moved_post.find_entity_index("post") else { assert false; return }
+        moved_post.scene.entities[poi].transform.translation[0u64] = 5.0f32
+        assert draft_obstacle(old, moved_post, false) == .Some("what moved is part of the shared geometry or light")
+
+        let bevel_changed = old.clone_project()
+        let .Some(bi) = bevel_changed.find_entity_index("desk") else { assert false; return }
+        let _ = bevel_changed.scene.entities[bi].components.insert("Visual", "{\"kind\":\"box\",\"size\":[1.6,0.8,0.8],\"color\":\"#b5723c\",\"gi\":true,\"bevel\":0.05}")
+        assert draft_obstacle(old, bevel_changed, false) == .Some("more than places and colours changed")
+
+        let size_changed = old.clone_project()
+        let .Some(si) = size_changed.find_entity_index("desk") else { assert false; return }
+        let _ = size_changed.scene.entities[si].components.insert("Visual", "{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#b5723c\",\"gi\":true}")
+        assert draft_obstacle(old, size_changed, false) == .Some("more than places and colours changed")
+
+        let scripts_changed = old.clone_project()
+        scripts_changed.scripts = pe_codec.SortedMap.new<str>()
+        assert draft_obstacle(old, scripts_changed, false) == .Some("more than places and colours changed")
+
+        let deleted_ent = old.clone_project()
+        let _ = try deleted_ent.scene.entities.pop()
+        assert draft_obstacle(old, deleted_ent, false) == .Some("more than places and colours changed")
+
+        let renamed_ent = old.clone_project()
+        renamed_ent.scene.entities[1u64].name = "Table"
+        assert draft_obstacle(old, renamed_ent, false) == .Some("more than places and colours changed")
+
+        let with_levels = old.clone_project()
+        with_levels.game.levels_json = "{\"hall\":{\"scene\":\"hall\"}}"
+        assert draft_obstacle(old, with_levels, false) == .Some("the project has levels")
+
+        let with_light = old.clone_project()
+        let _ = with_light.assets.insert("lm0", AssetRecord {
+            id: "lm0", format: BAKED_LIGHT_FORMAT, digest: pe_codec.digest_str("lm0"), bytes: 16u64,
+            source: "assets/lm0.light", author: "local", license: "CC0-1.0", distribute: true, settings_json: "{}",
+        })
+        assert draft_obstacle(old, with_light, false) == .Some("the project has baked light")
+
+        // Rock that stayed put is still eligible
+        let stayed_rock = old.clone_project()
+        let .Some(ri2) = stayed_rock.find_entity_index("rock") else { assert false; return }
+        stayed_rock.scene.entities[ri2].transform.translation[0u64] = 4.0f32
+        assert draft_obstacle(old, stayed_rock, false) is .None
+
+        // Coarse rays: moving desk is fine, scaling crate or lamp part is rejected
+        let moved_desk_coarse = old.clone_project()
+        let .Some(di2) = moved_desk_coarse.find_entity_index("desk") else { assert false; return }
+        moved_desk_coarse.scene.entities[di2].transform.translation[0u64] = 9.0f32
+        assert draft_obstacle(old, moved_desk_coarse, true) is .None
+
+        let scaled_crate_coarse = old.clone_project()
+        let .Some(ci2) = scaled_crate_coarse.find_entity_index("crate") else { assert false; return }
+        scaled_crate_coarse.scene.entities[ci2].transform.scale[0u64] = 9.0f32
+        assert draft_obstacle(old, scaled_crate_coarse, true) == .Some("rays see its models as coarse as their scale allows")
+
+        let scaled_part_coarse = old.clone_project()
+        let .Some(li2) = scaled_part_coarse.find_entity_index("lamp") else { assert false; return }
+        let _ = scaled_part_coarse.scene.entities[li2].components.insert("Visual", "{\"kind\":\"group\",\"parts\":[{\"kind\":\"sphere\",\"size\":[0.2,0.2,0.2],\"scale\":[9,1,1]},{\"kind\":\"box\",\"size\":[0.1,0.3,0.1],\"bevel\":0.02}]}")
+        assert draft_obstacle(old, scaled_part_coarse, true) == .Some("rays see its models as coarse as their scale allows")
+
+        // Mismatched player HTML sha256 returns Ok(None)
+        let other_manifest = base_bundle.manifest_json.replace(
+            pe_codec.sha256(std.bytes.of_str(pack_html_page(base_bundle.template, base_bundle.build_id, old)).view_of()),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        assert (match parts.with_world(other_manifest, old, std.bytes.of_str("{}").view_of(), base_bundle.template, false) {
+            .Ok(.None) => true
+            _ => false
+        })
+
+        // 3. End-to-end EngineService `runtime.draft`, exclusion from build lists, chaining, verification, KEPT=8 & rollback
+        let svc = EngineService.local("/tmp/pe-draft-svc", old.clone_project())
+        let open_res = match svc.call("session.open", "{}") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let open_v = match parse_json_obj(open_res) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let sid = match j_req_str(open_v, "session") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r0 = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert svc.jobs.register_sealed_bundle(r0, base_bundle, true) is .Ok(_)
+
+        // Patch desk translation to commit r1
+        let patch1 = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${r0}\",\"requestKey\":\"p1\",\"ops\":[{\"op\":\"set\",\"entity\":\"desk\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[2,1,-3]}]}") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        let r1 = match j_req_str(match parse_json_obj(patch1) { .Ok(v) => move v, .Err(_) => { assert false; return } }, "revision") {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let d1_json = match svc.call("runtime.draft", "{\"session\":\"${sid}\",\"fromBuild\":\"${base_bundle.build_id}\",\"revision\":\"${r1}\"}") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        let d1_v = match parse_json_obj(d1_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_bool(d1_v, "draft", false)
+        let d1_build = match j_req_str(d1_v, "build") { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let d1_base = match j_req_str(d1_v, "base") { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert d1_base == base_bundle.build_id && d1_build != base_bundle.build_id
+
+        // Draft MUST NOT appear in build lists!
+        let build_list = svc.jobs.list_builds_ids()
+        assert build_list.len() == 1u64 && build_list[0u64] == base_bundle.build_id
+
+        // Verify draft manifest file resolution & next-snapshot verification
+        let .Some(dr1) = (match svc.live.drafts.find(svc.jobs, d1_build) { .Ok(x) => move x, .Err(_) => { assert false; return } }) else {
+            assert false; return
+        }
+        assert verify_draft_next(svc.jobs, dr1, pe_codec.SortedMap.new<bool>()) is .Ok(_)
+        let p_world = match resolve_draft_manifest_file("/proj/.engine", "/proj/.engine/drafts/${d1_build}", dr1.manifest_json, d1_build, "world.json") {
+            .Ok(p) => p, .Err(_) => { assert false; return }
+        }
+        let p_fnd = match resolve_draft_manifest_file("/proj/.engine", "/proj/.engine/drafts/${d1_build}", dr1.manifest_json, d1_build, "scenery/foundation.mesh") {
+            .Ok(p) => p, .Err(_) => { assert false; return }
+        }
+        assert p_world == "/proj/.engine/drafts/${d1_build}/app-${d1_build}/world.json"
+        assert p_fnd == "/proj/.engine/builds/${base_bundle.build_id}/app-${base_bundle.build_id}/scenery/foundation.mesh"
+        assert (match revision_for_build_or_draft(svc.jobs, svc.live.drafts, d1_build) { .Ok(r) => r == r1, .Err(_) => false })
+
+        // Tampered world.json refused with digest mismatch
+        let bad_dr = dr1.clone_draft()
+        bad_dr.world_bytes = std.bytes.of_str("{\"corrupt\":true}")
+        assert (match verify_draft_next(svc.jobs, bad_dr, pe_codec.SortedMap.new<bool>()) {
+            .Err(f) => f.message == "digest mismatch: world.json of a draft"
+            .Ok(_) => false
+        })
+
+        // Chaining drafts from a draft chases base cleanly & KEPT=8 evicts oldest
+        let cur_rev = r1.clone()
+        let cur_build = d1_build.clone()
+        for step in 2u64..11u64 {
+            let pr = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${cur_rev}\",\"requestKey\":\"p${step}\",\"ops\":[{\"op\":\"set\",\"entity\":\"desk\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[${step},1,-3]}]}") {
+                .Ok(s) => s, .Err(_) => { assert false; return }
+            }
+            cur_rev = match j_req_str(match parse_json_obj(pr) { .Ok(v) => move v, .Err(_) => { assert false; return } }, "revision") {
+                .Ok(r) => r, .Err(_) => { assert false; return }
+            }
+            let dr_s = match svc.call("runtime.draft", "{\"session\":\"${sid}\",\"fromBuild\":\"${cur_build}\",\"revision\":\"${cur_rev}\"}") {
+                .Ok(s) => s, .Err(_) => { assert false; return }
+            }
+            let dv = match parse_json_obj(dr_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+            assert j_opt_bool(dv, "draft", false)
+            assert (match j_req_str(dv, "base") { .Ok(b) => b == base_bundle.build_id, .Err(_) => false })
+            cur_build = match j_req_str(dv, "build") { .Ok(b) => b, .Err(_) => { assert false; return } }
+        }
+        assert svc.live.drafts.drafts.len() == DRAFT_KEPT
+        // Oldest draft d1_build was evicted!
+        assert (match svc.live.drafts.find(svc.jobs, d1_build) { .Ok(.None) => true, _ => false })
+
+        // Rollback removes draft cleanly
+        assert svc.live.drafts.rollback_draft(cur_build)
+        assert svc.live.drafts.rollbacks == 1u64
+        assert (match svc.live.drafts.find(svc.jobs, cur_build) { .Ok(.None) => true, _ => false })
+    }
+}
+
+test "rearranged_project_names_what_moved_with_all_that_hangs_on_it" {
+    let old = Project.blank("rearranged-test", "Rearranged Test")
+    old.scene.entities.clear()
+
+    let desk = EntityDoc.new("desk", "Desk")
+    let _ = desk.components.insert("Visual", "{\"kind\":\"box\"}")
+    old.scene.entities.push(move desk)
+
+    let lamp = EntityDoc.new("lamp", "Lamp")
+    lamp.parent = .Some("desk")
+    let _ = lamp.components.insert("Visual", "{\"kind\":\"box\"}")
+    old.scene.entities.push(move lamp)
+
+    let bulb = EntityDoc.new("bulb", "Bulb")
+    bulb.parent = .Some("lamp")
+    let _ = bulb.components.insert("Light", "{\"color\":\"#ffffff\",\"lumens\":100,\"radius\":2}")
+    old.scene.entities.push(move bulb)
+
+    let crate_e = EntityDoc.new("crate", "Crate")
+    let _ = crate_e.components.insert("Visual", "{\"kind\":\"box\"}")
+    old.scene.entities.push(move crate_e)
+
+    // Unchanged project -> empty changed and moved sets
+    let .Some(same) = RearrangedProject.between(old, old) else { assert false; return }
+    assert same.changed.len() == 0u64 && same.moved.len() == 0u64
+
+    // Moving desk carries lamp and bulb; bulb is a Light so shares == true
+    let moved_desk = old.clone_project()
+    moved_desk.scene.entities[0u64].transform.translation = [1.0f32, 0.0f32, 0.0f32]
+    let .Some(r_desk) = RearrangedProject.between(old, moved_desk) else { assert false; return }
+    assert r_desk.changed.len() == 1u64 && r_desk.changed.contains("desk")
+    assert r_desk.moved.len() == 3u64 && r_desk.moved.contains("bulb") && r_desk.moved.contains("desk") && r_desk.moved.contains("lamp")
+    assert r_desk.shares(moved_desk)
+
+    // Painting lamp changes only lamp, moves nothing, shares == false
+    let painted_lamp = old.clone_project()
+    let _ = painted_lamp.scene.entities[1u64].components.insert("Visual", "{\"kind\":\"box\",\"color\":\"#ff0000\"}")
+    let .Some(r_look) = RearrangedProject.between(old, painted_lamp) else { assert false; return }
+    assert r_look.changed.len() == 1u64 && r_look.changed.contains("lamp")
+    assert r_look.moved.len() == 0u64 && !r_look.shares(painted_lamp)
+
+    // Scaling crate moves crate, shares == false
+    let scaled_crate = old.clone_project()
+    scaled_crate.scene.entities[3u64].transform.scale = [2.0f32, 2.0f32, 2.0f32]
+    let .Some(r_crate) = RearrangedProject.between(old, scaled_crate) else { assert false; return }
+    assert r_crate.changed.contains("crate") && r_crate.moved.contains("crate") && !r_crate.shares(scaled_crate)
+
+    // Rename, size change, light lumens change, and entity removal all return None
+    let renamed = old.clone_project()
+    renamed.scene.entities[3u64].name = "Box"
+    assert RearrangedProject.between(old, renamed) is .None
+
+    let resized = old.clone_project()
+    let _ = resized.scene.entities[3u64].components.insert("Visual", "{\"kind\":\"box\",\"size\":[2,2,2]}")
+    assert RearrangedProject.between(old, resized) is .None
+
+    let dimmed = old.clone_project()
+    let _ = dimmed.scene.entities[2u64].components.insert("Light", "{\"color\":\"#ffffff\",\"lumens\":5,\"radius\":2}")
+    assert RearrangedProject.between(old, dimmed) is .None
+
+    let fewer = old.clone_project()
+    let _ = try fewer.scene.entities.pop()
+    assert RearrangedProject.between(old, fewer) is .None
+}

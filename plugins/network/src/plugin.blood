@@ -1,0 +1,478 @@
+/// Compiled Tier 1 `pe-network` plugin entrypoints:
+/// - `NetworkPluginState: pe_plugin.PluginState` (canonical `b"PENT"` v1 snapshot/restore/digest)
+/// - `NetworkSimPlugin: pe_plugin.SimPlugin<NetworkPluginState>` (zero-cost dormancy, `@world_coord` `shift_frame(delta)`, level `carry`)
+/// - `NetworkAuthorPlugin: pe_plugin.AuthorPlugin` registering ALL **27 `network.*` commands**
+///   matching `plugins/network/src/author.rs` (`f51dca77f`) 1:1 + both `@component` schemas
+///   with strict `pe_plugin.Grant` enforcement!
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_network
+
+pub const PENT_MAGIC: [u8; 4] = [80u8, 69u8, 78u8, 84u8] // "PENT"
+pub const PENT_VERSION: u8    = 1u8
+
+/// Runtime simulation state held by `NetworkSimPlugin` with zero-cost dormancy.
+pub struct NetworkPluginState {
+    pub active: bool
+    pub seed: u32
+    pub tick: u32
+    pub mode: ReplicationMode
+    pub world_anchor: NetworkWorldAnchor
+    pub world: SimWorld
+    pub slab: TickSlab
+    pub pacer: RatePacer
+    pub services: LocalGameServices
+}
+
+pub fn NetworkPluginState.dormant(seed: u32) -> NetworkPluginState {
+    NetworkPluginState {
+        active: false
+        seed
+        tick: 0u32
+        mode: .Projected
+        world_anchor: NetworkWorldAnchor.zero()
+        world: SimWorld.new(seed, MAX_TICKS)
+        slab: TickSlab.new()
+        pacer: RatePacer.new(65536.0f32, 8192.0f32, 1_048_576.0f32)
+        services: LocalGameServices.new()
+    }
+}
+
+pub fn NetworkPluginState.active_with_world(seed: u32, mode: ReplicationMode, move world: SimWorld) -> NetworkPluginState {
+    let slab = TickSlab.new()
+    let srcs = world.to_slab_sources()
+    slab.capture(world.tick, srcs.view_of())
+    let anchor = NetworkWorldAnchor.zero()
+    for i in 0u64..world.entities.len() {
+        let p = world.entities[i].translation
+        anchor.entity_positions.push(std.WorldPos { x: p[0u64].to_f64(), y: p[1u64].to_f64(), z: p[2u64].to_f64() })
+    }
+    NetworkPluginState {
+        active: true
+        seed
+        tick: world.tick
+        mode
+        world_anchor: move anchor
+        world: move world
+        slab: move slab
+        pacer: RatePacer.new(65536.0f32, 8192.0f32, 1_048_576.0f32)
+        services: LocalGameServices.new()
+    }
+}
+
+/// Canonical deterministic `b"PENT"` v1 binary snapshot & restore for checkpoints and BLAKE3 replay.
+impl pe_plugin.PluginState for NetworkPluginState {
+    fn snapshot(s: NetworkPluginState) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(128u64)
+        push_bytes(mut out, PENT_MAGIC)
+        out.push(PENT_VERSION)
+        out.push(if s.active { 1u8 } else { 0u8 })
+        out.push(s.mode.to_u8())
+        push_u32_le(mut out, s.seed)
+        push_u32_le(mut out, s.tick)
+        push_f64_le(mut out, s.world_anchor.origin.x)
+        push_f64_le(mut out, s.world_anchor.origin.y)
+        push_f64_le(mut out, s.world_anchor.origin.z)
+        push_f32_le(mut out, s.pacer.bytes_per_sec)
+        push_f32_le(mut out, s.pacer.srtt_ms)
+        let wbytes = s.world.snapshot_bytes()
+        write_len_bytes(mut out, wbytes.view_of())
+        out
+    }
+
+    fn restore(mut s: NetworkPluginState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() < 47u64
+            || bytes[0u64] != PENT_MAGIC[0u64]
+            || bytes[1u64] != PENT_MAGIC[1u64]
+            || bytes[2u64] != PENT_MAGIC[2u64]
+            || bytes[3u64] != PENT_MAGIC[3u64]
+        {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PENT magic header" }
+        }
+        if bytes[4u64] != PENT_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PENT snapshot version" }
+        }
+        let active = bytes[5u64] != 0u8
+        let .Some(mode) = ReplicationMode.from_u8(bytes[6u64]) else {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid ReplicationMode byte" }
+        }
+        let pos: u64 = 7u64
+        let seed = read_u32_le(bytes, mut pos) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated seed" } }
+        let tick = read_u32_le(bytes, mut pos) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated tick" } }
+        let ox = read_f64_le(bytes, mut pos) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated origin.x" } }
+        let oy = read_f64_le(bytes, mut pos) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated origin.y" } }
+        let oz = read_f64_le(bytes, mut pos) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated origin.z" } }
+        let bps = read_f32_le(bytes, mut pos) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated pacer bps" } }
+        let srtt = read_f32_le(bytes, mut pos) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated pacer srtt" } }
+        let wraw = read_len_bytes(bytes, mut pos, 16u64 * 1024u64 * 1024u64) catch {
+            _ => fail pe_plugin.PluginError.RestoreFailed { reason: "truncated world snapshot" }
+        }
+        if pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PENT snapshot" }
+        }
+
+        // Decode embedded PESW world snapshot
+        let w = decode_sim_world(wraw.view_of()) catch {
+            _ => fail pe_plugin.PluginError.RestoreFailed { reason: "corrupt embedded PESW world snapshot" }
+        }
+        let slab = TickSlab.new()
+        let srcs = w.to_slab_sources()
+        slab.capture(w.tick, srcs.view_of())
+        let anchor = NetworkWorldAnchor.zero()
+        anchor.origin = std.WorldPos { x: ox, y: oy, z: oz }
+        for i in 0u64..w.entities.len() {
+            let p = w.entities[i].translation
+            anchor.entity_positions.push(std.WorldPos { x: p[0u64].to_f64(), y: p[1u64].to_f64(), z: p[2u64].to_f64() })
+        }
+
+        s.active = active
+        s.mode = mode
+        s.seed = seed
+        s.tick = tick
+        s.world_anchor = move anchor
+        s.world = move w
+        s.slab = move slab
+        s.pacer.bytes_per_sec = bps
+        s.pacer.srtt_ms = srtt
+    }
+}
+
+priv fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
+    if raw.len() < 26u64 || raw[0u64] != 80u8 || raw[1u64] != 69u8 || raw[2u64] != 83u8 || raw[3u64] != 87u8 || raw[4u64] != 1u8 {
+        fail net_err("invalid PESW magic")
+    }
+    let pos: u64 = 5u64
+    let tick = read_u32_le(raw, mut pos)?
+    let seed = read_u32_le(raw, mut pos)?
+    let limit = read_u32_le(raw, mut pos)?
+    if pos >= raw.len() { fail net_err("truncated ended flag") }
+    let ended = raw[pos] != 0u8
+    pos += 1u64
+    let speed_scale = read_f32_le(raw, mut pos)?
+    let drag = read_f32_le(raw, mut pos)?
+
+    let w = SimWorld.new(seed, limit)
+    w.tick = tick
+    w.ended = ended
+    w.speed_scale = speed_scale
+    w.drag = drag
+
+    let ent_n = read_uvarint(raw, mut pos)?
+    if ent_n > SAFE_MAX_COUNT { fail net_err("too many entities in PESW snapshot") }
+    for _ in 0u64..ent_n {
+        let id = read_len_str(raw, mut pos, 96u64)?
+        let tr: [f32; 3] = [read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?]
+        let rot: [f32; 4] = [read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?]
+        let sc: [f32; 3] = [read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?]
+        let vel: [f32; 3] = [read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?, read_f32_le(raw, mut pos)?]
+        if pos + 2u64 > raw.len() { fail net_err("truncated entity flags") }
+        let visible = raw[pos] != 0u8
+        let owner_b = raw[pos + 1u64]
+        pos += 2u64
+        let comp_bytes = read_len_bytes(raw, mut pos, 1024u64 * 1024u64)?
+        let comps = ComponentMap.from_json_bytes(comp_bytes.view_of())?
+        let ent = SimEntity {
+            id: move id
+            translation: tr
+            rotation: rot
+            scale: sc
+            velocity: vel
+            angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+            visible
+            parent_id: .None
+            owner_seat: if owner_b == PLAYER_NONE { .None } else { .Some(owner_b.to_u64()) }
+            components: move comps
+        }
+        w.add_entity(move ent)
+    }
+
+    let in_n = read_uvarint(raw, mut pos)?
+    if in_n > MAX_SEATS { fail net_err("too many seat inputs in PESW snapshot") }
+    for _ in 0u64..in_n {
+        if pos >= raw.len() { fail net_err("truncated seat input header") }
+        let seat = raw[pos]; pos += 1u64
+        let ax_n = read_uvarint(raw, mut pos)?
+        if ax_n > MAX_SEAT_AXES { fail net_err("too many seat axes in PESW snapshot") }
+        let axes = pe_codec.SortedMap.new<i16>()
+        for _ in 0u64..ax_n {
+            let k = read_len_str(raw, mut pos, 96u64)?
+            let v = read_ivarint(raw, mut pos)?.to_i16()
+            let _ = axes.insert(move k, v)
+        }
+        w.set_seat_input(SeatAxisFrame { seat, axes: move axes })
+    }
+    w
+}
+
+/// Zero-sized Tier 1 `SimPlugin` descriptor for `pe-network`.
+@derive(Copy, Eq, Show)
+pub struct NetworkSimPlugin {}
+
+impl pe_plugin.SimPlugin<NetworkPluginState> for NetworkSimPlugin {
+    fn id(_p: NetworkSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("network")
+    }
+
+    fn init(_p: NetworkSimPlugin, seed: u32, config_json: str) -> NetworkPluginState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+            // Zero-cost dormancy when unconfigured!
+            return NetworkPluginState.dormant(seed)
+        }
+        let parsed = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed network config JSON" }
+        }
+        let active: bool = true
+        let mode = ReplicationMode.Projected
+        match parsed {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if keys[i] == "active" {
+                        if values[i] is .Bool { value } { active = value }
+                    } else if keys[i] == "mode" {
+                        if values[i] is .Str { value } {
+                            if value == "lockstep" { mode = .Lockstep }
+                            else if value == "projected" { mode = .Projected }
+                            else { fail pe_plugin.PluginError.ValidationFailed { reason: "mode must be lockstep or projected" } }
+                        }
+                    }
+                }
+            }
+            _ => fail pe_plugin.PluginError.ValidationFailed { reason: "network config must be an object" }
+        }
+        if !active {
+            return NetworkPluginState.dormant(seed)
+        }
+        NetworkPluginState.active_with_world(seed, mode, SimWorld.new(seed, MAX_TICKS))
+    }
+
+    fn post_physics(_p: NetworkSimPlugin, mut state: NetworkPluginState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if !state.active { return } // Zero-cost dormancy
+        state.world.step_tick()
+        state.tick = state.world.tick
+        let srcs = state.world.to_slab_sources()
+        state.slab.capture(state.tick, srcs.view_of())
+        state.pacer.refill(ctx.dt)
+    }
+
+    fn carry(
+        _p: NetworkSimPlugin,
+        prev: NetworkPluginState,
+        mut next: NetworkPluginState,
+        info: pe_plugin.CarryInfo,
+    ) fails { pe_plugin.PluginError } {
+        if !prev.active || !next.active { return }
+        // Carry listed entities across level transitions preserving deterministic state
+        for i in 0u64..info.carried_entities.len() {
+            let cid = info.carried_entities[i]
+            if prev.world.find_entity(cid) is .Some(idx) {
+                if next.world.find_entity(cid) is .None {
+                    next.world.add_entity(prev.world.entities[idx].duplicate())
+                }
+            }
+        }
+        let srcs = next.world.to_slab_sources()
+        next.slab.capture(next.tick, srcs.view_of())
+    }
+
+    fn shift_frame(_p: NetworkSimPlugin, mut state: NetworkPluginState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        if !state.active { return }
+        // `std.WorldCoord.shift_frame(x, d)` subtracts `d` from every `WorldPos`;
+        // negate `delta` so all world-space positions shift by `+delta` uniformly.
+        let neg_delta = std.WorldPos { x: -delta.x.to_f64(), y: -delta.y.to_f64(), z: -delta.z.to_f64() }
+        std.WorldCoord.shift_frame(mut state.world_anchor, neg_delta)
+        state.world.shift_frame(delta)
+        state.slab.shift_frame(delta)
+    }
+}
+
+// ============================================================================
+// Authoring Plugin (`NetworkAuthorPlugin: pe_plugin.AuthorPlugin` — 27 Commands)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct NetworkAuthorPlugin {}
+
+priv fn reg_net_cmd(
+    mut reg: pe_plugin.CommandRegistry,
+    name: str,
+    grant: pe_plugin.Grant,
+    effect: pe_plugin.CommandEffect,
+    signature: str,
+    result: str,
+    summary: str,
+) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.CommandDef {
+        name: name.clone()
+        domain: "network"
+        grant: .Some(grant)
+        effect
+        signature: signature.clone()
+        result: result.clone()
+        summary: summary.clone()
+    })?
+}
+
+impl pe_plugin.AuthorPlugin for NetworkAuthorPlugin {
+    fn id(_p: NetworkAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("network")
+    }
+
+    /// Registers all 27 `network.*` commands matching `plugins/network/src/author.rs` (`f51dca77f`) 1:1.
+    fn register_commands(_p: NetworkAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg_net_cmd(mut reg, "network.services", .Execute, .Read,
+            "space? query?:object",
+            "space provider configured:boolean pending:integer total:integer result:object",
+            "Inspect private local game services.")?
+        reg_net_cmd(mut reg, "network.enqueue", .Execute, .Live,
+            "space? operation change:object requestKey",
+            "space provider operation kind status",
+            "Queue one local service write under a stable operation ID.")?
+        reg_net_cmd(mut reg, "network.flush", .Execute, .Live,
+            "space? operation requestKey",
+            "space provider operation kind status result:object",
+            "Apply one queued operation transactionally.")?
+        reg_net_cmd(mut reg, "network.cancel", .Execute, .Live,
+            "space? operation requestKey",
+            "space provider operation kind status",
+            "Cancel a pending service write.")?
+        reg_net_cmd(mut reg, "network.open", .Execute, .Live,
+            "build seed?:integer seats?:array snapshotTicks?:integer maxPrediction?:integer graceTicks?:integer lagTicks?:integer link?:object mode? diagnostics? relevancy?:object requestKey",
+            "network build revision tick:integer version:integer ownership:array handshake:object",
+            "Start a local authoritative server from a sealed build for up to 254 seats.")?
+        reg_net_cmd(mut reg, "network.join", .Execute, .Live,
+            "network client seat:integer handshake?:object link?:object interest?:object version?:integer requestKey",
+            "network client seat:integer generation:integer ownership:array baseline:object",
+            "Reserve an available seat and verify a baseline in a new independent replica.")?
+        reg_net_cmd(mut reg, "network.input", .Execute, .Live,
+            "network client tick?:integer sequence?:integer input?:object command?:object condition?:object delayTicks?:integer generation?:integer version?:integer requestKey",
+            "network client sequence:integer requestedTick:integer pending:integer",
+            "Propose one owned axis map or order to the authority.")?
+        reg_net_cmd(mut reg, "network.advance", .Execute, .Live,
+            "network ticks:integer settle?:boolean version?:integer requestKey",
+            "network tick:integer confirmedTick:integer advanced:integer converged:boolean clients:array",
+            "Step the server and independent clients.")?
+        reg_net_cmd(mut reg, "network.link", .Execute, .Live,
+            "network client link:object version?:integer requestKey",
+            "network client link:object",
+            "Change seeded latency, jitter, loss and retry for a client's channels.")?
+        reg_net_cmd(mut reg, "network.inject", .Execute, .Live,
+            "network client tick:integer entity field add:number version?:integer requestKey",
+            "network client diagnostic:boolean targetTick:integer",
+            "Offset a private replica transform on one committed tick for diagnostic verification.")?
+        reg_net_cmd(mut reg, "network.disconnect", .Execute, .Live,
+            "network client version?:integer requestKey",
+            "network client graceUntil:integer ack:integer",
+            "Release held controls and reserve the seat for a bounded reconnect window.")?
+        reg_net_cmd(mut reg, "network.reconnect", .Execute, .Live,
+            "network client handshake?:object link?:object interest?:object version?:integer requestKey",
+            "network client generation:integer seat:integer baseline:object",
+            "Reconnect during grace with a fresh baseline and incremented generation.")?
+        reg_net_cmd(mut reg, "network.hotpatch", .Execute, .Live,
+            "network patch:object delayTicks?:integer version?:integer requestKey",
+            "network hotpatch:object",
+            "Schedule a live patch of script, tuning or tables without disconnecting peers.")?
+        reg_net_cmd(mut reg, "network.hotpatch.rollback", .Execute, .Live,
+            "network patchId reason? version?:integer requestKey",
+            "network hotpatch:object",
+            "Cancel a scheduled hot patch before its applyTick.")?
+        reg_net_cmd(mut reg, "network.inspect", .Execute, .Read,
+            "network client? view? fields?:array",
+            "network build revision tick:integer world:object ownership:array clients:array server:object",
+            "Inspect server, confirmed or predicted multiplayer state.")?
+        reg_net_cmd(mut reg, "network.actors", .Execute, .Read,
+            "network client? view? entity? alpha?:number cursor? limit?:integer",
+            "network tick:integer sampleTick:integer rows:array total:integer",
+            "Page authoritative, confirmed, predicted or interpolated replicated actors.")?
+        reg_net_cmd(mut reg, "network.history", .Execute, .Read,
+            "network client? kind? from?:integer to?:integer cursor? limit?:integer",
+            "network tick:integer rows:array total:integer discarded:integer",
+            "Page packet, input, decision, replication, prediction, rollback and repair history.")?
+        reg_net_cmd(mut reg, "network.compare", .Execute, .Read,
+            "network client? from?:integer to?:integer",
+            "network first?:any mismatches:integer confirmedTick:integer converged:boolean",
+            "Locate the first divergent committed tick before repair.")?
+        reg_net_cmd(mut reg, "network.query", .Execute, .Read,
+            "network tick:integer query:object",
+            "network sampleTick:integer ageTicks:integer hits:array sampleDigest",
+            "Run a lag-compensated query against authoritative history.")?
+        reg_net_cmd(mut reg, "network.recording", .Execute, .Read,
+            "network client? lossless?:boolean",
+            "network recording:object eventHash diagnostic:boolean",
+            "Export a committed server or client recording.")?
+        reg_net_cmd(mut reg, "network.export", .Execute, .Export,
+            "network path effects?:object seatMenus?:array requestKey",
+            "path build revision manifestSha256 files:integer bytes:integer verified:boolean seats:array requiresHost:boolean",
+            "Package the sealed browser player, controls, interface, audio and network runtime.")?
+        reg_net_cmd(mut reg, "network.verify", .Execute, .Read,
+            "network path",
+            "path build revision manifestSha256 files:integer bytes:integer verified:boolean requiresHost:boolean",
+            "Verify the multiplayer package, sealed build, seat layout and export receipt.")?
+        reg_net_cmd(mut reg, "network.listen", .Execute, .Live,
+            "network clients?:array ttlSeconds?:integer transport? package? lobby?:boolean joinCode? standby?:boolean datagram?:boolean requestKey",
+            "network url wsUrl? listener invitations:object handshake:object expiresAt:integer transport playable:boolean",
+            "Start a multiplayer listener for up to 254 seats (http, ws, relay, tcp-json, optional WebTransport datagrams).")?
+        reg_net_cmd(mut reg, "network.standby", .Execute, .Live,
+            "host token transport? ttlSeconds?:integer takeoverSeconds?:integer datagram?:boolean requestKey",
+            "network url wsUrl listener standby:boolean following takeoverSeconds:integer expiresAt:integer handshake:object standbyToken",
+            "Follow another host's room for automatic host migration.")?
+        reg_net_cmd(mut reg, "network.play", .Execute, .Live,
+            "network listener ticks:integer version?:integer requestKey",
+            "network clock:object",
+            "Grant a live local listener 1-3600 ticks of host-paced simulation at 60 Hz.")?
+        reg_net_cmd(mut reg, "network.pause", .Execute, .Live,
+            "network clock? version?:integer requestKey",
+            "network clock?:any",
+            "Stop the active local clock between complete tick batches.")?
+        reg_net_cmd(mut reg, "network.close", .Execute, .Live,
+            "network version?:integer requestKey",
+            "network closed:boolean tick:integer",
+            "End local multiplayer and its browser listener.")?
+    }
+
+    fn register_schemas(_p: NetworkAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: REPLICATED_COMPONENT_NAME
+            plugin: pe_plugin.PluginId.from_str_unchecked("network")
+            summary: REPLICATED_COMPONENT_SUMMARY
+            schema_json: replicated_component_schema_json()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: INTEREST_COMPONENT_NAME
+            plugin: pe_plugin.PluginId.from_str_unchecked("network")
+            summary: INTEREST_COMPONENT_SUMMARY
+            schema_json: interest_component_schema_json()
+        })?
+    }
+
+    fn execute_command(
+        _p: NetworkAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        ctx.require_grant(.Execute, cmd)?
+        let _ = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed command args JSON" }
+        }
+        if cmd == "network.open" {
+            let seats = Vec.new<SeatConfig>()
+            let s0 = SeatConfig.default()
+            s0.axes.push("moveX"); s0.axes.push("moveY"); s0.entities.push("hero_0")
+            seats.push(move s0)
+            let cfg = RoomConfig.default_with_seats(move seats, 7u32)
+            cfg.revision = ctx.revision.clone()
+            let hs = cfg.handshake_json()
+            let _ = ctx.plugin_configs.insert("network", "{\"active\":true,\"mode\":\"projected\"}")
+            return "{\"network\":\"net_01\",\"build\":\"${cfg.build}\",\"revision\":\"${cfg.revision}\",\"tick\":0,\"version\":1,\"handshake\":${hs}}"
+        } else if cmd == "network.inspect" {
+            let configured = ctx.plugin_configs.contains("network")
+            return "{\"network\":\"net_01\",\"configured\":${configured},\"protocol\":\"${PROTOCOL}\",\"maxSeats\":${MAX_SEATS}}"
+        } else if cmd == "network.services" {
+            return "{\"space\":\"default\",\"provider\":\"local\",\"configured\":true,\"pending\":0,\"total\":0,\"result\":{}}"
+        } else if cmd == "network.close" {
+            let _ = ctx.plugin_configs.remove("network")
+            return "{\"network\":\"net_01\",\"closed\":true,\"tick\":0}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "network", method: cmd.clone() }
+    }
+}

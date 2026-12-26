@@ -1,0 +1,860 @@
+/// Local-space triangle BVH and internal-edge / interior-vertex Voronoi normal
+/// filtering matching `crates/world/src/physics/mesh_tree.rs` bit-for-bit.
+namespace world
+
+priv const MESH_LEAF: u64 = 8u64
+priv const MESH_EDGE_EPS: f64 = 1.0e-10
+priv const MESH_FLAT_TOL: f64 = 1.0e-3
+priv const MESH_COS_FLAT_TOL: f64 = 0.9999995
+
+@derive(Copy, Eq, Show)
+pub struct MeshEdgeData {
+    pub upper: f64
+    pub lower: f64
+    pub has_neighbor: bool
+}
+
+pub fn MeshEdgeData.boundary() -> MeshEdgeData {
+    MeshEdgeData { upper: 0.0, lower: 0.0, has_neighbor: false }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MeshEdgeFilter {
+    Boundary
+    FlatOrConcave { face_n: pe_math.DVec3, valid: bool }
+    ConvexValid
+    ConvexClamped { n: pe_math.DVec3 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MeshBvhNode {
+    pub bounds: Bounds
+    pub first: u32
+    pub count: u32
+}
+
+pub struct MeshTree {
+    pub nodes: Vec<MeshBvhNode>
+    pub order: Vec<u32>
+    pub tri_normals: Vec<pe_math.DVec3>
+    pub tri_edges: Vec<[MeshEdgeData; 3]>
+    pub canon: Vec<u32>
+    pub vertex_flat: Vec<pe_math.DVec3>
+    pub radius: f64
+}
+
+@derive(Copy, Eq, Show)
+priv struct KeyedVertex {
+    pub qx: i64
+    pub qy: i64
+    pub qz: i64
+    pub orig: u32
+}
+
+@deterministic
+priv fn keyed_less(a: KeyedVertex, b: KeyedVertex) -> bool {
+    if a.qx != b.qx { return a.qx < b.qx }
+    if a.qy != b.qy { return a.qy < b.qy }
+    if a.qz != b.qz { return a.qz < b.qz }
+    a.orig < b.orig
+}
+
+@deterministic
+priv fn sort_keyed_vertices(mut xs: Vec<KeyedVertex>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && keyed_less(tmp, xs[j - gap]) {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct HalfEdgeRec {
+    pub k0: u32
+    pub k1: u32
+    pub tri: u32
+    pub edge: u8
+    pub opp_vertex: u16
+}
+
+@deterministic
+priv fn half_edge_less(a: HalfEdgeRec, b: HalfEdgeRec) -> bool {
+    if a.k0 != b.k0 { return a.k0 < b.k0 }
+    if a.k1 != b.k1 { return a.k1 < b.k1 }
+    if a.tri != b.tri { return a.tri < b.tri }
+    a.edge < b.edge
+}
+
+@deterministic
+priv fn sort_half_edges(mut xs: Vec<HalfEdgeRec>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && half_edge_less(tmp, xs[j - gap]) {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct TriItem {
+    pub idx: u32
+    pub bounds: Bounds
+}
+
+@deterministic
+priv fn tri_item_less(a: TriItem, b: TriItem, axis: u64) -> bool {
+    let ca = dvec3_get(a.bounds.min, axis) + dvec3_get(a.bounds.max, axis)
+    let cb = dvec3_get(b.bounds.min, axis) + dvec3_get(b.bounds.max, axis)
+    let c = f64_total_cmp(ca, cb)
+    if c != 0i32 { return c < 0i32 }
+    a.idx < b.idx
+}
+
+@deterministic
+priv fn sort_tri_items(mut items: [TriItem], axis: u64) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = items[i]
+            let j = i
+            while j >= gap && tri_item_less(tmp, items[j - gap], axis) {
+                items[j] = items[j - gap]
+                j -= gap
+            }
+            items[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+@deterministic
+priv fn build_bvh_rec(mut nodes: Vec<MeshBvhNode>, mut order: Vec<u32>, mut items: [TriItem]) {
+    let bounds = items[0u64].bounds
+    for i in 1u64..items.len() {
+        bounds = bounds.union_b(items[i].bounds)
+    }
+    if items.len() <= MESH_LEAF {
+        let first = order.len().to_u32()
+        for i in 0u64..items.len() {
+            order.push(items[i].idx)
+        }
+        nodes.push(MeshBvhNode { bounds, first, count: items.len().to_u32() })
+        return
+    }
+    let ext = bounds.max.sub(bounds.min)
+    let axis: u64 = if ext.y > ext.x && ext.y > ext.z {
+        1u64
+    } else if ext.z > ext.x {
+        2u64
+    } else {
+        0u64
+    }
+    sort_tri_items(mut items, axis)
+    let n_items = items.len()
+    let mid = n_items / 2u64
+    let here = nodes.len()
+    nodes.push(MeshBvhNode { bounds, first: 0u32, count: 0u32 })
+    build_bvh_rec(mut nodes, mut order, mut items[0u64..mid])
+    let second = nodes.len().to_u32()
+    nodes[here].first = second
+    build_bvh_rec(mut nodes, mut order, mut items[mid..n_items])
+}
+
+@deterministic
+pub fn MeshTree.build(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> MeshTree {
+    let nv = vertices.len()
+    let nt = triangles.len()
+    let keyed = Vec.with_capacity<KeyedVertex>(nv)
+    for i in 0u64..nv {
+        let v = vertices[i]
+        keyed.push(KeyedVertex {
+            qx: std.f64.round(v[0u64].to_f64() * 1.0e5).to_i64()
+            qy: std.f64.round(v[1u64].to_f64() * 1.0e5).to_i64()
+            qz: std.f64.round(v[2u64].to_f64() * 1.0e5).to_i64()
+            orig: i.to_u32()
+        })
+    }
+    sort_keyed_vertices(mut keyed)
+    let canon = Vec.with_capacity<u32>(nv)
+    for _ in 0u64..nv { canon.push(0u32) }
+    let num_canon: u64 = 0u64
+    if nv > 0u64 {
+        let pqx = keyed[0u64].qx
+        let pqy = keyed[0u64].qy
+        let pqz = keyed[0u64].qz
+        let cur_id: u32 = 0u32
+        canon[keyed[0u64].orig.to_u64()] = 0u32
+        num_canon = 1u64
+        for i in 1u64..nv {
+            let k = keyed[i]
+            if k.qx != pqx || k.qy != pqy || k.qz != pqz {
+                pqx = k.qx
+                pqy = k.qy
+                pqz = k.qz
+                cur_id += 1u32
+                num_canon += 1u64
+            }
+            canon[k.orig.to_u64()] = cur_id
+        }
+    }
+
+    let tri_normals = Vec.with_capacity<pe_math.DVec3>(nt)
+    for t in 0u64..nt {
+        let tri = triangles[t]
+        let a = vec3_d(vertices[tri[0u64].to_u64()])
+        let b = vec3_d(vertices[tri[1u64].to_u64()])
+        let c = vec3_d(vertices[tri[2u64].to_u64()])
+        tri_normals.push(b.sub(a).cross(c.sub(a)).normalize_or_zero())
+    }
+
+    let half_edges = Vec.with_capacity<HalfEdgeRec>(nt * 3u64)
+    for t in 0u64..nt {
+        let tri = triangles[t]
+        for e in 0u64..3u64 {
+            let va = tri[e]
+            let vb = tri[(e + 1u64) % 3u64]
+            let vc = tri[(e + 2u64) % 3u64]
+            let ca = canon[va.to_u64()]
+            let cb = canon[vb.to_u64()]
+            if ca == cb { continue }
+            let k0 = if ca < cb { ca } else { cb }
+            let k1 = if ca < cb { cb } else { ca }
+            half_edges.push(HalfEdgeRec {
+                k0, k1, tri: t.to_u32(), edge: e.to_u8(), opp_vertex: vc
+            })
+        }
+    }
+    sort_half_edges(mut half_edges)
+
+    let tri_edges = Vec.with_capacity<[MeshEdgeData; 3]>(nt)
+    let bnd = MeshEdgeData.boundary()
+    for _ in 0u64..nt { tri_edges.push([bnd, bnd, bnd]) }
+    let boundary_vertex = Vec.with_capacity<bool>(num_canon)
+    for _ in 0u64..num_canon { boundary_vertex.push(false) }
+
+    let start: u64 = 0u64
+    let nhe = half_edges.len()
+    while start < nhe {
+        let k0 = half_edges[start].k0
+        let k1 = half_edges[start].k1
+        let end = start + 1u64
+        while end < nhe && half_edges[end].k0 == k0 && half_edges[end].k1 == k1 {
+            end += 1u64
+        }
+        if end - start == 1u64 {
+            boundary_vertex[k0.to_u64()] = true
+            boundary_vertex[k1.to_u64()] = true
+        } else {
+            let any_boundary = false
+            for i in start..end {
+                let h = half_edges[i]
+                let t = h.tri.to_u64()
+                let e = h.edge.to_u64()
+                let n_t = tri_normals[t]
+                if dvec3_is_zero(n_t) { continue }
+                let tri = triangles[t]
+                let p_a = vec3_d(vertices[tri[e].to_u64()])
+                let p_b = vec3_d(vertices[tri[(e + 1u64) % 3u64].to_u64()])
+                let e_vec = p_b.sub(p_a)
+                let e_len = e_vec.length()
+                if e_len <= MESH_EDGE_EPS { continue }
+                let e_hat = pe_math.DVec3 { x: e_vec.x / e_len, y: e_vec.y / e_len, z: e_vec.z / e_len }
+                let u_1 = e_hat.cross(n_t).normalize_or_zero()
+                if dvec3_is_zero(u_1) { continue }
+                let upper: f64 = -1.0e308
+                let lower: f64 = 1.0e308
+                let found_any: bool = false
+                for j in start..end {
+                    let other = half_edges[j]
+                    if j == i || other.tri == h.tri { continue }
+                    let p_c2 = vec3_d(vertices[other.opp_vertex.to_u64()])
+                    let d = p_c2.sub(p_a)
+                    let w2 = d.sub(e_hat.scale(d.dot(e_hat)))
+                    let w2_len = w2.length()
+                    if w2_len <= 1.0e-9 * e_len { continue }
+                    let inward_2 = pe_math.DVec3 { x: w2.x / w2_len, y: w2.y / w2_len, z: w2.z / w2_len }
+                    let x2 = inward_2.dot(u_1)
+                    let y2 = inward_2.dot(n_t)
+                    if x2 < -1.0 + 1.0e-4 && std.f64.abs(y2) < 1.5e-2 { continue }
+                    let theta = std.f64.atan2(y2, x2)
+                    if !found_any || theta > upper { upper = theta }
+                    if !found_any || theta < lower { lower = theta }
+                    found_any = true
+                }
+                if found_any {
+                    tri_edges[t][e] = MeshEdgeData { upper, lower, has_neighbor: true }
+                } else {
+                    any_boundary = true
+                }
+            }
+            if any_boundary {
+                boundary_vertex[k0.to_u64()] = true
+                boundary_vertex[k1.to_u64()] = true
+            }
+        }
+        start = end
+    }
+
+    let vertex_flat = Vec.with_capacity<pe_math.DVec3>(num_canon)
+    let is_flat = Vec.with_capacity<bool>(num_canon)
+    for cv in 0u64..num_canon {
+        vertex_flat.push(pe_math.DVec3.zero())
+        is_flat.push(!boundary_vertex[cv])
+    }
+    for t in 0u64..nt {
+        let n_t = tri_normals[t]
+        let tri = triangles[t]
+        for k in 0u64..3u64 {
+            let cv = canon[tri[k].to_u64()].to_u64()
+            if !is_flat[cv] { continue }
+            if dvec3_is_zero(n_t) {
+                is_flat[cv] = false
+                vertex_flat[cv] = pe_math.DVec3.zero()
+                continue
+            }
+            if dvec3_is_zero(vertex_flat[cv]) {
+                vertex_flat[cv] = n_t
+            } else if std.f64.abs(vertex_flat[cv].dot(n_t)) < MESH_COS_FLAT_TOL {
+                is_flat[cv] = false
+                vertex_flat[cv] = pe_math.DVec3.zero()
+            }
+        }
+    }
+
+    let items = Vec.with_capacity<TriItem>(nt)
+    for t in 0u64..nt {
+        let tri = triangles[t]
+        let a = vec3_d(vertices[tri[0u64].to_u64()])
+        let b = vec3_d(vertices[tri[1u64].to_u64()])
+        let c = vec3_d(vertices[tri[2u64].to_u64()])
+        let mn = a.min(b).min(c)
+        let mx = a.max(b).max(c)
+        items.push(TriItem { idx: t.to_u32(), bounds: Bounds { min: mn, max: mx } })
+    }
+    let max_r2: f64 = 0.0
+    for i in 0u64..nv {
+        let r2 = vec3_d(vertices[i]).length_squared()
+        if r2 > max_r2 { max_r2 = r2 }
+    }
+    let nodes = Vec.with_capacity<MeshBvhNode>(2u64 * ((nt + MESH_LEAF - 1u64) / MESH_LEAF) + 1u64)
+    let order = Vec.with_capacity<u32>(nt)
+    if nt > 0u64 {
+        build_bvh_rec(mut nodes, mut order, mut items.slice_mut(0u64, nt))
+    }
+    MeshTree {
+        nodes: move nodes
+        order: move order
+        tri_normals: move tri_normals
+        tri_edges: move tri_edges
+        canon: move canon
+        vertex_flat: move vertex_flat
+        radius: std.f64.sqrt(max_r2)
+    }
+}
+
+@deterministic
+pub fn MeshTree.bounds(t: MeshTree) -> Bounds {
+    if t.nodes.is_empty() {
+        Bounds { min: pe_math.DVec3.zero(), max: pe_math.DVec3.zero() }
+    } else {
+        t.nodes[0u64].bounds
+    }
+}
+
+@deterministic
+pub fn MeshTree.collect_overlapping(t: MeshTree, filter: Bounds, mut out: Vec<u64>) {
+    if t.nodes.is_empty() { return }
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u64 = 1u64
+    stack[0u64] = 0u32
+    while top > 0u64 {
+        top -= 1u64
+        let idx = stack[top].to_u64()
+        let node = t.nodes[idx]
+        if !node.bounds.intersects(filter) { continue }
+        if node.count > 0u32 {
+            let f = node.first.to_u64()
+            let c = node.count.to_u64()
+            for k in f..(f + c) {
+                out.push(t.order[k].to_u64())
+            }
+        } else {
+            // Push second child first so first child pops first (matches leaf order!).
+            stack[top] = node.first
+            top += 1u64
+            stack[top] = (idx + 1u64).to_u32()
+            top += 1u64
+        }
+    }
+}
+
+@deterministic
+priv fn filter_single_edge(
+    edge: MeshEdgeData,
+    p_a: pe_math.DVec3,
+    p_b: pe_math.DVec3,
+    n_t: pe_math.DVec3,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> (MeshEdgeFilter, pe_math.DVec3, pe_math.DVec3) {
+    let e_hat = p_b.sub(p_a).normalize_or_zero()
+    let u_1 = e_hat.cross(n_t).normalize_or_zero()
+    if !edge.has_neighbor || dvec3_is_zero(e_hat) || dvec3_is_zero(u_1) {
+        return (.Boundary, e_hat, u_1)
+    }
+    let upper = edge.upper
+    let lower = edge.lower
+    let ref_dir = ref_local.sub(q_ref)
+    let rx = ref_dir.dot(u_1)
+    let ry = ref_dir.dot(n_t)
+    let nx = n_local.dot(u_1)
+    let ny = n_local.dot(n_t)
+    let has_ref = rx * rx + ry * ry > 1.0e-12
+    let has_n = nx * nx + ny * ny > 1.0e-12
+    let alpha_ref = if has_ref { std.f64.atan2(ry, rx) } else { 0.0 }
+    let alpha_n = if has_n { std.f64.atan2(ny, nx) } else { 0.0 }
+
+    let is_upper = if has_ref && alpha_ref > upper + 1.0e-6 {
+        true
+    } else if has_ref && alpha_ref < lower - 1.0e-6 {
+        false
+    } else if has_n && alpha_n > upper + 1.0e-6 {
+        true
+    } else if has_n && alpha_n < lower - 1.0e-6 {
+        false
+    } else if std.f64.abs(ry) > 1.0e-12 {
+        ry >= 0.0
+    } else {
+        ny >= 0.0
+    }
+
+    if is_upper {
+        if upper >= -MESH_FLAT_TOL {
+            let valid = n_local.dot(n_t) > 1.0 - 1.0e-9
+            return (.FlatOrConcave { face_n: n_t, valid }, e_hat, u_1)
+        }
+        let cone_lo = upper + pe_math.FRAC_PI_2_F64
+        let cone_hi = pe_math.FRAC_PI_2_F64
+        if has_n && alpha_n >= cone_lo - 1.0e-5 && alpha_n <= cone_hi + 1.0e-5 {
+            return (.ConvexValid, e_hat, u_1)
+        }
+        let (sin_u, cos_u) = std.f64.sin_cos(upper)
+        let neighbor_n = u_1.scale(-sin_u).add(n_t.scale(cos_u)).normalize()
+        let clamped = if has_n {
+            let n_2d = u_1.scale(nx).add(n_t.scale(ny)).normalize()
+            if n_2d.dot(neighbor_n) > n_2d.dot(n_t) { neighbor_n } else { n_t }
+        } else {
+            n_t
+        }
+        (.ConvexClamped { n: clamped }, e_hat, u_1)
+    } else {
+        let face_n = n_t.neg()
+        if lower <= MESH_FLAT_TOL {
+            let valid = n_local.dot(face_n) > 1.0 - 1.0e-9
+            return (.FlatOrConcave { face_n, valid }, e_hat, u_1)
+        }
+        let cone_lo = -pe_math.FRAC_PI_2_F64
+        let cone_hi = lower - pe_math.FRAC_PI_2_F64
+        if has_n && alpha_n >= cone_lo - 1.0e-5 && alpha_n <= cone_hi + 1.0e-5 {
+            return (.ConvexValid, e_hat, u_1)
+        }
+        let (sin_l, cos_l) = std.f64.sin_cos(lower)
+        let neighbor_n = u_1.scale(sin_l).sub(n_t.scale(cos_l)).normalize()
+        let clamped = if has_n {
+            let n_2d = u_1.scale(nx).add(n_t.scale(ny)).normalize()
+            if n_2d.dot(neighbor_n) > n_2d.dot(face_n) { neighbor_n } else { face_n }
+        } else {
+            face_n
+        }
+        (.ConvexClamped { n: clamped }, e_hat, u_1)
+    }
+}
+
+@deterministic
+priv fn mesh_filter_edge_helper(
+    t: MeshTree,
+    tri: u64,
+    tri_local: [pe_math.DVec3; 3],
+    e: u64,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    let (outcome, _, _) = filter_single_edge(
+        t.tri_edges[tri][e],
+        tri_local[e],
+        tri_local[(e + 1u64) % 3u64],
+        t.tri_normals[tri],
+        q_ref,
+        n_local,
+        ref_local,
+    )
+    match outcome {
+        .Boundary => .None
+        .ConvexValid => .None
+        .FlatOrConcave { face_n, valid } => if valid { .None } else { .Some(face_n) }
+        .ConvexClamped { n: c } => if c.dot(n_local) > 1.0 - 1.0e-9 { .None } else { .Some(c) }
+    }
+}
+
+@deterministic
+priv fn mesh_filter_mixed_vertex(
+    t: MeshTree,
+    tri: u64,
+    tri_local: [pe_math.DVec3; 3],
+    e_open: u64,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+    face_n: pe_math.DVec3,
+    fc_valid: bool,
+    u_fc: pe_math.DVec3,
+    u_open: pe_math.DVec3,
+    open: MeshEdgeFilter,
+) -> Option<pe_math.DVec3> {
+    let out_fc = n_local.dot(u_fc)
+    let out_open = n_local.dot(u_open)
+    if out_fc <= 1.0e-4 {
+        return match open {
+            .ConvexClamped { n: c } => if c.dot(n_local) <= 1.0 - 1.0e-9 { .Some(c) } else { .None }
+            _ => .None
+        }
+    }
+    if out_open <= 1.0e-4 {
+        return if !fc_valid { .Some(face_n) } else { .None }
+    }
+    let proj_raw = n_local.sub(u_fc.scale(out_fc)).normalize_or_zero()
+    let proj = if dvec3_is_zero(proj_raw) { face_n } else { proj_raw }
+    let (recheck, _, _) = filter_single_edge(
+        t.tri_edges[tri][e_open],
+        tri_local[e_open],
+        tri_local[(e_open + 1u64) % 3u64],
+        t.tri_normals[tri],
+        q_ref,
+        proj,
+        ref_local,
+    )
+    let out = match recheck {
+        .ConvexClamped { n: c } => c
+        .FlatOrConcave { face_n: fn2, valid } => if !valid { fn2 } else { proj }
+        _ => proj
+    }
+    if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+}
+
+@deterministic
+priv fn mesh_filter_vertex_helper(
+    t: MeshTree,
+    tri: u64,
+    tri_verts: [u16; 3],
+    tri_local: [pe_math.DVec3; 3],
+    k: u64,
+    q_ref: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    let cv = t.canon[tri_verts[k].to_u64()].to_u64()
+    let flat_n = t.vertex_flat[cv]
+    if !dvec3_is_zero(flat_n) {
+        let d = ref_local.sub(q_ref).dot(flat_n)
+        let side_n = if std.f64.abs(d) > 1.0e-9 {
+            if d >= 0.0 { flat_n } else { flat_n.neg() }
+        } else if n_local.dot(flat_n) >= 0.0 {
+            flat_n
+        } else {
+            flat_n.neg()
+        }
+        return if n_local.dot(side_n) > 1.0 - 1.0e-9 { .None } else { .Some(side_n) }
+    }
+
+    let e_prev = (k + 2u64) % 3u64
+    let e_next = k
+    let n_t = t.tri_normals[tri]
+    let (f_prev, _, u_prev) = filter_single_edge(
+        t.tri_edges[tri][e_prev],
+        tri_local[e_prev],
+        tri_local[(e_prev + 1u64) % 3u64],
+        n_t,
+        q_ref,
+        n_local,
+        ref_local,
+    )
+    let (f_next, _, u_next) = filter_single_edge(
+        t.tri_edges[tri][e_next],
+        tri_local[e_next],
+        tri_local[(e_next + 1u64) % 3u64],
+        n_t,
+        q_ref,
+        n_local,
+        ref_local,
+    )
+
+    match f_prev {
+        .FlatOrConcave { face_n, valid: v1 } => match f_next {
+            .FlatOrConcave { valid: v2, .. } => if v1 && v2 { .None } else { .Some(face_n) }
+            _ => mesh_filter_mixed_vertex(t, tri, tri_local, e_next, q_ref, n_local, ref_local, face_n, v1, u_prev, u_next, f_next)
+        }
+        .ConvexClamped { n: c1 } => match f_next {
+            .FlatOrConcave { face_n, valid } => mesh_filter_mixed_vertex(t, tri, tri_local, e_prev, q_ref, n_local, ref_local, face_n, valid, u_next, u_prev, f_prev)
+            .ConvexClamped { n: c2 } => {
+                let out = if c1.dot(n_local) >= c2.dot(n_local) { c1 } else { c2 }
+                if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+            }
+            _ => {
+                let (recheck, _, _) = filter_single_edge(
+                    t.tri_edges[tri][e_next],
+                    tri_local[e_next],
+                    tri_local[(e_next + 1u64) % 3u64],
+                    n_t,
+                    q_ref,
+                    c1,
+                    ref_local,
+                )
+                let out = match recheck { .ConvexClamped { n: c2 } => c2, _ => c1 }
+                if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+            }
+        }
+        _ => match f_next {
+            .FlatOrConcave { face_n, valid } => mesh_filter_mixed_vertex(t, tri, tri_local, e_prev, q_ref, n_local, ref_local, face_n, valid, u_next, u_prev, f_prev)
+            .ConvexClamped { n: c } => {
+                let (recheck, _, _) = filter_single_edge(
+                    t.tri_edges[tri][e_prev],
+                    tri_local[e_prev],
+                    tri_local[(e_prev + 1u64) % 3u64],
+                    n_t,
+                    q_ref,
+                    c,
+                    ref_local,
+                )
+                let out = match recheck { .ConvexClamped { n: c2 } => c2, _ => c }
+                if out.dot(n_local) <= 1.0 - 1.0e-9 { .Some(out) } else { .None }
+            }
+            _ => .None
+        }
+    }
+}
+
+@deterministic
+pub fn MeshTree.filter_normal(
+    t: MeshTree,
+    tri: u64,
+    tri_verts: [u16; 3],
+    tri_local: [pe_math.DVec3; 3],
+    q_local: pe_math.DVec3,
+    n_local: pe_math.DVec3,
+    ref_local: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    let n_t = t.tri_normals[tri]
+    if dvec3_is_zero(n_t) { return .None }
+
+    let edge_d2: [f64; 3] = [0.0, 0.0, 0.0]
+    let edge_len: [f64; 3] = [0.0, 0.0, 0.0]
+    for e in 0u64..3u64 {
+        let a = tri_local[e]
+        let b = tri_local[(e + 1u64) % 3u64]
+        let ab = b.sub(a)
+        let len2 = ab.length_squared()
+        edge_len[e] = std.f64.sqrt(len2)
+        let s = if len2 > MESH_EDGE_EPS * MESH_EDGE_EPS {
+            pe_math.f64_clamp(q_local.sub(a).dot(ab) / len2, 0.0, 1.0)
+        } else {
+            0.0
+        }
+        edge_d2[e] = dvec3_dist_sq(q_local, a.add(ab.scale(s)))
+    }
+
+    let min_edge = pe_math.f64_min(pe_math.f64_min(edge_len[0u64], edge_len[1u64]), edge_len[2u64])
+    let tol = pe_math.f64_max(pe_math.f64_min(1.0e-4, 0.05 * min_edge), 1.0e-9)
+    let tol2 = tol * tol
+    let near_edge: [bool; 3] = [edge_d2[0u64] <= tol2, edge_d2[1u64] <= tol2, edge_d2[2u64] <= tol2]
+
+    let best_v_idx: i64 = -1i64
+    let best_v_d2: f64 = 1.0e308
+    for k in 0u64..3u64 {
+        let d2 = dvec3_dist_sq(q_local, tri_local[k])
+        let both_adj = near_edge[k] && near_edge[(k + 2u64) % 3u64]
+        if (d2 <= tol2 || both_adj) && (best_v_idx < 0i64 || d2 < best_v_d2) {
+            best_v_idx = k.to_i64()
+            best_v_d2 = d2
+        }
+    }
+    if best_v_idx >= 0i64 {
+        let vk = best_v_idx.to_u64()
+        return mesh_filter_vertex_helper(t, tri, tri_verts, tri_local, vk, tri_local[vk], n_local, ref_local)
+    }
+
+    let best_e_idx: i64 = -1i64
+    let best_e_d2: f64 = 1.0e308
+    for e in 0u64..3u64 {
+        if near_edge[e] && (best_e_idx < 0i64 || edge_d2[e] < best_e_d2) {
+            best_e_idx = e.to_i64()
+            best_e_d2 = edge_d2[e]
+        }
+    }
+    if best_e_idx >= 0i64 {
+        return mesh_filter_edge_helper(t, tri, tri_local, best_e_idx.to_u64(), q_local, n_local, ref_local)
+    }
+
+    if std.f64.abs(n_local.dot(n_t)) >= 1.0 - 1.0e-6 {
+        return .None
+    }
+
+    // Fallback for non-face contacts whose witness was placed off-edge (e.g. an unclipped
+    // speculative box-face witness): identify the supporting vertex or edge in direction `+n_local`.
+    let d0 = tri_local[0u64].dot(n_local)
+    let d1 = tri_local[1u64].dot(n_local)
+    let d2 = tri_local[2u64].dot(n_local)
+    let max_dot = pe_math.f64_max(pe_math.f64_max(d0, d1), d2)
+    let max_edge = pe_math.f64_max(pe_math.f64_max(edge_len[0u64], edge_len[1u64]), edge_len[2u64])
+    let sup_tol = 1.0e-4 * pe_math.f64_max(max_edge, 1.0e-3)
+    let in_sup: [bool; 3] = [
+        max_dot - d0 <= sup_tol,
+        max_dot - d1 <= sup_tol,
+        max_dot - d2 <= sup_tol,
+    ]
+    let cnt: u64 = (if in_sup[0u64] { 1u64 } else { 0u64 })
+        + (if in_sup[1u64] { 1u64 } else { 0u64 })
+        + (if in_sup[2u64] { 1u64 } else { 0u64 })
+    if cnt == 2u64 {
+        for e in 0u64..3u64 {
+            if in_sup[e] && in_sup[(e + 1u64) % 3u64] {
+                let mid = tri_local[e].add(tri_local[(e + 1u64) % 3u64]).scale(0.5)
+                return mesh_filter_edge_helper(t, tri, tri_local, e, mid, n_local, ref_local)
+            }
+        }
+    } else if cnt == 1u64 {
+        for k in 0u64..3u64 {
+            if in_sup[k] {
+                return mesh_filter_vertex_helper(t, tri, tri_verts, tri_local, k, tri_local[k], n_local, ref_local)
+            }
+        }
+    }
+    .None
+}
+
+pub fn MeshTree.clone_tree(t: MeshTree) -> MeshTree {
+    let nodes = Vec.with_capacity<MeshBvhNode>(t.nodes.len())
+    for i in 0u64..t.nodes.len() { nodes.push(t.nodes[i]) }
+    let order = Vec.with_capacity<u32>(t.order.len())
+    for i in 0u64..t.order.len() { order.push(t.order[i]) }
+    let tri_normals = Vec.with_capacity<pe_math.DVec3>(t.tri_normals.len())
+    for i in 0u64..t.tri_normals.len() { tri_normals.push(t.tri_normals[i]) }
+    let tri_edges = Vec.with_capacity<[MeshEdgeData; 3]>(t.tri_edges.len())
+    for i in 0u64..t.tri_edges.len() { tri_edges.push(t.tri_edges[i]) }
+    let canon = Vec.with_capacity<u32>(t.canon.len())
+    for i in 0u64..t.canon.len() { canon.push(t.canon[i]) }
+    let vertex_flat = Vec.with_capacity<pe_math.DVec3>(t.vertex_flat.len())
+    for i in 0u64..t.vertex_flat.len() { vertex_flat.push(t.vertex_flat[i]) }
+    MeshTree {
+        nodes: move nodes
+        order: move order
+        tri_normals: move tri_normals
+        tri_edges: move tri_edges
+        canon: move canon
+        vertex_flat: move vertex_flat
+        radius: t.radius
+    }
+}
+
+/// Canonical BLAKE3 content digest of a mesh shape (`crates/world/src/physics/mesh.rs::tree_of`).
+pub fn mesh_content_digest(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    let nv = vertices.len()
+    h.update_u32_le((nv & 0xffff_ffffu64).to_u32())
+    h.update_u32_le((nv >> 32u64).to_u32())
+    for i in 0u64..nv {
+        let v = vertices[i]
+        h.update_u32_le(std.f32.to_bits(zero_f32(v[0u64])))
+        h.update_u32_le(std.f32.to_bits(zero_f32(v[1u64])))
+        h.update_u32_le(std.f32.to_bits(zero_f32(v[2u64])))
+    }
+    let nt = triangles.len()
+    let tbytes = Vec.with_capacity<u8>(nt * 6u64)
+    for i in 0u64..nt {
+        let tri = triangles[i]
+        for k in 0u64..3u64 {
+            let x = tri[k]
+            tbytes.push((x & 0xffu16).to_u8())
+            tbytes.push((x >> 8u16).to_u8())
+        }
+    }
+    h.update(tbytes.view_of())
+    h.finish_hex()
+}
+
+/// Shared mesh body definition interning its `MeshTree` by content digest
+/// (`crates/world/src/physics/mesh.rs::SharedBody`, `e79d00ff4`).
+pub struct SharedMeshBody {
+    pub body: Body
+    pub tree_id: Option<u64>
+    pub tree: Option<MeshTree>
+}
+
+pub struct MeshTreeCache {
+    pub digests: Vec<str>
+    pub trees: Vec<MeshTree>
+}
+
+pub fn MeshTreeCache.new() -> MeshTreeCache {
+    MeshTreeCache {
+        digests: Vec.new<str>()
+        trees: Vec.new<MeshTree>()
+    }
+}
+
+pub fn MeshTreeCache.intern(mut cache: MeshTreeCache, body_in: Body) -> Result<SharedMeshBody, str> {
+    let b = body_in.clone_body()
+    b.canonicalize()
+    match b.shape {
+        .Mesh { vertices, triangles } => {
+            if b.kind is .Dynamic {
+                return .Err("Mesh colliders must be static or kinematic")
+            }
+            if vertices.len() < 3u64 || triangles.is_empty() {
+                return .Err("Mesh requires vertices and triangles")
+            }
+            let dig = mesh_content_digest(vertices.view_of(), triangles.view_of())
+            for i in 0u64..cache.digests.len() {
+                if cache.digests[i] == dig {
+                    return .Ok(SharedMeshBody {
+                        body: move b
+                        tree_id: .Some(i)
+                        tree: .Some(cache.trees[i].clone_tree())
+                    })
+                }
+            }
+            let tree = MeshTree.build(vertices.view_of(), triangles.view_of())
+            let id = cache.trees.len()
+            cache.digests.push(dig)
+            cache.trees.push(tree.clone_tree())
+            .Ok(SharedMeshBody {
+                body: move b
+                tree_id: .Some(id)
+                tree: .Some(move tree)
+            })
+        }
+        _ => .Ok(SharedMeshBody { body: move b, tree_id: .None, tree: .None })
+    }
+}

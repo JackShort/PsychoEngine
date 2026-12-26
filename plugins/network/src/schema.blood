@@ -1,0 +1,932 @@
+/// Unified schema, protocol constants, visibility rules, relevancy/shard topologies,
+/// room/seat/impairment configs, and Venom `@component`/`@state`/`@world_coord` anchors
+/// for `pe-network`.
+/// 1:1 port of `plugins/network/src/config.rs` and `crates/world/src/network_view.rs`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_network
+
+// ============================================================================
+// Protocol & Scale Constants (Exact Parity with Rust `f51dca77f`)
+// ============================================================================
+
+pub const PROTOCOL: str = "engine-local-v1"
+pub const ENGINE_API: u32 = 2u32
+pub const SIM_HZ: u32 = 60u32
+pub const SIM_DT: f32 = 1.0f32 / 60.0f32
+pub const MAX_TICKS: u32 = 60u32 * 60u32 * 60u32 // 216,000 ticks (1 hour at 60 Hz)
+
+/// Seats `0..=253` sit strictly below `PLAYER_NONE = 255`.
+pub const MAX_SEATS: u64 = 254u64
+pub const PLAYER_NONE: u8 = 255u8
+pub const BASE_SEATS: u64 = 8u64
+pub const DIAGNOSTICS_AUTO_OFF_SEATS: u64 = 16u64
+pub const DEFAULT_DIAGNOSTICS_SAMPLE: u64 = 4u64
+pub const DEFAULT_CHECKPOINT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+pub const INPUT_RECORD_V2: u8 = 2u8
+pub const MAX_V1_FIELDS: u64 = 48u64
+pub const MAX_COMPACT_SEATS: u64 = 254u64
+pub const MAX_SEAT_AXES: u64 = 32u64
+pub const MAX_TOTAL_AXES: u64 = 2048u64
+pub const MAX_SUBTICK_ACTIONS: u64 = 32u64
+pub const MAX_UI_EVENTS: u64 = 32u64
+pub const MAX_UI_EVENTS_BYTES: u64 = 8192u64
+
+pub const MAX_SHARD_REGIONS: u64 = 256u64
+pub const MAX_SHARD_CELL_COORD: i32 = 1_000_000i32
+pub const MAX_SHARD_HYSTERESIS_CELLS: f32 = 16.0f32
+pub const MAX_SHARD_GHOST_BORDER_CELLS: u32 = 16u32
+
+pub const SAFE_MAX_COUNT: u64 = 16_384u64
+
+pub const REPLICATED_COMPONENT_NAME: str = "network.Replicated"
+pub const REPLICATED_COMPONENT_SUMMARY: str = "Declarative network replication visibility, seat ownership, priority weight, and dormancy policy on an entity."
+pub const INTEREST_COMPONENT_NAME: str = "network.Interest"
+pub const INTEREST_COMPONENT_SUMMARY: str = "Per-viewer spatial relevancy radius, view cone, occlusion, and wire byte budget override."
+
+// ============================================================================
+// Typed Error
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct NetworkError {
+    pub code: str
+    pub message: str
+}
+
+pub fn net_err(message: str) -> NetworkError {
+    NetworkError { code: "network_error", message: message.clone() }
+}
+
+pub fn net_fault(code: str, message: str) -> NetworkError {
+    NetworkError { code: code.clone(), message: message.clone() }
+}
+
+// ============================================================================
+// Venom v3 `@component`, `@state` & `@world_coord` Compiler-Verified Anchors
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed networked worlds.
+/// `@derive(std.State, std.WorldCoord)` synthesizes `std.WorldCoord.shift_frame(delta)`
+/// over every `std.WorldPos` field so no world-space coordinate can be missed during rebase.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct NetworkWorldAnchor {
+    pub origin: std.WorldPos
+    pub entity_positions: Vec<std.WorldPos>
+    pub interest_centers: Vec<std.WorldPos>
+    pub ghost_positions: Vec<std.WorldPos>
+    pub shard_origins: Vec<std.WorldPos>
+}
+
+pub fn NetworkWorldAnchor.zero() -> NetworkWorldAnchor {
+    NetworkWorldAnchor {
+        origin: std.WorldPos.zero()
+        entity_positions: Vec.new<std.WorldPos>()
+        interest_centers: Vec.new<std.WorldPos>()
+        ghost_positions: Vec.new<std.WorldPos>()
+        shard_origins: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Compiler-checked `@component` metadata anchor for `network.Replicated`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct ReplicatedComponentMeta {
+    pub net_id: u32
+    pub owner_seat: u32
+    pub visibility: u32
+    pub priority_weight: f32
+    pub dormancy_ticks: u32
+    pub replicated_mask: u32
+}
+
+/// Compiler-checked `@component` metadata anchor for `network.Interest`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct NetworkInterestComponentMeta {
+    pub radius: f32
+    pub cell_size: f32
+    pub view_cone_deg: f32
+    pub byte_budget: u32
+    pub occlusion: u32
+}
+
+/// Canonical JSON Schema for `network.Replicated`.
+pub fn replicated_component_schema_json() -> str {
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"netId\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"ownerSeat\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255,\"default\":255},\"visibility\":{\"type\":\"string\",\"enum\":[\"all\",\"owner\",\"team\",\"serverOnly\"],\"default\":\"all\"},\"priorityWeight\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":64.0,\"default\":1.0},\"dormancyTicks\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":216000,\"default\":180},\"replicatedMask\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":511,\"default\":255}}}"
+}
+
+/// Canonical JSON Schema for `network.Interest`.
+pub fn interest_component_schema_json() -> str {
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"radius\":{\"type\":\"number\",\"minimum\":1.0,\"maximum\":100000.0,\"default\":120.0},\"cellSize\":{\"type\":\"number\",\"minimum\":1.0,\"maximum\":10000.0,\"default\":32.0},\"viewConeDeg\":{\"type\":\"number\",\"minimum\":1.0,\"maximum\":180.0,\"default\":60.0},\"byteBudget\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":65536,\"default\":1100},\"occlusion\":{\"type\":\"boolean\",\"default\":false}}}"
+}
+
+// ============================================================================
+// Core Protocol Enums
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ReplicationMode {
+    Lockstep
+    Projected
+}
+
+pub fn ReplicationMode.as_str(m: ReplicationMode) -> str {
+    match m {
+        .Lockstep => "lockstep"
+        .Projected => "projected"
+    }
+}
+
+pub fn ReplicationMode.to_u8(m: ReplicationMode) -> u8 {
+    match m {
+        .Lockstep => 0u8
+        .Projected => 1u8
+    }
+}
+
+pub fn ReplicationMode.from_u8(v: u8) -> Option<ReplicationMode> {
+    if v == 0u8 { return .Some(.Lockstep) }
+    if v == 1u8 { return .Some(.Projected) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticsMode {
+    All
+    Sampled
+    Off
+}
+
+pub fn DiagnosticsMode.as_str(m: DiagnosticsMode) -> str {
+    match m {
+        .All => "all"
+        .Sampled => "sampled"
+        .Off => "off"
+    }
+}
+
+pub fn DiagnosticsMode.to_u8(m: DiagnosticsMode) -> u8 {
+    match m {
+        .All => 0u8
+        .Sampled => 1u8
+        .Off => 2u8
+    }
+}
+
+pub fn DiagnosticsMode.from_u8(v: u8) -> Option<DiagnosticsMode> {
+    if v == 0u8 { return .Some(.All) }
+    if v == 1u8 { return .Some(.Sampled) }
+    if v == 2u8 { return .Some(.Off) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    All
+    Owner
+    Team
+    ServerOnly
+}
+
+pub fn Visibility.as_str(v: Visibility) -> str {
+    match v {
+        .All => "all"
+        .Owner => "owner"
+        .Team => "team"
+        .ServerOnly => "serverOnly"
+    }
+}
+
+pub fn Visibility.to_u8(v: Visibility) -> u8 {
+    match v {
+        .All => 0u8
+        .Owner => 1u8
+        .Team => 2u8
+        .ServerOnly => 3u8
+    }
+}
+
+pub fn Visibility.from_u8(v: u8) -> Option<Visibility> {
+    if v == 0u8 { return .Some(.All) }
+    if v == 1u8 { return .Some(.Owner) }
+    if v == 2u8 { return .Some(.Team) }
+    if v == 3u8 { return .Some(.ServerOnly) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PeerRole {
+    Host
+    Client
+    Spectator
+    Standby
+    Relay
+}
+
+pub fn PeerRole.as_str(r: PeerRole) -> str {
+    match r {
+        .Host => "host"
+        .Client => "client"
+        .Spectator => "spectator"
+        .Standby => "standby"
+        .Relay => "relay"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelKind {
+    ReliableOrdered
+    ReliableUnordered
+    UnreliableSequenced
+}
+
+pub fn ChannelKind.to_u8(k: ChannelKind) -> u8 {
+    match k {
+        .ReliableOrdered => 0u8
+        .ReliableUnordered => 1u8
+        .UnreliableSequenced => 2u8
+    }
+}
+
+// ============================================================================
+// Identifier & Visibility Rules (Exact Parity with `crates/world`)
+// ============================================================================
+
+/// Validates a PsychoEngine identifier (`1..=96` ASCII `[A-Za-z0-9._-]`, starts with alphanumeric).
+@deterministic
+pub fn valid_id(id: str) -> bool {
+    let b: [u8] = id
+    let n = b.len()
+    if n == 0u64 || n > 96u64 { return false }
+    let first = b[0u64]
+    let first_ok = (first >= 48u8 && first <= 57u8)
+        || (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+    if !first_ok { return false }
+    for i in 0u64..n {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 // '-'
+            || c == 46u8 // '.'
+            || c == 95u8 // '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Evaluates whether `viewer_seat` / `viewer_team` may observe a resource with
+/// declarative visibility `vis` owned by `owner_seat` / `target_team`.
+@deterministic
+pub fn can_see(
+    vis: Visibility,
+    owner_seat: Option<u64>,
+    target_team: Option<str>,
+    viewer_seat: Option<u64>,
+    viewer_team: Option<str>,
+) -> bool {
+    match vis {
+        .All => true
+        .ServerOnly => false
+        .Owner => {
+            if owner_seat is .Some(o) && viewer_seat is .Some(v) {
+                o == v
+            } else {
+                false
+            }
+        }
+        .Team => {
+            if owner_seat is .Some(o) && viewer_seat is .Some(v) && o == v {
+                return true
+            }
+            if target_team is .Some(tt) && viewer_team is .Some(vt) {
+                tt == vt
+            } else {
+                false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Relevancy, Impairment, Interest, Seat, Shard & Room Configuration
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RelevancyConfig {
+    pub cell_size: f32
+    pub radius: f32
+    pub occlusion: bool
+    pub occlusion_eye_height: f32
+    pub dormancy_ticks: u32
+    pub view_cone_degrees: f32
+    pub view_cone_boost: f32
+    pub owner_boost: f32
+    pub byte_budget: u64
+}
+
+pub fn RelevancyConfig.default() -> RelevancyConfig {
+    RelevancyConfig {
+        cell_size: 32.0f32
+        radius: 120.0f32
+        occlusion: false
+        occlusion_eye_height: 1.5f32
+        dormancy_ticks: 180u32
+        view_cone_degrees: 60.0f32
+        view_cone_boost: 2.0f32
+        owner_boost: 8.0f32
+        byte_budget: 1100u64
+    }
+}
+
+pub fn RelevancyConfig.validate(r: RelevancyConfig) fails { NetworkError } {
+    if !std.f32.is_finite(r.cell_size) || r.cell_size < 1.0f32 || r.cell_size > 10_000.0f32 {
+        fail net_err("relevancy.cellSize must be 1 to 10000 metres")
+    }
+    if !std.f32.is_finite(r.radius) || r.radius < 1.0f32 || r.radius > 100_000.0f32 {
+        fail net_err("relevancy.radius must be 1 to 100000 metres")
+    }
+    if !std.f32.is_finite(r.occlusion_eye_height) || r.occlusion_eye_height < 0.0f32 || r.occlusion_eye_height > 100.0f32 {
+        fail net_err("relevancy.occlusionEyeHeight must be 0 to 100 metres")
+    }
+    if r.dormancy_ticks > MAX_TICKS {
+        fail net_err("relevancy.dormancyTicks exceeds match limit")
+    }
+    if !std.f32.is_finite(r.view_cone_degrees) || r.view_cone_degrees < 1.0f32 || r.view_cone_degrees > 180.0f32 {
+        fail net_err("relevancy.viewConeDegrees must be 1 to 180")
+    }
+    if !std.f32.is_finite(r.view_cone_boost) || r.view_cone_boost < 1.0f32 || r.view_cone_boost > 16.0f32 {
+        fail net_err("relevancy.viewConeBoost must be 1 to 16")
+    }
+    if !std.f32.is_finite(r.owner_boost) || r.owner_boost < 1.0f32 || r.owner_boost > 64.0f32 {
+        fail net_err("relevancy.ownerBoost must be 1 to 64")
+    }
+    if r.byte_budget < 64u64 || r.byte_budget > 65_536u64 {
+        fail net_err("relevancy.byteBudget must be 64 to 65536 bytes")
+    }
+}
+
+/// Deterministic link impairment profile (`plugins/network/src/wire.rs` + duplication/reordering extensions).
+@derive(Copy, Eq, Show)
+pub struct Impairment {
+    pub latency: u32
+    pub jitter: u32
+    pub loss: f64
+    pub retry: u32
+    pub seed: u32
+    pub duplicate_rate: f64
+    pub reorder_window: u32
+}
+
+pub fn Impairment.default() -> Impairment {
+    Impairment {
+        latency: 0u32
+        jitter: 0u32
+        loss: 0.0
+        retry: 6u32
+        seed: 1u32
+        duplicate_rate: 0.0
+        reorder_window: 0u32
+    }
+}
+
+pub fn Impairment.validate(i: Impairment) fails { NetworkError } {
+    if i.latency > 240u32
+        || i.jitter > 240u32
+        || !std.f64.is_finite(i.loss) || i.loss < 0.0 || i.loss > 1.0
+        || i.retry < 1u32 || i.retry > 120u32
+        || !std.f64.is_finite(i.duplicate_rate) || i.duplicate_rate < 0.0 || i.duplicate_rate > 0.5
+        || i.reorder_window > 32u32
+    {
+        fail net_err("use latency and jitter of 0-240 ticks, loss in [0,1], retry 1-120 ticks, duplicate <= 0.5, reorder <= 32")
+    }
+}
+
+/// Per-client interest filter (`plugins/network/src/config.rs::Interest`).
+pub struct Interest {
+    pub entity: Option<str>
+    pub center: Option<[f32; 3]>
+    pub radius: Option<f32>
+    pub ids: Vec<str>
+}
+
+pub fn Interest.default() -> Interest {
+    Interest {
+        entity: .None
+        center: .None
+        radius: .None
+        ids: Vec.new<str>()
+    }
+}
+
+pub fn Interest.duplicate(i: Interest) -> Interest {
+    let ids = Vec.with_capacity<str>(i.ids.len())
+    for k in 0u64..i.ids.len() { ids.push(i.ids[k].clone()) }
+    Interest {
+        entity: match i.entity { .Some(s) => .Some(s.clone()), .None => .None }
+        center: i.center
+        radius: i.radius
+        ids: move ids
+    }
+}
+
+pub fn Interest.validate(i: Interest) fails { NetworkError } {
+    if i.entity is .Some(_) && i.center is .Some(_) {
+        fail net_err("use an interest entity or point")
+    }
+    if i.center is .Some(c) {
+        for axis in 0u64..3u64 {
+            if !std.f32.is_finite(c[axis]) || std.f32.abs(c[axis]) > 100_000.0f32 {
+                fail net_err("invalid interest center")
+            }
+        }
+    }
+    if i.radius is .Some(r) {
+        if !std.f32.is_finite(r) || r <= 0.0f32 || r > 100_000.0f32 || (i.entity is .None && i.center is .None) {
+            fail net_err("interest radius requires a center or entity")
+        }
+    }
+    if i.ids.len() > 512u64 {
+        fail net_err("invalid explicit interest IDs")
+    }
+    for k in 0u64..i.ids.len() {
+        if !valid_id(i.ids[k]) {
+            fail net_err("invalid explicit interest IDs")
+        }
+    }
+}
+
+/// Seat ownership specification (`plugins/network/src/config.rs::Seat`).
+pub struct SeatConfig {
+    pub axes: Vec<str>
+    pub entities: Vec<str>
+    pub ui: bool
+    pub team: Option<str>
+}
+
+pub fn SeatConfig.default() -> SeatConfig {
+    SeatConfig {
+        axes: Vec.new<str>()
+        entities: Vec.new<str>()
+        ui: false
+        team: .None
+    }
+}
+
+pub fn SeatConfig.duplicate(s: SeatConfig) -> SeatConfig {
+    let axes = Vec.with_capacity<str>(s.axes.len())
+    for i in 0u64..s.axes.len() { axes.push(s.axes[i].clone()) }
+    let entities = Vec.with_capacity<str>(s.entities.len())
+    for i in 0u64..s.entities.len() { entities.push(s.entities[i].clone()) }
+    SeatConfig {
+        axes: move axes
+        entities: move entities
+        ui: s.ui
+        team: match s.team { .Some(t) => .Some(t.clone()), .None => .None }
+    }
+}
+
+pub fn SeatConfig.has_axis(s: SeatConfig, axis: str) -> bool {
+    for i in 0u64..s.axes.len() {
+        if s.axes[i] == axis { return true }
+    }
+    false
+}
+
+pub fn SeatConfig.owns_entity(s: SeatConfig, id: str) -> bool {
+    for i in 0u64..s.entities.len() {
+        if s.entities[i] == id { return true }
+    }
+    false
+}
+
+/// Spatial shard region (`crates/world/src/network_view.rs::ShardRegion`).
+pub struct ShardRegion {
+    pub id: str
+    pub min: [i32; 3]
+    pub max: [i32; 3]
+    pub url: str
+    pub ws_url: str
+    pub hysteresis_cells: Option<f32>
+    pub ghost_border_cells: Option<u32>
+}
+
+pub fn ShardRegion.duplicate(r: ShardRegion) -> ShardRegion {
+    ShardRegion {
+        id: r.id.clone()
+        min: r.min
+        max: r.max
+        url: r.url.clone()
+        ws_url: r.ws_url.clone()
+        hysteresis_cells: r.hysteresis_cells
+        ghost_border_cells: r.ghost_border_cells
+    }
+}
+
+@deterministic
+pub fn ShardRegion.contains_cell(r: ShardRegion, c: [i32; 3]) -> bool {
+    c[0u64] >= r.min[0u64] && c[0u64] <= r.max[0u64]
+        && c[1u64] >= r.min[1u64] && c[1u64] <= r.max[1u64]
+        && c[2u64] >= r.min[2u64] && c[2u64] <= r.max[2u64]
+}
+
+@deterministic
+pub fn ShardRegion.overlaps_core(a: ShardRegion, b: ShardRegion) -> bool {
+    a.min[0u64] <= b.max[0u64] && b.min[0u64] <= a.max[0u64]
+        && a.min[1u64] <= b.max[1u64] && b.min[1u64] <= a.max[1u64]
+        && a.min[2u64] <= b.max[2u64] && b.min[2u64] <= a.max[2u64]
+}
+
+@deterministic
+pub fn ShardRegion.within_hysteresis(r: ShardRegion, pos: [f32; 3], cell_size: f32, hysteresis_cells: f32) -> bool {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(pos[i]) { return false }
+    }
+    let s = cell_size.to_f64()
+    let h = if hysteresis_cells > 0.0f32 { hysteresis_cells.to_f64() } else { 0.0 }
+    let margin = h * s
+    for i in 0u64..3u64 {
+        let lo = r.min[i].to_f64() * s - margin
+        let hi = (r.max[i].to_f64() + 1.0) * s + margin
+        let p = pos[i].to_f64()
+        if p < lo || p > hi { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn ShardRegion.in_ghost_ring(r: ShardRegion, c: [i32; 3], ghost_border_cells: u32) -> bool {
+    if ghost_border_cells == 0u32 || r.contains_cell(c) { return false }
+    let g = ghost_border_cells.to_i64()
+    for i in 0u64..3u64 {
+        let v = c[i].to_i64()
+        if v < r.min[i].to_i64() - g || v > r.max[i].to_i64() + g { return false }
+    }
+    true
+}
+
+pub fn ShardRegion.validate(r: ShardRegion) fails { NetworkError } {
+    if !valid_id(r.id) { fail net_err("invalid shard region ID") }
+    for i in 0u64..3u64 {
+        if r.min[i] < -MAX_SHARD_CELL_COORD || r.min[i] > MAX_SHARD_CELL_COORD
+            || r.max[i] < -MAX_SHARD_CELL_COORD || r.max[i] > MAX_SHARD_CELL_COORD
+            || r.min[i] > r.max[i]
+        {
+            fail net_err("invalid shard cell bounds")
+        }
+    }
+    if !(r.url.starts_with("http://") || r.url.starts_with("https://")) {
+        fail net_err("invalid shard url")
+    }
+    if !(r.ws_url.starts_with("ws://") || r.ws_url.starts_with("wss://")) {
+        fail net_err("invalid shard wsUrl")
+    }
+    if r.hysteresis_cells is .Some(h) {
+        if !std.f32.is_finite(h) || h < 0.0f32 || h > MAX_SHARD_HYSTERESIS_CELLS {
+            fail net_err("invalid shard hysteresisCells")
+        }
+    }
+    if r.ghost_border_cells is .Some(g) && g > MAX_SHARD_GHOST_BORDER_CELLS {
+        fail net_err("invalid shard ghostBorderCells")
+    }
+}
+
+/// Multi-host spatial shard topology (`crates/world/src/network_view.rs::ShardTopology`).
+pub struct ShardTopology {
+    pub cell_size: f32
+    pub hysteresis_cells: f32
+    pub ghost_border_cells: u32
+    pub regions: Vec<ShardRegion>
+}
+
+pub fn ShardTopology.default() -> ShardTopology {
+    ShardTopology {
+        cell_size: 64.0f32
+        hysteresis_cells: 0.25f32
+        ghost_border_cells: 1u32
+        regions: Vec.new<ShardRegion>()
+    }
+}
+
+pub fn ShardTopology.duplicate(t: ShardTopology) -> ShardTopology {
+    let rs = Vec.with_capacity<ShardRegion>(t.regions.len())
+    for i in 0u64..t.regions.len() { rs.push(t.regions[i].duplicate()) }
+    ShardTopology {
+        cell_size: t.cell_size
+        hysteresis_cells: t.hysteresis_cells
+        ghost_border_cells: t.ghost_border_cells
+        regions: move rs
+    }
+}
+
+pub fn ShardTopology.validate(t: ShardTopology) fails { NetworkError } {
+    if !std.f32.is_finite(t.cell_size) || t.cell_size < 1.0f32 || t.cell_size > 10_000.0f32 {
+        fail net_err("shards.cellSize must be 1 to 10000 metres")
+    }
+    if !std.f32.is_finite(t.hysteresis_cells) || t.hysteresis_cells < 0.0f32 || t.hysteresis_cells > MAX_SHARD_HYSTERESIS_CELLS {
+        fail net_err("shards.hysteresisCells out of range")
+    }
+    if t.ghost_border_cells > MAX_SHARD_GHOST_BORDER_CELLS {
+        fail net_err("shards.ghostBorderCells out of range")
+    }
+    if t.regions.is_empty() || t.regions.len() > MAX_SHARD_REGIONS {
+        fail net_err("shards.regions must contain 1 to 256 regions")
+    }
+    for i in 0u64..t.regions.len() {
+        t.regions[i].validate()?
+        for j in (i + 1u64)..t.regions.len() {
+            if t.regions[i].id == t.regions[j].id {
+                fail net_err("duplicate shard region ID")
+            }
+            if t.regions[i].overlaps_core(t.regions[j]) {
+                fail net_err("overlapping authoritative shard cores")
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn ShardTopology.cell_and_local(t: ShardTopology, pos: [f32; 3]) -> ([i32; 3], [f32; 3]) {
+    let s = (if t.cell_size > 1.0f32 { t.cell_size } else { 1.0f32 }).to_f64()
+    let cell: [i32; 3] = [0i32, 0i32, 0i32]
+    let local: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let v = if std.f32.is_finite(pos[i]) { pos[i].to_f64() } else { 0.0 }
+        let c = std.f64.floor(v / s)
+        let clamped = if c < -2147483648.0 { -2147483648.0 } else if c > 2147483647.0 { 2147483647.0 } else { c }
+        let ci = clamped.to_i32()
+        cell[i] = ci
+        local[i] = (v - ci.to_f64() * s).to_f32()
+    }
+    (cell, local)
+}
+
+@deterministic
+pub fn ShardTopology.cell_of(t: ShardTopology, pos: [f32; 3]) -> [i32; 3] {
+    let (cell, _) = t.cell_and_local(pos)
+    cell
+}
+
+pub fn ShardTopology.region_index(t: ShardTopology, id: str) -> Option<u64> {
+    for i in 0u64..t.regions.len() {
+        if t.regions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ShardTopology.owner_index_for_cell(t: ShardTopology, cell: [i32; 3]) -> Option<u64> {
+    for i in 0u64..t.regions.len() {
+        if t.regions[i].contains_cell(cell) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ShardTopology.owner_index_for_pos(t: ShardTopology, pos: [f32; 3]) -> Option<u64> {
+    t.owner_index_for_cell(t.cell_of(pos))
+}
+
+pub fn ShardTopology.handoff_target_index(t: ShardTopology, current_shard_id: str, pos: [f32; 3]) -> Option<u64> {
+    let .Some(cur_idx) = t.region_index(current_shard_id) else { return .None }
+    let cur = t.regions[cur_idx]
+    let hyst = cur.hysteresis_cells.unwrap_or(t.hysteresis_cells)
+    if cur.within_hysteresis(pos, t.cell_size, hyst) { return .None }
+    let .Some(target_idx) = t.owner_index_for_pos(pos) else { return .None }
+    if t.regions[target_idx].id != current_shard_id { .Some(target_idx) } else { .None }
+}
+
+pub fn ShardTopology.ghost_target_indices(t: ShardTopology, owner_shard_id: str, pos: [f32; 3]) -> Vec<u64> {
+    let cell = t.cell_of(pos)
+    let out = Vec.new<u64>()
+    for i in 0u64..t.regions.len() {
+        let r = t.regions[i]
+        let gb = r.ghost_border_cells.unwrap_or(t.ghost_border_cells)
+        if r.id != owner_shard_id && r.in_ghost_ring(cell, gb) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Declarative per-entity/component/state visibility & hierarchy rules (`game.play.network`).
+pub struct NetworkRules {
+    pub entity_visibility: pe_codec.SortedMap<Visibility>
+    pub component_visibility: pe_codec.SortedMap<Visibility>
+    pub state_visibility: pe_codec.SortedMap<Visibility>
+    pub state_owners: pe_codec.SortedMap<u8>
+    pub state_teams: pe_codec.SortedMap<str>
+    pub entity_teams: pe_codec.SortedMap<str>
+    pub parents: pe_codec.SortedMap<str>
+}
+
+pub fn NetworkRules.new() -> NetworkRules {
+    NetworkRules {
+        entity_visibility: pe_codec.SortedMap.new<Visibility>()
+        component_visibility: pe_codec.SortedMap.new<Visibility>()
+        state_visibility: pe_codec.SortedMap.new<Visibility>()
+        state_owners: pe_codec.SortedMap.new<u8>()
+        state_teams: pe_codec.SortedMap.new<str>()
+        entity_teams: pe_codec.SortedMap.new<str>()
+        parents: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn NetworkRules.effective_entity_visibility(r: NetworkRules, entity_id: str) -> Visibility {
+    match r.entity_visibility.get_view(entity_id) {
+        .Some(v) => v.to_owned()
+        .None => .All
+    }
+}
+
+pub fn NetworkRules.effective_component_visibility(r: NetworkRules, entity_id: str, comp_name: str) -> Visibility {
+    let scoped = "${entity_id}.${comp_name}"
+    if r.component_visibility.get_view(scoped) is .Some(v) {
+        return v.to_owned()
+    }
+    match r.component_visibility.get_view(comp_name) {
+        .Some(v) => v.to_owned()
+        .None => .All
+    }
+}
+
+pub fn NetworkRules.entity_team(r: NetworkRules, entity_id: str, owner_team: Option<str>) -> Option<str> {
+    if r.entity_teams.get_view(entity_id) is .Some(t) {
+        return .Some(t.to_owned())
+    }
+    match owner_team {
+        .Some(t) => .Some(t.clone())
+        .None => .None
+    }
+}
+
+/// Authoritative room configuration (`plugins/network/src/config.rs::Config`).
+pub struct RoomConfig {
+    pub active: bool
+    pub build: str
+    pub revision: str
+    pub seal: str
+    pub simulation: str
+    pub seed: u32
+    pub seats: Vec<SeatConfig>
+    pub portable_inputs: bool
+    pub snapshot_ticks: u32
+    pub max_prediction: u32
+    pub grace_ticks: u32
+    pub lag_ticks: u32
+    pub link: Impairment
+    pub mode: ReplicationMode
+    pub diagnostics: DiagnosticsMode
+    pub diagnostics_sample: u64
+    pub relevancy: RelevancyConfig
+    pub compact_inputs: bool
+    pub checkpoint_journal: bool
+    pub retain_recording: bool
+    pub checkpoint_bytes: u64
+    pub checkpoint_ops: u64
+    pub shard_id: Option<str>
+    pub shard_topology: Option<ShardTopology>
+    pub shard_secret: Option<str>
+}
+
+pub fn RoomConfig.default_with_seats(move seats: Vec<SeatConfig>, seed: u32) -> RoomConfig {
+    let n = seats.len()
+    let diag = if n > DIAGNOSTICS_AUTO_OFF_SEATS { DiagnosticsMode.Off } else { DiagnosticsMode.All }
+    RoomConfig {
+        active: true
+        build: "build-local"
+        revision: "rev-0"
+        seal: "0000000000000000000000000000000000000000000000000000000000000000"
+        simulation: "pe-network-sim-v1"
+        seed
+        seats: move seats
+        portable_inputs: true
+        snapshot_ticks: 3u32
+        max_prediction: 12u32
+        grace_ticks: 180u32
+        lag_ticks: 24u32
+        link: Impairment.default()
+        mode: .Lockstep
+        diagnostics: diag
+        diagnostics_sample: DEFAULT_DIAGNOSTICS_SAMPLE
+        relevancy: RelevancyConfig.default()
+        compact_inputs: n > DIAGNOSTICS_AUTO_OFF_SEATS
+        checkpoint_journal: n > DIAGNOSTICS_AUTO_OFF_SEATS
+        retain_recording: n <= DIAGNOSTICS_AUTO_OFF_SEATS
+        checkpoint_bytes: 0u64
+        checkpoint_ops: 0u64
+        shard_id: .None
+        shard_topology: .None
+        shard_secret: .None
+    }
+}
+
+pub fn RoomConfig.dormant() -> RoomConfig {
+    let seats = Vec.new<SeatConfig>()
+    let cfg = RoomConfig.default_with_seats(move seats, 0u32)
+    cfg.active = false
+    cfg
+}
+
+pub fn RoomConfig.client_history(c: RoomConfig) -> u64 {
+    let scaled = c.seats.len() * 4u64
+    let base = BASE_SEATS * 4u64
+    if scaled > base { scaled } else { base }
+}
+
+pub fn RoomConfig.journal_operations(c: RoomConfig) -> u64 {
+    let chunks = (c.seats.len() + BASE_SEATS - 1u64) / BASE_SEATS
+    let mult = if chunks > 1u64 { chunks } else { 1u64 }
+    10_000u64 * mult
+}
+
+pub fn RoomConfig.effective_checkpoint_bytes(c: RoomConfig) -> u64 {
+    if c.checkpoint_bytes > 0u64 { c.checkpoint_bytes } else { DEFAULT_CHECKPOINT_BYTES }
+}
+
+pub fn RoomConfig.effective_checkpoint_ops(c: RoomConfig) -> u64 {
+    if c.checkpoint_ops > 0u64 { c.checkpoint_ops } else { c.journal_operations() }
+}
+
+pub fn RoomConfig.has_diagnostic_replica(c: RoomConfig, seat: u64, active_replica_count: u64) -> bool {
+    if c.mode == .Projected { return false }
+    match c.diagnostics {
+        .Off => false
+        .All => true
+        .Sampled => seat < c.diagnostics_sample && active_replica_count < c.diagnostics_sample
+    }
+}
+
+pub fn RoomConfig.handshake_json(c: RoomConfig) -> str {
+    let base = "{\"build\":\"${c.build}\",\"manifestSha256\":\"${c.seal}\",\"protocol\":\"${PROTOCOL}\",\"simulation\":\"${c.simulation}\",\"tickRate\":${SIM_HZ},\"version\":${ENGINE_API}"
+    if c.mode == .Projected {
+        "${base},\"mode\":\"projected\"}"
+    } else {
+        "${base}}"
+    }
+}
+
+pub fn seat_count_validate(count: u64) fails { NetworkError } {
+    if count < 1u64 || count > MAX_SEATS {
+        fail net_err("assign one to ${MAX_SEATS} seats")
+    }
+}
+
+/// Validates seat definitions and returns `needs_compact` (exact parity with `config.rs::validate_seats_with_mode`).
+pub fn validate_seats_with_mode(
+    seats: [SeatConfig],
+    mode: ReplicationMode,
+    explicit_compact: bool,
+) -> bool fails { NetworkError } {
+    seat_count_validate(seats.len())?
+    let allow_shared = explicit_compact || mode == .Projected
+    let global_axes = pe_codec.SortedMap.new<bool>()
+    let owners = pe_codec.SortedMap.new<u64>()
+    let total_axes: u64 = 0u64
+    let any_ui: bool = false
+
+    for s_idx in 0u64..seats.len() {
+        let seat = seats[s_idx]
+        if seat.entities.len() > 512u64 {
+            fail net_err("at most 512 interest anchors per seat")
+        }
+        if seat.team is .Some(t) && !valid_id(t) {
+            fail net_err("invalid seat team")
+        }
+        if seat.axes.len() > MAX_SEAT_AXES {
+            fail net_err("at most ${MAX_SEAT_AXES} axes per seat")
+        }
+        if seat.ui { any_ui = true }
+        let seat_axes = pe_codec.SortedMap.new<bool>()
+        for a_idx in 0u64..seat.axes.len() {
+            let axis = seat.axes[a_idx]
+            if !valid_id(axis)
+                || axis == "uiEvents" || axis == "params" || axis == "triggers"
+                || axis == "v" || axis == "seats"
+                || seat_axes.contains(axis)
+            {
+                fail net_err("invalid or multiply assigned axis ${axis}")
+            }
+            let _ = seat_axes.insert(axis.clone(), true)
+            if !allow_shared {
+                if global_axes.contains(axis) {
+                    fail net_err("invalid or multiply assigned axis ${axis}")
+                }
+                let _ = global_axes.insert(axis.clone(), true)
+            }
+            total_axes += 1u64
+        }
+        for e_idx in 0u64..seat.entities.len() {
+            let eid = seat.entities[e_idx]
+            if !valid_id(eid) || owners.contains(eid) {
+                fail net_err("invalid or multiply owned entity ${eid}")
+            }
+            let _ = owners.insert(eid.clone(), s_idx)
+        }
+    }
+
+    let ui_extra: u64 = if any_ui { 1u64 } else { 0u64 }
+    let needs_compact = allow_shared || (total_axes + ui_extra > MAX_V1_FIELDS)
+    if total_axes > MAX_TOTAL_AXES {
+        fail net_err("at most ${MAX_TOTAL_AXES} control fields across all seats")
+    }
+    needs_compact
+}

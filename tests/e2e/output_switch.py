@@ -2,7 +2,7 @@
 
     python3 tests/e2e/output_switch.py [--out target/output-switch] [--desktop]
 
-Authors tests/fixtures/output-switch.psy, whose game screen has three
+Authors tests/fixtures/output-switch.venom, whose game screen has three
 buttons that send the platform's `output` command. tests/e2e/output-switch.mjs
 drives the shipped page. With --desktop the exported player presses the
 same buttons through --script: a scripted run starts in SDR, then HDR,
@@ -17,7 +17,7 @@ import argparse, json, os, struct, subprocess, sys, zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, root
 
-FIXTURE = root / "tests/fixtures/output-switch.psy"
+FIXTURE = root / "tests/fixtures/output-switch.venom"
 
 
 def authored(out, engine):

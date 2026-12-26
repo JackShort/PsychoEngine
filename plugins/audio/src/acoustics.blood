@@ -1,0 +1,1508 @@
+/// Geometric room/portal/barrier acoustics, multi-ray obstruction probing,
+/// Doppler velocity tracking, equal-power spatial acoustic zones, and
+/// AtmosphereField/WaterField environmental soundscape coupling.
+/// 1:1 port of `plugins/audio/src/acoustics.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const MAX_ROUTE_HOPS: u64 = 8u64
+pub const MAX_ROUTES_PER_PAIR: u64 = 3u64
+
+// ============================================================================
+// Pure-Blood Deterministic Acoustic Raycast Scene (zero `world` dependency)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AudioColliderShape {
+    Box { half_extents: [f32; 3] }
+    Sphere { radius: f32 }
+}
+
+@derive(Eq, Show)
+pub struct AudioCollider {
+    pub id: str
+    pub center: [f32; 3]
+    pub shape: AudioColliderShape
+    pub layer: u32
+    pub mask: u32
+    pub sensor: bool
+}
+
+pub fn AudioCollider.clone_c(c: AudioCollider) -> AudioCollider {
+    AudioCollider { id: c.id.clone(), center: c.center, shape: c.shape, layer: c.layer, mask: c.mask, sensor: c.sensor }
+}
+
+@derive(Eq, Show)
+pub struct AudioRayHit {
+    pub id: str
+    pub distance: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioStageWeather {
+    pub wind: f32
+    pub rain: f32
+    pub snow: f32
+    pub fog: f32
+    pub terrain_flat: bool
+    pub terrain_elevation: f32
+    pub water_enabled: bool
+    pub water_y: f32
+    pub water_is_sea: bool
+}
+
+pub fn AudioStageWeather.dry_void() -> AudioStageWeather {
+    AudioStageWeather {
+        wind: 0.0f32, rain: 0.0f32, snow: 0.0f32, fog: 0.0f32,
+        terrain_flat: false, terrain_elevation: 0.0f32,
+        water_enabled: false, water_y: 0.0f32, water_is_sea: true,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct AudioPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+/// Deterministic acoustic raycast scene (colliders + optional flat terrain plane + entity poses).
+pub struct AudioScene {
+    pub colliders: Vec<AudioCollider>
+    pub poses: pe_codec.SortedMap<AudioPose>
+    pub weather: AudioStageWeather
+}
+
+pub fn AudioScene.empty() -> AudioScene {
+    AudioScene {
+        colliders: Vec.new<AudioCollider>(),
+        poses: pe_codec.SortedMap.new<AudioPose>(),
+        weather: AudioStageWeather.dry_void(),
+    }
+}
+
+pub fn AudioScene.set_pose(mut sc: AudioScene, id: str, translation: [f32; 3], rotation: [f32; 4]) {
+    let _ = sc.poses.insert(id.clone(), AudioPose { translation, rotation })
+}
+
+pub fn AudioScene.add_box(mut sc: AudioScene, id: str, center: [f32; 3], half_extents: [f32; 3], layer: u32) {
+    sc.colliders.push(AudioCollider {
+        id: id.clone(), center, shape: AudioColliderShape.Box { half_extents },
+        layer, mask: 0xffff_ffffu32, sensor: false,
+    })
+}
+
+pub fn AudioScene.add_sphere(mut sc: AudioScene, id: str, center: [f32; 3], radius: f32, layer: u32) {
+    sc.colliders.push(AudioCollider {
+        id: id.clone(), center, shape: AudioColliderShape.Sphere { radius },
+        layer, mask: 0xffff_ffffu32, sensor: false,
+    })
+}
+
+pub fn AudioScene.shift(mut sc: AudioScene, delta: [f32; 3]) {
+    for i in 0u64..sc.colliders.len() {
+        let c = sc.colliders[i].clone_c()
+        c.center = [c.center[0u64] + delta[0u64], c.center[1u64] + delta[1u64], c.center[2u64] + delta[2u64]]
+        sc.colliders[i] = move c
+    }
+    let keys = sc.poses.keys_cloned()
+    for i in 0u64..keys.len() {
+        if sc.poses.get_view(keys[i]) is .Some(p) {
+            let t = p.translation
+            let nt: [f32; 3] = [t[0u64] + delta[0u64], t[1u64] + delta[1u64], t[2u64] + delta[2u64]]
+            let _ = sc.poses.insert(keys[i].clone(), AudioPose { translation: nt, rotation: p.rotation })
+        }
+    }
+}
+
+@deterministic
+priv fn ray_aabb_hit(origin: pe_math.Vec3, dir: pe_math.Vec3, max_d: f32, center: [f32; 3], half: [f32; 3]) -> Option<f32> {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_d
+    let orig: [f32; 3] = origin.to_array()
+    let d: [f32; 3] = dir.to_array()
+    for axis in 0u64..3u64 {
+        let lo = center[axis] - half[axis]
+        let hi = center[axis] + half[axis]
+        if std.f32.abs(d[axis]) < 1.0e-8f32 {
+            if orig[axis] < lo || orig[axis] > hi { return .None }
+        } else {
+            let inv = 1.0f32 / d[axis]
+            let t1 = (lo - orig[axis]) * inv
+            let t2 = (hi - orig[axis]) * inv
+            let a = if t1 < t2 { t1 } else { t2 }
+            let b = if t1 > t2 { t1 } else { t2 }
+            if a > tmin { tmin = a }
+            if b < tmax { tmax = b }
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin >= 0.0f32 && tmin <= max_d { .Some(tmin) } else { .None }
+}
+
+@deterministic
+priv fn ray_sphere_hit(origin: pe_math.Vec3, dir: pe_math.Vec3, max_d: f32, center: [f32; 3], radius: f32) -> Option<f32> {
+    let oc = origin.sub(pe_math.Vec3.from_array(center))
+    let b = oc.dot(dir)
+    let c = oc.dot(oc) - radius * radius
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let s = std.f32.sqrt(disc)
+    let t0 = -b - s
+    if t0 >= 0.0f32 && t0 <= max_d { return .Some(t0) }
+    let t1 = -b + s
+    if t1 >= 0.0f32 && t1 <= max_d { return .Some(t1) }
+    .None
+}
+
+/// Cast a ray through `scene`, returning up to `limit` hits sorted by `(distance, id)`.
+@deterministic
+pub fn AudioScene.raycast(
+    sc: AudioScene,
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    distance: f32,
+    mask: u32,
+    terrain: bool,
+    ignore: Option<str>,
+    limit: u64,
+) -> Vec<AudioRayHit> {
+    let hits = Vec.new<AudioRayHit>()
+    for i in 0u64..sc.colliders.len() {
+        let col = sc.colliders[i]
+        if col.sensor || (col.layer & mask) == 0u32 { continue }
+        if ignore is .Some(ig) && col.id == ig { continue }
+        let hit_d: Option<f32> = match col.shape {
+            .Box { half_extents } => ray_aabb_hit(origin, dir, distance, col.center, half_extents)
+            .Sphere { radius } => ray_sphere_hit(origin, dir, distance, col.center, radius)
+        }
+        if hit_d is .Some(t) {
+            hits.push(AudioRayHit { id: col.id.clone(), distance: t })
+        }
+    }
+    if terrain && sc.weather.terrain_flat && std.f32.abs(dir.y) > 1.0e-6f32 {
+        let t = (sc.weather.terrain_elevation - origin.y) / dir.y
+        if t >= 0.0f32 && t <= distance {
+            hits.push(AudioRayHit { id: "@terrain", distance: t })
+        }
+    }
+    // Sort by (distance, id)
+    let i: u64 = 1u64
+    while i < hits.len() {
+        let j = i
+        while j > 0u64 {
+            let a = hits[j - 1u64]
+            let b = hits[j]
+            let gt = a.distance > b.distance
+                || (a.distance == b.distance && pe_codec.cmp_str_bytes(a.id, b.id) is .Greater)
+            if gt { hits.swap(j - 1u64, j); j -= 1u64 } else { break }
+        }
+        i += 1u64
+    }
+    if hits.len() > limit { hits.truncate(limit) }
+    hits
+}
+
+// ============================================================================
+// Cycle-Safe Multi-Hop Portal Route Compiler (Top 3 Lowest-Attenuation Paths)
+// ============================================================================
+
+pub struct PortalEdge {
+    pub id: str
+    pub from: str
+    pub to: str
+    pub at: [f32; 3]
+    pub open: bool
+    pub loss_db: f32
+}
+
+priv struct AdjEntry {
+    portal_id: str
+    next_room: str
+    at: [f32; 3]
+    base_cost: f64
+}
+
+priv struct RouteCandidate {
+    cost_micros: u64
+    hops: u64
+    path: Vec<str>
+    room: str
+    last_at: Option<[f32; 3]>
+    visited: Vec<str>
+}
+
+@deterministic
+priv fn quantize_route_cost(cost: f64) -> u64 {
+    if !std.f64.is_finite(cost) { return 1_000_000_000_000u64 }
+    std.f64.round(pe_math.f64_clamp(cost, 0.5, 1_000_000.0) * 1_000_000.0).to_u64()
+}
+
+priv fn cmp_str_vec(a: [str], b: [str]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let o = pe_codec.cmp_str_bytes(a[i], b[i])
+        if !(o is .Equal) { return o }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn candidate_less(a: RouteCandidate, b: RouteCandidate) -> bool {
+    if a.cost_micros != b.cost_micros { return a.cost_micros < b.cost_micros }
+    if a.hops != b.hops { return a.hops < b.hops }
+    let po = cmp_str_vec(a.path.view_of(), b.path.view_of())
+    if !(po is .Equal) { return po is .Less }
+    pe_codec.cmp_str_bytes(a.room, b.room) is .Less
+}
+
+priv fn heap_push(mut heap: Vec<RouteCandidate>, move item: RouteCandidate) {
+    heap.push(move item)
+    let idx = heap.len() - 1u64
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if candidate_less(heap[idx], heap[parent]) {
+            heap.swap(idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<RouteCandidate>) -> Option<RouteCandidate> {
+    if heap.is_empty() { return .None }
+    let last = heap.len() - 1u64
+    if last > 0u64 { heap.swap(0u64, last) }
+    let top = heap.pop() catch { NotFound => return .None }
+    let n = heap.len()
+    let idx: u64 = 0u64
+    while true {
+        let l = idx * 2u64 + 1u64
+        let r = l + 1u64
+        let smallest = idx
+        if l < n && candidate_less(heap[l], heap[smallest]) { smallest = l }
+        if r < n && candidate_less(heap[r], heap[smallest]) { smallest = r }
+        if smallest != idx {
+            heap.swap(idx, smallest)
+            idx = smallest
+        } else {
+            break
+        }
+    }
+    .Some(move top)
+}
+
+pub struct Routes {
+    pub map: pe_codec.SortedMap<pe_codec.SortedMap<Vec<Vec<str>>>>
+}
+
+pub fn Routes.empty() -> Routes {
+    Routes { map: pe_codec.SortedMap.new<pe_codec.SortedMap<Vec<Vec<str>>>>() }
+}
+
+priv fn routes_pair_len(routes: Routes, src: str, dst: str) -> u64 {
+    let .Some(m) = routes.map.get_view(src) else { return 0u64 }
+    let .Some(v) = m.get_view(dst) else { return 0u64 }
+    v.len()
+}
+
+priv fn routes_push(mut routes: Routes, src: str, dst: str, move path: Vec<str>) {
+    let inner = match routes.map.remove(src) {
+        .Some(m) => move m
+        .None => pe_codec.SortedMap.new<Vec<Vec<str>>>()
+    }
+    let list = match inner.remove(dst) {
+        .Some(l) => move l
+        .None => Vec.new<Vec<str>>()
+    }
+    list.push(move path)
+    let _ = inner.insert(dst.clone(), move list)
+    let _ = routes.map.insert(src.clone(), move inner)
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+/// Rank cycle-safe candidate portal paths (up to 8 hops) by acoustic attenuation and
+/// geometric length, retaining the top 3 lowest-attenuation routes per room pair.
+@deterministic
+pub fn compile_routes_from_edges(room_ids: [str], edges: [PortalEdge]) -> Routes {
+    let adj = pe_codec.SortedMap.new<Vec<AdjEntry>>()
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        let loss: f64 = if std.f32.is_finite(e.loss_db) { pe_math.f32_max(e.loss_db, 0.0f32).to_f64() } else { 0.0 }
+        let closed_pen: f64 = if e.open { 0.0 } else { 24.0 }
+        let base_cost = loss + closed_pen + 0.5
+
+        let l_from = match adj.remove(e.from) { .Some(v) => move v, .None => Vec.new<AdjEntry>() }
+        l_from.push(AdjEntry { portal_id: e.id.clone(), next_room: e.to.clone(), at: e.at, base_cost })
+        let _ = adj.insert(e.from.clone(), move l_from)
+
+        let l_to = match adj.remove(e.to) { .Some(v) => move v, .None => Vec.new<AdjEntry>() }
+        l_to.push(AdjEntry { portal_id: e.id.clone(), next_room: e.from.clone(), at: e.at, base_cost })
+        let _ = adj.insert(e.to.clone(), move l_to)
+    }
+    // Sort adjacency lists by (portal_id, next_room)
+    let adj_keys = adj.keys_cloned()
+    for ki in 0u64..adj_keys.len() {
+        let k = adj_keys[ki]
+        if adj.remove(k) is .Some(list) {
+            let i: u64 = 1u64
+            while i < list.len() {
+                let j = i
+                while j > 0u64 {
+                    let a = list[j - 1u64]
+                    let b = list[j]
+                    let c0 = pe_codec.cmp_str_bytes(a.portal_id, b.portal_id)
+                    let gt = (c0 is .Greater) || ((c0 is .Equal) && (pe_codec.cmp_str_bytes(a.next_room, b.next_room) is .Greater))
+                    if gt { list.swap(j - 1u64, j); j -= 1u64 } else { break }
+                }
+                i += 1u64
+            }
+            let _ = adj.insert(k.clone(), move list)
+        }
+    }
+
+    let routes = Routes.empty()
+    for ri in 0u64..room_ids.len() {
+        let src = room_ids[ri]
+        let heap = Vec.new<RouteCandidate>()
+        let v0 = Vec.with_capacity<str>(1u64)
+        v0.push(src.clone())
+        heap_push(mut heap, RouteCandidate {
+            cost_micros: 0u64, hops: 0u64, path: Vec.new<str>(),
+            room: src.clone(), last_at: .None, visited: move v0,
+        })
+        while heap_pop(mut heap) is .Some(cur) {
+            if cur.room != src {
+                if routes_pair_len(routes, src, cur.room) >= MAX_ROUTES_PER_PAIR { continue }
+                routes_push(mut routes, src, cur.room, clone_str_vec(cur.path.view_of()))
+            }
+            if cur.hops >= MAX_ROUTE_HOPS { continue }
+            if adj.get_view(cur.room) is .Some(neighbors) {
+                for ni in 0u64..neighbors.len() {
+                    let nb = neighbors[ni]
+                    let already: bool = for vi in 0u64..cur.visited.len() {
+                        if cur.visited[vi] == nb.next_room { break true }
+                    } else { false }
+                    if already { continue }
+                    if nb.next_room != src && routes_pair_len(routes, src, nb.next_room) >= MAX_ROUTES_PER_PAIR {
+                        continue
+                    }
+                    let leg_dist: f64 = match cur.last_at {
+                        .Some(prev) => {
+                            let d = pe_math.Vec3.from_array(nb.at).sub(pe_math.Vec3.from_array(prev)).length()
+                            if std.f32.is_finite(d) { d.to_f64() } else { 0.0 }
+                        }
+                        .None => 0.0
+                    }
+                    let step_micros = quantize_route_cost(nb.base_cost + leg_dist)
+                    let next_path = clone_str_vec(cur.path.view_of())
+                    next_path.push(nb.portal_id.clone())
+                    let next_visited = clone_str_vec(cur.visited.view_of())
+                    next_visited.push(nb.next_room.clone())
+                    heap_push(mut heap, RouteCandidate {
+                        cost_micros: sat_add_u64(cur.cost_micros, step_micros),
+                        hops: cur.hops + 1u64,
+                        path: move next_path,
+                        room: nb.next_room.clone(),
+                        last_at: .Some(nb.at),
+                        visited: move next_visited,
+                    })
+                }
+            }
+        }
+    }
+    routes
+}
+
+@deterministic
+pub fn compile_routes(rooms: pe_codec.SortedMap<RoomConfig>, portals: pe_codec.SortedMap<PortalConfig>) -> Routes {
+    let edges = Vec.with_capacity<PortalEdge>(portals.len())
+    for i in 0u64..portals.len() {
+        if portals.key_at(i) is .Some(k) && portals.val_at_view(i) is .Some(p) {
+            edges.push(PortalEdge {
+                id: k.to_owned(), from: p.from.clone(), to: p.to.clone(),
+                at: p.at, open: p.open, loss_db: p.loss_db,
+            })
+        }
+    }
+    let rkeys = rooms.keys_cloned()
+    compile_routes_from_edges(rkeys.view_of(), edges.view_of())
+}
+
+// ============================================================================
+// Compiled Rooms, Listener, Emitters, Multi-Ray Probing & Doppler
+// ============================================================================
+
+pub struct CompiledRoom {
+    pub tight: f32
+    pub wide: f32
+    pub ir: Vec<f32>
+}
+
+@deterministic
+pub fn compile_rooms(rooms: pe_codec.SortedMap<RoomConfig>) -> (pe_codec.SortedMap<CompiledRoom>, Vec<str>, bool) {
+    let ir_set = pe_codec.SortedMap.new<bool>()
+    let has_algo: bool = false
+    for i in 0u64..rooms.len() {
+        if rooms.val_at_view(i) is .Some(r) {
+            if r.ir is .Some(ir_name) {
+                let _ = ir_set.insert(ir_name.clone(), true)
+            } else {
+                has_algo = true
+            }
+        }
+    }
+    let ir_presets = ir_set.keys_cloned()
+    let out = pe_codec.SortedMap.with_capacity<CompiledRoom>(rooms.len())
+    for i in 0u64..rooms.len() {
+        if rooms.key_at(i) is .Some(k) && rooms.val_at_view(i) is .Some(room) {
+            let tight: f32 = 0.0f32
+            let wide: f32 = 0.0f32
+            if room.ir is .None {
+                let sz = match room.size { .Some(v) => v, .None => 0.5f32 }
+                let (a, b) = std.f32.sin_cos(sz * pe_math.FRAC_PI_2_F32)
+                tight = room.send * pe_math.f32_max(b, 0.0f32)
+                wide = room.send * pe_math.f32_max(a, 0.0f32)
+            }
+            let ir = Vec.with_capacity<f32>(ir_presets.len())
+            for pi in 0u64..ir_presets.len() {
+                let w: f32 = match room.ir {
+                    .Some(rn) => if rn == ir_presets[pi] { room.send } else { 0.0f32 }
+                    .None => 0.0f32
+                }
+                ir.push(w)
+            }
+            let _ = out.insert(k.to_owned(), CompiledRoom { tight, wide, ir: move ir })
+        }
+    }
+    (move out, move ir_presets, has_algo)
+}
+
+@derive(Eq, Show)
+pub struct ListenerState {
+    pub entity: Option<str>
+    pub room: str
+    pub at: [f32; 3]
+    pub right: [f32; 3]
+    pub offset: [f32; 3]
+    pub body: Option<str>
+    pub cut: bool
+}
+
+pub fn ListenerState.default() -> ListenerState {
+    ListenerState {
+        entity: .None, room: "", at: [0.0f32, 1.6f32, 0.0f32],
+        right: [1.0f32, 0.0f32, 0.0f32], offset: [0.0f32, 1.6f32, 0.0f32],
+        body: .None, cut: false,
+    }
+}
+
+pub fn ListenerState.clone_l(l: ListenerState) -> ListenerState {
+    ListenerState {
+        entity: match l.entity { .Some(v) => .Some(v.clone()), .None => .None },
+        room: l.room.clone(), at: l.at, right: l.right, offset: l.offset,
+        body: match l.body { .Some(v) => .Some(v.clone()), .None => .None },
+        cut: l.cut,
+    }
+}
+
+pub fn ListenerState.to_json(l: ListenerState) -> std.json.Value {
+    let o = JObj.new()
+    o.put("entity", jopt_str(match l.entity { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("room", jstr(l.room)); o.put("at", jvec3(l.at)); o.put("right", jvec3(l.right))
+    o.put("offset", jvec3(l.offset))
+    o.put("body", jopt_str(match l.body { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("cut", jbool(l.cut))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct GateItem {
+    pub on: bool
+    pub sent: u64
+    pub sample: u64
+    pub adjustment: u64
+    pub natural: bool
+}
+
+pub fn GateItem.to_json(g: GateItem) -> std.json.Value {
+    let o = JObj.new()
+    o.put("on", jbool(g.on)); o.put("sent", ju64(g.sent)); o.put("sample", ju64(g.sample))
+    o.put("adjustment", ju64(g.adjustment)); o.put("natural", jbool(g.natural))
+    o.build()
+}
+
+pub struct ProbeFacts {
+    pub hits: Vec<str>
+    pub queries: u32
+    pub hit_limit: bool
+    pub direct_metres: f32
+    pub metres: f32
+    pub obstruction: f32
+    pub path: Vec<str>
+    pub delay_samples: u64
+    pub controls: pe_codec.SortedMap<f32>
+}
+
+pub fn ProbeFacts.clone_f(f: ProbeFacts) -> ProbeFacts {
+    let ctrls = pe_codec.SortedMap.with_capacity<f32>(f.controls.len())
+    for i in 0u64..f.controls.len() {
+        if f.controls.key_at(i) is .Some(k) && f.controls.val_at_view(i) is .Some(v) { let _ = ctrls.insert(k.to_owned(), v.to_owned()) }
+    }
+    ProbeFacts {
+        hits: clone_str_vec(f.hits.view_of()), queries: f.queries, hit_limit: f.hit_limit,
+        direct_metres: f.direct_metres, metres: f.metres, obstruction: f.obstruction,
+        path: clone_str_vec(f.path.view_of()), delay_samples: f.delay_samples, controls: move ctrls,
+    }
+}
+
+pub fn ProbeFacts.to_json(f: ProbeFacts) -> std.json.Value {
+    let o = JObj.new()
+    o.put("hits", jstrs(f.hits.view_of()))
+    o.put("queries", ju32(f.queries)); o.put("hitLimit", jbool(f.hit_limit))
+    o.put("directMetres", jf32(f.direct_metres)); o.put("metres", jf32(f.metres))
+    o.put("obstruction", jf32(f.obstruction)); o.put("path", jstrs(f.path.view_of()))
+    o.put("delaySamples", ju64(f.delay_samples))
+    let cs = JObj.new()
+    for i in 0u64..f.controls.len() {
+        if f.controls.key_at(i) is .Some(k) && f.controls.val_at_view(i) is .Some(v) { cs.put(k.to_owned(), jf32(v.to_owned())) }
+    }
+    o.put("controls", cs.build())
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct DopplerState {
+    pub tick: u32
+    pub at: [f32; 3]
+    pub ear: [f32; 3]
+    pub ratio: f64
+    pub limited: bool
+    pub deferred: bool
+    pub reason: str
+    pub source_away_mps: Option<f64>
+    pub listener_toward_mps: Option<f64>
+    pub unclamped: Option<f64>
+}
+
+pub fn DopplerState.clone_d(d: DopplerState) -> DopplerState {
+    DopplerState {
+        tick: d.tick, at: d.at, ear: d.ear, ratio: d.ratio,
+        limited: d.limited, deferred: d.deferred, reason: d.reason.clone(),
+        source_away_mps: d.source_away_mps, listener_toward_mps: d.listener_toward_mps, unclamped: d.unclamped,
+    }
+}
+
+pub fn DopplerState.to_json(d: DopplerState) -> std.json.Value {
+    let o = JObj.new()
+    o.put("tick", ju32(d.tick)); o.put("at", jvec3(d.at)); o.put("ear", jvec3(d.ear))
+    o.put("ratio", jf64(d.ratio)); o.put("limited", jbool(d.limited)); o.put("deferred", jbool(d.deferred))
+    o.put("reason", jstr(d.reason))
+    if d.source_away_mps is .Some(v) { o.put("sourceAwayMps", jf64(v)) }
+    if d.listener_toward_mps is .Some(v) { o.put("listenerTowardMps", jf64(v)) }
+    if d.unclamped is .Some(v) { o.put("unclamped", jf64(v)) }
+    o.build()
+}
+
+pub struct EmitterRuntime {
+    pub id: str
+    pub voice: str
+    pub entity: Option<str>
+    pub body: Option<str>
+    pub room: str
+    pub at: [f32; 3]
+    pub bus: str
+    pub initial_enabled: bool
+    pub enabled: bool
+    pub playing: bool
+    pub pulse: Option<u64>
+    pub radius: f32
+    pub range: f32
+    pub reference: f32
+    pub gain: f32
+    pub doppler_cfg: Option<DopplerConfig>
+    pub next_probe: u32
+    pub end_sample: Option<u64>
+    pub queue: Vec<GateItem>
+    pub last: Option<GateItem>
+    pub total: u32
+    pub active_start_id: Option<u64>
+    pub controls: pe_codec.SortedMap<f32>
+    pub facts: Option<ProbeFacts>
+    pub doppler: Option<DopplerState>
+}
+
+pub fn EmitterRuntime.clone_rt(e: EmitterRuntime) -> EmitterRuntime {
+    let q = Vec.with_capacity<GateItem>(e.queue.len())
+    for i in 0u64..e.queue.len() { q.push(e.queue[i]) }
+    let ctrls = pe_codec.SortedMap.with_capacity<f32>(e.controls.len())
+    for i in 0u64..e.controls.len() {
+        if e.controls.key_at(i) is .Some(k) && e.controls.val_at_view(i) is .Some(v) { let _ = ctrls.insert(k.to_owned(), v.to_owned()) }
+    }
+    EmitterRuntime {
+        id: e.id.clone(), voice: e.voice.clone(),
+        entity: match e.entity { .Some(v) => .Some(v.clone()), .None => .None },
+        body: match e.body { .Some(v) => .Some(v.clone()), .None => .None },
+        room: e.room.clone(), at: e.at, bus: e.bus.clone(),
+        initial_enabled: e.initial_enabled, enabled: e.enabled, playing: e.playing,
+        pulse: e.pulse, radius: e.radius, range: e.range, reference: e.reference, gain: e.gain,
+        doppler_cfg: e.doppler_cfg, next_probe: e.next_probe, end_sample: e.end_sample,
+        queue: move q, last: e.last, total: e.total, active_start_id: e.active_start_id,
+        controls: move ctrls,
+        facts: match e.facts { .Some(f) => .Some(f.clone_f()), .None => .None },
+        doppler: match e.doppler { .Some(d) => .Some(d.clone_d()), .None => .None },
+    }
+}
+
+pub fn EmitterRuntime.to_json(e: EmitterRuntime) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(e.id)); o.put("voice", jstr(e.voice))
+    o.put("entity", jopt_str(match e.entity { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("body", jopt_str(match e.body { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("room", jstr(e.room)); o.put("at", jvec3(e.at)); o.put("bus", jstr(e.bus))
+    o.put("initialEnabled", jbool(e.initial_enabled)); o.put("enabled", jbool(e.enabled))
+    o.put("playing", jbool(e.playing))
+    o.put("pulse", match e.pulse { .Some(u) => ju64(u), .None => jnull() })
+    o.put("radius", jf32(e.radius)); o.put("range", jf32(e.range))
+    o.put("reference", jf32(e.reference)); o.put("gain", jf32(e.gain))
+    o.put("dopplerCfg", match e.doppler_cfg { .Some(d) => d.to_json(), .None => jnull() })
+    o.put("nextProbe", ju32(e.next_probe))
+    o.put("endSample", match e.end_sample { .Some(u) => ju64(u), .None => jnull() })
+    let qs = Vec.with_capacity<std.json.Value>(e.queue.len())
+    for i in 0u64..e.queue.len() { qs.push(e.queue[i].to_json()) }
+    o.put("queue", jlist(move qs))
+    o.put("last", match e.last { .Some(g) => g.to_json(), .None => jnull() })
+    o.put("total", ju32(e.total))
+    o.put("activeStartId", match e.active_start_id { .Some(u) => ju64(u), .None => jnull() })
+    let cs = JObj.new()
+    for i in 0u64..e.controls.len() {
+        if e.controls.key_at(i) is .Some(k) && e.controls.val_at_view(i) is .Some(v) { cs.put(k.to_owned(), jf32(v.to_owned())) }
+    }
+    o.put("controls", cs.build())
+    o.put("facts", match e.facts { .Some(f) => f.to_json(), .None => jnull() })
+    o.put("doppler", match e.doppler { .Some(d) => d.to_json(), .None => jnull() })
+    o.build()
+}
+
+@derive(Eq)
+pub struct EmitterStepRequest {
+    pub at: Option<[f32; 3]>
+    pub room: Option<str>
+    pub enabled: Option<bool>
+    pub trigger: Option<bool>
+    pub offset_samples: Option<u32>
+    pub cut: Option<bool>
+}
+
+pub fn EmitterStepRequest.empty() -> EmitterStepRequest {
+    EmitterStepRequest { at: .None, room: .None, enabled: .None, trigger: .None, offset_samples: .None, cut: .None }
+}
+
+@deterministic @inline
+pub fn inverse_distance(range: f32, reference: f32, meters: f32) -> f32 {
+    let r = pe_math.f32_max(range, 0.001f32)
+    let k = pe_math.f32_max(1.0f32 - (meters * meters) / (r * r), 0.0f32)
+    k * k * reference / pe_math.f32_max(reference, meters)
+}
+
+@deterministic
+priv fn eval_ray_material(
+    hits: [AudioRayHit],
+    barriers: pe_codec.SortedMap<BarrierMaterial>,
+    unknown: BarrierMaterial,
+    listener_body: Option<str>,
+    mut facts: ProbeFacts,
+) -> (f32, f32, u32) {
+    let gain: f32 = 1.0f32
+    let cutoff: f32 = 20_000.0f32
+    let count: u32 = 0u32
+    if hits.len() == 8u64 { facts.hit_limit = true }
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        if listener_body is .Some(lb) && lb == h.id { continue }
+        let mat = match barriers.get_view(h.id) { .Some(m) => m.to_owned(), .None => unknown }
+        gain = gain * mat.linear_gain()
+        cutoff = pe_math.f32_min(cutoff, mat.cutoff_hz)
+        count += 1u32
+        if facts.hits.len() < 12u64 {
+            let exists: bool = for j in 0u64..facts.hits.len() {
+                if facts.hits[j] == h.id { break true }
+            } else { false }
+            if !exists { facts.hits.push(h.id.clone()) }
+        }
+    }
+    (gain, cutoff, count)
+}
+
+@derive(Copy)
+priv struct RaySpec {
+    origin: pe_math.Vec3
+    dir: pe_math.Vec3
+    distance: f32
+}
+
+@deterministic
+priv fn make_ray_spec(start: pe_math.Vec3, end: pe_math.Vec3) -> Option<RaySpec> {
+    let delta = end.sub(start)
+    let d = delta.length()
+    if d < 0.001f32 { return .None }
+    .Some(RaySpec { origin: start, dir: delta.scale(1.0f32 / d), distance: d })
+}
+
+/// Trace a 1-, 3-, or 5-ray fan from listener to emitter, evaluate barrier
+/// attenuation, compare against open multi-hop portal routes, and compute
+/// pan, tone, room reverb sends, and propagation delay.
+@deterministic
+pub fn probe_emitter(
+    acoustics: AcousticsConfig,
+    barriers: pe_codec.SortedMap<BarrierMaterial>,
+    portals: pe_codec.SortedMap<PortalConfig>,
+    portal_open: pe_codec.SortedMap<bool>,
+    routes: Routes,
+    rooms: pe_codec.SortedMap<CompiledRoom>,
+    ir_count: u64,
+    scene: AudioScene,
+    emitter_at: [f32; 3],
+    emitter_room: str,
+    emitter_body: Option<str>,
+    radius: f32,
+    range: f32,
+    reference: f32,
+    emitter_gain: f32,
+    listener: ListenerState,
+) -> ProbeFacts {
+    let ear = pe_math.Vec3.from_array(listener.at)
+    let pos = pe_math.Vec3.from_array(emitter_at)
+    let delta = pos.sub(ear)
+    let distance = delta.length()
+    let facts = ProbeFacts {
+        hits: Vec.new<str>(), queries: 0u32, hit_limit: false,
+        direct_metres: distance, metres: distance, obstruction: 0.0f32,
+        path: Vec.new<str>(), delay_samples: 0u64, controls: pe_codec.SortedMap.new<f32>(),
+    }
+
+    let targets = Vec.with_capacity<pe_math.Vec3>(5u64)
+    targets.push(pos)
+    if acoustics.rays > 1u32 && radius > 0.0f32 && distance > 0.001f32 {
+        let v = delta.scale(1.0f32 / distance)
+        let side = if std.f32.abs(v.y) > 0.9999f32 {
+            pe_math.Vec3.unit_x()
+        } else {
+            pe_math.Vec3.new(-v.z, 0.0f32, v.x).normalize_or_zero()
+        }
+        let r = pe_math.f32_min(distance * 0.45f32, radius)
+        targets.push(pos.add(side.scale(r)))
+        targets.push(pos.sub(side.scale(r)))
+        if acoustics.rays == 5u32 {
+            let up = pe_math.Vec3.new(v.y * side.z, v.z * side.x - v.x * side.z, -v.y * side.x)
+            targets.push(pos.add(up.scale(r)))
+            targets.push(pos.sub(up.scale(r)))
+        }
+    }
+
+    let rays = Vec.with_capacity<RaySpec>(targets.len())
+    for i in 0u64..targets.len() {
+        if make_ray_spec(ear, targets[i]) is .Some(rs) { rays.push(rs) }
+    }
+
+    let power: f32 = 0.0f32
+    let treble: f32 = 0.0f32
+    let blocked: u32 = 0u32
+    let row_count: u64 = if rays.is_empty() { 1u64 } else { facts.queries = rays.len().to_u32(); rays.len() }
+
+    if rays.is_empty() {
+        power = 1.0f32
+        treble = 20_000.0f32 * 20_000.0f32
+    } else {
+        for i in 0u64..rays.len() {
+            let r = rays[i]
+            let hits = scene.raycast(r.origin, r.dir, r.distance, acoustics.mask, acoustics.terrain, emitter_body, 8u64)
+            let (g, c, cnt) = eval_ray_material(hits.view_of(), barriers, acoustics.unknown, listener.body, mut facts)
+            let w = g * g
+            if cnt > 0u32 { blocked += 1u32 }
+            power = power + w
+            treble = treble + w * c * c
+        }
+    }
+
+    facts.obstruction = blocked.to_f32() / row_count.to_f32()
+    let meters = distance
+    let pan_point = pos
+    let gain = std.f32.sqrt(power / row_count.to_f32()) * inverse_distance(range, reference, distance)
+    let cutoff: f32 = if power > 0.0f32 { std.f32.sqrt(treble / power) } else { 80.0f32 }
+    let chosen_path = Vec.new<str>()
+
+    // Test open portal routes when direct path is obstructed across rooms.
+    if blocked > 0u32 && !listener.room.is_empty() && listener.room != emitter_room {
+        if routes.map.get_view(listener.room) is .Some(rmap) && rmap.get_view(emitter_room) is .Some(paths) {
+            for pi in 0u64..paths.len() {
+                let labels = paths[pi]
+                let all_open: bool = for li in 0u64..labels.len() {
+                    let is_op = match portal_open.get_view(labels[li]) { .Some(v) => v.to_owned(), .None => false }
+                    if !is_op { break false }
+                } else { true }
+                if !all_open { continue }
+
+                let start = ear
+                let length: f32 = 0.0f32
+                let through: f32 = 1.0f32
+                let tone: f32 = 20_000.0f32
+                let segments = Vec.new<RaySpec>()
+                let ok_path: bool = for li in 0u64..labels.len() {
+                    let .Some(p) = portals.get_view(labels[li]) else { break false }
+                    let p_at = pe_math.Vec3.from_array(p.at)
+                    length = length + p_at.sub(start).length()
+                    through = through * dsp_gain(-p.loss_db)
+                    tone = pe_math.f32_min(tone, p.cutoff_hz)
+                    if make_ray_spec(start, p_at) is .Some(seg) { segments.push(seg) }
+                    start = p_at
+                } else { true }
+                if !ok_path { continue }
+                if make_ray_spec(start, pos) is .Some(seg) { segments.push(seg) }
+                length = length + pos.sub(start).length()
+                through = through * inverse_distance(range, reference, length)
+                if through <= gain { continue }
+
+                facts.queries += segments.len().to_u32()
+                for si in 0u64..segments.len() {
+                    let seg = segments[si]
+                    let hits = scene.raycast(seg.origin, seg.dir, seg.distance, acoustics.mask, acoustics.terrain, emitter_body, 8u64)
+                    let (g, c, _) = eval_ray_material(hits.view_of(), barriers, acoustics.unknown, listener.body, mut facts)
+                    through = through * g
+                    tone = pe_math.f32_min(tone, c)
+                }
+                if through > gain {
+                    gain = through
+                    cutoff = tone
+                    meters = length
+                    if !labels.is_empty() && portals.get_view(labels[0u64]) is .Some(fp) {
+                        pan_point = pe_math.Vec3.from_array(fp.at)
+                    }
+                    chosen_path = clone_str_vec(labels.view_of())
+                }
+            }
+        }
+    }
+
+    let pan_axis = pan_point.sub(ear)
+    let right = pe_math.Vec3.from_array(listener.right).normalize_or_zero()
+    let pan = pan_axis.dot(right) / pe_math.f32_max(pan_axis.length(), 0.00001f32)
+
+    let tight: f32 = 0.0f32
+    let wide: f32 = 0.0f32
+    if rooms.get_view(listener.room) is .Some(z) {
+        tight = z.tight
+        wide = z.wide
+    }
+
+    facts.path = move chosen_path
+    facts.metres = meters
+    let delay_f = std.f64.round(meters.to_f64() * 48_000.0 / acoustics.speed_mps.to_f64())
+    facts.delay_samples = if delay_f > 0.0 { delay_f.to_u64() } else { 0u64 }
+
+    let _ = facts.controls.insert("amp", std.f32.round(gain * emitter_gain * 10_000.0f32) / 10_000.0f32)
+    let _ = facts.controls.insert("pan", pe_math.f32_clamp(std.f32.round(pan * 10_000.0f32) / 10_000.0f32, -1.0f32, 1.0f32))
+    let _ = facts.controls.insert("tone", pe_math.f32_clamp(std.f32.round(cutoff), 80.0f32, 20_000.0f32))
+    let _ = facts.controls.insert("tight", std.f32.round(tight * 100_000.0f32) / 100_000.0f32)
+    let _ = facts.controls.insert("wide", std.f32.round(wide * 100_000.0f32) / 100_000.0f32)
+    if ir_count > 0u64 {
+        for k in 0u64..ir_count {
+            let v: f32 = match rooms.get_view(listener.room) {
+                .Some(z) => if k < z.ir.len() { z.ir[k] } else { 0.0f32 }
+                .None => 0.0f32
+            }
+            let _ = facts.controls.insert("ir_${k}", std.f32.round(v * 100_000.0f32) / 100_000.0f32)
+        }
+    }
+    facts
+}
+
+@deterministic
+priv fn update_doppler(
+    tick: u32,
+    mut emitter: EmitterRuntime,
+    listener: ListenerState,
+    portals: pe_codec.SortedMap<PortalConfig>,
+    speed_mps: f32,
+    cut: bool,
+    audible: bool,
+) {
+    let .Some(cfg) = emitter.doppler_cfg else { return }
+    let prev: Option<DopplerState> = match emitter.doppler { .Some(d) => .Some(d.clone_d()), .None => .None }
+    let at = emitter.at
+    let ear = listener.at
+    let path = match emitter.facts {
+        .Some(f) => clone_str_vec(f.path.view_of())
+        .None => Vec.new<str>()
+    }
+    let d = DopplerState {
+        tick, at, ear, ratio: 1.0, limited: false, deferred: false, reason: "initial",
+        source_away_mps: .None, listener_toward_mps: .None, unclamped: .None,
+    }
+    if !audible {
+        d.reason = "inactive"
+        emitter.doppler = .Some(move d)
+        return
+    }
+    if cut {
+        d.reason = "cut"
+    } else if prev is .Some(pr) {
+        let a = pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(pr.at))
+        let b = pe_math.Vec3.from_array(ear).sub(pe_math.Vec3.from_array(pr.ear))
+        let last_wp = if !path.is_empty() {
+            match portals.get_view(path[path.len() - 1u64]) {
+                .Some(p) => pe_math.Vec3.from_array(p.at)
+                .None => pe_math.Vec3.from_array(ear)
+            }
+        } else {
+            pe_math.Vec3.from_array(ear)
+        }
+        let first_wp = if !path.is_empty() {
+            match portals.get_view(path[0u64]) {
+                .Some(p) => pe_math.Vec3.from_array(p.at)
+                .None => pe_math.Vec3.from_array(at)
+            }
+        } else {
+            pe_math.Vec3.from_array(at)
+        }
+        let from = pe_math.Vec3.from_array(at).sub(last_wp)
+        let to = first_wp.sub(pe_math.Vec3.from_array(ear))
+        let max_ab = pe_math.f32_max(a.length(), b.length())
+        let min_ft = pe_math.f32_min(from.length(), to.length())
+        if 60.0f32 * max_ab >= 0.95f32 * speed_mps {
+            d.reason = "speed"
+        } else if min_ft < 0.001f32 {
+            d.reason = "coincident"
+        } else {
+            let from_u = from.normalize_or_zero()
+            let to_u = to.normalize_or_zero()
+            let src_away = 60.0 * a.dot(from_u).to_f64()
+            let lst_toward = 60.0 * b.dot(to_u).to_f64()
+            let c = speed_mps.to_f64()
+            let unclamped = (c + lst_toward) / (c + src_away)
+            let (lo, hi) = cfg.bounds()
+            let ratio = pe_math.f64_clamp(std.f64.round(unclamped * 1.0e6) / 1.0e6, lo, hi)
+            d.source_away_mps = .Some(src_away)
+            d.listener_toward_mps = .Some(lst_toward)
+            d.unclamped = .Some(unclamped)
+            d.ratio = ratio
+            d.limited = unclamped < lo || unclamped > hi
+            d.reason = if path.is_empty() { "direct" } else { "portal" }
+        }
+    }
+    emitter.doppler = .Some(move d)
+}
+
+pub fn queue_gate(mut emitter: EmitterRuntime, on: bool, sent: u64, transit: u64) fails { AudioError } {
+    if emitter.queue.len() >= MAX_QUEUE_PER_EMITTER {
+        fail audio_err("too many source gate changes in flight")
+    }
+    let raw = sat_add_u64(sent, transit)
+    let prev: Option<u64> = if !emitter.queue.is_empty() {
+        .Some(emitter.queue[emitter.queue.len() - 1u64].sample)
+    } else if emitter.last is .Some(g) {
+        .Some(g.sample)
+    } else {
+        .None
+    }
+    let due = match prev {
+        .None => raw
+        .Some(p) => {
+            let next_tick = (p / TICK_SAMPLES + 1u64) * TICK_SAMPLES
+            if raw > next_tick { raw } else { next_tick }
+        }
+    }
+    emitter.queue.push(GateItem {
+        on, sent, sample: due, adjustment: sat_sub_u64(due, raw), natural: false,
+    })
+}
+
+@deterministic
+priv fn finish_emitter_before(mut em: EmitterRuntime, now: u64, end: u64, mut bus: CommandBus) fails { AudioError } {
+    if em.end_sample is .Some(release) && release < end {
+        if release < now { fail audio_err("late sample release") }
+        bus.emit_stop(em.voice, (release - now).to_u32())
+        em.last = .Some(GateItem { on: false, sent: now, sample: release, adjustment: 0u64, natural: true })
+        em.playing = false
+        em.active_start_id = .None
+        em.total = sat_add_u32(em.total, 1u32)
+        em.end_sample = .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EmitterStepFlags {
+    pub changed: bool
+    pub has_algo: bool
+}
+
+@deterministic
+pub fn step_emitter(
+    acoustics: AcousticsConfig,
+    barriers: pe_codec.SortedMap<BarrierMaterial>,
+    portals: pe_codec.SortedMap<PortalConfig>,
+    portal_open: pe_codec.SortedMap<bool>,
+    routes: Routes,
+    rooms: pe_codec.SortedMap<CompiledRoom>,
+    ir_count: u64,
+    scene: AudioScene,
+    tick: u32,
+    now: u64,
+    mut emitter: EmitterRuntime,
+    request: EmitterStepRequest,
+    listener: ListenerState,
+    flags: EmitterStepFlags,
+    mut bus: CommandBus,
+) -> u32 fails { AudioError } {
+    let changed = flags.changed
+    let has_algo = flags.has_algo
+    if emitter.pulse is .Some(_) {
+        if request.enabled is .Some(_) { fail audio_err("a pulse uses trigger in place of enabled") }
+    } else if request.trigger is .Some(_) {
+        fail audio_err("only pulse sources accept trigger")
+    }
+    let fire = match request.trigger { .Some(v) => v, .None => false }
+    let offset = match request.offset_samples { .Some(v) => v, .None => 0u32 }
+    if offset >= TICK_SAMPLES_U32 { fail audio_err("offsetSamples outside 0..=799") }
+    let on = (emitter.pulse is .None) && (match request.enabled {
+        .Some(v) => v
+        .None => if emitter.facts is .Some(_) { emitter.enabled } else { emitter.initial_enabled }
+    })
+
+    if request.room is .Some(room) {
+        if !rooms.is_empty() && !rooms.contains(room) { fail audio_err("unknown emitter room ${room}") }
+        if room != emitter.room {
+            changed = true
+            emitter.room = room.clone()
+        }
+    }
+    if request.at is .Some(at) { emitter.at = at }
+    let cut = (match request.cut { .Some(v) => v, .None => false }) || listener.cut
+    if emitter.doppler_cfg is .Some(_) && cut { changed = true }
+
+    let monitor = on || emitter.playing || !emitter.queue.is_empty()
+    let queries: u32 = 0u32
+
+    if emitter.facts is .None || changed || fire || on != emitter.enabled || (monitor && tick >= emitter.next_probe) {
+        let facts = probe_emitter(
+            acoustics, barriers, portals, portal_open, routes, rooms, ir_count, scene,
+            emitter.at, emitter.room, emitter.body, emitter.radius, emitter.range,
+            emitter.reference, emitter.gain, listener,
+        )
+        queries = facts.queries
+        emitter.next_probe = sat_add_u32(tick, acoustics.every_ticks)
+        if fire || emitter.enabled != on {
+            queue_gate(mut emitter, fire || on, now + offset.to_u64(), facts.delay_samples)?
+        }
+        emitter.enabled = on
+
+        if monitor || !emitter.queue.is_empty() {
+            let pnames = Vec.with_capacity<str>(5u64 + ir_count)
+            pnames.push("tone"); pnames.push("amp"); pnames.push("pan")
+            if has_algo || ir_count == 0u64 {
+                pnames.push("tight"); pnames.push("wide")
+            }
+            for k in 0u64..ir_count { pnames.push("ir_${k}") }
+            for pi in 0u64..pnames.len() {
+                let pname = pnames[pi]
+                if facts.controls.get_view(pname) is .Some(val_v) {
+                    let val = val_v.to_owned()
+                    let need_emit = match emitter.controls.get_view(pname) {
+                        .None => true
+                        .Some(prev) => std.f32.abs(prev.to_owned() - val) > 1.0e-7f32
+                    }
+                    if need_emit {
+                        bus.emit_param("${emitter.voice}_${pname}", val, 0u32)
+                        let _ = emitter.controls.insert(pname.clone(), val)
+                    }
+                }
+            }
+        }
+        emitter.facts = .Some(move facts)
+    }
+
+    if emitter.doppler_cfg is .Some(_) {
+        update_doppler(tick, mut emitter, listener, portals, acoustics.speed_mps, cut, monitor || !emitter.queue.is_empty())
+    }
+
+    if !emitter.queue.is_empty() && emitter.queue[0u64].sample < now + TICK_SAMPLES {
+        let item = emitter.queue[0u64]
+        // Shift queue left by 1
+        for qi in 1u64..emitter.queue.len() { emitter.queue.swap(qi - 1u64, qi) }
+        emitter.queue.truncate(emitter.queue.len() - 1u64)
+
+        if item.sample < now { fail audio_err("late gate arrival") }
+        finish_emitter_before(mut emitter, now, item.sample, mut bus)?
+        if emitter.pulse is .Some(pulse_len) {
+            emitter.end_sample = .Some(sat_add_u64(item.sample, pulse_len))
+        }
+        let item_offset = (item.sample - now).to_u32()
+        if item.on {
+            let sid = bus.emit_sound(emitter.voice, emitter.voice, emitter.bus, 2u8, item_offset, .Some(emitter.at), .Some(emitter.gain), .None)
+            emitter.active_start_id = .Some(sid)
+        } else {
+            bus.emit_stop(emitter.voice, item_offset)
+            emitter.active_start_id = .None
+        }
+        emitter.playing = item.on
+        emitter.last = .Some(item)
+        emitter.total = sat_add_u32(emitter.total, 1u32)
+    }
+    finish_emitter_before(mut emitter, now, now + TICK_SAMPLES, mut bus)?
+    queries
+}
+
+@deterministic
+pub fn apply_doppler_commands(mut emitters: pe_codec.SortedMap<EmitterRuntime>, mut bus: CommandBus) {
+    let keys = emitters.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(em) = emitters.remove(k) else { continue }
+        if em.doppler_cfg is .Some(_) && em.doppler is .Some(d_orig) {
+            let d = d_orig.clone_d()
+            d.deferred = false
+            let current_rate = match em.controls.get_view("rate") { .Some(v) => v.to_owned(), .None => 1.0f32 }
+            let ratio = d.ratio.to_f32()
+            if d.reason != "inactive" && std.f32.abs(ratio - current_rate) > 1.0e-7f32 {
+                if bus.remaining() == 0u32 {
+                    d.deferred = true
+                } else {
+                    bus.emit_param("${em.voice}_rate", ratio, 0u32)
+                    let _ = em.controls.insert("rate", ratio)
+                }
+            }
+            em.doppler = .Some(move d)
+        }
+        let _ = emitters.insert(k.clone(), move em)
+    }
+}
+
+// ============================================================================
+// Spatial Acoustic Zones (Equal-Power L2-Normalized Blending)
+// ============================================================================
+
+pub struct ZoneEvaluation {
+    pub active_zone: Option<str>
+    pub active_soundscape: Option<str>
+    pub peak_send: f32
+    pub lowpass_hz: Option<f32>
+    pub sends: pe_codec.SortedMap<f32>
+}
+
+pub fn ZoneEvaluation.empty() -> ZoneEvaluation {
+    ZoneEvaluation {
+        active_zone: .None, active_soundscape: .None, peak_send: 0.0f32,
+        lowpass_hz: .None, sends: pe_codec.SortedMap.new<f32>(),
+    }
+}
+
+pub fn ZoneEvaluation.clone_ev(e: ZoneEvaluation) -> ZoneEvaluation {
+    let sends = pe_codec.SortedMap.with_capacity<f32>(e.sends.len())
+    for i in 0u64..e.sends.len() {
+        if e.sends.key_at(i) is .Some(k) && e.sends.val_at_view(i) is .Some(v) { let _ = sends.insert(k.to_owned(), v.to_owned()) }
+    }
+    ZoneEvaluation {
+        active_zone: match e.active_zone { .Some(v) => .Some(v.clone()), .None => .None },
+        active_soundscape: match e.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None },
+        peak_send: e.peak_send, lowpass_hz: e.lowpass_hz, sends: move sends,
+    }
+}
+
+pub fn ZoneEvaluation.to_json(e: ZoneEvaluation) -> std.json.Value {
+    let o = JObj.new()
+    o.put("activeZone", jopt_str(match e.active_zone { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("activeSoundscape", jopt_str(match e.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("peakSend", jf32(e.peak_send))
+    o.put("lowpassHz", jopt_f32(e.lowpass_hz))
+    let ss = JObj.new()
+    for i in 0u64..e.sends.len() {
+        if e.sends.key_at(i) is .Some(k) && e.sends.val_at_view(i) is .Some(v) { ss.put(k.to_owned(), jf32(v.to_owned())) }
+    }
+    o.put("sends", ss.build())
+    o.build()
+}
+
+@deterministic
+priv fn zone_amount(center: [f32; 3], half_extents: [f32; 3], fade: f32, send: f32, point: pe_math.Vec3) -> f32 {
+    let outside = point.sub(pe_math.Vec3.from_array(center)).abs().sub(pe_math.Vec3.from_array(half_extents))
+    let dist = outside.max(pe_math.Vec3.zero()).length()
+    if dist == 0.0f32 { send } else if dist >= fade { 0.0f32 } else { send * (1.0f32 - dist / fade) }
+}
+
+@deterministic
+pub fn evaluate_zones(zones: [AcousticZoneConfig], point: [f32; 3]) -> ZoneEvaluation {
+    let p = pe_math.Vec3.from_array(point)
+    let us = Vec.with_capacity<f32>(zones.len())
+    let norm_sq: f32 = 0.0f32
+    let peak_send: f32 = 0.0f32
+    let best_idx: i64 = -1i64
+    let best_u: f32 = 0.0f32
+    let lowpass: Option<f32> = .None
+
+    for i in 0u64..zones.len() {
+        let z = zones[i]
+        let raw = zone_amount(z.center, z.half_extents, z.fade, z.send, p)
+        if raw > peak_send { peak_send = raw }
+        let u: f32 = if z.send > 0.0f32 {
+            raw / z.send
+        } else {
+            let outside = p.sub(pe_math.Vec3.from_array(z.center)).abs().sub(pe_math.Vec3.from_array(z.half_extents))
+            let dist = outside.max(pe_math.Vec3.zero()).length()
+            if dist == 0.0f32 { 1.0f32 } else if dist < z.fade && z.fade > 0.0f32 { 1.0f32 - dist / z.fade } else { 0.0f32 }
+        }
+        if u > 0.0f32 {
+            norm_sq = norm_sq + u * u
+            if z.lowpass_hz is .Some(lp) {
+                let eff = 20_000.0f32 + (lp - 20_000.0f32) * u
+                lowpass = match lowpass {
+                    .Some(prev) => .Some(pe_math.f32_min(prev, eff))
+                    .None => .Some(eff)
+                }
+            }
+            let replace: bool = if best_idx < 0i64 {
+                true
+            } else {
+                let prev = zones[best_idx.to_u64()]
+                z.priority > prev.priority
+                    || (z.priority == prev.priority && (u > best_u || (u == best_u && pe_codec.cmp_str_bytes(z.id, prev.id) is .Less)))
+            }
+            if replace {
+                best_idx = i.to_i64()
+                best_u = u
+            }
+        }
+        us.push(u)
+    }
+
+    let scale: f32 = if norm_sq > 1.0f32 { 1.0f32 / std.f32.sqrt(norm_sq) } else { 1.0f32 }
+    let sends = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..zones.len() {
+        let z = zones[i]
+        let u = us[i]
+        if u > 0.0f32 && z.send > 0.0f32 {
+            let _ = sends.insert(z.id.clone(), u * scale * z.send)
+        }
+    }
+    let active_zone: Option<str> = if best_idx >= 0i64 { .Some(zones[best_idx.to_u64()].id.clone()) } else { .None }
+    let active_soundscape: Option<str> = if best_idx >= 0i64 {
+        match zones[best_idx.to_u64()].soundscape { .Some(s) => .Some(s.clone()), .None => .None }
+    } else { .None }
+    ZoneEvaluation { active_zone, active_soundscape, peak_send, lowpass_hz: lowpass, sends: move sends }
+}
+
+@deterministic
+pub fn detect_room_at(rooms: pe_codec.SortedMap<RoomConfig>, zones: [AcousticZoneConfig], point: [f32; 3]) -> Option<str> {
+    let p = pe_math.Vec3.from_array(point)
+    for i in 0u64..rooms.len() {
+        if rooms.key_at(i) is .Some(id) && rooms.val_at_view(i) is .Some(r) {
+            if r.center is .Some(c) && r.half_extents is .Some(h) {
+                let outside = p.sub(pe_math.Vec3.from_array(c)).abs().sub(pe_math.Vec3.from_array(h))
+                if outside.max(pe_math.Vec3.zero()).length() == 0.0f32 {
+                    return .Some(id.to_owned())
+                }
+            }
+        }
+    }
+    evaluate_zones(zones, point).active_zone
+}
+
+// ============================================================================
+// AtmosphereField + WaterField Environmental Coupling
+// ============================================================================
+
+pub struct EnvironmentAudio {
+    pub wind_speed: f32
+    pub wind_norm: f32
+    pub rain: f32
+    pub snow: f32
+    pub wetness: f32
+    pub fog: f32
+    pub submerged: bool
+    pub submersion_depth: f32
+    pub water_proximity: f32
+    pub water_speed: f32
+    pub water_foam: f32
+    pub waterfall_proximity: f32
+    pub underwater_cutoff_hz: f32
+    pub underwater_gain: f32
+    pub soundscape_gains: pe_codec.SortedMap<f32>
+}
+
+pub fn EnvironmentAudio.default() -> EnvironmentAudio {
+    EnvironmentAudio {
+        wind_speed: 0.0f32, wind_norm: 0.0f32, rain: 0.0f32, snow: 0.0f32,
+        wetness: 0.0f32, fog: 0.0f32, submerged: false, submersion_depth: 0.0f32,
+        water_proximity: 0.0f32, water_speed: 0.0f32, water_foam: 0.0f32, waterfall_proximity: 0.0f32,
+        underwater_cutoff_hz: 20_000.0f32, underwater_gain: 1.0f32,
+        soundscape_gains: pe_codec.SortedMap.new<f32>(),
+    }
+}
+
+pub fn EnvironmentAudio.clone_env(e: EnvironmentAudio) -> EnvironmentAudio {
+    let scs = pe_codec.SortedMap.with_capacity<f32>(e.soundscape_gains.len())
+    for i in 0u64..e.soundscape_gains.len() {
+        if e.soundscape_gains.key_at(i) is .Some(k) && e.soundscape_gains.val_at_view(i) is .Some(v) {
+            let _ = scs.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    EnvironmentAudio {
+        wind_speed: e.wind_speed, wind_norm: e.wind_norm, rain: e.rain, snow: e.snow,
+        wetness: e.wetness, fog: e.fog, submerged: e.submerged, submersion_depth: e.submersion_depth,
+        water_proximity: e.water_proximity, water_speed: e.water_speed, water_foam: e.water_foam,
+        waterfall_proximity: e.waterfall_proximity,
+        underwater_cutoff_hz: e.underwater_cutoff_hz, underwater_gain: e.underwater_gain,
+        soundscape_gains: move scs,
+    }
+}
+
+pub fn EnvironmentAudio.to_json(e: EnvironmentAudio) -> std.json.Value {
+    let o = JObj.new()
+    o.put("windSpeed", jf32(e.wind_speed)); o.put("windNorm", jf32(e.wind_norm))
+    o.put("rain", jf32(e.rain)); o.put("snow", jf32(e.snow))
+    o.put("wetness", jf32(e.wetness)); o.put("fog", jf32(e.fog))
+    o.put("submerged", jbool(e.submerged)); o.put("submersionDepth", jf32(e.submersion_depth))
+    o.put("waterProximity", jf32(e.water_proximity)); o.put("waterSpeed", jf32(e.water_speed))
+    o.put("waterFoam", jf32(e.water_foam)); o.put("waterfallProximity", jf32(e.waterfall_proximity))
+    o.put("underwaterCutoffHz", jf32(e.underwater_cutoff_hz)); o.put("underwaterGain", jf32(e.underwater_gain))
+    let gs = JObj.new()
+    for i in 0u64..e.soundscape_gains.len() {
+        if e.soundscape_gains.key_at(i) is .Some(k) && e.soundscape_gains.val_at_view(i) is .Some(v) { gs.put(k.to_owned(), jf32(v.to_owned())) }
+    }
+    o.put("soundscapeGains", gs.build())
+    o.build()
+}
+
+/// Sample environmental acoustics from optional `AtmosphereSample`, `WaterSurfaceSample`,
+/// shoreline bank distance, and waterfall sample (with `AudioStageWeather` fallback).
+@deterministic
+pub fn evaluate_environment_samples(
+    cfg: EnvironmentCouplingConfig,
+    soundscapes: [SoundscapeConfig],
+    active_zone: Option<str>,
+    listener_at: [f32; 3],
+    stage_weather: AudioStageWeather,
+    atmo_sample: Option<pe_plugin.AtmosphereSample>,
+    water_sample: Option<pe_plugin.WaterSurfaceSample>,
+    bank_dist: Option<f32>,
+    waterfall_sample: Option<pe_plugin.WaterSurfaceSample>,
+) -> EnvironmentAudio {
+    let env = EnvironmentAudio.default()
+    if !cfg.enabled { return env }
+    let p = pe_math.Vec3.from_array(listener_at)
+
+    if atmo_sample is .Some(s) {
+        env.wind_speed = s.wind.length()
+        env.rain = pe_math.f32_clamp(s.rain, 0.0f32, 1.0f32)
+        env.snow = pe_math.f32_clamp(s.snow, 0.0f32, 1.0f32)
+        env.wetness = pe_math.f32_clamp(s.wetness, 0.0f32, 1.0f32)
+        env.fog = pe_math.f32_clamp(s.fog, 0.0f32, 1.0f32)
+    } else {
+        env.wind_speed = pe_math.f32_max(stage_weather.wind * 5.0f32, 0.0f32)
+        env.rain = pe_math.f32_clamp(stage_weather.rain, 0.0f32, 1.0f32)
+        env.snow = pe_math.f32_clamp(stage_weather.snow, 0.0f32, 1.0f32)
+        env.wetness = env.rain
+        env.fog = pe_math.f32_clamp(stage_weather.fog, 0.0f32, 1.0f32)
+    }
+    env.wind_norm = pe_math.f32_clamp(env.wind_speed / pe_math.f32_max(cfg.wind_reference_mps, 1.0f32), 0.0f32, 1.0f32)
+
+    let ws_opt: Option<pe_plugin.WaterSurfaceSample> = match water_sample {
+        .Some(ws) => .Some(ws)
+        .None => if stage_weather.water_enabled {
+            let def = pe_plugin.WaterSurfaceSample.default()
+            def.height = stage_weather.water_y
+            def.kind = if stage_weather.water_is_sea { 1u8 } else { 3u8 }
+            .Some(def)
+        } else { .None }
+    }
+
+    if ws_opt is .Some(ws) {
+        let dy = ws.height - p.y
+        if dy > 0.0f32 && !ws.is_waterfall {
+            env.submerged = true
+            env.submersion_depth = dy
+            env.water_proximity = 1.0f32
+            env.underwater_cutoff_hz = cfg.underwater_cutoff_hz
+            env.underwater_gain = cfg.underwater_gain
+        } else {
+            let dist = std.f32.abs(dy)
+            env.water_proximity = pe_math.f32_clamp(1.0f32 - dist / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+        env.water_speed = ws.velocity.length()
+        env.water_foam = pe_math.f32_clamp(ws.foam, 0.0f32, 1.0f32)
+        if ws.is_waterfall {
+            env.waterfall_proximity = pe_math.f32_clamp(1.0f32 - std.f32.abs(ws.height - p.y) / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+    } else {
+        if bank_dist is .Some(bank) && std.f32.is_finite(bank) && bank < cfg.water_search_radius {
+            env.water_proximity = pe_math.f32_clamp(1.0f32 - pe_math.f32_max(bank, 0.0f32) / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+        if waterfall_sample is .Some(fall) {
+            let dist = std.f32.abs(fall.height - p.y)
+            env.waterfall_proximity = pe_math.f32_clamp(1.0f32 - dist / cfg.water_search_radius, 0.0f32, 1.0f32)
+        }
+    }
+
+    for i in 0u64..soundscapes.len() {
+        let sc = soundscapes[i]
+        if sc.zone is .Some(req_zone) {
+            let matched = match active_zone { .Some(az) => az == req_zone, .None => false }
+            if !matched {
+                let _ = env.soundscape_gains.insert(sc.id.clone(), 0.0f32)
+                continue
+            }
+        }
+        let wind_t = pe_math.f32_clamp(
+            (env.wind_speed - sc.min_wind_mps) / pe_math.f32_max(sc.max_wind_mps - sc.min_wind_mps, 0.1f32),
+            0.0f32, 1.0f32,
+        )
+        let water_energy = env.water_proximity * (0.4f32 + 0.6f32 * pe_math.f32_min(env.water_foam + pe_math.f32_min(env.water_speed * 0.25f32, 1.0f32), 1.0f32))
+        let g = sc.base_gain
+            + sc.wind_gain * wind_t
+            + sc.rain_gain * env.rain
+            + sc.snow_gain * env.snow
+            + sc.water_gain * water_energy
+            + sc.waterfall_gain * env.waterfall_proximity
+            + sc.underwater_gain * (if env.submerged { 1.0f32 } else { 0.0f32 })
+        if env.submerged && sc.underwater_gain == 0.0f32 {
+            g = g * cfg.underwater_gain
+        }
+        let _ = env.soundscape_gains.insert(sc.id.clone(), pe_math.f32_clamp(g, 0.0f32, 2.0f32))
+    }
+    env
+}
+
+/// Typed `AtmosphereField` + `WaterField` wrapper calling `pe_plugin` cross-domain services.
+@deterministic
+pub fn evaluate_environment_fields<A: pe_plugin.AtmosphereField, W: pe_plugin.WaterField>(
+    cfg: EnvironmentCouplingConfig,
+    soundscapes: [SoundscapeConfig],
+    active_zone: Option<str>,
+    listener_at: [f32; 3],
+    seconds: f32,
+    stage_weather: AudioStageWeather,
+    atmo: Option<A>,
+    water: Option<W>,
+) -> EnvironmentAudio {
+    let p = pe_math.Vec3.from_array(listener_at)
+    let a_s: Option<pe_plugin.AtmosphereSample> = match atmo {
+        .Some(af) => .Some(pe_plugin.AtmosphereField.sample(af, p, seconds))
+        .None => .None
+    }
+    let w_s: Option<pe_plugin.WaterSurfaceSample> = match water {
+        .Some(wf) => pe_plugin.WaterField.sample(wf, p, seconds)
+        .None => .None
+    }
+    let bank: Option<f32> = match water {
+        .Some(wf) => .Some(pe_plugin.WaterField.bank(wf, p.x, p.z))
+        .None => .None
+    }
+    let fall: Option<pe_plugin.WaterSurfaceSample> = match water {
+        .Some(wf) => pe_plugin.WaterField.waterfall(wf, p)
+        .None => .None
+    }
+    evaluate_environment_samples(cfg, soundscapes, active_zone, listener_at, stage_weather, a_s, w_s, bank, fall)
+}

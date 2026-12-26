@@ -1,0 +1,379 @@
+/// Planar 2D XZ polygon operations (`Union`, `Intersect`, `Subtract`, `Xor`, `Clip`,
+/// `ClipPath`, `Split`, `Offset`, `Triangulate`) backed 100% by pure-Blood `poly_bool.blood`
+/// and `earcut.blood` (1:1 port of `plugins/pcg/src/gen/polygon.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+@derive(Copy, Eq, Show)
+pub enum Join {
+    Miter
+    Bevel
+    Round
+}
+
+pub fn Join.from_str(s: str) -> Join fails { PcgError } {
+    if s == "miter" { return .Miter }
+    if s == "bevel" { return .Bevel }
+    if s == "round" { return .Round }
+    fail pcg_err("Unknown join $s")
+}
+
+priv fn join_to_offset(j: Join) -> OffsetJoin {
+    match j { .Miter => .Miter, .Bevel => .Bevel, .Round => .Round }
+}
+
+@derive(Eq)
+pub enum Polygon {
+    Union { regions: Vec<Region>, other: Vec<Region> }
+    Intersect { regions: Vec<Region>, other: Vec<Region> }
+    Subtract { regions: Vec<Region>, other: Vec<Region> }
+    Xor { regions: Vec<Region>, other: Vec<Region> }
+    Clip { regions: Vec<Region>, bounds: [f64; 4] }
+    ClipPath { regions: Vec<Region>, path: Ring2, outside: bool }
+    Split { regions: Vec<Region>, line: Option<[[f64; 2]; 2]>, path: Option<Ring2> }
+    Offset { regions: Vec<Region>, distance: f64, join: Join }
+    Triangulate { regions: Vec<Region>, height: f32, conform: bool, uv_meters: [f32; 2] }
+}
+
+pub fn Polygon.from_json(v: std.json.Value) -> Polygon fails { PcgError } {
+    let .Some(op) = jget_str(v, "op") else { fail pcg_err("Polygon requires op") }
+    let .Some(rv) = jget(v, "regions") else { fail pcg_err("Polygon requires regions") }
+    let regions = regions_from_json(rv)?
+    if op == "union" || op == "intersect" || op == "subtract" || op == "xor" {
+        jcheck_fields(v, ["op", "regions", "other"], "Polygon.$op")?
+        let .Some(ov) = jget(v, "other") else { fail pcg_err("Polygon.$op requires other") }
+        let other = regions_from_json(ov)?
+        if op == "union" { return .Union { regions: move regions, other: move other } }
+        if op == "intersect" { return .Intersect { regions: move regions, other: move other } }
+        if op == "subtract" { return .Subtract { regions: move regions, other: move other } }
+        return .Xor { regions: move regions, other: move other }
+    }
+    if op == "clip" {
+        jcheck_fields(v, ["op", "regions", "bounds"], "Polygon.clip")?
+        let .Some(bv) = jget(v, "bounds") else { fail pcg_err("Polygon.clip requires bounds") }
+        let .Some(bounds) = j_as_vec4_f64(bv) else { fail pcg_err("Invalid clip bounds") }
+        return .Clip { regions: move regions, bounds }
+    }
+    if op == "clipPath" {
+        jcheck_fields(v, ["op", "regions", "path", "outside"], "Polygon.clipPath")?
+        let .Some(pv) = jget(v, "path") else { fail pcg_err("Polygon.clipPath requires path") }
+        let path = ring2_from_json(pv)?
+        let outside = jget_flag(v, "outside")
+        return .ClipPath { regions: move regions, path: move path, outside }
+    }
+    if op == "split" {
+        jcheck_fields(v, ["op", "regions", "line", "path"], "Polygon.split")?
+        let line: Option<[[f64; 2]; 2]> = match jget(v, "line") {
+            .Some(lv) => {
+                if lv is .Null {
+                    .None
+                } else {
+                    match lv {
+                        .List { items } => {
+                            if items.len() != 2u64 { fail pcg_err("Split line requires 2 points") }
+                            let .Some(p0) = j_as_point2(items[0u64]) else { fail pcg_err("Invalid line point") }
+                            let .Some(p1) = j_as_point2(items[1u64]) else { fail pcg_err("Invalid line point") }
+                            .Some([p0, p1])
+                        }
+                        _ => fail pcg_err("Split line must be 2 points")
+                    }
+                }
+            }
+            .None => .None
+        }
+        let path: Option<Ring2> = match jget(v, "path") {
+            .Some(pv) => if pv is .Null { .None } else { .Some(ring2_from_json(pv)?) }
+            .None => .None
+        }
+        return .Split { regions: move regions, line, path: move path }
+    }
+    if op == "offset" {
+        jcheck_fields(v, ["op", "regions", "distance", "join"], "Polygon.offset")?
+        let .Some(distance) = jget_f64(v, "distance") else { fail pcg_err("Polygon.offset requires distance") }
+        let join: Join = match jget_str(v, "join") { .Some(s) => Join.from_str(s)?, .None => .Miter }
+        return .Offset { regions: move regions, distance, join }
+    }
+    if op == "triangulate" {
+        jcheck_fields(v, ["op", "regions", "height", "conform", "uvMeters"], "Polygon.triangulate")?
+        let height = jget_f32(v, "height") ?? 0.0f32
+        let conform = jget_flag(v, "conform")
+        let uv_meters = match jget(v, "uvMeters") {
+            .Some(uvv) => j_as_vec2_f32(uvv) ?? [4.0f32, 4.0f32]
+            .None => [4.0f32, 4.0f32]
+        }
+        return .Triangulate { regions: move regions, height, conform, uv_meters }
+    }
+    fail pcg_err("Unknown polygon op $op")
+}
+
+@derive(Eq)
+pub struct PolygonResult {
+    pub regions: Vec<Region>
+    pub paths: Vec<Ring2>
+    pub mesh: Option<Mesh>
+    pub collapsed: bool
+}
+
+@deterministic
+pub fn PolygonResult.area(pr: PolygonResult) -> f64 {
+    let total = 0.0
+    for i in 0u64..pr.regions.len() {
+        total += pr.regions[i].area()
+    }
+    total
+}
+
+@deterministic
+priv fn regions_to_shapes(input: [Region]) -> Vec<Shape2> fails { PcgError } {
+    if input.is_empty() || input.len() > 256u64 {
+        fail pcg_err("Expected 1–256 regions with at most 4096 combined points per operand")
+    }
+    let total_v: u64 = 0u64
+    for i in 0u64..input.len() { total_v += input[i].vertices() }
+    if total_v > 4096u64 {
+        fail pcg_err("Expected 1–256 regions with at most 4096 combined points per operand")
+    }
+    let out = Vec.with_capacity<Shape2>(input.len())
+    for i in 0u64..input.len() {
+        let norm = input[i].normalized()?
+        let rings = Vec.with_capacity<Ring2>(1u64 + norm.holes.len())
+        rings.push(move norm.outer)
+        for j in 0u64..norm.holes.len() {
+            rings.push(norm.holes[j].clone_ring())
+        }
+        out.push(Shape2 { rings: move rings })
+    }
+    out
+}
+
+@deterministic
+priv fn shapes_to_regions(output: [Shape2]) -> Vec<Region> fails { PcgError } {
+    let result = Vec.with_capacity<Region>(output.len())
+    let total: u64 = 0u64
+    for si in 0u64..output.len() {
+        let shape = output[si]
+        if shape.rings.is_empty() { fail pcg_err("Empty overlay contour") }
+        let outer = shape.rings[0u64].clone_ring()
+        if outer.pts.len() < 3u64 { fail pcg_err("Collapsed overlay contour") }
+        ring2_orient_pts(mut outer.pts, false)
+        let holes = Vec.with_capacity<Ring2>(shape.rings.len() - 1u64)
+        for hi in 1u64..shape.rings.len() {
+            let h = shape.rings[hi].clone_ring()
+            if h.pts.len() < 3u64 { fail pcg_err("Collapsed overlay contour") }
+            ring2_orient_pts(mut h.pts, true)
+            holes.push(move h)
+        }
+        // Sort holes by first point
+        let nh = holes.len()
+        let i: u64 = 1u64
+        while i < nh {
+            let j = i
+            while j > 0u64 && pt2_cmp(holes[j - 1u64].pts[0u64], holes[j].pts[0u64]) is .Greater {
+                holes.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        let reg = Region { outer: move outer, holes: move holes }
+        total += reg.vertices()
+        if total > 16_384u64 {
+            fail pcg_err("Overlay exceeds 16384 output vertices. Split the request")
+        }
+        result.push(move reg)
+    }
+    // Sort regions deterministically by `(outer[0], area)`
+    let nr = result.len()
+    let i: u64 = 1u64
+    while i < nr {
+        let j = i
+        while j > 0u64 {
+            let cmp0 = pt2_cmp(result[j - 1u64].outer.pts[0u64], result[j].outer.pts[0u64])
+            let gt = match cmp0 {
+                .Greater => true
+                .Less => false
+                .Equal => f64_total_cmp(result[j - 1u64].area(), result[j].area()) is .Greater
+            }
+            if !gt { break }
+            result.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    result
+}
+
+@deterministic
+priv fn triangulate_shapes(
+    input: [Shape2],
+    height: f32,
+    conform: bool,
+    uv: [f32; 2],
+    terrain: Terrain,
+) -> Mesh fails { PcgError } {
+    if !std.f32.is_finite(height) || std.f32.abs(height) > 4096.0f32
+        || !std.f32.is_finite(uv[0u64]) || uv[0u64] < 0.0001f32 || uv[0u64] > 4096.0f32
+        || !std.f32.is_finite(uv[1u64]) || uv[1u64] < 0.0001f32 || uv[1u64] > 4096.0f32
+    {
+        fail pcg_err("Expected finite height within ±4096 m and uvMeters 0.0001–4096 m")
+    }
+    if conform {
+        terrain.validate()?
+        if terrain.form == .Void {
+            fail pcg_err("Cannot drape a polygon on void terrain")
+        }
+    }
+    let mesh = Mesh.default()
+    for si in 0u64..input.len() {
+        let shape = input[si]
+        let holes = Vec.new<u64>()
+        let points = Vec.new<[f64; 2]>()
+        let expected = 0.0
+        for ri in 0u64..shape.rings.len() {
+            let ring = shape.rings[ri].pts.view_of()
+            if ri > 0u64 { holes.push(points.len()) }
+            for k in 0u64..ring.len() { points.push(ring[k]) }
+            expected += ring2_signed_area(ring)
+        }
+        let flat = Vec.with_capacity<f64>(points.len() * 2u64)
+        for k in 0u64..points.len() {
+            flat.push(points[k][0u64])
+            flat.push(points[k][1u64])
+        }
+        let triangles = earcut(flat.view_of(), holes.view_of())?
+        let mapped = Vec.with_capacity<i64>(points.len())
+        for _ in 0u64..points.len() { mapped.push(-1i64) }
+        let measured = 0.0
+        let nt = triangles.len() / 3u64
+        for t in 0u64..nt {
+            let t0 = triangles[t * 3u64]
+            let t1 = triangles[t * 3u64 + 1u64]
+            let t2 = triangles[t * 3u64 + 2u64]
+            let cross = pt2_turn(points[t0], points[t1], points[t2])
+            measured += std.f64.abs(cross) * 0.5
+            let raw_t: [u64; 3] = [t0, t1, t2]
+            let ids: [u32; 3] = [0u32; 3]
+            for k in 0u64..3u64 {
+                let idx = raw_t[k]
+                if mapped[idx] >= 0i64 {
+                    ids[k] = mapped[idx].to_u32()
+                } else {
+                    let x = points[idx][0u64].to_f32()
+                    let z = points[idx][1u64].to_f32()
+                    let y = height + if conform { terrain.height(x, z) } else { 0.0f32 }
+                    let vid = mesh.positions.len().to_u32()
+                    mesh.positions.push([canonical_f32(x), canonical_f32(y), canonical_f32(z)])
+                    mesh.uv.push([canonical_f32(x / uv[0u64]), canonical_f32(z / uv[1u64])])
+                    mapped[idx] = vid.to_i64()
+                    ids[k] = vid
+                }
+            }
+            // XZ is left-handed when viewed from +Y
+            if cross > 0.0 {
+                let tmp = ids[1u64]; ids[1u64] = ids[2u64]; ids[2u64] = tmp
+            }
+            mesh.indices.push(ids[0u64])
+            mesh.indices.push(ids[1u64])
+            mesh.indices.push(ids[2u64])
+        }
+        if std.f64.abs(measured - expected) > 1.0e-8 * pe_math.f64_max(expected, 1.0) {
+            fail pcg_err("Triangulation area disagrees with the outer contour minus its holes")
+        }
+    }
+    mesh.build()?
+}
+
+@deterministic
+pub fn Polygon.build(poly: Polygon, terrain: Terrain) -> PolygonResult fails { PcgError } {
+    let paths = Vec.new<Ring2>()
+    let mesh = Option<Mesh>.None
+    let collapsed = false
+    let output = match poly {
+        .Union { regions, other } => {
+            let s = regions_to_shapes(regions.view_of())?
+            let c = regions_to_shapes(other.view_of())?
+            poly_overlay(s.view_of(), c.view_of(), .Union)
+        }
+        .Intersect { regions, other } => {
+            let s = regions_to_shapes(regions.view_of())?
+            let c = regions_to_shapes(other.view_of())?
+            poly_overlay(s.view_of(), c.view_of(), .Intersect)
+        }
+        .Subtract { regions, other } => {
+            let s = regions_to_shapes(regions.view_of())?
+            let c = regions_to_shapes(other.view_of())?
+            poly_overlay(s.view_of(), c.view_of(), .Subtract)
+        }
+        .Xor { regions, other } => {
+            let s = regions_to_shapes(regions.view_of())?
+            let c = regions_to_shapes(other.view_of())?
+            poly_overlay(s.view_of(), c.view_of(), .Xor)
+        }
+        .Clip { regions, bounds } => {
+            let x = bounds[0u64]; let z = bounds[1u64]; let u = bounds[2u64]; let v = bounds[3u64]
+            if !std.f64.is_finite(x) || !std.f64.is_finite(z) || !std.f64.is_finite(u) || !std.f64.is_finite(v)
+                || x >= u || z >= v
+            {
+                fail pcg_err("Expected ordered clip bounds [minX,minZ,maxX,maxZ]")
+            }
+            let clip_pts = Vec.with_capacity<[f64; 2]>(4u64)
+            clip_pts.push([x, z]); clip_pts.push([u, z]); clip_pts.push([u, v]); clip_pts.push([x, v])
+            validate_path_2d(clip_pts.view_of())?
+            let clip_shapes = Vec.with_capacity<Shape2>(1u64)
+            clip_shapes.push(Shape2.from_outer(Ring2 { pts: move clip_pts }))
+            let s = regions_to_shapes(regions.view_of())?
+            poly_overlay(s.view_of(), clip_shapes.view_of(), .Intersect)
+        }
+        .ClipPath { regions, path, outside } => {
+            validate_path_2d(path.pts.view_of())?
+            let s = regions_to_shapes(regions.view_of())?
+            paths = poly_clip_path(s.view_of(), path.pts.view_of(), outside)
+            Vec.new<Shape2>()
+        }
+        .Split { regions, line, path } => {
+            let cuts = match (line, path) {
+                (.Some(pts), .None) => {
+                    let pair: [[f64; 2]; 2] = [pts[0u64], pts[1u64]]
+                    validate_path_2d(pair)?
+                    let a = pe_math.DVec2.from_array(pts[0u64])
+                    let b = pe_math.DVec2.from_array(pts[1u64])
+                    let dir = b.sub(a).normalize()
+                    let origin = a.sub(dir.scale(dir.dot(a)))
+                    let out_p = Vec.with_capacity<[f64; 2]>(2u64)
+                    out_p.push(origin.sub(dir.scale(8192.0)).to_array())
+                    out_p.push(origin.add(dir.scale(8192.0)).to_array())
+                    out_p
+                }
+                (.None, .Some(p)) => {
+                    validate_path_2d(p.pts.view_of())?
+                    let copy = Vec.with_capacity<[f64; 2]>(p.pts.len())
+                    for i in 0u64..p.pts.len() { copy.push(p.pts[i]) }
+                    copy
+                }
+                _ => fail pcg_err("Split requires either two line points or a finite path")
+            }
+            let s = regions_to_shapes(regions.view_of())?
+            poly_split(s.view_of(), cuts.view_of())
+        }
+        .Offset { regions, distance, join } => {
+            let ad = std.f64.abs(distance)
+            if !std.f64.is_finite(distance) || ad < 1.0e-5 || ad > 1024.0 {
+                fail pcg_err("Expected nonzero signed offset 0.00001–1024 m")
+            }
+            let s = regions_to_shapes(regions.view_of())?
+            let res = poly_offset(s.view_of(), distance, join_to_offset(join))
+            collapsed = res.is_empty()
+            res
+        }
+        .Triangulate { regions, height, conform, uv_meters } => {
+            let s = regions_to_shapes(regions.view_of())?
+            mesh = .Some(triangulate_shapes(s.view_of(), height, conform, uv_meters, terrain)?)
+            s
+        }
+    }
+    PolygonResult {
+        regions: shapes_to_regions(output.view_of())?
+        paths: move paths
+        mesh: move mesh
+        collapsed
+    }
+}

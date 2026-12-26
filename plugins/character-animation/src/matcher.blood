@@ -1,0 +1,927 @@
+/// Shared paged motion-matching library (`Library` + `MotionPage` + optional `ContactIndex`),
+/// per-actor `Mover` / `MotionDetails` C¹ Hermite inertialization, crowd `Follower`s,
+/// bounded root `Warp`, `SimPool` parallel multi-mover evaluation, and `intent`/`match`/`clocks`.
+/// 1:1 port of `plugins/character-animation/src/matcher.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+@deterministic
+@inline
+pub fn vel_block_offset(points: u64) -> u64 {
+    if points <= 8u64 { 8u64 } else { points }
+}
+
+@deterministic
+@inline
+pub fn sample_stride(points: u64) -> u64 {
+    let base = vel_block_offset(points)
+    4u64 + base + ((base + 1u64) / 2u64)
+}
+
+@deterministic
+@inline
+priv fn matcher_history_len(points: u64) -> u64 {
+    let base = vel_block_offset(points)
+    base + ((base + 1u64) / 2u64)
+}
+
+@deterministic
+priv fn matcher_vel(s: [[f32; 4]], i: u64, vel_base: u64) -> [f32; 3] {
+    let k = (i % 2u64) * 2u64
+    let r_idx = vel_base + i / 2u64
+    let vrow = if r_idx < s.len() { s[r_idx] } else { ZERO_V4 }
+    let vy = if i < s.len() { s[i][3u64] } else { 0.0f32 }
+    [vrow[k], vy, vrow[k + 1u64]]
+}
+
+@deterministic
+priv fn matcher_damped(dp: [f32; 3], dv: [f32; 3], u: f32, duration: f32) -> ([f32; 3], [f32; 3]) {
+    let t = saturate(u)
+    let y = 1.0f32 - t
+    let d = add3(
+        scale3(dp, y * y * (1.0f32 + 2.0f32 * t)),
+        scale3(dv, t * y * y * duration),
+    )
+    let v = add3(
+        scale3(dp, -6.0f32 * t * y / duration),
+        scale3(dv, y * (1.0f32 - 3.0f32 * t)),
+    )
+    (d, v)
+}
+
+@derive(Copy)
+priv struct MatchCandidate {
+    clip: u32
+    page: u64
+    index: u64
+    local: u64
+    score: f32
+    costs: [[f32; 4]; 2]
+}
+
+priv fn MatchCandidate.default() -> MatchCandidate {
+    MatchCandidate { clip: 0u32, page: 0u64, index: 0u64, local: 0u64, score: 0.0f32, costs: [ZERO_V4; 2] }
+}
+
+@deterministic
+priv fn MatchCandidate.wins(a: MatchCandidate, other: MatchCandidate) -> bool {
+    other.clip == 0u32
+        || a.score < other.score
+        || (a.score == other.score && (a.clip < other.clip || (a.clip == other.clip && a.index < other.index)))
+}
+
+@deterministic
+priv fn MatchCandidate.pair(c: MatchCandidate) -> [f32; 4] {
+    [c.clip.to_f32(), c.index.to_f32(), c.score, c.page.to_f32()]
+}
+
+priv struct MatchChoice {
+    top: [MatchCandidate; 4]
+    data: Vec<[f32; 4]>
+    rejected: [[f32; 4]; 2]
+    examined: u32
+    reason: u32
+    correction: [[f32; 4]; 2]
+}
+
+priv fn MatchChoice.default() -> MatchChoice {
+    MatchChoice {
+        top: [MatchCandidate.default(); 4],
+        data: Vec.new<[f32; 4]>(),
+        rejected: [ZERO_V4; 2],
+        examined: 0u32,
+        reason: 0u32,
+        correction: [ZERO_V4; 2],
+    }
+}
+
+@deterministic
+priv fn MatchChoice.insert(mut ch: MatchChoice, c: MatchCandidate, sample: [[f32; 4]]) {
+    ch.examined += 1u32
+    let j: u64 = 4u64
+    while j > 0u64 && c.wins(ch.top[j - 1u64]) { j -= 1u64 }
+    if j == 4u64 { return }
+    let i: u64 = 3u64
+    while i > j {
+        ch.top[i] = ch.top[i - 1u64]
+        i -= 1u64
+    }
+    ch.top[j] = c
+    if j == 0u64 { ch.data = clone_vec_v4(sample) }
+}
+
+@deterministic
+priv fn MatchChoice.alternatives(ch: MatchChoice) -> [[f32; 4]; 3] {
+    [ch.top[1u64].pair(), ch.top[2u64].pair(), ch.top[3u64].pair()]
+}
+
+@deterministic
+priv fn support_pose(
+    actor_id: str,
+    points: u64,
+    mover_source_tick: u32,
+    mut history: [[f32; 4]],
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+) {
+    let .Some(ad) = adaptations.get_view(actor_id) else { return }
+    if ad.owned == 0u32 || !ad.apply_contacts { return }
+    let .Some(posture) = postures.get_view(actor_id) else { return }
+    if mover_source_tick == 0u32 || mover_source_tick != posture.solved_tick || mover_source_tick != ad.source_tick {
+        return
+    }
+    let .Some(rig_id) = opt_str_nonempty(posture.rig) else { return }
+    let .Some(rig) = rigs.get_view(rig_id) else { return }
+    let count = if rig.chains.len() < MAX_RIG_CHAINS { rig.chains.len() } else { MAX_RIG_CHAINS }
+    for i in 0u64..count {
+        if i >= 32u64 || (ad.owned & (1u32 << i.to_u32())) == 0u32 { continue }
+        let point = if i < ad.landmarks.len() { ad.landmarks[i].to_u64() } else { 0u64 }
+        let chain = rig.chains[i]
+        let joint = chain[2u64].to_u64()
+        let target_w = if i < posture.targets.len() { posture.targets[i][3u64] } else { 0.0f32 }
+        if chain[3u64] == 1.0f32 && target_w >= 0.999f32 && point >= 1u64 && point <= points
+            && joint < posture.achieved.len() && (point - 1u64) < history.len()
+        {
+            let shift_i = if i < ad.shift.len() { ad.shift[i] } else { ZERO_V4 }
+            let pos = sub3(xyz(posture.achieved[joint]), xyz(shift_i))
+            let old_w = history[point - 1u64][3u64]
+            history[point - 1u64] = row(pos, old_w)
+        }
+    }
+}
+
+@deterministic
+priv fn validate_library(lib: LibraryComponent, ci_opt: Option<view ContactIndexComponent>) -> bool {
+    let n = lib.count.to_u64()
+    let pts = lib.points.to_u64()
+    if n == 0u64 || n > MAX_LIBRARY_PAGES || pts == 0u64 || pts > MAX_LIBRARY_POINTS { return false }
+    if lib.pages.len() < n || lib.tags.len() < n || lib.format.len() < n || lib.centroid.len() < n || lib.span.len() < n {
+        return false
+    }
+    for i in 0u64..n {
+        let f = lib.format[i]
+        let common_bad = match ci_opt {
+            .Some(ci) => i < ci.common.len() && (ci.common[i] & (lib.tags[i][3u64].to_u32() ^ 0xffffffffu32)) != 0u32
+            .None => false
+        }
+        if opt_str_nonempty(lib.pages[i]).is_none() || common_bad || lib.tags[i][0u64] < 1.0f32
+            || f[0u64] < 1.0f32 || f[0u64] > 16.0f32 || f[1u64] < 0.0f32
+            || f[2u64] < 0.01f32 || f[2u64] > 120.0f32 || f[3u64] < f[0u64] + f[1u64]
+        {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn page_sample(
+    lib: LibraryComponent,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    page_idx: u64,
+    local: u64,
+) -> Option<Vec<[f32; 4]>> {
+    if page_idx >= lib.pages.len() { return .None }
+    let .Some(page_id) = opt_str_nonempty(lib.pages[page_idx]) else { return .None }
+    let .Some(page) = pages.get_view(page_id) else { return .None }
+    let stride = sample_stride(lib.points.to_u64())
+    let start = local * stride
+    if start + stride > page.samples.len() { return .None }
+    let out = Vec.with_capacity<[f32; 4]>(stride)
+    for k in 0u64..stride { out.push(page.samples[start + k]) }
+    .Some(move out)
+}
+
+@deterministic
+priv fn matcher_ongoing(lib: LibraryComponent, prev: [[f32; 4]; 6]) -> Option<(u64, u64)> {
+    let n = lib.count.to_u64()
+    let clip = prev[0u64][0u64]
+    let p_raw = prev[3u64][2u64].to_u64()
+    if clip == 0.0f32 || p_raw == 0u64 { return .None }
+    let k = p_raw - 1u64
+    if k >= n || lib.tags[k][0u64] != clip { return .None }
+    let f = lib.format[k]
+    let total_f = f[3u64].to_u64()
+    let max_idx = if total_f > 0u64 { total_f - 1u64 } else { 0u64 }
+    let idx_raw = (prev[0u64][2u64] * f[2u64] + 0.5f32).to_u64()
+    let index = if idx_raw < max_idx { idx_raw } else { max_idx }
+    let base_pages = f[1u64].to_u64() / 16u64
+    if k < base_pages { return .None }
+    let j = (k - base_pages) + (index / 16u64)
+    if j >= n || lib.tags[j][0u64] != clip || (index % 16u64) >= lib.format[j][0u64].to_u64() {
+        return .None
+    }
+    .Some((j, index % 16u64))
+}
+
+@deterministic
+priv fn v4_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+@deterministic
+priv fn search_library(
+    actor_id: str,
+    mover: MoverComponent,
+    lib: LibraryComponent,
+    ci_opt: Option<view ContactIndexComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    req: [[f32; 4]; 6],
+    prev: [[f32; 4]; 6],
+    details: Option<view MotionDetailsComponent>,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+    mut out: MatchChoice,
+) -> bool {
+    let n_pages = lib.count.to_u64()
+    let points = lib.points.to_u64()
+    let weights = mover.weight
+    if v4_eq(weights[0u64], ZERO_V4) && v4_eq(weights[1u64], ZERO_V4) {
+        weights = [[1.0f32, 0.9f32, 1.0f32, 0.7f32], [1.2f32, 0.27f32, 0.45f32, 2.0f32]]
+    }
+    let pose_w = weights[0u64][0u64]; let velocity_w = weights[0u64][1u64]
+    let path_w = weights[0u64][2u64]; let heading_w = weights[0u64][3u64]
+    let contact_w = weights[1u64][0u64]; let switch_w = weights[1u64][1u64]
+    let derivative_w = weights[1u64][2u64]; let distance_w = weights[1u64][3u64]
+
+    let vx = req[0u64][0u64]; let vz = req[0u64][1u64]
+    let dir = normalized2([req[0u64][2u64], req[0u64][3u64]], [0.0f32, 1.0f32])
+    let style = req[3u64][0u64]; let action = req[3u64][1u64]
+    let must = req[3u64][2u64].to_u32(); let dist = req[3u64][3u64]
+    let full = details.is_some()
+    let vel_base = vel_block_offset(points)
+    let hist_len = matcher_history_len(points)
+    let history = Vec.filled<[f32; 4]>(hist_len, ZERO_V4)
+    if details is .Some(d) {
+        let copy_n = if d.history.len() < hist_len { d.history.len() } else { hist_len }
+        for i in 0u64..copy_n { history[i] = d.history[i] }
+        if prev[0u64][0u64] > 0.0f32 && (!v4_eq(req[0u64], prev[4u64]) || !v4_eq(req[3u64], prev[5u64])) {
+            support_pose(actor_id, points, mover.source_tick, mut history.items.slice_mut(0u64, hist_len), adaptations, postures, rigs)
+        }
+    }
+
+    let incumbent = matcher_ongoing(lib, prev)
+    let playback = req[5u64][3u64].to_u32()
+    let free_phase = req[2u64][3u64] > 0.0f32 || req[5u64][2u64] > 0.0f32 || must != 0u32
+    let continue_clip = incumbent.is_some() && !free_phase && playback != 2u32
+    let first_frame = playback == 1u32 && !free_phase
+    let want_raw = req[4u64][0u64].to_u64()
+    let want: u64 = if want_raw < 1u64 { 1u64 } else if want_raw > 4u64 { 4u64 } else { want_raw }
+
+    let finals_idx: [u64; 5] = [0u64; 5]
+    let finals_cost: [f32; 5] = [F32_MAX; 5]
+    let f_len: u64 = 0u64
+    let fallback_found = false
+    let fallback_idx: u64 = 0u64
+    let norm: [f32; 4] = [
+        1.0f32 / (lib.normalization[0u64] * lib.normalization[0u64]),
+        1.0f32 / (lib.normalization[1u64] * lib.normalization[1u64]),
+        1.0f32 / (lib.normalization[2u64] * lib.normalization[2u64]),
+        1.0f32 / (lib.normalization[3u64] * lib.normalization[3u64]),
+    ]
+    let allowed = false
+    let contact_bound = ci_opt.is_some() && prev[0u64][0u64] > 0.0f32 && contact_w > 0.0f32
+    let prior_mask = prev[1u64][0u64].to_u32() & 4095u32
+
+    for j in 0u64..n_pages {
+        let clip = lib.tags[j][0u64]
+        let style_id = lib.tags[j][1u64]
+        let action_id = lib.tags[j][2u64]
+        let tags = lib.tags[j][3u64]
+        let count = lib.format[j][0u64]
+        if !fallback_found && clip == lib.fallback.to_f32() {
+            fallback_found = true
+            fallback_idx = j
+        }
+        if style > 0.0f32 && style != style_id {
+            out.rejected[0u64][0u64] = out.rejected[0u64][0u64] + count
+            continue
+        }
+        if action > 0.0f32 && action != action_id {
+            out.rejected[0u64][1u64] = out.rejected[0u64][1u64] + count
+            continue
+        }
+        if (tags.to_u32() & must) != must {
+            out.rejected[0u64][2u64] = out.rejected[0u64][2u64] + count
+            continue
+        }
+        let continuing = continue_clip && clip == prev[0u64][0u64]
+        let from_start = first_frame && !continuing && (tags.to_u32() & 4096u32) == 0u32
+        let inc_diff = match incumbent { .Some((ip, _)) => ip != j, .None => true }
+        if (continuing && inc_diff) || (from_start && lib.format[j][1u64] != 0.0f32) {
+            out.rejected[1u64][2u64] = out.rejected[1u64][2u64] + count
+            continue
+        }
+        let sp = lib.span[j]
+        let segment = req[5u64][2u64]
+        if segment > 0.0f32 && (segment < sp[2u64] || segment > sp[3u64]) {
+            out.rejected[0u64][3u64] = out.rejected[0u64][3u64] + count
+            continue
+        }
+        let delta = if req[2u64][3u64] > 0.0f32 {
+            pe_math.f32_max(pe_math.f32_max(sp[0u64] - dist, dist - sp[1u64]), 0.0f32)
+        } else { 0.0f32 }
+        allowed = true
+        let cen = lib.centroid[j]
+        let unavoidable = if contact_bound && clip != prev[0u64][0u64] {
+            let lost = prior_mask & (tags.to_u32() ^ 0xffffffffu32)
+            let common = match ci_opt {
+                .Some(ci) => if j < ci.common.len() { ci.common[j] } else { 0u32 }
+                .None => 0u32
+            }
+            let gained = common & (prior_mask ^ 0xffffffffu32)
+            contact_w * popcount_u32(lost | gained).to_f32()
+        } else { 0.0f32 }
+        let coarse = unavoidable
+            + sq(delta) * distance_w * norm[2u64]
+            + velocity_w * norm[1u64] * (sq(cen[0u64] - vx) + sq(cen[1u64] - vz))
+            + heading_w * norm[3u64] * (sq(cen[2u64] - dir[0u64]) + sq(cen[3u64] - dir[1u64]))
+        let k = f_len
+        while k > 0u64 && coarse < finals_cost[k - 1u64] { k -= 1u64 }
+        if k < want {
+            let lim = if f_len + 1u64 < want { f_len + 1u64 } else { want }
+            let i = lim
+            while i > k + 1u64 {
+                i -= 1u64
+                finals_idx[i] = finals_idx[i - 1u64]
+                finals_cost[i] = finals_cost[i - 1u64]
+            }
+            if k + 1u64 < lim {
+                finals_idx[k + 1u64] = finals_idx[k]
+                finals_cost[k + 1u64] = finals_cost[k]
+            }
+            finals_idx[k] = j
+            finals_cost[k] = coarse
+            f_len = lim
+        }
+    }
+
+    if incumbent is .Some((inc_j, _)) {
+        let s = lib.tags[inc_j][1u64]; let a = lib.tags[inc_j][2u64]; let t = lib.tags[inc_j][3u64]
+        let already_in = for fi in 0u64..f_len {
+            if finals_idx[fi] == inc_j { break true }
+        } else { false }
+        if (style <= 0.0f32 || style == s)
+            && (action <= 0.0f32 || action == a)
+            && (t.to_u32() & must) == must
+            && !already_in
+        {
+            finals_idx[f_len] = inc_j
+            finals_cost[f_len] = 0.0f32
+            f_len += 1u64
+        }
+    }
+
+    for fi in 0u64..f_len {
+        let j = finals_idx[fi]
+        let fmt = lib.format[j]
+        let clip = lib.tags[j][0u64].to_u32()
+        let continuing = continue_clip && clip.to_f32() == prev[0u64][0u64]
+        let from_start = first_frame && !continuing && (lib.tags[j][3u64].to_u32() & 4096u32) == 0u32
+        let local_n = fmt[0u64].to_u64()
+        for local in 0u64..local_n {
+            let is_inc = match incumbent { .Some((ip, il)) => ip == j && il == local, .None => false }
+            if (continuing && !is_inc) || (from_start && (local != 0u64 || fmt[1u64] != 0.0f32)) {
+                out.rejected[1u64][2u64] = out.rejected[1u64][2u64] + 1.0f32
+                continue
+            }
+            let .Some(s) = page_sample(lib, pages, j, local) else { return false }
+            let index = local + fmt[1u64].to_u64()
+            let seconds = s[0u64][0u64]; let period = s[0u64][1u64]
+            let mask = s[0u64][2u64]; let distance = s[0u64][3u64]
+            if seconds < 0.0f32 || period < 0.04f32 || seconds > period + 0.001f32
+                || mask < 0.0f32 || mask > 16777215.0f32
+            {
+                return false
+            }
+            if (mask.to_u32() & must) != must {
+                out.rejected[0u64][2u64] = out.rejected[0u64][2u64] + 1.0f32
+                continue
+            }
+            if req[5u64][2u64] > 0.0f32 && req[5u64][2u64] != s[3u64][2u64] {
+                out.rejected[0u64][3u64] = out.rejected[0u64][3u64] + 1.0f32
+                continue
+            }
+            let speed_c = (sq(vx - s[1u64][0u64]) + sq(vz - s[1u64][1u64])) * norm[1u64] * velocity_w
+            let heading_c = (sq(dir[0u64] - s[1u64][2u64]) + sq(dir[1u64] - s[1u64][3u64])) * norm[3u64] * heading_w
+            let path_c = (len_sq4(sub4(req[1u64], s[2u64]))
+                + sq(req[2u64][0u64] - s[3u64][0u64])
+                + sq(req[2u64][1u64] - s[3u64][1u64]))
+                * norm[2u64] * (path_w / 3.0f32)
+            let metric_c = if req[2u64][3u64] > 0.0f32 { distance_w * norm[2u64] * sq(distance - dist) } else { 0.0f32 }
+            let continuity_c: f32 = 0.0f32
+            let switching_c: f32 = 0.0f32
+            let landmark_c: f32 = 0.0f32
+            let velocity_c: f32 = 0.0f32
+            if prev[0u64][0u64] > 0.0f32 {
+                if !is_inc {
+                    continuity_c = contact_w * popcount_u32(mask.to_u32() ^ prev[1u64][0u64].to_u32()).to_f32()
+                    switching_c = switch_w * (if clip.to_f32() == prev[0u64][0u64] { 0.42f32 } else { 1.0f32 })
+                }
+                if full && (pose_w > 0.0f32 || derivative_w > 0.0f32) {
+                    let s_tail = s.view_of()[4u64..s.len()]
+                    for i in 0u64..points {
+                        landmark_c = landmark_c + len_sq3(sub3(xyz(s[i + 4u64]), xyz(history[i])))
+                        velocity_c = velocity_c + len_sq3(sub3(matcher_vel(s_tail, i, vel_base), matcher_vel(history.view_of(), i, vel_base)))
+                    }
+                    landmark_c = landmark_c * (norm[0u64] * pose_w / points.to_f32())
+                    velocity_c = velocity_c * (norm[1u64] * derivative_w / points.to_f32())
+                }
+            }
+            let costs: [[f32; 4]; 2] = [
+                [landmark_c, speed_c, path_c, heading_c],
+                [continuity_c, switching_c, velocity_c, metric_c],
+            ]
+            let raw_sum = ((((((costs[0u64][0u64] + costs[0u64][1u64]) + costs[0u64][2u64]) + costs[0u64][3u64])
+                + costs[1u64][0u64]) + costs[1u64][1u64]) + costs[1u64][2u64]) + costs[1u64][3u64]
+            let score = pe_math.f32_min(raw_sum, 1.0e11f32)
+            out.insert(MatchCandidate { clip, page: j, index, local, score, costs }, s.view_of())
+        }
+    }
+
+    out.rejected[1u64][0u64] = f_len.to_f32()
+    out.rejected[1u64][1u64] = n_pages.to_f32()
+    if out.top[0u64].clip == 0u32 {
+        out.reason = if allowed { 2u32 } else { 1u32 }
+        if !fallback_found { return false }
+        let (fb_j, fb_local) = match incumbent {
+            .Some((k, l)) => if lib.tags[k][0u64] == lib.fallback.to_f32() { (k, l) } else { (fallback_idx, 0u64) }
+            .None => (fallback_idx, 0u64)
+        }
+        let .Some(s) = page_sample(lib, pages, fb_j, fb_local) else { return false }
+        out.data = move s
+        out.top[0u64] = MatchCandidate {
+            clip: lib.fallback, page: fb_j, local: fb_local,
+            index: lib.format[fb_j][1u64].to_u64() + fb_local,
+            score: 0.0f32, costs: [ZERO_V4; 2],
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn matcher_inertialize(
+    actor_id: str,
+    points: u64,
+    mover_source_tick: u32,
+    req: [[f32; 4]; 6],
+    state: [[f32; 4]; 6],
+    sample: [[f32; 4]],
+    changed: bool,
+    initial: bool,
+    mut det: MotionDetailsComponent,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+) {
+    let vel_base = vel_block_offset(points)
+    let hist_len = matcher_history_len(points)
+    if det.history.len() < hist_len {
+        det.history.reserve(hist_len - det.history.len())
+        while det.history.len() < hist_len { det.history.push(ZERO_V4) }
+    }
+    let off_need = vel_base * 2u64
+    if det.offsets.len() < off_need {
+        det.offsets.reserve(off_need - det.offsets.len())
+        while det.offsets.len() < off_need { det.offsets.push(ZERO_V4) }
+    }
+    if changed && !initial {
+        let hl = det.history.len()
+        support_pose(actor_id, points, mover_source_tick, mut det.history.items.slice_mut(0u64, hl), adaptations, postures, rigs)
+    }
+    let pose = Vec.filled<[f32; 4]>(vel_base, ZERO_V4)
+    let span = pe_math.f32_clamp(req[4u64][2u64], 0.016f32, 2.0f32)
+    let u = state[3u64][3u64] / HZ.to_f32() / span
+    let s_tail = sample[4u64..sample.len()]
+    for i in 0u64..points {
+        let goal = xyz(sample[i + 4u64])
+        let velocity = matcher_vel(s_tail, i, vel_base)
+        if changed && !initial {
+            det.offsets[i] = row(sub3(xyz(det.history[i]), goal), 0.0f32)
+            det.offsets[i + vel_base] = row(sub3(matcher_vel(det.history.view_of(), i, vel_base), velocity), 0.0f32)
+        }
+        if req[4u64][3u64] > 0.0f32 || initial || req[4u64][2u64] <= 0.0f32 {
+            det.offsets[i] = ZERO_V4
+            det.offsets[i + vel_base] = ZERO_V4
+        }
+        let (d, v) = matcher_damped(xyz(det.offsets[i]), xyz(det.offsets[i + vel_base]), u, span)
+        let speed = add3(velocity, v)
+        pose[i] = row(add3(goal, d), length3(d))
+        det.history[i] = row(xyz(pose[i]), speed[1u64])
+        det.history[vel_base + i / 2u64][2u64 * (i % 2u64)] = speed[0u64]
+        det.history[vel_base + i / 2u64][2u64 * (i % 2u64) + 1u64] = speed[2u64]
+    }
+    det.pose = move pose
+}
+
+priv struct EvalMoverResult {
+    ok: bool
+    state: [[f32; 4]; 6]
+    choice: MatchChoice
+    due: bool
+    changed: bool
+    points: u64
+    req: [[f32; 4]; 6]
+}
+
+priv fn EvalMoverResult.failed() -> EvalMoverResult {
+    EvalMoverResult {
+        ok: false, state: [ZERO_V4; 6], choice: MatchChoice.default(),
+        due: false, changed: false, points: 0u64, req: [ZERO_V4; 6],
+    }
+}
+
+@deterministic
+@overflow(wrap)
+priv fn evaluate_mover(
+    actor_id: str,
+    mover: MoverComponent,
+    tick: u32,
+    query: bool,
+    libraries: pe_codec.SortedMap<LibraryComponent>,
+    contact_indices: pe_codec.SortedMap<ContactIndexComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    details: Option<view MotionDetailsComponent>,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+) -> EvalMoverResult {
+    let .Some(lib_id) = opt_str_nonempty(mover.library) else { return EvalMoverResult.failed() }
+    let .Some(lib) = libraries.get_view(lib_id) else { return EvalMoverResult.failed() }
+    let ci = contact_indices.get_view(lib_id)
+    if !validate_library(lib, ci) { return EvalMoverResult.failed() }
+
+    let req = mover.input
+    let old = mover.state
+    if req[2u64][2u64] <= 0.0f32 {
+        req[1u64] = [
+            req[0u64][0u64] * 0.2f32, req[0u64][1u64] * 0.2f32,
+            req[0u64][0u64] * 0.4f32, req[0u64][1u64] * 0.4f32,
+        ]
+        req[2u64][0u64] = req[0u64][0u64] * 0.7f32
+        req[2u64][1u64] = req[0u64][1u64] * 0.7f32
+    }
+    let n_pages = lib.count.to_u64()
+    if old[0u64][0u64] != 0.0f32 {
+        let p_raw = old[3u64][2u64].to_u64()
+        let invalid_page = p_raw == 0u64 || (p_raw - 1u64) >= n_pages
+        if invalid_page || lib.tags[p_raw - 1u64][0u64] != old[0u64][0u64] || old[0u64][3u64] <= 0.04f32 {
+            old = [ZERO_V4; 6]
+        } else if !query {
+            let page = p_raw - 1u64
+            let next = old[0u64][2u64] + old[2u64][3u64] / HZ.to_f32()
+            old[0u64][2u64] = if (lib.tags[page][3u64].to_u32() & 4096u32) != 0u32 && next >= old[0u64][3u64] {
+                next - old[0u64][3u64]
+            } else {
+                pe_math.f32_min(next, old[0u64][3u64])
+            }
+        }
+    }
+    let incumbent = matcher_ongoing(lib, old)
+    let cad_raw = req[4u64][1u64].to_u32()
+    let cadence = if cad_raw < 1u32 { 1u32 } else if cad_raw > 120u32 { 120u32 } else { cad_raw }
+    let actor_key = fnv1a_32(actor_id)
+    let due = query
+        || incumbent.is_none()
+        || !v4_eq(req[0u64], old[4u64])
+        || !v4_eq(req[3u64], old[5u64])
+        || req[3u64][2u64] > 0.0f32
+        || req[2u64][3u64] > 0.0f32
+        || req[5u64][2u64] > 0.0f32
+        || (tick + hash_u32(actor_key)) % cadence == 0u32
+
+    let out = MatchChoice.default()
+    let state = old
+    let changed = false
+    if due {
+        if !search_library(actor_id, mover, lib, ci, pages, req, old, details, adaptations, postures, rigs, mut out) {
+            return EvalMoverResult.failed()
+        }
+        let c = out.top[0u64]
+        let same_inc = match incumbent { .Some((ip, il)) => ip == c.page && il == c.local, .None => false }
+        changed = !same_inc
+        state[0u64] = [
+            c.clip.to_f32(),
+            c.index.to_f32(),
+            if changed { out.data[0u64][0u64] } else { old[0u64][2u64] },
+            out.data[0u64][1u64],
+        ]
+        state[1u64] = [
+            out.data[0u64][2u64],
+            (tick & 0x00ffffffu32).to_f32(),
+            out.reason.to_f32(),
+            old[1u64][3u64] + (if changed { 1.0f32 } else { 0.0f32 }),
+        ]
+        state[3u64] = [
+            pe_math.f32_min(c.score, 16777215.0f32),
+            out.examined.to_f32(),
+            (c.page + 1u64).to_f32(),
+            if changed { 0.0f32 } else { old[3u64][3u64] + 1.0f32 },
+        ]
+        state[4u64] = req[0u64]
+        state[5u64] = req[3u64]
+    } else if incumbent is .Some((j, i)) {
+        let .Some(s) = page_sample(lib, pages, j, i) else { return EvalMoverResult.failed() }
+        out.data = move s
+        state[0u64][1u64] = lib.format[j][1u64] + i.to_f32()
+        state[1u64][0u64] = out.data[0u64][2u64]
+        state[3u64][1u64] = 0.0f32
+        state[3u64][2u64] = (j + 1u64).to_f32()
+        state[3u64][3u64] = pe_math.f32_min(state[3u64][3u64] + 1.0f32, 16777215.0f32)
+    }
+
+    state[2u64][0u64] = out.data[1u64][0u64]
+    state[2u64][1u64] = out.data[1u64][1u64]
+    state[2u64][2u64] = out.data[3u64][3u64]
+    let desired = hypot_f32(req[0u64][0u64], req[0u64][1u64])
+    let speed = hypot_f32(state[2u64][0u64], state[2u64][1u64])
+    let ratio = if speed > 0.18f32 { desired / speed } else { 1.0f32 }
+    let yaw = signed_angle_2d([out.data[1u64][2u64], out.data[1u64][3u64]], normalized2([req[0u64][2u64], req[0u64][3u64]], [0.0f32, 1.0f32]))
+    let slope = hypot_f32(req[5u64][0u64], req[5u64][1u64])
+    let rate = pe_math.f32_clamp(sqrt_f32(ratio), 0.8f32, 1.25f32)
+    out.correction = [
+        [ratio, yaw, slope, ratio],
+        [pe_math.f32_clamp(ratio / rate, 0.8f32, 1.19f32), pe_math.f32_clamp(yaw, -0.52f32, 0.52f32), pe_math.f32_min(slope, 0.48f32), rate],
+    ]
+    state[2u64][3u64] = rate
+    EvalMoverResult { ok: true, state, choice: move out, due, changed, points: lib.points.to_u64(), req }
+}
+
+/// Update all `Mover`, `MotionDetails`, and `Follower` entities during `PrePhysics`.
+/// Uses `std.sync.SimPool.par_chunks_mut` automatically when 4+ movers exist (1T == 4T bit-exact).
+@deterministic
+pub fn matcher_update(
+    tick: u32,
+    libraries: pe_codec.SortedMap<LibraryComponent>,
+    contact_indices: pe_codec.SortedMap<ContactIndexComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    mut movers: pe_codec.SortedMap<MoverComponent>,
+    mut details: pe_codec.SortedMap<MotionDetailsComponent>,
+    mut followers: pe_codec.SortedMap<FollowerComponent>,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+) fails { AnimError } {
+    let ids = movers.keys_cloned()
+    let n_movers = ids.len()
+    let results = Vec.with_capacity<EvalMoverResult>(n_movers)
+    for _ in 0u64..n_movers { results.push(EvalMoverResult.failed()) }
+
+    if n_movers >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<EvalMoverResult>(mut results.items.slice_mut(0u64, n_movers), 1u64, |idx, mut slice| {
+            let id = ids[idx]
+            if movers.get_view(id) is .Some(m) {
+                slice[0u64] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+            }
+        })
+    } else {
+        for idx in 0u64..n_movers {
+            let id = ids[idx]
+            if movers.get_view(id) is .Some(m) {
+                results[idx] = evaluate_mover(id, m, tick, false, libraries, contact_indices, pages, details.get_view(id), adaptations, postures, rigs)
+            }
+        }
+    }
+
+    for idx in 0u64..n_movers {
+        let id = ids[idx]
+        if !results[idx].ok { fail anim_err("Mover ${id}: invalid Library or MotionPage") }
+        let initial = match movers.get_view(id) { .Some(m) => m.state[0u64][0u64] == 0.0f32, .None => true }
+        let prev_src_tick = match movers.get_view(id) { .Some(m) => m.source_tick, .None => 0u32 }
+        if movers.remove(id) is .Some(m) {
+            m.state = results[idx].state
+            m.source_tick = tick
+            let _ = movers.insert(id.clone(), move m)
+        }
+        if details.remove(id) is .Some(det) {
+            if results[idx].due {
+                det.costs = results[idx].choice.top[0u64].costs
+                det.alternatives = results[idx].choice.alternatives()
+                det.rejected = results[idx].choice.rejected
+                det.correction = results[idx].choice.correction
+                det.source_tick = tick
+            } else {
+                det.correction = results[idx].choice.correction
+            }
+            matcher_inertialize(
+                id, results[idx].points, prev_src_tick, results[idx].req, results[idx].state,
+                results[idx].choice.data.view_of(), results[idx].changed, initial,
+                mut det, adaptations, postures, rigs,
+            )
+            let _ = details.insert(id.clone(), move det)
+        }
+    }
+
+    let fkeys = followers.keys_cloned()
+    for ki in 0u64..fkeys.len() {
+        let id = fkeys[ki]
+        let .Some(flw) = followers.remove(id) else { continue }
+        let .Some(leader_id) = opt_str_nonempty(flw.leader) else {
+            let _ = followers.insert(id.clone(), move flw)
+            fail anim_err("Follower ${id}: missing leader")
+        }
+        if leader_id == id {
+            let _ = followers.insert(id.clone(), move flw)
+            fail anim_err("Follower ${id}: cannot follow self")
+        }
+        let .Some(leader) = movers.get_view(leader_id) else {
+            let _ = followers.insert(id.clone(), move flw)
+            fail anim_err("Follower ${id}: unknown leader Mover ${leader_id}")
+        }
+        let .Some(lib_id) = opt_str_nonempty(leader.library) else {
+            let _ = followers.insert(id.clone(), move flw)
+            fail anim_err("Follower ${id}: leader ${leader_id} missing library")
+        }
+        let .Some(lib) = libraries.get_view(lib_id) else {
+            let _ = followers.insert(id.clone(), move flw)
+            fail anim_err("Follower ${id}: unknown Library ${lib_id}")
+        }
+        let source = leader.state
+        let stage = source
+        let .Some((j, _)) = matcher_ongoing(lib, source) else {
+            let _ = followers.insert(id.clone(), move flw)
+            fail anim_err("Follower ${id}: leader ${leader_id} has no active clip")
+        }
+        let mask = source[1u64][0u64].to_u32()
+        if flw.phase > 0.0f32 && (lib.tags[j][3u64].to_u32() & 4096u32) != 0u32 {
+            stage[0u64][2u64] = (source[0u64][2u64] + source[0u64][3u64] * flw.phase) % source[0u64][3u64]
+            let .Some((page, i)) = matcher_ongoing(lib, stage) else {
+                let _ = followers.insert(id.clone(), move flw)
+                fail anim_err("Follower ${id}: invalid phase offset")
+            }
+            let .Some(sample) = page_sample(lib, pages, page, i) else {
+                let _ = followers.insert(id.clone(), move flw)
+                fail anim_err("Follower ${id}: missing MotionPage sample")
+            }
+            mask = sample[0u64][2u64].to_u32()
+            stage[0u64][1u64] = lib.format[page][1u64] + i.to_f32()
+        }
+        flw.clock = stage[0u64]
+        flw.support = mask
+        flw.source_tick = tick
+        let _ = followers.insert(id.clone(), move flw)
+    }
+}
+
+/// Evaluate bounded motion `Warp` targets during `PostPhysics`.
+@deterministic
+pub fn matcher_warp(
+    tick: u32,
+    mut warps: pe_codec.SortedMap<WarpComponent>,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    let wkeys = warps.keys_cloned()
+    for ki in 0u64..wkeys.len() {
+        let id = wkeys[ki]
+        let .Some(w) = warps.remove(id) else { continue }
+        let .Some(root) = actor_pose(id, physics, poses) else {
+            let _ = warps.insert(id.clone(), move w)
+            fail anim_err("Warp ${id}: missing actor pose")
+        }
+        let frame = match opt_str_nonempty(w.target) {
+            .None => ActorPose.identity()
+            .Some(owner) => match actor_pose(owner, physics, poses) {
+                .Some(p) => p
+                .None => {
+                    let _ = warps.insert(id.clone(), move w)
+                    fail anim_err("Warp ${id}: missing target pose ${owner}")
+                }
+            }
+        }
+        let goal = frame.world_point(w.point)
+        let look = rot3(frame.rotation.to_array(), [w.heading[0u64], 0.0f32, w.heading[1u64]])
+        let first = w.window[0u64]; let last = w.window[1u64]
+        let travel = w.window[2u64]; let blend_in = w.window[3u64]
+        let max_v = w.bounds[0u64]; let max_yaw = w.bounds[1u64]
+        let max_rate = w.bounds[2u64]; let tol = w.bounds[3u64]
+        let root_t = root.translation.to_array()
+        let delta = if w.age == 0u32 { ZERO_V3 } else { sub3(root_t, w.origin) }
+        let mismatch = length3(sub3(delta, w.requested))
+        let blocked = w.age > 0u32 && length3(w.requested) > tol && mismatch > tol
+        let enabled = last > first && tick >= first.to_u32() && tick < last.to_u32()
+        let frames = pe_math.f32_max(last - tick.to_f32(), 1.0f32)
+        let to_goal = sub3(goal, root_t)
+        let old = match movers.get_view(id) { .Some(m) => m.state, .None => [ZERO_V4; 6] }
+        let natural = rot3(root.rotation.to_array(), [old[2u64][0u64], 0.0f32, old[2u64][1u64]])
+        let ideal = scale3(to_goal, HZ.to_f32() / frames)
+        let steer = limited3(sub3(ideal, natural), max_v)
+        let blend = saturate(blend_in)
+        let forward = rot3(root.rotation.to_array(), FORWARD)
+        let yaw = signed_angle_2d(
+            normalized2([forward[0u64], forward[2u64]], [0.0f32, 1.0f32]),
+            normalized2([look[0u64], look[2u64]], [0.0f32, 1.0f32]),
+        )
+        let rotation = pe_math.f32_clamp(yaw / frames, -max_yaw / HZ.to_f32(), max_yaw / HZ.to_f32())
+        let heading = normalized2(
+            [forward[0u64] + rotation * forward[2u64], forward[2u64] - rotation * forward[0u64]],
+            [0.0f32, 1.0f32],
+        )
+        let rate = if travel > 0.0f32 { length3(ideal) / travel } else { 1.0f32 }
+        let step = if enabled { scale3(add3(natural, scale3(steer, blend)), 1.0f32 / HZ.to_f32()) } else { ZERO_V3 }
+        let age = if enabled { sat_add_u32(w.age, 1u32) } else { 0u32 }
+        let miss = tick == last.to_u32() && w.age > 0u32 && length3(to_goal) > tol
+        w.origin = root_t
+        w.desired = ideal
+        w.accepted = delta
+        w.requested = step
+        w.facing = heading
+        w.adjustments = [yaw, rotation, rate, pe_math.f32_clamp(rate, 0.0f32, max_rate)]
+        w.age = age
+        w.active = enabled
+        w.blocked = miss || blocked
+        w.remaining = length3(to_goal)
+        let _ = warps.insert(id.clone(), move w)
+    }
+}
+
+/// Handle `intent` Psychoscript command.
+pub fn matcher_handle_intent(args: std.json.Value, mut movers: pe_codec.SortedMap<MoverComponent>) -> str fails { AnimError } {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let input = match json_get(args, "input") {
+        .Some(v) => json_parse_v4_6(v, "character-animation.intent.input")?
+        .None => [ZERO_V4; 6]
+    }
+    for i in 0u64..6u64 {
+        check_v4_range(input[i], -10000.0f32, 10000.0f32, "character-animation.intent.input")?
+    }
+    if movers.remove(actor) is .Some(m) {
+        let ok = opt_str_nonempty(m.library).is_some()
+        if ok { m.input = input }
+        let _ = movers.insert(actor.clone(), move m)
+        return "{\"accepted\":${if ok { "true" } else { "false" }},\"code\":${if ok { 0u32 } else { 1u32 }}}"
+    }
+    "{\"accepted\":false,\"code\":1}"
+}
+
+/// Handle `match` Psychoscript query.
+pub fn matcher_query_match(
+    args: std.json.Value,
+    tick: u32,
+    libraries: pe_codec.SortedMap<LibraryComponent>,
+    contact_indices: pe_codec.SortedMap<ContactIndexComponent>,
+    pages: pe_codec.SortedMap<MotionPageComponent>,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    details: pe_codec.SortedMap<MotionDetailsComponent>,
+    adaptations: pe_codec.SortedMap<AdaptationComponent>,
+    postures: pe_codec.SortedMap<PostureComponent>,
+    rigs: pe_codec.SortedMap<RigComponent>,
+) -> str {
+    let actor = match json_get(args, "actor") { .Some(.Str { value }) => value.clone(), _ => "" }
+    if movers.get_view(actor) is .Some(mover) {
+        let ev = evaluate_mover(actor, mover, tick, true, libraries, contact_indices, pages, details.get_view(actor), adaptations, postures, rigs)
+        if ev.ok {
+            return "{\"found\":true,\"state\":${json_fmt_v4_slice(ev.state)},\"costs\":${json_fmt_v4_slice(ev.choice.top[0u64].costs)},\"alternatives\":${json_fmt_v4_slice(ev.choice.alternatives())},\"rejected\":${json_fmt_v4_slice(ev.choice.rejected)},\"correction\":${json_fmt_v4_slice(ev.choice.correction)},\"sourceTick\":${tick}}"
+        }
+    }
+    let z6 = "[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]"
+    let z2 = "[[0,0,0,0],[0,0,0,0]]"
+    let z3 = "[[0,0,0,0],[0,0,0,0],[0,0,0,0]]"
+    "{\"found\":false,\"state\":${z6},\"costs\":${z2},\"alternatives\":${z3},\"rejected\":${z2},\"correction\":${z2},\"sourceTick\":0}"
+}
+
+/// Handle batch `clocks` Psychoscript query for an unbounded number of actors.
+pub fn matcher_query_clocks(
+    args: std.json.Value,
+    movers: pe_codec.SortedMap<MoverComponent>,
+    followers: pe_codec.SortedMap<FollowerComponent>,
+) -> str {
+    let actors: Vec<Option<str>> = match json_get(args, "actors") {
+        .Some(v) => json_parse_vec_opt_str(v, "actors") catch { AnimError { .. } => Vec.new<Option<str>>() }
+        .None => Vec.new<Option<str>>()
+    }
+    let n = actors.len()
+    let clocks = Vec.filled<[f32; 4]>(n, ZERO_V4)
+    let info = Vec.filled<[f32; 4]>(n, ZERO_V4)
+    let bound = Vec.filled<bool>(n, false)
+    let bound_count: u64 = 0u64
+    let flags: u32 = 0u32
+    let stamp: u32 = 4294967295u32
+    for i in 0u64..n {
+        let .Some(id) = opt_str_nonempty(actors[i]) else { continue }
+        if movers.get_view(id) is .Some(m) {
+            if m.source_tick < stamp { stamp = m.source_tick }
+            clocks[i] = m.state[0u64]
+            info[i] = [m.state[1u64][0u64], m.state[3u64][1u64], m.state[2u64][3u64], m.state[3u64][3u64]]
+            bound[i] = true
+            bound_count += 1u64
+            if i < 32u64 { flags = flags | (1u32 << i.to_u32()) }
+        } else if followers.get_view(id) is .Some(f) {
+            if f.source_tick < stamp { stamp = f.source_tick }
+            clocks[i] = f.clock
+            let src_state = match opt_str_nonempty(f.leader) {
+                .Some(l) => match movers.get_view(l) { .Some(lm) => lm.state, .None => [ZERO_V4; 6] }
+                .None => [ZERO_V4; 6]
+            }
+            info[i] = [f.support.to_f32(), 0.0f32, src_state[2u64][3u64], src_state[3u64][3u64]]
+            bound[i] = true
+            bound_count += 1u64
+            if i < 32u64 { flags = flags | (1u32 << i.to_u32()) }
+        }
+    }
+    let out_tick = if bound_count == 0u64 { 0u32 } else { stamp }
+    "{\"tick\":${out_tick},\"clock\":${json_fmt_v4_slice(clocks.view_of())},\"meta\":${json_fmt_v4_slice(info.view_of())},\"bound\":${json_fmt_bool_slice(bound.view_of())},\"boundCount\":${bound_count},\"bindings\":${flags}}"
+}

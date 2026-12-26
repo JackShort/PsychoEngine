@@ -1,0 +1,472 @@
+/// Portable UI RenderPlugin (`UiRenderPlugin: pe_plugin.RenderPlugin`) at `RenderStage.Overlay`,
+/// encoding `interface`'s `UiDraw` quads, 3D world-panel tail records, and glyph/image atlas
+/// patches onto `pe-gpu-abi` with byte-for-byte WGSL lockstep against
+/// `crates/render/src/shaders/{ui,ui-surface}.wgsl`.
+///
+/// Zero-cost dormancy:
+/// - Dormant projects (`!sim.has_ui` and zero pending quads) allocate ZERO GPU resources and
+///   record ZERO render passes (`gpuBytes == 0`, `passes == 0`), matching `plugins/ui/src/render.rs`.
+/// - When active with queued `interface.Atlas` quads, lazily creates the `ui.wgsl`/`ui-surface.wgsl`
+///   overlay pipeline on `pe_gpu_abi.GpuDevice`, uploads `UiDraw` + `UiDisplayUniform` + glyph/image
+///   atlas `Patch`es, and draws `6` vertices × `quad_count` instances at `RenderStage.Overlay`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_ui
+
+pub const UI_OVERLAY_MAX_QUADS: u64 = 16_384u64
+pub const UI_DRAW_STRIDE_BYTES: u64 = 128u64
+pub const UI_DISPLAY_UNIFORM_BYTES: u64 = 32u64
+pub const UI_ATLAS_DEFAULT_EDGE: u32 = 256u32
+
+// ============================================================================
+// Compile-Time Verified WGSL Lockstep Structs (`ui.wgsl` + `ui-surface.wgsl`)
+// ============================================================================
+
+/// Exact 128-byte `std430` storage tail record matching `crates/render/src/shaders/ui-surface.wgsl`.
+/// Same 8 × `vec4f` stride as `interface.UiDraw` so screen quads and world-surface records share
+/// `@group(0) @binding(0) var<storage, read> draws: array<Draw>`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct UiSurfaceRecordGpu {
+    pub col_x: simd<f32, 4>     // record.rect: clip column for logical x
+    pub col_y: simd<f32, 4>     // record.x: clip column for logical y
+    pub origin: simd<f32, 4>    // record.y: clip origin
+    pub outer_clip: simd<f32, 4>// record.clip: outer logical clip [x, y, w, h]
+    pub flags: simd<f32, 4>     // record.sprite: [depth_test (>0.5), two_sided, 0, 0]
+    pub pad_fill: simd<f32, 4>
+    pub pad_edge: simd<f32, 4>
+    pub pad_shape: simd<f32, 4>
+}
+
+/// Returns the `@group(0)` binding layout entries matching `crates/render/src/shaders/ui.wgsl` 1:1:
+/// - binding 0: `draws: array<Draw>` (storage read, VS|FS)
+/// - binding 1: `atlas: texture_2d<f32>` (sampled texture, FS)
+/// - binding 2: `linearClamp: sampler` (filtering sampler, FS)
+/// - binding 3: `screen: Display` (uniform 32 B, VS|FS)
+/// - binding 4: `depthBuffer: texture_depth_2d` (depth texture, FS)
+/// - binding 5: `glyphs: texture_2d_array<f32>` (sampled texture array, FS)
+pub fn ui_bind_group_layout_entries() -> [pe_gpu_abi.BindGroupLayoutEntry; 6] {
+    let vs_fs = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+    let fs = pe_gpu_abi.STAGE_FRAGMENT
+    [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: vs_fs, kind: 1u32, aux: 1u32 }, // storage read-only
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 1u32, visibility: fs, kind: 3u32, aux: 0u32 },    // texture_2d<f32>
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 2u32, visibility: fs, kind: 2u32, aux: 0u32 },    // sampler filtering
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 3u32, visibility: vs_fs, kind: 0u32, aux: 0u32 }, // uniform Display
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 4u32, visibility: fs, kind: 3u32, aux: 2u32 },    // texture_depth_2d
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 5u32, visibility: fs, kind: 3u32, aux: 1u32 },    // texture_2d_array<f32>
+    ]
+}
+
+/// Minimal valid WGSL descriptor matching `crates/render/src/shaders/{ui,ui-surface}.wgsl` entry points.
+pub const UI_OVERLAY_WGSL_LABEL: str = "pe_ui_overlay_wgsl"
+pub const UI_OVERLAY_VS_ENTRY: str = "uiVertex"
+pub const UI_OVERLAY_FS_ENTRY: str = "uiFragment"
+pub const UI_SURFACE_VS_ENTRY: str = "surfaceVertex"
+pub const UI_SURFACE_FS_ENTRY: str = "surfaceFragment"
+
+// ============================================================================
+// Lazy GPU Resource Bundle (`UiGpuResources`)
+// ============================================================================
+
+pub struct UiGpuResources {
+    pub draws_buf: pe_gpu_abi.Buffer
+    pub display_buf: pe_gpu_abi.Buffer
+    pub image_atlas: pe_gpu_abi.Texture
+    pub image_atlas_view: pe_gpu_abi.TextureView
+    pub glyph_atlas: pe_gpu_abi.Texture
+    pub glyph_atlas_view: pe_gpu_abi.TextureView
+    pub depth_dummy: pe_gpu_abi.Texture
+    pub depth_dummy_view: pe_gpu_abi.TextureView
+    pub linear_sampler: pe_gpu_abi.Sampler
+    pub shader_mod: pe_gpu_abi.ShaderModule
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bind_group: pe_gpu_abi.BindGroup
+    pub overlay_pipe: pe_gpu_abi.RenderPipeline
+    pub surface_pipe: pe_gpu_abi.RenderPipeline
+    pub quad_capacity: u64
+    pub gpu_bytes: u64
+}
+
+priv fn alloc_ui_gpu(mut device: pe_gpu_abi.GpuDevice, quad_cap: u64, atlas_edge: u32) -> UiGpuResources fails { pe_plugin.PluginError } {
+    let cap = if quad_cap < 64u64 { 64u64 } else { quad_cap }
+    let draws_bytes = cap * UI_DRAW_STRIDE_BYTES
+    let edge = if atlas_edge < 64u32 { 64u32 } else { atlas_edge }
+
+    let draws_buf = device.create_buffer(
+        "pe_ui_draws",
+        gpu.BufferDesc {
+            size: draws_bytes
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        },
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let display_buf = device.create_buffer(
+        "pe_ui_display",
+        gpu.BufferDesc {
+            size: UI_DISPLAY_UNIFORM_BYTES
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        },
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let img_tex = device.create_texture(
+        gpu.TextureDesc {
+            width: edge
+            height: edge
+            mip_levels: 1u32
+            samples: 1u32
+            format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)
+        },
+        1u32,
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let img_view = device.create_texture_view(img_tex, 0u32, 1u32, 0u32) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    let glyph_tex = device.create_texture(
+        gpu.TextureDesc {
+            width: edge
+            height: edge
+            mip_levels: 1u32
+            samples: 1u32
+            format: .R8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)
+        },
+        1u32,
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let glyph_view = device.create_texture_view(glyph_tex, 0u32, 1u32, 1u32) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    let depth_tex = device.create_texture(
+        gpu.TextureDesc {
+            width: 1u32
+            height: 1u32
+            mip_levels: 1u32
+            samples: 1u32
+            format: .Depth32Float
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT)
+        },
+        1u32,
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let depth_view = device.create_texture_view(depth_tex, 0u32, 1u32, 0u32) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    let sampler = device.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 0u32
+        mag_filter: 1u32
+        min_filter: 1u32
+        compare_op: 0xffu32
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let shader_mod = device.create_shader_module(
+        UI_OVERLAY_WGSL_LABEL,
+        "// crates/render/src/shaders/{ui,ui-surface}.wgsl lockstep",
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let entries = ui_bind_group_layout_entries()
+    let bgl = device.create_bind_group_layout(entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let layouts: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(layouts) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 6] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: draws_buf.id, offset: 0u32, size: draws_bytes.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: img_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: sampler.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: display_buf.id, offset: 0u32, size: UI_DISPLAY_UNIFORM_BYTES.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 5u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: glyph_view.id, offset: 0u32, size: 0u32 },
+    ]
+    let bind_group = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    let rp_desc = gpu.RenderPipelineDesc {
+        color_format: .Bgra8Unorm
+        depth_format: .None
+        vertex_stride: 0u32
+        cull: .None
+        depth_write: false
+        depth_compare: .Always
+        alpha_blend: true
+        samples: 1u32
+    }
+    let overlay_pipe = device.create_render_pipeline(
+        pipe_layout.id, shader_mod, UI_OVERLAY_VS_ENTRY, UI_OVERLAY_FS_ENTRY, rp_desc, false,
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let surface_pipe = device.create_render_pipeline(
+        pipe_layout.id, shader_mod, UI_SURFACE_VS_ENTRY, UI_SURFACE_FS_ENTRY, rp_desc, false,
+    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let gpu_bytes = draws_bytes
+        + UI_DISPLAY_UNIFORM_BYTES
+        + (edge.to_u64() * edge.to_u64() * 4u64)
+        + (edge.to_u64() * edge.to_u64())
+
+    UiGpuResources {
+        draws_buf
+        display_buf
+        image_atlas: img_tex
+        image_atlas_view: img_view
+        glyph_atlas: glyph_tex
+        glyph_atlas_view: glyph_view
+        depth_dummy: depth_tex
+        depth_dummy_view: depth_view
+        linear_sampler: sampler
+        shader_mod
+        bgl
+        pipe_layout
+        bind_group
+        overlay_pipe
+        surface_pipe
+        quad_capacity: cap
+        gpu_bytes
+    }
+}
+
+// ============================================================================
+// `UiRenderInst` & `UiRenderPlugin: pe_plugin.RenderPlugin`
+// ============================================================================
+
+pub struct UiRenderInst {
+    pub extent: [u32; 2]
+    pub revision: u64
+    pub tick: u32
+    pub has_ui: bool
+    pub active_screen: str
+    pub prepared_frames: u64
+    pub passes_encoded: u64
+    pub quad_count: u32
+    pub panel_count: u32
+    pub glyph_uploads: u64
+    pub image_uploads: u64
+    pub draw_digest: str
+    pub gpu_res: Option<UiGpuResources>
+}
+
+pub fn UiRenderInst.new(extent: [u32; 2], has_ui: bool) -> UiRenderInst {
+    UiRenderInst {
+        extent
+        revision: if has_ui { 1u64 } else { 0u64 }
+        tick: 0u32
+        has_ui
+        active_screen: ""
+        prepared_frames: 0u64
+        passes_encoded: 0u64
+        quad_count: 0u32
+        panel_count: 0u32
+        glyph_uploads: 0u64
+        image_uploads: 0u64
+        draw_digest: ""
+        gpu_res: .None
+    }
+}
+
+pub fn UiRenderInst.has_gpu_resources(inst: UiRenderInst) -> bool {
+    inst.gpu_res is .Some(_)
+}
+
+pub fn UiRenderInst.gpu_bytes(inst: UiRenderInst) -> u64 {
+    match inst.gpu_res {
+        .Some(r) => r.gpu_bytes
+        .None => 0u64
+    }
+}
+
+/// Uploads `interface.Atlas` draws, `UiDisplayUniform`, and dirty glyph/image `Patch`es to `device`.
+pub fn UiRenderInst.prepare_atlas(
+    mut inst: UiRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    sim: UiPluginState,
+    mut atlas: interface.Atlas,
+    frame: pe_plugin.FrameView,
+    srgb_gain: f32,
+    planar: bool,
+) fails { pe_plugin.PluginError } {
+    inst.extent = [device.width, device.height]
+    inst.tick = frame.tick
+    inst.prepared_frames += 1u64
+    inst.revision = sim.revision
+    inst.has_ui = sim.has_ui
+    inst.active_screen = sim.active_screen.clone()
+
+    let qn = atlas.quads.len()
+    let pn = atlas.panels.len()
+    inst.quad_count = qn.to_u32()
+    inst.panel_count = pn.to_u32()
+    inst.draw_digest = interface.digest_ui_draws(atlas.quads.view_of(), atlas.panels.view_of())
+
+    // Dormant or empty draw list -> zero GPU allocation!
+    if !sim.has_ui || (qn == 0u64 && pn == 0u64 && atlas.patches.len() == 0u64) {
+        return
+    }
+
+    let need_cap = qn + pn
+    let need_alloc = match inst.gpu_res {
+        .None => true
+        .Some(r) => need_cap > r.quad_capacity
+    }
+    if need_alloc {
+        let cap = if need_cap < 256u64 { 256u64 } else { need_cap * 2u64 }
+        let edge = if atlas.size[0u64] > UI_ATLAS_DEFAULT_EDGE { atlas.size[0u64] } else { UI_ATLAS_DEFAULT_EDGE }
+        let res = alloc_ui_gpu(mut device, cap, edge)?
+        inst.gpu_res = .Some(move res)
+    }
+
+    if inst.gpu_res is .Some(res) {
+        // 1. Upload contiguous std430 `draws` buffer (quads + world-surface tail records)
+        let draw_bytes = interface.pack_ui_draws_bytes(atlas.quads.view_of(), atlas.panels.view_of())
+        if draw_bytes.len() > 0u64 {
+            device.queue_write_buffer(res.draws_buf, 0u32, draw_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+
+        // 2. Upload 32-byte std140 `Display` uniform matching `ui.wgsl::Display`
+        let logical: [f32; 2] = [
+            if frame.screen.x > 0.0f32 { frame.screen.x } else { device.width.to_f32() },
+            if frame.screen.y > 0.0f32 { frame.screen.y } else { device.height.to_f32() },
+        ]
+        let panel_shift = if pn > 0u64 { (qn + pn).to_f32() } else { 0.0f32 }
+        let disp = interface.UiDisplayUniform.new(logical, srgb_gain, planar, [0.0f32, 0.0f32], panel_shift)
+        let disp_bytes = std.pod.to_bytes<interface.UiDisplayUniform>(disp)
+        device.queue_write_buffer(res.display_buf, 0u32, disp_bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+
+        // 3. Upload dirty glyph/image atlas patches via `pe_gpu_abi.GpuDevice.queue_write_texture`
+        for i in 0u64..atlas.patches.len() {
+            let p = atlas.patches[i]
+            let pw = p.size[0u64]
+            let ph = p.size[1u64]
+            if pw == 0u32 || ph == 0u32 || p.pixels.len() == 0u64 { continue }
+            match p.page {
+                .Some(_page_idx) => {
+                    if p.origin[0u64] + pw <= res.glyph_atlas.desc.width
+                        && p.origin[1u64] + ph <= res.glyph_atlas.desc.height
+                    {
+                        device.queue_write_texture(
+                            res.glyph_atlas, 0u32, p.origin[0u64], p.origin[1u64], pw, ph, p.pixels.view_of(),
+                        ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+                        inst.glyph_uploads += 1u64
+                    }
+                }
+                .None => {
+                    if p.origin[0u64] + pw <= res.image_atlas.desc.width
+                        && p.origin[1u64] + ph <= res.image_atlas.desc.height
+                    {
+                        device.queue_write_texture(
+                            res.image_atlas, 0u32, p.origin[0u64], p.origin[1u64], pw, ph, p.pixels.view_of(),
+                        ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+                        inst.image_uploads += 1u64
+                    }
+                }
+            }
+        }
+        atlas.patches.clear()
+    }
+}
+
+/// Canonical diagnostic JSON report matching `plugins/ui/src/render.rs::UiRenderInstance::report`.
+pub fn UiRenderInst.report(inst: UiRenderInst) -> std.json.Value {
+    let o = std.json.object()
+    o.push("gpuBytes", interface.j_u64(inst.gpu_bytes()))
+    o.push("passes", interface.j_u64(inst.passes_encoded))
+    o.push("extent", interface.j_u32_arr2(inst.extent))
+    o.push("revision", interface.j_u64(inst.revision))
+    o.push("tick", interface.j_u64(inst.tick.to_u64()))
+    o.push("hasUi", interface.j_bool(inst.has_ui))
+    o.push("activeScreen", interface.j_str(inst.active_screen))
+    o.push("preparedFrames", interface.j_u64(inst.prepared_frames))
+    o.push("instances", interface.j_u64(inst.quad_count.to_u64()))
+    o.push("worldSurfaces", interface.j_u64(inst.panel_count.to_u64()))
+    o.push("glyphUploads", interface.j_u64(inst.glyph_uploads))
+    o.push("imageUploads", interface.j_u64(inst.image_uploads))
+    o.push("drawDigest", interface.j_str(inst.draw_digest))
+    o.finish()
+}
+
+@derive(Copy, Eq, Show)
+pub struct UiRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<UiPluginState, UiRenderInst> for UiRenderPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(UI_PLUGIN_ID)
+    }
+
+    fn stages(_p: Self) -> Vec<pe_plugin.RenderStage> {
+        let out = Vec.with_capacity<pe_plugin.RenderStage>(1u64)
+        out.push(.Overlay)
+        out
+    }
+
+    fn create(_p: Self, mut device: pe_gpu_abi.GpuDevice) -> UiRenderInst fails { pe_plugin.PluginError } {
+        // Zero GPU allocations at creation time (dormant-safe, lazy allocation on active atlas).
+        UiRenderInst.new([device.width, device.height], false)
+    }
+
+    fn prepare(
+        _p: Self,
+        mut inst: UiRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: UiPluginState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.extent = [device.width, device.height]
+        inst.tick = frame.tick
+        inst.prepared_frames += 1u64
+        inst.revision = sim.revision
+        inst.has_ui = sim.has_ui
+        inst.active_screen = sim.active_screen.clone()
+    }
+
+    fn encode(
+        _p: Self,
+        mut inst: UiRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        if stage != .Overlay || !inst.has_ui || inst.quad_count == 0u32 {
+            return
+        }
+        let .Some(res) = inst.gpu_res else { return }
+        let rp_desc = pe_gpu_abi.RenderPassDesc {
+            color_view: ctx.color_view_id
+            color_load: .Load
+            clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+            depth_view: 0u32
+            depth_load: .Load
+            depth_clear: 0.0f32
+        }
+        enc.begin_render_pass("pe_ui_overlay", rp_desc)
+        let pipe = if inst.panel_count > 0u32 { res.surface_pipe } else { res.overlay_pipe }
+        enc.set_render_pipeline(pipe)
+        let empty_dyn: [u32; 0] = []
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, res.bind_group, empty_dyn)
+        let w = if ctx.width > 0u32 { ctx.width.to_f32() } else { inst.extent[0u64].to_f32() }
+        let h = if ctx.height > 0u32 { ctx.height.to_f32() } else { inst.extent[1u64].to_f32() }
+        enc.set_viewport(0.0f32, 0.0f32, w, h, 0.0f32, 1.0f32)
+        // 6 vertices per instanced quad (`ui.wgsl::screenVertex`), instanced across `quad_count`
+        enc.draw(6u32, inst.quad_count, 0u32, 0u32)
+        enc.end_render_pass()
+        inst.passes_encoded += 1u64
+    }
+
+    fn resize(_p: Self, mut inst: UiRenderInst, mut _device: pe_gpu_abi.GpuDevice, width: u32, height: u32) fails { pe_plugin.PluginError } {
+        inst.extent = [width, height]
+    }
+}

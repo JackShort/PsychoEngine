@@ -1,0 +1,825 @@
+/// Simulation runtime for `pe-navigation`:
+/// - `WalkabilityGrid` (CSR multi-floor height grid + `is_walkable` + stair-following `follow`)
+/// - `NavSolid` analytical live/static blocker volume
+/// - `NavPluginState` implementing `pe_plugin.PluginState` (canonical `PENV` v1 binary
+///   snapshot/restore/BLAKE3 digest) AND `pe_plugin.NavProvider` (`is_walkable`, `floor`)
+/// - `NavigationSimPlugin` implementing `pe_plugin.SimPlugin<NavPluginState>` with compiler-checked
+///   `@world_coord` floating-origin `shift_frame(delta)`, `carry`, and zero-cost dormancy!
+/// 1:1 port of `plugins/navigation/src/sim.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+// ============================================================================
+// Compact Multi-Floor Walkability Grid (`sim.rs::WalkabilityGrid`)
+// ============================================================================
+
+@derive(Eq)
+pub struct WalkabilityGrid {
+    pub width: u32
+    pub height: u32
+    pub bounds: [f32; 4]
+    pub spacing: [f32; 2]
+    pub cells: Vec<u8>
+    pub has_heights: bool
+    pub height_offsets: Vec<u32>
+    pub heights_mm: Vec<i32>
+}
+
+pub fn WalkabilityGrid.clone_grid(g: WalkabilityGrid) -> WalkabilityGrid {
+    let cells = Vec.with_capacity<u8>(g.cells.len())
+    for i in 0u64..g.cells.len() { cells.push(g.cells[i]) }
+    let offs = Vec.with_capacity<u32>(g.height_offsets.len())
+    for i in 0u64..g.height_offsets.len() { offs.push(g.height_offsets[i]) }
+    let mm = Vec.with_capacity<i32>(g.heights_mm.len())
+    for i in 0u64..g.heights_mm.len() { mm.push(g.heights_mm[i]) }
+    WalkabilityGrid {
+        width: g.width, height: g.height, bounds: g.bounds, spacing: g.spacing,
+        cells: move cells, has_heights: g.has_heights, height_offsets: move offs, heights_mm: move mm,
+    }
+}
+
+@deterministic
+pub fn WalkabilityGrid.from_mesh(mesh: NavMesh, terrain: NavTerrain, physics: NavPhysics, profile: str) -> WalkabilityGrid fails { NavError } {
+    let preview = Preview {
+        profile: profile.clone()
+        actor: .None
+        from: .None
+        to: .None
+        budget: .None
+        ceiling: .None
+        every_point: true
+    }
+    let report = mesh.overlay(terrain, physics, preview)?
+    let w = report.width.to_u64()
+    let h = report.height.to_u64()
+    let count = w * h
+    let cells = Vec.filled<u8>(count, 0u8)
+    for r in 0u64..h {
+        if r < report.walkable_rows.len() {
+            let rb: [u8] = report.walkable_rows[r]
+            let cols = if rb.len() < w { rb.len() } else { w }
+            for c in 0u64..cols {
+                if rb[c] == 49u8 { cells[r * w + c] = 1u8 } // '1'
+            }
+        }
+    }
+    let has_heights = report.walkable == report.clear_points.len()
+    let height_offsets = Vec.new<u32>()
+    let heights_mm = Vec.new<i32>()
+    if has_heights {
+        let per_col = Vec.with_capacity<Vec<i32>>(count)
+        for _ in 0u64..count { per_col.push(Vec.new<i32>()) }
+        let min_x = report.bounds[0u64]
+        let min_z = report.bounds[1u64]
+        let max_x = report.bounds[2u64]
+        let max_z = report.bounds[3u64]
+        for i in 0u64..report.clear_points.len() {
+            let at = report.clear_points[i]
+            if at[0u64] < min_x || at[0u64] > max_x || at[2u64] < min_z || at[2u64] > max_z { continue }
+            let c_raw = ((at[0u64] - min_x) / report.spacing[0u64]).to_u64()
+            let r_raw = ((at[2u64] - min_z) / report.spacing[1u64]).to_u64()
+            let col = if c_raw >= w { w - 1u64 } else { c_raw }
+            let row = if r_raw >= h { h - 1u64 } else { r_raw }
+            per_col[row * w + col].push(round_f32_ties_away(at[1u64] * 1000.0f32).to_i32())
+        }
+        height_offsets.push(0u32)
+        for i in 0u64..count {
+            let sp = per_col[i]
+            // Sort & dedup
+            for a in 1u64..sp.len() {
+                let j = a
+                while j > 0u64 && sp[j] < sp[j - 1u64] { sp.swap(j, j - 1u64); j -= 1u64 }
+            }
+            for a in 0u64..sp.len() {
+                if a == 0u64 || sp[a] != sp[a - 1u64] { heights_mm.push(sp[a]) }
+            }
+            height_offsets.push(heights_mm.len().to_u32())
+        }
+    }
+    WalkabilityGrid {
+        width: report.width, height: report.height, bounds: report.bounds, spacing: report.spacing,
+        cells: move cells, has_heights, height_offsets: move height_offsets, heights_mm: move heights_mm,
+    }
+}
+
+@deterministic
+priv fn WalkabilityGrid.col_index(g: WalkabilityGrid, x: f32, z: f32) -> Option<u64> {
+    if g.width == 0u32 || g.height == 0u32 || g.cells.is_empty() { return .None }
+    let min_x = g.bounds[0u64]
+    let min_z = g.bounds[1u64]
+    let max_x = g.bounds[2u64]
+    let max_z = g.bounds[3u64]
+    if x < min_x || x > max_x || z < min_z || z > max_z { return .None }
+    let w = g.width.to_u64()
+    let h = g.height.to_u64()
+    let c_raw = ((x - min_x) / g.spacing[0u64]).to_u64()
+    let r_raw = ((z - min_z) / g.spacing[1u64]).to_u64()
+    let col = if c_raw >= w { w - 1u64 } else { c_raw }
+    let row = if r_raw >= h { h - 1u64 } else { r_raw }
+    .Some(row * w + col)
+}
+
+@deterministic
+pub fn WalkabilityGrid.is_walkable(g: WalkabilityGrid, point: pe_math.Vec3, height_tolerance: f32) -> bool {
+    if !point.is_finite() { return false }
+    let .Some(idx) = g.col_index(point.x, point.z) else { return false }
+    if idx >= g.cells.len() || g.cells[idx] == 0u8 { return false }
+    if !g.has_heights { return true }
+    if idx + 1u64 >= g.height_offsets.len() { return false }
+    let st = g.height_offsets[idx].to_u64()
+    let en = g.height_offsets[idx + 1u64].to_u64()
+    for k in st..en {
+        if std.f32.abs(point.y - g.heights_mm[k].to_f32() * 0.001f32) <= height_tolerance {
+            return true
+        }
+    }
+    false
+}
+
+/// Follows floor elevation from `from` to `to` across stacked decks/stairs (`sim.rs::WalkabilityGrid::follow`).
+@deterministic
+pub fn WalkabilityGrid.follow(g: WalkabilityGrid, from: pe_math.Vec3, to: pe_math.Vec3, height_tolerance: f32) -> Option<f32> {
+    if !g.has_heights || !from.is_finite() || !to.is_finite() { return .None }
+    let way = to.sub(from)
+    let cell = pe_math.f32_max(pe_math.f32_min(g.spacing[0u64], g.spacing[1u64]), 0.05f32)
+    let hlen = std.f32.sqrt(way.x * way.x + way.z * way.z)
+    let steps = pe_math.f32_clamp(std.f32.ceil(hlen / cell), 1.0f32, 64.0f32).to_u32()
+    let floor: Option<f32> = .None
+    for i in 0u32..=steps {
+        let p = from.add(way.scale(i.to_f32() / steps.to_f32()))
+        let y = match floor { .Some(fy) => fy, .None => from.y }
+        if g.col_index(p.x, p.z) is .Some(idx) && idx + 1u64 < g.height_offsets.len() {
+            let st = g.height_offsets[idx].to_u64()
+            let en = g.height_offsets[idx + 1u64].to_u64()
+            let best_h = 0.0f32
+            let best_d = 0.0f32
+            let found = false
+            for k in st..en {
+                let h = g.heights_mm[k].to_f32() * 0.001f32
+                let d = std.f32.abs(h - y)
+                if d <= height_tolerance && (!found || total_cmp_f32(d, best_d) is .Less) {
+                    found = true
+                    best_h = h
+                    best_d = d
+                }
+            }
+            if found { floor = .Some(best_h) }
+        }
+    }
+    floor
+}
+
+@deterministic
+pub fn WalkabilityGrid.walkable_columns(g: WalkabilityGrid) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..g.cells.len() {
+        if g.cells[i] != 0u8 { n += 1u64 }
+    }
+    n
+}
+
+// ============================================================================
+// Analytical Solid Blocker (`sim.rs::NavSolid`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct NavSolid {
+    pub id: str
+    /// `0` = vertical cylinder / XZ disc, `1` = world AABB, `2` = sphere.
+    pub kind: u8
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub radius: f32
+    pub enabled: bool
+}
+
+pub fn NavSolid.clone_solid(s: NavSolid) -> NavSolid {
+    NavSolid {
+        id: s.id.clone(), kind: s.kind, center: s.center,
+        half_extents: s.half_extents, radius: s.radius, enabled: s.enabled,
+    }
+}
+
+@deterministic
+pub fn NavSolid.from_shape(id: str, shape: NavShape, translation: [f32; 3], rotation: [f32; 4], enabled: bool) -> NavSolid {
+    let q = safe_quat(rotation)
+    match shape {
+        .Sphere { radius } => NavSolid { id: id.clone(), kind: 2u8, center: translation, half_extents: [radius, radius, radius], radius, enabled }
+        .Box { half_extents } => {
+            let ax = q.mul_vec3(pe_math.Vec3.unit_x()).scale(half_extents[0u64])
+            let ay = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_extents[1u64])
+            let az = q.mul_vec3(pe_math.Vec3.unit_z()).scale(half_extents[2u64])
+            let ext: [f32; 3] = [
+                std.f32.abs(ax.x) + std.f32.abs(ay.x) + std.f32.abs(az.x),
+                std.f32.abs(ax.y) + std.f32.abs(ay.y) + std.f32.abs(az.y),
+                std.f32.abs(ax.z) + std.f32.abs(ay.z) + std.f32.abs(az.z),
+            ]
+            NavSolid { id: id.clone(), kind: 1u8, center: translation, half_extents: ext, radius: 0.0f32, enabled }
+        }
+        .Capsule { radius, half_height } => {
+            let axis = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_height)
+            if std.f32.abs(axis.x) + std.f32.abs(axis.z) <= 1.0e-3f32 {
+                NavSolid { id: id.clone(), kind: 0u8, center: translation, half_extents: [radius, std.f32.abs(axis.y) + radius, radius], radius, enabled }
+            } else {
+                NavSolid { id: id.clone(), kind: 1u8, center: translation, half_extents: [std.f32.abs(axis.x) + radius, std.f32.abs(axis.y) + radius, std.f32.abs(axis.z) + radius], radius, enabled }
+            }
+        }
+        _ => {
+            let (lo, hi) = shape_world_aabb(shape, translation, rotation)
+            let c: [f32; 3] = [(lo[0u64] + hi[0u64]) * 0.5f32, (lo[1u64] + hi[1u64]) * 0.5f32, (lo[2u64] + hi[2u64]) * 0.5f32]
+            let e: [f32; 3] = [(hi[0u64] - lo[0u64]) * 0.5f32, (hi[1u64] - lo[1u64]) * 0.5f32, (hi[2u64] - lo[2u64]) * 0.5f32]
+            NavSolid { id: id.clone(), kind: 1u8, center: c, half_extents: e, radius: 0.0f32, enabled }
+        }
+    }
+}
+
+@deterministic
+pub fn NavSolid.contains_foot(s: NavSolid, point: pe_math.Vec3, agent_radius: f32, agent_height: f32) -> bool {
+    if !s.enabled { return false }
+    let foot_lo = point.y + 0.05f32
+    let foot_hi = point.y + agent_height
+    if s.kind == 0u8 {
+        if s.half_extents[1u64] > 0.0f32 {
+            let y_lo = s.center[1u64] - s.half_extents[1u64]
+            let y_hi = s.center[1u64] + s.half_extents[1u64]
+            if foot_hi <= y_lo || foot_lo >= y_hi { return false }
+        }
+        let dx = point.x - s.center[0u64]
+        let dz = point.z - s.center[2u64]
+        let lim = s.radius + agent_radius
+        dx * dx + dz * dz < lim * lim
+    } else if s.kind == 2u8 {
+        let cy = pe_math.f32_clamp(s.center[1u64], foot_lo, foot_hi)
+        let dx = point.x - s.center[0u64]
+        let dy = cy - s.center[1u64]
+        let dz = point.z - s.center[2u64]
+        let lim = s.radius + agent_radius
+        dx * dx + dy * dy + dz * dz < lim * lim
+    } else {
+        let y_lo = s.center[1u64] - s.half_extents[1u64]
+        let y_hi = s.center[1u64] + s.half_extents[1u64]
+        if foot_hi <= y_lo || foot_lo >= y_hi { return false }
+        std.f32.abs(point.x - s.center[0u64]) < s.half_extents[0u64] + agent_radius
+            && std.f32.abs(point.z - s.center[2u64]) < s.half_extents[2u64] + agent_radius
+    }
+}
+
+// ============================================================================
+// Runtime State (`NavPluginState`: `PluginState` + `NavProvider`)
+// ============================================================================
+
+/// Activation inputs for zero-cost dormancy check (`NavigationPlugin::is_active`).
+@derive(Copy, Eq, Show)
+pub struct NavActivation {
+    pub has_plugin_config: bool
+    pub explicitly_disabled: bool
+    pub has_play_navigation: bool
+}
+
+/// Zero-cost dormancy predicate matching `NavigationPlugin::is_active` (`sim.rs`).
+@deterministic
+pub fn nav_is_active(a: NavActivation) -> bool {
+    if a.explicitly_disabled { return false }
+    a.has_plugin_config || a.has_play_navigation
+}
+
+@derive(Eq)
+pub struct NavPluginState {
+    pub tick: u32
+    pub seed: u32
+    pub config: NavConfig
+    pub bounds: [f32; 4]
+    pub water_y: f32
+    pub max_slope_cos: f32
+    pub wade_depth: f32
+    pub height_tolerance: f32
+    pub agent_radius: f32
+    pub agent_height: f32
+    pub mesh_revision: Option<str>
+    pub grid: Option<WalkabilityGrid>
+    pub solids: Vec<NavSolid>
+    pub blocker_ids: Vec<str>
+    pub live_blockers: Vec<NavSolid>
+    pub terrain: NavTerrain
+    pub frame: [f32; 3]
+    /// Compiler-checked `@world_coord` floating-origin coordinate anchor.
+    pub anchor: NavWorldAnchor
+}
+
+pub fn NavPluginState.default() -> NavPluginState {
+    NavPluginState {
+        tick: 0u32, seed: 0u32, config: NavConfig.default(), bounds: DEFAULT_BOUNDS,
+        water_y: -0.6f32, max_slope_cos: slope_cos(DEFAULT_MAX_SLOPE_DEGREES),
+        wade_depth: 0.35f32, height_tolerance: DEFAULT_HEIGHT_TOLERANCE,
+        agent_radius: DEFAULT_AGENT_RADIUS, agent_height: DEFAULT_AGENT_HEIGHT,
+        mesh_revision: .None, grid: .None,
+        solids: Vec.new<NavSolid>(), blocker_ids: Vec.new<str>(), live_blockers: Vec.new<NavSolid>(),
+        terrain: NavTerrain.default(), frame: [0.0f32, 0.0f32, 0.0f32],
+        anchor: NavWorldAnchor.zero(),
+    }
+}
+
+pub fn NavPluginState.clone_state(s: NavPluginState) -> NavPluginState {
+    let solids = Vec.with_capacity<NavSolid>(s.solids.len())
+    for i in 0u64..s.solids.len() { solids.push(s.solids[i].clone_solid()) }
+    let bids = Vec.with_capacity<str>(s.blocker_ids.len())
+    for i in 0u64..s.blocker_ids.len() { bids.push(s.blocker_ids[i].clone()) }
+    let lbs = Vec.with_capacity<NavSolid>(s.live_blockers.len())
+    for i in 0u64..s.live_blockers.len() { lbs.push(s.live_blockers[i].clone_solid()) }
+    let anchor_lbs = Vec.with_capacity<std.WorldPos>(s.anchor.live_blocker_centers.len())
+    for i in 0u64..s.anchor.live_blocker_centers.len() { anchor_lbs.push(s.anchor.live_blocker_centers[i]) }
+    let anchor_ft = Vec.with_capacity<std.WorldPos>(s.anchor.follower_targets.len())
+    for i in 0u64..s.anchor.follower_targets.len() { anchor_ft.push(s.anchor.follower_targets[i]) }
+    NavPluginState {
+        tick: s.tick, seed: s.seed, config: s.config.clone_cfg(), bounds: s.bounds,
+        water_y: s.water_y, max_slope_cos: s.max_slope_cos, wade_depth: s.wade_depth,
+        height_tolerance: s.height_tolerance, agent_radius: s.agent_radius, agent_height: s.agent_height,
+        mesh_revision: match s.mesh_revision { .Some(r) => .Some(r.clone()), .None => .None },
+        grid: match s.grid { .Some(g) => .Some(g.clone_grid()), .None => .None },
+        solids: move solids, blocker_ids: move bids, live_blockers: move lbs,
+        terrain: s.terrain.clone_terrain(), frame: s.frame,
+        anchor: NavWorldAnchor { frame: s.anchor.frame, live_blocker_centers: move anchor_lbs, follower_targets: move anchor_ft },
+    }
+}
+
+@deterministic
+priv fn NavPluginState.sync_anchor(mut s: NavPluginState) {
+    s.anchor.frame = std.WorldPos.new(s.frame[0u64].to_f64(), s.frame[1u64].to_f64(), s.frame[2u64].to_f64())
+    s.anchor.live_blocker_centers.clear()
+    for i in 0u64..s.live_blockers.len() {
+        let c = s.live_blockers[i].center
+        s.anchor.live_blocker_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+    }
+}
+
+/// Initializes deterministic `NavPluginState` from a terrain, optional `WalkConfig`, physics world, and seed.
+@deterministic
+pub fn NavPluginState.from_scene(
+    terrain: NavTerrain,
+    water_y: f32,
+    walk_cfg: Option<WalkConfig>,
+    physics: NavPhysics,
+    config: NavConfig,
+    seed: u32,
+    baked: Option<NavMesh>,
+) -> NavPluginState fails { NavError } {
+    config.validate()?
+    let bounds = match config.bounds {
+        .Some(b) => b
+        .None => match walk_cfg { .Some(wc) => wc.bounds, .None => DEFAULT_BOUNDS }
+    }
+    for i in 0u64..4u64 { bounds[i] = canon_f32(bounds[i]) }
+    let max_slope_deg = config.max_slope_degrees
+    let wade_depth = match config.wade_depth { .Some(w) => w, .None => terrain.wade_depth }
+    let agent_radius = DEFAULT_AGENT_RADIUS
+    let agent_height = DEFAULT_AGENT_HEIGHT
+    let mesh_revision: Option<str> = .None
+    let grid: Option<WalkabilityGrid> = .None
+    let solids = Vec.new<NavSolid>()
+    let blocker_ids = Vec.new<str>()
+    let live_blockers = Vec.new<NavSolid>()
+
+    if walk_cfg is .Some(cfg) {
+        let prof_name = if cfg.profiles.contains(config.profile) {
+            config.profile.clone()
+        } else {
+            let .Some(first_k) = cfg.profiles.key_at(0u64) else { fail nav_err("play.navigation requires at least one profile") }
+            first_k.to_owned()
+        }
+        let .Some(profile) = cfg.profiles.get_view(prof_name) else { fail nav_err("missing profile") }
+        max_slope_deg = profile.max_slope_degrees
+        wade_depth = match config.wade_depth {
+            .Some(w) => w
+            .None => match profile.wade_depth { .Some(pw) => pw, .None => terrain.wade_depth }
+        }
+        agent_radius = profile.radius
+        agent_height = profile.height
+        let bset = pe_codec.SortedMap.new<bool>()
+        for i in 0u64..cfg.blockers.len() { let _ = bset.insert(cfg.blockers[i].clone(), true) }
+        for i in 0u64..cfg.links.len() {
+            if cfg.links[i].kind is .Door {
+                if cfg.links[i].body is .Some(bid) { let _ = bset.insert(bid.clone(), true) }
+            }
+        }
+        blocker_ids = bset.keys_cloned()
+        let mesh = match baked {
+            .Some(bm) => bm
+            .None => NavMesh.bake(cfg, terrain, water_y, physics)?
+        }
+        mesh_revision = .Some(mesh.revision.clone())
+        grid = .Some(WalkabilityGrid.from_mesh(mesh, terrain, physics, prof_name)?)
+        for i in 0u64..blocker_ids.len() {
+            let bid = blocker_ids[i]
+            if physics.body_view(bid) is .Some(e) {
+                live_blockers.push(NavSolid.from_shape(bid.clone(), e.body.shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
+            }
+        }
+    } else {
+        for i in 0u64..physics.entries.len() {
+            if physics.entries.val_at_view(i) is .Some(e) {
+                if (e.body.kind is .Static) && !e.body.sensor && e.pose.enabled {
+                    solids.push(NavSolid.from_shape("body:${e.id}", e.body.shape, e.pose.translation, e.pose.rotation, true))
+                }
+            }
+        }
+    }
+    let st = NavPluginState {
+        tick: 0u32, seed, config: config.clone_cfg(), bounds,
+        water_y: canon_f32(water_y),
+        max_slope_cos: canon_f32(slope_cos(max_slope_deg)),
+        wade_depth: canon_f32(wade_depth),
+        height_tolerance: canon_f32(config.height_tolerance),
+        agent_radius: canon_f32(agent_radius),
+        agent_height: canon_f32(agent_height),
+        mesh_revision: move mesh_revision, grid: move grid,
+        solids: move solids, blocker_ids: move blocker_ids, live_blockers: move live_blockers,
+        terrain: terrain.clone_terrain(), frame: [0.0f32, 0.0f32, 0.0f32],
+        anchor: NavWorldAnchor.zero(),
+    }
+    st.sync_anchor()
+    st
+}
+
+@deterministic
+pub fn NavPluginState.sync_live_blockers(mut s: NavPluginState, physics: NavPhysics) {
+    if s.blocker_ids.is_empty() { return }
+    s.live_blockers.clear()
+    for i in 0u64..s.blocker_ids.len() {
+        let bid = s.blocker_ids[i]
+        if physics.body_view(bid) is .Some(e) {
+            s.live_blockers.push(NavSolid.from_shape(bid.clone(), e.body.shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
+        }
+    }
+    s.sync_anchor()
+}
+
+/// Cross-domain `pe_plugin.NavProvider` implementation (`sim.rs`).
+impl pe_plugin.NavProvider for NavPluginState {
+    fn is_walkable(n: NavPluginState, point: pe_math.Vec3) -> bool {
+        if !n.config.enabled || !point.is_finite() { return false }
+        for i in 0u64..n.live_blockers.len() {
+            if n.live_blockers[i].contains_foot(point, n.agent_radius, n.agent_height) { return false }
+        }
+        let local = point.sub(pe_math.Vec3.from_array(n.frame))
+        if local.x < n.bounds[0u64] || local.x > n.bounds[2u64] || local.z < n.bounds[1u64] || local.z > n.bounds[3u64] {
+            return false
+        }
+        if n.grid is .Some(g) {
+            return g.is_walkable(local, n.height_tolerance)
+        }
+        for i in 0u64..n.solids.len() {
+            if n.solids[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
+        }
+        if n.terrain.form is .Void { return false }
+        if n.terrain.hole(local.x, local.z) || !n.terrain.walkable(local.x, local.z) { return false }
+        let floor_y = n.terrain.height(local.x, local.z)
+        if std.f32.abs(local.y - floor_y) > n.height_tolerance { return false }
+        if n.terrain.normal(local.x, local.z).y + 1.0e-4f32 < n.max_slope_cos { return false }
+        if n.terrain.water_at(local.x, local.z) && n.water_y - floor_y > n.wade_depth + 1.0e-4f32 {
+            return false
+        }
+        true
+    }
+
+    fn floor(n: NavPluginState, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        let frame = pe_math.Vec3.from_array(n.frame)
+        let y = match n.grid {
+            .Some(g) => match g.follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
+                .Some(fy) => {
+                    let wy = fy + frame.y
+                    if std.f32.abs(wy - to.y) > n.height_tolerance { wy } else { to.y }
+                }
+                .None => to.y
+            }
+            .None => to.y
+        }
+        if pe_plugin.NavProvider.is_walkable(n, pe_math.Vec3.new(to.x, y, to.z)) { .Some(y) } else { .None }
+    }
+}
+
+// ============================================================================
+// Canonical Binary `PENV` v1 Snapshot / Restore (`pe_plugin.PluginState`)
+// ============================================================================
+
+priv fn bin_push_str(mut b: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw)
+}
+
+priv fn bin_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(canon_f32(v)))
+}
+
+priv fn bin_push_solid(mut b: std.bytes.Bytes, s: NavSolid) {
+    bin_push_str(mut b, s.id)
+    b.push_byte(s.kind)
+    for i in 0u64..3u64 { bin_push_f32(mut b, s.center[i]) }
+    for i in 0u64..3u64 { bin_push_f32(mut b, s.half_extents[i]) }
+    bin_push_f32(mut b, s.radius)
+    b.push_byte(if s.enabled { 1u8 } else { 0u8 })
+}
+
+@derive(Copy)
+priv struct PenvReader {
+    pos: u64
+}
+
+priv fn PenvReader.u8(mut r: PenvReader, data: [u8]) -> u8 fails { pe_plugin.PluginError } {
+    if r.pos >= data.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PENV snapshot" } }
+    let v = data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn PenvReader.bool(mut r: PenvReader, data: [u8]) -> bool fails { pe_plugin.PluginError } {
+    let b = r.u8(data)?
+    if b == 0u8 { false } else if b == 1u8 { true } else {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "invalid boolean byte in PENV snapshot" }
+    }
+}
+
+priv fn PenvReader.u32(mut r: PenvReader, data: [u8]) -> u32 fails { pe_plugin.PluginError } {
+    if r.pos + 4u64 > data.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PENV snapshot" } }
+    let v = data[r.pos].to_u32()
+        | (data[r.pos + 1u64].to_u32() << 8u32)
+        | (data[r.pos + 2u64].to_u32() << 16u32)
+        | (data[r.pos + 3u64].to_u32() << 24u32)
+    r.pos += 4u64
+    v
+}
+
+priv fn PenvReader.f32(mut r: PenvReader, data: [u8]) -> f32 fails { pe_plugin.PluginError } {
+    let v = std.f32.from_bits(r.u32(data)?)
+    if !std.f32.is_finite(v) { fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite float in PENV snapshot" } }
+    canon_f32(v)
+}
+
+priv fn PenvReader.bytes_vec(mut r: PenvReader, data: [u8]) -> Vec<u8> fails { pe_plugin.PluginError } {
+    let n = r.u32(data)?.to_u64()
+    if r.pos + n > data.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PENV byte slice" } }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { out.push(data[r.pos + i]) }
+    r.pos += n
+    out
+}
+
+priv fn PenvReader.string(mut r: PenvReader, data: [u8]) -> str fails { pe_plugin.PluginError } {
+    let n = r.u32(data)?.to_u64()
+    if r.pos + n > data.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PENV string" } }
+    let s = std.text.from_utf8_lossy(data[r.pos..(r.pos + n)])
+    r.pos += n
+    s
+}
+
+priv fn PenvReader.solid(mut r: PenvReader, data: [u8]) -> NavSolid fails { pe_plugin.PluginError } {
+    let id = r.string(data)?
+    let kind = r.u8(data)?
+    let center: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    let half_extents: [f32; 3] = [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+    let radius = r.f32(data)?
+    let enabled = r.bool(data)?
+    NavSolid { id, kind, center, half_extents, radius, enabled }
+}
+
+/// Canonical `pe_plugin.PluginState` (`PENV` v1 binary snapshot, restore, and BLAKE3 digest).
+impl pe_plugin.PluginState for NavPluginState {
+    fn snapshot(s: NavPluginState) -> Vec<u8> {
+        let b = std.bytes.Bytes.with_capacity(512u64)
+        b.push_u32_le(SNAPSHOT_MAGIC)
+        b.push_u32_le(SNAPSHOT_VERSION)
+        b.push_u32_le(s.tick)
+        b.push_u32_le(s.seed)
+
+        // NavConfig
+        b.push_byte(if s.config.enabled { 1u8 } else { 0u8 })
+        match s.config.bounds {
+            .Some(cb) => {
+                b.push_byte(1u8)
+                for i in 0u64..4u64 { bin_push_f32(mut b, cb[i]) }
+            }
+            .None => b.push_byte(0u8)
+        }
+        bin_push_f32(mut b, s.config.cell)
+        bin_push_str(mut b, s.config.profile)
+        bin_push_f32(mut b, s.config.max_slope_degrees)
+        match s.config.wade_depth {
+            .Some(wd) => { b.push_byte(1u8); bin_push_f32(mut b, wd) }
+            .None => b.push_byte(0u8)
+        }
+        bin_push_f32(mut b, s.config.height_tolerance)
+
+        // Effective runtime parameters
+        for i in 0u64..4u64 { bin_push_f32(mut b, s.bounds[i]) }
+        bin_push_f32(mut b, s.water_y)
+        bin_push_f32(mut b, s.max_slope_cos)
+        bin_push_f32(mut b, s.wade_depth)
+        bin_push_f32(mut b, s.height_tolerance)
+        bin_push_f32(mut b, s.agent_radius)
+        bin_push_f32(mut b, s.agent_height)
+        match s.mesh_revision {
+            .Some(rev) => { b.push_byte(1u8); bin_push_str(mut b, rev) }
+            .None => b.push_byte(0u8)
+        }
+
+        // Optional WalkabilityGrid
+        match s.grid {
+            .Some(g) => {
+                b.push_byte(1u8)
+                b.push_u32_le(g.width)
+                b.push_u32_le(g.height)
+                for i in 0u64..4u64 { bin_push_f32(mut b, g.bounds[i]) }
+                for i in 0u64..2u64 { bin_push_f32(mut b, g.spacing[i]) }
+                b.push_u32_le(g.cells.len().to_u32())
+                b.push_bytes(g.cells.view_of())
+                b.push_byte(if g.has_heights { 1u8 } else { 0u8 })
+                b.push_u32_le(g.height_offsets.len().to_u32())
+                for i in 0u64..g.height_offsets.len() { b.push_u32_le(g.height_offsets[i]) }
+                b.push_u32_le(g.heights_mm.len().to_u32())
+                for i in 0u64..g.heights_mm.len() { b.push_u32_le(g.heights_mm[i].to_u32()) }
+            }
+            .None => b.push_byte(0u8)
+        }
+
+        // Static solids
+        b.push_u32_le(s.solids.len().to_u32())
+        for i in 0u64..s.solids.len() { bin_push_solid(mut b, s.solids[i]) }
+
+        // Blocker IDs & live blockers
+        b.push_u32_le(s.blocker_ids.len().to_u32())
+        for i in 0u64..s.blocker_ids.len() { bin_push_str(mut b, s.blocker_ids[i]) }
+        b.push_u32_le(s.live_blockers.len().to_u32())
+        for i in 0u64..s.live_blockers.len() { bin_push_solid(mut b, s.live_blockers[i]) }
+
+        // Terrain JSON bytes
+        bin_push_str(mut b, s.terrain.to_json_str())
+
+        // Non-zero floating-origin frame
+        if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 {
+            for i in 0u64..3u64 { bin_push_f32(mut b, s.frame[i]) }
+        }
+        std.bytes.Bytes.into_vec(move b)
+    }
+
+    fn restore(mut s: NavPluginState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let r = PenvReader { pos: 0u64 }
+        let magic = r.u32(bytes)?
+        if magic != SNAPSHOT_MAGIC { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PENV snapshot magic" } }
+        let ver = r.u32(bytes)?
+        if ver != SNAPSHOT_VERSION { fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PENV snapshot version" } }
+        let tick = r.u32(bytes)?
+        let seed = r.u32(bytes)?
+
+        let enabled = r.bool(bytes)?
+        let cfg_bounds: Option<[f32; 4]> = if r.bool(bytes)? {
+            .Some([r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?])
+        } else { .None }
+        let cell = r.f32(bytes)?
+        let profile = r.string(bytes)?
+        let max_slope_degrees = r.f32(bytes)?
+        let cfg_wade: Option<f32> = if r.bool(bytes)? { .Some(r.f32(bytes)?) } else { .None }
+        let cfg_htol = r.f32(bytes)?
+        let config = NavConfig {
+            enabled, bounds: cfg_bounds, cell, profile, max_slope_degrees,
+            wade_depth: cfg_wade, height_tolerance: cfg_htol,
+        }
+        if (try config.validate()).is_err() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid NavConfig in PENV snapshot" }
+        }
+
+        let bounds: [f32; 4] = [r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?]
+        let water_y = r.f32(bytes)?
+        let max_slope_cos = r.f32(bytes)?
+        let wade_depth = r.f32(bytes)?
+        let height_tolerance = r.f32(bytes)?
+        let agent_radius = r.f32(bytes)?
+        let agent_height = r.f32(bytes)?
+        let mesh_revision: Option<str> = if r.bool(bytes)? { .Some(r.string(bytes)?) } else { .None }
+
+        let grid: Option<WalkabilityGrid> = if r.bool(bytes)? {
+            let width = r.u32(bytes)?
+            let height = r.u32(bytes)?
+            let g_bounds: [f32; 4] = [r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?]
+            let spacing: [f32; 2] = [r.f32(bytes)?, r.f32(bytes)?]
+            let cells = r.bytes_vec(bytes)?
+            let expected = width.to_u64() * height.to_u64()
+            if cells.len() != expected {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "PENV walkability grid cell length mismatch" }
+            }
+            let has_heights = r.bool(bytes)?
+            let off_len = r.u32(bytes)?.to_u64()
+            if has_heights && off_len != expected + 1u64 {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "PENV height_offsets length mismatch" }
+            }
+            let height_offsets = Vec.with_capacity<u32>(off_len)
+            for _ in 0u64..off_len { height_offsets.push(r.u32(bytes)?) }
+            let mm_len = r.u32(bytes)?.to_u64()
+            let heights_mm = Vec.with_capacity<i32>(mm_len)
+            for _ in 0u64..mm_len { heights_mm.push(r.u32(bytes)?.to_i32()) }
+            if has_heights {
+                let prev: u32 = 0u32
+                for i in 0u64..height_offsets.len() {
+                    let off = height_offsets[i]
+                    if off < prev || off.to_u64() > heights_mm.len() {
+                        fail pe_plugin.PluginError.RestoreFailed { reason: "PENV height_offsets out of bounds" }
+                    }
+                    prev = off
+                }
+            }
+            .Some(WalkabilityGrid {
+                width, height, bounds: g_bounds, spacing, cells: move cells,
+                has_heights, height_offsets: move height_offsets, heights_mm: move heights_mm,
+            })
+        } else { .None }
+
+        let n_solids = r.u32(bytes)?.to_u64()
+        let solids = Vec.with_capacity<NavSolid>(n_solids)
+        for _ in 0u64..n_solids { solids.push(r.solid(bytes)?) }
+
+        let n_bids = r.u32(bytes)?.to_u64()
+        let blocker_ids = Vec.with_capacity<str>(n_bids)
+        for _ in 0u64..n_bids { blocker_ids.push(r.string(bytes)?) }
+
+        let n_lbs = r.u32(bytes)?.to_u64()
+        let live_blockers = Vec.with_capacity<NavSolid>(n_lbs)
+        for _ in 0u64..n_lbs { live_blockers.push(r.solid(bytes)?) }
+
+        let t_str = r.string(bytes)?
+        let terrain = NavTerrain.from_json_str(t_str) catch {
+            NavError { .. } => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid terrain in PENV snapshot" }
+        }
+        let frame: [f32; 3] = if r.pos < bytes.len() {
+            [r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?]
+        } else {
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+        if r.pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PENV snapshot" }
+        }
+        s = NavPluginState {
+            tick, seed, config: move config, bounds, water_y, max_slope_cos, wade_depth,
+            height_tolerance, agent_radius, agent_height, mesh_revision: move mesh_revision,
+            grid: move grid, solids: move solids, blocker_ids: move blocker_ids,
+            live_blockers: move live_blockers, terrain: move terrain, frame,
+            anchor: NavWorldAnchor.zero(),
+        }
+        s.sync_anchor()
+    }
+}
+
+// ============================================================================
+// `pe_plugin.SimPlugin<NavPluginState>` Implementation
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct NavigationSimPlugin {}
+
+impl pe_plugin.SimPlugin<NavPluginState> for NavigationSimPlugin {
+    fn id(_p: NavigationSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(NAV_PLUGIN_ID)
+    }
+
+    fn optional_dependencies(_p: NavigationSimPlugin) -> Vec<str> {
+        let deps = Vec.with_capacity<str>(1u64)
+        deps.push("ocean")
+        deps
+    }
+
+    fn init(_p: NavigationSimPlugin, seed: u32, config_json: str) -> NavPluginState fails { pe_plugin.PluginError } {
+        let cfg = NavConfig.from_json_str(config_json) catch {
+            NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        NavPluginState.from_scene(NavTerrain.flat_dry(), -0.6f32, .None, NavPhysics.new(), cfg, seed, .None) catch {
+            NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: NavigationSimPlugin, mut state: NavPluginState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.tick = ctx.tick
+    }
+
+    fn post_physics(_p: NavigationSimPlugin, mut state: NavPluginState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.tick = ctx.tick
+    }
+
+    fn carry(_p: NavigationSimPlugin, prev: NavPluginState, mut next: NavPluginState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        next.tick = prev.tick
+    }
+
+    /// Compiler-checked floating-origin rebase via `@world_coord` (`std.WorldCoord.shift_frame`).
+    fn shift_frame(_p: NavigationSimPlugin, mut state: NavPluginState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        // Compiler-checked `@world_coord` shift: `std.WorldPos.shift` subtracts delta, so pass `-delta`.
+        state.sync_anchor()
+        let neg_delta = std.WorldPos.new(-delta.x.to_f64(), -delta.y.to_f64(), -delta.z.to_f64())
+        std.WorldCoord.shift_frame(mut state.anchor, neg_delta)
+        state.frame = [state.anchor.frame.x.to_f32(), state.anchor.frame.y.to_f32(), state.anchor.frame.z.to_f32()]
+        for i in 0u64..state.live_blockers.len() {
+            if i < state.anchor.live_blocker_centers.len() {
+                let wp = state.anchor.live_blocker_centers[i]
+                let b = state.live_blockers[i].clone_solid()
+                b.center = [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+                state.live_blockers[i] = move b
+            }
+        }
+    }
+}

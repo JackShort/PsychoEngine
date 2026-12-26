@@ -1,0 +1,204 @@
+/// Baku-style in-process `cdylib` hot-loader with `world.ScriptAbiTag` verification,
+/// automatic `checkpoint()` before every script entry, atomic rollback on error, and
+/// state-preserving live `v1 -> v2` script swap (`dlopen`/`dlsym`/`dlclose` + Win32).
+namespace pe_script
+
+@repr(C)
+@derive(abi.C, Copy, Eq, Show)
+pub struct PeScriptAbiTagC {
+    pub abi_version: u32
+    pub flags: u32
+    pub state_layout_hash: u64
+    pub module_hash: u64
+}
+
+@repr(C)
+@derive(abi.C, Copy, Eq, Show)
+pub struct PeScriptCallResult {
+    pub status: i32
+    pub out_len: u32
+    pub fuel_used: u64
+    pub reserved: u64
+}
+
+pub extern service ScriptDlRaw {
+    fn layout_check(tag_size: u64, tag_align: u64, res_size: u64, res_align: u64) -> i32 = "pe_script_dl_layout_check"
+    fn open(path: [u8], mut out_handle: u64, mut err_buf: [u8], mut out_err_len: u64) -> i32 = "pe_script_dl_open"
+    fn query_abi(handle: u64, mut out_tag: PeScriptAbiTagC) -> i32 = "pe_script_dl_query_abi"
+    fn invoke(
+        handle: u64,
+        state_in: [u8],
+        input: [u8],
+        mut state_out: [u8],
+        mut out_res: PeScriptCallResult,
+    ) -> i32 = "pe_script_dl_invoke"
+    fn close(handle: u64) -> i32 = "pe_script_dl_close"
+}
+
+pub enum HotLoadError {
+    OpenFailed { path: str, detail: str }
+    MissingAbiSymbol { path: str }
+    AbiMismatch { expected: world.ScriptAbiTag, actual: world.ScriptAbiTag }
+    InvokeFailed { code: i32 }
+    ScriptError { status: i32, message: str }
+    Closed
+}
+
+pub struct CallOutcome {
+    pub next_state: str
+    pub fuel_used: u64
+    pub generation: u32
+}
+
+/// Live in-process hot-reloadable `.venom` script session owning a loaded `cdylib` handle,
+/// verified `world.ScriptAbiTag`, canonical state, and rollback checkpoint.
+pub struct ScriptSession {
+    pub handle: u64
+    pub expected_abi: world.ScriptAbiTag
+    pub loaded_abi: world.ScriptAbiTag
+    pub canonical_state: str
+    pub checkpoint_state: str
+    pub generation: u32
+    pub loaded_path: str
+    pub total_calls: u64
+    pub total_rollbacks: u64
+}
+
+priv fn tag_from_c(c: PeScriptAbiTagC) -> world.ScriptAbiTag {
+    world.ScriptAbiTag {
+        abi_version: c.abi_version
+        flags: c.flags
+        state_layout_hash: c.state_layout_hash
+        module_hash: c.module_hash
+    }
+}
+
+priv fn open_and_verify_dylib(
+    path: str,
+    expected_abi: world.ScriptAbiTag,
+) -> Result<(u64, world.ScriptAbiTag), HotLoadError> needs { ScriptDlRaw } {
+    let pb: [u8] = path
+    let handle = 0u64
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len = 0u64
+    if ScriptDlRaw.open(pb, mut handle, mut err_buf, mut err_len) != 0i32 || handle == 0u64 {
+        let take = if err_len <= 512u64 { err_len } else { 512u64 }
+        let detail = std.text.from_utf8_lossy(err_buf[0u64..take])
+        return .Err(.OpenFailed { path: path.clone(), detail })
+    }
+
+    let ctag = PeScriptAbiTagC { abi_version: 0u32, flags: 0u32, state_layout_hash: 0u64, module_hash: 0u64 }
+    if ScriptDlRaw.query_abi(handle, mut ctag) != 0i32 {
+        let _ = ScriptDlRaw.close(handle)
+        return .Err(.MissingAbiSymbol { path: path.clone() })
+    }
+    let actual_abi = tag_from_c(ctag)
+    if !world.ScriptAbiTag.compatible_with(expected_abi, actual_abi) {
+        let _ = ScriptDlRaw.close(handle)
+        return .Err(.AbiMismatch { expected: expected_abi, actual: actual_abi })
+    }
+    .Ok((handle, actual_abi))
+}
+
+/// Loads a compiled `.venom` `cdylib`, verifies `pe_script_abi_tag()` against `expected_abi`
+/// BEFORE calling any script code, and initializes canonical + checkpoint state.
+pub fn ScriptSession.load(
+    expected_abi: world.ScriptAbiTag,
+    artifact_path: str,
+    initial_state: str,
+) -> Result<ScriptSession, HotLoadError> needs { ScriptDlRaw } {
+    let (handle, loaded_abi) = open_and_verify_dylib(artifact_path, expected_abi)?
+    .Ok(ScriptSession {
+        handle
+        expected_abi
+        loaded_abi
+        canonical_state: initial_state.clone()
+        checkpoint_state: initial_state.clone()
+        generation: 1u32
+        loaded_path: artifact_path.clone()
+        total_calls: 0u64
+        total_rollbacks: 0u64
+    })
+}
+
+/// Explicitly snapshots `canonical_state` into `checkpoint_state`.
+pub fn ScriptSession.checkpoint(mut s: ScriptSession) {
+    s.checkpoint_state = s.canonical_state.clone()
+}
+
+/// Atomically restores `canonical_state` to the last checkpoint.
+pub fn ScriptSession.rollback(mut s: ScriptSession) {
+    s.canonical_state = s.checkpoint_state.clone()
+    s.total_rollbacks += 1u64
+}
+
+/// Checkpoints live state, invokes `pe_script_run` inside the loaded `cdylib`, commits the new
+/// canonical state on `status == 0`, or rolls back atomically on any non-zero status!
+pub fn ScriptSession.invoke(mut s: ScriptSession, input: str) -> Result<CallOutcome, HotLoadError> needs { ScriptDlRaw } {
+    if s.handle == 0u64 {
+        return .Err(.Closed)
+    }
+    s.checkpoint()
+
+    let state_b: [u8] = s.canonical_state
+    let input_b: [u8] = input
+    let out_cap: u64 = 65536u64
+    let out_buf = Vec.filled<u8>(out_cap, 0u8)
+    let res = PeScriptCallResult { status: -1i32, out_len: 0u32, fuel_used: 0u64, reserved: 0u64 }
+
+    let rc = ScriptDlRaw.invoke(
+        s.handle,
+        state_b,
+        input_b,
+        mut out_buf.items.slice_mut(0u64, out_cap),
+        mut res,
+    )
+    if rc != 0i32 {
+        s.rollback()
+        return .Err(.InvokeFailed { code: rc })
+    }
+
+    let n = res.out_len.to_u64()
+    let clamped = if n <= out_cap { n } else { out_cap }
+    let text = std.text.from_utf8_lossy(out_buf.items.slice(0u64, clamped))
+
+    if res.status != 0i32 {
+        s.rollback()
+        return .Err(.ScriptError { status: res.status, message: text })
+    }
+
+    s.canonical_state = text.clone()
+    s.total_calls += 1u64
+    .Ok(CallOutcome {
+        next_state: text
+        fuel_used: res.fuel_used
+        generation: s.generation
+    })
+}
+
+/// Hot-reloads a newly compiled `.venom` `cdylib` into this live session:
+/// 1. Opens and verifies the incoming `pe_script_abi_tag()` BEFORE unloading the active image.
+/// 2. Rejects ABI/layout mismatches while leaving the active image & live state 100% untouched.
+/// 3. Atomically swaps to the new image, preserves `canonical_state`, increments `generation`,
+///    and cleanly unloads the previous `.dylib`.
+pub fn ScriptSession.hot_reload(mut s: ScriptSession, new_artifact_path: str) -> Result<world.ScriptAbiTag, HotLoadError> needs { ScriptDlRaw } {
+    if s.handle == 0u64 {
+        return .Err(.Closed)
+    }
+    let (new_handle, new_abi) = open_and_verify_dylib(new_artifact_path, s.expected_abi)?
+    let old_handle = s.handle
+    s.handle = new_handle
+    s.loaded_abi = new_abi
+    s.loaded_path = new_artifact_path.clone()
+    s.generation += 1u32
+    let _ = ScriptDlRaw.close(old_handle)
+    .Ok(new_abi)
+}
+
+/// Unloads the active `cdylib` cleanly.
+pub fn ScriptSession.close(mut s: ScriptSession) needs { ScriptDlRaw } {
+    if s.handle != 0u64 {
+        let _ = ScriptDlRaw.close(s.handle)
+        s.handle = 0u64
+    }
+}

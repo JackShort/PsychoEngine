@@ -1,0 +1,1777 @@
+/// Declarative NPC policy state machines with hysteresis (`minTicks`), timeouts
+/// (`timeout` / `onTimeout`), cooldowns, priority interrupts, deterministic utility
+/// `score` terms, `SimPool` parallel batch policy evaluation, and automatic `Trace` emission.
+/// 1:1 port of `plugins/npc/src/runtime/policy.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+pub const MAX_POLICIES: u64 = 1024u64
+pub const MAX_MODES: u64 = 1024u64
+pub const MAX_TRANSITIONS: u64 = 4096u64
+pub const MAX_CONDITIONS: u64 = 64u64
+pub const MAX_SCORE_TERMS: u64 = 64u64
+pub const MAX_MODE_DATA_BYTES: u64 = 65536u64
+pub const POLICY_ANY: str = "*"
+
+@derive(Copy, Eq, Show)
+pub enum CompareOp {
+    Gt
+    Ge
+    Lt
+    Le
+    Eq
+    Ne
+}
+
+@deterministic
+pub fn CompareOp.eval_f64(op: CompareOp, lhs: f64, rhs: f64) -> bool {
+    match op {
+        .Gt => lhs > rhs
+        .Ge => lhs >= rhs
+        .Lt => lhs < rhs
+        .Le => lhs <= rhs
+        .Eq => lhs == rhs
+        .Ne => lhs != rhs
+    }
+}
+
+pub fn CompareOp.symbol(op: CompareOp) -> str {
+    match op {
+        .Gt => ">"
+        .Ge => ">="
+        .Lt => "<"
+        .Le => "<="
+        .Eq => "=="
+        .Ne => "!="
+    }
+}
+
+pub fn CompareOp.from_str(s: str) -> CompareOp fails { NpcError } {
+    if s == ">" { return .Gt }
+    if s == ">=" { return .Ge }
+    if s == "<" { return .Lt }
+    if s == "<=" { return .Le }
+    if s == "==" { return .Eq }
+    if s == "!=" { return .Ne }
+    fail npc_err("unknown comparison operator '${s}'")
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sensor {
+    HasVisible
+    VisibleCount
+    NearestVisibleDistance
+    MaxVisibleExposure
+    HasProximity
+    ProximityCount
+    NearestProximityDistance
+    HasHeard
+    HeardCount
+    MaxHeardIntensity
+    NearestHeardDistance
+    HasClaim
+    ClaimCount
+    TicksInMode
+}
+
+pub fn Sensor.is_bool(s: Sensor) -> bool {
+    match s {
+        .HasVisible | .HasProximity | .HasHeard | .HasClaim => true
+        _ => false
+    }
+}
+
+pub fn Sensor.key(s: Sensor) -> str {
+    match s {
+        .HasVisible => "hasVisible"
+        .VisibleCount => "visibleCount"
+        .NearestVisibleDistance => "nearestVisibleDistance"
+        .MaxVisibleExposure => "maxVisibleExposure"
+        .HasProximity => "hasProximity"
+        .ProximityCount => "proximityCount"
+        .NearestProximityDistance => "nearestProximityDistance"
+        .HasHeard => "hasHeard"
+        .HeardCount => "heardCount"
+        .MaxHeardIntensity => "maxHeardIntensity"
+        .NearestHeardDistance => "nearestHeardDistance"
+        .HasClaim => "hasClaim"
+        .ClaimCount => "claimCount"
+        .TicksInMode => "ticksInMode"
+    }
+}
+
+pub fn Sensor.from_str(s: str) -> Sensor fails { NpcError } {
+    if s == "hasVisible" { return .HasVisible }
+    if s == "visibleCount" { return .VisibleCount }
+    if s == "nearestVisibleDistance" { return .NearestVisibleDistance }
+    if s == "maxVisibleExposure" { return .MaxVisibleExposure }
+    if s == "hasProximity" { return .HasProximity }
+    if s == "proximityCount" { return .ProximityCount }
+    if s == "nearestProximityDistance" { return .NearestProximityDistance }
+    if s == "hasHeard" { return .HasHeard }
+    if s == "heardCount" { return .HeardCount }
+    if s == "maxHeardIntensity" { return .MaxHeardIntensity }
+    if s == "nearestHeardDistance" { return .NearestHeardDistance }
+    if s == "hasClaim" { return .HasClaim }
+    if s == "claimCount" { return .ClaimCount }
+    if s == "ticksInMode" { return .TicksInMode }
+    fail npc_err("unknown sensor '${s}'")
+}
+
+@derive(Copy, Eq, Show)
+pub enum FactField {
+    Value
+    Exists
+    Confidence
+    Age
+}
+
+pub fn FactField.name(f: FactField) -> str {
+    match f {
+        .Value => "value"
+        .Exists => "exists"
+        .Confidence => "confidence"
+        .Age => "age"
+    }
+}
+
+pub fn FactField.from_str(s: str) -> FactField fails { NpcError } {
+    if s == "value" { return .Value }
+    if s == "exists" { return .Exists }
+    if s == "confidence" { return .Confidence }
+    if s == "age" { return .Age }
+    fail npc_err("unknown fact field '${s}'")
+}
+
+/// Scalar value stored inside a `PolicyCondition`.
+@derive(Eq, Show)
+pub enum CondVal {
+    Bool { value: bool }
+    Num { value: f64 }
+    Str { value: str }
+    Invalid
+}
+
+pub fn CondVal.clone_cv(v: CondVal) -> CondVal {
+    match v {
+        .Bool { value } => CondVal.Bool { value }
+        .Num { value } => CondVal.Num { value }
+        .Str { value } => CondVal.Str { value: value.clone() }
+        .Invalid => CondVal.Invalid
+    }
+}
+
+pub fn CondVal.from_json(v: std.json.Value) -> CondVal {
+    match v {
+        .Bool { value } => CondVal.Bool { value }
+        .Str { value } => CondVal.Str { value: value.clone() }
+        .Number { value } => {
+            let n = json_parse_f64(value.text) catch { NpcError { .. } => return CondVal.Invalid }
+            CondVal.Num { value: n }
+        }
+        _ => CondVal.Invalid
+    }
+}
+
+pub fn push_json_cond_val(mut out: std.bytes.Bytes, v: CondVal) {
+    match v {
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Num { value } => push_json_f64(mut out, value)
+        .Str { value } => push_json_str(mut out, value)
+        .Invalid => out.push_str("null")
+    }
+}
+
+@derive(Eq, Show)
+pub struct PolicyCondition {
+    pub name: Option<str>
+    pub sensor: Option<Sensor>
+    pub fact: Option<str>
+    pub field: Option<FactField>
+    pub category: Option<str>
+    pub target: Option<str>
+    pub tag: Option<str>
+    pub op: Option<CompareOp>
+    pub value: Option<CondVal>
+    pub exists: Option<bool>
+}
+
+pub fn PolicyCondition.default() -> PolicyCondition {
+    PolicyCondition {
+        name: .None, sensor: .None, fact: .None, field: .None,
+        category: .None, target: .None, tag: .None, op: .None, value: .None, exists: .None,
+    }
+}
+
+pub fn PolicyCondition.clone_pc(c: PolicyCondition) -> PolicyCondition {
+    PolicyCondition {
+        name: match c.name { .Some(s) => .Some(s.clone()), .None => .None }
+        sensor: c.sensor
+        fact: match c.fact { .Some(s) => .Some(s.clone()), .None => .None }
+        field: c.field
+        category: match c.category { .Some(s) => .Some(s.clone()), .None => .None }
+        target: match c.target { .Some(s) => .Some(s.clone()), .None => .None }
+        tag: match c.tag { .Some(s) => .Some(s.clone()), .None => .None }
+        op: c.op
+        value: match c.value { .Some(v) => .Some(v.clone_cv()), .None => .None }
+        exists: c.exists
+    }
+}
+
+pub fn PolicyCondition.from_json(v: std.json.Value) -> PolicyCondition fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("policy condition expects object") }
+    let c = PolicyCondition.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "name" {
+            match val { .Null => { c.name = .None }, _ => { c.name = .Some(json_as_str(val, k)?) } }
+        } else if k == "sensor" {
+            match val { .Null => { c.sensor = .None }, _ => { c.sensor = .Some(Sensor.from_str(json_as_str(val, k)?)?) } }
+        } else if k == "fact" {
+            match val { .Null => { c.fact = .None }, _ => { c.fact = .Some(json_as_str(val, k)?) } }
+        } else if k == "field" {
+            match val { .Null => { c.field = .None }, _ => { c.field = .Some(FactField.from_str(json_as_str(val, k)?)?) } }
+        } else if k == "category" {
+            match val { .Null => { c.category = .None }, _ => { c.category = .Some(json_as_str(val, k)?) } }
+        } else if k == "target" {
+            match val { .Null => { c.target = .None }, _ => { c.target = .Some(json_as_str(val, k)?) } }
+        } else if k == "tag" {
+            match val { .Null => { c.tag = .None }, _ => { c.tag = .Some(json_as_str(val, k)?) } }
+        } else if k == "op" {
+            match val { .Null => { c.op = .None }, _ => { c.op = .Some(CompareOp.from_str(json_as_str(val, k)?)?) } }
+        } else if k == "value" {
+            match val { .Null => { c.value = .None }, _ => { c.value = .Some(CondVal.from_json(val)) } }
+        } else if k == "exists" {
+            match val { .Null => { c.exists = .None }, _ => { c.exists = .Some(json_as_bool(val, k)?) } }
+        } else { fail npc_err("unknown policy condition field '${k}'") }
+    }
+    c
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResponseCurve {
+    Linear
+    Inverse
+    Smooth
+    Quadratic
+    Step
+}
+
+pub fn ResponseCurve.name(c: ResponseCurve) -> str {
+    match c {
+        .Linear => "linear"
+        .Inverse => "inverse"
+        .Smooth => "smooth"
+        .Quadratic => "quadratic"
+        .Step => "step"
+    }
+}
+
+pub fn ResponseCurve.from_str(s: str) -> ResponseCurve fails { NpcError } {
+    if s == "linear" { return .Linear }
+    if s == "inverse" { return .Inverse }
+    if s == "smooth" { return .Smooth }
+    if s == "quadratic" { return .Quadratic }
+    if s == "step" { return .Step }
+    fail npc_err("unknown response curve '${s}'")
+}
+
+/// Pure `+`, `-`, `*`, `/` evaluation for bit-exact Native == Wasm32 determinism.
+@deterministic
+pub fn ResponseCurve.eval(c: ResponseCurve, t_in: f64) -> f64 {
+    let t = pe_math.f64_clamp(t_in, 0.0, 1.0)
+    match c {
+        .Linear => t
+        .Inverse => 1.0 - t
+        .Smooth => t * t * (3.0 - 2.0 * t)
+        .Quadratic => t * t
+        .Step => if t >= 0.5 { 1.0 } else { 0.0 }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ScoreTerm {
+    pub name: Option<str>
+    pub sensor: Option<Sensor>
+    pub fact: Option<str>
+    pub field: Option<FactField>
+    pub category: Option<str>
+    pub target: Option<str>
+    pub tag: Option<str>
+    pub range: [f32; 2]
+    pub curve: ResponseCurve
+    pub weight: f32
+    pub missing: f32
+}
+
+pub fn ScoreTerm.default() -> ScoreTerm {
+    ScoreTerm {
+        name: .None, sensor: .None, fact: .None, field: .None,
+        category: .None, target: .None, tag: .None,
+        range: [0.0f32, 1.0f32], curve: .Linear, weight: 1.0f32, missing: 0.0f32,
+    }
+}
+
+pub fn ScoreTerm.clone_st(s: ScoreTerm) -> ScoreTerm {
+    ScoreTerm {
+        name: match s.name { .Some(x) => .Some(x.clone()), .None => .None }
+        sensor: s.sensor
+        fact: match s.fact { .Some(x) => .Some(x.clone()), .None => .None }
+        field: s.field
+        category: match s.category { .Some(x) => .Some(x.clone()), .None => .None }
+        target: match s.target { .Some(x) => .Some(x.clone()), .None => .None }
+        tag: match s.tag { .Some(x) => .Some(x.clone()), .None => .None }
+        range: s.range, curve: s.curve, weight: s.weight, missing: s.missing,
+    }
+}
+
+pub fn ScoreTerm.from_json(v: std.json.Value) -> ScoreTerm fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("score term expects object") }
+    let t = ScoreTerm.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "name" {
+            match val { .Null => { t.name = .None }, _ => { t.name = .Some(json_as_str(val, k)?) } }
+        } else if k == "sensor" {
+            match val { .Null => { t.sensor = .None }, _ => { t.sensor = .Some(Sensor.from_str(json_as_str(val, k)?)?) } }
+        } else if k == "fact" {
+            match val { .Null => { t.fact = .None }, _ => { t.fact = .Some(json_as_str(val, k)?) } }
+        } else if k == "field" {
+            match val { .Null => { t.field = .None }, _ => { t.field = .Some(FactField.from_str(json_as_str(val, k)?)?) } }
+        } else if k == "category" {
+            match val { .Null => { t.category = .None }, _ => { t.category = .Some(json_as_str(val, k)?) } }
+        } else if k == "target" {
+            match val { .Null => { t.target = .None }, _ => { t.target = .Some(json_as_str(val, k)?) } }
+        } else if k == "tag" {
+            match val { .Null => { t.tag = .None }, _ => { t.tag = .Some(json_as_str(val, k)?) } }
+        } else if k == "range" {
+            let .List { items } = val else { fail npc_err("score.range expects [min,max]") }
+            if items.len() != 2u64 { fail npc_err("score.range expects 2 elements") }
+            t.range = [json_as_f32(items[0u64], k)?, json_as_f32(items[1u64], k)?]
+        } else if k == "curve" { t.curve = ResponseCurve.from_str(json_as_str(val, k)?)? }
+        else if k == "weight" { t.weight = json_as_f32(val, k)? }
+        else if k == "missing" { t.missing = json_as_f32(val, k)? }
+        else { fail npc_err("unknown score term field '${k}'") }
+    }
+    t
+}
+
+@derive(Eq, Show)
+pub struct Mode {
+    pub min_ticks: Option<u32>
+    pub timeout: Option<u32>
+    pub cooldown: Option<u32>
+    pub priority: i32
+    pub interrupt: bool
+    pub interruptible: bool
+    pub score: Vec<ScoreTerm>
+    pub base_score: f32
+    pub stay_bonus: f32
+    pub data_json: Option<str>
+}
+
+pub fn Mode.default() -> Mode {
+    Mode {
+        min_ticks: .None, timeout: .None, cooldown: .None, priority: 0i32,
+        interrupt: false, interruptible: true, score: Vec.new<ScoreTerm>(),
+        base_score: 0.0f32, stay_bonus: 0.0f32, data_json: .None,
+    }
+}
+
+pub fn Mode.clone_mode(m: Mode) -> Mode {
+    let sc = Vec.with_capacity<ScoreTerm>(m.score.len())
+    for i in 0u64..m.score.len() { sc.push(m.score[i].clone_st()) }
+    Mode {
+        min_ticks: m.min_ticks, timeout: m.timeout, cooldown: m.cooldown, priority: m.priority,
+        interrupt: m.interrupt, interruptible: m.interruptible, score: move sc,
+        base_score: m.base_score, stay_bonus: m.stay_bonus,
+        data_json: match m.data_json { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+@inline
+pub fn Mode.has_utility(m: Mode) -> bool {
+    !m.score.is_empty() || m.base_score != 0.0f32
+}
+
+pub fn Mode.from_json(v: std.json.Value) -> Mode fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("policy mode expects object") }
+    let m = Mode.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "minTicks" {
+            match val { .Null => { m.min_ticks = .None }, _ => { m.min_ticks = .Some(json_as_u32(val, k)?) } }
+        } else if k == "timeout" {
+            match val { .Null => { m.timeout = .None }, _ => { m.timeout = .Some(json_as_u32(val, k)?) } }
+        } else if k == "cooldown" {
+            match val { .Null => { m.cooldown = .None }, _ => { m.cooldown = .Some(json_as_u32(val, k)?) } }
+        } else if k == "priority" { m.priority = json_as_i32(val, k)? }
+        else if k == "interrupt" { m.interrupt = json_as_bool(val, k)? }
+        else if k == "interruptible" { m.interruptible = json_as_bool(val, k)? }
+        else if k == "score" {
+            let .List { items } = val else { fail npc_err("mode.score expects array") }
+            for j in 0u64..items.len() { m.score.push(ScoreTerm.from_json(items[j])?) }
+        } else if k == "baseScore" { m.base_score = json_as_f32(val, k)? }
+        else if k == "stayBonus" { m.stay_bonus = json_as_f32(val, k)? }
+        else if k == "data" {
+            match val {
+                .Null => { m.data_json = .None }
+                _ => {
+                    let canon = pe_codec.canonicalize_json(std.text.show(val)) catch {
+                        std.json.Bad { .. } => std.text.show(val)
+                    }
+                    m.data_json = .Some(canon)
+                }
+            }
+        } else { fail npc_err("unknown policy mode field '${k}'") }
+    }
+    m
+}
+
+@derive(Eq, Show)
+pub struct Transition {
+    pub from: str
+    pub to: str
+    pub when: Vec<PolicyCondition>
+    pub on_timeout: bool
+    pub interrupt: bool
+    pub priority: i32
+    pub reason: Option<str>
+}
+
+pub fn Transition.clone_tr(t: Transition) -> Transition {
+    let wh = Vec.with_capacity<PolicyCondition>(t.when.len())
+    for i in 0u64..t.when.len() { wh.push(t.when[i].clone_pc()) }
+    Transition {
+        from: t.from.clone(), to: t.to.clone(), when: move wh,
+        on_timeout: t.on_timeout, interrupt: t.interrupt, priority: t.priority,
+        reason: match t.reason { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+pub fn Transition.from_json(v: std.json.Value) -> Transition fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("transition expects object") }
+    let from_opt: Option<str> = .None
+    let to_opt: Option<str> = .None
+    let when = Vec.new<PolicyCondition>()
+    let on_timeout = false
+    let interrupt = false
+    let priority = 0i32
+    let reason: Option<str> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "from" { from_opt = .Some(json_as_str(val, k)?) }
+        else if k == "to" { to_opt = .Some(json_as_str(val, k)?) }
+        else if k == "when" {
+            let .List { items } = val else { fail npc_err("transition.when expects array") }
+            for j in 0u64..items.len() { when.push(PolicyCondition.from_json(items[j])?) }
+        } else if k == "onTimeout" { on_timeout = json_as_bool(val, k)? }
+        else if k == "interrupt" { interrupt = json_as_bool(val, k)? }
+        else if k == "priority" { priority = json_as_i32(val, k)? }
+        else if k == "reason" {
+            match val { .Null => { reason = .None }, _ => { reason = .Some(json_as_str(val, k)?) } }
+        } else { fail npc_err("unknown transition field '${k}'") }
+    }
+    let .Some(from) = from_opt else { fail npc_err("transition missing from") }
+    let .Some(to) = to_opt else { fail npc_err("transition missing to") }
+    Transition { from, to, when: move when, on_timeout, interrupt, priority, reason: move reason }
+}
+
+pub struct Policy {
+    pub entry: str
+    pub modes: pe_codec.SortedMap<Mode>
+    pub transitions: Vec<Transition>
+}
+
+pub fn Policy.clone_policy(p: Policy) -> Policy {
+    let modes = pe_codec.SortedMap.with_capacity<Mode>(p.modes.len())
+    for i in 0u64..p.modes.len() {
+        if p.modes.key_at(i) is .Some(k) && p.modes.val_at_view(i) is .Some(v) {
+            let _ = modes.insert(k.to_owned(), v.clone_mode())
+        }
+    }
+    let trs = Vec.with_capacity<Transition>(p.transitions.len())
+    for i in 0u64..p.transitions.len() { trs.push(p.transitions[i].clone_tr()) }
+    Policy { entry: p.entry.clone(), modes: move modes, transitions: move trs }
+}
+
+pub fn Policy.from_json(v: std.json.Value) -> Policy fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("an NPC policy is an object with entry, modes and optional transitions") }
+    let entry_opt: Option<str> = .None
+    let modes = pe_codec.SortedMap.new<Mode>()
+    let has_modes = false
+    let transitions = Vec.new<Transition>()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "entry" { entry_opt = .Some(json_as_str(val, k)?) }
+        else if k == "modes" {
+            has_modes = true
+            let .Object { keys: mk, values: mv } = val else { fail npc_err("policy.modes expects object") }
+            for j in 0u64..mk.len() {
+                let _ = modes.insert(mk[j].clone(), Mode.from_json(mv[j])?)
+            }
+        } else if k == "transitions" {
+            let .List { items } = val else { fail npc_err("policy.transitions expects array") }
+            for j in 0u64..items.len() { transitions.push(Transition.from_json(items[j])?) }
+        } else { fail npc_err("unknown policy field '${k}'") }
+    }
+    let .Some(entry) = entry_opt else { fail npc_err("policy missing entry") }
+    if !has_modes { fail npc_err("policy missing modes") }
+    Policy { entry, modes: move modes, transitions: move transitions }
+}
+
+pub fn Policy.from_json_str(text: str) -> Policy fails { NpcError } {
+    Policy.from_json(parse_json_str(text)?)?
+}
+
+/// Canonical JSON encoding matching Rust serde `Policy` representation for `fingerprint()`.
+pub fn Policy.to_json_str(p: Policy) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"entry\":")
+    push_json_str(mut out, p.entry)
+    out.push_str(",\"modes\":{")
+    for i in 0u64..p.modes.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if p.modes.key_at(i) is .Some(mk) && p.modes.val_at_view(i) is .Some(m) {
+            push_json_str(mut out, mk.to_owned())
+            out.push_str(":{")
+            let first = true
+            if m.min_ticks is .Some(v) {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"minTicks\":"); out.push_u64(v.to_u64())
+            }
+            if m.timeout is .Some(v) {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"timeout\":"); out.push_u64(v.to_u64())
+            }
+            if m.cooldown is .Some(v) {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"cooldown\":"); out.push_u64(v.to_u64())
+            }
+            if m.priority != 0i32 {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"priority\":"); out.push_i64(m.priority.to_i64())
+            }
+            if m.interrupt {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"interrupt\":true")
+            }
+            if !m.interruptible {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"interruptible\":false")
+            }
+            if !m.score.is_empty() {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"score\":[")
+                for si in 0u64..m.score.len() {
+                    if si > 0u64 { out.push_byte(44u8) }
+                    push_json_score_term(mut out, m.score[si])
+                }
+                out.push_byte(93u8)
+            }
+            if m.base_score != 0.0f32 {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"baseScore\":"); push_json_f32(mut out, m.base_score)
+            }
+            if m.stay_bonus != 0.0f32 {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"stayBonus\":"); push_json_f32(mut out, m.stay_bonus)
+            }
+            if m.data_json is .Some(dj) {
+                if !first { out.push_byte(44u8) }; first = false
+                out.push_str("\"data\":"); out.push_str(dj)
+            }
+            out.push_byte(125u8)
+        }
+    }
+    out.push_byte(125u8)
+    if !p.transitions.is_empty() {
+        out.push_str(",\"transitions\":[")
+        for i in 0u64..p.transitions.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_json_transition(mut out, p.transitions[i])
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_json_score_term(mut out: std.bytes.Bytes, s: ScoreTerm) {
+    out.push_byte(123u8)
+    let first = true
+    if s.name is .Some(n) { out.push_str("\"name\":"); push_json_str(mut out, n); first = false }
+    if s.sensor is .Some(se) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"sensor\":"); push_json_str(mut out, se.key()) }
+    if s.fact is .Some(fa) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"fact\":"); push_json_str(mut out, fa) }
+    if s.field is .Some(fi) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"field\":"); push_json_str(mut out, fi.name()) }
+    if s.category is .Some(ca) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"category\":"); push_json_str(mut out, ca) }
+    if s.target is .Some(ta) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"target\":"); push_json_str(mut out, ta) }
+    if s.tag is .Some(tg) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"tag\":"); push_json_str(mut out, tg) }
+    if s.range[0u64] != 0.0f32 || s.range[1u64] != 1.0f32 {
+        if !first { out.push_byte(44u8) }; first = false
+        out.push_str("\"range\":["); push_json_f32(mut out, s.range[0u64]); out.push_byte(44u8); push_json_f32(mut out, s.range[1u64]); out.push_byte(93u8)
+    }
+    if !(s.curve is .Linear) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"curve\":"); push_json_str(mut out, s.curve.name()) }
+    if s.weight != 1.0f32 { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"weight\":"); push_json_f32(mut out, s.weight) }
+    if s.missing != 0.0f32 { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"missing\":"); push_json_f32(mut out, s.missing) }
+    out.push_byte(125u8)
+}
+
+priv fn push_json_policy_cond(mut out: std.bytes.Bytes, c: PolicyCondition) {
+    out.push_byte(123u8)
+    let first = true
+    if c.name is .Some(n) { out.push_str("\"name\":"); push_json_str(mut out, n); first = false }
+    if c.sensor is .Some(se) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"sensor\":"); push_json_str(mut out, se.key()) }
+    if c.fact is .Some(fa) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"fact\":"); push_json_str(mut out, fa) }
+    if c.field is .Some(fi) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"field\":"); push_json_str(mut out, fi.name()) }
+    if c.category is .Some(ca) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"category\":"); push_json_str(mut out, ca) }
+    if c.target is .Some(ta) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"target\":"); push_json_str(mut out, ta) }
+    if c.tag is .Some(tg) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"tag\":"); push_json_str(mut out, tg) }
+    if c.op is .Some(op) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"op\":"); push_json_str(mut out, op.symbol()) }
+    if c.value is .Some(cv) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"value\":"); push_json_cond_val(mut out, cv) }
+    if c.exists is .Some(ex) { if !first { out.push_byte(44u8) }; first = false; out.push_str("\"exists\":"); out.push_str(if ex { "true" } else { "false" }) }
+    out.push_byte(125u8)
+}
+
+priv fn push_json_transition(mut out: std.bytes.Bytes, t: Transition) {
+    out.push_str("{\"from\":")
+    push_json_str(mut out, t.from)
+    out.push_str(",\"to\":")
+    push_json_str(mut out, t.to)
+    if !t.when.is_empty() {
+        out.push_str(",\"when\":[")
+        for i in 0u64..t.when.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_json_policy_cond(mut out, t.when[i])
+        }
+        out.push_byte(93u8)
+    }
+    if t.on_timeout { out.push_str(",\"onTimeout\":true") }
+    if t.interrupt { out.push_str(",\"interrupt\":true") }
+    if t.priority != 0i32 { out.push_str(",\"priority\":"); out.push_i64(t.priority.to_i64()) }
+    if t.reason is .Some(r) { out.push_str(",\"reason\":"); push_json_str(mut out, r) }
+    out.push_byte(125u8)
+}
+
+pub fn Policy.fingerprint(p: Policy) -> str {
+    pe_codec.digest_str(p.to_json_str())
+}
+
+pub struct PolicyBinding {
+    pub policy: Option<str>
+    pub inline: Option<Policy>
+    pub profile: Option<str>
+    pub targets: Vec<str>
+    pub team: Option<str>
+    pub phase: Option<u32>
+    pub entry: Option<str>
+    pub enabled: bool
+}
+
+pub fn PolicyBinding.default() -> PolicyBinding {
+    PolicyBinding {
+        policy: .None, inline: .None, profile: .None, targets: Vec.new<str>(),
+        team: .None, phase: .None, entry: .None, enabled: true,
+    }
+}
+
+pub fn PolicyBinding.from_json(v: std.json.Value) -> PolicyBinding fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("Policy component expects object") }
+    let b = PolicyBinding.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "policy" {
+            match val { .Null => { b.policy = .None }, _ => { b.policy = .Some(json_as_str(val, k)?) } }
+        } else if k == "inline" {
+            match val { .Null => { b.inline = .None }, _ => { b.inline = .Some(Policy.from_json(val)?) } }
+        } else if k == "profile" {
+            match val { .Null => { b.profile = .None }, _ => { b.profile = .Some(json_as_str(val, k)?) } }
+        } else if k == "targets" { b.targets = json_as_str_vec(val, k)? }
+        else if k == "team" {
+            match val { .Null => { b.team = .None }, _ => { b.team = .Some(json_as_str(val, k)?) } }
+        } else if k == "phase" {
+            match val { .Null => { b.phase = .None }, _ => { b.phase = .Some(json_as_u32(val, k)?) } }
+        } else if k == "entry" {
+            match val { .Null => { b.entry = .None }, _ => { b.entry = .Some(json_as_str(val, k)?) } }
+        } else if k == "enabled" { b.enabled = json_as_bool(val, k)? }
+        else { fail npc_err("unknown Policy component field '${k}'") }
+    }
+    b
+}
+
+/// Compact runtime policy cursor exposed on `Observation.policy`.
+pub struct PolicyCursor {
+    pub policy: str
+    pub mode: str
+    pub since: u32
+    pub ticks_in_mode: u32
+    pub serial: u32
+    pub previous_mode: Option<str>
+    pub reason: Option<str>
+    pub score: Option<f32>
+    pub cooldowns: pe_codec.SortedMap<u32>
+    pub scores: pe_codec.SortedMap<f32>
+    pub data_json: Option<str>
+}
+
+pub fn PolicyCursor.clone_cursor(c: PolicyCursor) -> PolicyCursor {
+    let cds = pe_codec.SortedMap.with_capacity<u32>(c.cooldowns.len())
+    for i in 0u64..c.cooldowns.len() {
+        if c.cooldowns.key_at(i) is .Some(k) && c.cooldowns.val_at_view(i) is .Some(v) {
+            let uv: u32 = v.to_owned()
+            let _ = cds.insert(k.to_owned(), move uv)
+        }
+    }
+    let scs = pe_codec.SortedMap.with_capacity<f32>(c.scores.len())
+    for i in 0u64..c.scores.len() {
+        if c.scores.key_at(i) is .Some(k) && c.scores.val_at_view(i) is .Some(v) {
+            let fv: f32 = v.to_owned()
+            let _ = scs.insert(k.to_owned(), move fv)
+        }
+    }
+    PolicyCursor {
+        policy: c.policy.clone(), mode: c.mode.clone(), since: c.since,
+        ticks_in_mode: c.ticks_in_mode, serial: c.serial,
+        previous_mode: match c.previous_mode { .Some(s) => .Some(s.clone()), .None => .None },
+        reason: match c.reason { .Some(s) => .Some(s.clone()), .None => .None },
+        score: c.score, cooldowns: move cds, scores: move scs,
+        data_json: match c.data_json { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+pub fn push_json_policy_cursor(mut out: std.bytes.Bytes, c: PolicyCursor) {
+    out.push_str("{\"cooldowns\":{")
+    for i in 0u64..c.cooldowns.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if c.cooldowns.key_at(i) is .Some(k) && c.cooldowns.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            let uv: u32 = v.to_owned()
+            out.push_u64(uv.to_u64())
+        }
+    }
+    out.push_byte(125u8)
+    if c.data_json is .Some(dj) { out.push_str(",\"data\":"); out.push_str(dj) }
+    out.push_str(",\"mode\":"); push_json_str(mut out, c.mode)
+    out.push_str(",\"policy\":"); push_json_str(mut out, c.policy)
+    if c.previous_mode is .Some(pm) { out.push_str(",\"previousMode\":"); push_json_str(mut out, pm) }
+    if c.reason is .Some(r) { out.push_str(",\"reason\":"); push_json_str(mut out, r) }
+    if c.score is .Some(sc) { out.push_str(",\"score\":"); push_json_f32(mut out, sc) }
+    if !c.scores.is_empty() {
+        out.push_str(",\"scores\":{")
+        for i in 0u64..c.scores.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            if c.scores.key_at(i) is .Some(k) && c.scores.val_at_view(i) is .Some(v) {
+                push_json_str(mut out, k.to_owned())
+                out.push_byte(58u8)
+                push_json_f32(mut out, v)
+            }
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str(",\"serial\":"); out.push_u64(c.serial.to_u64())
+    out.push_str(",\"since\":"); out.push_u64(c.since.to_u64())
+    out.push_str(",\"ticksInMode\":"); out.push_u64(c.ticks_in_mode.to_u64())
+    out.push_byte(125u8)
+}
+
+pub struct BoundPolicy {
+    pub name: str
+    pub policy: Policy
+    pub entry: str
+    pub enabled: bool
+}
+
+pub fn BoundPolicy.clone_bp(b: BoundPolicy) -> BoundPolicy {
+    BoundPolicy { name: b.name.clone(), policy: b.policy.clone_policy(), entry: b.entry.clone(), enabled: b.enabled }
+}
+
+pub fn BoundPolicy.initial_cursor(b: BoundPolicy) -> PolicyCursor {
+    let dj: Option<str> = match b.policy.modes.get_view(b.entry) {
+        .Some(m) => match m.data_json { .Some(s) => .Some(s.clone()), .None => .None }
+        .None => .None
+    }
+    PolicyCursor {
+        policy: b.name.clone(), mode: b.entry.clone(), since: 0u32, ticks_in_mode: 0u32, serial: 0u32,
+        previous_mode: .None, reason: .None, score: .None,
+        cooldowns: pe_codec.SortedMap.new<u32>(), scores: pe_codec.SortedMap.new<f32>(), data_json: move dj,
+    }
+}
+
+// ============================================================================
+// Validation (`PolicyCondition`, `ScoreTerm`, `Policy`, `PolicyBinding`)
+// ============================================================================
+
+priv fn check_optional_filters(
+    sensor: Option<Sensor>,
+    fact: Option<str>,
+    category: Option<str>,
+    target: Option<str>,
+    tag: Option<str>,
+) fails { NpcError } {
+    let has_s = sensor is .Some(_)
+    let has_f = fact is .Some(_)
+    if has_s == has_f { fail npc_err("supply exactly one of sensor or fact") }
+    if fact is .Some(k) {
+        if !valid_npc_name(k) { fail npc_err("invalid fact key ${k}") }
+    }
+    if category is .Some(k) {
+        if !valid_npc_name(k) { fail npc_err("invalid sound category ${k}") }
+        let ok = match sensor {
+            .Some(.HasHeard) | .Some(.HeardCount) | .Some(.MaxHeardIntensity) | .Some(.NearestHeardDistance) => true
+            _ => false
+        }
+        if !ok { fail npc_err("category applies only to heard sensors") }
+    }
+    if target is .Some(k) {
+        if !valid_npc_name(k) { fail npc_err("invalid target ID ${k}") }
+        let ok = match sensor {
+            .Some(.HasVisible) | .Some(.VisibleCount) | .Some(.NearestVisibleDistance)
+            | .Some(.MaxVisibleExposure) | .Some(.HasProximity) | .Some(.ProximityCount)
+            | .Some(.NearestProximityDistance) => true
+            _ => false
+        }
+        if !ok { fail npc_err("target applies only to visible or proximity sensors") }
+    }
+    if tag is .Some(k) {
+        if !valid_npc_name(k) { fail npc_err("invalid spot tag ${k}") }
+        let ok = match sensor { .Some(.HasClaim) | .Some(.ClaimCount) => true, _ => false }
+        if !ok { fail npc_err("tag applies only to claim sensors") }
+    }
+}
+
+pub fn PolicyCondition.validate(c: PolicyCondition) fails { NpcError } {
+    if c.name is .Some(n) {
+        if !valid_label(n) { fail npc_err("condition name must be 1–128 non-blank bytes") }
+    }
+    check_optional_filters(c.sensor, c.fact, c.category, c.target, c.tag)?
+    if (c.sensor is .Some(_)) && ((c.field is .Some(_)) || (c.exists is .Some(_))) {
+        fail npc_err("field and exists apply only to fact conditions")
+    }
+    if c.sensor is .Some(sensor) {
+        if sensor.is_bool() {
+            if c.op is .Some(op) {
+                if !(op is .Eq) && !(op is .Ne) { fail npc_err("boolean sensor only accepts == or !=") }
+            }
+            if c.value is .Some(cv) {
+                if !(cv is .Bool { .. }) { fail npc_err("boolean sensor expects a boolean value") }
+            }
+        } else {
+            if c.op is .None { fail npc_err("numeric sensor requires an op (>, >=, <, <=, ==, !=)") }
+            let .Some(.Num { value: n }) = c.value else {
+                fail npc_err("numeric sensor requires a finite numeric value")
+            }
+            if !std.f64.is_finite(n) || std.f64.abs(n) > 1.0e9 {
+                fail npc_err("numeric sensor value outside ±1e9")
+            }
+        }
+    } else {
+        if c.exists is .Some(_) {
+            if (c.op is .Some(_)) || (c.value is .Some(_)) || (c.field is .Some(_)) {
+                fail npc_err("exists shorthand cannot be combined with op, value or field")
+            }
+            return
+        }
+        let ffield = match c.field { .Some(ff) => ff, .None => FactField.Value }
+        match ffield {
+            .Exists => {
+                if c.op is .Some(op) {
+                    if !(op is .Eq) && !(op is .Ne) { fail npc_err("fact exists only accepts == or !=") }
+                }
+                if c.value is .Some(cv) {
+                    if !(cv is .Bool { .. }) { fail npc_err("fact exists expects a boolean value") }
+                }
+            }
+            .Confidence | .Age => {
+                if c.op is .None { fail npc_err("fact confidence/age requires an op") }
+                let .Some(.Num { value: n }) = c.value else {
+                    fail npc_err("fact confidence/age requires a finite numeric value")
+                }
+                if !std.f64.is_finite(n) || std.f64.abs(n) > 1.0e9 {
+                    fail npc_err("fact numeric comparison outside ±1e9")
+                }
+            }
+            .Value => {
+                match c.value {
+                    .Some(.Num { value: n }) => {
+                        if !std.f64.is_finite(n) || std.f64.abs(n) > 1.0e9 {
+                            fail npc_err("fact value outside ±1e9")
+                        }
+                        if c.op is .None { fail npc_err("numeric fact comparison requires an op") }
+                    }
+                    .Some(.Bool { .. }) | .Some(.Str { .. }) => {
+                        if c.op is .Some(op) {
+                            if !(op is .Eq) && !(op is .Ne) {
+                                fail npc_err("boolean/string fact comparison only accepts == or !=")
+                            }
+                        }
+                    }
+                    .Some(.Invalid) => fail npc_err("fact value must be a boolean, finite number or string")
+                    .None => {
+                        if c.op is .Some(_) { fail npc_err("op requires a value") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn ScoreTerm.validate(s: ScoreTerm) fails { NpcError } {
+    if s.name is .Some(n) {
+        if !valid_label(n) { fail npc_err("score term name must be 1–128 non-blank bytes") }
+    }
+    check_optional_filters(s.sensor, s.fact, s.category, s.target, s.tag)?
+    if (s.sensor is .Some(_)) && (s.field is .Some(_)) {
+        fail npc_err("field applies only to fact score terms")
+    }
+    if !f32_abs_le(s.range[0u64], 1.0e6f32) || !f32_abs_le(s.range[1u64], 1.0e6f32) || s.range[1u64] <= s.range[0u64] {
+        fail npc_err("score range requires [min, max] within ±1e6 with min < max")
+    }
+    if !f32_abs_le(s.weight, 1000.0f32) || !f32_abs_le(s.missing, 1000.0f32) {
+        fail npc_err("score weight and missing fallback must be finite within ±1000")
+    }
+}
+
+pub fn Policy.validate(p: Policy) fails { NpcError } {
+    if p.modes.is_empty() || p.modes.len() > MAX_MODES {
+        fail npc_err("expected 1 to ${MAX_MODES} modes")
+    }
+    if !p.modes.contains(p.entry) {
+        fail npc_err("entry names an unknown mode ${p.entry}")
+    }
+    for i in 0u64..p.modes.len() {
+        if p.modes.key_at(i) is .Some(k) && p.modes.val_at_view(i) is .Some(mode) {
+            if !valid_npc_name(k.to_owned()) { fail npc_err("modes.${k}: invalid mode ID") }
+            let bad_mt = match mode.min_ticks { .Some(v) => v < 1u32 || v > MAX_TICKS, .None => false }
+            let bad_to = match mode.timeout { .Some(v) => v < 1u32 || v > MAX_TICKS, .None => false }
+            let bad_cd = match mode.cooldown { .Some(v) => v < 1u32 || v > MAX_TICKS, .None => false }
+            if bad_mt || bad_to || bad_cd
+                || mode.priority < -1000000i32 || mode.priority > 1000000i32
+                || !f32_abs_le(mode.base_score, 1000.0f32)
+                || !f32_abs_le(mode.stay_bonus, 1000.0f32)
+                || mode.score.len() > MAX_SCORE_TERMS
+            {
+                fail npc_err("modes.${k}: check minTicks/timeout/cooldown (1–${MAX_TICKS}), priority, scores and max ${MAX_SCORE_TERMS} score terms")
+            }
+            if mode.data_json is .Some(dj) {
+                let db: [u8] = dj
+                if db.len() > MAX_MODE_DATA_BYTES { fail npc_err("modes.${k}: data exceeds ${MAX_MODE_DATA_BYTES} bytes") }
+            }
+            for si in 0u64..mode.score.len() {
+                mode.score[si].validate() catch {
+                    NpcError { message } => fail npc_err("modes.${k}.score[${si}]: ${message}")
+                }
+            }
+        }
+    }
+    if p.transitions.len() > MAX_TRANSITIONS {
+        fail npc_err("expected at most ${MAX_TRANSITIONS} transitions")
+    }
+    for i in 0u64..p.transitions.len() {
+        let t = p.transitions[i]
+        if t.from != POLICY_ANY && !p.modes.contains(t.from) {
+            fail npc_err("transitions[${i}]: unknown source mode ${t.from}")
+        }
+        if !p.modes.contains(t.to) {
+            fail npc_err("transitions[${i}]: unknown destination mode ${t.to}")
+        }
+        if t.from == t.to {
+            fail npc_err("transitions[${i}]: transition cannot target itself")
+        }
+        if t.when.is_empty() && !t.on_timeout {
+            fail npc_err("transitions[${i}]: supply at least one condition in when or set onTimeout:true")
+        }
+        if t.when.len() > MAX_CONDITIONS {
+            fail npc_err("transitions[${i}]: at most ${MAX_CONDITIONS} conditions per transition")
+        }
+        if t.on_timeout && t.from != POLICY_ANY {
+            if p.modes.get_view(t.from) is .Some(src_m) {
+                if src_m.timeout is .None {
+                    fail npc_err("transitions[${i}]: onTimeout requires modes.${t.from}.timeout")
+                }
+            }
+        }
+        if t.priority < -1000000i32 || t.priority > 1000000i32 {
+            fail npc_err("transitions[${i}]: priority outside ±1,000,000")
+        }
+        if t.reason is .Some(r) {
+            let rb: [u8] = r
+            if r.trim().is_empty() || rb.len() > 2048u64 {
+                fail npc_err("transitions[${i}]: reason must be 1–2048 non-blank bytes")
+            }
+        }
+        for j in 0u64..t.when.len() {
+            t.when[j].validate() catch {
+                NpcError { message } => fail npc_err("transitions[${i}].when[${j}]: ${message}")
+            }
+        }
+    }
+}
+
+pub fn Policy.referenced_facts(p: Policy) -> Vec<str> {
+    let set = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.modes.len() {
+        if p.modes.val_at_view(i) is .Some(m) {
+            for j in 0u64..m.score.len() {
+                if m.score[j].fact is .Some(k) { let _ = set.insert(k.clone(), true) }
+            }
+        }
+    }
+    for i in 0u64..p.transitions.len() {
+        let t = p.transitions[i]
+        for j in 0u64..t.when.len() {
+            if t.when[j].fact is .Some(k) { let _ = set.insert(k.clone(), true) }
+        }
+    }
+    set.keys_cloned()
+}
+
+pub fn PolicyBinding.validate(b: PolicyBinding, entity_id: str, config: Option<NpcConfig>) fails { NpcError } {
+    if (b.policy is .Some(_)) && (b.inline is .Some(_)) {
+        fail npc_err("Policy.${entity_id}: supply either policy or inline, not both")
+    }
+    if b.policy is .Some(k) {
+        if !valid_npc_name(k) { fail npc_err("Policy.${entity_id}: invalid policy ID ${k}") }
+        let .Some(cfg) = config else {
+            fail npc_err("Policy.${entity_id}: unknown policy ${k} in play.npc.policies")
+        }
+        let .Some(pol) = cfg.policies.get_view(k) else {
+            fail npc_err("Policy.${entity_id}: unknown policy ${k} in play.npc.policies")
+        }
+        if b.entry is .Some(en) {
+            if !pol.modes.contains(en) {
+                fail npc_err("Policy.${entity_id}: entry ${en} is not a mode in policy ${k}")
+            }
+        }
+    }
+    if b.inline is .Some(inl) {
+        inl.validate() catch { NpcError { message } => fail npc_err("Policy.${entity_id}.inline: ${message}") }
+        if b.entry is .Some(en) {
+            if !inl.modes.contains(en) {
+                fail npc_err("Policy.${entity_id}: entry ${en} is not a mode in inline policy")
+            }
+        }
+    }
+    if (b.policy is .None) && (b.inline is .None) && (b.entry is .Some(_)) {
+        fail npc_err("Policy.${entity_id}: entry requires a policy or inline definition")
+    }
+    if b.profile is .Some(prof) {
+        if !valid_npc_name(prof) { fail npc_err("Policy.${entity_id}: invalid profile ID ${prof}") }
+        if config is .Some(cfg) {
+            if !cfg.profiles.contains(prof) {
+                fail npc_err("Policy.${entity_id}: unknown profile ${prof} in play.npc.profiles")
+            }
+        }
+    }
+    let bad_team = match b.team { .Some(v) => !valid_npc_name(v), .None => false }
+    let bad_phase = match b.phase { .Some(v) => v >= MAX_TICKS, .None => false }
+    if !valid_unique_name_list(b.targets.view_of(), MAX_AGENTS) || bad_team || bad_phase {
+        fail npc_err("Policy.${entity_id}: invalid targets, team or phase")
+    }
+}
+
+// ============================================================================
+// Sensor Sampling, Condition & Utility Scoring (`policy.rs`)
+// ============================================================================
+
+@deterministic
+priv fn sample_bool_sensor(obs: Observation, sensor: Sensor, category: Option<str>, target: Option<str>, tag: Option<str>) -> bool {
+    match sensor {
+        .HasVisible => {
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } { return true }
+            }
+            false
+        }
+        .HasProximity => {
+            for i in 0u64..obs.proximity.len() {
+                if match target { .Some(id) => obs.proximity[i].id == id, .None => true } { return true }
+            }
+            false
+        }
+        .HasHeard => {
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } { return true }
+            }
+            false
+        }
+        .HasClaim => {
+            for i in 0u64..obs.claims.len() {
+                let cl = obs.claims[i]
+                if match tag { .Some(t) => vec_contains_str(cl.tags.view_of(), t), .None => true } { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+@deterministic
+priv fn sample_numeric_sensor(
+    obs: Observation,
+    sensor: Sensor,
+    category: Option<str>,
+    target: Option<str>,
+    tag: Option<str>,
+    ticks_in_mode: u32,
+) -> Option<f64> {
+    match sensor {
+        .VisibleCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .NearestVisibleDistance => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } {
+                    let v = obs.visible[i].distance.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Less { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .MaxVisibleExposure => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.visible.len() {
+                if match target { .Some(id) => obs.visible[i].id == id, .None => true } {
+                    let v = obs.visible[i].exposure.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Greater { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .ProximityCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.proximity.len() {
+                if match target { .Some(id) => obs.proximity[i].id == id, .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .NearestProximityDistance => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.proximity.len() {
+                if match target { .Some(id) => obs.proximity[i].id == id, .None => true } {
+                    let v = obs.proximity[i].distance.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Less { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .HeardCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .MaxHeardIntensity => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } {
+                    let v = obs.heard[i].intensity.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Greater { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .NearestHeardDistance => {
+            let best: Option<f64> = .None
+            for i in 0u64..obs.heard.len() {
+                if match category { .Some(c) => obs.heard[i].category == c, .None => true } {
+                    let v = obs.heard[i].distance.to_f64()
+                    best = match best { .None => .Some(v), .Some(b) => if total_cmp_f64(v, b) is .Less { .Some(v) } else { .Some(b) } }
+                }
+            }
+            best
+        }
+        .ClaimCount => {
+            let n: u64 = 0u64
+            for i in 0u64..obs.claims.len() {
+                let cl = obs.claims[i]
+                if match tag { .Some(t) => vec_contains_str(cl.tags.view_of(), t), .None => true } { n += 1u64 }
+            }
+            .Some(n.to_f64())
+        }
+        .TicksInMode => .Some(ticks_in_mode.to_f64())
+        _ => .None
+    }
+}
+
+priv fn PolicyCondition.default_name(c: PolicyCondition) -> str {
+    if c.name is .Some(n) { return n.clone() }
+    if c.sensor is .Some(s) {
+        let base = "sensor.${s.key()}"
+        if c.category is .Some(cat) { return "${base}:${cat}" }
+        if c.target is .Some(tgt) { return "${base}:${tgt}" }
+        if c.tag is .Some(tg) { return "${base}:${tg}" }
+        return base
+    }
+    let key = match c.fact { .Some(fk) => fk, .None => "fact" }
+    let ff = match c.field { .Some(f) => f, .None => FactField.Value }
+    match ff {
+        .Value => "fact.${key}"
+        .Exists => "fact.${key}.exists"
+        .Confidence => "fact.${key}.confidence"
+        .Age => "fact.${key}.age"
+    }
+}
+
+priv fn fmt_bool_json(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn fmt_expected_op(op: CompareOp, rhs: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    let text = "${op.symbol()} ${pe_codec.fmt_f64_shortest(rhs)}"
+    push_json_str(mut b, text)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@deterministic
+priv fn PolicyCondition.evaluate(c: PolicyCondition, obs: Observation, tick: u32, ticks_in_mode: u32) -> (bool, Option<str>, Option<str>) {
+    if c.sensor is .Some(sensor) {
+        if sensor.is_bool() {
+            let actual = sample_bool_sensor(obs, sensor, c.category, c.target, c.tag)
+            let wanted = match c.value { .Some(.Bool { value: w }) => w, _ => true }
+            let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+            let passed = (actual == wanted) != is_ne
+            return (passed, .Some(fmt_bool_json(actual)), .Some(fmt_bool_json(wanted)))
+        }
+        let actual = sample_numeric_sensor(obs, sensor, c.category, c.target, c.tag, ticks_in_mode)
+        let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+        let op = match c.op { .Some(o) => o, .None => CompareOp.Eq }
+        let passed = match actual { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+        let val_json: Option<str> = match actual { .Some(v) => .Some(pe_codec.fmt_f32_shortest(zero_f32(v.to_f32()))), .None => .None }
+        return (passed, move val_json, .Some(fmt_expected_op(op, rhs)))
+    }
+    let key = match c.fact { .Some(k) => k, .None => "" }
+    let fact_opt = obs.facts.get_view(key)
+    if c.exists is .Some(want_exists) {
+        let actual = fact_opt is .Some(_)
+        return (actual == want_exists, .Some(fmt_bool_json(actual)), .Some(fmt_bool_json(want_exists)))
+    }
+    let ff = match c.field { .Some(f) => f, .None => FactField.Value }
+    match ff {
+        .Exists => {
+            let actual = fact_opt is .Some(_)
+            let wanted = match c.value { .Some(.Bool { value: w }) => w, _ => true }
+            let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+            let passed = (actual == wanted) != is_ne
+            (passed, .Some(fmt_bool_json(actual)), .Some(fmt_bool_json(wanted)))
+        }
+        .Confidence => {
+            let actual: Option<f64> = match fact_opt { .Some(f) => .Some(f.confidence.to_f64()), .None => .None }
+            let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+            let op = match c.op { .Some(o) => o, .None => CompareOp.Ge }
+            let passed = match actual { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+            let vj: Option<str> = match actual { .Some(v) => .Some(pe_codec.fmt_f32_shortest(zero_f32(v.to_f32()))), .None => .None }
+            (passed, move vj, .Some(fmt_expected_op(op, rhs)))
+        }
+        .Age => {
+            let actual: Option<u32> = match fact_opt {
+                .Some(f) => .Some(if tick >= f.tick { tick - f.tick } else { 0u32 })
+                .None => .None
+            }
+            let rhs = match c.value { .Some(.Num { value: n }) => n, _ => 0.0 }
+            let op = match c.op { .Some(o) => o, .None => CompareOp.Le }
+            let passed = match actual { .Some(lhs) => op.eval_f64(lhs.to_f64(), rhs), .None => false }
+            let vj: Option<str> = match actual { .Some(v) => .Some("${v}"), .None => .None }
+            (passed, move vj, .Some(fmt_expected_op(op, rhs)))
+        }
+        .Value => {
+            let .Some(f) = fact_opt else {
+                let wanted_j = match c.value {
+                    .Some(cv) => {
+                        let b = std.bytes.Bytes.with_capacity(16u64)
+                        push_json_cond_val(mut b, cv)
+                        std.text.from_utf8_lossy(b.view_of())
+                    }
+                    .None => "true"
+                }
+                return (false, .Some("null"), .Some(wanted_j))
+            }
+            let fv_json = fact_value_to_json(f.value)
+            let is_ne = match c.op { .Some(.Ne) => true, _ => false }
+            match c.value {
+                .None => {
+                    let passed = match f.value.as_bool() { .Some(b) => b, .None => true }
+                    (passed, .Some(fv_json), .Some("true"))
+                }
+                .Some(.Bool { value: w }) => {
+                    let passed = match f.value.as_bool() { .Some(a) => (a == w) != is_ne, .None => false }
+                    (passed, .Some(fv_json), .Some(fmt_bool_json(w)))
+                }
+                .Some(.Str { value: w }) => {
+                    let passed = match f.value.as_str() { .Some(a) => (a == w) != is_ne, .None => false }
+                    let wb = std.bytes.Bytes.with_capacity(w.len() + 2u64)
+                    push_json_str(mut wb, w)
+                    (passed, .Some(fv_json), .Some(std.text.from_utf8_lossy(wb.view_of())))
+                }
+                .Some(.Num { value: rhs }) => {
+                    let op = match c.op { .Some(o) => o, .None => CompareOp.Eq }
+                    let passed = match f.value.as_f64() { .Some(lhs) => op.eval_f64(lhs, rhs), .None => false }
+                    (passed, .Some(fv_json), .Some(fmt_expected_op(op, rhs)))
+                }
+                .Some(.Invalid) => (false, .Some(fv_json), .Some("null"))
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn ScoreTerm.evaluate(s: ScoreTerm, obs: Observation, tick: u32, ticks_in_mode: u32) -> f64 {
+    let raw: Option<f64> = if s.sensor is .Some(sensor) {
+        if sensor.is_bool() {
+            .Some(if sample_bool_sensor(obs, sensor, s.category, s.target, s.tag) { 1.0 } else { 0.0 })
+        } else {
+            sample_numeric_sensor(obs, sensor, s.category, s.target, s.tag, ticks_in_mode)
+        }
+    } else {
+        let key = match s.fact { .Some(k) => k, .None => "" }
+        let fact_opt = obs.facts.get_view(key)
+        let ff = match s.field { .Some(f) => f, .None => FactField.Value }
+        match ff {
+            .Exists => .Some(if fact_opt is .Some(_) { 1.0 } else { 0.0 })
+            .Confidence => match fact_opt { .Some(f) => .Some(f.confidence.to_f64()), .None => .None }
+            .Age => match fact_opt {
+                .Some(f) => .Some((if tick >= f.tick { tick - f.tick } else { 0u32 }).to_f64())
+                .None => .None
+            }
+            .Value => match fact_opt {
+                .Some(f) => match f.value.as_f64() {
+                    .Some(n) => .Some(n)
+                    .None => match f.value.as_bool() { .Some(b) => .Some(if b { 1.0 } else { 0.0 }), .None => .None }
+                }
+                .None => .None
+            }
+        }
+    }
+    let .Some(x) = raw else { return s.missing.to_f64() }
+    let lo = s.range[0u64].to_f64()
+    let hi = s.range[1u64].to_f64()
+    let t = pe_math.f64_clamp((x - lo) / (hi - lo), 0.0, 1.0)
+    s.curve.eval(t) * s.weight.to_f64()
+}
+
+priv fn truncate_str_bytes(s: str, max_bytes: u64) -> str {
+    let b: [u8] = s
+    if b.len() <= max_bytes { return s.clone() }
+    std.text.from_utf8_lossy(b[0u64..max_bytes])
+}
+
+priv fn push_cond_dedup(
+    mut out: Vec<Condition>,
+    mut names: pe_codec.SortedMap<bool>,
+    base_name: str,
+    passed: bool,
+    move vj: Option<str>,
+    move ej: Option<str>,
+) {
+    if out.len() >= 32u64 { return }
+    let unique = base_name.clone()
+    let idx: u32 = 2u32
+    while names.contains(unique) {
+        unique = "${base_name}#${idx}"
+        idx += 1u32
+    }
+    let ub: [u8] = unique
+    if ub.len() > 128u64 {
+        unique = truncate_str_bytes(unique, 128u64)
+        if names.contains(unique) { return }
+    }
+    let _ = names.insert(unique.clone(), true)
+    out.push(Condition { name: unique, passed, value_json: move vj, expected_json: move ej })
+}
+
+priv fn push_rejected_alt(mut out: Vec<Alternative>, name: str, reason: str) {
+    if out.len() >= 32u64 { return }
+    out.push(Alternative.Detail {
+        name: truncate_str_bytes(name, 128u64)
+        reason: truncate_str_bytes(reason, 512u64)
+    })
+}
+
+priv fn fit_decision(mut d: Decision) {
+    while decision_encoded_len(d) > 4096u64 {
+        if !d.inputs.is_empty() {
+            d.inputs.clear()
+        } else if d.rejected.len() > 4u64 {
+            d.rejected.truncate(d.rejected.len() - 1u64)
+        } else if d.conditions.len() > 4u64 {
+            d.conditions.truncate(d.conditions.len() - 1u64)
+        } else {
+            d.rejected.clear()
+            if d.conditions.len() > 2u64 { d.conditions.truncate(2u64) }
+            break
+        }
+    }
+}
+
+/// Output of evaluating one agent's policy (enables zero-conflict `SimPool` parallel policy scoring).
+pub struct PolicyStepResult {
+    pub agent_id: str
+    pub cursor: PolicyCursor
+    pub cooldown_until: pe_codec.SortedMap<u32>
+    pub decision: Option<Decision>
+}
+
+pub fn PolicyStepResult.empty() -> PolicyStepResult {
+    PolicyStepResult {
+        agent_id: ""
+        cursor: PolicyCursor {
+            policy: "", mode: "", since: 0u32, ticks_in_mode: 0u32, serial: 0u32,
+            previous_mode: .None, reason: .None, score: .None,
+            cooldowns: pe_codec.SortedMap.new<u32>(), scores: pe_codec.SortedMap.new<f32>(), data_json: .None,
+        }
+        cooldown_until: pe_codec.SortedMap.new<u32>()
+        decision: .None
+    }
+}
+
+/// Pure deterministic single-agent policy step (`policy.rs::step_policy`).
+@deterministic
+pub fn compute_policy_step(
+    agent_id: str,
+    bound: BoundPolicy,
+    obs: Observation,
+    prev_cooldowns: pe_codec.SortedMap<u32>,
+    tick: u32,
+) -> PolicyStepResult {
+    // Filter expired cooldowns
+    let cooldown_until = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..prev_cooldowns.len() {
+        if prev_cooldowns.key_at(i) is .Some(k) && prev_cooldowns.val_at_view(i) is .Some(until) {
+            let uv: u32 = until.to_owned()
+            if uv > tick { let _ = cooldown_until.insert(k.to_owned(), move uv) }
+        }
+    }
+    let cursor = match obs.policy {
+        .Some(c) => c.clone_cursor()
+        .None => bound.initial_cursor()
+    }
+    let ticks_in_mode = if tick >= cursor.since { tick - cursor.since } else { 0u32 }
+    cursor.ticks_in_mode = ticks_in_mode
+    cursor.cooldowns.clear()
+    for i in 0u64..cooldown_until.len() {
+        if cooldown_until.key_at(i) is .Some(k) && cooldown_until.val_at_view(i) is .Some(until) {
+            let rem: u32 = until.to_owned() - tick
+            let _ = cursor.cooldowns.insert(k.to_owned(), move rem)
+        }
+    }
+    if !obs.decide || !bound.enabled {
+        return PolicyStepResult { agent_id: agent_id.clone(), cursor: move cursor, cooldown_until: move cooldown_until, decision: .None }
+    }
+
+    let policy = bound.policy
+    let current = cursor.mode.clone()
+    let .Some(current_mode) = policy.modes.get_view(current) else {
+        return PolicyStepResult { agent_id: agent_id.clone(), cursor: move cursor, cooldown_until: move cooldown_until, decision: .None }
+    }
+    let timed_out = match current_mode.timeout { .Some(t) => ticks_in_mode >= t, .None => false }
+    let locked = match current_mode.min_ticks { .Some(m) => ticks_in_mode < m, .None => false }
+
+    let conditions = Vec.new<Condition>()
+    let cond_names = pe_codec.SortedMap.new<bool>()
+    let rejected = Vec.new<Alternative>()
+    let inputs = pe_codec.SortedMap.new<str>()
+    let fb = std.bytes.Bytes.with_capacity(current.len() + 2u64)
+    push_json_str(mut fb, current)
+    let _ = inputs.insert("from", std.text.from_utf8_lossy(fb.view_of()))
+    let _ = inputs.insert("ticksInMode", "${ticks_in_mode}")
+    if timed_out { let _ = inputs.insert("timedOut", "true") }
+
+    // 1. Collect & sort applicable transitions by (priority desc, index asc)
+    let app_idx = Vec.new<u64>()
+    for i in 0u64..policy.transitions.len() {
+        let t = policy.transitions[i]
+        if t.from == current || (t.from == POLICY_ANY && t.to != current) {
+            app_idx.push(i)
+        }
+    }
+    let ai: u64 = 1u64
+    while ai < app_idx.len() {
+        let aj = ai
+        while aj > 0u64 {
+            let p_prev = policy.transitions[app_idx[aj - 1u64]].priority
+            let p_cur = policy.transitions[app_idx[aj]].priority
+            let swap_needed = p_cur > p_prev || (p_cur == p_prev && app_idx[aj] < app_idx[aj - 1u64])
+            if !swap_needed { break }
+            app_idx.swap(aj - 1u64, aj)
+            aj -= 1u64
+        }
+        ai += 1u64
+    }
+
+    let chosen_mode: Option<str> = .None
+    let chosen_reason: str = "stay"
+    let chosen_score: Option<f32> = .None
+    let blocked_by_min_ticks = false
+
+    for idx_i in 0u64..app_idx.len() {
+        let t = policy.transitions[app_idx[idx_i]]
+        let .Some(target_mode) = policy.modes.get_view(t.to) else { continue }
+        let is_interrupt = t.interrupt || target_mode.interrupt
+        let on_cd = match cooldown_until.get_view(t.to) { .Some(u) => u > tick, .None => false }
+        if on_cd {
+            push_rejected_alt(mut rejected, t.to, "cooldown")
+            continue
+        }
+        if locked && !timed_out {
+            let can_interrupt = is_interrupt
+                && current_mode.interruptible
+                && (!current_mode.interrupt || target_mode.priority > current_mode.priority || t.interrupt)
+            if !can_interrupt {
+                blocked_by_min_ticks = true
+                let why = if is_interrupt && !current_mode.interruptible { "uninterruptible" } else { "minTicks" }
+                push_rejected_alt(mut rejected, t.to, why)
+                continue
+            }
+        }
+        if t.on_timeout && !timed_out {
+            push_rejected_alt(mut rejected, t.to, "notTimedOut")
+            continue
+        }
+        let all_passed = true
+        let first_fail: Option<str> = .None
+        for ci in 0u64..t.when.len() {
+            let c = t.when[ci]
+            let (passed, vj, ej) = c.evaluate(obs, tick, ticks_in_mode)
+            let cname = c.default_name()
+            if !passed && (first_fail is .None) { first_fail = .Some(cname.clone()) }
+            push_cond_dedup(mut conditions, mut cond_names, cname, passed, move vj, move ej)
+            if !passed { all_passed = false }
+        }
+        if !all_passed {
+            let fn_str = match first_fail { .Some(s) => s, .None => "failed" }
+            push_rejected_alt(mut rejected, t.to, "condition:${fn_str}")
+            continue
+        }
+        chosen_reason = match t.reason {
+            .Some(r) => r.clone()
+            .None => if t.on_timeout { "timeout" } else if is_interrupt && locked { "interrupt" } else { "transition" }
+        }
+        chosen_mode = .Some(t.to.clone())
+        break
+    }
+
+    // 2. Utility scoring
+    let scores = pe_codec.SortedMap.new<f32>()
+    let has_utility = for i in 0u64..policy.modes.len() {
+        if policy.modes.val_at_view(i) is .Some(m) {
+            if m.has_utility() { break true }
+        }
+    } else { false }
+    if has_utility {
+        let elig_names = Vec.new<str>()
+        let elig_scores = Vec.new<f64>()
+        let elig_prio = Vec.new<i32>()
+        let elig_cur = Vec.new<bool>()
+        for i in 0u64..policy.modes.len() {
+            let .Some(mname_v) = policy.modes.key_at(i) else { continue }
+            let .Some(m) = policy.modes.val_at_view(i) else { continue }
+            let mname = mname_v.to_owned()
+            let is_current = mname == current
+            if !m.has_utility() && !(is_current && m.stay_bonus != 0.0f32) { continue }
+            let total = m.base_score.to_f64()
+            for ti in 0u64..m.score.len() {
+                total += m.score[ti].evaluate(obs, tick, ticks_in_mode)
+            }
+            if is_current { total += m.stay_bonus.to_f64() }
+            let quantized = zero_f32(total.to_f32())
+            let _ = scores.insert(mname.clone(), quantized)
+            if chosen_mode is .Some(_) { continue }
+            if !is_current {
+                let on_cd = match cooldown_until.get_view(mname) { .Some(u) => u > tick, .None => false }
+                if on_cd {
+                    push_rejected_alt(mut rejected, mname, "cooldown")
+                    continue
+                }
+                if locked && !timed_out {
+                    let can_interrupt = m.interrupt && current_mode.interruptible && m.priority > current_mode.priority
+                    if !can_interrupt {
+                        blocked_by_min_ticks = true
+                        let why = if m.interrupt && !current_mode.interruptible { "uninterruptible" } else { "minTicks" }
+                        push_rejected_alt(mut rejected, mname, why)
+                        continue
+                    }
+                }
+            }
+            elig_names.push(mname)
+            elig_scores.push(quantized.to_f64())
+            elig_prio.push(m.priority)
+            elig_cur.push(is_current)
+        }
+        if (chosen_mode is .None) && !elig_names.is_empty() {
+            // Sort by (score desc, priority desc, is_current desc, name asc)
+            let order = Vec.with_capacity<u64>(elig_names.len())
+            for i in 0u64..elig_names.len() { order.push(i) }
+            let oi: u64 = 1u64
+            while oi < order.len() {
+                let oj = oi
+                while oj > 0u64 {
+                    let ia = order[oj - 1u64]
+                    let ib = order[oj]
+                    let sc = total_cmp_f64(elig_scores[ib], elig_scores[ia])
+                    let better = match sc {
+                        .Greater => true
+                        .Less => false
+                        .Equal => if elig_prio[ib] != elig_prio[ia] {
+                            elig_prio[ib] > elig_prio[ia]
+                        } else if elig_cur[ib] != elig_cur[ia] {
+                            elig_cur[ib]
+                        } else {
+                            pe_codec.cmp_str_bytes(elig_names[ib], elig_names[ia]) is .Less
+                        }
+                    }
+                    if !better { break }
+                    order.swap(oj - 1u64, oj)
+                    oj -= 1u64
+                }
+                oi += 1u64
+            }
+            let best_i = order[0u64]
+            let best_name = elig_names[best_i]
+            let best_score = elig_scores[best_i]
+            let best_is_cur = elig_cur[best_i]
+            for k in 1u64..order.len() {
+                let li = order[k]
+                push_rejected_alt(
+                    mut rejected,
+                    elig_names[li].clone(),
+                    "score ${fmt_f64_fixed3(elig_scores[li])} < ${fmt_f64_fixed3(best_score)}",
+                )
+            }
+            chosen_reason = if best_is_cur { "stay" } else if locked && !timed_out { "interrupt" } else { "utility" }
+            chosen_mode = .Some(best_name.clone())
+            chosen_score = .Some(zero_f32(best_score.to_f32()))
+        }
+        // Serialize scores map into decision inputs
+        let sb = std.bytes.Bytes.with_capacity(64u64)
+        sb.push_byte(123u8)
+        for i in 0u64..scores.len() {
+            if i > 0u64 { sb.push_byte(44u8) }
+            if scores.key_at(i) is .Some(sk) && scores.val_at_view(i) is .Some(sv) {
+                push_json_str(mut sb, sk.to_owned())
+                sb.push_byte(58u8)
+                push_json_f32(mut sb, sv)
+            }
+        }
+        sb.push_byte(125u8)
+        let _ = inputs.insert("scores", std.text.from_utf8_lossy(sb.view_of()))
+    }
+
+    let next_mode = match chosen_mode {
+        .Some(nm) => nm
+        .None => {
+            chosen_reason = if blocked_by_min_ticks { "minTicks" } else { "stay" }
+            chosen_score = match scores.get_view(current) { .Some(v) => .Some(v.to_owned()), .None => .None }
+            current.clone()
+        }
+    }
+    let changed = next_mode != current
+    if changed {
+        if current_mode.cooldown is .Some(cd) {
+            let _ = cooldown_until.insert(current.clone(), tick + cd)
+        }
+        cursor.previous_mode = .Some(current)
+        cursor.mode = next_mode.clone()
+        cursor.since = tick
+        cursor.ticks_in_mode = 0u32
+        cursor.serial = if cursor.serial < 0xffff_ffffu32 { cursor.serial + 1u32 } else { 0xffff_ffffu32 }
+        cursor.data_json = match policy.modes.get_view(next_mode) {
+            .Some(nm) => match nm.data_json { .Some(dj) => .Some(dj.clone()), .None => .None }
+            .None => .None
+        }
+    } else {
+        cursor.ticks_in_mode = ticks_in_mode
+    }
+    cursor.reason = .Some(chosen_reason.clone())
+    cursor.score = chosen_score
+    cursor.scores = move scores
+    cursor.cooldowns.clear()
+    for i in 0u64..cooldown_until.len() {
+        if cooldown_until.key_at(i) is .Some(k) && cooldown_until.val_at_view(i) is .Some(until) {
+            if until.to_owned() > tick {
+                let rem: u32 = until.to_owned() - tick
+                let _ = cursor.cooldowns.insert(k.to_owned(), move rem)
+            }
+        }
+    }
+
+    let decision = Decision {
+        agent: agent_id.clone()
+        selected: next_mode
+        reason: .Some(chosen_reason)
+        conditions: move conditions
+        rejected: move rejected
+        inputs: move inputs
+    }
+    fit_decision(mut decision)
+    PolicyStepResult { agent_id: agent_id.clone(), cursor: move cursor, cooldown_until: move cooldown_until, decision: .Some(move decision) }
+}
+
+/// Evaluates all bound policies across active agents, using `SimPool.par_chunks_mut`
+/// when multiple agents have bound policies for bit-exact 1T == 2T == 4T == 8T scaling!
+@deterministic
+pub fn NpcStorage.evaluate_policies(mut st: NpcStorage, s: Scope) {
+    let tick = st.tick
+    let plan = s.plan
+    let policy_keys = plan.policies.keys_cloned()
+    let active_ids = Vec.new<str>()
+    for i in 0u64..policy_keys.len() {
+        if st.agents.contains(policy_keys[i]) {
+            active_ids.push(policy_keys[i].clone())
+        }
+    }
+    let n = active_ids.len()
+    if n == 0u64 { return }
+
+    let results = Vec.with_capacity<PolicyStepResult>(n)
+    for _ in 0u64..n { results.push(PolicyStepResult.empty()) }
+
+    if n >= 8u64 {
+        let chunk_size: u64 = 4u64
+        std.sync.SimPool.par_chunks_mut<PolicyStepResult>(
+            mut results.items.slice_mut(0u64, n),
+            chunk_size,
+            |chunk_idx, mut chunk| {
+                let base = chunk_idx * chunk_size
+                for li in 0u64..chunk.len() {
+                    let id = active_ids[base + li]
+                    if plan.policies.get_view(id) is .Some(bound) {
+                        if st.agents.get_view(id) is .Some(agent) {
+                            chunk[li] = compute_policy_step(id, bound, agent.view, agent.cooldown_until, tick)
+                        }
+                    }
+                }
+            },
+        )
+    } else {
+        for i in 0u64..n {
+            let id = active_ids[i]
+            if plan.policies.get_view(id) is .Some(bound) {
+                if st.agents.get_view(id) is .Some(agent) {
+                    results[i] = compute_policy_step(id, bound, agent.view, agent.cooldown_until, tick)
+                }
+            }
+        }
+    }
+
+    // Commit in canonical sorted agent ID order
+    for i in 0u64..n {
+        let id = active_ids[i]
+        let .Some(agent) = st.agents.remove(id) else { continue }
+        let res = results[i]
+        agent.cooldown_until = res.cooldown_until
+        agent.view.policy = .Some(res.cursor)
+        agent.pending_decision = res.decision
+        let _ = st.agents.insert(id.clone(), move agent)
+    }
+}

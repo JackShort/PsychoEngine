@@ -1,0 +1,1343 @@
+/// Live editor hand tools & interactive scene manipulation:
+/// - Translate, rotate & scale handles (`4e701882d`)
+/// - Multi-select, marquee selection & group manipulation (`6cff9681d`)
+/// - Copy/duplicate, recursive delete & single-step atomic undo/redo (`72b1efa90`)
+/// - Model & prefab catalog placement with slope alignment & 15° turns (`1681a03e0`)
+/// - Grid, edge-alignment, collision-stop & ground-settle snapping (`e96e573b5`)
+/// - Non-blocking concurrent build & hand edit coalescing (`cb6cbb8eb`)
+/// - Concurrent agent/hand conflict resolution keeping agent work (`103d6708b`)
+/// - Live game parameter reload tracking (`16cabe6cf`)
+///
+/// 1:1 pure-Venom port of `origin/main` (`8cb8a1e02`) `tools/live/{hand,handles,place,host,edit}.mjs`.
+namespace pe_modeler
+
+// ---------------------------------------------------------------------------
+// 1. Quaternion, ZXY Euler, Linear Frame & Camera Ray Math (`4e701882d`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct HandAabb {
+    pub lo: DVec3
+    pub hi: DVec3
+}
+
+pub fn HandAabb.center(b: HandAabb) -> DVec3 {
+    (b.lo + b.hi) * 0.5
+}
+
+pub fn HandAabb.size(b: HandAabb) -> DVec3 {
+    b.hi - b.lo
+}
+
+/// Shortest quaternion taking direction `from` to direction `to` (`hand.mjs::qbetween`).
+@deterministic
+pub fn hand_qbetween(from: DVec3, to: DVec3) -> pe_math.DQuat {
+    let la = DVec3.length(from)
+    let lb = DVec3.length(to)
+    if la <= 1.0e-9 || lb <= 1.0e-9 { return pe_math.DQuat.identity() }
+    let a = from * (1.0 / la)
+    let b = to * (1.0 / lb)
+    let d = DVec3.dot(a, b)
+    if d < -0.99999 {
+        let ref_ax = if std.f64.abs(a.x) < 0.9 { DVec3.X } else { DVec3.Z }
+        let ax = unwrap.dvec3_normalize_or(DVec3.cross(a, ref_ax), DVec3.Y)
+        return pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(ax.x, ax.y, ax.z), pe_math.PI_F64)
+    }
+    let c = DVec3.cross(a, b)
+    pe_math.DQuat.from_xyzw(c.x, c.y, c.z, 1.0 + d).normalize()
+}
+
+@deterministic
+priv fn wrap_deg(d: f64) -> f64 {
+    let m = ((d + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+    if m == 0.0 { 0.0 } else { m }
+}
+
+/// Converts unit quaternion to ZXY intrinsic Euler angles in degrees (`hand.mjs::toEuler`).
+@deterministic
+pub fn hand_to_euler_deg(q_in: pe_math.DQuat) -> [f64; 3] {
+    let q = q_in.normalize()
+    let rad = pe_math.PI_F64 / 180.0
+    let sx = 2.0 * (q.w * q.x - q.y * q.z)
+    if std.f64.abs(sx) > 0.99999 {
+        let sign_x = if sx >= 0.0 { 90.0 } else { -90.0 }
+        return [sign_x, wrap_deg(2.0 * std.f64.atan2(q.y, q.w) / rad), 0.0]
+    }
+    let ex = std.f64.asin(unwrap.f64_clamp(sx, -1.0, 1.0)) / rad
+    let ey = std.f64.atan2(2.0 * (q.x * q.z + q.w * q.y), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)) / rad
+    let ez = std.f64.atan2(2.0 * (q.x * q.y + q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z)) / rad
+    [ex, ey, ez]
+}
+
+/// Converts ZXY Euler degrees `[x, y, z]` to a unit quaternion (`hand.mjs::fromEuler`).
+@deterministic
+pub fn hand_from_euler_deg(deg: [f64; 3]) -> pe_math.DQuat {
+    let rad = pe_math.PI_F64 / 180.0
+    let qy = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_y(), deg[1u64] * rad)
+    let qx = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_x(), deg[0u64] * rad)
+    let qz = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_z(), deg[2u64] * rad)
+    qy.mul_quat(qx).mul_quat(qz).normalize()
+}
+
+@deterministic
+priv fn tidy_f64(v: f64, scale: f64) -> f64 {
+    let s = v * scale
+    let fl = std.f64.floor(s)
+    let r = if s - fl >= 0.5 { fl + 1.0 } else { fl }
+    let q = r / scale
+    if q == 0.0 { 0.0 } else { q }
+}
+
+@deterministic
+pub fn hand_tidy_vec3(v: DVec3, scale: f64) -> DVec3 {
+    DVec3.new(tidy_f64(v.x, scale), tidy_f64(v.y, scale), tidy_f64(v.z, scale))
+}
+
+@deterministic
+pub fn hand_canonical_quat(q_in: pe_math.DQuat) -> pe_math.DQuat {
+    let q = q_in.normalize()
+    let s = if q.w < 0.0 { -1.0 } else { 1.0 }
+    pe_math.DQuat.from_xyzw(
+        tidy_f64(q.x * s, 1.0e7),
+        tidy_f64(q.y * s, 1.0e7),
+        tidy_f64(q.z * s, 1.0e7),
+        tidy_f64(q.w * s, 1.0e7),
+    )
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandMat3 {
+    pub x_axis: DVec3
+    pub y_axis: DVec3
+    pub z_axis: DVec3
+}
+
+@deterministic
+priv fn hand_qrot_vec(q: pe_math.DQuat, v: DVec3) -> DVec3 {
+    let r = q.mul_vec3(pe_math.DVec3.new(v.x, v.y, v.z))
+    DVec3.new(r.x, r.y, r.z)
+}
+
+@deterministic
+priv fn hand_mat3_mul_vec(m: HandMat3, v: DVec3) -> DVec3 {
+    m.x_axis * v.x + m.y_axis * v.y + m.z_axis * v.z
+}
+
+@deterministic
+priv fn hand_linear(q: pe_math.DQuat, s: DVec3) -> HandMat3 {
+    HandMat3 {
+        x_axis: hand_qrot_vec(q, DVec3.X) * s.x
+        y_axis: hand_qrot_vec(q, DVec3.Y) * s.y
+        z_axis: hand_qrot_vec(q, DVec3.Z) * s.z
+    }
+}
+
+@deterministic
+priv fn hand_invert_mat3(m: HandMat3) -> Option<HandMat3> {
+    let r0 = DVec3.cross(m.y_axis, m.z_axis)
+    let r1 = DVec3.cross(m.z_axis, m.x_axis)
+    let r2 = DVec3.cross(m.x_axis, m.y_axis)
+    let det = DVec3.dot(m.x_axis, r0)
+    if std.f64.abs(det) < 1.0e-12 { return .None }
+    let inv = 1.0 / det
+    .Some(HandMat3 {
+        x_axis: DVec3.new(r0.x * inv, r1.x * inv, r2.x * inv)
+        y_axis: DVec3.new(r0.y * inv, r1.y * inv, r2.y * inv)
+        z_axis: DVec3.new(r0.z * inv, r1.z * inv, r2.z * inv)
+    })
+}
+
+/// Projects world point `p` via column-major 4x4 clip matrix `m` onto viewport `(w, h)` (`hand.mjs::project`).
+@deterministic
+pub fn hand_project(p: DVec3, m: [f64; 16], w: f64, h: f64) -> Option<[f64; 3]> {
+    let cw = m[3u64] * p.x + m[7u64] * p.y + m[11u64] * p.z + m[15u64]
+    if cw <= 1.0e-4 { return .None }
+    let cx = m[0u64] * p.x + m[4u64] * p.y + m[8u64] * p.z + m[12u64]
+    let cy = m[1u64] * p.x + m[5u64] * p.y + m[9u64] * p.z + m[13u64]
+    .Some([(cx / cw * 0.5 + 0.5) * w, (0.5 - cy / cw * 0.5) * h, cw])
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandRay {
+    pub origin: DVec3
+    pub dir: DVec3
+}
+
+/// Distance along `axis` passing nearest to `ray` (`hand.mjs::along`).
+@deterministic
+pub fn hand_along_axis(r: HandRay, origin: DVec3, axis: DVec3) -> Option<f64> {
+    let w = origin - r.origin
+    let b = DVec3.dot(axis, r.dir)
+    let rest = 1.0 - b * b
+    if rest < 1.0e-3 { return .None }
+    .Some((b * DVec3.dot(r.dir, w) - DVec3.dot(axis, w)) / rest)
+}
+
+/// Intersection of `ray` with plane `(origin, normal)` (`hand.mjs::across`).
+@deterministic
+pub fn hand_across_plane(r: HandRay, origin: DVec3, normal: DVec3) -> Option<DVec3> {
+    let d = DVec3.dot(normal, r.dir)
+    if std.f64.abs(d) < 0.02 { return .None }
+    let t = DVec3.dot(normal, origin - r.origin) / d
+    if t > 0.0 { .Some(r.origin + r.dir * t) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live Scene Graph, Ground Heightfield & Multi-Select Operations (`4e701882d`, `6cff9681d`)
+// ---------------------------------------------------------------------------
+
+pub struct HandGround {
+    pub flat_y: f64
+    pub size: u64
+    pub step: f64
+    pub heights: Vec<f64>
+}
+
+pub fn HandGround.flat(y: f64) -> HandGround {
+    HandGround { flat_y: y, size: 0u64, step: 1.0, heights: Vec.new<f64>() }
+}
+
+/// Samples ground elevation at `(x, z)` (`hand.mjs::groundOf`).
+@deterministic
+pub fn HandGround.height_at(g: HandGround, x: f64, z: f64) -> Option<f64> {
+    if g.heights.is_empty() || g.size < 2u64 {
+        return .Some(g.flat_y)
+    }
+    let half = (g.size - 1u64).to_f64() * 0.5
+    let u = x / g.step + half
+    let v = z / g.step + half
+    let max_i = (g.size - 1u64).to_f64()
+    if !(u >= 0.0 && v >= 0.0 && u <= max_i && v <= max_i) {
+        return .None
+    }
+    let i_raw = std.f64.floor(u).to_u64()
+    let j_raw = std.f64.floor(v).to_u64()
+    let i = if i_raw >= g.size - 1u64 { g.size - 2u64 } else { i_raw }
+    let j = if j_raw >= g.size - 1u64 { g.size - 2u64 } else { j_raw }
+    let a = u - i.to_f64()
+    let b = v - j.to_f64()
+    let h00 = g.heights[j * g.size + i]
+    let h10 = g.heights[j * g.size + i + 1u64]
+    let h01 = g.heights[(j + 1u64) * g.size + i]
+    let h11 = g.heights[(j + 1u64) * g.size + i + 1u64]
+    .Some((h00 * (1.0 - a) + h10 * a) * (1.0 - b) + (h01 * (1.0 - a) + h11 * a) * b)
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandLivePose {
+    pub translation: DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: DVec3
+}
+
+pub struct HandEntity {
+    pub id: str
+    pub name: str
+    pub parent: Option<str>
+    pub translation: DVec3
+    pub rotation: pe_math.DQuat
+    pub scale: DVec3
+    pub bounds: Option<HandAabb>
+    pub is_light: bool
+    pub live: Option<HandLivePose>
+}
+
+pub fn HandEntity.box_entity(id: str, name: str, parent: Option<str>, translation: DVec3, half_ext: DVec3) -> HandEntity {
+    HandEntity {
+        id: id.clone()
+        name: name.clone()
+        parent: match parent { .Some(p) => .Some(p.clone()), .None => .None }
+        translation
+        rotation: pe_math.DQuat.identity()
+        scale: DVec3.ONE
+        bounds: .Some(HandAabb { lo: -half_ext, hi: half_ext })
+        is_light: false
+        live: .None
+    }
+}
+
+pub fn HandEntity.clone_entity(e: HandEntity) -> HandEntity {
+    HandEntity {
+        id: e.id.clone()
+        name: e.name.clone()
+        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        translation: e.translation
+        rotation: e.rotation
+        scale: e.scale
+        bounds: e.bounds
+        is_light: e.is_light
+        live: e.live
+    }
+}
+
+pub struct HandWorldPose {
+    pub pos: DVec3
+    pub linear: HandMat3
+    pub quat: pe_math.DQuat
+    pub parent_pos: Option<DVec3>
+    pub parent_linear: Option<HandMat3>
+    pub parent_quat: Option<pe_math.DQuat>
+}
+
+pub struct HandScene {
+    pub entities: std.BTreeMap<str, HandEntity>
+    pub ground: HandGround
+}
+
+pub fn HandScene.new(move ground: HandGround) -> HandScene {
+    HandScene { entities: std.BTreeMap.new<str, HandEntity>(), ground: move ground }
+}
+
+pub fn HandScene.add(mut sc: HandScene, move entity: HandEntity) {
+    let key = entity.id.clone()
+    sc.entities.insert(move key, move entity)
+}
+
+pub fn HandScene.clone_scene(sc: HandScene) -> HandScene {
+    let ents = std.BTreeMap.new<str, HandEntity>()
+    sc.entities.for_each { k, v =>
+        ents.insert(k.clone(), v.clone_entity())
+    }
+    let hs = Vec.with_capacity<f64>(sc.ground.heights.len())
+    for i in 0u64..sc.ground.heights.len() { hs.push(sc.ground.heights[i]) }
+    HandScene {
+        entities: move ents
+        ground: HandGround { flat_y: sc.ground.flat_y, size: sc.ground.size, step: sc.ground.step, heights: move hs }
+    }
+}
+
+priv fn HandScene.world_rec(sc: HandScene, id: str, depth: u64) -> Option<HandWorldPose> {
+    let .Some(e) = sc.entities.get_view(id) else { return .None }
+    let own_m = hand_linear(e.rotation, e.scale)
+    let up_opt: Option<HandWorldPose> = if depth < 256u64 {
+        match e.parent {
+            .Some(pid) => sc.world_rec(pid, depth + 1u64)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let (p_pos, p_lin, p_q): (Option<DVec3>, Option<HandMat3>, Option<pe_math.DQuat>) = match up_opt {
+        .Some(u) => (Option<DVec3>.Some(u.pos), Option<HandMat3>.Some(u.linear), Option<pe_math.DQuat>.Some(u.quat))
+        .None => (Option<DVec3>.None, Option<HandMat3>.None, Option<pe_math.DQuat>.None)
+    }
+    if e.live is .Some(lv) {
+        return .Some(HandWorldPose {
+            pos: lv.translation
+            linear: hand_linear(lv.rotation, lv.scale)
+            quat: lv.rotation.normalize()
+            parent_pos: p_pos
+            parent_linear: p_lin
+            parent_quat: p_q
+        })
+    }
+    match up_opt {
+        .Some(up) => .Some(HandWorldPose {
+            pos: up.pos + hand_mat3_mul_vec(up.linear, e.translation)
+            linear: HandMat3 {
+                x_axis: hand_mat3_mul_vec(up.linear, own_m.x_axis)
+                y_axis: hand_mat3_mul_vec(up.linear, own_m.y_axis)
+                z_axis: hand_mat3_mul_vec(up.linear, own_m.z_axis)
+            }
+            quat: up.quat.mul_quat(e.rotation).normalize()
+            parent_pos: p_pos
+            parent_linear: p_lin
+            parent_quat: p_q
+        })
+        .None => {
+            let gy = match sc.ground.height_at(e.translation.x, e.translation.z) { .Some(y) => y, .None => 0.0 }
+            .Some(HandWorldPose {
+                pos: DVec3.new(e.translation.x, e.translation.y + gy, e.translation.z)
+                linear: own_m
+                quat: e.rotation.normalize()
+                parent_pos: .None
+                parent_linear: .None
+                parent_quat: .None
+            })
+        }
+    }
+}
+
+/// World-space pose of `id` (`hand.mjs::scene().world`).
+pub fn HandScene.world(sc: HandScene, id: str) -> Option<HandWorldPose> {
+    sc.world_rec(id, 0u64)
+}
+
+/// Project-stored translation placing `id` at world position `p` (`hand.mjs::stored`).
+pub fn HandScene.stored_translation(sc: HandScene, id: str, p: DVec3) -> Option<DVec3> {
+    let .Some(e) = sc.entities.get_view(id) else { return .None }
+    let .Some(w) = sc.world(id) else { return .None }
+    match (w.parent_pos, w.parent_linear) {
+        (.Some(up_p), .Some(up_m)) => match hand_invert_mat3(up_m) {
+            .Some(inv) => .Some(hand_mat3_mul_vec(inv, p - up_p))
+            .None => .Some(e.translation)
+        }
+        _ => {
+            let gy = match sc.ground.height_at(p.x, p.z) { .Some(y) => y, .None => 0.0 }
+            .Some(DVec3.new(p.x, p.y - gy, p.z))
+        }
+    }
+}
+
+/// World-space bounding corners of `id` (`hand.mjs::corners`).
+pub fn HandScene.corners(sc: HandScene, id: str) -> Vec<DVec3> {
+    let .Some(e) = sc.entities.get_view(id) else { return Vec.new<DVec3>() }
+    let .Some(w) = sc.world(id) else { return Vec.new<DVec3>() }
+    let .Some(b) = e.bounds else {
+        let one = Vec.with_capacity<DVec3>(1u64)
+        one.push(w.pos)
+        return one
+    }
+    let out = Vec.with_capacity<DVec3>(8u64)
+    for i in 0u32..8u32 {
+        let cx = if (i & 1u32) != 0u32 { b.hi.x } else { b.lo.x }
+        let cy = if (i & 2u32) != 0u32 { b.hi.y } else { b.lo.y }
+        let cz = if (i & 4u32) != 0u32 { b.hi.z } else { b.lo.z }
+        out.push(w.pos + hand_mat3_mul_vec(w.linear, DVec3.new(cx, cy, cz)))
+    }
+    out
+}
+
+/// Returns `id` and all descendants attached beneath it (`hand.mjs::tree`).
+pub fn HandScene.tree(sc: HandScene, id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if sc.entities.get_view(id) is .None { return out }
+    out.push(id.clone())
+    let cursor = 0u64
+    while cursor < out.len() && out.len() < 4096u64 {
+        let cur = out[cursor].clone()
+        sc.entities.for_each { eid, ent =>
+            if ent.parent is .Some(pid) {
+                if pid == cur {
+                    out.push(eid.clone())
+                }
+            }
+        }
+        cursor += 1u64
+    }
+    out
+}
+
+/// Filters `ids` keeping only topmost entities whose ancestors are not also selected (`hand.mjs::topmost`, `6cff9681d`).
+pub fn HandScene.topmost(sc: HandScene, ids: [str]) -> Vec<str> {
+    let set = std.BTreeSet.new<str>()
+    for i in 0u64..ids.len() { let _ = set.insert(ids[i].clone()) }
+    let out = Vec.with_capacity<str>(ids.len())
+    let emitted = std.BTreeSet.new<str>()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if emitted.contains(id) || sc.entities.get_view(id) is .None { continue }
+        let ancestor_selected = false
+        let cur = id.clone()
+        let steps = 0u64
+        while steps < 256u64 {
+            let .Some(ent) = sc.entities.get_view(cur) else { break }
+            let .Some(pid) = ent.parent else { break }
+            if set.contains(pid) { ancestor_selected = true; break }
+            cur = pid.clone()
+            steps += 1u64
+        }
+        if !ancestor_selected {
+            let _ = emitted.insert(id.clone())
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// World-space bounding box enclosing `ids` and all their descendants (`hand.mjs::around`).
+pub fn HandScene.around(sc: HandScene, ids: [str]) -> Option<HandAabb> {
+    let lo = DVec3.new(unwrap.F64_POS_INF, unwrap.F64_POS_INF, unwrap.F64_POS_INF)
+    let hi = DVec3.new(-unwrap.F64_POS_INF, -unwrap.F64_POS_INF, -unwrap.F64_POS_INF)
+    let any = false
+    for i in 0u64..ids.len() {
+        let sub = sc.tree(ids[i])
+        for si in 0u64..sub.len() {
+            let cs = sc.corners(sub[si])
+            for ci in 0u64..cs.len() {
+                lo = dvec3_min(lo, cs[ci])
+                hi = dvec3_max(hi, cs[ci])
+                any = true
+            }
+        }
+    }
+    if any { .Some(HandAabb { lo, hi }) } else { .None }
+}
+
+/// Handle pivot point: entity origin for 1 entity, or bounding box center for multi-select (`hand.mjs::middle`).
+pub fn HandScene.middle(sc: HandScene, ids: [str]) -> Option<DVec3> {
+    if ids.len() == 1u64 {
+        return match sc.world(ids[0u64]) { .Some(w) => .Some(w.pos), .None => .None }
+    }
+    match sc.around(ids) { .Some(b) => .Some(b.center()), .None => .None }
+}
+
+/// Marquee rectangle multi-select (`hand.mjs::within`, `6cff9681d`): returns topmost entities
+/// whose corners all project inside `[x0, y0, x1, y1]`, ordered nearest-first.
+pub fn HandScene.within_rect(sc: HandScene, rect: [f64; 4], clip: [f64; 16], w: f64, h: f64) -> Vec<str> {
+    let hits = Vec.new<(f64, str)>()
+    sc.entities.for_each { eid, ent =>
+        if !(ent.bounds is .None && !ent.is_light) {
+            let cs = sc.corners(eid)
+            if !cs.is_empty() {
+                let near = unwrap.F64_POS_INF
+                let whole = true
+                for ci in 0u64..cs.len() {
+                    match hand_project(cs[ci], clip, w, h) {
+                        .Some(p) => {
+                            if p[2u64] < near { near = p[2u64] }
+                            if p[0u64] < rect[0u64] || p[0u64] > rect[2u64] || p[1u64] < rect[1u64] || p[1u64] > rect[3u64] {
+                                whole = false
+                                break
+                            }
+                        }
+                        .None => { whole = false; break }
+                    }
+                }
+                if whole { hits.push((near, eid.clone())) }
+            }
+        }
+    }
+    let si = 1u64
+    while si < hits.len() {
+        let kd = hits[si].0
+        let ks = hits[si].1.clone()
+        let sj = si
+        while sj > 0u64 && kd < hits[sj - 1u64].0 {
+            hits[sj] = (hits[sj - 1u64].0, hits[sj - 1u64].1.clone())
+            sj -= 1u64
+        }
+        hits[sj] = (kd, move ks)
+        si += 1u64
+    }
+    let ids = Vec.with_capacity<str>(hits.len())
+    for i in 0u64..hits.len() { ids.push(hits[i].1.clone()) }
+    sc.topmost(ids.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Transform Change Computation (`move`, `turn`, `scale`) (`4e701882d`, `6cff9681d`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HandEditKind {
+    Move
+    Turn
+    Scale
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandTransformChange {
+    pub translation: Option<DVec3>
+    pub rotation: Option<pe_math.DQuat>
+    pub scale: Option<DVec3>
+}
+
+pub struct HandEditOp {
+    pub kind: HandEditKind
+    pub by_vec: DVec3
+    pub by_quat: pe_math.DQuat
+    pub pivot: DVec3
+    pub follow_ground: bool
+}
+
+/// Computes per-entity transform updates for move, rotate, or scale (`hand.mjs::change`, `4e701882d` + `6cff9681d`).
+/// - `Move`: optionally preserves height above ground for root entities (`follow_ground`).
+/// - `Turn`: rotates about `pivot` and updates child-space rotation + translation.
+/// - `Scale`: single entity scales along its local axes; multi-select scales along nearest world axes
+///   and scales offsets from `pivot`!
+pub fn hand_compute_changes(
+    sc: HandScene,
+    ids: [str],
+    op: HandEditOp,
+) -> std.BTreeMap<str, HandTransformChange> {
+    let out = std.BTreeMap.new<str, HandTransformChange>()
+    let single = ids.len() == 1u64
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(e) = sc.entities.get_view(id) else { continue }
+        let .Some(w) = sc.world(id) else { continue }
+        let up_q = match w.parent_quat { .Some(q) => q, .None => pe_math.DQuat.identity() }
+        let up_q_inv = pe_math.DQuat.from_xyzw(-up_q.x, -up_q.y, -up_q.z, up_q.w)
+        let is_live = e.live is .Some(_)
+
+        match op.kind {
+            .Move => {
+                let target_w = w.pos + op.by_vec
+                let .Some(t_raw) = sc.stored_translation(id, target_w) else { continue }
+                let t = t_raw
+                if w.parent_pos is .None && (op.follow_ground || sc.ground.height_at(target_w.x, target_w.z) is .None) {
+                    if sc.stored_translation(id, w.pos) is .Some(orig_s) {
+                        t = DVec3.new(t.x, orig_s.y + op.by_vec.y, t.z)
+                    }
+                }
+                let rot_opt: Option<pe_math.DQuat> = if is_live {
+                    .Some(hand_canonical_quat(up_q_inv.mul_quat(w.quat)))
+                } else {
+                    .None
+                }
+                out.insert(id.clone(), HandTransformChange {
+                    translation: .Some(hand_tidy_vec3(t, 10000.0))
+                    rotation: rot_opt
+                    scale: .None
+                })
+            }
+            .Turn => {
+                let next_rot = hand_canonical_quat(up_q_inv.mul_quat(op.by_quat).mul_quat(w.quat))
+                let p = op.pivot + hand_qrot_vec(op.by_quat, w.pos - op.pivot)
+                let tr_opt: Option<DVec3> = if is_live || unwrap.dvec3_distance(p, w.pos) > 1.0e-5 {
+                    match sc.stored_translation(id, p) {
+                        .Some(st) => .Some(hand_tidy_vec3(st, 10000.0))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                out.insert(id.clone(), HandTransformChange {
+                    translation: tr_opt
+                    rotation: .Some(next_rot)
+                    scale: .None
+                })
+            }
+            .Scale => {
+                let f = if single {
+                    op.by_vec
+                } else {
+                    // Nearest world axis takes its factor (`6cff9681d`)
+                    let pick_f = |col: DVec3| -> f64 {
+                        let a = unwrap.dvec3_normalize_or(col, DVec3.X)
+                        let ax = std.f64.abs(a.x); let ay = std.f64.abs(a.y); let az = std.f64.abs(a.z)
+                        if ax >= ay && ax >= az { op.by_vec.x } else if ay >= az { op.by_vec.y } else { op.by_vec.z }
+                    }
+                    DVec3.new(pick_f(w.linear.x_axis), pick_f(w.linear.y_axis), pick_f(w.linear.z_axis))
+                }
+                let ns = DVec3.new(
+                    unwrap.f64_max(0.001, e.scale.x * f.x),
+                    unwrap.f64_max(0.001, e.scale.y * f.y),
+                    unwrap.f64_max(0.001, e.scale.z * f.z),
+                )
+                let rot_opt: Option<pe_math.DQuat> = if is_live {
+                    .Some(hand_canonical_quat(up_q_inv.mul_quat(w.quat)))
+                } else {
+                    .None
+                }
+                let p = if single {
+                    w.pos
+                } else {
+                    let rel = w.pos - op.pivot
+                    op.pivot + DVec3.new(rel.x * op.by_vec.x, rel.y * op.by_vec.y, rel.z * op.by_vec.z)
+                }
+                let tr_opt: Option<DVec3> = if is_live || unwrap.dvec3_distance(p, w.pos) > 1.0e-5 {
+                    match sc.stored_translation(id, p) {
+                        .Some(st) => .Some(hand_tidy_vec3(st, 10000.0))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                out.insert(id.clone(), HandTransformChange {
+                    translation: tr_opt
+                    rotation: rot_opt
+                    scale: .Some(hand_tidy_vec3(ns, 10000.0))
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Applies `changes` in place to `sc`, clearing `live` override (`hand.mjs::place`).
+pub fn HandScene.apply_changes(mut sc: HandScene, changes: std.BTreeMap<str, HandTransformChange>) {
+    changes.for_each { id, ch =>
+        if sc.entities.get_view(id) is .Some(orig) {
+            let e = orig.clone_entity()
+            if ch.translation is .Some(t) { e.translation = t }
+            if ch.rotation is .Some(r) { e.rotation = r }
+            if ch.scale is .Some(s) { e.scale = s }
+            e.live = .None
+            sc.entities.insert(id.clone(), move e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Grid, Edge, Collision-Stop & Ground-Settle Snapping (`e96e573b5`)
+// ---------------------------------------------------------------------------
+
+/// Snaps scalar `v` to multiples of `step` (`hand.mjs::snap`).
+@deterministic
+pub fn hand_snap_grid(v: f64, step: f64) -> f64 {
+    if step <= 0.0 { return v }
+    let q = v / step
+    let fl = std.f64.floor(q)
+    let r = if q - fl >= 0.5 { fl + 1.0 } else { fl }
+    let out = r * step
+    if out == 0.0 { 0.0 } else { out }
+}
+
+pub struct SnapBox {
+    pub id: str
+    pub aabb: HandAabb
+}
+
+pub struct SnapEdgeGuide {
+    pub axis: u32
+    pub target_id: str
+    pub from: DVec3
+    pub to: DVec3
+}
+
+pub struct EdgeSnapResult {
+    pub offset: DVec3
+    pub guides: Vec<SnapEdgeGuide>
+}
+
+/// Collects world AABBs of all entities except `selected_ids` and their descendants (`hand.mjs::others`).
+pub fn hand_other_boxes(sc: HandScene, selected_ids: [str]) -> Vec<SnapBox> {
+    let excluded = std.BTreeSet.new<str>()
+    for i in 0u64..selected_ids.len() {
+        let sub = sc.tree(selected_ids[i])
+        for si in 0u64..sub.len() { let _ = excluded.insert(sub[si].clone()) }
+    }
+    let out = Vec.new<SnapBox>()
+    sc.entities.for_each { eid, ent =>
+        if !(ent.bounds is .None || excluded.contains(eid)) {
+            let cs = sc.corners(eid)
+            if !cs.is_empty() {
+                let lo = cs[0u64]; let hi = cs[0u64]
+                for ci in 1u64..cs.len() { lo = dvec3_min(lo, cs[ci]); hi = dvec3_max(hi, cs[ci]) }
+                out.push(SnapBox { id: eid.clone(), aabb: HandAabb { lo, hi } })
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn vec3_comp(v: DVec3, ax: u32) -> f64 {
+    match ax { 0u32 => v.x, 1u32 => v.y, _ => v.z }
+}
+
+@deterministic
+priv fn vec3_with_comp(v: DVec3, ax: u32, val: f64) -> DVec3 {
+    match ax {
+        0u32 => DVec3.new(val, v.y, v.z)
+        1u32 => DVec3.new(v.x, val, v.z)
+        _    => DVec3.new(v.x, v.y, val)
+    }
+}
+
+/// Aligns box faces or midpoints with nearby boxes within `tolerance` and `reach` (`hand.mjs::meet`, `e96e573b5`).
+pub fn hand_snap_edges(
+    box_a: HandAabb,
+    boxes: [SnapBox],
+    axes: [u32],
+    tolerance: f64,
+    reach: f64,
+) -> EdgeSnapResult {
+    let by = DVec3.ZERO
+    let guides = Vec.new<SnapEdgeGuide>()
+    let pairs: [(u64, u64); 5] = [(0u64, 0u64), (0u64, 1u64), (1u64, 0u64), (1u64, 1u64), (2u64, 2u64)]
+
+    for ai in 0u64..axes.len() {
+        let ax = axes[ai]
+        let j = if ax == 0u32 { 1u32 } else { 0u32 }
+        let k = if ax == 2u32 { 1u32 } else { 2u32 }
+        let m_lo = vec3_comp(box_a.lo, ax)
+        let m_hi = vec3_comp(box_a.hi, ax)
+        let mine: [f64; 3] = [m_lo, m_hi, (m_lo + m_hi) * 0.5]
+
+        let has_best = false
+        let best_d = 0.0
+        let best_cost = unwrap.F64_POS_INF
+        let best_val = 0.0
+        let best_idx = 0u64
+
+        for bi in 0u64..boxes.len() {
+            let ob = boxes[bi].aabb
+            let o_lo = vec3_comp(ob.lo, ax)
+            let o_hi = vec3_comp(ob.hi, ax)
+            if o_lo > m_hi + reach || o_hi < m_lo - reach { continue }
+            let away_j = unwrap.f64_max(vec3_comp(ob.lo, j) - vec3_comp(box_a.hi, j), vec3_comp(box_a.lo, j) - vec3_comp(ob.hi, j))
+            let away_k = unwrap.f64_max(vec3_comp(ob.lo, k) - vec3_comp(box_a.hi, k), vec3_comp(box_a.lo, k) - vec3_comp(ob.hi, k))
+            let away = unwrap.f64_max(0.0, unwrap.f64_max(away_j, away_k))
+            if away > reach { continue }
+            let its: [f64; 3] = [o_lo, o_hi, (o_lo + o_hi) * 0.5]
+            for pi in 0u64..5u64 {
+                let (pa, pb) = pairs[pi]
+                let d = its[pb] - mine[pa]
+                let cost = std.f64.abs(d) + away * 1.0e-3 + (if pa == 2u64 { 1.0e-3 } else { 0.0 })
+                if std.f64.abs(d) <= tolerance && (!has_best || cost < best_cost) {
+                    has_best = true
+                    best_d = d
+                    best_cost = cost
+                    best_val = its[pb]
+                    best_idx = bi
+                }
+            }
+        }
+        if has_best {
+            by = vec3_with_comp(by, ax, best_d)
+            let ob = boxes[best_idx].aabb
+            let line_ax = if ax == 0u32 { 2u32 } else { 0u32 }
+            let rest_ax = 3u32 - ax - line_ax
+            let a = vec3_with_comp(DVec3.ZERO, ax, best_val)
+            let b = a
+            a = vec3_with_comp(a, line_ax, unwrap.f64_min(vec3_comp(box_a.lo, line_ax), vec3_comp(ob.lo, line_ax)))
+            b = vec3_with_comp(b, line_ax, unwrap.f64_max(vec3_comp(box_a.hi, line_ax), vec3_comp(ob.hi, line_ax)))
+            let r_val = if rest_ax == 1u32 { box_a.lo.y } else { (vec3_comp(box_a.lo, rest_ax) + vec3_comp(box_a.hi, rest_ax)) * 0.5 }
+            a = vec3_with_comp(a, rest_ax, r_val)
+            b = vec3_with_comp(b, rest_ax, r_val)
+            guides.push(SnapEdgeGuide { axis: ax, target_id: boxes[best_idx].id.clone(), from: a, to: b })
+        }
+    }
+    EdgeSnapResult { offset: by, guides: move guides }
+}
+
+/// Distance along `axis` (in direction `sign`) until `box_a` touches the nearest blocking box (`hand.mjs::until`).
+pub fn hand_snap_until(box_a: HandAabb, boxes: [SnapBox], axis: u32, sign: f64) -> Option<(f64, str)> {
+    let j = if axis == 0u32 { 1u32 } else { 0u32 }
+    let k = if axis == 2u32 { 1u32 } else { 2u32 }
+    let best_d = unwrap.F64_POS_INF
+    let best_id: Option<str> = .None
+    for bi in 0u64..boxes.len() {
+        let ob = boxes[bi].aabb
+        if vec3_comp(ob.lo, j) >= vec3_comp(box_a.hi, j) - 1.0e-3
+            || vec3_comp(ob.hi, j) <= vec3_comp(box_a.lo, j) + 1.0e-3
+            || vec3_comp(ob.lo, k) >= vec3_comp(box_a.hi, k) - 1.0e-3
+            || vec3_comp(ob.hi, k) <= vec3_comp(box_a.lo, k) + 1.0e-3
+        {
+            continue
+        }
+        let d = if sign > 0.0 {
+            vec3_comp(ob.lo, axis) - vec3_comp(box_a.hi, axis)
+        } else {
+            vec3_comp(box_a.lo, axis) - vec3_comp(ob.hi, axis)
+        }
+        if d > 1.0e-3 && d < best_d {
+            best_d = d
+            best_id = .Some(boxes[bi].id.clone())
+        }
+    }
+    match move best_id {
+        .Some(id) => .Some((sign * best_d, move id))
+        .None => .None
+    }
+}
+
+/// Vertical drop delta settling `box_a` onto the highest supporting box or terrain beneath its center (`hand.mjs::settle`).
+pub fn hand_settle_on_ground(box_a: HandAabb, boxes: [SnapBox], ground_y: Option<f64>) -> Option<(f64, Option<str>)> {
+    let mid = box_a.center()
+    let top = ground_y
+    let on: Option<str> = .None
+    for bi in 0u64..boxes.len() {
+        let ob = boxes[bi].aabb
+        if ob.lo.x < mid.x && mid.x < ob.hi.x && ob.lo.z < mid.z && mid.z < ob.hi.z && ob.hi.y <= mid.y {
+            let higher = match top { .Some(t) => ob.hi.y > t + 1.0e-4, .None => true }
+            if higher {
+                top = .Some(ob.hi.y)
+                on = .Some(boxes[bi].id.clone())
+            }
+        }
+    }
+    match top {
+        .Some(t) => .Some((t - box_a.lo.y, move on))
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Unique Naming, Copy/Delete & Atomic Undo/Redo Session (`72b1efa90`)
+// ---------------------------------------------------------------------------
+
+/// Generates the next free numbered identifier (`desk-3` -> `desk-4`, `crate` -> `crate-2`, `hand.mjs::nextName`).
+pub fn hand_next_name(name: str, mut used: std.BTreeSet<str>, gap: str) -> str {
+    let bytes: [u8] = name
+    let n = bytes.len()
+    let dig_start = n
+    while dig_start > 0u64 && bytes[dig_start - 1u64] >= 48u8 && bytes[dig_start - 1u64] <= 57u8 {
+        dig_start -= 1u64
+    }
+    let has_digits = dig_start < n
+    let num: u64 = if has_digits {
+        let acc = 0u64
+        for i in dig_start..n { acc = acc * 10u64 + (bytes[i] - 48u8).to_u64() }
+        acc + 1u64
+    } else {
+        2u64
+    }
+    let stem_end = if has_digits && dig_start > 0u64 && (bytes[dig_start - 1u64] == 45u8 || bytes[dig_start - 1u64] == 95u8 || bytes[dig_start - 1u64] == 32u8) {
+        dig_start - 1u64
+    } else {
+        dig_start
+    }
+    let stem_bytes = Vec.with_capacity<u8>(stem_end)
+    for i in 0u64..stem_end { stem_bytes.push(bytes[i]) }
+    let stem = std.text.from_utf8(stem_bytes) catch { std.Malformed { .. } => name.clone() }
+    let sep: str = if has_digits && stem_end < dig_start {
+        let sb = Vec.with_capacity<u8>(1u64)
+        sb.push(bytes[stem_end])
+        std.text.from_utf8(sb) catch { std.Malformed { .. } => gap.clone() }
+    } else {
+        gap.clone()
+    }
+    while true {
+        let cand = "${stem}${sep}${num}"
+        if !used.contains(cand) {
+            let _ = used.insert(cand.clone())
+            return cand
+        }
+        num += 1u64
+    }
+    name.clone()
+}
+
+pub fn hand_free_name(name: str, mut used: std.BTreeSet<str>, gap: str) -> str {
+    if !used.contains(name) {
+        let _ = used.insert(name.clone())
+        return name.clone()
+    }
+    hand_next_name(name, mut used, gap)
+}
+
+pub struct HandHistoryStep {
+    pub revision: u64
+    pub message: str
+    pub before: HandScene
+    pub after: HandScene
+    pub selection_before: Vec<str>
+    pub selection_after: Vec<str>
+}
+
+/// Interactive live-editor hand session supporting single/multi-select transform edits,
+/// duplicate, recursive delete, atomic single-step undo/redo (`72b1efa90`), and model/prefab placement (`1681a03e0`).
+pub struct HandEditSession {
+    pub revision: u64
+    pub scene: HandScene
+    pub selection: Vec<str>
+    pub undo_stack: Vec<HandHistoryStep>
+    pub redo_stack: Vec<HandHistoryStep>
+}
+
+pub fn HandEditSession.new(move scene: HandScene) -> HandEditSession {
+    HandEditSession {
+        revision: 0u64
+        scene: move scene
+        selection: Vec.new<str>()
+        undo_stack: Vec.new<HandHistoryStep>()
+        redo_stack: Vec.new<HandHistoryStep>()
+    }
+}
+
+pub fn HandEditSession.select(mut s: HandEditSession, ids: [str]) {
+    s.selection = s.scene.topmost(ids)
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+/// Applies a transform operation to the current selection as ONE atomic undoable step (`4e701882d`, `6cff9681d`, `72b1efa90`).
+pub fn HandEditSession.commit_transform(mut s: HandEditSession, op: HandEditOp, message: str) -> bool {
+    if s.selection.is_empty() { return false }
+    let changes = hand_compute_changes(s.scene, s.selection.view_of(), op)
+    if changes.is_empty() { return false }
+    let before = s.scene.clone_scene()
+    let sel_before = clone_str_vec(s.selection.view_of())
+    s.scene.apply_changes(changes)
+    s.revision += 1u64
+    s.undo_stack.push(HandHistoryStep {
+        revision: s.revision
+        message: message.clone()
+        before: move before
+        after: s.scene.clone_scene()
+        selection_before: move sel_before
+        selection_after: clone_str_vec(s.selection.view_of())
+    })
+    s.redo_stack.clear()
+    true
+}
+
+/// Duplicates selected entities (and their children recursively) offset by `by`, selecting the new copies
+/// as ONE atomic undo step (`72b1efa90`).
+pub fn HandEditSession.duplicate_selection(mut s: HandEditSession, by: DVec3) -> Vec<str> {
+    if s.selection.is_empty() { return Vec.new<str>() }
+    let before = s.scene.clone_scene()
+    let sel_before = clone_str_vec(s.selection.view_of())
+    let used_ids = std.BTreeSet.new<str>()
+    let used_names = std.BTreeSet.new<str>()
+    s.scene.entities.for_each { eid, ent =>
+        let _ = used_ids.insert(eid.clone())
+        let _ = used_names.insert(ent.name.clone())
+    }
+    let places = hand_compute_changes(s.scene, s.selection.view_of(), HandEditOp {
+        kind: .Move, by_vec: by, by_quat: pe_math.DQuat.identity(), pivot: DVec3.ZERO, follow_ground: true
+    })
+    let created_roots = Vec.with_capacity<str>(s.selection.len())
+    for si in 0u64..s.selection.len() {
+        let root_id = s.selection[si]
+        let sub = s.scene.tree(root_id)
+        let remap = std.BTreeMap.new<str, str>()
+        for ti in 0u64..sub.len() {
+            let old_id = sub[ti]
+            let new_id = hand_next_name(old_id, mut used_ids, "-")
+            remap.insert(old_id.clone(), new_id)
+        }
+        for ti in 0u64..sub.len() {
+            let old_id = sub[ti]
+            let .Some(orig) = s.scene.entities.get_view(old_id) else { continue }
+            let .Some(new_id) = remap.get_cloned(old_id) else { continue }
+            let copy = orig.clone_entity()
+            copy.id = new_id.clone()
+            let base_name = if orig.name.is_empty() { orig.id.clone() } else { orig.name.clone() }
+            copy.name = hand_next_name(base_name, mut used_names, " ")
+            if ti == 0u64 {
+                if places.get_cloned(old_id) is .Some(ch) {
+                    if ch.translation is .Some(t) { copy.translation = t }
+                    if ch.rotation is .Some(r) { copy.rotation = r }
+                }
+                created_roots.push(new_id.clone())
+            } else if orig.parent is .Some(pid) {
+                if remap.get_cloned(pid) is .Some(npid) {
+                    copy.parent = .Some(move npid)
+                }
+            }
+            s.scene.entities.insert(move new_id, move copy)
+        }
+    }
+    s.selection = clone_str_vec(created_roots.view_of())
+    s.revision += 1u64
+    s.undo_stack.push(HandHistoryStep {
+        revision: s.revision
+        message: "Copied ${created_roots.len()} object(s)"
+        before: move before
+        after: s.scene.clone_scene()
+        selection_before: move sel_before
+        selection_after: clone_str_vec(s.selection.view_of())
+    })
+    s.redo_stack.clear()
+    created_roots
+}
+
+/// Recursively deletes selected entities and their children as ONE atomic undo step (`72b1efa90`).
+pub fn HandEditSession.delete_selection(mut s: HandEditSession) -> u64 {
+    if s.selection.is_empty() { return 0u64 }
+    let before = s.scene.clone_scene()
+    let sel_before = clone_str_vec(s.selection.view_of())
+    let to_remove = std.BTreeSet.new<str>()
+    for si in 0u64..s.selection.len() {
+        let sub = s.scene.tree(s.selection[si])
+        for ti in 0u64..sub.len() { let _ = to_remove.insert(sub[ti].clone()) }
+    }
+    let removed_count = to_remove.len()
+    let kept = std.BTreeMap.new<str, HandEntity>()
+    s.scene.entities.for_each { eid, ent =>
+        if !to_remove.contains(eid) {
+            kept.insert(eid.clone(), ent.clone_entity())
+        }
+    }
+    s.scene.entities = move kept
+    s.selection.clear()
+    s.revision += 1u64
+    s.undo_stack.push(HandHistoryStep {
+        revision: s.revision
+        message: "Deleted ${removed_count} object(s)"
+        before: move before
+        after: s.scene.clone_scene()
+        selection_before: move sel_before
+        selection_after: Vec.new<str>()
+    })
+    s.redo_stack.clear()
+    removed_count
+}
+
+/// Undoes the most recent atomic hand edit step (`72b1efa90`).
+pub fn HandEditSession.undo(mut s: HandEditSession) -> Option<str> {
+    if s.undo_stack.is_empty() { return .None }
+    let step = s.undo_stack.pop() catch { NotFound => return .None }
+    let msg = step.message.clone()
+    s.scene = step.before.clone_scene()
+    s.selection = clone_str_vec(step.selection_before.view_of())
+    s.revision += 1u64
+    s.redo_stack.push(move step)
+    .Some(move msg)
+}
+
+/// Redoes the most recently undone atomic hand edit step (`72b1efa90`).
+pub fn HandEditSession.redo(mut s: HandEditSession) -> Option<str> {
+    if s.redo_stack.is_empty() { return .None }
+    let step = s.redo_stack.pop() catch { NotFound => return .None }
+    let msg = step.message.clone()
+    s.scene = step.after.clone_scene()
+    s.selection = clone_str_vec(step.selection_after.view_of())
+    s.revision += 1u64
+    s.undo_stack.push(move step)
+    .Some(move msg)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Model & Prefab Catalog Placement (`1681a03e0`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CatalogItemKind {
+    Model
+    Prefab
+}
+
+pub struct CatalogEntry {
+    pub id: str
+    pub kind: CatalogItemKind
+    pub bounds: HandAabb
+    pub default_rotation: pe_math.DQuat
+    pub default_scale: DVec3
+}
+
+/// Computes placement `(translation, rotation)` for placing a model or prefab onto a hit surface
+/// `(hit_point, hit_normal)`, applying 15°-step yaw `turn_deg` and optional slope alignment (`1681a03e0`).
+@deterministic
+pub fn compute_catalog_placement(
+    entry: CatalogEntry,
+    hit_point: DVec3,
+    hit_normal: DVec3,
+    ground_y: f64,
+    turn_deg: f64,
+    align_slope: bool,
+) -> (DVec3, pe_math.DQuat) {
+    let slope_q = if align_slope {
+        hand_qbetween(DVec3.Y, unwrap.dvec3_normalize_or(hit_normal, DVec3.Y))
+    } else {
+        pe_math.DQuat.identity()
+    }
+    let yaw_q = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_y(), std.math.rad64(turn_deg))
+    let q = hand_canonical_quat(slope_q.mul_quat(yaw_q).mul_quat(entry.default_rotation))
+    // Lift entity so its rotated local bottom sits flush on `hit_point`
+    let m = hand_linear(q, entry.default_scale)
+    let min_y = unwrap.F64_POS_INF
+    for i in 0u32..8u32 {
+        let cx = if (i & 1u32) != 0u32 { entry.bounds.hi.x } else { entry.bounds.lo.x }
+        let cy = if (i & 2u32) != 0u32 { entry.bounds.hi.y } else { entry.bounds.lo.y }
+        let cz = if (i & 4u32) != 0u32 { entry.bounds.hi.z } else { entry.bounds.lo.z }
+        let wy = hand_mat3_mul_vec(m, DVec3.new(cx, cy, cz)).y
+        if wy < min_y { min_y = wy }
+    }
+    let lifted_y = hit_point.y - min_y - ground_y
+    let stored = hand_tidy_vec3(DVec3.new(hit_point.x, lifted_y, hit_point.z), 10000.0)
+    (stored, q)
+}
+
+/// Places a catalog model or prefab into `HandEditSession` as an atomic undoable step (`1681a03e0`).
+pub fn HandEditSession.place_catalog_item(
+    mut s: HandEditSession,
+    entry: CatalogEntry,
+    hit_point: DVec3,
+    hit_normal: DVec3,
+    turn_deg: f64,
+    align_slope: bool,
+) -> str {
+    let before = s.scene.clone_scene()
+    let sel_before = clone_str_vec(s.selection.view_of())
+    let used_ids = std.BTreeSet.new<str>()
+    let used_names = std.BTreeSet.new<str>()
+    s.scene.entities.for_each { eid, ent =>
+        let _ = used_ids.insert(eid.clone())
+        let _ = used_names.insert(ent.name.clone())
+    }
+    let id = hand_free_name(entry.id, mut used_ids, "-")
+    let name = hand_free_name(entry.id, mut used_names, " ")
+    let gy = match s.scene.ground.height_at(hit_point.x, hit_point.z) { .Some(y) => y, .None => 0.0 }
+    let (stored_t, rot_q) = compute_catalog_placement(entry, hit_point, hit_normal, gy, turn_deg, align_slope)
+    s.scene.add(HandEntity {
+        id: id.clone()
+        name: move name
+        parent: .None
+        translation: stored_t
+        rotation: rot_q
+        scale: entry.default_scale
+        bounds: .Some(entry.bounds)
+        is_light: false
+        live: .None
+    })
+    s.selection.clear()
+    s.selection.push(id.clone())
+    s.revision += 1u64
+    s.undo_stack.push(HandHistoryStep {
+        revision: s.revision
+        message: "Placed ${id}"
+        before: move before
+        after: s.scene.clone_scene()
+        selection_before: move sel_before
+        selection_after: clone_str_vec(s.selection.view_of())
+    })
+    s.redo_stack.clear()
+    id
+}
+
+// ---------------------------------------------------------------------------
+// 7. Concurrent Build Coalescing (`cb6cbb8eb`), Agent-Hand Conflict Resolution
+//    (`103d6708b`), and Live Parameter Reload (`16cabe6cf`)
+// ---------------------------------------------------------------------------
+
+/// Non-blocking build/edit coalescer (`tools/live/host.mjs::showTogether`, `cb6cbb8eb`):
+/// while a heavy scene build is running, multiple hand edits commit to revisions immediately
+/// and coalesce into ONE swap targeting the newest revision when the current build finishes!
+pub struct ConcurrentBuildQueue {
+    pub building: bool
+    pub displayed_revision: u64
+    pub pending_revisions: Vec<u64>
+    pub builds_executed: u32
+}
+
+pub fn ConcurrentBuildQueue.new(initial_revision: u64) -> ConcurrentBuildQueue {
+    ConcurrentBuildQueue {
+        building: false
+        displayed_revision: initial_revision
+        pending_revisions: Vec.new<u64>()
+        builds_executed: 0u32
+    }
+}
+
+/// Queues a new revision written by hand; returns `Some(rev)` if a build starts immediately,
+/// or `None` if coalesced behind an in-flight build (`cb6cbb8eb`).
+pub fn ConcurrentBuildQueue.enqueue(mut q: ConcurrentBuildQueue, revision: u64) -> Option<u64> {
+    q.pending_revisions.push(revision)
+    if q.building {
+        return .None
+    }
+    q.building = true
+    let latest = q.pending_revisions[q.pending_revisions.len() - 1u64]
+    q.pending_revisions.clear()
+    .Some(latest)
+}
+
+/// Completes the in-flight build for `built_revision` and returns the latest coalesced queued
+/// revision (if any arrived while building) so intermediate builds are skipped cleanly (`cb6cbb8eb`).
+pub fn ConcurrentBuildQueue.finish_build(mut q: ConcurrentBuildQueue, built_revision: u64) -> Option<u64> {
+    q.displayed_revision = built_revision
+    q.builds_executed += 1u32
+    if q.pending_revisions.is_empty() {
+        q.building = false
+        return .None
+    }
+    let latest = q.pending_revisions[q.pending_revisions.len() - 1u64]
+    q.pending_revisions.clear()
+    .Some(latest)
+}
+
+/// Diff row between the revision the hand saw (`seen`) and current `head` (`103d6708b`).
+@derive(Copy, Eq, Show)
+pub enum DiffChangeKind {
+    RemovedEntity
+    ChangedParent
+    ChangedTransformField
+    ChangedOtherComponent
+}
+
+pub struct EntityDiffRow {
+    pub entity: str
+    pub kind: DiffChangeKind
+    /// Field name when `ChangedTransformField` (`"translation"`, `"rotation"`, `"scale"`).
+    pub field: str
+    /// True if the new field value differs from what the hand saw (`!alike(after, was)`).
+    pub differs_from_seen: bool
+}
+
+/// Outcome of reconciling a hand edit against concurrent agent commits (`tools/live/host.mjs::writeByHand`, `103d6708b`).
+pub enum ConcurrentMergeOutcome {
+    /// Clean merge: agent edits on other objects/components are preserved untouched.
+    CleanMerge { message: str }
+    /// Same Transform field changed concurrently: hand edit applied on top of head with annotation.
+    OvertakenMerge { message: str, overtaken_entities: Vec<str> }
+    /// Refused cleanly because an agent removed or reparented a target entity.
+    Refused { reason: str }
+}
+
+/// Reconciles a hand edit (`target_entities`, `edited_fields`) against diffs written by an agent
+/// since the hand last synced (`103d6708b`), preserving all non-conflicting agent work!
+pub fn reconcile_concurrent_hand_edit(
+    base_message: str,
+    target_entities: [str],
+    edited_fields: [str],
+    diffs: [EntityDiffRow],
+) -> ConcurrentMergeOutcome {
+    let targets = std.BTreeSet.new<str>()
+    for i in 0u64..target_entities.len() { let _ = targets.insert(target_entities[i].clone()) }
+    let fields = std.BTreeSet.new<str>()
+    for i in 0u64..edited_fields.len() { let _ = fields.insert(edited_fields[i].clone()) }
+
+    let gone = Vec.new<str>()
+    let hung = Vec.new<str>()
+    let overtaken = Vec.new<str>()
+    let seen_over = std.BTreeSet.new<str>()
+
+    for i in 0u64..diffs.len() {
+        let row = diffs[i]
+        if !targets.contains(row.entity) { continue }
+        match row.kind {
+            .RemovedEntity => { gone.push(row.entity.clone()) }
+            .ChangedParent => {
+                if !fields.is_empty() { hung.push(row.entity.clone()) }
+            }
+            .ChangedTransformField => {
+                if fields.contains(row.field) && row.differs_from_seen && !seen_over.contains(row.entity) {
+                    let _ = seen_over.insert(row.entity.clone())
+                    overtaken.push(row.entity.clone())
+                }
+            }
+            .ChangedOtherComponent => {
+                // Agent edited e.g. Material/Light/Script on the same object -> preserved cleanly!
+            }
+        }
+    }
+    if !gone.is_empty() {
+        return .Refused { reason: "Nothing was changed: somebody else has removed ${gone[0u64]}." }
+    }
+    if !hung.is_empty() {
+        return .Refused { reason: "Nothing was changed: somebody else has hung ${hung[0u64]} on something else." }
+    }
+    if !overtaken.is_empty() {
+        let note = "${base_message}, after somebody else had changed ${overtaken[0u64]}"
+        return .OvertakenMerge { message: move note, overtaken_entities: move overtaken }
+    }
+    .CleanMerge { message: base_message.clone() }
+}
+
+/// Live editor parameter reload tracker (`16cabe6cf`): reloads game parameters whenever
+/// the live revision or build generation advances!
+pub struct LiveParamReloadState {
+    pub loaded_revision: u64
+    pub params: std.BTreeMap<str, f64>
+    pub reload_count: u32
+}
+
+pub fn LiveParamReloadState.new() -> LiveParamReloadState {
+    LiveParamReloadState {
+        loaded_revision: 0u64
+        params: std.BTreeMap.new<str, f64>()
+        reload_count: 0u32
+    }
+}
+
+/// Reloads parameters when `revision != loaded_revision` (or `force`), returning `true` if updated (`16cabe6cf`).
+pub fn LiveParamReloadState.sync(
+    mut state: LiveParamReloadState,
+    revision: u64,
+    incoming: [(str, f64)],
+    force: bool,
+) -> bool {
+    if !force && revision == state.loaded_revision && state.reload_count > 0u32 {
+        return false
+    }
+    state.params.clear()
+    for i in 0u64..incoming.len() {
+        let (k, v) = incoming[i]
+        if std.f64.is_finite(v) {
+            state.params.insert(k.clone(), v)
+        }
+    }
+    state.loaded_revision = revision
+    state.reload_count += 1u32
+    true
+}

@@ -1,0 +1,559 @@
+/// Portable material stream (`MAT1` -> `MLB1`/`MLV1`), detail layout (`detail.rs`),
+/// and relief map packing/decoding (`relief.rs`).
+/// Exact port of `crates/art/src/material.rs`, `material/detail.rs`, and `material/relief.rs`.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Material Constants & Flags (`crates/art/src/material.rs`)
+// ---------------------------------------------------------------------------
+
+pub const MAX_LAYERS: u64 = 2016u64
+/// Layers that every browser guarantees (`origin/main` `0af3367f3`).
+pub const BROWSER_LAYERS: u64 = 256u64
+pub const EDGES: [u32; 3] = [64u32, 256u32, 512u32]
+pub const DETAIL_EDGES: [u32; 2] = [1024u32, 2048u32]
+pub const ALBEDO_EDGE: u32 = 32u32
+pub const PREPARED_HEADER_BYTES: u64 = 20u64
+
+pub const MAT_FLAG_ALPHA: u32    = 1u32
+pub const MAT_FLAG_LEAVES: u32   = 2u32
+pub const MAT_FLAG_FABRIC: u32   = 4u32
+pub const MAT_FLAG_FUR: u32      = 8u32
+pub const MAT_FLAG_ARMOUR: u32   = 16u32
+pub const MAT_FLAG_MODEL: u32    = 32u32
+pub const MAT_FLAG_CUTOUT: u32   = 64u32
+pub const MAT_FLAG_LIGHTMAP: u32 = 128u32
+pub const THRESHOLD_SHIFT: u32   = 8u32
+
+@deterministic
+pub fn mat_cutout_flags(cutoff: f32) -> u32 {
+    let level = pe_math.f32_clamp(std.f32.ceil(cutoff * 255.0f32), 1.0f32, 255.0f32).to_u32()
+    MAT_FLAG_CUTOUT | (if level == 128u32 { 0u32 } else { level << THRESHOLD_SHIFT })
+}
+
+@inline
+pub fn mat_threshold(flags: u32) -> u8 {
+    let lvl = (flags >> THRESHOLD_SHIFT) & 255u32
+    if lvl == 0u32 { 128u8 } else { lvl.to_u8() }
+}
+
+@inline
+pub fn mat_cutoff(flags: u32) -> f32 {
+    let t = mat_threshold(flags)
+    if t == 128u8 { 0.5f32 } else { t.to_f32() / 255.0f32 }
+}
+
+@inline
+pub fn valid_material_flags(flags: u32) -> bool {
+    flags <= 0xffffu32 && ((flags >> THRESHOLD_SHIFT) == 0u32 || (flags & MAT_FLAG_CUTOUT) != 0u32)
+}
+
+priv fn edge_is_base(edge: u32) -> bool {
+    edge == 64u32 || edge == 256u32 || edge == 512u32
+}
+
+priv fn edge_is_detail(edge: u32) -> bool {
+    edge == 1024u32 || edge == 2048u32
+}
+
+pub struct MaterialLayer {
+    pub digest: Option<str>
+    pub detail_edge: Option<u32>
+    pub virtual_edge: Option<u32>
+    pub load_early: bool
+    pub slot: u32
+    pub id: str
+    pub flags: u32
+    pub average: Option<[f32; 3]>
+    pub coverage: Option<f32>
+    pub relief: Option<u32>
+    pub height: Option<f32>
+    pub layer: Option<u32>
+    pub layer_edge: Option<[f32; 2]>
+    pub stretched: Option<u32>
+    pub compressed: Option<u32>
+}
+
+pub fn MaterialLayer.default_slot(slot: u32, id: str, flags: u32) -> MaterialLayer {
+    MaterialLayer {
+        digest: .None
+        detail_edge: .None
+        virtual_edge: .None
+        load_early: false
+        slot
+        id: id.clone()
+        flags
+        average: .None
+        coverage: .None
+        relief: .None
+        height: .None
+        layer: .None
+        layer_edge: .None
+        stretched: .None
+        compressed: .None
+    }
+}
+
+pub fn mean_coverage(rgba: [u8]) -> f32 {
+    if rgba.len() < 4u64 { return 0.0f32 }
+    let count = rgba.len() / 4u64
+    let sum: u64 = 0u64
+    for i in 0u64..count {
+        sum += rgba[i * 4u64 + 3u64].to_u64()
+    }
+    (sum.to_f64() / (count.to_f64() * 255.0)).to_f32()
+}
+
+pub fn initial_edge(slot: u32, flags: u32) -> u32 {
+    let priority = (flags & (MAT_FLAG_FUR | MAT_FLAG_ARMOUR)) != 0u32
+        || slot == 12u32 || (slot >= 19u32 && slot <= 22u32)
+    if (flags & MAT_FLAG_MODEL) == 0u32 && priority { EDGES[1u64] } else { EDGES[0u64] }
+}
+
+pub struct MaterialTile {
+    pub slot: u32
+    pub edge: u32
+    pub flags: u32
+    pub color: Vec<u8>
+    pub response: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct EncodedMaterialSpan {
+    pub slot: u32
+    pub edge: u32
+    pub flags: u32
+    pub base_start: u64
+    pub base_end: u64
+    pub resp_start: u64
+    pub resp_end: u64
+    pub extra_start: u64
+    pub extra_end: u64
+    pub packet_start: u64
+    pub packet_end: u64
+}
+
+/// Parse all `MAT1` tiles at the front of `bytes` (stopping at any `MVP1` virtual pages).
+pub fn parse_material_stream(bytes: [u8]) -> Vec<EncodedMaterialSpan> fails { ArtError } {
+    let tiles = Vec.new<EncodedMaterialSpan>()
+    let at: u64 = 0u64
+    let max_tiles = MAX_LAYERS * 4u64
+    while at < bytes.len() && !starts_with4(bytes[at..bytes.len()], 77u8, 86u8, 80u8, 49u8) {
+        if tiles.len() >= max_tiles { fail .LimitExceeded("too many material tiles") }
+        if at + 28u64 > bytes.len() { fail .Truncated("truncated material tile") }
+        if !starts_with4(bytes[at..bytes.len()], 77u8, 65u8, 84u8, 49u8) {
+            fail .InvalidData("invalid material header")
+        }
+        let slot = read_u32_le(bytes, at + 4u64)
+        let edge = read_u32_le(bytes, at + 8u64)
+        let flags = read_u32_le(bytes, at + 12u64)
+        if slot.to_u64() >= MAX_LAYERS || !(edge_is_base(edge) || edge_is_detail(edge)) || !valid_material_flags(flags) {
+            fail .InvalidData("unsupported material stream")
+        }
+        let base_len = read_u32_le(bytes, at + 16u64).to_u64()
+        let resp_len = read_u32_le(bytes, at + 20u64).to_u64()
+        let extra_len = read_u32_le(bytes, at + 24u64).to_u64()
+        let base_start = at + 28u64
+        let base_end = base_start + base_len
+        let resp_end = base_end + resp_len
+        let extra_end = resp_end + extra_len
+        if extra_end > bytes.len() { fail .Truncated("truncated material tile") }
+        tiles.push(EncodedMaterialSpan {
+            slot, edge, flags,
+            base_start, base_end,
+            resp_start: base_end, resp_end,
+            extra_start: resp_end, extra_end,
+            packet_start: at, packet_end: extra_end,
+        })
+        at = extra_end
+    }
+    tiles
+}
+
+/// Encode a `MAT1` packet from color JPEG, response JPEG, and raw-deflate alpha+metal bytes.
+pub fn write_mat1_packet(slot: u32, edge: u32, flags: u32, base_jpg: [u8], resp_jpg: [u8], extra_deflate: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(28u64 + base_jpg.len() + resp_jpg.len() + extra_deflate.len())
+    out.push(77u8); out.push(65u8); out.push(84u8); out.push(49u8) // "MAT1"
+    push_u32_le(mut out, slot)
+    push_u32_le(mut out, edge)
+    push_u32_le(mut out, flags)
+    push_u32_le(mut out, base_jpg.len().to_u32())
+    push_u32_le(mut out, resp_jpg.len().to_u32())
+    push_u32_le(mut out, extra_deflate.len().to_u32())
+    push_slice(mut out, base_jpg)
+    push_slice(mut out, resp_jpg)
+    push_slice(mut out, extra_deflate)
+    out
+}
+
+pub fn decode_material_jpeg_rgb(bytes: [u8], n: u32) -> Vec<u8> fails { ArtError } {
+    let img = jpeg_decode(bytes, .Rgb, false)?
+    if img.width != n || img.height != n {
+        fail .InvalidDimensions("texture dimensions do not match the material")
+    }
+    let expected = n.to_u64() * n.to_u64() * 3u64
+    if img.pixels.len() != expected {
+        fail .InvalidData("expected RGB material map")
+    }
+    img.pixels
+}
+
+/// Decode one `MAT1` tile into RGBA8 color and RGBA8 response maps.
+pub fn decode_material_tile(bytes: [u8], span: EncodedMaterialSpan) -> MaterialTile fails { ArtError } {
+    let n = span.edge.to_u64() * span.edge.to_u64()
+    let rgb = decode_material_jpeg_rgb(bytes[span.base_start..span.base_end], span.edge)?
+    let nrm = decode_material_jpeg_rgb(bytes[span.resp_start..span.resp_end], span.edge)?
+    let extra = try {
+        std.compress.deflate.inflate_raw(bytes[span.extra_start..span.extra_end], 2u64 * n)?
+    } catch {
+        _ => fail .InvalidData("invalid material opacity stream")
+    }
+    if extra.len() != 2u64 * n { fail .InvalidData("invalid material parameters") }
+    let color = Vec.with_capacity<u8>(4u64 * n)
+    let response = Vec.with_capacity<u8>(4u64 * n)
+    for i in 0u64..n {
+        color.push(rgb[3u64 * i])
+        color.push(rgb[3u64 * i + 1u64])
+        color.push(rgb[3u64 * i + 2u64])
+        color.push(extra[2u64 * i])
+        response.push(nrm[3u64 * i])
+        response.push(nrm[3u64 * i + 1u64])
+        response.push(nrm[3u64 * i + 2u64])
+        response.push(extra[2u64 * i + 1u64])
+    }
+    MaterialTile { slot: span.slot, edge: span.edge, flags: span.flags, color: move color, response: move response }
+}
+
+/// Generate the next mip level in place (`n -> n / 2`), matching `crates/art/src/material.rs::downsample`.
+@deterministic
+pub fn downsample_rgba(mut data: Vec<u8>, n: u64, linearize: bool) {
+    let dst = n / 2u64
+    for y in 0u64..dst {
+        for x in 0u64..dst {
+            let base = (y * 2u64 * n + x * 2u64) * 4u64
+            let dest = (y * dst + x) * 4u64
+            for c in 0u64..4u64 {
+                let a = data[base + c].to_u32()
+                let b = data[base + 4u64 + c].to_u32()
+                let d = data[base + n * 4u64 + c].to_u32()
+                let e = data[base + n * 4u64 + 4u64 + c].to_u32()
+                let val: u32 = if linearize && c < 3u64 {
+                    isqrt_u32((a * a + b * b + d * d + e * e + 2u32) / 4u32)
+                } else {
+                    (a + b + d + e + 2u32) / 4u32
+                }
+                data[dest + c] = val.to_u8()
+            }
+        }
+    }
+    data.truncate(dst * dst * 4u64)
+}
+
+/// Total bytes of one map with all its mip levels from `edge` down to `1x1`.
+@deterministic
+pub fn pyramid_bytes(format: BlockFormat, edge: u32) -> u64 {
+    let levels = ilog2_u32(edge)
+    let sum: u64 = 0u64
+    for i in 0u32..(levels + 1u32) {
+        let side = edge >> i
+        sum += format.bytes(side, side)
+    }
+    sum
+}
+
+/// Prepare a single `MAT1` tile into an encoded `MLB1` (compressed) or `MLV1` (RGBA8) mip pyramid packet.
+pub fn prepare_material(raw: [u8], format: BlockFormat, limit: Option<u32>) -> Vec<u8> fails { ArtError } {
+    let layers = parse_material_stream(raw)?
+    if layers.len() != 1u64 { fail .InvalidData("expected one streamed tile") }
+    let tile = decode_material_tile(raw, layers[0u64])?
+    let edge = match limit {
+        .Some(lim) => min_u32(lim, tile.edge)
+        .None => tile.edge
+    }
+    if edge < tile.edge && !edge_is_detail(edge) {
+        fail .InvalidDimensions("expected 1024 or 2048 material detail")
+    }
+    prepare_material_from_tile(tile, format, edge)
+}
+
+/// Encode an already-decoded `MaterialTile` into an `MLB1` or `MLV1` pyramid packet.
+pub fn prepare_material_from_tile(tile: MaterialTile, format: BlockFormat, edge: u32) -> Vec<u8> {
+    let total = pyramid_bytes(format, edge)
+    let albedo_side = min_u32(edge, ALBEDO_EDGE).to_u64()
+    let albedo: u64 = if format.compressed() { 4u64 * albedo_side * albedo_side } else { 0u64 }
+    let head_len: u64 = if format.compressed() { 20u64 } else { 16u64 }
+    let out = Vec.filled<u8>(head_len + 2u64 * total + albedo, 0u8)
+    out[0u64] = 77u8 // 'M'
+    out[1u64] = 76u8 // 'L'
+    out[2u64] = if format.compressed() { 66u8 } else { 86u8 } // 'B' or 'V'
+    out[3u64] = 49u8 // '1'
+    write_u32_le(mut out.items.slice_mut(0u64, out.len()), 4u64, tile.slot)
+    write_u32_le(mut out.items.slice_mut(0u64, out.len()), 8u64, edge)
+    write_u32_le(mut out.items.slice_mut(0u64, out.len()), 12u64, tile.flags)
+    if format.compressed() {
+        write_u32_le(mut out.items.slice_mut(0u64, out.len()), 16u64, format.code())
+    }
+    let offset = head_len
+    let levels = tile_build_levels(tile)
+    for li in 0u64..levels.len() {
+        let side = levels[li].edge
+        if side > edge { continue }
+        let lvl_bytes = format.bytes(side, side)
+        match format.encode(levels[li].color.view_of(), side, side) {
+            .Some(blocks) => {
+                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset, offset + lvl_bytes), blocks.view_of())
+            }
+            .None => {
+                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset, offset + lvl_bytes), levels[li].color.view_of())
+            }
+        }
+        match format.encode(levels[li].response.view_of(), side, side) {
+            .Some(blocks) => {
+                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset + total, offset + total + lvl_bytes), blocks.view_of())
+            }
+            .None => {
+                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset + total, offset + total + lvl_bytes), levels[li].response.view_of())
+            }
+        }
+        if albedo > 0u64 && side == min_u32(edge, ALBEDO_EDGE) {
+            let at = out.len() - albedo
+            let _ = std.slice.copy_bytes(mut out.items.slice_mut(at, at + albedo), levels[li].color.view_of())
+        }
+        offset += lvl_bytes
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreparedMaterialHeader {
+    pub slot: u32
+    pub edge: u32
+    pub flags: u32
+    pub format: BlockFormat
+    pub start: u64
+    pub end: u64
+}
+
+pub fn is_prepared_material(raw: [u8]) -> bool {
+    starts_with4(raw, 77u8, 76u8, 86u8, 49u8) || starts_with4(raw, 77u8, 76u8, 66u8, 49u8)
+}
+
+pub fn prepared_material_header(raw: [u8], total_bytes: u64) -> PreparedMaterialHeader fails { ArtError } {
+    if raw.len() < PREPARED_HEADER_BYTES || !is_prepared_material(raw) {
+        fail .InvalidData("invalid material upload")
+    }
+    let slot = read_u32_le(raw, 4u64)
+    let edge = read_u32_le(raw, 8u64)
+    let flags = read_u32_le(raw, 12u64)
+    if slot.to_u64() >= MAX_LAYERS || !(edge_is_base(edge) || edge_is_detail(edge)) || !valid_material_flags(flags) {
+        fail .InvalidData("invalid material details")
+    }
+    let encoded = raw[2u64] == 66u8 // 'B'
+    let format: BlockFormat = if encoded { BlockFormat.from_code(read_u32_le(raw, 16u64))? } else { BlockFormat.Rgba8 }
+    if encoded != format.compressed() { fail .InvalidFormat("invalid material format") }
+    let start: u64 = if encoded { 20u64 } else { 16u64 }
+    let end = start + 2u64 * pyramid_bytes(format, edge)
+    let albedo_side = min_u32(edge, ALBEDO_EDGE).to_u64()
+    let expected_total = end + (if encoded { 4u64 * albedo_side * albedo_side } else { 0u64 })
+    if total_bytes != expected_total { fail .InvalidData("bad texture pyramid size") }
+    PreparedMaterialHeader { slot, edge, flags, format, start, end }
+}
+
+// ---------------------------------------------------------------------------
+// Detail Material Layout (`crates/art/src/material/detail.rs`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn detail_paired_bytes(edge: u32) -> u64 {
+    let levels = ilog2_u32(edge)
+    let sum: u64 = 0u64
+    for m in 0u32..(levels + 1u32) {
+        let side = (edge >> m).to_u64()
+        sum += 8u64 * side * side
+    }
+    sum
+}
+
+@deterministic
+pub fn detail_paired_bc7_bytes(edge: u32) -> u64 {
+    let levels = ilog2_u32(edge)
+    let sum: u64 = 0u64
+    for m in 0u32..(levels + 1u32) {
+        let side = max_u32(edge >> m, 1u32)
+        sum += 2u64 * bc7_encoded_bytes(side, side)
+    }
+    sum
+}
+
+pub struct DetailLayout {
+    pub edges: Vec<u16>
+    pub count: [u32; 2]
+    pub bytes: u64
+}
+
+pub fn detail_bank(edge: u32) -> u64 fails { ArtError } {
+    if edge == 1024u32 { 0u64 } else if edge == 2048u32 { 1u64 } else { fail .InvalidDimensions("expected 1024 or 2048 material detail") }
+}
+
+pub fn DetailLayout.new(layers: [MaterialLayer]) -> DetailLayout fails { ArtError } {
+    let edges = Vec.filled<u16>(MAX_LAYERS, 0u16)
+    let occupied = Vec.filled<bool>(MAX_LAYERS, false)
+    let count: [u32; 2] = [0u32; 2]
+    let bytes: u64 = 0u64
+    for i in 0u64..layers.len() {
+        let slot = layers[i].slot.to_u64()
+        if slot >= MAX_LAYERS || occupied[slot] {
+            fail .InvalidData("invalid or duplicate material slot")
+        }
+        occupied[slot] = true
+        if layers[i].detail_edge is .Some(edge) {
+            let bank = detail_bank(edge)?
+            bytes += detail_paired_bytes(edge)
+            edges[slot] = edge.to_u16()
+            count[bank] += 1u32
+        }
+    }
+    DetailLayout { edges: move edges, count, bytes }
+}
+
+pub fn check_detail_stack(tiles: [EncodedMaterialSpan]) -> Option<u32> fails { ArtError } {
+    if tiles.len() < 3u64 || tiles.len() > 4u64 {
+        fail .InvalidData("expected 64, 256, 512 and at most one extra material tile")
+    }
+    let extra_edge: Option<u32> = if tiles.len() == 4u64 { .Some(tiles[3u64].edge) } else { .None }
+    if extra_edge is .Some(n) && !edge_is_detail(n) {
+        fail .InvalidData("invalid material stack order, slot or flags")
+    }
+    let slot0 = tiles[0u64].slot
+    let flags0 = tiles[0u64].flags
+    for i in 0u64..3u64 {
+        if tiles[i].edge != EDGES[i] || tiles[i].slot != slot0 || tiles[i].flags != flags0 {
+            fail .InvalidData("invalid material stack order, slot or flags")
+        }
+    }
+    if tiles.len() == 4u64 && (tiles[3u64].slot != slot0 || tiles[3u64].flags != flags0) {
+        fail .InvalidData("invalid material stack order, slot or flags")
+    }
+    extra_edge
+}
+
+// ---------------------------------------------------------------------------
+// Relief Map Packing & Link Table (`crates/art/src/material/relief.rs`)
+// ---------------------------------------------------------------------------
+
+pub const RELIEF_HEIGHT_STEP_M: f32 = 0.00025f32
+pub const RELIEF_MAX_HEIGHT_M: f32 = 255.0f32 * 0.00025f32
+pub const RELIEF_EDGE_STEPS: f32 = 15.0f32
+pub const RELIEF_LINK_WORDS_PER_LAYER: u64 = 2u64
+priv const SKIN_LINK_FLAG: u32 = 1u32 << 31u32
+
+@deterministic
+priv fn relief_byte(v: f32) -> u8 {
+    std.f32.round(pe_math.f32_clamp(v, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+}
+
+@deterministic
+priv fn relief_signed(v: f32) -> u8 {
+    std.f32.round(pe_math.f32_clamp(v, -1.0f32, 1.0f32) * 127.0f32 + 128.0f32).to_u8()
+}
+
+@deterministic
+pub fn relief_texel(occlusion: f32, mask: f32, height: f32, direction: [f32; 2], strength: f32) -> ([u8; 4], [u8; 4]) {
+    let length = std.f32.sqrt(direction[0u64] * direction[0u64] + direction[1u64] * direction[1u64])
+    let ux: f32 = if length > 1e-6f32 { direction[0u64] / length } else { 1.0f32 }
+    let uy: f32 = if length > 1e-6f32 { direction[1u64] / length } else { 0.0f32 }
+    (
+        [
+            relief_byte(std.f32.sqrt(pe_math.f32_clamp(occlusion, 0.0f32, 1.0f32))),
+            relief_byte(std.f32.sqrt(pe_math.f32_clamp(mask, 0.0f32, 1.0f32))),
+            255u8,
+            relief_byte(height),
+        ],
+        [relief_signed(ux), relief_signed(uy), relief_byte(strength), 255u8],
+    )
+}
+
+@deterministic
+pub fn relief_skin(scattering: f32, cavity: f32) -> (u8, u8) {
+    (relief_byte(std.f32.sqrt(pe_math.f32_clamp(scattering, 0.0f32, 1.0f32))), relief_byte(cavity))
+}
+
+@deterministic
+pub fn relief_regions(mut color: [u8; 4], mut response: [u8; 4], r: [f32; 4]) -> ([u8; 4], [u8; 4]) {
+    color[0u64] = relief_byte(std.f32.sqrt(pe_math.f32_clamp(r[0u64], 0.0f32, 1.0f32)))
+    color[1u64] = relief_byte(std.f32.sqrt(pe_math.f32_clamp(r[1u64], 0.0f32, 1.0f32)))
+    color[3u64] = relief_byte(r[2u64])
+    response[2u64] = relief_byte(r[3u64])
+    (color, response)
+}
+
+@deterministic
+pub fn relief_link(layer: MaterialLayer) -> [u32; 2] {
+    let .Some(slot) = layer.relief else { return [0u32, 0u32] }
+    let relief = min_u32(slot + 1u32, 0xffffu32)
+    let is_skin = match layer.stretched { .Some(_) => true, .None => match layer.compressed { .Some(_) => true, .None => false } }
+    if is_skin {
+        let comp = match layer.compressed { .Some(s) => min_u32(s + 1u32, 0xffffu32), .None => 0u32 }
+        let strc = match layer.stretched { .Some(s) => min_u32(s + 1u32, 0xffffu32), .None => 0u32 }
+        return [relief | (comp << 16u32), strc | SKIN_LINK_FLAG]
+    }
+    let steps: u32 = match layer.height {
+        .Some(h) => pe_math.f32_clamp(std.f32.round(h / RELIEF_HEIGHT_STEP_M), 0.0f32, 255.0f32).to_u32()
+        .None => 0u32
+    }
+    let second_hi: u32 = 0u32
+    let edge_bits: u32 = 0u32
+    if layer.layer is .Some(l) {
+        let le: [f32; 2] = match layer.layer_edge { .Some(e) => e, .None => [0.0f32, 0.5f32] }
+        let nh = std.f32.round(pe_math.f32_clamp(le[0u64], 0.0f32, 1.0f32) * RELIEF_EDGE_STEPS).to_u32()
+        let ns = std.f32.round(pe_math.f32_clamp(le[1u64], 0.0f32, 1.0f32) * RELIEF_EDGE_STEPS).to_u32()
+        second_hi = min_u32(l + 1u32, 0xffffu32) << 16u32
+        edge_bits = (nh << 8u32) | (ns << 12u32)
+    }
+    [relief | second_hi, steps | edge_bits]
+}
+
+pub fn relief_slot(words: [u32; 2]) -> Option<u32> {
+    let v = words[0u64] & 0xffffu32
+    if v > 0u32 { .Some(v - 1u32) } else { .None }
+}
+
+pub fn relief_second_layer(words: [u32; 2]) -> Option<u32> {
+    if (words[1u64] & SKIN_LINK_FLAG) != 0u32 { return .None }
+    let v = words[0u64] >> 16u32
+    if v > 0u32 { .Some(v - 1u32) } else { .None }
+}
+
+@deterministic
+pub fn relief_height_meters(words: [u32; 2]) -> f32 {
+    if (words[1u64] & SKIN_LINK_FLAG) != 0u32 { return 0.0f32 }
+    (words[1u64] & 255u32).to_f32() * RELIEF_HEIGHT_STEP_M
+}
+
+pub fn relief_stretched_slot(words: [u32; 2]) -> Option<u32> {
+    if (words[1u64] & SKIN_LINK_FLAG) == 0u32 { return .None }
+    let v = words[1u64] & 0xffffu32
+    if v > 0u32 { .Some(v - 1u32) } else { .None }
+}
+
+pub fn relief_compressed_slot(words: [u32; 2]) -> Option<u32> {
+    if (words[1u64] & SKIN_LINK_FLAG) == 0u32 { return .None }
+    let v = words[0u64] >> 16u32
+    if v > 0u32 { .Some(v - 1u32) } else { .None }
+}
+
+@deterministic
+pub fn relief_height_contrast_blend(drive: f32, height: f32, contrast: f32, height_bias: f32) -> f32 {
+    let c = pe_math.f32_clamp(contrast, 0.0f32, 1.0f32)
+    let edge = pe_math.f32_max(1.0f32 - 0.96f32 * c, 0.04f32)
+    let raw = pe_math.f32_clamp(drive, 0.0f32, 1.0f32)
+        + pe_math.f32_clamp(height_bias, -1.0f32, 1.0f32) * 0.5f32
+        + (drive - height) * (0.5f32 + 0.5f32 * c)
+    pe_math.f32_clamp((raw - 0.5f32) / edge + 0.5f32, 0.0f32, 1.0f32)
+}
+
+@deterministic
+pub fn relief_slope_blend(normal_y: f32, slope_bias: f32, slope_sharpness: f32) -> f32 {
+    let slope_edge = pe_math.f32_max(1.0f32 - 0.96f32 * pe_math.f32_clamp(slope_sharpness, 0.0f32, 1.0f32), 0.02f32)
+    pe_math.f32_clamp((normal_y - pe_math.f32_clamp(slope_bias, -1.0f32, 1.0f32)) / slope_edge + 0.5f32, 0.0f32, 1.0f32)
+}

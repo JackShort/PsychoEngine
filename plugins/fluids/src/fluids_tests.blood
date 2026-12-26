@@ -1,0 +1,1042 @@
+/// Comprehensive pure-Blood test suite for `pe-fluids`:
+/// - All behavioral tests ported from `plugins/fluids/src/tests.rs` (`f51dca77f`)
+/// - Bit-exact Rust `f51dca77f` differential parity across all 9 presets, all 5 solvers, and thermal radiation
+/// - `std.sync.SimPool` 1T == 2T == 4T == 8T bit-exact multi-thread determinism (`gas3d`, `flip3d`, `sample_ground`)
+/// - `@world_coord` floating-origin `shift_frame` invariance
+/// - 16/16 WGSL `@pod` + `@gpu_layout` + `@derive(abi.C, abi.Wgsl)` lockstep checks
+/// - `RenderPlugin` lifecycle (dormancy, coarse-only, lazy `DetailGpu` with 39 compute dispatches, dynamic growth, resize)
+/// - `AuthorPlugin` (10 commands, 5 `@component` schemas, `Grant` checks, JSON Pointer edit, translate, budget, compile)
+/// - `pkg/verify` Property-Based Tests (256 trials across 4 properties)
+/// - Linear-memory `wasm_session` smoke & digest lockstep
+namespace pe_fluids
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn empty_project() -> FluidsProjectView {
+    FluidsProjectView.default()
+}
+
+priv fn step_n(mut state: FluidsState, ticks: u32, _seed: u32, world: Option<WorldAccess>) {
+    for _ in 0u32..ticks {
+        let next_t = state.tick + 1u32
+        state.step_pre_physics(world)
+        state.step_post_physics(next_t, world)
+    }
+}
+
+priv fn run_cmd(mut state: FluidsState, method: str, args_str: str, world: Option<WorldAccess>) -> std.json.Value {
+    let args = std.json.Value.parse(args_str) catch { std.json.Bad { .. } => jobj_empty() }
+    let t = if state.tick > 1u32 { state.tick } else { 1u32 }
+    ack_json(state.execute_command(method, args, t, world))
+}
+
+priv fn run_qry(state: FluidsState, method: str, args_str: str, _world: Option<WorldAccess>) -> std.json.Value {
+    let args = std.json.Value.parse(args_str) catch { std.json.Bad { .. } => jobj_empty() }
+    state.execute_query(method, args) catch { FluidsError { .. } => jobj_empty() }
+}
+
+priv fn j_bool(v: std.json.Value, k: str) -> bool {
+    (jget(v, k) ?? jbool(false)).as_bool() ?? false
+}
+
+priv fn j_f64(v: std.json.Value, k: str) -> f64 {
+    (jget(v, k) ?? jf64(0.0)).as_f64() ?? 0.0
+}
+
+priv fn j_u64(v: std.json.Value, k: str) -> u64 {
+    j_as_u64_exact(jget(v, k) ?? ju64(0u64)) ?? 0u64
+}
+
+priv fn preset_state(name: str, seed: u32) -> FluidsState fails { FluidsError } {
+    let raw = preset(name)?
+    let cfg = FluidsConfig.from_json(raw)?
+    FluidsState.from_project(empty_project(), cfg, seed)?
+}
+
+// ============================================================================
+// 1. Dormancy & Entity Component Activation
+// ============================================================================
+
+test "dormant_activation_and_entity_component_fallback" {
+    let proj = empty_project()
+    assert !project_uses_fluids(proj)
+
+    // Enabling via pluginConfigs activates plugin
+    proj.plugin_config_raw = .Some("{}")
+    assert project_uses_fluids(proj)
+
+    // Explicitly disabling returns dormant, and dormant snapshot/restore preserves dormancy
+    proj.plugin_config_raw = .Some("false")
+    assert !project_uses_fluids(proj)
+    let dormant = pe_plugin.SimPlugin.init(FluidsSimPlugin {}, 7u32, "false")?
+    assert !dormant.active
+    let dormant_snap = pe_plugin.PluginState.snapshot(dormant)
+    let restored_dormant = FluidsState.default()
+    restored_dormant.active = true
+    pe_plugin.PluginState.restore(mut restored_dormant, dormant_snap.view_of())?
+    assert !restored_dormant.active
+    proj.plugin_config_raw = .None
+
+    // Entity fluids.Domain activates plugin
+    let ent = FluidEntityView.new("basin_entity")
+    let dom = FluidDomainComponent.default()
+    dom.region_id = 7u32
+    dom.solver = SOLVER_SHALLOW
+    dom.initial_volume = 1.5f32
+    ent.domain = .Some(move dom)
+    proj.entities.push(move ent)
+    assert project_uses_fluids(proj)
+
+    // Entity fluids.Emitter attaches to region 7
+    let em_ent = FluidEntityView.new("tap_emitter")
+    let em = FluidEmitterComponent.default()
+    em.region_id = 7u32
+    em.id = 9u32
+    em.flow_m3s = 0.25f32
+    em.velocity = [0.0f32, 0.0f32, 1.0f32]
+    em_ent.emitter = .Some(move em)
+    proj.entities.push(move em_ent)
+
+    let state = FluidsState.from_project(proj, FluidsConfig.default(), 7u32)?
+    assert state.active
+    assert state.regions.len() == 1u64
+    assert state.regions[0u64].domain.id == 7u32
+    assert state.regions[0u64].sources.len() == 1u64
+    assert state.regions[0u64].sources[0u64].id == 9u32
+}
+
+// ============================================================================
+// 2. Large Native Grid (>320 cells, >96 parcels) & 1:1 GPU Packing
+// ============================================================================
+
+test "native_large_grid_removes_wasm_caps_and_packs_gpu_cleanly" {
+    let state = FluidsState.from_project(empty_project(), FluidsConfig.default(), 13u32)?
+    let ack = run_cmd(mut state, "create",
+        "{\"region\":1,\"solver\":5,\"mode\":3,\"size\":[6,6,6],\"resolution\":[12,12,12],\"particles\":256,\"maxSubsteps\":4,\"maxSpeed\":8,\"center\":[0,3,0]}",
+        .None)
+    assert j_bool(ack, "accepted")
+    assert state.regions[0u64].cells.len() == 1728u64
+    assert state.regions[0u64].parcels.len() == 256u64
+
+    let em = run_cmd(mut state, "emitter",
+        "{\"region\":1,\"id\":1,\"shape\":1,\"center\":[0,4,0],\"velocity\":[1,0,0],\"flowM3s\":0.4}",
+        .None)
+    assert j_bool(em, "accepted")
+    step_n(mut state, 10u32, 41u32, .None)
+
+    let vol = run_qry(state, "volume", "{\"region\":1}", .None)
+    assert j_bool(vol, "liquid")
+    assert j_f64(vol, "contained") > 0.0
+    assert j_u64(vol, "particles") > 0u64
+
+    let hdr = state.gpu_flow[0u64].rows[3u64]
+    assert hdr[0u64] == 12.0f32 && hdr[1u64] == 12.0f32 && hdr[2u64] == 12.0f32 && hdr[3u64] == 256.0f32
+    assert state.gpu_flow[0u64].rows[15u64][1u64] == (16u64 + 2u64 * 1728u64).to_f32()
+    assert state.gpu_flow_stride() >= (16u64 + 2u64 * 1728u64 + 2u64 * 256u64).to_u32()
+}
+
+// ============================================================================
+// 3. Floating-Origin `@world_coord` `shift_frame(delta)` Invariance
+// ============================================================================
+
+test "regions_keep_their_place_when_the_frame_origin_moves" {
+    let state = FluidsState.from_project(empty_project(), FluidsConfig.default(), 41u32)?
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":1,\"solver\":2,\"size\":[4,4,4],\"resolution\":[6,6,6],\"center\":[40,3,-8],\"initialHeat\":0.8,\"initialConcentration\":0.5}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":2,\"solver\":3,\"mode\":3,\"size\":[4,4,4],\"resolution\":[8,1,8],\"center\":[-6,2,5],\"initialVolume\":8}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":3,\"solver\":5,\"size\":[4,4,4],\"resolution\":[6,6,6],\"center\":[12,2,30],\"particles\":96}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "radiator",
+        "{\"region\":1,\"enabled\":true,\"ambientK\":290,\"fullHeatK\":1800,\"emissivity\":0.9}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "detail", "{\"region\":1,\"enabled\":true}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "emitter",
+        "{\"region\":1,\"id\":1,\"center\":[40,2,-8],\"half\":[0.5,0.5,0.5],\"flowM3s\":0.4,\"heat\":1,\"concentration\":0.6,\"velocity\":[0,1,0]}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "nozzle",
+        "{\"region\":1,\"source\":1,\"center\":[40,2,-8],\"half\":[0.4,0.2,0.4],\"velocity\":[0,1,0]}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "field",
+        "{\"region\":1,\"id\":1,\"kind\":1,\"center\":[40.5,3,-8],\"half\":[1,1,1],\"vector\":[1,0,0],\"strength\":2}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "collider",
+        "{\"region\":2,\"id\":1,\"center\":[-6,2,6],\"half\":[0.4,2,0.4]}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "watch",
+        "{\"region\":3,\"id\":1,\"center\":[12,0.5,30],\"half\":[0.4,0.4,0.4]}", .None), "accepted")
+
+    step_n(mut state, 5u32, 41u32, .None)
+
+    let pre_gas = run_qry(state, "sample", "{\"region\":1,\"point\":[40,3,-8]}", .None)
+    let pre_pool = run_qry(state, "sample", "{\"region\":2,\"point\":[-6,0.5,5]}", .None)
+    let pre_lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(state, mut pre_lights)
+    assert pre_lights.len() == 1u64
+    let pre_lx = pre_lights[0u64].position.x
+    let pre_det_cx = match state.gpu_detail { .Some(p) => p.spec[0u64][1u64][0u64], .None => 0.0f32 }
+
+    let delta = pe_math.Vec3.new(120.0f32, -4.5f32, -240.0f32)
+    let sim = FluidsSimPlugin {}
+    pe_plugin.SimPlugin.shift_frame(sim, mut state, delta)?
+
+    assert approx_f32(state.regions[0u64].domain.center[0u64], 160.0f32, 1.0e-4f32)
+    assert approx_f32(state.regions[0u64].sources[0u64].geo.center[0u64], 160.0f32, 1.0e-4f32)
+    assert approx_f32(state.regions[0u64].detail.nozzles[0u64].geo.center[0u64], 160.0f32, 1.0e-4f32)
+    assert approx_f32(state.regions[0u64].fields[0u64].center[0u64], 160.5f32, 1.0e-4f32)
+    assert approx_f32(state.regions[1u64].colliders[0u64].geo.center[2u64], -234.0f32, 1.0e-4f32)
+    assert approx_f32(state.regions[2u64].sensors[0u64].geo.center[1u64], -4.0f32, 1.0e-4f32)
+
+    let post_det_cx = match state.gpu_detail { .Some(p) => p.spec[0u64][1u64][0u64], .None => 0.0f32 }
+    assert approx_f32(post_det_cx, pre_det_cx + 120.0f32, 1.0e-3f32)
+
+    let post_lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(state, mut post_lights)
+    assert post_lights.len() == 1u64
+    assert approx_f32(post_lights[0u64].position.x, pre_lx + 120.0f32, 1.0e-3f32)
+
+    let post_gas = run_qry(state, "sample", "{\"region\":1,\"point\":[160,-1.5,-248]}", .None)
+    let post_pool = run_qry(state, "sample", "{\"region\":2,\"point\":[114,-4.0,-235]}", .None)
+    assert approx_f64(j_f64(pre_gas, "density"), j_f64(post_gas, "density"), 1.0e-4)
+    assert approx_f64(j_f64(pre_gas, "heat"), j_f64(post_gas, "heat"), 1.0e-4)
+    assert approx_f64(j_f64(pre_pool, "depthM"), j_f64(post_pool, "depthM"), 1.0e-4)
+}
+
+// ============================================================================
+// 4. All 5 Solvers, Closed-Tank Conservation & Void/Flat/Brush Terrain Beds
+// ============================================================================
+
+test "all_five_solvers_run_and_satisfy_queries_and_mass_conservation" {
+    let cases: [(u32, str, u32, f64, f64, f64); 5] = [
+        (SOLVER_GAS2D, "[6,6,1]", 0u32, 0.0, 0.5, 0.6),
+        (SOLVER_GAS3D, "[4,5,4]", 0u32, 0.0, 0.6, 0.8),
+        (SOLVER_SHALLOW, "[6,1,6]", 0u32, 1.2, 0.0, 0.0),
+        (SOLVER_FLIP2D, "[6,6,1]", 48u32, 0.0, 0.0, 0.0),
+        (SOLVER_FLIP3D, "[4,4,4]", 64u32, 0.0, 0.0, 0.0),
+    ]
+    for ci in 0u64..5u64 {
+        let (solver, res_s, parts, init_v, init_c, init_h) = cases[ci]
+        let state = FluidsState.from_project(empty_project(), FluidsConfig.default(), 99u32)?
+        let ack = run_cmd(mut state, "create",
+            "{\"region\":1,\"solver\":${solver},\"size\":[4,4,4],\"resolution\":${res_s},\"particles\":${parts},\"maxSubsteps\":2,\"initialVolume\":${init_v},\"initialConcentration\":${init_c},\"initialHeat\":${init_h},\"center\":[0,2,0]}",
+            .None)
+        assert j_bool(ack, "accepted")
+        if solver >= SOLVER_FLIP2D {
+            assert j_bool(run_cmd(mut state, "emitter",
+                "{\"region\":1,\"id\":1,\"center\":[0,3,0],\"flowM3s\":0.2,\"velocity\":[0.5,-1,0]}", .None), "accepted")
+        }
+        step_n(mut state, 6u32, 41u32, .None)
+        let smp = run_qry(state, "sample", "{\"region\":1,\"point\":[0,2,0]}", .None)
+        assert j_bool(smp, "found") && j_bool(smp, "inside") && j_u64(smp, "solver") == solver.to_u64()
+        let prof = run_qry(state, "profile", "{\"region\":1}", .None)
+        assert j_bool(prof, "found") && j_u64(prof, "steps") == 6u64
+
+        // Closed-tank mass conservation check
+        if solver >= SOLVER_SHALLOW {
+            if solver == SOLVER_SHALLOW {
+                assert j_bool(run_cmd(mut state, "emitter",
+                    "{\"region\":1,\"id\":1,\"center\":[-1.5,1,1.5],\"flowM3s\":0.8,\"velocity\":[2,0,0]}", .None), "accepted")
+            }
+            step_n(mut state, 30u32, 41u32, .None)
+            assert j_bool(run_cmd(mut state, "setFlow", "{\"region\":1,\"source\":1,\"flowM3s\":0}", .None), "accepted")
+            step_n(mut state, 60u32, 41u32, .None)
+            let v = run_qry(state, "volume", "{\"region\":1}", .None)
+            let admitted = j_f64(v, "admitted")
+            let contained = j_f64(v, "contained")
+            let initial = j_f64(v, "initial")
+            assert admitted > 0.1
+            assert approx_f64(initial + admitted, contained, 1.0e-3 * contained)
+        }
+    }
+
+    // Void terrain rejects terrain:true; flat elevation=3 forms exact bed
+    let void_w = WorldAccess.from_terrain(TerrainView.void_dry())
+    let void_st = FluidsState.from_project(empty_project(), FluidsConfig.default(), 99u32)?
+    let rej = run_cmd(mut void_st, "create",
+        "{\"region\":1,\"solver\":3,\"size\":[8,4,4],\"resolution\":[8,1,4],\"initialVolume\":16,\"center\":[4,-1,0],\"terrain\":true}",
+        .Some(void_w))
+    assert !j_bool(rej, "accepted")
+
+    let flat_t = TerrainView.flat(3.0f32)
+    let flat_w = WorldAccess.from_terrain(flat_t.clone_val())
+    let flat_st = FluidsState.from_project(empty_project(), FluidsConfig.default(), 99u32)?
+    assert j_bool(run_cmd(mut flat_st, "create",
+        "{\"region\":1,\"solver\":3,\"size\":[8,4,4],\"resolution\":[8,1,4],\"initialVolume\":16,\"center\":[4,3,0],\"terrain\":true}",
+        .Some(flat_w)), "accepted")
+    assert approx_f32(flat_st.regions[0u64].cells[0u64].bed, 2.0f32, 1.0e-5f32)
+    let gr = sample_ground(flat_st.regions[0u64].domain, .Some(flat_t))
+    assert approx_f32(gr[0u64], 2.0f32, 1.0e-5f32) && approx_f32(gr[31u64], 2.0f32, 1.0e-5f32)
+
+    // Brushed hill terrain: hill stays dry, low basin stays wet, water conserved!
+    let hill_t = TerrainView.flat(5.0f32)
+    hill_t.brushes.push(TerrainBrush { center: [3.0f32, 0.0f32], radius: 3.0f32, core: 0.4f32, add: 3.0f32, level: .None })
+    let hill_proj = empty_project()
+    hill_proj.terrain = hill_t.clone_val()
+    let pool_ent = FluidEntityView.new("pool")
+    pool_ent.translation = [-2.0f32, 1.0f32, 0.0f32]
+    let pdom = FluidDomainComponent.default()
+    pdom.region_id = 1u32; pdom.solver = SOLVER_SHALLOW
+    pdom.size = [14.0f32, 2.0f32, 4.0f32]; pdom.resolution = [28u32, 1u32, 8u32]
+    pdom.initial_volume = 14.0f32; pdom.terrain = true
+    pool_ent.domain = .Some(move pdom)
+    hill_proj.entities.push(move pool_ent)
+
+    let hill_st = FluidsState.from_project(hill_proj, FluidsConfig.default(), 99u32)?
+    assert approx_f32(hill_st.regions[0u64].domain.center[1u64], 6.0f32, 1.0e-5f32)
+    step_n(mut hill_st, 60u32, 41u32, .None)
+    let low = run_qry(hill_st, "sample", "{\"region\":1,\"point\":[-6,5.1,0.25]}", .None)
+    let high = run_qry(hill_st, "sample", "{\"region\":1,\"point\":[3,6,0.25]}", .None)
+    assert approx_f64(j_f64(low, "bedY"), 5.0, 1.0e-4) && j_bool(low, "wet")
+    assert j_f64(high, "bedY") > 7.0 && approx_f64(j_f64(high, "depthM"), 0.0, 1.0e-5)
+    let vol = run_qry(hill_st, "volume", "{\"region\":1}", .None)
+    assert approx_f64(j_f64(vol, "contained") + j_f64(vol, "escaped"), 14.0, 0.02)
+}
+
+// ============================================================================
+// 5. Thermal Radiator `LightFeed` & Motion Tracking
+// ============================================================================
+
+test "thermal_radiator_publishes_light_feed_and_tracks_motion" {
+    let state = FluidsState.from_project(empty_project(), FluidsConfig.default(), 17u32)?
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":1,\"solver\":2,\"mode\":3,\"size\":[2,3,2],\"resolution\":[4,6,4],\"center\":[0,1.5,0],\"initialConcentration\":0.8,\"initialHeat\":0.9,\"maxSubsteps\":2}",
+        .None), "accepted")
+    assert j_bool(run_cmd(mut state, "radiator",
+        "{\"region\":1,\"enabled\":true,\"ambientK\":300,\"fullHeatK\":2100,\"areaPerM3\":0.02,\"emissivity\":0.8,\"cutoffLux\":1,\"maxRadius\":8,\"scattering\":0.35,\"priority\":12}",
+        .None), "accepted")
+    step_n(mut state, 3u32, 41u32, .None)
+
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.len() == 1u64
+    assert lights[0u64].id == 1u32 && lights[0u64].priority == 12u32
+    assert lights[0u64].lumens > 1.0f32 && lights[0u64].radius >= 0.1f32 && lights[0u64].radius <= 8.0f32
+    assert lights[0u64].color.x >= lights[0u64].color.z
+
+    let rad = run_qry(state, "radiation", "{\"region\":1}", .None)
+    assert j_bool(rad, "found") && j_bool(rad, "enabled") && j_bool(rad, "published")
+    assert j_f64(rad, "lumens") > 1.0 && j_f64(rad, "powerW") > 10.0
+
+    let old_x = lights[0u64].position.x
+    assert j_bool(run_cmd(mut state, "move", "{\"region\":1,\"center\":[5,1.5,0]}", .None), "accepted")
+    step_n(mut state, 1u32, 41u32, .None)
+    lights.clear()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.len() == 1u64 && lights[0u64].position.x > old_x + 4.0f32
+
+    assert j_bool(run_cmd(mut state, "radiator", "{\"region\":1,\"enabled\":false}", .None), "accepted")
+    lights.clear()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.is_empty()
+}
+
+// ============================================================================
+// 6. Deterministic Binary `b"PEFL"` v2 Snapshot/Restore Replay
+// ============================================================================
+
+test "deterministic_snapshot_restore_bit_exact_replay" {
+    let run_a = preset_state("campfire", 42u32)?
+    step_n(mut run_a, 15u32, 41u32, .None)
+    let snap = pe_plugin.PluginState.snapshot(run_a)
+    assert snap.len() > 64u64
+    assert snap[0u64] == 80u8 && snap[1u64] == 69u8 && snap[2u64] == 70u8 && snap[3u64] == 76u8 // "PEFL"
+
+    step_n(mut run_a, 20u32, 41u32, .None)
+    let final_a = pe_plugin.PluginState.digest(run_a)
+
+    let run_b = FluidsState.default()
+    pe_plugin.PluginState.restore(mut run_b, snap.view_of())?
+    assert pe_plugin.PluginState.snapshot(run_b) == snap
+
+    step_n(mut run_b, 20u32, 41u32, .None)
+    assert pe_plugin.PluginState.digest(run_b) == final_a
+
+    // Corrupt magic & truncated snapshots rejected
+    let bad = Vec.with_capacity<u8>(snap.len())
+    for i in 0u64..snap.len() { bad.push(snap[i]) }
+    bad[0u64] = 88u8
+    assert (try pe_plugin.PluginState.restore(mut run_b, bad.view_of())).is_err()
+    assert (try pe_plugin.PluginState.restore(mut run_b, snap.view_of()[0u64..12u64])).is_err()
+}
+
+// ============================================================================
+// 7. All 9 Built-in Presets Parse, Validate & Step
+// ============================================================================
+
+test "all_nine_presets_parse_validate_and_step" {
+    for i in 0u64..9u64 {
+        let name = PRESETS[i]
+        let state = preset_state(name, 41u32)?
+        step_n(mut state, 5u32, 41u32, .None)
+        assert !state.regions.is_empty()
+        let is_detail = name == "campfire" || name == "blaze" || name == "burst" || name == "mud"
+        assert state.has_detail() == is_detail
+        assert (state.gpu_detail is .Some(_)) == is_detail
+    }
+}
+
+// ============================================================================
+// 8. All 29 Psychoscript Commands & Queries Parity
+// ============================================================================
+
+test "full_psychoscript_command_and_query_parity" {
+    assert SCRIPT_METHOD_NAMES.len() == 29u64
+    assert SCRIPT_COMPONENT_NAMES.len() == 5u64
+    let state = FluidsState.from_project(empty_project(), FluidsConfig.default(), 7u32)?
+
+    // 1. validate
+    let val = run_qry(state, "validate", "{\"region\":1,\"solver\":3,\"size\":[4,2,4],\"resolution\":[4,1,4]}", .None)
+    assert j_bool(val, "accepted")
+
+    // 2. create two shallow regions + material/emitter/setFlow/drain/collider/watch/field/boundary/detail/nozzle
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":1,\"solver\":3,\"size\":[4,2,4],\"resolution\":[4,1,4],\"center\":[-2,1,0],\"initialVolume\":8,\"openFaces\":2}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":2,\"solver\":3,\"size\":[4,2,4],\"resolution\":[4,1,4],\"center\":[2,1,0],\"initialVolume\":0}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "material", "{\"region\":1,\"density\":1025,\"roughness\":0.12}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "emitter", "{\"region\":1,\"id\":10,\"center\":[-2,1,0],\"flowM3s\":0.5}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "setFlow", "{\"region\":1,\"source\":10,\"flowM3s\":0.25}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "drain", "{\"region\":2,\"id\":11,\"center\":[2,1,0],\"flowM3s\":0.1}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "collider", "{\"region\":1,\"id\":20,\"shape\":1,\"center\":[-0.5,1,0],\"half\":[0.6,0.8,0.6]}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "watch", "{\"region\":1,\"id\":30,\"center\":[-2,0.25,0],\"half\":[0.4,0.2,0.4],\"enter\":0.5,\"exit\":0.2}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "field", "{\"region\":1,\"id\":40,\"kind\":5,\"center\":[-2,1,0],\"half\":[2,2,2],\"vector\":[1,0,0],\"strength\":2}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "boundary", "{\"region\":1,\"face\":1,\"provider\":4,\"height\":0.5,\"velocity\":[0.2,0,0],\"stamp\":0}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "detail", "{\"region\":1,\"enabled\":true,\"share\":1,\"foam\":1.1,\"capacity\":10}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "nozzle", "{\"region\":1,\"source\":10,\"shape\":2,\"center\":[-2,1,0],\"half\":[0.1,0.1,0.1]}", .None), "accepted")
+
+    let dinfo = run_qry(state, "detailInfo", "{\"region\":1}", .None)
+    assert j_bool(dinfo, "found") && j_bool(dinfo, "enabled") && j_bool(dinfo, "liquid") && j_u64(dinfo, "particles") > 0u64
+
+    step_n(mut state, 4u32, 41u32, .None)
+
+    // 3. inspect, contact, sampleBatch, flux, slice, fieldAt
+    let insp = run_qry(state, "inspect", "{\"region\":1,\"source\":10}", .None)
+    assert j_bool(insp, "sourceFound") && approx_f64(j_f64(insp, "flowM3s"), 0.25, 1.0e-5)
+
+    let cont = run_qry(state, "contact", "{\"region\":1,\"id\":30}", .None)
+    assert j_bool(cont, "found") && j_u64(cont, "samples") == 27u64
+
+    let batch = run_qry(state, "sampleBatch", "{\"region\":1,\"points\":[[-2,0.2,0],[-1.5,0.2,0],[10,10,10],[-2,1.8,0]]}", .None)
+    if jget(batch, "inside") is .Some(iv) && iv is .List { items } {
+        assert (items[0u64].as_bool() ?? false) == true
+        assert (items[2u64].as_bool() ?? true) == false
+    } else { assert false }
+
+    let flx = run_qry(state, "flux", "{\"region\":1,\"center\":[-2,0.25,0],\"axis\":[1,0,0],\"extent\":[2,1,0]}", .None)
+    assert j_bool(flx, "available") && j_u64(flx, "samples") == 16u64
+
+    let slc = run_qry(state, "slice", "{\"region\":1,\"start\":0,\"particles\":false}", .None)
+    assert j_u64(slc, "count") == 16u64
+
+    let fa = run_qry(state, "fieldAt", "{\"region\":1,\"point\":[-2,1,0],\"id\":40}", .None)
+    assert j_bool(fa, "found")
+    if jget(fa, "acceleration") is .Some(av) && av is .List { items } {
+        assert (items[0u64].as_f64() ?? 0.0) > 0.0
+    } else { assert false }
+
+    // 4. release + transfer idempotency & conflict code 8
+    assert j_bool(run_cmd(mut state, "release",
+        "{\"source\":1,\"destination\":2,\"gate\":20,\"event\":77,\"stamp\":1,\"volume\":2,\"spill\":false}", .None), "accepted")
+    assert j_bool(run_cmd(mut state, "release",
+        "{\"source\":1,\"destination\":2,\"gate\":20,\"event\":77,\"stamp\":1,\"volume\":2,\"spill\":false}", .None), "accepted")
+    let rel_bad = run_cmd(mut state, "release",
+        "{\"source\":1,\"destination\":2,\"gate\":20,\"event\":77,\"stamp\":1,\"volume\":3,\"spill\":false}", .None)
+    assert !j_bool(rel_bad, "accepted") && j_u64(rel_bad, "code") == 8u64
+
+    let tr = run_qry(state, "transfer", "{\"event\":77}", .None)
+    assert j_bool(tr, "found") && j_u64(tr, "duplicates") == 1u64 && j_f64(tr, "credited") > 1.9
+
+    // 5. gas visibility + visual-only cacheFrame
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":3,\"solver\":2,\"mode\":3,\"size\":[2,2,2],\"resolution\":[3,3,3],\"initialConcentration\":0.5}", .None), "accepted")
+    let vis = run_qry(state, "visibility", "{\"region\":3,\"start\":[-1,0,0],\"end\":[1,0,0],\"steps\":8}", .None)
+    assert j_bool(vis, "available") && j_f64(vis, "opticalDepth") > 0.0 && j_f64(vis, "transmittance") < 1.0
+
+    assert j_bool(run_cmd(mut state, "create",
+        "{\"region\":4,\"solver\":2,\"mode\":1,\"size\":[2,2,2],\"resolution\":[2,2,2],\"material\":5}", .None), "accepted")
+    let blk0 = Vec.with_capacity<std.json.Value>(212u64)
+    for r in 0u64..212u64 {
+        let v: [f32; 4] = if r == 0u64 { [4.0f32, 2.0f32, 1.0f32, 10.0f32] }
+            else if r == 1u64 { [0.0f32, 0.0f32, 0.0f32, 5.0f32] }
+            else if r == 2u64 { [2.0f32, 2.0f32, 2.0f32, 0.0f32] }
+            else if r == 3u64 { [2.0f32, 2.0f32, 2.0f32, 0.0f32] }
+            else if r == 4u64 { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+            else if r == 7u64 { [1.33f32, 0.2f32, 0.7f32, 0.0f32] }
+            else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        blk0.push(jvec4(v))
+    }
+    let zeros212 = Vec.with_capacity<std.json.Value>(212u64)
+    for _ in 0u64..212u64 { zeros212.push(jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32])) }
+    let cf_args = JObj.new()
+    cf_args.put("region", ju32(4u32))
+    cf_args.put("first", jlist(move blk0))
+    cf_args.put("second", jlist(jclone_list(zeros212.view_of())))
+    cf_args.put("third", jlist(jclone_list(zeros212.view_of())))
+    cf_args.put("fourth", jlist(move zeros212))
+    let cf = ack_json(state.execute_command("cacheFrame", cf_args.build(), 1u32, .None))
+    assert j_bool(cf, "accepted")
+    let insp4 = run_qry(state, "inspect", "{\"region\":4}", .None)
+    assert j_bool(insp4, "cached") && j_u64(insp4, "cacheTick") == 10u64
+}
+
+priv fn jclone_list(xs: [std.json.Value]) -> Vec<std.json.Value> {
+    let out = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { out.push(jclone(xs[i])) }
+    out
+}
+
+// ============================================================================
+// 9. Component Validation Across All 5 Entity Components
+// ============================================================================
+
+test "component_validation_covers_all_five_structs" {
+    FluidDomainComponent.default().validate()?
+    FluidEmitterComponent.default().validate()?
+    FluidColliderComponent.default().validate()?
+    FluidFieldComponent.default().validate()?
+    FluidWatcherComponent.default().validate()?
+
+    let bad_watch = FluidWatcherComponent.default()
+    bad_watch.enter = 0.2f32
+    bad_watch.exit = 0.5f32
+    assert (try bad_watch.validate()).is_err()
+}
+
+// ============================================================================
+// 10. Lifted Caps (>8 regions, >4096 cells, >2048 parcels, >16 inputs)
+// ============================================================================
+
+test "lifted_caps_many_regions_large_grids_parcels_and_inputs" {
+    let multi = FluidsState.from_project(empty_project(), FluidsConfig.default(), 5u32)?
+    for i in 1u32..=12u32 {
+        let cx = (i * 8u32).to_f32()
+        assert j_bool(run_cmd(mut multi, "create",
+            "{\"region\":${i},\"solver\":3,\"size\":[4,2,4],\"resolution\":[4,1,4],\"center\":[${cx},1,0],\"initialVolume\":2}", .None), "accepted")
+    }
+    assert multi.regions.len() == 12u64 && multi.gpu_flow.len() == 12u64 && multi.gpu_slot_region_ids.len() == 12u64
+    step_n(mut multi, 2u32, 41u32, .None)
+    let snap = pe_plugin.PluginState.snapshot(multi)
+    let rt = FluidsState.default()
+    pe_plugin.PluginState.restore(mut rt, snap.view_of())?
+    assert rt.regions.len() == 12u64 && pe_plugin.PluginState.snapshot(rt) == snap
+
+    // 8192 shallow cells + 8000 gas3d cells
+    let big = FluidsState.from_project(empty_project(), FluidsConfig.default(), 6u32)?
+    let vb = run_qry(big, "validate",
+        "{\"region\":1,\"solver\":3,\"size\":[64,2,32],\"resolution\":[128,1,64],\"maxSubsteps\":2}", .None)
+    assert j_bool(vb, "accepted") && j_u64(vb, "cells") == 8192u64
+    assert j_bool(run_cmd(mut big, "create",
+        "{\"region\":1,\"solver\":3,\"size\":[64,2,32],\"resolution\":[128,1,64],\"initialVolume\":64,\"maxSubsteps\":2}", .None), "accepted")
+    assert big.regions[0u64].cells.len() == 8192u64
+    assert j_bool(run_cmd(mut big, "create",
+        "{\"region\":2,\"solver\":2,\"size\":[20,20,20],\"resolution\":[20,20,20],\"initialConcentration\":0.4,\"initialHeat\":0.6,\"maxSubsteps\":2}", .None), "accepted")
+    assert big.regions[1u64].cells.len() == 8000u64
+    step_n(mut big, 1u32, 41u32, .None)
+
+    // 4096 parcels + 24 sources + 20 colliders/fields/watchers
+    let fl = FluidsState.from_project(empty_project(), FluidsConfig.default(), 7u32)?
+    assert j_bool(run_cmd(mut fl, "create",
+        "{\"region\":1,\"solver\":5,\"size\":[6,6,6],\"resolution\":[8,8,8],\"particles\":4096,\"maxSubsteps\":2}", .None), "accepted")
+    assert fl.regions[0u64].parcels.len() == 4096u64
+    for id in 1u32..=20u32 {
+        assert j_bool(run_cmd(mut fl, "emitter", "{\"region\":1,\"id\":${id},\"center\":[0,2,0],\"flowM3s\":0.05,\"velocity\":[0.5,0,0]}", .None), "accepted")
+        assert j_bool(run_cmd(mut fl, "collider", "{\"region\":1,\"id\":${id},\"shape\":1,\"center\":[2,0,0],\"half\":[0.5,0.5,0.5]}", .None), "accepted")
+        assert j_bool(run_cmd(mut fl, "field", "{\"region\":1,\"id\":${id},\"kind\":5,\"center\":[0,0,0],\"half\":[2,2,2],\"vector\":[0.1,0,0],\"strength\":1}", .None), "accepted")
+        assert j_bool(run_cmd(mut fl, "watch", "{\"region\":1,\"id\":${id},\"center\":[0,0,0],\"half\":[0.5,0.5,0.5],\"enter\":0.5,\"exit\":0.2}", .None), "accepted")
+    }
+    for id in 21u32..=24u32 {
+        assert j_bool(run_cmd(mut fl, "drain", "{\"region\":1,\"id\":${id},\"center\":[0,-2,0],\"flowM3s\":0.01}", .None), "accepted")
+    }
+    assert fl.regions[0u64].sources.len() == 24u64 && fl.regions[0u64].colliders.len() == 20u64
+    assert fl.regions[0u64].fields.len() == 20u64 && fl.regions[0u64].sensors.len() == 20u64
+    step_n(mut fl, 3u32, 41u32, .None)
+    assert j_u64(run_qry(fl, "volume", "{\"region\":1}", .None), "particles") > 0u64
+}
+
+// ============================================================================
+// 11. Configurable Detail Pool, >2 Detailed 3D Regions & Coarse Downsampling
+// ============================================================================
+
+test "configurable_detail_pool_four_detailed_regions_and_coarse_downsampling" {
+    // Default vs custom detail pool (row 79)
+    let def_st = preset_state("burst", 11u32)?
+    assert def_st.detail_bricks() == 512u32 && def_st.detail_particles() == 131_072u32
+
+    let raw = preset("burst")?
+    let cfg = FluidsConfig.from_json(raw)?
+    cfg.detail_bricks = .Some(1024u32)
+    cfg.detail_particles = .Some(262_144u32)
+    cfg.validate()?
+    let cust_st = FluidsState.from_project(empty_project(), cfg, 11u32)?
+    assert cust_st.detail_bricks() == 1024u32 && cust_st.detail_particles() == 262_144u32
+    let row79 = match cust_st.gpu_detail { .Some(p) => p.spec[0u64][79u64], .None => [0.0f32; 4] }
+    assert row79[0u64] == 1024.0f32 && row79[1u64] == 262_144.0f32 && row79[2u64] == 1280.0f32 && row79[3u64] == 64.0f32
+
+    // 4 simultaneous detailed 3D GPU regions + 4096 bricks
+    let four_cfg = FluidsConfig.default()
+    four_cfg.detail_bricks = .Some(4096u32)
+    four_cfg.detail_particles = .Some(262_144u32)
+    for i in 1u32..=4u32 {
+        let rc = RegionConfig.default()
+        rc.id = IdSpec.Num { num: i }
+        rc.solver = SolverSpec.Code { code: if (i % 2u32) == 0u32 { SOLVER_SHALLOW } else { SOLVER_GAS3D } }
+        rc.size = [4.0f32, 4.0f32, 4.0f32]
+        rc.resolution = if (i % 2u32) == 0u32 { [6u32, 1u32, 6u32] } else { [4u32, 6u32, 4u32] }
+        rc.center = [(i * 6u32).to_f32(), 2.0f32, 0.0f32]
+        rc.initial_volume = if (i % 2u32) == 0u32 { 4.0f32 } else { 0.0f32 }
+        rc.initial_concentration = if (i % 2u32) == 0u32 { 0.0f32 } else { 0.6f32 }
+        rc.initial_heat = if (i % 2u32) == 0u32 { 0.0f32 } else { 0.8f32 }
+        rc.detail = .Some(DetailConfig.default())
+        four_cfg.regions.push(move rc)
+    }
+    four_cfg.validate()?
+    let four_st = FluidsState.from_project(empty_project(), four_cfg, 77u32)?
+    step_n(mut four_st, 2u32, 41u32, .None)
+    assert four_st.has_detail_active && four_st.detail_bricks() == 4096u32
+    if four_st.gpu_detail is .Some(pk) {
+        assert pk.spec.len() == 4u64 && pk.ground.len() == 4u64
+        for s in 0u64..4u64 {
+            assert pk.spec[s][0u64][0u64] == (s + 1u64).to_f32()
+            assert pk.spec[s][1u64][3u64] == 4.0f32
+            assert pk.spec[s][4u64][3u64] == (s * 1024u64).to_f32()
+            assert pk.spec[s][79u64][0u64] == 4096.0f32
+        }
+    } else { assert false }
+    let snap4 = pe_plugin.PluginState.snapshot(four_st)
+    let rt4 = FluidsState.default()
+    pe_plugin.PluginState.restore(mut rt4, snap4.view_of())?
+    assert pe_plugin.PluginState.snapshot(rt4) == snap4
+
+    // Coarse GPU packing: 4096 cells + 1024 parcels 1:1, and 32768 cells downsampled <= 16384
+    let cs = FluidsState.from_project(empty_project(), FluidsConfig.default(), 91u32)?
+    assert j_bool(run_cmd(mut cs, "create",
+        "{\"region\":1,\"solver\":5,\"mode\":3,\"size\":[8,8,8],\"resolution\":[16,16,16],\"particles\":1024,\"maxSubsteps\":2,\"center\":[0,4,0]}", .None), "accepted")
+    assert cs.gpu_flow[0u64].rows[3u64] == [16.0f32, 16.0f32, 16.0f32, 1024.0f32]
+    assert cs.gpu_flow[0u64].rows.len() == 16u64 + 2u64 * 4096u64 + 2u64 * 1024u64
+
+    assert j_bool(run_cmd(mut cs, "create",
+        "{\"region\":2,\"solver\":2,\"mode\":3,\"size\":[16,16,16],\"resolution\":[32,32,32],\"maxSubsteps\":2,\"center\":[20,8,0]}", .None), "accepted")
+    let sh2 = cs.gpu_flow[1u64].rows[3u64]
+    let gcells2 = sh2[0u64] * sh2[1u64] * sh2[2u64]
+    assert gcells2 <= GPU_CELLS.to_f32() && gcells2 > 320.0f32
+}
+
+// ============================================================================
+// 12. `std.sync.SimPool` 1T == 2T == 4T == 8T Bit-Exact Determinism
+// ============================================================================
+
+priv fn run_simpool_workload(threads: u64) -> (str, str, str) {
+    let gas_dig = ""
+    let flip_dig = ""
+    let ground_dig = ""
+    std.sync.SimPool.with_threads(threads, || {
+        // Large gas3d (10x10x10 = 1000 cells >= 512 parallel threshold -> project_gas + advect on SimPool!)
+        let gs = FluidsState.from_project(empty_project(), FluidsConfig.default(), 55u32) catch { FluidsError { .. } => FluidsState.default() }
+        let _ = run_cmd(mut gs, "create",
+            "{\"region\":1,\"solver\":2,\"size\":[5,5,5],\"resolution\":[10,10,10],\"center\":[0,2.5,0],\"initialConcentration\":0.7,\"initialHeat\":0.85,\"maxSubsteps\":2}", .None)
+        let _ = run_cmd(mut gs, "emitter",
+            "{\"region\":1,\"id\":1,\"center\":[0,1,0],\"half\":[0.8,0.6,0.8],\"flowM3s\":0.6,\"heat\":1.0,\"concentration\":0.9,\"velocity\":[0.4,1.2,-0.3]}", .None)
+        step_n(mut gs, 6u32, 55u32, .None)
+        gas_dig = pe_plugin.PluginState.digest(gs)
+
+        // Large flip3d (10x10x10 = 1000 cells + 256 parcels -> project_flip + advect on SimPool!)
+        let fs = FluidsState.from_project(empty_project(), FluidsConfig.default(), 66u32) catch { FluidsError { .. } => FluidsState.default() }
+        let _ = run_cmd(mut fs, "create",
+            "{\"region\":1,\"solver\":5,\"size\":[6,6,6],\"resolution\":[10,10,10],\"particles\":256,\"center\":[0,3,0],\"maxSubsteps\":2}", .None)
+        let _ = run_cmd(mut fs, "emitter",
+            "{\"region\":1,\"id\":1,\"center\":[0,4.5,0],\"flowM3s\":0.5,\"velocity\":[0.8,-0.5,0.4]}", .None)
+        step_n(mut fs, 6u32, 66u32, .None)
+        flip_dig = pe_plugin.PluginState.digest(fs)
+
+        // Brushed 32x32 ground heightmap (`sample_ground` via SimPool.par_chunks_mut)
+        let tv = TerrainView.flat(2.5f32)
+        tv.brushes.push(TerrainBrush { center: [1.5f32, -1.0f32], radius: 4.0f32, core: 0.3f32, add: 1.8f32, level: .None })
+        let gr = sample_ground(gs.regions[0u64].domain, .Some(tv))
+        let bh = pe_codec.Blake3Hasher.new()
+        for k in 0u64..1024u64 { bh.update_f32_le(gr[k]) }
+        ground_dig = bh.finish_hex()
+    })
+    (gas_dig, flip_dig, ground_dig)
+}
+
+test "sim_pool_multithread_determinism_1t_2t_4t_8t_bit_exact" {
+    let (g1, f1, t1) = run_simpool_workload(1u64)
+    let (g2, f2, t2) = run_simpool_workload(2u64)
+    let (g4, f4, t4) = run_simpool_workload(4u64)
+    let (g8, f8, t8) = run_simpool_workload(8u64)
+    assert g1 == g2 && g1 == g4 && g1 == g8
+    assert f1 == f2 && f1 == f4 && f1 == f8
+    assert t1 == t2 && t1 == t4 && t1 == t8
+}
+
+// ============================================================================
+// 13. WGSL GPU Struct Layout Lockstep (All 16 Structs)
+// ============================================================================
+
+test "wgsl_gpu_layout_lockstep_all_16_structs" {
+    assert FLUIDS_ENTRY_SHADER_FILES.len() == 30u64
+
+    assert std.mem.size_of<FluidsUniformGpu>() == 64u64 && std.GpuLayout.gpu_size<FluidsUniformGpu>() == 64u64 && std.GpuLayout.gpu_align<FluidsUniformGpu>() == 16u64
+    assert std.mem.size_of<GpuVec4f>() == 16u64 && std.GpuLayout.gpu_size<GpuVec4f>() == 16u64 && std.GpuLayout.gpu_align<GpuVec4f>() == 16u64
+    assert std.mem.size_of<CoarseFlowHeaderGpu>() == 256u64 && std.GpuLayout.gpu_size<CoarseFlowHeaderGpu>() == 256u64 && std.GpuLayout.gpu_align<CoarseFlowHeaderGpu>() == 16u64
+    assert std.mem.size_of<CoarseCellGpu>() == 32u64 && std.GpuLayout.gpu_size<CoarseCellGpu>() == 32u64 && std.GpuLayout.gpu_align<CoarseCellGpu>() == 16u64
+    assert std.mem.size_of<CoarseParcelGpu>() == 32u64 && std.GpuLayout.gpu_size<CoarseParcelGpu>() == 32u64 && std.GpuLayout.gpu_align<CoarseParcelGpu>() == 16u64
+    assert std.mem.size_of<CoarseDiagnosticProbeGpu>() == 64u64 && std.GpuLayout.gpu_size<CoarseDiagnosticProbeGpu>() == 64u64 && std.GpuLayout.gpu_align<CoarseDiagnosticProbeGpu>() == 16u64
+    assert std.mem.size_of<DetailSpecHeaderGpu>() == 272u64 && std.GpuLayout.gpu_size<DetailSpecHeaderGpu>() == 272u64 && std.GpuLayout.gpu_align<DetailSpecHeaderGpu>() == 16u64
+    assert std.mem.size_of<DetailSourceGpu>() == 80u64 && std.GpuLayout.gpu_size<DetailSourceGpu>() == 80u64 && std.GpuLayout.gpu_align<DetailSourceGpu>() == 16u64
+    assert std.mem.size_of<DetailColliderGpu>() == 80u64 && std.GpuLayout.gpu_size<DetailColliderGpu>() == 80u64 && std.GpuLayout.gpu_align<DetailColliderGpu>() == 16u64
+    assert std.mem.size_of<DetailFieldGpu>() == 64u64 && std.GpuLayout.gpu_size<DetailFieldGpu>() == 64u64 && std.GpuLayout.gpu_align<DetailFieldGpu>() == 16u64
+    assert std.mem.size_of<DetailPoolConfigGpu>() == 16u64 && std.GpuLayout.gpu_size<DetailPoolConfigGpu>() == 16u64 && std.GpuLayout.gpu_align<DetailPoolConfigGpu>() == 16u64
+    assert std.mem.size_of<DetailParticleGpu>() == 32u64 && std.GpuLayout.gpu_size<DetailParticleGpu>() == 32u64 && std.GpuLayout.gpu_align<DetailParticleGpu>() == 16u64
+    assert std.mem.size_of<DetailBrickGpu>() == 64u64 && std.GpuLayout.gpu_size<DetailBrickGpu>() == 64u64 && std.GpuLayout.gpu_align<DetailBrickGpu>() == 16u64
+    assert std.mem.size_of<DetailTallyGpu>() == 128u64 && std.GpuLayout.gpu_size<DetailTallyGpu>() == 128u64 && std.GpuLayout.gpu_align<DetailTallyGpu>() == 16u64
+    assert std.mem.size_of<TraceShownUniformGpu>() == 272u64 && std.GpuLayout.gpu_size<TraceShownUniformGpu>() == 272u64 && std.GpuLayout.gpu_align<TraceShownUniformGpu>() == 16u64
+    assert std.mem.size_of<TraceTriangleGpu>() == 144u64 && std.GpuLayout.gpu_size<TraceTriangleGpu>() == 144u64 && std.GpuLayout.gpu_align<TraceTriangleGpu>() == 16u64
+}
+
+// ============================================================================
+// 14. `RenderPlugin` Lifecycle: Dormancy, Coarse, Lazy Detail (39 Dispatches), Growth & Resize
+// ============================================================================
+
+test "render_plugin_lifecycle_coarse_lazy_detail_growth_and_resize" {
+    let rp = FluidsRenderPlugin {}
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 2u64 && stages[0u64] == .PreCompute && stages[1u64] == .Translucent
+
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    assert !inst.has_detail_gpu()
+    let frame = pe_plugin.FrameView.default()
+    let pctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 180u32, origin: pe_math.Vec3.zero() }
+
+    // 1. Dormant state encodes 0 passes
+    let dormant = FluidsState.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc0, pctx)?
+    assert enc0.stream.compute_dispatches == 0u32 && enc0.stream.draw_calls == 0u32 && !inst.has_detail_gpu()
+
+    // 2. Coarse-only (`flood`) keeps DetailGpu unallocated and encodes 6 compute + 3 draw
+    let flood = preset_state("flood", 41u32)?
+    step_n(mut flood, 2u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, flood, frame)?
+    assert !inst.has_detail_gpu()
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc1, pctx)?
+    assert enc1.stream.compute_dispatches == 6u32 && enc1.stream.draw_calls == 3u32
+
+    // 3. Detailed preset (`campfire`) lazily allocates DetailGpu and encodes 39 PreCompute + 1 march + 3 draw!
+    let camp = preset_state("campfire", 41u32)?
+    step_n(mut camp, 2u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, camp, frame)?
+    assert inst.has_detail_gpu()
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc2, pctx)?
+    assert enc2.stream.compute_dispatches == 40u32 && enc2.stream.draw_calls == 3u32
+
+    // 4. Resize & 4-region dynamic coarse + detail slot growth
+    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 640u32, 360u32)?
+    assert inst.extent[0u64] == 640u32 && inst.extent[1u64] == 360u32
+
+    let four_cfg = FluidsConfig.default()
+    four_cfg.detail_bricks = .Some(1024u32)
+    four_cfg.detail_particles = .Some(262_144u32)
+    for i in 1u32..=4u32 {
+        let rc = RegionConfig.default()
+        rc.id = IdSpec.Num { num: i }
+        rc.solver = SolverSpec.Code { code: SOLVER_GAS3D }
+        rc.size = [3.0f32, 4.0f32, 3.0f32]; rc.resolution = [4u32, 6u32, 4u32]
+        rc.center = [(i * 5u32).to_f32(), 2.0f32, 0.0f32]
+        rc.initial_concentration = 0.5f32; rc.initial_heat = 0.7f32
+        rc.detail = .Some(DetailConfig.default())
+        four_cfg.regions.push(move rc)
+    }
+    let four_st = FluidsState.from_project(empty_project(), four_cfg, 23u32)?
+    step_n(mut four_st, 1u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, four_st, frame)?
+    let rep = inst.report_json()
+    assert j_u64(rep, "coarseSlots") == 4u64
+    assert j_u64(rep, "detailSlots") == 4u64
+    assert j_u64(rep, "detailBricks") == 1024u64
+    assert j_u64(rep, "detailParticles") == 262_144u64
+}
+
+// ============================================================================
+// 15. `AuthorPlugin`: 10 Commands, 5 `@component` Schemas, Grants & Cooker
+// ============================================================================
+
+test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
+    let ap = FluidsAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
+    assert cmds.len() == 10u64
+    let expected_cmds: [str; 10] = [
+        "fluids.describe", "fluids.create", "fluids.edit", "fluids.translate", "fluids.validate",
+        "fluids.budget", "fluids.compile", "fluids.configure", "fluids.clear", "fluids.inspect",
+    ]
+    for i in 0u64..10u64 { assert cmds.contains(expected_cmds[i]) }
+
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
+    assert schemas.len() == 5u64
+    for i in 0u64..5u64 { assert schemas.contains(SCRIPT_COMPONENT_NAMES[i]) }
+
+    // Grant enforcement: empty grants denied on configure/clear/inspect, allowed on describe
+    let no_grants = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r1")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "fluids.configure", "{\"preset\":\"flood\"}")).is_err()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "fluids.inspect", "{}")).is_err()
+    let desc_s = pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "fluids.describe", "{}")?
+    let desc = parse_json_str(desc_s)?
+    assert (jget(desc, "id") ?? jnull()).as_str() == .Some("fluids")
+
+    // With Read+Stage grants: configure -> inspect -> clear
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "r2")
+    let cfg_s = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "fluids.configure", "{\"preset\":\"campfire\"}")?
+    let cfg_r = parse_json_str(cfg_s)?
+    assert j_bool(cfg_r, "detailEnabled") && j_u64(cfg_r, "regions") == 1u64
+    let insp_s = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "fluids.inspect", "{}")?
+    assert j_bool(parse_json_str(insp_s)?, "configured")
+    let clr_s = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "fluids.clear", "{}")?
+    assert j_bool(parse_json_str(clr_s)?, "cleared")
+
+    // All 9 presets compile cleanly
+    for i in 0u64..9u64 {
+        let pname = PRESETS[i]
+        let compiled = cook_handle("compile", parse_json_str("{\"preset\":\"${pname}\",\"entities\":[\"baffle\"]}")?)?
+        assert j_bool(compiled, "ok")
+        let is_detail = pname == "campfire" || pname == "blaze" || pname == "burst" || pname == "mud"
+        assert jhas(jget(compiled, "allocation") ?? jobj_empty(), "detail") == is_detail
+    }
+
+    // Atomic JSON Pointer edit + expected SHA-256 verification + translate + invalid validate
+    let created = cook_handle("create", parse_json_str("{\"preset\":\"flood\"}")?)?
+    let sha = (jget(created, "documentSha256") ?? jstr("")).as_str() ?? ""
+    let edit_args = JObj.new()
+    edit_args.put("source", jget(created, "source") ?? jnull())
+    edit_args.put("expected", jstr(sha))
+    edit_args.put("ops", parse_json_str("[{\"op\":\"replace\",\"path\":\"/regions/0/emitters/0/flowM3s\",\"value\":1.25}]")?)
+    let edited = cook_handle("edit", edit_args.build())?
+    assert j_bool(edited, "ok")
+
+    // Bad expected SHA-256 rejected
+    let bad_edit = JObj.new()
+    bad_edit.put("source", jget(created, "source") ?? jnull())
+    bad_edit.put("expected", jstr("0000000000000000"))
+    bad_edit.put("ops", parse_json_str("[{\"op\":\"replace\",\"path\":\"/regions/0/emitters/0/flowM3s\",\"value\":1.25}]")?)
+    assert (try cook_handle("edit", bad_edit.build())).is_err()
+
+    let moved = cook_handle("translate", parse_json_str("{\"preset\":\"vortex\",\"offset\":[3,1,-2]}")?)?
+    let orig = cook_handle("create", parse_json_str("{\"preset\":\"vortex\"}")?)?
+    assert j_bool(moved, "ok") && j_bool(orig, "ok")
+
+    let bad_v = cook_handle("validate", parse_json_str("{\"source\":{\"schema\":1,\"name\":\"bad\",\"regions\":[]}}")?)?
+    assert !j_bool(bad_v, "ok")
+}
+
+// ============================================================================
+// 16. Rust `f51dca77f` Differential Parity (All 9 Presets, 5 Solvers & Thermal)
+// ============================================================================
+
+test "rust_f51dca77f_differential_parity_all_9_presets_5_solvers_and_thermal" {
+    // A. All 9 presets (15 ticks, seed 41): 100% BIT-EXACT Rust f51dca77f BLAKE3 snapshots!
+    let expected_presets: [(str, u64, str); 9] = [
+        ("fire",     5407u64, "156807669995a40d5b3a44c9697dd30fe282a8cf6c3f9d72a8695f534b4a831b"),
+        ("flood",    2630u64, "0a5857ec92dc6919c8f686f999991e0755e9738015699c83615140f159dfa900"),
+        ("fountain", 7947u64, "733fed84788f321212c73e2bc8ead9e7f7474118597fb82ab40e2d6bd15bbfc1"),
+        ("volcano",  6961u64, "75c1eab2e49af3430579edcaf1227db3a26a30db1f8625aecb2679295cae1bfb"),
+        ("vortex",   8597u64, "bb395839777e0bcfd421f03ddb9169478d5a1e72769493f2f870dac43dc0869e"),
+        ("campfire", 5717u64, "11e5b08020d30ab7de3dd1fd9c237b9c1a890096ae5685ac0291b2bc2ac538cc"),
+        ("blaze",    6457u64, "e6dc657fe5846cec92e7703a603b6e335071c35a14e5cc7b058fa201b72698d8"),
+        ("burst",    3551u64, "8981ceadb5dd01c2ac24089522b983553314a780843f5d0c51d3eda0b7ee9702"),
+        ("mud",      4319u64, "c05aa4f02f976b0452f070809d033826ceb81d7c9cef012c5be350f56776573a"),
+    ]
+    for i in 0u64..9u64 {
+        let (name, exp_bytes, exp_b3) = expected_presets[i]
+        let st = preset_state(name, 41u32)?
+        step_n(mut st, 15u32, 41u32, .None)
+        let snap = pe_plugin.PluginState.snapshot(st)
+        let dig = pe_plugin.PluginState.digest(st)
+        assert snap.len() == exp_bytes
+        assert dig == exp_b3
+    }
+
+    // B. All 5 solvers (15 ticks, seed 99): 100% BIT-EXACT Rust f51dca77f BLAKE3 snapshots!
+    let expected_solvers: [(u32, str, u32, f64, f64, f64, u64, str); 5] = [
+        (SOLVER_GAS2D,   "[6,6,1]", 0u32,  0.0, 0.5, 0.6, 1847u64, "87f780d56dc44721eda9fd055a14adbd331df874b0c61ef456a1f776effc9e47"),
+        (SOLVER_GAS3D,   "[4,5,4]", 0u32,  0.0, 0.6, 0.8, 3255u64, "276883c48794cfaaa74d358c56abb4d452d7a436158aa1abcc6c5756da4e2c6e"),
+        (SOLVER_SHALLOW, "[6,1,6]", 0u32,  1.2, 0.0, 0.0, 1847u64, "ce39d57ed585207eabb5774581a29c10cbf368bc447d0cbc8a1b71f5de664a6b"),
+        (SOLVER_FLIP2D,  "[6,6,1]", 48u32, 0.0, 0.0, 0.0, 3531u64, "c096b6a0eae6f4c3214fd23b98fc99a160dba932f89779cb144c9372d9be350b"),
+        (SOLVER_FLIP3D,  "[4,4,4]", 64u32, 0.0, 0.0, 0.0, 4939u64, "5b5767d50faa8bfeed04fc78014360ef93d2e31b7a5abe6b36addcc235f17976"),
+    ]
+    for ci in 0u64..5u64 {
+        let (solver, res_s, parts, iv, ic, ih, exp_bytes, exp_b3) = expected_solvers[ci]
+        let st = FluidsState.from_project(empty_project(), FluidsConfig.default(), 99u32)?
+        assert j_bool(run_cmd(mut st, "create",
+            "{\"region\":1,\"solver\":${solver},\"size\":[4,4,4],\"resolution\":${res_s},\"particles\":${parts},\"maxSubsteps\":2,\"initialVolume\":${iv},\"initialConcentration\":${ic},\"initialHeat\":${ih},\"center\":[0,2,0]}",
+            .None), "accepted")
+        if solver >= SOLVER_FLIP2D {
+            assert j_bool(run_cmd(mut st, "emitter",
+                "{\"region\":1,\"id\":1,\"center\":[0,3,0],\"flowM3s\":0.2,\"velocity\":[0.5,-1,0]}", .None), "accepted")
+        }
+        step_n(mut st, 15u32, 99u32, .None)
+        let snap = pe_plugin.PluginState.snapshot(st)
+        let dig = pe_plugin.PluginState.digest(st)
+        assert snap.len() == exp_bytes
+        assert dig == exp_b3
+    }
+
+    // C. Thermal radiator (5 ticks, seed 17): 100% BIT-EXACT Rust f51dca77f BLAKE3 + Planck light parity!
+    let therm = FluidsState.from_project(empty_project(), FluidsConfig.default(), 17u32)?
+    assert j_bool(run_cmd(mut therm, "create",
+        "{\"region\":1,\"solver\":2,\"mode\":3,\"size\":[2,3,2],\"resolution\":[4,6,4],\"center\":[0,1.5,0],\"initialConcentration\":0.8,\"initialHeat\":0.9,\"maxSubsteps\":2}",
+        .None), "accepted")
+    assert j_bool(run_cmd(mut therm, "radiator",
+        "{\"region\":1,\"enabled\":true,\"ambientK\":300,\"fullHeatK\":2100,\"areaPerM3\":0.02,\"emissivity\":0.8,\"cutoffLux\":1,\"maxRadius\":8,\"scattering\":0.35,\"priority\":12}",
+        .None), "accepted")
+    step_n(mut therm, 5u32, 17u32, .None)
+    let tsnap = pe_plugin.PluginState.snapshot(therm)
+    assert tsnap.len() == 3827u64
+    assert pe_plugin.PluginState.digest(therm) == "401d674de88202d968d8858c88c811fbfe96e673582e7fe21616c76dbfe18c6a"
+    let tlights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(therm, mut tlights)
+    assert tlights.len() == 1u64
+    assert approx_f32(tlights[0u64].lumens, 105_495.625f32, 1.0e-2f32)
+    assert approx_f32(tlights[0u64].radius, 8.0f32, 1.0e-5f32)
+    assert approx_f32(tlights[0u64].color.x, 1.0f32, 1.0e-5f32)
+    assert approx_f32(tlights[0u64].color.y, 0.23993503f32, 1.0e-5f32)
+}
+
+// ============================================================================
+// 17-20. `pkg/verify` Property-Based Tests (256 Trials)
+// ============================================================================
+
+test "verify_pbt_snapshot_restore_and_negative_zero_invariance" {
+    verify.property(seed: 20261226u64, trials: 64u64) { mut t =>
+        let solver_idx = t.uint_span(1u64, 5u64).to_u32()
+        let ticks = t.uint_span(1u64, 6u64).to_u32()
+        let heat = t.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let st = FluidsState.from_project(empty_project(), FluidsConfig.default(), ticks) catch { FluidsError { .. } => return false }
+        let res_s = if solver_idx == 1u32 || solver_idx == 4u32 { "[4,4,1]" }
+            else if solver_idx == 3u32 { "[4,1,4]" }
+            else { "[3,3,3]" }
+        let parts = if solver_idx >= 4u32 { 24u32 } else { 0u32 }
+        let iv: f64 = if solver_idx == 3u32 { 1.5 } else { 0.0 }
+        let ack = run_cmd(mut st, "create",
+            "{\"region\":1,\"solver\":${solver_idx},\"size\":[4,4,4],\"resolution\":${res_s},\"particles\":${parts},\"maxSubsteps\":2,\"initialVolume\":${iv},\"initialConcentration\":0.5,\"initialHeat\":${heat}}", .None)
+        if !j_bool(ack, "accepted") { return false }
+        step_n(mut st, ticks, 41u32, .None)
+        let s1 = pe_plugin.PluginState.snapshot(st)
+        let d1 = pe_plugin.PluginState.digest(st)
+        let rt = FluidsState.default()
+        if (try pe_plugin.PluginState.restore(mut rt, s1.view_of())).is_err() { return false }
+        let s2 = pe_plugin.PluginState.snapshot(rt)
+        let d2 = pe_plugin.PluginState.digest(rt)
+        d1 == d2 && s1 == s2
+    }
+}
+
+test "verify_pbt_floating_origin_shift_additivity_and_sample_invariance" {
+    let base = preset_state("campfire", 41u32)?
+    step_n(mut base, 6u32, 41u32, .None)
+    let base_snap = pe_plugin.PluginState.snapshot(base)
+    let reg_id = base.regions[0u64].domain.id
+    let c = base.regions[0u64].domain.center
+    let base_s = run_qry(base, "sample", "{\"region\":${reg_id},\"point\":[${c[0u64]},${c[1u64]},${c[2u64]}]}", .None)
+
+    verify.property(seed: 88123u64, trials: 48u64) { mut t =>
+        let dx = t.int_span(-512i64, 512i64).to_f32()
+        let dy = t.int_span(-64i64, 64i64).to_f32()
+        let dz = t.int_span(-512i64, 512i64).to_f32()
+        let shifted = FluidsState.default()
+        if (try pe_plugin.PluginState.restore(mut shifted, base_snap.view_of())).is_err() { return false }
+        let sim = FluidsSimPlugin {}
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut shifted, pe_math.Vec3.new(dx, dy, dz))).is_err() { return false }
+        let sx = c[0u64] + dx
+        let sy = c[1u64] + dy
+        let sz = c[2u64] + dz
+        let post_s = run_qry(shifted, "sample", "{\"region\":${reg_id},\"point\":[${sx},${sy},${sz}]}", .None)
+        approx_f64(j_f64(base_s, "density"), j_f64(post_s, "density"), 1.0e-4)
+            && approx_f64(j_f64(base_s, "heat"), j_f64(post_s, "heat"), 1.0e-4)
+    }
+}
+
+test "verify_pbt_closed_tank_shallow_and_flip_mass_conservation" {
+    verify.property(seed: 55109u64, trials: 48u64) { mut t =>
+        let is_flip = t.uint_span(0u64, 1u64) == 1u64
+        let rate = (t.uint_span(5u64, 40u64).to_f64()) * 0.01
+        let st = FluidsState.from_project(empty_project(), FluidsConfig.default(), 19u32) catch { FluidsError { .. } => return false }
+        if is_flip {
+            let ack = run_cmd(mut st, "create",
+                "{\"region\":1,\"solver\":5,\"size\":[4,4,4],\"resolution\":[4,4,4],\"particles\":64,\"maxSubsteps\":2,\"center\":[0,2,0]}", .None)
+            if !j_bool(ack, "accepted") { return false }
+            let em = run_cmd(mut st, "emitter", "{\"region\":1,\"id\":1,\"center\":[0,3,0],\"flowM3s\":${rate},\"velocity\":[0.2,-0.5,0]}", .None)
+            if !j_bool(em, "accepted") { return false }
+        } else {
+            let ack = run_cmd(mut st, "create",
+                "{\"region\":1,\"solver\":3,\"size\":[4,3,4],\"resolution\":[4,1,4],\"initialVolume\":2.0,\"maxSubsteps\":2,\"center\":[0,1.5,0]}", .None)
+            if !j_bool(ack, "accepted") { return false }
+            let em = run_cmd(mut st, "emitter", "{\"region\":1,\"id\":1,\"center\":[-1,1,0],\"flowM3s\":${rate},\"velocity\":[0.5,0,0]}", .None)
+            if !j_bool(em, "accepted") { return false }
+        }
+        step_n(mut st, 10u32, 41u32, .None)
+        let _ = run_cmd(mut st, "setFlow", "{\"region\":1,\"source\":1,\"flowM3s\":0}", .None)
+        step_n(mut st, 10u32, 41u32, .None)
+        let vol = run_qry(st, "volume", "{\"region\":1}", .None)
+        let init_v = j_f64(vol, "initial")
+        let adm = j_f64(vol, "admitted")
+        let cont = j_f64(vol, "contained")
+        let esc = j_f64(vol, "escaped")
+        adm > 0.0 && approx_f64(init_v + adm, cont + esc, 1.0e-3 * (cont + esc) + 1.0e-4)
+    }
+}
+
+test "verify_pbt_detail_fit_and_transmission_bounds" {
+    verify.property(seed: 314159u64, trials: 96u64) { mut t =>
+        let sx = t.uint_span(1u64, 20u64).to_f32()
+        let sy = t.uint_span(1u64, 20u64).to_f32()
+        let sz = t.uint_span(1u64, 20u64).to_f32()
+        let bricks = normalize_bricks(t.uint_span(64u64, 2048u64).to_u32())
+        let parts = normalize_particles(t.uint_span(1024u64, 262_144u64).to_u32())
+        let atlas_h = atlas_height_for_bricks(bricks)
+        let fit = detail_fit([sx, sy, sz], bricks, parts, 0.0f32, atlas_h)
+        let total_b = fit[0u64] * fit[1u64] * fit[2u64]
+        let tau = t.uint_span(0u64, 500u64).to_f32() * 0.02f32
+        let tr = transmission(tau)
+        fit[0u64] >= 1u32 && fit[1u64] >= 1u32 && fit[2u64] >= 1u32
+            && total_b <= bricks
+            && tr >= 0.0f32 && tr <= 1.0f32
+    }
+}
+
+// ============================================================================
+// 21. Linear-Memory `wasm_session` Native Smoke & Digest Verification
+// ============================================================================
+
+test "wasm_session_native_harness_smoke_coarse_and_detail" {
+    let hex: [u8; 64] = [0u8; 64]
+    assert run_fluids_preset_digest(5u32, 15u32, mut hex) == 64u32
+    assert std.text.from_utf8_lossy(hex) == "11e5b08020d30ab7de3dd1fd9c237b9c1a890096ae5685ac0291b2bc2ac538cc"
+
+    // Detail session (`campfire`)
+    let hd = fluids_session_open(640u32, 360u32, 5u32)
+    let hdr: [u32; 12] = [0u32; 12]
+    assert fluids_session_frame(hd, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert fluids_session_has_detail(hd) == 1u32
+    assert hdr[6u64] == 40u32 && hdr[5u64] == 3u32
+    let f1_hex: [u8; 64] = [0u8; 64]
+    assert fluids_session_state_digest(hd, mut f1_hex) == 64u32
+    assert std.text.from_utf8_lossy(f1_hex) == "464c6e472ad44fc2e0251bc4abf61420b04959c1a343812c6258d34ab7965517"
+    assert fluids_session_close(hd)
+
+    // Coarse-only session (`flood`)
+    let hc = fluids_session_open(640u32, 360u32, 1u32)
+    assert fluids_session_frame(hc, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert fluids_session_has_detail(hc) == 0u32
+    assert hdr[6u64] == 6u32 && hdr[5u64] == 3u32
+    assert fluids_session_close(hc)
+}

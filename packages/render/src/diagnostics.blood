@@ -1,0 +1,457 @@
+/// On-demand frame diagnostics, 21 lighting + 8 surface inspection channels, 128 MiB
+/// readback budget enforcement, temporal continuity snapshots, and deterministic RGBA8
+/// visual-diff measurement matching `crates/render/src/diagnostics.rs` &
+/// `diagnostics/{continuity,overlay,reference}.rs` (`f51dca77f`).
+namespace pe_render
+
+pub const DIAG_READBACK_BUDGET: u64 = 128u64 * MIB_U64
+pub const DIAG_MAX_OVERLAYS: u64    = 6u64
+
+/// Resolves a diagnostic channel name to its GPU `settings.z` channel code (`diagnostics.rs::CHANNELS`).
+pub fn diagnostic_channel_code(name: str) -> Option<u32> {
+    match name {
+        "color"          => .Some(0u32)
+        "direct"         => .Some(1u32)
+        "indirect"       => .Some(2u32)
+        "specular"       => .Some(3u32)
+        "shadow"         => .Some(6u32)
+        "albedo"         => .Some(7u32)
+        "bounce"         => .Some(8u32)
+        "emission"       => .Some(10u32)
+        "fog"            => .Some(13u32)
+        "normals"        => .Some(14u32)
+        "material"       => .Some(15u32)
+        "velocity"       => .Some(16u32)
+        "localRadiance"  => .Some(17u32)
+        "airVisibility"  => .Some(18u32)
+        "skin"           => .Some(19u32)
+        "reflection"     => .Some(20u32)
+        "lampIrradiance" => .Some(21u32)
+        "reflectance"    => .Some(22u32)
+        "lobe"           => .Some(23u32)
+        "modelled"       => .Some(24u32)
+        "cloud"          => .Some(25u32)
+        _                => .None
+    }
+}
+
+/// Resolves a surface mesh diagnostic channel (`diagnostic_surface.wgsl`, `diagnostics.rs::SURFACES`).
+pub fn diagnostic_surface_code(name: str) -> Option<u32> {
+    match name {
+        "uv"          => .Some(30u32)
+        "position"    => .Some(31u32)
+        "geomNormals" => .Some(32u32)
+        "backfaces"   => .Some(33u32)
+        "matcap"      => .Some(34u32)
+        "tangents"    => .Some(35u32)
+        "bitangents"  => .Some(36u32)
+        "tangentSign" => .Some(37u32)
+        _             => .None
+    }
+}
+
+pub fn diagnostic_channel_bpp(name: str) -> Option<u64> {
+    match name {
+        "depth" | "ids" | "materialIds" | "deviceDepth" => .Some(0u64)
+        "wireframe" => .Some(4u64)
+        "cost" | "uv" | "position" => .Some(16u64)
+        _ => {
+            if diagnostic_surface_code(name) is .Some(_) || diagnostic_channel_code(name) is .Some(_) {
+                .Some(8u64)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub struct DiagnosticRequest {
+    pub passes: Vec<str>
+    pub overlays: Vec<str>
+    pub low_tag: u32
+    pub high_tag: u32
+    pub isolate: bool
+    pub xray: bool
+}
+
+pub fn DiagnosticRequest.validate(req: DiagnosticRequest, width: u32, height: u32) -> Result<u64, str> {
+    if req.low_tag > req.high_tag || req.high_tag > 0x00ff_ffffu32 || (req.isolate && req.low_tag == 0u32) {
+        return .Err("invalid diagnostic subject range")
+    }
+    if req.overlays.len() > DIAG_MAX_OVERLAYS {
+        return .Err("too many diagnostic overlays (max 6)")
+    }
+    let bpp_total = 16u64
+    for i in 0u64..req.passes.len() {
+        let .Some(b) = diagnostic_channel_bpp(req.passes[i]) else {
+            return .Err("unknown diagnostic channel")
+        }
+        bpp_total += b
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    let total_bytes = pixels * (bpp_total + 4u64 * req.overlays.len())
+    if total_bytes > DIAG_READBACK_BUDGET {
+        return .Err("reduce diagnostic passes or viewport to fit 128 MiB")
+    }
+    .Ok(total_bytes)
+}
+
+/// Temporal history continuity snapshot (`diagnostics/continuity.rs`).
+@derive(Copy, Eq, Show)
+pub struct ContinuitySnapshot {
+    pub frame: u32
+    pub tick: u32
+    pub internal_w: u32
+    pub internal_h: u32
+    pub display_w: u32
+    pub display_h: u32
+    pub reset: bool
+    pub jitter_x: f32
+    pub jitter_y: f32
+    pub prev_jitter_x: f32
+    pub prev_jitter_y: f32
+    pub readback_bytes: u64
+}
+
+pub fn ContinuitySnapshot.within_budget(s: ContinuitySnapshot) -> bool {
+    let total = (s.internal_w.to_u64() * s.internal_h.to_u64()
+        + s.display_w.to_u64() * s.display_h.to_u64()) * 16u64
+    total <= DIAG_READBACK_BUDGET
+}
+
+/// Deterministic RGBA8 visual difference metrics (`diagnostics/reference.rs` & visual parity).
+@derive(Copy, Eq, Show)
+pub struct VisualDiffReport {
+    pub pixels: u64
+    pub diff_pixels: u64
+    pub max_channel_delta: u8
+    pub rmse: f64
+    pub psnr_db: f64
+    pub exact_match: bool
+}
+
+/// Computes exact RGBA8 RMSE, PSNR, max channel delta, and differing pixel count between
+/// reference `a` and candidate `b` buffers.
+@deterministic
+pub fn measure_visual_diff_rgba8(a: [u8], b: [u8]) -> Option<VisualDiffReport> {
+    if a.len() != b.len() || (a.len() % 4u64) != 0u64 { return .None }
+    let pixels = a.len() / 4u64
+    if pixels == 0u64 {
+        return .Some(VisualDiffReport {
+            pixels: 0u64, diff_pixels: 0u64, max_channel_delta: 0u8
+            rmse: 0.0, psnr_db: 100.0, exact_match: true
+        })
+    }
+    let sq_sum = 0.0
+    let diff_pixels = 0u64
+    let max_delta = 0u32
+    for p in 0u64..pixels {
+        let base = p * 4u64
+        let px_diff = false
+        for ch in 0u64..4u64 {
+            let va = a[base + ch].to_i32()
+            let vb = b[base + ch].to_i32()
+            let d = if va >= vb { (va - vb).to_u32() } else { (vb - va).to_u32() }
+            if d > 0u32 { px_diff = true }
+            if d > max_delta { max_delta = d }
+            let df = d.to_f64() / 255.0
+            sq_sum = sq_sum + df * df
+        }
+        if px_diff { diff_pixels += 1u64 }
+    }
+    let mse = sq_sum / (pixels * 4u64).to_f64()
+    let rmse = std.f64.sqrt(mse)
+    let psnr = if mse <= 1.0e-12 {
+        100.0
+    } else {
+        -10.0 * (std.f64.ln(mse) / std.f64.ln(10.0))
+    }
+    .Some(VisualDiffReport {
+        pixels
+        diff_pixels
+        max_channel_delta: max_delta.to_u8()
+        rmse
+        psnr_db: psnr
+        exact_match: diff_pixels == 0u64
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Named GPU Frame Pass Timing Split (`crates/render/src/gpu_parts.rs`, `8cb8a1e02`)
+// ---------------------------------------------------------------------------
+
+pub const GPU_CORE_PASS_COUNT: u64 = 10u64
+pub const GPU_PARTS_COUNT: u64     = 30u64
+pub const GPU_PARTS_MAX_ROWS: u64  = 64u64
+pub const GPU_SHADOW_UPDATES: u32  = 6u32
+pub const GPU_LIGHTING_PAIR_BASE: u32 = 24u32
+pub const GPU_LIGHTING_PAIRS: u32  = 14u32
+pub const GPU_SCREEN_PASS_BASE: u32 = 38u32
+pub const GPU_MAX_SCREEN_PASSES: u32 = 64u32
+
+/// All 30 named GPU pass buckets matching `crates/render/src/gpu_parts.rs::NAMES` (`8cb8a1e02`).
+pub const GPU_PASS_NAMES: [str; 30] = [
+    "culling", "shadows", "probes", "forward", "water",
+    "fog", "compose", "post", "tonemap", "transfer",
+    "interface", "screenPrograms", "particles", "fogLight", "depthPrepass",
+    "lampShadows", "occlusion", "occlusionFilter", "shadowDistant0", "shadowDistant1",
+    "transparent", "skin", "tileRequests", "shadowDetail", "cloudShadow",
+    "cloudTrace", "cloudResolve", "geometryUnpack", "reflectionRays", "sunCasters",
+]
+
+/// Maps a GPU timestamp query pair index to its bucket in `GPU_PASS_NAMES` (`gpu_parts.rs::part`).
+/// Returns `None` for the frame-start mark pair.
+@deterministic
+pub fn gpu_pass_part_index(pair: u32) -> Option<u64> {
+    let core = GPU_CORE_PASS_COUNT.to_u32()
+    if pair <= core {
+        return .Some(pair.to_u64())
+    }
+    if pair >= 15u32 && pair <= 17u32 {
+        return .Some((core + 2u32 + pair - 15u32).to_u64())
+    }
+    if pair >= 18u32 && pair < 18u32 + GPU_SHADOW_UPDATES {
+        return .Some((core + 5u32).to_u64())
+    }
+    if pair >= GPU_LIGHTING_PAIR_BASE && pair < GPU_LIGHTING_PAIR_BASE + GPU_LIGHTING_PAIRS {
+        return .Some((core + 6u32 + pair - GPU_LIGHTING_PAIR_BASE).to_u64())
+    }
+    if pair >= GPU_SCREEN_PASS_BASE && pair < GPU_SCREEN_PASS_BASE + GPU_MAX_SCREEN_PASSES {
+        return .Some((core + 1u32).to_u64())
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuPassInterval {
+    pub from_tick: u64
+    pub to_tick: u64
+    pub part: u64
+}
+
+/// One frame's overlap-aware GPU pass breakdown in milliseconds (`gpu_parts.rs::Row`, `8cb8a1e02`).
+/// Invariant: `sum(present parts) + unnamed == span`.
+pub struct GpuFramePartsRow {
+    pub frame: u32
+    pub span_ms: f32
+    pub unnamed_ms: f32
+    pub parts_ms: [Option<f32>; 30]
+}
+
+pub fn GpuFramePartsRow.total_accounted_ms(r: GpuFramePartsRow) -> f32 {
+    let sum = r.unnamed_ms
+    for i in 0u64..GPU_PARTS_COUNT {
+        if r.parts_ms[i] is .Some(v) { sum += v }
+    }
+    sum
+}
+
+/// Splits `[start_tick, end_tick]` among overlapping timed passes so each pass is charged
+/// only from the end of earlier passes, and `parts + unnamed == span` (`gpu_parts.rs::split`, `8cb8a1e02`).
+@deterministic
+pub fn split_gpu_frame_parts(
+    frame: u32,
+    start_tick: u64,
+    end_tick: u64,
+    passes: [GpuPassInterval],
+    tick_ms: f32,
+) -> GpuFramePartsRow {
+    let n = passes.len()
+    let sorted = Vec.with_capacity<GpuPassInterval>(n)
+    for i in 0u64..n { sorted.push(passes[i]) }
+    let i = 1u64
+    while i < n {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 {
+            let prev = sorted[j - 1u64]
+            let less = key.from_tick < prev.from_tick
+                || (key.from_tick == prev.from_tick && key.to_tick < prev.to_tick)
+                || (key.from_tick == prev.from_tick && key.to_tick == prev.to_tick && key.part < prev.part)
+            if less {
+                sorted[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        sorted[j] = key
+        i += 1u64
+    }
+    let span_ticks = if end_tick > start_tick { end_tick - start_tick } else { 0u64 }
+    let end_hi = if end_tick > start_tick { end_tick } else { start_tick }
+    let parts_ms: [Option<f32>; 30] = [Option<f32>.None; 30]
+    let done = start_tick
+    let unnamed = 0u64
+    for k in 0u64..n {
+        let p = sorted[k]
+        if p.part >= GPU_PARTS_COUNT { continue }
+        let from = if p.from_tick < start_tick { start_tick } else if p.from_tick > end_hi { end_hi } else { p.from_tick }
+        let to = if p.to_tick < end_tick { p.to_tick } else { end_tick }
+        if from > done { unnamed += from - done }
+        let eff_from = if from > done { from } else { done }
+        let charged = if to > eff_from { (to - eff_from).to_f32() * tick_ms } else { 0.0f32 }
+        parts_ms[p.part] = match parts_ms[p.part] {
+            .Some(prev_v) => .Some(prev_v + charged)
+            .None => .Some(charged)
+        }
+        if to > done { done = to }
+    }
+    if end_tick > done { unnamed += end_tick - done }
+    GpuFramePartsRow {
+        frame
+        span_ms: span_ticks.to_f32() * tick_ms
+        unnamed_ms: unnamed.to_f32() * tick_ms
+        parts_ms
+    }
+}
+
+/// Bounded ring of named GPU frame timing rows (`timing.rs::Timer::drain_parts`, `8cb8a1e02`).
+pub struct GpuPartsRing {
+    pub rows: Vec<GpuFramePartsRow>
+}
+
+pub fn GpuPartsRing.new() -> GpuPartsRing {
+    GpuPartsRing { rows: Vec.with_capacity<GpuFramePartsRow>(GPU_PARTS_MAX_ROWS) }
+}
+
+pub fn GpuPartsRing.push(mut ring: GpuPartsRing, move row: GpuFramePartsRow) {
+    if ring.rows.len() >= GPU_PARTS_MAX_ROWS {
+        let old = std.mem.replace(mut ring.rows, Vec.with_capacity<GpuFramePartsRow>(GPU_PARTS_MAX_ROWS))
+        let half = GPU_PARTS_MAX_ROWS / 2u64
+        for i in half..old.len() {
+            let r = old[i]
+            ring.rows.push(GpuFramePartsRow {
+                frame: r.frame
+                span_ms: r.span_ms
+                unnamed_ms: r.unnamed_ms
+                parts_ms: r.parts_ms
+            })
+        }
+    }
+    ring.rows.push(move row)
+}
+
+pub fn GpuPartsRing.drain(mut ring: GpuPartsRing) -> Vec<GpuFramePartsRow> {
+    std.mem.replace(mut ring.rows, Vec.with_capacity<GpuFramePartsRow>(GPU_PARTS_MAX_ROWS))
+}
+
+// ---------------------------------------------------------------------------
+// Broken-Off GPU Work Tracking (`crates/render/src/broken_off.rs`, `31bef08e4`, `71995c8f8`)
+// ---------------------------------------------------------------------------
+
+pub const GPU_WORK_LOSS_WHY: str = "the system broke off work of the graphics card, because other programs needed the card"
+
+/// Backoff rest duration in milliseconds before retrying broken-off GPU work (`broken_off.rs::rest`).
+@deterministic
+pub fn gpu_loss_rest_ms(attempt: u32) -> u64 {
+    let shift = if attempt < 4u32 { attempt } else { 4u32 }
+    250u64 << shift.to_u64()
+}
+
+/// Pure-Venom tracker for system-interrupted GPU command submissions (`broken_off.rs`).
+pub struct GpuWorkLossTracker {
+    pub listening: bool
+    pub total_lost: u32
+    pub device_lost: std.BTreeMap<u64, u32>
+    pub last_reason: Option<str>
+}
+
+pub fn GpuWorkLossTracker.new(listening: bool) -> GpuWorkLossTracker {
+    GpuWorkLossTracker {
+        listening
+        total_lost: 0u32
+        device_lost: std.BTreeMap.new<u64, u32>()
+        last_reason: .None
+    }
+}
+
+pub fn GpuWorkLossTracker.note_loss(mut t: GpuWorkLossTracker, device_id: u64, reason: str) {
+    if !t.listening { return }
+    t.total_lost += 1u32
+    let prev = match t.device_lost.get_cloned(device_id) { .Some(n) => n, .None => 0u32 }
+    t.device_lost.insert(device_id, prev + 1u32)
+    t.last_reason = .Some(reason.clone())
+}
+
+pub fn GpuWorkLossTracker.count_for(t: GpuWorkLossTracker, device_id: u64) -> u32 {
+    match t.device_lost.get_cloned(device_id) { .Some(n) => n, .None => 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy Entity-Name Index for Marks & Decals (`crates/render/src/visual_names.rs`, `ca6c69c80`)
+// ---------------------------------------------------------------------------
+
+/// Lazy O(1) lookup table mapping entity IDs to their first root index, invalidated
+/// whenever streamed world cells add or remove roots (`ca6c69c80`).
+pub struct ActorNameIndex {
+    pub built: bool
+    pub index: std.BTreeMap<str, u32>
+}
+
+pub fn ActorNameIndex.new() -> ActorNameIndex {
+    ActorNameIndex { built: false, index: std.BTreeMap.new<str, u32>() }
+}
+
+pub fn ActorNameIndex.forget(mut idx: ActorNameIndex) {
+    idx.built = false
+    idx.index.clear()
+}
+
+/// Finds the first root index matching `id`, building the map lazily on first query (`ca6c69c80`).
+pub fn ActorNameIndex.find(mut idx: ActorNameIndex, root_ids: [str], id: str) -> Option<u32> {
+    if !idx.built {
+        idx.index.clear()
+        // Reverse pass so the earliest root wins when duplicate IDs exist (`visual_names.rs`).
+        let i = root_ids.len()
+        while i > 0u64 {
+            i -= 1u64
+            idx.index.insert(root_ids[i].clone(), i.to_u32())
+        }
+        idx.built = true
+    }
+    idx.index.get_cloned(id)
+}
+
+// ---------------------------------------------------------------------------
+// Live Cutscene Staged Actor Posing (`visual_ready.rs` & `visual_rest.rs`, `3b025e53c`)
+// ---------------------------------------------------------------------------
+
+/// Determines whether an actor can use its plain numeric rest-look fast path (`visual_rest.rs`, `3b025e53c`).
+/// Staged cutscene poses disable rest caching just like material or animation overrides.
+@derive(Copy, Eq, Show)
+pub struct ActorPoseState {
+    pub has_materials: bool
+    pub has_animation: bool
+    pub has_staged_pose: bool
+    pub is_primary_part: bool
+}
+
+@deterministic
+pub fn actor_allows_rest_look(state: ActorPoseState) -> bool {
+    !state.has_materials && !state.has_animation && !state.has_staged_pose
+}
+
+/// Selects the active joint blend source for an actor part: live cutscene `staged` pose applies
+/// to the actor's primary part identically to film history (`visual_ready.rs::Names::blend`, `3b025e53c`).
+@derive(Copy, Eq, Show)
+pub enum ActiveJointBlend {
+    None
+    FilmHistory
+    LiveCutsceneStaged
+    FilmAndStaged
+}
+
+@deterministic
+pub fn select_actor_joint_blend(has_film_history: bool, state: ActorPoseState) -> ActiveJointBlend {
+    let apply_staged = state.is_primary_part && state.has_staged_pose
+    if has_film_history && apply_staged {
+        .FilmAndStaged
+    } else if apply_staged {
+        .LiveCutsceneStaged
+    } else if has_film_history {
+        .FilmHistory
+    } else {
+        .None
+    }
+}

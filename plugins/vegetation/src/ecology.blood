@@ -1,0 +1,1075 @@
+/// Native deterministic bounded patch ecology (`SurfaceSample`, `WeatherSample`,
+/// `Wind`, `Climate`, `PlotInput`, `Plant`, `Habitat`, `Neighbours`, `habitat`,
+/// `establish`, `interact`, `interact_parallel`, `phenology`, `pigment`, `grow`).
+///
+/// 1:1 port of `plugins/vegetation/src/ecology.rs` (`f51dca77f`), plus Venom v3
+/// `std.sync.SimPool` parallel spatial interaction solver (bit-exact 1T == 2T == 4T == 8T).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vegetation
+
+pub const ECO_MAX: u64 = MAX_PLOTS
+pub const ECO_VISITS: u64 = DEFAULT_MAX_VISITS
+pub const BROADLEAF: u32 = GUILD_BROADLEAF
+pub const NEEDLE: u32 = GUILD_NEEDLE
+pub const MEADOW: u32 = GUILD_MEADOW
+pub const REED: u32 = GUILD_REED
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceSample {
+    pub ground: bool
+    pub height: f32
+    pub normal: [f32; 3]
+    pub bank: f32
+    pub water_height: Option<f32>
+}
+
+pub fn SurfaceSample.default() -> SurfaceSample {
+    SurfaceSample {
+        ground: false
+        height: 0.0f32
+        normal: [0.0f32, 0.0f32, 0.0f32]
+        bank: 0.0f32
+        water_height: .None
+    }
+}
+
+/// Sample terrain and optional `pe_plugin.WaterField` at `(x, z)`.
+@deterministic
+pub fn SurfaceSample.sample_with_water<W: pe_plugin.WaterField>(
+    terrain: VegTerrain,
+    water: Option<W>,
+    water_y: f32,
+    x: f32,
+    z: f32,
+    seconds: f32,
+) -> SurfaceSample {
+    if !terrain.has_ground() {
+        return SurfaceSample.default()
+    }
+    let height = terrain.height(x, z)
+    let n = terrain.normal(x, z)
+    let bank: f32 = 1000.0f32
+    let water_height: Option<f32> = .None
+    if water is .Some(wf) {
+        bank = pe_plugin.WaterField.bank(wf, x, z)
+        water_height = match pe_plugin.WaterField.sample(wf, pe_math.Vec3.new(x, height, z), seconds) {
+            .Some(s) => .Some(s.height)
+            .None => pe_plugin.WaterField.rest_height(wf, x, z)
+        }
+    } else if !(terrain.water is .Dry) {
+        bank = terrain.bank(x, z, water_y)
+        water_height = if terrain.water_at(x, z) { .Some(water_y) } else { .None }
+    }
+    SurfaceSample {
+        ground: true
+        height
+        normal: [n.x, n.y, n.z]
+        bank
+        water_height
+    }
+}
+
+/// No-op `WaterField` sentinel used when no sibling ocean plugin is active.
+@derive(Copy, Eq, Show)
+pub struct NoWaterField {}
+
+pub impl pe_plugin.WaterField for NoWaterField {
+    fn sample(_f: NoWaterField, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        .None
+    }
+}
+
+/// No-op `AtmosphereField` sentinel used when no sibling atmosphere plugin is active.
+@derive(Copy, Eq, Show)
+pub struct NoAtmosphereField {}
+
+pub impl pe_plugin.AtmosphereField for NoAtmosphereField {
+    fn sample(_f: NoAtmosphereField, _point: pe_math.Vec3, _seconds: f32) -> pe_plugin.AtmosphereSample {
+        pe_plugin.AtmosphereSample.default()
+    }
+}
+
+@deterministic
+pub fn SurfaceSample.sample_plain(terrain: VegTerrain, water_y: f32, x: f32, z: f32) -> SurfaceSample {
+    SurfaceSample.sample_with_water<NoWaterField>(terrain, Option<NoWaterField>.None, water_y, x, z, 0.0f32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct WeatherSample {
+    pub sun: [f32; 3]
+    pub sun_strength: f32
+    pub clouds: f32
+    pub rain: f32
+    pub snow: f32
+    pub wetness: f32
+    pub snow_cover: f32
+    pub wind_vec: [f32; 3]
+    pub wind: f32
+}
+
+pub fn WeatherSample.default() -> WeatherSample {
+    WeatherSample {
+        sun: [0.0f32, 1.0f32, 0.0f32]
+        sun_strength: 1.0f32
+        clouds: 0.0f32
+        rain: 0.0f32
+        snow: 0.0f32
+        wetness: 0.0f32
+        snow_cover: 0.0f32
+        wind_vec: [0.0f32, 0.0f32, 0.0f32]
+        wind: 0.0f32
+    }
+}
+
+@deterministic
+priv fn normalize_or_y(v: pe_math.Vec3) -> [f32; 3] {
+    let l2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if l2 > 0.0f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        if std.f32.is_finite(inv) && inv > 0.0f32 {
+            return [v.x * inv, v.y * inv, v.z * inv]
+        }
+    }
+    [0.0f32, 1.0f32, 0.0f32]
+}
+
+@deterministic
+pub fn WeatherSample.sample_with_atmo<A: pe_plugin.AtmosphereField>(
+    point: pe_math.Vec3,
+    seconds: f32,
+    stage_weather: VegStageWeather,
+    atmosphere: Option<A>,
+) -> WeatherSample {
+    if atmosphere is .Some(atmo) {
+        let s = pe_plugin.AtmosphereField.sample(atmo, point, seconds)
+        let sun = normalize_or_y(s.sun)
+        let wind_mag = std.f32.sqrt(s.wind.x * s.wind.x + s.wind.y * s.wind.y + s.wind.z * s.wind.z)
+        return WeatherSample {
+            sun
+            sun_strength: s.sun_strength
+            clouds: s.clouds
+            rain: s.rain
+            snow: s.snow
+            wetness: s.wetness
+            snow_cover: s.snow_cover
+            wind_vec: [s.wind.x, s.wind.y, s.wind.z]
+            wind: wind_mag
+        }
+    }
+    let sun = normalize_or_y(pe_math.Vec3.new(stage_weather.sun[0u64], stage_weather.sun[1u64], stage_weather.sun[2u64]))
+    let speed = stage_weather.wind * 5.0f32
+    let wind_vec = [0.9325048f32 * speed, 0.0f32, 0.3611576f32 * speed]
+    let wetness = match stage_weather.wetness {
+        .Some(w) => w
+        .None => stage_weather.rain * 0.65f32
+    }
+    let snow_cover = match stage_weather.snow_cover {
+        .Some(sc) => sc
+        .None => stage_weather.snow * 0.5f32
+    }
+    WeatherSample {
+        sun
+        sun_strength: stage_weather.sun_strength
+        clouds: stage_weather.clouds
+        rain: stage_weather.rain
+        snow: stage_weather.snow
+        wetness
+        snow_cover
+        wind_vec
+        wind: stage_weather.wind
+    }
+}
+
+@deterministic
+pub fn WeatherSample.sample_plain(stage_weather: VegStageWeather) -> WeatherSample {
+    WeatherSample.sample_with_atmo<NoAtmosphereField>(
+        pe_math.Vec3.zero(), 0.0f32, stage_weather, Option<NoAtmosphereField>.None,
+    )
+}
+
+@derive(Copy, Eq, Show)
+pub struct Wind {
+    pub enabled: bool
+    pub received: u32
+    pub source: u32
+    pub response: u32
+    pub mean: [f32; 3]
+    pub gust: [f32; 3]
+    pub actual: [f32; 3]
+}
+
+pub fn Wind.off() -> Wind {
+    Wind {
+        enabled: false
+        received: 0u32
+        source: 0u32
+        response: 0u32
+        mean: [0.0f32, 0.0f32, 0.0f32]
+        gust: [0.0f32, 0.0f32, 0.0f32]
+        actual: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+@deterministic @inline
+pub fn Wind.target(w: Wind) -> [f32; 3] {
+    [
+        w.mean[0u64] + w.gust[0u64],
+        w.mean[1u64] + w.gust[1u64],
+        w.mean[2u64] + w.gust[2u64],
+    ]
+}
+
+@deterministic
+pub fn Wind.advance(mut w: Wind) {
+    if !w.enabled {
+        w.actual = [0.0f32, 0.0f32, 0.0f32]
+        return
+    }
+    let gain = 1.0f32 / (1.0f32 + w.response.to_f32())
+    let tgt = w.target()
+    w.actual[0u64] = w.actual[0u64] + gain * (tgt[0u64] - w.actual[0u64])
+    w.actual[1u64] = w.actual[1u64] + gain * (tgt[1u64] - w.actual[1u64])
+    w.actual[2u64] = w.actual[2u64] + gain * (tgt[2u64] - w.actual[2u64])
+}
+
+@deterministic
+pub fn Wind.drying(w: Wind, weather: WeatherSample, coupling: f32) -> f32 {
+    if !w.enabled {
+        return 0.025f32 * coupling * std.f32.abs(weather.wind)
+    }
+    let x = w.actual[0u64]
+    let z = w.actual[2u64]
+    let v2 = x * x + z * z
+    0.46f32 * v2 / (96.0f32 + v2)
+}
+
+@derive(Eq, Show)
+pub struct Climate {
+    pub wind: Wind
+    pub mean: f32
+    pub amplitude: f32
+    pub rain: f32
+    pub water: f32
+    pub solar: f32
+    pub coupling: f32
+}
+
+pub fn Climate.clone_val(c: Climate) -> Climate {
+    Climate {
+        wind: c.wind, mean: c.mean, amplitude: c.amplitude,
+        rain: c.rain, water: c.water, solar: c.solar, coupling: c.coupling,
+    }
+}
+
+pub fn Climate.default() -> Climate {
+    Climate {
+        wind: Wind.off()
+        mean: 12.0f32
+        amplitude: 14.0f32
+        rain: 2.5f32
+        water: -8.0f32
+        solar: 1.0f32
+        coupling: 0.35f32
+    }
+}
+
+pub fn Climate.from_config(cfg: ClimateConfig) -> Climate {
+    Climate {
+        wind: Wind.off()
+        mean: cfg.mean
+        amplitude: cfg.amplitude
+        rain: cfg.rain
+        water: cfg.water_table
+        solar: cfg.solar
+        coupling: cfg.weather
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotInput {
+    pub guild: u32
+    pub stable: u32
+    pub profile: u32
+    pub patch: bool
+    pub initial: f32
+    pub exposure: f32
+    pub fertility: f32
+    pub irrigation: f32
+}
+
+pub fn PlotInput.default() -> PlotInput {
+    PlotInput {
+        guild: 0u32
+        stable: 0u32
+        profile: 0u32
+        patch: false
+        initial: 0.55f32
+        exposure: 1.0f32
+        fertility: 0.82f32
+        irrigation: 0.0f32
+    }
+}
+
+/// Deterministic nonzero fallback stable ID from entity name when `Plot.stable == 0`
+/// (exact FNV-1a 32-bit match to `ecology.rs::stable_id_from_name`).
+@deterministic
+@overflow(wrap)
+pub fn stable_id_from_name(name: str) -> u32 {
+    let bytes: [u8] = name
+    let h: u32 = 2_166_136_261u32
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u32()) * 16_777_619u32
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+pub fn PlotInput.from_component(c: PlotComponent, entity_id: str) -> PlotInput {
+    let stable = if c.stable != 0u32 { c.stable } else { stable_id_from_name(entity_id) }
+    PlotInput {
+        guild: c.guild
+        stable
+        profile: c.profile
+        patch: c.patch
+        initial: c.initial
+        exposure: c.exposure
+        fertility: c.fertility
+        irrigation: c.irrigation
+    }
+}
+
+@derive(Eq, Show)
+pub struct Plant {
+    pub entity_id: str
+    pub stable: u32
+    pub profile: u32
+    pub patch: bool
+    pub removed: u32
+    pub flowering: f32
+    pub species: u32
+    pub biome: u32
+    pub age: u32
+    pub x: f32
+    pub z: f32
+    pub size: f32
+    pub leaves: f32
+    pub water: f32
+    pub snow: f32
+    pub humus: f32
+    pub health: f32
+    pub light: f32
+    pub demand: f32
+    pub seed: [f32; 4]
+    pub delay: f32
+    pub variation: f32
+}
+
+pub fn Plant.empty() -> Plant {
+    Plant {
+        entity_id: ""
+        stable: 0u32
+        profile: 0u32
+        patch: false
+        removed: 0u32
+        flowering: 0.0f32
+        species: 0u32
+        biome: 0u32
+        age: 0u32
+        x: 0.0f32
+        z: 0.0f32
+        size: 0.0f32
+        leaves: 0.0f32
+        water: 0.0f32
+        snow: 0.0f32
+        humus: 0.0f32
+        health: 0.0f32
+        light: 0.0f32
+        demand: 0.0f32
+        seed: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        delay: 0.0f32
+        variation: 0.0f32
+    }
+}
+
+pub fn Plant.clone_val(p: Plant) -> Plant {
+    Plant {
+        entity_id: p.entity_id.clone()
+        stable: p.stable
+        profile: p.profile
+        patch: p.patch
+        removed: p.removed
+        flowering: p.flowering
+        species: p.species
+        biome: p.biome
+        age: p.age
+        x: p.x
+        z: p.z
+        size: p.size
+        leaves: p.leaves
+        water: p.water
+        snow: p.snow
+        humus: p.humus
+        health: p.health
+        light: p.light
+        demand: p.demand
+        seed: p.seed
+        delay: p.delay
+        variation: p.variation
+    }
+}
+
+@deterministic
+pub fn Plant.height(p: Plant, book: SpeciesBook) -> f32 {
+    if p.traits(book) is .Some(t) {
+        return t.height * p.size
+    }
+    let base: f32 = if p.species == BROADLEAF {
+        9.0f32
+    } else if p.species == NEEDLE {
+        12.0f32
+    } else if p.species == MEADOW {
+        0.55f32
+    } else if p.species == REED {
+        1.6f32
+    } else {
+        0.0f32
+    }
+    p.size * base
+}
+
+@deterministic
+pub fn Plant.radius(p: Plant, book: SpeciesBook) -> f32 {
+    if p.traits(book) is .Some(t) {
+        return t.radius * p.size
+    }
+    let base: f32 = if p.species == BROADLEAF {
+        3.4f32
+    } else if p.species == NEEDLE {
+        2.45f32
+    } else if p.species == MEADOW {
+        0.87f32
+    } else if p.species == REED {
+        1.1f32
+    } else {
+        0.0f32
+    }
+    p.size * base
+}
+
+@deterministic
+pub fn Plant.tint(p: Plant, day: u32, book: SpeciesBook) -> [f32; 3] {
+    if p.traits(book) is .Some(t) {
+        t.tint(p, day)
+    } else {
+        pigment(p, day)
+    }
+}
+
+@deterministic
+pub fn Plant.lose(mut p: Plant, severity: f32) {
+    p.size = p.size * (1.0f32 - severity)
+    p.health = p.health * (1.0f32 - 0.64f32 * severity)
+    p.leaves = p.leaves * (1.0f32 - severity)
+    if p.size < 0.045f32 || p.health < 0.045f32 {
+        p.size = 0.0f32
+        p.health = 0.0f32
+        p.leaves = 0.0f32
+        p.age = 0u32
+        p.species = 0u32
+        p.flowering = 0.0f32
+        p.delay = 22.0f32 + 50.0f32 * p.variation
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Habitat {
+    pub biome: u32
+    pub height: f32
+    pub slope: f32
+    pub temperature: f32
+    pub rain: f32
+    pub sun: f32
+    pub soil: f32
+    pub flood: f32
+    pub recharge: f32
+    pub dryness: f32
+    pub scores: [f32; 4]
+}
+
+pub fn Habitat.default() -> Habitat {
+    Habitat {
+        biome: 0u32
+        height: 0.0f32
+        slope: 0.0f32
+        temperature: 0.0f32
+        rain: 0.0f32
+        sun: 0.0f32
+        soil: 0.0f32
+        flood: 0.0f32
+        recharge: 0.0f32
+        dryness: 0.0f32
+        scores: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+@deterministic @inline
+pub fn unit(t: f32) -> f32 {
+    if t < 0.0f32 { 0.0f32 } else if t > 1.0f32 { 1.0f32 } else { t }
+}
+
+@deterministic @inline
+pub fn smooth(t: f32) -> f32 {
+    let q = unit(t)
+    q * q * (3.0f32 - 2.0f32 * q)
+}
+
+@deterministic @inline
+pub fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * unit(t)
+}
+
+@deterministic
+@overflow(wrap)
+pub fn variation(seed: u32, id: u32) -> f32 {
+    let h = seed ^ id
+    h = (h ^ (h >> 16u32)) * 0x7feb_352du32
+    h = (h ^ (h >> 15u32)) * 0x846c_a68bu32
+    ((h ^ (h >> 16u32)) >> 8u32).to_f32() / 16_777_216.0f32
+}
+
+@deterministic @inline
+pub fn season(day: u32) -> u32 {
+    if day >= 46u32 && day <= 136u32 {
+        1u32
+    } else if day >= 137u32 && day <= 227u32 {
+        2u32
+    } else if day >= 228u32 && day <= 318u32 {
+        3u32
+    } else {
+        0u32
+    }
+}
+
+/// Estimate site habitat potential from terrain, optional live `WaterField` shoreline
+/// wetness/submersion, climate baseline, and live weather.
+@deterministic
+pub fn habitat(g: SurfaceSample, w: WeatherSample, c: Climate, day: u32) -> Habitat {
+    if !g.ground {
+        return Habitat.default()
+    }
+    let d = day.to_f32()
+    let summer = smooth(1.0f32 - std.f32.abs(d - 182.5f32) / 182.5f32)
+    let mean = c.mean - 0.0065f32 * g.height
+    let temp = mean + c.amplitude * (2.0f32 * summer - 1.0f32)
+    let slope = unit(1.0f32 - g.normal[1u64])
+    let rock = unit((slope - 0.1f32) * 3.55f32)
+    let land = 1.0f32 - rock
+
+    let depth = g.height - c.water
+    if g.water_height is .Some(wy) {
+        let wd = g.height - wy
+        if wd < depth { depth = wd }
+    }
+    let neg_depth = -depth
+    let flood = if neg_depth > 0.0f32 { neg_depth } else { 0.0f32 }
+    let bank_damp = if g.bank < 8.0f32 {
+        let bclamp = if g.bank > -1.0f32 { g.bank } else { -1.0f32 }
+        smooth((2.8f32 - bclamp) / 3.8f32)
+    } else {
+        0.0f32
+    }
+    let r0 = smooth((2.8f32 - depth) / 2.8f32)
+    let recharge = if r0 > bank_damp { r0 } else { bank_damp }
+    let dryness = unit((mean + 7.0f32) / 38.0f32)
+    let soil = unit(
+        (0.15f32 + c.rain * 0.19f32 - 0.19f32 * dryness) * (1.0f32 - 0.74f32 * rock) + 0.64f32 * recharge
+    )
+    let humid = smooth((soil - 0.16f32) / 0.37f32)
+    let marsh = smooth((1.3f32 - depth) / 1.45f32) * unit((0.85f32 - flood) / 0.55f32)
+    let unflooded = unit((0.38f32 - flood) / 0.38f32)
+    let mild = smooth((mean - 1.0f32) / 10.0f32)
+    let cold = unit((19.0f32 - mean) / 16.0f32)
+    let growing = unit((mean + c.amplitude - 1.0f32) / 10.0f32)
+    let scores: [f32; 4] = [
+        growing * land * unflooded * mild * humid * (1.0f32 - 0.77f32 * marsh),
+        growing * land * unflooded * (0.18f32 + 0.82f32 * cold) * (0.37f32 + 0.63f32 * humid) * (1.0f32 - 0.96f32 * marsh),
+        growing * land * unflooded * (0.25f32 + 0.62f32 * (1.0f32 - humid) + 0.14f32 * rock) * (1.0f32 - marsh),
+        growing * land * marsh,
+    ]
+    let dot = g.normal[0u64] * w.sun[0u64] + g.normal[1u64] * w.sun[1u64] + g.normal[2u64] * w.sun[2u64]
+    let dot_pos = if dot > 0.0f32 { dot } else { 0.0f32 }
+    let sky = unit((0.25f32 + 0.75f32 * dot_pos) * w.sun_strength * (1.0f32 - 0.54f32 * w.clouds))
+    let rain = mix_f32(
+        c.rain,
+        24.0f32 * w.rain + 9.0f32 * w.snow + 1.1f32 * w.wetness,
+        c.coupling,
+    )
+    let sun = mix_f32(c.solar, c.solar * sky, c.coupling) * (0.28f32 + 0.72f32 * summer)
+    Habitat {
+        biome: select_guild(scores)
+        height: g.height
+        slope
+        temperature: temp
+        rain
+        sun
+        soil
+        flood
+        recharge
+        dryness: unit(dryness + c.wind.drying(w, c.coupling))
+        scores
+    }
+}
+
+@deterministic
+pub fn select_guild(scores: [f32; 4]) -> u32 {
+    let winner: u32 = 0u32
+    let best: f32 = 0.055f32
+    for i in 0u64..4u64 {
+        let s = scores[i]
+        if s > best {
+            best = s
+            winner = i.to_u32() + 1u32
+        }
+    }
+    winner
+}
+
+@deterministic
+pub fn establish(entity_id: str, stable: u32, world_seed: u32, input: PlotInput, h: Habitat) -> Plant {
+    let v = variation(world_seed, stable)
+    let kind = if input.guild != 0u32 { input.guild } else { h.biome }
+    let m = if kind == 0u32 || h.biome == 0u32 { 0.0f32 } else { input.initial }
+    let p = Plant.empty()
+    p.entity_id = entity_id.clone()
+    p.stable = stable
+    p.profile = input.profile
+    p.patch = input.patch
+    p.variation = v
+    p.water = h.soil
+    p.humus = input.fertility
+    p.size = m
+    p.age = (m * (if kind <= 2u32 { 3650.0f32 } else { 160.0f32 })).to_u32()
+    p.species = if m > 0.0f32 { kind } else { 0u32 }
+    p.health = if m > 0.0f32 { 0.9f32 } else { 0.0f32 }
+    p.leaves = m
+    if h.biome != 0u32 {
+        p.seed[h.biome.to_u64() - 1u64] = 0.15f32 + 0.35f32 * v
+    }
+    if kind != 0u32 {
+        let idx = kind.to_u64() - 1u64
+        p.seed[idx] = p.seed[idx] + 0.18f32
+    }
+    p
+}
+
+@derive(Copy, Eq, Show)
+pub struct Neighbours {
+    pub shade: f32
+    pub uptake: f32
+    pub seeds: [f32; 4]
+}
+
+pub fn Neighbours.default() -> Neighbours {
+    Neighbours {
+        shade: 0.0f32
+        uptake: 0.0f32
+        seeds: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+@deterministic @inline
+priv fn spatial_cell(x: f32) -> i32 {
+    let v = x * 0.1f32
+    let i = v.to_i32()
+    if i.to_f32() > v { i.saturating_sub(1i32) } else { i }
+}
+
+@deterministic @inline
+priv fn spatial_bucket(x: i32, z: i32) -> u64 {
+    ((x & 31i32) + 32i32 * (z & 31i32)).to_u64()
+}
+
+@deterministic
+priv fn receive_neighbour(
+    mut dst: Neighbours,
+    px: f32,
+    pz: f32,
+    qx: f32,
+    qz: f32,
+    q_age: u32,
+    q_species: u32,
+    q_leaves: f32,
+    q_size: f32,
+    h: f32,
+    r: f32,
+    hq: f32,
+    rq: f32,
+    ax: f32,
+    az: f32,
+) {
+    let dx = px - qx
+    let dz = pz - qz
+    let d2 = dx * dx + dz * dz
+    if d2 >= 100.0f32 { return }
+    if q_age >= 90u32 && q_species > 0u32 {
+        let bias = dx * ax + dz * az
+        let si = q_species.to_u64() - 1u64
+        dst.seeds[si] = dst.seeds[si] + 0.028f32 * (1.0f32 - 0.01f32 * d2) * (1.0f32 + bias) * q_leaves * q_size
+    }
+    let roots = 1.4f32 * (r + rq) + 0.5f32
+    dst.uptake = dst.uptake + unit(1.0f32 - d2 / (roots * roots)) * q_size
+    let cover = rq + 0.25f32
+    dst.shade = dst.shade + unit(1.0f32 - d2 / (cover * cover)) * q_leaves * unit(0.5f32 + (hq - h) * 0.4f32)
+}
+
+/// Compact `Copy` plant summary for zero-overhead parallel `SimPool` neighbour queries.
+@derive(Copy, Eq, Show)
+priv struct PlantSnap {
+    pub x: f32
+    pub z: f32
+    pub age: u32
+    pub species: u32
+    pub leaves: f32
+    pub size: f32
+    pub height: f32
+    pub radius: f32
+}
+
+@derive(Copy, Eq, Show)
+priv struct NeighbourSlotOut {
+    pub nb: Neighbours
+    pub visited: u32
+    pub deferred: u32
+}
+
+@deterministic
+@overflow(wrap)
+priv fn eval_one_receiver(
+    i: u64,
+    snaps: [PlantSnap],
+    heads: [u32],
+    lengths: [u32],
+    links: [u32],
+    round: u32,
+    limit: u64,
+    ax: f32,
+    az: f32,
+) -> NeighbourSlotOut {
+    let search_dx: [i32; 9] = [0i32, -1i32, 1i32, 0i32, 0i32, -1i32, 1i32, 1i32, -1i32]
+    let search_dz: [i32; 9] = [0i32, 0i32, 0i32, 1i32, -1i32, 1i32, -1i32, 1i32, -1i32]
+    let p = snaps[i]
+    let cx = spatial_cell(p.x)
+    let cz = spatial_cell(p.z)
+    let nb = Neighbours.default()
+    let budget = limit
+    let deferred: u32 = 0u32
+    let rot = (round / 13u32).to_u64()
+
+    for n in 0u64..9u64 {
+        let sidx = (n + rot) % 9u64
+        let dx = search_dx[sidx]
+        let dz = search_dz[sidx]
+        let b = spatial_bucket(cx + dx, cz + dz)
+        let self_sub: u64 = if dx == 0i32 && dz == 0i32 { 1u64 } else { 0u64 }
+        let blen = lengths[b].to_u64()
+        let remain: u64 = if blen > self_sub { blen - self_sub } else { 0u64 }
+        let start = heads[b]
+        while start != 0u32 && budget > 0u64 {
+            let j = start.to_u64() - 1u64
+            start = links[j]
+            if i == j { continue }
+            budget -= 1u64
+            if remain > 0u64 { remain -= 1u64 }
+            let q = snaps[j]
+            receive_neighbour(
+                mut nb, p.x, p.z, q.x, q.z,
+                q.age, q.species, q.leaves, q.size,
+                p.height, p.radius, q.height, q.radius,
+                ax, az,
+            )
+        }
+        deferred = deferred.saturating_add(remain.to_u32())
+    }
+    NeighbourSlotOut {
+        nb
+        visited: (limit - budget).to_u32()
+        deferred
+    }
+}
+
+/// 10 m spatial hash broad-phase with deterministic rotating visit cap.
+/// Uses Venom v3 `std.sync.SimPool.par_chunks_mut` when `count >= 32` and threads > 1,
+/// reducing `(visited, deferred)` in strict index order so 1T == 2T == 4T == 8T bit-exact!
+@deterministic
+pub fn interact(
+    plants: [Plant],
+    mut out: [Neighbours],
+    flow: Wind,
+    book: SpeciesBook,
+    round: u32,
+    visit_limit: u64,
+) -> (u32, u32) {
+    let raw_count = if plants.len() < out.len() { plants.len() } else { out.len() }
+    let count = if raw_count < ECO_MAX { raw_count } else { ECO_MAX }
+    if count < 2u64 {
+        return (0u32, 0u32)
+    }
+    let limit = if visit_limit < 1u64 { 1u64 } else if visit_limit > MAX_VISITS { MAX_VISITS } else { visit_limit }
+    let vx = flow.actual[0u64]
+    let vz = flow.actual[2u64]
+    let k = 0.085f32 / (5.0f32 + std.f32.abs(vx) + std.f32.abs(vz))
+    let ax = vx * k
+    let az = vz * k
+
+    let heads = Vec.filled<u32>(1024u64, 0u32)
+    let lengths = Vec.filled<u32>(1024u64, 0u32)
+    let links = Vec.filled<u32>(count, 0u32)
+    let snaps = Vec.with_capacity<PlantSnap>(count)
+    for i in 0u64..count {
+        let p = plants[i]
+        snaps.push(PlantSnap {
+            x: p.x, z: p.z, age: p.age, species: p.species,
+            leaves: p.leaves, size: p.size,
+            height: p.height(book), radius: p.radius(book),
+        })
+    }
+
+    let offset = round.to_u64() % count
+    for a in 0u64..count {
+        let i = (a + offset) % count
+        let b = spatial_bucket(spatial_cell(snaps[i].x), spatial_cell(snaps[i].z))
+        links[i] = heads[b]
+        heads[b] = (i + 1u64).to_u32()
+        lengths[b] = lengths[b].saturating_add(1u32)
+    }
+
+    let slots = Vec.filled<NeighbourSlotOut>(count, NeighbourSlotOut {
+        nb: Neighbours.default(), visited: 0u32, deferred: 0u32
+    })
+    let snaps_v = snaps.view_of()
+    let heads_v = heads.view_of()
+    let lengths_v = lengths.view_of()
+    let links_v = links.view_of()
+
+    if count >= 32u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let chunk: u64 = 16u64
+        let sl = slots.items.slice_mut(0u64, count)
+        std.sync.SimPool.par_chunks_mut<NeighbourSlotOut>(mut sl, chunk, |chunk_idx, mut dst| {
+            let base = chunk_idx * chunk
+            for local in 0u64..dst.len() {
+                let idx = base + local
+                dst[local] = eval_one_receiver(idx, snaps_v, heads_v, lengths_v, links_v, round, limit, ax, az)
+            }
+        })
+    } else {
+        for i in 0u64..count {
+            slots[i] = eval_one_receiver(i, snaps_v, heads_v, lengths_v, links_v, round, limit, ax, az)
+        }
+    }
+
+    let visited: u32 = 0u32
+    let deferred: u32 = 0u32
+    for i in 0u64..count {
+        out[i] = slots[i].nb
+        visited = visited.saturating_add(slots[i].visited)
+        deferred = deferred.saturating_add(slots[i].deferred)
+    }
+    (visited, deferred)
+}
+
+@deterministic
+priv fn phenology(mut p: Plant, day: u32, temp: f32, traits: Option<Traits>) {
+    p.flowering = 0.0f32
+    if p.species != 0u32 {
+        if traits is .Some(t) {
+            t.seasonal(mut p, day)
+            return
+        }
+    }
+    let offset = day.to_f32() + 21.0f32 * (p.variation - 0.5f32)
+    let bud = smooth((offset - 65.0f32) / 40.0f32) * smooth((temp - 1.0f32) / 8.0f32)
+    let drop = smooth((offset - 277.0f32) / 39.0f32)
+    let foliage: f32 = if p.species == BROADLEAF {
+        bud * (1.0f32 - drop)
+    } else if p.species == NEEDLE {
+        0.88f32 + 0.12f32 * bud * (1.0f32 - drop)
+    } else if p.species == MEADOW {
+        0.18f32 + 0.82f32 * bud * (1.0f32 - drop)
+    } else if p.species == REED {
+        0.17f32 + 0.83f32 * bud * (1.0f32 - drop)
+    } else {
+        0.0f32
+    }
+    p.leaves = unit(foliage * (0.44f32 + 0.56f32 * p.health))
+}
+
+@deterministic
+pub fn pigment(p: Plant, day: u32) -> [f32; 3] {
+    let offset = day.to_f32() + 21.0f32 * (p.variation - 0.5f32)
+    let spring = 1.0f32 - smooth((offset - 103.0f32) / 44.0f32)
+    let autumn = smooth((offset - 213.0f32) / 51.0f32)
+    let v = p.variation
+    let fresh: [f32; 3] = if p.species == BROADLEAF {
+        [0.26f32 + 0.16f32 * v + 0.45f32 * spring, 0.64f32 + 0.25f32 * v + 0.16f32 * spring, 0.09f32 + 0.08f32 * v]
+    } else if p.species == NEEDLE {
+        [0.105f32 + v * 0.08f32, 0.36f32 + 0.12f32 * v, 0.21f32 + 0.08f32 * v]
+    } else if p.species == MEADOW {
+        [0.43f32 + 0.28f32 * v, 0.68f32 + 0.24f32 * v, 0.12f32]
+    } else if p.species == REED {
+        [0.24f32 + 0.19f32 * v, 0.58f32 + v * 0.18f32, 0.18f32]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let aged: [f32; 3] = if p.species == BROADLEAF {
+        [1.6f32 + 0.5f32 * v, 0.07f32 + 0.65f32 * v * v, 0.018f32 + 0.055f32 * v]
+    } else if p.species == NEEDLE {
+        [0.16f32, 0.35f32, 0.25f32]
+    } else {
+        [1.12f32, 0.52f32 + 0.28f32 * v, 0.15f32]
+    }
+    let drought = unit((0.75f32 - p.health) * 1.84f32)
+    let frost = unit(p.snow / 35.0f32) * 0.85f32
+    let dry: [f32; 3] = [0.62f32, 0.33f32, 0.13f32]
+    let snow: [f32; 3] = [1.14f32, 1.24f32, 1.34f32]
+    [
+        mix_f32(mix_f32(mix_f32(fresh[0u64], aged[0u64], autumn), dry[0u64], drought), snow[0u64], frost),
+        mix_f32(mix_f32(mix_f32(fresh[1u64], aged[1u64], autumn), dry[1u64], drought), snow[1u64], frost),
+        mix_f32(mix_f32(mix_f32(fresh[2u64], aged[2u64], autumn), dry[2u64], drought), snow[2u64], frost),
+    ]
+}
+
+/// Soil, snowpack, propagule bank, recruitment, growth, and seasonal phenology step.
+@deterministic
+pub fn grow(
+    mut p: Plant,
+    h: Habitat,
+    input: PlotInput,
+    n: Neighbours,
+    day: u32,
+    days: u32,
+    book: SpeciesBook,
+) {
+    if p.removed != 0u32 { return }
+    let traits = p.traits(book)
+    let dt = days.to_f32()
+    p.biome = h.biome
+    p.light = unit(input.exposure * h.sun / (1.0f32 + 3.3f32 * n.shade))
+    p.demand = n.uptake
+    if h.biome == 0u32 {
+        if p.species != 0u32 {
+            p.lose(1.0f32)
+        }
+        return
+    }
+    if days == 0u32 {
+        phenology(mut p, day, h.temperature, traits)
+        return
+    }
+    let temp_pos = if h.temperature > 0.0f32 { h.temperature } else { 0.0f32 }
+    let melt_raw = 0.95f32 * temp_pos * dt
+    let melt = if p.snow < melt_raw { p.snow } else { melt_raw }
+    let water = (h.rain + input.irrigation) * dt
+    let liquid = water * smooth((h.temperature + 1.5f32) / 3.0f32)
+    let next_snow = p.snow + water - liquid - melt
+    p.snow = if next_snow < 0.0f32 { 0.0f32 } else if next_snow > 220.0f32 { 220.0f32 } else { next_snow }
+    let infiltration = (liquid + melt) * (1.0f32 - 0.77f32 * h.slope)
+    let deficit = 0.51f32 - p.water
+    let recharge = (if deficit > 0.0f32 { deficit } else { 0.0f32 }) * h.recharge * 6.0f32
+    let excess = p.water - 0.58f32
+    let drain = (if excess > 0.0f32 { excess } else { 0.0f32 }) * (4.2f32 + 7.0f32 * h.slope)
+    let uptake_cap = if n.uptake < 5.0f32 { n.uptake } else { 5.0f32 }
+    let evap = (0.14f32 + 3.4f32 * h.dryness * p.light + 0.43f32 * p.leaves + 0.47f32 * uptake_cap)
+        * smooth((h.temperature + 4.0f32) / 15.0f32)
+    let capacity = 135.0f32
+    p.water = unit(p.water + (infiltration + (recharge - drain - evap) * dt) / capacity)
+    if h.flood > 0.0f32 {
+        p.water = 1.0f32
+    }
+    let active = smooth((h.temperature - 2.0f32) / 12.0f32) * (1.0f32 - smooth((h.temperature - 35.0f32) / 12.0f32))
+
+    for g in 0u64..4u64 {
+        let local = if p.species == g.to_u32() + 1u32 && p.age > 110u32 {
+            p.size * 0.004f32
+        } else {
+            0.0f32
+        }
+        let rain = 0.0007f32 * h.scores[g] + n.seeds[g] * 0.018f32 + local
+        p.seed[g] = unit(p.seed[g] * (1.0f32 - 0.0015f32 * dt) + dt * rain)
+    }
+
+    if p.species == 0u32 {
+        let nd = p.delay - dt
+        p.delay = if nd > 0.0f32 { nd } else { 0.0f32 }
+        if p.delay == 0.0f32 && active > 0.23f32 && p.water > 0.09f32 && p.light > 0.065f32 {
+            let scores: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            for g in 0u64..4u64 {
+                let assigned = input.guild == g.to_u32() + 1u32
+                let suitability = if assigned {
+                    0.46f32 + 0.54f32 * h.scores[g]
+                } else {
+                    h.scores[g]
+                }
+                if assigned || input.guild == 0u32 {
+                    let bonus = if g == 2u64 { 1.0f32 + p.light } else { 1.0f32 }
+                    scores[g] = p.seed[g] * suitability * bonus
+                }
+            }
+            let winner = select_guild(scores)
+            if winner != 0u32 {
+                p.species = winner
+                p.size = 0.055f32
+                p.health = 0.73f32
+                p.age = 0u32
+                let wi = winner.to_u64() - 1u64
+                p.seed[wi] = p.seed[wi] * 0.4f32
+            }
+        }
+    } else {
+        let tree = p.species <= 2u32
+        let water_s: f32 = if p.species == NEEDLE {
+            smooth((p.water - 0.025f32) / 0.26f32)
+        } else if p.species == MEADOW {
+            smooth((p.water - 0.015f32) / 0.22f32)
+        } else if p.species == REED {
+            smooth((p.water - 0.36f32) / 0.34f32)
+        } else {
+            smooth((p.water - 0.07f32) / 0.37f32)
+        }
+        let flood_s = if p.species == REED { 1.0f32 } else { unit(1.0f32 - h.flood * 4.0f32) }
+        let fit = h.scores[p.species.to_u64() - 1u64]
+        let light_s = unit(p.light * (if p.species == NEEDLE { 3.5f32 } else { 2.0f32 }))
+        let fertility = unit(0.23f32 + 0.97f32 * p.humus)
+        let supply = water_s * light_s * flood_s * fertility * (0.5f32 + 0.5f32 * fit) / (1.0f32 + 0.28f32 * n.uptake)
+        let gain: f32 = if p.species == BROADLEAF {
+            0.0017f32
+        } else if p.species == NEEDLE {
+            0.0012f32
+        } else if p.species == MEADOW {
+            0.026f32
+        } else {
+            0.016f32
+        }
+        let increment: f32 = if traits is .Some(profile) {
+            let target = profile.size(p.age.saturating_add(days))
+            let adv_raw = target - profile.size(p.age)
+            let advance = if adv_raw > 0.0f32 { adv_raw } else { 0.0f32 }
+            let gap_raw = target - p.size
+            let gap = if gap_raw > 0.0f32 { gap_raw } else { 0.0f32 }
+            advance + gap * unit(dt * 4.0f32 / profile.days.to_f32())
+        } else {
+            (1.0f32 - p.size) * gain * dt
+        }
+        p.size = unit(p.size + increment * active * supply * p.health)
+        let short_raw = 0.19f32 - supply
+        let short = if short_raw > 0.0f32 { short_raw } else { 0.0f32 }
+        let stress = short * 0.052f32 * active
+            + 0.009f32 * (1.0f32 - flood_s)
+            + 0.005f32 * smooth((-h.temperature - 23.0f32) / 14.0f32)
+        p.health = unit(p.health + dt * ((1.0f32 - p.health) * supply * 0.026f32 * active - stress))
+        p.age = p.age.saturating_add(days)
+        if p.health < 0.045f32 || (!tree && p.age > 2200u32 && p.health < 0.23f32) {
+            p.lose(1.0f32)
+        }
+    }
+    phenology(mut p, day, h.temperature, traits)
+    p.humus = input.fertility
+}

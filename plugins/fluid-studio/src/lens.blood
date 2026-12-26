@@ -1,0 +1,386 @@
+/// Optimal particle-sheet framing, dynamic lens zoom fitting, eased frame selection,
+/// and power-of-two atlas grid layout matching `plugins/fluid-studio/src/author/lens.rs` (`f51dca77f`) 1:1.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const LENS_GRIDS: [[u32; 2]; 14] = [
+    [2u32, 2u32], [4u32, 2u32], [2u32, 4u32], [4u32, 4u32],
+    [8u32, 2u32], [2u32, 8u32], [8u32, 4u32], [4u32, 8u32],
+    [8u32, 8u32], [16u32, 4u32], [4u32, 16u32], [16u32, 8u32],
+    [8u32, 16u32], [16u32, 16u32],
+]
+pub const LENS_ROOM: f32 = 1.04f32
+pub const LENS_NEAR: f32 = 0.12f32
+
+@derive(Copy, Eq, Show)
+pub struct Lens {
+    pub at: [f32; 3]
+    pub radius: f32
+    pub aspect: f32
+    pub foot: f32
+    pub zoom: [f32; 2]
+}
+
+@deterministic
+pub fn Lens.share(l: Lens, i: u64, n: u64) -> f32 {
+    let start = l.zoom[0u64]
+    let power = l.zoom[1u64]
+    if start >= 1.0f32 {
+        return 1.0f32
+    }
+    let denom = if n > 2u64 { (n - 1u64).to_f32() } else { 1.0f32 }
+    start + (1.0f32 - start) * std.f32.pow(i.to_f32() / denom, power)
+}
+
+@deterministic
+pub fn Lens.size(l: Lens, i: u64, n: u64) -> [f32; 2] {
+    let wide = 2.0f32 * l.radius * l.share(i, n)
+    [wide, wide * l.aspect]
+}
+
+pub struct Plan {
+    pub frames: Vec<u32>
+    pub seconds: f32
+    pub ease: f32
+    pub looped: bool
+    pub lens: Lens
+}
+
+pub struct Film {
+    pub columns: u32
+    pub rows: u32
+    pub frames: Vec<u32>
+    pub seconds: f32
+    pub ease: f32
+    pub looped: bool
+    pub lens: Lens
+}
+
+@deterministic
+priv fn lens_reached(share_v: f32, ease: f32) -> f32 {
+    if ease > 1.0f32 {
+        1.0f32 - std.f32.pow(pe_math.f32_max(1.0f32 - share_v, 0.0f32), 1.0f32 / ease)
+    } else {
+        share_v
+    }
+}
+
+@deterministic
+pub fn Film.time(f: Film, i: u64) -> f32 {
+    f.seconds * lens_reached(i.to_f32() / f.frames.len().to_f32(), f.ease)
+}
+
+/// Counts duplicate adjacent frames and computes the recipe fps required to eliminate repeats.
+@deterministic
+pub fn Film.twice(f: Film) -> (u64, u32) {
+    let same: u64 = 0u64
+    let i: u64 = 1u64
+    while i < f.frames.len() {
+        if f.frames[i] == f.frames[i - 1u64] { same += 1u64 }
+        i += 1u64
+    }
+    let fps = std.f32.ceil(f.ease * f.frames.len().to_f32() / f.seconds).to_u32()
+    (same, fps)
+}
+
+/// Orthonormal `[right, up, ahead]` camera basis for `(azimuth, elevation)` in degrees.
+@deterministic
+pub fn lens_axes(azimuth: f32, elevation: f32) -> [pe_math.Vec3; 3] {
+    let deg = pe_math.PI_F32 / 180.0f32
+    let a = azimuth * deg
+    let e = pe_math.f32_clamp(elevation, -89.9f32, 89.9f32) * deg
+    let (sa, ca) = std.f32.sin_cos(a)
+    let (se, ce) = std.f32.sin_cos(e)
+    let ahead = pe_math.Vec3.new(-sa * ce, -se, ca * ce)
+    let cross_y = ahead.cross(pe_math.Vec3.unit_y())
+    let right = if cross_y.length_squared() > 1.0e-12f32 { cross_y.normalize() } else { pe_math.Vec3.unit_x() }
+    [right, right.cross(ahead), ahead]
+}
+
+@deterministic
+priv fn range_middle(r: BoundsRange) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(r.lo).add(pe_math.Vec3.from_array(r.hi)).scale(0.5f32)
+}
+
+/// Projection `[min, max]` of an axis-aligned `BoundsRange` onto unit direction `d`.
+@deterministic
+pub fn lens_along(r: BoundsRange, d: pe_math.Vec3) -> (f32, f32) {
+    let a = pe_math.Vec3.from_array(r.lo)
+    let b = pe_math.Vec3.from_array(r.hi)
+    let half = b.sub(a).scale(0.5f32).dot(d.abs())
+    let m = range_middle(r).dot(d)
+    (m - half, m + half)
+}
+
+@deterministic
+priv fn range_union(all: [BoundsRange]) -> BoundsRange {
+    let lo = all[0u64].lo
+    let hi = all[0u64].hi
+    for i in 1u64..all.len() {
+        for k in 0u64..3u64 {
+            lo[k] = pe_math.f32_min(lo[k], all[i].lo[k])
+            hi[k] = pe_math.f32_max(hi[k], all[i].hi[k])
+        }
+    }
+    BoundsRange { lo, hi }
+}
+
+@deterministic
+priv fn doc_spring(doc: Doc) -> Option<pe_math.Vec3> {
+    if doc.sources.len() == 0u64 { return .None }
+    let ranges = Vec.with_capacity<BoundsRange>(doc.sources.len())
+    for i in 0u64..doc.sources.len() {
+        if doc.sources[i].body.path.len() > 0u64 { return .None }
+        let at = doc.sources[i].body.at
+        ranges.push(BoundsRange { lo: at, hi: at })
+    }
+    .Some(range_middle(range_union(ranges.view_of())))
+}
+
+/// Minimizes log-area cost over fixed & power-law zoom lenses without clipping any frame reach.
+@deterministic
+pub fn lens_fit(needs: [Option<[f32; 3]>], looped: bool) -> (f32, Lens) {
+    let zooms = Vec.new<[f32; 2]>()
+    zooms.push([1.0f32, 1.0f32])
+    if !looped {
+        for s in 1u32..20u32 {
+            for p in 1u32..=16u32 {
+                zooms.push([s.to_f32() * 0.05f32, p.to_f32() * 0.125f32])
+            }
+        }
+    }
+    let best_cost: f32 = 1.0e30f32
+    let best_lens = Lens { at: [0.0f32; 3], radius: 1.0f32, aspect: 1.0f32, foot: 0.0f32, zoom: [1.0f32, 1.0f32] }
+    let has_best = false
+    let n = needs.len()
+    let nf = if n > 0u64 { n.to_f32() } else { 1.0f32 }
+
+    for zi in 0u64..zooms.len() {
+        let zoom = zooms[zi]
+        let probe = Lens { at: [0.0f32; 3], radius: 0.0f32, aspect: 1.0f32, foot: 0.0f32, zoom }
+        let whole: [f32; 3] = [1.0e-4f32, 0.0f32, 1.0e-4f32]
+        let ln_sum: f32 = 0.0f32
+        for i in 0u64..n {
+            let sh = probe.share(i, n)
+            ln_sum += std.f32.ln(sh)
+            if needs[i] is .Some(nd) {
+                for k in 0u64..3u64 {
+                    whole[k] = pe_math.f32_max(whole[k], nd[k] / sh)
+                }
+            }
+        }
+        let side = whole[0u64]
+        let below = whole[1u64]
+        let above = whole[2u64]
+        let area = std.f32.ln(2.0f32 * side * (below + above)) + 2.0f32 * ln_sum / nf
+        let cost = area + (if zoom[0u64] < 1.0f32 { 0.2f32 } else { 0.0f32 })
+        let tall = pe_math.f32_max(below + above, side * 0.1f32)
+        let radius = pe_math.f32_max(side, tall / 8.0f32)
+        let cand = Lens {
+            at: [0.0f32; 3]
+            radius
+            aspect: tall / 2.0f32 / radius
+            foot: below / (below + above)
+            zoom
+        }
+        if !has_best || cost < best_cost {
+            best_cost = cost
+            best_lens = cand
+            has_best = true
+        }
+    }
+    (best_cost, best_lens)
+}
+
+@deterministic
+priv fn lens_around(
+    boxes: [Option<BoundsRange>],
+    spring: Option<pe_math.Vec3>,
+    ground: Option<f32>,
+    looped: bool,
+    azimuth: f32,
+    elevation: f32,
+) -> Option<Lens> {
+    let known = Vec.new<BoundsRange>()
+    for i in 0u64..boxes.len() {
+        if boxes[i] is .Some(b) { known.push(b) }
+    }
+    if known.len() == 0u64 { return .None }
+    let first = known[0u64]
+    let all = range_union(known.view_of())
+    let size = pe_math.Vec3.from_array(all.hi).sub(pe_math.Vec3.from_array(all.lo))
+    let basis = lens_axes(azimuth, elevation)
+    let right = basis[0u64]
+    let up = basis[1u64]
+    let m = match spring { .Some(v) => v, .None => range_middle(all) }
+    let flat_w = pe_math.f32_max(size.x, size.z)
+    let x = if std.f32.abs(m.x) < LENS_NEAR * flat_w { 0.0f32 } else { m.x }
+    let z = if std.f32.abs(m.z) < LENS_NEAR * flat_w { 0.0f32 } else { m.z }
+    let floor = match ground { .Some(g) => g, .None => 0.0f32 }
+    let stands = std.f32.abs(all.lo[1u64] - floor) < LENS_NEAR * size.y
+        || (all.lo[1u64] < floor && floor < all.hi[1u64])
+    let heights = Vec.new<f32>()
+    if stands {
+        heights.push(floor)
+    } else {
+        heights.push(all.lo[1u64])
+        heights.push(range_middle(first).y)
+    }
+
+    let best_cost: f32 = 1.0e30f32
+    let best_lens = Lens { at: [0.0f32; 3], radius: 1.0f32, aspect: 1.0f32, foot: 0.0f32, zoom: [1.0f32, 1.0f32] }
+    let has_best = false
+    for hi in 0u64..heights.len() {
+        let at = pe_math.Vec3.new(x, heights[hi], z)
+        let ax = at.dot(right)
+        let ay = at.dot(up)
+        let needs = Vec.with_capacity<Option<[f32; 3]>>(boxes.len())
+        for bi in 0u64..boxes.len() {
+            match boxes[bi] {
+                .Some(b) => {
+                    let (l, r) = lens_along(b, right)
+                    let (d, u) = lens_along(b, up)
+                    needs.push(.Some([
+                        pe_math.f32_max(pe_math.f32_max(ax - l, r - ax), 0.0f32) * LENS_ROOM,
+                        pe_math.f32_max(ay - d, 0.0f32) * LENS_ROOM,
+                        pe_math.f32_max(u - ay, 0.0f32) * LENS_ROOM,
+                    ]))
+                }
+                .None => needs.push(.None)
+            }
+        }
+        let (cost, fitted) = lens_fit(needs.view_of(), looped)
+        if !has_best || cost < best_cost {
+            best_cost = cost
+            best_lens = Lens { at: at.to_array(), radius: fitted.radius, aspect: fitted.aspect, foot: fitted.foot, zoom: fitted.zoom }
+            has_best = true
+        }
+    }
+    if has_best { .Some(best_lens) } else { .None }
+}
+
+/// Plans which frames to film and the coarse framing lens covering every active brick (`author/lens.rs::plan`).
+@deterministic
+pub fn lens_plan(
+    doc: Doc,
+    run: SimRun,
+    azimuth: f32,
+    elevation: f32,
+    wish: Option<u32>,
+    ease_in: f32,
+) -> Option<Plan> {
+    let looped = (doc.repeat is .Some(_)) && (run.limited is .None)
+    let first: u32 = 0u32
+    let last: u32 = 0u32
+    if looped {
+        first = 0u32
+        last = doc.frames() - 1u32
+    } else {
+        let found = false
+        for i in 0u64..run.moments.len() {
+            if run.moments[i].visible is .Some(_) {
+                if !found {
+                    first = run.moments[i].frame
+                    found = true
+                }
+                last = run.moments[i].frame
+            }
+        }
+        if !found { return .None }
+    }
+    let there = last - first + 1u32
+    let long = there.to_f32() / doc.fps
+    let ease = if looped { 1.0f32 } else { ease_in }
+    let most = match wish { .Some(w) => w, .None => if long > 5.0f32 { 128u32 } else { 64u32 } }
+    let count = if there < most { there } else { most }
+    if count < 1u32 { count = 1u32 }
+    let end = pe_math.f32_max(lens_reached((count - 1u32).to_f32() / count.to_f32(), ease), 1.0e-3f32)
+
+    let frames = Vec.with_capacity<u32>(count.to_u64())
+    for i in 0u32..count {
+        let fr: u32 = if ease > 1.0f32 {
+            first + std.f32.round(lens_reached(i.to_f32() / count.to_f32(), ease) / end * (there - 1u32).to_f32()).to_u32()
+        } else {
+            let fi = i.to_f64()
+            let ft = there.to_f64()
+            let fc = count.to_f64()
+            let delta = if looped {
+                std.f64.round(fi * ft / fc)
+            } else {
+                let denom = if fc > 1.0 { fc - 1.0 } else { 1.0 }
+                std.f64.round(fi * (ft - 1.0) / denom)
+            }
+            first + delta.to_u32()
+        }
+        frames.push(fr)
+    }
+
+    let step: f32 = if looped {
+        long / count.to_f32()
+    } else {
+        let denom = if count > 1u32 { (count - 1u32).to_f32() } else { 1.0f32 }
+        (there - 1u32).to_f32() / doc.fps / denom
+    }
+
+    let boxes = Vec.with_capacity<Option<BoundsRange>>(frames.len())
+    for i in 0u64..frames.len() {
+        let fr = frames[i]
+        let found_box: Option<BoundsRange> = .None
+        for mi in 0u64..run.moments.len() {
+            if run.moments[mi].frame == fr {
+                found_box = match run.moments[mi].whole {
+                    .Some(w) => .Some(w)
+                    .None => run.moments[mi].visible
+                }
+                break
+            }
+        }
+        boxes.push(found_box)
+    }
+
+    let lens = lens_around(boxes.view_of(), doc_spring(doc), doc.ground, looped, azimuth, elevation)?
+    let secs_raw = if ease > 1.0f32 { (there - 1u32).to_f32() / doc.fps / end } else { step * count.to_f32() }
+    let seconds = pe_math.f32_max(secs_raw, 1.0e-3f32 * count.to_f32())
+    .Some(Plan { frames: move frames, seconds, ease, looped, lens })
+}
+
+/// Tightens the lens around actual rendered pixel reaches and selects the best power-of-two atlas grid.
+@deterministic
+pub fn lens_film(plan: Plan, reach: [Option<[f32; 3]>]) -> Option<Film> {
+    let needs = Vec.with_capacity<Option<[f32; 3]>>(reach.len())
+    for i in 0u64..reach.len() {
+        match reach[i] {
+            .Some(r) => needs.push(.Some([r[0u64] * LENS_ROOM, r[1u64] * LENS_ROOM, r[2u64] * LENS_ROOM]))
+            .None => needs.push(.None)
+        }
+    }
+    let (_cost, fitted) = lens_fit(needs.view_of(), plan.looped)
+    let lens = Lens { at: plan.lens.at, radius: fitted.radius, aspect: fitted.aspect, foot: fitted.foot, zoom: fitted.zoom }
+    let count = plan.frames.len().to_u32()
+    let min_cells: u32 = std.u32.MAX
+    for gi in 0u64..14u64 {
+        let cells = LENS_GRIDS[gi][0u64] * LENS_GRIDS[gi][1u64]
+        if cells >= count && cells < min_cells {
+            min_cells = cells
+        }
+    }
+    if min_cells == std.u32.MAX { return .None }
+    let best_c: u32 = 0u32
+    let best_r: u32 = 0u32
+    let best_skew: f32 = 1.0e30f32
+    for gi in 0u64..14u64 {
+        let c = LENS_GRIDS[gi][0u64]
+        let r = LENS_GRIDS[gi][1u64]
+        if c * r == min_cells {
+            let skew = std.f32.abs(std.f32.ln(c.to_f32() / r.to_f32() / lens.aspect))
+            if skew < best_skew {
+                best_skew = skew
+                best_c = c
+                best_r = r
+            }
+        }
+    }
+    let frames = Vec.with_capacity<u32>(plan.frames.len())
+    for i in 0u64..plan.frames.len() { frames.push(plan.frames[i]) }
+    .Some(Film { columns: best_c, rows: best_r, frames: move frames, seconds: plan.seconds, ease: plan.ease, looped: plan.looped, lens })
+}

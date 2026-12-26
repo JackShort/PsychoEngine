@@ -1,0 +1,605 @@
+/// Humanoid ragdoll assembly (`Ragdoll.assemble` / `Ragdoll.install`) matching
+/// `crates/world/src/physics/ragdoll.rs` bit-for-bit.
+namespace world
+
+pub struct Bone {
+    pub name: str
+    pub parent: Option<u64>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub enum Region {
+    Pelvis
+    Spine
+    Chest
+    Head
+    UpperArm
+    Forearm
+    Hand
+    Thigh
+    Shin
+    Foot
+}
+
+priv fn str_ascii_alnum_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let lim = hb.len() - nb.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn str_starts_with(hay: str, pref: str) -> bool {
+    let hb: [u8] = hay
+    let pb: [u8] = pref
+    if pb.len() > hb.len() { return false }
+    for i in 0u64..pb.len() {
+        if hb[i] != pb[i] { return false }
+    }
+    true
+}
+
+priv fn str_ends_with(hay: str, suff: str) -> bool {
+    let hb: [u8] = hay
+    let sb: [u8] = suff
+    if sb.len() > hb.len() { return false }
+    let off = hb.len() - sb.len()
+    for i in 0u64..sb.len() {
+        if hb[off + i] != sb[i] { return false }
+    }
+    true
+}
+
+pub fn Region.of_name(name: str) -> Option<Region> {
+    let n = str_ascii_alnum_lower(name)
+    if str_contains(n, "thumb") || str_contains(n, "index") || str_contains(n, "middle")
+        || str_contains(n, "ring") || str_contains(n, "pinky") || str_contains(n, "finger")
+        || str_contains(n, "toe") || str_contains(n, "twist") || str_contains(n, "roll")
+        || str_contains(n, "pole") || str_contains(n, "eye") || str_contains(n, "jaw")
+        || str_contains(n, "shoulder") || str_contains(n, "clavicle") || str_contains(n, "collar")
+        || str_contains(n, "neck") || str_contains(n, "end")
+        || str_starts_with(n, "ik") || str_ends_with(n, "ik")
+    {
+        return .None
+    }
+    if str_contains(n, "head") { return .Some(.Head) }
+    if str_contains(n, "forearm") || str_contains(n, "lowerarm") || str_contains(n, "elbow") { return .Some(.Forearm) }
+    if str_contains(n, "arm") { return .Some(.UpperArm) }
+    if str_contains(n, "hand") || str_contains(n, "wrist") { return .Some(.Hand) }
+    if str_contains(n, "upleg") || str_contains(n, "thigh") || str_contains(n, "upperleg") { return .Some(.Thigh) }
+    if str_contains(n, "shin") || str_contains(n, "calf") || str_contains(n, "lowerleg")
+        || str_contains(n, "knee") || str_contains(n, "leg")
+    {
+        return .Some(.Shin)
+    }
+    if str_contains(n, "foot") || str_contains(n, "ankle") { return .Some(.Foot) }
+    if str_contains(n, "hips") || str_contains(n, "pelvis") { return .Some(.Pelvis) }
+    if str_contains(n, "spine") || str_contains(n, "chest") || str_contains(n, "torso")
+        || str_contains(n, "abdomen") || str_contains(n, "waist")
+    {
+        return .Some(.Spine)
+    }
+    .None
+}
+
+priv fn region_build(r: Region) -> (f64, f64, f64) {
+    match r {
+        .Pelvis => (0.14, 0.30, 0.45)
+        .Spine => (0.13, 0.28, 0.45)
+        .Chest => (0.20, 0.32, 0.6)
+        .Head => (0.08, 0.24, 0.5)
+        .UpperArm => (0.03, 0.11, 0.7)
+        .Forearm => (0.02, 0.09, 0.6)
+        .Hand => (0.015, 0.08, 0.4)
+        .Thigh => (0.10, 0.17, 1.0)
+        .Shin => (0.05, 0.12, 1.0)
+        .Foot => (0.015, 0.10, 0.5)
+    }
+}
+
+priv fn region_is_next(from: Region, cand: Region) -> bool {
+    match from {
+        .Pelvis => cand is .Spine || cand is .Chest || cand is .Head
+        .Spine => cand is .Chest || cand is .Head
+        .Chest => cand is .Head
+        .UpperArm => cand is .Forearm
+        .Forearm => cand is .Hand
+        .Thigh => cand is .Shin
+        .Shin => cand is .Foot
+        _ => false
+    }
+}
+
+pub struct RagdollOptions {
+    pub prefix: str
+    pub mass: f32
+    pub forward: Option<[f32; 3]>
+    pub layer: u32
+    pub mask: u32
+    pub group: u32
+    pub friction: f32
+    pub damping: f32
+}
+
+pub fn RagdollOptions.default() -> RagdollOptions {
+    RagdollOptions {
+        prefix: "ragdoll"
+        mass: 75.0f32
+        forward: .None
+        layer: 1u32
+        mask: 0xffffffffu32
+        group: 1u32
+        friction: 0.8f32
+        damping: 3.0f32
+    }
+}
+
+pub struct RagdollPart {
+    pub bone: u64
+    pub name: str
+    pub body_region: Region
+    pub id: str
+    pub parent: Option<u64>
+    pub joint: Option<u64>
+    pub body: Body
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub offset: [f32; 3]
+    pub joint_rotation: [f32; 4]
+    pub inertia: f32
+}
+
+pub struct Ragdoll {
+    pub parts: Vec<RagdollPart>
+    pub joints: Vec<Joint>
+    pub damping: f32
+}
+
+priv fn ragdoll_turn(q: pe_math.DQuat) -> [f32; 4] {
+    [zero_f32(q.x.to_f32()), zero_f32(q.y.to_f32()), zero_f32(q.z.to_f32()), zero_f32(q.w.to_f32())]
+}
+
+priv fn ragdoll_name_id(prefix: str, name: str) -> str {
+    let pb: [u8] = prefix
+    let nb: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(pb.len() + 1u64 + nb.len())
+    for i in 0u64..pb.len() { out.push_byte(pb[i]) }
+    out.push_byte(46u8) // '.'
+    for i in 0u64..nb.len() {
+        let c = nb[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || c == 95u8 || c == 45u8
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    out.into_str_lossy()
+}
+
+priv struct RagSegment {
+    pub start: pe_math.DVec3
+    pub dir: pe_math.DVec3
+    pub length: f64
+    pub radius: f64
+}
+
+priv fn ragdoll_check_next(
+    bones: [Bone],
+    chosen: [u64],
+    regions: [Option<Region>],
+    parents: [Option<u64>],
+    ci: u64,
+    target_reg: Region,
+) -> Option<pe_math.DVec3> {
+    let nc = chosen.len()
+    for k in 0u64..nc {
+        if regions[chosen[k]] is .Some(rk) {
+            if rk == target_reg {
+                if parents[k] is .Some(pk) {
+                    if pk == ci { return .Some(vec3_d(bones[chosen[k]].translation)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn rag_make_cone(
+    rot: pe_math.DQuat,
+    qp: pe_math.DQuat,
+    spring: Option<Spring>,
+    axis: pe_math.DVec3,
+    lean: pe_math.DVec3,
+    swing_v: f32,
+    twist_v: f32,
+) -> JointKind {
+    let axis_a = arr_f32(rot.conjugate().mul_vec3(axis))
+    let axis_b = arr_f32(qp.conjugate().mul_vec3(lean))
+    let rest = JointFrames.new(rot, qp, axis_a, axis_b).cone().twist.to_f32()
+    .ConeTwist {
+        axis_a, axis_b, swing: swing_v,
+        twist: .Some([rest - twist_v, rest + twist_v]),
+        spring, target: .None,
+    }
+}
+
+priv fn rag_make_hinge(
+    rot: pe_math.DQuat,
+    qp: pe_math.DQuat,
+    limb_dir: pe_math.DVec3,
+    seg_dir: pe_math.DVec3,
+    forward: pe_math.DVec3,
+    up: pe_math.DVec3,
+    spring: Option<Spring>,
+    bend: pe_math.DVec3,
+    low_v: f32,
+    high_v: f32,
+) -> JointKind {
+    let axis_opt: Option<pe_math.DVec3> = if limb_dir.dot(seg_dir) < 0.97 {
+        dvec3_try_normalize(limb_dir.cross(seg_dir))
+    } else {
+        .None
+    }
+    let axis = match axis_opt {
+        .Some(v) => v
+        .None => match dvec3_try_normalize(limb_dir.cross(bend)) {
+            .Some(v) => v
+            .None => forward.cross(up)
+        }
+    }
+    let axis_a = arr_f32(rot.conjugate().mul_vec3(axis))
+    let axis_b = arr_f32(qp.conjugate().mul_vec3(axis))
+    let rest_d = JointFrames.new(rot, qp, axis_a, axis_b).hinge()
+    let bent = angle_cos_sin(limb_dir.dot(seg_dir), limb_dir.cross(seg_dir).dot(axis))
+    let straight = (rest_d - bent).to_f32()
+    let rest = rest_d.to_f32()
+    let turn = pe_math.TAU_F32
+    let lo = pe_math.f32_min(straight + low_v, rest)
+    let hi = pe_math.f32_max(straight + high_v, rest)
+    let shift: f32 = if lo < -turn { turn } else if hi > turn { -turn } else { 0.0f32 }
+    let h_spring: Option<Spring> = match spring {
+        .Some(sp) => .Some(Spring { stiffness: sp.stiffness, damping: sp.damping, rest: rest, max_force: sp.max_force })
+        .None => .None
+    }
+    .Hinge {
+        axis_a, axis_b, motor_speed: 0.0f32, max_torque: 0.0f32,
+        limits: .Some([lo + shift, hi + shift]),
+        spring: h_spring,
+    }
+}
+
+priv fn rag_tilt_axis(ax: pe_math.DVec3, toward: pe_math.DVec3, ang: f64) -> pe_math.DVec3 {
+    let side = match dvec3_try_normalize(ax.cross(toward)) { .Some(v) => v, .None => pe_math.DVec3.unit_x() }
+    pe_math.DQuat.from_axis_angle(side, ang).mul_vec3(ax)
+}
+
+pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdoll, str> {
+    let nb = bones.len()
+    if nb == 0u64 { return .Err("empty skeleton") }
+    let regions = Vec.with_capacity<Option<Region>>(nb)
+    for i in 0u64..nb {
+        regions.push(Region.of_name(bones[i].name))
+    }
+    for i in 0u64..nb {
+        let up = bones[i].parent
+        while up is .Some(p) {
+            if regions[i] is .Some(ri) {
+                if !(ri is .Spine) {
+                    if Region.of_name(bones[p].name) is .Some(rp) {
+                        if rp == ri { regions[i] = .None }
+                    }
+                }
+            }
+            up = bones[p].parent
+        }
+    }
+    let spines = Vec.new<u64>()
+    let has_chest = false
+    for i in 0u64..nb {
+        if regions[i] is .Some(.Spine) { spines.push(i) }
+        if regions[i] is .Some(.Chest) { has_chest = true }
+    }
+    if spines.len() >= 2u64 {
+        for k in 1u64..(spines.len() - 1u64) { regions[spines[k]] = .None }
+        if !has_chest { regions[spines[spines.len() - 1u64]] = .Some(.Chest) }
+    } else if spines.len() == 1u64 && !has_chest {
+        regions[spines[0u64]] = .Some(.Chest)
+    }
+
+    let chosen = Vec.new<u64>()
+    for i in 0u64..nb {
+        if regions[i] is .Some(_) { chosen.push(i) }
+    }
+    let nc = chosen.len()
+    if nc == 0u64 { return .Err("no ragdoll bones") }
+
+    let parents = Vec.with_capacity<Option<u64>>(nc)
+    for ci in 0u64..nc {
+        let up = bones[chosen[ci]].parent
+        let found: Option<u64> = .None
+        while up is .Some(p) {
+            for cj in 0u64..nc {
+                if chosen[cj] == p { found = .Some(cj); break }
+            }
+            if found is .Some(_) { break }
+            up = bones[p].parent
+        }
+        parents.push(found)
+    }
+
+    let root_bone = chosen[0u64]
+    for ci in 0u64..nc {
+        if parents[ci] is .None { root_bone = chosen[ci]; break }
+    }
+    let head_bone: Option<u64> = .None
+    let foot_bone: Option<u64> = .None
+    let thigh_bone: Option<u64> = .None
+    for ci in 0u64..nc {
+        let b = chosen[ci]
+        if head_bone is .None && regions[b] is .Some(.Head) { head_bone = .Some(b) }
+        if foot_bone is .None && regions[b] is .Some(.Foot) { foot_bone = .Some(b) }
+        if thigh_bone is .None && regions[b] is .Some(.Thigh) { thigh_bone = .Some(b) }
+    }
+
+    let up = match head_bone {
+        .Some(hb) => match dvec3_try_normalize(vec3_d(bones[hb].translation).sub(vec3_d(bones[root_bone].translation))) {
+            .Some(v) => v
+            .None => pe_math.DVec3.unit_y()
+        }
+        .None => pe_math.DVec3.unit_y()
+    }
+    let forward = pe_math.DVec3.unit_z().neg()
+    let got_fwd = false
+    if options.forward is .Some(farr) {
+        let fv = vec3_d(farr)
+        if dvec3_try_normalize(fv.sub(up.scale(fv.dot(up)))) is .Some(v) {
+            forward = v
+            got_fwd = true
+        }
+    }
+    if !got_fwd {
+        if foot_bone is .Some(fb) {
+            for c in 0u64..nb {
+                if bones[c].parent is .Some(cp) {
+                    if cp == fb {
+                        let dv = vec3_d(bones[c].translation).sub(vec3_d(bones[fb].translation))
+                        if dvec3_try_normalize(dv.sub(up.scale(dv.dot(up)))) is .Some(v) {
+                            forward = v
+                            got_fwd = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !got_fwd {
+        let nz = pe_math.DVec3.unit_z().neg()
+        forward = match dvec3_try_normalize(nz.sub(up.scale(nz.dot(up)))) {
+            .Some(v) => v
+            .None => pe_math.DVec3.unit_x()
+        }
+    }
+
+    let unit_len: f64 = 0.0
+    if thigh_bone is .Some(tb) {
+        let thigh_part: u64 = 0u64
+        for ci in 0u64..nc { if chosen[ci] == tb { thigh_part = ci; break } }
+        for ci in 0u64..nc {
+            if regions[chosen[ci]] is .Some(.Shin) {
+                if parents[ci] is .Some(pp) {
+                    if pp == thigh_part {
+                        let l = vec3_d(bones[chosen[ci]].translation).sub(vec3_d(bones[tb].translation)).length()
+                        if l > 0.01 { unit_len = l }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if unit_len <= 0.01 {
+        let lo = vec3_d(bones[0u64].translation)
+        let hi = lo
+        for i in 1u64..nb {
+            let p = vec3_d(bones[i].translation)
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+        unit_len = pe_math.f64_max(dvec3_max_elem(hi.sub(lo)) * 0.25, 0.05)
+    }
+
+    let segments = Vec.with_capacity<RagSegment>(nc)
+    let shares = Vec.with_capacity<f64>(nc)
+    let total_share: f64 = 0.0
+    for ci in 0u64..nc {
+        let bone = chosen[ci]
+        let reg = match regions[bone] { .Some(r) => r, .None => Region.Spine }
+        let (sh, rad_f, tip_f) = region_build(reg)
+        shares.push(sh)
+        total_share += sh
+        let radius = rad_f * unit_len
+        let bp = vec3_d(bones[bone].translation)
+        let onward: Option<pe_math.DVec3> = .None
+        // Match region.next() priority order
+        let rv = regions.view_of()
+        let cv = chosen.view_of()
+        let pv = parents.view_of()
+        match reg {
+            .Pelvis => {
+                onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Spine)
+                if onward is .None { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Chest) }
+                if onward is .None { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Head) }
+            }
+            .Spine => {
+                onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Chest)
+                if onward is .None { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Head) }
+            }
+            .Chest => { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Head) }
+            .UpperArm => { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Forearm) }
+            .Forearm => { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Hand) }
+            .Thigh => { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Shin) }
+            .Shin => { onward = ragdoll_check_next(bones, cv, rv, pv, ci, .Foot) }
+            _ => {}
+        }
+        let fallback = match reg {
+            .Foot => forward
+            .Head => up
+            .Pelvis => up
+            .Spine => up
+            .Chest => up
+            _ => match parents[ci] {
+                .Some(p) => segments[p].dir
+                .None => up.neg()
+            }
+        }
+        let end = match onward {
+            .Some(v) => v
+            .None => {
+                let leaf_end: Option<pe_math.DVec3> = .None
+                for c in 0u64..nb {
+                    if bones[c].parent is .Some(cp) {
+                        if cp == bone {
+                            let cp_pos = vec3_d(bones[c].translation)
+                            let reach = cp_pos.sub(bp).length()
+                            if reach > 0.3 * tip_f * unit_len && reach < 1.5 * tip_f * unit_len {
+                                leaf_end = .Some(cp_pos)
+                            }
+                            break
+                        }
+                    }
+                }
+                match leaf_end {
+                    .Some(v) => v
+                    .None => bp.add(fallback.scale(tip_f * unit_len))
+                }
+            }
+        }
+        let span = end.sub(bp)
+        let length = pe_math.f64_max(span.length(), 2.0 * radius)
+        let dir = match dvec3_try_normalize(span) { .Some(v) => v, .None => fallback }
+        segments.push(RagSegment { start: bp, dir, length, radius })
+    }
+
+    let parts = Vec.with_capacity<RagdollPart>(nc)
+    let joints = Vec.new<Joint>()
+    for ci in 0u64..nc {
+        let bone = chosen[ci]
+        let reg = match regions[bone] { .Some(r) => r, .None => Region.Spine }
+        let seg = segments[ci]
+        let rot = dquat_from_rotation_arc(pe_math.DVec3.unit_y(), seg.dir)
+        let center = seg.start.add(seg.dir.scale(0.5 * seg.length))
+        let mass = options.mass.to_f64() * shares[ci] / total_share
+        let inertia = mass * (seg.length * seg.length / 3.0 + 0.5 * seg.radius * seg.radius)
+        let id = ragdoll_name_id(options.prefix, bones[bone].name)
+        let body = Body.default()
+        body.shape = .Capsule {
+            radius: seg.radius.to_f32()
+            half_height: pe_math.f64_max(0.5 * seg.length - seg.radius, 0.0).to_f32()
+        }
+        body.mass = mass.to_f32()
+        body.layer = options.layer
+        body.mask = options.mask
+        body.group = options.group
+        body.friction = options.friction
+        body.angular_damping = 0.05f32
+
+        let joint_idx: Option<u64> = .None
+        if parents[ci] is .Some(p) {
+            let parent_id = parts[p].id.clone()
+            let qp = quat_d(parts[p].rotation)
+            let pp = vec3_d(parts[p].translation)
+            let limb = segments[p]
+            let spring: Option<Spring> = if options.damping > 0.0f32 {
+                .Some(Spring {
+                    stiffness: 0.0f32
+                    damping: (options.damping.to_f64() * inertia).to_f32()
+                    rest: 0.0f32
+                    max_force: 0.0f32
+                })
+            } else {
+                .None
+            }
+            let kind: JointKind = match reg {
+                .Shin => rag_make_hinge(rot, qp, limb.dir, seg.dir, forward, up, spring, forward.neg(), -0.05f32, 2.4f32)
+                .Forearm => rag_make_hinge(rot, qp, limb.dir, seg.dir, forward, up, spring, forward, -0.05f32, 2.5f32)
+                .Thigh => rag_make_cone(rot, qp, spring, seg.dir, rag_tilt_axis(seg.dir, forward, 0.6), 1.0f32, 0.5f32)
+                .UpperArm => rag_make_cone(rot, qp, spring, seg.dir, rag_tilt_axis(seg.dir, forward, 0.3), 1.5f32, 0.9f32)
+                .Head => rag_make_cone(rot, qp, spring, seg.dir, seg.dir, 0.6f32, 0.7f32)
+                .Hand => rag_make_cone(rot, qp, spring, seg.dir, seg.dir, 0.8f32, 0.3f32)
+                .Foot => rag_make_cone(rot, qp, spring, seg.dir, seg.dir, 0.5f32, 0.2f32)
+                _ => rag_make_cone(rot, qp, spring, seg.dir, seg.dir, 0.35f32, 0.3f32)
+            }
+            joint_idx = .Some(joints.len())
+            let j_id = std.bytes.Bytes.with_capacity(id.len() + 6u64)
+            j_id.push_str(id)
+            j_id.push_str(".joint")
+            joints.push(Joint {
+                id: .Some(j_id.into_str_lossy())
+                a: id.clone()
+                b: parent_id
+                anchor_a: arr_f32(rot.conjugate().mul_vec3(seg.start.sub(center)))
+                anchor_b: arr_f32(qp.conjugate().mul_vec3(seg.start.sub(pp)))
+                kind: kind
+                contacts: false
+                enabled: true
+                break_force: .None
+                break_torque: .None
+            })
+        }
+
+        parts.push(RagdollPart {
+            bone: bone
+            name: bones[bone].name.clone()
+            body_region: reg
+            id: id
+            parent: parents[ci]
+            joint: joint_idx
+            body: move body
+            translation: arr_f32(center)
+            rotation: ragdoll_turn(rot)
+            offset: arr_f32(rot.conjugate().mul_vec3(seg.start.sub(center)))
+            joint_rotation: ragdoll_turn(rot.conjugate().mul_quat(quat_d(bones[bone].rotation)))
+            inertia: inertia.to_f32()
+        })
+    }
+    .Ok(Ragdoll { parts: move parts, joints: move joints, damping: options.damping })
+}
+
+pub fn Ragdoll.install(doll: Ragdoll, mut w: Physics, translation: [f32; 3], rotation: [f32; 4], enabled: bool) -> Result<(), str> {
+    let p = vec3_d(translation)
+    let q = quat_d(rotation)
+    for i in 0u64..doll.parts.len() {
+        let part = doll.parts[i]
+        let b = part.body.clone_body()
+        b.enabled = enabled
+        let at = arr_f32(p.add(q.mul_vec3(vec3_d(part.translation))))
+        let rot = ragdoll_turn(q.mul_quat(quat_d(part.rotation)).normalize())
+        w.insert(part.id, b, at, rot)?
+    }
+    for i in 0u64..doll.joints.len() {
+        let _ = w.add_joint(doll.joints[i].clone_joint())?
+    }
+    .Ok(())
+}

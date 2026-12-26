@@ -1,0 +1,217 @@
+/// Exact compact RFC 8259 JSON builder (`JsonBuf`) preserving Rust `serde_json::to_vec`
+/// field order, escaping, and `f32`/`f64` shortest-exact formatting (`pe_codec.fmt_f32_shortest`).
+/// Re-exports `pe_codec.TypedJson` for opaque plugin state serialization.
+namespace world
+
+pub struct JsonBuf {
+    pub bytes: std.bytes.Bytes
+}
+
+pub fn JsonBuf.with_capacity(cap: u64) -> JsonBuf {
+    JsonBuf { bytes: std.bytes.Bytes.with_capacity(cap) }
+}
+
+@inline pub fn JsonBuf.push_raw(mut jb: JsonBuf, s: str) { jb.bytes.push_str(s) }
+@inline pub fn JsonBuf.push_byte(mut jb: JsonBuf, b: u8) { jb.bytes.push_byte(b) }
+@inline pub fn JsonBuf.push_bool(mut jb: JsonBuf, v: bool) { jb.bytes.push_str(if v { "true" } else { "false" }) }
+@inline pub fn JsonBuf.push_u64(mut jb: JsonBuf, v: u64) { jb.bytes.push_u64(v) }
+@inline pub fn JsonBuf.push_u32(mut jb: JsonBuf, v: u32) { jb.bytes.push_u64(v.to_u64()) }
+@inline pub fn JsonBuf.push_u16(mut jb: JsonBuf, v: u16) { jb.bytes.push_u64(v.to_u64()) }
+@inline pub fn JsonBuf.push_u8(mut jb: JsonBuf, v: u8) { jb.bytes.push_u64(v.to_u64()) }
+@inline pub fn JsonBuf.push_i64(mut jb: JsonBuf, v: i64) { jb.bytes.push_i64(v) }
+
+pub fn JsonBuf.push_str(mut jb: JsonBuf, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut jb.bytes, s, opt)
+}
+
+pub fn JsonBuf.push_key(mut jb: JsonBuf, k: str) {
+    jb.push_str(k)
+    jb.bytes.push_byte(58u8) // ':'
+}
+
+/// Re-formats a shortest-exact decimal string from `pe_codec.fmt_f32_shortest` /
+/// `fmt_f64_shortest` to match `serde_json 1.0.157` (`zmij 1.0.23`) fixed/scientific
+/// exponent boundaries (`-6..=12` for `f32`, `-5..=15` for `f64`) byte-for-byte.
+priv fn push_serde_shortest(mut bytes: std.bytes.Bytes, s: str, min_fixed: i64, max_fixed: i64) {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 0u64 { return }
+    // Fast path: check if scientific ('e'/'E') is present OR large fixed integer (> max_fixed + 1 digits).
+    let has_e = false
+    for i in 0u64..n {
+        if raw[i] == 101u8 || raw[i] == 69u8 { has_e = true; break }
+    }
+    if !has_e && n <= (max_fixed + 4i64).to_u64() {
+        bytes.push_str(s)
+        return
+    }
+    let pos: u64 = 0u64
+    let neg = raw[0u64] == 45u8
+    if neg { pos = 1u64 }
+
+    let digs: [u8; 32] = [0u8; 32]
+    let nd: u64 = 0u64
+    let seen_dot = false
+    let seen_nz = false
+    let int_digits: i64 = 0i64
+    let lead_zeros_after_dot: i64 = 0i64
+    let exp_val: i64 = 0i64
+
+    while pos < n {
+        let c = raw[pos]
+        pos += 1u64
+        if c == 46u8 {
+            seen_dot = true
+            continue
+        }
+        if c == 101u8 || c == 69u8 {
+            let esign: i64 = 1i64
+            if pos < n && raw[pos] == 45u8 { esign = -1i64; pos += 1u64 }
+            else if pos < n && raw[pos] == 43u8 { pos += 1u64 }
+            let ev: i64 = 0i64
+            while pos < n {
+                ev = ev * 10i64 + (raw[pos] - 48u8).to_i64()
+                pos += 1u64
+            }
+            exp_val = esign * ev
+            break
+        }
+        if c >= 48u8 && c <= 57u8 {
+            if !seen_nz {
+                if c == 48u8 {
+                    if seen_dot { lead_zeros_after_dot += 1i64 }
+                } else {
+                    seen_nz = true
+                    digs[nd] = c
+                    nd += 1u64
+                    if !seen_dot { int_digits += 1i64 }
+                }
+            } else {
+                if nd < 32u64 {
+                    digs[nd] = c
+                    nd += 1u64
+                }
+                if !seen_dot { int_digits += 1i64 }
+            }
+        }
+    }
+    if nd == 0u64 {
+        if neg { bytes.push_str("-0.0") } else { bytes.push_str("0.0") }
+        return
+    }
+    while nd > 1u64 && digs[nd - 1u64] == 48u8 {
+        nd -= 1u64
+    }
+    let dec_exp: i64 = if int_digits > 0i64 {
+        exp_val + int_digits - 1i64
+    } else {
+        exp_val - lead_zeros_after_dot - 1i64
+    }
+
+    if neg { bytes.push_byte(45u8) }
+    if dec_exp >= min_fixed && dec_exp <= max_fixed {
+        if (nd.to_i64() - 1i64) <= dec_exp {
+            for i in 0u64..nd { bytes.push_byte(digs[i]) }
+            let extra = (dec_exp + 1i64 - nd.to_i64()).to_u64()
+            for _ in 0u64..extra { bytes.push_byte(48u8) }
+            bytes.push_str(".0")
+        } else if dec_exp >= 0i64 {
+            let split = (dec_exp + 1i64).to_u64()
+            for i in 0u64..split { bytes.push_byte(digs[i]) }
+            bytes.push_byte(46u8)
+            for i in split..nd { bytes.push_byte(digs[i]) }
+        } else {
+            bytes.push_str("0.")
+            let zs = (-dec_exp - 1i64).to_u64()
+            for _ in 0u64..zs { bytes.push_byte(48u8) }
+            for i in 0u64..nd { bytes.push_byte(digs[i]) }
+        }
+    } else {
+        bytes.push_byte(digs[0u64])
+        if nd > 1u64 {
+            bytes.push_byte(46u8)
+            for i in 1u64..nd { bytes.push_byte(digs[i]) }
+        }
+        bytes.push_byte(101u8) // 'e'
+        if dec_exp < 0i64 {
+            bytes.push_byte(45u8)
+            bytes.push_u64((-dec_exp).to_u64())
+        } else {
+            bytes.push_u64(dec_exp.to_u64())
+        }
+    }
+}
+
+pub fn JsonBuf.push_f32(mut jb: JsonBuf, x: f32) {
+    if !std.f32.is_finite(x) {
+        jb.bytes.push_str("null")
+    } else {
+        push_serde_shortest(mut jb.bytes, pe_codec.fmt_f32_shortest(x), -6i64, 12i64)
+    }
+}
+
+pub fn JsonBuf.push_f64(mut jb: JsonBuf, x: f64) {
+    if !std.f64.is_finite(x) {
+        jb.bytes.push_str("null")
+    } else {
+        push_serde_shortest(mut jb.bytes, pe_codec.fmt_f64_shortest(x), -5i64, 15i64)
+    }
+}
+
+pub fn JsonBuf.push_f32_2(mut jb: JsonBuf, a: [f32; 2]) {
+    jb.bytes.push_byte(91u8)
+    jb.push_f32(a[0u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_f32(a[1u64])
+    jb.bytes.push_byte(93u8)
+}
+
+pub fn JsonBuf.push_f32_3(mut jb: JsonBuf, a: [f32; 3]) {
+    jb.bytes.push_byte(91u8)
+    jb.push_f32(a[0u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_f32(a[1u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_f32(a[2u64])
+    jb.bytes.push_byte(93u8)
+}
+
+pub fn JsonBuf.push_f32_4(mut jb: JsonBuf, a: [f32; 4]) {
+    jb.bytes.push_byte(91u8)
+    jb.push_f32(a[0u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_f32(a[1u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_f32(a[2u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_f32(a[3u64])
+    jb.bytes.push_byte(93u8)
+}
+
+pub fn JsonBuf.push_f32_6(mut jb: JsonBuf, a: [f32; 6]) {
+    jb.bytes.push_byte(91u8)
+    for i in 0u64..6u64 {
+        if i > 0u64 { jb.bytes.push_byte(44u8) }
+        jb.push_f32(a[i])
+    }
+    jb.bytes.push_byte(93u8)
+}
+
+pub fn JsonBuf.push_u16_3(mut jb: JsonBuf, a: [u16; 3]) {
+    jb.bytes.push_byte(91u8)
+    jb.push_u16(a[0u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_u16(a[1u64])
+    jb.bytes.push_byte(44u8)
+    jb.push_u16(a[2u64])
+    jb.bytes.push_byte(93u8)
+}
+
+pub fn JsonBuf.into_str(jb: JsonBuf) -> str {
+    std.text.from_utf8_lossy(jb.bytes.view_of())
+}
+
+pub fn JsonBuf.blake3_hex(jb: JsonBuf) -> str {
+    pe_codec.digest(jb.bytes.view_of())
+}

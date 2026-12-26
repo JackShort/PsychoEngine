@@ -8,6 +8,8 @@ export function installLiveEdit(config = {}) {
     'fog', 'emission', 'localRadiance', 'airVisibility',
     'depth', 'velocity', 'ids', 'materialIds', 'wireframe', 'cost',
   ]
+  // As many as the renderer can mark at once.
+  const MOST = 256
   const OVERLAYS = ['bounds', 'colliders', 'navigation', 'skeleton', 'joints', 'shadowCasters']
 
   const audioContexts = new Set()
@@ -72,6 +74,8 @@ export function installLiveEdit(config = {}) {
   }
 
   const held = new Set()
+  // Where the hand holds objects that the project still has elsewhere.
+  let inHand = []
 
   const emit = () => {
     for (const fn of listeners) {
@@ -153,6 +157,17 @@ export function installLiveEdit(config = {}) {
     })
   }
 
+  /** What stands where in the revision that is being drawn. `ids` get full rows for a selection. */
+  function requestScene(ids = [], entities = true) {
+    if (!workerRef) return Promise.resolve(null)
+    const id = ++pickSeq
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { pendingPicks.delete(id); resolve(null) }, 30000)
+      pendingPicks.set(id, result => { clearTimeout(timer); resolve(result) })
+      workerRef.postMessage({ op: 'liveScene', id, ids, entities })
+    })
+  }
+
   function applySelectPick(result, shift) {
     if (!result?.hit || !result.tag) {
       if (!shift) {
@@ -178,7 +193,7 @@ export function installLiveEdit(config = {}) {
     if (shift) {
       const idx = state.selection.findIndex(x => key(x) === key(item))
       if (idx >= 0) state.selection.splice(idx, 1)
-      else if (state.selection.length < 64) state.selection.push(item)
+      else if (state.selection.length < MOST) state.selection.push(item)
     } else {
       state.selection = [item]
     }
@@ -227,6 +242,15 @@ export function installLiveEdit(config = {}) {
   }
 
   function frameSelection() {
+    const around = globalThis.__studioAround?.()
+    if (around) {
+      const dir = norm(sub(state.camera.eye, state.camera.target))
+      state.camera.target = scale(add(around.lo, around.hi), 0.5)
+      state.camera.eye = add(state.camera.target, scale(dir, Math.max(2.5, len(sub(around.hi, around.lo)) * 1.2)))
+      syncYawPitchFromCamera()
+      emit()
+      return true
+    }
     const pts = state.selection.map(s => s.worldPos).filter(p => Array.isArray(p) && p.length === 3)
     if (pts.length) {
       const center = [0, 0, 0]
@@ -302,6 +326,7 @@ export function installLiveEdit(config = {}) {
     }
     return {
       paused: state.paused,
+      ...(state.paused && inHand.length ? { held: inHand } : {}),
       shadowAttribution: true,
       freezeShadowAttribution: freezeShadows,
       ...(reqSnap ? { requestShadowSnapshot: true } : {}),
@@ -367,7 +392,15 @@ export function installLiveEdit(config = {}) {
       return
     }
     if (!state.paused) return
-    if (isTextInput(e)) return
+    // The panels keep the keys that move between their controls, press them and
+    // write in them. The game must not see those, or it takes Tab for itself.
+    const ownPanel = isStudioEvent(e)
+    if (isTextInput(e)) {
+      if (ownPanel) e.stopImmediatePropagation()
+      if (ownPanel && globalThis.__studioFieldKey?.(e, e.composedPath()[0])) e.preventDefault()
+      return
+    }
+    if (e.code === 'Tab' || (ownPanel && ['Enter', 'Space'].includes(e.code))) { e.stopImmediatePropagation(); return }
     if (e.metaKey || e.ctrlKey) {
       if (e.code === 'KeyZ') {
         e.preventDefault()
@@ -378,18 +411,22 @@ export function installLiveEdit(config = {}) {
         e.preventDefault()
         e.stopImmediatePropagation()
         globalThis.__studioRedo?.()
+      } else if (globalThis.__studioHandKey?.(e)) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
       }
       return
     }
     e.preventDefault()
     e.stopImmediatePropagation()
+    if (e.code === 'Escape' && pointerDown?.framing) { pointerDown = null; globalThis.__studioFrame?.hide(); return }
+    if (globalThis.__studioHandKey?.(e)) return
     if (e.code === 'BracketRight') { cycleMode(1); return }
     if (e.code === 'BracketLeft') { cycleMode(-1); return }
     if (e.code === 'KeyF') { frameSelection(); return }
+    if (e.code === 'KeyK') { globalThis.__studioBake?.(); return }
     if (e.code === 'KeyI') { state.isolate = !state.isolate; emit(); return }
     if (e.code === 'KeyX') { state.xray = !state.xray; emit(); return }
-    if (e.code === 'KeyG') { state.gizmoMode = 'translate'; emit(); return }
-    if (e.code === 'KeyR') { state.gizmoMode = 'rotate'; emit(); return }
     if (e.code === 'KeyH') { state.historyOpen = !state.historyOpen; emit(); return }
     if (e.code === 'Digit1') { setMode('presented'); return }
     if (e.code === 'Escape') { state.selection = []; emit(); return }
@@ -399,6 +436,7 @@ export function installLiveEdit(config = {}) {
   window.addEventListener('keyup', e => {
     if (!state.paused) return
     held.delete(e.code)
+    if (isStudioEvent(e) && (isTextInput(e) || ['Enter', 'Space'].includes(e.code))) { e.stopImmediatePropagation(); return }
     if (!isTextInput(e)) {
       e.preventDefault()
       e.stopImmediatePropagation()
@@ -433,6 +471,14 @@ export function installLiveEdit(config = {}) {
     if (globalThis.__studioDragGizmo?.(e)) {
       e.preventDefault()
       e.stopImmediatePropagation()
+      return
+    }
+    // Pulling over the picture opens a frame around the objects to choose.
+    if (pointerDown && globalThis.__studioFrame && (pointerDown.framing || Math.hypot(e.clientX - pointerDown.x, e.clientY - pointerDown.y) > 6)) {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      pointerDown.framing = true
+      globalThis.__studioFrame.show(pointerDown, { x: e.clientX, y: e.clientY })
       return
     }
     if (looking && lastMouse) {
@@ -485,6 +531,12 @@ export function installLiveEdit(config = {}) {
     if (e.button === 0 && pointerDown) {
       const start = pointerDown
       pointerDown = null
+      if (start.framing) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        globalThis.__studioFrame?.take(start, { x: e.clientX, y: e.clientY }, start.shift || e.shiftKey)
+        return
+      }
       if (isStudioEvent(e)) return
       e.preventDefault()
       e.stopImmediatePropagation()
@@ -518,7 +570,7 @@ export function installLiveEdit(config = {}) {
       workerRef = w
       w.addEventListener('message', e => {
         const d = e.data
-        if (d?.type === 'livePickResult') {
+        if (d?.type === 'livePickResult' || d?.type === 'liveSceneResult') {
           const cb = pendingPicks.get(d.id)
           if (cb) { pendingPicks.delete(d.id); cb(d.result) }
           return
@@ -542,6 +594,20 @@ export function installLiveEdit(config = {}) {
     },
     framePayload,
     state: snapshot,
+    /** Parts of the state for callers that ask on every frame. Not to be written to. */
+    view: () => state,
+    /** Draw these objects at other places than the project says, until it is called again: `[{id,translation,rotation,scale}]`. */
+    hold: poses => { inHand = poses },
+    matrix: () => lastMatrix,
+    canvas: getCanvas,
+    selected: () => state.selection.map(s => s.entity).filter(Boolean),
+    requestScene,
+    /** New rows for objects that are chosen already. Those that were asked for and have none are gone. */
+    refreshSelection(items, asked) {
+      const rows = new Map(items.map(i => [i.entity, i])), gone = new Set(asked.filter(id => !rows.has(id)))
+      state.selection = state.selection.filter(s => !gone.has(s.entity)).map(s => s.entity ? { ...s, ...rows.get(s.entity) } : s)
+      emit()
+    },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
     toggle: setPaused,
     setMode,
@@ -625,7 +691,7 @@ export function installLiveEdit(config = {}) {
         }
         const idx = next.findIndex(x => key(x) === key(item))
         if (idx >= 0) next[idx] = item
-        else if (next.length < 64) next.push(item)
+        else if (next.length < MOST) next.push(item)
       }
       state.selection = next
       emit()

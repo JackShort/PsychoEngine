@@ -1,0 +1,558 @@
+/// Shared video-clip and 48 kHz stereo PCM WAV encoding/validation utilities + real MP4
+/// assembly pipeline (`ffmpeg` / `swiftc` `clip/mp4.swift`) matching `crates/engine/src/clip.rs`.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// 48 kHz Stereo 16-bit PCM WAV Encoder, Linear Resampler & Validator
+// ---------------------------------------------------------------------------
+
+priv fn clip_push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 255u16).to_u8())
+    buf.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn clip_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 255u32).to_u8())
+    buf.push(((v >> 8u32) & 255u32).to_u8())
+    buf.push(((v >> 16u32) & 255u32).to_u8())
+    buf.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn clip_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24u32) & 255u32).to_u8())
+    buf.push(((v >> 16u32) & 255u32).to_u8())
+    buf.push(((v >> 8u32) & 255u32).to_u8())
+    buf.push((v & 255u32).to_u8())
+}
+
+priv fn clip_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn f32_to_pcm16(v: f32) -> i16 {
+    let scaled = v.to_f64() * 32768.0
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    let clamped = if rounded < -32768.0 { -32768.0 } else if rounded > 32767.0 { 32767.0 } else { rounded }
+    clamped.to_i32().to_i16()
+}
+
+/// Encodes stereo `f32` PCM frames as a canonical 48 kHz 16-bit LE stereo RIFF/WAVE payload.
+pub fn encode_wav_48k_stereo(pcm: [[f32; 2]]) -> Result<Vec<u8>, EngineFault> {
+    let data_bytes_u64 = pcm.len() * 4u64
+    if data_bytes_u64 > 0xFFFF_FF00u64 {
+        return .Err(EngineFault.new("invalid_request", "WAV PCM payload exceeds 4 GiB RIFF limit"))
+    }
+    let data_len = data_bytes_u64.to_u32()
+    let out = Vec.with_capacity<u8>(44u64 + data_bytes_u64)
+    out.push_bytes(b"RIFF")
+    clip_push_u32_le(mut out, data_len + 36u32)
+    out.push_bytes(b"WAVEfmt ")
+    clip_push_u32_le(mut out, 16u32)
+    clip_push_u16_le(mut out, 1u16)
+    clip_push_u16_le(mut out, 2u16)
+    clip_push_u32_le(mut out, 48000u32)
+    clip_push_u32_le(mut out, 192000u32)
+    clip_push_u16_le(mut out, 4u16)
+    clip_push_u16_le(mut out, 16u16)
+    out.push_bytes(b"data")
+    clip_push_u32_le(mut out, data_len)
+
+    for i in 0u64..pcm.len() {
+        let pair = pcm[i]
+        let l = f32_to_pcm16(pair[0u64]).to_u16()
+        let r = f32_to_pcm16(pair[1u64]).to_u16()
+        clip_push_u16_le(mut out, l)
+        clip_push_u16_le(mut out, r)
+    }
+    .Ok(move out)
+}
+
+/// Resamples interleaved stereo `f32` audio from `source_rate` to 48 kHz stereo PCM WAV.
+pub fn resample_stereo_wav(
+    interleaved_f32: [f32],
+    source_rate: u32,
+    target_frames: u64,
+) -> Result<Vec<u8>, EngineFault> {
+    if source_rate < 8000u32 || source_rate > 192000u32 {
+        return .Err(EngineFault.new("invalid_request", "unsupported audio sample rate ${source_rate}"))
+    }
+    if target_frames == 0u64 || target_frames > 48000u64 * 600u64 {
+        return .Err(EngineFault.new("invalid_request", "invalid target audio sample count"))
+    }
+    if (interleaved_f32.len() & 1u64) != 0u64 {
+        return .Err(EngineFault.new("invalid_request", "interleaved stereo audio must have even sample count"))
+    }
+    let src_frames = interleaved_f32.len() / 2u64
+    let pcm = Vec.with_capacity<[f32; 2]>(target_frames)
+    for i in 0u64..target_frames {
+        if src_frames == 0u64 {
+            pcm.push([0.0f32, 0.0f32])
+            continue
+        }
+        if source_rate == 48000u32 {
+            if i < src_frames {
+                let l = interleaved_f32[i * 2u64]
+                let r = interleaved_f32[i * 2u64 + 1u64]
+                if !std.f32.is_finite(l) || !std.f32.is_finite(r) {
+                    return .Err(EngineFault.new("invalid_request", "non-finite audio sample"))
+                }
+                pcm.push([l, r])
+            } else {
+                pcm.push([0.0f32, 0.0f32])
+            }
+        } else {
+            let ratio = source_rate.to_f64() / 48000.0
+            let pos = i.to_f64() * ratio
+            let idx = pos.to_u64()
+            if idx >= src_frames {
+                pcm.push([0.0f32, 0.0f32])
+            } else {
+                let last = src_frames - 1u64
+                let next = if idx + 1u64 < last { idx + 1u64 } else { last }
+                let frac = (pos - idx.to_f64()).to_f32()
+                let al = interleaved_f32[idx * 2u64]
+                let ar = interleaved_f32[idx * 2u64 + 1u64]
+                let bl = interleaved_f32[next * 2u64]
+                let br = interleaved_f32[next * 2u64 + 1u64]
+                if !std.f32.is_finite(al) || !std.f32.is_finite(ar) || !std.f32.is_finite(bl) || !std.f32.is_finite(br) {
+                    return .Err(EngineFault.new("invalid_request", "non-finite audio sample"))
+                }
+                pcm.push([al + (bl - al) * frac, ar + (br - ar) * frac])
+            }
+        }
+    }
+    encode_wav_48k_stereo(pcm.view_of())
+}
+
+/// Validates a 48 kHz 16-bit stereo RIFF/WAVE header and exact sample length.
+pub fn validate_wav_48k_stereo(bytes: [u8], samples: u64) -> Result<(), EngineFault> {
+    if bytes.len() != 44u64 + samples * 4u64 {
+        return .Err(EngineFault.new("invalid_wav", "wrong PCM sample count"))
+    }
+    let empty_pcm: [[f32; 2]; 0] = []
+    let expected = encode_wav_48k_stereo(empty_pcm)?
+    for i in 0u64..4u64 {
+        if bytes[i] != expected[i] {
+            return .Err(EngineFault.new("invalid_wav", "bad RIFF header"))
+        }
+    }
+    for i in 8u64..40u64 {
+        if bytes[i] != expected[i] {
+            return .Err(EngineFault.new("invalid_wav", "bad 48 kHz stereo PCM WAV header"))
+        }
+    }
+    let riff_size = clip_read_u32_le(bytes, 4u64).to_u64()
+    let data_size = clip_read_u32_le(bytes, 40u64).to_u64()
+    if riff_size != 36u64 + samples * 4u64 || data_size != samples * 4u64 {
+        return .Err(EngineFault.new("invalid_wav", "bad WAV chunk size"))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Venom Spec-Compliant RGBA PNG Encoder (Uncompressed Zlib RFC 1950)
+// ---------------------------------------------------------------------------
+
+priv fn png_crc32(chunk_type: [u8], data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for i in 0u64..chunk_type.len() {
+        crc = crc ^ chunk_type[i].to_u32()
+        for _ in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn png_push_chunk(mut out: Vec<u8>, chunk_type: [u8], data: [u8]) {
+    clip_push_u32_be(mut out, data.len().to_u32())
+    out.push_bytes(chunk_type)
+    out.push_bytes(data)
+    clip_push_u32_be(mut out, png_crc32(chunk_type, data))
+}
+
+/// Encodes `RgbaImage` as a valid, deterministic 8-bit RGBA PNG readable by `ffmpeg` and `AVFoundation`.
+pub fn encode_rgba_png(img: RgbaImage) -> Result<Vec<u8>, EngineFault> {
+    if img.width == 0u32 || img.height == 0u32 {
+        return .Err(EngineFault.new("invalid_image", "PNG image dimensions must be positive"))
+    }
+    let expected = img.width.to_u64() * img.height.to_u64() * 4u64
+    if img.rgba.len() != expected {
+        return .Err(EngineFault.new("invalid_image", "PNG RGBA buffer length mismatch"))
+    }
+
+    // Build raw filtered scanlines (filter type 0 = None per row)
+    let row_bytes = img.width.to_u64() * 4u64
+    let raw = Vec.with_capacity<u8>((row_bytes + 1u64) * img.height.to_u64())
+    for y in 0u32..img.height {
+        raw.push(0u8)
+        let row_start = y.to_u64() * row_bytes
+        raw.push_bytes(img.rgba.view_of()[row_start..(row_start + row_bytes)])
+    }
+
+    // Wrap raw scanlines in RFC 1950 zlib stream with uncompressed deflate stored blocks (max 65535 B each)
+    let z = Vec.with_capacity<u8>(raw.len() + 64u64)
+    z.push(0x78u8) // CMF: deflate, 32K window
+    z.push(0x01u8) // FLG: no dict, check bits (0x7801 % 31 == 0)
+
+    let pos: u64 = 0u64
+    let n = raw.len()
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    while pos < n {
+        let rem = n - pos
+        let blk = if rem > 65535u64 { 65535u64 } else { rem }
+        let is_final = pos + blk >= n
+        z.push(if is_final { 1u8 } else { 0u8 })
+        let len16 = blk.to_u16()
+        let nlen16 = len16 ^ 0xFFFFu16
+        clip_push_u16_le(mut z, len16)
+        clip_push_u16_le(mut z, nlen16)
+        let slice = raw.view_of()[pos..(pos + blk)]
+        z.push_bytes(slice)
+        for i in 0u64..slice.len() {
+            a = (a + slice[i].to_u32()) % 65521u32
+            b = (b + a) % 65521u32
+        }
+        pos += blk
+    }
+    let adler32 = (b << 16u32) | a
+    clip_push_u32_be(mut z, adler32)
+
+    let out = Vec.with_capacity<u8>(z.len() + 128u64)
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    clip_push_u32_be(mut ihdr, img.width)
+    clip_push_u32_be(mut ihdr, img.height)
+    ihdr.push(8u8) // bit depth
+    ihdr.push(6u8) // RGBA
+    ihdr.push(0u8) // compression
+    ihdr.push(0u8) // filter
+    ihdr.push(0u8) // interlace
+    png_push_chunk(mut out, b"IHDR", ihdr.view_of())
+    png_push_chunk(mut out, b"IDAT", z.view_of())
+    let empty_end: [u8; 0] = []
+    png_push_chunk(mut out, b"IEND", empty_end)
+    .Ok(move out)
+}
+
+/// Formats a 6-digit zero-padded frame filename (`000001.png`, matching `clip/mp4.swift` and `ffmpeg %06d.png`).
+pub fn clip_frame_filename(index: u32) -> str {
+    let s = "${index}"
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    if b.len() < 6u64 {
+        for _ in 0u64..(6u64 - b.len()) { out.push_byte(48u8) }
+    }
+    out.push_str(s)
+    out.push_str(".png")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Real MP4 Clip Assembly (`ffmpeg` + optional `swiftc` `clip/mp4.swift`)
+// ---------------------------------------------------------------------------
+
+pub struct ClipEncodeOptions {
+    pub frames_dir: str
+    pub wav_path: Option<str>
+    pub output_mp4: str
+    pub fps: u32
+    pub width: u32
+    pub height: u32
+    pub frame_count: u32
+    pub start_index: u32
+    pub prefer_swift: bool
+    pub swift_adapter_path: Option<str>
+}
+
+pub struct ClipEncodeResult {
+    pub encoder: str
+    pub output_mp4: str
+    pub bytes: u64
+    pub frames: u32
+    pub fps: u32
+    pub has_audio: bool
+    pub blake3: str
+    pub sha256: str
+}
+
+pub fn ClipEncodeResult.to_json(r: ClipEncodeResult) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"ok\":true,\"encoder\":")
+    jb.push_str(r.encoder)
+    jb.push_raw(",\"output\":")
+    jb.push_str(r.output_mp4)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(r.bytes)
+    jb.push_raw(",\"frames\":")
+    jb.push_u64(r.frames.to_u64())
+    jb.push_raw(",\"fps\":")
+    jb.push_u64(r.fps.to_u64())
+    jb.push_raw(",\"hasAudio\":")
+    jb.push_bool(r.has_audio)
+    jb.push_raw(",\"blake3\":")
+    jb.push_str(r.blake3)
+    jb.push_raw(",\"sha256\":")
+    jb.push_str(r.sha256)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn discover_ffmpeg_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let env_keys: [str; 2] = ["ENGINE_FFMPEG", "PE_FFMPEG_BIN"]
+    for k in 0u64..2u64 {
+        if std.sys.Env.var(env_keys[k]) is .Some(custom) {
+            if custom.len() > 0u64 && (std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }) {
+                return .Some(custom)
+            }
+        }
+    }
+    let preferred: [str; 3] = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
+            return .Some(preferred[i].clone())
+        }
+    }
+    std.sys.which("ffmpeg", std.sys.WhichMode.AllowScripts)
+}
+
+pub fn discover_ffprobe_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_FFPROBE") is .Some(custom) {
+        if custom.len() > 0u64 && (std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }) {
+            return .Some(custom)
+        }
+    }
+    let preferred: [str; 3] = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
+            return .Some(preferred[i].clone())
+        }
+    }
+    std.sys.which("ffprobe", std.sys.WhichMode.AllowScripts)
+}
+
+pub fn discover_swiftc_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let preferred: [str; 2] = ["/usr/bin/swiftc", "/opt/homebrew/bin/swiftc"]
+    for i in 0u64..2u64 {
+        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
+            return .Some(preferred[i].clone())
+        }
+    }
+    std.sys.which("swiftc", std.sys.WhichMode.AllowScripts)
+}
+
+/// Verifies an encoded `.mp4` starts with a valid ISO BMFF `ftyp` box and returns its digests.
+pub fn verify_mp4_artifact(path: str) -> Result<(u64, str, str), EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "encoded MP4 missing at '${path}'"))
+    }
+    let v = raw.view_of()
+    if v.len() < 32u64 || v[4u64] != 102u8 || v[5u64] != 116u8 || v[6u64] != 121u8 || v[7u64] != 112u8 {
+        return .Err(EngineFault.new("clip_invalid", "encoded MP4 at '${path}' lacks valid ISO BMFF ftyp header"))
+    }
+    .Ok((v.len(), pe_codec.digest(v), pe_codec.sha256(v)))
+}
+
+priv fn encode_mp4_with_ffmpeg(
+    ffmpeg_bin: str,
+    opts: ClipEncodeOptions,
+) -> Result<ClipEncodeResult, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    if rsplit_once_byte(opts.output_mp4, 47u8) is .Some((par, _)) {
+        if (try std.sys.Fs.make_dir_all(par)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating MP4 parent dir '${par}'"))
+        }
+    }
+    let cmd = std.sys.command(ffmpeg_bin)
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-framerate")
+    std.sys.arg(mut cmd, "${opts.fps}")
+    std.sys.arg(mut cmd, "-start_number")
+    std.sys.arg(mut cmd, "${opts.start_index}")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "${opts.frames_dir}/%06d.png")
+    let has_audio = opts.wav_path is .Some(_)
+    if opts.wav_path is .Some(wp) {
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, wp)
+    }
+    std.sys.arg(mut cmd, "-c:v")
+    std.sys.arg(mut cmd, "libx264")
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "yuv420p")
+    std.sys.arg(mut cmd, "-movflags")
+    std.sys.arg(mut cmd, "+faststart")
+    if has_audio {
+        std.sys.arg(mut cmd, "-c:a")
+        std.sys.arg(mut cmd, "aac")
+        std.sys.arg(mut cmd, "-b:a")
+        std.sys.arg(mut cmd, "192k")
+        std.sys.arg(mut cmd, "-shortest")
+    }
+    std.sys.arg(mut cmd, opts.output_mp4)
+    std.sys.timeout(mut cmd, 120_000_000_000u64)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_spawn", "failed to invoke ffmpeg at '${ffmpeg_bin}'"))
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                let detail = out.stderr.trim()
+                return .Err(EngineFault.new("clip_encode_failed", if detail.len() > 0u64 { detail } else { "ffmpeg exited with code ${code}" }))
+            }
+        }
+        _ => return .Err(EngineFault.new("clip_encode_failed", "ffmpeg terminated abnormally"))
+    }
+
+    let (bytes, b3, s256) = verify_mp4_artifact(opts.output_mp4)?
+    .Ok(ClipEncodeResult {
+        encoder: "ffmpeg"
+        output_mp4: opts.output_mp4.clone()
+        bytes
+        frames: opts.frame_count
+        fps: opts.fps
+        has_audio
+        blake3: b3
+        sha256: s256
+    })
+}
+
+priv fn encode_mp4_with_swiftc(
+    swiftc_bin: str,
+    swift_src: str,
+    opts: ClipEncodeOptions,
+) -> Result<ClipEncodeResult, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    let work_dir = "${opts.frames_dir}/.swift-mp4-work"
+    if (try std.sys.Fs.make_dir_all(work_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating swift work dir '${work_dir}'"))
+    }
+    let bin_path = "${work_dir}/mp4_adapter"
+    if !(std.sys.Fs.exists(bin_path) catch { std.sys.IoError { .. } => false }) {
+        let comp = std.sys.command(swiftc_bin)
+        std.sys.arg(mut comp, "-O")
+        std.sys.arg(mut comp, swift_src)
+        std.sys.arg(mut comp, "-o")
+        std.sys.arg(mut comp, bin_path)
+        std.sys.timeout(mut comp, 120_000_000_000u64)
+        let cout = std.sys.Process.run_status(comp) catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("clip_spawn", "failed invoking swiftc"))
+        }
+        if !(cout.status is std.sys.Exit.Code { code: 0u8 }) {
+            return .Err(EngineFault.new("clip_swiftc_failed", cout.stderr.trim()))
+        }
+    }
+
+    let has_audio = opts.wav_path is .Some(_)
+    let samples: u64 = if has_audio {
+        match opts.wav_path {
+            .Some(wp) => {
+                let raw_wav = std.sys.Fs.read(wp) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+                if raw_wav.len() >= 44u64 { (raw_wav.len() - 44u64) / 4u64 } else { 0u64 }
+            }
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    let settings_json = "{\"frames\":${opts.frame_count},\"start\":${opts.start_index},\"width\":${opts.width},\"height\":${opts.height},\"fps\":[${opts.fps},1],\"audio\":${if has_audio { "true" } else { "false" }},\"samples\":${samples}}"
+
+    let run_cmd = std.sys.command(bin_path)
+    std.sys.in_dir(mut run_cmd, work_dir)
+    std.sys.arg(mut run_cmd, opts.frames_dir)
+    if opts.wav_path is .Some(wp) {
+        std.sys.arg(mut run_cmd, wp)
+    }
+    std.sys.timeout(mut run_cmd, 120_000_000_000u64)
+
+    let child = std.sys.spawn_stdin(run_cmd) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_spawn", "failed spawning swift mp4 adapter"))
+    }
+    let sb: [u8] = settings_json
+    if (try child.write_all(sb)).is_err() {
+        child.abort()
+        return .Err(EngineFault.new("clip_io", "failed writing settings to swift mp4 adapter"))
+    }
+    let rout = child.close() catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_io", "failed waiting for swift mp4 adapter"))
+    }
+    if !(rout.status is std.sys.Exit.Code { code: 0u8 }) {
+        return .Err(EngineFault.new("clip_encode_failed", rout.stderr.trim()))
+    }
+
+    let delivered = "${work_dir}/delivery.mp4"
+    let mp4_bytes = std.sys.Fs.read(delivered) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "swift adapter did not emit delivery.mp4"))
+    }
+    if rsplit_once_byte(opts.output_mp4, 47u8) is .Some((par, _)) {
+        let _ = try std.sys.Fs.make_dir_all(par)
+    }
+    if (try std.sys.Fs.write(opts.output_mp4, mp4_bytes)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing '${opts.output_mp4}'"))
+    }
+
+    let (bytes, b3, s256) = verify_mp4_artifact(opts.output_mp4)?
+    .Ok(ClipEncodeResult {
+        encoder: "avfoundation-swift"
+        output_mp4: opts.output_mp4.clone()
+        bytes
+        frames: opts.frame_count
+        fps: opts.fps
+        has_audio
+        blake3: b3
+        sha256: s256
+    })
+}
+
+/// Assembles an H.264 MP4 clip from rendered `%06d.png` frames (plus optional 48 kHz WAV audio)
+/// using real `ffmpeg` (default) or macOS AVFoundation (`swiftc` + `clip/mp4.swift`).
+pub fn encode_clip_mp4(opts: ClipEncodeOptions) -> Result<ClipEncodeResult, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if opts.fps == 0u32 || opts.fps > 120u32 {
+        return .Err(EngineFault.new("invalid_request", "clip fps must be in 1..120"))
+    }
+    if opts.frame_count == 0u32 {
+        return .Err(EngineFault.new("invalid_request", "clip frame_count must be positive"))
+    }
+    if opts.prefer_swift {
+        if discover_swiftc_bin() is .Some(sc) {
+            if opts.swift_adapter_path is .Some(src) {
+                if (std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }) {
+                    return encode_mp4_with_swiftc(sc, src, opts)
+                }
+            }
+        }
+    }
+    if discover_ffmpeg_bin() is .Some(ff) {
+        return encode_mp4_with_ffmpeg(ff, opts)
+    }
+    if discover_swiftc_bin() is .Some(sc) {
+        if opts.swift_adapter_path is .Some(src) {
+            if (std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }) {
+                return encode_mp4_with_swiftc(sc, src, opts)
+            }
+        }
+    }
+    .Err(EngineFault.new("missing_encoder", "neither ffmpeg nor swiftc mp4 adapter is available"))
+}

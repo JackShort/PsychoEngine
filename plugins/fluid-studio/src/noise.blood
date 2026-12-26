@@ -1,0 +1,191 @@
+/// Periodic divergence-free 3D curl-noise tile (Bridson, Hourihan & Nordenstam 2007)
+/// and periodic 3D Worley cauliflower bump tile (Worley 1996).
+/// 1:1 port of `plugins/fluid-studio/src/gpu/noise.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const NOISE_EDGE: u64 = 64u64
+pub const NOISE_WHIRL: u64 = 8u64
+pub const BUMP_FINE: u64 = 128u64
+pub const BUMP_CELLS: u64 = 8u64
+pub const BUMP_MIDDLE: f32 = 0.7255f32
+
+@overflow(wrap)
+@deterministic
+@inline
+priv fn noise_hash(x_in: u32) -> u32 {
+    let x = x_in
+    x = x ^ (x >> 16u32)
+    x = x * 0x7feb_352du32
+    x = x ^ (x >> 15u32)
+    x = x * 0x846c_a68bu32
+    x ^ (x >> 16u32)
+}
+
+@deterministic
+@inline
+priv fn bspline4(t: f32) -> [f32; 4] {
+    let a = 1.0f32 - t
+    let b = t * t
+    let c = b * t
+    [
+        (a * a * a) / 6.0f32,
+        (3.0f32 * c - 6.0f32 * b + 4.0f32) / 6.0f32,
+        (-3.0f32 * c + 3.0f32 * b + 3.0f32 * t + 1.0f32) / 6.0f32,
+        c / 6.0f32,
+    ]
+}
+
+@deterministic
+priv fn potential_grid(seed: u32, edge: u64, whirl: u64) -> Vec<f32> {
+    let n = edge / whirl
+    let knots = Vec.with_capacity<f32>(n * n * n)
+    for kz in 0u64..n {
+        for ky in 0u64..n {
+            for kx in 0u64..n {
+                let id = (kx + n * (ky + n * kz)).to_u32() + 1u32
+                let h = noise_hash(seed ^ noise_hash(id))
+                knots.push((h.to_f32() / 4_294_967_295.0f32) * 2.0f32 - 1.0f32)
+            }
+        }
+    }
+    let out = Vec.with_capacity<f32>(edge * edge * edge)
+    for z in 0u64..edge {
+        let wz = bspline4((z % whirl).to_f32() / whirl.to_f32())
+        let bz = z / whirl
+        for y in 0u64..edge {
+            let wy = bspline4((y % whirl).to_f32() / whirl.to_f32())
+            let by = y / whirl
+            for x in 0u64..edge {
+                let wx = bspline4((x % whirl).to_f32() / whirl.to_f32())
+                let bx = x / whirl
+                let sum: f32 = 0.0f32
+                for k in 0u64..4u64 {
+                    let kz = (bz + k) % n
+                    for j in 0u64..4u64 {
+                        let ky = (by + j) % n
+                        let wyz = wy[j] * wz[k]
+                        for i in 0u64..4u64 {
+                            let kx = (bx + i) % n
+                            sum += wx[i] * wyz * knots[kx + n * (ky + n * kz)]
+                        }
+                    }
+                }
+                out.push(sum)
+            }
+        }
+    }
+    out
+}
+
+/// Builds a periodic `edge³` divergence-free curl-noise tile (`xyz` = RMS-1 curl, `w` = RMS-1 plain noise),
+/// matching `plugins/fluid-studio/src/gpu/noise.rs::tile` bit-for-bit when `edge = 64, whirl = 8`.
+@overflow(wrap)
+@deterministic
+pub fn curl_noise_tile_sized(seed: u32, edge: u64, whirl: u64) -> Vec<[f32; 4]> {
+    let p0 = potential_grid(noise_hash(seed * 4u32 + 7u32), edge, whirl)
+    let p1 = potential_grid(noise_hash(seed * 4u32 + 8u32), edge, whirl)
+    let p2 = potential_grid(noise_hash(seed * 4u32 + 9u32), edge, whirl)
+    let p3 = potential_grid(noise_hash(seed * 4u32 + 10u32), edge, whirl)
+
+    let total = edge * edge * edge
+    let out = Vec.with_capacity<[f32; 4]>(total)
+    let turn_sq: f64 = 0.0
+    let plain_sq: f64 = 0.0
+    for z in 0u64..edge {
+        let zp = (z + 1u64) % edge
+        let zm = (z + edge - 1u64) % edge
+        for y in 0u64..edge {
+            let yp = (y + 1u64) % edge
+            let ym = (y + edge - 1u64) % edge
+            for x in 0u64..edge {
+                let xp = (x + 1u64) % edge
+                let xm = (x + edge - 1u64) % edge
+                let idx = x + edge * (y + edge * z)
+                let dx_p1 = p1[xp + edge * (y + edge * z)] - p1[xm + edge * (y + edge * z)]
+                let dx_p2 = p2[xp + edge * (y + edge * z)] - p2[xm + edge * (y + edge * z)]
+                let dy_p0 = p0[x + edge * (yp + edge * z)] - p0[x + edge * (ym + edge * z)]
+                let dy_p2 = p2[x + edge * (yp + edge * z)] - p2[x + edge * (ym + edge * z)]
+                let dz_p0 = p0[x + edge * (y + edge * zp)] - p0[x + edge * (y + edge * zm)]
+                let dz_p1 = p1[x + edge * (y + edge * zp)] - p1[x + edge * (y + edge * zm)]
+                let cx = dy_p2 - dz_p1
+                let cy = dz_p0 - dx_p2
+                let cz = dx_p1 - dy_p0
+                let w = p3[idx]
+                turn_sq += (cx * cx + cy * cy + cz * cz).to_f64()
+                plain_sq += (w * w).to_f64()
+                out.push([cx, cy, cz, w])
+            }
+        }
+    }
+    let inv_t = 1.0f32 / std.f64.sqrt(turn_sq / total.to_f64()).to_f32()
+    let inv_p = 1.0f32 / std.f64.sqrt(plain_sq / total.to_f64()).to_f32()
+    for i in 0u64..total {
+        let v = out[i]
+        out[i] = [v[0u64] * inv_t, v[1u64] * inv_t, v[2u64] * inv_t, v[3u64] * inv_p]
+    }
+    out
+}
+
+@deterministic
+pub fn curl_noise_tile(seed: u32) -> Vec<[f32; 4]> {
+    curl_noise_tile_sized(seed, NOISE_EDGE, NOISE_WHIRL)
+}
+
+/// Builds a periodic 3D Worley cauliflower bump tile (`fine³`), matching `noise.rs::bumps` 1:1.
+@deterministic
+pub fn worley_bumps_sized(fine: u64) -> Vec<f32> {
+    let n: i32 = BUMP_CELLS.to_i32()
+    let side = (n + 2i32).to_u64()
+    let middles = Vec.with_capacity<[f32; 3]>(side * side * side)
+    for kz in 0i32..(n + 2i32) {
+        let cz = kz - 1i32
+        let mz = ((cz % n) + n) % n
+        for ky in 0i32..(n + 2i32) {
+            let cy = ky - 1i32
+            let my = ((cy % n) + n) % n
+            for kx in 0i32..(n + 2i32) {
+                let cx = kx - 1i32
+                let mx = ((cx % n) + n) % n
+                let id = (mx + 8i32 * (my + 8i32 * mz)).to_u32()
+                let rx = noise_hash(noise_hash(id + 1u32) ^ 11u32).to_f32() / 4_294_967_295.0f32
+                let ry = noise_hash(noise_hash(id + 1u32) ^ 12u32).to_f32() / 4_294_967_295.0f32
+                let rz = noise_hash(noise_hash(id + 1u32) ^ 13u32).to_f32() / 4_294_967_295.0f32
+                middles.push([cx.to_f32() + rx, cy.to_f32() + ry, cz.to_f32() + rz])
+            }
+        }
+    }
+    let scale = BUMP_CELLS.to_f32() / fine.to_f32()
+    let out = Vec.with_capacity<f32>(fine * fine * fine)
+    for z in 0u64..fine {
+        let pz = (z.to_f32() + 0.5f32) * scale
+        let cz = std.f32.floor(pz).to_i32()
+        for y in 0u64..fine {
+            let py = (y.to_f32() + 0.5f32) * scale
+            let cy = std.f32.floor(py).to_i32()
+            for x in 0u64..fine {
+                let px = (x.to_f32() + 0.5f32) * scale
+                let cx = std.f32.floor(px).to_i32()
+                let near: f32 = 1.0e38f32
+                for dz in 0i32..3i32 {
+                    for dy in 0i32..3i32 {
+                        for dx in 0i32..3i32 {
+                            let qx = (cx + dx).to_u64()
+                            let qy = (cy + dy).to_u64()
+                            let qz = (cz + dz).to_u64()
+                            let m = middles[qx + side * (qy + side * qz)]
+                            let d0 = px - m[0u64]
+                            let d1 = py - m[1u64]
+                            let d2 = pz - m[2u64]
+                            let d2sum = d0 * d0 + d1 * d1 + d2 * d2
+                            if d2sum < near { near = d2sum }
+                        }
+                    }
+                }
+                let val = 1.0f32 - near / 1.1f32
+                out.push(if val > 0.0f32 { val } else { 0.0f32 })
+            }
+        }
+    }
+    out
+}

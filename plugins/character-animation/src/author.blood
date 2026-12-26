@@ -1,0 +1,275 @@
+/// Authoring plugin (`AnimationAuthorPlugin: pe_plugin.AuthorPlugin`) implementing all 9
+/// `animation.*` commands (`describe`, `create`, `edit`, `validate`, `compile`, `probe`,
+/// `configure`, `clear`, `config`), registering all 25 `character-animation.*` component
+/// schemas via Venom v2 `@component` (`std.Component.component_schema_json<T>()`), and
+/// enforcing `Grant` permissions (`Stage`, `Read`).
+/// 1:1 port of `plugins/character-animation/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+pub const EXPECTED_ANIM_COMMANDS: [str; 9] = [
+    "animation.describe",
+    "animation.create",
+    "animation.edit",
+    "animation.validate",
+    "animation.compile",
+    "animation.probe",
+    "animation.configure",
+    "animation.clear",
+    "animation.config",
+]
+
+@derive(Copy, Eq, Show)
+pub struct AnimationAuthorPlugin {}
+
+pub fn animation_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(9u64)
+    out.push(pe_plugin.CommandDef {
+        name: "animation.describe"
+        domain: "animation"
+        grant: .None
+        effect: .Read
+        signature: ""
+        result: "ok:boolean id version:integer methods:object presets:object documents:object"
+        summary: "Show editable rig, speech, motion and attention recipes, limits, units, presets and preview calls."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.create"
+        domain: "animation"
+        grant: .None
+        effect: .Read
+        signature: "preset? source?:object id? patch?:object"
+        result: "ok:boolean report:object files:object sourceSha256"
+        summary: "Create and validate a rig, speech, motion, or attention source document from a preset (guide, limb, dialogue, cycles, attention) or custom source."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.edit"
+        domain: "animation"
+        grant: .None
+        effect: .Read
+        signature: "source?:object files?:object expectedSha256? patch?:object replace?:array"
+        result: "ok:boolean report:object files:object sourceSha256"
+        summary: "Merge an object patch or replace selected paths in a character-animation recipe and revalidate atomically."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.validate"
+        domain: "animation"
+        grant: .None
+        effect: .Read
+        signature: "source?:object files?:object samples?:object"
+        result: "ok:boolean report:object files:object sourceSha256"
+        summary: "Validate a rig, speech, motion, or attention source document without emitting cooked entities."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.compile"
+        domain: "animation"
+        grant: .None
+        effect: .Read
+        signature: "source?:object files?:object samples?:object"
+        result: "ok:boolean report:object files:object sourceSha256"
+        summary: "Compile a rig, speech, motion, or attention source into native Rig, Utterance/SpeechPage, Library/MotionPage/ContactIndex entities or preview request."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.probe"
+        domain: "animation"
+        grant: .None
+        effect: .Read
+        signature: "source?:object files?:object effector? target?:array time?:number velocity?:array facing?:array"
+        result: "ok:boolean report:object files:object sourceSha256"
+        summary: "Build a deterministic smoke-probe test case for a rig effector, speech timestamp, motion intent, or attention budget."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.configure"
+        domain: "animation"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base level? value:object"
+        result: "revision details:object"
+        summary: "Set game.pluginConfigs['character-animation'] ({enabled?, publishPoses?, writePresentation?, maxActors?, sampleRateHz?, profiles?})."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.clear"
+        domain: "animation"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base level?"
+        result: "revision details:object"
+        summary: "Remove game.pluginConfigs['character-animation'] so pe-animation becomes dormant for this project."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "animation.config"
+        domain: "animation"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level?"
+        result: "revision configured:boolean active:boolean config:object components:object limits:object"
+        summary: "Inspect authored game.pluginConfigs['character-animation'], attached entity component counts, and plugin limits."
+    })
+    out
+}
+
+/// Execute any of the 6 cooker commands (`describe`, `create`, `edit`, `validate`, `compile`, `probe`).
+pub fn run_cook_command(method: str, args_json: str) -> str fails { AnimError } {
+    let parsed = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+        std.json.Bad { .. } => fail anim_err("animation.${method} expects a JSON object of arguments")
+    }
+    let files = pe_codec.SortedMap.new<str>()
+    let clean_keys = std.buf.new<str>()
+    let clean_vals = std.buf.new<std.json.Value>()
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "files" {
+                    let .Object { keys: fk, values: fv } = v else {
+                        fail anim_err("animation cooker args.files must be an object")
+                    }
+                    for j in 0u64..fk.len() {
+                        let fstr = match fv[j] {
+                            .Str { value } => value.clone()
+                            _ => cook_canonical_json(fv[j])?
+                        }
+                        let _ = files.insert(fk[j].clone(), move fstr)
+                    }
+                } else if cook_is_motion_input(k) {
+                    let fstr = match v {
+                        .Str { value } => value.clone()
+                        _ => cook_canonical_json(v)?
+                    }
+                    let _ = files.insert(k.clone(), move fstr)
+                } else {
+                    clean_keys.push(k.clone())
+                    clean_vals.push(v.clone())
+                }
+            }
+        }
+        .Null => {}
+        _ => fail anim_err("animation.${method} expects a JSON object of arguments")
+    }
+    let clean_json = cook_canonical_json(std.json.Value.Object { keys: move clean_keys, values: move clean_vals })?
+    let reply = cook_handle(method, clean_json, files)?
+    if method == "describe" { return reply.report_json }
+
+    let fb = std.bytes.Bytes.with_capacity(256u64)
+    fb.push_byte(123u8)
+    for i in 0u64..reply.products.len() {
+        if i > 0u64 { fb.push_byte(44u8) }
+        fb.push_str("${json_esc(reply.products[i].id)}:${reply.products[i].data}")
+    }
+    fb.push_byte(125u8)
+    let files_json = std.text.from_utf8_lossy(fb.view_of())
+    let rep_val = std.json.Value.parse(reply.report_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let sha_json = match json_get(rep_val, "sourceSha256") {
+        .Some(.Str { value }) => json_esc(value)
+        _ => "null"
+    }
+    "{\"ok\":true,\"report\":${reply.report_json},\"files\":${files_json},\"sourceSha256\":${sha_json}}"
+}
+
+priv fn register_schema_entry(
+    mut reg: pe_plugin.SchemaRegistry,
+    name: str,
+    summary: str,
+    schema_json: str,
+) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.SchemaDef {
+        name: name.clone()
+        plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+        summary: summary.clone()
+        schema_json: schema_json.clone()
+    })?
+}
+
+impl pe_plugin.AuthorPlugin for AnimationAuthorPlugin {
+    fn id(_p: AnimationAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: AnimationAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = animation_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone(), domain: d.domain.clone(), grant: d.grant, effect: d.effect,
+                signature: d.signature.clone(), result: d.result.clone(), summary: d.summary.clone(),
+            })?
+        }
+    }
+
+    fn register_schemas(_p: AnimationAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        register_schema_entry(mut reg, "character-animation.MotionBank", "Shared looping motion bank storing trajectory and limb landmarks.", std.Component.component_schema_json<MotionBankMeta>())?
+        register_schema_entry(mut reg, "character-animation.Performer", "Motion-matched character performer with reach targets, face expression, and speech.", std.Component.component_schema_json<PerformerMeta>())?
+        register_schema_entry(mut reg, "character-animation.Rig", "Fitted character solve skeleton with 2-link IK chains, limits, digits, springs, and colliders.", std.Component.component_schema_json<RigMeta>())?
+        register_schema_entry(mut reg, "character-animation.Posture", "Per-character full-body IK, foot contact planting, digit curl, and secondary spring posture.", std.Component.component_schema_json<PostureMeta>())?
+        register_schema_entry(mut reg, "character-animation.ContactIndex", "Per-page common contact mask lower bound for coarse motion-matching page shortlisting.", std.Component.component_schema_json<ContactIndexMeta>())?
+        register_schema_entry(mut reg, "character-animation.MotionPage", "Page of fitted trajectory and landmark pose features.", std.Component.component_schema_json<MotionPageMeta>())?
+        register_schema_entry(mut reg, "character-animation.Library", "Shared motion-matching directory indexing MotionPage entities.", std.Component.component_schema_json<LibraryMeta>())?
+        register_schema_entry(mut reg, "character-animation.Mover", "Motion-matching actor binding a Library, search intent, cost weights, and active clip clock.", std.Component.component_schema_json<MoverMeta>())?
+        register_schema_entry(mut reg, "character-animation.MotionDetails", "C1 landmark inertialization history, offsets, alternatives, and cost diagnostics for a Mover.", std.Component.component_schema_json<MotionDetailsMeta>())?
+        register_schema_entry(mut reg, "character-animation.Warp", "Bounded displacement and heading warp over an explicit tick window without teleporting.", std.Component.component_schema_json<WarpMeta>())?
+        register_schema_entry(mut reg, "character-animation.AttentionPlan", "Spatial attention budget scheduler with hysteresis, radius, reserved slots, and linked pairs.", std.Component.component_schema_json<AttentionPlanMeta>())?
+        register_schema_entry(mut reg, "character-animation.Attention", "Individual damped yaw/pitch gaze layer with angular limits, cadence, and marker capture.", std.Component.component_schema_json<AttentionMeta>())?
+        register_schema_entry(mut reg, "character-animation.AttentionStyle", "Shared gaze joint placement, limits, response, and target referenced by AttentionMembers.", std.Component.component_schema_json<AttentionStyleMeta>())?
+        register_schema_entry(mut reg, "character-animation.AttentionMember", "Shared-style gaze participant referencing an AttentionStyle with per-actor cadence.", std.Component.component_schema_json<AttentionMemberMeta>())?
+        register_schema_entry(mut reg, "character-animation.Follower", "Lightweight crowd avatar sharing a leader Mover trajectory with phase offset.", std.Component.component_schema_json<FollowerMeta>())?
+        register_schema_entry(mut reg, "character-animation.Ensemble", "Synchronized multi-participant choreography timeline with locks, offsets, and markers.", std.Component.component_schema_json<EnsembleMeta>())?
+        register_schema_entry(mut reg, "character-animation.Role", "Synchronized ensemble participant storing anchor goal, lock weight, markers, and contacts.", std.Component.component_schema_json<RoleMeta>())?
+        register_schema_entry(mut reg, "character-animation.Puppet", "Active ragdoll/physical-reaction controller coordinating dynamic Drive bodies and get-up recovery.", std.Component.component_schema_json<PuppetMeta>())?
+        register_schema_entry(mut reg, "character-animation.Drive", "Dynamic rigid-body PD drive, velocity handoff, and angular cone reaction for a Puppet.", std.Component.component_schema_json<DriveMeta>())?
+        register_schema_entry(mut reg, "character-animation.SpeechPage", "Page of mouth visemes, cues, confidence, and brow/head gestures.", std.Component.component_schema_json<SpeechPageMeta>())?
+        register_schema_entry(mut reg, "character-animation.Utterance", "Paged speech track directory indexing SpeechPage entities.", std.Component.component_schema_json<UtteranceMeta>())?
+        register_schema_entry(mut reg, "character-animation.Dialogue", "Source-time speech playback, gaze, blinks, expression, and 4-channel direct facial overrides.", std.Component.component_schema_json<DialogueMeta>())?
+        register_schema_entry(mut reg, "character-animation.PoseInput", "Pinned bone pose sampling, Posture base feed, joint control weights, and post-solve capture.", std.Component.component_schema_json<PoseInputMeta>())?
+        register_schema_entry(mut reg, "character-animation.Attachments", "Moving socket bone propagation into Posture effector sockets or Role mount anchors.", std.Component.component_schema_json<AttachmentsMeta>())?
+        register_schema_entry(mut reg, "character-animation.Adaptation", "Bounded stride, heading, and slope adaptation mapping Mover landmarks to Posture effectors.", std.Component.component_schema_json<AdaptationMeta>())?
+    }
+
+    fn execute_command(
+        _p: AnimationAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        if cmd == "animation.describe" || cmd == "animation.create" || cmd == "animation.edit"
+            || cmd == "animation.validate" || cmd == "animation.compile" || cmd == "animation.probe"
+        {
+            let b: [u8] = cmd
+            let sub = std.text.from_utf8_lossy(b[10u64..b.len()])
+            return run_cook_command(sub, args_json) catch {
+                AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        let parsed = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON arguments" }
+        }
+        if cmd == "animation.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(val) = json_get(parsed, "value") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "animation.configure requires value: object" }
+            }
+            let cfg = AnimationConfig.from_json_value(val) catch {
+                AnimError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let serialized = cfg.to_json_str()
+            let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), move serialized)
+            return "{\"op\":\"animation.configure\",\"revision\":\"${ctx.revision}\",\"enabled\":${if cfg.enabled { "true" } else { "false" }},\"publishPoses\":${if cfg.publish_poses { "true" } else { "false" }},\"writePresentation\":${if cfg.write_presentation { "true" } else { "false" }},\"maxActors\":${cfg.max_actors},\"sampleRateHz\":${cfg.sample_rate_hz}}"
+        }
+        if cmd == "animation.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            if ctx.plugin_configs.remove(PLUGIN_ID).is_none() {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "no configured character-animation plugin to clear" }
+            }
+            return "{\"op\":\"animation.clear\",\"revision\":\"${ctx.revision}\",\"cleared\":true}"
+        }
+        if cmd == "animation.config" {
+            ctx.require_grant(.Read, cmd)?
+            let cfg_opt: Option<str> = if ctx.plugin_configs.get_view(PLUGIN_ID) is .Some(s) { .Some(s.to_owned()) } else { .None }
+            let configured = cfg_opt.is_some()
+            let active = anim_is_active_json(clone_opt_str(cfg_opt))
+            let cfg_json = match cfg_opt { .Some(s) => s, .None => "null" }
+            return "{\"revision\":\"${ctx.revision}\",\"plugin\":\"${PLUGIN_ID}\",\"configured\":${if configured { "true" } else { "false" }},\"active\":${if active { "true" } else { "false" }},\"config\":${cfg_json},\"limits\":{\"rigJoints\":${MAX_RIG_JOINTS},\"rigChains\":${MAX_RIG_CHAINS},\"libraryPages\":${MAX_LIBRARY_PAGES},\"utteranceFrames\":${MAX_UTTERANCE_FRAMES},\"attentionSlots\":${MAX_ATTENTION_SLOTS},\"ensembleParticipants\":${MAX_ENSEMBLE_PARTICIPANTS},\"puppetBodies\":${MAX_PUPPET_BODIES},\"motionBankSamples\":${MAX_BANK_SAMPLES},\"cookDocumentBytes\":${COOK_MAX_DOC},\"cookSamplesBytes\":${COOK_MAX_SAMPLES}},\"clockHz\":${HZ}}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}

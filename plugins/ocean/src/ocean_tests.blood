@@ -1,0 +1,993 @@
+/// Comprehensive test suite for `pe-ocean`:
+/// 1. Exact Rust `f51dca77f` differential parity vectors (waves, shelf, trail, hydro, hydrology)
+/// 2. Full port of `plugins/ocean/src/tests.rs` (including `f51dca77f` multi-shore & lifted-caps tests)
+/// 3. Compile-time & runtime WGSL layout lockstep for all 14 GPU structs against `plugins/ocean/shaders/*.wgsl`
+/// 4. `RenderPlugin` lazy allocation, `PreCompute` + `Water` command stream encoding, resize & scroll
+/// 5. Venom `@world_coord`, `@component`, `@state`, `SimPool` multi-thread determinism & `pkg/verify` PBT
+namespace pe_ocean
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    approx(a[0u64], b[0u64], tol) && approx(a[1u64], b[1u64], tol) && approx(a[2u64], b[2u64], tol)
+}
+
+priv fn cube_part(offset_x: f32, half: f32) -> ConvexPart {
+    let vs: Vec<[f32; 3]> = [
+        [-half + offset_x, -half, -half],
+        [half + offset_x, -half, -half],
+        [half + offset_x, half, -half],
+        [-half + offset_x, half, -half],
+        [-half + offset_x, -half, half],
+        [half + offset_x, -half, half],
+        [half + offset_x, half, half],
+        [-half + offset_x, half, half],
+    ]
+    let ts: Vec<[u32; 3]> = [
+        [0u32, 2u32, 1u32], [0u32, 3u32, 2u32],
+        [4u32, 5u32, 6u32], [4u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32], [0u32, 5u32, 4u32],
+        [2u32, 3u32, 7u32], [2u32, 7u32, 6u32],
+        [1u32, 2u32, 6u32], [1u32, 6u32, 5u32],
+        [3u32, 0u32, 4u32], [3u32, 4u32, 7u32],
+    ]
+    ConvexPart { vertices: move vs, triangles: move ts }
+}
+
+priv fn pack_modes_blake3(basis: WaveModes) -> str {
+    let packed = waves_pack_modes(basis)
+    let b = std.bytes.Bytes.with_capacity(packed.len() * 16u64)
+    for i in 0u64..packed.len() {
+        let w = packed[i]
+        b.push_u32_le(std.f32.to_bits(w[0u64]))
+        b.push_u32_le(std.f32.to_bits(w[1u64]))
+        b.push_u32_le(std.f32.to_bits(w[2u64]))
+        b.push_u32_le(std.f32.to_bits(w[3u64]))
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    pe_codec.digest(raw.view_of())
+}
+
+// ============================================================================
+// 1. Rust f51dca77f Differential Parity Tests
+// ============================================================================
+
+test "rust parity: spectral waves across all 5 presets and shifted floating-origin frames" {
+    // 1. lagoon (mode_count = 39)
+    let .Some(p_lag) = preset_by_name("lagoon") else { assert false; return }
+    let rt_lag = SpectralRuntime.from_config(p_lag.to_spectral(), p_lag.seed)
+    let sea_lag = empty_sea()
+    let sl = sea_lag.len()
+    rt_lag.pack_header(120u32, mut sea_lag.items.slice_mut(0u64, sl))
+    let b_lag = waves_prepare(sea_lag.view_of(), [0.0f32, 0.0f32])
+    assert b_lag.count == 39u32
+    let s_lag_0 = waves_sample(b_lag, 0.0f32, 0.0f32)
+    assert approx(s_lag_0.height, 0.14089407f32, 1.0e-5f32)
+    assert approx3(s_lag_0.normal, [-0.025203433f32, 0.9994704f32, 0.020583529f32], 1.0e-5f32)
+    assert approx3(s_lag_0.velocity, [-0.018917024f32, 0.06299203f32, 0.107114635f32], 1.0e-5f32)
+    let s_lag_1 = waves_sample(b_lag, 5.0f32, -3.0f32)
+    assert approx(s_lag_1.height, -0.08718508f32, 1.0e-5f32)
+    let b_lag_sh = waves_prepare(sea_lag.view_of(), [64.0f32, -32.0f32])
+    let s_lag_sh = waves_sample(b_lag_sh, 5.0f32 - 64.0f32, -3.0f32 + 32.0f32)
+    assert approx(s_lag_sh.height, -0.061505884f32, 1.0e-5f32)
+
+    // 2. passage (mode_count = 64)
+    let .Some(p_pas) = preset_by_name("passage") else { assert false; return }
+    let rt_pas = SpectralRuntime.from_config(p_pas.to_spectral(), p_pas.seed)
+    let sea_pas = empty_sea()
+    rt_pas.pack_header(120u32, mut sea_pas.items.slice_mut(0u64, sl))
+    let b_pas = waves_prepare(sea_pas.view_of(), [0.0f32, 0.0f32])
+    assert b_pas.count == 64u32
+    let s_pas_0 = waves_sample(b_pas, 0.0f32, 0.0f32)
+    assert approx(s_pas_0.height, 1.2690628f32, 1.0e-4f32)
+    assert approx3(s_pas_0.normal, [0.14614484f32, 0.97705495f32, -0.15493648f32], 1.0e-4f32)
+    assert approx3(s_pas_0.velocity, [-1.4550846f32, -1.1082408f32, 0.050567836f32], 1.0e-4f32)
+    let s_pas_2 = waves_sample(b_pas, 41.25f32, -17.5f32)
+    assert approx(s_pas_2.height, -1.8348413f32, 1.0e-4f32)
+    let b_pas_sh = waves_prepare(sea_pas.view_of(), [64.0f32, -32.0f32])
+    let s_pas_sh = waves_sample(b_pas_sh, 5.0f32 - 64.0f32, -3.0f32 + 32.0f32)
+    assert approx(s_pas_sh.height, -1.2718778f32, 1.0e-4f32)
+
+    // 3. shore (mode_count = 64)
+    let .Some(p_shr) = preset_by_name("shore") else { assert false; return }
+    let rt_shr = SpectralRuntime.from_config(p_shr.to_spectral(), p_shr.seed)
+    let sea_shr = empty_sea()
+    rt_shr.pack_header(120u32, mut sea_shr.items.slice_mut(0u64, sl))
+    let b_shr = waves_prepare(sea_shr.view_of(), [0.0f32, 0.0f32])
+    assert b_shr.count == 64u32
+    let s_shr_1 = waves_sample(b_shr, 5.0f32, -3.0f32)
+    assert approx(s_shr_1.height, 1.3220624f32, 1.0e-4f32)
+
+    // 4. crossing (mode_count = 64)
+    let .Some(p_crs) = preset_by_name("crossing") else { assert false; return }
+    let rt_crs = SpectralRuntime.from_config(p_crs.to_spectral(), p_crs.seed)
+    let sea_crs = empty_sea()
+    rt_crs.pack_header(120u32, mut sea_crs.items.slice_mut(0u64, sl))
+    let b_crs = waves_prepare(sea_crs.view_of(), [0.0f32, 0.0f32])
+    assert b_crs.count == 64u32
+    let s_crs_0 = waves_sample(b_crs, 0.0f32, 0.0f32)
+    assert approx(s_crs_0.height, -1.7303123f32, 1.0e-4f32)
+
+    // 5. still (mode_count = 0, bit-exact BLAKE3!)
+    let .Some(p_stl) = preset_by_name("still") else { assert false; return }
+    let rt_stl = SpectralRuntime.from_config(p_stl.to_spectral(), p_stl.seed)
+    let sea_stl = empty_sea()
+    rt_stl.pack_header(120u32, mut sea_stl.items.slice_mut(0u64, sl))
+    let b_stl = waves_prepare(sea_stl.view_of(), [0.0f32, 0.0f32])
+    assert b_stl.count == 0u32
+    assert pack_modes_blake3(b_stl) == "cacd1884b0be6b65d9eff08aee499bb3cd22e7c395ae4e02496b7f233f06c1a6"
+}
+
+test "rust parity: coastal shelf, parabolic rocks, multi-shore blend and 8-step shoaling" {
+    let .Some(p_shr) = preset_by_name("shore") else { assert false; return }
+    let rt = SpectralRuntime.from_config(p_shr.to_spectral(), p_shr.seed)
+    let sea = Vec.filled<[f32; 4]>(52u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    rt.pack_header(120u32, mut sea.items.slice_mut(0u64, 52u64))
+    sea[5u64][2u64] = 1.0f32
+    sea[6u64][2u64] = 48.0f32
+    sea[48u64] = [10.0f32, 4.0f32, 2.5f32, 1.8f32]
+    sea[7u64] = [0.0f32, 0.0f32, 1.0f32, 49.0f32]
+    sea[49u64] = [120.0f32, 0.0f32, 0.85f32, 0.0f32]
+
+    let bed = TerrainSurface.flat(-2.0f32, .Sea)
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+
+    let c0 = shelf_contact(sea.view_of(), basis, bed, 0.0f32, 0.0f32)
+    assert approx(shelf_share(sea.view_of(), 0.0f32, 0.0f32), 1.0f32, 1.0e-6f32)
+    assert shelf_covers(sea.view_of(), 0.0f32, 0.0f32)
+    assert c0.wet && approx(c0.bottom, -2.0f32, 1.0e-5f32)
+    assert approx(c0.sample.height, -0.60742664f32, 1.0e-4f32)
+
+    // Parabolic rock crown at (10, 4): bottom = 1.8, dry!
+    let c_rock = shelf_contact(sea.view_of(), basis, bed, 10.0f32, 4.0f32)
+    assert !c_rock.wet && approx(c_rock.bottom, 1.8f32, 1.0e-5f32)
+
+    // Parabolic rock flank at (12, 4): bottom = 0.648, dry!
+    let c_flank = shelf_contact(sea.view_of(), basis, bed, 12.0f32, 4.0f32)
+    assert !c_flank.wet && approx(c_flank.bottom, 0.648f32, 1.0e-5f32)
+
+    // Primary coast taper edge at (60, 0)
+    assert approx(shelf_share(sea.view_of(), 60.0f32, 0.0f32), 0.83534914f32, 1.0e-5f32)
+    let c60 = shelf_contact(sea.view_of(), basis, bed, 60.0f32, 0.0f32)
+    assert approx(c60.sample.height, 0.59580517f32, 1.0e-4f32)
+
+    // Extra shore grid at (120, 0), weight 0.85
+    assert approx(shelf_share(sea.view_of(), 120.0f32, 0.0f32), 0.85f32, 1.0e-5f32)
+    assert shelf_covers(sea.view_of(), 120.0f32, 0.0f32)
+    let c120 = shelf_contact(sea.view_of(), basis, bed, 120.0f32, 0.0f32)
+    assert approx(c120.sample.height, -0.53056854f32, 1.0e-4f32)
+
+    // Open sea far from all grids at (200, 0)
+    assert approx(shelf_share(sea.view_of(), 200.0f32, 0.0f32), 0.0f32, 1.0e-6f32)
+    assert !shelf_covers(sea.view_of(), 200.0f32, 0.0f32)
+    let c200 = shelf_contact(sea.view_of(), basis, bed, 200.0f32, 0.0f32)
+    assert approx(c200.sample.height, 0.90554f32, 1.0e-4f32)
+}
+
+test "rust parity: pressure-dipole wake trail and self-exclusion" {
+    let owner_h = owner_key("packet")
+    assert owner_h == 8939266317876696081u64
+
+    let .Some(p_shr) = preset_by_name("shore") else { assert false; return }
+    let rt = SpectralRuntime.from_config(p_shr.to_spectral(), p_shr.seed)
+    let sea = empty_sea()
+    let sl = sea.len()
+    rt.pack_header(1u32, mut sea.items.slice_mut(0u64, sl))
+    sea[5u64][0u64] = 1.0f32
+    sea[6u64][0u64] = 8.0f32
+    sea[8u64] = [0.0f32, -1.0f32, 0.0f32, 8.0f32]
+    sea[9u64] = [6.0f32, 0.0f32, 0.0f32, 2.5f32]
+    sea[10u64] = [1.0f32, 0.0f32, 0.0f32, 3.0f32]
+    sea[11u64] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+
+    let trail = TrailState.empty()
+    let owners: [u64; 1] = [owner_h]
+    for t in 1u32..31u32 {
+        sea[8u64][0u64] = (t - 1u32).to_f32() * 6.0f32 / 60.0f32
+        trail.step(sea.view_of(), t, owners)
+    }
+    let active: u64 = 0u64
+    for i in 0u64..trail.packets.len() {
+        if trail.packets[i].impulse > 0.0f32 { active += 1u64 }
+    }
+    assert active == 2u64
+
+    let fade = trail.prepare()
+    let inc_other = trail.incident(0u64, [-4.0f32, 0.0f32, 2.0f32], [2.0f32, 2.0f32], fade.view_of())
+    let inc_self = trail.incident(owner_h, [-4.0f32, 0.0f32, 2.0f32], [2.0f32, 2.0f32], fade.view_of())
+    let s_other = WaveSample { height: 0.0f32, normal: [0.0f32, 1.0f32, 0.0f32], velocity: [0.0f32, 0.0f32, 0.0f32] }
+    let s_self = WaveSample { height: 0.0f32, normal: [0.0f32, 1.0f32, 0.0f32], velocity: [0.0f32, 0.0f32, 0.0f32] }
+    trail.incoming(sea.view_of(), inc_other, -4.0f32, 2.0f32, mut s_other, -20.0f32, fade.view_of())
+    trail.incoming(sea.view_of(), inc_self, -4.0f32, 2.0f32, mut s_self, -20.0f32, fade.view_of())
+
+    assert approx(s_other.height, 0.005365898f32, 1.0e-5f32)
+    assert approx3(s_other.normal, [0.00398391f32, 0.9987362f32, -0.05010184f32], 1.0e-5f32)
+    assert approx3(s_other.velocity, [0.003055008f32, 0.014113801f32, -0.07639447f32], 1.0e-5f32)
+    assert s_self.height == 0.0f32 && s_self.normal[1u64] == 1.0f32
+}
+
+test "rust parity: hydrodynamics hull and piece buoyancy, drag, lift and moments" {
+    let .Some(p_pas) = preset_by_name("passage") else { assert false; return }
+    let rt = SpectralRuntime.from_config(p_pas.to_spectral(), p_pas.seed)
+    let sea = empty_sea()
+    let sl = sea.len()
+    rt.pack_header(60u32, mut sea.items.slice_mut(0u64, sl))
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+
+    let world = HydroWorld.new()
+    world.insert(HydroBody.new_dynamic(
+        "packet", 50000.0f32, [0.0f32, -1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [5.0f32, 0.0f32, 0.0f32], .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] },
+    ))
+    world.insert(HydroBody.new_dynamic(
+        "crate1", 200.0f32, [15.0f32, -0.8f32, 4.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32], .Box { half_extents: [0.6f32, 0.6f32, 0.6f32] },
+    ))
+
+    let hulls = pe_codec.SortedMap.new<HullEntry>()
+    let _ = hulls.insert("packet", HullEntry.new(HullComponent.default()))
+    let pieces = pe_codec.SortedMap.new<PieceEntry>()
+    let pc = PieceComponent.default()
+    pc.model = 1u32
+    pc.column = [0.0f32, 0.0f32, 0.0f32, 1.728f32]
+    pc.half_extents = [0.6f32, 0.6f32, 0.6f32]
+    let _ = pieces.insert("crate1", PieceEntry.new(pc))
+    let pparts = pe_codec.SortedMap.new<PiecePartsComponent>()
+    let step_frame = StepFrame { dt: SIM_DT, gravity: [0.0f32, -GRAVITY, 0.0f32] }
+
+    let res = try hydro_step(
+        step_frame,
+        mut world,
+        mut hulls,
+        mut pieces,
+        pparts,
+        |_owner, _pos, _ext| DipoleSet.empty(),
+        |_mask, p| waves_sample(basis, p[0u64], p[2u64]),
+    )
+    let .Ok((pkt, _)) = res else { assert false; return }
+    assert pkt.len() == 4u64
+    let .Some(he) = hulls.get_view("packet") else { assert false; return }
+    let .Some(pe) = pieces.get_view("crate1") else { assert false; return }
+
+    // Compare against Rust f51dca77f golden.json values!
+    assert he.diag.geometry == 0u32
+    assert approx(he.diag.capacity, 301.82794f32, 1.0e-2f32)
+    assert approx(he.diag.displacement, 248.50961f32, 0.05f32)
+    assert approx(he.diag.immersion, 0.8233486f32, 1.0e-3f32)
+    assert approx(he.diag.buoyancy[1u64], 2498826.5f32, 500.0f32)
+    assert approx(he.diag.drag_force[0u64], -109450.734f32, 200.0f32)
+    assert approx(he.diag.lift_force[2u64], 165391.95f32, 300.0f32)
+
+    assert pe.diag.geometry == 8u32
+    assert approx(pe.diag.capacity, 1.728f32, 1.0e-4f32)
+    assert approx(pe.diag.displacement, 1.728f32, 1.0e-3f32)
+    assert approx(pe.diag.buoyancy[1u64], 17375.469f32, 20.0f32)
+    assert approx(pe.diag.drag_force[1u64], -4449.0435f32, 50.0f32)
+}
+
+// ============================================================================
+// 2. Bounded Hydrology Tests (Ported from plugins/ocean/src/tests.rs)
+// ============================================================================
+
+test "decoded fields enforce geometry ranges and budgets" {
+    let bad: [str; 9] = [
+        "{\"bodies\":[]}",
+        "{\"bodies\":[{\"kind\":\"river\",\"id\":\"water\",\"points\":[[0,3,1],[0,2,1]],\"width\":5}]}",
+        "{\"bodies\":[{\"kind\":\"waterfall\",\"id\":\"water\",\"top\":1,\"bottom\":2,\"edge\":[[0,1],[2,3]]}]}",
+        "{\"bodies\":[{\"kind\":\"lake\",\"id\":\"lake\",\"radius\":[1,0],\"center\":[2,-2]}]}",
+        "{\"bodies\":[{\"kind\":\"ocean\",\"id\":\"sea\",\"waves\":[{\"amplitude\":2,\"wavelength\":2,\"direction\":[0,1]}]}]}",
+        "{\"bodies\":[{\"kind\":\"ocean\",\"id\":\"a\"},{\"kind\":\"lake\",\"id\":\"a\",\"radius\":[2,2],\"center\":[0,0]}]}",
+        "{\"bodies\":[{\"kind\":\"ocean\",\"id\":\"a\",\"oops\":1}]}",
+        "{\"bodies\":[{\"kind\":\"ocean\",\"id\":\"a\",\"shoreFoam\":1.5}]}",
+        "{\"bodies\":[{\"kind\":\"ocean\",\"id\":\"a\"}],\"dry\":[{\"center\":[0,0,0],\"size\":[1,-1,1]}]}",
+    ]
+    for i in 0u64..9u64 {
+        let parsed = try OceanConfig.from_json_str(bad[i])
+        let ok = match parsed {
+            .Ok(c) => (try c.validate_non_empty()).is_ok()
+            .Err(_) => false
+        }
+        assert !ok
+    }
+}
+
+test "traveling wave shares derivatives, flow and GPU record packing" {
+    let t = TerrainSurface.void_dry()
+    let cfg = OceanConfig.from_json_str("{\"bodies\":[{\"id\":\"wind\",\"kind\":\"ocean\",\"height\":0,\"flow\":[2,1],\"waves\":[{\"amplitude\":0.2,\"direction\":[1,0],\"wavelength\":8,\"speed\":2}]}]}") catch {
+        _ => { assert false; return }
+    }
+    let hydro = CompiledHydrology.compile(cfg.bodies.view_of(), cfg.dry.view_of(), -2.0f32, .None)
+    let .Some(top) = hydro.sample(t, [2.0f32, -0.25f32, 0.0f32], 0.0f32) else { assert false; return }
+    assert approx(top.height, 0.2f32, 1.0e-5f32)
+    assert approx(top.depth, 0.45f32, 1.0e-5f32)
+    assert top.submerged && top.water_depth is .None
+    assert approx(top.normal[0u64], 0.0f32, 1.0e-5f32) && approx(top.normal[1u64], 1.0f32, 1.0e-5f32)
+
+    let .Some(first) = hydro.sample(t, [0.0f32, 1.0f32, 0.0f32], 0.0f32) else { assert false; return }
+    assert approx(first.height, 0.0f32, 1.0e-5f32)
+    assert approx(first.normal[0u64] / first.normal[1u64], -0.2f32 * 6.2831853f32 / 8.0f32, 1.0e-4f32)
+    assert first.velocity == [2.0f32, 0.0f32, 1.0f32]
+    let .Some(t1) = hydro.sample(t, [0.0f32, 0.0f32, 0.0f32], 1.0f32) else { assert false; return }
+    assert approx(t1.height, -0.2f32, 1.0e-5f32)
+
+    let gpu_words = hydro.pack_gpu(t, 0.0f32, [2.0f32, -0.25f32, 0.0f32])
+    assert HYDRO_GPU_BYTES == 4096u64 && gpu_words.len() == 256u64
+    assert approx(gpu_words[1u64][1u64], top.depth, 1.0e-5f32)
+}
+
+test "rotated lakes, sloped rivers, vertical waterfalls, shoreFoam tags and following dry decks" {
+    let t = TerrainSurface.void_dry()
+    let cfg_json = "{\"bodies\":[{\"kind\":\"lake\",\"id\":\"pool\",\"center\":[0,0],\"radius\":[3,1],\"yaw\":1.5707964,\"height\":1.5},{\"kind\":\"river\",\"id\":\"run\",\"points\":[[8,5,0],[12,4,0],[12,4,4]],\"width\":2,\"speed\":2},{\"kind\":\"waterfall\",\"id\":\"spill\",\"edge\":[[-2,0],[2,0]],\"top\":4,\"bottom\":1.5,\"speed\":6}],\"dry\":[{\"center\":[0,1.5,-2],\"size\":[1,1,1]}]}"
+    let cfg = OceanConfig.from_json_str(cfg_json) catch { _ => { assert false; return } }
+    let state = OceanState.new(t, cfg, 0u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    let hydro = state.compiled_hydrology
+
+    let .Some(s_lake) = hydro.sample(t, [0.0f32, 0.0f32, 2.0f32], 0.0f32) else { assert false; return }
+    assert s_lake.kind is .Lake && approx(s_lake.height, 1.5f32, 1.0e-5f32)
+    assert hydro.sample(t, [2.0f32, 0.0f32, 0.0f32], 0.0f32) is .None
+    assert hydro.sample(t, [0.0f32, 0.0f32, -2.0f32], 0.0f32) is .None
+
+    let .Some(chute) = hydro.sample(t, [10.0f32, 4.0f32, 0.0f32], 2.0f32) else { assert false; return }
+    assert chute.id == "run" && chute.velocity == [2.0f32, -0.5f32, 0.0f32] && approx(chute.height, 4.5f32, 1.0e-5f32)
+    assert approx(chute.normal[0u64] / chute.normal[1u64], 0.25f32, 1.0e-5f32)
+
+    let .Some(pour) = hydro.sample(t, [0.0f32, 3.0f32, 0.0f32], 2.0f32) else { assert false; return }
+    assert !pour.submerged && (pour.kind is .Waterfall) && pour.velocity == [0.0f32, -6.0f32, 0.0f32]
+
+    // Verify shoreFoam encoding in Patch.tag() (matches Rust tests.rs!)
+    let calm = cfg.clone()
+    calm.bodies[0u64].shore_foam = 0.0f32
+    calm.bodies[1u64].shore_foam = 0.6f32
+    let st2 = OceanState.new(t, calm, 0u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    let g_before = hydro.pack_gpu(t, 0.0f32, [0.0f32, 0.0f32, 0.0f32])
+    let g_after = st2.compiled_hydrology.pack_gpu(t, 0.0f32, [0.0f32, 0.0f32, 0.0f32])
+    let lack: [u32; 4] = [0u32; 4]
+    for i in 0u64..4u64 {
+        let tb = g_before[PATCH_OFFSET + i * 5u64][3u64].to_u32()
+        let ta = g_after[PATCH_OFFSET + i * 5u64][3u64].to_u32()
+        assert (tb >> 7u32) == 0u32
+        assert (tb & 127u32) == (ta & 127u32)
+        lack[i] = ta >> 7u32
+    }
+    assert lack == [255u32, 102u32, 102u32, 0u32]
+
+    // Following dry deck: boat ignores its own cutout, passenger bag is clipped; teleport updates immediately!
+    let fcfg = OceanConfig.from_json_str("{\"bodies\":[{\"id\":\"sea\",\"kind\":\"ocean\",\"flow\":[3,0],\"height\":0}],\"dry\":[{\"center\":[0,0,0],\"size\":[4,3,4],\"follow\":\"boat\"}]}") catch {
+        _ => { assert false; return }
+    }
+    let world = HydroWorld.new()
+    world.insert(HydroBody.new_dynamic("boat", 2000.0f32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], .Box { half_extents: [1.5f32, 0.4f32, 1.0f32] }))
+    let fstate = OceanState.new(t, fcfg, 0u32, 0.0f32, .Some(world.clone())) catch { _ => { assert false; return } }
+    let .Some(bs) = fstate.sample_for_body(pe_math.Vec3.zero(), 0.0f32, .Some("boat"), .Some(world.clone())) else { assert false; return }
+    assert bs.velocity == pe_math.Vec3.new(3.0f32, 0.0f32, 0.0f32)
+    assert fstate.sample_for_body(pe_math.Vec3.zero(), 0.0f32, .Some("bag"), .Some(world.clone())) is .None
+    let _ = world.teleport("boat", [9.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    assert fstate.sample_for_body(pe_math.Vec3.zero(), 0.0f32, .Some("bag"), .Some(world.clone())) is .Some(_)
+    assert fstate.sample_for_body(pe_math.Vec3.new(9.0f32, 0.0f32, 0.0f32), 0.0f32, .Some("bag"), .Some(world.clone())) is .None
+    assert fstate.sample_for_body(pe_math.Vec3.new(9.0f32, 0.0f32, 0.0f32), 0.0f32, .Some("boat"), .Some(world.clone())) is .Some(_)
+}
+
+test "shoreline navigation, void vs solid terrain, and spectral 192m periodicity" {
+    let flat = TerrainSurface.flat(0.0f32, .Dry)
+    let cfg = OceanConfig.from_json_str("{\"bodies\":[{\"kind\":\"lake\",\"id\":\"water\",\"height\":1,\"center\":[0,0],\"radius\":[4,4]}],\"dry\":[{\"center\":[0,1,0],\"size\":[2,2,2]}]}") catch {
+        _ => { assert false; return }
+    }
+    let st = OceanState.new(flat, cfg, 0u32, -2.0f32, .None) catch { _ => { assert false; return } }
+    assert pe_plugin.WaterField.bank(st, 2.0f32, 0.0f32) < 0.0f32
+    assert pe_plugin.WaterField.bank(st, 4.5f32, 0.0f32) > 0.0f32
+    assert pe_plugin.WaterField.sand_fraction(st, 4.5f32, 0.0f32, 0.0f32, 0.5f32) > 0.2f32
+    assert pe_plugin.WaterField.rest_height(st, 0.0f32, 0.0f32) is .None
+    let .Some(rh) = pe_plugin.WaterField.rest_height(st, 2.0f32, 0.0f32) else { assert false; return }
+    assert approx(rh, 1.0f32, 1.0e-5f32)
+
+    // Spectral 192 m periodicity check
+    let sea = empty_sea()
+    let sl = sea.len()
+    let rt = SpectralRuntime.from_config(SpectralConfig.default(), 7u32)
+    rt.pack_header(120u32, mut sea.items.slice_mut(0u64, sl))
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+    let s0 = waves_sample(basis, 5.0f32, -3.0f32)
+    let s1 = waves_sample(basis, 5.0f32 + 192.0f32, -3.0f32 + 192.0f32)
+    assert approx(s0.height, s1.height, 1.0e-4f32)
+    assert approx3(s0.normal, s1.normal, 1.0e-4f32)
+    assert approx3(s0.velocity, s1.velocity, 1.0e-4f32)
+}
+
+// ============================================================================
+// 3. Dormancy, Snapshot/Restore, Floating-Origin, Multi-Shore & Lifted Caps
+// ============================================================================
+
+test "zero-cost dormancy, SimRegistry optional atmosphere dep, and PEOC v2 snapshot/restore" {
+    assert !ocean_is_active(false, false, TerrainSurface.void_dry())
+    assert !ocean_is_active(true, true, TerrainSurface.flat(0.0f32, .Sea))
+    assert ocean_is_active(false, false, TerrainSurface.flat(0.0f32, .Sea))
+    assert ocean_is_active(true, false, TerrainSurface.void_dry())
+
+    let reg = pe_plugin.SimRegistry.new()
+    let sp = OceanSimPlugin {}
+    let ok_reg = (try reg.register(
+        pe_plugin.SimPlugin.id(sp).as_str(),
+        pe_plugin.SimPlugin.dependencies(sp),
+        pe_plugin.SimPlugin.optional_dependencies(sp),
+    )).is_ok()
+    assert ok_reg && reg.contains("ocean")
+
+    let spec = SpectralConfig.default()
+    spec.level = -0.0f32
+    spec.wind = [-12.0f32, 2.5f32]
+    let cfg = OceanConfig {
+        spectral: .Some(spec)
+        bodies: Vec.new<WaterBody>()
+        dry: Vec.new<DryDeck>()
+        ripples: [ScheduledRipple { tick: 3u32, point: [4.0f32, -2.0f32], amplitude: 0.4f32, radius: 0.8f32 }]
+    }
+    let state_a = OceanState.new(TerrainSurface.void_dry(), cfg, 42u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    state_a.tick = 17u32
+    state_a.spectral.level = -0.0f32
+    state_a.impulses.push(RippleImpulse { point: [-0.0f32, 3.5f32], amplitude: 0.5f32, radius: 1.2f32, born_tick: 15u32 })
+    let _ = try state_a.add_rock("reef", RockComponent { radius: 2.0f32, top: 1.5f32 }, [-8.0f32, 0.0f32, 2.0f32])
+    state_a.rebuild_derived(.None)
+
+    let snap_a = pe_plugin.PluginState.snapshot(state_a)
+    assert snap_a.len() > 32u64
+    assert snap_a[0u64] == 80u8 && snap_a[1u64] == 69u8 && snap_a[2u64] == 79u8 && snap_a[3u64] == 67u8 // "PEOC"
+
+    let cfg_b = cfg.clone()
+    let spec_b = spec
+    spec_b.level = 12.0f32
+    cfg_b.spectral = .Some(spec_b)
+    let state_b = OceanState.new(TerrainSurface.void_dry(), cfg_b, 99u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    assert pe_plugin.PluginState.digest(state_a) != pe_plugin.PluginState.digest(state_b)
+
+    let ok_rest = (try pe_plugin.PluginState.restore(mut state_b, snap_a.view_of())).is_ok()
+    assert ok_rest
+    assert pe_plugin.PluginState.snapshot(state_b) == snap_a
+    assert pe_plugin.PluginState.digest(state_b) == pe_plugin.PluginState.digest(state_a)
+    assert state_b.tick == 17u32
+    assert std.f32.to_bits(state_b.spectral.level) == 0u32
+    assert std.f32.to_bits(state_b.impulses[0u64].point[0u64]) == 0u32
+    assert state_b.rocks.len() == 1u64
+
+    // Derived wave sample matches bit-for-bit after restore!
+    let sa = pe_plugin.WaterField.sample(state_a, pe_math.Vec3.new(3.0f32, 0.0f32, -4.0f32), 17.0f32 / 60.0f32)
+    let sb = pe_plugin.WaterField.sample(state_b, pe_math.Vec3.new(3.0f32, 0.0f32, -4.0f32), 17.0f32 / 60.0f32)
+    assert sa == sb
+}
+
+test "hull, piece, compound buoyancy and all 8 Psychoscript methods" {
+    let spec = SpectralConfig.default()
+    spec.wind = [-8.0f32, 0.0f32]
+    let cfg = OceanConfig { spectral: .Some(spec), bodies: Vec.new<WaterBody>(), dry: Vec.new<DryDeck>(), ripples: Vec.new<ScheduledRipple>() }
+    let world = HydroWorld.new()
+    world.insert(HydroBody.new_dynamic("packet", 50000.0f32, [0.0f32, -1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [5.0f32, 0.0f32, 0.0f32], .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] }))
+    world.insert(HydroBody.new_dynamic("crate1", 200.0f32, [15.0f32, -0.8f32, 4.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], .Box { half_extents: [0.6f32, 0.6f32, 0.6f32] }))
+    let raft_parts: Vec<ConvexPart> = [cube_part(0.0f32, 0.5f32), cube_part(1.2f32, 0.5f32)]
+    world.insert(HydroBody.new_dynamic("raft", 400.0f32, [-15.0f32, -0.5f32, -3.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], .Compound { parts: move raft_parts }))
+
+    let state = OceanState.new(TerrainSurface.void_dry(), cfg, 7u32, 0.0f32, .Some(world.clone())) catch { _ => { assert false; return } }
+    let _ = try state.add_hull("packet", HullComponent.default())
+    let pc1 = PieceComponent.default(); pc1.model = 1u32; pc1.column = [0.0f32, 0.0f32, 0.0f32, 1.728f32]; pc1.half_extents = [0.6f32, 0.6f32, 0.6f32]
+    let _ = try state.add_piece("crate1", pc1, .None)
+    let pp = PiecePartsComponent.default(); pp.count = 2u32
+    let _ = try state.add_piece("raft", PieceComponent.default(), .Some(move pp))
+
+    for tick in 1u32..6u32 {
+        let ok = (try state.step_world(mut world, tick, SIM_DT, .None)).is_ok()
+        assert ok
+    }
+
+    let .Some(hd) = state.hulls.get_view("packet") else { assert false; return }
+    assert hd.diag.displacement > 10.0f32 && hd.diag.buoyancy[1u64] > 100000.0f32
+    let .Some(cd) = state.pieces.get_view("crate1") else { assert false; return }
+    assert cd.diag.displacement > 0.1f32 && cd.diag.buoyancy[1u64] > 1000.0f32
+    let .Some(rd) = state.pieces.get_view("raft") else { assert false; return }
+    assert rd.diag.displacement > 0.2f32 && rd.diag.buoyancy[1u64] > 2000.0f32
+
+    let has_wake: bool = for i in 0u64..state.trail.packets.len() {
+        if state.trail.packets[i].impulse > 0.0f32 { break true }
+    } else { false }
+    assert has_wake
+
+    // Exercise all 8 Psychoscript methods
+    assert SCRIPT_METHODS.len() == 8u64
+    let r1 = state.script_command("configure", "{\"level\":0.5,\"wind\":[-14,2]}") catch { _ => { assert false; return } }
+    assert r1.contains("\"accepted\":true")
+    let r2 = state.script_command("sources", "{\"enabled\":255}") catch { _ => { assert false; return } }
+    assert r2.contains("\"accepted\":true")
+    assert (try state.script_command("sources", "{\"enabled\":512}")).is_err()
+    let r3 = state.script_command("airflow", "{\"enabled\":true,\"mean\":[-9,0,1.5],\"gust\":[-2,0,0.5],\"rain\":0.4,\"sourceTick\":5,\"responseTicks\":10}") catch { _ => { assert false; return } }
+    assert r3.contains("\"accepted\":true")
+    for i in 0u32..9u32 {
+        let r4 = state.script_command("ripple", "{\"point\":[${i},0],\"amplitude\":0.3,\"radius\":0.6}") catch { _ => { assert false; return } }
+        assert r4.contains("\"accepted\":true")
+    }
+    let q1 = state.script_query("flow", "{}") catch { _ => { assert false; return } }
+    assert q1.contains("\"active\":true")
+    let q2 = state.script_query("status", "{}") catch { _ => { assert false; return } }
+    assert q2.contains("\"sources\":255") && q2.contains("\"impulses\":9")
+    let q3 = state.script_query("surface", "{\"point\":[0,0,0]}") catch { _ => { assert false; return } }
+    assert q3.contains("\"wet\":true")
+    let q4 = state.script_query("sample", "{\"point\":[0,-1,0]}") catch { _ => { assert false; return } }
+    assert q4.contains("\"wet\":true")
+}
+
+test "floating-origin @world_coord shift_frame preserves spectral waves, lakes and vertical levels" {
+    assert std.WorldCoord.world_coord_field_count<OceanWorldAnchor>() == 5u64
+    assert std.WorldCoord.world_coord_field_count<OceanRockMeta>() == 1u64
+
+    let cfg = OceanConfig.from_json_str("{\"spectral\":{\"level\":0,\"wind\":[9,3],\"fetch\":80000,\"seed\":7},\"bodies\":[{\"id\":\"tarn\",\"kind\":\"lake\",\"center\":[-34,2],\"radius\":[6,4],\"height\":2,\"waves\":[{\"amplitude\":0.1,\"direction\":[1,0],\"wavelength\":5,\"speed\":1}]}],\"dry\":[{\"center\":[4,0,-20],\"size\":[2,6,2]}]}") catch {
+        _ => { assert false; return }
+    }
+    let st = OceanState.new(TerrainSurface.flat(-12.0f32, .Dry), cfg, 7u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    st.tick = 45u32
+    st.rebuild_derived(.None)
+
+    // Measure spectral sea & lake BEFORE floating-origin shift
+    let sea_pt = pe_math.Vec3.new(28.3f32, 0.0f32, 7.2f32)
+    let lake_pt = pe_math.Vec3.new(-33.0f32, 1.5f32, 2.0f32)
+    let .Some(s_before) = pe_plugin.WaterField.sample(st, sea_pt, 0.75f32) else { assert false; return }
+    let .Some(l_before) = pe_plugin.WaterField.sample(st, lake_pt, 0.75f32) else { assert false; return }
+
+    // Shift origin by (-128, 0, +64) -> world points shift by delta
+    let delta = pe_math.Vec3.new(-128.0f32, 0.0f32, 64.0f32)
+    let sp = OceanSimPlugin {}
+    let ok_sh = (try pe_plugin.SimPlugin.shift_frame(sp, mut st, delta)).is_ok()
+    assert ok_sh
+    let .Some(s_after) = pe_plugin.WaterField.sample(st, sea_pt.add(delta), 0.75f32) else { assert false; return }
+    let .Some(l_after) = pe_plugin.WaterField.sample(st, lake_pt.add(delta), 0.75f32) else { assert false; return }
+    assert approx(s_before.height, s_after.height, 0.02f32)
+    assert approx(l_before.height, l_after.height, 1.0e-4f32)
+    assert pe_plugin.WaterField.is_clipped(st, pe_math.Vec3.new(4.0f32 - 128.0f32, 0.0f32, -20.0f32 + 64.0f32))
+
+    // Two vertical steps (-32 m each) with snapshot/restore round-trip (matches tests.rs!)
+    let lcfg = OceanConfig.from_json_str("{\"bodies\":[{\"id\":\"tarn\",\"kind\":\"lake\",\"center\":[-34,2],\"radius\":[6,4]}]}") catch {
+        _ => { assert false; return }
+    }
+    let lst = OceanState.new(TerrainSurface.void_dry(), lcfg, 7u32, -1.5f32, .None) catch { _ => { assert false; return } }
+    let targets: [f32; 2] = [-33.5f32, -65.5f32]
+    for i in 0u64..2u64 {
+        let level = targets[i]
+        let ok_v = (try pe_plugin.SimPlugin.shift_frame(sp, mut lst, pe_math.Vec3.new(0.0f32, -32.0f32, 0.0f32))).is_ok()
+        assert ok_v
+        let bytes = pe_plugin.PluginState.snapshot(lst)
+        let ok_r = (try pe_plugin.PluginState.restore(mut lst, bytes.view_of())).is_ok()
+        assert ok_r
+        let .Some(lk) = pe_plugin.WaterField.sample(lst, pe_math.Vec3.new(-34.0f32, level, 2.0f32), 0.0f32) else { assert false; return }
+        assert approx(lst.water_y, level, 1.0e-5f32) && approx(lst.compiled_hydrology.level, level, 1.0e-5f32) && approx(lk.height, level, 1.0e-5f32)
+    }
+}
+
+test "far hulls get detailed water of their own (f51dca77f multi-shore tracking)" {
+    let cfg = OceanConfig.from_json_str("{\"spectral\":{\"level\":0,\"wind\":[6,0],\"fetch\":40000,\"seed\":7}}") catch {
+        _ => { assert false; return }
+    }
+    let world = HydroWorld.new()
+    // 1 near, 1 stationary far, and 4 moving far hulls -> nearest 3 moving far hulls get shore slots!
+    let specs: [(str, f32, f32); 6] = [
+        ("boat0", 10.0f32, 5.0f32),
+        ("boat1", 150.0f32, 0.0f32),
+        ("boat2", -300.0f32, 5.0f32),
+        ("boat3", 400.0f32, 5.0f32),
+        ("boat4", 520.0f32, 5.0f32),
+        ("boat5", 700.0f32, 5.0f32),
+    ]
+    let st = OceanState.new(TerrainSurface.flat(-30.0f32, .Dry), cfg, 17u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    for i in 0u64..6u64 {
+        let (name, x, spd) = specs[i]
+        // World y = 0.0 matches tests.rs (translation [x, 30, 0] above elevation -30.0)
+        world.insert(HydroBody.new_dynamic(name, 50000.0f32, [x, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [spd, 0.0f32, 0.0f32], .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] }))
+        let hc = HullComponent.default()
+        hc.drag = [0.0f32, 1.1f32, 1.05f32]
+        let _ = try st.add_hull(name, hc)
+    }
+
+    for t in 1u32..121u32 {
+        let ok = (try st.step_world(mut world, t, SIM_DT, .None)).is_ok()
+        assert ok
+    }
+    // Nearest 3 moving far boats (boat2, boat3, boat4) occupy the 3 extra shore slots!
+    let .Some(s0) = st.shores[0u64] else { assert false; return }
+    let .Some(s1) = st.shores[1u64] else { assert false; return }
+    let .Some(s2) = st.shores[2u64] else { assert false; return }
+    assert s0.owner == "boat2" && s1.owner == "boat3" && s2.owner == "boat4"
+    assert s0.weight == 1.0f32 && s1.weight == 1.0f32 && s2.weight == 1.0f32
+    assert approx(shelf_share(st.sea_packet.view_of(), s0.middle[0u64], s0.middle[1u64]), 1.0f32, 1.0e-5f32)
+    assert approx(shelf_share(st.sea_packet.view_of(), 700.0f32, 0.0f32), 0.0f32, 1.0e-5f32)
+
+    // A hull returning to the coast releases its own shore slot cleanly (closing -> None)
+    let w_back = HydroWorld.new()
+    let st_back = OceanState.new(TerrainSurface.flat(-30.0f32, .Dry), cfg, 17u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    w_back.insert(HydroBody.new_dynamic("boat0", 50000.0f32, [70.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [-12.0f32, 0.0f32, 0.0f32], .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] }))
+    let hc_b = HullComponent.default()
+    hc_b.drag = [0.0f32, 1.1f32, 1.05f32]
+    let _ = try st_back.add_hull("boat0", hc_b)
+    for t in 1u32..91u32 {
+        assert (try st_back.step_world(mut w_back, t, SIM_DT, .None)).is_ok()
+    }
+    let .Some(open_sh) = st_back.shores[0u64] else { assert false; return }
+    assert open_sh.owner == "boat0" && open_sh.weight == 1.0f32
+    for t in 91u32..241u32 {
+        assert (try st_back.step_world(mut w_back, t, SIM_DT, .None)).is_ok()
+    }
+    let .Some(closing_sh) = st_back.shores[0u64] else { assert false; return }
+    assert closing_sh.owner.is_empty() && closing_sh.weight > 0.0f32 && closing_sh.weight < 1.0f32
+    for t in 241u32..481u32 {
+        assert (try st_back.step_world(mut w_back, t, SIM_DT, .None)).is_ok()
+    }
+    assert st_back.shores[0u64] is .None
+}
+
+test "lifted caps: 6 hulls, 12 rocks, 48 pieces, 20-part compound, 16 ripples and 36 lakes" {
+    let spec = SpectralConfig.default()
+    spec.wind = [-8.0f32, 1.0f32]
+    spec.spray_capacity = 24576u32
+    let ripples = Vec.new<ScheduledRipple>()
+    for i in 0u32..16u32 {
+        ripples.push(ScheduledRipple { tick: 1u32, point: [i.to_f32() * 2.0f32 - 16.0f32, 3.0f32], amplitude: 0.25f32, radius: 0.8f32 })
+    }
+    let cfg = OceanConfig { spectral: .Some(spec), bodies: Vec.new<WaterBody>(), dry: Vec.new<DryDeck>(), ripples: move ripples }
+    let world = HydroWorld.new()
+    let st = OceanState.new(TerrainSurface.void_dry(), cfg, 13u32, 0.0f32, .None) catch { _ => { assert false; return } }
+
+    for i in 0u64..6u64 {
+        let id = "hull_${i}"
+        world.insert(HydroBody.new_dynamic(id, 50000.0f32, [-20.0f32 + i.to_f32() * 8.0f32, -1.0f32, -10.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [4.0f32, 0.0f32, 0.0f32], .Box { half_extents: [4.0f32, 2.0f32, 1.8f32] }))
+        let _ = try st.add_hull(id, HullComponent.default())
+    }
+    for i in 0u64..12u64 {
+        let _ = try st.add_rock("rock_${i}", RockComponent { radius: 1.5f32, top: 1.2f32 }, [-30.0f32 + i.to_f32() * 5.0f32, 0.0f32, 20.0f32])
+    }
+    for i in 0u64..48u64 {
+        let id = "piece_${i}"
+        let x = -24.0f32 + (i % 12u64).to_f32() * 4.0f32
+        let z = 4.0f32 + (i / 12u64).to_f32() * 3.0f32
+        world.insert(HydroBody.new_dynamic(id, 150.0f32, [x, -0.6f32, z], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }))
+        let pc = PieceComponent.default(); pc.model = 1u32; pc.column = [0.0f32, 0.0f32, 0.0f32, 1.0f32]; pc.half_extents = [0.5f32, 0.5f32, 0.5f32]
+        let _ = try st.add_piece(id, pc, .None)
+    }
+    let parts = Vec.with_capacity<ConvexPart>(20u64)
+    for k in 0u64..20u64 { parts.push(cube_part((k.to_f32() - 9.5f32) * 0.6f32, 0.25f32)) }
+    world.insert(HydroBody.new_dynamic("pontoon_20", 600.0f32, [0.0f32, -0.3f32, -24.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32], .Compound { parts: move parts }))
+    let pp = PiecePartsComponent.default(); pp.count = 20u32
+    let _ = try st.add_piece("pontoon_20", PieceComponent.default(), .Some(move pp))
+
+    for tick in 1u32..4u32 {
+        assert (try st.step_world(mut world, tick, SIM_DT, .None)).is_ok()
+    }
+    assert st.hulls.len() == 6u64 && st.rocks.len() == 12u64 && st.pieces.len() == 49u64 && st.impulses.len() == 16u64
+    assert st.sea_packet.len() > 48u64
+    let .Some(pont) = st.pieces.get_view("pontoon_20") else { assert false; return }
+    assert pont.diag.buoyancy[1u64] > 0.0f32
+
+    // Lifted bounded hydrology caps: 36 lakes (>31 -> 14-bit body tag!), 41 waves, 16 dry decks, 20 wakes
+    let bodies = Vec.with_capacity<WaterBody>(36u64)
+    for i in 0u64..36u64 {
+        let ws = Vec.new<HarmonicWave>()
+        if i == 0u64 {
+            for w in 0u64..6u64 {
+                ws.push(HarmonicWave { amplitude: 0.05f32, direction: [1.0f32, w.to_f32() * 0.2f32], wavelength: 6.0f32 + w.to_f32() * 2.0f32, speed: .Some(1.5f32), phase: 0.0f32 })
+            }
+        } else {
+            ws.push(HarmonicWave { amplitude: 0.04f32, direction: [1.0f32, 0.0f32], wavelength: 8.0f32, speed: .Some(1.0f32), phase: 0.0f32 })
+        }
+        bodies.push(WaterBody {
+            id: "lake_${i}"
+            flow: [0.0f32, 0.0f32]
+            density: 1.0f32
+            drag: 2.5f32
+            shore_foam: if i == 35u64 { 0.5f32 } else { 1.0f32 }
+            waves: move ws
+            shape: .Lake { height: .Some(1.0f32), center: [(i % 6u64).to_f32() * 20.0f32, (i / 6u64).to_f32() * 20.0f32], radius: [6.0f32, 6.0f32], yaw: 0.0f32 }
+        })
+    }
+    let dry = Vec.with_capacity<DryDeck>(16u64)
+    for i in 0u64..16u64 {
+        dry.push(DryDeck { center: [200.0f32 + i.to_f32() * 5.0f32, 1.0f32, 0.0f32], size: [2.0f32, 2.0f32, 2.0f32], yaw: 0.0f32, follow: .None })
+    }
+    let w2 = HydroWorld.new()
+    for i in 0u64..20u64 {
+        let b = HydroBody.new_kinematic("wake_boat_${i}", [(i % 6u64).to_f32() * 20.0f32, 1.0f32, (i / 6u64).to_f32() * 20.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [5.0f32, 0.0f32, 0.0f32], .Box { half_extents: [1.0f32, 0.5f32, 0.6f32] })
+        b.buoyancy = 2.0f32
+        w2.insert(move b)
+    }
+    let hydro = CompiledHydrology.compile(bodies.view_of(), dry.view_of(), 0.0f32, .Some(w2.clone()))
+    hydro.update_wakes(TerrainSurface.void_dry(), .Some(w2), 0.0f32)
+    assert hydro.patches.len() == 36u64 && hydro.waves.len() == 41u64 && hydro.dry.len() == 16u64 && hydro.wakes.len() == 20u64
+    let packed = hydro.pack_gpu(TerrainSurface.void_dry(), 0.0f32, [0.0f32, 0.5f32, 0.0f32])
+    assert packed.len() > 256u64
+    let tag35 = packed[PATCH_OFFSET + 35u64 * 5u64][3u64].to_u32()
+    let decoded_body = (tag35 & 31u32) | ((tag35 >> 15u32) << 5u32)
+    let decoded_lacking = (tag35 >> 7u32) & 255u32
+    assert decoded_body == 35u32 && decoded_lacking == 128u32
+}
+
+// ============================================================================
+// 4. AuthorPlugin Cooker, Water Commands, Schemas & Grants Tests
+// ============================================================================
+
+test "author cooker all 7 methods, RFC 6902 patching, schemas and Grant enforcement" {
+    let ap = OceanAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)).is_ok()
+    assert cmds.len() == 12u64
+
+    let schemas = pe_plugin.SchemaRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)).is_ok()
+    assert schemas.len() == 4u64
+    assert schemas.contains("ocean.Hull") && schemas.contains("ocean.Piece") && schemas.contains("ocean.PieceParts") && schemas.contains("ocean.Rock")
+
+    // Verify swell bin snapping matches Rust author.rs test: [-1, 0, 2, 24] -> [-8, 0]
+    let (bin, _, _, _) = cook_swell_bin([-1.0f32, 0.0f32, 2.0f32, 24.0f32])
+    assert bin == [-8i32, 0i32]
+
+    // 1. describe & create all 5 stock presets
+    let desc = cook_handle("describe", "{}") catch { _ => { assert false; return } }
+    assert desc.contains("\"id\":\"ocean\"") && desc.contains("\"passage\"")
+    for i in 0u64..5u64 {
+        let cr = cook_handle("create", "{\"preset\":\"${PRESET_NAMES[i]}\"}") catch { _ => { assert false; return } }
+        assert cr.contains("\"ok\":true") && cr.contains("\"documentSha256\"")
+    }
+
+    // 2. trim & spectrum
+    let tr = cook_handle("trim", "{\"preset\":\"passage\"}") catch { _ => { assert false; return } }
+    assert tr.contains("\"canFloat\":true")
+    let sp = cook_handle("spectrum", "{\"preset\":\"passage\",\"weatherWind\":1.7,\"volumeVelocity\":[0.4,-0.2]}") catch { _ => { assert false; return } }
+    assert sp.contains("\"estimatedSignificantHeightM\"")
+
+    // 3. atomic RFC 6902 edit with SHA-256 expected check, ~1 escape & leading-zero rejection
+    let base_v = std.json.Value.parse("{\"a\":[2],\"b/c\":\"ok\"}") catch { _ => { assert false; return } }
+    let sha = document_digest(base_v)
+    assert sha.len() == 64u64
+    let patch_v = std.json.Value.parse("{\"expected\":\"${sha}\",\"ops\":[{\"op\":\"test\",\"path\":\"/b~1c\",\"value\":\"ok\"},{\"op\":\"replace\",\"path\":\"/a/0\",\"value\":4},{\"op\":\"add\",\"path\":\"/a/-\",\"value\":5},{\"op\":\"remove\",\"path\":\"/a/0\"}]}") catch { _ => { assert false; return } }
+    let patched = patch_document(base_v, patch_v) catch { _ => { assert false; return } }
+    assert canonical_doc_json(patched) == "{\"a\":[5],\"b/c\":\"ok\"}"
+    // Wrong expected digest fails atomically
+    let bad_exp = std.json.Value.parse("{\"expected\":\"0000\",\"ops\":[{\"op\":\"replace\",\"path\":\"/a/0\",\"value\":9}]}") catch { _ => { assert false; return } }
+    assert (try patch_document(patched, bad_exp)).is_err()
+    // Leading-zero array index rejected per RFC 6902
+    let bad_idx = std.json.Value.parse("{\"ops\":[{\"op\":\"test\",\"path\":\"/a/00\",\"value\":5}]}") catch { _ => { assert false; return } }
+    assert (try patch_document(patched, bad_idx)).is_err()
+
+    // 4. compile emits valid OceanConfig
+    let comp = cook_handle("compile", "{\"preset\":\"passage\"}") catch { _ => { assert false; return } }
+    assert comp.contains("\"pluginConfig\"") && comp.contains("\"patchOps\"")
+
+    // 5. Grant enforcement on water.configure / water.inspect / water.sample / water.clear
+    let read_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev1")
+    let cfg_args = "{\"value\":{\"spectral\":{\"level\":0.25,\"wind\":[-8,0],\"fetch\":80000},\"bodies\":[{\"id\":\"bay\",\"kind\":\"lake\",\"center\":[0,0],\"radius\":[8,6],\"height\":1,\"flow\":[0.7,0]}]}}"
+    assert (try pe_plugin.dispatch_author_command(ap, cmds, mut read_ctx, "water.configure", cfg_args)).is_err()
+
+    let stage_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev1")
+    let r_cfg = pe_plugin.dispatch_author_command(ap, cmds, mut stage_ctx, "water.configure", cfg_args) catch { _ => { assert false; return } }
+    assert r_cfg.contains("\"configured\":true") && r_cfg.contains("\"spectral\":true")
+    let r_insp = pe_plugin.dispatch_author_command(ap, cmds, mut stage_ctx, "water.inspect", "{}") catch { _ => { assert false; return } }
+    assert r_insp.contains("\"storageBytes\":4096")
+    let r_samp = pe_plugin.dispatch_author_command(ap, cmds, mut stage_ctx, "water.sample", "{\"tick\":0,\"points\":[[0,0.5,0],[20,-1,0]]}") catch { _ => { assert false; return } }
+    assert r_samp.contains("\"id\":\"bay\"") && r_samp.contains("\"id\":\"ocean\"")
+    let r_keep = pe_plugin.dispatch_author_command(ap, cmds, mut stage_ctx, "water.clear", "{\"keepSpectral\":true}") catch { _ => { assert false; return } }
+    assert r_keep.contains("\"spectral\":true") && r_keep.contains("\"bodies\":0")
+    let r_clr = pe_plugin.dispatch_author_command(ap, cmds, mut stage_ctx, "water.clear", "{}") catch { _ => { assert false; return } }
+    assert r_clr.contains("\"configured\":false")
+    assert (try pe_plugin.dispatch_author_command(ap, cmds, mut stage_ctx, "water.clear", "{}")).is_err()
+}
+
+// ============================================================================
+// 5. WGSL Layout Lockstep & RenderPlugin Encoding Tests
+// ============================================================================
+
+test "WGSL layout lockstep across all 14 GPU uniform and storage structs" {
+    assert OCEAN_SHADER_FILES.len() == 15u64
+
+    // 1. OceanUniform (std140, 96 B, align 16) matching common.wgsl
+    assert std.mem.size_of<OceanUniform>() == 96u64
+    assert std.Pod.pod_size<OceanUniform>() == 96u64
+    assert std.GpuLayout.gpu_size<OceanUniform>() == 96u64
+    assert std.GpuLayout.gpu_align<OceanUniform>() == 16u64
+    assert std.GpuLayout.gpu_rule<OceanUniform>() == "std140"
+    let u_opt: Option<OceanUniform> = .None
+    let u_wgsl = abi.Wgsl.wgsl_decl(u_opt)
+    assert u_wgsl.contains("size=96 align=16") && u_wgsl.contains("clock: vec4<f32>, // offset 0") && u_wgsl.contains("moved: vec4<f32>, // offset 80")
+    assert abi.C.c_decl(u_opt).contains("sizeof(OceanUniform) == 96")
+
+    // 2. SprayDropGpu (std430, 64 B, align 16) matching common.wgsl & spray_*.wgsl
+    assert std.mem.size_of<SprayDropGpu>() == 64u64 && std.GpuLayout.gpu_size<SprayDropGpu>() == 64u64
+    let sd_opt: Option<SprayDropGpu> = .None
+    assert abi.Wgsl.wgsl_decl(sd_opt).contains("size=64 align=16")
+
+    // 3. FftRootGpu (8 B), GpuVec4f (16 B), SeaHeaderGpu (128 B), SeaHullRecordGpu (64 B)
+    assert std.mem.size_of<FftRootGpu>() == 8u64 && std.GpuLayout.gpu_size<FftRootGpu>() == 8u64
+    assert std.mem.size_of<GpuVec4f>() == 16u64 && std.GpuLayout.gpu_size<GpuVec4f>() == 16u64
+    assert std.mem.size_of<SeaHeaderGpu>() == 128u64 && std.GpuLayout.gpu_size<SeaHeaderGpu>() == 128u64
+    assert std.mem.size_of<SeaHullRecordGpu>() == 64u64 && std.GpuLayout.gpu_size<SeaHullRecordGpu>() == 64u64
+    assert std.mem.size_of<SeaRockRecordGpu>() == 16u64 && std.GpuLayout.gpu_size<SeaRockRecordGpu>() == 16u64
+    assert std.mem.size_of<SeaShoreRecordGpu>() == 16u64 && std.GpuLayout.gpu_size<SeaShoreRecordGpu>() == 16u64
+
+    // 4. Hydrology GPU records matching bounded_water.wgsl
+    assert std.mem.size_of<HydroHeaderGpu>() == 64u64 && std.GpuLayout.gpu_size<HydroHeaderGpu>() == 64u64
+    assert std.mem.size_of<HydroPatchRecordGpu>() == 80u64 && std.GpuLayout.gpu_size<HydroPatchRecordGpu>() == 80u64
+    assert std.mem.size_of<HydroWaveRecordGpu>() == 32u64 && std.GpuLayout.gpu_size<HydroWaveRecordGpu>() == 32u64
+    assert std.mem.size_of<HydroDryRecordGpu>() == 48u64 && std.GpuLayout.gpu_size<HydroDryRecordGpu>() == 48u64
+    assert std.mem.size_of<HydroWakeRecordGpu>() == 32u64 && std.GpuLayout.gpu_size<HydroWakeRecordGpu>() == 32u64
+    assert std.mem.size_of<SprayStatsGpu>() == 256u64 && std.GpuLayout.gpu_size<SprayStatsGpu>() == 256u64
+}
+
+test "RenderPlugin lazy spectral allocation, PreCompute + Water command stream and resize" {
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 240u32, 1u64)
+    let rp = OceanRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev) catch { _ => { assert false; return } }
+    // Bounded-only initially: spectral resources (~7.76 MiB) are deferred!
+    assert inst.spectral is .None
+
+    let fv = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 240u32, origin: pe_math.Vec3.zero() }
+
+    // 1. Bounded-only scene keeps spectral deferred!
+    let b_cfg = OceanConfig.from_json_str("{\"bodies\":[{\"id\":\"bay\",\"kind\":\"ocean\",\"height\":0}]}") catch { _ => { assert false; return } }
+    let b_sim = OceanState.new(TerrainSurface.void_dry(), b_cfg, 1u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    dev.begin_frame()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, b_sim, fv)).is_ok()
+    assert inst.spectral is .None && inst.bounded_active && !inst.spectral_active
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Water, mut enc0, pass_ctx)).is_ok()
+    assert enc0.stream.compute_dispatches == 0u32 && enc0.stream.draw_calls == 1u32
+    let .Ok(f0) = try dev.queue_submit(enc0) else { assert false; return }
+    let _ = dev.complete_fence(f0)
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(_)
+
+    // 2. Activating spectral lazily creates all 9 compute + 3 spectral render pipelines and encodes PreCompute + Water!
+    let s_cfg = OceanConfig { spectral: .Some(SpectralConfig.default()), bodies: Vec.new<WaterBody>(), dry: Vec.new<DryDeck>(), ripples: Vec.new<ScheduledRipple>() }
+    let s_sim = OceanState.new(TerrainSurface.flat(-5.0f32, .Sea), s_cfg, 7u32, 0.0f32, .None) catch { _ => { assert false; return } }
+    s_sim.tick = 1u32
+    s_sim.rebuild_derived(.None)
+    dev.begin_frame()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, s_sim, fv)).is_ok()
+    assert inst.spectral is .Some(_) && inst.spectral_active
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Water, mut enc1, pass_ctx)).is_ok()
+    // 1 froth + 2 FFT + 1 floor + 1 force + 4 coast_step + 1 finish + 2 spray = 12 compute dispatches; 3 spectral draws!
+    assert enc1.stream.compute_dispatches == 12u32
+    assert enc1.stream.draw_calls == 3u32
+    let .Ok(f1) = try dev.queue_submit(enc1) else { assert false; return }
+    let _ = dev.complete_fence(f1)
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(_)
+
+    // 3. Resize rebuilds scene_copy + dependent bind groups cleanly
+    assert (try pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 640u32, 480u32)).is_ok()
+    assert inst.scene_copy_extent == [640u32, 480u32]
+}
+
+// ============================================================================
+// 6. SimPool Multi-Thread Determinism & pkg/verify Property-Based Tests
+// ============================================================================
+
+test "SimPool parallel wave and terrain bed evaluators match serial bit-for-bit" {
+    let .Some(p) = preset_by_name("passage") else { assert false; return }
+    let rt = SpectralRuntime.from_config(p.to_spectral(), p.seed)
+    let sea = empty_sea()
+    let sl = sea.len()
+    rt.pack_header(90u32, mut sea.items.slice_mut(0u64, sl))
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+
+    let pts = Vec.with_capacity<[f32; 2]>(256u64)
+    for i in 0u64..256u64 {
+        pts.push([(i % 16u64).to_f32() * 7.5f32 - 60.0f32, (i / 16u64).to_f32() * 7.5f32 - 60.0f32])
+    }
+    let serial = std.sync.SimPool.with_threads<Vec<WaveSample>>(1u64, || waves_sample_batch(basis, pts.view_of()))
+    let par4 = std.sync.SimPool.with_threads<Vec<WaveSample>>(4u64, || waves_sample_batch(basis, pts.view_of()))
+    assert serial.len() == par4.len()
+    for i in 0u64..serial.len() {
+        assert std.f32.to_bits(serial[i].height) == std.f32.to_bits(par4[i].height)
+        for k in 0u64..3u64 {
+            assert std.f32.to_bits(serial[i].normal[k]) == std.f32.to_bits(par4[i].normal[k])
+            assert std.f32.to_bits(serial[i].velocity[k]) == std.f32.to_bits(par4[i].velocity[k])
+        }
+    }
+
+    let slope = TerrainSurface.sloped_beach(-1.5f32, 0.04f32, -0.02f32)
+    let bed1 = Vec.filled<f32>(65536u64, 0.0f32)
+    let bed4 = Vec.filled<f32>(65536u64, 0.0f32)
+    std.sync.SimPool.with_threads<()>(1u64, || sample_terrain_bed(mut bed1.items.slice_mut(0u64, 65536u64), slope, [12.0f32, -8.0f32], .None))
+    std.sync.SimPool.with_threads<()>(4u64, || sample_terrain_bed(mut bed4.items.slice_mut(0u64, 65536u64), slope, [12.0f32, -8.0f32], .None))
+    for i in 0u64..65536u64 {
+        assert std.f32.to_bits(bed1[i]) == std.f32.to_bits(bed4[i])
+    }
+}
+
+test "pkg/verify PBT: spectral periodicity, Patch.tag roundtrip, shelf_share bounds and snapshot idempotency" {
+    let .Some(p) = preset_by_name("crossing") else { assert false; return }
+    let rt = SpectralRuntime.from_config(p.to_spectral(), p.seed)
+    let sea = empty_sea()
+    let sl = sea.len()
+    rt.pack_header(75u32, mut sea.items.slice_mut(0u64, sl))
+    let basis = waves_prepare(sea.view_of(), [0.0f32, 0.0f32])
+
+    // Property 1: Spectral wave evaluation is finite and 192m-periodic everywhere
+    verify.property(seed: 2026u64, trials: 40u64) { mut t =>
+        let x = t.int_span(-500i64, 500i64).to_f32() * 0.5f32
+        let z = t.int_span(-500i64, 500i64).to_f32() * 0.5f32
+        let a = waves_sample(basis, x, z)
+        let b = waves_sample(basis, x + 192.0f32, z - 192.0f32)
+        std.f32.is_finite(a.height) && a.normal[1u64] > 0.0f32 && approx(a.height, b.height, 1.0e-3f32)
+    }
+
+    // Property 2: Patch.tag() 14-bit body index + 2-bit ends + 8-bit shore_foam round-trips losslessly
+    verify.property(seed: 2027u64, trials: 50u64) { mut t =>
+        let body_idx = t.uint_span(0u64, 16000u64)
+        let ends = t.uint_span(0u64, 3u64).to_u8()
+        let lack_in = t.uint_span(0u64, 255u64).to_u32()
+        let sf = 1.0f32 - lack_in.to_f32() / 255.0f32
+        let patch = Patch {
+            id: "p", body: body_idx, kind: .Lake, a: pe_math.Vec2.zero(), d: pe_math.Vec2.one(),
+            aux: pe_math.Vec2.one(), h: 0.0f32, rise: 0.0f32, ends, velocity: pe_math.Vec3.zero(),
+            lo: pe_math.Vec2.zero(), hi: pe_math.Vec2.one(), first: 0u64, count: 0u64,
+            amplitude: 0.0f32, drag: 2.5f32, density: 1.0f32, shore_foam: sf,
+        }
+        let tag = patch.tag().to_u32()
+        let out_body = ((tag & 31u32) | ((tag >> 15u32) << 5u32)).to_u64()
+        let out_ends = ((tag >> 5u32) & 3u32).to_u8()
+        let out_lack = (tag >> 7u32) & 255u32
+        out_body == body_idx && out_ends == ends && out_lack == lack_in
+    }
+
+    // Property 3: shelf_share is always bounded in [0, 1]
+    verify.property(seed: 2028u64, trials: 50u64) { mut t =>
+        let x = t.int_span(-200i64, 200i64).to_f32()
+        let z = t.int_span(-200i64, 200i64).to_f32()
+        let sh = shelf_share(sea.view_of(), x, z)
+        sh >= 0.0f32 && sh <= 1.0f32
+    }
+}
+
+test "Phase 5.1 single-source @shader ocean Gerstner wave + Fresnel foam CPU deterministic kernel & std140/std430 ABI" {
+    assert std.mem.size_of<OceanWaveParamsGpu>() == 96u64
+    assert std.mem.align_of<OceanWaveParamsGpu>() == 16u64
+    assert std.mem.size_of<OceanWaveSampleGpu>() == 32u64
+    assert std.mem.align_of<OceanWaveSampleGpu>() == 16u64
+    assert std.mem.size_of<OceanWaveVertOut>() == 48u64
+
+    let params = OceanWaveParamsGpu.default_swell(2.35f32, 64u32)
+    let grid = Vec.with_capacity<Vec4>(64u64)
+    for i in 0u64..64u64 {
+        let gx = (i % 8u64).to_f32() * 3.5f32 - 12.25f32
+        let gz = (i / 8u64).to_f32() * 3.5f32 - 12.25f32
+        let depth = if i < 8u64 { 0.8f32 } else { 20.0f32 }
+        grid.push(Vec4.new(gx, gz, depth, 0.0f32))
+    }
+
+    let run_a = ocean_gerstner_eval_cpu(params, grid.view_of())
+    let run_b = ocean_gerstner_eval_cpu(params, grid.view_of())
+    assert run_a.len() == 64u64
+
+    let any_nonzero_y = false
+    for i in 0u64..64u64 {
+        let a = run_a[i]
+        let b = run_b[i]
+        // Exact bit-for-bit CPU determinism
+        assert std.f32.to_bits(a.disp_foam.x) == std.f32.to_bits(b.disp_foam.x)
+        assert std.f32.to_bits(a.disp_foam.y) == std.f32.to_bits(b.disp_foam.y)
+        assert std.f32.to_bits(a.disp_foam.z) == std.f32.to_bits(b.disp_foam.z)
+        assert std.f32.to_bits(a.disp_foam.w) == std.f32.to_bits(b.disp_foam.w)
+        assert std.f32.to_bits(a.color_fresnel.x) == std.f32.to_bits(b.color_fresnel.x)
+        assert std.f32.to_bits(a.color_fresnel.y) == std.f32.to_bits(b.color_fresnel.y)
+        assert std.f32.to_bits(a.color_fresnel.z) == std.f32.to_bits(b.color_fresnel.z)
+        assert std.f32.to_bits(a.color_fresnel.w) == std.f32.to_bits(b.color_fresnel.w)
+
+        // Physical invariants: finite height, bounded foam [0, 1], valid Schlick Fresnel [0.02, 1.0]
+        assert std.f32.is_finite(a.disp_foam.y)
+        if std.f32.abs(a.disp_foam.y) > 0.05f32 { any_nonzero_y = true }
+        assert a.disp_foam.w >= 0.0f32 && a.disp_foam.w <= 1.0f32
+        assert a.color_fresnel.w >= 0.0199f32 && a.color_fresnel.w <= 1.0001f32
+        assert a.color_fresnel.x >= 0.0f32 && a.color_fresnel.y >= 0.0f32 && a.color_fresnel.z >= 0.0f32
+    }
+    assert any_nonzero_y
+
+    // Vertex + fragment stages execute identically on CPU too
+    let vo = ocean_gerstner_vs(17u32, params)
+    assert std.f32.is_finite(vo.world_pos.y) && vo.world_normal.y > 0.1f32
+    let frag = ocean_gerstner_fs(vo.world_pos, vo.foam_factor, vo.world_normal, vo.crest_height, params)
+    assert std.f32.is_finite(frag.x) && frag.w == 1.0f32
+}

@@ -14,7 +14,7 @@ def manifest():
         license="Original engine example. Permission granted to use, modify and distribute with games.",
         description="Items in stacks, slot and weight capacity, equipment slots and transfers between declared holders.",
         sdk=dict(libraries={"inventory.rules":"inventory.rules"},
-                 scripts={"inventory.rules":(base/"rules.psy").read_text()},
+                 scripts={"inventory.rules":(base/"rules.venom").read_text()},
                  events={"inventory.changed":event(holder=text,item=text,delta=dict(type="integer"),count=count),
                          "inventory.equipped":event(holder=text,slot=text,item=text,previous=text),
                          "inventory.restored":event(holders=count)}))

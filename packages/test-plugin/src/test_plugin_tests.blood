@@ -1,0 +1,192 @@
+/// End-to-end integration tests & `pkg/verify` property-based tests for `test-plugin`.
+namespace test_plugin
+
+test "end_to_end_sim_water_render_author_grants_rebase_and_snapshot_restore" {
+    // 1. Topological dependency ordering: test-buoyancy -> test-ocean
+    let sim_reg = pe_plugin.SimRegistry.new()
+    let b_deps: Vec<str> = [OCEAN_PLUGIN_ID]
+    sim_reg.register(BUOYANCY_PLUGIN_ID, move b_deps, Vec.new<str>())?
+    sim_reg.register(OCEAN_PLUGIN_ID, Vec.new<str>(), Vec.new<str>())?
+    let order = sim_reg.order()
+    assert order[0u64] == OCEAN_PLUGIN_ID && order[1u64] == BUOYANCY_PLUGIN_ID
+
+    // 2. Initialize SimPlugin + step ticks + cross-domain WaterField buoyancy query
+    let ocean_sim = TestOceanSimPlugin {}
+    let state = pe_plugin.SimPlugin.init(ocean_sim, 1337u32, "{}")?
+    let craft = TestBuoyancyState {
+        craft_pos: pe_plugin.WorldPos.new(4.0f32, 0.5f32, 8.0f32)
+        craft_vel_y: 0.0f32
+        submerged_ticks: 0u32
+    }
+    let dt: f32 = 1.0f32 / 60.0f32
+    for t in 1u32..31u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt, seed: 1337u32, origin: state.origin }
+        pe_plugin.SimPlugin.pre_physics(ocean_sim, mut state, ctx)?
+        step_buoyancy(mut craft, state, t.to_f32() * dt, dt)?
+        pe_plugin.SimPlugin.post_physics(ocean_sim, mut state, ctx)?
+    }
+    assert state.tick == 30u32
+    assert craft.submerged_ticks > 0u32
+    assert craft.craft_pos.y > 0.5f32
+
+    // 3. Deterministic snapshot -> mutate -> restore -> bit-exact BLAKE3 digest match!
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let digest_before = pe_plugin.PluginState.digest(state)
+    assert digest_before == pe_codec.digest(snap.view_of())
+
+    // Floating-origin shift_frame rebase moves WorldPos buoys & updates origin
+    let pre_buoy0 = state.buoys[0u64]
+    let delta = pe_math.Vec3.new(-256.0f32, 0.0f32, 128.0f32)
+    pe_plugin.SimPlugin.shift_frame(ocean_sim, mut state, delta)?
+    assert state.buoys[0u64].x == pre_buoy0.x - 256.0f32
+    assert state.buoys[0u64].z == pre_buoy0.z + 128.0f32
+    assert state.origin.x == 256.0f32 && state.origin.z == -128.0f32
+    assert pe_plugin.PluginState.digest(state) != digest_before
+
+    // Restore brings state and digest back bit-for-bit!
+    pe_plugin.PluginState.restore(mut state, snap.view_of())?
+    assert pe_plugin.PluginState.digest(state) == digest_before
+    assert state.buoys[0u64] == pre_buoy0
+
+    // 4. RenderPlugin encoding PreCompute + Water onto pe-gpu-abi
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    dev.begin_frame()
+    let ocean_render = TestOceanRenderPlugin {}
+    let rinst = pe_plugin.RenderPlugin.create(ocean_render, mut dev)?
+    let frame = pe_plugin.FrameView.default()
+    pe_plugin.RenderPlugin.prepare(ocean_render, mut rinst, mut dev, state, frame)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: frame.origin,
+    }
+    pe_plugin.RenderPlugin.encode(ocean_render, mut rinst, .PreCompute, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(ocean_render, mut rinst, .Water, mut enc, pass_ctx)?
+    let fence = dev.queue_submit(enc)?
+    assert dev.complete_fence(fence)
+    let fh = dev.finish_frame()
+    assert fh.draw_calls == 1u32
+    assert fh.compute_dispatches == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == fh.cmd_count
+
+    // 5. AuthorPlugin commands, schema, and Grant enforcement
+    let author = TestOceanAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(author, mut creg)?
+    pe_plugin.AuthorPlugin.register_schemas(author, mut sreg)?
+    assert creg.len() == 2u64 && sreg.len() == 1u64
+
+    // Missing Stage grant fails closed
+    let reader_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-0")
+    let denied = try pe_plugin.dispatch_author_command(author, creg, mut reader_ctx, "testocean.configure", "{\"seaLevel\":3}")
+    assert denied.is_err()
+
+    // With Read + Stage grants, configure succeeds and inspect sees canonicalized config
+    let editor_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev-1")
+    let res_cfg = pe_plugin.dispatch_author_command(author, creg, mut editor_ctx, "testocean.configure", "{\"waveAmp\":0.8,\"seaLevel\":3.5}")?
+    assert res_cfg.contains("\"seaLevel\":3.5")
+    let res_ins = pe_plugin.dispatch_author_command(author, creg, mut editor_ctx, "testocean.inspect", "{}")?
+    assert res_ins.contains("\"seaLevel\":3.5,\"waveAmp\":0.8")
+}
+
+test "verify_pbt_ocean_state_snapshot_restore_digest_invariance" {
+    verify.property(seed: 20261225u64, trials: 128u64) { mut t =>
+        let tick = t.draw<u32>()
+        let sea = t.int_span(-100i64, 100i64).to_f32() * 0.25f32
+        let amp = t.uint_span(0u64, 40u64).to_f32() * 0.05f32
+        let phase = t.int_span(-500i64, 500i64).to_f32() * 0.01f32
+        let n_buoys = t.uint_span(0u64, 6u64)
+        let buoys = Vec.with_capacity<pe_plugin.WorldPos>(n_buoys)
+        for _ in 0u64..n_buoys {
+            let bx = t.int_span(-512i64, 512i64).to_f32()
+            let by = t.int_span(-64i64, 64i64).to_f32()
+            let bz = t.int_span(-512i64, 512i64).to_f32()
+            buoys.push(pe_plugin.WorldPos.new(bx, by, bz))
+        }
+        let s = TestOceanState {
+            tick, sea_level: sea, wave_amp: amp, phase,
+            origin: pe_math.Vec3.new(t.int_span(-1024i64, 1024i64).to_f32(), 0.0f32, t.int_span(-1024i64, 1024i64).to_f32()),
+            buoys: move buoys,
+        }
+        let snap1 = pe_plugin.PluginState.snapshot(s)
+        let d1 = pe_plugin.PluginState.digest(s)
+
+        let restored = TestOceanState.new(0.0f32, 0.0f32)
+        let ok = try pe_plugin.PluginState.restore(mut restored, snap1.view_of())
+        if ok.is_err() { return false }
+        let snap2 = pe_plugin.PluginState.snapshot(restored)
+        let d2 = pe_plugin.PluginState.digest(restored)
+        d1 == d2 && snap1 == snap2
+    }
+}
+
+test "verify_pbt_world_pos_floating_origin_shift_additivity_and_inverse" {
+    verify.property(seed: 9001u64, trials: 128u64) { mut t =>
+        // Exact integer-metre coordinates & rebase deltas have zero float rounding error
+        let p = pe_plugin.WorldPos.new(
+            t.int_span(-4096i64, 4096i64).to_f32(),
+            t.int_span(-1024i64, 1024i64).to_f32(),
+            t.int_span(-4096i64, 4096i64).to_f32(),
+        )
+        let d1 = pe_math.Vec3.new(
+            t.int_span(-2048i64, 2048i64).to_f32(),
+            t.int_span(-256i64, 256i64).to_f32(),
+            t.int_span(-2048i64, 2048i64).to_f32(),
+        )
+        let d2 = pe_math.Vec3.new(
+            t.int_span(-2048i64, 2048i64).to_f32(),
+            t.int_span(-256i64, 256i64).to_f32(),
+            t.int_span(-2048i64, 2048i64).to_f32(),
+        )
+        let chained = p.shift(d1).shift(d2)
+        let combined = p.shift(d1.add(d2))
+        let back = p.shift(d1).shift(d1.neg())
+        chained == combined && back == p
+    }
+}
+
+test "verify_pbt_f16_roundtrip_and_sorted_map_order_invariance" {
+    verify.property(seed: 4242u64, trials: 200u64) { mut t =>
+        let raw = t.draw<u16>()
+        let h = pe_math.Half.from_bits(raw)
+        if !h.is_nan() {
+            let back = pe_math.f16_from_f32(pe_math.f16_to_f32(raw))
+            if back != raw { return false }
+        }
+        // SortedMap insertion order invariance for 3 drawn keys
+        let k1 = "k_${t.uint_span(0u64, 50u64)}"
+        let k2 = "k_${t.uint_span(0u64, 50u64)}"
+        let k3 = "k_${t.uint_span(0u64, 50u64)}"
+        let v = t.draw<u32>()
+        let m_fwd = pe_codec.SortedMap.new<u32>()
+        let _ = m_fwd.insert(k1.clone(), v)
+        let _ = m_fwd.insert(k2.clone(), v)
+        let _ = m_fwd.insert(k3.clone(), v)
+        let m_rev = pe_codec.SortedMap.new<u32>()
+        let _ = m_rev.insert(k3, v)
+        let _ = m_rev.insert(k2, v)
+        let _ = m_rev.insert(k1, v)
+        m_fwd.keys_cloned() == m_rev.keys_cloned()
+    }
+}
+
+test "wasm_session_golden_math_and_all36_roundtrip_native" {
+    let hex_buf: [u8; 64] = [0u8; 64]
+    assert run_verify_golden_math(mut hex_buf) == 1u32
+    let got_hex = std.text.from_utf8_slice(hex_buf)?
+    assert got_hex == pe_math.GOLDEN_MICRO_MATH_BLAKE3_HEX
+
+    let handle = session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert session_frame(handle, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert hdr[0u64] == pe_gpu_abi.ABI_VERSION
+    assert hdr[5u64] == 1u32 && hdr[6u64] == 1u32
+
+    assert session_frame_all36(handle, mut hdr) == 1u32
+    assert hdr[5u64] == 4u32 && hdr[6u64] == 1u32
+    let cmds = Vec.filled<u32>(hdr[1u64].to_u64(), 0u32)
+    let got_cmds = session_read_cmds(handle, mut cmds.items.slice_mut(0u64, hdr[1u64].to_u64()))
+    assert got_cmds == hdr[1u64]
+    assert session_close(handle)
+}

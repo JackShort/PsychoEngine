@@ -1,0 +1,1579 @@
+/// Composable deterministic scored-point spatial queries (`type: "spots"`).
+/// Supports `navRing`, `navGrid`, `spots`, and `actors` generators with
+/// `reachable`, `pathCost`, `coverFrom`, `lineOfSight`, `exposure`, `distance`,
+/// `facing`/`dot`, and `spacing` criteria, plus portable polynomial `sin_cos_turn`.
+/// 1:1 port of `plugins/npc/src/runtime/spots.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+pub const MAX_CANDIDATES: u64 = 4096u64
+pub const MAX_RETURNED: u64 = 1024u64
+pub const MAX_CRITERIA: u64 = 128u64
+pub const MAX_NAV_BUDGET: u64 = 262144u64
+pub const MAX_RAYS: u64 = 16384u64
+pub const MAX_THREATS: u64 = 256u64
+
+/// Portable deterministic `(sin(2*pi*turn), cos(2*pi*turn))` using only IEEE-754
+/// `+`, `-`, `*`, `/` matching `plugins/npc/src/runtime/spots.rs::sin_cos_turn` bit-for-bit!
+@deterministic
+pub fn sin_cos_turn(turn: f64) -> (f64, f64) {
+    let t = turn - std.f64.floor(turn)
+    if t == 0.0 { return (0.0, 1.0) }
+    if t == 0.25 { return (1.0, 0.0) }
+    if t == 0.5 { return (0.0, -1.0) }
+    if t == 0.75 { return (-1.0, 0.0) }
+    let octant = std.f64.floor(t * 8.0).to_i32()
+    let u = t * 8.0 - octant.to_f64()
+    let frac = if (octant & 1i32) == 0i32 { u } else { 1.0 - u }
+    let x = frac * pe_math.FRAC_PI_4_F64
+    let x2 = x * x
+    let s = x * (1.0 + x2 * (-1.0 / 6.0
+        + x2 * (1.0 / 120.0
+            + x2 * (-1.0 / 5040.0
+                + x2 * (1.0 / 362880.0
+                    + x2 * (-1.0 / 39916800.0
+                        + x2 * (1.0 / 6227020800.0 - x2 / 1307674368000.0)))))))
+    let c = 1.0 + x2 * (-0.5
+        + x2 * (1.0 / 24.0
+            + x2 * (-1.0 / 720.0
+                + x2 * (1.0 / 40320.0
+                    + x2 * (-1.0 / 3628800.0
+                        + x2 * (1.0 / 479001600.0
+                            + x2 * (-1.0 / 87178291200.0
+                                + x2 / 20922789888000.0)))))))
+    match octant & 7i32 {
+        0i32 => (s, c)
+        1i32 => (c, s)
+        2i32 => (c, -s)
+        3i32 => (s, -c)
+        4i32 => (-s, -c)
+        5i32 => (-c, -s)
+        6i32 => (-c, s)
+        _ => (-s, c)
+    }
+}
+
+// ============================================================================
+// Query DTOs (`TargetRef`, `Generator`, `Criterion`, `SpotsQuery`, `SpotsReport`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum TargetRef {
+    Point { point: [f32; 3] }
+    Actor { actor: Reference }
+}
+
+pub fn TargetRef.from_json(v: std.json.Value) -> TargetRef fails { NpcError } {
+    match v {
+        .List { .. } => TargetRef.Point { point: json_as_vec3(v, "target")? }
+        .Str { .. } | .Object { .. } => TargetRef.Actor { actor: Reference.from_json(v)? }
+        _ => fail npc_err("target expects [x,y,z] or actor ID/handle")
+    }
+}
+
+@derive(Eq, Show)
+pub enum Generator {
+    NavRing {
+        center: Option<TargetRef>
+        min_radius: f32
+        max_radius: f32
+        rings: u64
+        spokes: u64
+        snap_to_nav: bool
+        snap_radius: Option<f32>
+        start_angle_deg: f32
+    }
+    NavGrid {
+        center: Option<TargetRef>
+        half_extent: f32
+        spacing: f32
+        snap_to_nav: bool
+        snap_radius: Option<f32>
+    }
+    Spots {
+        tags: Vec<str>
+        unclaimed: bool
+        include_owned: bool
+        owner: Option<str>
+        max_distance: Option<f32>
+        require_nav_valid: bool
+    }
+    Actors {
+        tag: Option<str>
+        team: Option<str>
+        exclude_self: bool
+        max_distance: Option<f32>
+        include_hidden: bool
+    }
+}
+
+pub fn Generator.from_json(v: std.json.Value) -> Generator fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("spots.from expects object") }
+    let kind_opt: Option<str> = .None
+    for i in 0u64..keys.len() {
+        if keys[i] == "kind" { kind_opt = .Some(json_as_str(values[i], "from.kind")?) }
+    }
+    let .Some(kind) = kind_opt else { fail npc_err("spots.from missing kind") }
+    if kind == "navRing" {
+        let center: Option<TargetRef> = .None
+        let min_radius = 0.0f32
+        let max_opt: Option<f32> = .None
+        let rings = 2u64
+        let spokes = 8u64
+        let snap_to_nav = true
+        let snap_radius: Option<f32> = .None
+        let start_angle_deg = 0.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let val = values[i]
+            if k == "kind" {}
+            else if k == "center" { match val { .Null => { center = .None }, _ => { center = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "minRadius" { min_radius = json_as_f32(val, k)? }
+            else if k == "maxRadius" { max_opt = .Some(json_as_f32(val, k)?) }
+            else if k == "rings" { rings = json_as_u64(val, k)? }
+            else if k == "spokes" { spokes = json_as_u64(val, k)? }
+            else if k == "snapToNav" { snap_to_nav = json_as_bool(val, k)? }
+            else if k == "snapRadius" { match val { .Null => { snap_radius = .None }, _ => { snap_radius = .Some(json_as_f32(val, k)?) } } }
+            else if k == "startAngleDeg" { start_angle_deg = json_as_f32(val, k)? }
+            else { fail npc_err("unknown navRing field '${k}'") }
+        }
+        let .Some(max_radius) = max_opt else { fail npc_err("navRing missing maxRadius") }
+        return Generator.NavRing { center: move center, min_radius, max_radius, rings, spokes, snap_to_nav, snap_radius, start_angle_deg }
+    }
+    if kind == "navGrid" {
+        let center: Option<TargetRef> = .None
+        let half_opt: Option<f32> = .None
+        let spacing = 1.5f32
+        let snap_to_nav = true
+        let snap_radius: Option<f32> = .None
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let val = values[i]
+            if k == "kind" {}
+            else if k == "center" { match val { .Null => { center = .None }, _ => { center = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "halfExtent" { half_opt = .Some(json_as_f32(val, k)?) }
+            else if k == "spacing" { spacing = json_as_f32(val, k)? }
+            else if k == "snapToNav" { snap_to_nav = json_as_bool(val, k)? }
+            else if k == "snapRadius" { match val { .Null => { snap_radius = .None }, _ => { snap_radius = .Some(json_as_f32(val, k)?) } } }
+            else { fail npc_err("unknown navGrid field '${k}'") }
+        }
+        let .Some(half_extent) = half_opt else { fail npc_err("navGrid missing halfExtent") }
+        return Generator.NavGrid { center: move center, half_extent, spacing, snap_to_nav, snap_radius }
+    }
+    if kind == "spots" {
+        let tags = Vec.new<str>()
+        let unclaimed = false
+        let include_owned = true
+        let owner: Option<str> = .None
+        let max_distance: Option<f32> = .None
+        let require_nav_valid = true
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let val = values[i]
+            if k == "kind" {}
+            else if k == "tags" { tags = json_as_str_vec(val, k)? }
+            else if k == "unclaimed" { unclaimed = json_as_bool(val, k)? }
+            else if k == "includeOwned" { include_owned = json_as_bool(val, k)? }
+            else if k == "owner" { match val { .Null => { owner = .None }, _ => { owner = .Some(json_as_str(val, k)?) } } }
+            else if k == "maxDistance" { match val { .Null => { max_distance = .None }, _ => { max_distance = .Some(json_as_f32(val, k)?) } } }
+            else if k == "requireNavValid" { require_nav_valid = json_as_bool(val, k)? }
+            else { fail npc_err("unknown spots generator field '${k}'") }
+        }
+        return Generator.Spots { tags: move tags, unclaimed, include_owned, owner: move owner, max_distance, require_nav_valid }
+    }
+    if kind == "actors" {
+        let tag: Option<str> = .None
+        let team: Option<str> = .None
+        let exclude_self = true
+        let max_distance: Option<f32> = .None
+        let include_hidden = false
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let val = values[i]
+            if k == "kind" {}
+            else if k == "tag" { match val { .Null => { tag = .None }, _ => { tag = .Some(json_as_str(val, k)?) } } }
+            else if k == "team" { match val { .Null => { team = .None }, _ => { team = .Some(json_as_str(val, k)?) } } }
+            else if k == "excludeSelf" { exclude_self = json_as_bool(val, k)? }
+            else if k == "maxDistance" { match val { .Null => { max_distance = .None }, _ => { max_distance = .Some(json_as_f32(val, k)?) } } }
+            else if k == "includeHidden" { include_hidden = json_as_bool(val, k)? }
+            else { fail npc_err("unknown actors generator field '${k}'") }
+        }
+        return Generator.Actors { tag: move tag, team: move team, exclude_self, max_distance, include_hidden }
+    }
+    fail npc_err("unknown spots generator kind '${kind}'")
+}
+
+@derive(Eq)
+pub enum Criterion {
+    Reachable { name: Option<str>, from: Option<TargetRef>, max_cost: Option<f32>, filter: bool, weight: f32 }
+    PathCost { name: Option<str>, from: Option<TargetRef>, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, filter: bool, weight: f32 }
+    CoverFrom {
+        name: Option<str>, from: Option<TargetRef>, from_list: Vec<TargetRef>, any: bool,
+        offset: Option<f32>, target_offset: Option<f32>, layer: u32, mask: u32, terrain: bool,
+        filter: bool, weight: f32
+    }
+    LineOfSight {
+        name: Option<str>, to: TargetRef, want: bool,
+        offset: Option<f32>, target_offset: Option<f32>, layer: u32, mask: u32, terrain: bool,
+        filter: bool, weight: f32
+    }
+    Exposure { name: Option<str>, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, offset: Option<f32>, filter: bool, weight: f32 }
+    Distance { name: Option<str>, to: Option<TargetRef>, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32 }
+    Facing {
+        name: Option<str>, of: Option<Reference>, to: Option<TargetRef>, direction: Option<[f32; 3]>,
+        min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32
+    }
+    Spacing {
+        name: Option<str>, team: Option<str>, tag: Option<str>, include_claimed_spots: bool,
+        min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32
+    }
+}
+
+pub fn Criterion.from_json(v: std.json.Value) -> Criterion fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("spots criterion expects object") }
+    let kind_opt: Option<str> = .None
+    for i in 0u64..keys.len() {
+        if keys[i] == "kind" { kind_opt = .Some(json_as_str(values[i], "criterion.kind")?) }
+    }
+    let .Some(kind) = kind_opt else { fail npc_err("spots criterion missing kind") }
+    if kind == "reachable" {
+        let name: Option<str> = .None
+        let from: Option<TargetRef> = .None
+        let max_cost: Option<f32> = .None
+        let filter = true
+        let weight = 0.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "maxCost" { match val { .Null => { max_cost = .None }, _ => { max_cost = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown reachable field '${k}'") }
+        }
+        return Criterion.Reachable { name: move name, from: move from, max_cost, filter, weight }
+    }
+    if kind == "pathCost" {
+        let name: Option<str> = .None; let from: Option<TargetRef> = .None
+        let min: Option<f32> = .None; let max: Option<f32> = .None; let prefer: Option<f32> = .None
+        let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown pathCost field '${k}'") }
+        }
+        return Criterion.PathCost { name: move name, from: move from, min, max, prefer, filter, weight }
+    }
+    if kind == "coverFrom" {
+        let name: Option<str> = .None; let from: Option<TargetRef> = .None; let from_list = Vec.new<TargetRef>()
+        let any = false; let offset: Option<f32> = .None; let target_offset: Option<f32> = .None
+        let layer = 0xffff_ffffu32; let mask = 0xffff_ffffu32; let terrain = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "from" { match val { .Null => { from = .None }, _ => { from = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "fromList" {
+                let .List { items } = val else { fail npc_err("coverFrom.fromList expects array") }
+                for j in 0u64..items.len() { from_list.push(TargetRef.from_json(items[j])?) }
+            }
+            else if k == "any" { any = json_as_bool(val, k)? }
+            else if k == "offset" { match val { .Null => { offset = .None }, _ => { offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "targetOffset" { match val { .Null => { target_offset = .None }, _ => { target_offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "layer" { layer = json_as_u32(val, k)? }
+            else if k == "mask" { mask = json_as_u32(val, k)? }
+            else if k == "terrain" { terrain = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown coverFrom field '${k}'") }
+        }
+        return Criterion.CoverFrom { name: move name, from: move from, from_list: move from_list, any, offset, target_offset, layer, mask, terrain, filter, weight }
+    }
+    if kind == "lineOfSight" {
+        let name: Option<str> = .None; let to_opt: Option<TargetRef> = .None; let want = true
+        let offset: Option<f32> = .None; let target_offset: Option<f32> = .None
+        let layer = 0xffff_ffffu32; let mask = 0xffff_ffffu32; let terrain = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "to" { to_opt = .Some(TargetRef.from_json(val)?) }
+            else if k == "want" { want = json_as_bool(val, k)? }
+            else if k == "offset" { match val { .Null => { offset = .None }, _ => { offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "targetOffset" { match val { .Null => { target_offset = .None }, _ => { target_offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "layer" { layer = json_as_u32(val, k)? }
+            else if k == "mask" { mask = json_as_u32(val, k)? }
+            else if k == "terrain" { terrain = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown lineOfSight field '${k}'") }
+        }
+        let .Some(to) = to_opt else { fail npc_err("lineOfSight missing to") }
+        return Criterion.LineOfSight { name: move name, to: move to, want, offset, target_offset, layer, mask, terrain, filter, weight }
+    }
+    if kind == "exposure" {
+        let name: Option<str> = .None; let min: Option<f32> = .None; let max: Option<f32> = .None
+        let prefer: Option<f32> = .None; let offset: Option<f32> = .None; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "offset" { match val { .Null => { offset = .None }, _ => { offset = .Some(json_as_f32(val, k)?) } } }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown exposure field '${k}'") }
+        }
+        return Criterion.Exposure { name: move name, min, max, prefer, offset, filter, weight }
+    }
+    if kind == "distance" {
+        let name: Option<str> = .None; let to: Option<TargetRef> = .None; let min: Option<f32> = .None
+        let max: Option<f32> = .None; let prefer: Option<f32> = .None; let planar = false; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "to" { match val { .Null => { to = .None }, _ => { to = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown distance field '${k}'") }
+        }
+        return Criterion.Distance { name: move name, to: move to, min, max, prefer, planar, filter, weight }
+    }
+    if kind == "facing" || kind == "dot" {
+        let name: Option<str> = .None; let of: Option<Reference> = .None; let to: Option<TargetRef> = .None
+        let direction: Option<[f32; 3]> = .None; let min: Option<f32> = .None; let max: Option<f32> = .None
+        let prefer: Option<f32> = .None; let planar = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "of" { match val { .Null => { of = .None }, _ => { of = .Some(Reference.from_json(val)?) } } }
+            else if k == "to" { match val { .Null => { to = .None }, _ => { to = .Some(TargetRef.from_json(val)?) } } }
+            else if k == "direction" { match val { .Null => { direction = .None }, _ => { direction = .Some(json_as_vec3(val, k)?) } } }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown facing field '${k}'") }
+        }
+        return Criterion.Facing { name: move name, of: move of, to: move to, direction, min, max, prefer, planar, filter, weight }
+    }
+    if kind == "spacing" {
+        let name: Option<str> = .None; let team: Option<str> = .None; let tag: Option<str> = .None
+        let include_claimed_spots = false; let min: Option<f32> = .None; let max: Option<f32> = .None
+        let prefer: Option<f32> = .None; let planar = true; let filter = false; let weight = 1.0f32
+        for i in 0u64..keys.len() {
+            let k = keys[i]; let val = values[i]
+            if k == "kind" {}
+            else if k == "name" { match val { .Null => { name = .None }, _ => { name = .Some(json_as_str(val, k)?) } } }
+            else if k == "team" { match val { .Null => { team = .None }, _ => { team = .Some(json_as_str(val, k)?) } } }
+            else if k == "tag" { match val { .Null => { tag = .None }, _ => { tag = .Some(json_as_str(val, k)?) } } }
+            else if k == "includeClaimedSpots" { include_claimed_spots = json_as_bool(val, k)? }
+            else if k == "min" { match val { .Null => { min = .None }, _ => { min = .Some(json_as_f32(val, k)?) } } }
+            else if k == "max" { match val { .Null => { max = .None }, _ => { max = .Some(json_as_f32(val, k)?) } } }
+            else if k == "prefer" { match val { .Null => { prefer = .None }, _ => { prefer = .Some(json_as_f32(val, k)?) } } }
+            else if k == "planar" { planar = json_as_bool(val, k)? }
+            else if k == "filter" { filter = json_as_bool(val, k)? }
+            else if k == "weight" { weight = json_as_f32(val, k)? }
+            else { fail npc_err("unknown spacing field '${k}'") }
+        }
+        return Criterion.Spacing { name: move name, team: move team, tag: move tag, include_claimed_spots, min, max, prefer, planar, filter, weight }
+    }
+    fail npc_err("unknown spots criterion kind '${kind}'")
+}
+
+pub struct SpotsQuery {
+    pub kind: Option<str>
+    pub actor: Option<Reference>
+    pub origin: Option<[f32; 3]>
+    pub from: Generator
+    pub criteria: Vec<Criterion>
+    pub limit: u64
+    pub max_candidates: u64
+    pub nav_profile: str
+    pub nav_budget: u64
+    pub eye_height: f32
+    pub include_rejected: bool
+}
+
+pub fn SpotsQuery.from_json(v: std.json.Value) -> SpotsQuery fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("spots query expects object") }
+    let kind: Option<str> = .None
+    let actor: Option<Reference> = .None
+    let origin: Option<[f32; 3]> = .None
+    let from_opt: Option<Generator> = .None
+    let criteria = Vec.new<Criterion>()
+    let limit = 8u64
+    let max_candidates = 32u64
+    let nav_profile: str = "walk"
+    let nav_budget = 1024u64
+    let eye_height = 1.2f32
+    let include_rejected = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "type" { match val { .Null => { kind = .None }, _ => { kind = .Some(json_as_str(val, k)?) } } }
+        else if k == "actor" { match val { .Null => { actor = .None }, _ => { actor = .Some(Reference.from_json(val)?) } } }
+        else if k == "origin" { match val { .Null => { origin = .None }, _ => { origin = .Some(json_as_vec3(val, k)?) } } }
+        else if k == "from" { from_opt = .Some(Generator.from_json(val)?) }
+        else if k == "criteria" {
+            let .List { items } = val else { fail npc_err("spots.criteria expects array") }
+            for j in 0u64..items.len() { criteria.push(Criterion.from_json(items[j])?) }
+        }
+        else if k == "limit" { limit = json_as_u64(val, k)? }
+        else if k == "maxCandidates" { max_candidates = json_as_u64(val, k)? }
+        else if k == "navProfile" { nav_profile = json_as_str(val, k)? }
+        else if k == "navBudget" { nav_budget = json_as_u64(val, k)? }
+        else if k == "eyeHeight" { eye_height = json_as_f32(val, k)? }
+        else if k == "includeRejected" { include_rejected = json_as_bool(val, k)? }
+        else { fail npc_err("unknown spots query field '${k}'") }
+    }
+    let .Some(from) = from_opt else { fail npc_err("spots query missing from") }
+    SpotsQuery {
+        kind: move kind, actor: move actor, origin, from: move from, criteria: move criteria,
+        limit, max_candidates, nav_profile, nav_budget, eye_height, include_rejected,
+    }
+}
+
+pub fn SpotsQuery.from_json_str(text: str) -> SpotsQuery fails { NpcError } {
+    SpotsQuery.from_json(parse_json_str(text)?)?
+}
+
+@derive(Eq, Show)
+pub struct CriterionScore {
+    pub name: str
+    pub kind: str
+    pub passed: bool
+    pub score: f32
+    pub weighted: f32
+    pub raw: Option<f32>
+    pub blocker: Option<str>
+    pub nearest: Option<str>
+}
+
+pub fn CriterionScore.clone_cs(c: CriterionScore) -> CriterionScore {
+    CriterionScore {
+        name: c.name.clone(), kind: c.kind.clone(), passed: c.passed,
+        score: c.score, weighted: c.weighted, raw: c.raw,
+        blocker: match c.blocker { .Some(s) => .Some(s.clone()), .None => .None },
+        nearest: match c.nearest { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+@derive(Eq)
+pub struct ScoredCandidate {
+    pub rank: u64
+    pub id: Option<str>
+    pub owner: Option<str>
+    pub position: [f32; 3]
+    pub facing: Option<[f32; 3]>
+    pub tags: Vec<str>
+    pub claimed: Option<u32>
+    pub capacity: Option<u32>
+    pub available: Option<u32>
+    pub score: f32
+    pub breakdown: Vec<CriterionScore>
+}
+
+@derive(Eq, Show)
+pub struct RejectedCandidate {
+    pub id: Option<str>
+    pub position: [f32; 3]
+    pub reason: str
+    pub breakdown: Vec<CriterionScore>
+}
+
+@derive(Eq)
+pub struct SpotsReport {
+    pub kind: str
+    pub origin: [f32; 3]
+    pub evaluated: u64
+    pub passed: u64
+    pub returned: u64
+    pub expansions: u64
+    pub rays: u64
+    pub budget_exhausted: bool
+    pub candidates: Vec<ScoredCandidate>
+    pub rejected: Vec<RejectedCandidate>
+}
+
+// ============================================================================
+// Validation & Execution (`spots.rs`)
+// ============================================================================
+
+priv fn check_weight(w: f32) fails { NpcError } {
+    if !f32_abs_le(w, 1000.0f32) { fail npc_err("criterion weight must be finite within ±1000") }
+}
+
+priv fn check_crit_range(min: Option<f32>, max: Option<f32>, prefer: Option<f32>, lo: f32, hi: f32) fails { NpcError } {
+    if min is .Some(v) { if !f32_in_range(v, lo, hi) { fail npc_err("criterion bound outside ${lo}..=${hi}") } }
+    if max is .Some(v) { if !f32_in_range(v, lo, hi) { fail npc_err("criterion bound outside ${lo}..=${hi}") } }
+    if prefer is .Some(v) { if !f32_in_range(v, lo, hi) { fail npc_err("criterion bound outside ${lo}..=${hi}") } }
+    if min is .Some(a) {
+        if max is .Some(b) { if a > b { fail npc_err("criterion min exceeds max") } }
+    }
+}
+
+pub fn SpotsQuery.validate(q: SpotsQuery) fails { NpcError } {
+    if q.kind is .Some(k) {
+        if k != "spots" { fail npc_err("spots query expects type 'spots'") }
+    }
+    let bad_orig = match q.origin { .Some(p) => !coordinate_valid(p), .None => false }
+    if q.limit < 1u64 || q.limit > MAX_RETURNED
+        || q.max_candidates < 1u64 || q.max_candidates > MAX_CANDIDATES
+        || q.criteria.len() > MAX_CRITERIA
+        || q.nav_budget < 1u64 || q.nav_budget > MAX_NAV_BUDGET
+        || !valid_npc_name(q.nav_profile)
+        || !f32_in_range(q.eye_height, 0.0f32, 10.0f32)
+        || bad_orig
+    {
+        fail npc_err("spots: check limit (1–${MAX_RETURNED}), maxCandidates (1–${MAX_CANDIDATES}), criteria (0–${MAX_CRITERIA}), navBudget (1–${MAX_NAV_BUDGET}), eyeHeight (0–10)")
+    }
+    match q.from {
+        .NavRing { min_radius, max_radius, rings, spokes, snap_radius, start_angle_deg, .. } => {
+            let bad_sr = match snap_radius { .Some(r) => !f32_in_range(r, 0.05f32, 256.0f32), .None => false }
+            if !f32_in_range(min_radius, 0.0f32, 10000.0f32)
+                || !f32_in_range(max_radius, 0.05f32, 10000.0f32)
+                || max_radius < min_radius
+                || rings < 1u64 || rings > 64u64
+                || spokes < 3u64 || spokes > 256u64
+                || bad_sr
+                || !f32_abs_le(start_angle_deg, 3600.0f32)
+            {
+                fail npc_err("spots.from.navRing: invalid radius (0–10000), rings (1–64) or spokes (3–256)")
+            }
+        }
+        .NavGrid { half_extent, spacing, snap_radius, .. } => {
+            let bad_sr = match snap_radius { .Some(r) => !f32_in_range(r, 0.05f32, 256.0f32), .None => false }
+            if !f32_in_range(half_extent, 0.1f32, 10000.0f32) || !f32_in_range(spacing, 0.25f32, 1000.0f32) || bad_sr {
+                fail npc_err("spots.from.navGrid: invalid halfExtent (0.1–10000) or spacing (0.25–1000)")
+            }
+        }
+        .Spots { tags, owner, max_distance, .. } => {
+            let bad_tags = tags.len() > MAX_SPOT_TAGS
+            if !bad_tags {
+                for i in 0u64..tags.len() { if !valid_npc_name(tags[i]) { bad_tags = true; break } }
+            }
+            let bad_own = match owner { .Some(o) => !valid_npc_name(o), .None => false }
+            let bad_md = match max_distance { .Some(d) => !f32_in_range(d, 0.0f32, 1000000.0f32), .None => false }
+            if bad_tags || bad_own || bad_md {
+                fail npc_err("spots.from.spots: invalid tags, owner or maxDistance")
+            }
+        }
+        .Actors { tag, team, max_distance, .. } => {
+            let bad_t = match tag { .Some(t) => !valid_npc_name(t), .None => false }
+            let bad_tm = match team { .Some(t) => !valid_npc_name(t), .None => false }
+            let bad_md = match max_distance { .Some(d) => !f32_in_range(d, 0.0f32, 1000000.0f32), .None => false }
+            if bad_t || bad_tm || bad_md {
+                fail npc_err("spots.from.actors: invalid tag, team or maxDistance")
+            }
+        }
+    }
+    for i in 0u64..q.criteria.len() {
+        match q.criteria[i] {
+            .Reachable { max_cost, weight, .. } => {
+                check_weight(weight)?
+                if max_cost is .Some(m) {
+                    if !f32_in_range(m, 0.0f32, 1000000.0f32) { fail npc_err("criteria[${i}]: maxCost outside 0–1000000") }
+                }
+            }
+            .PathCost { min, max, prefer, weight, .. } => {
+                check_weight(weight)?
+                check_crit_range(min, max, prefer, 0.0f32, 1000000.0f32)?
+            }
+            .CoverFrom { from, from_list, offset, target_offset, weight, .. } => {
+                check_weight(weight)?
+                let total = (if from is .Some(_) { 1u64 } else { 0u64 }) + from_list.len()
+                if total == 0u64 || total > MAX_THREATS {
+                    fail npc_err("criteria[${i}]: coverFrom requires 1–${MAX_THREATS} threat targets")
+                }
+                if offset is .Some(v) { if !f32_in_range(v, -10.0f32, 20.0f32) { fail npc_err("criteria[${i}]: offset outside -10..20") } }
+                if target_offset is .Some(v) { if !f32_in_range(v, -10.0f32, 20.0f32) { fail npc_err("criteria[${i}]: offset outside -10..20") } }
+            }
+            .LineOfSight { offset, target_offset, weight, .. } => {
+                check_weight(weight)?
+                if offset is .Some(v) { if !f32_in_range(v, -10.0f32, 20.0f32) { fail npc_err("criteria[${i}]: offset outside -10..20") } }
+                if target_offset is .Some(v) { if !f32_in_range(v, -10.0f32, 20.0f32) { fail npc_err("criteria[${i}]: offset outside -10..20") } }
+            }
+            .Exposure { min, max, prefer, offset, weight, .. } => {
+                check_weight(weight)?
+                check_crit_range(min, max, prefer, 0.0f32, 100000.0f32)?
+                if offset is .Some(v) { if !f32_in_range(v, -10.0f32, 20.0f32) { fail npc_err("criteria[${i}]: offset outside -10..20") } }
+            }
+            .Distance { min, max, prefer, weight, .. } => {
+                check_weight(weight)?
+                check_crit_range(min, max, prefer, 0.0f32, 1000000.0f32)?
+            }
+            .Facing { direction, min, max, prefer, weight, .. } => {
+                check_weight(weight)?
+                check_crit_range(min, max, prefer, -1.0f32, 1.0f32)?
+                if direction is .Some(dir) {
+                    if !offset_valid(dir) || vector_d3(dir).length_squared() <= 1.0e-12 {
+                        fail npc_err("criteria[${i}]: facing direction must be nonzero")
+                    }
+                }
+            }
+            .Spacing { team, tag, min, max, prefer, weight, .. } => {
+                check_weight(weight)?
+                check_crit_range(min, max, prefer, 0.0f32, 1000000.0f32)?
+                if team is .Some(t) { if !valid_npc_name(t) { fail npc_err("criteria[${i}]: invalid spacing team") } }
+                if tag is .Some(t) { if !valid_npc_name(t) { fail npc_err("criteria[${i}]: invalid spacing tag") } }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn quantize_mm(p: [f32; 3]) -> [i64; 3] {
+    [
+        round_f64_ties_away(p[0u64].to_f64() * 1000.0).to_i64(),
+        round_f64_ties_away(p[1u64].to_f64() * 1000.0).to_i64(),
+        round_f64_ties_away(p[2u64].to_f64() * 1000.0).to_i64(),
+    ]
+}
+
+priv fn quantize_key(q: [i64; 3]) -> str {
+    "${q[0u64]},${q[1u64]},${q[2u64]}"
+}
+
+@deterministic
+priv fn cmp_mm(a: [i64; 3], b: [i64; 3]) -> Ordering {
+    for i in 0u64..3u64 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+@deterministic
+priv fn metric_distance(plane: Option<Plane>, a: pe_math.DVec3, b: pe_math.DVec3, planar: bool) -> f64 {
+    let delta = if plane is .Some(pl) {
+        project_plane(pl, a.sub(b))
+    } else if planar {
+        pe_math.DVec3.new(a.x - b.x, 0.0, a.z - b.z)
+    } else {
+        a.sub(b)
+    }
+    delta.length()
+}
+
+@deterministic
+priv fn score_range(value: f64, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, scale_fallback: f64) -> f64 {
+    if prefer is .Some(pref) {
+        let p = pref.to_f64()
+        let lo = match min { .Some(v) => v.to_f64(), .None => 0.0 }
+        let hi = match max { .Some(v) => v.to_f64(), .None => pe_math.f64_max(std.f64.abs(p), 1.0) * 2.0 }
+        let span = pe_math.f64_max(hi - lo, 0.001)
+        pe_math.f64_clamp(1.0 - (std.f64.abs(value - p) / span), 0.0, 1.0)
+    } else if max is .Some(hi_f) {
+        let lo = match min { .Some(v) => v.to_f64(), .None => 0.0 }
+        let span = pe_math.f64_max(hi_f.to_f64() - lo, 0.001)
+        pe_math.f64_clamp(1.0 - (pe_math.f64_max(value - lo, 0.0) / span), 0.0, 1.0)
+    } else if min is .Some(lo_f) {
+        let span = pe_math.f64_max(lo_f.to_f64(), 0.001)
+        pe_math.f64_clamp(value / span, 0.0, 1.0)
+    } else if scale_fallback > 0.0 {
+        pe_math.f64_clamp(value / scale_fallback, 0.0, 1.0)
+    } else {
+        1.0 / (1.0 + pe_math.f64_max(value, 0.0))
+    }
+}
+
+priv struct RawCandidate {
+    gen_index: u64
+    id: Option<str>
+    owner: Option<str>
+    position: [f32; 3]
+    facing: Option<[f32; 3]>
+    tags: Vec<str>
+    claimed: Option<u32>
+    capacity: Option<u32>
+    available: Option<u32>
+}
+
+priv fn spots_resolve_ref(scene: NpcScene, r: Reference) -> str fails { NpcError } {
+    match r {
+        .Id { id } => {
+            if (scene.generation(id) is .None) || !scene.poses.contains(id) {
+                fail npc_err("spots: actor ${id} does not exist or is inactive")
+            }
+            id.clone()
+        }
+        .Handle { handle } => {
+            if handle.world != scene.world_id || scene.generation(handle.id) != .Some(handle.generation) {
+                fail npc_err("stale_reference ${handle.id}#${handle.generation}")
+            }
+            handle.id.clone()
+        }
+    }
+}
+
+@deterministic
+priv fn spots_actor_forward(scene: NpcScene, plan_opt: Option<NpcPlan>, id: str) -> pe_math.DVec3 {
+    let local_fwd: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    if plan_opt is .Some(plan) {
+        if plan.config.agents.get_view(id) is .Some(ag) {
+            if plan.config.profiles.get_view(ag.profile) is .Some(pr) {
+                local_fwd = pr.forward
+            }
+        }
+    }
+    let .Some(pose) = scene.poses.get_view(id) else { return pe_math.DVec3.new(0.0, 0.0, -1.0) }
+    let rot = dquat_from_f32_norm(pose.rotation)
+    if scene.physics.plane is .Some(pl) {
+        let facing = match dvec3_try_normalize(project_plane(pl, vector_d3(local_fwd))) {
+            .Some(v) => v, .None => pe_math.DVec3.unit_x()
+        }
+        match dvec3_try_normalize(project_plane(pl, rot.mul_vec3(facing))) {
+            .Some(v) => v, .None => pe_math.DVec3.unit_x()
+        }
+    } else {
+        let lf = match dvec3_try_normalize(vector_d3(local_fwd)) {
+            .Some(v) => v, .None => pe_math.DVec3.new(0.0, 0.0, -1.0)
+        }
+        match dvec3_try_normalize(rot.mul_vec3(lf)) {
+            .Some(v) => v, .None => pe_math.DVec3.new(0.0, 0.0, -1.0)
+        }
+    }
+}
+
+priv fn spots_resolve_target_point(
+    scene: NpcScene,
+    plan_opt: Option<NpcPlan>,
+    target: TargetRef,
+    eye_offset: Option<f32>,
+) -> (pe_math.DVec3, Option<str>) fails { NpcError } {
+    match target {
+        .Point { point } => {
+            if !coordinate_valid(point) { fail npc_err("spots: point outside ±100 km") }
+            let v = vector_d3(point)
+            if eye_offset is .Some(dy) { v.y += dy.to_f64() }
+            (v, .None)
+        }
+        .Actor { actor } => {
+            let id = spots_resolve_ref(scene, actor)?
+            let .Some(pose) = scene.pose(id) else { fail npc_err("spots: actor ${id} is inactive or disabled") }
+            let v = match plan_opt {
+                .Some(pl) => match pl.config.targets.get_view(id) {
+                    .Some(t) => local_point(pose, t.offset)
+                    .None => vector_d3(pose.translation)
+                }
+                .None => vector_d3(pose.translation)
+            }
+            if eye_offset is .Some(dy) { v.y += dy.to_f64() }
+            (v, .Some(id))
+        }
+    }
+}
+
+@derive(Copy)
+priv enum FacingMode {
+    FlankOf { pos: pe_math.DVec3, forward: pe_math.DVec3 }
+    CandidateToward { target: pe_math.DVec3 }
+    Direction { dir: pe_math.DVec3 }
+}
+
+priv enum ResolvedCrit {
+    Reachable { name: str, start: [f32; 3], probe_key: str, max_cost: Option<f32>, filter: bool, weight: f32 }
+    PathCost { name: str, start: [f32; 3], probe_key: str, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, filter: bool, weight: f32 }
+    CoverFrom { name: str, threats: Vec<(pe_math.DVec3, Option<str>)>, any: bool, offset: f32, layer: u32, mask: u32, terrain: bool, filter: bool, weight: f32 }
+    LineOfSight { name: str, target_pt: pe_math.DVec3, target_id: Option<str>, want: bool, offset: f32, layer: u32, mask: u32, terrain: bool, filter: bool, weight: f32 }
+    Exposure { name: str, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, offset: f32, filter: bool, weight: f32 }
+    Distance { name: str, target: pe_math.DVec3, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32 }
+    Facing { name: str, mode: FacingMode, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32 }
+    Spacing { name: str, peers: Vec<(str, pe_math.DVec3)>, min: Option<f32>, max: Option<f32>, prefer: Option<f32>, planar: bool, filter: bool, weight: f32 }
+}
+
+priv fn resolve_nav_start_fn(
+    scene: NpcScene,
+    actor_id: Option<str>,
+    query_origin: Option<[f32; 3]>,
+    origin: [f32; 3],
+    from_opt: Option<TargetRef>,
+) -> (str, [f32; 3]) fails { NpcError } {
+    match from_opt {
+        .Some(.Actor { actor }) => {
+            let id = spots_resolve_ref(scene, actor)?
+            let .Some(p) = scene.pose(id) else { fail npc_err("spots: actor ${id} inactive") }
+            ("actor:${id}", p.translation)
+        }
+        .Some(.Point { point }) => {
+            if !coordinate_valid(point) { fail npc_err("spots: nav start outside ±100 km") }
+            ("pt:${quantize_key(quantize_mm(point))}", point)
+        }
+        .None => {
+            if actor_id is .Some(id) {
+                let pt = match query_origin {
+                    .Some(o) => o
+                    .None => match scene.pose(id) { .Some(p) => p.translation, .None => origin }
+                }
+                ("actor:${id}", pt)
+            } else {
+                ("pt:${quantize_key(quantize_mm(origin))}", origin)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn opt_str_eq(opt: Option<str>, s: str) -> bool {
+    match opt { .Some(v) => v == s, .None => false }
+}
+
+@deterministic
+priv fn flatten_facing(plane: Option<Plane>, planar: bool, v: pe_math.DVec3) -> pe_math.DVec3 {
+    if plane is .Some(pl) { project_plane(pl, v) }
+    else if planar { pe_math.DVec3.new(v.x, 0.0, v.z) }
+    else { v }
+}
+
+/// Evaluates a `SpotsQuery` deterministically against `scene`, optional `plan`, and optional live `storage`.
+@deterministic
+pub fn run_spots_query(
+    scene: NpcScene,
+    plan_opt: Option<NpcPlan>,
+    storage_opt: Option<NpcStorage>,
+    query: SpotsQuery,
+) -> SpotsReport fails { NpcError } {
+    query.validate()?
+    let actor_id: Option<str> = match query.actor {
+        .Some(r) => .Some(spots_resolve_ref(scene, r)?)
+        .None => .None
+    }
+    let origin_vec = if query.origin is .Some(o) {
+        vector_d3(o)
+    } else if actor_id is .Some(id) {
+        let .Some(pose) = scene.pose(id) else { fail npc_err("spots: actor ${id} is inactive or disabled") }
+        vector_d3(pose.translation)
+    } else {
+        pe_math.DVec3.zero()
+    }
+    let origin = position_f3(origin_vec)
+    let plane = scene.physics.plane
+
+    // Resolve claimable spots if needed
+    let need_spots = query.from is .Spots { .. }
+    if !need_spots {
+        for i in 0u64..query.criteria.len() {
+            if query.criteria[i] is .Spacing { include_claimed_spots: true, .. } {
+                need_spots = true
+                break
+            }
+        }
+    }
+    let resolved_spots = pe_codec.SortedMap.new<ResolvedSpot>()
+    if need_spots {
+        if plan_opt is .Some(plan) {
+            if storage_opt is .Some(st) {
+                resolved_spots = st.resolve_spots(plan, scene)
+            } else {
+                let empty_cl = Vec.new<Claim>()
+                for i in 0u64..plan.spots.len() {
+                    if plan.spots.key_at(i) is .Some(k) && plan.spots.val_at_view(i) is .Some(sp) {
+                        let _ = resolved_spots.insert(k.to_owned(), sp.resolve([0.0f32, 0.0f32, 0.0f32], scene, empty_cl.view_of()))
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Generate candidates within max_candidates budget
+    let raw_candidates = Vec.new<RawCandidate>()
+    match query.from {
+        .NavRing { center, min_radius, max_radius, rings, spokes, snap_to_nav, snap_radius, start_angle_deg } => {
+            let center_vec = match center {
+                .Some(t) => spots_resolve_target_point(scene, plan_opt, t, .None)?.0
+                .None => origin_vec
+            }
+            let snap_r = match snap_radius { .Some(r) => r, .None => 1.5f32 }
+            let seen = pe_codec.SortedMap.new<bool>()
+            let base_turn = start_angle_deg.to_f64() / 360.0
+            let stop = false
+            for r_idx in 0u64..rings {
+                if stop { break }
+                let radius = if rings == 1u64 {
+                    max_radius.to_f64()
+                } else {
+                    min_radius.to_f64() + (max_radius.to_f64() - min_radius.to_f64()) * (r_idx.to_f64() / (rings - 1u64).to_f64())
+                }
+                for s_idx in 0u64..spokes {
+                    if raw_candidates.len() >= query.max_candidates { stop = true; break }
+                    let turn = base_turn + (s_idx.to_f64() / spokes.to_f64())
+                    let (sin_a, cos_a) = sin_cos_turn(turn)
+                    let pt: [f32; 3] = [
+                        (center_vec.x + radius * cos_a).to_f32(),
+                        center_vec.y.to_f32(),
+                        (center_vec.z + radius * sin_a).to_f32(),
+                    ]
+                    if snap_to_nav {
+                        if scene.walk_mesh is .Some(mesh) {
+                            let .Some(snapped) = mesh.snap(query.nav_profile, pt, snap_r)? else { continue }
+                            pt = snapped
+                        } else if !(scene.terrain.form is .Void) && (plane is .None) {
+                            pt[1u64] = scene.terrain.height(pt[0u64], pt[2u64])
+                        }
+                    }
+                    pt = zero_vec3(pt)
+                    let qk = quantize_key(quantize_mm(pt))
+                    if !coordinate_valid(pt) || seen.contains(qk) { continue }
+                    let _ = seen.insert(qk, true)
+                    let idx = raw_candidates.len()
+                    raw_candidates.push(RawCandidate {
+                        gen_index: idx, id: .None, owner: .None, position: pt, facing: .None,
+                        tags: Vec.new<str>(), claimed: .None, capacity: .None, available: .None,
+                    })
+                }
+            }
+        }
+        .NavGrid { center, half_extent, spacing, snap_to_nav, snap_radius } => {
+            let center_vec = match center {
+                .Some(t) => spots_resolve_target_point(scene, plan_opt, t, .None)?.0
+                .None => origin_vec
+            }
+            let snap_r = match snap_radius { .Some(r) => r, .None => 1.5f32 }
+            let steps = std.f32.floor(half_extent / spacing).to_i32()
+            let max_probes = if query.max_candidates * 16u64 > 65536u64 { query.max_candidates * 16u64 } else { 65536u64 }
+            let probes: u64 = 0u64
+            let seen = pe_codec.SortedMap.new<bool>()
+            let stop = false
+            let gz = -steps
+            while gz <= steps && !stop {
+                let gx = -steps
+                while gx <= steps {
+                    if raw_candidates.len() >= query.max_candidates || probes >= max_probes { stop = true; break }
+                    probes += 1u64
+                    let pt: [f32; 3] = [
+                        (center_vec.x + gx.to_f64() * spacing.to_f64()).to_f32(),
+                        center_vec.y.to_f32(),
+                        (center_vec.z + gz.to_f64() * spacing.to_f64()).to_f32(),
+                    ]
+                    if snap_to_nav {
+                        if scene.walk_mesh is .Some(mesh) {
+                            let .Some(snapped) = mesh.snap(query.nav_profile, pt, snap_r)? else { gx += 1i32; continue }
+                            pt = snapped
+                        } else if !(scene.terrain.form is .Void) && (plane is .None) {
+                            pt[1u64] = scene.terrain.height(pt[0u64], pt[2u64])
+                        }
+                    }
+                    pt = zero_vec3(pt)
+                    let qk = quantize_key(quantize_mm(pt))
+                    if !coordinate_valid(pt) || seen.contains(qk) { gx += 1i32; continue }
+                    let _ = seen.insert(qk, true)
+                    let idx = raw_candidates.len()
+                    raw_candidates.push(RawCandidate {
+                        gen_index: idx, id: .None, owner: .None, position: pt, facing: .None,
+                        tags: Vec.new<str>(), claimed: .None, capacity: .None, available: .None,
+                    })
+                    gx += 1i32
+                }
+                gz += 1i32
+            }
+        }
+        .Spots { tags, unclaimed, include_owned, owner, max_distance, require_nav_valid } => {
+            for i in 0u64..resolved_spots.len() {
+                if raw_candidates.len() >= query.max_candidates { break }
+                let .Some(spot) = resolved_spots.val_at_view(i) else { continue }
+                if !spot.active { continue }
+                if require_nav_valid && !spot.nav_valid { continue }
+                if owner is .Some(want_owner) {
+                    if !opt_str_eq(spot.owner, want_owner) { continue }
+                }
+                let has_all_tags = for ti in 0u64..tags.len() {
+                    if !vec_contains_str(spot.tags.view_of(), tags[ti]) { break false }
+                } else { true }
+                if !has_all_tags { continue }
+                if unclaimed {
+                    let owned_by_self = false
+                    if include_owned {
+                        if actor_id is .Some(me) {
+                            for hi in 0u64..spot.holders.len() {
+                                if spot.holders[hi].holder.id == me { owned_by_self = true; break }
+                            }
+                        }
+                    }
+                    if spot.available == 0u32 && !owned_by_self { continue }
+                }
+                if max_distance is .Some(max_d) {
+                    if metric_distance(plane, vector_d3(spot.position), origin_vec, false) > max_d.to_f64() { continue }
+                }
+                let idx = raw_candidates.len()
+                raw_candidates.push(RawCandidate {
+                    gen_index: idx, id: .Some(spot.id.clone()),
+                    owner: match spot.owner { .Some(o) => .Some(o.clone()), .None => .None },
+                    position: spot.position, facing: .Some(spot.facing),
+                    tags: clone_str_vec(spot.tags.view_of()),
+                    claimed: .Some(spot.claimed), capacity: .Some(spot.capacity), available: .Some(spot.available),
+                })
+            }
+        }
+        .Actors { tag, team, exclude_self, max_distance, include_hidden } => {
+            let pkeys = scene.poses.keys_cloned()
+            for i in 0u64..pkeys.len() {
+                if raw_candidates.len() >= query.max_candidates { break }
+                let id = pkeys[i]
+                if exclude_self && opt_str_eq(actor_id, id) { continue }
+                let .Some(pose) = scene.pose(id) else { continue }
+                if !include_hidden && (!pose.visible || pose.opacity <= 0.0f32) { continue }
+                if tag is .Some(want_tag) {
+                    if !scene.has_tag(id, want_tag) { continue }
+                }
+                if team is .Some(want_team) {
+                    let actor_team: Option<str> = match plan_opt {
+                        .Some(pl) => match pl.config.agents.get_view(id) {
+                            .Some(a) => match a.team { .Some(tm) => .Some(tm.clone()), .None => .None }
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    if !opt_str_eq(actor_team, want_team) { continue }
+                }
+                if max_distance is .Some(max_d) {
+                    if metric_distance(plane, vector_d3(pose.translation), origin_vec, false) > max_d.to_f64() { continue }
+                }
+                let idx = raw_candidates.len()
+                let fwd = position_f3(spots_actor_forward(scene, plan_opt, id))
+                raw_candidates.push(RawCandidate {
+                    gen_index: idx, id: .Some(id.clone()), owner: .None,
+                    position: pose.translation, facing: .Some(fwd),
+                    tags: scene.tags_of(id), claimed: .None, capacity: .None, available: .None,
+                })
+            }
+        }
+    }
+
+    // 2. Pre-resolve criteria targets & build shared QueryIndex
+    let shared_index = scene.physics.query_index()
+    let nav_expansions: u64 = 0u64
+    let rays_used: u64 = 0u64
+    let budget_exhausted = false
+
+    let prepared = Vec.with_capacity<ResolvedCrit>(query.criteria.len())
+    for idx in 0u64..query.criteria.len() {
+        match query.criteria[idx] {
+            .Reachable { name, from, max_cost, filter, weight } => {
+                if scene.walk_mesh is .None { fail npc_err("spots: reachable criterion requires play.navigation") }
+                let (pkey, start) = resolve_nav_start_fn(scene, actor_id, query.origin, origin, from)?
+                let cname = match name { .Some(n) => n.clone(), .None => "reachable" }
+                prepared.push(ResolvedCrit.Reachable { name: cname, start, probe_key: pkey, max_cost, filter, weight })
+            }
+            .PathCost { name, from, min, max, prefer, filter, weight } => {
+                if scene.walk_mesh is .None { fail npc_err("spots: pathCost criterion requires play.navigation") }
+                let (pkey, start) = resolve_nav_start_fn(scene, actor_id, query.origin, origin, from)?
+                let cname = match name { .Some(n) => n.clone(), .None => "pathCost" }
+                prepared.push(ResolvedCrit.PathCost { name: cname, start, probe_key: pkey, min, max, prefer, filter, weight })
+            }
+            .CoverFrom { name, from, from_list, any, offset, target_offset, layer, mask, terrain, filter, weight } => {
+                let threats = Vec.new<(pe_math.DVec3, Option<str>)>()
+                if from is .Some(f) { threats.push(spots_resolve_target_point(scene, plan_opt, f, target_offset)?) }
+                for j in 0u64..from_list.len() {
+                    threats.push(spots_resolve_target_point(scene, plan_opt, from_list[j], target_offset)?)
+                }
+                let cname = match name { .Some(n) => n.clone(), .None => "coverFrom" }
+                let off = match offset { .Some(v) => v, .None => query.eye_height }
+                prepared.push(ResolvedCrit.CoverFrom { name: cname, threats: move threats, any, offset: off, layer, mask, terrain, filter, weight })
+            }
+            .LineOfSight { name, to, want, offset, target_offset, layer, mask, terrain, filter, weight } => {
+                let (tpt, tid) = spots_resolve_target_point(scene, plan_opt, to, target_offset)?
+                let cname = match name { .Some(n) => n.clone(), .None => "lineOfSight" }
+                let off = match offset { .Some(v) => v, .None => query.eye_height }
+                prepared.push(ResolvedCrit.LineOfSight { name: cname, target_pt: tpt, target_id: move tid, want, offset: off, layer, mask, terrain, filter, weight })
+            }
+            .Exposure { name, min, max, prefer, offset, filter, weight } => {
+                let cname = match name { .Some(n) => n.clone(), .None => "exposure" }
+                let off = match offset { .Some(v) => v, .None => query.eye_height }
+                prepared.push(ResolvedCrit.Exposure { name: cname, min, max, prefer, offset: off, filter, weight })
+            }
+            .Distance { name, to, min, max, prefer, planar, filter, weight } => {
+                let target = match to {
+                    .Some(t) => spots_resolve_target_point(scene, plan_opt, t, .None)?.0
+                    .None => origin_vec
+                }
+                let cname = match name { .Some(n) => n.clone(), .None => "distance" }
+                prepared.push(ResolvedCrit.Distance { name: cname, target, min, max, prefer, planar, filter, weight })
+            }
+            .Facing { name, of, to, direction, min, max, prefer, planar, filter, weight } => {
+                let mode = if of is .Some(r) {
+                    let id = spots_resolve_ref(scene, r)?
+                    let .Some(pose) = scene.pose(id) else { fail npc_err("criteria[${idx}]: actor ${id} inactive") }
+                    FacingMode.FlankOf { pos: vector_d3(pose.translation), forward: spots_actor_forward(scene, plan_opt, id) }
+                } else if to is .Some(t) {
+                    FacingMode.CandidateToward { target: spots_resolve_target_point(scene, plan_opt, t, .None)?.0 }
+                } else if direction is .Some(dir) {
+                    FacingMode.Direction { dir: vector_d3(dir).normalize() }
+                } else if actor_id is .Some(id) {
+                    FacingMode.Direction { dir: spots_actor_forward(scene, plan_opt, id) }
+                } else {
+                    FacingMode.Direction { dir: pe_math.DVec3.new(0.0, 0.0, -1.0) }
+                }
+                let cname = match name { .Some(n) => n.clone(), .None => "facing" }
+                prepared.push(ResolvedCrit.Facing { name: cname, mode: move mode, min, max, prefer, planar, filter, weight })
+            }
+            .Spacing { name, team, tag, include_claimed_spots, min, max, prefer, planar, filter, weight } => {
+                let eff_team: Option<str> = match team {
+                    .Some(tm) => .Some(tm.clone())
+                    .None => if tag is .Some(_) {
+                        .None
+                    } else if actor_id is .Some(aid) {
+                        match plan_opt {
+                            .Some(pl) => match pl.config.agents.get_view(aid) {
+                                .Some(a) => match a.team { .Some(tm) => .Some(tm.clone()), .None => .None }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                    } else { .None }
+                }
+                let peers = Vec.new<(str, pe_math.DVec3)>()
+                let pkeys = scene.poses.keys_cloned()
+                for pi in 0u64..pkeys.len() {
+                    let id = pkeys[pi]
+                    if opt_str_eq(actor_id, id) { continue }
+                    let .Some(pose) = scene.pose(id) else { continue }
+                    if eff_team is .Some(want_team) {
+                        let actor_team: Option<str> = match plan_opt {
+                            .Some(pl) => match pl.config.agents.get_view(id) {
+                                .Some(a) => match a.team { .Some(tm) => .Some(tm.clone()), .None => .None }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        if !opt_str_eq(actor_team, want_team) { continue }
+                    }
+                    if tag is .Some(want_tag) {
+                        if !scene.has_tag(id, want_tag) { continue }
+                    }
+                    peers.push((id.clone(), vector_d3(pose.translation)))
+                }
+                if include_claimed_spots {
+                    for si in 0u64..resolved_spots.len() {
+                        let .Some(spot) = resolved_spots.val_at_view(si) else { continue }
+                        if !spot.active { continue }
+                        let has_other = for hi in 0u64..spot.holders.len() {
+                            if !opt_str_eq(actor_id, spot.holders[hi].holder.id) { break true }
+                        } else { false }
+                        if has_other { peers.push(("spot:${spot.id}", vector_d3(spot.position))) }
+                    }
+                }
+                let cname = match name { .Some(n) => n.clone(), .None => "spacing" }
+                prepared.push(ResolvedCrit.Spacing { name: cname, peers: move peers, min, max, prefer, planar, filter, weight })
+            }
+        }
+    }
+
+    // 3. Score and filter each candidate deterministically
+    let evaluated = raw_candidates.len()
+    let passing_idx = Vec.new<u64>()
+    let passing = Vec.new<ScoredCandidate>()
+    let rejected = Vec.new<RejectedCandidate>()
+    let cfg_opt: Option<NpcConfig> = match plan_opt { .Some(pl) => .Some(pl.config), .None => .None }
+    let moved = match storage_opt { .Some(st) => st.moved, .None => [0.0f32, 0.0f32, 0.0f32] }
+
+    for ci in 0u64..raw_candidates.len() {
+        let cand = raw_candidates[ci]
+        let cand_vec = vector_d3(cand.position)
+        let total_score = 0.0
+        let breakdown = Vec.with_capacity<CriterionScore>(prepared.len())
+        let failed_reason: Option<str> = .None
+        let nav_cache = pe_codec.SortedMap.new<Option<f32>>()
+
+        for ki in 0u64..prepared.len() {
+            match prepared[ki] {
+                .Reachable { name, start, probe_key, max_cost, filter, weight } => {
+                    let cost: Option<f32> = match nav_cache.get_view(probe_key) {
+                        .Some(cached) => cached.to_owned()
+                        .None => {
+                            let rem = if query.nav_budget > nav_expansions { query.nav_budget - nav_expansions } else { 0u64 }
+                            let (c, exp, hit_lim) = match scene.walk_mesh {
+                                .Some(mesh) => mesh.path_cost(start, cand.position, rem)
+                                .None => (Option<f32>.None, 0u64, false)
+                            }
+                            nav_expansions += exp
+                            if hit_lim { budget_exhausted = true }
+                            let _ = nav_cache.insert(probe_key.clone(), c)
+                            c
+                        }
+                    }
+                    let passed = match cost {
+                        .Some(c) => match max_cost { .Some(m) => c <= m, .None => true }
+                        .None => false
+                    }
+                    let score = if passed { 1.0 } else { 0.0 }
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "reachable", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw: match cost { .Some(c) => .Some(zero_f32(c)), .None => .None },
+                        blocker: .None, nearest: .None,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+                .PathCost { name, start, probe_key, min, max, prefer, filter, weight } => {
+                    let cost: Option<f32> = match nav_cache.get_view(probe_key) {
+                        .Some(cached) => cached.to_owned()
+                        .None => {
+                            let rem = if query.nav_budget > nav_expansions { query.nav_budget - nav_expansions } else { 0u64 }
+                            let (c, exp, hit_lim) = match scene.walk_mesh {
+                                .Some(mesh) => mesh.path_cost(start, cand.position, rem)
+                                .None => (Option<f32>.None, 0u64, false)
+                            }
+                            nav_expansions += exp
+                            if hit_lim { budget_exhausted = true }
+                            let _ = nav_cache.insert(probe_key.clone(), c)
+                            c
+                        }
+                    }
+                    let (passed, score): (bool, f64) = match cost {
+                        .None => (false, 0.0)
+                        .Some(c) => {
+                            let ok_lo = match min { .Some(lo) => c >= lo, .None => true }
+                            let ok_hi = match max { .Some(hi) => c <= hi, .None => true }
+                            (ok_lo && ok_hi, score_range(c.to_f64(), min, max, prefer, 0.0))
+                        }
+                    }
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "pathCost", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw: match cost { .Some(c) => .Some(zero_f32(c)), .None => .None },
+                        blocker: .None, nearest: .None,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+                .CoverFrom { name, threats, any, offset, layer, mask, terrain, filter, weight } => {
+                    let eye = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
+                    let covered: u64 = 0u64
+                    let first_blocker: Option<str> = .None
+                    for ti in 0u64..threats.len() {
+                        if rays_used >= MAX_RAYS { budget_exhausted = true; break }
+                        rays_used += 1u64
+                        let (tpt, tid) = threats[ti]
+                        let hit = ray_blocker_indexed(
+                            shared_index, scene.terrain, eye, tpt,
+                            actor_id, tid, layer, mask, terrain,
+                        )
+                        if hit is .Some(b) {
+                            covered += 1u64
+                            if first_blocker is .None { first_blocker = .Some(b) }
+                        }
+                    }
+                    let total = if threats.len() > 0u64 { threats.len() } else { 1u64 }
+                    let passed = if any { covered > 0u64 } else { covered == total }
+                    let score = covered.to_f64() / total.to_f64()
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "coverFrom", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw: .Some(zero_f32(score.to_f32())), blocker: move first_blocker, nearest: .None,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+                .LineOfSight { name, target_pt, target_id, want, offset, layer, mask, terrain, filter, weight } => {
+                    let eye = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
+                    let blocker: Option<str> = if rays_used >= MAX_RAYS {
+                        budget_exhausted = true
+                        .Some("rayBudget")
+                    } else {
+                        rays_used += 1u64
+                        ray_blocker_indexed(
+                            shared_index, scene.terrain, eye, target_pt,
+                            actor_id, target_id, layer, mask, terrain,
+                        )
+                    }
+                    let clear = blocker is .None
+                    let passed = clear == want
+                    let score = if passed { 1.0 } else { 0.0 }
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "lineOfSight", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw: .Some(if clear { 1.0f32 } else { 0.0f32 }), blocker: move blocker, nearest: .None,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+                .Exposure { name, min, max, prefer, offset, filter, weight } => {
+                    let sample = pe_math.DVec3.new(cand_vec.x, cand_vec.y + offset.to_f64(), cand_vec.z)
+                    let (exp, hit_lim) = point_exposure(
+                        cfg_opt, moved, scene, shared_index, actor_id, sample, mut rays_used, MAX_RAYS,
+                    )?
+                    if hit_lim { budget_exhausted = true }
+                    let ok_lo = match min { .Some(lo) => exp >= lo, .None => true }
+                    let ok_hi = match max { .Some(hi) => exp <= hi, .None => true }
+                    let passed = ok_lo && ok_hi
+                    let score = score_range(exp.to_f64(), min, max, prefer, 64.0)
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "exposure", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw: .Some(exp), blocker: .None, nearest: .None,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+                .Distance { name, target, min, max, prefer, planar, filter, weight } => {
+                    let d = metric_distance(plane, cand_vec, target, planar)
+                    let d32 = zero_f32(d.to_f32())
+                    let ok_lo = match min { .Some(lo) => d32 >= lo, .None => true }
+                    let ok_hi = match max { .Some(hi) => d32 <= hi, .None => true }
+                    let passed = ok_lo && ok_hi
+                    let score = score_range(d, min, max, prefer, 0.0)
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "distance", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw: .Some(d32), blocker: .None, nearest: .None,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+                .Facing { name, mode, min, max, prefer, planar, filter, weight } => {
+                    let dot = match mode {
+                        .FlankOf { pos, forward } => {
+                            let oa = dvec3_try_normalize(flatten_facing(plane, planar, forward))
+                            let ob = dvec3_try_normalize(flatten_facing(plane, planar, cand_vec.sub(pos)))
+                            match oa {
+                                .Some(u) => match ob { .Some(v) => pe_math.f64_clamp(u.dot(v), -1.0, 1.0), .None => 0.0 }
+                                .None => 0.0
+                            }
+                        }
+                        .CandidateToward { target } => {
+                            let cand_fwd = match cand.facing { .Some(f) => vector_d3(f), .None => cand_vec.sub(origin_vec) }
+                            let oa = dvec3_try_normalize(flatten_facing(plane, planar, cand_fwd))
+                            let ob = dvec3_try_normalize(flatten_facing(plane, planar, target.sub(cand_vec)))
+                            match oa {
+                                .Some(u) => match ob { .Some(v) => pe_math.f64_clamp(u.dot(v), -1.0, 1.0), .None => 0.0 }
+                                .None => 0.0
+                            }
+                        }
+                        .Direction { dir } => {
+                            let oa = dvec3_try_normalize(flatten_facing(plane, planar, dir))
+                            let ob = dvec3_try_normalize(flatten_facing(plane, planar, cand_vec.sub(origin_vec)))
+                            match oa {
+                                .Some(u) => match ob { .Some(v) => pe_math.f64_clamp(u.dot(v), -1.0, 1.0), .None => 0.0 }
+                                .None => 0.0
+                            }
+                        }
+                    }
+                    let dot32 = zero_f32(dot.to_f32())
+                    let ok_lo = match min { .Some(lo) => dot32 >= lo, .None => true }
+                    let ok_hi = match max { .Some(hi) => dot32 <= hi, .None => true }
+                    let passed = ok_lo && ok_hi
+                    let score = match prefer {
+                        .Some(pref) => pe_math.f64_clamp(1.0 - std.f64.abs(dot - pref.to_f64()) * 0.5, 0.0, 1.0)
+                        .None => pe_math.f64_clamp((dot + 1.0) * 0.5, 0.0, 1.0)
+                    }
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "facing", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw: .Some(dot32), blocker: .None, nearest: .None,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+                .Spacing { name, peers, min, max, prefer, planar, filter, weight } => {
+                    let has_best = false
+                    let best_d = 0.0
+                    let best_name: str = ""
+                    for pi in 0u64..peers.len() {
+                        let (pid, ppos) = peers[pi]
+                        if cand.id is .Some(cid) {
+                            if cid == pid || pid == "spot:${cid}" { continue }
+                        }
+                        let d = metric_distance(plane, cand_vec, ppos, planar)
+                        if !has_best || d < best_d || (d == best_d && (pe_codec.cmp_str_bytes(pid, best_name) is .Less)) {
+                            has_best = true
+                            best_d = d
+                            best_name = pid.clone()
+                        }
+                    }
+                    let (passed, score, raw, nearest): (bool, f64, Option<f32>, Option<str>) = if !has_best {
+                        (true, 1.0, Option<f32>.None, Option<str>.None)
+                    } else {
+                        let d32 = zero_f32(best_d.to_f32())
+                        let ok_lo = match min { .Some(lo) => d32 >= lo, .None => true }
+                        let ok_hi = match max { .Some(hi) => d32 <= hi, .None => true }
+                        let s = if prefer is .Some(pref) {
+                            let p = pe_math.f64_max(pref.to_f64(), 0.001)
+                            if max is .Some(hi_f) {
+                                let lo = match min { .Some(v) => v.to_f64(), .None => 0.0 }
+                                let span = pe_math.f64_max(hi_f.to_f64() - lo, 0.001)
+                                pe_math.f64_clamp(1.0 - (std.f64.abs(best_d - p) / span), 0.0, 1.0)
+                            } else {
+                                pe_math.f64_clamp(best_d / p, 0.0, 1.0)
+                            }
+                        } else if min is .Some(lo_f) {
+                            pe_math.f64_clamp(best_d / pe_math.f64_max(lo_f.to_f64(), 0.001), 0.0, 1.0)
+                        } else {
+                            pe_math.f64_clamp(best_d / 10.0, 0.0, 1.0)
+                        }
+                        (ok_lo && ok_hi, s, .Some(d32), .Some(best_name))
+                    }
+                    let weighted = score * weight.to_f64()
+                    total_score += weighted
+                    breakdown.push(CriterionScore {
+                        name: name.clone(), kind: "spacing", passed,
+                        score: zero_f32(score.to_f32()), weighted: zero_f32(weighted.to_f32()),
+                        raw, blocker: .None, nearest: move nearest,
+                    })
+                    if filter && !passed { failed_reason = .Some("filter:${name}"); break }
+                }
+            }
+        }
+
+        if failed_reason is .Some(reason) {
+            if query.include_rejected {
+                rejected.push(RejectedCandidate {
+                    id: match cand.id { .Some(s) => .Some(s.clone()), .None => .None },
+                    position: cand.position, reason, breakdown: move breakdown,
+                })
+            }
+        } else {
+            passing_idx.push(cand.gen_index)
+            passing.push(ScoredCandidate {
+                rank: 0u64,
+                id: match cand.id { .Some(s) => .Some(s.clone()), .None => .None },
+                owner: match cand.owner { .Some(s) => .Some(s.clone()), .None => .None },
+                position: cand.position, facing: cand.facing,
+                tags: clone_str_vec(cand.tags.view_of()),
+                claimed: cand.claimed, capacity: cand.capacity, available: cand.available,
+                score: zero_f32(total_score.to_f32()), breakdown: move breakdown,
+            })
+        }
+    }
+
+    // 4. Deterministic total ordering: score desc -> ID asc (Some before None) -> quantize_mm asc -> gen_index asc
+    let n_pass = passing.len()
+    let si: u64 = 1u64
+    while si < n_pass {
+        let sj = si
+        while sj > 0u64 {
+            let a = passing[sj - 1u64]
+            let b = passing[sj]
+            let sc = total_cmp_f32(b.score, a.score)
+            let better = match sc {
+                .Greater => true
+                .Less => false
+                .Equal => {
+                    let id_ord = match a.id {
+                        .Some(ax) => match b.id { .Some(by) => pe_codec.cmp_str_bytes(ax, by), .None => Ordering.Less }
+                        .None => match b.id { .Some(_) => Ordering.Greater, .None => Ordering.Equal }
+                    }
+                    match id_ord {
+                        .Greater => true
+                        .Less => false
+                        .Equal => {
+                            let mm_ord = cmp_mm(quantize_mm(a.position), quantize_mm(b.position))
+                            match mm_ord {
+                                .Greater => true
+                                .Less => false
+                                .Equal => passing_idx[sj] < passing_idx[sj - 1u64]
+                            }
+                        }
+                    }
+                }
+            }
+            if !better { break }
+            passing.swap(sj - 1u64, sj)
+            passing_idx.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+
+    let passed = passing.len()
+    if passing.len() > query.limit { passing.truncate(query.limit) }
+    for r in 0u64..passing.len() { passing[r].rank = r }
+    let returned = passing.len()
+
+    SpotsReport {
+        kind: "spots", origin, evaluated, passed, returned,
+        expansions: nav_expansions, rays: rays_used, budget_exhausted,
+        candidates: move passing, rejected: move rejected,
+    }
+}
+
+pub fn push_json_criterion_score(mut out: std.bytes.Bytes, c: CriterionScore) {
+    out.push_str("{\"kind\":"); push_json_str(mut out, c.kind)
+    out.push_str(",\"name\":"); push_json_str(mut out, c.name)
+    out.push_str(",\"passed\":"); out.push_str(if c.passed { "true" } else { "false" })
+    out.push_str(",\"score\":"); push_json_f32(mut out, c.score)
+    out.push_str(",\"weighted\":"); push_json_f32(mut out, c.weighted)
+    if c.raw is .Some(v) { out.push_str(",\"raw\":"); push_json_f32(mut out, v) }
+    if c.blocker is .Some(b) { out.push_str(",\"blocker\":"); push_json_str(mut out, b) }
+    if c.nearest is .Some(n) { out.push_str(",\"nearest\":"); push_json_str(mut out, n) }
+    out.push_byte(125u8)
+}
+
+pub fn SpotsReport.to_json_str(r: SpotsReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"type\":"); push_json_str(mut out, r.kind)
+    out.push_str(",\"origin\":"); push_json_vec3(mut out, r.origin)
+    out.push_str(",\"evaluated\":"); out.push_u64(r.evaluated)
+    out.push_str(",\"passed\":"); out.push_u64(r.passed)
+    out.push_str(",\"returned\":"); out.push_u64(r.returned)
+    out.push_str(",\"expansions\":"); out.push_u64(r.expansions)
+    out.push_str(",\"rays\":"); out.push_u64(r.rays)
+    out.push_str(",\"budgetExhausted\":"); out.push_str(if r.budget_exhausted { "true" } else { "false" })
+    out.push_str(",\"candidates\":[")
+    for i in 0u64..r.candidates.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let c = r.candidates[i]
+        out.push_str("{\"rank\":"); out.push_u64(c.rank)
+        if c.id is .Some(id) { out.push_str(",\"id\":"); push_json_str(mut out, id) }
+        if c.owner is .Some(o) { out.push_str(",\"owner\":"); push_json_str(mut out, o) }
+        out.push_str(",\"position\":"); push_json_vec3(mut out, c.position)
+        if c.facing is .Some(f) { out.push_str(",\"facing\":"); push_json_vec3(mut out, f) }
+        if !c.tags.is_empty() { out.push_str(",\"tags\":"); push_json_str_vec(mut out, c.tags.view_of()) }
+        if c.claimed is .Some(v) { out.push_str(",\"claimed\":"); out.push_u64(v.to_u64()) }
+        if c.capacity is .Some(v) { out.push_str(",\"capacity\":"); out.push_u64(v.to_u64()) }
+        if c.available is .Some(v) { out.push_str(",\"available\":"); out.push_u64(v.to_u64()) }
+        out.push_str(",\"score\":"); push_json_f32(mut out, c.score)
+        out.push_str(",\"breakdown\":[")
+        for bi in 0u64..c.breakdown.len() {
+            if bi > 0u64 { out.push_byte(44u8) }
+            push_json_criterion_score(mut out, c.breakdown[bi])
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(93u8)
+    if !r.rejected.is_empty() {
+        out.push_str(",\"rejected\":[")
+        for i in 0u64..r.rejected.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let rj = r.rejected[i]
+            out.push_byte(123u8)
+            if rj.id is .Some(id) { out.push_str("\"id\":"); push_json_str(mut out, id); out.push_byte(44u8) }
+            out.push_str("\"position\":"); push_json_vec3(mut out, rj.position)
+            out.push_str(",\"reason\":"); push_json_str(mut out, rj.reason)
+            out.push_str(",\"breakdown\":[")
+            for bi in 0u64..rj.breakdown.len() {
+                if bi > 0u64 { out.push_byte(44u8) }
+                push_json_criterion_score(mut out, rj.breakdown[bi])
+            }
+            out.push_str("]}")
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}

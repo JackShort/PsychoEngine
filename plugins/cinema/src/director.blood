@@ -1,0 +1,1343 @@
+/// Deterministic Director & Take camera evaluation, shutter/pupil/jitter scheduling,
+/// shot lights, actor/param evaluation, `SimPool` parallel batch frame sampling,
+/// sustained/sound audio cue scheduling, acoustic thinning, and PCM16 metering.
+///
+/// 1:1 pure-Blood port of `plugins/cinema/src/{clock,lights,sound,sustained,occlusion,audio}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+// ============================================================================
+// Take & Recorded Simulation Timeline (`clock.rs`)
+// ============================================================================
+
+@derive(Eq)
+pub struct GameLens {
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub fov: f32
+    pub roll: f32
+    pub grade: Option<Grade>
+    pub optics: Option<Optics>
+    pub up: Option<[f32; 3]>
+}
+
+@deterministic
+pub fn GameLens.clone_lens(g: GameLens) -> GameLens {
+    GameLens {
+        eye: g.eye, target: g.target, fov: g.fov, roll: g.roll,
+        grade: match g.grade { .Some(gr) => .Some(gr.clone_grade()), .None => .None }
+        optics: g.optics, up: g.up
+    }
+}
+
+@deterministic
+pub fn GameLens.across(now: GameLens, old: GameLens, alpha: f32, cut: bool) -> GameLens {
+    if cut || alpha >= 1.0f32 { return now.clone_lens() }
+    if alpha <= 0.0f32 { return old.clone_lens() }
+    let e = pe_math.Vec3.from_array(old.eye).lerp(pe_math.Vec3.from_array(now.eye), alpha)
+    let t = pe_math.Vec3.from_array(old.target).lerp(pe_math.Vec3.from_array(now.target), alpha)
+    let fov = old.fov + (now.fov - old.fov) * alpha
+    let roll = old.roll + (now.roll - old.roll) * alpha
+    let grade: Option<Grade> = match (old.grade, now.grade) {
+        (.Some(a), .Some(b)) => .Some(Grade.blend(a, b, alpha))
+        _ => match now.grade { .Some(g) => .Some(g.clone_grade()), .None => .None }
+    }
+    GameLens {
+        eye: e.to_array()
+        target: t.to_array()
+        fov, roll, grade, optics: now.optics, up: now.up
+    }
+}
+
+pub struct TakeRow {
+    pub lens: Option<GameLens>
+    pub weather: Option<CinemaWeather>
+    pub tension: f64
+    pub poses: pe_codec.SortedMap<Pose>
+}
+
+pub fn TakeRow.empty() -> TakeRow {
+    TakeRow { lens: .None, weather: .None, tension: 0.0, poses: pe_codec.SortedMap.new<Pose>() }
+}
+
+@derive(Eq, Show)
+pub struct TakeLevelChange {
+    pub level: str
+    pub tick: u32
+}
+
+@derive(Eq, Show)
+pub struct TakeEvent {
+    pub tick: u32
+    pub id: str
+    pub data_json: str
+}
+
+/// Recorded run identity & integrity descriptor (`8eb3f03ad`, `plugins/cinema/src/clock.rs`).
+@derive(Eq, Show)
+pub struct RecordingIdentity {
+    pub version: u32
+    pub simulation: str
+    pub digest: str
+    pub seen: str
+    pub integrity: str
+    pub epochs: Vec<str>
+}
+
+pub fn RecordingIdentity.clone_id(r: RecordingIdentity) -> RecordingIdentity {
+    let ep = Vec.with_capacity<str>(r.epochs.len())
+    for i in 0u64..r.epochs.len() { ep.push(r.epochs[i].clone()) }
+    RecordingIdentity {
+        version: r.version
+        simulation: r.simulation.clone()
+        digest: r.digest.clone()
+        seen: r.seen.clone()
+        integrity: r.integrity.clone()
+        epochs: move ep
+    }
+}
+
+/// Validates a pinned recording before replaying (`8eb3f03ad`, `clock.rs::Take::record`).
+/// Allows differing `simulation` IDs across engine versions; defers state-equivalence check to end.
+pub fn verify_pinned_recording_start(pinned: RecordingIdentity, engine_api: u32) fails { CinemaError } {
+    if pinned.version != engine_api || !pinned.epochs.is_empty() {
+        fail cin_err("incompatible take and build")
+    }
+}
+
+/// Validates a pinned recording after replaying (`8eb3f03ad`, `clock.rs::Take::record`).
+/// - Cross-version (`pinned.simulation != actual.simulation`): accepts if `digest` matches or
+///   non-empty `seen` matches; otherwise explains why and asks the author to re-record.
+/// - Same-version (`pinned.simulation == actual.simulation`): requires exact equality across all fields.
+pub fn verify_pinned_recording_end(pinned: RecordingIdentity, actual: RecordingIdentity) fails { CinemaError } {
+    if pinned.simulation != actual.simulation {
+        let same_end = pinned.digest == actual.digest || (!pinned.seen.is_empty() && pinned.seen == actual.seen)
+        if !same_end {
+            fail cin_err("incompatible take and build: the recording was made with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Record it again on the build that you film")
+        }
+    } else {
+        if pinned != actual {
+            fail cin_err("recording integrity or state mismatch")
+        }
+    }
+}
+
+pub struct Take {
+    pub integrity: str
+    pub ticks: u32
+    pub hashes: Vec<str>
+    pub event_hash: str
+    pub rows: Vec<TakeRow>
+    pub frames: Vec<[f32; 3]>
+    pub jumps: Vec<u32>
+    pub level_entered: Vec<u32>
+    pub level_changes: Vec<TakeLevelChange>
+    pub shapes: pe_codec.SortedMap<SubjectShape>
+    pub events: Vec<TakeEvent>
+}
+
+/// Build a deterministic static/scripted `Take` covering `0..=ticks` from a `CinemaScene` & `Sequence`.
+pub fn Take.from_scene(scene: CinemaScene, seq: Sequence, ticks_in: u32, seed: u32) -> Take fails { CinemaError } {
+    let ticks = if ticks_in > seq.take_end() { ticks_in } else { seq.take_end() }
+    let n = ticks.to_u64() + 1u64
+    let hashes = Vec.with_capacity<str>(n)
+    let rows = Vec.with_capacity<TakeRow>(n)
+    let frames = Vec.with_capacity<[f32; 3]>(n)
+    let jumps = Vec.with_capacity<u32>(n)
+    let level_entered = Vec.with_capacity<u32>(n)
+    // Resolve all referenced bindings from sequence
+    let shapes = pe_codec.SortedMap.new<SubjectShape>()
+    let needed = pe_codec.SortedMap.new<u8>()
+    for i in 0u64..seq.bindings.len() {
+        if seq.bindings.key_at(i) is .Some(bk) { let _ = needed.insert(bk.to_owned(), 1u8) }
+    }
+    for si in 0u64..seq.shots.len() {
+        let bs = seq.shots[si].binds()
+        for bi in 0u64..bs.len() { let _ = needed.insert(bs[bi].clone(), 1u8) }
+    }
+    let static_poses = pe_codec.SortedMap.new<Pose>()
+    for i in 0u64..needed.len() {
+        if needed.key_at(i) is .Some(id) {
+            let b = match seq.bindings.get_view(id) {
+                .Some(bv) => bv.clone_binding()
+                .None => Binding.for_entity(id.to_owned())
+            }
+            if scene.find_entity_index(b.entity) is .Some(eidx) {
+                let sh = scene.resolve_shape(b)?
+                let _ = shapes.insert(id.to_owned(), move sh)
+                let mat = scene.entity_world_matrix(eidx)
+                let _ = static_poses.insert(id.to_owned(), Pose.from_dmat4(mat))
+            }
+        }
+    }
+    for t in 0u32..=ticks {
+        let th = pe_codec.Blake3Hasher.new()
+        th.update_str(scene.name)
+        th.update_u32_le(seed)
+        th.update_u32_le(t)
+        hashes.push(th.finish_hex())
+        let rposes = pe_codec.SortedMap.with_capacity<Pose>(static_poses.len())
+        for pi in 0u64..static_poses.len() {
+            if static_poses.key_at(pi) is .Some(pk) && static_poses.val_at_view(pi) is .Some(pv) {
+                let cp = Pose { at: pv.at, q: pv.q, scale: pv.scale }
+                let _ = rposes.insert(pk.to_owned(), cp)
+            }
+        }
+        rows.push(TakeRow { lens: .None, weather: .None, tension: 0.0, poses: move rposes })
+        frames.push([0.0f32, 0.0f32, 0.0f32])
+        jumps.push(0u32)
+        level_entered.push(0u32)
+    }
+    let ih = pe_codec.Blake3Hasher.new()
+    ih.update_str("take.v1:")
+    ih.update_str(scene.name)
+    ih.update_u32_le(seed)
+    ih.update_u32_le(ticks)
+    if !hashes.is_empty() { ih.update_str(hashes[hashes.len() - 1u64]) }
+    Take {
+        integrity: ih.finish_hex()
+        ticks
+        hashes: move hashes
+        event_hash: pe_codec.digest_str("[]")
+        rows: move rows
+        frames: move frames
+        jumps: move jumps
+        level_entered: move level_entered
+        level_changes: Vec.new<TakeLevelChange>()
+        shapes: move shapes
+        events: Vec.new<TakeEvent>()
+    }
+}
+
+@deterministic
+pub fn Take.continuous(t: Take, a: u32, b: u32) -> bool {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai >= t.level_entered.len() || bi >= t.level_entered.len() { return true }
+    t.level_entered[ai] == t.level_entered[bi]
+}
+
+@deterministic
+pub fn Take.alpha(t: Take, raw: f64) -> f64 {
+    let lo = std.f64.floor(raw).to_u32()
+    let hi = std.f64.ceil(raw).to_u32()
+    if t.continuous(lo, hi) {
+        1.0 - (std.f64.ceil(raw) - raw)
+    } else {
+        1.0
+    }
+}
+
+@deterministic
+pub fn Take.moved(t: Take, from: u32, tick: u32) -> pe_math.DVec3 {
+    let fi = from.to_u64()
+    let ti = tick.to_u64()
+    if fi >= t.frames.len() || ti >= t.frames.len() { return pe_math.DVec3.zero() }
+    let at_tick = pe_math.Vec3.from_array(t.frames[ti]).as_dvec3()
+    if t.continuous(from, tick) {
+        at_tick.sub(pe_math.Vec3.from_array(t.frames[fi]).as_dvec3())
+    } else {
+        at_tick
+    }
+}
+
+@deterministic
+pub fn Take.subject(t: Take, id: str, raw: f64, shot: Shot, frame: f64) -> (SubjectShape, Pose) fails { CinemaError } {
+    let left = std.f64.floor(raw).to_u32()
+    let right = std.f64.ceil(raw).to_u32()
+    let ri = right.to_u64()
+    if ri >= t.rows.len() { fail cin_err("tick ${right} outside take") }
+    let .Some(bv) = t.rows[ri].poses.get_view(id) else {
+        fail cin_err("shot ${shot.id} frame ${frame}: subject ${id} unavailable at tick ${right}")
+    }
+    let b = Pose { at: bv.at, q: bv.q, scale: bv.scale }
+    let .Some(sh_v) = t.shapes.get_view(id) else { fail cin_err("unresolved binding ${id}") }
+    let sh_tags = Vec.with_capacity<u32>(sh_v.tags.len())
+    for k in 0u64..sh_v.tags.len() { sh_tags.push(sh_v.tags[k]) }
+    let shape = SubjectShape {
+        entity: sh_v.entity.clone(), socket: sh_v.socket.clone(), source: sh_v.source.clone(),
+        center: sh_v.center, half: sh_v.half, anchor: sh_v.anchor, tags: move sh_tags, desired: sh_v.desired
+    }
+    let a = b.clone_pose()
+    let joined = t.continuous(left, right)
+    if joined && left.to_u64() < t.rows.len() {
+        if t.rows[left.to_u64()].poses.get_view(id) is .Some(av) {
+            a = Pose { at: av.at.add(t.moved(left, right)), q: av.q, scale: av.scale }
+        }
+    }
+    let frac = f64_fract_pos(raw)
+    let pose = Pose.lerp(a, b, frac)
+    if shot.actors.get_view(shape.entity) is .Some(actor) {
+        if actor.tracks.get_view("scale") is .Some(st) { pose.scale = st.value(frame).truncate() }
+        if actor.tracks.get_view("opacity") is .Some(ot) {
+            if ot.value(frame).x <= 0.0 { fail cin_err("binding ${id} is hidden by opacity track") }
+        }
+        if actor.tracks.get_view("translation") is .Some(tt) { pose.at = tt.value(frame).truncate() }
+        if actor.tracks.get_view("rotation") is .Some(rt) {
+            pose.q = pe_math.DQuat.from_array(rt.value(frame).to_array()).normalize()
+        }
+    }
+    (move shape, pose)
+}
+
+@deterministic
+pub fn Take.anchor(t: Take, id: str, raw: f64, shot: Shot, frame: f64) -> Pose fails { CinemaError } {
+    let (shape, pose) = t.subject(id, raw, shot, frame)?
+    pose.at = pose.transform(shape.anchor)
+    pose
+}
+
+// ============================================================================
+// Camera Sample & Director (`clock.rs`)
+// ============================================================================
+
+@deterministic
+pub fn bounded_f64(name: str, x: f64, lo: f64, hi: f64) -> f64 fails { CinemaError } {
+    if !std.f64.is_finite(x) || x < lo || x > hi {
+        fail cin_err("${name}=${x} outside ${lo}–${hi}")
+    }
+    x
+}
+
+pub struct CameraSample {
+    pub tick: u32
+    pub raw: f64
+    pub alpha: f64
+    pub eye: pe_math.DVec3
+    pub target: pe_math.DVec3
+    pub roll: f64
+    pub steady: Option<SteadyAxes>
+    pub planes: ClipPlanes
+    pub fov: f64
+    pub focal: f64
+    pub aperture: f64
+    pub focus: f64
+    pub shutter: f64
+    pub width: u32
+    pub height: u32
+    pub crop: [f64; 4]
+    pub exposure: f64
+    pub grade: Grade
+    pub correction: f64
+    pub sun: [f64; 3]
+    pub sun_strength: f64
+    pub rain: f64
+    pub wind: f64
+    pub fog: f64
+    pub film_lights: Vec<LightCue>
+    pub gains: pe_codec.SortedMap<f64>
+    pub framing_json: str
+    pub params_json: str
+}
+
+@deterministic
+pub fn CameraSample.axes(c: CameraSample) -> (pe_math.DVec3, pe_math.DVec3) {
+    match c.steady {
+        .Some(ax) => (ax.right, ax.up)
+        .None => camera_basis(c.target.sub(c.eye).normalize(), c.roll)
+    }
+}
+
+@deterministic
+pub fn CameraSample.pupil(c: CameraSample) -> (f64, f64) {
+    let radius = c.focal * 0.0005 / c.aperture
+    let pixels = c.height.to_f64() * 0.5 / std.f64.tan(0.5 * f64_to_radians(c.fov))
+    (radius, pixels)
+}
+
+@deterministic
+pub fn CameraSample.to_view(c: CameraSample) -> CameraView {
+    let (right, up) = c.axes()
+    CameraView.from_params(c.eye, c.target, right, up, c.fov, c.width, c.height, c.crop, c.planes)
+}
+
+pub fn CameraSample.lighting_json(c: CameraSample) -> std.json.Value {
+    let o = JObj.new()
+    o.put("sun", jvec3_f64(c.sun))
+    o.put("strength", jf64(c.sun_strength))
+    o.put("rain", jf64(c.rain))
+    o.put("wind", jf64(c.wind))
+    o.put("fog", jf64(c.fog))
+    o.put("exposure", jf64(c.exposure))
+    if !c.film_lights.is_empty() {
+        let ls = Vec.with_capacity<std.json.Value>(c.film_lights.len())
+        for i in 0u64..c.film_lights.len() { ls.push(c.film_lights[i].to_json()) }
+        o.put("filmLights", jlist(move ls))
+    }
+    o.build()
+}
+
+pub fn CameraSample.optics_json(c: CameraSample, offset: [f64; 2], pupil_uv: [f64; 2]) -> std.json.Value {
+    let (right, up) = c.axes()
+    let (radius, pixels) = c.pupil()
+    let delta = right.scale(pupil_uv[0u64]).add(up.scale(pupil_uv[1u64])).scale(radius)
+    let axis = crop_midpoint(c.crop)
+    let shift: [f64; 2] = [
+        offset[0u64] + pupil_uv[0u64] * radius * pixels / c.focus + (axis.x - 0.5) * c.width.to_f64(),
+        offset[1u64] + pupil_uv[1u64] * radius * pixels / c.focus - (axis.y - 0.5) * c.height.to_f64(),
+    ]
+    let out = c.lighting_json()
+    jset(mut out, "eye", jvec3_f64(c.eye.add(delta).to_array()))
+    jset(mut out, "target", jvec3_f64(c.target.add(delta).to_array()))
+    jset(mut out, "alpha", jf64(c.alpha))
+    jset(mut out, "fov", jf64(c.fov))
+    jset(mut out, "roll", jf64(c.roll))
+    if c.steady is .Some(_) {
+        jset(mut out, "filmUp", jvec3_f64(up.to_array()))
+    }
+    jset(mut out, "seconds", jf64(c.raw / CINEMA_HZ.to_f64()))
+    jset(mut out, "filmShift", jvec2_f64(shift))
+    c.planes.wire(mut out)
+    out
+}
+
+pub fn CameraSample.central_json(c: CameraSample) -> std.json.Value {
+    let o = JObj.new()
+    o.put("tick", ju32(c.tick))
+    o.put("camera", c.optics_json([0.0, 0.0], [0.0, 0.0]))
+    o.put("reset", jbool(true))
+    o.put("weight", jf64(1.0))
+    o.build()
+}
+
+pub fn CameraSample.info_json(c: CameraSample) -> std.json.Value {
+    let o = JObj.new()
+    o.put("tick", ju32(c.tick))
+    o.put("takeTick", jf64(c.raw))
+    o.put("alpha", jf64(c.alpha))
+    o.put("eye", jvec3_f64(c.eye.to_array()))
+    o.put("target", jvec3_f64(c.target.to_array()))
+    o.put("roll", jf64(c.roll))
+    o.put("fov", jf64(c.fov))
+    o.put("focalMm", jf64(c.focal))
+    o.put("aperture", jf64(c.aperture))
+    o.put("focusMeters", jf64(c.focus))
+    o.put("shutter", jf64(c.shutter))
+    o.put("exposure", jf64(c.exposure))
+    o.put("grade", c.grade.to_json())
+    o.put("terrainCorrectionMeters", jf64(c.correction))
+    o.put("lighting", c.lighting_json())
+    let go = JObj.new()
+    for i in 0u64..c.gains.len() {
+        if c.gains.key_at(i) is .Some(gk) && c.gains.val_at_view(i) is .Some(gv) {
+            go.put(gk.to_owned(), jf64(gv))
+        }
+    }
+    o.put("gains", go.build())
+    let out = o.build()
+    c.planes.describe(mut out, c.focus)
+    if c.steady is .Some(ax) {
+        jset(mut out, "stabilization", ax.describe())
+    }
+    out
+}
+
+/// Pure-Blood Director evaluating deterministic camera poses, lenses, framing,
+/// stabilization transport, lights, shutter schedules, and audio cue mixes.
+pub struct Director {
+    pub scene: CinemaScene
+    pub seq: Sequence
+    pub take: Take
+    pub width: u32
+    pub height: u32
+}
+
+@deterministic
+pub fn Director.moved(d: Director, shot: Shot, tick: u32) -> pe_math.DVec3 {
+    let first = std.f64.ceil(shot.time(d.seq, shot.range[0u64].to_f64() + 0.5))
+    let clamped = pe_math.f64_clamp(first, 0.0, d.take.ticks.to_f64()).to_u32()
+    d.take.moved(clamped, tick)
+}
+
+@deterministic
+pub fn Director.same_level(d: Director, shot: Shot, tick: u32, frame: f64) -> bool {
+    let t = std.f64.ceil(shot.time(d.seq, frame + 0.5)).to_u32()
+    d.take.continuous(tick, t)
+}
+
+@deterministic
+pub fn Director.level_cut(d: Director, shot: Shot, tick: u32, frame: u32) -> bool {
+    frame > shot.range[0u64] && !d.same_level(shot, tick, frame.to_f64() - 1.0)
+}
+
+@deterministic
+pub fn Director.within_level(d: Director, shot: Shot, tick: u32, center: f64, sample: f64) -> f64 {
+    if d.same_level(shot, tick, sample) { return sample }
+    let inside = center
+    let outside = sample
+    for _ in 0u32..32u32 {
+        let mid = (inside + outside) * 0.5
+        if d.same_level(shot, tick, mid) { inside = mid } else { outside = mid }
+    }
+    inside
+}
+
+@deterministic
+priv fn Director.stabilize_neighbor(d: Director, shot: Shot, tick: u32, frame: f64, delta: f64) -> f64 {
+    let cand = pe_math.f64_clamp(frame + delta, shot.range[0u64].to_f64() - 0.5, shot.range[1u64].to_f64() - 0.5)
+    d.within_level(shot, tick, frame, cand)
+}
+
+@deterministic
+priv fn Director.resolve_position(
+    d: Director,
+    shot: Shot,
+    frame: f64,
+    raw: f64,
+    tick: u32,
+    bind_id: Option<str>,
+    track_name: str,
+    base: pe_math.DVec3,
+) -> pe_math.DVec3 fails { CinemaError } {
+    if bind_id is .Some(id) {
+        let binding = d.take.anchor(id, raw, shot, frame)?
+        let v = shot.vector(track_name, frame, pe_math.DVec3.zero())
+        let at = binding.at.add(if shot.local { binding.q.mul_vec3(v) } else { v })
+        let sum: f64 = 1.0
+        for k in 1u32..=shot.damping_frames {
+            let weight = 1.0 - k.to_f64() / (shot.damping_frames + 1u32).to_f64()
+            let deltas: [f64; 2] = [-k.to_f64(), k.to_f64()]
+            for di in 0u64..2u64 {
+                let delta = deltas[di]
+                let f: f64 = if shot.stabilization is .Some(_) {
+                    d.stabilize_neighbor(shot, tick, frame, delta)
+                } else {
+                    let cand = frame + delta
+                    if cand < shot.range[0u64].to_f64() - 0.5 || cand > shot.range[1u64].to_f64() - 0.5 {
+                        continue
+                    }
+                    cand
+                }
+                let t = shot.time(d.seq, f + 0.5)
+                let t_tick = std.f64.ceil(t).to_u32()
+                if !d.take.continuous(tick, t_tick) { continue }
+                let p = d.take.anchor(id, t, shot, f)?
+                let pt = p.at.add(if shot.local { p.q.mul_vec3(v) } else { v }).add(d.take.moved(t_tick, tick))
+                at = at.add(pt.scale(weight))
+                sum = sum + weight
+            }
+        }
+        return at.scale(1.0 / sum)
+    }
+    if shot.tracks.contains(track_name) {
+        return shot.vector(track_name, frame, base).add(d.moved(shot, tick))
+    }
+    base
+}
+
+@deterministic
+pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> CameraSample fails { CinemaError } {
+    let seq = d.seq
+    if raw < 0.0 || raw > d.take.ticks.to_f64() { fail cin_err("sampling outside take") }
+    let tick = std.f64.ceil(raw).to_u32()
+    let alpha = d.take.alpha(raw)
+    let sensor_height = seq.sensor_mm * (seq.crop[2u64] - seq.crop[0u64]) * d.height.to_f64() / d.width.to_f64()
+    let grade = d.scene.default_grade.clone_grade()
+    let optics: Option<Optics> = .None
+    let focal: f64 = 35.0
+    let eye = pe_math.DVec3.zero()
+    let target = pe_math.DVec3.zero()
+    let roll: f64 = 0.0
+    let game_up: Option<[f32; 3]> = .None
+    if shot.camera is .Some(cid) {
+        let fov_f32: f32 = 55.0f32
+        if cid == "game" {
+            let ti = tick.to_u64()
+            let last = if tick > 0u32 { tick - 1u32 } else { 0u32 }
+            let li = last.to_u64()
+            let .Some(now_lens) = d.take.rows[ti].lens else { fail cin_err("missing game camera") }
+            let .Some(old_lens_v) = d.take.rows[li].lens else { fail cin_err("missing game camera") }
+            let old_lens = old_lens_v.clone_lens()
+            let moved = d.take.frames[li] != d.take.frames[ti] && d.take.continuous(last, tick)
+            if moved {
+                let shift = d.take.moved(last, tick).as_vec3()
+                old_lens.eye = pe_math.Vec3.from_array(old_lens.eye).add(shift).to_array()
+                old_lens.target = pe_math.Vec3.from_array(old_lens.target).add(shift).to_array()
+            }
+            let cut = d.take.jumps[li] != d.take.jumps[ti]
+            let blended = GameLens.across(now_lens, old_lens, alpha.to_f32(), moved && cut)
+            eye = pe_math.Vec3.from_array(blended.eye).as_dvec3()
+            target = pe_math.Vec3.from_array(blended.target).as_dvec3()
+            roll = blended.roll.to_f64()
+            if blended.grade is .Some(bg) { grade = bg.clone_grade() }
+            optics = blended.optics
+            game_up = blended.up
+            fov_f32 = blended.fov
+        } else {
+            let .Some(eidx) = d.scene.find_entity_index(cid) else { fail cin_err("camera ${cid} unavailable at tick ${tick}") }
+            let ent = d.scene.entities[eidx]
+            let .Some(cam_comp) = ent.camera else { fail cin_err("camera component missing") }
+            let shift = pe_math.Vec3.from_array(d.take.frames[tick.to_u64()]).as_dvec3()
+            let world_pos = d.scene.entity_world_matrix(eidx).w_axis.truncate()
+            eye = world_pos.add(shift)
+            target = pe_math.Vec3.from_array(cam_comp.target).as_dvec3().add(shift)
+            if cam_comp.grade is .Some(cg) { grade = cg.clone_grade() }
+            optics = cam_comp.optics
+            fov_f32 = cam_comp.fov
+        }
+        focal = 0.5 * sensor_height / ((seq.crop[3u64] - seq.crop[1u64]) * std.f64.tan(0.5 * f64_to_radians(fov_f32.to_f64())))
+    }
+    eye = d.resolve_position(shot, frame, raw, tick, shot.follow, "eye", eye)?
+    target = d.resolve_position(shot, frame, raw, tick, shot.look_at, "target", target)?
+    let env = match d.take.rows[tick.to_u64()].weather {
+        .Some(w) => w
+        .None => d.scene.weather
+    }
+    let clearance = bounded_f64("clearance", shot.number("clearance", frame, 0.0), 0.0, 20.0)?
+    let correction: f64 = 0.0
+    let aim: Option<pe_math.DQuat> = match shot.tracks.get_view("rotation") {
+        .Some(rc) => .Some(pe_math.DQuat.from_array(rc.value(frame).to_array()).normalize())
+        .None => .None
+    }
+    let focus_default = shot.number("focusMeters", frame, 10.0)
+    let at_pt = match aim {
+        .Some(q) => eye.add(q.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }).scale(focus_default))
+        .None => target
+    }
+    if clearance > 0.0 && d.scene.terrain.has_ground()
+        && !d.scene.terrain.hole(eye.x.to_f32(), eye.z.to_f32())
+        && !d.scene.terrain.under_facing(eye.as_vec3(), at_pt.as_vec3()) {
+        let floor = d.scene.terrain.height(eye.x.to_f32(), eye.z.to_f32()).to_f64()
+        correction = pe_math.f64_max(floor + clearance - eye.y, 0.0)
+        eye.y = eye.y + correction
+    }
+    if aim is .Some(q) {
+        let dir = q.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 })
+        let (side, up) = camera_basis(dir, 0.0)
+        let axis = q.mul_vec3(pe_math.DVec3.unit_x())
+        roll = std.f64.atan2(axis.dot(up), axis.dot(side))
+        target = eye.add(dir.scale(focus_default))
+    }
+    if !eye.is_finite() || !target.is_finite()
+        || dvec3_max_element(eye.abs()) > 10000.0
+        || dvec3_max_element(target.abs()) > 10000.0
+        || dvec3_distance(eye, target) <= 0.01 {
+        fail cin_err("invalid eye or target")
+    }
+    focal = bounded_f64("focalMm", shot.number("focalMm", frame, focal), 1.0, 1000.0)?
+    let fov = bounded_f64("vertical field of view", 2.0 * f64_to_degrees(std.f64.atan(0.5 * sensor_height / focal)), 4.9999, 155.0001)?
+    let ap_def = match optics { .Some(o) => o.aperture.to_f64(), .None => seq.aperture }
+    let aperture = bounded_f64("aperture", shot.number("aperture", frame, ap_def), 0.5, 128.0)?
+    let shutter = bounded_f64("shutter", shot.number("shutter", frame, seq.shutter), 0.0, 360.0)?
+    if shot.grade is .Some(sg) { grade = sg.clone_grade() }
+    grade.stops = shot.number("grade.stops", frame, grade.stops.to_f64()).to_f32()
+    grade.contrast = shot.number("grade.contrast", frame, grade.contrast.to_f64()).to_f32()
+    grade.saturation = shot.number("grade.saturation", frame, grade.saturation.to_f64()).to_f32()
+    grade.gamma = shot.number("grade.gamma", frame, grade.gamma.to_f64()).to_f32()
+    grade.vignette = shot.number("grade.vignette", frame, grade.vignette.to_f64()).to_f32()
+    grade.bloom = shot.number("grade.bloom", frame, grade.bloom.to_f64()).to_f32()
+    grade.bloom_threshold = shot.number("grade.bloomThreshold", frame, grade.bloom_threshold.to_f64()).to_f32()
+    grade.sharpen = shot.number("grade.sharpen", frame, grade.sharpen.to_f64()).to_f32()
+    grade.grain = shot.number("grade.grain", frame, grade.grain.to_f64()).to_f32()
+    grade.white_balance = shot.vector("grade.whiteBalance", frame, pe_math.Vec3.from_array(grade.white_balance).as_dvec3()).as_vec3().to_array()
+    grade.gain = shot.vector("grade.gain", frame, pe_math.Vec3.from_array(grade.gain).as_dvec3()).as_vec3().to_array()
+    grade.lift = shot.vector("grade.lift", frame, pe_math.Vec3.from_array(grade.lift).as_dvec3()).as_vec3().to_array()
+    grade.validate()?
+    let exposure = bounded_f64("exposure", shot.number("exposure", frame, env.exposure.to_f64()), 0.001, 64.0)?
+    let sun_v = shot.vector("sun", frame, pe_math.Vec3.from_array(env.sun).as_dvec3())
+    if !sun_v.is_finite() || sun_v.length() <= 0.0001 { fail cin_err("sun direction must be nonzero") }
+    let sun_strength = bounded_f64("strength", shot.number("strength", frame, env.sun_strength.to_f64()), 0.0, 200.0)?
+    let rain = bounded_f64("rain", shot.number("rain", frame, env.rain.to_f64()), 0.0, 1.0)?
+    let wind = bounded_f64("wind", shot.number("wind", frame, env.wind.to_f64()), -32.0, 32.0)?
+    let fog = bounded_f64("fog", shot.number("fog", frame, env.fog.to_f64()), 0.0, 32.0)?
+    let gains = pe_codec.SortedMap.new<f64>()
+    let buses = all_buses()
+    for bi in 0u64..6u64 {
+        let bname = buses[bi]
+        let k = "gain.${bname}"
+        if shot.tracks.contains(k) {
+            let gval = bounded_f64(k, shot.number(k, frame, 1.0), 0.0, 3.0)?
+            let _ = gains.insert(bname.clone(), gval)
+        }
+    }
+    let roll_val = bounded_f64("roll", shot.number("roll", frame, roll), -100.0, 100.0)?
+    let steady: Option<SteadyAxes> = if !shot.tracks.contains("rotation") {
+        match game_up {
+            .Some(u) => SteadyAxes.of_game(target.sub(eye).normalize(), pe_math.Vec3.from_array(u).as_dvec3(), roll_val)
+            .None => .None
+        }
+    } else { .None }
+    let planes = shot.sample_clip_planes(frame)?
+    let init_focus = match optics { .Some(o) => o.focus_meters.to_f64(), .None => 0.0 }
+    CameraSample {
+        tick, raw, alpha, eye, target, roll: roll_val, steady, planes, fov, focal, aperture,
+        focus: init_focus, shutter, width: d.width, height: d.height, crop: seq.crop,
+        exposure, grade: move grade, correction,
+        sun: sun_v.normalize().to_array(), sun_strength, rain, wind, fog,
+        film_lights: Vec.new<LightCue>(), gains: move gains,
+        framing_json: "null", params_json: "null"
+    }
+}
+
+@deterministic
+pub fn Director.authored_base(d: Director, shot: Shot, frame: f64) -> CameraSample fails { CinemaError } {
+    d.authored_at(shot, frame, shot.time(d.seq, frame + 0.5))?
+}
+
+@deterministic
+priv fn Director.stabilize_sample(d: Director, shot: Shot, ctl: StabilizationControl, frame: f64, c: CameraSample) -> SteadyAxes fails { CinemaError } {
+    let forward = c.target.sub(c.eye).normalize()
+    if ctl.mode == .WorldUp {
+        let right = ctl.seed(forward)?
+        return SteadyAxes.bank(ctl.mode, forward, right, c.roll)
+    }
+    let first = shot.range[0u64]
+    let end = shot.range[1u64]
+    let which_f = std.f64.floor(frame)
+    let which = if which_f < first.to_f64() { first } else if which_f >= end.to_f64() { end - 1u32 } else { which_f.to_u32() }
+    if which + 1u32 < end && !d.same_level(shot, c.tick, which.to_f64()) {
+        which += 1u32
+    }
+    let has_prev = false
+    let prev_mark = HorizonMark { tick: 0u32, forward: pe_math.DVec3.unit_z().neg(), right: pe_math.DVec3.unit_x() }
+    for at in first..=which {
+        let dir = if at.to_f64() == frame {
+            forward
+        } else {
+            let base = d.authored_base(shot, at.to_f64())?
+            base.target.sub(base.eye).normalize()
+        }
+        let at_tick = if at.to_f64() == frame {
+            c.tick
+        } else {
+            std.f64.ceil(shot.time(d.seq, at.to_f64() + 0.5)).to_u32()
+        }
+        let right = if has_prev && d.take.continuous(prev_mark.tick, at_tick) {
+            prev_mark.carry(dir)?
+        } else {
+            ctl.seed(dir)?
+        }
+        prev_mark = HorizonMark { tick: at_tick, forward: dir, right }
+        has_prev = true
+    }
+    let final_right = if !d.take.continuous(prev_mark.tick, c.tick) {
+        ctl.seed(forward)?
+    } else if which.to_f64() == frame {
+        prev_mark.right
+    } else {
+        prev_mark.carry(forward)?
+    }
+    SteadyAxes.bank(ctl.mode, forward, final_right, c.roll)
+}
+
+@deterministic
+pub fn Director.authored(d: Director, shot: Shot, frame: f64) -> CameraSample fails { CinemaError } {
+    let c = d.authored_base(shot, frame)?
+    if shot.stabilization is .Some(ctl) {
+        c.steady = .Some(d.stabilize_sample(shot, ctl, frame, c)?)
+    }
+    c
+}
+
+@deterministic
+priv fn Director.build_framing_problem(d: Director, shot: Shot, c: CameraSample, frame: f64, fit: FramingFit) -> (FramingProblem, CameraView) fails { CinemaError } {
+    let view = c.to_view()
+    let pts: [pe_math.DVec3; 16] = [
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+    ]
+    for i in 0u64..2u64 {
+        let key = fit.subjects[i]
+        let (shape, pose) = d.take.subject(key, c.raw, shot, frame)?
+        if dvec3_min_element(shape.half) <= 0.0 {
+            fail cin_err("binding ${key} has no bounds, specify size")
+        }
+        let wp = shape.points(pose)
+        for j in 0u64..8u64 {
+            pts[i * 8u64 + j] = view.local(wp[j])
+        }
+    }
+    let prob = FramingProblem {
+        points: pts
+        scale: view.scale
+        center: view.center
+        near: view.planes.near
+        far: view.planes.far
+        limit: fit.limits()
+        safe: fit.safe
+    }
+    (prob, view)
+}
+
+@deterministic
+priv fn Director.fit_camera(d: Director, shot: Shot, frame: f64, mut c: CameraSample, fit: FramingFit) fails { CinemaError } {
+    let (problem, v) = d.build_framing_problem(shot, c, frame, fit)?
+    let preferred = pe_math.DVec3.zero()
+    let sum: f64 = 1.0
+    for k in 1u32..=fit.damping_frames {
+        let t: f64 = if shot.stabilization is .Some(_) {
+            d.stabilize_neighbor(shot, c.tick, frame, -k.to_f64())
+        } else {
+            let cand = frame - k.to_f64()
+            if cand < shot.range[0u64].to_f64() || !d.same_level(shot, c.tick, cand) { break }
+            cand
+        }
+        let base = d.authored(shot, t)?
+        let (p2, _) = d.build_framing_problem(shot, base, t, fit)?
+        let prior = p2.adjust(fit, base.focal, pe_math.DVec3.zero())
+        let weight = 1.0 - k.to_f64() / (fit.damping_frames + 1u32).to_f64()
+        preferred = preferred.add(prior.delta.scale(weight))
+        sum = sum + weight
+    }
+    let initial = problem.adjust(fit, c.focal, pe_math.DVec3.zero())
+    let result = if sum > 1.0 {
+        problem.adjust(fit, c.focal, preferred.add(initial.delta).scale(1.0 / sum))
+    } else {
+        initial
+    }
+    let a = result.delta
+    let change = v.right.scale(a.x).sub(v.up.scale(a.y)).sub(v.forward.scale(a.z))
+    c.eye = c.eye.add(change)
+    c.target = c.target.add(change)
+    let new_fov = 2.0 * f64_to_degrees(std.f64.atan(std.f64.tan(f64_to_radians(c.fov) * 0.5) * c.focal / result.focal))
+    if !std.f64.is_finite(new_fov) || new_fov < 4.9999 || new_fov > 155.0001 {
+        fail cin_err("fit lens exceeds projection range")
+    }
+    c.fov = new_fov
+    c.focal = result.focal
+}
+
+@deterministic
+priv fn Director.sample_lights(d: Director, shot: Shot, frame: f64, mut c: CameraSample) fails { CinemaError } {
+    for i in 0u64..shot.lights.len() {
+        if shot.lights.key_at(i) is .Some(lid) && shot.lights.val_at_view(i) is .Some(lamp) {
+            if lamp.source is .Some(src) {
+                let dimmer = bounded_f64("dimmer", match lamp.tracks.get_view("dimmer") { .Some(t) => t.value(frame).x, .None => 1.0 }, 0.0, 1.0)?
+                c.film_lights.push(LightCue.Dim { id: lid.to_owned(), source: src.clone(), dimmer: dimmer.to_f32() })
+                continue
+            }
+            let offset = match lamp.tracks.get_view("position") { .Some(t) => t.value(frame).truncate(), .None => pe_math.DVec3.zero() }
+            let position = if lamp.follow is .Some(fid) {
+                let anc = d.take.anchor(fid, c.raw, shot, frame)?
+                anc.at.add(if lamp.local { anc.q.mul_vec3(offset) } else { offset })
+            } else if lamp.camera_relative {
+                let forward = c.target.sub(c.eye).normalize()
+                let (right, up) = c.axes()
+                c.eye.add(right.scale(offset.x)).add(up.scale(offset.y)).add(forward.scale(offset.z))
+            } else {
+                offset.add(d.moved(shot, c.tick))
+            }
+            if !position.is_finite() { fail cin_err("invalid position") }
+            let base_col = hex_color_to_linear_rgb(match lamp.color { .Some(s) => s.clone(), .None => "#ffffff" }).as_dvec3()
+            let rgb = match lamp.tracks.get_view("linearRgb") { .Some(t) => t.value(frame).truncate(), .None => base_col }
+            if !rgb.is_finite() || dvec3_min_element(rgb) < 0.0 || dvec3_max_element(rgb) > 1.0 {
+                fail cin_err("linearRgb must be in 0–1")
+            }
+            let spot: Option<SpotCone> = if lamp.is_spot() {
+                let target = match lamp.tracks.get_view("target") { .Some(t) => t.value(frame).truncate(), .None => pe_math.DVec3.zero() }
+                if lamp.look_at is .Some(la) {
+                    target = target.add(d.take.anchor(la, c.raw, shot, frame)?.at)
+                } else {
+                    target = target.add(d.moved(shot, c.tick))
+                }
+                if !target.is_finite() || dvec3_distance(target, position) < 0.001 {
+                    fail cin_err("a spotlight target must be finite and at least 1 mm from its origin")
+                }
+                let inner = bounded_f64("inner", match lamp.tracks.get_view("inner") { .Some(t) => t.value(frame).x, .None => 15.0 }, 0.0, 88.9)?
+                let outer = bounded_f64("outer", match lamp.tracks.get_view("outer") { .Some(t) => t.value(frame).x, .None => 30.0 }, 0.1, 89.0)?
+                let sp = SpotCone {
+                    direction: target.sub(position).normalize().as_vec3().to_array()
+                    inner: inner.to_f32()
+                    outer: outer.to_f32()
+                }
+                if !sp.valid() { fail cin_err("spot requires 0 <= inner < outer <= 89 degrees and at least 0.1 degree of falloff") }
+                .Some(sp)
+            } else { .None }
+            let lumens = bounded_f64("lumens", match lamp.tracks.get_view("lumens") { .Some(t) => t.value(frame).x, .None => 0.0 }, 0.0, F64_MAX_VAL)?
+            let radius = bounded_f64("radius", match lamp.tracks.get_view("radius") { .Some(t) => t.value(frame).x, .None => 8.0 }, 0.001, F64_MAX_VAL)?
+            let scattering = bounded_f64("scattering", match lamp.tracks.get_view("scattering") { .Some(t) => t.value(frame).x, .None => 0.0 }, 0.0, F64_MAX_VAL)?
+            c.film_lights.push(LightCue.Add {
+                id: lid.to_owned()
+                position: position.as_vec3().to_array()
+                camera_relative: false
+                linear_rgb: rgb.as_vec3().to_array()
+                lumens: lumens.to_f32()
+                radius: radius.to_f32()
+                scattering: scattering.to_f32()
+                spot
+                target: .None
+            })
+        }
+    }
+}
+
+@deterministic
+priv fn Director.resolve_authored(d: Director, shot: Shot, frame: f64, move cam_in: CameraSample) -> CameraSample fails { CinemaError } {
+    let camera = move cam_in
+    let old_distance = if camera.focus > 0.0 { camera.focus } else { dvec3_distance(camera.eye, camera.target) }
+    if shot.framing is .Some(fit) {
+        d.fit_camera(shot, frame, mut camera, fit)?
+    }
+    let dir = camera.target.sub(camera.eye).normalize()
+    let min_focus = camera.planes.minimum_focus()
+    camera.focus = if shot.focus_on is .Some(fid) {
+        let at = d.take.anchor(fid, camera.raw, shot, frame)?.at
+            .add(shot.vector("focusOffset", frame, pe_math.DVec3.zero()))
+        let focus = bounded_f64("tracked focus", at.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
+        if shot.focus_from is .Some(from_id) {
+            let u = bounded_f64("focusMix", shot.number("focusMix", frame, 1.0), 0.0, 1.0)?
+            if u < 1.0 {
+                let start = d.take.anchor(from_id, camera.raw, shot, frame)?.at
+                let near = bounded_f64("rack start", start.sub(camera.eye).dot(dir), min_focus, F64_MAX_VAL)?
+                1.0 / ((1.0 - u) / near + u / focus)
+            } else {
+                focus
+            }
+        } else {
+            focus
+        }
+    } else {
+        bounded_f64("focusMeters", shot.number("focusMeters", frame, old_distance), min_focus, F64_MAX_VAL)?
+    }
+    d.sample_lights(shot, frame, mut camera)?
+    camera
+}
+
+@deterministic
+pub fn Director.camera(d: Director, shot: Shot, frame: f64) -> CameraSample fails { CinemaError } {
+    let base = d.authored(shot, frame)?
+    d.resolve_authored(shot, frame, move base)?
+}
+
+@deterministic
+pub fn Director.shutter_camera(d: Director, shot: Shot, frame: u32, sample: f64) -> CameraSample fails { CinemaError } {
+    let center = frame.to_f64()
+    let tick = std.f64.ceil(shot.time(d.seq, center + 0.5)).to_u32()
+    d.camera(shot, d.within_level(shot, tick, center, sample))?
+}
+
+@deterministic
+pub fn Director.history_camera(d: Director, shot: Shot, frame: f64, tick: u32) -> CameraSample fails { CinemaError } {
+    let c = d.authored_at(shot, frame, tick.to_f64())?
+    if shot.stabilization is .Some(ctl) {
+        c.steady = .Some(d.stabilize_sample(shot, ctl, frame, c)?)
+    }
+    d.resolve_authored(shot, frame, move c)?
+}
+
+pub fn Director.check(d: Director) fails { CinemaError } {
+    for si in 0u64..d.seq.shots.len() {
+        let s = d.seq.shots[si]
+        for f in s.range[0u64]..s.range[1u64] {
+            let _ = d.camera(s, f.to_f64())?
+        }
+    }
+}
+
+pub fn Director.describe(d: Director, frame: u32) -> std.json.Value fails { CinemaError } {
+    if frame >= d.seq.end() { fail cin_err("frame outside sequence") }
+    let vs = d.seq.views(frame)
+    let views = Vec.with_capacity<std.json.Value>(vs.len())
+    for i in 0u64..vs.len() {
+        let s = d.seq.shots[vs[i].shot_index]
+        let cam = d.camera(s, frame.to_f64())?
+        let info = cam.info_json()
+        if s.tracks.get_view("speed") is .Some(rt) {
+            jset(mut info, "playbackRate", jf64(rt.value(frame.to_f64() + 0.5).x))
+            jset(mut info, "takeInterval", jvec2_f64([s.time(d.seq, frame.to_f64()), s.time(d.seq, frame.to_f64() + 1.0)]))
+        }
+        let vo = JObj.new()
+        vo.put("shot", jstr(s.id))
+        vo.put("weight", jf64(vs[i].weight))
+        vo.put("camera", move info)
+        vo.put("follow", match s.follow { .Some(v) => jstr(v), .None => jnull() })
+        vo.put("lookAt", match s.look_at { .Some(v) => jstr(v), .None => jnull() })
+        vo.put("focusOn", match s.focus_on { .Some(v) => jstr(v), .None => jnull() })
+        vo.put("focusFrom", match s.focus_from { .Some(v) => jstr(v), .None => jnull() })
+        vo.put("focusMix", jf64(s.number("focusMix", frame.to_f64(), 1.0)))
+        vo.put("dampingFrames", ju32(s.damping_frames))
+        let is_cut = (s.range[0u64] == frame && s.dissolve == 0u32) || d.level_cut(s, cam.tick, frame)
+        vo.put("cut", jbool(is_cut))
+        let st_hash = if cam.tick.to_u64() < d.take.hashes.len() { d.take.hashes[cam.tick.to_u64()].clone() } else { "" }
+        vo.put("state", jstr(st_hash))
+        views.push(vo.build())
+    }
+    let out = JObj.new()
+    out.put("frame", ju32(frame))
+    out.put("views", jlist(move views))
+    out.put("fps", ju32_pair(d.seq.fps[0u64], d.seq.fps[1u64]))
+    out.put("samples", ju64_pair(d.seq.sample(frame), d.seq.sample(frame + 1u32)))
+    out.put("take", jstr(d.take.integrity))
+    out.build()
+}
+
+// ============================================================================
+// Pass Registry (`clock.rs::pass`, `traced`, `light`)
+// ============================================================================
+
+/// Returns `(debug_code, integrated)` for a film channel name.
+pub fn pass_info(name: str) -> (u32, bool) fails { CinemaError } {
+    if name == "beauty" { return (0u32, true) }
+    if name == "direct" { return (1u32, true) }
+    if name == "indirect" { return (2u32, true) }
+    if name == "specular" { return (3u32, true) }
+    if name == "emission" { return (10u32, true) }
+    if name == "atmosphere" { return (13u32, true) }
+    if name == "albedo" { return (7u32, false) }
+    if name == "normal" { return (14u32, false) }
+    if name == "depth" { return (11u32, false) }
+    if name == "motion" { return (0u32, false) }
+    if name == "objectId" { return (4u32, false) }
+    if name == "materialId" { return (12u32, false) }
+    if name == "geomNormals" || name == "tangents" || name == "bitangents" || name == "tangentSign"
+        || name == "uv" || name == "backfaces" || name == "position" || name == "roughness"
+        || name == "metallic" || name == "ao" || name == "matcap" {
+        return (0u32, false)
+    }
+    fail cin_err("unknown film channel ${name}")
+}
+
+pub fn traced_buffer(name: str) -> Option<str> {
+    if name == "objectId" || name == "materialId" || name == "depth" { return .Some("sight") }
+    if name == "normal" { return .Some("normals") }
+    if name == "roughness" || name == "metallic" || name == "ao" { return .Some("material") }
+    if name == "motion" || name == "beauty" || name == "interface" || name == "specular" || name == "atmosphere" {
+        return .None
+    }
+    .Some(name.clone())
+}
+
+pub fn is_light_pass(name: str) -> bool {
+    name == "direct" || name == "indirect" || name == "emission"
+}
+
+// ============================================================================
+// `SimPool` Parallel Deterministic Batch Frame Evaluation
+// ============================================================================
+
+/// Compact Copy camera pose snapshot produced by parallel frame evaluation.
+@derive(Eq, Show)
+pub struct FramePoseSummary {
+    pub frame: u32
+    pub tick: u32
+    pub ok: bool
+    pub eye: pe_math.DVec3
+    pub target: pe_math.DVec3
+    pub fov: f64
+    pub focal: f64
+    pub focus: f64
+    pub aperture: f64
+    pub shutter: f64
+    pub roll: f64
+    pub exposure: f64
+}
+
+@deterministic
+pub fn FramePoseSummary.empty() -> FramePoseSummary {
+    FramePoseSummary {
+        frame: 0u32, tick: 0u32, ok: false,
+        eye: pe_math.DVec3.zero(), target: pe_math.DVec3.zero(),
+        fov: 0.0, focal: 0.0, focus: 0.0, aperture: 0.0, shutter: 0.0, roll: 0.0, exposure: 0.0
+    }
+}
+
+@deterministic
+pub fn FramePoseSummary.clone_pose(p: FramePoseSummary) -> FramePoseSummary {
+    FramePoseSummary {
+        frame: p.frame, tick: p.tick, ok: p.ok, eye: p.eye, target: p.target,
+        fov: p.fov, focal: p.focal, focus: p.focus, aperture: p.aperture,
+        shutter: p.shutter, roll: p.roll, exposure: p.exposure
+    }
+}
+
+/// Evaluates an arbitrary list of frames across the sequence in parallel via Venom `SimPool`.
+/// Guaranteed 100% bit-exact identical across 1, 2, 4, and 8 threads and Wasm32!
+@deterministic
+pub fn evaluate_frames_batch(d: Director, frames: [u32]) -> Vec<FramePoseSummary> {
+    let n = frames.len()
+    let out = Vec.with_capacity<FramePoseSummary>(n)
+    for _ in 0u64..n { out.push(FramePoseSummary.empty()) }
+    if n == 0u64 { return out }
+    let chunk: u64 = if n >= 16u64 { 4u64 } else { n }
+    std.sync.SimPool.par_chunks_mut<FramePoseSummary>(mut out.items.slice_mut(0u64, n), chunk, |chunk_idx, mut dst| {
+        let base = chunk_idx * chunk
+        for k in 0u64..dst.len() {
+            let f = frames[base + k]
+            if d.seq.dominant_view(f) is .Some(vs) {
+                let s = d.seq.shots[vs.shot_index]
+                let cam_res = try d.camera(s, f.to_f64())
+                if cam_res is .Ok(cam) {
+                    dst[k] = FramePoseSummary {
+                        frame: f
+                        tick: cam.tick
+                        ok: true
+                        eye: cam.eye
+                        target: cam.target
+                        fov: cam.fov
+                        focal: cam.focal
+                        focus: cam.focus
+                        aperture: cam.aperture
+                        shutter: cam.shutter
+                        roll: cam.roll
+                        exposure: cam.exposure
+                    }
+                }
+            }
+        }
+    })
+    out
+}
+
+// ============================================================================
+// Audio Cue Scheduling, Sustained Voice Carry-In, Acoustic Thinning & PCM Meter
+// (`audio.rs`, `sound.rs`, `sustained.rs`, `occlusion.rs`)
+// ============================================================================
+
+/// Exact integer PCM16 stereo meter (`plugins/cinema/src/audio.rs::Meter`).
+@derive(Copy, Eq, Show)
+pub struct PcmMeter {
+    pub samples: u64
+    pub peak: [u16; 2]
+    pub energy: [u64; 2]
+    pub cross: i64
+    pub full: u64
+    pub peak_sample: Option<u64>
+}
+
+@deterministic
+pub fn PcmMeter.new() -> PcmMeter {
+    PcmMeter {
+        samples: 0u64, peak: [0u16, 0u16], energy: [0u64, 0u64],
+        cross: 0i64, full: 0u64, peak_sample: .None
+    }
+}
+
+@deterministic
+priv fn i16_unsigned_abs(v: i16) -> u16 {
+    if v >= 0i16 { v.to_u16() }
+    else if v == -32768i16 { 32768u16 }
+    else { (-v).to_u16() }
+}
+
+@deterministic
+pub fn PcmMeter.read(mut m: PcmMeter, pcm: [u8], start: u64) {
+    let n = pcm.len() / 4u64
+    for i in 0u64..n {
+        let base = i * 4u64
+        let l_u = pcm[base].to_u16() | (pcm[base + 1u64].to_u16() << 8u16)
+        let r_u = pcm[base + 2u64].to_u16() | (pcm[base + 3u64].to_u16() << 8u16)
+        let l = l_u.to_i16()
+        let r = r_u.to_i16()
+        let pair: [i16; 2] = [l, r]
+        for ch in 0u64..2u64 {
+            let v = pair[ch]
+            let x = i16_unsigned_abs(v)
+            let cur_max = if m.peak[0u64] > m.peak[1u64] { m.peak[0u64] } else { m.peak[1u64] }
+            if x > cur_max { m.peak_sample = .Some(start + i) }
+            if x > m.peak[ch] { m.peak[ch] = x }
+            let xu = x.to_u64()
+            m.energy[ch] = m.energy[ch] + xu * xu
+            if v == -32768i16 || v == 32767i16 { m.full += 1u64 }
+        }
+        m.cross = m.cross + l.to_i64() * r.to_i64()
+        m.samples += 1u64
+    }
+}
+
+@deterministic
+pub fn PcmMeter.add(mut m: PcmMeter, other: PcmMeter) {
+    let op = if other.peak[0u64] > other.peak[1u64] { other.peak[0u64] } else { other.peak[1u64] }
+    let mp = if m.peak[0u64] > m.peak[1u64] { m.peak[0u64] } else { m.peak[1u64] }
+    if op > mp { m.peak_sample = other.peak_sample }
+    for ch in 0u64..2u64 {
+        if other.peak[ch] > m.peak[ch] { m.peak[ch] = other.peak[ch] }
+        m.energy[ch] = m.energy[ch] + other.energy[ch]
+    }
+    m.samples += other.samples
+    m.cross += other.cross
+    m.full += other.full
+}
+
+pub fn PcmMeter.report(m: PcmMeter) -> std.json.Value {
+    let norm = std.f64.sqrt(m.energy[0u64].to_f64() * m.energy[1u64].to_f64())
+    let p0 = m.peak[0u64].to_f64() / 32768.0
+    let p1 = m.peak[1u64].to_f64() / 32768.0
+    let r0 = if m.samples > 0u64 { std.f64.sqrt(m.energy[0u64].to_f64() / m.samples.to_f64()) / 32768.0 } else { 0.0 }
+    let r1 = if m.samples > 0u64 { std.f64.sqrt(m.energy[1u64].to_f64() / m.samples.to_f64()) / 32768.0 } else { 0.0 }
+    let rms = if m.samples > 0u64 {
+        std.f64.sqrt((m.energy[0u64] + m.energy[1u64]).to_f64() / (m.samples * 2u64).to_f64()) / 32768.0
+    } else { 0.0 }
+    let o = JObj.new()
+    o.put("samples", ju64(m.samples))
+    o.put("peakSample", match m.peak_sample { .Some(s) => ju64(s), .None => jnull() })
+    o.put("peak", jf64(pe_math.f64_max(p0, p1)))
+    o.put("channelPeak", jvec2_f64([p0, p1]))
+    o.put("channelRms", jvec2_f64([r0, r1]))
+    o.put("rms", jf64(rms))
+    o.put("fullScaleCodes", ju64(m.full))
+    o.put("stereoCorrelation", if norm > 0.0 { jf64(pe_math.f64_clamp(m.cross.to_f64() / norm, -1.0, 1.0)) } else { jnull() })
+    o.build()
+}
+
+/// Acoustic occlusion row (`plugins/cinema/src/occlusion.rs::thin`).
+@derive(Eq, Show)
+pub struct AcousticRow {
+    pub voice: str
+    pub sample: u64
+    pub transmission: f32
+    pub lowpass: f32
+    pub portal_transmission: f32
+    pub portal_lowpass: f32
+}
+
+@deterministic
+priv fn acoustic_same_values(a: AcousticRow, b: AcousticRow) -> bool {
+    a.transmission == b.transmission && a.lowpass == b.lowpass
+        && a.portal_transmission == b.portal_transmission && a.portal_lowpass == b.portal_lowpass
+}
+
+/// Exact port of `plugins/cinema/src/occlusion.rs::thin`.
+@deterministic
+pub fn thin_acoustics(rows: [AcousticRow], starts: pe_codec.SortedMap<u64>) -> Vec<AcousticRow> {
+    // Group by voice in sorted voice order
+    let by_voice = pe_codec.SortedMap.new<Vec<AcousticRow>>()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let cp = AcousticRow {
+            voice: r.voice.clone(), sample: r.sample,
+            transmission: r.transmission, lowpass: r.lowpass,
+            portal_transmission: r.portal_transmission, portal_lowpass: r.portal_lowpass
+        }
+        if by_voice.get_view(r.voice) is .Some(_) {
+            // Pull, append, reinsert
+            if by_voice.remove(r.voice) is .Some(v) {
+                v.push(move cp)
+                let _ = by_voice.insert(r.voice.clone(), move v)
+            }
+        } else {
+            let v = Vec.with_capacity<AcousticRow>(4u64)
+            v.push(move cp)
+            let _ = by_voice.insert(r.voice.clone(), move v)
+        }
+    }
+    let out = Vec.new<AcousticRow>()
+    for vi in 0u64..by_voice.len() {
+        if by_voice.key_at(vi) is .Some(vname) && by_voice.val_at_view(vi) is .Some(list_v) {
+            let n = list_v.len()
+            let list = Vec.with_capacity<AcousticRow>(n)
+            for k in 0u64..n {
+                let x = list_v[k]
+                list.push(AcousticRow {
+                    voice: x.voice.clone(), sample: x.sample,
+                    transmission: x.transmission, lowpass: x.lowpass,
+                    portal_transmission: x.portal_transmission, portal_lowpass: x.portal_lowpass
+                })
+            }
+            // Stable insertion sort by sample
+            let si: u64 = 1u64
+            while si < n {
+                let j = si
+                while j > 0u64 && list[j - 1u64].sample > list[j].sample {
+                    list.swap(j - 1u64, j)
+                    j -= 1u64
+                }
+                si += 1u64
+            }
+            if n > 0u64 {
+                if starts.get_view(vname) is .Some(st) {
+                    let st_val = st.to_owned()
+                    if st_val < list[0u64].sample { list[0u64].sample = st_val }
+                }
+            }
+            for k in 0u64..n {
+                let same_prev = k > 0u64 && acoustic_same_values(list[k - 1u64], list[k])
+                let same_next = k + 1u64 < n && acoustic_same_values(list[k + 1u64], list[k])
+                if !same_prev || !same_next {
+                    let x = list[k]
+                    out.push(AcousticRow {
+                        voice: x.voice.clone(), sample: x.sample,
+                        transmission: x.transmission, lowpass: x.lowpass,
+                        portal_transmission: x.portal_transmission, portal_lowpass: x.portal_lowpass
+                    })
+                }
+            }
+        }
+    }
+    // Stable sort output by sample
+    let m = out.len()
+    let si: u64 = 1u64
+    while si < m {
+        let j = si
+        while j > 0u64 && out[j - 1u64].sample > out[j].sample {
+            out.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        si += 1u64
+    }
+    out
+}
+
+/// Sustained parameter ramp (`plugins/cinema/src/sustained.rs::Ramp`).
+@derive(Copy, Eq, Show)
+pub struct SustainedRamp {
+    pub initial: f32
+    pub value: f32
+    pub at: u64
+    pub length: u64
+}
+
+@deterministic
+pub fn SustainedRamp.level(r: SustainedRamp, sample: u64) -> f32 {
+    if sample <= r.at { return r.initial }
+    let t = sample - r.at
+    if t >= r.length || r.length == 0u64 {
+        r.value
+    } else {
+        r.initial + (r.value - r.initial) * (t.to_f32() / r.length.to_f32())
+    }
+}
+
+/// Build the listener & cue schedule JSON for a `Director` over `range` (`[start, end)`).
+pub fn Director.audio_schedule(d: Director, start: u32, end: u32) -> std.json.Value fails { CinemaError } {
+    let origin = d.seq.sample(start)
+    let stop = d.seq.sample(end)
+    let listeners = Vec.with_capacity<std.json.Value>((end - start).to_u64() + 1u64)
+    for frame in 0u32..end {
+        let .Some(vs) = d.seq.dominant_view(frame) else { fail cin_err("uncovered listener frame") }
+        let s = d.seq.shots[vs.shot_index]
+        let c = d.camera(s, frame.to_f64())?
+        let shift = pe_math.Vec3.from_array(d.take.frames[c.tick.to_u64()]).as_dvec3()
+        let eye = c.eye.sub(shift)
+        let target = c.target.sub(shift)
+        let lo = JObj.new()
+        lo.put("sample", ju64(d.seq.sample(frame)))
+        lo.put("eye", jvec3_f64(eye.to_array()))
+        lo.put("target", jvec3_f64(target.to_array()))
+        let is_cut = (frame == s.range[0u64] && s.dissolve == 0u32) || d.level_cut(s, c.tick, frame)
+        lo.put("cut", jbool(is_cut))
+        lo.put("tension", jf64(d.take.rows[c.tick.to_u64()].tension))
+        if c.steady is .Some(ax) {
+            lo.put("up", jvec3_f64(ax.up.to_array()))
+            lo.put("roll", jf64(0.0))
+        } else {
+            lo.put("roll", jf64(c.roll))
+        }
+        listeners.push(lo.build())
+    }
+    let events = Vec.new<std.json.Value>()
+    for i in 0u64..d.seq.cues.len() {
+        let cue = d.seq.cues[i]
+        if cue.frame >= end { continue }
+        let off = match cue.offset_samples { .Some(o) => o.to_u64(), .None => 0u64 }
+        let eo = JObj.new()
+        eo.put("id", jstr("cue-${i}"))
+        eo.put("cue", jstr(cue.cue))
+        eo.put("frame", ju32(cue.frame))
+        eo.put("gain", jf64(cue.gain))
+        eo.put("pitch", jf64(cue.pitch))
+        eo.put("bus", match cue.bus { .Some(b) => jstr(b), .None => jnull() })
+        eo.put("at", match cue.at { .Some(a) => jvec3_f32(a), .None => jnull() })
+        eo.put("caption", match cue.caption { .Some(cp) => jstr(cp), .None => jnull() })
+        eo.put("sample", ju64(d.seq.sample(cue.frame) + off))
+        events.push(eo.build())
+    }
+    let out = JObj.new()
+    out.put("op", jstr("mix"))
+    out.put("events", jlist(move events))
+    out.put("listeners", jlist(move listeners))
+    out.put("samples", ju64(stop - origin))
+    out.put("offset", ju64(origin))
+    out.build()
+}

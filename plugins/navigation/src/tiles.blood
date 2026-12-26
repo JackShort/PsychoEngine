@@ -1,0 +1,1214 @@
+/// Streamed per-cell navigation tiles, 8-direction bitmask packing, cache validation,
+/// seam stitching (`assemble_tiles_in` & incremental `update_tiles_in`), parallel tile
+/// baking via `SimPool`, and macro coarse cell routing (`CoarsePlan`).
+/// 1:1 port of `walk/tiles.rs`, `walk/tiles/cache.rs`, `walk/tiles/mosaic.rs`, and `walk/drive/coarse.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub const MAX_TILED: u64 = 1000000000u64
+pub const SEAM_TOL: f32 = 0.02f32
+pub const MAX_COARSE_STEPS: u64 = 262144u64
+pub const TILE_DIRS: [[i32; 2]; 8] = [
+    [1i32, 0i32], [-1i32, 0i32], [0i32, 1i32], [0i32, -1i32],
+    [1i32, 1i32], [-1i32, 1i32], [1i32, -1i32], [-1i32, -1i32],
+]
+
+// ============================================================================
+// Packed Tile Data Structures (`tiles.rs`, `tiles/cache.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PackedTarget {
+    Local { idx: u32 }
+    Remote { col: [i32; 2], y: f32 }
+}
+
+@derive(Copy, Eq)
+pub struct ExtraEdge {
+    pub from: u32
+    pub to: u32
+    pub cost: u32
+    pub sides: Option<[u32; 2]>
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrthoSeam {
+    pub from: u32
+    pub col: [i32; 2]
+    pub y: f32
+    pub cost: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiagSeam {
+    pub from: u32
+    pub to: PackedTarget
+    pub cost: u32
+    pub sides: [PackedTarget; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct XyOverride {
+    pub idx: u32
+    pub xz: [f32; 2]
+}
+
+pub struct PackedLayer {
+    pub supports: Vec<str>
+    pub columns: Vec<u32>
+    pub support_idx: Vec<u32>
+    pub mask: Vec<u8>
+    pub ys: Vec<f32>
+    pub xy_overrides: Vec<XyOverride>
+    pub normals: Vec<[f32; 3]>
+    pub extra: Vec<ExtraEdge>
+    pub seams_ortho: Vec<OrthoSeam>
+    pub seams_diag: Vec<DiagSeam>
+    pub seams_once: Vec<OrthoSeam>
+}
+
+pub fn PackedLayer.clone_packed(pl: PackedLayer) -> PackedLayer {
+    let supports = Vec.with_capacity<str>(pl.supports.len())
+    for i in 0u64..pl.supports.len() { supports.push(pl.supports[i].clone()) }
+    let columns = Vec.with_capacity<u32>(pl.columns.len())
+    for i in 0u64..pl.columns.len() { columns.push(pl.columns[i]) }
+    let support_idx = Vec.with_capacity<u32>(pl.support_idx.len())
+    for i in 0u64..pl.support_idx.len() { support_idx.push(pl.support_idx[i]) }
+    let mask = Vec.with_capacity<u8>(pl.mask.len())
+    for i in 0u64..pl.mask.len() { mask.push(pl.mask[i]) }
+    let ys = Vec.with_capacity<f32>(pl.ys.len())
+    for i in 0u64..pl.ys.len() { ys.push(pl.ys[i]) }
+    let xy_overrides = Vec.with_capacity<XyOverride>(pl.xy_overrides.len())
+    for i in 0u64..pl.xy_overrides.len() { xy_overrides.push(pl.xy_overrides[i]) }
+    let normals = Vec.with_capacity<[f32; 3]>(pl.normals.len())
+    for i in 0u64..pl.normals.len() { normals.push(pl.normals[i]) }
+    let extra = Vec.with_capacity<ExtraEdge>(pl.extra.len())
+    for i in 0u64..pl.extra.len() { extra.push(pl.extra[i]) }
+    let seams_ortho = Vec.with_capacity<OrthoSeam>(pl.seams_ortho.len())
+    for i in 0u64..pl.seams_ortho.len() { seams_ortho.push(pl.seams_ortho[i]) }
+    let seams_diag = Vec.with_capacity<DiagSeam>(pl.seams_diag.len())
+    for i in 0u64..pl.seams_diag.len() { seams_diag.push(pl.seams_diag[i]) }
+    let seams_once = Vec.with_capacity<OrthoSeam>(pl.seams_once.len())
+    for i in 0u64..pl.seams_once.len() { seams_once.push(pl.seams_once[i]) }
+    PackedLayer {
+        supports: move supports, columns: move columns, support_idx: move support_idx,
+        mask: move mask, ys: move ys, xy_overrides: move xy_overrides, normals: move normals,
+        extra: move extra, seams_ortho: move seams_ortho, seams_diag: move seams_diag, seams_once: move seams_once,
+    }
+}
+
+@deterministic @inline pub fn PackedLayer.len(pl: PackedLayer) -> u64 { pl.columns.len() }
+
+@deterministic
+pub fn PackedLayer.seams(pl: PackedLayer) -> u64 {
+    let c = pl.seams_ortho.len() + pl.seams_once.len()
+    for i in 0u64..pl.seams_diag.len() {
+        if pl.seams_diag[i].to is .Remote { .. } { c += 1u64 }
+    }
+    c
+}
+
+@deterministic
+pub fn PackedLayer.bytes(pl: PackedLayer) -> u64 {
+    let sb: u64 = 0u64
+    for i in 0u64..pl.supports.len() { sb += 16u64 + pl.supports[i].len() }
+    sb + pl.columns.len() * 4u64 + pl.support_idx.len() * 4u64 + pl.mask.len()
+        + pl.ys.len() * 4u64 + pl.xy_overrides.len() * 12u64 + pl.normals.len() * 12u64
+        + pl.extra.len() * 24u64 + pl.seams_ortho.len() * 20u64
+        + pl.seams_diag.len() * 48u64 + pl.seams_once.len() * 20u64
+}
+
+@deterministic
+pub fn PackedLayer.local_at(pl: PackedLayer, i: u64, side: u32, margin: u32, grid_min: f32, spacing: f32) -> [f32; 3] {
+    let col = pl.columns[i]
+    let x = col % side
+    let z = col / side
+    let px = grid_min + ((x + margin).to_f32() + 0.5f32) * spacing
+    let pz = grid_min + ((z + margin).to_f32() + 0.5f32) * spacing
+    if !pl.xy_overrides.is_empty() {
+        let lo: u64 = 0u64
+        let hi: u64 = pl.xy_overrides.len()
+        let key = i.to_u32()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let k = pl.xy_overrides[mid].idx
+            if k < key { lo = mid + 1u64 }
+            else if k > key { hi = mid }
+            else {
+                px = pl.xy_overrides[mid].xz[0u64]
+                pz = pl.xy_overrides[mid].xz[1u64]
+                break
+            }
+        }
+    }
+    [px, pl.ys[i], pz]
+}
+
+/// Validates every index & invariant inside a packed layer (`tiles/cache.rs`).
+@deterministic
+pub fn PackedLayer.valid_cache(pl: PackedLayer, k: u32) -> bool {
+    let n = pl.len()
+    let col_count = k.to_u64() * k.to_u64()
+    if n > 1000000u64
+        || pl.support_idx.len() != n || pl.mask.len() != n || pl.ys.len() != n || pl.normals.len() != n
+    {
+        return false
+    }
+    for i in 0u64..n {
+        if pl.support_idx[i].to_u64() >= pl.supports.len() { return false }
+        if i > 0u64 && pl.columns[i] < pl.columns[i - 1u64] { return false }
+    }
+    for i in 0u64..pl.xy_overrides.len() {
+        if pl.xy_overrides[i].idx.to_u64() >= n { return false }
+        if i > 0u64 && pl.xy_overrides[i - 1u64].idx >= pl.xy_overrides[i].idx { return false }
+    }
+    let present = Vec.filled<bool>(col_count, false)
+    for i in 0u64..n {
+        let c = pl.columns[i].to_u64()
+        if c >= col_count { return false }
+        present[c] = true
+    }
+    let ki = k.to_i32()
+    for i in 0u64..n {
+        let col = pl.columns[i]
+        let x = (col % k).to_i32()
+        let z = (col / k).to_i32()
+        let m = pl.mask[i]
+        for bit in 0u64..8u64 {
+            if ((m >> bit.to_u8()) & 1u8) != 0u8 {
+                let dx = TILE_DIRS[bit][0u64]
+                let dz = TILE_DIRS[bit][1u64]
+                let nx = x + dx
+                let nz = z + dz
+                if nx < 0i32 || nx >= ki || nz < 0i32 || nz >= ki || !present[(nz * ki + nx).to_u64()] {
+                    return false
+                }
+                if bit >= 4u64 {
+                    if !present[(z * ki + nx).to_u64()] || !present[(nz * ki + x).to_u64()] {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..pl.extra.len() {
+        let e = pl.extra[i]
+        if e.from.to_u64() >= n || e.to.to_u64() >= n { return false }
+        if e.sides is .Some(s) {
+            if s[0u64].to_u64() >= n || s[1u64].to_u64() >= n { return false }
+        }
+    }
+    for i in 0u64..pl.seams_ortho.len() {
+        let s = pl.seams_ortho[i]
+        if s.from.to_u64() >= n || s.col[0u64] < -1i32 || s.col[0u64] > ki || s.col[1u64] < -1i32 || s.col[1u64] > ki {
+            return false
+        }
+    }
+    for i in 0u64..pl.seams_once.len() {
+        let s = pl.seams_once[i]
+        if s.from.to_u64() >= n || s.col[0u64] < -1i32 || s.col[0u64] > ki || s.col[1u64] < -1i32 || s.col[1u64] > ki {
+            return false
+        }
+    }
+    for i in 0u64..pl.seams_diag.len() {
+        let d = pl.seams_diag[i]
+        if d.from.to_u64() >= n || !valid_packed_target(d.to, n, ki)
+            || !valid_packed_target(d.sides[0u64], n, ki) || !valid_packed_target(d.sides[1u64], n, ki)
+        {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn valid_packed_target(t: PackedTarget, n: u64, ki: i32) -> bool {
+    match t {
+        .Local { idx } => idx.to_u64() < n
+        .Remote { col, .. } => col[0u64] >= -1i32 && col[0u64] <= ki && col[1u64] >= -1i32 && col[1u64] <= ki
+    }
+}
+
+pub struct NavTile {
+    pub side: u32
+    pub margin: u32
+    pub grid_min: f32
+    pub spacing: f32
+    pub layers: pe_codec.SortedMap<PackedLayer>
+    pub digest: str
+}
+
+pub fn NavTile.clone_tile(t: NavTile) -> NavTile {
+    let layers = pe_codec.SortedMap.with_capacity<PackedLayer>(t.layers.len())
+    for i in 0u64..t.layers.len() {
+        if t.layers.key_at(i) is .Some(k) && t.layers.val_at_view(i) is .Some(v) {
+            let _ = layers.insert(k.to_owned(), v.clone_packed())
+        }
+    }
+    NavTile {
+        side: t.side, margin: t.margin, grid_min: t.grid_min, spacing: t.spacing,
+        layers: move layers, digest: t.digest.clone(),
+    }
+}
+
+@deterministic
+pub fn NavTile.spans(t: NavTile) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..t.layers.len() {
+        if t.layers.val_at_view(i) is .Some(pl) { total += pl.len() }
+    }
+    total
+}
+
+@deterministic
+pub fn NavTile.seams(t: NavTile) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..t.layers.len() {
+        if t.layers.val_at_view(i) is .Some(pl) { total += pl.seams() }
+    }
+    total
+}
+
+@deterministic
+pub fn NavTile.bytes(t: NavTile) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..t.layers.len() {
+        if t.layers.val_at_view(i) is .Some(pl) { total += pl.bytes() }
+    }
+    total
+}
+
+/// Computes `(columns_per_edge, margin_columns)` matching `world::navigation::walk::tiles::side`.
+@deterministic
+pub fn tile_side(config: WalkConfig, size: u32) -> (u32, u32) fails { NavError } {
+    let k = size.to_f64() / config.cell.to_f64()
+    let fract = k - std.f64.floor(k)
+    let near_int = if fract > 0.5 { 1.0 - fract } else { fract }
+    if near_int > 1.0e-6 || k < 4.0 || k > 256.0 {
+        fail nav_err("streamed navigation needs a cell size that divides ${size} m into 4-256 columns")
+    }
+    let reach = 0.0f32
+    for i in 0u64..config.profiles.len() {
+        if config.profiles.val_at_view(i) is .Some(p) {
+            reach = pe_math.f32_max(reach, p.radius + p.padding)
+        }
+    }
+    let margin = std.f32.ceil(reach / config.cell).to_u32() + 2u32
+    let ku = round_f64_ties_away(k).to_u32()
+    if margin > ku {
+        fail nav_err("streamed navigation cell size ${size} m too small for body radius")
+    }
+    (ku, margin)
+}
+
+@deterministic
+priv fn compute_tile_digest(k: u32, m: u32, grid_min: f32, spacing: f32, layers: pe_codec.SortedMap<PackedLayer>) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("tile-4:")
+    h.update_u32_le(k)
+    h.update_u32_le(m)
+    h.update_u32_le(std.f32.to_bits(grid_min))
+    h.update_u32_le(std.f32.to_bits(spacing))
+    h.update_u64_le(layers.len())
+    for i in 0u64..layers.len() {
+        if layers.key_at(i) is .Some(name) && layers.val_at_view(i) is .Some(pl) {
+            h.update_str(name)
+            h.update_u64_le(pl.columns.len())
+            for j in 0u64..pl.columns.len() {
+                h.update_u32_le(pl.columns[j])
+                h.update_u32_le(pl.support_idx[j])
+                h.update_u32_le(pl.mask[j].to_u32())
+                h.update_f32_le(pl.ys[j])
+                for a in 0u64..3u64 { h.update_f32_le(pl.normals[j][a]) }
+            }
+            h.update_u64_le(pl.extra.len())
+            for j in 0u64..pl.extra.len() {
+                h.update_u32_le(pl.extra[j].from)
+                h.update_u32_le(pl.extra[j].to)
+                h.update_u32_le(pl.extra[j].cost)
+            }
+            h.update_u64_le(pl.seams_ortho.len())
+            for j in 0u64..pl.seams_ortho.len() {
+                h.update_u32_le(pl.seams_ortho[j].from)
+                h.update_u32_le(pl.seams_ortho[j].col[0u64].to_u32())
+                h.update_u32_le(pl.seams_ortho[j].col[1u64].to_u32())
+                h.update_f32_le(pl.seams_ortho[j].y)
+                h.update_u32_le(pl.seams_ortho[j].cost)
+            }
+            h.update_u64_le(pl.seams_once.len())
+            h.update_u64_le(pl.seams_diag.len())
+        }
+    }
+    h.finish_hex()
+}
+
+@deterministic
+pub fn NavTile.valid_cache(t: NavTile, config: WalkConfig, size: u32) -> bool {
+    let .Ok((k, m)) = try tile_side(config, size) else { return false }
+    let h = size.to_f32() * 0.5f32 + m.to_f32() * config.cell
+    let local = config.clone_config()
+    local.bounds = [-h, -h, h, h]
+    let grid = NavGrid.new(local)
+    if t.side != k || t.margin != m || t.grid_min != grid.bounds[0u64] || t.spacing != grid.spacing[0u64] {
+        return false
+    }
+    if t.layers.len() != config.profiles.len() { return false }
+    for i in 0u64..t.layers.len() {
+        let .Some(lk) = t.layers.key_at(i) else { return false }
+        let .Some(pk) = config.profiles.key_at(i) else { return false }
+        if lk != pk { return false }
+        let .Some(pl) = t.layers.val_at_view(i) else { return false }
+        if !pl.valid_cache(k) { return false }
+    }
+    t.digest == compute_tile_digest(k, m, t.grid_min, t.spacing, t.layers)
+}
+
+@deterministic
+pub fn tile_bake(config: WalkConfig, size: u32, terrain: NavTerrain, water_y: f32, physics: NavPhysics) -> NavTile fails { NavError } {
+    tile_bake_in(config, size, terrain, water_y, physics, [-1.0e30f32, 1.0e30f32])?
+}
+
+/// Bakes one packed cell tile with vertical ownership `[y_min, y_max)` (`tiles.rs::bake_in`).
+@deterministic
+pub fn tile_bake_in(
+    config: WalkConfig,
+    size: u32,
+    terrain: NavTerrain,
+    water_y: f32,
+    physics: NavPhysics,
+    y_bounds: [f32; 2],
+) -> NavTile fails { NavError } {
+    let (k, m) = tile_side(config, size)?
+    let h = size.to_f32() * 0.5f32 + m.to_f32() * config.cell
+    let local = config.clone_config()
+    local.bounds = [-h, -h, h, h]
+    local.links.clear()
+    local.blockers.clear()
+    let mesh = NavMesh.bake_for_tile(local, terrain, water_y, physics)?
+    let width = (k + 2u32 * m).to_i32()
+    let grid = NavGrid.new(local)
+    let grid_min = grid.bounds[0u64]
+    let spacing = grid.spacing[0u64]
+    let col_count = k.to_u64() * k.to_u64()
+    let layers = pe_codec.SortedMap.new<PackedLayer>()
+    let pkeys = mesh.layers.keys_cloned()
+    for pi in 0u64..pkeys.len() {
+        let name = pkeys[pi]
+        let .Some(layer) = mesh.layers.get_view(name) else { continue }
+        let nsrc = layer.spans.len()
+        let index = Vec.filled<u32>(nsrc, NO_POLY)
+        let kept: u32 = 0u32
+        for i in 0u64..nsrc {
+            let s = layer.spans[i]
+            let tx = (s.column.to_i32() % width) - m.to_i32()
+            let tz = (s.column.to_i32() / width) - m.to_i32()
+            if tx >= 0i32 && tx < k.to_i32() && tz >= 0i32 && tz < k.to_i32()
+                && s.at[1u64] >= y_bounds[0u64] && s.at[1u64] < y_bounds[1u64]
+            {
+                index[i] = kept
+                kept += 1u32
+            }
+        }
+        let n = kept.to_u64()
+        let supports = Vec.new<str>()
+        let support_map = pe_codec.SortedMap.new<u32>()
+        let columns = Vec.with_capacity<u32>(n)
+        let support_idx = Vec.with_capacity<u32>(n)
+        let mask = Vec.filled<u8>(n, 0u8)
+        let ys = Vec.with_capacity<f32>(n)
+        let xy_overrides = Vec.new<XyOverride>()
+        let normals = Vec.with_capacity<[f32; 3]>(n)
+        let col_first = Vec.filled<u32>(col_count, NO_POLY)
+        let col_multi = Vec.filled<bool>(col_count, false)
+        let kept_src = Vec.with_capacity<u64>(n)
+        for src_i in 0u64..nsrc {
+            if index[src_i] == NO_POLY { continue }
+            let local_i = index[src_i]
+            let s = layer.spans[src_i]
+            let tx = (s.column.to_i32() % width) - m.to_i32()
+            let tz = (s.column.to_i32() / width) - m.to_i32()
+            let col = tz.to_u32() * k + tx.to_u32()
+            if col_first[col.to_u64()] == NO_POLY {
+                col_first[col.to_u64()] = local_i
+            } else {
+                col_multi[col.to_u64()] = true
+            }
+            let sid: u32 = match support_map.get_view(s.support) {
+                .Some(id) => id + 0u32
+                .None => {
+                    let id = supports.len().to_u32()
+                    supports.push(s.support.clone())
+                    let _ = support_map.insert(s.support.clone(), id)
+                    id
+                }
+            }
+            let cx = grid_min + ((tx.to_u32() + m).to_f32() + 0.5f32) * spacing
+            let cz = grid_min + ((tz.to_u32() + m).to_f32() + 0.5f32) * spacing
+            if s.at[0u64] != cx || s.at[2u64] != cz {
+                xy_overrides.push(XyOverride { idx: local_i, xz: [s.at[0u64], s.at[2u64]] })
+            }
+            columns.push(col)
+            support_idx.push(sid)
+            ys.push(s.at[1u64])
+            normals.push(s.normal)
+            kept_src.push(src_i)
+        }
+        let extra = Vec.new<ExtraEdge>()
+        let seams_ortho = Vec.new<OrthoSeam>()
+        let seams_diag = Vec.new<DiagSeam>()
+        let seams_once = Vec.new<OrthoSeam>()
+        for u in 0u64..n {
+            let src_i = kept_src[u]
+            let s = layer.spans[src_i]
+            let u_idx = u.to_u32()
+            let ucol = columns[u]
+            let ux = (ucol % k).to_i32()
+            let uz = (ucol / k).to_i32()
+            for ei in 0u64..s.edges.len() {
+                let e = s.edges[ei]
+                if e.link is .Some(_) { continue }
+                let to_t = pack_target(e.to, index.view_of(), layer, width, m)
+                let sides_t: Option<[PackedTarget; 2]> = match e.sides {
+                    .Some(ss) => .Some([
+                        pack_target(ss[0u64], index.view_of(), layer, width, m),
+                        pack_target(ss[1u64], index.view_of(), layer, width, m),
+                    ])
+                    .None => .None
+                }
+                match (to_t, sides_t) {
+                    (.Local { idx: v }, .None) => {
+                        let vcol = columns[v.to_u64()]
+                        let dx = (vcol % k).to_i32() - ux
+                        let dz = (vcol / k).to_i32() - uz
+                        let dir_bit = find_tile_dir(dx, dz, 0u64, 4u64)
+                        let raw_c = mm_dist(s.at, layer.spans[kept_src[v.to_u64()]].at)
+                        let exp_c = if raw_c < 1u32 { 1u32 } else { raw_c }
+                        if dir_bit is .Some(bit)
+                            && !col_multi[vcol.to_u64()]
+                            && col_first[vcol.to_u64()] == v
+                            && e.cost == exp_c
+                        {
+                            mask[u] = mask[u] | (1u8 << bit.to_u8())
+                        } else {
+                            extra.push(ExtraEdge { from: u_idx, to: v, cost: e.cost, sides: .None })
+                        }
+                    }
+                    (.Local { idx: v }, .Some(ss)) => {
+                        let both_local: Option<(u32, u32)> = match (ss[0u64], ss[1u64]) {
+                            (.Local { idx: sa }, .Local { idx: sb }) => .Some((sa, sb))
+                            _ => .None
+                        }
+                        if both_local is .Some((sa, sb)) {
+                            let vcol = columns[v.to_u64()]
+                            let dx = (vcol % k).to_i32() - ux
+                            let dz = (vcol / k).to_i32() - uz
+                            let dir_bit = find_tile_dir(dx, dz, 4u64, 8u64)
+                            let raw_c = mm_dist(s.at, layer.spans[kept_src[v.to_u64()]].at)
+                            let exp_c = if raw_c < 1u32 { 1u32 } else { raw_c }
+                            let packed = false
+                            if dir_bit is .Some(bit)
+                                && !col_multi[vcol.to_u64()]
+                                && col_first[vcol.to_u64()] == v
+                                && e.cost == exp_c
+                            {
+                                let ax_col = if dz > 0i32 { (uz.to_u32() * k + (ux + dx).to_u32()).to_u64() } else { ((uz + dz).to_u32() * k + ux.to_u32()).to_u64() }
+                                let bz_col = if dz > 0i32 { ((uz + dz).to_u32() * k + ux.to_u32()).to_u64() } else { (uz.to_u32() * k + (ux + dx).to_u32()).to_u64() }
+                                if !col_multi[ax_col] && !col_multi[bz_col] && col_first[ax_col] == sa && col_first[bz_col] == sb {
+                                    mask[u] = mask[u] | (1u8 << bit.to_u8())
+                                    packed = true
+                                }
+                            }
+                            if !packed {
+                                extra.push(ExtraEdge { from: u_idx, to: v, cost: e.cost, sides: .Some([sa, sb]) })
+                            }
+                        } else {
+                            seams_diag.push(DiagSeam { from: u_idx, to: to_t, cost: e.cost, sides: ss })
+                        }
+                    }
+                    (.Remote { col, y }, .None) => {
+                        let both = layer.joined(e.to, src_i.to_u32())
+                        let seam = OrthoSeam { from: u_idx, col, y, cost: e.cost }
+                        if both { seams_ortho.push(seam) } else { seams_once.push(seam) }
+                    }
+                    (tgt, .Some(ss)) => {
+                        seams_diag.push(DiagSeam { from: u_idx, to: tgt, cost: e.cost, sides: ss })
+                    }
+                }
+            }
+        }
+        let _ = layers.insert(name.clone(), PackedLayer {
+            supports: move supports, columns: move columns, support_idx: move support_idx,
+            mask: move mask, ys: move ys, xy_overrides: move xy_overrides, normals: move normals,
+            extra: move extra, seams_ortho: move seams_ortho, seams_diag: move seams_diag, seams_once: move seams_once,
+        })
+    }
+    let digest = compute_tile_digest(k, m, grid_min, spacing, layers)
+    NavTile { side: k, margin: m, grid_min, spacing, layers: move layers, digest }
+}
+
+@deterministic
+priv fn pack_target(cell: u32, index: [u32], layer: NavLayer, width: i32, m: u32) -> PackedTarget {
+    let idx = index[cell.to_u64()]
+    if idx == NO_POLY {
+        let s = layer.spans[cell.to_u64()]
+        let tx = (s.column.to_i32() % width) - m.to_i32()
+        let tz = (s.column.to_i32() / width) - m.to_i32()
+        .Remote { col: [tx, tz], y: s.at[1u64] }
+    } else {
+        .Local { idx }
+    }
+}
+
+@deterministic
+priv fn find_tile_dir(dx: i32, dz: i32, lo: u64, hi: u64) -> Option<u64> {
+    for b in lo..hi {
+        if TILE_DIRS[b][0u64] == dx && TILE_DIRS[b][1u64] == dz { return .Some(b) }
+    }
+    .None
+}
+
+// ============================================================================
+// Multi-Tile Region Assembly & Incremental Update (`tiles.rs`, `tiles/mosaic.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CellRange {
+    pub cell: [i32; 3]
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CellPair {
+    pub a: [i32; 3]
+    pub b: [i32; 3]
+}
+
+@deterministic
+pub fn cmp_c3(a: [i32; 3], b: [i32; 3]) -> Ordering {
+    for i in 0u64..3u64 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+@deterministic
+pub fn canonical_cell_pair(a: [i32; 3], b: [i32; 3]) -> CellPair {
+    if cmp_c3(a, b) is .Greater { CellPair { a: b, b: a } } else { CellPair { a, b } }
+}
+
+pub struct TiledInfo {
+    pub origin: [i32; 3]
+    pub size: u32
+    pub side: u32
+    pub cells: Vec<[i32; 3]>
+    pub joined: Vec<CellPair>
+    pub once: Vec<CellPair>
+    pub ranges: pe_codec.SortedMap<Vec<CellRange>>
+    pub known_world_cells: Vec<[i32; 3]>
+}
+
+pub fn TiledInfo.clone_tiled(t: TiledInfo) -> TiledInfo {
+    let cells = Vec.with_capacity<[i32; 3]>(t.cells.len())
+    for i in 0u64..t.cells.len() { cells.push(t.cells[i]) }
+    let joined = Vec.with_capacity<CellPair>(t.joined.len())
+    for i in 0u64..t.joined.len() { joined.push(t.joined[i]) }
+    let once = Vec.with_capacity<CellPair>(t.once.len())
+    for i in 0u64..t.once.len() { once.push(t.once[i]) }
+    let ranges = pe_codec.SortedMap.with_capacity<Vec<CellRange>>(t.ranges.len())
+    for i in 0u64..t.ranges.len() {
+        if t.ranges.key_at(i) is .Some(k) && t.ranges.val_at_view(i) is .Some(rv) {
+            let cp = Vec.with_capacity<CellRange>(rv.len())
+            for j in 0u64..rv.len() { cp.push(rv[j]) }
+            let _ = ranges.insert(k.to_owned(), move cp)
+        }
+    }
+    let kw = Vec.with_capacity<[i32; 3]>(t.known_world_cells.len())
+    for i in 0u64..t.known_world_cells.len() { kw.push(t.known_world_cells[i]) }
+    TiledInfo {
+        origin: t.origin, size: t.size, side: t.side,
+        cells: move cells, joined: move joined, once: move once,
+        ranges: move ranges, known_world_cells: move kw,
+    }
+}
+
+@deterministic
+pub fn TiledInfo.cell_exists(t: TiledInfo, c: [i32; 3]) -> bool {
+    if t.known_world_cells.is_empty() { return true }
+    for i in 0u64..t.known_world_cells.len() {
+        if t.known_world_cells[i] == c { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn TiledInfo.live(t: TiledInfo, c: [i32; 3]) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = t.cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match cmp_c3(t.cells[mid], c) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn TiledInfo.leads(t: TiledInfo, from: [i32; 3], to: [i32; 3]) -> bool {
+    let cp = canonical_cell_pair(from, to)
+    for i in 0u64..t.joined.len() {
+        if t.joined[i] == cp { return true }
+    }
+    for i in 0u64..t.once.len() {
+        if t.once[i].a == from && t.once[i].b == to { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn tile_cell_offset(c: [i32; 3], origin: [i32; 3], size: u32) -> [f32; 3] {
+    let sz = size.to_i64()
+    [
+        ((c[0u64].to_i64() - origin[0u64].to_i64()) * sz).to_f32(),
+        ((c[1u64].to_i64() - origin[1u64].to_i64()) * sz).to_f32(),
+        ((c[2u64].to_i64() - origin[2u64].to_i64()) * sz).to_f32(),
+    ]
+}
+
+@deterministic
+pub fn TiledInfo.offset(t: TiledInfo, c: [i32; 3]) -> [f32; 3] {
+    tile_cell_offset(c, t.origin, t.size)
+}
+
+@deterministic
+pub fn TiledInfo.cell_of(t: TiledInfo, p: [f32; 3]) -> [i32; 3] {
+    let s = t.size.to_f64()
+    let out: [i32; 3] = [0i32, 0i32, 0i32]
+    for i in 0u64..3u64 {
+        let raw = t.origin[i].to_i64() + std.f64.floor((p[i].to_f64() + s * 0.5) / s).to_i64()
+        let cl = if raw < -2147483648i64 { -2147483648i64 } else if raw > 2147483647i64 { 2147483647i64 } else { raw }
+        out[i] = cl.to_i32()
+    }
+    out
+}
+
+pub struct PlacedTileInput {
+    pub cell: [i32; 3]
+    pub tile: NavTile
+}
+
+@deterministic
+priv fn insert_unique_pair(mut xs: Vec<CellPair>, p: CellPair) {
+    for i in 0u64..xs.len() {
+        if xs[i] == p { return }
+    }
+    xs.push(p)
+}
+
+@deterministic
+priv fn resolve_tile_target(
+    t: PackedTarget,
+    src_tile_idx: u64,
+    src_base: u32,
+    src_cell: [i32; 3],
+    src_off: [f32; 3],
+    side: i32,
+    grid_width: u64,
+    x0: i32,
+    z0: i32,
+    layer: NavLayer,
+) -> Option<u32> {
+    match t {
+        .Local { idx } => .Some(src_base + idx)
+        .Remote { col, y } => {
+            let gx = (src_cell[0u64] - x0) * side + col[0u64]
+            let gz = (src_cell[2u64] - z0) * side + col[1u64]
+            if gx < 0i32 || gz < 0i32 || gx.to_u64() >= grid_width || gz.to_u64() >= layer.grid.height {
+                return .None
+            }
+            let gcol = gz.to_u64() * grid_width + gx.to_u64()
+            let wy = y + src_off[1u64]
+            let cvec = layer.columns[gcol]
+            let best_dy = 0.0f32
+            let best_id: u32 = 0u32
+            let found = false
+            for ci in 0u64..cvec.len() {
+                let id = cvec[ci]
+                let dy = std.f32.abs(layer.spans[id.to_u64()].at[1u64] - wy)
+                if dy <= SEAM_TOL && (!found || dy < best_dy || (dy == best_dy && id < best_id)) {
+                    found = true
+                    best_dy = dy
+                    best_id = id
+                }
+            }
+            let _ = src_tile_idx
+            if found { .Some(best_id) } else { .None }
+        }
+    }
+}
+
+/// Joins sorted unique tiles across all strata into a single stitched `NavMesh` (`tiles.rs::assemble_in`).
+@deterministic
+pub fn assemble_tiles_in(
+    config: WalkConfig,
+    size: u32,
+    origin: [i32; 3],
+    initial: [i32; 3],
+    water_y: f32,
+    tiles: [PlacedTileInput],
+    known_world_cells: [[i32; 3]],
+) -> NavMesh fails { NavError } {
+    let (k, _) = tile_side(config, size)?
+    let ntiles = tiles.len()
+    for i in 0u64..ntiles {
+        if tiles[i].tile.side != k {
+            fail nav_err("navigation tile side mismatch")
+        }
+        if i > 0u64 && !(cmp_c3(tiles[i - 1u64].cell, tiles[i].cell) is .Less) {
+            fail nav_err("navigation tiles must be sorted and unique")
+        }
+    }
+    let x0 = if ntiles > 0u64 { tiles[0u64].cell[0u64] } else { origin[0u64] }
+    let x1 = x0
+    let z0 = if ntiles > 0u64 { tiles[0u64].cell[2u64] } else { origin[2u64] }
+    let z1 = z0
+    for i in 0u64..ntiles {
+        let c = tiles[i].cell
+        if c[0u64] < x0 { x0 = c[0u64] }
+        if c[0u64] > x1 { x1 = c[0u64] }
+        if c[2u64] < z0 { z0 = c[2u64] }
+        if c[2u64] > z1 { z1 = c[2u64] }
+    }
+    let s = size.to_f32()
+    let bx0 = (x0.to_i64() - origin[0u64].to_i64()).to_f32() * s - s * 0.5f32
+    let bz0 = (z0.to_i64() - origin[2u64].to_i64()).to_f32() * s - s * 0.5f32
+    let bx1 = (x1.to_i64() - origin[0u64].to_i64()).to_f32() * s + s * 0.5f32
+    let bz1 = (z1.to_i64() - origin[2u64].to_i64()).to_f32() * s + s * 0.5f32
+    let reg_cfg = config.clone_config()
+    reg_cfg.bounds = [bx0, bz0, bx1, bz1]
+    if !reg_cfg.links.is_empty() {
+        let shift = tile_cell_offset(initial, origin, size)
+        for li in 0u64..reg_cfg.links.len() {
+            let l = reg_cfg.links[li].clone_link()
+            for a in 0u64..3u64 {
+                l.from[a] = l.from[a] + shift[a]
+                l.to[a] = l.to[a] + shift[a]
+            }
+            if l.ride is .Some(rd) {
+                let r2 = rd
+                for a in 0u64..3u64 {
+                    r2.board[a] = r2.board[a] + shift[a]
+                    r2.exit[a] = r2.exit[a] + shift[a]
+                }
+                l.ride = .Some(r2)
+            }
+            reg_cfg.links[li] = move l
+        }
+    }
+    let grid = NavGrid.new(reg_cfg)
+    let layers = pe_codec.SortedMap.new<NavLayer>()
+    let joined = Vec.new<CellPair>()
+    let once = Vec.new<CellPair>()
+    let ranges = pe_codec.SortedMap.new<Vec<CellRange>>()
+    let cells = Vec.with_capacity<[i32; 3]>(ntiles)
+    for i in 0u64..ntiles { cells.push(tiles[i].cell) }
+
+    let pkeys = config.profiles.keys_cloned()
+    for pi in 0u64..pkeys.len() {
+        let pname = pkeys[pi]
+        let .Some(profile) = config.profiles.get_view(pname) else { continue }
+        let layer = NavLayer.empty(grid, profile)
+        let pranges = Vec.with_capacity<CellRange>(ntiles)
+        let bases = Vec.with_capacity<u32>(ntiles)
+        let offs = Vec.with_capacity<[f32; 3]>(ntiles)
+        // Pass 1: materialize all spans & column lists
+        for ti in 0u64..ntiles {
+            let t = tiles[ti].tile
+            let cell = tiles[ti].cell
+            let .Some(pl) = t.layers.get_view(pname) else { fail nav_err("navigation tile lacks profile ${pname}") }
+            let base = layer.spans.len().to_u32()
+            bases.push(base)
+            let off = tile_cell_offset(cell, origin, size)
+            offs.push(off)
+            let tile_ox = ((cell[0u64] - x0) * k.to_i32()).to_u64()
+            let tile_oz = ((cell[2u64] - z0) * k.to_i32()).to_u64()
+            for si in 0u64..pl.len() {
+                let lcol = pl.columns[si]
+                let lx = (lcol % k).to_u64()
+                let lz = (lcol / k).to_u64()
+                let gcol = (tile_oz + lz) * grid.width + (tile_ox + lx)
+                let lat = pl.local_at(si, t.side, t.margin, t.grid_min, t.spacing)
+                let wat: [f32; 3] = [lat[0u64] + off[0u64], lat[1u64] + off[1u64], lat[2u64] + off[2u64]]
+                let id = layer.spans.len().to_u32()
+                layer.spans.push(NavSpan {
+                    column: gcol
+                    at: wat
+                    normal: pl.normals[si]
+                    support: pl.supports[pl.support_idx[si].to_u64()].clone()
+                    poly: NO_POLY
+                    edges: Vec.new<NavEdge>()
+                })
+                layer.columns[gcol].push(id)
+            }
+            let end_id = layer.spans.len().to_u32()
+            pranges.push(CellRange { cell, start: base, end: end_id })
+        }
+        // Sort multi-stratum columns highest Y first
+        for col in 0u64..grid.count() {
+            let clen = layer.columns[col].len()
+            if clen > 1u64 {
+                for i in 1u64..clen {
+                    let j = i
+                    while j > 0u64 {
+                        let a_id = layer.columns[col][j]
+                        let b_id = layer.columns[col][j - 1u64]
+                        let ay = layer.spans[a_id.to_u64()].at[1u64]
+                        let by = layer.spans[b_id.to_u64()].at[1u64]
+                        let better = match total_cmp_f32(ay, by) {
+                            .Greater => true
+                            .Equal => a_id < b_id
+                            .Less => false
+                        }
+                        if better { layer.columns[col].swap(j, j - 1u64); j -= 1u64 } else { break }
+                    }
+                }
+            }
+        }
+        // Pass 2: expand bitmask edges, extra edges, and stitch ortho/once/diag seams
+        for ti in 0u64..ntiles {
+            let t = tiles[ti].tile
+            let cell = tiles[ti].cell
+            let .Some(pl) = t.layers.get_view(pname) else { continue }
+            let base = bases[ti]
+            let off = offs[ti]
+            let col_first = Vec.filled<u32>(k.to_u64() * k.to_u64(), NO_POLY)
+            for si in 0u64..pl.len() {
+                let c = pl.columns[si].to_u64()
+                if col_first[c] == NO_POLY { col_first[c] = base + si.to_u32() }
+            }
+            // Bitmask local edges
+            for si in 0u64..pl.len() {
+                let u_id = base + si.to_u32()
+                let m = pl.mask[si]
+                if m == 0u8 { continue }
+                let ucol = pl.columns[si]
+                let ux = (ucol % k).to_i32()
+                let uz = (ucol / k).to_i32()
+                let u_at = layer.spans[u_id.to_u64()].at
+                for bit in 0u64..8u64 {
+                    if ((m >> bit.to_u8()) & 1u8) == 0u8 { continue }
+                    let dx = TILE_DIRS[bit][0u64]
+                    let dz = TILE_DIRS[bit][1u64]
+                    let v_id = col_first[((uz + dz).to_u32() * k + (ux + dx).to_u32()).to_u64()]
+                    let raw_c = mm_dist(u_at, layer.spans[v_id.to_u64()].at)
+                    let cost = if raw_c < 1u32 { 1u32 } else { raw_c }
+                    let sides: Option<[u32; 2]> = if bit >= 4u64 {
+                        let x_id = col_first[(uz.to_u32() * k + (ux + dx).to_u32()).to_u64()]
+                        let z_id = col_first[((uz + dz).to_u32() * k + ux.to_u32()).to_u64()]
+                        .Some(if dz > 0i32 { [x_id, z_id] } else { [z_id, x_id] })
+                    } else { .None }
+                    layer.spans[u_id.to_u64()].edges.push(NavEdge { to: v_id, cost, link: .None, sides })
+                    layer.stats.connections += 1u64
+                }
+            }
+            // Extra local edges
+            for ei in 0u64..pl.extra.len() {
+                let ex = pl.extra[ei]
+                let u_id = base + ex.from
+                let v_id = base + ex.to
+                let sides: Option<[u32; 2]> = match ex.sides { .Some(ss) => .Some([base + ss[0u64], base + ss[1u64]]), .None => .None }
+                layer.spans[u_id.to_u64()].edges.push(NavEdge { to: v_id, cost: ex.cost, link: .None, sides })
+                layer.stats.connections += 1u64
+            }
+            // Bidirectional ortho seams
+            for si in 0u64..pl.seams_ortho.len() {
+                let sm = pl.seams_ortho[si]
+                let u_id = base + sm.from
+                if resolve_tile_target(.Remote { col: sm.col, y: sm.y }, ti, base, cell, off, k.to_i32(), grid.width, x0, z0, layer) is .Some(v_id) {
+                    push_unique_edge(mut layer, u_id, NavEdge { to: v_id, cost: sm.cost, link: .None, sides: .None })
+                    push_unique_edge(mut layer, v_id, NavEdge { to: u_id, cost: sm.cost, link: .None, sides: .None })
+                    let dst_cell = find_range_cell(pranges.view_of(), v_id)
+                    if dst_cell != cell { insert_unique_pair(mut joined, canonical_cell_pair(cell, dst_cell)) }
+                }
+            }
+            // One-way ortho seams
+            for si in 0u64..pl.seams_once.len() {
+                let sm = pl.seams_once[si]
+                let u_id = base + sm.from
+                if resolve_tile_target(.Remote { col: sm.col, y: sm.y }, ti, base, cell, off, k.to_i32(), grid.width, x0, z0, layer) is .Some(v_id) {
+                    push_unique_edge(mut layer, u_id, NavEdge { to: v_id, cost: sm.cost, link: .None, sides: .None })
+                    let dst_cell = find_range_cell(pranges.view_of(), v_id)
+                    if dst_cell != cell { insert_unique_pair(mut once, CellPair { a: cell, b: dst_cell }) }
+                }
+            }
+            // Diagonal seams
+            for si in 0u64..pl.seams_diag.len() {
+                let ds = pl.seams_diag[si]
+                let u_id = base + ds.from
+                let .Some(v_id) = resolve_tile_target(ds.to, ti, base, cell, off, k.to_i32(), grid.width, x0, z0, layer) else { continue }
+                let .Some(sa) = resolve_tile_target(ds.sides[0u64], ti, base, cell, off, k.to_i32(), grid.width, x0, z0, layer) else { continue }
+                let .Some(sb) = resolve_tile_target(ds.sides[1u64], ti, base, cell, off, k.to_i32(), grid.width, x0, z0, layer) else { continue }
+                push_unique_edge(mut layer, u_id, NavEdge { to: v_id, cost: ds.cost, link: .None, sides: .Some([sa, sb]) })
+                push_unique_edge(mut layer, v_id, NavEdge { to: u_id, cost: ds.cost, link: .None, sides: .Some([sa, sb]) })
+                let dst_cell = find_range_cell(pranges.view_of(), v_id)
+                if dst_cell != cell { insert_unique_pair(mut joined, canonical_cell_pair(cell, dst_cell)) }
+            }
+        }
+        // Attach region links
+        for li in 0u64..reg_cfg.links.len() {
+            let link = reg_cfg.links[li]
+            let res = layer.links_in_scope(link)
+            if res is .Resolved { pair } {
+                let a = pair[0u64]
+                let b = pair[1u64]
+                let raw_c = mm_dist(layer.at(a), layer.at(b))
+                let base_c = if raw_c < 1u32 { 1u32 } else { raw_c }
+                let cost = base_c + round_f32_ties_away(link.extra_cost * 1000.0f32).to_u32()
+                push_unique_edge(mut layer, a, NavEdge { to: b, cost, link: .Some(li.to_u16()), sides: .None })
+                if link.bidirectional {
+                    push_unique_edge(mut layer, b, NavEdge { to: a, cost, link: .Some(li.to_u16()), sides: .None })
+                }
+                let ca = find_range_cell(pranges.view_of(), a)
+                let cb = find_range_cell(pranges.view_of(), b)
+                if ca != cb { insert_unique_pair(mut joined, canonical_cell_pair(ca, cb)) }
+            }
+            layer.links.push(move res)
+        }
+        layer.sort_edges()
+        layer.stats.accepted = layer.spans.len()
+        let _ = ranges.insert(pname.clone(), move pranges)
+        let _ = layers.insert(pname.clone(), move layer)
+    }
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("tiled-1:")
+    h.update_str(reg_cfg.fingerprint())
+    for a in 0u64..3u64 { h.update_u32_le(origin[a].to_u32()) }
+    for i in 0u64..ntiles {
+        for a in 0u64..3u64 { h.update_u32_le(tiles[i].cell[a].to_u32()) }
+        h.update_str(tiles[i].tile.digest)
+    }
+    let revision = h.finish_hex()
+    let kw = Vec.with_capacity<[i32; 3]>(known_world_cells.len())
+    for i in 0u64..known_world_cells.len() { kw.push(known_world_cells[i]) }
+    NavMesh {
+        config: move reg_cfg
+        revision
+        water_y
+        layers: move layers
+        fixed: pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+        fixed_bounds: pe_codec.SortedMap.new<[f32; 4]>()
+        is_tiled: true
+        tiled_info: .Some(TiledInfo {
+            origin, size, side: k,
+            cells: move cells, joined: move joined, once: move once,
+            ranges: move ranges, known_world_cells: move kw,
+        })
+    }
+}
+
+@deterministic
+priv fn push_unique_edge(mut layer: NavLayer, from: u32, e: NavEdge) {
+    let edges = layer.spans[from.to_u64()].edges
+    for i in 0u64..edges.len() {
+        let cur = edges[i]
+        if cur.to == e.to && cur.link == e.link && cur.sides == e.sides { return }
+    }
+    layer.spans[from.to_u64()].edges.push(e)
+    layer.stats.connections += 1u64
+}
+
+@deterministic
+priv fn find_range_cell(ranges: [CellRange], id: u32) -> [i32; 3] {
+    for i in 0u64..ranges.len() {
+        if id >= ranges[i].start && id < ranges[i].end { return ranges[i].cell }
+    }
+    [0i32, 0i32, 0i32]
+}
+
+/// Parallel multi-tile baking over `SimPool` producing bit-exact tiles regardless of thread count!
+@deterministic
+pub fn bake_tiles_parallel(
+    config: WalkConfig,
+    size: u32,
+    terrain: NavTerrain,
+    water_y: f32,
+    physics: NavPhysics,
+    cells: [[i32; 3]],
+) -> Vec<PlacedTileInput> fails { NavError } {
+    let n = cells.len()
+    let empty_tile = NavTile {
+        side: 0u32, margin: 0u32, grid_min: 0.0f32, spacing: 0.0f32,
+        layers: pe_codec.SortedMap.new<PackedLayer>(), digest: "",
+    }
+    let out = Vec.with_capacity<PlacedTileInput>(n)
+    let errs = Vec.filled<Option<str>>(n, .None)
+    for i in 0u64..n {
+        out.push(PlacedTileInput { cell: cells[i], tile: empty_tile.clone_tile() })
+    }
+    if n == 0u64 { return out }
+    std.sync.SimPool.par_chunks_mut<PlacedTileInput>(
+        mut out.items.slice_mut(0u64, n),
+        1u64,
+        |idx, mut chunk| {
+            let res = try tile_bake(config, size, terrain, water_y, physics)
+            match res {
+                .Ok(t) => { chunk[0u64] = PlacedTileInput { cell: cells[idx], tile: move t } }
+                .Err(e) => { chunk[0u64].tile.digest = e.message }
+            }
+        },
+    )
+    for i in 0u64..n {
+        if out[i].tile.side == 0u32 { fail nav_err("tile bake failed: ${out[i].tile.digest}") }
+    }
+    let _ = errs
+    out
+}
+
+// ============================================================================
+// Macro Coarse Cell Routing (`walk/drive/coarse.rs`)
+// ============================================================================
+
+@derive(Eq)
+pub struct CoarsePlan {
+    pub goal: Option<[i32; 3]>
+    pub path: Vec<[i32; 3]>
+    pub blocked: Vec<CellPair>
+    pub revision: str
+    pub seam: Option<CellPair>
+    pub status: str
+    pub replans: u32
+}
+
+pub fn CoarsePlan.empty() -> CoarsePlan {
+    CoarsePlan {
+        goal: .None
+        path: Vec.new<[i32; 3]>()
+        blocked: Vec.new<CellPair>()
+        revision: ""
+        seam: .None
+        status: ""
+        replans: 0u32
+    }
+}
+
+pub fn CoarsePlan.clone_plan(p: CoarsePlan) -> CoarsePlan {
+    let path = Vec.with_capacity<[i32; 3]>(p.path.len())
+    for i in 0u64..p.path.len() { path.push(p.path[i]) }
+    let blocked = Vec.with_capacity<CellPair>(p.blocked.len())
+    for i in 0u64..p.blocked.len() { blocked.push(p.blocked[i]) }
+    CoarsePlan {
+        goal: p.goal, path: move path, blocked: move blocked,
+        revision: p.revision.clone(), seam: p.seam, status: p.status.clone(), replans: p.replans,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct CoarseNode {
+    f: u64
+    g: u64
+    cell: [i32; 3]
+}
+
+@deterministic
+priv fn coarse_h(a: [i32; 3], b: [i32; 3]) -> u64 {
+    let dx = a[0u64].to_i64() - b[0u64].to_i64()
+    let dy = a[1u64].to_i64() - b[1u64].to_i64()
+    let dz = a[2u64].to_i64() - b[2u64].to_i64()
+    let ax = if dx < 0i64 { -dx } else { dx }
+    let ay = if dy < 0i64 { -dy } else { dy }
+    let az = if dz < 0i64 { -dz } else { dz }
+    (ax + ay + az).to_u64()
+}
+
+@deterministic
+priv fn coarse_node_less(a: CoarseNode, b: CoarseNode) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    if a.g != b.g { return a.g < b.g }
+    cmp_c3(a.cell, b.cell) is .Less
+}
+
+/// Macro A* over streamed cells respecting live tile seams and failed seam memory (`coarse.rs::route`).
+@deterministic
+pub fn coarse_route(t: TiledInfo, from: [i32; 3], to: [i32; 3], blocked: [CellPair]) -> Option<Vec<[i32; 3]>> {
+    if !t.cell_exists(to) { return .None }
+    let open = Vec.new<CoarseNode>()
+    open.push(CoarseNode { f: coarse_h(from, to), g: 0u64, cell: from })
+    let seen_cells = Vec.new<[i32; 3]>()
+    let seen_g = Vec.new<u64>()
+    let seen_parent = Vec.new<u64>()
+    seen_cells.push(from)
+    seen_g.push(0u64)
+    seen_parent.push(18446744073709551615u64)
+    let dirs: [[i32; 3]; 6] = [
+        [1i32, 0i32, 0i32], [-1i32, 0i32, 0i32],
+        [0i32, 0i32, 1i32], [0i32, 0i32, -1i32],
+        [0i32, 1i32, 0i32], [0i32, -1i32, 0i32],
+    ]
+    let spent: u64 = 0u64
+    while !open.is_empty() {
+        // Pop minimum
+        let best_i: u64 = 0u64
+        for i in 1u64..open.len() {
+            if coarse_node_less(open[i], open[best_i]) { best_i = i }
+        }
+        let cur = open[best_i]
+        let last_o = open.len() - 1u64
+        open.swap(best_i, last_o)
+        open.truncate(last_o)
+        if cur.cell == to {
+            let path = Vec.new<[i32; 3]>()
+            let idx = find_seen_c3(seen_cells.view_of(), cur.cell)
+            while idx != 18446744073709551615u64 {
+                path.push(seen_cells[idx])
+                idx = seen_parent[idx]
+            }
+            let lo: u64 = 0u64
+            let hi: u64 = path.len() - 1u64
+            while lo < hi { path.swap(lo, hi); lo += 1u64; hi -= 1u64 }
+            return .Some(move path)
+        }
+        let cur_idx = find_seen_c3(seen_cells.view_of(), cur.cell)
+        if cur_idx != 18446744073709551615u64 && seen_g[cur_idx] < cur.g { continue }
+        spent += 1u64
+        if spent > MAX_COARSE_STEPS { return .None }
+        for di in 0u64..6u64 {
+            let n: [i32; 3] = [
+                cur.cell[0u64] + dirs[di][0u64],
+                cur.cell[1u64] + dirs[di][1u64],
+                cur.cell[2u64] + dirs[di][2u64],
+            ]
+            if !t.cell_exists(n) { continue }
+            let cp = canonical_cell_pair(cur.cell, n)
+            let is_bl = for bi in 0u64..blocked.len() {
+                if blocked[bi] == cp { break true }
+            } else { false }
+            if is_bl { continue }
+            if t.live(cur.cell) && t.live(n) && !t.leads(cur.cell, n) { continue }
+            let ng = cur.g + 1u64
+            let ni = find_seen_c3(seen_cells.view_of(), n)
+            if ni == 18446744073709551615u64 {
+                seen_cells.push(n)
+                seen_g.push(ng)
+                seen_parent.push(cur_idx)
+                open.push(CoarseNode { f: ng + coarse_h(n, to), g: ng, cell: n })
+            } else if ng < seen_g[ni] {
+                seen_g[ni] = ng
+                seen_parent[ni] = cur_idx
+                open.push(CoarseNode { f: ng + coarse_h(n, to), g: ng, cell: n })
+            }
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn find_seen_c3(xs: [[i32; 3]], needle: [i32; 3]) -> u64 {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return i }
+    }
+    18446744073709551615u64
+}

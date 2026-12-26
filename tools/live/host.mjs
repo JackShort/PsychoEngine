@@ -6,11 +6,13 @@ import {profileWindow} from './window.mjs'
 import {instrument} from './page.mjs'
 import {installLiveEdit} from './edit.mjs'
 import {installStudio} from './studio.mjs'
+import {handMath} from './hand.mjs'
+import {installHandles} from './handles.mjs'
+import {installPlacing} from './place.mjs'
 import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram} from './swap.mjs'
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
-import {execFile} from 'node:child_process'
-import {promisify} from 'node:util'
+import {createEngine} from './engine.mjs'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -18,7 +20,6 @@ import net from 'node:net'
 import {fileURLToPath} from 'node:url'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createHash} from 'node:crypto'
-const execFileAsync=promisify(execFile)
 
 function decodePtrSegment(seg){
   return String(seg||'').replace(/~1/g,'/').replace(/~0/g,'~')
@@ -142,6 +143,8 @@ function snapshotSummary(snap){
   }
 }
 
+const hand=handMath()
+
 export function createStudioBroker({
   config={},
   runPe,
@@ -154,6 +157,7 @@ export function createStudioBroker({
   getLiveState=()=>({build:config.build||null,revision:config.revision||null}),
   setLiveState=()=>{},
   ensureAttachment=null,
+  tell=()=>{},
 }={}){
   const undoStack=[]
   const redoStack=[]
@@ -266,17 +270,99 @@ export function createStudioBroker({
     return entry
   }
 
-  async function buildAndSwapRevision(nextRev,poseMode='preserve',expectedTick=null){
-    const live=getLiveState()
-    const key=nextKey('build')
-    const job=await runPe('build.create',{revision:nextRev,requestKey:key})
+  // A change of places or colours is shown as a draft at once, and its build is made behind it.
+  // The build has to get the ID that the draft has. If it doesn't, or can't be made, the change is
+  // taken back, and from then on every change waits for its build.
+  let drafts=true,behind=false
+  // What the game has shown since the last finished build, oldest first, and that build.
+  const unsure=[]
+  let sure=null
+  async function draftOf(revision){
+    if(!drafts||typeof ensureAttachment!=='function')return null
+    try{
+      const res=await runPe('runtime.draft',{fromBuild:getLiveState().build,revision})
+      return res?.draft?res.build:null
+    }catch{return null}
+  }
+  async function wholeBuild(revision){
+    const job=await runPe('build.create',{revision,requestKey:nextKey('build')})
     const waited=await runPe('job.wait',{job:job.id,timeoutMs:120000})
     if(waited.state!=='succeeded'){
       const err=new Error(waited.result?.error?.message||'Dev build failed')
       err.details=waited
       throw err
     }
-    const nextBuild=waited.result.build
+    return waited.result.build
+  }
+  async function buildBehind(){
+    if(behind)return
+    behind=true
+    while(unsure.length){
+      const last=unsure.at(-1)
+      let built
+      try{
+        const job=await runPe('build.create',{revision:last.revision,requestKey:nextKey('behind')})
+        do built=await runPe('job.wait',{job:job.id,timeoutMs:120000})
+        while(built.state==='queued'||built.state==='running')
+      }catch(e){built={state:'failed',result:{error:{message:String(e?.message||e)}}}}
+      // A finished build has taken its place meanwhile.
+      if(!unsure.includes(last)||built.state==='cancelled')continue
+      if(built.state==='succeeded'&&built.result.build===last.build){
+        unsure.splice(0,unsure.indexOf(last)+1)
+        sure={build:last.build,revision:last.revision}
+        continue
+      }
+      const why=built.state==='succeeded'?null:built.result?.error?.message||'Dev build failed'
+      await exclusive(()=>takeBackUnbuilt(last,why)).catch(e=>tell({error:String(e?.message||e)}))
+    }
+    behind=false
+  }
+  /** The build of `last` can't be made, or is not what the game shows. Nothing else changes meanwhile. */
+  async function takeBackUnbuilt(last,why){
+    // The changes before this one may have brought a finished build.
+    if(!unsure.includes(last))return
+    drafts=false
+    const shown=unsure.splice(0)
+    // Somebody has put another build into the game.
+    if(getLiveState().build!==shown.at(-1).build)return
+    const later=shown.filter(e=>e!==last)
+    const suspects=[last,...later.reverse()].flatMap(e=>[...e.takes].reverse())
+    const gone=[]
+    let applied=null,refused=null
+    for(const change of suspects){
+      const res=await revert(change.revision,`Studio rollback after failed build of ${change.what}`)
+      if(res.refused){refused=res.refused;break}
+      gone.push(change.what)
+      forget(change.revision,res.revision)
+      try{applied=await buildAndSwapRevision(res.revision);break}catch{}
+    }
+    if(!applied)applied=await swapTo(sure.build,sure.revision,'preserve')
+    const names=gone.map(what=>`"${what}"`).join(', '),were=gone.length>1?'were':'was'
+    const reason=why?`can't be built (${why})`:'looks different once it is built'
+    tell({...applied,error:gone.length
+      ?`${names} ${were} taken back, because the project ${reason}. From now on changes show once they are built.`
+      :`The newest state of the project ${reason}, so the game shows the one before.${refused?` The change can't be taken back: ${refused}`:''}`})
+  }
+  /** A change that is no longer in the project is no step for undo either. */
+  function forget(revision,by){
+    for(const stack of [undoStack,redoStack])for(let i=stack.length;i--;)
+      if((stack[i].toRev??stack[i].revertRev)===revision)stack.splice(i,1)
+    passed.add(revision);if(by)passed.add(by)
+  }
+
+  /** `takes` names the changes that go if the build behind a draft fails. */
+  async function buildAndSwapRevision(nextRev,poseMode='preserve',expectedTick=null,takes=[]){
+    const live={...getLiveState()}
+    const draft=await draftOf(nextRev)
+    const res=await swapTo(draft??await wholeBuild(nextRev),nextRev,poseMode,expectedTick)
+    if(!draft){unsure.length=0;return res}
+    if(!unsure.length)sure=live
+    unsure.push({build:draft,revision:nextRev,takes})
+    buildBehind()
+    return res
+  }
+  async function swapTo(nextBuild,nextRev,poseMode,expectedTick=null){
+    const live=getLiveState()
     if(typeof ensureAttachment==='function'){
       const preflight=await runPe('runtime.preflight',{fromBuild:live.build,build:nextBuild,poseMode})
       if(!preflight?.compatible){
@@ -312,7 +398,182 @@ export function createStudioBroker({
     throw Error('No live swap transport configured')
   }
 
-  async function handleAction(req){
+  /** Show a new revision. If the game can't take it, the project gives it back. */
+  async function showOrTakeBack(revision,poseMode,{what,expectedTick=null,takes=[{revision,what}]}){
+    const prevState={...getLiveState()}
+    try{
+      return {applied:await buildAndSwapRevision(revision,poseMode,expectedTick,takes)}
+    }catch(swapErr){
+      setLiveState(prevState)
+      let rollbackRevision=null,rolledBack=false,rollbackError=null
+      try{
+        // Somebody else may have written since. Only this revision goes.
+        const rb=await alone(async()=>runPe('revision.revert',{
+          base:(await runPe('session.attach',{})).revision,
+          revision,
+          message:`Studio rollback after failed swap of ${what}`,
+          requestKey:nextKey('rollback'),
+        }))
+        rollbackRevision=rb?.revision||null
+        rolledBack=true
+      }catch(rbErr){
+        rollbackError=String(rbErr?.message||rbErr)
+      }
+      return {failed:{
+        message:String(swapErr?.message||swapErr),
+        rolledBack,
+        rollbackRevision,
+        rollbackError,
+        liveRevision:prevState.revision,
+        liveBuild:prevState.build,
+        details:swapErr?.details||null,
+      }}
+    }
+  }
+  const notShown=({message,...failed},name)=>({
+    ...failed,
+    error:failed.rolledBack
+      ?`${name} live-swap failed and rolled back cleanly: ${message}`
+      :`${name} live-swap failed (rollback error: ${failed.rollbackError}): ${message}`,
+  })
+
+  // Undo starts with the edits made here. Without one left it goes back through the
+  // history of the branch, past what it has taken back already and what did that.
+  const passed=new Set()
+  const plainMessage=text=>(text||'a change').replace(/^((Undid|Did again): )+/,'')
+  async function newestLeft(){
+    const rows=(await runPe('revision.list',{limit:64}))?.rows||[]
+    const row=rows.find(r=>r.parent&&!passed.has(r.revision))
+    return row&&{toRev:row.revision,what:plainMessage(row.message)}
+  }
+  async function revert(revision,message){
+    const newest=async()=>(await runPe('session.attach',{})).revision
+    for(let tries=0;;tries++){
+      const base=await newest()
+      try{return await runPe('revision.revert',{base,revision,message:message.slice(0,300),requestKey:nextKey('revert')})}
+      catch(e){
+        // Somebody may have written in between. That is no conflict yet.
+        if(tries<3&&await newest()!==base)continue
+        return {refused:String(e?.message||e)}
+      }
+    }
+  }
+  async function takeBack(revision,message){
+    const reverted=await revert(revision,message)
+    if(reverted.refused)return reverted
+    if(reverted?.unchanged)return {unchanged:true}
+    const shown=await showOrTakeBack(reverted.revision,'preserve',{what:message.slice(0,120)})
+    return {...shown,revision:reverted.revision}
+  }
+
+  // One change after the other. Each starts from the revision the last one left.
+  const CHANGES=new Set(['patch','bakePose','undo','redo','revertRevision','showNewest'])
+  let changing=Promise.resolve()
+  const patches=new Set()
+  function handleAction(req){
+    if(!CHANGES.has(req?.op))return act(req)
+    // The next patch waits only until this one is in the project, not until the game shows it.
+    if(req.op==='patch'&&!req.captureSnapshots){
+      let written
+      const inProject=new Promise(resolve=>{written=resolve})
+      const task=changing.then(()=>act(req,written)).finally(written)
+      patches.add(task)
+      const done=()=>patches.delete(task)
+      task.then(done,done)
+      changing=inProject
+      return task
+    }
+    return exclusive(()=>act(req))
+  }
+  function exclusive(change){
+    const task=changing.then(()=>Promise.allSettled([...patches])).then(change)
+    changing=task.catch(()=>{})
+    return task
+  }
+  // Building a large scene takes seconds. Patches that come meanwhile are shown together, with
+  // the newest. If the game can't take that one, it alone goes, and the ones before are tried.
+  const unshown=[]
+  let showing=false
+  // One reads the newest revision and writes the next at a time.
+  let writing=Promise.resolve()
+  function alone(write){
+    const task=writing.then(write)
+    writing=task.catch(()=>{})
+    return task
+  }
+  // Each revision written by hand, and the one it stands on.
+  const ours=new Map()
+  const root=revision=>{while(ours.has(revision))revision=ours.get(revision);return revision}
+  const pointer=part=>part.replaceAll('~1','/').replaceAll('~0','~')
+  const alike=(a,b)=>a.length===b?.length&&a.every((v,i)=>Math.abs(v-b[i])<=1e-5*Math.max(1,Math.abs(v)))
+  /** What others did, since the revision `seen`, to the objects that `ops` name. `was` says how the hand saw them. */
+  async function meanwhile(seen,head,ops,was={}){
+    const gone=new Set(),hung=new Set(),moved=new Map(),fields=new Set()
+    if(!seen||root(seen)===root(head))return {gone,hung,moved,fields}
+    const wanted=new Map()
+    for(const op of ops)if(op.entity){
+      const parts=wanted.get(op.entity)??new Set()
+      if(op.op==='set'&&op.component==='Transform')parts.add(op.field)
+      wanted.set(op.entity,parts)
+    }
+    let cursor
+    do{
+      const page=await runPe('revision.diff',{base:seen,revision:head,limit:250,...(cursor&&{cursor})})
+      for(const row of page?.rows||[]){
+        const [,scene,entities,name,...rest]=row.path.split('/')
+        const id=scene==='scene'&&entities==='entities'&&name!==undefined?pointer(name):null
+        if(!wanted.has(id))continue
+        const parts=wanted.get(id),field=rest[2]
+        if(!rest.length){if(row.kind==='remove')gone.add(id)}
+        else if(rest[0]==='parent'){if(parts.size)hung.add(id)}
+        else if(rest[1]==='Transform'&&parts.has(field)&&!alike(row.after,was[id]?.[field])){moved.set(id,true);fields.add(field)}
+      }
+      cursor=page?.cursor
+    }while(cursor)
+    return {gone,hung,moved,fields}
+  }
+  /** Write a change made by hand on top of the newest revision, unless what it changes is gone. */
+  async function writeByHand(req,message){
+    const ops=req.ops||[],newest=async()=>(await runPe('session.attach',{})).revision
+    const rows=ids=>[...ids].map(id=>({id,name:req.was?.[id]?.name}))
+    for(let tries=0;;tries++){
+      const base=await newest()
+      try{
+        const {gone,hung,moved,fields}=await meanwhile(req.seen,base,ops,req.was)
+        if(gone.size)return {refused:hand.missing(rows(gone))}
+        if(hung.size)return {refused:hand.rehung(rows(hung))}
+        const count=new Set(ops.map(op=>op.entity)).size
+        const line=message&&moved.size?hand.overtaken(message,rows(moved.keys()),[...fields],count):message
+        const {revision}=await runPe('scene.patch',{base,ops,...(line&&{message:line}),requestKey:nextKey('patch')})
+        ours.set(revision,base)
+        return {revision,line}
+      }catch(e){
+        // Somebody may have written in between.
+        if(tries>=3||await newest()===base)throw e
+      }
+    }
+  }
+  function showTogether(revision,poseMode,what){
+    return new Promise(resolve=>{
+      unshown.push({revision,poseMode,what,resolve})
+      if(!showing)showRest()
+    })
+  }
+  async function showRest(){
+    showing=true
+    while(unshown.length){
+      const other=unshown.findIndex(e=>e.poseMode!==unshown[0].poseMode)
+      const batch=unshown.splice(0,other<0?unshown.length:other),newest=batch.at(-1)
+      let shown
+      try{shown=await showOrTakeBack(newest.revision,newest.poseMode,{what:newest.what,takes:batch.map(({revision,what})=>({revision,what}))})}
+      catch(e){shown={failed:{message:String(e?.message||e),rolledBack:false,rollbackError:'none was tried'}}}
+      if(shown.applied)for(const e of batch)e.resolve({applied:{...shown.applied,revision:e.revision}})
+      else{newest.resolve(shown);unshown.unshift(...batch.slice(0,-1))}
+    }
+    showing=false
+  }
+
+  async function act(req,written=()=>{}){
     try{
       const op=req?.op
       if(op==='describeParams')return await describeParams()
@@ -485,96 +746,125 @@ export function createStudioBroker({
             invalidated:reverted.invalidated||[],
           }
         }
-        try{
-          const applied=await buildAndSwapRevision(reverted.revision,req.poseMode||'preserve',req.expectedTick??null)
-          undoStack.push({fromRev:head,toRev:reverted.revision})
-          redoStack.length=0
-          let postSnap=null
-          try{postSnap=await captureSnapshot(reverted.revision)}catch{}
-          return {
-            ok:true,
-            revertedTarget:target,
-            previousHead:head,
-            revision:reverted.revision,
-            build:applied.build,
-            changes:reverted.changes??0,
-            diff:reverted.diff||[],
-            invalidated:reverted.invalidated||[],
-            applied:applied.applied||null,
-            snapshot:snapshotSummary(postSnap),
-          }
-        }catch(swapErr){
-          setLiveState(prevState)
-          let rollbackRevision=null,rolledBack=false,rollbackError=null
-          try{
-            const rb=await runPe('revision.revert',{
-              base:reverted.revision,
-              revision:reverted.revision,
-              message:`Studio rollback after failed swap of ${target.slice(0,12)}`,
-              requestKey:nextKey('rollback'),
-            })
-            rollbackRevision=rb?.revision||null
-            rolledBack=true
-          }catch(rbErr){
-            rollbackError=String(rbErr?.message||rbErr)
-          }
-          const msg=String(swapErr?.message||swapErr)
-          return {
-            error:rolledBack
-              ?`Revert live-swap failed and rolled back cleanly: ${msg}`
-              :`Revert live-swap failed (rollback error: ${rollbackError}): ${msg}`,
-            rolledBack,
-            rollbackRevision,
-            rollbackError,
-            previousHead:head,
-            liveRevision:prevState.revision,
-            liveBuild:prevState.build,
-            details:swapErr?.details||null,
-          }
+        const {applied,failed}=await showOrTakeBack(reverted.revision,req.poseMode||'preserve',{what:target.slice(0,12),expectedTick:req.expectedTick??null})
+        if(failed)return {...notShown(failed,'Revert'),previousHead:head}
+        undoStack.push({toRev:reverted.revision,what:plainMessage(revertArgs.message)})
+        redoStack.length=0
+        let postSnap=null
+        try{postSnap=await captureSnapshot(reverted.revision)}catch{}
+        return {
+          ok:true,
+          revertedTarget:target,
+          previousHead:head,
+          revision:reverted.revision,
+          build:applied.build,
+          changes:reverted.changes??0,
+          diff:reverted.diff||[],
+          invalidated:reverted.invalidated||[],
+          applied:applied.applied||null,
+          snapshot:snapshotSummary(postSnap),
         }
+      }
+      if(op==='placeable'){
+        // Models and prefabs of the project for the list, or the size of one of them.
+        const sizes=new Map()
+        const measure=async name=>{
+          const report=(await runPe('asset.inspect',{id:name}))?.asset?.settings?.report
+          if(Array.isArray(report?.min)&&Array.isArray(report?.max))sizes.set(name,{lo:report.min,hi:report.max})
+        }
+        if(req.kind==='model'){await measure(String(req.id));return {ok:true,box:sizes.get(String(req.id))??null}}
+        const {prefabs={}}=await runPe('prefab.list',{})
+        if(req.kind==='prefab'){
+          const used=new Set()
+          hand.prefabBox(prefabs,String(req.id),name=>{used.add(name)})
+          for(const name of [...used].slice(0,16))await measure(name)
+          return {ok:true,...hand.prefabBox(prefabs,String(req.id),name=>sizes.get(name))}
+        }
+        const items=[]
+        let cursor
+        do{
+          const page=await runPe('asset.list',{search:'model',limit:250,...(cursor&&{cursor})})
+          for(const row of page?.rows||[])if(row.format==='model')items.push({kind:'model',id:row.id})
+          cursor=page?.cursor
+        }while(cursor&&items.length<2000)
+        return {ok:true,items:[...items,...Object.keys(prefabs).map(id=>({kind:'prefab',id}))]}
+      }
+      if(op==='standing'){
+        // The ground under objects, for the page that knows it only around the origin.
+        const ground={}
+        for(const id of (Array.isArray(req.ids)?req.ids:[]).slice(0,64).map(String)){
+          const row=(await runPe('scene.query',{id,world:true,limit:1}))?.rows?.[0]
+          const y=row?.world?.[13]??row?.world?.[3]?.[1],own=row?.components?.Transform?.translation?.[1]
+          if(Number.isFinite(y)&&Number.isFinite(own))ground[id]=y-own
+        }
+        return {ground}
       }
       if(op==='patch'){
         const prevState={...getLiveState()}
-        const head=(await runPe('session.attach',{})).revision
         if(prevState.revision&&!revisionSnapshots.has(prevState.revision)&&req.captureSnapshots){
           try{await captureSnapshot(prevState.revision)}catch{}
         }
-        const patched=await runPe('scene.patch',{base:head,ops:req.ops||[],requestKey:nextKey('patch')})
-        const applied=await buildAndSwapRevision(patched.revision,req.poseMode||'preserve')
-        undoStack.push({fromRev:head,toRev:patched.revision})
+        const message=typeof req.message==='string'?req.message.trim().slice(0,300):''
+        const patched=await alone(()=>writeByHand(req,message))
+        written()
+        // The page shows the line at once and then asks for the newest state.
+        if(patched.refused)return {error:patched.refused,outdated:true}
+        const line=patched.line||message
+        const {applied,failed}=await showTogether(patched.revision,req.poseMode||'preserve',line.slice(0,120)||patched.revision.slice(0,12))
+        if(failed)return notShown(failed,'Edit')
+        undoStack.push({toRev:patched.revision,what:line||'a change'})
         redoStack.length=0
         if(req.captureSnapshots){
           try{await captureSnapshot(patched.revision)}catch{}
         }
-        return applied
+        return {...applied,did:line}
       }
       if(op==='bakePose'){
         const ops=await settledPoseOps()
         if(!ops.length)return {ok:true,count:0}
-        const head=(await runPe('session.attach',{})).revision
-        const patched=await runPe('scene.patch',{base:head,ops,requestKey:nextKey('bake')})
-        const applied=await buildAndSwapRevision(patched.revision,'bakeSettled')
-        undoStack.push({fromRev:head,toRev:patched.revision})
+        const message=`Baked the poses of ${ops.length} object${ops.length===1?'':'s'}`
+        const patched=await alone(async()=>runPe('scene.patch',{
+          base:(await runPe('session.attach',{})).revision,ops,message,requestKey:nextKey('bake')}))
+        const {applied,failed}=await showOrTakeBack(patched.revision,'bakeSettled',{what:message})
+        if(failed)return notShown(failed,'Bake Pose')
+        undoStack.push({toRev:patched.revision,what:message})
         redoStack.length=0
         return {...applied,count:ops.length}
       }
+      if(op==='showNewest'){
+        // What others have written. A game that can't take it stays as it is, and so does the project.
+        const prevState={...getLiveState()},{revision}=await runPe('session.attach',{})
+        if(revision===prevState.revision)return {ok:true,revision,build:prevState.build}
+        try{return await buildAndSwapRevision(revision,'preserve')}
+        catch(e){setLiveState(prevState);return {error:`The newest state of the project can't be shown: ${e?.message||e}`}}
+      }
       if(op==='undo'){
-        const head=(await runPe('session.attach',{})).revision
-        const entry=undoStack.pop()
-        const target=entry?.toRev||head
-        const reverted=await runPe('revision.revert',{base:head,revision:target,requestKey:nextKey('undo')})
-        const applied=await buildAndSwapRevision(reverted.revision,'preserve')
-        redoStack.push({revertRev:reverted.revision})
-        return applied
+        for(let tries=0;tries<64;tries++){
+          const entry=undoStack.at(-1)??await newestLeft()
+          if(!entry)return {error:'Nothing to undo'}
+          const res=await takeBack(entry.toRev,`Undid: ${entry.what}`)
+          if(res.failed)return notShown(res.failed,'Undo')
+          // What cannot or need not be taken back makes way for what came before it.
+          if(undoStack.at(-1)===entry)undoStack.pop()
+          passed.add(entry.toRev)
+          if(res.refused)return {error:`${entry.what} can't be undone: ${res.refused}`}
+          if(res.unchanged)continue
+          passed.add(res.revision)
+          redoStack.push({revertRev:res.revision,what:entry.what})
+          return {...res.applied,did:`Undid: ${entry.what}`}
+        }
+        return {error:'Nothing to undo'}
       }
       if(op==='redo'){
-        const entry=redoStack.pop()
+        const entry=redoStack.at(-1)
         if(!entry)return {error:'Nothing to redo'}
-        const head=(await runPe('session.attach',{})).revision
-        const reapplied=await runPe('revision.revert',{base:head,revision:entry.revertRev,requestKey:nextKey('redo')})
-        const applied=await buildAndSwapRevision(reapplied.revision,'preserve')
-        undoStack.push({fromRev:head,toRev:reapplied.revision})
-        return applied
+        const res=await takeBack(entry.revertRev,`Did again: ${entry.what}`)
+        if(res.failed)return notShown(res.failed,'Redo')
+        redoStack.pop()
+        if(res.refused)return {error:`${entry.what} can't be done again: ${res.refused}`}
+        if(res.unchanged)return {error:'Nothing to redo'}
+        undoStack.push({toRev:res.revision,what:entry.what})
+        return {...res.applied,did:`Did again: ${entry.what}`}
       }
       return {error:'Unknown studio action'}
     }catch(e){
@@ -622,13 +912,18 @@ if(config.profile)await page.addInitScript(profile=>{
   localStorage.setItem('arcade.preferences.1',JSON.stringify({quality:profile}))
   localStorage.setItem('banner-preferences',JSON.stringify({profile}))
 },config.profile)
+// The page and the worker calculate with the same functions.
+const handSource='globalThis.__handMath='+handMath+'\n'
 await page.addInitScript(instrument)
 if(config.editable){
   await page.addInitScript(installLiveEdit,{build,revision:config.revision||null})
+  await page.addInitScript({content:handSource})
+  await page.addInitScript(installHandles)
+  await page.addInitScript(installPlacing)
   await page.addInitScript(installStudio)
 }
 await page.addInitScript(installUI)
-const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installModelHooks.toString()+')()\n'
+const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installModelHooks.toString()+')()\n;'+handSource
 for(const name of ['main.mjs','runtime.mjs']){
   const original=await fs.readFile(path.join(root,manifest.files[name].path))
   if(createHash('sha256').update(original).digest('hex')!==manifest.files[name].sha256)throw Error('Sealed player changed')
@@ -858,13 +1153,10 @@ async function swapPlugin(a){
 const receipts=new Map()
 let controls=Promise.resolve()
 let liveBuild=build,liveRevision=config.revision||null,studioAttachment=null,lastCapturedFrame=null
+const engine=config.engineBin&&config.session?createEngine({bin:config.engineBin,actor:config.actor,session:config.session}):null
 async function runPe(op,args){
-  if(!config.engineBin||!config.session)throw Error('Live studio broker unavailable')
-  const argv=['--actor',config.actor||'local','--session',config.session,op,JSON.stringify(args)]
-  const {stdout}=await execFileAsync(config.engineBin,argv,{maxBuffer:8*1024*1024})
-  const parsed=JSON.parse(stdout)
-  if(parsed?.ok===false||parsed?.error)throw Error(parsed.message||parsed.error?.message||JSON.stringify(parsed))
-  return parsed
+  if(!engine)throw Error('Live studio broker unavailable')
+  return engine.call(op,args)
 }
 async function ensureStudioAttachment(){
   if(studioAttachment)return studioAttachment
@@ -917,15 +1209,16 @@ async function swapDirect({fromBuild,fromRevision,nextBuild,nextRev,poseMode}){
 const studioBroker=createStudioBroker({
   config,
   runPe,
-  describeParams:()=>worker.evaluate(()=>JSON.parse(typeof g?.describe_params==='function'?g.describe_params():'{}')),
+  describeParams:()=>worker.evaluate(()=>globalThis.__describeParams()),
   paramPreview:plan=>worker.evaluate(p=>globalThis.__applyParams(p),plan),
-  settledPoseOps:()=>worker.evaluate(()=>JSON.parse(typeof g?.settledPoseOps==='function'?g.settledPoseOps():'[]')),
+  settledPoseOps:()=>worker.evaluate(()=>globalThis.__settledPoseOps()),
   inspectFrame:(args,cap)=>inspect(args,cap),
   getLastCapturedFrame:()=>lastCapturedFrame,
   swapDirect,
   getLiveState:()=>({build:liveBuild,revision:liveRevision}),
   setLiveState:({build:b,revision:r})=>{if(b)liveBuild=b;if(r)liveRevision=r},
   ensureAttachment:config.editable&&config.controls&&config.engineBin&&config.session?ensureStudioAttachment:null,
+  tell:news=>page.evaluate(n=>globalThis.__studioTold?.(n),news).catch(()=>{}),
 })
 if(config.editable&&config.controls){
   await page.exposeFunction('__peStudioAction',req=>studioBroker.handleAction(req))
@@ -959,6 +1252,7 @@ async function dispatch({op,args:a={},token}){
     }
     case 'selection':{
       const edit=await page.evaluate(()=>globalThis.__liveEdit?.state()??null)
+      const hand=await page.evaluate(()=>globalThis.__studioHandState?.()??null)
       const st=await status()
       const base={
         editable:!!config.editable,
@@ -980,6 +1274,7 @@ async function dispatch({op,args:a={},token}){
         camera:edit?.camera??null,
         selection:edit?.selection??[],
         hover:edit?.hover??null,
+        hand,
       }
       if(!base.camera){
         const q=await inspect({parts:['camera']},false)

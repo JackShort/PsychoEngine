@@ -1,0 +1,1045 @@
+/// Procedural scenery mesh builder (`crates/art/src/shapes.rs`),
+/// local visual primitives (`crates/art/src/visual/shape.rs`), and
+/// MikkTSpace-style vertex tangent generation (`crates/art/src/visual/tangent.rs`).
+namespace art
+
+// ---------------------------------------------------------------------------
+// Material Classes (Shared with surface.wgsl)
+// ---------------------------------------------------------------------------
+
+pub const MAT_BASE: u8     = 0u8
+pub const MAT_GROUND: u8   = 1u8
+pub const MAT_GRASS: u8    = 2u8
+pub const MAT_LEAF: u8     = 3u8
+pub const MAT_ROCK: u8     = 4u8
+pub const MAT_WOOD: u8     = 5u8
+pub const MAT_METAL: u8    = 6u8
+pub const MAT_FABRIC: u8   = 7u8
+pub const MAT_TEAM: u8     = 8u8
+pub const MAT_FLAG: u8     = 9u8
+pub const MAT_BADGE: u8    = 10u8
+pub const MAT_SKIN: u8     = 11u8
+pub const MAT_HAIR: u8     = 12u8
+pub const MAT_FUR: u8      = 13u8
+pub const MAT_EYE: u8      = 14u8
+pub const MAT_GLOW: u8     = 15u8
+pub const MAT_SHINGLE: u8  = 16u8
+pub const MAT_CLIFF: u8    = 17u8
+pub const MAT_MIST: u8     = 18u8
+pub const MAT_GLASS: u8    = 19u8
+pub const MAT_CAPE: u8     = 20u8
+pub const MAT_SAIL: u8     = 21u8
+pub const MAT_TUFT: u8     = 22u8
+pub const MAT_PINE: u8     = 23u8
+pub const MAT_DECAL: u8    = 24u8
+pub const MAT_STANDARD: u8 = 25u8
+pub const MAT_IMPORTED: u8 = 26u8
+
+pub const VERTEX_BYTES: u64 = 32u64
+pub const MODEL_VERTEX_BYTES: u64 = 48u64
+
+// ---------------------------------------------------------------------------
+// Scenery Vertex (32 bytes, matching `crates/art/src/shapes.rs::Vertex`)
+// ---------------------------------------------------------------------------
+
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct Vertex {
+    pub pos: [f32; 3]
+    pub normal: [i8; 4]
+    pub color: [u8; 4]
+    pub finish: [u8; 4]
+    pub uv: [u16; 2]
+    pub tag: u32
+}
+
+pub fn Vertex.zeroed() -> Vertex {
+    Vertex {
+        pos: [0.0f32; 3]
+        normal: [0i8; 4]
+        color: [0u8; 4]
+        finish: [0u8; 4]
+        uv: [0u16; 2]
+        tag: 0u32
+    }
+}
+
+pub fn push_vertex_le(mut out: Vec<u8>, v: Vertex) {
+    push_f32_le(mut out, v.pos[0u64])
+    push_f32_le(mut out, v.pos[1u64])
+    push_f32_le(mut out, v.pos[2u64])
+    out.push(v.normal[0u64].to_u8())
+    out.push(v.normal[1u64].to_u8())
+    out.push(v.normal[2u64].to_u8())
+    out.push(v.normal[3u64].to_u8())
+    out.push(v.color[0u64]); out.push(v.color[1u64]); out.push(v.color[2u64]); out.push(v.color[3u64])
+    out.push(v.finish[0u64]); out.push(v.finish[1u64]); out.push(v.finish[2u64]); out.push(v.finish[3u64])
+    push_u16_le(mut out, v.uv[0u64])
+    push_u16_le(mut out, v.uv[1u64])
+    push_u32_le(mut out, v.tag)
+}
+
+pub fn read_vertex_le(b: [u8], at: u64) -> Vertex {
+    Vertex {
+        pos: [read_f32_le(b, at), read_f32_le(b, at + 4u64), read_f32_le(b, at + 8u64)]
+        normal: [b[at + 12u64].to_i8(), b[at + 13u64].to_i8(), b[at + 14u64].to_i8(), b[at + 15u64].to_i8()]
+        color: [b[at + 16u64], b[at + 17u64], b[at + 18u64], b[at + 19u64]]
+        finish: [b[at + 20u64], b[at + 21u64], b[at + 22u64], b[at + 23u64]]
+        uv: [
+            b[at + 24u64].to_u16() | (b[at + 25u64].to_u16() << 8u16),
+            b[at + 26u64].to_u16() | (b[at + 27u64].to_u16() << 8u16),
+        ]
+        tag: read_u32_le(b, at + 28u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surface & Procedural Scenery Mesh (`crates/art/src/shapes.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    pub rgb: u32
+    pub class: u8
+    pub gloss: u8
+    pub metal: u8
+    pub ao: u8
+}
+
+@deterministic
+pub fn surface_mat(rgb: u32, class: u8) -> Surface {
+    let gloss: u8 = if class == MAT_METAL { 166u8 }
+        else if class == MAT_SKIN { 83u8 }
+        else if class == MAT_FUR || class == MAT_HAIR { 104u8 }
+        else if class == MAT_GLASS { 235u8 }
+        else if class == MAT_EYE { 196u8 }
+        else if class == MAT_GROUND { 38u8 }
+        else if class == MAT_LEAF || class == MAT_PINE || class == MAT_GRASS { 58u8 }
+        else { 50u8 }
+    let metal: u8 = if class == MAT_METAL { 215u8 }
+        else if class == MAT_GLASS { 32u8 }
+        else { 0u8 }
+    Surface { rgb, class, gloss, metal, ao: 255u8 }
+}
+
+@deterministic
+@inline
+pub fn surface_rgb(rgb: u32) -> Surface {
+    surface_mat(rgb, MAT_BASE)
+}
+
+@deterministic
+@inline
+pub fn Surface.with_ao(s: Surface, ao: f32) -> Surface {
+    Surface { rgb: s.rgb, class: s.class, gloss: s.gloss, metal: s.metal, ao: (ao * 255.0f32).to_u8() }
+}
+
+@deterministic
+@inline
+pub fn Surface.shade_by(s: Surface, mul: f32) -> Surface {
+    Surface { rgb: shade(s.rgb, mul), class: s.class, gloss: s.gloss, metal: s.metal, ao: s.ao }
+}
+
+@deterministic
+@inline
+pub fn Surface.with_finish(s: Surface, rough: f32, metal: f32) -> Surface {
+    Surface {
+        rgb: s.rgb
+        class: s.class
+        gloss: ((1.0f32 - rough) * 255.0f32).to_u8()
+        metal: (metal * 255.0f32).to_u8()
+        ao: s.ao
+    }
+}
+
+pub struct Mesh {
+    pub verts: Vec<Vertex>
+    pub indices: Vec<u32>
+    pub xf: pe_math.Mat4
+    pub bone: u8
+    pub tag: u32
+    pub normal_xf: pe_math.Mat3
+}
+
+pub fn Mesh.new() -> Mesh {
+    Mesh {
+        verts: Vec.new<Vertex>()
+        indices: Vec.new<u32>()
+        xf: pe_math.Mat4.identity()
+        bone: 0u8
+        tag: 0u32
+        normal_xf: pe_math.Mat3.identity()
+    }
+}
+
+pub fn Mesh.clear(mut m: Mesh) {
+    m.verts.clear()
+    m.indices.clear()
+}
+
+@deterministic
+pub fn Mesh.set_xf(mut m: Mesh, xf: pe_math.Mat4) {
+    m.xf = xf
+    m.normal_xf = mat3_from_mat4(xf).inverse().transpose()
+}
+
+@deterministic
+pub fn Mesh.push_xf(mut m: Mesh, xf: pe_math.Mat4) -> pe_math.Mat4 {
+    let old = m.xf
+    m.set_xf(old.mul_mat4(xf))
+    old
+}
+
+@deterministic
+pub fn Mesh.vert(mut m: Mesh, p: pe_math.Vec3, n: pe_math.Vec3, c: Surface, uv: pe_math.Vec2) -> u32 {
+    let pos = m.xf.transform_point3(p)
+    let normal = m.normal_xf.mul_vec3(n).normalize_or_zero()
+    let key = m.verts.len().to_u32()
+    m.verts.push(Vertex {
+        pos: [pos.x, pos.y, pos.z]
+        normal: [(127.0f32 * normal.x).to_i8(), (127.0f32 * normal.y).to_i8(), (127.0f32 * normal.z).to_i8(), 0i8]
+        color: [((c.rgb >> 16u32) & 0xffu32).to_u8(), ((c.rgb >> 8u32) & 0xffu32).to_u8(), (c.rgb & 0xffu32).to_u8(), c.ao]
+        finish: [c.gloss, c.metal, c.class, m.bone]
+        uv: [(uv.x * 65535.0f32).to_u16(), (uv.y * 65535.0f32).to_u16()]
+        tag: m.tag
+    })
+    key
+}
+
+@deterministic
+pub fn Mesh.face(mut m: Mesh, a: u32, b: u32, c: u32, d: u32) {
+    m.indices.push(a); m.indices.push(b); m.indices.push(c)
+    m.indices.push(a); m.indices.push(c); m.indices.push(d)
+}
+
+@deterministic
+pub fn Mesh.triangle(mut m: Mesh, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, s: Surface) {
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    let i = m.vert(a, n, s, pe_math.Vec2.zero())
+    let _ = m.vert(b, n, s, pe_math.Vec2.unit_x())
+    let _ = m.vert(c, n, s, pe_math.Vec2.unit_y())
+    m.indices.push(i); m.indices.push(i + 1u32); m.indices.push(i + 2u32)
+}
+
+@deterministic
+pub fn Mesh.quad_n(mut m: Mesh, p: [pe_math.Vec3; 4], n: pe_math.Vec3, s: Surface) {
+    let i = m.vert(p[0u64], n, s, pe_math.Vec2.new(0.0f32, 1.0f32))
+    let _ = m.vert(p[1u64], n, s, pe_math.Vec2.one())
+    let _ = m.vert(p[2u64], n, s, pe_math.Vec2.unit_x())
+    let _ = m.vert(p[3u64], n, s, pe_math.Vec2.zero())
+    m.face(i, i + 1u32, i + 2u32, i + 3u32)
+}
+
+@deterministic
+pub fn Mesh.quad(mut m: Mesh, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, d: pe_math.Vec3, s: Surface) {
+    m.quad_n([a, b, c, d], b.sub(a).cross(d.sub(a)).normalize_or_zero(), s)
+}
+
+@deterministic
+pub fn Mesh.cuboid(mut m: Mesh, center: pe_math.Vec3, size: pe_math.Vec3, s: Surface) {
+    let t = size.scale(0.5f32)
+    let axes_x: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.unit_y()]
+    let axes_y: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_y(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z()]
+    let axes_z: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_z(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_x()]
+    let signs: [f32; 2] = [-1.0f32, 1.0f32]
+    for ai in 0u64..3u64 {
+        let x = axes_x[ai]
+        let y = axes_y[ai]
+        let z = axes_z[ai]
+        for si in 0u64..2u64 {
+            let k = signs[si]
+            let a = center.add(t.mul(z).scale(k))
+            let w = x.mul(t).scale(k)
+            let h = y.mul(t)
+            let ao = s.ao.to_f32() / 255.0f32 * pe_math.f32_min(1.0f32 + z.y * k * 0.12f32, 1.0f32)
+            m.quad_n(
+                [a.sub(w).sub(h), a.add(w).sub(h), a.add(w).add(h), a.sub(w).add(h)],
+                z.scale(k),
+                s.with_ao(ao),
+            )
+        }
+    }
+}
+
+@deterministic
+pub fn Mesh.slab(mut m: Mesh, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, s: Surface) {
+    m.cuboid(pe_math.Vec3.new(x, y, z), pe_math.Vec3.new(w, h, d), s)
+}
+
+@deterministic
+pub fn Mesh.beam(mut m: Mesh, a: pe_math.Vec3, b: pe_math.Vec3, w: f32, d: f32, s: Surface) {
+    let v = b.sub(a)
+    if v.length_squared() < 1e-10f32 { return }
+    let orient = quat_from_rotation_arc(pe_math.Vec3.unit_y(), v.normalize())
+    let old = m.push_xf(mat4_from_rotation_translation(orient, a.add(b).scale(0.5f32)))
+    m.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.new(w, v.length(), d), s)
+    m.set_xf(old)
+}
+
+@deterministic
+pub fn Mesh.frustum(mut m: Mesh, a: pe_math.Vec3, b: pe_math.Vec3, r0: f32, r1: f32, s: Surface, steps: u32) {
+    let delta = b.sub(a)
+    if delta.length_squared() < 1e-9f32 { return }
+    let dir = delta.normalize()
+    let cross_v = if std.f32.abs(dir.y) < 0.95f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_z() }
+    let u = dir.cross(cross_v).normalize()
+    let v = dir.cross(u)
+    let n0 = m.verts.len().to_u32()
+    let incline = (r0 - r1) / delta.length()
+    for j in 0u32..steps {
+        let theta = (j.to_f32() + 0.5f32) * pe_math.TAU_F32 / steps.to_f32()
+        let dir_r = u.scale(std.f32.cos(theta)).add(v.scale(std.f32.sin(theta)))
+        let n = dir_r.add(dir.scale(incline)).normalize()
+        let _ = m.vert(a.add(dir_r.scale(r0)), n, s, pe_math.Vec2.new(j.to_f32() / steps.to_f32(), 1.0f32))
+        let _ = m.vert(b.add(dir_r.scale(r1)), n, s, pe_math.Vec2.new(j.to_f32() / steps.to_f32(), 0.0f32))
+        let i = n0 + j * 2u32
+        let right = n0 + ((j + 1u32) % steps) * 2u32
+        m.face(i, right, right + 1u32, i + 1u32)
+        if j > 1u32 {
+            if r0 > 0.0001f32 {
+                m.indices.push(n0); m.indices.push(i); m.indices.push(i - 2u32)
+            }
+            if r1 > 0.0001f32 {
+                m.indices.push(n0 + 1u32); m.indices.push(i - 1u32); m.indices.push(i + 1u32)
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn Mesh.cylinder(mut m: Mesh, p: pe_math.Vec3, height: f32, r: f32, s: Surface, steps: u32) {
+    let half = pe_math.Vec3.unit_y().scale(height * 0.5f32)
+    m.frustum(p.sub(half), p.add(half), r, r, s, steps)
+}
+
+@deterministic
+pub fn Mesh.rings(mut m: Mesh, p: pe_math.Vec3, profile: [[f32; 4]], s: Surface, steps: u32) {
+    let off = m.verts.len().to_u32()
+    let plen = profile.len()
+    for k in 0u64..plen {
+        let cur = profile[k]
+        let y = cur[0u64]
+        let xr = cur[1u64]
+        let zr = cur[2u64]
+        let z = cur[3u64]
+        let prev = profile[if k > 0u64 { k - 1u64 } else { 0u64 }]
+        let next = profile[min_u64(k + 1u64, plen - 1u64)]
+        for j in 0u32..steps {
+            let t = (j.to_f32() + 0.5f32) * pe_math.TAU_F32 / steps.to_f32()
+            let a = std.f32.cos(t)
+            let b = std.f32.sin(t)
+            let up = pe_math.Vec3.new(
+                a * (next[1u64] - prev[1u64]),
+                next[0u64] - prev[0u64],
+                (next[3u64] - prev[3u64]) + b * (next[2u64] - prev[2u64]),
+            )
+            let side = pe_math.Vec3.new(-b * pe_math.f32_max(xr, 0.0001f32), 0.0f32, a * pe_math.f32_max(zr, 0.0001f32))
+            let n = up.cross(side).normalize_or_zero()
+            let v = m.vert(
+                p.add(pe_math.Vec3.new(a * xr, y, b * zr + z)),
+                n,
+                s,
+                pe_math.Vec2.new(j.to_f32() / steps.to_f32(), 1.0f32 - k.to_f32() / (plen - 1u64).to_f32()),
+            )
+            if k > 0u64 {
+                let r = off + k.to_u32() * steps + ((j + 1u32) % steps)
+                m.face(v - steps, v, r, r - steps)
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn Mesh.oval(mut m: Mesh, p: pe_math.Vec3, r: pe_math.Vec3, s: Surface, steps: u32, rows: u32) {
+    let base = m.verts.len().to_u32()
+    let inv = pe_math.Vec3.one().div(r.max(pe_math.Vec3.splat(0.00001f32)))
+    for k in 0u32..(rows + 1u32) {
+        let phi = (k.to_f32() / rows.to_f32() - 0.5f32) * pe_math.PI_F32
+        let (t, h) = std.f32.sin_cos(phi)
+        for j in 0u32..steps {
+            let (b, a) = std.f32.sin_cos(j.to_f32() * pe_math.TAU_F32 / steps.to_f32())
+            let radial = pe_math.Vec3.new(h * a, t, h * b)
+            let n = radial.mul(inv).normalize()
+            let v = m.vert(p.add(r.mul(radial)), n, s, pe_math.Vec2.new(j.to_f32() / steps.to_f32(), 1.0f32 - k.to_f32() / rows.to_f32()))
+            if k > 0u32 {
+                let d = base + steps * k + ((j + 1u32) % steps)
+                if k != rows {
+                    m.indices.push(v - steps); m.indices.push(v); m.indices.push(d)
+                }
+                if k != 1u32 {
+                    m.indices.push(v - steps); m.indices.push(d); m.indices.push(d - steps)
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn Mesh.stone(mut m: Mesh, p: pe_math.Vec3, r: pe_math.Vec3, s: Surface, mut dice: pe_math.Dice, steps: u32) {
+    let first = m.verts.len().to_u32()
+    let turn = dice.f(-0.3f32, 0.3f32)
+    let bottom = m.vert(p.sub(pe_math.Vec3.unit_y().scale(r.y)), pe_math.Vec3.unit_y().neg(), s.with_ao(0.5f32), pe_math.Vec2.zero())
+    let top = m.vert(p.add(pe_math.Vec3.unit_y().scale(r.y)), pe_math.Vec3.unit_y(), s, pe_math.Vec2.one())
+    let r_clamped = r.max(pe_math.Vec3.splat(0.03f32))
+    for k in 0u32..2u32 {
+        for j in 0u32..steps {
+            let (z, x) = std.f32.sin_cos((j.to_f32() + k.to_f32() * 0.4f32) * pe_math.TAU_F32 / steps.to_f32() + turn)
+            let f = pe_math.Vec3.new(
+                x * dice.f(0.79f32, 1.24f32),
+                -0.44f32 + k.to_f32() * 0.96f32 + dice.f(-0.27f32, 0.23f32),
+                z * dice.f(0.77f32, 1.13f32),
+            )
+            let n = f.div(r_clamped).normalize()
+            let i = m.vert(
+                p.add(r.mul(f)),
+                n,
+                s.shade_by(dice.f(0.85f32, 1.12f32)).with_ao(0.78f32 + 0.22f32 * k.to_f32()),
+                pe_math.Vec2.new(j.to_f32() / steps.to_f32(), k.to_f32()),
+            )
+            let next = first + 2u32 + steps * k + ((j + 1u32) % steps)
+            if k == 0u32 {
+                m.indices.push(bottom); m.indices.push(i); m.indices.push(next)
+            } else {
+                m.face(i - steps, i, next, next - steps)
+                m.indices.push(i); m.indices.push(top); m.indices.push(next)
+            }
+        }
+    }
+}
+
+pub fn Mesh.join(mut dst: Mesh, src: Mesh) {
+    let start = dst.verts.len().to_u32()
+    for i in 0u64..src.verts.len() {
+        dst.verts.push(src.verts[i])
+    }
+    for i in 0u64..src.indices.len() {
+        dst.indices.push(src.indices[i] + start)
+    }
+}
+
+@deterministic
+pub fn Mesh.bounds(m: Mesh) -> [f32; 4] {
+    let lo = pe_math.Vec3.splat(std.f32.MAX)
+    let hi = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in 0u64..m.verts.len() {
+        let p = pe_math.Vec3.from_array(m.verts[i].pos)
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let c = lo.add(hi).scale(0.5f32)
+    let max_d2: f32 = 0.0f32
+    for i in 0u64..m.verts.len() {
+        let d2 = pe_math.Vec3.from_array(m.verts[i].pos).distance_squared(c)
+        max_d2 = pe_math.f32_max(max_d2, d2)
+    }
+    [c.x, c.y, c.z, std.f32.sqrt(max_d2)]
+}
+
+// ---------------------------------------------------------------------------
+// ModelVertex (48 bytes, exact port of `crates/art/src/visual.rs::ModelVertex`)
+// ---------------------------------------------------------------------------
+
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct ModelVertex {
+    pub pos: [f32; 3]
+    pub normal: [i8; 4]
+    pub color: [u8; 4]
+    pub joints: [u16; 4]
+    pub uv: [f32; 2]
+    pub weights: [u8; 4]
+    pub tangent: [i8; 4]
+}
+
+@deterministic
+pub fn ModelVertex.new(p: pe_math.Vec3, n: pe_math.Vec3, uv: pe_math.Vec2) -> ModelVertex {
+    let nn = vec3_normalize_or(n, pe_math.Vec3.unit_y())
+    ModelVertex {
+        pos: [p.x, p.y, p.z]
+        normal: [
+            std.f32.round(nn.x * 127.0f32).to_i8(),
+            std.f32.round(nn.y * 127.0f32).to_i8(),
+            std.f32.round(nn.z * 127.0f32).to_i8(),
+            0i8,
+        ]
+        color: [255u8, 255u8, 255u8, 255u8]
+        joints: [0u16; 4]
+        uv: [uv.x, uv.y]
+        weights: [255u8, 0u8, 0u8, 0u8]
+        tangent: [0i8; 4]
+    }
+}
+
+pub fn push_model_vertex_le(mut out: Vec<u8>, v: ModelVertex) {
+    push_f32_le(mut out, v.pos[0u64])
+    push_f32_le(mut out, v.pos[1u64])
+    push_f32_le(mut out, v.pos[2u64])
+    out.push(v.normal[0u64].to_u8()); out.push(v.normal[1u64].to_u8())
+    out.push(v.normal[2u64].to_u8()); out.push(v.normal[3u64].to_u8())
+    out.push(v.color[0u64]); out.push(v.color[1u64]); out.push(v.color[2u64]); out.push(v.color[3u64])
+    push_u16_le(mut out, v.joints[0u64]); push_u16_le(mut out, v.joints[1u64])
+    push_u16_le(mut out, v.joints[2u64]); push_u16_le(mut out, v.joints[3u64])
+    push_f32_le(mut out, v.uv[0u64]); push_f32_le(mut out, v.uv[1u64])
+    out.push(v.weights[0u64]); out.push(v.weights[1u64]); out.push(v.weights[2u64]); out.push(v.weights[3u64])
+    out.push(v.tangent[0u64].to_u8()); out.push(v.tangent[1u64].to_u8())
+    out.push(v.tangent[2u64].to_u8()); out.push(v.tangent[3u64].to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// Vertex Tangent Generation (Exact port of `crates/art/src/visual/tangent.rs`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn tangent_encode(tangent: pe_math.Vec3, handedness: f32) -> [i8; 4] {
+    let t = tangent.normalize_or_zero()
+    if (t.x == 0.0f32 && t.y == 0.0f32 && t.z == 0.0f32) || handedness == 0.0f32 || !std.f32.is_finite(handedness) {
+        return [0i8; 4]
+    }
+    let qx = pe_math.f32_clamp(std.f32.round(t.x * 127.0f32), -127.0f32, 127.0f32).to_i8()
+    let qy = pe_math.f32_clamp(std.f32.round(t.y * 127.0f32), -127.0f32, 127.0f32).to_i8()
+    let qz = pe_math.f32_clamp(std.f32.round(t.z * 127.0f32), -127.0f32, 127.0f32).to_i8()
+    let qw: i8 = if handedness < 0.0f32 { -127i8 } else { 127i8 }
+    [qx, qy, qz, qw]
+}
+
+@deterministic
+pub fn tangent_decode(v: [i8; 4]) -> Option<(pe_math.Vec3, f32)> {
+    if v[3u64] == 0i8 { return .None }
+    let t = pe_math.Vec3.new(v[0u64].to_f32(), v[1u64].to_f32(), v[2u64].to_f32()).normalize_or_zero()
+    if t.x == 0.0f32 && t.y == 0.0f32 && t.z == 0.0f32 { return .None }
+    let sign: f32 = if v[3u64] < 0i8 { -1.0f32 } else { 1.0f32 }
+    .Some((t, sign))
+}
+
+@deterministic
+priv fn mv_normal(v: ModelVertex) -> pe_math.Vec3 {
+    pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()).normalize_or_zero()
+}
+
+@deterministic
+pub fn tangent_transform(mut v: ModelVertex, linear_m: pe_math.Mat3) -> ModelVertex {
+    let .Some((t, w)) = tangent_decode(v.tangent) else { return v }
+    let n = mv_normal(v)
+    let moved = linear_m.mul_vec3(t)
+    let flat = moved.sub(n.scale(moved.dot(n)))
+    let det_sign: f32 = if linear_m.determinant() < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    v.tangent = tangent_encode(flat, w * det_sign)
+    v
+}
+
+@derive(Copy, Eq)
+priv struct CornerKey {
+    px: u32
+    py: u32
+    pz: u32
+    nx: i8
+    ny: i8
+    nz: i8
+    ux: u32
+    uy: u32
+    vert_idx: u64
+}
+
+priv fn corner_key_of(v: ModelVertex, vert_idx: u64) -> CornerKey {
+    CornerKey {
+        px: std.f32.to_bits(v.pos[0u64])
+        py: std.f32.to_bits(v.pos[1u64])
+        pz: std.f32.to_bits(v.pos[2u64])
+        nx: v.normal[0u64]
+        ny: v.normal[1u64]
+        nz: v.normal[2u64]
+        ux: std.f32.to_bits(v.uv[0u64])
+        uy: std.f32.to_bits(v.uv[1u64])
+        vert_idx
+    }
+}
+
+priv fn corner_key_eq(a: CornerKey, b: CornerKey) -> bool {
+    a.px == b.px && a.py == b.py && a.pz == b.pz
+        && a.nx == b.nx && a.ny == b.ny && a.nz == b.nz
+        && a.ux == b.ux && a.uy == b.uy
+}
+
+priv fn corner_key_lt(a: CornerKey, b: CornerKey) -> bool {
+    if a.px != b.px { return a.px < b.px }
+    if a.py != b.py { return a.py < b.py }
+    if a.pz != b.pz { return a.pz < b.pz }
+    if a.nx != b.nx { return a.nx < b.nx }
+    if a.ny != b.ny { return a.ny < b.ny }
+    if a.nz != b.nz { return a.nz < b.nz }
+    if a.ux != b.ux { return a.ux < b.ux }
+    if a.uy != b.uy { return a.uy < b.uy }
+    a.vert_idx < b.vert_idx
+}
+
+/// Deterministic heapsort on `CornerKey` (O(N log N), zero recursion, zero HashMap).
+@deterministic
+priv fn sort_corner_keys(mut arr: Vec<CornerKey>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    // Build max-heap
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while true {
+            let child = root * 2u64 + 1u64
+            if child >= n { break }
+            let swap_i = root
+            if corner_key_lt(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1u64 < n && corner_key_lt(arr[swap_i], arr[child + 1u64]) { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            let tmp = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = arr[end]
+        arr[end] = arr[0u64]
+        arr[0u64] = tmp
+        let root: u64 = 0u64
+        while true {
+            let child = root * 2u64 + 1u64
+            if child >= end { break }
+            let swap_i = root
+            if corner_key_lt(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1u64 < end && corner_key_lt(arr[swap_i], arr[child + 1u64]) { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            let t2 = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = t2
+            root = swap_i
+        }
+    }
+}
+
+/// Fill every vertex that holds no tangent (`tangent[3] == 0`), matching `visual/tangent.rs::generate`.
+@deterministic
+pub fn tangent_generate(mut vertices: Vec<ModelVertex>, indices: [u32]) -> u64 {
+    let needs = for i in 0u64..vertices.len() {
+        if vertices[i].tangent[3u64] == 0i8 { break true }
+    } else { false }
+    if !needs { return 0u64 }
+
+    let nverts = vertices.len()
+    let keys = Vec.with_capacity<CornerKey>(nverts)
+    for i in 0u64..nverts {
+        keys.push(corner_key_of(vertices[i], i))
+    }
+    sort_corner_keys(mut keys)
+
+    let corner = Vec.filled<u64>(nverts, 0u64)
+    let corner_count: u64 = 0u64
+    for i in 0u64..nverts {
+        if i == 0u64 || !corner_key_eq(keys[i - 1u64], keys[i]) {
+            corner_count += 1u64
+        }
+        corner[keys[i].vert_idx] = corner_count - 1u64
+    }
+
+    let sum0 = Vec.filled<pe_math.Vec3>(corner_count, pe_math.Vec3.zero())
+    let sum1 = Vec.filled<pe_math.Vec3>(corner_count, pe_math.Vec3.zero())
+    let wt0 = Vec.filled<f32>(corner_count, 0.0f32)
+    let wt1 = Vec.filled<f32>(corner_count, 0.0f32)
+
+    let tris = indices.len() / 3u64
+    for ti in 0u64..tris {
+        let i0 = indices[ti * 3u64].to_u64()
+        let i1 = indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        if i0 >= nverts || i1 >= nverts || i2 >= nverts { continue }
+        let ids: [u64; 3] = [i0, i1, i2]
+        let p: [pe_math.Vec3; 3] = [
+            pe_math.Vec3.from_array(vertices[i0].pos),
+            pe_math.Vec3.from_array(vertices[i1].pos),
+            pe_math.Vec3.from_array(vertices[i2].pos),
+        ]
+        let uv: [pe_math.Vec2; 3] = [
+            pe_math.Vec2.from_array(vertices[i0].uv),
+            pe_math.Vec2.from_array(vertices[i1].uv),
+            pe_math.Vec2.from_array(vertices[i2].uv),
+        ]
+        let e1 = p[1u64].sub(p[0u64])
+        let e2 = p[2u64].sub(p[0u64])
+        let d1 = uv[1u64].sub(uv[0u64])
+        let d2 = uv[2u64].sub(uv[0u64])
+        let r = d1.x * d2.y - d2.x * d1.y
+        if std.f32.abs(r) < 1e-20f32 || !std.f32.is_finite(r) { continue }
+        let along_u = e1.scale(d2.y).sub(e2.scale(d1.y)).scale(1.0f32 / r)
+        let along_v = e2.scale(d1.x).sub(e1.scale(d2.x)).scale(1.0f32 / r)
+        if !along_u.is_finite() || !along_v.is_finite() { continue }
+        for k in 0u64..3u64 {
+            let vi = ids[k]
+            let a = p[(k + 1u64) % 3u64].sub(p[k]).normalize_or_zero()
+            let b = p[(k + 2u64) % 3u64].sub(p[k]).normalize_or_zero()
+            let angle = std.f32.acos(pe_math.f32_clamp(a.dot(b), -1.0f32, 1.0f32))
+            let n = mv_normal(vertices[vi])
+            let t = along_u.sub(n.scale(along_u.dot(n))).normalize_or_zero()
+            if (t.x == 0.0f32 && t.y == 0.0f32 && t.z == 0.0f32) || !std.f32.is_finite(angle) || angle <= 0.0f32 {
+                continue
+            }
+            let c = corner[vi]
+            if n.cross(t).dot(along_v) < 0.0f32 {
+                sum1[c] = sum1[c].add(t.scale(angle))
+                wt1[c] += angle
+            } else {
+                sum0[c] = sum0[c].add(t.scale(angle))
+                wt0[c] += angle
+            }
+        }
+    }
+
+    let filled: u64 = 0u64
+    for i in 0u64..nverts {
+        if vertices[i].tangent[3u64] != 0i8 { continue }
+        let c = corner[i]
+        let side1 = wt1[c] > wt0[c]
+        let s = if side1 { sum1[c] } else { sum0[c] }
+        let n = mv_normal(vertices[i])
+        let t = s.sub(n.scale(s.dot(n)))
+        if t.length_squared() > 1e-12f32 {
+            vertices[i].tangent = tangent_encode(t, if side1 { 1.0f32 } else { -1.0f32 })
+            filled += 1u64
+        }
+    }
+    filled
+}
+
+// ---------------------------------------------------------------------------
+// Visual Primitives (Exact port of `crates/art/src/visual/shape.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct VisualSpec {
+    pub kind: str
+    pub size: [f32; 3]
+    pub segments: u32
+    pub tube: f32
+    pub bevel: f32
+    pub uv_meters: Option<[f32; 2]>
+    pub positions: Vec<[f32; 3]>
+    pub indices: Vec<u32>
+    pub normals: Vec<[f32; 3]>
+    pub uv: Vec<[f32; 2]>
+}
+
+pub fn VisualSpec.new(kind: str, size: [f32; 3]) -> VisualSpec {
+    VisualSpec {
+        kind: kind.clone()
+        size
+        segments: 24u32
+        tube: 0.12f32
+        bevel: 0.0f32
+        uv_meters: .None
+        positions: Vec.new<[f32; 3]>()
+        indices: Vec.new<u32>()
+        normals: Vec.new<[f32; 3]>()
+        uv: Vec.new<[f32; 2]>()
+    }
+}
+
+pub struct PrimitiveMesh {
+    pub source: str
+    pub vertices: Vec<ModelVertex>
+    pub indices: Vec<u32>
+}
+
+pub fn PrimitiveMesh.digest_bytes(pm: PrimitiveMesh) -> (str, str, str) {
+    let vb = Vec.with_capacity<u8>(pm.vertices.len() * MODEL_VERTEX_BYTES)
+    for i in 0u64..pm.vertices.len() { push_model_vertex_le(mut vb, pm.vertices[i]) }
+    let ib = Vec.with_capacity<u8>(pm.indices.len() * 4u64)
+    for i in 0u64..pm.indices.len() { push_u32_le(mut ib, pm.indices[i]) }
+    let all = Vec.with_capacity<u8>(vb.len() + ib.len())
+    push_slice(mut all, vb.view_of())
+    push_slice(mut all, ib.view_of())
+    (pe_codec.digest(vb.view_of()), pe_codec.digest(ib.view_of()), pe_codec.digest(all.view_of()))
+}
+
+@deterministic
+priv fn prim_plane(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, v: VisualSpec) {
+    let span = match v.uv_meters {
+        .Some(m) => pe_math.Vec2.new(v.size[0u64] / m[0u64], v.size[2u64] / m[1u64])
+        .None => pe_math.Vec2.one()
+    }
+    let uvs: [pe_math.Vec2; 4] = [pe_math.Vec2.zero(), pe_math.Vec2.unit_x(), pe_math.Vec2.one(), pe_math.Vec2.unit_y()]
+    for i in 0u64..4u64 {
+        let uv = uvs[i]
+        verts.push(ModelVertex.new(pe_math.Vec3.new(uv.x - 0.5f32, 0.0f32, 0.5f32 - uv.y), pe_math.Vec3.unit_y(), uv.mul(span)))
+    }
+    inds.push(0u32); inds.push(1u32); inds.push(2u32); inds.push(0u32); inds.push(2u32); inds.push(3u32)
+}
+
+@deterministic
+priv fn prim_polygon(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, v: VisualSpec) {
+    if v.indices.is_empty() {
+        for i in 0u64..v.positions.len() { inds.push(i.to_u32()) }
+    } else {
+        for i in 0u64..v.indices.len() { inds.push(v.indices[i]) }
+    }
+    let normals = Vec.with_capacity<pe_math.Vec3>(v.positions.len())
+    if v.normals.is_empty() {
+        for _ in 0u64..v.positions.len() { normals.push(pe_math.Vec3.zero()) }
+        let tris = inds.len() / 3u64
+        for ti in 0u64..tris {
+            let i0 = inds[ti * 3u64].to_u64()
+            let i1 = inds[ti * 3u64 + 1u64].to_u64()
+            let i2 = inds[ti * 3u64 + 2u64].to_u64()
+            let a = pe_math.Vec3.from_array(v.positions[i0])
+            let b = pe_math.Vec3.from_array(v.positions[i1])
+            let c = pe_math.Vec3.from_array(v.positions[i2])
+            let n = b.sub(a).cross(c.sub(a))
+            normals[i0] = normals[i0].add(n)
+            normals[i1] = normals[i1].add(n)
+            normals[i2] = normals[i2].add(n)
+        }
+    } else {
+        for i in 0u64..v.normals.len() { normals.push(pe_math.Vec3.from_array(v.normals[i])) }
+    }
+    for i in 0u64..v.positions.len() {
+        let uv = if i < v.uv.len() { pe_math.Vec2.from_array(v.uv[i]) } else { pe_math.Vec2.zero() }
+        verts.push(ModelVertex.new(pe_math.Vec3.from_array(v.positions[i]), normals[i], uv))
+    }
+}
+
+@deterministic
+priv fn prim_cube_side(size: pe_math.Vec3, axis: pe_math.Vec3, radius: f32, segments: u32) -> Vec<f32> {
+    let half = size.dot(axis) * 0.5f32
+    if radius == 0.0f32 {
+        let pts = Vec.with_capacity<f32>(2u64)
+        pts.push(-half)
+        pts.push(half)
+        return pts
+    }
+    let steps = min_u32(max_u32(segments / 12u32, 1u32), 6u32)
+    let pts = Vec.with_capacity<f32>((steps * 2u32 + 2u32).to_u64())
+    for i in 0u32..(steps + 1u32) {
+        pts.push(-half + radius * i.to_f32() / steps.to_f32())
+    }
+    let rev = steps.to_i32()
+    while rev >= 0i32 {
+        pts.push(-pts[rev.to_u64()])
+        rev -= 1i32
+    }
+    pts
+}
+
+@deterministic
+priv fn prim_cube(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, v: VisualSpec) {
+    let size = pe_math.Vec3.from_array(v.size)
+    let radius = pe_math.f32_min(v.bevel, size.min_element() * 0.499f32)
+    let core = size.scale(0.5f32).sub(pe_math.Vec3.splat(radius))
+    let neg_core = core.neg()
+    let axes_u: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z(), pe_math.Vec3.unit_y()]
+    let axes_w: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_y(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_z()]
+    let axes_n: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_z(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_x()]
+    let signs: [f32; 2] = [-1.0f32, 1.0f32]
+    for ai in 0u64..3u64 {
+        let u = axes_u[ai]
+        let w = axes_w[ai]
+        let n = axes_n[ai]
+        let xs = prim_cube_side(size, u, radius, v.segments)
+        let ys = prim_cube_side(size, w, radius, v.segments)
+        let stride = xs.len().to_u32()
+        for si in 0u64..2u64 {
+            let sign = signs[si]
+            let front = n.scale(sign)
+            for j in 0u64..ys.len() {
+                let y = ys[j]
+                for i in 0u64..xs.len() {
+                    let x = xs[i]
+                    let p = front.mul(size).scale(0.5f32).add(u.scale(x * sign)).add(w.scale(y))
+                    let center = vec3_clamp(p, neg_core, core)
+                    let normal = if radius > 0.0f32 { vec3_normalize_or(p.sub(center), front) } else { front }
+                    let pos = if radius > 0.0f32 { center.add(normal.scale(radius)) } else { p }
+                    let uv = pe_math.Vec2.new(x / size.dot(u) + 0.5f32, 0.5f32 - y / size.dot(w))
+                    if v.uv_meters is .Some(m) {
+                        uv = uv.mul(pe_math.Vec2.new(size.dot(u) / m[0u64], size.dot(w) / m[1u64]))
+                    }
+                    let k = verts.len().to_u32()
+                    verts.push(ModelVertex.new(pos.div(size), normal.mul(size), uv))
+                    if i > 0u64 && j > 0u64 {
+                        inds.push(k - stride - 1u32); inds.push(k - stride); inds.push(k)
+                        inds.push(k - stride - 1u32); inds.push(k); inds.push(k - 1u32)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn prim_revolve(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, segments: u32, rows: [[f32; 5]], reverse: bool) {
+    for j in 0u64..rows.len() {
+        let r = rows[j][0u64]
+        let y = rows[j][1u64]
+        let radial = rows[j][2u64]
+        let up = rows[j][3u64]
+        let vv = rows[j][4u64]
+        for i in 0u32..(segments + 1u32) {
+            let u = i.to_f32() / segments.to_f32()
+            let (z, x) = if i == segments { (0.0f32, 1.0f32) } else { std.f32.sin_cos(pe_math.TAU_F32 * u) }
+            let p = pe_math.Vec3.new(r * x, y, r * z)
+            let normal = pe_math.Vec3.new(x * radial, up, z * radial)
+            let k = verts.len().to_u32()
+            verts.push(ModelVertex.new(p, normal, pe_math.Vec2.new(u, vv)))
+            if i > 0u32 && j > 0u64 {
+                let a = k - segments - 2u32
+                if r > 0.0f32 {
+                    if reverse { inds.push(k); inds.push(k - 1u32); inds.push(a) }
+                    else { inds.push(a); inds.push(k - 1u32); inds.push(k) }
+                }
+                if rows[j - 1u64][0u64] > 0.0f32 {
+                    if reverse { inds.push(a + 1u32); inds.push(k); inds.push(a) }
+                    else { inds.push(a); inds.push(k); inds.push(a + 1u32) }
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn prim_cap(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, n: u32, sign: f32, inner: f32) {
+    let base = verts.len().to_u32()
+    let radii: [f32; 2] = [inner, 0.5f32]
+    for ri in 0u64..2u64 {
+        let radius = radii[ri]
+        for i in 0u32..n {
+            let (z, x) = std.f32.sin_cos(pe_math.TAU_F32 * i.to_f32() / n.to_f32())
+            let p = pe_math.Vec3.new(x * radius, 0.5f32 * sign, z * radius)
+            verts.push(ModelVertex.new(p, pe_math.Vec3.unit_y().scale(sign), pe_math.Vec2.new(p.x + 0.5f32, 0.5f32 - p.z * sign)))
+        }
+    }
+    for i in 0u32..n {
+        let a = base + i
+        let b = base + ((i + 1u32) % n)
+        if sign > 0.0f32 {
+            inds.push(a); inds.push(b + n); inds.push(a + n)
+        } else {
+            inds.push(a + n); inds.push(b + n); inds.push(a)
+        }
+        if inner > 0.0f32 {
+            if sign > 0.0f32 {
+                inds.push(a); inds.push(b); inds.push(b + n)
+            } else {
+                inds.push(b + n); inds.push(b); inds.push(a)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn prim_lathe(mut verts: Vec<ModelVertex>, mut inds: Vec<u32>, v: VisualSpec) {
+    let n = v.segments
+    let rows = Vec.new<[f32; 5]>()
+    if v.kind == "sphere" || v.kind == "capsule" {
+        let h: f32 = if v.kind == "sphere" {
+            0.5f32
+        } else {
+            0.5f32 * pe_math.Vec3.from_array(v.size).min_element() / v.size[1u64]
+        }
+        let m = max_u32(n / 4u32, 2u32)
+        let signs: [f32; 2] = [-1.0f32, 1.0f32]
+        for si in 0u64..2u64 {
+            let sign = signs[si]
+            for j in 0u32..(m + 1u32) {
+                if sign > 0.0f32 && j == 0u32 && h >= 0.5f32 { continue }
+                let k = if sign > 0.0f32 { j } else { m - j }
+                let (a, r) = if k == m { (1.0f32, 0.0f32) } else { std.f32.sin_cos(pe_math.FRAC_PI_2_F32 * k.to_f32() / m.to_f32()) }
+                let y = sign * (0.5f32 - h + h * a)
+                rows.push([0.5f32 * r, y, r * 2.0f32, a * sign / h, 0.5f32 - y])
+            }
+        }
+    } else if v.kind == "torus" {
+        let m = max_u32(n / 2u32, 6u32)
+        for j in 0u32..(m + 1u32) {
+            let t = j.to_f32() / m.to_f32()
+            let (s, c) = if j == m { (0.0f32, 1.0f32) } else { std.f32.sin_cos(pe_math.TAU_F32 * t) }
+            rows.push([0.5f32 - v.tube + v.tube * c, v.tube * s, c, s, 1.0f32 - t])
+        }
+    } else {
+        let cone = v.kind == "cone"
+        let radius: f32 = if cone { 0.0f32 } else { 0.5f32 }
+        let inner: f32 = if v.kind == "tube" { 0.5f32 - v.tube } else { 0.0f32 }
+        let slope = 0.5f32 - radius
+        rows.push([0.5f32, -0.5f32, 1.0f32, slope, 1.0f32])
+        rows.push([radius, 0.5f32, 1.0f32, slope, 0.0f32])
+        prim_cap(mut verts, mut inds, n, -1.0f32, inner)
+        if !cone {
+            prim_cap(mut verts, mut inds, n, 1.0f32, inner)
+        }
+        if inner > 0.0f32 {
+            let inner_rows: [[f32; 5]; 2] = [
+                [inner, -0.5f32, -1.0f32, 0.0f32, 1.0f32],
+                [inner, 0.5f32, -1.0f32, 0.0f32, 0.0f32],
+            ]
+            prim_revolve(mut verts, mut inds, n, inner_rows, true)
+        }
+    }
+    prim_revolve(mut verts, mut inds, n, rows.view_of(), false)
+    if v.uv_meters is .Some(uv_m) {
+        let a = v.size[0u64]
+        let h = v.size[1u64]
+        let b = v.size[2u64]
+        let loop_len: f32 = 0.0f32
+        let prev = pe_math.Vec2.new(a * 0.5f32, 0.0f32)
+        for i in 1u32..(n + 1u32) {
+            let (s, c) = std.f32.sin_cos(pe_math.TAU_F32 * i.to_f32() / n.to_f32())
+            let cur = pe_math.Vec2.new(c * a * 0.5f32, s * b * 0.5f32)
+            loop_len += cur.sub(prev).length()
+            prev = cur
+        }
+        let cap_end = n.to_u64() * (if v.kind == "cone" { 2u64 } else { 4u64 })
+        let div_uv = pe_math.Vec2.new(uv_m[0u64], uv_m[1u64])
+        for i in 0u64..verts.len() {
+            let span = if i < cap_end {
+                pe_math.Vec2.new(a, b)
+            } else {
+                let factor: f32 = if v.kind == "tube" && i < cap_end + 2u64 * (n.to_u64() + 1u64) {
+                    1.0f32 - v.tube * 2.0f32
+                } else {
+                    1.0f32
+                }
+                pe_math.Vec2.new(loop_len * factor, h)
+            }
+            let scaled = pe_math.Vec2.from_array(verts[i].uv).mul(span).div(div_uv)
+            verts[i].uv = [scaled.x, scaled.y]
+        }
+    }
+}
+
+/// Generate a local procedural primitive mesh (`plane`, `box` + bevel, `sphere`, `capsule`,
+/// `cylinder`, `cone`, `tube`, `torus`, `mesh`) with MikkTSpace tangents.
+/// Byte-for-byte match to `crates/art/src/visual/shape.rs::build`.
+pub fn build_primitive(v: VisualSpec) -> PrimitiveMesh fails { ArtError } {
+    if v.segments < 3u32 || v.segments > 128u32 {
+        fail .InvalidDimensions("invalid primitive segments")
+    }
+    if v.kind == "mesh" {
+        if v.positions.len() > 240000u64 || (!v.normals.is_empty() && v.normals.len() != v.positions.len()) {
+            fail .InvalidDimensions("invalid primitive mesh")
+        }
+        for i in 0u64..v.indices.len() {
+            if v.indices[i].to_u64() >= v.positions.len() { fail .InvalidData("primitive mesh index out of bounds") }
+        }
+    }
+    let verts = Vec.new<ModelVertex>()
+    let inds = Vec.new<u32>()
+    if v.kind == "plane" {
+        prim_plane(mut verts, mut inds, v)
+    } else if v.kind == "box" {
+        prim_cube(mut verts, mut inds, v)
+    } else if v.kind == "mesh" {
+        prim_polygon(mut verts, mut inds, v)
+    } else if v.kind == "cylinder" || v.kind == "cone" || v.kind == "tube" || v.kind == "torus" || v.kind == "sphere" || v.kind == "capsule" {
+        prim_lathe(mut verts, mut inds, v)
+    } else {
+        fail .Unsupported("unsupported primitive kind")
+    }
+    let _ = tangent_generate(mut verts, inds.view_of())
+    PrimitiveMesh { source: v.kind.clone(), vertices: move verts, indices: move inds }
+}

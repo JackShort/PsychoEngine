@@ -1,0 +1,232 @@
+// Pure-Venom gameplay script for Periastron (`caps: []`, `@deterministic`).
+// 6-DOF starfighter flight, interceptor orbits, target tracking, laser pulse fire,
+// shield/hull hits, and chase camera built directly on Venom v4 `Vec3` & `Quat`.
+
+@derive(Copy, Eq, Show)
+pub struct FlightState {
+    pub yaw: f32
+    pub pitch: f32
+    pub bank: f32
+    pub speed: f32
+    pub hull: i64
+    pub score: u64
+    pub cool: u64
+    pub hurt: u64
+    pub last_kill: u64
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn safe_norm(v: Vec3) -> Vec3 {
+    let m = v.length()
+    if m > 0.0001f32 { v * (1.0f32 / m) } else { Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+}
+
+priv fn face_dir(v: Vec3, roll: f32) -> Quat {
+    let n = safe_norm(v)
+    let yaw = std.f32.atan2(v.x, v.z)
+    let pitch = -std.f32.asin(clamp_f32(n.y, -1.0f32, 1.0f32))
+    Quat.from_euler_yxz(yaw, pitch, roll)
+}
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[${v.x},${v.y},${v.z}]")
+}
+
+priv fn push_quat(mut out: std.bytes.Bytes, q: Quat) {
+    out.push_str("[${q.x},${q.y},${q.z},${q.w}]")
+}
+
+priv fn push_segment(mut out: std.bytes.Bytes, a: Vec3, b: Vec3) {
+    let v = b - a
+    let mid = a + v * 0.5f32
+    let len = v.length()
+    let sz = if len > 0.001f32 { len } else { 0.001f32 }
+    let rot = face_dir(v, 0.0f32)
+    out.push_str("{\"translation\":")
+    push_vec3(mut out, mid)
+    out.push_str(",\"rotation\":")
+    push_quat(mut out, rot)
+    out.push_str(",\"scale\":[1,1,${sz}],\"visible\":true,\"snap\":true}")
+}
+
+priv fn foe_home(idx: u64) -> Vec3 {
+    if idx == 0u64 { Vec3.new(-18.0f32, 12.0f32, -48.0f32) }
+    else if idx == 1u64 { Vec3.new(22.0f32, 8.0f32, -62.0f32) }
+    else if idx == 2u64 { Vec3.new(-28.0f32, -6.0f32, -74.0f32) }
+    else if idx == 3u64 { Vec3.new(16.0f32, 18.0f32, -88.0f32) }
+    else { Vec3.new(0.0f32, -10.0f32, -102.0f32) }
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let s = FlightState {
+        yaw: (cs.f64_or("yaw", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        pitch: (cs.f64_or("pitch", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        bank: (cs.f64_or("bank", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        speed: (cs.f64_or("speed", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        hull: cs.i64_or("hull", 100i64) catch { _ => 100i64 }
+        score: cs.u64_or("score", 0u64) catch { _ => 0u64 }
+        cool: cs.u64_or("cool", 0u64) catch { _ => 0u64 }
+        hurt: cs.u64_or("hurt", 0u64) catch { _ => 0u64 }
+        last_kill: cs.u64_or("last", 0u64) catch { _ => 0u64 }
+    }
+
+    let life: [i64; 5] = [
+        cs.i64_or("life0", 3i64) catch { _ => 3i64 },
+        cs.i64_or("life1", 3i64) catch { _ => 3i64 },
+        cs.i64_or("life2", 3i64) catch { _ => 3i64 },
+        cs.i64_or("life3", 3i64) catch { _ => 3i64 },
+        cs.i64_or("life4", 3i64) catch { _ => 3i64 },
+    ]
+
+    let tick = ci.u64_or("tick", 1u64) catch { _ => 1u64 }
+    let t = tick.to_f32() / 60.0f32
+    let p = Vec3.new(
+        (ci.f64_or("px", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (ci.f64_or("py", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (ci.f64_or("pz", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+    )
+    let steer = (ci.f64_or("lookX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let climb = (ci.f64_or("lookY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let side = (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let throttle = (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let lift_in = (ci.f64_or("lift", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let boost = (ci.f64_or("boost", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let track = ci.bool_or("track", false) catch { _ => false }
+    let fire = ci.bool_or("fire", false) catch { _ => false }
+
+    let pts: [Vec3; 5] = [Vec3.ZERO; 5]
+    let nearest = -1i64
+    let best = 10000.0f32
+    for i in 0u64..5u64 {
+        let fi = i.to_f32()
+        let drift = Vec3.new(
+            std.f32.sin(t * 0.52f32 + fi) * 5.0f32,
+            std.f32.sin(t * 0.82f32 + fi) * 2.0f32,
+            std.f32.sin(t * 0.68f32 + fi) * 9.0f32,
+        )
+        let pt = foe_home(i) + drift
+        pts[i] = pt
+        let d = (pt - p).length()
+        if life[i] > 0i64 && d < best {
+            best = d
+            nearest = i.to_i64()
+        }
+    }
+
+    s.yaw += steer * 0.031f32
+    s.pitch = clamp_f32(s.pitch + climb * 0.023f32, -1.42f32, 1.42f32)
+    if track && nearest >= 0i64 {
+        let to = pts[nearest.to_u64()] - p
+        let a = std.f32.atan2(to.x, -to.z) - s.yaw
+        s.yaw += std.f32.atan2(std.f32.sin(a), std.f32.cos(a)) * 0.18f32
+        s.pitch += (std.f32.asin(clamp_f32(safe_norm(to).y, -1.0f32, 1.0f32)) - s.pitch) * 0.18f32
+    }
+    s.bank += (-steer * 0.62f32 - side * 0.36f32 - s.bank) * 0.115f32
+
+    let (sy, cy) = std.f32.sin_cos(s.yaw)
+    let (sx, cx) = std.f32.sin_cos(s.pitch)
+    let fwd = Vec3.new(sy * cx, sx, -cy * cx)
+    let right = Vec3.new(cy, 0.0f32, sy)
+    let up = Vec3.new(-sy * sx, cx, cy * sx)
+    s.speed += (throttle * (16.0f32 + boost * 21.0f32) - s.speed) * 0.055f32
+    let pos = p + fwd * (s.speed / 60.0f32) + right * (side * 0.27f32) + up * (lift_in * 0.23f32)
+    let ship_rot = Quat.from_euler_yxz(-s.yaw, s.pitch, s.bank)
+
+    let focus = -1i64
+    let align = 0.98f32
+    for i in 0u64..5u64 {
+        if life[i] <= 0i64 { continue }
+        let v = pos - pts[i]
+        let d = v.length()
+        let cos_a = -Vec3.dot(fwd, safe_norm(v))
+        if cos_a > align && d < 160.0f32 {
+            align = cos_a
+            focus = i.to_i64()
+        }
+        let phase = (tick + 81u64 * i) % 311u64
+        if phase == 0u64 && tick > 90u64 && d < 95.0f32 {
+            let abs_side = if side < 0.0f32 { -side } else { side }
+            if abs_side < 0.55f32 && boost <= 0.0f32 {
+                s.hull = if s.hull > 14i64 { s.hull - 14i64 } else { 0i64 }
+                s.hurt = 16u64
+            }
+        }
+    }
+
+    if s.cool > 0u64 { s.cool -= 1u64 }
+    if s.hurt > 0u64 { s.hurt -= 1u64 }
+    if s.last_kill > 0u64 { s.last_kill -= 1u64 }
+
+    let fired = fire && s.cool == 0u64
+    let killed_idx = -1i64
+    if fired {
+        s.cool = 11u64
+        if focus >= 0i64 {
+            let fi = focus.to_u64()
+            life[fi] -= 1i64
+            if life[fi] <= 0i64 {
+                life[fi] = 0i64
+                s.score += 1u64
+                s.last_kill = 44u64
+                killed_idx = focus
+            }
+        }
+    }
+
+    let cam_eye = pos - fwd * 11.45f32 + up * 3.25f32
+    let cam_target = pos + fwd * 48.0f32 + up * 0.27f32
+    let abs_speed = if s.speed < 0.0f32 { -s.speed } else { s.speed }
+    let cam_fov = 54.0f32 + abs_speed * 0.21f32
+    let cam_roll = s.bank * 0.16f32
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"state\":{\"yaw\":${s.yaw},\"pitch\":${s.pitch},\"bank\":${s.bank},\"speed\":${s.speed},\"hull\":${s.hull},\"score\":${s.score},\"cool\":${s.cool},\"hurt\":${s.hurt},\"last\":${s.last_kill},\"life\":[${life[0u64]},${life[1u64]},${life[2u64]},${life[3u64]},${life[4u64]}]},")
+    out.push_str("\"actors\":{\"flight\":{\"translation\":")
+    push_vec3(mut out, pos)
+    out.push_str(",\"rotation\":")
+    push_quat(mut out, ship_rot)
+    out.push_byte(125u8)
+    if fired {
+        out.push_str(",\"ray0\":")
+        let end_pt = if focus >= 0i64 { pts[focus.to_u64()] } else { pos + fwd * 78.0f32 }
+        push_segment(mut out, pos + fwd * 3.0f32, end_pt)
+    } else if s.cool <= 7u64 {
+        out.push_str(",\"ray0\":{\"visible\":false}")
+    }
+    for i in 0u64..5u64 {
+        if life[i] > 0i64 {
+            let fr = face_dir(pos - pts[i], 0.35f32 * std.f32.sin(t + i.to_f32()))
+            out.push_str(",\"foe${i}\":{\"translation\":")
+            push_vec3(mut out, pts[i])
+            out.push_str(",\"rotation\":")
+            push_quat(mut out, fr)
+            out.push_str(",\"emission\":2}")
+        }
+    }
+    out.push_str("},\"camera\":{\"eye\":")
+    push_vec3(mut out, cam_eye)
+    out.push_str(",\"target\":")
+    push_vec3(mut out, cam_target)
+    out.push_str(",\"fov\":${cam_fov},\"roll\":${cam_roll},\"cut\":${tick == 1u64}},")
+    out.push_str("\"events\":[")
+    if killed_idx >= 0i64 {
+        out.push_str("{\"kind\":\"down\",\"detail\":{\"target\":${killed_idx}}}")
+    }
+    out.push_str("],\"finish\":")
+    if s.score == 5u64 {
+        out.push_str("{\"win\":true,\"reason\":\"The relay is clear. All five signatures are gone.\"}")
+    } else if s.hull <= 0i64 {
+        out.push_str("{\"win\":false,\"reason\":\"Your shield failed. Strafe or boost when a ship flashes.\"}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"ui\":{\"stats\":[{\"label\":\"Shield\",\"value\":${s.hull},\"max\":100},{\"label\":\"Cleared\",\"value\":\"${s.score} / 5\",\"slot\":\"center\"},{\"label\":\"Velocity\",\"value\":${std.f32.round(s.speed).to_i64()},\"suffix\":\" m/s\",\"slot\":\"right\"}]}}")
+    .Ok(out.into_str_lossy())
+}

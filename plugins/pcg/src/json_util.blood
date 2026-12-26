@@ -1,0 +1,902 @@
+/// Error type, canonical JSON helpers, and deterministic IEEE-754 f32/f64 math
+/// matching `glam` (`scalar-math`) for `pe-pcg`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_pcg
+
+// ============================================================================
+// Error Type
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct PcgError {
+    pub message: str
+}
+
+pub fn pcg_err(message: str) -> PcgError {
+    PcgError { message: message.clone() }
+}
+
+// ============================================================================
+// Deterministic Scalar & IEEE-754 Utilities
+// ============================================================================
+
+pub const EPS_F64: f64 = 1.0e-12
+pub const FRAC_1_SQRT_2_F64: f64 = 0.707106781186547524400844362104849039
+pub const FRAC_1_SQRT_2_F32: f32 = 0.7071067811865476f32
+pub const F32_EPSILON: f32 = 1.1920929e-7f32
+pub const UNIT_QUAT_F32: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+pub const Y_UP_F32: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+
+@deterministic
+@inline
+pub fn canonical_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@deterministic
+@inline
+pub fn canonical_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+@deterministic
+@inline
+pub fn f32_to_rad(deg: f32) -> f32 {
+    deg * (pe_math.PI_F32 / 180.0f32)
+}
+
+@deterministic
+@inline
+pub fn f64_to_rad(deg: f64) -> f64 {
+    deg * (pe_math.PI_F64 / 180.0)
+}
+
+@deterministic
+@inline
+pub fn f32_to_deg(rad: f32) -> f32 {
+    rad * (180.0f32 / pe_math.PI_F32)
+}
+
+@deterministic
+@inline
+pub fn f64_to_deg(rad: f64) -> f64 {
+    rad * (180.0 / pe_math.PI_F64)
+}
+
+@deterministic
+@inline
+pub fn f32_hypot(a: f32, b: f32) -> f32 {
+    let x = std.f32.abs(a).to_f64()
+    let y = std.f32.abs(b).to_f64()
+    std.f64.sqrt(x * x + y * y).to_f32()
+}
+
+@deterministic
+@inline
+pub fn f64_hypot(a: f64, b: f64) -> f64 {
+    std.f64.sqrt(a * a + b * b)
+}
+
+/// Exact IEEE-754 `f64::next_down` (for finite positive values and general finite values).
+@deterministic
+pub fn f64_next_down(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    let bits = std.f64.to_bits(x)
+    if x == 0.0 {
+        return std.f64.from_bits(0x8000_0000_0000_0001u64)
+    }
+    if x > 0.0 {
+        std.f64.from_bits(bits - 1u64)
+    } else {
+        std.f64.from_bits(bits + 1u64)
+    }
+}
+
+/// Exact IEEE-754 `f32::next_up` (for finite values).
+@deterministic
+pub fn f32_next_up(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return x }
+    let bits = std.f32.to_bits(x)
+    if x == 0.0f32 {
+        return std.f32.from_bits(1u32)
+    }
+    if x > 0.0f32 {
+        std.f32.from_bits(bits + 1u32)
+    } else {
+        std.f32.from_bits(bits - 1u32)
+    }
+}
+
+/// Exact Rust `f64::total_cmp` total ordering over IEEE-754 64-bit representations.
+@deterministic
+@inline
+pub fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a)
+    let bb = std.f64.to_bits(b)
+    let ak = if (ab & 0x8000_0000_0000_0000u64) != 0u64 { ~ab } else { ab ^ 0x8000_0000_0000_0000u64 }
+    let bk = if (bb & 0x8000_0000_0000_0000u64) != 0u64 { ~bb } else { bb ^ 0x8000_0000_0000_0000u64 }
+    if ak < bk { .Less } else if ak > bk { .Greater } else { .Equal }
+}
+
+/// Exact Rust `f32::total_cmp` total ordering over IEEE-754 32-bit representations.
+@deterministic
+@inline
+pub fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let ak = if (ab & 0x8000_0000u32) != 0u32 { ~ab } else { ab ^ 0x8000_0000u32 }
+    let bk = if (bb & 0x8000_0000u32) != 0u32 { ~bb } else { bb ^ 0x8000_0000u32 }
+    if ak < bk { .Less } else if ak > bk { .Greater } else { .Equal }
+}
+
+/// Exact `64 x 64 -> 128`-bit unsigned multiplication returning `(lo, hi)`.
+@overflow(wrap)
+@deterministic
+pub fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xffff_ffffu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xffff_ffffu64
+    let b1 = b >> 32u64
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid1 = (p00 >> 32u64) + (p01 & 0xffff_ffffu64) + (p10 & 0xffff_ffffu64)
+    let lo = (p00 & 0xffff_ffffu64) | ((mid1 & 0xffff_ffffu64) << 32u64)
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid1 >> 32u64)
+    (lo, hi)
+}
+
+@inline pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+@inline pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline pub fn abs_diff_u64(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }
+
+// ============================================================================
+// Double-Precision Vector / Quaternion Helpers (Matching `glam`)
+// ============================================================================
+
+@deterministic
+@inline
+pub fn vector(a: [f32; 3]) -> pe_math.DVec3 {
+    pe_math.DVec3 { x: a[0u64].to_f64(), y: a[1u64].to_f64(), z: a[2u64].to_f64() }
+}
+
+@deterministic
+@inline
+pub fn xyz(v: pe_math.DVec3) -> [f32; 3] {
+    [canonical_f32(v.x.to_f32()), canonical_f32(v.y.to_f32()), canonical_f32(v.z.to_f32())]
+}
+
+@deterministic
+@inline
+pub fn checked_point(p: [f32; 3]) -> bool {
+    std.f32.is_finite(p[0u64]) && std.f32.abs(p[0u64]) <= 4096.0f32
+        && std.f32.is_finite(p[1u64]) && std.f32.abs(p[1u64]) <= 4096.0f32
+        && std.f32.is_finite(p[2u64]) && std.f32.abs(p[2u64]) <= 4096.0f32
+}
+
+@deterministic
+@inline
+pub fn dvec2_perp_dot(a: pe_math.DVec2, b: pe_math.DVec2) -> f64 {
+    (a.x * b.y) - (a.y * b.x)
+}
+
+@deterministic
+@inline
+pub fn dvec2_dist_sq(a: pe_math.DVec2, b: pe_math.DVec2) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+@deterministic
+@inline
+pub fn dvec2_dist(a: pe_math.DVec2, b: pe_math.DVec2) -> f64 {
+    std.f64.sqrt(dvec2_dist_sq(a, b))
+}
+
+@deterministic
+@inline
+pub fn dvec2_from_angle(angle: f64) -> pe_math.DVec2 {
+    let (s, c) = std.f64.sin_cos(angle)
+    pe_math.DVec2 { x: c, y: s }
+}
+
+@deterministic
+@inline
+pub fn dvec2_to_angle(v: pe_math.DVec2) -> f64 {
+    std.f64.atan2(v.y, v.x)
+}
+
+@deterministic
+@inline
+pub fn dvec3_dist_sq(a: pe_math.DVec3, b: pe_math.DVec3) -> f64 {
+    let d = a.sub(b)
+    d.dot(d)
+}
+
+@deterministic
+@inline
+pub fn dvec3_dist(a: pe_math.DVec3, b: pe_math.DVec3) -> f64 {
+    std.f64.sqrt(dvec3_dist_sq(a, b))
+}
+
+@deterministic
+@inline
+pub fn dvec3_try_normalize(v: pe_math.DVec3) -> Option<pe_math.DVec3> {
+    let rcp = 1.0 / v.length()
+    if std.f64.is_finite(rcp) && rcp > 0.0 {
+        .Some(v.scale(rcp))
+    } else {
+        .None
+    }
+}
+
+@deterministic
+@inline
+pub fn dvec3_max_element(v: pe_math.DVec3) -> f64 {
+    pe_math.f64_max(pe_math.f64_max(v.x, v.y), v.z)
+}
+
+@deterministic
+@inline
+pub fn dvec3_min_element(v: pe_math.DVec3) -> f64 {
+    pe_math.f64_min(pe_math.f64_min(v.x, v.y), v.z)
+}
+
+@deterministic
+@inline
+pub fn dvec3_axis(v: pe_math.DVec3, axis: u64) -> f64 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+@deterministic
+@inline
+pub fn dvec3_with_axis(v: pe_math.DVec3, axis: u64, val: f64) -> pe_math.DVec3 {
+    if axis == 0u64 {
+        pe_math.DVec3 { x: val, y: v.y, z: v.z }
+    } else if axis == 1u64 {
+        pe_math.DVec3 { x: v.x, y: val, z: v.z }
+    } else {
+        pe_math.DVec3 { x: v.x, y: v.y, z: val }
+    }
+}
+
+/// Exact `glam::DVec3::any_orthonormal_vector` (for unit vector `v`).
+@deterministic
+pub fn dvec3_any_orthonormal(v: pe_math.DVec3) -> pe_math.DVec3 {
+    let sign = if v.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + v.z)
+    let b = v.x * v.y * a
+    pe_math.DVec3 { x: b, y: sign + v.y * v.y * a, z: -v.y }
+}
+
+/// Exact `glam::DQuat::from_scaled_axis`.
+@deterministic
+pub fn dquat_from_scaled_axis(v: pe_math.DVec3) -> pe_math.DQuat {
+    let len = v.length()
+    if len == 0.0 {
+        pe_math.DQuat.identity()
+    } else {
+        pe_math.DQuat.from_axis_angle(v.scale(1.0 / len), len)
+    }
+}
+
+@deterministic
+@inline
+pub fn spin(axis: pe_math.DVec3, angle: f64) -> pe_math.DQuat {
+    dquat_from_scaled_axis(axis.scale(angle))
+}
+
+/// Exact `glam::DQuat::from_rotation_arc(from, to)` for unit vectors.
+@deterministic
+pub fn dquat_from_rotation_arc(from: pe_math.DVec3, to: pe_math.DVec3) -> pe_math.DQuat {
+    let one_minus_eps: f64 = 1.0 - 2.0 * 2.220446049250313e-16
+    let dot = from.dot(to)
+    if dot > one_minus_eps {
+        return pe_math.DQuat.identity()
+    }
+    if dot < -one_minus_eps {
+        let ortho = dvec3_any_orthonormal(from)
+        return pe_math.DQuat.from_xyzw(ortho.x, ortho.y, ortho.z, 0.0).normalize()
+    }
+    let c = from.cross(to)
+    pe_math.DQuat.from_xyzw(c.x, c.y, c.z, 1.0 + dot).normalize()
+}
+
+/// Exact `glam::DQuat::from_mat3` (Shepperd's method matching `glam`).
+@deterministic
+pub fn dquat_from_mat3(m: pe_math.DMat3) -> pe_math.DQuat {
+    let m00 = m.x_axis.x; let m01 = m.x_axis.y; let m02 = m.x_axis.z
+    let m10 = m.y_axis.x; let m11 = m.y_axis.y; let m12 = m.y_axis.z
+    let m20 = m.z_axis.x; let m21 = m.z_axis.y; let m22 = m.z_axis.z
+    if m22 <= 0.0 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0 - m22
+        if dif10 <= 0.0 {
+            let four_xsq = omm22 - dif10
+            let inv4x = 0.5 / std.f64.sqrt(four_xsq)
+            pe_math.DQuat {
+                x: four_xsq * inv4x
+                y: (m01 + m10) * inv4x
+                z: (m02 + m20) * inv4x
+                w: (m12 - m21) * inv4x
+            }
+        } else {
+            let four_ysq = omm22 + dif10
+            let inv4y = 0.5 / std.f64.sqrt(four_ysq)
+            pe_math.DQuat {
+                x: (m01 + m10) * inv4y
+                y: four_ysq * inv4y
+                z: (m12 + m21) * inv4y
+                w: (m20 - m02) * inv4y
+            }
+        }
+    } else {
+        let sum10 = m11 + m00
+        let opm22 = 1.0 + m22
+        if sum10 <= 0.0 {
+            let four_zsq = opm22 - sum10
+            let inv4z = 0.5 / std.f64.sqrt(four_zsq)
+            pe_math.DQuat {
+                x: (m02 + m20) * inv4z
+                y: (m12 + m21) * inv4z
+                z: four_zsq * inv4z
+                w: (m01 - m10) * inv4z
+            }
+        } else {
+            let four_wsq = opm22 + sum10
+            let inv4w = 0.5 / std.f64.sqrt(four_wsq)
+            pe_math.DQuat {
+                x: (m12 - m21) * inv4w
+                y: (m20 - m02) * inv4w
+                z: (m01 - m10) * inv4w
+                w: four_wsq * inv4w
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn quat_from_mat3(m: pe_math.Mat3) -> pe_math.Quat {
+    dquat_from_mat3(m.as_dmat3()).normalize().as_quat()
+}
+
+@deterministic
+@inline
+pub fn dquat_from_f32_array(q: [f32; 4]) -> pe_math.DQuat {
+    pe_math.DQuat { x: q[0u64].to_f64(), y: q[1u64].to_f64(), z: q[2u64].to_f64(), w: q[3u64].to_f64() }
+}
+
+@deterministic
+@inline
+pub fn dquat_to_f32_array(q: pe_math.DQuat) -> [f32; 4] {
+    [
+        canonical_f32(q.x.to_f32()),
+        canonical_f32(q.y.to_f32()),
+        canonical_f32(q.z.to_f32()),
+        canonical_f32(q.w.to_f32()),
+    ]
+}
+
+@deterministic
+@inline
+pub fn dmat3_add(a: pe_math.DMat3, b: pe_math.DMat3) -> pe_math.DMat3 {
+    pe_math.DMat3 {
+        x_axis: a.x_axis.add(b.x_axis)
+        y_axis: a.y_axis.add(b.y_axis)
+        z_axis: a.z_axis.add(b.z_axis)
+    }
+}
+
+/// Validates `#RRGGBB` hex color string matching `world::valid_color`.
+pub fn valid_color(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 7u64 || b[0u64] != 35u8 { return false }
+    for i in 1u64..7u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates physics surface identifier matching `world::physics::valid_surface`.
+pub fn valid_surface(s: str) -> bool {
+    pe_plugin.valid_id(s)
+}
+
+/// Formats `u64` as exact 16-char lowercase hex string (`"{v:016x}"`).
+pub fn fmt_u64_hex16(v: u64) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for k in 0u64..16u64 {
+        let shift = (15u64 - k) * 4u64
+        let nib = ((v >> shift) & 0xfu64)
+        out.push_byte(hex[nib])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses 8 leading lowercase/uppercase hex chars into `u32` (for `node_seed`).
+pub fn parse_hex8_u32(s: str) -> u32 {
+    let b: [u8] = s
+    if b.len() < 8u64 { return 1u32 }
+    let acc: u32 = 0u32
+    for i in 0u64..8u64 {
+        let c = b[i]
+        let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+            else { return 1u32 }
+        acc = (acc << 4u32) | d
+    }
+    acc
+}
+
+// ============================================================================
+// Pure-Blood JSON Value Builders, Cloners, Equality & Typed Readers
+// ============================================================================
+
+pub fn jnull() -> std.json.Value { std.json.Value.Null }
+pub fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn ju32(v: u32) -> std.json.Value { std.json.Value.from_u64(v.to_u64()) }
+pub fn ju64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+pub fn ji32(v: i32) -> std.json.Value { std.json.Value.from_i64(v.to_i64()) }
+pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn jf32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f32_shortest(canonical_f32(v))
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jf64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f64_shortest(canonical_f64(v))
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jvec2(v: [f32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf32(v[0u64])); items.push(jf32(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jpoint2(v: [f64; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf64(v[0u64])); items.push(jf64(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf32(v[0u64])); items.push(jf32(v[1u64])); items.push(jf32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec4(v: [f32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(jf32(v[0u64])); items.push(jf32(v[1u64])); items.push(jf32(v[2u64])); items.push(jf32(v[3u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jbounds6(v: [f32; 6]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(6u64)
+    for i in 0u64..6u64 { items.push(jf32(v[i])) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jstr_list(xs: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(jstr(xs[i])) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jf64_list(xs: [f64]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(jf64(xs[i])) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju32_list(xs: [u32]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(ju32(xs[i])) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn ju16_list(xs: [u16]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { items.push(ju32(xs[i].to_u32())) }
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jobj_empty() -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+pub struct JObj {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn JObj.new() -> JObj {
+    JObj { keys: Vec.new<str>(), values: Vec.new<std.json.Value>() }
+}
+
+pub fn JObj.put(mut o: JObj, key: str, move val: std.json.Value) {
+    for i in 0u64..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = move val
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(move val)
+}
+
+pub fn JObj.build(move o: JObj) -> std.json.Value {
+    std.json.Value.Object { keys: move o.keys.items, values: move o.values.items }
+}
+
+pub fn jclone(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value }
+        .Number { value } => std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            std.json.Value.List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                vs.push(jclone(values[i]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+pub fn parse_json_str(s: str) -> std.json.Value fails { PcgError } {
+    std.json.Value.parse(s) catch {
+        std.json.Bad { .. } => fail pcg_err("Invalid JSON")
+    }
+}
+
+pub fn jencode_canonical(v: std.json.Value) -> str {
+    let raw = std.json.encode<std.json.Value>(v)
+    pe_codec.canonicalize_json(raw) catch {
+        std.json.Bad { .. } => raw
+    }
+}
+
+pub fn jfingerprint(v: std.json.Value) -> str {
+    pe_codec.digest_str(jencode_canonical(v))
+}
+
+pub fn jeq(a: std.json.Value, b: std.json.Value) -> bool {
+    jencode_canonical(a) == jencode_canonical(b)
+}
+
+pub fn jget(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let found: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found = i.to_i64() }
+            }
+            if found >= 0i64 { .Some(jclone(values[found.to_u64()])) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn jset(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let ks = Vec.with_capacity<str>(n + 1u64)
+            let vs = Vec.with_capacity<std.json.Value>(n + 1u64)
+            let replaced = false
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                if keys[i] == key && !replaced {
+                    vs.push(jclone(val))
+                    replaced = true
+                } else {
+                    vs.push(jclone(values[i]))
+                }
+            }
+            if !replaced {
+                ks.push(key.clone())
+                vs.push(move val)
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+        _ => {
+            let o = JObj.new()
+            o.put(key, move val)
+            o.build()
+        }
+    }
+}
+
+pub fn jremove(obj: std.json.Value, key: str) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                if keys[i] != key {
+                    ks.push(keys[i].clone())
+                    vs.push(jclone(values[i]))
+                }
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+        _ => jclone(obj)
+    }
+}
+
+pub fn jhas(obj: std.json.Value, key: str) -> bool {
+    jget(obj, key) is .Some(_)
+}
+
+pub fn j_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn j_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn j_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let parsed = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+            .Some(parsed)
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_f32(v: std.json.Value) -> Option<f32> {
+    match j_as_f64(v) {
+        .Some(x) => .Some(x.to_f32())
+        .None => .None
+    }
+}
+
+pub fn j_as_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let p_int = std.num.parse_i64(value.text) catch {
+                std.Malformed | std.Overflow => {
+                    let f = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+                    if std.f64.is_finite(f) && std.f64.floor(f) == f && f >= -9007199254740991.0 && f <= 9007199254740991.0 {
+                        return .Some(f.to_i64())
+                    }
+                    return .None
+                }
+            }
+            .Some(p_int)
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_u64(v: std.json.Value) -> Option<u64> {
+    match j_as_i64(v) {
+        .Some(x) => if x >= 0i64 { .Some(x.to_u64()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn jget_str(obj: std.json.Value, key: str) -> Option<str> {
+    match jget(obj, key) { .Some(v) => j_as_str(v), .None => .None }
+}
+
+pub fn jget_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match jget(obj, key) { .Some(v) => j_as_bool(v), .None => .None }
+}
+
+pub fn jget_flag(obj: std.json.Value, key: str) -> bool {
+    jget_bool(obj, key) ?? false
+}
+
+pub fn jget_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    match jget(obj, key) { .Some(v) => j_as_f64(v), .None => .None }
+}
+
+pub fn jget_f32(obj: std.json.Value, key: str) -> Option<f32> {
+    match jget(obj, key) { .Some(v) => j_as_f32(v), .None => .None }
+}
+
+pub fn jget_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match jget(obj, key) { .Some(v) => j_as_i64(v), .None => .None }
+}
+
+pub fn jget_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match jget(obj, key) { .Some(v) => j_as_u64(v), .None => .None }
+}
+
+pub fn j_as_vec2_f32(v: std.json.Value) -> Option<[f32; 2]> {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { return .None }
+            let .Some(a) = j_as_f32(items[0u64]) else { return .None }
+            let .Some(b) = j_as_f32(items[1u64]) else { return .None }
+            .Some([a, b])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_point2(v: std.json.Value) -> Option<[f64; 2]> {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { return .None }
+            let .Some(a) = j_as_f64(items[0u64]) else { return .None }
+            let .Some(b) = j_as_f64(items[1u64]) else { return .None }
+            .Some([a, b])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_vec3_f32(v: std.json.Value) -> Option<[f32; 3]> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { return .None }
+            let .Some(a) = j_as_f32(items[0u64]) else { return .None }
+            let .Some(b) = j_as_f32(items[1u64]) else { return .None }
+            let .Some(c) = j_as_f32(items[2u64]) else { return .None }
+            .Some([a, b, c])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_vec4_f32(v: std.json.Value) -> Option<[f32; 4]> {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { return .None }
+            let .Some(a) = j_as_f32(items[0u64]) else { return .None }
+            let .Some(b) = j_as_f32(items[1u64]) else { return .None }
+            let .Some(c) = j_as_f32(items[2u64]) else { return .None }
+            let .Some(d) = j_as_f32(items[3u64]) else { return .None }
+            .Some([a, b, c, d])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_vec4_f64(v: std.json.Value) -> Option<[f64; 4]> {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { return .None }
+            let .Some(a) = j_as_f64(items[0u64]) else { return .None }
+            let .Some(b) = j_as_f64(items[1u64]) else { return .None }
+            let .Some(c) = j_as_f64(items[2u64]) else { return .None }
+            let .Some(d) = j_as_f64(items[3u64]) else { return .None }
+            .Some([a, b, c, d])
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_bounds6(v: std.json.Value) -> Option<[f32; 6]> {
+    match v {
+        .List { items } => {
+            if items.len() != 6u64 { return .None }
+            let out: [f32; 6] = [0.0f32; 6]
+            for i in 0u64..6u64 {
+                let .Some(x) = j_as_f32(items[i]) else { return .None }
+                out[i] = x
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_str_vec(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(s) = j_as_str(items[i]) else { return .None }
+                out.push(move s)
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_f64_vec(v: std.json.Value) -> Option<Vec<f64>> {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<f64>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(x) = j_as_f64(items[i]) else { return .None }
+                out.push(x)
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_f32_vec(v: std.json.Value) -> Option<Vec<f32>> {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<f32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(x) = j_as_f32(items[i]) else { return .None }
+                out.push(x)
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_u32_vec(v: std.json.Value) -> Option<Vec<u32>> {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<u32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(x) = j_as_u64(items[i]) else { return .None }
+                out.push(x.to_u32())
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// Checks that an object contains only allowed field names (`#[serde(deny_unknown_fields)]`).
+pub fn jcheck_fields(obj: std.json.Value, allowed: [str], ctx: str) fails { PcgError } {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok = false
+                for j in 0u64..allowed.len() {
+                    if allowed[j] == k { ok = true; break }
+                }
+                if !ok {
+                    fail pcg_err("$ctx: unknown field $k")
+                }
+            }
+        }
+        _ => fail pcg_err("$ctx: expected JSON object")
+    }
+}

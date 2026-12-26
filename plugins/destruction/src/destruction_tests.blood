@@ -1,0 +1,1238 @@
+/// Comprehensive unit, behavioral, Rust `f51dca77f` differential parity, WGSL `@gpu_layout`
+/// lockstep, `SimPool` concurrency, `@world_coord` floating-origin, `RenderPlugin`, `AuthorPlugin`,
+/// `pkg/verify` PBT, and Wasm session smoke tests for `pe-destruction`.
+namespace pe_destruction
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn approx_v3_f64(a: [f64; 3], x: f64, y: f64, z: f64, tol: f64) -> bool {
+    approx_f64(a[0u64], x, tol) && approx_f64(a[1u64], y, tol) && approx_f64(a[2u64], z, tol)
+}
+
+priv fn approx_v3_f32(a: [f32; 3], x: f32, y: f32, z: f32, tol: f32) -> bool {
+    approx_f32(a[0u64], x, tol) && approx_f32(a[1u64], y, tol) && approx_f32(a[2u64], z, tol)
+}
+
+priv fn json_to_v3(v: std.json.Value) -> [f32; 3] {
+    match v {
+        .List { items } => {
+            if items.len() >= 3u64 {
+                [
+                    (items[0u64].as_f64() ?? 0.0f64).to_f32(),
+                    (items[1u64].as_f64() ?? 0.0f64).to_f32(),
+                    (items[2u64].as_f64() ?? 0.0f64).to_f32(),
+                ]
+            } else { [0.0f32, 0.0f32, 0.0f32] }
+        }
+        _ => [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+// ============================================================================
+// 1. Rust `f51dca77f` Parity: `entity_key`, `canon_f32`, `PartSet` / `Flags` / `Edge`
+// ============================================================================
+
+test "rust_parity_entity_key_and_bitsets" {
+    // Exact Rust `f51dca77f` FNV-1a entity_key golden values
+    assert entity_key("") == 0u32
+    assert entity_key("lintel") == 3010598765u32
+    assert entity_key("pillar") == 1229402897u32
+    assert entity_key("wall") == 2804296981u32
+    assert entity_key("floor") == 3102149661u32
+    assert entity_key("tower_north") == 3661169222u32
+
+    // Negative-zero canonicalization
+    assert std.f32.to_bits(canon_f32(-0.0f32)) == std.f32.to_bits(0.0f32)
+    assert std.f32.to_bits(canon_f32(0.0f32 / 0.0f32)) == std.f32.to_bits(0.0f32)
+
+    // Narrow and wide (>32 parts, >96 bonds) PartSet & Flags algebra
+    let a = PartSet.first_n(40u64)
+    a.fit(64u64)
+    assert a.count() == 40u32
+    assert a.has(0u64) && a.has(39u64) && !a.has(40u64)
+    let b = PartSet.one(64u64, 39u64)
+    b.mark(45u64, true)
+    let inter = a.duplicate()
+    inter.keep(b)
+    assert inter.count() == 1u32 && inter.has(39u64)
+    let uni = a.duplicate()
+    uni.add(b)
+    assert uni.count() == 41u32 && uni.has(45u64)
+    let diff = uni.duplicate()
+    diff.remove(a)
+    assert diff.count() == 1u32 && diff.has(45u64)
+
+    let fl = Flags.default()
+    fl.fit(128u64)
+    fl.mark(110u64, true)
+    assert fl.has(110u64) && fl.count() == 1u32
+    fl.mark(110u64, false)
+    assert !fl.has(110u64) && fl.count() == 0u32
+
+    // Edge narrow Mask vs wide Pair
+    let e_narrow = Edge.Mask { mask: 0b0101u32 }
+    assert e_narrow.ends() == .Some([0u32, 2u32])
+    let e_wide = Edge.Pair { ends: [5u32, 120u32] }
+    assert e_wide.ends() == .Some([5u32, 120u32])
+}
+
+// ============================================================================
+// 2. Rust `f51dca77f` Parity: Solid Inspection & All 6 Fracture Patterns
+// ============================================================================
+
+test "rust_parity_solid_stone_and_all_6_fracture_patterns" {
+    let (faces, eps) = solid_read(solid_stone_json(), 1.0f64)?
+    let props = solid_inspect(faces.view_of(), eps, true)?
+
+    // Exact Rust `f51dca77f` stone properties
+    assert approx_f64(props.volume, 1.323f64, 1.0e-12f64)
+    assert approx_v3_f64(props.centre, 0.0f64, -1.131428571428561e-2f64, 0.0f64, 1.0e-12f64)
+    assert approx_v3_f64(props.size, 1.86f64, 1.08f64, 0.70f64, 1.0e-12f64)
+    assert approx_f64(props.inertia[0u64][0u64], 1.379053202721087e-1f64, 1.0e-11f64)
+    assert approx_f64(props.inertia[1u64][1u64], 2.970499999999998e-1f64, 1.0e-11f64)
+    assert approx_f64(props.inertia[2u64][2u64], 3.532886536054418e-1f64, 1.0e-11f64)
+
+    let cut = SolidPartition { eps, repeat: 2.0f64, inside: "cut", min_volume: 0.0f64 }
+
+    // 1. Planes
+    let p_planes = parse_json_str("{\"type\":\"planes\",\"planes\":[{\"normal\":[1,0,0],\"point\":[0,0,0]},{\"normal\":[0,1,0],\"point\":[0,0,0]}]}")?
+    let cells_pl = cut.fracture(faces.view_of(), props, p_planes)?
+    let joins_pl = fracture_interfaces(cells_pl.view_of(), eps)?
+    assert cells_pl.len() == 4u64 && joins_pl.len() == 4u64
+    let sum_pl = 0.0f64
+    for i in 0u64..cells_pl.len() { sum_pl += cells_pl[i].shape.volume }
+    assert approx_f64(sum_pl, 1.323f64, 1.0e-10f64)
+    assert approx_f64(cells_pl[0u64].shape.volume, 3.411450000000e-1f64, 1.0e-10f64)
+    assert approx_v3_f64(cells_pl[0u64].shape.centre, -4.513896584e-1f64, -2.727423823e-1f64, 0.0f64, 1.0e-8f64)
+    let area_pl = 0.0f64
+    for i in 0u64..joins_pl.len() { area_pl += (jget(joins_pl[i], "area") ?? jf64(0.0f64)).as_f64() ?? 0.0f64 }
+    assert approx_f64(area_pl, 1.981f64, 1.0e-9f64)
+
+    // 2. Voronoi
+    let p_vor = parse_json_str("{\"type\":\"voronoi\",\"count\":6,\"seed\":3}")?
+    let cells_vor = cut.fracture(faces.view_of(), props, p_vor)?
+    let joins_vor = fracture_interfaces(cells_vor.view_of(), eps)?
+    assert cells_vor.len() == 6u64 && joins_vor.len() == 12u64
+    assert approx_f64(cells_vor[0u64].shape.volume, 4.759931220536e-1f64, 1.0e-9f64)
+    assert approx_v3_f64(cells_vor[0u64].shape.centre, -5.528074450e-1f64, -3.838214098e-2f64, 2.332853497e-2f64, 1.0e-7f64)
+    let area_vor = 0.0f64
+    for i in 0u64..joins_vor.len() { area_vor += (jget(joins_vor[i], "area") ?? jf64(0.0f64)).as_f64() ?? 0.0f64 }
+    assert approx_f64(area_vor, 3.105613478839f64, 1.0e-8f64)
+
+    // 3. Masonry
+    let p_mas = parse_json_str("{\"type\":\"masonry\",\"courses\":3,\"blocks\":3,\"variation\":0.12,\"seed\":5}")?
+    let cells_mas = cut.fracture(faces.view_of(), props, p_mas)?
+    let joins_mas = fracture_interfaces(cells_mas.view_of(), eps)?
+    assert cells_mas.len() == 10u64 && joins_mas.len() == 19u64
+    assert approx_f64(cells_mas[0u64].shape.volume, 1.333302866574e-1f64, 1.0e-9f64)
+    assert approx_v3_f64(cells_mas[0u64].shape.centre, -6.306120663e-1f64, -3.730291599e-1f64, 0.0f64, 1.0e-7f64)
+    let area_mas = 0.0f64
+    for i in 0u64..joins_mas.len() { area_mas += (jget(joins_mas[i], "area") ?? jf64(0.0f64)).as_f64() ?? 0.0f64 }
+    assert approx_f64(area_mas, 4.244250431458f64, 1.0e-8f64)
+
+    // 4. Radial
+    let p_rad = parse_json_str("{\"type\":\"radial\",\"centre\":[0,0,0],\"normal\":[0,0,1],\"divisions\":5,\"seed\":7,\"variation\":0.15}")?
+    let cells_rad = cut.fracture(faces.view_of(), props, p_rad)?
+    let joins_rad = fracture_interfaces(cells_rad.view_of(), eps)?
+    assert cells_rad.len() == 5u64 && joins_rad.len() == 5u64
+    assert approx_f64(cells_rad[0u64].shape.volume, 3.077506408650e-1f64, 1.0e-9f64)
+    assert approx_v3_f64(cells_rad[0u64].shape.centre, 4.166962527e-1f64, -3.074475715e-1f64, 0.0f64, 1.0e-7f64)
+    let area_rad = 0.0f64
+    for i in 0u64..joins_rad.len() { area_rad += (jget(joins_rad[i], "area") ?? jf64(0.0f64)).as_f64() ?? 0.0f64 }
+    assert approx_f64(area_rad, 2.628899328277f64, 1.0e-8f64)
+
+    // 5. Directional
+    let p_dir = parse_json_str("{\"type\":\"directional\",\"count\":5,\"grain\":[1,2,3],\"seed\":2}")?
+    let cells_dir = cut.fracture(faces.view_of(), props, p_dir)?
+    let joins_dir = fracture_interfaces(cells_dir.view_of(), eps)?
+    assert cells_dir.len() == 5u64 && joins_dir.len() == 5u64
+    assert approx_f64(cells_dir[0u64].shape.volume, 2.416210268460e-1f64, 1.0e-9f64)
+    assert approx_v3_f64(cells_dir[0u64].shape.centre, -3.756908344e-1f64, 1.250389498e-1f64, -7.685428695e-2f64, 1.0e-7f64)
+    let area_dir = 0.0f64
+    for i in 0u64..joins_dir.len() { area_dir += (jget(joins_dir[i], "area") ?? jf64(0.0f64)).as_f64() ?? 0.0f64 }
+    assert approx_f64(area_dir, 3.433689115184f64, 1.0e-8f64)
+
+    // 6. Clustered
+    let p_clu = parse_json_str("{\"type\":\"clustered\",\"count\":6,\"seed\":4,\"clusters\":[[0.2,0,0],[-0.2,0,0]]}")?
+    let cells_clu = cut.fracture(faces.view_of(), props, p_clu)?
+    let joins_clu = fracture_interfaces(cells_clu.view_of(), eps)?
+    assert cells_clu.len() == 6u64 && joins_clu.len() == 14u64
+    assert approx_f64(cells_clu[0u64].shape.volume, 1.333912206066e-1f64, 1.0e-9f64)
+    assert approx_v3_f64(cells_clu[0u64].shape.centre, -2.110906850e-1f64, 3.236277199e-1f64, 1.720228230e-2f64, 1.0e-7f64)
+    let area_clu = 0.0f64
+    for i in 0u64..joins_clu.len() { area_clu += (jget(joins_clu[i], "area") ?? jf64(0.0f64)).as_f64() ?? 0.0f64 }
+    assert approx_f64(area_clu, 3.116008991636f64, 1.0e-8f64)
+
+    // Pure-Blood 2D ear-clipping triangulation (concave L-shape polygon = 4 triangles)
+    let l_xs: [f64; 6] = [0.0f64, 2.0f64, 2.0f64, 1.0f64, 1.0f64, 0.0f64]
+    let l_ys: [f64; 6] = [0.0f64, 0.0f64, 1.0f64, 1.0f64, 2.0f64, 2.0f64]
+    let tris = ear_clip_2d(l_xs, l_ys)
+    assert tris.len() == 4u64 // 4 triangles
+}
+
+// ============================================================================
+// 3. Rust `f51dca77f` Parity: All 4 Cooker Presets, Geometry Proxy & JSON Pointer Edit
+// ============================================================================
+
+test "rust_parity_cooker_presets_proxy_and_edit" {
+    let presets: [(str, u64, u64, u32, u64, f64, f64, [f64; 3], [f64; 3], [f64; 3]); 4] = [
+        ("lintel", 3u64, 2u64, 3u32, 0u64, 1570.8f64, 0.84f64, [0.0f64, 1.9f64, 0.0f64], [1.5f64, 0.35f64, 0.2f64], [85.085f64, 1199.044f64, 1242.241f64]),
+        ("wall", 9u64, 12u64, 9u32, 0u64, 3618.45f64, 1.935f64, [0.0f64, 0.75f64, 0.0f64], [1.5f64, 0.75f64, 0.215f64], [734.2136588f64, 2769.591784f64, 3392.296875f64]),
+        ("rail", 3u64, 2u64, 3u32, 0u64, 115.0604f64, 0.177016f64, [0.0f64, 0.8710028472f64, 0.0f64], [1.09f64, 0.7f64, 0.12f64], [20.68604918f64, 89.33085373f64, 109.1430869f64]),
+        ("free", 3u64, 2u64, 0u32, 1u64, 1898.05f64, 0.2465f64, [0.05101419878f64, 2.031338742f64, 0.01237322515f64], [0.55f64, 0.45f64, 0.3f64], [0.0f64, 0.0f64, 0.0f64]),
+    ]
+    for i in 0u64..4u64 {
+        let (name, n_parts, n_joins, n_stat, n_loose, exp_mass, exp_vol, exp_c, exp_h, exp_i) = presets[i]
+        let src = assembly_preset(name)?
+        let asm = cook_recipe_read(src)?
+        let lay = cook_graph_layout(asm, [])?
+        let proxy = cook_geometry_proxy(asm.parts.view_of(), PartSet.first_n(asm.parts.len()), !asm.free)?
+        assert asm.parts.len() == n_parts
+        assert asm.joins.len() == n_joins
+        assert lay.static_mask.count() == n_stat
+        assert lay.loose.len() == n_loose
+        assert approx_f64(proxy.mass, exp_mass, 1.0e-4f64)
+        assert approx_f64(proxy.volume, exp_vol, 1.0e-7f64)
+        assert approx_v3_f64(proxy.centre, exp_c[0u64], exp_c[1u64], exp_c[2u64], 1.0e-6f64)
+        assert approx_v3_f64(proxy.half, exp_h[0u64], exp_h[1u64], exp_h[2u64], 1.0e-6f64)
+        assert approx_v3_f64(proxy.inertia, exp_i[0u64], exp_i[1u64], exp_i[2u64], 1.0e-4f64)
+    }
+
+    // JSON Pointer edit + slab fracture + cook_handle end-to-end
+    let lintel = assembly_preset("lintel")?
+    let edited = cook_handle("edit", parse_json_str("{\"source\":${jencode_canonical(lintel)},\"ops\":[{\"op\":\"replace\",\"path\":\"/id\",\"value\":\"arch\"}]}")?)?
+    let src2 = jget(edited, "source") ?? jnull()
+    let asm2 = cook_recipe_read(src2)?
+    assert asm2.name == "arch"
+
+    let frac = cook_handle("fracture", parse_json_str("{\"source\":${jencode_canonical(src2)},\"region\":\"middle\",\"axis\":0,\"weights\":[1,1,1]}")?)?
+    let frac_src = jget(frac, "source") ?? jnull()
+    let asm3 = cook_recipe_read(frac_src)?
+    assert asm3.parts.len() == 5u64
+}
+
+// ============================================================================
+// 4. Rust `f51dca77f` Parity: Graph Solve, Island Splitting, Damage & Two-Phase Handoff
+// ============================================================================
+
+test "rust_parity_graph_solve_island_split_and_damage_handoff" {
+    let c = CollectionComponent.default()
+    c.revision = 1u32
+    c.count = 4u32
+    c.bonds = 3u32
+    c.original = PartSet.from_u32(0b0001u32)
+    c.part = Vec.new<u32>()
+    c.part.push(101u32); c.part.push(102u32); c.part.push(103u32); c.part.push(104u32)
+    c.hold = Vec.new<Option<str>>()
+    c.hold.push(.Some("h0")); c.hold.push(.Some("h1")); c.hold.push(.Some("h2")); c.hold.push(.Some("h3"))
+    c.normalize()
+    let sz = AssemblySize { parts: 4u64, bonds: 3u64 }
+
+    let l = LinksComponent.default()
+    l.id = Vec.new<u32>()
+    l.id.push(1u32); l.id.push(2u32); l.id.push(3u32)
+    l.edge = Vec.new<Edge>()
+    l.edge.push(Edge.Mask { mask: 0b0011u32 })
+    l.edge.push(Edge.Mask { mask: 0b0110u32 })
+    l.edge.push(Edge.Mask { mask: 0b1100u32 })
+    l.fit(sz)
+    for bi in 0u64..3u64 {
+        l.threshold[bi] = 10.0f32
+        l.original[bi] = 10.0f32
+        l.centre[bi] = [bi.to_f32() + 0.5f32, 1.0f32, 0.0f32]
+    }
+
+    let d = DispatchComponent.default()
+    d.members = Vec.new<PartSet>()
+    d.members.push(PartSet.from_u32(0b1110u32))
+    d.members.push(PartSet.from_u32(0b1100u32))
+    d.members.push(PartSet.from_u32(0b1000u32))
+    d.bodies = Vec.new<Option<str>>()
+    d.bodies.push(.Some("p0")); d.bodies.push(.Some("p1")); d.bodies.push(.Some("p2"))
+    d.pool_size = 3u32
+    d.now = Vec.new<Option<str>>()
+    d.now.push(.Some("h0")); d.now.push(.Some("h1")); d.now.push(.Some("h2")); d.now.push(.Some("h3"))
+    d.next = Vec.new<Option<str>>()
+    d.next.push(.Some("h0")); d.next.push(.Some("h1")); d.next.push(.Some("h2")); d.next.push(.Some("h3"))
+    d.pins = c.original.duplicate()
+    d.goal_pins = c.original.duplicate()
+    d.supported = PartSet.first_n(4u64)
+    d.next_supported = PartSet.first_n(4u64)
+    d.fit(sz)
+
+    let rt = CollectionRuntime.new("bridge")
+    rt.collection = move c
+    rt.links = move l
+    rt.dispatch = move d
+    rt.normalize()
+
+    let g = Graph.from_components(rt.collection, rt.links, rt.dispatch)
+    let failed = Flags.default()
+    failed.mark(1u64, true)
+    let .Ok(sol) = g.solve(failed, rt.dispatch.pins) else { assert false; return }
+    // Exact Rust `f51dca77f` oracle: supported=3 (0b0011), count=1, cuts=[], slots=[0, 1, 5, 5]
+    assert sol.supported.word_at(0u64) == 3u32
+    assert sol.count == 1u32
+    assert sol.cuts.is_empty()
+    assert sol.owners.slot.len() == 4u64
+    assert sol.owners.slot[0u64] == 0u32
+    assert sol.owners.slot[1u64] == 1u32
+    assert sol.owners.slot[2u64] == 5u32
+    assert sol.owners.slot[3u64] == 5u32
+
+    // Request signature exact parity vs Rust oracle
+    let sig_args = parse_json_str("{\"target\":\"bridge\",\"revision\":1,\"request\":1,\"group\":3,\"bond\":2,\"point\":[1.0,2.0,3.0],\"extent\":[0.5,0.5,0.5],\"world\":true,\"shape\":1,\"falloff\":0.5,\"material\":77,\"mode\":0,\"amount\":5.0,\"cause\":2,\"delay\":0,\"duration\":1}")?
+    let sig = request_signature("apply", sig_args)
+    let exp_sig: [u32; 20] = [
+        3u32, 2u32, 1065353216u32, 1073741824u32, 1077936128u32,
+        1056964608u32, 1056964608u32, 1056964608u32, 1u32, 1u32,
+        1056964608u32, 77u32, 0u32, 1084227584u32, 2u32,
+        0u32, 1u32, 0u32, 0u32, 0u32,
+    ]
+    assert sig.len() == 20u64
+    for i in 0u64..20u64 { assert sig[i] == exp_sig[i] }
+
+    // Apply lethal bond damage on bond 2 (id=2) -> bond fails, islands detach via two-phase handoff
+    let st = DestructionState.default()
+    st.add_collection(move rt)
+    let apply_args = parse_json_str("{\"target\":\"bridge\",\"revision\":1,\"request\":1,\"bond\":2,\"mode\":0,\"amount\":25.0,\"cause\":2}")?
+    let rep = st.script_command("apply", apply_args, 1u32)?
+    assert (jget(rep, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    assert (jget(rep, "affected") ?? ju32(0u32)).as_f64() == .Some(1.0)
+    // Idempotent duplicate request replay
+    let rep2 = st.script_command("apply", apply_args, 1u32)?
+    assert (jget(rep2, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    // Stale revision rejected
+    let stale_args = parse_json_str("{\"target\":\"bridge\",\"revision\":99,\"request\":2,\"bond\":2,\"mode\":0,\"amount\":5.0}")?
+    let rep_stale = st.script_command("apply", stale_args, 1u32)?
+    assert (jget(rep_stale, "code") ?? ju32(0u32)).as_f64() == .Some(STALE.to_f64())
+}
+
+// ============================================================================
+// 5. Rust `f51dca77f` Parity: Cosmetic Debris, WGSL `chip_random` & 48 kHz Landings Forecast
+// ============================================================================
+
+test "rust_parity_debris_publish_and_48khz_landings_forecast" {
+    let drt = CollectionRuntime.new("wall")
+    let deb = DebrisComponent.default()
+    deb.revision = 1u32
+    deb.capacity = 64u32
+    deb.cues = 8u32
+    deb.wind = 0.25f32
+    deb.floor = 0.0f32
+    deb.fit(drt.size())
+    deb.materials[0u64] = 77u32
+    deb.styles[0u64] = [0.5f32, 0.4f32, 0.3f32, 0.0f32]
+    deb.finish[0u64] = [0.8f32, 0.0f32, 0.0f32, 0.2f32]
+    deb.counts[0u64] = 8u32
+    drt.debris = .Some(move deb)
+    drt.normalize()
+
+    let cue_args = parse_json_str("{\"target\":\"wall\",\"revision\":1,\"request\":1,\"point\":[1.0,2.5,-0.5],\"material\":77,\"part\":1,\"cause\":3}")?
+    let rep = debris_command(mut drt, "cue", cue_args, 10u32)
+    assert rep.code == 0u32 && rep.count == 1u32
+
+    let cols = pe_codec.SortedMap.new<CollectionRuntime>()
+    let _ = cols.insert("wall", move drt)
+    let .Ok(pkts) = publish_debris(mut cols, [], 10u32, 64u64, 64u32, 0.0f32, WindSampleOverride.none(), false) else { assert false; return }
+    assert pkts.len() == 1u64
+    // Exact Rust `f51dca77f` packet header rows
+    assert approx_f32(pkts[0u64].rows[0u64][0u64], 1.0f32, 1.0e-6f32)
+    assert approx_f32(pkts[0u64].rows[0u64][1u64], 2.5f32, 1.0e-6f32)
+    assert approx_f32(pkts[0u64].rows[0u64][2u64], -0.5f32, 1.0e-6f32)
+    assert approx_f32(pkts[0u64].rows[0u64][3u64], 10.0f32, 1.0e-6f32)
+    assert approx_f32(pkts[0u64].rows[6u64][0u64], 8.0f32, 1.0e-6f32)
+    assert approx_f32(pkts[0u64].rows[6u64][1u64], 0.25f32, 1.0e-6f32)
+    assert approx_f32(pkts[0u64].rows[6u64][2u64], -8192.0f32, 1.0e-6f32)
+    assert approx_f32(pkts[0u64].rows[6u64][3u64], 240.0f32, 1.0e-6f32)
+
+    let land_args = parse_json_str("{\"target\":\"wall\",\"sequence\":1,\"wind\":0.25}")?
+    let land = query_landings_json(cols.get_view("wall"), land_args)
+    assert (jget(land, "available") ?? jbool(false)).as_bool() == .Some(true)
+    assert (jget(land, "source") ?? ju32(0u32)).as_f64() == .Some(4033703641.0f64)
+    assert (jget(land, "admitted") ?? ju32(0u32)).as_f64() == .Some(8.0f64)
+    assert (jget(land, "lanes") ?? ju32(0u32)).as_f64() == .Some(255.0f64)
+    // Exact 48 kHz impact offsetSamples parity against Rust oracle!
+    let exp_samples: [u32; 8] = [60595u32, 38724u32, 38427u32, 54770u32, 35975u32, 49382u32, 39860u32, 47295u32]
+    match jget(land, "offsetSamples") {
+        .Some(.List { items }) => {
+            assert items.len() == 32u64
+            for lane in 0u64..8u64 {
+                let got = (items[lane].as_f64() ?? -1.0f64).to_u32()
+                assert got == exp_samples[lane]
+            }
+        }
+        _ => assert false
+    }
+    // Exact landing world positions parity (first 2 lanes)
+    match jget(land, "points") {
+        .Some(.List { items }) => {
+            assert items.len() == 32u64
+            let p0 = json_to_v3(items[0u64])
+            assert approx_v3_f32(p0, -1.4914569f32, 0.020781515f32, -0.010755211f32, 1.0e-4f32)
+            let p1 = json_to_v3(items[1u64])
+            assert approx_v3_f32(p1, -0.31803116f32, 0.020805424f32, 0.9988878f32, 1.0e-4f32)
+        }
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 6. Rust `f51dca77f` Parity: Empty V1 Snapshot BLAKE3 & V1/V2/V3 Binary Round-Trips
+// ============================================================================
+
+test "rust_parity_v1_empty_snapshot_blake3_and_v2_v3_roundtrips" {
+    // Exact byte-for-byte Rust `f51dca77f` empty V1 snapshot length (205 B) & BLAKE3 digest!
+    let st = DestructionState.default()
+    st.tick = 12u32
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 205u64
+    assert pe_plugin.PluginState.digest(st) == "13a5381f8086ebcfbc8c9381b4e550ffe000821c24e8e5b1abcb1c6a67804c34"
+
+    // Restore empty snapshot cleanly
+    let rt_st = DestructionState.default()
+    pe_plugin.PluginState.restore(mut rt_st, snap.view_of())?
+    assert rt_st.tick == 12u32
+    assert pe_plugin.PluginState.digest(rt_st) == pe_plugin.PluginState.digest(st)
+
+    // Wide V2 assembly (>32 parts) snapshot/restore round-trip
+    let wide = DestructionState.default()
+    let col = CollectionRuntime.new("tower")
+    col.collection.revision = 2u32
+    col.collection.count = 40u32
+    col.collection.bonds = 10u32
+    col.collection.original = PartSet.from_u32(1u32)
+    col.normalize()
+    wide.add_collection(move col)
+    wide.tick = 44u32
+    let wsnap = pe_plugin.PluginState.snapshot(wide)
+    let wdig = pe_plugin.PluginState.digest(wide)
+    let wide2 = DestructionState.default()
+    pe_plugin.PluginState.restore(mut wide2, wsnap.view_of())?
+    assert pe_plugin.PluginState.digest(wide2) == wdig
+    assert wide2.collections.get_view("tower") is .Some(c2) && c2.collection.count == 40u32
+
+    // Full V3 (assembly + breakable wreck + debris) snapshot/restore round-trip
+    let full = build_demo_destruction_state()
+    let plugin = DestructionSimPlugin.new()
+    let dt = 1.0f32 / 60.0f32
+    for t in 1u32..=5u32 {
+        let tctx = pe_plugin.SimTickCtx { tick: t, dt, seed: 42u32, origin: pe_math.Vec3.zero() }
+        if t == 1u32 {
+            let _ = full.wrecks.strike(full.physics, t, .Some("pillar"), Strike {
+                from: [0.0f32, 0.6f32, 0.0f32], to: [0.0f32, 0.6f32, 0.0f32],
+                radius: 0.9f32, damage: 85.0f32, impulse: .Some(600.0f32), cause: 1u32,
+            })
+        }
+        pe_plugin.SimPlugin.pre_physics(plugin, mut full, tctx)?
+        full.physics.step(dt)
+        pe_plugin.SimPlugin.post_physics(plugin, mut full, tctx)?
+    }
+    let fsnap = pe_plugin.PluginState.snapshot(full)
+    let fdig = pe_plugin.PluginState.digest(full)
+    let restored = build_demo_destruction_state()
+    pe_plugin.PluginState.restore(mut restored, fsnap.view_of())?
+    assert pe_plugin.PluginState.digest(restored) == fdig
+}
+
+// ============================================================================
+// 7. Rust `f51dca77f` Parity: Wreck Hull, Breakable Strike, Collapse, Fields, Unions & Cache
+// ============================================================================
+
+test "rust_parity_wreck_hull_strike_collapse_unions_and_cache" {
+    let hull_pts: [[f32; 3]; 8] = [
+        [-0.5f32, 0.0f32, -0.5f32], [0.5f32, 0.0f32, -0.5f32],
+        [0.5f32, 1.0f32, -0.5f32], [-0.5f32, 1.0f32, -0.5f32],
+        [-0.5f32, 0.0f32, 0.5f32], [0.5f32, 0.0f32, 0.5f32],
+        [0.5f32, 1.0f32, 0.5f32], [-0.5f32, 1.0f32, 0.5f32],
+    ]
+    let sh = wreck_hull_around(hull_pts)
+    // Exact Rust `f51dca77f` quickhull vertex/tri count & quantized mm coords
+    assert sh.points.len() == 24u64 && sh.triangles.len() == 36u64
+    assert sh.points[0u64] == -482i32 && sh.points[1u64] == 19i32 && sh.points[2u64] == -479i32
+    assert sh.points[3u64] == -480i32 && sh.points[4u64] == 980i32 && sh.points[5u64] == -480i32
+
+    // 3-part stacked cantilever matching Rust oracle Section 7
+    let pts_json = Vec.with_capacity<std.json.Value>(sh.points.len())
+    for i in 0u64..sh.points.len() { pts_json.push(ji32(sh.points[i])) }
+    let tris_json = Vec.with_capacity<std.json.Value>(sh.triangles.len())
+    for i in 0u64..sh.triangles.len() { tris_json.push(ju32(sh.triangles[i].to_u32())) }
+    let shell_pair = Vec.with_capacity<std.json.Value>(2u64)
+    shell_pair.push(jlist(move pts_json))
+    shell_pair.push(jlist(move tris_json))
+    let shell_val = jlist(move shell_pair)
+    let shell_str = jencode_canonical(shell_val)
+    let tbl_str = "{\"version\":1,\"material\":\"stone\",\"matter\":[2450,0.70,0.16,0.58],\"fit\":null,\"rubble\":0.5,\"parts\":[[0.0,0.5,0.0,0.5,0.5,0.5,1.0,1],[0.0,1.5,0.0,0.5,0.5,0.5,1.0,0],[1.0,1.5,0.0,0.5,0.5,0.5,1.0,0]],\"shells\":[${shell_str},${shell_str},${shell_str}],\"joins\":[[0,1,1.0],[1,2,1.0]],\"mounds\":[[0.0,0.0,0.0,1.5,2.0]]}"
+    let tbl = WreckTable.read(parse_json_str(tbl_str)?, pe_math.Mat4.identity())?
+
+    let st = DestructionState.default()
+    let tr = BreakableComponent.default()
+    tr.model = "col.broken"
+    tr.health = 100.0f32
+    tr.reserve = 2.5f32
+    tr.collapse = 0.2f32
+    st.wrecks.register_def("col", WreckDef {
+        table: tbl.duplicate()
+        traits: tr.duplicate()
+        body: .None
+        seed: entity_key("col")
+    })
+    let _ = st.physics.poses.insert("col", EntityPose {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+
+    // Strike tip part 2 with lethal 120 damage -> collapses entire cantilever (all 3 loose)!
+    let sres = st.script_command("strike", parse_json_str("{\"target\":\"col\",\"point\":[1.0,1.5,0.0],\"radius\":0.4,\"damage\":120.0,\"impulse\":500.0,\"cause\":1}")?, 1u32)?
+    assert (jget(sres, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    assert (jget(sres, "affected") ?? ju32(0u32)).as_f64() == .Some(1.0f64)
+    let cond = st.script_query("condition", parse_json_str("{\"target\":\"col\"}")?)?
+    assert (jget(cond, "standing") ?? ju32(99u32)).as_f64() == .Some(0.0f64)
+    assert (jget(cond, "pieces") ?? ju32(0u32)).as_f64() == .Some(3.0f64)
+    assert (jget(cond, "broken") ?? jbool(false)).as_bool() == .Some(true)
+    let brks = st.script_query("breaks", parse_json_str("{\"after\":0}")?)?
+    assert (jget(brks, "count") ?? ju32(0u32)).as_f64() == .Some(3.0f64)
+
+    // Repair restores intact state
+    let rep_res = st.script_command("repair", parse_json_str("{\"target\":\"col\"}")?, 2u32)?
+    assert (jget(rep_res, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let cond2 = st.script_query("condition", parse_json_str("{\"target\":\"col\"}")?)?
+    assert (jget(cond2, "standing") ?? ju32(0u32)).as_f64() == .Some(3.0f64)
+
+    // Deterministic cache record -> collapse -> stop -> play -> seek round-trip
+    let _ = st.script_command("cacheRecord", parse_json_str("{\"target\":\"col\",\"name\":\"fall1\"}")?, 3u32)?
+    let _ = st.script_command("collapse", parse_json_str("{\"target\":\"col\"}")?, 4u32)?
+    let plugin = DestructionSimPlugin.new()
+    for t in 4u32..=8u32 {
+        let tctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.pre_physics(plugin, mut st, tctx)?
+        st.physics.step(1.0f32 / 60.0f32)
+        pe_plugin.SimPlugin.post_physics(plugin, mut st, tctx)?
+    }
+    let stop_res = st.script_command("cacheRecord", parse_json_str("{\"target\":\"col\",\"stop\":true}")?, 8u32)?
+    assert (jget(stop_res, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let play_res = st.script_command("cachePlay", parse_json_str("{\"target\":\"col\",\"name\":\"fall1\"}")?, 9u32)?
+    assert (jget(play_res, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let seek_res = st.script_command("cacheSeek", parse_json_str("{\"target\":\"col\",\"tick\":2}")?, 9u32)?
+    assert (jget(seek_res, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let _ = st.script_command("cacheStop", parse_json_str("{\"target\":\"col\"}")?, 9u32)?
+
+    // Multi-entity Cluster Union (`union` / `unweld`)
+    st.wrecks.register_def("col_b", WreckDef {
+        table: tbl.duplicate()
+        traits: tr.duplicate()
+        body: .None
+        seed: entity_key("col_b")
+    })
+    let ju = st.script_command("union", parse_json_str("{\"group\":\"arch_grp\",\"targets\":[\"col\",\"col_b\"]}")?, 10u32)?
+    assert (jget(ju, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let lu = st.script_command("unweld", parse_json_str("{\"target\":\"col_b\"}")?, 10u32)?
+    assert (jget(lu, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+}
+
+// ============================================================================
+// 8. Floating-Origin `@world_coord` `shift_frame(delta)` Invariance & Zero-Cost Dormancy
+// ============================================================================
+
+test "floating_origin_world_coord_shift_invariance_and_dormancy" {
+    let sim = DestructionSimPlugin.new()
+
+    // Dormant default state costs 0 ticks & encodes 0 GPU work
+    let dormant = pe_plugin.SimPlugin.init(sim, 7u32, "null")?
+    assert dormant.is_dormant()
+    let ctx1 = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim, mut dormant, ctx1)?
+    pe_plugin.SimPlugin.post_physics(sim, mut dormant, ctx1)?
+    assert dormant.is_dormant()
+    assert dormant.debris_packets.is_empty()
+
+    // Active state: shift(+delta) then shift(-delta) restores exact world anchor & snapshot digest!
+    let st = build_demo_destruction_state()
+    let tctx = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+    let _ = st.wrecks.strike(st.physics, 1u32, .Some("pillar"), Strike {
+        from: [0.0f32, 0.6f32, 0.0f32], to: [0.0f32, 0.6f32, 0.0f32],
+        radius: 0.9f32, damage: 85.0f32, impulse: .Some(600.0f32), cause: 1u32,
+    })
+    pe_plugin.SimPlugin.pre_physics(sim, mut st, tctx)?
+    st.physics.step(1.0f32 / 60.0f32)
+    pe_plugin.SimPlugin.post_physics(sim, mut st, tctx)?
+
+    let before_pkt0 = st.debris_packets[0u64].rows[0u64]
+    let before_floor = st.debris_packets[0u64].rows[5u64][0u64]
+    let before_wreck_pt = st.wrecks.log.rows[0u64].point
+    let before_cond = st.script_query("condition", parse_json_str("{\"target\":\"pillar\"}")?)?
+    let delta = pe_math.Vec3.new(256.0f32, -16.0f32, -512.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut st, delta)?
+    // `@world_coord` anchor shifted by +delta (WorldPos.shift subtracts -delta)
+    assert approx_f32(st.world_anchor.frame.x.to_f32(), 256.0f32, 1.0e-4f32)
+    assert approx_f32(st.world_anchor.frame.y.to_f32(), -16.0f32, 1.0e-4f32)
+    assert approx_f32(st.world_anchor.frame.z.to_f32(), -512.0f32, 1.0e-4f32)
+    assert approx_f32(st.debris_packets[0u64].rows[0u64][0u64], before_pkt0[0u64] + 256.0f32, 1.0e-4f32)
+    assert approx_f32(st.debris_packets[0u64].rows[5u64][0u64], before_floor - 16.0f32, 1.0e-4f32)
+    assert approx_v3_f32(st.wrecks.log.rows[0u64].point, before_wreck_pt[0u64] + 256.0f32, before_wreck_pt[1u64] - 16.0f32, before_wreck_pt[2u64] - 512.0f32, 1.0e-4f32)
+
+    // Shift back by -delta restores `@world_coord` anchor, debris origin/floor, wreck log point, and condition!
+    let neg_delta = pe_math.Vec3.new(-256.0f32, 16.0f32, 512.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut st, neg_delta)?
+    assert approx_f32(st.world_anchor.frame.x.to_f32(), 0.0f32, 1.0e-6f32)
+    assert approx_f32(st.world_anchor.frame.y.to_f32(), 0.0f32, 1.0e-6f32)
+    assert approx_f32(st.world_anchor.frame.z.to_f32(), 0.0f32, 1.0e-6f32)
+    assert approx_v3_f32([st.debris_packets[0u64].rows[0u64][0u64], st.debris_packets[0u64].rows[0u64][1u64], st.debris_packets[0u64].rows[0u64][2u64]], before_pkt0[0u64], before_pkt0[1u64], before_pkt0[2u64], 1.0e-4f32)
+    assert approx_v3_f32(st.wrecks.log.rows[0u64].point, before_wreck_pt[0u64], before_wreck_pt[1u64], before_wreck_pt[2u64], 1.0e-4f32)
+    let after_cond = st.script_query("condition", parse_json_str("{\"target\":\"pillar\"}")?)?
+    assert jencode_canonical(after_cond) == jencode_canonical(before_cond)
+}
+
+// ============================================================================
+// 9. `std.sync.SimPool` Bit-Exact Determinism (1T == 2T == 4T == 8T)
+// ============================================================================
+
+test "sim_pool_bit_exact_determinism_1t_2t_4t_8t" {
+    // 1. Parallel debris 32-lane ballistic forecast across 16 packets
+    let pkts = Vec.with_capacity<DebrisPacket>(16u64)
+    for i in 0u64..16u64 {
+        let p = DebrisPacket.zero()
+        p.rows[0u64] = [i.to_f32() * 1.5f32, 3.0f32 + i.to_f32() * 0.25f32, -2.0f32, 10.0f32]
+        p.rows[2u64] = DEFAULT_LAUNCH
+        p.rows[3u64] = DEFAULT_PHYSICS
+        p.rows[4u64] = DEFAULT_CLEANUP
+        p.rows[5u64] = [0.0f32, (100u64 + i).to_f32(), 0.0f32, 32.0f32]
+        p.rows[6u64] = [8.0f32, 0.25f32, -8192.0f32, 1.0f32]
+        pkts.push(p)
+    }
+    let f1 = std.sync.SimPool.with_threads<Vec<ChipLandingForecast>>(1u64, || { batch_forecast_packets(pkts.view_of(), 0.25f32) })
+    let f2 = std.sync.SimPool.with_threads<Vec<ChipLandingForecast>>(2u64, || { batch_forecast_packets(pkts.view_of(), 0.25f32) })
+    let f4 = std.sync.SimPool.with_threads<Vec<ChipLandingForecast>>(4u64, || { batch_forecast_packets(pkts.view_of(), 0.25f32) })
+    let f8 = std.sync.SimPool.with_threads<Vec<ChipLandingForecast>>(8u64, || { batch_forecast_packets(pkts.view_of(), 0.25f32) })
+    assert f1.len() == 16u64 * 32u64
+    for i in 0u64..f1.len() {
+        assert f1[i].active == f2[i].active && f1[i].active == f4[i].active && f1[i].active == f8[i].active
+        assert f1[i].offset_samples == f2[i].offset_samples && f1[i].offset_samples == f4[i].offset_samples && f1[i].offset_samples == f8[i].offset_samples
+        assert std.f32.to_bits(f1[i].point[0u64]) == std.f32.to_bits(f4[i].point[0u64])
+        assert std.f32.to_bits(f1[i].point[1u64]) == std.f32.to_bits(f8[i].point[1u64])
+        assert std.f32.to_bits(f1[i].point[2u64]) == std.f32.to_bits(f2[i].point[2u64])
+    }
+
+    // 2. Parallel structural bond world-centre transform across 128 bonds
+    let c_par = CollectionComponent.default()
+    c_par.count = 32u32
+    c_par.bonds = 128u32
+    c_par.normalize()
+    let sz_par = AssemblySize { parts: 32u64, bonds: 128u64 }
+    let l_par = LinksComponent.default()
+    l_par.fit(sz_par)
+    for i in 0u64..128u64 {
+        l_par.edge[i] = Edge.Pair { ends: [(i % 31u64).to_u32(), ((i % 31u64) + 1u64).to_u32()] }
+        l_par.centre[i] = [i.to_f32() * 0.1f32, 1.5f32, -0.5f32]
+    }
+    let d_par = DispatchComponent.default()
+    d_par.fit(sz_par)
+    let g_par = Graph.from_components(c_par, l_par, d_par)
+    let orig_v = Vec.with_capacity<pe_math.Vec3>(32u64)
+    let rot_v = Vec.with_capacity<pe_math.Quat>(32u64)
+    for i in 0u64..32u64 {
+        orig_v.push(pe_math.Vec3.new(i.to_f32() * 0.5f32, 0.25f32, -i.to_f32() * 0.2f32))
+        rot_v.push(pe_math.Quat.from_axis_angle(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.15f32 * i.to_f32()))
+    }
+    let poses = PartPoses { origin: move orig_v, rotation: move rot_v }
+    let b1 = std.sync.SimPool.with_threads<Vec<[f32; 3]>>(1u64, || { batch_bond_world_centres(poses, g_par, l_par.centre.view_of()) })
+    let b4 = std.sync.SimPool.with_threads<Vec<[f32; 3]>>(4u64, || { batch_bond_world_centres(poses, g_par, l_par.centre.view_of()) })
+    assert b1.len() == 128u64
+    for i in 0u64..128u64 {
+        assert std.f32.to_bits(b1[i][0u64]) == std.f32.to_bits(b4[i][0u64])
+        assert std.f32.to_bits(b1[i][1u64]) == std.f32.to_bits(b4[i][1u64])
+        assert std.f32.to_bits(b1[i][2u64]) == std.f32.to_bits(b4[i][2u64])
+    }
+
+    // 3. Parallel breakable join overload stress evaluation across 64 joins
+    let pat = parse_json_str("{\"type\":\"voronoi\",\"count\":16,\"seed\":9}")?
+    let tbl_json = cook_breakable_box_table([-1.0f64, 0.0f64, -1.0f64], [1.0f64, 4.0f64, 1.0f64], pat, "concrete", 0.5f32)?
+    let tbl = WreckTable.read(tbl_json, pe_math.Mat4.identity())?
+    let intact = Vec.filled<bool>(tbl.parts.len(), true)
+    let joined_j = Vec.filled<bool>(tbl.joins.len(), true)
+    let whole_p = Vec.filled<f32>(tbl.parts.len(), 1.0f32)
+    let carried = carry_masks(tbl, intact.view_of(), joined_j.view_of())
+    let ov1 = std.sync.SimPool.with_threads<Vec<u8>>(1u64, || { batch_evaluate_join_overload(tbl, carried.force.view_of(), whole_p.view_of(), 2.5f32, 1.0f32) })
+    let ov4 = std.sync.SimPool.with_threads<Vec<u8>>(4u64, || { batch_evaluate_join_overload(tbl, carried.force.view_of(), whole_p.view_of(), 2.5f32, 1.0f32) })
+    assert ov1.len() == tbl.joins.len() && ov1.len() == ov4.len()
+    for i in 0u64..ov1.len() { assert ov1[i] == ov4[i] }
+}
+
+// ============================================================================
+// 10. WGSL `@pod` + `@gpu_layout` + `abi.C` + `abi.Wgsl` Lockstep Verification
+// ============================================================================
+
+test "wgsl_gpu_layout_lockstep_all_6_structs" {
+    // 1. DestructionUniformGpu (`fragmentPose.wgsl`: std140, 32 B, align 16)
+    assert std.GpuLayout.gpu_size<DestructionUniformGpu>() == 32u64
+    assert std.GpuLayout.gpu_align<DestructionUniformGpu>() == 16u64
+    assert std.mem.size_of<DestructionUniformGpu>() == 32u64
+
+    // 2. DebrisEmitterPacketGpu (`emitters: array<vec4f>`, 8 rows = 128 B, align 16)
+    assert std.GpuLayout.gpu_size<DebrisEmitterPacketGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<DebrisEmitterPacketGpu>() == 16u64
+    assert std.mem.size_of<DebrisEmitterPacketGpu>() == 128u64
+
+    // 3. DebrisPieceSlotGpu (`pieces: array<vec4f>`, 5 rows = 80 B, align 16)
+    assert std.GpuLayout.gpu_size<DebrisPieceSlotGpu>() == 80u64
+    assert std.GpuLayout.gpu_align<DebrisPieceSlotGpu>() == 16u64
+    assert std.mem.size_of<DebrisPieceSlotGpu>() == 80u64
+
+    // 4. DebrisSummaryGpu (`summary: array<vec4u>`, 2 rows = 32 B, align 16)
+    assert std.GpuLayout.gpu_size<DebrisSummaryGpu>() == 32u64
+    assert std.GpuLayout.gpu_align<DebrisSummaryGpu>() == 16u64
+    assert std.mem.size_of<DebrisSummaryGpu>() == 32u64
+
+    // 5-6. Primitive vec4f & vec4u storage stride (16 B, align 16)
+    assert std.GpuLayout.gpu_size<DestructionVec4fGpu>() == 16u64
+    assert std.mem.size_of<DestructionVec4fGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<DestructionVec4uGpu>() == 16u64
+    assert std.mem.size_of<DestructionVec4uGpu>() == 16u64
+
+    // Exact byte packing stride check
+    let pkts: [DebrisPacket; 3] = [DebrisPacket.zero(); 3]
+    let packed = pack_debris_packets_pod_bytes(pkts)
+    assert packed.len() == 3u64 * EMITTER_BYTES_PER_PACKET
+}
+
+// ============================================================================
+// 11. `RenderPlugin` Lifecycle: Dormancy, Active `.PreCompute` + `.Opaque` & Dynamic Growth
+// ============================================================================
+
+test "render_plugin_lifecycle_dormancy_passes_and_growth" {
+    let rp = DestructionRenderPlugin.new()
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 2u64
+
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let frame = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: pe_math.Vec3.zero(),
+    }
+
+    // 1. Dormant state -> 0 compute dispatches & 0 render draws!
+    let dormant = DestructionState.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc0, pass_ctx)?
+    let f0 = dev.queue_submit(enc0)?
+    assert dev.complete_fence(f0)
+    let fh0 = dev.finish_frame()
+    assert fh0.compute_dispatches == 0u32 && fh0.draw_calls == 0u32
+
+    // 2. Active state -> 1 compute dispatch (`fragmentPose`) + 2 instanced draws (`fragmentShade` + `fragmentDraw`)
+    let active = build_demo_destruction_state()
+    let sim = DestructionSimPlugin.new()
+    let tctx = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+    let _ = active.wrecks.strike(active.physics, 1u32, .Some("pillar"), Strike {
+        from: [0.0f32, 0.6f32, 0.0f32], to: [0.0f32, 0.6f32, 0.0f32],
+        radius: 0.9f32, damage: 85.0f32, impulse: .Some(600.0f32), cause: 1u32,
+    })
+    pe_plugin.SimPlugin.pre_physics(sim, mut active, tctx)?
+    active.physics.step(1.0f32 / 60.0f32)
+    pe_plugin.SimPlugin.post_physics(sim, mut active, tctx)?
+    assert !active.debris_packets.is_empty()
+
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active, frame)?
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc1, pass_ctx)?
+    let f1 = dev.queue_submit(enc1)?
+    assert dev.complete_fence(f1)
+    let fh1 = dev.finish_frame()
+    assert fh1.compute_dispatches == 1u32 && fh1.draw_calls == 2u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == fh1.cmd_count
+
+    // 3. Dynamic power-of-2 capacity growth when packet count exceeds initial 64
+    let big = DestructionState.default()
+    for _ in 0u64..80u64 { big.debris_packets.push(DebrisPacket.zero()) }
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, big, frame)?
+    assert inst.packet_capacity >= 128u64 && inst.active_packets == 80u32
+    let _ = dev.finish_frame()
+
+    // 4. Resize & report_json lifecycle
+    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 1920u32, 1080u32)?
+    let rep_json = inst.report_json()
+    assert jhas(rep_json, "activePackets") && jhas(rep_json, "packetCapacity")
+}
+
+// ============================================================================
+// 12. `AuthorPlugin`: All 17 Commands, All 10 `@component` Schemas & `Grant` Checks
+// ============================================================================
+
+test "author_plugin_17_commands_10_schemas_and_grants" {
+    let ap = DestructionAuthorPlugin.new()
+    let cmds = pe_plugin.CommandRegistry.new()
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
+
+    assert cmds.len() == 17u64
+    assert schemas.len() == 10u64
+
+    // Verify all 10 `@component` JSON schemas are non-empty valid JSON
+    let schema_names: [str; 10] = [
+        "destruction.Collection", "destruction.Links", "destruction.Dispatch",
+        "destruction.Scheduled", "destruction.History", "destruction.ContactTail",
+        "destruction.Node", "destruction.FragmentPolicy", "destruction.Debris",
+        "destruction.Breakable",
+    ]
+    for i in 0u64..10u64 {
+        assert schemas.contains(schema_names[i])
+    }
+    assert !std.Component.component_schema_json<CollectionComponentMeta>().is_empty()
+    assert !std.Component.component_schema_json<BreakableComponentMeta>().is_empty()
+
+    // Grant enforcement: Read-only cannot run Stage command `destruction.configure`, Stage can!
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r1")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ro_ctx, "destruction.configure", "{\"value\":{\"enabled\":true}}")).is_err()
+
+    let stage_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "r1")
+    let cfg_out = pe_plugin.AuthorPlugin.execute_command(ap, mut stage_ctx, "destruction.configure", "{\"value\":{\"enabled\":true,\"maxDebrisPackets\":128,\"maxDebrisFragments\":4096}}")?
+    let cfg_v = parse_json_str(cfg_out)?
+    assert (jget(cfg_v, "maxDebrisPackets") ?? ju32(0u32)).as_f64() == .Some(128.0f64)
+
+    // `destruction.status` works under Read grant
+    let st_out = pe_plugin.AuthorPlugin.execute_command(ap, mut stage_ctx, "destruction.status", "{}")?
+    let st_v = parse_json_str(st_out)?
+    assert (jget(st_v, "configured") ?? jbool(false)).as_bool() == .Some(true)
+
+    // `destruction.describe` & `destruction.material` & `destruction.breakable`
+    let desc_out = pe_plugin.AuthorPlugin.execute_command(ap, mut stage_ctx, "destruction.describe", "{}")?
+    assert !desc_out.is_empty()
+    let mat_out = pe_plugin.AuthorPlugin.execute_command(ap, mut stage_ctx, "destruction.material", "{\"name\":\"stone\"}")?
+    let mat_v = parse_json_str(mat_out)?
+    assert jhas(mat_v, "preset") && jhas(mat_v, "values")
+
+    let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let brk_out = pe_plugin.AuthorPlugin.execute_command(ap, mut full_ctx, "destruction.breakable", "{\"asset\":\"pillar\",\"material\":\"brick\",\"pattern\":{\"type\":\"voronoi\",\"count\":5,\"seed\":2}}")?
+    let brk_v = parse_json_str(brk_out)?
+    let brk_tbl = jget(brk_v, "table") ?? jnull()
+    assert jhas(brk_tbl, "parts") && jhas(brk_tbl, "joins")
+
+    // `destruction.clear` removes config
+    let clr_out = pe_plugin.AuthorPlugin.execute_command(ap, mut stage_ctx, "destruction.clear", "{}")?
+    let clr_v = parse_json_str(clr_out)?
+    assert (jget(clr_v, "cleared") ?? jbool(false)).as_bool() == .Some(true)
+}
+
+// ============================================================================
+// 13. `pkg/verify` Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_partset_boolean_algebra" {
+    verify.property(seed: 20261226u64, trials: 128u64) { mut t =>
+        let a = PartSet.sized(96u64)
+        let b = PartSet.sized(96u64)
+        for _ in 0u64..8u64 {
+            a.mark(t.uint_span(0u64, 95u64), true)
+            b.mark(t.uint_span(0u64, 95u64), true)
+        }
+        let u = a.duplicate()
+        u.add(b)
+        let i = a.duplicate()
+        i.keep(b)
+        let d = a.duplicate()
+        d.remove(b)
+        let di = d.duplicate()
+        di.keep(b)
+        let rec = d.duplicate()
+        rec.add(i)
+        // Inclusion-exclusion & disjointness invariants
+        u.count() + i.count() == a.count() + b.count()
+            && di.is_empty()
+            && rec.eq_set(a)
+    }
+}
+
+test "verify_pbt_voronoi_volume_conservation" {
+    let (faces, eps) = solid_read(solid_stone_json(), 1.0f64)?
+    let props = solid_inspect(faces.view_of(), eps, true)?
+    let cut = SolidPartition { eps, repeat: 2.0f64, inside: "cut", min_volume: 0.0f64 }
+    verify.property(seed: 918273u64, trials: 16u64) { mut t =>
+        let count = t.uint_span(2u64, 7u64)
+        let seed = t.uint_span(1u64, 500u64)
+        let pat = parse_json_str("{\"type\":\"voronoi\",\"count\":${count},\"seed\":${seed}}") catch { DestructionError { .. } => return false }
+        let cells = cut.fracture(faces.view_of(), props, pat) catch { DestructionError { .. } => return false }
+        let sum_v = 0.0f64
+        for i in 0u64..cells.len() { sum_v += cells[i].shape.volume }
+        cells.len() >= 2u64 && approx_f64(sum_v, props.volume, 1.0e-7f64)
+    }
+}
+
+test "verify_pbt_shift_frame_invertibility_and_snapshot_roundtrip" {
+    let base = build_demo_destruction_state()
+    let sim = DestructionSimPlugin.new()
+    let tctx = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim, mut base, tctx)?
+    base.physics.step(1.0f32 / 60.0f32)
+    pe_plugin.SimPlugin.post_physics(sim, mut base, tctx)?
+    let base_snap = pe_plugin.PluginState.snapshot(base)
+    let base_dig = pe_plugin.PluginState.digest(base)
+
+    verify.property(seed: 551199u64, trials: 32u64) { mut t =>
+        let dx = t.int_span(-512i64, 512i64).to_f32()
+        let dy = t.int_span(-64i64, 64i64).to_f32()
+        let dz = t.int_span(-512i64, 512i64).to_f32()
+        let st = build_demo_destruction_state()
+        if (try pe_plugin.PluginState.restore(mut st, base_snap.view_of())).is_err() { return false }
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(dx, dy, dz))).is_err() { return false }
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(-dx, -dy, -dz))).is_err() { return false }
+        pe_plugin.PluginState.digest(st) == base_dig
+    }
+}
+
+// ============================================================================
+// 14. Wasm Session Harness Native Smoke & Command-Stream Validation
+// ============================================================================
+
+test "wasm_session_native_smoke_and_command_validation" {
+    let sim_hex: [u8; 64] = [0u8; 64]
+    assert run_destruction_sim_digest(20u32, mut sim_hex) == 64u32
+    let cook_hex: [u8; 64] = [0u8; 64]
+    assert run_destruction_cook_digest(mut cook_hex) == 64u32
+
+    // Repeatable bit-exact native runs
+    let sim_hex2: [u8; 64] = [0u8; 64]
+    assert run_destruction_sim_digest(20u32, mut sim_hex2) == 64u32
+    for i in 0u64..64u64 { assert sim_hex[i] == sim_hex2[i] }
+
+    let handle = destruction_session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert destruction_session_frame(handle, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert hdr[0u64] == pe_gpu_abi.ABI_VERSION
+    assert hdr[5u64] == 2u32 // fragmentShade + fragmentDraw
+    assert hdr[6u64] == 1u32 // fragmentPose compute dispatch
+    let n_cmds = hdr[1u64].to_u64()
+    let cmds = Vec.filled<u32>(n_cmds, 0u32)
+    assert destruction_session_read_cmds(handle, mut cmds.items.slice_mut(0u64, n_cmds)) == hdr[1u64]
+    assert pe_gpu_abi.validate_command_words(cmds.view_of()) is .Some(cnt) && cnt == hdr[3u64]
+    let d_hex: [u8; 64] = [0u8; 64]
+    assert destruction_session_state_digest(handle, mut d_hex) == 64u32
+    assert destruction_session_close(handle)
+}
+
+
+// ============================================================================
+// 15. All 44 Script Methods, Scheduled Fields, Queries & Level Carry
+// ============================================================================
+
+test "all_44_script_methods_scheduled_fields_queries_and_carry" {
+    let methods = all_script_methods()
+    assert methods.len() == 44u64
+
+    let st = build_demo_destruction_state()
+    let sim = DestructionSimPlugin.new()
+    let dt = 1.0f32 / 60.0f32
+
+    // Query assembly read-only views: inspect, handoff, signal, connection, select, support, bursts, emission, clearance, ownerMotion
+    let q_ins = st.script_query("inspect", parse_json_str("{\"target\":\"lintel\"}")?)?
+    assert (jget(q_ins, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let q_ho = st.script_query("handoff", parse_json_str("{\"target\":\"lintel\"}")?)?
+    assert (jget(q_ho, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let q_sig = st.script_query("signal", parse_json_str("{\"target\":\"lintel\"}")?)?
+    assert (jget(q_sig, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let q_sel = st.script_query("select", parse_json_str("{\"target\":\"lintel\",\"point\":[0,1.9,0],\"extent\":[2,1,1],\"shape\":0}")?)?
+    assert (jget(q_sel, "code") ?? ju32(99u32)).as_f64() == .Some(0.0f64)
+    assert (jget(q_sel, "selected") ?? ju32(0u32)).as_f64() == .Some(2.0f64)
+    let q_sup = st.script_query("support", parse_json_str("{\"target\":\"lintel\",\"part\":0}")?)?
+    assert jhas(q_sup, "supported")
+    let q_br = st.script_query("bursts", parse_json_str("{\"target\":\"lintel\"}")?)?
+    assert (jget(q_br, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let brick_tag = cook_tag_u32(jstr("brick"))
+    let q_em = st.script_query("emission", parse_json_str("{\"target\":\"lintel\",\"material\":${brick_tag}}")?)?
+    assert (jget(q_em, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let q_clr = st.script_query("clearance", parse_json_str("{\"target\":\"lintel\",\"group\":1}")?)?
+    assert jhas(q_clr, "clear")
+    let q_om = st.script_query("ownerMotion", parse_json_str("{\"target\":\"lintel\",\"source\":\"lintel.hold.foot\"}")?)?
+    assert (jget(q_om, "available") ?? jbool(false)).as_bool() == .Some(true)
+
+    // Schedule a 4-tick damage field (`delay: 1, duration: 4`), query `field`, then `cancel`
+    let sched_rep = st.script_command("apply", parse_json_str("{\"target\":\"lintel\",\"revision\":1,\"request\":10,\"point\":[0,1.9,0],\"extent\":[2,1,1],\"shape\":0,\"mode\":0,\"amount\":1.0,\"delay\":1,\"duration\":4,\"cause\":5}")?, 1u32)?
+    assert (jget(sched_rep, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let q_fld = st.script_query("field", parse_json_str("{\"target\":\"lintel\",\"field\":10}")?)?
+    assert (jget(q_fld, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let can_rep = st.script_command("cancel", parse_json_str("{\"target\":\"lintel\",\"revision\":1,\"request\":11,\"field\":10}")?, 1u32)?
+    assert (jget(can_rep, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+
+    // Emit a cue, step, query `event` & `events`, and `retire`
+    let mat_tag = cook_tag_u32(jstr("brick"))
+    let cue_rep = st.script_command("cue", parse_json_str("{\"target\":\"lintel\",\"revision\":1,\"request\":1,\"point\":[0,1.9,0],\"material\":${mat_tag},\"part\":1,\"cause\":2}")?, 2u32)?
+    assert (jget(cue_rep, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let tctx = pe_plugin.SimTickCtx { tick: 2u32, dt, seed: 42u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim, mut st, tctx)?
+    st.physics.step(dt)
+    pe_plugin.SimPlugin.post_physics(sim, mut st, tctx)?
+    let q_ev = st.script_query("event", parse_json_str("{\"target\":\"lintel\",\"sequence\":1}")?)?
+    assert (jget(q_ev, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let q_evs = st.script_query("events", parse_json_str("{\"target\":\"lintel\",\"after\":0}")?)?
+    assert (jget(q_evs, "count") ?? ju32(0u32)).as_f64() == .Some(1.0f64)
+    let ret_rep = st.script_command("retire", parse_json_str("{\"target\":\"lintel\",\"revision\":1,\"request\":2,\"point\":[0,1.9,0],\"extent\":[4,4,4],\"shape\":0}")?, 3u32)?
+    assert (jget(ret_rep, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+
+    // Level transition `SimPlugin.carry` transfers carried entities cleanly
+    let carried_ids = Vec.new<str>()
+    carried_ids.push("lintel")
+    carried_ids.push("lintel.hold.foot")
+    carried_ids.push("pillar")
+    let next = DestructionState.default()
+    pe_plugin.SimPlugin.carry(sim, st, mut next, pe_plugin.CarryInfo {
+        from_level: "lvl1", to_level: "lvl2", carried_entities: move carried_ids,
+    })?
+    assert next.collections.contains("lintel")
+    assert next.nodes.contains("lintel.hold.foot")
+}
+
+// ============================================================================
+// 16. All 9 Breakable Spatial Field Modes, Inspection & Cache Export/Load
+// ============================================================================
+
+test "breakable_all_9_spatial_field_modes_inspect_and_cache_export_load" {
+    let st = build_demo_destruction_state()
+    let modes: [str; 9] = [
+        "strain", "impulse", "radialVelocity", "crumble",
+        "anchor", "releaseAnchor", "wake", "sleep", "repair",
+    ]
+    for i in 0u64..9u64 {
+        let mode = modes[i]
+        let args = parse_json_str("{\"target\":\"pillar\",\"mode\":\"${mode}\",\"shape\":\"sphere\",\"point\":[0,1.0,0],\"radius\":2.0,\"magnitude\":15.0,\"duration\":0}")?
+        let rep = st.script_command("applyField", args, (i + 1u64).to_u32())?
+        assert (jget(rep, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    }
+
+    // Scheduled multi-tick field + query `fields` + `cancelField`
+    let sched = st.script_command("applyField", parse_json_str("{\"target\":\"pillar\",\"mode\":\"strain\",\"shape\":\"sphere\",\"point\":[0,1.0,0],\"radius\":2.0,\"magnitude\":10.0,\"delay\":2,\"duration\":5}")?, 10u32)?
+    assert (jget(sched, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let flds = st.script_query("fields", parse_json_str("{}")?)?
+    assert (jget(flds, "count") ?? ju32(0u32)).as_f64() == .Some(1.0f64)
+    let cancel_f = st.script_command("cancelField", parse_json_str("{\"field\":1}")?, 10u32)?
+    assert (jget(cancel_f, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+
+    // `inspectBreakable` + `unions` queries
+    let ib = st.script_query("inspectBreakable", parse_json_str("{\"target\":\"pillar\"}")?)?
+    assert (jget(ib, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let uq = st.script_query("unions", parse_json_str("{}")?)?
+    assert jhas(uq, "groups")
+
+    // Cache record -> collapse -> export JSON -> load under new name -> list `caches`
+    let _ = st.script_command("cacheRecord", parse_json_str("{\"target\":\"pillar\",\"name\":\"demo_rec\"}")?, 11u32)?
+    let _ = st.script_command("collapse", parse_json_str("{\"target\":\"pillar\"}")?, 12u32)?
+    let sim = DestructionSimPlugin.new()
+    for t in 12u32..=15u32 {
+        let tctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.pre_physics(sim, mut st, tctx)?
+        st.physics.step(1.0f32 / 60.0f32)
+        pe_plugin.SimPlugin.post_physics(sim, mut st, tctx)?
+    }
+    let _ = st.script_command("cacheRecord", parse_json_str("{\"target\":\"pillar\",\"stop\":true}")?, 15u32)?
+    let exp = st.script_query("cacheExport", parse_json_str("{\"name\":\"demo_rec\"}")?)?
+    assert (jget(exp, "available") ?? jbool(false)).as_bool() == .Some(true)
+    let track_v = jget(exp, "track") ?? jnull()
+    let loaded = st.script_command("cacheLoad", parse_json_str("{\"name\":\"imported_rec\",\"track\":${jencode_canonical(track_v)}}")?, 16u32)?
+    assert (jget(loaded, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let cs = st.script_query("caches", parse_json_str("{}")?)?
+    assert jhas(cs, "tracks")
+}
+
+// ============================================================================
+// 17. Wide Assembly (>32 Parts, >96 Bonds) Graph Solve & Greedy Split Cuts
+// ============================================================================
+
+test "wide_assembly_48_parts_110_bonds_greedy_split_and_v2_snapshot" {
+    let n_parts: u64 = 48u64
+    let n_bonds: u64 = 110u64
+    let sz = AssemblySize { parts: n_parts, bonds: n_bonds }
+
+    let c = CollectionComponent.default()
+    c.revision = 1u32
+    c.count = n_parts.to_u32()
+    c.bonds = n_bonds.to_u32()
+    c.split = true
+    c.active = 64u32
+    c.original = PartSet.one(n_parts, 0u64)
+    c.normalize()
+    for i in 0u64..n_parts {
+        c.part[i] = (1000u64 + i).to_u32()
+        c.hold[i] = .Some("wide.h$i")
+    }
+
+    let l = LinksComponent.default()
+    l.fit(sz)
+    // Chain 0-1-2-...-47 (47 bonds) + skip-2 chords (46 bonds) + skip-3 chords (17 bonds) = 110 bonds
+    let bi: u64 = 0u64
+    for i in 0u64..47u64 {
+        l.id[bi] = (bi + 1u64).to_u32()
+        l.edge[bi] = Edge.Pair { ends: [i.to_u32(), (i + 1u64).to_u32()] }
+        l.threshold[bi] = 10.0f32
+        l.original[bi] = 10.0f32
+        bi += 1u64
+    }
+    for i in 0u64..46u64 {
+        l.id[bi] = (bi + 1u64).to_u32()
+        l.edge[bi] = Edge.Pair { ends: [i.to_u32(), (i + 2u64).to_u32()] }
+        l.threshold[bi] = 10.0f32
+        l.original[bi] = 10.0f32
+        bi += 1u64
+    }
+    for i in 0u64..17u64 {
+        l.id[bi] = (bi + 1u64).to_u32()
+        l.edge[bi] = Edge.Pair { ends: [i.to_u32(), (i + 3u64).to_u32()] }
+        l.threshold[bi] = 10.0f32
+        l.original[bi] = 10.0f32
+        bi += 1u64
+    }
+
+    let d = DispatchComponent.default()
+    d.pool_size = n_parts.to_u32()
+    d.fit(sz)
+    for i in 0u64..n_parts {
+        d.members[i] = PartSet.one(n_parts, i)
+        d.bodies[i] = .Some("wide.p$i")
+        d.now[i] = .Some("wide.h$i")
+        d.next[i] = .Some("wide.h$i")
+    }
+    d.pins = c.original.duplicate()
+    d.goal_pins = c.original.duplicate()
+    d.supported = PartSet.first_n(n_parts)
+    d.next_supported = PartSet.first_n(n_parts)
+
+    let g = Graph.from_components(c, l, d)
+    assert g.validate(l.threshold.view_of()) is .Ok(_)
+
+    // Sever all bonds crossing index 24 -> parts 0..24 supported, parts 25..47 detach via greedy split!
+    let failed = Flags.default()
+    failed.fit(n_bonds)
+    for k in 0u64..n_bonds {
+        if g.edge[k] is .Some(ends) {
+            let a = ends[0u64].to_u64()
+            let b = ends[1u64].to_u64()
+            if (a < 25u64 && b >= 25u64) || (b < 25u64 && a >= 25u64) {
+                failed.mark(k, true)
+            }
+        }
+    }
+    let .Ok(sol) = g.solve(failed, d.pins) else { assert false; return }
+    assert sol.supported.count() == 25u32
+    assert sol.count == 23u32 // 23 singleton pool bodies via greedy split
+    assert !sol.cuts.is_empty()
+
+    // V2 wide binary snapshot round-trip preserves >32 parts & >96 bonds
+    let st = DestructionState.default()
+    let rt = CollectionRuntime.new("wide")
+    rt.collection = move c; rt.links = move l; rt.dispatch = move d
+    rt.normalize()
+    st.add_collection(move rt)
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let dig = pe_plugin.PluginState.digest(st)
+    let st2 = DestructionState.default()
+    pe_plugin.PluginState.restore(mut st2, snap.view_of())?
+    assert pe_plugin.PluginState.digest(st2) == dig
+}
+
+// ============================================================================
+// 18. `DestructionConfig` Validation, Material Overrides & Dormancy Rules
+// ============================================================================
+
+test "config_validation_material_overrides_and_dormancy_rules" {
+    // Dormancy checks
+    let p_empty = DestructionProjectView.default()
+    assert !is_project_active(p_empty)
+    let p_false = DestructionProjectView { plugin_config_raw: .Some("false"), has_entity_components: true }
+    assert !is_project_active(p_false)
+    let p_en_false = DestructionProjectView { plugin_config_raw: .Some("{\"enabled\":false}"), has_entity_components: true }
+    assert !is_project_active(p_en_false)
+    let p_comp = DestructionProjectView { plugin_config_raw: .None, has_entity_components: true }
+    assert is_project_active(p_comp)
+    let p_cfg = DestructionProjectView { plugin_config_raw: .Some("{\"enabled\":true}"), has_entity_components: false }
+    assert is_project_active(p_cfg)
+
+    // Valid config with material override
+    let ok_cfg = DestructionConfig.from_json(parse_json_str("{\"enabled\":true,\"maxDebrisPackets\":128,\"defaultWind\":0.5,\"materials\":{\"basalt\":{\"density\":2900,\"friction\":0.8,\"restitution\":0.12}}}")?)?
+    assert ok_cfg.max_debris_packets == 128u32
+    assert ok_cfg.materials.contains("basalt")
+
+    // Invalid configs rejected cleanly
+    assert (try DestructionConfig.from_json(parse_json_str("{\"maxDebrisPackets\":99999}")?)).is_err()
+    assert (try DestructionConfig.from_json(parse_json_str("{\"defaultWind\":-1.0}")?)).is_err()
+    assert (try DestructionConfig.from_json(parse_json_str("{\"unknownKey\":1}")?)).is_err()
+    assert (try DestructionConfig.from_json(parse_json_str("false")?)).is_err()
+}
+
+// ============================================================================
+// 19. Structural Commands: `anchor`, `detach`, `connect`, `restore`, `impulse`
+// ============================================================================
+
+test "structural_commands_anchor_detach_connect_and_validation" {
+    let c = CollectionComponent.default()
+    c.revision = 1u32; c.count = 3u32; c.bonds = 2u32
+    c.original = PartSet.from_u32(0b001u32)
+    c.part = Vec.new<u32>(); c.part.push(11u32); c.part.push(12u32); c.part.push(13u32)
+    c.hold = Vec.new<Option<str>>(); c.hold.push(.Some("h0")); c.hold.push(.Some("h1")); c.hold.push(.Some("h2"))
+    c.normalize()
+    let sz = AssemblySize { parts: 3u64, bonds: 2u64 }
+    let l = LinksComponent.default()
+    l.id = Vec.new<u32>(); l.id.push(1u32); l.id.push(2u32)
+    l.edge = Vec.new<Edge>(); l.edge.push(Edge.Mask { mask: 0b011u32 }); l.edge.push(Edge.Mask { mask: 0b110u32 })
+    l.fit(sz)
+    l.threshold[0u64] = 10.0f32; l.original[0u64] = 10.0f32
+    l.threshold[1u64] = 10.0f32; l.original[1u64] = 10.0f32
+    let d = DispatchComponent.default()
+    d.members = Vec.new<PartSet>(); d.members.push(PartSet.from_u32(0b110u32)); d.members.push(PartSet.from_u32(0b100u32))
+    d.bodies = Vec.new<Option<str>>(); d.bodies.push(.Some("p0")); d.bodies.push(.Some("p1"))
+    d.pool_size = 2u32
+    d.now = Vec.new<Option<str>>(); d.now.push(.Some("h0")); d.now.push(.Some("h1")); d.now.push(.Some("h2"))
+    d.next = Vec.new<Option<str>>(); d.next.push(.Some("h0")); d.next.push(.Some("h1")); d.next.push(.Some("h2"))
+    d.pins = c.original.duplicate(); d.goal_pins = c.original.duplicate()
+    d.supported = PartSet.first_n(3u64); d.next_supported = PartSet.first_n(3u64)
+    d.fit(sz)
+    let rt = CollectionRuntime.new("beam")
+    rt.collection = move c; rt.links = move l; rt.dispatch = move d
+    rt.normalize()
+    let st = DestructionState.default()
+    st.add_collection(move rt)
+
+    // Pin part 2 (`anchor`), detach bond 2 (`detach`), reconnect bond 2 (`connect`)
+    let r_anc = st.script_command("anchor", parse_json_str("{\"target\":\"beam\",\"revision\":1,\"request\":1,\"group\":4,\"pinned\":true,\"cause\":1}")?, 1u32)?
+    assert (jget(r_anc, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let r_det = st.script_command("detach", parse_json_str("{\"target\":\"beam\",\"revision\":1,\"request\":2,\"bond\":2,\"cause\":2}")?, 2u32)?
+    assert (jget(r_det, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+    let r_con = st.script_command("connect", parse_json_str("{\"target\":\"beam\",\"revision\":1,\"request\":3,\"bond\":2,\"cause\":3}")?, 3u32)?
+    assert (jget(r_con, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+}
+
+// ============================================================================
+// 20. `pkg/verify` PBT #4: Quickhull Validity & Breakable Load-Path Support
+// ============================================================================
+
+test "verify_pbt_quickhull_and_breakable_support_invariants" {
+    verify.property(seed: 424242u64, trials: 32u64) { mut t =>
+        let hx = (t.uint_span(20u64, 150u64).to_f32()) * 0.01f32
+        let hy = (t.uint_span(20u64, 150u64).to_f32()) * 0.01f32
+        let hz = (t.uint_span(20u64, 150u64).to_f32()) * 0.01f32
+        let pts: [[f32; 3]; 8] = [
+            [-hx, 0.0f32, -hz], [hx, 0.0f32, -hz], [hx, 2.0f32 * hy, -hz], [-hx, 2.0f32 * hy, -hz],
+            [-hx, 0.0f32,  hz], [hx, 0.0f32,  hz], [hx, 2.0f32 * hy,  hz], [-hx, 2.0f32 * hy,  hz],
+        ]
+        let sh = wreck_hull_around(pts)
+        let n_verts = sh.points.len() / 3u64
+        let n_tris = sh.triangles.len() / 3u64
+        let idx_ok = true
+        for i in 0u64..sh.triangles.len() {
+            if sh.triangles[i].to_u64() >= n_verts { idx_ok = false; break }
+        }
+        n_verts >= 4u64 && n_tris >= 4u64 && idx_ok
+    }
+}

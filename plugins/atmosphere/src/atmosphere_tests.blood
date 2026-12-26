@@ -1,0 +1,1076 @@
+/// Comprehensive unit, behavioral, WGSL layout lockstep, SimPool concurrency,
+/// Rust `f51dca77f` differential parity, and `pkg/verify` property-based tests for `pe-atmosphere`.
+namespace pe_atmosphere
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_vec3(a: pe_math.Vec3, x: f32, y: f32, z: f32, tol: f32) -> bool {
+    approx(a.x, x, tol) && approx(a.y, y, tol) && approx(a.z, z, tol)
+}
+
+priv fn approx_arr3(a: [f32; 3], x: f32, y: f32, z: f32, tol: f32) -> bool {
+    approx(a[0u64], x, tol) && approx(a[1u64], y, tol) && approx(a[2u64], z, tol)
+}
+
+priv fn approx_vec4(a: pe_math.Vec4, x: f32, y: f32, z: f32, w: f32, tol: f32) -> bool {
+    approx(a.x, x, tol) && approx(a.y, y, tol) && approx(a.z, z, tol) && approx(a.w, w, tol)
+}
+
+priv fn make_preset_strike_cfg(preset_name: str) -> AtmosphereConfig {
+    let cfg = AtmosphereConfig.default()
+    cfg.preset = .Some(preset_name.clone())
+    cfg.strikes.push(StrikeConfig {
+        id: 42u32
+        start_tick: 5u32
+        point: [12.0f32, 0.0f32, -8.0f32]
+        height: 80.0f32
+        intensity: 1.0f32
+        attack: 2u32
+        decay: 8u32
+        seed: 9u32
+        listener: [0.0f32, 0.0f32, 0.0f32]
+        speed: 343.0f32
+        cue: 1u32
+        light_lumens: 120_000.0f32
+        light_radius: 40.0f32
+    })
+    cfg
+}
+
+// ============================================================================
+// 1. Dormancy, Activation & Config Validation
+// ============================================================================
+
+test "dormant_by_default_and_activates_on_config_or_components" {
+    let sim = AtmosphereSimPlugin {}
+
+    // Unconfigured default project -> dormant, zero-cost ticks, empty climate grid
+    let dormant = pe_plugin.SimPlugin.init(sim, 73u32, "null")?
+    assert !dormant.active
+    assert dormant.climate_grid_words().is_empty()
+    let ctx1 = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 73u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.pre_physics(sim, mut dormant, ctx1)?
+    pe_plugin.SimPlugin.post_physics(sim, mut dormant, ctx1)?
+    assert !dormant.active
+    assert dormant.steps == 0u32
+    assert dormant.climate_grid_words().is_empty()
+
+    // Explicit `false` config -> dormant
+    let disabled = pe_plugin.SimPlugin.init(sim, 73u32, "false")?
+    assert !disabled.active
+    assert disabled.climate_grid_words().is_empty()
+
+    // Enabled with preset -> active and publishes climate grid on first tick
+    let enabled = pe_plugin.SimPlugin.init(sim, 73u32, "{\"preset\":\"harbour\"}")?
+    assert enabled.active
+    assert enabled.n[REGION] == 2u32
+    assert enabled.n[CLOUD] == 2u32
+    assert enabled.n[SURFACE] == 3u32
+    pe_plugin.SimPlugin.pre_physics(sim, mut enabled, ctx1)?
+    pe_plugin.SimPlugin.post_physics(sim, mut enabled, ctx1)?
+    assert enabled.steps == 1u32
+    assert enabled.climate_grid_words().len() == 12u64 + 7u64 * 5u64 * 7u64 * 8u64
+
+    // Component-only activation (empty config + entity carrying WeatherRegionComponent)
+    let proj = AtmosphereProjectView.default()
+    let reg = WeatherRegionComponent.default()
+    reg.id = 9u32
+    reg.rain = .Some(0.7f32)
+    proj.entities.push(AtmosphereEntityView {
+        id: "storm_zone"
+        translation: [10.0f32, 0.0f32, -5.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        weather_region: .Some(move reg)
+        cloud_volume: .None
+        surface_receiver: .None
+        lightning_anchor: .None
+    })
+    assert is_project_active(proj)
+    let comp_state = AtmosphereState.from_project(proj, AtmosphereConfig.default())?
+    assert comp_state.active
+    assert comp_state.n[REGION] == 2u32 // slot 0 global baseline + 1 component region
+}
+
+test "config_validation_catches_bad_bounds_and_missing_attach_targets" {
+    // Unknown preset fails validation
+    let bad_preset = AtmosphereConfig.default()
+    bad_preset.preset = .Some("atlantis")
+    assert (try bad_preset.validate()).is_err()
+
+    // Invalid grid resolution (< 1 or > 512)
+    let bad_res = AtmosphereConfig.default()
+    bad_res.resolution = [0u32, 5u32, 7u32]
+    assert (try bad_res.validate()).is_err()
+
+    // Invalid cloud coverage (> 1)
+    let bad_cloud = CloudConfig.default()
+    bad_cloud.coverage = 1.5f32
+    let cfg_c = AtmosphereConfig.default()
+    cfg_c.clouds.push(move bad_cloud)
+    assert (try cfg_c.validate()).is_err()
+
+    // Missing attach target in project validation produces issue
+    let proj = AtmosphereProjectView.default()
+    proj.plugin_config_raw = .Some("{\"active\":true,\"regions\":[{\"id\":3,\"attach\":\"ghost_entity\"}]}")
+    let issues = validate_project_issues(proj)
+    assert !issues.is_empty()
+}
+
+// ============================================================================
+// 2. Weather Field Sampling: Regions, Priority, Swirl Flow, Clouds & Shelter
+// ============================================================================
+
+test "weather_field_evaluates_regions_priority_flow_clouds_and_shelter" {
+    let cfg = AtmosphereConfig.default()
+    cfg.active = true
+    cfg.span = [200.0f32, 100.0f32, 200.0f32]
+
+    // Global baseline region
+    let g = GlobalRegionConfig.default()
+    g.wind = .Some([4.0f32, 0.0f32, 0.0f32])
+    g.rain = .Some(0.2f32)
+    g.coverage = .Some(0.3f32)
+    cfg.global = .Some(g)
+
+    // High-priority storm region with swirl flow
+    let r1 = RegionConfig.default()
+    r1.id = 1u32
+    r1.center = [0.0f32, 10.0f32, 0.0f32]
+    r1.radii = [30.0f32, 30.0f32, 30.0f32]
+    r1.priority = 20i32
+    r1.fade = 5.0f32
+    r1.wind = .Some([10.0f32, 0.0f32, 2.0f32])
+    r1.gust = .Some([2.0f32, 0.0f32, 1.0f32])
+    r1.rain = .Some(0.9f32)
+    r1.snow = .Some(0.0f32)
+    r1.hail = .Some(0.25f32)
+    r1.coverage = .Some(0.85f32)
+    r1.extinction = .Some(0.02f32)
+    r1.direct = .Some(0.5f32)
+    r1.flow = .Some(FlowConfig {
+        axis: [0.0f32, 1.0f32, 0.0f32]
+        radius: 25.0f32
+        radial: -1.5f32
+        swirl: 6.0f32
+        falloff: 1.0f32
+    })
+    cfg.regions.push(move r1)
+
+    // Cloud bank hovering directly overhead casting shadow
+    let cl = CloudConfig.default()
+    cl.id = 1u32
+    cl.center = [0.0f32, 40.0f32, 0.0f32]
+    cl.extent = [25.0f32, 12.0f32, 25.0f32]
+    cl.coverage = 0.9f32
+    cl.density = 0.2f32
+    cl.shadow = 0.6f32
+    cfg.clouds.push(move cl)
+
+    // Sheltered surface receiver protecting `[0, 1, 0]`
+    let sf = SurfaceConfig.default()
+    sf.id = 1u32
+    sf.center = [0.0f32, 1.0f32, 0.0f32]
+    sf.radii = [4.0f32, 3.0f32, 4.0f32]
+    sf.shelter = true
+    sf.wetness = 0.12f32
+    sf.snow_cover = 0.05f32
+    cfg.surfaces.push(move sf)
+
+    let proj = AtmosphereProjectView.default()
+    let state = AtmosphereState.from_project(proj, cfg)?
+    let poses = PoseTable.new()
+    state.step_tick(10u32, Weather.default(), poses)
+
+    // Inside storm & outside shelter (offset so swirl radius is nonzero)
+    let open_sample = pe_plugin.AtmosphereField.sample(state, pe_math.Vec3.new(10.0f32, 10.0f32, 0.0f32), 10.0f32 / 60.0f32)
+    assert open_sample.rain > 0.85f32
+    assert open_sample.clouds > 0.8f32
+    assert open_sample.wind.length() > 10.0f32
+    assert open_sample.mist_density > 0.01f32
+
+    // Inside shelter receiver -> rain/snow/hail suppressed by shelter, surface wetness/cover reported
+    let sheltered = state.evaluate_at([0.0f32, 1.0f32, 0.0f32], 10.0f32 / 60.0f32, false)
+    assert sheltered.sheltered == 1u32
+    assert sheltered.rain < 0.05f32
+    assert sheltered.surface == 1u32
+    assert approx(sheltered.wet, 0.12f32, 0.01f32)
+    assert approx(sheltered.cover, 0.05f32, 0.01f32)
+
+    // Inside overhead cloud bank (`center.y = 40` is cloud base, `extent.y = 12` -> `y = 46` is mid-cloud h=0.5)
+    let in_cloud = state.evaluate_at([0.0f32, 46.0f32, 0.0f32], 10.0f32 / 60.0f32, false)
+    assert in_cloud.cloud > 0.0f32
+    // Below cloud base -> casts cloud shadow
+    let under_cloud = state.evaluate_at([0.0f32, 20.0f32, 0.0f32], 10.0f32 / 60.0f32, false)
+    assert under_cloud.shadow > 0.0f32
+
+    // Outside local storm region -> falls back cleanly to global baseline
+    let far_sample = pe_plugin.AtmosphereField.sample(state, pe_math.Vec3.new(90.0f32, 10.0f32, 90.0f32), 10.0f32 / 60.0f32)
+    assert approx(far_sample.rain, 0.2f32, 0.01f32)
+    assert approx(far_sample.wind.x, 4.0f32, 0.05f32)
+}
+
+// ============================================================================
+// 3. Floating-Origin `@world_coord` `shift_frame` Invariance
+// ============================================================================
+
+test "weather_keeps_its_place_when_the_frame_origin_moves" {
+    let sim = AtmosphereSimPlugin {}
+    let cfg = make_preset_strike_cfg("mountain")
+    let proj = AtmosphereProjectView.default()
+    let orig = AtmosphereState.from_project(proj, cfg)?
+    let poses = PoseTable.new()
+    for t in 1u32..=7u32 {
+        orig.step_tick(t, Weather.default(), poses)
+    }
+
+    // Clone via canonical snapshot -> restore
+    let snap = pe_plugin.PluginState.snapshot(orig)
+    let shifted = AtmosphereState.default()
+    pe_plugin.PluginState.restore(mut shifted, snap.view_of())?
+
+    let delta = pe_math.Vec3.new(320.0f32, -16.0f32, -480.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut shifted, delta)?
+
+    // World anchor & frame tracked the shift accurately
+    assert approx_arr3(shifted.frame, 320.0f32, -16.0f32, -480.0f32, 1.0e-5f32)
+    assert approx(shifted.world_anchor.frame.x.to_f32(), 320.0f32, 1.0e-4f32)
+    assert approx(shifted.world_anchor.frame.z.to_f32(), -480.0f32, 1.0e-4f32)
+
+    // Field samples at `p` in `orig` == `p + delta` in `shifted` (wind, gusts, rain, snow, clouds, fog!)
+    let pts: [[f32; 3]; 3] = [
+        [0.0f32, 2.0f32, 0.0f32],
+        [12.0f32, 1.5f32, -8.0f32],
+        [-25.0f32, 5.0f32, 18.0f32],
+    ]
+    let secs = 7.0f32 / 60.0f32
+    for i in 0u64..3u64 {
+        let p = pe_math.Vec3.from_array(pts[i])
+        let s1 = pe_plugin.AtmosphereField.sample(orig, p, secs)
+        let s2 = pe_plugin.AtmosphereField.sample(shifted, p.add(delta), secs)
+        assert approx_vec3(s1.wind, s2.wind.x, s2.wind.y, s2.wind.z, 1.0e-4f32)
+        assert approx(s1.rain, s2.rain, 1.0e-5f32)
+        assert approx(s1.snow, s2.snow, 1.0e-5f32)
+        assert approx(s1.clouds, s2.clouds, 1.0e-5f32)
+        assert approx(s1.fog, s2.fog, 1.0e-5f32)
+    }
+
+    // Active lightning lights shifted cleanly too
+    let l_orig = Vec.new<pe_plugin.PluginLight>()
+    let l_shft = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(orig, mut l_orig)
+    pe_plugin.LightFeed.collect_lights(shifted, mut l_shft)
+    assert l_orig.len() == 1u64 && l_shft.len() == 1u64
+    assert approx_vec3(l_shft[0u64].position, l_orig[0u64].position.x + delta.x, l_orig[0u64].position.y + delta.y, l_orig[0u64].position.z + delta.z, 1.0e-4f32)
+    assert approx(l_shft[0u64].lumens, l_orig[0u64].lumens, 1.0e-3f32)
+
+    // Snapshot roundtrip preserves non-zero `frame`
+    let shifted_snap = pe_plugin.PluginState.snapshot(shifted)
+    let shifted_rt = AtmosphereState.default()
+    pe_plugin.PluginState.restore(mut shifted_rt, shifted_snap.view_of())?
+    assert shifted_rt.frame == shifted.frame
+    assert pe_plugin.PluginState.digest(shifted_rt) == pe_plugin.PluginState.digest(shifted)
+}
+
+// ============================================================================
+// 4. Lightning Strike Flash Envelope & `LightFeed`
+// ============================================================================
+
+test "lightning_strike_emits_dynamic_plugin_lights_and_tracks_previous_lumens" {
+    let cfg = make_preset_strike_cfg("harbour")
+    let proj = AtmosphereProjectView.default()
+    let state = AtmosphereState.from_project(proj, cfg)?
+    let poses = PoseTable.new()
+    let w = Weather.default()
+
+    // Before start_tick (tick 4): 0 active lights
+    for t in 1u32..=4u32 { state.step_tick(t, w, poses) }
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.is_empty()
+
+    // Tick 5 (start_tick, attack=2): ramp up starts (t=5 -> 0, t=6 -> 0.5, t=7 -> 1.0 peak)
+    state.step_tick(5u32, w, poses)
+    state.step_tick(6u32, w, poses)
+    lights.clear()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.len() == 1u64
+    assert approx(lights[0u64].lumens, 60_000.0f32, 1.0f32)
+
+    // Tick 7 (peak): lumens = 120_000, previous_lumens = 60_000
+    state.step_tick(7u32, w, poses)
+    lights.clear()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.len() == 1u64
+    assert approx(lights[0u64].lumens, 120_000.0f32, 1.0f32)
+    assert approx(lights[0u64].previous_lumens, 60_000.0f32, 1.0f32)
+    assert approx_vec3(lights[0u64].position, 12.0f32, 0.0f32, -8.0f32, 1.0e-5f32)
+    assert approx(lights[0u64].radius, 40.0f32, 1.0e-5f32)
+
+    // After decay completes (tick 16+): 0 active lights
+    for t in 8u32..=20u32 { state.step_tick(t, w, poses) }
+    lights.clear()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.is_empty()
+
+    // Disabling lightning effect bit suppresses emitted lights cleanly
+    let cfg_no_fx = make_preset_strike_cfg("harbour")
+    cfg_no_fx.effects = 63u32 ^ 8u32
+    let st_no_fx = AtmosphereState.from_project(proj, cfg_no_fx)?
+    for t in 1u32..=7u32 { st_no_fx.step_tick(t, w, poses) }
+    lights.clear()
+    pe_plugin.LightFeed.collect_lights(st_no_fx, mut lights)
+    assert lights.is_empty()
+}
+
+// ============================================================================
+// 5. Canonical `b"PEAT"` v2 Snapshot, Restore, Rewind & Corrupt Rejection
+// ============================================================================
+
+test "snapshot_restore_is_bit_exact_and_replays_deterministically" {
+    let cfg = make_preset_strike_cfg("harbour")
+    let proj = AtmosphereProjectView.default()
+    let a = AtmosphereState.from_project(proj, cfg)?
+    let poses = PoseTable.new()
+    let w = Weather.default()
+
+    for t in 1u32..=10u32 { a.step_tick(t, w, poses) }
+    let snap10 = pe_plugin.PluginState.snapshot(a)
+    let digest10 = pe_plugin.PluginState.digest(a)
+    assert snap10[0u64] == 80u8 && snap10[1u64] == 69u8 && snap10[2u64] == 65u8 && snap10[3u64] == 84u8 // b"PEAT"
+
+    for t in 11u32..=20u32 { a.step_tick(t, w, poses) }
+    let digest20_first = pe_plugin.PluginState.digest(a)
+    assert digest20_first != digest10
+
+    // Rewind to tick 10 via snapshot restore and replay 11..=20 -> bit-exact match
+    pe_plugin.PluginState.restore(mut a, snap10.view_of())?
+    assert pe_plugin.PluginState.digest(a) == digest10
+    for t in 11u32..=20u32 { a.step_tick(t, w, poses) }
+    assert pe_plugin.PluginState.digest(a) == digest20_first
+
+    // Negative-zero canonicalization produces identical digest
+    let neg_zero_state = AtmosphereState.default()
+    neg_zero_state.axis = [-0.0f32, -0.0f32, -0.0f32]
+    let pos_zero_state = AtmosphereState.default()
+    assert pe_plugin.PluginState.digest(neg_zero_state) == pe_plugin.PluginState.digest(pos_zero_state)
+
+    // Corrupt magic & version fail cleanly
+    let bad_magic: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    assert (try pe_plugin.PluginState.restore(mut a, bad_magic.view_of())).is_err()
+    let bad_ver: Vec<u8> = [80u8, 69u8, 65u8, 84u8, 99u8, 0u8, 0u8, 0u8]
+    assert (try pe_plugin.PluginState.restore(mut a, bad_ver.view_of())).is_err()
+}
+
+// ============================================================================
+// 6. All 27 Psychoscript Methods, Attachments, Transitions & Carry
+// ============================================================================
+
+test "psychoscript_commands_queries_attachments_transitions_and_carry" {
+    assert script_method_names().len() == 27u64
+
+    let cfg = AtmosphereConfig.default()
+    cfg.preset = .Some("harbour")
+    let proj = AtmosphereProjectView.default()
+    let state = AtmosphereState.from_project(proj, cfg)?
+    let poses = PoseTable.new()
+    poses.set("ship", ActorPose.new([10.0f32, 2.0f32, -4.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+
+    // Attach region 1 to ship with offset
+    let attach_args = std.json.Value.parse("{\"kind\":1,\"id\":1,\"target\":\"ship\",\"offset\":[1,2,3],\"orient\":true}")?
+    let ack_att = state.execute_command("attach", attach_args, 1u32, poses)
+    assert (jget(ack_att, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+
+    // Query attachment
+    let q_att = state.query_json("attachment", std.json.Value.parse("{\"kind\":1,\"id\":1}")?)?
+    assert (jget(q_att, "attached") ?? jbool(false)).as_bool() == .Some(true)
+    assert (jget(q_att, "target") ?? jnull()).as_str() == .Some("ship")
+
+    // Attempting to patch controlled field (`center`, bit 8192) while attached fails with BAD (code 2)
+    let patch_ctrl = state.execute_command("setRegion", std.json.Value.parse("{\"id\":1,\"mask\":8192,\"center\":[5,5,5]}")?, 1u32, poses)
+    assert (jget(patch_ctrl, "accepted") ?? jbool(true)).as_bool() == .Some(false)
+    assert (jget(patch_ctrl, "code") ?? ju32(0u32)).as_f64() == .Some(2.0)
+
+    // Smooth transition on non-controlled field (`RBIT_RAIN = 16`) from tick 1..11
+    let tr_args = std.json.Value.parse("{\"id\":1,\"field\":16,\"value\":0.1,\"duration\":10,\"ease\":1}")?
+    let ack_tr = state.execute_command("transition", tr_args, 1u32, poses)
+    assert (jget(ack_tr, "accepted") ?? jbool(false)).as_bool() == .Some(true)
+
+    // Step 12 ticks: anchor moves region 1 to ship+offset and transition completes
+    for t in 1u32..=12u32 {
+        state.step_tick(t, Weather.default(), poses)
+    }
+    let reg_q = state.query_json("inspect", std.json.Value.parse("{\"id\":1}")?)?
+    let center_v = jget(reg_q, "center") ?? jnull()
+    let cx = match center_v { .List { items } => items[0u64].as_f64() ?? 0.0, _ => 0.0 }
+    assert approx(cx.to_f32(), 11.0f32, 0.01f32)
+    let rain_v = (jget(reg_q, "rain") ?? jf64(1.0)).as_f64() ?? 1.0
+    assert approx(rain_v.to_f32(), 0.1f32, 0.02f32)
+
+    // Query status, sample, field, inspect, budget, cloud, surface, events
+    let q_state = state.query_json("status", jnull())?
+    assert (jget(q_state, "active") ?? jbool(false)).as_bool() == .Some(true)
+    assert jhas(q_state, "regions") && jhas(q_state, "clouds")
+    let q_sample = state.query_json("sample", std.json.Value.parse("{\"point\":[11,4,-1]}")?)?
+    assert jhas(q_sample, "wind") && jhas(q_sample, "rain")
+    let q_field = state.query_json("field", std.json.Value.parse("{\"point\":[11,4,-1]}")?)?
+    assert jhas(q_field, "density") && jhas(q_field, "inside") && jhas(q_field, "mask")
+    let q_prof = state.query_json("profile", std.json.Value.parse("{\"id\":1}")?)?
+    assert jhas(q_prof, "authored") && jhas(q_prof, "speed")
+
+    // Level transition carry
+    let sim = AtmosphereSimPlugin {}
+    let next_skip = AtmosphereState.default()
+    let info_skip = pe_plugin.CarryInfo {
+        from_level: "l1", to_level: "l2", carried_entities: ["player"]
+    }
+    pe_plugin.SimPlugin.carry(sim, state, mut next_skip, info_skip)?
+    assert !next_skip.active
+
+    let next_keep = AtmosphereState.default()
+    let info_keep = pe_plugin.CarryInfo {
+        from_level: "l1", to_level: "l2", carried_entities: ["player", "weather"]
+    }
+    pe_plugin.SimPlugin.carry(sim, state, mut next_keep, info_keep)?
+    assert next_keep.active
+    assert pe_plugin.PluginState.digest(next_keep) == pe_plugin.PluginState.digest(state)
+}
+
+// ============================================================================
+// 7. Lifted Caps (>8 Regions/Clouds/Surfaces/Strikes & 10x8x8 = 640-Cell Grid)
+// ============================================================================
+
+test "lifted_caps_many_regions_clouds_surfaces_strikes_and_large_grid" {
+    let cfg = AtmosphereConfig.default()
+    cfg.active = true
+    cfg.resolution = [10u32, 8u32, 8u32]
+    cfg.span = [400.0f32, 160.0f32, 400.0f32]
+    for i in 1u32..=12u32 {
+        let r = RegionConfig.default()
+        r.id = i
+        r.center = [i.to_f32() * 15.0f32, 10.0f32, 0.0f32]
+        r.rain = .Some(0.5f32)
+        cfg.regions.push(move r)
+
+        let c = CloudConfig.default()
+        c.id = i
+        c.center = [i.to_f32() * 15.0f32, 50.0f32, 0.0f32]
+        c.coverage = 0.7f32
+        cfg.clouds.push(move c)
+
+        let sf = SurfaceConfig.default()
+        sf.id = i
+        sf.center = [i.to_f32() * 15.0f32, 0.0f32, 0.0f32]
+        sf.wetness = 0.4f32
+        cfg.surfaces.push(move sf)
+
+        let st = StrikeConfig.default()
+        st.id = i
+        st.start_tick = 1u32
+        st.point = [i.to_f32() * 15.0f32, 0.0f32, 5.0f32]
+        st.attack = 1u32
+        st.decay = 6u32
+        st.light_lumens = 50_000.0f32
+        cfg.strikes.push(move st)
+    }
+
+    let proj = AtmosphereProjectView.default()
+    let state = AtmosphereState.from_project(proj, cfg)?
+    assert state.n[REGION] == 13u32 // slot 0 global baseline + 12 local regions
+    assert state.n[CLOUD] == 12u32
+    assert state.n[SURFACE] == 12u32
+    assert state.n[EVENT] == 12u32
+    assert state.group_cap[REGION] >= 12u64
+    assert state.group_cap[CLOUD] >= 12u64
+
+    let poses = PoseTable.new()
+    state.step_tick(2u32, Weather.default(), poses)
+    assert state.resolution[0u64] == 10u32 && state.resolution[1u64] == 8u32 && state.resolution[2u64] == 8u32
+    assert state.climate_grid_words().len() == 12u64 + 640u64 * 8u64
+
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(state, mut lights)
+    assert lights.len() == 12u64
+
+    // Dynamic sprite partition scales cleanly past legacy 12 regions
+    let part = state.sprite_partition()
+    assert part[0u64] >= 12u32 * 1024u32
+    assert part[3u64] > 17_408u32
+}
+
+// ============================================================================
+// 8. Physical Sky, Ephemeris, Transmittance/Multi-Scatter LUTs, SH & SimPool Parity
+// ============================================================================
+
+test "physical_sky_ephemeris_luts_sh_and_sim_pool_bit_exact_parity" {
+    let o = Optics.default()
+    let w = Weather.default()
+    w.clouds = 0.65f32
+    w.rain = 0.25f32
+    w.fog = 0.15f32
+
+    // SimPool bit-exact parity across 1, 2, 4, and 8 threads for BOTH Air LUT & exact SkyLookup!
+    let src = SkySource.evaluate(o, w, 120.0f32, 18.5f32, 1.0f32)
+    let canon = src.for_lookup(o, w, 18.5f32, 1.0f32, .Compact)
+
+    let air1 = std.sync.SimPool.with_threads<Air>(1u64, || { Air.new(o) })
+    let air2 = std.sync.SimPool.with_threads<Air>(2u64, || { Air.new(o) })
+    let air4 = std.sync.SimPool.with_threads<Air>(4u64, || { Air.new(o) })
+    let air8 = std.sync.SimPool.with_threads<Air>(8u64, || { Air.new(o) })
+    assert air1.depth.len() == AIR_HEIGHTS * AIR_ANGLES
+    for i in 0u64..air1.depth.len() {
+        assert std.f32.to_bits(air1.depth[i].x) == std.f32.to_bits(air2.depth[i].x)
+        assert std.f32.to_bits(air1.depth[i].y) == std.f32.to_bits(air4.depth[i].y)
+        assert std.f32.to_bits(air1.depth[i].z) == std.f32.to_bits(air8.depth[i].z)
+    }
+
+    let lk1 = std.sync.SimPool.with_threads<SkyLookup>(1u64, || { SkyLookup.integrate(o, canon, .Compact, .None) })
+    let lk4 = std.sync.SimPool.with_threads<SkyLookup>(4u64, || { SkyLookup.integrate(o, canon, .Compact, .None) })
+    assert lk1.pixels.len() == 64u64 * 24u64
+    for i in 0u64..lk1.pixels.len() {
+        assert std.f32.to_bits(lk1.pixels[i].x) == std.f32.to_bits(lk4.pixels[i].x)
+        assert std.f32.to_bits(lk1.pixels[i].y) == std.f32.to_bits(lk4.pixels[i].y)
+        assert std.f32.to_bits(lk1.pixels[i].z) == std.f32.to_bits(lk4.pixels[i].z)
+        assert std.f32.to_bits(lk1.pixels[i].w) == std.f32.to_bits(lk4.pixels[i].w)
+    }
+
+    // SkySolver full illumination + SH sky_diffuse positivity + RGBA16F encoding
+    let env = SkyEnvironment {
+        has_authored_sky: false
+        day_cycle: 1.0f32
+        drawn_light: false
+        optics: .Some(o)
+        clouds: .Some(Clouds.default())
+    }
+    let solver = SkySolver.new(.Compact)
+    let ill = solver.illuminate(env, w, pe_math.Vec3.new(0.0f32, 120.0f32, 0.0f32), 18.5f32, false)
+    assert ill.direct.x > 0.0f32 && ill.zenith.z > ill.zenith.x
+    let up_diff = sh_eval_diffuse(ill.sky_diffuse, pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    assert up_diff.x > 0.0f32 && up_diff.y > 0.0f32 && up_diff.z > 0.0f32
+    let lut_bytes = lk1.encode_rgba16f_bytes()
+    assert lut_bytes.len() == 64u64 * 24u64 * 8u64
+}
+
+test "cloud_shadow_projection_is_orthonormal_and_sun_invariant" {
+    let sun = pe_math.Vec3.new(-0.55f32, 0.65f32, -0.52f32).normalize()
+    let (row_u, row_v) = shadow_projection(pe_math.Vec3.new(120.0f32, 45.0f32, -80.0f32), 1000.0f32, sun, 12_000.0f32, 512u32)
+    let u = pe_math.Vec3.new(row_u.x, row_u.y, row_u.z)
+    let v = pe_math.Vec3.new(row_v.x, row_v.y, row_v.z)
+    assert approx(u.dot(v), 0.0f32, 1.0e-7f32)
+    assert approx(u.dot(sun), 0.0f32, 1.0e-7f32)
+    assert approx(v.dot(sun), 0.0f32, 1.0e-7f32)
+    assert approx(u.length(), v.length(), 1.0e-7f32)
+    // Moving along `sun` does not change shadow-map (u, v) coordinates
+    let p = pe_math.Vec3.new(180.0f32, 120.0f32, -40.0f32)
+    let p2 = p.add(sun.scale(750.0f32))
+    let u1 = p.dot(u) + row_u.w
+    let u2 = p2.dot(u) + row_u.w
+    let v1 = p.dot(v) + row_v.w
+    let v2 = p2.dot(v) + row_v.w
+    assert approx(u1, u2, 1.0e-5f32)
+    assert approx(v1, v2, 1.0e-5f32)
+}
+
+// ============================================================================
+// 9. WGSL `@gpu_layout` Lockstep Verification Across ALL 15 GPU Structs
+// ============================================================================
+
+test "wgsl_gpu_layout_lockstep_all_15_structs" {
+    // Cloud & Sky GPU structs (`clouds.wgsl` + `global.wgsl`)
+    assert std.GpuLayout.gpu_size<CloudGenParamsGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<CloudGenParamsGpu>() == 16u64
+    assert std.mem.size_of<CloudGenParamsGpu>() == 16u64
+
+    assert std.GpuLayout.gpu_size<CloudFrameUniformGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<CloudFrameUniformGpu>() == 16u64
+    assert std.mem.size_of<CloudFrameUniformGpu>() == 128u64
+
+    assert std.GpuLayout.gpu_size<SkyDiffuseShGpu>() == 144u64
+    assert std.GpuLayout.gpu_align<SkyDiffuseShGpu>() == 16u64
+    assert std.mem.size_of<SkyDiffuseShGpu>() == 144u64
+
+    assert std.GpuLayout.gpu_size<SkyIlluminationUniformGpu>() == 80u64
+    assert std.GpuLayout.gpu_align<SkyIlluminationUniformGpu>() == 16u64
+    assert std.mem.size_of<SkyIlluminationUniformGpu>() == 80u64
+
+    assert std.GpuLayout.gpu_size<AirCellGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<AirCellGpu>() == 16u64
+    assert std.mem.size_of<AirCellGpu>() == 64u64
+
+    // Storm GPU structs (`common.wgsl`, `cache.wgsl`, `stormMotion.wgsl`, `stormDraw.wgsl`, `stormCensus.wgsl`)
+    assert std.GpuLayout.gpu_size<GpuVec4f>() == 16u64
+    assert std.GpuLayout.gpu_size<StormHeaderGpu>() == 144u64
+    assert std.GpuLayout.gpu_size<StormRegionGpu>() == 208u64
+    assert std.GpuLayout.gpu_size<StormCloudGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<StormSurfaceGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<StormEventGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<StormTravelRegionGpu>() == 256u64
+    assert std.GpuLayout.gpu_size<StormCacheEntryGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<StormSpriteGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<StormStatsGpu>() == 128u64
+
+    assert std.mem.size_of<StormHeaderGpu>() == 144u64
+    assert std.mem.size_of<StormRegionGpu>() == 208u64
+    assert std.mem.size_of<StormCloudGpu>() == 96u64
+    assert std.mem.size_of<StormSurfaceGpu>() == 64u64
+    assert std.mem.size_of<StormEventGpu>() == 80u64
+    assert std.mem.size_of<StormTravelRegionGpu>() == 256u64
+    assert std.mem.size_of<StormCacheEntryGpu>() == 80u64
+    assert std.mem.size_of<StormSpriteGpu>() == 48u64
+    assert std.mem.size_of<StormStatsGpu>() == 128u64
+
+    // Verify row-packing matches WGSL stride exactness
+    assert StormHeaderGpu_stride_check()
+}
+
+priv fn StormHeaderGpu_stride_check() -> bool {
+    let rows: [[f32; 4]; 9] = [[1.0f32, 2.0f32, 3.0f32, 4.0f32]; 9]
+    let packed = pack_rows_pod_bytes(rows)
+    packed.len() == 144u64
+}
+
+// ============================================================================
+// 10. RenderPlugin Lifecycle: All 10 Storm Passes, Volumetric Clouds, Dormancy & Growth
+// ============================================================================
+
+test "render_plugin_lifecycle_all_10_storm_passes_clouds_dormancy_and_growth" {
+    let rp = AtmosphereRenderPlugin {}
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 3u64
+
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+
+    // Dormant state encodes zero GPU dispatches and zero draws!
+    let dormant = AtmosphereState.default()
+    let frame = pe_plugin.FrameView.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    let enc_d = pe_gpu_abi.CommandEncoder.new()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: pe_math.Vec3.zero(),
+    }
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc_d, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .SkyAndAtmosphere, mut enc_d, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc_d, pass_ctx)?
+    let fence_d = dev.queue_submit(enc_d)?
+    assert dev.complete_fence(fence_d)
+    let fh_d = dev.finish_frame()
+    assert fh_d.compute_dispatches == 0u32 && fh_d.draw_calls == 0u32
+
+    // Active harbour + volumetric clouds encodes all 10 storm passes + cloud noise/shadow/sky/raymarch passes!
+    let cfg = make_preset_strike_cfg("harbour")
+    cfg.sky_clouds = .Some(Clouds.default())
+    let proj = AtmosphereProjectView.default()
+    let state = AtmosphereState.from_project(proj, cfg)?
+    state.step_tick(7u32, Weather.default(), PoseTable.new())
+
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, state, frame)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .SkyAndAtmosphere, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
+    let fence = dev.queue_submit(enc)?
+    assert dev.complete_fence(fence)
+    let fh = dev.finish_frame()
+    assert fh.compute_dispatches >= 10u32
+    assert fh.draw_calls >= 2u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) is .Some(cnt) && cnt == fh.cmd_count
+
+    // Dynamic growth test: 12 regions + 12 clouds grows GPU packet, travel, sprite, and cloud atlas dynamically!
+    let big_cfg = AtmosphereConfig.default()
+    big_cfg.active = true
+    for i in 1u32..=12u32 {
+        let r = RegionConfig.default(); r.id = i; big_cfg.regions.push(move r)
+        let c = CloudConfig.default(); c.id = i; big_cfg.clouds.push(move c)
+    }
+    let big_state = AtmosphereState.from_project(proj, big_cfg)?
+    big_state.step_tick(1u32, Weather.default(), PoseTable.new())
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, big_state, frame)?
+    assert inst.cloud_atlas_slots >= 12u32
+    assert inst.sprite_capacity > 17_408u32
+    assert inst.storm_bytes >= big_state.p.len() * 16u64
+
+    // Resize updates viewport cleanly
+    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 1920u32, 1080u32)?
+    assert inst.scene_copy_extent[0u64] == 1920u32 && inst.scene_copy_extent[1u64] == 1080u32
+    let _ = dev.finish_frame()
+}
+
+// ============================================================================
+// 11. AuthorPlugin: 12 Commands, 4 `@component` Schemas, Grants & Cooker Workflows
+// ============================================================================
+
+test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
+    let ap = AtmosphereAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut creg)?
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut sreg)?
+    assert creg.len() == 12u64
+    assert sreg.len() == 4u64
+
+    // Verify all 4 component schemas registered from Venom `@component` derivation
+    assert sreg.contains(COMP_WEATHER_REGION)
+    assert sreg.contains(COMP_CLOUD_VOLUME)
+    assert sreg.contains(COMP_SURFACE_RECEIVER)
+    assert sreg.contains(COMP_LIGHTNING_ANCHOR)
+    assert std.Component.component_schema_json<WeatherRegionMeta>().contains("WeatherRegionMeta")
+    assert std.Component.component_schema_json<CloudVolumeMeta>().contains("CloudVolumeMeta")
+    assert std.Component.component_schema_json<SurfaceReceiverMeta>().contains("SurfaceReceiverMeta")
+    assert std.Component.component_schema_json<LightningAnchorMeta>().contains("LightningAnchorMeta")
+
+    // Grant enforcement: Read-only context rejected on atmosphere.configure (Stage) & atmosphere.clear (Stage)
+    let reader = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-0")
+    assert (try pe_plugin.dispatch_author_command(ap, creg, mut reader, "atmosphere.configure", "{\"value\":{\"preset\":\"harbour\"}}")).is_err()
+    assert (try pe_plugin.dispatch_author_command(ap, creg, mut reader, "atmosphere.clear", "{}")).is_err()
+
+    // Read + Stage + Execute context succeeds across configure -> inspect -> sample -> clear
+    let editor = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage).with(.Execute), "rev-1")
+    let cfg_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.configure", "{\"value\":{\"preset\":\"harbour\"}}")?
+    assert cfg_res.contains("\"active\":true")
+    let ins_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.inspect", "{}")?
+    assert ins_res.contains("\"active\":true") && ins_res.contains("\"configured\":true") && ins_res.contains("\"maxRegions\":1000000")
+    let smp_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.sample", "{\"points\":[[-240,40,0]],\"tick\":20}")?
+    assert smp_res.contains("\"samples\":[")
+    let clr_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.clear", "{}")?
+    assert clr_res.contains("\"cleared\":true")
+
+    // Cooker workflows: describe, create, edit, validate, frames, compile, 48 kHz timeline
+    let desc = cook_handle("describe", jobj_empty())?
+    assert jhas(desc, "presets") && jhas(desc, "audioPresets") && jhas(desc, "limits")
+    let created = cook_handle("create", std.json.Value.parse("{\"preset\":\"harbour\"}")?)?
+    let doc = jget(created, "source") ?? jnull()
+    let doc_json = jencode_canonical(doc)
+    let doc_wrap = std.json.Value.parse("{\"source\":${doc_json}}")?
+    let val = cook_handle("validate", doc_wrap)?
+    assert jhas(val, "canonicalSha256") && jhas(val, "gridCells")
+    let compiled = cook_handle("compile", std.json.Value.parse("{\"source\":${doc_json},\"start\":1,\"count\":4}")?)?
+    assert jhas(compiled, "report") && jhas(compiled, "commands") && jhas(compiled, "pluginConfig")
+
+    // Timeline 48 kHz thunder delay verification (800 samples/tick)
+    let tl = cook_handle("timeline", doc_wrap)?
+    let tl_obj = jget(tl, "timeline") ?? jnull()
+    assert jhas(tl_obj, "events") && (jget(tl_obj, "audioHz") ?? ju32(0u32)).as_f64() == .Some(48_000.0)
+}
+
+// ============================================================================
+// 12. Rust `f51dca77f` Differential Numerical Parity (BIT-EXACT Snapshots & Sky)
+// ============================================================================
+
+test "rust_f51dca77f_differential_parity_sim_field_lights_sky_sh_clouds" {
+    let poses = PoseTable.new()
+    let proj = AtmosphereProjectView.default()
+    let w = Weather.default()
+
+    // --- A. Harbour 20-tick simulation + strike 42: BIT-EXACT Rust `f51dca77f` BLAKE3 snapshot! ---
+    let h_state = AtmosphereState.from_project(proj, make_preset_strike_cfg("harbour"))?
+    for t in 1u32..=20u32 { h_state.step_tick(t, w, poses) }
+    let h_snap = pe_plugin.PluginState.snapshot(h_state)
+    let h_digest = pe_plugin.PluginState.digest(h_state)
+    assert h_snap.len() == 6602u64
+    assert h_digest == "48045a3bc3f71a3f7553ff9f78504da68754dc9321cf0e7d24a3b33e98ab9b7d"
+
+    // Exact harbour squall sample at [-240, 40, 0]
+    let h_sq = pe_plugin.AtmosphereField.sample(h_state, pe_math.Vec3.new(-240.0f32, 40.0f32, 0.0f32), 20.0f32 / 60.0f32)
+    assert approx_vec3(h_sq.wind, 15.6866550f32, -0.6914153f32, 4.2606678f32, 1.0e-5f32)
+    assert approx(h_sq.rain, 0.9f32, 1.0e-6f32)
+    assert approx(h_sq.clouds, 0.84f32, 1.0e-6f32)
+    assert approx(h_sq.fog, 0.77f32, 1.0e-6f32)
+    assert approx(h_sq.sun_strength, 2.448f32, 1.0e-5f32)
+    assert approx(h_sq.mist_density, 0.007f32, 1.0e-6f32)
+
+    // --- B. Mountain 20-tick simulation + strike 42: BIT-EXACT Rust `f51dca77f` BLAKE3 snapshot! ---
+    let m_state = AtmosphereState.from_project(proj, make_preset_strike_cfg("mountain"))?
+    for t in 1u32..=20u32 { m_state.step_tick(t, w, poses) }
+    let m_snap = pe_plugin.PluginState.snapshot(m_state)
+    let m_digest = pe_plugin.PluginState.digest(m_state)
+    assert m_snap.len() == 6602u64
+    assert m_digest == "0e54dcd2c8999540d914a0801d40407f1109cc00b5cdda683ea0d2dc97d63a40"
+
+    let m_s0 = pe_plugin.AtmosphereField.sample(m_state, pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 20.0f32 / 60.0f32)
+    assert approx_vec3(m_s0.wind, 6.3159513f32, -0.0650131f32, -4.5202856f32, 1.0e-5f32)
+    assert approx(m_s0.snow, 0.88f32, 1.0e-6f32)
+    assert approx(m_s0.clouds, 0.84f32, 1.0e-6f32)
+    assert approx(m_s0.fog, 0.87f32, 1.0e-6f32)
+    assert approx(m_s0.sun_strength, 2.2475774f32, 1.0e-5f32)
+    assert approx(m_s0.mist_density, 0.017f32, 1.0e-6f32)
+
+    // Grid sample parity vs Rust oracle
+    let gs = m_state.sample_grid_field([4.0f32, 2.0f32, -3.0f32])
+    assert gs.inside && gs.mask == 251u32
+    assert approx(gs.lanes[0u64], 1.23181f32, 1.0e-5f32)
+    assert approx(gs.lanes[3u64], 0.83913916f32, 1.0e-5f32)
+    assert approx(gs.lanes[5u64], 0.8771338f32, 1.0e-5f32)
+
+    // --- C. Physical Sky Ephemeris, Air Transmittance, SkyLookup Multi-Scatter, SH & Clouds vs Rust ---
+    let o = Optics.default()
+    let sw = Weather.default()
+    sw.clouds = 0.65f32
+    sw.rain = 0.25f32
+    sw.fog = 0.15f32
+
+    let src = SkySource.evaluate(o, sw, 120.0f32, 18.5f32, 1.0f32)
+    assert approx_vec3(src.sun, -0.6496700f32, 0.5906501f32, -0.4786036f32, 1.0e-5f32)
+    assert approx(src.solar_visibility, 1.0f32, 1.0e-6f32)
+    assert approx(src.phase, 1.0f32, 1.0e-6f32)
+    assert !src.is_moon
+    assert approx_vec3(src.direct, 3.7470491f32, 3.2413986f32, 2.5382032f32, 2.0e-4f32)
+    assert approx_vec3(src.solar_tau, 0.2068253f32, 0.3315862f32, 0.5450441f32, 2.0e-5f32)
+
+    let air = Air.new(o)
+    let canon = src.for_lookup(o, sw, 18.5f32, 1.0f32, .Compact)
+    let lk = SkyLookup.integrate(o, canon, .Compact, .Some(air))
+    assert lk.size[0u64] == 64u32 && lk.size[1u64] == 24u32
+    assert approx_vec3(lk.ambient, 0.1419421f32, 0.1820151f32, 0.2282823f32, 1.0e-4f32)
+    assert approx_vec3(lk.indirect, 0.0386723f32, 0.0588115f32, 0.0798399f32, 1.0e-4f32)
+    assert approx_vec3(lk.optical_depth, 0.1224809f32, 0.1964009f32, 0.3227398f32, 1.0e-4f32)
+    assert approx_vec4(lk.pixels[0u64], 0.6433033f32, 0.5853264f32, 0.4746170f32, 0.0001209f32, 2.0e-4f32)
+    assert approx_vec4(lk.pixels[12u64 * 64u64 + 32u64], 0.1112644f32, 0.1649870f32, 0.2313787f32, 0.5198827f32, 2.0e-4f32)
+    assert approx_vec4(lk.pixels[23u64 * 64u64], 0.0404819f32, 0.0634825f32, 0.1041046f32, 0.8323783f32, 2.0e-4f32)
+
+    // Aerial perspective & ResolvedClouds parity
+    let aer = aerial(o, sw)
+    assert approx_vec4(aer, 0.0002616f32, 14.0f32, 0.0f32, 0.0001918f32, 1.0e-5f32)
+    let od = optical_depth(pe_math.Vec3.new(0.0f32, 120.0f32, 0.0f32), pe_math.Vec3.new(1500.0f32, 220.0f32, -800.0f32), aer)
+    assert approx(od, 0.3266567f32, 1.0e-4f32)
+    assert approx(attenuation(od), 0.7213313f32, 1.0e-4f32)
+    assert approx(dark_exposure(o, src), 1.0f32, 1.0e-6f32)
+    assert approx(ambient_gain(sw), 0.955f32, 1.0e-6f32)
+
+    let env = SkyEnvironment {
+        has_authored_sky: false, day_cycle: 1.0f32, drawn_light: false,
+        optics: .Some(o), clouds: .Some(Clouds.default()),
+    }
+    let rc = ResolvedClouds.resolve(env, sw)
+    assert rc.active && rc.shadow_active && !rc.cirrus_active
+    assert approx(rc.overcast_factor(), 0.50375f32, 1.0e-5f32)
+    assert approx(rc.drawn_cover(), 0.0f32, 1.0e-6f32)
+    assert approx(rc.mean_transmittance(0.5f32), 0.6305656f32, 1.0e-5f32)
+}
+
+// ============================================================================
+// 13. `pkg/verify` Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_snapshot_restore_and_negative_zero_invariance" {
+    verify.property(seed: 20261226u64, trials: 64u64) { mut t =>
+        let tick = t.uint_span(1u64, 30u64).to_u32()
+        let rain = t.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let snow = t.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let wx = t.int_span(-20i64, 20i64).to_f32()
+        let wz = t.int_span(-20i64, 20i64).to_f32()
+
+        let cfg = AtmosphereConfig.default()
+        cfg.active = true
+        let r = RegionConfig.default()
+        r.id = 1u32
+        r.wind = .Some([wx, 0.0f32, wz])
+        r.rain = .Some(rain)
+        r.snow = .Some(snow)
+        cfg.regions.push(move r)
+        let proj = AtmosphereProjectView.default()
+        let state = AtmosphereState.from_project(proj, cfg) catch { AtmosphereError { .. } => return false }
+        state.step_tick(tick, Weather.default(), PoseTable.new())
+
+        let snap1 = pe_plugin.PluginState.snapshot(state)
+        let d1 = pe_plugin.PluginState.digest(state)
+        let rt = AtmosphereState.default()
+        if (try pe_plugin.PluginState.restore(mut rt, snap1.view_of())).is_err() { return false }
+        let snap2 = pe_plugin.PluginState.snapshot(rt)
+        let d2 = pe_plugin.PluginState.digest(rt)
+        d1 == d2 && snap1 == snap2
+    }
+}
+
+test "verify_pbt_floating_origin_shift_additivity_and_field_invariance" {
+    let base_cfg = make_preset_strike_cfg("mountain")
+    let proj = AtmosphereProjectView.default()
+    let base_state = AtmosphereState.from_project(proj, base_cfg)?
+    base_state.step_tick(7u32, Weather.default(), PoseTable.new())
+    let base_snap = pe_plugin.PluginState.snapshot(base_state)
+
+    verify.property(seed: 77421u64, trials: 48u64) { mut t =>
+        let dx = t.int_span(-1024i64, 1024i64).to_f32()
+        let dy = t.int_span(-128i64, 128i64).to_f32()
+        let dz = t.int_span(-1024i64, 1024i64).to_f32()
+        let px = t.int_span(-64i64, 64i64).to_f32()
+        let py = t.int_span(0i64, 32i64).to_f32()
+        let pz = t.int_span(-64i64, 64i64).to_f32()
+
+        let shifted = AtmosphereState.default()
+        if (try pe_plugin.PluginState.restore(mut shifted, base_snap.view_of())).is_err() { return false }
+        let delta = pe_math.Vec3.new(dx, dy, dz)
+        let sim = AtmosphereSimPlugin {}
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut shifted, delta)).is_err() { return false }
+
+        let p = pe_math.Vec3.new(px, py, pz)
+        let s1 = pe_plugin.AtmosphereField.sample(base_state, p, 7.0f32 / 60.0f32)
+        let s2 = pe_plugin.AtmosphereField.sample(shifted, p.add(delta), 7.0f32 / 60.0f32)
+        approx_vec3(s1.wind, s2.wind.x, s2.wind.y, s2.wind.z, 1.0e-3f32)
+            && approx(s1.rain, s2.rain, 1.0e-4f32)
+            && approx(s1.snow, s2.snow, 1.0e-4f32)
+            && approx(s1.clouds, s2.clouds, 1.0e-4f32)
+    }
+}
+
+test "verify_pbt_weather_field_bounds_and_shelter_monotonicity" {
+    let base_cfg = AtmosphereConfig.default()
+    base_cfg.active = true
+    let r = RegionConfig.default()
+    r.id = 1u32
+    r.center = [0.0f32, 0.0f32, 0.0f32]
+    r.radii = [100.0f32, 100.0f32, 100.0f32]
+    r.rain = .Some(0.8f32)
+    r.snow = .Some(0.4f32)
+    base_cfg.regions.push(move r)
+    let sf = SurfaceConfig.default()
+    sf.id = 1u32
+    sf.center = [0.0f32, 0.0f32, 0.0f32]
+    sf.radii = [10.0f32, 10.0f32, 10.0f32]
+    sf.shelter = true
+    base_cfg.surfaces.push(move sf)
+    let proj = AtmosphereProjectView.default()
+    let st = AtmosphereState.from_project(proj, base_cfg)?
+    st.step_tick(5u32, Weather.default(), PoseTable.new())
+
+    verify.property(seed: 13579u64, trials: 128u64) { mut t =>
+        let px = t.int_span(-120i64, 120i64).to_f32()
+        let py = t.int_span(-40i64, 80i64).to_f32()
+        let pz = t.int_span(-120i64, 120i64).to_f32()
+        let s = pe_plugin.AtmosphereField.sample(st, pe_math.Vec3.new(px, py, pz), 5.0f32 / 60.0f32)
+        s.rain >= 0.0f32 && s.rain <= 1.0f32
+            && s.snow >= 0.0f32 && s.snow <= 1.0f32
+            && s.clouds >= 0.0f32 && s.clouds <= 1.0f32
+            && s.fog >= 0.0f32 && s.fog <= 4.0f32
+            && s.wetness >= 0.0f32 && s.wetness <= 1.0f32
+            && s.snow_cover >= 0.0f32 && s.snow_cover <= 1.0f32
+            && std.f32.is_finite(s.wind.x) && std.f32.is_finite(s.wind.y) && std.f32.is_finite(s.wind.z)
+    }
+}
+
+test "verify_pbt_shadow_projection_orthonormality_and_sun_invariance" {
+    verify.property(seed: 98765u64, trials: 128u64) { mut t =>
+        let sx = t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let sy = t.uint_span(15u64, 100u64).to_f32() * 0.01f32
+        let sz = t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let sun = pe_math.Vec3.new(sx, sy, sz).normalize()
+        let cx = t.int_span(-500i64, 500i64).to_f32()
+        let cz = t.int_span(-500i64, 500i64).to_f32()
+        let (row_u, row_v) = shadow_projection(pe_math.Vec3.new(cx, 50.0f32, cz), 1200.0f32, sun, 12_000.0f32, 512u32)
+        let u = pe_math.Vec3.new(row_u.x, row_u.y, row_u.z)
+        let v = pe_math.Vec3.new(row_v.x, row_v.y, row_v.z)
+        let ortho = approx(u.dot(v), 0.0f32, 1.0e-6f32)
+            && approx(u.dot(sun), 0.0f32, 1.0e-6f32)
+            && approx(v.dot(sun), 0.0f32, 1.0e-6f32)
+            && approx(u.length(), v.length(), 1.0e-6f32)
+        let p = pe_math.Vec3.new(cx + 25.0f32, 100.0f32, cz - 40.0f32)
+        let p2 = p.add(sun.scale(500.0f32))
+        let inv = approx(p.dot(u) + row_u.w, p2.dot(u) + row_u.w, 1.0e-4f32)
+            && approx(p.dot(v) + row_v.w, p2.dot(v) + row_v.w, 1.0e-4f32)
+        ortho && inv
+    }
+}
+
+// ============================================================================
+// 14. Wasm Session Harness Native Smoke & Digest Consistency
+// ============================================================================
+
+test "wasm_session_native_harness_smoke_and_digest_match" {
+    let h_buf: [u8; 64] = [0u8; 64]
+    assert run_atmosphere_sim_digest(0u32, 20u32, mut h_buf) == 64u32
+    let h_hex = std.text.from_utf8_slice(h_buf)?
+    assert h_hex == "48045a3bc3f71a3f7553ff9f78504da68754dc9321cf0e7d24a3b33e98ab9b7d"
+
+    let m_buf: [u8; 64] = [0u8; 64]
+    assert run_atmosphere_sim_digest(1u32, 20u32, mut m_buf) == 64u32
+    let m_hex = std.text.from_utf8_slice(m_buf)?
+    assert m_hex == "0e54dcd2c8999540d914a0801d40407f1109cc00b5cdda683ea0d2dc97d63a40"
+
+    let sky_buf: [u8; 64] = [0u8; 64]
+    assert run_atmosphere_sky_digest(mut sky_buf) == 64u32
+
+    let handle = atmosphere_session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert atmosphere_session_frame(handle, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert hdr[0u64] == pe_gpu_abi.ABI_VERSION
+    assert hdr[5u64] >= 2u32 // draw_calls (sprites + storm volume; clouds raymarch is compute)
+    assert hdr[6u64] >= 10u32 // compute_dispatches
+    let n_cmds = hdr[1u64].to_u64()
+    let cmds = Vec.filled<u32>(n_cmds, 0u32)
+    assert atmosphere_session_read_cmds(handle, mut cmds.items.slice_mut(0u64, n_cmds)) == hdr[1u64]
+    assert pe_gpu_abi.validate_command_words(cmds.view_of()) is .Some(cnt) && cnt == hdr[3u64]
+    let sess_hex: [u8; 64] = [0u8; 64]
+    assert atmosphere_session_state_digest(handle, mut sess_hex) == 64u32
+    assert atmosphere_session_close(handle)
+}
+
+test "all_remaining_queries_sample_batch_branch_budget_cloud_surface_events_contribution" {
+    let cfg = make_preset_strike_cfg("harbour")
+    let proj = AtmosphereProjectView.default()
+    let state = AtmosphereState.from_project(proj, cfg)?
+    let poses = PoseTable.new()
+    for t in 1u32..=7u32 { state.step_tick(t, Weather.default(), poses) }
+
+    // sampleBatch (4 points at once)
+    let sb = state.query_json("sampleBatch", std.json.Value.parse("{\"points\":[[-240,40,0],[0,2,0],[12,1.5,-8],[0,36,0]]}")?)?
+    assert jhas(sb, "rain") && jhas(sb, "wind") && jhas(sb, "sheltered")
+
+    // budget
+    let bg = state.query_json("budget", jnull())?
+    assert jhas(bg, "activeTransitions") && jhas(bg, "lightBytes") && jhas(bg, "rebuilds")
+
+    // cloud & surface & events & branch & contribution
+    let cl = state.query_json("cloud", std.json.Value.parse("{\"id\":1}")?)?
+    assert (jget(cl, "found") ?? jbool(false)).as_bool() == .Some(true)
+    let sf = state.query_json("surface", std.json.Value.parse("{\"id\":1}")?)?
+    assert (jget(sf, "found") ?? jbool(false)).as_bool() == .Some(true)
+    let ev = state.query_json("events", std.json.Value.parse("{\"from\":0,\"to\":100}")?)?
+    assert (jget(ev, "found") ?? jbool(false)).as_bool() == .Some(true)
+    let br = state.query_json("branch", std.json.Value.parse("{\"id\":42,\"segment\":0}")?)?
+    assert (jget(br, "found") ?? jbool(false)).as_bool() == .Some(true)
+    let ct = state.query_json("contribution", std.json.Value.parse("{\"point\":[-240,40,0]}")?)?
+    assert (jget(ct, "found") ?? jbool(false)).as_bool() == .Some(true)
+    assert jhas(ct, "weight") && jhas(ct, "rain") && jhas(ct, "flow")
+}
+
+test "cooker_interruption_switch_timing_and_48khz_thunder_delay" {
+    // Verify cooker edit appends a strike + track with discrete switchTick and exact 48 kHz delay
+    let created = cook_handle("create", std.json.Value.parse("{\"preset\":\"harbour\"}")?)?
+    let src = jget(created, "source") ?? jnull()
+    let src_json = jencode_canonical(src)
+
+    // Edit with an additional distant strike at [686, 0, 0] (~2.0 s sound delay at 343 m/s -> 120 ticks -> start 12 + 120 = 132)
+    let edited = cook_handle("edit", std.json.Value.parse("{\"source\":${src_json},\"appendStrike\":{\"id\":99,\"issue\":10,\"startTick\":12,\"point\":[686,0,0],\"height\":80,\"intensity\":0.9,\"attack\":1,\"decay\":10,\"seed\":7,\"lightLumens\":80000,\"lightRadius\":32}}")?)?
+    let src2 = jget(edited, "source") ?? jnull()
+    let src2_json = jencode_canonical(src2)
+    let tl = cook_handle("timeline", std.json.Value.parse("{\"source\":${src2_json},\"listener\":[0,0,0]}")?)?
+    let tl_obj = jget(tl, "timeline") ?? jnull()
+    let events_v = jget(tl_obj, "events") ?? jnull()
+    let found_99 = false
+    match events_v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if (jget(items[i], "id") ?? ju32(0u32)).as_f64() == .Some(99.0) {
+                    found_99 = true
+                    let guest_tick = (jget(items[i], "guestThunderTick") ?? ju32(0u32)).as_f64() ?? 0.0
+                    let due_tick = (jget(items[i], "dueTick") ?? ju32(0u32)).as_f64() ?? 0.0
+                    let dist = (jget(items[i], "distanceM") ?? jf64(0.0)).as_f64() ?? 0.0
+                    // 686m / 343 m/s = 2.0s = 120 ticks; startTick 12 + 120 = 132
+                    assert dist >= 685.9 && dist <= 686.1
+                    assert guest_tick == 132.0
+                    assert due_tick == 132.0
+                }
+            }
+        }
+        _ => {}
+    }
+    assert found_99
+
+    // Cooker rejects unrecognized fields cleanly
+    assert (try cook_handle("validate", std.json.Value.parse("{\"preset\":\"harbour\",\"bogus\":123}")?)).is_err()
+}

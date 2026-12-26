@@ -1,0 +1,70 @@
+#ifndef PE_SCRIPT_DL_H
+#define PE_SCRIPT_DL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct PeScriptAbiTagC {
+    uint32_t abi_version;
+    uint32_t flags;
+    uint64_t state_layout_hash;
+    uint64_t module_hash;
+} PeScriptAbiTagC;
+
+typedef struct PeScriptCallResult {
+    int32_t status;
+    uint32_t out_len;
+    uint64_t fuel_used;
+    uint64_t reserved;
+} PeScriptCallResult;
+
+_Static_assert(sizeof(PeScriptAbiTagC) == 24, "PeScriptAbiTagC must be 24 bytes");
+_Static_assert(_Alignof(PeScriptAbiTagC) == 8, "PeScriptAbiTagC must be 8-byte aligned");
+_Static_assert(offsetof(PeScriptAbiTagC, abi_version) == 0, "abi_version offset");
+_Static_assert(offsetof(PeScriptAbiTagC, flags) == 4, "flags offset");
+_Static_assert(offsetof(PeScriptAbiTagC, state_layout_hash) == 8, "state_layout_hash offset");
+_Static_assert(offsetof(PeScriptAbiTagC, module_hash) == 16, "module_hash offset");
+
+_Static_assert(sizeof(PeScriptCallResult) == 24, "PeScriptCallResult must be 24 bytes");
+_Static_assert(_Alignof(PeScriptCallResult) == 8, "PeScriptCallResult must be 8-byte aligned");
+_Static_assert(offsetof(PeScriptCallResult, status) == 0, "status offset");
+_Static_assert(offsetof(PeScriptCallResult, out_len) == 4, "out_len offset");
+_Static_assert(offsetof(PeScriptCallResult, fuel_used) == 8, "fuel_used offset");
+_Static_assert(offsetof(PeScriptCallResult, reserved) == 16, "reserved offset");
+
+int32_t pe_script_dl_layout_check(
+    uint64_t tag_size, uint64_t tag_align,
+    uint64_t res_size, uint64_t res_align
+);
+
+int32_t pe_script_dl_open(
+    const uint8_t* path_ptr, size_t path_len,
+    uint64_t* out_handle,
+    uint8_t* err_buf, size_t err_cap,
+    uint64_t* out_err_len
+);
+
+int32_t pe_script_dl_query_abi(
+    uint64_t handle,
+    PeScriptAbiTagC* out_tag
+);
+
+int32_t pe_script_dl_invoke(
+    uint64_t handle,
+    const uint8_t* state_in_ptr, size_t state_in_len,
+    const uint8_t* input_ptr, size_t input_len,
+    uint8_t* state_out_ptr, size_t state_out_cap,
+    PeScriptCallResult* out_res
+);
+
+int32_t pe_script_dl_close(uint64_t handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

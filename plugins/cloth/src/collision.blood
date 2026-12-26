@@ -1,0 +1,641 @@
+/// Swept rigid, analytical config collider, self, scene, and terrain contacts for indexed cloth.
+/// Exact 1:1 `@deterministic` port of `plugins/cloth/src/collision.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@derive(Copy, Eq, Show)
+pub struct Motion {
+    pub body: Obstacle
+    pub before: pe_math.Vec3
+    pub rotation: [f32; 4]
+}
+
+pub fn Motion.default() -> Motion {
+    Motion {
+        body: Obstacle.default()
+        before: pe_math.Vec3.zero()
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+@deterministic
+pub fn Motion.at(m: Motion, t: f32) -> Obstacle {
+    let out = m.body
+    out.center = m.before.add(m.body.center.sub(m.before).scale(t))
+    out.q = quat_nlerp(m.rotation, m.body.q, t)
+    out
+}
+
+pub struct CollisionWorld {
+    pub shapes: [Motion; 3]
+    pub extra: Vec<Obstacle>
+    pub group_normal: pe_math.Vec3
+    pub paired: Vec<bool>
+    pub initial: Vec<pe_math.Vec3>
+    pub ground: Vec<GroundSample>
+    pub hit: Vec<Contact>
+    pub exchange: Vec<pe_math.Vec3>
+}
+
+pub fn CollisionWorld.new(n: u64) -> CollisionWorld {
+    CollisionWorld {
+        shapes: [Motion.default(); 3]
+        extra: Vec.new<Obstacle>()
+        group_normal: pe_math.Vec3.zero()
+        paired: Vec.filled<bool>(n, false)
+        initial: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        ground: Vec.filled<GroundSample>(n, GroundSample.default())
+        hit: Vec.filled<Contact>(n, Contact.default())
+        exchange: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    }
+}
+
+pub fn CollisionWorld.init(
+    mut cw: CollisionWorld,
+    mut p: Sheet,
+    c: PanelFabric,
+    s: Surface,
+    shift: pe_math.Vec3,
+    reset: bool,
+    tick: u32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    physics: ClothPhysicsWorld,
+    extra_colliders: [Obstacle],
+) fails { ClothError } {
+    cw.extra.clear()
+    for i in 0u64..extra_colliders.len() {
+        let o = extra_colliders[i]
+        if o.shape != .None {
+            let loc = o
+            loc.center = loc.center.sub(p.origin)
+            cw.extra.push(loc)
+        }
+    }
+    let id0: Option<str> = if c.collide_owner { .Some(p.owner.clone()) } else { .None }
+    let id1 = c.support_at(0u64)
+    let id2 = c.support_at(1u64)
+    for i in 0u64..3u64 {
+        let id_opt: Option<str> = if i == 0u64 {
+            match id0 { .Some(v) => .Some(v.clone()), .None => .None }
+        } else if i == 1u64 {
+            match id1 { .Some(v) => .Some(v.clone()), .None => .None }
+        } else {
+            match id2 { .Some(v) => .Some(v.clone()), .None => .None }
+        }
+        let shape = Obstacle.filtered(physics, match id_opt { .Some(v) => .Some(v.clone()), .None => .None }, s.collision_group, s.collision_mask)
+        if shape.shape == .None {
+            p.set_previous(i, Tracked.default())
+            cw.shapes[i] = Motion.default()
+            continue
+        }
+        let .Some(id) = id_opt else { continue }
+        shape.center = shape.center.sub(p.origin)
+        let old = p.get_previous(i)
+        let history = match old.id { .Some(oid) => oid == id && !reset, .None => false }
+        let last = if history { old.center.add(shift) } else { shape.center }
+        let q = if history { old.rotation } else { shape.q }
+        let support_start: Option<SupportStartComponent> = match records.get_view(id) {
+            .Some(rec) => rec.support_start
+            .None => .None
+        }
+        let seeded = i > 0u64 && s.continuous && !history && (!reset || p.tick == 0u32) && match support_start {
+            .Some(st) => st.tick == tick
+            .None => false
+        }
+        if seeded {
+            if support_start is .Some(st) {
+                last = pe_math.Vec3.from_array(st.translation).sub(p.origin)
+                q = st.rotation
+                let norm = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+                if norm < 0.999f32 || norm > 1.001f32 || shape.center.sub(last).length_squared() > 0.8001f32 * 0.8001f32 {
+                    fail cloth_err("cloth SupportStart on ${id} has invalid pose or jump")
+                }
+            }
+        }
+        if history || seeded {
+            let measured = shape.center.sub(last).scale(60.0f32)
+            if measured.length_squared() > 1.0e-8f32 {
+                shape.linear = vec_limit(measured, 48.0f32)
+            }
+        }
+        p.set_previous(i, Tracked { id: .Some(id.clone()), center: shape.center, rotation: shape.q })
+        cw.shapes[i] = Motion { body: shape, before: last, rotation: q }
+    }
+    if s.continuous {
+        coupled_begin(mut cw, mut p)
+    }
+}
+
+@deterministic
+priv fn sweep_enter(a: pe_math.Vec3, d: pe_math.Vec3, r: f32) -> f32 {
+    let q = d.length_squared()
+    let b = d.dot(a)
+    let c = a.length_squared() - r * r
+    let disc = b * b - q * c
+    if c < 0.0f32 || q < 1.0e-10f32 || b >= 0.0f32 || disc < 0.0f32 {
+        return 2.0f32
+    }
+    (-b - sqrt_f32(disc)) / q
+}
+
+@deterministic @inline
+priv fn sweep_past(start: f32, finish: f32, extent: f32) -> bool {
+    (start > extent && finish > extent) || (start < -extent && finish < -extent)
+}
+
+@deterministic
+priv fn sweep_round(a: pe_math.Vec3, b: pe_math.Vec3, half: f32, r: f32) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
+    let bound = r + 1.0e-5f32
+    if sweep_past(a.x, b.x, bound) || sweep_past(a.z, b.z, bound) || sweep_past(a.y, b.y, bound + half) {
+        return .None
+    }
+    let d = b.sub(a)
+    let centre = pe_math.Vec3.new(0.0f32, half, 0.0f32)
+    let t = sweep_enter(a.sub(centre), d, r)
+    if half > 0.0f32 {
+        t = pe_math.f32_min(t, sweep_enter(a.add(centre), d, r))
+        let side = sweep_enter(pe_math.Vec3.new(a.x, 0.0f32, a.z), pe_math.Vec3.new(d.x, 0.0f32, d.z), r)
+        if std.f32.abs(a.y + d.y * side) < half {
+            t = pe_math.f32_min(t, side)
+        }
+    }
+    if t < 0.0f32 || t > 1.0f32 { return .None }
+    let pt = a.add(d.scale(t))
+    let normal = pt.sub(pe_math.Vec3.new(0.0f32, pe_math.f32_clamp(pt.y, -half, half), 0.0f32))
+    .Some((pt, normal.scale(1.0f32 / pe_math.f32_max(vec_len(normal), 1.0e-9f32))))
+}
+
+@deterministic
+priv fn sweep_box(a: pe_math.Vec3, b: pe_math.Vec3, h: pe_math.Vec3) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
+    let lo: f32 = 0.0f32
+    let hi: f32 = 1.0f32
+    let normal: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let from = a.to_array()
+    let d = b.sub(a).to_array()
+    let r = h.to_array()
+    for i in 0u64..3u64 {
+        if std.f32.abs(d[i]) < 1.0e-9f32 {
+            if std.f32.abs(from[i]) > r[i] { return .None }
+            continue
+        }
+        let t0 = (-r[i] - from[i]) / d[i]
+        let t1 = (r[i] - from[i]) / d[i]
+        let mn = pe_math.f32_min(t0, t1)
+        let mx = pe_math.f32_max(t0, t1)
+        if mn >= lo {
+            lo = mn
+            normal = [0.0f32, 0.0f32, 0.0f32]
+            normal[i] = copysign_f32(-1.0f32, -d[i])
+        }
+        hi = pe_math.f32_min(hi, mx)
+        if lo > hi { return .None }
+    }
+    if normal[0u64] == 0.0f32 && normal[1u64] == 0.0f32 && normal[2u64] == 0.0f32 { return .None }
+    .Some((a.add(b.sub(a).scale(lo)), pe_math.Vec3.from_array(normal)))
+}
+
+@deterministic
+pub fn swept_hit(old: Obstacle, now: Obstacle, a: pe_math.Vec3, end: pe_math.Vec3, margin: f32) -> Option<Contact> {
+    let start = unrotate_xyzw(a.sub(old.center), old.q)
+    let h = now.half
+    let res: Option<(pe_math.Vec3, pe_math.Vec3)> = match now.shape {
+        .Box => sweep_box(start, end, h.add(pe_math.Vec3.splat(margin)))
+        .Capsule => sweep_round(start, end, h.y, h.x + margin)
+        .Sphere => sweep_round(start, end, 0.0f32, h.x + margin)
+        .None => .None
+    }
+    let .Some((pt, n)) = res else { return .None }
+    let depth = pt.sub(end).dot(n)
+    if depth <= 0.0f32 { return .None }
+    .Some(Contact {
+        normal: rotate_xyzw(n, now.q)
+        depth
+        motion: now.linear.add(now.angular.cross(rotate_xyzw(pt, now.q)))
+    })
+}
+
+@deterministic
+pub fn collision_record(mut w: SurfaceWork, mut p: Sheet, i: u64, hit: Contact) -> bool {
+    if hit.depth <= 0.0f32 { return false }
+    if p.stats.contacts >= p.limit {
+        if p.stats.exhausted == 0u32 {
+            p.stats.first_rejected = i.to_u32()
+            p.stats.exhausted = 1u32
+            p.stats.limiting = 4u32
+        }
+        p.stats.rejections += 1u32
+        p.stats.residual = pe_math.f32_max(p.stats.residual, hit.depth)
+        return false
+    }
+    p.stats.contacts += 1u32
+    p.depth[i] = pe_math.f32_max(p.depth[i], hit.depth)
+    if w.collisions.hit[i].depth < hit.depth {
+        w.collisions.hit[i] = hit
+    }
+    true
+}
+
+@deterministic
+priv fn triangle_projection(x: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, n: pe_math.Vec3) -> Option<[f32; 3]> {
+    let edge = b.sub(a)
+    let opp = c.sub(a)
+    let den = edge.cross(opp).dot(n)
+    if std.f32.abs(den) < 1.0e-10f32 { return .None }
+    let y = x.sub(a).cross(opp).dot(n) / den
+    let z = edge.cross(x.sub(a)).dot(n) / den
+    let t = 1.0f32 - y - z
+    if t < -1.0e-4f32 || y < -1.0e-4f32 || z < -1.0e-4f32 { return .None }
+    .Some([t, y, z])
+}
+
+@deterministic
+priv fn resolve_self_contact(mut w: SurfaceWork, mut p: Sheet, s: Surface) {
+    let n = p.n.to_u64()
+    let words = (n + 31u64) / 32u64
+    for sk in 0u64..p.seams.to_u64() {
+        let stitch = p.weld[sk]
+        if stitch.cause != 0u32 { continue }
+        let a = stitch.a.to_u64()
+        let b = stitch.b.to_u64()
+        for wi in 0u64..words {
+            let union_w = w.around[a * words + wi] | w.around[b * words + wi]
+            w.around[a * words + wi] = union_w
+            w.around[b * words + wi] = union_w
+        }
+    }
+    let max_r: f32 = 0.0f32
+    for i in 0u64..n { max_r = pe_math.f32_max(max_r, w.materials[i][1u64]) }
+    let node_low = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    let node_high = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    for i in 0u64..n {
+        let u = w.x[i]
+        let v = if s.continuous { p.x[i] } else { u }
+        node_low[i] = u.min(v)
+        node_high[i] = u.max(v)
+    }
+    for f in 0u64..s.triangles.to_u64() {
+        let a = s.faces[3u64 * f].to_u64()
+        let b = s.faces[3u64 * f + 1u64].to_u64()
+        let c = s.faces[3u64 * f + 2u64].to_u64()
+        let x = w.x[a]; let y = w.x[b]; let z = w.x[c]
+        let q = y.sub(x).cross(z.sub(x))
+        if q.length_squared() < 1.0e-14f32 { continue }
+        let norm = q.scale(1.0f32 / vec_len(q))
+        let skin = (w.materials[a][1u64] + w.materials[b][1u64] + w.materials[c][1u64]) * (1.0f32 / 3.0f32)
+        let gap = pe_math.Vec3.splat(max_r + skin)
+        let low = x.min(y).min(z).sub(gap)
+        let high = x.max(y).max(z).add(gap)
+        for i in 0u64..n {
+            let l = node_low[i]; let h = node_high[i]
+            if l.x > high.x || h.x < low.x || l.y > high.y || h.y < low.y || l.z > high.z || h.z < low.z {
+                continue
+            }
+            let base = i * words
+            if (w.around[base + a / 32u64] & (1u32 << (a & 31u64).to_u32())) != 0u32
+                || (w.around[base + b / 32u64] & (1u32 << (b & 31u64).to_u32())) != 0u32
+                || (w.around[base + c / 32u64] & (1u32 << (c & 31u64).to_u32())) != 0u32
+            {
+                continue
+            }
+            let u = w.x[i]
+            p.stats.checks += 1u32
+            let distance = u.sub(x).dot(norm)
+            let old = p.x[i].sub(p.x[a]).dot(norm)
+            let side = copysign_f32(1.0f32, if std.f32.abs(old) > 1.0e-6f32 { old } else { distance })
+            let depth = w.materials[i][1u64] + skin - distance * side
+            if depth <= 0.0f32 { continue }
+            let .Some(bary) = triangle_projection(u, x, y, z, norm) else { continue }
+            let wa = bary[0u64]; let wb = bary[1u64]; let wc = bary[2u64]
+            let total = w.inverse[i] + w.inverse[a] * wa * wa + w.inverse[b] * wb * wb + w.inverse[c] * wc * wc
+            if total < 1.0e-10f32 {
+                p.stats.residual = pe_math.f32_max(p.stats.residual, depth)
+                continue
+            }
+            let normal = norm.scale(side)
+            let motion = p.v[a].scale(wa).add(p.v[b].scale(wb)).add(p.v[c].scale(wc))
+            if !collision_record(mut w, mut p, i, Contact { normal, motion, depth }) { return }
+            let move_by = normal.scale(depth / total)
+            w.x[i] = w.x[i].add(move_by.scale(w.inverse[i]))
+            w.x[a] = w.x[a].sub(move_by.scale(wa * w.inverse[a]))
+            w.x[b] = w.x[b].sub(move_by.scale(wb * w.inverse[b]))
+            w.x[c] = w.x[c].sub(move_by.scale(wc * w.inverse[c]))
+            p.stats.self_hits += 1u32
+            if old * distance < 0.0f32 { p.stats.sweeps += 1u32 }
+            let remain = w.materials[i][1u64] + skin
+                - w.x[i].sub(w.x[a].scale(wa)).sub(w.x[b].scale(wb)).sub(w.x[c].scale(wc)).dot(normal)
+            p.stats.residual = pe_math.f32_max(p.stats.residual, remain)
+        }
+    }
+}
+
+@deterministic
+priv fn resolve_scene_contact(
+    p: Sheet,
+    s: Surface,
+    i: u64,
+    to: pe_math.Vec3,
+    radius: f32,
+    physics: ClothPhysicsWorld,
+) -> Option<Contact> {
+    let delta = to.sub(p.x[i])
+    let sweep = s.continuous && delta.length_squared() > 1.0e-12f32
+    let start_w = if sweep { p.origin.add(p.x[i]) } else { p.origin.add(to) }
+    let .Some(hit) = physics.query_sphere(p.owner, s.collision_group, s.collision_mask, start_w, delta, radius, sweep) else {
+        return .None
+    }
+    let normal = pe_math.Vec3.from_array(hit.normal)
+    let depth = if sweep {
+        pe_math.f32_max(hit.penetration, -delta.dot(normal) * (1.0f32 - hit.fraction))
+    } else {
+        hit.penetration
+    }
+    if depth <= 0.0f32 { return .None }
+    .Some(Contact { normal, depth, motion: pe_math.Vec3.zero() })
+}
+
+@deterministic
+pub fn collision_resolve(
+    mut w: SurfaceWork,
+    mut p: Sheet,
+    c: PanelFabric,
+    s: Surface,
+    phase: u32,
+    h: f32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut physics: ClothPhysicsWorld,
+    terrain: ClothTerrain,
+) {
+    let any_shape = w.collisions.shapes[0u64].body.shape != .None
+        || w.collisions.shapes[1u64].body.shape != .None
+        || w.collisions.shapes[2u64].body.shape != .None
+    if !c.terrain && !s.scene_contact && !s.self_contact && w.collisions.extra.is_empty() && !any_shape {
+        return
+    }
+    let n = p.n.to_u64()
+    for i in 0u64..n {
+        w.collisions.hit[i] = Contact.default()
+        w.collisions.exchange[i] = pe_math.Vec3.zero()
+    }
+    if s.self_contact {
+        resolve_self_contact(mut w, mut p, s)
+    }
+    if c.terrain && terrain.has_ground() {
+        for i in 0u64..n {
+            w.collisions.ground[i] = GroundSample.sample(terrain, p.origin.add(p.x[i]), p.origin.add(w.x[i]))
+        }
+    } else {
+        for i in 0u64..n { w.collisions.ground[i] = GroundSample.default() }
+    }
+    let start = [Obstacle.default(); 3]
+    let end = [Obstacle.default(); 3]
+    for k in 0u64..3u64 {
+        let m = w.collisions.shapes[k]
+        if m.body.shape == .None { continue }
+        start[k] = m.at(phase.to_f32() / p.substeps.to_f32())
+        end[k] = m.at((phase + 1u32).to_f32() / p.substeps.to_f32())
+        let support_id: Option<str> = if k == 0u64 { .None } else { c.support_at(k - 1u64) }
+        if s.continuous && end[k].shape == .Capsule {
+            facet_capsule(mut w, mut p, s, start[k], end[k], match support_id { .Some(v) => .Some(v.clone()), .None => .None }, h, records, mut physics)
+        }
+        if k > 0u64 {
+            sphere_faces(mut w, mut p, s, start[k], end[k], support_id, h, records, mut physics)
+        }
+    }
+    let extra_len = w.collisions.extra.len()
+    for i in 0u64..n {
+        if w.inverse[i] == 0.0f32 { continue }
+        let thickness = w.materials[i][1u64]
+        if s.scene_contact {
+            p.stats.checks += 1u32
+            if resolve_scene_contact(p, s, i, w.x[i], thickness, physics) is .Some(hit) {
+                if collision_record(mut w, mut p, i, hit) {
+                    w.x[i] = w.x[i].add(hit.normal.scale(hit.depth))
+                    if s.continuous { p.stats.sweeps += 1u32 }
+                }
+            }
+        }
+        for k in 0u64..3u64 {
+            if end[k].shape == .None { continue }
+            p.stats.checks += 1u32
+            let arm = w.x[i].sub(end[k].center)
+            let local = unrotate_xyzw(arm, end[k].q)
+            let hit = end[k].project_local(arm, local, thickness)
+            if s.continuous {
+                if swept_hit(start[k], end[k], p.x[i], local, thickness) is .Some(sw) {
+                    if sw.depth >= hit.depth {
+                        hit = sw
+                        p.stats.sweeps += 1u32
+                    }
+                }
+            }
+            if collision_record(mut w, mut p, i, hit) {
+                if k != 0u64 { w.collisions.paired[i] = true }
+                w.x[i] = w.x[i].add(hit.normal.scale(hit.depth))
+            }
+        }
+        for ei in 0u64..extra_len {
+            let obs = w.collisions.extra[ei]
+            p.stats.checks += 1u32
+            let hit = obs.project(w.x[i], thickness)
+            if collision_record(mut w, mut p, i, hit) {
+                w.x[i] = w.x[i].add(hit.normal.scale(hit.depth))
+            }
+        }
+        let g = w.collisions.ground[i]
+        if g.has_ground {
+            let depth = if g.below {
+                w.x[i].y + thickness - (g.height - p.origin.y)
+            } else {
+                g.height - p.origin.y + thickness - w.x[i].y
+            }
+            if collision_record(mut w, mut p, i, Contact { normal: g.normal, motion: pe_math.Vec3.zero(), depth }) {
+                w.x[i].y = w.x[i].y + if g.below { -depth } else { depth }
+            }
+        }
+        if phase + 1u32 == p.substeps {
+            for k in 0u64..3u64 {
+                if end[k].shape != .None {
+                    p.stats.residual = pe_math.f32_max(p.stats.residual, end[k].project(w.x[i], thickness).depth)
+                }
+            }
+            for ei in 0u64..extra_len {
+                let obs = w.collisions.extra[ei]
+                p.stats.residual = pe_math.f32_max(p.stats.residual, obs.project(w.x[i], thickness).depth)
+            }
+        }
+    }
+    if s.continuous {
+        if phase + 1u32 == p.substeps && !vec3_is_zero(w.collisions.group_normal)
+            && p.stats.exhausted == 0u32 && p.stats.contacts > 0u32
+        {
+            coupled_finish(mut w, mut p, s, c, h, records, mut physics)
+        }
+        for k in 0u64..3u64 {
+            if end[k].shape == .Box {
+                box_faces(mut w, mut p, s, end[k])
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn sphere_faces(
+    mut w: SurfaceWork,
+    mut p: Sheet,
+    s: Surface,
+    from: Obstacle,
+    to: Obstacle,
+    support_id: Option<str>,
+    h: f32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut physics: ClothPhysicsWorld,
+) {
+    if to.shape != .Sphere { return }
+    let reaction = pe_math.Vec3.zero()
+    let feedback = s.return_impulse > 0.0f32 && p.authority && match support_id {
+        .Some(sid) => surface_authorized(p.owner, sid, records, physics)
+        .None => false
+    }
+    let body_inv: f32 = if feedback {
+        match support_id {
+            .Some(sid) => match physics.body(sid) { .Some(b) => 1.0f32 / b.mass, .None => 0.0f32 }
+            .None => 0.0f32
+        }
+    } else {
+        0.0f32
+    }
+    for k in 0u64..s.triangles.to_u64() {
+        let i = s.faces[k * 3u64].to_u64()
+        let j = s.faces[k * 3u64 + 1u64].to_u64()
+        let l = s.faces[k * 3u64 + 2u64].to_u64()
+        let a = w.x[i]; let b = w.x[j]; let c = w.x[l]
+        let cross = b.sub(a).cross(c.sub(a))
+        if cross.length_squared() < 1.0e-13f32 { continue }
+        let n = cross.scale(1.0f32 / vec_len(cross))
+        let d = to.center.sub(a).dot(n)
+        let old = from.center.sub(p.x[i]).dot(n)
+        let direction = if s.continuous { old } else { d }
+        let normal = n.scale(copysign_f32(-1.0f32, -direction))
+        let extent = to.half.x + (w.materials[i][1u64] + w.materials[j][1u64] + w.materials[l][1u64]) / 3.0f32
+        let depth = extent + to.center.sub(a).dot(normal)
+        if depth <= 0.0f32 { continue }
+        let crossing = old * d < 0.0f32 && s.continuous
+        let hit_pt = if crossing {
+            let factor = old / (old - d)
+            from.center.sub(p.x[i]).scale(1.0f32 - factor).add(to.center.sub(a).scale(factor)).add(a)
+        } else {
+            to.center
+        }
+        p.stats.checks += 1u32
+        let .Some(bary) = triangle_projection(hit_pt, a, b, c, n) else { continue }
+        let u = bary[0u64]; let v = bary[1u64]; let r = bary[2u64]
+        let total = u * u * w.inverse[i] + v * v * w.inverse[j] + r * r * w.inverse[l]
+        if total < 1.0e-9f32 { continue }
+        let idx = if u >= v && u >= r { i } else if v >= r { j } else { l }
+        if !collision_record(mut w, mut p, idx, Contact { normal, depth, motion: to.linear }) { break }
+        let dl = normal.scale(depth / total)
+        w.x[i] = w.x[i].add(dl.scale(u * w.inverse[i]))
+        w.x[j] = w.x[j].add(dl.scale(v * w.inverse[j]))
+        w.x[l] = w.x[l].add(dl.scale(r * w.inverse[l]))
+        reaction = reaction.sub(dl.scale(total / (h * (total + body_inv))))
+        if crossing { p.stats.sweeps += 1u32 }
+        let rem = to.center.sub(w.x[i].scale(u)).sub(w.x[j].scale(v)).sub(w.x[l].scale(r)).dot(normal) + extent
+        p.stats.residual = pe_math.f32_max(p.stats.residual, rem)
+    }
+    if feedback && reaction.length_squared() > 0.0f32 {
+        if support_id is .Some(sid) {
+            let impulse = vec_limit(reaction.scale(s.return_impulse), 150.0f32)
+            let _ = physics.apply(sid, .Impulse { v: impulse.to_array() })
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SatPlane {
+    pub n: pe_math.Vec3
+    pub correction: f32
+    pub distance: f32
+}
+
+@deterministic
+priv fn SatPlane.test_axis(mut pl: SatPlane, axis: pe_math.Vec3, xyz: [pe_math.Vec3; 3], half: pe_math.Vec3, margin: f32) -> bool {
+    let squared = axis.length_squared()
+    if squared < 1.0e-12f32 { return true }
+    let norm = axis.scale(1.0f32 / sqrt_f32(squared))
+    let a = xyz[0u64].dot(norm); let b = xyz[1u64].dot(norm); let c = xyz[2u64].dot(norm)
+    let low = pe_math.f32_min(pe_math.f32_min(a, b), c)
+    let high = pe_math.f32_max(pe_math.f32_max(a, b), c)
+    let support = std.f32.abs(norm.x) * half.x + std.f32.abs(norm.y) * half.y + std.f32.abs(norm.z) * half.z + margin
+    let depth = support - pe_math.f32_max(low, -high)
+    if depth <= 1.0e-6f32 { return false }
+    if depth < pl.correction {
+        pl.n = if low + high >= 0.0f32 { norm } else { norm.neg() }
+        pl.distance = support
+        pl.correction = depth
+    }
+    true
+}
+
+@deterministic
+priv fn box_plane(xyz: [pe_math.Vec3; 3], half: pe_math.Vec3, margin: f32) -> Option<SatPlane> {
+    let a = xyz[0u64]; let b = xyz[1u64]; let c = xyz[2u64]
+    let x = half.x + margin; let y = half.y + margin; let z = half.z + margin
+    if pe_math.f32_min(pe_math.f32_min(a.x, b.x), c.x) >= x
+        || pe_math.f32_max(pe_math.f32_max(a.x, b.x), c.x) <= -x
+        || pe_math.f32_min(pe_math.f32_min(a.y, b.y), c.y) >= y
+        || pe_math.f32_max(pe_math.f32_max(a.y, b.y), c.y) <= -y
+        || pe_math.f32_min(pe_math.f32_min(a.z, b.z), c.z) >= z
+        || pe_math.f32_max(pe_math.f32_max(a.z, b.z), c.z) <= -z
+    {
+        return .None
+    }
+    let pl = SatPlane { n: pe_math.Vec3.zero(), correction: 3.4028235e38f32, distance: 0.0f32 }
+    let axes: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()]
+    for d in 0u64..3u64 {
+        if !pl.test_axis(axes[d], xyz, half, margin) { return .None }
+    }
+    if !pl.test_axis(b.sub(a).cross(c.sub(a)), xyz, half, margin) { return .None }
+    let edges: [pe_math.Vec3; 3] = [b.sub(a), c.sub(b), a.sub(c)]
+    for ei in 0u64..3u64 {
+        for di in 0u64..3u64 {
+            if !pl.test_axis(edges[ei].cross(axes[di]), xyz, half, margin) { return .None }
+        }
+    }
+    .Some(pl)
+}
+
+@deterministic
+priv fn box_faces(mut w: SurfaceWork, mut p: Sheet, s: Surface, shape: Obstacle) {
+    let n = p.n.to_u64()
+    let local = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    for i in 0u64..n {
+        local[i] = unrotate_xyzw(w.x[i].sub(shape.center), shape.q)
+    }
+    for f in 0u64..s.triangles.to_u64() {
+        let a = s.faces[3u64 * f].to_u64()
+        let b = s.faces[3u64 * f + 1u64].to_u64()
+        let c = s.faces[3u64 * f + 2u64].to_u64()
+        let radius = pe_math.f32_min(pe_math.f32_min(w.materials[a][1u64], w.materials[b][1u64]), w.materials[c][1u64])
+        let xyz: [pe_math.Vec3; 3] = [local[a], local[b], local[c]]
+        p.stats.checks += 1u32
+        let .Some(pl) = box_plane(xyz, shape.half, radius) else { continue }
+        let nv = rotate_xyzw(pl.n, shape.q)
+        let ids: [u64; 3] = [a, b, c]
+        for k in 0u64..3u64 {
+            let i = ids[k]
+            let depth = pl.distance - local[i].dot(pl.n)
+            if depth <= 1.0e-6f32 { continue }
+            if w.inverse[i] == 0.0f32 {
+                p.stats.residual = pe_math.f32_max(p.stats.residual, depth)
+                continue
+            }
+            let hit = Contact {
+                depth
+                normal: nv
+                motion: shape.linear.add(shape.angular.cross(w.x[i].sub(shape.center)))
+            }
+            if !collision_record(mut w, mut p, i, hit) { return }
+            w.x[i] = w.x[i].add(nv.scale(depth))
+            local[i] = local[i].add(pl.n.scale(depth))
+        }
+    }
+}

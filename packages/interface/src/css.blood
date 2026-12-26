@@ -1,0 +1,1290 @@
+/// CSS authoring subset parser, rightmost-selector index, cascade, CSS variables (`var()`),
+/// `@media` queries, `@keyframes` animations, transitions, and `Motion` sampler.
+/// Matches `crates/interface/src/css.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_CSS_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_RULES: u64 = 16_384u64
+pub const MAX_ANIMATIONS: u64 = 1024u64
+priv const MAX_KEYFRAMES: u64 = 256u64
+priv const MAX_MEDIA_DEPTH: u64 = 16u64
+priv const MAX_SELECTOR_PARTS: u64 = 32u64
+priv const MAX_DECL_VALUE_LEN: u64 = 16_384u64
+priv const MAX_VAR_EXPANSION_LEN: u64 = 32_768u64
+
+/// Returns true if `name` is an allowed CSS property or custom variable (`--*`).
+pub fn css_property(name: str) -> bool {
+    if str_starts_with(name, "--") { return true }
+    name == "display" || name == "visibility" || name == "position"
+        || name == "top" || name == "right" || name == "bottom" || name == "left" || name == "inset"
+        || name == "width" || name == "min-width" || name == "max-width"
+        || name == "height" || name == "min-height" || name == "max-height"
+        || name == "aspect-ratio"
+        || name == "padding" || name == "margin"
+        || name == "padding-left" || name == "padding-right" || name == "padding-top" || name == "padding-bottom"
+        || name == "margin-left" || name == "margin-right" || name == "margin-top" || name == "margin-bottom"
+        || name == "gap" || name == "row-gap" || name == "column-gap"
+        || name == "flex-direction" || name == "flex-wrap" || name == "flex"
+        || name == "flex-grow" || name == "flex-shrink" || name == "flex-basis"
+        || name == "align-items" || name == "align-self" || name == "align-content"
+        || name == "justify-content" || name == "justify-items" || name == "justify-self"
+        || name == "grid-template-columns" || name == "grid-template-rows"
+        || name == "grid-column" || name == "grid-row"
+        || name == "overflow" || name == "pointer-events" || name == "z-index"
+        || name == "background" || name == "background-color" || name == "color"
+        || name == "border" || name == "border-radius" || name == "border-width" || name == "border-color"
+        || name == "opacity"
+        || name == "font-size" || name == "font-family" || name == "font-weight"
+        || name == "line-height" || name == "letter-spacing"
+        || name == "text-align" || name == "white-space" || name == "direction"
+        || name == "text-transform" || name == "text-shadow"
+        || name == "transform" || name == "transform-origin"
+        || name == "transition" || name == "animation"
+}
+
+pub fn css_inherited(prop: str) -> bool {
+    if str_starts_with(prop, "--") { return true }
+    prop == "font-size" || prop == "line-height" || prop == "color"
+        || prop == "font-family" || prop == "font-weight" || prop == "letter-spacing"
+        || prop == "text-align" || prop == "direction" || prop == "white-space"
+        || prop == "text-transform" || prop == "visibility"
+}
+
+priv fn css_identifier(x: str) -> bool {
+    let b: [u8] = x
+    if b.len() == 0u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if !(std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Target, Ancestor Chain & Cascade
+// ---------------------------------------------------------------------------
+
+pub struct Target {
+    pub tag: str
+    pub id: str
+    pub class_name: str
+    pub active: bool
+    pub focus: bool
+    pub hover: bool
+    pub disabled: bool
+    pub selected: bool
+    pub dragging: bool
+    pub dragover: bool
+}
+
+pub fn Target.default() -> Target {
+    Target {
+        tag: ""
+        id: ""
+        class_name: ""
+        active: false
+        focus: false
+        hover: false
+        disabled: false
+        selected: false
+        dragging: false
+        dragover: false
+    }
+}
+
+pub fn Target.clone_t(t: Target) -> Target {
+    Target {
+        tag: t.tag.clone()
+        id: t.id.clone()
+        class_name: t.class_name.clone()
+        active: t.active
+        focus: t.focus
+        hover: t.hover
+        disabled: t.disabled
+        selected: t.selected
+        dragging: t.dragging
+        dragover: t.dragover
+    }
+}
+
+pub fn Target.eq_t(a: Target, b: Target) -> bool {
+    a.tag == b.tag && a.id == b.id && a.class_name == b.class_name
+        && a.active == b.active && a.focus == b.focus && a.hover == b.hover
+        && a.disabled == b.disabled && a.selected == b.selected
+        && a.dragging == b.dragging && a.dragover == b.dragover
+}
+
+/// One element's inherited properties and target descriptor for ancestor selector matching.
+/// Stored as a stack (`Vec<CascadeEntry>`) when walking the tree.
+pub struct CascadeEntry {
+    pub target: Target
+    pub passed: Fields
+}
+
+pub fn CascadeEntry.from_style(target: Target, style: Fields) -> CascadeEntry {
+    let passed = Fields.new()
+    for i in 0u64..style.len() {
+        if style.key_at(i) is .Some(k) && style.val_at_view(i) is .Some(v) {
+            if css_inherited(k) {
+                let _ = passed.insert(move k.to_owned(), move v.to_owned())
+            }
+        }
+    }
+    CascadeEntry { target: target.clone_t(), passed }
+}
+
+pub fn CascadeEntry.clone_entry(c: CascadeEntry) -> CascadeEntry {
+    CascadeEntry {
+        target: c.target.clone_t()
+        passed: c.passed.clone_map()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selectors, Rules & Rightmost Bucket Index
+// ---------------------------------------------------------------------------
+
+priv fn find_sel_delim(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c == 46u8 || c == 35u8 || c == 58u8 { return i } // '.', '#', ':'
+        i += 1u64
+    }
+    b.len()
+}
+
+priv fn selector_bucket(sel: str) -> (u8, str) {
+    let b: [u8] = sel
+    let pos: u64 = 0u64
+    let best_class: Option<str> = .None
+    let best_tag: Option<str> = .None
+    while pos < b.len() {
+        let sym = b[pos]
+        let start = if sym == 46u8 || sym == 35u8 || sym == 58u8 { pos + 1u64 } else { pos }
+        let end = find_sel_delim(b, start)
+        if end == pos { break }
+        let val = sel[start..end].clone()
+        if sym == 35u8 {
+            return (1u8, val)
+        } else if sym == 46u8 {
+            if best_class is .None { best_class = .Some(val) }
+        } else if sym == 58u8 {
+            // pseudo-class
+        } else if val != "*" {
+            if best_tag is .None { best_tag = .Some(val) }
+        }
+        pos = end
+    }
+    match best_class {
+        .Some(c) => (2u8, c)
+        .None => match best_tag {
+            .Some(t) => (3u8, t)
+            .None => (0u8, "")
+        }
+    }
+}
+
+priv fn match_simple(sel: str, t: Target, is_root: bool) -> bool {
+    let b: [u8] = sel
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        let sym = b[pos]
+        let start = if sym == 46u8 || sym == 35u8 || sym == 58u8 { pos + 1u64 } else { pos }
+        let end = find_sel_delim(b, start)
+        if end == pos { return false }
+        let val = sel[start..end].clone()
+        let hit = if sym == 46u8 {
+            let words = str_split_ws(t.class_name)
+            let found = false
+            for i in 0u64..words.len() {
+                if words[i] == val { found = true; break }
+            }
+            found
+        } else if sym == 35u8 {
+            t.id == val
+        } else if sym == 58u8 {
+            if val == "root" { is_root }
+            else if val == "hover" { t.hover }
+            else if val == "focus" { t.focus }
+            else if val == "disabled" { t.disabled }
+            else if val == "active" { t.active }
+            else if val == "selected" { t.selected }
+            else if val == "dragging" { t.dragging }
+            else if val == "dragover" { t.dragover }
+            else { false }
+        } else {
+            val == "*" || val == t.tag
+        }
+        if !hit { return false }
+        pos = end
+    }
+    true
+}
+
+pub struct Rule {
+    pub selector: Vec<str>
+    pub priority: u64
+    pub min_w: f32
+    pub max_w: f32
+    pub height_range: Option<[f32; 2]>
+    /// [prefers-contrast, prefers-reduced-motion]
+    pub prefers_contrast: Option<bool>
+    pub prefers_reduced: Option<bool>
+    pub props: Fields
+    pub line: u64
+}
+
+pub fn Rule.clone_rule(r: Rule) -> Rule {
+    let sel = Vec.with_capacity<str>(r.selector.len())
+    for i in 0u64..r.selector.len() {
+        sel.push(r.selector[i].clone())
+    }
+    Rule {
+        selector: move sel
+        priority: r.priority
+        min_w: r.min_w
+        max_w: r.max_w
+        height_range: r.height_range
+        prefers_contrast: r.prefers_contrast
+        prefers_reduced: r.prefers_reduced
+        props: r.props.clone_map()
+        line: r.line
+    }
+}
+
+priv fn rule_matches(r: Rule, t: Target, ancestors: [CascadeEntry], view: Viewport, dims: [f32; 2]) -> bool {
+    let width = dims[0u64]
+    let height = dims[1u64]
+    if r.prefers_contrast is .Some(more) {
+        if more != view.contrast { return false }
+    }
+    if r.prefers_reduced is .Some(reduce) {
+        if reduce != view.reduced_motion { return false }
+    }
+    if r.height_range is .Some(hr) {
+        if height < hr[0u64] || height > hr[1u64] { return false }
+    }
+    if width < r.min_w || width > r.max_w { return false }
+    if r.selector.len() == 0u64 { return false }
+    let last_idx = r.selector.len() - 1u64
+    let is_root = ancestors.len() == 0u64
+    if !match_simple(r.selector[last_idx], t, is_root) { return false }
+    if last_idx == 0u64 { return true }
+
+    // Walk ancestor chain backwards matching remaining selector parts
+    let anc_pos: i64 = ancestors.len().to_i64() - 1i64
+    let part_idx: i64 = last_idx.to_i64() - 1i64
+    while part_idx >= 0i64 {
+        let part = r.selector[part_idx.to_u64()]
+        let matched = false
+        while anc_pos >= 0i64 {
+            let a_idx = anc_pos.to_u64()
+            let anc_is_root = a_idx == 0u64
+            anc_pos -= 1i64
+            if match_simple(part, ancestors[a_idx].target, anc_is_root) {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+        part_idx -= 1i64
+    }
+    true
+}
+
+pub struct Keyframe {
+    pub at: f32
+    pub props: Fields
+}
+
+pub struct KeyframeList {
+    pub name: str
+    pub frames: Vec<Keyframe>
+}
+
+pub struct RuleIndex {
+    pub by_id: pe_codec.SortedMap<Vec<u64>>
+    pub by_class: pe_codec.SortedMap<Vec<u64>>
+    pub by_tag: pe_codec.SortedMap<Vec<u64>>
+    pub universal: Vec<u64>
+}
+
+pub fn RuleIndex.empty() -> RuleIndex {
+    RuleIndex {
+        by_id: pe_codec.SortedMap.new<Vec<u64>>()
+        by_class: pe_codec.SortedMap.new<Vec<u64>>()
+        by_tag: pe_codec.SortedMap.new<Vec<u64>>()
+        universal: Vec.new<u64>()
+    }
+}
+
+priv fn index_push(mut map: pe_codec.SortedMap<Vec<u64>>, key: str, idx: u64) {
+    let existing = map.remove(key)
+    let list = match existing {
+        .Some(v) => v
+        .None => Vec.new<u64>()
+    }
+    list.push(idx)
+    let _ = map.insert(move key.clone(), move list)
+}
+
+pub struct Sheet {
+    pub rules: Vec<Rule>
+    pub frames: Vec<KeyframeList>
+    pub index: RuleIndex
+    pub indexed: bool
+}
+
+pub fn Sheet.empty() -> Sheet {
+    Sheet {
+        rules: Vec.new<Rule>()
+        frames: Vec.new<KeyframeList>()
+        index: RuleIndex.empty()
+        indexed: false
+    }
+}
+
+pub fn Sheet.len(s: Sheet) -> u64 {
+    s.rules.len()
+}
+
+pub fn Sheet.build_index(mut s: Sheet) {
+    let idx = RuleIndex.empty()
+    for i in 0u64..s.rules.len() {
+        let sel = s.rules[i].selector
+        if sel.len() == 0u64 { continue }
+        let last = sel[sel.len() - 1u64]
+        let (kind, key) = selector_bucket(last)
+        if kind == 1u8 {
+            index_push(mut idx.by_id, key, i)
+        } else if kind == 2u8 {
+            index_push(mut idx.by_class, key, i)
+        } else if kind == 3u8 {
+            index_push(mut idx.by_tag, key, i)
+        } else {
+            idx.universal.push(i)
+        }
+    }
+    s.index = move idx
+    s.indexed = true
+}
+
+// ---------------------------------------------------------------------------
+// Parsing: Comments, Blocks, Declarations, Numbers, Colors, Time
+// ---------------------------------------------------------------------------
+
+priv fn uncomment(src: str) -> str fails { UiError } {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let b: [u8] = src
+    let start: u64 = 0u64
+    while start < b.len() {
+        match str_find_from(src, start, "/*") {
+            .Some(i) => {
+                out.push_bytes(b[start..i])
+                match str_find_from(src, i + 2u64, "*/") {
+                    .Some(close) => {
+                        let end = close + 2u64
+                        for k in i..end {
+                            out.push_byte(if b[k] == 10u8 { 10u8 } else { 32u8 })
+                        }
+                        start = end
+                    }
+                    .None => fail UiError.Invalid("unterminated comment")
+                }
+            }
+            .None => {
+                out.push_bytes(b[start..b.len()])
+                break
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn count_newlines(b: [u8], lo: u64, hi: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in lo..hi {
+        if b[i] == 10u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn count_leading_ws_newlines(b: [u8], lo: u64, hi: u64) -> u64 {
+    let n: u64 = 0u64
+    let i = lo
+    while i < hi && std.text.is_ascii_space(b[i]) {
+        if b[i] == 10u8 { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv struct CssBlock {
+    header: str
+    body: str
+    at_line: u64
+    body_line: u64
+}
+
+priv fn parse_blocks(src: str, base_line: u64) -> Vec<CssBlock> fails { UiError } {
+    let items = Vec.new<CssBlock>()
+    let b: [u8] = src
+    let n = b.len()
+    let pos: u64 = 0u64
+    let line = base_line
+    while pos < n {
+        // Check if remaining is all whitespace
+        let p = pos
+        while p < n && std.text.is_ascii_space(b[p]) { p += 1u64 }
+        if p >= n { break }
+
+        let open = match str_find_byte_from(src, pos, 123u8) { // '{'
+            .Some(idx) => idx
+            .None => fail UiError.Invalid("line ${fmt_u64(line)} expected a block")
+        }
+        let header = str_trim(src[pos..open].clone())
+        let at_line = line + count_leading_ws_newlines(b, pos, open)
+        line += count_newlines(b, pos, open + 1u64)
+        let body_start = open + 1u64
+        let body_line = line
+
+        let depth: i32 = 1i32
+        let scan = body_start
+        let close_opt: Option<u64> = .None
+        while scan < n {
+            if b[scan] == 123u8 { depth += 1i32 }
+            else if b[scan] == 125u8 {
+                depth -= 1i32
+                if depth == 0i32 {
+                    close_opt = .Some(scan)
+                    break
+                }
+            }
+            scan += 1u64
+        }
+        let close = match close_opt {
+            .Some(c) => c
+            .None => fail UiError.Invalid("line ${fmt_u64(at_line)} unclosed ${header}")
+        }
+        let body = src[body_start..close].clone()
+        items.push(CssBlock { header, body, at_line, body_line })
+        line += count_newlines(b, body_start, close)
+        pos = close + 1u64
+    }
+    items
+}
+
+pub fn css_declarations(text: str, start_line: u64) -> Fields fails { UiError } {
+    let result = Fields.new()
+    let line = start_line
+    let parts = str_split_byte(text, 59u8) // ';'
+    for idx in 0u64..parts.len() {
+        let item = parts[idx]
+        let ib: [u8] = item
+        let at = line + count_leading_ws_newlines(ib, 0u64, ib.len())
+        line += count_newlines(ib, 0u64, ib.len())
+        let trimmed = str_trim(item)
+        if trimmed.len() == 0u64 { continue }
+        let (k_raw, v_raw) = match str_split_once_byte(trimmed, 58u8) { // ':'
+            .Some(pair) => pair
+            .None => fail UiError.Invalid("line ${fmt_u64(at)} expected a declaration")
+        }
+        let k = str_trim(k_raw)
+        let v = str_trim(v_raw)
+        if !css_identifier(k) || !css_property(k) || v.len() == 0u64 || v.len() > MAX_DECL_VALUE_LEN
+            || str_contains(v, "{") || str_contains(v, "}") || str_contains(v, "!") || str_contains(v, "url(")
+        {
+            fail UiError.Invalid("line ${fmt_u64(at)} unsupported or invalid ${k}")
+        }
+        let vb: [u8] = v
+        let opens: u64 = 0u64
+        let closes: u64 = 0u64
+        for j in 0u64..vb.len() {
+            if vb[j] == 40u8 { opens += 1u64 }
+            else if vb[j] == 41u8 { closes += 1u64 }
+        }
+        if opens != closes {
+            fail UiError.Invalid("line ${fmt_u64(at)} unmatched parentheses in ${k}")
+        }
+        let _ = result.insert(move k, move v)
+    }
+    result
+}
+
+pub fn css_number(n: str) -> f32 fails { UiError } {
+    let trimmed = str_trim(n)
+    if trimmed.len() == 0u64 {
+        fail UiError.Invalid("expected a finite CSS number, got ${n}")
+    }
+    let parsed = std.num.parse_f64(trimmed) catch {
+        std.Malformed => fail UiError.Invalid("expected a finite CSS number, got ${n}")
+    }
+    let v = parsed.to_f32()
+    if !std.f32.is_finite(v) || std.f32.abs(v) > 1.0e9f32 {
+        fail UiError.Invalid("expected a finite CSS number, got ${n}")
+    }
+    v
+}
+
+pub fn css_time(s: str) -> f32 fails { UiError } {
+    if str_strip_suffix(s, "ms") is .Some(n) {
+        return f32_max(css_number(n)?, 0.0f32)
+    }
+    if str_strip_suffix(s, "s") is .Some(n) {
+        return 1000.0f32 * f32_max(css_number(n)?, 0.0f32)
+    }
+    fail UiError.Invalid("expected a CSS duration, got ${s}")
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 97u8 + 10u8).to_u32() }
+    else { (b - 65u8 + 10u8).to_u32() }
+}
+
+pub fn css_color(v: str) -> [f32; 4] fails { UiError } {
+    let t = str_trim(v)
+    let hex = if t == "white" { "ffffff" }
+        else if t == "black" { "000000" }
+        else if t == "transparent" || t == "none" { "00000000" }
+        else {
+            match str_strip_prefix(t, "#") {
+                .Some(h) => h
+                .None => fail UiError.Invalid("expected a hex color, got ${t}")
+            }
+        }
+    let hb: [u8] = hex
+    let len = hb.len()
+    if !(len == 3u64 || len == 4u64 || len == 6u64 || len == 8u64) {
+        fail UiError.Invalid("invalid sRGB color ${v}")
+    }
+    for i in 0u64..len {
+        if !std.text.is_ascii_hexdigit(hb[i]) {
+            fail UiError.Invalid("invalid sRGB color ${v}")
+        }
+    }
+    let digits: u64 = if len <= 4u64 { 1u64 } else { 2u64 }
+    let denom = if digits == 1u64 { 15.0f32 } else { 255.0f32 }
+    let rgba: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let channels = len / digits
+    for c in 0u64..channels {
+        let raw = if digits == 1u64 {
+            hex_val(hb[c])
+        } else {
+            (hex_val(hb[c * 2u64]) << 4u32) | hex_val(hb[c * 2u64 + 1u64])
+        }
+        rgba[c] = raw.to_f32() / denom
+    }
+    rgba
+}
+
+priv fn ease(name: str, x: f32) -> f32 {
+    if name == "linear" { x }
+    else if name == "ease-out" { 1.0f32 - (1.0f32 - x) * (1.0f32 - x) }
+    else if name == "ease-in" { x * x }
+    else { x * x * (3.0f32 - 2.0f32 * x) }
+}
+
+// ---------------------------------------------------------------------------
+// Sheet Parsing & Cascade Resolution
+// ---------------------------------------------------------------------------
+
+priv fn sort_rules_by_priority(mut rules: Vec<Rule>) {
+    // Stable insertion sort preserves source order for equal specificity.
+    let n = rules.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && rules[j - 1u64].priority > rules[j].priority {
+            rules.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sort_keyframes_by_at(mut frames: Vec<Keyframe>) {
+    let n = frames.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && frames[j - 1u64].at > frames[j].at {
+            frames.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sheet_parse_at(
+    mut sheet: Sheet,
+    text: str,
+    base: u64,
+    min_w: f32,
+    max_w: f32,
+    height_range: Option<[f32; 2]>,
+    prefers_contrast: Option<bool>,
+    prefers_reduced: Option<bool>,
+    depth: u64,
+) fails { UiError } {
+    if depth > MAX_MEDIA_DEPTH {
+        fail UiError.LimitExceeded("media nesting exceeds ${fmt_u64(MAX_MEDIA_DEPTH)} levels")
+    }
+    let blocks = parse_blocks(text, base)?
+    for bi in 0u64..blocks.len() {
+        let blk = blocks[bi]
+        if str_strip_prefix(blk.header, "@media") is .Some(rest) {
+            let trimmed = str_trim(rest)
+            let inner_opt: Option<str> = match str_strip_prefix(trimmed, "(") {
+                .Some(s1) => str_strip_suffix(s1, ")")
+                .None => .None
+            }
+            let inner = match inner_opt {
+                .Some(s) => s
+                .None => fail UiError.Invalid("line ${fmt_u64(blk.at_line)} expected media query")
+            }
+            let lo = min_w
+            let hi = max_w
+            let hrange = height_range
+            let pc = prefers_contrast
+            let pr = prefers_reduced
+            // Split clauses on ") and ("
+            let clauses = Vec.new<str>()
+            let c_pos: u64 = 0u64
+            while c_pos <= inner.len() {
+                match str_find_from(inner, c_pos, ") and (") {
+                    .Some(hit) => {
+                        clauses.push(inner[c_pos..hit].clone())
+                        c_pos = hit + 7u64
+                    }
+                    .None => {
+                        clauses.push(inner[c_pos..inner.len()].clone())
+                        break
+                    }
+                }
+            }
+            for ci in 0u64..clauses.len() {
+                let (ck_raw, cv_raw) = match str_split_once_byte(clauses[ci], 58u8) {
+                    .Some(p) => p
+                    .None => fail UiError.Invalid("expected viewport constraint")
+                }
+                let ck = str_trim(ck_raw)
+                let cv = str_trim(cv_raw)
+                if ck == "prefers-contrast" {
+                    if cv == "more" { pc = .Some(true); continue }
+                    else if cv == "no-preference" { pc = .Some(false); continue }
+                    else { fail UiError.Invalid("line ${fmt_u64(blk.at_line)} unsupported value for ${ck}") }
+                }
+                if ck == "prefers-reduced-motion" {
+                    if cv == "reduce" { pr = .Some(true); continue }
+                    else if cv == "no-preference" { pr = .Some(false); continue }
+                    else { fail UiError.Invalid("line ${fmt_u64(blk.at_line)} unsupported value for ${ck}") }
+                }
+                let num_s = match str_strip_suffix(cv, "px") {
+                    .Some(s) => s
+                    .None => cv
+                }
+                let n = css_number(num_s)?
+                let (hlo, hhi) = match hrange {
+                    .Some(r) => (r[0u64], r[1u64])
+                    .None => (0.0f32, 1.0e6f32)
+                }
+                if ck == "max-width" { hi = f32_min(hi, n) }
+                else if ck == "min-width" { lo = f32_max(lo, n) }
+                else if ck == "max-height" { hrange = .Some([hlo, f32_min(hhi, n)]) }
+                else if ck == "min-height" { hrange = .Some([f32_max(hlo, n), hhi]) }
+                else {
+                    fail UiError.Invalid("line ${fmt_u64(blk.at_line)} expected min/max width or height, prefers-contrast or prefers-reduced-motion")
+                }
+            }
+            sheet_parse_at(mut sheet, blk.body, blk.body_line, lo, hi, hrange, pc, pr, depth + 1u64)?
+        } else if str_strip_prefix(blk.header, "@keyframes ") is .Some(name_raw) {
+            let name = str_trim(name_raw)
+            let kf_blocks = parse_blocks(blk.body, blk.body_line)?
+            let kfs = Vec.new<Keyframe>()
+            for ki in 0u64..kf_blocks.len() {
+                let kb = kf_blocks[ki]
+                let part = if kb.header == "from" { 0.0f32 }
+                    else if kb.header == "to" { 1.0f32 }
+                    else {
+                        match str_strip_suffix(kb.header, "%") {
+                            .Some(pct) => css_number(pct)? / 100.0f32
+                            .None => fail UiError.Invalid("line ${fmt_u64(kb.at_line)} keyframe needs %")
+                        }
+                    }
+                if part < 0.0f32 || part > 1.0f32 {
+                    fail UiError.Invalid("line ${fmt_u64(kb.at_line)} invalid frame time")
+                }
+                let props = css_declarations(kb.body, kb.body_line)?
+                kfs.push(Keyframe { at: part, props })
+            }
+            sort_keyframes_by_at(mut kfs)
+            if kfs.len() < 2u64 || kfs.len() > MAX_KEYFRAMES || !css_identifier(name) {
+                fail UiError.Invalid("line ${fmt_u64(blk.at_line)} invalid animation")
+            }
+            // Replace if same animation name exists
+            let found_idx: Option<u64> = .None
+            for fi in 0u64..sheet.frames.len() {
+                if sheet.frames[fi].name == name {
+                    found_idx = .Some(fi)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(fi) => { sheet.frames[fi] = KeyframeList { name: name.clone(), frames: move kfs } }
+                .None => { sheet.frames.push(KeyframeList { name, frames: move kfs }) }
+            }
+        } else {
+            let props = css_declarations(blk.body, blk.body_line)?
+            let raw_sels = str_split_byte(blk.header, 44u8) // ','
+            for ri in 0u64..raw_sels.len() {
+                let raw = raw_sels[ri]
+                let selector = str_split_ws(raw)
+                let rb: [u8] = raw
+                let valid_chars = true
+                for ci in 0u64..rb.len() {
+                    let c = rb[ci]
+                    let ok = std.text.is_ascii_alnum(c) || std.text.is_ascii_space(c)
+                        || c == 35u8 || c == 46u8 || c == 45u8 || c == 95u8 || c == 58u8 || c == 42u8
+                    if !ok { valid_chars = false; break }
+                }
+                if selector.len() == 0u64 || selector.len() > MAX_SELECTOR_PARTS || !valid_chars {
+                    fail UiError.Invalid("line ${fmt_u64(blk.at_line)} unsupported selector ${raw}")
+                }
+                // Validate pseudo-states after ':'
+                let colon_parts = str_split_byte(raw, 58u8)
+                for pi in 1u64..colon_parts.len() {
+                    let cp = colon_parts[pi]
+                    let cb: [u8] = cp
+                    let end: u64 = 0u64
+                    while end < cb.len() {
+                        let c = cb[end]
+                        if c == 46u8 || c == 35u8 || c == 32u8 || c == 58u8 || c == 10u8 || c == 9u8 { break }
+                        end += 1u64
+                    }
+                    let state_name = cp[0u64..end].clone()
+                    let ok_state = state_name == "hover" || state_name == "root" || state_name == "active"
+                        || state_name == "focus" || state_name == "selected" || state_name == "disabled"
+                        || state_name == "dragging" || state_name == "dragover"
+                    if !ok_state {
+                        fail UiError.Invalid("line ${fmt_u64(blk.at_line)} unknown state in selector ${raw}")
+                    }
+                }
+                let hashes: u64 = 0u64
+                let dots_colons: u64 = 0u64
+                for ci in 0u64..rb.len() {
+                    if rb[ci] == 35u8 { hashes += 1u64 }
+                    else if rb[ci] == 46u8 || rb[ci] == 58u8 { dots_colons += 1u64 }
+                }
+                let tag_count: u64 = 0u64
+                for si in 0u64..selector.len() {
+                    let sb: [u8] = selector[si]
+                    if sb.len() > 0u64 {
+                        let c0 = sb[0u64]
+                        if c0 != 46u8 && c0 != 58u8 && c0 != 35u8 && c0 != 42u8 {
+                            tag_count += 1u64
+                        }
+                    }
+                }
+                let priority = hashes * 10000u64 + dots_colons * 100u64 + tag_count
+                sheet.rules.push(Rule {
+                    selector: move selector
+                    priority
+                    min_w
+                    max_w
+                    height_range
+                    prefers_contrast
+                    prefers_reduced
+                    props: props.clone_map()
+                    line: blk.at_line
+                })
+            }
+        }
+    }
+}
+
+pub fn Sheet.parse(text: str) -> Sheet fails { UiError } {
+    if text.len() > MAX_CSS_BYTES {
+        fail UiError.LimitExceeded("ui/game.css exceeds 4 MiB")
+    }
+    let sheet = Sheet.empty()
+    let clean = uncomment(text)?
+    sheet_parse_at(mut sheet, clean, 1u64, 0.0f32, 1.0e6f32, .None, .None, .None, 0u64) catch {
+        e => fail UiError.Invalid("ui/game.css ${e.message()}")
+    }
+    if sheet.rules.len() > MAX_RULES || sheet.frames.len() > MAX_ANIMATIONS {
+        fail UiError.LimitExceeded("excessive rules or animations")
+    }
+    sort_rules_by_priority(mut sheet.rules)
+    sheet.build_index()
+    sheet
+}
+
+priv fn sort_dedup_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if xs[r] != xs[w - 1u64] {
+            xs[w] = xs[r]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+priv fn append_u64_vec(mut dst: Vec<u64>, src: [u64]) {
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+pub fn Sheet.resolve(
+    sheet: Sheet,
+    t: Target,
+    ancestors: [CascadeEntry],
+    inline: Fields,
+    view: Viewport,
+) -> Fields fails { UiError } {
+    let out = if ancestors.len() > 0u64 {
+        ancestors[ancestors.len() - 1u64].passed.clone_map()
+    } else {
+        Fields.new()
+    }
+    let dims = view.logical()
+    if sheet.indexed {
+        let candidates = Vec.with_capacity<u64>(24u64)
+        append_u64_vec(mut candidates, sheet.index.universal.view_of())
+        if sheet.index.by_tag.get_view(t.tag) is .Some(list) {
+            append_u64_vec(mut candidates, list.view_of())
+        }
+        if t.id.len() > 0u64 {
+            if sheet.index.by_id.get_view(t.id) is .Some(list) {
+                append_u64_vec(mut candidates, list.view_of())
+            }
+        }
+        if t.class_name.len() > 0u64 {
+            let words = str_split_ws(t.class_name)
+            for wi in 0u64..words.len() {
+                if sheet.index.by_class.get_view(words[wi]) is .Some(list) {
+                    append_u64_vec(mut candidates, list.view_of())
+                }
+            }
+        }
+        sort_dedup_u64(mut candidates)
+        for ci in 0u64..candidates.len() {
+            let rule = sheet.rules[candidates[ci]]
+            if rule_matches(rule, t, ancestors, view, dims) {
+                for pi in 0u64..rule.props.len() {
+                    if rule.props.key_at(pi) is .Some(k) && rule.props.val_at_view(pi) is .Some(v) {
+                        let _ = out.insert(move k.to_owned(), move v.to_owned())
+                    }
+                }
+            }
+        }
+    } else {
+        for ri in 0u64..sheet.rules.len() {
+            let rule = sheet.rules[ri]
+            if rule_matches(rule, t, ancestors, view, dims) {
+                for pi in 0u64..rule.props.len() {
+                    if rule.props.key_at(pi) is .Some(k) && rule.props.val_at_view(pi) is .Some(v) {
+                        let _ = out.insert(move k.to_owned(), move v.to_owned())
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..inline.len() {
+        if inline.key_at(i) is .Some(k) && inline.val_at_view(i) is .Some(v) {
+            let _ = out.insert(move k.to_owned(), move v.to_owned())
+        }
+    }
+    for i in 0u64..view.variables.len() {
+        if view.variables.key_at(i) is .Some(k) && view.variables.val_at_view(i) is .Some(v) {
+            let _ = out.insert(move k.to_owned(), move v.to_owned())
+        }
+    }
+
+    // Check if any value uses var(...)
+    let has_var = false
+    for i in 0u64..out.len() {
+        if out.val_at_view(i) is .Some(v) {
+            if str_contains(v, "var(") { has_var = true; break }
+        }
+    }
+    if has_var {
+        let original = out.clone_map()
+        let keys = out.keys_cloned()
+        for ki in 0u64..keys.len() {
+            let k = keys[ki]
+            if str_starts_with(k, "--") { continue }
+            let val = match out.get_cloned(k) {
+                .Some(s) => s
+                .None => continue
+            }
+            if !str_contains(val, "var(") { continue }
+            for _step in 0u64..32u64 {
+                let start = match str_find_from(val, 0u64, "var(") {
+                    .Some(i) => i
+                    .None => break
+                }
+                let close = match str_find_byte_from(val, start + 4u64, 41u8) { // ')'
+                    .Some(c) => c
+                    .None => fail UiError.Invalid("unterminated var")
+                }
+                let inner = val[(start + 4u64)..close].clone()
+                let (var_key, fallback) = match str_split_once_byte(inner, 44u8) { // ','
+                    .Some((a, b)) => (str_trim(a), Option<str>.Some(str_trim(b)))
+                    .None => (str_trim(inner), Option<str>.None)
+                }
+                let content = match original.get_cloned(var_key) {
+                    .Some(found) => found
+                    .None => match fallback {
+                        .Some(fb) => fb
+                        .None => fail UiError.Invalid("unbound CSS variable ${var_key}")
+                    }
+                }
+                let next_val = "${val[0u64..start]}${content}${val[(close + 1u64)..val.len()]}"
+                if next_val.len() > MAX_VAR_EXPANSION_LEN {
+                    fail UiError.LimitExceeded("CSS expansion limit")
+                }
+                val = next_val
+            }
+            if str_contains(val, "var(") {
+                fail UiError.Invalid("cyclic CSS variable")
+            }
+            let _ = out.insert(move k.clone(), move val)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Value Blending (`css_mix`) & Animation / Transition (`Motion`)
+// ---------------------------------------------------------------------------
+
+priv enum MixPart {
+    Num(f32)
+    Col([f32; 4])
+}
+
+priv struct ParsedParts {
+    gaps: Vec<str>
+    vals: Vec<MixPart>
+}
+
+priv fn parse_mix_parts(v: str) -> Option<ParsedParts> {
+    let gaps = Vec.new<str>()
+    let vals = Vec.new<MixPart>()
+    let b: [u8] = v
+    let n = b.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 35u8 { // '#'
+            gaps.push(v[start..i].clone())
+            start = i
+            i += 1u64
+            while i < n && std.text.is_ascii_hexdigit(b[i]) { i += 1u64 }
+            let col = css_color(v[start..i].clone()) catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => return .None }
+            vals.push(.Col(col))
+            start = i
+        } else if std.text.is_ascii_digit(c) || c == 45u8 || c == 46u8 {
+            gaps.push(v[start..i].clone())
+            start = i
+            i += 1u64
+            while i < n && (std.text.is_ascii_digit(b[i]) || b[i] == 46u8) { i += 1u64 }
+            let num = css_number(v[start..i].clone()) catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => return .None }
+            vals.push(.Num(num))
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    gaps.push(v[start..n].clone())
+    .Some(ParsedParts { gaps: move gaps, vals: move vals })
+}
+
+priv fn blend_color_hex(a: [f32; 4], b: [f32; 4], t: f32) -> str {
+    let out: str = "#"
+    for i in 0u64..4u64 {
+        let v = f32_clamp(std.f32.round((a[i] + (b[i] - a[i]) * t) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+        out.push(fmt_u8_hex2(v))
+    }
+    out
+}
+
+pub fn css_mix(a: str, b: str, t: f32) -> str {
+    if a == b || t >= 1.0f32 { return b.clone() }
+    let ca_ok = try { Option<[f32; 4]>.Some(css_color(a)?) } catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => .None }
+    let cb_ok = try { Option<[f32; 4]>.Some(css_color(b)?) } catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => .None }
+    if ca_ok is .Some(ca) && cb_ok is .Some(cb) {
+        return blend_color_hex(ca, cb, t)
+    }
+    if parse_mix_parts(a) is .Some(pa) && parse_mix_parts(b) is .Some(pb) {
+        let same_shape = pa.gaps.len() == pb.gaps.len() && pa.vals.len() == pb.vals.len()
+        if same_shape {
+            for gi in 0u64..pa.gaps.len() {
+                if pa.gaps[gi] != pb.gaps[gi] { same_shape = false; break }
+            }
+        }
+        if same_shape {
+            for vi in 0u64..pa.vals.len() {
+                let a_col = pa.vals[vi] is .Col(_)
+                let b_col = pb.vals[vi] is .Col(_)
+                if a_col != b_col { same_shape = false; break }
+            }
+        }
+        if same_shape {
+            let res = pa.gaps[0u64].clone()
+            for vi in 0u64..pa.vals.len() {
+                match (pa.vals[vi], pb.vals[vi]) {
+                    (.Num(x), .Num(y)) => {
+                        let mixed = x + (y - x) * t
+                        res.push(pe_codec.fmt_f32_shortest(mixed))
+                    }
+                    (.Col(x), .Col(y)) => {
+                        res.push(blend_color_hex(x, y, t))
+                    }
+                    _ => {}
+                }
+                res.push(pa.gaps[vi + 1u64])
+            }
+            return res
+        }
+    }
+    if t < 0.5f32 { a.clone() } else { b.clone() }
+}
+
+priv fn find_keyframes(sheet: Sheet, name: str) -> Option<u64> {
+    for i in 0u64..sheet.frames.len() {
+        if sheet.frames[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Applies `@keyframes` animation at presentation clock `elapsed`.
+/// Returns `true` when the animation is over/settled.
+pub fn Sheet.animate(sheet: Sheet, mut props: Fields, elapsed: f32, reduce: bool) -> bool fails { UiError } {
+    let value = match props.get_cloned("animation") {
+        .Some(v) => v
+        .None => return true
+    }
+    if value == "none" || reduce { return true }
+    let words = str_split_ws(value)
+    if words.len() == 0u64 { fail UiError.Invalid("missing animation name") }
+    let name = words[0u64]
+    let kf_idx = match find_keyframes(sheet, name) {
+        .Some(i) => i
+        .None => fail UiError.Invalid("unknown animation ${name}")
+    }
+    if words.len() < 2u64 { fail UiError.Invalid("missing duration") }
+    let duration = css_time(words[1u64])?
+    let infinite = false
+    let delay = 0.0f32
+    let alternate = false
+    let easing: str = "linear"
+    let hold = false
+    for wi in 2u64..words.len() {
+        let w = words[wi]
+        if w == "infinite" { infinite = true }
+        else if w == "alternate" { alternate = true }
+        else if w == "ease" || w == "ease-in" || w == "ease-out" || w == "ease-in-out" || w == "linear" {
+            easing = w.clone()
+        } else if w == "forwards" || w == "both" { hold = true }
+        else { delay = css_time(w)? }
+    }
+    let age = f32_max(elapsed - delay, 0.0f32) / f32_max(duration, 0.001f32)
+    if !infinite && age > 1.0f32 && !hold {
+        return true
+    }
+    let t = if infinite {
+        let fl = std.f32.floor(age)
+        let frac = age - fl
+        if alternate && (fl.to_i32() % 2i32) != 0i32 { 1.0f32 - frac } else { frac }
+    } else {
+        f32_min(age, 1.0f32)
+    }
+    let frames = sheet.frames[kf_idx].frames
+    let pair: u64 = 0u64
+    while pair < frames.len() && frames[pair].at < t {
+        pair += 1u64
+    }
+    if pair < 1u64 { pair = 1u64 }
+    if pair > frames.len() - 1u64 { pair = frames.len() - 1u64 }
+    let a = frames[pair - 1u64].at
+    let b = frames[pair].at
+    let local_t = ease(easing, f32_clamp((t - a) / f32_max(b - a, 0.00001f32), 0.0f32, 1.0f32))
+    let base = props.clone_map()
+    let from_f = frames[pair - 1u64].props
+    let to_f = frames[pair].props
+    // Collect unique keys from both keyframes
+    let keys = from_f.keys_cloned()
+    for ti in 0u64..to_f.len() {
+        if to_f.key_at(ti) is .Some(tk) {
+            if !from_f.contains(tk) { keys.push(tk.to_owned()) }
+        }
+    }
+    for ki in 0u64..keys.len() {
+        let k = keys[ki]
+        let x_opt: Option<str> = match from_f.get_cloned(k) { .Some(v) => .Some(v), .None => base.get_cloned(k) }
+        let y_opt: Option<str> = match to_f.get_cloned(k) { .Some(v) => .Some(v), .None => base.get_cloned(k) }
+        match (x_opt, y_opt) {
+            (.Some(x), .Some(y)) => {
+                let mixed = css_mix(x, y, local_t)
+                let _ = props.insert(move k.clone(), move mixed)
+            }
+            _ => fail UiError.Invalid("keyframe requires a value for ${k}")
+        }
+    }
+    hold && !infinite && age >= 1.0f32
+}
+
+pub struct Motion {
+    pub born: f32
+    pub from: Fields
+    pub previous: Fields
+    pub started: f32
+    pub last: Fields
+    pub settled_at: Option<f32>
+}
+
+pub fn Motion.new(now: f32) -> Motion {
+    Motion {
+        born: now
+        from: Fields.new()
+        previous: Fields.new()
+        started: 0.0f32
+        last: Fields.new()
+        settled_at: .None
+    }
+}
+
+pub fn Motion.clone_m(m: Motion) -> Motion {
+    Motion {
+        born: m.born
+        from: m.from.clone_map()
+        previous: m.previous.clone_map()
+        started: m.started
+        last: m.last.clone_map()
+        settled_at: m.settled_at
+    }
+}
+
+pub fn Motion.settled(m: Motion, now: f32) -> bool {
+    match m.settled_at {
+        .Some(then) => now >= then
+        .None => false
+    }
+}
+
+pub fn Motion.calm(m: Motion) -> f32 {
+    match m.settled_at {
+        .Some(then) => then
+        .None => F32_INF
+    }
+}
+
+pub fn Motion.sample(mut m: Motion, sheet: Sheet, values: Fields, now: f32, reduced: bool) -> Fields fails { UiError } {
+    if !fields_eq(m.previous, values) {
+        m.from = m.last.clone_map()
+        m.started = now
+        m.previous = values.clone_map()
+    }
+    m.settled_at = .None
+    let over = true
+    let paint = values.clone_map()
+    if values.get_cloned("transition") is .Some(val) {
+        if val != "none" && !reduced && !m.from.is_empty() {
+            let items = str_split_byte(val, 44u8) // ','
+            for ii in 0u64..items.len() {
+                let args = str_split_ws(items[ii])
+                if args.len() == 0u64 { fail UiError.Invalid("transition needs a property") }
+                let k = args[0u64]
+                if k != "all" && !css_property(k) {
+                    fail UiError.Invalid("unknown transition property ${k}")
+                }
+                if args.len() < 2u64 { fail UiError.Invalid("transition needs a duration") }
+                let duration = css_time(args[1u64])?
+                let ease_name = if args.len() >= 3u64 { args[2u64] } else { "ease" }
+                let delay = if args.len() >= 4u64 { css_time(args[3u64])? } else { 0.0f32 }
+                let age = f32_clamp((now - m.started - delay) / f32_max(duration, 0.001f32), 0.0f32, 1.0f32)
+                if age < 1.0f32 { over = false }
+                let t = ease(ease_name, age)
+                if t < 1.0f32 {
+                    for fi in 0u64..m.from.len() {
+                        if m.from.key_at(fi) is .Some(prop) && m.from.val_at_view(fi) is .Some(x) {
+                            if k == "all" || prop == k {
+                                if values.get_cloned(prop) is .Some(y) {
+                                    let mixed = css_mix(x.to_owned(), y, t)
+                                    let _ = paint.insert(move prop.to_owned(), move mixed)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    m.last = paint.clone_map()
+    let anim_done = sheet.animate(mut paint, f32_max(now - m.born, 0.0f32), reduced)?
+    over = over && anim_done
+    m.settled_at = if over { .Some(now) } else { .None }
+    paint
+}
+
+pub fn Motion.is_active(m: Motion, style: Fields, prev: f32, next: f32, reduced: bool) -> bool {
+    if reduced { return false }
+    if style.get_cloned("transition") is .Some(val) {
+        if val != "none" && !m.from.is_empty() {
+            if next < prev { return true }
+            let items = str_split_byte(val, 44u8)
+            for ii in 0u64..items.len() {
+                let args = str_split_ws(items[ii])
+                if args.len() == 0u64 { continue }
+                if args.len() < 2u64 { return true }
+                let dur = try { css_time(args[1u64])? } catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => return true }
+                let delay = if args.len() >= 4u64 {
+                    try { css_time(args[3u64])? } catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => 0.0f32 }
+                } else { 0.0f32 }
+                let end = m.started + delay + f32_max(dur, 0.001f32)
+                if prev < end { return true }
+            }
+        }
+    }
+    if style.get_cloned("animation") is .Some(val) {
+        if val != "none" {
+            if next < prev { return true }
+            let words = str_split_ws(val)
+            if words.len() == 0u64 { return false }
+            if words.len() < 2u64 { return true }
+            let dur = try { css_time(words[1u64])? } catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => return true }
+            let delay = 0.0f32
+            for wi in 2u64..words.len() {
+                let w = words[wi]
+                if w == "infinite" { return true }
+                else if w == "alternate" || w == "ease" || w == "ease-in" || w == "ease-out"
+                    || w == "ease-in-out" || w == "linear" || w == "forwards" || w == "both"
+                {} else {
+                    delay = try { css_time(w)? } catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => 0.0f32 }
+                }
+            }
+            let end = m.born + delay + f32_max(dur, 0.001f32)
+            if prev <= end { return true }
+        }
+    }
+    false
+}

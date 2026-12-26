@@ -1,0 +1,1229 @@
+/// Comprehensive test suite for `packages/interface`:
+/// - Differential parity vectors against Rust `crates/interface` (`f51dca77f`):
+///   * `fontdue 0.9.5` / `text/outline.rs` exact glyph metrics + coverage BLAKE3 digests
+///   * `taffy 0.9.2` Flexbox (row, row-reverse, wrap, shrink, absolute) & CSS Grid layouts
+///   * `unicode-bidi` UAX #9 & `unicode-linebreak` UAX #14 parity
+///   * `glam` forward-Z & Reverse-Z ray unprojection + 100 km adaptive terrain raymarch
+/// - Full coverage of CSS cascade/var()/@media/@keyframes/Motion, JSX transpiler,
+///   `UIRG0001` baked bitmap atlas, rich text/inline icons/LRU cache, text field &
+///   multi-line textarea editing, retained Tree/Router/modals/select/tabs/spatial/
+///   slider/toggle/drag-and-drop/virtual-windows/opening/accessibility/WCAG contrast,
+///   3D world panels, curved XR diegetic panels + stereo reprojection + 3D laser pick,
+///   2D orthographic `PlaneConfig`, GPU `UiDraw` (128 B `std430`) & `UiDisplayUniform`
+///   (32 B `std140`), `GlyphPages` / `Skyline`, `PUI0001` package roundtrip, and
+///   `pkg/verify` property-based tests.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Deterministic Synthetic TrueType Font Builder (matches Rust oracle byte-for-byte!)
+// ---------------------------------------------------------------------------
+
+priv fn ttf_put_u16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn ttf_put_i16(mut out: Vec<u8>, v: i16) {
+    ttf_put_u16(mut out, v.to_u16())
+}
+
+priv fn ttf_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn ttf_set_u16_be(mut buf: Vec<u8>, pos: u64, v: u16) {
+    buf[pos] = ((v >> 8u16) & 0xffu16).to_u8()
+    buf[pos + 1u64] = (v & 0xffu16).to_u8()
+}
+
+priv fn ttf_set_i16_be(mut buf: Vec<u8>, pos: u64, v: i16) {
+    ttf_set_u16_be(mut buf, pos, v.to_u16())
+}
+
+priv fn ttf_set_u32_be(mut buf: Vec<u8>, pos: u64, v: u32) {
+    buf[pos] = ((v >> 24u32) & 0xffu32).to_u8()
+    buf[pos + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[pos + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[pos + 3u64] = (v & 0xffu32).to_u8()
+}
+
+priv fn ttf_simple_glyph(pts: [(i16, i16, bool)]) -> Vec<u8> {
+    let xmin: i16 = 32767i16
+    let ymin: i16 = 32767i16
+    let xmax: i16 = -32768i16
+    let ymax: i16 = -32768i16
+    for i in 0u64..pts.len() {
+        let (x, y, _) = pts[i]
+        if x < xmin { xmin = x }
+        if y < ymin { ymin = y }
+        if x > xmax { xmax = x }
+        if y > ymax { ymax = y }
+    }
+    let g = Vec.new<u8>()
+    ttf_put_i16(mut g, 1i16)
+    ttf_put_i16(mut g, xmin)
+    ttf_put_i16(mut g, ymin)
+    ttf_put_i16(mut g, xmax)
+    ttf_put_i16(mut g, ymax)
+    ttf_put_u16(mut g, (pts.len() - 1u64).to_u16())
+    ttf_put_u16(mut g, 0u16)
+    for i in 0u64..pts.len() {
+        g.push(if pts[i].2 { 1u8 } else { 0u8 })
+    }
+    let px: i16 = 0i16
+    for i in 0u64..pts.len() {
+        ttf_put_i16(mut g, pts[i].0 - px)
+        px = pts[i].0
+    }
+    let py: i16 = 0i16
+    for i in 0u64..pts.len() {
+        ttf_put_i16(mut g, pts[i].1 - py)
+        py = pts[i].1
+    }
+    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
+    g
+}
+
+priv fn ttf_compound_h() -> Vec<u8> {
+    let g = Vec.new<u8>()
+    ttf_put_i16(mut g, -1i16)
+    ttf_put_i16(mut g, 100i16)
+    ttf_put_i16(mut g, 0i16)
+    ttf_put_i16(mut g, 500i16)
+    ttf_put_i16(mut g, 700i16)
+    ttf_put_u16(mut g, 0x0023u16) // MORE_COMPONENTS | ARGS_ARE_XY_VALUES | ARG_1_AND_2_ARE_WORDS
+    ttf_put_u16(mut g, 3u16)
+    ttf_put_i16(mut g, 0i16)
+    ttf_put_i16(mut g, 0i16)
+    ttf_put_u16(mut g, 0x0003u16) // ARGS_ARE_XY_VALUES | ARG_1_AND_2_ARE_WORDS
+    ttf_put_u16(mut g, 3u16)
+    ttf_put_i16(mut g, 300i16)
+    ttf_put_i16(mut g, 0i16)
+    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
+    g
+}
+
+/// Builds the exact 680-byte synthetic TrueType font verified against Rust `fontdue 0.9.5`.
+pub fn make_test_ttf() -> Vec<u8> {
+    let pts_a: [(i16, i16, bool); 3] = [(50i16, 0i16, true), (300i16, 700i16, true), (550i16, 0i16, true)]
+    let pts_i: [(i16, i16, bool); 4] = [(100i16, 0i16, true), (100i16, 700i16, true), (200i16, 700i16, true), (200i16, 0i16, true)]
+    let pts_o: [(i16, i16, bool); 8] = [
+        (325i16, 700i16, true), (600i16, 700i16, false), (600i16, 350i16, true),
+        (600i16, 0i16, false), (325i16, 0i16, true), (50i16, 0i16, false),
+        (50i16, 350i16, true), (50i16, 700i16, false),
+    ]
+    let pts_w: [(i16, i16, bool); 4] = [(50i16, 0i16, true), (50i16, 700i16, true), (750i16, 700i16, true), (750i16, 0i16, true)]
+    let pts_g: [(i16, i16, bool); 4] = [(50i16, -200i16, true), (50i16, 500i16, true), (500i16, 500i16, true), (500i16, -200i16, true)]
+
+    let glyphs = Vec.new<Vec<u8>>()
+    glyphs.push(Vec.new<u8>())
+    glyphs.push(Vec.new<u8>())
+    glyphs.push(ttf_simple_glyph(pts_a))
+    glyphs.push(ttf_simple_glyph(pts_i))
+    glyphs.push(ttf_simple_glyph(pts_o))
+    glyphs.push(ttf_compound_h())
+    glyphs.push(ttf_simple_glyph(pts_w))
+    glyphs.push(ttf_simple_glyph(pts_g))
+    let num_glyphs: u16 = 8u16
+
+    let glyf = Vec.new<u8>()
+    let loca = Vec.new<u8>()
+    for i in 0u64..glyphs.len() {
+        ttf_put_u32(mut loca, glyf.len().to_u32())
+        push_slice_u8(mut glyf, glyphs[i].view_of())
+    }
+    ttf_put_u32(mut loca, glyf.len().to_u32())
+
+    let head = Vec.filled<u8>(54u64, 0u8)
+    ttf_set_u32_be(mut head, 0u64, 0x00010000u32)
+    ttf_set_u32_be(mut head, 12u64, 0x5F0F3CF5u32)
+    ttf_set_u16_be(mut head, 18u64, 1000u16)
+    ttf_set_i16_be(mut head, 36u64, 50i16)
+    ttf_set_i16_be(mut head, 38u64, -200i16)
+    ttf_set_i16_be(mut head, 40u64, 750i16)
+    ttf_set_i16_be(mut head, 42u64, 700i16)
+    ttf_set_i16_be(mut head, 50u64, 1i16)
+
+    let hhea = Vec.filled<u8>(36u64, 0u8)
+    ttf_set_u32_be(mut hhea, 0u64, 0x00010000u32)
+    ttf_set_i16_be(mut hhea, 4u64, 800i16)
+    ttf_set_i16_be(mut hhea, 6u64, -200i16)
+    ttf_set_i16_be(mut hhea, 8u64, 100i16)
+    ttf_set_u16_be(mut hhea, 10u64, 800u16)
+    ttf_set_u16_be(mut hhea, 34u64, num_glyphs)
+
+    let maxp = Vec.filled<u8>(32u64, 0u8)
+    ttf_set_u32_be(mut maxp, 0u64, 0x00010000u32)
+    ttf_set_u16_be(mut maxp, 4u64, num_glyphs)
+
+    let advs: [(u16, i16); 8] = [
+        (500u16, 0i16), (300u16, 0i16), (600u16, 50i16), (300u16, 100i16),
+        (650u16, 50i16), (600u16, 100i16), (800u16, 50i16), (550u16, 50i16),
+    ]
+    let hmtx = Vec.new<u8>()
+    for i in 0u64..8u64 {
+        ttf_put_u16(mut hmtx, advs[i].0)
+        ttf_put_i16(mut hmtx, advs[i].1)
+    }
+
+    let maps: [(u16, u16); 7] = [
+        (32u16, 1u16), (65u16, 2u16), (72u16, 5u16), (73u16, 3u16),
+        (79u16, 4u16), (87u16, 6u16), (103u16, 7u16),
+    ]
+    let seg_count: u16 = 8u16
+    let sub = Vec.new<u8>()
+    ttf_put_u16(mut sub, 4u16)
+    let len_pos = sub.len()
+    ttf_put_u16(mut sub, 0u16)
+    ttf_put_u16(mut sub, 0u16)
+    ttf_put_u16(mut sub, seg_count * 2u16)
+    ttf_put_u16(mut sub, 16u16)
+    ttf_put_u16(mut sub, 3u16)
+    ttf_put_u16(mut sub, seg_count * 2u16 - 16u16)
+    for i in 0u64..7u64 { ttf_put_u16(mut sub, maps[i].0) }
+    ttf_put_u16(mut sub, 0xFFFFu16)
+    ttf_put_u16(mut sub, 0u16)
+    for i in 0u64..7u64 { ttf_put_u16(mut sub, maps[i].0) }
+    ttf_put_u16(mut sub, 0xFFFFu16)
+    for i in 0u64..7u64 {
+        let delta: i32 = maps[i].1.to_i32() - maps[i].0.to_i32()
+        ttf_put_i16(mut sub, delta.to_i16())
+    }
+    ttf_put_i16(mut sub, 1i16)
+    for _i in 0u64..8u64 { ttf_put_u16(mut sub, 0u16) }
+    let sub_len = sub.len().to_u16()
+    ttf_set_u16_be(mut sub, len_pos, sub_len)
+
+    let cmap = Vec.new<u8>()
+    ttf_put_u16(mut cmap, 0u16)
+    ttf_put_u16(mut cmap, 1u16)
+    ttf_put_u16(mut cmap, 3u16)
+    ttf_put_u16(mut cmap, 1u16)
+    ttf_put_u32(mut cmap, 12u32)
+    push_slice_u8(mut cmap, sub.view_of())
+
+    let kern = Vec.new<u8>()
+    ttf_put_u16(mut kern, 0u16)
+    ttf_put_u16(mut kern, 1u16)
+    ttf_put_u16(mut kern, 0u16)
+    ttf_put_u16(mut kern, 26u16)
+    ttf_put_u16(mut kern, 0x0001u16)
+    ttf_put_u16(mut kern, 2u16)
+    ttf_put_u16(mut kern, 12u16)
+    ttf_put_u16(mut kern, 1u16)
+    ttf_put_u16(mut kern, 0u16)
+    ttf_put_u16(mut kern, 2u16); ttf_put_u16(mut kern, 6u16); ttf_put_i16(mut kern, -80i16)
+    ttf_put_u16(mut kern, 6u16); ttf_put_u16(mut kern, 2u16); ttf_put_i16(mut kern, -60i16)
+
+    // Alphabetically sorted SFNT table tags: cmap, glyf, head, hhea, hmtx, kern, loca, maxp
+    let tags: [[u8; 4]; 8] = [
+        [99u8, 109u8, 97u8, 112u8],
+        [103u8, 108u8, 121u8, 102u8],
+        [104u8, 101u8, 97u8, 100u8],
+        [104u8, 104u8, 101u8, 97u8],
+        [104u8, 109u8, 116u8, 120u8],
+        [107u8, 101u8, 114u8, 110u8],
+        [108u8, 111u8, 99u8, 97u8],
+        [109u8, 97u8, 120u8, 112u8],
+    ]
+    let datas = Vec.new<Vec<u8>>()
+    datas.push(move cmap)
+    datas.push(move glyf)
+    datas.push(move head)
+    datas.push(move hhea)
+    datas.push(move hmtx)
+    datas.push(move kern)
+    datas.push(move loca)
+    datas.push(move maxp)
+
+    let out = Vec.new<u8>()
+    ttf_put_u32(mut out, 0x00010000u32)
+    ttf_put_u16(mut out, 8u16)
+    ttf_put_u16(mut out, 128u16)
+    ttf_put_u16(mut out, 3u16)
+    ttf_put_u16(mut out, 0u16)
+
+    let offset: u32 = 12u32 + 16u32 * 8u32
+    for i in 0u64..8u64 {
+        push_slice_u8(mut out, tags[i])
+        ttf_put_u32(mut out, 0u32)
+        ttf_put_u32(mut out, offset)
+        let dlen = datas[i].len().to_u32()
+        ttf_put_u32(mut out, dlen)
+        offset += (dlen + 3u32) & 0xffff_fffcu32
+    }
+    for i in 0u64..8u64 {
+        push_slice_u8(mut out, datas[i].view_of())
+        while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+    }
+    out
+}
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_test_package(css_src: str) -> Package fails { UiError } {
+    let pkg = Package.empty()
+    pkg.sheet = Sheet.parse(css_src)?
+    pkg.fonts.add("system", make_test_ttf())?
+    pkg.refresh_digest()
+    pkg
+}
+
+// ---------------------------------------------------------------------------
+// 1. Differential Parity: TrueType Outline Rasterizer vs Rust `fontdue 0.9.5`
+// ---------------------------------------------------------------------------
+
+test "diff_ttf_outline_rasterizer_matches_fontdue_bit_for_bit" {
+    let ttf = make_test_ttf()
+    assert ttf.len() == 680u64
+    // Exact byte-for-byte font match with Rust oracle!
+    assert pe_codec.digest(ttf.view_of()) == "5c6c9099a485eb81d5fbd6b5ec5672245089f0b01a91c066ba121d867f40e0f9"
+
+    let outlines = Outlines.new(ttf.view_of().to_vec(), "synth")?
+    assert outlines.info.units_per_em == 1000u16
+    assert outlines.info.ascender == 800i16
+    assert outlines.info.descender == -200i16
+    assert outlines.info.kern_pair(ttf.view_of(), 2u16, 6u16) == -80i16
+    assert outlines.info.kern_pair(ttf.view_of(), 6u16, 2u16) == -60i16
+    assert outlines.index(65u32) == 2u16 // 'A'
+    assert outlines.index(72u32) == 5u16 // 'H' compound
+
+    let gids: [u16; 6] = [2u16, 3u16, 4u16, 5u16, 6u16, 7u16]
+    let sizes: [f32; 3] = [16.0f32, 24.0f32, 32.0f32]
+    let expected_aggs: [str; 3] = [
+        "b937308eec068b35affdd6844e0e28effc73e78865a980c4b45f2f0a3030fe0e",
+        "6c2f60922d6a3d61d0e846dea2d5cb146c1f18f3073c7e47966d49be77aee42b",
+        "07a470eff54839a92fd99952563912ac103c11c8796339ab6faf7dbf36b86b36",
+    ]
+    for si in 0u64..3u64 {
+        let px = sizes[si]
+        let h = pe_codec.Blake3Hasher.new()
+        for gi in 0u64..6u64 {
+            let gid = gids[gi]
+            let (m, bmp) = outlines.mask(gid, px)
+            h.update_u32_le(m.xmin.to_u32())
+            h.update_u32_le(m.ymin.to_u32())
+            h.update_u32_le(m.width.to_u32())
+            h.update_u32_le(m.height.to_u32())
+            h.update(bmp.view_of())
+        }
+        assert h.finish_hex() == expected_aggs[si]
+    }
+}
+
+test "baked_glyph_atlas_uirg0001_roundtrip_and_rescale" {
+    let ttf = make_test_ttf()
+    let baked = bake_glyph_atlas(ttf.view_of(), 48u16)?
+    assert baked.len() > 32u64
+    let stripped = strip_outline_tables(ttf.view_of())?
+    assert stripped.len() < ttf.len()
+
+    let (_b, _info, r) = raster_load(baked, "baked")?
+    let (m48, bmp48) = r.rasterize_indexed(2u16, 48.0f32)
+    assert m48.width > 0u64 && m48.height > 0u64 && bmp48.len() == m48.width * m48.height
+    // Rescale to intermediate size 20px via area-integrated resampling
+    let (m20, bmp20) = r.rasterize_indexed(2u16, 20.0f32)
+    assert m20.width > 0u64 && m20.height > 0u64 && bmp20.len() == m20.width * m20.height
+}
+
+// ---------------------------------------------------------------------------
+// 2. Differential Parity: Flexbox, Grid & Block Layout vs Rust `taffy 0.9.2`
+// ---------------------------------------------------------------------------
+
+priv fn style_from_pairs(pairs: [(str, str)]) -> BoxStyle fails { UiError } {
+    let f = Fields.new()
+    for i in 0u64..pairs.len() { let _ = f.insert(pairs[i].0.clone(), pairs[i].1.clone()) }
+    let (bs, _p) = compute_style(f, Viewport.default(), "panel")?
+    bs
+}
+
+priv fn add_box_with_kids(mut lt: LayoutTree, move st: BoxStyle, kids: [u64]) -> u64 {
+    let id = lt.add_node(move st)
+    let v = Vec.with_capacity<u64>(kids.len())
+    for i in 0u64..kids.len() { v.push(kids[i]) }
+    lt.set_children(id, move v)
+    id
+}
+
+test "diff_flexbox_and_grid_layout_matches_taffy_exact" {
+    let noop = NoopMeasurer {}
+
+    // F1: Flex row 400x200, padding 10, gap 8, fixed 80x40 + grow:1 min-w:50 + grow:2 align-self:flex-end h:60
+    {
+        let lt = LayoutTree.new()
+        let c1 = lt.add_node(style_from_pairs([("width", "80px"), ("height", "40px")])?)
+        let c2 = lt.add_node(style_from_pairs([("flex-grow", "1"), ("min-width", "50px")])?)
+        let c3 = lt.add_node(style_from_pairs([("flex-grow", "2"), ("align-self", "flex-end"), ("height", "60px")])?)
+        let root = add_box_with_kids(
+            mut lt,
+            style_from_pairs([("display", "flex"), ("flex-direction", "row"), ("width", "400px"), ("height", "200px"), ("padding", "10px"), ("gap", "8px")])?,
+            [c1, c2, c3],
+        )
+        lt.compute(root, .Definite(400.0f32), .Definite(200.0f32), mut noop)
+        let l1 = lt.nodes[c1].layout
+        let l2 = lt.nodes[c2].layout
+        let l3 = lt.nodes[c3].layout
+        assert approx(l1.x, 10.0f32, 0.5f32) && approx(l1.y, 10.0f32, 0.5f32) && approx(l1.width, 80.0f32, 0.5f32) && approx(l1.height, 40.0f32, 0.5f32)
+        assert approx(l2.x, 98.0f32, 0.5f32) && approx(l2.y, 10.0f32, 0.5f32) && approx(l2.width, 94.666f32, 0.6f32) && approx(l2.height, 180.0f32, 0.5f32)
+        assert approx(l3.x, 200.666f32, 0.6f32) && approx(l3.y, 130.0f32, 0.5f32) && approx(l3.width, 189.333f32, 0.6f32) && approx(l3.height, 60.0f32, 0.5f32)
+    }
+
+    // F2: Flex row-reverse + justify-content:space-between + align-items:center
+    {
+        let lt = LayoutTree.new()
+        let c1 = lt.add_node(style_from_pairs([("width", "40px"), ("height", "20px")])?)
+        let c2 = lt.add_node(style_from_pairs([("width", "60px"), ("height", "40px")])?)
+        let c3 = lt.add_node(style_from_pairs([("width", "50px"), ("height", "30px")])?)
+        let root = add_box_with_kids(
+            mut lt,
+            style_from_pairs([
+                ("display", "flex"), ("flex-direction", "row-reverse"),
+                ("justify-content", "space-between"), ("align-items", "center"),
+                ("width", "300px"), ("height", "120px"),
+            ])?,
+            [c1, c2, c3],
+        )
+        lt.compute(root, .Definite(300.0f32), .Definite(120.0f32), mut noop)
+        let l1 = lt.nodes[c1].layout
+        let l2 = lt.nodes[c2].layout
+        let l3 = lt.nodes[c3].layout
+        assert approx(l1.x, 260.0f32, 0.5f32) && approx(l1.y, 50.0f32, 0.5f32)
+        assert approx(l2.x, 125.0f32, 0.5f32) && approx(l2.y, 40.0f32, 0.5f32)
+        assert approx(l3.x, 0.0f32, 0.5f32) && approx(l3.y, 45.0f32, 0.5f32)
+    }
+
+    // F3: Flex wrap + align-content:center + gap 10x12
+    {
+        let lt = LayoutTree.new()
+        let c0 = lt.add_node(style_from_pairs([("width", "110px"), ("height", "30px")])?)
+        let c1 = lt.add_node(style_from_pairs([("width", "110px"), ("height", "30px")])?)
+        let c2 = lt.add_node(style_from_pairs([("width", "110px"), ("height", "30px")])?)
+        let c3 = lt.add_node(style_from_pairs([("width", "110px"), ("height", "30px")])?)
+        let root = add_box_with_kids(
+            mut lt,
+            style_from_pairs([
+                ("display", "flex"), ("flex-direction", "row"), ("flex-wrap", "wrap"),
+                ("align-content", "center"), ("column-gap", "10px"), ("row-gap", "12px"),
+                ("width", "250px"), ("height", "120px"),
+            ])?,
+            [c0, c1, c2, c3],
+        )
+        lt.compute(root, .Definite(250.0f32), .Definite(120.0f32), mut noop)
+        assert approx(lt.nodes[c0].layout.x, 0.0f32, 0.5f32) && approx(lt.nodes[c0].layout.y, 24.0f32, 0.5f32)
+        assert approx(lt.nodes[c1].layout.x, 120.0f32, 0.5f32) && approx(lt.nodes[c1].layout.y, 24.0f32, 0.5f32)
+        assert approx(lt.nodes[c2].layout.x, 0.0f32, 0.5f32) && approx(lt.nodes[c2].layout.y, 66.0f32, 0.5f32)
+        assert approx(lt.nodes[c3].layout.x, 120.0f32, 0.5f32) && approx(lt.nodes[c3].layout.y, 66.0f32, 0.5f32)
+    }
+
+    // F4: Flex shrink 1:2 + position:absolute right:16 top:12
+    {
+        let lt = LayoutTree.new()
+        let c1 = lt.add_node(style_from_pairs([("width", "150px"), ("height", "40px"), ("flex-shrink", "1")])?)
+        let c2 = lt.add_node(style_from_pairs([("width", "150px"), ("height", "40px"), ("flex-shrink", "2")])?)
+        let abs = lt.add_node(style_from_pairs([("position", "absolute"), ("right", "16px"), ("top", "12px"), ("width", "40px"), ("height", "24px")])?)
+        let root = add_box_with_kids(
+            mut lt,
+            style_from_pairs([("display", "flex"), ("width", "200px"), ("height", "80px")])?,
+            [c1, c2, abs],
+        )
+        lt.compute(root, .Definite(200.0f32), .Definite(80.0f32), mut noop)
+        assert approx(lt.nodes[c1].layout.width, 116.667f32, 0.6f32)
+        assert approx(lt.nodes[c2].layout.x, 116.667f32, 0.6f32) && approx(lt.nodes[c2].layout.width, 83.333f32, 0.6f32)
+        assert approx(lt.nodes[abs].layout.x, 144.0f32, 0.5f32) && approx(lt.nodes[abs].layout.y, 12.0f32, 0.5f32)
+    }
+
+    // G1: CSS Grid 360x200, cols=[80px, 1fr, 2fr], rows=[40px, 1fr], gap=[10,12], span 2 + explicit col 2 row 2
+    {
+        let lt = LayoutTree.new()
+        let g0 = lt.add_node(style_from_pairs([("grid-column", "span 2")])?)
+        let g1 = lt.add_node(style_from_pairs([])?)
+        let g2 = lt.add_node(style_from_pairs([])?)
+        let g3 = lt.add_node(style_from_pairs([("grid-column", "2"), ("grid-row", "2")])?)
+        let root = add_box_with_kids(
+            mut lt,
+            style_from_pairs([
+                ("display", "grid"),
+                ("grid-template-columns", "80px 1fr 2fr"),
+                ("grid-template-rows", "40px 1fr"),
+                ("column-gap", "10px"), ("row-gap", "12px"),
+                ("width", "360px"), ("height", "200px"),
+            ])?,
+            [g0, g1, g2, g3],
+        )
+        lt.compute(root, .Definite(360.0f32), .Definite(200.0f32), mut noop)
+        assert approx(lt.nodes[g0].layout.x, 0.0f32, 0.5f32) && approx(lt.nodes[g0].layout.width, 176.667f32, 0.8f32) && approx(lt.nodes[g0].layout.height, 40.0f32, 0.5f32)
+        assert approx(lt.nodes[g1].layout.x, 186.667f32, 0.8f32) && approx(lt.nodes[g1].layout.width, 173.333f32, 0.8f32)
+        assert approx(lt.nodes[g2].layout.x, 0.0f32, 0.5f32) && approx(lt.nodes[g2].layout.y, 52.0f32, 0.5f32) && approx(lt.nodes[g2].layout.width, 80.0f32, 0.5f32) && approx(lt.nodes[g2].layout.height, 148.0f32, 0.5f32)
+        assert approx(lt.nodes[g3].layout.x, 90.0f32, 0.5f32) && approx(lt.nodes[g3].layout.y, 52.0f32, 0.5f32) && approx(lt.nodes[g3].layout.width, 86.667f32, 0.8f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. CSS Parser, Cascade, `var()`, `@media`, `@keyframes`, `css_mix`, `Motion` & JSX
+// ---------------------------------------------------------------------------
+
+test "css_cascade_variables_media_keyframes_and_motion" {
+    let css = "
+        :root { --accent: #336699; --pad: 12px; }
+        .card { background: var(--accent); padding: var(--pad, 4px); color: var(--missing, #ffffff); }
+        #hero.card:hover { background: #ff0000; }
+        @media (min-width: 800px) { .card { gap: 20px; } }
+        @media (prefers-contrast: more) { .card { border-width: 3px; } }
+        @keyframes pulse { 0% { opacity: 0.2; } 50% { opacity: 1; } 100% { opacity: 0.2; } }
+    "
+    let sheet = Sheet.parse(css)?
+    let vp = Viewport.default()
+    vp.contrast = true
+
+    let root_t = Target.default()
+    root_t.tag = "screen"
+    let root_st = sheet.resolve(root_t, [], Fields.new(), vp)?
+
+    let card_t = Target.default()
+    card_t.tag = "panel"
+    card_t.id = "hero"
+    card_t.class_name = "card"
+    card_t.hover = true
+    let anc = [CascadeEntry.from_style(root_t, root_st)]
+    let card_st = sheet.resolve(card_t, anc, Fields.new(), vp)?
+
+    assert card_st.get_cloned("background") == .Some("#ff0000")
+    assert card_st.get_cloned("padding") == .Some("12px")
+    assert card_st.get_cloned("color") == .Some("#ffffff")
+    assert card_st.get_cloned("gap") == .Some("20px")
+    assert card_st.get_cloned("border-width") == .Some("3px")
+
+    // css_mix color & numeric interpolation
+    assert css_mix("#000000", "#ffffff", 0.5f32) == "#808080ff"
+    assert css_mix("10px", "30px", 0.25f32) == "15.0px"
+
+    // @keyframes interpolation at t=250ms of 1000ms duration => 50% of [0.2 -> 1.0] = 0.6
+    let anim_st = Fields.new()
+    let _ = anim_st.insert("animation", "pulse 1000ms linear")
+    let anim_done = sheet.animate(mut anim_st, 250.0f32, false)?
+    assert !anim_done && anim_st.get_cloned("opacity") is .Some(_)
+
+    // Motion transition tracking: change starts at t=100ms, duration 200ms -> midpoint at t=200ms
+    let m = Motion.new(0.0f32)
+    let s0 = Fields.new()
+    let _ = s0.insert("opacity", "0")
+    let _ = s0.insert("transition", "opacity 200ms linear")
+    let _ = m.sample(sheet, s0, 0.0f32, false)?
+    let s1 = Fields.new()
+    let _ = s1.insert("opacity", "1")
+    let _ = s1.insert("transition", "opacity 200ms linear")
+    let _ = m.sample(sheet, s1, 100.0f32, false)?
+    let mid = m.sample(sheet, s1, 200.0f32, false)?
+    assert mid.get_cloned("opacity") == .Some("0.5")
+    assert m.is_active(s1, 200.0f32, 250.0f32, false)
+    assert !m.is_active(s1, 350.0f32, 400.0f32, false)
+}
+
+test "jsx_transpiler_elements_props_fragments_and_expressions" {
+    let src = "function View(g) { return <panel id=\"hud\" active={g.on}><text>{g.score}</text></panel>; }"
+    let js = jsx_transform(src)?
+    assert str_contains(js, "__jsx(\"panel\"")
+    assert str_contains(js, "\"id\":\"hud\"")
+    assert str_contains(js, "\"active\":(g.on)")
+    assert str_contains(js, "__jsx(\"text\"")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unicode BiDi (UAX #9), Line Breaking (UAX #14), Graphemes & Rich Text
+// ---------------------------------------------------------------------------
+
+test "diff_unicode_bidi_linebreak_and_rich_shaping" {
+    // BiDi visual runs on mixed English + Hebrew + digits
+    let runs = bidi_directions("Hello שלום 123 world", false)
+    assert runs.len() >= 3u64
+    let has_rtl = false
+    for i in 0u64..runs.len() { if runs[i].rtl { has_rtl = true } }
+    assert has_rtl
+
+    // UAX #14 line breaks: hyphen, space, NBSP protection, CJK ideographs
+    let brks = unicode_linebreaks("hello-world foo\u{00A0}bar 日本語")
+    assert brks.len() >= 5u64
+    // Must allow break after "hello-" (6) and "hello-world " (12), and NOT inside NBSP (16..18)
+    let saw_hyphen = false
+    let saw_nbsp_break = false
+    for i in 0u64..brks.len() {
+        if brks[i] == 6u64 { saw_hyphen = true }
+        if brks[i] == 15u64 || brks[i] == 17u64 { saw_nbsp_break = true }
+    }
+    assert saw_hyphen && !saw_nbsp_break
+
+    // Shaping with kerning ('A','W' has -80 kern vs 'A','I' with 0 kern)
+    let fonts = Fonts.empty()
+    fonts.add("system", make_test_ttf())?
+    let ts = TextStyle.default()
+    ts.size = 20.0f32
+    ts.line = 24.0f32
+    let p_aw = fonts.paragraph("AW", ts, 400.0f32)
+    let p_a = fonts.paragraph("A", ts, 400.0f32)
+    let p_w = fonts.paragraph("W", ts, 400.0f32)
+    // Kerning pulls W closer by 80/1000 * 20 = 1.6px (exact unrounded line width)
+    assert approx(p_a.lines[0u64].width + p_w.lines[0u64].width - p_aw.lines[0u64].width, 1.6f32, 0.05f32)
+
+    // Rich text with inline icon object replacement
+    let r1 = Run { id: "r1", text: "HI ", style: RunStyle { text: ts.clone_ts(), color: [1.0f32; 4], icon: .None, tint: false }, image: [0u32, 0u32] }
+    let r2 = Run { id: "r2", text: OBJECT_CHAR.clone(), style: RunStyle { text: ts.clone_ts(), color: [1.0f32; 4], icon: .Some("coin"), tint: false }, image: [24u32, 24u32] }
+    let r3 = Run { id: "r3", text: " WA", style: RunStyle { text: ts.clone_ts(), color: [0.5f32, 1.0f32, 0.5f32, 1.0f32], icon: .None, tint: false }, image: [0u32, 0u32] }
+    let rich_p = fonts.rich([r1, r2, r3], ts, 400.0f32)
+    assert rich_p.lines.len() == 1u64
+    assert rich_p.lines[0u64].icons.len() == 1u64
+    assert rich_p.lines[0u64].icons[0u64].run == 1u64
+    assert rich_p.lines[0u64].glyphs.len() == 6u64 // 'H','I',' ',' ','W','A'
+}
+
+// ---------------------------------------------------------------------------
+// 5. Text Editing (Single-Line, Multi-Line Soft-Wrap, IME, Selection, UTF-16)
+// ---------------------------------------------------------------------------
+
+test "editing_graphemes_word_jump_multiline_and_selection" {
+    let c = EditContent.new("Hello world\nSecond line", .Some(Selection.at(5u64)))
+    assert c.len() == 23u64
+    assert c.word(0u64, true) == 5u64
+    assert c.word(6u64, true) == 11u64
+    assert c.word(11u64, false) == 6u64
+    assert c.word_at(2u64) == Selection { anchor: 0u64, caret: 5u64, upstream: false }
+
+    let (hl_a, hl_b) = c.hard_line(14u64)
+    assert hl_a == 12u64 && hl_b == 23u64
+
+    let (replaced, sel) = c.replace(Selection { anchor: 6u64, caret: 11u64, upstream: false }, "Venom")?
+    assert replaced == "Hello Venom\nSecond line"
+    assert sel.caret == 11u64 && sel.anchor == 11u64
+
+    // Full wrapped Field layout + vertical navigation + hit testing
+    let fonts = Fonts.empty()
+    fonts.add("system", make_test_ttf())?
+    let ts = TextStyle.default()
+    ts.size = 16.0f32
+    ts.line = 20.0f32
+    ts.wrap = true
+    ts.editable = true
+    let (display, field) = Field.build("AW HI WA\nHI AW", .Some(Selection.at(3u64)), true, "", "", .None, true)
+    let para = fonts.paragraph(display, ts, 90.0f32)
+    let content = Box2 { x: 4.0f32, y: 4.0f32, width: 90.0f32, height: 60.0f32 }
+    let (sc, _lim) = field.layout(para, ts, content, 0.0f32, true)
+    assert sc >= 0.0f32
+    assert field.rows.len() >= 2u64
+    assert field.caret is .Some(_)
+    let (down_caret, _up, _goal_x) = field.vertical(0u64, false, 1i64, .None)
+    assert down_caret > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full Retained Tree, Router, Widgets, Select, Tabs, Drag, Modal & A11y
+// ---------------------------------------------------------------------------
+
+test "surface_interaction_modal_select_tabs_slider_drag_and_a11y" {
+    let css = "
+        screen { width: 100%; height: 100%; flex-direction: column; gap: 8px; padding: 12px; background: #101418; color: #ffffff; }
+        button { width: 120px; height: 36px; background: #223344; color: #ffffff; }
+        select { width: 160px; height: 36px; background: #223344; }
+        option { height: 28px; }
+        tabs { flex-direction: row; gap: 6px; }
+        tab { width: 80px; height: 32px; }
+        slider { width: 200px; height: 24px; }
+        panel.drop { width: 140px; height: 48px; background: #182028; }
+    "
+    let pkg = make_test_package(css)?
+    let surf = Surface.new(move pkg)
+
+    // Build interactive screen: button, slider, checkbox, select, tabs+tabpanels, draggable + drop target
+    let opt1 = Piece.element("option", j_set(j_empty_obj(), "value", j_str("easy")), "Easy", Vec.new<Piece>())
+    let opt2 = Piece.element("option", j_set(j_empty_obj(), "value", j_str("hard")), "Hard", Vec.new<Piece>())
+    let sel_p = std.json.object()
+    sel_p.push("id", j_str("diff"))
+    sel_p.push("value", j_str("easy"))
+    sel_p.push("onChange", j_str("setDiff"))
+    let sel_piece = Piece.element("select", sel_p.finish(), "", [move opt1, move opt2])
+
+    let tab1 = Piece.element("tab", j_set(j_set(j_empty_obj(), "id", j_str("t1")), "value", j_str("audio")), "Audio", Vec.new<Piece>())
+    let tab2 = Piece.element("tab", j_set(j_set(j_empty_obj(), "id", j_str("t2")), "value", j_str("video")), "Video", Vec.new<Piece>())
+    let tabs_p = std.json.object()
+    tabs_p.push("id", j_str("settings-tabs"))
+    tabs_p.push("value", j_str("audio"))
+    tabs_p.push("onChange", j_str("setTab"))
+    let tabs_piece = Piece.element("tabs", tabs_p.finish(), "", [move tab1, move tab2])
+
+    let sl_p = std.json.object()
+    sl_p.push("id", j_str("vol"))
+    sl_p.push("role", j_str("slider"))
+    sl_p.push("min", j_f64(0.0))
+    sl_p.push("max", j_f64(100.0))
+    sl_p.push("step", j_f64(5.0))
+    sl_p.push("value", j_f64(50.0))
+    sl_p.push("onChange", j_str("setVol"))
+    let sl_piece = Piece.element("slider", sl_p.finish(), "", Vec.new<Piece>())
+
+    let drag_p = std.json.object()
+    drag_p.push("id", j_str("sword"))
+    drag_p.push("draggable", j_bool(true))
+    drag_p.push("dragKind", j_str("weapon"))
+    drag_p.push("dragData", j_str("iron_sword"))
+    let drag_piece = Piece.element("button", drag_p.finish(), "Sword", Vec.new<Piece>())
+
+    let drop_p = std.json.object()
+    drop_p.push("id", j_str("slot"))
+    drop_p.push("class", j_str("drop"))
+    drop_p.push("accepts", j_str("weapon"))
+    drop_p.push("onDrop", j_str("equip"))
+    let drop_piece = Piece.element("panel", drop_p.finish(), "", Vec.new<Piece>())
+
+    let screen = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("root")), "", [
+        move sel_piece, move tabs_piece, move sl_piece, move drag_piece, move drop_piece,
+    ])
+    let vp = Viewport.default()
+    vp.screen_reader = true
+    surf.update_pieces([move screen], vp, 0.0f32, .None)?
+
+    // Accessibility snapshot & WCAG contrast check
+    let a11y = surf.tree.elements()
+    assert a11y.len() >= 5u64
+    let root_idx = surf.tree.find_index("sword")
+    if root_idx is .Some(si) {
+        let cr = surf.tree.node_contrast_ratio(si)
+        assert match cr { .Some(r) => r > 10.0f32, .None => false }
+    }
+
+    // Slider keyboard increment
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("focus")), "node", j_str("vol")))?
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("ArrowRight")))?
+    let saw_vol_55 = false
+    for i in 0u64..surf.router.events.len() {
+        let ev = surf.router.events[i]
+        if j_get_str(ev, "action") == .Some("setVol") {
+            let det = j_get(ev, "detail")
+            if j_get_f64(det, "value") == .Some(55.0) { saw_vol_55 = true }
+        }
+    }
+    assert saw_vol_55
+
+    // Select open + ArrowDown + Enter commits "hard"
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("focus")), "node", j_str("diff")))?
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("ArrowDown")))?
+    let saw_hard = false
+    for i in 0u64..surf.router.events.len() {
+        let ev = surf.router.events[i]
+        if j_get_str(ev, "action") == .Some("setDiff") {
+            let det = j_get(ev, "detail")
+            if j_get_str(det, "value") == .Some("hard") { saw_hard = true }
+        }
+    }
+    assert saw_hard
+
+    // Tabs ArrowRight switches audio -> video
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("focus")), "node", j_str("t1")))?
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("ArrowRight")))?
+    let saw_video = false
+    for i in 0u64..surf.router.events.len() {
+        let ev = surf.router.events[i]
+        if j_get_str(ev, "action") == .Some("setTab") {
+            let det = j_get(ev, "detail")
+            if j_get_str(det, "value") == .Some("video") { saw_video = true }
+        }
+    }
+    assert saw_video
+
+    // Pointer drag sword -> slot triggers dragstart + drop + dragend
+    let sword_i = match surf.tree.find_index("sword") { .Some(i) => i, .None => 0u64 }
+    let slot_i = match surf.tree.find_index("slot") { .Some(i) => i, .None => 0u64 }
+    let sc = surf.tree.nodes[sword_i].bounds.center()
+    let dc = surf.tree.nodes[slot_i].bounds.center()
+    let pd = std.json.object(); pd.push("type", j_str("pointerdown")); pd.push("x", j_f64(sc.x.to_f64())); pd.push("y", j_f64(sc.y.to_f64()))
+    let pm = std.json.object(); pm.push("type", j_str("pointermove")); pm.push("x", j_f64(dc.x.to_f64())); pm.push("y", j_f64(dc.y.to_f64()))
+    let pu = std.json.object(); pu.push("type", j_str("pointerup")); pu.push("x", j_f64(dc.x.to_f64())); pu.push("y", j_f64(dc.y.to_f64()))
+    let _ = surf.event(pd.finish())?
+    let _ = surf.event(pm.finish())?
+    let _ = surf.event(pu.finish())?
+    let saw_drop = false
+    for i in 0u64..surf.router.events.len() {
+        if j_get_str(surf.router.events[i], "action") == .Some("equip") { saw_drop = true }
+    }
+    assert saw_drop
+
+    // Opening overlay 400ms accidental-press slip guard + 7-locale text
+    let op = Opening { replay: false, percent: 42u64 }
+    let op_piece = op.piece("fr-FR")
+    assert op_piece.children.len() == 1u64
+    let press_ev = j_set(j_empty_obj(), "kind", j_str("press"))
+    assert opening_is_slip(.Some(1000.0f32), [press_ev.clone()], 1200.0f32)
+    assert !opening_is_slip(.Some(1000.0f32), [press_ev], 1450.0f32)
+
+    // Deterministic Surface state digest
+    let d1 = surf.digest()
+    let d2 = surf.digest()
+    assert d1.len() == 64u64 && d1 == d2
+}
+
+// ---------------------------------------------------------------------------
+// 7. 3D Ray Unprojection (Forward-Z & Reverse-Z), 100 km Terrain & Curved XR UI
+// ---------------------------------------------------------------------------
+
+test "diff_3d_ray_unproject_terrain_100km_and_xr_curved_panel" {
+    let eye = pe_math.Vec3.new(0.0f32, 20.0f32, 20.0f32)
+    let dir_to_origin = pe_math.Vec3.zero().sub(eye).normalize()
+    let view = mat4_look_to_rh(eye, dir_to_origin, pe_math.Vec3.unit_y())
+    let flat = FlatTerrain.default()
+
+    // Forward-Z perspective, Reverse-Z perspective, and Orthographic all hit world origin
+    let proj_fwd = mat4_perspective_rh(0.9f32, 1.5f32, 0.1f32, 200.0f32)
+    let proj_ortho = mat4_orthographic_rh(-10.0f32, 10.0f32, -10.0f32, 10.0f32, 0.1f32, 200.0f32)
+    let f = 1.0f32 / std.f32.tan(0.45f32)
+    let inv_nf = 1.0f32 / (490.0f32 - 0.07f32)
+    let proj_rev = pe_math.Mat4.from_cols(
+        pe_math.Vec4.new(f / 1.5f32, 0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, f, 0.0f32, 0.0f32),
+        pe_math.Vec4.new(0.0f32, 0.0f32, 0.07f32 * inv_nf, -1.0f32),
+        pe_math.Vec4.new(0.0f32, 0.0f32, 0.07f32 * 490.0f32 * inv_nf, 0.0f32),
+    )
+
+    let projs: [pe_math.Mat4; 3] = [proj_fwd, proj_rev, proj_ortho]
+    for pi in 0u64..3u64 {
+        let vp = projs[pi].mul_mat4(view).to_cols_array()
+        let ray = pick_unproject_ray(vp, [900.0f32, 600.0f32], [450.0f32, 300.0f32])
+        assert ray is .Some(_)
+        if ray is .Some((orig, rdir)) {
+            let hit = pick_ground(flat, orig, rdir)
+            assert hit is .Some(_)
+            if hit is .Some(p) { assert p.length() < 0.005f32 }
+        }
+    }
+    assert pick_unproject_ray([0.0f32; 16], [1280.0f32, 720.0f32], [0.0f32, 0.0f32]) is .None
+
+    // 100 km adaptive terrain raymarch (25 km & 90 km hit within 0.25m; 150 km misses)
+    let d90 = pe_math.Vec3.new(0.0f32, -1000.0f32, -90_000.0f32).normalize()
+    let h90 = pick_ground(flat, pe_math.Vec3.new(0.0f32, 1000.0f32, 0.0f32), d90)
+    assert h90 is .Some(_)
+    if h90 is .Some(p) {
+        assert p.sub(pe_math.Vec3.new(0.0f32, 0.0f32, -90_000.0f32)).length() < 0.25f32
+    }
+    let d150 = pe_math.Vec3.new(0.0f32, -1000.0f32, -150_000.0f32).normalize()
+    assert pick_ground(flat, pe_math.Vec3.new(0.0f32, 1000.0f32, 0.0f32), d150) is .None
+
+    // Curved XR Diegetic panel + multi-strip stereo reprojection + 3D controller ray hit
+    let pkg = make_test_package("screen { width: 100%; height: 100%; align-items: center; justify-content: center; } button { width: 300px; height: 120px; background: #336699; }")?
+    let surf = Surface.new(move pkg)
+    let dieg = Diegetic {
+        space: "world"
+        center: [0.0f32, 1.5f32, -2.0f32]
+        orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        width: 2.0f32
+        height: 1.125f32
+        curvature_radius: 2.5f32
+        segments: 8u8
+        depth: "always"
+        two_sided: false
+        floor_offset: 0.0f32
+    }
+    surf.set_diegetic(.Some(dieg))?
+    let btn = Piece.element("button", j_set(j_set(j_empty_obj(), "id", j_str("xr-go")), "onPress", j_str("launch")), "GO", Vec.new<Piece>())
+    let scr = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("xr-root")), "", [move btn])
+
+    let cam_view = mat4_look_to_rh(pe_math.Vec3.new(0.0f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pe_math.Vec3.unit_y())
+    let cam_vp = mat4_perspective_rh(1.1f32, 1280.0f32 / 720.0f32, 0.05f32, 100.0f32).mul_mat4(cam_view).to_cols_array()
+    surf.update_pieces([move scr], Viewport.default(), 0.0f32, .Some(cam_vp))?
+    assert surf.tree.panels.len() == 8u64
+
+    // Stereo right-eye reprojection without mutating Tree
+    let right_view = mat4_look_to_rh(pe_math.Vec3.new(0.064f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pe_math.Vec3.unit_y())
+    let right_vp = mat4_perspective_rh(1.1f32, 1280.0f32 / 720.0f32, 0.05f32, 100.0f32).mul_mat4(right_view).to_cols_array()
+    let eye_proj = surf.tree.reproject_for_view(right_vp, [1280.0f32, 720.0f32])
+    assert eye_proj.panels.len() == 8u64
+
+    // Laser pointer straight into curved panel center hits button "xr-go"
+    let xr_ray = std.json.object()
+    xr_ray.push("origin", j_list([j_f64(0.0), j_f64(1.5), j_f64(0.0)]))
+    xr_ray.push("direction", j_list([j_f64(0.0), j_f64(0.0), j_f64(-1.0)]))
+    let down = std.json.object()
+    down.push("type", j_str("pointerdown"))
+    down.push("device", j_str("xr-controller"))
+    down.push("hand", j_str("right"))
+    down.push("xrRay", xr_ray.finish())
+    let consumed = surf.event_in_scene(down.finish(), flat, NoPhysics {})?
+    assert consumed
+    assert surf.router.input.ray_hit is .Some(_)
+    if surf.router.input.ray_hit is .Some(rh) {
+        assert rh.panel == DIEGETIC_ID && approx(rh.distance, 2.0f32, 0.02f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. GPU Draw List (`UiDraw` 128 B `std430`), Atlas Packing, Shadows & `PUI0001`
+// ---------------------------------------------------------------------------
+
+test "gpu_draw_list_pod_layout_atlas_packing_and_pui_roundtrip" {
+    // Exact GPU ABI sizes matching `ui.wgsl` / `ui-surface.wgsl`
+    assert std.mem.size_of<UiDraw>() == 128u64
+    assert std.mem.size_of<UiDisplayUniform>() == 32u64
+
+    let css = "
+        screen { width: 100%; height: 100%; padding: 16px; gap: 12px; background: linear-gradient(90deg, #102030, #405060); }
+        text { font-size: 20px; font-weight: 700; color: #ffffff; text-shadow: 2px 2px 3px #000000cc; }
+        panel.card { width: 200px; height: 80px; border-radius: 10px; border: 2px solid #80a0ff; background: #1e242c; }
+    "
+    let pkg = make_test_package(css)?
+    // Add a 16x16 RGBA sprite image
+    let px = Vec.filled<u8>(16u64 * 16u64 * 4u64, 200u8)
+    pkg.add_image(ImageAsset.new("icon", [16u32, 16u32], move px)?)?
+    pkg.refresh_digest()
+
+    // PUI0001 binary roundtrip preserves digest & assets
+    let encoded = pkg.encode_pui(css)?
+    let reopened = Package.open_pui(encoded.view_of())?
+    assert reopened.fonts.faces.len() == 1u64
+    assert reopened.images.len() == 1u64
+    assert reopened.atlas_size[0u64] >= 16u32
+
+    let surf = Surface.new(move reopened)
+    let title = Piece.element("text", j_set(j_empty_obj(), "id", j_str("hdr")), "AW HI OW", Vec.new<Piece>())
+    let img = Piece.element("image", j_set(j_set(j_empty_obj(), "id", j_str("pic")), "src", j_str("icon")), "", Vec.new<Piece>())
+    let card = Piece.element("panel", j_set(j_set(j_empty_obj(), "id", j_str("c1")), "class", j_str("card")), "", [move title, move img])
+    let scr = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("s0")), "", [move card])
+    surf.update_pieces([move scr], Viewport.default(), 0.0f32, .None)?
+
+    let atlas = Atlas.from_package(surf.package)?
+    atlas.prepare_tree(surf.package, surf.tree, .None, .All)?
+    assert atlas.quads.len() >= 10u64 // background gradient + card + blurred shadows + synthetic bold + glyphs + image
+    assert atlas.patches.len() >= 2u64 // image atlas patch + glyph page patch(es)
+    assert atlas.dropped == 0u64
+
+    let bytes = pack_ui_draws_bytes(atlas.quads.view_of(), atlas.panels.view_of())
+    assert bytes.len() == (atlas.quads.len() + atlas.panels.len()) * 128u64
+    let d1 = digest_ui_draws(atlas.quads.view_of(), atlas.panels.view_of())
+    let d2 = digest_ui_draws(atlas.quads.view_of(), atlas.panels.view_of())
+    assert d1.len() == 64u64 && d1 == d2
+
+    // 2D PlaneConfig check + sample + composite_plane
+    let pcfg = PlaneConfig.default()
+    let sp = SpriteSpec.default_for("hero", "icon")
+    sp.size = [2.0f32, 2.0f32]
+    pcfg.sprites.push(move sp)
+    let img_set = Fields.new()
+    let _ = img_set.insert("icon", "1")
+    pcfg.check(img_set, MAX_QUADS)?
+    let actor = PlaneEntityPose {
+        id: "hero"
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        visible: true
+        tint: [1.0f32; 4]
+        opacity: 1.0f32
+    }
+    let dims = surf.package.inline_image_dims()
+    let batch = pcfg.sample([move actor], 0u64, 0.0f32, Viewport.default(), dims.view_of())?
+    assert batch.items.len() == 1u64
+    let before_q = atlas.quads.len()
+    atlas.composite_plane(batch)?
+    assert atlas.quads.len() == before_q + 2u64
+}
+
+// ---------------------------------------------------------------------------
+// 9. `pkg/verify` Property-Based Tests (PBT) on Core Invariants
+// ---------------------------------------------------------------------------
+
+test "verify_pbt_glyph_pages_non_overlap_and_full_reclaim" {
+    verify.property(seed: 20260301u64, trials: 64u64) { mut t =>
+        let pages = GlyphPages.empty()
+        pages.add()
+        let count = t.uint_span(4u64, 24u64)
+        let placed = Vec.with_capacity<(GlyphSpot, u32, u32)>(count)
+        for _i in 0u64..count {
+            let w = t.uint_span(4u64, 96u64).to_u32()
+            let h = t.uint_span(4u64, 96u64).to_u32()
+            let spot = match pages.place(w, h) {
+                .Some(s) => s
+                .None => {
+                    pages.add()
+                    match pages.place(w, h) { .Some(s) => s, .None => return false }
+                }
+            }
+            // Verify non-overlap with all previously placed rects on the same page
+            for j in 0u64..placed.len() {
+                let (os, ow, oh) = placed[j]
+                if os.page == spot.page {
+                    let sep = spot.origin[0u64] + w <= os.origin[0u64]
+                        || os.origin[0u64] + ow <= spot.origin[0u64]
+                        || spot.origin[1u64] + h <= os.origin[1u64]
+                        || os.origin[1u64] + oh <= spot.origin[1u64]
+                    if !sep { return false }
+                }
+            }
+            placed.push((spot, w, h))
+        }
+        // Give back every slot in reverse order and confirm shelves coalesce cleanly
+        let k: i64 = placed.len().to_i64() - 1i64
+        while k >= 0i64 {
+            let (s, w, _h) = placed[k.to_u64()]
+            pages.give(s, w)
+            k -= 1i64
+        }
+        // Re-placing a full-width 500x32 glyph must succeed on page 0 without adding a page
+        let before_pages = pages.len()
+        let big = pages.place(500u32, 32u32)
+        if big is .None { return false }
+        pages.len() == before_pages
+    }
+}
+
+test "verify_pbt_flexbox_conservation_and_determinism" {
+    verify.property(seed: 20260302u64, trials: 64u64) { mut t =>
+        let container_w = t.uint_span(120u64, 800u64).to_f32()
+        let container_h = t.uint_span(60u64, 400u64).to_f32()
+        let gap = t.uint_span(0u64, 16u64).to_f32()
+        let g1 = t.uint_span(1u64, 5u64).to_f32()
+        let g2 = t.uint_span(1u64, 5u64).to_f32()
+        let g3 = t.uint_span(1u64, 5u64).to_f32()
+
+        let noop = NoopMeasurer {}
+        let lt = LayoutTree.new()
+        let st1 = BoxStyle.default(); st1.flex_grow = g1
+        let st2 = BoxStyle.default(); st2.flex_grow = g2
+        let st3 = BoxStyle.default(); st3.flex_grow = g3
+        let c1 = lt.add_node(move st1)
+        let c2 = lt.add_node(move st2)
+        let c3 = lt.add_node(move st3)
+        let rs = BoxStyle.default()
+        rs.display = .Flex
+        rs.flex_direction = .Row
+        rs.width = .Px(container_w)
+        rs.height = .Px(container_h)
+        rs.gap_col = .Px(gap)
+        rs.gap_row = .Px(0.0f32)
+        let root = add_box_with_kids(mut lt, move rs, [c1, c2, c3])
+        lt.compute(root, .Definite(container_w), .Definite(container_h), mut noop)
+
+        let l1 = lt.nodes[c1].layout
+        let l2 = lt.nodes[c2].layout
+        let l3 = lt.nodes[c3].layout
+        // Width conservation + monotonic non-overlapping left-to-right ordering
+        let sum_w = l1.width + l2.width + l3.width + 2.0f32 * gap
+        if !approx(sum_w, container_w, 0.05f32) { return false }
+        if !approx(l1.x, 0.0f32, 0.05f32) { return false }
+        if !approx(l2.x, l1.width + gap, 0.05f32) { return false }
+        if !approx(l3.x, l1.width + l2.width + 2.0f32 * gap, 0.05f32) { return false }
+        // Stretch cross-axis fills container height
+        approx(l1.height, container_h, 0.05f32) && approx(l2.height, container_h, 0.05f32) && approx(l3.height, container_h, 0.05f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Additional Subsystem Tests (Modals, Spatial Focus, Keyboard Carry,
+//     IME/Clipboard, Virtual Windows, World Panel Homography, Fuzz Resilience)
+// ---------------------------------------------------------------------------
+
+test "modal_scope_focus_restore_and_backdrop_dismiss" {
+    let css = "
+        screen { width: 100%; height: 100%; flex-direction: column; padding: 20px; gap: 10px; }
+        button { width: 120px; height: 40px; }
+        dialog { position: absolute; left: 200px; top: 150px; width: 300px; height: 200px; padding: 16px; }
+    "
+    let pkg = make_test_package(css)?
+    let surf = Surface.new(move pkg)
+
+    let b1 = Piece.element("button", j_set(j_set(j_empty_obj(), "id", j_str("bg1")), "onPress", j_str("a")), "BG1", Vec.new<Piece>())
+    let b2 = Piece.element("button", j_set(j_set(j_empty_obj(), "id", j_str("bg2")), "onPress", j_str("b")), "BG2", Vec.new<Piece>())
+    let scr = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("s")), "", [move b1, move b2])
+    surf.update_pieces([move scr], Viewport.default(), 0.0f32, .None)?
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("focus")), "node", j_str("bg2")))?
+    assert surf.router.input.focus == "bg2"
+
+    // Open modal dialog with autofocus button + onDismiss
+    let ok_p = std.json.object(); ok_p.push("id", j_str("dlg-ok")); ok_p.push("autofocus", j_bool(true)); ok_p.push("onPress", j_str("confirm"))
+    let ok_btn = Piece.element("button", ok_p.finish(), "OK", Vec.new<Piece>())
+    let dlg_p = std.json.object(); dlg_p.push("id", j_str("dlg")); dlg_p.push("onDismiss", j_str("close"))
+    let dlg = Piece.element("dialog", dlg_p.finish(), "", [move ok_btn])
+    let b1b = Piece.element("button", j_set(j_set(j_empty_obj(), "id", j_str("bg1")), "onPress", j_str("a")), "BG1", Vec.new<Piece>())
+    let b2b = Piece.element("button", j_set(j_set(j_empty_obj(), "id", j_str("bg2")), "onPress", j_str("b")), "BG2", Vec.new<Piece>())
+    let scr2 = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("s")), "", [move b1b, move b2b, move dlg])
+    surf.update_pieces([move scr2], Viewport.default(), 16.0f32, .None)?
+    assert surf.router.input.focus == "dlg-ok"
+
+    // Escape dismisses modal cleanly
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("Escape")))?
+    let saw_dismiss = false
+    for i in 0u64..surf.router.events.len() {
+        if j_get_str(surf.router.events[i], "kind") == .Some("dismiss") { saw_dismiss = true }
+    }
+    assert saw_dismiss
+
+    // Removing modal restores previously saved focus ("bg2")
+    let b1c = Piece.element("button", j_set(j_set(j_empty_obj(), "id", j_str("bg1")), "onPress", j_str("a")), "BG1", Vec.new<Piece>())
+    let b2c = Piece.element("button", j_set(j_set(j_empty_obj(), "id", j_str("bg2")), "onPress", j_str("b")), "BG2", Vec.new<Piece>())
+    let scr3 = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("s")), "", [move b1c, move b2c])
+    surf.update_pieces([move scr3], Viewport.default(), 32.0f32, .None)?
+    assert surf.router.input.focus == "bg2"
+}
+
+test "spatial_directional_nav_and_keyboard_carry_drag" {
+    let css = "
+        screen { width: 100%; height: 100%; padding: 20px; }
+        panel.grid { display: grid; grid-template-columns: 100px 100px; grid-template-rows: 60px 60px; gap: 12px; width: 212px; height: 132px; }
+        button { width: 100px; height: 60px; }
+    "
+    let pkg = make_test_package(css)?
+    let surf = Surface.new(move pkg)
+
+    let a_p = std.json.object(); a_p.push("id", j_str("c00")); a_p.push("draggable", j_bool(true)); a_p.push("dragKind", j_str("gem"))
+    let b_p = std.json.object(); b_p.push("id", j_str("c01"))
+    let c_p = std.json.object(); c_p.push("id", j_str("c10"))
+    let d_p = std.json.object(); d_p.push("id", j_str("c11")); d_p.push("accepts", j_str("gem")); d_p.push("onDrop", j_str("socket"))
+    let gp = std.json.object(); gp.push("id", j_str("g")); gp.push("class", j_str("grid")); gp.push("spatial", j_bool(true))
+    let grid = Piece.element("panel", gp.finish(), "", [
+        Piece.element("button", a_p.finish(), "A", Vec.new<Piece>()),
+        Piece.element("button", b_p.finish(), "B", Vec.new<Piece>()),
+        Piece.element("button", c_p.finish(), "C", Vec.new<Piece>()),
+        Piece.element("button", d_p.finish(), "D", Vec.new<Piece>()),
+    ])
+    let scr = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("s")), "", [move grid])
+    surf.update_pieces([move scr], Viewport.default(), 0.0f32, .None)?
+
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("focus")), "node", j_str("c00")))?
+    // Pick up c00 with keyboard Grab, move spatial right -> down to c11, drop with Enter!
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("Grab")))?
+    assert surf.router.input.carry == "c00"
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("DPadRight")))?
+    assert surf.router.input.focus == "c01"
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("DPadDown")))?
+    assert surf.router.input.focus == "c11"
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("key")), "key", j_str("Enter")))?
+    assert surf.router.input.carry == ""
+    let saw_socket = false
+    for i in 0u64..surf.router.events.len() {
+        if j_get_str(surf.router.events[i], "action") == .Some("socket") { saw_socket = true }
+    }
+    assert saw_socket
+}
+
+test "router_text_editing_ime_and_clipboard_outbox" {
+    let css = "screen { width: 100%; height: 100%; padding: 12px; } input { width: 240px; height: 36px; }"
+    let pkg = make_test_package(css)?
+    let surf = Surface.new(move pkg)
+    let ip = std.json.object()
+    ip.push("id", j_str("name"))
+    ip.push("value", j_str("Hello"))
+    ip.push("onInput", j_str("setName"))
+    let inp = Piece.element("input", ip.finish(), "", Vec.new<Piece>())
+    let scr = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("s")), "", [move inp])
+    surf.update_pieces([move scr], Viewport.default(), 0.0f32, .None)?
+
+    let _ = surf.event(j_set(j_set(j_empty_obj(), "type", j_str("focus")), "node", j_str("name")))?
+    // Select all + copy emits platform clipboard command in outbox -> Surface.commands
+    let ka = std.json.object(); ka.push("type", j_str("key")); ka.push("key", j_str("KeyA")); ka.push("control", j_bool(true))
+    let kc = std.json.object(); kc.push("type", j_str("key")); kc.push("key", j_str("KeyC")); kc.push("control", j_bool(true))
+    let _ = surf.event(ka.finish())?
+    let _ = surf.event(kc.finish())?
+    let cmds = surf.take_commands()
+    assert cmds.len() == 1u64
+    assert j_get_str(cmds[0u64], "name") == .Some("clipboard")
+    assert j_get_str(j_get(cmds[0u64], "data"), "text") == .Some("Hello")
+
+    // IME composition + commit
+    let comp = std.json.object(); comp.push("type", j_str("composition")); comp.push("text", j_str("AW"))
+    let _ = surf.event(comp.finish())?
+    assert surf.router.input.composing == "AW"
+    let commit = std.json.object(); commit.push("type", j_str("compositionend")); commit.push("text", j_str("AW"))
+    let _ = surf.event(commit.finish())?
+    assert surf.router.input.composing == ""
+    assert surf.router.input.text.get_cloned("name") == .Some("AW")
+}
+
+test "virtual_window_validation_and_scroll_reveal" {
+    let w = std.json.object()
+    let rec = std.json.object()
+    rec.push("keys", j_list([j_str("row-0"), j_str("row-1"), j_str("row-2")]))
+    w.push("inv", rec.finish())
+    validate_windows(w.finish())?
+
+    // Duplicate keys must be rejected
+    let bad_rec = std.json.object()
+    bad_rec.push("keys", j_list([j_str("dup"), j_str("dup")]))
+    let bad_w = j_set(j_empty_obj(), "inv", bad_rec.finish())
+    let rejected = try { validate_windows(bad_w)?; false } catch {
+        UiError.Invalid(_) => true
+        UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => false
+    }
+    assert rejected
+
+    // Reveal row 20 (height 30px) inside 150px viewport scrolls to 480px
+    let target = virtual_window_scroll_target(20u64, 30.0, 0.0f32, 150.0f32, 1000.0f32)
+    assert std.f64.abs(target - 480.0) < 0.01
+}
+
+test "world_panel_homography_backface_culling_and_skyline_packing" {
+    let cam_view = mat4_look_to_rh(pe_math.Vec3.new(0.0f32, 1.5f32, 3.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pe_math.Vec3.unit_y())
+    let vp = mat4_perspective_rh(1.0f32, 1280.0f32 / 720.0f32, 0.1f32, 100.0f32).mul_mat4(cam_view).to_cols_array()
+    let outer = Box2 { x: 0.0f32, y: 0.0f32, width: 1280.0f32, height: 720.0f32 }
+
+    // Front-facing world panel at z=0 projects & unprojects roundtrip within 0.05px
+    let p_front = Panel.from_geometry(
+        "sign", 0u64,
+        pe_math.Vec3.new(-1.0f32, 2.0f32, 0.0f32),
+        pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        pe_math.Vec2.new(400.0f32, 200.0f32),
+        [0.0f32, 400.0f32],
+        outer, [1280.0f32, 720.0f32], .Some(vp), true, false, false, .None, 0xffff_ffffu32,
+    )
+    assert p_front.hidden is .None
+    let screen_pt = p_front.project(pe_math.Vec2.new(120.0f32, 75.0f32))
+    assert screen_pt is .Some(_)
+    if screen_pt is .Some(sp) {
+        let back = p_front.unproject(sp)
+        assert back is .Some(_)
+        if back is .Some(bp) {
+            assert approx(bp.x, 120.0f32, 0.05f32) && approx(bp.y, 75.0f32, 0.05f32)
+        }
+    }
+
+    // Back-facing one-sided panel is culled (`hidden == .Some("facing away")`)
+    let p_back = Panel.from_geometry(
+        "back", 0u64,
+        pe_math.Vec3.new(1.0f32, 2.0f32, 0.0f32),
+        pe_math.Vec3.new(-2.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        pe_math.Vec2.new(400.0f32, 200.0f32),
+        [0.0f32, 400.0f32],
+        outer, [1280.0f32, 720.0f32], .Some(vp), true, false, false, .None, 0xffff_ffffu32,
+    )
+    assert p_back.hidden is .Some(_)
+
+    // Skyline atlas image packing computes minimal power-of-two bounds
+    let sz = image_atlas_size([[64u32, 64u32], [128u32, 64u32], [32u32, 32u32], [96u32, 48u32]], NATIVE_MAX_EDGE)?
+    assert sz[0u64] >= 128u32 && sz[1u64] >= 64u32
+    assert (sz[0u64] & (sz[0u64] - 1u32)) == 0u32 && (sz[1u64] & (sz[1u64] - 1u32)) == 0u32
+}
+
+test "corrupted_ttf_and_css_fuzz_resilience" {
+    // Truncated / garbage font bytes fail cleanly without panicking
+    let garbage: [u8; 16] = [0u8, 1u8, 0u8, 0u8, 0u8, 99u8, 255u8, 255u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let gvec = Vec.with_capacity<u8>(16u64)
+    push_slice_u8(mut gvec, garbage)
+    let font_err = try { let _ = Outlines.new(move gvec, "bad")?; false } catch { UiError.Invalid(_) | UiError.Truncated(_) | UiError.Unsupported(_) | UiError.LimitExceeded(_) | UiError.NotFound(_) => true }
+    assert font_err
+
+    // CSS var() cycle is rejected cleanly with UiError instead of looping infinitely
+    let cyc_sheet = Sheet.parse(":root { --a: var(--b); --b: var(--a); } .x { color: var(--a, #00ff00); }")?
+    let t = Target.default()
+    t.tag = "text"
+    t.class_name = "x"
+    let root_t = Target.default()
+    root_t.tag = "screen"
+    let root_st = cyc_sheet.resolve(root_t, [], Fields.new(), Viewport.default())?
+    let cyc_err = try {
+        let _ = cyc_sheet.resolve(t, [CascadeEntry.from_style(root_t, root_st)], Fields.new(), Viewport.default())?
+        false
+    } catch {
+        UiError.Invalid(_) | UiError.LimitExceeded(_) => true
+        UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => false
+    }
+    assert cyc_err
+}

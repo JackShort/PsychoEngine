@@ -1,0 +1,181 @@
+/// Isolated GPU VRAM pools for textures, clustered geometry, and shadows, sized from
+/// `QualityTier` and proportionally capped to the adapter's memory (`crates/render/src/pools.rs`).
+namespace pe_render
+
+pub const POOL_SHARE_DISCRETE: f64 = 0.70
+pub const POOL_SHARE_SHARED: f64   = 0.35
+pub const POOL_CALM_POLLS: u32     = 10u32
+
+@derive(Copy, Eq, Show)
+pub enum GpuCardKind {
+    Discrete
+    Integrated
+    Unified
+    Software
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct GpuCard {
+    pub kind: GpuCardKind
+    pub total: Option<u64>
+    pub budget: Option<u64>
+    pub used: Option<u64>
+    pub source: str
+}
+
+pub fn GpuCard.unknown(kind: GpuCardKind) -> GpuCard {
+    GpuCard { kind, total: .None, budget: .None, used: .None, source: "none" }
+}
+
+pub fn GpuCard.is_shared(c: GpuCard) -> bool {
+    match c.kind {
+        .Integrated | .Unified => true
+        .Discrete | .Software | .Unknown => false
+    }
+}
+
+pub fn GpuCard.available_bytes(c: GpuCard) -> Option<u64> {
+    let v: Option<u64> = match (c.total, c.budget) {
+        (.Some(t), .Some(b)) => if t < b { .Some(t) } else { .Some(b) }
+        (.Some(t), .None) => .Some(t)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+    match v {
+        .Some(n) => if n > 0u64 { .Some(n) } else { .None }
+        .None => .None
+    }
+}
+
+/// Deterministic quality tier selection from hardware VRAM size (`pools.rs::Card::choose`).
+pub fn GpuCard.choose_tier(c: GpuCard) -> (QualityTier, str) {
+    let at_least = |gib: f64| -> bool {
+        match c.total {
+            .Some(t) => t.to_f64() >= gib * GIB_U64.to_f64()
+            .None => false
+        }
+    }
+    match c.kind {
+        .Software => (.Compact, "software renderer")
+        .Discrete => {
+            if c.total is .None { return (.Standard, "unknown graphics memory") }
+            if at_least(11.0) { return (.Ultra, "graphics card with 12 GB or more") }
+            if at_least(5.5)  { return (.High, "graphics card with 6 GB or more") }
+            if at_least(2.7)  { return (.Standard, "graphics card with 3 GB or more") }
+            (.Compact, "little graphics memory")
+        }
+        .Unified => {
+            if c.total is .None { return (.Standard, "unknown graphics memory") }
+            if at_least(40.0) { return (.Ultra, "unified memory for 40 GB or more of graphics") }
+            if at_least(20.0) { return (.High, "unified memory for 20 GB or more of graphics") }
+            if at_least(2.7)  { return (.Standard, "graphics share the computer's memory") }
+            (.Compact, "little graphics memory")
+        }
+        .Integrated | .Unknown => {
+            if c.total is .None { return (.Standard, "unknown graphics memory") }
+            if at_least(2.7) { return (.Standard, "graphics share the computer's memory") }
+            (.Compact, "little graphics memory")
+        }
+    }
+}
+
+/// Proportionally scales texture, geometry, and shadow pools together when their sum exceeds
+/// the adapter/project memory room (`pools.rs::fit`).
+@deterministic
+pub fn fit_pool_budgets(asked: RenderBudgets, card: Option<GpuCard>) -> RenderBudgets {
+    let out = asked
+    let is_shared = match card { .Some(c) => c.is_shared(), .None => false }
+    let share = if is_shared { POOL_SHARE_SHARED } else { POOL_SHARE_DISCRETE }
+    let proj_room: Option<f64> = if asked.total_set {
+        .Some((asked.gpu_budget_mib.to_u64() * MIB_U64).to_f64() * POOL_SHARE_DISCRETE)
+    } else {
+        .None
+    }
+    let card_room: Option<f64> = match card {
+        .Some(c) => match c.available_bytes() {
+            .Some(b) => .Some(b.to_f64() * share)
+            .None => .None
+        }
+        .None => .None
+    }
+    let room = match (card_room, proj_room) {
+        (.Some(a), .Some(b)) => if a < b { a } else { b }
+        (.Some(a), .None) => a
+        (.None, .Some(b)) => b
+        (.None, .None) => return out
+    }
+    let asked_bytes = (asked.texture_pool + asked.geometry_budget + asked.shadow_pool).to_f64()
+    if asked_bytes > room && asked_bytes > 0.0 {
+        let factor = room / asked_bytes
+        out.texture_pool = (asked.texture_pool.to_f64() * factor).to_u64()
+        out.geometry_budget = (asked.geometry_budget.to_f64() * factor).to_u64()
+        out.shadow_pool = (asked.shadow_pool.to_f64() * factor).to_u64()
+    }
+    if out.virtual_cache_bytes > out.texture_pool {
+        out.virtual_cache_bytes = out.texture_pool
+    }
+    out
+}
+
+/// Remaining headroom outside the three isolated pools before automatic resolution scaling engages.
+pub fn rest_budget_bytes(limits: RenderBudgets, card: Option<GpuCard>, pools_used: u64) -> u64 {
+    let total = limits.gpu_budget_mib.to_u64() * MIB_U64
+    if limits.tier.is_compact() || limits.total_set {
+        return if total > pools_used { total - pools_used } else { 0u64 }
+    }
+    let pools = limits.texture_pool + limits.geometry_budget + limits.shadow_pool
+    match card {
+        .Some(c) => match c.available_bytes() {
+            .Some(b) => {
+                let cap = (b.to_f64() * 0.95).to_u64()
+                if cap > pools { cap - pools } else { 0u64 }
+            }
+            .None => if total > pools_used { total - pools_used } else { 0u64 }
+        }
+        .None => if total > pools_used { total - pools_used } else { 0u64 }
+    }
+}
+
+/// Live VRAM accounting across all isolated renderer pools + frame attachments.
+@derive(Copy, Eq, Show)
+pub struct MemoryPoolStats {
+    pub texture_used: u64
+    pub texture_limit: u64
+    pub geometry_used: u64
+    pub geometry_limit: u64
+    pub shadow_used: u64
+    pub shadow_limit: u64
+    pub frame_targets_used: u64
+    pub calm_streak: u32
+    pub pressure_scale_pct: u32
+}
+
+pub fn MemoryPoolStats.from_budgets(b: RenderBudgets) -> MemoryPoolStats {
+    MemoryPoolStats {
+        texture_used: 0u64
+        texture_limit: b.texture_pool
+        geometry_used: 0u64
+        geometry_limit: b.geometry_budget
+        shadow_used: 0u64
+        shadow_limit: b.shadow_pool
+        frame_targets_used: 0u64
+        calm_streak: 0u32
+        pressure_scale_pct: 100u32
+    }
+}
+
+pub fn MemoryPoolStats.update_pressure(mut s: MemoryPoolStats, under_pressure: bool) {
+    if under_pressure {
+        s.calm_streak = 0u32
+        if s.pressure_scale_pct > 50u32 {
+            s.pressure_scale_pct -= 10u32
+        }
+    } else {
+        s.calm_streak += 1u32
+        if s.calm_streak >= POOL_CALM_POLLS && s.pressure_scale_pct < 100u32 {
+            s.pressure_scale_pct += 10u32
+            s.calm_streak = 0u32
+        }
+    }
+}

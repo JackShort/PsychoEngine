@@ -1,0 +1,1269 @@
+/// Versioned, self-contained 48 kHz stereo audio edit & synthesis recipe language.
+/// 1:1 port of `plugins/audio/src/recipe.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const MAX_STEPS: u64 = 1024u64
+pub const MAX_OP_INPUTS: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum SourceOrigin {
+    Imported
+    Recorded
+    Generated
+    Capture
+}
+
+pub fn SourceOrigin.as_str(o: SourceOrigin) -> str {
+    match o {
+        .Imported => "imported"
+        .Recorded => "recorded"
+        .Generated => "generated"
+        .Capture => "capture"
+    }
+}
+
+pub fn SourceOrigin.parse(s: str) -> SourceOrigin fails { AudioError } {
+    if s == "imported" { return .Imported }
+    if s == "recorded" { return .Recorded }
+    if s == "generated" { return .Generated }
+    if s == "capture" { return .Capture }
+    fail audio_err("invalid source origin `${s}`")
+}
+
+@derive(Copy, Eq, Show)
+pub enum Curve {
+    Linear
+    Smooth
+    EqualPower
+}
+
+pub fn Curve.as_str(c: Curve) -> str {
+    match c {
+        .Linear => "linear"
+        .Smooth => "smooth"
+        .EqualPower => "equalPower"
+    }
+}
+
+pub fn Curve.parse(s: str) -> Curve fails { AudioError } {
+    if s == "linear" { return .Linear }
+    if s == "smooth" { return .Smooth }
+    if s == "equalPower" { return .EqualPower }
+    fail audio_err("invalid curve `${s}`")
+}
+
+pub fn FilterKind.as_str(k: FilterKind) -> str {
+    match k {
+        .Lowpass => "lowpass"
+        .Highpass => "highpass"
+        .Bandpass => "bandpass"
+        .Notch => "notch"
+    }
+}
+
+pub fn FilterKind.parse(s: str) -> FilterKind fails { AudioError } {
+    if s == "lowpass" { return .Lowpass }
+    if s == "highpass" { return .Highpass }
+    if s == "bandpass" { return .Bandpass }
+    if s == "notch" { return .Notch }
+    fail audio_err("invalid filter kind `${s}`")
+}
+
+pub fn EqKind.as_str(k: EqKind) -> str {
+    match k {
+        .Peak => "peak"
+        .LowShelf => "lowShelf"
+        .HighShelf => "highShelf"
+    }
+}
+
+pub fn EqKind.parse(s: str) -> EqKind fails { AudioError } {
+    if s == "peak" { return .Peak }
+    if s == "lowShelf" { return .LowShelf }
+    if s == "highShelf" { return .HighShelf }
+    fail audio_err("invalid eq kind `${s}`")
+}
+
+pub struct SourceMeta {
+    pub sha256: str
+    pub origin: SourceOrigin
+    pub range: Option<Selection>
+    pub layout: Option<str>
+    pub sample_rate: Option<u64>
+    pub channels: Option<u64>
+    pub bits: Option<u64>
+    pub frames: Option<u64>
+    pub encoding: Option<str>
+    pub edit_frames: Option<u64>
+    pub markers: Vec<Marker>
+    pub loops: Vec<SampleLoop>
+    pub provenance: Option<std.json.Value>
+}
+
+pub fn SourceMeta.default() -> SourceMeta {
+    SourceMeta {
+        sha256: "", origin: .Imported, range: .None, layout: .None,
+        sample_rate: .None, channels: .None, bits: .None, frames: .None,
+        encoding: .None, edit_frames: .None,
+        markers: Vec.new<Marker>(), loops: Vec.new<SampleLoop>(), provenance: .None,
+    }
+}
+
+pub fn SourceMeta.clone_meta(s: SourceMeta) -> SourceMeta {
+    let ms = Vec.with_capacity<Marker>(s.markers.len())
+    for i in 0u64..s.markers.len() { ms.push(s.markers[i].clone_m()) }
+    let ls = Vec.with_capacity<SampleLoop>(s.loops.len())
+    for i in 0u64..s.loops.len() { ls.push(s.loops[i]) }
+    SourceMeta {
+        sha256: s.sha256.clone(),
+        origin: s.origin,
+        range: s.range,
+        layout: match s.layout { .Some(v) => .Some(v.clone()), .None => .None },
+        sample_rate: s.sample_rate,
+        channels: s.channels,
+        bits: s.bits,
+        frames: s.frames,
+        encoding: match s.encoding { .Some(v) => .Some(v.clone()), .None => .None },
+        edit_frames: s.edit_frames,
+        markers: move ms,
+        loops: move ls,
+        provenance: match s.provenance { .Some(v) => .Some(jclone(v)), .None => .None },
+    }
+}
+
+pub fn parse_markers_list(v: std.json.Value, label: str) -> Vec<Marker> fails { AudioError } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<Marker>(items.len())
+            for i in 0u64..items.len() {
+                jdeny_unknown(items[i], ["frame", "name"], "${label}[${i}]")?
+                let frame = jreq_u64(items[i], "frame", "${label}[${i}]")?
+                let name = jreq_str(items[i], "name", "${label}[${i}]")?
+                out.push(Marker { frame, name })
+            }
+            out
+        }
+        _ => fail audio_err("${label} must be an array")
+    }
+}
+
+pub fn parse_loops_list(v: std.json.Value, label: str) -> Vec<SampleLoop> fails { AudioError } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<SampleLoop>(items.len())
+            for i in 0u64..items.len() {
+                jdeny_unknown(items[i], ["start", "end"], "${label}[${i}]")?
+                let start = jreq_u64(items[i], "start", "${label}[${i}]")?
+                let end = jreq_u64(items[i], "end", "${label}[${i}]")?
+                out.push(SampleLoop { start, end })
+            }
+            out
+        }
+        _ => fail audio_err("${label} must be an array")
+    }
+}
+
+pub fn markers_to_json(markers: [Marker]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(markers.len())
+    for i in 0u64..markers.len() {
+        let o = JObj.new()
+        o.put("frame", ju64(markers[i].frame))
+        o.put("name", jstr(markers[i].name))
+        items.push(o.build())
+    }
+    jlist(move items)
+}
+
+pub fn loops_to_json(loops: [SampleLoop]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(loops.len())
+    for i in 0u64..loops.len() {
+        let o = JObj.new()
+        o.put("start", ju64(loops[i].start))
+        o.put("end", ju64(loops[i].end))
+        items.push(o.build())
+    }
+    jlist(move items)
+}
+
+pub fn SourceMeta.parse(v: std.json.Value) -> SourceMeta fails { AudioError } {
+    jdeny_unknown(
+        v,
+        [
+            "sha256", "origin", "range", "layout", "sampleRate", "channels", "bits",
+            "frames", "encoding", "editFrames", "markers", "loops", "provenance",
+        ],
+        "recipe source",
+    )?
+    let m = SourceMeta.default()
+    m.sha256 = jopt_str_field(v, "sha256", "", "recipe source")?
+    if jget(v, "origin") is .Some(ov) && !ov.is_null() {
+        let .Some(os) = jas_str(ov) else { fail audio_err("source.origin must be string") }
+        m.origin = SourceOrigin.parse(os)?
+    }
+    if jget(v, "range") is .Some(rv) && !rv.is_null() {
+        jdeny_unknown(rv, ["start", "end"], "source.range")?
+        m.range = .Some(Selection {
+            start: jreq_u64(rv, "start", "source.range")?,
+            end: jreq_u64(rv, "end", "source.range")?,
+        })
+    }
+    if jget(v, "layout") is .Some(lv) && !lv.is_null() {
+        let .Some(s) = jas_str(lv) else { fail audio_err("source.layout must be string") }
+        m.layout = .Some(move s)
+    }
+    if jget(v, "sampleRate") is .Some(sv) && !sv.is_null() {
+        let .Some(u) = jas_u64(sv) else { fail audio_err("source.sampleRate must be integer") }
+        m.sample_rate = .Some(u)
+    }
+    if jget(v, "channels") is .Some(cv) && !cv.is_null() {
+        let .Some(u) = jas_u64(cv) else { fail audio_err("source.channels must be integer") }
+        m.channels = .Some(u)
+    }
+    if jget(v, "bits") is .Some(bv) && !bv.is_null() {
+        let .Some(u) = jas_u64(bv) else { fail audio_err("source.bits must be integer") }
+        m.bits = .Some(u)
+    }
+    if jget(v, "frames") is .Some(fv) && !fv.is_null() {
+        let .Some(u) = jas_u64(fv) else { fail audio_err("source.frames must be integer") }
+        m.frames = .Some(u)
+    }
+    if jget(v, "encoding") is .Some(ev) && !ev.is_null() {
+        let .Some(s) = jas_str(ev) else { fail audio_err("source.encoding must be string") }
+        m.encoding = .Some(move s)
+    }
+    if jget(v, "editFrames") is .Some(ef) && !ef.is_null() {
+        let .Some(u) = jas_u64(ef) else { fail audio_err("source.editFrames must be integer") }
+        m.edit_frames = .Some(u)
+    }
+    if jget(v, "markers") is .Some(mv) && !mv.is_null() {
+        m.markers = parse_markers_list(mv, "source.markers")?
+    }
+    if jget(v, "loops") is .Some(lv) && !lv.is_null() {
+        m.loops = parse_loops_list(lv, "source.loops")?
+    }
+    if jget(v, "provenance") is .Some(pv) && !pv.is_null() {
+        m.provenance = .Some(jclone(pv))
+    }
+    m
+}
+
+pub fn SourceMeta.to_json(s: SourceMeta) -> std.json.Value {
+    let o = JObj.new()
+    o.put("sha256", jstr(s.sha256))
+    o.put("origin", jstr(s.origin.as_str()))
+    o.put("range", match s.range {
+        .Some(r) => {
+            let ro = JObj.new()
+            ro.put("start", ju64(r.start)); ro.put("end", ju64(r.end))
+            ro.build()
+        }
+        .None => jnull()
+    })
+    o.put("layout", jopt_str(match s.layout { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("sampleRate", match s.sample_rate { .Some(u) => ju64(u), .None => jnull() })
+    o.put("channels", match s.channels { .Some(u) => ju64(u), .None => jnull() })
+    o.put("bits", match s.bits { .Some(u) => ju64(u), .None => jnull() })
+    o.put("frames", match s.frames { .Some(u) => ju64(u), .None => jnull() })
+    o.put("encoding", jopt_str(match s.encoding { .Some(v) => .Some(v.clone()), .None => .None }))
+    o.put("editFrames", match s.edit_frames { .Some(u) => ju64(u), .None => jnull() })
+    o.put("markers", markers_to_json(s.markers.view_of()))
+    o.put("loops", loops_to_json(s.loops.view_of()))
+    if s.provenance is .Some(pv) { o.put("provenance", jclone(pv)) }
+    o.build()
+}
+
+priv fn pin_u64(mut field: Option<u64>, value: u64, name: str) fails { AudioError } {
+    if field is .Some(v) && v != value {
+        fail audio_err("source ${name} does not match WAV header")
+    }
+    field = .Some(value)
+}
+
+priv fn pin_str(mut field: Option<str>, value: str, name: str) fails { AudioError } {
+    if field is .Some(v) && v != value {
+        fail audio_err("source ${name} does not match WAV header")
+    }
+    field = .Some(value.clone())
+}
+
+pub fn SourceMeta.bind(mut s: SourceMeta, hash_hex: str, mut reader: WavInput) fails { AudioError } {
+    if !s.sha256.is_empty() && s.sha256 != hash_hex {
+        fail audio_err("source SHA-256 mismatch")
+    }
+    s.sha256 = hash_hex.clone()
+    if s.provenance is .Some(pv) {
+        let bytes = jencode_canonical_bytes(pv)
+        if bytes.len() > 8192u64 { fail audio_err("source provenance exceeds 8 KiB") }
+    }
+    pin_u64(mut s.sample_rate, reader.rate, "sampleRate")?
+    pin_u64(mut s.channels, reader.channels, "channels")?
+    pin_u64(mut s.bits, reader.bits, "bits")?
+    pin_u64(mut s.frames, reader.total_frames, "frames")?
+    pin_str(mut s.layout, if reader.channels == 1u64 { "mono" } else { "stereo" }, "layout")?
+    if s.range is .None {
+        s.range = .Some(Selection { start: 0u64, end: reader.total_frames })
+    }
+    pin_str(mut s.encoding, if reader.is_float { "float" } else { "pcm" }, "encoding")?
+    pin_u64(mut s.edit_frames, reader.frames, "editFrames")?
+    let extra = Marks {
+        markers: {
+            let ms = Vec.with_capacity<Marker>(s.markers.len())
+            for i in 0u64..s.markers.len() { ms.push(s.markers[i].clone_m()) }
+            move ms
+        },
+        loops: {
+            let ls = Vec.with_capacity<SampleLoop>(s.loops.len())
+            for i in 0u64..s.loops.len() { ls.push(s.loops[i]) }
+            move ls
+        },
+    }
+    extra.validate(reader.frames)?
+    reader.marks.extend(extra, 0u64)?
+    reader.marks.validate(reader.frames)?
+}
+
+pub struct LayerSpec {
+    pub input: str
+    pub at: u64
+    pub gain_db: f32
+    pub pan: f32
+}
+
+pub fn LayerSpec.clone_l(l: LayerSpec) -> LayerSpec {
+    LayerSpec { input: l.input.clone(), at: l.at, gain_db: l.gain_db, pan: l.pan }
+}
+
+pub enum Op {
+    Synth { frames: u64, seed: u32, voices: Vec<SynthVoice> }
+    Trim { input: str, start: u64, end: u64 }
+    Split { input: str, at: u64, right: str }
+    Splice { input: str, start: u64, end: u64, insert: Option<str> }
+    Concat { inputs: Vec<str> }
+    Crossfade { left: str, right: str, frames: u64, curve: Curve }
+    Fade { input: str, fade_in: u64, fade_out: u64, curve: Curve }
+    Reverse { input: str }
+    RepairClicks { input: str, regions: Vec<ClickRegion> }
+    Gain { input: str, db: f32 }
+    Normalize { input: str, target_dbfs: f32 }
+    Pitch { input: str, semitones: f32 }
+    Stretch { input: str, factor: f64 }
+    Filter { input: str, kind: FilterKind, hz: f32, q: f32 }
+    Eq { input: str, kind: EqKind, hz: f32, q: f32, db: f32 }
+    Compress { input: str, threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32, knee_db: f32, makeup_db: f32 }
+    Distort { input: str, drive_db: f32, mix: f32 }
+    Delay { input: str, delay_ms: f32, feedback: f32, mix: f32, tail_frames: u64, ping_pong: bool }
+    Reverb { input: str, decay_seconds: f32, damping: f32, predelay_ms: f32, mix: f32, tail_frames: u64 }
+    Layer { layers: Vec<LayerSpec>, frames: Option<u64> }
+    Markers { input: str, markers: Vec<Marker>, loops: Vec<SampleLoop>, replace: bool }
+    Loop { input: str, crossfade: u64, start: u64, end: Option<u64>, curve: Curve }
+}
+
+pub fn Op.inputs(op: Op) -> Vec<str> {
+    let out = Vec.new<str>()
+    match op {
+        .Synth { .. } => {}
+        .Concat { inputs } => { for i in 0u64..inputs.len() { out.push(inputs[i].clone()) } }
+        .Layer { layers, .. } => { for i in 0u64..layers.len() { out.push(layers[i].input.clone()) } }
+        .Crossfade { left, right, .. } => { out.push(left.clone()); out.push(right.clone()) }
+        .Splice { input, insert, .. } => {
+            out.push(input.clone())
+            if insert is .Some(ins) { out.push(ins.clone()) }
+        }
+        .Trim { input, .. }
+        | .Split { input, .. }
+        | .Fade { input, .. }
+        | .Reverse { input }
+        | .RepairClicks { input, .. }
+        | .Gain { input, .. }
+        | .Normalize { input, .. }
+        | .Pitch { input, .. }
+        | .Stretch { input, .. }
+        | .Filter { input, .. }
+        | .Eq { input, .. }
+        | .Compress { input, .. }
+        | .Distort { input, .. }
+        | .Delay { input, .. }
+        | .Reverb { input, .. }
+        | .Markers { input, .. }
+        | .Loop { input, .. } => { out.push(input.clone()) }
+    }
+    out
+}
+
+pub fn Op.second(op: Op) -> Option<str> {
+    match op {
+        .Split { right, .. } => .Some(right.clone())
+        _ => .None
+    }
+}
+
+pub struct Step {
+    pub id: str
+    pub op: Op
+}
+
+pub fn Step.parse(v: std.json.Value) -> Step fails { AudioError } {
+    let id = jreq_str(v, "id", "step")?
+    let op_name = jreq_str(v, "op", "step.${id}")?
+    let op: Op = if op_name == "synth" {
+        jdeny_unknown(v, ["id", "op", "frames", "seed", "voices"], "step.${id}")?
+        let frames = jreq_u64(v, "frames", "step.${id}")?
+        let seed_u64 = jopt_u64_field(v, "seed", 0u64, "step.${id}")?
+        if seed_u64 > 0xffff_ffffu64 { fail audio_err("step.${id}.seed out of u32 range") }
+        let .Some(vv) = jget(v, "voices") else { fail audio_err("step.${id} requires voices") }
+        let voices = Vec.new<SynthVoice>()
+        match vv {
+            .List { items } => {
+                for i in 0u64..items.len() { voices.push(SynthVoice.parse(items[i])?) }
+            }
+            _ => fail audio_err("step.${id}.voices must be an array")
+        }
+        Op.Synth { frames, seed: seed_u64.to_u32(), voices: move voices }
+    } else if op_name == "trim" {
+        jdeny_unknown(v, ["id", "op", "input", "start", "end"], "step.${id}")?
+        Op.Trim {
+            input: jreq_str(v, "input", "step.${id}")?,
+            start: jreq_u64(v, "start", "step.${id}")?,
+            end: jreq_u64(v, "end", "step.${id}")?,
+        }
+    } else if op_name == "split" {
+        jdeny_unknown(v, ["id", "op", "input", "at", "right"], "step.${id}")?
+        Op.Split {
+            input: jreq_str(v, "input", "step.${id}")?,
+            at: jreq_u64(v, "at", "step.${id}")?,
+            right: jreq_str(v, "right", "step.${id}")?,
+        }
+    } else if op_name == "splice" {
+        jdeny_unknown(v, ["id", "op", "input", "start", "end", "insert"], "step.${id}")?
+        let insert: Option<str> = match jget(v, "insert") {
+            .Some(iv) => if iv.is_null() { .None } else {
+                let .Some(s) = jas_str(iv) else { fail audio_err("step.${id}.insert must be string") }
+                .Some(move s)
+            }
+            .None => .None
+        }
+        Op.Splice {
+            input: jreq_str(v, "input", "step.${id}")?,
+            start: jreq_u64(v, "start", "step.${id}")?,
+            end: jreq_u64(v, "end", "step.${id}")?,
+            insert: move insert,
+        }
+    } else if op_name == "concat" {
+        jdeny_unknown(v, ["id", "op", "inputs"], "step.${id}")?
+        let .Some(iv) = jget(v, "inputs") else { fail audio_err("step.${id} requires inputs") }
+        let inputs = Vec.new<str>()
+        match iv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let .Some(s) = jas_str(items[i]) else { fail audio_err("step.${id}.inputs[${i}] must be string") }
+                    inputs.push(move s)
+                }
+            }
+            _ => fail audio_err("step.${id}.inputs must be an array")
+        }
+        Op.Concat { inputs: move inputs }
+    } else if op_name == "crossfade" {
+        jdeny_unknown(v, ["id", "op", "left", "right", "frames", "curve"], "step.${id}")?
+        let curve = Curve.parse(jopt_str_field(v, "curve", "smooth", "step.${id}")?)?
+        Op.Crossfade {
+            left: jreq_str(v, "left", "step.${id}")?,
+            right: jreq_str(v, "right", "step.${id}")?,
+            frames: jreq_u64(v, "frames", "step.${id}")?,
+            curve,
+        }
+    } else if op_name == "fade" {
+        jdeny_unknown(v, ["id", "op", "input", "fadeIn", "fadeOut", "curve"], "step.${id}")?
+        let curve = Curve.parse(jopt_str_field(v, "curve", "smooth", "step.${id}")?)?
+        Op.Fade {
+            input: jreq_str(v, "input", "step.${id}")?,
+            fade_in: jopt_u64_field(v, "fadeIn", 0u64, "step.${id}")?,
+            fade_out: jopt_u64_field(v, "fadeOut", 0u64, "step.${id}")?,
+            curve,
+        }
+    } else if op_name == "reverse" {
+        jdeny_unknown(v, ["id", "op", "input"], "step.${id}")?
+        Op.Reverse { input: jreq_str(v, "input", "step.${id}")? }
+    } else if op_name == "repairClicks" {
+        jdeny_unknown(v, ["id", "op", "input", "regions"], "step.${id}")?
+        let .Some(rv) = jget(v, "regions") else { fail audio_err("step.${id} requires regions") }
+        let regions = Vec.new<ClickRegion>()
+        match rv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    jdeny_unknown(items[i], ["start", "end", "channel"], "step.${id}.regions[${i}]")?
+                    let start = jreq_u64(items[i], "start", "step.${id}.regions[${i}]")?
+                    let end = jreq_u64(items[i], "end", "step.${id}.regions[${i}]")?
+                    let ch = ClickChannel.parse(jreq_str(items[i], "channel", "step.${id}.regions[${i}]")?)?
+                    regions.push(ClickRegion { start, end, channel: ch })
+                }
+            }
+            _ => fail audio_err("step.${id}.regions must be an array")
+        }
+        Op.RepairClicks { input: jreq_str(v, "input", "step.${id}")?, regions: move regions }
+    } else if op_name == "gain" {
+        jdeny_unknown(v, ["id", "op", "input", "db"], "step.${id}")?
+        Op.Gain { input: jreq_str(v, "input", "step.${id}")?, db: jreq_f32(v, "db", "step.${id}")? }
+    } else if op_name == "normalize" {
+        jdeny_unknown(v, ["id", "op", "input", "targetDbfs"], "step.${id}")?
+        Op.Normalize {
+            input: jreq_str(v, "input", "step.${id}")?,
+            target_dbfs: jopt_f32_field(v, "targetDbfs", -1.0f32, "step.${id}")?,
+        }
+    } else if op_name == "pitch" {
+        jdeny_unknown(v, ["id", "op", "input", "semitones"], "step.${id}")?
+        Op.Pitch {
+            input: jreq_str(v, "input", "step.${id}")?,
+            semitones: jreq_f32(v, "semitones", "step.${id}")?,
+        }
+    } else if op_name == "stretch" {
+        jdeny_unknown(v, ["id", "op", "input", "factor"], "step.${id}")?
+        Op.Stretch {
+            input: jreq_str(v, "input", "step.${id}")?,
+            factor: jreq_f64(v, "factor", "step.${id}")?,
+        }
+    } else if op_name == "filter" {
+        jdeny_unknown(v, ["id", "op", "input", "kind", "hz", "q"], "step.${id}")?
+        Op.Filter {
+            input: jreq_str(v, "input", "step.${id}")?,
+            kind: FilterKind.parse(jreq_str(v, "kind", "step.${id}")?)?,
+            hz: jreq_f32(v, "hz", "step.${id}")?,
+            q: jopt_f32_field(v, "q", FRAC_1_SQRT_2_F32, "step.${id}")?,
+        }
+    } else if op_name == "eq" {
+        jdeny_unknown(v, ["id", "op", "input", "kind", "hz", "q", "db"], "step.${id}")?
+        Op.Eq {
+            input: jreq_str(v, "input", "step.${id}")?,
+            kind: EqKind.parse(jopt_str_field(v, "kind", "peak", "step.${id}")?)?,
+            hz: jreq_f32(v, "hz", "step.${id}")?,
+            q: jopt_f32_field(v, "q", FRAC_1_SQRT_2_F32, "step.${id}")?,
+            db: jreq_f32(v, "db", "step.${id}")?,
+        }
+    } else if op_name == "compress" {
+        jdeny_unknown(
+            v,
+            ["id", "op", "input", "thresholdDb", "ratio", "attackMs", "releaseMs", "kneeDb", "makeupDb"],
+            "step.${id}",
+        )?
+        Op.Compress {
+            input: jreq_str(v, "input", "step.${id}")?,
+            threshold_db: jreq_f32(v, "thresholdDb", "step.${id}")?,
+            ratio: jreq_f32(v, "ratio", "step.${id}")?,
+            attack_ms: jopt_f32_field(v, "attackMs", 8.0f32, "step.${id}")?,
+            release_ms: jopt_f32_field(v, "releaseMs", 120.0f32, "step.${id}")?,
+            knee_db: jopt_f32_field(v, "kneeDb", 6.0f32, "step.${id}")?,
+            makeup_db: jopt_f32_field(v, "makeupDb", 0.0f32, "step.${id}")?,
+        }
+    } else if op_name == "distort" {
+        jdeny_unknown(v, ["id", "op", "input", "driveDb", "mix"], "step.${id}")?
+        Op.Distort {
+            input: jreq_str(v, "input", "step.${id}")?,
+            drive_db: jreq_f32(v, "driveDb", "step.${id}")?,
+            mix: jopt_f32_field(v, "mix", 1.0f32, "step.${id}")?,
+        }
+    } else if op_name == "delay" {
+        jdeny_unknown(v, ["id", "op", "input", "delayMs", "feedback", "mix", "tailFrames", "pingPong"], "step.${id}")?
+        Op.Delay {
+            input: jreq_str(v, "input", "step.${id}")?,
+            delay_ms: jreq_f32(v, "delayMs", "step.${id}")?,
+            feedback: jopt_f32_field(v, "feedback", 0.0f32, "step.${id}")?,
+            mix: jopt_f32_field(v, "mix", 0.3f32, "step.${id}")?,
+            tail_frames: jopt_u64_field(v, "tailFrames", 0u64, "step.${id}")?,
+            ping_pong: jopt_bool_field(v, "pingPong", false, "step.${id}")?,
+        }
+    } else if op_name == "reverb" {
+        jdeny_unknown(v, ["id", "op", "input", "decaySeconds", "damping", "predelayMs", "mix", "tailFrames"], "step.${id}")?
+        Op.Reverb {
+            input: jreq_str(v, "input", "step.${id}")?,
+            decay_seconds: jreq_f32(v, "decaySeconds", "step.${id}")?,
+            damping: jopt_f32_field(v, "damping", 0.4f32, "step.${id}")?,
+            predelay_ms: jopt_f32_field(v, "predelayMs", 0.0f32, "step.${id}")?,
+            mix: jopt_f32_field(v, "mix", 0.3f32, "step.${id}")?,
+            tail_frames: jopt_u64_field(v, "tailFrames", 0u64, "step.${id}")?,
+        }
+    } else if op_name == "layer" {
+        jdeny_unknown(v, ["id", "op", "layers", "frames"], "step.${id}")?
+        let .Some(lv) = jget(v, "layers") else { fail audio_err("step.${id} requires layers") }
+        let layers = Vec.new<LayerSpec>()
+        match lv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    jdeny_unknown(items[i], ["input", "at", "gainDb", "pan"], "step.${id}.layers[${i}]")?
+                    layers.push(LayerSpec {
+                        input: jreq_str(items[i], "input", "step.${id}.layers[${i}]")?,
+                        at: jopt_u64_field(items[i], "at", 0u64, "step.${id}.layers[${i}]")?,
+                        gain_db: jopt_f32_field(items[i], "gainDb", 0.0f32, "step.${id}.layers[${i}]")?,
+                        pan: jopt_f32_field(items[i], "pan", 0.0f32, "step.${id}.layers[${i}]")?,
+                    })
+                }
+            }
+            _ => fail audio_err("step.${id}.layers must be an array")
+        }
+        let frames: Option<u64> = match jget(v, "frames") {
+            .Some(fv) => if fv.is_null() { .None } else {
+                let .Some(u) = jas_u64(fv) else { fail audio_err("step.${id}.frames must be integer") }
+                .Some(u)
+            }
+            .None => .None
+        }
+        Op.Layer { layers: move layers, frames }
+    } else if op_name == "markers" {
+        jdeny_unknown(v, ["id", "op", "input", "markers", "loops", "replace"], "step.${id}")?
+        let markers = match jget(v, "markers") {
+            .Some(mv) => if mv.is_null() { Vec.new<Marker>() } else { parse_markers_list(mv, "step.${id}.markers")? }
+            .None => Vec.new<Marker>()
+        }
+        let loops = match jget(v, "loops") {
+            .Some(lv) => if lv.is_null() { Vec.new<SampleLoop>() } else { parse_loops_list(lv, "step.${id}.loops")? }
+            .None => Vec.new<SampleLoop>()
+        }
+        Op.Markers {
+            input: jreq_str(v, "input", "step.${id}")?,
+            markers: move markers,
+            loops: move loops,
+            replace: jopt_bool_field(v, "replace", false, "step.${id}")?,
+        }
+    } else if op_name == "loop" {
+        jdeny_unknown(v, ["id", "op", "input", "crossfade", "start", "end", "curve"], "step.${id}")?
+        let end: Option<u64> = match jget(v, "end") {
+            .Some(ev) => if ev.is_null() { .None } else {
+                let .Some(u) = jas_u64(ev) else { fail audio_err("step.${id}.end must be integer") }
+                .Some(u)
+            }
+            .None => .None
+        }
+        Op.Loop {
+            input: jreq_str(v, "input", "step.${id}")?,
+            crossfade: jreq_u64(v, "crossfade", "step.${id}")?,
+            start: jopt_u64_field(v, "start", 0u64, "step.${id}")?,
+            end,
+            curve: Curve.parse(jopt_str_field(v, "curve", "smooth", "step.${id}")?)?,
+        }
+    } else {
+        fail audio_err("unknown audio edit op `${op_name}`")
+    }
+    Step { id, op: move op }
+}
+
+pub fn Step.to_json(s: Step) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(s.id))
+    match s.op {
+        .Synth { frames, seed, voices } => {
+            o.put("op", jstr("synth")); o.put("frames", ju64(frames)); o.put("seed", ju32(seed))
+            let vs = Vec.with_capacity<std.json.Value>(voices.len())
+            for i in 0u64..voices.len() { vs.push(voices[i].to_json()) }
+            o.put("voices", jlist(move vs))
+        }
+        .Trim { input, start, end } => {
+            o.put("op", jstr("trim")); o.put("input", jstr(input)); o.put("start", ju64(start)); o.put("end", ju64(end))
+        }
+        .Split { input, at, right } => {
+            o.put("op", jstr("split")); o.put("input", jstr(input)); o.put("at", ju64(at)); o.put("right", jstr(right))
+        }
+        .Splice { input, start, end, insert } => {
+            o.put("op", jstr("splice")); o.put("input", jstr(input)); o.put("start", ju64(start)); o.put("end", ju64(end))
+            o.put("insert", jopt_str(match insert { .Some(v) => .Some(v.clone()), .None => .None }))
+        }
+        .Concat { inputs } => {
+            o.put("op", jstr("concat")); o.put("inputs", jstrs(inputs.view_of()))
+        }
+        .Crossfade { left, right, frames, curve } => {
+            o.put("op", jstr("crossfade")); o.put("left", jstr(left)); o.put("right", jstr(right))
+            o.put("frames", ju64(frames)); o.put("curve", jstr(curve.as_str()))
+        }
+        .Fade { input, fade_in, fade_out, curve } => {
+            o.put("op", jstr("fade")); o.put("input", jstr(input))
+            o.put("fadeIn", ju64(fade_in)); o.put("fadeOut", ju64(fade_out)); o.put("curve", jstr(curve.as_str()))
+        }
+        .Reverse { input } => { o.put("op", jstr("reverse")); o.put("input", jstr(input)) }
+        .RepairClicks { input, regions } => {
+            o.put("op", jstr("repairClicks")); o.put("input", jstr(input))
+            let rs = Vec.with_capacity<std.json.Value>(regions.len())
+            for i in 0u64..regions.len() { rs.push(regions[i].to_json()) }
+            o.put("regions", jlist(move rs))
+        }
+        .Gain { input, db } => { o.put("op", jstr("gain")); o.put("input", jstr(input)); o.put("db", jf32(db)) }
+        .Normalize { input, target_dbfs } => {
+            o.put("op", jstr("normalize")); o.put("input", jstr(input)); o.put("targetDbfs", jf32(target_dbfs))
+        }
+        .Pitch { input, semitones } => {
+            o.put("op", jstr("pitch")); o.put("input", jstr(input)); o.put("semitones", jf32(semitones))
+        }
+        .Stretch { input, factor } => {
+            o.put("op", jstr("stretch")); o.put("input", jstr(input)); o.put("factor", jf64(factor))
+        }
+        .Filter { input, kind, hz, q } => {
+            o.put("op", jstr("filter")); o.put("input", jstr(input)); o.put("kind", jstr(kind.as_str()))
+            o.put("hz", jf32(hz)); o.put("q", jf32(q))
+        }
+        .Eq { input, kind, hz, q, db } => {
+            o.put("op", jstr("eq")); o.put("input", jstr(input)); o.put("kind", jstr(kind.as_str()))
+            o.put("hz", jf32(hz)); o.put("q", jf32(q)); o.put("db", jf32(db))
+        }
+        .Compress { input, threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db } => {
+            o.put("op", jstr("compress")); o.put("input", jstr(input))
+            o.put("thresholdDb", jf32(threshold_db)); o.put("ratio", jf32(ratio))
+            o.put("attackMs", jf32(attack_ms)); o.put("releaseMs", jf32(release_ms))
+            o.put("kneeDb", jf32(knee_db)); o.put("makeupDb", jf32(makeup_db))
+        }
+        .Distort { input, drive_db, mix } => {
+            o.put("op", jstr("distort")); o.put("input", jstr(input)); o.put("driveDb", jf32(drive_db)); o.put("mix", jf32(mix))
+        }
+        .Delay { input, delay_ms, feedback, mix, tail_frames, ping_pong } => {
+            o.put("op", jstr("delay")); o.put("input", jstr(input)); o.put("delayMs", jf32(delay_ms))
+            o.put("feedback", jf32(feedback)); o.put("mix", jf32(mix))
+            o.put("tailFrames", ju64(tail_frames)); o.put("pingPong", jbool(ping_pong))
+        }
+        .Reverb { input, decay_seconds, damping, predelay_ms, mix, tail_frames } => {
+            o.put("op", jstr("reverb")); o.put("input", jstr(input)); o.put("decaySeconds", jf32(decay_seconds))
+            o.put("damping", jf32(damping)); o.put("predelayMs", jf32(predelay_ms))
+            o.put("mix", jf32(mix)); o.put("tailFrames", ju64(tail_frames))
+        }
+        .Layer { layers, frames } => {
+            o.put("op", jstr("layer"))
+            let ls = Vec.with_capacity<std.json.Value>(layers.len())
+            for i in 0u64..layers.len() {
+                let lo = JObj.new()
+                lo.put("input", jstr(layers[i].input)); lo.put("at", ju64(layers[i].at))
+                lo.put("gainDb", jf32(layers[i].gain_db)); lo.put("pan", jf32(layers[i].pan))
+                ls.push(lo.build())
+            }
+            o.put("layers", jlist(move ls))
+            o.put("frames", match frames { .Some(u) => ju64(u), .None => jnull() })
+        }
+        .Markers { input, markers, loops, replace } => {
+            o.put("op", jstr("markers")); o.put("input", jstr(input))
+            o.put("markers", markers_to_json(markers.view_of()))
+            o.put("loops", loops_to_json(loops.view_of()))
+            o.put("replace", jbool(replace))
+        }
+        .Loop { input, crossfade, start, end, curve } => {
+            o.put("op", jstr("loop")); o.put("input", jstr(input)); o.put("crossfade", ju64(crossfade))
+            o.put("start", ju64(start)); o.put("end", match end { .Some(u) => ju64(u), .None => jnull() })
+            o.put("curve", jstr(curve.as_str()))
+        }
+    }
+    o.build()
+}
+
+pub struct RecipeArgs {
+    pub version: u64
+    pub name: str
+    pub revision: str
+    pub parent: Option<str>
+    pub parent_hash: Option<str>
+    pub sample_rate: u64
+    pub layout: str
+    pub sources: pe_codec.SortedMap<SourceMeta>
+    pub steps: Vec<Step>
+    pub output: Option<str>
+    pub compare: Option<str>
+    pub images: bool
+    pub reference_audio: bool
+    pub scan_clicks: bool
+}
+
+pub fn RecipeArgs.parse(v: std.json.Value) -> RecipeArgs fails { AudioError } {
+    jdeny_unknown(
+        v,
+        [
+            "version", "name", "revision", "parent", "parentHash", "sampleRate", "layout",
+            "sources", "steps", "output", "compare", "images", "referenceAudio", "scanClicks",
+        ],
+        "recipe",
+    )?
+    let version = jopt_u64_field(v, "version", 1u64, "recipe")?
+    let name = jopt_str_field(v, "name", "", "recipe")?
+    let revision = jopt_str_field(v, "revision", "", "recipe")?
+    let parent: Option<str> = match jget(v, "parent") {
+        .Some(pv) => if pv.is_null() { .None } else {
+            let .Some(s) = jas_str(pv) else { fail audio_err("recipe.parent must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let parent_hash: Option<str> = match jget(v, "parentHash") {
+        .Some(pv) => if pv.is_null() { .None } else {
+            let .Some(s) = jas_str(pv) else { fail audio_err("recipe.parentHash must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let sample_rate = jopt_u64_field(v, "sampleRate", RATE, "recipe")?
+    let layout = jopt_str_field(v, "layout", "stereo", "recipe")?
+    let sources = pe_codec.SortedMap.new<SourceMeta>()
+    if jget(v, "sources") is .Some(sv) && !sv.is_null() {
+        match sv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let meta = SourceMeta.parse(values[i])?
+                    let _ = sources.insert(keys[i].clone(), move meta)
+                }
+            }
+            _ => fail audio_err("recipe.sources must be an object")
+        }
+    }
+    let steps = Vec.new<Step>()
+    if jget(v, "steps") is .Some(stv) && !stv.is_null() {
+        match stv {
+            .List { items } => {
+                for i in 0u64..items.len() { steps.push(Step.parse(items[i])?) }
+            }
+            _ => fail audio_err("recipe.steps must be an array")
+        }
+    }
+    let output: Option<str> = match jget(v, "output") {
+        .Some(ov) => if ov.is_null() { .None } else {
+            let .Some(s) = jas_str(ov) else { fail audio_err("recipe.output must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let compare: Option<str> = match jget(v, "compare") {
+        .Some(cv) => if cv.is_null() { .None } else {
+            let .Some(s) = jas_str(cv) else { fail audio_err("recipe.compare must be string") }
+            .Some(move s)
+        }
+        .None => .None
+    }
+    let images = jopt_bool_field(v, "images", true, "recipe")?
+    let reference_audio = jopt_bool_field(v, "referenceAudio", true, "recipe")?
+    let scan_clicks = jopt_bool_field(v, "scanClicks", false, "recipe")?
+    RecipeArgs {
+        version, name, revision, parent, parent_hash, sample_rate, layout,
+        sources: move sources, steps: move steps, output, compare, images, reference_audio, scan_clicks,
+    }
+}
+
+pub fn RecipeArgs.to_json(a: RecipeArgs) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju64(a.version))
+    o.put("name", jstr(a.name))
+    o.put("revision", jstr(a.revision))
+    if a.parent is .Some(p) { o.put("parent", jstr(p)) }
+    if a.parent_hash is .Some(ph) { o.put("parentHash", jstr(ph)) }
+    o.put("sampleRate", ju64(a.sample_rate))
+    o.put("layout", jstr(a.layout))
+    let srcs = JObj.new()
+    for i in 0u64..a.sources.len() {
+        if a.sources.key_at(i) is .Some(k) && a.sources.val_at_view(i) is .Some(m) {
+            srcs.put(k.to_owned(), m.to_json())
+        }
+    }
+    o.put("sources", srcs.build())
+    let st = Vec.with_capacity<std.json.Value>(a.steps.len())
+    for i in 0u64..a.steps.len() { st.push(a.steps[i].to_json()) }
+    o.put("steps", jlist(move st))
+    o.put("output", jopt_str(match a.output { .Some(v) => .Some(v.clone()), .None => .None }))
+    if a.compare is .Some(c) { o.put("compare", jstr(c)) }
+    o.put("images", jbool(a.images))
+    o.put("referenceAudio", jbool(a.reference_audio))
+    if a.scan_clicks { o.put("scanClicks", jbool(true)) }
+    o.build()
+}
+
+pub struct RecipePlan {
+    pub order: Vec<u64>
+    pub frames: pe_codec.SortedMap<u64>
+    pub uses: pe_codec.SortedMap<u64>
+    pub output: str
+    pub compare: Option<str>
+    pub work: u64
+    pub peak_frames: u64
+}
+
+@derive(Copy)
+priv struct OpShape {
+    frames: u64
+    other: u64
+    scratch: u64
+    work: u64
+}
+
+priv fn check_budget(n: u64) -> u64 fails { AudioError } {
+    if n == 0u64 || n > MAX_FRAMES {
+        fail audio_err("clip frame budget exceeded or empty edit")
+    }
+    n
+}
+
+priv fn check_area(start: u64, end: u64, n: u64) fails { AudioError } {
+    if !(start < end && end <= n) { fail audio_err("invalid half-open source range") }
+}
+
+priv fn check_input_count(n: u64) fails { AudioError } {
+    if n == 0u64 || n > MAX_OP_INPUTS { fail audio_err("each operation needs 1 to 256 inputs") }
+}
+
+priv fn lookup_u64(m: pe_codec.SortedMap<u64>, key: str) -> u64 {
+    match m.get_view(key) { .Some(v) => v.to_owned(), .None => 0u64 }
+}
+
+priv fn Op.shape(op: Op, lens: pe_codec.SortedMap<u64>) -> OpShape fails { AudioError } {
+    if op is .Synth { frames, seed: _, voices } {
+        let _ = check_budget(frames)?
+        let active = synth_validate(frames, voices.view_of())?
+        return OpShape {
+            frames,
+            other: 0u64,
+            scratch: 4097u64,
+            work: sat_add_u64(sat_mul_u64(active, 8u64), frames),
+        }
+    }
+    let ids = op.inputs()
+    check_input_count(ids.len())?
+    let n = lookup_u64(lens, ids[0u64])
+    let other: u64 = 0u64
+    let scratch: u64 = 0u64
+    let weight: u64 = 1u64
+    let more: u64 = 0u64
+    let frames: u64 = match op {
+        .Synth { .. } => 0u64
+        .Trim { start, end, .. } => {
+            check_area(start, end, n)?
+            end - start
+        }
+        .Split { at, .. } => {
+            if !(at > 0u64 && at < n) { fail audio_err("invalid split point") }
+            other = n - at
+            at
+        }
+        .Splice { start, end, insert, .. } => {
+            if !(start <= end && end <= n && (start < end || insert is .Some(_))) {
+                fail audio_err("invalid splice range")
+            }
+            let ins_len = match insert { .Some(id) => lookup_u64(lens, id), .None => 0u64 }
+            sat_add_u64(n - (end - start), ins_len)
+        }
+        .Concat { inputs } => {
+            let acc: u64 = 0u64
+            for i in 0u64..inputs.len() { acc = sat_add_u64(acc, lookup_u64(lens, inputs[i])) }
+            acc
+        }
+        .Crossfade { right, frames: cf, .. } => {
+            let r = lookup_u64(lens, right)
+            let min_nr = if n < r { n } else { r }
+            if cf < 2u64 || cf > min_nr { fail audio_err("crossfade outside source lengths") }
+            n + r - cf
+        }
+        .Fade { fade_in, fade_out, .. } => {
+            if fade_in > n || fade_out > n || fade_in == 1u64 || fade_out == 1u64 || fade_in + fade_out == 0u64 {
+                fail audio_err("each fade must be 0 or 2..length frames and at least one is required")
+            }
+            n
+        }
+        .Reverse { .. } => n
+        .RepairClicks { regions, .. } => {
+            more = clicks_validate(regions.view_of(), n)?
+            scratch = 1024u64
+            n
+        }
+        .Gain { db, .. } => {
+            check_f32_range(db, -120.0f32, 48.0f32, "db")?
+            n
+        }
+        .Normalize { target_dbfs, .. } => {
+            check_f32_range(target_dbfs, -96.0f32, 0.0f32, "targetDbfs")?
+            n
+        }
+        .Pitch { semitones, .. } => {
+            check_f32_range(semitones, -24.0f32, 24.0f32, "semitones")?
+            if n < 256u64 && semitones != 0.0f32 { fail audio_err("pitch requires at least 256 frames") }
+            weight = 28u64
+            scratch = n
+            n
+        }
+        .Stretch { factor, .. } => {
+            if !std.f64.is_finite(factor) || factor < 0.25 || factor > 4.0 {
+                fail audio_err("factor must be within 0.25..4")
+            }
+            if n < 256u64 && factor != 1.0 { fail audio_err("stretch requires at least 256 frames") }
+            let out_f = check_budget(std.f64.round(n.to_f64() * factor).to_u64())?
+            weight = 15u64
+            scratch = if n > out_f { n } else { out_f }
+            out_f
+        }
+        .Filter { hz, q, .. } => {
+            check_f32_range(hz, 10.0f32, 23_400.0f32, "hz")?
+            check_f32_range(q, 0.1f32, 24.0f32, "q")?
+            weight = 3u64
+            n
+        }
+        .Eq { hz, q, db, .. } => {
+            check_f32_range(hz, 10.0f32, 23_400.0f32, "hz")?
+            check_f32_range(q, 0.1f32, 24.0f32, "q")?
+            check_f32_range(db, -36.0f32, 36.0f32, "db")?
+            weight = 3u64
+            n
+        }
+        .Compress { threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db, .. } => {
+            check_f32_range(threshold_db, -96.0f32, 0.0f32, "thresholdDb")?
+            check_f32_range(ratio, 1.0f32, 100.0f32, "ratio")?
+            check_f32_range(attack_ms, 0.0f32, 2000.0f32, "attackMs")?
+            check_f32_range(release_ms, 0.1f32, 10_000.0f32, "releaseMs")?
+            check_f32_range(knee_db, 0.0f32, 48.0f32, "kneeDb")?
+            check_f32_range(makeup_db, -36.0f32, 36.0f32, "makeupDb")?
+            weight = 6u64
+            n
+        }
+        .Distort { drive_db, mix, .. } => {
+            check_f32_range(drive_db, -12.0f32, 60.0f32, "driveDb")?
+            check_f32_range(mix, 0.0f32, 1.0f32, "mix")?
+            weight = 4u64
+            n
+        }
+        .Delay { delay_ms, feedback, mix, tail_frames, .. } => {
+            check_f32_range(delay_ms, 0.1f32, 5000.0f32, "delayMs")?
+            check_f32_range(feedback, -0.98f32, 0.98f32, "feedback")?
+            check_f32_range(mix, 0.0f32, 1.0f32, "mix")?
+            if tail_frames > MAX_FRAMES { fail audio_err("delay tail too long") }
+            weight = 3u64
+            scratch = (delay_ms * 48.0f32).to_u64() + 3u64
+            sat_add_u64(n, tail_frames)
+        }
+        .Reverb { decay_seconds, damping, predelay_ms, mix, tail_frames, .. } => {
+            check_f32_range(decay_seconds, 0.1f32, 20.0f32, "decaySeconds")?
+            check_f32_range(damping, 0.0f32, 0.98f32, "damping")?
+            check_f32_range(predelay_ms, 0.0f32, 500.0f32, "predelayMs")?
+            check_f32_range(mix, 0.0f32, 1.0f32, "mix")?
+            if tail_frames > MAX_FRAMES { fail audio_err("reverb tail too long") }
+            weight = 12u64
+            scratch = RATE
+            sat_add_u64(n, tail_frames)
+        }
+        .Layer { layers, frames: req_frames } => {
+            let min_len: u64 = 0u64
+            for i in 0u64..layers.len() {
+                let l = layers[i]
+                check_f32_range(l.gain_db, -120.0f32, 48.0f32, "gainDb")?
+                check_f32_range(l.pan, -1.0f32, 1.0f32, "pan")?
+                if l.at > MAX_FRAMES { fail audio_err("layer offset too large") }
+                let len_i = lookup_u64(lens, l.input)
+                let end_i = sat_add_u64(l.at, len_i)
+                if end_i > min_len { min_len = end_i }
+                more = sat_add_u64(more, len_i)
+            }
+            let out_f = match req_frames { .Some(u) => u, .None => min_len }
+            if out_f < min_len { fail audio_err("layer exceeds requested frame count") }
+            out_f
+        }
+        .Markers { markers, loops, .. } => {
+            let tmp = Marks {
+                markers: {
+                    let ms = Vec.with_capacity<Marker>(markers.len())
+                    for i in 0u64..markers.len() { ms.push(markers[i].clone_m()) }
+                    move ms
+                },
+                loops: {
+                    let ls = Vec.with_capacity<SampleLoop>(loops.len())
+                    for i in 0u64..loops.len() { ls.push(loops[i]) }
+                    move ls
+                },
+            }
+            tmp.validate(n)?
+            n
+        }
+        .Loop { start, end, crossfade, .. } => {
+            let e = match end { .Some(u) => u, .None => n }
+            check_area(start, e, n)?
+            if crossfade < 2u64 || crossfade > (e - start) / 2u64 {
+                fail audio_err("loop needs 2..half the range crossfade frames")
+            }
+            e - start - crossfade
+        }
+    }
+    let _ = check_budget(frames)?
+    let work = sat_mul_u64(weight, sat_add_u64(sat_add_u64(frames, other), more))
+    OpShape { frames, other, scratch, work }
+}
+
+priv fn bump_use(mut uses: pe_codec.SortedMap<u64>, key: str) {
+    let cur = lookup_u64(uses, key)
+    let _ = uses.insert(key.clone(), cur + 1u64)
+}
+
+pub fn RecipeArgs.plan(
+    mut a: RecipeArgs,
+    inputs: pe_codec.SortedMap<WavInput>,
+    first: str,
+    last: str,
+    is_edit: bool,
+) -> RecipePlan fails { AudioError } {
+    if a.version != 1u64 { fail audio_err("unsupported recipe version") }
+    if a.layout != "stereo" || a.sample_rate != RATE {
+        fail audio_err("version 1 edit clock is stereo 48000 Hz")
+    }
+    if a.steps.len() > MAX_STEPS { fail audio_err("recipe operation budget exceeded") }
+    if a.sources.len() != inputs.len() { fail audio_err("missing recipe source file") }
+    if !is_edit && !a.steps.is_empty() { fail audio_err("analyze accepts source files only") }
+    if !is_edit && a.revision.is_empty() { a.revision = "analysis" }
+    if !valid_cook_id(a.revision) { fail audio_err("missing or invalid revision") }
+    if a.parent is .Some(p) {
+        if !valid_cook_id(p) || p == a.revision { fail audio_err("parent must name a different revision") }
+    }
+    if a.parent_hash is .Some(ph) {
+        if a.parent is .None || !is_sha256_hex(ph) {
+            fail audio_err("parentHash requires parent and a lowercase SHA-256")
+        }
+    }
+    let output: str = match a.output {
+        .Some(o) => o.clone()
+        .None => {
+            let def = if !a.steps.is_empty() { a.steps[a.steps.len() - 1u64].id.clone() } else { last.clone() }
+            a.output = .Some(def.clone())
+            def
+        }
+    }
+    if a.name.is_empty() { a.name = output.clone() }
+    if !valid_cook_id(a.name) { fail audio_err("invalid bake name") }
+    if !inputs.is_empty() && a.compare is .None && (inputs.len() > 1u64 || (is_edit && output != first)) {
+        let cid = if output == first { last.clone() } else { first.clone() }
+        a.compare = .Some(move cid)
+    }
+
+    let ids = pe_codec.SortedMap.new<bool>()
+    let frames = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(r) {
+            let _ = ids.insert(k.to_owned(), true)
+            let _ = frames.insert(k.to_owned(), r.frames)
+        }
+    }
+    for i in 0u64..a.steps.len() {
+        let s = a.steps[i]
+        if !(s.op is .Synth { .. }) {
+            check_input_count(s.op.inputs().len())?
+        }
+        if !valid_cook_id(s.id) || ids.contains(s.id) {
+            fail audio_err("invalid or duplicate edit ID")
+        }
+        let _ = ids.insert(s.id.clone(), true)
+        if s.op.second() is .Some(sec) {
+            if !valid_cook_id(sec) || ids.contains(sec) {
+                fail audio_err("invalid or duplicate edit ID")
+            }
+            let _ = ids.insert(move sec, true)
+        }
+    }
+    // Check all referenced clips exist
+    for i in 0u64..a.steps.len() {
+        let ins = a.steps[i].op.inputs()
+        for j in 0u64..ins.len() {
+            if !ids.contains(ins[j]) { fail audio_err("missing clip: ${ins[j]}") }
+        }
+    }
+    if !ids.contains(output) { fail audio_err("missing clip: ${output}") }
+    if a.compare is .Some(c) && !ids.contains(c) { fail audio_err("missing clip: ${c}") }
+
+    // Topological sort + shape checking
+    let sorted_idx = Vec.with_capacity<u64>(a.steps.len())
+    let sorted_shapes = Vec.with_capacity<OpShape>(a.steps.len())
+    while sorted_idx.len() < a.steps.len() {
+        let prior = sorted_idx.len()
+        for i in 0u64..a.steps.len() {
+            let s = a.steps[i]
+            if frames.contains(s.id) { continue }
+            let ins = s.op.inputs()
+            let ready: bool = for j in 0u64..ins.len() {
+                if !frames.contains(ins[j]) { break false }
+            } else { true }
+            if !ready { continue }
+            let shape = s.op.shape(frames) catch {
+                AudioError { message } => fail audio_err("${s.id}: ${message}")
+            }
+            let _ = frames.insert(s.id.clone(), shape.frames)
+            if s.op.second() is .Some(sec) {
+                let _ = frames.insert(move sec, shape.other)
+            }
+            sorted_idx.push(i)
+            sorted_shapes.push(shape)
+        }
+        if sorted_idx.len() == prior { fail audio_err("cyclic edit graph") }
+    }
+
+    // Dead-branch pruning & live/work budget accounting
+    let uses = pe_codec.SortedMap.new<u64>()
+    bump_use(mut uses, output)
+    if a.compare is .Some(c) { bump_use(mut uses, c) }
+
+    let active = Vec.filled<bool>(a.steps.len(), false)
+    let rev = sorted_idx.len()
+    while rev > 0u64 {
+        let si = rev - 1u64
+        let idx = sorted_idx[si]
+        let s = a.steps[idx]
+        let needed = uses.contains(s.id) || (match s.op.second() { .Some(o) => uses.contains(o), .None => false })
+        if needed {
+            active[idx] = true
+            let ins = s.op.inputs()
+            for j in 0u64..ins.len() { bump_use(mut uses, ins[j]) }
+        }
+        rev -= 1u64
+    }
+
+    let order = Vec.new<u64>()
+    let left = pe_codec.SortedMap.with_capacity<u64>(uses.len())
+    for i in 0u64..uses.len() {
+        if uses.key_at(i) is .Some(k) && uses.val_at_view(i) is .Some(u) {
+            let _ = left.insert(k.to_owned(), u.to_owned())
+        }
+    }
+
+    let work: u64 = 0u64
+    let live: u64 = 0u64
+    let peak_frames: u64 = 0u64
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(r) {
+            if uses.contains(k) {
+                let resamp = r.frames != r.native_frames
+                live += r.frames
+                let cand = live + (if resamp { r.native_frames } else { 0u64 })
+                if cand > peak_frames { peak_frames = cand }
+                work += r.native_frames + (if resamp { 12u64 * r.frames } else { 0u64 })
+            }
+        }
+    }
+    for si in 0u64..sorted_idx.len() {
+        let idx = sorted_idx[si]
+        if !active[idx] { continue }
+        let shape = sorted_shapes[si]
+        order.push(idx)
+        let s = a.steps[idx]
+        work += shape.work
+        let cand = live + shape.frames + shape.other + shape.scratch
+        if cand > peak_frames { peak_frames = cand }
+        if left.contains(s.id) { live += lookup_u64(frames, s.id) }
+        if s.op.second() is .Some(sec) && left.contains(sec) {
+            live += lookup_u64(frames, sec)
+        }
+        let ins = s.op.inputs()
+        for j in 0u64..ins.len() {
+            let key = ins[j]
+            let rem = sat_sub_u64(lookup_u64(left, key), 1u64)
+            let _ = left.insert(key.clone(), rem)
+            if rem == 0u64 {
+                live = sat_sub_u64(live, lookup_u64(frames, key))
+            }
+        }
+    }
+    if peak_frames > MAX_LIVE { fail audio_err("peak working frame budget exceeded") }
+    if a.scan_clicks {
+        work += 6u64 * lookup_u64(frames, output)
+        if a.compare is .Some(before) && before != output {
+            work += 6u64 * lookup_u64(frames, before)
+        }
+    }
+    if work > MAX_WORK { fail audio_err("recipe work budget exceeded") }
+
+    RecipePlan {
+        order: move order,
+        frames: move frames,
+        uses: move uses,
+        output: move output,
+        compare: match a.compare { .Some(c) => .Some(c.clone()), .None => .None },
+        work,
+        peak_frames,
+    }
+}

@@ -1,0 +1,2636 @@
+/// Fixed-tick simulation stepping, spawn/shape sampling, force integration, collisions,
+/// appearance evaluation, GPU row/veil/display/light packing, floating-origin `shift`,
+/// `SimPool` parallel batch acceleration, analytic motion, and canonical binary snapshots.
+/// 1:1 port of `plugins/vfx/src/engine/{spawn,update,linear,output,lights,analytic,snapshot}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+// ============================================================================
+// Stage Masks & Shape / Velocity Sampling (`spawn.rs`, `update.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Stages {
+    pub birth: u32
+    pub motion: u32
+    pub contacts: u32
+    pub appearance: u32
+}
+
+@deterministic
+pub fn Stages.new(e: PlanEmitter) -> Stages {
+    let birth: u32 = 0u32
+    let motion: u32 = 0u32
+    let contacts: u32 = 0u32
+    let appearance: u32 = 0u32
+    for i in 0u64..e.module_count.to_u64() {
+        let op = e.modules[i].op
+        let bit = 1u32 << i.to_u32()
+        if op == OP_BIRTH || op == OP_RESPONSE { birth = birth | bit }
+        else if op == OP_COLLIDE { contacts = contacts | bit }
+        else if op == OP_OPACITY || op == OP_SIZE || op == OP_COLOR || op == OP_STRETCH || op == OP_ROTATION || op == OP_TEMPERATURE {
+            appearance = appearance | bit
+        } else {
+            motion = motion | bit
+        }
+    }
+    Stages { birth, motion, contacts, appearance }
+}
+
+@deterministic
+pub fn spline_path(points: [[f32; 4]], distance: f32) -> [f32; 3] {
+    let n = points.len()
+    for i in 0u64..(n - 1u64) {
+        let a = points[i]
+        let b = points[i + 1u64]
+        if distance <= b[3u64] {
+            let len = b[3u64] - a[3u64]
+            let t = if len <= 0.0f32 { 0.0f32 } else { pe_math.f32_clamp((distance - a[3u64]) / len, 0.0f32, 1.0f32) }
+            return v3_mix(v3_xyz(a), v3_xyz(b), t)
+        }
+    }
+    v3_xyz(points[n - 1u64])
+}
+
+@deterministic
+@inline
+pub fn spawn_velocity(e: PlanEmitter, seed: u32) -> [f32; 3] {
+    [
+        e.velocity[0u64] + (2.0f32 * vfx_random(seed, 8u32) - 1.0f32) * e.spread[0u64],
+        e.velocity[1u64] + (2.0f32 * vfx_random(seed, 9u32) - 1.0f32) * e.spread[1u64],
+        e.velocity[2u64] + (2.0f32 * vfx_random(seed, 10u32) - 1.0f32) * e.spread[2u64],
+    ]
+}
+
+@deterministic
+@inline
+pub fn emitter_salt(plan: Plan, ei: u64, seed: u32) -> u32 {
+    vfx_hash(seed ^ (if plan.members[ei] == 0u32 { plan.emitters[ei].key } else { plan.emitter_salts[ei] }))
+}
+
+@deterministic
+@inline
+pub fn shape_scale(e: PlanEmitter, inst: Instance) -> f32 {
+    let base = if e.shape_scale == 0.0f32 && e.shape_scale_param == 0u32 { 1.0f32 } else { e.shape_scale }
+    pe_math.f32_max(base * inst.factor(e.shape_scale_param), 0.0f32)
+}
+
+@deterministic
+pub fn sample_shape(plan: Plan, ei: u64, e: PlanEmitter, seed: u32, inst: Instance) -> [f32; 3] {
+    if e.shape == 0u32 { return e.a }
+    if e.shape == 1u32 {
+        let p = v3_mix(e.a, e.b, vfx_random(seed, 0u32))
+        let s = shape_scale(e, inst)
+        if s == 1.0f32 { return p }
+        let center = v3_scale(v3_add(e.a, e.b), 0.5f32)
+        return v3_add(center, v3_scale(v3_sub(p, center), s))
+    }
+    if e.shape == 2u32 {
+        let p: [f32; 3] = [
+            e.a[0u64] + (e.b[0u64] - e.a[0u64]) * vfx_random(seed, 0u32),
+            e.a[1u64] + (e.b[1u64] - e.a[1u64]) * vfx_random(seed, 1u32),
+            e.a[2u64] + (e.b[2u64] - e.a[2u64]) * vfx_random(seed, 2u32),
+        ]
+        let s = shape_scale(e, inst)
+        if s == 1.0f32 { return p }
+        let center = v3_scale(v3_add(e.a, e.b), 0.5f32)
+        return v3_add(center, v3_scale(v3_sub(p, center), s))
+    }
+    let u = vfx_random(seed, 0u32)
+    let v = vfx_random(seed, 1u32)
+    let w = vfx_random(seed, 2u32)
+    let sv = shape_scale(e, inst)
+    if e.shape == 3u32 {
+        let y = u * 2.0f32 - 1.0f32
+        let r = vfx_root(1.0f32 - y * y)
+        let (sn, cs) = vfx_sincos(VFX_TAU * v)
+        return v3_add(e.a, v3_scale([cs * r, y, sn * r], vfx_cube_root(w) * e.radius * sv))
+    }
+    if e.shape == 4u32 {
+        let (sn, cs) = vfx_sincos(VFX_TAU * v)
+        return v3_add(e.a, v3_scale([cs, 0.0f32, sn], e.radius * sv * vfx_root(u)))
+    }
+    if e.shape == 5u32 {
+        let (sn, cs) = vfx_sincos(VFX_TAU * v)
+        let axis = v3_unit(v3_sub(e.b, e.a))
+        let basis = if std.f32.abs(axis[1u64]) < 0.9f32 { [0.0f32, 1.0f32, 0.0f32] } else { [1.0f32, 0.0f32, 0.0f32] }
+        let x = v3_unit(v3_cross(axis, basis))
+        let y = v3_cross(axis, x)
+        let t = vfx_cube_root(w)
+        return v3_add(v3_mix(e.a, e.b, t), v3_scale(v3_add(v3_scale(x, cs), v3_scale(y, sn)), e.radius * sv * t * vfx_root(u)))
+    }
+    let pts = inst.shape_points_slice(plan, ei, e)
+    let last = pts.len() - 1u64
+    let p: [f32; 3] = if e.shape == 6u32 {
+        spline_path(pts, u * pts[last][3u64])
+    } else if e.shape == 7u32 {
+        let picked = pts[last]
+        for k in 0u64..pts.len() {
+            if u < pts[k][3u64] { picked = pts[k]; break }
+        }
+        v3_xyz(picked)
+    } else {
+        let base: u64 = last - 2u64
+        let k: u64 = 0u64
+        while k + 3u64 <= pts.len() {
+            if u < pts[k][3u64] { base = k; break }
+            k += 3u64
+        }
+        v3_mix(v3_xyz(pts[base]), v3_mix(v3_xyz(pts[base + 1u64]), v3_xyz(pts[base + 2u64]), w), vfx_root(v))
+    }
+    if sv == 1.0f32 { p } else { v3_scale(p, sv) }
+}
+
+@deterministic
+priv fn birth_sample(plan: Plan, ei: u64, v: Instance, seed: u32, event: Option<Pending>, t: f32, teleport: bool) -> ([f32; 3], [f32; 3]) {
+    let e = plan.emitters[ei]
+    let local = sample_shape(plan, ei, e, seed, v)
+    let vel = spawn_velocity(e, seed)
+    match event {
+        .Some(parent) => {
+            vel = v3_add(vel, v3_scale(parent.velocity, parent.inherit))
+            (v3_add(parent.point, local), vel)
+        }
+        .None => {
+            let old = v.previous.point(local)
+            let now = v.current.point(local)
+            let delta = v3_sub(now, old)
+            vel = v.current.vector(vel)
+            if !teleport && e.inherit != 0.0f32 {
+                vel = v3_add(vel, v3_scale(delta, 60.0f32 * e.inherit))
+            }
+            let pos = if teleport { now } else { v3_mix(old, now, t) }
+            (pos, vel)
+        }
+    }
+}
+
+@deterministic
+priv fn inherited_attrs(plan: Plan, attrs_in: [f32; 4], parent: Option<Pending>) -> [f32; 4] {
+    let attrs = attrs_in
+    if parent is .Some(row) {
+        if row.event >= MODULE_EVENT {
+            let sig = plan.signals[row.parent_emitter.to_u64() * 8u64 + (row.event - MODULE_EVENT).to_u64()]
+            for k in 0u64..4u64 {
+                if sig.copy[k] != 0u32 { attrs[k] = row.attrs[sig.copy[k].to_u64() - 1u64] }
+            }
+        }
+    }
+    attrs
+}
+
+// ============================================================================
+// Appearance, Vector Field, Curl Noise, Orbit, Instance Forces (`output.rs`, `update.rs`)
+// ============================================================================
+
+@deterministic
+pub fn eval_appearance(plan: Plan, e: PlanEmitter, v: Instance, mut p: Particle, stages: Stages) -> bool {
+    let b = p.body
+    let tint = b.tint
+    let width = b.size * v.factor(e.width_param)
+    let stretch = e.stretch
+    let rotation = b.rotation
+    if e.tint_param != 0u32 {
+        tint = v4_product(tint, v.params[e.tint_param.to_u64() - 1u64])
+    }
+    let t = pe_math.f32_clamp(b.age / b.life, 0.0f32, 1.0f32)
+    let mask = stages.appearance
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let m = e.modules[idx]
+        let x = if m.curve > 0u32 { sample_curve(plan.curves[v.curve_index(plan, m.curve)], t) } else { m.a }
+        let factor = v.factor(m.param)
+        if m.op == OP_OPACITY { tint[3u64] = tint[3u64] * x[0u64] * factor }
+        else if m.op == OP_SIZE { width = width * x[0u64] * factor }
+        else if m.op == OP_COLOR {
+            tint = v4_product(tint, [x[0u64] * factor, x[1u64] * factor, x[2u64] * factor, x[3u64] * factor])
+        } else if m.op == OP_ROTATION { rotation = x[0u64] * factor }
+        else if m.op == OP_TEMPERATURE {
+            let white = temperature_rgb(x[0u64] * factor)
+            for k in 0u64..3u64 { tint[k] = tint[k] * white[k] }
+        } else {
+            stretch = stretch * x[0u64] * factor
+        }
+    }
+    if !finite4(tint) || !std.f32.is_finite(width) || !std.f32.is_finite(rotation)
+        || !std.f32.is_finite(stretch) || !finite3(b.position) || !finite3(b.velocity)
+        || b.life <= 0.0f32 || !std.f32.is_finite(b.life)
+    {
+        return false
+    }
+    tint[3u64] = pe_math.f32_clamp(tint[3u64] * v.fade(), 0.0f32, 1.0f32)
+    p.tint = tint
+    p.width = pe_math.f32_max(width, 0.0f32)
+    p.stretch = pe_math.f32_max(stretch, 0.0f32)
+    p.body.rotation = rotation
+    true
+}
+
+@deterministic
+pub fn projected_endpoints(inst: Instance, a: Particle, tick: u32, factor: f32) -> ([f32; 3], [f32; 3]) {
+    let pos = a.body.position
+    let prev = a.body.previous
+    if factor != 1.0f32 {
+        let s_pos = v3_add(inst.current.position, v3_scale(v3_sub(pos, inst.current.position), factor))
+        if finite3(s_pos) { pos = s_pos }
+        if a.born == tick {
+            prev = pos
+        } else {
+            let s_prev = v3_add(inst.previous.position, v3_scale(v3_sub(prev, inst.previous.position), factor))
+            if finite3(s_prev) { prev = s_prev }
+        }
+    }
+    (pos, prev)
+}
+
+@deterministic
+priv fn sample_vector_field(v: [f32; 3], points: [[f32; 4]], m: PlanModule) -> [f32; 3] {
+    let d0 = m.b[0u64].to_u64()
+    let d1 = m.b[1u64].to_u64()
+    let d2 = m.b[2u64].to_u64()
+    let dims = [d0, d1, d2]
+    let a = [0u64; 3]
+    let b = [0u64; 3]
+    let f = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let q = pe_math.f32_clamp((v[i] - m.a[i]) / m.a[3u64], 0.0f32, (dims[i] - 1u64).to_f32())
+        a[i] = q.to_u64()
+        b[i] = if a[i] + 1u64 < dims[i] - 1u64 { a[i] + 1u64 } else { dims[i] - 1u64 }
+        f[i] = q - a[i].to_f32()
+    }
+    let v000 = v3_xyz(points[(a[2u64] * d1 + a[1u64]) * d0 + a[0u64]])
+    let v100 = v3_xyz(points[(a[2u64] * d1 + a[1u64]) * d0 + b[0u64]])
+    let v010 = v3_xyz(points[(a[2u64] * d1 + b[1u64]) * d0 + a[0u64]])
+    let v110 = v3_xyz(points[(a[2u64] * d1 + b[1u64]) * d0 + b[0u64]])
+    let v001 = v3_xyz(points[(b[2u64] * d1 + a[1u64]) * d0 + a[0u64]])
+    let v101 = v3_xyz(points[(b[2u64] * d1 + a[1u64]) * d0 + b[0u64]])
+    let v011 = v3_xyz(points[(b[2u64] * d1 + b[1u64]) * d0 + a[0u64]])
+    let v111 = v3_xyz(points[(b[2u64] * d1 + b[1u64]) * d0 + b[0u64]])
+    let r00 = v3_mix(v000, v100, f[0u64])
+    let r10 = v3_mix(v010, v110, f[0u64])
+    let r01 = v3_mix(v001, v101, f[0u64])
+    let r11 = v3_mix(v011, v111, f[0u64])
+    let l0 = v3_mix(r00, r10, f[1u64])
+    let l1 = v3_mix(r01, r11, f[1u64])
+    v3_mix(l0, l1, f[2u64])
+}
+
+@deterministic
+priv fn curl_noise(pos: [f32; 3], t: f32, freq: f32) -> [f32; 3] {
+    let (xs, xc) = vfx_sincos(pos[0u64] * freq + t)
+    let (ys, yc) = vfx_sincos(pos[1u64] * freq - t)
+    let (zs, zc) = vfx_sincos(pos[2u64] * freq + t * 0.73f32)
+    [ys - zc, zs - xc, xs - yc]
+}
+
+@deterministic
+priv fn rotate_vir_particle(mut b: VirParticle, center: [f32; 3], axis: [f32; 3], angle: f32) {
+    let (sn, cs) = vfx_sincos(angle)
+    b.position = v3_add(center, v3_rotate(v3_sub(b.position, center), axis, sn, cs))
+    b.velocity = v3_rotate(b.velocity, axis, sn, cs)
+}
+
+@deterministic
+priv fn eval_instance_force(v: Instance, m: PlanModule, mut b: VirParticle, dt: f32) {
+    if v.attachment_status != 0u32 { return }
+    let frame = v.current
+    let vec = v3_xyz(m.a)
+    if m.op == OP_INSTANCE_GRAVITY {
+        b.velocity = v3_add(b.velocity, v3_scale(frame.acceleration(vec), dt))
+        return
+    }
+    let center = frame.point(vec)
+    let amount = dt * m.a[3u64]
+    if m.op == OP_INSTANCE_ATTRACT {
+        b.velocity = v3_add(b.velocity, v3_scale(v3_unit(v3_sub(center, b.position)), amount))
+        return
+    }
+    let axis = frame.vector(v3_xyz(m.b))
+    if v3_dot(axis, axis) <= 1.0e-16f32 { return }
+    if m.op == OP_INSTANCE_ORBIT {
+        rotate_vir_particle(mut b, center, v3_unit(axis), amount)
+    } else {
+        let dir = v3_unit(v3_cross(axis, v3_sub(b.position, center)))
+        b.velocity = v3_add(b.velocity, v3_scale(dir, amount))
+    }
+}
+
+@deterministic
+priv fn eval_vir_at_opening(
+    frame: [f32; 3],
+    program: VirProgram,
+    mut b: VirParticle,
+    dt: f32,
+    ordinal: u32,
+    params: [[f32; 4]],
+    birth_random: [f32; 4],
+    ev: Option<VirEventInputs>,
+) -> bool {
+    if frame[0u64] == 0.0f32 && frame[1u64] == 0.0f32 && frame[2u64] == 0.0f32 {
+        return vir_evaluate_input(program, mut b, dt, ordinal, params, birth_random, ev)
+    }
+    let position = b.position
+    let previous = b.previous
+    b.position = v3_sub(position, frame)
+    b.previous = v3_sub(previous, frame)
+    let given = b.position
+    let done = vir_evaluate_input(program, mut b, dt, ordinal, params, birth_random, ev)
+    if b.position[0u64] == given[0u64] && b.position[1u64] == given[1u64] && b.position[2u64] == given[2u64] {
+        b.position = position
+    } else {
+        b.position = v3_add(b.position, frame)
+    }
+    b.previous = previous
+    done
+}
+
+// ============================================================================
+// Birth Initialization, Preview Birth & Analytic Closed-Form Sample
+// ============================================================================
+
+pub struct BirthTraceStep {
+    pub stream: u32
+    pub birth_random: [f32; 4]
+    pub before: VirParticle
+    pub after: VirParticle
+}
+
+priv fn initialize_birth(
+    plan: Plan,
+    e: PlanEmitter,
+    v: Instance,
+    mut particle: Particle,
+    stages: Stages,
+    seed: u32,
+    delivery: Option<(Pending, u32)>,
+    frame: [f32; 3],
+    record_trace: bool,
+    mut trace_out: Vec<BirthTraceStep>,
+) -> bool {
+    let params_view = v.params[0u64..plan.param_count.to_u64()]
+    let mask = stages.birth
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let step = e.modules[idx]
+        let s_hash = vfx_hash(seed ^ step.param)
+        let values: [f32; 4] = [
+            vfx_random(s_hash, 32u32),
+            vfx_random(s_hash, 33u32),
+            vfx_random(s_hash, 34u32),
+            vfx_random(s_hash, 35u32),
+        ]
+        let prior = particle.body
+        let inputs: Option<VirEventInputs> = if step.op == OP_RESPONSE {
+            let .Some((parent, sib_idx)) = delivery else { return false }
+            let shifted = parent
+            shifted.point = v3_sub(parent.point, frame)
+            .Some(shifted.inputs(sib_idx))
+        } else { .None }
+        if !eval_vir_at_opening(frame, plan.programs[step.mode.to_u64()], mut particle.body, VFX_DT, particle.ordinal, params_view, values, inputs) {
+            return false
+        }
+        if record_trace {
+            trace_out.push(BirthTraceStep { stream: step.param, birth_random: values, before: prior, after: particle.body })
+        }
+    }
+    particle.body.previous = particle.body.position
+    particle.origin = particle.body.position
+    true
+}
+
+pub fn preview_birth(
+    plan: Plan,
+    ei: u64,
+    seed: u32,
+    ordinal: u32,
+    position: [f32; 3],
+    params: [[f32; 4]; 16],
+    delivery: Option<Delivery>,
+    mut trace_out: Vec<BirthTraceStep>,
+) -> Option<Particle> {
+    if ei >= plan.emitter_count.to_u64() { return .None }
+    let e = plan.emitters[ei]
+    let anchor = Anchor.world()
+    anchor.position = position
+    let inst = Instance.default()
+    inst.seed = instance_seed(plan, ei, seed)
+    inst.params = params
+    inst.current = anchor
+    inst.previous = anchor
+    let bseed = vfx_hash(emitter_salt(plan, ei, inst.seed) ^ ordinal)
+    let parent_opt: Option<Pending> = match delivery {
+        .Some(d) => {
+            if d.parent.target.to_u64() != ei { return .None }
+            .Some(d.parent)
+        }
+        .None => .None
+    }
+    let (pos, vel) = birth_sample(plan, ei, inst, bseed, parent_opt, 1.0f32, false)
+    let tint = match parent_opt {
+        .Some(row) => if (row.flags & 1u32) != 0u32 { v4_product(e.tint, row.tint) } else { e.tint }
+        .None => e.tint
+    }
+    let row = Particle.default()
+    row.body = VirParticle {
+        position: pos, previous: pos, velocity: vel, age: 0.0f32, life: e.life,
+        size: e.width, rotation: 0.0f32, tint, attrs: inherited_attrs(plan, e.attributes, parent_opt),
+    }
+    row.ordinal = ordinal
+    row.origin = pos
+    let stages = Stages.new(e)
+    let del_pair: Option<(Pending, u32)> = match delivery {
+        .Some(d) => .Some((d.parent, d.index))
+        .None => .None
+    }
+    if !initialize_birth(plan, e, inst, mut row, stages, bseed, del_pair, [0.0f32; 3], true, mut trace_out) {
+        return .None
+    }
+    if !eval_appearance(plan, e, inst, mut row, stages) { return .None }
+    .Some(row)
+}
+
+/// Closed-form analytic motion evaluation (`engine/analytic.rs::sample_motion`).
+@deterministic
+pub fn sample_motion(
+    p: Plan,
+    ei: u64,
+    seed: u32,
+    ordinal: u32,
+    anchor: [f32; 3],
+    ticks: u32,
+) -> Result<Particle, SampleError> {
+    let ec = p.emitter_count.to_u64()
+    if ei >= ec { return .Err(.Emitter) }
+    let e = p.emitters[ei]
+    if (e.flags & EFLAG_LOCAL) != 0u32 { return .Err(.Space) }
+    if e.inherit != 0.0f32 || e.width_param != 0u32 || e.tint_param != 0u32
+        || e.shape_scale_param != 0u32 || (e.flags & 0xff00u32) != 0u32
+        || (p.magic == PLAN_CHOICE_MAGIC && p.choices.shapes[ei] != 0u32)
+    {
+        return .Err(.Dynamic)
+    }
+    let dv = [0.0f32; 3]
+    for i in 0u64..e.module_count.to_u64() {
+        let m = e.modules[i]
+        if m.param != 0u32 || (p.magic == PLAN_CHOICE_MAGIC && m.curve != 0u32 && p.choices.curves[m.curve.to_u64() - 1u64] != 0u32) {
+            return .Err(.Module { index: i })
+        }
+        if m.op == OP_GRAVITY {
+            dv = v3_add(dv, v3_scale(v3_xyz(m.a), VFX_DT))
+        } else if m.op == OP_STRETCH || m.op == OP_OPACITY || m.op == OP_SIZE || m.op == OP_ROTATION || m.op == OP_COLOR || m.op == OP_TEMPERATURE {
+            // supported
+        } else {
+            return .Err(.Module { index: i })
+        }
+    }
+    if e.event_count != 0u32 { return .Err(.Event) }
+    for si in 0u64..ec {
+        let src = p.emitters[si]
+        for j in 0u64..src.event_count.to_u64() {
+            if src.events[j].target.to_u64() == ei { return .Err(.Event) }
+        }
+    }
+    let n = ticks.to_f32()
+    if n * VFX_DT >= e.life { return .Err(.Expired) }
+    let first: i64 = -1i64
+    for i in 0u64..ec {
+        if p.members[i] == p.members[ei] { first = i.to_i64(); break }
+    }
+    if first < 0i64 { return .Err(.Emitter) }
+    let salt = emitter_salt(p, ei, instance_seed(p, first.to_u64(), seed))
+    let birth = vfx_hash(salt ^ ordinal)
+    let inst = Instance.default()
+    let origin = v3_add(anchor, sample_shape(p, ei, e, birth, inst))
+    let vel = spawn_velocity(e, birth)
+    let pos_n = v3_add(origin, v3_scale(v3_add(vel, v3_scale(dv, 0.5f32 * (n + 1.0f32))), n * VFX_DT))
+    let nm1 = pe_math.f32_max(n - 1.0f32, 0.0f32)
+    let prev_n = v3_add(origin, v3_scale(v3_add(vel, v3_scale(dv, 0.5f32 * (nm1 + 1.0f32))), nm1 * VFX_DT))
+    let a = Particle.default()
+    a.body = VirParticle {
+        position: pos_n, previous: prev_n, velocity: v3_add(vel, v3_scale(dv, n)),
+        age: n * VFX_DT, life: e.life, size: e.width, rotation: 0.0f32,
+        tint: e.tint, attrs: e.attributes,
+    }
+    a.ordinal = ordinal
+    a.origin = origin
+    a.ticks = ticks
+    if !finite3(a.body.previous) || !eval_appearance(p, e, inst, mut a, Stages.new(e)) {
+        return .Err(.Nonfinite)
+    }
+    .Ok(a)
+}
+
+// ============================================================================
+// Queueing, Events, Births, Priority Admission, Update & Step
+// ============================================================================
+
+pub fn EngineState.enqueue(mut s: EngineState, ev: Pending) {
+    let ti = ev.target.to_u64()
+    if (s.side & 1u32) == 0u32 {
+        if s.pending0.len() >= ENGINE_MAX_EVENT_GROUPS {
+            s.emitters[ti].queue_dropped = sat_add_u32(s.emitters[ti].queue_dropped, ev.count)
+            return
+        }
+        s.pending0.push(ev)
+        s.count = s.pending0.len().to_u32()
+    } else {
+        if s.pending1.len() >= ENGINE_MAX_EVENT_GROUPS {
+            s.emitters[ti].queue_dropped = sat_add_u32(s.emitters[ti].queue_dropped, ev.count)
+            return
+        }
+        s.pending1.push(ev)
+        s.count = s.pending1.len().to_u32()
+    }
+    s.emitters[ti].queued = sat_add_u32(s.emitters[ti].queued, ev.count)
+    let hidx = handle_index(ev.handle)
+    if hidx < s.instances.len() {
+        s.instances[hidx].pending = sat_add_u32(s.instances[hidx].pending, ev.count)
+    }
+}
+
+@overflow(wrap)
+pub fn EngineState.emit_signal(mut s: EngineState, e: PlanEmitter, ei: u64, p: Particle, on: u32, normal: [f32; 3]) {
+    for i in 0u64..e.event_count.to_u64() {
+        let r = e.events[i]
+        if r.on != on { continue }
+        s.serial = s.serial + 1u32
+        s.emitters[ei].last_event_tick = s.tick
+        s.enqueue(Pending {
+            handle: p.handle, target: r.target, count: r.count, tick: s.tick,
+            parent: p.id, parent_emitter: ei.to_u32(), event: on, ordinal: s.serial,
+            point: p.body.position, normal, velocity: p.body.velocity,
+            tint: p.tint, attrs: p.body.attrs, inherit: r.inherit, flags: r.flags,
+        })
+    }
+}
+
+priv fn EngineState.thin_births(mut s: EngineState, e: PlanEmitter, ei: u64, ix: u64, n: u32, mut span0: f32, mut span1: f32) -> u32 {
+    let mult = s.instances[ix].quality.rate(e)
+    if mult == 1.0f32 || n == 0u32 { return n }
+    let credit = s.instances[ix].schedule[ei].quality_credit
+    let scaled = credit + n.to_f32() * mult
+    let scaled_u = scaled.to_u32()
+    let admit = if scaled_u < n { scaled_u } else { n }
+    s.instances[ix].schedule[ei].quality_credit = scaled - admit.to_f32()
+    let denied = n - admit
+    s.emitters[ei].requested = sat_add_u32(s.emitters[ei].requested, denied)
+    s.emitters[ei].quality_dropped = sat_add_u32(s.emitters[ei].quality_dropped, denied)
+    s.instances[ix].quality.denied = sat_add_u32(s.instances[ix].quality.denied, denied)
+    s.instances[ix].schedule[ei].ordinal = sat_wrap_add_u32(s.instances[ix].schedule[ei].ordinal, denied)
+    if admit > 0u32 {
+        span0 = span0 + ((1.0f32 - credit) / mult - 1.0f32) * span1
+        span1 = span1 / mult
+    }
+    admit
+}
+
+@deterministic @overflow(wrap) @inline
+priv fn sat_wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn EngineState.spawn_births(
+    mut s: EngineState,
+    plan: Plan,
+    ei: u64,
+    ix: u64,
+    n: u32,
+    start: f32,
+    step: f32,
+    event: Option<Pending>,
+    mut credits: u32,
+) {
+    let e = plan.emitters[ei]
+    let replace = (e.flags & EFLAG_REPLACE) != 0u32
+    let free = e.capacity - s.emitters[ei].live
+    let room = if replace { e.capacity } else { free }
+    let n_min_b = if n < s.budget { n } else { s.budget }
+    if replace && n_min_b > free {
+        let prio = s.instances[ix].quality.priority()
+        let has_higher = false
+        for i in 0u64..s.instances.len() {
+            if s.instances[i].active() && s.instances[i].quality.priority() > prio { has_higher = true; break }
+        }
+        if has_higher {
+            let cap_lim = if n_min_b < e.capacity { n_min_b } else { e.capacity }
+            for offset in free..cap_lim {
+                let p_slot = ring_slot(e, s.heads[ei], offset - free)
+                let owner_ix = handle_index(s.particles[p_slot].handle)
+                if s.instances[owner_ix].quality.priority() > prio {
+                    room = offset
+                    break
+                }
+            }
+        }
+    }
+    let first = s.instances[ix].schedule[ei].ordinal
+    s.instances[ix].schedule[ei].ordinal = first + n
+    s.emitters[ei].requested = sat_add_u32(s.emitters[ei].requested, n)
+    let eligible = if n < room { n } else { room }
+    let charge = spawn_charge(plan, e)
+    let limit = if charge == 0u32 { s.budget } else {
+        let by_cred = credits / charge
+        if s.budget < by_cred { s.budget } else { by_cred }
+    }
+    let accepted = if eligible < limit { eligible } else { limit }
+    credits = credits - accepted * charge
+    s.emitters[ei].dropped = sat_add_u32(s.emitters[ei].dropped, n - eligible)
+    s.emitters[ei].birth_limited = sat_add_u32(s.emitters[ei].birth_limited, eligible - accepted)
+    s.budget = s.budget - accepted
+    let lost = n > accepted && (e.flags & EFLAG_BRIDGE) == 0u32
+    if lost && (accepted == 0u32 || replace) {
+        s.instances[ix].schedule[ei].trail_break = 1u32
+    }
+    if accepted == 0u32 { return }
+
+    let v = s.instances[ix]
+    let salt = emitter_salt(plan, ei, v.seed)
+    let tint = match event {
+        .Some(parent) => if (parent.flags & 1u32) != 0u32 { v4_product(e.tint, parent.tint) } else { e.tint }
+        .None => e.tint
+    }
+    let teleport = e.teleport > 0.0f32 && v3_length(v.movement()) > e.teleport && (e.flags & EFLAG_BRIDGE) == 0u32
+    let template = Particle.default()
+    template.body = VirParticle {
+        position: [0.0f32; 3], previous: [0.0f32; 3], velocity: [0.0f32; 3],
+        age: 0.0f32, life: e.life, size: e.width, rotation: 0.0f32, tint,
+        attrs: inherited_attrs(plan, e.attributes, event),
+    }
+    template.handle = v.handle
+    template.born = s.tick
+    if event is .Some(ev_p) {
+        template.parent = ev_p.parent
+        template.parent_emitter = ev_p.parent_emitter
+    }
+    let stages = Stages.new(e)
+    if stages.birth == 0u32 && !eval_appearance(plan, e, v, mut template, stages) {
+        s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, accepted)
+        s.instances[ix].schedule[ei].trail_break = 1u32
+        return
+    }
+    let neg_zero_bits = std.f32.to_bits(-0.0f32)
+    let shared_point = e.shape == 0u32 && start == 1.0f32 && step == 0.0f32
+        && e.spread[0u64] == 0.0f32 && e.spread[1u64] == 0.0f32 && e.spread[2u64] == 0.0f32
+        && std.f32.to_bits(e.velocity[0u64]) != neg_zero_bits
+        && std.f32.to_bits(e.velocity[1u64]) != neg_zero_bits
+        && std.f32.to_bits(e.velocity[2u64]) != neg_zero_bits
+    let cached_sample: Option<([f32; 3], [f32; 3])> = if shared_point {
+        .Some(birth_sample(plan, ei, v, vfx_hash(salt ^ first), event, 1.0f32, teleport))
+    } else { .None }
+
+    let empty_trace = Vec.new<BirthTraceStep>()
+    for j in 0u32..accepted {
+        let k = if replace { n - accepted + j } else { j }
+        let ordinal = first + k
+        let v_cur = s.instances[ix]
+        let seed = vfx_hash(salt ^ ordinal)
+        let flags: u32 = if v_cur.schedule[ei].trail_break != 0u32 { PFLAG_BREAK } else { 0u32 }
+        if event is .Some(ev_p) && (ev_p.flags & 2u32) != 0u32 { flags = flags | PFLAG_FOLLOWING }
+        let (pos, vel) = match cached_sample {
+            .Some(pair) => pair
+            .None => {
+                let t = pe_math.f32_clamp(start + k.to_f32() * step, 0.0f32, 1.0f32)
+                birth_sample(plan, ei, v_cur, seed, event, t, teleport)
+            }
+        }
+        let particle = template
+        particle.body.position = pos
+        particle.body.previous = pos
+        particle.body.velocity = vel
+        particle.origin = pos
+        particle.flags = flags
+        particle.ordinal = ordinal
+        if !finite3(pos) || !finite3(vel) {
+            s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+            s.instances[ix].schedule[ei].trail_break = 1u32
+            continue
+        }
+        if stages.birth != 0u32 {
+            let del_opt: Option<(Pending, u32)> = match event {
+                .Some(ep) => .Some((ep, k))
+                .None => .None
+            }
+            if !initialize_birth(plan, e, v_cur, mut particle, stages, seed, del_opt, s.frame, false, mut empty_trace) {
+                s.emitters[ei].custom_errors = sat_add_u32(s.emitters[ei].custom_errors, 1u32)
+                s.instances[ix].schedule[ei].trail_break = 1u32
+                continue
+            }
+            if !eval_appearance(plan, e, v_cur, mut particle, stages) {
+                s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+                s.instances[ix].schedule[ei].trail_break = 1u32
+                continue
+            }
+        }
+        s.instances[ix].schedule[ei].trail_break = 0u32
+        if s.emitters[ei].live == e.capacity {
+            s.emitters[ei].recycled = sat_add_u32(s.emitters[ei].recycled, 1u32)
+            s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+            s.heads[ei] = (s.heads[ei] + 1u32) % e.capacity
+            s.emitters[ei].live -= 1u32
+        }
+        let dst = ring_slot(e, s.heads[ei], s.emitters[ei].live)
+        let old = s.particles[dst].id
+        let cap = s.particles.len()
+        if cap <= PLAN_SLOTS {
+            particle.id = if old == 0u32 {
+                0x0080_0000u32 | ((seed & 4095u32) << 11u32) | dst.to_u32()
+            } else {
+                0x0080_0000u32 | ((old + 2048u32) & 0x007f_ffffu32)
+            }
+        } else {
+            let p2: u64 = 1u64
+            let sbits: u32 = 0u32
+            while p2 < cap && sbits < 23u32 { p2 = p2 * 2u64; sbits += 1u32 }
+            let step_id = 1u32 << sbits
+            let mask_id = step_id - 1u32
+            let raw = if old == 0u32 {
+                ((seed << sbits) & 0x3fff_ffffu32 & (mask_id ^ 0xffff_ffffu32)) | (dst.to_u32() & mask_id)
+            } else {
+                (old + step_id) & 0x3fff_ffffu32
+            }
+            particle.id = if (raw & 0x3f80_0000u32) == 0u32 { raw | 0x0080_0000u32 } else { raw }
+        }
+        s.particles[dst] = particle
+        s.emitters[ei].live += 1u32
+        s.emitters[ei].admitted = sat_add_u32(s.emitters[ei].admitted, 1u32)
+        if event is .Some(parent) {
+            s.emitters[ei].child_births = sat_add_u32(s.emitters[ei].child_births, 1u32)
+            s.emitters[ei].last_child_tick = s.tick
+            s.emitters[ei].last_child = particle.body.position
+            s.emitters[ei].last_parent = parent.parent
+        }
+        if e.event_count > 0u32 {
+            s.emit_signal(e, ei, particle, 3u32, [0.0f32; 3])
+        }
+    }
+    if lost && !replace { s.instances[ix].schedule[ei].trail_break = 1u32 }
+}
+
+priv fn EngineState.deliver(mut s: EngineState, p: Plan, ev: Pending, mut credits: u32) {
+    let ei = ev.target.to_u64()
+    s.emitters[ei].delivered = sat_add_u32(s.emitters[ei].delivered, ev.count)
+    s.emitters[ei].last_delivery_tick = s.tick
+    s.spawn_births(p, ei, handle_index(ev.handle), ev.count, 1.0f32, 0.0f32, .Some(ev), mut credits)
+}
+
+priv fn EngineState.schedule_emitter(mut s: EngineState, p: Plan, ei: u64, e: PlanEmitter, ix: u64, mut credits: u32) {
+    let dist = v3_length(s.instances[ix].movement())
+    let sc = s.instances[ix].factor(e.rate_param)
+    let sched = s.instances[ix].schedule[ei]
+    let teleport = e.teleport > 0.0f32 && dist > e.teleport && (e.flags & EFLAG_BRIDGE) == 0u32
+    if teleport { sched.trail_break = 1u32; sched.distance = 0.0f32 }
+    let manual = sched.burst
+    sched.burst = 0u32
+    let burst: u32 = 0u32
+    let time_births: u32 = 0u32
+    let dist_births: u32 = 0u32
+    let span0: f32 = 1.0f32
+    let span1: f32 = 0.0f32
+    let along0: f32 = 1.0f32
+    let along1: f32 = 0.0f32
+    let v_ticks = s.instances[ix].ticks
+    if v_ticks >= e.start {
+        let j = v_ticks - e.start
+        if e.period != 0u32 { j = j % e.period }
+        if e.duration == 0u32 || j < e.duration {
+            for bi in 0u64..e.burst_count.to_u64() {
+                if e.bursts[bi][0u64] == j { burst = sat_add_u32(burst, e.bursts[bi][1u64]) }
+            }
+            let rate = pe_math.f32_clamp(e.rate * sc, 0.0f32, 60_000_000.0f32)
+            let old = sched.rate
+            let total = old + rate
+            time_births = (total / 60.0f32).to_u32()
+            sched.rate = total - time_births.to_f32() * 60.0f32
+            if time_births > 0u32 && !teleport {
+                span0 = (60.0f32 - old) / rate
+                span1 = 60.0f32 / rate
+            }
+            if e.per_metre > 0.0f32 && !teleport {
+                let d = pe_math.f32_clamp(e.per_metre * dist, 0.0f32, 1_000_000.0f32)
+                let old_d = sched.distance
+                let tot_d = old_d + d
+                dist_births = tot_d.to_u32()
+                sched.distance = tot_d - dist_births.to_f32()
+                if dist_births > 0u32 {
+                    along0 = (1.0f32 - old_d) / d
+                    along1 = 1.0f32 / d
+                }
+            }
+        }
+    }
+    s.instances[ix].schedule[ei] = sched
+    if manual > 0u32 {
+        let handle = s.instances[ix].handle
+        let before = s.emitters[ei].admitted
+        s.spawn_births(p, ei, ix, manual, 1.0f32, 0.0f32, .None, mut credits)
+        s.resolve_bursts(handle, e, manual, s.emitters[ei].admitted - before)
+    }
+    if burst > 0u32 {
+        s.spawn_births(p, ei, ix, burst, 1.0f32, 0.0f32, .None, mut credits)
+    }
+    let tb = s.thin_births(e, ei, ix, time_births, mut span0, mut span1)
+    if tb > 0u32 { s.spawn_births(p, ei, ix, tb, span0, span1, .None, mut credits) }
+    let db = s.thin_births(e, ei, ix, dist_births, mut along0, mut along1)
+    if db > 0u32 { s.spawn_births(p, ei, ix, db, along0, along1, .None, mut credits) }
+}
+
+priv fn EngineState.admit_by_priority(mut s: EngineState, p: Plan, old_side: u32, prior: u64, mut credits: u32) {
+    let order = Vec.with_capacity<u64>(s.instances.len())
+    for ix in 0u64..s.instances.len() {
+        let v = s.instances[ix]
+        if !v.active() || v.paused != 0u32 { continue }
+        let pos = order.len()
+        order.push(ix)
+        while pos > 0u64 && s.instances[order[pos - 1u64]].quality.priority() < v.quality.priority() {
+            order[pos] = order[pos - 1u64]
+            pos -= 1u64
+        }
+        order[pos] = ix
+    }
+    let sentinel = 0xffff_ffff_ffff_ffffu64
+    let first = [sentinel; 256]
+    let next = Vec.filled<u64>(prior, sentinel)
+    let j = prior
+    while j > 0u64 {
+        j -= 1u64
+        let ev = if old_side == 0u32 { s.pending0[j] } else { s.pending1[j] }
+        if s.inspect(ev.handle) is .Some(v) && v.paused == 0u32 {
+            let rank = v.quality.priority().to_u64()
+            next[j] = first[rank]
+            first[rank] = j
+        }
+    }
+    let start: u64 = 0u64
+    let len = order.len()
+    let ec = p.emitter_count.to_u64()
+    while start < len {
+        let rank = s.instances[order[start]].quality.priority()
+        let end = start + 1u64
+        while end < len && s.instances[order[end]].quality.priority() == rank { end += 1u64 }
+        let cur_j = first[rank.to_u64()]
+        while cur_j < prior {
+            let ev = if old_side == 0u32 { s.pending0[cur_j] } else { s.pending1[cur_j] }
+            s.deliver(p, ev, mut credits)
+            cur_j = next[cur_j]
+        }
+        for ei in 0u64..ec {
+            let e = p.emitters[ei]
+            for oi in start..end {
+                let ix = order[oi]
+                let v = s.instances[ix]
+                if v.phase == PHASE_PLAYING && v.attachment_status == 0u32 && p.members[ei] == v.effect {
+                    s.schedule_emitter(p, ei, e, ix, mut credits)
+                }
+            }
+        }
+        start = end
+    }
+}
+
+// ============================================================================
+// Motion, Contacts, Linear Fast Path & Full Step (`update.rs`, `linear.rs`)
+// ============================================================================
+
+priv fn EngineState.follow_parent(mut s: EngineState, plan: Plan, mut a: Particle) {
+    let ei = a.parent_emitter.to_u64()
+    let e = plan.emitters[ei]
+    for j in 0u32..s.emitters[ei].live {
+        if s.lookup_budget == 0u32 {
+            s.emitters[ei].field_misses = sat_add_u32(s.emitters[ei].field_misses, 1u32)
+            return
+        }
+        s.lookup_budget -= 1u32
+        let p = s.particles[ring_slot(e, s.heads[ei], j)]
+        if p.handle == a.handle && p.id == a.parent {
+            a.body.position = v3_add(a.body.position, v3_sub(p.body.position, p.body.previous))
+            return
+        }
+    }
+    a.flags = a.flags & (PFLAG_FOLLOWING ^ 0xffff_ffffu32)
+}
+
+priv fn EngineState.step_motion<E: VfxEnvironment>(
+    mut s: EngineState,
+    plan: Plan,
+    ei: u64,
+    e: PlanEmitter,
+    mut a: Particle,
+    stages: Stages,
+    mut env: E,
+    track_hits: bool,
+    mut hits: SignalHits,
+) -> bool {
+    a.body.previous = a.body.position
+    if (a.flags & PFLAG_FOLLOWING) != 0u32 { s.follow_parent(plan, mut a) }
+    let frame = s.frame
+    let v = s.instances[handle_index(a.handle)]
+    if (e.flags & EFLAG_LOCAL) != 0u32 {
+        a.body.position = local_transform(v.previous, v.current, a.body.position, true)
+        a.body.velocity = local_transform(v.previous, v.current, a.body.velocity, false)
+        if e.teleport > 0.0f32 && v3_length(v.movement()) > e.teleport && (e.flags & EFLAG_BRIDGE) == 0u32 {
+            a.body.previous = a.body.position
+        }
+    }
+    a.ticks = sat_add_u32(a.ticks, 1u32)
+    a.body.age = a.ticks.to_f32() * VFX_DT
+    if (a.flags & PFLAG_STUCK) != 0u32 { return true }
+
+    let has_path = false
+    let path_pos = [0.0f32; 3]
+    let mask = stages.motion
+    let params_view = v.params[0u64..plan.param_count.to_u64()]
+    while mask != 0u32 {
+        let step_idx = ctz_u32(mask)
+        mask = mask & (mask - 1u32)
+        let m = e.modules[step_idx.to_u64()]
+        let factor = v.factor(m.param)
+        let dt = VFX_DT * factor
+        if m.op == OP_GRAVITY {
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(v3_xyz(m.a), dt))
+        } else if m.op == OP_DRAG {
+            a.body.velocity = v3_scale(a.body.velocity, 1.0f32 / (1.0f32 + pe_math.f32_max(dt * m.a[0u64], 0.0f32)))
+        } else if m.op == OP_DRAG_CURVE {
+            let t = pe_math.f32_clamp(a.body.age / a.body.life, 0.0f32, 1.0f32)
+            let drag = sample_curve(plan.curves[v.curve_index(plan, m.curve)], t)[0u64]
+            a.body.velocity = v3_scale(a.body.velocity, 1.0f32 / (1.0f32 + pe_math.f32_max(dt * drag, 0.0f32)))
+        } else if m.op == OP_LIMIT {
+            let max_v = pe_math.f32_max(factor * m.a[0u64], 0.0f32)
+            let q = v3_dot(a.body.velocity, a.body.velocity)
+            if q > max_v * max_v { a.body.velocity = v3_scale(a.body.velocity, max_v / vfx_root(q)) }
+        } else if m.op == OP_ATTRACT {
+            let dir = v3_unit(v3_sub(v3_xyz(m.a), v3_sub(a.body.position, frame)))
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(dir, dt * m.a[3u64]))
+        } else if m.op == OP_VORTEX {
+            let dir = v3_unit(v3_cross(v3_xyz(m.b), v3_sub(v3_sub(a.body.position, frame), v3_xyz(m.a))))
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(dir, dt * m.a[3u64]))
+        } else if m.op == OP_NOISE {
+            let f = curl_noise(v3_sub(a.body.position, frame), a.body.age * m.a[2u64], m.a[1u64])
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(f, dt * m.a[0u64]))
+        } else if m.op == OP_WIND {
+            let w = match VfxEnvironment.wind(mut env, a.body.position) {
+                .Some(wv) => wv
+                .None => {
+                    s.emitters[ei].field_misses = sat_add_u32(s.emitters[ei].field_misses, 1u32)
+                    v3_xyz(m.a)
+                }
+            }
+            a.body.velocity = v3_mix(a.body.velocity, w, pe_math.f32_clamp(dt * m.a[3u64], 0.0f32, 1.0f32))
+        } else if m.op == OP_ORBIT {
+            rotate_vir_particle(mut a.body, v3_add(v3_xyz(m.a), frame), v3_unit(v3_xyz(m.b)), dt * m.a[3u64])
+        } else if m.op >= OP_INSTANCE_GRAVITY && m.op <= OP_INSTANCE_ORBIT {
+            eval_instance_force(v, m, mut a.body, dt)
+        } else if m.op == OP_FOLLOW {
+            let pts = v.shape_points_slice(plan, ei, e)
+            let len = pts[pts.len() - 1u64][3u64]
+            let d = m.a[1u64] * len + a.body.age * m.a[0u64] * factor
+            if m.mode == 1u32 && len > 0.0f32 { d = vfx_wrap(d / len) * len }
+            path_pos = v.current.point(spline_path(pts, d))
+            has_path = true
+        } else if m.op == OP_FIELD {
+            let start = if m.mode > 0u32 { (m.mode - 1u32).to_u64() } else { 0u64 }
+            if plan.magic == PLAN_CHOICE_MAGIC {
+                let stride = (m.b[0u64] * m.b[1u64] * m.b[2u64]).to_u64()
+                start += v.selected(plan, plan.choices.fields[ei * 32u64 + start]) * stride
+            }
+            let base = ei * 32u64 + start
+            let f = sample_vector_field(v3_sub(a.body.position, frame), plan.points.view_of()[base..(ei + 1u64) * 32u64], m)
+            a.body.velocity = v3_add(a.body.velocity, v3_scale(f, dt))
+        } else if m.op == OP_CUSTOM {
+            let before = a.body.attrs
+            if !eval_vir_at_opening(frame, plan.programs[m.mode.to_u64()], mut a.body, VFX_DT, a.ordinal, params_view, [0.0f32; 4], .None) {
+                s.emitters[ei].custom_errors = sat_add_u32(s.emitters[ei].custom_errors, 1u32)
+                return false
+            }
+            if track_hits { hits.record(plan, ei, step_idx, before, a.body.attrs) }
+        }
+    }
+    if has_path {
+        a.body.velocity = v3_scale(v3_sub(path_pos, a.body.previous), 60.0f32)
+        a.body.position = path_pos
+    } else {
+        a.body.position = v3_add(a.body.position, v3_scale(a.body.velocity, VFX_DT))
+    }
+    true
+}
+
+priv fn EngineState.step_contacts<E: VfxEnvironment>(
+    mut s: EngineState,
+    plan: Plan,
+    ei: u64,
+    e: PlanEmitter,
+    mut a: Particle,
+    stages: Stages,
+    mut env: E,
+) -> bool {
+    if (a.flags & PFLAG_STUCK) != 0u32 { return true }
+    let mask = stages.contacts
+    let pts_row = plan.points.view_of()[ei * 32u64..(ei + 1u64) * 32u64]
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let m = e.modules[idx]
+        let maximum = m.mode >> COLL_LIMIT_SHIFT
+        if maximum != 0u32 && (a.flags >> 16u32) >= maximum { continue }
+        let plane = Surface {
+            tick: s.tick, wet: 1u32, point: [0.0f32, m.a[0u64] + s.frame[1u64], 0.0f32],
+            normal: [0.0f32, 1.0f32, 0.0f32], velocity: [0.0f32; 3],
+        }
+        let sample: Option<Surface> = if (m.mode & COLL_WATER) != 0u32 {
+            let v = s.instances[handle_index(a.handle)]
+            let sf = v.surface
+            if v.has_surface == 0u32 || sf.tick > s.tick || s.tick - sf.tick > 1u32 {
+                .None
+            } else {
+                sf.point = v3_add(sf.point, v3_scale(sf.velocity, (s.tick - sf.tick).to_f32() * VFX_DT))
+                .Some(sf)
+            }
+        } else if (m.mode & COLL_TERRAIN) != 0u32 {
+            VfxEnvironment.terrain(mut env, a.body.previous, a.body.position)
+        } else if (m.mode & COLL_SCENE) != 0u32 {
+            let before = VfxEnvironment.cast_counts(env)
+            let hit = VfxEnvironment.sweep(mut env, a.body.previous, a.body.position, m, s.instances[handle_index(a.handle)].owner)
+            let after = VfxEnvironment.cast_counts(env)
+            s.scene_casts[ei][0u64] = sat_add_u32(s.scene_casts[ei][0u64], sat_sub_u32(after[0u64], before[0u64]))
+            s.scene_casts[ei][1u64] = sat_add_u32(s.scene_casts[ei][1u64], sat_sub_u32(after[1u64], before[1u64]))
+            hit
+        } else if (m.mode & COLL_SDF) != 0u32 {
+            let sel = m
+            if plan.magic == PLAN_CHOICE_MAGIC {
+                let head = ((m.mode >> COLL_GRID_SHIFT) & 31u32).to_u64()
+                let dims = pts_row[head]
+                let stride = 1u64 + ((dims[0u64] * dims[1u64] * dims[2u64]).to_u64() + 3u64) / 4u64
+                let v = s.instances[handle_index(a.handle)]
+                let choice = v.selected(plan, plan.choices.fields[ei * 32u64 + head])
+                sel.mode = sel.mode + ((stride * choice).to_u32() << COLL_GRID_SHIFT)
+            }
+            match sdf_sample(pts_row, sel, v3_sub(a.body.position, s.frame), s.tick) {
+                .Some(hit) => {
+                    let sh = hit
+                    sh.point = v3_add(hit.point, s.frame)
+                    .Some(sh)
+                }
+                .None => .None
+            }
+        } else {
+            .Some(plane)
+        }
+        let surface = match sample {
+            .Some(hit) => {
+                if hit.wet == 0u32 { continue }
+                hit
+            }
+            .None => {
+                s.emitters[ei].surface_misses = sat_add_u32(s.emitters[ei].surface_misses, 1u32)
+                if (m.mode & COLL_PLANE_FALLBACK) == 0u32 { continue }
+                plane
+            }
+        }
+        let n = surface.normal
+        let radius = pe_math.f32_max(m.a[1u64], 0.0f32)
+        let now = v3_dot(v3_sub(a.body.position, surface.point), n) - radius
+        if now > 0.0f32 { continue }
+        let shift = v3_scale(surface.velocity, VFX_DT)
+        let prior = v3_dot(v3_add(v3_sub(a.body.previous, surface.point), shift), n) - radius
+        let rel = v3_sub(a.body.velocity, surface.velocity)
+        let speed = v3_dot(rel, n)
+        if prior <= 0.0f32 && speed >= 0.0f32 && now >= prior { continue }
+        let time = if prior > 0.0f32 { prior / (prior - now) } else { 0.0f32 }
+        let center = v3_mix(a.body.previous, a.body.position, time)
+        let surface_at = v3_sub(surface.point, v3_scale(shift, 1.0f32 - time))
+        let contact = v3_sub(center, v3_scale(n, v3_dot(v3_sub(center, surface_at), n)))
+        let first = (a.flags & PFLAG_TOUCHED) == 0u32
+        if first { s.emitters[ei].first_contacts = sat_add_u32(s.emitters[ei].first_contacts, 1u32) }
+        s.emitters[ei].contacts = sat_add_u32(s.emitters[ei].contacts, 1u32)
+        s.emitters[ei].last_contact = contact
+        s.emitters[ei].last_normal = n
+        s.emitters[ei].last_contact_tick = s.tick
+        a.flags = a.flags | PFLAG_TOUCHED
+        if maximum != 0u32 { a.flags = a.flags + (1u32 << 16u32) }
+        a.body.position = contact
+        if e.event_count != 0u32 {
+            if first { s.emit_signal(e, ei, a, 0u32, n) }
+            s.emit_signal(e, ei, a, 1u32, n)
+        }
+        let response = m.mode & 3u32
+        if response == 0u32 { return false }
+        a.body.position = v3_add(v3_add(contact, v3_scale(n, radius)), v3_scale(shift, 1.0f32 - time))
+        if response == 3u32 {
+            a.body.velocity = [0.0f32; 3]
+            a.flags = a.flags | PFLAG_STUCK
+            return true
+        }
+        let tangent = v3_sub(rel, v3_scale(n, speed))
+        let bounce = if response == 1u32 { pe_math.f32_max(-speed, 0.0f32) * pe_math.f32_clamp(m.a[2u64], 0.0f32, 1.0f32) } else { 0.0f32 }
+        let out = v3_add(v3_scale(tangent, 1.0f32 - pe_math.f32_clamp(m.a[3u64], 0.0f32, 1.0f32)), v3_scale(n, bounce))
+        a.body.velocity = v3_add(out, surface.velocity)
+        a.body.position = v3_add(a.body.position, v3_scale(out, (1.0f32 - time) * VFX_DT))
+    }
+    true
+}
+
+priv fn EngineState.step_standard<E: VfxEnvironment>(
+    mut s: EngineState,
+    p: Plan,
+    ei: u64,
+    e: PlanEmitter,
+    src: u64,
+    stages: Stages,
+    mut env: E,
+) -> bool {
+    let particle = s.particles[src]
+    let ix = handle_index(particle.handle)
+    let track_named = (p.magic == PLAN_EVENT_MAGIC || p.magic == PLAN_CHOICE_MAGIC) && e.event_count != 0u32
+    let hits = SignalHits.default()
+    let ok = s.step_motion(p, ei, e, mut particle, stages, mut env, track_named, mut hits)
+        && eval_appearance(p, e, s.instances[ix], mut particle, stages)
+    if ok && track_named {
+        let m = hits.mask
+        while m != 0u32 {
+            let j = ctz_u32(m)
+            m = m & (m - 1u32)
+            let snap = particle
+            snap.body.attrs = hits.attrs[j.to_u64()]
+            s.emit_signal(e, ei, snap, MODULE_EVENT + j, [0.0f32; 3])
+        }
+    }
+    if !ok || (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut particle, stages, mut env))
+        || particle.body.age >= particle.body.life
+    {
+        s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+        if !ok {
+            s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+        } else if e.event_count != 0u32 {
+            s.emit_signal(e, ei, particle, 2u32, [0.0f32; 3])
+        }
+        return false
+    }
+    s.particles[src] = particle
+    true
+}
+
+@derive(Copy)
+priv struct LinearCoeffs {
+    pub dv: [f32; 3]
+    pub plane: f32
+    pub alpha: f32
+    pub slope: f32
+    pub end: f32
+}
+
+@deterministic
+priv fn linear_coefficients(p: Plan, e: PlanEmitter, frame: [f32; 3]) -> Option<LinearCoeffs> {
+    if (e.flags & EFLAG_LOCAL) != 0u32 || e.width_param != 0u32 || e.tint_param != 0u32 { return .None }
+    let k = LinearCoeffs { dv: [0.0f32; 3], plane: -3.4028234e38f32, alpha: 1.0f32, slope: 0.0f32, end: 1.0f32 }
+    let has_force = false
+    let has_opacity = false
+    for i in 0u64..e.module_count.to_u64() {
+        let m = e.modules[i]
+        if m.param != 0u32 { return .None }
+        if m.op == OP_GRAVITY && !has_force {
+            has_force = true
+            k.dv = v3_scale(v3_xyz(m.a), VFX_DT)
+        } else if m.op == OP_COLLIDE && (m.mode & (COLL_WATER | COLL_TERRAIN | COLL_SCENE | COLL_SDF)) == 0u32 {
+            let pl = m.a[0u64] + frame[1u64] + pe_math.f32_max(m.a[1u64], 0.0f32)
+            if pl > k.plane { k.plane = pl }
+        } else if m.op == OP_OPACITY && !has_opacity {
+            has_opacity = true
+            if m.curve == 0u32 {
+                k.alpha = m.a[0u64]; k.end = k.alpha
+                continue
+            }
+            if p.magic == PLAN_CHOICE_MAGIC && p.choices.curves[m.curve.to_u64() - 1u64] != 0u32 { return .None }
+            let c = p.curves[m.curve.to_u64() - 1u64]
+            if c.count != 2u32 || c.mode != 0u32 || c.x[0u64] != 0.0f32 || c.x[1u64] != 1.0f32 { return .None }
+            k.alpha = c.y[0u64][0u64]; k.end = c.y[1u64][0u64]; k.slope = k.end - k.alpha
+        } else {
+            return .None
+        }
+    }
+    .Some(k)
+}
+
+/// Exact 4-wide `std.simd.f32x4` equivalent of `vfx_root` (identical 3 Newton iterations, 0-ULP).
+@deterministic @inline
+priv fn vfx_root_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let xa = std.simd.f32x4.to_array(x)
+    let a = std.simd.f32x4.from_array([
+        if xa[0u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[0u64]) >> 1u32) + 0x1fc0_0000u32) },
+        if xa[1u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[1u64]) >> 1u32) + 0x1fc0_0000u32) },
+        if xa[2u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[2u64]) >> 1u32) + 0x1fc0_0000u32) },
+        if xa[3u64] <= 0.0f32 { 1.0f32 } else { std.f32.from_bits((std.f32.to_bits(xa[3u64]) >> 1u32) + 0x1fc0_0000u32) },
+    ])
+    let half = std.simd.f32x4.splat(0.5f32)
+    a = half * (a + x / a)
+    a = half * (a + x / a)
+    a = half * (a + x / a)
+    std.simd.f32x4.select(x <= std.simd.f32x4.splat(0.0f32), std.simd.f32x4.splat(0.0f32), a)
+}
+
+@deterministic @inline
+priv fn finite_f32x4(v: simd<f32, 4>) -> simd<bool, 4> {
+    std.simd.f32x4.abs(v) <= std.simd.f32x4.splat(std.f32.MAX)
+}
+
+/// Returns true if all motion modules in `stages.motion` can be evaluated 4-wide in `f32x4`.
+@deterministic
+priv fn motion_simd4_eligible(p: Plan, e: PlanEmitter, stages: Stages) -> bool {
+    if (e.flags & EFLAG_LOCAL) != 0u32 || e.width_param != 0u32 || e.tint_param != 0u32 { return false }
+    if stages.contacts != 0u32 { return false }
+    if (p.magic == PLAN_EVENT_MAGIC || p.magic == PLAN_CHOICE_MAGIC) && e.event_count != 0u32 { return false }
+    let mask = stages.motion
+    while mask != 0u32 {
+        let idx = ctz_u32(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let m = e.modules[idx]
+        if m.param != 0u32 { return false }
+        if m.op != OP_GRAVITY && m.op != OP_DRAG && m.op != OP_LIMIT && m.op != OP_ATTRACT && m.op != OP_VORTEX {
+            return false
+        }
+    }
+    let amask = stages.appearance
+    while amask != 0u32 {
+        let idx = ctz_u32(amask).to_u64()
+        amask = amask & (amask - 1u32)
+        let m = e.modules[idx]
+        if m.param != 0u32 { return false }
+        if p.magic == PLAN_CHOICE_MAGIC && m.curve != 0u32 && p.choices.curves[m.curve.to_u64() - 1u64] != 0u32 {
+            return false
+        }
+        if m.op != OP_OPACITY && m.op != OP_SIZE && m.op != OP_COLOR && m.op != OP_STRETCH {
+            return false
+        }
+    }
+    true
+}
+
+priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: u64, e: PlanEmitter, mut env: E) {
+    let stages = Stages.new(e)
+    let head = s.heads[ei]
+    let live = s.emitters[ei].live
+    if linear_coefficients(p, e, s.frame) is .Some(k) {
+        let kept: u32 = 0u32
+        let dt4 = std.simd.f32x4.splat(VFX_DT)
+        let dvx4 = std.simd.f32x4.splat(k.dv[0u64])
+        let dvy4 = std.simd.f32x4.splat(k.dv[1u64])
+        let dvz4 = std.simd.f32x4.splat(k.dv[2u64])
+        let one4 = std.simd.f32x4.splat(1.0f32)
+        let ka4 = std.simd.f32x4.splat(k.alpha)
+        let slope4 = std.simd.f32x4.splat(k.slope)
+        let end4 = std.simd.f32x4.splat(k.end)
+        let plane4 = std.simd.f32x4.splat(k.plane)
+
+        let j: u32 = 0u32
+        while j + 4u32 <= live {
+            let s0 = ring_slot(e, head, j)
+            let s1 = ring_slot(e, head, j + 1u32)
+            let s2 = ring_slot(e, head, j + 2u32)
+            let s3 = ring_slot(e, head, j + 3u32)
+            let ix0 = handle_index(s.particles[s0].handle)
+            let ix1 = handle_index(s.particles[s1].handle)
+            let ix2 = handle_index(s.particles[s2].handle)
+            let ix3 = handle_index(s.particles[s3].handle)
+            let special = (s.instances[ix0].paused | s.instances[ix1].paused | s.instances[ix2].paused | s.instances[ix3].paused) != 0u32
+                || ((s.particles[s0].flags | s.particles[s1].flags | s.particles[s2].flags | s.particles[s3].flags) & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32
+            if !special {
+                let tk0 = sat_add_u32(s.particles[s0].ticks, 1u32)
+                let tk1 = sat_add_u32(s.particles[s1].ticks, 1u32)
+                let tk2 = sat_add_u32(s.particles[s2].ticks, 1u32)
+                let tk3 = sat_add_u32(s.particles[s3].ticks, 1u32)
+                let age4 = std.simd.f32x4.from_array([tk0.to_f32(), tk1.to_f32(), tk2.to_f32(), tk3.to_f32()]) * dt4
+                let life4 = std.simd.f32x4.from_array([
+                    s.particles[s0].body.life, s.particles[s1].body.life,
+                    s.particles[s2].body.life, s.particles[s3].body.life,
+                ])
+                let px4 = std.simd.f32x4.from_array([s.particles[s0].body.position[0u64], s.particles[s1].body.position[0u64], s.particles[s2].body.position[0u64], s.particles[s3].body.position[0u64]])
+                let py4 = std.simd.f32x4.from_array([s.particles[s0].body.position[1u64], s.particles[s1].body.position[1u64], s.particles[s2].body.position[1u64], s.particles[s3].body.position[1u64]])
+                let pz4 = std.simd.f32x4.from_array([s.particles[s0].body.position[2u64], s.particles[s1].body.position[2u64], s.particles[s2].body.position[2u64], s.particles[s3].body.position[2u64]])
+                let vx4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[0u64], s.particles[s1].body.velocity[0u64], s.particles[s2].body.velocity[0u64], s.particles[s3].body.velocity[0u64]]) + dvx4
+                let vy4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[1u64], s.particles[s1].body.velocity[1u64], s.particles[s2].body.velocity[1u64], s.particles[s3].body.velocity[1u64]]) + dvy4
+                let vz4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[2u64], s.particles[s1].body.velocity[2u64], s.particles[s2].body.velocity[2u64], s.particles[s3].body.velocity[2u64]]) + dvz4
+                let nx4 = px4 + vx4 * dt4
+                let ny4 = py4 + vy4 * dt4
+                let nz4 = pz4 + vz4 * dt4
+                let t4 = std.simd.f32x4.clamp(age4 / life4, 0.0f32, 1.0f32)
+                let alpha4 = std.simd.f32x4.select(t4 == one4, end4, ka4 + slope4 * t4)
+                let ba4 = std.simd.f32x4.from_array([
+                    s.particles[s0].body.tint[3u64], s.particles[s1].body.tint[3u64],
+                    s.particles[s2].body.tint[3u64], s.particles[s3].body.tint[3u64],
+                ])
+                let fade4 = std.simd.f32x4.from_array([
+                    s.instances[ix0].fade(), s.instances[ix1].fade(),
+                    s.instances[ix2].fade(), s.instances[ix3].fade(),
+                ])
+                let ta4 = std.simd.f32x4.clamp((ba4 * alpha4) * fade4, 0.0f32, 1.0f32)
+                let fast_ok = finite_f32x4(nx4) & finite_f32x4(ny4) & finite_f32x4(nz4)
+                    & finite_f32x4(vx4) & finite_f32x4(vy4) & finite_f32x4(vz4)
+                    & (age4 < life4) & (ny4 > plane4)
+                if std.simd.boolx4.all(fast_ok) {
+                    let age_a = std.simd.f32x4.to_array(age4)
+                    let px_a = std.simd.f32x4.to_array(px4); let py_a = std.simd.f32x4.to_array(py4); let pz_a = std.simd.f32x4.to_array(pz4)
+                    let nx_a = std.simd.f32x4.to_array(nx4); let ny_a = std.simd.f32x4.to_array(ny4); let nz_a = std.simd.f32x4.to_array(nz4)
+                    let vx_a = std.simd.f32x4.to_array(vx4); let vy_a = std.simd.f32x4.to_array(vy4); let vz_a = std.simd.f32x4.to_array(vz4)
+                    let ta_a = std.simd.f32x4.to_array(ta4)
+                    let slots: [u64; 4] = [s0, s1, s2, s3]
+                    let tks: [u32; 4] = [tk0, tk1, tk2, tk3]
+                    for lane in 0u64..4u64 {
+                        let sl = slots[lane]
+                        s.particles[sl].ticks = tks[lane]
+                        s.particles[sl].body.age = age_a[lane]
+                        s.particles[sl].body.previous = [px_a[lane], py_a[lane], pz_a[lane]]
+                        s.particles[sl].body.velocity = [vx_a[lane], vy_a[lane], vz_a[lane]]
+                        s.particles[sl].body.position = [nx_a[lane], ny_a[lane], nz_a[lane]]
+                        s.particles[sl].tint[3u64] = ta_a[lane]
+                        if kept != j + lane.to_u32() {
+                            s.relocate(sl, ring_slot(e, head, kept))
+                        }
+                        kept += 1u32
+                    }
+                    j += 4u32
+                    continue
+                }
+            }
+            // Scalar fallback for the 4 lanes when any lane hits expiry, plane contact, pause, or special flags
+            for lane in 0u32..4u32 {
+                let src = ring_slot(e, head, j + lane)
+                let a = s.particles[src]
+                let ix = handle_index(a.handle)
+                if s.instances[ix].paused == 0u32 {
+                    if (a.flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
+                        if !s.step_standard(p, ei, e, src, stages, mut env) { continue }
+                    } else {
+                        a.ticks = sat_add_u32(a.ticks, 1u32)
+                        a.body.age = a.ticks.to_f32() * VFX_DT
+                        a.body.previous = a.body.position
+                        a.body.velocity = v3_add(a.body.velocity, k.dv)
+                        a.body.position = v3_add(a.body.position, v3_scale(a.body.velocity, VFX_DT))
+                        let t = pe_math.f32_clamp(a.body.age / a.body.life, 0.0f32, 1.0f32)
+                        let alpha = if t == 1.0f32 { k.end } else { k.alpha + k.slope * t }
+                        a.tint[3u64] = pe_math.f32_clamp(a.body.tint[3u64] * alpha * s.instances[ix].fade(), 0.0f32, 1.0f32)
+                        s.particles[src] = a
+                        if !finite3(a.body.position) || !finite3(a.body.velocity) {
+                            s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+                            s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+                            continue
+                        }
+                        if a.body.age >= a.body.life || a.body.position[1u64] <= k.plane {
+                            let a2 = s.particles[src]
+                            if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env))
+                                || a2.body.age >= a2.body.life
+                            {
+                                s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+                                if e.event_count != 0u32 { s.emit_signal(e, ei, a2, 2u32, [0.0f32; 3]) }
+                                continue
+                            }
+                            s.particles[src] = a2
+                        }
+                    }
+                }
+                s.relocate(src, ring_slot(e, head, kept))
+                kept += 1u32
+            }
+            j += 4u32
+        }
+        while j < live {
+            let src = ring_slot(e, head, j)
+            let a = s.particles[src]
+            let ix = handle_index(a.handle)
+            if s.instances[ix].paused == 0u32 {
+                if (a.flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
+                    if !s.step_standard(p, ei, e, src, stages, mut env) { j += 1u32; continue }
+                } else {
+                    a.ticks = sat_add_u32(a.ticks, 1u32)
+                    a.body.age = a.ticks.to_f32() * VFX_DT
+                    a.body.previous = a.body.position
+                    a.body.velocity = v3_add(a.body.velocity, k.dv)
+                    a.body.position = v3_add(a.body.position, v3_scale(a.body.velocity, VFX_DT))
+                    let t = pe_math.f32_clamp(a.body.age / a.body.life, 0.0f32, 1.0f32)
+                    let alpha = if t == 1.0f32 { k.end } else { k.alpha + k.slope * t }
+                    a.tint[3u64] = pe_math.f32_clamp(a.body.tint[3u64] * alpha * s.instances[ix].fade(), 0.0f32, 1.0f32)
+                    s.particles[src] = a
+                    if !finite3(a.body.position) || !finite3(a.body.velocity) {
+                        s.emitters[ei].invalid_particles = sat_add_u32(s.emitters[ei].invalid_particles, 1u32)
+                        s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+                        j += 1u32
+                        continue
+                    }
+                    if a.body.age >= a.body.life || a.body.position[1u64] <= k.plane {
+                        let a2 = s.particles[src]
+                        if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env))
+                            || a2.body.age >= a2.body.life
+                        {
+                            s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
+                            if e.event_count != 0u32 { s.emit_signal(e, ei, a2, 2u32, [0.0f32; 3]) }
+                            j += 1u32
+                            continue
+                        }
+                        s.particles[src] = a2
+                    }
+                }
+            }
+            s.relocate(src, ring_slot(e, head, kept))
+            kept += 1u32
+            j += 1u32
+        }
+        s.emitters[ei].live = kept
+        return
+    }
+
+    // 4-particle-wide `std.simd.f32x4` batch fast path for gravity / drag / speedLimit / attract / vortex emitters
+    if live >= 4u32 && motion_simd4_eligible(p, e, stages) {
+        let kept: u32 = 0u32
+        let dt4 = std.simd.f32x4.splat(VFX_DT)
+        let zero4 = std.simd.f32x4.splat(0.0f32)
+        let one4 = std.simd.f32x4.splat(1.0f32)
+        let eps16 = std.simd.f32x4.splat(1.0e-16f32)
+        let fx4 = std.simd.f32x4.splat(s.frame[0u64])
+        let fy4 = std.simd.f32x4.splat(s.frame[1u64])
+        let fz4 = std.simd.f32x4.splat(s.frame[2u64])
+        let j: u32 = 0u32
+        while j + 4u32 <= live {
+            let s0 = ring_slot(e, head, j)
+            let s1 = ring_slot(e, head, j + 1u32)
+            let s2 = ring_slot(e, head, j + 2u32)
+            let s3 = ring_slot(e, head, j + 3u32)
+            let ix0 = handle_index(s.particles[s0].handle)
+            let ix1 = handle_index(s.particles[s1].handle)
+            let ix2 = handle_index(s.particles[s2].handle)
+            let ix3 = handle_index(s.particles[s3].handle)
+            let special = (s.instances[ix0].paused | s.instances[ix1].paused | s.instances[ix2].paused | s.instances[ix3].paused) != 0u32
+                || ((s.particles[s0].flags | s.particles[s1].flags | s.particles[s2].flags | s.particles[s3].flags) & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32
+            if !special {
+                let tk0 = sat_add_u32(s.particles[s0].ticks, 1u32)
+                let tk1 = sat_add_u32(s.particles[s1].ticks, 1u32)
+                let tk2 = sat_add_u32(s.particles[s2].ticks, 1u32)
+                let tk3 = sat_add_u32(s.particles[s3].ticks, 1u32)
+                let age4 = std.simd.f32x4.from_array([tk0.to_f32(), tk1.to_f32(), tk2.to_f32(), tk3.to_f32()]) * dt4
+                let life4 = std.simd.f32x4.from_array([
+                    s.particles[s0].body.life, s.particles[s1].body.life,
+                    s.particles[s2].body.life, s.particles[s3].body.life,
+                ])
+                let px4 = std.simd.f32x4.from_array([s.particles[s0].body.position[0u64], s.particles[s1].body.position[0u64], s.particles[s2].body.position[0u64], s.particles[s3].body.position[0u64]])
+                let py4 = std.simd.f32x4.from_array([s.particles[s0].body.position[1u64], s.particles[s1].body.position[1u64], s.particles[s2].body.position[1u64], s.particles[s3].body.position[1u64]])
+                let pz4 = std.simd.f32x4.from_array([s.particles[s0].body.position[2u64], s.particles[s1].body.position[2u64], s.particles[s2].body.position[2u64], s.particles[s3].body.position[2u64]])
+                let vx4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[0u64], s.particles[s1].body.velocity[0u64], s.particles[s2].body.velocity[0u64], s.particles[s3].body.velocity[0u64]])
+                let vy4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[1u64], s.particles[s1].body.velocity[1u64], s.particles[s2].body.velocity[1u64], s.particles[s3].body.velocity[1u64]])
+                let vz4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[2u64], s.particles[s1].body.velocity[2u64], s.particles[s2].body.velocity[2u64], s.particles[s3].body.velocity[2u64]])
+
+                let mask = stages.motion
+                while mask != 0u32 {
+                    let step_idx = ctz_u32(mask)
+                    mask = mask & (mask - 1u32)
+                    let m = e.modules[step_idx.to_u64()]
+                    if m.op == OP_GRAVITY {
+                        vx4 = vx4 + std.simd.f32x4.splat(m.a[0u64] * VFX_DT)
+                        vy4 = vy4 + std.simd.f32x4.splat(m.a[1u64] * VFX_DT)
+                        vz4 = vz4 + std.simd.f32x4.splat(m.a[2u64] * VFX_DT)
+                    } else if m.op == OP_DRAG {
+                        let inv_d = std.simd.f32x4.splat(1.0f32 / (1.0f32 + pe_math.f32_max(VFX_DT * m.a[0u64], 0.0f32)))
+                        vx4 = vx4 * inv_d
+                        vy4 = vy4 * inv_d
+                        vz4 = vz4 * inv_d
+                    } else if m.op == OP_LIMIT {
+                        let max_v = pe_math.f32_max(m.a[0u64], 0.0f32)
+                        let q4 = (vx4 * vx4 + vy4 * vy4) + vz4 * vz4
+                        let over = q4 > std.simd.f32x4.splat(max_v * max_v)
+                        if std.simd.boolx4.any(over) {
+                            let sc4 = std.simd.f32x4.splat(max_v) / vfx_root_4(std.simd.f32x4.select(over, q4, one4))
+                            vx4 = std.simd.f32x4.select(over, vx4 * sc4, vx4)
+                            vy4 = std.simd.f32x4.select(over, vy4 * sc4, vy4)
+                            vz4 = std.simd.f32x4.select(over, vz4 * sc4, vz4)
+                        }
+                    } else if m.op == OP_ATTRACT {
+                        let dx = std.simd.f32x4.splat(m.a[0u64]) - (px4 - fx4)
+                        let dy = std.simd.f32x4.splat(m.a[1u64]) - (py4 - fy4)
+                        let dz = std.simd.f32x4.splat(m.a[2u64]) - (pz4 - fz4)
+                        let q4 = (dx * dx + dy * dy) + dz * dz
+                        let nz = q4 > eps16
+                        let inv = std.simd.f32x4.select(nz, one4 / vfx_root_4(std.simd.f32x4.select(nz, q4, one4)), zero4)
+                        let k4 = std.simd.f32x4.splat(VFX_DT * m.a[3u64])
+                        vx4 = vx4 + (dx * inv) * k4
+                        vy4 = vy4 + (dy * inv) * k4
+                        vz4 = vz4 + (dz * inv) * k4
+                    } else if m.op == OP_VORTEX {
+                        let rx = (px4 - fx4) - std.simd.f32x4.splat(m.a[0u64])
+                        let ry = (py4 - fy4) - std.simd.f32x4.splat(m.a[1u64])
+                        let rz = (pz4 - fz4) - std.simd.f32x4.splat(m.a[2u64])
+                        let bx = std.simd.f32x4.splat(m.b[0u64])
+                        let by = std.simd.f32x4.splat(m.b[1u64])
+                        let bz = std.simd.f32x4.splat(m.b[2u64])
+                        let cx = by * rz - bz * ry
+                        let cy = bz * rx - bx * rz
+                        let cz = bx * ry - by * rx
+                        let q4 = (cx * cx + cy * cy) + cz * cz
+                        let nz = q4 > eps16
+                        let inv = std.simd.f32x4.select(nz, one4 / vfx_root_4(std.simd.f32x4.select(nz, q4, one4)), zero4)
+                        let k4 = std.simd.f32x4.splat(VFX_DT * m.a[3u64])
+                        vx4 = vx4 + (cx * inv) * k4
+                        vy4 = vy4 + (cy * inv) * k4
+                        vz4 = vz4 + (cz * inv) * k4
+                    }
+                }
+                let nx4 = px4 + vx4 * dt4
+                let ny4 = py4 + vy4 * dt4
+                let nz4 = pz4 + vz4 * dt4
+
+                // 4-wide appearance evaluation
+                let tr4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[0u64], s.particles[s1].body.tint[0u64], s.particles[s2].body.tint[0u64], s.particles[s3].body.tint[0u64]])
+                let tg4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[1u64], s.particles[s1].body.tint[1u64], s.particles[s2].body.tint[1u64], s.particles[s3].body.tint[1u64]])
+                let tb4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[2u64], s.particles[s1].body.tint[2u64], s.particles[s2].body.tint[2u64], s.particles[s3].body.tint[2u64]])
+                let ta4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[3u64], s.particles[s1].body.tint[3u64], s.particles[s2].body.tint[3u64], s.particles[s3].body.tint[3u64]])
+                let w4 = std.simd.f32x4.from_array([s.particles[s0].body.size, s.particles[s1].body.size, s.particles[s2].body.size, s.particles[s3].body.size])
+                let st4 = std.simd.f32x4.splat(e.stretch)
+                let t4 = std.simd.f32x4.clamp(age4 / life4, 0.0f32, 1.0f32)
+                let ta_arr = std.simd.f32x4.to_array(t4)
+                let amask = stages.appearance
+                while amask != 0u32 {
+                    let aidx = ctz_u32(amask).to_u64()
+                    amask = amask & (amask - 1u32)
+                    let m = e.modules[aidx]
+                    if m.curve > 0u32 {
+                        let crv = p.curves[m.curve.to_u64() - 1u64]
+                        let c0 = sample_curve(crv, ta_arr[0u64])
+                        let c1 = sample_curve(crv, ta_arr[1u64])
+                        let c2 = sample_curve(crv, ta_arr[2u64])
+                        let c3 = sample_curve(crv, ta_arr[3u64])
+                        let x0 = std.simd.f32x4.from_array([c0[0u64], c1[0u64], c2[0u64], c3[0u64]])
+                        if m.op == OP_OPACITY { ta4 = ta4 * x0 }
+                        else if m.op == OP_SIZE { w4 = w4 * x0 }
+                        else if m.op == OP_COLOR {
+                            tr4 = tr4 * x0
+                            tg4 = tg4 * std.simd.f32x4.from_array([c0[1u64], c1[1u64], c2[1u64], c3[1u64]])
+                            tb4 = tb4 * std.simd.f32x4.from_array([c0[2u64], c1[2u64], c2[2u64], c3[2u64]])
+                            ta4 = ta4 * std.simd.f32x4.from_array([c0[3u64], c1[3u64], c2[3u64], c3[3u64]])
+                        } else { st4 = st4 * x0 }
+                    } else {
+                        if m.op == OP_OPACITY { ta4 = ta4 * std.simd.f32x4.splat(m.a[0u64]) }
+                        else if m.op == OP_SIZE { w4 = w4 * std.simd.f32x4.splat(m.a[0u64]) }
+                        else if m.op == OP_COLOR {
+                            tr4 = tr4 * std.simd.f32x4.splat(m.a[0u64])
+                            tg4 = tg4 * std.simd.f32x4.splat(m.a[1u64])
+                            tb4 = tb4 * std.simd.f32x4.splat(m.a[2u64])
+                            ta4 = ta4 * std.simd.f32x4.splat(m.a[3u64])
+                        } else { st4 = st4 * std.simd.f32x4.splat(m.a[0u64]) }
+                    }
+                }
+                let fade4 = std.simd.f32x4.from_array([
+                    s.instances[ix0].fade(), s.instances[ix1].fade(),
+                    s.instances[ix2].fade(), s.instances[ix3].fade(),
+                ])
+                let fin_ok = finite_f32x4(tr4) & finite_f32x4(tg4) & finite_f32x4(tb4) & finite_f32x4(ta4)
+                    & finite_f32x4(w4) & finite_f32x4(st4)
+                    & finite_f32x4(nx4) & finite_f32x4(ny4) & finite_f32x4(nz4)
+                    & finite_f32x4(vx4) & finite_f32x4(vy4) & finite_f32x4(vz4)
+                    & (life4 > zero4) & finite_f32x4(life4) & (age4 < life4)
+                if std.simd.boolx4.all(fin_ok) {
+                    ta4 = std.simd.f32x4.clamp(ta4 * fade4, 0.0f32, 1.0f32)
+                    w4 = std.simd.f32x4.max(w4, zero4)
+                    st4 = std.simd.f32x4.max(st4, zero4)
+                    let age_a = std.simd.f32x4.to_array(age4)
+                    let px_a = std.simd.f32x4.to_array(px4); let py_a = std.simd.f32x4.to_array(py4); let pz_a = std.simd.f32x4.to_array(pz4)
+                    let nx_a = std.simd.f32x4.to_array(nx4); let ny_a = std.simd.f32x4.to_array(ny4); let nz_a = std.simd.f32x4.to_array(nz4)
+                    let vx_a = std.simd.f32x4.to_array(vx4); let vy_a = std.simd.f32x4.to_array(vy4); let vz_a = std.simd.f32x4.to_array(vz4)
+                    let tr_a = std.simd.f32x4.to_array(tr4); let tg_a = std.simd.f32x4.to_array(tg4)
+                    let tb_a = std.simd.f32x4.to_array(tb4); let ta_o = std.simd.f32x4.to_array(ta4)
+                    let w_a = std.simd.f32x4.to_array(w4); let st_a = std.simd.f32x4.to_array(st4)
+                    let slots: [u64; 4] = [s0, s1, s2, s3]
+                    let tks: [u32; 4] = [tk0, tk1, tk2, tk3]
+                    for lane in 0u64..4u64 {
+                        let sl = slots[lane]
+                        s.particles[sl].ticks = tks[lane]
+                        s.particles[sl].body.age = age_a[lane]
+                        s.particles[sl].body.previous = [px_a[lane], py_a[lane], pz_a[lane]]
+                        s.particles[sl].body.velocity = [vx_a[lane], vy_a[lane], vz_a[lane]]
+                        s.particles[sl].body.position = [nx_a[lane], ny_a[lane], nz_a[lane]]
+                        s.particles[sl].tint = [tr_a[lane], tg_a[lane], tb_a[lane], ta_o[lane]]
+                        s.particles[sl].width = w_a[lane]
+                        s.particles[sl].stretch = st_a[lane]
+                        if kept != j + lane.to_u32() {
+                            s.relocate(sl, ring_slot(e, head, kept))
+                        }
+                        kept += 1u32
+                    }
+                    j += 4u32
+                    continue
+                }
+            }
+            for lane in 0u32..4u32 {
+                let src = ring_slot(e, head, j + lane)
+                let ix = handle_index(s.particles[src].handle)
+                if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env) { continue }
+                s.relocate(src, ring_slot(e, head, kept))
+                kept += 1u32
+            }
+            j += 4u32
+        }
+        while j < live {
+            let src = ring_slot(e, head, j)
+            let ix = handle_index(s.particles[src].handle)
+            if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env) { j += 1u32; continue }
+            s.relocate(src, ring_slot(e, head, kept))
+            kept += 1u32
+            j += 1u32
+        }
+        s.emitters[ei].live = kept
+        return
+    }
+
+    let kept: u32 = 0u32
+    for j in 0u32..live {
+        let src = ring_slot(e, head, j)
+        let ix = handle_index(s.particles[src].handle)
+        if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env) { continue }
+        s.relocate(src, ring_slot(e, head, kept))
+        kept += 1u32
+    }
+    s.emitters[ei].live = kept
+}
+
+priv fn EngineState.prepare_instances<E: VfxEnvironment>(mut s: EngineState, p: Plan, mut env: E) {
+    let ec = p.emitter_count.to_u64()
+    for ix in 0u64..s.instances.len() {
+        if !s.instances[ix].active() { continue }
+        let v = s.instances[ix]
+        v.pending = 0u32
+        v.live = 0u32
+        if v.paused != 0u32 {
+            s.instances[ix] = v
+            continue
+        }
+        let base = attachment_sample(mut env, v.owner, v.socket, v.skin)
+        v.previous = v.current
+        match base {
+            .Ok((a_in, stamp)) => {
+                if finite3(a_in.position) && finite3(a_in.axes[0u64]) && finite3(a_in.axes[1u64]) && finite3(a_in.axes[2u64]) {
+                    v.attachment_tick = match stamp { .Some(st) => st, .None => s.tick }
+                    v.attachment_status = 0u32
+                    let a = a_in
+                    a.position = a.point(v.offset)
+                    v.current = a
+                } else {
+                    v.attachment_status = BIND_UNAVAILABLE
+                    v.reset = 1u32
+                    for i in 0u64..ec {
+                        if p.members[i] == v.effect { s.emitters[i].missing_attachments = sat_add_u32(s.emitters[i].missing_attachments, 1u32) }
+                    }
+                }
+            }
+            .Err(code) => {
+                v.attachment_status = if code != 0u32 { code } else { BIND_UNAVAILABLE }
+                v.reset = 1u32
+                for i in 0u64..ec {
+                    if p.members[i] == v.effect { s.emitters[i].missing_attachments = sat_add_u32(s.emitters[i].missing_attachments, 1u32) }
+                }
+            }
+        }
+        if v.reset == 2u32 {
+            let same_pos = v.previous.position[0u64] == v.current.position[0u64]
+                && v.previous.position[1u64] == v.current.position[1u64]
+                && v.previous.position[2u64] == v.current.position[2u64]
+            let same_ax = v.previous.axes[0u64][0u64] == v.current.axes[0u64][0u64]
+                && v.previous.axes[0u64][1u64] == v.current.axes[0u64][1u64]
+                && v.previous.axes[0u64][2u64] == v.current.axes[0u64][2u64]
+                && v.previous.axes[1u64][0u64] == v.current.axes[1u64][0u64]
+                && v.previous.axes[1u64][1u64] == v.current.axes[1u64][1u64]
+                && v.previous.axes[1u64][2u64] == v.current.axes[1u64][2u64]
+                && v.previous.axes[2u64][0u64] == v.current.axes[2u64][0u64]
+                && v.previous.axes[2u64][1u64] == v.current.axes[2u64][1u64]
+                && v.previous.axes[2u64][2u64] == v.current.axes[2u64][2u64]
+            if same_pos && same_ax { v.reset = 0u32 }
+        }
+        if v.reset != 0u32 {
+            v.previous = v.current
+            for si in 0u64..PLAN_EMITTERS { v.schedule[si].trail_break = 1u32; v.schedule[si].distance = 0.0f32 }
+            if v.attachment_status == 0u32 { v.reset = 0u32 }
+        }
+        let travelled = v3_length(v.movement())
+        v.speed = travelled * 60.0f32
+        v.distance = v.distance + travelled
+        for i in 0u64..p.param_count.to_u64() {
+            if p.param_members[i] != v.effect { continue }
+            let d = p.params[i]
+            if d.binding == 4u32 || d.binding == 5u32 {
+                let w_opt = VfxEnvironment.wind(mut env, v.current.position)
+                if w_opt is .Some(wind) && finite3(wind) {
+                    let sp = v3_length(wind)
+                    let inp: [f32; 4] = if d.binding == 4u32 { [wind[0u64], wind[1u64], wind[2u64], sp] } else { [sp, 0.0f32, 0.0f32, 0.0f32] }
+                    let ar = param_arity(d.kind)
+                    for j in 0u64..ar { v.targets[i][j] = pe_math.f32_clamp(inp[j], d.min[j], d.max[j]) }
+                } else {
+                    v.targets[i] = d.default_val
+                    for ei in 0u64..ec {
+                        if p.members[ei] == v.effect { s.emitters[ei].field_misses = sat_add_u32(s.emitters[ei].field_misses, 1u32) }
+                    }
+                }
+            } else if d.binding != 0u32 {
+                let n_val = if d.binding == 1u32 { v.ticks.to_f32() * VFX_DT } else if d.binding == 2u32 { v.speed } else { v.distance }
+                v.targets[i][0u64] = pe_math.f32_clamp(n_val, d.min[0u64], d.max[0u64])
+            }
+            if d.smooth > 0.0f32 && !(d.kind >= 1u32 && d.kind <= 3u32) {
+                let k = VFX_DT / (d.smooth + VFX_DT)
+                let ar = param_arity(d.kind)
+                for j in 0u64..ar {
+                    v.params[i][j] = v.params[i][j] + (v.targets[i][j] - v.params[i][j]) * k
+                }
+            } else if d.binding != 0u32 {
+                v.params[i] = v.targets[i]
+            }
+        }
+        s.instances[ix] = v
+    }
+}
+
+priv fn EngineState.finish_step(mut s: EngineState, p: Plan) {
+    for j in 0u64..s.instances.len() {
+        let v = s.instances[j]
+        if !v.active() || v.paused != 0u32 { continue }
+        if v.attachment_status == 0u32 { v.ticks = sat_add_u32(v.ticks, 1u32) }
+        if v.phase == PHASE_FADING {
+            v.fade_left = sat_sub_u32(v.fade_left, 1u32)
+            s.instances[j] = v
+            if v.fade_left == 0u32 { s.clear_instance(p, v.handle) }
+        } else {
+            s.instances[j] = v
+        }
+    }
+    let ec = p.emitter_count.to_u64()
+    for ei in 0u64..ec {
+        let e = p.emitters[ei]
+        let st = s.emitters[ei]
+        if st.live > st.peak { st.peak = st.live }
+        st.opacity = 0.0f32
+        let spread2 = st.spread * st.spread
+        let first = st.max_life == 0.0f32
+        let live_n = st.live
+        let head = s.heads[ei]
+        let j: u32 = 0u32
+        if first && live_n > 0u32 {
+            let sl0 = ring_slot(e, head, 0u32)
+            let p0 = s.particles[sl0].body.position
+            st.bounds_min = p0; st.bounds_max = p0
+            st.min_width = s.particles[sl0].width; st.min_life = s.particles[sl0].body.life
+            first = false
+        }
+        if live_n >= 4u32 {
+            let bmin_x = std.simd.f32x4.splat(st.bounds_min[0u64])
+            let bmin_y = std.simd.f32x4.splat(st.bounds_min[1u64])
+            let bmin_z = std.simd.f32x4.splat(st.bounds_min[2u64])
+            let bmax_x = std.simd.f32x4.splat(st.bounds_max[0u64])
+            let bmax_y = std.simd.f32x4.splat(st.bounds_max[1u64])
+            let bmax_z = std.simd.f32x4.splat(st.bounds_max[2u64])
+            let min_l = std.simd.f32x4.splat(st.min_life)
+            let max_l = std.simd.f32x4.splat(st.max_life)
+            let min_w = std.simd.f32x4.splat(st.min_width)
+            let max_w = std.simd.f32x4.splat(st.max_width)
+            let rise_v = std.simd.f32x4.splat(st.rise)
+            let sp2_v = std.simd.f32x4.splat(spread2)
+            while j + 4u32 <= live_n {
+                let s0 = ring_slot(e, head, j)
+                let s1 = ring_slot(e, head, j + 1u32)
+                let s2 = ring_slot(e, head, j + 2u32)
+                let s3 = ring_slot(e, head, j + 3u32)
+                s.instances[handle_index(s.particles[s0].handle)].live += 1u32
+                s.instances[handle_index(s.particles[s1].handle)].live += 1u32
+                s.instances[handle_index(s.particles[s2].handle)].live += 1u32
+                s.instances[handle_index(s.particles[s3].handle)].live += 1u32
+                let px = std.simd.f32x4.from_array([s.particles[s0].body.position[0u64], s.particles[s1].body.position[0u64], s.particles[s2].body.position[0u64], s.particles[s3].body.position[0u64]])
+                let py = std.simd.f32x4.from_array([s.particles[s0].body.position[1u64], s.particles[s1].body.position[1u64], s.particles[s2].body.position[1u64], s.particles[s3].body.position[1u64]])
+                let pz = std.simd.f32x4.from_array([s.particles[s0].body.position[2u64], s.particles[s1].body.position[2u64], s.particles[s2].body.position[2u64], s.particles[s3].body.position[2u64]])
+                let ox = std.simd.f32x4.from_array([s.particles[s0].origin[0u64], s.particles[s1].origin[0u64], s.particles[s2].origin[0u64], s.particles[s3].origin[0u64]])
+                let oy = std.simd.f32x4.from_array([s.particles[s0].origin[1u64], s.particles[s1].origin[1u64], s.particles[s2].origin[1u64], s.particles[s3].origin[1u64]])
+                let oz = std.simd.f32x4.from_array([s.particles[s0].origin[2u64], s.particles[s1].origin[2u64], s.particles[s2].origin[2u64], s.particles[s3].origin[2u64]])
+                let lf = std.simd.f32x4.from_array([s.particles[s0].body.life, s.particles[s1].body.life, s.particles[s2].body.life, s.particles[s3].body.life])
+                let wd = std.simd.f32x4.from_array([s.particles[s0].width, s.particles[s1].width, s.particles[s2].width, s.particles[s3].width])
+                bmin_x = std.simd.f32x4.min(bmin_x, px); bmax_x = std.simd.f32x4.max(bmax_x, px)
+                bmin_y = std.simd.f32x4.min(bmin_y, py); bmax_y = std.simd.f32x4.max(bmax_y, py)
+                bmin_z = std.simd.f32x4.min(bmin_z, pz); bmax_z = std.simd.f32x4.max(bmax_z, pz)
+                min_l = std.simd.f32x4.min(min_l, lf); max_l = std.simd.f32x4.max(max_l, lf)
+                min_w = std.simd.f32x4.min(min_w, wd); max_w = std.simd.f32x4.max(max_w, wd)
+                let dx = px - ox; let dy = py - oy; let dz = pz - oz
+                rise_v = std.simd.f32x4.max(rise_v, dy)
+                sp2_v = std.simd.f32x4.max(sp2_v, dx * dx + dz * dz)
+                // Strict left-to-right opacity sum for 0-ULP bit-exact parity
+                let t0 = s.particles[s0].tint[3u64]; let t1 = s.particles[s1].tint[3u64]
+                let t2 = s.particles[s2].tint[3u64]; let t3 = s.particles[s3].tint[3u64]
+                st.opacity = (((st.opacity + t0) + t1) + t2) + t3
+                if t0 <= 0.0f32 { st.zero_opacity = sat_add_u32(st.zero_opacity, 1u32) }
+                if t1 <= 0.0f32 { st.zero_opacity = sat_add_u32(st.zero_opacity, 1u32) }
+                if t2 <= 0.0f32 { st.zero_opacity = sat_add_u32(st.zero_opacity, 1u32) }
+                if t3 <= 0.0f32 { st.zero_opacity = sat_add_u32(st.zero_opacity, 1u32) }
+                j += 4u32
+            }
+            st.bounds_min = [std.simd.f32x4.reduce_min(bmin_x), std.simd.f32x4.reduce_min(bmin_y), std.simd.f32x4.reduce_min(bmin_z)]
+            st.bounds_max = [std.simd.f32x4.reduce_max(bmax_x), std.simd.f32x4.reduce_max(bmax_y), std.simd.f32x4.reduce_max(bmax_z)]
+            st.min_life = std.simd.f32x4.reduce_min(min_l)
+            st.max_life = std.simd.f32x4.reduce_max(max_l)
+            st.min_width = std.simd.f32x4.reduce_min(min_w)
+            st.max_width = std.simd.f32x4.reduce_max(max_w)
+            st.rise = std.simd.f32x4.reduce_max(rise_v)
+            spread2 = std.simd.f32x4.reduce_max(sp2_v)
+        }
+        while j < live_n {
+            let sl = ring_slot(e, head, j)
+            let pos = s.particles[sl].body.position
+            s.instances[handle_index(s.particles[sl].handle)].live += 1u32
+            for k in 0u64..3u64 {
+                st.bounds_min[k] = pe_math.f32_min(st.bounds_min[k], pos[k])
+                st.bounds_max[k] = pe_math.f32_max(st.bounds_max[k], pos[k])
+            }
+            st.min_life = pe_math.f32_min(st.min_life, s.particles[sl].body.life)
+            st.max_life = pe_math.f32_max(st.max_life, s.particles[sl].body.life)
+            st.min_width = pe_math.f32_min(st.min_width, s.particles[sl].width)
+            st.max_width = pe_math.f32_max(st.max_width, s.particles[sl].width)
+            let ta = s.particles[sl].tint[3u64]
+            st.opacity = st.opacity + ta
+            if ta <= 0.0f32 { st.zero_opacity = sat_add_u32(st.zero_opacity, 1u32) }
+            let d = v3_sub(pos, s.particles[sl].origin)
+            st.rise = pe_math.f32_max(st.rise, d[1u64])
+            spread2 = pe_math.f32_max(spread2, d[0u64] * d[0u64] + d[2u64] * d[2u64])
+            j += 1u32
+        }
+        if st.live > 0u32 {
+            st.opacity = st.opacity / st.live.to_f32()
+            st.spread = vfx_root(spread2)
+        }
+        s.emitters[ei] = st
+    }
+    for j in 0u64..s.instances.len() {
+        let v = s.instances[j]
+        if v.active() && v.paused == 0u32 && v.live == 0u32 && v.pending == 0u32 {
+            let finished = true
+            let scheduled = false
+            for ei in 0u64..ec {
+                if p.members[ei] != v.effect { continue }
+                let e = p.emitters[ei]
+                let emits = e.rate != 0.0f32 || e.per_metre != 0.0f32 || e.burst_count != 0u32
+                if emits { scheduled = true }
+                if !emits { continue }
+                if e.period != 0u32 { finished = false; continue }
+                if e.duration != 0u32 {
+                    if v.ticks < sat_add_u32(e.start, e.duration) { finished = false }
+                    continue
+                }
+                if e.rate != 0.0f32 || e.per_metre != 0.0f32 { finished = false; continue }
+                for bi in 0u64..e.burst_count.to_u64() {
+                    if v.ticks <= sat_add_u32(e.start, e.bursts[bi][0u64]) { finished = false }
+                }
+            }
+            if v.phase != PHASE_PLAYING || (finished && scheduled) {
+                s.instances[j].phase = 0u32
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn lamp_inside(p: [f32; 3]) -> bool {
+    std.f32.abs(p[0u64]) <= 10000.0f32 && std.f32.abs(p[1u64]) <= 10000.0f32 && std.f32.abs(p[2u64]) <= 10000.0f32
+}
+
+@derive(Copy)
+priv struct LampKey {
+    pub inv_prio: u32
+    pub id: u32
+    pub slot_idx: u64
+}
+
+priv fn EngineState.select_lights(mut s: EngineState, plan: Plan) {
+    let top = Vec.new<LampKey>()
+    let ec = plan.emitter_count.to_u64()
+    for ei in 0u64..ec {
+        let e = plan.emitters[ei]
+        if (e.flags & NATIVE_LIGHT) == 0u32 { continue }
+        let spec = plan.lights[ei]
+        for j in 0u32..s.emitters[ei].live {
+            let ix = ring_slot(e, s.heads[ei], j)
+            let a = s.particles[ix]
+            let v = s.instances[handle_index(a.handle)]
+            let status: u32 = if v.quality.reduced() || v.quality.fallback(e) {
+                LIGHT_POLICY
+            } else if spec.lumens * a.tint[3u64] <= 0.0f32
+                || (a.tint[0u64] <= 0.0f32 && a.tint[1u64] <= 0.0f32 && a.tint[2u64] <= 0.0f32)
+            {
+                LIGHT_DARK
+            } else {
+                let sc = v.factor((e.flags >> 8u32) & 255u32)
+                let (now, prev0) = if sc == 1.0f32 { (a.body.position, a.body.previous) } else { projected_endpoints(v, a, s.tick, sc) }
+                let prev = if v.paused != 0u32 { now } else { prev0 }
+                if lamp_inside(now) && lamp_inside(prev) {
+                    top.push(LampKey { inv_prio: spec.priority ^ 0xffff_ffffu32, id: a.id, slot_idx: ix })
+                    LIGHT_OVERFLOW
+                } else {
+                    LIGHT_OUTSIDE
+                }
+            }
+            s.particles[ix].light_status = status
+        }
+    }
+    // Deterministic sort by (inv_prio, id, slot_idx)
+    let n = top.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = top[j - 1u64]
+            let b = top[j]
+            let gt = a.inv_prio > b.inv_prio || (a.inv_prio == b.inv_prio && (a.id > b.id || (a.id == b.id && a.slot_idx > b.slot_idx)))
+            if !gt { break }
+            top.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let lim = if n < LAMP_CAPACITY { n } else { LAMP_CAPACITY }
+    for rank in 0u64..lim {
+        s.particles[top[rank].slot_idx].light_status = (rank + 1u64).to_u32()
+    }
+}
+
+/// Main 60 Hz deterministic simulation step (`engine::State::step`).
+pub fn EngineState.step<E: VfxEnvironment>(mut s: EngineState, plan: Plan, tick: u32, mut env: E) {
+    if s.started != 0u32 && tick <= s.tick { return }
+    if s.started == 0u32 && !plan_valid(plan) {
+        s.fault = 1u32
+        return
+    }
+    s.ensure_slots(plan.total_slots().to_u64())
+    s.started = 1u32
+    s.tick = tick
+    s.budget = birth_budget(plan)
+    let lb = sat_add_u32(s.budget, sat_add_u32(s.budget, sat_add_u32(s.budget, s.budget)))
+    s.lookup_budget = if lb > 8192u32 { lb } else { 8192u32 }
+    s.prepare_instances(plan, mut env)
+
+    let old_side = s.side & 1u32
+    let prior = if old_side == 0u32 { s.pending0.len() } else { s.pending1.len() }
+    s.side = 1u32 - old_side
+    if s.side == 0u32 { s.pending0.clear() } else { s.pending1.clear() }
+    s.count = 0u32
+    for i in 0u64..PLAN_EMITTERS { s.emitters[i].queued = 0u32 }
+
+    for j in 0u64..prior {
+        let ev = if old_side == 0u32 { s.pending0[j] } else { s.pending1[j] }
+        if s.inspect(ev.handle) is .Some(v) && v.paused != 0u32 {
+            s.enqueue(ev)
+        }
+    }
+    let ec = plan.emitter_count.to_u64()
+    for ei in 0u64..ec {
+        if s.emitters[ei].live > 0u32 {
+            s.advance(plan, ei, plan.emitters[ei], mut env)
+        }
+    }
+    let credits = spawn_credits(plan)
+    let any_prio = false
+    for i in 0u64..s.instances.len() {
+        if s.instances[i].active() && s.instances[i].quality.priority() != 0u32 { any_prio = true; break }
+    }
+    if any_prio {
+        s.admit_by_priority(plan, old_side, prior, mut credits)
+    } else {
+        for j in 0u64..prior {
+            let ev = if old_side == 0u32 { s.pending0[j] } else { s.pending1[j] }
+            if s.inspect(ev.handle) is .Some(v) && v.paused == 0u32 {
+                s.deliver(plan, ev, mut credits)
+            }
+        }
+        for ei in 0u64..ec {
+            let e = plan.emitters[ei]
+            for ix in 0u64..s.instances.len() {
+                let v = s.instances[ix]
+                if v.phase == PHASE_PLAYING && v.paused == 0u32 && v.attachment_status == 0u32 && plan.members[ei] == v.effect {
+                    s.schedule_emitter(plan, ei, e, ix, mut credits)
+                }
+            }
+        }
+    }
+    if old_side == 0u32 { s.pending0.clear() } else { s.pending1.clear() }
+    s.finish_step(plan)
+    if plan.has_lights() { s.select_lights(plan) }
+}
+
+// ============================================================================
+// GPU Packing (with SimPool Parallel Support), Veils, Display, Lamps & Shift
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RankedLamp {
+    pub rank: u64
+    pub particle: Particle
+    pub spec: NativeLight
+    pub row_idx: u64
+}
+
+pub fn EngineState.collect_lamps(s: EngineState, plan: Plan, mut out: Vec<RankedLamp>) -> LightStats {
+    let st = LightStats.default()
+    if !plan.has_lights() { return st }
+    let start: u64 = 0u64
+    let ec = plan.emitter_count.to_u64()
+    for ei in 0u64..ec {
+        let e = plan.emitters[ei]
+        let base = start
+        start += s.emitters[ei].live.to_u64()
+        if (e.flags & NATIVE_LIGHT) == 0u32 { continue }
+        for j in 0u32..s.emitters[ei].live {
+            let a = s.particles[ring_slot(e, s.heads[ei], j)]
+            if a.light_status == LIGHT_OVERFLOW { st.capacity += 1u32 }
+            else if a.light_status == LIGHT_POLICY { st.policy += 1u32 }
+            else if a.light_status == LIGHT_DARK { st.dark += 1u32 }
+            else if a.light_status == LIGHT_OUTSIDE { st.outside += 1u32 }
+            else if a.light_status >= 1u32 && a.light_status <= LAMP_CAPACITY.to_u32() {
+                out.push(RankedLamp {
+                    rank: a.light_status.to_u64() - 1u64,
+                    particle: a,
+                    spec: plan.lights[ei],
+                    row_idx: base + j.to_u64(),
+                })
+                st.submitted += 1u32
+            }
+        }
+    }
+    st
+}
+
+/// Packs live particles into 64-byte GPU rows and 16-byte previous-pose extra rows.
+/// Uses `std.sync.SimPool.par_chunks_mut` when live particle count is large (`>= 256`)
+/// for deterministic multi-core packing bit-exact across 1/2/4/8 threads & Wasm32!
+pub fn EngineState.pack(s: EngineState, p: Plan, mut out_rows: Vec<[u32; 16]>, mut out_extras: Vec<[u32; 4]>, max_rows: u64) -> u64 {
+    let ec = p.emitter_count.to_u64()
+    let total_live: u64 = 0u64
+    for ei in 0u64..ec {
+        total_live += s.emitters[ei].live.to_u64()
+    }
+    let n = if total_live < max_rows { total_live } else { max_rows }
+    out_rows.clear()
+    out_extras.clear()
+    if n == 0u64 { return 0u64 }
+    for _ in 0u64..n {
+        out_rows.push([0u32; 16])
+        out_extras.push([0u32; 4])
+    }
+
+    // Build flat (ei, j) work descriptor when parallelizing via SimPool, or pack directly
+    if n >= 256u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        // Pre-pack each slot into a flat descriptor slice of (ei, slot_idx) then transform in parallel chunks
+        let jobs = Vec.with_capacity<[u64; 2]>(n)
+        for ei in 0u64..ec {
+            let e = p.emitters[ei]
+            let live = s.emitters[ei].live
+            for j in 0u32..live {
+                if jobs.len() >= n { break }
+                jobs.push([ei, ring_slot(e, s.heads[ei], j)])
+            }
+        }
+        let packed_pairs = Vec.filled<[u32; 20]>(n, [0u32; 20])
+        let tick = s.tick
+        let chunk_sz: u64 = 64u64
+        std.sync.SimPool.par_chunks_mut<[u32; 20]>(mut packed_pairs.items.slice_mut(0u64, n), chunk_sz, |cidx, mut chunk| {
+            let base = cidx * chunk_sz
+            for k in 0u64..chunk.len() {
+                let job = jobs[base + k]
+                let ei = job[0u64]
+                let e = p.emitters[ei]
+                let a = s.particles[job[1u64]]
+                let ix = handle_index(a.handle)
+                let inst = s.instances[ix]
+                let paused = (inst.paused & 1u32) << 28u32
+                let ix32 = ix.to_u32()
+                let flags = paused | inst.quality.render_flags(e) | (a.flags & PFLAG_BREAK)
+                    | ((ei.to_u32() & 15u32) << 16u32) | ((ix32 & 15u32) << 24u32) | (((ix32 >> 4u32) & 15u32) << 20u32)
+                let scale_slot = (e.flags >> 8u32) & 255u32
+                let (pos, prev) = if scale_slot != 0u32 {
+                    projected_endpoints(inst, a, tick, inst.factor(scale_slot))
+                } else {
+                    (a.body.position, a.body.previous)
+                }
+                let col = inst.quality.tint(e, a.body.age, a.body.life, a.tint)
+                let ep = if paused == 0u32 { prev } else { pos }
+                chunk[k] = [
+                    std.f32.to_bits(pos[0u64]), std.f32.to_bits(pos[1u64]), std.f32.to_bits(pos[2u64]), std.f32.to_bits(a.body.age),
+                    std.f32.to_bits(a.body.velocity[0u64]), std.f32.to_bits(a.body.velocity[1u64]), std.f32.to_bits(a.body.velocity[2u64]), std.f32.to_bits(a.body.life),
+                    std.f32.to_bits(col[0u64]), std.f32.to_bits(col[1u64]), std.f32.to_bits(col[2u64]), std.f32.to_bits(col[3u64]),
+                    std.f32.to_bits(a.width), std.f32.to_bits(a.stretch), flags, a.id,
+                    std.f32.to_bits(ep[0u64]), std.f32.to_bits(ep[1u64]), std.f32.to_bits(ep[2u64]), std.f32.to_bits(a.body.rotation),
+                ]
+            }
+        })
+        for i in 0u64..n {
+            let p20 = packed_pairs[i]
+            out_rows[i] = [
+                p20[0u64], p20[1u64], p20[2u64], p20[3u64], p20[4u64], p20[5u64], p20[6u64], p20[7u64],
+                p20[8u64], p20[9u64], p20[10u64], p20[11u64], p20[12u64], p20[13u64], p20[14u64], p20[15u64],
+            ]
+            out_extras[i] = [p20[16u64], p20[17u64], p20[18u64], p20[19u64]]
+        }
+        return n
+    }
+
+    let k: u64 = 0u64
+    for ei in 0u64..ec {
+        let e = p.emitters[ei]
+        let scale_slot = (e.flags >> 8u32) & 255u32
+        for j in 0u32..s.emitters[ei].live {
+            if k == n { return k }
+            let a = s.particles[ring_slot(e, s.heads[ei], j)]
+            let ix = handle_index(a.handle)
+            let inst = s.instances[ix]
+            let paused = (inst.paused & 1u32) << 28u32
+            let ix32 = ix.to_u32()
+            let flags = paused | inst.quality.render_flags(e) | (a.flags & PFLAG_BREAK)
+                | ((ei.to_u32() & 15u32) << 16u32) | ((ix32 & 15u32) << 24u32) | (((ix32 >> 4u32) & 15u32) << 20u32)
+            let (pos, prev) = if scale_slot != 0u32 {
+                projected_endpoints(inst, a, s.tick, inst.factor(scale_slot))
+            } else {
+                (a.body.position, a.body.previous)
+            }
+            let col = inst.quality.tint(e, a.body.age, a.body.life, a.tint)
+            out_rows[k] = [
+                std.f32.to_bits(pos[0u64]), std.f32.to_bits(pos[1u64]), std.f32.to_bits(pos[2u64]), std.f32.to_bits(a.body.age),
+                std.f32.to_bits(a.body.velocity[0u64]), std.f32.to_bits(a.body.velocity[1u64]), std.f32.to_bits(a.body.velocity[2u64]), std.f32.to_bits(a.body.life),
+                std.f32.to_bits(col[0u64]), std.f32.to_bits(col[1u64]), std.f32.to_bits(col[2u64]), std.f32.to_bits(col[3u64]),
+                std.f32.to_bits(a.width), std.f32.to_bits(a.stretch), flags, a.id,
+            ]
+            let ep = if paused == 0u32 { prev } else { pos }
+            out_extras[k] = [std.f32.to_bits(ep[0u64]), std.f32.to_bits(ep[1u64]), std.f32.to_bits(ep[2u64]), std.f32.to_bits(a.body.rotation)]
+            k += 1u64
+        }
+    }
+    k
+}
+
+pub fn EngineState.pack_display(s: EngineState, plan: Plan, mut out: Vec<[[f32; 4]; 17]>) -> u64 {
+    let cap = if s.instances.len() > 0u64 { s.instances.len() } else { 1u64 }
+    out.clear()
+    for _ in 0u64..cap { out.push([[0.0f32; 4]; 17]) }
+    let count: u64 = 0u64
+    for i in 0u64..s.instances.len() {
+        let v = s.instances[i]
+        if v.active() {
+            let row = [[0.0f32; 4]; 17]
+            let red = if v.quality.reduced() { 1.0f32 } else { 0.0f32 }
+            row[0u64] = [red, 1.0f32, 0.0f32, 0.0f32]
+            if (plan.flags & FLAG_VISUAL_GRID) != 0u32 {
+                row[0u64][2u64] = v.ticks.to_f32() * VFX_DT
+                row[0u64][3u64] = plan.visual_owner(v.effect).to_f32()
+            }
+            for k in 0u64..16u64 { row[k + 1u64] = v.params[k] }
+            out[i] = row
+            count = i + 1u64
+        }
+    }
+    out.truncate(count)
+    count
+}
+
+pub fn EngineState.pack_veils(s: EngineState, p: Plan, mut out: Vec<[f32; 24]>) -> u64 {
+    let n_inst = s.instances.len()
+    let cap = (if n_inst > 0u64 { n_inst } else { 1u64 }) * PLAN_EMITTERS
+    out.clear()
+    for _ in 0u64..cap { out.push([0.0f32; 24]) }
+    let used: u64 = 0u64
+    let ec = p.emitter_count.to_u64()
+    for ei in 0u64..ec {
+        let e = p.emitters[ei]
+        if e.shape != 1u32 || ((e.render & 0xf101u32) != 0x1101u32 && ((e.render >> 16u32) & 0xf101u32) != 0x1101u32)
+            || s.emitters[ei].live == 0u32
+        {
+            continue
+        }
+        let counts = Vec.filled<u32>(n_inst, 0u32)
+        let min_age = Vec.filled<f32>(n_inst, 3.4028234e38f32)
+        let max_age = Vec.filled<f32>(n_inst, 0.0f32)
+        let samp = Vec.filled<u64>(n_inst, 0u64)
+        for j in 0u32..s.emitters[ei].live {
+            let sl = ring_slot(e, s.heads[ei], j)
+            let a = s.particles[sl]
+            let ii = handle_index(a.handle)
+            counts[ii] += 1u32
+            if a.body.age > max_age[ii] { max_age[ii] = a.body.age }
+            if a.body.age < min_age[ii] { min_age[ii] = a.body.age; samp[ii] = sl }
+        }
+        for i in 0u64..n_inst {
+            let dst = ei + PLAN_EMITTERS * i
+            if counts[i] == 0u32 || dst >= out.len() { continue }
+            let a = s.particles[samp[i]]
+            let v = s.instances[i]
+            if (v.quality.render_flags(e) & 0xf101u32) != 0x1101u32 { continue }
+            let rate = e.rate * v.factor(e.rate_param) * v.quality.rate(e)
+            if a.width <= 0.0f32 || rate <= 0.0f32 || a.tint[3u64] <= 0.0f32 || v.attachment_status != 0u32 { continue }
+            let accel = [0.0f32; 3]
+            let ground: f32 = -1_000_000.0f32
+            for mi in 0u64..e.module_count.to_u64() {
+                let m = e.modules[mi]
+                if m.op == OP_GRAVITY {
+                    accel = v3_add(accel, v3_scale(v3_xyz(m.a), v.factor(m.param)))
+                } else if m.op == OP_INSTANCE_GRAVITY {
+                    accel = v3_add(accel, v3_scale(v.current.acceleration(v3_xyz(m.a)), v.factor(m.param)))
+                } else if m.op == OP_COLLIDE {
+                    if (m.mode & COLL_WATER) != 0u32 {
+                        let sf = v.surface
+                        if v.has_surface != 0u32 && sf.wet != 0u32 && sf.tick <= s.tick && s.tick - sf.tick <= 1u32 {
+                            let gy = sf.point[1u64] + sf.velocity[1u64] * (s.tick - sf.tick).to_f32() * VFX_DT
+                            if gy > ground { ground = gy }
+                        }
+                    } else if (m.mode & (COLL_TERRAIN | COLL_SCENE | COLL_SDF)) == 0u32 {
+                        let gy = m.a[0u64] + s.frame[1u64]
+                        if gy > ground { ground = gy }
+                    }
+                }
+            }
+            let sv = shape_scale(e, v)
+            let local_a = e.a
+            let local_b = e.b
+            if sv != 1.0f32 {
+                let c = v3_scale(v3_add(e.a, e.b), 0.5f32)
+                local_a = v3_add(c, v3_scale(v3_sub(e.a, c), sv))
+                local_b = v3_add(c, v3_scale(v3_sub(e.b, c), sv))
+            }
+            let st_pt = v.current.point(local_a)
+            let en_pt = v.current.point(local_b)
+            let init_v = v.current.vector(e.velocity)
+            if e.inherit != 0.0f32 && (e.teleport == 0.0f32 || v.speed * VFX_DT <= e.teleport || (e.flags & EFLAG_BRIDGE) != 0u32) {
+                init_v = v3_add(init_v, v3_scale(v.movement(), 60.0f32 * e.inherit))
+            }
+            out[dst] = [
+                st_pt[0u64], st_pt[1u64], st_pt[2u64], rate,
+                en_pt[0u64], en_pt[1u64], en_pt[2u64], v.ticks.to_f32() * VFX_DT,
+                init_v[0u64], init_v[1u64], init_v[2u64], e.life,
+                accel[0u64], accel[1u64], accel[2u64], ground,
+                a.tint[0u64], a.tint[1u64], a.tint[2u64], a.tint[3u64],
+                counts[i].to_f32(), min_age[i], max_age[i], if v.paused == 0u32 { a.width } else { -a.width },
+            ]
+            if dst + 1u64 > used { used = dst + 1u64 }
+        }
+    }
+    out.truncate(used)
+    used
+}
+
+/// Shift every world-space coordinate in `EngineState` by `delta` metres.
+@deterministic
+pub fn EngineState.shift(mut s: EngineState, delta: [f32; 3]) {
+    s.frame = v3_add(s.frame, delta)
+    for i in 0u64..s.instances.len() {
+        let v = s.instances[i]
+        v.previous.position = v3_add(v.previous.position, delta)
+        v.current.position = v3_add(v.current.position, delta)
+        if v.owner == 0u32 { v.offset = v3_add(v.offset, delta) }
+        if v.has_surface != 0u32 { v.surface.point = v3_add(v.surface.point, delta) }
+        s.instances[i] = v
+    }
+    for i in 0u64..PLAN_EMITTERS {
+        let st = s.emitters[i]
+        if st.max_life != 0.0f32 {
+            st.bounds_min = v3_add(st.bounds_min, delta)
+            st.bounds_max = v3_add(st.bounds_max, delta)
+        }
+        if st.last_contact_tick != 0u32 { st.last_contact = v3_add(st.last_contact, delta) }
+        if st.last_child_tick != 0u32 { st.last_child = v3_add(st.last_child, delta) }
+        s.emitters[i] = st
+    }
+    for i in 0u64..s.pending0.len() { s.pending0[i].point = v3_add(s.pending0[i].point, delta) }
+    for i in 0u64..s.pending1.len() { s.pending1[i].point = v3_add(s.pending1[i].point, delta) }
+    let dx4 = std.simd.f32x4.splat(delta[0u64])
+    let dy4 = std.simd.f32x4.splat(delta[1u64])
+    let dz4 = std.simd.f32x4.splat(delta[2u64])
+    let plen = s.particles.len()
+    let pi: u64 = 0u64
+    while pi + 4u64 <= plen {
+        let px = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].body.position[0u64], s.particles[pi + 1u64].body.position[0u64], s.particles[pi + 2u64].body.position[0u64], s.particles[pi + 3u64].body.position[0u64]]) + dx4)
+        let py = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].body.position[1u64], s.particles[pi + 1u64].body.position[1u64], s.particles[pi + 2u64].body.position[1u64], s.particles[pi + 3u64].body.position[1u64]]) + dy4)
+        let pz = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].body.position[2u64], s.particles[pi + 1u64].body.position[2u64], s.particles[pi + 2u64].body.position[2u64], s.particles[pi + 3u64].body.position[2u64]]) + dz4)
+        let qx = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].body.previous[0u64], s.particles[pi + 1u64].body.previous[0u64], s.particles[pi + 2u64].body.previous[0u64], s.particles[pi + 3u64].body.previous[0u64]]) + dx4)
+        let qy = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].body.previous[1u64], s.particles[pi + 1u64].body.previous[1u64], s.particles[pi + 2u64].body.previous[1u64], s.particles[pi + 3u64].body.previous[1u64]]) + dy4)
+        let qz = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].body.previous[2u64], s.particles[pi + 1u64].body.previous[2u64], s.particles[pi + 2u64].body.previous[2u64], s.particles[pi + 3u64].body.previous[2u64]]) + dz4)
+        let ox = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].origin[0u64], s.particles[pi + 1u64].origin[0u64], s.particles[pi + 2u64].origin[0u64], s.particles[pi + 3u64].origin[0u64]]) + dx4)
+        let oy = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].origin[1u64], s.particles[pi + 1u64].origin[1u64], s.particles[pi + 2u64].origin[1u64], s.particles[pi + 3u64].origin[1u64]]) + dy4)
+        let oz = std.simd.f32x4.to_array(std.simd.f32x4.from_array([s.particles[pi].origin[2u64], s.particles[pi + 1u64].origin[2u64], s.particles[pi + 2u64].origin[2u64], s.particles[pi + 3u64].origin[2u64]]) + dz4)
+        for lane in 0u64..4u64 {
+            s.particles[pi + lane].body.position = [px[lane], py[lane], pz[lane]]
+            s.particles[pi + lane].body.previous = [qx[lane], qy[lane], qz[lane]]
+            s.particles[pi + lane].origin = [ox[lane], oy[lane], oz[lane]]
+        }
+        pi += 4u64
+    }
+    while pi < plen {
+        let a = s.particles[pi]
+        a.body.position = v3_add(a.body.position, delta)
+        a.body.previous = v3_add(a.body.previous, delta)
+        a.origin = v3_add(a.origin, delta)
+        s.particles[pi] = a
+        pi += 1u64
+    }
+}
+
+// ============================================================================
+// Canonical Binary Snapshot / Restore (`engine/snapshot.rs` — Byte-for-Byte!)
+// ============================================================================
+
+priv fn push_f32_3(mut out: Vec<u8>, a: [f32; 3]) {
+    push_f32_le(mut out, a[0u64]); push_f32_le(mut out, a[1u64]); push_f32_le(mut out, a[2u64])
+}
+priv fn push_f32_4(mut out: Vec<u8>, a: [f32; 4]) {
+    push_f32_le(mut out, a[0u64]); push_f32_le(mut out, a[1u64]); push_f32_le(mut out, a[2u64]); push_f32_le(mut out, a[3u64])
+}
+priv fn read_f32_3(bytes: [u8], mut off: u64) -> [f32; 3] fails { VfxError } {
+    [read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?]
+}
+priv fn read_f32_4(bytes: [u8], mut off: u64) -> [f32; 4] fails { VfxError } {
+    [read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?, read_f32_le(bytes, mut off)?]
+}
+
+priv fn push_anchor(mut out: Vec<u8>, a: Anchor) {
+    push_f32_3(mut out, a.position)
+    push_f32_3(mut out, a.axes[0u64]); push_f32_3(mut out, a.axes[1u64]); push_f32_3(mut out, a.axes[2u64])
+}
+priv fn read_anchor(bytes: [u8], mut off: u64) -> Anchor fails { VfxError } {
+    Anchor {
+        position: read_f32_3(bytes, mut off)?,
+        axes: [read_f32_3(bytes, mut off)?, read_f32_3(bytes, mut off)?, read_f32_3(bytes, mut off)?],
+    }
+}
+
+priv fn push_instance(mut out: Vec<u8>, i: Instance) {
+    push_u32_le(mut out, i.handle); push_u32_le(mut out, i.effect); push_u32_le(mut out, i.request)
+    push_u32_le(mut out, i.seed); push_u32_le(mut out, i.owner); push_u32_le(mut out, i.phase)
+    push_u32_le(mut out, i.paused); push_u32_le(mut out, i.ticks); push_u32_le(mut out, i.live); push_u32_le(mut out, i.pending)
+    push_anchor(mut out, i.previous); push_anchor(mut out, i.current)
+    push_f32_3(mut out, i.offset); push_f32_le(mut out, i.speed); push_f32_le(mut out, i.distance)
+    push_u32_le(mut out, i.attachment_status)
+    push_u32_le(mut out, i.socket.part); push_u32_le(mut out, i.socket.asset); push_u32_le(mut out, i.socket.node)
+    for k in 0u64..8u64 { push_u32_le(mut out, i.socket.mesh_id[k]) }
+    push_u32_le(mut out, i.surface.tick); push_u32_le(mut out, i.surface.wet)
+    push_f32_3(mut out, i.surface.point); push_f32_3(mut out, i.surface.normal); push_f32_3(mut out, i.surface.velocity)
+    push_u32_le(mut out, i.attachment_tick)
+    for k in 0u64..4u64 { push_u32_le(mut out, i.skin.nodes[k]) }
+    push_f32_4(mut out, i.skin.weights)
+    for m in 0u64..4u64 { for k in 0u64..16u64 { push_f32_le(mut out, i.skin.inverse_bind[m][k]) } }
+    push_u32_le(mut out, i.quality.configured); push_u32_le(mut out, i.quality.tier)
+    push_f32_le(mut out, i.quality.multiplier); push_f32_le(mut out, i.quality.score)
+    push_u32_le(mut out, i.quality.denied); push_u32_le(mut out, i.quality.changes)
+    for k in 0u64..16u64 { push_f32_4(mut out, i.params[k]) }
+    for k in 0u64..16u64 { push_f32_4(mut out, i.targets[k]) }
+    push_u32_le(mut out, i.fade_total); push_u32_le(mut out, i.fade_left)
+    push_u32_le(mut out, i.reset); push_u32_le(mut out, i.has_surface)
+    for k in 0u64..PLAN_EMITTERS {
+        let sc = i.schedule[k]
+        push_f32_le(mut out, sc.rate); push_f32_le(mut out, sc.distance)
+        push_u32_le(mut out, sc.ordinal); push_u32_le(mut out, sc.burst)
+        push_u32_le(mut out, sc.trail_break); push_f32_le(mut out, sc.quality_credit)
+    }
+}
+
+priv fn read_instance(bytes: [u8], mut off: u64) -> Instance fails { VfxError } {
+    let i = Instance.default()
+    i.handle = read_u32_le(bytes, mut off)?; i.effect = read_u32_le(bytes, mut off)?
+    i.request = read_u32_le(bytes, mut off)?; i.seed = read_u32_le(bytes, mut off)?
+    i.owner = read_u32_le(bytes, mut off)?; i.phase = read_u32_le(bytes, mut off)?
+    i.paused = read_u32_le(bytes, mut off)?; i.ticks = read_u32_le(bytes, mut off)?
+    i.live = read_u32_le(bytes, mut off)?; i.pending = read_u32_le(bytes, mut off)?
+    i.previous = read_anchor(bytes, mut off)?; i.current = read_anchor(bytes, mut off)?
+    i.offset = read_f32_3(bytes, mut off)?; i.speed = read_f32_le(bytes, mut off)?
+    i.distance = read_f32_le(bytes, mut off)?; i.attachment_status = read_u32_le(bytes, mut off)?
+    i.socket.part = read_u32_le(bytes, mut off)?; i.socket.asset = read_u32_le(bytes, mut off)?
+    i.socket.node = read_u32_le(bytes, mut off)?
+    for k in 0u64..8u64 { i.socket.mesh_id[k] = read_u32_le(bytes, mut off)? }
+    i.surface.tick = read_u32_le(bytes, mut off)?; i.surface.wet = read_u32_le(bytes, mut off)?
+    i.surface.point = read_f32_3(bytes, mut off)?; i.surface.normal = read_f32_3(bytes, mut off)?
+    i.surface.velocity = read_f32_3(bytes, mut off)?; i.attachment_tick = read_u32_le(bytes, mut off)?
+    for k in 0u64..4u64 { i.skin.nodes[k] = read_u32_le(bytes, mut off)? }
+    i.skin.weights = read_f32_4(bytes, mut off)?
+    for m in 0u64..4u64 { for k in 0u64..16u64 { i.skin.inverse_bind[m][k] = read_f32_le(bytes, mut off)? } }
+    i.quality.configured = read_u32_le(bytes, mut off)?; i.quality.tier = read_u32_le(bytes, mut off)?
+    i.quality.multiplier = read_f32_le(bytes, mut off)?; i.quality.score = read_f32_le(bytes, mut off)?
+    i.quality.denied = read_u32_le(bytes, mut off)?; i.quality.changes = read_u32_le(bytes, mut off)?
+    for k in 0u64..16u64 { i.params[k] = read_f32_4(bytes, mut off)? }
+    for k in 0u64..16u64 { i.targets[k] = read_f32_4(bytes, mut off)? }
+    i.fade_total = read_u32_le(bytes, mut off)?; i.fade_left = read_u32_le(bytes, mut off)?
+    i.reset = read_u32_le(bytes, mut off)?; i.has_surface = read_u32_le(bytes, mut off)?
+    for k in 0u64..PLAN_EMITTERS {
+        i.schedule[k] = Schedule {
+            rate: read_f32_le(bytes, mut off)?, distance: read_f32_le(bytes, mut off)?,
+            ordinal: read_u32_le(bytes, mut off)?, burst: read_u32_le(bytes, mut off)?,
+            trail_break: read_u32_le(bytes, mut off)?, quality_credit: read_f32_le(bytes, mut off)?,
+        }
+    }
+    i
+}
+
+priv fn push_stats(mut out: Vec<u8>, st: EmitterStats) {
+    push_u32_le(mut out, st.requested); push_u32_le(mut out, st.admitted); push_u32_le(mut out, st.dropped)
+    push_u32_le(mut out, st.queue_dropped); push_u32_le(mut out, st.deaths); push_u32_le(mut out, st.contacts)
+    push_u32_le(mut out, st.first_contacts); push_u32_le(mut out, st.child_births); push_u32_le(mut out, st.live)
+    push_u32_le(mut out, st.peak); push_f32_3(mut out, st.bounds_min); push_f32_3(mut out, st.bounds_max)
+    push_f32_le(mut out, st.min_life); push_f32_le(mut out, st.max_life); push_f32_le(mut out, st.opacity)
+    push_f32_le(mut out, st.rise); push_f32_le(mut out, st.spread); push_f32_le(mut out, st.min_width)
+    push_f32_le(mut out, st.max_width); push_u32_le(mut out, st.recycled); push_u32_le(mut out, st.queued)
+    push_u32_le(mut out, st.delivered); push_u32_le(mut out, st.birth_limited); push_u32_le(mut out, st.quality_dropped)
+    push_u32_le(mut out, st.missing_attachments); push_u32_le(mut out, st.surface_misses); push_u32_le(mut out, st.field_misses)
+    push_u32_le(mut out, st.custom_errors); push_u32_le(mut out, st.invalid_particles); push_u32_le(mut out, st.zero_opacity)
+    push_u32_le(mut out, st.last_event_tick); push_u32_le(mut out, st.last_delivery_tick); push_u32_le(mut out, st.last_parent)
+    push_f32_3(mut out, st.last_contact); push_f32_3(mut out, st.last_normal); push_f32_3(mut out, st.last_child)
+    push_u32_le(mut out, st.last_contact_tick); push_u32_le(mut out, st.last_child_tick)
+}
+
+priv fn read_stats(bytes: [u8], mut off: u64) -> EmitterStats fails { VfxError } {
+    EmitterStats {
+        requested: read_u32_le(bytes, mut off)?, admitted: read_u32_le(bytes, mut off)?,
+        dropped: read_u32_le(bytes, mut off)?, queue_dropped: read_u32_le(bytes, mut off)?,
+        deaths: read_u32_le(bytes, mut off)?, contacts: read_u32_le(bytes, mut off)?,
+        first_contacts: read_u32_le(bytes, mut off)?, child_births: read_u32_le(bytes, mut off)?,
+        live: read_u32_le(bytes, mut off)?, peak: read_u32_le(bytes, mut off)?,
+        bounds_min: read_f32_3(bytes, mut off)?, bounds_max: read_f32_3(bytes, mut off)?,
+        min_life: read_f32_le(bytes, mut off)?, max_life: read_f32_le(bytes, mut off)?,
+        opacity: read_f32_le(bytes, mut off)?, rise: read_f32_le(bytes, mut off)?,
+        spread: read_f32_le(bytes, mut off)?, min_width: read_f32_le(bytes, mut off)?,
+        max_width: read_f32_le(bytes, mut off)?, recycled: read_u32_le(bytes, mut off)?,
+        queued: read_u32_le(bytes, mut off)?, delivered: read_u32_le(bytes, mut off)?,
+        birth_limited: read_u32_le(bytes, mut off)?, quality_dropped: read_u32_le(bytes, mut off)?,
+        missing_attachments: read_u32_le(bytes, mut off)?, surface_misses: read_u32_le(bytes, mut off)?,
+        field_misses: read_u32_le(bytes, mut off)?, custom_errors: read_u32_le(bytes, mut off)?,
+        invalid_particles: read_u32_le(bytes, mut off)?, zero_opacity: read_u32_le(bytes, mut off)?,
+        last_event_tick: read_u32_le(bytes, mut off)?, last_delivery_tick: read_u32_le(bytes, mut off)?,
+        last_parent: read_u32_le(bytes, mut off)?, last_contact: read_f32_3(bytes, mut off)?,
+        last_normal: read_f32_3(bytes, mut off)?, last_child: read_f32_3(bytes, mut off)?,
+        last_contact_tick: read_u32_le(bytes, mut off)?, last_child_tick: read_u32_le(bytes, mut off)?,
+    }
+}
+
+priv fn push_particle(mut out: Vec<u8>, p: Particle) {
+    push_f32_3(mut out, p.body.position); push_f32_3(mut out, p.body.previous); push_f32_3(mut out, p.body.velocity)
+    push_f32_le(mut out, p.body.age); push_f32_le(mut out, p.body.life); push_f32_le(mut out, p.body.size)
+    push_f32_le(mut out, p.body.rotation); push_f32_4(mut out, p.body.tint); push_f32_4(mut out, p.body.attrs)
+    push_f32_3(mut out, p.origin); push_f32_4(mut out, p.tint)
+    push_f32_le(mut out, p.width); push_f32_le(mut out, p.stretch)
+    push_u32_le(mut out, p.handle); push_u32_le(mut out, p.flags); push_u32_le(mut out, p.light_status)
+    push_u32_le(mut out, p.ticks); push_u32_le(mut out, p.born); push_u32_le(mut out, p.ordinal)
+    push_u32_le(mut out, p.id); push_u32_le(mut out, p.parent); push_u32_le(mut out, p.parent_emitter)
+}
+
+priv fn read_particle(bytes: [u8], mut off: u64) -> Particle fails { VfxError } {
+    Particle {
+        body: VirParticle {
+            position: read_f32_3(bytes, mut off)?, previous: read_f32_3(bytes, mut off)?,
+            velocity: read_f32_3(bytes, mut off)?, age: read_f32_le(bytes, mut off)?,
+            life: read_f32_le(bytes, mut off)?, size: read_f32_le(bytes, mut off)?,
+            rotation: read_f32_le(bytes, mut off)?, tint: read_f32_4(bytes, mut off)?,
+            attrs: read_f32_4(bytes, mut off)?,
+        },
+        origin: read_f32_3(bytes, mut off)?, tint: read_f32_4(bytes, mut off)?,
+        width: read_f32_le(bytes, mut off)?, stretch: read_f32_le(bytes, mut off)?,
+        handle: read_u32_le(bytes, mut off)?, flags: read_u32_le(bytes, mut off)?,
+        light_status: read_u32_le(bytes, mut off)?, ticks: read_u32_le(bytes, mut off)?,
+        born: read_u32_le(bytes, mut off)?, ordinal: read_u32_le(bytes, mut off)?,
+        id: read_u32_le(bytes, mut off)?, parent: read_u32_le(bytes, mut off)?,
+        parent_emitter: read_u32_le(bytes, mut off)?,
+    }
+}
+
+pub fn EngineState.encode_canonical(s: EngineState, plan: Plan, mut out: Vec<u8>) {
+    push_u32_le(mut out, s.tick); push_u32_le(mut out, s.fault); push_u32_le(mut out, s.started)
+    push_u32_le(mut out, s.generation); push_u32_le(mut out, s.serial)
+    push_u32_le(mut out, s.budget); push_u32_le(mut out, s.lookup_budget); push_u32_le(mut out, s.next_receipt)
+
+    push_u32_le(mut out, s.receipts.len().to_u32())
+    let rcnt: u32 = 0u32
+    for i in 0u64..s.receipts.len() {
+        if s.receipts[i].status != 0u32 || s.receipts[i].id != 0u32 { rcnt += 1u32 }
+    }
+    push_u32_le(mut out, rcnt)
+    for i in 0u64..s.receipts.len() {
+        let r = s.receipts[i]
+        if r.status != 0u32 || r.id != 0u32 {
+            push_u32_le(mut out, i.to_u32())
+            push_u32_le(mut out, r.id); push_u32_le(mut out, r.handle); push_u32_le(mut out, r.kind)
+            push_u32_le(mut out, r.status); push_u32_le(mut out, r.emitter); push_u32_le(mut out, r.requested)
+            push_u32_le(mut out, r.admitted); push_u32_le(mut out, r.dropped)
+            push_u32_le(mut out, r.applied_tick); push_u32_le(mut out, r.offset)
+        }
+    }
+
+    let icnt: u32 = 0u32
+    for i in 0u64..s.instances.len() { if s.instances[i].active() { icnt += 1u32 } }
+    push_u32_le(mut out, icnt)
+    for i in 0u64..s.instances.len() {
+        if s.instances[i].active() {
+            push_u32_le(mut out, i.to_u32())
+            push_instance(mut out, s.instances[i])
+        }
+    }
+
+    let ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    push_u32_le(mut out, ec.to_u32())
+    for ei in 0u64..ec {
+        push_stats(mut out, s.emitters[ei])
+        push_u32_le(mut out, s.heads[ei])
+        push_u32_le(mut out, s.scene_casts[ei][0u64])
+        push_u32_le(mut out, s.scene_casts[ei][1u64])
+    }
+
+    let side = s.side & 1u32
+    let q_slice = if side == 0u32 { s.pending0.view_of() } else { s.pending1.view_of() }
+    push_u32_le(mut out, side)
+    push_u32_le(mut out, q_slice.len().to_u32())
+    for i in 0u64..q_slice.len() {
+        let ev = q_slice[i]
+        push_u32_le(mut out, ev.handle); push_u32_le(mut out, ev.target); push_u32_le(mut out, ev.count)
+        push_u32_le(mut out, ev.tick); push_u32_le(mut out, ev.parent); push_u32_le(mut out, ev.parent_emitter)
+        push_u32_le(mut out, ev.event); push_u32_le(mut out, ev.ordinal)
+        push_f32_3(mut out, ev.point); push_f32_3(mut out, ev.normal); push_f32_3(mut out, ev.velocity)
+        push_f32_4(mut out, ev.tint); push_f32_4(mut out, ev.attrs)
+        push_f32_le(mut out, ev.inherit); push_u32_le(mut out, ev.flags)
+    }
+
+    for ei in 0u64..ec {
+        let e = plan.emitters[ei]
+        let live = if s.emitters[ei].live < e.capacity { s.emitters[ei].live } else { e.capacity }
+        push_u32_le(mut out, live)
+        for j in 0u32..live {
+            push_particle(mut out, s.particles[ring_slot(e, s.heads[ei], j)])
+        }
+    }
+    if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 {
+        push_f32_3(mut out, s.frame)
+    }
+}
+
+pub fn EngineState.decode_canonical(plan: Plan, bytes: [u8], mut off: u64) -> EngineState fails { VfxError } {
+    let s = EngineState.empty()
+    s.ensure_slots(plan.total_slots().to_u64())
+    s.tick = read_u32_le(bytes, mut off)?; s.fault = read_u32_le(bytes, mut off)?
+    s.started = read_u32_le(bytes, mut off)?; s.generation = read_u32_le(bytes, mut off)?
+    s.serial = read_u32_le(bytes, mut off)?; s.budget = read_u32_le(bytes, mut off)?
+    s.lookup_budget = read_u32_le(bytes, mut off)?; s.next_receipt = read_u32_le(bytes, mut off)?
+
+    let rlen = read_u32_le(bytes, mut off)?.to_u64()
+    if rlen > ENGINE_MAX_REQUESTS { fail vfx_err("VFX snapshot receipt_len exceeds MAX_REQUESTS") }
+    let rmax = if rlen > ENGINE_REQUESTS { rlen } else { ENGINE_REQUESTS }
+    if s.next_receipt.to_u64() > rmax { fail vfx_err("VFX snapshot next_receipt out of range") }
+    for _ in 0u64..rlen { s.receipts.push(Receipt.default()) }
+    let rcnt = read_u32_le(bytes, mut off)?.to_u64()
+    if rcnt > rlen { fail vfx_err("VFX snapshot receipt_count exceeds receipt_len") }
+    for _ in 0u64..rcnt {
+        let idx = read_u32_le(bytes, mut off)?.to_u64()
+        if idx >= rlen { fail vfx_err("VFX snapshot receipt index out of range") }
+        s.receipts[idx] = Receipt {
+            id: read_u32_le(bytes, mut off)?, handle: read_u32_le(bytes, mut off)?,
+            kind: read_u32_le(bytes, mut off)?, status: read_u32_le(bytes, mut off)?,
+            emitter: read_u32_le(bytes, mut off)?, requested: read_u32_le(bytes, mut off)?,
+            admitted: read_u32_le(bytes, mut off)?, dropped: read_u32_le(bytes, mut off)?,
+            applied_tick: read_u32_le(bytes, mut off)?, offset: read_u32_le(bytes, mut off)?,
+        }
+    }
+
+    let icnt = read_u32_le(bytes, mut off)?.to_u64()
+    if icnt > ENGINE_INSTANCES { fail vfx_err("VFX snapshot instance count exceeds INSTANCES") }
+    for _ in 0u64..icnt {
+        let idx = read_u32_le(bytes, mut off)?.to_u64()
+        if idx >= ENGINE_INSTANCES { fail vfx_err("VFX snapshot instance index out of range") }
+        while s.instances.len() <= idx { s.instances.push(Instance.default()) }
+        s.instances[idx] = read_instance(bytes, mut off)?
+    }
+
+    let ec = read_u32_le(bytes, mut off)?.to_u64()
+    let expected_ec = if plan.emitter_count.to_u64() < PLAN_EMITTERS { plan.emitter_count.to_u64() } else { PLAN_EMITTERS }
+    if ec != expected_ec { fail vfx_err("VFX snapshot emitter count mismatch with active plan") }
+    for ei in 0u64..ec {
+        s.emitters[ei] = read_stats(bytes, mut off)?
+        s.heads[ei] = read_u32_le(bytes, mut off)?
+        s.scene_casts[ei] = [read_u32_le(bytes, mut off)?, read_u32_le(bytes, mut off)?]
+    }
+
+    let side = read_u32_le(bytes, mut off)?
+    let qcount = read_u32_le(bytes, mut off)?.to_u64()
+    if side > 1u32 || qcount > ENGINE_MAX_EVENT_GROUPS { fail vfx_err("VFX snapshot event queue header out of range") }
+    s.side = side
+    s.count = qcount.to_u32()
+    for _ in 0u64..qcount {
+        let ev = Pending {
+            handle: read_u32_le(bytes, mut off)?, target: read_u32_le(bytes, mut off)?,
+            count: read_u32_le(bytes, mut off)?, tick: read_u32_le(bytes, mut off)?,
+            parent: read_u32_le(bytes, mut off)?, parent_emitter: read_u32_le(bytes, mut off)?,
+            event: read_u32_le(bytes, mut off)?, ordinal: read_u32_le(bytes, mut off)?,
+            point: read_f32_3(bytes, mut off)?, normal: read_f32_3(bytes, mut off)?,
+            velocity: read_f32_3(bytes, mut off)?, tint: read_f32_4(bytes, mut off)?,
+            attrs: read_f32_4(bytes, mut off)?, inherit: read_f32_le(bytes, mut off)?,
+            flags: read_u32_le(bytes, mut off)?,
+        }
+        if side == 0u32 { s.pending0.push(ev) } else { s.pending1.push(ev) }
+    }
+
+    for ei in 0u64..ec {
+        let e = plan.emitters[ei]
+        let live = read_u32_le(bytes, mut off)?
+        if live > e.capacity || live != s.emitters[ei].live {
+            fail vfx_err("VFX snapshot particle live count mismatch")
+        }
+        if e.capacity > 0u32 && s.heads[ei] >= e.capacity {
+            fail vfx_err("VFX snapshot emitter ring head out of range")
+        }
+        for j in 0u32..live {
+            s.particles[ring_slot(e, s.heads[ei], j)] = read_particle(bytes, mut off)?
+        }
+    }
+    if off < bytes.len() { s.frame = read_f32_3(bytes, mut off)? }
+    s
+}

@@ -1,0 +1,50 @@
+// G12 Conformance Behavior Module `plate` (`tests/fixtures/echo.modules/plate.venom`, `caps: []`).
+// Batched pressure sensor for both switches: updates `Plate` pressure state, tints `Visual`
+// (cyan for echo copy, amber for player, slate idle), publishes `weight`, and cues `arrive`.
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let player = cs.bool_or("player", false) catch { _ => false }
+    let copy = cs.bool_or("copy", false) catch { _ => false }
+    let dirty = cs.bool_or("dirty", false) catch { _ => false }
+
+    let other_id = ci.str_or("otherId", "") catch { _ => "" }
+    let phase = ci.str_or("phase", "") catch { _ => "" }
+    if !other_id.is_empty() && !phase.is_empty() {
+        let down = phase != "end"
+        if other_id == "player" {
+            if player != down {
+                player = down
+                dirty = true
+            }
+        } else {
+            if copy != down {
+                copy = down
+                dirty = true
+            }
+        }
+    }
+
+    let tint = if copy { Vec3.new(0.14f32, 0.7f32, 1.0f32) }
+        else if player { Vec3.new(1.0f32, 0.59f32, 0.08f32) }
+        else { Vec3.new(0.3f32, 0.37f32, 0.45f32) }
+    let lit = player || copy
+    let emission = if lit { 1.15f32 } else { 0.1f32 }
+    let pitch = if copy { 1.5f32 } else { 1.0f32 }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"hooks\":[\"onTrigger\",\"onBatch\"],\"state\":{\"player\":${player},\"copy\":${copy},\"dirty\":false},")
+    out.push_str("\"emitted\":${dirty},\"Plate\":{\"player\":${player},\"copy\":${copy}},")
+    out.push_str("\"Visual\":{\"tint\":[${tint.x},${tint.y},${tint.z}],\"emission\":${emission}},")
+    out.push_str("\"sound\":")
+    if dirty && lit {
+        out.push_str("{\"cue\":\"arrive\",\"pitch\":${pitch}}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(125u8)
+    .Ok(out.into_str_lossy())
+}

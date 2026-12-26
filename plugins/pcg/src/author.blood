@@ -1,0 +1,481 @@
+/// Authoring plugin (`PcgAuthorPlugin: pe_plugin.AuthorPlugin`), `@component` schemas,
+/// and `@world_coord` + `@state` floating-origin anchor for `pe-pcg`.
+///
+/// Registers ALL 21 `geometry.*` commands (14 Read + 7 Edit/Stage, excluding
+/// `geometry.residency` which belongs to engine evidence), 6 `@component` JSON schemas,
+/// and full `pe_plugin.Grant` enforcement matching `plugins/pcg/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const PCG_PLUGIN_ID: str = "pcg"
+
+pub const EXPECTED_PCG_COMMANDS: [str; 21] = [
+    "geometry.compound",
+    "geometry.convex",
+    "geometry.ragdoll",
+    "geometry.collision",
+    "geometry.fit",
+    "geometry.scatter",
+    "geometry.instance",
+    "geometry.interior",
+    "geometry.pcg",
+    "geometry.layer",
+    "geometry.layers",
+    "geometry.query",
+    "geometry.sample",
+    "geometry.random",
+    "geometry.curve",
+    "geometry.sweep",
+    "geometry.polygon",
+    "geometry.mesh",
+    "geometry.generate",
+    "geometry.inspect",
+    "geometry.remove",
+]
+
+pub const PCG_PATCH_OPS: [str; 6] = [
+    "geometry.layer",
+    "geometry.generate",
+    "geometry.instance",
+    "geometry.pcg",
+    "geometry.interior",
+    "geometry.remove",
+]
+
+// ============================================================================
+// Floating-Origin Coordinate Safety (`@world_coord`) & Canonical State (`@state`)
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor & canonical binary state
+/// for PCG world placements, curve anchors, and region origins.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct PcgWorldAnchor {
+    pub origin: std.WorldPos
+    pub spawn_origins: Vec<std.WorldPos>
+    pub curve_anchors: Vec<std.WorldPos>
+    pub seed: u64
+    pub recipe_count: u32
+}
+
+pub fn PcgWorldAnchor.new(seed: u64) -> PcgWorldAnchor {
+    PcgWorldAnchor {
+        origin: std.WorldPos.zero()
+        spawn_origins: Vec.new<std.WorldPos>()
+        curve_anchors: Vec.new<std.WorldPos>()
+        seed
+        recipe_count: 0u32
+    }
+}
+
+/// Compiler-checked floating-origin rebase via `std.WorldCoord.shift_frame`.
+@deterministic
+pub fn PcgWorldAnchor.rebase(mut anchor: PcgWorldAnchor, delta: std.WorldPos) {
+    std.WorldCoord.shift_frame(mut anchor, delta)
+}
+
+// ============================================================================
+// `@component` Canonical JSON Schemas
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct PcgGraphMeta {
+    pub origin: std.WorldPos
+    pub seed: u64
+    pub node_count: u32
+    pub sink_count: u32
+    pub max_instances: u32
+}
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct PcgScatterMeta {
+    pub origin: std.WorldPos
+    pub seed: u64
+    pub requested: u32
+    pub spacing_m: f32
+    pub max_slope_deg: f32
+    pub align_normal: bool
+}
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct PcgInteriorMeta {
+    pub origin: std.WorldPos
+    pub storeys: u32
+    pub storey_height_m: f32
+    pub wall_thickness_m: f32
+    pub slab_thickness_m: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct PcgTerrainStackMeta {
+    pub layer_count: u32
+    pub active_layers: u32
+    pub orphan_count: u32
+    pub total_ops: u32
+}
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct PcgCollisionFitMeta {
+    pub anchor: std.WorldPos
+    pub shape_count: u32
+    pub max_hulls: u32
+    pub tolerance_m: f32
+    pub static_root: bool
+}
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct PcgRecipeMeta {
+    pub anchor: std.WorldPos
+    pub lod: u32
+    pub has_collision: bool
+    pub collision_lod: u32
+    pub conform_terrain: bool
+}
+
+// ============================================================================
+// PcgAuthorPlugin (`pe_plugin.AuthorPlugin`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PcgAuthorPlugin {}
+
+pub fn PcgAuthorPlugin.new() -> PcgAuthorPlugin { PcgAuthorPlugin {} }
+
+/// Verbatim 21 `geometry.*` command definitions matching `plugins/pcg/src/author.rs`.
+pub fn pcg_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(21u64)
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.compound"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Validate each {shape,mass?,centerOfMass?} for one body containing 1–256 convex, cylinder or cone parts in a common frame. Inspect contact tolerance, part ranges, volumes, centroids, mass shares and aggregate inertia. Touching is allowed. Intersecting interiors fail."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.convex"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Validate each {shape, mass?, centerOfMass?} for a solid convex, cylinder or cone Body. Read volume, centroid, tensor and principal frames at the selected pivot (default local origin) and centroid. A convex shape uses 4–64 local vertices and a closed outward-wound triangulation of at most 124 triangles. Default mass 1 kg."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.ragdoll"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Assemble a ragdoll from each {bones, local?, options?, actor?}. Bones are {name, parent?, translation, rotation?} rest poses in model metres, or parent-relative with local true. Read parts with a capsule Body, model-space pose and bone offset, and joints with anatomical limits for game.play.physics.joints. Options set prefix, mass, regions, forward, layer, mask, group, friction and damping. With actor, a link for game.play.physics.ragdolls lets that actor's animation.ragdoll (and optional Ragdoll component) switch into active/powered motor-driven bodies with partial-body weights and deterministic impactTrigger thresholds."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.collision"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array buffers?:boolean slice?:object limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Fit collision shapes to a Visual, asset, entity or indexed mesh. Select settings.kind box, capsule, sphere, convex (a filled solid), compound (one decomposed solid), hull, decompose or mesh. Inspect poses, sampled gap, volume and query cost. Use buffers or slice {shape} for collision vertices."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.fit"
+        domain: "geometry"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id recipe?:object restoreRemoved?:boolean"
+        result: "revision details:object"
+        summary: "Cook a geometry.collision item as Body roots. Use settings.kind convex or compound for a moving solid. Default roots are static. Supply recipe with one source, settings, optional body and tags. Authored source and attribution remain available for regeneration."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.scatter"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array slice?:object limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Preview seeded scatter in XZ bounds. Constrain spacing, slope, grade, water, terrain paths, polygon regions, body clearance or collision masks. Use slice {offset,limit} to read accepted placements."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.instance"
+        domain: "geometry"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id recipe?:object restoreRemoved?:boolean"
+        result: "revision details:object"
+        summary: "Instance a Visual or prefab along a path, in seeded scatter or at explicit world transforms. Use an optional Body, stable numbered slots and preserved overrides."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.interior"
+        domain: "geometry"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id prefab? blueprint?:object recipe?:object instantiate?:object"
+        result: "revision details:object"
+        summary: "Generate a 1:1 walkable multi-storey 3D interior (floors with stairwell cutouts, walls with doorway and window cutouts, connected walkable staircases, static colliders and fixtures) packaged as a reusable nested Scene Graph prefab."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.pcg"
+        domain: "geometry"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id recipe?:object restoreRemoved?:boolean"
+        result: "revision details:object"
+        summary: "Run a flat declarative deterministic PCG graph (sample -> filter -> transform / merge -> spawnPrefab) emitting flat or nested Scene Graph prefab instances with 3-way override preservation and tombstones."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.layer"
+        domain: "geometry"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id action? input?:object enabled?:boolean index?:integer dependsOn?:array"
+        result: "revision details:object"
+        summary: "Set, reorder, disable, override or remove a terrain layer. Use input {type:brush|path|curvePath,value}, zero-based index, enabled and dependsOn. Action is set, remove, override or clearOverride. Rebuild only affected dependent geometry."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.layers"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? id? source?:boolean limit?:integer cursor?"
+        result: "revision rows:array orphans:array total:integer"
+        summary: "Inspect active terrain layers, inputs, dependencies, bounds, operation counts, overrides and detached records. Use source to include authored data."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.query"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level? items:array limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Search authored world space. Items accept type ray, sweep, overlap (Body shapes), nearest with origin and maxDistance, or region with XYZ bounds or XZ polygon regions. Origin queries support tags, layers, sensors, bodiesOnly and limit. The result includes visited nodes and candidate counts."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.sample"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level? items:array limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Sample terrain height, slope, normal, path, sand, surface, water depth, navigation clearance and optional overhead Body hit. Each item accepts points [[x,z],...], radius, tick, overhead and filter."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.random"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Draw reproducible uniform, integer, normal, weighted or spatial noise values. Each item has state {seed,stream?,cursor?}, count and distribution {type,...}. Pass next as state to resume. Noise consumes no words."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.curve"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Evaluate Bezier, Catmull–Rom or linear curves in bulk. Each item has curve {kind,points,closed?,widths?,twist?,elevation?,conform?} and optional sampling {segments|distances|parameters|fractions}. Get length, positions, tangents, roll frames and camera quaternions."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.sweep"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array buffers?:boolean slice?:object limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Sweep a custom [x,y] profile over a curve. Items accept curve, profile, segments, lods, closedProfile, caps, uvMeters and start/end metres. Inspect mouths and levels. Use buffers or a paged slice {level,vertexOffset,triangleOffset,limit}."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.polygon"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array buffers?:boolean slice?:object limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Planar XZ polygons with holes. Input regions [{outer,holes?}]. Choose op union, intersect, subtract, xor with other, clip with bounds, clipPath with path, split with line or path, offset with signed distance, or triangulate for a mesh."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.mesh"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? items:array buffers?:boolean slice?:object limit?:integer cursor?"
+        result: "revision rows:array total:integer"
+        summary: "Build or transform indexed triangle meshes, generate normals and UVs, bend repeated meshes along curves or connect junction mouths. Per item choose mesh, sweep, repeat, polygon or junction, with optional transform."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.generate"
+        domain: "geometry"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id recipe?:object restoreRemoved?:boolean"
+        result: "revision details:object"
+        summary: "Create or regenerate a stable Visual mesh with optional static collision. Recipe accepts one of sweep, repeat, junction, mesh plus appearance, transform, tags, lod, collision and collisionLod. Preserve local overrides and suppressed outputs."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.inspect"
+        domain: "geometry"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? id source?:boolean"
+        result: "revision info:object overrides:array"
+        summary: "Inspect generated mesh bounds, costs, LOD digests, local changes, suppressed outputs and optional source recipe."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "geometry.remove"
+        domain: "geometry"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id"
+        result: "revision details:object"
+        summary: "Remove a geometry recipe and its unchanged output, preserving and reporting hand-edited orphans."
+    })
+    out
+}
+
+pub fn PcgAuthorPlugin.patch_op_value(
+    _p: PcgAuthorPlugin,
+    op: str,
+    step: std.json.Value,
+    mut project: PcgProject,
+) -> Option<std.json.Value> fails { PcgError } {
+    for i in 0u64..6u64 {
+        if PCG_PATCH_OPS[i] == op {
+            return .Some(edit_op(mut project, op, step)?)
+        }
+    }
+    .None
+}
+
+pub fn PcgAuthorPlugin.before_terrain_edit(
+    _p: PcgAuthorPlugin,
+    project: PcgProject,
+    op: str,
+    step: std.json.Value,
+) -> Option<std.json.Value> {
+    terrain_before(project, op, step)
+}
+
+pub fn PcgAuthorPlugin.after_terrain_edit(
+    _p: PcgAuthorPlugin,
+    mut project: PcgProject,
+    op: str,
+    step: std.json.Value,
+    before: std.json.Value,
+) -> std.json.Value fails { PcgError } {
+    terrain_after(mut project, op, step, before)?
+}
+
+pub fn PcgAuthorPlugin.stale_collision_fits(_p: PcgAuthorPlugin, project: PcgProject) -> std.json.Value {
+    stale_fits(project)
+}
+
+pub fn PcgAuthorPlugin.enrich_example(_p: PcgAuthorPlugin, name: str, ex: std.json.Value) -> std.json.Value {
+    if str_starts_with(name, "geometry.") && name != "geometry.residency" {
+        return example_apply(name, ex)
+    }
+    jclone(ex)
+}
+
+priv fn is_edit_cmd(cmd: str) -> bool {
+    cmd == "geometry.fit" || cmd == "geometry.layer" || cmd == "geometry.generate"
+        || cmd == "geometry.instance" || cmd == "geometry.pcg"
+        || cmd == "geometry.interior" || cmd == "geometry.remove"
+}
+
+priv fn is_pcg_cmd(cmd: str) -> bool {
+    for i in 0u64..21u64 {
+        if EXPECTED_PCG_COMMANDS[i] == cmd { return true }
+    }
+    false
+}
+
+priv fn reg_pcg_schema(
+    mut reg: pe_plugin.SchemaRegistry,
+    name: str,
+    summary: str,
+    schema_json: str,
+) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.SchemaDef {
+        name: name.clone()
+        plugin: pe_plugin.PluginId { raw: PCG_PLUGIN_ID }
+        summary: summary.clone()
+        schema_json: schema_json.clone()
+    })?
+}
+
+pub impl pe_plugin.AuthorPlugin for PcgAuthorPlugin {
+    fn id(_p: PcgAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: PCG_PLUGIN_ID }
+    }
+
+    fn register_commands(_p: PcgAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = pcg_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone(), domain: d.domain.clone(), grant: d.grant, effect: d.effect,
+                signature: d.signature.clone(), result: d.result.clone(), summary: d.summary.clone(),
+            })?
+        }
+    }
+
+    fn register_schemas(_p: PcgAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg_pcg_schema(mut reg, "pcg.Graph",
+            "Declarative deterministic PCG graph metadata (sample -> filter -> transform / merge -> spawnPrefab).",
+            std.Component.component_schema_json<PcgGraphMeta>())?
+        reg_pcg_schema(mut reg, "pcg.Scatter",
+            "Seeded terrain and 3D mesh surface scatter distribution parameters.",
+            std.Component.component_schema_json<PcgScatterMeta>())?
+        reg_pcg_schema(mut reg, "pcg.Interior",
+            "Multi-storey walkable 3D interior blueprint prefab configuration.",
+            std.Component.component_schema_json<PcgInteriorMeta>())?
+        reg_pcg_schema(mut reg, "pcg.TerrainStack",
+            "Incremental dependency-tracked terrain layer stack summary.",
+            std.Component.component_schema_json<PcgTerrainStackMeta>())?
+        reg_pcg_schema(mut reg, "pcg.CollisionFit",
+            "Collision primitive/hull/compound/mesh fitting anchor and tolerance parameters.",
+            std.Component.component_schema_json<PcgCollisionFitMeta>())?
+        reg_pcg_schema(mut reg, "pcg.Recipe",
+            "Procedural geometry recipe LOD, collision, and terrain conformance metadata.",
+            std.Component.component_schema_json<PcgRecipeMeta>())?
+    }
+
+    fn execute_command(
+        _p: PcgAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_pcg_cmd(cmd) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PCG_PLUGIN_ID, method: cmd.clone() }
+        }
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            parse_json_str(args_json) catch {
+                PcgError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        let project = PcgProject.blank()
+        if is_edit_cmd(cmd) {
+            ctx.require_grant(.Stage, cmd)?
+            let details = edit_op(mut project, cmd, args) catch {
+                PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("details", move details)
+            let encoded = jencode_canonical(out.build())
+            let _ = ctx.plugin_configs.insert("pcg.last_edit", encoded.clone())
+            return encoded
+        }
+        ctx.require_grant(.Read, cmd)?
+        let res = inspect_at(project, ctx.revision, cmd, args) catch {
+            PcgError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        jencode_canonical(res)
+    }
+}

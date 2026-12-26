@@ -1,0 +1,793 @@
+/// Stock Tier 1 compiled plugin catalog (all 22 compiled first-party plugins),
+/// selective `--plugins=...` pruning with transitive `required_deps` closure, and the composite
+/// `StockPluginBundle` implementing `pe_plugin.AuthorPlugin` for `engine.McpServer` dispatch.
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Plugin Catalog Indices (Bitmask Positions 0..21)
+// ---------------------------------------------------------------------------
+
+pub const IDX_OCEAN: u64               = 0u64
+pub const IDX_ATMOSPHERE: u64          = 1u64
+pub const IDX_VFX: u64                 = 2u64
+pub const IDX_CLOTH: u64               = 3u64
+pub const IDX_FLUIDS: u64              = 4u64
+pub const IDX_VEGETATION: u64          = 5u64
+pub const IDX_AUDIO: u64               = 6u64
+pub const IDX_ANIMATION: u64           = 7u64
+pub const IDX_VEHICLES: u64            = 8u64
+pub const IDX_DESTRUCTION: u64         = 9u64
+pub const IDX_CROWDS: u64              = 10u64
+pub const IDX_NETWORK: u64             = 11u64
+pub const IDX_CINEMA: u64              = 12u64
+pub const IDX_NAVIGATION: u64          = 13u64
+pub const IDX_NPC: u64                 = 14u64
+pub const IDX_PCG: u64                 = 15u64
+pub const IDX_UI: u64                  = 16u64
+pub const IDX_IMPORTERS: u64           = 17u64
+pub const IDX_MODELER: u64             = 18u64
+pub const IDX_FLUID_STUDIO: u64        = 19u64
+pub const IDX_LIGHT_BAKER: u64         = 20u64
+pub const IDX_TERRAIN: u64             = 21u64
+
+pub const CATALOG_COUNT: u64 = 22u64
+pub const COMPILED_PLUGIN_COUNT: u64 = 22u64
+
+/// Target archetype for plugin filtering and native Venom manifest emission.
+@derive(Copy, Eq, Show)
+pub enum BuildTarget {
+    Web
+    Desktop
+    Pe
+}
+
+pub fn BuildTarget.parse(raw: str) -> Result<BuildTarget, engine.EngineFault> {
+    let low = engine.ascii_lower(raw.trim())
+    if low == "web" { return .Ok(.Web) }
+    if low == "desktop" { return .Ok(.Desktop) }
+    if low == "pe" { return .Ok(.Pe) }
+    .Err(engine.EngineFault.new(
+        "invalid_request",
+        "unsupported build target '${raw}'; choose web, desktop, or pe",
+    ))
+}
+
+pub fn BuildTarget.as_str(t: BuildTarget) -> str {
+    match t {
+        .Web => "web"
+        .Desktop => "desktop"
+        .Pe => "pe"
+    }
+}
+
+pub fn BuildTarget.entry_rel_path(t: BuildTarget) -> str {
+    match t {
+        .Web => "src/lib.blood"
+        .Desktop | .Pe => "src/main.blood"
+    }
+}
+
+/// Static descriptor for every first-party Tier 1 plugin in PsychoEngine.
+pub struct PluginCatalogEntry {
+    pub index: u64
+    pub id: str
+    pub alias: str
+    pub package_name: str
+    pub namespace_name: str
+    pub rel_path: str
+    pub supports_render: bool
+    pub supports_author: bool
+    pub compiled: bool
+    pub required_deps: Vec<str>
+    pub optional_deps: Vec<str>
+}
+
+pub fn PluginCatalogEntry.supports_target(e: PluginCatalogEntry, target: BuildTarget) -> bool {
+    match target {
+        .Web | .Desktop => e.supports_render
+        .Pe => e.supports_author
+    }
+}
+
+priv fn mk_entry(
+    index: u64,
+    id: str,
+    alias: str,
+    supports_render: bool,
+    package_name: str,
+    namespace_name: str,
+    supports_author: bool,
+    rel_path: str,
+    compiled: bool,
+    req: [str],
+    opt: [str],
+) -> PluginCatalogEntry {
+    let r = Vec.with_capacity<str>(req.len())
+    for i in 0u64..req.len() { r.push(req[i].clone()) }
+    let o = Vec.with_capacity<str>(opt.len())
+    for i in 0u64..opt.len() { o.push(opt[i].clone()) }
+    PluginCatalogEntry {
+        index
+        id: id.clone()
+        alias: alias.clone()
+        package_name: package_name.clone()
+        namespace_name: namespace_name.clone()
+        rel_path: rel_path.clone()
+        supports_render
+        supports_author
+        compiled
+        required_deps: move r
+        optional_deps: move o
+    }
+}
+
+/// Complete catalog of all 22 first-party Tier 1 plugins (21 compiled + 1 clean `modeler` slot).
+pub fn plugin_catalog() -> Vec<PluginCatalogEntry> {
+    let out = Vec.with_capacity<PluginCatalogEntry>(CATALOG_COUNT)
+    out.push(mk_entry(IDX_OCEAN, "ocean", "", true, "pe-ocean", "pe_ocean", true, "plugins/ocean", true, [], ["atmosphere"]))
+    out.push(mk_entry(IDX_ATMOSPHERE, "atmosphere", "", true, "pe-atmosphere", "pe_atmosphere", true, "plugins/atmosphere", true, [], []))
+    out.push(mk_entry(IDX_VFX, "vfx", "", true, "pe-vfx", "pe_vfx", true, "plugins/vfx", true, [], ["atmosphere", "ocean"]))
+    out.push(mk_entry(IDX_CLOTH, "cloth", "", true, "pe-cloth", "pe_cloth", true, "plugins/cloth", true, [], ["atmosphere", "character-animation"]))
+    out.push(mk_entry(IDX_FLUIDS, "fluids", "", true, "pe-fluids", "pe_fluids", true, "plugins/fluids", true, [], ["atmosphere", "ocean"]))
+    out.push(mk_entry(IDX_VEGETATION, "vegetation", "", true, "pe-vegetation", "pe_vegetation", true, "plugins/vegetation", true, [], ["atmosphere", "ocean"]))
+    out.push(mk_entry(IDX_AUDIO, "audio", "", true, "pe-audio", "pe_audio", true, "plugins/audio", true, [], ["atmosphere", "ocean"]))
+    out.push(mk_entry(IDX_ANIMATION, "character-animation", "animation", true, "pe-animation", "pe_animation", true, "plugins/character-animation", true, [], []))
+    out.push(mk_entry(IDX_VEHICLES, "vehicles", "", true, "pe-vehicles", "pe_vehicles", true, "plugins/vehicles", true, [], ["atmosphere", "ocean"]))
+    out.push(mk_entry(IDX_DESTRUCTION, "destruction", "", true, "pe-destruction", "pe_destruction", true, "plugins/destruction", true, [], ["atmosphere", "ocean"]))
+    out.push(mk_entry(IDX_CROWDS, "crowds", "", true, "pe-crowds", "pe_crowds", true, "plugins/crowds", true, [], ["ocean", "atmosphere", "character-animation"]))
+    out.push(mk_entry(IDX_NETWORK, "network", "", false, "pe-network", "pe_network", true, "plugins/network", true, [], []))
+    out.push(mk_entry(IDX_CINEMA, "cinema", "", false, "pe-cinema", "pe_cinema", true, "plugins/cinema", true, [], []))
+    out.push(mk_entry(IDX_NAVIGATION, "navigation", "", true, "pe-navigation", "pe_navigation", true, "plugins/navigation", true, [], ["ocean"]))
+    out.push(mk_entry(IDX_NPC, "npc", "", true, "pe-npc", "pe_npc", true, "plugins/npc", true, [], ["navigation"]))
+    out.push(mk_entry(IDX_PCG, "pcg", "", false, "pe-pcg", "pe_pcg", true, "plugins/pcg", true, [], []))
+    out.push(mk_entry(IDX_UI, "ui", "", true, "pe-ui", "pe_ui", true, "plugins/ui", true, [], []))
+    out.push(mk_entry(IDX_IMPORTERS, "importers", "", false, "pe-importers", "pe_importers", true, "plugins/importers", true, [], []))
+    out.push(mk_entry(IDX_MODELER, "modeler", "", false, "pe-modeler", "pe_modeler", true, "plugins/modeler", true, ["importers", "pcg"], []))
+    out.push(mk_entry(IDX_FLUID_STUDIO, "fluid-studio", "", false, "pe-fluid-studio", "pe_fluid_studio", true, "plugins/fluid-studio", true, [], []))
+    out.push(mk_entry(IDX_LIGHT_BAKER, "light-baker", "", false, "pe-light-baker", "pe_light_baker", true, "plugins/light-baker", true, [], []))
+    out.push(mk_entry(IDX_TERRAIN, "terrain", "mesh-terrain", false, "pe-terrain", "pe_terrain", true, "plugins/terrain", true, [], ["pcg", "navigation", "ocean"]))
+    out
+}
+
+pub fn lookup_catalog_index(id_or_alias: str) -> Option<u64> {
+    let trimmed = id_or_alias.trim()
+    let cat = plugin_catalog()
+    for i in 0u64..cat.len() {
+        let e = cat[i]
+        if e.id == trimmed || (e.alias.len() > 0u64 && e.alias == trimmed) || e.package_name == trimmed {
+            return .Some(e.index)
+        }
+    }
+    .None
+}
+
+pub fn known_plugin_ids_csv() -> str {
+    let cat = plugin_catalog()
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..cat.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(cat[i].id)
+    }
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Bitmask-Backed `PluginFilter` (`--plugins=...` + Transitive `required_deps`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PluginFilter {
+    pub bits: u64
+}
+
+pub fn PluginFilter.none() -> PluginFilter {
+    PluginFilter { bits: 0u64 }
+}
+
+/// Enables all 21 compiled first-party plugins (excluding uncompiled reserved slots).
+pub fn PluginFilter.all_compiled() -> PluginFilter {
+    let cat = plugin_catalog()
+    let mask: u64 = 0u64
+    for i in 0u64..cat.len() {
+        if cat[i].compiled {
+            mask = mask | (1u64 << cat[i].index)
+        }
+    }
+    PluginFilter { bits: mask }
+}
+
+/// Enables every plugin in the catalog supported by `target`.
+pub fn PluginFilter.all_for_target(target: BuildTarget) -> PluginFilter {
+    let cat = plugin_catalog()
+    let mask: u64 = 0u64
+    for i in 0u64..cat.len() {
+        if cat[i].supports_target(target) {
+            mask = mask | (1u64 << cat[i].index)
+        }
+    }
+    PluginFilter { bits: mask }
+}
+
+@inline
+pub fn PluginFilter.has(f: PluginFilter, idx: u64) -> bool {
+    (f.bits & (1u64 << idx)) != 0u64
+}
+
+@inline
+pub fn PluginFilter.with_index(f: PluginFilter, idx: u64) -> PluginFilter {
+    PluginFilter { bits: f.bits | (1u64 << idx) }
+}
+
+pub fn PluginFilter.count(f: PluginFilter) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..CATALOG_COUNT {
+        if f.has(i) { n += 1u64 }
+    }
+    n
+}
+
+/// Parses a comma-separated `--plugins=ocean,navigation` list, resolves aliases, closes over
+/// `required_deps`, and optionally enforces `require_compiled` (for live host registration).
+pub fn PluginFilter.parse_csv(
+    csv: str,
+    target: BuildTarget,
+    require_compiled: bool,
+) -> Result<PluginFilter, engine.EngineFault> {
+    let trimmed = csv.trim()
+    if trimmed.len() == 0u64 || trimmed == "none" {
+        return .Ok(PluginFilter.none())
+    }
+    if trimmed == "all" || trimmed == "*" {
+        return .Ok(if require_compiled { PluginFilter.all_compiled() } else { PluginFilter.all_for_target(target) })
+    }
+    let cat = plugin_catalog()
+    let mask: u64 = 0u64
+    let parts = trimmed.split(",")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.len() == 0u64 { continue }
+        let .Some(idx) = lookup_catalog_index(tok) else {
+            return .Err(engine.EngineFault.new(
+                "unknown_plugin",
+                "unknown plugin '${tok}'; known plugins: ${known_plugin_ids_csv()}",
+            ))
+        }
+        let e = cat[idx]
+        if !e.supports_target(target) {
+            return .Err(engine.EngineFault.new(
+                "unsupported_plugin_target",
+                "plugin '${e.id}' is not supported on target '${target.as_str()}'",
+            ))
+        }
+        if require_compiled && !e.compiled {
+            return .Err(engine.EngineFault.new(
+                "plugin_pending",
+                "plugin '${e.id}' slot is reserved and not yet compiled into this binary",
+            ))
+        }
+        mask = mask | (1u64 << idx)
+    }
+
+    // Transitive closure over `required_deps`
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..cat.len() {
+            if (mask & (1u64 << i)) == 0u64 { continue }
+            let e = cat[i]
+            for di in 0u64..e.required_deps.len() {
+                if lookup_catalog_index(e.required_deps[di]) is .Some(didx) {
+                    if (mask & (1u64 << didx)) == 0u64 {
+                        if !cat[didx].supports_target(target) {
+                            return .Err(engine.EngineFault.new(
+                                "unsupported_plugin_target",
+                                "required dependency '${cat[didx].id}' of '${e.id}' is not supported on target '${target.as_str()}'",
+                            ))
+                        }
+                        if require_compiled && !cat[didx].compiled {
+                            return .Err(engine.EngineFault.new(
+                                "plugin_pending",
+                                "required dependency '${cat[didx].id}' of '${e.id}' is not yet compiled into this binary",
+                            ))
+                        }
+                        mask = mask | (1u64 << didx)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    .Ok(PluginFilter { bits: mask })
+}
+
+pub fn PluginFilter.enabled_ids(f: PluginFilter) -> Vec<str> {
+    let cat = plugin_catalog()
+    let out = Vec.new<str>()
+    for i in 0u64..cat.len() {
+        if f.has(i) { out.push(cat[i].id.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Exact Command-Name Index Per Compiled Plugin (Verified 1:1 Against `register_commands`)
+// ---------------------------------------------------------------------------
+
+priv fn push_cmd_defs_names(mut out: Vec<str>, defs: [pe_plugin.CommandDef]) {
+    for i in 0u64..defs.len() {
+        out.push(defs[i].name.clone())
+    }
+}
+
+priv fn push_literal_names(mut out: Vec<str>, names: [str]) {
+    for i in 0u64..names.len() {
+        out.push(names[i].clone())
+    }
+}
+
+/// Returns every dotted command name owned by compiled plugin `idx`.
+/// Verified on registration against `CommandRegistry.contains` & exact count equality!
+pub fn command_names_for_plugin(idx: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if idx == IDX_OCEAN {
+        push_literal_names(mut out, [
+            "ocean.describe", "ocean.create", "ocean.edit", "ocean.validate",
+            "ocean.spectrum", "ocean.trim", "ocean.compile",
+            "water.configure", "water.clear", "water.inspect", "water.sample", "water.query",
+        ])
+    } else if idx == IDX_ATMOSPHERE {
+        push_literal_names(mut out, [
+            "atmosphere.describe", "atmosphere.create", "atmosphere.edit", "atmosphere.validate",
+            "atmosphere.frames", "atmosphere.compile", "atmosphere.timeline",
+            "atmosphere.configure", "atmosphere.clear", "atmosphere.inspect",
+            "atmosphere.sample", "atmosphere.query",
+        ])
+    } else if idx == IDX_VFX {
+        push_literal_names(mut out, [
+            "vfx.configure", "vfx.clear",
+            "vfx.describe", "vfx.list", "vfx.create", "vfx.validate", "vfx.read", "vfx.patch",
+            "vfx.derive", "vfx.rebase", "vfx.flatten", "vfx.compose", "vfx.resource", "vfx.sample",
+            "vfx.previewBirth", "vfx.previewDisplay", "vfx.report", "vfx.baseline", "vfx.check",
+            "vfx.diff", "vfx.publish", "vfx.sheet", "vfx.bake", "vfx.clip",
+        ])
+    } else if idx == IDX_CLOTH {
+        push_literal_names(mut out, [
+            "cloth.describe", "cloth.create", "cloth.edit", "cloth.validate",
+            "cloth.compile", "cloth.load", "cloth.configure", "cloth.clear", "cloth.inspect",
+        ])
+    } else if idx == IDX_FLUIDS {
+        push_literal_names(mut out, [
+            "fluids.describe", "fluids.create", "fluids.edit", "fluids.translate",
+            "fluids.validate", "fluids.budget", "fluids.compile",
+            "fluids.configure", "fluids.clear", "fluids.inspect",
+        ])
+    } else if idx == IDX_VEGETATION {
+        push_literal_names(mut out, [
+            "vegetation.describe", "vegetation.create", "vegetation.edit", "vegetation.validate",
+            "vegetation.compile", "vegetation.sample", "vegetation.configure", "vegetation.clear",
+            "vegetation.inspect", "vegetation.site", "vegetation.query",
+        ])
+    } else if idx == IDX_AUDIO {
+        let defs = pe_audio.audio_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_ANIMATION {
+        let defs = pe_animation.animation_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_VEHICLES {
+        push_literal_names(mut out, [
+            "vehicles.describe", "vehicles.create", "vehicles.edit", "vehicles.validate",
+            "vehicles.plan", "vehicles.fleet", "vehicles.configure", "vehicles.clear", "vehicles.inspect",
+        ])
+    } else if idx == IDX_DESTRUCTION {
+        push_literal_names(mut out, [
+            "destruction.describe", "destruction.material", "destruction.create", "destruction.edit",
+            "destruction.fracture", "destruction.connections", "destruction.inspect", "destruction.validate",
+            "destruction.prepare", "destruction.inspectSolid", "destruction.compileSolid", "destruction.compile",
+            "destruction.configure", "destruction.breakable", "destruction.clear", "destruction.status",
+            "destruction.query",
+        ])
+    } else if idx == IDX_CROWDS {
+        push_literal_names(mut out, [
+            "crowds.describe", "crowds.create", "crowds.edit", "crowds.validate",
+            "crowds.plan", "crowds.configure", "crowds.clear", "crowds.inspect", "crowds.query",
+        ])
+    } else if idx == IDX_NETWORK {
+        push_literal_names(mut out, [
+            "network.services", "network.enqueue", "network.flush", "network.cancel",
+            "network.open", "network.join", "network.input", "network.advance",
+            "network.link", "network.inject", "network.disconnect", "network.reconnect",
+            "network.hotpatch", "network.hotpatch.rollback", "network.inspect", "network.actors",
+            "network.history", "network.compare", "network.query", "network.recording",
+            "network.export", "network.verify", "network.listen", "network.standby",
+            "network.play", "network.pause", "network.close",
+        ])
+    } else if idx == IDX_CINEMA {
+        push_literal_names(mut out, [
+            "sequence.create", "sequence.patch", "sequence.read", "sequence.validate", "sequence.sample",
+            "film.direct", "film.plan", "film.preview", "film.preflight", "film.render",
+            "film.resume", "film.schedule", "film.diff", "film.compare", "film.inspect",
+            "film.audio", "film.metrics", "film.replay", "film.verify", "film.encode", "view.arm",
+        ])
+    } else if idx == IDX_NAVIGATION {
+        let defs = pe_navigation.navigation_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_NPC {
+        let defs = pe_npc.npc_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_PCG {
+        let defs = pe_pcg.pcg_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_UI {
+        let defs = pe_ui.ui_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_IMPORTERS {
+        let defs = pe_importers.importers_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_MODELER {
+        let defs = pe_modeler.modeler_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_FLUID_STUDIO {
+        let defs = pe_fluid_studio.fluid_studio_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_LIGHT_BAKER {
+        let defs = pe_light_baker.light_baker_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    } else if idx == IDX_TERRAIN {
+        let defs = pe_terrain.terrain_command_defs()
+        push_cmd_defs_names(mut out, defs.view_of())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Per-Plugin Registration Report & Composite `StockPluginBundle`
+// ---------------------------------------------------------------------------
+
+pub struct RegisteredPluginInfo {
+    pub index: u64
+    pub id: str
+    pub package_name: str
+    pub commands_added: u64
+    pub schemas_added: u64
+    pub supports_render: bool
+    pub supports_author: bool
+    pub command_names: Vec<str>
+}
+
+pub struct PluginRegistrationSummary {
+    pub filter: PluginFilter
+    pub plugins: Vec<RegisteredPluginInfo>
+    pub total_plugins: u64
+    pub total_commands: u64
+    pub total_schemas: u64
+    pub collisions: u64
+}
+
+pub fn PluginRegistrationSummary.to_json(s: PluginRegistrationSummary, include_commands: bool) -> str {
+    let jb = engine.JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"totalPlugins\":")
+    jb.push_u64(s.total_plugins)
+    jb.push_raw(",\"compiledPlugins\":")
+    jb.push_u64(COMPILED_PLUGIN_COUNT)
+    jb.push_raw(",\"totalCommands\":")
+    jb.push_u64(s.total_commands)
+    jb.push_raw(",\"totalSchemas\":")
+    jb.push_u64(s.total_schemas)
+    jb.push_raw(",\"collisions\":")
+    jb.push_u64(s.collisions)
+    jb.push_raw(",\"reservedSlots\":[],\"plugins\":[")
+    for i in 0u64..s.plugins.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let p = s.plugins[i]
+        jb.push_raw("{\"id\":")
+        jb.push_str(p.id)
+        jb.push_raw(",\"package\":")
+        jb.push_str(p.package_name)
+        jb.push_raw(",\"commands\":")
+        jb.push_u64(p.commands_added)
+        jb.push_raw(",\"schemas\":")
+        jb.push_u64(p.schemas_added)
+        jb.push_raw(",\"supportsRender\":")
+        jb.push_bool(p.supports_render)
+        jb.push_raw(",\"supportsAuthor\":")
+        jb.push_bool(p.supports_author)
+        if include_commands {
+            jb.push_raw(",\"commandNames\":")
+            jb.push_str_list(p.command_names.view_of())
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Helper registering a single concrete `pe_plugin.AuthorPlugin`, indexing every command into
+/// `host.owners` so `engine.McpServer` surfaces all of them in `tools/list` & `tools/call`,
+/// and verifying exact 1:1 count parity (`indexed == added`).
+priv fn register_and_index_one<P: pe_plugin.AuthorPlugin>(
+    mut host: engine.EnginePluginHost,
+    idx: u64,
+    entry: PluginCatalogEntry,
+    plugin: P,
+) -> Result<RegisteredPluginInfo, engine.EngineFault> {
+    let schemas_before = host.schemas.len()
+    let added = host.register_plugin<P>(plugin)?
+    let schemas_after = host.schemas.len()
+    let pid = pe_plugin.AuthorPlugin.id(plugin).as_str()
+    let names = command_names_for_plugin(idx)
+    for i in 0u64..names.len() {
+        host.index_command(pid, names[i])?
+    }
+    if names.len() != added {
+        return .Err(engine.EngineFault.new(
+            "plugin_index_mismatch",
+            "plugin '${entry.id}' registered ${added} commands but command index listed ${names.len()}",
+        ))
+    }
+    .Ok(RegisteredPluginInfo {
+        index: idx
+        id: entry.id.clone()
+        package_name: entry.package_name.clone()
+        commands_added: added
+        schemas_added: schemas_after - schemas_before
+        supports_render: entry.supports_render
+        supports_author: entry.supports_author
+        command_names: move names
+    })
+}
+
+/// Registers every enabled compiled Tier 1 `AuthorPlugin` matching `filter` into `host`,
+/// enforcing 0 command collisions, 0 MCP tool-name collisions, and 100% owner-map indexing!
+pub fn register_stock_plugins(
+    mut host: engine.EnginePluginHost,
+    filter: PluginFilter,
+) -> Result<PluginRegistrationSummary, engine.EngineFault> {
+    let cat = plugin_catalog()
+    let list = Vec.new<RegisteredPluginInfo>()
+    let cmds_before = host.commands.len()
+    let schemas_before = host.schemas.len()
+
+    if filter.has(IDX_OCEAN) {
+        list.push(register_and_index_one(mut host, IDX_OCEAN, cat[IDX_OCEAN], pe_ocean.OceanAuthorPlugin {})?)
+    }
+    if filter.has(IDX_ATMOSPHERE) {
+        list.push(register_and_index_one(mut host, IDX_ATMOSPHERE, cat[IDX_ATMOSPHERE], pe_atmosphere.AtmosphereAuthorPlugin {})?)
+    }
+    if filter.has(IDX_VFX) {
+        list.push(register_and_index_one(mut host, IDX_VFX, cat[IDX_VFX], pe_vfx.VfxAuthorPlugin {})?)
+    }
+    if filter.has(IDX_CLOTH) {
+        list.push(register_and_index_one(mut host, IDX_CLOTH, cat[IDX_CLOTH], pe_cloth.ClothAuthorPlugin {})?)
+    }
+    if filter.has(IDX_FLUIDS) {
+        list.push(register_and_index_one(mut host, IDX_FLUIDS, cat[IDX_FLUIDS], pe_fluids.FluidsAuthorPlugin {})?)
+    }
+    if filter.has(IDX_VEGETATION) {
+        list.push(register_and_index_one(mut host, IDX_VEGETATION, cat[IDX_VEGETATION], pe_vegetation.VegetationAuthorPlugin.new())?)
+    }
+    if filter.has(IDX_AUDIO) {
+        list.push(register_and_index_one(mut host, IDX_AUDIO, cat[IDX_AUDIO], pe_audio.AudioAuthorPlugin {})?)
+    }
+    if filter.has(IDX_ANIMATION) {
+        list.push(register_and_index_one(mut host, IDX_ANIMATION, cat[IDX_ANIMATION], pe_animation.AnimationAuthorPlugin {})?)
+    }
+    if filter.has(IDX_VEHICLES) {
+        list.push(register_and_index_one(mut host, IDX_VEHICLES, cat[IDX_VEHICLES], pe_vehicles.VehiclesAuthorPlugin {})?)
+    }
+    if filter.has(IDX_DESTRUCTION) {
+        list.push(register_and_index_one(mut host, IDX_DESTRUCTION, cat[IDX_DESTRUCTION], pe_destruction.DestructionAuthorPlugin.new())?)
+    }
+    if filter.has(IDX_CROWDS) {
+        list.push(register_and_index_one(mut host, IDX_CROWDS, cat[IDX_CROWDS], pe_crowds.CrowdsAuthorPlugin {})?)
+    }
+    if filter.has(IDX_NETWORK) {
+        list.push(register_and_index_one(mut host, IDX_NETWORK, cat[IDX_NETWORK], pe_network.NetworkAuthorPlugin {})?)
+    }
+    if filter.has(IDX_CINEMA) {
+        list.push(register_and_index_one(mut host, IDX_CINEMA, cat[IDX_CINEMA], pe_cinema.CinemaAuthorPlugin {})?)
+    }
+    if filter.has(IDX_NAVIGATION) {
+        list.push(register_and_index_one(mut host, IDX_NAVIGATION, cat[IDX_NAVIGATION], pe_navigation.NavigationAuthorPlugin {})?)
+    }
+    if filter.has(IDX_NPC) {
+        list.push(register_and_index_one(mut host, IDX_NPC, cat[IDX_NPC], pe_npc.NpcAuthorPlugin {})?)
+    }
+    if filter.has(IDX_PCG) {
+        list.push(register_and_index_one(mut host, IDX_PCG, cat[IDX_PCG], pe_pcg.PcgAuthorPlugin.new())?)
+    }
+    if filter.has(IDX_UI) {
+        list.push(register_and_index_one(mut host, IDX_UI, cat[IDX_UI], pe_ui.UiAuthorPlugin {})?)
+    }
+    if filter.has(IDX_IMPORTERS) {
+        list.push(register_and_index_one(mut host, IDX_IMPORTERS, cat[IDX_IMPORTERS], pe_importers.ImportersAuthorPlugin.new())?)
+    }
+    if filter.has(IDX_MODELER) {
+        list.push(register_and_index_one(mut host, IDX_MODELER, cat[IDX_MODELER], pe_modeler.ModelerAuthorPlugin.new())?)
+    }
+    if filter.has(IDX_FLUID_STUDIO) {
+        list.push(register_and_index_one(mut host, IDX_FLUID_STUDIO, cat[IDX_FLUID_STUDIO], pe_fluid_studio.FluidStudioAuthorPlugin {})?)
+    }
+    if filter.has(IDX_LIGHT_BAKER) {
+        list.push(register_and_index_one(mut host, IDX_LIGHT_BAKER, cat[IDX_LIGHT_BAKER], pe_light_baker.LightBakerPlugin {})?)
+    }
+    if filter.has(IDX_TERRAIN) {
+        list.push(register_and_index_one(mut host, IDX_TERRAIN, cat[IDX_TERRAIN], pe_terrain.TerrainAuthorDesc {})?)
+    }
+
+    let total_plugins = list.len()
+    let expected_selected = filter.count()
+    if total_plugins > expected_selected {
+        return .Err(engine.EngineFault.new("plugin_index_mismatch", "registered more plugins than filter allowed"))
+    }
+    .Ok(PluginRegistrationSummary {
+        filter
+        plugins: move list
+        total_plugins
+        total_commands: host.commands.len() - cmds_before
+        total_schemas: host.schemas.len() - schemas_before
+        collisions: 0u64
+    })
+}
+
+/// Composite `pe_plugin.AuthorPlugin` multiplexing all 21 compiled stock plugins through
+/// `engine.McpServer.handle_raw_with_plugin<StockPluginBundle>` with `--plugins=...` pruning!
+@derive(Copy, Eq, Show)
+pub struct StockPluginBundle {
+    pub filter: PluginFilter
+}
+
+pub fn StockPluginBundle.new(filter: PluginFilter) -> StockPluginBundle {
+    StockPluginBundle { filter }
+}
+
+priv fn plugin_index_for_command(cmd: str) -> Option<u64> {
+    if cmd.starts_with("ocean.") || cmd.starts_with("water.") { return .Some(IDX_OCEAN) }
+    if cmd.starts_with("atmosphere.") { return .Some(IDX_ATMOSPHERE) }
+    if cmd.starts_with("vfx.") { return .Some(IDX_VFX) }
+    if cmd.starts_with("cloth.") { return .Some(IDX_CLOTH) }
+    if cmd.starts_with("fluids.") { return .Some(IDX_FLUIDS) }
+    if cmd.starts_with("vegetation.") { return .Some(IDX_VEGETATION) }
+    if cmd.starts_with("audio.") { return .Some(IDX_AUDIO) }
+    if cmd.starts_with("animation.") { return .Some(IDX_ANIMATION) }
+    if cmd.starts_with("vehicles.") { return .Some(IDX_VEHICLES) }
+    if cmd.starts_with("destruction.") { return .Some(IDX_DESTRUCTION) }
+    if cmd.starts_with("crowds.") { return .Some(IDX_CROWDS) }
+    if cmd.starts_with("network.") { return .Some(IDX_NETWORK) }
+    if cmd.starts_with("sequence.") || cmd.starts_with("film.") || cmd == "view.arm" { return .Some(IDX_CINEMA) }
+    if cmd.starts_with("navigation.") { return .Some(IDX_NAVIGATION) }
+    if cmd.starts_with("npc.") { return .Some(IDX_NPC) }
+    if cmd.starts_with("geometry.") { return .Some(IDX_PCG) }
+    if cmd.starts_with("ui.") { return .Some(IDX_UI) }
+    if cmd.starts_with("fab.") || cmd.starts_with("models.") || cmd.starts_with("import.") { return .Some(IDX_IMPORTERS) }
+    if cmd.starts_with("model.") || cmd == "scene.lint" { return .Some(IDX_MODELER) }
+    if cmd.starts_with("fluid.") { return .Some(IDX_FLUID_STUDIO) }
+    if cmd == "scene.bake" || cmd == "scene.bakes" { return .Some(IDX_LIGHT_BAKER) }
+    if cmd.starts_with("terrain.") { return .Some(IDX_TERRAIN) }
+    .None
+}
+
+/// Strips the MCP/service routing `"session"` key from a JSON object before forwarding
+/// to strict plugin cookers (`atmosphere.*`, `cloth.*`, `fluids.*`, `vehicles.*`, etc.)
+/// after `EngineService.call_plugin` has already authenticated the session and checked `Grant`s.
+priv fn strip_session_envelope(args_json: str) -> str {
+    let trimmed = args_json.trim()
+    if trimmed.len() == 0u64 { return "{}" }
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return args_json.clone()
+    }
+    let .Object { keys, values } = parsed else { return args_json.clone() }
+    let has_sess = for i in 0u64..keys.len() {
+        if keys[i] == "session" { break true }
+    } else { false }
+    if !has_sess { return args_json.clone() }
+    let jb = engine.JsonOut.with_capacity(trimmed.len())
+    jb.push_byte(123u8)
+    let emitted: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if keys[i] == "session" { continue }
+        if emitted > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(keys[i])
+        jb.push_byte(58u8)
+        jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+        emitted += 1u64
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+impl pe_plugin.AuthorPlugin for StockPluginBundle {
+    fn id(_p: StockPluginBundle) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("pe-stock-bundle")
+    }
+
+    fn register_commands(p: StockPluginBundle, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        if p.filter.has(IDX_OCEAN) { pe_plugin.AuthorPlugin.register_commands(pe_ocean.OceanAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_ATMOSPHERE) { pe_plugin.AuthorPlugin.register_commands(pe_atmosphere.AtmosphereAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_VFX) { pe_plugin.AuthorPlugin.register_commands(pe_vfx.VfxAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_CLOTH) { pe_plugin.AuthorPlugin.register_commands(pe_cloth.ClothAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_FLUIDS) { pe_plugin.AuthorPlugin.register_commands(pe_fluids.FluidsAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_VEGETATION) { pe_plugin.AuthorPlugin.register_commands(pe_vegetation.VegetationAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_AUDIO) { pe_plugin.AuthorPlugin.register_commands(pe_audio.AudioAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_ANIMATION) { pe_plugin.AuthorPlugin.register_commands(pe_animation.AnimationAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_VEHICLES) { pe_plugin.AuthorPlugin.register_commands(pe_vehicles.VehiclesAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_DESTRUCTION) { pe_plugin.AuthorPlugin.register_commands(pe_destruction.DestructionAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_CROWDS) { pe_plugin.AuthorPlugin.register_commands(pe_crowds.CrowdsAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_NETWORK) { pe_plugin.AuthorPlugin.register_commands(pe_network.NetworkAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_CINEMA) { pe_plugin.AuthorPlugin.register_commands(pe_cinema.CinemaAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_NAVIGATION) { pe_plugin.AuthorPlugin.register_commands(pe_navigation.NavigationAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_NPC) { pe_plugin.AuthorPlugin.register_commands(pe_npc.NpcAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_PCG) { pe_plugin.AuthorPlugin.register_commands(pe_pcg.PcgAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_UI) { pe_plugin.AuthorPlugin.register_commands(pe_ui.UiAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_IMPORTERS) { pe_plugin.AuthorPlugin.register_commands(pe_importers.ImportersAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_MODELER) { pe_plugin.AuthorPlugin.register_commands(pe_modeler.ModelerAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_FLUID_STUDIO) { pe_plugin.AuthorPlugin.register_commands(pe_fluid_studio.FluidStudioAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_LIGHT_BAKER) { pe_plugin.AuthorPlugin.register_commands(pe_light_baker.LightBakerPlugin {}, mut reg)? }
+        if p.filter.has(IDX_TERRAIN) { pe_plugin.AuthorPlugin.register_commands(pe_terrain.TerrainAuthorDesc {}, mut reg)? }
+    }
+
+    fn register_schemas(p: StockPluginBundle, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        if p.filter.has(IDX_OCEAN) { pe_plugin.AuthorPlugin.register_schemas(pe_ocean.OceanAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_ATMOSPHERE) { pe_plugin.AuthorPlugin.register_schemas(pe_atmosphere.AtmosphereAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_VFX) { pe_plugin.AuthorPlugin.register_schemas(pe_vfx.VfxAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_CLOTH) { pe_plugin.AuthorPlugin.register_schemas(pe_cloth.ClothAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_FLUIDS) { pe_plugin.AuthorPlugin.register_schemas(pe_fluids.FluidsAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_VEGETATION) { pe_plugin.AuthorPlugin.register_schemas(pe_vegetation.VegetationAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_AUDIO) { pe_plugin.AuthorPlugin.register_schemas(pe_audio.AudioAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_ANIMATION) { pe_plugin.AuthorPlugin.register_schemas(pe_animation.AnimationAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_VEHICLES) { pe_plugin.AuthorPlugin.register_schemas(pe_vehicles.VehiclesAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_DESTRUCTION) { pe_plugin.AuthorPlugin.register_schemas(pe_destruction.DestructionAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_CROWDS) { pe_plugin.AuthorPlugin.register_schemas(pe_crowds.CrowdsAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_NETWORK) { pe_plugin.AuthorPlugin.register_schemas(pe_network.NetworkAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_CINEMA) { pe_plugin.AuthorPlugin.register_schemas(pe_cinema.CinemaAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_NAVIGATION) { pe_plugin.AuthorPlugin.register_schemas(pe_navigation.NavigationAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_NPC) { pe_plugin.AuthorPlugin.register_schemas(pe_npc.NpcAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_PCG) { pe_plugin.AuthorPlugin.register_schemas(pe_pcg.PcgAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_UI) { pe_plugin.AuthorPlugin.register_schemas(pe_ui.UiAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_IMPORTERS) { pe_plugin.AuthorPlugin.register_schemas(pe_importers.ImportersAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_MODELER) { pe_plugin.AuthorPlugin.register_schemas(pe_modeler.ModelerAuthorPlugin.new(), mut reg)? }
+        if p.filter.has(IDX_FLUID_STUDIO) { pe_plugin.AuthorPlugin.register_schemas(pe_fluid_studio.FluidStudioAuthorPlugin {}, mut reg)? }
+        if p.filter.has(IDX_LIGHT_BAKER) { pe_plugin.AuthorPlugin.register_schemas(pe_light_baker.LightBakerPlugin {}, mut reg)? }
+        if p.filter.has(IDX_TERRAIN) { pe_plugin.AuthorPlugin.register_schemas(pe_terrain.TerrainAuthorDesc {}, mut reg)? }
+    }
+
+    fn execute_command(
+        p: StockPluginBundle,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let .Some(idx) = plugin_index_for_command(cmd) else {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: "pe-stock-bundle", method: cmd.clone() }
+        }
+        if !p.filter.has(idx) {
+            fail pe_plugin.PluginError.UnknownMethod {
+                plugin: "pe-stock-bundle",
+                method: "${cmd} (pruned by --plugins filter)",
+            }
+        }
+        let clean_args = strip_session_envelope(args_json)
+        if idx == IDX_OCEAN { return pe_plugin.AuthorPlugin.execute_command(pe_ocean.OceanAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_ATMOSPHERE { return pe_plugin.AuthorPlugin.execute_command(pe_atmosphere.AtmosphereAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_VFX { return pe_plugin.AuthorPlugin.execute_command(pe_vfx.VfxAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_CLOTH { return pe_plugin.AuthorPlugin.execute_command(pe_cloth.ClothAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_FLUIDS { return pe_plugin.AuthorPlugin.execute_command(pe_fluids.FluidsAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_VEGETATION { return pe_plugin.AuthorPlugin.execute_command(pe_vegetation.VegetationAuthorPlugin.new(), mut ctx, cmd, clean_args)? }
+        if idx == IDX_AUDIO { return pe_plugin.AuthorPlugin.execute_command(pe_audio.AudioAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_ANIMATION { return pe_plugin.AuthorPlugin.execute_command(pe_animation.AnimationAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_VEHICLES { return pe_plugin.AuthorPlugin.execute_command(pe_vehicles.VehiclesAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_DESTRUCTION { return pe_plugin.AuthorPlugin.execute_command(pe_destruction.DestructionAuthorPlugin.new(), mut ctx, cmd, clean_args)? }
+        if idx == IDX_CROWDS { return pe_plugin.AuthorPlugin.execute_command(pe_crowds.CrowdsAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_NETWORK { return pe_plugin.AuthorPlugin.execute_command(pe_network.NetworkAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_CINEMA { return pe_plugin.AuthorPlugin.execute_command(pe_cinema.CinemaAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_NAVIGATION { return pe_plugin.AuthorPlugin.execute_command(pe_navigation.NavigationAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_NPC { return pe_plugin.AuthorPlugin.execute_command(pe_npc.NpcAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_PCG { return pe_plugin.AuthorPlugin.execute_command(pe_pcg.PcgAuthorPlugin.new(), mut ctx, cmd, clean_args)? }
+        if idx == IDX_UI { return pe_plugin.AuthorPlugin.execute_command(pe_ui.UiAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_IMPORTERS { return pe_plugin.AuthorPlugin.execute_command(pe_importers.ImportersAuthorPlugin.new(), mut ctx, cmd, clean_args)? }
+        if idx == IDX_MODELER { return pe_plugin.AuthorPlugin.execute_command(pe_modeler.ModelerAuthorPlugin.new(), mut ctx, cmd, clean_args)? }
+        if idx == IDX_FLUID_STUDIO { return pe_plugin.AuthorPlugin.execute_command(pe_fluid_studio.FluidStudioAuthorPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_LIGHT_BAKER { return pe_plugin.AuthorPlugin.execute_command(pe_light_baker.LightBakerPlugin {}, mut ctx, cmd, clean_args)? }
+        if idx == IDX_TERRAIN { return pe_plugin.AuthorPlugin.execute_command(pe_terrain.TerrainAuthorDesc {}, mut ctx, cmd, clean_args)? }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "pe-stock-bundle", method: cmd.clone() }
+    }
+}

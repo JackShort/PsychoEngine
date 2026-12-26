@@ -1,0 +1,953 @@
+/// Comprehensive test suite for pure-Blood `pe-importers`:
+/// - glTF 2.0 / GLB roundtrip (PBR + KHR extensions, sparse/normalized accessors, skins, animations, morphs, embedded surface)
+/// - OpenUSD USDA / USDC (`PXR-USDC` + pure-Blood LZ4 + integer coding) / USDZ + `UsdSkel` + `BlendShape`
+/// - OBJ / MTL / STL (binary & ASCII) / PLY (ASCII & binary LE/BE) / KTX2 / PNG / JPEG / WAV / FLAC / OGG
+/// - Untrusted & malformed input rejection + `std.fuel` & `MemoryBudget` metering
+/// - Cooking & `art` integration (`weld`, `tangent_generate`, `VMD1`, `ART1`, `MAT1`, `prototype_texture_domain`)
+/// - `std.sync.SimPool` parallel batch cooking bit-exactness across 1 / 2 / 4 / 8 threads
+/// - `ImportersAuthorPlugin` (28 commands + 3 `@component` schemas + `Grant` enforcement + `@world_coord`)
+/// - `pkg/verify` Property-Based Tests (LZ4, skin weights, ear-clipping, vertex welding, GLB container)
+/// - Pure `ImporterCodecSeam` mock test proving Draco/BasisU/FBX/Audio extensibility without FFI
+namespace pe_importers
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. glTF 2.0 / GLB: PBR, KHR Extensions, Sparse, Normalized, Morphs, Animations
+// ============================================================================
+
+test "glb_roundtrip_pbr_khr_extensions_morphs_and_animations" {
+    let glb = build_golden_glb_fixture()
+    let probe = probe_asset("golden.glb", glb.view_of())
+    assert probe.format == .Glb
+    assert probe.is_model
+    assert !probe.needs_native_codec
+
+    let lim = ImportLimits.default()
+    let seam = PureFallbackCodecSeam {}
+    let sc = parse_gltf_scene("golden.glb", glb.view_of(), .None, lim, seam)?
+    assert sc.nodes.len() == 1u64
+    assert sc.meshes.len() == 2u64
+    assert sc.materials.len() == 2u64
+    assert sc.animations.len() == 1u64
+    assert sc.animations[0u64].name == "bob"
+    assert approx_f32(sc.animations[0u64].duration, 1.0f32, 1.0e-5f32)
+    assert sc.animations[0u64].keys.len() == 3u64
+
+    // Material 0: Hull (Clearcoat + IOR + extras.psychoengine v1 material_ref)
+    assert sc.materials[0u64].name == "Hull"
+    assert sc.materials[0u64].shading_family == .Clearcoat
+    assert approx_f32(sc.materials[0u64].clearcoat, 0.5f32, 1.0e-5f32)
+    assert approx_f32(sc.materials[0u64].ior, 1.6f32, 1.0e-5f32)
+    assert sc.materials[0u64].material_ref == .Some("hull_steel")
+
+    // Material 1: Canopy (Transmission + IOR + Emissive Strength)
+    assert sc.materials[1u64].name == "Canopy"
+    assert sc.materials[1u64].shading_family == .Glass
+    assert approx_f32(sc.materials[1u64].transmission, 0.85f32, 1.0e-5f32)
+    assert approx_f32(sc.materials[1u64].emissive[0u64], 0.2f32, 1.0e-5f32)
+    assert approx_f32(sc.materials[1u64].emissive[2u64], 0.6f32, 1.0e-5f32)
+    assert sc.materials[1u64].material_ref == .Some("canopy_glass")
+
+    // Morph targets preserved on both primitives
+    assert sc.meshes[0u64].morph_targets.len() == 1u64
+    assert sc.meshes[0u64].morph_targets[0u64].name == "lift"
+    assert approx_f32(sc.meshes[0u64].morph_targets[0u64].rest_weight, 0.25f32, 1.0e-5f32)
+    assert approx_f32(sc.meshes[0u64].morph_targets[0u64].deltas[2u64].position[1u64], 0.5f32, 1.0e-5f32)
+
+    let rep = validate_scene(sc, lim)
+    assert rep.valid
+
+    // Verify two-slot static GLB preserves distinct material names even with merge_static: true
+    let glb2 = build_two_slot_static_glb()
+    let sc2 = parse_gltf_scene("prop.glb", glb2.view_of(), .None, lim, seam)?
+    let pkg2 = cook_scene(mut sc2, CookSettings.default(), lim, seam)?
+    assert pkg2.pieces.len() == 2u64
+    assert pkg2.pieces[0u64].material_name == .Some("Hull")
+    assert pkg2.pieces[1u64].material_name == .Some("Trim")
+}
+
+test "gltf_sparse_normalized_lights_cameras_and_embedded_surface" {
+    // Build a GLB with:
+    // - Normalized U16 UV0 + sparse override on POSITION vertex 2
+    // - KHR_materials_sheen + KHR_materials_anisotropy + KHR_materials_unlit + KHR_texture_transform
+    // - KHR_lights_punctual + Camera + embedded 2x2 PNG image
+    let png_rgba: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,   0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,   255u8, 255u8, 0u8, 255u8,
+    ]
+    let png_bytes = art.png_encode_rgba(png_rgba, 2u32, 2u32)?
+
+    let bin = Vec.new<u8>()
+    // view 0: base positions (3 * VEC3 f32)
+    let pos_off = bin.len()
+    let base_pos: [f32; 9] = [0.0f32, 0.0f32, 0.0f32,  1.0f32, 0.0f32, 0.0f32,  0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..9u64 { push_f32_le(mut bin, base_pos[i]) }
+    let pos_len = bin.len() - pos_off
+
+    // view 1: sparse index [2u16]
+    let si_off = bin.len()
+    push_u16_le(mut bin, 2u16)
+    let si_len = bin.len() - si_off
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+
+    // view 2: sparse value [0.0, 2.5, 0.0]
+    let sv_off = bin.len()
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 2.5f32); push_f32_le(mut bin, 0.0f32)
+    let sv_len = bin.len() - sv_off
+
+    // view 3: normalized U16 UV0: (0,0), (65535,0), (0,65535)
+    let uv_off = bin.len()
+    push_u16_le(mut bin, 0u16); push_u16_le(mut bin, 0u16)
+    push_u16_le(mut bin, 65535u16); push_u16_le(mut bin, 0u16)
+    push_u16_le(mut bin, 0u16); push_u16_le(mut bin, 65535u16)
+    let uv_len = bin.len() - uv_off
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+
+    // view 4: embedded PNG
+    let img_off = bin.len()
+    push_bytes(mut bin, png_bytes.view_of())
+    let img_len = bin.len() - img_off
+
+    let doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[{\"name\":\"Sun\",\"type\":\"directional\",\"color\":[1.0,0.95,0.9],\"intensity\":3.5}]}},\"cameras\":[{\"name\":\"MainCam\",\"type\":\"perspective\",\"perspective\":{\"yfov\":0.785,\"aspectRatio\":1.5,\"znear\":0.1,\"zfar\":500.0}}],\"nodes\":[{\"name\":\"Tri\",\"mesh\":0},{\"name\":\"RigCam\",\"camera\":0,\"extensions\":{\"KHR_lights_punctual\":{\"light\":0}}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"material\":0}]}],\"images\":[{\"name\":\"albedo\",\"mimeType\":\"image/png\",\"bufferView\":4}],\"textures\":[{\"source\":0}],\"materials\":[{\"name\":\"Velvet\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.5,0.25],\"scale\":[2.0,2.0],\"rotation\":0.0}}}},\"extensions\":{\"KHR_materials_sheen\":{\"sheenColorFactor\":[0.8,0.6,0.4],\"sheenRoughnessFactor\":0.4},\"KHR_materials_anisotropy\":{\"anisotropyStrength\":0.75,\"anisotropyRotation\":0.5},\"KHR_materials_unlit\":{}}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":1,\"componentType\":5123},\"values\":{\"bufferView\":2}}},{\"bufferView\":3,\"componentType\":5123,\"normalized\":true,\"count\":3,\"type\":\"VEC2\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len}},{\"buffer\":0,\"byteOffset\":${si_off},\"byteLength\":${si_len}},{\"buffer\":0,\"byteOffset\":${sv_off},\"byteLength\":${sv_len}},{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len}},{\"buffer\":0,\"byteOffset\":${img_off},\"byteLength\":${img_len}}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    let glb = encode_glb_container(doc, bin.view_of())
+
+    let sc = parse_gltf_scene("sparse.glb", glb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+    assert sc.cameras.len() == 1u64
+    assert sc.lights.len() == 1u64
+    assert sc.lights[0u64].kind == .Directional
+    assert approx_f32(sc.lights[0u64].intensity, 3.5f32, 1.0e-5f32)
+    // Sparse override applied at vertex 2: y == 2.5
+    assert approx_f32(sc.meshes[0u64].positions[2u64][1u64], 2.5f32, 1.0e-5f32)
+    // Normalized U16 UV (1.0, 0.0) transformed by scale 2.0 + offset (0.5, 0.25) -> (2.5, 0.25)
+    assert approx_f32(sc.meshes[0u64].uv0[1u64][0u64], 2.5f32, 1.0e-4f32)
+    assert approx_f32(sc.meshes[0u64].uv0[1u64][1u64], 0.25f32, 1.0e-4f32)
+    // KHR_materials_sheen + anisotropy + unlit
+    assert sc.materials[0u64].unlit
+    assert sc.materials[0u64].shading_family == .Unlit
+    assert approx_f32(sc.materials[0u64].sheen_roughness, 0.4f32, 1.0e-5f32)
+    assert approx_f32(sc.materials[0u64].anisotropy_strength, 0.75f32, 1.0e-5f32)
+
+    // Embedded surface extraction (`embedded.rs`)
+    let surf = select_embedded_surface(glb.view_of(), 0u32)?
+    assert surf.material_name == "Velvet"
+    assert bytes_eq(surf.color_bytes.view_of(), png_bytes.view_of())
+}
+
+// ============================================================================
+// 2. Skins, Weight Packing & Custom `ImporterCodecSeam` Hook (Draco/FBX/BasisU)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct MockNativeCodecSeam {}
+
+impl ImporterCodecSeam for MockNativeCodecSeam {
+    fn capabilities(_s: Self) -> CodecCapabilities {
+        CodecCapabilities { has_ufbx: true, has_draco: true, has_basisu: true, has_meshopt: true, has_miniaudio: true, has_brotli: true }
+    }
+    fn decode_fbx(_s: Self, file: str, _data: [u8]) -> ImportedScene fails { ImportError } {
+        let sc = ImportedScene.new(.FbxBinary, file)
+        sc.nodes.push(SceneNode.new("fbx_node", .None))
+        let m = ImportMesh.new("fbx_tri")
+        m.node_index = .Some(0u32)
+        m.positions.push([0.0f32, 0.0f32, 0.0f32]); m.positions.push([1.0f32, 0.0f32, 0.0f32]); m.positions.push([0.0f32, 1.0f32, 0.0f32])
+        m.normals.push([0.0f32, 0.0f32, 1.0f32]); m.normals.push([0.0f32, 0.0f32, 1.0f32]); m.normals.push([0.0f32, 0.0f32, 1.0f32])
+        m.uv0.push([0.0f32, 0.0f32]); m.uv0.push([1.0f32, 0.0f32]); m.uv0.push([0.0f32, 1.0f32])
+        m.indices.push(0u32); m.indices.push(1u32); m.indices.push(2u32)
+        sc.meshes.push(move m)
+        sc
+    }
+    fn decode_draco(_s: Self, _data: [u8], _p: u32, _n: Option<u32>, _u: Option<u32>) -> DracoDecodedPrimitive fails { ImportError } {
+        let ps = Vec.new<[f32; 3]>()
+        ps.push([0.0f32, 0.0f32, 0.0f32]); ps.push([2.0f32, 0.0f32, 0.0f32]); ps.push([0.0f32, 2.0f32, 0.0f32])
+        let ns = Vec.new<[f32; 3]>()
+        ns.push([0.0f32, 0.0f32, 1.0f32]); ns.push([0.0f32, 0.0f32, 1.0f32]); ns.push([0.0f32, 0.0f32, 1.0f32])
+        let uvs = Vec.new<[f32; 2]>()
+        uvs.push([0.0f32, 0.0f32]); uvs.push([1.0f32, 0.0f32]); uvs.push([0.0f32, 1.0f32])
+        let idx = Vec.new<u32>(); idx.push(0u32); idx.push(1u32); idx.push(2u32)
+        DracoDecodedPrimitive { positions: move ps, normals: move ns, uv0: move uvs, indices: move idx }
+    }
+    fn transcode_basisu(_s: Self, _b: [u8], width: u32, height: u32, _uastc: bool) -> DecodedRgba fails { ImportError } {
+        DecodedRgba { width, height, pixels: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4u64, 200u8) }
+    }
+    fn simplify_mesh(_s: Self, _v: [art.ModelVertex], indices: [u32], _t: u64, _e: f32, _l: bool) -> MeshOptResult fails { ImportError } {
+        let out = Vec.with_capacity<u32>(indices.len())
+        for i in 0u64..indices.len() { out.push(indices[i]) }
+        MeshOptResult { indices: move out, achieved_error: 0.0f32 }
+    }
+    fn optimize_vertex_cache(_s: Self, indices: [u32], _vc: u64) -> Vec<u32> {
+        let out = Vec.with_capacity<u32>(indices.len())
+        for i in 0u64..indices.len() { out.push(indices[i]) }
+        out
+    }
+    fn decode_audio(_s: Self, _d: [u8], ch: u32, sr: u32) -> DecodedAudioPcm fails { ImportError } {
+        DecodedAudioPcm { sample_rate: sr, channels: ch, samples: Vec.filled<f32>(ch.to_u64() * 4u64, 0.25f32) }
+    }
+}
+
+test "skin_weights_packing_and_codec_seam_draco_fbx_hooks" {
+    let js: [u16; 6] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16]
+    let ws: [f32; 6] = [0.05f32, 0.50f32, 0.10f32, 0.30f32, 0.20f32, 0.02f32]
+    let (pj, pw) = pack_skin_weights(js, ws, 8u64)?
+    // Top 4 joints must be [1, 3, 4, 2] sorted descending by weight
+    assert pj[0u64] == 1u16 && pj[1u64] == 3u16 && pj[2u64] == 4u16 && pj[3u64] == 2u16
+    let sum = pw[0u64].to_u32() + pw[1u64].to_u32() + pw[2u64].to_u32() + pw[3u64].to_u32()
+    assert sum == 255u32
+
+    // Pure fallback reports CodecUnavailable on FBX & Draco; MockNativeCodecSeam succeeds!
+    let fbx_hdr = "Kaydara FBX Binary  \0\x1a\0"
+    let fbx_raw: [u8] = fbx_hdr
+    assert (try import_scene_auto("hero.fbx", fbx_raw, .None, ImportLimits.default(), PureFallbackCodecSeam {})).is_err()
+    let fbx_sc = import_scene_auto("hero.fbx", fbx_raw, .None, ImportLimits.default(), MockNativeCodecSeam {})?
+    assert fbx_sc.total_triangles() == 1u64
+
+    // Draco hook inside glTF primitive
+    let draco_bin: [u8; 8] = [68u8, 82u8, 65u8, 67u8, 79u8, 0u8, 0u8, 0u8]
+    let draco_doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"d\",\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{},\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":0,\"attributes\":{\"POSITION\":0}}}}]}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8}],\"buffers\":[{\"byteLength\":8}]}"
+    let draco_glb = encode_glb_container(draco_doc, draco_bin)
+    assert (try parse_gltf_scene("d.glb", draco_glb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})).is_err()
+    let d_sc = parse_gltf_scene("d.glb", draco_glb.view_of(), .None, ImportLimits.default(), MockNativeCodecSeam {})?
+    assert d_sc.total_triangles() == 1u64
+    assert approx_f32(d_sc.meshes[0u64].positions[1u64][0u64], 2.0f32, 1.0e-5f32)
+}
+
+// ============================================================================
+// 3. OpenUSD USDA, USDC (`PXR-USDC` + Pure-Blood LZ4), USDZ, UsdSkel, BlendShape
+// ============================================================================
+
+test "usd_lz4_usda_usdc_usdz_skel_and_blendshape" {
+    // 3a. Pure-Blood LZ4 block roundtrip (with overlapping RLE run!)
+    let payload = Vec.new<u8>()
+    for i in 0u64..128u64 { payload.push((65u64 + (i % 4u64)).to_u8()) }
+    for _ in 0u64..64u64 { payload.push(90u8) } // RLE run
+    let comp = lz4_compress_block(payload.view_of())
+    assert comp.len() < payload.len()
+    let decomp = lz4_decompress_block(comp.view_of(), payload.len())?
+    assert bytes_eq(decomp.view_of(), payload.view_of())
+
+    // 3b. OpenUSD integer coding roundtrip
+    let ints_in: [i32; 8] = [0i32, 1i32, 2i32, 100i32, -50i32, 40000i32, 40001i32, -1i32]
+    let ints_enc = usd_encode_ints(ints_in)
+    let ints_dec = usd_decode_ints(ints_enc.view_of(), 8u64)?
+    for i in 0u64..8u64 { assert ints_dec[i] == ints_in[i] }
+
+    // 3c. USDA parsing + Z-up & cm->m normalization
+    let usda = build_golden_usda_fixture()
+    let sc_a = parse_usd_scene("golden.usda", usda.view_of(), ImportLimits.default())?
+    assert sc_a.up_axis == .Z
+    assert approx_f32(sc_a.meters_per_unit, 0.01f32, 1.0e-6f32)
+    assert sc_a.meshes.len() == 1u64
+    assert sc_a.total_triangles() == 2u64
+    assert sc_a.materials.len() == 1u64
+    assert approx_f32(sc_a.materials[0u64].metallic, 0.85f32, 1.0e-5f32)
+    // Z-up + 0.01 scale maps (100,0,50)+(0..100,0,0..100) cm -> X in [1,2] m, Y in [0.5,1.5] m
+    assert approx_f32(sc_a.bounds_min[0u64], 1.0f32, 1.0e-4f32)
+    assert approx_f32(sc_a.bounds_max[0u64], 2.0f32, 1.0e-4f32)
+    assert approx_f32(sc_a.bounds_min[1u64], 0.5f32, 1.0e-4f32)
+    assert approx_f32(sc_a.bounds_max[1u64], 1.5f32, 1.0e-4f32)
+
+    // 3d. Binary PXR-USDC crate parsing (LZ4-compressed tokens/fields/arrays)
+    let usdc = build_golden_usdc_fixture()
+    assert detect_format("crate.usdc", usdc.view_of()) == .Usdc
+    let sc_c = parse_usd_scene("crate.usdc", usdc.view_of(), ImportLimits.default())?
+    assert sc_c.format == .Usdc
+    assert sc_c.up_axis == .Z
+    assert sc_c.total_triangles() == 2u64
+    assert approx_f32(sc_c.bounds_max[0u64] - sc_c.bounds_min[0u64], 1.0f32, 1.0e-4f32)
+
+    // 3e. USDZ archive packaging & unpacking
+    let usdz_entries = Vec.new<(str, Vec<u8>)>()
+    usdz_entries.push(("scene.usdc", move usdc))
+    let usdz = build_stored_zip(usdz_entries.view_of())
+    assert detect_format("asset.usdz", usdz.view_of()) == .Usdz
+    let sc_z = parse_usd_scene("asset.usdz", usdz.view_of(), ImportLimits.default())?
+    assert sc_z.format == .Usdz
+    assert sc_z.total_triangles() == 2u64
+
+    // 3f. Progressive USD blend shape interpolation (`effective_progressive`)
+    let keys: [f64; 2] = [0.5, 1.0]
+    let out_w: [f32; 2] = [0.0f32, 0.0f32]
+    usd_effective_progressive(keys, 0.75, mut out_w)
+    assert approx_f32(out_w[0u64], 0.5f32, 1.0e-5f32)
+    assert approx_f32(out_w[1u64], 0.5f32, 1.0e-5f32)
+}
+
+// ============================================================================
+// 4. OBJ + MTL, Binary/ASCII STL, ASCII/Binary PLY, KTX2, Image/Audio Probes
+// ============================================================================
+
+test "obj_mtl_stl_ply_ktx2_and_media_probes" {
+    let lim = ImportLimits.default()
+
+    // 4a. OBJ + companion MTL inside ArchiveMap
+    let obj_txt = "mtllib mat.mtl\no Panel\nusemtl Brass\ns 1\nv 0 0 0\nv 2 0 0\nv 2 2 0\nv 1 1 0\nv 0 2 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0.5 0.5\nvt 0 1\nf 1/1 2/2 3/3 4/4 5/5\n"
+    let mtl_txt = "newmtl Brass\nKd 0.9 0.7 0.2\nNs 250\nPm 0.95\nd 1.0\nmap_bump -bm 1.5 -s 2 2 -o 0.1 0.2 bump.png\n"
+    let obj_raw: [u8] = obj_txt
+    let mtl_raw: [u8] = mtl_txt
+    let arch = ArchiveMap.new()
+    arch.insert("panel.obj", obj_raw)
+    arch.insert("mat.mtl", mtl_raw)
+    let sc_obj = parse_obj_scene("panel.obj", obj_raw, .Some(arch), lim)?
+    assert sc_obj.total_triangles() == 3u64 // 5-corner concave pentagon -> 3 ear-clipped triangles
+    assert sc_obj.materials.len() == 1u64
+    assert approx_f32(sc_obj.materials[0u64].metallic, 0.95f32, 1.0e-5f32)
+    // Blender Ns=250 -> roughness = 1 - sqrt(250/1000) = 0.5
+    assert approx_f32(sc_obj.materials[0u64].roughness, 0.5f32, 1.0e-4f32)
+    assert approx_f32(sc_obj.materials[0u64].normal_scale, 1.5f32, 1.0e-5f32)
+
+    // 4b. Binary & ASCII STL
+    let stl_bin = build_golden_stl_binary_fixture()
+    let sc_stlb = parse_stl("quad.stl", stl_bin.view_of(), lim)?
+    assert sc_stlb.format == .StlBinary
+    assert sc_stlb.total_triangles() == 2u64
+
+    let stl_asc = "solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n"
+    let stl_asc_raw: [u8] = stl_asc
+    let sc_stla = parse_stl("tri.stl", stl_asc_raw, lim)?
+    assert sc_stla.format == .StlAscii
+    assert sc_stla.total_triangles() == 1u64
+
+    // 4c. Binary LE PLY & ASCII PLY
+    let ply_bin = build_golden_ply_fixture()
+    let sc_plyb = parse_ply("quad.ply", ply_bin.view_of(), lim)?
+    assert sc_plyb.format == .PlyBinaryLe
+    assert sc_plyb.total_triangles() == 2u64
+    assert sc_plyb.meshes[0u64].colors.len() == 4u64
+
+    let ply_asc = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n"
+    let ply_asc_raw: [u8] = ply_asc
+    let sc_plya = parse_ply("tri.ply", ply_asc_raw, lim)?
+    assert sc_plya.format == .PlyAscii
+    assert sc_plya.total_triangles() == 1u64
+
+    // 4d. KTX2 RGBA8 decode + PNG & WAV header probes
+    let ktx = build_golden_ktx2_fixture()
+    let dec = decode_ktx2_rgba(ktx.view_of(), PureFallbackCodecSeam {})?
+    assert dec.width == 4u32 && dec.height == 4u32 && dec.pixels.len() == 64u64
+    let im_ktx = probe_image_metadata(ktx.view_of())?
+    assert im_ktx.format == .Ktx2 && im_ktx.width == 4u32
+
+    let png = art.png_encode_rgba(dec.pixels.view_of(), 4u32, 4u32)?
+    let im_png = probe_image_metadata(png.view_of())?
+    assert im_png.format == .Png && im_png.width == 4u32 && im_png.has_alpha
+
+    // Minimal 44-byte stereo 48kHz 16-bit WAV header + 16 bytes (4 frames)
+    let wav = Vec.new<u8>()
+    push_str_bytes(mut wav, "RIFF"); push_u32_le(mut wav, 52u32); push_str_bytes(mut wav, "WAVE")
+    push_str_bytes(mut wav, "fmt "); push_u32_le(mut wav, 16u32)
+    push_u16_le(mut wav, 1u16); push_u16_le(mut wav, 2u16); push_u32_le(mut wav, 48000u32)
+    push_u32_le(mut wav, 192000u32); push_u16_le(mut wav, 4u16); push_u16_le(mut wav, 16u16)
+    push_str_bytes(mut wav, "data"); push_u32_le(mut wav, 16u32)
+    for _ in 0u64..16u64 { wav.push(0u8) }
+    let am = probe_audio_metadata(wav.view_of())?
+    assert am.format == .Wav && am.sample_rate == 48000u32 && am.channels == 2u16 && am.total_frames == 4u64
+}
+
+// ============================================================================
+// 5. Validation, Malformed Input Rejection & `std.fuel` / `MemoryBudget`
+// ============================================================================
+
+test "malformed_inputs_and_fuel_memory_budget_rejection" {
+    let lim = ImportLimits.strict_untrusted()
+    let seam = PureFallbackCodecSeam {}
+
+    // Missing accessor ref rejected before allocating
+    let bad_gltf = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":9}}]}]}"
+    let bad_raw: [u8] = bad_gltf
+    assert (try check_gltf_document(bad_raw)).is_err()
+
+    // Truncated GLB rejected
+    let trunc_glb: [u8; 16] = [103u8, 108u8, 84u8, 70u8, 2u8, 0u8, 0u8, 0u8, 100u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8]
+    assert (try parse_gltf_scene("t.glb", trunc_glb, .None, lim, seam)).is_err()
+
+    // Node cycle rejected
+    let cycle_gltf = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}"
+    let cyc_raw: [u8] = cycle_gltf
+    assert (try parse_gltf_scene("cyc.gltf", cyc_raw, .None, lim, seam)).is_err()
+
+    // Malformed USDC truncated header rejected
+    let bad_usdc: [u8; 16] = [80u8, 88u8, 82u8, 45u8, 85u8, 83u8, 68u8, 67u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try validate_usdc_budget(bad_usdc)).is_err()
+
+    // KTX v1 explicitly rejected
+    let ktx1: [u8; 12] = [0xabu8, 0x4bu8, 0x54u8, 0x58u8, 0x20u8, 0x31u8, 0x31u8, 0xbbu8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    assert is_ktx_container(ktx1)
+    assert (try validate_ktx2_header(ktx1)).is_err()
+
+    // ZIP path traversal rejected
+    let bad_zip_entries = Vec.new<(str, Vec<u8>)>()
+    let dummy = Vec.new<u8>(); dummy.push(1u8)
+    bad_zip_entries.push(("../escape.obj", move dummy))
+    let bad_zip = build_stored_zip(bad_zip_entries.view_of())
+    assert (try parse_zip_archive(bad_zip.view_of(), 1024u64)).is_err()
+
+    // Tight MemoryBudget & FuelBudget deterministically catch oversized / runaway imports
+    let glb = build_golden_glb_fixture()
+    let tiny_mem = ImportLimits.strict_untrusted()
+    tiny_mem.memory_budget = 64u64
+    assert (try import_and_cook_metered("m.glb", glb.view_of(), CookSettings.default(), tiny_mem, seam)).is_err()
+
+    let tiny_fuel = ImportLimits.strict_untrusted()
+    tiny_fuel.fuel_budget = 1u64
+    assert (try import_and_cook_metered("f.glb", glb.view_of(), CookSettings.default(), tiny_fuel, seam)).is_err()
+
+    // Sufficient budget succeeds cleanly and reports fuel_consumed > 0
+    let ok_out = import_and_cook_metered("ok.glb", glb.view_of(), CookSettings.default(), lim, seam)?
+    assert ok_out.fuel_consumed > 0u64
+    assert ok_out.package.digest_hex.len() == 64u64
+}
+
+// ============================================================================
+// 6. Cooking & `art` Integration (Weld, Bake, VMD1, ART1, MAT1, Chunks)
+// ============================================================================
+
+test "cooking_weld_vmd1_art1_mat1_and_chunk_budgets" {
+    // Vertex welding eliminates exact duplicates including -0.0 == +0.0
+    let verts = Vec.new<art.ModelVertex>()
+    verts.push(art.ModelVertex.new(pe_math.Vec3.new(-0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero()))
+    verts.push(art.ModelVertex.new(pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_x()))
+    verts.push(art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.unit_y()))
+    verts.push(art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.zero())) // dup of 0
+    let inds = Vec.new<u32>()
+    inds.push(0u32); inds.push(1u32); inds.push(2u32)
+    inds.push(3u32); inds.push(1u32); inds.push(2u32)
+    let welded = weld_model_vertices(mut verts, mut inds)
+    assert welded == 1u64
+    assert verts.len() == 3u64
+    assert inds[3u64] == 0u32
+
+    // VMD1 roundtrip + static art.Mesh cooking
+    let glb2 = build_two_slot_static_glb()
+    let sc = parse_gltf_scene("prop.glb", glb2.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+    let art_mesh = cook_static_scene_to_art_mesh(sc)?
+    assert art_mesh.verts.len() == 6u64
+    assert art_mesh.indices.len() == 6u64
+
+    let pkg = cook_scene(mut sc, CookSettings.default(), ImportLimits.default(), PureFallbackCodecSeam {})?
+    let vmd = encode_vmd1(pkg)
+    let sum = decode_vmd1_summary(vmd.view_of())?
+    assert sum.version == 1u32
+    assert sum.vertex_count == pkg.vertices.len().to_u32()
+    assert sum.index_count == pkg.indices.len().to_u32()
+    assert sum.piece_count == 2u32
+    assert sum.blake3_hex == pkg.digest_hex
+
+    // Prototype texture_domain & spatial chunk budgets
+    let uv_samples: [[f32; 2]; 3] = [[1.2f32, -0.5f32], [2.9f32, 0.4f32], [1.5f32, 1.2f32]]
+    let (orig, tiles) = prototype_texture_domain(uv_samples)?
+    assert approx_f32(orig[0u64], 1.0f32, 1.0e-5f32)
+    assert approx_f32(orig[1u64], -1.0f32, 1.0e-5f32)
+    assert tiles == 3u8
+
+    let caps = distribute_chunk_caps([1000u64, 3000u64], 10u64, 512u64)
+    assert caps.len() == 2u64 && caps[1u64] > caps[0u64]
+    let budgets = allocate_coarse_budgets([200u64, 600u64], 200u64)
+    assert budgets[0u64] == 50u64 && budgets[1u64] == 150u64
+}
+
+// ============================================================================
+// 7. `SimPool` Parallel Batch Cooking Bit-Exactness (1T == 2T == 4T == 8T)
+// ============================================================================
+
+test "simpool_parallel_batch_cooking_bit_exact_1_2_4_8_threads" {
+    let items = Vec.new<BatchImportItem>()
+    items.push(BatchImportItem { file: "a.glb", bytes: build_golden_glb_fixture() })
+    items.push(BatchImportItem { file: "b.glb", bytes: build_two_slot_static_glb() })
+    items.push(BatchImportItem { file: "c.usda", bytes: build_golden_usda_fixture() })
+    items.push(BatchImportItem { file: "d.usdc", bytes: build_golden_usdc_fixture() })
+    items.push(BatchImportItem { file: "e.obj", bytes: build_golden_obj_fixture() })
+    items.push(BatchImportItem { file: "f.stl", bytes: build_golden_stl_binary_fixture() })
+    items.push(BatchImportItem { file: "g.ply", bytes: build_golden_ply_fixture() })
+    items.push(BatchImportItem { file: "h.glb", bytes: build_golden_glb_fixture() })
+
+    let cfg = CookSettings.default()
+    let lim = ImportLimits.default()
+    let r1 = std.sync.SimPool.with_threads<Vec<BatchCookResult>>(1u64, || cook_batch_parallel(items.view_of(), cfg, lim))
+    let r2 = std.sync.SimPool.with_threads<Vec<BatchCookResult>>(2u64, || cook_batch_parallel(items.view_of(), cfg, lim))
+    let r4 = std.sync.SimPool.with_threads<Vec<BatchCookResult>>(4u64, || cook_batch_parallel(items.view_of(), cfg, lim))
+    let r8 = std.sync.SimPool.with_threads<Vec<BatchCookResult>>(8u64, || cook_batch_parallel(items.view_of(), cfg, lim))
+
+    assert r1.len() == 8u64
+    for i in 0u64..8u64 {
+        assert r1[i].ok && r2[i].ok && r4[i].ok && r8[i].ok
+        assert r1[i].digest_hex == r2[i].digest_hex
+        assert r1[i].digest_hex == r4[i].digest_hex
+        assert r1[i].digest_hex == r8[i].digest_hex
+        assert r1[i].vertices == r4[i].vertices
+        assert r1[i].triangles == r8[i].triangles
+    }
+}
+
+// ============================================================================
+// 8. `ImportersAuthorPlugin`: 28 Commands, 3 Schemas, Grants & `@world_coord`
+// ============================================================================
+
+test "author_plugin_28_commands_schemas_grants_and_world_coord" {
+    let ap = ImportersAuthorPlugin.new()
+    assert pe_plugin.AuthorPlugin.id(ap).as_str() == "importers"
+
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    assert reg.len() == 28u64
+    assert reg.contains("fab.search")
+    assert reg.contains("fab.acquire")
+    assert reg.contains("fab.import")
+    assert reg.contains("models.swap")
+    assert reg.contains("models.prepare")
+    assert reg.contains("import.probe")
+    assert reg.contains("import.validate")
+    assert reg.contains("import.model")
+    assert reg.contains("import.batch")
+    assert reg.contains("import.ktx2")
+
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut sreg)?
+    assert sreg.len() == 3u64
+    assert sreg.contains("importers.model")
+    assert sreg.contains("importers.material_slot")
+    assert sreg.contains("importers.rig")
+
+    // Grant enforcement: Read-only context rejected on Stage, Acquire, and Execute commands
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r_1")
+    let obj_b64 = pe_codec.base64_encode(build_golden_obj_fixture().view_of())
+    let probe_out = pe_plugin.dispatch_author_command(ap, reg, mut ro_ctx, "import.probe", "{\"file\":\"mesh.obj\",\"dataBase64\":\"${obj_b64}\"}")?
+    assert probe_out.contains("\"format\":\"obj\"")
+    let val_out = pe_plugin.dispatch_author_command(ap, reg, mut ro_ctx, "import.validate", "{\"file\":\"mesh.obj\",\"dataBase64\":\"${obj_b64}\"}")?
+    assert val_out.contains("\"valid\":true")
+
+    assert (try pe_plugin.dispatch_author_command(ap, reg, mut ro_ctx, "import.model", "{\"file\":\"mesh.obj\",\"dataBase64\":\"${obj_b64}\"}")).is_err()
+    assert (try pe_plugin.dispatch_author_command(ap, reg, mut ro_ctx, "fab.acquire", "{}")).is_err()
+    assert (try pe_plugin.dispatch_author_command(ap, reg, mut ro_ctx, "models.swap", "{}")).is_err()
+
+    // Full grants succeed on Stage commands (`import.model`, `import.batch`) and `import.ktx2`
+    let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_2")
+    let cook_out = pe_plugin.dispatch_author_command(ap, reg, mut full_ctx, "import.model", "{\"file\":\"mesh.obj\",\"dataBase64\":\"${obj_b64}\"}")?
+    assert cook_out.contains("\"triangles\":4")
+    let ktx_b64 = pe_codec.base64_encode(build_golden_ktx2_fixture().view_of())
+    let ktx_out = pe_plugin.dispatch_author_command(ap, reg, mut full_ctx, "import.ktx2", "{\"dataBase64\":\"${ktx_b64}\"}")?
+    assert ktx_out.contains("\"width\":4")
+
+    // `@world_coord` floating-origin rebase invariance
+    assert std.WorldCoord.world_coord_field_count<ImporterWorldAnchor>() == 2u64
+    let anchor = ImporterWorldAnchor.zero()
+    anchor.rebase(std.WorldPos { x: 1000.0, y: 0.0, z: -2500.0 })
+    anchor.rebase(std.WorldPos { x: -1000.0, y: 0.0, z: 2500.0 })
+    assert anchor.origin.x == 0.0 && anchor.origin.z == 0.0
+}
+
+// ============================================================================
+// 9. `pkg/verify` Seeded Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_lz4_skin_weights_earcut_and_glb_container" {
+    // PBT 1: LZ4 block compress/decompress roundtrip (48 trials)
+    verify.property(seed: 20261226u64, trials: 48u64) { mut t =>
+        let len = t.uint_span(1u64, 512u64)
+        let alphabet = t.uint_span(1u64, 16u64)
+        let data = Vec.with_capacity<u8>(len)
+        for i in 0u64..len {
+            let v = t.uint_span(0u64, alphabet).to_u8()
+            data.push(65u8 + v)
+        }
+        let comp = lz4_compress_block(data.view_of())
+        let .Ok(back) = try lz4_decompress_block(comp.view_of(), len) else { return false }
+        bytes_eq(back.view_of(), data.view_of())
+    }
+
+    // PBT 2: Skin weight packing sums exactly to 255 & matches error-diffusion quantization bounds (64 trials)
+    verify.property(seed: 771133u64, trials: 64u64) { mut t =>
+        let js: [u16; 6] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16]
+        let ws: [f32; 6] = [
+            t.uint_span(1u64, 1000u64).to_f32(),
+            t.uint_span(0u64, 1000u64).to_f32(),
+            t.uint_span(0u64, 1000u64).to_f32(),
+            t.uint_span(0u64, 1000u64).to_f32(),
+            t.uint_span(0u64, 1000u64).to_f32(),
+            t.uint_span(0u64, 1000u64).to_f32(),
+        ]
+        let .Ok((pj, pw)) = try pack_skin_weights(js, ws, 8u64) else { return false }
+        let s = pw[0u64].to_u32() + pw[1u64].to_u32() + pw[2u64].to_u32() + pw[3u64].to_u32()
+        // Cumulative error-diffusion guarantees exact sum==255 and descending weights within 1 ULP
+        s == 255u32
+            && pj[0u64] < 8u16 && pj[1u64] < 8u16 && pj[2u64] < 8u16 && pj[3u64] < 8u16
+            && pw[0u64].to_u32() + 1u32 >= pw[1u64].to_u32()
+            && pw[1u64].to_u32() + 1u32 >= pw[2u64].to_u32()
+            && pw[2u64].to_u32() + 1u32 >= pw[3u64].to_u32()
+    }
+
+    // PBT 3: Convex N-gon ear-clipping always emits N-2 triangles (32 trials)
+    verify.property(seed: 334455u64, trials: 32u64) { mut t =>
+        let n = t.uint_span(3u64, 16u64)
+        let pts = Vec.with_capacity<pe_math.Vec3>(n)
+        for i in 0u64..n {
+            let ang = pe_math.TAU_F32 * i.to_f32() / n.to_f32()
+            let (s, c) = std.f32.sin_cos(ang)
+            pts.push(pe_math.Vec3.new(c * 2.0f32, s * 2.0f32, 0.0f32))
+        }
+        let tris = Vec.new<[u64; 3]>()
+        let exact = triangulate_polygon(pts.view_of(), mut tris)
+        exact && tris.len() == n - 2u64
+    }
+
+    // PBT 4: GLB container encode/decode preserves BIN prefix exactly (32 trials)
+    verify.property(seed: 992211u64, trials: 32u64) { mut t =>
+        let blen = t.uint_span(1u64, 128u64)
+        let bin = Vec.with_capacity<u8>(blen)
+        for i in 0u64..blen { bin.push(((i * 31u64 + blen) & 255u64).to_u8()) }
+        let glb = encode_glb_container("{\"asset\":{\"version\":\"2.0\"}}", bin.view_of())
+        let .Ok(sp) = try parse_glb_container(glb.view_of()) else { return false }
+        match sp.bin_chunk {
+            .Some(b) => b.len() >= blen && bytes_eq(b.view_of()[0u64..blen], bin.view_of())
+            .None => false
+        }
+    }
+}
+
+// ============================================================================
+// 10. Rust `f51dca77f` 10-Check Differential Oracle & Wasm Session Smoke
+// ============================================================================
+
+test "rust_f51dca77f_10_check_differential_parity_oracle" {
+    assert verify_rust_f51dca77f_oracle_mask() == 0x3ffu32
+    assert verify_rust_f51dca77f_oracle() == 10u32
+}
+
+test "wasm_session_native_smoke_and_all_6_scenarios" {
+    let hex: [u8; 64] = [0u8; 64]
+    for idx in 0u32..6u32 {
+        assert run_importer_scenario_digest(idx, mut hex) == 64u32
+    }
+    let h = importer_session_open_handle()
+    assert h != 0u64
+    assert importer_session_step_handle(h) == 1u32
+    assert importer_session_digest_handle(h, mut hex) == 64u32
+    let d1 = std.text.from_utf8_lossy(hex)
+    assert importer_session_step_handle(h) == 2u32
+    assert importer_session_digest_handle(h, mut hex) == 64u32
+    let d2 = std.text.from_utf8_lossy(hex)
+    assert d1 == d2
+    assert importer_session_close_handle(h)
+}
+
+// ============================================================================
+// 11. Wave 3D PBT & Fuzzer Regression Tests (Bugs #1, #2, #3)
+// ============================================================================
+
+test "regression_bug1_chunk_caps_and_coarse_budget_conservation" {
+    // Witness: bt1_21_p_asset_1_caps_coarse_14838107336711169466_7_z7_8_2_0
+    let z7: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let c_z7 = distribute_chunk_caps(z7, 8u64, 2u64)
+    assert c_z7.len() == 7u64
+    assert c_z7[0u64] == 2u64 && c_z7[1u64] == 1u64 && c_z7[6u64] == 1u64
+    let a_z7 = allocate_coarse_budgets(z7, 0u64)
+    for i in 0u64..7u64 { assert a_z7[i] == 0u64 }
+
+    // Pinned BUG-008 zero-triangle cases & exact optimize.rs unit vectors
+    let b008 = allocate_coarse_budgets([0u64, 1u64], 3u64)
+    assert b008.len() == 2u64 && b008[0u64] == 0u64 && b008[1u64] == 1u64
+    let b_z2 = allocate_coarse_budgets([0u64, 10u64, 0u64, 10u64], 6u64)
+    assert b_z2[0u64] == 0u64 && b_z2[1u64] == 3u64 && b_z2[2u64] == 0u64 && b_z2[3u64] == 3u64
+    let b_ex = allocate_coarse_budgets([5000u64, 3000u64, 1500u64, 500u64], 2400u64)
+    assert b_ex[0u64] == 1200u64 && b_ex[1u64] == 720u64 && b_ex[2u64] == 360u64 && b_ex[3u64] == 120u64
+    let b_tiny = allocate_coarse_budgets([100u64, 100u64, 100u64], 2u64)
+    assert b_tiny[0u64] == 1u64 && b_tiny[1u64] == 1u64 && b_tiny[2u64] == 1u64
+
+    let c_eq = distribute_chunk_caps([100_000u64, 50_000u64, 50_000u64], 256u64, 64u64)
+    assert c_eq[0u64] == 64u64 && c_eq[1u64] == 64u64 && c_eq[2u64] == 64u64
+    let c_rem = distribute_chunk_caps([100_000u64, 100_000u64, 100_000u64, 10_000u64, 10_000u64, 10_000u64], 256u64, 64u64)
+    assert c_rem[0u64] == 64u64 && c_rem[1u64] == 64u64 && c_rem[2u64] == 64u64
+    assert c_rem[3u64] == 22u64 && c_rem[4u64] == 21u64 && c_rem[5u64] == 21u64
+
+    // Full P-ASSET-1 conservation PBT (300 seeded trials)
+    verify.property(seed: 14838107336711169466u64, trials: 300u64) { mut t =>
+        let k = t.uint_span(0u64, 16u64)
+        let weights = Vec.with_capacity<u64>(k)
+        for _ in 0u64..k {
+            let is_zero = t.uint_span(0u64, 3u64) == 0u64
+            weights.push(if is_zero { 0u64 } else { t.uint_span(0u64, 500u64) })
+        }
+        let total_cap = t.uint_span(0u64, 64u64)
+        let per_batch = t.uint_span(0u64, 32u64)
+        let coarse_budget = t.uint_span(0u64, 2000u64)
+
+        let caps = distribute_chunk_caps(weights.view_of(), total_cap, per_batch)
+        if caps.len() != k { return false }
+        if k > 0u64 && per_batch >= 2u64 && total_cap > k {
+            let sum: u64 = 0u64
+            for i in 0u64..k {
+                if caps[i] < 1u64 || caps[i] > per_batch { return false }
+                sum += caps[i]
+            }
+            let max_tot = k * per_batch
+            let expected = if total_cap < max_tot { total_cap } else { max_tot }
+            if sum != expected { return false }
+        }
+
+        let alloc = allocate_coarse_budgets(weights.view_of(), coarse_budget)
+        if alloc.len() != k { return false }
+        let total_tris: u64 = 0u64
+        let non_empty: u64 = 0u64
+        let alloc_sum: u64 = 0u64
+        for i in 0u64..k {
+            total_tris += weights[i]
+            if weights[i] > 0u64 { non_empty += 1u64 }
+            alloc_sum += alloc[i]
+            if alloc[i] > weights[i] { return false }
+        }
+        for i in 0u64..k {
+            if weights[i] > 0u64 && coarse_budget >= non_empty && alloc[i] < 1u64 {
+                return false
+            }
+        }
+        if total_tris > 0u64 && coarse_budget >= non_empty {
+            let exp_sum = if coarse_budget < total_tris { coarse_budget } else { total_tris }
+            if alloc_sum != exp_sum { return false }
+        }
+        true
+    }
+}
+
+test "regression_bug2_usdc_malformed_clen_and_fuzzed_stage_no_trap" {
+    let base = build_golden_usdc_fixture()
+    // 1. Corrupt compressed array clen header bytes (at offset 96+8 = 104 for points Vec3f[]) to u64::MAX
+    let corrupt_max = Vec.with_capacity<u8>(base.len())
+    for i in 0u64..base.len() { corrupt_max.push(base[i]) }
+    for k in 0u64..8u64 {
+        if 104u64 + k < corrupt_max.len() { corrupt_max[104u64 + k] = 0xffu8 }
+    }
+    assert (try parse_usdc_stage(corrupt_max.view_of())).is_err()
+
+    // 2. Corrupt clen to slightly past EOF and truncate mid-payload
+    let corrupt_oob = Vec.with_capacity<u8>(base.len())
+    for i in 0u64..base.len() { corrupt_oob.push(base[i]) }
+    corrupt_oob[104u64] = 0x00u8; corrupt_oob[105u64] = 0x00u8; corrupt_oob[106u64] = 0x10u8
+    assert (try parse_usdc_stage(corrupt_oob.view_of())).is_err()
+
+    // 3. Fuzz 128 byte-mutated USDC payloads directly through `parse_usdc_stage` (must never trap!)
+    verify.property(seed: 0x55534443_0002u64, trials: 128u64) { mut t =>
+        let mut_buf = Vec.with_capacity<u8>(base.len())
+        for i in 0u64..base.len() { mut_buf.push(base[i]) }
+        let edits = t.uint_span(1u64, 12u64)
+        for _ in 0u64..edits {
+            let pos = t.uint_span(0u64, mut_buf.len() - 1u64)
+            mut_buf[pos] = t.uint_span(0u64, 255u64).to_u8()
+        }
+        let trunc = t.uint_span(0u64, 4u64) == 0u64
+        let end = if trunc { t.uint_span(0u64, mut_buf.len()) } else { mut_buf.len() }
+        let view = mut_buf.view_of()[0u64..end]
+        let res = std.fuel.run_metered<bool>(500_000u64, || -> bool {
+            let _ = try parse_usdc_stage(view)
+            true
+        })
+        res is .Ok(true)
+    }
+}
+
+test "regression_bug3_usda_non_ident_punctuation_and_fuzzed_stage_no_hang" {
+    // All 5 previously non-advancing USDA punctuation cases must terminate immediately with `.Err` or `.Ok`
+    let cases = Vec.new<str>()
+    cases.push("#usda 1.0\ndef Mesh \"M\" { token[] x = [???] }\n")
+    cases.push("#usda 1.0\ndef Mesh \"M\" { custom[] x = [\"a\", @@@, ???] }\n")
+    cases.push("#usda 1.0\ndef Mesh \"M\" { rel r = [</A>, ???] }\n")
+    cases.push("#usda 1.0\ndef Mesh \"M\" { uniform rel r = [</A>, ???] }\n")
+    cases.push("#usda 1.0\ndef Mesh \"M\" { uniform = ???; float x = ((((((((((((((((((1)))))))))))))))))) }\n")
+    cases.push("#usda 1.0\n( upAxis = ??? )\ndef Mesh \"M\" { float a = ; float b = } }\n")
+    cases.push("#usda 1.0\ndef Mesh \"M\" { float3[] p.timeSamples = { 0: ??? } }\n")
+
+    for i in 0u64..cases.len() {
+        let raw: [u8] = cases[i]
+        let res = std.fuel.run_metered<bool>(50_000u64, || -> bool {
+            let _ = try parse_usda_stage(raw)
+            true
+        })
+        assert res is .Ok(true)
+    }
+
+    // Fuzz 128 byte-mutated USDA payloads directly through `parse_usda_stage` under tight fuel
+    let base = build_golden_usda_fixture()
+    verify.property(seed: 0x55534441_0003u64, trials: 128u64) { mut t =>
+        let mut_buf = Vec.with_capacity<u8>(base.len())
+        for i in 0u64..base.len() { mut_buf.push(base[i]) }
+        let edits = t.uint_span(1u64, 16u64)
+        for _ in 0u64..edits {
+            let pos = t.uint_span(0u64, mut_buf.len() - 1u64)
+            mut_buf[pos] = t.uint_span(0u64, 255u64).to_u8()
+        }
+        let view = mut_buf.view_of()
+        let res = std.fuel.run_metered<bool>(200_000u64, || -> bool {
+            let _ = try parse_usda_stage(view)
+            true
+        })
+        res is .Ok(true)
+    }
+}
+
+// ============================================================================
+// 12. `origin/main` (`8cb8a1e02`) Parity Tests (`d0bb1b397`, `0af3367f3`, `01b906f6a`, `868a899df`)
+// ============================================================================
+
+test "origin_main_d0bb1b397_prepared_textures_whole_returns_full_mip0" {
+    let edge = 64u32
+    let n = edge.to_u64() * edge.to_u64()
+    let rgba = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..n {
+        rgba.push(200u8)
+        rgba.push(110u8)
+        rgba.push(40u8)
+        rgba.push(255u8)
+    }
+    let pkt = cook_material_tile_mat1(0u32, rgba.view_of(), edge, edge, true)?
+    let pkts = Vec.with_capacity<Vec<u8>>(1u64)
+    pkts.push(move pkt)
+    let .Some(tex) = PreparedTextures.from_mat1_packets(pkts.view_of())? else {
+        assert false
+        return
+    }
+    let .Some(whole) = tex.whole(0u32) else {
+        assert false
+        return
+    }
+    assert whole.edge == 64u32
+    assert whole.color.len() == n * 4u64
+    assert whole.response.len() == n * 4u64
+    // Red channel dominates over green and blue, alpha preserved at 255
+    assert whole.color[0u64] > whole.color[1u64] && whole.color[1u64] > whole.color[2u64]
+    assert whole.color[3u64] == 255u8
+    assert tex.whole(1u32) is .None
+}
+
+test "origin_main_0af3367f3_pool_keeps_high_slots_and_reports_browser_layers" {
+    let surf_slots: [u32; 2] = [0u32, 127u32]
+    let pool = TextureLayerPool.from_surface_slots(surf_slots)
+    let lim = MAX_MODEL_TEXTURES.to_u32()
+    for slot in 1u32..lim {
+        if slot == 127u32 { continue }
+        let dig = "${slot}"
+        let placed = pool.place(dig)
+        assert placed.first && placed.slot == .Some(slot)
+        let shared = pool.place(dig)
+        assert !shared.first && shared.slot == .Some(slot)
+    }
+    assert pool.unique() == MAX_MODEL_TEXTURES
+    let extra1 = pool.place("extra")
+    assert extra1.slot is .None && extra1.first
+    let extra2 = pool.place("extra")
+    assert extra2.slot is .None && !extra2.first
+    assert pool.unique() == MAX_MODEL_TEXTURES + 1u64
+    assert pool.needs() == MAX_MODEL_TEXTURES + 1u64
+
+    // Sparse high slot (299) counts gap slots toward GPU array depth `needs()`
+    let far_slots: [u32; 2] = [0u32, 299u32]
+    let far = TextureLayerPool.from_surface_slots(far_slots)
+    assert far.unique() == 2u64
+    assert far.needs() == 300u64
+
+    // `texture_usage_report` emits browser limit (256) and max needs across levels
+    let lvls = Vec.with_capacity<TextureUsageLevel>(2u64)
+    lvls.push(TextureUsageLevel { level: .Some("town"), stored: 20u64, unique: 12u64, needs: 12u64 })
+    lvls.push(TextureUsageLevel { level: .Some("castle"), stored: 10u64, unique: 2u64, needs: 300u64 })
+    let rep = texture_usage_report(lvls.view_of())?
+    let .Some(browser_v) = rep.get_view("browser") else { assert false; return }
+    let .Some(lim_v) = browser_v.get_view("limit") else { assert false; return }
+    let .Some(needs_v) = browser_v.get_view("needs") else { assert false; return }
+    assert lim_v.as_u64() == .Some(art.BROWSER_LAYERS)
+    assert needs_v.as_u64() == .Some(300u64)
+}
+
+test "origin_main_01b906f6a_models_prepare_live_groom_one_of_schema" {
+    let schema = std.json.Value.parse(models_prepare_schema_json()) catch {
+        std.json.Bad { .. } => { assert false; .Null }
+    }
+    assert schema.get_view("oneOf") is .Some(.List { .. })
+    let .Some(p1) = schema.get_view("properties") else { assert false; return }
+    let .Some(p2) = p1.get_view("settings") else { assert false; return }
+    let .Some(props) = p2.get_view("properties") else { assert false; return }
+    let .Some(groom) = props.get_view("liveGroom") else { assert false; return }
+    if groom.get_view("oneOf") is .Some(.List { items }) {
+        assert items.len() == 2u64
+        let .Some(t0) = items[0u64].get_view("type") else { assert false; return }
+        assert t0.as_str() == .Some("boolean")
+        let .Some(obj_props) = items[1u64].get_view("properties") else { assert false; return }
+        assert obj_props.get_view("ftlDamping") is .Some(.Object { .. })
+        assert obj_props.get_view("maxHeadStep") is .Some(.Object { .. })
+        assert obj_props.get_view("substeps") is .Some(.Object { .. })
+    } else {
+        assert false
+    }
+}
+
+test "origin_main_868a899df_incremental_live_snapshot_reads_only_diffs" {
+    let m1 = pe_codec.SortedMap.new<str>()
+    let _ = m1.insert("hero", "aaa111")
+    let _ = m1.insert("tree", "bbb222")
+    let _ = m1.insert("house", "ccc333")
+
+    let old_reads: u64 = 0u64
+    let old = LiveSnapshot.read("build-1", m1, |_id, _d| -> u64 {
+        old_reads += 1u64
+        1024u64
+    })
+    assert old_reads == 3u64 && old.assets_read == 3u64 && old.assets_reused == 0u64
+
+    // Only "hero" changed in build-2; "tree" and "house" must be reused without reading.
+    let m2 = pe_codec.SortedMap.new<str>()
+    let _ = m2.insert("hero", "aaa999")
+    let _ = m2.insert("tree", "bbb222")
+    let _ = m2.insert("house", "ccc333")
+
+    let next_reads: u64 = 0u64
+    let next = LiveSnapshot.next("build-2", m2, old, |id, _d| -> u64 {
+        assert id == "hero"
+        next_reads += 1u64
+        2048u64
+    })
+    assert next_reads == 1u64
+    assert next.assets_read == 1u64
+    assert next.assets_reused == 2u64
+    let .Some(hero_e) = next.assets.get_view("hero") else { assert false; return }
+    let .Some(tree_e) = next.assets.get_view("tree") else { assert false; return }
+    assert hero_e.payload_bytes == 2048u64
+    assert tree_e.payload_bytes == 1024u64
+}
+
+test "origin_main_0f7768b74_prepared_textures_edges_reads_headers_without_unpacking" {
+    // 1. Real cooked MAT1 tile at 64x64 + synthetic 256x256 stream with multi-mip (64 + 256 -> max 256)
+    let edge64 = 64u32
+    let n64 = edge64.to_u64() * edge64.to_u64()
+    let rgba64 = Vec.filled<u8>(n64 * 4u64, 180u8)
+    let pkt64 = cook_material_tile_mat1(0u32, rgba64.view_of(), edge64, edge64, false)?
+
+    // Construct a multi-tile MAT1 stream (64 + 256) whose compressed JPEG/deflate payloads are
+    // deliberately un-decodable garbage bytes: `edges()` MUST succeed without unpacking any pixels!
+    let fake_jpg: [u8; 4] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    let fake_def: [u8; 4] = [0x00u8, 0xffu8, 0x55u8, 0xaau8]
+    let tile_lo = art.write_mat1_packet(1u32, 64u32, art.MAT_FLAG_MODEL, fake_jpg, fake_jpg, fake_def)
+    let tile_hi = art.write_mat1_packet(1u32, 256u32, art.MAT_FLAG_MODEL, fake_jpg, fake_jpg, fake_def)
+    let combined = Vec.with_capacity<u8>(tile_lo.len() + tile_hi.len())
+    for i in 0u64..tile_lo.len() { combined.push(tile_lo[i]) }
+    for i in 0u64..tile_hi.len() { combined.push(tile_hi[i]) }
+
+    // Decoding pixels from `combined` MUST fail (proving the payload cannot be unpacked),
+    // while `PreparedTextures.edges` reads `[64, 256]` straight from headers!
+    assert (try decode_mat1_whole_mip(combined.view_of())).is_err()
+
+    let maps = Vec.with_capacity<Vec<u8>>(2u64)
+    maps.push(move pkt64)
+    maps.push(move combined)
+    let edges = PreparedTextures.edges(maps.view_of())?
+    assert edges.len() == 2u64
+    assert edges[0u64] == 64u32
+    assert edges[1u64] == 256u32
+
+    // Empty stream returns 0 edge; empty list returns empty edges.
+    let empty_bytes: [u8; 0] = []
+    assert mat1_stream_max_edge(empty_bytes)? == 0u32
+    let empty_maps: [Vec<u8>; 0] = []
+    assert PreparedTextures.edges(empty_maps)?.is_empty()
+
+    // Invalid magic or truncated header fails cleanly.
+    let bad_hdr: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    assert (try mat1_stream_max_edge(bad_hdr)).is_err()
+}

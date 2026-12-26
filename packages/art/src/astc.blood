@@ -1,0 +1,699 @@
+/// Pure-Blood deterministic ASTC 4x4 LDR block encoder (`astc-4x4-unorm`) — vectorized onto
+/// Venom v4 hardware SIMD (`std.simd.{f32x8, f32x4, i32x8, i32x4, u32x8}`), 0-ULP bit-exact
+/// parity with `crates/art/src/material/astc.rs` (`f51dca77f`).
+/// Emits void-extent, RGB direct (mode 8, 4-bit weights, 192-level endpoints),
+/// RGBA direct (mode 12, 3-bit weights, 192-level endpoints), and RGBA dual-plane
+/// alpha (mode 12, 2-bit weights, 48-level endpoints).
+namespace art
+
+priv const ASTC_WEIGHTS4: [i32; 16] = [
+    0i32, 4i32, 8i32, 12i32, 17i32, 21i32, 25i32, 29i32,
+    35i32, 39i32, 43i32, 47i32, 52i32, 56i32, 60i32, 64i32,
+]
+priv const ASTC_WEIGHTS3: [i32; 8] = [0i32, 9i32, 18i32, 27i32, 37i32, 46i32, 55i32, 64i32]
+priv const ASTC_WEIGHTS2: [i32; 4] = [0i32, 21i32, 43i32, 64i32]
+
+priv const ASTC_MODE_4BIT: u64 = 0x242u64
+priv const ASTC_MODE_3BIT: u64 = 0x53u64
+priv const ASTC_MODE_DUAL_2BIT: u64 = 0x442u64
+
+/// The five trits packed inside a single byte, least significant first.
+@deterministic
+pub fn astc_unpack_trits(t: u32) -> [u32; 5] {
+    let c: u32 = 0u32
+    let t3: u32 = 0u32
+    let t4: u32 = 0u32
+    if ((t >> 2u32) & 7u32) == 7u32 {
+        c = ((t >> 5u32) << 2u32) | (t & 3u32)
+        t3 = 2u32
+        t4 = 2u32
+    } else {
+        c = t & 31u32
+        if ((t >> 5u32) & 3u32) == 3u32 {
+            t4 = 2u32
+            t3 = t >> 7u32
+        } else {
+            t4 = t >> 7u32
+            t3 = (t >> 5u32) & 3u32
+        }
+    }
+    let t0: u32 = 0u32
+    let t1: u32 = 0u32
+    let t2: u32 = 0u32
+    if (c & 3u32) == 3u32 {
+        t2 = 2u32
+        t1 = c >> 4u32
+        let b3 = (c >> 3u32) & 1u32
+        let b2 = (c >> 2u32) & 1u32
+        t0 = (b3 << 1u32) | (b2 & (1u32 - b3))
+    } else if ((c >> 2u32) & 3u32) == 3u32 {
+        t2 = 2u32
+        t1 = 2u32
+        t0 = c & 3u32
+    } else {
+        t2 = c >> 4u32
+        t1 = (c >> 2u32) & 3u32
+        let b1 = (c >> 1u32) & 1u32
+        let b0 = c & 1u32
+        t0 = (b1 << 1u32) | (b0 & (1u32 - b1))
+    }
+    [t0, t1, t2, t3, t4]
+}
+
+/// Colour value of a trit and `bits` low bits for 48-level (4 bits) and 192-level (6 bits).
+@deterministic
+pub fn astc_unquantize(trit: u32, low: u32, bits: u32) -> u8 {
+    let a: u32 = if (low & 1u32) == 1u32 { 0x1ffu32 } else { 0u32 }
+    let x: u32 = low >> 1u32
+    let b: u32 = if bits == 4u32 { (x << 6u32) | x } else { (x << 4u32) | (x >> 4u32) }
+    let c: u32 = if bits == 4u32 { 22u32 } else { 5u32 }
+    let t: u32 = (trit * c + b) ^ a
+    ((a & 0x80u32) | (t >> 2u32)).to_u8()
+}
+
+pub struct AstcRange {
+    pub bits: u32
+    pub code: [u8; 256]
+    pub value: [u8; 192]
+}
+
+pub struct AstcTables {
+    pub trits: [u8; 243]
+    pub range48: AstcRange
+    pub range192: AstcRange
+}
+
+@deterministic
+priv fn build_astc_range(bits: u32) -> AstcRange {
+    let count: u64 = (3u64 << bits.to_u64())
+    let value: [u8; 192] = [0u8; 192]
+    let low_mask: u32 = (1u32 << bits) - 1u32
+    for i in 0u64..count {
+        let iu = i.to_u32()
+        value[i] = astc_unquantize(iu >> bits, iu & low_mask, bits)
+    }
+    let code: [u8; 256] = [0u8; 256]
+    for target in 0u64..256u64 {
+        let best: i32 = 256i32
+        let ti = target.to_i32()
+        for i in 0u64..count {
+            let d = abs_i32(value[i].to_i32() - ti)
+            if d < best {
+                best = d
+                code[target] = i.to_u8()
+            }
+        }
+    }
+    AstcRange { bits, code, value }
+}
+
+@deterministic
+pub fn AstcTables.new() -> AstcTables {
+    let trits: [u8; 243] = [0u8; 243]
+    let t: u32 = 256u32
+    while t > 0u32 {
+        t -= 1u32
+        let v = astc_unpack_trits(t)
+        let idx = (v[0u64] + 3u32 * v[1u64] + 9u32 * v[2u64] + 27u32 * v[3u64] + 81u32 * v[4u64]).to_u64()
+        trits[idx] = t.to_u8()
+    }
+    AstcTables {
+        trits,
+        range48: build_astc_range(4u32),
+        range192: build_astc_range(6u32),
+    }
+}
+
+@deterministic
+@inline
+pub fn AstcRange.snap(r: AstcRange, v: f32) -> i32 {
+    let idx = std.f32.round(pe_math.f32_clamp(v, 0.0f32, 255.0f32)).to_u64()
+    r.value[r.code[idx].to_u64()].to_i32()
+}
+
+/// Integer sequence encoding of `count` endpoint values (`6` or `8`).
+@deterministic
+priv fn astc_pack_ise(r: AstcRange, trits: [u8; 243], values: [i32; 8], count: u64) -> Bits128 {
+    let shifts: [u32; 5] = [0u32, 2u32, 4u32, 5u32, 7u32]
+    let widths: [u32; 5] = [2u32, 2u32, 1u32, 2u32, 1u32]
+    let low_mask: u32 = (1u32 << r.bits) - 1u32
+    let out = Bits128.zero()
+    let at: u32 = 0u32
+    let base: u64 = 0u64
+    while base < count {
+        let glen = min_u64(5u64, count - base)
+        let codes: [u32; 5] = [0u32; 5]
+        for i in 0u64..glen {
+            codes[i] = r.code[values[base + i].to_u64()].to_u32()
+        }
+        let t0 = codes[0u64] >> r.bits
+        let t1 = codes[1u64] >> r.bits
+        let t2 = codes[2u64] >> r.bits
+        let t3 = codes[3u64] >> r.bits
+        let t4 = codes[4u64] >> r.bits
+        let packed = trits[(t0 + 3u32 * t1 + 9u32 * t2 + 27u32 * t3 + 81u32 * t4).to_u64()].to_u32()
+        for i in 0u64..glen {
+            out = out.or_shl_u64((codes[i] & low_mask).to_u64(), at)
+            at += r.bits
+            let w = widths[i]
+            let part = (packed >> shifts[i]) & ((1u32 << w) - 1u32)
+            out = out.or_shl_u64(part.to_u64(), at)
+            at += w
+        }
+        base += 5u64
+    }
+    out
+}
+
+/// Encode an RGBA8 image (or 4-row-aligned strip) into ASTC 4x4 blocks.
+@deterministic
+pub fn astc_encode_rgba(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
+    let tables = AstcTables.new()
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bx = div_ceil_u64(w, 4u64)
+    let by = div_ceil_u64(h, 4u64)
+    let out = Vec.with_capacity<u8>(bx * by * 16u64)
+    for ty in 0u64..by {
+        for tx in 0u64..bx {
+            let block = extract_block_4x4(rgba, w, h, tx, ty)
+            let packed = astc_encode_block_with(block, tables)
+            for k in 0u64..16u64 {
+                out.push(packed[k])
+            }
+        }
+    }
+    out
+}
+
+/// Encode a single 4x4 RGBA8 block into 16 bytes of ASTC 4x4 LDR.
+@deterministic
+pub fn astc_encode_block(pixels: [[u8; 4]; 16]) -> [u8; 16] {
+    let tables = AstcTables.new()
+    astc_encode_block_with(pixels, tables)
+}
+
+@derive(Copy)
+priv struct AstcLine {
+    ends: [[i32; 4]; 2]
+    index: [u8; 16]
+    err: i32
+}
+
+@derive(Copy)
+priv struct AstcSoa8 {
+    r0: simd<f32, 8>, r1: simd<f32, 8>
+    g0: simd<f32, 8>, g1: simd<f32, 8>
+    b0: simd<f32, 8>, b1: simd<f32, 8>
+    a0: simd<f32, 8>, a1: simd<f32, 8>
+    ri0: simd<i32, 8>, ri1: simd<i32, 8>
+    gi0: simd<i32, 8>, gi1: simd<i32, 8>
+    bi0: simd<i32, 8>, bi1: simd<i32, 8>
+    ai0: simd<i32, 8>, ai1: simd<i32, 8>
+}
+
+@deterministic @inline
+priv fn AstcSoa8.from_pixels(p: [[u8; 4]; 16]) -> AstcSoa8 {
+    let ri0 = std.simd.i32x8.from_array([p[0u64][0u64].to_i32(), p[1u64][0u64].to_i32(), p[2u64][0u64].to_i32(), p[3u64][0u64].to_i32(), p[4u64][0u64].to_i32(), p[5u64][0u64].to_i32(), p[6u64][0u64].to_i32(), p[7u64][0u64].to_i32()])
+    let ri1 = std.simd.i32x8.from_array([p[8u64][0u64].to_i32(), p[9u64][0u64].to_i32(), p[10u64][0u64].to_i32(), p[11u64][0u64].to_i32(), p[12u64][0u64].to_i32(), p[13u64][0u64].to_i32(), p[14u64][0u64].to_i32(), p[15u64][0u64].to_i32()])
+    let gi0 = std.simd.i32x8.from_array([p[0u64][1u64].to_i32(), p[1u64][1u64].to_i32(), p[2u64][1u64].to_i32(), p[3u64][1u64].to_i32(), p[4u64][1u64].to_i32(), p[5u64][1u64].to_i32(), p[6u64][1u64].to_i32(), p[7u64][1u64].to_i32()])
+    let gi1 = std.simd.i32x8.from_array([p[8u64][1u64].to_i32(), p[9u64][1u64].to_i32(), p[10u64][1u64].to_i32(), p[11u64][1u64].to_i32(), p[12u64][1u64].to_i32(), p[13u64][1u64].to_i32(), p[14u64][1u64].to_i32(), p[15u64][1u64].to_i32()])
+    let bi0 = std.simd.i32x8.from_array([p[0u64][2u64].to_i32(), p[1u64][2u64].to_i32(), p[2u64][2u64].to_i32(), p[3u64][2u64].to_i32(), p[4u64][2u64].to_i32(), p[5u64][2u64].to_i32(), p[6u64][2u64].to_i32(), p[7u64][2u64].to_i32()])
+    let bi1 = std.simd.i32x8.from_array([p[8u64][2u64].to_i32(), p[9u64][2u64].to_i32(), p[10u64][2u64].to_i32(), p[11u64][2u64].to_i32(), p[12u64][2u64].to_i32(), p[13u64][2u64].to_i32(), p[14u64][2u64].to_i32(), p[15u64][2u64].to_i32()])
+    let ai0 = std.simd.i32x8.from_array([p[0u64][3u64].to_i32(), p[1u64][3u64].to_i32(), p[2u64][3u64].to_i32(), p[3u64][3u64].to_i32(), p[4u64][3u64].to_i32(), p[5u64][3u64].to_i32(), p[6u64][3u64].to_i32(), p[7u64][3u64].to_i32()])
+    let ai1 = std.simd.i32x8.from_array([p[8u64][3u64].to_i32(), p[9u64][3u64].to_i32(), p[10u64][3u64].to_i32(), p[11u64][3u64].to_i32(), p[12u64][3u64].to_i32(), p[13u64][3u64].to_i32(), p[14u64][3u64].to_i32(), p[15u64][3u64].to_i32()])
+    AstcSoa8 {
+        r0: std.simd.i32x8.to_f32(ri0), r1: std.simd.i32x8.to_f32(ri1),
+        g0: std.simd.i32x8.to_f32(gi0), g1: std.simd.i32x8.to_f32(gi1),
+        b0: std.simd.i32x8.to_f32(bi0), b1: std.simd.i32x8.to_f32(bi1),
+        a0: std.simd.i32x8.to_f32(ai0), a1: std.simd.i32x8.to_f32(ai1),
+        ri0, ri1, gi0, gi1, bi0, bi1, ai0, ai1,
+    }
+}
+
+@deterministic @inline
+priv fn astc_argminmax_16(v0: simd<f32, 8>, v1: simd<f32, 8>) -> (u64, u64) {
+    let a0 = std.simd.f32x8.to_array(v0)
+    let a1 = std.simd.f32x8.to_array(v1)
+    let low_t: f32 = std.f32.MAX
+    let low_k: u64 = 0u64
+    let high_t: f32 = -std.f32.MAX
+    let high_k: u64 = 0u64
+    for k in 0u64..8u64 {
+        let t = a0[k]
+        if t < low_t { low_t = t; low_k = k }
+        if t > high_t { high_t = t; high_k = k }
+    }
+    for k in 0u64..8u64 {
+        let t = a1[k]
+        if t < low_t { low_t = t; low_k = k + 8u64 }
+        if t > high_t { high_t = t; high_k = k + 8u64 }
+    }
+    (low_k, high_k)
+}
+
+@deterministic
+priv fn astc_fit_line(
+    pixels: [[u8; 4]; 16],
+    soa: AstcSoa8,
+    lo: [u8; 4],
+    hi: [u8; 4],
+    mean_all: [f32; 4],
+    first: u64,
+    count: u64,
+    weights: [i32],
+    range: AstcRange,
+) -> AstcLine {
+    let end_ch = first + count
+    let mean: [f32; 4] = [0.0f32; 4]
+    for c in first..end_ch { mean[c] = mean_all[c] }
+    let widest: u64 = first
+    let best_span: u8 = 0u8
+    for c in first..end_ch {
+        let span = hi[c] - lo[c]
+        if c == first || span > best_span {
+            best_span = span
+            widest = c
+        }
+    }
+    let dr0 = soa.r0 - std.simd.f32x8.splat(mean[0u64])
+    let dr1 = soa.r1 - std.simd.f32x8.splat(mean[0u64])
+    let dg0 = soa.g0 - std.simd.f32x8.splat(mean[1u64])
+    let dg1 = soa.g1 - std.simd.f32x8.splat(mean[1u64])
+    let db0 = soa.b0 - std.simd.f32x8.splat(mean[2u64])
+    let db1 = soa.b1 - std.simd.f32x8.splat(mean[2u64])
+    let da0 = soa.a0 - std.simd.f32x8.splat(mean[3u64])
+    let da1 = soa.a1 - std.simd.f32x8.splat(mean[3u64])
+
+    let dom0 = if widest == 0u64 { dr0 } else if widest == 1u64 { dg0 } else if widest == 2u64 { db0 } else { da0 }
+    let dom1 = if widest == 0u64 { dr1 } else if widest == 1u64 { dg1 } else if widest == 2u64 { db1 } else { da1 }
+    let z8 = std.simd.f32x8.splat(0.0f32)
+    let p1 = std.simd.f32x8.splat(1.0f32)
+    let n1 = std.simd.f32x8.splat(-1.0f32)
+    let s0 = std.simd.f32x8.select(dom0 >= z8, p1, n1)
+    let s1 = std.simd.f32x8.select(dom1 >= z8, p1, n1)
+
+    let axis: [f32; 4] = [0.0f32; 4]
+    if first == 0u64 {
+        axis[0u64] = std.simd.f32x8.reduce_add(s0 * dr0 + s1 * dr1)
+        axis[1u64] = std.simd.f32x8.reduce_add(s0 * dg0 + s1 * dg1)
+        axis[2u64] = std.simd.f32x8.reduce_add(s0 * db0 + s1 * db1)
+        if count == 4u64 {
+            axis[3u64] = std.simd.f32x8.reduce_add(s0 * da0 + s1 * da1)
+        }
+    } else {
+        axis[3u64] = std.simd.f32x8.reduce_add(s0 * da0 + s1 * da1)
+    }
+    let axis2: f32 = ((axis[0u64] * axis[0u64] + axis[1u64] * axis[1u64]) + axis[2u64] * axis[2u64]) + axis[3u64] * axis[3u64]
+    if axis2 < 1e-6f32 {
+        for c in first..end_ch {
+            axis[c] = (hi[c] - lo[c]).to_f32()
+        }
+    }
+
+    let t0 = z8
+    let t1 = z8
+    if first == 0u64 {
+        let ax0 = std.simd.f32x8.splat(axis[0u64])
+        let ax1 = std.simd.f32x8.splat(axis[1u64])
+        let ax2 = std.simd.f32x8.splat(axis[2u64])
+        t0 = (dr0 * ax0 + dg0 * ax1) + db0 * ax2
+        t1 = (dr1 * ax0 + dg1 * ax1) + db1 * ax2
+        if count == 4u64 {
+            let ax3 = std.simd.f32x8.splat(axis[3u64])
+            t0 = t0 + da0 * ax3
+            t1 = t1 + da1 * ax3
+        }
+    } else {
+        let ax3 = std.simd.f32x8.splat(axis[3u64])
+        t0 = da0 * ax3
+        t1 = da1 * ax3
+    }
+    let (low_k, high_k) = astc_argminmax_16(t0, t1)
+
+    let e0: [f32; 4] = [
+        pixels[low_k][0u64].to_f32(),
+        pixels[low_k][1u64].to_f32(),
+        pixels[low_k][2u64].to_f32(),
+        pixels[low_k][3u64].to_f32(),
+    ]
+    let e1: [f32; 4] = [
+        pixels[high_k][0u64].to_f32(),
+        pixels[high_k][1u64].to_f32(),
+        pixels[high_k][2u64].to_f32(),
+        pixels[high_k][3u64].to_f32(),
+    ]
+    let wlen = weights.len()
+    let top = (wlen - 1u64).to_f32()
+    let span: [f32; 4] = [e1[0u64] - e0[0u64], e1[1u64] - e0[1u64], e1[2u64] - e0[2u64], e1[3u64] - e0[3u64]]
+    let length: f32 = 0.0f32
+    for c in first..end_ch {
+        length += span[c] * span[c]
+    }
+    if length > 1e-4f32 {
+        let d0 = z8
+        let d1 = z8
+        if first == 0u64 {
+            let sp0 = std.simd.f32x8.splat(span[0u64]); let sp1 = std.simd.f32x8.splat(span[1u64]); let sp2 = std.simd.f32x8.splat(span[2u64])
+            d0 = ((soa.r0 - std.simd.f32x8.splat(e0[0u64])) * sp0 + (soa.g0 - std.simd.f32x8.splat(e0[1u64])) * sp1) + (soa.b0 - std.simd.f32x8.splat(e0[2u64])) * sp2
+            d1 = ((soa.r1 - std.simd.f32x8.splat(e0[0u64])) * sp0 + (soa.g1 - std.simd.f32x8.splat(e0[1u64])) * sp1) + (soa.b1 - std.simd.f32x8.splat(e0[2u64])) * sp2
+            if count == 4u64 {
+                let sp3 = std.simd.f32x8.splat(span[3u64])
+                d0 = d0 + (soa.a0 - std.simd.f32x8.splat(e0[3u64])) * sp3
+                d1 = d1 + (soa.a1 - std.simd.f32x8.splat(e0[3u64])) * sp3
+            }
+        } else {
+            let sp3 = std.simd.f32x8.splat(span[3u64])
+            d0 = (soa.a0 - std.simd.f32x8.splat(e0[3u64])) * sp3
+            d1 = (soa.a1 - std.simd.f32x8.splat(e0[3u64])) * sp3
+        }
+        let len_v = std.simd.f32x8.splat(length)
+        let top_v = std.simd.f32x8.splat(top)
+        let half = std.simd.f32x8.splat(0.5f32)
+        let max_i = std.simd.u32x8.splat((wlen - 1u64).to_u32())
+        let i0_a = std.simd.u32x8.to_array(std.simd.u32x8.min(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(d0 / len_v, 0.0f32, 1.0f32) * top_v + half), max_i))
+        let i1_a = std.simd.u32x8.to_array(std.simd.u32x8.min(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(d1 / len_v, 0.0f32, 1.0f32) * top_v + half), max_i))
+        let inv64 = std.simd.f32x8.splat(1.0f32 / 64.0f32)
+        let w1_0 = std.simd.f32x8.from_array([
+            weights[i0_a[0u64].to_u64()].to_f32(), weights[i0_a[1u64].to_u64()].to_f32(),
+            weights[i0_a[2u64].to_u64()].to_f32(), weights[i0_a[3u64].to_u64()].to_f32(),
+            weights[i0_a[4u64].to_u64()].to_f32(), weights[i0_a[5u64].to_u64()].to_f32(),
+            weights[i0_a[6u64].to_u64()].to_f32(), weights[i0_a[7u64].to_u64()].to_f32(),
+        ]) * inv64
+        let w1_1 = std.simd.f32x8.from_array([
+            weights[i1_a[0u64].to_u64()].to_f32(), weights[i1_a[1u64].to_u64()].to_f32(),
+            weights[i1_a[2u64].to_u64()].to_f32(), weights[i1_a[3u64].to_u64()].to_f32(),
+            weights[i1_a[4u64].to_u64()].to_f32(), weights[i1_a[5u64].to_u64()].to_f32(),
+            weights[i1_a[6u64].to_u64()].to_f32(), weights[i1_a[7u64].to_u64()].to_f32(),
+        ]) * inv64
+        let w0_0 = p1 - w1_0
+        let w0_1 = p1 - w1_1
+        let a00 = std.simd.f32x8.reduce_add(w0_0 * w0_0 + w0_1 * w0_1)
+        let a01 = std.simd.f32x8.reduce_add(w0_0 * w1_0 + w0_1 * w1_1)
+        let a11 = std.simd.f32x8.reduce_add(w1_0 * w1_0 + w1_1 * w1_1)
+        let det = a00 * a11 - a01 * a01
+        if std.f32.abs(det) > 1e-4f32 {
+            let b0: [f32; 4] = [0.0f32; 4]
+            let b1: [f32; 4] = [0.0f32; 4]
+            if first == 0u64 {
+                b0[0u64] = std.simd.f32x8.reduce_add(w0_0 * soa.r0 + w0_1 * soa.r1)
+                b1[0u64] = std.simd.f32x8.reduce_add(w1_0 * soa.r0 + w1_1 * soa.r1)
+                b0[1u64] = std.simd.f32x8.reduce_add(w0_0 * soa.g0 + w0_1 * soa.g1)
+                b1[1u64] = std.simd.f32x8.reduce_add(w1_0 * soa.g0 + w1_1 * soa.g1)
+                b0[2u64] = std.simd.f32x8.reduce_add(w0_0 * soa.b0 + w0_1 * soa.b1)
+                b1[2u64] = std.simd.f32x8.reduce_add(w1_0 * soa.b0 + w1_1 * soa.b1)
+                if count == 4u64 {
+                    b0[3u64] = std.simd.f32x8.reduce_add(w0_0 * soa.a0 + w0_1 * soa.a1)
+                    b1[3u64] = std.simd.f32x8.reduce_add(w1_0 * soa.a0 + w1_1 * soa.a1)
+                }
+            } else {
+                b0[3u64] = std.simd.f32x8.reduce_add(w0_0 * soa.a0 + w0_1 * soa.a1)
+                b1[3u64] = std.simd.f32x8.reduce_add(w1_0 * soa.a0 + w1_1 * soa.a1)
+            }
+            let b0_v = std.simd.f32x4.from_array(b0)
+            let b1_v = std.simd.f32x4.from_array(b1)
+            let det_v = std.simd.f32x4.splat(det)
+            let ne0 = std.simd.f32x4.to_array((std.simd.f32x4.splat(a11) * b0_v - std.simd.f32x4.splat(a01) * b1_v) / det_v)
+            let ne1 = std.simd.f32x4.to_array((std.simd.f32x4.splat(a00) * b1_v - std.simd.f32x4.splat(a01) * b0_v) / det_v)
+            for c in first..end_ch {
+                e0[c] = ne0[c]
+                e1[c] = ne1[c]
+            }
+        }
+    }
+    let ends: [[i32; 4]; 2] = [[0i32; 4]; 2]
+    for c in first..end_ch {
+        ends[0u64][c] = range.snap(e0[c])
+        ends[1u64][c] = range.snap(e1[c])
+    }
+
+    // Precompute 4-lane i32x4 palette once (active channels only; inactive channels zeroed)
+    let cmask = std.simd.boolx4.from_array([first == 0u64, first == 0u64, first == 0u64, end_ch == 4u64])
+    let z4i = std.simd.i32x4.splat(0i32)
+    let e0_i = std.simd.i32x4.select(cmask, std.simd.i32x4.from_array(ends[0u64]), z4i)
+    let e1_i = std.simd.i32x4.select(cmask, std.simd.i32x4.from_array(ends[1u64]), z4i)
+    let pal_v: [simd<i32, 4>; 16] = [z4i; 16]
+    let bias32 = std.simd.i32x4.splat(32i32)
+    let sh6 = std.simd.i32x4.splat(6i32)
+    for i in 0u64..wlen {
+        let w = weights[i]
+        let iw = 64i32 - w
+        pal_v[i] = (std.simd.i32x4.splat(iw) * e0_i + std.simd.i32x4.splat(w) * e1_i + bias32) >> sh6
+    }
+
+    let index: [u8; 16] = [0u8; 16]
+    let total_err: i32 = 0i32
+    let dir: [i32; 4] = [
+        ends[1u64][0u64] - ends[0u64][0u64],
+        ends[1u64][1u64] - ends[0u64][1u64],
+        ends[1u64][2u64] - ends[0u64][2u64],
+        ends[1u64][3u64] - ends[0u64][3u64],
+    ]
+    let dir_len: i32 = 0i32
+    for c in first..end_ch {
+        dir_len += dir[c] * dir[c]
+    }
+    let last: i32 = wlen.to_i32() - 1i32
+    let ctr0: [i32; 8] = [0i32; 8]
+    let ctr1: [i32; 8] = [0i32; 8]
+    if dir_len != 0i32 {
+        let ti0 = std.simd.i32x8.splat(0i32)
+        let ti1 = std.simd.i32x8.splat(0i32)
+        if first == 0u64 {
+            let dr_i = std.simd.i32x8.splat(dir[0u64])
+            let dg_i = std.simd.i32x8.splat(dir[1u64])
+            let db_i = std.simd.i32x8.splat(dir[2u64])
+            ti0 = (soa.ri0 - std.simd.i32x8.splat(ends[0u64][0u64])) * dr_i
+                + (soa.gi0 - std.simd.i32x8.splat(ends[0u64][1u64])) * dg_i
+                + (soa.bi0 - std.simd.i32x8.splat(ends[0u64][2u64])) * db_i
+            ti1 = (soa.ri1 - std.simd.i32x8.splat(ends[0u64][0u64])) * dr_i
+                + (soa.gi1 - std.simd.i32x8.splat(ends[0u64][1u64])) * dg_i
+                + (soa.bi1 - std.simd.i32x8.splat(ends[0u64][2u64])) * db_i
+            if count == 4u64 {
+                let da_i = std.simd.i32x8.splat(dir[3u64])
+                ti0 = ti0 + (soa.ai0 - std.simd.i32x8.splat(ends[0u64][3u64])) * da_i
+                ti1 = ti1 + (soa.ai1 - std.simd.i32x8.splat(ends[0u64][3u64])) * da_i
+            }
+        } else {
+            let da_i = std.simd.i32x8.splat(dir[3u64])
+            ti0 = (soa.ai0 - std.simd.i32x8.splat(ends[0u64][3u64])) * da_i
+            ti1 = (soa.ai1 - std.simd.i32x8.splat(ends[0u64][3u64])) * da_i
+        }
+        let dl_v = std.simd.i32x8.splat(dir_len)
+        let mul_v = std.simd.i32x8.splat(last * 2i32)
+        let div_v = std.simd.i32x8.splat(2i32 * dir_len)
+        let last_v = std.simd.i32x8.splat(last)
+        let c0_v = std.simd.i32x8.min((std.simd.i32x8.clamp(ti0, 0i32, dir_len) * mul_v + dl_v) / div_v, last_v)
+        let c1_v = std.simd.i32x8.min((std.simd.i32x8.clamp(ti1, 0i32, dir_len) * mul_v + dl_v) / div_v, last_v)
+        ctr0 = std.simd.i32x8.to_array(c0_v)
+        ctr1 = std.simd.i32x8.to_array(c1_v)
+    }
+    for k in 0u64..16u64 {
+        let centre = if k < 8u64 { ctr0[k] } else { ctr1[k - 8u64] }
+        let best: i32 = std.i32.MAX
+        let lo_i = max_i32(centre - 1i32, 0i32)
+        let hi_i = min_i32(centre + 1i32, last)
+        let pv = std.simd.i32x4.select(
+            cmask,
+            std.simd.i32x4.from_array([
+                pixels[k][0u64].to_i32(), pixels[k][1u64].to_i32(),
+                pixels[k][2u64].to_i32(), pixels[k][3u64].to_i32(),
+            ]),
+            z4i,
+        )
+        let i = lo_i
+        while i <= hi_i {
+            let d = pv - pal_v[i.to_u64()]
+            let e = std.simd.i32x4.reduce_add(d * d)
+            if e < best {
+                best = e
+                index[k] = i.to_u8()
+            }
+            i += 1i32
+        }
+        total_err += best
+    }
+    AstcLine { ends, index, err: total_err }
+}
+
+@deterministic
+priv fn astc_interleaved(ends: [[i32; 4]; 2], count: u64) -> [i32; 8] {
+    let out: [i32; 8] = [0i32; 8]
+    for i in 0u64..8u64 {
+        if i / 2u64 < count {
+            out[i] = ends[i % 2u64][i / 2u64]
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn astc_weight_bits_single(index: [u8; 16], bits: u32) -> Bits128 {
+    let stream = Bits128.zero()
+    for k in 0u64..16u64 {
+        stream = stream.or_shl_u64(index[k].to_u64(), k.to_u32() * bits)
+    }
+    stream.reverse_bits()
+}
+
+@deterministic
+priv fn astc_weight_bits_dual(c_idx: [u8; 16], a_idx: [u8; 16]) -> Bits128 {
+    let stream = Bits128.zero()
+    for i in 0u64..32u64 {
+        let v = if (i & 1u64) == 0u64 { c_idx[i >> 1u64] } else { a_idx[i >> 1u64] }
+        stream = stream.or_shl_u64(v.to_u64(), i.to_u32() * 2u32)
+    }
+    stream.reverse_bits()
+}
+
+@deterministic
+pub fn astc_encode_block_with(pixels: [[u8; 4]; 16], tables: AstcTables) -> [u8; 16] {
+    let soa = AstcSoa8.from_pixels(pixels)
+    let lo_r = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.r0, soa.r1)).to_u8()
+    let hi_r = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.r0, soa.r1)).to_u8()
+    let lo_g = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.g0, soa.g1)).to_u8()
+    let hi_g = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.g0, soa.g1)).to_u8()
+    let lo_b = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.b0, soa.b1)).to_u8()
+    let hi_b = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.b0, soa.b1)).to_u8()
+    let lo_a = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.a0, soa.a1)).to_u8()
+    let hi_a = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.a0, soa.a1)).to_u8()
+    if lo_r == hi_r && lo_g == hi_g && lo_b == hi_b && lo_a == hi_a {
+        return [0xfcu8, 0xfdu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, lo_r, lo_r, lo_g, lo_g, lo_b, lo_b, lo_a, lo_a]
+    }
+    let lo: [u8; 4] = [lo_r, lo_g, lo_b, lo_a]
+    let hi: [u8; 4] = [hi_r, hi_g, hi_b, hi_a]
+    let inv16 = 1.0f32 / 16.0f32
+    let mean_all: [f32; 4] = [
+        std.simd.f32x8.reduce_add(soa.r0 + soa.r1) * inv16,
+        std.simd.f32x8.reduce_add(soa.g0 + soa.g1) * inv16,
+        std.simd.f32x8.reduce_add(soa.b0 + soa.b1) * inv16,
+        std.simd.f32x8.reduce_add(soa.a0 + soa.a1) * inv16,
+    ]
+    if lo_a == 255u8 {
+        let fit = astc_fit_line(pixels, soa, lo, hi, mean_all, 0u64, 3u64, ASTC_WEIGHTS4, tables.range192)
+        let s0 = fit.ends[0u64][0u64] + fit.ends[0u64][1u64] + fit.ends[0u64][2u64]
+        let s1 = fit.ends[1u64][0u64] + fit.ends[1u64][1u64] + fit.ends[1u64][2u64]
+        if s1 < s0 {
+            let tmp = fit.ends[0u64]
+            fit.ends[0u64] = fit.ends[1u64]
+            fit.ends[1u64] = tmp
+            for k in 0u64..16u64 { fit.index[k] = 15u8 - fit.index[k] }
+        }
+        let packed_ep = astc_pack_ise(tables.range192, tables.trits, astc_interleaved(fit.ends, 3u64), 6u64)
+        let bits = Bits128.from_u64(ASTC_MODE_4BIT | (8u64 << 13u64))
+            .or(packed_ep.shl(17u32))
+            .or(astc_weight_bits_single(fit.index, 4u32))
+        return bits.to_le_bytes()
+    }
+    let single = astc_fit_line(pixels, soa, lo, hi, mean_all, 0u64, 4u64, ASTC_WEIGHTS3, tables.range192)
+    let rgb_span = max_u8(max_u8(hi_r - lo_r, hi_g - lo_g), hi_b - lo_b)
+    if hi_a - lo_a > 8u8 && rgb_span > 4u8 {
+        let color = astc_fit_line(pixels, soa, lo, hi, mean_all, 0u64, 3u64, ASTC_WEIGHTS2, tables.range48)
+        let alpha = astc_fit_line(pixels, soa, lo, hi, mean_all, 3u64, 1u64, ASTC_WEIGHTS2, tables.range48)
+        if color.err + alpha.err < single.err {
+            let ends = color.ends
+            ends[0u64][3u64] = alpha.ends[0u64][3u64]
+            ends[1u64][3u64] = alpha.ends[1u64][3u64]
+            let s0 = ends[0u64][0u64] + ends[0u64][1u64] + ends[0u64][2u64]
+            let s1 = ends[1u64][0u64] + ends[1u64][1u64] + ends[1u64][2u64]
+            if s1 < s0 {
+                let tmp = ends[0u64]
+                ends[0u64] = ends[1u64]
+                ends[1u64] = tmp
+                for k in 0u64..16u64 {
+                    color.index[k] = 3u8 - color.index[k]
+                    alpha.index[k] = 3u8 - alpha.index[k]
+                }
+            }
+            let packed_ep = astc_pack_ise(tables.range48, tables.trits, astc_interleaved(ends, 4u64), 8u64)
+            let bits = Bits128.from_u64(ASTC_MODE_DUAL_2BIT | (12u64 << 13u64))
+                .or(packed_ep.shl(17u32))
+                .or_shl_u64(3u64, 62u32)
+                .or(astc_weight_bits_dual(color.index, alpha.index))
+            return bits.to_le_bytes()
+        }
+    }
+    let s0 = single.ends[0u64][0u64] + single.ends[0u64][1u64] + single.ends[0u64][2u64]
+    let s1 = single.ends[1u64][0u64] + single.ends[1u64][1u64] + single.ends[1u64][2u64]
+    if s1 < s0 {
+        let tmp = single.ends[0u64]
+        single.ends[0u64] = single.ends[1u64]
+        single.ends[1u64] = tmp
+        for k in 0u64..16u64 { single.index[k] = 7u8 - single.index[k] }
+    }
+    let packed_ep = astc_pack_ise(tables.range192, tables.trits, astc_interleaved(single.ends, 4u64), 8u64)
+    let bits = Bits128.from_u64(ASTC_MODE_3BIT | (12u64 << 13u64))
+        .or(packed_ep.shl(17u32))
+        .or(astc_weight_bits_single(single.index, 3u32))
+    bits.to_le_bytes()
+}
+
+/// Independent ASTC 4x4 reference decoder for the four emitted layouts.
+@deterministic
+pub fn astc_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
+    let bits = Bits128.from_le_bytes(bytes)
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    if bits.extract_u32(0u32, 9u32) == 0x1fcu32 {
+        let texel: [u8; 4] = [
+            (bits.extract_u32(64u32, 16u32) >> 8u32).to_u8(),
+            (bits.extract_u32(80u32, 16u32) >> 8u32).to_u8(),
+            (bits.extract_u32(96u32, 16u32) >> 8u32).to_u8(),
+            (bits.extract_u32(112u32, 16u32) >> 8u32).to_u8(),
+        ]
+        for k in 0u64..16u64 { out[k] = texel }
+        return out
+    }
+    let mode = bits.extract_u32(0u32, 11u32).to_u64()
+    let ep_mode = bits.extract_u32(13u32, 4u32)
+    let rgba = ep_mode == 12u32
+    let dual = mode == ASTC_MODE_DUAL_2BIT
+    let count: u64 = if rgba { 8u64 } else { 6u64 }
+    let low: u32 = if dual { 4u32 } else { 6u32 }
+    let shifts: [u32; 5] = [0u32, 2u32, 4u32, 5u32, 7u32]
+    let widths: [u32; 5] = [2u32, 2u32, 1u32, 2u32, 1u32]
+    let values: [u32; 8] = [0u32; 8]
+    let at: u32 = 17u32
+    for group in 0u64..2u64 {
+        let n = if group == 0u64 { 5u64 } else { count - 5u64 }
+        let part: [u32; 5] = [0u32; 5]
+        let packed: u32 = 0u32
+        for i in 0u64..n {
+            part[i] = bits.extract_u32(at, low)
+            at += low
+            let w = widths[i]
+            packed |= bits.extract_u32(at, w) << shifts[i]
+            at += w
+        }
+        let trits = astc_unpack_trits(packed)
+        for i in 0u64..n {
+            values[group * 5u64 + i] = astc_unquantize(trits[i], part[i], low).to_u32()
+        }
+    }
+    let e0: [u32; 4] = [255u32; 4]
+    let e1: [u32; 4] = [255u32; 4]
+    for c in 0u64..4u64 {
+        if 2u64 * c < count {
+            e0[c] = values[2u64 * c]
+            e1[c] = values[2u64 * c + 1u64]
+        }
+    }
+    let per: u32 = if dual { 2u32 } else if rgba { 3u32 } else { 4u32 }
+    let stream = bits.reverse_bits()
+    for k in 0u64..16u64 {
+        for c in 0u64..4u64 {
+            let slot: u32 = if dual { 2u32 * k.to_u32() + (if c == 3u64 { 1u32 } else { 0u32 }) } else { k.to_u32() }
+            let idx = stream.extract_u32(slot * per, per).to_u64()
+            let w: u32 = if dual {
+                ASTC_WEIGHTS2[idx].to_u32()
+            } else if rgba {
+                ASTC_WEIGHTS3[idx].to_u32()
+            } else {
+                ASTC_WEIGHTS4[idx].to_u32()
+            }
+            let w0 = (e0[c] << 8u32) | e0[c]
+            let w1 = (e1[c] << 8u32) | e1[c]
+            out[k][c] = (((64u32 - w) * w0 + w * w1 + 32u32) >> 14u32).to_u8()
+        }
+    }
+    out
+}

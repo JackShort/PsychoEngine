@@ -2,6 +2,8 @@
 
 `runtime.open` starts a development browser on a sealed build. The host connects a private, local inspector to that game’s page and its actual worker. It verifies the original scripts and appends inspection hooks in memory for that browser only. The simulation and renderer use the same Wasm module as the static export. `runtime.list` discovers still-running instances in the project owned by the current actor. Use `runtime.attach` to join one. Opening another instance or playing a route starts a different world.
 
+`runtime.open` also reads every file of the build and compares it with its digest, while the browser starts. It fails if one is damaged. After that, `runtime.preflight` and `runtime.apply` read only the files whose digest differs from the build that runs. Of the others they check that they are there in full length, and the page compares each one that it loads. For a build that no open game was started or changed with, they read everything.
+
 The development observer binds to the worker’s own `player.js` module, even when the renderer starts through a dynamic import. It uses the same game and renderer instances for the full attachment lifetime. The loader regression test checks static and dynamic imports with both renderers. The standalone check independently launches the export and checks that the development controls are absent.
 
 The default attachment is read-only. A host created with `controls:true` also accepts a separate `access:"control"` attachment if the caller has the execute grant. Reads, control requests and direct interventions are distinct. `runtime.input` logs actions with receipts. Only use ordinary key or pointer actions to show what a player can do. A direct node activation, viewport override or injected screen is an experiment. `runtime.detach` releases that attachment and its watches. The game continues. `runtime.close` ends the instance and all its attachments. A hidden idle host expires after 30 minutes by default. Set `idleMs` from 60,000 to 86,400,000 on open.
@@ -95,6 +97,52 @@ return {frame:r.stamp, image:r.artifact, samples:h.samples, display}
 
 The [display prediction](grading.md) takes one scene-linear value at a time. A screen capture can also include glow, focus blur, sharpening, dither and the interface. Compare the samples against regions that avoid these effects or measure with the effects disabled. GPU readback has a cost. The submission copies eight bytes per location, including the depth channel.
 
+## Editing by hand
+
+Open the game with `editable: true` and `controls: true` and press **F1**. Click an object to choose it. Its handles stand at its own point, and the panel on the right shows its numbers.
+
+| Tool | Mouse | Arrow keys |
+|---|---|---|
+| **Move (G)** | Pull an axis, or the yellow middle along the ground | Along the ground as seen on the screen, <kbd>PgUp</kbd> and <kbd>PgDn</kbd> up and down, 0.1 m each |
+| **Rotate (R)** | Pull a ring | Left and right about the upright axis, up and down tip it, <kbd>PgUp</kbd> and <kbd>PgDn</kbd> roll it, 15° each |
+| **Scale (T)** | Pull an axis, or the yellow middle for all three | One axis, <kbd>+</kbd> and <kbd>-</kbd> all three, a tenth each |
+
+- **Several objects.** Hold <kbd>Shift</kbd> and click to add or leave out one. Or pull a frame over the picture: it takes the objects that lie wholly inside. <kbd>Shift</kbd> adds them to those already chosen. Up to 256 objects move, turn and scale together around their common middle, and what hangs on one of them follows it. **Frame (F)** brings them all into view.
+- **By name.** <kbd>/</kbd> goes to the **Find** box. <kbd>Enter</kbd> chooses every object whose name or ID has these words. <kbd>Ctrl</kbd>+<kbd>A</kbd> takes all that lie wholly in the picture.
+- **Copy and delete.** <kbd>Ctrl</kbd>+<kbd>D</kbd> puts copies beside the objects and chooses them. Or hold <kbd>Alt</kbd> while you let go of a handle of Move: the objects stay and copies go where you pulled. <kbd>Del</kbd> removes them. What hangs on an object is copied or removed with it.
+- **Undo and redo.** <kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back the last change made in this editor, <kbd>Ctrl</kbd>+<kbd>Y</kbd> or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> does it again. Each change is one step, however many objects it has. Later work of an agent stays. If both changed the same thing, the change is kept and a notice says why. With none of its own changes left, undo goes back through the history of the branch.
+- **Together with an agent.** If somebody else has changed another part of an object meanwhile, both changes stay. If they moved it too, your place counts and the line of the history ends with `after somebody else had moved it`. Undo then brings back their place. If they removed it, nothing is written, a notice names it, and the picture shows the newest state.
+- **Place from a list.** <kbd>P</kbd> lists the models and prefabs of the project. Choose one, and an outline of its size follows the mouse over the ground and over other objects. Its white edge is the side of +Z. Click to put it there, or hold <kbd>Shift</kbd> to put down several. <kbd>R</kbd> turns it by 15°. **Along the slope (O)** makes it lean with the surface. With the keyboard, <kbd>Down</kbd> goes from the search to the list and <kbd>Enter</kbd> puts the model in the middle of the picture.
+- **Steps.** Hold <kbd>Ctrl</kbd> (or <kbd>⌘</kbd>) while you pull to move and scale by tenths and to turn by 15°. With the arrow keys, <kbd>Shift</kbd> makes a step larger and <kbd>Alt</kbd> smaller.
+- **Grid (B).** Choose its size next to the tools. Moved and placed objects then stand on its lines with their own point, for several objects that of the first one. An arrow key goes to the next line.
+- **Edges (V).** While you pull or place an object, its sides and its middle line up with those of an object up to 3 m away, and a blue line shows where. <kbd>Ctrl</kbd> with an arrow key moves up to the next object.
+- **To the ground (End).** Sets each object down on what is below its middle: the ground, or the top of the box around another object. A room counts as such a box, so its floor isn't found.
+- **Numbers.** Type into the panel. They are the ones the project stores: without a parent, Y counts from the ground, and with one, everything counts from the parent.
+- **Axes.** Move and rotate use the axes of the world. **Own axes (L)** uses those of the object. Scaling always does.
+- **Without a mouse.** <kbd>N</kbd> chooses the next object and <kbd>Shift</kbd>+<kbd>N</kbd> the one before. Presses in a row become one change, after a short pause or with <kbd>Enter</kbd>. <kbd>Tab</kbd> reaches every button and number. <kbd>Escape</kbd> gives up a pull, arrow steps or a typed number.
+
+While you pull, the object follows the mouse with all that hangs on it, and a yellow outline marks it. A new model from the list shows the same way if the scene has loaded it already for something else and it has no skeleton. For any other, and for a prefab, the outline stands in. Lamps and decals on an object follow once it is let go.
+
+Only the picture knows of this. The game, its physics, the project and a playtest have the object where it was, and a picture that somebody asks for (`runtime.capture`, `hdrPoints`) shows the project. For it, the object leaves the picture on the page for a moment. The poses travel with each frame that needs them, so a game that nobody edits does no work for this.
+
+When you let go, the change goes through `scene.patch` like an agent's. It is a revision with a line that says what was done, such as `Moved Desk 1 (desk-1) by 2 m along X`, so `revision.list` tells an agent what a hand has changed. If the running game can't take the change, the project gives it back.
+
+The object stays where the hand let it go, with a dashed outline until the game itself has the change. In a large scene that can take a moment, and the objects can be moved on meanwhile. The project gets every change at once, and the game then shows the newest state.
+
+If physics or a script has moved an object, its handles stand where the picture shows it, and a change stores that place too. A body that physics drives then stands still there and moves on from it. **Bake Pose (K)** writes down where every actor of the scene is just now, one with a parent relative to that and any other above the ground, so that the next start finds them there. That is one step for undo. A body that is still moving goes on with its motion.
+
+`runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, `hand.busy` stays true until the last change is in the picture, and `hand.notice` is the last line the editor has shown, with `error` if something went wrong.
+
+The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`, and the list is in `tools/live/place.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
+
+### A change shows before its build is finished
+
+A change by hand, undo and redo included, goes through `runtime.draft` first. If only places and the look of `Visual` objects differ (`color`, `roughness`, `metallic`, and where parts stand), the engine makes the one file that changes, `world.json`, and the ID that the whole build will have. The game shows this draft with `runtime.preflight` and `runtime.apply` as it does a build, and the host makes the build behind it, one at a time and only of the newest state.
+
+- **The ID is checked, not trusted.** If the finished build has another ID, or can't be made, the host takes the change back in the project and in the picture and says so. From then on every change in this game waits for its build.
+- **A draft is not a build.** It lies in `.engine/drafts` and is in no list. `build.create`, `build.verify` and `runtime.open` know the ID once the build is finished. An agent that builds the same revision meanwhile gets a job of its own and a whole build.
+- **What takes a whole build:** another shape, name, script, material or number of objects; objects with a `Prop`, `Light`, `Clearing` or plugin data that move, also with their parent; projects with levels or baked light; and turning or scaling in a project where rays see models coarser than they are drawn.
+
 ## Studio Activity Feed, Diff & One-Click Revert
 
 When an instance is opened with `editable: true` and `controls: true` (for example via `runtime.open` or `pe play --edit`), the development-only Shadow DOM studio overlay (`tools/live/studio.mjs`) exposes a collapsible **History / Activity Feed** drawer. Press **F1** to pause into live-edit mode and press **H** (or click **History (H)**, or call `runtime.edit` with `historyOpen: true`) to open it. Neither `tools/live/studio.mjs` nor `tools/live/edit.mjs` is ever bundled into standalone exports.
@@ -111,6 +159,7 @@ Verified by [the Studio Activity Feed test](../tests/e2e/studio-activity-feed.te
 
 Live `replaceModels`, `replaceMaterials`, and `replaceScene` swaps prepare GPU buffers alongside resident resources inside validation/OOM error scopes before committing at an exact simulation tick:
 
+- **Objects that only moved or changed colour:** The page compares the files of both builds by digest and loads only what differs. If that is nothing but `world.json`, `rearrangeScene` gives the objects their new places and looks in the scene that is there. Meshes, textures, streamed pages, baked maps and the histories of the picture stay. Its answer has `rearranged`, the number of objects. A renderer that needs a new scene for a change says so before it touches anything, and `replaceScene` then takes the files that the page already holds. This applies to scenes without levels.
 - **Coalesced surface reconciliation:** Visuals, skin subsurface scatter, virtual-texture tile feedback, material detail banks, and render-to-texture (`RTT`) admission are reconciled in a single pass (`reconcile_surface_programs`). A swap that introduces multiple features at once compiles surface pipelines at most once, preserves warm `Targets`, temporal `history`, auto-exposure, and refraction copies whenever forward MRT formats do not change, and only resets temporal `generation = 0` when geometry or materials actually changed.
 - **Dynamic traced acceleration growth:** When `replaceModels` introduces more traced mesh triangles than the initial level capacity, `Transport::install_traced` grows the occluder/traced storage buffer by `1.5×` (capped cleanly by `TRACED_ROW_BUDGET` and `device.limits().max_storage_buffer_binding_size`), preserves static/rigid box proxy rows in `[0..rigid::ROWS]`, rebuilds native hardware ray-query BLAS/TLAS structures when active, updates `Transport.bytes`, and automatically rebinds steady and target bind groups so mesh tracing stays active without reloading the level.
 - **Swap telemetry:** Every `replaceModels`, `replaceMaterials`, and `replaceScene` JSON reply reports `swapMs`, `pipelinesRebuilt`, `targetsRebuilt`, and `tracedGrown` alongside its existing fields.

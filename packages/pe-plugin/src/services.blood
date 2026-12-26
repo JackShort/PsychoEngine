@@ -1,0 +1,223 @@
+/// Cross-domain engine service interfaces matching `crates/world/src/plugin.rs::services` 1:1.
+/// Provides both typed traits (`WaterField`, `AtmosphereField`, `PoseProvider`, `LightFeed`,
+/// `NavProvider`) and Blood effect services so plugins query each other with zero package cycles.
+namespace pe_plugin
+
+// ---------------------------------------------------------------------------
+// WaterField + WaterSurfaceSample
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WaterSurfaceSample {
+    pub height: f32
+    pub normal: pe_math.Vec3
+    pub velocity: pe_math.Vec3
+    pub foam: f32
+    pub wake: f32
+    pub edge: f32
+    pub density: f32
+    pub drag: f32
+    pub is_waterfall: bool
+    pub kind: u8
+}
+
+pub fn WaterSurfaceSample.default() -> WaterSurfaceSample {
+    WaterSurfaceSample {
+        height: 0.0f32
+        normal: pe_math.Vec3.unit_y()
+        velocity: pe_math.Vec3.zero()
+        foam: 0.0f32
+        wake: 0.0f32
+        edge: 1.0e6f32
+        density: 1.0f32
+        drag: 2.5f32
+        is_waterfall: false
+        kind: 1u8
+    }
+}
+
+/// Validates that a world XYZ water query point has finite coordinates within +/-10000 m.
+pub fn validate_water_point(point: [f32; 3]) fails { PluginError } {
+    for i in 0u64..3u64 {
+        let v = point[i]
+        if !std.f32.is_finite(v) || std.f32.abs(v) > 10000.0f32 {
+            fail .InvalidWaterPoint
+        }
+    }
+}
+
+/// Validates a `WaterSurfaceSample` (matching `crates/world/src/plugin.rs::validate_water_sample`).
+pub fn validate_water_sample(sample: WaterSurfaceSample) -> pe_math.Vec3 fails { PluginError } {
+    let n = sample.normal.normalize_or_zero()
+    if !std.f32.is_finite(sample.height)
+        || std.f32.abs(sample.height) > 10000.0f32
+        || !sample.velocity.is_finite()
+        || sample.velocity.abs().max_element() > 10000.0f32
+        || !n.is_finite()
+        || (!sample.is_waterfall && n.y <= 0.0f32)
+        || !std.f32.is_finite(sample.density)
+        || sample.density < 0.0f32
+        || !std.f32.is_finite(sample.drag)
+        || sample.drag < 0.0f32
+        || !std.f32.is_finite(sample.foam)
+        || !std.f32.is_finite(sample.wake)
+        || !std.f32.is_finite(sample.edge)
+    {
+        fail .InvalidWaterSample
+    }
+    n
+}
+
+pub fn water_kind_name(sample: WaterSurfaceSample) -> str {
+    if sample.is_waterfall { return "waterfall" }
+    match sample.kind {
+        2u8 => "lake"
+        3u8 => "river"
+        4u8 => "waterfall"
+        _ => "ocean"
+    }
+}
+
+pub trait WaterField {
+    fn sample(f: Self, point: pe_math.Vec3, seconds: f32) -> Option<WaterSurfaceSample>
+
+    fn is_clipped(_f: Self, _point: pe_math.Vec3) -> bool {
+        false
+    }
+
+    fn waterfall(_f: Self, _point: pe_math.Vec3) -> Option<WaterSurfaceSample> {
+        .None
+    }
+
+    fn rest_height(f: Self, x: f32, z: f32) -> Option<f32> {
+        match Self.sample(f, pe_math.Vec3.new(x, 0.0f32, z), 0.0f32) {
+            .Some(s) => .Some(s.height)
+            .None => .None
+        }
+    }
+
+    fn bank(_f: Self, _x: f32, _z: f32) -> f32 {
+        1000.0f32
+    }
+
+    fn sand_fraction(_f: Self, _x: f32, _z: f32, _height: f32, _noise: f32) -> f32 {
+        0.0f32
+    }
+}
+
+/// Effect-level water query service for zero-coupling cross-plugin queries (`needs { WaterService }`).
+pub service WaterService {
+    fn sample_water(point: pe_math.Vec3, seconds: f32) -> Option<WaterSurfaceSample>
+    fn rest_water_height(x: f32, z: f32) -> Option<f32>
+}
+
+// ---------------------------------------------------------------------------
+// AtmosphereField + AtmosphereSample
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AtmosphereSample {
+    pub wind: pe_math.Vec3
+    pub rain: f32
+    pub snow: f32
+    pub clouds: f32
+    pub fog: f32
+    pub wetness: f32
+    pub snow_cover: f32
+    pub sun: pe_math.Vec3
+    pub sun_strength: f32
+    pub cloud_density: f32
+    pub mist_density: f32
+}
+
+pub fn AtmosphereSample.default() -> AtmosphereSample {
+    AtmosphereSample {
+        wind: pe_math.Vec3.zero()
+        rain: 0.0f32
+        snow: 0.0f32
+        clouds: 0.0f32
+        fog: 0.0f32
+        wetness: 0.0f32
+        snow_cover: 0.0f32
+        sun: pe_math.Vec3.unit_y()
+        sun_strength: 1.0f32
+        cloud_density: 0.0f32
+        mist_density: 0.0f32
+    }
+}
+
+pub trait AtmosphereField {
+    fn sample(f: Self, point: pe_math.Vec3, seconds: f32) -> AtmosphereSample
+}
+
+pub service AtmosphereService {
+    fn sample_atmosphere(point: pe_math.Vec3, seconds: f32) -> AtmosphereSample
+}
+
+// ---------------------------------------------------------------------------
+// PoseProvider
+// ---------------------------------------------------------------------------
+
+pub trait PoseProvider {
+    fn joint_world_matrix(p: Self, entity: str, joint: u32) -> Option<pe_math.Mat4>
+}
+
+pub service PoseService {
+    fn joint_world_matrix(entity: str, joint: u32) -> Option<pe_math.Mat4>
+}
+
+// ---------------------------------------------------------------------------
+// LightFeed + PluginLight
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PluginLight {
+    pub id: u32
+    pub priority: u32
+    pub position: pe_math.Vec3
+    pub previous_position: pe_math.Vec3
+    pub radius: f32
+    pub color: pe_math.Vec3
+    pub lumens: f32
+    pub previous_lumens: f32
+    pub scattering: f32
+}
+
+pub fn PluginLight.default() -> PluginLight {
+    PluginLight {
+        id: 0u32
+        priority: 0u32
+        position: pe_math.Vec3.zero()
+        previous_position: pe_math.Vec3.zero()
+        radius: 1.0f32
+        color: pe_math.Vec3.one()
+        lumens: 0.0f32
+        previous_lumens: 0.0f32
+        scattering: 0.0f32
+    }
+}
+
+pub trait LightFeed {
+    fn collect_lights(f: Self, mut out: Vec<PluginLight>)
+}
+
+pub service LightService {
+    fn collect_lights(mut out: Vec<PluginLight>)
+}
+
+// ---------------------------------------------------------------------------
+// NavProvider
+// ---------------------------------------------------------------------------
+
+pub trait NavProvider {
+    fn is_walkable(n: Self, point: pe_math.Vec3) -> bool
+
+    fn floor(n: Self, _from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        if Self.is_walkable(n, to) { .Some(to.y) } else { .None }
+    }
+}
+
+pub service NavService {
+    fn is_walkable(point: pe_math.Vec3) -> bool
+    fn floor(from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32>
+}

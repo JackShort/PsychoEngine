@@ -1,0 +1,471 @@
+/// Fixed-layout 960px indexed 8-bit PNG stereo waveform and log-Hz spectrogram
+/// comparison charts with embedded 5x7 bitmap font and uncompressed zlib framing.
+/// 1:1 port of `plugins/audio/src/charts.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+priv const CHART_W: u64 = 960u64
+priv const CHART_LEFT: u64 = 79u64
+priv const CHART_PW: u64 = 802u64
+priv const CHART_TOP: u64 = 71u64
+priv const CHART_ROW: u64 = 216u64
+priv const CHART_PH: u64 = 162u64
+
+priv const C_WHITE: u8 = 1u8
+priv const C_MUTED: u8 = 2u8
+priv const C_GRID: u8 = 3u8
+priv const C_PANEL: u8 = 4u8
+priv const C_BEFORE: u8 = 5u8
+priv const C_AFTER: u8 = 6u8
+priv const C_CUE: u8 = 7u8
+priv const C_ZERO: u8 = 8u8
+priv const C_LOOP: u8 = 9u8
+priv const C_CLIP: u8 = 10u8
+
+@deterministic
+priv fn chart_palette() -> Vec<u8> {
+    let pal = Vec.with_capacity<u8>(256u64 * 3u64)
+    let base: [u8; 33] = [
+        11u8, 18u8, 29u8,
+        233u8, 243u8, 250u8,
+        145u8, 168u8, 190u8,
+        32u8, 50u8, 69u8,
+        15u8, 25u8, 40u8,
+        241u8, 174u8, 103u8,
+        87u8, 222u8, 202u8,
+        255u8, 226u8, 137u8,
+        58u8, 84u8, 106u8,
+        183u8, 176u8, 254u8,
+        255u8, 92u8, 116u8,
+    ]
+    for i in 0u64..33u64 { pal.push(base[i]) }
+    for _ in 33u64..(16u64 * 3u64) { pal.push(0u8) }
+    let gr: [f32; 7] = [15.0f32, 35.0f32, 53.0f32, 13.0f32, 74.0f32, 248.0f32, 255.0f32]
+    let gg: [f32; 7] = [25.0f32, 43.0f32, 82.0f32, 149.0f32, 223.0f32, 197.0f32, 250.0f32]
+    let gb: [f32; 7] = [40.0f32, 98.0f32, 154.0f32, 185.0f32, 192.0f32, 100.0f32, 229.0f32]
+    for j in 0u64..240u64 {
+        let x = (j * 6u64).to_f32() / 239.0f32
+        let raw_i = x.to_u64()
+        let i = if raw_i < 5u64 { raw_i } else { 5u64 }
+        let t = x - i.to_f32()
+        pal.push(std.f32.round(gr[i] + (gr[i + 1u64] - gr[i]) * t).to_u8())
+        pal.push(std.f32.round(gg[i] + (gg[i + 1u64] - gg[i]) * t).to_u8())
+        pal.push(std.f32.round(gb[i] + (gb[i + 1u64] - gb[i]) * t).to_u8())
+    }
+    pal
+}
+
+@deterministic
+priv fn chart_glyph(c: u8) -> [u8; 7] {
+    match c {
+        65u8 => [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // A
+        66u8 => [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8] // B
+        67u8 => [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8] // C
+        68u8 => [30u8, 17u8, 17u8, 17u8, 17u8, 17u8, 30u8] // D
+        69u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8] // E
+        70u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8] // F
+        71u8 => [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 14u8] // G
+        72u8 => [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] // H
+        73u8 => [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]      // I
+        74u8 => [7u8, 2u8, 2u8, 2u8, 2u8, 18u8, 12u8]      // J
+        75u8 => [17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8] // K
+        76u8 => [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8] // L
+        77u8 => [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8] // M
+        78u8 => [17u8, 17u8, 25u8, 21u8, 19u8, 17u8, 17u8] // N
+        79u8 => [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] // O
+        80u8 => [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8] // P
+        81u8 => [14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8] // Q
+        82u8 => [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8] // R
+        83u8 => [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8]   // S
+        84u8 => [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]       // T
+        85u8 => [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] // U
+        86u8 => [17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8]  // V
+        87u8 => [17u8, 17u8, 17u8, 21u8, 21u8, 21u8, 10u8] // W
+        88u8 => [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8]  // X
+        89u8 => [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8]     // Y
+        90u8 => [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8]     // Z
+        48u8 => [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8] // 0
+        49u8 => [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8]      // 1
+        50u8 => [14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8]     // 2
+        51u8 => [30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8]     // 3
+        52u8 => [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8]     // 4
+        53u8 => [31u8, 16u8, 16u8, 30u8, 1u8, 1u8, 30u8]   // 5
+        54u8 => [14u8, 16u8, 16u8, 30u8, 17u8, 17u8, 14u8] // 6
+        55u8 => [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8]       // 7
+        56u8 => [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8] // 8
+        57u8 => [14u8, 17u8, 17u8, 15u8, 1u8, 1u8, 14u8]   // 9
+        45u8 => [0u8, 0u8, 0u8, 14u8, 0u8, 0u8, 0u8]       // -
+        43u8 => [0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8]       // +
+        46u8 => [0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 6u8]        // .
+        47u8 => [1u8, 1u8, 2u8, 4u8, 8u8, 16u8, 16u8]      // /
+        _ => [0u8; 7]
+    }
+}
+
+priv struct ChartPlot {
+    pixels: Vec<u8>
+    height: u64
+}
+
+@deterministic
+priv fn ChartPlot.new(height: u64) -> ChartPlot {
+    ChartPlot { pixels: Vec.filled<u8>(CHART_W * height, 0u8), height }
+}
+
+@deterministic
+priv fn ChartPlot.rect(mut p: ChartPlot, x: u64, y: u64, w: u64, h: u64, c: u8) {
+    if x >= CHART_W { return }
+    let x1 = if x + w < CHART_W { x + w } else { CHART_W }
+    let y1 = if y + h < p.height { y + h } else { p.height }
+    for j in y..y1 {
+        let base = j * CHART_W
+        for xi in x..x1 { p.pixels[base + xi] = c }
+    }
+}
+
+@deterministic
+priv fn ChartPlot.text(mut p: ChartPlot, x: u64, y: u64, size: u64, c: u8, s: str) {
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        let g = chart_glyph(bytes[i])
+        for j in 0u64..7u64 {
+            let row = g[j]
+            for k in 0u64..5u64 {
+                if (row & (16u8 >> k.to_u8())) != 0u8 {
+                    p.rect(x + (6u64 * i + k) * size, y + j * size, size, size, c)
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn ChartPlot.right(mut p: ChartPlot, x: u64, y: u64, size: u64, c: u8, s: str) {
+    let bytes: [u8] = s
+    p.text(sat_sub_u64(x, bytes.len() * 6u64 * size), y, size, c, s)
+}
+
+@deterministic
+priv fn png_crc_table() -> [u32; 256] {
+    let table: [u32; 256] = [0u32; 256]
+    for j in 0u64..256u64 {
+        let q = j.to_u32()
+        for _ in 0u64..8u64 {
+            q = if (q & 1u32) == 0u32 { q >> 1u32 } else { (q >> 1u32) ^ 0xedb8_8320u32 }
+        }
+        table[j] = q
+    }
+    table
+}
+
+@deterministic
+priv fn png_push_chunk(mut png: BinWriter, crc_tbl: [u32; 256], t0: u8, t1: u8, t2: u8, t3: u8, body: [u8]) {
+    png.push_u32_be(body.len().to_u32())
+    png.push_u8(t0); png.push_u8(t1); png.push_u8(t2); png.push_u8(t3)
+    png.push_bytes(body)
+    let rem: u32 = 0xffff_ffffu32
+    rem = crc_tbl[((rem & 0xffu32) ^ t0.to_u32()).to_u64()] ^ (rem >> 8u32)
+    rem = crc_tbl[((rem & 0xffu32) ^ t1.to_u32()).to_u64()] ^ (rem >> 8u32)
+    rem = crc_tbl[((rem & 0xffu32) ^ t2.to_u32()).to_u64()] ^ (rem >> 8u32)
+    rem = crc_tbl[((rem & 0xffu32) ^ t3.to_u32()).to_u64()] ^ (rem >> 8u32)
+    for i in 0u64..body.len() {
+        rem = crc_tbl[((rem & 0xffu32) ^ body[i].to_u32()).to_u64()] ^ (rem >> 8u32)
+    }
+    png.push_u32_be(rem ^ 0xffff_ffffu32)
+}
+
+@deterministic
+priv fn encode_chart_png(plot: ChartPlot) -> Vec<u8> {
+    let crc_tbl = png_crc_table()
+    let out = BinWriter.with_capacity(plot.pixels.len() + 4096u64)
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let header = BinWriter.with_capacity(13u64)
+    header.push_u32_be(CHART_W.to_u32())
+    header.push_u32_be(plot.height.to_u32())
+    header.push_u8(8u8); header.push_u8(3u8); header.push_u8(0u8); header.push_u8(0u8); header.push_u8(0u8)
+    png_push_chunk(mut out, crc_tbl, 73u8, 72u8, 68u8, 82u8, header.data.view_of()) // IHDR
+    let pal = chart_palette()
+    png_push_chunk(mut out, crc_tbl, 80u8, 76u8, 84u8, 69u8, pal.view_of()) // PLTE
+
+    let raw = Vec.with_capacity<u8>((CHART_W + 1u64) * plot.height)
+    for row in 0u64..plot.height {
+        raw.push(0u8)
+        let base = row * CHART_W
+        for x in 0u64..CHART_W { raw.push(plot.pixels[base + x]) }
+    }
+    let deflate = BinWriter.with_capacity(raw.len() + 4096u64)
+    deflate.push_u8(120u8); deflate.push_u8(1u8)
+    let pos: u64 = 0u64
+    let raw_len = raw.len()
+    while pos < raw_len {
+        let rem = raw_len - pos
+        let blk = if rem < 65535u64 { rem } else { 65535u64 }
+        let is_last: u8 = if pos + blk == raw_len { 1u8 } else { 0u8 }
+        deflate.push_u8(is_last)
+        let n16 = blk.to_u16()
+        deflate.push_u16_le(n16)
+        deflate.push_u16_le(n16 ^ 0xffffu16)
+        deflate.push_bytes(raw.view_of()[pos..(pos + blk)])
+        pos += blk
+    }
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    let ap: u64 = 0u64
+    while ap < raw_len {
+        let rem = raw_len - ap
+        let blk = if rem < 5552u64 { rem } else { 5552u64 }
+        for k in 0u64..blk {
+            a = a + raw[ap + k].to_u32()
+            b = b + a
+        }
+        a = a % 65521u32
+        b = b % 65521u32
+        ap += blk
+    }
+    deflate.push_u32_be((b << 16u32) + a)
+    png_push_chunk(mut out, crc_tbl, 73u8, 68u8, 65u8, 84u8, deflate.data.view_of()) // IDAT
+    let empty: [u8; 0] = []
+    png_push_chunk(mut out, crc_tbl, 73u8, 69u8, 78u8, 68u8, empty) // IEND
+    move out.data
+}
+
+@deterministic
+priv fn chart_coord(frame: u64, total: u64) -> u64 {
+    CHART_LEFT + (frame * CHART_PW) / total
+}
+
+@deterministic
+priv fn draw_waveform_panel(mut p: ChartPlot, y: u64, clip: Clip, color: u8, total: u64) {
+    let width_raw = (clip.len() * CHART_PW + total - 1u64) / total
+    let width = if width_raw > 1u64 { width_raw } else { 1u64 }
+    let half_scale = (CHART_PH / 4u64 - 2u64).to_f32()
+    let pos_rail: f32 = 32767.0f32 / 32768.0f32
+    for ch in 0u64..2u64 {
+        let center = y + ch * CHART_PH / 2u64 + CHART_PH / 4u64
+        p.text(22u64, center - 7u64, 2u64, C_MUTED, if ch == 0u64 { "L" } else { "R" })
+        p.right(CHART_LEFT - 8u64, center - 40u64, 1u64, C_MUTED, "+1")
+        p.right(CHART_LEFT - 8u64, center - 3u64, 1u64, C_MUTED, "0")
+        p.right(CHART_LEFT - 8u64, center + 32u64, 1u64, C_MUTED, "-1")
+        p.rect(CHART_LEFT, center, CHART_PW, 1u64, C_ZERO)
+        let has_prev: bool = false
+        let prev_y: u64 = 0u64
+        for j in 0u64..width {
+            let f_raw = j * total / CHART_PW
+            let first = if f_raw < clip.len() { f_raw } else { clip.len() - 1u64 }
+            let e_raw = (j + 1u64) * total / CHART_PW
+            let e_min = if e_raw > first + 1u64 { e_raw } else { first + 1u64 }
+            let end = if e_min < clip.len() { e_min } else { clip.len() }
+            let hi: f32 = -1.0f32
+            let lo: f32 = 1.0f32
+            for fi in first..end {
+                let s = clip.data[fi][ch]
+                if s > hi { hi = s }
+                if s < lo { lo = s }
+            }
+            let y_hi = std.f32.round(center.to_f32() - hi * half_scale).to_u64()
+            let y_lo = std.f32.round(center.to_f32() - lo * half_scale).to_u64()
+            let start = if has_prev && prev_y < y_hi { prev_y } else { y_hi }
+            let stop = if has_prev && prev_y > y_lo { prev_y } else { y_lo }
+            p.rect(CHART_LEFT + j, start, 1u64, stop - start + 1u64, color)
+            if hi >= pos_rail { p.rect(CHART_LEFT + j, y_hi, 1u64, 2u64, C_CLIP) }
+            if lo <= -1.0f32 { p.rect(CHART_LEFT + j, y_lo - 1u64, 1u64, 2u64, C_CLIP) }
+            prev_y = std.f32.round(center.to_f32() - clip.data[end - 1u64][ch] * half_scale).to_u64()
+            has_prev = true
+        }
+    }
+    p.rect(CHART_LEFT, y + CHART_PH / 2u64, CHART_PW, 1u64, C_GRID)
+}
+
+@deterministic
+priv fn chart_freq_y(f: f64) -> u64 {
+    std.f64.round((CHART_PH - 1u64).to_f64() * (1.0 - std.f64.ln(f / 24.0) / std.f64.ln(1000.0))).to_u64()
+}
+
+@deterministic
+priv fn spec_bin(row: f64) -> f64 {
+    24.0 * std.f64.pow(1000.0, 1.0 - row / (CHART_PH - 1u64).to_f64()) * ANALYSIS_FFT.to_f64() / RATE_F64
+}
+
+@deterministic
+priv fn draw_spectrum_panel(mut p: ChartPlot, y: u64, clip: Clip, m: Measurement, total: u64) {
+    let width = (clip.len() * CHART_PW + total - 1u64) / total
+    let cols = m.grid.len()
+    let band = Vec.filled<f32>(cols, 0.0f32)
+    let half_fft = ANALYSIS_FFT / 2u64
+    for line in 0u64..CHART_PH {
+        let first = std.f64.ceil(spec_bin(line.to_f64() + 0.5)).to_u64()
+        let last_raw = std.f64.floor(spec_bin(line.to_f64() - 0.5)).to_u64()
+        let last = if last_raw < half_fft { last_raw } else { half_fft }
+        let b = spec_bin(line.to_f64())
+        let k_raw = b.to_u64()
+        let k = if k_raw < half_fft - 1u64 { k_raw } else { half_fft - 1u64 }
+        for ci in 0u64..cols {
+            let v: f32 = if first <= last {
+                let mx: f32 = 0.0f32
+                for bi in first..=last {
+                    let gv = m.grid[ci][bi]
+                    if gv > mx { mx = gv }
+                }
+                mx
+            } else {
+                let e0 = m.grid[ci][k]
+                let e1 = m.grid[ci][k + 1u64]
+                e0 + (e1 - e0) * (b - k.to_f64()).to_f32()
+            }
+            band[ci] = if v <= 1.0e-9f32 {
+                0.0f32
+            } else {
+                pe_math.f32_min(1.0f32 + std.f32.log10(v) / 9.0f32, 1.0f32)
+            }
+        }
+        for j in 0u64..width {
+            let c_raw = (j.to_f32() + 0.5f32) * cols.to_f32() * total.to_f32() / (CHART_PW * clip.len()).to_f32() - 0.5f32
+            let c = pe_math.f32_clamp(c_raw, 0.0f32, (cols - 1u64).to_f32())
+            let ki = c.to_u64()
+            let ki2 = if ki + 1u64 < cols { ki + 1u64 } else { cols - 1u64 }
+            let v = band[ki] + (band[ki2] - band[ki]) * (c - ki.to_f32())
+            p.pixels[(y + line) * CHART_W + CHART_LEFT + j] = (16u64 + std.f32.round(239.0f32 * v).to_u64()).to_u8()
+        }
+    }
+    let hzs: [u64; 10] = [24000u64, 10000u64, 5000u64, 2000u64, 1000u64, 500u64, 200u64, 100u64, 50u64, 24u64]
+    let labs: [str; 10] = ["24K", "10K", "5K", "2K", "1K", "500", "200", "100", "50", "24"]
+    for i in 0u64..10u64 {
+        let yy = y + chart_freq_y(hzs[i].to_f64())
+        p.rect(CHART_LEFT - 5u64, yy, 4u64, 1u64, C_ZERO)
+        p.right(CHART_LEFT - 10u64, yy - 3u64, 1u64, C_MUTED, labs[i])
+    }
+    p.text(CHART_LEFT - 30u64, y - 21u64, 1u64, C_MUTED, "HZ")
+    for j in 0u64..CHART_PH {
+        p.rect(CHART_LEFT + CHART_PW + 14u64, y + j, 9u64, 1u64, (255u64 - (239u64 * j / (CHART_PH - 1u64))).to_u8())
+    }
+    for j in 0u64..=6u64 {
+        let yy = y + (CHART_PH - 1u64) * j / 6u64
+        let db_val = -15i64 * j.to_i64()
+        p.text(CHART_LEFT + CHART_PW + 28u64, yy - 3u64, 1u64, C_MUTED, "${db_val}")
+    }
+    p.text(CHART_LEFT + CHART_PW + 12u64, y - 21u64, 1u64, C_MUTED, "DBFS")
+}
+
+priv fn fmt_ptr1(report: std.json.Value, key: str) -> str {
+    let .Some(v) = jpointer(report, key) else { return "--" }
+    let .Some(n) = jas_f64(v) else { return "--" }
+    fmt_fixed_f64(n, 1u32)
+}
+
+@deterministic
+priv fn draw_chart_rows(
+    c0: Clip,
+    m0: Measurement,
+    has_second: bool,
+    c1: Clip,
+    m1: Measurement,
+    spec: bool,
+) -> Vec<u8> {
+    let row_count: u64 = if has_second { 2u64 } else { 1u64 }
+    let total: u64 = if has_second {
+        if c0.len() > c1.len() { c0.len() } else { c1.len() }
+    } else {
+        c0.len()
+    }
+    if total == 0u64 { total = 1u64 }
+    let p = ChartPlot.new(CHART_TOP + CHART_ROW * row_count + 24u64)
+    p.text(CHART_LEFT, 17u64, 2u64, C_WHITE, if spec { "SPECTROGRAM" } else { "STEREO WAVEFORM" })
+    p.right(
+        CHART_LEFT + CHART_PW,
+        21u64,
+        1u64,
+        C_MUTED,
+        if spec { "L + R POWER     HANN 4096     LOG HZ" } else { "SAMPLE PEAKS     PCM16     48 KHZ" },
+    )
+    p.rect(CHART_LEFT, 41u64, CHART_PW, 1u64, C_GRID)
+    let unit = if total < RATE { "MS" } else { "S" }
+    let scale = if total < RATE { 1000.0 } else { 1.0 }
+    let duration = total.to_f64() / RATE_F64
+
+    for row in 0u64..row_count {
+        let clip = if row == 0u64 { c0.clone_clip() } else { c1.clone_clip() }
+        let meas_rep = if row == 0u64 { jclone(m0.report) } else { jclone(m1.report) }
+        let first = row == 0u64 && row_count > 1u64
+        let color = if first { C_BEFORE } else { C_AFTER }
+        let label = if first { "A   BEFORE" } else if row_count > 1u64 { "B   AFTER" } else { "OUTPUT" }
+        let y = CHART_TOP + row * CHART_ROW
+        p.text(CHART_LEFT, y - 20u64, 1u64, color, label)
+        p.text(CHART_LEFT + 106u64, y - 20u64, 1u64, C_MUTED, "${clip.len()} FRAMES")
+        let caption: str = if spec {
+            let win_cnt = if row == 0u64 { m0.grid.len() } else { m1.grid.len() }
+            "DOMINANT ${fmt_ptr1(meas_rep, "/spectrum/dominantHz")} HZ      CENTROID ${fmt_ptr1(meas_rep, "/spectrum/centroidHz")} HZ      ${win_cnt} WINDOWS"
+        } else {
+            let clipped = match jget(meas_rep, "clippedSamples") { .Some(v) => match jas_u64(v) { .Some(u) => u, .None => 0u64 }, .None => 0u64 }
+            "PEAK ${fmt_ptr1(meas_rep, "/peakDbfs")} DBFS      RMS ${fmt_ptr1(meas_rep, "/rmsDbfs")} DBFS      ${fmt_ptr1(meas_rep, "/loudness/lufs")} LUFS      ${clipped} CLIPPED"
+        }
+        p.right(CHART_LEFT + CHART_PW, y - 20u64, 1u64, C_WHITE, caption)
+        p.rect(CHART_LEFT, y, CHART_PW, CHART_PH, C_PANEL)
+        let width = (clip.len() * CHART_PW + total - 1u64) / total
+        if width < CHART_PW {
+            p.rect(CHART_LEFT + width, y, CHART_PW - width, CHART_PH, 0u8)
+        }
+        for i in 0u64..=8u64 {
+            let x = CHART_LEFT + i * CHART_PW / 8u64
+            p.rect(x, y, 1u64, CHART_PH + 4u64, C_GRID)
+            let value = duration * scale * i.to_f64() / 8.0
+            let lab = fmt_fixed_f64(value, if total < 48u64 { 3u32 } else { 2u32 })
+            let lb: [u8] = lab
+            p.text(x - lb.len() * 3u64, y + CHART_PH + 9u64, 1u64, C_MUTED, lab)
+        }
+        p.text(CHART_LEFT + CHART_PW + 32u64, y + CHART_PH + 9u64, 1u64, C_MUTED, unit)
+        if spec {
+            if row == 0u64 {
+                draw_spectrum_panel(mut p, y, clip, m0, total)
+            } else {
+                draw_spectrum_panel(mut p, y, clip, m1, total)
+            }
+        } else {
+            draw_waveform_panel(mut p, y, clip, color, total)
+        }
+        for li in 0u64..clip.marks.loops.len() {
+            let r = clip.marks.loops[li]
+            let x = chart_coord(r.start, total)
+            let z = chart_coord(r.end, total)
+            let span = if z > x { z - x } else { 1u64 }
+            p.rect(x, y + CHART_PH + 1u64, span, 2u64, C_LOOP)
+            p.rect(x, y + CHART_PH - 5u64, 2u64, 8u64, C_LOOP)
+            p.rect(z, y + CHART_PH - 5u64, 2u64, 8u64, C_LOOP)
+        }
+        for mi in 0u64..clip.marks.markers.len() {
+            let mk = clip.marks.markers[mi]
+            let x = chart_coord(mk.frame, total)
+            p.rect(x, y - 5u64, 1u64, 12u64, C_CUE)
+            p.rect(x, y - 5u64, 5u64, 3u64, C_CUE)
+            if !spec {
+                let j: u64 = 10u64
+                while j < CHART_PH {
+                    p.rect(x, y + j, 1u64, 2u64, C_CUE)
+                    j += 6u64
+                }
+            }
+        }
+    }
+
+    let fy = p.height - 23u64
+    p.rect(CHART_LEFT, fy, 7u64, 7u64, C_CUE)
+    p.text(CHART_LEFT + 13u64, fy, 1u64, C_MUTED, "CUE")
+    p.rect(CHART_LEFT + 56u64, fy, 7u64, 7u64, C_LOOP)
+    p.text(CHART_LEFT + 69u64, fy, 1u64, C_MUTED, "LOOP")
+    if !spec {
+        p.rect(CHART_LEFT + 120u64, fy, 7u64, 7u64, C_CLIP)
+        p.text(CHART_LEFT + 133u64, fy, 1u64, C_MUTED, "FULL SCALE")
+    }
+    p.right(CHART_LEFT + CHART_PW, fy, 1u64, C_MUTED, "COMMON TIME SCALE     48000 FRAMES/S")
+    encode_chart_png(p)
+}
+
+@deterministic
+pub fn charts_draw_one(clip: Clip, m: Measurement, spec: bool) -> Vec<u8> {
+    draw_chart_rows(clip, m, false, clip, m, spec)
+}
+
+@deterministic
+pub fn charts_draw_pair(before_clip: Clip, before_m: Measurement, after_clip: Clip, after_m: Measurement, spec: bool) -> Vec<u8> {
+    draw_chart_rows(before_clip, before_m, true, after_clip, after_m, spec)
+}

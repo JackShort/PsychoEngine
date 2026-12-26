@@ -1,0 +1,695 @@
+/// Deterministic offline PolyBLEP/PolyBLAMP & Voss-McCartney multi-voice synthesizer
+/// (1:1 port of `plugins/audio/src/synth.rs` at `f51dca77f`), `SimPool` parallel multi-voice
+/// renderer (bit-exact 1T == 4T == serial), and procedural surface Foley sound generator.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const MAX_VOICES: u64 = 256u64
+pub const MAX_CONTROL_POINTS: u64 = 1024u64
+priv const SYNTH_TABLE: u64 = 8192u64
+
+@derive(Copy, Eq, Show)
+pub enum Wave {
+    Sine
+    Sawtooth
+    Square
+    Triangle
+    White
+    Pink
+    Brown
+}
+
+@deterministic @inline
+pub fn Wave.is_noise(w: Wave) -> bool {
+    match w { .White | .Pink | .Brown => true, _ => false }
+}
+
+pub fn Wave.as_str(w: Wave) -> str {
+    match w {
+        .Sine => "sine"
+        .Sawtooth => "sawtooth"
+        .Square => "square"
+        .Triangle => "triangle"
+        .White => "white"
+        .Pink => "pink"
+        .Brown => "brown"
+    }
+}
+
+pub fn Wave.parse(s: str) -> Wave fails { AudioError } {
+    if s == "sine" { return .Sine }
+    if s == "sawtooth" { return .Sawtooth }
+    if s == "square" { return .Square }
+    if s == "triangle" { return .Triangle }
+    if s == "white" { return .White }
+    if s == "pink" { return .Pink }
+    if s == "brown" { return .Brown }
+    fail audio_err("unknown synth wave `${s}`")
+}
+
+@derive(Eq, Show)
+pub enum SynthParam {
+    Fixed { value: f32 }
+    Linear { frames: Vec<u64>, values: Vec<f32> }
+}
+
+pub fn SynthParam.fixed(v: f32) -> SynthParam { SynthParam.Fixed { value: v } }
+
+pub fn SynthParam.clone_param(p: SynthParam) -> SynthParam {
+    match p {
+        .Fixed { value } => SynthParam.Fixed { value }
+        .Linear { frames, values } => {
+            let fs = Vec.with_capacity<u64>(frames.len())
+            let vs = Vec.with_capacity<f32>(values.len())
+            for i in 0u64..frames.len() { fs.push(frames[i]) }
+            for i in 0u64..values.len() { vs.push(values[i]) }
+            SynthParam.Linear { frames: move fs, values: move vs }
+        }
+    }
+}
+
+pub fn SynthParam.to_json(p: SynthParam) -> std.json.Value {
+    match p {
+        .Fixed { value } => jf32(value)
+        .Linear { frames, values } => {
+            let items = Vec.with_capacity<std.json.Value>(frames.len())
+            for i in 0u64..frames.len() {
+                let pair = Vec.with_capacity<std.json.Value>(2u64)
+                pair.push(ju64(frames[i]))
+                pair.push(jf32(values[i]))
+                items.push(jlist(move pair))
+            }
+            let o = JObj.new()
+            o.put("keys", jlist(move items))
+            o.build()
+        }
+    }
+}
+
+pub fn SynthParam.parse(v: std.json.Value) -> SynthParam fails { AudioError } {
+    if jas_f32(v) is .Some(x) {
+        return SynthParam.Fixed { value: x }
+    }
+    if v.is_object() {
+        jdeny_unknown(v, ["keys"], "synth param")?
+        let .Some(kv) = jget(v, "keys") else { fail audio_err("synth param requires keys") }
+        match kv {
+            .List { items } => {
+                let fs = Vec.with_capacity<u64>(items.len())
+                let vs = Vec.with_capacity<f32>(items.len())
+                for i in 0u64..items.len() {
+                    match items[i] {
+                        .List { items: pair } => {
+                            if pair.len() != 2u64 { fail audio_err("control key must be [frame, value]") }
+                            let .Some(fr) = jas_u64(pair[0u64]) else { fail audio_err("control key frame must be integer") }
+                            let .Some(val) = jas_f32(pair[1u64]) else { fail audio_err("control key value must be number") }
+                            fs.push(fr)
+                            vs.push(val)
+                        }
+                        _ => fail audio_err("control key must be [frame, value]")
+                    }
+                }
+                return SynthParam.Linear { frames: move fs, values: move vs }
+            }
+            _ => fail audio_err("synth param keys must be an array")
+        }
+    }
+    fail audio_err("synth param must be a number or {keys: [[frame, value], ...]}")
+}
+
+pub fn SynthParam.bounds(p: SynthParam, n: u64, lo: f32, hi: f32) -> (f32, f32) fails { AudioError } {
+    let min_v = hi
+    let max_v = lo
+    match p {
+        .Fixed { value } => {
+            if !std.f32.is_finite(value) || value < lo || value > hi {
+                fail audio_err("control outside ${pe_codec.fmt_f32_shortest(lo)}..${pe_codec.fmt_f32_shortest(hi)}")
+            }
+            min_v = value
+            max_v = value
+        }
+        .Linear { frames, values } => {
+            let k = frames.len()
+            if k == 0u64 || k > MAX_CONTROL_POINTS || frames[0u64] != 0u64 || frames[k - 1u64] >= n {
+                fail audio_err("need 1-${MAX_CONTROL_POINTS} increasing key frames from 0 inside voice")
+            }
+            for i in 1u64..k {
+                if frames[i] <= frames[i - 1u64] {
+                    fail audio_err("need 1-${MAX_CONTROL_POINTS} increasing key frames from 0 inside voice")
+                }
+            }
+            for i in 0u64..k {
+                let v = values[i]
+                if !std.f32.is_finite(v) || v < lo || v > hi {
+                    fail audio_err("control outside ${pe_codec.fmt_f32_shortest(lo)}..${pe_codec.fmt_f32_shortest(hi)}")
+                }
+                if v < min_v { min_v = v }
+                if v > max_v { max_v = v }
+            }
+        }
+    }
+    (min_v, max_v)
+}
+
+@derive(Copy)
+priv struct ControlCursor {
+    base: f32
+    from_frame: u64
+    slope: f32
+    idx: u64
+}
+
+@deterministic
+priv fn ControlCursor.from_param(p: SynthParam) -> ControlCursor {
+    match p {
+        .Fixed { value } => ControlCursor { base: value, from_frame: 0u64, slope: 0.0f32, idx: 0u64 }
+        .Linear { frames, values } => {
+            let base = values[0u64]
+            let slope: f32 = if frames.len() > 1u64 {
+                (values[1u64] - base) / frames[1u64].to_f32()
+            } else {
+                0.0f32
+            }
+            ControlCursor { base, from_frame: 0u64, slope, idx: 1u64 }
+        }
+    }
+}
+
+@deterministic @inline
+priv fn ControlCursor.at(mut c: ControlCursor, p: SynthParam, i: u64) -> f32 {
+    if p is .Linear { frames, values } {
+        if c.idx < frames.len() && frames[c.idx] == i {
+            c.base = values[c.idx]
+            c.from_frame = i
+            c.idx += 1u64
+            c.slope = if c.idx < frames.len() {
+                (values[c.idx] - c.base) / (frames[c.idx] - c.from_frame).to_f32()
+            } else {
+                0.0f32
+            }
+        }
+    }
+    c.base + c.slope * (i - c.from_frame).to_f32()
+}
+
+@derive(Eq, Show)
+pub struct SynthFm {
+    pub hz: SynthParam
+    pub depth: SynthParam
+}
+
+pub fn SynthFm.clone_fm(f: SynthFm) -> SynthFm {
+    SynthFm { hz: f.hz.clone_param(), depth: f.depth.clone_param() }
+}
+
+pub fn SynthFm.to_json(f: SynthFm) -> std.json.Value {
+    let o = JObj.new()
+    o.put("hz", f.hz.to_json())
+    o.put("depth", f.depth.to_json())
+    o.build()
+}
+
+pub fn SynthFm.parse(v: std.json.Value) -> SynthFm fails { AudioError } {
+    jdeny_unknown(v, ["hz", "depth"], "synth fm")?
+    let .Some(hv) = jget(v, "hz") else { fail audio_err("synth fm requires hz") }
+    let .Some(dv) = jget(v, "depth") else { fail audio_err("synth fm requires depth") }
+    SynthFm { hz: SynthParam.parse(hv)?, depth: SynthParam.parse(dv)? }
+}
+
+@derive(Eq, Show)
+pub struct SynthVoice {
+    pub wave: Wave
+    pub at: u64
+    pub frames: Option<u64>
+    pub hz: Option<SynthParam>
+    pub phase: f64
+    pub fm: Option<SynthFm>
+    pub gain: SynthParam
+    pub pan: SynthParam
+    pub fade_in: u64
+    pub fade_out: u64
+    pub seed: Option<u32>
+}
+
+pub fn SynthVoice.clone_voice(v: SynthVoice) -> SynthVoice {
+    SynthVoice {
+        wave: v.wave,
+        at: v.at,
+        frames: v.frames,
+        hz: match v.hz { .Some(p) => .Some(p.clone_param()), .None => .None },
+        phase: v.phase,
+        fm: match v.fm { .Some(f) => .Some(f.clone_fm()), .None => .None },
+        gain: v.gain.clone_param(),
+        pan: v.pan.clone_param(),
+        fade_in: v.fade_in,
+        fade_out: v.fade_out,
+        seed: v.seed,
+    }
+}
+
+pub fn SynthVoice.to_json(v: SynthVoice) -> std.json.Value {
+    let o = JObj.new()
+    o.put("wave", jstr(v.wave.as_str()))
+    o.put("at", ju64(v.at))
+    o.put("frames", match v.frames { .Some(n) => ju64(n), .None => jnull() })
+    o.put("hz", match v.hz { .Some(p) => p.to_json(), .None => jnull() })
+    o.put("phase", jf64(v.phase))
+    o.put("fm", match v.fm { .Some(f) => f.to_json(), .None => jnull() })
+    o.put("gain", v.gain.to_json())
+    o.put("pan", v.pan.to_json())
+    o.put("fadeIn", ju64(v.fade_in))
+    o.put("fadeOut", ju64(v.fade_out))
+    o.put("seed", match v.seed { .Some(s) => ju32(s), .None => jnull() })
+    o.build()
+}
+
+pub fn SynthVoice.parse(v: std.json.Value) -> SynthVoice fails { AudioError } {
+    jdeny_unknown(
+        v,
+        ["wave", "at", "frames", "hz", "phase", "fm", "gain", "pan", "fadeIn", "fadeOut", "seed"],
+        "synth voice",
+    )?
+    let wave = Wave.parse(jreq_str(v, "wave", "synth voice")?)?
+    let at = jopt_u64_field(v, "at", 0u64, "synth voice")?
+    let frames: Option<u64> = match jget(v, "frames") {
+        .Some(fv) => if fv.is_null() { .None } else {
+            let .Some(u) = jas_u64(fv) else { fail audio_err("synth voice.frames must be integer") }
+            .Some(u)
+        }
+        .None => .None
+    }
+    let hz: Option<SynthParam> = match jget(v, "hz") {
+        .Some(hv) => if hv.is_null() { .None } else { .Some(SynthParam.parse(hv)?) }
+        .None => .None
+    }
+    let phase = jopt_f64_field(v, "phase", 0.0, "synth voice")?
+    let fm: Option<SynthFm> = match jget(v, "fm") {
+        .Some(fv) => if fv.is_null() { .None } else { .Some(SynthFm.parse(fv)?) }
+        .None => .None
+    }
+    let gain = match jget(v, "gain") {
+        .Some(gv) => if gv.is_null() { SynthParam.fixed(0.25f32) } else { SynthParam.parse(gv)? }
+        .None => SynthParam.fixed(0.25f32)
+    }
+    let pan = match jget(v, "pan") {
+        .Some(pv) => if pv.is_null() { SynthParam.fixed(0.0f32) } else { SynthParam.parse(pv)? }
+        .None => SynthParam.fixed(0.0f32)
+    }
+    let fade_in = jopt_u64_field(v, "fadeIn", 0u64, "synth voice")?
+    let fade_out = jopt_u64_field(v, "fadeOut", 0u64, "synth voice")?
+    let seed: Option<u32> = match jget(v, "seed") {
+        .Some(sv) => if sv.is_null() { .None } else {
+            let .Some(u) = jas_u64(sv) else { fail audio_err("synth voice.seed must be u32") }
+            if u > 0xffff_ffffu64 { fail audio_err("synth voice.seed out of u32 range") }
+            .Some(u.to_u32())
+        }
+        .None => .None
+    }
+    SynthVoice { wave, at, frames, hz, phase, fm, gain, pan, fade_in, fade_out, seed }
+}
+
+pub fn synth_validate(frames: u64, voices: [SynthVoice]) -> u64 fails { AudioError } {
+    if voices.len() == 0u64 || voices.len() > MAX_VOICES {
+        fail audio_err("synth needs 1 to ${MAX_VOICES} voices")
+    }
+    let active: u64 = 0u64
+    for vi in 0u64..voices.len() {
+        let voice = voices[vi]
+        let max_n = sat_sub_u64(frames, voice.at)
+        let n = match voice.frames { .Some(v) => v, .None => max_n }
+        if n == 0u64 || n > max_n || voice.fade_in > n || voice.fade_out > n - voice.fade_in {
+            fail audio_err("voice or fade outside synth duration")
+        }
+        let _ = voice.gain.bounds(n, 0.0f32, 8.0f32)?
+        let _ = voice.pan.bounds(n, -1.0f32, 1.0f32)?
+        if !std.f64.is_finite(voice.phase) || voice.phase < 0.0 || voice.phase >= 1.0 {
+            fail audio_err("phase must be in [0,1) turns")
+        }
+        if voice.wave.is_noise() {
+            if voice.hz is .Some(_) || voice.fm is .Some(_) || voice.phase != 0.0 {
+                fail audio_err("noise has no pitch, phase or FM")
+            }
+        } else {
+            let .Some(hz_p) = voice.hz else { fail audio_err("oscillator requires hz") }
+            let (min_hz, max_hz) = hz_p.bounds(n, 0.01f32, 21_600.0f32)?
+            if voice.fm is .Some(fm) {
+                let _ = fm.hz.bounds(n, 0.0f32, 21_600.0f32)?
+                let (_, depth_max) = fm.depth.bounds(n, 0.0f32, 21_600.0f32)?
+                if min_hz <= depth_max || max_hz + depth_max > 21_600.0f32 {
+                    fail audio_err("FM excursion must stay above 0 and at most 21600 Hz")
+                }
+            }
+            if voice.seed is .Some(_) {
+                fail audio_err("seed belongs on a noise voice")
+            }
+        }
+        active += n
+    }
+    active
+}
+
+@deterministic @inline
+priv fn synth_sine_lut(lut: [f32], phase: f64) -> f32 {
+    let pos = phase * SYNTH_TABLE.to_f64()
+    let raw_i = pos.to_u64()
+    let i = if raw_i < SYNTH_TABLE { raw_i } else { SYNTH_TABLE - 1u64 }
+    lut[i] + (pos - i.to_f64()).to_f32() * (lut[i + 1u64] - lut[i])
+}
+
+@deterministic @inline
+priv fn synth_step_phase(phase: f64, delta: f64) -> f64 {
+    let p = phase + delta
+    if p >= 1.0 { p - 1.0 } else { p }
+}
+
+@deterministic @inline
+priv fn synth_blep(t: f64, d: f64) -> f64 {
+    if t < d {
+        let r = 1.0 - t / d
+        -r * r
+    } else if t > 1.0 - d {
+        let r = 1.0 - (1.0 - t) / d
+        r * r
+    } else {
+        0.0
+    }
+}
+
+@deterministic @inline
+priv fn synth_blamp(t: f64, d: f64) -> f64 {
+    let alt = 1.0 - t
+    let x = if t < alt { t } else { alt }
+    if x >= d { return 0.0 }
+    let r = 1.0 - x / d
+    (4.0 / 3.0) * d * r * r * r
+}
+
+@derive(Copy)
+priv struct SynthNoise {
+    state: u32
+    bands: [f32; 11]
+    brown: f32
+}
+
+@deterministic @overflow(wrap)
+priv fn SynthNoise.white(mut p: SynthNoise) -> f32 {
+    p.state = p.state + 0x9e37_79b9u32
+    let x = p.state
+    x = (x ^ (x >> 16u32)) * 0x7feb_352du32
+    x = (x ^ (x >> 15u32)) * 0x846c_a68bu32
+    x = x ^ (x >> 16u32)
+    (x >> 8u32).to_f32() * (1.0f32 / 8_388_608.0f32) - 1.0f32
+}
+
+@deterministic
+priv fn SynthNoise.new(seed: u32) -> SynthNoise {
+    let p = SynthNoise { state: seed, bands: [0.0f32; 11], brown: 0.0f32 }
+    for i in 0u64..11u64 {
+        p.bands[i] = p.white()
+    }
+    p
+}
+
+@deterministic
+priv fn SynthNoise.pink(mut p: SynthNoise, i: u64) -> f32 {
+    let tz = std.u64.trailing_zeros(i + 1u64)
+    let slot = if tz < 10u64 { tz } else { 10u64 }
+    p.bands[slot] = p.white()
+    let sum: f32 = 0.0f32
+    for b in 0u64..11u64 { sum = sum + p.bands[b] }
+    (p.white() + sum) * 0.18f32
+}
+
+@deterministic @inline
+priv fn synth_fade(x: u64, len: u64) -> f32 {
+    if x >= len { return 1.0f32 }
+    let denom = if len > 1u64 { len - 1u64 } else { 1u64 }
+    let u = x.to_f32() / denom.to_f32()
+    u * u * (3.0f32 - 2.0f32 * u)
+}
+
+@deterministic
+priv fn build_sine_lut() -> Vec<f32> {
+    let lut = Vec.with_capacity<f32>(SYNTH_TABLE + 1u64)
+    for i in 0u64..=SYNTH_TABLE {
+        lut.push(std.f64.sin(pe_math.TAU_F64 * i.to_f64() / SYNTH_TABLE.to_f64()).to_f32())
+    }
+    lut
+}
+
+@deterministic @overflow(wrap)
+priv fn voice_noise_seed(v: SynthVoice, seed: u32, index: u64) -> u32 {
+    match v.seed {
+        .Some(s) => s
+        .None => seed ^ (index.to_u32() * 0x193a_6754u32)
+    }
+}
+
+/// Renders one voice into `buf` (length `n`, starting at voice-local sample 0).
+@deterministic
+priv fn render_single_voice(
+    v: SynthVoice,
+    n: u64,
+    seed: u32,
+    index: u64,
+    lut: [f32],
+    mut buf: [[f32; 2]],
+) {
+    let level_c = ControlCursor.from_param(v.gain)
+    let pan_c = ControlCursor.from_param(v.pan)
+    let has_hz = v.hz is .Some(_)
+    let hz_p = match v.hz { .Some(p) => p, .None => SynthParam.fixed(0.0f32) }
+    let hz_c = ControlCursor.from_param(hz_p)
+    let has_fm = v.fm is .Some(_)
+    let fm_hz_p = match v.fm { .Some(f) => f.hz, .None => SynthParam.fixed(0.0f32) }
+    let fm_dp_p = match v.fm { .Some(f) => f.depth, .None => SynthParam.fixed(0.0f32) }
+    let fm_hz_c = ControlCursor.from_param(fm_hz_p)
+    let fm_dp_c = ControlCursor.from_param(fm_dp_p)
+    let fm_t: f64 = 0.0
+    let phase: f64 = v.phase
+    let noise = SynthNoise.new(voice_noise_seed(v, seed, index))
+
+    for i in 0u64..n {
+        let sample: f32 = if has_hz {
+            let f = hz_c.at(hz_p, i).to_f64()
+            if has_fm {
+                let d_fm = fm_dp_c.at(fm_dp_p, i)
+                f = f + (d_fm * synth_sine_lut(lut, fm_t)).to_f64()
+                fm_t = synth_step_phase(fm_t, fm_hz_c.at(fm_hz_p, i).to_f64() / RATE_F64)
+            }
+            let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+            let h = synth_step_phase(phase, 0.5)
+            let x: f32 = match v.wave {
+                .Sawtooth => (2.0 * phase - 1.0 - synth_blep(phase, d)).to_f32()
+                .Square => {
+                    let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
+                    (sq + synth_blep(phase, d) - synth_blep(h, d)).to_f32()
+                }
+                .Triangle => (1.0 - 4.0 * std.f64.abs(phase - 0.5) + synth_blamp(phase, d) - synth_blamp(h, d)).to_f32()
+                _ => synth_sine_lut(lut, phase)
+            }
+            phase = synth_step_phase(phase, d)
+            x
+        } else {
+            match v.wave {
+                .Pink => noise.pink(i)
+                .Brown => {
+                    noise.brown = 0.995f32 * noise.brown + 0.065f32 * noise.white()
+                    noise.brown
+                }
+                _ => noise.white()
+            }
+        }
+        let amp = level_c.at(v.gain, i)
+        let at_pan = pe_math.f32_clamp(pan_c.at(v.pan, i), -1.0f32, 1.0f32)
+        let y = sample * amp * synth_fade(i, v.fade_in) * synth_fade(n - 1u64 - i, v.fade_out)
+        buf[i] = [y * std.f32.sqrt(1.0f32 - at_pan), y * std.f32.sqrt(1.0f32 + at_pan)]
+    }
+}
+
+/// Deterministic serial multi-voice synth renderer matching `synth.rs::render` bit-for-bit.
+@deterministic
+pub fn synth_render(frames: u64, seed: u32, voices: [SynthVoice]) -> Clip {
+    let lut = build_sine_lut()
+    let out = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
+    let scratch = Vec.new<[f32; 2]>()
+    for vi in 0u64..voices.len() {
+        let v = voices[vi]
+        let n = match v.frames { .Some(fv) => fv, .None => frames - v.at }
+        if scratch.len() < n {
+            scratch = Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32])
+        }
+        render_single_voice(v, n, seed, vi, lut.view_of(), mut scratch.items.slice_mut(0u64, n))
+        for i in 0u64..n {
+            let dst = out[v.at + i]
+            let src = scratch[i]
+            out[v.at + i] = [dst[0u64] + src[0u64], dst[1u64] + src[1u64]]
+        }
+    }
+    Clip.new(move out, Marks.empty())
+}
+
+priv struct VoiceRenderBucket {
+    at: u64
+    samples: Vec<[f32; 2]>
+}
+
+/// Deterministic `SimPool` parallel multi-voice synthesizer: renders each voice independently
+/// across worker threads and sums into the stereo output in canonical `0..voices.len()` order,
+/// producing **100% bit-exact** identical PCM samples across 1T == 4T == serial `synth_render`!
+@deterministic
+pub fn synth_render_parallel(frames: u64, seed: u32, voices: [SynthVoice]) -> Clip {
+    let n_voices = voices.len()
+    if n_voices <= 1u64 { return synth_render(frames, seed, voices) }
+    let lut = build_sine_lut()
+    let buckets = Vec.with_capacity<VoiceRenderBucket>(n_voices)
+    for vi in 0u64..n_voices {
+        let v = voices[vi]
+        let n = match v.frames { .Some(fv) => fv, .None => frames - v.at }
+        buckets.push(VoiceRenderBucket {
+            at: v.at,
+            samples: Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32]),
+        })
+    }
+    std.sync.SimPool.par_chunks_mut<VoiceRenderBucket>(
+        mut buckets.items.slice_mut(0u64, n_voices),
+        1u64,
+        |chunk_idx, mut chunk| {
+            let v = voices[chunk_idx]
+            let n = chunk[0u64].samples.len()
+            render_single_voice(v, n, seed, chunk_idx, lut.view_of(), mut chunk[0u64].samples.items.slice_mut(0u64, n))
+        },
+    )
+    let out = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
+    for vi in 0u64..n_voices {
+        let at = buckets[vi].at
+        let n = buckets[vi].samples.len()
+        for i in 0u64..n {
+            let dst = out[at + i]
+            let src = buckets[vi].samples[i]
+            out[at + i] = [dst[0u64] + src[0u64], dst[1u64] + src[1u64]]
+        }
+    }
+    Clip.new(move out, Marks.empty())
+}
+
+// ============================================================================
+// Procedural Surface Foley Synthesizer
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceMaterial {
+    Wood
+    Stone
+    Metal
+    Gravel
+    Water
+    Grass
+    Snow
+    Glass
+}
+
+pub fn SurfaceMaterial.as_str(m: SurfaceMaterial) -> str {
+    match m {
+        .Wood => "wood"
+        .Stone => "stone"
+        .Metal => "metal"
+        .Gravel => "gravel"
+        .Water => "water"
+        .Grass => "grass"
+        .Snow => "snow"
+        .Glass => "glass"
+    }
+}
+
+pub fn SurfaceMaterial.parse(s: str) -> Option<SurfaceMaterial> {
+    if s == "wood" { return .Some(.Wood) }
+    if s == "stone" { return .Some(.Stone) }
+    if s == "metal" { return .Some(.Metal) }
+    if s == "gravel" { return .Some(.Gravel) }
+    if s == "water" { return .Some(.Water) }
+    if s == "grass" { return .Some(.Grass) }
+    if s == "snow" { return .Some(.Snow) }
+    if s == "glass" { return .Some(.Glass) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum FoleyEvent {
+    Footstep
+    Impact
+    Scrape
+    Splash
+    Whoosh
+}
+
+@derive(Copy, Eq, Show)
+pub struct FoleyParams {
+    pub material: SurfaceMaterial
+    pub event: FoleyEvent
+    pub intensity: f32
+    pub seed: u32
+}
+
+/// Deterministically synthesizes a stereo 48 kHz procedural Foley clip for a surface material & event.
+@deterministic
+pub fn synthesize_foley(p: FoleyParams) -> Clip {
+    let intensity = pe_math.f32_clamp(p.intensity, 0.05f32, 2.0f32)
+    let frames: u64 = match p.event {
+        .Footstep => 7200u64   // 150 ms
+        .Impact => 14400u64    // 300 ms
+        .Scrape => 19200u64    // 400 ms
+        .Splash => 24000u64    // 500 ms
+        .Whoosh => 16800u64    // 350 ms
+    }
+    let (body_hz, ring_hz, filter_hz, filter_q, decay_s): (f32, f32, f32, f32, f32) = match p.material {
+        .Wood   => (165.0f32, 420.0f32, 1150.0f32, 1.4f32, 0.07f32)
+        .Stone  => (240.0f32, 1180.0f32, 2600.0f32, 1.8f32, 0.05f32)
+        .Metal  => (510.0f32, 1890.0f32, 4200.0f32, 3.6f32, 0.22f32)
+        .Gravel => (190.0f32, 920.0f32, 3200.0f32, 0.9f32, 0.11f32)
+        .Water  => (310.0f32, 780.0f32, 1650.0f32, 1.2f32, 0.18f32)
+        .Grass  => (120.0f32, 340.0f32, 2200.0f32, 0.7f32, 0.09f32)
+        .Snow   => (145.0f32, 520.0f32, 1850.0f32, 0.8f32, 0.12f32)
+        .Glass  => (1420.0f32, 3780.0f32, 5600.0f32, 4.5f32, 0.20f32)
+    }
+    let noise = SynthNoise.new(p.seed ^ 0x5f37_59dfu32)
+    let out = Vec.with_capacity<[f32; 2]>(frames)
+    let ph1: f64 = 0.0
+    let ph2: f64 = 0.0
+    let bp = Biquad.filter(.Bandpass, filter_hz, filter_q)
+    let lp = Biquad.filter(.Lowpass, pe_math.f32_min(filter_hz * 1.8f32, 18_000.0f32), 0.707f32)
+
+    for i in 0u64..frames {
+        let t = i.to_f32() / RATE_F32
+        let env: f32 = match p.event {
+            .Scrape | .Whoosh => {
+                let norm_t = i.to_f32() / frames.to_f32()
+                let arch = std.f32.sin(pe_math.PI_F32 * norm_t)
+                arch * arch
+            }
+            _ => {
+                let atk = if i < 96u64 { i.to_f32() / 96.0f32 } else { 1.0f32 }
+                atk * dsp_gain(-60.0f32 * t / pe_math.f32_max(decay_s, 0.02f32))
+            }
+        }
+        let n_sample: f32 = match p.material {
+            .Water | .Snow | .Grass => noise.pink(i)
+            _ => noise.white()
+        }
+        let tonal_weight: f32 = match p.material {
+            .Metal | .Glass => 0.65f32
+            .Wood | .Stone => 0.35f32
+            _ => 0.12f32
+        }
+        let pitch_drop = 1.0f32 - 0.18f32 * (i.to_f32() / frames.to_f32())
+        ph1 = synth_step_phase(ph1, (body_hz * pitch_drop).to_f64() / RATE_F64)
+        ph2 = synth_step_phase(ph2, (ring_hz * pitch_drop).to_f64() / RATE_F64)
+        let tone = 0.6f32 * std.f64.sin(pe_math.TAU_F64 * ph1).to_f32()
+            + 0.4f32 * std.f64.sin(pe_math.TAU_F64 * ph2).to_f32()
+        let raw_l = (tone * tonal_weight + n_sample * (1.0f32 - tonal_weight)) * env * intensity
+        let raw_r = (tone * tonal_weight + noise.white() * 0.5f32 * (1.0f32 - tonal_weight) + n_sample * 0.5f32 * (1.0f32 - tonal_weight)) * env * intensity
+        let filtered = lp.tick(bp.tick([raw_l.to_f64(), raw_r.to_f64()]))
+        out.push([filtered[0u64].to_f32(), filtered[1u64].to_f32()])
+    }
+    Clip.new(move out, Marks.empty())
+}

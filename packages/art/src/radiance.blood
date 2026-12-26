@@ -1,0 +1,191 @@
+/// Shared sky layout (`DME1` / `DME2`), real spherical harmonic basis (Y-up),
+/// diffuse irradiance evaluation, and lat-long environment map SH projection.
+/// Exact port of `crates/art/src/radiance.rs`.
+namespace art
+
+pub const SKY_LEVELS: u64 = 7u64
+pub const SKY_TOP: u64 = 2048u64
+pub const SKY_LUT_WIDTH: u64 = 128u64
+pub const SKY_LUT_BYTES: u64 = 128u64 * 128u64 / 2u64 // 8192
+pub const SKY_SH_BYTES: u64 = 9u64 * 3u64 * 4u64 // 108
+
+@derive(Copy, Eq, Show)
+pub struct SkyDataSpans {
+    pub bands: [pe_math.Vec4; 9]
+    pub brdf: Option<ByteRange>
+    pub levels: [ByteRange; 7]
+}
+
+/// Parse a `DME1` or `DME2` sky packet and return validated SH bands + byte spans.
+pub fn read_sky(data: [u8]) -> SkyDataSpans fails { ArtError } {
+    if data.len() < 4u64 { fail .Truncated("incomplete sky") }
+    let is_ggx = starts_with4(data, 68u8, 77u8, 69u8, 50u8) // "DME2"
+    let is_box = starts_with4(data, 68u8, 77u8, 69u8, 49u8) // "DME1"
+    if !is_ggx && !is_box { fail .InvalidData("invalid sky magic") }
+    let bands: [pe_math.Vec4; 9] = [pe_math.Vec4.zero(); 9]
+    let pos: u64 = 4u64
+    let brdf: Option<ByteRange> = .None
+    if is_ggx {
+        if pos + SKY_SH_BYTES > data.len() { fail .Truncated("incomplete sky coefficient table") }
+        for b in 0u64..9u64 {
+            let base = pos + b * 12u64
+            let c0 = read_f32_le(data, base)
+            let c1 = read_f32_le(data, base + 4u64)
+            let c2 = read_f32_le(data, base + 8u64)
+            if !std.f32.is_finite(c0) || std.f32.abs(c0) > 128.0f32
+                || !std.f32.is_finite(c1) || std.f32.abs(c1) > 128.0f32
+                || !std.f32.is_finite(c2) || std.f32.abs(c2) > 128.0f32
+            {
+                fail .InvalidData("invalid sky coefficient")
+            }
+            bands[b] = pe_math.Vec4.new(c0, c1, c2, 0.0f32)
+        }
+        pos += SKY_SH_BYTES
+        if pos + SKY_LUT_BYTES > data.len() { fail .Truncated("incomplete BRDF integration map") }
+        brdf = .Some(ByteRange { start: pos, end: pos + SKY_LUT_BYTES })
+        pos += SKY_LUT_BYTES
+    }
+    let levels: [ByteRange; 7] = [ByteRange { start: 0u64, end: 0u64 }; 7]
+    for slot in 0u64..SKY_LEVELS {
+        if pos + 4u64 > data.len() { fail .Truncated("incomplete sky header") }
+        let length = read_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if length == 0u64 { fail .InvalidData("empty sky image") }
+        if pos + length > data.len() { fail .Truncated("truncated sky image") }
+        levels[slot] = ByteRange { start: pos, end: pos + length }
+        pos += length
+    }
+    if pos != data.len() { fail .InvalidData("trailing data after sky") }
+    SkyDataSpans { bands, brdf, levels }
+}
+
+/// Direction on the unit sphere for equirectangular `(u, v)`.
+/// Azimuth increases from +X toward +Z; at the longitude seam azimuth is +/-pi.
+@deterministic
+pub fn sky_direction(u: f32, v: f32) -> pe_math.Vec3 {
+    let (z, x) = std.f32.sin_cos(pe_math.TAU_F32 * (u - 0.5f32))
+    let (l, y) = std.f32.sin_cos(pe_math.PI_F32 * v)
+    pe_math.Vec3.new(x * l, y, z * l)
+}
+
+@deterministic
+pub fn sky_uv(d: pe_math.Vec3) -> [f32; 2] {
+    [
+        0.5f32 + std.f32.atan2(d.z, d.x) / pe_math.TAU_F32,
+        std.f32.acos(pe_math.f32_clamp(d.y, -1.0f32, 1.0f32)) / pe_math.PI_F32,
+    ]
+}
+
+@deterministic
+pub fn sky_rotated(d: pe_math.Vec3, yaw: f32) -> pe_math.Vec3 {
+    let (s, c) = std.f32.sin_cos(yaw)
+    pe_math.Vec3.new(c * d.x - s * d.z, d.y, s * d.x + c * d.z)
+}
+
+/// Real spherical harmonic basis in a Y-up frame (`[1, x, y, z, xy, yz, zx, 3y^2-1, x^2-z^2]`).
+@deterministic
+pub fn sh_basis(n: pe_math.Vec3) -> [f32; 9] {
+    let x = n.x
+    let y = n.y
+    let z = n.z
+    [
+        1.0f32,
+        x,
+        y,
+        z,
+        x * y,
+        y * z,
+        z * x,
+        3.0f32 * y * y - 1.0f32,
+        x * x - z * z,
+    ]
+}
+
+/// Evaluate clamped diffuse irradiance from pre-convolved 9-band SH coefficients.
+@deterministic
+pub fn sh_diffuse(bands: [pe_math.Vec4; 9], n: pe_math.Vec3) -> pe_math.Vec3 {
+    let b = sh_basis(n)
+    let rgb = pe_math.Vec3.zero()
+    for i in 0u64..9u64 {
+        rgb = rgb.add(bands[i].truncate().scale(b[i]))
+    }
+    rgb.max(pe_math.Vec3.zero())
+}
+
+@deterministic
+@inline
+pub fn sky_roughness(level: u64) -> f32 {
+    let t = level.to_f32() / (SKY_LEVELS - 1u64).to_f32()
+    t * t
+}
+
+@deterministic
+@inline
+pub fn sky_lod(r: f32) -> f32 {
+    std.f32.sqrt(pe_math.f32_clamp(r, 0.0f32, 1.0f32)) * (SKY_LEVELS - 1u64).to_f32()
+}
+
+/// Project a linear RGB equirectangular environment image (`width * height * 3` f32s)
+/// into 9 pre-convolved diffuse SH bands (matching `sh_basis` / `sh_diffuse` convention
+/// so `sh_diffuse(bands, n)` evaluates irradiance / pi, i.e. constant radiance `L` yields `L`).
+@deterministic
+pub fn project_sh_latlong(rgb_f32: [f32], width: u32, height: u32) -> [pe_math.Vec4; 9] {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0u64 || h == 0u64 || rgb_f32.len() < w * h * 3u64 {
+        return [pe_math.Vec4.zero(); 9]
+    }
+    // Normalization + clamped-cosine lobe factors matching `sh_basis(n)`:
+    // Band 0: 1/(4*pi) * 1 = 1 / (4*pi)  -> when multiplied by solid angle sum (4*pi), constant L gives L
+    // Band 1: 3/(4*pi) * (2/3) = 1 / (2*pi)
+    // Band 2 (xy, yz, zx): 15/(4*pi) * (1/4) = 15 / (16*pi)
+    // Band 2 (3y^2-1): 5/(16*pi) * (1/4) = 5 / (64*pi)
+    // Band 2 (x^2-z^2): 15/(16*pi) * (1/4) = 15 / (64*pi)
+    let pi = pe_math.PI_F64
+    let scales: [f64; 9] = [
+        1.0 / (4.0 * pi),
+        1.0 / (2.0 * pi),
+        1.0 / (2.0 * pi),
+        1.0 / (2.0 * pi),
+        15.0 / (16.0 * pi),
+        15.0 / (16.0 * pi),
+        15.0 / (16.0 * pi),
+        5.0 / (64.0 * pi),
+        15.0 / (64.0 * pi),
+    ]
+    let acc_r: [f64; 9] = [0.0; 9]
+    let acc_g: [f64; 9] = [0.0; 9]
+    let acc_b: [f64; 9] = [0.0; 9]
+    let du = pe_math.TAU_F64 / w.to_f64()
+    let dv = pi / h.to_f64()
+    let weight_sum: f64 = 0.0
+
+    for iy in 0u64..h {
+        let v = (iy.to_f64() + 0.5) / h.to_f64()
+        let sin_theta = std.f64.sin(pi * v)
+        let d_omega = sin_theta * du * dv
+        for ix in 0u64..w {
+            let u = (ix.to_f64() + 0.5) / w.to_f64()
+            let dir = sky_direction(u.to_f32(), v.to_f32())
+            let b = sh_basis(dir)
+            let off = (iy * w + ix) * 3u64
+            let r = rgb_f32[off].to_f64() * d_omega
+            let g = rgb_f32[off + 1u64].to_f64() * d_omega
+            let bl = rgb_f32[off + 2u64].to_f64() * d_omega
+            for k in 0u64..9u64 {
+                let bk = b[k].to_f64()
+                acc_r[k] += r * bk
+                acc_g[k] += g * bk
+                acc_b[k] += bl * bk
+            }
+            weight_sum += d_omega
+        }
+    }
+    let norm = if weight_sum > 0.0 { (4.0 * pi) / weight_sum } else { 1.0 }
+    let out: [pe_math.Vec4; 9] = [pe_math.Vec4.zero(); 9]
+    for k in 0u64..9u64 {
+        let s = scales[k] * norm
+        out[k] = pe_math.Vec4.new((acc_r[k] * s).to_f32(), (acc_g[k] * s).to_f32(), (acc_b[k] * s).to_f32(), 0.0f32)
+    }
+    out
+}

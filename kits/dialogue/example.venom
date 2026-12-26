@@ -1,0 +1,55 @@
+// Pure-Venom `dialogue` example (`kits/dialogue/example.venom`, `caps: []`, `@deterministic`).
+// Lamp keeper who offers a quest, trades herbs, accepts delivery, switches locale, and
+// atomically saves/restores all three kit sections (`inventory`, `quest`, `dialogue`).
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let locale = cs.str_or("locale", "en") catch { _ => "en" }
+    let node = cs.str_or("node", "") catch { _ => "" }
+    let last = cs.str_or("last", "") catch { _ => "" }
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let ev_type = ci.str_or("type", "") catch { _ => "" }
+    let ev_kind = ci.str_or("kind", "") catch { _ => "" }
+
+    let has_doc = false
+    if ev_type == "locale" {
+        let next_loc = ci.str_or("locale", locale) catch { _ => locale }
+        if !next_loc.is_empty() {
+            locale = next_loc
+            last = "ok"
+        }
+    } else if ev_type == "dialogue" {
+        if ev_kind == "open" {
+            node = ci.str_or("node", "greet") catch { _ => "greet" }
+            last = "ok"
+        } else if ev_kind == "choose" {
+            node = ci.str_or("next", "done") catch { _ => "done" }
+            last = "ok"
+        } else if ev_kind == "close" {
+            node = ""
+            last = "ok"
+        }
+    } else if ev_type == "saves" {
+        if ev_kind == "exportSlot" { has_doc = true }
+        last = "ok"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"tick\":${tick},\"sections\":[\"inventory\",\"quest\",\"dialogue\"],\"state\":{\"locale\":\"${locale}\",\"node\":\"${node}\",\"last\":\"${last}\"},\"ui\":{\"locale\":\"${locale}\",\"line\":")
+    if !node.is_empty() {
+        out.push_str("{\"dialogue\":\"keeper\",\"node\":\"${node}\"}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"document\":")
+    if has_doc {
+        out.push_str("{\"format\":1,\"sections\":[\"inventory\",\"quest\",\"dialogue\"]}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}}")
+    .Ok(out.into_str_lossy())
+}

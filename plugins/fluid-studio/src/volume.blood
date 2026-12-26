@@ -1,0 +1,503 @@
+/// Sparse 8×8×8 brick volumetric snapshot (`Volume`), deterministic dense/sparse `BrickTable`,
+/// 27-neighbor side halo bounding (`bound`), `PEFLUID1` binary codec, and 16-char BLAKE3 digest.
+/// 1:1 port of `plugins/fluid-studio/src/volume.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const BRICK_EDGE: i32 = 8i32
+pub const BRICK_CELLS: u64 = 512u64
+pub const VOLUME_MAGIC: [u8; 8] = [80u8, 69u8, 70u8, 76u8, 85u8, 73u8, 68u8, 49u8] // "PEFLUID1"
+priv const DENSE_LIMIT: i64 = 16_777_216i64 // 1 << 24
+
+@derive(Copy, Eq, Show)
+pub struct BrickBounds {
+    pub min: [i32; 3]
+    pub size: [i32; 3]
+}
+
+@deterministic
+pub fn brick_bounds(places: [[i32; 3]]) -> Option<BrickBounds> {
+    if places.len() == 0u64 { return .None }
+    let lo = places[0u64]
+    let hi = places[0u64]
+    for i in 1u64..places.len() {
+        let p = places[i]
+        for k in 0u64..3u64 {
+            if p[k] < lo[k] { lo[k] = p[k] }
+            if p[k] > hi[k] { hi[k] = p[k] }
+        }
+    }
+    .Some(BrickBounds {
+        min: lo
+        size: [hi[0u64] - lo[0u64] + 1i32, hi[1u64] - lo[1u64] + 1i32, hi[2u64] - lo[2u64] + 1i32]
+    })
+}
+
+/// Canonical comparator for 3D brick coordinates `(x, y, z)`.
+@deterministic
+@inline
+pub fn cmp_ivec3(a: [i32; 3], b: [i32; 3]) -> Ordering {
+    if a[0u64] != b[0u64] { return if a[0u64] < b[0u64] { .Less } else { .Greater } }
+    if a[1u64] != b[1u64] { return if a[1u64] < b[1u64] { .Less } else { .Greater } }
+    if a[2u64] != b[2u64] { return if a[2u64] < b[2u64] { .Less } else { .Greater } }
+    .Equal
+}
+
+@derive(Copy, Eq, Show)
+pub struct BrickSlot {
+    pub place: [i32; 3]
+    pub slot: u32
+}
+
+/// Deterministic lookup table mapping brick coords `[i32; 3]` -> `u32` slot index.
+/// Uses O(1) dense 3D array when span <= `1 << 24`, otherwise deterministic binary-searched sparse table.
+pub enum BrickTable {
+    Dense { min: [i32; 3], size: [i32; 3], at: Vec<u32> }
+    Sparse { sorted: Vec<BrickSlot> }
+}
+
+@deterministic
+pub fn BrickTable.new(entries: [BrickSlot]) -> BrickTable {
+    if entries.len() == 0u64 {
+        return .Sparse { sorted: Vec.new<BrickSlot>() }
+    }
+    let lo = entries[0u64].place
+    let hi = entries[0u64].place
+    for i in 1u64..entries.len() {
+        let p = entries[i].place
+        for k in 0u64..3u64 {
+            if p[k] < lo[k] { lo[k] = p[k] }
+            if p[k] > hi[k] { hi[k] = p[k] }
+        }
+    }
+    let sx = (hi[0u64] - lo[0u64]).to_i64() + 1i64
+    let sy = (hi[1u64] - lo[1u64]).to_i64() + 1i64
+    let sz = (hi[2u64] - lo[2u64]).to_i64() + 1i64
+    let overflow = sx > DENSE_LIMIT || sy > DENSE_LIMIT || sz > DENSE_LIMIT
+        || (sx * sy > DENSE_LIMIT) || (sx * sy * sz > DENSE_LIMIT)
+    if overflow {
+        let sorted = Vec.with_capacity<BrickSlot>(entries.len())
+        for i in 0u64..entries.len() { sorted.push(entries[i]) }
+        sort_brick_slots(mut sorted)
+        return .Sparse { sorted: move sorted }
+    }
+    let total = (sx * sy * sz).to_u64()
+    let at = Vec.filled<u32>(total, 0xffff_ffffu32)
+    let size: [i32; 3] = [sx.to_i32(), sy.to_i32(), sz.to_i32()]
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let ix = (e.place[0u64] - lo[0u64]).to_u64()
+        let iy = (e.place[1u64] - lo[1u64]).to_u64()
+        let iz = (e.place[2u64] - lo[2u64]).to_u64()
+        at[ix + sx.to_u64() * (iy + sy.to_u64() * iz)] = e.slot
+    }
+    .Dense { min: lo, size, at: move at }
+}
+
+@deterministic
+pub fn sort_brick_slots(mut xs: Vec<BrickSlot>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    // Deterministic bottom-up merge / shell sort (fast O(n log n), zero recursion)
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && cmp_ivec3(xs[j - gap].place, tmp.place) is .Greater {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+@deterministic
+pub fn BrickTable.is_sparse(t: BrickTable) -> bool {
+    t is .Sparse { .. }
+}
+
+@deterministic
+pub fn BrickTable.get(t: BrickTable, p: [i32; 3]) -> Option<u32> {
+    match t {
+        .Dense { min, size, at } => {
+            let ix = p[0u64] - min[0u64]
+            let iy = p[1u64] - min[1u64]
+            let iz = p[2u64] - min[2u64]
+            if ix < 0i32 || ix >= size[0u64] || iy < 0i32 || iy >= size[1u64] || iz < 0i32 || iz >= size[2u64] {
+                return .None
+            }
+            let idx = ix.to_u64() + size[0u64].to_u64() * (iy.to_u64() + size[1u64].to_u64() * iz.to_u64())
+            let v = at[idx]
+            if v == 0xffff_ffffu32 { .None } else { .Some(v) }
+        }
+        .Sparse { sorted } => {
+            let lo: u64 = 0u64
+            let hi: u64 = sorted.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                match cmp_ivec3(sorted[mid].place, p) {
+                    .Less => { lo = mid + 1u64 }
+                    .Greater => { hi = mid }
+                    .Equal => return .Some(sorted[mid].slot)
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Sparse volumetric frame (`plugins/fluid-studio/src/volume.rs::Volume`).
+pub struct Volume {
+    pub cell: f32
+    pub origin: [f32; 3]
+    pub time: f32
+    pub places: Vec<[i32; 3]>
+    pub most: Vec<[f32; 4]>
+    pub gas: Vec<[pe_math.Half; 4]>
+    pub motion: Vec<[pe_math.Half; 4]>
+    pub drift: Vec<[[pe_math.Half; 4]; 2]>
+    pub turns: [f32; 2]
+}
+
+pub fn Volume.default() -> Volume {
+    Volume {
+        cell: 0.0f32
+        origin: [0.0f32; 3]
+        time: 0.0f32
+        places: Vec.new<[i32; 3]>()
+        most: Vec.new<[f32; 4]>()
+        gas: Vec.new<[pe_math.Half; 4]>()
+        motion: Vec.new<[pe_math.Half; 4]>()
+        drift: Vec.new<[[pe_math.Half; 4]; 2]>()
+        turns: [0.0f32; 2]
+    }
+}
+
+@deterministic
+pub fn Volume.table(v: Volume) -> BrickTable {
+    let entries = Vec.with_capacity<BrickSlot>(v.places.len())
+    for i in 0u64..v.places.len() {
+        entries.push(BrickSlot { place: v.places[i], slot: i.to_u32() })
+    }
+    BrickTable.new(entries.view_of())
+}
+
+@deterministic
+pub fn Volume.range(v: Volume) -> Option<([f32; 3], [f32; 3])> {
+    let .Some(b) = brick_bounds(v.places.view_of()) else { return .None }
+    let edge = v.cell * BRICK_EDGE.to_f32()
+    let lo: [f32; 3] = [
+        v.origin[0u64] + b.min[0u64].to_f32() * edge,
+        v.origin[1u64] + b.min[1u64].to_f32() * edge,
+        v.origin[2u64] + b.min[2u64].to_f32() * edge,
+    ]
+    let hi: [f32; 3] = [
+        v.origin[0u64] + (b.min[0u64] + b.size[0u64]).to_f32() * edge,
+        v.origin[1u64] + (b.min[1u64] + b.size[1u64]).to_f32() * edge,
+        v.origin[2u64] + (b.min[2u64] + b.size[2u64]).to_f32() * edge,
+    ]
+    .Some((lo, hi))
+}
+
+@deterministic
+pub fn Volume.smoke(v: Volume) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0u64..v.gas.len() {
+        sum += v.gas[i][0u64].to_f32().to_f64()
+    }
+    let c = v.cell.to_f64()
+    sum * c * c * c
+}
+
+/// Root mean square difference in smoke and flame across all cells of both volumes.
+@deterministic
+pub fn Volume.differs(a: Volume, b: Volume) -> f32 {
+    let ta = a.table()
+    let tb = b.table()
+    let sum: f64 = 0.0
+    let count: u64 = 0u64
+    let zero_h: [pe_math.Half; 4] = [pe_math.HALF_ZERO; 4]
+
+    // Visit all bricks in `a`
+    for bi in 0u64..a.places.len() {
+        let p = a.places[bi]
+        let ob = tb.get(p)
+        for ci in 0u64..BRICK_CELLS {
+            let ga = a.gas[bi * BRICK_CELLS + ci]
+            let gb = match ob { .Some(s) => b.gas[s.to_u64() * BRICK_CELLS + ci], .None => zero_h }
+            let d0 = (ga[0u64].to_f32() - gb[0u64].to_f32()).to_f64()
+            let d3 = (ga[3u64].to_f32() - gb[3u64].to_f32()).to_f64()
+            sum += d0 * d0 + d3 * d3
+            count += 1u64
+        }
+    }
+    // Visit bricks only in `b`
+    for bi in 0u64..b.places.len() {
+        let p = b.places[bi]
+        if ta.get(p) is .Some(_) { continue }
+        for ci in 0u64..BRICK_CELLS {
+            let gb = b.gas[bi * BRICK_CELLS + ci]
+            let d0 = gb[0u64].to_f32().to_f64()
+            let d3 = gb[3u64].to_f32().to_f64()
+            sum += d0 * d0 + d3 * d3
+            count += 1u64
+        }
+    }
+    let denom = if count > 1u64 { count.to_f64() } else { 1.0 }
+    std.f64.sqrt(sum / denom).to_f32()
+}
+
+/// Computes `most` per brick including values bleeding across faces/edges/corners from 26 neighbors.
+@deterministic
+pub fn Volume.bound(mut v: Volume) {
+    let table = v.table()
+    let n = v.places.len()
+    let own = Vec.with_capacity<[[f32; 4]; 27]>(n)
+    for b in 0u64..n {
+        let sides: [[f32; 4]; 27] = [[0.0f32; 4]; 27]
+        let base = b * BRICK_CELLS
+        for i in 0u64..BRICK_CELLS {
+            let g = v.gas[base + i]
+            let gf: [f32; 4] = [g[0u64].to_f32(), g[1u64].to_f32(), g[2u64].to_f32(), g[3u64].to_f32()]
+            let cx = i % 8u64
+            let cy = (i / 8u64) % 8u64
+            let cz = i / 64u64
+            let x0 = if cx == 0u64 { 0u64 } else { 1u64 }
+            let x1 = if cx == 7u64 { 2u64 } else { 1u64 }
+            let y0 = if cy == 0u64 { 0u64 } else { 1u64 }
+            let y1 = if cy == 7u64 { 2u64 } else { 1u64 }
+            let z0 = if cz == 0u64 { 0u64 } else { 1u64 }
+            let z1 = if cz == 7u64 { 2u64 } else { 1u64 }
+            for sx in x0..=x1 {
+                for sy in y0..=y1 {
+                    for sz in z0..=z1 {
+                        let slot = sx + 3u64 * sy + 9u64 * sz
+                        for k in 0u64..4u64 {
+                            if gf[k] > sides[slot][k] { sides[slot][k] = gf[k] }
+                        }
+                    }
+                }
+            }
+        }
+        own.push(sides)
+    }
+    let out_most = Vec.with_capacity<[f32; 4]>(n)
+    for b in 0u64..n {
+        let p = v.places[b]
+        let m = own[b][13u64]
+        for ni in 0u64..27u64 {
+            if ni == 13u64 { continue }
+            let dx = (ni % 3u64).to_i32() - 1i32
+            let dy = ((ni / 3u64) % 3u64).to_i32() - 1i32
+            let dz = (ni / 9u64).to_i32() - 1i32
+            if table.get([p[0u64] + dx, p[1u64] + dy, p[2u64] + dz]) is .Some(other) {
+                let side = own[other.to_u64()][26u64 - ni]
+                for k in 0u64..4u64 {
+                    if side[k] > m[k] { m[k] = side[k] }
+                }
+            }
+        }
+        out_most.push(m)
+    }
+    v.most = move out_most
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+/// Computes exact 16-char BLAKE3 hex digest matching `plugins/fluid-studio/src/volume.rs::Volume::digest`.
+@deterministic
+pub fn Volume.digest(v: Volume) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    for i in 0u64..v.places.len() {
+        for k in 0u64..3u64 { h.update_u32_le(v.places[i][k].to_u32()) }
+    }
+    for i in 0u64..v.most.len() {
+        for k in 0u64..4u64 { h.update_f32_le(v.most[i][k]) }
+    }
+    let tmp = Vec.with_capacity<u8>(8u64)
+    for i in 0u64..v.gas.len() {
+        tmp.clear()
+        for k in 0u64..4u64 { push_u16_le(mut tmp, v.gas[i][k].to_bits()) }
+        h.update(tmp.view_of())
+    }
+    for i in 0u64..v.motion.len() {
+        tmp.clear()
+        for k in 0u64..4u64 { push_u16_le(mut tmp, v.motion[i][k].to_bits()) }
+        h.update(tmp.view_of())
+    }
+    for i in 0u64..v.drift.len() {
+        tmp.clear()
+        for p in 0u64..2u64 {
+            for k in 0u64..4u64 { push_u16_le(mut tmp, v.drift[i][p][k].to_bits()) }
+            h.update(tmp.view_of())
+            tmp.clear()
+        }
+    }
+    let hex = h.finish_hex()
+    hex[0u64..16u64].clone()
+}
+
+pub fn Volume.bytes_len(v: Volume) -> u64 {
+    v.places.len() * 12u64 + v.most.len() * 16u64 + v.gas.len() * 8u64 + v.motion.len() * 8u64 + v.drift.len() * 16u64
+}
+
+/// Encodes `Volume` in exact `PEFLUID1` binary wire format (matching `volume.rs::Volume::write`).
+pub fn Volume.write(v: Volume) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("cell", std.json.Value.from_f64(v.cell.to_f64()))
+    let orig = std.buf.new<std.json.Value>()
+    for k in 0u64..3u64 { orig.push(std.json.Value.from_f64(v.origin[k].to_f64())) }
+    o.push("origin", .List { items: orig })
+    o.push("time", std.json.Value.from_f64(v.time.to_f64()))
+    o.push("bricks", std.json.Value.from_u64(v.places.len()))
+    o.push("drifts", std.json.Value.from_u64(v.drift.len()))
+    let tr = std.buf.new<std.json.Value>()
+    tr.push(std.json.Value.from_f64(v.turns[0u64].to_f64()))
+    tr.push(std.json.Value.from_f64(v.turns[1u64].to_f64()))
+    o.push("turns", .List { items: tr })
+    let head_s = o.finish().encode()
+    let hb: [u8] = head_s
+
+    let out = Vec.with_capacity<u8>(12u64 + hb.len() + v.bytes_len())
+    for i in 0u64..8u64 { out.push(VOLUME_MAGIC[i]) }
+    push_u32_le(mut out, hb.len().to_u32())
+    for i in 0u64..hb.len() { out.push(hb[i]) }
+    for i in 0u64..v.places.len() {
+        for k in 0u64..3u64 { push_u32_le(mut out, v.places[i][k].to_u32()) }
+    }
+    for i in 0u64..v.most.len() {
+        for k in 0u64..4u64 { push_u32_le(mut out, std.f32.to_bits(v.most[i][k])) }
+    }
+    for i in 0u64..v.gas.len() {
+        for k in 0u64..4u64 { push_u16_le(mut out, v.gas[i][k].to_bits()) }
+    }
+    for i in 0u64..v.motion.len() {
+        for k in 0u64..4u64 { push_u16_le(mut out, v.motion[i][k].to_bits()) }
+    }
+    for i in 0u64..v.drift.len() {
+        for p in 0u64..2u64 {
+            for k in 0u64..4u64 { push_u16_le(mut out, v.drift[i][p][k].to_bits()) }
+        }
+    }
+    out
+}
+
+/// Decodes a `PEFLUID1` binary volume (matching `volume.rs::Volume::read`).
+pub fn Volume.read(data: [u8]) -> Option<Volume> {
+    if data.len() < 12u64 { return .None }
+    for i in 0u64..8u64 { if data[i] != VOLUME_MAGIC[i] { return .None } }
+    let hlen = read_u32_le(data, 8u64).to_u64()
+    if data.len() - 12u64 < hlen { return .None }
+    let hv_bytes = Vec.with_capacity<u8>(hlen)
+    for i in 0u64..hlen { hv_bytes.push(data[12u64 + i]) }
+    let hstr = match try std.text.from_utf8(hv_bytes) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let hv = std.json.Value.parse(hstr) catch { std.json.Bad { .. } => return .None }
+
+    let cell = match hv.get_view("cell") { .Some(x) => (x.as_f64()?).to_f32(), .None => return .None }
+    let time = match hv.get_view("time") { .Some(x) => (x.as_f64()?).to_f32(), .None => return .None }
+    let n = match hv.get_view("bricks") { .Some(x) => x.as_u64()?, .None => return .None }
+    let drifts = match hv.get_view("drifts") { .Some(x) => x.as_u64() ?? 0u64, .None => 0u64 }
+    let origin: [f32; 3] = [0.0f32; 3]
+    if hv.get_view("origin") is .Some(.List { items }) {
+        if items.len() != 3u64 { return .None }
+        for k in 0u64..3u64 { origin[k] = (items.get(k).as_f64()?).to_f32() }
+    } else { return .None }
+    let turns: [f32; 2] = [0.0f32; 2]
+    if hv.get_view("turns") is .Some(.List { items }) {
+        if items.len() == 2u64 {
+            turns[0u64] = (items.get(0u64).as_f64() ?? 0.0).to_f32()
+            turns[1u64] = (items.get(1u64).as_f64() ?? 0.0).to_f32()
+        }
+    }
+
+    let expected_body = n * 12u64 + n * 16u64 + n * BRICK_CELLS * 8u64 + n * BRICK_CELLS * 8u64 + drifts * 16u64
+    let off = 12u64 + hlen
+    if data.len() - off != expected_body { return .None }
+
+    let places = Vec.with_capacity<[i32; 3]>(n)
+    for _i in 0u64..n {
+        let p0 = read_u32_le(data, off).to_i32()
+        let p1 = read_u32_le(data, off + 4u64).to_i32()
+        let p2 = read_u32_le(data, off + 8u64).to_i32()
+        places.push([p0, p1, p2])
+        off += 12u64
+    }
+    let most = Vec.with_capacity<[f32; 4]>(n)
+    for _i in 0u64..n {
+        most.push([
+            std.f32.from_bits(read_u32_le(data, off)),
+            std.f32.from_bits(read_u32_le(data, off + 4u64)),
+            std.f32.from_bits(read_u32_le(data, off + 8u64)),
+            std.f32.from_bits(read_u32_le(data, off + 12u64)),
+        ])
+        off += 16u64
+    }
+    let total_cells = n * BRICK_CELLS
+    let gas = Vec.with_capacity<[pe_math.Half; 4]>(total_cells)
+    for _i in 0u64..total_cells {
+        gas.push([
+            pe_math.Half.from_bits(read_u16_le(data, off)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 2u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 4u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 6u64)),
+        ])
+        off += 8u64
+    }
+    let motion = Vec.with_capacity<[pe_math.Half; 4]>(total_cells)
+    for _i in 0u64..total_cells {
+        motion.push([
+            pe_math.Half.from_bits(read_u16_le(data, off)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 2u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 4u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 6u64)),
+        ])
+        off += 8u64
+    }
+    let drift = Vec.with_capacity<[[pe_math.Half; 4]; 2]>(drifts)
+    for _i in 0u64..drifts {
+        let d0: [pe_math.Half; 4] = [
+            pe_math.Half.from_bits(read_u16_le(data, off)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 2u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 4u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 6u64)),
+        ]
+        let d1: [pe_math.Half; 4] = [
+            pe_math.Half.from_bits(read_u16_le(data, off + 8u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 10u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 12u64)),
+            pe_math.Half.from_bits(read_u16_le(data, off + 14u64)),
+        ]
+        drift.push([d0, d1])
+        off += 16u64
+    }
+    .Some(Volume { cell, origin, time, places: move places, most: move most, gas: move gas, motion: move motion, drift: move drift, turns })
+}

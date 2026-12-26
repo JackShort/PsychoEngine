@@ -1,0 +1,431 @@
+/// Content-addressed DAG evaluator (`Doc` -> `Model`) with `MemoryBudget` enforcement,
+/// anchor/joint/socket/decal/collider/clip/rig resolution, and BLAKE3 node caching.
+/// Matches `plugins/modeler/src/kernel/eval/` (`f51dca77f`).
+namespace pe_modeler
+
+/// Per-session BLAKE3 node evaluation cache so editing one part reuses untouched solids.
+pub struct EvalCache {
+    pub solids: std.BTreeMap<str, Solid>
+    pub hits: u64
+    pub misses: u64
+}
+
+pub fn EvalCache.new() -> EvalCache {
+    EvalCache { solids: std.BTreeMap.new<str, Solid>(), hits: 0u64, misses: 0u64 }
+}
+
+@deterministic
+priv fn estimate_solid_bytes(s: Solid) -> u64 {
+    s.points.len() * 24u64 + s.triangles.len() * 16u64 + s.surfaces.len() * 64u64 + 128u64
+}
+
+@deterministic
+priv fn eval_node(
+    node: Node,
+    solids: [Solid],
+    marks: [Vec<MarkFrame>],
+    mut mem: std.fuel.MemoryBudget,
+) -> (Solid, Vec<MarkFrame>) fails { Fault } {
+    let out_marks = Vec.new<MarkFrame>()
+    let res = match node.op {
+        .Box { .. } | .Wedge { .. } | .Cylinder { .. } | .Tube { .. }
+        | .Sphere { .. } | .Capsule { .. } | .Torus { .. } | .Ellipsoid { .. }
+        | .Rock { .. } | .Mesh { .. } | .Extrude { .. } | .Revolve { .. }
+        | .Sweep { .. } | .Loft { .. } => build_shape(node.op)?
+
+        .Union { items } => {
+            let list = Vec.with_capacity<Solid>(items.len())
+            for i in 0u64..items.len() { list.push(solids[items[i].to_u64()].clone_solid()) }
+            csg_union(list.view_of())?
+        }
+        .Cut { from, tools, label } => {
+            let list = Vec.with_capacity<Solid>(tools.len())
+            for i in 0u64..tools.len() { list.push(solids[tools[i].to_u64()].clone_solid()) }
+            csg_cut(solids[from.to_u64()], list.view_of(), label)?
+        }
+        .Intersect { items } => {
+            let list = Vec.with_capacity<Solid>(items.len())
+            for i in 0u64..items.len() { list.push(solids[items[i].to_u64()].clone_solid()) }
+            csg_intersect(list.view_of())?
+        }
+        .Hull { items } => {
+            let list = Vec.with_capacity<Solid>(items.len())
+            for i in 0u64..items.len() { list.push(solids[items[i].to_u64()].clone_solid()) }
+            csg_hull(list.view_of())?
+        }
+        .Slice { of, point, normal, label } => {
+            csg_slice(solids[of.to_u64()], DVec3.new(point[0u64], point[1u64], point[2u64]), DVec3.new(normal[0u64], normal[1u64], normal[2u64]), label)?
+        }
+        .Bevel { of, edges, width, segments, shape, fit } => {
+            mod_bevel(solids[of.to_u64()], edges, width, segments, shape, fit)?
+        }
+        .Shell { of, wall, open } => {
+            mod_shell(solids[of.to_u64()], wall, open.view_of())?
+        }
+        .Bend { of, axis, angle, toward, hold } => {
+            mod_bend(solids[of.to_u64()], axis, angle, toward, hold)?
+        }
+        .Twist { of, axis, angle } => {
+            mod_twist(solids[of.to_u64()], axis, angle)?
+        }
+        .Taper { of, axis, scale } => {
+            mod_taper(solids[of.to_u64()], axis, scale)?
+        }
+        .Subdivide { of, levels, keep, .. } => {
+            mod_subdivide(solids[of.to_u64()], levels, keep)?
+        }
+        .Reduce { of, triangles } => {
+            mod_reduce(solids[of.to_u64()], triangles)?
+        }
+        .Displace { of, by, size, relief, seed, detail, stretch } => {
+            mod_displace(solids[of.to_u64()], by, size, relief, seed, detail, stretch)?
+        }
+        .Transform { of, move_by, rotate, scale, pivot } => {
+            mod_transform(solids[of.to_u64()], move_by, rotate, scale, pivot)?
+        }
+        .Place { of, from, to, gap, offset, spin, face, .. } => {
+            let ff = resolve_anchor(from, solids, marks, .Some(of))?
+            let tf = resolve_anchor(to, solids, marks, .None)?
+            mod_place(solids[of.to_u64()], ff, tf, gap, offset, spin, face)?
+        }
+        .Mirror { of, axis, at, both } => {
+            mod_mirror(solids[of.to_u64()], axis, at, both)?
+        }
+        .Array { of, layout } => {
+            mod_array(solids[of.to_u64()], layout)?
+        }
+        .Paint { of, material, surfaces, bare, grain } => {
+            let ms = marks[of.to_u64()].view_of()
+            for mi in 0u64..ms.len() { out_marks.push(ms[mi].clone_mark()) }
+            mod_paint_checked(solids[of.to_u64()], material, surfaces, bare, grain)?
+        }
+        .Rename { of, surfaces, name } => {
+            let ms = marks[of.to_u64()].view_of()
+            for mi in 0u64..ms.len() { out_marks.push(ms[mi].clone_mark()) }
+            mod_rename_checked(solids[of.to_u64()], surfaces, name)?
+        }
+        .Mark { of, name, point, normal } => {
+            let ms = marks[of.to_u64()].view_of()
+            for mi in 0u64..ms.len() { out_marks.push(ms[mi].clone_mark()) }
+            out_marks.push(MarkFrame.from_point_normal(
+                name,
+                DVec3.new(point[0u64], point[1u64], point[2u64]),
+                DVec3.new(normal[0u64], normal[1u64], normal[2u64]),
+            ))
+            solids[of.to_u64()].clone_solid()
+        }
+    }
+    let cost = estimate_solid_bytes(res)
+    if mem.try_reserve(cost) is .Err(e) {
+        fail Fault.new(
+            "memory_limit_exceeded",
+            "Modeler evaluation exceeded memory budget (${e.used} + ${e.requested} > ${e.limit} bytes).",
+        ).with_fix("Reduce segment counts, array sizes, or subdivision levels.")
+    }
+    (move res, move out_marks)
+}
+
+/// Evaluate a validated `Doc` into a complete `Model` under a deterministic `MemoryBudget`.
+@deterministic
+pub fn evaluate_doc_with_budget(doc: Doc, mut cache: EvalCache, mut mem: std.fuel.MemoryBudget) -> Model fails { Fault } {
+    verify_doc(doc)?
+    let n = doc.nodes.len()
+    let solids = Vec.with_capacity<Solid>(n)
+    let marks = Vec.with_capacity<Vec<MarkFrame>>(n)
+
+    for i in 0u64..n {
+        let (s, ms) = eval_node(doc.nodes[i], solids.view_of(), marks.view_of(), mut mem) catch {
+            f => fail f.with_line(doc.nodes[i].line)
+        }
+        let d = s.digest()
+        if cache.solids.contains(d) {
+            cache.hits += 1u64
+        } else {
+            cache.misses += 1u64
+            cache.solids.insert(move d, s.clone_solid())
+        }
+        solids.push(move s)
+        marks.push(move ms)
+    }
+
+    let model = Model.empty(doc.name)
+    for mi in 0u64..doc.materials.len() {
+        model.materials.push(doc.materials[mi].clone_mat())
+    }
+
+    // Build parts in declaration order, resolving parent indices, pivots, joints, sockets, decals, colliders.
+    let part_index = std.BTreeMap.new<str, u64>()
+    let world_origins = Vec.with_capacity<DVec3>(doc.parts.len())
+
+    for pi in 0u64..doc.parts.len() {
+        let dp = doc.parts[pi]
+        let parent_idx: Option<u64> = match dp.parent {
+            .Some(pname) => match part_index.get_cloned(pname) {
+                .Some(idx) => .Some(idx)
+                .None => fail Fault.new("part_order", "Parent part `${pname}` must be declared before child `${dp.name}`.")
+            }
+            .None => .None
+        }
+        let parent_world = match parent_idx {
+            .Some(idx) => world_origins[idx]
+            .None => DVec3.ZERO
+        }
+        let solid_world = solids[dp.node.to_u64()].clone_solid()
+
+        // Pivot in model space: joint pivot if present, else reach.from if reaching, else parent_world.
+        let (pivot_world, mjoint): (DVec3, Option<ModelJoint>) = match dp.joint {
+            .Some(dj) => {
+                let pf = resolve_anchor(dj.pivot, solids.view_of(), marks.view_of(), .Some(dp.node))?
+                let ax = unwrap.dvec3_normalize_or(DVec3.new(dj.axis[0u64], dj.axis[1u64], dj.axis[2u64]), DVec3.Y)
+                let lims: Option<[f64; 2]> = match dj.limits {
+                    .Some(l) => if dj.kind == .Slider {
+                        .Some(l)
+                    } else {
+                        .Some([std.math.rad64(l[0u64]), std.math.rad64(l[1u64])])
+                    }
+                    .None => .None
+                }
+                let pitch = match dj.pitch { .Some(p) => p, .None => 0.0 }
+                (pf.origin, .Some(ModelJoint { kind: dj.kind, axis: ax, limits: lims, pitch }))
+            }
+            .None => match dp.reach {
+                .Some(dr) => {
+                    let ff = resolve_anchor(dr.from, solids.view_of(), marks.view_of(), .Some(dp.node))?
+                    (ff.origin, .None)
+                }
+                .None => (parent_world, .None)
+            }
+        }
+        let local_origin = pivot_world - parent_world
+        // Resolve reach target if present (`eval/parts.rs`, `333c7d491`).
+        let mreach: Option<ModelReach> = match dp.reach {
+            .Some(dr) => {
+                let .Some(to_idx) = part_index.get_cloned(dr.on) else {
+                    fail Fault.new("part_order", "Reach target part `${dr.on}` must be declared before `${dp.name}`.")
+                }
+                let tf = resolve_anchor(dr.to, solids.view_of(), marks.view_of(), .Some(dp.node))?
+                let way = tf.origin - pivot_world
+                if DVec3.length(way) <= REACH_NONE {
+                    fail Fault.new("reach_shape", "Reach endpoints of `${dp.name}` coincide.")
+                }
+                .Some(ModelReach {
+                    from: local_origin
+                    to: to_idx
+                    at: tf.origin - world_origins[to_idx]
+                    way
+                    run: .None
+                })
+            }
+            .None => .None
+        }
+        // Translate solid into part space relative to `pivot_world`.
+        if unwrap.dvec3_distance_squared(pivot_world, DVec3.ZERO) > 1.0e-18 {
+            solid_world.transform(DAffine3.from_translation(-pivot_world))
+        }
+
+        // Resolve sockets into part space.
+        let msockets = Vec.with_capacity<ModelSocket>(dp.sockets.len())
+        for si in 0u64..dp.sockets.len() {
+            let ds = dp.sockets[si]
+            let sf = resolve_anchor(ds.anchor, solids.view_of(), marks.view_of(), .Some(dp.node))?
+            let frame = basis_affine(sf.normal, sf.origin - pivot_world)
+            let acc = Vec.with_capacity<str>(ds.accepts.len())
+            for ai in 0u64..ds.accepts.len() { acc.push(ds.accepts[ai].clone()) }
+            msockets.push(ModelSocket { name: ds.name.clone(), frame, accepts: move acc })
+        }
+
+        // Resolve decals into part space.
+        let mdecals = Vec.with_capacity<ModelDecal>(dp.decals.len())
+        for di in 0u64..dp.decals.len() {
+            let dd = dp.decals[di]
+            if dd.text is .Some(txt) {
+                if txt.len > 256u64 {
+                    fail Fault.new("out_of_range", "Decal text length ${txt.len} exceeds 256 bytes.").with_part(dp.name)
+                }
+            }
+            let df = resolve_anchor(dd.anchor, solids.view_of(), marks.view_of(), .Some(dp.node))?
+            let (sn, cs) = std.f64.sin_cos(std.math.rad64(dd.angle))
+            let r_dir = df.right * cs + df.up * sn
+            let u_dir = -df.right * sn + df.up * cs
+            let orig = (df.origin - pivot_world) + df.right * dd.offset[0u64] + df.up * dd.offset[1u64]
+            let w_m = if dd.size[0u64] > 0.0 {
+                dd.size[0u64]
+            } else if dd.sign is .Some(sg) {
+                dd.size[1u64] * sg.aspect().to_f64()
+            } else {
+                dd.size[1u64] * 2.0
+            }
+            let h_m = unwrap.f64_max(dd.size[1u64], 1.0e-4)
+            let depth_f = match dd.depth {
+                .Some(v) => v.to_f32()
+                .None => match dd.sign {
+                    .Some(sg) => sg.default_depth(w_m.to_f32(), h_m.to_f32())
+                    .None => 0.0f32
+                }
+            }
+            let col = match dd.color { .Some(c) => c, .None => [0.95f32, 0.95f32, 0.95f32] }
+            mdecals.push(ModelDecal {
+                origin: orig
+                right: r_dir
+                up: u_dir
+                normal: df.normal
+                text: match dd.text { .Some(t) => .Some(t.clone()), .None => .None }
+                sign: dd.sign
+                size: [w_m, h_m]
+                depth: depth_f
+                color: col
+                glow: dd.glow
+                strength: dd.strength
+            })
+        }
+
+        // Resolve colliders into part space.
+        let mcols = Vec.with_capacity<ModelCollider>(dp.colliders.len())
+        for ci in 0u64..dp.colliders.len() {
+            let dc = dp.colliders[ci]
+            let csolid: Option<Solid> = match dc.node {
+                .Some(cn) => {
+                    let cs = solids[cn.to_u64()].clone_solid()
+                    if unwrap.dvec3_distance_squared(pivot_world, DVec3.ZERO) > 1.0e-18 {
+                        cs.transform(DAffine3.from_translation(-pivot_world))
+                    }
+                    .Some(move cs)
+                }
+                .None => .None
+            }
+            mcols.push(ModelCollider { kind: dc.kind, solid: move csolid })
+        }
+
+        let touches = Vec.with_capacity<str>(dp.touches.len())
+        for ti in 0u64..dp.touches.len() { touches.push(dp.touches[ti].clone()) }
+        let dig = solid_world.digest()
+
+        part_index.insert(dp.name.clone(), pi)
+        world_origins.push(pivot_world)
+        model.parts.push(ModelPart {
+            name: dp.name.clone()
+            parent: parent_idx
+            origin: local_origin
+            solid: move solid_world
+            material: dp.material
+            joint: mjoint
+            sockets: move msockets
+            decals: move mdecals
+            colliders: move mcols
+            morphs: Vec.new<MorphTarget>()
+            touches: move touches
+            mass: dp.mass
+            digest: move dig
+            reach: mreach
+            follows: .None
+        })
+    }
+
+    // Settle coupled `follows` joints before clip & reach evaluation (`eval/mod.rs`, `a93626778`).
+    settle_follows(doc, mut model.parts)?
+
+    // Build Skeleton + compute smooth 4-bone skin weights if `doc.rig` is present.
+    if doc.rig is .Some(rig) {
+        let skel = Skeleton.empty()
+        let bone_idx = std.BTreeMap.new<str, u64>()
+        for bi in 0u64..rig.bones.len() {
+            let db = rig.bones[bi]
+            let p_idx: Option<u64> = match db.parent {
+                .Some(pn) => bone_idx.get_cloned(pn)
+                .None => .None
+            }
+            let h = DVec3.new(db.head[0u64], db.head[1u64], db.head[2u64])
+            let tl = DVec3.new(db.tail[0u64], db.tail[1u64], db.tail[2u64])
+            let default_r = unwrap.f64_max(unwrap.dvec3_distance(h, tl) * 0.5, 0.1)
+            let rad = match db.radius { .Some(r) => r, .None => default_r }
+            bone_idx.insert(db.name.clone(), bi)
+            skel.bones.push(ModelBone { name: db.name.clone(), parent: p_idx, head: h, tail: tl, radius: rad })
+        }
+        let world = model.world_rest()
+        for pi in 0u64..model.parts.len() {
+            let should_skin = if rig.skin.is_empty() {
+                model.parts[pi].joint is .None
+            } else {
+                for si in 0u64..rig.skin.len() {
+                    if rig.skin[si] == model.parts[pi].name { break true }
+                } else { false }
+            }
+            if should_skin {
+                let (wvec, lvec) = compute_part_skin_weights(skel.bones.view_of(), model.parts[pi].solid, world[pi])
+                skel.weights.insert(pi, move wvec)
+                if !lvec.is_empty() { skel.loose.insert(pi, move lvec) }
+            }
+        }
+        model.skeleton = .Some(move skel)
+    }
+
+    // Build animation clips.
+    for ci in 0u64..doc.clips.len() {
+        let dc = doc.clips[ci]
+        let tracks = Vec.with_capacity<ModelTrack>(dc.tracks.len())
+        for ti in 0u64..dc.tracks.len() {
+            let dt = dc.tracks[ti]
+            let target_opt: Option<TrackTarget> = match part_index.get_cloned(dt.part) {
+                .Some(pi) => .Some(.Part(pi))
+                .None => match model.skeleton {
+                    .Some(sk) => {
+                        let found: Option<TrackTarget> = .None
+                        for bi in 0u64..sk.bones.len() {
+                            if sk.bones[bi].name == dt.part { found = .Some(.Bone(bi)); break }
+                        }
+                        found
+                    }
+                    .None => .None
+                }
+            }
+            let .Some(target) = target_opt else {
+                fail Fault.new("unknown_part", "Clip `${dc.name}` references unknown part or bone `${dt.part}`.")
+            }
+            let keys = Vec.with_capacity<TrackKey>(dt.keys.len())
+            for ki in 0u64..dt.keys.len() {
+                let dk = dt.keys[ki]
+                let tr_v = match dk.move_by { .Some(v) => DVec3.new(v[0u64], v[1u64], v[2u64]), .None => DVec3.ZERO }
+                let sc_v = match dk.scale { .Some(v) => DVec3.new(v[0u64], v[1u64], v[2u64]), .None => DVec3.ONE }
+                let rot_q = if dk.value is .Some(val) {
+                    match target {
+                        .Part(pi) => match model.parts[pi].joint {
+                            .Some(j) => if j.kind == .Slider {
+                                tr_v = tr_v + j.axis * val
+                                pe_math.DQuat.identity()
+                            } else {
+                                let rad = std.math.rad64(val)
+                                tr_v = tr_v + j.axis * j.climb(rad)
+                                let ab = j.about()
+                                pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(ab.x, ab.y, ab.z), rad)
+                            }
+                            .None => pe_math.DQuat.identity()
+                        }
+                        .Bone(_) => pe_math.DQuat.identity()
+                    }
+                } else if dk.rotate is .Some(deg) {
+                    let qx = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_x(), std.math.rad64(deg[0u64]))
+                    let qy = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_y(), std.math.rad64(deg[1u64]))
+                    let qz = pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_z(), std.math.rad64(deg[2u64]))
+                    qz.mul_quat(qy.mul_quat(qx))
+                } else {
+                    pe_math.DQuat.identity()
+                }
+                keys.push(TrackKey { time: dk.time, translation: tr_v, rotation: rot_q, scale: sc_v })
+            }
+            tracks.push(ModelTrack { target, keys: move keys })
+        }
+        model.clips.push(ModelClip { name: dc.name.clone(), seconds: dc.seconds, looping: dc.looping, tracks: move tracks })
+    }
+
+    // Settle reach parts, stretching pieces, and sampled reach clip tracks (`eval/mod.rs`, `333c7d491`).
+    settle_reaches(doc, mut model.parts, mut model.clips, model.skeleton)?
+
+    model
+}
+
+/// Convenience evaluator with default 64 MiB deterministic memory budget.
+@deterministic
+pub fn evaluate_doc(doc: Doc, mut cache: EvalCache) -> Model fails { Fault } {
+    let mem = std.fuel.MemoryBudget.new(64u64 * 1024u64 * 1024u64)
+    evaluate_doc_with_budget(doc, mut cache, mut mem)?
+}

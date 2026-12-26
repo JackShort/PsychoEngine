@@ -1,0 +1,311 @@
+/// Pure-Blood linear-memory session harness uniting `CrowdsSimPlugin`, `CrowdsRenderPlugin`,
+/// `CrowdsAuthorPlugin`, `pe-gpu-abi`, and deterministic crowd scenario digest verification
+/// for freestanding `wasm32-unknown-unknown` execution via `web/player.mjs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_crowds
+
+pub struct CrowdsWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: CrowdsState
+    pub physics: CrowdPhysicsWorld
+    pub terrain: CrowdTerrainView
+    pub render_inst: Option<CrowdsRenderInst>
+    pub tick: u32
+}
+
+priv fn write_hex64(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    if hb.len() != 64u64 || out_hex.len() < 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Runs deterministic crowd parity scenario `idx`:
+/// - `0`: 6-person 3x2 formation marching to `[0, 1.0, 4.0]` (60 ticks, matches Rust `six_person_formation` oracle!)
+/// - `1`: 4-person narrow gate bottleneck passage (`width=0.9`, 120 ticks)
+/// - `2`: Diamond flow-field reroute with dynamic link closure (10 ticks)
+/// - `3`: Two crossing 12-person pedestrian streams + junction + 200 audience (120 ticks)
+/// - `4`: 2-guest interaction point reservation, occupancy & queue (80 ticks)
+/// Writes the 64-byte lowercase hex BLAKE3 digest of the `b"PECR"` v1 `PluginState.snapshot()` into `out_hex`.
+priv fn exec_cmd_str(
+    mut st: CrowdsState,
+    phys: CrowdPhysicsWorld,
+    method: str,
+    args_json: str,
+    tick: u32,
+) fails { CrowdsError } {
+    let empty_surfs: [WalkSurfaceProfileView; 0] = []
+    let v = parse_json_str(args_json)?
+    let _ = st.execute_command(method, v, tick, phys, empty_surfs)?
+}
+
+priv fn run_crowds_scenario_hex(idx: u32) -> str fails { CrowdsError } {
+    if idx == 0u32 {
+        let p = CrowdProjectView.with_config("{}")
+        for n in 0u32..6u32 {
+            let x = ((n % 3u32).to_f32() - 1.0f32) * 1.2f32
+            let z = -((n / 3u32).to_f32()) * 1.5f32
+            p.entities.push(CrowdEntityView {
+                id: "visitor${n + 1u32}"
+                translation: [x, 1.0f32, z]
+                rotation: QUAT_IDENTITY
+                body: .Some(CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32))
+                member_raw: .Some("{\"id\":${n + 1u32},\"group\":1}")
+                obstacle_raw: .None
+            })
+        }
+        let cfg = CrowdsConfig.default()
+        let st = CrowdsState.from_project(p, move cfg, 73u32)?
+        let phys = CrowdPhysicsWorld.from_project(p)
+        exec_cmd_str(mut st, phys, "configure", "{\"group\":1,\"limits\":[2.4,7.0,6.0,0.08],\"seed\":73,\"style\":2}", 1u32)?
+        exec_cmd_str(mut st, phys, "formation", "{\"group\":1,\"columns\":3,\"spacing\":[1.2,1.5]}", 1u32)?
+        exec_cmd_str(mut st, phys, "move", "{\"group\":1,\"stamp\":7,\"destination\":[0.0,1.0,4.0]}", 1u32)?
+        for t in 1u32..61u32 {
+            steer_step(mut st, mut phys, p.terrain, t)
+            phys.step_at(p.terrain, t)
+            steer_commit(mut st, phys, t)
+        }
+        return pe_plugin.PluginState.digest(st)
+    } else if idx == 1u32 {
+        let p = CrowdProjectView.with_config("{}")
+        for i in 0u32..4u32 {
+            let x = ((i % 2u32).to_f32() - 0.5f32) * 1.4f32
+            let z = -4.0f32 - (i / 2u32).to_f32() * 1.4f32
+            p.entities.push(CrowdEntityView {
+                id: "march${i + 1u32}"
+                translation: [x, 0.9f32, z]
+                rotation: QUAT_IDENTITY
+                body: .Some(CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32))
+                member_raw: .Some("{\"id\":${i + 1u32},\"group\":1}")
+                obstacle_raw: .None
+            })
+        }
+        p.entities.push(CrowdEntityView {
+            id: "pillar"
+            translation: [3.0f32, 0.9f32, 0.0f32]
+            rotation: QUAT_IDENTITY
+            body: .Some(CrowdBodyDesc.static_box([0.5f32, 1.0f32, 0.5f32]))
+            member_raw: .None
+            obstacle_raw: .Some("{\"margin\":0.15,\"weight\":1.5}")
+        })
+        let cfg = CrowdsConfig.default()
+        let st = CrowdsState.from_project(p, move cfg, 42u32)?
+        let phys = CrowdPhysicsWorld.from_project(p)
+        exec_cmd_str(mut st, phys, "configure", "{\"group\":1,\"limits\":[3.0,8.0,7.0,0.1]}", 1u32)?
+        exec_cmd_str(mut st, phys, "formation", "{\"group\":1,\"columns\":2,\"spacing\":[1.4,1.4]}", 1u32)?
+        exec_cmd_str(mut st, phys, "gate", "{\"group\":1,\"id\":1,\"center\":[0.0,0.9,0.0],\"width\":0.9,\"approach\":4.0}", 1u32)?
+        exec_cmd_str(mut st, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,6.5]}", 1u32)?
+        for t in 1u32..121u32 {
+            steer_step(mut st, mut phys, p.terrain, t)
+            phys.step_at(p.terrain, t)
+            steer_commit(mut st, phys, t)
+        }
+        return pe_plugin.PluginState.digest(st)
+    } else if idx == 2u32 {
+        let p = CrowdProjectView.with_config("{}")
+        p.entities.push(CrowdEntityView {
+            id: "runner"
+            translation: [0.0f32, 0.9f32, 0.0f32]
+            rotation: QUAT_IDENTITY
+            body: .Some(CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32))
+            member_raw: .Some("{\"id\":1,\"group\":1}")
+            obstacle_raw: .None
+        })
+        let cfg = CrowdsConfig.default()
+        let st = CrowdsState.from_project(p, move cfg, 7u32)?
+        let phys = CrowdPhysicsWorld.from_project(p)
+        exec_cmd_str(mut st, phys, "nodes", "{\"first\":1,\"count\":4,\"points\":[[0,0.9,0],[0,0.9,2],[3,0.9,2],[0,0.9,4]]}", 1u32)?
+        exec_cmd_str(mut st, phys, "links", "{\"first\":1,\"count\":4,\"rows\":[[1,2,2.0,1.5],[2,4,2.0,1.5],[1,3,3.5,1.5],[3,4,3.5,1.5]]}", 1u32)?
+        exec_cmd_str(mut st, phys, "flowField", "{\"field\":1,\"goal\":4,\"budget\":16}", 1u32)?
+        exec_cmd_str(mut st, phys, "move", "{\"group\":1,\"destination\":[0,0.9,4],\"field\":1}", 1u32)?
+        steer_step(mut st, mut phys, p.terrain, 1u32); phys.step_at(p.terrain, 1u32); steer_commit(mut st, phys, 1u32)
+        exec_cmd_str(mut st, phys, "link", "{\"id\":1,\"open\":false}", 2u32)?
+        for t in 2u32..11u32 {
+            steer_step(mut st, mut phys, p.terrain, t)
+            phys.step_at(p.terrain, t)
+            steer_commit(mut st, phys, t)
+        }
+        return pe_plugin.PluginState.digest(st)
+    } else if idx == 3u32 {
+        let p = CrowdProjectView.with_config("{}")
+        let cfg = CrowdsConfig.default()
+        let st = CrowdsState.from_project(p, move cfg, 73u32)?
+        let phys = CrowdPhysicsWorld.from_project(p)
+        exec_cmd_str(mut st, phys, "stream", "{\"stream\":1,\"count\":12,\"columns\":3,\"origin\":[-6.0,0.0,0.0],\"direction\":[1.0,0.0,0.0],\"distance\":18.0}", 1u32)?
+        exec_cmd_str(mut st, phys, "stream", "{\"stream\":2,\"count\":12,\"columns\":3,\"origin\":[0.0,0.0,-6.0],\"direction\":[0.0,0.0,1.0],\"distance\":18.0}", 1u32)?
+        exec_cmd_str(mut st, phys, "junction", "{\"stream\":1,\"other\":2,\"quantum\":120,\"clearance\":0.12}", 1u32)?
+        exec_cmd_str(mut st, phys, "audience", "{\"count\":200,\"columns\":20,\"origin\":[10.0,0.0,10.0],\"step\":[1.0,0.1,1.0]}", 1u32)?
+        for t in 1u32..121u32 {
+            steer_step(mut st, mut phys, p.terrain, t)
+            phys.step_at(p.terrain, t)
+            steer_commit(mut st, phys, t)
+        }
+        return pe_plugin.PluginState.digest(st)
+    } else if idx == 4u32 {
+        let p = CrowdProjectView.with_config("{}")
+        p.entities.push(CrowdEntityView {
+            id: "guest1", translation: [0.0f32, 0.9f32, -2.0f32], rotation: QUAT_IDENTITY
+            body: .Some(CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32))
+            member_raw: .Some("{\"id\":1,\"group\":1}"), obstacle_raw: .None
+        })
+        p.entities.push(CrowdEntityView {
+            id: "guest2", translation: [0.8f32, 0.9f32, -2.0f32], rotation: QUAT_IDENTITY
+            body: .Some(CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32))
+            member_raw: .Some("{\"id\":2,\"group\":1}"), obstacle_raw: .None
+        })
+        let cfg = CrowdsConfig.default()
+        let st = CrowdsState.from_project(p, move cfg, 73u32)?
+        let phys = CrowdPhysicsWorld.from_project(p)
+        exec_cmd_str(mut st, phys, "configure", "{\"group\":1,\"limits\":[2.2,7.0,7.0,0.08]}", 1u32)?
+        exec_cmd_str(mut st, phys, "interactionPoint", "{\"point\":1,\"capacity\":1,\"origin\":[0.0,0.9,0.0],\"offsets\":[[0.0,0.0,0.0]],\"wait\":[0.0,0.0,-1.5],\"step\":[0.0,0.0,-1.0]}", 1u32)?
+        exec_cmd_str(mut st, phys, "reserve", "{\"id\":1,\"point\":1,\"priority\":10}", 1u32)?
+        exec_cmd_str(mut st, phys, "reserve", "{\"id\":2,\"point\":1,\"priority\":1}", 1u32)?
+        for t in 1u32..81u32 {
+            steer_step(mut st, mut phys, p.terrain, t)
+            phys.step_at(p.terrain, t)
+            steer_commit(mut st, phys, t)
+        }
+        return pe_plugin.PluginState.digest(st)
+    }
+    ""
+}
+
+pub fn run_crowds_scenario_digest(idx: u32, mut out_hex: [u8]) -> u32 {
+    let hex = run_crowds_scenario_hex(idx) catch { CrowdsError { .. } => return 0u32 }
+    write_hex64(hex, mut out_hex)
+}
+
+/// Runs `cook_handle("create", {"preset": ...})` for stock preset `idx` (`0..10`)
+/// and writes its 64-byte lowercase hex SHA-256 `documentSha256` into `out_hex`.
+pub fn run_crowds_preset_sha256(idx: u32, mut out_hex: [u8]) -> u32 {
+    let names: [str; 10] = [
+        "arena", "audience", "aviary", "junction", "market",
+        "procession", "shoal", "stream1000", "stream5000", "walkers",
+    ]
+    if idx >= 10u32 { return 0u32 }
+    let args = parse_json_str("{\"preset\":\"${names[idx.to_u64()]}\"}") catch { CrowdsError { .. } => return 0u32 }
+    let created = cook_handle("create", args) catch { CrowdsError { .. } => return 0u32 }
+    let sha = j_as_str(jget_or_null(created, "documentSha256")).unwrap_or("")
+    write_hex64(sha, mut out_hex)
+}
+
+/// Opens a live crowds Wasm session combining articulated figures (`style=2`),
+/// contact shadows, a pedestrian stream (`16` logical), and an audience bank (`40` ambient).
+pub fn crowds_session_open(width: u32, height: u32) -> u64 {
+    let cfg_json = "{\"groups\":[{\"group\":1,\"style\":2,\"tint\":[0.8,0.2,0.1],\"limits\":[2.2,6.5,6.0,0.08]}],\"streams\":[{\"stream\":1,\"count\":16,\"columns\":4,\"origin\":[0,0,0],\"direction\":[0,0,1],\"distance\":20}],\"audience\":{\"count\":40,\"columns\":10,\"origin\":[10,0,10],\"step\":[1,0.1,1]}}"
+    let p = CrowdProjectView.with_config(cfg_json)
+    for i in 0u32..6u32 {
+        let x = ((i % 3u32).to_f32() - 1.0f32) * 1.2f32
+        let z = -3.0f32 - (i / 3u32).to_f32() * 1.4f32
+        p.entities.push(CrowdEntityView {
+            id: "fig${i + 1u32}"
+            translation: [x, 0.9f32, z]
+            rotation: QUAT_IDENTITY
+            body: .Some(CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32))
+            member_raw: .Some("{\"id\":${i + 1u32},\"group\":1}")
+            obstacle_raw: .None
+        })
+    }
+    let cfg = CrowdsConfig.from_json(cfg_json) catch { CrowdsError { .. } => return 0u64 }
+    let sim = CrowdsState.from_project(p, move cfg, 73u32) catch { CrowdsError { .. } => return 0u64 }
+    let phys = CrowdPhysicsWorld.from_project(p)
+    exec_cmd_str(mut sim, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,6.0]}", 1u32) catch { CrowdsError { .. } => return 0u64 }
+
+    std.hot.box_new<CrowdsWasmSession>(CrowdsWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: move sim
+        physics: move phys
+        terrain: p.terrain
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn crowds_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<CrowdsWasmSession>(handle)
+}
+
+/// Steps crowds simulation + encodes `PreCompute` (`tiers`) and `Opaque`
+/// (`district` + `shadows` + `figures`) onto `pe-gpu-abi`.
+pub fn crowds_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<CrowdsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<CrowdsWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    s.tick += 1u32
+    steer_step(mut s.sim, mut s.physics, s.terrain, s.tick)
+    s.physics.step_at(s.terrain, s.tick)
+    steer_commit(mut s.sim, s.physics, s.tick)
+
+    let rp = CrowdsRenderPlugin {}
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(rp, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 6.0f32, 16.0f32),
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.8f32, 0.44f32).normalize(),
+        sun_strength: 1.0f32,
+        weather: fv.weather, storm: fv.storm,
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: frame.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<CrowdsRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let e1 = (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)).is_ok()
+        let e2 = (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) { let _ = s.device.complete_fence(fence) }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && e1 && e2) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+pub fn crowds_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<CrowdsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<CrowdsWasmSession>(handle, move s) }
+    write_hex64(pe_plugin.PluginState.digest(s.sim), mut out_hex)
+}
+
+pub fn crowds_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<CrowdsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<CrowdsWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn crowds_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<CrowdsWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<CrowdsWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}

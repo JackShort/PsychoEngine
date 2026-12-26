@@ -1,0 +1,650 @@
+/// Compact binary delta wire codec (`0xB1` framing) and compact per-seat input
+/// codec (`0xB2` framing), 100% byte-for-byte compatible with Rust `plugins/network/src/codec.rs`
+/// (`f51dca77f`) and browser `web/network.mjs`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_network
+
+pub const BINARY_MAGIC: u8        = 0xB1u8
+pub const BINARY_VERSION: u8      = 1u8
+pub const COMPACT_INPUT_MAGIC: u8 = 0xB2u8
+
+pub const FLAG_BASELINE: u8  = 1u8 << 0u8
+pub const FLAG_STATE: u8     = 1u8 << 1u8
+pub const FLAG_EVENTS: u8    = 1u8 << 2u8
+pub const FLAG_CLOCK: u8     = 1u8 << 3u8
+pub const FLAG_COMMITS: u8   = 1u8 << 4u8
+pub const FLAG_REWOUND: u8   = 1u8 << 5u8
+pub const FLAG_PROJECTED: u8 = 1u8 << 6u8
+pub const FLAG_ACK_SEQ: u8   = 1u8 << 7u8
+
+pub const MAX_DECODE_ITEMS: u64  = SAFE_MAX_COUNT
+pub const MAX_DECODE_STRING: u64 = 16u64 * 1024u64 * 1024u64
+
+/// One entity update inside a `0xB1` binary delta frame.
+pub struct BinaryEntityDelta {
+    pub net_id: u32
+    pub field_mask: u16
+    /// Absolute mm position when `BIT_POS_DELTA == 0`, or signed mm delta when `BIT_POS_DELTA != 0`.
+    pub pos: [i32; 3]
+    pub rot: u32
+    pub scale: [i32; 3]
+    pub visible: bool
+    pub clip: str
+    pub seconds_ms: u32
+    pub tint: [u8; 3]
+    pub emission: u16
+    pub opacity: u8
+    pub parent_net_id: u32
+    pub components_json: Option<Vec<u8>>
+}
+
+pub fn BinaryEntityDelta.duplicate(d: BinaryEntityDelta) -> BinaryEntityDelta {
+    let comp = match d.components_json {
+        .Some(v) => {
+            let copy = Vec.with_capacity<u8>(v.len())
+            push_bytes(mut copy, v.view_of())
+            Option<Vec<u8>>.Some(move copy)
+        }
+        .None => Option<Vec<u8>>.None
+    }
+    BinaryEntityDelta {
+        net_id: d.net_id
+        field_mask: d.field_mask
+        pos: d.pos
+        rot: d.rot
+        scale: d.scale
+        visible: d.visible
+        clip: d.clip.clone()
+        seconds_ms: d.seconds_ms
+        tint: d.tint
+        emission: d.emission
+        opacity: d.opacity
+        parent_net_id: d.parent_net_id
+        components_json: move comp
+    }
+}
+
+pub fn BinaryEntityDelta.equals(a: BinaryEntityDelta, b: BinaryEntityDelta) -> bool {
+    if a.net_id != b.net_id || a.field_mask != b.field_mask
+        || a.pos[0u64] != b.pos[0u64] || a.pos[1u64] != b.pos[1u64] || a.pos[2u64] != b.pos[2u64]
+        || a.rot != b.rot
+        || a.scale[0u64] != b.scale[0u64] || a.scale[1u64] != b.scale[1u64] || a.scale[2u64] != b.scale[2u64]
+        || a.visible != b.visible || a.clip != b.clip || a.seconds_ms != b.seconds_ms
+        || a.tint[0u64] != b.tint[0u64] || a.tint[1u64] != b.tint[1u64] || a.tint[2u64] != b.tint[2u64]
+        || a.emission != b.emission || a.opacity != b.opacity || a.parent_net_id != b.parent_net_id
+    {
+        return false
+    }
+    match (a.components_json, b.components_json) {
+        (.Some(va), .Some(vb)) => bytes_eq(va.view_of(), vb.view_of())
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// Builds a `BinaryEntityDelta` directly from a pre-quantized `QuantizedEntity` and optional baseline.
+/// Zero float re-quantization happens here: only integer XOR/diff against `prev` (exact match to `codec.rs`).
+pub fn BinaryEntityDelta.from_quantized(
+    ent: QuantizedEntity,
+    prev: Option<view QuantizedEntity>,
+    filtered_components: Option<view ComponentMap>,
+    prev_components: Option<view ComponentMap>,
+) -> Option<BinaryEntityDelta> {
+    let mask = ent.diff_mask(prev) & (BIT_COMPONENTS ^ 0xFFFFu16)
+    let comp_changed = match (filtered_components, prev_components) {
+        (.Some(cur), .Some(old)) => !cur.equals(old)
+        (.Some(cur), .None) => !cur.is_empty()
+        (.None, .Some(old)) => !old.is_empty()
+        (.None, .None) => false
+    }
+    if comp_changed {
+        mask = mask | BIT_COMPONENTS
+    }
+    if mask == 0u16 {
+        return .None
+    }
+
+    let pos: [i32; 3] = [0i32, 0i32, 0i32]
+    if (mask & BIT_POS) != 0u16 {
+        if prev is .Some(p) {
+            let dx64 = ent.pos[0u64].to_i64() - p.pos[0u64].to_i64()
+            let dy64 = ent.pos[1u64].to_i64() - p.pos[1u64].to_i64()
+            let dz64 = ent.pos[2u64].to_i64() - p.pos[2u64].to_i64()
+            let i32_min = -2147483648i64
+            let i32_max = 2147483647i64
+            if dx64 >= i32_min && dx64 <= i32_max
+                && dy64 >= i32_min && dy64 <= i32_max
+                && dz64 >= i32_min && dz64 <= i32_max
+            {
+                let delta_mag = i64_abs(dx64) + i64_abs(dy64) + i64_abs(dz64)
+                let abs_mag = i64_abs(ent.pos[0u64].to_i64()) + i64_abs(ent.pos[1u64].to_i64()) + i64_abs(ent.pos[2u64].to_i64())
+                if delta_mag < abs_mag {
+                    mask = mask | BIT_POS_DELTA
+                    pos = [dx64.to_i32(), dy64.to_i32(), dz64.to_i32()]
+                } else {
+                    pos = ent.pos
+                }
+            } else {
+                pos = ent.pos
+            }
+        } else {
+            pos = ent.pos
+        }
+    }
+
+    let components_json: Option<Vec<u8>> = if (mask & BIT_COMPONENTS) != 0u16 {
+        match filtered_components {
+            .Some(cur) => .Some(cur.to_json_bytes())
+            .None => {
+                let empty_obj = Vec.with_capacity<u8>(2u64)
+                empty_obj.push(123u8); empty_obj.push(125u8)
+                .Some(move empty_obj)
+            }
+        }
+    } else {
+        .None
+    }
+
+    .Some(BinaryEntityDelta {
+        net_id: ent.net_id
+        field_mask: mask
+        pos
+        rot: ent.rot
+        scale: ent.scale
+        visible: ent.visible
+        clip: ent.clip.clone()
+        seconds_ms: ent.seconds_ms
+        tint: ent.tint
+        emission: ent.emission
+        opacity: ent.opacity
+        parent_net_id: ent.parent_net_id
+        components_json: move components_json
+    })
+}
+
+pub fn BinaryEntityDelta.estimated_bytes(d: BinaryEntityDelta) -> u64 {
+    let buf = Vec.with_capacity<u8>(32u64)
+    encode_entity(mut buf, d)
+    buf.len()
+}
+
+@derive(Eq, Show)
+pub struct BinaryEvent {
+    pub tick: u32
+    pub id: str
+    pub kind: str
+    pub detail: str
+}
+
+pub fn BinaryEvent.duplicate(e: BinaryEvent) -> BinaryEvent {
+    BinaryEvent {
+        tick: e.tick
+        id: e.id.clone()
+        kind: e.kind.clone()
+        detail: e.detail.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct WireNameBinding {
+    pub net_id: u32
+    pub name: str
+}
+
+pub fn WireNameBinding.duplicate(n: WireNameBinding) -> WireNameBinding {
+    WireNameBinding { net_id: n.net_id, name: n.name.clone() }
+}
+
+/// Wire representation of one committed authoritative tick (`codec.rs::Commit`).
+pub struct WireCommit {
+    pub tick: u32
+    pub digest: str
+    pub command_jsons: Vec<Vec<u8>>
+    pub events: Vec<str>
+}
+
+pub fn WireCommit.duplicate(c: WireCommit) -> WireCommit {
+    let cmds = Vec.with_capacity<Vec<u8>>(c.command_jsons.len())
+    for i in 0u64..c.command_jsons.len() {
+        let copy = Vec.with_capacity<u8>(c.command_jsons[i].len())
+        push_bytes(mut copy, c.command_jsons[i].view_of())
+        cmds.push(move copy)
+    }
+    let evs = Vec.with_capacity<str>(c.events.len())
+    for i in 0u64..c.events.len() { evs.push(c.events[i].clone()) }
+    WireCommit {
+        tick: c.tick
+        digest: c.digest.clone()
+        command_jsons: move cmds
+        events: move evs
+    }
+}
+
+/// Complete `0xB1` wire frame (projected delta/baseline or lockstep binary delta).
+pub struct BinaryDeltaFrame {
+    pub flags: u8
+    pub from_tick: u32
+    pub to_tick: u32
+    pub server_tick: u32
+    pub ack: u32
+    pub next_seq: u32
+    pub seat: u8
+    pub generation: u32
+    pub digest: str
+    pub names: Vec<WireNameBinding>
+    pub entities: Vec<BinaryEntityDelta>
+    pub removed: Vec<u32>
+    pub state_json: Option<Vec<u8>>
+    pub events: Vec<BinaryEvent>
+    pub clock_json: Option<Vec<u8>>
+    pub commits: Vec<WireCommit>
+    pub ack_seq: Option<u32>
+    pub ack_tick: Option<u32>
+}
+
+pub fn encode_entity(mut out: Vec<u8>, e: BinaryEntityDelta) {
+    write_uvarint(mut out, e.net_id.to_u64())
+    write_uvarint(mut out, e.field_mask.to_u64())
+    if (e.field_mask & BIT_POS) != 0u16 {
+        write_ivarint(mut out, e.pos[0u64])
+        write_ivarint(mut out, e.pos[1u64])
+        write_ivarint(mut out, e.pos[2u64])
+    }
+    if (e.field_mask & BIT_ROT) != 0u16 {
+        push_u32_le(mut out, e.rot)
+    }
+    if (e.field_mask & BIT_SCALE) != 0u16 {
+        write_ivarint(mut out, e.scale[0u64])
+        write_ivarint(mut out, e.scale[1u64])
+        write_ivarint(mut out, e.scale[2u64])
+    }
+    if (e.field_mask & BIT_VIS) != 0u16 {
+        out.push(if e.visible { 1u8 } else { 0u8 })
+    }
+    if (e.field_mask & BIT_ANIM) != 0u16 {
+        let cb: [u8] = e.clip
+        write_len_bytes(mut out, cb)
+        write_uvarint(mut out, e.seconds_ms.to_u64())
+    }
+    if (e.field_mask & BIT_STYLE) != 0u16 {
+        out.push(e.tint[0u64]); out.push(e.tint[1u64]); out.push(e.tint[2u64])
+        write_uvarint(mut out, e.emission.to_u64())
+        out.push(e.opacity)
+    }
+    if (e.field_mask & BIT_PARENT) != 0u16 {
+        write_uvarint(mut out, e.parent_net_id.to_u64())
+    }
+    if (e.field_mask & BIT_COMPONENTS) != 0u16 {
+        match e.components_json {
+            .Some(raw) => write_len_bytes(mut out, raw.view_of())
+            .None => write_len_bytes(mut out, b"{}")
+        }
+    }
+}
+
+pub fn decode_entity(input: [u8], mut pos: u64) -> BinaryEntityDelta fails { NetworkError } {
+    let net_id = read_uvarint(input, mut pos)?.to_u32()
+    let field_mask = read_uvarint(input, mut pos)?.to_u16()
+    let p: [i32; 3] = [0i32, 0i32, 0i32]
+    let rot: u32 = 0u32
+    let sc: [i32; 3] = [1000i32, 1000i32, 1000i32]
+    let visible: bool = true
+    let clip: str = ""
+    let seconds_ms: u32 = 0u32
+    let tint: [u8; 3] = [255u8, 255u8, 255u8]
+    let emission: u16 = 256u16
+    let opacity: u8 = 255u8
+    let parent_net_id: u32 = 0u32
+    let components_json: Option<Vec<u8>> = .None
+
+    if (field_mask & BIT_POS) != 0u16 {
+        p[0u64] = read_ivarint(input, mut pos)?
+        p[1u64] = read_ivarint(input, mut pos)?
+        p[2u64] = read_ivarint(input, mut pos)?
+    }
+    if (field_mask & BIT_ROT) != 0u16 {
+        rot = read_u32_le(input, mut pos)?
+    }
+    if (field_mask & BIT_SCALE) != 0u16 {
+        sc[0u64] = read_ivarint(input, mut pos)?
+        sc[1u64] = read_ivarint(input, mut pos)?
+        sc[2u64] = read_ivarint(input, mut pos)?
+    }
+    if (field_mask & BIT_VIS) != 0u16 {
+        if pos >= input.len() { fail net_err("truncated visible flag") }
+        visible = input[pos] != 0u8
+        pos += 1u64
+    }
+    if (field_mask & BIT_ANIM) != 0u16 {
+        clip = read_len_str(input, mut pos, 256u64)?
+        seconds_ms = read_uvarint(input, mut pos)?.to_u32()
+    }
+    if (field_mask & BIT_STYLE) != 0u16 {
+        if pos + 3u64 > input.len() { fail net_err("truncated tint") }
+        tint = [input[pos], input[pos + 1u64], input[pos + 2u64]]
+        pos += 3u64
+        emission = read_uvarint(input, mut pos)?.to_u16()
+        if pos >= input.len() { fail net_err("truncated opacity") }
+        opacity = input[pos]
+        pos += 1u64
+    }
+    if (field_mask & BIT_PARENT) != 0u16 {
+        parent_net_id = read_uvarint(input, mut pos)?.to_u32()
+    }
+    if (field_mask & BIT_COMPONENTS) != 0u16 {
+        components_json = .Some(read_len_bytes(input, mut pos, MAX_DECODE_STRING)?)
+    }
+
+    BinaryEntityDelta {
+        net_id, field_mask, pos: p, rot, scale: sc, visible, clip: move clip
+        seconds_ms, tint, emission, opacity, parent_net_id, components_json: move components_json
+    }
+}
+
+priv fn write_wire_digest(mut out: Vec<u8>, digest: str) {
+    if digest.len() == 64u64 {
+        let dec = try pe_codec.hex_decode(digest)
+        if dec is .Ok(raw) && raw.len() == 32u64 {
+            out.push(32u8)
+            push_bytes(mut out, raw.view_of())
+            return
+        }
+    }
+    if digest.is_empty() {
+        out.push(0u8)
+        return
+    }
+    let b: [u8] = digest
+    let n = if b.len() > 64u64 { 64u64 } else { b.len() }
+    out.push(n.to_u8())
+    push_bytes(mut out, b[0u64..n])
+}
+
+priv fn read_wire_digest(input: [u8], mut pos: u64) -> str fails { NetworkError } {
+    if pos >= input.len() { fail net_err("truncated digest length") }
+    let n = input[pos].to_u64()
+    pos += 1u64
+    if pos + n > input.len() { fail net_err("truncated digest payload") }
+    let sl = input[pos..(pos + n)]
+    pos += n
+    if n == 32u64 {
+        pe_codec.hex_encode(sl)
+    } else {
+        utf8_from_slice(sl)?
+    }
+}
+
+/// Encodes a complete `0xB1` wire frame byte-for-byte identically to Rust `codec::encode_delta`.
+pub fn encode_delta(frame: BinaryDeltaFrame) -> Vec<u8> {
+    let flags = frame.flags
+    if frame.state_json is .Some(_) { flags = flags | FLAG_STATE } else { flags = flags & (FLAG_STATE ^ 0xFFu8) }
+    if !frame.events.is_empty() { flags = flags | FLAG_EVENTS } else { flags = flags & (FLAG_EVENTS ^ 0xFFu8) }
+    if frame.clock_json is .Some(_) { flags = flags | FLAG_CLOCK } else { flags = flags & (FLAG_CLOCK ^ 0xFFu8) }
+    if !frame.commits.is_empty() { flags = flags | FLAG_COMMITS } else { flags = flags & (FLAG_COMMITS ^ 0xFFu8) }
+    if frame.ack_seq is .Some(_) { flags = flags | FLAG_ACK_SEQ } else { flags = flags & (FLAG_ACK_SEQ ^ 0xFFu8) }
+
+    let out = Vec.with_capacity<u8>(64u64 + frame.entities.len() * 16u64)
+    out.push(BINARY_MAGIC)
+    out.push(BINARY_VERSION)
+    out.push(flags)
+    write_uvarint(mut out, frame.from_tick.to_u64())
+    write_uvarint(mut out, frame.to_tick.to_u64())
+    write_uvarint(mut out, frame.server_tick.to_u64())
+    write_uvarint(mut out, frame.ack.to_u64())
+    write_uvarint(mut out, frame.next_seq.to_u64())
+    out.push(frame.seat)
+    write_uvarint(mut out, frame.generation.to_u64())
+    write_wire_digest(mut out, frame.digest)
+
+    write_uvarint(mut out, frame.names.len())
+    for i in 0u64..frame.names.len() {
+        write_uvarint(mut out, frame.names[i].net_id.to_u64())
+        let nb: [u8] = frame.names[i].name
+        write_len_bytes(mut out, nb)
+    }
+
+    write_uvarint(mut out, frame.entities.len())
+    for i in 0u64..frame.entities.len() {
+        encode_entity(mut out, frame.entities[i])
+    }
+
+    write_uvarint(mut out, frame.removed.len())
+    for i in 0u64..frame.removed.len() {
+        write_uvarint(mut out, frame.removed[i].to_u64())
+    }
+
+    if frame.state_json is .Some(st) {
+        write_len_bytes(mut out, st.view_of())
+    }
+    if !frame.events.is_empty() {
+        write_uvarint(mut out, frame.events.len())
+        for i in 0u64..frame.events.len() {
+            let ev = frame.events[i]
+            write_uvarint(mut out, ev.tick.to_u64())
+            let ib: [u8] = ev.id; write_len_bytes(mut out, ib)
+            let kb: [u8] = ev.kind; write_len_bytes(mut out, kb)
+            let db: [u8] = ev.detail; write_len_bytes(mut out, db)
+        }
+    }
+    if frame.clock_json is .Some(clk) {
+        write_len_bytes(mut out, clk.view_of())
+    }
+    if !frame.commits.is_empty() {
+        write_uvarint(mut out, frame.commits.len())
+        for i in 0u64..frame.commits.len() {
+            let c = frame.commits[i]
+            write_uvarint(mut out, c.tick.to_u64())
+            write_wire_digest(mut out, c.digest)
+            write_uvarint(mut out, c.command_jsons.len())
+            for ci in 0u64..c.command_jsons.len() {
+                write_len_bytes(mut out, c.command_jsons[ci].view_of())
+            }
+            write_uvarint(mut out, c.events.len())
+            for ei in 0u64..c.events.len() {
+                let eb: [u8] = c.events[ei]
+                write_len_bytes(mut out, eb)
+            }
+        }
+    }
+    if frame.ack_seq is .Some(aseq) {
+        write_uvarint(mut out, aseq.to_u64())
+        write_uvarint(mut out, frame.ack_tick.unwrap_or(frame.to_tick).to_u64())
+    }
+    out
+}
+
+/// Decodes a `0xB1` wire frame byte-for-byte identically to Rust `codec::decode_delta`.
+pub fn decode_delta(input: [u8]) -> BinaryDeltaFrame fails { NetworkError } {
+    if input.len() < 3u64 || input[0u64] != BINARY_MAGIC {
+        fail net_err("invalid 0xB1 binary delta magic")
+    }
+    if input[1u64] != BINARY_VERSION {
+        fail net_err("unsupported 0xB1 binary delta version")
+    }
+    let flags = input[2u64]
+    let pos: u64 = 3u64
+    let from_tick = read_uvarint(input, mut pos)?.to_u32()
+    let to_tick = read_uvarint(input, mut pos)?.to_u32()
+    let server_tick = read_uvarint(input, mut pos)?.to_u32()
+    let ack = read_uvarint(input, mut pos)?.to_u32()
+    let next_seq = read_uvarint(input, mut pos)?.to_u32()
+    if pos >= input.len() { fail net_err("truncated seat byte") }
+    let seat = input[pos]
+    pos += 1u64
+    let generation = read_uvarint(input, mut pos)?.to_u32()
+    let digest = read_wire_digest(input, mut pos)?
+
+    let name_count = read_uvarint(input, mut pos)?
+    if name_count > MAX_DECODE_ITEMS { fail net_err("too many name table entries") }
+    let names = Vec.with_capacity<WireNameBinding>(u64_min(name_count, input.len() - pos))
+    for _ in 0u64..name_count {
+        let nid = read_uvarint(input, mut pos)?.to_u32()
+        let nm = read_len_str(input, mut pos, 256u64)?
+        names.push(WireNameBinding { net_id: nid, name: move nm })
+    }
+
+    let ent_count = read_uvarint(input, mut pos)?
+    if ent_count > MAX_DECODE_ITEMS { fail net_err("too many entities in binary delta") }
+    let entities = Vec.with_capacity<BinaryEntityDelta>(u64_min(ent_count, input.len() - pos))
+    for _ in 0u64..ent_count {
+        entities.push(decode_entity(input, mut pos)?)
+    }
+
+    let rem_count = read_uvarint(input, mut pos)?
+    if rem_count > MAX_DECODE_ITEMS { fail net_err("too many removals in binary delta") }
+    let removed = Vec.with_capacity<u32>(u64_min(rem_count, input.len() - pos))
+    for _ in 0u64..rem_count {
+        removed.push(read_uvarint(input, mut pos)?.to_u32())
+    }
+
+    let state_json: Option<Vec<u8>> = if (flags & FLAG_STATE) != 0u8 {
+        .Some(read_len_bytes(input, mut pos, MAX_DECODE_STRING)?)
+    } else {
+        .None
+    }
+
+    let events = Vec.new<BinaryEvent>()
+    if (flags & FLAG_EVENTS) != 0u8 {
+        let ev_count = read_uvarint(input, mut pos)?
+        if ev_count > MAX_DECODE_ITEMS { fail net_err("too many events in binary delta") }
+        for _ in 0u64..ev_count {
+            let tick = read_uvarint(input, mut pos)?.to_u32()
+            let id = read_len_str(input, mut pos, 256u64)?
+            let kind = read_len_str(input, mut pos, 256u64)?
+            let detail = read_len_str(input, mut pos, 4096u64)?
+            events.push(BinaryEvent { tick, id: move id, kind: move kind, detail: move detail })
+        }
+    }
+
+    let clock_json: Option<Vec<u8>> = if (flags & FLAG_CLOCK) != 0u8 {
+        .Some(read_len_bytes(input, mut pos, 4096u64)?)
+    } else {
+        .None
+    }
+
+    let commits = Vec.new<WireCommit>()
+    if (flags & FLAG_COMMITS) != 0u8 {
+        let c_count = read_uvarint(input, mut pos)?
+        if c_count > 256u64 { fail net_err("too many commits in binary delta") }
+        for _ in 0u64..c_count {
+            let tick = read_uvarint(input, mut pos)?.to_u32()
+            let cdig = read_wire_digest(input, mut pos)?
+            let cmd_n = read_uvarint(input, mut pos)?
+            if cmd_n > 128u64 { fail net_err("too many commands in commit") }
+            let cmds = Vec.with_capacity<Vec<u8>>(cmd_n)
+            for _ in 0u64..cmd_n {
+                cmds.push(read_len_bytes(input, mut pos, 65536u64)?)
+            }
+            let e_n = read_uvarint(input, mut pos)?
+            if e_n > 1024u64 { fail net_err("too many event IDs in commit") }
+            let ev_ids = Vec.with_capacity<str>(e_n)
+            for _ in 0u64..e_n {
+                ev_ids.push(read_len_str(input, mut pos, 256u64)?)
+            }
+            commits.push(WireCommit { tick, digest: move cdig, command_jsons: move cmds, events: move ev_ids })
+        }
+    }
+
+    let ack_seq: Option<u32> = .None
+    let ack_tick: Option<u32> = .None
+    if (flags & FLAG_ACK_SEQ) != 0u8 {
+        ack_seq = .Some(read_uvarint(input, mut pos)?.to_u32())
+        ack_tick = .Some(read_uvarint(input, mut pos)?.to_u32())
+    }
+
+    BinaryDeltaFrame {
+        flags, from_tick, to_tick, server_tick, ack, next_seq, seat, generation
+        digest: move digest, names: move names, entities: move entities, removed: move removed
+        state_json: move state_json, events: move events, clock_json: move clock_json
+        commits: move commits, ack_seq, ack_tick
+    }
+}
+
+/// Compact `0xB2` binary encoding for one seat's quantized input record (keys sorted canonically).
+pub fn encode_compact_seat_input(
+    seat: u8,
+    sequence: u32,
+    tick: u32,
+    axes: pe_codec.SortedMap<i16>,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64 + axes.len() * 6u64)
+    out.push(COMPACT_INPUT_MAGIC)
+    out.push(INPUT_RECORD_V2)
+    out.push(seat)
+    write_uvarint(mut out, sequence.to_u64())
+    write_uvarint(mut out, tick.to_u64())
+    write_uvarint(mut out, axes.len())
+    for i in 0u64..axes.len() {
+        if axes.key_at(i) is .Some(name) && axes.val_at_view(i) is .Some(val) {
+            let nb: [u8] = name
+            write_len_bytes(mut out, nb)
+            let iv: i16 = val.to_owned()
+            write_ivarint(mut out, iv.to_i32())
+        }
+    }
+    out
+}
+
+pub struct DecodedCompactInput {
+    pub seat: u8
+    pub sequence: u32
+    pub tick: u32
+    pub axes: pe_codec.SortedMap<i16>
+}
+
+pub fn decode_compact_seat_input(input: [u8]) -> DecodedCompactInput fails { NetworkError } {
+    if input.len() < 3u64 || input[0u64] != COMPACT_INPUT_MAGIC || input[1u64] != INPUT_RECORD_V2 {
+        fail net_err("invalid 0xB2 compact seat input header")
+    }
+    let seat = input[2u64]
+    let pos: u64 = 3u64
+    let sequence = read_uvarint(input, mut pos)?.to_u32()
+    let tick = read_uvarint(input, mut pos)?.to_u32()
+    let count = read_uvarint(input, mut pos)?
+    if count > MAX_SEAT_AXES { fail net_err("too many axes in compact input") }
+    let axes = pe_codec.SortedMap.new<i16>()
+    for _ in 0u64..count {
+        let name = read_len_str(input, mut pos, 96u64)?
+        let val = read_ivarint(input, mut pos)?
+        if val < -1000i32 || val > 1000i32 { fail net_err("axis out of range") }
+        let _ = axes.insert(move name, val.to_i16())
+    }
+    DecodedCompactInput { seat, sequence, tick, axes: move axes }
+}
+
+/// Applies one decoded `BinaryEntityDelta` onto a client mirror `QuantizedEntity` with overflow guards.
+pub fn apply_entity_delta(mut mirror: QuantizedEntity, d: BinaryEntityDelta) fails { NetworkError } {
+    if (d.field_mask & BIT_POS) != 0u16 {
+        if (d.field_mask & BIT_POS_DELTA) != 0u16 {
+            for i in 0u64..3u64 {
+                let sum = mirror.pos[i].to_i64() + d.pos[i].to_i64()
+                if sum < -2147483648i64 || sum > 2147483647i64 {
+                    fail net_err("BIT_POS_DELTA overflowed i32")
+                }
+                mirror.pos[i] = sum.to_i32()
+            }
+        } else {
+            mirror.pos = d.pos
+        }
+    }
+    if (d.field_mask & BIT_ROT) != 0u16 { mirror.rot = d.rot }
+    if (d.field_mask & BIT_SCALE) != 0u16 { mirror.scale = d.scale }
+    if (d.field_mask & BIT_VIS) != 0u16 { mirror.visible = d.visible }
+    if (d.field_mask & BIT_ANIM) != 0u16 {
+        mirror.clip = d.clip.clone()
+        mirror.seconds_ms = d.seconds_ms
+    }
+    if (d.field_mask & BIT_STYLE) != 0u16 {
+        mirror.tint = d.tint
+        mirror.emission = d.emission
+        mirror.opacity = d.opacity
+    }
+    if (d.field_mask & BIT_PARENT) != 0u16 { mirror.parent_net_id = d.parent_net_id }
+    if (d.field_mask & BIT_COMPONENTS) != 0u16 {
+        match d.components_json {
+            .Some(raw) => { mirror.components = ComponentMap.from_json_bytes(raw.view_of())? }
+            .None => { mirror.components = ComponentMap.new() }
+        }
+    }
+    mirror.state_hash = mirror.compute_hash()
+}

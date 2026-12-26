@@ -1,0 +1,198 @@
+/// Render plugin contract (`RenderStage`, `FrameView`, `RenderPassCtx`, `RenderPlugin`, `RenderRegistry`)
+/// matching `crates/render/src/plugin.rs` 1:1 and targeting `pe-gpu-abi`.
+namespace pe_plugin
+
+/// Ordered hook points inside the core frame graph (canonical order 0..=8).
+@derive(Copy, Eq, Show)
+pub enum RenderStage {
+    PreCompute
+    VertexDeform
+    PreShadow
+    Opaque
+    SkyAndAtmosphere
+    Water
+    Translucent
+    PostLinear
+    Overlay
+}
+
+pub fn RenderStage.all() -> [RenderStage; 9] {
+    [
+        RenderStage.PreCompute,
+        RenderStage.VertexDeform,
+        RenderStage.PreShadow,
+        RenderStage.Opaque,
+        RenderStage.SkyAndAtmosphere,
+        RenderStage.Water,
+        RenderStage.Translucent,
+        RenderStage.PostLinear,
+        RenderStage.Overlay,
+    ]
+}
+
+@inline
+pub fn RenderStage.ordinal(s: RenderStage) -> u32 {
+    match s {
+        .PreCompute => 0u32
+        .VertexDeform => 1u32
+        .PreShadow => 2u32
+        .Opaque => 3u32
+        .SkyAndAtmosphere => 4u32
+        .Water => 5u32
+        .Translucent => 6u32
+        .PostLinear => 7u32
+        .Overlay => 8u32
+    }
+}
+
+pub fn RenderStage.name(s: RenderStage) -> str {
+    match s {
+        .PreCompute => "preCompute"
+        .VertexDeform => "vertexDeform"
+        .PreShadow => "preShadow"
+        .Opaque => "opaque"
+        .SkyAndAtmosphere => "skyAndAtmosphere"
+        .Water => "water"
+        .Translucent => "translucent"
+        .PostLinear => "postLinear"
+        .Overlay => "overlay"
+    }
+}
+
+pub fn RenderStage.kind(s: RenderStage) -> str {
+    match s {
+        .PreCompute | .VertexDeform => "compute"
+        .PreShadow | .Opaque | .SkyAndAtmosphere | .Water | .Translucent | .PostLinear | .Overlay => "render"
+    }
+}
+
+pub fn RenderStage.cmp(a: RenderStage, b: RenderStage) -> Ordering {
+    let oa = a.ordinal()
+    let ob = b.ordinal()
+    if oa < ob { .Less } else if oa > ob { .Greater } else { .Equal }
+}
+
+/// Read-only per-frame camera, lighting, weather, timing, and floating-origin snapshot
+/// matching `crates/render/src/plugin.rs::FrameView` 1:1.
+@derive(Copy, Eq, Show)
+pub struct FrameView {
+    pub clip: pe_math.Mat4
+    pub previous_clip: pe_math.Mat4
+    pub inverse_clip: pe_math.Mat4
+    pub eye: pe_math.Vec3
+    pub sun_dir: pe_math.Vec3
+    pub sun_strength: f32
+    pub weather: pe_math.Vec4
+    pub storm: pe_math.Vec4
+    pub screen: pe_math.Vec4
+    pub time_seconds: f32
+    pub dt: f32
+    pub tick: u32
+    pub alpha: f32
+    pub gpu_frame: u32
+    pub reset: bool
+    pub camera_cut: bool
+    pub restart: bool
+    pub compact_profile: bool
+    pub offline: bool
+    /// How far the origin of a streamed world has moved since the level opened, in metres.
+    pub origin: pe_math.Vec3
+}
+
+pub fn FrameView.default() -> FrameView {
+    FrameView {
+        clip: pe_math.Mat4.identity()
+        previous_clip: pe_math.Mat4.identity()
+        inverse_clip: pe_math.Mat4.identity()
+        eye: pe_math.Vec3.zero()
+        sun_dir: pe_math.Vec3.unit_y()
+        sun_strength: 1.0f32
+        weather: pe_math.Vec4.zero()
+        storm: pe_math.Vec4.zero()
+        screen: pe_math.Vec4.one()
+        time_seconds: 0.0f32
+        dt: 0.0f32
+        tick: 0u32
+        alpha: 1.0f32
+        gpu_frame: 0u32
+        reset: false
+        camera_cut: false
+        restart: false
+        compact_profile: false
+        offline: false
+        origin: pe_math.Vec3.zero()
+    }
+}
+
+/// Computes the floating-origin rebase delta from a previous recorded origin to this frame's origin.
+@inline
+pub fn FrameView.origin_delta(f: FrameView, prev_origin: pe_math.Vec3) -> pe_math.Vec3 {
+    prev_origin.sub(f.origin)
+}
+
+/// Core GPU render-pass handles borrowed by `RenderPlugin.encode`.
+@derive(Copy, Eq, Show)
+pub struct RenderPassCtx {
+    pub color_view_id: u32
+    pub depth_view_id: u32
+    pub width: u32
+    pub height: u32
+    pub origin: pe_math.Vec3
+}
+
+/// Trait implemented by every compiled render plugin targeting `pe-gpu-abi`.
+pub trait RenderPlugin<S, R> {
+    fn id(p: Self) -> PluginId
+    fn stages(p: Self) -> Vec<RenderStage>
+    fn create(p: Self, mut device: pe_gpu_abi.GpuDevice) -> R fails { PluginError }
+    fn prepare(p: Self, mut inst: R, mut device: pe_gpu_abi.GpuDevice, sim: S, frame: FrameView) fails { PluginError }
+    fn encode(p: Self, mut inst: R, stage: RenderStage, mut enc: pe_gpu_abi.CommandEncoder, ctx: RenderPassCtx) fails { PluginError }
+    fn resize(_p: Self, mut _inst: R, mut _device: pe_gpu_abi.GpuDevice, _width: u32, _height: u32) fails { PluginError } {}
+}
+
+pub struct RenderPluginEntry {
+    pub id: str
+    pub stages: Vec<RenderStage>
+}
+
+/// Deterministic ordered registry of compiled-in render plugins with dormant filtering.
+pub struct RenderRegistry {
+    priv entries: pe_codec.SortedMap<RenderPluginEntry>
+}
+
+pub fn RenderRegistry.new() -> RenderRegistry {
+    RenderRegistry { entries: pe_codec.SortedMap.new<RenderPluginEntry>() }
+}
+
+@inline pub fn RenderRegistry.len(r: RenderRegistry) -> u64 { r.entries.len() }
+@inline pub fn RenderRegistry.is_empty(r: RenderRegistry) -> bool { r.entries.is_empty() }
+@inline pub fn RenderRegistry.contains(r: RenderRegistry, id: str) -> bool { r.entries.contains(id) }
+
+pub fn RenderRegistry.register(mut r: RenderRegistry, id: str, move stages: Vec<RenderStage>) fails { PluginError } {
+    if !valid_id(id) {
+        fail PluginError.InvalidId { id: id.clone() }
+    }
+    if r.entries.contains(id) {
+        fail PluginError.DuplicatePlugin { id: id.clone() }
+    }
+    let _ = r.entries.insert(id.clone(), RenderPluginEntry { id: id.clone(), stages: move stages })
+}
+
+pub fn RenderRegistry.ids(r: RenderRegistry) -> Vec<str> {
+    r.entries.keys_cloned()
+}
+
+/// Returns strictly the registered plugin IDs enabled in `enabled_ids` in deterministic sorted order.
+/// Dormant plugins are omitted so they allocate zero GPU resources.
+pub fn RenderRegistry.active_ids(r: RenderRegistry, enabled_ids: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let all_ids = r.entries.keys_cloned()
+    for i in 0u64..all_ids.len() {
+        let id = all_ids[i]
+        let found: bool = for j in 0u64..enabled_ids.len() {
+            if enabled_ids[j] == id { break true }
+        } else { false }
+        if found { out.push(id.clone()) }
+    }
+    out
+}

@@ -1,0 +1,173 @@
+/// Comprehensive unit tests for `pe-math`, including 100% bit-exact verification against every
+/// golden IEEE-754 micro-math vector in Phase 0 `baseline.json` and aggregate BLAKE3 parity.
+namespace pe_math
+
+test "golden_micro_math_all_21_vectors_and_aggregate_blake3_bit_exact" {
+    let report = verify_golden_micro_math()
+    assert report.vectors_checked == 21u32
+    assert report.vectors_matched == 21u32
+    assert report.aux_checked == 2u32
+    assert report.aux_matched == 2u32
+    let hex = std.enc.hex_32(report.blake3_bytes)
+    assert hex == GOLDEN_MICRO_MATH_BLAKE3_HEX
+    assert report.blake3_matches
+}
+
+test "dquat_normalize_and_from_axis_angle_match_glam_libm_bit_exact" {
+    let qn = DQuat.from_bits([
+        0x3fd3333333333333u64,
+        0xbfe6666666666666u64,
+        0x3feccccccccccccdu64,
+        0x3ff199999999999au64,
+    ]).normalize()
+    let b = qn.to_bits()
+    assert b[0u64] == 0x3fc7d08e2678b562u64
+    assert b[1u64] == 0xbfdbc8a5d78cd39du64
+    assert b[2u64] == 0x3fe1dc6a9cda880au64
+    assert b[3u64] == 0x3fe5d4824deea645u64
+
+    let axis = DVec3.from_bits([0x3fd04904aa890cf4u64, 0xbfe2ffdac6f539c7u64, 0x3fe86d86ffcd936eu64])
+    let qa = DQuat.from_axis_angle(axis, std.f64.from_bits(0x3ff3c0ca428c59fbu64))
+    let ab = qa.to_bits()
+    assert ab[0u64] == 0x3fc2da3e3211c3fbu64
+    assert ab[1u64] == 0xbfd5fe9de514b9fau64
+    assert ab[2u64] == 0x3fdc475d4b1aa5f9u64
+    assert ab[3u64] == 0x3fea18321921abffu64
+}
+
+test "fma_cancellation_and_left_assoc_traps_strict_ieee754" {
+    // FMA trap: (1 + 2^-27)*(1 - 2^-27) + 1*(-1) + 0 = 0.0 (FMA would yield -2^-54)
+    let d1 = dot3(
+        std.f64.from_bits(0x3ff0000002000000u64), 1.0, 0.0,
+        std.f64.from_bits(0x3feffffffc000000u64), -1.0, 0.0,
+    )
+    assert std.f64.to_bits(d1) == 0x0000000000000000u64
+
+    // Left-associative trap: (1e16 + 1.0) + (-1e16) == 0.0
+    let d2 = dot3(1.0e16, 1.0, -1.0e16, 1.0, 1.0, 1.0)
+    assert std.f64.to_bits(d2) == 0x0000000000000000u64
+}
+
+test "apply_axis_impulse_4_preserves_negative_zero_bit_for_bit" {
+    let neg0: f64 = std.f64.from_bits(0x8000000000000000u64)
+    let vx: [f64; 4] = [neg0, neg0, neg0, neg0]
+    let vy: [f64; 4] = [neg0, neg0, neg0, neg0]
+    let vz: [f64; 4] = [neg0, neg0, neg0, neg0]
+    let wx: [f64; 4] = [neg0, neg0, neg0, neg0]
+    let wy: [f64; 4] = [neg0, neg0, neg0, neg0]
+    let wz: [f64; 4] = [neg0, neg0, neg0, neg0]
+    let woken: [bool; 4] = [false, false, false, false]
+    apply_axis_impulse_4(
+        mut vx, mut vy, mut vz, mut wx, mut wy, mut wz, mut woken,
+        [1.0, 0.0, 1.0, 1.0],
+        [false, false, true, true],
+        [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+        [5.0, 5.0, 0.5e-14, 2.0],
+        1.0,
+    )
+    // Lanes 0, 1 (static) and 2 (|j| < 1e-14) preserve -0.0 bit-for-bit
+    assert std.f64.to_bits(vx[0u64]) == 0x8000000000000000u64
+    assert std.f64.to_bits(vx[1u64]) == 0x8000000000000000u64
+    assert std.f64.to_bits(vx[2u64]) == 0x8000000000000000u64
+    assert !woken[0u64] && !woken[1u64] && !woken[2u64]
+    // Lane 3 is active
+    assert vx[3u64] == 2.0 && woken[3u64]
+}
+
+test "f16_ieee754_encode_decode_special_subnormal_and_rounding" {
+    // Exact zero and -0.0 preservation
+    assert f16_from_f32(0.0f32) == 0x0000u16
+    assert f16_from_f32(-0.0f32) == 0x8000u16
+    assert std.f32.to_bits(f16_to_f32(0x0000u16)) == 0x0000_0000u32
+    assert std.f32.to_bits(f16_to_f32(0x8000u16)) == 0x8000_0000u32
+
+    // Standard exact binary16 constants
+    assert f16_from_f32(1.0f32) == 0x3c00u16
+    assert f16_from_f32(-2.0f32) == 0xc000u16
+    assert f16_from_f32(65504.0f32) == 0x7bffu16
+    assert f16_to_f32(0x3c00u16) == 1.0f32
+    assert f16_to_f32(0xc000u16) == -2.0f32
+    assert f16_to_f32(0x7bffu16) == 65504.0f32
+
+    // Overflow -> +/-Inf, underflow -> +/-0.0
+    assert f16_from_f32(65536.0f32) == 0x7c00u16
+    assert f16_from_f32(-65536.0f32) == 0xfc00u16
+    assert Half.from_bits(0x7c00u16).is_infinite()
+    assert Half.from_bits(0x7e00u16).is_nan()
+    assert f16_from_f32(1.0e-10f32) == 0x0000u16
+    assert f16_from_f32(-1.0e-10f32) == 0x8000u16
+
+    // Smallest positive subnormal: 2^-24 = 5.960464477539063e-8
+    let min_sub = f16_to_f32(0x0001u16)
+    assert std.f32.to_bits(min_sub) == 0x3380_0000u32
+    assert f16_from_f32(min_sub) == 0x0001u16
+
+    // Exhaustive roundtrip for ALL 65536 non-NaN bit patterns matches std.f16 intrinsic too!
+    for raw in 0u32..65536u32 {
+        let bits = raw.to_u16()
+        let h = Half.from_bits(bits)
+        if !h.is_nan() {
+            let as_f32 = f16_to_f32(bits)
+            let back = f16_from_f32(as_f32)
+            assert back == bits
+            let intr_f32 = std.f16.to_f32(std.f16.from_bits(bits))
+            assert std.f32.to_bits(as_f32) == std.f32.to_bits(intr_f32)
+        }
+    }
+}
+
+test "mix_and_dice_match_rust_world_and_art_bit_for_bit" {
+    // Verified against crates/world/src/sim.rs::mix and crates/art/src/lib.rs::Dice
+    assert mix(0u32) == 0x0000_0000u32
+    assert mix(1u32) == 0x6889_90c0u32
+    assert mix(42u32) == 0x1727_33c2u32
+    assert mix(0x9e37_79b9u32) == 0x01fc_e552u32
+    assert mix(0xffff_ffffu32) == 0x6768_824au32
+
+    let d = Dice.new(0u32)
+    assert d.next_u32() == 0x01fc_e552u32
+    assert d.next_u32() == 0x04f8_d29eu32
+    assert d.next_u32() == 0x0f8c_1dbdu32
+    assert d.next_u32() == 0x6ba5_a157u32
+    let u = d.unit()
+    assert u >= 0.0f32 && u < 1.0f32
+    let choices: [u32; 4] = [10u32, 20u32, 30u32, 40u32]
+    let picked = d.choose(choices)
+    assert picked == 10u32 || picked == 20u32 || picked == 30u32 || picked == 40u32
+}
+
+test "vec_quat_mat_algebraic_identities" {
+    let v = Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let u = Vec3.new(4.0f32, -5.0f32, 6.0f32)
+    assert v.dot(u) == 12.0f32
+    let c = v.cross(u)
+    assert std.f32.abs(c.dot(v)) < 1.0e-5f32
+    assert std.f32.abs(c.dot(u)) < 1.0e-5f32
+
+    let q = Quat.from_rotation_y(FRAC_PI_2_F32)
+    let rot_x = q.mul_vec3(Vec3.unit_x())
+    assert std.f32.abs(rot_x.x) < 1.0e-5f32
+    assert std.f32.abs(rot_x.y) < 1.0e-5f32
+    assert std.f32.abs(rot_x.z + 1.0f32) < 1.0e-5f32
+
+    let m = Mat3.from_quat(q)
+    let m_rot_x = m.mul_vec3(Vec3.unit_x())
+    assert std.f32.abs(m_rot_x.x - rot_x.x) < 1.0e-5f32
+    assert std.f32.abs(m_rot_x.z - rot_x.z) < 1.0e-5f32
+
+    let trs = Mat4.from_scale_rotation_translation(Vec3.splat(2.0f32), q, Vec3.new(10.0f32, 20.0f32, 30.0f32))
+    let p = trs.transform_point3(Vec3.unit_x())
+    assert std.f32.abs(p.x - 10.0f32) < 1.0e-4f32
+    assert std.f32.abs(p.y - 20.0f32) < 1.0e-4f32
+    assert std.f32.abs(p.z - 28.0f32) < 1.0e-4f32
+
+    let mat_inv = Mat3.from_cols(
+        Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        Vec3.new(0.0f32, 4.0f32, 0.0f32),
+        Vec3.new(0.0f32, 0.0f32, 8.0f32),
+    ).inverse()
+    assert std.f32.abs(mat_inv.x_axis.x - 0.5f32) < 1.0e-6f32
+    assert std.f32.abs(mat_inv.y_axis.y - 0.25f32) < 1.0e-6f32
+    assert std.f32.abs(mat_inv.z_axis.z - 0.125f32) < 1.0e-6f32
+}

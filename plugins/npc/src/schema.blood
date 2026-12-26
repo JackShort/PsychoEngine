@@ -1,0 +1,1059 @@
+/// NPC configuration DTOs, Venom v3 `@component`/`@state`/`@world_coord` metadata anchors,
+/// strict schema validation, and `NpcPlan` compilation.
+/// 1:1 port of `crates/world/src/npc.rs` + `plugins/npc/src/runtime/config.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+pub const NPC_PLUGIN_ID: str = "npc"
+pub const MAX_PROBE_EVERY: u32 = 3600u32
+pub const SNAPSHOT_MAGIC: u32 = 0x43504e50u32 // "PNPC" LE
+pub const SNAPSHOT_VERSION: u32 = 1u32
+pub const MAX_ID_BYTES: u64 = 1024u64
+
+// ============================================================================
+// Venom v3 `@component`, `@state` & `@world_coord` Metadata Anchors
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for `pe-npc`.
+/// `@world_coord` synthesizes `std.WorldCoord.shift_frame` guaranteeing that `moved`,
+/// `probe_positions`, `last_known_targets`, and `claimed_positions` rebase cleanly on `level.rebased`.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct NpcWorldAnchor {
+    pub moved: std.WorldPos
+    pub probe_positions: Vec<std.WorldPos>
+    pub last_known_targets: Vec<std.WorldPos>
+    pub claimed_positions: Vec<std.WorldPos>
+}
+
+pub fn NpcWorldAnchor.zero() -> NpcWorldAnchor {
+    NpcWorldAnchor {
+        moved: std.WorldPos.zero()
+        probe_positions: Vec.new<std.WorldPos>()
+        last_known_targets: Vec.new<std.WorldPos>()
+        claimed_positions: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Canonical `@component` metadata anchor for `npc.Profile`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct NpcProfileMeta {
+    pub range: f32
+    pub fov: f32
+    pub min_exposure: f32
+    pub proximity: f32
+    pub hearing: f32
+    pub threshold: f32
+    pub obstruction: f32
+    pub occlusion: bool
+    pub terrain: bool
+    pub sense_every: u32
+    pub decide_every: u32
+    pub stagger: bool
+    pub max_signals: u32
+}
+
+/// Canonical `@component` metadata anchor for `npc.Policy`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct NpcPolicyMeta {
+    pub enabled: bool
+    pub min_ticks: u32
+    pub timeout: u32
+    pub cooldown: u32
+    pub priority: i32
+    pub interrupt: bool
+    pub interruptible: bool
+    pub base_score: f32
+    pub stay_bonus: f32
+}
+
+/// Canonical `@component` & `@world_coord` metadata anchor for `npc.Spot`.
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct NpcSpotMeta {
+    pub position: std.WorldPos
+    pub capacity: u32
+    pub lease_ticks: u32
+    pub snap_to_nav: bool
+    pub snap_radius: f32
+    pub enabled: bool
+}
+
+/// Canonical `@component` metadata anchor for `npc.Config` (`game.pluginConfigs.npc`).
+@derive(Copy, Eq, Show, std.Component)
+pub struct NpcPluginConfigMeta {
+    pub enabled: bool
+    pub probe_every: u32
+}
+
+// ============================================================================
+// Core NPC Schema DTOs (`crates/world/src/npc.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub range: f32
+    pub fov: f32
+    pub eye: [f32; 3]
+    pub forward: [f32; 3]
+    pub min_exposure: f32
+    pub proximity: f32
+    pub hearing: f32
+    pub threshold: f32
+    pub obstruction: f32
+    pub categories: Vec<str>
+    pub occlusion: bool
+    pub terrain: bool
+    pub layer: u32
+    pub mask: u32
+    pub sense_every: u32
+    pub decide_every: u32
+    pub stagger: bool
+    pub max_signals: u64
+    pub targets: Vec<str>
+}
+
+pub fn Profile.default() -> Profile {
+    Profile {
+        range: 20.0f32
+        fov: 120.0f32
+        eye: [0.0f32, 0.0f32, 0.0f32]
+        forward: [0.0f32, 0.0f32, -1.0f32]
+        min_exposure: 0.0f32
+        proximity: 0.0f32
+        hearing: 20.0f32
+        threshold: 0.001f32
+        obstruction: 0.35f32
+        categories: Vec.new<str>()
+        occlusion: true
+        terrain: true
+        layer: 0xffff_ffffu32
+        mask: 0xffff_ffffu32
+        sense_every: 1u32
+        decide_every: 1u32
+        stagger: false
+        max_signals: 12u64
+        targets: Vec.new<str>()
+    }
+}
+
+pub fn Profile.clone_profile(p: Profile) -> Profile {
+    Profile {
+        range: p.range, fov: p.fov, eye: p.eye, forward: p.forward,
+        min_exposure: p.min_exposure, proximity: p.proximity, hearing: p.hearing,
+        threshold: p.threshold, obstruction: p.obstruction,
+        categories: clone_str_vec(p.categories.view_of()),
+        occlusion: p.occlusion, terrain: p.terrain, layer: p.layer, mask: p.mask,
+        sense_every: p.sense_every, decide_every: p.decide_every, stagger: p.stagger,
+        max_signals: p.max_signals, targets: clone_str_vec(p.targets.view_of()),
+    }
+}
+
+pub fn Profile.from_json(v: std.json.Value) -> Profile fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc profile expects object") }
+    let p = Profile.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "range" { p.range = json_as_f32(val, k)? }
+        else if k == "fov" { p.fov = json_as_f32(val, k)? }
+        else if k == "eye" { p.eye = json_as_vec3(val, k)? }
+        else if k == "forward" { p.forward = json_as_vec3(val, k)? }
+        else if k == "minExposure" { p.min_exposure = json_as_f32(val, k)? }
+        else if k == "proximity" { p.proximity = json_as_f32(val, k)? }
+        else if k == "hearing" { p.hearing = json_as_f32(val, k)? }
+        else if k == "threshold" { p.threshold = json_as_f32(val, k)? }
+        else if k == "obstruction" { p.obstruction = json_as_f32(val, k)? }
+        else if k == "categories" { p.categories = json_as_str_vec(val, k)? }
+        else if k == "occlusion" { p.occlusion = json_as_bool(val, k)? }
+        else if k == "terrain" { p.terrain = json_as_bool(val, k)? }
+        else if k == "layer" { p.layer = json_as_u32(val, k)? }
+        else if k == "mask" { p.mask = json_as_u32(val, k)? }
+        else if k == "senseEvery" { p.sense_every = json_as_u32(val, k)? }
+        else if k == "decideEvery" { p.decide_every = json_as_u32(val, k)? }
+        else if k == "stagger" { p.stagger = json_as_bool(val, k)? }
+        else if k == "maxSignals" { p.max_signals = json_as_u64(val, k)? }
+        else if k == "targets" { p.targets = json_as_str_vec(val, k)? }
+        else { fail npc_err("unknown npc profile field '${k}'") }
+    }
+    p
+}
+
+@derive(Eq, Show)
+pub struct Agent {
+    pub profile: str
+    pub targets: Vec<str>
+    pub team: Option<str>
+    pub phase: Option<u32>
+    pub policy: Option<str>
+}
+
+pub fn Agent.new(profile: str) -> Agent {
+    Agent {
+        profile: profile.clone()
+        targets: Vec.new<str>()
+        team: .None
+        phase: .None
+        policy: .None
+    }
+}
+
+pub fn Agent.clone_agent(a: Agent) -> Agent {
+    let tm: Option<str> = match a.team { .Some(s) => .Some(s.clone()), .None => .None }
+    let pl: Option<str> = match a.policy { .Some(s) => .Some(s.clone()), .None => .None }
+    Agent {
+        profile: a.profile.clone()
+        targets: clone_str_vec(a.targets.view_of())
+        team: move tm
+        phase: a.phase
+        policy: move pl
+    }
+}
+
+pub fn Agent.from_json(v: std.json.Value) -> Agent fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc agent expects object") }
+    let prof_opt: Option<str> = .None
+    let targets = Vec.new<str>()
+    let team: Option<str> = .None
+    let phase: Option<u32> = .None
+    let policy: Option<str> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "profile" { prof_opt = .Some(json_as_str(val, k)?) }
+        else if k == "targets" { targets = json_as_str_vec(val, k)? }
+        else if k == "team" {
+            match val { .Null => { team = .None }, _ => { team = .Some(json_as_str(val, k)?) } }
+        } else if k == "phase" {
+            match val { .Null => { phase = .None }, _ => { phase = .Some(json_as_u32(val, k)?) } }
+        } else if k == "policy" {
+            match val { .Null => { policy = .None }, _ => { policy = .Some(json_as_str(val, k)?) } }
+        } else { fail npc_err("unknown npc agent field '${k}'") }
+    }
+    let .Some(profile) = prof_opt else { fail npc_err("npc agent missing profile") }
+    Agent { profile, targets: move targets, team: move team, phase, policy: move policy }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Target {
+    pub offset: [f32; 3]
+    pub exposure: f32
+}
+
+pub fn Target.default() -> Target {
+    Target { offset: [0.0f32, 0.0f32, 0.0f32], exposure: 1.0f32 }
+}
+
+pub fn Target.from_json(v: std.json.Value) -> Target fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc target expects object") }
+    let t = Target.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "offset" { t.offset = json_as_vec3(values[i], k)? }
+        else if k == "exposure" { t.exposure = json_as_f32(values[i], k)? }
+        else { fail npc_err("unknown npc target field '${k}'") }
+    }
+    t
+}
+
+@derive(Eq)
+pub struct Light {
+    pub source: Option<str>
+    pub origin: Option<[f32; 3]>
+    pub offset: [f32; 3]
+    pub radius: f32
+    pub intensity: f32
+    pub shadows: bool
+    pub mask: u32
+}
+
+pub fn Light.at_origin(origin: [f32; 3], radius: f32, intensity: f32, shadows: bool) -> Light {
+    Light {
+        source: .None
+        origin: .Some(origin)
+        offset: [0.0f32, 0.0f32, 0.0f32]
+        radius
+        intensity
+        shadows
+        mask: 0xffff_ffffu32
+    }
+}
+
+pub fn Light.from_source(source: str, offset: [f32; 3], radius: f32, intensity: f32, shadows: bool) -> Light {
+    Light {
+        source: .Some(source.clone())
+        origin: .None
+        offset
+        radius
+        intensity
+        shadows
+        mask: 0xffff_ffffu32
+    }
+}
+
+pub fn Light.clone_light(l: Light) -> Light {
+    let src: Option<str> = match l.source { .Some(s) => .Some(s.clone()), .None => .None }
+    Light { source: move src, origin: l.origin, offset: l.offset, radius: l.radius, intensity: l.intensity, shadows: l.shadows, mask: l.mask }
+}
+
+pub fn Light.from_json(v: std.json.Value) -> Light fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc light expects object") }
+    let source: Option<str> = .None
+    let origin: Option<[f32; 3]> = .None
+    let offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let radius_opt: Option<f32> = .None
+    let intensity = 1.0f32
+    let shadows = true
+    let mask = 0xffff_ffffu32
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "source" {
+            match val { .Null => { source = .None }, _ => { source = .Some(json_as_str(val, k)?) } }
+        } else if k == "origin" {
+            match val { .Null => { origin = .None }, _ => { origin = .Some(json_as_vec3(val, k)?) } }
+        } else if k == "offset" { offset = json_as_vec3(val, k)? }
+        else if k == "radius" { radius_opt = .Some(json_as_f32(val, k)?) }
+        else if k == "intensity" { intensity = json_as_f32(val, k)? }
+        else if k == "shadows" { shadows = json_as_bool(val, k)? }
+        else if k == "mask" { mask = json_as_u32(val, k)? }
+        else { fail npc_err("unknown npc light field '${k}'") }
+    }
+    let .Some(radius) = radius_opt else { fail npc_err("npc light missing radius") }
+    Light { source: move source, origin, offset, radius, intensity, shadows, mask }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sun {
+    pub direction: [f32; 3]
+    pub intensity: f32
+    pub distance: f32
+    pub mask: u32
+}
+
+pub fn Sun.new(direction: [f32; 3], intensity: f32, distance: f32) -> Sun {
+    Sun { direction, intensity, distance, mask: 0xffff_ffffu32 }
+}
+
+pub fn Sun.from_json(v: std.json.Value) -> Sun fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc sun expects object") }
+    let dir_opt: Option<[f32; 3]> = .None
+    let intensity = 1.0f32
+    let distance = 256.0f32
+    let mask = 0xffff_ffffu32
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "direction" { dir_opt = .Some(json_as_vec3(values[i], k)?) }
+        else if k == "intensity" { intensity = json_as_f32(values[i], k)? }
+        else if k == "distance" { distance = json_as_f32(values[i], k)? }
+        else if k == "mask" { mask = json_as_u32(values[i], k)? }
+        else { fail npc_err("unknown npc sun field '${k}'") }
+    }
+    let .Some(direction) = dir_opt else { fail npc_err("npc sun missing direction") }
+    Sun { direction, intensity, distance, mask }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FactKind {
+    Number
+    Integer
+    Boolean
+    String
+    Position
+    Entity
+}
+
+pub fn FactKind.name(k: FactKind) -> str {
+    match k {
+        .Number => "number"
+        .Integer => "integer"
+        .Boolean => "boolean"
+        .String => "string"
+        .Position => "position"
+        .Entity => "entity"
+    }
+}
+
+pub fn FactKind.from_name(s: str) -> FactKind fails { NpcError } {
+    if s == "number" { return .Number }
+    if s == "integer" { return .Integer }
+    if s == "boolean" { return .Boolean }
+    if s == "string" { return .String }
+    if s == "position" { return .Position }
+    if s == "entity" { return .Entity }
+    fail npc_err("unknown fact type '${s}'")
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sharing {
+    Private
+    Team
+    All
+}
+
+pub fn Sharing.name(s: Sharing) -> str {
+    match s {
+        .Private => "private"
+        .Team => "team"
+        .All => "all"
+    }
+}
+
+pub fn Sharing.from_name(s: str) -> Sharing fails { NpcError } {
+    if s == "private" { return .Private }
+    if s == "team" { return .Team }
+    if s == "all" { return .All }
+    fail npc_err("unknown sharing mode '${s}'")
+}
+
+@derive(Copy, Eq, Show)
+pub struct FactSpec {
+    pub kind: FactKind
+    pub ttl: Option<u32>
+    pub share: Sharing
+}
+
+pub fn FactSpec.new(kind: FactKind, ttl: Option<u32>, share: Sharing) -> FactSpec {
+    FactSpec { kind, ttl, share }
+}
+
+pub fn FactSpec.from_json(v: std.json.Value) -> FactSpec fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc fact spec expects object") }
+    let kind_opt: Option<FactKind> = .None
+    let ttl: Option<u32> = .None
+    let share = Sharing.Private
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "type" { kind_opt = .Some(FactKind.from_name(json_as_str(val, k)?)?) }
+        else if k == "ttl" {
+            match val { .Null => { ttl = .None }, _ => { ttl = .Some(json_as_u32(val, k)?) } }
+        } else if k == "share" { share = Sharing.from_name(json_as_str(val, k)?)? }
+        else { fail npc_err("unknown npc fact spec field '${k}'") }
+    }
+    let .Some(kind) = kind_opt else { fail npc_err("npc fact spec missing type") }
+    FactSpec { kind, ttl, share }
+}
+
+/// Complete `play.npc` configuration (`crates/world/src/npc.rs::Config`).
+pub struct NpcConfig {
+    pub profiles: pe_codec.SortedMap<Profile>
+    pub agents: pe_codec.SortedMap<Agent>
+    pub targets: pe_codec.SortedMap<Target>
+    pub facts: pe_codec.SortedMap<FactSpec>
+    pub ambient: f32
+    pub lights: pe_codec.SortedMap<Light>
+    pub sun: Option<Sun>
+    pub trace_depth: u64
+    pub policies: pe_codec.SortedMap<Policy>
+    pub spots: pe_codec.SortedMap<SpotSpec>
+}
+
+pub fn NpcConfig.default() -> NpcConfig {
+    NpcConfig {
+        profiles: pe_codec.SortedMap.new<Profile>()
+        agents: pe_codec.SortedMap.new<Agent>()
+        targets: pe_codec.SortedMap.new<Target>()
+        facts: pe_codec.SortedMap.new<FactSpec>()
+        ambient: 1.0f32
+        lights: pe_codec.SortedMap.new<Light>()
+        sun: .None
+        trace_depth: 4u64
+        policies: pe_codec.SortedMap.new<Policy>()
+        spots: pe_codec.SortedMap.new<SpotSpec>()
+    }
+}
+
+pub fn NpcConfig.clone_config(c: NpcConfig) -> NpcConfig {
+    let profiles = pe_codec.SortedMap.with_capacity<Profile>(c.profiles.len())
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(v) {
+            let _ = profiles.insert(k.to_owned(), v.clone_profile())
+        }
+    }
+    let agents = pe_codec.SortedMap.with_capacity<Agent>(c.agents.len())
+    for i in 0u64..c.agents.len() {
+        if c.agents.key_at(i) is .Some(k) && c.agents.val_at_view(i) is .Some(v) {
+            let _ = agents.insert(k.to_owned(), v.clone_agent())
+        }
+    }
+    let targets = pe_codec.SortedMap.with_capacity<Target>(c.targets.len())
+    for i in 0u64..c.targets.len() {
+        if c.targets.key_at(i) is .Some(k) && c.targets.val_at_view(i) is .Some(v) {
+            let t_copy = Target { offset: v.offset, exposure: v.exposure }
+            let _ = targets.insert(k.to_owned(), move t_copy)
+        }
+    }
+    let facts = pe_codec.SortedMap.with_capacity<FactSpec>(c.facts.len())
+    for i in 0u64..c.facts.len() {
+        if c.facts.key_at(i) is .Some(k) && c.facts.val_at_view(i) is .Some(v) {
+            let f_copy = FactSpec { kind: v.kind, ttl: v.ttl, share: v.share }
+            let _ = facts.insert(k.to_owned(), move f_copy)
+        }
+    }
+    let lights = pe_codec.SortedMap.with_capacity<Light>(c.lights.len())
+    for i in 0u64..c.lights.len() {
+        if c.lights.key_at(i) is .Some(k) && c.lights.val_at_view(i) is .Some(v) {
+            let _ = lights.insert(k.to_owned(), v.clone_light())
+        }
+    }
+    let policies = pe_codec.SortedMap.with_capacity<Policy>(c.policies.len())
+    for i in 0u64..c.policies.len() {
+        if c.policies.key_at(i) is .Some(k) && c.policies.val_at_view(i) is .Some(v) {
+            let _ = policies.insert(k.to_owned(), v.clone_policy())
+        }
+    }
+    let spots = pe_codec.SortedMap.with_capacity<SpotSpec>(c.spots.len())
+    for i in 0u64..c.spots.len() {
+        if c.spots.key_at(i) is .Some(k) && c.spots.val_at_view(i) is .Some(v) {
+            let _ = spots.insert(k.to_owned(), v.clone_spec())
+        }
+    }
+    NpcConfig {
+        profiles: move profiles, agents: move agents, targets: move targets, facts: move facts,
+        ambient: c.ambient, lights: move lights, sun: c.sun, trace_depth: c.trace_depth,
+        policies: move policies, spots: move spots,
+    }
+}
+
+pub fn NpcConfig.from_json(v: std.json.Value) -> NpcConfig fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("play.npc expects object") }
+    let cfg = NpcConfig.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "profiles" {
+            let .Object { keys: pk, values: pv } = val else { fail npc_err("npc.profiles expects object") }
+            for j in 0u64..pk.len() { let _ = cfg.profiles.insert(pk[j].clone(), Profile.from_json(pv[j])?) }
+        } else if k == "agents" {
+            let .Object { keys: ak, values: av } = val else { fail npc_err("npc.agents expects object") }
+            for j in 0u64..ak.len() { let _ = cfg.agents.insert(ak[j].clone(), Agent.from_json(av[j])?) }
+        } else if k == "targets" {
+            let .Object { keys: tk, values: tv } = val else { fail npc_err("npc.targets expects object") }
+            for j in 0u64..tk.len() { let _ = cfg.targets.insert(tk[j].clone(), Target.from_json(tv[j])?) }
+        } else if k == "facts" {
+            let .Object { keys: fk, values: fv } = val else { fail npc_err("npc.facts expects object") }
+            for j in 0u64..fk.len() { let _ = cfg.facts.insert(fk[j].clone(), FactSpec.from_json(fv[j])?) }
+        } else if k == "ambient" {
+            cfg.ambient = json_as_f32(val, k)?
+        } else if k == "lights" {
+            let .Object { keys: lk, values: lv } = val else { fail npc_err("npc.lights expects object") }
+            for j in 0u64..lk.len() { let _ = cfg.lights.insert(lk[j].clone(), Light.from_json(lv[j])?) }
+        } else if k == "sun" {
+            match val { .Null => { cfg.sun = .None }, _ => { cfg.sun = .Some(Sun.from_json(val)?) } }
+        } else if k == "traceDepth" {
+            cfg.trace_depth = json_as_u64(val, k)?
+        } else if k == "policies" {
+            let .Object { keys: pok, values: pov } = val else { fail npc_err("npc.policies expects object") }
+            for j in 0u64..pok.len() { let _ = cfg.policies.insert(pok[j].clone(), Policy.from_json(pov[j])?) }
+        } else if k == "spots" {
+            let .Object { keys: sk, values: sv } = val else { fail npc_err("npc.spots expects object") }
+            for j in 0u64..sk.len() { let _ = cfg.spots.insert(sk[j].clone(), SpotSpec.from_json(sv[j])?) }
+        } else {
+            fail npc_err("unknown play.npc field '${k}'")
+        }
+    }
+    cfg
+}
+
+// ============================================================================
+// Strict Validation (`plugins/npc/src/runtime/config.rs`)
+// ============================================================================
+
+@deterministic
+pub fn validate_config(config: NpcConfig) fails { NpcError } {
+    let needs_profile = !config.agents.is_empty() || (config.policies.is_empty() && config.spots.is_empty())
+    if (needs_profile && config.profiles.is_empty()) || !f32_in_range(config.ambient, 0.0f32, 100000.0f32) {
+        fail npc_err("NPC config requires at least one profile when agents are present and ambient exposure 0–100000")
+    }
+    let pk = config.profiles.keys_view()
+    for i in 0u64..pk.len() { if !valid_npc_name(pk[i]) { fail npc_err("Invalid NPC identifier") } }
+    let ak = config.agents.keys_view()
+    for i in 0u64..ak.len() { if !valid_npc_name(ak[i]) { fail npc_err("Invalid NPC identifier") } }
+    let tk = config.targets.keys_view()
+    for i in 0u64..tk.len() { if !valid_npc_name(tk[i]) { fail npc_err("Invalid NPC identifier") } }
+    let fk = config.facts.keys_view()
+    for i in 0u64..fk.len() { if !valid_npc_name(fk[i]) { fail npc_err("Invalid NPC identifier") } }
+    let lk = config.lights.keys_view()
+    for i in 0u64..lk.len() { if !valid_npc_name(lk[i]) { fail npc_err("Invalid NPC identifier") } }
+    let pok = config.policies.keys_view()
+    for i in 0u64..pok.len() { if !valid_npc_name(pok[i]) { fail npc_err("Invalid NPC identifier") } }
+    let sk = config.spots.keys_view()
+    for i in 0u64..sk.len() { if !valid_npc_name(sk[i]) { fail npc_err("Invalid NPC identifier") } }
+
+    for i in 0u64..config.policies.len() {
+        if config.policies.key_at(i) is .Some(k) && config.policies.val_at_view(i) is .Some(pol) {
+            pol.validate() catch { NpcError { message } => fail npc_err("npc.policies.${k}: ${message}") }
+        }
+    }
+    for i in 0u64..config.spots.len() {
+        if config.spots.key_at(i) is .Some(k) && config.spots.val_at_view(i) is .Some(sp) {
+            sp.validate(k.to_owned())?
+        }
+    }
+    for i in 0u64..config.profiles.len() {
+        if config.profiles.key_at(i) is .Some(k) && config.profiles.val_at_view(i) is .Some(p) {
+            if !f32_in_range(p.range, 0.0f32, 100000.0f32)
+                || !f32_in_range(p.hearing, 0.0f32, 100000.0f32)
+                || !f32_in_range(p.proximity, 0.0f32, 100000.0f32)
+                || !f32_in_range(p.fov, 0.0f32, 360.0f32)
+                || !unit_valid(p.forward)
+                || !offset_valid(p.eye)
+                || !f32_in_range(p.min_exposure, 0.0f32, 100000.0f32)
+                || !f32_in_range(p.obstruction, 0.0f32, 1.0f32)
+                || !f32_in_range(p.threshold, 0.0f32, 1000000.0f32)
+                || p.sense_every == 0u32
+                || p.decide_every == 0u32
+                || p.max_signals == 0u64
+                || !valid_unique_name_list(p.targets.view_of(), MAX_AGENTS)
+                || !valid_unique_name_list(p.categories.view_of(), MAX_AGENTS)
+            {
+                fail npc_err("npc.profiles.${k}: check sense distances, directions, exposure, intervals and signal limits")
+            }
+        }
+    }
+    for i in 0u64..config.agents.len() {
+        if config.agents.key_at(i) is .Some(k) && config.agents.val_at_view(i) is .Some(a) {
+            if !config.profiles.contains(a.profile) {
+                fail npc_err("npc.agents.${k}: unknown profile ${a.profile}")
+            }
+            let bad_team = match a.team { .Some(tm) => !valid_npc_name(tm), .None => false }
+            let bad_phase = match a.phase { .Some(ph) => ph >= MAX_TICKS, .None => false }
+            if !valid_unique_name_list(a.targets.view_of(), MAX_AGENTS) || bad_team || bad_phase {
+                fail npc_err("npc.agents.${k}: invalid targets, team or phase")
+            }
+            if a.policy is .Some(pol) {
+                if !config.policies.contains(pol) {
+                    fail npc_err("npc.agents.${k}: unknown policy ${pol}")
+                }
+            }
+        }
+    }
+    for i in 0u64..config.targets.len() {
+        if config.targets.key_at(i) is .Some(k) && config.targets.val_at_view(i) is .Some(t) {
+            if !offset_valid(t.offset) || !f32_in_range(t.exposure, 0.0f32, 100000.0f32) {
+                fail npc_err("npc.targets.${k}: invalid offset or exposure")
+            }
+        }
+    }
+    for i in 0u64..config.lights.len() {
+        if config.lights.key_at(i) is .Some(k) && config.lights.val_at_view(i) is .Some(l) {
+            let has_src = l.source is .Some(_)
+            let has_org = l.origin is .Some(_)
+            let bad_src = match l.source { .Some(s) => !valid_npc_name(s), .None => false }
+            let bad_org = match l.origin { .Some(o) => !coordinate_valid(o), .None => false }
+            if has_src == has_org || bad_src || bad_org || !offset_valid(l.offset)
+                || !f32_in_range(l.radius, 0.001f32, 100000.0f32)
+                || !f32_in_range(l.intensity, 0.0f32, 100000.0f32)
+            {
+                fail npc_err("npc.lights.${k}: supply one source or origin, positive radius and intensity 0–100000")
+            }
+        }
+    }
+    if config.sun is .Some(l) {
+        if !unit_valid(l.direction)
+            || !f32_in_range(l.intensity, 0.0f32, 100000.0f32)
+            || !f32_in_range(l.distance, 0.001f32, 100000.0f32)
+        {
+            fail npc_err("npc.sun: invalid light direction, intensity or distance")
+        }
+    }
+    for i in 0u64..config.facts.len() {
+        if config.facts.key_at(i) is .Some(k) && config.facts.val_at_view(i) is .Some(f) {
+            if f.ttl is .Some(v) {
+                if v < 1u32 || v > MAX_TICKS {
+                    fail npc_err("npc.facts.${k}: ttl must be 1–${MAX_TICKS} ticks")
+                }
+            }
+        }
+    }
+}
+
+pub fn config_actor_ids(config: NpcConfig) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ak = config.agents.keys_view()
+    for i in 0u64..ak.len() { out.push(ak[i].clone()) }
+    let tk = config.targets.keys_view()
+    for i in 0u64..tk.len() { out.push(tk[i].clone()) }
+    for i in 0u64..config.profiles.len() {
+        if config.profiles.val_at_view(i) is .Some(p) {
+            for j in 0u64..p.targets.len() { out.push(p.targets[j].clone()) }
+        }
+    }
+    for i in 0u64..config.agents.len() {
+        if config.agents.val_at_view(i) is .Some(a) {
+            for j in 0u64..a.targets.len() { out.push(a.targets[j].clone()) }
+        }
+    }
+    for i in 0u64..config.lights.len() {
+        if config.lights.val_at_view(i) is .Some(l) {
+            if l.source is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+pub fn validate_project_entities(
+    config: Option<NpcConfig>,
+    entities: [NpcEntity],
+    has_levels: bool,
+    nav_profiles: [str],
+) fails { NpcError } {
+    let actors = pe_codec.SortedMap.new<bool>()
+    let ent_set = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        let _ = ent_set.insert(e.id.clone(), true)
+        if e.is_actor() { let _ = actors.insert(e.id.clone(), true) }
+    }
+    let spot_ids = pe_codec.SortedMap.new<bool>()
+    if config is .Some(cfg) {
+        for i in 0u64..cfg.spots.len() {
+            if cfg.spots.key_at(i) is .Some(sid) && cfg.spots.val_at_view(i) is .Some(spec) {
+                let _ = spot_ids.insert(sid.to_owned(), true)
+                if spec.owner is .Some(owner) {
+                    if !has_levels && !ent_set.contains(owner) {
+                        fail npc_err("npc.spots.${sid}: unknown owner entity ${owner}")
+                    }
+                }
+                if spec.nav_profile is .Some(prof) {
+                    if !nav_profiles.is_empty() && !vec_contains_str(nav_profiles, prof) {
+                        fail npc_err("npc.spots.${sid}: unknown navigation profile ${prof}")
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        if e.spot_json is .Some(raw_spot) {
+            let spot = Spot.from_json(parse_json_str(raw_spot)?)?
+            spot.validate(e.id)?
+            let sid = spot.spot_id(e.id)
+            if spot_ids.contains(sid) {
+                fail npc_err("Spot.${e.id}: duplicate spot ID ${sid}")
+            }
+            let _ = spot_ids.insert(sid.clone(), true)
+            if spot.nav_profile is .Some(prof) {
+                if !nav_profiles.is_empty() && !vec_contains_str(nav_profiles, prof) {
+                    fail npc_err("Spot.${e.id}: unknown navigation profile ${prof}")
+                }
+            }
+        }
+        if e.policy_json is .Some(raw_binding) {
+            let binding = PolicyBinding.from_json(parse_json_str(raw_binding)?)?
+            if (e.parent is .Some(_)) || !actors.contains(e.id) {
+                fail npc_err("Policy.${e.id}: requires a Driver or Body on a scene root")
+            }
+            binding.validate(e.id, config)?
+            if config is .Some(cfg) {
+                if cfg.agents.get_view(e.id) is .Some(agent) {
+                    if binding.profile is .Some(prof) {
+                        if prof != agent.profile {
+                            fail npc_err("Policy.${e.id}: profile ${prof} conflicts with play.npc.agents.${e.id}.profile (${agent.profile})")
+                        }
+                    }
+                    if binding.policy is .Some(pol) {
+                        if agent.policy is .Some(ap) {
+                            if ap != pol {
+                                fail npc_err("Policy.${e.id}: policy ${pol} conflicts with play.npc.agents.${e.id}.policy")
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_levels {
+                for j in 0u64..binding.targets.len() {
+                    let target = binding.targets[j]
+                    if !actors.contains(target) {
+                        fail npc_err("Policy.${e.id}: target ${target} needs a Driver or Body on the scene root")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn validate_project(config: NpcConfig, entities: [NpcEntity], has_levels: bool, nav_profiles: [str]) fails { NpcError } {
+    validate_config(config)?
+    let actors = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..entities.len() {
+        if entities[i].is_actor() { let _ = actors.insert(entities[i].id.clone(), true) }
+    }
+    let req = config_actor_ids(config)
+    for i in 0u64..req.len() {
+        if !actors.contains(req[i]) {
+            fail npc_err("npc: ${req[i]} needs a Driver or Body on the scene root")
+        }
+    }
+    validate_project_entities(.Some(config.clone_config()), entities, has_levels, nav_profiles)?
+}
+
+// ============================================================================
+// Compiled Execution Plan (`NpcPlan`, `Assignment`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Assignment {
+    pub id: str
+    /// Sorted indices into `NpcPlan.watched`.
+    pub targets: Vec<u32>
+    pub phase: u32
+}
+
+pub fn Assignment.clone_assignment(a: Assignment) -> Assignment {
+    let ts = Vec.with_capacity<u32>(a.targets.len())
+    for i in 0u64..a.targets.len() { ts.push(a.targets[i]) }
+    Assignment { id: a.id.clone(), targets: move ts, phase: a.phase }
+}
+
+pub struct NpcPlan {
+    pub world: str
+    pub sight: Option<NpcAtmosphere>
+    pub weather: NpcWeather
+    pub config: NpcConfig
+    pub groups: pe_codec.SortedMap<Vec<Assignment>>
+    pub watched: Vec<str>
+    pub policies: pe_codec.SortedMap<BoundPolicy>
+    pub spots: pe_codec.SortedMap<CompiledSpot>
+}
+
+pub fn NpcPlan.clone_plan(p: NpcPlan) -> NpcPlan {
+    let sight: Option<NpcAtmosphere> = match p.sight { .Some(a) => .Some(a.clone_atmo()), .None => .None }
+    let groups = pe_codec.SortedMap.with_capacity<Vec<Assignment>>(p.groups.len())
+    for i in 0u64..p.groups.len() {
+        if p.groups.key_at(i) is .Some(k) && p.groups.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<Assignment>(v.len())
+            for j in 0u64..v.len() { copy.push(v[j].clone_assignment()) }
+            let _ = groups.insert(k.to_owned(), move copy)
+        }
+    }
+    let policies = pe_codec.SortedMap.with_capacity<BoundPolicy>(p.policies.len())
+    for i in 0u64..p.policies.len() {
+        if p.policies.key_at(i) is .Some(k) && p.policies.val_at_view(i) is .Some(v) {
+            let _ = policies.insert(k.to_owned(), v.clone_bp())
+        }
+    }
+    let spots = pe_codec.SortedMap.with_capacity<CompiledSpot>(p.spots.len())
+    for i in 0u64..p.spots.len() {
+        if p.spots.key_at(i) is .Some(k) && p.spots.val_at_view(i) is .Some(v) {
+            let _ = spots.insert(k.to_owned(), v.clone_cs())
+        }
+    }
+    NpcPlan {
+        world: p.world.clone(), sight: move sight, weather: p.weather, config: p.config.clone_config(),
+        groups: move groups, watched: clone_str_vec(p.watched.view_of()), policies: move policies, spots: move spots,
+    }
+}
+
+@deterministic
+pub fn stagger_phase_hash(id: str) -> u32 {
+    let bytes: [u8] = id
+    let digest = pe_codec.digest_bytes(bytes)
+    digest[0u64].to_u32()
+        | (digest[1u64].to_u32() << 8u32)
+        | (digest[2u64].to_u32() << 16u32)
+        | (digest[3u64].to_u32() << 24u32)
+}
+
+priv fn binary_search_str(xs: [str], needle: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(xs[mid], needle) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn sort_u32_vec(mut xs: Vec<u32>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn NpcPlan.compile(
+    world: str,
+    authored: Option<NpcConfig>,
+    entities: [NpcEntity],
+    atmosphere: Option<NpcAtmosphere>,
+    weather: NpcWeather,
+) -> Option<NpcPlan> {
+    let has_entity_npc = for i in 0u64..entities.len() {
+        if (entities[i].policy_json is .Some(_)) || (entities[i].spot_json is .Some(_)) {
+            break true
+        }
+    } else { false }
+    if (authored is .None) && !has_entity_npc { return .None }
+    let config = match authored {
+        .Some(c) => c.clone_config()
+        .None => NpcConfig.default()
+    }
+    let spots = compile_spots(entities, config)
+    let bound_policies = pe_codec.SortedMap.new<BoundPolicy>()
+    for i in 0u64..config.agents.len() {
+        if config.agents.key_at(i) is .Some(id) && config.agents.val_at_view(i) is .Some(agent) {
+            if agent.policy is .Some(pol_name) {
+                if config.policies.get_view(pol_name) is .Some(pol) {
+                    let _ = bound_policies.insert(id.to_owned(), BoundPolicy {
+                        name: pol_name.clone()
+                        entry: pol.entry.clone()
+                        policy: pol.clone_policy()
+                        enabled: true
+                    })
+                }
+            }
+        }
+    }
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        let .Some(raw_b) = e.policy_json else { continue }
+        let val = parse_json_str(raw_b) catch { NpcError { .. } => continue }
+        let binding = PolicyBinding.from_json(val) catch { NpcError { .. } => continue }
+        let resolved: Option<(str, Policy)> = if binding.inline is .Some(inl) {
+            .Some(("<inline>", inl.clone_policy()))
+        } else if binding.policy is .Some(pname) {
+            match config.policies.get_view(pname) {
+                .Some(pol) => .Some((pname.clone(), pol.clone_policy()))
+                .None => .None
+            }
+        } else {
+            match config.agents.get_view(e.id) {
+                .Some(ag) => match ag.policy {
+                    .Some(pname) => match config.policies.get_view(pname) {
+                        .Some(pol) => .Some((pname.clone(), pol.clone_policy()))
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        if config.agents.get_view(e.id) is .Some(existing) {
+            let ag = existing.clone_agent()
+            if ag.targets.is_empty() && !binding.targets.is_empty() {
+                ag.targets = clone_str_vec(binding.targets.view_of())
+            }
+            if (ag.team is .None) && (binding.team is .Some(tm)) { ag.team = .Some(tm.clone()) }
+            if (ag.phase is .None) && (binding.phase is .Some(ph)) { ag.phase = .Some(ph) }
+            if (ag.policy is .None) && (binding.policy is .Some(pl)) { ag.policy = .Some(pl.clone()) }
+            let _ = config.agents.insert(e.id.clone(), move ag)
+        } else {
+            let prof_name = match binding.profile {
+                .Some(pr) => pr.clone()
+                .None => {
+                    if !config.profiles.contains("default") {
+                        let _ = config.profiles.insert("default", Profile.default())
+                    }
+                    "default"
+                }
+            }
+            let _ = config.agents.insert(e.id.clone(), Agent {
+                profile: prof_name
+                targets: clone_str_vec(binding.targets.view_of())
+                team: match binding.team { .Some(s) => .Some(s.clone()), .None => .None }
+                phase: binding.phase
+                policy: match binding.policy { .Some(s) => .Some(s.clone()), .None => .None }
+            })
+        }
+        if resolved is .Some((pol_name, pol)) {
+            let entry = match binding.entry {
+                .Some(en) => if pol.modes.contains(en) { en.clone() } else { pol.entry.clone() }
+                .None => pol.entry.clone()
+            }
+            let _ = bound_policies.insert(e.id.clone(), BoundPolicy {
+                name: pol_name
+                entry
+                policy: move pol
+                enabled: binding.enabled
+            })
+        }
+    }
+
+    // Collect `watched` (sorted unique target IDs) and per-profile `groups`
+    let everybody = config.targets.keys_cloned()
+    let watched_map = pe_codec.SortedMap.new<bool>()
+    let agent_target_lists = pe_codec.SortedMap.new<Vec<str>>()
+    for i in 0u64..config.agents.len() {
+        if config.agents.key_at(i) is .Some(id) && config.agents.val_at_view(i) is .Some(a) {
+            let .Some(profile) = config.profiles.get_view(a.profile) else { continue }
+            let chosen = if !a.targets.is_empty() {
+                clone_str_vec(a.targets.view_of())
+            } else if !profile.targets.is_empty() {
+                clone_str_vec(profile.targets.view_of())
+            } else {
+                clone_str_vec(everybody.view_of())
+            }
+            for j in 0u64..chosen.len() { let _ = watched_map.insert(chosen[j].clone(), true) }
+            let _ = agent_target_lists.insert(id.to_owned(), move chosen)
+        }
+    }
+    let watched = watched_map.keys_cloned()
+    let groups = pe_codec.SortedMap.new<Vec<Assignment>>()
+    for i in 0u64..config.agents.len() {
+        if config.agents.key_at(i) is .Some(id) && config.agents.val_at_view(i) is .Some(a) {
+            let .Some(profile) = config.profiles.get_view(a.profile) else { continue }
+            let places = Vec.new<u32>()
+            if agent_target_lists.get_view(id.to_owned()) is .Some(tlist) {
+                for j in 0u64..tlist.len() {
+                    if binary_search_str(watched.view_of(), tlist[j]) is .Some(idx) {
+                        places.push(idx.to_u32())
+                    }
+                }
+            }
+            sort_u32_vec(mut places)
+            let phase = match a.phase {
+                .Some(ph) => ph
+                .None => if profile.stagger { stagger_phase_hash(id.to_owned()) } else { 0u32 }
+            }
+            let assign = Assignment { id: id.to_owned(), targets: move places, phase }
+            let grp = match groups.remove(a.profile) {
+                .Some(existing) => existing
+                .None => Vec.new<Assignment>()
+            }
+            grp.push(move assign)
+            let _ = groups.insert(a.profile.clone(), move grp)
+        }
+    }
+
+    let sight: Option<NpcAtmosphere> = match atmosphere {
+        .Some(atmo) => if atmo.sight { .Some(atmo.clone_atmo()) } else { .None }
+        .None => .None
+    }
+    .Some(NpcPlan {
+        world: world.clone()
+        sight: move sight
+        weather
+        config: move config
+        groups: move groups
+        watched: move watched
+        policies: move bound_policies
+        spots: move spots
+    })
+}
+
+pub fn NpcPlan.check_actors(plan: NpcPlan, scene: NpcScene) fails { NpcError } {
+    let spots_only = plan.config.profiles.is_empty()
+        && plan.config.agents.is_empty()
+        && plan.config.policies.is_empty()
+        && plan.config.spots.is_empty()
+        && !plan.spots.is_empty()
+    if !spots_only {
+        validate_config(plan.config)?
+    }
+    let ids = config_actor_ids(plan.config)
+    for i in 0u64..ids.len() {
+        if !scene.has_levels && !scene.poses.contains(ids[i]) {
+            fail npc_err("npc: ${ids[i]} needs an actor with Driver or Body")
+        }
+    }
+}

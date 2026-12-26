@@ -1,0 +1,199 @@
+/// Pure-Blood linear-memory session harness uniting `AtmosphereSimPlugin`, `AtmosphereRenderPlugin`,
+/// `AtmosphereAuthorPlugin`, `SkySolver`, and `pe-gpu-abi` for freestanding `wasm32-unknown-unknown`
+/// execution via `web/player.mjs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_atmosphere
+
+pub struct AtmosphereWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: AtmosphereState
+    pub render_inst: Option<AtmosphereRenderInst>
+    pub tick: u32
+}
+
+/// Runs a deterministic 20-tick harbour + strike simulation and writes the 64-byte lowercase
+/// hex BLAKE3 digest of `PluginState.snapshot()` into `out_hex`, returning `64` on success.
+pub fn run_atmosphere_sim_digest(preset_idx: u32, ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let preset_name = if preset_idx == 0u32 { "harbour" } else { "mountain" }
+    let cfg = AtmosphereConfig.default()
+    cfg.preset = .Some(preset_name.clone())
+    cfg.strikes.push(StrikeConfig {
+        id: 42u32, start_tick: 5u32, point: [12.0f32, 0.0f32, -8.0f32],
+        height: 80.0f32, intensity: 1.0f32, attack: 2u32, decay: 8u32,
+        seed: 9u32, listener: [0.0f32, 0.0f32, 0.0f32], speed: 343.0f32,
+        cue: 1u32, light_lumens: 120_000.0f32, light_radius: 40.0f32,
+    })
+    let proj = AtmosphereProjectView.default()
+    let state = AtmosphereState.from_project(proj, cfg) catch { AtmosphereError { .. } => return 0u32 }
+    let poses = PoseTable.new()
+    let w = Weather.default()
+    for t in 1u32..=ticks {
+        state.step_tick(t, w, poses)
+    }
+    let hex: str = pe_plugin.PluginState.digest(state)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Runs deterministic physical sky ephemeris + transmittance + multi-scattering LUT + SH `sky_diffuse`
+/// and writes the 64-byte lowercase hex BLAKE3 digest into `out_hex`, returning `64` on success.
+pub fn run_atmosphere_sky_digest(mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let env = SkyEnvironment {
+        has_authored_sky: false
+        day_cycle: 1.0f32
+        drawn_light: false
+        optics: .Some(Optics.default())
+        clouds: .Some(Clouds.default())
+    }
+    let w = Weather.default()
+    w.clouds = 0.65f32
+    w.rain = 0.25f32
+    w.fog = 0.15f32
+    let solver = SkySolver.new(.Compact)
+    let ill = solver.illuminate(env, w, pe_math.Vec3.new(0.0f32, 120.0f32, 0.0f32), 18.5f32, false)
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_f32_le(ill.solar.x); h.update_f32_le(ill.solar.y); h.update_f32_le(ill.solar.z); h.update_f32_le(ill.solar.w)
+    h.update_f32_le(ill.lunar.x); h.update_f32_le(ill.lunar.y); h.update_f32_le(ill.lunar.z); h.update_f32_le(ill.lunar.w)
+    h.update_f32_le(ill.direct.x); h.update_f32_le(ill.direct.y); h.update_f32_le(ill.direct.z); h.update_f32_le(ill.direct.w)
+    h.update_f32_le(ill.zenith.x); h.update_f32_le(ill.zenith.y); h.update_f32_le(ill.zenith.z); h.update_f32_le(ill.zenith.w)
+    h.update_f32_le(ill.horizon.x); h.update_f32_le(ill.horizon.y); h.update_f32_le(ill.horizon.z); h.update_f32_le(ill.horizon.w)
+    for i in 0u64..9u64 {
+        let b = ill.sky_diffuse[i]
+        h.update_f32_le(b.x); h.update_f32_le(b.y); h.update_f32_le(b.z); h.update_f32_le(b.w)
+    }
+    let hex = h.finish_hex()
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Opens a live atmosphere Wasm session initialized with the `harbour` preset + lightning strike.
+pub fn atmosphere_session_open(width: u32, height: u32) -> u64 {
+    let cfg = AtmosphereConfig.default()
+    cfg.preset = .Some("harbour")
+    cfg.sky_clouds = .Some(Clouds.default())
+    cfg.strikes.push(StrikeConfig {
+        id: 77u32, start_tick: 1u32, point: [4.0f32, 0.0f32, -18.0f32],
+        height: 80.0f32, intensity: 0.93f32, attack: 1u32, decay: 16u32,
+        seed: 9u32, listener: [0.0f32, 2.0f32, 0.0f32], speed: 343.0f32,
+        cue: 1u32, light_lumens: 90_000.0f32, light_radius: 36.0f32,
+    })
+    let proj = AtmosphereProjectView.default()
+    proj.baseline_weather.clouds = 0.72f32
+    let sim = AtmosphereState.from_project(proj, cfg) catch { AtmosphereError { .. } => AtmosphereState.default() }
+    std.hot.box_new<AtmosphereWasmSession>(AtmosphereWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: move sim
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn atmosphere_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<AtmosphereWasmSession>(handle)
+}
+
+/// Steps `AtmosphereSimPlugin` + `AtmosphereRenderPlugin` (all 3 render stages + cloud passes)
+/// for one frame, writing the 12-word `pe_gpu_abi.FrameHeader`.
+pub fn atmosphere_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<AtmosphereWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AtmosphereWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    let sim_plugin = AtmosphereSimPlugin {}
+    let render_plugin = AtmosphereRenderPlugin {}
+
+    s.tick += 1u32
+    let tctx = pe_plugin.SimTickCtx {
+        tick: s.tick
+        dt: dt_sec
+        seed: 73u32
+        origin: pe_math.Vec3.from_array(s.sim.frame)
+    }
+    if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+    if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(render_plugin, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 12.0f32, 24.0f32),
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.8f32, 0.35f32).normalize(),
+        sun_strength: 1.0f32,
+        weather: pe_math.Vec4.new(s.sim.baseline_weather.wind, s.sim.baseline_weather.clouds, s.sim.baseline_weather.rain, 0.0f32),
+        storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: true, offline: false,
+        origin: pe_math.Vec3.from_array(s.sim.frame),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: frame.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<AtmosphereRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(render_plugin, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let e1 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .PreCompute, mut enc, pass_ctx)).is_ok()
+        let e2 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .SkyAndAtmosphere, mut enc, pass_ctx)).is_ok()
+        let e3 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .Translucent, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) { let _ = s.device.complete_fence(fence) }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && e1 && e2 && e3) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+pub fn atmosphere_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<AtmosphereWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AtmosphereWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn atmosphere_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<AtmosphereWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AtmosphereWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}
+
+/// Writes the 64-byte lowercase hex BLAKE3 digest of the live session's `AtmosphereState` snapshot.
+pub fn atmosphere_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<AtmosphereWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AtmosphereWasmSession>(handle, move s) }
+    let hex: str = pe_plugin.PluginState.digest(s.sim)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}

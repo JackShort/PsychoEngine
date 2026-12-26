@@ -1,0 +1,629 @@
+/// Pure-Blood linear-memory parity entrypoints & canonical benchmark scenarios for `pe-animation`.
+///
+/// Zero `@export`, zero FFI, zero `std.Unsafe`, Wasm32-clean (`caps: []`).
+/// Invoked by native unit tests (`animation_tests.blood`), native `--release --fp-strict` parity runner,
+/// and the freestanding `wasm32-unknown-unknown` verification harness.
+namespace pe_animation
+
+priv fn write_hex_str(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    let n = if hb.len() < out_hex.len() { hb.len() } else { out_hex.len() }
+    for i in 0u64..n { out_hex[i] = hb[i] }
+    n.to_u32()
+}
+
+priv fn write_hex_digest(d: [u8; 32], mut out_hex: [u8]) -> u32 {
+    write_hex_str(std.enc.hex_32(d), mut out_hex)
+}
+
+/// Canonical 10-joint biped rig matching Rust `tests::test_rig_component()` bit-for-bit.
+@deterministic
+pub fn make_canonical_rig() -> RigComponent {
+    let bind = Vec.filled<[f32; 4]>(10u64, ZERO_V4)
+    bind[0u64] = [0.0f32, 0.90f32, 0.0f32, 0.0f32]
+    bind[1u64] = [0.0f32, 1.10f32, 0.0f32, 1.0f32]
+    bind[2u64] = [0.14f32, 0.86f32, 0.0f32, 1.0f32]
+    bind[3u64] = [0.14f32, 0.48f32, 0.03f32, 3.0f32]
+    bind[4u64] = [0.14f32, 0.13f32, 0.0f32, 4.0f32]
+    bind[5u64] = [0.30f32, 1.35f32, 0.0f32, 2.0f32]
+    bind[6u64] = [0.36f32, 1.10f32, 0.02f32, 6.0f32]
+    bind[7u64] = [0.40f32, 0.86f32, 0.05f32, 7.0f32]
+    bind[8u64] = [0.40f32, 0.80f32, 0.08f32, 8.0f32]
+    bind[9u64] = [0.0f32, 0.85f32, -0.25f32, 1.0f32]
+
+    let frame = Vec.filled<[f32; 4]>(10u64, IDENTITY)
+    let axis = Vec.filled<[f32; 4]>(10u64, [0.0f32, 1.0f32, 0.0f32, 0.025f32])
+    axis[8u64] = [1.0f32, 0.0f32, 0.0f32, 0.01f32]
+    let limits = Vec.filled<[f32; 4]>(10u64, [0.0f32, 0.0f32, -1.0f32, 0.62f32])
+    limits[3u64] = [0.12f32, 0.72f32, -1.0f32, 0.62f32]
+    limits[2u64] = [0.0f32, 0.0f32, -0.5f32, 0.62f32]
+    limits[6u64] = [0.10f32, 0.50f32, -1.0f32, 0.62f32]
+    limits[5u64] = [0.0f32, 0.0f32, -0.8f32, 0.62f32]
+    limits[9u64] = [0.0f32, 0.0f32, 0.5f32, 0.62f32]
+
+    let chains = Vec.with_capacity<[f32; 4]>(2u64)
+    chains.push([2.0f32, 3.0f32, 4.0f32, 1.0f32])
+    chains.push([5.0f32, 6.0f32, 7.0f32, 2.0f32])
+    let poles = Vec.with_capacity<[f32; 4]>(2u64)
+    poles.push([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    poles.push([0.4f32, -0.85f32, -0.4f32, 0.0f32])
+    let tips = Vec.with_capacity<[f32; 4]>(2u64)
+    tips.push([0.0f32, -0.13f32, 0.07f32, 0.02f32])
+    tips.push([0.0f32, -0.04f32, 0.03f32, 0.02f32])
+    let digits = Vec.with_capacity<[f32; 4]>(1u64)
+    digits.push([9.0f32, 1.0f32, 0.0f32, 1.2f32])
+    let springs = Vec.filled<[f32; 4]>(8u64, ZERO_V4)
+    springs[0u64] = [10.0f32, 65.0f32, 6.5f32, 0.35f32]
+    let colliders = Vec.filled<[f32; 4]>(8u64, ZERO_V4)
+    colliders[0u64] = [1.0f32, 0.16f32, 0.0f32, 0.0f32]
+    let mirror = Vec.with_capacity<u32>(10u64)
+    for i in 0u64..10u64 { mirror.push(i.to_u32()) }
+
+    RigComponent {
+        version: 1u32, joints: 10u32, count: 2u32, spine: 1u32,
+        bind: move bind, frame: move frame, limits: move limits,
+        chains: move chains, tips: move tips, digits: move digits,
+        poles: move poles, springs: move springs, colliders: move colliders,
+        axis: move axis, mirror: move mirror, control: [0.18f32, 0.31f32, 0.25f32, 0.84f32],
+    }
+}
+
+/// Canonical legacy MotionBank matching Rust `tests::test_motion_bank()`.
+@deterministic
+pub fn make_canonical_motion_bank() -> MotionBankComponent {
+    let first = Vec.filled<[f32; 4]>(256u64, ZERO_V4)
+    for s in 0u64..2u64 {
+        let base = s * 8u64
+        first[base] = [0.0f32, s.to_f32() * 0.5f32, 1.0f32, 3.0f32]
+        first[base + 2u64] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        first[base + 3u64] = [0.15f32, 0.0f32, 0.0f32, 0.0f32]
+        first[base + 4u64] = [-0.15f32, 0.0f32, 0.0f32, 0.0f32]
+        first[base + 6u64] = [0.35f32, 0.9f32, 0.1f32, 0.0f32]
+        first[base + 7u64] = [-0.35f32, 0.9f32, 0.1f32, 0.0f32]
+    }
+    for s in 0u64..4u64 {
+        let base = (2u64 + s) * 8u64
+        let speed = 1.5f32
+        first[base] = [1.0f32, s.to_f32() * 0.25f32, 1.0f32, if s % 2u64 == 0u64 { 1.0f32 } else { 2.0f32 }]
+        first[base + 1u64] = [0.0f32, 0.2f32 * speed, 0.0f32, 0.4f32 * speed]
+        first[base + 2u64] = [0.0f32, 0.7f32 * speed, 0.0f32, 1.0f32]
+        first[base + 3u64] = [0.15f32, 0.05f32 * (s % 2u64).to_f32(), 0.2f32, 0.2f32]
+        first[base + 4u64] = [-0.15f32, 0.05f32 * ((s + 1u64) % 2u64).to_f32(), -0.2f32, speed]
+        first[base + 6u64] = [0.35f32, 0.95f32, 0.25f32, 0.0f32]
+        first[base + 7u64] = [-0.35f32, 0.95f32, -0.25f32, 0.0f32]
+    }
+    MotionBankComponent { count: 6u32, first: move first, middle: Vec.new<[f32; 4]>(), last: Vec.new<[f32; 4]>() }
+}
+
+/// Canonical 2-page locomotion library matching Rust `tests::test_paged_library()`.
+@deterministic
+pub fn insert_canonical_paged_library(mut state: AnimationState, lib_id: str) {
+    let page_idle = Vec.filled<[f32; 4]>(256u64, ZERO_V4)
+    let page_walk = Vec.filled<[f32; 4]>(256u64, ZERO_V4)
+    for i in 0u64..8u64 {
+        let t = i.to_f32() / 8.0f32
+        let b = i * 16u64
+        page_idle[b] = [t, 1.0f32, 3.0f32, 0.0f32]
+        page_idle[b + 1u64] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        page_idle[b + 3u64] = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+        page_idle[b + 4u64] = [0.15f32, 0.0f32, 0.0f32, 0.0f32]
+        page_idle[b + 5u64] = [-0.15f32, 0.0f32, 0.0f32, 0.0f32]
+        let speed = 1.4f32
+        let contact = if i < 4u64 { 1.0f32 } else { 2.0f32 }
+        page_walk[b] = [t, 1.0f32, contact, (1.0f32 - t) * speed]
+        page_walk[b + 1u64] = [0.0f32, speed, 0.0f32, 1.0f32]
+        page_walk[b + 2u64] = [0.0f32, 0.2f32 * speed, 0.0f32, 0.4f32 * speed]
+        page_walk[b + 3u64] = [0.0f32, 0.7f32 * speed, 1.0f32, 0.0f32]
+        page_walk[b + 4u64] = [0.15f32, 0.08f32 * (i % 2u64).to_f32(), 0.2f32, 0.0f32]
+        page_walk[b + 5u64] = [-0.15f32, 0.08f32 * ((i + 1u64) % 2u64).to_f32(), -0.2f32, 0.0f32]
+    }
+    let pages = Vec.with_capacity<Option<str>>(2u64)
+    pages.push(.Some("libPage0"))
+    pages.push(.Some("libPage1"))
+    let tags = Vec.with_capacity<[f32; 4]>(2u64)
+    tags.push([1.0f32, 1.0f32, 1.0f32, (4096u32 | 3u32).to_f32()])
+    tags.push([2.0f32, 1.0f32, 2.0f32, (4096u32 | 3u32).to_f32()])
+    let format = Vec.with_capacity<[f32; 4]>(2u64)
+    format.push([8.0f32, 0.0f32, 8.0f32, 8.0f32])
+    format.push([8.0f32, 0.0f32, 8.0f32, 8.0f32])
+    let centroid = Vec.with_capacity<[f32; 4]>(2u64)
+    centroid.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    centroid.push([0.0f32, 1.4f32, 0.0f32, 1.0f32])
+    let span = Vec.with_capacity<[f32; 4]>(2u64)
+    span.push([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    span.push([0.0f32, 1.4f32, 1.0f32, 1.0f32])
+    let common = Vec.with_capacity<u32>(2u64)
+    common.push(3u32)
+    common.push(0u32)
+    let lib = LibraryComponent {
+        count: 2u32, points: 2u32, pages: move pages, tags: move tags, format: move format,
+        centroid: move centroid, span: move span, fallback: 1u32, normalization: [0.26f32, 2.8f32, 0.7f32, 0.65f32],
+    }
+    let _ = state.libraries.insert(lib_id.clone(), move lib)
+    let _ = state.contact_indices.insert(lib_id.clone(), ContactIndexComponent { common: move common })
+    let _ = state.motion_pages.insert("libPage0", MotionPageComponent { samples: move page_idle })
+    let _ = state.motion_pages.insert("libPage1", MotionPageComponent { samples: move page_walk })
+}
+
+/// Step one full 60 Hz simulation tick matching Rust `SimHarness::step_one()`.
+@deterministic
+pub fn step_anim_harness_one(
+    mut state: AnimationState,
+    mut tick: u32,
+    seed: u32,
+    terrain: AnimTerrain,
+    mut physics: AnimPhysics,
+    mut poses: pe_codec.SortedMap<AnimPresentation>,
+) fails { AnimError } {
+    tick += 1u32
+    let dt = 1.0f32 / HZ.to_f32()
+    state.pre_physics_world(tick, dt, seed, mut physics, poses)?
+    physics.step(terrain, dt)
+    state.animation_world(tick, dt, seed, physics, terrain, mut poses)?
+    state.post_physics_world(tick, seed, physics, terrain, poses)?
+}
+
+/// Seed initial bind-pose world matrices from presentation map.
+@deterministic
+pub fn seed_bind_poses_from_presentations(
+    mut state: AnimationState,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) {
+    let authored = pe_codec.SortedMap.with_capacity<ActorPose>(poses.len())
+    for i in 0u64..poses.len() {
+        if poses.key_at(i) is .Some(k) && poses.val_at_view(i) is .Some(p) {
+            let _ = authored.insert(k.to_owned(), ActorPose {
+                translation: pe_math.Vec3.from_array(p.translation),
+                rotation: pe_math.Quat.from_array(p.rotation),
+                scale: pe_math.Vec3.from_array(p.scale),
+            })
+        }
+    }
+    state.seed_bind_poses(authored)
+}
+
+/// Parity scenario 1: `speech_articulate` exact IEEE-754 bits at t=0.15 and t=0.44.
+/// Writes 10 `u32` IEEE-754 bits/counts into `out_bits` and 64-byte BLAKE3 hex into `out_hex`.
+@deterministic
+pub fn run_anim_speech_parity(mut out_hex: [u8], mut out_bits: [u32]) -> u32 {
+    let cues: [[f32; 4]; 8] = [
+        [0.10f32, 0.12f32, 1.0f32, 1.0f32],
+        [0.25f32, 0.14f32, 3.0f32, 0.85f32],
+        [0.42f32, 0.10f32, 6.0f32, 1.0f32],
+        ZERO_V4, ZERO_V4, ZERO_V4, ZERO_V4, ZERO_V4,
+    ]
+    let (m1, act1, _v1) = speech_articulate(0.15f32, cues)
+    let (m2, act2, _v2) = speech_articulate(0.44f32, cues)
+    let bits: [u32; 10] = [
+        std.f32.to_bits(canon_f32(m1[0u64])),
+        std.f32.to_bits(canon_f32(m1[1u64])),
+        std.f32.to_bits(canon_f32(m1[2u64])),
+        std.f32.to_bits(canon_f32(m1[3u64])),
+        act1,
+        std.f32.to_bits(canon_f32(m2[0u64])),
+        std.f32.to_bits(canon_f32(m2[1u64])),
+        std.f32.to_bits(canon_f32(m2[2u64])),
+        std.f32.to_bits(canon_f32(m2[3u64])),
+        act2,
+    ]
+    let w = BinWriter.new()
+    for i in 0u64..10u64 {
+        w.u32(bits[i])
+        if i < out_bits.len() { out_bits[i] = bits[i] }
+    }
+    let digest = std.hash.blake3(w.into_vec().view_of())
+    write_hex_digest(digest, mut out_hex)
+}
+
+/// Parity scenario 2: Rig + Posture 2-bone IK + foot planting + digits + spring + PoseProvider
+/// + `SkinningJointGpu` std430 + `@world_coord shift_frame` + `PEAN` v1 snapshot/restore.
+/// Writes 20 `u32` metrics/bits into `out_bits` and the `PEAN` v1 BLAKE3 hex into `out_hex`.
+@deterministic
+pub fn run_anim_ik_parity(mut out_hex: [u8], mut out_bits: [u32]) -> u32 {
+    let cfg = AnimationConfig.default()
+    cfg.write_presentation = true
+    let state = AnimationState.with_config(1978u32, move cfg) catch { AnimError { .. } => return 0u32 }
+    let _ = state.rigs.insert("bipedRig", make_canonical_rig())
+    let posture = PostureComponent.default()
+    posture.rig = .Some("bipedRig")
+    posture.plant_mask = 1u32
+    let _ = state.postures.insert("hero", move posture)
+
+    let physics = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("hero", AnimPresentation.at([2.0f32, 0.0f32, 3.0f32]))
+    let terrain = AnimTerrain.flat(0.0f32)
+    seed_bind_poses_from_presentations(mut state, poses)
+
+    let tick: u32 = 0u32
+    let _ = state.script_command(
+        "reach",
+        "{\"actor\":\"hero\",\"id\":7,\"slot\":1,\"space\":1,\"point\":[0.38,1.15,0.25],\"orientation\":[0,0,0,1],\"weight\":1.0,\"tolerance\":0.03,\"fadeTicks\":2,\"releaseTicks\":3}",
+        tick, physics, poses,
+    ) catch { AnimError { .. } => return 0u32 }
+    let _ = state.script_command(
+        "grip",
+        "{\"actor\":\"hero\",\"id\":7,\"name\":1,\"fingers\":[0.9,0.8,0.7,0.6],\"thumb\":0.85}",
+        tick, physics, poses,
+    ) catch { AnimError { .. } => return 0u32 }
+
+    for _ in 0u64..8u64 {
+        step_anim_harness_one(mut state, mut tick, 1978u32, terrain, mut physics, mut poses) catch { AnimError { .. } => return 0u32 }
+    }
+
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let digest = pe_plugin.PluginState.digest(state)
+
+    // Verify restore roundtrip
+    let restored = AnimationState.default()
+    if (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_err() { return 0u32 }
+    let snap2 = pe_plugin.PluginState.snapshot(restored)
+    if snap2.len() != snap.len() { return 0u32 }
+
+    // GPU skinning palette (zero-unsafe @pod @gpu_layout(std430))
+    let skin_bytes_len: u32 = if state.pose_cache.get_view("hero") is .Some(cache) {
+        let inv_bind = Vec.filled<pe_math.Mat4>(cache.current.len(), pe_math.Mat4.identity())
+        let pal = build_skinning_palette(cache.current.view_of(), inv_bind.view_of())
+        std.pod.vec_as_bytes(pal).len().to_u32()
+    } else { 0u32 }
+
+    // Extract PoseProvider matrices
+    let m0 = pe_plugin.PoseProvider.joint_world_matrix(state, "hero", 0u32) ?? pe_math.Mat4.identity()
+    let m4 = pe_plugin.PoseProvider.joint_world_matrix(state, "hero", 4u32) ?? pe_math.Mat4.identity()
+    let m7 = pe_plugin.PoseProvider.joint_world_matrix(state, "hero", 7u32) ?? pe_math.Mat4.identity()
+    let m9 = pe_plugin.PoseProvider.joint_world_matrix(state, "hero", 9u32) ?? pe_math.Mat4.identity()
+
+    let j8_rot = if state.postures.get_view("hero") is .Some(p) && p.orientation.len() > 8u64 {
+        p.orientation[8u64]
+    } else { IDENTITY }
+    let c1_err = if state.body_room.actors.get_view("hero") is .Some(b) && b.goals.len() > 1u64 {
+        b.goals[1u64].error
+    } else { 999.0f32 }
+
+    // Check @world_coord floating-origin shift_frame invariance
+    let delta: [f32; 3] = [128.0f32, 0.0f32, -64.0f32]
+    restored.shift(delta)
+    let m7_shifted = pe_plugin.PoseProvider.joint_world_matrix(restored, "hero", 7u32) ?? pe_math.Mat4.identity()
+    let shift_err = pe_math.f32_max(
+        std.f32.abs((m7_shifted.w_axis.x - delta[0u64]) - m7.w_axis.x),
+        pe_math.f32_max(
+            std.f32.abs((m7_shifted.w_axis.y - delta[1u64]) - m7.w_axis.y),
+            std.f32.abs((m7_shifted.w_axis.z - delta[2u64]) - m7.w_axis.z),
+        ),
+    )
+
+    let bits: [u32; 20] = [
+        std.f32.to_bits(canon_f32(m0.w_axis.x)),
+        std.f32.to_bits(canon_f32(m0.w_axis.y)),
+        std.f32.to_bits(canon_f32(m0.w_axis.z)),
+        std.f32.to_bits(canon_f32(m4.w_axis.x)),
+        std.f32.to_bits(canon_f32(m4.w_axis.y)),
+        std.f32.to_bits(canon_f32(m4.w_axis.z)),
+        std.f32.to_bits(canon_f32(m7.w_axis.x)),
+        std.f32.to_bits(canon_f32(m7.w_axis.y)),
+        std.f32.to_bits(canon_f32(m7.w_axis.z)),
+        std.f32.to_bits(canon_f32(j8_rot[0u64])),
+        std.f32.to_bits(canon_f32(j8_rot[1u64])),
+        std.f32.to_bits(canon_f32(j8_rot[2u64])),
+        std.f32.to_bits(canon_f32(j8_rot[3u64])),
+        std.f32.to_bits(canon_f32(m9.w_axis.x)),
+        std.f32.to_bits(canon_f32(m9.w_axis.y)),
+        std.f32.to_bits(canon_f32(m9.w_axis.z)),
+        std.f32.to_bits(canon_f32(c1_err)),
+        snap.len().to_u32(),
+        std.f32.to_bits(canon_f32(shift_err)),
+        skin_bytes_len,
+    ]
+    for i in 0u64..20u64 {
+        if i < out_bits.len() { out_bits[i] = bits[i] }
+    }
+    write_hex_str(digest, mut out_hex)
+}
+
+/// Parity scenario 3: Paged motion matching + ContactIndex + Follower + Warp.
+/// Writes 8 `u32` metrics into `out_bits` and `PEAN` v1 BLAKE3 hex into `out_hex`.
+@deterministic
+pub fn run_anim_matcher_parity(mut out_hex: [u8], mut out_bits: [u32]) -> u32 {
+    let state = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => return 0u32 }
+    insert_canonical_paged_library(mut state, "locoLib")
+
+    let mover = MoverComponent.default()
+    mover.library = .Some("locoLib")
+    mover.input = [
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        ZERO_V4, ZERO_V4,
+        [1.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 4.0f32, 0.18f32, 0.0f32],
+        ZERO_V4,
+    ]
+    let warp = WarpComponent.default()
+    warp.point = [0.0f32, 0.0f32, 2.0f32]
+    warp.heading = [0.0f32, 1.0f32]
+    warp.window = [1.0f32, 20.0f32, 1.4f32, 1.0f32]
+    warp.bounds = [4.0f32, 4.0f32, 1.5f32, 0.05f32]
+    let _ = state.movers.insert("leader", move mover)
+    let _ = state.motion_details.insert("leader", MotionDetailsComponent.default())
+    let _ = state.warps.insert("leader", move warp)
+    let fol = FollowerComponent.default()
+    fol.leader = .Some("leader")
+    fol.phase = 0.5f32
+    let _ = state.followers.insert("wingman", move fol)
+
+    let physics = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("leader", AnimPresentation.at(ZERO_V3))
+    let _ = poses.insert("wingman", AnimPresentation.at([1.5f32, 0.0f32, 0.0f32]))
+    let terrain = AnimTerrain.flat(0.0f32)
+    let tick: u32 = 0u32
+
+    step_anim_harness_one(mut state, mut tick, 1978u32, terrain, mut physics, mut poses) catch { AnimError { .. } => return 0u32 }
+    let clip_t1: u32 = if state.movers.get_view("leader") is .Some(m) { m.state[0u64][0u64].to_u32() } else { 0u32 }
+
+    let _ = state.script_command(
+        "intent",
+        "{\"actor\":\"leader\",\"input\":[[0,1.4,0,1],[0,0.28,0,0.56],[0,0.98,1,0],[1,2,0,0],[2,4,0.18,0],[0,0,0,0]]}",
+        tick, physics, poses,
+    ) catch { AnimError { .. } => return 0u32 }
+
+    for _ in 0u64..4u64 {
+        step_anim_harness_one(mut state, mut tick, 1978u32, terrain, mut physics, mut poses) catch { AnimError { .. } => return 0u32 }
+    }
+
+    let clip_t5: u32 = if state.movers.get_view("leader") is .Some(m) { m.state[0u64][0u64].to_u32() } else { 0u32 }
+    let l_phase: f32 = if state.movers.get_view("leader") is .Some(m) { m.state[0u64][1u64] } else { 0.0f32 }
+    let w_phase: f32 = if state.followers.get_view("wingman") is .Some(f) { f.clock[1u64] } else { 0.0f32 }
+    let w_act: u32 = if state.warps.get_view("leader") is .Some(w) && w.active { 1u32 } else { 0u32 }
+    let w_req_z: f32 = if state.warps.get_view("leader") is .Some(w) { w.requested[2u64] } else { 0.0f32 }
+    let l_clip_f: f32 = if state.movers.get_view("leader") is .Some(m) { m.state[0u64][0u64] } else { 0.0f32 }
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let digest = pe_plugin.PluginState.digest(state)
+
+    let bits: [u32; 8] = [
+        clip_t1,
+        clip_t5,
+        std.f32.to_bits(canon_f32(l_phase)),
+        std.f32.to_bits(canon_f32(w_phase)),
+        w_act,
+        std.f32.to_bits(canon_f32(w_req_z)),
+        snap.len().to_u32(),
+        std.f32.to_bits(canon_f32(l_clip_f)),
+    ]
+    for i in 0u64..8u64 {
+        if i < out_bits.len() { out_bits[i] = bits[i] }
+    }
+    write_hex_str(digest, mut out_hex)
+}
+
+/// Parity scenario 4: AttentionPlan + Individual Attention + Ensemble + Dialogue + Legacy Performer + Physical Puppet + 5 Cookers.
+/// Writes 12 `u32` metrics into `out_bits` and combined BLAKE3 hex into `out_hex`.
+@deterministic
+pub fn run_anim_full_parity(mut out_hex: [u8], mut out_bits: [u32]) -> u32 {
+    let terrain = AnimTerrain.flat(0.0f32)
+    let combined = BinWriter.new()
+
+    // (A) Shared AttentionPlan + Individual Attention
+    let st_att = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => return 0u32 }
+    let _ = st_att.rigs.insert("gazeRig", make_canonical_rig())
+    let style = AttentionStyleComponent.default()
+    style.placement = [1u32, 0u32, 1u32, 2u32]
+    style.point = [3.0f32, 1.4f32, 2.0f32]
+    style.limits = [0.8f32, 0.4f32]
+    style.response = [12.0f32, 3.0f32]
+    style.noise = 0.01f32
+    style.weight = 1.0f32
+    let _ = st_att.attention_styles.insert("styleA", move style)
+    let plan = AttentionPlanComponent.default()
+    plan.point = [0.0f32, 1.4f32, 0.0f32]
+    plan.keep.push(.Some("a0"))
+    plan.pairs.push(.Some("a0"))
+    plan.pairs.push(.Some("a1"))
+    plan.slots = 2u32
+    plan.changes = 2u32
+    plan.interval = 6u32
+    plan.fade = 4u32
+    plan.margin = 0.5f32
+    plan.radius = 10.0f32
+    plan.heading_history = true
+    let _ = st_att.attention_plans.insert("a0", move plan)
+    let phys_att = AnimPhysics.new()
+    let poses_att = pe_codec.SortedMap.new<AnimPresentation>()
+    let names_att: [str; 3] = ["a0", "a1", "a2"]
+    let xs_att: [f32; 3] = [0.5f32, 8.0f32, 1.0f32]
+    for i in 0u64..3u64 {
+        let p = PostureComponent.default()
+        p.rig = .Some("gazeRig")
+        p.plant_mask = 0u32
+        let _ = st_att.postures.insert(names_att[i].clone(), move p)
+        let _ = st_att.attention_members.insert(names_att[i].clone(), AttentionMemberComponent { style: .Some("styleA"), cadence: 1u32, capture: true })
+        let _ = poses_att.insert(names_att[i].clone(), AnimPresentation.at([xs_att[i], 0.0f32, 0.0f32]))
+    }
+    seed_bind_poses_from_presentations(mut st_att, poses_att)
+    let t_att: u32 = 0u32
+    for _ in 0u64..8u64 {
+        step_anim_harness_one(mut st_att, mut t_att, 1978u32, terrain, mut phys_att, mut poses_att) catch { AnimError { .. } => return 0u32 }
+    }
+    let a0_yaw: f32 = if st_att.attention_roster.rows.get_view("a0") is .Some(r) { r.motion[0u64] } else { 0.0f32 }
+    let d_att = pe_plugin.PluginState.digest(st_att)
+    combined.str(d_att)
+
+    let st_solo = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => return 0u32 }
+    let solo = AttentionComponent.default()
+    solo.placement = [1u32, 0u32, 0u32, 1u32]
+    solo.point = [2.0f32, 1.0f32, 2.0f32]
+    solo.cadence = 1u32
+    solo.capture = true
+    solo.weight = 1.0f32
+    let _ = st_solo.attentions.insert("solo", move solo)
+    let phys_solo = AnimPhysics.new()
+    let poses_solo = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_solo.insert("solo", AnimPresentation.at(ZERO_V3))
+    let t_solo: u32 = 0u32
+    for _ in 0u64..6u64 {
+        step_anim_harness_one(mut st_solo, mut t_solo, 1978u32, terrain, mut phys_solo, mut poses_solo) catch { AnimError { .. } => return 0u32 }
+    }
+    let solo_yaw: f32 = if st_solo.attentions.get_view("solo") is .Some(a) { a.motion[0u64] } else { 0.0f32 }
+    let d_solo = pe_plugin.PluginState.digest(st_solo)
+    combined.str(d_solo)
+
+    // (B) Ensemble + Dialogue + PoseInput + Attachments
+    let st_ed = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => return 0u32 }
+    let _ = st_ed.rigs.insert("sharedRig", make_canonical_rig())
+    let sframes = Vec.filled<[f32; 4]>(256u64, ZERO_V4)
+    for f in 0u64..64u64 {
+        sframes[f * 4u64] = [0.8f32, 0.2f32, 0.1f32, 0.0f32]
+        sframes[f * 4u64 + 2u64] = [0.8f32, 0.9f32, 1.0f32, f.to_f32() / 60.0f32]
+    }
+    let _ = st_ed.speech_pages.insert("sp0", SpeechPageComponent { frames: move sframes })
+    let upages = Vec.with_capacity<Option<str>>(1u64)
+    upages.push(.Some("sp0"))
+    let _ = st_ed.utterances.insert("utt0", UtteranceComponent { pages: move upages, size: 64u32, fps: 60u32, quality: 2u32, track: 42u32 })
+    let ens = EnsembleComponent.default()
+    ens.count = 2u32; ens.duration = 20u32; ens.speed = 1.0f32
+    ens.people.push(.Some("alice")); ens.people.push(.Some("bob"))
+    ens.anchors.push(.Some("alice")); ens.anchors.push(.Some("alice"))
+    ens.offsets.push(ZERO_V4); ens.offsets.push([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    ens.clips.push(101u32); ens.clips.push(102u32)
+    ens.seconds.push(1.0f32); ens.seconds.push(1.0f32)
+    ens.windows.push([0.0f32, 20.0f32, 2.0f32, 2.0f32]); ens.windows.push([0.0f32, 20.0f32, 2.0f32, 2.0f32])
+    ens.limits = [5.0f32, 3.14f32, 0.0f32, 0.0f32]
+    ens.markers.push([3.0f32, 1.0f32, 3.0f32, 0.0f32])
+    let _ = st_ed.ensembles.insert("duet", move ens)
+    let r_a = RoleComponent.default(); r_a.group = .Some("duet")
+    let _ = st_ed.roles.insert("alice", move r_a)
+    let r_b = RoleComponent.default(); r_b.group = .Some("duet")
+    let _ = st_ed.roles.insert("bob", move r_b)
+    let dlg = DialogueComponent.default()
+    dlg.line = .Some("utt0"); dlg.requested = 2u32; dlg.allowed = 7u32; dlg.channels = 15u32
+    let _ = st_ed.dialogues.insert("alice", move dlg)
+    let p_a = PostureComponent.default(); p_a.rig = .Some("sharedRig")
+    let _ = st_ed.postures.insert("alice", move p_a)
+    let pi = PoseInputComponent.default()
+    pi.source = .Some("alice"); pi.feed = true; pi.stage = 1u32; pi.capture = true
+    for j in 0u64..10u64 { pi.nodes.push(j.to_u32()); pi.weights.push(1.0f32) }
+    let _ = st_ed.pose_inputs.insert("alice", move pi)
+    let att_b = AttachmentsComponent.default()
+    att_b.source = .Some("alice"); att_b.role = true; att_b.mask = 1u32; att_b.nodes.push(7u32)
+    let _ = st_ed.attachments.insert("bob", move att_b)
+    let phys_ed = AnimPhysics.new()
+    let poses_ed = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_ed.insert("alice", AnimPresentation.at(ZERO_V3))
+    let _ = poses_ed.insert("bob", AnimPresentation.at([0.0f32, 0.0f32, 1.0f32]))
+    seed_bind_poses_from_presentations(mut st_ed, poses_ed)
+    let t_ed: u32 = 0u32
+    let _ = st_ed.script_command("enter", "{\"group\":\"duet\",\"occurrence\":1}", t_ed, phys_ed, poses_ed) catch { AnimError { .. } => return 0u32 }
+    let _ = st_ed.script_command("direct", "{\"actor\":\"alice\",\"channel\":0,\"value\":[0,0,0,1],\"mask\":8,\"ticks\":4,\"fadeTicks\":2}", t_ed, phys_ed, poses_ed) catch { AnimError { .. } => return 0u32 }
+    for _ in 0u64..5u64 {
+        step_anim_harness_one(mut st_ed, mut t_ed, 1978u32, terrain, mut phys_ed, mut poses_ed) catch { AnimError { .. } => return 0u32 }
+    }
+    let ens_events: u32 = if st_ed.ensembles.get_view("duet") is .Some(e) { e.events + 0u32 } else { 0u32 }
+    let dlg_m0: f32 = if st_ed.dialogues.get_view("alice") is .Some(d) { d.mouth[0u64] } else { 0.0f32 }
+    let d_ed = pe_plugin.PluginState.digest(st_ed)
+    combined.str(d_ed)
+
+    // (C) Legacy MotionBank + Performer
+    let st_leg = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => return 0u32 }
+    let _ = st_leg.motion_banks.insert("bank", make_canonical_motion_bank())
+    let perf = PerformerComponent.default(); perf.bank = .Some("bank")
+    let _ = st_leg.performers.insert("actor_0", move perf)
+    let phys_leg = AnimPhysics.new()
+    let poses_leg = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_leg.insert("actor_0", AnimPresentation.at(ZERO_V3))
+    let t_leg: u32 = 0u32
+    step_anim_harness_one(mut st_leg, mut t_leg, 1978u32, terrain, mut phys_leg, mut poses_leg) catch { AnimError { .. } => return 0u32 }
+    let _ = st_leg.script_command("steer", "{\"actor\":\"actor_0\",\"velocity\":[0,1.5],\"facing\":[0,1],\"style\":0.2,\"holdFeet\":0}", t_leg, phys_leg, poses_leg) catch { AnimError { .. } => return 0u32 }
+    let _ = st_leg.script_command("speak", "{\"actor\":\"actor_0\",\"speechRate\":1.0,\"speech\":[[0,0.3,1,1],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}", t_leg, phys_leg, poses_leg) catch { AnimError { .. } => return 0u32 }
+    for _ in 0u64..8u64 {
+        step_anim_harness_one(mut st_leg, mut t_leg, 1978u32, terrain, mut phys_leg, mut poses_leg) catch { AnimError { .. } => return 0u32 }
+    }
+    let leg_clip: u32 = if st_leg.performers.get_view("actor_0") is .Some(p) { p.clip + 0u32 } else { 0u32 }
+    let leg_m0: f32 = if st_leg.performers.get_view("actor_0") is .Some(p) { p.mouth[0u64] } else { 0.0f32 }
+    let d_leg = pe_plugin.PluginState.digest(st_leg)
+    combined.str(d_leg)
+
+    // (D) Physical Puppet + Drive
+    let st_ph = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => return 0u32 }
+    let _ = st_ph.rigs.insert("physRig", make_canonical_rig())
+    let p_r = PostureComponent.default(); p_r.rig = .Some("physRig")
+    let _ = st_ph.postures.insert("ragdoll", move p_r)
+    let pup = PuppetComponent.default()
+    pup.count = 2u32; pup.root = 0u32
+    pup.bodies.push(.Some("pelvisBody")); pup.bodies.push(.Some("spineBody"))
+    pup.axis = [0.0f32, 0.0f32, 1.0f32]
+    pup.clearance = [0.25f32, 0.4f32, 0.9f32]
+    pup.world_mask = 1u32
+    pup.recovery_clips = [11u32, 12u32]
+    let _ = st_ph.puppets.insert("ragdoll", move pup)
+    let d0 = DriveComponent.default(); d0.puppet = .Some("ragdoll"); d0.joint = 0u32
+    let _ = st_ph.drives.insert("pelvisBody", move d0)
+    let d1 = DriveComponent.default(); d1.puppet = .Some("ragdoll"); d1.relative_to = .Some("pelvisBody"); d1.joint = 1u32; d1.cone = [0.6f32, 40.0f32, 6.0f32, 100.0f32]
+    let _ = st_ph.drives.insert("spineBody", move d1)
+    let phys_ph = AnimPhysics.new()
+    let dyn_b = AnimBody { kind: .Dynamic, shape: .Sphere { radius: 0.2f32 }, mass: 10.0f32, layer: 2u32, sensor: false }
+    phys_ph.insert("pelvisBody", dyn_b, [0.0f32, 0.9f32, 0.0f32], IDENTITY)
+    phys_ph.insert("spineBody", dyn_b, [0.0f32, 1.1f32, 0.0f32], IDENTITY)
+    let poses_ph = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_ph.insert("ragdoll", AnimPresentation.at(ZERO_V3))
+    let _ = poses_ph.insert("pelvisBody", AnimPresentation.at([0.0f32, 0.9f32, 0.0f32]))
+    let _ = poses_ph.insert("spineBody", AnimPresentation.at([0.0f32, 1.1f32, 0.0f32]))
+    seed_bind_poses_from_presentations(mut st_ph, poses_ph)
+    let t_ph: u32 = 0u32
+    step_anim_harness_one(mut st_ph, mut t_ph, 1978u32, terrain, mut phys_ph, mut poses_ph) catch { AnimError { .. } => return 0u32 }
+    let _ = st_ph.script_command("physical", "{\"actor\":\"ragdoll\",\"mask\":3,\"strength\":1.0,\"ticks\":2,\"linear\":[1.5,0,0],\"angular\":[0,0.2,0]}", t_ph, phys_ph, poses_ph) catch { AnimError { .. } => return 0u32 }
+    for _ in 0u64..5u64 {
+        step_anim_harness_one(mut st_ph, mut t_ph, 1978u32, terrain, mut phys_ph, mut poses_ph) catch { AnimError { .. } => return 0u32 }
+    }
+    let rag_mode: u32 = if st_ph.puppets.get_view("ragdoll") is .Some(p) { p.mode + 0u32 } else { 99u32 }
+    let _ = st_ph.script_command("recover", "{\"actor\":\"ragdoll\",\"ticks\":3}", t_ph, phys_ph, poses_ph) catch { AnimError { .. } => return 0u32 }
+    step_anim_harness_one(mut st_ph, mut t_ph, 1978u32, terrain, mut phys_ph, mut poses_ph) catch { AnimError { .. } => return 0u32 }
+    let rec_blocked: u32 = if st_ph.puppets.get_view("ragdoll") is .Some(p) { p.blocked + 0u32 } else { 99u32 }
+    for _ in 0u64..5u64 {
+        step_anim_harness_one(mut st_ph, mut t_ph, 1978u32, terrain, mut phys_ph, mut poses_ph) catch { AnimError { .. } => return 0u32 }
+    }
+    let done_mode: u32 = if st_ph.puppets.get_view("ragdoll") is .Some(p) { p.mode + 0u32 } else { 99u32 }
+    let d_ph = pe_plugin.PluginState.digest(st_ph)
+    combined.str(d_ph)
+
+    // (E) Cookers for all 5 presets
+    let presets: [str; 5] = ["guide", "limb", "dialogue", "cycles", "attention"]
+    let cook_mask: u32 = 0u32
+    let guide_joints: u32 = 0u32
+    let cycles_samples: u32 = 0u32
+    let empty_files = pe_codec.SortedMap.new<str>()
+    for pi in 0u64..5u64 {
+        let pjson = cook_preset_json(presets[pi]) catch { AnimError { .. } => continue }
+        let rep = cook_handle("compile", "{\"source\":${pjson}}", empty_files) catch { AnimError { .. } => continue }
+        cook_mask = cook_mask | (1u32 << pi.to_u32())
+        let parsed = std.json.Value.parse(rep.report_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if pi == 0u64 {
+            if json_get(parsed, "jointCount") is .Some(v) {
+                guide_joints = json_parse_u32(v, "jointCount") catch { AnimError { .. } => 0u32 }
+            }
+        }
+        if pi == 3u64 {
+            if json_get(parsed, "samples") is .Some(v) {
+                cycles_samples = json_parse_u32(v, "samples") catch { AnimError { .. } => 0u32 }
+            }
+        }
+        combined.str(rep.report_json)
+    }
+
+    let bits: [u32; 12] = [
+        std.f32.to_bits(canon_f32(a0_yaw)),
+        std.f32.to_bits(canon_f32(solo_yaw)),
+        ens_events,
+        std.f32.to_bits(canon_f32(dlg_m0)),
+        leg_clip,
+        std.f32.to_bits(canon_f32(leg_m0)),
+        rag_mode,
+        rec_blocked,
+        done_mode,
+        guide_joints,
+        cycles_samples,
+        cook_mask,
+    ]
+    for i in 0u64..12u64 {
+        if i < out_bits.len() { out_bits[i] = bits[i] }
+    }
+    let final_digest = std.hash.blake3(combined.into_vec().view_of())
+    write_hex_digest(final_digest, mut out_hex)
+}

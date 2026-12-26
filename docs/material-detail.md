@@ -35,7 +35,7 @@ For a multi-material FBX, glTF or GLB, prefer individual overrides keyed by the 
 }
 ```
 
-Named overrides take precedence. Allowed edges are 512 (default), 1024, 2048 and 4096. A 4096 request, or `"virtual": true` with 1024 or 2048, streams [virtual tiles](virtual-texturing.md) instead of a whole pyramid. A map pair takes the largest supported edge no greater than the requested size and the largest source image dimension in that pair. A 1K source therefore tops out at 1K. Smaller maps can still be resampled to match a paired map. Each separate emissive texture counts as another pair. Inspect `details.report.textureDetail.layers` to see the local layer index, selected edge, encoded bytes and GPU storage. The field is absent when a model has no optional layers.
+Named overrides take precedence. Allowed edges are 512 (default), 1024, 2048, 4096 and 8192. A request for 4096 or 8192, or `"virtual": true` with 1024 or 2048, streams [virtual tiles](virtual-texturing.md) instead of a whole pyramid. A map pair takes the largest supported edge no greater than the requested size and the largest source image dimension in that pair. A 1K source therefore tops out at 1K. Smaller maps can still be resampled to match a paired map. Each separate emissive texture counts as another pair. Inspect `details.report.textureDetail.layers` to see the local layer index, selected edge, encoded bytes and GPU storage. The field is absent when a model has no optional layers.
 
 ## Load held items early
 

@@ -1,0 +1,84 @@
+/// Script-mediated airflow override state for cloth panels and indexed sheets.
+/// Exact 1:1 port of `plugins/cloth/src/flow.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@derive(Copy, Eq, Show)
+pub struct Flow {
+    pub active: bool
+    pub pending: bool
+    pub source_tick: u32
+    pub received_tick: u32
+    pub response: u32
+    pub mean: pe_math.Vec3
+    pub gust: pe_math.Vec3
+}
+
+pub fn Flow.default() -> Flow {
+    Flow {
+        active: false
+        pending: false
+        source_tick: 0u32
+        received_tick: 0u32
+        response: 0u32
+        mean: pe_math.Vec3.zero()
+        gust: pe_math.Vec3.zero()
+    }
+}
+
+@deterministic
+pub fn Flow.set(
+    mut f: Flow,
+    active: bool,
+    mean: pe_math.Vec3,
+    gust: pe_math.Vec3,
+    source_tick: u32,
+    response: u32,
+) {
+    f.active = active
+    f.source_tick = source_tick
+    f.response = response
+    f.mean = mean
+    f.gust = gust
+    f.pending = true
+}
+
+@deterministic
+pub fn Flow.deliver(mut f: Flow, mut c: PanelFabric, previous: Metrics, tick: u32) {
+    if f.pending {
+        f.received_tick = tick
+        f.pending = false
+    }
+    if !f.active {
+        return
+    }
+    let target = vec_limit(f.mean.add(f.gust), 48.0f32)
+    c.wind = if f.response == 0u32 {
+        target
+    } else {
+        previous.wind.add(target.sub(previous.wind).scale(1.0f32 / (1.0f32 + f.response.to_f32())))
+    }
+    c.advection = 0.0f32
+    c.climate = pe_math.Vec3.zero()
+}
+
+pub fn Flow.report(f: Flow, m: Metrics, tick: u32) -> std.json.Value {
+    let requested = if f.active { f.mean.add(f.gust) } else { m.requested }
+    let clipped = if f.active {
+        requested.length_squared() > 48.0f32 * 48.0f32
+    } else {
+        m.clipped != 0u32
+    }
+    let obj = jobj_empty()
+    jset(mut obj, "ready", jbool(tick != 0u32))
+    jset(mut obj, "tick", ju32(tick))
+    jset(mut obj, "active", jbool(f.active))
+    jset(mut obj, "sourceTick", ju32(f.source_tick))
+    jset(mut obj, "receivedTick", ju32(f.received_tick))
+    jset(mut obj, "responseTicks", ju32(f.response))
+    jset(mut obj, "mean", jvec3(f.mean.to_array()))
+    jset(mut obj, "gust", jvec3(f.gust.to_array()))
+    jset(mut obj, "requested", jvec3(requested.to_array()))
+    jset(mut obj, "wind", jvec3(m.wind.to_array()))
+    jset(mut obj, "clipped", jbool(clipped))
+    obj
+}

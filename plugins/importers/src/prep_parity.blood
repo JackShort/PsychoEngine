@@ -1,0 +1,383 @@
+/// `origin/main` (`8cb8a1e02`) model prep, whole-texture access, browser layer budgeting,
+/// `models.prepare` `liveGroom` `oneOf` schema, and incremental live snapshot diffing:
+/// - `d0bb1b397`: `PreparedTextures.whole(slot)` returning full mip-0 `(edge, color_rgba, response_rgba)`
+/// - `0af3367f3`: `TextureLayerPool.needs()` & `texture_usage_report` with `browser: { limit: art.BROWSER_LAYERS, needs }`
+/// - `01b906f6a`: `models_prepare_schema_json()` exposing `settings.liveGroom` as `oneOf: [boolean, object]`
+/// - `868a899df`: `LiveSnapshot.next()` reading only changed assets relative to an existing snapshot
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_importers
+
+pub const MAX_MODEL_TEXTURES: u64 = art.MAX_LAYERS
+
+// ============================================================================
+// 1. Whole-Texture Extraction (`d0bb1b397`, `plugins/importers/src/model/prep/mod.rs`)
+// ============================================================================
+
+/// One mip level of a decoded model texture: RGBA color+opacity and 4-byte response
+/// (normal X, normal Y, roughness, metallic).
+pub struct PreparedTextureMip {
+    pub edge: u32
+    pub color: Vec<u8>
+    pub response: Vec<u8>
+}
+
+/// Full-resolution mip-0 view returned by `PreparedTextures.whole(slot)` (`d0bb1b397`).
+pub struct WholeTexture {
+    pub edge: u32
+    pub color: Vec<u8>
+    pub response: Vec<u8>
+}
+
+/// Decoded mip pyramids for every texture slot of a prepared model (`prep/mod.rs::Textures`).
+pub struct PreparedTextures {
+    pub slots: Vec<Vec<PreparedTextureMip>>
+}
+
+pub fn PreparedTextures.new(move slots: Vec<Vec<PreparedTextureMip>>) -> Option<PreparedTextures> {
+    if slots.is_empty() {
+        return .None
+    }
+    .Some(PreparedTextures { slots: move slots })
+}
+
+/// Decode a `MAT1` packet into a mip-0 `PreparedTextureMip` (4 bytes color+alpha, 4 bytes normal.xy+rough+metal).
+pub fn decode_mat1_whole_mip(packet: [u8]) -> PreparedTextureMip fails { ImportError } {
+    if packet.len() < 28u64
+        || packet[0u64] != 77u8 || packet[1u64] != 65u8 || packet[2u64] != 84u8 || packet[3u64] != 49u8
+    {
+        fail .InvalidFormat { reason: "invalid MAT1 material packet header" }
+    }
+    let edge = read_u32_le(packet, 8u64)?
+    let base_len = read_u32_le(packet, 16u64)?.to_u64()
+    let resp_len = read_u32_le(packet, 20u64)?.to_u64()
+    let extra_len = read_u32_le(packet, 24u64)?.to_u64()
+    let base_start: u64 = 28u64
+    let base_end = base_start + base_len
+    let resp_end = base_end + resp_len
+    let extra_end = resp_end + extra_len
+    if extra_end > packet.len() {
+        fail .Truncated { reason: "truncated MAT1 packet payload" }
+    }
+    let n = edge.to_u64() * edge.to_u64()
+    let rgb = art.decode_material_jpeg_rgb(packet[base_start..base_end], edge) catch {
+        _ => fail .InvalidData { reason: "failed decoding MAT1 base JPEG" }
+    }
+    let nrm = art.decode_material_jpeg_rgb(packet[base_end..resp_end], edge) catch {
+        _ => fail .InvalidData { reason: "failed decoding MAT1 response JPEG" }
+    }
+    let extra = std.compress.deflate.inflate_raw(packet[resp_end..extra_end], 2u64 * n) catch {
+        _ => fail .InvalidData { reason: "failed inflating MAT1 extra channel" }
+    }
+    if rgb.len() < n * 3u64 || nrm.len() < n * 3u64 || extra.len() < n * 2u64 {
+        fail .Truncated { reason: "truncated MAT1 decoded channel buffers" }
+    }
+    let color = Vec.with_capacity<u8>(n * 4u64)
+    let response = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..n {
+        color.push(rgb[i * 3u64])
+        color.push(rgb[i * 3u64 + 1u64])
+        color.push(rgb[i * 3u64 + 2u64])
+        color.push(extra[i * 2u64])
+        response.push(nrm[i * 3u64])
+        response.push(nrm[i * 3u64 + 1u64])
+        response.push(nrm[i * 3u64 + 2u64])
+        response.push(extra[i * 2u64 + 1u64])
+    }
+    PreparedTextureMip { edge, color: move color, response: move response }
+}
+
+/// Decodes all `MAT1` packets of a model into `PreparedTextures`, returning `.None` if empty.
+pub fn PreparedTextures.from_mat1_packets(packets: [Vec<u8>]) -> Option<PreparedTextures> fails { ImportError } {
+    if packets.len() == 0u64 {
+        return .None
+    }
+    let slots = Vec.with_capacity<Vec<PreparedTextureMip>>(packets.len())
+    for i in 0u64..packets.len() {
+        let mip = decode_mat1_whole_mip(packets[i].view_of())?
+        let chain = Vec.with_capacity<PreparedTextureMip>(1u64)
+        chain.push(move mip)
+        slots.push(move chain)
+    }
+    .Some(PreparedTextures { slots: move slots })
+}
+
+/// Maximum texel edge length across all `MAT1` tiles in one raw material stream,
+/// reading headers only without unpacking JPEG or deflate pixel data (`0f7768b74`).
+@deterministic
+pub fn mat1_stream_max_edge(raw: [u8]) -> u32 fails { ImportError } {
+    let tiles = art.parse_material_stream(raw) catch {
+        e => fail .InvalidData { reason: "failed parsing MAT1 headers: ${e}" }
+    }
+    let best: u32 = 0u32
+    for i in 0u64..tiles.len() {
+        if tiles[i].edge > best {
+            best = tiles[i].edge
+        }
+    }
+    best
+}
+
+/// How many texels each texture has along a side, without unpacking any (`0f7768b74`,
+/// `plugins/importers/src/model/prep/mod.rs::Textures::edges`).
+@deterministic
+pub fn PreparedTextures.edges(maps: [Vec<u8>]) -> Vec<u32> fails { ImportError } {
+    let out = Vec.with_capacity<u32>(maps.len())
+    for i in 0u64..maps.len() {
+        out.push(mat1_stream_max_edge(maps[i].view_of())?)
+    }
+    out
+}
+
+/// All of a texture at its full size, with its edge in texels: four bytes for the colour
+/// and opacity of each, and four for the normal's x and y, roughness and metallic (`d0bb1b397`).
+pub fn PreparedTextures.whole(tex: PreparedTextures, slot: u32) -> Option<WholeTexture> {
+    let idx = slot.to_u64()
+    if idx >= tex.slots.len() || tex.slots[idx].is_empty() {
+        return .None
+    }
+    let top = tex.slots[idx][0u64]
+    let c = Vec.with_capacity<u8>(top.color.len())
+    for i in 0u64..top.color.len() { c.push(top.color[i]) }
+    let r = Vec.with_capacity<u8>(top.response.len())
+    for i in 0u64..top.response.len() { r.push(top.response[i]) }
+    .Some(WholeTexture { edge: top.edge, color: move c, response: move r })
+}
+
+// ============================================================================
+// 2. Texture Layer Pool & Browser Layer Limit (`0af3367f3`, `model/layers.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct TexturePlaced {
+    /// `.None` when every slot up to `MAX_MODEL_TEXTURES` was already taken.
+    pub slot: Option<u32>
+    pub first: bool
+}
+
+/// One slot per distinct texture layer. Authored surfaces hold theirs, and identical
+/// model layers share the first free one. Counting continues past the limit (`model/layers.rs::Pool`).
+pub struct TextureLayerPool {
+    /// Sorted unique slot indices currently claimed.
+    pub used: Vec<u32>
+    pub surfaces: u64
+    pub slots: pe_codec.SortedMap<Option<u32>>
+}
+
+priv fn sorted_u32_has(xs: [u32], needle: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == needle { return true }
+        else if xs[mid] < needle { lo = mid + 1u64 }
+        else { hi = mid }
+    }
+    false
+}
+
+priv fn sorted_u32_insert(mut xs: Vec<u32>, val: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] == val { return false }
+        else if xs[mid] < val { lo = mid + 1u64 }
+        else { hi = mid }
+    }
+    xs.push(val)
+    let i = xs.len() - 1u64
+    while i > lo {
+        xs.swap(i - 1u64, i)
+        i -= 1u64
+    }
+    true
+}
+
+pub fn TextureLayerPool.from_surface_slots(surface_slots: [u32]) -> TextureLayerPool {
+    let used = Vec.with_capacity<u32>(surface_slots.len())
+    for i in 0u64..surface_slots.len() {
+        let _ = sorted_u32_insert(mut used, surface_slots[i])
+    }
+    let surfaces = used.len()
+    TextureLayerPool {
+        used: move used
+        surfaces
+        slots: pe_codec.SortedMap.new<Option<u32>>()
+    }
+}
+
+pub fn TextureLayerPool.place(mut pool: TextureLayerPool, digest: str) -> TexturePlaced {
+    if pool.slots.get_cloned(digest) is .Some(existing) {
+        return TexturePlaced { slot: existing, first: false }
+    }
+    let chosen: Option<u32> = .None
+    let lim = MAX_MODEL_TEXTURES.to_u32()
+    for i in 0u32..lim {
+        if !sorted_u32_has(pool.used.view_of(), i) {
+            chosen = .Some(i)
+            break
+        }
+    }
+    if chosen is .Some(s) {
+        let _ = sorted_u32_insert(mut pool.used, s)
+    }
+    let _ = pool.slots.insert(digest.clone(), chosen)
+    TexturePlaced { slot: chosen, first: true }
+}
+
+/// Number of unique texture layers across authored surfaces and model maps.
+pub fn TextureLayerPool.unique(pool: TextureLayerPool) -> u64 {
+    pool.surfaces + pool.slots.len()
+}
+
+/// Layers required on the graphics card (`0af3367f3`).
+/// Unused slots below the highest explicitly claimed slot still count toward GPU array depth.
+pub fn TextureLayerPool.needs(pool: TextureLayerPool) -> u64 {
+    let highest: u64 = if pool.used.is_empty() {
+        0u64
+    } else {
+        pool.used[pool.used.len() - 1u64].to_u64() + 1u64
+    }
+    let u = pool.unique()
+    if highest > u { highest } else { u }
+}
+
+/// Per-level texture usage metrics for `texture_usage_report` (`0af3367f3`).
+pub struct TextureUsageLevel {
+    pub level: Option<str>
+    pub stored: u64
+    pub unique: u64
+    pub needs: u64
+}
+
+/// Builds the canonical texture usage JSON report including `browser: { limit, needs }` (`0af3367f3`).
+pub fn texture_usage_report(levels: [TextureUsageLevel]) -> std.json.Value fails { ImportError } {
+    if levels.len() == 0u64 {
+        fail .ValidationFailed { reason: "no level to report" }
+    }
+    // Find fullest level by (unique desc, stored desc, level asc) and max browser `needs` across all levels
+    let best_idx: u64 = 0u64
+    let max_needs: u64 = levels[0u64].needs
+    for i in 1u64..levels.len() {
+        let a = levels[best_idx]
+        let b = levels[i]
+        if b.needs > max_needs { max_needs = b.needs }
+        let better = b.unique > a.unique
+            || (b.unique == a.unique && b.stored > a.stored)
+            || (b.unique == a.unique && b.stored == a.stored && (b.level ?? "") < (a.level ?? ""))
+        if better { best_idx = i }
+    }
+    let full = levels[best_idx]
+    let free = if MAX_MODEL_TEXTURES > full.unique { MAX_MODEL_TEXTURES - full.unique } else { 0u64 }
+    let over = if full.unique > MAX_MODEL_TEXTURES { full.unique - MAX_MODEL_TEXTURES } else { 0u64 }
+    let out = std.json.object()
+    out.push("limit", j_u64(MAX_MODEL_TEXTURES))
+    out.push("stored", j_u64(full.stored))
+    out.push("unique", j_u64(full.unique))
+    out.push("free", j_u64(free))
+    out.push("over", j_u64(over))
+    let browser = std.json.object()
+    browser.push("limit", j_u64(art.BROWSER_LAYERS))
+    browser.push("needs", j_u64(max_needs))
+    out.push("browser", browser.finish())
+    if full.level is .Some(lv) {
+        out.push("level", j_str(lv))
+    }
+    out.finish()
+}
+
+// ============================================================================
+// 3. `models.prepare` Input Schema with `liveGroom` `oneOf` (`01b906f6a`)
+// ============================================================================
+
+/// Returns the canonical `models.prepare` input JSON schema where `settings.liveGroom`
+/// accepts either a boolean (`false` to keep hair still, `true` for defaults) or a detailed
+/// simulation configuration object (`01b906f6a`, `plugins/importers/src/model/prep/guide.rs`).
+pub fn models_prepare_schema_json() -> str {
+    "{\"oneOf\":[{\"required\":[\"source\"]},{\"required\":[\"geometry\"]}],\"properties\":{\"settings\":{\"type\":\"object\",\"properties\":{\"liveGroom\":{\"description\":\"How hair strands move while the game runs. They move unless this is false, so omit it for the defaults. gravity and wind use world axes, colliders use fitted model metres and replace the skull that is fitted when there are none.\",\"oneOf\":[{\"type\":\"boolean\"},{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"gravity\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3,\"default\":[0,-9.81,0]},\"wind\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"drag\":{\"type\":\"number\",\"minimum\":0,\"maximum\":8,\"default\":0.4},\"damping\":{\"type\":\"number\",\"minimum\":0,\"maximum\":20,\"default\":3.2},\"friction\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"default\":0.3},\"thickness\":{\"type\":\"number\",\"minimum\":0,\"maximum\":0.25,\"default\":0.005},\"ftlDamping\":{\"type\":\"number\",\"minimum\":0,\"maximum\":0.95,\"default\":0.6},\"inertia\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"default\":0.85},\"maxHeadStep\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":20,\"default\":1.5,\"description\":\"The hair starts again from rest when the head moves further than this many metres in one frame.\"},\"substeps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12,\"default\":3},\"colliders\":{\"type\":\"array\"}}}]}}}}}"
+}
+
+// ============================================================================
+// 4. Incremental Live Snapshot Diffing (`868a899df`, `model/prep/live.rs`)
+// ============================================================================
+
+/// One sealed asset record held inside a live swap snapshot (`868a899df`).
+pub struct LiveAssetEntry {
+    pub id: str
+    pub digest: str
+    pub payload_bytes: u64
+}
+
+/// Sealed build snapshot for `models.preflight` / `models.swap` (`868a899df`).
+pub struct LiveSnapshot {
+    pub build_id: str
+    pub assets: pe_codec.SortedMap<LiveAssetEntry>
+    pub assets_read: u64
+    pub assets_reused: u64
+}
+
+/// Reads every asset of `build_id` from `manifest` (`id -> digest`) using `read_asset`.
+pub fn LiveSnapshot.read(
+    build_id: str,
+    manifest: pe_codec.SortedMap<str>,
+    read_asset: |str, str| -> u64 from { read_asset },
+) -> LiveSnapshot {
+    let assets = pe_codec.SortedMap.new<LiveAssetEntry>()
+    let count: u64 = 0u64
+    for i in 0u64..manifest.len() {
+        if manifest.key_at(i) is .Some(k) && manifest.val_at_view(i) is .Some(dig) {
+            let id = k.to_owned()
+            let digest = dig.to_owned()
+            let sz = read_asset(id, digest)
+            let _ = assets.insert(id.clone(), LiveAssetEntry { id, digest, payload_bytes: sz })
+            count += 1u64
+        }
+    }
+    LiveSnapshot {
+        build_id: build_id.clone()
+        assets: move assets
+        assets_read: count
+        assets_reused: 0u64
+    }
+}
+
+/// Incrementally builds the next snapshot relative to `old`, calling `read_asset` ONLY for
+/// assets whose content digest differs from `old` (`868a899df`, `Snapshot::next`).
+pub fn LiveSnapshot.next(
+    build_id: str,
+    manifest: pe_codec.SortedMap<str>,
+    old: LiveSnapshot,
+    read_asset: |str, str| -> u64 from { read_asset },
+) -> LiveSnapshot {
+    let assets = pe_codec.SortedMap.new<LiveAssetEntry>()
+    let read_cnt: u64 = 0u64
+    let reused_cnt: u64 = 0u64
+    for i in 0u64..manifest.len() {
+        if manifest.key_at(i) is .Some(k) && manifest.val_at_view(i) is .Some(dig) {
+            let id = k.to_owned()
+            let digest = dig.to_owned()
+            let reused = false
+            if old.assets.get_view(id) is .Some(prev) {
+                if prev.digest == digest {
+                    let _ = assets.insert(id.clone(), LiveAssetEntry {
+                        id: prev.id.clone(), digest: prev.digest.clone(), payload_bytes: prev.payload_bytes,
+                    })
+                    reused_cnt += 1u64
+                    reused = true
+                }
+            }
+            if !reused {
+                let sz = read_asset(id, digest)
+                let _ = assets.insert(id.clone(), LiveAssetEntry { id, digest, payload_bytes: sz })
+                read_cnt += 1u64
+            }
+        }
+    }
+    LiveSnapshot {
+        build_id: build_id.clone()
+        assets: move assets
+        assets_read: read_cnt
+        assets_reused: reused_cnt
+    }
+}

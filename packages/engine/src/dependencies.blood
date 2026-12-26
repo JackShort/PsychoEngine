@@ -1,0 +1,457 @@
+/// Revision-bound Dependency DAG, forward/reverse BFS traversal, staleness/impact analysis,
+/// and sealed build manifest diffing matching `crates/engine/src/dependencies.rs`.
+namespace engine
+
+pub struct DepNode {
+    pub id: str
+    pub kind: str
+    pub digest: str
+    pub bytes: u64
+    pub role: str
+}
+
+pub fn DepNode.clone_node(n: DepNode) -> DepNode {
+    DepNode {
+        id: n.id.clone()
+        kind: n.kind.clone()
+        digest: n.digest.clone()
+        bytes: n.bytes
+        role: n.role.clone()
+    }
+}
+
+pub fn DepNode.to_json(n: DepNode) -> str {
+    let jb = JsonOut.with_capacity(192u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(n.id)
+    jb.push_raw(",\"kind\":")
+    jb.push_str(n.kind)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(n.digest)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(n.bytes)
+    jb.push_raw(",\"role\":")
+    jb.push_str(n.role)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub struct DepEdge {
+    pub target: str
+    pub reason: str
+}
+
+pub struct DepWalkRow {
+    pub node: DepNode
+    pub via: str
+    pub reason: str
+    pub depth: u64
+}
+
+pub fn DepWalkRow.to_json(r: DepWalkRow) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(r.node.id)
+    jb.push_raw(",\"kind\":")
+    jb.push_str(r.node.kind)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(r.node.digest)
+    jb.push_raw(",\"via\":")
+    jb.push_str(r.via)
+    jb.push_raw(",\"reason\":")
+    jb.push_str(r.reason)
+    jb.push_raw(",\"depth\":")
+    jb.push_u64(r.depth)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Directed acyclic dependency graph where `user -> input` means `user` consumes `input`.
+pub struct DependencyGraph {
+    pub nodes: pe_codec.SortedMap<DepNode>
+    pub inputs: pe_codec.SortedMap<Vec<DepEdge>>
+    pub outputs: pe_codec.SortedMap<Vec<DepEdge>>
+}
+
+pub fn DependencyGraph.new() -> DependencyGraph {
+    DependencyGraph {
+        nodes: pe_codec.SortedMap.new<DepNode>()
+        inputs: pe_codec.SortedMap.new<Vec<DepEdge>>()
+        outputs: pe_codec.SortedMap.new<Vec<DepEdge>>()
+    }
+}
+
+pub fn DependencyGraph.add_node(mut g: DependencyGraph, id: str, kind: str, digest: str, bytes: u64, role: str) {
+    let _ = g.nodes.insert(id.clone(), DepNode {
+        id: id.clone()
+        kind: kind.clone()
+        digest: digest.clone()
+        bytes
+        role: role.clone()
+    })
+}
+
+priv fn push_edge_list(mut map: pe_codec.SortedMap<Vec<DepEdge>>, key: str, target: str, reason: str) {
+    let existing = match map.remove(key) {
+        .Some(v) => move v
+        .None => Vec.new<DepEdge>()
+    }
+    let dup = false
+    for i in 0u64..existing.len() {
+        if existing[i].target == target && existing[i].reason == reason {
+            dup = true
+            break
+        }
+    }
+    if !dup {
+        existing.push(DepEdge { target: target.clone(), reason: reason.clone() })
+    }
+    let _ = map.insert(key.clone(), move existing)
+}
+
+pub fn DependencyGraph.add_edge(mut g: DependencyGraph, user: str, input: str, reason: str) {
+    if user == input { return }
+    push_edge_list(mut g.inputs, user, input, reason)
+    push_edge_list(mut g.outputs, input, user, reason)
+}
+
+priv fn file_role(path: str) -> str {
+    if path == "game.json" { return "settings" }
+    if path == "game.lock" { return "lock" }
+    if path.starts_with("assets/") { return "asset descriptor" }
+    if path.starts_with("scripts/") { return "venom script" }
+    if path.starts_with("documents/") { return "plugin source" }
+    if path.starts_with("kits/") { return "kit" }
+    if path.starts_with("ui/") { return "interface" }
+    if path.starts_with("routes/") { return "replay" }
+    if path.starts_with("scenes/") { return "scene" }
+    if path.starts_with("materials/") { return "material" }
+    if path.starts_with("material-instances/") { return "material instance" }
+    if path.starts_with("material-functions/") { return "material function" }
+    "source"
+}
+
+/// Builds the complete revision-bound dependency graph for `p` (`dependencies.rs::Graph::project`).
+pub fn DependencyGraph.from_project(p: Project) -> DependencyGraph {
+    let g = DependencyGraph.new()
+    let records = p.source_records()
+    for i in 0u64..records.len() {
+        if records.key_at(i) is .Some(name) && records.val_at_view(i) is .Some(body) {
+            let role = file_role(name)
+            g.add_node("file:${name}", "file", pe_codec.digest_str(body), body.len(), role)
+            if role == "asset descriptor" || role == "venom script" || role == "kit" {
+                g.add_edge("file:game.lock", "file:${name}", "pins content")
+            }
+        }
+    }
+    let scene_file = "file:scenes/${p.scene.scene}.scene.json"
+    g.add_node("scene", "scene", pe_codec.digest_str(p.scene.to_json()), 0u64, p.scene.scene)
+    g.add_edge("scene", scene_file, "scene document")
+    g.add_edge("scene", "file:game.json", "simulation and render settings")
+
+    for i in 0u64..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(sid) && p.scripts.val_at_view(i) is .Some(src) {
+            let node_id = "script:${sid}"
+            g.add_node(node_id, "script", pe_codec.digest_str(src), src.len(), "venom module")
+            g.add_edge(node_id, "file:scripts/${sid}.venom", "module source")
+            if p.game.rules == sid {
+                g.add_edge("file:game.json", node_id, "entry module")
+            }
+        }
+    }
+
+    for i in 0u64..p.kits.len() {
+        if p.kits.key_at(i) is .Some(kid) {
+            g.add_edge("scene", "file:kits/${kid}.json", "installed kit")
+        }
+    }
+
+    for i in 0u64..p.routes.len() {
+        if p.routes.key_at(i) is .Some(rid) {
+            g.add_edge("file:routes/${rid}.json", "scene", "replay exercises this scene")
+        }
+    }
+
+    for i in 0u64..p.materials.len() {
+        if p.materials.key_at(i) is .Some(mid) && p.materials.val_at_view(i) is .Some(mjson) {
+            let mnode = "material:${mid}"
+            g.add_node(mnode, "material", pe_codec.digest_str(mjson), mjson.len(), "material")
+            g.add_edge(mnode, "file:materials/${mid}.json", "material definition")
+        }
+    }
+
+    for i in 0u64..p.material_instances.len() {
+        if p.material_instances.key_at(i) is .Some(iid) && p.material_instances.val_at_view(i) is .Some(ijson) {
+            let inode = "material-instance:${iid}"
+            g.add_node(inode, "material-instance", pe_codec.digest_str(ijson), ijson.len(), "material instance")
+            g.add_edge(inode, "file:material-instances/${iid}.json", "instance definition")
+            if parse_json_obj(ijson) is .Ok(iv) {
+                if j_opt_str(iv, "parent") is .Some(par) {
+                    if p.materials.contains(par) {
+                        g.add_edge(inode, "material:${par}", "parent material")
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..p.scene.prefabs.len() {
+        if p.scene.prefabs.key_at(i) is .Some(pid) && p.scene.prefabs.val_at_view(i) is .Some(pjson) {
+            let pnode = "prefab:${pid}"
+            g.add_node(pnode, "prefab", pe_codec.digest_str(pjson), pjson.len(), "prefab")
+            g.add_edge("scene", pnode, "prefab definition")
+        }
+    }
+
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let enode = "entity:${e.id}"
+        let ej = JsonOut.with_capacity(256u64)
+        push_entity_json(mut ej, e)
+        let estr = ej.into_str()
+        g.add_node(enode, "entity", pe_codec.digest_str(estr), estr.len(), e.name)
+        g.add_edge("scene", enode, "serialized entity")
+        if e.parent is .Some(par) {
+            g.add_edge(enode, "entity:${par}", "inherits transform")
+        }
+        if p.scene.instances.get_view(e.id) is .Some(inst) {
+            g.add_edge(enode, "prefab:${inst.prefab}", "prefab instance")
+        }
+        // Link entity components to referenced assets & materials
+        for ci in 0u64..e.components.len() {
+            if e.components.val_at_view(ci) is .Some(cjson) {
+                for ai in 0u64..p.assets.len() {
+                    if p.assets.key_at(ai) is .Some(aid) {
+                        if cjson.contains("\"${aid}\"") {
+                            g.add_edge(enode, "asset:${aid}", "component asset reference")
+                        }
+                    }
+                }
+                for mi in 0u64..p.materials.len() {
+                    if p.materials.key_at(mi) is .Some(mid) {
+                        if cjson.contains("\"${mid}\"") {
+                            g.add_edge(enode, "material:${mid}", "component material reference")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if p.ui_json != "null" && p.ui_json.len() > 0u64 {
+        g.add_node("interface", "interface", pe_codec.digest_str(p.ui_json), p.ui_json.len(), "portable ui")
+        g.add_edge("interface", "file:ui/config.json", "compiled portable interface")
+    }
+
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(a) {
+            let anode = "asset:${aid}"
+            let bnode = "blob:${a.digest}"
+            g.add_node(anode, "asset", a.digest, a.bytes, a.format)
+            g.add_node(bnode, "blob", a.digest, a.bytes, a.format)
+            g.add_edge(anode, "file:assets/${aid}.asset.json", "source descriptor")
+            g.add_edge(anode, bnode, "pinned content")
+            let users = asset_users(p, aid)
+            for ui in 0u64..users.len() {
+                let u = users[ui]
+                if u == "environment.sky" {
+                    g.add_edge("file:game.json", anode, "environment sky")
+                } else if u.starts_with("ui:") {
+                    g.add_edge("interface", anode, u)
+                }
+            }
+        }
+    }
+    g
+}
+
+/// Attaches a sealed bundle's chunk entries into the dependency graph for impact previews.
+pub fn DependencyGraph.attach_build_chunks(
+    mut g: DependencyGraph,
+    build_id: str,
+    files: pe_codec.SortedMap<(str, u64)>,
+) {
+    let bnode = "build:${build_id}"
+    g.add_node(bnode, "build", build_id, 0u64, "sealed manifest")
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(logical) && files.val_at_view(i) is .Some(pair) {
+            let sha = pair.0.clone()
+            let sz = pair.1
+            let cnode = "chunk:${build_id}/${logical}"
+            g.add_node(cnode, "chunk", sha, sz, logical.to_owned())
+            g.add_edge(bnode, cnode, "sealed file entry")
+            if logical == "world.json" || logical == "scenery.json" {
+                g.add_edge(cnode, "scene", "runtime world and scenery")
+            } else if logical.starts_with("scenery/foundation") && logical.ends_with(".mesh") {
+                g.add_edge(cnode, "scene", "level resident geometry")
+            } else if logical == "interface.pui" {
+                g.add_edge(cnode, "interface", "portable interface bundle")
+            } else if logical == "index.html" {
+                g.add_edge(cnode, "file:game.json", "document entry")
+            }
+        }
+    }
+}
+
+/// Attaches a level's resident foundation files (`scenery.json` + `scenery/foundation*.mesh`)
+/// and links each model asset to its own foundation part file when split (`dependencies.rs`, `0bb59db6d`).
+pub fn DependencyGraph.attach_scene_foundation(
+    mut g: DependencyGraph,
+    build_id: str,
+    level_name: Option<str>,
+    prefix: str,
+    scenery_json: str,
+    files: pe_codec.SortedMap<(str, u64)>,
+    p: Project,
+) {
+    let base_chunk = "chunk:${build_id}/${prefix}scenery/foundation.mesh"
+    let meta_chunk = "chunk:${build_id}/${prefix}scenery.json"
+    if level_name is .Some(lname) {
+        let lkey = "level:${lname}"
+        if !g.nodes.contains(lkey) {
+            g.add_node(lkey, "level", pe_codec.digest_str(lname), 0u64, "level")
+        }
+        g.add_edge(meta_chunk, lkey, "level resident scene")
+        for i in 0u64..files.len() {
+            if files.key_at(i) is .Some(k) {
+                let ks = k.to_owned()
+                if ks.starts_with(prefix) {
+                    let kb: [u8] = ks
+                    let rel = std.text.from_utf8_lossy(kb[prefix.len()..kb.len()])
+                    if rel.starts_with("scenery/foundation") {
+                        g.add_edge("chunk:${build_id}/${ks}", lkey, "level resident geometry")
+                    }
+                }
+            }
+        }
+    }
+    let sv = match parse_json_obj(scenery_json) { .Ok(v) => move v, .Err(_) => return }
+    let parts = match art.SceneManifest.parts_from_json(scenery_json) {
+        .Some(ps) => move ps
+        .None => Vec.new<art.FoundationPart>()
+    }
+    if sv.get_view("visuals") is .Some(vis) {
+        if vis.get_view("models") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if j_opt_str(items[i], "source") is .Some(src_name) {
+                    if !p.assets.contains(src_name) { continue }
+                    let akey = "asset:${src_name}"
+                    let target = base_chunk.clone()
+                    for pi in 0u64..parts.len() {
+                        let part = parts[pi]
+                        let hit = false
+                        for mi in 0u64..part.models.len() {
+                            if part.models[mi] == src_name { hit = true; break }
+                        }
+                        if hit {
+                            target = "chunk:${build_id}/${prefix}scenery/${part.name}.mesh"
+                            break
+                        }
+                    }
+                    g.add_edge(target, akey, "resident model geometry")
+                    g.add_edge(meta_chunk, akey, "skeleton, bounds and material bindings")
+                }
+            }
+        }
+    }
+}
+
+/// Breadth-first dependency walk: `follow_users == true` walks downstream dependents (impact);
+/// `follow_users == false` walks upstream inputs.
+pub fn DependencyGraph.walk(
+    g: DependencyGraph,
+    start: str,
+    follow_users: bool,
+    max_depth: u64,
+) -> Result<Vec<DepWalkRow>, EngineFault> {
+    if !g.nodes.contains(start) {
+        return .Err(EngineFault.new("unknown_dependency", "unknown dependency ID '${start}'"))
+    }
+    let seen = pe_codec.SortedMap.new<bool>()
+    let _ = seen.insert(start.clone(), true)
+    let queue_ids = Vec.new<str>()
+    let queue_depths = Vec.new<u64>()
+    queue_ids.push(start.clone())
+    queue_depths.push(0u64)
+    let head: u64 = 0u64
+    let rows = Vec.new<DepWalkRow>()
+
+    while head < queue_ids.len() {
+        let here = queue_ids[head].clone()
+        let depth = queue_depths[head]
+        head += 1u64
+        if depth >= max_depth { continue }
+        let edges_opt = if follow_users { g.outputs.get_view(here) } else { g.inputs.get_view(here) }
+        if edges_opt is .Some(edges) {
+            for i in 0u64..edges.len() {
+                let target = edges[i].target
+                let reason = edges[i].reason
+                if !seen.contains(target) {
+                    if g.nodes.get_view(target) is .Some(node) {
+                        let _ = seen.insert(target.clone(), true)
+                        rows.push(DepWalkRow {
+                            node: node.clone_node()
+                            via: here.clone()
+                            reason: reason.clone()
+                            depth: depth + 1u64
+                        })
+                        queue_ids.push(target.clone())
+                        queue_depths.push(depth + 1u64)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(move rows)
+}
+
+pub struct BuildDiffSummary {
+    pub added: u64
+    pub removed: u64
+    pub reusable: u64
+    pub changed: u64
+    pub reusable_bytes: u64
+    pub total_bytes: u64
+}
+
+/// Compares two sealed build manifests (`logical -> (sha256, bytes)`) (`dependencies.rs::comparison`).
+pub fn compare_build_manifests(
+    before: pe_codec.SortedMap<(str, u64)>,
+    after: pe_codec.SortedMap<(str, u64)>,
+) -> BuildDiffSummary {
+    let all = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..before.len() { if before.key_at(i) is .Some(k) { let _ = all.insert(k.to_owned(), true) } }
+    for i in 0u64..after.len() { if after.key_at(i) is .Some(k) { let _ = all.insert(k.to_owned(), true) } }
+    let keys = all.keys_cloned()
+
+    let added = 0u64
+    let removed = 0u64
+    let reusable = 0u64
+    let changed = 0u64
+    let reusable_bytes = 0u64
+    let total_bytes = 0u64
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        match (before.get_view(k), after.get_view(k)) {
+            (.None, .Some(pb)) => {
+                added += 1u64
+                total_bytes += pb.1
+            }
+            (.Some(_), .None) => {
+                removed += 1u64
+            }
+            (.Some(pa), .Some(pb)) => {
+                total_bytes += pb.1
+                if pa.0 == pb.0 {
+                    reusable += 1u64
+                    reusable_bytes += pb.1
+                } else {
+                    changed += 1u64
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+    BuildDiffSummary { added, removed, reusable, changed, reusable_bytes, total_bytes }
+}

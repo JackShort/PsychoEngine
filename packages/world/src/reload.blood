@@ -1,0 +1,351 @@
+/// Live scene swap, hand-edited dynamic body pose reload, and Bake Pose (`settled_pose_ops`)
+/// matching `crates/world/src/run/reload.rs` (`8aa169cd5`).
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, `@deterministic`).
+namespace world
+
+/// How `Run.swap_scene` reconciles running entity poses against the next authored project.
+@derive(Copy, Eq, Show)
+pub enum PoseMode {
+    /// Reset every entity to the next project's authored pose.
+    Authored
+    /// Keep running poses of unmoved bodies; move any entity whose project place (or parent)
+    /// changed to the new authored pose, standing still, and carry attached descendants along.
+    Preserve
+    /// Write settled running poses back into the effective project before swapping so everything
+    /// stays where it came to rest and subsequent `settled_pose_ops()` is empty.
+    BakeSettled
+}
+
+/// One `scene.patch` `component.set` Transform operation emitted by `settled_pose_ops()`.
+@derive(Eq, Show)
+pub struct SettledPoseOp {
+    pub entity: str
+    pub value: Transform
+}
+
+pub fn SettledPoseOp.to_json(op: SettledPoseOp) -> str {
+    let jb = JsonBuf.with_capacity(192u64)
+    jb.push_raw("{\"op\":\"component.set\",\"entity\":")
+    jb.push_str(op.entity)
+    jb.push_raw(",\"component\":\"Transform\",\"value\":{\"translation\":")
+    jb.push_f32_3(op.value.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(op.value.rotation)
+    jb.push_raw(",\"scale\":")
+    jb.push_f32_3(op.value.scale)
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+priv fn str_vec_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn option_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn transform_exact_eq(a: Transform, b: Transform) -> bool {
+    a.translation[0u64] == b.translation[0u64]
+        && a.translation[1u64] == b.translation[1u64]
+        && a.translation[2u64] == b.translation[2u64]
+        && a.rotation[0u64] == b.rotation[0u64]
+        && a.rotation[1u64] == b.rotation[1u64]
+        && a.rotation[2u64] == b.rotation[2u64]
+        && a.rotation[3u64] == b.rotation[3u64]
+        && a.scale[0u64] == b.scale[0u64]
+        && a.scale[1u64] == b.scale[1u64]
+        && a.scale[2u64] == b.scale[2u64]
+}
+
+/// The entities whose place the project has changed, by their own `Transform` or by that of
+/// what they hang on (`crates/world/src/run/reload.rs::moved`, `8aa169cd5`).
+pub fn moved_entities(old: Project, new: Project) -> Vec<str> {
+    let own = Vec.new<str>()
+    for i in 0u64..new.scene.entities.len() {
+        let ne = new.scene.entities[i]
+        if old.find_entity(ne.id) is .Some(oi) {
+            let oe = old.scene.entities[oi]
+            let same_place = option_str_eq(oe.parent, ne.parent)
+                && transform_exact_eq(oe.transform, ne.transform)
+            if !same_place {
+                own.push(ne.id.clone())
+            }
+        }
+    }
+    if own.is_empty() { return Vec.new<str>() }
+
+    let n = new.scene.entities.len()
+    let out = Vec.new<str>()
+    for i in 0u64..n {
+        let cur: Option<u64> = .Some(i)
+        let steps: u64 = 0u64
+        let affected = false
+        while cur is .Some(ci) && steps < n {
+            steps += 1u64
+            let ent = new.scene.entities[ci]
+            if str_vec_contains(own.view_of(), ent.id) {
+                affected = true
+                break
+            }
+            cur = match ent.parent {
+                .Some(pid) => new.find_entity(pid)
+                .None => .None
+            }
+        }
+        if affected {
+            out.push(new.scene.entities[i].id.clone())
+        }
+    }
+    out
+}
+
+priv fn live_actor_pose(play: Arcade, entity: Entity) -> Option<Presentation> {
+    let pose_opt: Option<Presentation> = match play.sdk.find_actor(entity.id) {
+        .Some(ai) => {
+            let act = play.sdk.actors[ai]
+            .Some(Presentation { translation: act.translation, rotation: act.rotation, scale: act.scale })
+        }
+        .None => .None
+    }
+    let scale = match pose_opt {
+        .Some(p) => p.scale
+        .None => entity.transform.scale
+    }
+    match play.physics.pose(entity.id) {
+        .Some(b) => .Some(Presentation { translation: b.translation, rotation: b.rotation, scale: scale })
+        .None => pose_opt
+    }
+}
+
+priv fn far3(a: [f32; 3], b: [f32; 3], by: f32) -> bool {
+    std.f32.abs(a[0u64] - b[0u64]) > by
+        || std.f32.abs(a[1u64] - b[1u64]) > by
+        || std.f32.abs(a[2u64] - b[2u64]) > by
+}
+
+/// The `Transform` that the project needs so that each actor starts where it is now, for those
+/// that are somewhere else. One with a parent counts from where that one is by then, and one
+/// without from the ground (`crates/world/src/run/reload.rs::Run::settled_poses`, `8aa169cd5`).
+pub fn settled_poses_for(template: Project, play: Arcade) -> pe_codec.SortedMap<Transform> {
+    let out = pe_codec.SortedMap.new<Transform>()
+    let terrain = template.game.terrain_or_default()
+    let n = template.scene.entities.len()
+
+    for ei in 0u64..n {
+        let entity = template.scene.entities[ei]
+        let .Some(live_p) = live_actor_pose(play, entity) else { continue }
+
+        // Gather ancestor chain up to `n`
+        let above = Vec.new<u64>()
+        let parent_idx: Option<u64> = match entity.parent {
+            .Some(pid) => template.find_entity(pid)
+            .None => .None
+        }
+        while parent_idx is .Some(pi) && above.len() < n {
+            above.push(pi)
+            parent_idx = match template.scene.entities[pi].parent {
+                .Some(pid) => template.find_entity(pid)
+                .None => .None
+            }
+        }
+
+        // From the top down, each where it is now, or where the project has it on what it hangs on.
+        let up: Option<Presentation> = .None
+        let k = above.len()
+        while k > 0u64 {
+            k -= 1u64
+            let anc = template.scene.entities[above[k]]
+            let anc_pose = match live_actor_pose(play, anc) {
+                .Some(lp) => lp
+                .None => {
+                    let at = anc.transform
+                    match up {
+                        .Some(parent_up) => {
+                            let (wt, wq, ws) = compose_world_pose(parent_up, at)
+                            Presentation { translation: wt, rotation: wq, scale: ws }
+                        }
+                        .None => {
+                            let x = at.translation[0u64]
+                            let y = at.translation[1u64]
+                            let z = at.translation[2u64]
+                            Presentation {
+                                translation: [x, y + terrain.height(x, z), z]
+                                rotation: at.rotation
+                                scale: at.scale
+                            }
+                        }
+                    }
+                }
+            }
+            up = .Some(anc_pose)
+        }
+
+        let now = match up {
+            .Some(parent_up) => world_to_local_transform(parent_up, live_p.translation, live_p.rotation, live_p.scale)
+            .None => {
+                let tr = live_p.translation
+                tr[1u64] -= terrain.height(tr[0u64], tr[2u64])
+                Transform { translation: tr, rotation: live_p.rotation, scale: live_p.scale }
+            }
+        }
+        let was = entity.transform
+        let qa = pe_math.Quat.from_xyzw(now.rotation[0u64], now.rotation[1u64], now.rotation[2u64], now.rotation[3u64]).normalize()
+        let qb = pe_math.Quat.from_xyzw(was.rotation[0u64], was.rotation[1u64], was.rotation[2u64], was.rotation[3u64]).normalize()
+        let qdot = std.f32.abs(qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w)
+        // Bodies sink into what they lie on by less than 2 mm.
+        if far3(now.translation, was.translation, 2e-3f32)
+            || qdot < (1.0f32 - 1e-6f32)
+            || far3(now.scale, was.scale, 1e-4f32)
+        {
+            let _ = out.insert(entity.id.clone(), now)
+        }
+    }
+    out
+}
+
+/// `scene.patch` operations that write down where the actors have come to rest
+/// (`crates/world/src/run/reload.rs::Run::settled_pose_ops`, `8aa169cd5`).
+pub fn Run.settled_pose_ops<M: GameplayModule>(r: Run<M>) -> Vec<SettledPoseOp> {
+    let out = Vec.new<SettledPoseOp>()
+    let .Some(tpl) = r.template else { return out }
+    let settled = settled_poses_for(tpl, r.state.play)
+    for i in 0u64..tpl.scene.entities.len() {
+        let id = tpl.scene.entities[i].id
+        if settled.get_view(id) is .Some(tr) {
+            let owned = Transform { translation: tr.translation, rotation: tr.rotation, scale: tr.scale }
+            out.push(SettledPoseOp { entity: id.clone(), value: owned })
+        }
+    }
+    out
+}
+
+/// Atomically swaps the authored `Project` into a running `Run<M>` while honoring `pose_mode`
+/// (`crates/world/src/run/reload.rs::Run::swap_scene`, `8aa169cd5`):
+/// - `Preserve`: bodies moved in the project go to their new authored pose and stand still,
+///   their descendants follow along, and all unmoved dynamic bodies preserve their live motion.
+/// - `BakeSettled`: writes settled transforms back into the effective project and keeps all
+///   running poses undisturbed.
+/// - `Authored`: resets all actors and bodies to the next project's authored poses.
+pub fn Run.swap_scene<M: GameplayModule>(
+    mut r: Run<M>,
+    next_project: Project,
+    pose_mode: PoseMode,
+) -> Result<Vec<SettledPoseOp>, str> {
+    let baked_ops = r.settled_pose_ops()
+    let effective = next_project.clone_project()
+    if pose_mode == .BakeSettled {
+        if r.template is .Some(cur_tpl) {
+            let settled = settled_poses_for(cur_tpl, r.state.play)
+            for i in 0u64..effective.scene.entities.len() {
+                let id = effective.scene.entities[i].id
+                if settled.get_view(id) is .Some(at) {
+                    effective.scene.entities[i].transform = Transform {
+                        translation: at.translation, rotation: at.rotation, scale: at.scale
+                    }
+                }
+            }
+        }
+    }
+
+    let fresh_play = Arcade.from_project(effective)?
+    let next_physics = fresh_play.physics.clone_physics()
+
+    // Baking only writes down where things are, so they stay as they are.
+    let moved = if pose_mode == .BakeSettled {
+        Vec.new<str>()
+    } else {
+        match r.template {
+            .Some(old_tpl) => moved_entities(old_tpl, effective)
+            .None => Vec.new<str>()
+        }
+    }
+
+    if pose_mode != .Authored {
+        for i in 0u64..r.state.play.physics.entries.len() {
+            let old_e = r.state.play.physics.entries[i]
+            let id = old_e.id
+            // What somebody has moved starts anew where the project has it now.
+            if next_physics.body(id) is .Some(body) {
+                if !(body.kind is .Static) && !str_vec_contains(moved.view_of(), id) {
+                    let _ = next_physics.inherit_motion(
+                        id, old_e.pose, old_e.pose.translation, old_e.pose.rotation, false,
+                    )
+                }
+            }
+        }
+    }
+
+    let next_actors = Vec.with_capacity<SdkActor>(fresh_play.sdk.actors.len())
+    let next_prev = pe_codec.SortedMap.new<Presentation>()
+    for i in 0u64..fresh_play.sdk.actors.len() {
+        let fresh_a = fresh_play.sdk.actors[i]
+        let id = fresh_a.id
+        let is_moved = str_vec_contains(moved.view_of(), id)
+        let merged = match (pose_mode, r.state.play.sdk.find_actor(id)) {
+            (.Authored, _) => fresh_a.clone_actor()
+            (_, .None) => fresh_a.clone_actor()
+            (_, .Some(ci)) => {
+                let m = r.state.play.sdk.actors[ci].clone_actor()
+                if is_moved {
+                    m.translation = fresh_a.translation
+                    m.rotation = fresh_a.rotation
+                    m.scale = fresh_a.scale
+                }
+                m
+            }
+        }
+        let pose_pres = Presentation {
+            translation: merged.translation
+            rotation: merged.rotation
+            scale: merged.scale
+        }
+        let prev_pres = if pose_mode == .Authored || is_moved {
+            pose_pres
+        } else {
+            match r.state.play.previous.get_view(id) {
+                .Some(p) => Presentation { translation: p.translation, rotation: p.rotation, scale: p.scale }
+                .None => pose_pres
+            }
+        }
+        let _ = next_prev.insert(id.clone(), move prev_pres)
+        next_actors.push(move merged)
+    }
+
+    // Reconcile parent-local transforms: update moved/new/authored entries, retain live ones.
+    let next_locals = pe_codec.SortedMap.new<Transform>()
+    for i in 0u64..fresh_play.locals.len() {
+        let id = match fresh_play.locals.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if fresh_play.locals.val_at_view(i) is .Some(fresh_loc) {
+            let fl = Transform { translation: fresh_loc.translation, rotation: fresh_loc.rotation, scale: fresh_loc.scale }
+            if pose_mode == .Authored || str_vec_contains(moved.view_of(), id) {
+                let _ = next_locals.insert(id.clone(), move fl)
+            } else {
+                match r.state.play.locals.get_view(id) {
+                    .Some(cur_loc) => {
+                        let cl = Transform { translation: cur_loc.translation, rotation: cur_loc.rotation, scale: cur_loc.scale }
+                        let _ = next_locals.insert(id.clone(), move cl)
+                    }
+                    .None => { let _ = next_locals.insert(id.clone(), move fl) }
+                }
+            }
+        }
+    }
+
+    r.state.play.physics = move next_physics
+    r.state.play.terrain = fresh_play.terrain.clone_terrain()
+    r.state.play.water_y = fresh_play.water_y
+    r.state.play.sdk.actors = move next_actors
+    r.state.play.previous = move next_prev
+    r.state.play.locals = move next_locals
+    r.template = .Some(move effective)
+    .Ok(move baked_ops)
+}

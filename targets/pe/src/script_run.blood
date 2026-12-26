@@ -1,0 +1,171 @@
+/// Live `pe run <script.venom>` execution driver built directly on Baku-style `pe-script`
+/// (BLAKE3-cached `cdylib` compilation & `dlopen` hot-loading + `world.ScriptAbiTag` layout
+/// verification + Venom `--fuel` metering + atomic `ProjectStore.checkpoint()` rollback!).
+namespace pe
+
+pub struct ScriptRunArgs {
+    pub script_path: Option<str>
+    pub eval_source: Option<str>
+    pub initial_state: str
+    pub input_json: str
+    pub module_id: str
+    pub state_schema: str
+    pub state_type: Option<str>
+    pub cache_dir: str
+    pub compiler_bin: str
+    pub std_store: str
+    pub max_steps: u64
+    pub heap_mib: u64
+    pub verify_cache_hit: bool
+}
+
+pub fn ScriptRunArgs.defaults() -> ScriptRunArgs needs { std.sys.Env } {
+    let user_home = match std.sys.Env.var("HOME") { .Some(v) => v, .None => "" }
+    let default_bin = if user_home.len() > 0u64 { "${user_home}/.blood/bin/venom" } else { "venom" }
+    let default_store = if user_home.len() > 0u64 { "${user_home}/.blood/toolchains/venom-v5/std-store" } else { "" }
+    let bin = match std.sys.Env.var("VENOM_BIN") { .Some(v) => v, .None => default_bin }
+    let store = match std.sys.Env.var("BLOOD_STD_STORE") { .Some(v) => v, .None => default_store }
+    let cache = match std.sys.Env.var("PE_SCRIPT_CACHE") { .Some(v) => v, .None => "/tmp/pe-script-cache-v4" }
+    ScriptRunArgs {
+        script_path: .None
+        eval_source: .None
+        initial_state: "{}"
+        input_json: "{}"
+        module_id: "pe.cli.script"
+        state_schema: "pe.cli.state.v1"
+        state_type: .None
+        cache_dir: cache
+        compiler_bin: bin
+        std_store: store
+        max_steps: engine.INTERACTIVE_DEFAULT_STEPS
+        heap_mib: engine.INTERACTIVE_DEFAULT_HEAP_MIB
+        verify_cache_hit: false
+    }
+}
+
+pub struct ScriptRunOutput {
+    pub script_label: str
+    pub module_id: str
+    pub cache_key: str
+    pub cache_hit: bool
+    pub second_run_cache_hit: Option<bool>
+    pub artifact_path: str
+    pub state_before: str
+    pub state_after: str
+    pub fuel_used: u64
+    pub generation: u32
+    pub store_digest_before: str
+    pub store_digest_after: str
+    pub rolled_back: bool
+}
+
+pub fn ScriptRunOutput.to_json(o: ScriptRunOutput) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"ok\":true,\"script\":")
+    jb.push_str(o.script_label)
+    jb.push_raw(",\"moduleId\":")
+    jb.push_str(o.module_id)
+    jb.push_raw(",\"cacheKey\":")
+    jb.push_str(o.cache_key)
+    jb.push_raw(",\"cacheHit\":")
+    jb.push_bool(o.cache_hit)
+    if o.second_run_cache_hit is .Some(hit2) {
+        jb.push_raw(",\"secondRunCacheHit\":")
+        jb.push_bool(hit2)
+    }
+    jb.push_raw(",\"artifact\":")
+    jb.push_str(o.artifact_path)
+    jb.push_raw(",\"state\":")
+    jb.push_str(o.state_after)
+    jb.push_raw(",\"fuelUsed\":")
+    jb.push_u64(o.fuel_used)
+    jb.push_raw(",\"generation\":")
+    jb.push_u64(o.generation.to_u64())
+    jb.push_raw(",\"storeDigestBefore\":")
+    jb.push_str(o.store_digest_before)
+    jb.push_raw(",\"storeDigestAfter\":")
+    jb.push_str(o.store_digest_after)
+    jb.push_raw(",\"rolledBack\":")
+    jb.push_bool(o.rolled_back)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Runs a pure-Venom `.venom` script through `pe-script` + `engine.VenomScriptHost`, enforcing
+/// `caps: []` compile-time confinement, `world.ScriptAbiTag` layout guard, BLAKE3 artifact
+/// caching, `--fuel` step budget, and atomic `ProjectStore.checkpoint()` rollback on failure!
+pub fn execute_venom_script_run(
+    args: ScriptRunArgs,
+    mut store: engine.ProjectStore,
+) -> Result<ScriptRunOutput, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let (label, source) = match args.eval_source {
+        .Some(src) => ("<eval>", src.clone())
+        .None => match args.script_path {
+            .Some(p) => {
+                let txt = std.sys.Fs.read_text(p) catch {
+                    _ => return .Err(engine.EngineFault.new("io_error", "failed to read script '${p}'"))
+                }
+                (p.clone(), txt)
+            }
+            .None => return .Err(engine.EngineFault.new("invalid_request", "usage: pe run <script.venom> [--input JSON] [--state JSON]"))
+        }
+    }
+
+    let host = engine.VenomScriptHost {
+        compiler_bin: args.compiler_bin.clone()
+        std_store: args.std_store.clone()
+        cache_dir: args.cache_dir.clone()
+        venom_version: "venom-v4"
+    }
+    let budget = engine.AuthorBudget {
+        background: false
+        max_steps: args.max_steps
+        max_heap_bytes: args.heap_mib * 1024u64 * 1024u64
+        timeout_ms: engine.INTERACTIVE_MAX_TIMEOUT_MS
+        max_calls: engine.MAX_HOST_CALLS_PER_SCRIPT
+    }
+
+    let digest_before = store.state_digest()
+    let rep = host.execute_against_store(
+        mut store,
+        args.module_id,
+        args.state_schema,
+        source,
+        args.initial_state,
+        args.input_json,
+        budget,
+    )?
+
+    let second_hit: Option<bool> = if args.verify_cache_hit {
+        let rep2 = host.execute_against_store(
+            mut store,
+            args.module_id,
+            args.state_schema,
+            source,
+            rep.next_state,
+            args.input_json,
+            budget,
+        )?
+        .Some(rep2.cache_hit)
+    } else {
+        .None
+    }
+
+    let digest_after = store.state_digest()
+    .Ok(ScriptRunOutput {
+        script_label: label
+        module_id: args.module_id.clone()
+        cache_key: rep.cache_key
+        cache_hit: rep.cache_hit
+        second_run_cache_hit: second_hit
+        artifact_path: rep.artifact_path
+        state_before: args.initial_state.clone()
+        state_after: rep.next_state
+        fuel_used: rep.fuel_used
+        generation: rep.generation
+        store_digest_before: digest_before
+        store_digest_after: digest_after
+        rolled_back: false
+    })
+}

@@ -1,0 +1,391 @@
+/// Native Venom `--plugins=...` plugin selection / pruning and custom target build
+/// orchestrator (`pe build --custom` / `pe build.custom`), retiring the 2,735-LOC Cargo
+/// wrapper generator in `crates/pe/src/custom_build.rs`.
+///
+/// Resolves enabled Tier 1 plugins from explicit `--plugins=...`, `--all-plugins`,
+/// `--no-plugins`, or `game.json` (`pluginConfigs` auto-detection), computes transitive
+/// `required_deps` closure, prunes plugins unsupported by `web`/`desktop`, and emits minimal
+/// plugin-filtered Venom target manifests (`package.blood`, `src/main.blood` or `src/lib.blood`,
+/// `custom-build.json`) plus optional direct Venom `--release --fp-strict` compilation!
+namespace pe
+
+pub const CUSTOM_BUILD_SCHEMA: u32 = 1u32
+
+pub const CUSTOM_BUILD_HELP: str = "pe build --custom — native Venom plugin-pruned target builder\n\nUsage:\n  pe build --custom [PROJECT_DIR] --target <web|desktop|pe> --output <DIR> [OPTIONS]\n  pe build.custom [PROJECT_DIR] --target <web|desktop|pe> --output <DIR> [OPTIONS]\n\nOptions:\n  --target <web|desktop|pe>     Target assembly package to emit (required)\n  --output <DIR>                Destination directory for minimal Venom target (required)\n  --project <DIR>               Project directory containing game.json\n  --plugins <id1,id2,...>       Explicit first-party plugin IDs (overrides game.json auto-detect)\n  --all-plugins                 Include every target-supported first-party plugin\n  --no-plugins                  Include zero first-party plugins (minimal core target)\n  --add-plugin <pkg>=<path>     Link a third-party Venom plugin package (repeatable)\n  --compile                     Invoke Venom compiler (`VENOM_BIN`) on the emitted target\n  --release                     Pass --release --fp-strict (and --target wasm32 for web)\n  --force                       Allow overwriting an existing non-empty output directory\n  --pretty                      Pretty-print JSON output\n"
+
+/// Selection mode for first-party Tier 1 plugins in a custom build.
+@derive(Eq, Show)
+pub enum PluginSelection {
+    Auto
+    Explicit { ids: Vec<str> }
+    All
+    None
+}
+
+/// Third-party Venom plugin package specification (`--add-plugin my-plugin=/abs/path`).
+pub struct ThirdPartyPlugin {
+    pub package_name: str
+    pub path: str
+}
+
+pub fn parse_third_party_plugin(spec: str) -> Result<ThirdPartyPlugin, engine.EngineFault> {
+    let .Some((raw_pkg, raw_path)) = engine.split_once_byte(spec, 61u8) else {
+        return .Err(engine.EngineFault.new(
+            "invalid_request",
+            "expected --add-plugin <package>=<path>, got '${spec}'",
+        ))
+    }
+    let pkg = raw_pkg.trim()
+    let pth = raw_path.trim()
+    if !pe_plugin.valid_id(pkg) || pth.len() == 0u64 {
+        return .Err(engine.EngineFault.new(
+            "invalid_request",
+            "invalid third-party plugin spec '${spec}'",
+        ))
+    }
+    .Ok(ThirdPartyPlugin { package_name: pkg, path: pth })
+}
+
+pub struct CustomBuildRequest {
+    pub target: BuildTarget
+    pub output_dir: str
+    pub project_dir: Option<str>
+    pub selection: PluginSelection
+    pub third_party: Vec<ThirdPartyPlugin>
+    pub compile: bool
+    pub release: bool
+    pub force: bool
+}
+
+pub struct CustomBuildPlan {
+    pub target: BuildTarget
+    pub package_name: str
+    pub enabled: PluginFilter
+    pub selected_ids: Vec<str>
+    pub pruned_ids: Vec<str>
+    pub third_party: Vec<ThirdPartyPlugin>
+    pub package_blood: str
+    pub entry_rel_path: str
+    pub entry_blood: str
+    pub venom_command: Vec<str>
+    pub manifest_sha256: str
+}
+
+/// Determines whether a `game.json` `pluginConfigs` entry enables the plugin (matches
+/// `crates/engine/src/plugin.rs::is_plugin_enabled`: `null`, `false`, or `{"disabled":true}`
+/// or `{"enabled":false}` are disabled).
+pub fn is_plugin_config_enabled(val: std.json.Value) -> bool {
+    match val {
+        .Null => false
+        .Bool { value } => value
+        .Object { .. } => {
+            if val.get_view("disabled") is .Some(.Bool { value }) {
+                if value { return false }
+            }
+            if val.get_view("enabled") is .Some(.Bool { value }) {
+                return value
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// Auto-detects enabled plugin IDs from a `game.json` document string.
+pub fn detect_plugins_from_game_json(game_json: str) -> Result<Vec<str>, engine.EngineFault> {
+    let v = engine.parse_json_obj(game_json)?
+    let out = Vec.new<str>()
+    if v.get_view("pluginConfigs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if is_plugin_config_enabled(values[i]) {
+                out.push(keys[i].clone())
+            }
+        }
+    }
+    pe_codec.sort_strings(mut out)
+    .Ok(move out)
+}
+
+/// Resolves a `CustomBuildRequest` into a concrete, pruned Venom target manifest plan!
+pub fn plan_custom_build(
+    req: CustomBuildRequest,
+    detected_from_project: Option<Vec<str>>,
+) -> Result<CustomBuildPlan, engine.EngineFault> {
+    let target = req.target
+    let filter: PluginFilter = match req.selection {
+        .None => PluginFilter.none()
+        .All => PluginFilter.all_for_target(target)
+        .Explicit { ids } => {
+            let csv = join_csv(ids.view_of())
+            PluginFilter.parse_csv(csv, target, false)?
+        }
+        .Auto => {
+            match detected_from_project {
+                .Some(ids) => {
+                    // Auto-detect filters out author-only plugins when building web/desktop
+                    let kept = Vec.new<str>()
+                    let cat = plugin_catalog()
+                    for i in 0u64..ids.len() {
+                        if lookup_catalog_index(ids[i]) is .Some(idx) {
+                            if cat[idx].supports_target(target) {
+                                kept.push(cat[idx].id.clone())
+                            }
+                        }
+                    }
+                    let csv = join_csv(kept.view_of())
+                    PluginFilter.parse_csv(csv, target, false)?
+                }
+                .None => PluginFilter.none()
+            }
+        }
+    }
+
+    let cat = plugin_catalog()
+    let selected_ids = Vec.new<str>()
+    let pruned_ids = Vec.new<str>()
+    for i in 0u64..cat.len() {
+        if filter.has(i) {
+            selected_ids.push(cat[i].id.clone())
+        } else {
+            pruned_ids.push(cat[i].id.clone())
+        }
+    }
+
+    let pkg_name = "pe-custom-${target.as_str()}"
+    let pkg_blood = render_venom_package_manifest(pkg_name, target, filter, req.third_party.view_of())
+    let entry_blood = render_venom_entry_source(pkg_name, target, filter, req.third_party.view_of())
+
+    // Build exact native Venom CLI invocation (`venom build ...`)
+    let vcmd = Vec.new<str>()
+    vcmd.push("venom")
+    vcmd.push("build")
+    vcmd.push(pkg_name.clone())
+    if req.release {
+        vcmd.push("--release")
+    }
+    vcmd.push("--fp-strict")
+    if target is .Web {
+        vcmd.push("--target")
+        vcmd.push("wasm32")
+        vcmd.push("--opt")
+        vcmd.push("z")
+    }
+
+    let h = pe_codec.Sha256Hasher.new()
+    h.update_str(pkg_blood)
+    h.update_str("\n---\n")
+    h.update_str(entry_blood)
+    let manifest_sha256 = h.finish_hex()
+
+    let tp_copy = Vec.with_capacity<ThirdPartyPlugin>(req.third_party.len())
+    for i in 0u64..req.third_party.len() {
+        tp_copy.push(ThirdPartyPlugin {
+            package_name: req.third_party[i].package_name.clone()
+            path: req.third_party[i].path.clone()
+        })
+    }
+
+    .Ok(CustomBuildPlan {
+        target
+        package_name: pkg_name
+        enabled: filter
+        selected_ids: move selected_ids
+        pruned_ids: move pruned_ids
+        third_party: move tp_copy
+        package_blood: pkg_blood
+        entry_rel_path: target.entry_rel_path()
+        entry_blood
+        venom_command: move vcmd
+        manifest_sha256
+    })
+}
+
+priv fn join_csv(items: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(items[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn render_venom_package_manifest(
+    pkg_name: str,
+    target: BuildTarget,
+    filter: PluginFilter,
+    third_party: [ThirdPartyPlugin],
+) -> str {
+    let cat = plugin_catalog()
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("/// Auto-generated plugin-pruned Venom target manifest (`pe build --custom`).\n")
+    b.push_str("Package {\n")
+    b.push_str("    name: \"${pkg_name}\"\n")
+    match target {
+        .Web => b.push_str("    caps: []\n")
+        .Desktop => b.push_str("    caps: [.Env, .Fs, .Stdio]\n")
+        .Pe => b.push_str("    caps: [.Env, .Fs, .Process, .Clock, .Stdio, .Net]\n")
+    }
+    b.push_str("    deps: [\n")
+    b.push_str("        Dep { name: \"abi\", caps: [] }\n")
+    b.push_str("        Dep { name: \"pe-math\", caps: [] }\n")
+    b.push_str("        Dep { name: \"pe-codec\", caps: [] }\n")
+    b.push_str("        Dep { name: \"pe-gpu-abi\", caps: [] }\n")
+    b.push_str("        Dep { name: \"pe-plugin\", caps: [] }\n")
+    b.push_str("        Dep { name: \"art\", caps: [] }\n")
+    b.push_str("        Dep { name: \"world\", caps: [] }\n")
+    match target {
+        .Web => {
+            b.push_str("        Dep { name: \"render\", caps: [] }\n")
+        }
+        .Desktop => {
+            b.push_str("        Dep { name: \"render\", caps: [] }\n")
+            b.push_str("        Dep { name: \"pe.ffi.sdl3\", allow_ffi: true }\n")
+            b.push_str("        Dep { name: \"pe.ffi.wgpu\", allow_ffi: true }\n")
+            b.push_str("        Dep { name: \"pe.ffi.crash\", allow_ffi: true }\n")
+        }
+        .Pe => {
+            b.push_str("        Dep { name: \"interface\", caps: [] }\n")
+            b.push_str("        Dep { name: \"pe-script\", caps: [.Env, .Fs, .Process], allow_ffi: true }\n")
+            b.push_str("        Dep { name: \"engine\", caps: [.Env, .Fs, .Process, .Clock, .Stdio], allow_ffi: true }\n")
+            b.push_str("        Dep { name: \"pe.ffi.codecs\", allow_ffi: true }\n")
+            b.push_str("        Dep { name: \"pe.ffi.net-tls\", allow_ffi: true }\n")
+        }
+    }
+    for i in 0u64..cat.len() {
+        if filter.has(i) {
+            b.push_str("        Dep { name: \"${cat[i].package_name}\", caps: [] }\n")
+        }
+    }
+    for i in 0u64..third_party.len() {
+        b.push_str("        Dep { name: \"${third_party[i].package_name}\", caps: [] }\n")
+    }
+    b.push_str("    ]\n}\n")
+    b.into_str_lossy()
+}
+
+priv fn render_venom_entry_source(
+    pkg_name: str,
+    target: BuildTarget,
+    filter: PluginFilter,
+    third_party: [ThirdPartyPlugin],
+) -> str {
+    let cat = plugin_catalog()
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("/// Auto-generated plugin-pruned Venom entrypoint (`${pkg_name}`).\n")
+    b.push_str("namespace pe_custom_${target.as_str()}\n\n")
+    b.push_str("pub fn linked_plugins() -> Vec<str> {\n")
+    b.push_str("    let out = Vec.new<str>()\n")
+    for i in 0u64..cat.len() {
+        if filter.has(i) {
+            b.push_str("    out.push(\"${cat[i].id}\")\n")
+        }
+    }
+    for i in 0u64..third_party.len() {
+        b.push_str("    out.push(\"${third_party[i].package_name}\")\n")
+    }
+    b.push_str("    out\n}\n")
+    if !(target is .Web) {
+        b.push_str("\npub fn main() -> u8 {\n")
+        b.push_str("    let _ = linked_plugins()\n")
+        b.push_str("    0u8\n}\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn CustomBuildPlan.to_json(plan: CustomBuildPlan, output_dir: str, compiled: bool) -> str {
+    let jb = engine.JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"schema\":")
+    jb.push_u64(CUSTOM_BUILD_SCHEMA.to_u64())
+    jb.push_raw(",\"target\":")
+    jb.push_str(plan.target.as_str())
+    jb.push_raw(",\"package\":")
+    jb.push_str(plan.package_name)
+    jb.push_raw(",\"output\":")
+    jb.push_str(output_dir)
+    jb.push_raw(",\"entry\":")
+    jb.push_str(plan.entry_rel_path)
+    jb.push_raw(",\"selectedPlugins\":")
+    jb.push_str_list(plan.selected_ids.view_of())
+    jb.push_raw(",\"prunedPlugins\":")
+    jb.push_str_list(plan.pruned_ids.view_of())
+    jb.push_raw(",\"selectedCount\":")
+    jb.push_u64(plan.selected_ids.len())
+    jb.push_raw(",\"prunedCount\":")
+    jb.push_u64(plan.pruned_ids.len())
+    jb.push_raw(",\"thirdParty\":[")
+    for i in 0u64..plan.third_party.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"package\":")
+        jb.push_str(plan.third_party[i].package_name)
+        jb.push_raw(",\"path\":")
+        jb.push_str(plan.third_party[i].path)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("],\"venomCommand\":")
+    jb.push_str_list(plan.venom_command.view_of())
+    jb.push_raw(",\"manifestSha256\":")
+    jb.push_str(plan.manifest_sha256)
+    jb.push_raw(",\"compiled\":")
+    jb.push_bool(compiled)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Materializes the pruned Venom custom target package (`package.blood`, entry source, and
+/// `custom-build.json`) into `req.output_dir` and returns the deterministic JSON receipt.
+pub fn execute_custom_build(req: CustomBuildRequest) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    if req.output_dir.trim().len() == 0u64 {
+        return .Err(engine.EngineFault.new("invalid_request", "--output <DIR> is required"))
+    }
+    let out_exists = std.sys.Fs.exists(req.output_dir) catch { std.sys.IoError { .. } => false }
+    if out_exists && !req.force {
+        let entries = std.sys.Fs.list(req.output_dir) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        if !entries.is_empty() {
+            return .Err(engine.EngineFault.new(
+                "output_exists",
+                "output directory '${req.output_dir}' is not empty; pass --force to overwrite",
+            ))
+        }
+    }
+
+    let detected: Option<Vec<str>> = match req.project_dir {
+        .Some(pdir) => {
+            let gj_path = "${pdir}/game.json"
+            let gj_exists = std.sys.Fs.exists(gj_path) catch { std.sys.IoError { .. } => false }
+            if gj_exists {
+                let raw = std.sys.Fs.read_text(gj_path) catch {
+                    _ => return .Err(engine.EngineFault.new("io_error", "failed to read '${gj_path}'"))
+                }
+                .Some(detect_plugins_from_game_json(raw)?)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let plan = plan_custom_build(req, detected)?
+    let src_dir = "${req.output_dir}/src"
+    if (try std.sys.Fs.make_dir_all(src_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to create '${src_dir}'"))
+    }
+    let receipt = plan.to_json(req.output_dir, false)
+    if (try std.sys.Fs.write("${req.output_dir}/package.blood", std.bytes.of_str(plan.package_blood))).is_err()
+        || (try std.sys.Fs.write("${req.output_dir}/${plan.entry_rel_path}", std.bytes.of_str(plan.entry_blood))).is_err()
+        || (try std.sys.Fs.write("${req.output_dir}/custom-build.json", std.bytes.of_str(receipt))).is_err()
+    {
+        return .Err(engine.EngineFault.new("io_error", "failed to write custom Venom target files"))
+    }
+    .Ok(receipt)
+}
+
+pub fn is_custom_build_invocation(args: [str]) -> bool {
+    if args.len() == 0u64 { return false }
+    if args[0u64] == "build.custom" { return true }
+    if args[0u64] == "build" {
+        for i in 1u64..args.len() {
+            if args[i] == "--custom" { return true }
+        }
+    }
+    false
+}

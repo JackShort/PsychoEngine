@@ -1,5 +1,5 @@
-// AudioWorkletGlobalScope can lack the UTF-8 codecs expected by generated
-// wasm-bindgen glue. Supply only missing constructors in this isolated realm.
+// AudioWorkletGlobalScope can lack the UTF-8 codecs expected by the Venom
+// player bridge. Supply only missing constructors in this isolated realm.
 if(typeof globalThis.TextEncoder==='undefined'){
   globalThis.TextEncoder=class{
     encode(text=''){

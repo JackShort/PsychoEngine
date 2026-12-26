@@ -1,0 +1,978 @@
+/// Parts that reach between two places on other parts: rams, gas struts, steering rods,
+/// chains, and hoses. Includes stretching-by-equal-pieces (never scaling geometry/textures),
+/// adaptive clip track sampling, and reach gap/overhang diagnostics.
+///
+/// 1:1 pure-Venom port of `origin/main` (`333c7d491`) commits:
+/// - `plugins/modeler/src/kernel/reach.rs`
+/// - `plugins/modeler/src/kernel/eval/reaches.rs`
+/// - `plugins/modeler/src/kernel/check/reach.rs`
+namespace pe_modeler
+
+/// Maximum pieces that one stretching part may spawn (`reach.rs::PIECES`).
+pub const REACH_MAX_PIECES: u64 = 24u64
+/// Metres that count as nothing (`reach.rs::NONE`).
+pub const REACH_NONE: f64 = 1.0e-6
+/// How far a sampled reach clip track may stray from the true pose (`eval/reaches.rs::STRAY`).
+pub const REACH_CLIP_STRAY: f64 = 3.0e-5
+/// Shortest time step between two sampled clip keys (`eval/reaches.rs::JUMP`).
+pub const REACH_CLIP_JUMP: f64 = 1.0e-4
+/// Maximum samples before thinning (`eval/reaches.rs::SAMPLES`).
+pub const REACH_CLIP_MAX_SAMPLES: u64 = 40_000u64
+/// Gap or overhang below this threshold is acceptable (`check/reach.rs::SLACK`).
+pub const REACH_CHECK_SLACK: f64 = 1.0e-3
+
+/// Recipe document reach specification (`doc.rs::Reach`, `333c7d491`).
+pub struct DocReach {
+    /// Target part name that this part reaches toward (must precede this part or be topologically earlier).
+    pub on: str
+    pub from: Anchor
+    pub to: Anchor
+    /// Pattern repeat pitch in metres (`Some(0.0)` = smooth stretch; `Some(p > 0)` = link pitch; `None` = fixed length).
+    pub stretch: Option<f64>
+}
+
+pub fn DocReach.fixed(on: str, move from: Anchor, move to: Anchor) -> DocReach {
+    DocReach { on: on.clone(), from: move from, to: move to, stretch: .None }
+}
+
+pub fn DocReach.stretching(on: str, move from: Anchor, move to: Anchor, pitch: f64) -> DocReach {
+    DocReach { on: on.clone(), from: move from, to: move to, stretch: .Some(pitch) }
+}
+
+/// One piece of a stretching reach part (`reach.rs::Run`, `333c7d491`).
+@derive(Copy, Eq, Show)
+pub struct ReachRun {
+    pub first: u64
+    pub piece: u64
+    pub count: u64
+    /// Metres from the start of one piece to the start of the next.
+    pub length: f64
+    /// Metres after which the pattern repeats, or `0.0`.
+    pub pitch: f64
+}
+
+/// Distance from `from` along `way` where this piece starts when the ends are `far` metres apart.
+/// Unused pieces park at `0.0`; the final active piece slides over the previous one in whole
+/// steps of `pitch` so chain links overlap link-on-link (`reach.rs::Run::start`).
+@deterministic
+pub fn ReachRun.start(run: ReachRun, far: f64) -> f64 {
+    let own = run.piece.to_f64() * run.length
+    if own >= far - REACH_NONE {
+        return 0.0
+    }
+    let last = far - run.length
+    if own <= last {
+        return own
+    }
+    let snapped = if run.pitch > 0.0 {
+        std.f64.ceil((last - REACH_NONE) / run.pitch) * run.pitch
+    } else {
+        last
+    }
+    unwrap.f64_clamp(snapped, 0.0, own)
+}
+
+/// Evaluated reach constraint on a `ModelPart` (`reach.rs::Reach`, `333c7d491`).
+@derive(Copy, Eq, Show)
+pub struct ModelReach {
+    /// Start point in parent's local space.
+    pub from: DVec3
+    /// Index of target part (must precede this part in `model.parts`).
+    pub to: u64
+    /// Target point in `to` part's local space.
+    pub at: DVec3
+    /// Rest vector from `from` to `at` in parent's local space.
+    pub way: DVec3
+    /// Present when this part stretches as equal sliding pieces.
+    pub run: Option<ReachRun>
+}
+
+/// Shortest quaternion rotation taking direction `from` to direction `to` (`reach.rs::turn`).
+@deterministic
+pub fn reach_turn(from: DVec3, to: DVec3) -> pe_math.DQuat {
+    let la = DVec3.length(from)
+    let lb = DVec3.length(to)
+    if la <= 1.0e-15 || lb <= 1.0e-15 {
+        return pe_math.DQuat.identity()
+    }
+    let a = from * (1.0 / la)
+    let b = to * (1.0 / lb)
+    if a == b {
+        return pe_math.DQuat.identity()
+    }
+    let cos = DVec3.dot(a, b)
+    if cos < -1.0 + 1.0e-12 {
+        let (side, _, _) = basis_mat(a)
+        return pe_math.DQuat.from_xyzw(side.x, side.y, side.z, 0.0)
+    }
+    let ax = DVec3.cross(a, b)
+    pe_math.DQuat.from_xyzw(ax.x, ax.y, ax.z, 1.0 + cos).normalize()
+}
+
+/// Orientation of an upright (+Y) shape leaning along `way` without twisting back-to-front (`reach.rs::stand`).
+@deterministic
+pub fn reach_stand(way: DVec3) -> Option<pe_math.DQuat> {
+    if !(std.f64.is_finite(way.x) && std.f64.is_finite(way.y) && std.f64.is_finite(way.z)) {
+        return .None
+    }
+    if DVec3.length(way) <= REACH_NONE {
+        return .None
+    }
+    let over = pe_math.DQuat.from_xyzw(0.0, 0.0, 1.0, 0.0)
+    if way.y < 0.0 {
+        .Some(reach_turn(DVec3.new(0.0, -1.0, 0.0), way).mul_quat(over))
+    } else {
+        .Some(reach_turn(DVec3.Y, way))
+    }
+}
+
+/// Exact inverse of a rigid/affine `DAffine3` for transforming `to` into `parent` space.
+@deterministic
+priv fn daffine_inverse(a: DAffine3) -> Option<DAffine3> {
+    let c0 = a.x_axis; let c1 = a.y_axis; let c2 = a.z_axis
+    let r0 = DVec3.cross(c1, c2)
+    let r1 = DVec3.cross(c2, c0)
+    let r2 = DVec3.cross(c0, c1)
+    let det = DVec3.dot(c0, r0)
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1.0e-18 {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let ix = DVec3.new(r0.x * inv_det, r1.x * inv_det, r2.x * inv_det)
+    let iy = DVec3.new(r0.y * inv_det, r1.y * inv_det, r2.y * inv_det)
+    let iz = DVec3.new(r0.z * inv_det, r1.z * inv_det, r2.z * inv_det)
+    let nt = -a.translation
+    let inv_t = ix * nt.x + iy * nt.y + iz * nt.z
+    .Some(DAffine3 { x_axis: ix, y_axis: iy, z_axis: iz, translation: inv_t })
+}
+
+/// Transform of this reach part relative to its parent (`reach.rs::Reach::local`, `333c7d491`).
+@deterministic
+pub fn ModelReach.local(r: ModelReach, above: DAffine3, other: DAffine3) -> DAffine3 {
+    let target_world = other.transform_point3(r.at)
+    let raw_way = match daffine_inverse(above) {
+        .Some(inv) => inv.transform_point3(target_world) - r.from
+        .None => r.way
+    }
+    let finite = std.f64.is_finite(raw_way.x) && std.f64.is_finite(raw_way.y) && std.f64.is_finite(raw_way.z)
+    let way = if !finite || unwrap.dvec3_distance(raw_way, r.way) < 1.0e-9 { r.way } else { raw_way }
+    let turn = reach_turn(r.way, way)
+    let wlen = DVec3.length(way)
+    let start = match r.run {
+        .Some(run) => run.start(wlen)
+        .None => 0.0
+    }
+    let dir = if wlen > 1.0e-15 { way * (1.0 / wlen) } else { DVec3.ZERO }
+    DAffine3.from_scale_rotation_translation(DVec3.ONE, turn, r.from + dir * start)
+}
+
+/// Distance between near and far endpoints of reach part `i` under transforms `at` (`reach.rs::distance`).
+@deterministic
+pub fn reach_distance(parts: [ModelPart], i: u64, at: [DAffine3]) -> f64 {
+    let .Some(r) = parts[i].reach else { return 0.0 }
+    let .Some(up) = parts[i].parent else { return 0.0 }
+    unwrap.dvec3_distance(at[up].transform_point3(r.from), at[r.to].transform_point3(r.at))
+}
+
+/// Whether two reach parts connect the same two endpoints from opposite sides (e.g. cylinder + rod of a ram).
+@deterministic
+pub fn reach_halves(parts: [ModelPart], a: u64, b: u64) -> bool {
+    let .Some(p) = parts[a].reach else { return false }
+    let .Some(q) = parts[b].reach else { return false }
+    let pa = parts[a].parent
+    let pb = parts[b].parent
+    let match_a = match pa { .Some(u) => u == q.to, .None => false }
+    let match_b = match pb { .Some(u) => u == p.to, .None => false }
+    match_a && match_b
+        && unwrap.dvec3_distance(p.from, q.at) < 1.0e-4
+        && unwrap.dvec3_distance(q.from, p.at) < 1.0e-4
+}
+
+/// Min and max projection of a reach part's solid along its rest direction (`reach.rs::extent`).
+@deterministic
+pub fn reach_extent(p: ModelPart) -> [f64; 2] {
+    let dir = match p.reach {
+        .Some(r) => unwrap.dvec3_normalize_or(r.way, DVec3.Y)
+        .None => DVec3.Y
+    }
+    let lo = 0.0
+    let hi = 0.0
+    for k in 0u64..p.solid.points.len() {
+        let proj = DVec3.dot(p.solid.points[k], dir)
+        if proj < lo { lo = proj }
+        if proj > hi { hi = proj }
+    }
+    [lo, hi]
+}
+
+/// Joint ancestry paths for each part; a reach part inherits paths from both endpoints (`reach.rs::paths`).
+pub fn reach_paths(parts: [ModelPart]) -> Vec<Vec<Vec<u64>>> {
+    let n = parts.len()
+    let out = Vec.with_capacity<Vec<Vec<u64>>>(n)
+    for i in 0u64..n {
+        let own = Vec.new<Vec<u64>>()
+        match parts[i].parent {
+            .Some(par) => {
+                for pi in 0u64..out[par].len() {
+                    let cp = Vec.with_capacity<u64>(out[par][pi].len() + 1u64)
+                    for k in 0u64..out[par][pi].len() { cp.push(out[par][pi][k]) }
+                    own.push(move cp)
+                }
+            }
+            .None => {
+                own.push(Vec.new<u64>())
+            }
+        }
+        if parts[i].reach is .Some(r) {
+            for pi in 0u64..out[r.to].len() {
+                let cp = Vec.with_capacity<u64>(out[r.to][pi].len() + 1u64)
+                for k in 0u64..out[r.to][pi].len() { cp.push(out[r.to][pi][k]) }
+                own.push(move cp)
+            }
+        }
+        if parts[i].joint is .Some(_) {
+            for pi in 0u64..own.len() {
+                own[pi].push(i)
+            }
+        }
+        out.push(move own)
+    }
+    out
+}
+
+/// Returns the sorted distinct joint indices that move parts `a` and `b` relative to each other (`reach.rs::between`).
+pub fn reach_between(a_paths: [Vec<u64>], b_paths: [Vec<u64>]) -> Vec<u64> {
+    let total = a_paths.len() + b_paths.len()
+    if total == 0u64 { return Vec.new<u64>() }
+    let shortest = 0xffff_ffff_ffff_ffffu64
+    for i in 0u64..a_paths.len() {
+        if a_paths[i].len() < shortest { shortest = a_paths[i].len() }
+    }
+    for i in 0u64..b_paths.len() {
+        if b_paths[i].len() < shortest { shortest = b_paths[i].len() }
+    }
+    let same = 0u64
+    while same < shortest {
+        let ref_val = if !a_paths.is_empty() { a_paths[0u64][same] } else { b_paths[0u64][same] }
+        let all_match = true
+        for i in 0u64..a_paths.len() {
+            if a_paths[i][same] != ref_val { all_match = false; break }
+        }
+        if all_match {
+            for i in 0u64..b_paths.len() {
+                if b_paths[i][same] != ref_val { all_match = false; break }
+            }
+        }
+        if all_match { same += 1u64 } else { break }
+    }
+    let set = std.BTreeSet.new<u64>()
+    let out = Vec.new<u64>()
+    for i in 0u64..a_paths.len() {
+        for k in same..a_paths[i].len() {
+            let v = a_paths[i][k]
+            if !set.contains(v) { let _ = set.insert(v); out.push(v) }
+        }
+    }
+    for i in 0u64..b_paths.len() {
+        for k in same..b_paths[i].len() {
+            let v = b_paths[i][k]
+            if !set.contains(v) { let _ = set.insert(v); out.push(v) }
+        }
+    }
+    let si = 1u64
+    while si < out.len() {
+        let key = out[si]
+        let sj = si
+        while sj > 0u64 && key < out[sj - 1u64] { out[sj] = out[sj - 1u64]; sj -= 1u64 }
+        out[sj] = key
+        si += 1u64
+    }
+    out
+}
+
+/// Radians or metres range of a joint (`reach.rs::range`). Returns `None` for an unlimited slider.
+@deterministic
+pub fn joint_motion_range(p: ModelPart) -> Option<[f64; 2]> {
+    let .Some(j) = p.joint else { return .None }
+    match j.limits {
+        .Some(l) => .Some(l)
+        .None => match j.kind {
+            .Slider => .None
+            .Hinge => .Some([-pe_math.PI_F64, pe_math.PI_F64])
+            .Ball => .Some([-pe_math.PI_F64 * 0.25, pe_math.PI_F64 * 0.25])
+            .Spin | .Screw => .Some([0.0, pe_math.TAU_F64])
+        }
+    }
+}
+
+/// Evaluates world transforms of all parts at one moment of a clip (`reach.rs::during`).
+@deterministic
+pub fn reach_world_during(parts: [ModelPart], clip: ModelClip, time: f64) -> Vec<DAffine3> {
+    let n = parts.len()
+    let out = Vec.with_capacity<DAffine3>(n)
+    for i in 0u64..n {
+        let above = match parts[i].parent {
+            .Some(k) => out[k]
+            .None => DAffine3.identity()
+        }
+        let local = match parts[i].reach {
+            .Some(r) => r.local(above, out[r.to])
+            .None => {
+                let tr_xf = DAffine3.from_translation(parts[i].origin)
+                for ti in 0u64..clip.tracks.len() {
+                    if clip.tracks[ti].target == .Part(i) {
+                        tr_xf = clip.tracks[ti].at(time)
+                        break
+                    }
+                }
+                tr_xf
+            }
+        }
+        out.push(if parts[i].parent is .Some(_) { above.mul(local) } else { local })
+    }
+    out
+}
+
+/// Evaluates world transforms for all parts given explicit per-joint values (after coupled `follow` expansion).
+@deterministic
+pub fn world_from_joint_values(parts: [ModelPart], values: [f64]) -> Vec<DAffine3> {
+    let n = parts.len()
+    let out = Vec.with_capacity<DAffine3>(n)
+    for i in 0u64..n {
+        let above = match parts[i].parent {
+            .Some(k) => out[k]
+            .None => DAffine3.identity()
+        }
+        let local = match parts[i].reach {
+            .Some(r) => r.local(above, out[r.to])
+            .None => {
+                let rest = DAffine3.from_translation(parts[i].origin)
+                match parts[i].joint {
+                    .Some(j) => {
+                        let v = if i < values.len() { values[i] } else { 0.0 }
+                        if v != 0.0 { rest.mul(j.motion(v)) } else { rest }
+                    }
+                    .None => rest
+                }
+            }
+        }
+        out.push(if parts[i].parent is .Some(_) { above.mul(local) } else { local })
+    }
+    out
+}
+
+priv fn clip_carries_part(parts: [ModelPart], clip: ModelClip, part_idx: u64) -> bool {
+    for ti in 0u64..clip.tracks.len() {
+        if clip.tracks[ti].target == .Part(part_idx) { return true }
+    }
+    if parts[part_idx].parent is .Some(par) {
+        if clip_carries_part(parts, clip, par) { return true }
+    }
+    if parts[part_idx].reach is .Some(r) {
+        if clip_carries_part(parts, clip, r.to) { return true }
+    }
+    false
+}
+
+/// Samples all poses between `a` and `b` over independent leading joints and clip timestamps,
+/// returning `(distances, all_bounded)`.
+priv fn sample_reach_distances(
+    parts: [ModelPart],
+    clips: [ModelClip],
+    part_i: u64,
+    up: u64,
+    to: u64,
+) -> (Vec<f64>, bool) {
+    let paths = reach_paths(parts)
+    let raw_joints = reach_between(paths[up].view_of(), paths[to].view_of())
+    let leaders = std.BTreeSet.new<u64>()
+    let leader_list = Vec.new<u64>()
+    for k in 0u64..raw_joints.len() {
+        let h = follow_head(parts, raw_joints[k])
+        if !leaders.contains(h) { let _ = leaders.insert(h); leader_list.push(h) }
+    }
+    let known_j = Vec.new<u64>()
+    let known_r = Vec.new<[f64; 2]>()
+    for li in 0u64..leader_list.len() {
+        let j = leader_list[li]
+        if joint_motion_range(parts[j]) is .Some(rng) {
+            known_j.push(j)
+            known_r.push(rng)
+        }
+    }
+    let all_bounded = known_j.len() == leaders.len()
+    let dists = Vec.new<f64>()
+
+    // Grid sweep over leading joint ranges (`reach.rs::spread`)
+    let steps: u64 = match known_r.len() {
+        0u64 => 0u64
+        1u64 => 128u64
+        2u64 => 24u64
+        3u64 => 8u64
+        4u64 | 5u64 => 4u64
+        _ => 2u64
+    }
+    let combos = Vec.new<Vec<f64>>()
+    combos.push(Vec.new<f64>())
+    for ki in 0u64..known_r.len() {
+        let lo = known_r[ki][0u64]
+        let hi = known_r[ki][1u64]
+        let s = if ki >= 6u64 { 1u64 } else { steps }
+        let next = Vec.with_capacity<Vec<f64>>(combos.len() * (s + 1u64))
+        for ci in 0u64..combos.len() {
+            for step in 0u64..(s + 1u64) {
+                let row = Vec.with_capacity<f64>(combos[ci].len() + 1u64)
+                for p in 0u64..combos[ci].len() { row.push(combos[ci][p]) }
+                let val = if s == 0u64 { hi } else { lo + (hi - lo) * step.to_f64() / s.to_f64() }
+                row.push(val)
+                next.push(move row)
+            }
+        }
+        combos = move next
+    }
+    for ci in 0u64..combos.len() {
+        let own = Vec.filled<f64>(parts.len(), 0.0)
+        for ki in 0u64..known_j.len() {
+            own[known_j[ki]] = combos[ci][ki]
+        }
+        let vals = follow_values_from_slice(parts, own.view_of())
+        let at = world_from_joint_values(parts, vals.view_of())
+        dists.push(reach_distance(parts, part_i, at.view_of()))
+    }
+    for ci in 0u64..clips.len() {
+        let c = clips[ci]
+        let times = Vec.new<f64>()
+        times.push(0.0)
+        times.push(c.seconds)
+        for ti in 0u64..c.tracks.len() {
+            for ki in 0u64..c.tracks[ti].keys.len() {
+                times.push(c.tracks[ti].keys[ki].time)
+            }
+        }
+        for ti in 0u64..times.len() {
+            let at = reach_world_during(parts, c, times[ti])
+            dists.push(reach_distance(parts, part_i, at.view_of()))
+        }
+    }
+    (move dists, all_bounded)
+}
+
+@deterministic
+priv fn round4_m(x: f64) -> f64 {
+    let scaled = x * 10000.0
+    let fl = std.f64.floor(scaled)
+    let r = if scaled - fl >= 0.5 { fl + 1.0 } else { fl }
+    let q = r / 10000.0
+    if q == 0.0 { 0.0 } else { q }
+}
+
+@deterministic
+priv fn dquat_rot_vec(q: pe_math.DQuat, v: DVec3) -> DVec3 {
+    let r = q.mul_vec3(pe_math.DVec3.new(v.x, v.y, v.z))
+    DVec3.new(r.x, r.y, r.z)
+}
+
+@deterministic
+priv fn key_apart(tip: DVec3, a: TrackKey, b: TrackKey) -> f64 {
+    let ea = a.translation + dquat_rot_vec(a.rotation, tip)
+    let eb = b.translation + dquat_rot_vec(b.rotation, tip)
+    unwrap.f64_max(unwrap.dvec3_distance(a.translation, b.translation), unwrap.dvec3_distance(ea, eb))
+}
+
+@deterministic
+priv fn key_mix(a: TrackKey, b: TrackKey, time: f64) -> TrackKey {
+    let x = if b.time > a.time { unwrap.f64_clamp((time - a.time) / (b.time - a.time), 0.0, 1.0) } else { 0.0 }
+    TrackKey {
+        time
+        translation: DVec3.lerp(a.translation, b.translation, x)
+        rotation: dquat_slerp(a.rotation, b.rotation, x)
+        scale: DVec3.ONE
+    }
+}
+
+/// Adaptive reach clip track sampler (`eval/reaches.rs::track`, `333c7d491`).
+priv fn build_reach_clip_track(parts: [ModelPart], clip: ModelClip, i: u64) -> Option<ModelTrack> {
+    let .Some(r) = parts[i].reach else { return .None }
+    let .Some(up) = parts[i].parent else { return .None }
+    let times = Vec.new<f64>()
+    times.push(0.0)
+    times.push(clip.seconds)
+    for ti in 0u64..clip.tracks.len() {
+        for ki in 0u64..clip.tracks[ti].keys.len() {
+            times.push(clip.tracks[ti].keys[ki].time)
+        }
+    }
+    // Sort and dedup times
+    let si = 1u64
+    while si < times.len() {
+        let key = times[si]
+        let sj = si
+        while sj > 0u64 && key < times[sj - 1u64] { times[sj] = times[sj - 1u64]; sj -= 1u64 }
+        times[sj] = key
+        si += 1u64
+    }
+    let dedup = Vec.with_capacity<f64>(times.len())
+    for k in 0u64..times.len() {
+        if dedup.is_empty() || times[k] - dedup[dedup.len() - 1u64] >= REACH_CLIP_JUMP * 0.5 {
+            dedup.push(times[k])
+        }
+    }
+    if dedup.len() < 2u64 { return .None }
+
+    let eval_key = |t: f64| -> TrackKey {
+        let at = reach_world_during(parts, clip, t)
+        let local = r.local(at[up], at[r.to])
+        let rot = dmat3_to_dquat(local.x_axis, local.y_axis, local.z_axis)
+        TrackKey { time: t, translation: local.translation, rotation: rot, scale: DVec3.ONE }
+    }
+    let dir = unwrap.dvec3_normalize_or(r.way, DVec3.Y)
+    let tip = dir * reach_extent(parts[i])[1u64]
+    let stray = REACH_CLIP_STRAY * 0.5
+
+    let all = Vec.with_capacity<TrackKey>(64u64)
+    all.push(eval_key(dedup[0u64]))
+    for wi in 0u64..(dedup.len() - 1u64) {
+        let t0 = dedup[wi]
+        let t1 = dedup[wi + 1u64]
+        let steps_u64 = 4u64
+        let max_by_jump = std.f64.ceil((t1 - t0) / REACH_CLIP_JUMP).to_u64()
+        let actual_steps = if max_by_jump < 1u64 { 1u64 } else if steps_u64 < max_by_jump { steps_u64 } else { max_by_jump }
+        for k in 1u64..(actual_steps + 1u64) {
+            let tk = if k == actual_steps { t1 } else { t0 + (t1 - t0) * k.to_f64() / actual_steps.to_f64() }
+            let open = Vec.with_capacity<TrackKey>(16u64)
+            open.push(eval_key(tk))
+            while !open.is_empty() {
+                let b = open[open.len() - 1u64]
+                let a = all[all.len() - 1u64]
+                let mid_t = (a.time + b.time) * 0.5
+                let mid_k = eval_key(mid_t)
+                if b.time - a.time > REACH_CLIP_JUMP * 1.5
+                    && all.len() + open.len() < REACH_CLIP_MAX_SAMPLES
+                    && key_apart(tip, mid_k, key_mix(a, b, mid_t)) > stray
+                {
+                    open.push(mid_k)
+                } else {
+                    all.push(clone_track_key(b))
+                    let _ = try open.pop()
+                }
+            }
+        }
+    }
+
+    // Thin collinear spans & align quaternion hemisphere sign
+    let keys = Vec.with_capacity<TrackKey>(all.len())
+    keys.push(clone_track_key(all[0u64]))
+    let from = 0u64
+    while from + 1u64 < all.len() {
+        let to_i = from + 1u64
+        let step_r = 1u64
+        while to_i + 1u64 < all.len() {
+            let cand = if to_i + step_r < all.len() { to_i + step_r } else { all.len() - 1u64 }
+            let fits = true
+            for k in (from + 1u64)..cand {
+                if key_apart(tip, all[k], key_mix(all[from], all[cand], all[k].time)) > stray {
+                    fits = false
+                    break
+                }
+            }
+            if fits {
+                to_i = cand
+                step_r = step_r * 2u64
+            } else if step_r > 1u64 {
+                step_r = 1u64
+            } else {
+                break
+            }
+        }
+        keys.push(clone_track_key(all[to_i]))
+        from = to_i
+    }
+    for k in 1u64..keys.len() {
+        if keys[k].rotation.dot(keys[k - 1u64].rotation) < 0.0 {
+            let q = keys[k].rotation
+            keys[k].rotation = pe_math.DQuat.from_xyzw(-q.x, -q.y, -q.z, -q.w)
+        }
+    }
+    let rest = TrackKey { time: 0.0, translation: parts[i].origin, rotation: pe_math.DQuat.identity(), scale: DVec3.ONE }
+    let moved = false
+    for k in 0u64..keys.len() {
+        if key_apart(tip, keys[k], rest) > 1.0e-7 { moved = true; break }
+    }
+    if moved { .Some(ModelTrack { target: .Part(i), keys: move keys }) } else { .None }
+}
+
+priv fn clone_track_key(k: TrackKey) -> TrackKey {
+    TrackKey { time: k.time, translation: k.translation, rotation: k.rotation, scale: k.scale }
+}
+
+/// Converts a pure rotation basis `(x_axis, y_axis, z_axis)` to a unit `DQuat` (Shepperd's method).
+@deterministic
+pub fn dmat3_to_dquat(x_axis: DVec3, y_axis: DVec3, z_axis: DVec3) -> pe_math.DQuat {
+    let m00 = x_axis.x; let m10 = x_axis.y; let m20 = x_axis.z
+    let m01 = y_axis.x; let m11 = y_axis.y; let m21 = y_axis.z
+    let m02 = z_axis.x; let m12 = z_axis.y; let m22 = z_axis.z
+    let tr = m00 + m11 + m22
+    if tr > 0.0 {
+        let s = std.f64.sqrt(tr + 1.0) * 2.0
+        return pe_math.DQuat.from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s).normalize()
+    }
+    if m00 > m11 && m00 > m22 {
+        let s = std.f64.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        return pe_math.DQuat.from_xyzw(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).normalize()
+    }
+    if m11 > m22 {
+        let s = std.f64.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        return pe_math.DQuat.from_xyzw((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s).normalize()
+    }
+    let s = std.f64.sqrt(1.0 + m22 - m00 - m11) * 2.0
+    pe_math.DQuat.from_xyzw((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s).normalize()
+}
+
+/// Validates and settles all reach parts (`eval/reaches.rs::settle`, `333c7d491`):
+/// checks joint-on-reach, bone-skinned reach, motionless ends, spawns stretching piece
+/// runs `<name>_2.._<count>`, rejects direct clip tracks on reach parts, and appends
+/// sampled reach clip tracks!
+pub fn settle_reaches(
+    doc: Doc,
+    mut parts: Vec<ModelPart>,
+    mut clips: Vec<ModelClip>,
+    skeleton: Option<Skeleton>,
+) fails { Fault } {
+    let any_reach = false
+    for i in 0u64..parts.len() {
+        if parts[i].reach is .Some(_) { any_reach = true; break }
+    }
+    if !any_reach { return }
+
+    // 1. Validate bodies & skeleton compatibility (`eval/reaches.rs::bodies`)
+    for i in 0u64..parts.len() {
+        if parts[i].joint is .Some(_) {
+            let cur = parts[i].parent
+            while cur is .Some(k) {
+                if parts[k].reach is .Some(_) {
+                    fail Fault.new(
+                        "joint_on_reach",
+                        "`${parts[i].name}` has a joint on `${parts[k].name}`, which reaches between two other parts.",
+                    ).with_part(parts[i].name).with_fix("Hang `${parts[i].name}` on one of the parts that `${parts[k].name}` reaches between.")
+                }
+                if parts[k].joint is .Some(_) { break }
+                cur = parts[k].parent
+            }
+        }
+        if parts[i].reach is .Some(r) {
+            if skeleton is .Some(sk) {
+                // Check ancestry of both ends for skinning weights
+                let check_chain = |start: Option<u64>| -> Option<str> {
+                    let c = start
+                    while c is .Some(k) {
+                        if sk.weights.get_view(k) is .Some(_) { return .Some(parts[k].name.clone()) }
+                        c = parts[k].parent
+                    }
+                    .None
+                }
+                if check_chain(parts[i].parent) is .Some(bname) {
+                    fail Fault.new("reach_bone", "`${parts[i].name}` reaches from `${bname}`, which bones carry.")
+                        .with_part(parts[i].name)
+                }
+                if check_chain(.Some(r.to)) is .Some(bname) {
+                    fail Fault.new("reach_bone", "`${parts[i].name}` reaches to `${bname}`, which bones carry.")
+                        .with_part(parts[i].name)
+                }
+            }
+        }
+    }
+
+    // 2. Validate ends move against each other, digest, and spawn stretching pieces
+    let orig_len = parts.len()
+    let extra_parts = Vec.new<ModelPart>()
+    for i in 0u64..orig_len {
+        let .Some(r) = parts[i].reach else { continue }
+        let .Some(up) = parts[i].parent else { continue }
+        let pname = parts[i].name.clone()
+
+        let paths = reach_paths(parts.view_of())
+        let rel_joints = reach_between(paths[up].view_of(), paths[r.to].view_of())
+        let clip_moves = false
+        for ci in 0u64..clips.len() {
+            if clip_carries_part(parts.view_of(), clips[ci], up) || clip_carries_part(parts.view_of(), clips[ci], r.to) {
+                clip_moves = true
+                break
+            }
+        }
+        if up == r.to || (rel_joints.is_empty() && !clip_moves) {
+            fail Fault.new(
+                "reach_still",
+                if up == r.to { "Both places of `${pname}` are on `${parts[up].name}`." }
+                else { "Nothing moves `${parts[up].name}` and `${parts[r.to].name}` against each other, so `${pname}` has nothing to follow." },
+            ).with_part(pname)
+        }
+
+        // Lookup stretch pitch from doc
+        let pitch_opt: Option<f64> = .None
+        for di in 0u64..doc.parts.len() {
+            if doc.parts[di].name == pname {
+                if doc.parts[di].reach is .Some(dr) { pitch_opt = dr.stretch }
+                break
+            }
+        }
+
+        // Update part digest with reach parameters
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_str("modeler part that reaches")
+        h.update_str(parts[i].digest)
+        h.update_str(parts[r.to].name)
+        parts[i].digest = h.finish_hex()
+
+        if pitch_opt is .Some(pitch) {
+            let long = reach_extent(parts[i])[1u64]
+            if long < 1.0e-4 {
+                fail Fault.new("reach_shape", "`${pname}` has nothing above its origin (model upright along +Y).").with_part(pname)
+            }
+            let length = if pitch > 0.0 {
+                let mult = std.f64.floor(long / pitch + 0.5)
+                mult * pitch
+            } else {
+                long
+            }
+            if length <= 0.0 {
+                fail Fault.new("reach_shape", "Pattern of `${pname}` repeats every ${pitch} m, longer than ${round4_m(long)} m part.").with_part(pname)
+            }
+            let (dists, whole) = sample_reach_distances(parts.view_of(), clips.view_of(), i, up, r.to)
+            if !whole {
+                fail Fault.new("reach_endless", "A slider between the ends of `${pname}` has no limits.").with_part(pname)
+            }
+            let far = 0.0
+            for di in 0u64..dists.len() {
+                if dists[di] > far { far = dists[di] }
+            }
+            let raw_cnt = std.f64.ceil((far - 1.0e-5) / length)
+            let count = if raw_cnt < 1.0 { 1u64 } else { raw_cnt.to_u64() }
+            if count > REACH_MAX_PIECES {
+                fail Fault.new(
+                    "reach_pieces",
+                    "`${pname}` is ${round4_m(length)} m long and needs ${count} pieces to span ${round4_m(far)} m (max ${REACH_MAX_PIECES}).",
+                ).with_part(pname)
+            }
+            let r0 = ModelReach {
+                from: r.from, to: r.to, at: r.at, way: r.way
+                run: .Some(ReachRun { first: i, piece: 0u64, count, length, pitch })
+            }
+            parts[i].reach = .Some(r0)
+            let wdir = unwrap.dvec3_normalize_or(r.way, DVec3.Y)
+            let wlen = DVec3.length(r.way)
+            for k in 1u64..count {
+                let called = "${pname}_${k + 1u64}"
+                for pi in 0u64..parts.len() {
+                    if parts[pi].name == called {
+                        fail Fault.new("reach_name", "Stretching `${pname}` needs `${called}`, which already exists.").with_part(pname)
+                    }
+                }
+                let rk = ReachRun { first: i, piece: k, count, length, pitch }
+                let ph = pe_codec.Blake3Hasher.new()
+                ph.update_str(parts[i].digest)
+                ph.update_u64_le(k)
+                extra_parts.push(ModelPart {
+                    name: move called
+                    parent: parts[i].parent
+                    origin: r.from + wdir * rk.start(wlen)
+                    solid: parts[i].solid.clone_solid()
+                    material: parts[i].material
+                    joint: .None
+                    sockets: Vec.new<ModelSocket>()
+                    decals: Vec.new<ModelDecal>()
+                    colliders: Vec.new<ModelCollider>()
+                    morphs: Vec.new<MorphTarget>()
+                    touches: Vec.new<str>()
+                    mass: .None
+                    digest: ph.finish_hex()
+                    reach: .Some(ModelReach { from: r.from, to: r.to, at: r.at, way: r.way, run: .Some(rk) })
+                    follows: .None
+                })
+            }
+        }
+    }
+    for ei in 0u64..extra_parts.len() {
+        let ep = extra_parts[ei]
+        parts.push(ModelPart {
+            name: ep.name.clone(), parent: ep.parent, origin: ep.origin, solid: ep.solid.clone_solid()
+            material: ep.material, joint: .None, sockets: Vec.new<ModelSocket>(), decals: Vec.new<ModelDecal>()
+            colliders: Vec.new<ModelCollider>(), morphs: Vec.new<MorphTarget>(), touches: Vec.new<str>()
+            mass: .None, digest: ep.digest.clone(), reach: ep.reach, follows: .None
+        })
+    }
+
+    // 3. Reject direct clip tracks on reach parts & append sampled tracks (`eval/reaches.rs`)
+    for ci in 0u64..clips.len() {
+        for ti in 0u64..clips[ci].tracks.len() {
+            if clips[ci].tracks[ti].target is .Part(pi) {
+                if parts[pi].reach is .Some(_) {
+                    fail Fault.new(
+                        "clip_reach",
+                        "Clip `${clips[ci].name}` moves `${parts[pi].name}`, which reaches between two other parts and follows automatically.",
+                    ).with_part(parts[pi].name)
+                }
+            }
+        }
+        let added = Vec.new<ModelTrack>()
+        for i in 0u64..parts.len() {
+            let .Some(r) = parts[i].reach else { continue }
+            let moved = match parts[i].parent {
+                .Some(up) => clip_carries_part(parts.view_of(), clips[ci], up)
+                .None => false
+            } || clip_carries_part(parts.view_of(), clips[ci], r.to)
+            if moved {
+                if build_reach_clip_track(parts.view_of(), clips[ci], i) is .Some(tr) {
+                    added.push(move tr)
+                }
+            }
+        }
+        for ai in 0u64..added.len() {
+            let keys_cp = Vec.with_capacity<TrackKey>(added[ai].keys.len())
+            for ki in 0u64..added[ai].keys.len() {
+                let k = added[ai].keys[ki]
+                keys_cp.push(TrackKey { time: k.time, translation: k.translation, rotation: k.rotation, scale: k.scale })
+            }
+            clips[ci].tracks.push(ModelTrack { target: added[ai].target, keys: move keys_cp })
+        }
+    }
+}
+
+/// Checks every reach connection across its pose range for gaps (`reach_apart`) or overhangs
+/// (`reach_too_long`) (`kernel/check/reach.rs`, `333c7d491`).
+pub fn check_model_reaches(model: Model) -> Vec<Finding> {
+    let findings = Vec.new<Finding>()
+    let parts = model.parts.view_of()
+    let seen = Vec.filled<bool>(parts.len(), false)
+    for i in 0u64..parts.len() {
+        if seen[i] { continue }
+        let .Some(r) = parts[i].reach else { continue }
+        let .Some(up) = parts[i].parent else { continue }
+        let near_ids = Vec.new<u64>()
+        let far_ids = Vec.new<u64>()
+        near_ids.push(i)
+        seen[i] = true
+        for j in (i + 1u64)..parts.len() {
+            if seen[j] { continue }
+            let .Some(q) = parts[j].reach else { continue }
+            let same_way = parts[j].parent == parts[i].parent
+                && q.to == r.to
+                && unwrap.dvec3_distance(r.from, q.from) < 1.0e-4
+                && unwrap.dvec3_distance(r.at, q.at) < 1.0e-4
+            if same_way {
+                near_ids.push(j)
+                seen[j] = true
+            } else if reach_halves(parts, i, j) {
+                far_ids.push(j)
+                seen[j] = true
+            }
+        }
+        let way = unwrap.dvec3_normalize_or(r.way, DVec3.Y)
+        let max_thick = 0.0
+        for ni in 0u64..near_ids.len() {
+            let ps = parts[near_ids[ni]].solid.points.view_of()
+            for k in 0u64..ps.len() {
+                let perp = ps[k] - way * DVec3.dot(ps[k], way)
+                let d = DVec3.length(perp)
+                if d > max_thick { max_thick = d }
+            }
+        }
+        for fi in 0u64..far_ids.len() {
+            let ps = parts[far_ids[fi]].solid.points.view_of()
+            for k in 0u64..ps.len() {
+                let perp = ps[k] - way * DVec3.dot(ps[k], way)
+                let d = DVec3.length(perp)
+                if d > max_thick { max_thick = d }
+            }
+        }
+        let eye = max_thick * 1.5 + REACH_CHECK_SLACK
+        let (dists, _) = sample_reach_distances(parts, model.clips.view_of(), i, up, r.to)
+        let worst_gap = 0.0
+        let worst_over = 0.0
+        for di in 0u64..dists.len() {
+            let d = dists[di]
+            let segs = Vec.with_capacity<[f64; 2]>(near_ids.len() + far_ids.len())
+            let near_tail = 0.0
+            let far_tail = 0.0
+            for ni in 0u64..near_ids.len() {
+                let p = parts[near_ids[ni]]
+                let ext = reach_extent(p)
+                if -ext[0u64] > near_tail { near_tail = -ext[0u64] }
+                let hi = match p.reach {
+                    .Some(pr) => if pr.run is .Some(_) { unwrap.f64_max(ext[1u64], d) } else { ext[1u64] }
+                    .None => ext[1u64]
+                }
+                segs.push([ext[0u64], hi])
+            }
+            for fi in 0u64..far_ids.len() {
+                let p = parts[far_ids[fi]]
+                let ext = reach_extent(p)
+                if -ext[0u64] > far_tail { far_tail = -ext[0u64] }
+                let hi = match p.reach {
+                    .Some(pr) => if pr.run is .Some(_) { unwrap.f64_max(ext[1u64], d) } else { ext[1u64] }
+                    .None => ext[1u64]
+                }
+                segs.push([d - hi, d - ext[0u64]])
+            }
+            // Sort intervals by start
+            let si = 1u64
+            while si < segs.len() {
+                let key = segs[si]
+                let sj = si
+                while sj > 0u64 && key[0u64] < segs[sj - 1u64][0u64] { segs[sj] = segs[sj - 1u64]; sj -= 1u64 }
+                segs[sj] = key
+                si += 1u64
+            }
+            let at_pos = 0.0
+            let gap = 0.0
+            for si2 in 0u64..segs.len() {
+                if segs[si2][0u64] - at_pos > gap { gap = segs[si2][0u64] - at_pos }
+                if segs[si2][1u64] > at_pos { at_pos = segs[si2][1u64] }
+            }
+            if d - at_pos > gap { gap = d - at_pos }
+            if gap > worst_gap { worst_gap = gap }
+
+            // Check overhangs past opposite pin
+            for ni in 0u64..near_ids.len() {
+                let p = parts[near_ids[ni]]
+                let ext = reach_extent(p)
+                let pad = match p.reach {
+                    .Some(pr) => match pr.run { .Some(rn) => unwrap.f64_max(far_tail, rn.pitch), .None => unwrap.f64_max(far_tail, eye) }
+                    .None => unwrap.f64_max(far_tail, eye)
+                }
+                let over = ext[1u64] - d - pad
+                if over > worst_over { worst_over = over }
+            }
+            for fi in 0u64..far_ids.len() {
+                let p = parts[far_ids[fi]]
+                let ext = reach_extent(p)
+                let pad = match p.reach {
+                    .Some(pr) => match pr.run { .Some(rn) => unwrap.f64_max(near_tail, rn.pitch), .None => unwrap.f64_max(near_tail, eye) }
+                    .None => unwrap.f64_max(near_tail, eye)
+                }
+                let over = ext[1u64] - d - pad
+                if over > worst_over { worst_over = over }
+            }
+        }
+        if worst_gap > REACH_CHECK_SLACK {
+            let f = Finding.new(
+                .Warning,
+                "reach_apart",
+                "Reach `${parts[i].name}` leaves a ${round4_m(worst_gap)} m gap between its ends.",
+                "Make the reaching part longer or enable `stretch`.",
+            )
+            f.parts.push(parts[i].name.clone())
+            findings.push(move f)
+        }
+        if worst_over > REACH_CHECK_SLACK {
+            let f = Finding.new(
+                .Warning,
+                "reach_too_long",
+                "Reach `${parts[i].name}` sticks out ${round4_m(worst_over)} m past its far pin.",
+                "Shorten the reaching part or limit the driving joint.",
+            )
+            f.parts.push(parts[i].name.clone())
+            findings.push(move f)
+        }
+    }
+    findings
+}

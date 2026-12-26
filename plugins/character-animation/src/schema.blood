@@ -1,0 +1,1456 @@
+/// Unified schema for `pe-animation` (`id = "character-animation"`):
+/// `AnimationConfig`, Venom v2 `@component` / `@state` / `@world_coord` metadata anchors,
+/// validation helpers, and component families 1–4 (`MotionBank`, `Performer`, `Rig`,
+/// `Posture`, `ContactIndex`, `MotionPage`, `Library`, `Mover`, `MotionDetails`, `Warp`,
+/// `Follower`, `AttentionPlan`, `Attention`, `AttentionStyle`, `AttentionMember`).
+/// 1:1 port of `plugins/character-animation/src/schema.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+pub const PLUGIN_ID: str = "character-animation"
+pub const SNAPSHOT_MAGIC: u32 = 0x4e414550u32 // "PEAN" LE
+pub const SNAPSHOT_VERSION: u32 = 1u32
+
+pub const MAX_RIG_JOINTS: u64 = 4096u64
+pub const MAX_RIG_CHAINS: u64 = 128u64
+pub const MAX_RIG_DIGITS: u64 = 128u64
+pub const MAX_RIG_SPRINGS: u64 = 256u64
+pub const MAX_RIG_COLLIDERS: u64 = 256u64
+pub const MAX_LIBRARY_PAGES: u64 = 65536u64
+pub const MAX_LIBRARY_POINTS: u64 = 64u64
+pub const MAX_MOTION_PAGE_VECS: u64 = 8192u64
+pub const MAX_SPEECH_PAGE_VECS: u64 = 8192u64
+pub const MAX_UTTERANCE_FRAMES: u64 = 262144u64
+pub const MAX_UTTERANCE_PAGES: u64 = 8192u64
+pub const MAX_ATTENTION_SLOTS: u64 = 512u64
+pub const MAX_ATTENTION_CHANGES: u64 = 128u64
+pub const MAX_ATTENTION_KEEP: u64 = 128u64
+pub const MAX_ENSEMBLE_PARTICIPANTS: u64 = 512u64
+pub const MAX_ENSEMBLE_MARKERS: u64 = 512u64
+pub const MAX_PUPPET_BODIES: u64 = 256u64
+pub const MAX_BANK_SAMPLES: u64 = 65536u64
+pub const SAFE_MAX_U32: u32 = 16777216u32
+
+pub const ALL_COMPONENT_NAMES: [str; 25] = [
+    "MotionBank",
+    "Performer",
+    "Rig",
+    "Posture",
+    "ContactIndex",
+    "MotionPage",
+    "Library",
+    "Mover",
+    "MotionDetails",
+    "Warp",
+    "AttentionPlan",
+    "Attention",
+    "AttentionStyle",
+    "AttentionMember",
+    "Follower",
+    "Ensemble",
+    "Role",
+    "Puppet",
+    "Drive",
+    "SpeechPage",
+    "Utterance",
+    "Dialogue",
+    "PoseInput",
+    "Attachments",
+    "Adaptation",
+]
+
+// ============================================================================
+// Venom v2 `@world_coord`, `@state`, and `@component` Metadata Anchors
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for `pe-animation`.
+/// `@world_coord` generates `std.WorldCoord.shift_frame`, guaranteeing every stored
+/// world-space anchor coordinate shifts consistently on `level.rebased`.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct AnimWorldAnchor {
+    pub frame: std.WorldPos
+    pub warp_origins: Vec<std.WorldPos>
+    pub gaze_points: Vec<std.WorldPos>
+    pub joint_roots: Vec<std.WorldPos>
+}
+
+pub fn AnimWorldAnchor.zero() -> AnimWorldAnchor {
+    AnimWorldAnchor {
+        frame: std.WorldPos.zero()
+        warp_origins: Vec.new<std.WorldPos>()
+        gaze_points: Vec.new<std.WorldPos>()
+        joint_roots: Vec.new<std.WorldPos>()
+    }
+}
+
+pub fn AnimWorldAnchor.clone_anchor(a: AnimWorldAnchor) -> AnimWorldAnchor {
+    let wo = Vec.with_capacity<std.WorldPos>(a.warp_origins.len())
+    for i in 0u64..a.warp_origins.len() { wo.push(a.warp_origins[i]) }
+    let gp = Vec.with_capacity<std.WorldPos>(a.gaze_points.len())
+    for i in 0u64..a.gaze_points.len() { gp.push(a.gaze_points[i]) }
+    let jr = Vec.with_capacity<std.WorldPos>(a.joint_roots.len())
+    for i in 0u64..a.joint_roots.len() { jr.push(a.joint_roots[i]) }
+    AnimWorldAnchor { frame: a.frame, warp_origins: move wo, gaze_points: move gp, joint_roots: move jr }
+}
+
+/// Compiler-generated `@component` schema metadata structs for all 25 `character-animation.*` components.
+@derive(Copy, Eq, Show, std.Component) pub struct MotionBankMeta { pub count: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct PerformerMeta { pub style: f32, pub hold_feet: u32, pub interval: u32, pub grounded: bool, pub auto_blink: bool, pub speech_rate: f32 }
+@derive(Copy, Eq, Show, std.Component) pub struct RigMeta { pub version: u32, pub joints: u32, pub count: u32, pub spine: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct PostureMeta { pub iterations: u32, pub manual_base: bool, pub plant_mask: u32, pub ground_mask: u32, pub reset: bool }
+@derive(Copy, Eq, Show, std.Component) pub struct ContactIndexMeta { pub page_count: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct MotionPageMeta { pub sample_rows: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct LibraryMeta { pub count: u32, pub points: u32, pub fallback: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct MoverMeta { pub source_tick: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct MotionDetailsMeta { pub identity: u32, pub source_tick: u32 }
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord) pub struct WarpMeta { pub point: std.WorldPos, pub active: bool, pub blocked: bool, pub remaining: f32, pub age: u32 }
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord) pub struct AttentionPlanMeta { pub point: std.WorldPos, pub slots: u32, pub changes: u32, pub interval: u32, pub fade: u32, pub margin: f32, pub radius: f32, pub heading_history: bool }
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord) pub struct AttentionMeta { pub point: std.WorldPos, pub noise: f32, pub weight: f32, pub cadence: u32, pub capture: bool }
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord) pub struct AttentionStyleMeta { pub point: std.WorldPos, pub noise: f32, pub weight: f32 }
+@derive(Copy, Eq, Show, std.Component) pub struct AttentionMemberMeta { pub cadence: u32, pub capture: bool }
+@derive(Copy, Eq, Show, std.Component) pub struct FollowerMeta { pub phase: f32, pub detail: u32, pub support: u32, pub source_tick: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct EnsembleMeta { pub count: u32, pub duration: u32, pub speed: f32, pub cursor: f32, pub phase: f32, pub status: u32 }
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord) pub struct RoleMeta { pub goal: std.WorldPos, pub index: u32, pub clip: u32, pub seconds: f32, pub lock: f32, pub driver: bool, pub active: bool }
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord) pub struct PuppetMeta { pub align: std.WorldPos, pub count: u32, pub root: u32, pub mask: u32, pub world_mask: u32, pub strength: f32, pub mode: u32, pub owner: u32 }
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord) pub struct DriveMeta { pub animated: std.WorldPos, pub joint: u32, pub follow_base: bool, pub weight: f32, pub violation: f32, pub projected: bool }
+@derive(Copy, Eq, Show, std.Component) pub struct SpeechPageMeta { pub frame_rows: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct UtteranceMeta { pub size: u32, pub fps: u32, pub quality: u32, pub track: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct DialogueMeta { pub requested: u32, pub allowed: u32, pub channels: u32, pub source: f32, pub speed: f32, pub manual: bool, pub pause: bool, pub looping: bool, pub head_weight: f32, pub auto_blink: bool, pub blink: f32 }
+@derive(Copy, Eq, Show, std.Component) pub struct PoseInputMeta { pub part: u32, pub asset: u32, pub strict: bool, pub feed: bool, pub stage: u32, pub capture: bool, pub status: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct AttachmentsMeta { pub part: u32, pub asset: u32, pub mask: u32, pub role: bool, pub status: u32 }
+@derive(Copy, Eq, Show, std.Component) pub struct AdaptationMeta { pub owned: u32, pub apply_contacts: bool, pub mix: f32, pub clipped: u32, pub plant_mask: u32 }
+
+// ============================================================================
+// Validation & Padding Helpers
+// ============================================================================
+
+@deterministic
+pub fn check_f32_range(v: f32, lo: f32, hi: f32, name: str) fails { AnimError } {
+    if !std.f32.is_finite(v) || v < lo || v > hi {
+        fail anim_err("${name} must be finite within [${json_fmt_f32(lo)}, ${json_fmt_f32(hi)}]")
+    }
+}
+
+@deterministic
+pub fn check_v2_range(vals: [f32; 2], lo: f32, hi: f32, name: str) fails { AnimError } {
+    check_f32_range(vals[0u64], lo, hi, name)?
+    check_f32_range(vals[1u64], lo, hi, name)?
+}
+
+@deterministic
+pub fn check_v3_range(vals: [f32; 3], lo: f32, hi: f32, name: str) fails { AnimError } {
+    check_f32_range(vals[0u64], lo, hi, name)?
+    check_f32_range(vals[1u64], lo, hi, name)?
+    check_f32_range(vals[2u64], lo, hi, name)?
+}
+
+@deterministic
+pub fn check_v4_range(vals: [f32; 4], lo: f32, hi: f32, name: str) fails { AnimError } {
+    for i in 0u64..4u64 { check_f32_range(vals[i], lo, hi, name)? }
+}
+
+@deterministic
+pub fn check_f32_slice(vals: [f32], lo: f32, hi: f32, name: str) fails { AnimError } {
+    for i in 0u64..vals.len() { check_f32_range(vals[i], lo, hi, name)? }
+}
+
+@deterministic
+pub fn check_v4_slice(vals: [[f32; 4]], lo: f32, hi: f32, name: str) fails { AnimError } {
+    for i in 0u64..vals.len() { check_v4_range(vals[i], lo, hi, name)? }
+}
+
+@deterministic
+pub fn check_opt_id(id: Option<str>, name: str) fails { AnimError } {
+    if id is .Some(s) {
+        if !s.is_empty() && !pe_plugin.valid_id(s) {
+            fail anim_err("${name}: invalid entity ID '${s}'")
+        }
+    }
+}
+
+@deterministic
+pub fn check_quat_val(q: [f32; 4], name: str) fails { AnimError } {
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(q[i]) {
+            fail anim_err("${name} must be a unit quaternion (or zeroed default)")
+        }
+    }
+    let n2 = len_sq4(q)
+    if !(n2 == 0.0f32 || (n2 >= 0.95f32 && n2 <= 1.05f32)) {
+        fail anim_err("${name} must be a unit quaternion (or zeroed default)")
+    }
+}
+
+pub fn pad_v4_vec(src: [[f32; 4]], len: u64, def: [f32; 4]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(len)
+    let n = if src.len() < len { src.len() } else { len }
+    for i in 0u64..n { out.push(src[i]) }
+    for _ in n..len { out.push(def) }
+    out
+}
+
+pub fn clone_vec_v4(src: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_v3(src: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_u32(src: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_u64(src: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_f32(src: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_opt_str(src: [Option<str>]) -> Vec<Option<str>> {
+    let out = Vec.with_capacity<Option<str>>(src.len())
+    for i in 0u64..src.len() {
+        out.push(match src[i] { .Some(s) => .Some(s.clone()), .None => .None })
+    }
+    out
+}
+
+pub fn clone_opt_str(v: Option<str>) -> Option<str> {
+    match v { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+pub fn opt_str_nonempty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+}
+
+// ============================================================================
+// AnimationConfig (`game.pluginConfigs["character-animation"]`)
+// ============================================================================
+
+pub struct AnimationConfig {
+    pub enabled: bool
+    pub publish_poses: bool
+    pub write_presentation: bool
+    pub max_actors: u32
+    pub sample_rate_hz: u32
+    pub profiles: pe_codec.SortedMap<str>
+}
+
+pub fn AnimationConfig.default() -> AnimationConfig {
+    AnimationConfig {
+        enabled: true
+        publish_poses: true
+        write_presentation: false
+        max_actors: 0u32
+        sample_rate_hz: HZ
+        profiles: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn AnimationConfig.clone_cfg(c: AnimationConfig) -> AnimationConfig {
+    let profs = pe_codec.SortedMap.with_capacity<str>(c.profiles.len())
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(v) {
+            let _ = profs.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    AnimationConfig {
+        enabled: c.enabled
+        publish_poses: c.publish_poses
+        write_presentation: c.write_presentation
+        max_actors: c.max_actors
+        sample_rate_hz: c.sample_rate_hz
+        profiles: move profs
+    }
+}
+
+@deterministic
+pub fn AnimationConfig.validate(c: AnimationConfig) fails { AnimError } {
+    if c.sample_rate_hz < 10u32 || c.sample_rate_hz > 240u32 {
+        fail anim_err("character-animation.sampleRateHz must be within [10, 240]")
+    }
+    if c.max_actors > SAFE_MAX_U32 {
+        fail anim_err("character-animation.maxActors must be within [0, ${SAFE_MAX_U32}]")
+    }
+    for i in 0u64..c.profiles.len() {
+        if c.profiles.key_at(i) is .Some(k) {
+            if !pe_plugin.valid_id(k) {
+                fail anim_err("character-animation.profiles.${k}: invalid profile ID")
+            }
+        }
+    }
+}
+
+pub fn AnimationConfig.from_json_value(v: std.json.Value) -> AnimationConfig fails { AnimError } {
+    match v {
+        .Null => return AnimationConfig.default()
+        .Bool { value } => {
+            let cfg = AnimationConfig.default()
+            cfg.enabled = value
+            return cfg
+        }
+        .Object { keys, values } => {
+            let cfg = AnimationConfig.default()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "enabled" { cfg.enabled = json_parse_bool(val, "enabled")? }
+                else if k == "publishPoses" { cfg.publish_poses = json_parse_bool(val, "publishPoses")? }
+                else if k == "writePresentation" { cfg.write_presentation = json_parse_bool(val, "writePresentation")? }
+                else if k == "maxActors" { cfg.max_actors = json_parse_u32(val, "maxActors")? }
+                else if k == "sampleRateHz" { cfg.sample_rate_hz = json_parse_u32(val, "sampleRateHz")? }
+                else if k == "profiles" {
+                    let .Object { keys: pk, values: pv } = val else {
+                        fail anim_err("character-animation.profiles must be an object")
+                    }
+                    for j in 0u64..pk.len() {
+                        let raw = pe_codec.canonicalize_json(std.text.show(pv[j])) catch {
+                            std.json.Bad { .. } => "null"
+                        }
+                        let _ = cfg.profiles.insert(pk[j].clone(), raw)
+                    }
+                } else {
+                    fail anim_err("invalid character-animation plugin config: unknown field '${k}'")
+                }
+            }
+            cfg.validate()?
+            cfg
+        }
+        _ => fail anim_err("invalid character-animation plugin config: expected object, bool, or null")
+    }
+}
+
+pub fn AnimationConfig.from_json_str(s: str) -> AnimationConfig fails { AnimError } {
+    if s.trim().is_empty() { return AnimationConfig.default() }
+    let parsed = std.json.Value.parse(s) catch {
+        std.json.Bad { .. } => fail anim_err("invalid JSON for character-animation config")
+    }
+    AnimationConfig.from_json_value(parsed)?
+}
+
+/// Canonical JSON matching Rust `serde_json::to_vec` field order for `PEAN` v1 snapshots.
+pub fn AnimationConfig.to_json_str(c: AnimationConfig) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"enabled\":")
+    b.push_str(if c.enabled { "true" } else { "false" })
+    b.push_str(",\"publishPoses\":")
+    b.push_str(if c.publish_poses { "true" } else { "false" })
+    b.push_str(",\"writePresentation\":")
+    b.push_str(if c.write_presentation { "true" } else { "false" })
+    b.push_str(",\"maxActors\":")
+    b.push_u64(c.max_actors.to_u64())
+    b.push_str(",\"sampleRateHz\":")
+    b.push_u64(c.sample_rate_hz.to_u64())
+    if !c.profiles.is_empty() {
+        b.push_str(",\"profiles\":{")
+        for i in 0u64..c.profiles.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            if c.profiles.key_at(i) is .Some(k) && c.profiles.val_at_view(i) is .Some(v) {
+                b.push_str(json_esc(k))
+                b.push_byte(58u8)
+                b.push_str(v)
+            }
+        }
+        b.push_byte(125u8)
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ============================================================================
+// 1. MotionBank & Performer
+// ============================================================================
+
+@derive(Eq)
+pub struct MotionBankComponent {
+    pub count: u32
+    pub first: Vec<[f32; 4]>
+    pub middle: Vec<[f32; 4]>
+    pub last: Vec<[f32; 4]>
+}
+
+pub fn MotionBankComponent.default() -> MotionBankComponent {
+    MotionBankComponent {
+        count: 0u32
+        first: Vec.new<[f32; 4]>()
+        middle: Vec.new<[f32; 4]>()
+        last: Vec.new<[f32; 4]>()
+    }
+}
+
+pub fn MotionBankComponent.clone_comp(c: MotionBankComponent) -> MotionBankComponent {
+    MotionBankComponent {
+        count: c.count
+        first: clone_vec_v4(c.first.view_of())
+        middle: clone_vec_v4(c.middle.view_of())
+        last: clone_vec_v4(c.last.view_of())
+    }
+}
+
+@deterministic
+pub fn MotionBankComponent.validate(c: MotionBankComponent) fails { AnimError } {
+    if c.count.to_u64() > MAX_BANK_SAMPLES {
+        fail anim_err("MotionBank.count must be <= ${MAX_BANK_SAMPLES}")
+    }
+    let max_slice = MAX_BANK_SAMPLES * 8u64
+    if c.first.len() > max_slice || c.middle.len() > max_slice || c.last.len() > max_slice {
+        fail anim_err("MotionBank slice exceeds ${max_slice} vec4 entries")
+    }
+    check_v4_slice(c.first.view_of(), -512.0f32, 512.0f32, "MotionBank.first")?
+    check_v4_slice(c.middle.view_of(), -512.0f32, 512.0f32, "MotionBank.middle")?
+    check_v4_slice(c.last.view_of(), -512.0f32, 512.0f32, "MotionBank.last")?
+}
+
+pub fn MotionBankComponent.encode(c: MotionBankComponent, mut w: BinWriter) {
+    w.u32(c.count)
+    w.vec_v4(c.first.view_of())
+    w.vec_v4(c.middle.view_of())
+    w.vec_v4(c.last.view_of())
+}
+
+pub fn MotionBankComponent.decode(mut r: BinReader, data: [u8]) -> MotionBankComponent fails { AnimError } {
+    MotionBankComponent {
+        count: r.u32(data)?
+        first: r.vec_v4(data)?
+        middle: r.vec_v4(data)?
+        last: r.vec_v4(data)?
+    }
+}
+
+@derive(Eq)
+pub struct PerformerComponent {
+    pub bank: Option<str>
+    pub velocity: [f32; 2]
+    pub facing: [f32; 2]
+    pub style: f32
+    pub hold_feet: u32
+    pub manual_path: bool
+    pub path: [[f32; 2]; 3]
+    pub weights: [f32; 4]
+    pub interval: u32
+    pub grounded: bool
+    pub gaze: [f32; 3]
+    pub reach_l: [f32; 4]
+    pub reach_r: [f32; 4]
+    pub mood: [f32; 4]
+    pub blink: f32
+    pub auto_blink: bool
+    pub speech: [[f32; 4]; 8]
+    pub speech_tick: u32
+    pub speech_rate: f32
+    // Runtime outputs
+    pub status: u32
+    pub solved_tick: u32
+    pub clip: u32
+    pub seconds: f32
+    pub period: f32
+    pub phase: f32
+    pub rate: f32
+    pub contacts: u32
+    pub sample: u32
+    pub searched: u32
+    pub costs: [f32; 4]
+    pub switches: u32
+    pub transition: bool
+    pub hand_l: [f32; 4]
+    pub hand_r: [f32; 4]
+    pub torso: [f32; 3]
+    pub focus: [f32; 3]
+    pub mouth: [f32; 4]
+    pub expression: [f32; 4]
+    pub eyes: [f32; 4]
+    pub inertia: [f32; 4]
+}
+
+pub fn PerformerComponent.default() -> PerformerComponent {
+    PerformerComponent {
+        bank: .None
+        velocity: ZERO_V2
+        facing: [0.0f32, 1.0f32]
+        style: 0.0f32
+        hold_feet: 0u32
+        manual_path: false
+        path: [ZERO_V2, ZERO_V2, ZERO_V2]
+        weights: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        interval: 4u32
+        grounded: true
+        gaze: FORWARD
+        reach_l: ZERO_V4
+        reach_r: ZERO_V4
+        mood: ZERO_V4
+        blink: 0.0f32
+        auto_blink: true
+        speech: [ZERO_V4; 8]
+        speech_tick: 0u32
+        speech_rate: 1.0f32
+        status: 0u32
+        solved_tick: 0u32
+        clip: 0u32
+        seconds: 0.0f32
+        period: 0.0f32
+        phase: 0.0f32
+        rate: 0.0f32
+        contacts: 0u32
+        sample: 0u32
+        searched: 0u32
+        costs: ZERO_V4
+        switches: 0u32
+        transition: false
+        hand_l: ZERO_V4
+        hand_r: ZERO_V4
+        torso: ZERO_V3
+        focus: ZERO_V3
+        mouth: ZERO_V4
+        expression: ZERO_V4
+        eyes: ZERO_V4
+        inertia: ZERO_V4
+    }
+}
+
+pub fn PerformerComponent.clone_comp(c: PerformerComponent) -> PerformerComponent {
+    PerformerComponent {
+        bank: clone_opt_str(c.bank), velocity: c.velocity, facing: c.facing, style: c.style,
+        hold_feet: c.hold_feet, manual_path: c.manual_path, path: c.path, weights: c.weights,
+        interval: c.interval, grounded: c.grounded, gaze: c.gaze, reach_l: c.reach_l, reach_r: c.reach_r,
+        mood: c.mood, blink: c.blink, auto_blink: c.auto_blink, speech: c.speech,
+        speech_tick: c.speech_tick, speech_rate: c.speech_rate, status: c.status,
+        solved_tick: c.solved_tick, clip: c.clip, seconds: c.seconds, period: c.period,
+        phase: c.phase, rate: c.rate, contacts: c.contacts, sample: c.sample, searched: c.searched,
+        costs: c.costs, switches: c.switches, transition: c.transition, hand_l: c.hand_l,
+        hand_r: c.hand_r, torso: c.torso, focus: c.focus, mouth: c.mouth, expression: c.expression,
+        eyes: c.eyes, inertia: c.inertia,
+    }
+}
+
+@deterministic
+pub fn PerformerComponent.validate(c: PerformerComponent) fails { AnimError } {
+    check_opt_id(c.bank, "Performer.bank")?
+    check_v2_range(c.velocity, -48.0f32, 48.0f32, "Performer.velocity")?
+    check_v2_range(c.facing, -1.0f32, 1.0f32, "Performer.facing")?
+    check_f32_range(c.style, 0.0f32, 1.0f32, "Performer.style")?
+    if c.hold_feet > 3u32 { fail anim_err("Performer.holdFeet must be within [0, 3]") }
+    for i in 0u64..3u64 { check_v2_range(c.path[i], -64.0f32, 64.0f32, "Performer.path")? }
+    check_v4_range(c.weights, 0.0f32, 20.0f32, "Performer.weights")?
+    if c.interval < 1u32 || c.interval > 24u32 { fail anim_err("Performer.interval must be within [1, 24]") }
+    check_v3_range(c.gaze, -100.0f32, 100.0f32, "Performer.gaze")?
+    check_v4_range(c.reach_l, -32.0f32, 32.0f32, "Performer.reachL")?
+    check_v4_range(c.reach_r, -32.0f32, 32.0f32, "Performer.reachR")?
+    check_v4_range(c.mood, -1.0f32, 1.0f32, "Performer.mood")?
+    check_f32_range(c.blink, 0.0f32, 1.0f32, "Performer.blink")?
+    check_v4_slice(c.speech, 0.0f32, 86400.0f32, "Performer.speech")?
+    check_f32_range(c.speech_rate, 0.1f32, 4.0f32, "Performer.speechRate")?
+}
+
+pub fn PerformerComponent.encode(c: PerformerComponent, mut w: BinWriter) {
+    w.opt_str(c.bank)
+    w.v2(c.velocity); w.v2(c.facing); w.f32(c.style); w.u32(c.hold_feet)
+    w.bool(c.manual_path); w.v2_3(c.path); w.v4(c.weights); w.u32(c.interval)
+    w.bool(c.grounded); w.v3(c.gaze); w.v4(c.reach_l); w.v4(c.reach_r)
+    w.v4(c.mood); w.f32(c.blink); w.bool(c.auto_blink); w.v4_8(c.speech)
+    w.u32(c.speech_tick); w.f32(c.speech_rate)
+    w.u32(c.status); w.u32(c.solved_tick); w.u32(c.clip); w.f32(c.seconds)
+    w.f32(c.period); w.f32(c.phase); w.f32(c.rate); w.u32(c.contacts)
+    w.u32(c.sample); w.u32(c.searched); w.v4(c.costs); w.u32(c.switches)
+    w.bool(c.transition); w.v4(c.hand_l); w.v4(c.hand_r); w.v3(c.torso)
+    w.v3(c.focus); w.v4(c.mouth); w.v4(c.expression); w.v4(c.eyes); w.v4(c.inertia)
+}
+
+pub fn PerformerComponent.decode(mut r: BinReader, data: [u8]) -> PerformerComponent fails { AnimError } {
+    PerformerComponent {
+        bank: r.opt_str(data)?, velocity: r.v2(data)?, facing: r.v2(data)?, style: r.f32(data)?,
+        hold_feet: r.u32(data)?, manual_path: r.bool(data)?, path: r.v2_3(data)?, weights: r.v4(data)?,
+        interval: r.u32(data)?, grounded: r.bool(data)?, gaze: r.v3(data)?, reach_l: r.v4(data)?,
+        reach_r: r.v4(data)?, mood: r.v4(data)?, blink: r.f32(data)?, auto_blink: r.bool(data)?,
+        speech: r.v4_8(data)?, speech_tick: r.u32(data)?, speech_rate: r.f32(data)?,
+        status: r.u32(data)?, solved_tick: r.u32(data)?, clip: r.u32(data)?, seconds: r.f32(data)?,
+        period: r.f32(data)?, phase: r.f32(data)?, rate: r.f32(data)?, contacts: r.u32(data)?,
+        sample: r.u32(data)?, searched: r.u32(data)?, costs: r.v4(data)?, switches: r.u32(data)?,
+        transition: r.bool(data)?, hand_l: r.v4(data)?, hand_r: r.v4(data)?, torso: r.v3(data)?,
+        focus: r.v3(data)?, mouth: r.v4(data)?, expression: r.v4(data)?, eyes: r.v4(data)?,
+        inertia: r.v4(data)?,
+    }
+}
+
+// ============================================================================
+// 2. Rig & Posture
+// ============================================================================
+
+@derive(Eq)
+pub struct RigComponent {
+    pub version: u32
+    pub joints: u32
+    pub count: u32
+    pub spine: u32
+    pub bind: Vec<[f32; 4]>
+    pub frame: Vec<[f32; 4]>
+    pub limits: Vec<[f32; 4]>
+    pub chains: Vec<[f32; 4]>
+    pub tips: Vec<[f32; 4]>
+    pub digits: Vec<[f32; 4]>
+    pub poles: Vec<[f32; 4]>
+    pub springs: Vec<[f32; 4]>
+    pub colliders: Vec<[f32; 4]>
+    pub axis: Vec<[f32; 4]>
+    pub mirror: Vec<u32>
+    pub control: [f32; 4]
+}
+
+pub fn RigComponent.default() -> RigComponent {
+    RigComponent {
+        version: 1u32, joints: 1u32, count: 0u32, spine: 0u32,
+        bind: Vec.new<[f32; 4]>(), frame: Vec.new<[f32; 4]>(), limits: Vec.new<[f32; 4]>(),
+        chains: Vec.new<[f32; 4]>(), tips: Vec.new<[f32; 4]>(), digits: Vec.new<[f32; 4]>(),
+        poles: Vec.new<[f32; 4]>(), springs: Vec.new<[f32; 4]>(), colliders: Vec.new<[f32; 4]>(),
+        axis: Vec.new<[f32; 4]>(), mirror: Vec.new<u32>(),
+        control: [0.18f32, 0.31f32, 0.2f32, 0.84f32],
+    }
+}
+
+pub fn RigComponent.clone_comp(c: RigComponent) -> RigComponent {
+    RigComponent {
+        version: c.version, joints: c.joints, count: c.count, spine: c.spine,
+        bind: clone_vec_v4(c.bind.view_of()), frame: clone_vec_v4(c.frame.view_of()),
+        limits: clone_vec_v4(c.limits.view_of()), chains: clone_vec_v4(c.chains.view_of()),
+        tips: clone_vec_v4(c.tips.view_of()), digits: clone_vec_v4(c.digits.view_of()),
+        poles: clone_vec_v4(c.poles.view_of()), springs: clone_vec_v4(c.springs.view_of()),
+        colliders: clone_vec_v4(c.colliders.view_of()), axis: clone_vec_v4(c.axis.view_of()),
+        mirror: clone_vec_u32(c.mirror.view_of()), control: c.control,
+    }
+}
+
+@deterministic
+pub fn RigComponent.validate(c: RigComponent) fails { AnimError } {
+    if c.version != 1u32 { fail anim_err("Rig.version must be 1") }
+    if c.joints < 1u32 || c.joints.to_u64() > MAX_RIG_JOINTS {
+        fail anim_err("Rig.joints must be within [1, ${MAX_RIG_JOINTS}]")
+    }
+    if c.count.to_u64() > MAX_RIG_CHAINS {
+        fail anim_err("Rig.count must be within [0, ${MAX_RIG_CHAINS}]")
+    }
+    if c.spine >= c.joints { fail anim_err("Rig.spine must be < Rig.joints") }
+    if c.bind.len() > MAX_RIG_JOINTS || c.frame.len() > MAX_RIG_JOINTS
+        || c.limits.len() > MAX_RIG_JOINTS || c.axis.len() > MAX_RIG_JOINTS || c.mirror.len() > MAX_RIG_JOINTS
+    {
+        fail anim_err("Rig joint arrays exceed ${MAX_RIG_JOINTS} entries")
+    }
+    if c.chains.len() > MAX_RIG_CHAINS || c.tips.len() > MAX_RIG_CHAINS || c.poles.len() > MAX_RIG_CHAINS {
+        fail anim_err("Rig chain arrays exceed ${MAX_RIG_CHAINS} entries")
+    }
+    if c.digits.len() > MAX_RIG_DIGITS { fail anim_err("Rig.digits exceeds ${MAX_RIG_DIGITS} entries") }
+    if c.springs.len() > MAX_RIG_SPRINGS || c.colliders.len() > MAX_RIG_COLLIDERS {
+        fail anim_err("Rig springs/colliders exceed limits")
+    }
+    check_v4_slice(c.bind.view_of(), -10000.0f32, 10000.0f32, "Rig.bind")?
+    for i in 0u64..c.frame.len() { check_quat_val(c.frame[i], "Rig.frame")? }
+    check_v4_slice(c.limits.view_of(), -10000.0f32, 10000.0f32, "Rig.limits")?
+    check_v4_slice(c.chains.view_of(), -10000.0f32, 10000.0f32, "Rig.chains")?
+    check_v4_slice(c.tips.view_of(), -10000.0f32, 10000.0f32, "Rig.tips")?
+    check_v4_slice(c.digits.view_of(), -10000.0f32, 10000.0f32, "Rig.digits")?
+    check_v4_slice(c.poles.view_of(), -10000.0f32, 10000.0f32, "Rig.poles")?
+    check_v4_slice(c.springs.view_of(), -10000.0f32, 10000.0f32, "Rig.springs")?
+    check_v4_slice(c.colliders.view_of(), -10000.0f32, 10000.0f32, "Rig.colliders")?
+    check_v4_slice(c.axis.view_of(), -10000.0f32, 10000.0f32, "Rig.axis")?
+    for i in 0u64..c.mirror.len() {
+        if c.mirror[i].to_u64() >= MAX_RIG_JOINTS {
+            fail anim_err("Rig.mirror index must be < ${MAX_RIG_JOINTS}")
+        }
+    }
+    check_v4_range(c.control, 0.0f32, 10.0f32, "Rig.control")?
+}
+
+pub fn RigComponent.bind_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.bind.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.frame_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.frame.view_of(), n, IDENTITY)
+}
+pub fn RigComponent.limits_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.limits.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.chains_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.count.to_u64() < MAX_RIG_CHAINS { c.count.to_u64() } else { MAX_RIG_CHAINS }
+    pad_v4_vec(c.chains.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.tips_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.count.to_u64() < MAX_RIG_CHAINS { c.count.to_u64() } else { MAX_RIG_CHAINS }
+    pad_v4_vec(c.tips.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.poles_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.count.to_u64() < MAX_RIG_CHAINS { c.count.to_u64() } else { MAX_RIG_CHAINS }
+    pad_v4_vec(c.poles.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.digits_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.digits.len() < MAX_RIG_DIGITS { c.digits.len() } else { MAX_RIG_DIGITS }
+    pad_v4_vec(c.digits.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.springs_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.springs.len() < MAX_RIG_SPRINGS { c.springs.len() } else { MAX_RIG_SPRINGS }
+    pad_v4_vec(c.springs.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.colliders_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.colliders.len() < MAX_RIG_COLLIDERS { c.colliders.len() } else { MAX_RIG_COLLIDERS }
+    pad_v4_vec(c.colliders.view_of(), n, ZERO_V4)
+}
+pub fn RigComponent.axis_vec(c: RigComponent) -> Vec<[f32; 4]> {
+    let n = if c.joints.to_u64() < MAX_RIG_JOINTS { c.joints.to_u64() } else { MAX_RIG_JOINTS }
+    pad_v4_vec(c.axis.view_of(), n, ZERO_V4)
+}
+
+pub fn RigComponent.encode(c: RigComponent, mut w: BinWriter) {
+    w.u32(c.version); w.u32(c.joints); w.u32(c.count); w.u32(c.spine)
+    w.vec_v4(c.bind.view_of()); w.vec_v4(c.frame.view_of()); w.vec_v4(c.limits.view_of())
+    w.vec_v4(c.chains.view_of()); w.vec_v4(c.tips.view_of()); w.vec_v4(c.digits.view_of())
+    w.vec_v4(c.poles.view_of()); w.vec_v4(c.springs.view_of()); w.vec_v4(c.colliders.view_of())
+    w.vec_v4(c.axis.view_of()); w.vec_u32(c.mirror.view_of()); w.v4(c.control)
+}
+
+pub fn RigComponent.decode(mut r: BinReader, data: [u8]) -> RigComponent fails { AnimError } {
+    RigComponent {
+        version: r.u32(data)?, joints: r.u32(data)?, count: r.u32(data)?, spine: r.u32(data)?,
+        bind: r.vec_v4(data)?, frame: r.vec_v4(data)?, limits: r.vec_v4(data)?,
+        chains: r.vec_v4(data)?, tips: r.vec_v4(data)?, digits: r.vec_v4(data)?,
+        poles: r.vec_v4(data)?, springs: r.vec_v4(data)?, colliders: r.vec_v4(data)?,
+        axis: r.vec_v4(data)?, mirror: r.vec_u32(data)?, control: r.v4(data)?,
+    }
+}
+
+priv fn parse_json_vec_v4(v: std.json.Value, field: str) -> Vec<[f32; 4]> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${field}: expected array") }
+    let out = Vec.with_capacity<[f32; 4]>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_v4(items[i], field)?) }
+    out
+}
+
+priv fn parse_json_vec_u32(v: std.json.Value, field: str) -> Vec<u32> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${field}: expected array") }
+    let out = Vec.with_capacity<u32>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_u32(items[i], field)?) }
+    out
+}
+
+pub fn RigComponent.from_json_value(v: std.json.Value) -> RigComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Rig: expected object") }
+    let c = RigComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "version" { c.version = json_parse_u32(val, "Rig.version")? }
+        else if k == "joints" { c.joints = json_parse_u32(val, "Rig.joints")? }
+        else if k == "count" { c.count = json_parse_u32(val, "Rig.count")? }
+        else if k == "spine" { c.spine = json_parse_u32(val, "Rig.spine")? }
+        else if k == "bind" { c.bind = parse_json_vec_v4(val, "Rig.bind")? }
+        else if k == "frame" { c.frame = parse_json_vec_v4(val, "Rig.frame")? }
+        else if k == "limits" { c.limits = parse_json_vec_v4(val, "Rig.limits")? }
+        else if k == "chains" { c.chains = parse_json_vec_v4(val, "Rig.chains")? }
+        else if k == "tips" { c.tips = parse_json_vec_v4(val, "Rig.tips")? }
+        else if k == "digits" { c.digits = parse_json_vec_v4(val, "Rig.digits")? }
+        else if k == "poles" { c.poles = parse_json_vec_v4(val, "Rig.poles")? }
+        else if k == "springs" { c.springs = parse_json_vec_v4(val, "Rig.springs")? }
+        else if k == "colliders" { c.colliders = parse_json_vec_v4(val, "Rig.colliders")? }
+        else if k == "axis" { c.axis = parse_json_vec_v4(val, "Rig.axis")? }
+        else if k == "mirror" { c.mirror = parse_json_vec_u32(val, "Rig.mirror")? }
+        else if k == "control" { c.control = json_parse_v4(val, "Rig.control")? }
+    }
+    c
+}
+
+@derive(Eq)
+pub struct PostureComponent {
+    pub rig: Option<str>
+    pub iterations: u32
+    pub manual_base: bool
+    pub base: Vec<[f32; 4]>
+    pub basis: Vec<[f32; 4]>
+    pub plant_mask: u32
+    pub ground_mask: u32
+    pub reset: bool
+    pub acceleration: [f32; 3]
+    pub attention: [f32; 3]
+    pub offsets: Vec<[f32; 4]>
+    pub socket: Vec<[f32; 4]>
+    pub socket_rotation: Vec<[f32; 4]>
+    // Outputs
+    pub solved_tick: u32
+    pub status: u32
+    pub used: u32
+    pub active: u32
+    pub worst: f32
+    pub pelvis: [f32; 3]
+    pub lean: [f32; 3]
+    pub achieved: Vec<[f32; 4]>
+    pub orientation: Vec<[f32; 4]>
+    pub targets: Vec<[f32; 4]>
+    pub residuals: Vec<[f32; 4]>
+    pub rotation: Vec<[f32; 4]>
+    pub grips: Vec<[f32; 4]>
+    pub thumb: Vec<f32>
+    pub owners: Vec<Option<str>>
+}
+
+pub fn PostureComponent.default() -> PostureComponent {
+    PostureComponent {
+        rig: .None, iterations: 6u32, manual_base: false,
+        base: Vec.new<[f32; 4]>(), basis: Vec.new<[f32; 4]>(),
+        plant_mask: 0u32, ground_mask: 1u32, reset: false,
+        acceleration: ZERO_V3, attention: FORWARD,
+        offsets: Vec.new<[f32; 4]>(), socket: Vec.new<[f32; 4]>(), socket_rotation: Vec.new<[f32; 4]>(),
+        solved_tick: 0u32, status: 0u32, used: 0u32, active: 0u32, worst: 0.0f32,
+        pelvis: ZERO_V3, lean: ZERO_V3,
+        achieved: Vec.new<[f32; 4]>(), orientation: Vec.new<[f32; 4]>(),
+        targets: Vec.new<[f32; 4]>(), residuals: Vec.new<[f32; 4]>(),
+        rotation: Vec.new<[f32; 4]>(), grips: Vec.new<[f32; 4]>(),
+        thumb: Vec.new<f32>(), owners: Vec.new<Option<str>>(),
+    }
+}
+
+pub fn PostureComponent.clone_comp(c: PostureComponent) -> PostureComponent {
+    PostureComponent {
+        rig: clone_opt_str(c.rig), iterations: c.iterations, manual_base: c.manual_base,
+        base: clone_vec_v4(c.base.view_of()), basis: clone_vec_v4(c.basis.view_of()),
+        plant_mask: c.plant_mask, ground_mask: c.ground_mask, reset: c.reset,
+        acceleration: c.acceleration, attention: c.attention,
+        offsets: clone_vec_v4(c.offsets.view_of()), socket: clone_vec_v4(c.socket.view_of()),
+        socket_rotation: clone_vec_v4(c.socket_rotation.view_of()),
+        solved_tick: c.solved_tick, status: c.status, used: c.used, active: c.active,
+        worst: c.worst, pelvis: c.pelvis, lean: c.lean,
+        achieved: clone_vec_v4(c.achieved.view_of()), orientation: clone_vec_v4(c.orientation.view_of()),
+        targets: clone_vec_v4(c.targets.view_of()), residuals: clone_vec_v4(c.residuals.view_of()),
+        rotation: clone_vec_v4(c.rotation.view_of()), grips: clone_vec_v4(c.grips.view_of()),
+        thumb: clone_vec_f32(c.thumb.view_of()), owners: clone_vec_opt_str(c.owners.view_of()),
+    }
+}
+
+@deterministic
+pub fn PostureComponent.validate(c: PostureComponent) fails { AnimError } {
+    check_opt_id(c.rig, "Posture.rig")?
+    if c.iterations < 1u32 || c.iterations > 10u32 { fail anim_err("Posture.iterations must be within [1, 10]") }
+    if c.base.len() > MAX_RIG_JOINTS || c.basis.len() > MAX_RIG_JOINTS {
+        fail anim_err("Posture base/basis arrays exceed ${MAX_RIG_JOINTS} entries")
+    }
+    if c.offsets.len() > MAX_RIG_CHAINS || c.socket.len() > MAX_RIG_CHAINS || c.socket_rotation.len() > MAX_RIG_CHAINS {
+        fail anim_err("Posture effector arrays exceed ${MAX_RIG_CHAINS} entries")
+    }
+    check_v4_slice(c.base.view_of(), -10000.0f32, 10000.0f32, "Posture.base")?
+    for i in 0u64..c.basis.len() { check_quat_val(c.basis[i], "Posture.basis")? }
+    check_v3_range(c.acceleration, -100.0f32, 100.0f32, "Posture.acceleration")?
+    check_v3_range(c.attention, -100.0f32, 100.0f32, "Posture.attention")?
+    check_v4_slice(c.offsets.view_of(), -10000.0f32, 10000.0f32, "Posture.offsets")?
+    check_v4_slice(c.socket.view_of(), -10000.0f32, 10000.0f32, "Posture.socket")?
+    for i in 0u64..c.socket_rotation.len() { check_quat_val(c.socket_rotation[i], "Posture.socketRotation")? }
+}
+
+pub fn PostureComponent.encode(c: PostureComponent, mut w: BinWriter) {
+    w.opt_str(c.rig); w.u32(c.iterations); w.bool(c.manual_base)
+    w.vec_v4(c.base.view_of()); w.vec_v4(c.basis.view_of())
+    w.u32(c.plant_mask); w.u32(c.ground_mask); w.bool(c.reset)
+    w.v3(c.acceleration); w.v3(c.attention)
+    w.vec_v4(c.offsets.view_of()); w.vec_v4(c.socket.view_of()); w.vec_v4(c.socket_rotation.view_of())
+    w.u32(c.solved_tick); w.u32(c.status); w.u32(c.used); w.u32(c.active); w.f32(c.worst)
+    w.v3(c.pelvis); w.v3(c.lean)
+    w.vec_v4(c.achieved.view_of()); w.vec_v4(c.orientation.view_of())
+    w.vec_v4(c.targets.view_of()); w.vec_v4(c.residuals.view_of())
+    w.vec_v4(c.rotation.view_of()); w.vec_v4(c.grips.view_of())
+    w.vec_f32(c.thumb.view_of()); w.vec_opt_str(c.owners.view_of())
+}
+
+pub fn PostureComponent.decode(mut r: BinReader, data: [u8]) -> PostureComponent fails { AnimError } {
+    PostureComponent {
+        rig: r.opt_str(data)?, iterations: r.u32(data)?, manual_base: r.bool(data)?,
+        base: r.vec_v4(data)?, basis: r.vec_v4(data)?,
+        plant_mask: r.u32(data)?, ground_mask: r.u32(data)?, reset: r.bool(data)?,
+        acceleration: r.v3(data)?, attention: r.v3(data)?,
+        offsets: r.vec_v4(data)?, socket: r.vec_v4(data)?, socket_rotation: r.vec_v4(data)?,
+        solved_tick: r.u32(data)?, status: r.u32(data)?, used: r.u32(data)?, active: r.u32(data)?,
+        worst: r.f32(data)?, pelvis: r.v3(data)?, lean: r.v3(data)?,
+        achieved: r.vec_v4(data)?, orientation: r.vec_v4(data)?,
+        targets: r.vec_v4(data)?, residuals: r.vec_v4(data)?,
+        rotation: r.vec_v4(data)?, grips: r.vec_v4(data)?,
+        thumb: r.vec_f32(data)?, owners: r.vec_opt_str(data)?,
+    }
+}
+
+// ============================================================================
+// 3. Motion Matching (ContactIndex, MotionPage, Library, Mover, MotionDetails, Warp, Follower)
+// ============================================================================
+
+@derive(Eq)
+pub struct ContactIndexComponent {
+    pub common: Vec<u32>
+}
+
+pub fn ContactIndexComponent.default() -> ContactIndexComponent {
+    ContactIndexComponent { common: Vec.new<u32>() }
+}
+
+pub fn ContactIndexComponent.clone_comp(c: ContactIndexComponent) -> ContactIndexComponent {
+    ContactIndexComponent { common: clone_vec_u32(c.common.view_of()) }
+}
+
+@deterministic
+pub fn ContactIndexComponent.validate(c: ContactIndexComponent) fails { AnimError } {
+    if c.common.len() > MAX_LIBRARY_PAGES { fail anim_err("ContactIndex.common exceeds ${MAX_LIBRARY_PAGES} entries") }
+}
+
+pub fn ContactIndexComponent.encode(c: ContactIndexComponent, mut w: BinWriter) {
+    w.vec_u32(c.common.view_of())
+}
+
+pub fn ContactIndexComponent.decode(mut r: BinReader, data: [u8]) -> ContactIndexComponent fails { AnimError } {
+    ContactIndexComponent { common: r.vec_u32(data)? }
+}
+
+@derive(Eq)
+pub struct MotionPageComponent {
+    pub samples: Vec<[f32; 4]>
+}
+
+pub fn MotionPageComponent.default() -> MotionPageComponent {
+    MotionPageComponent { samples: Vec.new<[f32; 4]>() }
+}
+
+pub fn MotionPageComponent.clone_comp(c: MotionPageComponent) -> MotionPageComponent {
+    MotionPageComponent { samples: clone_vec_v4(c.samples.view_of()) }
+}
+
+@deterministic
+pub fn MotionPageComponent.validate(c: MotionPageComponent) fails { AnimError } {
+    if c.samples.len() > MAX_MOTION_PAGE_VECS { fail anim_err("MotionPage.samples exceeds ${MAX_MOTION_PAGE_VECS} vec4 rows") }
+    check_v4_slice(c.samples.view_of(), -10000.0f32, 10000.0f32, "MotionPage.samples")?
+}
+
+pub fn MotionPageComponent.encode(c: MotionPageComponent, mut w: BinWriter) {
+    w.vec_v4(c.samples.view_of())
+}
+
+pub fn MotionPageComponent.decode(mut r: BinReader, data: [u8]) -> MotionPageComponent fails { AnimError } {
+    MotionPageComponent { samples: r.vec_v4(data)? }
+}
+
+@derive(Eq)
+pub struct LibraryComponent {
+    pub count: u32
+    pub points: u32
+    pub pages: Vec<Option<str>>
+    pub tags: Vec<[f32; 4]>
+    pub format: Vec<[f32; 4]>
+    pub centroid: Vec<[f32; 4]>
+    pub span: Vec<[f32; 4]>
+    pub fallback: u32
+    pub normalization: [f32; 4]
+}
+
+pub fn LibraryComponent.default() -> LibraryComponent {
+    LibraryComponent {
+        count: 1u32, points: 1u32,
+        pages: Vec.new<Option<str>>(), tags: Vec.new<[f32; 4]>(), format: Vec.new<[f32; 4]>(),
+        centroid: Vec.new<[f32; 4]>(), span: Vec.new<[f32; 4]>(),
+        fallback: 1u32, normalization: [0.26f32, 2.8f32, 0.7f32, 0.65f32],
+    }
+}
+
+pub fn LibraryComponent.clone_comp(c: LibraryComponent) -> LibraryComponent {
+    LibraryComponent {
+        count: c.count, points: c.points, pages: clone_vec_opt_str(c.pages.view_of()),
+        tags: clone_vec_v4(c.tags.view_of()), format: clone_vec_v4(c.format.view_of()),
+        centroid: clone_vec_v4(c.centroid.view_of()), span: clone_vec_v4(c.span.view_of()),
+        fallback: c.fallback, normalization: c.normalization,
+    }
+}
+
+@deterministic
+pub fn LibraryComponent.validate(c: LibraryComponent) fails { AnimError } {
+    if c.count < 1u32 || c.count.to_u64() > MAX_LIBRARY_PAGES { fail anim_err("Library.count out of range") }
+    if c.points < 1u32 || c.points.to_u64() > MAX_LIBRARY_POINTS { fail anim_err("Library.points out of range") }
+    if c.fallback < 1u32 || c.fallback.to_u64() > MAX_LIBRARY_PAGES { fail anim_err("Library.fallback out of range") }
+    if c.pages.len() > MAX_LIBRARY_PAGES || c.tags.len() > MAX_LIBRARY_PAGES
+        || c.format.len() > MAX_LIBRARY_PAGES || c.centroid.len() > MAX_LIBRARY_PAGES || c.span.len() > MAX_LIBRARY_PAGES
+    {
+        fail anim_err("Library page arrays exceed ${MAX_LIBRARY_PAGES}")
+    }
+    for i in 0u64..c.pages.len() { check_opt_id(c.pages[i], "Library.pages")? }
+    check_v4_slice(c.tags.view_of(), -32767.0f32, 32767.0f32, "Library.tags")?
+    check_v4_slice(c.format.view_of(), -10000.0f32, 10000.0f32, "Library.format")?
+    check_v4_slice(c.centroid.view_of(), -10000.0f32, 10000.0f32, "Library.centroid")?
+    check_v4_slice(c.span.view_of(), -10000.0f32, 10000.0f32, "Library.span")?
+    check_v4_range(c.normalization, 0.001f32, 100.0f32, "Library.normalization")?
+}
+
+pub fn LibraryComponent.encode(c: LibraryComponent, mut w: BinWriter) {
+    w.u32(c.count); w.u32(c.points); w.vec_opt_str(c.pages.view_of())
+    w.vec_v4(c.tags.view_of()); w.vec_v4(c.format.view_of())
+    w.vec_v4(c.centroid.view_of()); w.vec_v4(c.span.view_of())
+    w.u32(c.fallback); w.v4(c.normalization)
+}
+
+pub fn LibraryComponent.decode(mut r: BinReader, data: [u8]) -> LibraryComponent fails { AnimError } {
+    LibraryComponent {
+        count: r.u32(data)?, points: r.u32(data)?, pages: r.vec_opt_str(data)?,
+        tags: r.vec_v4(data)?, format: r.vec_v4(data)?, centroid: r.vec_v4(data)?,
+        span: r.vec_v4(data)?, fallback: r.u32(data)?, normalization: r.v4(data)?,
+    }
+}
+
+@derive(Eq)
+pub struct MoverComponent {
+    pub library: Option<str>
+    pub source_tick: u32
+    pub input: [[f32; 4]; 6]
+    pub weight: [[f32; 4]; 2]
+    pub state: [[f32; 4]; 6]
+}
+
+pub fn MoverComponent.default() -> MoverComponent {
+    MoverComponent {
+        library: .None, source_tick: 0u32,
+        input: [ZERO_V4; 6], weight: [ZERO_V4; 2], state: [ZERO_V4; 6],
+    }
+}
+
+pub fn MoverComponent.clone_comp(c: MoverComponent) -> MoverComponent {
+    MoverComponent {
+        library: clone_opt_str(c.library), source_tick: c.source_tick,
+        input: c.input, weight: c.weight, state: c.state,
+    }
+}
+
+@deterministic
+pub fn MoverComponent.validate(c: MoverComponent) fails { AnimError } {
+    check_opt_id(c.library, "Mover.library")?
+    check_v4_slice(c.input, -10000.0f32, 10000.0f32, "Mover.input")?
+    check_v4_slice(c.weight, 0.0f32, 100.0f32, "Mover.weight")?
+    check_v4_slice(c.state, -16777215.0f32, 16777215.0f32, "Mover.state")?
+}
+
+pub fn MoverComponent.encode(c: MoverComponent, mut w: BinWriter) {
+    w.opt_str(c.library); w.u32(c.source_tick); w.v4_6(c.input); w.v4_2(c.weight); w.v4_6(c.state)
+}
+
+pub fn MoverComponent.decode(mut r: BinReader, data: [u8]) -> MoverComponent fails { AnimError } {
+    MoverComponent {
+        library: r.opt_str(data)?, source_tick: r.u32(data)?,
+        input: r.v4_6(data)?, weight: r.v4_2(data)?, state: r.v4_6(data)?,
+    }
+}
+
+@derive(Eq)
+pub struct MotionDetailsComponent {
+    pub identity: u32
+    pub history: Vec<[f32; 4]>
+    pub offsets: Vec<[f32; 4]>
+    pub pose: Vec<[f32; 4]>
+    pub costs: [[f32; 4]; 2]
+    pub alternatives: [[f32; 4]; 3]
+    pub rejected: [[f32; 4]; 2]
+    pub correction: [[f32; 4]; 2]
+    pub source_tick: u32
+}
+
+pub fn MotionDetailsComponent.default() -> MotionDetailsComponent {
+    MotionDetailsComponent {
+        identity: 0u32, history: Vec.new<[f32; 4]>(), offsets: Vec.new<[f32; 4]>(),
+        pose: Vec.new<[f32; 4]>(), costs: [ZERO_V4; 2], alternatives: [ZERO_V4; 3],
+        rejected: [ZERO_V4; 2], correction: [ZERO_V4; 2], source_tick: 0u32,
+    }
+}
+
+pub fn MotionDetailsComponent.clone_comp(c: MotionDetailsComponent) -> MotionDetailsComponent {
+    MotionDetailsComponent {
+        identity: c.identity, history: clone_vec_v4(c.history.view_of()),
+        offsets: clone_vec_v4(c.offsets.view_of()), pose: clone_vec_v4(c.pose.view_of()),
+        costs: c.costs, alternatives: c.alternatives, rejected: c.rejected,
+        correction: c.correction, source_tick: c.source_tick,
+    }
+}
+
+@deterministic
+pub fn MotionDetailsComponent.validate(c: MotionDetailsComponent) fails { AnimError } {
+    if c.history.len() > MAX_LIBRARY_POINTS * 2u64 { fail anim_err("MotionDetails.history exceeds limit") }
+    if c.offsets.len() > MAX_LIBRARY_POINTS * 2u64 { fail anim_err("MotionDetails.offsets exceeds limit") }
+    if c.pose.len() > MAX_LIBRARY_POINTS { fail anim_err("MotionDetails.pose exceeds limit") }
+    check_v4_slice(c.history.view_of(), -10000.0f32, 10000.0f32, "MotionDetails.history")?
+    check_v4_slice(c.offsets.view_of(), -10000.0f32, 10000.0f32, "MotionDetails.offsets")?
+    check_v4_slice(c.pose.view_of(), -10000.0f32, 10000.0f32, "MotionDetails.pose")?
+    check_v4_slice(c.costs, -1.0e12f32, 1.0e12f32, "MotionDetails.costs")?
+    check_v4_slice(c.alternatives, -1.0e12f32, 1.0e12f32, "MotionDetails.alternatives")?
+    check_v4_slice(c.rejected, -10000.0f32, 10000.0f32, "MotionDetails.rejected")?
+    check_v4_slice(c.correction, -10000.0f32, 10000.0f32, "MotionDetails.correction")?
+}
+
+pub fn MotionDetailsComponent.encode(c: MotionDetailsComponent, mut w: BinWriter) {
+    w.u32(c.identity); w.vec_v4(c.history.view_of()); w.vec_v4(c.offsets.view_of())
+    w.vec_v4(c.pose.view_of()); w.v4_2(c.costs); w.v4_3(c.alternatives)
+    w.v4_2(c.rejected); w.v4_2(c.correction); w.u32(c.source_tick)
+}
+
+pub fn MotionDetailsComponent.decode(mut r: BinReader, data: [u8]) -> MotionDetailsComponent fails { AnimError } {
+    MotionDetailsComponent {
+        identity: r.u32(data)?, history: r.vec_v4(data)?, offsets: r.vec_v4(data)?,
+        pose: r.vec_v4(data)?, costs: r.v4_2(data)?, alternatives: r.v4_3(data)?,
+        rejected: r.v4_2(data)?, correction: r.v4_2(data)?, source_tick: r.u32(data)?,
+    }
+}
+
+@derive(Eq)
+pub struct WarpComponent {
+    pub target: Option<str>
+    pub point: [f32; 3]
+    pub heading: [f32; 2]
+    pub window: [f32; 4]
+    pub bounds: [f32; 4]
+    pub origin: [f32; 3]
+    pub requested: [f32; 3]
+    pub accepted: [f32; 3]
+    pub desired: [f32; 3]
+    pub facing: [f32; 2]
+    pub adjustments: [f32; 4]
+    pub active: bool
+    pub blocked: bool
+    pub remaining: f32
+    pub age: u32
+}
+
+pub fn WarpComponent.default() -> WarpComponent {
+    WarpComponent {
+        target: .None, point: ZERO_V3, heading: [0.0f32, 1.0f32], window: ZERO_V4,
+        bounds: [1.5f32, 2.0f32, 1.35f32, 0.025f32], origin: ZERO_V3, requested: ZERO_V3,
+        accepted: ZERO_V3, desired: ZERO_V3, facing: [0.0f32, 1.0f32], adjustments: ZERO_V4,
+        active: false, blocked: false, remaining: 0.0f32, age: 0u32,
+    }
+}
+
+pub fn WarpComponent.clone_comp(c: WarpComponent) -> WarpComponent {
+    WarpComponent {
+        target: clone_opt_str(c.target), point: c.point, heading: c.heading, window: c.window,
+        bounds: c.bounds, origin: c.origin, requested: c.requested, accepted: c.accepted,
+        desired: c.desired, facing: c.facing, adjustments: c.adjustments,
+        active: c.active, blocked: c.blocked, remaining: c.remaining, age: c.age,
+    }
+}
+
+@deterministic
+pub fn WarpComponent.validate(c: WarpComponent) fails { AnimError } {
+    check_opt_id(c.target, "Warp.target")?
+    check_v3_range(c.point, -10000.0f32, 10000.0f32, "Warp.point")?
+    check_v2_range(c.heading, -1.0f32, 1.0f32, "Warp.heading")?
+    check_v4_range(c.window, 0.0f32, 3600.0f32, "Warp.window")?
+    check_v4_range(c.bounds, 0.0f32, 100.0f32, "Warp.bounds")?
+}
+
+pub fn WarpComponent.encode(c: WarpComponent, mut w: BinWriter) {
+    w.opt_str(c.target); w.v3(c.point); w.v2(c.heading); w.v4(c.window); w.v4(c.bounds)
+    w.v3(c.origin); w.v3(c.requested); w.v3(c.accepted); w.v3(c.desired); w.v2(c.facing)
+    w.v4(c.adjustments); w.bool(c.active); w.bool(c.blocked); w.f32(c.remaining); w.u32(c.age)
+}
+
+pub fn WarpComponent.decode(mut r: BinReader, data: [u8]) -> WarpComponent fails { AnimError } {
+    WarpComponent {
+        target: r.opt_str(data)?, point: r.v3(data)?, heading: r.v2(data)?, window: r.v4(data)?,
+        bounds: r.v4(data)?, origin: r.v3(data)?, requested: r.v3(data)?, accepted: r.v3(data)?,
+        desired: r.v3(data)?, facing: r.v2(data)?, adjustments: r.v4(data)?, active: r.bool(data)?,
+        blocked: r.bool(data)?, remaining: r.f32(data)?, age: r.u32(data)?,
+    }
+}
+
+@derive(Eq)
+pub struct FollowerComponent {
+    pub leader: Option<str>
+    pub phase: f32
+    pub detail: u32
+    pub clock: [f32; 4]
+    pub support: u32
+    pub source_tick: u32
+}
+
+pub fn FollowerComponent.default() -> FollowerComponent {
+    FollowerComponent { leader: .None, phase: 0.0f32, detail: 2u32, clock: ZERO_V4, support: 0u32, source_tick: 0u32 }
+}
+
+pub fn FollowerComponent.clone_comp(c: FollowerComponent) -> FollowerComponent {
+    FollowerComponent {
+        leader: clone_opt_str(c.leader), phase: c.phase, detail: c.detail,
+        clock: c.clock, support: c.support, source_tick: c.source_tick,
+    }
+}
+
+@deterministic
+pub fn FollowerComponent.validate(c: FollowerComponent) fails { AnimError } {
+    check_opt_id(c.leader, "Follower.leader")?
+    check_f32_range(c.phase, 0.0f32, 1.0f32, "Follower.phase")?
+    if c.detail < 1u32 || c.detail > 4u32 { fail anim_err("Follower.detail must be within [1, 4]") }
+}
+
+pub fn FollowerComponent.encode(c: FollowerComponent, mut w: BinWriter) {
+    w.opt_str(c.leader); w.f32(c.phase); w.u32(c.detail); w.v4(c.clock); w.u32(c.support); w.u32(c.source_tick)
+}
+
+pub fn FollowerComponent.decode(mut r: BinReader, data: [u8]) -> FollowerComponent fails { AnimError } {
+    FollowerComponent {
+        leader: r.opt_str(data)?, phase: r.f32(data)?, detail: r.u32(data)?,
+        clock: r.v4(data)?, support: r.u32(data)?, source_tick: r.u32(data)?,
+    }
+}
+
+// ============================================================================
+// 4. Spatial Attention (AttentionPlan, Attention, AttentionStyle, AttentionMember)
+// ============================================================================
+
+@derive(Eq)
+pub struct AttentionPlanComponent {
+    pub anchor: Option<str>
+    pub point: [f32; 3]
+    pub keep: Vec<Option<str>>
+    pub slots: u32
+    pub changes: u32
+    pub interval: u32
+    pub fade: u32
+    pub margin: f32
+    pub active: Vec<Option<str>>
+    pub entering: Vec<Option<str>>
+    pub leaving: Vec<Option<str>>
+    pub epoch: u32
+    pub sample_tick: u32
+    pub blend_ticks: u32
+    pub focus: [f32; 3]
+    pub population: u32
+    pub radius: f32
+    pub pairs: Vec<Option<str>>
+    pub eligible: u32
+    pub watchers: u32
+    pub heading_history: bool
+}
+
+pub fn AttentionPlanComponent.default() -> AttentionPlanComponent {
+    AttentionPlanComponent {
+        anchor: .None, point: ZERO_V3, keep: Vec.new<Option<str>>(),
+        slots: 12u32, changes: 3u32, interval: 12u32, fade: 8u32, margin: 1.25f32,
+        active: Vec.new<Option<str>>(), entering: Vec.new<Option<str>>(), leaving: Vec.new<Option<str>>(),
+        epoch: 0u32, sample_tick: 0u32, blend_ticks: 0u32, focus: ZERO_V3, population: 0u32,
+        radius: 0.0f32, pairs: Vec.new<Option<str>>(), eligible: 0u32, watchers: 0u32,
+        heading_history: false,
+    }
+}
+
+pub fn AttentionPlanComponent.clone_comp(c: AttentionPlanComponent) -> AttentionPlanComponent {
+    AttentionPlanComponent {
+        anchor: clone_opt_str(c.anchor), point: c.point, keep: clone_vec_opt_str(c.keep.view_of()),
+        slots: c.slots, changes: c.changes, interval: c.interval, fade: c.fade, margin: c.margin,
+        active: clone_vec_opt_str(c.active.view_of()), entering: clone_vec_opt_str(c.entering.view_of()),
+        leaving: clone_vec_opt_str(c.leaving.view_of()), epoch: c.epoch, sample_tick: c.sample_tick,
+        blend_ticks: c.blend_ticks, focus: c.focus, population: c.population, radius: c.radius,
+        pairs: clone_vec_opt_str(c.pairs.view_of()), eligible: c.eligible, watchers: c.watchers,
+        heading_history: c.heading_history,
+    }
+}
+
+@deterministic
+pub fn AttentionPlanComponent.validate(c: AttentionPlanComponent) fails { AnimError } {
+    check_opt_id(c.anchor, "AttentionPlan.anchor")?
+    check_v3_range(c.point, -100000.0f32, 100000.0f32, "AttentionPlan.point")?
+    if c.keep.len() > MAX_ATTENTION_KEEP { fail anim_err("AttentionPlan.keep exceeds limit") }
+    for i in 0u64..c.keep.len() { check_opt_id(c.keep[i], "AttentionPlan.keep")? }
+    if c.slots < 1u32 || c.slots.to_u64() > MAX_ATTENTION_SLOTS { fail anim_err("AttentionPlan.slots out of range") }
+    if c.changes < 1u32 || c.changes.to_u64() > MAX_ATTENTION_CHANGES { fail anim_err("AttentionPlan.changes out of range") }
+    if c.interval < 1u32 || c.interval > 240u32 { fail anim_err("AttentionPlan.interval out of range") }
+    if c.fade < 1u32 || c.fade > 120u32 { fail anim_err("AttentionPlan.fade out of range") }
+    check_f32_range(c.margin, 0.0f32, 100.0f32, "AttentionPlan.margin")?
+    check_f32_range(c.radius, 0.0f32, 100000.0f32, "AttentionPlan.radius")?
+    if c.pairs.len() % 2u64 != 0u64 { fail anim_err("AttentionPlan.pairs must have even length") }
+    for i in 0u64..c.pairs.len() { check_opt_id(c.pairs[i], "AttentionPlan.pairs")? }
+}
+
+pub fn AttentionPlanComponent.encode(c: AttentionPlanComponent, mut w: BinWriter) {
+    w.opt_str(c.anchor); w.v3(c.point); w.vec_opt_str(c.keep.view_of())
+    w.u32(c.slots); w.u32(c.changes); w.u32(c.interval); w.u32(c.fade); w.f32(c.margin)
+    w.vec_opt_str(c.active.view_of()); w.vec_opt_str(c.entering.view_of()); w.vec_opt_str(c.leaving.view_of())
+    w.u32(c.epoch); w.u32(c.sample_tick); w.u32(c.blend_ticks); w.v3(c.focus); w.u32(c.population)
+    w.f32(c.radius); w.vec_opt_str(c.pairs.view_of()); w.u32(c.eligible); w.u32(c.watchers)
+    w.bool(c.heading_history)
+}
+
+pub fn AttentionPlanComponent.decode(mut r: BinReader, data: [u8]) -> AttentionPlanComponent fails { AnimError } {
+    AttentionPlanComponent {
+        anchor: r.opt_str(data)?, point: r.v3(data)?, keep: r.vec_opt_str(data)?,
+        slots: r.u32(data)?, changes: r.u32(data)?, interval: r.u32(data)?, fade: r.u32(data)?,
+        margin: r.f32(data)?, active: r.vec_opt_str(data)?, entering: r.vec_opt_str(data)?,
+        leaving: r.vec_opt_str(data)?, epoch: r.u32(data)?, sample_tick: r.u32(data)?,
+        blend_ticks: r.u32(data)?, focus: r.v3(data)?, population: r.u32(data)?,
+        radius: r.f32(data)?, pairs: r.vec_opt_str(data)?, eligible: r.u32(data)?,
+        watchers: r.u32(data)?, heading_history: r.bool(data)?,
+    }
+}
+
+@derive(Eq)
+pub struct AttentionComponent {
+    pub placement: [u32; 4]
+    pub mesh: [u32; 8]
+    pub basis: [f32; 4]
+    pub point: [f32; 3]
+    pub target: Option<str>
+    pub limits: [f32; 2]
+    pub response: [f32; 2]
+    pub noise: f32
+    pub weight: f32
+    pub cadence: u32
+    pub capture: bool
+    // Runtime outputs
+    pub sample_tick: u32
+    pub source_tick: u32
+    pub observed_tick: u32
+    pub motion: [f32; 4]
+    pub requested: [f32; 2]
+    pub incoming: [f32; 3]
+    pub prior: [f32; 3]
+    pub solved: [f32; 3]
+    pub history_tick: u32
+    pub history: [f32; 2]
+}
+
+pub fn AttentionComponent.default() -> AttentionComponent {
+    AttentionComponent {
+        placement: [0u32; 4], mesh: [0u32; 8], basis: IDENTITY, point: ZERO_V3, target: .None,
+        limits: [0.52f32, 0.29f32], response: [12.0f32, 2.7f32], noise: 0.016f32, weight: 1.0f32,
+        cadence: 1u32, capture: false, sample_tick: 0u32, source_tick: 0u32, observed_tick: 0u32,
+        motion: ZERO_V4, requested: ZERO_V2, incoming: ZERO_V3, prior: ZERO_V3, solved: ZERO_V3,
+        history_tick: 0u32, history: ZERO_V2,
+    }
+}
+
+pub fn AttentionComponent.clone_comp(c: AttentionComponent) -> AttentionComponent {
+    AttentionComponent {
+        placement: c.placement, mesh: c.mesh, basis: c.basis, point: c.point,
+        target: clone_opt_str(c.target), limits: c.limits, response: c.response,
+        noise: c.noise, weight: c.weight, cadence: c.cadence, capture: c.capture,
+        sample_tick: c.sample_tick, source_tick: c.source_tick, observed_tick: c.observed_tick,
+        motion: c.motion, requested: c.requested, incoming: c.incoming, prior: c.prior,
+        solved: c.solved, history_tick: c.history_tick, history: c.history,
+    }
+}
+
+@deterministic
+pub fn AttentionComponent.validate(c: AttentionComponent) fails { AnimError } {
+    check_quat_val(c.basis, "Attention.basis")?
+    check_v3_range(c.point, -100000.0f32, 100000.0f32, "Attention.point")?
+    check_opt_id(c.target, "Attention.target")?
+    check_v2_range(c.limits, 0.0f32, 1.5f32, "Attention.limits")?
+    check_v2_range(c.response, 0.05f32, 35.0f32, "Attention.response")?
+    check_f32_range(c.noise, 0.0f32, 0.25f32, "Attention.noise")?
+    check_f32_range(c.weight, 0.0f32, 1.0f32, "Attention.weight")?
+    if c.cadence < 1u32 || c.cadence > 12u32 { fail anim_err("Attention.cadence must be within [1, 12]") }
+}
+
+pub fn AttentionComponent.encode(c: AttentionComponent, mut w: BinWriter) {
+    w.u32_4(c.placement); w.u32_8(c.mesh); w.v4(c.basis); w.v3(c.point); w.opt_str(c.target)
+    w.v2(c.limits); w.v2(c.response); w.f32(c.noise); w.f32(c.weight); w.u32(c.cadence); w.bool(c.capture)
+    w.u32(c.sample_tick); w.u32(c.source_tick); w.u32(c.observed_tick); w.v4(c.motion); w.v2(c.requested)
+    w.v3(c.incoming); w.v3(c.prior); w.v3(c.solved); w.u32(c.history_tick); w.v2(c.history)
+}
+
+pub fn AttentionComponent.decode(mut r: BinReader, data: [u8]) -> AttentionComponent fails { AnimError } {
+    AttentionComponent {
+        placement: r.u32_4(data)?, mesh: r.u32_8(data)?, basis: r.v4(data)?, point: r.v3(data)?,
+        target: r.opt_str(data)?, limits: r.v2(data)?, response: r.v2(data)?, noise: r.f32(data)?,
+        weight: r.f32(data)?, cadence: r.u32(data)?, capture: r.bool(data)?,
+        sample_tick: r.u32(data)?, source_tick: r.u32(data)?, observed_tick: r.u32(data)?,
+        motion: r.v4(data)?, requested: r.v2(data)?, incoming: r.v3(data)?, prior: r.v3(data)?,
+        solved: r.v3(data)?, history_tick: r.u32(data)?, history: r.v2(data)?,
+    }
+}
+
+@derive(Eq)
+pub struct AttentionStyleComponent {
+    pub placement: [u32; 4]
+    pub mesh: [u32; 8]
+    pub basis: [f32; 4]
+    pub point: [f32; 3]
+    pub target: Option<str>
+    pub limits: [f32; 2]
+    pub response: [f32; 2]
+    pub noise: f32
+    pub weight: f32
+}
+
+pub fn AttentionStyleComponent.default() -> AttentionStyleComponent {
+    AttentionStyleComponent {
+        placement: [0u32; 4], mesh: [0u32; 8], basis: IDENTITY, point: ZERO_V3, target: .None,
+        limits: [0.52f32, 0.29f32], response: [12.0f32, 2.7f32], noise: 0.016f32, weight: 1.0f32,
+    }
+}
+
+pub fn AttentionStyleComponent.clone_comp(c: AttentionStyleComponent) -> AttentionStyleComponent {
+    AttentionStyleComponent {
+        placement: c.placement, mesh: c.mesh, basis: c.basis, point: c.point,
+        target: clone_opt_str(c.target), limits: c.limits, response: c.response,
+        noise: c.noise, weight: c.weight,
+    }
+}
+
+@deterministic
+pub fn AttentionStyleComponent.validate(c: AttentionStyleComponent) fails { AnimError } {
+    check_quat_val(c.basis, "AttentionStyle.basis")?
+    check_v3_range(c.point, -100000.0f32, 100000.0f32, "AttentionStyle.point")?
+    check_opt_id(c.target, "AttentionStyle.target")?
+    check_v2_range(c.limits, 0.0f32, 1.5f32, "AttentionStyle.limits")?
+    check_v2_range(c.response, 0.05f32, 35.0f32, "AttentionStyle.response")?
+    check_f32_range(c.noise, 0.0f32, 0.25f32, "AttentionStyle.noise")?
+    check_f32_range(c.weight, 0.0f32, 1.0f32, "AttentionStyle.weight")?
+}
+
+pub fn AttentionStyleComponent.encode(c: AttentionStyleComponent, mut w: BinWriter) {
+    w.u32_4(c.placement); w.u32_8(c.mesh); w.v4(c.basis); w.v3(c.point); w.opt_str(c.target)
+    w.v2(c.limits); w.v2(c.response); w.f32(c.noise); w.f32(c.weight)
+}
+
+pub fn AttentionStyleComponent.decode(mut r: BinReader, data: [u8]) -> AttentionStyleComponent fails { AnimError } {
+    AttentionStyleComponent {
+        placement: r.u32_4(data)?, mesh: r.u32_8(data)?, basis: r.v4(data)?, point: r.v3(data)?,
+        target: r.opt_str(data)?, limits: r.v2(data)?, response: r.v2(data)?,
+        noise: r.f32(data)?, weight: r.f32(data)?,
+    }
+}
+
+@derive(Eq)
+pub struct AttentionMemberComponent {
+    pub style: Option<str>
+    pub cadence: u32
+    pub capture: bool
+}
+
+pub fn AttentionMemberComponent.default() -> AttentionMemberComponent {
+    AttentionMemberComponent { style: .None, cadence: 1u32, capture: false }
+}
+
+pub fn AttentionMemberComponent.clone_comp(c: AttentionMemberComponent) -> AttentionMemberComponent {
+    AttentionMemberComponent { style: clone_opt_str(c.style), cadence: c.cadence, capture: c.capture }
+}
+
+@deterministic
+pub fn AttentionMemberComponent.validate(c: AttentionMemberComponent) fails { AnimError } {
+    check_opt_id(c.style, "AttentionMember.style")?
+    if c.cadence < 1u32 || c.cadence > 12u32 { fail anim_err("AttentionMember.cadence must be within [1, 12]") }
+}
+
+pub fn AttentionMemberComponent.encode(c: AttentionMemberComponent, mut w: BinWriter) {
+    w.opt_str(c.style); w.u32(c.cadence); w.bool(c.capture)
+}
+
+pub fn AttentionMemberComponent.decode(mut r: BinReader, data: [u8]) -> AttentionMemberComponent fails { AnimError } {
+    AttentionMemberComponent { style: r.opt_str(data)?, cadence: r.u32(data)?, capture: r.bool(data)? }
+}

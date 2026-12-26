@@ -1,0 +1,523 @@
+/// Transactional scene/project authoring patch executor (`scene.patch` + direct ops)
+/// and filtered entity query engine (`scene.query`) matching `crates/engine/src/author.rs`.
+namespace engine
+
+priv fn resolve_entity_or_id(v: std.json.Value, primary: str, alt: str) -> Result<str, EngineFault> {
+    match j_opt_str(v, primary) {
+        .Some(s) => check_id(s)
+        .None => match j_opt_str(v, alt) {
+            .Some(s) => check_id(s)
+            .None => .Err(EngineFault.new("invalid_request", "missing ${primary}"))
+        }
+    }
+}
+
+priv fn remove_entity_at(mut p: Project, idx: u64) {
+    let kept = Vec.with_capacity<EntityDoc>(p.scene.entities.len())
+    for i in 0u64..p.scene.entities.len() {
+        if i != idx { kept.push(p.scene.entities[i].clone_doc()) }
+    }
+    p.scene.entities = move kept
+}
+
+priv fn remove_entity_recursive(mut p: Project, target_id: str) -> u64 {
+    let to_remove = pe_codec.SortedMap.new<bool>()
+    let _ = to_remove.insert(target_id.clone(), true)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..p.scene.entities.len() {
+            let e = p.scene.entities[i]
+            if !to_remove.contains(e.id) {
+                if e.parent is .Some(par) {
+                    if to_remove.contains(par) {
+                        let _ = to_remove.insert(e.id.clone(), true)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let kept = Vec.with_capacity<EntityDoc>(p.scene.entities.len())
+    let removed_count: u64 = 0u64
+    for i in 0u64..p.scene.entities.len() {
+        if to_remove.contains(p.scene.entities[i].id) {
+            let _ = p.scene.instances.remove(p.scene.entities[i].id)
+            removed_count += 1u64
+        } else {
+            kept.push(p.scene.entities[i].clone_doc())
+        }
+    }
+    p.scene.entities = move kept
+    removed_count
+}
+
+/// Assigns a single field inside a JSON object string and returns canonical JSON.
+priv fn assign_json_field(obj_json: str, field: str, value_json: str) -> Result<str, EngineFault> {
+    let v = parse_json_obj(obj_json)?
+    let entries = pe_codec.SortedMap.new<str>()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let enc = std.json.encode<std.json.Value>(values[i])
+            let _ = entries.insert(keys[i].clone(), pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc })
+        }
+    }
+    let val_canon = pe_codec.canonicalize_json(value_json) catch { std.json.Bad { .. } => value_json.clone() }
+    let _ = entries.insert(field.clone(), val_canon)
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_byte(123u8)
+    for i in 0u64..entries.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if entries.key_at(i) is .Some(k) && entries.val_at_view(i) is .Some(val) {
+            jb.push_str(k); jb.push_byte(58u8); jb.push_raw(val)
+        }
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Applies one validated operation object to `p` (`author.rs::one`).
+pub fn apply_single_op(mut p: Project, op_val: std.json.Value) -> Result<str, EngineFault> {
+    validate_patch_op(op_val)?
+    let op = j_req_str(op_val, "op")?
+
+    if op == "create" {
+        let eid = resolve_entity_or_id(op_val, "id", "entity")?
+        if p.find_entity_index(eid) is .Some(_) {
+            return .Err(EngineFault.new("entity_exists", "entity already exists: ${eid}"))
+        }
+        let ename = match j_opt_str(op_val, "name") { .Some(n) => n, .None => eid.clone() }
+        let e = EntityDoc.new(eid.clone(), ename)
+        e.parent = j_opt_str(op_val, "parent")
+        e.tags = j_opt_str_list(op_val, "tags")
+        e.transform.translation = j_opt_f32_3(op_val, "at", e.transform.translation)
+        if op_val.get_view("components") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let enc = std.json.encode<std.json.Value>(values[i])
+                let _ = e.components.insert(keys[i].clone(), pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc })
+            }
+        }
+        p.scene.entities.push(move e)
+        return .Ok("{\"created\":\"${eid}\"}")
+    }
+
+    if op == "remove" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let recursive = j_opt_bool(op_val, "recursive", false)
+        let .Some(idx) = p.find_entity_index(eid) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${eid}'"))
+        }
+        if recursive {
+            let count = remove_entity_recursive(mut p, eid)
+            return .Ok("{\"removed\":\"${eid}\",\"count\":${count}}")
+        }
+        // Check if entity is a child of a prefab instance (record tombstone!)
+        if split_once_byte(eid, 45u8) is .Some(_) {
+            for i in 0u64..p.scene.instances.len() {
+                if p.scene.instances.key_at(i) is .Some(rk) && p.scene.instances.val_at_view(i) is .Some(iv) {
+                    let prefix = "${rk}--"
+                    if eid.starts_with(prefix) {
+                        let eb: [u8] = eid
+                        let child_key = std.text.from_utf8_lossy(eb[prefix.len()..eb.len()])
+                        let updated = iv.clone_inst()
+                        updated.removed.push(child_key)
+                        pe_codec.sort_strings(mut updated.removed)
+                        let _ = p.scene.instances.insert(rk.to_owned(), move updated)
+                        break
+                    }
+                }
+            }
+        }
+        remove_entity_at(mut p, idx)
+        let _ = p.scene.instances.remove(eid)
+        return .Ok("{\"removed\":\"${eid}\",\"count\":1}")
+    }
+
+    if op == "duplicate" {
+        let src_id = resolve_entity_or_id(op_val, "entity", "id")?
+        let new_id = check_id(j_req_str(op_val, "id")?)?
+        if p.find_entity_index(new_id) is .Some(_) {
+            return .Err(EngineFault.new("entity_exists", "entity already exists: ${new_id}"))
+        }
+        let .Some(idx) = p.find_entity_index(src_id) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${src_id}'"))
+        }
+        let copy = p.scene.entities[idx].clone_doc()
+        copy.id = new_id.clone()
+        if j_opt_str(op_val, "name") is .Some(n) { copy.name = n }
+        copy.transform.translation = j_opt_f32_3(op_val, "at", copy.transform.translation)
+        p.scene.entities.push(move copy)
+        return .Ok("{\"duplicated\":\"${new_id}\",\"from\":\"${src_id}\"}")
+    }
+
+    if op == "rename" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let new_name = j_req_str(op_val, "name")?
+        let .Some(idx) = p.find_entity_index(eid) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${eid}'"))
+        }
+        let updated = p.scene.entities[idx].clone_doc()
+        updated.name = new_name.clone()
+        p.scene.entities[idx] = move updated
+        return .Ok("{\"entity\":\"${eid}\",\"name\":\"${new_name}\"}")
+    }
+
+    if op == "tags" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let .Some(idx) = p.find_entity_index(eid) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${eid}'"))
+        }
+        let updated = p.scene.entities[idx].clone_doc()
+        updated.tags = j_opt_str_list(op_val, "tags")
+        p.scene.entities[idx] = move updated
+        return .Ok("{\"entity\":\"${eid}\"}")
+    }
+
+    if op == "reparent" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let parent_opt = j_opt_str(op_val, "parent")
+        let .Some(idx) = p.find_entity_index(eid) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${eid}'"))
+        }
+        if parent_opt is .Some(par) {
+            if par == eid || (p.find_entity_index(par) is .None) {
+                return .Err(EngineFault.new("invalid_request", "invalid parent '${par}'"))
+            }
+        }
+        let updated = p.scene.entities[idx].clone_doc()
+        updated.parent = parent_opt
+        p.scene.entities[idx] = move updated
+        return .Ok("{\"entity\":\"${eid}\"}")
+    }
+
+    if op == "component.set" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let comp = j_req_str(op_val, "component")?
+        let .Some(val_json) = j_field_json(op_val, "value") else {
+            return .Err(EngineFault.new("invalid_request", "missing value"))
+        }
+        let .Some(idx) = p.find_entity_index(eid) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${eid}'"))
+        }
+        let updated = p.scene.entities[idx].clone_doc()
+        let canon = pe_codec.canonicalize_json(val_json) catch { std.json.Bad { .. } => val_json }
+        let _ = updated.components.insert(comp.clone(), canon)
+        p.scene.entities[idx] = move updated
+        return .Ok("{\"entity\":\"${eid}\",\"component\":\"${comp}\"}")
+    }
+
+    if op == "component.remove" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let comp = j_req_str(op_val, "component")?
+        let .Some(idx) = p.find_entity_index(eid) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${eid}'"))
+        }
+        let updated = p.scene.entities[idx].clone_doc()
+        let _ = updated.components.remove(comp)
+        p.scene.entities[idx] = move updated
+        return .Ok("{\"entity\":\"${eid}\",\"removed\":\"${comp}\"}")
+    }
+
+    if op == "set" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let comp = j_req_str(op_val, "component")?
+        let field = j_req_str(op_val, "field")?
+        let .Some(val_json) = j_field_json(op_val, "value") else {
+            return .Err(EngineFault.new("invalid_request", "missing value"))
+        }
+        let .Some(idx) = p.find_entity_index(eid) else {
+            return .Err(EngineFault.new("not_found", "unknown entity '${eid}'"))
+        }
+        let updated = p.scene.entities[idx].clone_doc()
+        if comp == "Transform" && field == "translation" {
+            let dummy = parse_json_obj("{\"at\":${val_json}}")?
+            updated.transform.translation = j_opt_f32_3(dummy, "at", updated.transform.translation)
+        } else {
+            let cur_comp = match updated.components.get_view(comp) {
+                .Some(s) => s.to_owned()
+                .None => "{}"
+            }
+            let next_comp = assign_json_field(cur_comp, field, val_json)?
+            let _ = updated.components.insert(comp.clone(), next_comp)
+        }
+        p.scene.entities[idx] = move updated
+        return .Ok("{\"entity\":\"${eid}\",\"component\":\"${comp}\",\"field\":\"${field}\"}")
+    }
+
+    if op == "game.set" {
+        let field = j_req_str(op_val, "field")?
+        if field == "name" {
+            p.game.name = j_req_str(op_val, "value")?
+        } else if field == "seed" {
+            p.game.seed = (j_opt_u64(op_val, "value", p.game.seed.to_u64())?).to_u32()
+        } else if field == "tickLimit" {
+            p.game.tick_limit = (j_opt_u64(op_val, "value", p.game.tick_limit.to_u64())?).to_u32()
+        } else if field == "sunStrength" || field == "environment.sunStrength" {
+            p.game.sun_strength = j_opt_f64(op_val, "value", p.game.sun_strength.to_f64()).to_f32()
+        } else if field == "fog" || field == "environment.fog" {
+            p.game.fog = j_opt_f64(op_val, "value", p.game.fog.to_f64()).to_f32()
+        } else if field == "exposure" || field == "environment.exposure" {
+            p.game.exposure = j_opt_f64(op_val, "value", p.game.exposure.to_f64()).to_f32()
+        } else if field == "skyAsset" || field == "environment.sky" {
+            p.game.sky_asset = j_opt_str(op_val, "value")
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unsupported game.set field '${field}'"))
+        }
+        return .Ok("{\"field\":\"${field}\"}")
+    }
+
+    if op == "script.set" {
+        let sid = resolve_entity_or_id(op_val, "id", "entity")?
+        let src = j_req_str(op_val, "source")?
+        if pe_script.validate_confinement(src) is .Err(ce) {
+            return .Err(EngineFault.with_detail("confinement_denied", ce.reason, "{\"forbidden\":\"${ce.forbidden_token}\"}"))
+        }
+        let _ = p.scripts.insert(sid.clone(), src.clone())
+        return .Ok("{\"script\":\"${sid}\",\"digest\":\"${pe_codec.digest_str(src)}\"}")
+    }
+
+    if op == "script.remove" {
+        let sid = resolve_entity_or_id(op_val, "id", "entity")?
+        if sid == p.game.rules {
+            return .Err(EngineFault.new("invalid_request", "cannot remove active entry rules script '${sid}'"))
+        }
+        if p.scripts.remove(sid) is .None {
+            return .Err(EngineFault.new("not_found", "unknown script '${sid}'"))
+        }
+        return .Ok("{\"removed\":\"${sid}\"}")
+    }
+
+    if op == "route.set" {
+        let rid = resolve_entity_or_id(op_val, "id", "entity")?
+        let .Some(rjson) = j_field_json(op_val, "route") else {
+            return .Err(EngineFault.new("invalid_request", "missing route object"))
+        }
+        let _ = p.routes.insert(rid.clone(), pe_codec.canonicalize_json(rjson) catch { std.json.Bad { .. } => rjson })
+        return .Ok("{\"route\":\"${rid}\"}")
+    }
+
+    if op == "route.remove" {
+        let rid = resolve_entity_or_id(op_val, "id", "entity")?
+        if p.routes.remove(rid) is .None { return .Err(EngineFault.new("not_found", "unknown route '${rid}'")) }
+        return .Ok("{\"removed\":\"${rid}\"}")
+    }
+
+    if op == "prefab.define" {
+        let pid = check_id(j_req_str(op_val, "prefab")?)?
+        let body = match j_field_json(op_val, "components") {
+            .Some(s) => s
+            .None => match j_field_json(op_val, "tree") { .Some(s) => s, .None => "{}" }
+        }
+        let _ = p.scene.prefabs.insert(pid.clone(), pe_codec.canonicalize_json(body) catch { std.json.Bad { .. } => body })
+        return .Ok("{\"prefab\":\"${pid}\"}")
+    }
+
+    if op == "prefab.instantiate" {
+        let pid = check_id(j_req_str(op_val, "prefab")?)?
+        let eid = check_id(j_req_str(op_val, "id")?)?
+        let .Some(pjson_v) = p.scene.prefabs.get_view(pid) else {
+            return .Err(EngineFault.new("not_found", "unknown prefab '${pid}'"))
+        }
+        let pjson = pjson_v.to_owned()
+        if p.find_entity_index(eid) is .Some(_) {
+            return .Err(EngineFault.new("entity_exists", "entity '${eid}' already exists"))
+        }
+        let e = EntityDoc.new(eid.clone(), eid.clone())
+        e.transform.translation = j_opt_f32_3(op_val, "at", e.transform.translation)
+        if parse_json_obj(pjson) is .Ok(pv) {
+            if pv is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    if keys[i] != "children" {
+                        let enc = std.json.encode<std.json.Value>(values[i])
+                        let _ = e.components.insert(keys[i].clone(), pe_codec.canonicalize_json(enc) catch { std.json.Bad { .. } => enc })
+                    }
+                }
+            }
+        }
+        p.scene.entities.push(move e)
+        let _ = p.scene.instances.insert(eid.clone(), PrefabInstanceDoc {
+            prefab: pid.clone()
+            overrides: pe_codec.SortedMap.new<str>()
+            removed: Vec.new<str>()
+        })
+        return .Ok("{\"entity\":\"${eid}\",\"prefab\":\"${pid}\"}")
+    }
+
+    if op == "prefab.remove" {
+        let pid = check_id(j_req_str(op_val, "prefab")?)?
+        if p.scene.prefabs.remove(pid) is .None { return .Err(EngineFault.new("not_found", "unknown prefab '${pid}'")) }
+        return .Ok("{\"removed\":\"${pid}\"}")
+    }
+
+    if op == "prefab.detach" {
+        let eid = resolve_entity_or_id(op_val, "entity", "id")?
+        let _ = p.scene.instances.remove(eid)
+        return .Ok("{\"detached\":\"${eid}\"}")
+    }
+
+    if op == "scatter" {
+        let recipe = check_id(j_req_str(op_val, "recipe")?)?
+        let prefab = check_id(j_req_str(op_val, "prefab")?)?
+        if !p.scene.prefabs.contains(prefab) {
+            return .Err(EngineFault.new("not_found", "unknown scatter prefab '${prefab}'"))
+        }
+        let seed = (j_opt_u64(op_val, "seed", 1u64)?).to_u32()
+        let count = j_opt_u64(op_val, "count", 4u64)?
+        let cap_count = if count > 256u64 { 256u64 } else { count }
+        let bounds = j_opt_f32_4(op_val, "bounds", [-10.0f32, -10.0f32, 10.0f32, 10.0f32])
+        let min_x = bounds[0u64]
+        let min_z = bounds[1u64]
+        let span_x = bounds[2u64] - min_x
+        let span_z = bounds[3u64] - min_z
+        let tags = j_opt_str_list(op_val, "tags")
+
+        let spawned: u64 = 0u64
+        for idx in 0u64..cap_count {
+            let h1 = world.mix(seed ^ (idx.to_u32() * 7919u32 + 17u32))
+            let h2 = world.mix(h1 ^ 0x9e3779b9u32)
+            let ux = (h1 & 0xffffu32).to_f32() / 65535.0f32
+            let uz = (h2 & 0xffffu32).to_f32() / 65535.0f32
+            let eid = "${recipe}_${idx}"
+            if p.find_entity_index(eid) is .None {
+                let e = EntityDoc.new(eid.clone(), eid.clone())
+                e.transform.translation = [min_x + ux * span_x, 0.0f32, min_z + uz * span_z]
+                for ti in 0u64..tags.len() { e.tags.push(tags[ti].clone()) }
+                p.scene.entities.push(move e)
+                let _ = p.scene.instances.insert(eid, PrefabInstanceDoc {
+                    prefab: prefab.clone()
+                    overrides: pe_codec.SortedMap.new<str>()
+                    removed: Vec.new<str>()
+                })
+                spawned += 1u64
+            }
+        }
+        let _ = p.scene.recipes.insert("scatter.${recipe}", "{\"kind\":\"scatter\",\"prefab\":\"${prefab}\",\"seed\":${seed},\"count\":${spawned}}")
+        return .Ok("{\"recipe\":\"${recipe}\",\"spawned\":${spawned}}")
+    }
+
+    if op == "asset.remove" {
+        let aid = resolve_entity_or_id(op_val, "id", "entity")?
+        if p.assets.remove(aid) is .None { return .Err(EngineFault.new("not_found", "unknown asset '${aid}'")) }
+        return .Ok("{\"removed\":\"${aid}\"}")
+    }
+    if op == "material.set" {
+        let mid = resolve_entity_or_id(op_val, "id", "entity")?
+        let .Some(spec) = j_field_json(op_val, "spec") else { return .Err(EngineFault.new("invalid_request", "missing spec")) }
+        return set_material(mut p, mid, spec)
+    }
+    if op == "material.instance" {
+        let iid = resolve_entity_or_id(op_val, "id", "entity")?
+        let parent = j_req_str(op_val, "parent")?
+        let params = match j_field_json(op_val, "params") { .Some(s) => s, .None => "{}" }
+        return set_material_instance(mut p, iid, parent, params)
+    }
+    if op == "material.remove" {
+        return remove_material(mut p, resolve_entity_or_id(op_val, "id", "entity")?)
+    }
+    if op == "level.configure" {
+        let .Some(cfg) = j_field_json(op_val, "config") else { return .Err(EngineFault.new("invalid_request", "missing config")) }
+        return configure_levels(mut p, cfg)
+    }
+    if op == "level.set" {
+        let lid = resolve_entity_or_id(op_val, "id", "entity")?
+        let .Some(spec) = j_field_json(op_val, "spec") else { return .Err(EngineFault.new("invalid_request", "missing spec")) }
+        return set_level_entry(mut p, lid, spec)
+    }
+    if op == "level.remove" {
+        return remove_level_entry(mut p, resolve_entity_or_id(op_val, "id", "entity")?)
+    }
+    if op == "level.clear" {
+        return .Ok(clear_levels(mut p))
+    }
+    if op == "audio.set" {
+        let cid = resolve_entity_or_id(op_val, "id", "entity")?
+        let .Some(spec) = j_field_json(op_val, "spec") else { return .Err(EngineFault.new("invalid_request", "missing spec")) }
+        return set_audio_cue(mut p, cid, spec)
+    }
+    if op == "audio.remove" {
+        return remove_audio_cue(mut p, resolve_entity_or_id(op_val, "id", "entity")?)
+    }
+    if op == "animation.set" {
+        let cid = resolve_entity_or_id(op_val, "id", "entity")?
+        let .Some(spec) = j_field_json(op_val, "spec") else { return .Err(EngineFault.new("invalid_request", "missing spec")) }
+        return set_animation_clip(mut p, cid, spec)
+    }
+    if op == "animation.remove" {
+        return remove_animation_clip(mut p, resolve_entity_or_id(op_val, "id", "entity")?)
+    }
+    if op == "grading.set" {
+        let .Some(gr) = j_field_json(op_val, "grading") else { return .Err(EngineFault.new("invalid_request", "missing grading")) }
+        return set_grading(mut p, gr)
+    }
+    if op == "kit.apply" {
+        let kid = resolve_entity_or_id(op_val, "id", "entity")?
+        let .Some(kjson) = j_field_json(op_val, "kit") else { return .Err(EngineFault.new("invalid_request", "missing kit")) }
+        return apply_kit(mut p, kid, kjson)
+    }
+    if op == "kit.remove" {
+        return remove_kit(mut p, resolve_entity_or_id(op_val, "id", "entity")?)
+    }
+    if op == "ui.set" {
+        let .Some(ujson) = j_field_json(op_val, "ui") else { return .Err(EngineFault.new("invalid_request", "missing ui")) }
+        let canon = pe_codec.canonicalize_json(ujson) catch { std.json.Bad { .. } => ujson }
+        p.ui_json = canon
+        let rep = validate_and_cook_ui(p)?
+        return .Ok("{\"styleRules\":${rep.style_rules},\"digest\":\"${rep.bundle_digest}\"}")
+    }
+    .Err(EngineFault.new("unknown_operation", "unhandled patch op '${op}'"))
+}
+
+/// Executes a batch of `ops` atomically against a clone of `p` (`scene.patch` / `scene.plan`).
+pub fn apply_patch_batch(mut p: Project, args: std.json.Value) -> Result<str, EngineFault> {
+    let .Some(.List { items }) = args.get_view("ops") else {
+        return .Err(EngineFault.new("invalid_request", "expected ops array"))
+    }
+    let staged = p.clone_project()
+    let applied = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() {
+        let res = apply_single_op(mut staged, items[i])?
+        applied.push(res)
+    }
+    staged.validate()?
+    p = move staged
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"applied\":")
+    jb.push_u64(applied.len())
+    jb.push_raw(",\"results\":[")
+    for i in 0u64..applied.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(applied[i])
+    }
+    jb.push_raw("]}")
+    .Ok(jb.into_str())
+}
+
+/// Filtered, cursor-paginated scene entity query (`scene.query`).
+pub fn query_scene_entities(p: Project, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let tag_filter = j_opt_str(args, "tag")
+    let comp_filter = j_opt_str(args, "component")
+    let prefix_filter = j_opt_str(args, "prefix")
+    let limit = j_opt_u64(args, "limit", 25u64)?
+    let cursor = j_opt_str(args, "cursor")
+
+    let rows = Vec.new<str>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if tag_filter is .Some(tf) {
+            let has_tag = false
+            for ti in 0u64..e.tags.len() { if e.tags[ti] == tf { has_tag = true; break } }
+            if !has_tag { continue }
+        }
+        if comp_filter is .Some(cf) {
+            if !e.components.contains(cf) { continue }
+        }
+        if prefix_filter is .Some(pf) {
+            if !e.id.starts_with(pf) { continue }
+        }
+        let jb = JsonOut.with_capacity(256u64)
+        push_entity_json(mut jb, e)
+        rows.push(jb.into_str())
+    }
+    let page = paginate_rows(rows.view_of(), rev, cursor, limit)?
+    .Ok(page.to_json())
+}

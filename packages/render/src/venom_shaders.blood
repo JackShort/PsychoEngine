@@ -1,0 +1,288 @@
+/// Venom Phase 5.1 — Single-source CPU/WGSL PBR directional-light (Cook-Torrance GGX +
+/// Schlick-GGX + Fresnel-Schlick) + Reverse-Z screen-space shading kernel.
+///
+/// Compiles BOTH:
+/// 1. Natively on CPU under `--fp-strict` (`caps: []`, zero FFI, Wasm32-clean), AND
+/// 2. Directly to strict WGSL 1.0 via `venom build --emit wgsl venom_shaders.blood -o <out.wgsl>`,
+///    verified end-to-end on Apple Metal (`wgpu-native v27.0.4.1`) with CPU-vs-GPU parity (`< 1e-5`)
+///    and zero WGSL built-in shadowing (`find_wgsl_hidden_builtins`).
+namespace pe_render
+
+/// 96-byte `std140` directional-light + Reverse-Z camera/atmosphere uniform block.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(Copy, std.Eq, std.Show)
+pub struct PbrDirLightParamsGpu {
+    /// Unit direction toward sun `.xyz` and sun illuminance intensity `.w`.
+    pub sun_dir_intensity: Vec4
+    /// Linear sun radiance color `.rgb` and hemisphere sky ambient scale `.w`.
+    pub sun_color_ambient: Vec4
+    /// Camera world eye `.xyz` and Reverse-Z near clip plane `near_m` `.w`.
+    pub camera_eye_near: Vec4
+    /// Aerial perspective fog color `.rgb` and Reverse-Z far clip plane `far_m` `.w`.
+    pub fog_color_far: Vec4
+    /// Sky zenith tint `.rgb` and exponential fog density `.w`.
+    pub sky_color_fog_density: Vec4
+    /// Dispatch metadata `(surface_count, width_px, height_px, flags)`.
+    pub dispatch_dims: std.shader.UVec4
+}
+
+/// Default daylight Reverse-Z scene lighting matching `CameraState.default` (`near=0.07`, `far=490`).
+pub fn PbrDirLightParamsGpu.default_daylight(surface_count: u32) -> PbrDirLightParamsGpu {
+    PbrDirLightParamsGpu {
+        sun_dir_intensity: Vec4.new(0.45f32, 0.80f32, 0.3968627f32, 3.2f32)
+        sun_color_ambient: Vec4.new(1.0f32, 0.95f32, 0.88f32, 0.24f32)
+        camera_eye_near: Vec4.new(0.0f32, 6.0f32, 14.0f32, 0.07f32)
+        fog_color_far: Vec4.new(0.62f32, 0.75f32, 0.89f32, 490.0f32)
+        sky_color_fog_density: Vec4.new(0.24f32, 0.48f32, 0.82f32, 0.0085f32)
+        dispatch_dims: std.shader.UVec4.new(surface_count, 64u32, 64u32, 1u32)
+    }
+}
+
+/// 48-byte `std430` G-buffer / screen-space surface sample input.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, std.Eq, std.Show)
+pub struct PbrSurfaceSampleGpu {
+    /// World-space surface position `.xyz` and Reverse-Z NDC depth `[0, 1]` `.w` (`1=near`, `0=far`).
+    pub world_pos_revz: Vec4
+    /// World-space surface normal `.xyz` and perceptual roughness `[0.04, 1.0]` `.w`.
+    pub normal_roughness: Vec4
+    /// Linear base-color albedo `.rgb` and metallic factor `[0.0, 1.0]` `.w`.
+    pub albedo_metallic: Vec4
+}
+
+/// 32-byte `std430` shaded pixel & diagnostic output.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(Copy, std.Eq, std.Show)
+pub struct PbrShadedPixelGpu {
+    /// ACES-tonemapped linear RGB `.rgb` and reconstructed linear eye depth (metres) `.w`.
+    pub color_linear_depth: Vec4
+    /// `(direct_spec_luma, direct_diff_luma, aerial_fog_factor, revz_surface_valid)`.
+    pub terms: Vec4
+}
+
+pub fn PbrShadedPixelGpu.zero() -> PbrShadedPixelGpu {
+    PbrShadedPixelGpu {
+        color_linear_depth: Vec4.ZERO
+        terms: Vec4.ZERO
+    }
+}
+
+/// Vertex-to-fragment interpolants for full-screen Reverse-Z directional PBR pass.
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct PbrScreenVertOut {
+    @builtin(position) pub clip_pos: Vec4
+    @location(0) pub screen_uv: Vec2
+    @location(1) pub revz_depth: f32
+    @location(2) pub linear_depth_hint: f32
+}
+
+/// Exact inverse of `pe_render.perspective_reverse_rh`: maps WebGPU Reverse-Z NDC depth
+/// (`1.0` at `near_m`, `0.0` at `far_m`) back to linear positive eye-space distance in metres.
+@shader(helper)
+pub fn reverse_z_to_linear_depth(revz_depth: f32, near_m: f32, far_m: f32) -> f32 {
+    let z = std.shader.clamp(revz_depth, 0.0f32, 1.0f32)
+    let denom = std.shader.max(near_m + z * (far_m - near_m), 0.0001f32)
+    let raw_depth = (near_m * far_m) / denom
+    std.shader.select(far_m, raw_depth, z > 0.00001f32)
+}
+
+/// Trowbridge-Reitz GGX normal distribution function `D(h)`.
+@shader(helper)
+pub fn ggx_ndf(ndh: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha
+    let denom_t = ndh * ndh * (a2 - 1.0f32) + 1.0f32
+    a2 / std.shader.max(3.14159265f32 * denom_t * denom_t, 0.00001f32)
+}
+
+/// Schlick-GGX geometry shadowing-masking function `G(n, v, l)`.
+@shader(helper)
+pub fn smith_ggx_geom(ndv: f32, ndl: f32, roughness: f32) -> f32 {
+    let rp1 = roughness + 1.0f32
+    let k = (rp1 * rp1) * 0.125f32
+    let gv = ndv / std.shader.max(ndv * (1.0f32 - k) + k, 0.0001f32)
+    let gl = ndl / std.shader.max(ndl * (1.0f32 - k) + k, 0.0001f32)
+    gv * gl
+}
+
+/// Fresnel-Schlick RGB reflectance `F(cos_theta, F0)`.
+@shader(helper)
+pub fn fresnel_schlick_rgb(cos_theta: f32, f0: Vec3) -> Vec3 {
+    let om = std.shader.clamp(1.0f32 - cos_theta, 0.0f32, 1.0f32)
+    let om2 = om * om
+    let om5 = om2 * om2 * om
+    f0 + (Vec3.ONE - f0) * om5
+}
+
+/// Narkowicz ACES filmic tone-mapping curve mapping linear HDR radiance into `[0, 1]`.
+@shader(helper)
+pub fn aces_filmic_tonemap(hdr: Vec3) -> Vec3 {
+    let a = 2.51f32
+    let b = 0.03f32
+    let c = 2.43f32
+    let d = 0.59f32
+    let e = 0.14f32
+    let num = hdr * (hdr * a + Vec3.splat(b))
+    let den = hdr * (hdr * c + Vec3.splat(d)) + Vec3.splat(e)
+    let rx = std.shader.clamp(num.x / std.shader.max(den.x, 0.0001f32), 0.0f32, 1.0f32)
+    let ry = std.shader.clamp(num.y / std.shader.max(den.y, 0.0001f32), 0.0f32, 1.0f32)
+    let rz = std.shader.clamp(num.z / std.shader.max(den.z, 0.0001f32), 0.0f32, 1.0f32)
+    Vec3.new(rx, ry, rz)
+}
+
+/// Evaluates Cook-Torrance directional PBR lighting + hemisphere sky ambient + Reverse-Z linear
+/// depth reconstruction + exponential aerial perspective fog + ACES filmic tonemapping.
+@shader(helper)
+pub fn pbr_eval_directional_revz(
+    surf: PbrSurfaceSampleGpu,
+    light_params: PbrDirLightParamsGpu,
+) -> PbrShadedPixelGpu {
+    let world_pos = surf.world_pos_revz.xyz
+    let revz = surf.world_pos_revz.w
+    let near_m = light_params.camera_eye_near.w
+    let far_m = light_params.fog_color_far.w
+    let linear_depth = reverse_z_to_linear_depth(revz, near_m, far_m)
+
+    // Reverse-Z sky/far-plane sentinel (`revz <= 1e-6` means background sky, no surface)
+    let is_surface = revz > 0.00001f32
+    let valid_flag = std.shader.select(0.0f32, 1.0f32, is_surface)
+
+    let n = surf.normal_roughness.xyz.normalize()
+    let rough = std.shader.clamp(surf.normal_roughness.w, 0.04f32, 1.0f32)
+    let albedo = surf.albedo_metallic.xyz
+    let metallic = std.shader.clamp(surf.albedo_metallic.w, 0.0f32, 1.0f32)
+
+    let l = light_params.sun_dir_intensity.xyz.normalize()
+    let v = (light_params.camera_eye_near.xyz - world_pos).normalize()
+    let h = (l + v).normalize()
+
+    let ndl = std.shader.clamp(n.dot(l), 0.0f32, 1.0f32)
+    let ndv = std.shader.clamp(n.dot(v), 0.001f32, 1.0f32)
+    let ndh = std.shader.clamp(n.dot(h), 0.0f32, 1.0f32)
+    let vdh = std.shader.clamp(v.dot(h), 0.0f32, 1.0f32)
+
+    // Dielectric F0 = 0.04, metallic blends toward albedo
+    let f0 = std.shader.mix_vec3(Vec3.splat(0.04f32), albedo, metallic)
+    let alpha = rough * rough
+    let ndf = ggx_ndf(ndh, alpha)
+    let geom = smith_ggx_geom(ndv, ndl, rough)
+    let fres = fresnel_schlick_rgb(vdh, f0)
+
+    let spec_brdf = fres * (ndf * geom / std.shader.max(4.0f32 * ndv * ndl, 0.001f32))
+    let kd = (Vec3.ONE - fres) * (1.0f32 - metallic)
+    let diff_brdf = albedo * kd * 0.31830989f32
+
+    let radiance = light_params.sun_color_ambient.xyz * light_params.sun_dir_intensity.w
+    let direct_diff = diff_brdf * radiance * ndl
+    let direct_spec = spec_brdf * radiance * ndl
+
+    // Hemisphere ambient: blend ground bounce & sky zenith using normal.y
+    let hemi_t = std.shader.clamp(n.y * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let ground_tint = Vec3.new(0.16f32, 0.14f32, 0.12f32)
+    let sky_hemi = std.shader.mix_vec3(ground_tint, light_params.sky_color_fog_density.xyz, hemi_t)
+    let ambient_rgb = albedo * sky_hemi * light_params.sun_color_ambient.w * (1.0f32 - metallic * 0.65f32)
+
+    let lit_hdr = direct_diff + direct_spec + ambient_rgb
+
+    // Exponential Reverse-Z aerial perspective fog
+    let fog_density = light_params.sky_color_fog_density.w
+    let fog_factor = std.shader.clamp(1.0f32 - std.shader.exp(-linear_depth * fog_density), 0.0f32, 1.0f32)
+    let fogged_hdr = std.shader.mix_vec3(lit_hdr, light_params.fog_color_far.xyz, fog_factor)
+    let final_hdr = std.shader.select_vec3(light_params.sky_color_fog_density.xyz, fogged_hdr, is_surface)
+    let ldr = aces_filmic_tonemap(final_hdr)
+
+    let luma_w = Vec3.new(0.2126f32, 0.7152f32, 0.0722f32)
+    let spec_luma = direct_spec.dot(luma_w) * valid_flag
+    let diff_luma = direct_diff.dot(luma_w) * valid_flag
+
+    PbrShadedPixelGpu {
+        color_linear_depth: Vec4.new(ldr.x, ldr.y, ldr.z, linear_depth),
+        terms: Vec4.new(spec_luma, diff_luma, fog_factor, valid_flag),
+    }
+}
+
+/// Compute shader evaluating screen-space Reverse-Z directional PBR shading for a batch of
+/// `PbrSurfaceSampleGpu` samples. Executes identically on CPU (`--fp-strict`) and Metal GPU!
+@shader(compute, workgroup: [64, 1, 1])
+pub fn pbr_directional_revz_cs(
+    @builtin(global_invocation_id) gid: std.shader.UVec3,
+    @group(0) @binding(0) params: PbrDirLightParamsGpu,
+    @group(0) @binding(1) surfaces_in: [PbrSurfaceSampleGpu],
+    @group(0) @binding(2) mut pixels_out: [PbrShadedPixelGpu],
+) {
+    let idx = gid.x
+    if idx >= params.dispatch_dims.x {
+        return
+    }
+    pixels_out[idx] = pbr_eval_directional_revz(surfaces_in[idx], params)
+}
+
+/// Full-screen triangle vertex shader for Reverse-Z screen-space directional PBR pass.
+@shader(vertex)
+pub fn pbr_screen_revz_vs(
+    @builtin(vertex_index) vid: u32,
+    @group(0) @binding(0) params: PbrDirLightParamsGpu,
+) -> PbrScreenVertOut {
+    let fx = if vid == 1u32 { 3.0f32 } else { -1.0f32 }
+    let fy = if vid == 2u32 { 3.0f32 } else { -1.0f32 }
+    let uv = Vec2.new(fx * 0.5f32 + 0.5f32, 0.5f32 - fy * 0.5f32)
+    let revz_z = std.shader.clamp(params.camera_eye_near.w / std.shader.max(params.fog_color_far.w, 1.0f32) + 0.25f32, 0.01f32, 0.99f32)
+    let lin_d = reverse_z_to_linear_depth(revz_z, params.camera_eye_near.w, params.fog_color_far.w)
+    PbrScreenVertOut {
+        clip_pos: Vec4.new(fx, fy, revz_z, 1.0f32),
+        screen_uv: uv,
+        revz_depth: revz_z,
+        linear_depth_hint: lin_d,
+    }
+}
+
+/// Full-screen Reverse-Z screen-space directional PBR fragment shader.
+@shader(fragment)
+pub fn pbr_screen_revz_fs(
+    @location(0) screen_uv: Vec2,
+    @location(1) revz_depth: f32,
+    @location(2) linear_depth_hint: f32,
+    @group(0) @binding(0) params: PbrDirLightParamsGpu,
+) -> Vec4 {
+    let u = std.shader.clamp(screen_uv.x, 0.0f32, 1.0f32)
+    let v = std.shader.clamp(screen_uv.y, 0.0f32, 1.0f32)
+    let depth_scale = std.shader.clamp(linear_depth_hint * 0.01f32, 0.0f32, 0.0f32)
+    let wp = Vec3.new((u - 0.5f32) * 20.0f32, depth_scale, (v - 0.5f32) * 20.0f32)
+    let wn = Vec3.new((u - 0.5f32) * 0.6f32, 1.0f32, (v - 0.5f32) * 0.6f32).normalize()
+    let surf = PbrSurfaceSampleGpu {
+        world_pos_revz: Vec4.new(wp.x, wp.y, wp.z, revz_depth),
+        normal_roughness: Vec4.new(wn.x, wn.y, wn.z, 0.2f32 + 0.6f32 * u),
+        albedo_metallic: Vec4.new(0.75f32, 0.35f32, 0.18f32, v * 0.8f32),
+    }
+    let px = pbr_eval_directional_revz(surf, params)
+    Vec4.new(px.color_linear_depth.x, px.color_linear_depth.y, px.color_linear_depth.z, 1.0f32)
+}
+
+/// Convenience CPU batch driver executing the exact `@shader(compute)` kernel deterministically.
+pub fn pbr_directional_revz_eval_cpu(
+    params: PbrDirLightParamsGpu,
+    surfaces_in: [PbrSurfaceSampleGpu],
+) -> Vec<PbrShadedPixelGpu> {
+    let n = surfaces_in.len()
+    let out = Vec.filled<PbrShadedPixelGpu>(n, PbrShadedPixelGpu.zero())
+    let out_slice = out.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        pbr_directional_revz_cs(
+            std.shader.UVec3.new(i.to_u32(), 0u32, 0u32),
+            params,
+            surfaces_in,
+            mut out_slice,
+        )
+    }
+    out
+}

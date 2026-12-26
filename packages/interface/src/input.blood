@@ -1,0 +1,1849 @@
+/// Unified deterministic input router for pointer, touch, keyboard, gamepad, IME,
+/// select popups, tab lists, spatial directional focus, and pointer/keyboard drag-and-drop.
+/// Matches `crates/interface/src/{input,choice,tabs,drag}.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_PENDING_EVENTS: u64 = 16_384u64
+pub const MAX_CONTACTS: u64 = 128u64
+pub const MAX_POINTER_ID_LEN: u64 = 256u64
+pub const MAX_TRACE_ENTRIES: u64 = 512u64
+
+pub enum RoutePoint {
+    Screen(pe_math.Vec2)
+    Panel { panel_id: str, local: pe_math.Vec2 }
+    WorldNode { root_id: str, local: pe_math.Vec2 }
+    Miss
+}
+
+pub struct Router {
+    pub input: Interaction
+    pub events: Vec<std.json.Value>
+    pub trace: Vec<std.json.Value>
+    pub serial: u64
+    pub saved_focus: Fields
+    pub scope: str
+    pub outbox: Vec<std.json.Value>
+}
+
+pub fn Router.default() -> Router {
+    Router {
+        input: Interaction.default()
+        events: Vec.new<std.json.Value>()
+        trace: Vec.new<std.json.Value>()
+        serial: 0u64
+        saved_focus: Fields.new()
+        scope: ""
+        outbox: Vec.new<std.json.Value>()
+    }
+}
+
+pub fn Router.clone_r(r: Router) -> Router {
+    let evs = Vec.with_capacity<std.json.Value>(r.events.len())
+    for i in 0u64..r.events.len() { evs.push(r.events[i].clone()) }
+    let trs = Vec.with_capacity<std.json.Value>(r.trace.len())
+    for i in 0u64..r.trace.len() { trs.push(r.trace[i].clone()) }
+    let obx = Vec.with_capacity<std.json.Value>(r.outbox.len())
+    for i in 0u64..r.outbox.len() { obx.push(r.outbox[i].clone()) }
+    Router {
+        input: r.input.clone_in()
+        events: move evs
+        trace: move trs
+        serial: r.serial
+        saved_focus: r.saved_focus.clone_map()
+        scope: r.scope.clone()
+        outbox: move obx
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn event_key(e: std.json.Value, k: str) -> str {
+    match j_get_str(e, k) { .Some(s) => s, .None => "" }
+}
+
+priv fn event_coord(e: std.json.Value, k: str) -> f32 fails { UiError } {
+    match j_get_f64(e, k) {
+        .Some(v) => {
+            if std.f64.is_finite(v) && std.f64.abs(v) <= 1.0e9 { v.to_f32() }
+            else { fail UiError.Invalid("input requires a finite ${k}") }
+        }
+        .None => fail UiError.Invalid("input requires a finite ${k}")
+    }
+}
+
+priv fn event_pointer_id(e: std.json.Value) -> str fails { UiError } {
+    let raw: std.json.Value = if j_has(e, "id") { j_get(e, "id") } else if j_has(e, "pointerId") { j_get(e, "pointerId") } else { .Null }
+    if raw is .Null { return "0" }
+    if raw.as_str() is .Some(value) {
+        if value.len() > 0u64 && value.len() <= MAX_POINTER_ID_LEN { return value }
+        fail UiError.Invalid("use an integer or short string pointer id")
+    }
+    if raw.as_i64() is .Some(iv) {
+        return fmt_i64(iv)
+    }
+    if raw.as_f64() is .Some(fv) {
+        if std.f64.is_finite(fv) && std.f64.fract(fv) == 0.0 {
+            return fmt_i64(fv.to_i64())
+        }
+    }
+    fail UiError.Invalid("use an integer or short string pointer id")
+}
+
+priv fn with_input_modifiers(detail: std.json.Value, event: std.json.Value) -> std.json.Value {
+    let cur = detail.clone()
+    let keys: [str; 5] = ["shift", "control", "ctrl", "alt", "meta"]
+    for i in 0u64..5u64 {
+        if j_get_bool(event, keys[i]) is .Some(b) {
+            cur = j_set(cur, keys[i], j_bool(b))
+        }
+    }
+    cur
+}
+
+priv fn j_vec2(p: pe_math.Vec2) -> std.json.Value {
+    let xs = Vec.with_capacity<std.json.Value>(2u64)
+    xs.push(j_f64(p.x.to_f64()))
+    xs.push(j_f64(p.y.to_f64()))
+    j_list(xs)
+}
+
+priv fn j_arr2(p: [f32; 2]) -> std.json.Value {
+    let xs = Vec.with_capacity<std.json.Value>(2u64)
+    xs.push(j_f64(p[0u64].to_f64()))
+    xs.push(j_f64(p[1u64].to_f64()))
+    j_list(xs)
+}
+
+priv fn Router.push_trace(mut r: Router, entry: std.json.Value, cap: u64) {
+    r.trace.push(entry.clone())
+    if r.trace.len() > cap {
+        let drop_n = r.trace.len() - cap
+        let kept = Vec.with_capacity<std.json.Value>(cap)
+        for i in drop_n..r.trace.len() { kept.push(r.trace[i].clone()) }
+        r.trace = move kept
+    }
+}
+
+priv fn Interaction.find_contact(inp: Interaction, id: str) -> Option<u64> {
+    for i in 0u64..inp.contacts.len() {
+        if inp.contacts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Interaction.remove_contact(mut inp: Interaction, id: str) -> Option<Contact> {
+    let idx = match inp.find_contact(id) { .Some(i) => i, .None => return .None }
+    let removed = inp.contacts[idx].clone_c()
+    let next = Vec.with_capacity<Contact>(inp.contacts.len() - 1u64)
+    for i in 0u64..inp.contacts.len() {
+        if i != idx { next.push(inp.contacts[i].clone_c()) }
+    }
+    inp.contacts = move next
+    .Some(move removed)
+}
+
+priv fn Interaction.upsert_contact(mut inp: Interaction, move c: Contact) {
+    if inp.find_contact(c.id) is .Some(i) {
+        inp.contacts[i] = move c
+    } else {
+        inp.contacts.push(move c)
+    }
+}
+
+priv fn Tree.node_panel_opt(t: Tree, n: Node) -> Option<Panel> {
+    match n.panel_idx {
+        .Some(pi) => if pi < t.panels.len() { .Some(t.panels[pi].clone_panel()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn Tree.drop_at_index(t: Tree, source: str, at: str) -> Option<u64> {
+    let from_idx = match t.find_index(source) { .Some(i) => i, .None => return .None }
+    let anc = t.ancestors(at)
+    for i in 0u64..anc.len() {
+        let idx = anc[i]
+        let n = t.nodes[idx]
+        if !n.disabled && n.visible && props_is_drop_target(n.props) && props_accepts(n.props, t.nodes[from_idx].props) {
+            if n.id != source && t.in_scope(idx) {
+                return .Some(idx)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn Tree.dragged_index(t: Tree, inp: Interaction) -> Option<u64> {
+    let id = if inp.carry.len() > 0u64 {
+        inp.carry.clone()
+    } else {
+        let found = ""
+        for i in 0u64..inp.contacts.len() {
+            if inp.contacts[i].drag && inp.contacts[i].moved {
+                found = inp.contacts[i].target.clone()
+                break
+            }
+        }
+        found
+    }
+    if id.len() == 0u64 { return .None }
+    t.find_index(id)
+}
+
+// ---------------------------------------------------------------------------
+// Primary contact & Event Emission (`send`)
+// ---------------------------------------------------------------------------
+
+pub fn Router.primary(mut r: Router, preferred: str) {
+    let pad_idx: Option<u64> = match r.input.find_contact(preferred) {
+        .Some(i) => .Some(i)
+        .None => if r.input.contacts.len() > 0u64 { .Some(0u64) } else { .None }
+    }
+    match pad_idx {
+        .Some(i) => {
+            let c = r.input.contacts[i]
+            r.input.capture = c.target.clone()
+            r.input.active = c.target.clone()
+            r.input.drag = if c.drag { c.target.clone() } else { r.input.carry.clone() }
+        }
+        .None => {
+            r.input.capture = ""
+            r.input.active = ""
+            r.input.drag = r.input.carry.clone()
+        }
+    }
+}
+
+pub fn Router.send(mut r: Router, tree: Tree, id: str, kind: str, original: std.json.Value, detail_in: std.json.Value) {
+    let detail = if kind == "key" || kind == "pointerDown" || kind == "pointerUp"
+        || kind == "press" || kind == "wheel" || kind == "drag" || kind == "dragstart"
+        || kind == "dragend" || kind == "dragenter" || kind == "dragleave"
+        || kind == "drop" || kind == "hover"
+    {
+        with_input_modifiers(detail_in, original)
+    } else {
+        detail_in
+    }
+
+    let handler = if kind == "press" { "onPress" }
+        else if kind == "drop" { "onDrop" }
+        else if kind == "drag" { "onDrag" }
+        else if kind == "input" { "onInput" }
+        else if kind == "selection" { "onSelect" }
+        else if kind == "change" { "onChange" }
+        else if kind == "focus" { "onFocus" }
+        else if kind == "blur" { "onBlur" }
+        else if kind == "key" { "onKey" }
+        else if kind == "pointerDown" { "onPointerDown" }
+        else if kind == "pointerUp" { "onPointerUp" }
+        else if kind == "dismiss" { "onDismiss" }
+        else if kind == "dragstart" { "onDragStart" }
+        else if kind == "dragend" { "onDragEnd" }
+        else if kind == "dragenter" { "onDragEnter" }
+        else if kind == "dragleave" { "onDragLeave" }
+        else if kind == "scroll" { "onScroll" }
+        else if kind == "wheel" { "onWheel" }
+        else if kind == "cancel" { "onCancel" }
+        else if kind == "submit" { "onSubmit" }
+        else if kind == "composition" { "onComposition" }
+        else if kind == "hover" { "onHover" }
+        else { "onEvent" }
+
+    let route = tree.ancestors(id)
+    let path = Vec.with_capacity<std.json.Value>(route.len())
+    let handlers = Vec.new<std.json.Value>()
+    let handled = false
+    let source = match j_get_str(original, "source") { .Some(s) => s, .None => "device" }
+
+    for depth in 0u64..route.len() {
+        let node = tree.nodes[route[depth]]
+        path.push(j_str(node.id))
+        let has_action = j_has(node.props, handler) || (kind == "press" && j_has(node.props, "action"))
+        if has_action {
+            let action = if j_has(node.props, handler) { j_get(node.props, handler) } else { j_get(node.props, "action") }
+            handled = true
+            let ho = std.json.object()
+            ho.push("id", j_str(node.id))
+            ho.push("action", action)
+            ho.push("source", j_str(node.path))
+            handlers.push(ho.finish())
+
+            let ev = std.json.object()
+            ev.push("kind", j_str(kind))
+            ev.push("id", j_str(id))
+            ev.push("current", j_str(node.id))
+            ev.push("action", action)
+            ev.push("detail", detail)
+            ev.push("value", j_get(node.props, "value"))
+            ev.push("serial", j_u64(r.serial))
+            ev.push("source", j_str(source))
+            ev.push("phase", j_str(if depth == 0u64 { "target" } else { "bubble" }))
+            r.events.push(ev.finish())
+        }
+        if node.flag("stopPropagation") || kind == "dismiss"
+            || (handled && (kind == "drop" || kind == "dragenter" || kind == "dragleave"))
+        {
+            break
+        }
+    }
+    if !handled {
+        let ev = std.json.object()
+        ev.push("kind", j_str(kind))
+        ev.push("id", j_str(id))
+        ev.push("current", j_str(id))
+        ev.push("detail", detail)
+        ev.push("serial", j_u64(r.serial))
+        ev.push("source", j_str(source))
+        ev.push("phase", j_str("target"))
+        r.events.push(ev.finish())
+    }
+
+    let tr = std.json.object()
+    tr.push("serial", j_u64(r.serial))
+    tr.push("kind", j_str(kind))
+    tr.push("target", j_str(id))
+    tr.push("path", j_list(path))
+    tr.push("detail", detail)
+    tr.push("source", j_str(source))
+    tr.push("handled", j_bool(handled))
+    tr.push("handlers", j_list(handlers))
+    tr.push("focus", j_str(r.input.focus))
+    tr.push("timeMs", j_f64(tree.time.to_f64()))
+    r.push_trace(tr.finish(), MAX_TRACE_ENTRIES)
+}
+
+// ---------------------------------------------------------------------------
+// Text Editing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn Router.editing_value(r: Router, tree: Tree, id: str) -> str {
+    let i: i64 = r.events.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let ev = r.events[i.to_u64()]
+        if event_key(ev, "kind") == "input" && event_key(ev, "id") == id {
+            let det = j_get(ev, "detail")
+            if j_get_str(det, "text") is .Some(t) { return t }
+        }
+        i -= 1i64
+    }
+    if tree.find_index(id) is .Some(idx) {
+        if tree.nodes[idx].edit_value is .Some(ev) { return ev.clone() }
+    }
+    ""
+}
+
+priv fn Router.pending_input(r: Router, id: str) -> bool {
+    for i in 0u64..r.events.len() {
+        let ev = r.events[i]
+        if event_key(ev, "kind") == "input" && event_key(ev, "id") == id { return true }
+    }
+    false
+}
+
+priv fn Router.select_range(mut r: Router, t: Tree, e: std.json.Value, id: str, sel: Selection) {
+    r.input.composing = ""
+    r.input.column = .None
+    r.input.pinned = false
+    let _ = r.input.selections.insert(id.clone(), sel)
+    r.send(t, id, "selection", e, sel.to_json())
+}
+
+priv fn Router.place(mut r: Router, t: Tree, e: std.json.Value, node_idx: u64, p: pe_math.Vec2, extend: bool, is_local: bool) {
+    let n = t.nodes[node_idx]
+    if n.id != r.input.focus || n.flag("draggable") { return }
+    let hit: Option<(u64, bool)> = match n.field {
+        .Some(f) => if is_local { f.hit_local_with(n.matrix, p) } else { f.hit_with(n.matrix, t.node_panel_opt(n), p) }
+        .None => return
+    }
+    let field_len: u64 = match n.field { .Some(f) => f.length, .None => 0u64 }
+    let field_sel: Selection = match n.field { .Some(f) => f.selection, .None => Selection.at(0u64) }
+    if hit is .Some((caret, upstream)) {
+        let current = match r.input.selections.get_view(n.id) { .Some(sv) => sv.to_owned(), .None => field_sel }
+        let next = current.clamp(field_len).move_to(caret, extend)
+        next.upstream = upstream && next.anchor == next.caret
+        let clicks = match j_get_u64(e, "clicks") { .Some(c) => c, .None => 1u64 }
+        if clicks > 1u64 && !extend {
+            let text = r.editing_value(t, n.id)
+            let content = EditContent.new(text, .Some(next))
+            if clicks == 2u64 {
+                next = content.word_at(next.caret)
+            } else {
+                let (anchor, c_end) = content.hard_line(next.caret)
+                next = Selection { anchor, caret: c_end, upstream: false }
+            }
+        }
+        if next != current {
+            r.select_range(t, e, n.id, next)
+        }
+    }
+}
+
+priv fn Router.edit(mut r: Router, t: Tree, e: std.json.Value, id: str, key: str) fails { UiError } {
+    let text = r.editing_value(t, id)
+    let node_idx = t.find_index(id)
+    let multiline = match node_idx { .Some(idx) => t.nodes[idx].multiline(), .None => false }
+    let sel_opt: Option<Selection> = match r.input.selections.get_view(id) { .Some(sv) => .Some(sv.to_owned()), .None => .None }
+    let content = EditContent.new(text, sel_opt)
+    let selected = content.selection
+    let length = content.len()
+    let extend = j_get_flag(e, "shift")
+    let word = j_get_flag(e, "control") || j_get_flag(e, "alt") || j_get_flag(e, "word")
+
+    if key == "selection" {
+        let a = match j_get_u64(e, "anchor") {
+            .Some(v) => if v <= length { v } else { fail UiError.Invalid("selection anchor out of range") }
+            .None => fail UiError.Invalid("selection anchor must be a grapheme offset")
+        }
+        let c = match j_get_u64(e, "caret") {
+            .Some(v) => if v <= length { v } else { fail UiError.Invalid("selection caret out of range") }
+            .None => fail UiError.Invalid("selection caret must be a grapheme offset")
+        }
+        r.select_range(t, e, id, Selection { anchor: a, caret: c, upstream: false })
+        return
+    }
+
+    let range = selected
+    let insert = ""
+
+    if key == "copy" || key == "cut" {
+        let chosen = content.text(selected)
+        if chosen.len() == 0u64 { return }
+        let co = std.json.object()
+        co.push("kind", j_str("platform"))
+        co.push("name", j_str("clipboard"))
+        let dat = std.json.object()
+        dat.push("text", j_str(chosen))
+        co.push("data", dat.finish())
+        r.outbox.push(co.finish())
+        if key == "copy" { return }
+        range = selected
+        insert = ""
+    } else if key == "Backspace" || key == "Delete" {
+        let back = key == "Backspace"
+        range = if word && selected.anchor == selected.caret {
+            selected.move_to(content.word(selected.caret, !back), true)
+        } else {
+            selected.delete_range(back, length)
+        }
+        if range.anchor == range.caret { return }
+        insert = ""
+    } else if key == "Enter" {
+        range = selected
+        insert = "\n"
+    } else if key == "text" || key == "paste" || key == "composition" || key == "compositionend" {
+        let raw_val = match j_get_str(e, "text") { .Some(s) => s, .None => fail UiError.Invalid("expected text input") }
+        if raw_val.len() > EDITING_MAX_BYTES {
+            fail UiError.LimitExceeded("text event exceeds maximum byte limit")
+        }
+        let cleaned = clean_edit_text(raw_val, multiline)
+        if key == "composition" {
+            let _ = content.replace(selected, cleaned)?
+            r.input.composing = cleaned.clone()
+            r.input.pinned = false
+            let det = std.json.object()
+            det.push("text", j_str(cleaned))
+            det.push("selection", selected.to_json())
+            r.send(t, id, "composition", e, det.finish())
+            return
+        }
+        r.input.composing = ""
+        if cleaned.len() == 0u64 { return }
+        range = selected
+        insert = cleaned
+    } else {
+        let rtl = match node_idx { .Some(idx) => t.nodes[idx].paint.text.rtl, .None => false }
+        let fresh = !r.pending_input(id)
+        let has_fresh_field = match node_idx {
+            .Some(idx) => match t.nodes[idx].field {
+                .Some(f) => multiline && fresh && f.length == length && !f.composing()
+                .None => false
+            }
+            .None => false
+        }
+        let column: Option<f32> = .None
+        let next = if (key == "ArrowLeft" || key == "ArrowRight") && word {
+            let forward = (key == "ArrowRight") != rtl
+            selected.move_to(content.word(selected.caret, forward), extend)
+        } else if (key == "ArrowUp" || key == "ArrowDown" || key == "PageUp" || key == "PageDown") && multiline && !word {
+            let page: i64 = if has_fresh_field {
+                match node_idx {
+                    .Some(idx) => match t.nodes[idx].field { .Some(f) => f.page(), .None => 1i64 }
+                    .None => 1i64
+                }
+            } else { 1i64 }
+            let lines: i64 = if key == "ArrowUp" { -1i64 }
+                else if key == "ArrowDown" { 1i64 }
+                else if key == "PageUp" { -page }
+                else { page }
+            if has_fresh_field {
+                let idx = match node_idx { .Some(i) => i, .None => 0u64 }
+                let (c_new, up_new, x_goal) = match t.nodes[idx].field {
+                    .Some(f) => f.vertical(selected.caret, selected.upstream, lines, r.input.column)
+                    .None => (selected.caret, false, 0.0f32)
+                }
+                column = .Some(x_goal)
+                let moved = selected.move_to(c_new, extend)
+                Selection { anchor: moved.anchor, caret: moved.caret, upstream: up_new && !extend }
+            } else {
+                selected.move_to(content.line_step(selected.caret, lines), extend)
+            }
+        } else if (key == "Home" || key == "End") && multiline && !word {
+            let is_end = key == "End"
+            if has_fresh_field {
+                let idx = match node_idx { .Some(i) => i, .None => 0u64 }
+                let (c_new, up_new) = match t.nodes[idx].field {
+                    .Some(f) => f.edge(selected.caret, selected.upstream, is_end)
+                    .None => (selected.caret, false)
+                }
+                let moved = selected.move_to(c_new, extend)
+                Selection { anchor: moved.anchor, caret: moved.caret, upstream: up_new }
+            } else {
+                let (a, b) = content.hard_line(selected.caret)
+                selected.move_to(if is_end { b } else { a }, extend)
+            }
+        } else if key == "PageUp" {
+            selected.navigate("Home", length, extend, rtl)
+        } else if key == "PageDown" {
+            selected.navigate("End", length, extend, rtl)
+        } else {
+            selected.navigate(key, length, extend, rtl)
+        }
+        if next != selected {
+            r.select_range(t, e, id, next)
+        }
+        r.input.column = column
+        return
+    }
+
+    let (new_text, new_sel) = content.replace(range, insert)?
+    r.input.column = .None
+    r.input.pinned = false
+    let _ = r.input.selections.insert(id.clone(), new_sel)
+    let _ = r.input.text.insert(id.clone(), new_text.clone())
+    let det = std.json.object()
+    det.push("text", j_str(new_text))
+    det.push("selection", new_sel.to_json())
+    r.send(t, id, "input", e, det.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Select / Popup Interaction (`choice.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn Router.close_popup(mut r: Router) {
+    r.input.popup = ""
+    r.input.highlight = 0u64
+    r.input.typed = ""
+}
+
+priv fn Router.open_popup(mut r: Router, node_id: str, sel: Select) {
+    r.input.popup = node_id.clone()
+    let hi: u64 = match sel.selected {
+        .Some(i) => if i < sel.choices.len() && !sel.choices[i].disabled { i } else { match sel.edge(false) { .Some(e) => e, .None => 0u64 } }
+        .None => match sel.edge(false) { .Some(e) => e, .None => 0u64 }
+    }
+    r.input.highlight = hi
+    r.input.pinned = false
+    r.input.typed = ""
+}
+
+priv fn Router.choose(mut r: Router, t: Tree, e: std.json.Value, node_id: str, sel: Select, index: u64) {
+    if index >= sel.choices.len() || sel.choices[index].disabled { return }
+    let same = match sel.selected { .Some(si) => si == index, .None => false }
+    if !same {
+        let prev: std.json.Value = match sel.selected { .Some(si) => sel.choices[si].value.clone(), .None => .Null }
+        let det = std.json.object()
+        det.push("value", sel.choices[index].value.clone())
+        det.push("previous", prev)
+        det.push("index", j_u64(index))
+        det.push("label", j_str(sel.choices[index].label))
+        r.send(t, node_id, "change", e, det.finish())
+    }
+}
+
+pub fn Router.choose_press(mut r: Router, t: Tree, e: std.json.Value, node_idx: u64) -> bool {
+    let n = t.nodes[node_idx]
+    if n.select is .Some(sel) {
+        if sel.open { r.close_popup() } else { r.open_popup(n.id, sel) }
+        return true
+    }
+    if j_has(n.props, "listOf") { return true }
+    if n.attr("optionOf") is .Some(owner_id) {
+        if t.find_index(owner_id) is .Some(oi) {
+            if t.nodes[oi].select is .Some(sel) {
+                if j_get_u64(n.props, "optionIndex") is .Some(idx) {
+                    r.choose(t, e, t.nodes[oi].id, sel, idx)
+                    r.close_popup()
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn Router.in_popup(r: Router, n: Node) -> bool {
+    if n.id == r.input.popup { return true }
+    if n.attr("optionOf") is .Some(s) { if s == r.input.popup { return true } }
+    if n.attr("listOf") is .Some(s) { if s == r.input.popup { return true } }
+    false
+}
+
+pub fn Router.choose_hover(mut r: Router, n: Node) {
+    if n.disabled { return }
+    let matches_pop = match n.attr("optionOf") { .Some(s) => s == r.input.popup, .None => false }
+    if matches_pop {
+        if j_get_u64(n.props, "optionIndex") is .Some(i) {
+            if r.input.highlight != i {
+                r.input.highlight = i
+                r.input.pinned = true
+            }
+        }
+    }
+}
+
+pub fn Router.choose_key(mut r: Router, t: Tree, e: std.json.Value, key: str) -> Option<bool> {
+    let idx = match t.find_index(r.input.focus) { .Some(i) => i, .None => return .None }
+    let n = t.nodes[idx]
+    let sel = match n.select { .Some(s) => s, .None => return .None }
+    if sel.choices.len() == 0u64 || n.disabled { return .None }
+
+    let dt = t.time - r.input.typed_at
+    if dt < 0.0f32 || dt > 800.0f32 { r.input.typed = "" }
+
+    let typed: Option<str> = match choice_typed_letter(e, key) {
+        .Some(c) => .Some(c)
+        .None => if (key == "Space" || key == " ") && r.input.typed.len() > 0u64 { .Some(" ") } else { .None }
+    }
+    if typed is .Some(c) {
+        let buf = "${r.input.typed}${c}"
+        let from: Option<u64> = if sel.open { .Some(sel.highlight) } else { sel.selected }
+        match sel.find(buf, from) {
+            .Some(found) => {
+                r.input.typed = buf
+                r.input.typed_at = t.time
+                if sel.open {
+                    r.input.highlight = found
+                    r.input.pinned = false
+                } else {
+                    r.choose(t, e, n.id, sel, found)
+                }
+                return .Some(true)
+            }
+            .None => return if sel.open { .Some(true) } else { .None }
+        }
+    }
+
+    if sel.open {
+        let at: Option<u64> = .Some(sel.highlight)
+        if key == "Enter" || key == "Space" || key == " " || key == "Accept" {
+            r.choose(t, e, n.id, sel, sel.highlight)
+            r.close_popup()
+            return .Some(true)
+        }
+        if key == "Tab" || key == "Next" || key == "Previous" {
+            r.choose(t, e, n.id, sel, sel.highlight)
+            r.close_popup()
+            return .None
+        }
+        if key == "Escape" || key == "Back" {
+            r.close_popup()
+            return .Some(true)
+        }
+        let moved: Option<u64> = if key == "ArrowDown" || key == "DPadDown" {
+            sel.step(at, true)
+        } else if key == "ArrowUp" || key == "DPadUp" {
+            sel.step(at, false)
+        } else if key == "PageDown" {
+            let cur = at
+            for _k in 0u64..5u64 {
+                if sel.step(cur, true) is .Some(nxt) { cur = .Some(nxt) }
+            }
+            cur
+        } else if key == "PageUp" {
+            let cur = at
+            for _k in 0u64..5u64 {
+                if sel.step(cur, false) is .Some(nxt) { cur = .Some(nxt) }
+            }
+            cur
+        } else if key == "Home" {
+            sel.edge(false)
+        } else if key == "End" {
+            sel.edge(true)
+        } else {
+            return .Some(true)
+        }
+        if moved is .Some(mi) {
+            r.input.highlight = mi
+            r.input.pinned = false
+        }
+        return .Some(true)
+    }
+
+    if key == "Enter" || key == "Space" || key == " " || key == "Accept"
+        || ((key == "ArrowDown" || key == "ArrowUp") && j_get_flag(e, "alt"))
+    {
+        r.open_popup(n.id, sel)
+        return .Some(true)
+    }
+    let next: Option<u64> = if key == "ArrowDown" {
+        sel.step(sel.selected, true)
+    } else if key == "ArrowUp" {
+        sel.step(sel.selected, false)
+    } else if key == "Home" {
+        sel.edge(false)
+    } else if key == "End" {
+        sel.edge(true)
+    } else {
+        return .None
+    }
+    if next is .Some(ni) { r.choose(t, e, n.id, sel, ni) }
+    .Some(true)
+}
+
+// ---------------------------------------------------------------------------
+// Tabs & Spatial Directional Focus (`tabs.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn Router.tab_select(mut r: Router, t: Tree, e: std.json.Value, tab_idx: u64) {
+    let tab = t.nodes[tab_idx]
+    let owner_id = match tab.attr("tabOf") { .Some(s) => s, .None => return }
+    let oi = match t.find_index(owner_id) { .Some(i) => i, .None => return }
+    if tab.flag("selected") { return }
+    let det = std.json.object()
+    det.push("value", j_get(tab.props, "value"))
+    det.push("previous", j_get(t.nodes[oi].props, "value"))
+    det.push("index", j_get(tab.props, "tabPosition"))
+    det.push("tab", j_str(tab.id))
+    r.send(t, t.nodes[oi].id, "change", e, det.finish())
+}
+
+pub fn Router.tab_press(mut r: Router, t: Tree, e: std.json.Value, node_idx: u64) {
+    if j_has(t.nodes[node_idx].props, "tabOf") {
+        r.tab_select(t, e, node_idx)
+    }
+}
+
+pub fn Router.tab_key(mut r: Router, t: Tree, e: std.json.Value, key: str) -> Option<bool> fails { UiError } {
+    let focus_idx = t.find_index(r.input.focus)
+    let shoulder = key == "TabNext" || key == "TabPrevious"
+    let owner_idx: Option<u64> = if shoulder {
+        let found: Option<u64> = .None
+        if focus_idx is .Some(fi) {
+            let anc = t.ancestors(t.nodes[fi].id)
+            for i in 0u64..anc.len() {
+                let a = t.nodes[anc[i]]
+                let oid: Option<str> = match a.attr("tabOf") { .Some(s) => .Some(s), .None => a.attr("panelOf") }
+                if oid is .Some(s) {
+                    found = t.find_index(s)
+                    break
+                }
+            }
+        }
+        match found {
+            .Some(i) => .Some(i)
+            .None => {
+                let first: Option<u64> = .None
+                for i in 0u64..t.nodes.len() {
+                    if (t.nodes[i].tabs is .Some(_)) && t.nodes[i].visible && t.in_scope(i) {
+                        first = .Some(i)
+                        break
+                    }
+                }
+                first
+            }
+        }
+    } else {
+        match focus_idx {
+            .Some(fi) => match t.nodes[fi].attr("tabOf") { .Some(oid) => t.find_index(oid), .None => .None }
+            .None => .None
+        }
+    }
+
+    let oi = match owner_idx { .Some(i) => i, .None => return .None }
+    let owner = t.nodes[oi]
+    if owner.disabled { return .None }
+
+    let vertical = match owner.attr("orientation") { .Some(o) => o == "vertical", .None => false }
+    let rtl = owner.paint.text.rtl && !vertical
+
+    // mode: 0 = first, 1 = last, 2 = step
+    let mode: u8 = 2u8
+    let delta: i64 = 0i64
+    let wrap = false
+    if key == "TabNext" { delta = 1i64; wrap = true }
+    else if key == "TabPrevious" { delta = -1i64; wrap = true }
+    else if (key == "ArrowRight" && !vertical) || (key == "ArrowDown" && vertical) { delta = 1i64; wrap = true }
+    else if (key == "ArrowLeft" && !vertical) || (key == "ArrowUp" && vertical) { delta = -1i64; wrap = true }
+    else if (key == "DPadRight" && !vertical) || (key == "DPadDown" && vertical) { delta = 1i64; wrap = false }
+    else if (key == "DPadLeft" && !vertical) || (key == "DPadUp" && vertical) { delta = -1i64; wrap = false }
+    else if key == "Home" { mode = 0u8 }
+    else if key == "End" { mode = 1u8 }
+    else { return .None }
+
+    let list = Vec.new<u64>()
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        let is_tab = match n.attr("tabOf") { .Some(s) => s == owner.id, .None => false }
+        if is_tab && n.visible && !n.disabled && t.in_scope(i) {
+            list.push(i)
+        }
+    }
+    if list.len() == 0u64 { return .None }
+
+    let next_pos: u64 = if mode == 0u8 {
+        0u64
+    } else if mode == 1u8 {
+        list.len() - 1u64
+    } else {
+        let step = if rtl && !shoulder { -delta } else { delta }
+        let len = list.len().to_i64()
+        let cur: Option<u64> = .None
+        for i in 0u64..list.len() {
+            let n = t.nodes[list[i]]
+            if shoulder {
+                if n.flag("selected") { cur = .Some(i); break }
+            } else {
+                if n.id == r.input.focus { cur = .Some(i); break }
+            }
+        }
+        let at = match cur { .Some(i) => i.to_i64(), .None => if step > 0i64 { -1i64 } else { len } }
+        let idx = at + step
+        if wrap {
+            let m = idx % len
+            (if m < 0i64 { m + len } else { m }).to_u64()
+        } else if idx < 0i64 || idx >= len {
+            return .None
+        } else {
+            idx.to_u64()
+        }
+    }
+
+    let tab_idx = list[next_pos]
+    r.focus(t, t.nodes[tab_idx].id, e)?
+    let manual = match owner.attr("activation") { .Some(a) => a == "manual", .None => false }
+    if shoulder || !manual {
+        r.tab_select(t, e, tab_idx)
+    }
+    .Some(true)
+}
+
+priv fn vec_u64_contains(xs: [u64], v: u64) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == v { return true } }
+    false
+}
+
+pub fn Router.spatial(r: Router, t: Tree, key: str) -> Option<str> {
+    let dir = if key == "ArrowUp" || key == "DPadUp" { pe_math.Vec2.new(0.0f32, -1.0f32) }
+        else if key == "ArrowDown" || key == "DPadDown" { pe_math.Vec2.new(0.0f32, 1.0f32) }
+        else if key == "ArrowLeft" || key == "DPadLeft" { pe_math.Vec2.new(-1.0f32, 0.0f32) }
+        else if key == "ArrowRight" || key == "DPadRight" { pe_math.Vec2.new(1.0f32, 0.0f32) }
+        else { return .None }
+
+    let from_idx = match t.find_index(r.input.focus) { .Some(i) => i, .None => return .None }
+    let from = t.nodes[from_idx]
+    let chain = t.ancestors(from.id)
+    let groups = Vec.new<u64>()
+    for ci in 1u64..chain.len() {
+        if t.nodes[chain[ci]].flag("spatial") { groups.push(chain[ci]) }
+    }
+    if groups.len() == 0u64 { return .None }
+    let outer = groups[groups.len() - 1u64]
+    let origin = from.bounds.intersect(from.clip)
+    let across = pe_math.Vec2.new(std.f32.abs(-dir.y), std.f32.abs(dir.x))
+    let stops = t.stops_indices()
+
+    for gi in 0u64..groups.len() {
+        let group = groups[gi]
+        let best_score = F32_INF
+        let best_idx: Option<u64> = .None
+        for si in 0u64..stops.len() {
+            let ni = stops[si]
+            let n = t.nodes[ni]
+            if n.id == from.id { continue }
+            let n_anc = t.ancestors(n.id)
+            if !vec_u64_contains(n_anc.view_of(), group) { continue }
+            let is_near = if n.visible {
+                true
+            } else {
+                match t.reveal(n.id) {
+                    .Some(moves) => {
+                        let ok = true
+                        for mi in 0u64..moves.len() {
+                            if !vec_u64_contains(chain.view_of(), moves[mi].0) { ok = false; break }
+                        }
+                        ok
+                    }
+                    .None => false
+                }
+            }
+            if !is_near { continue }
+            let b = if n.visible { n.bounds.intersect(n.clip) } else { n.bounds }
+            let delta = b.center().sub(origin.center())
+            let along = delta.dot(dir)
+            if along < 0.5f32 { continue }
+            let o_lo = f32_max(origin.lo().x * across.x, origin.lo().y * across.y)
+            let b_lo = f32_max(b.lo().x * across.x, b.lo().y * across.y)
+            let lo = f32_max(o_lo, b_lo)
+            let o_hi = f32_max(origin.hi().x * across.x, origin.hi().y * across.y)
+            let b_hi = f32_max(b.hi().x * across.x, b.hi().y * across.y)
+            let hi = f32_min(o_hi, b_hi)
+            let aside = if hi > lo {
+                0.0f32
+            } else {
+                pe_math.Vec2.new(delta.x * across.x, delta.y * across.y).length()
+            }
+            let score = along + aside * 3.0f32
+            if score < best_score {
+                best_score = score
+                best_idx = .Some(ni)
+            }
+        }
+        if best_idx is .Some(bi) { return .Some(t.nodes[bi].id.clone()) }
+    }
+
+    if dir.y == 0.0f32 { return .Some(from.id.clone()) }
+    let first_m: Option<u64> = .None
+    let last_m: Option<u64> = .None
+    for si in 0u64..stops.len() {
+        let n_anc = t.ancestors(t.nodes[stops[si]].id)
+        if vec_u64_contains(n_anc.view_of(), outer) {
+            if first_m is .None { first_m = .Some(si) }
+            last_m = .Some(si)
+        }
+    }
+    if dir.y > 0.0f32 {
+        if last_m is .Some(lm) {
+            if lm + 1u64 < stops.len() { return .Some(t.nodes[stops[lm + 1u64]].id.clone()) }
+        }
+    } else {
+        if first_m is .Some(fm) {
+            if fm > 0u64 { return .Some(t.nodes[stops[fm - 1u64]].id.clone()) }
+        }
+    }
+    .Some(from.id.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Drag-and-Drop & Keyboard Carry (`drag.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn Router.drag_detail(
+    r: Router,
+    t: Tree,
+    e: std.json.Value,
+    from: str,
+    to_idx: Option<u64>,
+    p: pe_math.Vec2,
+    is_local: bool,
+) -> std.json.Value {
+    let _ = r.serial
+    let src_idx = t.find_index(from)
+    let data: std.json.Value = match src_idx {
+        .Some(si) => {
+            let sp = t.nodes[si].props
+            if j_has(sp, "dragData") { j_get(sp, "dragData") } else { j_get(sp, "value") }
+        }
+        .None => .Null
+    }
+    let kind_val: std.json.Value = match src_idx {
+        .Some(si) => match t.nodes[si].attr("dragKind") { .Some(k) => j_str(k), .None => .Null }
+        .None => .Null
+    }
+    let to_val: std.json.Value = match to_idx { .Some(ti) => j_str(t.nodes[ti].id), .None => .Null }
+    let frac_val: std.json.Value = match to_idx {
+        .Some(ti) => {
+            let tn = t.nodes[ti]
+            match node_fraction_at(tn.matrix, tn.local, t.node_panel_opt(tn), p, is_local) {
+                .Some(fr) => j_arr2(fr)
+                .None => .Null
+            }
+        }
+        .None => .Null
+    }
+    let o = std.json.object()
+    o.push("from", j_str(from))
+    o.push("to", to_val)
+    o.push("kind", kind_val)
+    o.push("data", data)
+    o.push("point", j_vec2(p))
+    o.push("fraction", frac_val)
+    o.push("input", j_str(drag_input_means(e)))
+    o.push("pointer", j_get(e, "id"))
+    o.push("surface", j_get(e, "surface"))
+    o.push("world", j_get(e, "world"))
+    o.finish()
+}
+
+priv fn Router.hover_drop(mut r: Router, t: Tree, e: std.json.Value, from: str, over_idx: Option<u64>, p: pe_math.Vec2, is_local: bool) {
+    let id = match over_idx { .Some(oi) => t.nodes[oi].id.clone(), .None => "" }
+    if r.input.over == id { return }
+    let old = r.input.over.clone()
+    r.input.over = id
+    if t.find_index(old) is .Some(_) {
+        let det = r.drag_detail(t, e, from, .None, p, is_local)
+        r.send(t, old, "dragleave", e, det)
+    }
+    if over_idx is .Some(oi) {
+        let det = r.drag_detail(t, e, from, .Some(oi), p, is_local)
+        r.send(t, t.nodes[oi].id, "dragenter", e, det)
+    }
+}
+
+pub fn Router.drag_move(mut r: Router, t: Tree, e: std.json.Value, contact: str, p: pe_math.Vec2, hit: str, is_local: bool) {
+    let ci = match r.input.find_contact(contact) { .Some(i) => i, .None => return }
+    if !r.input.contacts[ci].drag { return }
+    let from = r.input.contacts[ci].target.clone()
+    if !r.input.contacts[ci].moved {
+        let slop = if drag_input_means(e) == "touch" { 10.0f32 } else { 4.0f32 }
+        let dist = pe_math.Vec2.from_array(r.input.contacts[ci].origin).sub(p).length()
+        if dist < slop { return }
+        r.input.contacts[ci].moved = true
+        if r.input.carry.len() > 0u64 {
+            let carried = r.input.carry.clone()
+            r.input.carry = ""
+            let det = std.json.object()
+            det.push("from", j_str(carried))
+            det.push("dropped", j_bool(false))
+            det.push("input", j_str(drag_input_means(e)))
+            r.send(t, carried, "dragend", e, det.finish())
+        }
+        let det = r.drag_detail(t, e, from, .None, p, is_local)
+        r.send(t, from, "dragstart", e, det)
+    }
+    r.hover_drop(t, e, from, t.drop_at_index(from, hit), p, is_local)
+}
+
+priv fn Router.drag_finish(mut r: Router, t: Tree, e: std.json.Value, from: str, dest: Option<u64>, p: pe_math.Vec2, is_local: bool) {
+    r.input.over = ""
+    let detail = r.drag_detail(t, e, from, dest, p, is_local)
+    match dest {
+        .Some(di) => r.send(t, t.nodes[di].id, "drop", e, detail)
+        .None => r.send(t, from, "cancel", e, detail)
+    }
+    let end_det = std.json.object()
+    end_det.push("from", j_str(from))
+    end_det.push("to", match dest { .Some(di) => j_str(t.nodes[di].id), .None => .Null })
+    end_det.push("dropped", j_bool(dest is .Some(_)))
+    end_det.push("input", j_str(drag_input_means(e)))
+    r.send(t, from, "dragend", e, end_det.finish())
+}
+
+pub fn Router.drag_release(mut r: Router, t: Tree, e: std.json.Value, from: str, p: pe_math.Vec2, hit: str, is_local: bool) {
+    r.drag_finish(t, e, from, t.drop_at_index(from, hit), p, is_local)
+}
+
+pub fn Router.drag_abandon(mut r: Router, t: Tree, e: std.json.Value, c: Contact) {
+    if c.drag && c.moved {
+        r.input.over = ""
+        let det = std.json.object()
+        det.push("from", j_str(c.target))
+        det.push("dropped", j_bool(false))
+        det.push("input", j_str("pointer"))
+        r.send(t, c.target, "dragend", e, det.finish())
+    }
+}
+
+pub fn Router.carry_cancel(mut r: Router, t: Tree, e: std.json.Value) {
+    if r.input.carry.len() == 0u64 { return }
+    let from = r.input.carry.clone()
+    r.input.carry = ""
+    r.input.over = ""
+    r.primary("")
+    if t.find_index(from) is .Some(_) {
+        let det = std.json.object()
+        det.push("from", j_str(from))
+        det.push("dropped", j_bool(false))
+        det.push("input", j_str(drag_input_means(e)))
+        r.send(t, from, "dragend", e, det.finish())
+    }
+}
+
+pub fn Router.carry_focus(mut r: Router, t: Tree, e: std.json.Value) {
+    if r.input.carry.len() == 0u64 { return }
+    let from = r.input.carry.clone()
+    let over = t.drop_at_index(from, r.input.focus)
+    let p = match t.find_index(r.input.focus) {
+        .Some(fi) => t.nodes[fi].bounds.intersect(t.nodes[fi].clip).center()
+        .None => pe_math.Vec2.zero()
+    }
+    r.hover_drop(t, e, from, over, p, false)
+}
+
+pub fn Router.carry_key(mut r: Router, t: Tree, e: std.json.Value, key: str) -> Option<bool> {
+    let accept = key == "Enter" || key == "Space" || key == " " || key == "Accept"
+    let grab = key == "Grab" || (accept && key != "Accept" && j_get_flag(e, "shift"))
+    if r.input.carry.len() > 0u64 {
+        if key == "Escape" || key == "Back" {
+            r.carry_cancel(t, e)
+            return .Some(true)
+        }
+        if accept || grab {
+            let from = r.input.carry.clone()
+            let focus = r.input.focus.clone()
+            let dest = t.drop_at_index(from, focus)
+            if dest is .Some(_) {
+                let p = match t.find_index(focus) {
+                    .Some(fi) => t.nodes[fi].bounds.intersect(t.nodes[fi].clip).center()
+                    .None => pe_math.Vec2.zero()
+                }
+                r.input.carry = ""
+                r.primary("")
+                r.drag_finish(t, e, from, dest, p, false)
+            } else if focus == from {
+                r.carry_cancel(t, e)
+            }
+            return .Some(true)
+        }
+        return .None
+    }
+    let fi = match t.find_index(r.input.focus) { .Some(i) => i, .None => return .None }
+    let n = t.nodes[fi]
+    if !n.flag("draggable") || n.disabled || !(grab || (accept && n.lifts_on_press())) {
+        return .None
+    }
+    let from = n.id.clone()
+    let old_contacts = Vec.with_capacity<Contact>(r.input.contacts.len())
+    for i in 0u64..r.input.contacts.len() { old_contacts.push(r.input.contacts[i].clone_c()) }
+    r.input.contacts = Vec.new<Contact>()
+    for i in 0u64..old_contacts.len() {
+        let det = std.json.object()
+        det.push("pointer", j_str(old_contacts[i].id))
+        r.send(t, old_contacts[i].target, "cancel", e, det.finish())
+    }
+    r.input.carry = from.clone()
+    r.primary("")
+    let p = n.bounds.intersect(n.clip).center()
+    let det = r.drag_detail(t, e, from, .None, p, false)
+    r.send(t, from, "dragstart", e, det)
+    .Some(true)
+}
+
+pub fn Router.drag_reconcile(mut r: Router, tree: Tree) {
+    if r.input.carry.len() > 0u64 {
+        let keep = match tree.find_index(r.input.carry) {
+            .Some(i) => tree.nodes[i].visible && !tree.nodes[i].disabled && tree.in_scope(i) && tree.nodes[i].flag("draggable")
+            .None => false
+        }
+        if !keep { r.input.carry = "" }
+    }
+    if r.input.over.len() > 0u64 {
+        let keep = match tree.find_index(r.input.over) {
+            .Some(i) => tree.nodes[i].visible && !tree.nodes[i].disabled && tree.in_scope(i) && (tree.dragged_index(r.input) is .Some(_))
+            .None => false
+        }
+        if !keep { r.input.over = "" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation, Focus, Activation, Assignment & Cancellation
+// ---------------------------------------------------------------------------
+
+priv fn router_node_is_live(tree: Tree, id: str) -> bool {
+    match tree.find_index(id) {
+        .Some(ni) => tree.nodes[ni].visible && !tree.nodes[ni].disabled && tree.in_scope(ni)
+        .None => false
+    }
+}
+
+pub fn Router.reconcile(mut r: Router, tree: Tree) {
+    let scope = match tree.modal { .Some(mi) => tree.nodes[mi].id.clone(), .None => "" }
+    if scope != r.scope {
+        if r.input.focus.len() > 0u64 {
+            let _ = r.saved_focus.insert(r.scope.clone(), r.input.focus.clone())
+        }
+        r.scope = scope
+        r.input.focus = match r.saved_focus.remove(r.scope) { .Some(f) => f, .None => "" }
+        r.input.composing = ""
+        r.input.drag = ""
+        r.input.carry = ""
+        r.input.over = ""
+        r.input.capture = ""
+        r.input.active = ""
+    }
+
+    let focus_ok = match tree.find_index(r.input.focus) {
+        .Some(i) => tree.nodes[i].visible && tree.nodes[i].focusable && tree.in_scope(i) && !tree.nodes[i].disabled
+        .None => false
+    }
+    if !focus_ok {
+        r.input.composing = ""
+        let tabs = tree.tabs_indices()
+        let chosen = ""
+        for i in 0u64..tabs.len() {
+            if tree.nodes[tabs[i]].flag("autofocus") {
+                chosen = tree.nodes[tabs[i]].id.clone()
+                break
+            }
+        }
+        if chosen.len() == 0u64 && tabs.len() > 0u64 {
+            chosen = tree.nodes[tabs[0u64]].id.clone()
+        }
+        r.input.focus = chosen
+    }
+
+    let focus_has_field = match tree.find_index(r.input.focus) {
+        .Some(i) => tree.nodes[i].field is .Some(_)
+        .None => false
+    }
+    if !focus_has_field {
+        r.input.composing = ""
+        r.input.column = .None
+    }
+
+    if r.input.popup.len() > 0u64 {
+        let open_hi: Option<u64> = match tree.find_index(r.input.popup) {
+            .Some(pi) => {
+                if tree.nodes[pi].id == r.input.focus {
+                    match tree.nodes[pi].select { .Some(s) => .Some(s.highlight), .None => .None }
+                } else { .None }
+            }
+            .None => .None
+        }
+        match open_hi {
+            .Some(h) => r.input.highlight = h
+            .None => r.close_popup()
+        }
+    }
+
+    // Sync selections with live fields
+    let next_sels = pe_codec.SortedMap.new<Selection>()
+    for k in 0u64..r.input.selections.len() {
+        if r.input.selections.key_at(k) is .Some(key_v) {
+            let key = key_v.to_owned()
+            if tree.find_index(key) is .Some(ni) {
+                if tree.nodes[ni].field is .Some(f) {
+                    let _ = next_sels.insert(move key, f.selection)
+                }
+            }
+        }
+    }
+    r.input.selections = move next_sels
+
+    // Cancel contacts whose targets disappeared or left modal scope
+    let kept_contacts = Vec.new<Contact>()
+    let lost = Vec.new<(str, str)>()
+    for i in 0u64..r.input.contacts.len() {
+        let c = r.input.contacts[i]
+        let ok = match tree.find_index(c.target) {
+            .Some(ni) => tree.nodes[ni].visible && !tree.nodes[ni].disabled && tree.in_scope(ni)
+            .None => false
+        }
+        if ok { kept_contacts.push(c.clone_c()) }
+        else { lost.push((c.id.clone(), c.target.clone())) }
+    }
+    r.input.contacts = move kept_contacts
+    let scope_ev = j_set(j_empty_obj(), "source", j_str("scope change"))
+    for i in 0u64..lost.len() {
+        let (cid, target) = lost[i]
+        if tree.find_index(target) is .Some(_) {
+            let det = j_set(j_empty_obj(), "pointer", j_str(cid))
+            r.send(tree, target, "cancel", scope_ev, det)
+        }
+    }
+
+    r.drag_reconcile(tree)
+    r.primary("")
+
+    if !router_node_is_live(tree, r.input.active) { r.input.active = "" }
+    if !router_node_is_live(tree, r.input.hover) { r.input.hover = "" }
+    if !router_node_is_live(tree, r.input.capture) { r.input.capture = "" }
+    if !router_node_is_live(tree, r.input.drag) { r.input.drag = "" }
+
+    // Sync scroll map with live nodes and `follows` updates
+    let next_scroll = pe_codec.SortedMap.new<f32>()
+    for k in 0u64..r.input.scroll.len() {
+        if r.input.scroll.key_at(k) is .Some(kv) {
+            let key = kv.to_owned()
+            if tree.find_index(key) is .Some(ni) {
+                let _ = next_scroll.insert(move key, tree.nodes[ni].scroll)
+            }
+        }
+    }
+    for i in 0u64..tree.nodes.len() {
+        if tree.nodes[i].follows && tree.nodes[i].scroll != 0.0f32 {
+            let _ = next_scroll.insert(tree.nodes[i].id.clone(), tree.nodes[i].scroll)
+        }
+    }
+    r.input.scroll = move next_scroll
+
+    if r.saved_focus.len() > 256u64 { r.saved_focus = Fields.new() }
+}
+
+pub fn Router.focus(mut r: Router, t: Tree, id: str, e: std.json.Value) fails { UiError } {
+    let ok = match t.find_index(id) {
+        .Some(i) => t.nodes[i].focusable && !t.nodes[i].disabled && t.nodes[i].visible && t.in_scope(i)
+        .None => false
+    }
+    if !ok { fail UiError.Invalid("unfocusable node ${id}") }
+    r.enter(t, id, e)
+}
+
+priv fn Router.visit(mut r: Router, t: Tree, id: str, e: std.json.Value) {
+    if t.reveal(id) is .Some(moves) {
+        for mi in 0u64..moves.len() {
+            let (idx, to) = moves[mi]
+            let n = t.nodes[idx]
+            let _ = r.input.scroll.insert(n.id.clone(), to)
+            let delta = (to - n.scroll) * t.viewport.scale
+            let det = std.json.object()
+            det.push("offset", j_f64(to.to_f64()))
+            det.push("delta", j_f64(delta.to_f64()))
+            r.send(t, n.id, "scroll", e, det.finish())
+        }
+    }
+    r.enter(t, id, e)
+}
+
+priv fn Router.enter(mut r: Router, t: Tree, id: str, e: std.json.Value) {
+    if id != r.input.focus {
+        r.input.composing = ""
+        r.input.column = .None
+        r.close_popup()
+        let prev = r.input.focus.clone()
+        r.input.focus = id.clone()
+        if prev.len() > 0u64 {
+            r.send(t, prev, "blur", e, j_set(j_empty_obj(), "next", j_str(id)))
+        }
+        r.send(t, id, "focus", e, j_set(j_empty_obj(), "previous", j_str(prev)))
+        r.carry_focus(t, e)
+    }
+}
+
+priv fn Router.traverse(mut r: Router, t: Tree, e: std.json.Value, back: bool) {
+    let stops = t.stops_indices()
+    if stops.len() == 0u64 { return }
+    let len = stops.len()
+    let pos: Option<u64> = .None
+    for i in 0u64..len {
+        if t.nodes[stops[i]].id == r.input.focus { pos = .Some(i); break }
+    }
+    let next_i = match pos {
+        .Some(i) => if back { (i + len - 1u64) % len } else { (i + 1u64) % len }
+        .None => if back { len - 1u64 } else { 0u64 }
+    }
+    r.visit(t, t.nodes[stops[next_i]].id, e)
+}
+
+priv fn Router.press(mut r: Router, t: Tree, id: str, e: std.json.Value) fails { UiError } {
+    let idx = match t.find_index(id) { .Some(i) => i, .None => fail UiError.Invalid("unknown node ${id}") }
+    let n = t.nodes[idx]
+    if !n.visible || n.disabled || !n.action() || !t.in_scope(idx) {
+        fail UiError.Invalid("cannot activate ${id}")
+    }
+    if n.focusable { r.focus(t, id, e)? }
+    if r.choose_press(t, e, idx) { return }
+    r.tab_press(t, e, idx)
+    if widget_toggled(n.role, n.props) is .Some(change) {
+        r.send(t, id, "change", e, change)
+    }
+    let det = std.json.object()
+    det.push("button", j_get(e, "button"))
+    det.push("pointer", j_arr2(r.input.pointer))
+    det.push("pointerId", j_get(e, "id"))
+    det.push("device", j_get(e, "device"))
+    det.push("world", j_get(e, "world"))
+    det.push("surface", j_get(e, "surface"))
+    det.push("ray", j_get(e, "ray"))
+    det.push("shift", j_get(e, "shift"))
+    det.push("control", j_get(e, "control"))
+    if j_has(e, "hand") { det.push("hand", j_get(e, "hand")) }
+    r.send(t, id, "press", e, det.finish())
+}
+
+priv fn Router.assign(mut r: Router, t: Tree, id: str, e: std.json.Value) fails { UiError } {
+    let idx = match t.find_index(id) { .Some(i) => i, .None => fail UiError.Invalid("unknown node ${id}") }
+    let n = t.nodes[idx]
+    if n.editable() {
+        let text_raw = match j_get_str(e, "value") { .Some(s) => s, .None => fail UiError.Invalid("a field takes text") }
+        r.focus(t, id, e)?
+        r.input.composing = ""
+        let cur_len = EditContent.new(r.editing_value(t, id), .None).len()
+        let _ = r.input.selections.insert(id.clone(), Selection { anchor: 0u64, caret: cur_len, upstream: false })
+        let cleaned = clean_edit_text(text_raw, n.multiline())
+        let syn = std.json.object()
+        syn.push("text", j_str(cleaned))
+        syn.push("source", j_get(e, "source"))
+        r.edit(t, syn.finish(), id, if cleaned.len() == 0u64 { "Delete" } else { "text" })?
+        return
+    }
+    let val = match j_get_f64(e, "value") {
+        .Some(v) => if std.f64.is_finite(v) { v } else { fail UiError.Invalid("a slider takes a finite number") }
+        .None => fail UiError.Invalid("a slider takes a finite number")
+    }
+    let scale_ctrl = match n.scale_control() { .Some(sc) => sc, .None => fail UiError.Invalid("${id} takes no value") }
+    r.focus(t, id, e)?
+    r.send(t, id, "change", e, scale_ctrl.change(val))
+}
+
+pub fn Router.cancel(mut r: Router, t: Tree, e: std.json.Value) {
+    r.input.ray_hit = .None
+    let old_contacts = Vec.with_capacity<Contact>(r.input.contacts.len())
+    for i in 0u64..r.input.contacts.len() { old_contacts.push(r.input.contacts[i].clone_c()) }
+    r.input.contacts = Vec.new<Contact>()
+    r.primary("")
+    r.input.composing = ""
+    r.close_popup()
+    r.carry_cancel(t, e)
+    for i in 0u64..old_contacts.len() {
+        let c = old_contacts[i]
+        r.send(t, c.target, "cancel", e, j_set(j_empty_obj(), "pointer", j_str(c.id)))
+        r.drag_abandon(t, e, c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Entrypoint: `route` / `route_point`
+// ---------------------------------------------------------------------------
+
+pub fn Router.route(mut r: Router, t: Tree, e: std.json.Value, hot: Fields) -> bool fails { UiError } {
+    r.route_point(t, e, hot, .None)?
+}
+
+pub fn Router.route_point(
+    mut r: Router,
+    t: Tree,
+    e: std.json.Value,
+    hot: Fields,
+    point_override: Option<RoutePoint>,
+) -> bool fails { UiError } {
+    if r.events.len() > MAX_PENDING_EVENTS {
+        fail UiError.LimitExceeded("too many pending UI events")
+    }
+    r.serial += 1u64
+    let kind = event_key(e, "type")
+    let node = event_key(e, "node")
+    let focused = r.input.focus.clone()
+
+    if (kind == "text" || kind == "paste" || kind == "copy" || kind == "cut"
+        || kind == "composition" || kind == "compositionend" || kind == "selection"
+        || kind == "key" || kind == "keydown")
+        && node.len() > 0u64 && node != focused
+    {
+        return false
+    }
+
+    let consumed = true
+    if (kind == "pointerdown" || kind == "touchstart" || kind == "wheel") && j_get_flag(e, "terrainBlocked") {
+        let blk = j_get(e, "blocker")
+        let tr = std.json.object()
+        tr.push("kind", j_str("obstructed"))
+        tr.push("serial", j_u64(r.serial))
+        tr.push("target", j_get(blk, "surface"))
+        tr.push("detail", j_get(blk, "hit"))
+        tr.push("source", j_get(e, "source"))
+        tr.push("timeMs", j_f64(t.time.to_f64()))
+        tr.push("handled", j_bool(false))
+        r.push_trace(tr.finish(), 128u64)
+    }
+
+    if kind == "activate" {
+        r.press(t, node, e)?
+    } else if kind == "focus" {
+        r.focus(t, node, e)?
+    } else if kind == "value" {
+        r.assign(t, node, e)?
+    } else if kind == "tab" {
+        r.traverse(t, e, j_get_flag(e, "reverse"))
+    } else if kind == "key" || kind == "keydown" || kind == "gamepad" {
+        let raw_k = event_key(e, "key")
+        let key = if raw_k == "Back" && kind == "gamepad" && !hot.contains("Back") && hot.contains("Escape") {
+            "Escape"
+        } else {
+            raw_k
+        }
+        let target_idx = t.find_index(focused)
+        if target_idx is .Some(ti) {
+            if t.nodes[ti].scale_control() is .Some(sc) {
+                if slider_range_key(sc, key, t.nodes[ti].paint.text.rtl) is .Some(change) {
+                    r.send(t, focused, "change", e, change)
+                    return true
+                }
+            }
+        }
+        if r.choose_key(t, e, key) is .Some(done) { return done }
+        if r.carry_key(t, e, key) is .Some(done) { return done }
+        if r.tab_key(t, e, key)? is .Some(done) { return done }
+
+        let editing = match target_idx { .Some(ti) => t.nodes[ti].editable(), .None => false }
+        let multiline = match target_idx { .Some(ti) => t.nodes[ti].multiline(), .None => false }
+        if editing && r.input.composing.len() > 0u64
+            && (key == "Backspace" || key == "Delete" || key == "ArrowLeft" || key == "ArrowRight"
+                || key == "ArrowUp" || key == "ArrowDown" || key == "PageUp" || key == "PageDown"
+                || key == "Home" || key == "End" || key == "Enter" || key == "Escape")
+        {
+            if key == "Escape" { r.input.composing = "" }
+            return true
+        }
+
+        let key_handler = false
+        let anc = t.ancestors(focused)
+        for ai in 0u64..anc.len() {
+            let an = t.nodes[anc[ai]]
+            if j_has(an.props, "onKey") { key_handler = true; break }
+            if an.flag("stopPropagation") { break }
+        }
+        let dismiss_id: Option<str> = match t.modal {
+            .Some(mi) => if j_has(t.nodes[mi].props, "onDismiss") { .Some(t.nodes[mi].id.clone()) } else { .None }
+            .None => .None
+        }
+        let directed: Option<str> = if str_starts_with(key, "DPad") || (!editing && !key_handler) {
+            r.spatial(t, key)
+        } else { .None }
+
+        let enter_submits_multiline = match target_idx {
+            .Some(ti) => match t.nodes[ti].attr("submit") { .Some(s) => s == "enter", .None => false }
+            .None => false
+        }
+        let break_multiline = multiline && (if enter_submits_multiline {
+            j_get_flag(e, "shift")
+        } else {
+            !j_get_flag(e, "control") && !j_get_flag(e, "meta")
+        })
+
+        if directed is .Some(to) {
+            if to != focused { r.visit(t, to, e) }
+        } else if key == "Tab" || key == "Next" || key == "DPadDown" || key == "DPadRight" {
+            r.traverse(t, e, j_get_flag(e, "shift"))
+        } else if key == "Previous" || key == "DPadUp" || key == "DPadLeft" {
+            r.traverse(t, e, true)
+        } else if key == "Enter" && break_multiline {
+            r.edit(t, e, focused, "Enter")?
+        } else if key == "Enter" && editing {
+            r.send(t, focused, "submit", e, j_set(j_empty_obj(), "text", j_str(r.editing_value(t, focused))))
+        } else if (key == "Enter" || key == "Space" || key == "Accept" || key == " ") && !editing && focused.len() > 0u64 {
+            r.press(t, focused, e)?
+        } else if (key == "Escape" || key == "Back") && r.input.capture.len() > 0u64 {
+            r.cancel(t, e)
+        } else if (key == "Escape" || key == "Back") && (dismiss_id is .Some(_)) {
+            if dismiss_id is .Some(did) {
+                let reason = if kind == "gamepad" { "back" } else { "escape" }
+                r.send(t, did, "dismiss", e, j_set(j_empty_obj(), "reason", j_str(reason)))
+            }
+        } else if (key == "Backspace" || key == "Delete") && editing {
+            r.edit(t, e, focused, key)?
+        } else if (key == "PageUp" || key == "PageDown") && multiline {
+            r.edit(t, e, focused, key)?
+        } else if (key == "ArrowLeft" || key == "ArrowRight" || key == "ArrowUp" || key == "ArrowDown" || key == "Home" || key == "End") && editing {
+            r.edit(t, e, focused, key)?
+            if key_handler {
+                let det = std.json.object()
+                det.push("key", j_str(key))
+                det.push("shift", j_bool(j_get_flag(e, "shift")))
+                r.send(t, focused, "key", e, det.finish())
+            }
+        } else if (key == "KeyA" || key == "A" || key == "a") && editing && (j_get_flag(e, "control") || j_get_flag(e, "meta")) {
+            r.edit(t, e, focused, "SelectAll")?
+        } else if (key == "KeyC" || key == "KeyX") && editing && (j_get_flag(e, "control") || j_get_flag(e, "meta")) {
+            r.edit(t, e, focused, if key == "KeyC" { "copy" } else { "cut" })?
+        } else if hot.contains(key) && (!editing || key == "Escape") {
+            let name = match hot.get_cloned(key) { .Some(s) => s, .None => "" }
+            let det = with_input_modifiers(j_set(j_empty_obj(), "key", j_str(key)), e)
+            let ev = std.json.object()
+            ev.push("kind", j_str("key"))
+            ev.push("id", j_str(focused))
+            ev.push("action", j_str(name))
+            ev.push("detail", det)
+            ev.push("serial", j_u64(r.serial))
+            ev.push("source", j_get(e, "source"))
+            r.events.push(ev.finish())
+            let tr = std.json.object()
+            tr.push("kind", j_str("key"))
+            tr.push("target", j_str(focused))
+            tr.push("action", j_str(name))
+            tr.push("key", j_str(key))
+            tr.push("serial", j_u64(r.serial))
+            tr.push("timeMs", j_f64(t.time.to_f64()))
+            tr.push("source", j_get(e, "source"))
+            tr.push("handled", j_bool(true))
+            r.push_trace(tr.finish(), MAX_TRACE_ENTRIES)
+        } else if (key == "ArrowUp" || key == "ArrowDown" || key == "ArrowLeft" || key == "ArrowRight") && !editing && !key_handler {
+            let back = key == "ArrowUp" || key == (if t.viewport.rtl() { "ArrowRight" } else { "ArrowLeft" })
+            r.traverse(t, e, back)
+        } else {
+            consumed = editing || key_handler || (t.modal is .Some(_))
+            r.send(t, focused, "key", e, j_set(j_empty_obj(), "key", j_str(key)))
+        }
+    } else if kind == "text" || kind == "paste" || kind == "copy" || kind == "cut"
+        || kind == "composition" || kind == "compositionend" || kind == "selection"
+    {
+        let can_edit = match t.find_index(focused) { .Some(ti) => t.nodes[ti].editable(), .None => false }
+        if !can_edit { return false }
+        r.edit(t, e, focused, kind)?
+    } else if kind == "wheel" || kind == "scroll" {
+        if j_get_flag(e, "terrainBlocked") { return false }
+        let scroll_idx: Option<u64> = if node.len() > 0u64 {
+            t.find_index(node)
+        } else {
+            match point_override {
+                .Some(.Panel { panel_id, local }) => t.scrollable_on_panel_index(panel_id, local)
+                .Some(.WorldNode { .. }) => .None
+                .Some(.Miss) => .None
+                .Some(.Screen(p)) => {
+                    let found: Option<u64> = .None
+                    let k: i64 = t.order.len().to_i64() - 1i64
+                    while k >= 0i64 {
+                        let i = t.order[k.to_u64()]
+                        if t.nodes[i].paint.scrollable && t.nodes[i].hit(t.panels.view_of(), p) && t.in_scope(i) {
+                            found = .Some(i); break
+                        }
+                        k -= 1i64
+                    }
+                    found
+                }
+                .None => {
+                    let p = pe_math.Vec2.new(event_coord(e, "x")?, event_coord(e, "y")?).scale(1.0f32 / t.viewport.scale)
+                    let found: Option<u64> = .None
+                    let k: i64 = t.order.len().to_i64() - 1i64
+                    while k >= 0i64 {
+                        let i = t.order[k.to_u64()]
+                        if t.nodes[i].paint.scrollable && t.nodes[i].hit(t.panels.view_of(), p) && t.in_scope(i) {
+                            found = .Some(i); break
+                        }
+                        k -= 1i64
+                    }
+                    found
+                }
+            }
+        }
+        let valid_scroll = match scroll_idx {
+            .Some(si) => t.nodes[si].paint.scrollable && t.in_scope(si)
+            .None => false
+        }
+        if !valid_scroll {
+            let (wp, hit_idx) = match point_override {
+                .Some(.Panel { panel_id, local }) => (local, t.wheel_on_panel_index(panel_id, local))
+                .Some(.WorldNode { root_id, local }) => {
+                    let wi: Option<u64> = match t.target_in_world_node_index(root_id, local) {
+                        .Some(i) => if j_has(t.nodes[i].props, "onWheel") { .Some(i) } else { .None }
+                        .None => .None
+                    }
+                    (local, wi)
+                }
+                .Some(.Miss) => return false
+                .Some(.Screen(p)) => {
+                    let found: Option<u64> = .None
+                    let k: i64 = t.order.len().to_i64() - 1i64
+                    while k >= 0i64 {
+                        let i = t.order[k.to_u64()]
+                        if j_has(t.nodes[i].props, "onWheel") && t.nodes[i].hit(t.panels.view_of(), p) && t.in_scope(i) {
+                            found = .Some(i); break
+                        }
+                        k -= 1i64
+                    }
+                    (p, found)
+                }
+                .None => {
+                    let p = pe_math.Vec2.new(event_coord(e, "x")?, event_coord(e, "y")?).scale(1.0f32 / t.viewport.scale)
+                    let found: Option<u64> = .None
+                    let k: i64 = t.order.len().to_i64() - 1i64
+                    while k >= 0i64 {
+                        let i = t.order[k.to_u64()]
+                        if j_has(t.nodes[i].props, "onWheel") && t.nodes[i].hit(t.panels.view_of(), p) && t.in_scope(i) {
+                            found = .Some(i); break
+                        }
+                        k -= 1i64
+                    }
+                    (p, found)
+                }
+            }
+            let hi = match hit_idx { .Some(i) => i, .None => return false }
+            let delta = event_coord(e, "delta")?
+            let det = std.json.object()
+            det.push("point", j_vec2(wp))
+            det.push("delta", j_f64(delta.to_f64()))
+            det.push("world", j_get(e, "world"))
+            det.push("surface", j_get(e, "surface"))
+            det.push("ray", j_get(e, "ray"))
+            r.send(t, t.nodes[hi].id, "wheel", e, det.finish())
+            return true
+        }
+        let si = match scroll_idx { .Some(i) => i, .None => return false }
+        let sid = t.nodes[si].id.clone()
+        let delta = match j_get_f64(e, "delta") {
+            .Some(v) => if std.f64.is_finite(v) && std.f64.abs(v) <= 1.0e9 { v } else { fail UiError.Invalid("input requires a finite delta") }
+            .None => fail UiError.Invalid("input requires a finite delta")
+        }
+        let cur_sc = match r.input.scroll.get_view(sid) { .Some(v) => v.to_owned(), .None => 0.0f32 }
+        let value = f64_clamp(cur_sc.to_f64() + delta / t.viewport.scale.to_f64(), 0.0, t.nodes[si].scroll_limit.to_f64()).to_f32()
+        let _ = r.input.scroll.insert(sid.clone(), value)
+        r.input.pinned = true
+        let det = std.json.object()
+        det.push("offset", j_f64(value.to_f64()))
+        det.push("delta", j_f64(delta))
+        r.send(t, sid, "scroll", e, det.finish())
+    } else if kind == "pointerdown" || kind == "pointerup" || kind == "pointermove"
+        || kind == "touchstart" || kind == "touchend" || kind == "touchmove"
+    {
+        let contact = event_pointer_id(e)?
+        let (p, resolved_idx, is_local) = match point_override {
+            .Some(.Panel { panel_id, local }) => (local, t.target_on_panel_index(panel_id, local), true)
+            .Some(.WorldNode { root_id, local }) => (local, t.target_in_world_node_index(root_id, local), true)
+            .Some(.Miss) => (pe_math.Vec2.zero(), Option<u64>.None, true)
+            .Some(.Screen(pt)) => (pt, t.target_index(pt), false)
+            .None => {
+                let pt = pe_math.Vec2.new(event_coord(e, "x")?, event_coord(e, "y")?).scale(1.0f32 / t.viewport.scale)
+                (pt, t.target_index(pt), false)
+            }
+        }
+        r.input.pointer = p.to_array()
+        let target_idx: Option<u64> = if j_get_flag(e, "terrainBlocked") { .None } else { resolved_idx }
+        let id = match target_idx { .Some(ti) => t.nodes[ti].id.clone(), .None => "" }
+        let target_acts = match target_idx {
+            .Some(ti) => t.nodes[ti].action() || t.nodes[ti].flag("block")
+            .None => false
+        }
+        consumed = target_acts || (r.input.find_contact(contact) is .Some(_)) || (t.modal is .Some(_))
+
+        if r.input.hover != id {
+            r.input.hover = id.clone()
+            r.send(t, id, "hover", e, j_set(j_empty_obj(), "point", j_vec2(p)))
+        }
+
+        let is_down = kind == "pointerdown" || kind == "touchstart"
+        let is_up = kind == "pointerup" || kind == "touchend"
+
+        if is_down && r.input.popup.len() == 0u64 {
+            if t.modal is .Some(mi) {
+                let modal = t.nodes[mi]
+                if j_has(modal.props, "onDismiss") {
+                    let hit_backdrop = match target_idx {
+                        .None => true
+                        .Some(ti) => t.nodes[ti].id == modal.id && modal.flag("backdrop")
+                    }
+                    if hit_backdrop {
+                        let det = std.json.object()
+                        det.push("reason", j_str("backdrop"))
+                        det.push("point", j_vec2(p))
+                        r.send(t, modal.id, "dismiss", e, det.finish())
+                        return true
+                    }
+                }
+            }
+        }
+
+        if r.input.popup.len() > 0u64 {
+            let inside_pop = match target_idx { .Some(ti) => r.in_popup(t.nodes[ti]), .None => false }
+            if is_down && !inside_pop {
+                r.close_popup()
+                return true
+            }
+            if target_idx is .Some(ti) { r.choose_hover(t.nodes[ti]) }
+        }
+
+        let po = std.json.object()
+        po.push("point", j_vec2(p))
+        po.push("hit", j_str(id))
+        po.push("button", j_get(e, "button"))
+        po.push("world", j_get(e, "world"))
+        po.push("surface", j_get(e, "surface"))
+        po.push("ray", j_get(e, "ray"))
+        po.push("shift", j_get(e, "shift"))
+        po.push("control", j_get(e, "control"))
+        po.push("device", j_get(e, "device"))
+        po.push("pointer", j_get(e, "id"))
+        if j_has(e, "hand") { po.push("hand", j_get(e, "hand")) }
+        let point_json = po.finish()
+
+        if is_down {
+            r.carry_cancel(t, e)
+            if r.input.remove_contact(contact) is .Some(old) {
+                r.primary("")
+                r.send(t, old.target, "cancel", e, j_set(j_empty_obj(), "pointer", j_str(contact)))
+            }
+            if target_idx is .Some(ti) {
+                let n = t.nodes[ti]
+                if !n.disabled && n.action() {
+                    if r.input.contacts.len() >= MAX_CONTACTS {
+                        fail UiError.LimitExceeded("at most ${fmt_u64(MAX_CONTACTS)} simultaneous UI contacts")
+                    }
+                    if n.focusable {
+                        r.focus(t, id, e)?
+                        r.place(t, e, ti, p, j_get_flag(e, "shift"), is_local)
+                    }
+                    r.input.upsert_contact(Contact {
+                        id: contact.clone()
+                        target: id.clone()
+                        drag: n.flag("draggable")
+                        origin: p.to_array()
+                        moved: false
+                    })
+                    r.primary(contact)
+                    if n.scale_control() is .Some(sc) {
+                        let range_pt: Option<pe_math.Vec2> = if is_local {
+                            .Some(p)
+                        } else {
+                            match t.node_panel_opt(n) {
+                                .Some(panel) => panel.unproject(p)
+                                .None => .Some(p)
+                            }
+                        }
+                        if range_pt is .Some(rp) {
+                            if slider_range_at_local(sc, n.matrix, n.local, n.paint.text.rtl, rp) is .Some(change) {
+                                r.send(t, id, "change", e, change)
+                            }
+                        }
+                    }
+                    r.send(t, id, "pointerDown", e, point_json)
+                }
+            }
+        } else if is_up {
+            r.drag_move(t, e, contact, p, id, is_local)
+            if r.input.remove_contact(contact) is .Some(c) {
+                r.primary("")
+                r.send(t, c.target, "pointerUp", e, point_json)
+                if c.drag && c.moved {
+                    r.drag_release(t, e, c.target, p, id, is_local)
+                } else if c.target == id {
+                    r.press(t, id, e)?
+                }
+            }
+        } else {
+            if r.input.find_contact(contact) is .Some(ci) {
+                let cid_target = r.input.contacts[ci].target.clone()
+                r.primary(contact)
+                if t.find_index(cid_target) is .Some(ni) {
+                    r.place(t, e, ni, p, true, is_local)
+                    let n = t.nodes[ni]
+                    if n.scale_control() is .Some(sc) {
+                        let range_pt: Option<pe_math.Vec2> = if is_local {
+                            .Some(p)
+                        } else {
+                            match t.node_panel_opt(n) {
+                                .Some(panel) => panel.unproject(p)
+                                .None => .Some(p)
+                            }
+                        }
+                        if range_pt is .Some(rp) {
+                            if slider_range_at_local(sc, n.matrix, n.local, n.paint.text.rtl, rp) is .Some(change) {
+                                r.send(t, cid_target, "change", e, change)
+                            }
+                        }
+                    }
+                }
+                r.drag_move(t, e, contact, p, id, is_local)
+                r.send(t, cid_target, "drag", e, point_json)
+            }
+        }
+    } else if kind == "pointercancel" || kind == "touchcancel" {
+        let id = event_pointer_id(e)?
+        if j_get_str(e, "device") is .Some(dev) {
+            if str_starts_with(dev, "xr-") { r.input.ray_hit = .None }
+        }
+        if r.input.remove_contact(id) is .Some(c) {
+            r.primary("")
+            r.send(t, c.target, "cancel", e, j_set(j_empty_obj(), "pointer", j_str(id)))
+            r.drag_abandon(t, e, c)
+        } else {
+            consumed = false
+        }
+    } else if kind == "cancel" {
+        r.cancel(t, e)
+    } else {
+        fail UiError.Invalid("unknown UI event ${kind}")
+    }
+    consumed
+}

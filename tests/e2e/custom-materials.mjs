@@ -3,7 +3,7 @@
 // masters, zero-compile MaterialInstances, and forward translucent custom
 // masters inside real Chromium hardware WebGPU on both standard and compact
 // profiles.
-//   python3 scripts/author.py tests/fixtures/custom-materials.psy --out target/custom-materials --browser
+//   python3 scripts/author.py tests/fixtures/custom-materials.venom --out target/custom-materials --browser
 //   node tests/e2e/custom-materials.mjs target/custom-materials
 import {strict as check} from 'node:assert'
 import {readFile,writeFile} from 'node:fs/promises'

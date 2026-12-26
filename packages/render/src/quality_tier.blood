@@ -1,0 +1,542 @@
+/// Renderer quality tiers, VRAM budgets, 24 shading feature flags, scalability tuning,
+/// and device-loss diagnostics matching `crates/render/src/{tier,quality,scalability,loss}.rs`
+/// (`f51dca77f`). Pure Venom, zero `std.Unsafe`, Wasm32-clean.
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Quality Tier & GPU Budgets (`crates/render/src/tier.rs`)
+// ---------------------------------------------------------------------------
+
+pub const MOBILE_PIXELS: f32 = 960.0f32 * 540.0f32
+pub const MOBILE_SCALE: f32 = 0.8f32
+pub const MIB_U64: u64 = 1048576u64
+pub const GIB_U64: u64 = 1073741824u64
+/// Default WebGPU `max_texture_array_layers` limit (`art::material::BROWSER_LAYERS`, `0af3367f3`).
+pub const BROWSER_MAX_TEXTURE_ARRAY_LAYERS: u32 = 256u32
+
+/// Returns a warning message when a scene requires more material texture array layers than
+/// the portable WebGPU browser limit (`0af3367f3`).
+pub fn check_browser_material_layer_limit(needed_layers: u32) -> Option<str> {
+    if needed_layers > BROWSER_MAX_TEXTURE_ARRAY_LAYERS {
+        return .Some("Scene needs ${needed_layers} material texture layers, exceeding portable browser limit (${BROWSER_MAX_TEXTURE_ARRAY_LAYERS}).")
+    }
+    .None
+}
+
+/// Refraction tap count and frosted-glass spread limit (`quality.rs`, `8554a6668`).
+/// Smooth glass uses 1 tap; rough glass uses 16 taps offline and 8 taps live (even on compact),
+/// with half-light spread capped at `0.25` of frame height (`[taps, 0.005, 0.25, 0.75]`).
+@derive(Copy, Eq, Show)
+pub struct RefractionQualityConfig {
+    pub enabled: bool
+    pub offline: bool
+}
+
+@deterministic
+pub fn refraction_quality_params(cfg: RefractionQualityConfig) -> [f32; 4] {
+    let taps: f32 = if !cfg.enabled {
+        0.0f32
+    } else if cfg.offline {
+        16.0f32
+    } else {
+        8.0f32
+    }
+    [taps, 0.005f32, 0.25f32, 0.75f32]
+}
+
+@derive(Copy, Eq, Show)
+pub enum QualityTier {
+    Mobile
+    Compact
+    Standard
+    High
+    Ultra
+}
+
+pub fn QualityTier.parse(name: str) -> Option<QualityTier> {
+    match name {
+        "mobile"   => .Some(.Mobile)
+        "compact"  => .Some(.Compact)
+        "standard" => .Some(.Standard)
+        "high"     => .Some(.High)
+        "ultra"    => .Some(.Ultra)
+        _          => .None
+    }
+}
+
+pub fn QualityTier.from_flags(compact: bool, name: Option<str>) -> Option<QualityTier> {
+    match name {
+        .None => if compact { .Some(.Compact) } else { .Some(.Standard) }
+        .Some(n) => QualityTier.parse(n)
+    }
+}
+
+pub fn QualityTier.name(t: QualityTier) -> str {
+    match t {
+        .Mobile   => "mobile"
+        .Compact  => "compact"
+        .Standard => "standard"
+        .High     => "high"
+        .Ultra    => "ultra"
+    }
+}
+
+/// Mobile shares Compact shader variants so no extra WGSL permutation is compiled.
+@inline
+pub fn QualityTier.is_compact(t: QualityTier) -> bool {
+    match t {
+        .Mobile | .Compact => true
+        .Standard | .High | .Ultra => false
+    }
+}
+
+@deterministic
+pub fn QualityTier.internal_scale(t: QualityTier, scale: f32, width: u32, height: u32) -> f32 {
+    if t != .Mobile {
+        return scale
+    }
+    let area = pe_math.f32_max(width.to_f32() * height.to_f32(), 1.0f32)
+    let by_area = std.f32.sqrt(MOBILE_PIXELS / area)
+    pe_math.f32_min(pe_math.f32_min(scale, MOBILE_SCALE), by_area)
+}
+
+pub fn QualityTier.sun_shadow(t: QualityTier) -> u32 {
+    match t {
+        .Mobile => 768u32
+        .Compact => 1024u32
+        .Standard => 2048u32
+        .High | .Ultra => 4096u32
+    }
+}
+
+pub fn QualityTier.local_shadow_atlas(t: QualityTier) -> u32 {
+    match t {
+        .Mobile => 1024u32
+        .Compact => 2048u32
+        .Standard => 4096u32
+        .High | .Ultra => 8192u32
+    }
+}
+
+pub fn QualityTier.froxels(t: QualityTier) -> [u32; 3] {
+    match t {
+        .Mobile   => [48u32, 28u32, 24u32]
+        .Compact  => [72u32, 40u32, 32u32]
+        .Standard => [120u32, 68u32, 48u32]
+        .High     => [160u32, 90u32, 64u32]
+        .Ultra    => [192u32, 108u32, 64u32]
+    }
+}
+
+@inline
+pub fn QualityTier.lens_effects(t: QualityTier) -> bool {
+    t != .Mobile
+}
+
+@inline
+pub fn QualityTier.texture_edge(t: QualityTier) -> u32 {
+    if t.is_compact() { 256u32 } else { 512u32 }
+}
+
+pub fn QualityTier.virtual_budget(t: QualityTier) -> u64 {
+    match t {
+        .Mobile | .Compact => 0u64
+        .Standard => 64u64 * MIB_U64
+        .High     => 256u64 * MIB_U64
+        .Ultra    => 512u64 * MIB_U64
+    }
+}
+
+pub fn QualityTier.texture_pool(t: QualityTier) -> u64 {
+    match t {
+        .Mobile   => 32u64 * MIB_U64
+        .Compact  => 64u64 * MIB_U64
+        .Standard => 192u64 * MIB_U64
+        .High     => 512u64 * MIB_U64
+        .Ultra    => 1024u64 * MIB_U64
+    }
+}
+
+pub fn QualityTier.geometry_budget(t: QualityTier) -> u64 {
+    match t {
+        .Mobile   => 24u64 * MIB_U64
+        .Compact  => 48u64 * MIB_U64
+        .Standard => 128u64 * MIB_U64
+        .High     => 512u64 * MIB_U64
+        .Ultra    => 1024u64 * MIB_U64
+    }
+}
+
+pub fn QualityTier.shadow_pool(t: QualityTier) -> u64 {
+    match t {
+        .Mobile   => 16u64 * MIB_U64
+        .Compact  => 32u64 * MIB_U64
+        .Standard => 128u64 * MIB_U64
+        .High     => 256u64 * MIB_U64
+        .Ultra    => 512u64 * MIB_U64
+    }
+}
+
+pub fn QualityTier.cut_indices(t: QualityTier) -> u64 {
+    match t {
+        .Mobile   => 524288u64
+        .Compact  => 1048576u64
+        .Standard => 2097152u64
+        .High     => 4194304u64
+        .Ultra    => 8388608u64
+    }
+}
+
+pub fn QualityTier.gpu_budget_mib(t: QualityTier) -> u32 {
+    match t {
+        .Mobile   => 128u32
+        .Compact  => 192u32
+        .Standard => 384u32
+        .High     => 1536u32
+        .Ultra    => 3072u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderBudgets {
+    pub tier: QualityTier
+    pub sun_shadow: u32
+    pub local_shadow_atlas: u32
+    pub virtual_cache_bytes: u64
+    pub texture_pool: u64
+    pub geometry_budget: u64
+    pub shadow_pool: u64
+    pub cut_indices: u64
+    pub gpu_budget_mib: u32
+    pub total_set: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct BudgetOverrides {
+    pub sun_shadow: Option<u32>
+    pub local_shadow_atlas: Option<u32>
+    pub virtual_cache_mib: Option<u32>
+    pub texture_pool_mib: Option<u32>
+    pub geometry_budget_mib: Option<u32>
+    pub shadow_pool_mib: Option<u32>
+    pub cut_indices: Option<u64>
+    pub gpu_budget_mib: Option<u32>
+}
+
+pub fn BudgetOverrides.none() -> BudgetOverrides {
+    BudgetOverrides {
+        sun_shadow: .None
+        local_shadow_atlas: .None
+        virtual_cache_mib: .None
+        texture_pool_mib: .None
+        geometry_budget_mib: .None
+        shadow_pool_mib: .None
+        cut_indices: .None
+        gpu_budget_mib: .None
+    }
+}
+
+pub fn next_pow2_u32(v: u32) -> u32 {
+    if v <= 1u32 { return 1u32 }
+    let x = v - 1u32
+    x = x | (x >> 1u32)
+    x = x | (x >> 2u32)
+    x = x | (x >> 4u32)
+    x = x | (x >> 8u32)
+    x = x | (x >> 16u32)
+    if x == 0xffff_ffffu32 { x } else { x + 1u32 }
+}
+
+pub fn clamp_shadow_edge(requested: u32, max_tex_2d: u32, min_edge: u32) -> u32 {
+    let cap = if max_tex_2d > min_edge { max_tex_2d } else { min_edge }
+    if requested <= cap {
+        return requested
+    }
+    let edge = next_pow2_u32(min_edge)
+    while edge <= cap / 2u32 {
+        edge = edge * 2u32
+    }
+    edge
+}
+
+pub fn resolve_render_budgets(tier: QualityTier, overrides: BudgetOverrides, max_tex_2d: u32) -> RenderBudgets {
+    let sun_req = match overrides.sun_shadow { .Some(v) => v, .None => tier.sun_shadow() }
+    let loc_req = match overrides.local_shadow_atlas { .Some(v) => v, .None => tier.local_shadow_atlas() }
+    let tex_pool = match overrides.texture_pool_mib {
+        .Some(m) => m.to_u64() * MIB_U64
+        .None => tier.texture_pool()
+    }
+    let virt_req = match overrides.virtual_cache_mib {
+        .Some(m) => m.to_u64() * MIB_U64
+        .None => tier.virtual_budget()
+    }
+    let virt = if virt_req < tex_pool { virt_req } else { tex_pool }
+    let geom = match overrides.geometry_budget_mib {
+        .Some(m) => m.to_u64() * MIB_U64
+        .None => tier.geometry_budget()
+    }
+    let shad = match overrides.shadow_pool_mib {
+        .Some(m) => m.to_u64() * MIB_U64
+        .None => tier.shadow_pool()
+    }
+    let cuts = match overrides.cut_indices { .Some(v) => v, .None => tier.cut_indices() }
+    let (gpu_mib, total_set) = match overrides.gpu_budget_mib {
+        .Some(m) => (m, true)
+        .None => (tier.gpu_budget_mib(), false)
+    }
+    RenderBudgets {
+        tier
+        sun_shadow: clamp_shadow_edge(sun_req, max_tex_2d, 512u32)
+        local_shadow_atlas: clamp_shadow_edge(loc_req, max_tex_2d, 512u32)
+        virtual_cache_bytes: virt
+        texture_pool: tex_pool
+        geometry_budget: geom
+        shadow_pool: shad
+        cut_indices: cuts
+        gpu_budget_mib: gpu_mib
+        total_set
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shading Feature Bitmask (`crates/render/src/quality.rs` & `main.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const SHADE_AMBIENT_OCCLUSION: u32 = 1u32
+pub const SHADE_LIGHT_CLUSTERS: u32    = 2u32
+pub const SHADE_SOFT_SHADOWS: u32      = 4u32
+pub const SHADE_SHADOW_CASCADES: u32   = 8u32
+pub const SHADE_REFRACTION: u32        = 16u32
+pub const SHADE_DECALS: u32            = 32u32
+pub const SHADE_SUBSURFACE: u32        = 64u32
+pub const SHADE_STRANDS: u32           = 128u32
+pub const SHADE_LOCAL_SOFT: u32        = 256u32
+pub const SHADE_AREA_LIGHTS: u32       = 512u32
+pub const SHADE_LOCAL_MAPS: u32        = 1024u32
+pub const SHADE_LIGHT_PROFILES: u32    = 2048u32
+pub const SHADE_MESH_TRACING: u32      = 1u32 << 12u32
+pub const SHADE_SUN_DETAIL: u32        = 1u32 << 13u32
+pub const SHADE_VIS_BUFFER: u32        = 1u32 << 14u32
+pub const SHADE_OCCLUSION_MAPS: u32    = 1u32 << 16u32
+pub const SHADE_PARALLAX: u32          = 1u32 << 17u32
+pub const SHADE_ANISOTROPY: u32        = 1u32 << 18u32
+pub const SHADE_DECAL_MAPS: u32        = 1u32 << 19u32
+pub const SHADE_EYES: u32              = 1u32 << 20u32
+pub const SHADE_LAYER_BLEND: u32       = 1u32 << 21u32
+pub const SHADE_SKIN_MAPS: u32         = 1u32 << 22u32
+pub const SHADE_VERTEX_TANGENTS: u32   = 1u32 << 23u32
+pub const SHADE_WRINKLES: u32          = 1u32 << 24u32
+pub const SHADE_TSR_RCAS: u32          = 1u32 << 25u32
+pub const SHADE_FXAA: u32              = 1u32 << 26u32
+
+pub const SHADE_MATERIAL_DEPTH: u32 = SHADE_OCCLUSION_MAPS | SHADE_PARALLAX | SHADE_ANISOTROPY
+    | SHADE_DECAL_MAPS | SHADE_EYES | SHADE_LAYER_BLEND | SHADE_SKIN_MAPS
+    | SHADE_VERTEX_TANGENTS | SHADE_WRINKLES
+
+pub const PARALLAX_STEPS: [u32; 3] = [8u32, 32u32, 8u32]
+pub const PARALLAX_PIXELS: f32 = 0.5f32
+
+@derive(Copy, Eq, Show)
+pub enum AntiAliasing {
+    Tsr
+    Fxaa
+    Off
+}
+
+pub fn AntiAliasing.name(a: AntiAliasing) -> str {
+    match a { .Tsr => "tsr", .Fxaa => "fxaa", .Off => "off" }
+}
+
+pub fn AntiAliasing.parse(s: str) -> Option<AntiAliasing> {
+    match s {
+        "tsr"  => .Some(.Tsr)
+        "fxaa" => .Some(.Fxaa)
+        "off"  => .Some(.Off)
+        _      => .None
+    }
+}
+
+@inline
+pub fn AntiAliasing.is_temporal(a: AntiAliasing) -> bool {
+    a == .Tsr
+}
+
+/// Halton(2, 3) sub-pixel jitter phase count matching `quality.rs::tsr_jitter_phases`.
+@deterministic
+pub fn tsr_jitter_phases(scale: f32) -> u32 {
+    if scale < 0.95f32 { 16u32 } else { 8u32 }
+}
+
+/// Active RCAS sharpening gain matching `quality.rs::tsr_rcas_gain` and `screen.wgsl::tsr_rcas_gain`.
+@deterministic
+pub fn tsr_rcas_gain(scale: f32, enabled: bool, debug_view: u32, curve_code: f32) -> f32 {
+    if !enabled || debug_view != 0u32 || curve_code >= 0.5f32 || scale < 0.01f32 || scale >= 0.99f32 {
+        0.0f32
+    } else {
+        pe_math.f32_clamp((1.0f32 - scale) * 1.15f32, 0.0f32, 0.55f32)
+    }
+}
+
+/// Default shading feature mask for a quality tier.
+pub fn default_shading_mask(tier: QualityTier, aa: AntiAliasing) -> u32 {
+    let base: u32 = if tier.is_compact() {
+        SHADE_AMBIENT_OCCLUSION | SHADE_LIGHT_CLUSTERS | SHADE_SHADOW_CASCADES
+            | SHADE_DECALS | SHADE_LOCAL_MAPS | SHADE_AREA_LIGHTS
+            | SHADE_OCCLUSION_MAPS | SHADE_PARALLAX | SHADE_VERTEX_TANGENTS
+    } else {
+        SHADE_AMBIENT_OCCLUSION | SHADE_LIGHT_CLUSTERS | SHADE_SOFT_SHADOWS
+            | SHADE_SHADOW_CASCADES | SHADE_REFRACTION | SHADE_DECALS
+            | SHADE_SUBSURFACE | SHADE_STRANDS | SHADE_LOCAL_SOFT
+            | SHADE_AREA_LIGHTS | SHADE_LOCAL_MAPS | SHADE_LIGHT_PROFILES
+            | SHADE_MESH_TRACING | SHADE_SUN_DETAIL | SHADE_VIS_BUFFER
+            | SHADE_MATERIAL_DEPTH | SHADE_TSR_RCAS
+    }
+    match aa {
+        .Fxaa => (base & ~SHADE_TSR_RCAS) | SHADE_FXAA
+        .Off  => base & ~SHADE_TSR_RCAS & ~SHADE_FXAA
+        .Tsr  => base & ~SHADE_FXAA
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalability Settings (`crates/render/src/scalability.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ScalabilityLevel { Auto, Low, Medium, High }
+
+@derive(Copy, Eq, Show)
+pub enum AoLevel { Auto, Off, Low, High }
+
+@derive(Copy, Eq, Show)
+pub enum ScalabilityToggle { Auto, Off, On }
+
+@derive(Copy, Eq, Show)
+pub enum VsyncMode { On, Adaptive, Off }
+
+@derive(Copy, Eq, Show)
+pub struct GraphicsSettings {
+    pub quality: Option<QualityTier>
+    pub shadows: ScalabilityLevel
+    pub reflections: ScalabilityLevel
+    pub ao: AoLevel
+    pub geometry_lod: ScalabilityLevel
+    pub soft_shadows: ScalabilityToggle
+    pub vis_buffer: ScalabilityToggle
+    pub anti_aliasing: AntiAliasing
+    pub vsync: VsyncMode
+}
+
+pub fn GraphicsSettings.default() -> GraphicsSettings {
+    GraphicsSettings {
+        quality: .None
+        shadows: .Auto
+        reflections: .Auto
+        ao: .Auto
+        geometry_lod: .Auto
+        soft_shadows: .Auto
+        vis_buffer: .Auto
+        anti_aliasing: .Tsr
+        vsync: .On
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompiledGraphics {
+    pub shading_mask: u32
+    pub ao_slices: u32
+    pub ao_steps: u32
+    pub cluster_error_scale: f32
+    pub reflection_reach_scale: f32
+}
+
+pub fn compile_graphics_settings(tier: QualityTier, s: GraphicsSettings) -> CompiledGraphics {
+    let eff_tier = match s.quality { .Some(t) => t, .None => tier }
+    let mask = default_shading_mask(eff_tier, s.anti_aliasing)
+    let (ao_slices, ao_steps) = match s.ao {
+        .Off => {
+            mask = mask & ~SHADE_AMBIENT_OCCLUSION
+            (0u32, 0u32)
+        }
+        .Low => (2u32, 3u32) // 12 taps
+        .High => (4u32, 3u32) // 24 taps
+        .Auto => if eff_tier.is_compact() { (2u32, 3u32) } else { (4u32, 3u32) }
+    }
+    match s.soft_shadows {
+        .Off => { mask = mask & ~SHADE_SOFT_SHADOWS & ~SHADE_LOCAL_SOFT }
+        .On => if !eff_tier.is_compact() { mask = mask | SHADE_SOFT_SHADOWS | SHADE_LOCAL_SOFT }
+        .Auto => {}
+    }
+    match s.vis_buffer {
+        .Off => { mask = mask & ~SHADE_VIS_BUFFER }
+        .On => if !eff_tier.is_compact() { mask = mask | SHADE_VIS_BUFFER }
+        .Auto => {}
+    }
+    let cluster_error_scale: f32 = match s.geometry_lod {
+        .Low    => 2.0f32
+        .Medium => 1.35f32
+        .High | .Auto => 1.0f32
+    }
+    let reflection_reach_scale: f32 = match s.reflections {
+        .Low    => 0.35f32
+        .Medium => 0.65f32
+        .High | .Auto => 1.0f32
+    }
+    CompiledGraphics {
+        shading_mask: mask
+        ao_slices
+        ao_steps
+        cluster_error_scale
+        reflection_reach_scale
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device Loss Diagnostics (`crates/render/src/loss.rs`)
+// ---------------------------------------------------------------------------
+
+pub const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887a_0005u32
+pub const DXGI_ERROR_DEVICE_HUNG: u32    = 0x887a_0006u32
+pub const DXGI_ERROR_DEVICE_RESET: u32   = 0x887a_0007u32
+pub const DXGI_ERROR_DRIVER_INTERNAL: u32 = 0x887a_0020u32
+pub const DXGI_ERROR_INVALID_CALL: u32   = 0x887a_0001u32
+pub const E_OUTOFMEMORY: u32             = 0x8007_000eu32
+
+@derive(Eq, Show)
+pub struct DeviceLossInfo {
+    pub code: u32
+    pub name: str
+    pub explanation: str
+}
+
+/// Translates DXGI / GPU device-removal codes into human-readable diagnostics
+/// matching `crates/render/src/loss.rs::words`.
+pub fn describe_device_loss(code: u32) -> Option<DeviceLossInfo> {
+    match code {
+        0x887a_0005u32 => .Some(DeviceLossInfo {
+            code, name: "removed",
+            explanation: "the graphics card was taken out or switched off, or its driver was replaced",
+        })
+        0x887a_0006u32 => .Some(DeviceLossInfo {
+            code, name: "hung",
+            explanation: "the graphics card did not finish the game's work in time, or got a command it could not run",
+        })
+        0x887a_0007u32 => .Some(DeviceLossInfo {
+            code, name: "reset",
+            explanation: "the driver restarted the graphics card",
+        })
+        0x887a_0020u32 => .Some(DeviceLossInfo {
+            code, name: "driver error",
+            explanation: "the driver stopped on an error of its own",
+        })
+        0x887a_0001u32 => .Some(DeviceLossInfo {
+            code, name: "invalid call",
+            explanation: "the game used Direct3D 12 in a way it does not allow",
+        })
+        0x8007_000eu32 => .Some(DeviceLossInfo {
+            code, name: "out of memory",
+            explanation: "there was no memory left",
+        })
+        _ => .None
+    }
+}

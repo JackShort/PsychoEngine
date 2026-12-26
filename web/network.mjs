@@ -100,7 +100,7 @@ export function handoffTargetOf(value){
     }
   }catch{return null}
 }
-// Canonical JSON + FIPS 180-4 SHA-256 (byte-identical to Rust hotpatch::HotPatch::compute_digest).
+// Canonical JSON + FIPS 180-4 SHA-256 (byte-identical to Venom hotpatch::HotPatch::compute_digest).
 const SHA256_K=new Uint32Array([
   0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
   0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -571,7 +571,7 @@ function datagramOf(value){
     return {url:new URL(value.url).href,hashes,maxFrameBytes:value.maxFrameBytes}
   }catch{return null}
 }
-// Compact 0xB1 binary delta wire codec decoder (exact parity with Rust network/codec.rs).
+// Compact 0xB1 binary delta wire codec decoder (exact parity with Venom network/codec).
 const BINARY_DELTA_MAGIC=0xB1
 const BINARY_DELTA_VERSION=1
 const FLAG_BASELINE=1<<0
@@ -1517,7 +1517,8 @@ export class NetworkPeer{
     // module, so graph sounds play in 3D as in single-player.
     if(!options?.player){
       playerModule??=await compilePlayer(options?.remoteAssets&&typeof link.asset==='function'?link:null)
-      await init({module_or_path:playerModule})
+      if(typeof bindings.initSync==='function')bindings.initSync({module:playerModule})
+      else await init({module:playerModule})
       peer.module=playerModule
     }else if(typeof init==='function'){
       await init()

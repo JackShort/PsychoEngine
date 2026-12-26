@@ -1,0 +1,1590 @@
+/// Pure-Blood media transforms, export trait seam (`CinemaExportSink`), display
+/// tone-mapping + separable bloom + grain dither, RIFF/WAVE PCM16 encoding/validation,
+/// OpenEXR 2 canonical header sorter, contact sheet bitmap rasterizer & tile selector,
+/// plan/settings/direct compiler, receipts/checkpoints/progress/worker protocol,
+/// diff/diagnostics/metrics/preflight, and EDL manifest assembly.
+///
+/// 1:1 pure-Blood port of `plugins/cinema/src/{media,exr_header,sheet,plan,direct,
+/// records,progress,worker,audit,diagnostics,metrics,preflight,inspection,delivery}.rs` (`f51dca77f`).
+/// Isolates all desktop FFmpeg/AVFoundation/EXR/PNG writers behind `CinemaExportSink`
+/// compatible with `ffi/codecs` and `packages/engine`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+// ============================================================================
+// Pure-Blood Export Backend Trait Seam (`CinemaExportSink`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ExportArtifact {
+    pub path: str
+    pub bytes_len: u64
+    pub sha256: str
+    pub blake3: str
+}
+
+@derive(Eq, Show)
+pub struct DeliverySpec {
+    pub plan_id: str
+    pub format: str
+    pub width: u32
+    pub height: u32
+    pub source_width: u32
+    pub source_height: u32
+    pub start_frame: u32
+    pub frame_count: u32
+    pub fps: [u32; 2]
+    pub audio_samples: Option<u64>
+}
+
+pub fn DeliverySpec.validate(spec: DeliverySpec) fails { CinemaError } {
+    if spec.width < 64u32 || spec.height < 64u32 || (spec.width % 2u32) != 0u32 || (spec.height % 2u32) != 0u32
+        || spec.width > spec.source_width || spec.height > spec.source_height {
+        fail cin_err("use even movie dimensions of at least 64 without upscaling")
+    }
+    if spec.width.to_u64() * spec.source_height.to_u64() != spec.height.to_u64() * spec.source_width.to_u64() {
+        fail cin_err("preserve the original aspect ratio for movie delivery")
+    }
+    if spec.format != "webm" && spec.format != "mp4" && spec.format != "png" {
+        fail cin_err("choose webm, mp4 or png")
+    }
+}
+
+/// Pure-Blood trait seam isolating native file/codec writers (`ffi/codecs`,
+/// OpenEXR, PNG, FFmpeg, AVFoundation) from pure deterministic cinema orchestration.
+pub trait CinemaExportSink {
+    fn write_rgb8_image(mut sink: Self, path: str, width: u32, height: u32, rgb: [u8]) -> ExportArtifact fails { CinemaError }
+    fn write_linear_plane(mut sink: Self, path: str, plane: str, frame: u32, width: u32, height: u32, rgba: [[f32; 4]]) -> ExportArtifact fails { CinemaError }
+    fn write_wav(mut sink: Self, path: str, wav_bytes: [u8]) -> ExportArtifact fails { CinemaError }
+    fn write_json(mut sink: Self, path: str, canonical_json: str) -> ExportArtifact fails { CinemaError }
+    fn encode_delivery(mut sink: Self, spec: DeliverySpec) -> ExportArtifact fails { CinemaError }
+}
+
+/// Deterministic in-memory `CinemaExportSink` used on Wasm32, headless dry-runs, and tests.
+pub struct MemoryExportSink {
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub artifacts: Vec<ExportArtifact>
+}
+
+pub fn MemoryExportSink.new() -> MemoryExportSink {
+    MemoryExportSink {
+        files: pe_codec.SortedMap.new<Vec<u8>>()
+        artifacts: Vec.new<ExportArtifact>()
+    }
+}
+
+priv fn MemoryExportSink.store(mut sink: MemoryExportSink, path: str, data: [u8]) -> ExportArtifact {
+    let sha = pe_codec.sha256(data)
+    let b3 = pe_codec.digest(data)
+    let copy = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() { copy.push(data[i]) }
+    let _ = sink.files.insert(path.clone(), move copy)
+    let art_rec = ExportArtifact { path: path.clone(), bytes_len: data.len(), sha256: sha, blake3: b3 }
+    sink.artifacts.push(ExportArtifact {
+        path: art_rec.path.clone(), bytes_len: art_rec.bytes_len,
+        sha256: art_rec.sha256.clone(), blake3: art_rec.blake3.clone()
+    })
+    art_rec
+}
+
+impl CinemaExportSink for MemoryExportSink {
+    fn write_rgb8_image(mut sink: MemoryExportSink, path: str, width: u32, height: u32, rgb: [u8]) -> ExportArtifact fails { CinemaError } {
+        if rgb.len() != width.to_u64() * height.to_u64() * 3u64 {
+            fail cin_err("unexpected RGB8 image extent")
+        }
+        sink.store(path, rgb)
+    }
+    fn write_linear_plane(mut sink: MemoryExportSink, path: str, _plane: str, _frame: u32, width: u32, height: u32, rgba: [[f32; 4]]) -> ExportArtifact fails { CinemaError } {
+        if rgba.len() != width.to_u64() * height.to_u64() {
+            fail cin_err("unexpected linear plane extent")
+        }
+        let buf = Vec.with_capacity<u8>(rgba.len() * 16u64)
+        for i in 0u64..rgba.len() {
+            for c in 0u64..4u64 {
+                let bits = std.f32.to_bits(rgba[i][c])
+                buf.push((bits & 0xffu32).to_u8())
+                buf.push(((bits >> 8u32) & 0xffu32).to_u8())
+                buf.push(((bits >> 16u32) & 0xffu32).to_u8())
+                buf.push(((bits >> 24u32) & 0xffu32).to_u8())
+            }
+        }
+        sink.store(path, buf.view_of())
+    }
+    fn write_wav(mut sink: MemoryExportSink, path: str, wav_bytes: [u8]) -> ExportArtifact fails { CinemaError } {
+        sink.store(path, wav_bytes)
+    }
+    fn write_json(mut sink: MemoryExportSink, path: str, canonical_json: str) -> ExportArtifact fails { CinemaError } {
+        let bs: [u8] = canonical_json
+        sink.store(path, bs)
+    }
+    fn encode_delivery(mut sink: MemoryExportSink, spec: DeliverySpec) -> ExportArtifact fails { CinemaError } {
+        spec.validate()?
+        let summary = "{\"format\":\"${spec.format}\",\"width\":${spec.width},\"height\":${spec.height},\"frames\":${spec.frame_count}}"
+        let bs: [u8] = summary
+        sink.store("delivery.${spec.format}", bs)
+    }
+}
+
+/// Encode delivery with heartbeat cancellation callbacks (`ff0c36163`, `delivery.rs::encode_checked`).
+/// `watch` is polled during encoding (`deliver` phase) and `active` before final publish (`publish` phase);
+/// returning an error from either immediately stops encoding without writing the final artifact.
+pub fn encode_delivery_checked<S: CinemaExportSink>(
+    mut sink: S,
+    spec: DeliverySpec,
+    watch: || -> Result<(), CinemaError> from { watch },
+    active: || -> Result<(), CinemaError> from { active },
+) -> ExportArtifact fails { CinemaError } {
+    spec.validate()?
+    match watch() {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+    match active() {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+    CinemaExportSink.encode_delivery(mut sink, spec)?
+}
+
+// ============================================================================
+// Display Tone-Mapping, Bloom & Grain (`media.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DisplayLook {
+    pub exposure: f32
+    pub grade: Grade
+    pub base: GradeTransform
+    pub has_other: bool
+    pub other_tr: GradeTransform
+    pub other_mix: f32
+}
+
+@deterministic
+pub fn DisplayLook.single(exposure: f32, grade: Grade) -> DisplayLook {
+    let tr = grade.compile()
+    let tr2 = tr.clone_tr()
+    DisplayLook { exposure, grade: grade.clone_grade(), base: move tr, has_other: false, other_tr: move tr2, other_mix: 0.0f32 }
+}
+
+@deterministic
+pub fn DisplayLook.dissolve(exp_a: f64, g_a: Grade, w_a: f64, exp_b: f64, g_b: Grade, w_b: f64) -> DisplayLook fails { CinemaError } {
+    if w_a < 0.0 || w_a > 1.0 || w_b < 0.0 || w_b > 1.0
+        || exp_a < 0.001 || exp_a > 64.0 || exp_b < 0.001 || exp_b > 64.0 {
+        fail cin_err("invalid view")
+    }
+    if std.f64.abs((w_a + w_b) - 1.0) >= 1e-6 {
+        fail cin_err("incomplete view weights")
+    }
+    g_a.validate()?
+    g_b.validate()?
+    let exposure = (w_a * exp_a + w_b * exp_b).to_f32()
+    let mix = w_b.to_f32()
+    if g_a == g_b {
+        return DisplayLook.single(exposure, g_a)
+    }
+    let gb_same_curve = g_b.clone_grade()
+    gb_same_curve.curve = g_a.curve
+    let blended = Grade.blend(g_a, gb_same_curve, mix)
+    DisplayLook {
+        exposure
+        grade: move blended
+        base: g_a.compile()
+        has_other: true
+        other_tr: g_b.compile()
+        other_mix: mix
+    }
+}
+
+@deterministic
+pub fn DisplayLook.apply(look: DisplayLook, hdr: pe_math.Vec3, radius: f32) -> pe_math.Vec3 {
+    let first = look.base.apply(hdr, look.exposure, radius)
+    if !look.has_other { return first }
+    first.lerp(look.other_tr.apply(hdr, look.exposure, radius), look.other_mix)
+}
+
+@deterministic
+priv fn rgba_vec3(data: [[f32; 4]], idx: u64) -> pe_math.Vec3 {
+    let p = data[idx]
+    pe_math.Vec3 { x: p[0u64], y: p[1u64], z: p[2u64] }
+}
+
+@deterministic
+priv fn u8_round_clamp(v: f32) -> u8 {
+    let r = std.f32.round(v)
+    if r <= 0.0f32 { 0u8 } else if r >= 255.0f32 { 255u8 } else { r.to_u8() }
+}
+
+/// Exact port of `plugins/cinema/src/media.rs::display` producing packed RGB8 bytes (`c04689e09`).
+/// Shares rows across `std.sync.SimPool` in ALL 3 passes (4x4 bloom downsample, separable 11-tap
+/// bloom blur, and final tone-map/sharpen/grade/dither); each row sums in a fixed order so
+/// thread count changes zero bytes across 1/2/3/8/16 threads!
+@deterministic
+pub fn display_transform_rgb8(width: u32, height: u32, data: [[f32; 4]], look: DisplayLook) -> Vec<u8> fails { CinemaError } {
+    display_transform_rgb8_with_interface(width, height, data, look, .None)?
+}
+
+/// `display_transform_rgb8` with optional RGBA8 interface layer compositing (`media.rs::display`).
+@deterministic
+pub fn display_transform_rgb8_with_interface(
+    width: u32,
+    height: u32,
+    data: [[f32; 4]],
+    look: DisplayLook,
+    interface_rgba: Option<[u8]>,
+) -> Vec<u8> fails { CinemaError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w * h != data.len() { fail cin_err("unexpected linear image extent") }
+    if w == 0u64 || h == 0u64 { return Vec.new<u8>() }
+    let bx = (w + 3u64) / 4u64
+    let by = (h + 3u64) / 4u64
+    let glow = Vec.with_capacity<pe_math.Vec3>(bx * by)
+    for _ in 0u64..(bx * by) { glow.push(pe_math.Vec3.zero()) }
+
+    // Pass 1: Parallel 4x4 block-row bloom highlight accumulation (`c04689e09`).
+    let glow_rows_chunk: u64 = if by >= 16u64 { 16u64 } else { by }
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(mut glow.items.slice_mut(0u64, bx * by), glow_rows_chunk * bx, |chunk_idx, mut dst| {
+        let block0 = chunk_idx * glow_rows_chunk
+        let block_cnt = dst.len() / bx
+        for br in 0u64..block_cnt {
+            let block = block0 + br
+            let y0 = block * 4u64
+            let y1 = if y0 + 4u64 < h { y0 + 4u64 } else { h }
+            let row_off = br * bx
+            for y in y0..y1 {
+                for x in 0u64..w {
+                    let rgb = rgba_vec3(data, x + y * w)
+                    let k = pe_math.f32_clamp((luma_f32(rgb) - look.grade.bloom_threshold) * 0.883f32, 0.0f32, 1.0f32) / 16.0f32
+                    let gi = row_off + (x / 4u64)
+                    dst[gi] = dst[gi].add(rgb.scale(k))
+                }
+            }
+        }
+    })
+
+    // Pass 2: Parallel separable horizontal & vertical 11-tap bloom blur (`c04689e09`).
+    let tmp = Vec.with_capacity<pe_math.Vec3>(bx * by)
+    for _ in 0u64..(bx * by) { tmp.push(pe_math.Vec3.zero()) }
+    for axis in 0u32..2u32 {
+        std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(mut tmp.items.slice_mut(0u64, bx * by), glow_rows_chunk * bx, |chunk_idx, mut dst| {
+            let y0 = chunk_idx * glow_rows_chunk
+            let row_cnt = dst.len() / bx
+            for ry in 0u64..row_cnt {
+                let y = y0 + ry
+                let row_off = ry * bx
+                for x in 0u64..bx {
+                    let c = pe_math.Vec3.zero()
+                    let sum = 0.0f32
+                    for ki in 0i64..11i64 {
+                        let k = ki - 5i64
+                        let ix: u64 = if axis == 0u32 {
+                            let s = x.to_i64() + k
+                            if s < 0i64 { 0u64 } else if s.to_u64() >= bx { bx - 1u64 } else { s.to_u64() }
+                        } else { x }
+                        let iy: u64 = if axis == 1u32 {
+                            let s = y.to_i64() + k
+                            if s < 0i64 { 0u64 } else if s.to_u64() >= by { by - 1u64 } else { s.to_u64() }
+                        } else { y }
+                        let ak = if k < 0i64 { -k } else { k }
+                        let weight = (6i64 - ak).to_f32()
+                        c = c.add(glow[ix + iy * bx].scale(weight))
+                        sum = sum + weight
+                    }
+                    dst[row_off + x] = c.scale(1.0f32 / sum)
+                }
+            }
+        })
+        for gi in 0u64..(bx * by) { glow[gi] = tmp[gi] }
+    }
+
+    // Pass 3: Parallel row tone-mapping, sharpen, bloom, grade & dither (`c04689e09`).
+    let total_bytes = w * h * 3u64
+    let output = Vec.with_capacity<u8>(total_bytes)
+    for _ in 0u64..total_bytes { output.push(0u8) }
+    let row_bytes = w * 3u64
+    let rows_per_chunk: u64 = if h >= 16u64 { 16u64 } else { h }
+    let chunk_bytes = rows_per_chunk * row_bytes
+    std.sync.SimPool.par_chunks_mut<u8>(mut output.items.slice_mut(0u64, total_bytes), chunk_bytes, |chunk_idx, mut dst| {
+        let y0 = chunk_idx * rows_per_chunk
+        let row_cnt = dst.len() / row_bytes
+        for ry in 0u64..row_cnt {
+            let y = y0 + ry
+            let v = pe_math.f32_max((y.to_f32() + 0.5f32) * 0.25f32 - 0.5f32, 0.0f32)
+            let j = std.f32.floor(v).to_u64()
+            let n_y = if j + 1u64 < by { j + 1u64 } else { by - 1u64 }
+            let vf = v - j.to_f32()
+            let dy = (y.to_f32() + 0.5f32) / h.to_f32() - 0.5f32
+            for x in 0u64..w {
+                let u = pe_math.f32_max((x.to_f32() + 0.5f32) * 0.25f32 - 0.5f32, 0.0f32)
+                let i = std.f32.floor(u).to_u64()
+                let k_x = if i + 1u64 < bx { i + 1u64 } else { bx - 1u64 }
+                let uf = u - i.to_f32()
+                let b0 = glow[i + j * bx].lerp(glow[k_x + j * bx], uf)
+                let b1 = glow[i + n_y * bx].lerp(glow[k_x + n_y * bx], uf)
+                let bloom = b0.lerp(b1, vf)
+                let idx = x + y * w
+                let c = rgba_vec3(data, idx)
+                let il = if x > 0u64 { idx - 1u64 } else { idx }
+                let ir = if x + 1u64 < w { idx + 1u64 } else { idx }
+                let iu = if y > 0u64 { idx - w } else { idx }
+                let id_n = if y + 1u64 < h { idx + w } else { idx }
+                let avg = rgba_vec3(data, il).add(rgba_vec3(data, ir)).add(rgba_vec3(data, iu)).add(rgba_vec3(data, id_n)).scale(0.25f32)
+                let limit = c.scale(0.16f32).max(pe_math.Vec3.splat(0.014f32))
+                let sharp_raw = c.sub(avg).scale(look.grade.sharpen)
+                let sharp = sharp_raw.max(limit.neg()).min(limit)
+                let hdr = c.add(sharp).add(bloom.scale(look.grade.bloom))
+                let dx = (x.to_f32() + 0.5f32) / w.to_f32() - 0.5f32
+                let radius = dx * dx + dy * dy
+                let graded = look.apply(hdr, radius)
+                let dither = (pe_math.mix(idx.to_u32()).to_f32() / 4294967296.0f32 - 0.5f32) * look.grade.grain
+                let base_out = ry * row_bytes + x * 3u64
+                dst[base_out] = u8_round_clamp(srgb_f32(graded.x) * 255.0f32 + dither)
+                dst[base_out + 1u64] = u8_round_clamp(srgb_f32(graded.y) * 255.0f32 + dither)
+                dst[base_out + 2u64] = u8_round_clamp(srgb_f32(graded.z) * 255.0f32 + dither)
+            }
+        }
+    })
+    if interface_rgba is .Some(layer) {
+        if layer.len() != w * h * 4u64 {
+            fail cin_err("interface layer dimensions differ from film frame")
+        }
+        for i in 0u64..(w * h) {
+            let a = layer[i * 4u64 + 3u64].to_f32() / 255.0f32
+            if a <= 0.0f32 { continue }
+            let inv_a = 1.0f32 - a
+            for ch in 0u64..3u64 {
+                let fg = layer[i * 4u64 + ch].to_f32()
+                let bg = output[i * 3u64 + ch].to_f32()
+                output[i * 3u64 + ch] = u8_round_clamp(fg * a + bg * inv_a)
+            }
+        }
+    }
+    output
+}
+
+// ============================================================================
+// Pure-Blood 48 kHz Stereo PCM16 RIFF/WAVE Encoder & Validator (`media.rs`)
+// ============================================================================
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@deterministic
+priv fn read_u16_le(bs: [u8], off: u64) -> u16 {
+    bs[off].to_u16() | (bs[off + 1u64].to_u16() << 8u16)
+}
+
+@deterministic
+priv fn read_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+}
+
+/// Exact port of `engine::clip::wav` matching `media.rs` test vectors bit-for-bit!
+@deterministic
+pub fn wav_encode_pcm16(samples: [[f32; 2]]) -> Vec<u8> fails { CinemaError } {
+    let data_bytes = samples.len() * 4u64
+    if data_bytes > 4_294_967_250u64 { fail cin_err("WAV payload exceeds RIFF u32 limit") }
+    let out = Vec.with_capacity<u8>(44u64 + data_bytes)
+    // "RIFF"
+    out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
+    push_u32_le(mut out, (36u64 + data_bytes).to_u32())
+    // "WAVE"
+    out.push(87u8); out.push(65u8); out.push(86u8); out.push(69u8)
+    // "fmt "
+    out.push(102u8); out.push(109u8); out.push(116u8); out.push(32u8)
+    push_u32_le(mut out, 16u32)       // PCM chunk size
+    push_u16_le(mut out, 1u16)        // format = PCM
+    push_u16_le(mut out, 2u16)        // channels = 2
+    push_u32_le(mut out, 48000u32)    // sample rate
+    push_u32_le(mut out, 192000u32)   // byte rate = 48000 * 2 * 2
+    push_u16_le(mut out, 4u16)        // block align = 4
+    push_u16_le(mut out, 16u16)       // bits per sample = 16
+    // "data"
+    out.push(100u8); out.push(97u8); out.push(116u8); out.push(97u8)
+    push_u32_le(mut out, data_bytes.to_u32())
+    for i in 0u64..samples.len() {
+        for ch in 0u64..2u64 {
+            let x = samples[i][ch]
+            if !std.f32.is_finite(x) { fail cin_err("nonfinite audio sample") }
+            let n = pe_math.f32_clamp(std.f32.round(x * 32768.0f32), -32768.0f32, 32767.0f32).to_i16()
+            push_u16_le(mut out, n.to_u16())
+        }
+    }
+    out
+}
+
+/// Exact RIFF/WAVE 48 kHz stereo PCM16 validation matching `engine::clip::validate_wav`.
+@deterministic
+pub fn validate_wav(bytes: [u8], expected_samples: u64) fails { CinemaError } {
+    let expected_len = 44u64 + expected_samples * 4u64
+    if bytes.len() != expected_len { fail cin_err("invalid WAV byte length") }
+    if bytes[0u64] != 82u8 || bytes[1u64] != 73u8 || bytes[2u64] != 70u8 || bytes[3u64] != 70u8 {
+        fail cin_err("missing RIFF header")
+    }
+    if bytes[8u64] != 87u8 || bytes[9u64] != 65u8 || bytes[10u64] != 86u8 || bytes[11u64] != 69u8 {
+        fail cin_err("missing WAVE header")
+    }
+    if read_u32_le(bytes, 4u64).to_u64() != expected_len - 8u64 { fail cin_err("RIFF size mismatch") }
+    if read_u16_le(bytes, 20u64) != 1u16 || read_u16_le(bytes, 22u64) != 2u16
+        || read_u32_le(bytes, 24u64) != 48000u32 || read_u16_le(bytes, 34u64) != 16u16 {
+        fail cin_err("expected 48kHz stereo PCM16 WAV")
+    }
+    if read_u32_le(bytes, 40u64).to_u64() != expected_samples * 4u64 { fail cin_err("WAV data chunk size mismatch") }
+}
+
+// ============================================================================
+// OpenEXR 2 Single-Part Canonical Header Sorter (`exr_header.rs`)
+// ============================================================================
+
+priv struct ExrEntry {
+    name: Vec<u8>
+    raw: Vec<u8>
+}
+
+@deterministic
+priv fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn exr_read_cstr(header: [u8], mut idx: u64) -> Vec<u8> fails { CinemaError } {
+    if idx >= header.len() { fail cin_err("missing EXR attribute field") }
+    let limit = if header.len() - idx < 256u64 { header.len() - idx } else { 256u64 }
+    let n: u64 = 0u64
+    let found = false
+    while n < limit {
+        if header[idx + n] == 0u8 {
+            found = true
+            break
+        }
+        n += 1u64
+    }
+    if !found || n == 0u64 { fail cin_err("invalid EXR attribute field") }
+    let out = Vec.with_capacity<u8>(n)
+    for k in 0u64..n { out.push(header[idx + k]) }
+    idx = idx + n + 1u64
+    out
+}
+
+/// Canonicalize single-part OpenEXR 2 attribute order in-place without mutating on failure.
+/// Exact port of `plugins/cinema/src/exr_header.rs::canonical`.
+@deterministic
+pub fn canonicalize_exr_header(mut bytes: [u8]) fails { CinemaError } {
+    if bytes.len() < 9u64
+        || bytes[0u64] != 0x76u8 || bytes[1u64] != 0x2fu8 || bytes[2u64] != 0x31u8 || bytes[3u64] != 0x01u8
+        || bytes[4u64] != 2u8 || (bytes[5u64] & 8u8) != 0u8 {
+        fail cin_err("expected a single-part OpenEXR 2 file")
+    }
+    let header_len = bytes.len() - 8u64
+    let entries = Vec.new<ExrEntry>()
+    let end: u64 = 0u64
+    while end < header_len && bytes[8u64 + end] != 0u8 {
+        if end > 1048576u64 || entries.len() >= 1024u64 {
+            fail cin_err("oversized EXR header")
+        }
+        let start = end
+        let name = exr_read_cstr(bytes[8u64..bytes.len()], mut end)?
+        let _type_name = exr_read_cstr(bytes[8u64..bytes.len()], mut end)?
+        if end + 4u64 > header_len { fail cin_err("truncated EXR attribute size") }
+        let length = read_u32_le(bytes, 8u64 + end).to_u64()
+        let next_end = end + 4u64 + length
+        if next_end > header_len || next_end > 1048576u64 {
+            fail cin_err("invalid EXR attribute extent")
+        }
+        end = next_end
+        let raw = Vec.with_capacity<u8>(end - start)
+        for k in start..end { raw.push(bytes[8u64 + k]) }
+        entries.push(ExrEntry { name: move name, raw: move raw })
+    }
+    if entries.is_empty() || end >= header_len || bytes[8u64 + end] != 0u8 {
+        fail cin_err("unterminated EXR header")
+    }
+    // Sort entries by attribute name
+    let n = entries.len()
+    let si: u64 = 1u64
+    while si < n {
+        let j = si
+        while j > 0u64 && bytes_cmp(entries[j - 1u64].name.view_of(), entries[j].name.view_of()) is .Greater {
+            entries.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        si += 1u64
+    }
+    for k in 1u64..n {
+        if bytes_cmp(entries[k - 1u64].name.view_of(), entries[k].name.view_of()) is .Equal {
+            fail cin_err("duplicate EXR attribute")
+        }
+    }
+    let pos: u64 = 8u64
+    for k in 0u64..n {
+        let raw = entries[k].raw.view_of()
+        for r in 0u64..raw.len() {
+            bytes[pos] = raw[r]
+            pos += 1u64
+        }
+    }
+}
+
+// ============================================================================
+// Contact Sheet Options, 5x7 Bitmap Font & Tile Selector (`sheet.rs`)
+// ============================================================================
+
+pub struct SheetOptions {
+    pub columns: u32
+    pub width: u32
+    pub labels: Vec<str>
+    pub overlays: Vec<str>
+    pub frames: Vec<u32>
+}
+
+pub fn SheetOptions.default() -> SheetOptions {
+    let ls = Vec.with_capacity<str>(3u64)
+    ls.push("shot"); ls.push("frame"); ls.push("timecode")
+    SheetOptions { columns: 4u32, width: 400u32, labels: move ls, overlays: Vec.new<str>(), frames: Vec.new<u32>() }
+}
+
+pub fn SheetOptions.check(o: SheetOptions) fails { CinemaError } {
+    if o.columns < 1u32 || o.width < 64u32 {
+        fail cin_err("contactSheet.columns must be >= 1 and width >= 64")
+    }
+    if o.labels.len() > 5u64 {
+        fail cin_err("contact sheet labels are shot, frame, timecode, lens or index")
+    }
+    for i in 0u64..o.labels.len() {
+        let l = o.labels[i]
+        if l != "shot" && l != "frame" && l != "timecode" && l != "lens" && l != "index" {
+            fail cin_err("contact sheet labels are shot, frame, timecode, lens or index")
+        }
+    }
+    for i in 0u64..o.overlays.len() {
+        let ov = o.overlays[i]
+        if ov != "safe" && ov != "bounds" && ov != "anchors" && ov != "thirds" {
+            fail cin_err("unknown overlay")
+        }
+    }
+}
+
+/// 5x7 bitmap font glyphs (`plugins/cinema/src/sheet.rs::glyph`).
+@deterministic
+pub fn glyph_5x7(b_in: u8) -> [u8; 7] {
+    let b = if b_in >= 97u8 && b_in <= 122u8 { b_in - 32u8 } else { b_in }
+    if b == 48u8 { return [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8] } // 0
+    if b == 49u8 { return [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8] }      // 1
+    if b == 50u8 { return [14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8] }     // 2
+    if b == 51u8 { return [30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8] }     // 3
+    if b == 52u8 { return [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8] }     // 4
+    if b == 53u8 { return [31u8, 16u8, 16u8, 30u8, 1u8, 1u8, 30u8] }   // 5
+    if b == 54u8 { return [14u8, 16u8, 16u8, 30u8, 17u8, 17u8, 14u8] } // 6
+    if b == 55u8 { return [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8] }       // 7
+    if b == 56u8 { return [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8] } // 8
+    if b == 57u8 { return [14u8, 17u8, 17u8, 15u8, 1u8, 1u8, 14u8] }   // 9
+    if b == 65u8 { return [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] } // A
+    if b == 66u8 { return [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8] } // B
+    if b == 67u8 { return [15u8, 16u8, 16u8, 16u8, 16u8, 16u8, 15u8] } // C
+    if b == 68u8 { return [30u8, 17u8, 17u8, 17u8, 17u8, 17u8, 30u8] } // D
+    if b == 69u8 { return [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8] } // E
+    if b == 70u8 { return [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8] } // F
+    if b == 58u8 { return [0u8, 0u8, 4u8, 0u8, 0u8, 4u8, 0u8] }        // :
+    if b == 47u8 { return [1u8, 1u8, 2u8, 4u8, 8u8, 16u8, 16u8] }      // /
+    if b == 45u8 { return [0u8, 0u8, 0u8, 14u8, 0u8, 0u8, 0u8] }       // -
+    if b == 95u8 { return [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8] }       // _
+    if b == 46u8 { return [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8] }        // .
+    [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+@deterministic
+priv fn sorted_u32_contains(xs: [u32], needle: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < needle { lo = mid + 1u64 }
+        else if xs[mid] > needle { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+/// Select up to 24 contact-sheet tile frames (`plugins/cinema/src/sheet.rs::tiles`).
+pub fn select_contact_tiles(seq: Sequence, sheet: SheetOptions, frames: [u32], selection: [u32]) -> Vec<u32> fails { CinemaError } {
+    if !sheet.frames.is_empty() {
+        let out = Vec.with_capacity<u32>(sheet.frames.len())
+        for i in 0u64..sheet.frames.len() {
+            if !sorted_u32_contains(frames, sheet.frames[i]) { fail cin_err("sheet frame not in plan") }
+            out.push(sheet.frames[i])
+        }
+        return out
+    }
+    if selection.len() <= 24u64 {
+        let out = Vec.with_capacity<u32>(selection.len())
+        for i in 0u64..selection.len() { out.push(selection[i]) }
+        return out
+    }
+    let chosen = Vec.new<u32>()
+    for si in 0u64..seq.shots.len() {
+        let a = seq.shots[si].range[0u64]
+        let b = seq.shots[si].range[1u64]
+        let cands: [u32; 3] = [a, (a + b) / 2u32, b - 1u32]
+        for ci in 0u64..3u64 {
+            if sorted_u32_contains(frames, cands[ci]) { chosen.push(cands[ci]) }
+        }
+    }
+    for mi in 0u64..seq.markers.len() {
+        let mf = seq.markers[mi].frame
+        if sorted_u32_contains(frames, mf) { chosen.push(mf) }
+    }
+    sort_and_dedup_u32(mut chosen)
+    if chosen.len() > 24u64 {
+        let n = chosen.len()
+        let picked = Vec.with_capacity<u32>(24u64)
+        for i in 0u64..24u64 {
+            picked.push(chosen[i * (n - 1u64) / 23u64])
+        }
+        return picked
+    }
+    let fn_len = frames.len()
+    if fn_len > 0u64 {
+        for i in 0u64..8u64 {
+            if chosen.len() >= 24u64 { break }
+            let f = frames[i * (fn_len - 1u64) / 7u64]
+            if !sorted_u32_contains(chosen.view_of(), f) {
+                chosen.push(f)
+                sort_and_dedup_u32(mut chosen)
+            }
+        }
+    }
+    chosen
+}
+
+// ============================================================================
+// Plan Settings, Frame Selection & Short-Form Direct Compiler (`plan.rs` & `direct.rs`)
+// ============================================================================
+
+pub struct PlanSettings {
+    pub preset: str
+    pub width: u32
+    pub height: u32
+    pub temporal: u32
+    pub spatial: u32
+    pub warmup: u32
+    pub rays: u32
+    pub shadows: u32
+    pub tile_size: u32
+    pub range: [u32; 2]
+    pub frames: Vec<u32>
+    pub selection: Vec<u32>
+    pub outputs: Vec<str>
+    pub passes: Vec<str>
+    pub stems: Vec<str>
+    pub motion_pairs: Option<u8>
+    pub own_times: Option<u8>
+    pub sampling_seed: Option<u32>
+    pub preview: bool
+    pub sheet: SheetOptions
+}
+
+pub fn PlanSettings.has(s: PlanSettings, name: str) -> bool {
+    for i in 0u64..s.outputs.len() {
+        if s.outputs[i] == name { return true }
+    }
+    false
+}
+
+/// Exact port of `plugins/cinema/src/plan.rs::Settings::phases`.
+@deterministic
+pub fn PlanSettings.phases(s: PlanSettings, spatial: u32) -> Vec<f64> {
+    let own = (s.own_times is .Some(1u8)) && s.temporal > 1u32
+    let shared = if own { 1u32 } else { spatial }
+    let total = s.temporal * spatial
+    let count = (total / shared).to_f64()
+    let out = Vec.with_capacity<f64>(total.to_u64())
+    for n in 0u32..total {
+        out.push(((n / shared).to_f64() + 0.5) / count - 0.5)
+    }
+    out
+}
+
+pub fn PlanSettings.planes(s: PlanSettings) -> Vec<str> {
+    let out = Vec.with_capacity<str>(1u64 + s.passes.len())
+    out.push("beauty")
+    for i in 0u64..s.passes.len() { out.push(s.passes[i].clone()) }
+    out
+}
+
+pub fn PlanSettings.images(s: PlanSettings, frame: u32, plane: str) -> Vec<str> {
+    let f6 = pad_u32(frame, 6u64)
+    let out = Vec.new<str>()
+    if plane == "beauty" {
+        for i in 0u64..s.outputs.len() {
+            let k = s.outputs[i]
+            if k != "wav" { out.push("${k}/${f6}.${k}") }
+        }
+    } else if plane == "interface" {
+        out.push("interface/${f6}.png")
+    } else {
+        out.push("passes/${plane}/${f6}.exr")
+    }
+    out
+}
+
+pub fn PlanSettings.sound(s: PlanSettings) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !s.has("wav") { return out }
+    out.push("mix.wav")
+    for i in 0u64..s.stems.len() { out.push("stems/${s.stems[i]}.wav") }
+    out
+}
+
+/// Exact port of `plugins/cinema/src/plan.rs::select`.
+pub fn select_frames(seq: Sequence, a: std.json.Value, flexible: bool) -> ([u32; 2], Vec<u32>) fails { CinemaError } {
+    let chosen: u32 = 0u32
+    if jhas(a, "shot") { chosen += 1u32 }
+    if jhas(a, "range") { chosen += 1u32 }
+    if jhas(a, "frames") { chosen += 1u32 }
+    if jhas(a, "frame") { chosen += 1u32 }
+    if chosen > 1u32 { fail cin_err("choose one of frame, frames, range or shot") }
+    let range: [u32; 2] = if jread_opt_str(a, "shot", "select")? is .Some(sid) {
+        let found = false
+        let sr: [u32; 2] = [0u32, 0u32]
+        for i in 0u64..seq.shots.len() {
+            if seq.shots[i].id == sid {
+                sr = seq.shots[i].range
+                found = true
+                break
+            }
+        }
+        if !found { fail cin_err("unknown shot ${sid}") }
+        sr
+    } else if jhas(a, "range") {
+        jread_u32_pair(a, "range", [0u32, seq.end()], "select")?
+    } else {
+        [0u32, seq.end()]
+    }
+    let start = range[0u64]
+    let end = range[1u64]
+    if start >= end || end > seq.end() { fail cin_err("range [start,end) must fall inside the cut") }
+    let stride = jread_u32(a, "stride", 1u32, "select")?
+    if stride == 0u32 || stride > 72000u32 { fail cin_err("stride must be 1–72000") }
+    if jhas(a, "stride") {
+        if jhas(a, "frames") || jhas(a, "frame") || !flexible {
+            fail cin_err("stride requires a range or shot")
+        }
+    }
+    let selection = Vec.new<u32>()
+    if jhas(a, "frame") {
+        selection.push(jread_u32(a, "frame", 0u32, "select")?)
+    } else if jread_u32_vec(a, "frames", "select")? is .Some(fs) {
+        selection = move fs
+    } else {
+        let f = start
+        while f < end {
+            selection.push(f)
+            f += stride
+        }
+    }
+    if selection.is_empty() || selection.len() > 72000u64 {
+        fail cin_err("selected frames must be inside the cut")
+    }
+    for i in 0u64..selection.len() {
+        let f = selection[i]
+        if f < start || f >= end { fail cin_err("selected frames must be inside the cut") }
+    }
+    (range, move selection)
+}
+
+priv fn is_power_of_two_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+/// Exact port of `plugins/cinema/src/plan.rs::Settings::new`.
+pub fn PlanSettings.from_args(a: std.json.Value, seq: Sequence, preview: bool) -> PlanSettings fails { CinemaError } {
+    let preset = jread_str(a, "preset", if preview { "preview" } else { "review" }, "settings")?
+    let def_w: u32 = if preset == "preview" { 640u32 } else if preset == "review" { 1280u32 } else if preset == "master" { 3840u32 } else { fail cin_err("preset must be preview, review or master") }
+    let def_h: u32 = if preset == "preview" { 360u32 } else if preset == "review" { 720u32 } else { 2160u32 }
+    let def_t: u32 = if preset == "preview" { 1u32 } else if preset == "review" { 3u32 } else { 8u32 }
+    let def_s: u32 = if preset == "preview" { 1u32 } else if preset == "review" { 2u32 } else { 4u32 }
+    let def_warm: u32 = if preset == "preview" { 2u32 } else if preset == "review" { 4u32 } else { 8u32 }
+    let def_rays: u32 = if preset == "preview" { 16u32 } else if preset == "review" { 32u32 } else { 96u32 }
+    let def_sh: u32 = if preset == "master" { 4096u32 } else { 2048u32 }
+    let width = jread_u32(a, "width", def_w, "settings")?
+    let height = jread_u32(a, "height", def_h, "settings")?
+    let temporal = jread_u32(a, "temporal", def_t, "settings")?
+    let spatial = jread_u32(a, "spatial", def_s, "settings")?
+    let warmup = jread_u32(a, "warmup", def_warm, "settings")?
+    let rays = jread_u32(a, "rays", def_rays, "settings")?
+    let shadows = jread_u32(a, "shadows", def_sh, "settings")?
+    let tile_size = jread_u32(a, "tileSize", 128u32, "settings")?
+    if width < 64u32 || height < 64u32 || (width % 2u32) != 0u32 || (height % 2u32) != 0u32 {
+        fail cin_err("use even dimensions at least 64×64")
+    }
+    if temporal < 1u32 || spatial < 1u32 { fail cin_err("temporal and spatial samples must each be at least 1") }
+    if rays < 1u32 || shadows < 512u32 || !is_power_of_two_u32(shadows) || shadows > 16384u32 {
+        fail cin_err("rays must be >= 1 and shadows must be a power of two in 512..=16384")
+    }
+    if tile_size < 1u32 { fail cin_err("tileSize is the GPU readback stripe height and must be at least 1 row") }
+    if seq.aspect is .Some(asp) {
+        if width.to_u64() * asp[1u64].to_u64() != height.to_u64() * asp[0u64].to_u64() {
+            fail cin_err("viewport must preserve authored aspect ${asp[0u64]}:${asp[1u64]}")
+        }
+    }
+    let (range_in, selection) = select_frames(seq, a, true)?
+    let frames = Vec.with_capacity<u32>(selection.len())
+    for i in 0u64..selection.len() { frames.push(selection[i]) }
+    sort_and_dedup_u32(mut frames)
+    let sheet = SheetOptions.default()
+    if jget(a, "contactSheet") is .Some(cs) {
+        if !cs.is_null() {
+            check_unknown_fields(cs, ["columns", "width", "labels", "overlays", "frames"], "contactSheet")?
+            sheet.columns = jread_u32(cs, "columns", 4u32, "contactSheet")?
+            sheet.width = jread_u32(cs, "width", 400u32, "contactSheet")?
+            if jread_str_vec(cs, "labels", "contactSheet")? is .Some(ls) { sheet.labels = move ls }
+            if jread_str_vec(cs, "overlays", "contactSheet")? is .Some(ov) { sheet.overlays = move ov }
+            if jread_u32_vec(cs, "frames", "contactSheet")? is .Some(sf) { sheet.frames = move sf }
+        }
+    }
+    sheet.check()?
+    let outputs = match jread_str_vec(a, "outputs", "settings")? {
+        .Some(xs) => move xs
+        .None => {
+            let d = Vec.new<str>()
+            if preview { d.push("png") }
+            else if preset == "master" { d.push("png"); d.push("exr"); d.push("wav") }
+            else { d.push("png"); d.push("wav") }
+            d
+        }
+    }
+    let passes = match jread_str_vec(a, "passes", "settings")? {
+        .Some(xs) => move xs
+        .None => Vec.new<str>()
+    }
+    let seen = pe_codec.SortedMap.new<u8>()
+    let has_png = false
+    let has_exr = false
+    let has_wav = false
+    for i in 0u64..outputs.len() {
+        let o = outputs[i]
+        if (o != "png" && o != "exr" && o != "wav") || seen.contains(o) {
+            fail cin_err("invalid or repeated output ${o}")
+        }
+        let _ = seen.insert(o.clone(), 1u8)
+        if o == "png" { has_png = true }
+        if o == "exr" { has_exr = true }
+        if o == "wav" { has_wav = true }
+    }
+    if !has_png && !has_exr { fail cin_err("choose PNG or OpenEXR beauty") }
+    let range = if has_wav && (jhas(a, "frame") || jhas(a, "frames")) {
+        [frames[0u64], frames[frames.len() - 1u64] + 1u32]
+    } else {
+        range_in
+    }
+    if has_wav && frames.len() != (range[1u64] - range[0u64]).to_u64() {
+        fail cin_err("WAV requires a contiguous range, use image outputs for selected frames")
+    }
+    if preview && (!has_png || has_wav) { fail cin_err("preview requires PNG without WAV") }
+    for i in 0u64..passes.len() {
+        let p = passes[i]
+        if p == "normals" { passes[i] = "normal" }
+        else if p == "ids" || p == "objectIds" { passes[i] = "objectId" }
+        else if p == "materialIds" { passes[i] = "materialId" }
+    }
+    for i in 0u64..passes.len() {
+        let p = passes[i]
+        let (code, integrated) = pass_info(p)?
+        if code == 0u32 && !integrated && p != "motion" {
+            fail cin_err("the film pass ${p} needs pathTrace")
+        }
+        if p == "beauty" || seen.contains(p) { fail cin_err("invalid or repeated pass ${p}") }
+        let _ = seen.insert(p.clone(), 1u8)
+    }
+    let sampling_seed = sampling_parse(a)?
+    let _ = select_contact_tiles(seq, sheet, frames.view_of(), selection.view_of())?
+    PlanSettings {
+        preset, width, height, temporal, spatial, warmup, rays, shadows, tile_size,
+        range, frames: move frames, selection: move selection, outputs: move outputs,
+        passes: move passes, stems: Vec.new<str>(),
+        motion_pairs: .None, own_times: .None, sampling_seed, preview, sheet: move sheet
+    }
+}
+
+/// Short-form resolution parser (`plugins/cinema/src/direct.rs::resolution`).
+pub fn direct_resolution(a: std.json.Value, quality: str) -> [u32; 2] fails { CinemaError } {
+    let size: [u32; 2] = match jget(a, "resolution") {
+        .None | .Some(.Null) => {
+            if quality == "preview" { [640u32, 360u32] }
+            else if quality == "review" { [1280u32, 720u32] }
+            else if quality == "master" { [3840u32, 2160u32] }
+            else { fail cin_err("use preview, review or master") }
+        }
+        .Some(.Str { value }) => {
+            if value == "8k" { [7680u32, 4320u32] }
+            else if value == "4k" { [3840u32, 2160u32] }
+            else if value == "1080p" { [1920u32, 1080u32] }
+            else if value == "720p" { [1280u32, 720u32] }
+            else { fail cin_err("use 720p, 1080p, 4k, 8k or [width,height]") }
+        }
+        .Some(_) => jread_u32_pair(a, "resolution", [1280u32, 720u32], "direct")?
+    }
+    if size[0u64] < 64u32 || size[0u64] > 16384u32 || size[1u64] < 64u32 || size[1u64] > 16384u32
+        || (size[0u64] % 2u32) != 0u32 || (size[1u64] % 2u32) != 0u32 {
+        fail cin_err("expected even dimensions from 64x64 to 16384x16384")
+    }
+    size
+}
+
+/// Compiles short-form `film.direct` arguments into a canonical Sequence JSON object (`direct.rs::sequence`).
+pub fn direct_compile_sequence(a: std.json.Value, still: bool, size: [u32; 2]) -> std.json.Value fails { CinemaError } {
+    let fps = jread_u32(a, "fps", 24u32, "direct")?
+    if fps < 1u32 || fps > 120u32 { fail cin_err("fps must be 1..120") }
+    let list = Vec.new<std.json.Value>()
+    let has_shots = jhas(a, "shots")
+    if has_shots {
+        let forbidden: [str; 8] = ["camera", "tick", "duration", "aperture", "focus", "stabilization", "nearMeters", "farMeters"]
+        for fi in 0u64..8u64 {
+            if jhas(a, forbidden[fi]) {
+                fail cin_err("put camera, tick, duration, aperture, focus, stabilization and clip planes inside each shot")
+            }
+        }
+        if jget(a, "shots") is .Some(.List { items }) {
+            for i in 0u64..items.len() { list.push(jclone(items[i])) }
+        } else {
+            fail cin_err("shots must be an array")
+        }
+    } else {
+        list.push(jclone(a))
+    }
+    if list.is_empty() || list.len() > 4096u64 || (still && list.len() != 1u64) {
+        fail cin_err("use 1..4096 shots or one camera for a still")
+    }
+    let end: u32 = 0u32
+    let shots = Vec.with_capacity<std.json.Value>(list.len())
+    let w = size[0u64]
+    let h = size[1u64]
+    for index in 0u64..list.len() {
+        let v = list[index]
+        if has_shots {
+            check_unknown_fields(v, [
+                "id", "camera", "tick", "duration", "focus", "aperture", "tracks", "dissolve",
+                "stabilization", "nearMeters", "farMeters", "dampingFrames", "follow", "lookAt", "local", "lights",
+            ], "direct.shot")?
+        }
+        let seconds = jread_f64(v, "duration", 1.0, "direct.shot")?
+        if !std.f64.is_finite(seconds) || seconds <= 0.0 { fail cin_err("duration must be finite and positive") }
+        let count: u32 = if still {
+            1u32
+        } else {
+            let c = std.f64.round(seconds * fps.to_f64())
+            if c < 1.0 { 1u32 } else { c.to_u32() }
+        }
+        let dissolve = jread_u32(v, "dissolve", 0u32, "direct.shot")?
+        if dissolve > end { fail cin_err("dissolve exceeds the preceding shot") }
+        let start = end - dissolve
+        end = start + count
+        let shot = JObj.new()
+        let sid = jread_str(v, "id", "shot${index + 1u64}", "direct.shot")?
+        shot.put("id", jstr(sid))
+        shot.put("range", ju32_pair(start, end))
+        shot.put("dissolve", ju32(dissolve))
+        if jhas(v, "tick") || still {
+            shot.put("startTick", ju32(jread_u32(v, "tick", 0u32, "direct.shot")?))
+        }
+        if still {
+            shot.put("speed", ju32(0u32))
+            shot.put("muteEvents", jbool(true))
+        }
+        let tracks = match jget(v, "tracks") {
+            .Some(tv) => {
+                if !tv.is_object() { fail cin_err("supply tracks as an object and omit speed for stills") }
+                if still && jhas(tv, "speed") { fail cin_err("supply tracks as an object and omit speed for stills") }
+                tv
+            }
+            .None => jobj_empty()
+        }
+        match jget(v, "camera") {
+            .None | .Some(.Null) => shot.put("camera", jstr("camera"))
+            .Some(.Str { value }) => shot.put("camera", jstr(if value == "$$game" { "game" } else { value }))
+            .Some(lens) => {
+                check_unknown_fields(lens, ["eye", "target", "fov", "roll", "nearMeters", "farMeters"], "direct.lens")?
+                let fov = jread_f64(lens, "fov", 48.0, "direct.lens")?
+                if fov <= 1.0 || fov >= 179.0 { fail cin_err("invalid field of view") }
+                if jget(lens, "eye") is .Some(ev) { jset(mut tracks, "eye", move ev) }
+                if jget(lens, "target") is .Some(tv) { jset(mut tracks, "target", move tv) }
+                let focal = 18.0 * h.to_f64() / w.to_f64() / std.f64.tan(0.5 * f64_to_radians(fov))
+                jset(mut tracks, "focalMm", jf64(focal))
+                if jget(lens, "roll") is .Some(rv) { jset(mut tracks, "roll", move rv) }
+                if jget(lens, "nearMeters") is .Some(nv) { jset(mut tracks, "nearMeters", move nv) }
+                if jget(lens, "farMeters") is .Some(fv) { jset(mut tracks, "farMeters", move fv) }
+            }
+        }
+        if jget(v, "nearMeters") is .Some(nv) {
+            if jhas(tracks, "nearMeters") { fail cin_err("nearMeters specified more than once") }
+            jset(mut tracks, "nearMeters", move nv)
+        }
+        if jget(v, "farMeters") is .Some(fv) {
+            if jhas(tracks, "farMeters") { fail cin_err("farMeters specified more than once") }
+            jset(mut tracks, "farMeters", move fv)
+        }
+        if jget(v, "aperture") is .Some(av) { jset(mut tracks, "aperture", move av) }
+        if jget(v, "focus") is .Some(fv) {
+            match fv {
+                .Str { value } => shot.put("focusOn", jstr(value))
+                .Number { .. } => jset(mut tracks, "focusMeters", move fv)
+                _ => fail cin_err("use a subject ID or metres for focus")
+            }
+        }
+        let pass_keys: [str; 6] = ["stabilization", "dampingFrames", "follow", "lookAt", "local", "lights"]
+        for ki in 0u64..6u64 {
+            if jget(v, pass_keys[ki]) is .Some(pv) { shot.put(pass_keys[ki], move pv) }
+        }
+        shot.put("tracks", move tracks)
+        shots.push(shot.build())
+    }
+    let out = JObj.new()
+    out.put("version", ju32(1u32))
+    out.put("title", jstr(jread_str(a, "title", "Film", "direct")?))
+    out.put("fps", ju32_pair(fps, 1u32))
+    out.put("aspect", ju32_pair(w, h))
+    out.put("shutter", if still { ju32(0u32) } else { jf64(jread_f64(a, "shutter", 180.0, "direct")?) })
+    out.put("shots", jlist(move shots))
+    out.build()
+}
+
+// ============================================================================
+// Diagnostics Pixel Compare, Worker Progress Validation, Metrics, EDL
+// (`diagnostics.rs`, `worker.rs`, `audit.rs`, `preflight.rs`, `metrics.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Rgb8CompareResult {
+    pub mean_abs_8: f64
+    pub p99_abs_8: u8
+    pub max_abs_8: u8
+    pub samples: u64
+    pub equal_pixels: bool
+    pub matched: bool
+}
+
+/// Full-resolution RGB8 pixel comparison matching `diagnostics.rs::compare_png`.
+@deterministic
+pub fn compare_rgb8(a: [u8], b: [u8], max_mean: f64, max_p99: u8) -> Rgb8CompareResult fails { CinemaError } {
+    if a.len() != b.len() || (a.len() % 3u64) != 0u64 { fail cin_err("display extents differ") }
+    let hist: [u64; 256] = [0u64; 256]
+    let sum: u64 = 0u64
+    let max_d: u8 = 0u8
+    let n = a.len()
+    for i in 0u64..n {
+        let d = if a[i] >= b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        sum += d.to_u64()
+        if d > max_d { max_d = d }
+        hist[d.to_u64()] += 1u64
+    }
+    let mean = if n > 0u64 { sum.to_f64() / n.to_f64() } else { 0.0 }
+    let target_rank = (n * 99u64 + 99u64) / 100u64
+    let acc: u64 = 0u64
+    let p99: u8 = 0u8
+    for v in 0u64..256u64 {
+        acc += hist[v]
+        if acc >= target_rank {
+            p99 = v.to_u8()
+            break
+        }
+    }
+    Rgb8CompareResult {
+        mean_abs_8: mean
+        p99_abs_8: p99
+        max_abs_8: max_d
+        samples: n
+        equal_pixels: max_d == 0u8
+        matched: mean <= max_mean && p99 <= max_p99
+    }
+}
+
+/// Worker request/reply context for monotonic progress validation (`plugins/cinema/src/worker.rs`).
+@derive(Copy, Eq, Show)
+pub struct WorkerMsgCtx {
+    pub is_start_op: bool
+    pub has_path_trace: bool
+    pub reply_has_ok: bool
+}
+
+/// Worker monotonic progress validators (`plugins/cinema/src/worker.rs`).
+pub fn validate_worker_traced(ctx: WorkerMsgCtx, done: u64, total: u64, prev: u64) -> [u64; 2] fails { CinemaError } {
+    if !ctx.has_path_trace || ctx.reply_has_ok || done <= prev || done > total {
+        fail cin_err("invalid path tracing progress")
+    }
+    [done, total]
+}
+
+pub fn validate_worker_step(ctx: WorkerMsgCtx, count: u64, prev: u64) -> u64 fails { CinemaError } {
+    if ctx.is_start_op || ctx.reply_has_ok || count <= prev {
+        fail cin_err("invalid film step ${count}")
+    }
+    count
+}
+
+pub fn validate_worker_verification(ctx: WorkerMsgCtx, tick: u64, prev: u64, max_ticks: u64, digest: str, hashes: [str]) -> u64 fails { CinemaError } {
+    if !ctx.is_start_op || ctx.reply_has_ok || tick <= prev || tick >= hashes.len() || tick > max_ticks || hashes[tick] != digest {
+        fail cin_err("invalid film verification at tick ${tick}")
+    }
+    tick
+}
+
+// ============================================================================
+// Pipelined Next Browser Worker (`plugins/cinema/src/{render,worker}.rs`, commit `a403915f3`)
+// ============================================================================
+
+/// Two browsers side by side may take this much GPU memory (4 GiB total -> 2 GiB each).
+/// A game needing more than 2 GiB waits for the next browser instead.
+pub const FILM_BROWSER_BESIDE_BYTES: u64 = 4u64 << 30u64
+
+/// Per-browser readback budget before recycling to a fresh browser (2 GiB).
+pub const FILM_BROWSER_BUDGET_BYTES: u64 = 2u64 << 30u64
+
+/// Remaining film readback bytes expected by the browser worker (`render.rs::Crew::expect`).
+/// `interface` contributes 4 bytes/px; other planes contribute 0 if `traced` (handled by native
+/// path tracer) or 16 bytes/px (`RGBA32F`) if rendered by the browser.
+@deterministic
+pub fn expected_film_readback_bytes(
+    frames_left: u64,
+    planes: [str],
+    traced: bool,
+    width: u32,
+    height: u32,
+) -> u64 {
+    let bytes_per_pixel: u64 = 0u64
+    for i in 0u64..planes.len() {
+        let p = planes[i]
+        if p == "interface" {
+            bytes_per_pixel += 4u64
+        } else if !traced {
+            bytes_per_pixel += 16u64
+        }
+    }
+    frames_left * bytes_per_pixel * width.to_u64() * height.to_u64()
+}
+
+/// Whether to open the next browser now so it is ready when the current one hits `budget` bytes.
+/// Exact port of `plugins/cinema/src/worker.rs::due` (commit `a403915f3`).
+@deterministic
+pub fn next_browser_due(
+    budget: u64,
+    done: u64,
+    left: u64,
+    since_secs: f64,
+    opening_secs: f64,
+) -> bool {
+    if done == 0u64 || done >= budget || left <= (budget - done) {
+        return false
+    }
+    let until = since_secs * (budget - done).to_f64() / done.to_f64()
+    until < opening_secs * 1.25
+}
+
+/// A spare browser worker pre-opened beside the active browser; holds no pixels until its turn.
+pub struct SpareBrowser {
+    pub worker_id: u64
+    pub open_sent: bool
+    pub setup_sent: bool
+    pub holds_pixels: bool
+    pub alive: bool
+}
+
+/// Pipelined film worker coordinator (`plugins/cinema/src/worker.rs::Worker`, commit `a403915f3`).
+/// Pre-opens a spare browser ahead of the 2 GiB readback budget when `gpuBytes <= 2 GiB`,
+/// promotes it seamlessly while retiring the old browser in the background, and falls back to
+/// a fresh browser if the spare exits early or if VRAM exceeds 2 GiB.
+pub struct FilmBrowserWorker {
+    pub active_id: u64
+    pub next_id: u64
+    pub is_browser: bool
+    pub budget: u64
+    pub batch: u64
+    pub ready_secs: f64
+    pub opening_secs: f64
+    pub left: u64
+    pub readback_bytes: u64
+    pub batches: u32
+    pub gone: bool
+    pub gpu_bytes: Option<u64>
+    pub setup_expected: Option<std.json.Value>
+    pub spare: Option<SpareBrowser>
+    pub closing_ids: Vec<u64>
+    pub closed_ids: Vec<u64>
+}
+
+pub fn FilmBrowserWorker.new_browser(budget: u64, now_secs: f64) -> FilmBrowserWorker {
+    FilmBrowserWorker {
+        active_id: 1u64
+        next_id: 2u64
+        is_browser: true
+        budget
+        batch: 0u64
+        ready_secs: now_secs
+        opening_secs: 0.0
+        left: 0u64
+        readback_bytes: 0u64
+        batches: 1u32
+        gone: false
+        gpu_bytes: .None
+        setup_expected: .None
+        spare: .None
+        closing_ids: Vec.new<u64>()
+        closed_ids: Vec.new<u64>()
+    }
+}
+
+pub fn FilmBrowserWorker.new_player(now_secs: f64) -> FilmBrowserWorker {
+    FilmBrowserWorker {
+        active_id: 1u64
+        next_id: 2u64
+        is_browser: false
+        budget: 18446744073709551615u64
+        batch: 0u64
+        ready_secs: now_secs
+        opening_secs: 0.0
+        left: 0u64
+        readback_bytes: 0u64
+        batches: 1u32
+        gone: false
+        gpu_bytes: .None
+        setup_expected: .None
+        spare: .None
+        closing_ids: Vec.new<u64>()
+        closed_ids: Vec.new<u64>()
+    }
+}
+
+/// Updates how many bytes of film remain (`render.rs::Crew::expect`).
+pub fn FilmBrowserWorker.expect_frames(
+    mut w: FilmBrowserWorker,
+    frames_left: u64,
+    planes: [str],
+    traced: bool,
+    width: u32,
+    height: u32,
+) {
+    w.left = expected_film_readback_bytes(frames_left, planes, traced, width, height)
+}
+
+/// Records completion of the initial `start` RPC, measuring browser open time and GPU memory.
+pub fn FilmBrowserWorker.record_start(
+    mut w: FilmBrowserWorker,
+    move report: std.json.Value,
+    began_secs: f64,
+    now_secs: f64,
+) {
+    let since_ready = if now_secs >= w.ready_secs { now_secs - w.ready_secs } else { 0.0 }
+    let capped = (if now_secs >= began_secs { now_secs - began_secs } else { 0.0 }) + 10.0
+    w.opening_secs = if since_ready < capped { since_ready } else { capped }
+    w.ready_secs = now_secs
+    w.gpu_bytes = match jget(report, "gpuBytes") {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+    w.setup_expected = .Some(move report)
+}
+
+/// Opens the spare browser when `gpuBytes <= BESIDE / 2` (2 GiB) and `next_browser_due` is true.
+/// Returns `true` if a new spare browser was spawned.
+pub fn FilmBrowserWorker.look_ahead(mut w: FilmBrowserWorker, now_secs: f64) -> bool {
+    if !w.is_browser || w.setup_expected is .None || w.spare is .Some(_) {
+        return false
+    }
+    let small = match w.gpu_bytes {
+        .Some(n) => n <= (FILM_BROWSER_BESIDE_BYTES / 2u64)
+        .None => false
+    }
+    let since = if now_secs >= w.ready_secs { now_secs - w.ready_secs } else { 0.0 }
+    if !small || !next_browser_due(w.budget, w.batch, w.left, since, w.opening_secs) {
+        return false
+    }
+    let id = w.next_id
+    w.next_id += 1u64
+    w.spare = .Some(SpareBrowser {
+        worker_id: id
+        open_sent: true
+        setup_sent: true
+        holds_pixels: false
+        alive: true
+    })
+    true
+}
+
+/// Records a completed readback stripe/plane (`worker.rs::ask`) and triggers `look_ahead`.
+pub fn FilmBrowserWorker.record_readback(mut w: FilmBrowserWorker, bytes: u64, now_secs: f64) -> bool {
+    w.readback_bytes += bytes
+    w.batch += bytes
+    w.left = if w.left > bytes { w.left - bytes } else { 0u64 }
+    w.look_ahead(now_secs)
+}
+
+/// Whether the active browser must be recycled before the next request (`worker.rs::attempt`).
+pub fn FilmBrowserWorker.needs_renew(w: FilmBrowserWorker) -> bool {
+    w.gone || w.batch >= w.budget
+}
+
+/// Drains any previously background-closing worker handles (`worker.rs::closed`).
+pub fn FilmBrowserWorker.join_closing(mut w: FilmBrowserWorker) {
+    for i in 0u64..w.closing_ids.len() {
+        w.closed_ids.push(w.closing_ids[i])
+    }
+    w.closing_ids.clear()
+}
+
+/// Recycles to the pre-opened spare browser if available & healthy, or falls back to a fresh
+/// browser (`worker.rs::renew`). Returns `true` when the spare was promoted.
+pub fn FilmBrowserWorker.renew(
+    mut w: FilmBrowserWorker,
+    now_secs: f64,
+    fresh_open_secs: f64,
+    move spare_report: Option<std.json.Value>,
+    move fresh_report: Option<std.json.Value>,
+) -> bool fails { CinemaError } {
+    w.gone = false
+    w.batch = 0u64
+    w.batches += 1u32
+    let actual: Option<std.json.Value> = .None
+    let promoted_spare = false
+
+    let taken_spare = move w.spare
+    w.spare = .None
+    if taken_spare is .Some(sp) {
+        if w.setup_expected is .Some(_) {
+            let old_id = w.active_id
+            w.active_id = sp.worker_id
+            // Finish closing any previous worker, then retire `old_id` in the background.
+            w.join_closing()
+            w.closing_ids.push(old_id)
+            if sp.alive {
+                if spare_report is .Some(rep) {
+                    actual = .Some(move rep)
+                    promoted_spare = true
+                }
+            }
+        }
+    }
+
+    if actual is .None {
+        // Retire current worker synchronously and spawn a fresh one.
+        w.closed_ids.push(w.active_id)
+        let id = w.next_id
+        w.next_id += 1u64
+        w.active_id = id
+        if w.setup_expected is .Some(_) {
+            if fresh_report is .Some(rep) {
+                actual = .Some(move rep)
+                w.opening_secs = fresh_open_secs
+            }
+        }
+    }
+
+    if w.setup_expected is .Some(exp) {
+        let matched = match actual {
+            .Some(act) => jencode_canonical(act) == jencode_canonical(exp)
+            .None => false
+        }
+        if !matched {
+            fail cin_err("player, replay or GPU changed between film batches")
+        }
+    }
+    w.ready_secs = now_secs
+    promoted_spare
+}
+
+/// Clean shutdown of active, spare, and background-closing workers (`worker.rs::Drop`).
+pub fn FilmBrowserWorker.drop_all(mut w: FilmBrowserWorker) {
+    w.closed_ids.push(w.active_id)
+    let taken_spare = move w.spare
+    w.spare = .None
+    if taken_spare is .Some(sp) {
+        w.closed_ids.push(sp.worker_id)
+    }
+    w.join_closing()
+}
+
+/// Compare two level visit lists including same-room restarts (`audit.rs::level_difference`).
+pub fn level_difference(saved: [TakeLevelChange], expected: [TakeLevelChange]) -> Option<std.json.Value> {
+    let n = if saved.len() > expected.len() { saved.len() } else { expected.len() }
+    for i in 0u64..n {
+        let has_s = i < saved.len()
+        let has_e = i < expected.len()
+        if has_s && has_e && saved[i] == expected[i] { continue }
+        let reason = if !has_s { "missing visit" } else if !has_e { "unexpected visit" } else { "visit differs" }
+        let o = JObj.new()
+        o.put("visit", ju64(i))
+        o.put("reason", jstr(reason))
+        if has_s {
+            let so = JObj.new()
+            so.put("level", jstr(saved[i].level))
+            so.put("tick", ju32(saved[i].tick))
+            o.put("recorded", so.build())
+        }
+        if has_e {
+            let eo = JObj.new()
+            eo.put("level", jstr(expected[i].level))
+            eo.put("tick", ju32(expected[i].tick))
+            o.put("headless", eo.build())
+        }
+        return .Some(o.build())
+    }
+    .None
+}
+
+/// Compare two runtime component hash maps (`preflight.rs::runtime`).
+pub fn runtime_diff(current: pe_codec.SortedMap<str>, pinned: pe_codec.SortedMap<str>) -> std.json.Value {
+    let all_keys = pe_codec.SortedMap.new<u8>()
+    for i in 0u64..current.len() {
+        if current.key_at(i) is .Some(k) { let _ = all_keys.insert(k.to_owned(), 1u8) }
+    }
+    for i in 0u64..pinned.len() {
+        if pinned.key_at(i) is .Some(k) { let _ = all_keys.insert(k.to_owned(), 1u8) }
+    }
+    let changed = Vec.new<std.json.Value>()
+    for i in 0u64..all_keys.len() {
+        if all_keys.key_at(i) is .Some(k) {
+            let cv: Option<str> = match current.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+            let pv: Option<str> = match pinned.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+            if cv != pv {
+                let co = JObj.new()
+                co.put("file", jstr(k.to_owned()))
+                co.put("pinned", match pv { .Some(s) => jstr(s), .None => jnull() })
+                co.put("current", match cv { .Some(s) => jstr(s), .None => jnull() })
+                changed.push(co.build())
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("matches", jbool(changed.is_empty()))
+    o.put("changedFiles", jlist(move changed))
+    o.build()
+}
+
+/// Metric streaming summary (`metrics.rs::Statistic` & `Test`).
+@derive(Copy, Eq, Show)
+pub struct MetricPoint {
+    pub frame: u32
+    pub value: f64
+}
+
+@derive(Eq, Show)
+pub struct MetricStat {
+    pub samples: u32
+    pub mean: f64
+    pub first: Option<MetricPoint>
+    pub last: Option<MetricPoint>
+    pub low: Option<MetricPoint>
+    pub high: Option<MetricPoint>
+}
+
+@deterministic
+pub fn MetricStat.new() -> MetricStat {
+    MetricStat { samples: 0u32, mean: 0.0, first: .None, last: .None, low: .None, high: .None }
+}
+
+@deterministic
+pub fn MetricStat.observe(mut s: MetricStat, pt: MetricPoint) {
+    s.samples += 1u32
+    s.mean = s.mean + (pt.value - s.mean) / s.samples.to_f64()
+    if s.first is .None { s.first = .Some(pt) }
+    s.last = .Some(pt)
+    let is_low = match s.low { .Some(p) => p.value > pt.value, .None => true }
+    if is_low { s.low = .Some(pt) }
+    let is_high = match s.high { .Some(p) => p.value < pt.value, .None => true }
+    if is_high { s.high = .Some(pt) }
+}
+
+/// Canonical Edit Decision List (EDL) / Shot Manifest builder.
+@derive(Eq, Show)
+pub struct EdlEntry {
+    pub index: u32
+    pub shot_id: str
+    pub start_frame: u32
+    pub end_frame: u32
+    pub dissolve: u32
+    pub start_tc: str
+    pub end_tc: str
+    pub start_sample: u64
+    pub end_sample: u64
+    pub speed: f64
+}
+
+pub fn build_edl_manifest(seq: Sequence) -> Vec<EdlEntry> {
+    let out = Vec.with_capacity<EdlEntry>(seq.shots.len())
+    for i in 0u64..seq.shots.len() {
+        let s = seq.shots[i]
+        out.push(EdlEntry {
+            index: (i + 1u64).to_u32()
+            shot_id: s.id.clone()
+            start_frame: s.range[0u64]
+            end_frame: s.range[1u64]
+            dissolve: s.dissolve
+            start_tc: timecode(s.range[0u64], seq.fps)
+            end_tc: timecode(s.range[1u64], seq.fps)
+            start_sample: seq.sample(s.range[0u64])
+            end_sample: seq.sample(s.range[1u64])
+            speed: s.speed
+        })
+    }
+    out
+}
+
+/// Deterministic checkpoint stride helper (`plugins/cinema/src/checkpoint.rs::every`).
+@deterministic
+pub fn checkpoint_every(non_empty_flags: [bool]) -> u64 {
+    let every: u64 = 1u64
+    let n = non_empty_flags.len()
+    while every <= 2u64 * n + 1u64 {
+        let any_empty = false
+        let idx = every - 1u64
+        while idx < n {
+            if !non_empty_flags[idx] {
+                any_empty = true
+                break
+            }
+            idx += every
+        }
+        if !any_empty { return every }
+        every *= 2u64
+    }
+    every
+}
+
+/// Inputs for sealing a canonical v2 frame receipt (`plugins/cinema/src/records.rs::signature`).
+@derive(Eq, Show)
+pub struct ReceiptSealInput {
+    pub plan_id: str
+    pub frame: u32
+    pub files_json: str
+    pub schedule_json: str
+    pub sample_json: str
+    pub timecode: str
+}
+
+/// Compute canonical receipt seal matching `plugins/cinema/src/records.rs::signature` (v2).
+pub fn seal_frame_receipt(inp: ReceiptSealInput) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("cinema.receipt.v2:")
+    h.update_str(inp.plan_id)
+    h.update_u32_le(inp.frame)
+    h.update_str(inp.files_json)
+    h.update_str(inp.schedule_json)
+    h.update_str(inp.sample_json)
+    h.update_str(inp.timecode)
+    h.finish_hex()
+}

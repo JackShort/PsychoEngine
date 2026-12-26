@@ -1,0 +1,804 @@
+/// Cosmetic GPU debris packet publisher, `cue`/`retire` commands, exact WGSL-matching
+/// `chip_random`, 48 kHz landing forecast (`landings`), and per-source `FragmentPolicy` lookup.
+///
+/// 1:1 port of `plugins/destruction/src/debris.rs` (`f51dca77f`).
+/// Only compact 128-byte source packets (`DebrisPacket = [[f32; 4]; 8]`) cross into WebGPU.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+pub const DEBRIS_EXPIRED: u32   = 1u32
+pub const DEBRIS_CLEANED: u32   = 2u32
+pub const DEBRIS_NO_SOURCE: u32 = 3u32
+pub const DEBRIS_REDUCED: u32   = 4u32
+pub const DEBRIS_LANES: u64     = 32u64
+
+/// 128-byte impact packet (`8 * vec4f`) consumed by `fragmentPose.wgsl`, `fragmentShade.wgsl`,
+/// and `fragmentDraw.wgsl`.
+@derive(Copy, Eq, Show)
+pub struct DebrisPacket {
+    pub rows: [[f32; 4]; 8]
+}
+
+pub fn DebrisPacket.zero() -> DebrisPacket {
+    DebrisPacket {
+        rows: [
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        ]
+    }
+}
+
+@inline
+@deterministic
+pub fn debris_emits_kind(kind: u32) -> bool {
+    kind == EV_BREAK || kind == EV_DETACH || kind == EV_LAND || kind == EV_BURST || kind == EV_ENTER
+}
+
+pub fn policy_check(policy: Option<FragmentPolicyComponent>) -> Result<(), u32> {
+    let .Some(p) = policy else { return .Ok(()) }
+    let len = p.length.to_u64()
+    if len == 0u64 { return .Ok(()) }
+    if len > MAX_PARTS + MAX_BONDS || p.keys.len() < len || p.styles.len() < len || p.counts.len() < len {
+        return .Err(RANGE)
+    }
+    if p.keys[0u64] == 0u32 { return .Err(MALFORMED) }
+    for i in 1u64..len {
+        if p.keys[i - 1u64] >= p.keys[i] { return .Err(MALFORMED) }
+    }
+    .Ok(())
+}
+
+pub fn policy_find(policy: Option<FragmentPolicyComponent>, source_key: u32) -> Option<(u32, u32)> {
+    let .Some(p) = policy else { return .None }
+    let len = p.length.to_u64()
+    if len == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = p.keys[mid]
+        if v == source_key { return .Some((p.styles[mid], p.counts[mid])) }
+        if v < source_key { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn u32_slices_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn debris_command(mut rt: CollectionRuntime, method: str, args: std.json.Value, tick: u32) -> Reply {
+    let .Some(d_view) = rt.debris else { return Reply.fail(ABSENT) }
+    if d_view.revision == 0u32 { return Reply.fail(ABSENT) }
+    if d_view.revision != arg_u32(args, "revision") { return Reply.fail(STALE) }
+    let n = arg_u32(args, "request")
+    let old = d_view.last_request
+    if n == 0u32 || n < old { return Reply.fail(ID) }
+    let payload = request_signature(method, args)
+    let mid = method_id(method)
+    if n == old {
+        if !u32_slices_eq(d_view.last_payload.view_of(), payload.view_of()) || d_view.last_method != mid {
+            return Reply.fail(ID)
+        }
+        return Reply.ok(d_view.last_affected, d_view.last_tick)
+    }
+    let answer = if method == "cue" {
+        debris_cue(mut rt, args, tick)
+    } else {
+        debris_retire(mut rt, args, tick)
+    }
+    if answer.code == 0u32 {
+        if rt.debris is .Some(d_cur) {
+            let d = d_cur.duplicate()
+            d.last_payload = move payload
+            d.last_method = mid
+            d.last_request = n
+            d.last_tick = answer.tick
+            d.last_affected = answer.count
+            rt.debris = .Some(move d)
+        }
+    }
+    answer
+}
+
+priv fn debris_cue(mut rt: CollectionRuntime, args: std.json.Value, tick: u32) -> Reply {
+    let material = arg_u32(args, "material")
+    let .Some(d) = rt.debris else { return Reply.fail(ABSENT) }
+    if material == 0u32 { return Reply.fail(NO_MATCH) }
+    let has_mat = false
+    for i in 0u64..d.materials.len() {
+        if d.materials[i] == material { has_mat = true; break }
+    }
+    if !has_mat { return Reply.fail(NO_MATCH) }
+    let water = arg_bool(args, "water")
+    push_regular_event(mut rt.history, tick, DestructionEvent {
+        kind: if water { EV_ENTER } else { EV_BURST }
+        part: arg_u32(args, "part")
+        bond: 0u32
+        point: arg_vec3(args, "point")
+        cause: arg_u32(args, "cause")
+        material
+        input: 0.0f32
+        applied: 0.0f32
+    })
+    Reply.ok(1u32, tick)
+}
+
+priv fn debris_retire(mut rt: CollectionRuntime, args: std.json.Value, tick: u32) -> Reply {
+    let material = arg_u32(args, "material")
+    let p = pe_math.Vec3.from_array(arg_vec3(args, "point"))
+    let extent = arg_vec3(args, "extent")
+    let shape = arg_u32(args, "shape")
+    let through = arg_u32(args, "through")
+    let head = rt.history.sequence
+    if through > head || shape > 2u32 { return Reply.fail(RANGE) }
+    if shape_distance(shape, [0.0f32, 0.0f32, 0.0f32], extent) is .Err(c) { return Reply.fail(c) }
+    let .Some(d_cur) = rt.debris else { return Reply.fail(ABSENT) }
+    let d = d_cur.duplicate()
+    let log = HistoryCursor.new(rt.id, rt.history)
+    let count: u32 = 0u32
+    for offset in 0u32..log.rows {
+        let .Some((seq, i)) = log.latest_regular(offset) else { break }
+        if (through != 0u32 && seq > through) || !debris_emits_kind(rt.history.kind[i]) { continue }
+        let rsn = d.reason[i]
+        if d.generation[i] == seq && (rsn == DEBRIS_EXPIRED || rsn == DEBRIS_CLEANED || rsn == DEBRIS_NO_SOURCE) {
+            continue
+        }
+        if material != 0u32 && rt.history.material[i] != material { continue }
+        let diff = pe_math.Vec3.from_array(rt.history.point[i]).sub(p).to_array()
+        if shape_distance(shape, diff, extent) is .Ok(x) && x <= 1.0f32 {
+            if d.generation[i] != seq || d.admitted[i] != 0u32 || d.reason[i] != DEBRIS_CLEANED {
+                d.generation[i] = seq
+                d.admitted[i] = 0u32
+                d.reason[i] = DEBRIS_CLEANED
+                d.last_change[i] = tick
+            }
+            count += 1u32
+        }
+    }
+    rt.debris = .Some(move d)
+    if count == 0u32 { return Reply.fail(NO_MATCH) }
+    Reply.ok(count, tick)
+}
+
+/// Constructs an exact 128-byte GPU `DebrisPacket` (`8 * vec4f`) matching `debris.rs::make_packet`.
+@deterministic
+pub fn make_debris_packet(
+    target_id: str,
+    source: u32,
+    stamp: u32,
+    point: [f32; 3],
+    appearance: [f32; 4],
+    finish: [f32; 4],
+    launch: [f32; 4],
+    physics: [f32; 4],
+    control: [f32; 4],
+    floor: f32,
+    requested: u32,
+    cap: u32,
+    cues: u32,
+    drift: [f32; 3],
+    water_entry: bool,
+    lease: f32,
+) -> DebrisPacket {
+    let salt = event_id(target_id, source)
+    let z = if drift[1u64] == 0.0f32 { -8192.0f32 } else { drift[2u64] }
+    let r0: [f32; 4] = [point[0u64], point[1u64], point[2u64], (stamp & 65_535u32).to_f32()]
+    let r1 = appearance
+    let r2 = launch
+    let r3 = physics
+    let r4 = control
+    let r5: [f32; 4] = [floor, (salt & 0x00ff_ffffu32).to_f32(), requested.to_f32(), cap.to_f32()]
+    let r6: [f32; 4] = [cues.to_f32(), drift[0u64], z, (salt >> 24u32).to_f32()]
+    let r7 = finish
+    if water_entry {
+        r1 = [0.62f32, 0.82f32, 0.88f32, 3.0f32]
+        r2 = [0.0f32, 2.05f32, 0.0f32, 1.65f32]
+        r3 = [pe_math.f32_min(physics[0u64], 0.033f32), 7.0f32, 9.81f32, 0.0f32]
+        r4 = [5.0f32, 0.02f32, lease, 1.0f32]
+        r5[0u64] = point[1u64]
+        r6[0u64] = -1.0f32
+        r7 = [0.12f32, 0.0f32, 0.73f32, 0.03f32]
+    }
+    DebrisPacket { rows: [r0, r1, r2, r3, r4, r5, r6, r7] }
+}
+
+/// Optional ambient wind input (for `AtmosphereField` coupling without circular deps).
+@derive(Copy, Eq, Show)
+pub struct WindSampleOverride {
+    pub active: bool
+    pub wind: [f32; 3]
+}
+
+pub fn WindSampleOverride.none() -> WindSampleOverride {
+    WindSampleOverride { active: false, wind: [0.0f32, 0.0f32, 0.0f32] }
+}
+
+priv fn collect_collection_debris_mut(
+    mut rt: CollectionRuntime,
+    tick: u32,
+    allowed: u64,
+    mut out: Vec<DebrisPacket>,
+    atmo: WindSampleOverride,
+    couple_atmosphere: bool,
+) -> Result<u64, u32> {
+    let .Some(d_view) = rt.debris else { return .Ok(0u64) }
+    if d_view.revision == 0u32 { return .Ok(0u64) }
+    let physics = d_view.physics
+    let control = d_view.cleanup
+    if physics[0u64] <= 0.0f32 || physics[2u64] <= 0.0f32
+        || physics[3u64] < 0.0f32 || physics[3u64] > 1.0f32
+        || control[0u64] < 0.0f32 || control[1u64] < 0.0f32
+        || control[2u64] <= 0.0f32 || control[2u64] > 60.0f32
+    {
+        return .Err(RANGE)
+    }
+    if policy_check(rt.fragment_policy) is .Err(c) { return .Err(c) }
+    let head = rt.history.sequence
+    if head == 0u32 { return .Ok(0u64) }
+
+    let d = d_view.duplicate()
+    let log = HistoryCursor.new(rt.id, rt.history)
+    let wind = d.wind
+    let wind_vector = if d.air_tick != 0u32 && d.air_tick.to_u64() + 1u64 == tick.to_u64() {
+        [d.air[0u64] * wind, 1.0f32, d.air[2u64] * wind]
+    } else if couple_atmosphere && atmo.active {
+        [atmo.wind[0u64] * wind, 1.0f32, atmo.wind[2u64] * wind]
+    } else {
+        [wind, 0.0f32, 0.0f32]
+    }
+
+    let water = d.splash
+    let budget = d.capacity
+    let launch = d.launch
+    let floor = d.floor
+    let cues = d.cues
+    let live: u32 = 0u32
+    let assigned: u32 = 0u32
+    let dropped: u32 = 0u32
+    let expired: u32 = 0u32
+    let cleaned: u32 = 0u32
+    let evicted: u32 = 0u32
+    let written: u64 = 0u64
+
+    for offset in 0u32..log.rows {
+        let .Some((source, i)) = log.latest_regular(offset) else { break }
+        let stamp = rt.history.tick[i]
+        let kind = rt.history.kind[i]
+        if stamp > tick || !debris_emits_kind(kind) { continue }
+        let previous = d.generation[i] == source
+        if !previous { d.drift[i] = wind_vector }
+        let water_entry = water && kind == EV_ENTER
+        if previous && d.reason[i] == DEBRIS_CLEANED {
+            cleaned += 1u32
+            continue
+        }
+        let lease = if water_entry { pe_math.f32_min(control[2u64], 0.55f32) } else { control[2u64] }
+        if (tick - stamp).to_f32() > lease * 60.0f32 + 1.0f32 || (previous && d.reason[i] == DEBRIS_EXPIRED) {
+            if !previous || d.admitted[i] != 0u32 || d.reason[i] != DEBRIS_EXPIRED {
+                d.generation[i] = source
+                d.admitted[i] = 0u32
+                d.reason[i] = DEBRIS_EXPIRED
+                d.last_change[i] = tick
+            }
+            expired += 1u32
+            continue
+        }
+        let mat = rt.history.material[i]
+        let m_idx: Option<u64> = .None
+        for mi in 0u64..d.materials.len() {
+            if d.materials[mi] == mat && d.materials[mi] != 0u32 { m_idx = .Some(mi); break }
+        }
+        let .Some(index) = m_idx else { continue }
+        let appearance = d.styles[index]
+        let requested = d.counts[index]
+        let rule_key = if rt.history.bond[i] != 0u32 { rt.history.bond[i] } else { rt.history.part[i] }
+        if policy_find(rt.fragment_policy, rule_key) is .Some((style, n)) {
+            appearance[3u64] = style.to_f32()
+            requested = n
+        }
+        if requested == 0u32 { continue }
+        if written == allowed || (previous && d.reason[i] == DEBRIS_NO_SOURCE) {
+            if !previous || d.admitted[i] != 0u32 || d.reason[i] != DEBRIS_NO_SOURCE {
+                d.generation[i] = source
+                d.admitted[i] = 0u32
+                d.reason[i] = DEBRIS_NO_SOURCE
+                d.last_change[i] = tick
+            }
+            evicted += 1u32
+            dropped += requested
+            continue
+        }
+        let upper = if previous { d.admitted[i] } else { 32u32 }
+        let cap0 = if requested < upper { requested } else { upper }
+        let cap1 = if cap0 < budget { cap0 } else { budget }
+        let cap = if cap1 < 32u32 { cap1 } else { 32u32 }
+        let reason = if cap < requested { DEBRIS_REDUCED } else { 0u32 }
+        if !previous || d.admitted[i] != cap || d.reason[i] != reason {
+            d.generation[i] = source
+            d.admitted[i] = cap
+            d.reason[i] = reason
+            d.last_change[i] = tick
+        }
+        budget -= cap
+        if cap > 0u32 { live += 1u32 }
+        assigned += cap
+        dropped += requested - cap
+        out.push(make_debris_packet(
+            rt.id, source, stamp, rt.history.point[i], appearance, d.finish[index],
+            launch, physics, control, floor, requested, cap, cues, d.drift[i], water_entry, lease,
+        ))
+        written += 1u64
+    }
+
+    d.sources = live
+    d.allocated = assigned
+    d.dropped = dropped
+    d.expired = expired
+    d.cleaned = cleaned
+    d.evicted = evicted
+    d.through = log.seq
+    d.regular = log.regular
+    d.lost = log.lost
+    d.extra_from = log.begin
+    d.extra_to = log.end
+    rt.debris = .Some(move d)
+    .Ok(written)
+}
+
+/// Summary of one breakable event ready for cosmetic GPU debris packet emission.
+pub struct WreckDebrisSource {
+    pub target: str
+    pub sequence: u32
+    pub tick: u32
+    pub kind_code: u8 // 0=Hit, 1=Loose, 2=Crumble, 3=Land, 4=Collapse
+    pub point: [f32; 3]
+    pub size: f32
+    pub speed: f32
+    pub floor: f32
+    pub color: [f32; 3]
+    pub dir: [f32; 3]
+    pub water: bool
+    pub matter_count: u16
+    pub matter_style: u8
+    pub matter_color: [f32; 3]
+    pub matter_finish: [f32; 4]
+    pub matter_brittleness: f32
+    pub matter_restitution: f32
+}
+
+pub fn append_wreck_debris_packets(
+    sources: [WreckDebrisSource],
+    tick: u32,
+    cap: u64,
+    max_fragments: u32,
+    default_wind: f32,
+    atmo: WindSampleOverride,
+    couple_atmosphere: bool,
+    mut out: Vec<DebrisPacket>,
+) {
+    if out.len() >= cap || max_fragments == 0u32 { return }
+    let remaining_chips = max_fragments
+    for si in 0u64..sources.len() {
+        if out.len() >= cap || remaining_chips == 0u32 { break }
+        let row = sources[si]
+        if row.tick > tick || row.kind_code == 4u8 { continue }
+        let lifetime = if row.water { 0.55f32 } else { 3.4f32 }
+        if (tick - row.tick).to_f32() > lifetime * 60.0f32 + 1.0f32 { continue }
+        let base_count = if row.matter_count < 1u16 { 1u32 } else { row.matter_count.to_u32() }
+        let scale = match row.kind_code {
+            2u8 => 1.5f32
+            3u8 => 1.0f32
+            1u8 => 0.75f32
+            0u8 => 0.5f32
+            _ => 0.0f32
+        }
+        let req_f = std.f32.floor(base_count.to_f32() * scale + 0.5f32)
+        let req_raw = if req_f < 1.0f32 { 1u32 } else if req_f > 32.0f32 { 32u32 } else { req_f.to_u32() }
+        let adm0 = if req_raw < remaining_chips { req_raw } else { remaining_chips }
+        let admitted = if adm0 < 32u32 { adm0 } else { 32u32 }
+        if admitted == 0u32 { continue }
+        remaining_chips -= admitted
+
+        let rgb = if row.color[0u64] != 0.0f32 || row.color[1u64] != 0.0f32 || row.color[2u64] != 0.0f32 {
+            row.color
+        } else {
+            row.matter_color
+        }
+        let appearance: [f32; 4] = [rgb[0u64], rgb[1u64], rgb[2u64], row.matter_style.to_f32()]
+        let boost = pe_math.f32_clamp(row.speed, 0.5f32, 16.0f32) * 0.35f32
+        let launch: [f32; 4] = [
+            row.dir[0u64] * boost,
+            pe_math.f32_max(row.dir[1u64] * boost, 1.8f32) + 0.6f32,
+            row.dir[2u64] * boost,
+            pe_math.f32_min(1.6f32 + pe_math.f32_clamp(row.size, 0.1f32, 3.0f32) * 0.9f32 + row.speed * 0.12f32, 12.0f32),
+        ]
+        let chip_radius = pe_math.f32_clamp(0.045f32 + pe_math.f32_clamp(row.size, 0.1f32, 4.0f32) * 0.025f32, 0.035f32, 0.18f32)
+        let physics: [f32; 4] = [
+            chip_radius,
+            9.5f32 + row.matter_brittleness * 6.0f32,
+            9.81f32,
+            pe_math.f32_clamp(row.matter_restitution, 0.05f32, 0.65f32),
+        ]
+        let cleanup: [f32; 4] = [4.6f32, 0.4f32, lifetime, 1.0f32]
+        let drift: [f32; 3] = if couple_atmosphere && atmo.active {
+            [atmo.wind[0u64] * default_wind, 1.0f32, atmo.wind[2u64] * default_wind]
+        } else {
+            [default_wind, 0.0f32, 0.0f32]
+        }
+        out.push(make_debris_packet(
+            row.target, row.sequence, row.tick, row.point, appearance, row.matter_finish,
+            launch, physics, cleanup, row.floor, req_raw, admitted, 2u32, drift, row.water, lifetime,
+        ))
+    }
+}
+
+pub fn publish_debris(
+    mut collections: pe_codec.SortedMap<CollectionRuntime>,
+    wreck_sources: [WreckDebrisSource],
+    tick: u32,
+    max_packets: u64,
+    max_fragments: u32,
+    default_wind: f32,
+    atmo: WindSampleOverride,
+    couple_atmosphere: bool,
+) -> Result<Vec<DebrisPacket>, u32> {
+    let cap = if max_packets < MAX_DEBRIS_PACKETS { max_packets } else { MAX_DEBRIS_PACKETS }
+    if cap == 0u64 { return .Ok(Vec.new<DebrisPacket>()) }
+    let active_ids = Vec.new<str>()
+    let keys = collections.keys_cloned()
+    for i in 0u64..keys.len() {
+        if collections.get_view(keys[i]) is .Some(rt) && rt.has_debris() {
+            active_ids.push(keys[i].clone())
+        }
+    }
+    let count = active_ids.len()
+    let init_cap = if cap < DEFAULT_DEBRIS_PACKETS { cap } else { DEFAULT_DEBRIS_PACKETS }
+    let packets = Vec.with_capacity<DebrisPacket>(init_cap)
+    for k in 0u64..count {
+        let remaining = if cap > packets.len() { cap - packets.len() } else { 0u64 }
+        if remaining == 0u64 { break }
+        let share = remaining / (count - k)
+        let allowed0 = if share < 1u64 { 1u64 } else { share }
+        let allowed = if allowed0 < remaining { allowed0 } else { remaining }
+        let id = active_ids[k].clone()
+        if collections.remove(id) is .Some(rt) {
+            let res = collect_collection_debris_mut(mut rt, tick, allowed, mut packets, atmo, couple_atmosphere)
+            let _ = collections.insert(id, move rt)
+            if res is .Err(code) { return .Err(code) }
+        }
+    }
+    append_wreck_debris_packets(wreck_sources, tick, cap, max_fragments, default_wind, atmo, couple_atmosphere, mut packets)
+    .Ok(move packets)
+}
+
+pub fn rebuild_debris_packets(
+    collections: pe_codec.SortedMap<CollectionRuntime>,
+    wreck_sources: [WreckDebrisSource],
+    tick: u32,
+    max_packets: u64,
+    max_fragments: u32,
+    default_wind: f32,
+) -> Vec<DebrisPacket> {
+    let cap = if max_packets < MAX_DEBRIS_PACKETS { max_packets } else { MAX_DEBRIS_PACKETS }
+    if cap == 0u64 { return Vec.new<DebrisPacket>() }
+    let active_ids = Vec.new<str>()
+    let keys = collections.keys_cloned()
+    for i in 0u64..keys.len() {
+        if collections.get_view(keys[i]) is .Some(rt) && rt.has_debris() {
+            active_ids.push(keys[i].clone())
+        }
+    }
+    let count = active_ids.len()
+    let init_cap = if cap < DEFAULT_DEBRIS_PACKETS { cap } else { DEFAULT_DEBRIS_PACKETS }
+    let packets = Vec.with_capacity<DebrisPacket>(init_cap)
+    for k in 0u64..count {
+        let remaining = if cap > packets.len() { cap - packets.len() } else { 0u64 }
+        if remaining == 0u64 { break }
+        let share = remaining / (count - k)
+        let allowed0 = if share < 1u64 { 1u64 } else { share }
+        let allowed = if allowed0 < remaining { allowed0 } else { remaining }
+        let .Some(rt) = collections.get_view(active_ids[k]) else { continue }
+        let .Some(d) = rt.debris else { continue }
+        if rt.history.sequence == 0u32 { continue }
+        let log = HistoryCursor.new(rt.id, rt.history)
+        let ruled = policy_check(rt.fragment_policy) is .Ok(_)
+        let written: u64 = 0u64
+        for offset in 0u32..log.rows {
+            if written >= allowed { break }
+            let .Some((source, i)) = log.latest_regular(offset) else { break }
+            if i >= rt.history.kind.len() || i >= d.generation.len() { continue }
+            let stamp = rt.history.tick[i]
+            let kind = rt.history.kind[i]
+            if stamp > tick || !debris_emits_kind(kind) { continue }
+            let rsn = d.reason[i]
+            if d.generation[i] != source || rsn == DEBRIS_EXPIRED || rsn == DEBRIS_CLEANED || rsn == DEBRIS_NO_SOURCE {
+                continue
+            }
+            let mat = rt.history.material[i]
+            let m_idx: Option<u64> = .None
+            for mi in 0u64..d.materials.len() {
+                if d.materials[mi] == mat && d.materials[mi] != 0u32 { m_idx = .Some(mi); break }
+            }
+            let .Some(index) = m_idx else { continue }
+            let appearance = d.styles[index]
+            let requested = d.counts[index]
+            let rule_key = if rt.history.bond[i] != 0u32 { rt.history.bond[i] } else { rt.history.part[i] }
+            if ruled {
+                if policy_find(rt.fragment_policy, rule_key) is .Some((style, n)) {
+                    appearance[3u64] = style.to_f32()
+                    requested = n
+                }
+            }
+            if requested == 0u32 { continue }
+            let water_entry = d.splash && kind == EV_ENTER
+            let lease = if water_entry { pe_math.f32_min(d.cleanup[2u64], 0.55f32) } else { d.cleanup[2u64] }
+            packets.push(make_debris_packet(
+                rt.id, source, stamp, rt.history.point[i], appearance, d.finish[index],
+                d.launch, d.physics, d.cleanup, d.floor, requested, d.admitted[i], d.cues,
+                d.drift[i], water_entry, lease,
+            ))
+            written += 1u64
+        }
+    }
+    append_wreck_debris_packets(wreck_sources, tick, cap, max_fragments, default_wind, WindSampleOverride.none(), false, mut packets)
+    packets
+}
+
+pub fn query_bursts_json(rt_opt: Option<view CollectionRuntime>) -> std.json.Value {
+    if rt_opt is .Some(rt) {
+        if rt.debris is .Some(d) && d.revision != 0u32 {
+            let head = rt.history.sequence
+            let o = JObj.new()
+            o.put("available", jbool(true))
+            o.put("sequence", ju32(head))
+            o.put("oldest", ju32(if head == 0u32 { 0u32 } else { rt.history.lost + 1u32 }))
+            o.put("sources", ju32(d.sources))
+            o.put("allocated", ju32(d.allocated))
+            o.put("dropped", ju32(d.dropped))
+            o.put("expired", ju32(d.expired))
+            o.put("cleaned", ju32(d.cleaned))
+            o.put("evicted", ju32(d.evicted))
+            o.put("through", ju32(d.through))
+            return o.build()
+        }
+    }
+    let o = JObj.new()
+    o.put("available", jbool(false))
+    o.put("sequence", ju32(0u32))
+    o.put("oldest", ju32(0u32))
+    o.put("sources", ju32(0u32))
+    o.put("allocated", ju32(0u32))
+    o.put("dropped", ju32(0u32))
+    o.put("expired", ju32(0u32))
+    o.put("cleaned", ju32(0u32))
+    o.put("evicted", ju32(0u32))
+    o.put("through", ju32(0u32))
+    o.build()
+}
+
+pub fn query_emission_json(rt_opt: Option<view CollectionRuntime>, args: std.json.Value) -> std.json.Value {
+    let material = arg_u32(args, "material")
+    let bond = arg_u32(args, "bond")
+    let source = if bond != 0u32 { bond } else { arg_u32(args, "part") }
+    let tint = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let finish = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let count: u32 = 0u32
+    let ready = false
+    let special = false
+
+    if rt_opt is .Some(rt) {
+        if rt.debris is .Some(d) && d.revision != 0u32 {
+            if policy_check(rt.fragment_policy) is .Ok(_) {
+                let m_idx: Option<u64> = .None
+                for mi in 0u64..d.materials.len() {
+                    if d.materials[mi] != 0u32 && d.materials[mi] == material { m_idx = .Some(mi); break }
+                }
+                if m_idx is .Some(i) {
+                    if i < d.styles.len() { tint = d.styles[i] }
+                    if i < d.finish.len() { finish = d.finish[i] }
+                    if i < d.counts.len() { count = d.counts[i] }
+                    ready = true
+                    if policy_find(rt.fragment_policy, source) is .Some((style, n)) {
+                        special = true
+                        tint[3u64] = style.to_f32()
+                        count = n
+                    }
+                }
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("available", jbool(ready))
+    o.put("source", ju32(source))
+    o.put("specific", jbool(special))
+    o.put("count", ju32(count))
+    o.put("style", ju32(tint[3u64].to_u32()))
+    o.put("color", jvec3([tint[0u64], tint[1u64], tint[2u64]]))
+    o.put("finish", jvec4(finish))
+    o.build()
+}
+
+/// Bit-exact 24-bit PRNG matching `chip_random` in `shaders/fragmentPose.wgsl` and `debris.rs`.
+@inline
+@deterministic
+@overflow(wrap)
+pub fn chip_random(seed: u32, offset: u32) -> f32 {
+    let bits: u32 = seed + offset + 0x9e3779b9u32
+    bits = (bits ^ (bits >> 16u32)) * 0x85ebca6bu32
+    bits = (bits ^ (bits >> 13u32)) * 0xc2b2ae35u32
+    ((bits ^ (bits >> 16u32)) >> 8u32).to_f32() * (1.0f32 / 16_777_216.0f32)
+}
+
+/// Forecasted landing cue for one cosmetic chip lane.
+@derive(Copy, Eq, Show)
+pub struct ChipLandingForecast {
+    pub active: bool
+    pub point: [f32; 3]
+    pub offset_samples: u32
+}
+
+/// Predicts first floor crossing for one cosmetic chip lane (matches `debris.rs::landings` & `fragmentPose.wgsl`).
+@deterministic
+@overflow(wrap)
+pub fn forecast_chip_lane(
+    source: u32,
+    lane: u32,
+    origin: [f32; 3],
+    launch: [f32; 4],
+    physics: [f32; 4],
+    control: [f32; 4],
+    floor: f32,
+    wind_x: f32,
+    wind_z: f32,
+) -> ChipLandingForecast {
+    let seed: u32 = source + lane * 1447u32
+    let size = physics[0u64] * (0.54f32 + 0.65f32 * chip_random(seed, 5u32))
+    let life = control[2u64] * (0.77f32 + 0.23f32 * chip_random(seed, 26u32))
+    let jx = chip_random(seed, 11u32) * 2.0f32 - 1.0f32
+    let jy = chip_random(seed, 7u32) * 2.0f32 - 1.0f32
+    let jz = chip_random(seed, 2u32) * 2.0f32 - 1.0f32
+    let vx = launch[0u64] + jx * launch[3u64]
+    let vy = launch[1u64] + jy * launch[3u64]
+    let vz = launch[2u64] + jz * launch[3u64]
+    let y = floor + 0.34f32 * size
+    let ground = pe_math.f32_max(origin[1u64] - y, 0.0f32)
+    let g = pe_math.f32_max(physics[2u64], 0.01f32)
+    let speed = sqrt_f32_safe(pe_math.f32_max(vy * vy + 2.0f32 * g * ground, 0.00001f32))
+    let t = pe_math.f32_max((speed + vy) / g, 0.0f32)
+    if t >= life {
+        return ChipLandingForecast { active: false, point: [0.0f32, 0.0f32, 0.0f32], offset_samples: 0u32 }
+    }
+    let pt: [f32; 3] = [
+        origin[0u64] + vx * t + 0.5f32 * wind_x * t * t,
+        y,
+        origin[2u64] + vz * t + 0.5f32 * wind_z * t * t,
+    ]
+    let samples = (t * 48_000.0f32 + 0.5f32).to_u32()
+    ChipLandingForecast { active: true, point: pt, offset_samples: samples }
+}
+
+/// Parallel deterministic batch ballistic forecast over all chip lanes of `packets` via Venom `SimPool`.
+@deterministic
+pub fn batch_forecast_packets(packets: [DebrisPacket], fallback_wind_x: f32) -> Vec<ChipLandingForecast> {
+    let total = packets.len() * DEBRIS_LANES
+    let out = Vec.filled<ChipLandingForecast>(
+        total,
+        ChipLandingForecast { active: false, point: [0.0f32, 0.0f32, 0.0f32], offset_samples: 0u32 },
+    )
+    if total == 0u64 { return out }
+    let chunk: u64 = DEBRIS_LANES
+    if packets.len() >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = out.items.slice_mut(0u64, total)
+        std.sync.SimPool.par_chunks_mut<ChipLandingForecast>(mut sl, chunk, |pkt_idx, mut dst| {
+            let p = packets[pkt_idx]
+            let r0 = p.rows[0u64]; let r2 = p.rows[2u64]; let r3 = p.rows[3u64]
+            let r4 = p.rows[4u64]; let r5 = p.rows[5u64]; let r6 = p.rows[6u64]
+            let source = r5[1u64].to_u32() | (r6[3u64].to_u32() << 24u32)
+            let cap = r5[3u64].to_u32()
+            let wx = if r6[2u64] < -8000.0f32 { fallback_wind_x * r6[1u64] } else { r6[1u64] }
+            let wz = if r6[2u64] < -8000.0f32 { 0.0f32 } else { r6[2u64] }
+            for lane in 0u64..dst.len() {
+                if lane.to_u32() < cap {
+                    dst[lane] = forecast_chip_lane(source, lane.to_u32(), [r0[0u64], r0[1u64], r0[2u64]], r2, r3, r4, r5[0u64], wx, wz)
+                }
+            }
+        })
+    } else {
+        for pkt_idx in 0u64..packets.len() {
+            let p = packets[pkt_idx]
+            let r0 = p.rows[0u64]; let r2 = p.rows[2u64]; let r3 = p.rows[3u64]
+            let r4 = p.rows[4u64]; let r5 = p.rows[5u64]; let r6 = p.rows[6u64]
+            let source = r5[1u64].to_u32() | (r6[3u64].to_u32() << 24u32)
+            let cap = r5[3u64].to_u32()
+            let wx = if r6[2u64] < -8000.0f32 { fallback_wind_x * r6[1u64] } else { r6[1u64] }
+            let wz = if r6[2u64] < -8000.0f32 { 0.0f32 } else { r6[2u64] }
+            for lane in 0u64..DEBRIS_LANES {
+                if lane.to_u32() < cap {
+                    out[pkt_idx * DEBRIS_LANES + lane] = forecast_chip_lane(source, lane.to_u32(), [r0[0u64], r0[1u64], r0[2u64]], r2, r3, r4, r5[0u64], wx, wz)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn query_landings_json(rt_opt: Option<view CollectionRuntime>, args: std.json.Value) -> std.json.Value {
+    let seq = arg_u32(args, "sequence")
+    let wind = arg_f32(args, "wind")
+    let pts = Vec.filled<[f32; 3]>(DEBRIS_LANES, [0.0f32, 0.0f32, 0.0f32])
+    let times = Vec.filled<u32>(DEBRIS_LANES, 0u32)
+    let ok = false
+    let source: u32 = 0u32
+    let stamp: u32 = 0u32
+    let ev = DestructionEvent.default()
+    let cap: u32 = 0u32
+    let reason: u32 = 0u32
+    let last_change: u32 = 0u32
+    let drift: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let splash = false
+    let lanes: u32 = 0u32
+    let count: u32 = 0u32
+
+    if rt_opt is .Some(rt) {
+        if rt.debris is .Some(d) {
+            if cursor_emitter(rt.id, rt.history, rt.contact_tail, seq) is .Some((tk, src, idx, e)) {
+                let gen_i = if idx < d.generation.len() { d.generation[idx] } else { 0u32 }
+                if gen_i == seq {
+                    ok = true
+                    stamp = tk
+                    source = src
+                    ev = e
+                    let adm = if idx < d.admitted.len() { d.admitted[idx] } else { 0u32 }
+                    cap = if adm < 32u32 { adm } else { 32u32 }
+                    reason = if idx < d.reason.len() { d.reason[idx] } else { 0u32 }
+                    last_change = if idx < d.last_change.len() { d.last_change[idx] } else { 0u32 }
+                    drift = if idx < d.drift.len() { d.drift[idx] } else { [0.0f32, 0.0f32, 0.0f32] }
+                    splash = e.kind == EV_ENTER && d.splash
+                    let x = if drift[1u64] == 0.0f32 { wind * drift[0u64] } else { drift[0u64] }
+                    let cues = if splash { 0u32 } else { d.cues }
+                    let lim = if cap < cues { cap } else { cues }
+                    for lane in 0u32..lim {
+                        let fc = forecast_chip_lane(source, lane, e.point, d.launch, d.physics, d.cleanup, d.floor, x, drift[2u64])
+                        if fc.active {
+                            lanes = lanes | (1u32 << lane)
+                            pts[lane.to_u64()] = fc.point
+                            times[lane.to_u64()] = fc.offset_samples
+                            count += 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pts_json = Vec.with_capacity<std.json.Value>(DEBRIS_LANES)
+    for i in 0u64..DEBRIS_LANES { pts_json.push(jvec3(pts[i])) }
+    let o = JObj.new()
+    o.put("available", jbool(ok))
+    o.put("cosmetic", jbool(true))
+    o.put("source", ju32(source))
+    o.put("tick", ju32(stamp))
+    o.put("part", ju32(ev.part))
+    o.put("material", ju32(ev.material))
+    o.put("cause", ju32(ev.cause))
+    o.put("admitted", ju32(cap))
+    o.put("reason", ju32(reason))
+    o.put("lastChange", ju32(last_change))
+    o.put("drift", jvec3(drift))
+    o.put("splash", jbool(splash))
+    o.put("count", ju32(count))
+    o.put("lanes", ju32(lanes))
+    o.put("offsetSamples", ju32_list(times.view_of()))
+    o.put("points", jlist(move pts_json))
+    o.build()
+}

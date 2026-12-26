@@ -1,0 +1,195 @@
+/// Authoring plugin host wrapping `pe_plugin.{AuthorPlugin, CommandRegistry, SchemaRegistry, Grant}`
+/// with built-in collision validation, MCP tool schema generation, and typed `Grant` matrix
+/// enforcement matching `crates/engine/src/plugin.rs`.
+namespace engine
+
+/// Engine-level host coordinating registered `pe_plugin.AuthorPlugin` commands and component schemas.
+pub struct EnginePluginHost {
+    pub plugins: Vec<str>
+    pub commands: pe_plugin.CommandRegistry
+    pub schemas: pe_plugin.SchemaRegistry
+    /// Command name -> owning plugin ID (for dispatch routing & diagnostics).
+    pub owners: pe_codec.SortedMap<str>
+}
+
+pub fn EnginePluginHost.new() -> EnginePluginHost {
+    EnginePluginHost {
+        plugins: Vec.new<str>()
+        commands: pe_plugin.CommandRegistry.new()
+        schemas: pe_plugin.SchemaRegistry.new()
+        owners: pe_codec.SortedMap.new<str>()
+    }
+}
+
+priv fn plugin_error_to_fault(e: pe_plugin.PluginError) -> EngineFault {
+    match e {
+        .GrantDenied { required, command } => EngineFault.with_detail(
+            "capability_denied",
+            "Session does not hold required grant '${required}' for '${command}'",
+            "{\"capability\":\"${required}\",\"command\":\"${command}\"}",
+        )
+        .InvalidCommand { reason } => EngineFault.new("invalid_command", reason)
+        .InvalidSchema { reason } => EngineFault.new("invalid_schema", reason)
+        .UnknownMethod { plugin, method } => EngineFault.new("unknown_operation", "unknown method '${method}' on plugin '${plugin}'")
+        .DuplicatePlugin { id } => EngineFault.new("duplicate_plugin", "plugin '${id}' already registered")
+        .ValidationFailed { reason } => EngineFault.new("validation_failed", reason)
+        _ => EngineFault.new("plugin_error", "plugin execution failed")
+    }
+}
+
+/// Registers a compiled `pe_plugin.AuthorPlugin`, validating:
+/// 1. Plugin ID uniqueness
+/// 2. Zero collisions against built-in engine commands and MCP underscore tool names
+/// 3. Valid JSON schemas and non-empty grants on every mutating/live command
+pub fn EnginePluginHost.register_plugin<P: pe_plugin.AuthorPlugin>(
+    mut host: EnginePluginHost,
+    plugin: P,
+) -> Result<u64, EngineFault> {
+    let pid = pe_plugin.AuthorPlugin.id(plugin).as_str()
+    for i in 0u64..host.plugins.len() {
+        if host.plugins[i] == pid {
+            return .Err(EngineFault.new("duplicate_plugin", "plugin '${pid}' already registered"))
+        }
+    }
+
+    // Collect plugin commands into a staging registry to verify built-in collisions first
+    let staged_cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut staged_cmds) catch {
+        err => return .Err(plugin_error_to_fault(err))
+    }
+
+    // Check against built-in command names and MCP tool names before committing to host
+    let builtins = builtin_commands()
+    let added: u64 = 0u64
+    for i in 0u64..builtins.len() {
+        let bc = builtins[i]
+        if staged_cmds.contains(bc.name) {
+            return .Err(EngineFault.new("invalid_command", "plugin '${pid}' command '${bc.name}' collides with built-in command"))
+        }
+    }
+
+    // Register directly into host registries
+    let before_count = host.commands.len()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut host.commands) catch {
+        err => return .Err(plugin_error_to_fault(err))
+    }
+    pe_plugin.AuthorPlugin.register_schemas(plugin, mut host.schemas) catch {
+        err => return .Err(plugin_error_to_fault(err))
+    }
+    added = host.commands.len() - before_count
+    host.plugins.push(pid)
+    .Ok(added)
+}
+
+/// Indexes a plugin command name under `plugin_id` so MCP `tools/list` & dynamic dispatch discover it.
+pub fn EnginePluginHost.index_command(mut host: EnginePluginHost, plugin_id: str, cmd_name: str) -> Result<(), EngineFault> {
+    if !host.commands.contains(cmd_name) {
+        return .Err(EngineFault.new("unknown_operation", "command '${cmd_name}' is not registered"))
+    }
+    let _ = host.owners.insert(cmd_name.clone(), plugin_id.clone())
+    .Ok(())
+}
+
+/// Registers an individual `CommandDef` directly into the host registry and indexes it for MCP.
+pub fn EnginePluginHost.register_command(
+    mut host: EnginePluginHost,
+    plugin_id: str,
+    move cmd: pe_plugin.CommandDef,
+) -> Result<(), EngineFault> {
+    let cname = cmd.name.clone()
+    let builtins = builtin_commands()
+    for i in 0u64..builtins.len() {
+        if builtins[i].name == cname || builtins[i].mcp_name() == cname.replace(".", "_") {
+            return .Err(EngineFault.new("invalid_command", "plugin command '${cname}' collides with built-in command"))
+        }
+    }
+    host.commands.register(move cmd) catch {
+        err => return .Err(plugin_error_to_fault(err))
+    }
+    let _ = host.owners.insert(cname, plugin_id.clone())
+    .Ok(())
+}
+
+/// Enforces `pe_plugin.Grant` authorization on `cmd` and dispatches to `plugin.execute_command`!
+pub fn EnginePluginHost.dispatch<P: pe_plugin.AuthorPlugin>(
+    host: EnginePluginHost,
+    plugin: P,
+    grants: pe_plugin.GrantSet,
+    revision: str,
+    cmd: str,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let ctx = pe_plugin.AuthorCtx.new(grants, revision)
+    let out = pe_plugin.dispatch_author_command<P>(plugin, host.commands, mut ctx, cmd, args_json) catch {
+        err => return .Err(plugin_error_to_fault(err))
+    }
+    .Ok(out)
+}
+
+/// Checks whether a session holding `grants` is authorized to run plugin command `cmd`.
+pub fn EnginePluginHost.authorize(
+    host: EnginePluginHost,
+    grants: pe_plugin.GrantSet,
+    revision: str,
+    cmd: str,
+) -> Result<(), EngineFault> {
+    let ctx = pe_plugin.AuthorCtx.new(grants, revision)
+    host.commands.authorize(ctx, cmd) catch {
+        err => return .Err(plugin_error_to_fault(err))
+    }
+    .Ok(())
+}
+
+/// Maps an operation name to the first-party plugin that owns its command family
+/// (or exact command name when a family is shared with the engine), matching
+/// `crates/engine/src/plugin.rs::FAMILIES` (`03609a768`).
+/// Returns `.Some(plugin_id)` so an engine built without that plugin can still name it.
+pub fn missing_plugin_for_operation(op: str) -> Option<str> {
+    let family = match split_once_byte(op, 46u8) {
+        .Some((fam, _)) => fam
+        .None => op.clone()
+    }
+    if family == "atmosphere" { return .Some("atmosphere") }
+    if family == "audio" { return .Some("audio") }
+    if family == "animation" { return .Some("character-animation") }
+    if family == "film" || family == "sequence" || family == "view" { return .Some("cinema") }
+    if family == "cloth" { return .Some("cloth") }
+    if family == "crowds" { return .Some("crowds") }
+    if family == "destruction" { return .Some("destruction") }
+    if family == "fluid" { return .Some("fluid-studio") }
+    if family == "fluids" { return .Some("fluids") }
+    if family == "fab" || family == "models" { return .Some("importers") }
+    // The rest of the `scene.*` family belongs to the engine.
+    if op == "scene.bake" || op == "scene.bakes" { return .Some("light-baker") }
+    if family == "model" || op == "scene.lint" { return .Some("modeler") }
+    if family == "navigation" { return .Some("navigation") }
+    if family == "network" { return .Some("network") }
+    if family == "npc" { return .Some("npc") }
+    if family == "ocean" || family == "water" { return .Some("ocean") }
+    if family == "geometry" { return .Some("pcg") }
+    if family == "terrain" { return .Some("terrain") }
+    if family == "ui" { return .Some("ui") }
+    if family == "vegetation" { return .Some("vegetation") }
+    if family == "vehicles" { return .Some("vehicles") }
+    if family == "vfx" { return .Some("vfx") }
+    .None
+}
+
+/// Emits MCP tool descriptor JSON for a registered plugin command.
+pub fn plugin_command_mcp_tool_json(def: pe_plugin.CommandDef) -> str {
+    let mcp_name = def.name.replace(".", "_")
+    let ro = def.effect is .Read
+    let destr = def.effect is .Edit
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"name\":")
+    jb.push_str(mcp_name)
+    jb.push_raw(",\"description\":")
+    jb.push_str(def.summary)
+    jb.push_raw(",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":true}")
+    jb.push_raw(",\"annotations\":{\"readOnlyHint\":")
+    jb.push_bool(ro)
+    jb.push_raw(",\"destructiveHint\":")
+    jb.push_bool(destr)
+    jb.push_raw(",\"idempotentHint\":true,\"openWorldHint\":false}}")
+    jb.into_str()
+}

@@ -1,0 +1,440 @@
+/// Local lamp shadow atlas / paged `LampBook` cache with LRU eviction, static cascade
+/// backup admission (`shadow_cache.rs`), and GPU sun/local shadow pass encoders over
+/// `pe-gpu-abi`. Locked against `crates/render/src/{shadows,local_shadow,shadow_cache}.rs`
+/// and `shaders/sources.wgsl` (`f51dca77f`).
+namespace pe_render
+
+pub const SHADOW_LEGACY_FACES: u64       = 12u64
+pub const SHADOW_MAX_VIEWS: u64          = 2048u64
+pub const SHADOW_UNIFORM_LAMPS: u64      = 256u64
+pub const SHADOW_UNIFORM_VIEWS: u64      = 512u64
+pub const SHADOW_UNIFORM_FACE_ROWS: u64  = 192u64
+pub const SHADOW_VIEW_WORDS: u64         = 20u64
+pub const SHADOW_EXTRA_FACE_WORDS: u64   = 2304u64
+pub const SHADOW_EXTRA_VIEW_WORDS: u64   = (SHADOW_MAX_VIEWS - SHADOW_UNIFORM_VIEWS) * SHADOW_VIEW_WORDS
+pub const SHADOW_OVERFLOW_WORDS: u64     = SHADOW_EXTRA_FACE_WORDS + SHADOW_EXTRA_VIEW_WORDS
+pub const SHADOW_SHRINK_FRAMES: u32      = 120u32
+pub const SHADOW_LATE_FRAMES: u64        = 8u64
+
+/// Exact 80-byte `std140`/`std430` local shadow view entry matching `shadows.rs::View`
+/// and `sources.wgsl::LampEntry`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct LampViewGpu {
+    pub clip: Mat4Gpu
+    pub tile: u32
+    pub near: f32
+    pub far: f32
+    pub tan_half: f32
+}
+
+/// Packed square tile inside the local lamp shadow depth atlas.
+@derive(Copy, Eq, Show)
+pub struct ShadowTile {
+    pub x: u32
+    pub y: u32
+    pub size: u32
+}
+
+@deterministic
+priv fn trailing_zeros_u32(v: u32) -> u32 {
+    if v == 0u32 { return 32u32 }
+    let x = v
+    let c = 0u32
+    while (x & 1u32) == 0u32 {
+        x = x >> 1u32
+        c += 1u32
+    }
+    c
+}
+
+/// Packs `(x, y, atlas_edge, tile_size)` into `LampViewGpu.tile` matching `shadows.rs::View::new`
+/// and `sources.wgsl::lamp_tile`.
+@deterministic
+pub fn pack_shadow_tile_word(tile: ShadowTile, atlas_edge: u32) -> u32 {
+    (tile.x >> 4u32)
+        | ((tile.y >> 4u32) << 12u32)
+        | (trailing_zeros_u32(atlas_edge) << 24u32)
+        | (trailing_zeros_u32(tile.size) << 28u32)
+}
+
+/// Decodes `LampViewGpu.tile` into normalized atlas `(u0, v0, uv_size, texels)` matching
+/// `sources.wgsl::lamp_tile`.
+@deterministic
+pub fn unpack_shadow_tile_uv(word: u32) -> [f32; 4] {
+    let x_px = ((word & 0xfffu32) << 4u32).to_f32()
+    let y_px = (((word >> 12u32) & 0xfffu32) << 4u32).to_f32()
+    let edge_px = (1u32 << ((word >> 24u32) & 15u32)).to_f32()
+    let tile_px = (1u32 << ((word >> 28u32) & 15u32)).to_f32()
+    let inv = 1.0f32 / pe_math.f32_max(edge_px, 1.0f32)
+    [x_px * inv, y_px * inv, tile_px * inv, tile_px]
+}
+
+pub fn LampViewGpu.from_tile(
+    clip: pe_math.Mat4,
+    tile: ShadowTile,
+    atlas_edge: u32,
+    near: f32,
+    far: f32,
+    half_angle_rad: f32,
+) -> LampViewGpu {
+    LampViewGpu {
+        clip: Mat4Gpu.from_mat4(clip)
+        tile: pack_shadow_tile_word(tile, atlas_edge)
+        near
+        far
+        tan_half: std.f32.tan(half_angle_rad)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Shadow Atlas Budget & LRU Tile Cache (`shadows.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct LocalShadowBudget {
+    pub edge: u32
+    pub largest: u32
+    pub smallest: u32
+    pub preferred: u32
+    pub detail: f32
+    pub statics_per_frame: u32
+    pub composed_per_frame: u32
+    pub legacy_edge: u32
+    pub legacy_layers: u32
+}
+
+pub fn LocalShadowBudget.for_tier(tier: QualityTier) -> LocalShadowBudget {
+    match tier {
+        .Mobile   => LocalShadowBudget { edge: 1024u32, largest: 256u32, smallest: 32u32, preferred: 128u32, detail: 0.4f32, statics_per_frame: 1u32, composed_per_frame: 4u32, legacy_edge: 128u32, legacy_layers: 6u32 }
+        .Compact  => LocalShadowBudget { edge: 2048u32, largest: 512u32, smallest: 64u32, preferred: 256u32, detail: 0.6f32, statics_per_frame: 2u32, composed_per_frame: 8u32, legacy_edge: 128u32, legacy_layers: 6u32 }
+        .Standard => LocalShadowBudget { edge: 4096u32, largest: 1024u32, smallest: 64u32, preferred: 512u32, detail: 1.0f32, statics_per_frame: 4u32, composed_per_frame: 24u32, legacy_edge: 256u32, legacy_layers: 12u32 }
+        .High     => LocalShadowBudget { edge: 8192u32, largest: 2048u32, smallest: 64u32, preferred: 1024u32, detail: 1.5f32, statics_per_frame: 8u32, composed_per_frame: 48u32, legacy_edge: 256u32, legacy_layers: 12u32 }
+        .Ultra    => LocalShadowBudget { edge: 8192u32, largest: 2048u32, smallest: 64u32, preferred: 1024u32, detail: 2.0f32, statics_per_frame: 12u32, composed_per_frame: 64u32, legacy_edge: 256u32, legacy_layers: 12u32 }
+    }
+}
+
+/// Computes the atlas edge for `faces` tiles wanting `texels` area (`shadows.rs::Budget::atlas`).
+@deterministic
+pub fn LocalShadowBudget.atlas_edge_for(b: LocalShadowBudget, texels: u64, faces: u64) -> u32 {
+    let fill = if faces == 1u64 { 1.0 } else { 4.0 / 3.0 }
+    let side = std.f64.ceil(std.f64.sqrt(texels.to_f64() * fill)).to_u32()
+    let p2 = next_pow2_u32(if side < 1u32 { 1u32 } else { side })
+    if p2 < b.largest { b.largest } else if p2 > b.edge { b.edge } else { p2 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AtlasFaceSlot {
+    pub occupied: bool
+    pub lamp_id: u32
+    pub face: u32
+    pub view_index: u32
+    pub tile: ShadowTile
+    pub last_used_frame: u64
+    pub static_hash: u64
+}
+
+/// Paged local shadow atlas cache supporting power-of-two tile allocation & LRU eviction.
+pub struct LocalShadowCache {
+    pub budget: LocalShadowBudget
+    pub atlas_edge: u32
+    pub tile_size: u32
+    pub slots: Vec<AtlasFaceSlot>
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub fn LocalShadowCache.new(budget: LocalShadowBudget, tile_size: u32) -> LocalShadowCache {
+    let ts = if tile_size < budget.smallest { budget.smallest } else if tile_size > budget.largest { budget.largest } else { tile_size }
+    let per_row = budget.edge / ts
+    let cap = per_row * per_row
+    let capped = if cap.to_u64() > SHADOW_MAX_VIEWS { SHADOW_MAX_VIEWS.to_u32() } else { cap }
+    let slots = Vec.with_capacity<AtlasFaceSlot>(capped.to_u64())
+    for i in 0u32..capped {
+        let tx = (i % per_row) * ts
+        let ty = (i / per_row) * ts
+        slots.push(AtlasFaceSlot {
+            occupied: false
+            lamp_id: 0u32
+            face: 0u32
+            view_index: i
+            tile: ShadowTile { x: tx, y: ty, size: ts }
+            last_used_frame: 0u64
+            static_hash: 0u64
+        })
+    }
+    LocalShadowCache {
+        budget
+        atlas_edge: budget.edge
+        tile_size: ts
+        slots: move slots
+        hits: 0u64
+        misses: 0u64
+        evictions: 0u64
+    }
+}
+
+/// Acquires or reuses an atlas tile for `(lamp_id, face)`, evicting the least-recently-used
+/// tile when the atlas is full. Returns `(view_index, tile, cache_hit)`.
+pub fn LocalShadowCache.acquire(
+    mut c: LocalShadowCache,
+    lamp_id: u32,
+    face: u32,
+    static_hash: u64,
+    frame: u64,
+) -> Option<(u32, ShadowTile, bool)> {
+    if c.slots.is_empty() { return .None }
+    // 1. Existing face slot hit
+    for i in 0u64..c.slots.len() {
+        if c.slots[i].occupied && c.slots[i].lamp_id == lamp_id && c.slots[i].face == face {
+            let clean = c.slots[i].static_hash == static_hash
+            c.slots[i].last_used_frame = frame
+            c.slots[i].static_hash = static_hash
+            if clean { c.hits += 1u64 } else { c.misses += 1u64 }
+            return .Some((c.slots[i].view_index, c.slots[i].tile, clean))
+        }
+    }
+    c.misses += 1u64
+    // 2. Empty slot
+    for i in 0u64..c.slots.len() {
+        if !c.slots[i].occupied {
+            c.slots[i].occupied = true
+            c.slots[i].lamp_id = lamp_id
+            c.slots[i].face = face
+            c.slots[i].last_used_frame = frame
+            c.slots[i].static_hash = static_hash
+            return .Some((c.slots[i].view_index, c.slots[i].tile, false))
+        }
+    }
+    // 3. LRU eviction
+    let victim = 0u64
+    let oldest = c.slots[0u64].last_used_frame
+    for i in 1u64..c.slots.len() {
+        if c.slots[i].last_used_frame < oldest {
+            oldest = c.slots[i].last_used_frame
+            victim = i
+        }
+    }
+    c.slots[victim].lamp_id = lamp_id
+    c.slots[victim].face = face
+    c.slots[victim].last_used_frame = frame
+    c.slots[victim].static_hash = static_hash
+    c.evictions += 1u64
+    .Some((c.slots[victim].view_index, c.slots[victim].tile, false))
+}
+
+// ---------------------------------------------------------------------------
+// Sun Static Shadow Backup Admission Policy (`crates/render/src/shadow_cache.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ShadowCachePolicy {
+    pub demand: [f32; 5]
+    pub owners: [bool; 5]
+    pub capacity: u32
+    pub builds: u64
+    pub hits: u64
+    pub bypasses: u64
+    pub evictions: u64
+    pub full_draws: u64
+}
+
+pub fn ShadowCachePolicy.new() -> ShadowCachePolicy {
+    ShadowCachePolicy {
+        demand: [0.0f32; 5]
+        owners: [false; 5]
+        capacity: 0u32
+        builds: 0u64
+        hits: 0u64
+        bypasses: 0u64
+        evictions: 0u64
+        full_draws: 0u64
+    }
+}
+
+/// Assigns static depth backup ownership across the 5 sun cascades within `budget_bytes`.
+pub fn ShadowCachePolicy.assign(
+    mut p: ShadowCachePolicy,
+    budget_bytes: u64,
+    side: u32,
+    enabled: [bool; 5],
+    want: [bool; 5],
+) -> [bool; 5] {
+    let old = p.owners
+    let layer_bytes = side.to_u64() * side.to_u64() * 4u64
+    let raw_slots = if layer_bytes == 0u64 { 0u64 } else { budget_bytes / layer_bytes }
+    let slots: u32 = if raw_slots > 5u64 { 5u32 } else { raw_slots.to_u32() }
+    p.capacity = slots
+
+    let ranked: [u64; 5] = [0u64; 5]
+    let count = 0u64
+    for k in 0u64..5u64 {
+        if !enabled[k] {
+            p.demand[k] = 0.0f32
+        } else {
+            p.demand[k] = p.demand[k] * 0.94f32 + (if want[k] { 1.0f32 } else { 0.0f32 })
+            if want[k] || old[k] {
+                ranked[count] = k
+                count += 1u64
+            }
+        }
+    }
+    // Insertion sort descending by score = demand + (1.0 if old owner else 0.0)
+    let i = 1u64
+    while i < count {
+        let key = ranked[i]
+        let ks = p.demand[key] + (if old[key] { 1.0f32 } else { 0.0f32 })
+        let j = i
+        while j > 0u64 {
+            let prev = ranked[j - 1u64]
+            let ps = p.demand[prev] + (if old[prev] { 1.0f32 } else { 0.0f32 })
+            if ks > ps {
+                ranked[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        ranked[j] = key
+        i += 1u64
+    }
+    let keep: [bool; 5] = [false; 5]
+    let take = if slots.to_u64() < count { slots.to_u64() } else { count }
+    for idx in 0u64..take {
+        keep[ranked[idx]] = true
+    }
+    for k in 0u64..5u64 {
+        if old[k] && !keep[k] { p.evictions += 1u64 }
+        if enabled[k] && want[k] && !keep[k] { p.bypasses += 1u64 }
+    }
+    p.owners = keep
+    keep
+}
+
+pub fn ShadowCachePolicy.record(mut p: ShadowCachePolicy, actions: [CascadeAction; 5]) {
+    for k in 0u64..5u64 {
+        match actions[k] {
+            .BuildStaticAndCompose => { p.builds += 1u64 }
+            .ComposeOverStatic     => { p.hits += 1u64 }
+            .Full                  => { p.full_draws += 1u64 }
+            .Skip                  => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sun Cascade & Local Shadow Atlas GPU Pass Encoder (`pe-gpu-abi`)
+// ---------------------------------------------------------------------------
+
+pub const SHADOW_DEPTH_BODY_WGSL: str = "struct ShadowIn { @location(0) pos: vec3<f32> }\n@vertex fn vs_shadow(v: ShadowIn) -> @builtin(position) vec4<f32> {\n    return f.sun_near * vec4<f32>(v.pos, 1.0);\n}\n@fragment fn fs_shadow() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
+
+pub struct ShadowPipelines {
+    pub sun_side: u32
+    pub local_edge: u32
+    pub sun_depth_tex: pe_gpu_abi.Texture
+    pub sun_depth_view: pe_gpu_abi.TextureView
+    pub sun_color_dummy_tex: pe_gpu_abi.Texture
+    pub sun_color_dummy_view: pe_gpu_abi.TextureView
+    pub local_atlas_tex: pe_gpu_abi.Texture
+    pub local_atlas_view: pe_gpu_abi.TextureView
+    pub book_buf: pe_gpu_abi.Buffer
+    pub shadow_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn ShadowPipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_pipe_layout_id: u32,
+    sun_side: u32,
+    local_edge: u32,
+) -> ShadowPipelines fails { pe_gpu_abi.AbiError } {
+    let sun_depth_tex = device.create_texture(gpu.TextureDesc {
+        width: sun_side, height: sun_side, format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED)
+    }, 1u32)?
+    let sun_depth_view = device.create_texture_view(sun_depth_tex, 0u32, 1u32, 0u32)?
+    let sun_color_dummy_tex = device.create_texture(gpu.TextureDesc {
+        width: sun_side, height: sun_side, format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+    }, 1u32)?
+    let sun_color_dummy_view = device.create_texture_view(sun_color_dummy_tex, 0u32, 1u32, 0u32)?
+    let local_atlas_tex = device.create_texture(gpu.TextureDesc {
+        width: local_edge, height: local_edge, format: .Depth32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED)
+    }, 1u32)?
+    let local_atlas_view = device.create_texture_view(local_atlas_tex, 0u32, 1u32, 0u32)?
+
+    // LampBook uniform buffer (192*16 + 512*80 = 44,032 B, locked to sources.wgsl::LampBook)
+    let book_buf = device.create_buffer("pe_lamp_shadow_book", gpu.BufferDesc {
+        size: SHADOW_UNIFORM_FACE_ROWS * 16u64 + SHADOW_UNIFORM_VIEWS * 80u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+
+    let wgsl = link_shader(SHADOW_DEPTH_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_shadow_depth", wgsl)?
+    let shadow_pipe = device.create_render_pipeline(
+        frame_pipe_layout_id, sm, "vs_shadow", "fs_shadow",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 24u32
+            cull: .Back
+            depth_write: true
+            depth_compare: .LessEqual
+            alpha_blend: false
+            samples: 1u32
+        },
+        true,
+    )?
+
+    ShadowPipelines {
+        sun_side, local_edge
+        sun_depth_tex, sun_depth_view, sun_color_dummy_tex, sun_color_dummy_view
+        local_atlas_tex, local_atlas_view, book_buf, shadow_pipe
+    }
+}
+
+/// Encodes active sun cascade depth passes (honoring `CascadeAction.Skip`) onto `pe-gpu-abi`.
+pub fn encode_sun_shadow_passes(
+    sp: ShadowPipelines,
+    pipes: OpaquePipelines,
+    draws: OpaqueDrawList,
+    actions: [CascadeAction; 5],
+    mut enc: pe_gpu_abi.CommandEncoder,
+) -> u32 {
+    let no_dyn: [u32; 0] = []
+    let executed = 0u32
+    for c in 0u64..5u64 {
+        if actions[c] == .Skip { continue }
+        let cname = cascade_name(c)
+        enc.begin_render_pass("shadow_sun_$cname", pe_gpu_abi.RenderPassDesc {
+            color_view: sp.sun_color_dummy_view.id
+            color_load: .Clear
+            clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+            depth_view: sp.sun_depth_view.id
+            depth_load: .Clear
+            depth_clear: 1.0f32
+        })
+        enc.set_render_pipeline(sp.shadow_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pipes.frame_bg, no_dyn)
+        enc.set_viewport(0.0f32, 0.0f32, sp.sun_side.to_f32(), sp.sun_side.to_f32(), 0.0f32, 1.0f32)
+        enc.set_vertex_buffer(0u32, pipes.default_vbuf, 0u32, 192u32)
+        enc.set_index_buffer(pipes.default_ibuf, .U16, 0u32, 72u32)
+        if draws.items.is_empty() {
+            enc.draw_indexed(3u32, 1u32, 0u32, 0i32, 0u32)
+        } else {
+            for i in 0u64..draws.items.len() {
+                let item = draws.items[i]
+                enc.draw_indexed(item.index_count, item.instance_count, item.first_index, item.base_vertex, 0u32)
+            }
+        }
+        enc.end_render_pass()
+        executed += 1u32
+    }
+    executed
+}

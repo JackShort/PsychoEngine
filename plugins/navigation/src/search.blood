@@ -1,0 +1,2009 @@
+/// Live obstacle overlay, incremental additive BLAKE3 revisions, cross-level handoffs,
+/// bounded resumable integer-cost A*, funnel string-pulling, corridor ticket verification,
+/// regions, visual overlay, and `SimPool` batched path queries.
+/// 1:1 port of `live.rs`, `cross.rs`, `search.rs`, `regions.rs`, `overlay.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub const LIVE_BESIDE_RINGS: i32 = 64i32
+pub const CROSS_BEYOND_WEIGHT: u32 = 2u32
+
+// ============================================================================
+// Live Blocker Overlay & Additive Revision Hashing (`live.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Block {
+    pub reason: str
+    pub body: Option<str>
+    pub link: Option<str>
+}
+
+pub fn Block.new(reason: str, body: Option<str>, link: Option<str>) -> Block {
+    Block {
+        reason: reason.clone()
+        body: match body { .Some(b) => .Some(b.clone()), .None => .None }
+        link: match link { .Some(l) => .Some(l.clone()), .None => .None }
+    }
+}
+
+pub fn Block.clone_block(b: Block) -> Block {
+    Block.new(b.reason, b.body, b.link)
+}
+
+/// Additive 256-bit pose mark: adding/subtracting one blocker's mark updates the
+/// revision in O(1) so an actor's own motion never changes its `navigationRevision`.
+@derive(Copy, Eq, Show)
+pub struct BlockerMark {
+    pub words: [u64; 4]
+}
+
+@deterministic
+pub fn BlockerMark.zero() -> BlockerMark {
+    BlockerMark { words: [0u64, 0u64, 0u64, 0u64] }
+}
+
+@deterministic
+priv fn u64_from_le_slice(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+        | (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+}
+
+@deterministic
+pub fn BlockerMark.from_pose(id: str, at: [f32; 3], rot: [f32; 4]) -> BlockerMark {
+    let b = std.bytes.Bytes.with_capacity(28u64 + id.len())
+    for i in 0u64..3u64 { b.push_u32_le(std.f32.to_bits(at[i])) }
+    for i in 0u64..4u64 { b.push_u32_le(std.f32.to_bits(rot[i])) }
+    b.push_str(id)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let digest = pe_codec.digest_bytes(raw.view_of())
+    BlockerMark {
+        words: [
+            u64_from_le_slice(digest, 0u64),
+            u64_from_le_slice(digest, 8u64),
+            u64_from_le_slice(digest, 16u64),
+            u64_from_le_slice(digest, 24u64),
+        ]
+    }
+}
+
+@deterministic
+@overflow(wrap)
+pub fn BlockerMark.plus(a: BlockerMark, b: BlockerMark) -> BlockerMark {
+    BlockerMark {
+        words: [
+            a.words[0u64] + b.words[0u64],
+            a.words[1u64] + b.words[1u64],
+            a.words[2u64] + b.words[2u64],
+            a.words[3u64] + b.words[3u64],
+        ]
+    }
+}
+
+@deterministic
+@overflow(wrap)
+pub fn BlockerMark.minus(a: BlockerMark, b: BlockerMark) -> BlockerMark {
+    BlockerMark {
+        words: [
+            a.words[0u64] - b.words[0u64],
+            a.words[1u64] - b.words[1u64],
+            a.words[2u64] - b.words[2u64],
+            a.words[3u64] - b.words[3u64],
+        ]
+    }
+}
+
+pub struct LiveShared {
+    pub index: NavQueryIndex
+    pub whole: NavQueryIndex
+    pub near_bits: Vec<u64>
+    pub moved: Vec<str>
+    pub marks: Vec<BlockerMark>
+    pub sum: BlockerMark
+    pub head: [u8; 32]
+}
+
+pub fn LiveShared.clone_shared(s: LiveShared) -> LiveShared {
+    let nb = Vec.with_capacity<u64>(s.near_bits.len())
+    for i in 0u64..s.near_bits.len() { nb.push(s.near_bits[i]) }
+    let mv = Vec.with_capacity<str>(s.moved.len())
+    for i in 0u64..s.moved.len() { mv.push(s.moved[i].clone()) }
+    let mk = Vec.with_capacity<BlockerMark>(s.marks.len())
+    for i in 0u64..s.marks.len() { mk.push(s.marks[i]) }
+    LiveShared {
+        index: NavQueryIndex { bodies: clone_entries_vec(s.index.bodies.view_of()), terrain_layer: s.index.terrain_layer }
+        whole: NavQueryIndex { bodies: clone_entries_vec(s.whole.bodies.view_of()), terrain_layer: s.whole.terrain_layer }
+        near_bits: move nb
+        moved: move mv
+        marks: move mk
+        sum: s.sum
+        head: s.head
+    }
+}
+
+@deterministic
+pub fn validate_static_bodies(mesh: NavMesh, physics: NavPhysics) fails { NavError } {
+    for i in 0u64..mesh.fixed.len() {
+        if mesh.fixed.key_at(i) is .Some(id) && mesh.fixed.val_at_view(i) is .Some(pose_pair) {
+            let .Some(e) = physics.body_view(id) else {
+                fail nav_err("static navigation input ${id} changed. Declare it in navigation.blockers or use a kinematic body")
+            }
+            if !e.pose.enabled || e.pose.translation != pose_pair.0 || e.pose.rotation != pose_pair.1 {
+                fail nav_err("static navigation input ${id} changed. Declare it in navigation.blockers or use a kinematic body")
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn str_in_slice(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+@deterministic
+priv fn is_live_static_id(cfg: WalkConfig, id: str) -> bool {
+    if str_in_slice(cfg.blockers.view_of(), id) { return true }
+    for i in 0u64..cfg.links.len() {
+        if cfg.links[i].body is .Some(bid) {
+            if bid == id { return true }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn LiveShared.collect(
+    mesh: NavMesh,
+    physics: NavPhysics,
+    profile_name: str,
+    actor: Option<str>,
+    skip: [str],
+) -> LiveShared fails { NavError } {
+    let layer = mesh.layer_view(profile_name)?
+    let profile = layer.profile
+    validate_static_bodies(mesh, physics)?
+    let moved = Vec.new<str>()
+    let marks = Vec.new<BlockerMark>()
+    let sum = BlockerMark.zero()
+    let live_entries = Vec.new<NavBodyEntry>()
+    let whole_entries = Vec.new<NavBodyEntry>()
+    for i in 0u64..physics.entries.len() {
+        let .Some(e) = physics.entries.val_at_view(i) else { continue }
+        if !e.pose.enabled { continue }
+        let baked_static = if mesh.is_tiled {
+            (e.body.kind is .Static) && !is_live_static_id(mesh.config, e.id)
+        } else {
+            mesh.fixed.contains(e.id)
+        }
+        let is_actor = match actor { .Some(a) => a == e.id, .None => false }
+        let is_live = !baked_static
+            && !is_actor
+            && !str_in_slice(skip, e.id)
+            && !e.body.sensor
+            && (e.body.mask & profile.layer) != 0u32
+            && (e.body.layer & profile.mask) != 0u32
+        if is_live {
+            let mk = BlockerMark.from_pose(e.id, e.pose.translation, e.pose.rotation)
+            moved.push(e.id.clone())
+            marks.push(mk)
+            sum = sum.plus(mk)
+            live_entries.push(e.clone_entry())
+            whole_entries.push(e.clone_entry())
+        } else if baked_static {
+            whole_entries.push(e.clone_entry())
+        }
+    }
+    // Build spatial column near-bitset for live blockers
+    let grid = layer.grid
+    let total_cols = grid.count()
+    let nwords = (total_cols + 63u64) / 64u64
+    let near_bits = Vec.filled<u64>(nwords, 0u64)
+    let reach = 2.0f32 * profile.radius + profile.padding + pe_math.Vec2.from_array(grid.spacing).length() + 0.05f32
+    for mi in 0u64..moved.len() {
+        let .Some((lo, hi)) = physics.bounds(moved[mi]) else {
+            for wi in 0u64..nwords { near_bits[wi] = 0xffffffffffffffffu64 }
+            break
+        }
+        let x0 = std.f32.floor((lo[0u64] - reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
+        let x1 = std.f32.floor((hi[0u64] + reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
+        let z0 = std.f32.floor((lo[2u64] - reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
+        let z1 = std.f32.floor((hi[2u64] + reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
+        let cx0 = (if x0 < 0i64 { 0i64 } else { x0 }).to_u64()
+        let cx1_end = (if x1 + 1i64 < 0i64 { 0i64 } else if x1 + 1i64 > grid.width.to_i64() { grid.width.to_i64() } else { x1 + 1i64 }).to_u64()
+        let cz0 = (if z0 < 0i64 { 0i64 } else { z0 }).to_u64()
+        let cz1_end = (if z1 + 1i64 < 0i64 { 0i64 } else if z1 + 1i64 > grid.height.to_i64() { grid.height.to_i64() } else { z1 + 1i64 }).to_u64()
+        for row in cz0..cz1_end {
+            for col in cx0..cx1_end {
+                let idx = row * grid.width + col
+                near_bits[idx / 64u64] = near_bits[idx / 64u64] | (1u64 << (idx % 64u64))
+            }
+        }
+    }
+    let hb = std.bytes.Bytes.with_capacity(mesh.revision.len() + profile_name.len() + 8u64)
+    hb.push_str("[\"")
+    hb.push_str(mesh.revision)
+    hb.push_str("\",\"")
+    hb.push_str(profile_name)
+    hb.push_str("\"]")
+    let hraw = std.bytes.Bytes.into_vec(move hb)
+    let head = pe_codec.digest_bytes(hraw.view_of())
+    LiveShared {
+        index: NavQueryIndex { bodies: move live_entries, terrain_layer: physics.terrain_layer }
+        whole: NavQueryIndex { bodies: move whole_entries, terrain_layer: physics.terrain_layer }
+        near_bits: move near_bits
+        moved: move moved
+        marks: move marks
+        sum
+        head
+    }
+}
+
+@deterministic
+pub fn LiveShared.is_near(s: LiveShared, column: u64) -> bool {
+    let w = column / 64u64
+    if w >= s.near_bits.len() { return true }
+    ((s.near_bits[w] >> (column % 64u64)) & 1u64) == 1u64
+}
+
+@deterministic
+pub fn LiveShared.revision(s: LiveShared, actor: Option<str>) -> str {
+    let others = s.sum
+    if actor is .Some(aid) {
+        // Binary search `moved` (sorted because `physics.entries` is sorted)
+        let lo: u64 = 0u64
+        let hi: u64 = s.moved.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            match pe_codec.cmp_str_bytes(s.moved[mid], aid) {
+                .Less => { lo = mid + 1u64 }
+                .Greater => { hi = mid }
+                .Equal => {
+                    others = s.sum.minus(s.marks[mid])
+                    break
+                }
+            }
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(64u64 + 32u64)
+    for i in 0u64..32u64 { b.push_byte(s.head[i]) }
+    for i in 0u64..4u64 { b.push_u64_le(others.words[i]) }
+    if actor is .Some(aid) { b.push_str(aid) }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    pe_codec.digest(raw.view_of())
+}
+
+pub struct LiveView {
+    pub profile_name: str
+    pub actor: Option<str>
+    pub revision: str
+    pub shared: LiveShared
+    pub ignore: Option<str>
+}
+
+@deterministic
+pub fn LiveView.new(mesh: NavMesh, physics: NavPhysics, profile_name: str, actor: Option<str>) -> LiveView fails { NavError } {
+    let layer = mesh.layer_view(profile_name)?
+    if actor is .Some(aid) {
+        let _ = layer.profile.check_actor(physics, aid)?
+    }
+    let empty_skip = Vec.new<str>()
+    let shared = LiveShared.collect(mesh, physics, profile_name, actor, empty_skip.view_of())?
+    let rev = shared.revision(actor)
+    LiveView {
+        profile_name: profile_name.clone()
+        actor: match actor { .Some(a) => .Some(a.clone()), .None => .None }
+        revision: rev
+        shared: move shared
+        ignore: .None
+    }
+}
+
+@deterministic
+pub fn LiveView.member(shared: LiveShared, mesh: NavMesh, physics: NavPhysics, profile_name: str, actor: str) -> LiveView fails { NavError } {
+    let layer = mesh.layer_view(profile_name)?
+    let _ = layer.profile.check_actor(physics, actor)?
+    let rev = shared.revision(.Some(actor.clone()))
+    LiveView {
+        profile_name: profile_name.clone()
+        actor: .Some(actor.clone())
+        revision: rev
+        shared: shared.clone_shared()
+        ignore: .Some(actor.clone())
+    }
+}
+
+@deterministic
+pub fn LiveView.blocked(v: LiveView, layer: NavLayer, from: [f32; 3], to: [f32; 3], link: Option<NavLink>) -> Option<Block> {
+    if v.shared.moved.is_empty() { return .None }
+    let .Some(h) = bake_blocked(v.shared.index, layer.profile, from, to, v.ignore) else { return .None }
+    let is_door = match link {
+        .Some(l) => match l.body {
+            .Some(bid) => (l.kind is .Door) && bid == h.id
+            .None => false
+        }
+        .None => false
+    }
+    let link_id: Option<str> = match link { .Some(l) => .Some(l.id.clone()), .None => .None }
+    .Some(Block.new(if is_door { "doorClosed" } else { "obstacle" }, .Some(h.id.clone()), link_id))
+}
+
+@deterministic
+pub fn LiveView.wedged(v: LiveView, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> bool {
+    let bare = layer.profile
+    bare.padding = 0.0f32
+    bake_blocked(v.shared.index, bare, from, to, v.ignore) is .Some(_)
+}
+
+@deterministic
+pub fn LiveView.straight(v: LiveView, layer: NavLayer, a: [f32; 3], b: [f32; 3]) -> bool {
+    let sx = layer.grid.spacing[0u64]
+    let sz = layer.grid.spacing[1u64]
+    let .Some(here) = layer.pick(a) else { return false }
+    let n = pe_math.f32_max(std.f32.ceil(horiz_dist(a, b) / (0.45f32 * pe_math.f32_min(sx, sz))), 1.0f32).to_u64()
+    for i in 1u64..=n {
+        let q = point_lerp(a, b, i.to_f32() / n.to_f32())
+        let .Some(next) = layer.pick([q[0u64], layer.at(here)[1u64], q[2u64]]) else { return false }
+        if next != here {
+            let ok = false
+            let edges = layer.spans[here.to_u64()].edges
+            for ei in 0u64..edges.len() {
+                if edges[ei].to == next && edges[ei].link is .None { ok = true; break }
+            }
+            if !ok { return false }
+        }
+        here = next
+    }
+    if !(layer.pick(b) is .Some(end_c) && end_c == here) { return false }
+    let bare = layer.profile
+    bare.padding = 0.0f32
+    bake_blocked(v.shared.whole, bare, a, b, v.ignore) is .None
+}
+
+@deterministic
+pub fn LiveView.beside(v: LiveView, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> Option<u32> {
+    let lean = 0.1f32
+    let grid = layer.grid
+    let sx = grid.spacing[0u64]
+    let sz = grid.spacing[1u64]
+    let min_s = pe_math.f32_min(sx, sz)
+    let way = horiz_dist(from, to)
+    let best_score = 0.0f32
+    let best_cell: u32 = 0u32
+    let found = false
+    let ring: i32 = 0i32
+    while ring <= LIVE_BESIDE_RINGS {
+        let near = pe_math.f32_max(ring.to_f32() - 1.0f32, 0.0f32) * min_s
+        if found && best_score <= near + lean * std.f32.abs(way - near) { break }
+        let i: i32 = -ring
+        while i <= ring {
+            let j: i32 = -ring
+            while j <= ring {
+                let ai = if i < 0i32 { -i } else { i }
+                let aj = if j < 0i32 { -j } else { j }
+                if (if ai > aj { ai } else { aj }) == ring {
+                    let probe: [f32; 3] = [to[0u64] + i.to_f32() * sx, to[1u64], to[2u64] + j.to_f32() * sz]
+                    if grid.column(probe) is .Some(col) {
+                        let cvec = layer.columns[col]
+                        for ci in 0u64..cvec.len() {
+                            let n = cvec[ci]
+                            let at = layer.at(n)
+                            let score = horiz_dist(to, at) + lean * horiz_dist(from, at) + std.f32.abs(at[1u64] - to[1u64])
+                            let better = !found || score < best_score || (score == best_score && n < best_cell)
+                            if better && v.blocked(layer, at, at, .None) is .None {
+                                found = true
+                                best_score = score
+                                best_cell = n
+                            }
+                        }
+                    }
+                }
+                j += 1i32
+            }
+            i += 1i32
+        }
+        ring += 1i32
+    }
+    if found { .Some(best_cell) } else { .None }
+}
+
+@deterministic
+pub fn LiveView.dock(v: LiveView, layer: NavLayer, terrain: NavTerrain, link: NavLink, at: [f32; 3], tolerance: f32) -> bool {
+    let .Some(hit) = bake_support(v.shared.index, terrain, layer.profile, at, tolerance, v.ignore) else { return false }
+    match link.body {
+        .Some(bid) => hit.id == bid
+        .None => false
+    }
+}
+
+@deterministic
+pub fn LiveView.check_hop(v: LiveView, layer: NavLayer, l: NavLink, a: [f32; 3], b: [f32; 3]) -> Option<Block> fails { NavError } {
+    if v.shared.moved.is_empty() { return .None }
+    let course = HopCourse.new(layer.profile.traversal, l.kind, a, b)?
+    let pts = course.path()
+    for i in 1u64..pts.len() {
+        if v.blocked(layer, pts[i - 1u64], pts[i], .Some(l.clone_link())) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn LiveView.check_link(
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    id: u16,
+) -> Option<Block> fails { NavError } {
+    let l = layer.link_at(mesh.config, id)
+    let pair = match layer.links[id.to_u64()] {
+        .Resolved { pair } => pair
+        .Failed { reason } => return .Some(Block.new(reason, .None, .Some(l.id.clone())))
+    }
+    let a = layer.at(pair[0u64])
+    let b = layer.at(pair[1u64])
+    if l.kind.hop() {
+        return v.check_hop(layer, l, a, b)?
+    }
+    if l.kind is .Platform {
+        let .Some(body_id) = l.body else {
+            return .Some(Block.new("platformDisabled", .None, .Some(l.id.clone())))
+        }
+        let body_enabled = match physics.body_view(body_id) {
+            .Some(e) => e.pose.enabled
+            .None => false
+        }
+        if !body_enabled || !str_in_slice(v.shared.moved.view_of(), body_id) {
+            return .Some(Block.new("platformDisabled", .Some(body_id.clone()), .Some(l.id.clone())))
+        }
+        if l.ride is .Some(ride) {
+            if v.blocked(layer, a, ride.board, .Some(l.clone_link())) is .Some(hit) { return .Some(hit) }
+            return v.blocked(layer, ride.exit, b, .Some(l.clone_link()))
+        }
+        let n = pe_math.f32_clamp(std.f32.ceil(horiz_dist(a, b) / 0.18f32), 2.0f32, 192.0f32).to_u64()
+        let depth = pe_math.f32_max(layer.profile.step_height, 0.05f32) + 0.035f32
+        let mid = point_lerp(a, b, 0.5f32)
+        if !v.dock(layer, terrain, l, mid, depth) {
+            return .Some(Block.new("platformAway", .Some(body_id.clone()), .Some(l.id.clone())))
+        }
+        for i in 1u64..n {
+            let q = point_lerp(a, b, i.to_f32() / n.to_f32())
+            if v.dock(layer, terrain, l, q, depth) { continue }
+            if layer.pick(q) is .None {
+                return .Some(Block.new("platformGap", .Some(body_id.clone()), .Some(l.id.clone())))
+            }
+        }
+    }
+    v.blocked(layer, a, b, .Some(l))
+}
+
+@deterministic
+pub fn LiveView.check_edge(
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    n: u32,
+    e: NavEdge,
+) -> Option<Block> fails { NavError } {
+    if e.link is .Some(lid) {
+        let link = layer.link_at(mesh.config, lid)
+        if link.kind.hop() {
+            return v.check_hop(layer, link, layer.at(n), layer.at(e.to))?
+        }
+        return v.check_link(mesh, layer, terrain, physics, lid)?
+    }
+    if v.shared.moved.is_empty()
+        || (layer.profile.medium.is_walk() && !v.shared.is_near(layer.column_of(n)))
+    {
+        return .None
+    }
+    if e.sides is .Some(sides) {
+        for si in 0u64..2u64 {
+            let pt = layer.at(sides[si])
+            if v.blocked(layer, pt, pt, .None) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    v.check_passage(layer, terrain, layer.span_place(n), layer.span_place(e.to))
+}
+
+@deterministic
+priv fn LiveView.check_passage(v: LiveView, layer: NavLayer, terrain: NavTerrain, a: SpanPlace, b: SpanPlace) -> Option<Block> {
+    let p = layer.profile
+    let straight = v.blocked(layer, a.at, b.at, .None)
+    if !p.medium.is_walk() || !a.steps_to(b) { return straight }
+    let filter = p.filter(v.ignore)
+    let block = match straight {
+        .Some(bl) => bl
+        .None => {
+            let level = pe_math.f32_min(a.normal[1u64], b.normal[1u64]) >= 0.99999f32
+            let (_low, high, front) = step_tread(p, a.at, b.at)
+            let (cr, chh, clift) = p.crown_capsule(if level { 0.0f32 } else { p.step_height })
+            match bake_swept(v.shared.index, cr, chh, clift, filter, [front[0u64], high[1u64], front[2u64]], high) {
+                .Some(h) => Block.new("obstacle", .Some(h.id.clone()), .None)
+                .None => return .None
+            }
+        }
+    }
+    let (dn_r, dn_hh, dn_lift) = p.crown_capsule(-p.step_height)
+    if v.blocked(layer, b.at, b.at, .None) is .Some(_)
+        || bake_swept(v.shared.index, dn_r, dn_hh, dn_lift, filter, a.at, b.at) is .Some(_)
+        || v.blocked(layer, a.at, a.at, .None) is .Some(_)
+    {
+        return .Some(block)
+    }
+    let free_ok = graph_walk_check(v.shared.whole, terrain, p, v.ignore, [a.at, b.at])
+    if free_ok { .None } else { .Some(block) }
+}
+
+// ============================================================================
+// Cross-Level Handoffs (`cross.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Handoff {
+    pub level: str
+    pub exit: [f32; 3]
+    pub remaining: Option<f32>
+}
+
+pub fn Handoff.clone_handoff(h: Handoff) -> Handoff {
+    Handoff { level: h.level.clone(), exit: h.exit, remaining: h.remaining }
+}
+
+@derive(Eq)
+pub struct LeavePlan {
+    pub level: str
+    pub exit: Option<[f32; 3]>
+    pub toward: [f32; 3]
+    pub sides: [Option<str>; 4]
+    pub half: Option<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeavingState {
+    pub toward: [f32; 3]
+    pub open: [bool; 4]
+    pub half: Option<f32>
+    pub best_cost: u32
+    pub best_cell: u32
+    pub has_best: bool
+}
+
+@deterministic
+priv fn grid_beside(grid: LevelGrid, origin: [i32; 3], axis: u64, step: i32) -> Option<str> {
+    let next = origin
+    let v = origin[axis].to_i64() + step.to_i64()
+    if v < -2147483648i64 || v > 2147483647i64 { return .None }
+    next[axis] = v.to_i32()
+    for i in 0u64..grid.origins.len() {
+        if grid.origins.key_at(i) is .Some(k) && grid.origins.val_at_view(i) is .Some(cell) {
+            if cell == next { return .Some(k.to_owned()) }
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn LevelFrame.leave_plan(frame: LevelFrame, level: Option<str>, exit: Option<[f32; 3]>, to: [f32; 3]) -> Option<LeavePlan> fails { NavError } {
+    let .Some(target_lvl) = level else {
+        if exit is .Some(_) { fail nav_err("a navigation exit needs toLevel, the level it leads to") }
+        return .None
+    }
+    let .Some(active) = frame.level else { fail nav_err("navigate toLevel needs play.levels") }
+    if target_lvl == active { return .None }
+    if !pe_plugin.valid_id(target_lvl) { fail nav_err("navigate expects a level ID in toLevel") }
+    if exit is .Some(ex) {
+        if !finite_point(ex) { fail nav_err("navigate expects a finite exit point") }
+    }
+    let out = LeavePlan {
+        level: target_lvl.clone()
+        exit
+        toward: match exit { .Some(ex) => ex, .None => to }
+        sides: [.None, .None, .None, .None]
+        half: .None
+    }
+    let .Some(grid) = frame.grid else {
+        if exit is .None { fail nav_err("without a cell grid a goal in another level needs an exit") }
+        return .Some(move out)
+    }
+    let .Some(target_c) = grid.origins.get_view(target_lvl) else { fail nav_err("unknown navigation level ${target_lvl}") }
+    let .Some(origin_c) = grid.origins.get_view(active) else { fail nav_err("the loaded level has no cell") }
+    let sz = grid.size.to_f64()
+    let vx = (target_c[0u64].to_i64() - origin_c[0u64].to_i64()).to_f64() * sz + to[0u64].to_f64()
+    let vy = (target_c[1u64].to_i64() - origin_c[1u64].to_i64()).to_f64() * sz + to[1u64].to_f64()
+    let vz = (target_c[2u64].to_i64() - origin_c[2u64].to_i64()).to_f64() * sz + to[2u64].to_f64()
+    let far = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+    let scale = if far > 100000.0 { 100000.0 / far } else { 1.0 }
+    if exit is .None {
+        out.toward = [(vx * scale).to_f32(), (vy * scale).to_f32(), (vz * scale).to_f32()]
+    }
+    out.half = .Some(grid.size.to_f32() * 0.5f32)
+    let side_axes: [u64; 4] = [0u64, 2u64, 0u64, 2u64]
+    let side_steps: [i32; 4] = [-1i32, -1i32, 1i32, 1i32]
+    for slot in 0u64..4u64 {
+        let ax = side_axes[slot]
+        let st = side_steps[slot]
+        let ahead = target_c[ax].to_i64() - origin_c[ax].to_i64()
+        let sgn: i64 = if ahead > 0i64 { 1i64 } else if ahead < 0i64 { -1i64 } else { 0i64 }
+        if sgn == st.to_i64() {
+            out.sides[slot] = grid_beside(grid, origin_c, ax, st)
+        }
+    }
+    .Some(move out)
+}
+
+@deterministic
+pub fn layer_margins(l: NavLayer, at: [f32; 3]) -> [f32; 4] {
+    [
+        at[0u64] - l.grid.bounds[0u64],
+        at[2u64] - l.grid.bounds[1u64],
+        l.grid.bounds[2u64] - at[0u64],
+        l.grid.bounds[3u64] - at[2u64],
+    ]
+}
+
+@deterministic
+pub fn layer_fringe(l: NavLayer, side: u64, half: Option<f32>) -> f32 {
+    let last = l.profile.radius + l.profile.padding + l.grid.spacing[side % 2u64] + 0.001f32
+    let b = l.grid.bounds
+    let extents: [f32; 4] = [-b[0u64], -b[1u64], b[2u64], b[3u64]]
+    match half {
+        .Some(h) => pe_math.f32_max(last, extents[side] - h)
+        .None => last
+    }
+}
+
+@deterministic
+pub fn layer_is_frontier(l: NavLayer, cell: u32, open: [bool; 4], half: Option<f32>) -> bool {
+    let gaps = layer_margins(l, l.at(cell))
+    for side in 0u64..4u64 {
+        if open[side] && gaps[side] < layer_fringe(l, side, half) { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn LeavingState.offer(mut ls: LeavingState, l: NavLayer, cell: u32, cost: u32) -> bool {
+    if !layer_is_frontier(l, cell, ls.open, ls.half) { return false }
+    let beyond = mm_dist(l.at(cell), ls.toward)
+    let scaled = if beyond > 0xffffffffu32 / CROSS_BEYOND_WEIGHT { 0xffffffffu32 } else { beyond * CROSS_BEYOND_WEIGHT }
+    let total = if cost > 0xffffffffu32 - scaled { 0xffffffffu32 } else { cost + scaled }
+    if !ls.has_best || total < ls.best_cost || (total == ls.best_cost && cell < ls.best_cell) {
+        ls.has_best = true
+        ls.best_cost = total
+        ls.best_cell = cell
+    }
+    true
+}
+
+@deterministic
+pub fn LeavePlan.handoff(lp: LeavePlan, l: NavLayer, at: [f32; 3]) -> Option<Handoff> {
+    let any_side = (lp.sides[0u64] is .Some(_)) || (lp.sides[1u64] is .Some(_)) || (lp.sides[2u64] is .Some(_)) || (lp.sides[3u64] is .Some(_))
+    let rem: Option<f32> = if lp.exit is .None || any_side {
+        .Some(pe_math.Vec3.from_array(lp.toward).sub(pe_math.Vec3.from_array(at)).length())
+    } else {
+        .None
+    }
+    if lp.exit is .Some(_) {
+        return .Some(Handoff { level: lp.level.clone(), exit: at, remaining: rem })
+    }
+    let gaps = layer_margins(l, at)
+    let best_d = 0.0f32
+    let best_side: u64 = 0u64
+    let found = false
+    for side in 0u64..4u64 {
+        if lp.sides[side] is .Some(_) && gaps[side] < layer_fringe(l, side, lp.half) {
+            if !found || gaps[side] < best_d {
+                found = true
+                best_d = gaps[side]
+                best_side = side
+            }
+        }
+    }
+    if !found { return .None }
+    let .Some(lvl) = lp.sides[best_side] else { return .None }
+    .Some(Handoff { level: lvl.clone(), exit: at, remaining: rem })
+}
+
+// ============================================================================
+// Ticket Path, Funnel String-Pulling, Polygons & Verification (`search.rs`)
+// ============================================================================
+
+/// Collinear-simplified corridor waypoints matching `search.rs::TicketExt::path`.
+@deterministic
+pub fn Ticket.path(t: Ticket, layer: NavLayer) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    let n = t.cells.len()
+    for i in 0u64..n {
+        let loc = layer.at(t.cells[i])
+        if i > 0u64 && i + 1u64 < n
+            && t.link_at_index(i - 1u64) is .None
+            && t.link_at_index(i) is .None
+        {
+            let prev = pe_math.Vec3.from_array(layer.at(t.cells[i - 1u64]))
+            let cur = pe_math.Vec3.from_array(loc)
+            let next = pe_math.Vec3.from_array(layer.at(t.cells[i + 1u64]))
+            let diff = cur.sub(prev).sub(next.sub(cur))
+            if diff.length_squared() < 0.00001f32 { continue }
+        }
+        out.push(loc)
+    }
+    if !out.is_empty() && horiz_dist(out[out.len() - 1u64], t.to) > 0.002f32 {
+        out.push(t.to)
+    }
+    out
+}
+
+/// 2D signed triangle area in XZ plane for Simple Stupid Funnel Algorithm.
+@deterministic
+@inline
+priv fn tri_area2_xz(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let ax = b[0u64] - a[0u64]
+    let az = b[2u64] - a[2u64]
+    let bx = c[0u64] - a[0u64]
+    let bz = c[2u64] - a[2u64]
+    bx * az - ax * bz
+}
+
+@deterministic
+priv fn eq_xz(a: [f32; 3], b: [f32; 3]) -> bool {
+    let dx = a[0u64] - b[0u64]
+    let dz = a[2u64] - b[2u64]
+    dx * dx + dz * dz < 1.0e-8f32
+}
+
+/// Simple Stupid Funnel string-pulling over the corridor's portal apertures!
+/// Produces a taut, corner-hugging path strictly inside the walkable corridor while
+/// preserving exact link landing points.
+@deterministic
+pub fn Ticket.funnel_path(t: Ticket, layer: NavLayer, start_pt: [f32; 3]) -> Vec<[f32; 3]> {
+    let n = t.cells.len()
+    if n == 0u64 { return Vec.new<[f32; 3]>() }
+    if !layer.profile.medium.is_walk() || !t.links.is_empty() || n <= 2u64 {
+        return t.path(layer)
+    }
+    let sx = layer.grid.spacing[0u64] * 0.5f32
+    let sz = layer.grid.spacing[1u64] * 0.5f32
+    // Build ordered portal left/right endpoints along the cell corridor
+    let p_left = Vec.with_capacity<([f32; 3])>(n + 1u64)
+    let p_right = Vec.with_capacity<([f32; 3])>(n + 1u64)
+    p_left.push(start_pt)
+    p_right.push(start_pt)
+    for i in 1u64..n {
+        let a_id = t.cells[i - 1u64]
+        let b_id = t.cells[i]
+        let pa = layer.at(a_id)
+        let pb = layer.at(b_id)
+        let mid = point_lerp(pa, pb, 0.5f32)
+        let dx = pb[0u64] - pa[0u64]
+        let dz = pb[2u64] - pa[2u64]
+        // Perpendicular half-aperture oriented left/right of travel direction (dx, dz)
+        let dir = pe_math.Vec2.new(dx, dz).normalize_or_zero()
+        let half_w = pe_math.f32_min(sx, sz) * 0.75f32
+        // Left of (dx, dz) in XZ (y-up right-handed) is (dz, -dx); right is (-dz, dx)
+        let lpt: [f32; 3] = [mid[0u64] + dir.y * half_w, mid[1u64], mid[2u64] - dir.x * half_w]
+        let rpt: [f32; 3] = [mid[0u64] - dir.y * half_w, mid[1u64], mid[2u64] + dir.x * half_w]
+        p_left.push(lpt)
+        p_right.push(rpt)
+    }
+    p_left.push(t.to)
+    p_right.push(t.to)
+
+    let out = Vec.new<[f32; 3]>()
+    out.push(start_pt)
+    let apex = start_pt
+    let left = start_pt
+    let right = start_pt
+    let apex_idx: u64 = 0u64
+    let left_idx: u64 = 0u64
+    let right_idx: u64 = 0u64
+    let total = p_left.len()
+    let i: u64 = 1u64
+    while i < total {
+        let nl = p_left[i]
+        let nr = p_right[i]
+        // Update right vertex
+        if tri_area2_xz(apex, right, nr) <= 0.0f32 {
+            if eq_xz(apex, right) || tri_area2_xz(apex, left, nr) > 0.0f32 {
+                right = nr
+                right_idx = i
+            } else {
+                out.push(left)
+                apex = left
+                apex_idx = left_idx
+                left = apex
+                right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1u64
+                continue
+            }
+        }
+        // Update left vertex
+        if tri_area2_xz(apex, left, nl) >= 0.0f32 {
+            if eq_xz(apex, left) || tri_area2_xz(apex, right, nl) < 0.0f32 {
+                left = nl
+                left_idx = i
+            } else {
+                out.push(right)
+                apex = right
+                apex_idx = right_idx
+                left = apex
+                right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if out.is_empty() || !eq_xz(out[out.len() - 1u64], t.to) {
+        out.push(t.to)
+    }
+    out
+}
+
+/// Deduplicated polygon IDs crossed by `t` (`search.rs::TicketExt::polygons`).
+@deterministic
+pub fn Ticket.polygons(t: Ticket, layer: NavLayer) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0u64..t.cells.len() {
+        let pid = layer.spans[t.cells[i].to_u64()].poly
+        if out.is_empty() || out[out.len() - 1u64] != pid {
+            out.push(pid)
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn Ticket.verify(
+    t: Ticket,
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    start: u64,
+) -> Option<(u64, Block)> fails { NavError } {
+    if t.mesh_revision != mesh.revision {
+        return .Some((0u64, Block.new("meshChanged", .None, .None)))
+    }
+    let n = t.cells.len()
+    if n == 0u64 || n > MAX_ROUTE || start >= n || !finite_point(t.to) {
+        fail nav_err("invalid navigation ticket bounds or destination")
+    }
+    for i in 0u64..n {
+        if t.cells[i].to_u64() >= layer.len() {
+            fail nav_err("invalid navigation ticket cell id")
+        }
+    }
+    for i in 0u64..t.links.len() {
+        if t.links[i].index >= n - 1u64 {
+            fail nav_err("invalid navigation ticket link index")
+        }
+    }
+    let last_cell = t.cells[n - 1u64]
+    if !(layer.pick(t.to) is .Some(pc) && pc == last_cell) {
+        fail nav_err("invalid navigation ticket destination cell")
+    }
+    let first = layer.at(t.cells[start])
+    if v.blocked(layer, first, first, .None) is .Some(hit) {
+        return .Some((start, hit))
+    }
+    for i in start..(n - 1u64) {
+        let c0 = t.cells[i]
+        let c1 = t.cells[i + 1u64]
+        let lid = t.link_at_index(i)
+        let found_edge: Option<NavEdge> = .None
+        let edges = layer.spans[c0.to_u64()].edges
+        for ei in 0u64..edges.len() {
+            let e = edges[ei]
+            if e.to == c1 && e.link == lid { found_edge = .Some(e); break }
+        }
+        let .Some(edge) = found_edge else {
+            fail nav_err("invalid navigation edge at corridor index ${i}")
+        }
+        if v.check_edge(mesh, layer, terrain, physics, c0, edge)? is .Some(hit) {
+            return .Some((i, hit))
+        }
+    }
+    if v.blocked(layer, layer.at(last_cell), t.to, .None) is .Some(hit) {
+        return .Some((n - 1u64, hit))
+    }
+    .None
+}
+
+// ============================================================================
+// Incremental Resumable Integer-Cost A* Search (`search.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SearchLabel {
+    pub cell: u32
+    pub cost: u32
+    pub parent: u32
+    pub link: Option<u16>
+    pub closed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct OpenRank {
+    pub f: u32
+    pub h: u32
+    pub cell: u32
+}
+
+@deterministic
+priv fn rank_less(a: OpenRank, b: OpenRank) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    if a.h != b.h { return a.h < b.h }
+    a.cell < b.cell
+}
+
+/// Deterministic sorted label table indexed by `cell: u32` (binary search, exact `BTreeMap` order).
+@derive(Eq)
+pub struct SearchLabels {
+    pub items: Vec<SearchLabel>
+}
+
+pub fn SearchLabels.new() -> SearchLabels {
+    SearchLabels { items: Vec.new<SearchLabel>() }
+}
+
+pub fn SearchLabels.clone_labels(ls: SearchLabels) -> SearchLabels {
+    let items = Vec.with_capacity<SearchLabel>(ls.items.len())
+    for i in 0u64..ls.items.len() { items.push(ls.items[i]) }
+    SearchLabels { items: move items }
+}
+
+@deterministic
+priv fn labels_find(items: [SearchLabel], cell: u32) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = items[mid].cell
+        if c < cell { lo = mid + 1u64 }
+        else if c > cell { hi = mid }
+        else { return (true, mid) }
+    }
+    (false, lo)
+}
+
+@deterministic
+pub fn SearchLabels.get(ls: SearchLabels, cell: u32) -> Option<SearchLabel> {
+    let (found, idx) = labels_find(ls.items.view_of(), cell)
+    if found { .Some(ls.items[idx]) } else { .None }
+}
+
+@deterministic
+pub fn SearchLabels.insert(mut ls: SearchLabels, lbl: SearchLabel) {
+    let (found, idx) = labels_find(ls.items.view_of(), lbl.cell)
+    if found {
+        ls.items[idx] = lbl
+        return
+    }
+    ls.items.push(lbl)
+    let j = ls.items.len() - 1u64
+    while j > idx {
+        ls.items.swap(j, j - 1u64)
+        j -= 1u64
+    }
+}
+
+@deterministic
+pub fn SearchLabels.mark_closed(mut ls: SearchLabels, cell: u32) -> Option<u32> {
+    let (found, idx) = labels_find(ls.items.view_of(), cell)
+    if !found { return .None }
+    ls.items[idx].closed = true
+    .Some(ls.items[idx].cost)
+}
+
+/// Deterministic binary min-heap of `OpenRank` (exact `BTreeSet<Rank>` pop_first semantics).
+@deterministic
+priv fn open_push(mut h: Vec<OpenRank>, r: OpenRank) {
+    h.push(r)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if rank_less(h[i], h[p]) {
+            h.swap(i, p)
+            i = p
+        } else { break }
+    }
+}
+
+@deterministic
+priv fn open_pop(mut h: Vec<OpenRank>) -> Option<OpenRank> {
+    if h.is_empty() { return .None }
+    let top = h[0u64]
+    let last = h.len() - 1u64
+    h.swap(0u64, last)
+    h.truncate(last)
+    let n = h.len()
+    let i: u64 = 0u64
+    while true {
+        let l = 2u64 * i + 1u64
+        let r = 2u64 * i + 2u64
+        let best = i
+        if l < n && rank_less(h[l], h[best]) { best = l }
+        if r < n && rank_less(h[r], h[best]) { best = r }
+        if best != i {
+            h.swap(i, best)
+            i = best
+        } else { break }
+    }
+    .Some(top)
+}
+
+@derive(Eq)
+pub struct NavSearch {
+    pub start: u32
+    pub stood: Option<u32>
+    pub end: u32
+    pub started_on: str
+    pub tiled_revision: Option<str>
+    pub open: Vec<OpenRank>
+    pub labels: SearchLabels
+    pub expansions: u64
+    pub blockers: Vec<Block>
+    pub leave: Option<LeavingState>
+    pub near: Option<[f32; 3]>
+    pub partial: bool
+}
+
+pub fn NavSearch.clone_search(s: NavSearch) -> NavSearch {
+    let open = Vec.with_capacity<OpenRank>(s.open.len())
+    for i in 0u64..s.open.len() { open.push(s.open[i]) }
+    let blockers = Vec.with_capacity<Block>(s.blockers.len())
+    for i in 0u64..s.blockers.len() { blockers.push(s.blockers[i].clone_block()) }
+    NavSearch {
+        start: s.start
+        stood: s.stood
+        end: s.end
+        started_on: s.started_on.clone()
+        tiled_revision: match s.tiled_revision { .Some(r) => .Some(r.clone()), .None => .None }
+        open: move open
+        labels: s.labels.clone_labels()
+        expansions: s.expansions
+        blockers: move blockers
+        leave: s.leave
+        near: s.near
+        partial: s.partial
+    }
+}
+
+pub enum SearchOutcome {
+    Pending
+    Ready { ticket: Ticket, cost: u32 }
+    Failed { block: Block }
+}
+
+pub enum SearchInit {
+    Started { search: NavSearch }
+    Blocked { block: Block }
+}
+
+@deterministic
+priv fn heuristic_mm(layer: NavLayer, cell: u32, aim: [f32; 3]) -> u32 {
+    mm_dist(layer.at(cell), aim) * 99u32 / 100u32
+}
+
+@deterministic
+priv fn make_rank(cost: u32, h: u32, cell: u32) -> OpenRank {
+    let f = if cost > 0xffffffffu32 - h { 0xffffffffu32 } else { cost + h }
+    OpenRank { f, h, cell }
+}
+
+@deterministic
+pub fn NavSearch.matches_tiles(s: NavSearch, mesh: NavMesh) -> bool {
+    match (s.tiled_revision, mesh.is_tiled) {
+        (.Some(r), true) => r == mesh.revision
+        (.None, false) => true
+        _ => false
+    }
+}
+
+@deterministic
+pub fn NavSearch.begin(
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    from: [f32; 3],
+    to: Option<[f32; 3]>,
+    leave: Option<LeavingState>,
+) -> SearchInit {
+    let .Some(start) = layer.pick(from) else {
+        return .Blocked { block: Block.new("startOffMesh", .None, .None) }
+    }
+    let stood: Option<u32> = .None
+    let end_opt: Option<u32> = match to {
+        .Some(tp) => match layer.pick(tp) {
+            .Some(ec) => .Some(ec)
+            .None => return .Blocked { block: Block.new("targetOffMesh", .None, .None) }
+        }
+        .None => .None
+    }
+    if v.blocked(layer, from, layer.at(start), .None) is .Some(hit) {
+        if v.wedged(layer, from, layer.at(start)) {
+            let best_d = 0.0f32
+            let best_n: u32 = 0u32
+            let found = false
+            let edges = layer.spans[start.to_u64()].edges
+            for ei in 0u64..edges.len() {
+                let e = edges[ei]
+                if e.link is .None {
+                    let d = horiz_dist(from, layer.at(e.to))
+                    let better = !found || d < best_d || (d == best_d && e.to < best_n)
+                    if better && !v.wedged(layer, from, layer.at(e.to)) {
+                        found = true
+                        best_d = d
+                        best_n = e.to
+                    }
+                }
+            }
+            if !found {
+                let bl = hit
+                bl.reason = "startBlocked"
+                return .Blocked { block: move bl }
+            }
+            stood = .Some(start)
+            start = best_n
+        }
+    }
+    if end_opt is .Some(ec) && to is .Some(tp) {
+        if v.blocked(layer, layer.at(ec), tp, .None) is .Some(hit) {
+            let bl = hit
+            bl.reason = "targetBlocked"
+            return .Blocked { block: move bl }
+        }
+    }
+    let end_cell = match end_opt { .Some(ec) => ec, .None => start }
+    let aim = match leave { .Some(ls) => ls.toward, .None => layer.at(end_cell) }
+    let labels = SearchLabels.new()
+    labels.insert(SearchLabel { cell: start, cost: 0u32, parent: start, link: .None, closed: false })
+    let open = Vec.new<OpenRank>()
+    open_push(mut open, make_rank(0u32, heuristic_mm(layer, start, aim), start))
+    .Started {
+        search: NavSearch {
+            start
+            stood
+            end: end_cell
+            started_on: v.revision.clone()
+            tiled_revision: if mesh.is_tiled { .Some(mesh.revision.clone()) } else { .None }
+            open: move open
+            labels: move labels
+            expansions: 0u64
+            blockers: Vec.new<Block>()
+            leave
+            near: .None
+            partial: false
+        }
+    }
+}
+
+@deterministic
+pub fn NavSearch.new_direct(v: LiveView, mesh: NavMesh, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> SearchInit {
+    NavSearch.begin(v, mesh, layer, from, .Some(to), .None)
+}
+
+@deterministic
+pub fn NavSearch.new_partial(v: LiveView, mesh: NavMesh, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> SearchInit {
+    let is_free = match layer.pick(to) {
+        .Some(ec) => v.blocked(layer, layer.at(ec), to, .None) is .None
+        .None => false
+    }
+    let near: Option<[f32; 3]> = if is_free { .None } else {
+        match v.beside(layer, from, to) { .Some(c) => .Some(layer.at(c)), .None => .None }
+    }
+    let dest = match near { .Some(np) => np, .None => to }
+    let init = NavSearch.begin(v, mesh, layer, from, .Some(dest), .None)
+    match init {
+        .Started { search } => {
+            search.near = near
+            search.partial = true
+            .Started { search: move search }
+        }
+        .Blocked { block } => .Blocked { block: move block }
+    }
+}
+
+@deterministic
+pub fn NavSearch.new_leave(v: LiveView, mesh: NavMesh, layer: NavLayer, from: [f32; 3], toward: [f32; 3], open: [bool; 4], half: Option<f32>) -> SearchInit {
+    if !open[0u64] && !open[1u64] && !open[2u64] && !open[3u64] {
+        return .Blocked { block: Block.new("noExit", .None, .None) }
+    }
+    let ls = LeavingState { toward, open, half, best_cost: 0u32, best_cell: 0u32, has_best: false }
+    NavSearch.begin(v, mesh, layer, from, .None, .Some(ls))
+}
+
+@deterministic
+priv fn NavSearch.trace(
+    s: NavSearch,
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    profile: str,
+    to: [f32; 3],
+) -> SearchOutcome fails { NavError } {
+    let cells = Vec.new<u32>()
+    let tag_pos = Vec.new<u64>()
+    let tag_link = Vec.new<u16>()
+    let cur = s.end
+    while true {
+        if cells.len() >= MAX_ROUTE {
+            return .Failed { block: Block.new("routeLimit", .None, .None) }
+        }
+        cells.push(cur)
+        if cur == s.start { break }
+        let .Some(step) = s.labels.get(cur) else { fail nav_err("invalid navigation predecessor") }
+        if step.link is .Some(lid) {
+            tag_pos.push(cells.len())
+            tag_link.push(lid)
+        }
+        cur = step.parent
+    }
+    // Reverse cells
+    let lo: u64 = 0u64
+    let hi: u64 = cells.len() - 1u64
+    while lo < hi {
+        cells.swap(lo, hi)
+        lo += 1u64
+        hi -= 1u64
+    }
+    let links = Vec.with_capacity<TicketLinkEntry>(tag_pos.len())
+    let ti = tag_pos.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        links.push(TicketLinkEntry { index: cells.len() - 1u64 - tag_pos[ti], link_id: tag_link[ti] })
+    }
+    let ticket = Ticket {
+        mesh_revision: mesh.revision.clone()
+        navigation_revision: v.revision.clone()
+        profile: profile.clone()
+        actor: match v.actor { .Some(a) => .Some(a.clone()), .None => .None }
+        cells: move cells
+        links: move links
+        to
+    }
+    if ticket.verify(v, mesh, layer, terrain, physics, 0u64)? is .Some((_, hit)) {
+        let bl = hit
+        bl.reason = "changedDuringSearch"
+        return .Failed { block: move bl }
+    }
+    let end_cost = match s.labels.get(s.end) { .Some(l) => l.cost, .None => 0u32 }
+    .Ready { ticket: move ticket, cost: end_cost }
+}
+
+@deterministic
+priv fn blockers_contains(xs: [Block], b: Block) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == b { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn NavSearch.advance(
+    mut s: NavSearch,
+    v: LiveView,
+    mesh: NavMesh,
+    layer: NavLayer,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    profile: str,
+    to: [f32; 3],
+    budget: u64,
+    capacity: u64,
+) -> SearchOutcome fails { NavError } {
+    if s.end.to_u64() >= layer.len() {
+        fail nav_err("navigation search belongs to another bake")
+    }
+    let aim = match s.leave { .Some(ls) => ls.toward, .None => layer.at(s.end) }
+    for _step in 0u64..budget {
+        // Peek top of open heap (skip stale closed/higher-cost duplicates)
+        while !s.open.is_empty() {
+            let top = s.open[0u64]
+            let is_stale = match s.labels.get(top.cell) {
+                .Some(lbl) => lbl.closed || make_rank(lbl.cost, top.h, top.cell).f != top.f
+                .None => true
+            }
+            if is_stale { let _ = open_pop(mut s.open) } else { break }
+        }
+        if s.leave is .Some(ls) {
+            if ls.has_best {
+                let done = s.open.is_empty() || s.open[0u64].f >= ls.best_cost
+                if done {
+                    s.end = ls.best_cell
+                    return s.trace(v, mesh, layer, terrain, physics, profile, layer.at(ls.best_cell))?
+                }
+            }
+        }
+        let .Some(top_node) = open_pop(mut s.open) else { break }
+        let n = top_node.cell
+        if n.to_u64() >= layer.len() { fail nav_err("navigation search belongs to another bake") }
+        let .Some(cost) = s.labels.mark_closed(n) else { fail nav_err("invalid navigation frontier") }
+        s.expansions += 1u64
+        if s.leave is .Some(ls) {
+            let ls_mut = ls
+            let offered = ls_mut.offer(layer, n, cost)
+            s.leave = .Some(ls_mut)
+            if offered { continue }
+        } else if n == s.end {
+            return s.trace(v, mesh, layer, terrain, physics, profile, to)?
+        }
+        let edges = layer.spans[n.to_u64()].edges
+        for ei in 0u64..edges.len() {
+            let edge = edges[ei]
+            let prior = s.labels.get(edge.to)
+            if prior is .Some(pl) {
+                if pl.closed || pl.cost <= cost { continue }
+            }
+            if cost > 0xffffffffu32 - edge.cost { continue }
+            let next_cost = cost + edge.cost
+            if prior is .Some(pl) {
+                if pl.cost <= next_cost { continue }
+            }
+            if v.check_edge(mesh, layer, terrain, physics, n, edge)? is .Some(hit) {
+                if s.blockers.len() < 16u64 && !blockers_contains(s.blockers.view_of(), hit) {
+                    s.blockers.push(move hit)
+                }
+                continue
+            }
+            if prior is .None && s.labels.items.len() >= capacity {
+                return .Failed { block: Block.new("frontierLimit", .None, .None) }
+            }
+            let left = heuristic_mm(layer, edge.to, aim)
+            s.labels.insert(SearchLabel { cell: edge.to, cost: next_cost, parent: n, link: edge.link, closed: false })
+            open_push(mut s.open, make_rank(next_cost, left, edge.to))
+        }
+    }
+    // Drain stale entries from open heap to accurately detect emptiness
+    while !s.open.is_empty() {
+        let top = s.open[0u64]
+        let is_stale = match s.labels.get(top.cell) {
+            .Some(lbl) => lbl.closed || make_rank(lbl.cost, top.h, top.cell).f != top.f
+            .None => true
+        }
+        if is_stale { let _ = open_pop(mut s.open) } else { break }
+    }
+    if s.open.is_empty() {
+        if s.leave is .Some(ls) {
+            if ls.has_best {
+                s.end = ls.best_cell
+                return s.trace(v, mesh, layer, terrain, physics, profile, layer.at(ls.best_cell))?
+            }
+        }
+        if s.partial && s.started_on == v.revision {
+            let goal_v = pe_math.Vec3.from_array(aim)
+            let best_d2 = 0.0f32
+            let best_cost: u32 = 0u32
+            let best_cell: u32 = 0u32
+            let found = false
+            for li in 0u64..s.labels.items.len() {
+                let lbl = s.labels.items[li]
+                let d2 = pe_math.Vec3.from_array(layer.at(lbl.cell)).sub(goal_v).length_squared()
+                let better = if !found { true } else {
+                    match total_cmp_f32(d2, best_d2) {
+                        .Less => true
+                        .Greater => false
+                        .Equal => lbl.cost < best_cost || (lbl.cost == best_cost && lbl.cell < best_cell)
+                    }
+                }
+                if better {
+                    found = true; best_d2 = d2; best_cost = lbl.cost; best_cell = lbl.cell
+                }
+            }
+            if found {
+                s.end = best_cell
+                s.near = .Some(layer.at(best_cell))
+                return s.trace(v, mesh, layer, terrain, physics, profile, layer.at(best_cell))?
+            }
+        }
+        let reason = if s.started_on != v.revision {
+            "changedDuringSearch"
+        } else if s.leave is .Some(_) {
+            "noExit"
+        } else {
+            "disconnected"
+        }
+        let bl = if !s.blockers.is_empty() {
+            let first = s.blockers[0u64].clone_block()
+            first.reason = reason
+            first
+        } else {
+            Block.new(reason, .None, .None)
+        }
+        .Failed { block: move bl }
+    } else {
+        .Pending
+    }
+}
+
+@deterministic
+pub fn NavSearch.waits(s: NavSearch, layer: NavLayer) -> bool {
+    s.end.to_u64() < layer.len() && !s.open.is_empty()
+}
+
+@deterministic
+pub fn NavSearch.len(s: NavSearch) -> u64 { s.labels.items.len() }
+
+@deterministic
+pub fn NavSearch.touches(s: NavSearch, cells: [u32]) -> bool {
+    if sorted_u32_contains(cells, s.end) { return true }
+    for i in 0u64..s.labels.items.len() {
+        if sorted_u32_contains(cells, s.labels.items[i].cell) { return true }
+    }
+    false
+}
+
+// ============================================================================
+// High-Level Mesh Query Entrypoints (`route`, `check`, `regions`, `overlay`, `NavProbe`)
+// ============================================================================
+
+pub struct RouteResult {
+    pub status: str
+    pub reachable: Option<bool>
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+    pub path: Vec<[f32; 3]>
+    pub funnel: Vec<[f32; 3]>
+    pub polygons: Vec<u32>
+    pub cost_m: Option<f32>
+    pub ticket: Option<Ticket>
+    pub handoff: Option<Handoff>
+    pub reason: Option<str>
+    pub blocked: Option<Block>
+    pub blockers: Vec<Block>
+    pub expansions: u64
+    pub visited: u64
+    pub budget: u64
+    pub mesh_revision: str
+    pub navigation_revision: str
+    pub profile: str
+}
+
+@deterministic
+pub fn route_request_start(r: RouteRequest, p: Profile, physics: NavPhysics) -> [f32; 3] fails { NavError } {
+    let a = match (r.actor, r.from) {
+        (.Some(aid), .None) => p.check_actor(physics, aid)?
+        (.None, .Some(pt)) => pt
+        _ => fail nav_err("choose one navigation start: actor or from")
+    }
+    if !finite_point(a) || !finite_point(r.to) {
+        fail nav_err("navigation uses finite [x,y,z] feet within +/-100000 metres")
+    }
+    a
+}
+
+@deterministic
+pub fn NavMesh.route(m: NavMesh, terrain: NavTerrain, physics: NavPhysics, r: RouteRequest, available: u64) -> RouteResult fails { NavError } {
+    m.route_in(terrain, physics, r, available, LevelFrame.empty())?
+}
+
+@deterministic
+pub fn NavMesh.route_in(
+    m: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    r: RouteRequest,
+    available: u64,
+    frame: LevelFrame,
+) -> RouteResult fails { NavError } {
+    if r.budget is .Some(b) {
+        if b == 0u64 || b > MAX_EXPANSIONS { fail nav_err("navigation budget 1..=${MAX_EXPANSIONS}") }
+    }
+    let req_b = match r.budget { .Some(b) => b, .None => MAX_EXPANSIONS }
+    let budget = if available < req_b { available } else { req_b }
+    let budget = if budget > MAX_EXPANSIONS { MAX_EXPANSIONS } else { budget }
+    let v = LiveView.new(m, physics, r.profile, r.actor)?
+    let layer = m.layer_view(r.profile)?
+    let start = route_request_start(r, layer.profile, physics)?
+    let leave = frame.leave_plan(r.to_level, r.exit, r.to)?
+    let init = match leave {
+        .Some(lp) => match lp.exit {
+            .Some(ex) => NavSearch.new_direct(v, m, layer, start, ex)
+            .None => {
+                let open: [bool; 4] = [
+                    lp.sides[0u64] is .Some(_),
+                    lp.sides[1u64] is .Some(_),
+                    lp.sides[2u64] is .Some(_),
+                    lp.sides[3u64] is .Some(_),
+                ]
+                NavSearch.new_leave(v, m, layer, start, lp.toward, open, lp.half)
+            }
+        }
+        .None => NavSearch.new_direct(v, m, layer, start, r.to)
+    }
+    let to_pt = if leave is .Some(_) && r.exit is .Some(ex) { ex } else { r.to }
+    let expansions: u64 = 0u64
+    let visited: u64 = 0u64
+    let blockers = Vec.new<Block>()
+    let outcome = match init {
+        .Blocked { block } => SearchOutcome.Failed { block: move block }
+        .Started { search } => {
+            let out = search.advance(v, m, layer, terrain, physics, r.profile, to_pt, budget, MAX_EXPANSIONS)?
+            expansions = search.expansions
+            visited = search.len()
+            for bi in 0u64..search.blockers.len() { blockers.push(search.blockers[bi].clone_block()) }
+            out
+        }
+    }
+    match outcome {
+        .Pending => RouteResult {
+            status: "budget", reachable: .None, from: start, to: r.to,
+            path: Vec.new<[f32; 3]>(), funnel: Vec.new<[f32; 3]>(), polygons: Vec.new<u32>(),
+            cost_m: .None, ticket: .None, handoff: .None, reason: .Some(EXHAUSTED),
+            blocked: .None, blockers: move blockers, expansions, visited, budget,
+            mesh_revision: m.revision.clone(), navigation_revision: v.revision.clone(), profile: r.profile.clone(),
+        }
+        .Failed { block } => RouteResult {
+            status: "blocked", reachable: .Some(false), from: start, to: r.to,
+            path: Vec.new<[f32; 3]>(), funnel: Vec.new<[f32; 3]>(), polygons: Vec.new<u32>(),
+            cost_m: .None, ticket: .None, handoff: .None, reason: .Some(block.reason.clone()),
+            blocked: .Some(move block), blockers: move blockers, expansions, visited, budget,
+            mesh_revision: m.revision.clone(), navigation_revision: v.revision.clone(), profile: r.profile.clone(),
+        }
+        .Ready { ticket, cost } => {
+            let path = ticket.path(layer)
+            let funnel = ticket.funnel_path(layer, start)
+            let polys = if r.polygons { ticket.polygons(layer) } else { Vec.new<u32>() }
+            let ho: Option<Handoff> = match leave {
+                .Some(lp) => lp.handoff(layer, ticket.to)
+                .None => .None
+            }
+            RouteResult {
+                status: "ready", reachable: .Some(true), from: start, to: r.to,
+                path: move path, funnel: move funnel, polygons: move polys,
+                cost_m: .Some(cost.to_f32() / 1000.0f32), ticket: .Some(move ticket),
+                handoff: move ho, reason: .None, blocked: .None, blockers: move blockers,
+                expansions, visited, budget,
+                mesh_revision: m.revision.clone(), navigation_revision: v.revision.clone(), profile: r.profile.clone(),
+            }
+        }
+    }
+}
+
+pub struct CheckResult {
+    pub valid: bool
+    pub changed: bool
+    pub mesh_revision: str
+    pub navigation_revision: str
+    pub from_index: u64
+    pub invalidated_at: Option<u64>
+    pub reason: Option<str>
+    pub blocked: Option<Block>
+}
+
+@deterministic
+pub fn NavMesh.check(m: NavMesh, terrain: NavTerrain, physics: NavPhysics, req: RouteCheck) -> CheckResult fails { NavError } {
+    if req.ticket.mesh_revision != m.revision {
+        return CheckResult {
+            valid: false, changed: true, mesh_revision: m.revision.clone(), navigation_revision: "",
+            from_index: req.from_index, invalidated_at: .Some(0u64),
+            reason: .Some("meshChanged"), blocked: .Some(Block.new("meshChanged", .None, .None)),
+        }
+    }
+    let v = LiveView.new(m, physics, req.ticket.profile, req.ticket.actor)?
+    let layer = m.layer_view(req.ticket.profile)?
+    let hit = req.ticket.verify(v, m, layer, terrain, physics, req.from_index)?
+    match hit {
+        .None => CheckResult {
+            valid: true, changed: v.revision != req.ticket.navigation_revision,
+            mesh_revision: m.revision.clone(), navigation_revision: v.revision.clone(),
+            from_index: req.from_index, invalidated_at: .None, reason: .None, blocked: .None,
+        }
+        .Some((idx, bl)) => CheckResult {
+            valid: false, changed: v.revision != req.ticket.navigation_revision,
+            mesh_revision: m.revision.clone(), navigation_revision: v.revision.clone(),
+            from_index: req.from_index, invalidated_at: .Some(idx),
+            reason: .Some(bl.reason.clone()), blocked: .Some(move bl),
+        }
+    }
+}
+
+/// Computes strongly connected regions (`regions.rs::Mesh::regions`).
+@deterministic
+pub fn NavMesh.regions(
+    m: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    profile: str,
+    actor: Option<str>,
+    from: Option<[f32; 3]>,
+    offset: u64,
+    limit: u64,
+) -> RegionsReport fails { NavError } {
+    if limit == 0u64 || limit > 256u64 { fail nav_err("navigation page limit 1-256") }
+    let v = LiveView.new(m, physics, profile, actor)?
+    let layer = m.layer_view(profile)?
+    let start: Option<[f32; 3]> = match (actor, from) {
+        (.Some(aid), .None) => .Some(layer.profile.check_actor(physics, aid)?)
+        (.None, .Some(pt)) => {
+            if !finite_point(pt) { fail nav_err("non-finite from point") }
+            .Some(pt)
+        }
+        (.None, .None) => .None
+        _ => fail nav_err("choose one navigation start: actor or from:[x,y,z]")
+    }
+    let n = layer.len()
+    let blocked = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        let pt = layer.at(i.to_u32())
+        blocked.push(v.blocked(layer, pt, pt, .None) is .Some(_))
+    }
+    let outgoing = Vec.with_capacity<Vec<u64>>(n)
+    let incoming = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n {
+        outgoing.push(Vec.new<u64>())
+        incoming.push(Vec.new<u64>())
+    }
+    for i in 0u64..n {
+        if blocked[i] { continue }
+        let edges = layer.spans[i].edges
+        for ei in 0u64..edges.len() {
+            let e = edges[ei]
+            let j = e.to.to_u64()
+            let both = e.link is .None && layer.joined(e.to, i.to_u32())
+            if (both && j < i) || blocked[j] { continue }
+            if v.check_edge(m, layer, terrain, physics, i.to_u32(), e)? is .None {
+                outgoing[i].push(j)
+                incoming[j].push(i)
+            }
+            if both {
+                let rev_e = NavEdge { to: i.to_u32(), cost: e.cost, link: e.link, sides: e.sides }
+                if v.check_edge(m, layer, terrain, physics, e.to, rev_e)? is .None {
+                    outgoing[j].push(i)
+                    incoming[i].push(j)
+                }
+            }
+        }
+    }
+    let labels = kosaraju_scc(n, blocked.view_of(), outgoing.view_of(), incoming.view_of())
+    let reg_ids = Vec.new<u32>()
+    let blocked_count: u64 = 0u64
+    for i in 0u64..n {
+        match labels[i] {
+            .None => { blocked_count += 1u64 }
+            .Some(rid) => { let _ = sorted_u32_insert(mut reg_ids, rid.to_u32()) }
+        }
+    }
+    let nregs = reg_ids.len()
+    if offset > nregs { fail nav_err("navigation offset beyond end") }
+    let r_cells = Vec.filled<u64>(nregs, 0u64)
+    let r_min = Vec.filled<[f32; 3]>(nregs, [0.0f32, 0.0f32, 0.0f32])
+    let r_max = Vec.filled<[f32; 3]>(nregs, [0.0f32, 0.0f32, 0.0f32])
+    let r_out = Vec.with_capacity<Vec<u32>>(nregs)
+    let r_in = Vec.with_capacity<Vec<u32>>(nregs)
+    for _ in 0u64..nregs { r_out.push(Vec.new<u32>()); r_in.push(Vec.new<u32>()) }
+
+    for i in 0u64..n {
+        let .Some(rid) = labels[i] else { continue }
+        let slot = find_u32_idx(reg_ids.view_of(), rid.to_u32())
+        let pt = layer.at(i.to_u32())
+        if r_cells[slot] == 0u64 { r_min[slot] = pt; r_max[slot] = pt }
+        r_cells[slot] += 1u64
+        for k in 0u64..3u64 {
+            r_min[slot][k] = pe_math.f32_min(r_min[slot][k], pt[k])
+            r_max[slot][k] = pe_math.f32_max(r_max[slot][k], pt[k])
+        }
+        for oi in 0u64..outgoing[i].len() {
+            if labels[outgoing[i][oi]] is .Some(dst) {
+                if dst != rid { let _ = sorted_u32_insert(mut r_out[slot], dst.to_u32()) }
+            }
+        }
+        for ii in 0u64..incoming[i].len() {
+            if labels[incoming[i][ii]] is .Some(src) {
+                if src != rid { let _ = sorted_u32_insert(mut r_in[slot], src.to_u32()) }
+            }
+        }
+    }
+    let root: Option<u64> = match start {
+        .Some(sp) => match layer.pick(sp) {
+            .Some(c) => labels[c.to_u64()]
+            .None => .None
+        }
+        .None => .None
+    }
+    let seen = Vec.new<u32>()
+    let reachable_cells: u64 = 0u64
+    if root is .Some(r0) {
+        let stack = Vec.new<u32>()
+        stack.push(r0.to_u32())
+        while !stack.is_empty() {
+            let last = stack.len() - 1u64
+            let id = stack[last]
+            stack.truncate(last)
+            if sorted_u32_insert(mut seen, id) {
+                let sl = find_u32_idx(reg_ids.view_of(), id)
+                reachable_cells += r_cells[sl]
+                for oi in 0u64..r_out[sl].len() { stack.push(r_out[sl][oi]) }
+            }
+        }
+    }
+    let sx = layer.grid.spacing[0u64]
+    let sz = layer.grid.spacing[1u64]
+    let end = if offset + limit < nregs { offset + limit } else { nregs }
+    let rows = Vec.with_capacity<RegionRow>(end - offset)
+    for slot in offset..end {
+        let rid = reg_ids[slot]
+        let mn = r_min[slot]
+        let mx = r_max[slot]
+        let out_c = Vec.with_capacity<u32>(r_out[slot].len())
+        for k in 0u64..r_out[slot].len() { out_c.push(r_out[slot][k]) }
+        let in_c = Vec.with_capacity<u32>(r_in[slot].len())
+        for k in 0u64..r_in[slot].len() { in_c.push(r_in[slot][k]) }
+        rows.push(RegionRow {
+            id: rid.to_u64()
+            example: layer.at(rid)
+            cells: r_cells[slot]
+            horizontal_area: sx * sz * r_cells[slot].to_f32()
+            bounds: [mn[0u64] - sx * 0.5f32, mn[1u64], mn[2u64] - sz * 0.5f32, mx[0u64] + sx * 0.5f32, mx[1u64], mx[2u64] + sz * 0.5f32]
+            outgoing: move out_c
+            incoming: move in_c
+            reachable: match root { .Some(_) => .Some(sorted_u32_contains(seen.view_of(), rid)), .None => .None }
+        })
+    }
+    RegionsReport {
+        profile: profile.clone()
+        mesh_revision: m.revision.clone()
+        navigation_revision: v.revision.clone()
+        total: nregs
+        free_cells: n - blocked_count
+        blocked_cells: blocked_count
+        start_region: root
+        reachable_cells: match root { .Some(_) => .Some(reachable_cells), .None => .None }
+        rows: move rows
+    }
+}
+
+@deterministic
+priv fn find_u32_idx(xs: [u32], needle: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < needle { lo = mid + 1u64 }
+        else if xs[mid] > needle { hi = mid }
+        else { return mid }
+    }
+    0u64
+}
+
+/// Overlay snapshot report used by visual debug & `WalkabilityGrid` extraction (`overlay.rs`).
+pub struct OverlayReport {
+    pub width: u32
+    pub height: u32
+    pub bounds: [f32; 4]
+    pub spacing: [f32; 2]
+    pub walkable: u64
+    pub blocked: u64
+    pub outside: u64
+    pub hidden: u64
+    pub polygons: u64
+    pub portals: u64
+    pub links: u64
+    pub closed: u64
+    pub walkable_rows: Vec<str>
+    pub clear_points: Vec<[f32; 3]>
+    pub mesh_revision: str
+    pub navigation_revision: str
+}
+
+@deterministic
+pub fn NavMesh.overlay(
+    m: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    q: Preview,
+) -> OverlayReport fails { NavError } {
+    if q.ceiling is .Some(cy) {
+        if !std.f32.is_finite(cy) || cy < -100000.0f32 || cy > 100000.0f32 {
+            fail nav_err("navigation ceiling must be in +/-100000 metres")
+        }
+    }
+    if q.to is .None && (q.from is .Some(_) || q.budget is .Some(_)) {
+        fail nav_err("navigation overlay needs to:[x,y,z] with from or budget")
+    }
+    let v = LiveView.new(m, physics, q.profile, q.actor)?
+    let layer = m.layer_view(q.profile)?
+    let grid = layer.grid
+    let closed: u64 = 0u64
+    for i in 0u64..m.config.links.len() {
+        if v.check_link(m, layer, terrain, physics, i.to_u16())? is .Some(_) {
+            closed += 1u64
+        }
+    }
+    let free: u64 = 0u64
+    let blocked: u64 = 0u64
+    let outside: u64 = 0u64
+    let hidden: u64 = 0u64
+    let rows = Vec.with_capacity<str>(grid.height)
+    let clear_points = Vec.new<[f32; 3]>()
+    for row in 0u64..grid.height {
+        let row_bytes = std.bytes.Bytes.with_capacity(grid.width)
+        for col in 0u64..grid.width {
+            let state: u8 = 45u8 // '-'
+            let cvec = layer.columns[row * grid.width + col]
+            for ci in 0u64..cvec.len() {
+                let at = layer.at(cvec[ci])
+                let vis = match q.ceiling { .Some(cy) => at[1u64] <= cy, .None => true }
+                if !vis {
+                    hidden += 1u64
+                    continue
+                }
+                if v.blocked(layer, at, at, .None) is .Some(_) {
+                    blocked += 1u64
+                    if state == 45u8 { state = 48u8 } // '0'
+                } else {
+                    free += 1u64
+                    if q.every_point || free <= OVERLAY_MOST_DOTS {
+                        clear_points.push(at)
+                    }
+                    state = 49u8 // '1'
+                }
+            }
+            if state == 45u8 { outside += 1u64 }
+            row_bytes.push_byte(state)
+        }
+        rows.push(std.text.from_utf8_lossy(row_bytes.view_of()))
+    }
+    let polys_vis: u64 = 0u64
+    for pi in 0u64..layer.polygons.len() {
+        let p = layer.polygons[pi]
+        let drawn = for i in 0u64..4u64 {
+            let a = p.corners[i]
+            let b = p.corners[(i + 1u64) % 4u64]
+            let va = match q.ceiling { .Some(cy) => a[1u64] <= cy, .None => true }
+            let vb = match q.ceiling { .Some(cy) => b[1u64] <= cy, .None => true }
+            if va && vb { break true }
+        } else { false }
+        if drawn { polys_vis += 1u64 }
+    }
+    let portals_vis: u64 = 0u64
+    for pi in 0u64..layer.portals.len() {
+        let pt = layer.portals[pi]
+        let va = match q.ceiling { .Some(cy) => pt.points[0u64][1u64] <= cy, .None => true }
+        let vb = match q.ceiling { .Some(cy) => pt.points[1u64][1u64] <= cy, .None => true }
+        if va && vb { portals_vis += 1u64 }
+    }
+    OverlayReport {
+        width: grid.width.to_u32()
+        height: grid.height.to_u32()
+        bounds: grid.bounds
+        spacing: grid.spacing
+        walkable: free
+        blocked
+        outside
+        hidden
+        polygons: polys_vis
+        portals: portals_vis
+        links: m.config.links.len()
+        closed
+        walkable_rows: move rows
+        clear_points: move clear_points
+        mesh_revision: m.revision.clone()
+        navigation_revision: v.revision.clone()
+    }
+}
+
+/// Shared read-only navigation probe for batched path-cost queries (`search.rs::NavProbe`).
+pub struct NavProbe {
+    pub view: LiveView
+    pub profile: str
+    pub start: [f32; 3]
+}
+
+@deterministic
+pub fn NavProbe.new(
+    mesh: NavMesh,
+    physics: NavPhysics,
+    profile: str,
+    actor: Option<str>,
+    from: Option<[f32; 3]>,
+) -> NavProbe fails { NavError } {
+    let layer = mesh.layer_view(profile)?
+    let nav_actor: Option<str> = .None
+    let start: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    match (actor, from) {
+        (.Some(aid), .None) => {
+            match try layer.profile.check_actor(physics, aid) {
+                .Ok(feet) => { nav_actor = .Some(aid.clone()); start = feet }
+                .Err(_) => {
+                    let .Some(e) = physics.body_view(aid) else { fail nav_err("unknown navigation start actor ${aid}") }
+                    nav_actor = .None
+                    start = e.pose.translation
+                }
+            }
+        }
+        (.Some(aid), .Some(pt)) => {
+            nav_actor = if (try layer.profile.check_actor(physics, aid)).is_ok() { .Some(aid.clone()) } else { .None }
+            start = pt
+        }
+        (.None, .Some(pt)) => { nav_actor = .None; start = pt }
+        (.None, .None) => fail nav_err("reachable/pathCost requires an actor or origin")
+    }
+    if !finite_point(start) { fail nav_err("navigation start outside +/-100000 m") }
+    let view = LiveView.new(mesh, physics, profile, nav_actor)?
+    NavProbe { view: move view, profile: profile.clone(), start }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeCost {
+    pub cost_m: Option<f32>
+    pub expansions: u64
+    pub exhausted: bool
+}
+
+@deterministic
+pub fn NavProbe.path_cost(
+    probe: NavProbe,
+    mesh: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    to: [f32; 3],
+    budget: u64,
+) -> ProbeCost fails { NavError } {
+    if !finite_point(to) { return ProbeCost { cost_m: .None, expansions: 0u64, exhausted: false } }
+    let layer = mesh.layer_view(probe.profile)?
+    let init = NavSearch.new_direct(probe.view, mesh, layer, probe.start, to)
+    let search = match init {
+        .Started { search } => search
+        .Blocked { .. } => return ProbeCost { cost_m: .None, expansions: 0u64, exhausted: false }
+    }
+    if budget == 0u64 { return ProbeCost { cost_m: .None, expansions: 0u64, exhausted: true } }
+    let out = search.advance(probe.view, mesh, layer, terrain, physics, probe.profile, to, budget, MAX_EXPANSIONS)?
+    match out {
+        .Ready { cost, .. } => ProbeCost { cost_m: .Some(cost.to_f32() / 1000.0f32), expansions: search.expansions, exhausted: false }
+        .Failed { .. } => ProbeCost { cost_m: .None, expansions: search.expansions, exhausted: false }
+        .Pending => ProbeCost { cost_m: .None, expansions: search.expansions, exhausted: true }
+    }
+}
+
+/// Parallel batch path-cost evaluation over `SimPool` (bit-exact identical across 1..N threads).
+@deterministic
+pub fn batch_path_costs(
+    probe: NavProbe,
+    mesh: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    targets: [[f32; 3]],
+    budget: u64,
+) -> Vec<ProbeCost> {
+    let n = targets.len()
+    let out = Vec.filled<ProbeCost>(n, ProbeCost { cost_m: .None, expansions: 0u64, exhausted: false })
+    if n == 0u64 { return out }
+    let chunk_size: u64 = if n >= 16u64 { 4u64 } else { n }
+    std.sync.SimPool.par_chunks_mut<ProbeCost>(
+        mut out.items.slice_mut(0u64, n),
+        chunk_size,
+        |ci, mut chunk| {
+            let base = ci * chunk_size
+            for k in 0u64..chunk.len() {
+                let res = try probe.path_cost(mesh, terrain, physics, targets[base + k], budget)
+                chunk[k] = match res {
+                    .Ok(pc) => pc
+                    .Err(_) => ProbeCost { cost_m: .None, expansions: 0u64, exhausted: false }
+                }
+            }
+        },
+    )
+    out
+}

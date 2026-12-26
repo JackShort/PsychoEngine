@@ -1,0 +1,1631 @@
+/// Comprehensive unit, CSG, bevel, UV, PBR finish/bake, preview, `PEMODEL1`/GLB,
+/// `AuthorPlugin`, `SimPool` 1T==4T, hostile `--fuel` + `MemoryBudget`, and `verify` PBT tests
+/// for `pe-modeler`.
+namespace pe_modeler
+
+priv fn near_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. Faults, DoS Bounds, and 2D Profiles (`earcut` + `poly_bool`)
+// ============================================================================
+
+test "fault_nearest_and_brief_are_bounded_against_huge_strings" {
+    let opts: [str; 3] = ["box", "cylinder", "bevel"]
+    assert nearest("cylindr", opts) == .Some("cylinder")
+    assert nearest("Bevle", opts) == .Some("bevel")
+    assert nearest("zebra", opts) is .None
+
+    assert brief("short", 20u64) == "short"
+    let big = Vec.filled<u8>(10_000u64, 97u8)
+    let big_str = std.text.from_utf8(big)?
+    assert nearest(big_str, opts) is .None
+    let f = Fault.new("bad_name", big_str).with_part(big_str).short()
+    assert f.message.len < 5_000u64
+    if f.part is .Some(p) { assert p.len < 300u64 } else { assert false }
+}
+
+test "profiles_2d_booleans_offsets_and_triangulation" {
+    let gear = eval_profile(.Gear { teeth: 8u32, radius: 1.0, depth: 0.15, bore: 0.3 })?
+    assert gear.len() == 1u64 && gear[0u64].holes.len() == 1u64
+    let (_, gtris) = triangulate_contour(gear[0u64])?
+    assert gtris.len() > 20u64
+
+    // 2D Profile Cut: 4x4 rect minus 2x2 rect = area 12
+    let subj = Vec.with_capacity<Profile>(1u64)
+    subj.push(.Rect { size: [4.0, 4.0], round: 0.0 })
+    let tool = Vec.with_capacity<Profile>(1u64)
+    tool.push(.Rect { size: [2.0, 2.0], round: 0.0 })
+    let cut_cs = eval_profile(.Cut { from: move subj, tools: move tool })?
+    assert cut_cs.len() == 1u64 && cut_cs[0u64].holes.len() == 1u64
+    let net_area = ring_signed_area(cut_cs[0u64].outer.pts.view_of()) + ring_signed_area(cut_cs[0u64].holes[0u64].pts.view_of())
+    assert near_f64(net_area, 12.0, 1.0e-6)
+
+    // Outline with Arc & Bezier Curve
+    let segs = Vec.new<Segment2>()
+    segs.push(.Line { end: [2.0, 0.0], name: .Some("base") })
+    segs.push(.Arc { through: [2.5, 1.0], end: [2.0, 2.0], name: .Some("arch") })
+    let ctrls = Vec.with_capacity<[f64; 2]>(1u64); ctrls.push([1.0, 2.5])
+    segs.push(.Curve { controls: move ctrls, end: [0.0, 2.0], name: .Some("top") })
+    segs.push(.Line { end: [0.0, 0.0], name: .Some("left") })
+    let ol = eval_profile(.Outline { start: [0.0, 0.0], segments: move segs })?
+    assert ol.len() == 1u64 && ring_signed_area(ol[0u64].outer.pts.view_of()) > 4.0
+}
+
+// ============================================================================
+// 2. 3D Primitives, Sweeps, Extrude, Revolve, Loft (Closure + Exact Volumes)
+// ============================================================================
+
+test "primitives_and_sweeps_are_watertight_with_exact_volumes" {
+    let bx = shape_box([2.0, 3.0, 4.0], 0.0, .None)?
+    assert bx.closure().is_closed() && near_f64(bx.volume(), 24.0, 1.0e-9) && near_f64(bx.area(), 52.0, 1.0e-9)
+
+    let rbx = shape_box([2.0, 2.0, 2.0], 0.25, .Some(3u32))?
+    assert rbx.closure().is_closed() && rbx.volume() > 6.5 && rbx.volume() < 8.0
+
+    let wd = shape_wedge([2.0, 2.0, 2.0], 0.0)?
+    assert wd.closure().is_closed() && near_f64(wd.volume(), 4.0, 1.0e-9)
+
+    let cyl = shape_cylinder(1.0, .Some(1.0), 2.0, .Y, .Some(64u32))?
+    assert cyl.closure().is_closed() && near_f64(cyl.volume(), 2.0 * pe_math.PI_F64, 0.02)
+
+    let cone = shape_cylinder(1.0, .Some(0.0), 3.0, .Y, .Some(48u32))?
+    assert cone.closure().is_closed() && near_f64(cone.volume(), pe_math.PI_F64, 0.03)
+
+    let tube = shape_tube(1.0, 0.25, 2.0, .Y, .Some(48u32))?
+    let expected_tube = 2.0 * pe_math.PI_F64 * (1.0 - 0.75 * 0.75)
+    assert tube.closure().is_closed() && near_f64(tube.volume(), expected_tube, 0.03)
+
+    let sph = shape_sphere(1.0, .Some(32u32))?
+    // Exact polyhedral volume of a 32x16 UV sphere is ~4.108 vs 4/3*pi = 4.1888 (~1.9% discretization).
+    assert sph.closure().is_closed() && near_f64(sph.volume(), 4.0 * pe_math.PI_F64 / 3.0, 0.10)
+
+    let cap = shape_capsule(0.5, 2.0, .Y, .Some(24u32))?
+    assert cap.closure().is_closed() && cap.volume() > 1.2
+
+    let tor = shape_torus(1.0, 0.25, .Y, .Some(24u32))?
+    let expected_tor = 2.0 * pe_math.PI_F64 * pe_math.PI_F64 * 1.0 * 0.25 * 0.25
+    assert tor.closure().is_closed() && near_f64(tor.volume(), expected_tor, 0.06)
+
+    let ext = shape_extrude(.Gear { teeth: 8u32, radius: 1.0, depth: 0.15, bore: 0.3 }, 0.5, .Y, 1.0, 0.0, .None)?
+    assert ext.closure().is_closed() && ext.volume() > 0.8
+
+    // Revolve a rectangle [r in 0.5..1.0, y in -0.5..0.5] full 360 deg => hollow cylinder volume = pi*(1^2 - 0.5^2)*1
+    let rpts = Vec.new<[f64; 2]>()
+    rpts.push([0.5, -0.5]); rpts.push([1.0, -0.5]); rpts.push([1.0, 0.5]); rpts.push([0.5, 0.5])
+    let rev = shape_revolve(.Polygon { points: move rpts, holes: Vec.new<Vec<[f64; 2]>>() }, .Y, 360.0, .Some(48u32))?
+    assert rev.closure().is_closed() && near_f64(rev.volume(), pe_math.PI_F64 * 0.75, 0.03)
+
+    // Sweep a 1x1 square along a 4m line => volume 4.0
+    let ppts = Vec.new<[f64; 3]>(); ppts.push([0.0, 0.0, 0.0]); ppts.push([0.0, 0.0, 4.0])
+    let sc_empty = Vec.new<f64>()
+    let sw = shape_sweep(.Rect { size: [1.0, 1.0], round: 0.0 }, .Line { points: move ppts, closed: false, round: 0.0 }, sc_empty.view_of(), 0.0, .Some(4u32))?
+    assert sw.closure().is_closed() && near_f64(sw.volume(), 4.0, 1.0e-6)
+
+    // Loft between two squares of height 2m => volume 2.0
+    let lsecs = Vec.with_capacity<LoftSection>(2u64)
+    lsecs.push(LoftSection { profile: .Rect { size: [1.0, 1.0], round: 0.0 }, at: [0.0, 0.0, 0.0], rotate: [0.0, 0.0, 0.0], scale: 1.0 })
+    lsecs.push(LoftSection { profile: .Rect { size: [1.0, 1.0], round: 0.0 }, at: [0.0, 2.0, 0.0], rotate: [0.0, 0.0, 0.0], scale: 1.0 })
+    let lf = shape_loft(lsecs.view_of(), false, .Some(2u32))?
+    assert lf.closure().is_closed() && near_f64(lf.volume(), 2.0, 1.0e-5)
+}
+
+// ============================================================================
+// 3. Pure-Blood 3D CSG Booleans, Cylinder Bore, Slice, Hull, Bevel & Shell
+// ============================================================================
+
+test "csg_booleans_cylinder_bore_bevel_shell_slice_and_hull_are_watertight" {
+    let r = run_modeler_geom_csg_digest()?
+    assert r.all_closed
+    assert near_f64(r.box_vol, 8.0, 1.0e-8)
+    // Two 2x2x2 boxes offset by 1m along X: overlap = 1x2x2 = 4.0, union = 12.0, cut = 4.0!
+    assert near_f64(r.inter_vol, 4.0, 1.0e-5)
+    assert near_f64(r.union_vol, 12.0, 1.0e-5)
+    assert near_f64(r.cut_vol, 4.0, 1.0e-5)
+    // Inclusion-exclusion identity: V(A U B) + V(A n B) == V(A) + V(B)
+    assert near_f64(r.union_vol + r.inter_vol, 16.0, 1.0e-5)
+    // Cylinder r=0.4 (16 segs) bored straight through 2x2x2 box: V = 8 - 2 * pi_16 * 0.16 ~= 7.02
+    assert r.bore_vol > 6.95 && r.bore_vol < 7.08
+    // Bevel trims edges cleanly while reducing volume slightly below 8.0
+    assert r.bevel_vol > 7.4 && r.bevel_vol < 7.95
+    // Open-top shell (wall = 0.2 on 2x2x2 box): cavity = 1.6 * 1.8 * 1.6 = 4.608 => solid = 3.392
+    assert near_f64(r.shell_vol, 3.392, 0.02)
+    // Slice at y=0.25 keeps [0.25, 1.0] => 2 * 0.75 * 2 = 3.0
+    assert near_f64(r.slice_vol, 3.0, 1.0e-6)
+    // Convex hull of two offset 2x2x2 boxes = 3x2x2 = 12.0
+    assert near_f64(r.hull_vol, 12.0, 1.0e-6)
+}
+
+test "modifiers_subdivide_reduce_deform_mirror_array_and_place" {
+    let bx = shape_box([1.0, 2.0, 1.0], 0.0, .None)?
+    let sub1 = mod_subdivide(bx, 1u32, .Some(.Word("all")))?
+    assert sub1.closure().is_closed() && sub1.triangles.len() == bx.triangles.len() * 4u64
+
+    let sph = shape_sphere(1.0, .Some(16u32))?
+    let dec = mod_reduce(sph, 80u32)?
+    assert dec.closure().is_closed() && dec.triangles.len() <= sph.triangles.len()
+
+    let disp = mod_displace(sub1, 0.03, 0.4, .Ridged, 7u32, .Some(2u32), [1.0, 1.0, 1.0])?
+    assert disp.closure().is_closed() && disp.volume() > 0.5
+
+    let tw = mod_twist(sub1, .Y, 45.0)?
+    let tp = mod_taper(sub1, .Y, 0.6)?
+    let bn = mod_bend(sub1, .Y, 30.0, .None, 0.5)?
+    assert tw.closure().is_closed() && tp.closure().is_closed() && bn.closure().is_closed()
+
+    let off_b = mod_transform(shape_box([1.0, 1.0, 1.0], 0.0, .None)?, [1.5, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0])?
+    let mir = mod_mirror(off_b, .X, 0.0, true)?
+    assert mir.closure().is_closed() && near_f64(mir.volume(), 2.0, 1.0e-6)
+
+    let arr = mod_array(shape_box([0.4, 0.4, 0.4], 0.0, .None)?, .Line { count: 4u32, step: [1.0, 0.0, 0.0] })?
+    assert arr.closure().is_closed() && near_f64(arr.volume(), 4.0 * 0.064, 1.0e-6)
+}
+
+// ============================================================================
+// 4. Hostile Recipe Defense (`std.fuel.run_metered` + `MemoryBudget`)
+// ============================================================================
+
+test "hostile_recipe_infinite_loop_caught_by_deterministic_fuel" {
+    // Compiled with `--fuel` (or manual `std.fuel.charge`), runaway loops trip `too_many_steps` cleanly!
+    let code: str = try {
+        let _ = run_recipe_metered("hostile_loop", 2_000u64, DEFAULT_RECIPE_MEM_BYTES, |mut rb| {
+            let i: u64 = 0u64
+            loop {
+                std.fuel.charge(10u64)
+                i += 1u64
+                if i == 1_000_000_000u64 { break }
+            }
+            try {
+                let b = rb.add_box([1.0, 1.0, 1.0], 0.0, .None)?
+                rb.add_part("a", b, .None, .None, .None)?
+                .Ok(())
+            } catch {
+                f => .Err(f)
+            }
+        })?
+        "built"
+    } catch {
+        f => f.code
+    }
+    assert code == "too_many_steps"
+}
+
+test "hostile_recipe_memory_budget_and_polygon_explosion_rejected_cleanly" {
+    // 1. Tight deterministic MemoryBudget stops runaway node allocation cleanly.
+    let mem_code: str = try {
+        let _ = run_recipe_metered("hostile_mem", DEFAULT_RECIPE_FUEL, 2048u64, |mut rb| {
+            try {
+                for _i in 0u64..100u64 {
+                    let _ = rb.add_box([1.0, 1.0, 1.0], 0.0, .None)?
+                }
+                .Ok(())
+            } catch {
+                f => .Err(f)
+            }
+        })?
+        "built"
+    } catch {
+        f => f.code
+    }
+    assert mem_code == "memory_limit_exceeded"
+
+    // 2. Huge array / polygon explosion rejected cleanly.
+    let poly_code: str = try {
+        let _ = build_recipe_metered("hostile_grid", DEFAULT_RECIPE_FUEL, DEFAULT_RECIPE_MEM_BYTES, |mut rb| {
+            try {
+                let b = rb.add_box([1.0, 1.0, 1.0], 0.0, .None)?
+                let g = rb.push_op(.Array { of: b, layout: .Grid { counts: [100u32, 100u32, 100u32], step: [2.0, 2.0, 2.0], centered: false } }, .Some(2u32))?
+                rb.add_part("grid", g, .None, .None, .None)?
+                .Ok(())
+            } catch {
+                f => .Err(f)
+            }
+        })?
+        "built"
+    } catch {
+        f => f.code
+    }
+    assert poly_code == "too_many_triangles"
+
+    // 3. Invalid DAG forward/self reference & bad part names rejected cleanly.
+    let bad_doc = Doc.empty("forged")
+    bad_doc.nodes.push(Node { op: .Mirror { of: 0u32, axis: .X, at: 0.0, both: true }, line: .Some(1u32) })
+    let dag_code: str = try {
+        verify_doc(bad_doc)?
+        "ok"
+    } catch {
+        f => f.code
+    }
+    assert dag_code == "recipe_internal"
+
+    let huge_name_bytes = Vec.filled<u8>(200_000u64, 122u8)
+    let huge_name = std.text.from_utf8(huge_name_bytes) catch { std.Malformed { .. } => "z" }
+    let name_err: (str, u64) = try {
+        let _ = run_recipe_metered("bad_name", DEFAULT_RECIPE_FUEL, DEFAULT_RECIPE_MEM_BYTES, |mut rb| {
+            try {
+                let b = rb.add_box([1.0, 1.0, 1.0], 0.0, .None)?
+                rb.add_part(huge_name, b, .None, .None, .None)?
+                .Ok(())
+            } catch {
+                f => .Err(f)
+            }
+        })?
+        ("built", 0u64)
+    } catch {
+        f => (f.code, f.message.len)
+    }
+    assert name_err.0 == "bad_name" && name_err.1 < 5_000u64
+}
+
+// ============================================================================
+// 5. Full Pipeline: UV, PBR Finish (SimPool 1T==4T), PNG, BC7, Bake, Preview,
+//    PEMODEL1, GLB, Rig/Skin/Morphs, AuthorPlugin & Grants
+// ============================================================================
+
+test "full_pipeline_uv_finish_bake_preview_pemodel1_glb_and_simpool_determinism" {
+    let r1 = std.sync.SimPool.with_threads<ModelerPipelineDigestReport>(1u64, || -> ModelerPipelineDigestReport {
+        run_modeler_uv_finish_bake_digest() catch { Fault { .. } => ModelPipelineZero() }
+    })
+    let r4 = std.sync.SimPool.with_threads<ModelerPipelineDigestReport>(4u64, || -> ModelerPipelineDigestReport {
+        run_modeler_uv_finish_bake_digest() catch { Fault { .. } => ModelPipelineZero() }
+    })
+    assert r1.blake3_hex == r4.blake3_hex
+    assert r1.crate_tris > 20u64 && r1.lantern_tris > 40u64
+    assert r1.uv_charts == 6u64 && r1.uv_fill > 0.3
+    assert r1.color_png_bytes > 100u64
+    assert r1.bc7_bytes == 4096u64 // 64x64 / 16 blocks * 16 B = 4096 B
+    assert r1.bake_filled > 0.2f32
+    assert r1.preview_covered > 100u64
+    assert r1.gpu_stream_words > 10u64
+    assert r1.pemodel_bytes > 24u64
+    assert r1.glb_bytes > 100u64 && r1.glb_issues == 0u64
+}
+
+priv fn ModelPipelineZero() -> ModelerPipelineDigestReport {
+    ModelerPipelineDigestReport {
+        blake3_hex: "", crate_tris: 0u64, lantern_tris: 0u64, uv_charts: 0u64, uv_fill: 0.0,
+        color_png_bytes: 0u64, bc7_bytes: 0u64, bake_filled: 0.0f32, preview_covered: 0u64,
+        gpu_stream_words: 0u64, pemodel_bytes: 0u64, glb_bytes: 0u64, glb_issues: 99u64,
+    }
+}
+
+test "skeleton_skin_weights_clips_morphs_and_pemodel1_roundtrip" {
+    let rb = RecipeBuilder.new("rigged_pillar", DEFAULT_RECIPE_MEM_BYTES)
+    let col = rb.add_cylinder(0.25, .Some(0.25), 2.0, .Y, .Some(12u32))?
+    let col_up = rb.add_transform(col, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    rb.add_part("pillar", col_up, .None, .None, .None)?
+    let bones = Vec.with_capacity<DocBone>(2u64)
+    bones.push(DocBone { name: "root", parent: .None, head: [0.0, 0.0, 0.0], tail: [0.0, 1.0, 0.0], radius: .Some(0.6) })
+    bones.push(DocBone { name: "upper", parent: .Some("root"), head: [0.0, 1.0, 0.0], tail: [0.0, 2.0, 0.0], radius: .Some(0.6) })
+    rb.doc.rig = .Some(DocRig { bones: move bones, skin: Vec.new<str>() })
+
+    let cache = EvalCache.new()
+    let model = evaluate_doc(rb.doc, mut cache)?
+    let .Some(sk) = model.skeleton else { assert false; return }
+    assert sk.bones.len() == 2u64
+    let .Some(w) = sk.weights.get_view(0u64) else { assert false; return }
+    assert w.len() == model.parts[0u64].solid.points.len()
+    for i in 0u64..w.len() {
+        let sum = w[i].weights[0u64] + w[i].weights[1u64] + w[i].weights[2u64] + w[i].weights[3u64]
+        assert std.f32.abs(sum - 1.0f32) < 1.0e-4f32
+    }
+
+    // Morph target test
+    let deltas = Vec.filled<DVec3>(model.parts[0u64].solid.points.len(), DVec3.new(0.0, 0.1, 0.0))
+    model.parts[0u64].morphs.push(MorphTarget { name: "lift", deltas: move deltas })
+    let mw: [(str, f64); 1] = [("lift", 1.0)]
+    let morphed = model.parts[0u64].apply_morphs(mw)
+    assert morphed.closure().is_closed()
+
+    // PEMODEL1 exact roundtrip
+    let pm = model_to_pemodel(model)
+    let raw = write_pemodel1(pm)
+    let .Some(pm2) = read_pemodel1(raw.view_of()) else { assert false; return }
+    assert pm2 == pm
+
+    // GLB with skin attributes validates cleanly
+    let glb = write_glb(model, .None)?
+    assert validate_glb(glb.view_of()).is_empty()
+}
+
+test "author_plugin_commands_schemas_grants_and_session" {
+    let r = run_modeler_author_digest()?
+    assert r.command_count == 10u32
+    assert r.schema_count == 6u32
+    assert r.stock_presets_built == 8u32
+    assert r.stock_parts_built == 5u32
+
+    // Verify `scene.lint` is registered cleanly and exposes its full 12-kind schema with `hearth` (`231d4d729`).
+    let sess = ModelerSession.new() catch { _ => { assert false; return } }
+    let defs = modeler_command_defs()
+    let has_lint_cmd = for i in 0u64..defs.len() { if defs[i].name == "scene.lint" { break true } } else { false }
+    assert has_lint_cmd && defs.len() == 10u64
+    let .Some(lint_schema_str) = modeler_command_input_schema_json("scene.lint") else { assert false; return }
+    assert lint_schema_str.contains("hearth") && !lint_schema_str.contains("forge")
+    assert lint_schema_str.contains("collider") && lint_schema_str.contains("coarse")
+    let lint_schema_v = std.json.Value.parse(lint_schema_str) catch { _ => { assert false; return } }
+    assert lint_schema_v.get_view("properties") is .Some(_)
+    assert guide_topic("model lint") is .Some(_)
+    assert guide_topic("model materials") is .Some(_)
+    let q_words: [str; 2] = ["lint", "scene"]
+    assert guide_search_words("lint scene", q_words).len() == 4u64
+
+    // Read-only context must be denied `model.build` (requires Stage)!
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev0")
+    let denied: bool = try {
+        let _ = sess.cmd_build_preset(ro_ctx, "my_crate", "crate", 1.0, 64u32)?
+        false
+    } catch {
+        f => f.code == "grant_denied"
+    }
+    assert denied
+
+    // Read-only context IS allowed `scene.lint`, while empty grants are denied!
+    let empty_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev0")
+    let lint_denied: bool = try {
+        let _ = sess.cmd_scene_lint(empty_ctx, LintSceneInput.empty(.Some(0.0)), .None, "{}")?
+        false
+    } catch {
+        f => f.code == "grant_denied"
+    }
+    assert lint_denied
+    let lint_ok = sess.cmd_scene_lint(ro_ctx, LintSceneInput.empty(.Some(0.0)), .None, "{}")?
+    assert lint_ok.json.contains("\"ok\":true")
+
+    // Full grant session builds, exports, and compares cleanly!
+    let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let (rev1, _, t1) = sess.cmd_build_preset(full_ctx, "crate_hi", "crate", 1.0, 64u32)?
+    let (rev2, _, t2) = sess.cmd_build_preset(full_ctx, "crate_lo", "crate", 1.0, 64u32)?
+    assert rev1 == 1u64 && rev2 == 2u64 && t1 > 0u64 && t2 == t1
+    let (glb, pem, issues) = sess.cmd_export(full_ctx, "crate_hi")?
+    assert glb.len() > 100u64 && pem.len() > 24u64 && issues == 0u64
+    let (dist, hi_t, lo_t) = sess.cmd_compare(full_ctx, "crate_hi", "crate_lo")?
+    assert near_f64(dist, 0.0, 1.0e-7) && hi_t == lo_t
+}
+
+// ============================================================================
+// 6. `pkg/verify` Seeded Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_csg_inclusion_exclusion_and_slice_conservation" {
+    // PBT 1: Randomized overlapping boxes satisfy exact CSG inclusion-exclusion & closure!
+    verify.property(seed: 9001u64, trials: 12u64) { mut tr =>
+        let ox = tr.int_span(1i64, 15i64).to_f64() * 0.1
+        let oy = tr.int_span(-8i64, 8i64).to_f64() * 0.1
+        let b1 = shape_box([2.0, 2.0, 2.0], 0.0, .None) catch { Fault { .. } => return false }
+        let b2 = mod_transform(
+            shape_box([2.0, 2.0, 2.0], 0.0, .None) catch { Fault { .. } => return false },
+            [ox, oy, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0],
+        ) catch { Fault { .. } => return false }
+        let pair = Vec.with_capacity<Solid>(2u64); pair.push(b1.clone_solid()); pair.push(b2.clone_solid())
+        let u = csg_union(pair.view_of()) catch { Fault { .. } => return false }
+        let inter = csg_intersect(pair.view_of()) catch { Fault { .. } => return false }
+        let tools = Vec.with_capacity<Solid>(1u64); tools.push(b2.clone_solid())
+        let diff = csg_cut(b1, tools.view_of(), .None) catch { Fault { .. } => return false }
+        let vu = u.volume(); let vi = inter.volume(); let vd = diff.volume()
+        u.closure().is_closed() && inter.closure().is_closed() && diff.closure().is_closed()
+            && near_f64(vu + vi, 16.0, 1.0e-4)
+            && near_f64(vd + vi, 8.0, 1.0e-4)
+    }
+
+    // PBT 2: Randomized plane slice conserves exact volume V(top) + V(bottom) == V(box)!
+    verify.property(seed: 9002u64, trials: 16u64) { mut tr =>
+        let y_cut = tr.int_span(-8i64, 8i64).to_f64() * 0.1
+        let bx = shape_box([2.0, 2.0, 2.0], 0.0, .None) catch { Fault { .. } => return false }
+        let top = csg_slice(bx, DVec3.new(0.0, y_cut, 0.0), DVec3.Y, .Some("top_cut")) catch { Fault { .. } => return false }
+        let bot = csg_slice(bx, DVec3.new(0.0, y_cut, 0.0), -DVec3.Y, .Some("bot_cut")) catch { Fault { .. } => return false }
+        top.closure().is_closed() && bot.closure().is_closed()
+            && near_f64(top.volume() + bot.volume(), 8.0, 1.0e-6)
+    }
+}
+
+// ============================================================================
+// 7. origin/main (8cb8a1e02) Parity Tests: Reaches, Coupled Joints,
+//    Export Budgets, Floor Grass Clearings, and Live Editor Hand Tools
+// ============================================================================
+
+test "origin/main 333c7d491: reach chains, hoses, and rams follow connected joints and clips" {
+    // 1. Fixed ram connecting a hinged arm to the base (`settle_reaches` + clip track sampling)
+    let rb = RecipeBuilder.new("hinged_ram", DEFAULT_RECIPE_MEM_BYTES)
+    let base_s = rb.add_box([1.0, 0.2, 0.4], 0.0, .None)?
+    let arm_s = rb.add_box([0.1, 1.0, 0.1], 0.0, .None)?
+    let arm_up = rb.add_transform(arm_s, [0.0, 0.6, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    let ram_s = rb.add_cylinder(0.04, .Some(0.04), 0.72, .Y, .Some(12u32))?
+    let ram_up = rb.add_transform(ram_s, [0.4, 0.46, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+
+    rb.add_part("base", base_s, .None, .None, .None)?
+    rb.add_part("arm", arm_up, .Some("base"), .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 0.0, 1.0], pivot: Anchor.at_point([0.0, 0.1, 0.0], [0.0, 1.0, 0.0])
+        limits: .Some([-30.0, 30.0]), pitch: .None, follows: .None
+    }))?
+    rb.add_reach_part(
+        "ram", ram_up, "base", .None,
+        DocReach.fixed("arm", Anchor.at_point([0.4, 0.1, 0.0], [0.0, 1.0, 0.0]), Anchor.at_point([0.0, 0.7, 0.0], [0.0, 1.0, 0.0])),
+    )?
+    // Add a clip moving `arm` from 0 to 25 degrees
+    let keys = Vec.new<DocPoseKey>()
+    keys.push(DocPoseKey { time: 0.0, value: .Some(0.0), move_by: .None, rotate: .None, scale: .None, ease: "linear" })
+    keys.push(DocPoseKey { time: 1.0, value: .Some(25.0), move_by: .None, rotate: .None, scale: .None, ease: "linear" })
+    let tracks = Vec.new<DocTrack>()
+    tracks.push(DocTrack { part: "arm", keys: move keys })
+    rb.doc.clips.push(DocClip { name: "swing", seconds: 1.0, looping: false, tracks: move tracks })
+
+    let cache = EvalCache.new()
+    let model = evaluate_doc(rb.doc, mut cache)?
+    assert model.parts.len() == 3u64
+    let .Some(ram_r) = model.parts[2u64].reach else { assert false; return }
+    // Moving arm by 20 deg rotates `ram` so its rest reach axis points at arm's pin!
+    let pose = std.BTreeMap.new<str, f64>()
+    pose.insert("arm", 20.0 * pe_math.PI_F64 / 180.0)
+    let posed = model.world(pose)
+    let from_w = posed[0u64].transform_point3(ram_r.from)
+    let to_w = posed[1u64].transform_point3(ram_r.at)
+    let want_dir = unwrap.dvec3_normalize_or(to_w - from_w, DVec3.Y)
+    let got_dir = unwrap.dvec3_normalize_or(posed[2u64].transform_vector3(ram_r.way), DVec3.Y)
+    assert DVec3.dot(want_dir, got_dir) > 0.999
+    // Adaptive reach clip track should be generated for `ram`
+    assert model.clips.len() == 1u64 && model.clips[0u64].tracks.len() == 2u64
+
+    // 2. Stretching chain spawning `<name>_2.._<count>` along pitch increments without scaling
+    let rb2 = RecipeBuilder.new("chain_hoist", DEFAULT_RECIPE_MEM_BYTES)
+    let top_s = rb2.add_box([0.6, 0.1, 0.4], 0.0, .None)?
+    let hook_s = rb2.add_box([0.2, 0.2, 0.2], 0.0, .None)?
+    let hook_dn = rb2.add_transform(hook_s, [0.0, -0.5, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    let link_s = rb2.add_box([0.05, 0.2, 0.05], 0.0, .None)?
+    let link_dn = rb2.add_transform(link_s, [0.0, -0.1, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    rb2.add_part("top", top_s, .None, .None, .None)?
+    rb2.add_part("hook", hook_dn, .Some("top"), .None, .Some(DocJoint {
+        kind: .Slider, axis: [0.0, 1.0, 0.0], pivot: Anchor.at_point([0.0, -0.5, 0.0], [0.0, 1.0, 0.0])
+        limits: .Some([-0.4, 0.2]), pitch: .None, follows: .None
+    }))?
+    rb2.add_reach_part(
+        "chain", link_dn, "top", .None,
+        DocReach.stretching("hook", Anchor.at_point([0.0, 0.0, 0.0], [0.0, -1.0, 0.0]), Anchor.at_point([0.0, -0.5, 0.0], [0.0, 1.0, 0.0]), 0.2),
+    )?
+    let cache2 = EvalCache.new()
+    let m_chain = evaluate_doc(rb2.doc, mut cache2)?
+    assert m_chain.parts.len() >= 5u64
+    let findings = check_model_reaches(m_chain)
+    assert findings.is_empty()
+
+    // 3. Reject joint on a reach part cleanly
+    let rb_bad = RecipeBuilder.new("bad_reach", DEFAULT_RECIPE_MEM_BYTES)
+    let b0 = rb_bad.add_box([0.5, 0.5, 0.5], 0.0, .None)?
+    rb_bad.add_part("a", b0, .None, .None, .None)?
+    rb_bad.doc.parts.push(DocPart {
+        name: "b", node: b0, parent: .Some("a"), material: .None,
+        joint: .Some(DocJoint {
+            kind: .Hinge, axis: [0.0, 1.0, 0.0], pivot: Anchor.at_point([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            limits: .Some([-10.0, 10.0]), pitch: .None, follows: .None
+        }),
+        sockets: Vec.new<DocSocket>(), decals: Vec.new<DocDecal>(), colliders: Vec.new<DocCollider>(),
+        touches: Vec.new<str>(), mass: .None,
+        reach: .Some(DocReach.fixed("a", Anchor.at_point([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), Anchor.at_point([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]))),
+    })
+    let bad_code: str = try {
+        let c_bad = EvalCache.new()
+        let _ = evaluate_doc(rb_bad.doc, mut c_bad)?
+        "ok"
+    } catch { f => f.code }
+    assert bad_code == "reach_joint"
+}
+
+test "origin/main a93626778: coupled joints via times, values table, and closed-loop keeps solver" {
+    // 1. Counter-rotating gears (`times: -1.0`)
+    let rb = RecipeBuilder.new("gears", DEFAULT_RECIPE_MEM_BYTES)
+    let b = rb.add_box([0.4, 0.1, 0.4], 0.0, .None)?
+    rb.add_part("frame", b, .None, .None, .None)?
+    rb.add_part("gear_a", b, .Some("frame"), .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 1.0, 0.0], pivot: Anchor.at_point([-0.3, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .Some([-90.0, 90.0]), pitch: .None, follows: .None
+    }))?
+    rb.add_part("gear_b", b, .Some("frame"), .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 1.0, 0.0], pivot: Anchor.at_point([0.3, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .None, pitch: .None, follows: .Some(DocFollows.by_times("gear_a", -1.0))
+    }))?
+    let cache = EvalCache.new()
+    let m = evaluate_doc(rb.doc, mut cache)?
+    let .Some(fb) = m.parts[2u64].follows else { assert false; return }
+    assert near_f64(fb.value(0.5), -0.5, 1.0e-9)
+    let pose = std.BTreeMap.new<str, f64>()
+    pose.insert("gear_a", pe_math.PI_F64 * 0.5)
+    let posed = m.world(pose)
+    assert near_f64(posed[1u64].x_axis.z, -1.0, 1.0e-6)
+    assert near_f64(posed[2u64].x_axis.z, 1.0, 1.0e-6)
+
+    // 2. Piecewise lookup table (`values`)
+    let rb_v = RecipeBuilder.new("cam_table", DEFAULT_RECIPE_MEM_BYTES)
+    let bv = rb_v.add_box([0.2, 0.2, 0.2], 0.0, .None)?
+    rb_v.add_part("base", bv, .None, .None, .None)?
+    rb_v.add_part("lever", bv, .Some("base"), .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 0.0, 1.0], pivot: Anchor.at_point([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .Some([0.0, 60.0]), pitch: .None, follows: .None
+    }))?
+    let pairs = Vec.new<[f64; 2]>()
+    pairs.push([0.0, 0.0]); pairs.push([30.0, 0.2]); pairs.push([60.0, 0.5])
+    rb_v.add_part("piston", bv, .Some("base"), .None, .Some(DocJoint {
+        kind: .Slider, axis: [0.0, 1.0, 0.0], pivot: Anchor.at_point([0.5, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .None, pitch: .None, follows: .Some(DocFollows.by_values("lever", move pairs))
+    }))?
+    let cv = EvalCache.new()
+    let mv = evaluate_doc(rb_v.doc, mut cv)?
+    let .Some(fv) = mv.parts[2u64].follows else { assert false; return }
+    assert near_f64(fv.value(30.0 * pe_math.PI_F64 / 180.0), 0.2, 1.0e-6)
+    assert near_f64(fv.value(45.0 * pe_math.PI_F64 / 180.0), 0.35, 1.0e-6)
+
+    // 3. Closed-loop 4-bar linkage (`keeps`) preserving rigid link length to < 1e-3 m
+    let rb_k = RecipeBuilder.new("four_bar", DEFAULT_RECIPE_MEM_BYTES)
+    let bk = rb_k.add_box([0.06, 0.5, 0.06], 0.0, .None)?
+    let crank_n = rb_k.add_transform(bk, [0.0, 0.25, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    let rocker_n = rb_k.add_transform(bk, [1.0, 0.25, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    let link_b = rb_k.add_box([1.0, 0.04, 0.04], 0.0, .None)?
+    let link_n = rb_k.add_transform(link_b, [0.5, 0.5, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    rb_k.add_part("ground", bk, .None, .None, .None)?
+    rb_k.add_part("crank", crank_n, .Some("ground"), .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 0.0, 1.0], pivot: Anchor.at_point([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .Some([-30.0, 30.0]), pitch: .None, follows: .None
+    }))?
+    rb_k.add_part("rocker", rocker_n, .Some("ground"), .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 0.0, 1.0], pivot: Anchor.at_point([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .None, pitch: .None, follows: .Some(DocFollows.by_keeps("crank", "coupler"))
+    }))?
+    rb_k.add_reach_part(
+        "coupler", link_n, "crank", .None,
+        DocReach.fixed("rocker", Anchor.at_point([0.0, 0.5, 0.0], [1.0, 0.0, 0.0]), Anchor.at_point([1.0, 0.5, 0.0], [-1.0, 0.0, 0.0])),
+    )?
+    let ck = EvalCache.new()
+    let mk = evaluate_doc(rb_k.doc, mut ck)?
+    let .Some(cr) = mk.parts[3u64].reach else { assert false; return }
+    let rest_w = mk.world_rest()
+    let rest_len = DVec3.length(rest_w[2u64].transform_point3(cr.at) - rest_w[1u64].transform_point3(cr.from))
+    let pose_k = std.BTreeMap.new<str, f64>()
+    pose_k.insert("crank", 20.0 * pe_math.PI_F64 / 180.0)
+    let swept_w = mk.world(pose_k)
+    let swept_len = DVec3.length(swept_w[2u64].transform_point3(cr.at) - swept_w[1u64].transform_point3(cr.from))
+    assert near_f64(rest_len, 1.0, 1.0e-6)
+    assert near_f64(swept_len, rest_len, 1.0e-3)
+
+    // 4. Reject cyclic follows (`follow_cycle`)
+    let rb_c = RecipeBuilder.new("cycle", DEFAULT_RECIPE_MEM_BYTES)
+    let bc = rb_c.add_box([0.2, 0.2, 0.2], 0.0, .None)?
+    rb_c.add_part("p0", bc, .None, .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 1.0, 0.0], pivot: Anchor.at_point([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .Some([-10.0, 10.0]), pitch: .None, follows: .Some(DocFollows.by_times("p1", 1.0))
+    }))?
+    rb_c.add_part("p1", bc, .None, .None, .Some(DocJoint {
+        kind: .Hinge, axis: [0.0, 1.0, 0.0], pivot: Anchor.at_point([0.5, 0.0, 0.0], [0.0, 1.0, 0.0])
+        limits: .Some([-10.0, 10.0]), pitch: .None, follows: .Some(DocFollows.by_times("p0", 1.0))
+    }))?
+    let cyc_code: str = try {
+        let cc = EvalCache.new()
+        let _ = evaluate_doc(rb_c.doc, mut cc)?
+        "ok"
+    } catch { f => f.code }
+    assert cyc_code == "follow_cycle"
+}
+
+test "origin/main ef1625765: export budget, ParcelReceipt inspection, maxTexture halving & tangents" {
+    let sess = ModelerSession.new() catch { _ => { assert false; return } }
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev0")
+    let _ = sess.cmd_build_preset(ctx, "crate_budget", "crate", 1.0, 64u32)?
+
+    // 1. Unlimited budget succeeds and returns rich ParcelReceipt
+    let (glb_full, _, issues_full, receipt) = sess.cmd_export_budgeted(ctx, "crate_budget", ExportBudget.unlimited(), true)?
+    assert glb_full.len() > 200u64 && issues_full == 0u64
+    assert receipt.triangles > 20u64 && receipt.vertices == receipt.triangles * 3u64
+    assert receipt.bytes.all == glb_full.len()
+    assert receipt.mesh.open == 0u64
+    assert receipt.mesh.crowded == 0u64
+    assert receipt.mesh.doubled == 0u64
+    assert receipt.bytes.images.len() >= 3u64
+
+    // Clean watertight box has zero mesh faults of every kind
+    let rb_clean = RecipeBuilder.new("clean_box", DEFAULT_RECIPE_MEM_BYTES)
+    let cb = rb_clean.add_box([1.0, 1.0, 1.0], 0.0, .None)?
+    rb_clean.add_part("cube", cb, .None, .None, .None)?
+    let cc_clean = EvalCache.new()
+    let m_clean = evaluate_doc(rb_clean.doc, mut cc_clean)?
+    let r_clean = inspect_model_receipt(m_clean, .None, 1024u64)
+    assert r_clean.mesh.open == 0u64 && r_clean.mesh.flat == 0u64 && r_clean.mesh.crowded == 0u64 && r_clean.mesh.doubled == 0u64
+
+    // 2. Tight byte budget fails cleanly with `over_budget`
+    let tight = ExportBudget { max_bytes: .Some(64u64), max_triangles: .None, max_vertices: .None, max_materials: .None, max_bones: .None, max_texture: .None }
+    let budget_code: str = try {
+        let _ = sess.cmd_export_budgeted(ctx, "crate_budget", tight, false)?
+        "ok"
+    } catch { f => f.code }
+    assert budget_code == "over_budget"
+
+    // 3. `max_texture` halving shrinks exported GLB bytes cleanly
+    let halved_b = ExportBudget { max_bytes: .None, max_triangles: .None, max_vertices: .None, max_materials: .None, max_bones: .None, max_texture: .Some(32u32) }
+    let (glb_small, _, _, receipt_small) = sess.cmd_export_budgeted(ctx, "crate_budget", halved_b, false)?
+    assert glb_small.len() < glb_full.len()
+    assert receipt_small.bytes.images[0u64].width <= 32u32
+
+    // 4. `downscale_rgba8_half` + `cap_rgba8_max_texture` + `compute_solid_tangents`
+    let img16 = Vec.filled<u8>(16u64 * 16u64 * 4u64, 128u8)
+    let (img4, w4, h4) = cap_rgba8_max_texture(img16.view_of(), 16u32, 16u32, 4u32)
+    assert w4 == 4u32 && h4 == 4u32 && img4.len() == 64u64
+
+    let bx = shape_box([1.0, 1.0, 1.0], 0.0, .None)?
+    let empty_uvs: [[[f32; 2]; 3]; 0] = []
+    let tans = compute_solid_tangents(bx, empty_uvs)
+    assert tans.len() == bx.triangles.len() * 3u64
+    for i in 0u64..tans.len() {
+        let t = tans[i]
+        let len = std.f32.sqrt(t[0u64] * t[0u64] + t[1u64] * t[1u64] + t[2u64] * t[2u64])
+        assert std.f32.abs(len - 1.0f32) < 1.0e-3f32
+        assert std.f32.abs(t[3u64]) == 1.0f32
+    }
+}
+
+test "origin/main b96f5bcfb: building floor grass clearing extraction and placement preservation" {
+    // 1. Floor with narrow 0.04m plank gap merges into 1 clean clearing
+    let rb = RecipeBuilder.new("cabin_floor", DEFAULT_RECIPE_MEM_BYTES)
+    let p1 = rb.add_box([2.0, 0.1, 4.0], 0.0, .None)?
+    let p1t = rb.add_transform(p1, [-1.02, 0.05, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    let p2t = rb.add_transform(p1, [1.02, 0.05, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    rb.add_part("plank_left", p1t, .None, .None, .None)?
+    rb.add_part("plank_right", p2t, .None, .None, .None)?
+    let cache = EvalCache.new()
+    let floor_m = evaluate_doc(rb.doc, mut cache)?
+    let .Some(cl) = extract_floor_clearing(floor_m, DVec3.ONE) else { assert false; return }
+    assert cl.areas.len() == 1u64 && cl.areas[0u64].size[0u64] > 3.5 && cl.areas[0u64].size[1u64] > 3.5
+
+    // 2. Tiny prop (< 1.0 m^2) yields no clearing
+    let rb_tiny = RecipeBuilder.new("tiny_stool", DEFAULT_RECIPE_MEM_BYTES)
+    let ts = rb_tiny.add_box([0.4, 0.1, 0.4], 0.0, .None)?
+    let tst = rb_tiny.add_transform(ts, [0.0, 0.05, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    rb_tiny.add_part("stool", tst, .None, .None, .None)?
+    let c_tiny = EvalCache.new()
+    let m_tiny = evaluate_doc(rb_tiny.doc, mut c_tiny)?
+    assert extract_floor_clearing(m_tiny, DVec3.ONE) is .None
+
+    // 3. `decide_clearing_change` attaches on ground, removes when lifted, and preserves custom human clearing
+    let no_past: [Option<BuildingClearing>; 0] = []
+    let ch_add = decide_clearing_change(.Some(cl.clone_clearing()), .None, no_past, ClearingUpdateContext { on_ground: true, moved_now: true })
+    assert ch_add is .Some(.Some(_))
+
+    let past_one: [Option<BuildingClearing>; 1] = [.Some(cl.clone_clearing())]
+    let ch_lift = decide_clearing_change(.Some(cl.clone_clearing()), .Some(cl.clone_clearing()), past_one, ClearingUpdateContext { on_ground: false, moved_now: true })
+    assert ch_lift is .Some(.None)
+
+    // Custom user-authored clearing (not in past_ours) must NOT be overwritten or removed!
+    let custom_areas = Vec.new<ClearingArea>()
+    custom_areas.push(ClearingArea { center: [1.5, 1.5], size: [3.0, 3.0] })
+    let custom = BuildingClearing { areas: move custom_areas }
+    let ch_keep = decide_clearing_change(.Some(cl.clone_clearing()), .Some(custom), past_one, ClearingUpdateContext { on_ground: true, moved_now: false })
+    assert ch_keep is .None
+}
+
+test "origin/main 4e701882d..103d6708b: live editor hand tools, multi-select, snapping, undo/redo, catalog & concurrent builds" {
+    // 1. Scene setup with parent/child hierarchy + multi-select topmost (`4e701882d`, `6cff9681d`)
+    let sc = HandScene.new(HandGround.flat(0.0))
+    sc.add(HandEntity.box_entity("crate_a", "Crate A", .None, DVec3.new(0.0, 0.5, 0.0), DVec3.new(0.5, 0.5, 0.5)))
+    sc.add(HandEntity.box_entity("lid_a", "Lid A", .Some("crate_a"), DVec3.new(0.0, 0.6, 0.0), DVec3.new(0.4, 0.1, 0.4)))
+    sc.add(HandEntity.box_entity("crate_b", "Crate B", .None, DVec3.new(4.0, 0.5, 0.0), DVec3.new(0.5, 0.5, 0.5)))
+    let sel_with_child: [str; 3] = ["crate_a", "lid_a", "crate_b"]
+    let tops = sc.topmost(sel_with_child)
+    assert tops.len() == 2u64 && tops[0u64] == "crate_a" && tops[1u64] == "crate_b"
+
+    // 2. Multi-select move, rotate around shared pivot, local vs world scale (`4e701882d`, `6cff9681d`)
+    let sess = HandEditSession.new(move sc)
+    let two_sel: [str; 2] = ["crate_a", "crate_b"]
+    sess.select(two_sel)
+    assert sess.commit_transform(HandEditOp {
+        kind: .Move, by_vec: DVec3.new(1.0, 0.0, 0.0), by_quat: pe_math.DQuat.identity(),
+        pivot: DVec3.ZERO, follow_ground: false,
+    }, "Move pair")
+    let .Some(pa) = sess.scene.world("crate_a") else { assert false; return }
+    let .Some(pb) = sess.scene.world("crate_b") else { assert false; return }
+    assert near_f64(pa.pos.x, 1.0, 1.0e-6) && near_f64(pb.pos.x, 5.0, 1.0e-6)
+
+    let .Some(mid) = sess.scene.middle(two_sel) else { assert false; return }
+    let q90 = hand_from_euler_deg([0.0, 90.0, 0.0])
+    assert sess.commit_transform(HandEditOp {
+        kind: .Turn, by_vec: DVec3.ZERO, by_quat: q90, pivot: mid, follow_ground: false,
+    }, "Rotate pair 90")
+    let .Some(pa_rot) = sess.scene.world("crate_a") else { assert false; return }
+    assert near_f64(pa_rot.pos.x, 3.0, 1.0e-5) && near_f64(pa_rot.pos.z, 2.0, 1.0e-5)
+
+    assert sess.commit_transform(HandEditOp {
+        kind: .Scale, by_vec: DVec3.new(2.0, 2.0, 2.0), by_quat: pe_math.DQuat.identity(),
+        pivot: mid, follow_ground: false,
+    }, "Scale pair 2x")
+    let .Some(ea_s) = sess.scene.entities.get_view("crate_a") else { assert false; return }
+    assert near_f64(ea_s.scale.x, 2.0, 1.0e-6)
+
+    // 3. Copy/duplicate (unique IDs + remapped child parent), recursive delete & atomic undo/redo (`72b1efa90`)
+    let one_sel: [str; 1] = ["crate_a"]
+    sess.select(one_sel)
+    let copies = sess.duplicate_selection(DVec3.new(0.0, 0.0, 2.0))
+    assert copies.len() == 1u64 && copies[0u64] != "crate_a"
+    let copy_tree = sess.scene.tree(copies[0u64])
+    assert copy_tree.len() == 2u64
+    let deleted = sess.delete_selection()
+    assert deleted == 2u64
+    assert sess.undo() is .Some(_)
+    assert sess.scene.entities.get_view(copies[0u64]) is .Some(_)
+    assert sess.redo() is .Some(_)
+    assert sess.scene.entities.get_view(copies[0u64]) is .None
+
+    // 4. Grid, edge, collision-stop & ground-settle snapping (`e96e573b5`)
+    assert near_f64(hand_snap_grid(1.37, 0.5), 1.5, 1.0e-9)
+    let boxes: [SnapBox; 1] = [SnapBox {
+        id: "wall", aabb: HandAabb { lo: DVec3.new(2.0, 0.0, -1.0), hi: DVec3.new(3.0, 2.0, 1.0) }
+    }]
+    let moving = HandAabb { lo: DVec3.new(0.95, 0.0, -0.5), hi: DVec3.new(1.95, 1.0, 0.5) }
+    let snap_axes: [u32; 1] = [0u32]
+    let edge_res = hand_snap_edges(moving, boxes, snap_axes, 0.15, 2.0)
+    assert near_f64(edge_res.offset.x, 0.05, 1.0e-6) && edge_res.guides.len() >= 1u64
+    let .Some((stop_dx, hit_id)) = hand_snap_until(HandAabb { lo: DVec3.new(0.0, 0.0, -0.5), hi: DVec3.new(1.0, 1.0, 0.5) }, boxes, 0u32, 1.0) else { assert false; return }
+    assert near_f64(stop_dx, 1.0, 1.0e-6) && hit_id == "wall"
+    let .Some((drop_dy, _)) = hand_settle_on_ground(HandAabb { lo: DVec3.new(0.0, 2.5, 0.0), hi: DVec3.new(1.0, 3.5, 1.0) }, boxes, .Some(0.0)) else { assert false; return }
+    assert near_f64(drop_dy, -2.5, 1.0e-6)
+
+    // 5. Catalog model/prefab placement with slope alignment & 15 deg turns (`1681a03e0`)
+    let cat = CatalogEntry {
+        id: "bench_01", kind: .Model,
+        bounds: HandAabb { lo: DVec3.new(-0.8, -0.4, -0.3), hi: DVec3.new(0.8, 0.4, 0.3) },
+        default_rotation: pe_math.DQuat.identity(), default_scale: DVec3.ONE,
+    }
+    let placed_id = sess.place_catalog_item(cat, DVec3.new(10.0, 0.0, 10.0), DVec3.new(0.0, 1.0, 0.0), 15.0, true)
+    assert sess.scene.entities.get_view(placed_id) is .Some(_)
+
+    // 6. Concurrent build coalescing (`cb6cbb8eb`), hand+agent reconciliation (`103d6708b`), & param reload (`16cabe6cf`)
+    let bq = ConcurrentBuildQueue.new(1u64)
+    assert bq.enqueue(2u64) == .Some(2u64)
+    assert bq.enqueue(3u64) is .None
+    assert bq.enqueue(4u64) is .None
+    assert bq.finish_build(2u64) == .Some(4u64)
+    assert bq.finish_build(4u64) is .None
+
+    let targets: [str; 1] = ["crate_a"]
+    let hand_fields: [str; 1] = ["translation"]
+    let agent_clean: [EntityDiffRow; 1] = [EntityDiffRow {
+        entity: "crate_a", kind: .ChangedOtherComponent, field: "material", differs_from_seen: true,
+    }]
+    assert reconcile_concurrent_hand_edit("Move crate_a", targets, hand_fields, agent_clean) is .CleanMerge { .. }
+
+    let agent_clash: [EntityDiffRow; 1] = [EntityDiffRow {
+        entity: "crate_a", kind: .ChangedTransformField, field: "translation", differs_from_seen: true,
+    }]
+    assert reconcile_concurrent_hand_edit("Move crate_a", targets, hand_fields, agent_clash) is .OvertakenMerge { .. }
+
+    let agent_del: [EntityDiffRow; 1] = [EntityDiffRow {
+        entity: "crate_a", kind: .RemovedEntity, field: "", differs_from_seen: true,
+    }]
+    assert reconcile_concurrent_hand_edit("Move crate_a", targets, hand_fields, agent_del) is .Refused { .. }
+
+    let pr_state = LiveParamReloadState.new()
+    let p1: [(str, f64); 2] = [("gravity", 9.81), ("speed", 4.0)]
+    assert pr_state.sync(1u64, p1, false)
+    assert !pr_state.sync(1u64, p1, false)
+    let p2: [(str, f64); 2] = [("gravity", 9.81), ("speed", 6.5)]
+    assert pr_state.sync(2u64, p2, false)
+    assert pr_state.loaded_revision == 2u64 && pr_state.reload_count == 2u32
+}
+
+// ============================================================================
+// 8. Origin/Main Parity Suite (Commits 2cede5a51..231d4d729)
+// ============================================================================
+
+test "origin_main_2cede5a51_build_progress_long_and_short" {
+    // 1. a_long_step_names_itself_and_what_is_done
+    let heard = Vec.new<str>()
+    let p = BuildProgress.with_intervals("smithy", 1000u64, 1000u64)
+    p.step(BUILD_STEP_SHAPES, || { () })
+    p.begin_step(BUILD_STEP_TEXTURES)
+    let _ = p.advance_telling(1500u64, |line: str| { heard.push(line.clone()) })
+    assert heard.len() == 1u64
+    let line = heard[0u64]
+    assert line.starts_with("model.build smithy, ")
+    assert line.ends_with(" s: working on textures. Done: shapes")
+    // Concurrent step while textures is still running
+    p.begin_step(BUILD_STEP_PICTURES)
+    let _ = p.advance_telling(1000u64, |l: str| { heard.push(l.clone()) })
+    assert heard.len() == 2u64
+    assert heard[1u64].contains("working on textures, pictures. Done: shapes")
+    p.end_step(BUILD_STEP_TEXTURES)
+    p.end_step(BUILD_STEP_PICTURES)
+    p.finish()
+    // After finish(), no more lines are emitted.
+    let _ = p.advance_telling(60_000u64, |l: str| { heard.push(l.clone()) })
+    assert heard.len() == 2u64
+    for i in 0u64..heard.len() { assert heard[i].starts_with("model.build smithy") }
+
+    // 2. a_short_build_says_nothing
+    let short_heard = Vec.new<str>()
+    let sp = BuildProgress.with_intervals("cup", 3_600_000u64, 3_600_000u64)
+    sp.step(BUILD_STEP_SHAPES, || { () })
+    let _ = sp.advance_telling(500u64, |l: str| { short_heard.push(l.clone()) })
+    sp.finish()
+    assert short_heard.is_empty()
+
+    // 3. ModelerSession.cmd_build_preset records completed steps via BuildProgress
+    let sess = ModelerSession.new() catch { _ => { assert false; return } }
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_prog")
+    let _ = sess.cmd_build_preset(ctx, "smithy_crate", "crate", 1.0, 32u32)?
+    let .Some(lp) = sess.last_progress else { assert false; return }
+    assert lp.state.ended && lp.state.now.is_empty() && lp.state.done.len() == 3u64
+    assert lp.state.done[0u64] == BUILD_STEP_SHAPES
+    assert lp.state.done[1u64] == BUILD_STEP_CHECKS
+    assert lp.state.done[2u64] == BUILD_STEP_TEXTURES
+}
+
+test "origin_main_8f2bfbf2e_outline_stretch_surface_facing_coals_and_options" {
+    // 1. an_outline_stretches_each_way_by_its_own_factor
+    let of_c1 = Vec.with_capacity<Profile>(1u64)
+    of_c1.push(Profile.Circle { radius: 1.0, segments: .None })
+    let round_p = Profile.Moved {
+        of: move of_c1
+        by: [3.0, 0.0]
+        rotate: 0.0
+        scale: 1.0
+        stretch: [2.0, 0.5]
+    }
+    let contours = eval_profile(round_p)?
+    assert contours.len() == 1u64
+    let r0 = contours[0u64].outer.pts
+    let area = ring_signed_area(r0.view_of())
+    assert near_f64(area, pe_math.PI_F64, 0.01)
+    let max_x = unwrap.F64_NEG_INF
+    let max_y = unwrap.F64_NEG_INF
+    for i in 0u64..r0.len() {
+        if r0[i][0u64] > max_x { max_x = r0[i][0u64] }
+        if r0[i][1u64] > max_y { max_y = r0[i][1u64] }
+    }
+    assert near_f64(max_x, 5.0, 1.0e-3)
+    assert near_f64(max_y, 0.5, 1.0e-3)
+
+    // Zero stretch fails with `size_not_positive`
+    let bad_stretch_code: str = try {
+        let of_bad = Vec.with_capacity<Profile>(1u64)
+        of_bad.push(Profile.Circle { radius: 1.0, segments: .None })
+        let _ = eval_profile(Profile.Moved {
+            of: move of_bad
+            by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: [1.0, 0.0]
+        })?
+        ""
+    } catch { f => f.code }
+    assert bad_stretch_code == "size_not_positive"
+
+    // Recipe helper `profile_scale_xy([1, 0])` fails `out_of_range` with exact fix
+    let bad_scale_ok: bool = try {
+        let _ = profile_scale_xy(Profile.Rect { size: [1.0, 1.0], round: 0.0 }, [1.0, 0.0])?
+        false
+    } catch {
+        f => f.code == "out_of_range" && f.message.contains("scale() by[1]") && f.fix == OUTLINE_SCALE_EXAMPLE
+    }
+    assert bad_scale_ok
+
+    // Empty union fails `no_items`
+    let empty_u_code: str = try {
+        let _ = eval_profile(Profile.Union { items: Vec.new<Profile>() })?
+        ""
+    } catch { f => f.code }
+    assert empty_u_code == "no_items"
+
+    // 2. a_surface_with_a_misleading_name_says_where_it_faces
+    let z_ext = shape_extrude(Profile.Rect { size: [1.0, 1.0], round: 0.0 }, 0.2, .Z, 1.0, 0.0, .None)?
+    let z_err_ok: bool = try {
+        let _ = mod_paint_checked(z_ext, 0u32, .Some("front"), false, .None)?
+        false
+    } catch {
+        f => f.code == "unknown_surface"
+            && f.message.contains("`bottom` (faces front)")
+            && f.message.contains("`top` (faces back)")
+            && f.fix == "`bottom`"
+    }
+    assert z_err_ok
+
+    // What is called after its own side needs no word more
+    let y_ext = shape_extrude(Profile.Rect { size: [1.0, 1.0], round: 0.0 }, 0.2, .Y, 1.0, 0.0, .None)?
+    let y_err_ok: bool = try {
+        let _ = mod_paint_checked(y_ext, 0u32, .Some("front"), false, .None)?
+        false
+    } catch {
+        f => f.code == "unknown_surface"
+            && f.message.contains("`bottom`")
+            && !f.message.contains("(faces bottom)")
+    }
+    assert y_err_ok
+
+    // 3. An option that is given already is not what a wrong one meant (`ring({ axis: "z", radius: 0.1 })`)
+    let given_ring: [str; 2] = ["axis", "radius"]
+    let allowed_ring: [str; 2] = ["axis", "angle"]
+    let ring_err_ok: bool = try {
+        validate_call_options("ring", allowed_ring, given_ring, RING_EXAMPLE)?
+        false
+    } catch {
+        f => f.code == "unknown_option"
+            && f.message.contains("ring() has no option \"radius\"")
+            && f.fix == RING_EXAMPLE
+    }
+    assert ring_err_ok
+    // A typo for an option NOT yet given IS suggested (`cylinder({ radios: 0.2, height: 1 })`)
+    let given_cyl: [str; 2] = ["radios", "height"]
+    let allowed_cyl: [str; 5] = ["radius", "height", "top", "axis", "segments"]
+    assert suggest_option("radios", allowed_cyl, given_cyl) == .Some("radius")
+
+    // 4. Allow smaller coals (`ROCK_MIN_TRIANGLES == 20`) and single-segment sweeps
+    let coal = shape_rock_triangles([0.08, 0.05, 0.07], 7u32, 0.35, 8u32, 20u32)?
+    assert coal.closure().is_closed() && coal.triangles.len() >= 20u64
+    let too_small_coal: bool = try {
+        let _ = shape_rock_triangles([0.08, 0.05, 0.07], 7u32, 0.35, 8u32, 19u32)?
+        false
+    } catch { f => f.code == "out_of_range" }
+    assert too_small_coal
+
+    let sw_pts = Vec.with_capacity<[f64; 3]>(2u64)
+    sw_pts.push([0.0, 0.0, 0.0]); sw_pts.push([0.0, 1.0, 0.0])
+    let sw_scale: [f64; 0] = []
+    let sw = shape_sweep(
+        Profile.Circle { radius: 0.1, segments: .None },
+        Path3.Line { points: move sw_pts, closed: false, round: 0.0 },
+        sw_scale, 0.0, .Some(1u32),
+    )?
+    assert sw.closure().is_closed() && sw.triangles.len() > 0u64
+}
+
+test "origin_main_f8c75d449_brick_ages_mortar_color_and_seamless_tile" {
+    let n: u32 = 256u32
+    let n2 = n.to_u64() * n.to_u64()
+    let red_px = |c: [f32; 3]| -> bool { c[0u64] > 0.15f32 }
+
+    // 1. Black clay + red mortar, wear=0, dirt=0 -> red joint share in 0.17..0.34
+    let m_new = DocMaterial.brick("b_new", 0.0f32, 0.0f32, .Some([1.0f32, 0.0f32, 0.0f32]))
+    m_new.color = [0.0f32, 0.0f32, 0.0f32]
+    let tile_new = paint_brick_tile(m_new, n)
+    let red_cnt: u64 = 0u64
+    for i in 0u64..tile_new.len() { if red_px(tile_new[i]) { red_cnt += 1u64 } }
+    let share = red_cnt.to_f32() / n2.to_f32()
+    assert share >= 0.17f32 && share <= 0.34f32
+
+    // 2. Black clay + green mortar -> zero red pixels
+    let m_green = DocMaterial.brick("b_green", 0.0f32, 0.0f32, .Some([0.0f32, 1.0f32, 0.0f32]))
+    m_green.color = [0.0f32, 0.0f32, 0.0f32]
+    let tile_green = paint_brick_tile(m_green, n)
+    for i in 0u64..tile_green.len() { assert !red_px(tile_green[i]) }
+
+    // 3. Red clay + black mortar -> worn bricks (wear=0.9) leave wider dark gaps than fresh (wear=0.0)
+    let m_sharp = DocMaterial.brick("b_sharp", 0.0f32, 0.0f32, .Some([0.0f32, 0.0f32, 0.0f32]))
+    m_sharp.color = [1.0f32, 0.0f32, 0.0f32]
+    let m_worn = DocMaterial.brick("b_worn", 0.9f32, 0.0f32, .Some([0.0f32, 0.0f32, 0.0f32]))
+    m_worn.color = [1.0f32, 0.0f32, 0.0f32]
+    let t_sharp = paint_brick_tile(m_sharp, n)
+    let t_worn = paint_brick_tile(m_worn, n)
+    let sharp_gaps: u64 = 0u64
+    let worn_gaps: u64 = 0u64
+    for i in 0u64..n2 {
+        if t_sharp[i][0u64] < 0.1f32 { sharp_gaps += 1u64 }
+        if t_worn[i][0u64] < 0.1f32 { worn_gaps += 1u64 }
+    }
+    assert worn_gaps.to_f32() > 1.15f32 * sharp_gaps.to_f32()
+
+    // 4. Nearly new wall (wear=0.2 vs wear=0.0) has < 1% broken brick change
+    let t_fresh = paint_brick_tile(DocMaterial.brick("bf", 0.0f32, 0.0f32, .None), n)
+    let t_used = paint_brick_tile(DocMaterial.brick("bu", 0.2f32, 0.0f32, .None), n)
+    let changed: u64 = 0u64
+    for i in 0u64..n2 {
+        let dr = std.f32.abs(t_fresh[i][0u64] - t_used[i][0u64])
+        let dg = std.f32.abs(t_fresh[i][1u64] - t_used[i][1u64])
+        let db = std.f32.abs(t_fresh[i][2u64] - t_used[i][2u64])
+        if pe_math.f32_max(pe_math.f32_max(dr, dg), db) > 0.03f32 { changed += 1u64 }
+    }
+    assert changed.to_f32() / n2.to_f32() < 0.01f32
+
+    // 5. Dirt progressively darkens brick mean brightness
+    let tile_mean = |dirt: f32| -> f32 {
+        let t = paint_brick_tile(DocMaterial.brick("bd", 0.0f32, dirt, .None), n)
+        let sum = 0.0f32
+        for i in 0u64..t.len() { sum += t[i][0u64] + t[i][1u64] + t[i][2u64] }
+        sum
+    }
+    let clean = tile_mean(0.0f32)
+    let some = tile_mean(0.5f32)
+    let much = tile_mean(1.0f32)
+    assert some < 0.92f32 * clean && much < 0.85f32 * some
+
+    // 6. Seamless tile periodicity for old brick (wear=0.9, dirt=0.9)
+    let old_tile = paint_brick_tile(DocMaterial.brick("old", 0.9f32, 0.9f32, .None), 128u32)
+    let edge_diff: f32 = 0.0f32
+    for y in 0u64..128u64 {
+        let l = old_tile[y * 128u64]
+        let r = old_tile[y * 128u64 + 127u64]
+        edge_diff += std.f32.abs(l[0u64] - r[0u64]) + std.f32.abs(l[1u64] - r[1u64]) + std.f32.abs(l[2u64] - r[2u64])
+    }
+    for x in 0u64..128u64 {
+        let t = old_tile[x]
+        let b = old_tile[127u64 * 128u64 + x]
+        edge_diff += std.f32.abs(t[0u64] - b[0u64]) + std.f32.abs(t[1u64] - b[1u64]) + std.f32.abs(t[2u64] - b[2u64])
+    }
+    assert edge_diff / (256.0f32 * 3.0f32) < 0.06f32
+
+    // 7. `mortar` rejected on non-brick preset
+    let bad_mortar = DocMaterial.named("st", "stone", [0.5f32, 0.5f32, 0.5f32], 0.8f32, 0.0f32)
+    bad_mortar.mortar = .Some([1.0f32, 1.0f32, 1.0f32])
+    let rejected_mortar: bool = try {
+        bad_mortar.check()?
+        false
+    } catch { f => f.code == "unknown_option" && f.message.contains("brick") }
+    assert rejected_mortar
+}
+
+priv fn test_block(size: [f64; 3], center: [f64; 3]) -> Solid fails { Fault } {
+    let s = shape_box(size, 0.0, .None)?
+    s.transform(DAffine3.from_translation(DVec3.new(center[0u64], center[1u64], center[2u64])))
+    s
+}
+
+priv fn test_rod(radius: f64, height: f64, segs: u32, center: [f64; 3]) -> Solid fails { Fault } {
+    let s = shape_cylinder(radius, .None, height, .Y, .Some(segs))?
+    s.transform(DAffine3.from_translation(DVec3.new(center[0u64], center[1u64], center[2u64])))
+    s
+}
+
+priv fn test_pipe(outer: f64, inner: f64, height: f64, segs: u32, center: [f64; 3]) -> Solid fails { Fault } {
+    let o = shape_cylinder(outer, .None, height, .Y, .Some(segs))?
+    let i = shape_cylinder(inner, .None, height + 0.2, .Y, .Some(segs))?
+    let tools = Vec.with_capacity<Solid>(1u64); tools.push(move i)
+    let p = csg_cut(o, tools.view_of(), .None)?
+    p.transform(DAffine3.from_translation(DVec3.new(center[0u64], center[1u64], center[2u64])))
+    p
+}
+
+priv fn test_put(s: Solid, place: DAffine3) -> LintPlaced {
+    LintPlaced { shape: LintShape.new(s), place: place.clone() }
+}
+
+priv fn test_at(x: f64, y: f64, z: f64) -> DAffine3 {
+    DAffine3.from_translation(DVec3.new(x, y, z))
+}
+
+priv fn test_deep(a: LintPlaced, b: LintPlaced) -> Option<f64> {
+    let one = lint_cross(a, b, 1.0e-5)
+    let two = lint_cross(b, a, 1.0e-5)
+    assert (one is .Some(_)) == (two is .Some(_))
+    match (one, two) {
+        (.Some(c1), .Some(c2)) => {
+            assert std.f64.abs(c1.depth - c2.depth) < 1.0e-6
+            .Some(c1.depth)
+        }
+        _ => .None
+    }
+}
+
+priv fn test_hollow_bottom(s: Solid) -> Solid {
+    let out = s.clone_solid()
+    let down = Vec.with_capacity<bool>(out.triangles.len())
+    for t in 0u64..out.triangles.len() { down.push(out.normal(t).y < -0.99) }
+    out.retain_tris(|t: u64, _tri: [u32; 3]| -> bool { !down[t] })
+    out
+}
+
+priv fn test_uv_ball(n: u64) -> Solid {
+    let out = Solid.empty()
+    let sf = out.add_surface(Surface.new("skin", .Free))
+    for i in 0u64..(n + 1u64) {
+        let u = pe_math.PI_F64 * i.to_f64() / n.to_f64()
+        for j in 0u64..(2u64 * n) {
+            let v = pe_math.PI_F64 * j.to_f64() / n.to_f64()
+            let _ = out.add_point(DVec3.new(std.f64.sin(u) * std.f64.cos(v), std.f64.cos(u), std.f64.sin(u) * std.f64.sin(v)) * 0.5)
+        }
+    }
+    let id = |i: u64, j: u64| -> u32 { (i * 2u64 * n + (j % (2u64 * n))).to_u32() }
+    for i in 0u64..n {
+        for j in 0u64..(2u64 * n) {
+            out.add_triangle([id(i, j), id(i + 1u64, j + 1u64), id(i + 1u64, j)], sf)
+            out.add_triangle([id(i, j), id(i, j + 1u64), id(i + 1u64, j + 1u64)], sf)
+        }
+    }
+    out
+}
+
+test "origin_main_7c0f22199_kernel_lint_geometry_and_standing" {
+    // 1. depth_does_not_depend_on_where_two_things_stand
+    let rx = DAffine3.from_axis_angle(DVec3.X, 0.3)
+    let ry = DAffine3.from_axis_angle(DVec3.Y, 1.1)
+    let rz = DAffine3.from_axis_angle(DVec3.Z, -0.4)
+    let rot = rz.mul(ry.mul(rx))
+    let turn = DAffine3 { x_axis: rot.x_axis, y_axis: rot.y_axis, z_axis: rot.z_axis, translation: DVec3.new(40.0, 3.0, -70.0) }
+    let table = test_put(test_block([1.0, 0.8, 1.0], [0.0, 0.4, 0.0])?, turn)
+    let sunks: [f64; 2] = [0.003, 0.05]
+    for si in 0u64..2u64 {
+        let sunk = sunks[si]
+        let cup = test_put(test_rod(0.04, 0.1, 48u32, [0.0, 0.05, 0.0])?, turn.mul(test_at(0.1, 0.8 - sunk, 0.2)))
+        let .Some(got) = test_deep(table, cup) else { assert false; return }
+        assert near_f64(got, sunk, 1.0e-4)
+    }
+    let resting_cup = test_put(test_rod(0.04, 0.1, 48u32, [0.0, 0.05, 0.0])?, turn.mul(test_at(0.1, 0.8, 0.2)))
+    assert test_deep(table, resting_cup) is .None
+
+    // 2. a_heap_of_shells_hides_nothing
+    let heap = test_block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])?
+    heap.append(test_block([0.2, 1.4, 0.2], [0.16, 0.0, 0.0])?)
+    let pin = test_put(test_block([0.02, 1.0, 0.02], [0.0, 0.8, 0.0])?, DAffine3.identity())
+    let .Some(heap_d) = test_deep(test_put(heap, DAffine3.identity()), pin) else { assert false; return }
+    assert near_f64(heap_d, 0.2, 1.0e-6)
+
+    // 3. a_missing_underside_still_has_an_inside_and_an_open_box_does_not
+    let house = test_hollow_bottom(test_block([2.0, 2.0, 2.0], [0.0, 1.0, 0.0])?)
+    assert LintShape.new(house).is_solid()
+    let bin = house.clone_solid()
+    bin.transform(DAffine3.from_axis_angle(DVec3.X, pe_math.PI_F64))
+    assert !LintShape.new(bin).is_solid()
+    let b_ball = test_put(test_block([0.2, 0.2, 0.2], [0.0, 0.5, 0.0])?, DAffine3.identity())
+    let .Some(hd) = test_deep(test_put(house, DAffine3.identity()), b_ball) else { assert false; return }
+    assert near_f64(hd, 0.5, 0.11)
+    assert test_deep(test_put(bin, test_at(0.0, 2.0, 0.0)), b_ball) is .None
+
+    // 4. a_hollow_stays_hollow
+    let safe = test_block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])?
+    let room = test_block([0.8, 0.8, 0.8], [0.0, 0.0, 0.0])?
+    room.turn()
+    safe.append(room)
+    let coin = test_put(test_block([0.1, 0.1, 0.1], [0.0, 0.0, 0.0])?, DAffine3.identity())
+    let whole_safe = LintShape.new(safe)
+    assert near_f64(whole_safe.volume(), 1.0 - 0.512, 1.0e-9) && whole_safe.shells.len() == 1u64
+    assert test_deep(test_put(safe, DAffine3.identity()), coin) is .None
+    let wrong = test_block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])?
+    wrong.turn()
+    assert near_f64(LintShape.new(wrong).volume(), 1.0, 1.0e-9)
+    let p_pipe = test_put(test_pipe(0.1, 0.08, 1.0, 48u32, [0.0, 0.0, 0.0])?, DAffine3.identity())
+    let p_rod = test_put(test_rod(0.05, 2.0, 24u32, [0.0, 0.0, 0.0])?, DAffine3.identity())
+    assert test_deep(p_pipe, p_rod) is .None
+
+    // 5. a_sheet_has_no_inside_but_goes_into_things
+    let leaf = Solid.empty()
+    let ls = leaf.add_surface(Surface.new("leaf", .Flat))
+    let lp0 = leaf.add_point(DVec3.new(-0.5, 0.0, 0.0))
+    let lp1 = leaf.add_point(DVec3.new(0.5, 0.0, 0.0))
+    let lp2 = leaf.add_point(DVec3.new(0.0, 1.0, 0.0))
+    leaf.add_triangle([lp0, lp1, lp2], ls)
+    let leaf_p = test_put(leaf, test_at(0.0, 0.9, 0.0))
+    let .Some(lf) = lint_cross(test_put(test_block([4.0, 2.0, 4.0], [0.0, 0.0, 0.0])?, DAffine3.identity()), leaf_p, 1.0e-5) else { assert false; return }
+    assert lf.sheet && near_f64(lf.depth, 0.1, 1.0e-6)
+
+    // 6. near_boxes_are_found_once_each
+    let xs: [f64; 5] = [0.0, 0.9, 5.0, 5.5, 1.05]
+    let bx_s = test_block([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])?
+    let bxs = Vec.with_capacity<Option<Bounds>>(6u64)
+    for i in 0u64..5u64 { bxs.push(test_put(bx_s, test_at(xs[i], 0.0, 0.0)).bounds()) }
+    bxs.push(.None)
+    let c0 = lint_close(bxs.view_of(), 0.0)
+    assert c0.len() == 3u64 && c0[0u64] == [0u64, 1u64] && c0[1u64] == [1u64, 4u64] && c0[2u64] == [2u64, 3u64]
+    let c1 = lint_close(bxs.view_of(), 0.1)
+    assert c1.len() == 4u64 && c1[0u64] == [0u64, 1u64] && c1[1u64] == [0u64, 4u64] && c1[2u64] == [1u64, 4u64] && c1[3u64] == [2u64, 3u64]
+
+    // 7. only_faces_that_look_the_same_way_in_one_plane_flicker
+    let br_rot = DAffine3.from_axis_angle(DVec3.Y, 0.7)
+    let br_pl = DAffine3 { x_axis: br_rot.x_axis, y_axis: br_rot.y_axis, z_axis: br_rot.z_axis, translation: DVec3.new(9.0, 1.0, -4.0) }
+    let board = test_put(test_block([2.0, 0.1, 1.0], [0.0, 0.0, 0.0])?, br_pl)
+    let tile_s = LintShape.new(test_block([1.0, 0.1, 0.4], [0.0, 0.0, 0.0])?)
+    let flush = |x: f64, y: f64| -> Vec<LintFlicker> {
+        let bp = LintPlaced { shape: tile_s.clone_shape(), place: br_pl.mul(test_at(x, y, 0.0)) }
+        match lint_flicker(board, bp, LINT_PAIRS) { .Ok(v) => move v, .Err(_) => Vec.new<LintFlicker>() }
+    }
+    let f_two = flush(0.2, 0.0)
+    assert f_two.len() == 2u64
+    for i in 0u64..2u64 {
+        assert near_f64(f_two[i].area, 0.4, 1.0e-6) && std.f64.abs(f_two[i].normal.y) > 0.999
+    }
+    let f_half = flush(1.0, 0.0)
+    assert f_half.len() == 2u64
+    for i in 0u64..2u64 { assert near_f64(f_half[i].area, 0.2, 1.0e-6) }
+    let non_fl: [[f64; 2]; 3] = [[0.2, 0.1], [0.2, 0.001], [1.5, 0.0]]
+    for ni in 0u64..3u64 {
+        let res = flush(non_fl[ni][0u64], non_fl[ni][1u64])
+        for j in 0u64..res.len() { assert res[j].area < 1.0e-6 }
+    }
+
+    // 8. a_thing_is_swallowed_only_as_a_whole
+    let sw_house = test_put(test_block([4.0, 4.0, 4.0], [0.0, 0.0, 0.0])?, DAffine3.identity())
+    let sw_box = LintShape.new(test_block([0.2, 0.2, 0.2], [0.0, 0.0, 0.0])?)
+    let sw_at = |x: f64| -> LintPlaced { LintPlaced { shape: sw_box.clone_shape(), place: test_at(x, 0.0, 0.0) } }
+    assert lint_swallowed(sw_at(1.8), sw_house) && !lint_swallowed(sw_house, sw_at(1.8))
+    assert !lint_swallowed(sw_at(1.95), sw_house) && !lint_swallowed(sw_at(9.0), sw_house)
+
+    // 9. what_nothing_carries_floats
+    let g_fn = |x: f64, _z: f64| -> Option<f64> { .Some(if x > 50.0 { 10.0 } else { 0.0 }) }
+    let g_none = |_x: f64, _z: f64| -> Option<f64> { .None }
+    let st_table = test_put(test_block([1.0, 0.8, 1.0], [0.0, 0.4, 0.0])?, DAffine3.identity())
+    let cup_shape = LintShape.new(test_rod(0.04, 0.1, 24u32, [0.0, 0.05, 0.0])?)
+    let st_cup = |y: f64| -> LintPlaced { LintPlaced { shape: cup_shape.clone_shape(), place: test_at(0.1, y, 0.0) } }
+    let empty_others = Vec.new<LintPlaced>()
+    let only_table = Vec.with_capacity<LintPlaced>(1u64); only_table.push(st_table.clone_placed())
+    let one_t = Vec.with_capacity<LintPlaced>(1u64); one_t.push(st_table.clone_placed())
+    assert lint_stand(one_t.view_of(), empty_others.view_of(), g_fn) is .Held
+    let c80 = Vec.with_capacity<LintPlaced>(1u64); c80.push(st_cup(0.8))
+    assert lint_stand(c80.view_of(), only_table.view_of(), g_fn) is .Held
+    let c83 = Vec.with_capacity<LintPlaced>(1u64); c83.push(st_cup(0.83))
+    match lint_stand(c83.view_of(), only_table.view_of(), g_fn) {
+        .Floats { by: .Some(by_v), .. } => assert near_f64(by_v, 0.03, 1.0e-6)
+        _ => assert false
+    }
+    match lint_stand(c83.view_of(), empty_others.view_of(), g_fn) {
+        .Floats { by: .Some(by_v), .. } => assert near_f64(by_v, 0.83, 1.0e-6)
+        _ => assert false
+    }
+    let st_shelf = test_put(test_block([1.0, 0.1, 1.0], [0.0, 0.05, 0.0])?, test_at(0.0, 0.93, 0.0))
+    let ts_both = Vec.with_capacity<LintPlaced>(2u64); ts_both.push(st_table.clone_placed()); ts_both.push(move st_shelf)
+    assert lint_stand(c83.view_of(), ts_both.view_of(), g_fn) is .Held
+    assert lint_stand(c83.view_of(), empty_others.view_of(), g_none) is .Floats { by: .None, .. }
+
+    // 10. a_fence_post_stands_in_the_ground_and_a_lost_crate_lies_under_it
+    let g_zero = |_x: f64, _z: f64| -> Option<f64> { .Some(0.0) }
+    let post_sh = LintShape.new(test_block([0.1, 1.0, 0.1], [0.0, 0.5, 0.0])?)
+    let post_at = |y: f64| -> Vec<LintPlaced> {
+        let v = Vec.with_capacity<LintPlaced>(1u64)
+        v.push(LintPlaced { shape: post_sh.clone_shape(), place: test_at(0.0, y, 0.0) })
+        v
+    }
+    assert lint_stand(post_at(-0.6).view_of(), empty_others.view_of(), g_zero) is .Held
+    match lint_stand(post_at(-0.95).view_of(), empty_others.view_of(), g_zero) {
+        .Buried { share, .. } => assert near_f64(share, 0.95, 1.0e-6)
+        _ => assert false
+    }
+    match lint_stand(post_at(-3.0).view_of(), empty_others.view_of(), g_zero) {
+        .Buried { share, .. } => assert near_f64(share, 1.0, 1.0e-9)
+        _ => assert false
+    }
+
+    // 11. two_dense_things_in_one_place_are_weighed_and_not_walked_to_the_end
+    let w_rot = DAffine3.from_axis_angle(DVec3.Z, 0.01)
+    let w_pl = DAffine3 { x_axis: w_rot.x_axis, y_axis: w_rot.y_axis, z_axis: w_rot.z_axis, translation: DVec3.new(1.0e-3, 0.0, 0.0) }
+    let coarse = test_put(test_uv_ball(20u64), DAffine3.identity())
+    let coarse_other = LintPlaced { shape: coarse.shape.clone_shape(), place: w_pl.clone() }
+    let whole_w = lint_weigh(coarse, coarse_other, 1.0e-3, 1_000_000_000u64)
+    assert whole_w >= 1_600u64 && whole_w < 100_000u64
+    let fine = test_put(test_uv_ball(100u64), DAffine3.identity())
+    let fine_other = LintPlaced { shape: fine.shape.clone_shape(), place: w_pl }
+    assert lint_weigh(fine, fine_other, 1.0e-3, 1_000u64) == 1_001u64
+    assert lint_weigh(fine, fine_other, 1.0e-3, 50_000u64) == 50_001u64
+    assert lint_flicker(fine, fine_other, 1_000u64) is .Err(_)
+    let fine_far = LintPlaced { shape: fine.shape.clone_shape(), place: test_at(3.0, 0.0, 0.0) }
+    assert lint_weigh(fine, fine_far, 1.0e-3, 10u64) == 0u64
+
+    // 12. a_shell_keeps_only_its_own_surfaces
+    let wall = Solid.empty()
+    for i in 0u64..100u64 {
+        wall.append(test_block([0.1, 0.1, 0.1], [i.to_f64() * 0.2, 0.0, 0.0])?)
+    }
+    let w_sh = LintShape.new(wall)
+    assert w_sh.shells.len() == 100u64 && wall.surfaces.len() == 600u64
+    let tris3: [u32; 3] = [0u32, 1u32, 2u32]
+    let one_s = lint_solid_part(wall, tris3)
+    assert one_s.surfaces.len() <= 3u64
+    for i in 0u64..one_s.owner.len() { assert one_s.owner[i].to_u64() < one_s.surfaces.len() }
+}
+
+priv fn make_box_ent(id: str, size: [f64; 3], at: [f64; 3], body_kind: str) -> LintEntityInput fails { Fault } {
+    let bk: Option<LintBodyKind> = if body_kind == "static" { .Some(.Static) }
+        else if body_kind == "dynamic" { .Some(.Dynamic) }
+        else if body_kind == "kinematic" { .Some(.Kinematic) }
+        else { .None }
+    LintEntityInput.primitive(id, "box", size, at, bk)?
+}
+
+priv fn make_sphere_ent(id: str, size: [f64; 3], at: [f64; 3], body_kind: str) -> LintEntityInput fails { Fault } {
+    let bk: Option<LintBodyKind> = if body_kind == "static" { .Some(.Static) }
+        else if body_kind == "dynamic" { .Some(.Dynamic) }
+        else if body_kind == "kinematic" { .Some(.Kinematic) }
+        else { .None }
+    LintEntityInput.primitive(id, "sphere", size, at, bk)?
+}
+
+priv fn json_issues_of_kind(v: std.json.Value, kind: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if v.get_view("issues") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].get_view("kind") is .Some(.Str { value }) {
+                if value == kind { out.push(i) }
+            }
+        }
+    }
+    out
+}
+
+test "origin_main_7c0f22199_scene_lint_end_to_end" {
+    // 1. every_planted_fault_is_found_to_the_millimetre
+    let sc1 = LintSceneInput.empty(.Some(0.0))
+    sc1.entities.push(make_box_ent("table", [2.0, 0.8, 1.0], [0.0, 0.4, 0.0], "static")?)
+    sc1.entities.push(make_box_ent("crate", [0.4, 0.4, 0.4], [0.5, 0.8 + 0.2 - 0.03, 0.0], "dynamic")?)
+    sc1.entities.push(make_box_ent("cup", [0.08, 0.1, 0.08], [-0.5, 0.8 + 0.05 + 0.02, 0.0], "")?)
+    sc1.entities.push(make_box_ent("coin", [0.02, 0.01, 0.02], [0.0, 0.4, 0.0], "")?)
+    sc1.entities.push(make_box_ent("poster", [0.6, 0.4, 0.02], [0.0, 0.4, -0.49], "")?)
+    sc1.entities.push(make_box_ent("lost", [0.5, 0.5, 0.5], [6.0, -1.0, 0.0], "")?)
+
+    let bl = std.BTreeMap.new<str, LintBaseline>()
+    let res1 = run_scene_lint("r1", sc1, .None, "{}", mut bl)?
+    let j1 = std.json.Value.parse(res1.json) catch { _ => { assert false; return } }
+    assert j1.get_view("ok") is .Some(.Bool { value: false })
+    assert res1.findings.len() == 5u64
+    assert j1.get_view("previews") is .None
+
+    let inside_idx = json_issues_of_kind(j1, "inside")
+    let floats_idx = json_issues_of_kind(j1, "floats")
+    let hidden_idx = json_issues_of_kind(j1, "hidden")
+    let flicker_idx = json_issues_of_kind(j1, "flicker")
+    let buried_idx = json_issues_of_kind(j1, "buried")
+    assert inside_idx.len() == 1u64 && floats_idx.len() == 1u64 && hidden_idx.len() == 1u64 && flicker_idx.len() == 1u64 && buried_idx.len() == 1u64
+
+    let f_in = res1.findings[inside_idx[0u64]]
+    assert f_in.who[0u64].id == "crate" && f_in.who[1u64].id == "table" && near_f64(f_in.mm, 30.0, 1.0)
+    let f_fl = res1.findings[floats_idx[0u64]]
+    assert f_fl.who[0u64].id == "cup" && near_f64(f_fl.mm, 20.0, 1.0)
+    assert res1.findings[hidden_idx[0u64]].who[0u64].id == "coin"
+    assert near_f64(res1.findings[flicker_idx[0u64]].mm, 2400.0, 1.0)
+    assert res1.findings[buried_idx[0u64]].who[0u64].id == "lost"
+
+    // `pictures: true` renders red + blue sheet of crossing pairs
+    let res_pic = run_scene_lint("r1", sc1, .None, "{\"pictures\":true}", mut bl)?
+    let .Some(sheet) = res_pic.sheet else { assert false; return }
+    let red_c: u64 = 0u64
+    let blue_c: u64 = 0u64
+    let npix = sheet.width.to_u64() * sheet.height.to_u64()
+    for p in 0u64..npix {
+        let r = sheet.rgba[p * 4u64]; let b = sheet.rgba[p * 4u64 + 2u64]
+        if r.to_f32() > 2.0f32 * b.to_f32() && r > 60u8 { red_c += 1u64 }
+        if b.to_f32() > 1.3f32 * r.to_f32() && b > 60u8 { blue_c += 1u64 }
+    }
+    assert red_c > 1000u64 && blue_c > 1000u64
+
+    // One kind, allow glob, and invalid kind error
+    let res_one = run_scene_lint("r1", sc1, .None, "{\"kinds\":[\"floats\"]}", mut bl)?
+    assert res_one.findings.len() == 1u64 && res_one.findings[0u64].kind == .Floats
+    let res_allow = run_scene_lint("r1", sc1, .None, "{\"allow\":[[\"cra*\",\"table\"]]}", mut bl)?
+    for i in 0u64..res_allow.findings.len() { assert res_allow.findings[i].kind != .Inside }
+    let bad_kind_ok: bool = try {
+        let _ = run_scene_lint("r1", sc1, .None, "{\"kinds\":[\"odd\"]}", mut bl)?
+        false
+    } catch { f => f.message.contains("moving, inside") }
+    assert bad_kind_ok
+
+    // 2. a_scene_that_is_right_has_nothing_to_tell
+    let sc2 = LintSceneInput.empty(.Some(0.0))
+    sc2.entities.push(make_box_ent("table", [2.0, 0.8, 1.0], [0.0, 0.4, 0.0], "static")?)
+    sc2.entities.push(make_box_ent("crate", [0.4, 0.4, 0.4], [0.5, 1.0, 0.0], "dynamic")?)
+    sc2.entities.push(make_box_ent("cup", [0.08, 0.1, 0.08], [-0.5, 0.85, 0.0], "")?)
+    sc2.entities.push(make_box_ent("post", [0.1, 1.2, 0.1], [3.0, 0.4, 0.0], "static")?)
+    sc2.entities.push(make_box_ent("rail", [1.5, 0.08, 0.05], [3.75, 0.8, 0.0], "static")?)
+    sc2.entities.push(make_box_ent("wall", [4.0, 3.0, 0.2], [0.0, 1.5, 3.0], "static")?)
+    sc2.entities.push(make_box_ent("window", [1.0, 1.0, 0.04], [0.0, 1.5, 2.87], "")?)
+    sc2.entities.push(make_sphere_ent("ball", [0.2, 0.2, 0.2], [-3.0, 2.0, 0.0], "dynamic")?)
+    let bl2 = std.BTreeMap.new<str, LintBaseline>()
+    let r2 = run_scene_lint("r2", sc2, .None, "{}", mut bl2)?
+    let j2 = std.json.Value.parse(r2.json) catch { _ => { assert false; return } }
+    assert j2.get_view("ok") is .Some(.Bool { value: true }) && r2.findings.is_empty()
+    let .Some(counts2) = j2.get_view("counts") else { assert false; return }
+    let built_c: Option<u64> = match counts2.get_view("built") { .Some(v) => v.as_u64(), .None => .None }
+    assert built_c == .Some(1u64)
+
+    let r2_built = run_scene_lint("r2", sc2, .None, "{\"kinds\":[\"built\"]}", mut bl2)?
+    assert r2_built.findings.len() == 1u64 && r2_built.findings[0u64].kind == .Built
+    assert r2_built.json.contains("\"ok\":true")
+    let _ = run_scene_lint("r2", sc2, .None, "{\"save\":\"right\"}", mut bl2)?
+    let r2_later = run_scene_lint("r2", sc2, .None, "{\"against\":\"right\",\"kinds\":[\"built\"]}", mut bl2)?
+    assert r2_later.json.contains("\"new\":0") && r2_later.json.contains("\"notLookedForThen\":[\"built\"]")
+
+    // 3. a_baseline_tells_only_what_changed
+    let sc3 = LintSceneInput.empty(.Some(0.0))
+    sc3.entities.push(make_box_ent("table", [2.0, 0.8, 1.0], [0.0, 0.4, 0.0], "static")?)
+    sc3.entities.push(make_box_ent("crate", [0.4, 0.4, 0.4], [0.5, 0.97, 0.0], "dynamic")?)
+    sc3.entities.push(make_box_ent("cup", [0.08, 0.1, 0.08], [-0.5, 0.87, 0.0], "")?)
+    let bl3 = std.BTreeMap.new<str, LintBaseline>()
+    let r3_save = run_scene_lint("r3a", sc3, .None, "{\"save\":\"start\"}", mut bl3)?
+    assert r3_save.json.contains("\"findings\":2")
+    let r3_same = run_scene_lint("r3a", sc3, .None, "{\"against\":\"start\"}", mut bl3)?
+    assert r3_same.findings.is_empty() && r3_same.json.contains("\"same\":2")
+    // Shift crate aside (same depth) -> same fault, 0 issues
+    sc3.entities[1u64].translation = [0.6, 0.97, 0.0]
+    let r3_shift = run_scene_lint("r3b", sc3, .None, "{\"against\":\"start\"}", mut bl3)?
+    assert r3_shift.findings.is_empty()
+    // Sink crate deeper + seat cup -> worse: 1, solved: 1, new: 0, gone: 0
+    sc3.entities[1u64].translation = [0.7, 0.95, 0.0]
+    sc3.entities[2u64].translation = [-0.4, 0.85, 0.0]
+    let r3_chg = run_scene_lint("r3c", sc3, .None, "{\"against\":\"start\"}", mut bl3)?
+    assert r3_chg.findings.len() == 1u64
+    assert r3_chg.findings[0u64].message.contains("It was 30.0 before")
+    assert r3_chg.json.contains("\"new\":0,\"worse\":1,\"same\":0,\"solved\":1,\"gone\":0")
+    let miss_bl_ok: bool = try {
+        let _ = run_scene_lint("r3c", sc3, .None, "{\"against\":\"other\"}", mut bl3)?
+        false
+    } catch { f => f.message.contains("save: \"other\"") }
+    assert miss_bl_ok
+
+    // 4. a_thing_that_falls_through_another_is_told_with_its_ticks
+    let sc4 = LintSceneInput.empty(.Some(0.0))
+    sc4.entities.push(make_box_ent("table", [2.0, 0.8, 1.0], [0.0, 0.4, 0.0], "static")?)
+    sc4.entities.push(make_box_ent("shelf", [1.0, 0.1, 1.0], [4.0, 1.0, 0.0], "")?)
+    sc4.entities.push(make_box_ent("leg", [0.1, 0.95, 0.1], [4.4, 0.475, 0.0], "")?)
+    sc4.entities.push(make_sphere_ent("ball", [0.2, 0.2, 0.2], [4.0, 2.0, 0.0], "dynamic")?)
+    // Deterministic 60 Hz ballistic freefall trajectory of `ball` (index 3) from y=2.0 under g=9.81
+    let ticks_v = Vec.with_capacity<u32>(91u64)
+    let ball_pl = Vec.with_capacity<Option<DAffine3>>(91u64)
+    for t in 0u32..91u32 {
+        ticks_v.push(t)
+        let sec = t.to_f64() / 60.0
+        let y = unwrap.f64_max(0.1, 2.0 - 0.5 * 9.81 * sec * sec)
+        ball_pl.push(.Some(test_at(4.0, y, 0.0)))
+    }
+    let places_map = std.BTreeMap.new<u64, Vec<Option<DAffine3>>>()
+    places_map.insert(3u64, move ball_pl)
+    let mom4: Option<LintMoments> = .Some(LintMoments { ticks: move ticks_v, places: move places_map })
+    let bl4 = std.BTreeMap.new<str, LintBaseline>()
+    let r4 = run_scene_lint("r4", sc4, mom4, "{\"ticks\":[0,90]}", mut bl4)?
+    let mov_idx: Option<u64> = .None
+    let mov_cnt: u64 = 0u64
+    for i in 0u64..r4.findings.len() {
+        if r4.findings[i].kind == .Moving { mov_cnt += 1u64; mov_idx = .Some(i) }
+    }
+    assert mov_cnt == 1u64
+    let .Some(mi) = mov_idx else { assert false; return }
+    let mf = r4.findings[mi]
+    assert mf.who[0u64].id == "ball" && mf.who[1u64].id == "shelf"
+    let .Some(t_span) = mf.ticks else { assert false; return }
+    let .Some(t_worst) = mf.worst else { assert false; return }
+    assert 0u32 < t_span[0u64] && t_span[0u64] < t_worst && t_worst < t_span[1u64] && t_span[1u64] < 90u32
+    let r4_early = run_scene_lint("r4", sc4, mom4, "{\"ticks\":[0,${t_span[0u64] - 1u32}]}", mut bl4)?
+    for i in 0u64..r4_early.findings.len() { assert r4_early.findings[i].kind != .Moving }
+    let r4_near = run_scene_lint("r4", sc4, mom4, "{\"ticks\":[0,90],\"near\":400}", mut bl4)?
+    let has_leg_near = for i in 0u64..r4_near.findings.len() {
+        if r4_near.findings[i].kind == .Near && r4_near.findings[i].who.len() >= 2u64 && r4_near.findings[i].who[1u64].id == "leg" { break true }
+    } else { false }
+    assert has_leg_near
+    let ticks_no_run: bool = try {
+        let _ = run_scene_lint("r4", sc4, .None, "{\"ticks\":[0,5]}", mut bl4)?
+        false
+    } catch { f => f.message.contains("run") }
+    assert ticks_no_run
+
+    // 5. models_over_the_limit_are_named_and_not_measured
+    let sc5 = LintSceneInput.empty(.Some(0.0))
+    sc5.entities.push(make_box_ent("table", [2.0, 0.8, 1.0], [0.0, 0.4, 0.0], "static")?)
+    sc5.entities.push(make_sphere_ent("ball", [0.2, 0.2, 0.2], [0.0, 0.9, 0.0], "")?)
+    let (few, _h) = gather_lint_scene_within(sc5, 100u64)
+    assert few.things.len() == 1u64 && few.left.len() == 1u64
+    assert few.left[0u64].0 == "ball" && few.left[0u64].1.contains("more than the 100")
+}
+
+priv fn mk_col_ent(id: str, x: f64, sz_v: [f64; 3], half: [f64; 3]) -> LintEntityInput fails { Fault } {
+    let s = shape_box(sz_v, 0.0, .None)?
+    LintEntityInput {
+        id: id.clone(), parent: .None, what: "box",
+        translation: [x, 0.5, 0.0], rotation: pe_math.DQuat.identity(), scale: [1.0, 1.0, 1.0],
+        solid: .Some(move s), body_kind: .Some(.Static),
+        collider: .Some(.Box { half_extents: half }), sensor: false,
+        visible: true, opacity: 1.0, casts_shadow: true, skinned: false, skin: .None, light: .None,
+    }
+}
+
+test "origin_main_b79448f7d_231d4d729_grain_lamps_colliders_textures_and_hearth" {
+    // 1. a_picture_that_is_pulled_is_measured_in_both_directions
+    let at: [DVec3; 3] = [DVec3.ZERO, DVec3.new(2.0, 0.0, 0.0), DVec3.new(0.0, 0.0, -1.0)]
+    let sz: [f64; 2] = [512.0, 512.0]
+    let .Some(even) = lint_grain(at, [[0.0, 0.0], [1.0, 0.0], [0.0, 0.5]], sz) else { assert false; return }
+    assert near_f64(even.texels, 256.0, 1.0e-6) && near_f64(even.pulled, 1.0, 1.0e-9) && near_f64(even.area, 1.0, 1.0e-12)
+    let .Some(long_g) = lint_grain(at, [[0.0, 0.0], [1.0, 0.0], [0.0, 0.05]], sz) else { assert false; return }
+    assert near_f64(long_g.pulled, 10.0, 1.0e-6) && long_g.span > 500.0
+    let .Some(zero_v) = lint_grain(at, [[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]], sz) else { assert false; return }
+    assert zero_v.pulled > 1.0e300
+    assert lint_grain([DVec3.ZERO, DVec3.ZERO, DVec3.ZERO], [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], sz) is .None
+
+    // 2. a_lamp_whose_light_goes_nowhere_is_told
+    let sc_l = LintSceneInput.empty(.Some(0.0))
+    sc_l.entities.push(make_box_ent("table", [2.0, 0.8, 1.0], [0.0, 0.4, 0.0], "static")?)
+    sc_l.entities.push(make_box_ent("shade", [0.4, 0.4, 0.4], [3.0, 1.0, 0.0], "")?)
+    sc_l.entities.push(LintEntityInput.light_entity("good", [0.0, 1.5, 0.0], 3.0, 200.0, true, .None))
+    sc_l.entities.push(LintEntityInput.light_entity("shut", [3.0, 0.95, 0.0], 3.0, 200.0, true, .None))
+    sc_l.entities.push(LintEntityInput.light_entity("lost", [0.0, 60.0, 0.0], 3.0, 200.0, true, .None))
+    sc_l.entities.push(LintEntityInput.light_entity("pressed", [0.0, 0.82, 0.0], 3.0, 200.0, true, .Some(([0.0, -1.0, 0.0], 40.0))))
+    sc_l.entities.push(LintEntityInput.light_entity("raised", [0.3, 0.82, 0.0], 0.5, 200.0, true, .Some(([0.0, 1.0, 0.0], 40.0))))
+    sc_l.entities.push(LintEntityInput.light_entity("ghost", [3.0, 1.0, 0.0], 3.0, 200.0, false, .None))
+    let bl_l = std.BTreeMap.new<str, LintBaseline>()
+    let res_l = run_scene_lint("rl", sc_l, .None, "{}", mut bl_l)?
+    let dark_pairs = Vec.new<str>()
+    let shut_mm: f64 = -1.0
+    for i in 0u64..res_l.findings.len() {
+        let f = res_l.findings[i]
+        if f.kind == .Dark {
+            let w1 = if f.who.len() >= 2u64 { f.who[1u64].id } else { "-" }
+            dark_pairs.push("${f.who[0u64].id}:${w1}")
+            if f.who[0u64].id == "shut" { shut_mm = f.mm }
+        }
+    }
+    dark_pairs.sort_by(|a: str, b: str| -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    assert dark_pairs.len() == 4u64
+    assert dark_pairs[0u64] == "lost:-" && dark_pairs[1u64] == "pressed:table" && dark_pairs[2u64] == "raised:-" && dark_pairs[3u64] == "shut:shade"
+    assert near_f64(shut_mm, 150.0, 1.0)
+
+    // 3. a_collider_is_held_against_what_is_drawn
+    let sc_c = LintSceneInput.empty(.Some(0.0))
+    sc_c.entities.push(make_box_ent("table", [2.0, 0.8, 1.0], [0.0, 0.4, 0.0], "static")?)
+    sc_c.entities.push(mk_col_ent("fits", 5.0, [1.0, 1.0, 1.0], [0.5, 0.5, 0.5])?)
+    sc_c.entities.push(mk_col_ent("wide", 10.0, [1.0, 1.0, 1.0], [0.8, 0.5, 0.5])?)
+    sc_c.entities.push(mk_col_ent("slim", 15.0, [1.0, 1.0, 1.0], [0.3, 0.5, 0.5])?)
+    sc_c.entities.push(mk_col_ent("slim_too", 20.0, [1.0, 1.0, 1.0], [0.3, 0.5, 0.5])?)
+    sc_c.entities.push(LintEntityInput {
+        id: "alone", parent: .None, what: "body",
+        translation: [1.25, 0.4, 0.0], rotation: pe_math.DQuat.identity(), scale: [1.0, 1.0, 1.0],
+        solid: .None, body_kind: .Some(.Static),
+        collider: .Some(.Box { half_extents: [0.25, 0.4, 0.5] }), sensor: false,
+        visible: true, opacity: 1.0, casts_shadow: true, skinned: false, skin: .None, light: .None,
+    })
+    let bl_c = std.BTreeMap.new<str, LintBaseline>()
+    let res_c_def = run_scene_lint("rc", sc_c, .None, "{}", mut bl_c)?
+    for i in 0u64..res_c_def.findings.len() { assert res_c_def.findings[i].kind != .Collider }
+    let res_c = run_scene_lint("rc", sc_c, .None, "{\"kinds\":[\"collider\"]}", mut bl_c)?
+    assert res_c.findings.len() == 3u64
+    assert res_c.findings[0u64].who[0u64].id == "alone" && near_f64(res_c.findings[0u64].mm, 500.0, 3.0)
+    assert res_c.findings[1u64].who[0u64].id == "wide" && near_f64(res_c.findings[1u64].mm, 300.0, 3.0)
+    assert res_c.findings[2u64].who[0u64].id == "slim" && near_f64(res_c.findings[2u64].mm, 200.0, 3.0)
+    assert res_c.findings[2u64].message.contains("1 more `box`")
+    assert res_c.json.contains("\"ok\":true")
+
+    // 4. a_picture_on_a_model_is_measured_in_the_scene + receipt parity + texture & coarse checks
+    let wall_solid = shape_box([1.0, 1.0, 0.1], 0.0, .None)?
+    let wall_model = Model.empty("wall")
+    wall_model.materials.push(DocMaterial.brick("brick", 0.0f32, 0.15f32, .None))
+    let wd = wall_solid.digest()
+    wall_model.parts.push(ModelPart {
+        name: "wall", parent: .None, origin: DVec3.new(0.0, 0.5, 0.0), solid: move wall_solid,
+        material: .Some(0u32), joint: .None, sockets: Vec.new<ModelSocket>(),
+        decals: Vec.new<ModelDecal>(), colliders: Vec.new<ModelCollider>(),
+        morphs: Vec.new<MorphTarget>(), touches: Vec.new<str>(), mass: .None,
+        digest: move wd, reach: .None, follows: .None,
+    })
+    let uc = UnwrapCache.new()
+    let finished = finish_model(wall_model, 128u32, mut uc)?
+    let skin_m = measure_model_skin(wall_model, finished)
+    let receipt = inspect_model_receipt(wall_model, .Some(move finished), 0u64)
+    let .Some(rt) = receipt.texels else { assert false; return }
+    let told_mid = rt.middle
+    assert skin_m.bare == 0.0 && skin_m.pulled < 0.01
+    let .Some(scene_tpm) = skin_m.texels else { assert false; return }
+    assert near_f64(scene_tpm / told_mid, 1.0, 0.02)
+
+    // Verify `texture` (bare / pulled) and `coarse` findings end-to-end in `run_scene_lint`
+    let sc_t = LintSceneInput.empty(.Some(0.0))
+    let bare_ent = make_box_ent("bare_prop", [1.0, 1.0, 1.0], [0.0, 0.5, 0.0], "static")?
+    bare_ent.what = "bare_asset"
+    bare_ent.skin = .Some(LintSkin { texels: .Some(256.0), bare: 0.5, pulled: 0.0 })
+    sc_t.entities.push(move bare_ent)
+    let pulled_ent = make_box_ent("pulled_prop", [1.0, 1.0, 1.0], [3.0, 0.5, 0.0], "static")?
+    pulled_ent.what = "pulled_asset"
+    pulled_ent.skin = .Some(LintSkin { texels: .Some(256.0), bare: 0.0, pulled: 0.45 })
+    sc_t.entities.push(move pulled_ent)
+    // One coarse prop (40 texels/m) surrounded by 3 fine neighbours (400 texels/m) within 1 m
+    let coarse_ent = make_box_ent("coarse_prop", [0.4, 0.4, 0.4], [10.0, 0.2, 0.0], "static")?
+    coarse_ent.what = "coarse_asset"
+    coarse_ent.skin = .Some(LintSkin { texels: .Some(40.0), bare: 0.0, pulled: 0.0 })
+    sc_t.entities.push(move coarse_ent)
+    let fine_xs: [f64; 3] = [10.6, 9.4, 10.0]
+    let fine_zs: [f64; 3] = [0.0, 0.0, 0.6]
+    for fi in 0u64..3u64 {
+        let fe = make_box_ent("fine_${fi}", [0.4, 0.4, 0.4], [fine_xs[fi], 0.2, fine_zs[fi]], "static")?
+        fe.what = "fine_asset_${fi}"
+        fe.skin = .Some(LintSkin { texels: .Some(400.0), bare: 0.0, pulled: 0.0 })
+        sc_t.entities.push(move fe)
+    }
+    let bl_t = std.BTreeMap.new<str, LintBaseline>()
+    let res_t = run_scene_lint("rt", sc_t, .None, "{}", mut bl_t)?
+    let tex_cnt: u64 = 0u64
+    for i in 0u64..res_t.findings.len() {
+        if res_t.findings[i].kind == .Texture { tex_cnt += 1u64 }
+        assert res_t.findings[i].kind != .Coarse
+    }
+    assert tex_cnt == 2u64
+    let res_coarse = run_scene_lint("rt", sc_t, .None, "{\"kinds\":[\"coarse\"]}", mut bl_t)?
+    assert res_coarse.findings.len() == 1u64
+    assert res_coarse.findings[0u64].kind == .Coarse && res_coarse.findings[0u64].who[0u64].id == "coarse_prop"
+    assert res_coarse.json.contains("\"ok\":true")
+
+    // 5. Commit 231d4d729: invalid `allow` error cites `hearth` instead of `forge`
+    let bad_allow_hearth: bool = try {
+        let _ = run_scene_lint("rh", sc_c, .None, "{\"allow\":[[\"only_one\"]]}", mut bl_c)?
+        false
+    } catch { f => f.message.contains("hearth") && !f.message.contains("forge") }
+    assert bad_allow_hearth
+}

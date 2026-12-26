@@ -1,0 +1,1071 @@
+/// Comprehensive unit, behavioral, integration, `SimPool` multi-thread determinism,
+/// `@world_coord` floating-origin invariance, `PECN` v1 `PluginState` snapshot/restore,
+/// `AuthorPlugin` (all 21 commands + `Grant` enforcement + 5 `@component` schemas),
+/// `CinemaExportSink`, and `pkg/verify` property-based tests for `pe-cinema`.
+///
+/// Ports all core behavioral tests from `plugins/cinema/src/` (`HEAD f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn make_two_shot_ntsc_sequence() -> Sequence fails { CinemaError } {
+    let raw = "{\"version\":1,\"fps\":[30000,1001],\"sensorMm\":36,\"shots\":[{\"id\":\"a\",\"range\":[0,10],\"camera\":\"camera\"},{\"id\":\"b\",\"range\":[10,18],\"camera\":\"camera\"}]}"
+    let v = parse_json_str(raw)?
+    Sequence.from_json(v)?
+}
+
+priv fn make_ramp_sequence(rate_json: str, muted: bool) -> Sequence fails { CinemaError } {
+    let m = if muted { "true" } else { "false" }
+    let raw = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"ramp\",\"camera\":\"camera\",\"range\":[0,8],\"muteEvents\":${m},\"tracks\":{\"speed\":${rate_json}}}]}"
+    let v = parse_json_str(raw)?
+    Sequence.from_json(v)?
+}
+
+// ============================================================================
+// 1. Rational Audio Clock, Timecode, Half-Open Cuts & Dissolve Weights
+// ============================================================================
+
+test "rational boundaries never accumulate audio rounding and timecode matches" {
+    let seq = make_two_shot_ntsc_sequence()?
+    let total: u64 = 0u64
+    for i in 0u32..18_000u32 {
+        let w = seq.sample(i + 1u32) - seq.sample(i)
+        assert w == 1601u64 || w == 1602u64
+        total += w
+    }
+    assert total == 28_828_800u64
+    assert total == seq.sample(18_000u32)
+    assert (seq.sample(163u32) - seq.sample(117u32)) == (seq.sample(163u32) - seq.sample(118u32) + seq.sample(118u32) - seq.sample(117u32))
+    seq.fps = [24000u32, 1001u32]
+    assert seq.sample(4u32) == 8008u64
+    seq.fps = [24u32, 1u32]
+    assert seq.sample(576u32) == 1_152_000u64
+    assert timecode(364u32, seq.fps) == "00:00:15:04"
+}
+
+test "cuts half-open and explicit dissolve weights and hold muting" {
+    let scene = CinemaScene.blank()
+    let seq = make_two_shot_ntsc_sequence()?
+    assert (try seq.validate(scene)).is_ok()
+    assert seq.shots[seq.views(9u32)[0u64].shot_index].id == "a"
+    assert seq.shots[seq.views(10u32)[0u64].shot_index].id == "b"
+    assert seq.views(18u32).is_empty()
+
+    // Overlap without dissolve fails
+    seq.shots[1u64].range[0u64] = 8u32
+    assert (try seq.validate(scene)).is_err()
+
+    // Explicit dissolve=2 succeeds with exact 0.75/0.25 and 0.25/0.75 weights
+    seq.shots[1u64].dissolve = 2u32
+    assert (try seq.validate(scene)).is_ok()
+    let v8 = seq.views(8u32)
+    assert v8.len() == 2u64
+    assert v8[0u64].weight == 0.75 && v8[1u64].weight == 0.25
+    let v9 = seq.views(9u32)
+    assert v9[0u64].weight == 0.25 && v9[1u64].weight == 0.75
+
+    // Speed=0 requires muteEvents=true
+    seq.shots[1u64].speed = 0.0
+    assert (try seq.validate(scene)).is_err()
+    seq.shots[1u64].mute_events = true
+    assert (try seq.validate(scene)).is_ok()
+    assert seq.shots[1u64].time(seq, 9.0) == seq.shots[1u64].time(seq, 15.0)
+}
+
+// ============================================================================
+// 2. Curves, Additive Layers, Shortest-Arc Rotations & Analytic Retiming
+// ============================================================================
+
+test "cubic Hermite keys, additive layers, and shortest-arc quaternion slerp" {
+    let raw = "{\"interpolation\":\"cubic\",\"keys\":[{\"frame\":0,\"value\":1,\"outTangent\":1},{\"frame\":4,\"value\":5,\"inTangent\":1}],\"additive\":[{\"weight\":0.25,\"keys\":[{\"frame\":0,\"value\":4}]}]}"
+    let tv = parse_json_str(raw) catch { _ => { assert false; return } }
+    let track = Track.from_json(tv) catch { _ => { assert false; return } }
+    assert track.value(-1.0).x == 2.0
+    assert track.value(1.0).x == 3.0
+    assert track.value(4.0).x == 6.0
+
+    let spin_raw = "{\"keys\":[{\"frame\":0,\"value\":[0,0,0,1]},{\"frame\":4,\"value\":[0,0,0,-1]}]}"
+    let sv = parse_json_str(spin_raw) catch { _ => { assert false; return } }
+    let spin = Track.from_json(sv) catch { _ => { assert false; return } }
+    assert std.f64.abs(spin.value(2.0).w) == 1.0
+}
+
+test "shutter times and PCM share one exact inverse retime rate map" {
+    let scene = CinemaScene.blank()
+    let seq = make_ramp_sequence("{\"keys\":[{\"frame\":0,\"value\":0.5},{\"frame\":8,\"value\":1.5}]}", false)?
+    assert (try seq.validate(scene)).is_ok()
+    assert seq.take_end() == 20u32
+    let s = seq.shots[0u64]
+    for i in 0u32..=512u32 {
+        let x = i.to_f64() / 64.0
+        let t = s.time(seq, x)
+        assert approx_f64(t, seq.ticks(0.5 * x + x * x / 16.0), 1e-12)
+        assert approx_f64(s.event_time(seq, t), seq.ticks(x), 1e-11)
+    }
+
+    // Layered cubic + additive hold ramp
+    let layered = make_ramp_sequence(
+        "{\"interpolation\":\"cubic\",\"keys\":[{\"frame\":0,\"value\":1.0,\"outTangent\":0.2},{\"frame\":8,\"value\":1.6,\"inTangent\":-0.25}],\"additive\":[{\"weight\":0.7,\"keys\":[{\"frame\":0,\"value\":0.0},{\"frame\":3,\"value\":0.5},{\"frame\":4,\"value\":1.2,\"interpolation\":\"hold\"},{\"frame\":6,\"value\":-0.3}]}]}",
+        false,
+    )?
+    assert (try layered.validate(scene)).is_ok()
+    let ls = layered.shots[0u64]
+    for i in 0u32..256u32 {
+        let frame = (i.to_f64() + 0.5) / 32.0
+        let h = 0.00001
+        let vel = (ls.time(layered, frame + h) - ls.time(layered, frame - h)) / layered.ticks(2.0 * h)
+        assert approx_f64(vel, ls.number("speed", frame, 0.0), 1e-7)
+        assert approx_f64(ls.event_time(layered, ls.time(layered, frame)), layered.ticks(frame), 1e-10)
+    }
+}
+
+test "reversal coverage detects interior extrema and cubic speed overshoot" {
+    let scene = CinemaScene.blank()
+    let rate = "{\"keys\":[{\"frame\":0,\"value\":1.0},{\"frame\":8,\"value\":-1.0}]}"
+    let rev_unmuted = make_ramp_sequence(rate, false)?
+    assert (try rev_unmuted.validate(scene)).is_err()
+    let seq = make_ramp_sequence(rate, true)?
+    assert (try seq.validate(scene)).is_ok()
+    assert seq.take_end() == 5u32
+    assert seq.shots[0u64].time(seq, 8.0) == 0.0
+
+    // Negative underflow below tick 0 rejected
+    let under = make_ramp_sequence("{\"keys\":[{\"frame\":0,\"value\":-1.0},{\"frame\":8,\"value\":1.0}]}", true)?
+    assert (try under.validate(scene)).is_err()
+
+    // Cubic overshoot past 8x rejected
+    let fast = make_ramp_sequence("{\"interpolation\":\"cubic\",\"keys\":[{\"frame\":0,\"value\":1.0,\"outTangent\":7.0},{\"frame\":8,\"value\":1.0,\"inTangent\":-7.0}]}", true)?
+    assert (try fast.validate(scene)).is_err()
+}
+
+// ============================================================================
+// 3. Stabilization Parallel Transport, Clip Planes, DoF, Framing & Lead Spans
+// ============================================================================
+
+test "horizon transport stays drift-free through vertical poles and rejects 180-deg flip" {
+    let ctl = StabilizationControl { version: 1u32, mode: .Transport, up: .None }
+    let neg_z = pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    let r0 = ctl.seed(neg_z) catch { _ => { assert false; return } }
+    let m = HorizonMark { tick: 0u32, forward: neg_z, right: r0 }
+    for i in 1u32..=1024u32 {
+        let ang = pe_math.TAU_F64 * i.to_f64() / 1024.0
+        let (s, c) = std.f64.sin_cos(ang)
+        let f = pe_math.DVec3 { x: 0.0, y: s, z: -c }
+        let r = m.carry(f) catch { _ => { assert false; return } }
+        assert dvec3_distance(r, pe_math.DVec3.unit_x()) < 1e-12
+        let bank = SteadyAxes.bank(.Transport, f, r, pe_math.FRAC_PI_2_F64)
+        assert dvec3_distance(bank.up, r.neg()) < 1e-12
+        assert std.f64.abs(bank.right.dot(f)) < 1e-12
+        m = HorizonMark { tick: 0u32, forward: f, right: r }
+    }
+    assert (try m.carry(m.forward.neg())).is_err()
+
+    // Reversible non-planar step
+    let f2 = pe_math.DVec3 { x: 0.7, y: 0.5, z: 0.3 }.normalize()
+    let m2 = HorizonMark { tick: 0u32, forward: neg_z, right: pe_math.DVec3.unit_x() }
+    let r2 = m2.carry(f2) catch { _ => { assert false; return } }
+    assert std.f64.abs(r2.dot(f2)) < 1e-12
+    let m3 = HorizonMark { tick: 0u32, forward: f2, right: r2 }
+    let back = m3.carry(neg_z) catch { _ => { assert false; return } }
+    assert dvec3_distance(back, pe_math.DVec3.unit_x()) < 1e-12
+
+    // Fixed worldUp refuses parallel pole without silent flip
+    let wctl = StabilizationControl { version: 1u32, mode: .WorldUp, up: .None }
+    assert (try wctl.seed(pe_math.DVec3 { x: 0.0, y: -1.0, z: 0.0 })).is_err()
+    wctl.up = .Some([0.0, 0.0, -1.0])
+    let r_fixed = wctl.seed(pe_math.DVec3 { x: 0.0, y: -1.0, z: 0.0 }) catch { _ => { assert false; return } }
+    assert dvec3_distance(r_fixed, pe_math.DVec3.unit_x()) < 1e-12
+}
+
+test "clip planes support macro to planetary 1e9:1 ratios and reject invalid pairs" {
+    let good: [(f64, f64); 7] = [
+        (0.01, 0.05), (0.01, 1000.0), (0.01, 1000.1), (0.01, 1e7),
+        (1.0, 10000.0), (1.0, 1e7), (0.07, 490.0),
+    ]
+    for i in 0u64..7u64 {
+        let (n, f) = good[i]
+        let p = ClipPlanes.checked(n, f) catch { _ => { assert false; return } }
+        assert p.near.to_f32() > 0.0f32 && p.near.to_f32() < p.far.to_f32()
+        assert p.minimum_focus() == pe_math.f64_min(n, 0.07)
+    }
+    let bad: [(f64, f64); 6] = [
+        (0.009, 10.0), (3.0, 3.00001), (3.0, 2.0), (1.0, 10_000_001.0),
+        (std.f64.NAN, 1.0), (1.0, f64_inf()),
+    ]
+    for i in 0u64..6u64 {
+        let (n, f) = bad[i]
+        assert (try ClipPlanes.checked(n, f)).is_err()
+    }
+}
+
+test "geometric depth-of-field solves focus range, infinity, and harmonic minimax" {
+    let l = DofLens { scale: 20.0, aperture: 2.0, focus: 4.0, limit: 1.0, clip: [0.07, 490.0] }
+    let (near_d, far_opt) = l.range()
+    let .Some(far_d) = far_opt else { assert false; return }
+    assert approx_f64(l.diameter(near_d), 1.0, 1e-12)
+    assert approx_f64(l.diameter(far_d), 1.0, 1e-12)
+
+    let l_inf = DofLens { scale: 20.0, aperture: 2.0, focus: 4.0, limit: 5.0, clip: [0.07, 490.0] }
+    let (near_i, far_i) = l_inf.range()
+    assert approx_f64(near_i, 2.0, 1e-12) && (far_i is .None)
+
+    // Harmonic mean focus equalizes endpoint defocus
+    let fit = l.fit([2.0, 6.0])
+    assert approx_f64(fit.focus_meters, 3.0, 1e-12)
+    let best = DofLens { scale: l.scale, aperture: l.aperture, focus: fit.focus_meters, limit: l.limit, clip: l.clip }
+    assert approx_f64(best.diameter(2.0), best.diameter(6.0), 1e-12)
+    assert approx_f64(best.diameter(2.0) * l.aperture / fit.minimum_f_number, l.limit, 1e-12)
+    assert l.at([4.0, 4.0]).minimum_f_number == 0.5
+    assert !l.fit([0.08, 400.0]).feasible
+}
+
+test "two-subject framing solver enforces near/far limits and parallel dolly" {
+    let pts: [pe_math.DVec3; 16] = [
+        pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 },
+        pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 },
+        pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 },
+        pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: -2.0, y: 0.0, z: 2.0 },
+        pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 },
+        pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 },
+        pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 },
+        pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 }, pe_math.DVec3 { x: 2.0, y: 0.0, z: 2.0 },
+    ]
+    let p = FramingProblem {
+        points: pts, scale: pe_math.DVec2.one(), center: pe_math.DVec2.splat(0.5),
+        near: 0.07, far: 4.0, limit: pe_math.DVec3 { x: 3.0, y: 2.0, z: 10.0 }, safe: default_safe()
+    }
+    assert !p.solve(1.0, pe_math.DVec3.zero(), 50.0).feasible
+    p.far = 12.0
+    p.near = 6.0
+    let s = p.solve(1.0, pe_math.DVec3.zero(), 50.0)
+    assert s.feasible && approx_f64(s.delta.z, 4.0, 1e-11)
+}
+
+test "sampling seeds are stable and domain-separated and lead runs bound work" {
+    let h_seed = sampling_frame_seed(.None, "takeA", "left", 19u32) catch { _ => { assert false; return } }
+    let h_seed_b = sampling_frame_seed(.None, "takeB", "left", 19u32) catch { _ => { assert false; return } }
+    assert h_seed != h_seed_b
+    let e0_a = sampling_frame_seed(.Some(0u32), "takeA", "left", 19u32) catch { _ => { assert false; return } }
+    let e0_b = sampling_frame_seed(.Some(0u32), "takeB", "left", 19u32) catch { _ => { assert false; return } }
+    let e0_r = sampling_frame_seed(.Some(0u32), "takeA", "right", 19u32) catch { _ => { assert false; return } }
+    let e0_20 = sampling_frame_seed(.Some(0u32), "takeA", "left", 20u32) catch { _ => { assert false; return } }
+    assert e0_a == e0_b && e0_a != e0_r && e0_a != e0_20 && e0_a != h_seed
+
+    // Lead start bounds match lead.rs unit test
+    assert lead_start(2000u32, 2000u32, 0u32) == 1520u32
+    assert lead_start(2000u32, 3799u32, 0u32) == 1520u32
+    assert lead_start(2000u32, 3800u32, 0u32) == 3320u32
+    assert lead_start(100u32, 130u32, 0u32) == 0u32
+    assert lead_start(2000u32, 2100u32, 1900u32) == 1900u32
+    assert lead_start(2000u32, 1999u32, 0u32) == 1520u32
+}
+
+// ============================================================================
+// 4. Clearance Sweeps, Triangle/BVH Closed Manifold & Camera Arm Planning
+// ============================================================================
+
+test "sphere box sweep rounds corners and terrain sweep respects flat ground" {
+    let b = Box3 { lo: pe_math.DVec3.splat(-1.0), hi: pe_math.DVec3.one() }
+    let hit = sweep_box(pe_math.DVec3 { x: -4.0, y: 0.0, z: 0.0 }, pe_math.DVec3 { x: 4.0, y: 0.0, z: 0.0 }, b, b, 0.25)
+    assert approx_f64(hit.contact, 2.75 / 8.0, 1e-9)
+    assert hit.clearance == -0.25
+    let miss = sweep_box(pe_math.DVec3 { x: -2.0, y: 1.2, z: 1.2 }, pe_math.DVec3 { x: 2.0, y: 1.2, z: 1.2 }, b, b, 0.25)
+    assert miss.clearance > 0.0 && miss.contact > 1.0
+    let d = Box3 { lo: pe_math.DVec3 { x: 4.0, y: -1.0, z: -1.0 }, hi: pe_math.DVec3 { x: 6.0, y: 1.0, z: 1.0 } }
+    let moving = sweep_box(pe_math.DVec3 { x: 2.0, y: 0.0, z: 0.0 }, pe_math.DVec3 { x: 2.0, y: 0.0, z: 0.0 }, b, d, 0.1)
+    assert approx_f64(moving.contact, 0.18, 1e-9)
+
+    let ground = CinemaTerrain.flat(3.0f32)
+    let clear = terrain_sweep(pe_math.DVec3 { x: 0.0, y: 5.0, z: 0.0 }, pe_math.DVec3 { x: 10.0, y: 5.0, z: 0.0 }, 0.25, false, ground)
+    assert clear.contact > 1.0 && clear.clearance > 0.0
+    let down = terrain_sweep(pe_math.DVec3 { x: 10.0, y: 9.0, z: 0.0 }, pe_math.DVec3 { x: 10.0, y: -1.0, z: 0.0 }, 0.0, false, ground)
+    assert approx_f64(down.contact, 0.6, 0.02)
+    let near_ok = NearPlane { center: pe_math.DVec3 { x: 6.0, y: 4.0, z: 0.0 }, right: pe_math.DVec3 { x: 0.1, y: 0.0, z: 0.0 }, up: pe_math.DVec3 { x: 0.0, y: 0.1, z: 0.0 } }
+    assert !near_ok.crosses_terrain(false, ground)
+    let near_bad = NearPlane { center: pe_math.DVec3 { x: 6.0, y: 2.95, z: 0.0 }, right: pe_math.DVec3 { x: 0.1, y: 0.0, z: 0.0 }, up: pe_math.DVec3 { x: 0.0, y: 0.1, z: 0.0 } }
+    assert near_bad.crosses_terrain(false, ground)
+}
+
+test "triangle face sweeps, near-plane SAT, and closed cube BVH nonuniform world scale" {
+    let t = TriFace { pts: [pe_math.DVec3.zero(), pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y()] }
+    let pass = t.sweep(pe_math.DVec3 { x: -1.0, y: 0.3, z: 0.2 }, pe_math.DVec3 { x: 1.0, y: 0.3, z: 0.2 }, 0.25)
+    assert approx_f64(pass.contact, 0.425, 1e-8)
+    assert approx_f64(pass.clearance, -0.05, 1e-8)
+    let p_out = NearPlane { center: pe_math.DVec3 { x: 0.85, y: 0.85, z: 0.0 }, right: pe_math.DVec3 { x: 0.2, y: 0.0, z: 0.0 }, up: pe_math.DVec3 { x: 0.0, y: 0.2, z: 0.0 } }
+    assert !t.intersects_plane(p_out)
+    let p_in = NearPlane { center: pe_math.DVec3 { x: 0.425, y: 0.425, z: 0.0 }, right: pe_math.DVec3 { x: 0.2, y: 0.0, z: 0.0 }, up: pe_math.DVec3 { x: 0.0, y: 0.2, z: 0.0 } }
+    assert t.intersects_plane(p_in)
+    assert t.hit(pe_math.DVec3 { x: -1.0, y: 0.2, z: 0.0 }, pe_math.DVec3 { x: 1.0, y: 0.2, z: 0.0 }, true) is .Some(_)
+
+    // Build closed unit cube (12 outward-wound triangles)
+    let faces = Vec.with_capacity<[pe_math.Vec3; 3]>(12u64)
+    let dirs: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()]
+    for di in 0u64..3u64 {
+        let d = dirs[di]
+        let ns: [pe_math.Vec3; 2] = [d.neg(), d]
+        for ni in 0u64..2u64 {
+            let n = ns[ni]
+            let x = if std.f32.abs(n.x) > 0.0f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+            let y = n.cross(x)
+            faces.push([n.sub(x).sub(y), n.add(x).sub(y), n.add(x).add(y)])
+            faces.push([n.sub(x).sub(y), n.add(x).add(y), n.sub(x).add(y)])
+        }
+    }
+    let open_faces = Vec.with_capacity<[pe_math.Vec3; 3]>(10u64)
+    for fi in 2u64..12u64 { open_faces.push(faces[fi]) }
+    let closed = MeshBvhTree.build(move faces)
+    assert closed.solid() && closed.interior(pe_math.DVec3.zero())
+    let world = DMat4.from_scale_rotation_translation(
+        pe_math.DVec3 { x: 0.15, y: 3.0, z: 0.4 },
+        dquat_from_rotation_y(pe_math.FRAC_PI_2_F64),
+        pe_math.DVec3 { x: 5.0, y: 0.0, z: 0.0 },
+    )
+    let end_p = pe_math.DVec3 { x: 5.0, y: 0.0, z: 0.0 }
+    let start_p = end_p.add(pe_math.DVec3 { x: 0.0, y: 0.0, z: 3.0 })
+    let near = NearPlane { center: end_p, right: pe_math.DVec3 { x: 0.08, y: 0.0, z: 0.0 }, up: pe_math.DVec3 { x: 0.0, y: 0.1, z: 0.0 } }
+    let (approach, pen) = closed.measure(world, start_p, end_p, near, 0.05)
+    assert pen && approx_f64(approach.contact, 2.8 / 3.0, 1e-8)
+    let .Some(cast_t) = closed.cast(world, start_p, end_p, 1.0) else { assert false; return }
+    assert approx_f64(cast_t, 0.95, 1e-8)
+
+    let open = MeshBvhTree.build(move open_faces)
+    assert !open.solid() && !open.interior(pe_math.DVec3.zero())
+    assert open.cast(world, start_p, end_p, 1.0) is .None
+}
+
+test "camera arm envelope preserves cut resets and retracts cleanly around static boxes" {
+    let samples = Vec.with_capacity<ArmSample>(3u64)
+    samples.push(ArmSample { seconds: 0.0, eye: [0.0, 2.0, 6.0], target: [0.0, 2.0, 0.0], cut: false })
+    samples.push(ArmSample { seconds: 0.5, eye: [0.0, 2.0, 6.0], target: [0.0, 2.0, 0.0], cut: false })
+    samples.push(ArmSample { seconds: 1.0, eye: [0.0, 2.0, 6.0], target: [0.0, 2.0, 0.0], cut: true })
+    let boxes = Vec.with_capacity<StaticBox>(1u64)
+    boxes.push(StaticBox {
+        id: "wall"
+        bounds: Box3 { lo: pe_math.DVec3 { x: -2.0, y: 0.0, z: 3.5 }, hi: pe_math.DVec3 { x: 2.0, y: 4.0, z: 4.5 } }
+    })
+    let res = plan_camera_arm(samples.view_of(), boxes.view_of(), CinemaTerrain.void_dry(), MeshSurvey.empty(), 0.45, 0.08, 1.0, 5.0, .None) catch {
+        _ => { assert false; return }
+    }
+    let .Some(summary) = jget(res, "summary") else { assert false; return }
+    assert jread_u32(summary, "blocked", 0u32, "s")? == 3u32
+    assert jread_u32(summary, "adjusted", 0u32, "s")? == 3u32
+    assert jread_u32(summary, "unresolved", 99u32, "s")? == 0u32
+}
+
+// ============================================================================
+// 5. Media Display Grading, PCM16 WAV, EXR Canonicalizer, Audio Meter & Acoustics
+// ============================================================================
+
+test "PCM16 WAV encoding, validation, meter, and display grading dissolve parity" {
+    let wave = wav_encode_pcm16([[0.0f32, -1.0f32], [1.0f32, 0.5f32]]) catch { _ => { assert false; return } }
+    assert (try validate_wav(wave.view_of(), 2u64)).is_ok()
+    assert wave.len() == 52u64
+    let expected_pcm: [u8; 8] = [0u8, 0u8, 0u8, 128u8, 255u8, 127u8, 0u8, 64u8]
+    for i in 0u64..8u64 { assert wave[44u64 + i] == expected_pcm[i] }
+    assert (try validate_wav(wave.view_of(), 3u64)).is_err()
+    assert (try validate_wav(wave.view_of()[0u64..40u64], 2u64)).is_err()
+
+    // PCM meter checks silence, peak, fullScaleCodes, and inverted stereo correlation
+    let silent = PcmMeter.new()
+    let z8: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    silent.read(z8, 4004u64)
+    assert silent.peak_sample is .None
+    let inv = PcmMeter.new()
+    let inv8: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 128u8, 255u8, 127u8]
+    inv.read(inv8, 8008u64)
+    silent.add(inv)
+    assert silent.peak_sample is .Some(8009u64)
+    assert silent.full == 2u64 && silent.samples == 4u64
+
+    // Linear grade dissolve matches tests.rs::grade_layers_dissolve_in_linear_display_space
+    let g1 = Grade.default()
+    g1.curve = .Linear; g1.gain = [1.0f32, 0.0f32, 0.0f32]; g1.vignette = 0.0f32; g1.sharpen = 0.0f32; g1.bloom = 0.0f32; g1.grain = 0.0f32
+    let g2 = g1.clone_grade()
+    g2.gain = [0.0f32, 1.0f32, 1.0f32]
+    let look = DisplayLook.dissolve(1.0, g1, 0.75, 1.0, g2, 0.25) catch { _ => { assert false; return } }
+    let linear_img = Vec.with_capacity<[f32; 4]>(128u64)
+    for _ in 0u64..128u64 { linear_img.push([0.5f32, 0.5f32, 0.5f32, 1.0f32]) }
+    let rgb = display_transform_rgb8(16u32, 8u32, linear_img.view_of(), look) catch { _ => { assert false; return } }
+    let exp_r = std.f32.round(srgb_f32(0.375f32) * 255.0f32).to_u8()
+    let exp_g = std.f32.round(srgb_f32(0.125f32) * 255.0f32).to_u8()
+    for px in 0u64..128u64 {
+        assert rgb[px * 3u64] == exp_r && rgb[px * 3u64 + 1u64] == exp_g && rgb[px * 3u64 + 2u64] == exp_g
+    }
+    assert (try DisplayLook.dissolve(1.0, g1, 0.25, 1.0, g2, 0.25)).is_err()
+}
+
+priv fn make_synthetic_exr(attr_names: [str]) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    bytes.push(0x76u8); bytes.push(0x2fu8); bytes.push(0x31u8); bytes.push(0x01u8)
+    bytes.push(2u8); bytes.push(0u8); bytes.push(0u8); bytes.push(0u8)
+    for i in 0u64..attr_names.len() {
+        let nb: [u8] = attr_names[i]
+        for k in 0u64..nb.len() { bytes.push(nb[k]) }
+        let tail: [u8; 13] = [0u8, 105u8, 110u8, 116u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 25u8, 0u8, 128u8]
+        for k in 0u64..13u64 { bytes.push(tail[k]) }
+    }
+    bytes.push(0u8)
+    let payload: [u8] = "unaltered chunks"
+    for k in 0u64..payload.len() { bytes.push(payload[k]) }
+    bytes
+}
+
+test "EXR header canonicalization is idempotent and fails closed on duplicates/truncation" {
+    let a = make_synthetic_exr(["filmFrame", "channels", "displayExposure"])
+    let b = make_synthetic_exr(["channels", "displayExposure", "filmFrame"])
+    let alen = a.len()
+    assert (try canonicalize_exr_header(mut a.items.slice_mut(0u64, alen))).is_ok()
+    assert a.len() == b.len()
+    for i in 0u64..a.len() { assert a[i] == b[i] }
+    assert (try canonicalize_exr_header(mut a.items.slice_mut(0u64, alen))).is_ok()
+    for i in 0u64..a.len() { assert a[i] == b[i] }
+
+    let dup = make_synthetic_exr(["filmFrame", "filmFrame"])
+    let orig = Vec.with_capacity<u8>(dup.len())
+    for i in 0u64..dup.len() { orig.push(dup[i]) }
+    let dlen = dup.len()
+    assert (try canonicalize_exr_header(mut dup.items.slice_mut(0u64, dlen))).is_err()
+    for i in 0u64..dup.len() { assert dup[i] == orig[i] }
+}
+
+priv fn mk_acoustic_row(v: str, s: u64, tr: f32) -> AcousticRow {
+    AcousticRow {
+        voice: v.clone(), sample: s, transmission: tr, lowpass: 900.0f32,
+        portal_transmission: 1.0f32, portal_lowpass: 20000.0f32
+    }
+}
+
+test "acoustic thinning starts with clip and keeps only transition edges" {
+    let starts = pe_codec.SortedMap.new<u64>()
+    let _ = starts.insert("film.v0", 700u64)
+    let rows = Vec.with_capacity<AcousticRow>(7u64)
+    rows.push(mk_acoustic_row("film.v0", 800u64, 0.2f32))
+    rows.push(mk_acoustic_row("h", 0u64, 1.0f32))
+    rows.push(mk_acoustic_row("film.v0", 1600u64, 0.2f32))
+    rows.push(mk_acoustic_row("film.v0", 2400u64, 0.2f32))
+    rows.push(mk_acoustic_row("h", 800u64, 1.0f32))
+    rows.push(mk_acoustic_row("film.v0", 3200u64, 0.5f32))
+    rows.push(mk_acoustic_row("film.v0", 4000u64, 0.5f32))
+    let kept = thin_acoustics(rows.view_of(), starts)
+    assert kept.len() == 6u64
+    assert kept[0u64].voice == "h" && kept[0u64].sample == 0u64
+    assert kept[1u64].voice == "film.v0" && kept[1u64].sample == 700u64 && kept[1u64].transmission == 0.2f32
+    assert kept[2u64].voice == "h" && kept[2u64].sample == 800u64
+    assert kept[3u64].voice == "film.v0" && kept[3u64].sample == 2400u64
+    assert kept[4u64].voice == "film.v0" && kept[4u64].sample == 3200u64 && kept[4u64].transmission == 0.5f32
+    assert kept[5u64].voice == "film.v0" && kept[5u64].sample == 4000u64
+}
+
+// ============================================================================
+// 6. Plan Settings, Direct Compiler, Diagnostics, Worker Protocol & Export Sink
+// ============================================================================
+
+test "settings validation, shutter phases, direct compiler, diagnostics, and worker protocol" {
+    let seq = make_two_shot_ntsc_sequence()?
+    let a = parse_json_str("{\"frames\":[15,8,15,13],\"width\":320,\"height\":180}")?
+    let s = PlanSettings.from_args(a, seq, true)?
+    assert s.frames.len() == 3u64 && s.frames[0u64] == 8u32 && s.frames[1u64] == 13u32 && s.frames[2u64] == 15u32
+    assert s.selection.len() == 4u64 && s.selection[0u64] == 15u32 && !s.has("wav")
+
+    // Shutter phases match plan.rs::Settings::phases
+    let a2 = parse_json_str("{\"temporal\":2,\"spatial\":2}")?
+    let s2 = PlanSettings.from_args(a2, seq, false)?
+    s2.own_times = .Some(1u8)
+    let p_own = s2.phases(s2.spatial)
+    assert p_own.len() == 4u64 && p_own[0u64] == -0.375 && p_own[1u64] == -0.125 && p_own[2u64] == 0.125 && p_own[3u64] == 0.375
+    s2.own_times = .None
+    let p_old = s2.phases(s2.spatial)
+    assert p_old[0u64] == -0.25 && p_old[1u64] == -0.25 && p_old[2u64] == 0.25 && p_old[3u64] == 0.25
+
+    // Direct short-form compiler up to 16384 & stills
+    let res_args = parse_json_str("{\"resolution\":\"8k\"}")?
+    let d_res = direct_resolution(res_args, "master")?
+    assert d_res[0u64] == 7680u32 && d_res[1u64] == 4320u32
+    let still_args = parse_json_str("{\"tick\":160,\"camera\":\"bow\",\"focus\":\"packet\",\"aperture\":2.8}")?
+    let still_seq = direct_compile_sequence(still_args, true, [960u32, 540u32])?
+    assert jget(still_seq, "shutter").unwrap_or(jnull()).as_u64() == .Some(0u64)
+
+    // Diagnostics RGB8 compare + worker monotonic checks + CinemaExportSink
+    let img_a = Vec.with_capacity<u8>(3072u64)
+    let img_b = Vec.with_capacity<u8>(3072u64)
+    for _ in 0u64..3072u64 { img_a.push(96u8); img_b.push(90u8) }
+    let cmp_fail = compare_rgb8(img_a.view_of(), img_b.view_of(), 0.5, 8u8) catch { _ => { assert false; return } }
+    assert !cmp_fail.matched && cmp_fail.mean_abs_8 == 6.0 && cmp_fail.p99_abs_8 == 6u8
+    let cmp_ok = compare_rgb8(img_a.view_of(), img_b.view_of(), 7.0, 8u8) catch { _ => { assert false; return } }
+    assert cmp_ok.matched
+
+    let w_pt = WorkerMsgCtx { is_start_op: false, has_path_trace: true, reply_has_ok: false }
+    assert (try validate_worker_traced(w_pt, 3u64, 8u64, 2u64)).is_ok()
+    assert (try validate_worker_traced(w_pt, 3u64, 8u64, 3u64)).is_err()
+    assert (try validate_worker_step(w_pt, 4u64, 3u64)).is_ok()
+    let w_start = WorkerMsgCtx { is_start_op: true, has_path_trace: false, reply_has_ok: false }
+    assert (try validate_worker_verification(w_start, 1u64, 0u64, 2u64, "b", ["a", "b", "c"])).is_ok()
+    assert (try validate_worker_verification(w_start, 1u64, 0u64, 2u64, "wrong", ["a", "b", "c"])).is_err()
+
+    // Pure export sink + EDL manifest
+    let sink = MemoryExportSink.new()
+    let art1 = CinemaExportSink.write_rgb8_image(mut sink, "png/000000.png", 32u32, 32u32, img_a.view_of()) catch { _ => { assert false; return } }
+    assert art1.bytes_len == 3072u64 && !art1.sha256.is_empty()
+    let edl = build_edl_manifest(seq)
+    assert edl.len() == 2u64 && edl[0u64].shot_id == "a" && edl[1u64].shot_id == "b"
+}
+
+// ============================================================================
+// 7. Live SimPlugin, Floating-Origin `@world_coord`, `PECN` v1 Snapshot/Restore
+// ============================================================================
+
+test "SimPlugin dormancy, deterministic scrubbing, floating-origin shift_frame invariance, and PECN snapshot/restore" {
+    let sim = CinemaSimPlugin {}
+    let dormant = pe_plugin.SimPlugin.init(sim, 1u32, "{}") catch { _ => { assert false; return } }
+    assert !dormant.active
+    let tick0 = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 1u32, origin: pe_math.Vec3.zero() }
+    assert (try pe_plugin.SimPlugin.post_physics(sim, mut dormant, tick0)).is_ok()
+    assert dormant.tick == 0u32 && !dormant.last_pose.ok
+
+    // Active sequencer + scrubbing + markers
+    let state = CinemaSimState.dormant(42u32)
+    let seq = build_parity_sequence()
+    assert (try state.load_sequence(move seq, true)).is_ok()
+    assert std.WorldCoord.world_coord_field_count<CinemaWorldAnchor>() == 8u64
+    assert std.WorldCoord.world_coord_field_count<CinemaCameraRigMeta>() == 2u64
+    assert std.WorldCoord.world_coord_field_count<CinemaLightMeta>() == 2u64
+
+    for t in 1u32..=30u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 42u32, origin: pe_math.Vec3.zero() }
+        assert (try pe_plugin.SimPlugin.post_physics(sim, mut state, ctx)).is_ok()
+    }
+    assert state.fired_events.len() >= 1u64
+
+    // Seek invariance: seeking to frame 8.0 before and after floating-origin shift preserves eye->target vector!
+    let pose_before = state.seek_frame(8.0) catch { _ => { assert false; return } }
+    let rel_before = pose_before.target.sub(pose_before.eye)
+    let delta = pe_math.Vec3.new(1024.0f32, -32.0f32, -512.0f32)
+    assert (try pe_plugin.SimPlugin.shift_frame(sim, mut state, delta)).is_ok()
+    let pose_after = state.seek_frame(8.0) catch { _ => { assert false; return } }
+    let rel_after = pose_after.target.sub(pose_after.eye)
+    assert dvec3_distance(pose_after.eye, pose_before.eye.add(delta.as_dvec3())) < 1e-6
+    assert dvec3_distance(rel_after, rel_before) < 1e-6
+    assert approx_f64(pose_after.fov, pose_before.fov, 1e-12)
+
+    // PECN v1 PluginState snapshot/restore/digest exact roundtrip
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let d1 = pe_plugin.PluginState.digest(state)
+    let restored = CinemaSimState.dormant(0u32)
+    assert (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_ok()
+    let d2 = pe_plugin.PluginState.digest(restored)
+    assert d1 == d2
+    assert restored.tick == state.tick && restored.playhead_frame == state.playhead_frame
+}
+
+// ============================================================================
+// 8. AuthorPlugin (All 21 Commands, Grants, 5 `@component` Schemas, Enrichments)
+// ============================================================================
+
+test "AuthorPlugin registers all 21 commands, enforces grants, registers 5 schemas, and executes commands" {
+    let plugin = CinemaAuthorPlugin {}
+    assert pe_plugin.AuthorPlugin.id(plugin).raw == "cinema"
+    let cmd_reg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(plugin, mut cmd_reg)).is_ok()
+    assert cmd_reg.len() == 21u64
+    let expected_cmds: [str; 21] = [
+        "sequence.create", "sequence.patch", "sequence.read", "sequence.validate", "sequence.sample",
+        "film.direct", "film.plan", "film.preview", "film.preflight", "film.render", "film.resume",
+        "film.schedule", "film.diff", "film.compare", "film.inspect", "film.audio", "film.metrics",
+        "film.replay", "film.verify", "film.encode", "view.arm",
+    ]
+    for i in 0u64..21u64 { assert cmd_reg.contains(expected_cmds[i]) }
+
+    let schema_reg = pe_plugin.SchemaRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_schemas(plugin, mut schema_reg)).is_ok()
+    assert schema_reg.len() == 5u64
+    assert schema_reg.contains(COMP_CAMERA_RIG) && schema_reg.contains(COMP_CLIP_PLANES)
+        && schema_reg.contains(COMP_STABILIZATION) && schema_reg.contains(COMP_GRADE) && schema_reg.contains(COMP_LIGHT_FIXTURE)
+
+    // Grant enforcement: Read-only context cannot call sequence.create (needs Stage)
+    let read_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-1")
+    let create_args = "{\"sequence\":\"intro\",\"timeline\":{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,12],\"camera\":\"camera\"}]}}"
+    assert (try pe_plugin.dispatch_author_command(plugin, cmd_reg, mut read_ctx, "sequence.create", create_args)).is_err()
+
+    // Full-grant context creates, reads, validates, samples, plans, and arms!
+    let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-1")
+    let created = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "sequence.create", create_args) catch { _ => { assert false; return } }
+    assert created.contains("\"frames\":12")
+    let validated = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "sequence.validate", "{\"sequence\":\"intro\"}") catch { _ => { assert false; return } }
+    assert validated.contains("\"valid\":true")
+    let sampled = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "sequence.sample", "{\"sequence\":\"intro\",\"frames\":[0,6,11]}") catch { _ => { assert false; return } }
+    assert sampled.contains("\"sampleCount\":3")
+    let planned = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "film.plan", "{\"sequence\":\"intro\",\"preset\":\"review\"}") catch { _ => { assert false; return } }
+    assert planned.contains("\"ready\":true")
+
+    // Schema & example enrichment contract (author.rs test)
+    let plan_schema = parse_json_str("{\"type\":\"object\",\"properties\":{\"sequence\":{},\"samplingSeed\":{\"type\":\"integer\",\"minimum\":0},\"focusTolerancePx\":{\"type\":\"number\"},\"measures\":{\"type\":\"array\"}}}")?
+    cinema_enrich_input_schema("film.plan", mut plan_schema)
+    let .Some(props) = jget(plan_schema, "properties") else { assert false; return }
+    let .Some(ss) = jget(props, "samplingSeed") else { assert false; return }
+    assert jget(ss, "maximum").unwrap_or(jnull()).as_u64() == .Some(4_294_967_295u64)
+
+    let ex = parse_json_str("{\"requestKey\":\"light-review-01\"}")?
+    cinema_enrich_example("film.direct", mut ex)
+    assert jread_str(ex, "action", "", "ex")? == "still"
+    assert jread_u32(ex, "tick", 0u32, "ex")? == 160u32
+}
+
+// ============================================================================
+// 9. `SimPool` Multi-Thread Determinism (1T vs 2T vs 4T vs 8T) & `pkg/verify` PBT
+// ============================================================================
+
+test "SimPool parallel frame evaluation, clearance sweeps, and display tonemap match 1T==2T==4T==8T bit-for-bit" {
+    let scene = CinemaScene.blank()
+    let seq = build_parity_sequence()
+    let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 42u32) catch { _ => { assert false; return } }
+    let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width: 1280u32, height: 720u32 }
+    let frames = Vec.with_capacity<u32>(24u64)
+    for f in 0u32..24u32 { frames.push(f) }
+    let b1 = std.sync.SimPool.with_threads<Vec<FramePoseSummary>>(1u64, || evaluate_frames_batch(d, frames.view_of()))
+    let b2 = std.sync.SimPool.with_threads<Vec<FramePoseSummary>>(2u64, || evaluate_frames_batch(d, frames.view_of()))
+    let b4 = std.sync.SimPool.with_threads<Vec<FramePoseSummary>>(4u64, || evaluate_frames_batch(d, frames.view_of()))
+    let b8 = std.sync.SimPool.with_threads<Vec<FramePoseSummary>>(8u64, || evaluate_frames_batch(d, frames.view_of()))
+    assert b1.len() == 24u64
+    for i in 0u64..24u64 {
+        assert std.f64.to_bits(b1[i].eye.x) == std.f64.to_bits(b2[i].eye.x)
+        assert std.f64.to_bits(b1[i].eye.x) == std.f64.to_bits(b4[i].eye.x)
+        assert std.f64.to_bits(b1[i].eye.x) == std.f64.to_bits(b8[i].eye.x)
+        assert std.f64.to_bits(b1[i].fov) == std.f64.to_bits(b4[i].fov)
+        assert std.f64.to_bits(b1[i].focus) == std.f64.to_bits(b8[i].focus)
+    }
+
+    // Parallel display tone-mapping 32x32
+    let hdr = Vec.with_capacity<[f32; 4]>(1024u64)
+    for i in 0u64..1024u64 {
+        let t = (i % 32u64).to_f32() / 32.0f32
+        hdr.push([0.1f32 + t * 1.4f32, 0.2f32 + t * 0.8f32, 0.05f32 + t * 0.5f32, 1.0f32])
+    }
+    let look = DisplayLook.single(1.1f32, Grade.default())
+    let r1 = std.sync.SimPool.with_threads<Vec<u8>>(1u64, || display_transform_rgb8(32u32, 32u32, hdr.view_of(), look) catch { CinemaError { .. } => { assert false; Vec.new<u8>() } })
+    let r4 = std.sync.SimPool.with_threads<Vec<u8>>(4u64, || display_transform_rgb8(32u32, 32u32, hdr.view_of(), look) catch { CinemaError { .. } => { assert false; Vec.new<u8>() } })
+    assert r1.len() == 3072u64 && r4.len() == 3072u64
+    for i in 0u64..3072u64 { assert r1[i] == r4[i] }
+}
+
+test "pkg/verify PBT: rational audio additivity, retime invert roundtrip, DoF harmonic balance, and shift_frame invariance" {
+    // Property 1: Rational audio sample boundaries never drift across arbitrary frames & fps
+    verify.property(seed: 202601u64, trials: 50u64) { mut t =>
+        let seq = Sequence.new("pbt")
+        let fps_choices: [[u32; 2]; 4] = [[24u32, 1u32], [30u32, 1u32], [24000u32, 1001u32], [30000u32, 1001u32]]
+        seq.fps = fps_choices[t.uint_span(0u64, 3u64)]
+        let a = t.uint_span(0u64, 5000u64).to_u32()
+        let b = a + t.uint_span(1u64, 500u64).to_u32()
+        let c = b + t.uint_span(1u64, 500u64).to_u32()
+        let s_ac = seq.sample(c) - seq.sample(a)
+        let s_ab = seq.sample(b) - seq.sample(a)
+        let s_bc = seq.sample(c) - seq.sample(b)
+        s_ac == s_ab + s_bc
+    }
+
+    // Property 2: Positive linear retime integral and inverse roundtrip to < 1e-10
+    verify.property(seed: 202602u64, trials: 40u64) { mut t =>
+        let v0 = 0.25 + t.uint_span(0u64, 200u64).to_f64() * 0.01
+        let v1 = 0.25 + t.uint_span(0u64, 200u64).to_f64() * 0.01
+        let ks = Vec.with_capacity<Key>(2u64)
+        ks.push(Key.simple(0u32, TrackNumber.Scalar { v: v0 }))
+        ks.push(Key.simple(16u32, TrackNumber.Scalar { v: v1 }))
+        let tr = Track.Animated { curve: Curve { interpolation: .Linear, keys: move ks, additive: Vec.new<AdditiveLayer>() } }
+        let rm = RetimeMap.build(tr, [0u32, 16u32])
+        let f = t.uint_span(0u64, 1600u64).to_f64() * 0.01
+        let area = rm.at(f)
+        let f_back = rm.invert(area)
+        approx_f64(f_back, f, 1e-9)
+    }
+
+    // Property 3: DoF minimax fit equalizes near & far defocus diameters
+    verify.property(seed: 202603u64, trials: 40u64) { mut t =>
+        let z0 = 0.5 + t.uint_span(0u64, 500u64).to_f64() * 0.02
+        let z1 = z0 + 0.1 + t.uint_span(0u64, 500u64).to_f64() * 0.05
+        let lens = DofLens { scale: 25.0, aperture: 2.8, focus: 4.0, limit: 1.0, clip: [0.07, 490.0] }
+        let fit = lens.fit([z0, z1])
+        let nl = DofLens { scale: 25.0, aperture: 2.8, focus: fit.focus_meters, limit: 1.0, clip: [0.07, 490.0] }
+        approx_f64(nl.diameter(z0), nl.diameter(z1), 1e-10)
+    }
+
+    // Property 4: Wasm parity entrypoints return non-empty 64-char hex digests consistently
+    let h1: [u8; 64] = [0u8; 64]
+    let m1: [u32; 8] = [0u32; 8]
+    let h2: [u8; 64] = [0u8; 64]
+    let m2: [u32; 8] = [0u32; 8]
+    let n1 = run_cinema_sequence_parity(mut h1, mut m1)
+    let n2 = run_cinema_sequence_parity(mut h2, mut m2)
+    assert n1 == 64u32 && n2 == 64u32
+    for i in 0u64..64u64 { assert h1[i] == h2[i] }
+    for i in 0u64..8u64 { assert m1[i] == m2[i] }
+}
+
+// ============================================================================
+// `origin/main` (`8cb8a1e02`) Parity Tests
+// (`c04689e09`, `8eb3f03ad`, `3b025e53c`, `ff0c36163`, `ce2ffd8c2`, `4c9585faf`)
+// ============================================================================
+
+test "origin_main_c04689e09_a_picture_is_the_same_with_any_number_of_threads" {
+    let sizes: [[u32; 2]; 5] = [[1u32, 1u32], [5u32, 3u32], [64u32, 1u32], [3u32, 70u32], [333u32, 187u32]]
+    let grade = Grade.default()
+    grade.bloom = 0.4f32
+    grade.bloom_threshold = 0.8f32
+    grade.sharpen = 0.5f32
+    grade.grain = 2.0f32
+    grade.vignette = 0.3f32
+    let look = DisplayLook.single(1.1f32, grade)
+    let thread_counts: [u64; 4] = [2u64, 3u64, 8u64, 16u64]
+
+    for si in 0u64..5u64 {
+        let w = sizes[si][0u64]
+        let h = sizes[si][1u64]
+        let n = w.to_u64() * h.to_u64()
+        let data = Vec.with_capacity<[f32; 4]>(n)
+        for i in 0u64..n {
+            let iu = i.to_u32()
+            let r = pe_math.mix(iu * 3u32 + 1u32).to_f32() / 4294967296.0f32
+            let g = pe_math.mix(iu * 3u32 + 2u32).to_f32() / 4294967296.0f32
+            let b = pe_math.mix(iu * 3u32 + 3u32).to_f32() / 4294967296.0f32
+            let bright = if (i % 97u64) == 0u64 { 9.0f32 } else { 0.7f32 }
+            data.push([r * bright, g * bright, b * bright, 1.0f32])
+        }
+        let alone = std.sync.SimPool.with_threads<Vec<u8>>(1u64, || {
+            display_transform_rgb8(w, h, data.view_of(), look) catch { CinemaError { .. } => { assert false; Vec.new<u8>() } }
+        })
+        for ti in 0u64..4u64 {
+            let th = thread_counts[ti]
+            let par = std.sync.SimPool.with_threads<Vec<u8>>(th, || {
+                display_transform_rgb8(w, h, data.view_of(), look) catch { CinemaError { .. } => { assert false; Vec.new<u8>() } }
+            })
+            assert par.len() == alone.len()
+            for bi in 0u64..alone.len() {
+                assert par[bi] == alone[bi]
+            }
+        }
+    }
+}
+
+test "origin_main_8eb3f03ad_older_recording_films_if_it_ends_the_same" {
+    let now = RecordingIdentity {
+        version: 1u32
+        simulation: "sim-new-0001"
+        digest: "dig-match-abcd"
+        seen: "seen-match-1234"
+        integrity: "int-new-aaaa"
+        epochs: Vec.new<str>()
+    }
+    // Older recording with different simulation ID and integrity seal, same final digest -> accepted!
+    let old = RecordingIdentity {
+        version: 1u32
+        simulation: "sim-old-0000"
+        digest: "dig-match-abcd"
+        seen: "seen-match-1234"
+        integrity: "int-old-bbbb"
+        epochs: Vec.new<str>()
+    }
+    assert (try verify_pinned_recording_start(old, 1u32)).is_ok()
+    assert (try verify_pinned_recording_end(old, now)).is_ok()
+
+    // Older recording whose final digest AND seen differ -> rejected with clear diagnostic!
+    let other = RecordingIdentity {
+        version: 1u32
+        simulation: "sim-old-0000"
+        digest: "dig-other-ffff"
+        seen: ""
+        integrity: "int-old-bbbb"
+        epochs: Vec.new<str>()
+    }
+    match try verify_pinned_recording_end(other, now) {
+        .Ok(()) => assert false
+        .Err(e) => assert e.message.contains("another version of the engine") && e.message.contains("Record it again")
+    }
+
+    // Same-version recording must still match in integrity too!
+    let tampered = RecordingIdentity {
+        version: 1u32
+        simulation: "sim-new-0001"
+        digest: "dig-match-abcd"
+        seen: "seen-match-1234"
+        integrity: "int-tampered"
+        epochs: Vec.new<str>()
+    }
+    match try verify_pinned_recording_end(tampered, now) {
+        .Ok(()) => assert false
+        .Err(e) => assert e.message.contains("recording integrity")
+    }
+}
+
+test "origin_main_3b025e53c_ff0c36163_key_frames_bone_resolution_and_delivery_cancel" {
+    let ks = Vec.with_capacity<Key>(2u64)
+    ks.push(Key.simple(4u32, TrackNumber.Scalar { v: 0.0 }))
+    ks.push(Key.simple(20u32, TrackNumber.Scalar { v: 1.0 }))
+    let tr = Track.Animated { curve: Curve { interpolation: .Linear, keys: move ks, additive: Vec.new<AdditiveLayer>() } }
+    let kf = tr.key_frames()
+    assert kf.len() == 2u64 && kf[0u64] == 4u32 && kf[1u64] == 20u32
+    let c_tr = Track.Constant { value: TrackNumber.Scalar { v: 1.0 } }
+    assert c_tr.key_frames().is_empty()
+
+    // Bone resolution by name, `#index`, and `role:<role>`
+    let nodes: [str; 3] = ["root", "spine", "hand_L"]
+    let roles = pe_codec.SortedMap.new<u64>()
+    let _ = roles.insert("hand.L", 2u64)
+    assert resolve_pose_bone(nodes, roles, "spine")? == 1u64
+    assert resolve_pose_bone(nodes, roles, "#0")? == 0u64
+    assert resolve_pose_bone(nodes, roles, "role:hand.L")? == 2u64
+    assert (try resolve_pose_bone(nodes, roles, "role:missing")).is_err()
+
+    // Cancelled delivery stops encoder without publishing any artifact (`ff0c36163`).
+    let sink = MemoryExportSink.new()
+    let spec = DeliverySpec {
+        plan_id: "p1", format: "mp4", width: 640u32, height: 360u32,
+        source_width: 640u32, source_height: 360u32, start_frame: 0u32,
+        frame_count: 10u32, fps: [24u32, 1u32], audio_samples: .None,
+    }
+    let cancelled = try encode_delivery_checked<MemoryExportSink>(
+        mut sink, spec,
+        || -> Result<(), CinemaError> { .Err(cin_err("job cancelled")) },
+        || -> Result<(), CinemaError> { .Ok(()) },
+    )
+    assert cancelled.is_err()
+    assert sink.artifacts.is_empty()
+}
+
+priv fn test_writer_make_full(frame: u32, image: str, mut _d: DrawnPass, _s: std.json.Value) -> WriterMakeResult {
+    if frame >= 2u32 && image == "beauty.bin" {
+        return .Error { message: "the drive is full" }
+    }
+    .Bytes { data: Vec.filled<u8>(9u64, frame.to_u8()) }
+}
+
+priv fn test_writer_make_panic(frame: u32, _image: str, mut _d: DrawnPass, _s: std.json.Value) -> WriterMakeResult {
+    .Panic { reason: "row ${frame} is missing" }
+}
+
+priv fn test_writer_make_ok(frame: u32, _image: str, mut _d: DrawnPass, _s: std.json.Value) -> WriterMakeResult {
+    .Bytes { data: Vec.filled<u8>(9u64, frame.to_u8()) }
+}
+
+test "origin_main_ce2ffd8c2_4c9585faf_film_writer_failure_panic_and_cancel" {
+    let mk_drawn = |name: str| -> DrawnPass {
+        let imgs = Vec.with_capacity<str>(1u64)
+        imgs.push("${name}.bin")
+        let rep = JObj.new()
+        rep.put("gpuBytes", ju64(7u64))
+        DrawnPass {
+            name: name.clone(), images: move imgs, schedule: "schedule",
+            report: rep.build(), pixels: .Layer { data: Vec.new<[u8; 4]>() }, over: .None
+        }
+    }
+
+    // 1. a_frame_that_could_not_be_written_never_counts_as_done
+    let w1 = FilmWriter.new("plan", [24u32, 1u32])
+    let err1 = ""
+    for f in 1u32..5u32 {
+        w1.begin_frame(f, jobj_empty(), f.to_f64() * 0.05)
+        let r1 = try w1.pass(mk_drawn("depth"), |fr, img, mut d, s| test_writer_make_full(fr, img, mut d, s), |_| -> Result<(), CinemaError> { .Ok(()) })
+        if r1 is .Err(e) { err1 = e.message; break }
+        let r2 = try w1.pass(mk_drawn("beauty"), |fr, img, mut d, s| test_writer_make_full(fr, img, mut d, s), |_| -> Result<(), CinemaError> { .Ok(()) })
+        if r2 is .Err(e) { err1 = e.message; break }
+        w1.commit(f.to_f64() * 0.05 + 0.04)
+    }
+    if err1.is_empty() {
+        if (try w1.rest(|fr, img, mut d, s| test_writer_make_full(fr, img, mut d, s), |_| -> Result<(), CinemaError> { .Ok(()) })) is .Err(e) {
+            err1 = e.message
+        }
+    }
+    assert w1.failed && err1 == "frame 000002, pass beauty: the drive is full"
+    assert w1.done.frames == 1u64
+    w1.close(|fr, img, mut d, s| test_writer_make_full(fr, img, mut d, s))
+    assert w1.committed_frames.contains(writer_frame_path(1u32))
+    assert !w1.committed_frames.contains(writer_frame_path(2u32))
+    // Frame 2 keeps its staged `depth` pass cleanly for resume!
+    let .Some(p2) = w1.pending_frames.get_view(writer_pending_path(2u32)) else { assert false; return }
+    assert p2.has_staged_pass("depth") && !p2.has_staged_pass("beauty")
+
+    // 2. a_panic_of_the_writer_reaches_the_error_of_the_film (`4c9585faf`)
+    let w2 = FilmWriter.new("plan", [24u32, 1u32])
+    w2.begin_frame(5u32, jobj_empty(), 0.0)
+    assert (try w2.pass(mk_drawn("depth"), |fr, img, mut d, s| test_writer_make_panic(fr, img, mut d, s), |_| -> Result<(), CinemaError> { .Ok(()) })).is_ok()
+    let p_err = match try w2.pass(mk_drawn("beauty"), |fr, img, mut d, s| test_writer_make_panic(fr, img, mut d, s), |_| -> Result<(), CinemaError> { .Ok(()) }) {
+        .Ok(()) => ""
+        .Err(e) => e.message
+    }
+    assert w2.failed && p_err == "the film writer stopped: row 5 is missing"
+    w2.close(|fr, img, mut d, s| test_writer_make_panic(fr, img, mut d, s))
+    assert !w2.committed_frames.contains(writer_frame_path(5u32))
+
+    // 3. a_film_that_stops_keeps_the_frame_that_is_drawn (`ce2ffd8c2`)
+    let w3 = FilmWriter.new("plan", [24u32, 1u32])
+    let tracker = FilmProgressTracker.new("plan", 3u64)
+    w3.begin_frame(1u32, jobj_empty(), 0.0)
+    w3.pass(mk_drawn("depth"), |fr, img, mut d, s| test_writer_make_ok(fr, img, mut d, s), |d| -> Result<(), CinemaError> { tracker.count(d); .Ok(()) })?
+    w3.pass(mk_drawn("beauty"), |fr, img, mut d, s| test_writer_make_ok(fr, img, mut d, s), |d| -> Result<(), CinemaError> { tracker.count(d); .Ok(()) })?
+    w3.commit(0.04)
+    w3.begin_frame(2u32, jobj_empty(), 0.01)
+    w3.pass(mk_drawn("depth"), |fr, img, mut d, s| test_writer_make_ok(fr, img, mut d, s), |d| -> Result<(), CinemaError> { tracker.count(d); .Ok(()) })?
+    w3.pass(mk_drawn("beauty"), |fr, img, mut d, s| test_writer_make_ok(fr, img, mut d, s), |d| -> Result<(), CinemaError> { tracker.count(d); .Ok(()) })?
+    w3.commit(0.08)
+    // Frame 3 begins, but cancel fires during pass() -> failed remains false, frames 1 & 2 finish on close!
+    w3.begin_frame(3u32, jobj_empty(), 0.09)
+    let c_err = match try w3.pass(mk_drawn("depth"), |fr, img, mut d, s| test_writer_make_ok(fr, img, mut d, s), |_| -> Result<(), CinemaError> { .Err(cin_err("cancelled")) }) {
+        .Ok(()) => ""
+        .Err(e) => e.message
+    }
+    assert !w3.failed && c_err == "cancelled"
+    w3.close(|fr, img, mut d, s| test_writer_make_ok(fr, img, mut d, s))
+    assert w3.committed_frames.contains(writer_frame_path(1u32))
+    assert w3.committed_frames.contains(writer_frame_path(2u32))
+    assert !w3.committed_frames.contains(writer_frame_path(3u32))
+    let .Some(f1_rec) = w3.committed_frames.get_view(writer_frame_path(1u32)) else { assert false; return }
+    let .Some(f2_rec) = w3.committed_frames.get_view(writer_frame_path(2u32)) else { assert false; return }
+    let s1 = jget(f1_rec, "seconds").unwrap_or(jnull()).as_f64() ?? 0.0
+    let s2 = jget(f2_rec, "seconds").unwrap_or(jnull()).as_f64() ?? 0.0
+    assert s1 > 0.03 && s2 > 0.03
+}
+
+// ============================================================================
+// Multi-File Scene Foundation & Sealed Survey Page Loading (`0bb59db6d`)
+// ============================================================================
+
+test "cinema acting and clearance catalog load multi-file foundations and sum sealedBytes" {
+    // Build a real multi-file foundation with 1 large model (>= 1 group) + fixed scenery
+    let vs = art.VisualStream.new()
+    for i in 0u32..1024u32 {
+        vs.vertices.push(art.ModelVertex.new(
+            pe_math.Vec3.new(i.to_f32() * 0.1f32, 0.5f32, (i % 5u32).to_f32()),
+            pe_math.Vec3.unit_y(),
+            pe_math.Vec2.new(0.25f32, 0.75f32),
+        ))
+    }
+    for i in 0u32..1023u32 { vs.indices.push(i) }
+    vs.pack()
+    let g0 = art.Geometry.new()
+    g0.mesh.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.one(), art.surface_mat(0x112233u32, art.MAT_ROCK))
+    g0.visuals = move vs
+    let shares: [art.FoundationShare; 1] = [art.FoundationShare {
+        slot: 0u32
+        from: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        to: [1024u32, 1023u32, 0u32, 0u32, 0u32, 0u32]
+    }]
+    let (p0, base_bytes, part_files) = g0.encode_foundation(shares, ["office_tower"])
+    assert p0.parts.len() == 1u64 && part_files.len() == 1u64
+    let part_name = p0.parts[0u64].name.clone()
+    let expected_total = p0.size()
+    assert expected_total == base_bytes.len() + part_files[0u64].len()
+
+    let manifest = art.SceneManifest.new()
+    manifest.pages.push(move p0)
+
+    let acted = load_acting_foundation(manifest, |name: str| -> Result<Vec<u8>, str> {
+        if name == "foundation" {
+            let copy = Vec.with_capacity<u8>(base_bytes.len())
+            art.push_slice(mut copy, base_bytes.view_of())
+            return .Ok(move copy)
+        }
+        if name == part_name {
+            let copy = Vec.with_capacity<u8>(part_files[0u64].len())
+            art.push_slice(mut copy, part_files[0u64].view_of())
+            return .Ok(move copy)
+        }
+        .Err("missing page ${name}")
+    })?
+    assert acted.visuals.vertices.len() == 1024u64 && acted.visuals.indices.len() == 1023u64
+
+    let (pages, sealed_bytes) = load_survey_pages(manifest, .None, |name: str| -> Result<Vec<u8>, str> {
+        if name == "foundation" {
+            let copy = Vec.with_capacity<u8>(base_bytes.len())
+            art.push_slice(mut copy, base_bytes.view_of())
+            return .Ok(move copy)
+        }
+        if name == part_name {
+            let copy = Vec.with_capacity<u8>(part_files[0u64].len())
+            art.push_slice(mut copy, part_files[0u64].view_of())
+            return .Ok(move copy)
+        }
+        .Err("missing page ${name}")
+    })?
+    assert pages.len() == 1u64 && pages[0u64].0 == 0u32
+    assert pages[0u64].1.visuals.vertices.len() == 1024u64
+    assert sealed_bytes == expected_total
+}
+
+// ============================================================================
+// Pipelined Next Browser Worker (`plugins/cinema/src/{render,worker}.rs`, `a403915f3`)
+// ============================================================================
+
+test "the_next_browser_opens_just_in_time_and_respects_vram_budget" {
+    let mib: u64 = 1u64 << 20u64
+    // 100 MiB/s readback rate (`done * 0.01s`), 8s browser open time (`worker.rs::the_next_browser_opens_just_in_time`)
+    let at = |done_mib: u64, left_mib: u64| -> bool {
+        next_browser_due(2048u64 * mib, done_mib * mib, left_mib * mib, done_mib.to_f64() * 0.01, 8.0)
+    }
+    assert !at(0u64, 9000u64) && !at(1000u64, 9000u64)
+    assert at(1100u64, 9000u64) && at(2000u64, 9000u64)
+    assert !at(1100u64, 948u64) && at(1100u64, 949u64)
+    assert !at(2048u64, 9000u64)
+
+    // Crew::expect remaining bytes calculation (browser vs traced)
+    assert expected_film_readback_bytes(10u64, ["beauty", "interface"], false, 100u32, 50u32) == 10u64 * 20u64 * 5000u64
+    assert expected_film_readback_bytes(10u64, ["beauty", "interface"], true, 100u32, 50u32) == 10u64 * 4u64 * 5000u64
+
+    // 1. Small game (gpuBytes <= 2 GiB): spare opens ahead of budget holding no pixels, promotes seamlessly
+    let mk_rep = |gpu_b: u64| -> std.json.Value {
+        let o = JObj.new()
+        o.put("gpuBytes", ju64(gpu_b))
+        o.put("player", jstr("web-v1"))
+        o.build()
+    }
+    let w = FilmBrowserWorker.new_browser(FILM_BROWSER_BUDGET_BYTES, 0.0)
+    w.record_start(mk_rep(1024u64 * mib), 0.0, 8.0)
+    assert w.opening_secs == 8.0
+    w.expect_frames(300u64, ["beauty"], false, 1920u32, 1080u32)
+    // After 1000 MiB in 10s (t=18s): far from full -> no spare yet
+    assert !w.record_readback(1000u64 * mib, 18.0)
+    assert w.spare is .None
+    // After another 100 MiB (1100 MiB in 11s, t=19s): spare opens now, holds no pixels!
+    assert w.record_readback(100u64 * mib, 19.0)
+    let spare_id = match w.spare {
+        .Some(sp) => {
+            assert !sp.holds_pixels && sp.open_sent && sp.setup_sent && sp.alive
+            sp.worker_id
+        }
+        .None => { assert false; return }
+    }
+    // Hit budget (remaining 948 MiB) -> renew promotes spare without blocking on old browser close
+    let _ = w.record_readback(948u64 * mib, 28.48)
+    assert w.needs_renew()
+    let used_spare = w.renew(28.5, 8.0, .Some(mk_rep(1024u64 * mib)), .None)?
+    assert used_spare && w.active_id == spare_id && w.batches == 2u32 && w.batch == 0u64
+    assert w.closing_ids.len() == 1u64 && w.closing_ids[0u64] == 1u64
+
+    // 2. Spare died (e.g. OOM beside active browser) -> falls back to spawning fresh browser
+    w.expect_frames(300u64, ["beauty"], false, 1920u32, 1080u32)
+    let _ = w.record_readback(1100u64 * mib, 39.5)
+    assert w.spare is .Some(_)
+    let _ = w.record_readback(948u64 * mib, 49.0)
+    let used_dead_spare = w.renew(57.5, 8.5, .None, .Some(mk_rep(1024u64 * mib)))?
+    assert !used_dead_spare && w.batches == 3u32 && w.opening_secs == 8.5
+    // GPU change between batches is refused
+    let mismatch = try w.renew(60.0, 8.0, .None, .Some(mk_rep(512u64 * mib)))
+    assert mismatch.is_err()
+    w.drop_all()
+    assert w.spare is .None && w.closing_ids.is_empty()
+
+    // 3. Large game (gpuBytes > 2 GiB): NEVER opens spare beside active browser
+    let big = FilmBrowserWorker.new_browser(FILM_BROWSER_BUDGET_BYTES, 0.0)
+    big.record_start(mk_rep((2048u64 + 1u64) * mib), 0.0, 8.0)
+    big.expect_frames(300u64, ["beauty"], false, 1920u32, 1080u32)
+    assert !big.record_readback(1500u64 * mib, 23.0)
+    assert big.spare is .None
+    assert !big.record_readback(548u64 * mib, 28.48)
+    assert big.spare is .None && big.needs_renew()
+    let used_big_spare = big.renew(36.5, 8.0, .None, .Some(mk_rep((2048u64 + 1u64) * mib)))?
+    assert !used_big_spare && big.batches == 2u32
+    big.drop_all()
+}

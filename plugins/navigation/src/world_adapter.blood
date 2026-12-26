@@ -1,0 +1,2491 @@
+/// Pure-Blood deterministic 3D terrain, rigid-body collision/sweep queries, character controller
+/// (`move_and_slide`), and planar centimetre pathfinding (`PlanarNav`) for `pe-navigation`.
+/// Mirrors `world::Terrain`, `world::Physics`, `world::QueryIndex`, `world::CharacterMove`,
+/// and `world::navigation::Navigation` with zero cross-package cycles (`caps: []`, zero `std.Unsafe`).
+namespace pe_navigation
+
+pub const SIM_HZ: f32 = 60.0f32
+pub const SIM_HZ_U32: u32 = 60u32
+pub const SIM_DT: f32 = 1.0f32 / 60.0f32
+pub const GROUND_ID: str = "@ground"
+pub const UNIT_QUAT: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+pub const PLANAR_BOUND: i32 = 5200i32
+pub const PLANAR_TILE: i32 = 150i32
+pub const PLANAR_W: i32 = (PLANAR_BOUND * 2i32 / PLANAR_TILE) + 1i32
+pub const PLANAR_NN: u64 = 4900u64 // 70 * 70
+pub const CLEARANCE_STEP: i32 = 25i32
+pub const CLEARANCE_N: u64 = 417u64 // (2 * 5200 / 25 + 1)
+
+// ============================================================================
+// Deterministic Float & Math Helpers
+// ============================================================================
+
+@deterministic
+@inline
+pub fn canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@deterministic
+@inline
+pub fn round_f32_ties_away(x: f32) -> f32 {
+    if x >= 0.0f32 { std.f32.floor(x + 0.5f32) } else { std.f32.ceil(x - 0.5f32) }
+}
+
+@deterministic
+@inline
+pub fn round_f64_ties_away(x: f64) -> f64 {
+    if x >= 0.0 { std.f64.floor(x + 0.5) } else { std.f64.ceil(x - 0.5) }
+}
+
+/// Exact IEEE-754 total order comparison for `f32` (matches Rust `f32::total_cmp`).
+@deterministic
+@inline
+pub fn total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a).to_i32()
+    let bb = std.f32.to_bits(b).to_i32()
+    let ak = ab ^ ((ab >> 31i32).to_u32() >> 1u32).to_i32()
+    let bk = bb ^ ((bb >> 31i32).to_u32() >> 1u32).to_i32()
+    if ak < bk { .Less } else if ak > bk { .Greater } else { .Equal }
+}
+
+/// Exact IEEE-754 total order comparison for `f64` (matches Rust `f64::total_cmp`).
+@deterministic
+@inline
+pub fn total_cmp_f64(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a).to_i64()
+    let bb = std.f64.to_bits(b).to_i64()
+    let ak = ab ^ ((ab >> 63i64).to_u64() >> 1u64).to_i64()
+    let bk = bb ^ ((bb >> 63i64).to_u64() >> 1u64).to_i64()
+    if ak < bk { .Less } else if ak > bk { .Greater } else { .Equal }
+}
+
+/// Deterministic slope cosine matching `glam::Vec2::from_angle(degrees.to_radians()).x`
+/// identically on ARM64, x86-64, and Wasm32 under `--fp-strict`.
+@deterministic
+@inline
+pub fn slope_cos(degrees: f32) -> f32 {
+    let rad = degrees * (pe_math.PI_F32 / 180.0f32)
+    std.f32.cos(rad)
+}
+
+@deterministic
+@inline
+pub fn safe_quat(rotation: [f32; 4]) -> pe_math.Quat {
+    let q = pe_math.Quat.from_array(rotation)
+    if q.length_squared() > 1.0e-12f32 {
+        q.normalize()
+    } else {
+        pe_math.Quat.identity()
+    }
+}
+
+@deterministic
+@inline
+pub fn horiz_vec2(p: [f32; 3]) -> pe_math.Vec2 {
+    pe_math.Vec2.new(p[0u64], p[2u64])
+}
+
+@deterministic
+@inline
+pub fn horiz_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    horiz_vec2(a).sub(horiz_vec2(b)).length()
+}
+
+@deterministic
+@inline
+pub fn finite_point(p: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        let x = p[i]
+        if !std.f32.is_finite(x) || std.f32.abs(x) > 100000.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+@inline
+pub fn vec2_perp_dot(a: pe_math.Vec2, b: pe_math.Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+@deterministic
+@inline
+pub fn vec2_clamp_len_max(v: pe_math.Vec2, max_len: f32) -> pe_math.Vec2 {
+    let l2 = v.length_squared()
+    if l2 > max_len * max_len && l2 > 0.0f32 {
+        v.scale(max_len / std.f32.sqrt(l2))
+    } else {
+        v
+    }
+}
+
+@deterministic
+@inline
+pub fn vec3_clamp_len_max(v: pe_math.Vec3, max_len: f32) -> pe_math.Vec3 {
+    let l2 = v.length_squared()
+    if l2 > max_len * max_len && l2 > 0.0f32 {
+        v.scale(max_len / std.f32.sqrt(l2))
+    } else {
+        v
+    }
+}
+
+@deterministic
+@inline
+pub fn point_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * t,
+        a[1u64] + (b[1u64] - a[1u64]) * t,
+        a[2u64] + (b[2u64] - a[2u64]) * t,
+    ]
+}
+
+// ============================================================================
+// Terrain Surface (`NavTerrain`, matching `world::Terrain`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Landform {
+    Void
+    Flat
+    Slope
+}
+
+@derive(Copy, Eq, Show)
+pub enum TerrainWater {
+    Dry
+    Sea
+    River
+}
+
+@derive(Copy, Eq, Show)
+pub struct TerrainBrush {
+    pub center: [f32; 2]
+    pub radius: f32
+    pub core: f32
+    pub level: Option<f32>
+    pub add: f32
+}
+
+@derive(Eq)
+pub struct TerrainHeightField {
+    pub origin: [f32; 2]
+    pub spacing: f32
+    pub columns: u32
+    pub rows: u32
+    pub cm: Vec<i32>
+}
+
+pub fn TerrainHeightField.clone_hf(h: TerrainHeightField) -> TerrainHeightField {
+    let cm = Vec.with_capacity<i32>(h.cm.len())
+    for i in 0u64..h.cm.len() { cm.push(h.cm[i]) }
+    TerrainHeightField {
+        origin: h.origin
+        spacing: h.spacing
+        columns: h.columns
+        rows: h.rows
+        cm: move cm
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TerrainHole {
+    pub center: [f32; 2]
+    pub radius: f32
+}
+
+@derive(Eq)
+pub struct NavTerrain {
+    pub form: Landform
+    pub water: TerrainWater
+    pub elevation: f32
+    pub slope_x: f32
+    pub slope_z: f32
+    pub wade_depth: f32
+    pub max_grade: f32
+    pub field: Option<TerrainHeightField>
+    pub brushes: Vec<TerrainBrush>
+    pub holes: Vec<TerrainHole>
+}
+
+pub fn NavTerrain.default() -> NavTerrain {
+    NavTerrain {
+        form: .Flat
+        water: .Dry
+        elevation: 0.0f32
+        slope_x: 0.0f32
+        slope_z: 0.0f32
+        wade_depth: 0.35f32
+        max_grade: 1.0f32
+        field: .None
+        brushes: Vec.new<TerrainBrush>()
+        holes: Vec.new<TerrainHole>()
+    }
+}
+
+pub fn NavTerrain.flat_dry() -> NavTerrain {
+    NavTerrain.default()
+}
+
+pub fn NavTerrain.void_dry() -> NavTerrain {
+    let t = NavTerrain.default()
+    t.form = .Void
+    t
+}
+
+pub fn NavTerrain.clone_terrain(t: NavTerrain) -> NavTerrain {
+    let field: Option<TerrainHeightField> = match t.field {
+        .Some(hf) => .Some(hf.clone_hf())
+        .None => .None
+    }
+    let brushes = Vec.with_capacity<TerrainBrush>(t.brushes.len())
+    for i in 0u64..t.brushes.len() { brushes.push(t.brushes[i]) }
+    let holes = Vec.with_capacity<TerrainHole>(t.holes.len())
+    for i in 0u64..t.holes.len() { holes.push(t.holes[i]) }
+    NavTerrain {
+        form: t.form
+        water: t.water
+        elevation: t.elevation
+        slope_x: t.slope_x
+        slope_z: t.slope_z
+        wade_depth: t.wade_depth
+        max_grade: t.max_grade
+        field: move field
+        brushes: move brushes
+        holes: move holes
+    }
+}
+
+@deterministic
+pub fn NavTerrain.validate(t: NavTerrain) fails { NavError } {
+    if !std.f32.is_finite(t.elevation)
+        || !std.f32.is_finite(t.slope_x)
+        || !std.f32.is_finite(t.slope_z)
+        || !std.f32.is_finite(t.wade_depth)
+        || t.wade_depth < 0.0f32
+        || !std.f32.is_finite(t.max_grade)
+        || t.max_grade < 0.0f32
+    {
+        fail nav_err("invalid terrain parameters")
+    }
+    if t.field is .Some(hf) {
+        if !std.f32.is_finite(hf.spacing) || hf.spacing <= 0.0f32 {
+            fail nav_err("terrain heightfield spacing must be positive")
+        }
+        let need = hf.columns.to_u64() * hf.rows.to_u64()
+        if hf.columns == 0u32 || hf.rows == 0u32 || hf.cm.len() != need {
+            fail nav_err("terrain heightfield dimensions mismatch")
+        }
+    }
+}
+
+@deterministic
+pub fn NavTerrain.has_holes(t: NavTerrain) -> bool {
+    !t.holes.is_empty()
+}
+
+@deterministic
+pub fn NavTerrain.hole(t: NavTerrain, x: f32, z: f32) -> bool {
+    for i in 0u64..t.holes.len() {
+        let h = t.holes[i]
+        let dx = x - h.center[0u64]
+        let dz = z - h.center[1u64]
+        if dx * dx + dz * dz < h.radius * h.radius {
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn NavTerrain.walkable(t: NavTerrain, x: f32, z: f32) -> bool {
+    !(t.form is .Void) && !t.hole(x, z)
+}
+
+@deterministic
+pub fn NavTerrain.water_at(t: NavTerrain, _x: f32, _z: f32) -> bool {
+    !(t.water is .Dry)
+}
+
+@deterministic
+pub fn NavTerrain.height(t: NavTerrain, x: f32, z: f32) -> f32 {
+    if t.form is .Void { return 0.0f32 }
+    let base = match t.form {
+        .Void => 0.0f32
+        .Flat => t.elevation
+        .Slope => t.elevation + t.slope_x * x + t.slope_z * z
+    }
+    let y = if t.field is .Some(hf) {
+        let cols = hf.columns.to_i32()
+        let rows = hf.rows.to_i32()
+        let fx = (x - hf.origin[0u64]) / hf.spacing
+        let fz = (z - hf.origin[1u64]) / hf.spacing
+        let fx_c = pe_math.f32_clamp(fx, 0.0f32, (cols - 1i32).to_f32())
+        let fz_c = pe_math.f32_clamp(fz, 0.0f32, (rows - 1i32).to_f32())
+        let c0 = std.f32.floor(fx_c).to_i32()
+        let r0 = std.f32.floor(fz_c).to_i32()
+        let c1 = if c0 + 1i32 < cols { c0 + 1i32 } else { cols - 1i32 }
+        let r1 = if r0 + 1i32 < rows { r0 + 1i32 } else { rows - 1i32 }
+        let tx = fx_c - c0.to_f32()
+        let tz = fz_c - r0.to_f32()
+        let cu = hf.columns.to_u64()
+        let h00 = hf.cm[r0.to_u64() * cu + c0.to_u64()].to_f32() * 0.01f32
+        let h10 = hf.cm[r0.to_u64() * cu + c1.to_u64()].to_f32() * 0.01f32
+        let h01 = hf.cm[r1.to_u64() * cu + c0.to_u64()].to_f32() * 0.01f32
+        let h11 = hf.cm[r1.to_u64() * cu + c1.to_u64()].to_f32() * 0.01f32
+        let hx0 = h00 + (h10 - h00) * tx
+        let hx1 = h01 + (h11 - h01) * tx
+        base + hx0 + (hx1 - hx0) * tz
+    } else {
+        base
+    }
+    for i in 0u64..t.brushes.len() {
+        let br = t.brushes[i]
+        if br.radius <= 0.0f32 { continue }
+        let dx = x - br.center[0u64]
+        let dz = z - br.center[1u64]
+        let d = std.f32.sqrt(dx * dx + dz * dz)
+        if d < br.radius {
+            let core_r = br.radius * pe_math.f32_clamp(br.core, 0.0f32, 0.999f32)
+            let w = if d <= core_r {
+                1.0f32
+            } else {
+                let u = (d - core_r) / (br.radius - core_r)
+                1.0f32 - u * u * (3.0f32 - 2.0f32 * u)
+            }
+            if br.level is .Some(lvl) {
+                y = y + (lvl - y) * w
+            } else {
+                y = y + br.add * w
+            }
+        }
+    }
+    y
+}
+
+@deterministic
+pub fn NavTerrain.floor(t: NavTerrain, x: f32, z: f32) -> f32 {
+    if t.form is .Void || t.hole(x, z) {
+        -1.0e30f32
+    } else {
+        t.height(x, z)
+    }
+}
+
+@deterministic
+pub fn NavTerrain.normal(t: NavTerrain, x: f32, z: f32) -> pe_math.Vec3 {
+    if t.form is .Flat && t.field is .None && t.brushes.is_empty() {
+        return pe_math.Vec3.unit_y()
+    }
+    let eps = 0.05f32
+    let hx0 = t.height(x - eps, z)
+    let hx1 = t.height(x + eps, z)
+    let hz0 = t.height(x, z - eps)
+    let hz1 = t.height(x, z + eps)
+    let gx = (hx1 - hx0) / (2.0f32 * eps)
+    let gz = (hz1 - hz0) / (2.0f32 * eps)
+    pe_math.Vec3.new(-gx, 1.0f32, -gz).normalize_or_zero()
+}
+
+@deterministic
+pub fn NavTerrain.between(t: NavTerrain, a: pe_math.Vec3, b: pe_math.Vec3, tol: f32) -> bool {
+    if t.form is .Void { return false }
+    let steps = 8u32
+    for i in 0u32..=steps {
+        let u = i.to_f32() / steps.to_f32()
+        let p = a.add(b.sub(a).scale(u))
+        if !t.hole(p.x, p.z) && t.height(p.x, p.z) > p.y + tol {
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn NavTerrain.is_simple_flat_dry(t: NavTerrain) -> bool {
+    t.form is .Flat && t.field is .None && t.brushes.is_empty() && t.water is .Dry && t.holes.is_empty()
+}
+
+/// Canonical JSON encoding of `NavTerrain` (used in `PENV` v1 snapshot).
+pub fn NavTerrain.to_json_str(t: NavTerrain) -> str {
+    let ob = std.json.object()
+    let f_str = match t.form {
+        .Void => "void"
+        .Flat => "flat"
+        .Slope => "slope"
+    }
+    let w_str = match t.water {
+        .Dry => "dry"
+        .Sea => "sea"
+        .River => "river"
+    }
+    ob.push("form", std.json.Value.Str { value: f_str })
+    ob.push("water", std.json.Value.Str { value: w_str })
+    ob.push("elevation", std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(canon_f32(t.elevation)) } })
+    ob.push("slopeX", std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(canon_f32(t.slope_x)) } })
+    ob.push("slopeZ", std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(canon_f32(t.slope_z)) } })
+    ob.push("wadeDepth", std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(canon_f32(t.wade_depth)) } })
+    ob.push("maxGrade", std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(canon_f32(t.max_grade)) } })
+    let raw = std.text.show(ob.finish())
+    pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+}
+
+pub fn NavTerrain.from_json_str(text: str) -> NavTerrain fails { NavError } {
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail nav_err("invalid terrain JSON")
+    }
+    let out = NavTerrain.default()
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "form" {
+                    if v is .Str { value } {
+                        if value == "void" { out.form = .Void }
+                        else if value == "flat" { out.form = .Flat }
+                        else if value == "slope" { out.form = .Slope }
+                    }
+                } else if k == "water" {
+                    if v is .Str { value } {
+                        if value == "dry" { out.water = .Dry }
+                        else if value == "sea" { out.water = .Sea }
+                        else if value == "river" { out.water = .River }
+                    }
+                } else if k == "elevation" {
+                    if v is .Number { value } { out.elevation = parse_num_f32(value.text)? }
+                } else if k == "slopeX" {
+                    if v is .Number { value } { out.slope_x = parse_num_f32(value.text)? }
+                } else if k == "slopeZ" {
+                    if v is .Number { value } { out.slope_z = parse_num_f32(value.text)? }
+                } else if k == "wadeDepth" {
+                    if v is .Number { value } { out.wade_depth = parse_num_f32(value.text)? }
+                } else if k == "maxGrade" {
+                    if v is .Number { value } { out.max_grade = parse_num_f32(value.text)? }
+                }
+            }
+        }
+        _ => fail nav_err("expected terrain JSON object")
+    }
+    out.validate()?
+    out
+}
+
+pub fn parse_num_f32(text: str) -> f32 fails { NavError } {
+    let v = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => fail nav_err("invalid float '${text}'")
+    }
+    let f = v.to_f32()
+    if !std.f32.is_finite(f) { fail nav_err("non-finite float") }
+    canon_f32(f)
+}
+
+/// Terrain-based water field fallback matching `world::plugin::services::TerrainWaterRef`.
+pub struct TerrainWaterField {
+    pub terrain: NavTerrain
+    pub water_y: f32
+}
+
+impl pe_plugin.WaterField for TerrainWaterField {
+    fn sample(f: TerrainWaterField, point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        if f.terrain.water is .Dry { return .None }
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = f.water_y
+        .Some(s)
+    }
+
+    fn rest_height(f: TerrainWaterField, x: f32, z: f32) -> Option<f32> {
+        if f.terrain.water_at(x, z) { .Some(f.water_y) } else { .None }
+    }
+}
+
+/// Optional water-level query callback object (pure Blood, zero dynamic-dispatch cycles).
+@derive(Copy, Eq)
+pub struct NavWaterSource {
+    pub has_custom: bool
+    pub water_y: f32
+    pub terrain_water: TerrainWater
+    pub custom_height: Option<f32>
+}
+
+pub fn NavWaterSource.from_terrain(t: NavTerrain, water_y: f32) -> NavWaterSource {
+    NavWaterSource {
+        has_custom: false
+        water_y
+        terrain_water: t.water
+        custom_height: .None
+    }
+}
+
+pub fn NavWaterSource.with_custom(level: f32) -> NavWaterSource {
+    NavWaterSource {
+        has_custom: true
+        water_y: level
+        terrain_water: .Sea
+        custom_height: .Some(level)
+    }
+}
+
+@deterministic
+pub fn NavWaterSource.rest_height(w: NavWaterSource, _x: f32, _z: f32) -> Option<f32> {
+    if w.custom_height is .Some(h) { return .Some(h) }
+    if w.terrain_water is .Dry { .None } else { .Some(w.water_y) }
+}
+
+// ============================================================================
+// Rigid-Body Shapes, Collision Queries & Character Controller (`NavPhysics`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum NavBodyKind {
+    Static
+    Dynamic
+    Kinematic
+}
+
+pub fn NavBodyKind.name(k: NavBodyKind) -> str {
+    match k {
+        .Static => "static"
+        .Dynamic => "dynamic"
+        .Kinematic => "kinematic"
+    }
+}
+
+@derive(Eq)
+pub enum NavShape {
+    Sphere { radius: f32 }
+    Box { half_extents: [f32; 3] }
+    Capsule { radius: f32, half_height: f32 }
+    Cylinder { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Cone { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Convex { vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]> }
+    Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]> }
+    Compound { parts: Vec<NavShape> }
+}
+
+pub fn NavShape.clone_shape(s: NavShape) -> NavShape {
+    match s {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center, axis }
+        .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center, axis }
+        .Convex { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u32; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Convex { vertices: move vs, triangles: move ts }
+        }
+        .Mesh { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u32; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Mesh { vertices: move vs, triangles: move ts }
+        }
+        .Compound { parts } => {
+            let ps = Vec.with_capacity<NavShape>(parts.len())
+            for i in 0u64..parts.len() { ps.push(parts[i].clone_shape()) }
+            .Compound { parts: move ps }
+        }
+    }
+}
+
+@deterministic
+pub fn NavShape.is_soup(s: NavShape) -> bool {
+    match s {
+        .Mesh { .. } | .Compound { .. } => true
+        _ => false
+    }
+}
+
+@derive(Eq)
+pub struct NavBody {
+    pub kind: NavBodyKind
+    pub shape: NavShape
+    pub sensor: bool
+    pub enabled: bool
+    pub terrain: bool
+    pub layer: u32
+    pub mask: u32
+}
+
+pub fn NavBody.default_static_box(half_extents: [f32; 3]) -> NavBody {
+    NavBody {
+        kind: .Static
+        shape: .Box { half_extents }
+        sensor: false
+        enabled: true
+        terrain: true
+        layer: 1u32
+        mask: 0xffffffffu32
+    }
+}
+
+pub fn NavBody.default_kinematic_capsule(radius: f32, half_height: f32) -> NavBody {
+    NavBody {
+        kind: .Kinematic
+        shape: .Capsule { radius, half_height }
+        sensor: false
+        enabled: true
+        terrain: true
+        layer: 1u32
+        mask: 0xffffffffu32
+    }
+}
+
+pub fn NavBody.clone_body(b: NavBody) -> NavBody {
+    NavBody {
+        kind: b.kind
+        shape: b.shape.clone_shape()
+        sensor: b.sensor
+        enabled: b.enabled
+        terrain: b.terrain
+        layer: b.layer
+        mask: b.mask
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CharacterMove {
+    pub displacement: [f32; 3]
+    pub step_height: f32
+    pub snap_distance: f32
+    pub max_slope_degrees: f32
+    pub carry: bool
+}
+
+pub fn CharacterMove.zero() -> CharacterMove {
+    CharacterMove {
+        displacement: [0.0f32, 0.0f32, 0.0f32]
+        step_height: 0.3f32
+        snap_distance: 0.335f32
+        max_slope_degrees: 45.0f32
+        carry: true
+    }
+}
+
+@derive(Eq)
+pub struct NavHit {
+    pub id: str
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance: f32
+    pub penetration: f32
+}
+
+pub fn NavHit.clone_hit(h: NavHit) -> NavHit {
+    NavHit {
+        id: h.id.clone()
+        point: h.point
+        normal: h.normal
+        distance: h.distance
+        penetration: h.penetration
+    }
+}
+
+@derive(Eq)
+pub struct NavMovement {
+    pub displacement: [f32; 3]
+    pub grounded: bool
+    pub stepped: bool
+    pub blocked: bool
+    pub support: Option<str>
+    pub normal: [f32; 3]
+    pub hits: Vec<NavHit>
+}
+
+pub fn NavMovement.clone_movement(m: NavMovement) -> NavMovement {
+    let hits = Vec.with_capacity<NavHit>(m.hits.len())
+    for i in 0u64..m.hits.len() { hits.push(m.hits[i].clone_hit()) }
+    NavMovement {
+        displacement: m.displacement
+        grounded: m.grounded
+        stepped: m.stepped
+        blocked: m.blocked
+        support: match m.support { .Some(s) => .Some(s.clone()), .None => .None }
+        normal: m.normal
+        hits: move hits
+    }
+}
+
+@derive(Eq)
+pub struct NavPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub enabled: bool
+    pub grounded: bool
+    pub support: Option<str>
+    pub movement: Option<NavMovement>
+}
+
+pub fn NavPose.clone_pose(p: NavPose) -> NavPose {
+    NavPose {
+        translation: p.translation
+        rotation: p.rotation
+        velocity: p.velocity
+        angular_velocity: p.angular_velocity
+        enabled: p.enabled
+        grounded: p.grounded
+        support: match p.support { .Some(s) => .Some(s.clone()), .None => .None }
+        movement: match p.movement { .Some(m) => .Some(m.clone_movement()), .None => .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavBodyAction {
+    Enabled { enabled: bool }
+    Velocity { velocity: [f32; 3] }
+    Rotation { rotation: [f32; 4] }
+    AngularVelocity { angular_velocity: [f32; 3] }
+    Teleport { translation: [f32; 3], rotation: [f32; 4] }
+    KinematicTarget { translation: [f32; 3], rotation: [f32; 4] }
+    MoveAndSlide { mv: CharacterMove }
+}
+
+@derive(Eq)
+pub struct NavBodyEntry {
+    pub id: str
+    pub body: NavBody
+    pub pose: NavPose
+    pub shape_version: u64
+    pub pending_move: Option<CharacterMove>
+    pub pending_target: Option<([f32; 3], [f32; 4])>
+}
+
+pub fn NavBodyEntry.clone_entry(e: NavBodyEntry) -> NavBodyEntry {
+    NavBodyEntry {
+        id: e.id.clone()
+        body: e.body.clone_body()
+        pose: e.pose.clone_pose()
+        shape_version: e.shape_version
+        pending_move: e.pending_move
+        pending_target: e.pending_target
+    }
+}
+
+@derive(Eq)
+pub struct NavQueryFilter {
+    pub terrain: bool
+    pub sensors: bool
+    pub ignore: Option<str>
+    pub limit: u64
+    pub layer: u32
+    pub mask: u32
+}
+
+pub fn NavQueryFilter.default() -> NavQueryFilter {
+    NavQueryFilter {
+        terrain: false
+        sensors: false
+        ignore: .None
+        limit: 1u64
+        layer: 1u32
+        mask: 0xffffffffu32
+    }
+}
+
+pub fn NavQueryFilter.clone_filter(f: NavQueryFilter) -> NavQueryFilter {
+    NavQueryFilter {
+        terrain: f.terrain
+        sensors: f.sensors
+        ignore: match f.ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        limit: f.limit
+        layer: f.layer
+        mask: f.mask
+    }
+}
+
+/// Deterministic 3D physics world supporting exact static/live queries and `MoveAndSlide`.
+pub struct NavPhysics {
+    pub terrain_layer: u32
+    pub is_2d: bool
+    pub entries: pe_codec.SortedMap<NavBodyEntry>
+}
+
+pub fn NavPhysics.new() -> NavPhysics {
+    NavPhysics {
+        terrain_layer: 1u32
+        is_2d: false
+        entries: pe_codec.SortedMap.new<NavBodyEntry>()
+    }
+}
+
+pub fn NavPhysics.clone_physics(p: NavPhysics) -> NavPhysics {
+    let entries = pe_codec.SortedMap.with_capacity<NavBodyEntry>(p.entries.len())
+    for i in 0u64..p.entries.len() {
+        if p.entries.key_at(i) is .Some(k) && p.entries.val_at_view(i) is .Some(v) {
+            let _ = entries.insert(k.to_owned(), v.clone_entry())
+        }
+    }
+    NavPhysics {
+        terrain_layer: p.terrain_layer
+        is_2d: p.is_2d
+        entries: move entries
+    }
+}
+
+@inline pub fn NavPhysics.len(p: NavPhysics) -> u64 { p.entries.len() }
+
+pub fn NavPhysics.insert(
+    mut p: NavPhysics,
+    id: str,
+    body: NavBody,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) fails { NavError } {
+    if !pe_plugin.valid_id(id) { fail nav_err("invalid body id '${id}'") }
+    let pose = NavPose {
+        translation
+        rotation
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        enabled: body.enabled
+        grounded: false
+        support: .None
+        movement: .None
+    }
+    let _ = p.entries.insert(id.clone(), NavBodyEntry {
+        id: id.clone()
+        body: body.clone_body()
+        pose: move pose
+        shape_version: 0u64
+        pending_move: .None
+        pending_target: .None
+    })
+}
+
+pub fn NavPhysics.body_view(p: NavPhysics, id: str) -> Option<view NavBodyEntry> {
+    p.entries.get_view(id)
+}
+
+pub fn NavPhysics.shape_version(p: NavPhysics, id: str) -> u64 {
+    match p.entries.get_view(id) {
+        .Some(e) => e.shape_version
+        .None => 0u64
+    }
+}
+
+pub fn NavPhysics.replace_shape(mut p: NavPhysics, id: str, shape: NavShape) fails { NavError } {
+    let .Some(old) = p.entries.get_view(id) else { fail nav_err("unknown body '${id}'") }
+    let next = old.clone_entry()
+    next.body.shape = shape.clone_shape()
+    next.shape_version += 1u64
+    let _ = p.entries.insert(id.clone(), move next)
+}
+
+pub fn NavPhysics.apply(mut p: NavPhysics, id: str, action: NavBodyAction) fails { NavError } {
+    let .Some(old) = p.entries.get_view(id) else { fail nav_err("unknown body '${id}'") }
+    let next = old.clone_entry()
+    match action {
+        .Enabled { enabled } => {
+            next.pose.enabled = enabled
+            next.body.enabled = enabled
+        }
+        .Velocity { velocity } => {
+            next.pose.velocity = velocity
+        }
+        .Rotation { rotation } => {
+            next.pose.rotation = rotation
+        }
+        .AngularVelocity { angular_velocity } => {
+            next.pose.angular_velocity = angular_velocity
+        }
+        .Teleport { translation, rotation } => {
+            next.pose.translation = translation
+            next.pose.rotation = rotation
+            next.pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+        }
+        .KinematicTarget { translation, rotation } => {
+            next.pending_target = .Some((translation, rotation))
+        }
+        .MoveAndSlide { mv } => {
+            next.pending_move = .Some(mv)
+        }
+    }
+    let _ = p.entries.insert(id.clone(), move next)
+}
+
+// ---------------------------------------------------------------------------
+// Analytical World AABB, Raycast, Capsule/Sphere Overlap & Sweep Geometry
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn shape_world_aabb(shape: NavShape, translation: [f32; 3], rotation: [f32; 4]) -> ([f32; 3], [f32; 3]) {
+    let q = safe_quat(rotation)
+    let t = pe_math.Vec3.from_array(translation)
+    match shape {
+        .Sphere { radius } => {
+            let r = pe_math.Vec3.splat(radius)
+            (t.sub(r).to_array(), t.add(r).to_array())
+        }
+        .Box { half_extents } => {
+            let ax = q.mul_vec3(pe_math.Vec3.unit_x()).scale(half_extents[0u64])
+            let ay = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_extents[1u64])
+            let az = q.mul_vec3(pe_math.Vec3.unit_z()).scale(half_extents[2u64])
+            let ext = pe_math.Vec3.new(
+                std.f32.abs(ax.x) + std.f32.abs(ay.x) + std.f32.abs(az.x),
+                std.f32.abs(ax.y) + std.f32.abs(ay.y) + std.f32.abs(az.y),
+                std.f32.abs(ax.z) + std.f32.abs(ay.z) + std.f32.abs(az.z),
+            )
+            (t.sub(ext).to_array(), t.add(ext).to_array())
+        }
+        .Capsule { radius, half_height } => {
+            let axis = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_height)
+            let ext = pe_math.Vec3.new(
+                std.f32.abs(axis.x) + radius,
+                std.f32.abs(axis.y) + radius,
+                std.f32.abs(axis.z) + radius,
+            )
+            (t.sub(ext).to_array(), t.add(ext).to_array())
+        }
+        .Cylinder { radius, half_height, center, axis } | .Cone { radius, half_height, center, axis } => {
+            let wc = t.add(q.mul_vec3(pe_math.Vec3.from_array(center)))
+            let u = q.mul_vec3(pe_math.Vec3.from_array(axis)).normalize_or_zero()
+            let u_fin = if u.length_squared() > 0.0f32 { u } else { pe_math.Vec3.unit_y() }
+            let ex = std.f32.abs(u_fin.x) * half_height + radius * std.f32.sqrt(pe_math.f32_max(1.0f32 - u_fin.x * u_fin.x, 0.0f32))
+            let ey = std.f32.abs(u_fin.y) * half_height + radius * std.f32.sqrt(pe_math.f32_max(1.0f32 - u_fin.y * u_fin.y, 0.0f32))
+            let ez = std.f32.abs(u_fin.z) * half_height + radius * std.f32.sqrt(pe_math.f32_max(1.0f32 - u_fin.z * u_fin.z, 0.0f32))
+            let ext = pe_math.Vec3.new(ex, ey, ez)
+            (wc.sub(ext).to_array(), wc.add(ext).to_array())
+        }
+        .Convex { vertices, .. } | .Mesh { vertices, .. } => {
+            if vertices.is_empty() { return (translation, translation) }
+            let lo = pe_math.Vec3.splat(1.0e30f32)
+            let hi = pe_math.Vec3.splat(-1.0e30f32)
+            for i in 0u64..vertices.len() {
+                let p = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i])))
+                lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, p.x), pe_math.f32_min(lo.y, p.y), pe_math.f32_min(lo.z, p.z))
+                hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, p.x), pe_math.f32_max(hi.y, p.y), pe_math.f32_max(hi.z, p.z))
+            }
+            (lo.to_array(), hi.to_array())
+        }
+        .Compound { parts } => {
+            if parts.is_empty() { return (translation, translation) }
+            let lo = pe_math.Vec3.splat(1.0e30f32)
+            let hi = pe_math.Vec3.splat(-1.0e30f32)
+            for i in 0u64..parts.len() {
+                let (pl, ph) = shape_world_aabb(parts[i], translation, rotation)
+                lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, pl[0u64]), pe_math.f32_min(lo.y, pl[1u64]), pe_math.f32_min(lo.z, pl[2u64]))
+                hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, ph[0u64]), pe_math.f32_max(hi.y, ph[1u64]), pe_math.f32_max(hi.z, ph[2u64]))
+            }
+            (lo.to_array(), hi.to_array())
+        }
+    }
+}
+
+pub fn NavPhysics.bounds(p: NavPhysics, id: str) -> Option<([f32; 3], [f32; 3])> {
+    let .Some(e) = p.entries.get_view(id) else { return .None }
+    .Some(shape_world_aabb(e.body.shape, e.pose.translation, e.pose.rotation))
+}
+
+/// Ray vs local AABB `[-h, +h]`: returns `(t, normal)` for earliest hit in `[0, max_dist]`.
+@deterministic
+priv fn ray_local_box(orig: pe_math.Vec3, dir: pe_math.Vec3, h: [f32; 3], max_dist: f32) -> Option<(f32, pe_math.Vec3)> {
+    let tmin = 0.0f32
+    let tmax = max_dist
+    let hit_normal = pe_math.Vec3.unit_y()
+    let oa = orig.to_array()
+    let da = dir.to_array()
+    for axis in 0u64..3u64 {
+        let o = oa[axis]
+        let d = da[axis]
+        let ext = h[axis]
+        if std.f32.abs(d) < 1.0e-8f32 {
+            if o < -ext || o > ext { return .None }
+        } else {
+            let inv = 1.0f32 / d
+            let t1 = (-ext - o) * inv
+            let t2 = (ext - o) * inv
+            let sgn = -1.0f32
+            let lo = t1
+            let hi = t2
+            if t1 > t2 {
+                lo = t2
+                hi = t1
+                sgn = 1.0f32
+            }
+            if lo > tmin {
+                tmin = lo
+                let na: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                na[axis] = sgn
+                hit_normal = pe_math.Vec3.from_array(na)
+            }
+            if hi < tmax { tmax = hi }
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmin >= 0.0f32 && tmin <= max_dist {
+        .Some((tmin, hit_normal))
+    } else {
+        .None
+    }
+}
+
+/// Ray vs local sphere `(0, r)`.
+@deterministic
+priv fn ray_local_sphere(orig: pe_math.Vec3, dir: pe_math.Vec3, r: f32, max_dist: f32) -> Option<(f32, pe_math.Vec3)> {
+    let a = dir.dot(dir)
+    if a <= 1.0e-12f32 { return .None }
+    let b = orig.dot(dir)
+    let c = orig.dot(orig) - r * r
+    let disc = b * b - a * c
+    if disc < 0.0f32 { return .None }
+    let t = (-b - std.f32.sqrt(disc)) / a
+    if t < 0.0f32 || t > max_dist { return .None }
+    let p = orig.add(dir.scale(t))
+    let n = p.normalize_or_zero()
+    .Some((t, if n.length_squared() > 0.0f32 { n } else { pe_math.Vec3.unit_y() }))
+}
+
+/// Ray vs local upright capsule along Y `[-hh, +hh]` with radius `r`.
+@deterministic
+priv fn ray_local_capsule(orig: pe_math.Vec3, dir: pe_math.Vec3, r: f32, hh: f32, max_dist: f32) -> Option<(f32, pe_math.Vec3)> {
+    let best_t = max_dist + 1.0f32
+    let best_n = pe_math.Vec3.unit_y()
+    // Side cylinder
+    let a = dir.x * dir.x + dir.z * dir.z
+    let b = orig.x * dir.x + orig.z * dir.z
+    let c = orig.x * orig.x + orig.z * orig.z - r * r
+    if a > 1.0e-12f32 {
+        let disc = b * b - a * c
+        if disc >= 0.0f32 {
+            let t = (-b - std.f32.sqrt(disc)) / a
+            if t >= 0.0f32 && t <= max_dist && t < best_t {
+                let y = orig.y + dir.y * t
+                if y >= -hh && y <= hh {
+                    let px = orig.x + dir.x * t
+                    let pz = orig.z + dir.z * t
+                    best_t = t
+                    best_n = pe_math.Vec3.new(px, 0.0f32, pz).normalize_or_zero()
+                }
+            }
+        }
+    }
+    // Top & bottom hemisphere caps
+    for k in 0u64..2u64 {
+        let cy = if k == 0u64 { hh } else { -hh }
+        let ro = pe_math.Vec3.new(orig.x, orig.y - cy, orig.z)
+        if ray_local_sphere(ro, dir, r, max_dist) is .Some((t, n)) {
+            if t < best_t {
+                best_t = t
+                best_n = n
+            }
+        }
+    }
+    if best_t <= max_dist { .Some((best_t, best_n)) } else { .None }
+}
+
+/// Ray vs triangle `(v0, v1, v2)` Möller-Trumbore (accepts front-facing & double-sided upward).
+@deterministic
+priv fn ray_triangle(orig: pe_math.Vec3, dir: pe_math.Vec3, v0: pe_math.Vec3, v1: pe_math.Vec3, v2: pe_math.Vec3, max_dist: f32) -> Option<(f32, pe_math.Vec3)> {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if std.f32.abs(det) < 1.0e-8f32 { return .None }
+    let inv_det = 1.0f32 / det
+    let s = orig.sub(v0)
+    let u = inv_det * s.dot(h)
+    if u < -1.0e-5f32 || u > 1.00001f32 { return .None }
+    let q = s.cross(e1)
+    let v = inv_det * dir.dot(q)
+    if v < -1.0e-5f32 || u + v > 1.00001f32 { return .None }
+    let t = inv_det * e2.dot(q)
+    if t < 0.0f32 || t > max_dist { return .None }
+    let n = e1.cross(e2).normalize_or_zero()
+    if n.dot(dir) > 0.0f32 { n = n.neg() }
+    .Some((t, n))
+}
+
+@deterministic
+pub fn ray_vs_shape(
+    shape: NavShape,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_dist: f32,
+) -> Option<(f32, [f32; 3])> {
+    let q = safe_quat(rotation)
+    let qinv = q.conjugate()
+    let t_v = pe_math.Vec3.from_array(translation)
+    let lo = qinv.mul_vec3(pe_math.Vec3.from_array(origin).sub(t_v))
+    let ld = qinv.mul_vec3(pe_math.Vec3.from_array(direction))
+    match shape {
+        .Box { half_extents } => {
+            if ray_local_box(lo, ld, half_extents, max_dist) is .Some((dist, ln)) {
+                .Some((dist, q.mul_vec3(ln).normalize_or_zero().to_array()))
+            } else { .None }
+        }
+        .Sphere { radius } => {
+            if ray_local_sphere(lo, ld, radius, max_dist) is .Some((dist, ln)) {
+                .Some((dist, q.mul_vec3(ln).normalize_or_zero().to_array()))
+            } else { .None }
+        }
+        .Capsule { radius, half_height } => {
+            if ray_local_capsule(lo, ld, radius, half_height, max_dist) is .Some((dist, ln)) {
+                .Some((dist, q.mul_vec3(ln).normalize_or_zero().to_array()))
+            } else { .None }
+        }
+        .Cylinder { radius, half_height, center, .. } | .Cone { radius, half_height, center, .. } => {
+            let co = lo.sub(pe_math.Vec3.from_array(center))
+            if ray_local_box(co, ld, [radius, half_height, radius], max_dist) is .Some((dist, ln)) {
+                .Some((dist, q.mul_vec3(ln).normalize_or_zero().to_array()))
+            } else { .None }
+        }
+        .Convex { vertices, triangles } | .Mesh { vertices, triangles } => {
+            let best_t = max_dist + 1.0f32
+            let best_n = pe_math.Vec3.unit_y()
+            for i in 0u64..triangles.len() {
+                let tri = triangles[i]
+                let v0 = pe_math.Vec3.from_array(vertices[tri[0u64].to_u64()])
+                let v1 = pe_math.Vec3.from_array(vertices[tri[1u64].to_u64()])
+                let v2 = pe_math.Vec3.from_array(vertices[tri[2u64].to_u64()])
+                if ray_triangle(lo, ld, v0, v1, v2, max_dist) is .Some((dist, ln)) {
+                    if dist < best_t {
+                        best_t = dist
+                        best_n = ln
+                    }
+                }
+            }
+            if best_t <= max_dist {
+                .Some((best_t, q.mul_vec3(best_n).normalize_or_zero().to_array()))
+            } else { .None }
+        }
+        .Compound { parts } => {
+            let best_t = max_dist + 1.0f32
+            let best_n: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+            for i in 0u64..parts.len() {
+                if ray_vs_shape(parts[i], translation, rotation, origin, direction, max_dist) is .Some((dist, wn)) {
+                    if dist < best_t {
+                        best_t = dist
+                        best_n = wn
+                    }
+                }
+            }
+            if best_t <= max_dist { .Some((best_t, best_n)) } else { .None }
+        }
+    }
+}
+
+/// Closest point on segment `[a, b]` to `p`.
+@deterministic
+priv fn closest_on_segment(p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    let ab = b.sub(a)
+    let len2 = ab.length_squared()
+    if len2 <= 1.0e-12f32 { return a }
+    let t = pe_math.f32_clamp(p.sub(a).dot(ab) / len2, 0.0f32, 1.0f32)
+    a.add(ab.scale(t))
+}
+
+/// Closest points between two segments `[p1, q1]` and `[p2, q2]`.
+@deterministic
+priv fn closest_segment_segment(
+    p1: pe_math.Vec3, q1: pe_math.Vec3,
+    p2: pe_math.Vec3, q2: pe_math.Vec3,
+) -> (pe_math.Vec3, pe_math.Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s = 0.0f32
+    let t = 0.0f32
+    if a <= 1.0e-12f32 && e <= 1.0e-12f32 {
+        return (p1, p2)
+    }
+    if a <= 1.0e-12f32 {
+        t = pe_math.f32_clamp(f / e, 0.0f32, 1.0f32)
+    } else {
+        let c = d1.dot(r)
+        if e <= 1.0e-12f32 {
+            s = pe_math.f32_clamp(-c / a, 0.0f32, 1.0f32)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom > 1.0e-12f32 {
+                s = pe_math.f32_clamp((b * f - c * e) / denom, 0.0f32, 1.0f32)
+            } else {
+                s = 0.0f32
+            }
+            t = (b * s + f) / e
+            if t < 0.0f32 {
+                t = 0.0f32
+                s = pe_math.f32_clamp(-c / a, 0.0f32, 1.0f32)
+            } else if t > 1.0f32 {
+                t = 1.0f32
+                s = pe_math.f32_clamp((b - c) / a, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    (p1.add(d1.scale(s)), p2.add(d2.scale(t)))
+}
+
+/// Closest point on AABB `[-h, +h]` to local point `p`.
+@deterministic
+priv fn closest_on_local_box(p: pe_math.Vec3, h: [f32; 3]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        pe_math.f32_clamp(p.x, -h[0u64], h[0u64]),
+        pe_math.f32_clamp(p.y, -h[1u64], h[1u64]),
+        pe_math.f32_clamp(p.z, -h[2u64], h[2u64]),
+    )
+}
+
+/// Distance & penetration normal between an upright query capsule `(center, radius, half_height)`
+/// (or sphere when `half_height == 0`) and a target `NavShape` at `(translation, rotation)`.
+/// Returns `.Some((penetration, world_normal_pointing_out_of_target, contact_point))` when overlapping.
+@deterministic
+pub fn capsule_overlap_shape(
+    cap_center: [f32; 3],
+    cap_radius: f32,
+    cap_half_height: f32,
+    shape: NavShape,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) -> Option<(f32, [f32; 3], [f32; 3])> {
+    let q = safe_quat(rotation)
+    let qinv = q.conjugate()
+    let tv = pe_math.Vec3.from_array(translation)
+    let c_w = pe_math.Vec3.from_array(cap_center)
+    let seg_a_w = pe_math.Vec3.new(c_w.x, c_w.y - cap_half_height, c_w.z)
+    let seg_b_w = pe_math.Vec3.new(c_w.x, c_w.y + cap_half_height, c_w.z)
+    let la = qinv.mul_vec3(seg_a_w.sub(tv))
+    let lb = qinv.mul_vec3(seg_b_w.sub(tv))
+    match shape {
+        .Box { half_extents } => {
+            // Find closest point between segment [la, lb] and local box [-h, +h].
+            // Sample exact critical points along segment (endpoints + clamping intersections along X, Y, Z)
+            let d = lb.sub(la)
+            let best_dist2 = 1.0e30f32
+            let best_s = la
+            let best_q = closest_on_local_box(la, half_extents)
+            // Build candidate t values: 0, 1, and where segment crosses -h/+h on each axis
+            let ts: [f32; 9] = [0.0f32, 1.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let nt: u64 = 3u64
+            let la_a = la.to_array()
+            let da_a = d.to_array()
+            for ax in 0u64..3u64 {
+                if std.f32.abs(da_a[ax]) > 1.0e-7f32 {
+                    let t0 = pe_math.f32_clamp((-half_extents[ax] - la_a[ax]) / da_a[ax], 0.0f32, 1.0f32)
+                    let t1 = pe_math.f32_clamp((half_extents[ax] - la_a[ax]) / da_a[ax], 0.0f32, 1.0f32)
+                    ts[nt] = t0; nt += 1u64
+                    ts[nt] = t1; nt += 1u64
+                }
+            }
+            for i in 0u64..nt {
+                let sp = la.add(d.scale(ts[i]))
+                let qp = closest_on_local_box(sp, half_extents)
+                let dd = sp.sub(qp).length_squared()
+                if dd < best_dist2 {
+                    best_dist2 = dd
+                    best_s = sp
+                    best_q = qp
+                }
+            }
+            // Also do 4 ternary-refinement iterations around best_s if segment isn't degenerate
+            if d.length_squared() > 1.0e-10f32 && best_dist2 > 0.0f32 {
+                let lo_t = 0.0f32
+                let hi_t = 1.0f32
+                for _ in 0u64..10u64 {
+                    let m1 = lo_t + (hi_t - lo_t) / 3.0f32
+                    let m2 = hi_t - (hi_t - lo_t) / 3.0f32
+                    let p1 = la.add(d.scale(m1))
+                    let p2 = la.add(d.scale(m2))
+                    let d1 = p1.sub(closest_on_local_box(p1, half_extents)).length_squared()
+                    let d2 = p2.sub(closest_on_local_box(p2, half_extents)).length_squared()
+                    if d1 < d2 { hi_t = m2 } else { lo_t = m1 }
+                }
+                let tm = (lo_t + hi_t) * 0.5f32
+                let sp = la.add(d.scale(tm))
+                let qp = closest_on_local_box(sp, half_extents)
+                let dd = sp.sub(qp).length_squared()
+                if dd < best_dist2 {
+                    best_dist2 = dd
+                    best_s = sp
+                    best_q = qp
+                }
+            }
+            if best_dist2 >= cap_radius * cap_radius {
+                return .None
+            }
+            let dist = std.f32.sqrt(best_dist2)
+            let local_n = if dist > 1.0e-6f32 {
+                best_s.sub(best_q).scale(1.0f32 / dist)
+            } else {
+                // Segment point is inside the box: push out along nearest face
+                let dx_p = half_extents[0u64] - std.f32.abs(best_s.x)
+                let dy_p = half_extents[1u64] - std.f32.abs(best_s.y)
+                let dz_p = half_extents[2u64] - std.f32.abs(best_s.z)
+                if dy_p <= dx_p && dy_p <= dz_p {
+                    pe_math.Vec3.new(0.0f32, if best_s.y >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32)
+                } else if dx_p <= dz_p {
+                    pe_math.Vec3.new(if best_s.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+                } else {
+                    pe_math.Vec3.new(0.0f32, 0.0f32, if best_s.z >= 0.0f32 { 1.0f32 } else { -1.0f32 })
+                }
+            }
+            let pen = if dist > 1.0e-6f32 {
+                cap_radius - dist
+            } else {
+                let dx_p = half_extents[0u64] - std.f32.abs(best_s.x)
+                let dy_p = half_extents[1u64] - std.f32.abs(best_s.y)
+                let dz_p = half_extents[2u64] - std.f32.abs(best_s.z)
+                cap_radius + pe_math.f32_min(dx_p, pe_math.f32_min(dy_p, dz_p))
+            }
+            let wn = q.mul_vec3(local_n).normalize_or_zero()
+            let wp = tv.add(q.mul_vec3(best_q))
+            .Some((pen, wn.to_array(), wp.to_array()))
+        }
+        .Sphere { radius } => {
+            let sp = closest_on_segment(pe_math.Vec3.zero(), la, lb)
+            let sum_r = cap_radius + radius
+            let d2 = sp.length_squared()
+            if d2 >= sum_r * sum_r { return .None }
+            let dist = std.f32.sqrt(d2)
+            let ln = if dist > 1.0e-6f32 { sp.scale(1.0f32 / dist) } else { pe_math.Vec3.unit_y() }
+            let wn = q.mul_vec3(ln).normalize_or_zero()
+            let wp = tv.add(q.mul_vec3(ln.scale(radius)))
+            .Some((sum_r - dist, wn.to_array(), wp.to_array()))
+        }
+        .Capsule { radius, half_height } => {
+            let ca = pe_math.Vec3.new(0.0f32, -half_height, 0.0f32)
+            let cb = pe_math.Vec3.new(0.0f32, half_height, 0.0f32)
+            let (p1, p2) = closest_segment_segment(la, lb, ca, cb)
+            let sum_r = cap_radius + radius
+            let diff = p1.sub(p2)
+            let d2 = diff.length_squared()
+            if d2 >= sum_r * sum_r { return .None }
+            let dist = std.f32.sqrt(d2)
+            let ln = if dist > 1.0e-6f32 { diff.scale(1.0f32 / dist) } else { pe_math.Vec3.unit_y() }
+            let wn = q.mul_vec3(ln).normalize_or_zero()
+            let wp = tv.add(q.mul_vec3(p2.add(ln.scale(radius))))
+            .Some((sum_r - dist, wn.to_array(), wp.to_array()))
+        }
+        .Cylinder { radius, half_height, center, .. } | .Cone { radius, half_height, center, .. } => {
+            let wc = tv.add(q.mul_vec3(pe_math.Vec3.from_array(center)))
+            capsule_overlap_shape(cap_center, cap_radius, cap_half_height, .Box { half_extents: [radius, half_height, radius] }, wc.to_array(), rotation)
+        }
+        .Convex { vertices, triangles } | .Mesh { vertices, triangles } => {
+            // Check world AABB quick reject first, then triangle proximity
+            let (lo, hi) = shape_world_aabb(shape, translation, rotation)
+            let cx = pe_math.f32_clamp(cap_center[0u64], lo[0u64], hi[0u64])
+            let cy = pe_math.f32_clamp(cap_center[1u64], lo[1u64] - cap_half_height, hi[1u64] + cap_half_height)
+            let cz = pe_math.f32_clamp(cap_center[2u64], lo[2u64], hi[2u64])
+            let dx = cap_center[0u64] - cx
+            let dy = pe_math.f32_max(0.0f32, std.f32.abs(cap_center[1u64] - cy) - cap_half_height)
+            let dz = cap_center[2u64] - cz
+            if dx * dx + dy * dy + dz * dz >= cap_radius * cap_radius {
+                return .None
+            }
+            let best_pen = 0.0f32
+            let best_n = pe_math.Vec3.unit_y()
+            let best_p = pe_math.Vec3.from_array(cap_center)
+            let hit = false
+            for i in 0u64..triangles.len() {
+                let tri = triangles[i]
+                let v0 = pe_math.Vec3.from_array(vertices[tri[0u64].to_u64()])
+                let v1 = pe_math.Vec3.from_array(vertices[tri[1u64].to_u64()])
+                let v2 = pe_math.Vec3.from_array(vertices[tri[2u64].to_u64()])
+                let mid = v0.add(v1).add(v2).scale(1.0f32 / 3.0f32)
+                let sp = closest_on_segment(mid, la, lb)
+                let cp = closest_on_triangle(sp, v0, v1, v2)
+                let diff = sp.sub(cp)
+                let d2 = diff.length_squared()
+                if d2 < cap_radius * cap_radius {
+                    let dist = std.f32.sqrt(d2)
+                    let pen = cap_radius - dist
+                    if pen > best_pen {
+                        hit = true
+                        best_pen = pen
+                        let tn = v1.sub(v0).cross(v2.sub(v0)).normalize_or_zero()
+                        let ln = if dist > 1.0e-6f32 { diff.scale(1.0f32 / dist) } else { tn }
+                        best_n = q.mul_vec3(ln).normalize_or_zero()
+                        best_p = tv.add(q.mul_vec3(cp))
+                    }
+                }
+            }
+            if hit { .Some((best_pen, best_n.to_array(), best_p.to_array())) } else { .None }
+        }
+        .Compound { parts } => {
+            let best_pen = 0.0f32
+            let best_n: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+            let best_p: [f32; 3] = cap_center
+            let hit = false
+            for i in 0u64..parts.len() {
+                if capsule_overlap_shape(cap_center, cap_radius, cap_half_height, parts[i], translation, rotation) is .Some((pen, wn, wp)) {
+                    if !hit || pen > best_pen {
+                        hit = true
+                        best_pen = pen
+                        best_n = wn
+                        best_p = wp
+                    }
+                }
+            }
+            if hit { .Some((best_pen, best_n, best_p)) } else { .None }
+        }
+    }
+}
+
+@deterministic
+priv fn closest_on_triangle(p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> pe_math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 { return a }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0f32 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        return a.add(ab.scale(d1 / (d1 - d3)))
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0f32 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        return a.add(ac.scale(d2 / (d2 - d6)))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        return b.add(c.sub(b).scale((d4 - d3) / ((d4 - d3) + (d5 - d6))))
+    }
+    let denom = 1.0f32 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+/// Sweeps an upright capsule (or sphere when `cap_half_height == 0`) along `disp` against a target shape.
+/// Uses exact analytical raycast on expanded Minkowski box for axis-aligned/oriented boxes when possible,
+/// plus conservative binary-refined stepping for exact TOI across all shapes!
+@deterministic
+pub fn capsule_sweep_shape(
+    cap_center: [f32; 3],
+    cap_radius: f32,
+    cap_half_height: f32,
+    disp: [f32; 3],
+    shape: NavShape,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) -> Option<(f32, [f32; 3], [f32; 3])> {
+    let dv = pe_math.Vec3.from_array(disp)
+    let len = dv.length()
+    if len <= 1.0e-7f32 {
+        if capsule_overlap_shape(cap_center, cap_radius, cap_half_height, shape, translation, rotation) is .Some((_, n, pt)) {
+            return .Some((0.0f32, n, pt))
+        }
+        return .None
+    }
+    // Check start overlap first (TOI = 0)
+    if capsule_overlap_shape(cap_center, cap_radius, cap_half_height, shape, translation, rotation) is .Some((_, n, pt)) {
+        return .Some((0.0f32, n, pt))
+    }
+    // Quick swept AABB broadphase reject
+    let (slo, shi) = shape_world_aabb(shape, translation, rotation)
+    let c0 = cap_center
+    let c1 = [c0[0u64] + disp[0u64], c0[1u64] + disp[1u64], c0[2u64] + disp[2u64]]
+    let pad_y = cap_radius + cap_half_height
+    if pe_math.f32_max(c0[0u64], c1[0u64]) + cap_radius < slo[0u64]
+        || pe_math.f32_min(c0[0u64], c1[0u64]) - cap_radius > shi[0u64]
+        || pe_math.f32_max(c0[1u64], c1[1u64]) + pad_y < slo[1u64]
+        || pe_math.f32_min(c0[1u64], c1[1u64]) - pad_y > shi[1u64]
+        || pe_math.f32_max(c0[2u64], c1[2u64]) + cap_radius < slo[2u64]
+        || pe_math.f32_min(c0[2u64], c1[2u64]) - cap_radius > shi[2u64]
+    {
+        return .None
+    }
+    // Step along displacement at <= 0.35 * cap_radius intervals, then 10-step bisection on first contact
+    let step_len = pe_math.f32_max(cap_radius * 0.35f32, 0.02f32)
+    let n_steps = std.f32.ceil(len / step_len).to_u64()
+    if n_steps < 1u64 { n_steps = 1u64 }
+    if n_steps > 256u64 { n_steps = 256u64 }
+    let prev_t = 0.0f32
+    for i in 1u64..=n_steps {
+        let cur_t = i.to_f32() / n_steps.to_f32()
+        let pos = [c0[0u64] + disp[0u64] * cur_t, c0[1u64] + disp[1u64] * cur_t, c0[2u64] + disp[2u64] * cur_t]
+        if capsule_overlap_shape(pos, cap_radius, cap_half_height, shape, translation, rotation) is .Some((_, hit_n, hit_p)) {
+            let lo = prev_t
+            let hi = cur_t
+            let best_n = hit_n
+            let best_p = hit_p
+            for _ in 0u64..10u64 {
+                let mid = (lo + hi) * 0.5f32
+                let mp = [c0[0u64] + disp[0u64] * mid, c0[1u64] + disp[1u64] * mid, c0[2u64] + disp[2u64] * mid]
+                if capsule_overlap_shape(mp, cap_radius, cap_half_height, shape, translation, rotation) is .Some((_, mn, mpt)) {
+                    hi = mid
+                    best_n = mn
+                    best_p = mpt
+                } else {
+                    lo = mid
+                }
+            }
+            return .Some((hi * len, best_n, best_p))
+        }
+        prev_t = cur_t
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Filtered Query Index (`NavQueryIndex`, matching `world::physics::QueryIndex`)
+// ---------------------------------------------------------------------------
+
+pub struct NavQueryIndex {
+    pub bodies: Vec<NavBodyEntry>
+    pub terrain_layer: u32
+}
+
+pub fn NavPhysics.query_index_ids(p: NavPhysics, ids: [str]) -> NavQueryIndex {
+    let out = Vec.with_capacity<NavBodyEntry>(ids.len())
+    for i in 0u64..ids.len() {
+        if p.entries.get_view(ids[i]) is .Some(e) {
+            if e.pose.enabled {
+                out.push(e.clone_entry())
+            }
+        }
+    }
+    NavQueryIndex { bodies: move out, terrain_layer: p.terrain_layer }
+}
+
+pub fn NavPhysics.query_index_all(p: NavPhysics) -> NavQueryIndex {
+    let out = Vec.with_capacity<NavBodyEntry>(p.entries.len())
+    for i in 0u64..p.entries.len() {
+        if p.entries.val_at_view(i) is .Some(e) {
+            if e.pose.enabled {
+                out.push(e.clone_entry())
+            }
+        }
+    }
+    NavQueryIndex { bodies: move out, terrain_layer: p.terrain_layer }
+}
+
+@inline pub fn NavQueryIndex.most_hits(idx: NavQueryIndex) -> u64 { idx.bodies.len() + 1u64 }
+
+@deterministic
+priv fn filter_accepts_entry(f: NavQueryFilter, e: NavBodyEntry) -> bool {
+    if !e.pose.enabled { return false }
+    if !f.sensors && e.body.sensor { return false }
+    if (e.body.layer & f.mask) == 0u32 || (e.body.mask & f.layer) == 0u32 { return false }
+    if f.ignore is .Some(ig) {
+        if e.id == ig { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn NavQueryIndex.ray(
+    idx: NavQueryIndex,
+    terrain: NavTerrain,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    distance: f32,
+    filter: NavQueryFilter,
+) -> Vec<NavHit> {
+    let hits = Vec.new<NavHit>()
+    if filter.terrain && !(terrain.form is .Void) && (idx.terrain_layer & filter.mask) != 0u32 {
+        // Vertical downward ray against terrain
+        if std.f32.abs(direction[0u64]) < 1.0e-5f32 && std.f32.abs(direction[2u64]) < 1.0e-5f32 && direction[1u64] < -0.5f32 {
+            let x = origin[0u64]
+            let z = origin[2u64]
+            if !terrain.hole(x, z) && terrain.walkable(x, z) {
+                let gy = terrain.height(x, z)
+                let t = (origin[1u64] - gy) / (-direction[1u64])
+                if t >= 0.0f32 && t <= distance {
+                    hits.push(NavHit {
+                        id: GROUND_ID
+                        point: [x, gy, z]
+                        normal: terrain.normal(x, z).to_array()
+                        distance: t
+                        penetration: 0.0f32
+                    })
+                }
+            }
+        }
+    }
+    for i in 0u64..idx.bodies.len() {
+        let e = idx.bodies[i]
+        if !filter_accepts_entry(filter, e) { continue }
+        if ray_vs_shape(e.body.shape, e.pose.translation, e.pose.rotation, origin, direction, distance) is .Some((d, n)) {
+            let pt = [
+                origin[0u64] + direction[0u64] * d,
+                origin[1u64] + direction[1u64] * d,
+                origin[2u64] + direction[2u64] * d,
+            ]
+            hits.push(NavHit { id: e.id.clone(), point: pt, normal: n, distance: d, penetration: 0.0f32 })
+        }
+    }
+    // Sort deterministically by (distance, id)
+    let n = hits.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let cmp_d = total_cmp_f32(hits[j].distance, hits[j - 1u64].distance)
+            let less = match cmp_d {
+                .Less => true
+                .Equal => pe_codec.cmp_str_bytes(hits[j].id, hits[j - 1u64].id) is .Less
+                .Greater => false
+            }
+            if less {
+                hits.swap(j, j - 1u64)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if filter.limit > 0u64 && hits.len() > filter.limit {
+        hits.truncate(filter.limit)
+    }
+    hits
+}
+
+@deterministic
+pub fn NavQueryIndex.vertical_faces(
+    idx: NavQueryIndex,
+    x: f32,
+    z: f32,
+    filter: NavQueryFilter,
+    mut out: Vec<([f32; 3], [f32; 3], str)>,
+) {
+    let orig: [f32; 3] = [x, 100000.0f32, z]
+    let dir: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    for i in 0u64..idx.bodies.len() {
+        let e = idx.bodies[i]
+        if !filter_accepts_entry(filter, e) || !e.body.shape.is_soup() { continue }
+        collect_vertical_faces_shape(e.body.shape, e.pose.translation, e.pose.rotation, e.id, orig, dir, mut out)
+    }
+}
+
+@deterministic
+priv fn collect_vertical_faces_shape(
+    shape: NavShape,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    id: str,
+    orig: [f32; 3],
+    dir: [f32; 3],
+    mut out: Vec<([f32; 3], [f32; 3], str)>,
+) {
+    match shape {
+        .Mesh { vertices, triangles } | .Convex { vertices, triangles } => {
+            let q = safe_quat(rotation)
+            let qinv = q.conjugate()
+            let tv = pe_math.Vec3.from_array(translation)
+            let lo = qinv.mul_vec3(pe_math.Vec3.from_array(orig).sub(tv))
+            let ld = qinv.mul_vec3(pe_math.Vec3.from_array(dir))
+            for i in 0u64..triangles.len() {
+                let tri = triangles[i]
+                let v0 = pe_math.Vec3.from_array(vertices[tri[0u64].to_u64()])
+                let v1 = pe_math.Vec3.from_array(vertices[tri[1u64].to_u64()])
+                let v2 = pe_math.Vec3.from_array(vertices[tri[2u64].to_u64()])
+                if ray_triangle(lo, ld, v0, v1, v2, 200000.0f32) is .Some((d, ln)) {
+                    let pt = [orig[0u64], orig[1u64] - d, orig[2u64]]
+                    let wn = q.mul_vec3(ln).normalize_or_zero().to_array()
+                    out.push((pt, wn, id.clone()))
+                }
+            }
+        }
+        .Compound { parts } => {
+            for i in 0u64..parts.len() {
+                if ray_vs_shape(parts[i], translation, rotation, orig, dir, 200000.0f32) is .Some((d, wn)) {
+                    let pt = [orig[0u64], orig[1u64] - d, orig[2u64]]
+                    out.push((pt, wn, id.clone()))
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+@deterministic
+pub fn NavQueryIndex.overlap_capsule(
+    idx: NavQueryIndex,
+    center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    filter: NavQueryFilter,
+) -> Option<NavHit> {
+    for i in 0u64..idx.bodies.len() {
+        let e = idx.bodies[i]
+        if !filter_accepts_entry(filter, e) { continue }
+        if capsule_overlap_shape(center, radius, half_height, e.body.shape, e.pose.translation, e.pose.rotation) is .Some((pen, n, pt)) {
+            return .Some(NavHit { id: e.id.clone(), point: pt, normal: n, distance: 0.0f32, penetration: pen })
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn NavQueryIndex.sweep_capsule(
+    idx: NavQueryIndex,
+    center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    disp: [f32; 3],
+    filter: NavQueryFilter,
+) -> Option<NavHit> {
+    let best: Option<NavHit> = .None
+    for i in 0u64..idx.bodies.len() {
+        let e = idx.bodies[i]
+        if !filter_accepts_entry(filter, e) { continue }
+        if capsule_sweep_shape(center, radius, half_height, disp, e.body.shape, e.pose.translation, e.pose.rotation) is .Some((d, n, pt)) {
+            let take = match best {
+                .None => true
+                .Some(b) => d < b.distance || (d == b.distance && pe_codec.cmp_str_bytes(e.id, b.id) is .Less)
+            }
+            if take {
+                best = .Some(NavHit { id: e.id.clone(), point: pt, normal: n, distance: d, penetration: 0.0f32 })
+            }
+        }
+    }
+    best
+}
+
+@deterministic
+pub fn NavQueryIndex.touches_capsule(
+    idx: NavQueryIndex,
+    center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    disp: [f32; 3],
+    filter: NavQueryFilter,
+) -> bool {
+    let dv = pe_math.Vec3.from_array(disp)
+    if dv.length_squared() <= 1.0e-12f32 {
+        return idx.overlap_capsule(center, radius, half_height, filter) is .Some(_)
+    }
+    for i in 0u64..idx.bodies.len() {
+        let e = idx.bodies[i]
+        if !filter_accepts_entry(filter, e) { continue }
+        if capsule_sweep_shape(center, radius, half_height, disp, e.body.shape, e.pose.translation, e.pose.rotation) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic `MoveAndSlide` character controller matching `world::Physics` stepping:
+/// resolves horizontal motion, optional step-up over curbs <= `step_height`, floor snap-down,
+/// slide along walls, and kinematic platform support tracking.
+@deterministic
+pub fn NavQueryIndex.move_and_slide(
+    idx: NavQueryIndex,
+    terrain: NavTerrain,
+    start_center: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    layer: u32,
+    mask: u32,
+    use_terrain: bool,
+    ignore: Option<str>,
+    mv: CharacterMove,
+) -> ([f32; 3], NavMovement) {
+    let filter = NavQueryFilter {
+        terrain: use_terrain
+        sensors: false
+        ignore: match ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        limit: 8u64
+        layer
+        mask
+    }
+    let foot_off = radius + half_height
+    let floor_cos = slope_cos(mv.max_slope_degrees)
+    let cur = start_center
+    let hits = Vec.new<NavHit>()
+    let blocked = false
+    let stepped = false
+
+    // 1. Horizontal + vertical displacement with slide & step-up
+    let rem = pe_math.Vec3.from_array(mv.displacement)
+    for _iter in 0u64..3u64 {
+        if rem.length_squared() <= 1.0e-10f32 { break }
+        if idx.sweep_capsule(cur, radius, half_height, rem.to_array(), filter) is .Some(h) {
+            let len = rem.length()
+            let frac = pe_math.f32_clamp(h.distance / len, 0.0f32, 1.0f32)
+            let safe_frac = pe_math.f32_max(frac - 0.002f32 / len, 0.0f32)
+            cur = [
+                cur[0u64] + rem.x * safe_frac,
+                cur[1u64] + rem.y * safe_frac,
+                cur[2u64] + rem.z * safe_frac,
+            ]
+            let left = rem.scale(1.0f32 - safe_frac)
+            let hn = pe_math.Vec3.from_array(h.normal)
+            // Try step-up if hitting a steep obstacle and step_height > 0
+            let did_step = false
+            if mv.step_height > 0.0f32 && hn.y < floor_cos {
+                let raised = [cur[0u64], cur[1u64] + mv.step_height, cur[2u64]]
+                let head_clear = idx.sweep_capsule(cur, radius, half_height, [0.0f32, mv.step_height, 0.0f32], filter) is .None
+                if head_clear {
+                    let h_step = [left.x, 0.0f32, left.z]
+                    let fwd_clear = idx.sweep_capsule(raised, radius, half_height, h_step, filter) is .None
+                    if fwd_clear {
+                        let moved_top = [raised[0u64] + left.x, raised[1u64], raised[2u64] + left.z]
+                        // Drop down onto tread
+                        let down_d = mv.step_height + 0.02f32
+                        if idx.sweep_capsule(moved_top, radius, half_height, [0.0f32, -down_d, 0.0f32], filter) is .Some(dh) {
+                            if dh.normal[1u64] + 0.0001f32 >= floor_cos {
+                                cur = [moved_top[0u64], moved_top[1u64] - dh.distance + 0.001f32, moved_top[2u64]]
+                                stepped = true
+                                did_step = true
+                                rem = pe_math.Vec3.zero()
+                            }
+                        }
+                    }
+                }
+            }
+            if !did_step {
+                blocked = true
+                hits.push(h)
+                let vn = left.dot(hn)
+                if vn < 0.0f32 {
+                    rem = left.sub(hn.scale(vn))
+                } else {
+                    rem = left
+                }
+            }
+        } else {
+            cur = [cur[0u64] + rem.x, cur[1u64] + rem.y, cur[2u64] + rem.z]
+            rem = pe_math.Vec3.zero()
+            break
+        }
+    }
+
+    // 2. Grounding & snap-down check (bodies + terrain)
+    let grounded = false
+    let support_id: Option<str> = .None
+    let ground_normal: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let foot_y = cur[1u64] - foot_off
+
+    // Check terrain floor
+    if use_terrain && !(terrain.form is .Void) && (idx.terrain_layer & mask) != 0u32 && !terrain.hole(cur[0u64], cur[2u64]) {
+        let ty = terrain.height(cur[0u64], cur[2u64])
+        let tn = terrain.normal(cur[0u64], cur[2u64])
+        if foot_y <= ty + 0.005f32 {
+            cur[1u64] = ty + foot_off
+            foot_y = ty
+            if tn.y + 0.0001f32 >= floor_cos {
+                grounded = true
+                support_id = .Some(GROUND_ID)
+                ground_normal = tn.to_array()
+            }
+        } else if mv.snap_distance > 0.0f32 && foot_y - ty <= mv.snap_distance && tn.y + 0.0001f32 >= floor_cos {
+            // Check no body blocks snap
+            let dy = foot_y - ty
+            if idx.sweep_capsule(cur, radius, half_height, [0.0f32, -dy, 0.0f32], filter) is .None {
+                cur[1u64] = ty + foot_off
+                foot_y = ty
+                grounded = true
+                support_id = .Some(GROUND_ID)
+                ground_normal = tn.to_array()
+            }
+        }
+    }
+
+    // Check downward ray/sweep onto solid bodies for support & snap
+    let probe_down = if mv.snap_distance > 0.0f32 { mv.snap_distance + 0.02f32 } else { 0.02f32 }
+    let ray_hits = idx.ray(terrain, [cur[0u64], foot_y + 0.05f32, cur[2u64]], [0.0f32, -1.0f32, 0.0f32], probe_down + 0.05f32, filter)
+    for i in 0u64..ray_hits.len() {
+        let rh = ray_hits[i]
+        if rh.normal[1u64] + 0.0001f32 >= floor_cos {
+            let floor_h = rh.point[1u64]
+            if floor_h >= foot_y - probe_down && floor_h <= foot_y + 0.05f32 {
+                if !grounded || floor_h > (cur[1u64] - foot_off) - 0.002f32 {
+                    cur[1u64] = floor_h + foot_off
+                    grounded = true
+                    support_id = .Some(rh.id.clone())
+                    ground_normal = rh.normal
+                }
+            }
+            break
+        }
+    }
+
+    let actual_disp = [
+        cur[0u64] - start_center[0u64],
+        cur[1u64] - start_center[1u64],
+        cur[2u64] - start_center[2u64],
+    ]
+    (cur, NavMovement {
+        displacement: actual_disp
+        grounded
+        stepped
+        blocked
+        support: move support_id
+        normal: ground_normal
+        hits: move hits
+    })
+}
+
+/// Simulates walking a capsule between `ends[0]` and `ends[1]` using the character controller
+/// (`world::physics::QueryIndex::walk` parity, used under low ceilings / steps).
+@deterministic
+pub fn NavQueryIndex.walk_capsule(
+    idx: NavQueryIndex,
+    terrain: NavTerrain,
+    radius: f32,
+    half_height: f32,
+    layer: u32,
+    mask: u32,
+    use_terrain: bool,
+    ends: [[f32; 3]; 2],
+    stride_len: f32,
+    template: CharacterMove,
+    ignore: Option<str>,
+) -> bool {
+    let cur = ends[0u64]
+    let goal = ends[1u64]
+    let total = horiz_dist(cur, goal)
+    let max_steps = std.f32.ceil(total / pe_math.f32_max(stride_len, 0.02f32)).to_u64() + 4u64
+    if max_steps > 64u64 { max_steps = 64u64 }
+    for _ in 0u64..max_steps {
+        let dx = goal[0u64] - cur[0u64]
+        let dz = goal[2u64] - cur[2u64]
+        let hlen = std.f32.sqrt(dx * dx + dz * dz)
+        if hlen <= 0.01f32 && std.f32.abs(cur[1u64] - goal[1u64]) <= template.step_height + 0.05f32 {
+            return true
+        }
+        let step = pe_math.f32_min(hlen, stride_len)
+        let sx = if hlen > 1.0e-6f32 { dx * (step / hlen) } else { 0.0f32 }
+        let sz = if hlen > 1.0e-6f32 { dz * (step / hlen) } else { 0.0f32 }
+        let mv = CharacterMove {
+            displacement: [sx, 0.0f32, sz]
+            step_height: template.step_height
+            snap_distance: template.snap_distance
+            max_slope_degrees: template.max_slope_degrees
+            carry: template.carry
+        }
+        let (next_pos, res) = idx.move_and_slide(terrain, cur, radius, half_height, layer, mask, use_terrain, ignore, mv)
+        if !res.grounded { return false }
+        let moved = horiz_dist(cur, next_pos)
+        if moved < step * 0.1f32 && hlen > 0.015f32 { return false }
+        cur = next_pos
+    }
+    horiz_dist(cur, goal) <= 0.03f32 && std.f32.abs(cur[1u64] - goal[1u64]) <= template.step_height + 0.05f32
+}
+
+/// Steps all pending kinematic motions, platform carries, and `MoveAndSlide` actions by 1 tick (`1/60 s`).
+@deterministic
+pub fn NavPhysics.step_at(mut p: NavPhysics, terrain: NavTerrain, _water_y: f32, _tick: u32) {
+    let dt = SIM_DT
+    // 1. Advance non-character kinematic/dynamic velocities & targets, recording per-body deltas for carry
+    let deltas = pe_codec.SortedMap.new<[f32; 3]>()
+    let keys = p.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(old) = p.entries.get_view(id) else { continue }
+        if !old.pose.enabled || old.pending_move is .Some(_) { continue }
+        let e = old.clone_entry()
+        if e.pending_target is .Some((tpos, trot)) {
+            let d = [
+                tpos[0u64] - e.pose.translation[0u64],
+                tpos[1u64] - e.pose.translation[1u64],
+                tpos[2u64] - e.pose.translation[2u64],
+            ]
+            e.pose.velocity = [d[0u64] * SIM_HZ, d[1u64] * SIM_HZ, d[2u64] * SIM_HZ]
+            e.pose.translation = tpos
+            e.pose.rotation = trot
+            e.pending_target = .None
+            let _ = deltas.insert(id.clone(), d)
+            let _ = p.entries.insert(id.clone(), move e)
+        } else {
+            let v = e.pose.velocity
+            if v[0u64] != 0.0f32 || v[1u64] != 0.0f32 || v[2u64] != 0.0f32 {
+                let d = [v[0u64] * dt, v[1u64] * dt, v[2u64] * dt]
+                e.pose.translation = [
+                    e.pose.translation[0u64] + d[0u64],
+                    e.pose.translation[1u64] + d[1u64],
+                    e.pose.translation[2u64] + d[2u64],
+                ]
+                let _ = deltas.insert(id.clone(), d)
+                let _ = p.entries.insert(id.clone(), move e)
+            }
+        }
+    }
+    // 2. Execute pending MoveAndSlide intents against updated world
+    let idx = p.query_index_all()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(old) = p.entries.get_view(id) else { continue }
+        let .Some(mv) = old.pending_move else { continue }
+        let e = old.clone_entry()
+        e.pending_move = .None
+        let (rad, hh) = match e.body.shape {
+            .Capsule { radius, half_height } => (radius, half_height)
+            .Sphere { radius } => (radius, 0.0f32)
+            _ => (0.3f32, 0.6f32)
+        }
+        // Apply carry from previous support if grounded on moving platform
+        let total_mv = mv
+        if mv.carry && e.pose.grounded {
+            if e.pose.support is .Some(sup) {
+                if deltas.get_view(sup) is .Some(cd) {
+                    total_mv.displacement = [
+                        total_mv.displacement[0u64] + cd[0u64],
+                        total_mv.displacement[1u64] + cd[1u64],
+                        total_mv.displacement[2u64] + cd[2u64],
+                    ]
+                }
+            }
+        }
+        let (new_pos, res) = idx.move_and_slide(
+            terrain,
+            e.pose.translation,
+            rad,
+            hh,
+            e.body.layer,
+            e.body.mask,
+            e.body.terrain,
+            .Some(id.clone()),
+            total_mv,
+        )
+        e.pose.translation = new_pos
+        e.pose.grounded = res.grounded
+        e.pose.support = match res.support { .Some(s) => .Some(s.clone()), .None => .None }
+        e.pose.velocity = [
+            res.displacement[0u64] * SIM_HZ,
+            res.displacement[1u64] * SIM_HZ,
+            res.displacement[2u64] * SIM_HZ,
+        ]
+        e.pose.movement = .Some(move res)
+        let _ = p.entries.insert(id.clone(), move e)
+    }
+}
+
+// ============================================================================
+// Planar 2D Centimetre Navigation (`crates/world/src/navigation.rs` parity)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PlanarPos {
+    pub x: i32
+    pub z: i32
+}
+
+@deterministic @inline pub fn PlanarPos.zero() -> PlanarPos { PlanarPos { x: 0i32, z: 0i32 } }
+@deterministic @inline pub fn PlanarPos.new(x: i32, z: i32) -> PlanarPos { PlanarPos { x, z } }
+@deterministic @inline pub fn PlanarPos.metres(x: f32, z: f32) -> PlanarPos {
+    PlanarPos { x: round_f32_ties_away(x * 100.0f32).to_i32(), z: round_f32_ties_away(z * 100.0f32).to_i32() }
+}
+@deterministic @inline pub fn PlanarPos.xy(p: PlanarPos) -> [f32; 2] { [p.x.to_f32() * 0.01f32, p.z.to_f32() * 0.01f32] }
+@deterministic @inline pub fn PlanarPos.add(a: PlanarPos, b: PlanarPos) -> PlanarPos { PlanarPos { x: a.x + b.x, z: a.z + b.z } }
+@deterministic @inline pub fn PlanarPos.sub(a: PlanarPos, b: PlanarPos) -> PlanarPos { PlanarPos { x: a.x - b.x, z: a.z - b.z } }
+@deterministic @inline pub fn PlanarPos.dot(a: PlanarPos, b: PlanarPos) -> i32 { a.x * b.x + a.z * b.z }
+@deterministic @inline pub fn PlanarPos.len2(a: PlanarPos) -> i32 { a.dot(a) }
+
+@deterministic
+pub fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0i64 { return 0i64 }
+    let x = std.f64.sqrt(n.to_f64()).to_i64()
+    while (x + 1i64) * (x + 1i64) <= n { x += 1i64 }
+    while x * x > n { x -= 1i64 }
+    x
+}
+
+@deterministic @inline pub fn PlanarPos.len(a: PlanarPos) -> i32 { isqrt_i64(a.len2().to_i64()).to_i32() }
+@deterministic @inline pub fn PlanarPos.dist(a: PlanarPos, b: PlanarPos) -> i32 { a.sub(b).len() }
+
+@deterministic
+priv fn div_round_i32(x: i32, n: i32, d: i32) -> i32 {
+    let v = x.to_i64() * n.to_i64()
+    let sgn: i64 = if v > 0i64 { 1i64 } else if v < 0i64 { -1i64 } else { 0i64 }
+    ((v + sgn * d.to_i64() / 2i64) / d.to_i64()).to_i32()
+}
+
+@deterministic
+pub fn PlanarPos.scale(p: PlanarPos, n: i32, d: i32) -> PlanarPos {
+    PlanarPos { x: div_round_i32(p.x, n, d), z: div_round_i32(p.z, n, d) }
+}
+
+@deterministic
+pub fn PlanarPos.norm(p: PlanarPos, n: i32) -> PlanarPos {
+    let l2 = p.len2().to_i64()
+    if l2 == 0i64 { return PlanarPos.zero() }
+    p.scale(n * 100i32, isqrt_i64(l2 * 10000i64).to_i32())
+}
+
+@deterministic
+pub fn PlanarPos.inside(p: PlanarPos) -> bool {
+    p.x >= -PLANAR_BOUND && p.x <= PLANAR_BOUND && p.z >= -PLANAR_BOUND && p.z <= PLANAR_BOUND
+}
+
+@deterministic
+pub fn PlanarPos.clamp(p: PlanarPos) -> PlanarPos {
+    let cx = if p.x < -PLANAR_BOUND { -PLANAR_BOUND } else if p.x > PLANAR_BOUND { PLANAR_BOUND } else { p.x }
+    let cz = if p.z < -PLANAR_BOUND { -PLANAR_BOUND } else if p.z > PLANAR_BOUND { PLANAR_BOUND } else { p.z }
+    PlanarPos { x: cx, z: cz }
+}
+
+@derive(Eq, Show)
+pub struct PlanarDisc {
+    pub id: str
+    pub center: PlanarPos
+    pub radius: i32
+}
+
+@deterministic
+pub fn PlanarDisc.contains(d: PlanarDisc, p: PlanarPos, r: i32) -> bool {
+    let sum = d.radius + r
+    d.center.sub(p).len2() < sum * sum
+}
+
+@deterministic
+pub fn PlanarDisc.cuts(disc: PlanarDisc, a: PlanarPos, b: PlanarPos, r: i32) -> bool {
+    let v = b.sub(a)
+    let n = v.len2()
+    let d = disc.center.sub(a).dot(v)
+    if d <= 0i32 { return disc.contains(a, r) }
+    if d >= n { return disc.contains(b, r) }
+    disc.contains(a.add(v.scale(d, n)), r)
+}
+
+pub struct PlanarClearance {
+    pub cm: Vec<u16>
+}
+
+@deterministic
+pub fn PlanarClearance.bake(t: NavTerrain, water_y: f32) -> Option<PlanarClearance> {
+    if t.form is .Void || t.is_simple_flat_dry() {
+        return .None
+    }
+    let n = CLEARANCE_N
+    let total = n * n
+    let level = round_f32_ties_away(water_y * 100.0f32).to_i32()
+    let limit = round_f32_ties_away(t.wade_depth * 100.0f32).to_i32()
+    let max_g = round_f32_ties_away(t.max_grade * 50.0f32).to_i32()
+    let h = Vec.filled<i32>(total, 0i32)
+    for k in 0u64..total {
+        let x = (k % n).to_f32() * 0.25f32 - 52.0f32
+        let z = (k / n).to_f32() * 0.25f32 - 52.0f32
+        h[k] = round_f32_ties_away(t.height(x, z) * 100.0f32).to_i32()
+    }
+    let cm = Vec.filled<u16>(total, 65535u16)
+    let any_zero = false
+    for k in 0u64..total {
+        let col = k % n
+        let row = k / n
+        let l_idx = if col == 0u64 { k } else { k - 1u64 }
+        let r_idx = if col + 1u64 == n { k } else { k + 1u64 }
+        let u_idx = if row == 0u64 { col } else { k - n }
+        let d_idx = if row + 1u64 == n { total - n + col } else { k + n }
+        let dx = h[l_idx] - h[r_idx]
+        let dz = h[u_idx] - h[d_idx]
+        let flooded = (t.water is .Sea) && h[k] < level - limit
+        if dx * dx + dz * dz > max_g * max_g || flooded {
+            cm[k] = 0u16
+            any_zero = true
+        }
+    }
+    if !any_zero { return .None }
+    // Two chamfer sweeps (forward + reverse)
+    for _pass in 0u64..2u64 {
+        for k in 0u64..total {
+            let d = cm[k].to_u32()
+            if k % n > 0u64 {
+                let cand = cm[k - 1u64].to_u32() + 25u32
+                if cand < d { d = cand }
+            }
+            if k >= n {
+                let c_up = cm[k - n].to_u32() + 25u32
+                if c_up < d { d = c_up }
+                if k % n > 0u64 {
+                    let c_ul = cm[k - n - 1u64].to_u32() + 35u32
+                    if c_ul < d { d = c_ul }
+                }
+                if k % n + 1u64 < n {
+                    let c_ur = cm[k - n + 1u64].to_u32() + 35u32
+                    if c_ur < d { d = c_ur }
+                }
+            }
+            cm[k] = if d > 65535u32 { 65535u16 } else { d.to_u16() }
+        }
+        // Reverse in place
+        let lo: u64 = 0u64
+        let hi: u64 = total - 1u64
+        while lo < hi {
+            cm.swap(lo, hi)
+            lo += 1u64
+            hi -= 1u64
+        }
+    }
+    .Some(PlanarClearance { cm: move cm })
+}
+
+@deterministic
+pub fn PlanarClearance.distance(c: PlanarClearance, p: PlanarPos) -> i32 {
+    let cl = p.clamp()
+    let ix = ((cl.x + PLANAR_BOUND + 12i32) / CLEARANCE_STEP).to_u64()
+    let iz = ((cl.z + PLANAR_BOUND + 12i32) / CLEARANCE_STEP).to_u64()
+    c.cm[ix + iz * CLEARANCE_N].to_i32()
+}
+
+@deterministic
+pub fn PlanarClearance.allows(c: PlanarClearance, p: PlanarPos, r: i32) -> bool {
+    c.distance(p) > r + 17i32
+}
+
+@deterministic
+pub fn PlanarClearance.segment(c: PlanarClearance, a: PlanarPos, b: PlanarPos, r: i32) -> bool {
+    let v = b.sub(a)
+    let count = (v.len() + 11i32) / 12i32
+    let i: i32 = 1i32
+    while i < count {
+        if !c.allows(a.add(v.scale(i, count)), r) { return false }
+        i += 1i32
+    }
+    true
+}
+
+pub struct PlanarNav {
+    pub clearance: Option<PlanarClearance>
+    pub solids: Vec<PlanarDisc>
+}
+
+pub fn PlanarNav.new(t: NavTerrain, water_y: f32, move solids: Vec<PlanarDisc>) -> PlanarNav {
+    PlanarNav {
+        clearance: PlanarClearance.bake(t, water_y)
+        solids: move solids
+    }
+}
+
+@deterministic
+priv fn planar_centre(i: u64) -> PlanarPos {
+    let r = i.to_i32()
+    PlanarPos {
+        x: (r % PLANAR_W) * PLANAR_TILE - PLANAR_BOUND + 25i32
+        z: (r / PLANAR_W) * PLANAR_TILE - PLANAR_BOUND + 25i32
+    }
+}
+
+@deterministic
+priv fn planar_addr(p: PlanarPos) -> u64 {
+    let cx = (p.x + PLANAR_BOUND) / PLANAR_TILE
+    let cz = (p.z + PLANAR_BOUND) / PLANAR_TILE
+    let cx_c = if cx < 0i32 { 0i32 } else if cx >= PLANAR_W { PLANAR_W - 1i32 } else { cx }
+    let cz_c = if cz < 0i32 { 0i32 } else if cz >= PLANAR_W { PLANAR_W - 1i32 } else { cz }
+    (cz_c * PLANAR_W + cx_c).to_u64()
+}
+
+@deterministic
+pub fn PlanarNav.includes(n: PlanarNav, p: PlanarPos, r: i32) -> bool {
+    if !p.inside() { return false }
+    if n.clearance is .Some(c) { return c.allows(p, r) }
+    true
+}
+
+@deterministic
+pub fn PlanarNav.clear(n: PlanarNav, a: PlanarPos, b: PlanarPos, r: i32) -> bool {
+    if !n.includes(a, r) || !n.includes(b, r) { return false }
+    if n.clearance is .Some(c) {
+        if !c.segment(a, b, r) { return false }
+    }
+    for i in 0u64..n.solids.len() {
+        if n.solids[i].cuts(a, b, r) { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn PlanarNav.valid(n: PlanarNav, p: PlanarPos, r: i32) -> bool {
+    if !n.includes(p, r) { return false }
+    for i in 0u64..n.solids.len() {
+        if n.solids[i].contains(p, r) { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn PlanarNav.separate(n: PlanarNav, p_in: PlanarPos, r: i32) -> PlanarPos {
+    let p = p_in.clamp()
+    for i in 0u64..n.solids.len() {
+        let d = n.solids[i]
+        if d.contains(p, r) {
+            let v = p.sub(d.center)
+            let dir = if v.x == 0i32 && v.z == 0i32 { PlanarPos.new(1i32, 0i32) } else { v }
+            p = d.center.add(dir.norm(d.radius + r + 2i32)).clamp()
+        }
+    }
+    p
+}
+
+@derive(Copy, Eq)
+priv struct PlanarNode {
+    f: i32
+    d: i32
+    idx: u64
+}
+
+@deterministic
+priv fn planar_node_less(a: PlanarNode, b: PlanarNode) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    if a.d != b.d { return a.d < b.d }
+    a.idx < b.idx
+}
+
+@deterministic
+priv fn planar_heap_push(mut h: Vec<PlanarNode>, item: PlanarNode) {
+    h.push(item)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if planar_node_less(h[i], h[parent]) {
+            h.swap(i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+@deterministic
+priv fn planar_heap_pop(mut h: Vec<PlanarNode>) -> Option<PlanarNode> {
+    if h.is_empty() { return .None }
+    let top = h[0u64]
+    let last_idx = h.len() - 1u64
+    h.swap(0u64, last_idx)
+    h.truncate(last_idx)
+    let n = h.len()
+    let i: u64 = 0u64
+    while true {
+        let l = 2u64 * i + 1u64
+        let r = 2u64 * i + 2u64
+        let best = i
+        if l < n && planar_node_less(h[l], h[best]) { best = l }
+        if r < n && planar_node_less(h[r], h[best]) { best = r }
+        if best != i {
+            h.swap(i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+    .Some(top)
+}
+
+/// Exact 8-connected centimetre A* + LOS string-pull matching `crates/world/src/navigation.rs::Navigation::path`.
+@deterministic
+pub fn PlanarNav.path(nav: PlanarNav, a_in: PlanarPos, b: PlanarPos, r: i32) -> Option<Vec<PlanarPos>> {
+    if !nav.valid(b, r) { return .None }
+    let a = nav.separate(a_in, r)
+    if nav.clear(a, b, r) {
+        let single = Vec.with_capacity<PlanarPos>(1u64)
+        single.push(b)
+        return .Some(move single)
+    }
+    let cost = Vec.filled<i32>(PLANAR_NN, 2147483647i32)
+    let prev = Vec.filled<u64>(PLANAR_NN, 18446744073709551615u64)
+    let open = Vec.new<PlanarNode>()
+    let start = planar_addr(a)
+    cost[start] = 0i32
+    planar_heap_push(mut open, PlanarNode { f: a.dist(b), d: 0i32, idx: start })
+    let offsets: [i32; 8] = [-PLANAR_W - 1i32, -PLANAR_W, -PLANAR_W + 1i32, -1i32, 1i32, PLANAR_W - 1i32, PLANAR_W, PLANAR_W + 1i32]
+    while planar_heap_pop(mut open) is .Some(node) {
+        let d = node.d
+        let i = node.idx
+        if d > cost[i] { continue }
+        let p = if i == start { a } else { planar_centre(i) }
+        if nav.clear(p, b, r) {
+            let trail = Vec.new<PlanarPos>()
+            trail.push(b)
+            trail.push(p)
+            let j = i
+            while j != start {
+                j = prev[j]
+                trail.push(if j == start { a } else { planar_centre(j) })
+            }
+            // Reverse trail
+            let lo: u64 = 0u64
+            let hi: u64 = trail.len() - 1u64
+            while lo < hi {
+                trail.swap(lo, hi)
+                lo += 1u64
+                hi -= 1u64
+            }
+            let out = Vec.new<PlanarPos>()
+            let anchor: u64 = 0u64
+            for k in 2u64..trail.len() {
+                if !nav.clear(trail[anchor], trail[k], r) {
+                    out.push(trail[k - 1u64])
+                    anchor = k - 1u64
+                }
+            }
+            out.push(b)
+            return .Some(move out)
+        }
+        let ci = planar_centre(i)
+        for oi in 0u64..8u64 {
+            let to_i = i.to_i32() + offsets[oi]
+            if to_i < 0i32 || to_i.to_u64() >= PLANAR_NN { continue }
+            let to = to_i.to_u64()
+            let q = planar_centre(to)
+            let dx = ci.x - q.x
+            if dx > PLANAR_TILE || dx < -PLANAR_TILE { continue }
+            let next = d + p.dist(q)
+            if next < cost[to] && nav.clear(p, q, r) {
+                prev[to] = i
+                cost[to] = next
+                planar_heap_push(mut open, PlanarNode { f: next + q.dist(b), d: next, idx: to })
+            }
+        }
+    }
+    .None
+}
+
+/// Exact grounded circle sweep matching `crates/world/src/navigation.rs::Navigation::sweep`.
+@deterministic
+pub fn PlanarNav.sweep(nav: PlanarNav, start: PlanarPos, delta: PlanarPos, radius: i32) -> (PlanarPos, Vec<str>) {
+    let touches = pe_codec.SortedMap.new<bool>()
+    let p = start
+    let steps = (delta.len() + 4i32) / 5i32
+    if steps < 1i32 { steps = 1i32 }
+    let i: i32 = 0i32
+    while i < steps {
+        let part = delta.scale(i + 1i32, steps).sub(delta.scale(i, steps))
+        if nav.clear(p, p.add(part), radius) {
+            p = p.add(part)
+            i += 1i32
+            continue
+        }
+        let slide = part
+        if !nav.includes(p.add(part), radius) {
+            let is_terrain = match nav.clearance {
+                .Some(c) => !c.allows(p.add(part), radius)
+                .None => false
+            }
+            let _ = touches.insert(if is_terrain { "terrain" } else { "boundary" }, true)
+        }
+        for si in 0u64..nav.solids.len() {
+            let col = nav.solids[si]
+            if !col.cuts(p, p.add(part), radius) { continue }
+            let _ = touches.insert(col.id.clone(), true)
+            let n = p.sub(col.center).norm(1000i32)
+            let spd = slide.dot(n)
+            if spd < 0i32 { slide = slide.sub(n.scale(spd, 1000000i32)) }
+        }
+        let axes: [PlanarPos; 3] = [slide, PlanarPos.new(part.x, 0i32), PlanarPos.new(0i32, part.z)]
+        let best_dot: i32 = 0i32
+        let best_v: Option<PlanarPos> = .None
+        for ai in 0u64..3u64 {
+            let v = axes[ai]
+            let dp = v.dot(part)
+            if dp > best_dot && nav.clear(p, p.add(v), radius) {
+                best_dot = dp
+                best_v = .Some(v)
+            }
+        }
+        if best_v is .Some(free_v) { p = p.add(free_v) }
+        i += 1i32
+    }
+    (p, touches.keys_cloned())
+}

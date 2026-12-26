@@ -1,0 +1,633 @@
+/// Room lobby, join-code verification, dynamic seat claiming, read-only spectators,
+/// unattended dedicated watch policy, host-paced 60 Hz clock, zero-trust room relay
+/// router, and transactional local game services.
+/// Ports `plugins/network/src/{lobby,pace,relay,standby,services/*}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_network
+
+// ============================================================================
+// 1. Lobby, Join Codes, Spectators & Unattended Dedicated Policy (`lobby.rs`)
+// ============================================================================
+
+pub const DEFAULT_MAX_SPECTATORS: u64 = 8u64
+pub const MAX_SPECTATORS_CAP: u64     = 1024u64
+pub const CODE_ALPHABET: str          = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+pub const MAX_BAD_CODES_WINDOW: u64   = 60u64
+
+@derive(Copy, Eq, Show)
+pub struct DedicatedPolicy {
+    pub interval_ticks: u32
+    pub empty_seconds: u32
+    pub linger_seconds: u32
+}
+
+@derive(Eq, Show)
+pub enum UnattendedAction {
+    Wait
+    Play { ticks: u32 }
+    Close { reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StandingState {
+    pub started: bool
+    pub over: bool
+    pub clock_failed: bool
+    pub clock_finished: bool
+    pub remaining_ticks: u32
+    pub online_players: u64
+    pub lifetime_secs: u64
+}
+
+/// Deterministic virtual-clock watcher for unattended dedicated rooms (`lobby.rs::Watch`).
+@derive(Copy, Eq, Show)
+pub struct DedicatedWatch {
+    pub over_since_sec: Option<u64>
+    pub empty_since_sec: Option<u64>
+}
+
+pub fn DedicatedWatch.new() -> DedicatedWatch {
+    DedicatedWatch { over_since_sec: .None, empty_since_sec: .None }
+}
+
+@deterministic
+pub fn DedicatedWatch.next(mut w: DedicatedWatch, policy: DedicatedPolicy, at: StandingState, now_sec: u64) -> UnattendedAction {
+    if at.over || at.clock_failed {
+        let since = match w.over_since_sec {
+            .Some(s) => s
+            .None => { w.over_since_sec = .Some(now_sec); now_sec }
+        }
+        if now_sec >= since && (now_sec - since) >= policy.linger_seconds.to_u64() {
+            return .Close { reason: if at.clock_failed { "stopped" } else { "ended" } }
+        }
+        return .Wait
+    }
+    if !at.started { return .Wait }
+    if at.online_players == 0u64 {
+        let since = match w.empty_since_sec {
+            .Some(s) => s
+            .None => { w.empty_since_sec = .Some(now_sec); now_sec }
+        }
+        if now_sec >= since && (now_sec - since) >= policy.empty_seconds.to_u64() {
+            return .Close { reason: "empty" }
+        }
+    } else {
+        w.empty_since_sec = .None
+    }
+    if !at.clock_finished { return .Wait }
+    let avail_secs = if at.lifetime_secs > 3u64 { at.lifetime_secs - 3u64 } else { 0u64 }
+    let affordable64 = avail_secs * SIM_HZ.to_u64()
+    let affordable = if affordable64 > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { affordable64.to_u32() }
+    let ticks = u32_min(u32_min(policy.interval_ticks, at.remaining_ticks), affordable)
+    if ticks == 0u32 { .Wait } else { .Play { ticks } }
+}
+
+/// Deterministic join code generator from a seed (`XXXX-XXXX` Crockford-safe alphabet).
+@deterministic
+pub fn generate_join_code_seeded(seed: u32) -> str {
+    let alpha: [u8] = CODE_ALPHABET
+    let out = Vec.with_capacity<u8>(9u64)
+    let st = seed
+    for idx in 0u64..8u64 {
+        if idx == 4u64 { out.push(45u8) } // '-'
+        st = mix_u32(u32_wrap_add(st, 0x9e3779b9u32))
+        out.push(alpha[(st % 32u32).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn validate_join_code(raw: str) -> str fails { NetworkError } {
+    let t = raw.trim()
+    let b: [u8] = t
+    if b.len() < 4u64 || b.len() > 32u64 {
+        fail net_err("joinCode must be 4 to 32 ASCII letters, digits or hyphens")
+    }
+    let has_alnum: bool = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if alnum { has_alnum = true }
+        if !(alnum || c == 45u8) {
+            fail net_err("joinCode must be 4 to 32 ASCII letters, digits or hyphens")
+        }
+    }
+    if !has_alnum { fail net_err("joinCode must contain an alphanumeric character") }
+    ascii_upper(t)
+}
+
+priv fn normalize_code_bytes(raw: str) -> Vec<u8> {
+    let b: [u8] = raw
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 45u8 || c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 { continue }
+        if c >= 97u8 && c <= 122u8 { out.push(c - 32u8) } else { out.push(c) }
+    }
+    out
+}
+
+pub struct SpectatorSlot {
+    pub id: str
+    pub name: str
+    pub key: str
+    pub synced_tick: u32
+    pub last_seen_sec: u64
+}
+
+pub struct StandbySuccessor {
+    pub url: str
+    pub ws_url: str
+    pub last_seen_sec: u64
+}
+
+pub struct Lobby {
+    pub enabled: bool
+    pub join_code: Option<str>
+    pub max_spectators: u64
+    pub min_ready: u64
+    pub auto_started: bool
+    pub revision: u64
+    pub ready: pe_codec.SortedMap<bool>
+    pub names: pe_codec.SortedMap<str>
+    pub spectators: Vec<SpectatorSlot>
+    pub next_spec: u32
+    priv bad_code_times: Vec<u64>
+    pub successor: Option<StandbySuccessor>
+}
+
+pub fn Lobby.new(enabled: bool, join_code: Option<str>, max_spectators: u64, min_ready: u64) -> Lobby {
+    Lobby {
+        enabled
+        join_code: match join_code { .Some(s) => .Some(s.clone()), .None => .None }
+        max_spectators: u64_min(max_spectators, MAX_SPECTATORS_CAP)
+        min_ready: u64_max(min_ready, 1u64)
+        auto_started: false
+        revision: 1u64
+        ready: pe_codec.SortedMap.new<bool>()
+        names: pe_codec.SortedMap.new<str>()
+        spectators: Vec.new<SpectatorSlot>()
+        next_spec: 1u32
+        bad_code_times: Vec.new<u64>()
+        successor: .None
+    }
+}
+
+pub fn Lobby.verify_code(mut l: Lobby, candidate: Option<str>, now_sec: u64) fails { NetworkError } {
+    // Prune bad attempts outside the 60s sliding window.
+    let kept = Vec.with_capacity<u64>(l.bad_code_times.len())
+    for i in 0u64..l.bad_code_times.len() {
+        if now_sec >= l.bad_code_times[i] && (now_sec - l.bad_code_times[i]) < 60u64 {
+            kept.push(l.bad_code_times[i])
+        }
+    }
+    l.bad_code_times = move kept
+    if l.bad_code_times.len() >= MAX_BAD_CODES_WINDOW {
+        fail net_fault("rate_limited", "Too many invalid join code attempts")
+    }
+    let .Some(expected) = l.join_code else { fail net_fault("no_join_code", "Room does not accept join codes") }
+    let .Some(given) = candidate else {
+        l.bad_code_times.push(now_sec)
+        fail net_fault("forbidden", "Enter the room join code")
+    }
+    let exp_n = normalize_code_bytes(expected)
+    let giv_n = normalize_code_bytes(given)
+    if !ct_eq(exp_n.view_of(), giv_n.view_of()) {
+        l.bad_code_times.push(now_sec)
+        fail net_fault("forbidden", "Invalid room join code")
+    }
+}
+
+pub fn Lobby.set_ready(mut l: Lobby, client: str, is_ready: bool) -> bool {
+    let _ = l.ready.insert(client.clone(), is_ready)
+    l.revision += 1u64
+    let ready_count: u64 = 0u64
+    for i in 0u64..l.ready.len() {
+        if l.ready.val_at_view(i) == .Some(true) { ready_count += 1u64 }
+    }
+    if ready_count >= l.min_ready && !l.auto_started {
+        l.auto_started = true
+        return true
+    }
+    false
+}
+
+pub fn Lobby.add_spectator(mut l: Lobby, name: str, key: str, now_sec: u64) -> str fails { NetworkError } {
+    if l.spectators.len() >= l.max_spectators {
+        fail net_fault("spectators_full", "Spectator capacity reached")
+    }
+    let id = "spec-${l.next_spec}"
+    l.next_spec += 1u32
+    l.spectators.push(SpectatorSlot {
+        id: id.clone()
+        name: name.clone()
+        key: key.clone()
+        synced_tick: 0u32
+        last_seen_sec: now_sec
+    })
+    l.revision += 1u64
+    id
+}
+
+pub fn Lobby.set_successor(mut l: Lobby, url: str, ws_url: str, now_sec: u64) {
+    l.successor = .Some(StandbySuccessor { url: url.clone(), ws_url: ws_url.clone(), last_seen_sec: now_sec })
+    l.revision += 1u64
+}
+
+// ============================================================================
+// 2. Host-Paced 60 Hz Clock State Machine (`pace.rs`)
+// ============================================================================
+
+pub const PACE_QUANTUM: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+pub enum ClockState {
+    Idle
+    Queued
+    Running
+    Paused
+    Finished
+    Expired
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct PacerClock {
+    pub id: str
+    pub listener: str
+    pub start_tick: u32
+    pub target_tick: u32
+    pub tick: u32
+    pub state: ClockState
+    pub expires_at_sec: u64
+    pub max_lag_ticks: u32
+}
+
+pub fn PacerClock.idle() -> PacerClock {
+    PacerClock {
+        id: ""
+        listener: ""
+        start_tick: 0u32
+        target_tick: 0u32
+        tick: 0u32
+        state: .Idle
+        expires_at_sec: 0u64
+        max_lag_ticks: 0u32
+    }
+}
+
+pub fn PacerClock.is_active(c: PacerClock) -> bool {
+    c.state == .Queued || c.state == .Running
+}
+
+pub fn PacerClock.play(
+    mut c: PacerClock,
+    clock_id: str,
+    listener: str,
+    current_tick: u32,
+    ticks: u32,
+    limit: u32,
+    now_sec: u64,
+    listener_expires_sec: u64,
+) fails { NetworkError } {
+    if ticks < 1u32 || ticks > 3600u32 { fail net_err("play for 1 to 3600 fixed simulation ticks") }
+    if c.is_active() { fail net_err("pause the current clock first") }
+    let target = current_tick + ticks
+    if target > limit { fail net_err("paced interval exceeds the remaining game") }
+    let min_secs = ((ticks + SIM_HZ - 1u32) / SIM_HZ).to_u64() + 2u64
+    if listener_expires_sec < now_sec + min_secs {
+        fail net_err("listener expires too early for the requested interval")
+    }
+    c.id = clock_id.clone()
+    c.listener = listener.clone()
+    c.start_tick = current_tick
+    c.target_tick = target
+    c.tick = current_tick
+    c.state = .Queued
+    c.expires_at_sec = listener_expires_sec
+    c.max_lag_ticks = 0u32
+}
+
+pub fn PacerClock.pause(mut c: PacerClock, expected_id: Option<str>) fails { NetworkError } {
+    if !c.is_active() { return }
+    if expected_id is .Some(eid) && eid != c.id { fail net_err("stale clock") }
+    c.state = .Paused
+}
+
+/// Computes the next quantum batch `(ticks_to_advance, settle)` for elapsed nanoseconds.
+@deterministic
+pub fn PacerClock.poll_batch(mut c: PacerClock, elapsed_ns: u64, now_sec: u64) -> Option<(u32, bool)> {
+    if !c.is_active() { return .None }
+    if now_sec >= c.expires_at_sec {
+        c.state = .Expired
+        return .None
+    }
+    let ideal_delta = ((elapsed_ns * SIM_HZ.to_u64()) / 1_000_000_000u64).to_u32()
+    let ideal = c.start_tick + ideal_delta
+    let until = if c.target_tick > c.tick { c.target_tick - c.tick } else { 0u32 }
+    if until == 0u32 {
+        c.state = .Finished
+        return .None
+    }
+    let due = if ideal > c.tick { ideal - c.tick } else { 0u32 }
+    let threshold = u32_min(PACE_QUANTUM, until)
+    if due < threshold { return .None }
+    let count = if due >= until && until <= PACE_QUANTUM * 2u32 {
+        until
+    } else {
+        u32_min(due / PACE_QUANTUM, 2u32) * PACE_QUANTUM
+    }
+    let lag = if due > PACE_QUANTUM { due - PACE_QUANTUM } else { 0u32 }
+    if lag > c.max_lag_ticks { c.max_lag_ticks = lag }
+    c.tick += count
+    let finished = c.tick >= c.target_tick
+    c.state = if finished { ClockState.Finished } else { ClockState.Running }
+    .Some((count, finished))
+}
+
+// ============================================================================
+// 3. Zero-Trust Room Relay Router (`relay.rs`)
+// ============================================================================
+
+pub struct RelayFrame {
+    pub peer_id: u32
+    pub is_binary: bool
+    pub payload: Vec<u8>
+}
+
+pub struct RelayRoomEntry {
+    pub room_id: str
+    pub expires_at_sec: u64
+    pub lobby: bool
+    pub spectators: bool
+    pub next_peer_id: u32
+    pub peer_ids: Vec<u32>
+    pub to_host: Vec<RelayFrame>
+    pub to_peers: Vec<RelayFrame>
+}
+
+pub struct RelayRouter {
+    pub token: Option<str>
+    pub max_rooms: u64
+    pub max_peers_per_room: u64
+    pub rooms: Vec<RelayRoomEntry>
+    pub forwarded_frames: u64
+    pub forwarded_bytes: u64
+}
+
+pub fn RelayRouter.new(token: Option<str>, max_rooms: u64) -> RelayRouter {
+    RelayRouter {
+        token: match token { .Some(s) => .Some(s.clone()), .None => .None }
+        max_rooms
+        max_peers_per_room: MAX_SEATS
+        rooms: Vec.new<RelayRoomEntry>()
+        forwarded_frames: 0u64
+        forwarded_bytes: 0u64
+    }
+}
+
+pub fn RelayRouter.verify_token(r: RelayRouter, candidate: Option<str>) -> bool {
+    let .Some(exp) = r.token else { return true }
+    let .Some(got) = candidate else { return false }
+    let eb: [u8] = exp
+    let gb: [u8] = got
+    ct_eq(eb, gb)
+}
+
+pub fn RelayRouter.open_room(
+    mut r: RelayRouter,
+    room_id: str,
+    expires_at_sec: u64,
+    lobby: bool,
+    spectators: bool,
+    auth_token: Option<str>,
+) fails { NetworkError } {
+    if !r.verify_token(auth_token) { fail net_fault("unauthorized", "invalid relay token") }
+    if r.rooms.len() >= r.max_rooms { fail net_fault("relay_full", "relay room limit reached") }
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id { fail net_err("duplicate relay room ID") }
+    }
+    r.rooms.push(RelayRoomEntry {
+        room_id: room_id.clone()
+        expires_at_sec
+        lobby
+        spectators
+        next_peer_id: 1u32
+        peer_ids: Vec.new<u32>()
+        to_host: Vec.new<RelayFrame>()
+        to_peers: Vec.new<RelayFrame>()
+    })
+}
+
+pub fn RelayRouter.attach_peer(mut r: RelayRouter, room_id: str, now_sec: u64) -> u32 fails { NetworkError } {
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id {
+            if r.rooms[i].expires_at_sec <= now_sec { fail net_fault("expired", "relay room expired") }
+            if r.rooms[i].peer_ids.len() >= r.max_peers_per_room { fail net_fault("room_full", "relay room peer limit") }
+            let pid = r.rooms[i].next_peer_id
+            r.rooms[i].next_peer_id += 1u32
+            r.rooms[i].peer_ids.push(pid)
+            return pid
+        }
+    }
+    fail net_fault("not_found", "unknown relay room")
+}
+
+pub fn RelayRouter.forward_peer_to_host(mut r: RelayRouter, room_id: str, peer_id: u32, is_binary: bool, data: [u8]) fails { NetworkError } {
+    if data.len() > 65536u64 { fail net_err("peer frame exceeds 64 KiB limit") }
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id {
+            let copy = Vec.with_capacity<u8>(data.len())
+            push_bytes(mut copy, data)
+            r.rooms[i].to_host.push(RelayFrame { peer_id, is_binary, payload: move copy })
+            r.forwarded_frames += 1u64
+            r.forwarded_bytes += data.len()
+            return
+        }
+    }
+    fail net_fault("not_found", "unknown relay room")
+}
+
+pub fn RelayRouter.forward_host_to_peer(mut r: RelayRouter, room_id: str, peer_id: u32, is_binary: bool, data: [u8]) fails { NetworkError } {
+    for i in 0u64..r.rooms.len() {
+        if r.rooms[i].room_id == room_id {
+            let copy = Vec.with_capacity<u8>(data.len())
+            push_bytes(mut copy, data)
+            r.rooms[i].to_peers.push(RelayFrame { peer_id, is_binary, payload: move copy })
+            r.forwarded_frames += 1u64
+            r.forwarded_bytes += data.len()
+            return
+        }
+    }
+    fail net_fault("not_found", "unknown relay room")
+}
+
+// ============================================================================
+// 4. Transactional Local Game Services (`services/mod.rs` + `services/local.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ConflictChoice {
+    Current
+    Incoming
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServiceOpStatus {
+    Pending
+    Committed
+    Conflict
+    Cancelled
+}
+
+pub struct ServiceSaveSlot {
+    pub version: u32
+    pub device: str
+    pub data_json: str
+}
+
+pub struct ServiceConflict {
+    pub id: str
+    pub profile: str
+    pub slot: str
+    pub current_version: u32
+    pub current_json: str
+    pub incoming_device: str
+    pub incoming_json: str
+    pub resolved: bool
+}
+
+pub struct ServiceQueuedOp {
+    pub operation_id: str
+    pub kind: str
+    pub status: ServiceOpStatus
+    pub profile: str
+    pub key: str
+    pub value: str
+    pub num_arg: i64
+    pub base_version: u32
+    pub choice: ConflictChoice
+}
+
+/// Pure-Blood transactional local game service store (identities, lobbies, leaderboards,
+/// versioned cloud saves with conflict detection & explicit resolution).
+pub struct LocalGameServices {
+    pub identities: pe_codec.SortedMap<str>
+    pub scores: pe_codec.SortedMap<i64>
+    pub saves: pe_codec.SortedMap<ServiceSaveSlot>
+    pub conflicts: Vec<ServiceConflict>
+    pub operations: Vec<ServiceQueuedOp>
+}
+
+pub fn LocalGameServices.new() -> LocalGameServices {
+    LocalGameServices {
+        identities: pe_codec.SortedMap.new<str>()
+        scores: pe_codec.SortedMap.new<i64>()
+        saves: pe_codec.SortedMap.new<ServiceSaveSlot>()
+        conflicts: Vec.new<ServiceConflict>()
+        operations: Vec.new<ServiceQueuedOp>()
+    }
+}
+
+pub fn LocalGameServices.enqueue(mut s: LocalGameServices, move op: ServiceQueuedOp) fails { NetworkError } {
+    if !valid_id(op.operation_id) { fail net_err("invalid operation ID") }
+    for i in 0u64..s.operations.len() {
+        if s.operations[i].operation_id == op.operation_id {
+            fail net_err("duplicate service operation ID")
+        }
+    }
+    s.operations.push(move op)
+}
+
+pub fn LocalGameServices.cancel(mut s: LocalGameServices, op_id: str) fails { NetworkError } {
+    for i in 0u64..s.operations.len() {
+        if s.operations[i].operation_id == op_id {
+            if s.operations[i].status != .Pending {
+                fail net_err("committed or resolved operation cannot be cancelled")
+            }
+            s.operations[i].status = .Cancelled
+            return
+        }
+    }
+    fail net_err("unknown operation ID")
+}
+
+/// Applies one queued operation transactionally, returning `Committed` or `Conflict`.
+pub fn LocalGameServices.flush(mut s: LocalGameServices, op_id: str) -> ServiceOpStatus fails { NetworkError } {
+    let idx_opt: Option<u64> = .None
+    for i in 0u64..s.operations.len() {
+        if s.operations[i].operation_id == op_id { idx_opt = .Some(i); break }
+    }
+    let .Some(idx) = idx_opt else { fail net_err("unknown operation ID") }
+    let op = s.operations[idx]
+    if op.status != .Pending { return op.status }
+
+    if op.kind == "identity" {
+        if op.value.trim().is_empty() || op.value.len() > 96u64 { fail net_err("choose display name 1-96 bytes") }
+        let _ = s.identities.insert(op.profile.clone(), op.value.clone())
+        s.operations[idx].status = .Committed
+        return .Committed
+    } else if op.kind == "score" {
+        let board_key = "${op.key}:${op.profile}"
+        let prev: i64 = match s.scores.get_view(board_key) { .Some(v) => v.to_owned(), .None => -9007199254740991i64 }
+        if op.num_arg > prev {
+            let _ = s.scores.insert(move board_key, op.num_arg)
+        }
+        s.operations[idx].status = .Committed
+        return .Committed
+    } else if op.kind == "save" {
+        let save_key = "${op.profile}:${op.key}"
+        let existing = s.saves.get_view(save_key)
+        match existing {
+            .Some(cur) => {
+                if cur.version != op.base_version {
+                    s.conflicts.push(ServiceConflict {
+                        id: op.operation_id.clone()
+                        profile: op.profile.clone()
+                        slot: op.key.clone()
+                        current_version: cur.version
+                        current_json: cur.data_json.clone()
+                        incoming_device: "device"
+                        incoming_json: op.value.clone()
+                        resolved: false
+                    })
+                    s.operations[idx].status = .Conflict
+                    return .Conflict
+                }
+                let _ = s.saves.insert(move save_key, ServiceSaveSlot {
+                    version: cur.version + 1u32
+                    device: "device"
+                    data_json: op.value.clone()
+                })
+            }
+            .None => {
+                if op.base_version != 0u32 { fail net_err("missing base save version") }
+                let _ = s.saves.insert(move save_key, ServiceSaveSlot {
+                    version: 1u32
+                    device: "device"
+                    data_json: op.value.clone()
+                })
+            }
+        }
+        s.operations[idx].status = .Committed
+        return .Committed
+    } else if op.kind == "resolve" {
+        for ci in 0u64..s.conflicts.len() {
+            if s.conflicts[ci].id == op.key && !s.conflicts[ci].resolved {
+                let c = s.conflicts[ci]
+                let save_key = "${c.profile}:${c.slot}"
+                let next_ver = c.current_version + 1u32
+                let next_json = if op.choice == .Incoming { c.incoming_json.clone() } else { c.current_json.clone() }
+                let _ = s.saves.insert(move save_key, ServiceSaveSlot {
+                    version: next_ver
+                    device: "resolved"
+                    data_json: move next_json
+                })
+                s.conflicts[ci].resolved = true
+                s.operations[idx].status = .Committed
+                return .Committed
+            }
+        }
+        fail net_err("unknown or already resolved conflict")
+    }
+    fail net_err("unsupported service change kind")
+}

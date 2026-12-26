@@ -15,6 +15,10 @@ async function mountBuildRoute(page,origin,root,targetBuild,manifestSha256){
   if(sha(bytes)!==manifestSha256)throw Error('Replacement build seal changed')
   const manifest=JSON.parse(bytes)
   if(manifest.build!==targetBuild||manifest.schema!==1)throw Error('Wrong replacement build')
+  // A draft (packages/engine/src/live_draft.blood) has its world, and the rest is in the finished build that it stands on.
+  const base=manifest.base
+  if(base!==undefined&&!/^[0-9a-f]{20}$/.test(base))throw Error('Malformed replacement manifest')
+  const place=name=>base&&name!=='world.json'?path.join(root,'..','..','builds',base,'app-'+base,name):path.join(root,manifest.files[name].path)
   const files={}
   for(const [name,item] of Object.entries(manifest.files)){
     if(!accepted.test(name))continue
@@ -28,7 +32,7 @@ async function mountBuildRoute(page,origin,root,targetBuild,manifestSha256){
     const key=url.startsWith(prefix)?url.slice(prefix.length):''
     if(r.request().method()!=='GET'||!Object.hasOwn(files,key))return r.abort()
     try{
-      const data=await fs.readFile(path.join(root,manifest.files[key].path))
+      const data=await fs.readFile(place(key))
       if(data.byteLength!==files[key].bytes||sha(data)!==files[key].sha256)throw Error('Changed replacement data')
       return await r.fulfill({body:data,contentType:'application/octet-stream',headers:{
         'cache-control':'no-store','cross-origin-resource-policy':'same-origin','cross-origin-embedder-policy':'require-corp'}})
@@ -120,9 +124,31 @@ export function installModelHooks(){
     if(bytes.byteLength!==file.bytes||hash!==file.sha256)throw Error('Replacement checksum mismatch '+name)
     return new Uint8Array(bytes)
   }
-  asset=function(name,module=false,signal){
-    if(active&&!module&&(name.startsWith('materials/')||name.startsWith('scenery/')))return read(active,name,signal)
-    return original(name,module,signal)
+  const readBase=async candidate=>{
+    const names=Object.keys(candidate.files).filter(name=>name.startsWith('scenery/foundation-')).sort()
+    // Each large model has a file named by its contents. The game holds those that did not change.
+    const [first]=scenery?.pages??[],have=new Map()
+    let at=first?.bytes
+    for(const {name,bytes} of first?.parts??[]){have.set('scenery/'+name+'.mesh',base.slice(at,at+bytes));at+=bytes}
+    const files=await Promise.all([read(candidate,'scenery/foundation.mesh'),...names.map(name=>have.get(name)??read(candidate,name))])
+    return names.length?new Uint8Array(await new Blob(files).arrayBuffer()):files[0]
+  }
+  asset=async function(name,module=false,signal){
+    if(!active||module||!name.startsWith('materials/')&&!name.startsWith('scenery/'))return original(name,module,signal)
+    for(;;){
+      const from=active
+      try{return await read(from,name,signal)}catch(e){
+        // The place it came from is closed when a change arrives that keeps this file.
+        if(from===active||signal?.aborted||active.files[name]?.sha256!==from.files[name]?.sha256)throw e
+      }
+    }
+  }
+  /** Whether the game has loaded all of this but the world. Each of its files was checked then. */
+  const loaded=candidate=>{
+    // In another level it has loaded the files of that one.
+    if(typeof levelPrefix!=='undefined'&&levelPrefix)return false
+    const files=active?.files??manifest.files
+    return Object.entries(candidate.files).every(([name,file])=>name==='world.json'||files[name]?.sha256===file.sha256)
   }
   // Pages cached or refused under the old build may share a name with the
   // new build's pages: a slot number can be reused for another material.
@@ -146,7 +172,7 @@ export function installModelHooks(){
     // Load and hash while the old model is still being drawn. The boundary
     // operation below is serialized with reset, seek, quality and draw calls.
     const [meta,foundation,maps]=await Promise.all([
-      read(candidate,'scenery.json'),read(candidate,'scenery/foundation.mesh'),
+      read(candidate,'scenery.json'),readBase(candidate),
       candidate.files['materials/coarse.mat']?read(candidate,'materials/coarse.mat'):null
     ])
     const description=text(meta)
@@ -189,48 +215,55 @@ export function installModelHooks(){
   }
   globalThis.__replaceScene=async function(candidate){
     if(candidate.expectedTick!=null&&candidate.expectedTick!==g.tick())throw Error('Scene replacement tick mismatch. Current tick is '+g.tick())
-    const [worldBytes,metaBytes,foundation,maps,skyBytes]=await Promise.all([
-      read(candidate,'world.json'),
-      read(candidate,'scenery.json'),
-      read(candidate,'scenery/foundation.mesh'),
+    const rest=()=>loaded(candidate)?[scenery,base,coarseMaterials,skyMap]:Promise.all([
+      read(candidate,'scenery.json').then(bytes=>JSON.parse(text(bytes))),
+      readBase(candidate),
       candidate.files['materials/coarse.mat']?read(candidate,'materials/coarse.mat'):null,
       candidate.files['world.sky']?read(candidate,'world.sky'):null,
     ])
+    const before=active
+    let [worldBytes,parts]=await Promise.all([read(candidate,'world.json'),rest()])
     const worldText=text(worldBytes)
-    const description=text(metaBytes)
-    const nextScenery=JSON.parse(description)
     const replace=async()=>{
       if(suspended||!renderer)throw Error('Renderer is not ready')
       if(typeof g.swapScene!=='function'||typeof renderer.replaceScene!=='function')
         throw Error('Rebuild the game with a player that supports live scene replacement')
       const tick=g.tick()
       if(candidate.expectedTick!=null&&candidate.expectedTick!==tick)throw Error('Scene replacement tick mismatch. Current tick is '+tick)
-      const prevWorld=JSON.stringify(source)
+      if(active!==before)parts=await rest()
+      const [nextScenery,foundation,maps,skyBytes]=parts
       const gameAnswer=JSON.parse(g.swapScene(worldText,candidate.fromRevision||'',candidate.sceneRevision||'',candidate.poseMode||'preserve'))
-      let gpuAnswer
+      let gpuAnswer=null,kept=false
       try{
-        gpuAnswer=JSON.parse(await renderer.replaceScene(g,tick,description,foundation,maps??new Uint8Array(),skyBytes??new Uint8Array()))
+        // Objects that moved or were painted need nothing new. All that was loaded stays.
+        if(gameAnswer.rearranged&&loaded(candidate))gpuAnswer=JSON.parse(renderer.rearrangeScene?.(g,tick)??'null')
+        kept=!!gpuAnswer
+        gpuAnswer??=JSON.parse(await renderer.replaceScene(g,tick,JSON.stringify(nextScenery),foundation,maps??new Uint8Array(),skyBytes??new Uint8Array()))
       }catch(gpuErr){
-        try{g.swapScene(prevWorld,candidate.sceneRevision||'',candidate.fromRevision||'','preserve')}catch{}
+        try{g.swapScene(JSON.stringify(source),candidate.sceneRevision||'',candidate.fromRevision||'','preserve')}catch{}
         throw gpuErr
       }
-      ++loadGeneration
-      forgetPages()
+      if(!kept){
+        ++loadGeneration
+        forgetPages()
+      }
       active={...candidate,modelBuild:candidate.sceneBuild,modelRevision:candidate.sceneRevision}
       generations.set(gpuAnswer.modelGeneration,{modelBuild:candidate.sceneBuild,modelRevision:candidate.sceneRevision})
       if(generations.size>32)generations.delete(generations.keys().next().value)
       source=JSON.parse(worldText)
-      scenery=nextScenery
-      base=foundation
-      coarseMaterials=maps
-      if(skyBytes)skyMap=skyBytes
-      complete.length=0
-      held.clear()
-      held.add(0)
-      failed.clear()
-      if(typeof openingModels==='function')await openingModels(loadGeneration)
-      if(typeof queueMaterials==='function')queueMaterials(renderer.residentMaterials?.())
-      mustRefresh=true
+      if(!kept){
+        scenery=nextScenery
+        base=foundation
+        coarseMaterials=maps
+        if(skyBytes)skyMap=skyBytes
+        complete.length=0
+        held.clear()
+        held.add(0)
+        failed.clear()
+        if(typeof openingModels==='function')await openingModels(loadGeneration)
+        if(typeof queueMaterials==='function')queueMaterials(renderer.residentMaterials?.())
+        mustRefresh=true
+      }
       return {
         ...gpuAnswer,
         epoch:gameAnswer.epoch,

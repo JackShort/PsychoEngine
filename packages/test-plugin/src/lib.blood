@@ -1,0 +1,458 @@
+/// Synthetic `TestOcean` + `TestBuoyancy` Tier 1 plugin proving every Phase 1 spine contract:
+/// - `PluginState` deterministic binary snapshot/restore/digest
+/// - `WaterField` cross-domain service + `SimPlugin` lifecycle + `WorldPos` `shift_frame` rebase
+/// - `RenderPlugin` encoding `PreCompute` + `Water` passes onto `pe-gpu-abi`
+/// - `AuthorPlugin` dynamic commands & schemas with `Grant` enforcement
+namespace test_plugin
+
+pub const OCEAN_PLUGIN_ID: str = "test-ocean"
+pub const BUOYANCY_PLUGIN_ID: str = "test-buoyancy"
+
+priv const SNAP_MAGIC: u32 = 0x544f_4331u32 // "TOC1"
+
+priv const OCEAN_CS_WGSL: str = "struct Params { sea_level: f32, amp: f32, phase: f32, pad: f32 }\n@group(0) @binding(0) var<uniform> params: Params;\n@compute @workgroup_size(64) fn main() {}\n"
+priv const OCEAN_RS_WGSL: str = "struct Frame { mvp: mat4x4<f32>, origin_time: vec4<f32> }\n@group(0) @binding(0) var<uniform> frame: Frame;\n@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return frame.mvp * vec4<f32>(p, 1.0); }\n@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.08, 0.34, 0.56, 1.0); }\n"
+
+// ---------------------------------------------------------------------------
+// Deterministic PluginState + WaterField implementation
+// ---------------------------------------------------------------------------
+
+pub struct TestOceanState {
+    pub tick: u32
+    pub sea_level: f32
+    pub wave_amp: f32
+    pub phase: f32
+    pub origin: pe_math.Vec3
+    pub buoys: Vec<pe_plugin.WorldPos>
+}
+
+pub fn TestOceanState.new(sea_level: f32, wave_amp: f32) -> TestOceanState {
+    let buoys = Vec.with_capacity<pe_plugin.WorldPos>(2u64)
+    buoys.push(pe_plugin.WorldPos.new(4.0f32, sea_level, 8.0f32))
+    buoys.push(pe_plugin.WorldPos.new(-12.0f32, sea_level, 3.0f32))
+    TestOceanState {
+        tick: 0u32
+        sea_level
+        wave_amp
+        phase: 0.0f32
+        origin: pe_math.Vec3.zero()
+        buoys: move buoys
+    }
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f32_le(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(bytes, at))
+}
+
+pub impl pe_plugin.PluginState for TestOceanState {
+    fn snapshot(s: TestOceanState) -> Vec<u8> {
+        let cap: u64 = 36u64 + s.buoys.len() * 12u64
+        let out = std.bytes.Bytes.with_capacity(cap)
+        out.push_u32_le(SNAP_MAGIC)
+        out.push_u32_le(s.tick)
+        push_f32_le(mut out, s.sea_level)
+        push_f32_le(mut out, s.wave_amp)
+        push_f32_le(mut out, s.phase)
+        push_f32_le(mut out, s.origin.x)
+        push_f32_le(mut out, s.origin.y)
+        push_f32_le(mut out, s.origin.z)
+        out.push_u32_le(s.buoys.len().to_u32())
+        for i in 0u64..s.buoys.len() {
+            let b = s.buoys[i]
+            push_f32_le(mut out, b.x)
+            push_f32_le(mut out, b.y)
+            push_f32_le(mut out, b.z)
+        }
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    fn restore(mut s: TestOceanState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() < 36u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "snapshot truncated" }
+        }
+        if read_u32_le(bytes, 0u64) != SNAP_MAGIC {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "bad snapshot magic" }
+        }
+        let count: u64 = read_u32_le(bytes, 32u64).to_u64()
+        let expected: u64 = 36u64 + count * 12u64
+        if bytes.len() != expected {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "snapshot length mismatch" }
+        }
+        s.tick = read_u32_le(bytes, 4u64)
+        s.sea_level = read_f32_le(bytes, 8u64)
+        s.wave_amp = read_f32_le(bytes, 12u64)
+        s.phase = read_f32_le(bytes, 16u64)
+        s.origin = pe_math.Vec3.new(
+            read_f32_le(bytes, 20u64),
+            read_f32_le(bytes, 24u64),
+            read_f32_le(bytes, 28u64),
+        )
+        s.buoys.clear()
+        for i in 0u64..count {
+            let base = 36u64 + i * 12u64
+            s.buoys.push(pe_plugin.WorldPos.new(
+                read_f32_le(bytes, base),
+                read_f32_le(bytes, base + 4u64),
+                read_f32_le(bytes, base + 8u64),
+            ))
+        }
+    }
+}
+
+pub impl pe_plugin.WaterField for TestOceanState {
+    fn sample(f: TestOceanState, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let k: f32 = 0.25f32
+        let arg: f32 = (point.x + f.origin.x) * k + f.phase + seconds * 1.5f32
+        let wave: f32 = std.f32.sin(arg) * f.wave_amp
+        let slope: f32 = std.f32.cos(arg) * f.wave_amp * k
+        let n = pe_math.Vec3.new(-slope, 1.0f32, 0.0f32).normalize()
+        .Some(pe_plugin.WaterSurfaceSample {
+            height: f.sea_level + wave
+            normal: n
+            velocity: pe_math.Vec3.new(0.4f32, 0.0f32, 0.0f32)
+            foam: pe_math.f32_clamp(std.f32.abs(wave) * 0.5f32, 0.0f32, 1.0f32)
+            wake: 0.0f32
+            edge: 1000.0f32
+            density: 1.025f32
+            drag: 2.5f32
+            is_waterfall: false
+            kind: 1u8
+        })
+    }
+
+    fn rest_height(f: TestOceanState, _x: f32, _z: f32) -> Option<f32> {
+        .Some(f.sea_level)
+    }
+
+    fn bank(_f: TestOceanState, _x: f32, _z: f32) -> f32 {
+        -10.0f32
+    }
+
+    fn sand_fraction(f: TestOceanState, _x: f32, _z: f32, height: f32, _noise: f32) -> f32 {
+        if height <= f.sea_level + 0.5f32 { 1.0f32 } else { 0.0f32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SimPlugin implementation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TestOceanSimPlugin {}
+
+pub impl pe_plugin.SimPlugin<TestOceanState> for TestOceanSimPlugin {
+    fn id(_p: TestOceanSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(OCEAN_PLUGIN_ID)
+    }
+
+    fn init(_p: TestOceanSimPlugin, _seed: u32, _config_json: str) -> TestOceanState fails { pe_plugin.PluginError } {
+        TestOceanState.new(2.0f32, 0.45f32)
+    }
+
+    fn pre_physics(_p: TestOceanSimPlugin, mut state: TestOceanState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.tick = ctx.tick
+        state.phase = state.phase + ctx.dt * 2.0f32
+    }
+
+    fn post_physics(_p: TestOceanSimPlugin, mut state: TestOceanState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        let secs: f32 = ctx.tick.to_f32() * ctx.dt
+        for i in 0u64..state.buoys.len() {
+            let b = state.buoys[i]
+            if pe_plugin.WaterField.sample(state, b.to_vec3(), secs) is .Some(ws) {
+                state.buoys[i] = pe_plugin.WorldPos.new(b.x, ws.height, b.z)
+            }
+        }
+    }
+
+    fn carry(_p: TestOceanSimPlugin, prev: TestOceanState, mut next: TestOceanState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        next.phase = prev.phase
+    }
+
+    fn shift_frame(_p: TestOceanSimPlugin, mut state: TestOceanState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.origin = state.origin.sub(delta)
+        for b in mut state.buoys {
+            b = b.shift(delta)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dependent Buoyancy SimPlugin (queries WaterField)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TestBuoyancyState {
+    pub craft_pos: pe_plugin.WorldPos
+    pub craft_vel_y: f32
+    pub submerged_ticks: u32
+}
+
+pub impl pe_plugin.PluginState for TestBuoyancyState {
+    fn snapshot(s: TestBuoyancyState) -> Vec<u8> {
+        let out = std.bytes.Bytes.with_capacity(20u64)
+        push_f32_le(mut out, s.craft_pos.x)
+        push_f32_le(mut out, s.craft_pos.y)
+        push_f32_le(mut out, s.craft_pos.z)
+        push_f32_le(mut out, s.craft_vel_y)
+        out.push_u32_le(s.submerged_ticks)
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    fn restore(mut s: TestBuoyancyState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() != 20u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "buoyancy snapshot must be 20 bytes" }
+        }
+        s.craft_pos = pe_plugin.WorldPos.new(read_f32_le(bytes, 0u64), read_f32_le(bytes, 4u64), read_f32_le(bytes, 8u64))
+        s.craft_vel_y = read_f32_le(bytes, 12u64)
+        s.submerged_ticks = read_u32_le(bytes, 16u64)
+    }
+}
+
+/// Steps a buoyant craft using any `WaterField` service provider (zero coupling between crates).
+pub fn step_buoyancy<W: pe_plugin.WaterField>(
+    mut state: TestBuoyancyState,
+    water: W,
+    seconds: f32,
+    dt: f32,
+) fails { pe_plugin.PluginError } {
+    if pe_plugin.WaterField.sample(water, state.craft_pos.to_vec3(), seconds) is .Some(ws) {
+        let _ = pe_plugin.validate_water_sample(ws)?
+        let depth = ws.height - state.craft_pos.y
+        if depth > 0.0f32 {
+            state.submerged_ticks += 1u32
+            state.craft_vel_y = state.craft_vel_y + (depth * ws.density * 9.81f32 - state.craft_vel_y * ws.drag) * dt
+        } else {
+            state.craft_vel_y = state.craft_vel_y - 9.81f32 * dt
+        }
+        state.craft_pos = pe_plugin.WorldPos.new(
+            state.craft_pos.x,
+            state.craft_pos.y + state.craft_vel_y * dt,
+            state.craft_pos.z,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RenderPlugin implementation targeting `pe-gpu-abi`
+// ---------------------------------------------------------------------------
+
+pub struct TestOceanRenderInst {
+    pub uniform_buf: pe_gpu_abi.Buffer
+    pub vertex_buf: pe_gpu_abi.Buffer
+    pub index_buf: pe_gpu_abi.Buffer
+    pub depth_tex: pe_gpu_abi.Texture
+    pub depth_view: pe_gpu_abi.TextureView
+    pub compute_pipe: pe_gpu_abi.ComputePipeline
+    pub render_pipe: pe_gpu_abi.RenderPipeline
+    pub bg: pe_gpu_abi.BindGroup
+    pub last_origin: pe_math.Vec3
+}
+
+@derive(Copy, Eq, Show)
+pub struct TestOceanRenderPlugin {}
+
+pub impl pe_plugin.RenderPlugin<TestOceanState, TestOceanRenderInst> for TestOceanRenderPlugin {
+    fn id(_p: TestOceanRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(OCEAN_PLUGIN_ID)
+    }
+
+    fn stages(_p: TestOceanRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        [.PreCompute, .Water]
+    }
+
+    fn create(_p: TestOceanRenderPlugin, mut device: pe_gpu_abi.GpuDevice) -> TestOceanRenderInst fails { pe_plugin.PluginError } {
+        let ubuf = device.create_buffer("ocean_frame", gpu.BufferDesc {
+            size: 80u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let vbuf = device.create_buffer("ocean_verts", gpu.BufferDesc {
+            size: 192u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let ibuf = device.create_buffer("ocean_indices", gpu.BufferDesc {
+            size: 72u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let depth_tex = device.create_texture(gpu.TextureDesc {
+            width: device.width
+            height: device.height
+            format: .Depth32Float
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT)
+        }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let depth_view = device.create_texture_view(depth_tex, 0u32, 1u32, 0u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let cs = device.create_shader_module("ocean_cs", OCEAN_CS_WGSL) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let rs = device.create_shader_module("ocean_rs", OCEAN_RS_WGSL) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let cpipe = device.create_compute_pipeline(0u32, cs, "main", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let rpipe = device.create_render_pipeline(0u32, rs, "vs", "fs", gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 24u32
+            cull: .Back
+            depth_write: true
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+            pe_gpu_abi.BindGroupEntry {
+                binding: 0u32
+                res_kind: pe_gpu_abi.RES_BUFFER
+                res_id: ubuf.id
+                offset: 0u32
+                size: 80u32
+            },
+        ]
+        let bg = device.create_bind_group(rpipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, bg_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        TestOceanRenderInst {
+            uniform_buf: ubuf
+            vertex_buf: vbuf
+            index_buf: ibuf
+            depth_tex
+            depth_view
+            compute_pipe: cpipe
+            render_pipe: rpipe
+            bg
+            last_origin: pe_math.Vec3.zero()
+        }
+    }
+
+    fn prepare(
+        _p: TestOceanRenderPlugin,
+        mut inst: TestOceanRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: TestOceanState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        let _ring_slice = device.alloc_upload(80u64, 16u64) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let bytes = std.bytes.Bytes.with_capacity(80u64)
+        let m = frame.clip.to_cols_array()
+        for i in 0u64..16u64 { push_f32_le(mut bytes, m[i]) }
+        push_f32_le(mut bytes, frame.origin.x)
+        push_f32_le(mut bytes, sim.sea_level)
+        push_f32_le(mut bytes, frame.origin.z)
+        push_f32_le(mut bytes, frame.time_seconds)
+        device.queue_write_buffer(inst.uniform_buf, 0u32, bytes.view_of()) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        inst.last_origin = frame.origin
+    }
+
+    fn encode(
+        _p: TestOceanRenderPlugin,
+        mut inst: TestOceanRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        let no_dyn: [u32; 0] = []
+        match stage {
+            .PreCompute => {
+                enc.begin_compute_pass("ocean_spectrum")
+                enc.set_compute_pipeline(inst.compute_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.bg, no_dyn)
+                enc.dispatch_workgroups(4u32, 1u32, 1u32)
+                enc.end_compute_pass()
+            }
+            .Water => {
+                enc.begin_render_pass("ocean_water", pe_gpu_abi.RenderPassDesc {
+                    color_view: ctx.color_view_id
+                    color_load: .Clear
+                    clear_color: gpu.ClearColor { r: 0.04f32, g: 0.08f32, b: 0.14f32, a: 1.0f32 }
+                    depth_view: inst.depth_view.id
+                    depth_load: .Clear
+                    depth_clear: 0.0f32
+                })
+                enc.set_render_pipeline(inst.render_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.bg, no_dyn)
+                enc.set_vertex_buffer(0u32, inst.vertex_buf, 0u32, 192u32)
+                enc.set_index_buffer(inst.index_buf, .U16, 0u32, 72u32)
+                enc.set_viewport(0.0f32, 0.0f32, ctx.width.to_f32(), ctx.height.to_f32(), 0.0f32, 1.0f32)
+                enc.draw_indexed(36u32, 1u32, 0u32, 0i32, 0u32)
+                enc.end_render_pass()
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AuthorPlugin implementation with Grant enforcement
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TestOceanAuthorPlugin {}
+
+pub impl pe_plugin.AuthorPlugin for TestOceanAuthorPlugin {
+    fn id(_p: TestOceanAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(OCEAN_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: TestOceanAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "testocean.inspect"
+            domain: "testocean"
+            grant: .Some(.Read)
+            effect: .Read
+            signature: "revision?"
+            result: "enabled:boolean config:string"
+            summary: "Inspect synthetic test-ocean plugin configuration."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "testocean.configure"
+            domain: "testocean"
+            grant: .Some(.Stage)
+            effect: .Edit
+            signature: "seaLevel:number waveAmp:number"
+            result: "ok:boolean revision:string"
+            summary: "Stage synthetic test-ocean seaLevel and waveAmp updates."
+        })?
+    }
+
+    fn register_schemas(_p: TestOceanAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: "testocean"
+            plugin: pe_plugin.PluginId.from_str_unchecked(OCEAN_PLUGIN_ID)
+            summary: "Synthetic test-ocean surface settings."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"seaLevel\":{\"type\":\"number\"},\"waveAmp\":{\"type\":\"number\"}}}"
+        })?
+    }
+
+    fn execute_command(
+        _p: TestOceanAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        if cmd == "testocean.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let cfg = ctx.plugin_configs.get_cloned(OCEAN_PLUGIN_ID) ?? "{}"
+            return "{\"plugin\":\"test-ocean\",\"revision\":\"${ctx.revision}\",\"config\":$cfg}"
+        }
+        if cmd == "testocean.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let canon = pe_codec.canonicalize_json(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+            }
+            let _ = ctx.plugin_configs.insert(OCEAN_PLUGIN_ID.clone(), canon.clone())
+            return "{\"ok\":true,\"revision\":\"${ctx.revision}\",\"config\":$canon}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: OCEAN_PLUGIN_ID, method: cmd.clone() }
+    }
+}

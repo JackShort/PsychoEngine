@@ -1,0 +1,288 @@
+/// `unwrap`: Cut triangle meshes into charts, lay them flat, and pack them into a square.
+///
+/// Exact 1:1 pure-Blood port of `crates/unwrap/src/` (`f51dca77f`):
+/// - `facets`: half-edge manifold mate discovery (`mates`) and coplanar facet grouping (`facets`)
+/// - `grow`: unfoldable chart growth (`charts`), Andrew convex hull `Chart.settle`, multi-scale
+///   SAT `Cover`, and stretch metrics
+/// - `bend`: organic patch splitting, LSCM (Lévy et al. 2002) + Local/Global ARAP (Liu et al. 2008)
+///   flattening, and tip-cut seam opening (Gu/Gortler/Hoppe 2002)
+/// - `pack`: skyline + bitset hole-filling atlas packing (`GRID = 1024`) with `SimPool` parallelism
+/// - `rects`: Skyline Bottom-Left integer texel rectangle packing (Jylänki 2010)
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace unwrap
+
+/// Neighbours in a free form that meet more sharply than this have an edge (~35 degrees).
+pub const CREASE: f64 = 0.6109
+
+/// Sentinel index for missing half-edge mates / unassigned facets.
+pub const NONE_U32: u32 = 0xffff_ffffu32
+
+/// Positive and negative infinities in IEEE-754 f64.
+pub const F64_POS_INF: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+pub const F64_NEG_INF: f64 = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+
+/// What is known about a surface before it is cut.
+@derive(Copy, Eq, Show)
+pub enum SurfaceKind {
+    /// Every triangle lies in one plane.
+    Flat
+    /// Facets that approximate one smooth surface, such as a cylinder side.
+    Curved
+    /// Added by a bevel or fillet. Shades smoothly into its neighbours.
+    Bevel
+    /// Organic or imported. Hard edges come from the angle between faces.
+    Free
+}
+
+@inline
+@deterministic
+pub fn SurfaceKind.tag(k: SurfaceKind) -> u8 {
+    match k {
+        .Flat => 0u8
+        .Curved => 1u8
+        .Bevel => 2u8
+        .Free => 3u8
+    }
+}
+
+/// A welded triangle mesh in which each triangle belongs to a surface.
+/// Triangles run counter-clockwise seen from outside.
+pub struct Shape {
+    pub points: Vec<DVec3>
+    pub triangles: Vec<[u32; 3]>
+    /// The surface of each triangle.
+    pub owner: Vec<u32>
+    pub kinds: Vec<SurfaceKind>
+}
+
+pub fn Shape.new(
+    move points: Vec<DVec3>,
+    move triangles: Vec<[u32; 3]>,
+    move owner: Vec<u32>,
+    move kinds: Vec<SurfaceKind>,
+) -> Shape {
+    Shape { points: move points, triangles: move triangles, owner: move owner, kinds: move kinds }
+}
+
+@inline
+@deterministic
+pub fn Shape.corners(s: Shape, triangle: u64) -> [DVec3; 3] {
+    let t = s.triangles[triangle]
+    [s.points[t[0u64].to_u64()], s.points[t[1u64].to_u64()], s.points[t[2u64].to_u64()]]
+}
+
+/// Unnormalized cross product `(b - a) x (c - a)`. Its length is twice the triangle area.
+@inline
+@deterministic
+pub fn Shape.cross(s: Shape, triangle: u64) -> DVec3 {
+    let c = s.corners(triangle)
+    DVec3.cross(c[1u64] - c[0u64], c[2u64] - c[0u64])
+}
+
+@inline
+@deterministic
+pub fn Shape.normal(s: Shape, triangle: u64) -> DVec3 {
+    DVec3.normalize_or_zero(s.cross(triangle))
+}
+
+// ============================================================================
+// Deterministic IEEE-754 & Glam-Compatible Math Helpers
+// ============================================================================
+
+/// Exact IEEE-754 total ordering matching Rust `f64::total_cmp`.
+@inline
+@deterministic
+pub fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a)
+    let bb = std.f64.to_bits(b)
+    let all_ones: u64 = 0xffff_ffff_ffff_ffffu64
+    let sign_bit: u64 = 0x8000_0000_0000_0000u64
+    let ak = if (ab >> 63u64) != 0u64 { ab ^ all_ones } else { ab ^ sign_bit }
+    let bk = if (bb >> 63u64) != 0u64 { bb ^ all_ones } else { bb ^ sign_bit }
+    if ak < bk { .Less } else if ak > bk { .Greater } else { .Equal }
+}
+
+@inline
+@deterministic
+pub fn u32_cmp(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@inline
+@deterministic
+pub fn u64_cmp(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@inline
+@deterministic
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline
+@deterministic
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline
+@deterministic
+pub fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+@deterministic
+pub fn f64_exp2(x: f64) -> f64 {
+    std.f64.pow(2.0, x)
+}
+
+@inline
+@deterministic
+pub fn f64_log2(x: f64) -> f64 {
+    std.f64.ln(x) / 0.693147180559945309417232121458176568
+}
+
+@inline
+@deterministic
+pub fn dvec2_perp_dot(a: DVec2, b: DVec2) -> f64 {
+    (a.x * b.y) - (a.y * b.x)
+}
+
+/// Complex multiplication / 2D rotation matching `glam::DVec2::rotate`.
+@inline
+@deterministic
+pub fn dvec2_rotate(turn: DVec2, v: DVec2) -> DVec2 {
+    DVec2.new((turn.x * v.x) - (turn.y * v.y), (turn.y * v.x) + (turn.x * v.y))
+}
+
+@inline
+@deterministic
+pub fn dvec2_try_normalize(v: DVec2) -> Option<DVec2> {
+    let rcp = 1.0 / DVec2.length(v)
+    if std.f64.is_finite(rcp) && rcp > 0.0 {
+        .Some(DVec2.new(v.x * rcp, v.y * rcp))
+    } else {
+        .None
+    }
+}
+
+@inline
+@deterministic
+pub fn dvec2_normalize_or(v: DVec2, fallback: DVec2) -> DVec2 {
+    match dvec2_try_normalize(v) {
+        .Some(u) => u
+        .None => fallback
+    }
+}
+
+@inline
+@deterministic
+pub fn dvec2_min(a: DVec2, b: DVec2) -> DVec2 {
+    DVec2.new(f64_min(a.x, b.x), f64_min(a.y, b.y))
+}
+
+@inline
+@deterministic
+pub fn dvec2_max(a: DVec2, b: DVec2) -> DVec2 {
+    DVec2.new(f64_max(a.x, b.x), f64_max(a.y, b.y))
+}
+
+@inline
+@deterministic
+pub fn dvec2_max_element(v: DVec2) -> f64 {
+    f64_max(v.x, v.y)
+}
+
+@inline
+@deterministic
+pub fn dvec2_element_sum(v: DVec2) -> f64 {
+    v.x + v.y
+}
+
+@inline
+@deterministic
+pub fn dvec2_distance(a: DVec2, b: DVec2) -> f64 {
+    DVec2.length(a - b)
+}
+
+@inline
+@deterministic
+pub fn dvec2_is_finite(v: DVec2) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y)
+}
+
+@inline
+@deterministic
+pub fn dvec3_normalize_or(v: DVec3, fallback: DVec3) -> DVec3 {
+    let rcp = 1.0 / DVec3.length(v)
+    if std.f64.is_finite(rcp) && rcp > 0.0 {
+        DVec3.new(v.x * rcp, v.y * rcp, v.z * rcp)
+    } else {
+        fallback
+    }
+}
+
+@inline
+@deterministic
+pub fn dvec3_distance_squared(a: DVec3, b: DVec3) -> f64 {
+    DVec3.length_sq(a - b)
+}
+
+@inline
+@deterministic
+pub fn dvec3_distance(a: DVec3, b: DVec3) -> f64 {
+    DVec3.length(a - b)
+}
+
+/// Exact `glam::DVec3::any_orthonormal_pair` (Duff et al., JCGT 2017).
+@inline
+@deterministic
+pub fn dvec3_any_orthonormal_pair(n: DVec3) -> (DVec3, DVec3) {
+    let sign: f64 = if (std.f64.to_bits(n.z) >> 63u64) != 0u64 { -1.0 } else { 1.0 }
+    let a = -1.0 / (sign + n.z)
+    let b = n.x * n.y * a
+    let u = DVec3.new(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x)
+    let v = DVec3.new(b, sign + n.y * n.y * a, -n.y)
+    (u, v)
+}
+
+/// Exact `glam::DVec3::any_orthonormal_vector` (Duff et al., JCGT 2017).
+@inline
+@deterministic
+pub fn dvec3_any_orthonormal_vector(n: DVec3) -> DVec3 {
+    let sign: f64 = if (std.f64.to_bits(n.z) >> 63u64) != 0u64 { -1.0 } else { 1.0 }
+    let a = -1.0 / (sign + n.z)
+    let b = n.x * n.y * a
+    DVec3.new(b, sign + n.y * n.y * a, -n.y)
+}
+
+/// Binary search on a sorted `[u64]` slice.
+@deterministic
+pub fn binary_search_u64(xs: [u64], needle: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == needle {
+            return true
+        } else if v < needle {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Pack an undirected edge `(min(a, b), max(a, b))` into a canonical `u64` key.
+@inline
+@deterministic
+pub fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}

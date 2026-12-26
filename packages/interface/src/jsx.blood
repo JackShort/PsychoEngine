@@ -1,0 +1,324 @@
+/// Build-only JSX-to-Psychoscript transpiler lowering JSX elements to `__jsx(...)` calls.
+/// Matches `crates/interface/src/jsx.rs` (`f51dca77f`).
+namespace interface
+
+pub const JSX_FILE: str = "ui/game.jsx"
+pub const JSX_MAX_DEPTH: u64 = 128u64
+
+priv struct JsxParser {
+    src: str
+    i: u64
+    line_at: u64
+    line_num: u64
+    line_start: u64
+    out: std.bytes.Bytes
+}
+
+priv fn jsx_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opt)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn JsxParser.ch(p: JsxParser) -> u8 {
+    let b: [u8] = p.src
+    if p.i < b.len() { b[p.i] } else { 0u8 }
+}
+
+priv fn JsxParser.has(p: JsxParser, token: str) -> bool {
+    let b: [u8] = p.src
+    let tb: [u8] = token
+    if p.i + tb.len() > b.len() { return false }
+    for k in 0u64..tb.len() {
+        if b[p.i + k] != tb[k] { return false }
+    }
+    true
+}
+
+priv fn JsxParser.take(mut p: JsxParser, token: str) -> bool {
+    if p.has(token) {
+        p.i += token.len()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn JsxParser.ws(mut p: JsxParser) {
+    while std.text.is_ascii_space(p.ch()) {
+        p.i += 1u64
+    }
+}
+
+priv fn JsxParser.copy_from(mut p: JsxParser, start: u64) {
+    let b: [u8] = p.src
+    if p.i > start {
+        p.out.push_bytes(b[start..p.i])
+    }
+}
+
+priv fn JsxParser.location(mut p: JsxParser) -> str {
+    let b: [u8] = p.src
+    if p.line_at > p.i {
+        p.line_at = 0u64
+        p.line_num = 1u64
+        p.line_start = 0u64
+    }
+    let k = p.line_at
+    while k < p.i {
+        if b[k] == 10u8 {
+            p.line_num += 1u64
+            p.line_start = k + 1u64
+        }
+        k += 1u64
+    }
+    p.line_at = p.i
+    "${JSX_FILE}:${fmt_u64(p.line_num)}:${fmt_u64(p.i - p.line_start + 1u64)}"
+}
+
+priv fn JsxParser.parse_name(mut p: JsxParser) -> str fails { UiError } {
+    let start = p.i
+    while {
+        let c = p.ch()
+        std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8 || c == 58u8 || c == 36u8
+    } {
+        p.i += 1u64
+    }
+    if p.i == start {
+        fail UiError.Invalid("${p.location()} expected a JSX name")
+    }
+    p.src[start..p.i].clone()
+}
+
+priv fn JsxParser.parse_string(mut p: JsxParser) fails { UiError } {
+    let b: [u8] = p.src
+    let q = p.ch()
+    p.i += 1u64
+    while p.i < b.len() {
+        let c = b[p.i]
+        p.i += 1u64
+        if c == q { return }
+        if c == 92u8 && p.i < b.len() { p.i += 1u64 } // '\\'
+    }
+    fail UiError.Invalid("${p.location()} unterminated string")
+}
+
+priv fn is_operand_punct(c: u8) -> bool {
+    c == 61u8 || c == 33u8 || c == 40u8 || c == 58u8 || c == 91u8 || c == 44u8
+        || c == 123u8 || c == 59u8 || c == 63u8 || c == 38u8 || c == 124u8
+        || c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8 || c == 37u8 || c == 62u8
+}
+
+priv fn JsxParser.parse_code(mut p: JsxParser, end_on_brace: bool, depth: u64) fails { UiError } {
+    if depth > JSX_MAX_DEPTH * 2u64 {
+        fail UiError.LimitExceeded("${p.location()} JSX nesting limit")
+    }
+    let b: [u8] = p.src
+    let n = b.len()
+    let start = p.i
+    let operand = true
+    let braces: i32 = 0i32
+    while p.i < n {
+        let c = b[p.i]
+        if std.text.is_ascii_space(c) {
+            p.i += 1u64
+            continue
+        }
+        if p.take("//") {
+            while p.i < n && b[p.i] != 10u8 { p.i += 1u64 }
+            continue
+        }
+        if p.take("/*") {
+            while p.i < n && !p.has("*/") { p.i += 1u64 }
+            if !p.take("*/") {
+                fail UiError.Invalid("${p.location()} unterminated comment")
+            }
+            continue
+        }
+        if c == 39u8 || c == 34u8 || c == 96u8 {
+            p.parse_string()?
+            operand = false
+            continue
+        }
+        if std.text.is_ascii_alpha(c) || c == 95u8 || c == 36u8 {
+            let word = p.i
+            while p.i < n && (std.text.is_ascii_alnum(b[p.i]) || b[p.i] == 95u8 || b[p.i] == 36u8) {
+                p.i += 1u64
+            }
+            let kw = p.src[word..p.i].clone()
+            operand = kw == "return" || kw == "yield" || kw == "case" || kw == "throw"
+            continue
+        }
+        if c == 60u8 && operand && p.i + 1u64 < n {
+            let nxt = b[p.i + 1u64]
+            if std.text.is_ascii_alpha(nxt) || nxt == 62u8 {
+                p.copy_from(start)
+                p.parse_element(depth + 1u64)?
+                start = p.i
+                operand = false
+                continue
+            }
+        }
+        if c == 123u8 { braces += 1i32 }
+        if c == 125u8 {
+            if braces == 0i32 && end_on_brace {
+                p.copy_from(start)
+                p.i += 1u64
+                return
+            }
+            braces -= 1i32
+        }
+        operand = is_operand_punct(c)
+        p.i += 1u64
+    }
+    if end_on_brace {
+        fail UiError.Invalid("${p.location()} missing } in JSX expression")
+    }
+    p.copy_from(start)
+}
+
+priv fn JsxParser.parse_element(mut p: JsxParser, depth: u64) fails { UiError } {
+    if depth > JSX_MAX_DEPTH {
+        fail UiError.LimitExceeded("${p.location()} JSX elements are nested more than ${fmt_u64(JSX_MAX_DEPTH)} levels deep")
+    }
+    let span = p.location()
+    if !p.take("<") {
+        fail UiError.Invalid("${p.location()} expected <")
+    }
+    let tag = if p.has(">") { "" } else { p.parse_name()? }
+    let tb: [u8] = tag
+    let kind = if tb.len() > 0u64 && std.text.is_ascii_upper(tb[0u64]) {
+        if str_contains(tag, "-") || str_contains(tag, ":") {
+            fail UiError.Invalid("${p.location()} invalid component name")
+        }
+        tag.clone()
+    } else {
+        jsx_quote(tag)
+    }
+    p.out.push_str("__jsx(")
+    p.out.push_str(kind)
+    p.out.push_str(",{")
+    let first_prop = true
+    let closed = false
+    loop {
+        p.ws()
+        if p.take("/>") { closed = true; break }
+        if p.take(">") { closed = false; break }
+        if !first_prop { p.out.push_byte(44u8) }
+        first_prop = false
+        if p.take("{...") {
+            p.out.push_str("...(")
+            p.parse_code(true, depth + 1u64)?
+            p.out.push_byte(41u8)
+            continue
+        }
+        let pname = p.parse_name()?
+        if pname == "className" { pname = "class" }
+        if pname == "__proto__" || pname == "constructor" {
+            fail UiError.Invalid("${p.location()} reserved JSX property")
+        }
+        p.out.push_str(jsx_quote(pname))
+        p.out.push_byte(58u8)
+        p.ws()
+        if p.take("=") {
+            p.ws()
+            if p.take("{") {
+                p.out.push_byte(40u8)
+                p.parse_code(true, depth + 1u64)?
+                p.out.push_byte(41u8)
+            } else if p.ch() == 39u8 || p.ch() == 34u8 {
+                let s_start = p.i
+                p.parse_string()?
+                p.copy_from(s_start)
+            } else {
+                fail UiError.Invalid("${p.location()} expected a quoted value or {expression}")
+            }
+        } else {
+            p.out.push_str("true")
+        }
+    }
+    p.out.push_str("},[")
+    let first_child = true
+    let b: [u8] = p.src
+    if !closed {
+        loop {
+            if p.i >= b.len() {
+                fail UiError.Invalid("${p.location()} unclosed <${tag}> from ${span}")
+            }
+            if p.take("</") {
+                let ending = if p.has(">") { "" } else { p.parse_name()? }
+                p.ws()
+                if !p.take(">") || tag != ending {
+                    fail UiError.Invalid("${p.location()} expected </${tag}> for ${span}")
+                }
+                break
+            }
+            let before = p.out.len()
+            if !first_child { p.out.push_byte(44u8) }
+            if p.has("<") {
+                p.parse_element(depth + 1u64)?
+                first_child = false
+                continue
+            }
+            if p.take("{") {
+                p.out.push_byte(40u8)
+                let expr_start = p.out.len()
+                p.parse_code(true, depth + 1u64)?
+                let expr_bytes = p.out.view_of()[expr_start..p.out.len()]
+                let expr = str_trim(std.text.from_utf8_lossy(expr_bytes))
+                if expr.len() == 0u64 || (str_starts_with(expr, "/*") && str_ends_with(expr, "*/")) {
+                    p.out.truncate(before)
+                } else {
+                    p.out.push_byte(41u8)
+                    first_child = false
+                }
+                continue
+            }
+            let t_start = p.i
+            while p.i < b.len() && b[p.i] != 123u8 && b[p.i] != 60u8 {
+                p.i += 1u64
+            }
+            let raw = p.src[t_start..p.i].clone()
+            let text = if str_contains(raw, "\n") {
+                let ws = str_split_ws(raw)
+                std.text.join(ws, " ")
+            } else {
+                raw
+            }
+            if text.len() == 0u64 {
+                p.out.truncate(before)
+            } else {
+                let decoded = str_replace(
+                    str_replace(
+                        str_replace(
+                            str_replace(text, "&lt;", "<"),
+                            "&gt;", ">",
+                        ),
+                        "&amp;", "&",
+                    ),
+                    "&nbsp;", "\u{00a0}",
+                )
+                p.out.push_str(jsx_quote(decoded))
+                first_child = false
+            }
+        }
+    }
+    p.out.push_str("],")
+    p.out.push_str(jsx_quote(span))
+    p.out.push_byte(41u8)
+}
+
+/// Lowers JSX source text into Psychoscript `__jsx(tag, props, children, location)` calls.
+pub fn jsx_transform(src: str) -> str fails { UiError } {
+    let p = JsxParser {
+        src: src.clone()
+        i: 0u64
+        line_at: 0u64
+        line_num: 1u64
+        line_start: 0u64
+        out: std.bytes.Bytes.with_capacity(src.len() + 64u64)
+    }
+    p.parse_code(false, 0u64)?
+    std.text.from_utf8_lossy(p.out.view_of())
+}

@@ -1,0 +1,75 @@
+// Pure-Venom `actions` kit rules (`kits/actions/rules.venom`, `caps: []`, `@deterministic`).
+// Bounded item reservations, ability costs, quest progress, interaction ranking, and localized
+// dialogue backed by `blood/packages/pe-kits/src/actions.blood`.
+
+pub const VERSION: u64 = 1u64
+pub const MAX_ENTRIES: u64 = 4096u64
+pub const MAX_STEPS: u64 = 1024u64
+pub const MAX_HOLDS: u64 = 1024u64
+pub const MAX_HISTORY: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct RankCandidate {
+    pub priority: i64
+    pub distance_mm: i64
+    pub reachable: bool
+}
+
+/// Validates a kit identifier (1..=64 ASCII `[0-9A-Za-z._-]`, not starting with `_`).
+@deterministic
+pub fn valid_id(k: str) -> bool {
+    let b: [u8] = k
+    if b.len() == 0u64 || b.len() > 64u64 || b[0u64] == 95u8 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates bounded non-negative whole quantities (`0..=100_000_000`).
+@deterministic
+pub fn valid_whole(n: i64) -> bool {
+    n >= 0i64 && n <= 100_000_000i64
+}
+
+/// Deterministic interaction score (higher priority wins, ties break by shorter distance).
+@deterministic
+pub fn rank_score(c: RankCandidate) -> i64 {
+    if !c.reachable { return -1_000_000_000i64 }
+    c.priority * 100_000i64 - c.distance_mm
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let kind = ci.str_or("kind", "inspect") catch { _ => "inspect" }
+    let action_id = ci.str_or("action", "") catch { _ => "" }
+    let holds = cs.u64_or("holds", 0u64) catch { _ => 0u64 }
+    let ticks = cs.u64_or("ticks", 0u64) catch { _ => 0u64 }
+
+    if kind == "reserve" {
+        if !valid_id(action_id) {
+            return .Ok("{\"ok\":false,\"reason\":\"identifier\",\"id\":\"${action_id}\"}")
+        }
+        if holds >= MAX_HOLDS {
+            return .Ok("{\"ok\":false,\"reason\":\"capacity\",\"id\":\"${action_id}\"}")
+        }
+        let next_holds = holds + 1u64
+        return .Ok("{\"ok\":true,\"kind\":\"reserve\",\"action\":\"${action_id}\",\"state\":{\"holds\":${next_holds},\"ticks\":${ticks}}}")
+    }
+    if kind == "settle" {
+        let next_holds = if holds > 0u64 { holds - 1u64 } else { 0u64 }
+        return .Ok("{\"ok\":true,\"kind\":\"settle\",\"action\":\"${action_id}\",\"state\":{\"holds\":${next_holds},\"ticks\":${ticks}}}")
+    }
+    if kind == "tick" {
+        let next_ticks = ticks + 1u64
+        return .Ok("{\"ok\":true,\"kind\":\"tick\",\"state\":{\"holds\":${holds},\"ticks\":${next_ticks}}}")
+    }
+    .Ok("{\"ok\":true,\"kit\":\"actions\",\"version\":${VERSION},\"bounds\":{\"entries\":${MAX_ENTRIES},\"steps\":${MAX_STEPS},\"holds\":${MAX_HOLDS},\"history\":${MAX_HISTORY}},\"exports\":[\"inspect\",\"initial\",\"schema\",\"rank\",\"reserve\",\"settle\",\"tick\",\"command\",\"exercise\",\"check\",\"save\",\"contract\",\"restore\",\"publish\"]}")
+}

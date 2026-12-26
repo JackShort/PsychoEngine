@@ -1,0 +1,310 @@
+/// Shared deterministic kit primitives, identifier validation, error/issue reporting,
+/// canonical JSON helpers, `@state` binary snapshot/BLAKE3 helpers, and `std.fuel` hooks.
+namespace pe_kits
+
+pub const MAX_WHOLE: i64 = 100_000_000i64
+pub const KIT_ENGINE_API: u32 = 1u32
+
+/// Validates a non-negative bounded whole integer matching `0 <= n <= 100_000_000`.
+@inline @deterministic
+pub fn is_whole(n: i64) -> bool {
+    n >= 0i64 && n <= MAX_WHOLE
+}
+
+/// Validates a strict kit identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`) matching
+/// `saves`, `inventory`, `quest`, and `dialogue` rules.
+@deterministic
+pub fn is_valid_id(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let c0 = b[0u64]
+    let ok0 = (c0 >= 48u8 && c0 <= 57u8)
+        || (c0 >= 65u8 && c0 <= 90u8)
+        || (c0 >= 97u8 && c0 <= 122u8)
+    if !ok0 { return false }
+    for i in 1u64..n {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates an `actions.rules` identifier (`[A-Za-z0-9._-]{1,64}`, first byte != `_`).
+@deterministic
+pub fn is_valid_actions_id(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 || n > 64u64 { return false }
+    if b[0u64] == 95u8 { return false }
+    for i in 0u64..n {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns true if `s` has at least one non-whitespace ASCII/UTF-8 character.
+@deterministic
+pub fn is_non_blank(s: str) -> bool {
+    s.trim().len() > 0u64
+}
+
+/// Structured catalog inspection issue (`{ code, path }`).
+@derive(Eq, Show)
+pub struct KitIssue {
+    pub code: str
+    pub path: str
+}
+
+pub fn KitIssue.new(code: str, path: str) -> KitIssue {
+    KitIssue { code: code.clone(), path: path.clone() }
+}
+
+pub fn KitIssue.clone_issue(x: KitIssue) -> KitIssue {
+    KitIssue { code: x.code.clone(), path: x.path.clone() }
+}
+
+/// Catalog inspection report returned by every kit's `inspect` function.
+pub struct InspectReport {
+    pub ok: bool
+    pub issues: Vec<KitIssue>
+}
+
+pub fn InspectReport.from_issues(move issues: Vec<KitIssue>) -> InspectReport {
+    let ok = issues.len() == 0u64
+    InspectReport { ok, issues: move issues }
+}
+
+pub fn InspectReport.has_issue(r: InspectReport, code: str, path: str) -> bool {
+    for i in 0u64..r.issues.len() {
+        if r.issues[i].code == code && r.issues[i].path == path {
+            return true
+        }
+    }
+    false
+}
+
+/// Typed rejection returned by any pure kit command without mutating state.
+@derive(Eq, Show)
+pub struct KitError {
+    pub reason: str
+    pub id: str
+}
+
+@deterministic
+pub fn KitError.new(reason: str, id: str) -> KitError {
+    KitError { reason: reason.clone(), id: id.clone() }
+}
+
+@deterministic
+pub fn KitError.of(reason: str) -> KitError {
+    KitError { reason: reason.clone(), id: "" }
+}
+
+/// Typed domain event emitted by kit commands (`{ kind, detail_json }`).
+@derive(Eq, Show)
+pub struct KitEvent {
+    pub kind: str
+    pub detail_json: str
+}
+
+pub fn KitEvent.new(kind: str, detail_json: str) -> KitEvent {
+    KitEvent { kind: kind.clone(), detail_json: detail_json.clone() }
+}
+
+pub fn KitEvent.clone_ev(e: KitEvent) -> KitEvent {
+    KitEvent { kind: e.kind.clone(), detail_json: e.detail_json.clone() }
+}
+
+pub fn clone_events(xs: [KitEvent]) -> Vec<KitEvent> {
+    let out = Vec.with_capacity<KitEvent>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone_ev()) }
+    out
+}
+
+pub fn append_events(mut dst: Vec<KitEvent>, src: [KitEvent]) {
+    for i in 0u64..src.len() { dst.push(src[i].clone_ev()) }
+}
+
+/// Publishes all emitted kit events into a `world.HookCtx` (`ctx.event(...)`).
+pub fn publish_events_to_ctx(mut ctx: world.HookCtx, events: [KitEvent]) {
+    for i in 0u64..events.len() {
+        ctx.event(events[i].kind, events[i].detail_json)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic String / SortedMap Helpers
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn vec_str_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+pub fn vec_str_clone(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+pub fn map_clone_str(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.with_capacity<str>(m.len())
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let v = match m.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => "" }
+        let _ = out.insert(move k, move v)
+    }
+    out
+}
+
+pub fn map_clone_i64(m: pe_codec.SortedMap<i64>) -> pe_codec.SortedMap<i64> {
+    let out = pe_codec.SortedMap.with_capacity<i64>(m.len())
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let v = match m.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+        let _ = out.insert(move k, v)
+    }
+    out
+}
+
+pub fn map_clone_u32(m: pe_codec.SortedMap<u32>) -> pe_codec.SortedMap<u32> {
+    let out = pe_codec.SortedMap.with_capacity<u32>(m.len())
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let v = match m.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => 0u32 }
+        let _ = out.insert(move k, v)
+    }
+    out
+}
+
+pub fn map_clone_bool(m: pe_codec.SortedMap<bool>) -> pe_codec.SortedMap<bool> {
+    let out = pe_codec.SortedMap.with_capacity<bool>(m.len())
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let v = match m.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => false }
+        let _ = out.insert(move k, v)
+    }
+    out
+}
+
+pub fn map_get_i64(m: pe_codec.SortedMap<i64>, key: str, fallback: i64) -> i64 {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => fallback
+    }
+}
+
+pub fn map_get_u32(m: pe_codec.SortedMap<u32>, key: str, fallback: u32) -> u32 {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => fallback
+    }
+}
+
+pub fn map_get_bool(m: pe_codec.SortedMap<bool>, key: str, fallback: bool) -> bool {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => fallback
+    }
+}
+
+pub fn map_get_str(m: pe_codec.SortedMap<str>, key: str, fallback: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => fallback.clone()
+    }
+}
+
+/// Checks whether two `SortedMap` instances have identical sorted key sets.
+pub fn maps_same_keys<A, B>(a: pe_codec.SortedMap<A>, b: pe_codec.SortedMap<B>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ka = match a.key_at(i) { .Some(k) => k.to_owned(), .None => "" }
+        let kb = match b.key_at(i) { .Some(k) => k.to_owned(), .None => "" }
+        if ka != kb { return false }
+    }
+    true
+}
+
+/// Parses a strict integer from a `std.json.Value` (rejecting floats like `1.5` or non-numbers).
+@deterministic
+pub fn json_as_exact_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let b: [u8] = value.text
+            let n = b.len()
+            if n == 0u64 { return .None }
+            for i in 0u64..n {
+                let c = b[i]
+                if c == 46u8 || c == 101u8 || c == 69u8 { return .None }
+            }
+            let parsed = std.num.parse_i64(value.text) catch { std.Malformed | std.Overflow => return .None }
+            .Some(parsed)
+        }
+        _ => .None
+    }
+}
+
+@deterministic
+pub fn json_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+@deterministic
+pub fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Venom v4 `@state` Binary Snapshot & BLAKE3 Digest Helpers + `std.fuel`
+// ---------------------------------------------------------------------------
+
+/// Encodes any `@state` struct into deterministic little-endian canonical bytes.
+@deterministic
+pub fn state_snapshot_bytes<S: std.State>(s: S) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    std.State.state_encode(s, mut out)
+    out
+}
+
+/// Restores any `@state` struct from deterministic binary snapshot bytes.
+@deterministic
+pub fn state_restore_bytes<S: std.State>(bytes: [u8]) -> Result<S, std.SnapshotError> {
+    let cursor: u64 = 0u64
+    let v = std.State.state_decode<S>(bytes, mut cursor)?
+    if cursor != bytes.len() {
+        return .Err(std.SnapshotError.Truncated { at: cursor, needed: bytes.len() - cursor })
+    }
+    .Ok(move v)
+}
+
+/// Computes the canonical 64-char lowercase hex BLAKE3 digest of any `@state` struct.
+@deterministic
+pub fn state_digest_hex<S: std.State>(s: S) -> str {
+    std.enc.hex_32(std.State.state_hash(s))
+}
+
+/// Cooperative `std.fuel` metering helper permitted inside `@deterministic` kit operations.
+@inline @deterministic
+pub fn kit_charge_fuel(cost: u64) {
+    std.fuel.charge(cost)
+}

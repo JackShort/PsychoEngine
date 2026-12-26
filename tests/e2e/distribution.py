@@ -140,7 +140,7 @@ class Trial:
             opened = tool("session_open",project=str(self.project),branch="main",requestKey="open",
                           capabilities=["read","stage","commit","execute","acquire"])
             self.sid = opened["session"]
-            example = (ROOT/"plugins/ocean/examples/use.psy").read_text()
+            example = (ROOT/"plugins/ocean/examples/use.venom").read_text()
             wave = tool("script_run",source=example,session=self.sid,requestKey="sample-wave")["result"]
             assert wave["wet"] and wave["up"] > 0, wave
             report["ocean"] = wave
@@ -309,7 +309,7 @@ class Trial:
                 f.write(bytes([b[0]^1]))
             refusal(name,[self.exe,"install",self.version],text,PSYCHOENGINE_RELEASE_DIR=str(fake))
             shutil.copyfile(archive.parent/name,folder/name)
-        stale = self.prefix/"versions"/self.previous/"docs/psychoscript.d.ts"
+        stale = self.prefix/"versions"/self.previous/"docs/sdk.md"
         original = stale.read_bytes()
         try:
             stale.write_bytes(original+b"\n")

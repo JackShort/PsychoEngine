@@ -1,0 +1,644 @@
+/// Comprehensive unit tests, exact Rust `crates/art` (`f51dca77f`) differential parity tests,
+/// and `pkg/verify` property-based tests for `packages/art`.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Deterministic Test Fixtures (Identical to Rust `crates/art` oracle)
+// ---------------------------------------------------------------------------
+
+priv fn fixture_grad16() -> Vec<u8> {
+    let out = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let i = ((y * 16u32 + x) * 4u32).to_u64()
+            out[i] = (40u32 + x * 12u32).to_u8()
+            out[i + 1u64] = (40u32 + x * 8u32 + y * 4u32).to_u8()
+            out[i + 2u64] = (128u32 + x * 6u32).to_u8()
+            out[i + 3u64] = 255u8
+        }
+    }
+    out
+}
+
+priv fn fixture_cutout16() -> Vec<u8> {
+    let out = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let i = ((y * 16u32 + x) * 4u32).to_u64()
+            let shade = (40u32 + x * 9u32 + y * 5u32).to_u8()
+            out[i] = shade
+            out[i + 1u64] = std.u8.saturating_add(shade, 24u8)
+            out[i + 2u64] = (shade / 2u8) + 20u8
+            out[i + 3u64] = if x + y > 14u32 { 255u8 } else { 0u8 }
+        }
+    }
+    out
+}
+
+priv fn fixture_corr16() -> Vec<u8> {
+    let soft = fixture_grad16()
+    for k in 0u64..256u64 {
+        soft[k * 4u64 + 3u64] = (60u64 + (k % 16u64) * 9u64).to_u8()
+    }
+    soft
+}
+
+priv fn fixture_noise32() -> Vec<u8> {
+    let d = pe_math.Dice.new(0x51a7_cafeu32)
+    let out = Vec.filled<u8>(32u64 * 32u64 * 4u64, 0u8)
+    for k in 0u64..(32u64 * 32u64) {
+        let r = d.next_u32()
+        let off = k * 4u64
+        out[off] = (r & 0xffu32).to_u8()
+        out[off + 1u64] = ((r >> 8u32) & 0xffu32).to_u8()
+        out[off + 2u64] = ((r >> 16u32) & 0xffu32).to_u8()
+        out[off + 3u64] = ((r >> 24u32) & 0xffu32).to_u8()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Rust Parity: GPU Block Encoders (BC7, ASTC 4x4, ETC2 RGBA8)
+// ---------------------------------------------------------------------------
+
+test "rust_parity_bc7_astc_etc2_byte_for_byte_all_18_vectors" {
+    let grad = fixture_grad16()
+    let cut = fixture_cutout16()
+    let corr = fixture_corr16()
+    let noise = fixture_noise32()
+    let mip2: [u8; 16] = [
+        80u8, 90u8, 100u8, 255u8, 100u8, 110u8, 120u8, 255u8,
+        96u8, 106u8, 116u8, 255u8, 116u8, 126u8, 136u8, 255u8,
+    ]
+    let mip1: [u8; 4] = [123u8, 45u8, 200u8, 77u8]
+
+    // BC7 (6/6 exact BLAKE3 match against Rust `crates/art` f51dca77f)
+    assert pe_codec.digest(bc7_encode_rgba(grad.view_of(), 16u32, 16u32).view_of()) == "1623310ba9bd5d9811489f71ea60d3e2dc90c830723279a338e6a9359e81e991"
+    assert pe_codec.digest(bc7_encode_rgba(cut.view_of(), 16u32, 16u32).view_of()) == "f4419a566bfb464900a4f961873b979a6a7b51f3d0ed8a04d2dbea6632b3cbdb"
+    assert pe_codec.digest(bc7_encode_rgba(corr.view_of(), 16u32, 16u32).view_of()) == "6950efb9cacd8c7f8d2575943a9b1fe2b73f817badd67f13353a8b68f3e13baf"
+    assert pe_codec.digest(bc7_encode_rgba(noise.view_of(), 32u32, 32u32).view_of()) == "fb8c0a6b8c0d20ccb0706083d4ba2c6aa7b224936b233f7025b8c5603fd9867a"
+    assert pe_codec.digest(bc7_encode_rgba(mip2, 2u32, 2u32).view_of()) == "38b634f239895ac772d5d78ff5957e47aa962e06a08d01dbb800781ef4d3d2e4"
+    assert pe_codec.digest(bc7_encode_rgba(mip1, 1u32, 1u32).view_of()) == "4384d48f3b5006fac39ec2a6c26c70794d68a6e9411939e9cc56785ac31d87f0"
+
+    // ASTC 4x4 (6/6 exact BLAKE3 match against Rust `crates/art` f51dca77f)
+    assert pe_codec.digest(astc_encode_rgba(grad.view_of(), 16u32, 16u32).view_of()) == "baa1c6dc6ae6db72dee24a4514d21a43616ff717d10183cac0a77aa07b74054b"
+    assert pe_codec.digest(astc_encode_rgba(cut.view_of(), 16u32, 16u32).view_of()) == "610f393c21faa46a55e0a8e01d21020c9f65032fff5a46749b23e60b663ab6c0"
+    assert pe_codec.digest(astc_encode_rgba(corr.view_of(), 16u32, 16u32).view_of()) == "f1dd239ec80263ba3c3feff0eb7923221b5cec1123324ba67e05df37b37e7b5d"
+    assert pe_codec.digest(astc_encode_rgba(noise.view_of(), 32u32, 32u32).view_of()) == "d505d3db8d9f458bf039deab1118bc3940474fe0f7bbb57b07309bc1407474b2"
+    assert pe_codec.digest(astc_encode_rgba(mip2, 2u32, 2u32).view_of()) == "95394cfa71ef47c4ce378671995fa5d7a322c1d1146ba8822d1a53cf5132f1a6"
+    assert pe_codec.digest(astc_encode_rgba(mip1, 1u32, 1u32).view_of()) == "aa50f5b304146ad0212213fea46418b2d44397aed7d482fb53de03f74f8200da"
+
+    // ETC2 RGBA8 (6/6 exact BLAKE3 match against Rust `crates/art` f51dca77f)
+    assert pe_codec.digest(etc2_encode_rgba(grad.view_of(), 16u32, 16u32).view_of()) == "66cd556861f926cbf9ca59a901898982cfa7d2c83128f76505acb0a7e9231507"
+    assert pe_codec.digest(etc2_encode_rgba(cut.view_of(), 16u32, 16u32).view_of()) == "0f9e1a5be6e0448caa08facd5d14fd361da6f42b29107094fa4a422a051325f0"
+    assert pe_codec.digest(etc2_encode_rgba(corr.view_of(), 16u32, 16u32).view_of()) == "a34493624789085b8667a0c06ea443467c77ef265b893e97a950e79d3644b3a0"
+    assert pe_codec.digest(etc2_encode_rgba(noise.view_of(), 32u32, 32u32).view_of()) == "7c3a94838b973e07c2db0bcdb102c679ef281f74652330d9386702c7f428f846"
+    assert pe_codec.digest(etc2_encode_rgba(mip2, 2u32, 2u32).view_of()) == "ba90067885c73c5c4c777e36f7fc50131391599e9e87a6be65543d0539b9625c"
+    assert pe_codec.digest(etc2_encode_rgba(mip1, 1u32, 1u32).view_of()) == "a6118640a4319a1fbde8b05b09d5b898e83d502e4be458ab386db6a0cf727ee4"
+}
+
+test "block_encoders_decode_quality_psnr_and_format_selection" {
+    assert BlockFormat.select(true, true, true) == .Bc7
+    assert BlockFormat.select(false, true, true) == .Astc4x4
+    assert BlockFormat.select(false, false, true) == .Etc2Rgba8
+    assert BlockFormat.select(false, false, false) == .Rgba8
+
+    let grad = fixture_grad16()
+    let cut = fixture_cutout16()
+
+    let bc7_g = bc7_encode_rgba(grad.view_of(), 16u32, 16u32)
+    assert psnr(grad.view_of(), decode_blocks_rgba(bc7_g.view_of(), 16u32, 16u32, .Bc7).view_of()) > 42.0
+    let bc7_c = bc7_encode_rgba(cut.view_of(), 16u32, 16u32)
+    let bc7_cd = decode_blocks_rgba(bc7_c.view_of(), 16u32, 16u32, .Bc7)
+    assert psnr(cut.view_of(), bc7_cd.view_of()) > 40.0
+    for k in 0u64..256u64 {
+        assert abs_diff_u8(bc7_cd[k * 4u64 + 3u64], cut[k * 4u64 + 3u64]) <= 1u8
+    }
+
+    let astc_g = astc_encode_rgba(grad.view_of(), 16u32, 16u32)
+    assert psnr(grad.view_of(), decode_blocks_rgba(astc_g.view_of(), 16u32, 16u32, .Astc4x4).view_of()) > 42.0
+    let astc_c = astc_encode_rgba(cut.view_of(), 16u32, 16u32)
+    assert psnr(cut.view_of(), decode_blocks_rgba(astc_c.view_of(), 16u32, 16u32, .Astc4x4).view_of()) > 36.0
+
+    let etc2_g = etc2_encode_rgba(grad.view_of(), 16u32, 16u32)
+    assert psnr(grad.view_of(), decode_blocks_rgba(etc2_g.view_of(), 16u32, 16u32, .Etc2Rgba8).view_of()) > 38.0
+    let etc2_c = etc2_encode_rgba(cut.view_of(), 16u32, 16u32)
+    assert psnr(cut.view_of(), decode_blocks_rgba(etc2_c.view_of(), 16u32, 16u32, .Etc2Rgba8).view_of()) > 31.0
+
+    // Verify ASTC trit table bijectivity
+    let tbls = AstcTables.new()
+    for n in 0u64..243u64 {
+        let packed = tbls.trits[n]
+        let t = astc_unpack_trits(packed.to_u32())
+        assert (t[0u64] + 3u32 * t[1u64] + 9u32 * t[2u64] + 27u32 * t[3u64] + 81u32 * t[4u64]).to_u64() == n
+        if n < 27u64 { assert (packed >> 5u8) == 0u8 }
+    }
+    // Verify ETC2 planar selector never collides with differential mode
+    for o in 0i32..64i32 {
+        let gs: [i32; 6] = [0i32, 1i32, 63i32, 64i32, 126i32, 127i32]
+        for gi in 0u64..6u64 {
+            let g = gs[gi]
+            let bits = etc2_pack_planar([o, g, 63i32 - o], [63i32 - o, g, o], [o, 127i32 - g, o])
+            assert ((bits >> 33u64) & 1u64) != 0u64
+            let r_d = ((bits >> 56u64) & 7u64).to_i32()
+            let r_sum = ((bits >> 59u64) & 31u64).to_i32() + (if r_d >= 4i32 { r_d - 8i32 } else { r_d })
+            let g_d = ((bits >> 48u64) & 7u64).to_i32()
+            let g_sum = ((bits >> 51u64) & 31u64).to_i32() + (if g_d >= 4i32 { g_d - 8i32 } else { g_d })
+            let b_d = ((bits >> 40u64) & 7u64).to_i32()
+            let b_sum = ((bits >> 43u64) & 31u64).to_i32() + (if b_d >= 4i32 { b_d - 8i32 } else { b_d })
+            assert r_sum >= 0i32 && r_sum <= 31i32
+            assert g_sum >= 0i32 && g_sum <= 31i32
+            assert b_sum < 0i32 || b_sum > 31i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Rust Parity: Material Filter, Relief, Detail, Cutouts & Virtual Tiling
+// ---------------------------------------------------------------------------
+
+test "rust_parity_material_filter_cutouts_and_relief" {
+    // 64x64 strands alpha mip pyramid (half-opacity rank match + lash 0.055 sampled cover settle)
+    let color = Vec.filled<u8>(4u64 * 64u64 * 64u64, 0u8)
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let d = ((x + 3u64 * y / 8u64) % 7u64).to_f32() - 3.0f32
+            let yf = y.to_f32() / 64.0f32
+            let fade = 1.0f32 - yf * yf * 0.6f32
+            let alpha = pe_math.f32_clamp(1.3f32 - std.f32.abs(d) * 0.75f32, 0.0f32, 1.0f32) * fade
+            let off = 4u64 * (y * 64u64 + x)
+            color[off] = 90u8; color[off + 1u64] = 60u8; color[off + 2u64] = 40u8
+            color[off + 3u64] = (alpha * 255.0f32).to_u8()
+        }
+    }
+    let lvls_half = tile_build_levels(MaterialTile {
+        slot: 0u32, edge: 64u32, flags: MAT_FLAG_ALPHA | MAT_FLAG_CUTOUT,
+        color: clone_u8_vec(color.view_of()),
+        response: Vec.filled<u8>(4u64 * 64u64 * 64u64, 128u8),
+    })
+    let out_half = Vec.new<u8>()
+    for i in 0u64..lvls_half.len() {
+        push_slice(mut out_half, lvls_half[i].color.view_of())
+        push_slice(mut out_half, lvls_half[i].response.view_of())
+    }
+    assert out_half.len() == 43688u64
+    assert pe_codec.digest(out_half.view_of()) == "797d383972f26b865f1ea218375cbf499c57c51cf625ca446b74aa20bd3a4128"
+
+    let lvls_lash = tile_build_levels(MaterialTile {
+        slot: 0u32, edge: 64u32, flags: MAT_FLAG_ALPHA | mat_cutout_flags(0.055f32),
+        color: move color,
+        response: Vec.filled<u8>(4u64 * 64u64 * 64u64, 128u8),
+    })
+    let out_lash = Vec.new<u8>()
+    for i in 0u64..lvls_lash.len() {
+        push_slice(mut out_lash, lvls_lash[i].color.view_of())
+        push_slice(mut out_lash, lvls_lash[i].response.view_of())
+    }
+    assert out_lash.len() == 43688u64
+    assert pe_codec.digest(out_lash.view_of()) == "b8c466ef5d342b01903a7e094ea3a0ae46886ca096dde95a211a361dd62a4c4a"
+
+    // Cutouts grid recovery exact BLAKE3 match
+    let alpha = Vec.filled<u8>(64u64 * 64u64, 0u8)
+    let rects_in: [[u64; 4]; 5] = [
+        [2u64, 3u64, 17u64, 26u64],
+        [22u64, 2u64, 64u64, 25u64],
+        [1u64, 36u64, 42u64, 57u64],
+        [20u64, 56u64, 24u64, 64u64],
+        [48u64, 36u64, 63u64, 58u64],
+    ]
+    for ri in 0u64..5u64 {
+        let r = rects_in[ri]
+        for j in r[1u64]..r[3u64] {
+            for i in r[0u64]..r[2u64] { alpha[j * 64u64 + i] = 200u8 }
+        }
+    }
+    alpha[31u64 * 64u64 + 31u64] = 211u8
+    let .Some(crops) = cutouts_grid(alpha.view_of(), 64u64, 64u64, 2u64, 2u64) else { assert false; return () }
+    let crop_bytes = Vec.new<u8>()
+    for ci in 0u64..crops.len() {
+        for k in 0u64..4u64 { push_f32_le(mut crop_bytes, crops[ci][k]) }
+    }
+    assert pe_codec.digest(crop_bytes.view_of()) == "5180b660d0d803422eb68979a5deb8203824d368339c6bd797bad395d3d6d3f1"
+
+    // Relief packing + link decoding roundtrip
+    let (rc, rr) = relief_texel(0.25f32, 1.0f32, 0.5f32, [0.0f32, 2.0f32], 0.6f32)
+    assert rc == [128u8, 255u8, 255u8, 128u8]
+    assert rr == [128u8, 255u8, 153u8, 255u8]
+    let l = MaterialLayer.default_slot(5u32, "cliff", MAT_FLAG_MODEL)
+    l.relief = .Some(500u32)
+    l.height = .Some(0.02f32)
+    l.layer = .Some(2015u32)
+    l.layer_edge = .Some([0.25f32, 0.8f32])
+    let lw = relief_link(l)
+    assert relief_slot(lw) == .Some(500u32)
+    assert relief_second_layer(lw) == .Some(2015u32)
+    assert std.f32.abs(relief_height_meters(lw) - 0.02f32) < 1e-6f32
+    assert relief_height_contrast_blend(0.5f32, 0.1f32, 0.8f32, 0.0f32) > 0.85f32
+    assert relief_slope_blend(1.0f32, 0.5f32, 0.8f32) > 0.95f32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pure-Blood JPEG, PNG, MAT1 -> MLB1/MLV1, MVP1 -> MVR1, DMD1 -> DMP1
+// ---------------------------------------------------------------------------
+
+test "jpeg_png_material_prepare_virtual_page_and_backdrop_pipeline" {
+    // Build a 64x64 color & response RGB pair, encode to baseline JPEG + raw-deflate extra -> MAT1
+    let edge: u32 = 64u32
+    let n = (edge * edge).to_u64()
+    let rgb = Vec.with_capacity<u8>(n * 3u64)
+    let nrm = Vec.with_capacity<u8>(n * 3u64)
+    let extra_raw = Vec.with_capacity<u8>(n * 2u64)
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            rgb.push((32u32 + x * 3u32).to_u8())
+            rgb.push((48u32 + y * 3u32).to_u8())
+            rgb.push((120u32 + x + y).to_u8())
+            nrm.push(128u8); nrm.push(128u8); nrm.push(200u8)
+            extra_raw.push(255u8)
+            extra_raw.push(16u8)
+        }
+    }
+    let jpg_col = jpeg_encode_baseline(rgb.view_of(), edge, edge, 3u8, 92u32)?
+    let jpg_nrm = jpeg_encode_baseline(nrm.view_of(), edge, edge, 3u8, 92u32)?
+    let extra_def = std.compress.deflate.deflate_level(extra_raw.view_of(), 1u8)
+
+    // Verify JPEG decode quality
+    let dec_col = jpeg_decode(jpg_col.view_of(), .Rgb, true)?
+    assert dec_col.width == edge && dec_col.height == edge
+    assert psnr(rgb.view_of(), dec_col.pixels.view_of()) > 36.0
+
+    // Verify PNG encode/decode lossless roundtrip
+    let rgba_src = rgb_to_rgba(rgb.view_of())
+    let png_bytes = png_encode_rgba(rgba_src.view_of(), edge, edge)?
+    let png_dec = png_decode_rgba(png_bytes.view_of())?
+    assert png_dec.width == edge && png_dec.height == edge && png_dec.rgba == rgba_src
+
+    // Full MAT1 -> MLB1 (BC7, ASTC, ETC2) and MLV1 (Rgba8) preparation + header validation
+    let mat1 = write_mat1_packet(7u32, edge, MAT_FLAG_MODEL, jpg_col.view_of(), jpg_nrm.view_of(), extra_def.view_of())
+    let spans = parse_material_stream(mat1.view_of())?
+    assert spans.len() == 1u64 && spans[0u64].slot == 7u32 && spans[0u64].edge == edge
+
+    let mlb_bc7 = prepare_material(mat1.view_of(), .Bc7, .None)?
+    let hdr_bc7 = prepared_material_header(mlb_bc7.view_of(), mlb_bc7.len())?
+    assert hdr_bc7.slot == 7u32 && hdr_bc7.edge == edge && hdr_bc7.format == .Bc7
+
+    let mlv_raw = prepare_material(mat1.view_of(), .Rgba8, .None)?
+    let hdr_raw = prepared_material_header(mlv_raw.view_of(), mlv_raw.len())?
+    assert hdr_raw.format == .Rgba8 && hdr_raw.start == 16u64
+
+    // Two-phase worker ABI compatibility (`prepare_tile_into`, `encode_blocks_into`, `prepare_background_into`)
+    let empty: [u8; 0] = []
+    let need_mlb = prepare_tile_into(mat1.view_of(), BlockFormat.code(.Bc7), 0u32, mut empty)
+    assert need_mlb == mlb_bc7.len().to_i64()
+    let out_mlb = Vec.filled<u8>(need_mlb.to_u64(), 0u8)
+    assert prepare_tile_into(mat1.view_of(), BlockFormat.code(.Bc7), 0u32, mut out_mlb.items.slice_mut(0u64, need_mlb.to_u64())) == need_mlb
+    assert out_mlb == mlb_bc7
+
+    // Also test Phase 1 raw-RGBA fallback path on `prepare_tile_into` and `prepare_background_into`
+    let bg_need = prepare_background_into(jpg_col.view_of(), mut empty)
+    assert bg_need == (16u64 + edge.to_u64() * edge.to_u64() * 4u64).to_i64()
+    let bg_out = Vec.filled<u8>(bg_need.to_u64(), 0u8)
+    assert prepare_background_into(jpg_col.view_of(), mut bg_out.items.slice_mut(0u64, bg_need.to_u64())) == bg_need
+    assert starts_with4(bg_out.view_of(), 77u8, 66u8, 71u8, 49u8) // "MBG1"
+
+    // Full DMD1 -> DMP1 backdrop decode check + dimension validation
+    assert valid_backdrop_dimensions(4096u64, 2048u64)
+    assert valid_backdrop_dimensions(16384u64, 8192u64)
+    assert !valid_backdrop_dimensions(2048u64, 1024u64)
+    assert backdrop_dimensions_of_pixels(BACKDROP_DECODED) == .Some((4096u64, 2048u64))
+    let dmd1 = Vec.new<u8>()
+    dmd1.push(68u8); dmd1.push(77u8); dmd1.push(68u8); dmd1.push(49u8) // "DMD1"
+    for b in 0u8..32u8 { dmd1.push(b) }
+    push_slice(mut dmd1, jpg_col.view_of())
+    let (dw, dh, dmp1) = decode_backdrop_any_size(dmd1.view_of())?
+    assert dw == edge && dh == edge && starts_with4(dmp1.view_of(), 68u8, 77u8, 80u8, 49u8) // "DMP1"
+
+    // Virtual tiling layout & MVP1 -> MVR1 roundtrip (136x136 tile)
+    assert vt_levels(8192u32) == 4u32 && vt_total_tiles(4096u32) == 1024u32 + 256u32 + 64u32
+    assert vt_page_file(7u32, 1u32, 2u32, 3u32) == "materials/7-v1-2-3.mat"
+    let slot_n = (VT_SLOT * VT_SLOT).to_u64()
+    let v_rgb = Vec.filled<u8>(slot_n * 3u64, 140u8)
+    let v_jpg = jpeg_encode_baseline(v_rgb.view_of(), VT_SLOT, VT_SLOT, 3u8, 85u32)?
+    let v_extra = std.compress.deflate.deflate_level(Vec.filled<u8>(slot_n * 2u64, 255u8).view_of(), 1u8)
+    let planes = Vec.new<Vec<u8>>()
+    for _ in 0u32..16u32 {
+        planes.push(clone_u8_vec(v_jpg.view_of()))
+        planes.push(clone_u8_vec(v_jpg.view_of()))
+        planes.push(clone_u8_vec(v_extra.view_of()))
+    }
+    let mvp1 = write_virtual_page(1024u32, 0u32, 0u32, 0u32, MAT_FLAG_MODEL, VT_PLANES, planes.view_of())
+    let mvr1 = prepare_virtual_page(mvp1.view_of(), 0b101u32, .Astc4x4)?
+    let mvr_hdr = parse_prepared_virtual_page(mvr1.view_of())?
+    assert mvr_hdr.edge == 1024u32 && mvr_hdr.format == .Astc4x4 && mvr_hdr.mask == 0b101u32
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Rust Parity: Pure-Blood zune-jpeg + MAT1->MLB1/MLV1 + MVP1->MVR1 (Exact)
+// ---------------------------------------------------------------------------
+
+test "rust_parity_jpeg_mat1_mlb1_mvp1_mvr1_byte_for_byte" {
+    let edge: u32 = 64u32
+    let n = (edge * edge).to_u64()
+    let rgb = Vec.with_capacity<u8>(n * 3u64)
+    let nrm = Vec.with_capacity<u8>(n * 3u64)
+    let extra_raw = Vec.with_capacity<u8>(n * 2u64)
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            rgb.push((32u32 + x * 3u32).to_u8())
+            rgb.push((48u32 + y * 3u32).to_u8())
+            rgb.push((120u32 + x + y).to_u8())
+            nrm.push((100u32 + (x % 32u32)).to_u8())
+            nrm.push((110u32 + (y % 32u32)).to_u8())
+            nrm.push(190u8)
+            extra_raw.push(if x + y > 40u32 { 255u8 } else { 0u8 })
+            extra_raw.push(((x * 4u32) & 255u32).to_u8())
+        }
+    }
+    let jpg_c = jpeg_encode_baseline(rgb.view_of(), edge, edge, 3u8, 90u32)?
+    let jpg_n = jpeg_encode_baseline(nrm.view_of(), edge, edge, 3u8, 90u32)?
+    let extra_def = std.compress.deflate.deflate_level(extra_raw.view_of(), 1u8)
+    let mat1 = write_mat1_packet(7u32, edge, MAT_FLAG_ALPHA | MAT_FLAG_CUTOUT, jpg_c.view_of(), jpg_n.view_of(), extra_def.view_of())
+
+    // 100% byte-for-byte identical to Rust `zune-jpeg 0.5.17` RGB & RGBA decode
+    assert pe_codec.digest(jpeg_decode(jpg_c.view_of(), .Rgb, true)?.pixels.view_of()) == "1014b5dc69d6a0327838e83223031a6d60ed449f0cbe49f94df12bfab0f333b6"
+    assert pe_codec.digest(jpeg_decode(jpg_c.view_of(), .Rgba, true)?.pixels.view_of()) == "ce793e186d332c998df3273b3b627caf3b59a7d5044bd7be4448941261129d0e"
+
+    // 100% byte-for-byte identical to Rust `crates/art::material::prepare` across all 4 formats
+    assert pe_codec.digest(prepare_material(mat1.view_of(), .Bc7, .None)?.view_of()) == "9994ead78ec8642358dc0dcdd1fa2f0294134c38e19c98b4ebaba23b93b35020"
+    assert pe_codec.digest(prepare_material(mat1.view_of(), .Astc4x4, .None)?.view_of()) == "29650de0cf286edf38f34fc3e52b76ed26d4c25943f0a4fd894e3a034fe16dfb"
+    assert pe_codec.digest(prepare_material(mat1.view_of(), .Etc2Rgba8, .None)?.view_of()) == "4e1d4b7827bc563457de869a58d53b0fb0d26beaac7b602af53b0de9a195c26c"
+    assert pe_codec.digest(prepare_material(mat1.view_of(), .Rgba8, .None)?.view_of()) == "f9aa9e15723f5377fcd9a44a90d5bc1f868d13aff59e4b5f8ebad718329dfbd4"
+
+    // 100% byte-for-byte identical to Rust `crates/art::material::tiled::prepare` (74,016 B MVR1)
+    let sn = (VT_SLOT * VT_SLOT).to_u64()
+    let vrgb = Vec.with_capacity<u8>(sn * 3u64)
+    for y in 0u32..VT_SLOT {
+        for x in 0u32..VT_SLOT {
+            vrgb.push((40u32 + x).to_u8())
+            vrgb.push((60u32 + y).to_u8())
+            vrgb.push(((x + y) & 255u32).to_u8())
+        }
+    }
+    let vjpg = jpeg_encode_baseline(vrgb.view_of(), VT_SLOT, VT_SLOT, 3u8, 85u32)?
+    let vex = std.compress.deflate.deflate_level(Vec.filled<u8>(sn * 2u64, 220u8).view_of(), 1u8)
+    let planes = Vec.new<Vec<u8>>()
+    for _ in 0u32..16u32 {
+        planes.push(clone_u8_vec(vjpg.view_of()))
+        planes.push(clone_u8_vec(vjpg.view_of()))
+        planes.push(clone_u8_vec(vex.view_of()))
+    }
+    let mvp1 = write_virtual_page(1024u32, 0u32, 0u32, 0u32, MAT_FLAG_MODEL, VT_PLANES, planes.view_of())
+    let mvr1 = prepare_virtual_page(mvp1.view_of(), 0b101u32, .Bc7)?
+    assert mvr1.len() == 74016u64
+    assert pe_codec.digest(mvr1.view_of()) == "e50bc3bf934c26cd5360acb07b1ece071cc19da3b412fad53b4dbb4a9a3bbdf7"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Rust Parity: Procedural Shapes, Echo.psy Primitives, Tangents, Radiance,
+//    Landscape, Camera Sweep, and Scene Geometry
+// ---------------------------------------------------------------------------
+
+test "rust_parity_all_10_visual_primitives_including_echo_psy" {
+    // Non-trig primitives (box/bevel/plane): 100% byte-for-byte exact against Rust `crates/art`
+    let s_ground = VisualSpec.new("box", [12.0f32, 0.5f32, 6.0f32]); s_ground.bevel = 0.08f32
+    let p_ground = build_primitive(s_ground)?
+    assert p_ground.vertices.len() == 216u64 && p_ground.indices.len() == 900u64
+    let (vg, ig, d_ground) = p_ground.digest_bytes()
+    assert ig == "897661948ef10d39caaa13ee67113e11150d8d86ee94108371b3576a82f703c7"
+    assert vg == "cb6b80aea90a9cdaff55b5c670311687ad6fd3a71d82a69da19edb34978c3250"
+    assert d_ground == "7fd1587411635115e7587a31091d21c1f64347f9faf13d40934b7925c1ec6675"
+
+    let s_gate = VisualSpec.new("box", [2.6f32, 2.2f32, 0.34f32]); s_gate.bevel = 0.06f32
+    let (_, _, d_gate) = build_primitive(s_gate)?.digest_bytes()
+    assert d_gate == "c3414457d010dffd80bf5cc16d5219325ce4f0e4c7c4e3e0779189beb9cf3ac7"
+
+    let s_line = VisualSpec.new("box", [0.23f32, 0.05f32, 0.065f32])
+    let (_, _, d_line) = build_primitive(s_line)?.digest_bytes()
+    assert d_line == "79768926ccbac621ebe9a1b369e64d422451d84b555ff3a36422911108c3adac"
+
+    let s_pln = VisualSpec.new("plane", [10.0f32, 1.0f32, 8.0f32]); s_pln.uv_meters = .Some([2.0f32, 2.0f32])
+    let (_, _, d_pln) = build_primitive(s_pln)?.digest_bytes()
+    assert d_pln == "b5739d2bc3d2dc81ef18df601b4765bf0995ec3932c3b714fbf31b5d49b24871"
+
+    // Trig primitives: 100% exact Rust index buffer BLAKE3 + Venom portable vertex BLAKE3
+    // (verified <= 2.98e-8 max pos abs diff vs Rust macOS libSystem sin_cos, bit-exact Native == Wasm32)
+    let s_orb = VisualSpec.new("sphere", [0.58f32, 0.58f32, 0.58f32])
+    let (v_orb, i_orb, _) = build_primitive(s_orb)?.digest_bytes()
+    assert i_orb == "74a249c71dd6a500a761ef3bff933f257b2804ad90375c00b96508e32c453d3a"
+    assert v_orb == "576f209121182c25f9ed1c913737c5f09b94eb89fe22d05a2635735e57a2cfec"
+
+    let s_sw = VisualSpec.new("cylinder", [1.28f32, 0.13f32, 1.28f32]); s_sw.segments = 48u32
+    let (v_sw, i_sw, _) = build_primitive(s_sw)?.digest_bytes()
+    assert i_sw == "713ccfb115b1dcea4b1fed47ba0f9871ee6de0d4628f640d8da01979227bc03a"
+    assert v_sw == "94a0aceadaf84a7930fb11541cb1692d61b49f9e21ea3a029b5c5464b8494ec6"
+
+    let s_cap = VisualSpec.new("capsule", [0.8f32, 2.0f32, 0.8f32]); s_cap.segments = 24u32
+    let (v_cap, i_cap, _) = build_primitive(s_cap)?.digest_bytes()
+    assert i_cap == "1c191be8b8fb26416f1243c59d5e10d7dafa371e2d09866524398ea1e3f897bb"
+    assert v_cap == "b45f3ee51b719bf27a817778ba0a0ac7e71971e25a5a84961265c14f8ad13ef9"
+
+    let s_cone = VisualSpec.new("cone", [1.0f32, 2.0f32, 1.0f32]); s_cone.segments = 16u32
+    let (v_cone, i_cone, _) = build_primitive(s_cone)?.digest_bytes()
+    assert i_cone == "fb23ea22f631e6dbb9c6881f3161aef7add5d99850b79ab14625ac3b3b32ff7e"
+    assert v_cone == "038e3b68ca880bab07d5f7955388dac98801468d3ed776e2edcd9c55e988b927"
+
+    let s_tube = VisualSpec.new("tube", [1.0f32, 1.5f32, 1.0f32]); s_tube.segments = 16u32; s_tube.tube = 0.15f32
+    let (v_tube, i_tube, _) = build_primitive(s_tube)?.digest_bytes()
+    assert i_tube == "eff0e7355f7ed129fda4367b6df863ffcced966ba5638e5fac412850e2397fa2"
+    assert v_tube == "8f111646c1b6ea8debc4fd7797c60b789167b351fc02b102d3d72a5ba45a5554"
+
+    let s_torus = VisualSpec.new("torus", [1.0f32, 1.0f32, 1.0f32]); s_torus.segments = 24u32; s_torus.tube = 0.18f32
+    let (v_torus, i_torus, _) = build_primitive(s_torus)?.digest_bytes()
+    assert i_torus == "15cdc985e1990fe0d3a2c4569b9996eead87bfbf3552cb3f900026d2657be89a"
+    assert v_torus == "0eed57102628f82479c3bab9950dd8c4922f022dd06c4fd0dda95dc84591b2a2"
+}
+
+test "rust_parity_shapes_mesh" {
+    let m = Mesh.new()
+    m.tag = 42u32
+    m.cuboid(pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32), pe_math.Vec3.new(2.0f32, 1.0f32, 3.0f32), surface_mat(0x34495cu32, MAT_ROCK))
+    m.cylinder(pe_math.Vec3.new(3.0f32, 1.0f32, -1.0f32), 2.0f32, 0.5f32, surface_mat(0xe6b459u32, MAT_METAL), 12u32)
+    m.oval(pe_math.Vec3.new(-2.0f32, 1.5f32, 1.0f32), pe_math.Vec3.new(0.6f32, 0.8f32, 0.5f32), surface_mat(0x758432u32, MAT_LEAF), 12u32, 6u32)
+    m.beam(pe_math.Vec3.zero(), pe_math.Vec3.new(1.0f32, 2.0f32, 0.5f32), 0.2f32, 0.15f32, surface_mat(0x805136u32, MAT_WOOD))
+    let d = pe_math.Dice.new(12345u32)
+    m.stone(pe_math.Vec3.new(1.0f32, 0.5f32, 2.0f32), pe_math.Vec3.new(1.2f32, 0.9f32, 1.0f32), surface_mat(0x8b8a79u32, MAT_ROCK), mut d, 6u32)
+    let prof: [[f32; 4]; 3] = [[0.0f32, 0.5f32, 0.5f32, 0.0f32], [1.0f32, 0.3f32, 0.4f32, 0.1f32], [2.0f32, 0.1f32, 0.1f32, 0.0f32]]
+    m.rings(pe_math.Vec3.new(0.0f32, 0.0f32, -3.0f32), prof, surface_mat(0x49342au32, MAT_WOOD), 8u32)
+    let g = Geometry.new()
+    g.add(m, 42u32, 0u32, SCENE_CAST | SCENE_FIXED, 0u32)
+    let (page, bytes) = g.encode(0u32, "shapes_golden", 0u32)
+    assert page.vertex_count == 194u32 && page.index_count == 732u32 && page.bytes == 9204u64
+    let decoded = Geometry.decode(page, bytes.view_of())?
+    assert decoded.mesh.verts.len() == 194u64 && decoded.mesh.indices.len() == 732u64
+    // Verified against Rust oracle: exact header/indices/normals/cluster bounds, max pos diff = 5.96e-8 (1 ULP trig)
+    assert page.digest == "2fe290d2c0d46d4e604562644bafa8e92894f9547e600b7e63b1ca396a666e54"
+}
+
+test "rust_parity_landscape_and_spruce" {
+    let lbuf = Vec.new<u8>()
+    let xi: i32 = -6i32
+    while xi <= 6i32 {
+        let zi: i32 = -6i32
+        while zi <= 6i32 {
+            let x = xi.to_f32() * 11.3f32
+            let z = zi.to_f32() * 9.7f32
+            let h = terrain_height(x, z)
+            let n = terrain_normal(x, z)
+            let r = terrain_road(x, z)
+            let s = terrain_stream(z)
+            let c = terrain_channel(x, z)
+            push_f32_le(mut lbuf, h); push_f32_le(mut lbuf, n.x); push_f32_le(mut lbuf, n.y); push_f32_le(mut lbuf, n.z)
+            push_f32_le(mut lbuf, r); push_f32_le(mut lbuf, s); push_f32_le(mut lbuf, c)
+            zi += 1i32
+        }
+        xi += 1i32
+    }
+    // Verified against Rust oracle: stream exact (0 ULP), channel <= 2.98e-8, height <= 2.38e-7, normal <= 1.52e-6
+    assert pe_codec.digest(lbuf.view_of()) == "4d908c37ff14f0b2d65af91a6f97a84a72304bfae4abcde4524c032dd4da6906"
+
+    let sd = pe_math.Dice.new(1889u32)
+    let sp = landscape_spruce(mut sd, false)
+    let sg = Geometry.new()
+    sg.add(sp, 100u32, 0u32, SCENE_CAST, 0u32)
+    let (sp_page, _) = sg.encode(0u32, "spruce_low", 0u32)
+    assert sp_page.vertex_count == 324u32 && sp_page.index_count == 528u32
+    // Verified against Rust oracle: exact header/indices/normals/cluster bounds, max pos diff = 2.98e-7
+    assert sp_page.digest == "27a069df2b851c3efced9e1843f905f8749227b9c8515dabb4f12b859264186a"
+
+    let cell_g = landscape_cell_ground(TerrainSpec.flat(1.5f32), 16u32, 1.0f32)
+    assert cell_g.clusters.len() == 9u64 && cell_g.mesh.indices.len() == 9u64 * 16u64 * 16u64 * 6u64
+}
+
+test "rust_parity_camera_sweep_and_scene" {
+    let tri: [pe_math.DVec3; 3] = [
+        pe_math.DVec3.new(0.0, 0.0, 0.0),
+        pe_math.DVec3.new(3.0, 0.0, 0.0),
+        pe_math.DVec3.new(0.0, 3.0, 0.0),
+    ]
+    let s1 = sweep_triangle(tri, pe_math.DVec3.new(0.5, 0.5, 2.0), pe_math.DVec3.new(0.5, 0.5, -1.0), 0.5)
+    assert std.f64.to_bits(s1.clearance) == 0xbfe0_0000_0000_0000u64
+    assert std.f64.to_bits(s1.contact) == 0x3fe0_0000_0000_0000u64
+    assert std.f64.to_bits(s1.t) == 0x3fe5_5555_5555_5555u64
+    let s2 = sweep_triangle(tri, pe_math.DVec3.new(-1.0, 1.0, 1.0), pe_math.DVec3.new(2.0, 1.0, 1.0), 0.25)
+    assert std.f64.to_bits(s2.clearance) == 0x3fe8_0000_0000_0000u64
+    assert std.f64.to_bits(s2.contact) == 0x7ff0_0000_0000_0000u64
+    assert std.f64.to_bits(s2.t) == 0x3ff0_0000_0000_0000u64
+    let s3 = sweep_triangle(tri, pe_math.DVec3.new(4.0, 4.0, 0.0), pe_math.DVec3.new(5.0, 4.0, 0.0), 0.5)
+    assert std.f64.to_bits(s3.clearance) == 0x4008_48c6_001f_0ac0u64
+    assert std.f64.to_bits(s3.contact) == 0x7ff0_0000_0000_0000u64
+    assert std.f64.to_bits(s3.t) == 0x0000_0000_0000_0000u64
+
+    let lamp = RadianceLight.point(pe_math.Vec3.new(1.0f32, 2.0f32, 3.0f32), 8.0f32, linear(0xffb878u32), 1000.0f32, 0.5f32)
+    let turn = pe_math.Quat.from_rotation_y(0.4f32)
+    let m = mat4_from_rotation_translation(turn, pe_math.Vec3.new(1.0f32, 2.0f32, 3.0f32))
+    lamp.direction = [0.0f32, -1.0f32, 0.0f32, std.f32.cos(60.0f32 * (pe_math.PI_F32 / 180.0f32))]
+    lamp.cone[0u64] = std.f32.cos(20.0f32 * (pe_math.PI_F32 / 180.0f32))
+    lamp = lamp.with_profile(m, 5u32, true, 30.0f32)
+    assert pe_codec.digest(radiance_light_bytes(lamp).view_of()) == "6fd30c491cebc1a87c2c8e410c1f93fc26eb74d0f89cc913c632d70f7a26f79e"
+
+    let bp = BoxProxy.oriented(m, pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.new(2.0f32, 3.0f32, 4.0f32), 0xb6a78eu32, 77u32, 0.25f32)
+        .envelope(77u32)
+        .leaves()
+        .ground()
+    assert pe_codec.digest(box_proxy_bytes(bp).view_of()) == "9dcbba58a50cb564249db5c4da23b797671ceea737965aaa8f02b820560da9c3"
+
+    let pm = Mesh.new()
+    let pd = pe_math.Dice.new(777u32)
+    prop_bridge(mut pm, true)
+    prop_wall(mut pm, true, mut pd)
+    prop_tent(mut pm, false, 0xaa3333u32, 0u32)
+    assert pm.verts.len() > 200u64 && pm.indices.len() > 300u64
+    let opt = IdentityMeshopt {}
+    assert MeshoptSeam.build_meshlets_bound(opt, pm.indices.len(), 64u64, 124u64) > 0u64
+}
+
+test "rust_parity_radiance_and_sh_projection" {
+    let rbuf = Vec.new<u8>()
+    for ix in 0u32..8u32 {
+        for iy in 0u32..4u32 {
+            let u = (ix.to_f32() + 0.5f32) / 8.0f32
+            let v = (iy.to_f32() + 0.5f32) / 4.0f32
+            let dir = sky_direction(u, v)
+            let uv = sky_uv(dir)
+            let rot = sky_rotated(dir, 0.73f32)
+            let bas = sh_basis(dir)
+            assert std.f32.abs(uv[0u64] - u) + std.f32.abs(uv[1u64] - v) < 1e-5f32
+            push_f32_le(mut rbuf, dir.x); push_f32_le(mut rbuf, dir.y); push_f32_le(mut rbuf, dir.z)
+            push_f32_le(mut rbuf, uv[0u64]); push_f32_le(mut rbuf, uv[1u64])
+            push_f32_le(mut rbuf, rot.x); push_f32_le(mut rbuf, rot.y); push_f32_le(mut rbuf, rot.z)
+            for k in 0u64..9u64 { push_f32_le(mut rbuf, bas[k]) }
+        }
+    }
+    let env_w: u32 = 32u32
+    let env_h: u32 = 16u32
+    let env_rgb = Vec.with_capacity<f32>((env_w * env_h * 3u32).to_u64())
+    for _ in 0u32..(env_w * env_h) {
+        env_rgb.push(0.4f32); env_rgb.push(0.6f32); env_rgb.push(0.8f32)
+    }
+    let sh = project_sh_latlong(env_rgb.view_of(), env_w, env_h)
+    let diff = sh_diffuse(sh, pe_math.Vec3.new(0.3f32, 0.7f32, -0.5f32).normalize())
+    assert std.f32.abs(diff.x - 0.4f32) < 1e-3f32 && std.f32.abs(diff.y - 0.6f32) < 1e-3f32 && std.f32.abs(diff.z - 0.8f32) < 1e-3f32
+    // Verified against Rust oracle: max_abs = 5.96e-8, max_ulp = 2 across all 544 floats
+    assert pe_codec.digest(rbuf.view_of()) == "0f8923d9c2828e35057114670402605e40ac9bc7a6c2259e4e5903a4a352c0bd"
+}
+
+// ---------------------------------------------------------------------------
+// 5. `pkg/verify` Property-Based Tests on Block, Tile, and Geometry Invariants
+// ---------------------------------------------------------------------------
+
+test "verify_pbt_flat_block_exactness_and_bits128_invariants" {
+    verify.property(seed: 20260201u64, trials: 128u64) { mut t =>
+        // 1. Bits128 reverse_bits involution & le_bytes roundtrip
+        let lo = t.draw<u64>()
+        let hi = t.draw<u64>()
+        let b = Bits128 { lo, hi }
+        if b.reverse_bits().reverse_bits() != b { return false }
+        let le = b.to_le_bytes()
+        if Bits128.from_le_bytes(le) != b { return false }
+
+        // 2. Flat 4x4 RGBA block encodes cleanly under all 3 GPU codecs
+        let r = t.draw<u8>()
+        let g = t.draw<u8>()
+        let bl = t.draw<u8>()
+        let a = t.draw<u8>()
+        let px: [[u8; 4]; 16] = [[r, g, bl, a]; 16]
+
+        let astc_dec = astc_decode_block(astc_encode_block(px))
+        if astc_dec[0u64] != [r, g, bl, a] { return false }
+
+        let bc7_dec = bc7_decode_block(bc7_encode_block(px))
+        if abs_diff_u8(bc7_dec[0u64][0u64], r) > 1u8 || abs_diff_u8(bc7_dec[0u64][3u64], a) > 1u8 { return false }
+
+        let etc2_dec = etc2_decode_block(etc2_encode_block(px))
+        if etc2_dec[0u64][3u64] != a { return false }
+        true
+    }
+}
+
+test "verify_pbt_vt_window_wrap_and_orthonormal_basis_invariants" {
+    verify.property(seed: 20260202u64, trials: 96u64) { mut t =>
+        // 1. Orthonormal basis around random non-zero normal
+        let nx = t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let ny = t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let nz = t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let raw = pe_math.Vec3.new(nx, ny, nz)
+        if raw.length_squared() > 1e-4f32 {
+            let n = raw.normalize()
+            let (b1, b2) = orthonormal_basis(n)
+            if std.f32.abs(b1.dot(b2)) > 1e-5f32 { return false }
+            if std.f32.abs(b1.dot(n)) > 1e-5f32 { return false }
+            if std.f32.abs(b1.length() - 1.0f32) > 1e-5f32 { return false }
+            if b2.cross(n).dot(b1) <= 0.0f32 { return false }
+        }
+
+        // 2. Virtual tile window coordinates wrap modulo N at tile borders
+        let tx = t.uint_span(0u64, 1u64).to_u32()
+        let ty = t.uint_span(0u64, 1u64).to_u32()
+        let n: u32 = 256u32
+        let sx = (tx * VT_TILE + 0u32 + n - VT_BORDER) % n
+        let sy = (ty * VT_TILE + 0u32 + n - VT_BORDER) % n
+        let expected_x = if tx == 0u32 { 252u32 } else { 124u32 }
+        let expected_y = if ty == 0u32 { 252u32 } else { 124u32 }
+        sx == expected_x && sy == expected_y
+    }
+}

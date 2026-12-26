@@ -1,0 +1,677 @@
+/// Pure-Blood deterministic Khronos BC7 (Modes 5 & 6) block encoder — vectorized onto
+/// Venom v4 hardware SIMD (`std.simd.{f32x8, f32x4, i32x4, u32x8}`), 0-ULP bit-exact
+/// parity with `crates/art/src/material/bc7.rs` (`f51dca77f`).
+/// - Mode 6: 1 subset, 7+1 p-bit RGBA endpoints, 4-bit shared indices.
+/// - Mode 5: 1 subset, 7-bit RGB + 8-bit A endpoints, independent 2-bit RGB and 2-bit A indices.
+namespace art
+
+priv const BC7_WEIGHTS4: [u32; 16] = [
+    0u32, 4u32, 9u32, 13u32, 17u32, 21u32, 26u32, 30u32,
+    34u32, 38u32, 43u32, 47u32, 51u32, 55u32, 60u32, 64u32,
+]
+
+priv const BC7_WEIGHTS2: [u32; 4] = [0u32, 21u32, 43u32, 64u32]
+
+/// Encoded BC7 byte size for `width x height` pixels (including sub-4x4 mips).
+@deterministic
+@inline
+pub fn bc7_encoded_bytes(width: u32, height: u32) -> u64 {
+    div_ceil_u32(width, 4u32).to_u64() * div_ceil_u32(height, 4u32).to_u64() * 16u64
+}
+
+/// Encode an RGBA8 image (or 4-row-aligned strip) into BC7 blocks.
+@deterministic
+pub fn bc7_encode_rgba(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bx = div_ceil_u64(w, 4u64)
+    let by = div_ceil_u64(h, 4u64)
+    let out = Vec.with_capacity<u8>(bx * by * 16u64)
+    for ty in 0u64..by {
+        for tx in 0u64..bx {
+            let block = extract_block_4x4(rgba, w, h, tx, ty)
+            let packed = bc7_encode_block(block)
+            for k in 0u64..16u64 {
+                out.push(packed[k])
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn quantize_endpoint_m6(ep: [f32; 4]) -> ([u8; 4], u8, [u8; 4]) {
+    let target_v = std.simd.f32x4.clamp(std.simd.f32x4.from_array(ep), 0.0f32, 255.0f32)
+    let target = std.simd.f32x4.to_array(target_v)
+    let best_p: u8 = 0u8
+    let best_err: f32 = std.f32.MAX
+    let best_q7: [u8; 4] = [0u8; 4]
+    let best_u8: [u8; 4] = [0u8; 4]
+    for p in 0u8..2u8 {
+        let pf = p.to_f32()
+        let scaled = std.simd.f32x4.to_array((target_v - std.simd.f32x4.splat(pf)) * std.simd.f32x4.splat(0.5f32))
+        let r_v = std.simd.f32x4.clamp(
+            std.simd.f32x4.from_array([
+                std.f32.round(scaled[0u64]),
+                std.f32.round(scaled[1u64]),
+                std.f32.round(scaled[2u64]),
+                std.f32.round(scaled[3u64]),
+            ]),
+            0.0f32,
+            127.0f32,
+        )
+        let ka = std.simd.f32x4.to_array(r_v)
+        let q7: [u8; 4] = [ka[0u64].to_u8(), ka[1u64].to_u8(), ka[2u64].to_u8(), ka[3u64].to_u8()]
+        let u8v: [u8; 4] = [
+            (q7[0u64] << 1u8) | p,
+            (q7[1u64] << 1u8) | p,
+            (q7[2u64] << 1u8) | p,
+            (q7[3u64] << 1u8) | p,
+        ]
+        let val_v = std.simd.f32x4.from_array([
+            u8v[0u64].to_f32(), u8v[1u64].to_f32(), u8v[2u64].to_f32(), u8v[3u64].to_f32(),
+        ])
+        let d = target_v - val_v
+        let err = std.simd.f32x4.reduce_add(d * d)
+        let _ = target
+        if err < best_err {
+            best_err = err
+            best_p = p
+            best_q7 = q7
+            best_u8 = u8v
+        }
+    }
+    (best_q7, best_p, best_u8)
+}
+
+@deterministic
+priv fn pack_mode6(e0: [u8; 4], e1: [u8; 4], p0: u8, p1: u8, idx: [u8; 16]) -> [u8; 16] {
+    let bits = Bits128.from_u64(1u64 << 6u64)
+    let pos: u32 = 7u32
+    for c in 0u64..4u64 {
+        bits = bits.or_shl_u64((e0[c] & 0x7fu8).to_u64(), pos)
+        pos += 7u32
+        bits = bits.or_shl_u64((e1[c] & 0x7fu8).to_u64(), pos)
+        pos += 7u32
+    }
+    bits = bits.or_shl_u64((p0 & 1u8).to_u64(), 63u32)
+    bits = bits.or_shl_u64((p1 & 1u8).to_u64(), 64u32)
+    bits = bits.or_shl_u64((idx[0u64] & 0x7u8).to_u64(), 65u32)
+    pos = 68u32
+    for k in 1u64..16u64 {
+        bits = bits.or_shl_u64((idx[k] & 0xfu8).to_u64(), pos)
+        pos += 4u32
+    }
+    bits.to_le_bytes()
+}
+
+@deterministic
+priv fn pack_mode5(
+    c0: [u8; 3],
+    c1: [u8; 3],
+    a0: u8,
+    a1: u8,
+    c_idx: [u8; 16],
+    a_idx: [u8; 16],
+) -> [u8; 16] {
+    let bits = Bits128.from_u64(1u64 << 5u64)
+    let pos: u32 = 8u32
+    for c in 0u64..3u64 {
+        bits = bits.or_shl_u64((c0[c] & 0x7fu8).to_u64(), pos)
+        pos += 7u32
+        bits = bits.or_shl_u64((c1[c] & 0x7fu8).to_u64(), pos)
+        pos += 7u32
+    }
+    bits = bits.or_shl_u64(a0.to_u64(), 50u32)
+    bits = bits.or_shl_u64(a1.to_u64(), 58u32)
+    bits = bits.or_shl_u64((c_idx[0u64] & 1u8).to_u64(), 66u32)
+    pos = 67u32
+    for k in 1u64..16u64 {
+        bits = bits.or_shl_u64((c_idx[k] & 0x3u8).to_u64(), pos)
+        pos += 2u32
+    }
+    bits = bits.or_shl_u64((a_idx[0u64] & 1u8).to_u64(), 97u32)
+    pos = 98u32
+    for k in 1u64..16u64 {
+        bits = bits.or_shl_u64((a_idx[k] & 0x3u8).to_u64(), pos)
+        pos += 2u32
+    }
+    bits.to_le_bytes()
+}
+
+/// 8-wide SoA split of a 4x4 RGBA8 block (`[0..8]` and `[8..16]` in `simd<f32, 8>`).
+@derive(Copy)
+priv struct BlockSoa8 {
+    r0: simd<f32, 8>, r1: simd<f32, 8>
+    g0: simd<f32, 8>, g1: simd<f32, 8>
+    b0: simd<f32, 8>, b1: simd<f32, 8>
+    a0: simd<f32, 8>, a1: simd<f32, 8>
+}
+
+@deterministic @inline
+priv fn BlockSoa8.from_pixels(p: [[u8; 4]; 16]) -> BlockSoa8 {
+    BlockSoa8 {
+        r0: std.simd.f32x8.from_array([p[0u64][0u64].to_f32(), p[1u64][0u64].to_f32(), p[2u64][0u64].to_f32(), p[3u64][0u64].to_f32(), p[4u64][0u64].to_f32(), p[5u64][0u64].to_f32(), p[6u64][0u64].to_f32(), p[7u64][0u64].to_f32()]),
+        r1: std.simd.f32x8.from_array([p[8u64][0u64].to_f32(), p[9u64][0u64].to_f32(), p[10u64][0u64].to_f32(), p[11u64][0u64].to_f32(), p[12u64][0u64].to_f32(), p[13u64][0u64].to_f32(), p[14u64][0u64].to_f32(), p[15u64][0u64].to_f32()]),
+        g0: std.simd.f32x8.from_array([p[0u64][1u64].to_f32(), p[1u64][1u64].to_f32(), p[2u64][1u64].to_f32(), p[3u64][1u64].to_f32(), p[4u64][1u64].to_f32(), p[5u64][1u64].to_f32(), p[6u64][1u64].to_f32(), p[7u64][1u64].to_f32()]),
+        g1: std.simd.f32x8.from_array([p[8u64][1u64].to_f32(), p[9u64][1u64].to_f32(), p[10u64][1u64].to_f32(), p[11u64][1u64].to_f32(), p[12u64][1u64].to_f32(), p[13u64][1u64].to_f32(), p[14u64][1u64].to_f32(), p[15u64][1u64].to_f32()]),
+        b0: std.simd.f32x8.from_array([p[0u64][2u64].to_f32(), p[1u64][2u64].to_f32(), p[2u64][2u64].to_f32(), p[3u64][2u64].to_f32(), p[4u64][2u64].to_f32(), p[5u64][2u64].to_f32(), p[6u64][2u64].to_f32(), p[7u64][2u64].to_f32()]),
+        b1: std.simd.f32x8.from_array([p[8u64][2u64].to_f32(), p[9u64][2u64].to_f32(), p[10u64][2u64].to_f32(), p[11u64][2u64].to_f32(), p[12u64][2u64].to_f32(), p[13u64][2u64].to_f32(), p[14u64][2u64].to_f32(), p[15u64][2u64].to_f32()]),
+        a0: std.simd.f32x8.from_array([p[0u64][3u64].to_f32(), p[1u64][3u64].to_f32(), p[2u64][3u64].to_f32(), p[3u64][3u64].to_f32(), p[4u64][3u64].to_f32(), p[5u64][3u64].to_f32(), p[6u64][3u64].to_f32(), p[7u64][3u64].to_f32()]),
+        a1: std.simd.f32x8.from_array([p[8u64][3u64].to_f32(), p[9u64][3u64].to_f32(), p[10u64][3u64].to_f32(), p[11u64][3u64].to_f32(), p[12u64][3u64].to_f32(), p[13u64][3u64].to_f32(), p[14u64][3u64].to_f32(), p[15u64][3u64].to_f32()]),
+    }
+}
+
+/// Encode a single 4x4 RGBA8 block into 16 bytes of Khronos BC7 (Mode 5 or Mode 6).
+@deterministic
+pub fn bc7_encode_block(pixels: [[u8; 4]; 16]) -> [u8; 16] {
+    let soa = BlockSoa8.from_pixels(pixels)
+    let lo_r = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.r0, soa.r1)).to_u8()
+    let hi_r = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.r0, soa.r1)).to_u8()
+    let lo_g = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.g0, soa.g1)).to_u8()
+    let hi_g = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.g0, soa.g1)).to_u8()
+    let lo_b = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.b0, soa.b1)).to_u8()
+    let hi_b = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.b0, soa.b1)).to_u8()
+    let lo_a = std.simd.f32x8.reduce_min(std.simd.f32x8.min(soa.a0, soa.a1)).to_u8()
+    let hi_a = std.simd.f32x8.reduce_max(std.simd.f32x8.max(soa.a0, soa.a1)).to_u8()
+    let lo: [u8; 4] = [lo_r, lo_g, lo_b, lo_a]
+    let hi: [u8; 4] = [hi_r, hi_g, hi_b, hi_a]
+    if lo_r == hi_r && lo_g == hi_g && lo_b == hi_b && lo_a == hi_a {
+        let ep: [f32; 4] = [lo_r.to_f32(), lo_g.to_f32(), lo_b.to_f32(), lo_a.to_f32()]
+        let (q7, p, _) = quantize_endpoint_m6(ep)
+        let zeros: [u8; 16] = [0u8; 16]
+        return pack_mode6(q7, q7, p, p, zeros)
+    }
+    // Exact integer sums (<= 4080, zero rounding error in f32)
+    let sum: [f32; 4] = [
+        std.simd.f32x8.reduce_add(soa.r0 + soa.r1),
+        std.simd.f32x8.reduce_add(soa.g0 + soa.g1),
+        std.simd.f32x8.reduce_add(soa.b0 + soa.b1),
+        std.simd.f32x8.reduce_add(soa.a0 + soa.a1),
+    ]
+    let (m6, err6) = encode_mode6(pixels, soa, lo, hi, sum)
+    let rgb_span = max_u8(max_u8(hi_r - lo_r, hi_g - lo_g), hi_b - lo_b)
+    let alpha_span = hi_a - lo_a
+    if alpha_span > 8u8 && rgb_span > 4u8 {
+        let (m5, err5) = encode_mode5(pixels, soa, lo, hi, sum)
+        if err5 < err6 {
+            return m5
+        }
+    }
+    m6
+}
+
+@deterministic @inline
+priv fn argminmax_16(v0: simd<f32, 8>, v1: simd<f32, 8>) -> (u64, u64) {
+    let a0 = std.simd.f32x8.to_array(v0)
+    let a1 = std.simd.f32x8.to_array(v1)
+    let min_v: f32 = std.f32.MAX
+    let max_v: f32 = -std.f32.MAX
+    let min_i: u64 = 0u64
+    let max_i: u64 = 0u64
+    for k in 0u64..8u64 {
+        let t = a0[k]
+        if t < min_v { min_v = t; min_i = k }
+        if t > max_v { max_v = t; max_i = k }
+    }
+    for k in 0u64..8u64 {
+        let t = a1[k]
+        if t < min_v { min_v = t; min_i = k + 8u64 }
+        if t > max_v { max_v = t; max_i = k + 8u64 }
+    }
+    (min_i, max_i)
+}
+
+@deterministic
+priv fn encode_mode6(
+    pixels: [[u8; 4]; 16],
+    soa: BlockSoa8,
+    lo: [u8; 4],
+    hi: [u8; 4],
+    sum: [f32; 4],
+) -> ([u8; 16], i64) {
+    let mean_v = std.simd.f32x4.from_array(sum) * std.simd.f32x4.splat(1.0f32 / 16.0f32)
+    let mean = std.simd.f32x4.to_array(mean_v)
+    let dom: u64 = 0u64
+    let best_span: u8 = 0u8
+    for c in 0u64..4u64 {
+        let span = hi[c] - lo[c]
+        if span > best_span {
+            best_span = span
+            dom = c
+        }
+    }
+    let dr0 = soa.r0 - std.simd.f32x8.splat(mean[0u64])
+    let dr1 = soa.r1 - std.simd.f32x8.splat(mean[0u64])
+    let dg0 = soa.g0 - std.simd.f32x8.splat(mean[1u64])
+    let dg1 = soa.g1 - std.simd.f32x8.splat(mean[1u64])
+    let db0 = soa.b0 - std.simd.f32x8.splat(mean[2u64])
+    let db1 = soa.b1 - std.simd.f32x8.splat(mean[2u64])
+    let da0 = soa.a0 - std.simd.f32x8.splat(mean[3u64])
+    let da1 = soa.a1 - std.simd.f32x8.splat(mean[3u64])
+
+    let dom_d0 = if dom == 0u64 { dr0 } else if dom == 1u64 { dg0 } else if dom == 2u64 { db0 } else { da0 }
+    let dom_d1 = if dom == 0u64 { dr1 } else if dom == 1u64 { dg1 } else if dom == 2u64 { db1 } else { da1 }
+    let z8 = std.simd.f32x8.splat(0.0f32)
+    let p1 = std.simd.f32x8.splat(1.0f32)
+    let n1 = std.simd.f32x8.splat(-1.0f32)
+    let s0 = std.simd.f32x8.select(dom_d0 >= z8, p1, n1)
+    let s1 = std.simd.f32x8.select(dom_d1 >= z8, p1, n1)
+    // Exact multiples of 1/16 in binary32 (zero rounding error)
+    let axis: [f32; 4] = [
+        std.simd.f32x8.reduce_add(s0 * dr0 + s1 * dr1),
+        std.simd.f32x8.reduce_add(s0 * dg0 + s1 * dg1),
+        std.simd.f32x8.reduce_add(s0 * db0 + s1 * db1),
+        std.simd.f32x8.reduce_add(s0 * da0 + s1 * da1),
+    ]
+    let axis_len2: f32 = ((axis[0u64] * axis[0u64] + axis[1u64] * axis[1u64]) + axis[2u64] * axis[2u64]) + axis[3u64] * axis[3u64]
+    if axis_len2 < 1e-6f32 {
+        axis = [(hi[0u64] - lo[0u64]).to_f32(), (hi[1u64] - lo[1u64]).to_f32(), (hi[2u64] - lo[2u64]).to_f32(), (hi[3u64] - lo[3u64]).to_f32()]
+    }
+
+    let ax0 = std.simd.f32x8.splat(axis[0u64])
+    let ax1 = std.simd.f32x8.splat(axis[1u64])
+    let ax2 = std.simd.f32x8.splat(axis[2u64])
+    let ax3 = std.simd.f32x8.splat(axis[3u64])
+    let t0 = ((dr0 * ax0 + dg0 * ax1) + db0 * ax2) + da0 * ax3
+    let t1 = ((dr1 * ax0 + dg1 * ax1) + db1 * ax2) + da1 * ax3
+    let (min_idx, max_idx) = argminmax_16(t0, t1)
+
+    let e0: [f32; 4] = [
+        pixels[min_idx][0u64].to_f32(),
+        pixels[min_idx][1u64].to_f32(),
+        pixels[min_idx][2u64].to_f32(),
+        pixels[min_idx][3u64].to_f32(),
+    ]
+    let e1: [f32; 4] = [
+        pixels[max_idx][0u64].to_f32(),
+        pixels[max_idx][1u64].to_f32(),
+        pixels[max_idx][2u64].to_f32(),
+        pixels[max_idx][3u64].to_f32(),
+    ]
+    let d: [f32; 4] = [e1[0u64] - e0[0u64], e1[1u64] - e0[1u64], e1[2u64] - e0[2u64], e1[3u64] - e0[3u64]]
+    let dd: f32 = ((d[0u64] * d[0u64] + d[1u64] * d[1u64]) + d[2u64] * d[2u64]) + d[3u64] * d[3u64]
+    if dd > 1e-4f32 {
+        let inv_dd = std.simd.f32x8.splat(1.0f32 / dd)
+        let d0_v = std.simd.f32x8.splat(d[0u64]); let d1_v = std.simd.f32x8.splat(d[1u64])
+        let d2_v = std.simd.f32x8.splat(d[2u64]); let d3_v = std.simd.f32x8.splat(d[3u64])
+        let e0_0 = std.simd.f32x8.splat(e0[0u64]); let e0_1 = std.simd.f32x8.splat(e0[1u64])
+        let e0_2 = std.simd.f32x8.splat(e0[2u64]); let e0_3 = std.simd.f32x8.splat(e0[3u64])
+        let dot0 = (((soa.r0 - e0_0) * d0_v + (soa.g0 - e0_1) * d1_v) + (soa.b0 - e0_2) * d2_v) + (soa.a0 - e0_3) * d3_v
+        let dot1 = (((soa.r1 - e0_0) * d0_v + (soa.g1 - e0_1) * d1_v) + (soa.b1 - e0_2) * d2_v) + (soa.a1 - e0_3) * d3_v
+        let proj0 = std.simd.f32x8.clamp(dot0 * inv_dd, 0.0f32, 1.0f32)
+        let proj1 = std.simd.f32x8.clamp(dot1 * inv_dd, 0.0f32, 1.0f32)
+        let c15 = std.simd.f32x8.splat(15.0f32)
+        let half = std.simd.f32x8.splat(0.5f32)
+        let i0_a = std.simd.u32x8.to_array(std.simd.u32x8.min(std.simd.f32x8.to_u32(proj0 * c15 + half), std.simd.u32x8.splat(15u32)))
+        let i1_a = std.simd.u32x8.to_array(std.simd.u32x8.min(std.simd.f32x8.to_u32(proj1 * c15 + half), std.simd.u32x8.splat(15u32)))
+        let inv64 = std.simd.f32x8.splat(1.0f32 / 64.0f32)
+        let w1_0 = std.simd.f32x8.from_array([
+            BC7_WEIGHTS4[i0_a[0u64].to_u64()].to_f32(), BC7_WEIGHTS4[i0_a[1u64].to_u64()].to_f32(),
+            BC7_WEIGHTS4[i0_a[2u64].to_u64()].to_f32(), BC7_WEIGHTS4[i0_a[3u64].to_u64()].to_f32(),
+            BC7_WEIGHTS4[i0_a[4u64].to_u64()].to_f32(), BC7_WEIGHTS4[i0_a[5u64].to_u64()].to_f32(),
+            BC7_WEIGHTS4[i0_a[6u64].to_u64()].to_f32(), BC7_WEIGHTS4[i0_a[7u64].to_u64()].to_f32(),
+        ]) * inv64
+        let w1_1 = std.simd.f32x8.from_array([
+            BC7_WEIGHTS4[i1_a[0u64].to_u64()].to_f32(), BC7_WEIGHTS4[i1_a[1u64].to_u64()].to_f32(),
+            BC7_WEIGHTS4[i1_a[2u64].to_u64()].to_f32(), BC7_WEIGHTS4[i1_a[3u64].to_u64()].to_f32(),
+            BC7_WEIGHTS4[i1_a[4u64].to_u64()].to_f32(), BC7_WEIGHTS4[i1_a[5u64].to_u64()].to_f32(),
+            BC7_WEIGHTS4[i1_a[6u64].to_u64()].to_f32(), BC7_WEIGHTS4[i1_a[7u64].to_u64()].to_f32(),
+        ]) * inv64
+        let w0_0 = p1 - w1_0
+        let w0_1 = p1 - w1_1
+        // All products are exact multiples of 2^-12 or 2^-6 -> exact f32 sums!
+        let a00 = std.simd.f32x8.reduce_add(w0_0 * w0_0 + w0_1 * w0_1)
+        let a01 = std.simd.f32x8.reduce_add(w0_0 * w1_0 + w0_1 * w1_1)
+        let a11 = std.simd.f32x8.reduce_add(w1_0 * w1_0 + w1_1 * w1_1)
+        let det = a00 * a11 - a01 * a01
+        if std.f32.abs(det) > 1e-4f32 {
+            let b0_v = std.simd.f32x4.from_array([
+                std.simd.f32x8.reduce_add(w0_0 * soa.r0 + w0_1 * soa.r1),
+                std.simd.f32x8.reduce_add(w0_0 * soa.g0 + w0_1 * soa.g1),
+                std.simd.f32x8.reduce_add(w0_0 * soa.b0 + w0_1 * soa.b1),
+                std.simd.f32x8.reduce_add(w0_0 * soa.a0 + w0_1 * soa.a1),
+            ])
+            let b1_v = std.simd.f32x4.from_array([
+                std.simd.f32x8.reduce_add(w1_0 * soa.r0 + w1_1 * soa.r1),
+                std.simd.f32x8.reduce_add(w1_0 * soa.g0 + w1_1 * soa.g1),
+                std.simd.f32x8.reduce_add(w1_0 * soa.b0 + w1_1 * soa.b1),
+                std.simd.f32x8.reduce_add(w1_0 * soa.a0 + w1_1 * soa.a1),
+            ])
+            let inv_det = std.simd.f32x4.splat(1.0f32 / det)
+            let a11_v = std.simd.f32x4.splat(a11)
+            let a01_v = std.simd.f32x4.splat(a01)
+            let a00_v = std.simd.f32x4.splat(a00)
+            e0 = std.simd.f32x4.to_array(std.simd.f32x4.clamp((a11_v * b0_v - a01_v * b1_v) * inv_det, 0.0f32, 255.0f32))
+            e1 = std.simd.f32x4.to_array(std.simd.f32x4.clamp((a00_v * b1_v - a01_v * b0_v) * inv_det, 0.0f32, 255.0f32))
+        }
+    }
+
+    let (q0, p0, u0) = quantize_endpoint_m6(e0)
+    let (q1, p1_b, u1) = quantize_endpoint_m6(e1)
+    let u0_i = std.simd.i32x4.from_array([u0[0u64].to_i32(), u0[1u64].to_i32(), u0[2u64].to_i32(), u0[3u64].to_i32()])
+    let u1_i = std.simd.i32x4.from_array([u1[0u64].to_i32(), u1[1u64].to_i32(), u1[2u64].to_i32(), u1[3u64].to_i32()])
+    let pal_v: [simd<i32, 4>; 16] = [std.simd.i32x4.splat(0i32); 16]
+    let bias32 = std.simd.i32x4.splat(32i32)
+    for i in 0u64..16u64 {
+        let w = BC7_WEIGHTS4[i].to_i32()
+        let iw = 64i32 - w
+        pal_v[i] = (std.simd.i32x4.splat(iw) * u0_i + std.simd.i32x4.splat(w) * u1_i + bias32) >> std.simd.i32x4.splat(6i32)
+    }
+    let indices: [u8; 16] = [0u8; 16]
+    let total_err: i64 = 0i64
+    let dir: [f32; 4] = [
+        u1[0u64].to_f32() - u0[0u64].to_f32(),
+        u1[1u64].to_f32() - u0[1u64].to_f32(),
+        u1[2u64].to_f32() - u0[2u64].to_f32(),
+        u1[3u64].to_f32() - u0[3u64].to_f32(),
+    ]
+    let dir2: f32 = ((dir[0u64] * dir[0u64] + dir[1u64] * dir[1u64]) + dir[2u64] * dir[2u64]) + dir[3u64] * dir[3u64]
+    if dir2 > 1e-4f32 {
+        let inv_dir2 = std.simd.f32x8.splat(1.0f32 / dir2)
+        let dr_v = std.simd.f32x8.splat(dir[0u64]); let dg_v = std.simd.f32x8.splat(dir[1u64])
+        let db_v = std.simd.f32x8.splat(dir[2u64]); let da_v = std.simd.f32x8.splat(dir[3u64])
+        let u0_0 = std.simd.f32x8.splat(u0[0u64].to_f32()); let u0_1 = std.simd.f32x8.splat(u0[1u64].to_f32())
+        let u0_2 = std.simd.f32x8.splat(u0[2u64].to_f32()); let u0_3 = std.simd.f32x8.splat(u0[3u64].to_f32())
+        let du0 = (((soa.r0 - u0_0) * dr_v + (soa.g0 - u0_1) * dg_v) + (soa.b0 - u0_2) * db_v) + (soa.a0 - u0_3) * da_v
+        let du1 = (((soa.r1 - u0_0) * dr_v + (soa.g1 - u0_1) * dg_v) + (soa.b1 - u0_2) * db_v) + (soa.a1 - u0_3) * da_v
+        let c15 = std.simd.f32x8.splat(15.0f32)
+        let half = std.simd.f32x8.splat(0.5f32)
+        let ctr0 = std.simd.u32x8.to_array(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(du0 * inv_dir2, 0.0f32, 1.0f32) * c15 + half))
+        let ctr1 = std.simd.u32x8.to_array(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(du1 * inv_dir2, 0.0f32, 1.0f32) * c15 + half))
+        for k in 0u64..16u64 {
+            let center = if k < 8u64 { ctr0[k].to_u64() } else { ctr1[k - 8u64].to_u64() }
+            let start = if center > 0u64 { center - 1u64 } else { 0u64 }
+            let end = min_u64(center + 1u64, 15u64)
+            let best_i = min_u64(center, 15u64)
+            let best_e: i32 = std.i32.MAX
+            let pv = std.simd.i32x4.from_array([
+                pixels[k][0u64].to_i32(), pixels[k][1u64].to_i32(),
+                pixels[k][2u64].to_i32(), pixels[k][3u64].to_i32(),
+            ])
+            let i = start
+            while i <= end {
+                let diff = pv - pal_v[i]
+                let e = std.simd.i32x4.reduce_add(diff * diff)
+                if e < best_e {
+                    best_e = e
+                    best_i = i
+                }
+                i += 1u64
+            }
+            indices[k] = best_i.to_u8()
+            total_err += best_e.to_i64()
+        }
+    } else {
+        let p0_v = pal_v[0u64]
+        for k in 0u64..16u64 {
+            let pv = std.simd.i32x4.from_array([
+                pixels[k][0u64].to_i32(), pixels[k][1u64].to_i32(),
+                pixels[k][2u64].to_i32(), pixels[k][3u64].to_i32(),
+            ])
+            let diff = pv - p0_v
+            total_err += std.simd.i32x4.reduce_add(diff * diff).to_i64()
+        }
+    }
+
+    if indices[0u64] >= 8u8 {
+        let tmp_q = q0
+        q0 = q1
+        q1 = tmp_q
+        let tmp_p = p0
+        p0 = p1_b
+        p1_b = tmp_p
+        for k in 0u64..16u64 {
+            indices[k] = 15u8 - indices[k]
+        }
+    }
+    (pack_mode6(q0, q1, p0, p1_b, indices), total_err)
+}
+
+@inline
+priv fn unquant7(v: u8) -> u8 {
+    (v << 1u8) | (v >> 6u8)
+}
+
+@inline
+priv fn quant7(v: f32) -> u8 {
+    min_u8(std.f32.round(pe_math.f32_clamp(v, 0.0f32, 255.0f32) * (127.0f32 / 255.0f32)).to_u8(), 127u8)
+}
+
+@deterministic
+priv fn encode_mode5(
+    pixels: [[u8; 4]; 16],
+    soa: BlockSoa8,
+    lo: [u8; 4],
+    hi: [u8; 4],
+    sum: [f32; 4],
+) -> ([u8; 16], i64) {
+    let mean: [f32; 3] = [sum[0u64] / 16.0f32, sum[1u64] / 16.0f32, sum[2u64] / 16.0f32]
+    let dom: u64 = 0u64
+    let best_span: u8 = 0u8
+    for c in 0u64..3u64 {
+        let span = hi[c] - lo[c]
+        if span > best_span {
+            best_span = span
+            dom = c
+        }
+    }
+    let dr0 = soa.r0 - std.simd.f32x8.splat(mean[0u64])
+    let dr1 = soa.r1 - std.simd.f32x8.splat(mean[0u64])
+    let dg0 = soa.g0 - std.simd.f32x8.splat(mean[1u64])
+    let dg1 = soa.g1 - std.simd.f32x8.splat(mean[1u64])
+    let db0 = soa.b0 - std.simd.f32x8.splat(mean[2u64])
+    let db1 = soa.b1 - std.simd.f32x8.splat(mean[2u64])
+    let dom_d0 = if dom == 0u64 { dr0 } else if dom == 1u64 { dg0 } else { db0 }
+    let dom_d1 = if dom == 0u64 { dr1 } else if dom == 1u64 { dg1 } else { db1 }
+    let z8 = std.simd.f32x8.splat(0.0f32)
+    let p1 = std.simd.f32x8.splat(1.0f32)
+    let n1 = std.simd.f32x8.splat(-1.0f32)
+    let s0 = std.simd.f32x8.select(dom_d0 >= z8, p1, n1)
+    let s1 = std.simd.f32x8.select(dom_d1 >= z8, p1, n1)
+    let axis: [f32; 3] = [
+        std.simd.f32x8.reduce_add(s0 * dr0 + s1 * dr1),
+        std.simd.f32x8.reduce_add(s0 * dg0 + s1 * dg1),
+        std.simd.f32x8.reduce_add(s0 * db0 + s1 * db1),
+    ]
+    let axis_len2 = (axis[0u64] * axis[0u64] + axis[1u64] * axis[1u64]) + axis[2u64] * axis[2u64]
+    if axis_len2 < 1e-6f32 {
+        axis = [(hi[0u64] - lo[0u64]).to_f32(), (hi[1u64] - lo[1u64]).to_f32(), (hi[2u64] - lo[2u64]).to_f32()]
+    }
+    let ax0 = std.simd.f32x8.splat(axis[0u64])
+    let ax1 = std.simd.f32x8.splat(axis[1u64])
+    let ax2 = std.simd.f32x8.splat(axis[2u64])
+    let t0 = (dr0 * ax0 + dg0 * ax1) + db0 * ax2
+    let t1 = (dr1 * ax0 + dg1 * ax1) + db1 * ax2
+    let (min_k, max_k) = argminmax_16(t0, t1)
+
+    let e0: [f32; 3] = [pixels[min_k][0u64].to_f32(), pixels[min_k][1u64].to_f32(), pixels[min_k][2u64].to_f32()]
+    let e1: [f32; 3] = [pixels[max_k][0u64].to_f32(), pixels[max_k][1u64].to_f32(), pixels[max_k][2u64].to_f32()]
+    let d: [f32; 3] = [e1[0u64] - e0[0u64], e1[1u64] - e0[1u64], e1[2u64] - e0[2u64]]
+    let dd = d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64]
+    if dd > 1e-4f32 {
+        let inv_dd = std.simd.f32x8.splat(1.0f32 / dd)
+        let d0_v = std.simd.f32x8.splat(d[0u64]); let d1_v = std.simd.f32x8.splat(d[1u64]); let d2_v = std.simd.f32x8.splat(d[2u64])
+        let e0_0 = std.simd.f32x8.splat(e0[0u64]); let e0_1 = std.simd.f32x8.splat(e0[1u64]); let e0_2 = std.simd.f32x8.splat(e0[2u64])
+        let dot0 = ((soa.r0 - e0_0) * d0_v + (soa.g0 - e0_1) * d1_v) + (soa.b0 - e0_2) * d2_v
+        let dot1 = ((soa.r1 - e0_0) * d0_v + (soa.g1 - e0_1) * d1_v) + (soa.b1 - e0_2) * d2_v
+        let c3 = std.simd.f32x8.splat(3.0f32)
+        let half = std.simd.f32x8.splat(0.5f32)
+        let i0_a = std.simd.u32x8.to_array(std.simd.u32x8.min(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(dot0 * inv_dd, 0.0f32, 1.0f32) * c3 + half), std.simd.u32x8.splat(3u32)))
+        let i1_a = std.simd.u32x8.to_array(std.simd.u32x8.min(std.simd.f32x8.to_u32(std.simd.f32x8.clamp(dot1 * inv_dd, 0.0f32, 1.0f32) * c3 + half), std.simd.u32x8.splat(3u32)))
+        let inv64 = std.simd.f32x8.splat(1.0f32 / 64.0f32)
+        let w1_0 = std.simd.f32x8.from_array([
+            BC7_WEIGHTS2[i0_a[0u64].to_u64()].to_f32(), BC7_WEIGHTS2[i0_a[1u64].to_u64()].to_f32(),
+            BC7_WEIGHTS2[i0_a[2u64].to_u64()].to_f32(), BC7_WEIGHTS2[i0_a[3u64].to_u64()].to_f32(),
+            BC7_WEIGHTS2[i0_a[4u64].to_u64()].to_f32(), BC7_WEIGHTS2[i0_a[5u64].to_u64()].to_f32(),
+            BC7_WEIGHTS2[i0_a[6u64].to_u64()].to_f32(), BC7_WEIGHTS2[i0_a[7u64].to_u64()].to_f32(),
+        ]) * inv64
+        let w1_1 = std.simd.f32x8.from_array([
+            BC7_WEIGHTS2[i1_a[0u64].to_u64()].to_f32(), BC7_WEIGHTS2[i1_a[1u64].to_u64()].to_f32(),
+            BC7_WEIGHTS2[i1_a[2u64].to_u64()].to_f32(), BC7_WEIGHTS2[i1_a[3u64].to_u64()].to_f32(),
+            BC7_WEIGHTS2[i1_a[4u64].to_u64()].to_f32(), BC7_WEIGHTS2[i1_a[5u64].to_u64()].to_f32(),
+            BC7_WEIGHTS2[i1_a[6u64].to_u64()].to_f32(), BC7_WEIGHTS2[i1_a[7u64].to_u64()].to_f32(),
+        ]) * inv64
+        let w0_0 = p1 - w1_0
+        let w0_1 = p1 - w1_1
+        let a00 = std.simd.f32x8.reduce_add(w0_0 * w0_0 + w0_1 * w0_1)
+        let a01 = std.simd.f32x8.reduce_add(w0_0 * w1_0 + w0_1 * w1_1)
+        let a11 = std.simd.f32x8.reduce_add(w1_0 * w1_0 + w1_1 * w1_1)
+        let det = a00 * a11 - a01 * a01
+        if std.f32.abs(det) > 1e-4f32 {
+            let b0_v = std.simd.f32x4.from_array([
+                std.simd.f32x8.reduce_add(w0_0 * soa.r0 + w0_1 * soa.r1),
+                std.simd.f32x8.reduce_add(w0_0 * soa.g0 + w0_1 * soa.g1),
+                std.simd.f32x8.reduce_add(w0_0 * soa.b0 + w0_1 * soa.b1),
+                0.0f32,
+            ])
+            let b1_v = std.simd.f32x4.from_array([
+                std.simd.f32x8.reduce_add(w1_0 * soa.r0 + w1_1 * soa.r1),
+                std.simd.f32x8.reduce_add(w1_0 * soa.g0 + w1_1 * soa.g1),
+                std.simd.f32x8.reduce_add(w1_0 * soa.b0 + w1_1 * soa.b1),
+                0.0f32,
+            ])
+            let inv_det = std.simd.f32x4.splat(1.0f32 / det)
+            let n0 = std.simd.f32x4.to_array(std.simd.f32x4.clamp((std.simd.f32x4.splat(a11) * b0_v - std.simd.f32x4.splat(a01) * b1_v) * inv_det, 0.0f32, 255.0f32))
+            let n1_v = std.simd.f32x4.to_array(std.simd.f32x4.clamp((std.simd.f32x4.splat(a00) * b1_v - std.simd.f32x4.splat(a01) * b0_v) * inv_det, 0.0f32, 255.0f32))
+            e0 = [n0[0u64], n0[1u64], n0[2u64]]
+            e1 = [n1_v[0u64], n1_v[1u64], n1_v[2u64]]
+        }
+    }
+
+    let c0: [u8; 3] = [quant7(e0[0u64]), quant7(e0[1u64]), quant7(e0[2u64])]
+    let c1: [u8; 3] = [quant7(e1[0u64]), quant7(e1[1u64]), quant7(e1[2u64])]
+    let w4 = std.simd.i32x4.from_array([0i32, 21i32, 43i32, 64i32])
+    let iw4 = std.simd.i32x4.splat(64i32) - w4
+    let b32 = std.simd.i32x4.splat(32i32)
+    let sh6 = std.simd.i32x4.splat(6i32)
+    let pal_r = (iw4 * std.simd.i32x4.splat(unquant7(c0[0u64]).to_i32()) + w4 * std.simd.i32x4.splat(unquant7(c1[0u64]).to_i32()) + b32) >> sh6
+    let pal_g = (iw4 * std.simd.i32x4.splat(unquant7(c0[1u64]).to_i32()) + w4 * std.simd.i32x4.splat(unquant7(c1[1u64]).to_i32()) + b32) >> sh6
+    let pal_b = (iw4 * std.simd.i32x4.splat(unquant7(c0[2u64]).to_i32()) + w4 * std.simd.i32x4.splat(unquant7(c1[2u64]).to_i32()) + b32) >> sh6
+
+    let c_idx: [u8; 16] = [0u8; 16]
+    let total_err: i64 = 0i64
+    for k in 0u64..16u64 {
+        let dr = std.simd.i32x4.splat(pixels[k][0u64].to_i32()) - pal_r
+        let dg = std.simd.i32x4.splat(pixels[k][1u64].to_i32()) - pal_g
+        let db = std.simd.i32x4.splat(pixels[k][2u64].to_i32()) - pal_b
+        let ev = std.simd.i32x4.to_array(dr * dr + dg * dg + db * db)
+        let best_i: u8 = 0u8
+        let best_e = ev[0u64]
+        if ev[1u64] < best_e { best_e = ev[1u64]; best_i = 1u8 }
+        if ev[2u64] < best_e { best_e = ev[2u64]; best_i = 2u8 }
+        if ev[3u64] < best_e { best_e = ev[3u64]; best_i = 3u8 }
+        c_idx[k] = best_i
+        total_err += best_e.to_i64()
+    }
+    if c_idx[0u64] >= 2u8 {
+        let tmp_c = c0
+        c0 = c1
+        c1 = tmp_c
+        for k in 0u64..16u64 {
+            c_idx[k] = 3u8 - c_idx[k]
+        }
+    }
+
+    let a0: u8 = lo[3u64]
+    let a1: u8 = hi[3u64]
+    let pal_a = (iw4 * std.simd.i32x4.splat(a0.to_i32()) + w4 * std.simd.i32x4.splat(a1.to_i32()) + b32) >> sh6
+    let a_idx: [u8; 16] = [0u8; 16]
+    for k in 0u64..16u64 {
+        let da = std.simd.i32x4.splat(pixels[k][3u64].to_i32()) - pal_a
+        let ev = std.simd.i32x4.to_array(da * da)
+        let best_i: u8 = 0u8
+        let best_e = ev[0u64]
+        if ev[1u64] < best_e { best_e = ev[1u64]; best_i = 1u8 }
+        if ev[2u64] < best_e { best_e = ev[2u64]; best_i = 2u8 }
+        if ev[3u64] < best_e { best_e = ev[3u64]; best_i = 3u8 }
+        a_idx[k] = best_i
+        total_err += best_e.to_i64()
+    }
+    if a_idx[0u64] >= 2u8 {
+        let tmp_a = a0
+        a0 = a1
+        a1 = tmp_a
+        for k in 0u64..16u64 {
+            a_idx[k] = 3u8 - a_idx[k]
+        }
+    }
+
+    (pack_mode5(c0, c1, a0, a1, c_idx, a_idx), total_err)
+}
+
+/// Independent Khronos BC7 Mode 5 + Mode 6 reference decoder for verification.
+@deterministic
+pub fn bc7_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
+    let bits = Bits128.from_le_bytes(bytes)
+    let mode = bits.trailing_zeros()
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    if mode == 6u32 {
+        let pos: u32 = 7u32
+        let e0: [u32; 4] = [0u32; 4]
+        let e1: [u32; 4] = [0u32; 4]
+        for c in 0u64..4u64 {
+            e0[c] = bits.extract_u32(pos, 7u32)
+            pos += 7u32
+            e1[c] = bits.extract_u32(pos, 7u32)
+            pos += 7u32
+        }
+        let p0 = bits.extract_u32(63u32, 1u32)
+        let p1 = bits.extract_u32(64u32, 1u32)
+        for c in 0u64..4u64 {
+            e0[c] = (e0[c] << 1u32) | p0
+            e1[c] = (e1[c] << 1u32) | p1
+        }
+        let idx0 = bits.extract_u32(65u32, 3u32).to_u64()
+        pos = 68u32
+        for k in 0u64..16u64 {
+            let idx = if k == 0u64 {
+                idx0
+            } else {
+                let v = bits.extract_u32(pos, 4u32).to_u64()
+                pos += 4u32
+                v
+            }
+            let w = BC7_WEIGHTS4[idx]
+            let iw = 64u32 - w
+            for c in 0u64..4u64 {
+                out[k][c] = ((iw * e0[c] + w * e1[c] + 32u32) >> 6u32).to_u8()
+            }
+        }
+    } else if mode == 5u32 {
+        let pos: u32 = 8u32
+        let c0: [u32; 3] = [0u32; 3]
+        let c1: [u32; 3] = [0u32; 3]
+        for c in 0u64..3u64 {
+            let v0 = bits.extract_u32(pos, 7u32)
+            pos += 7u32
+            let v1 = bits.extract_u32(pos, 7u32)
+            pos += 7u32
+            c0[c] = (v0 << 1u32) | (v0 >> 6u32)
+            c1[c] = (v1 << 1u32) | (v1 >> 6u32)
+        }
+        let a0 = bits.extract_u32(50u32, 8u32)
+        let a1 = bits.extract_u32(58u32, 8u32)
+        let c0_idx = bits.extract_u32(66u32, 1u32).to_u64()
+        let a0_idx = bits.extract_u32(97u32, 1u32).to_u64()
+        for k in 0u64..16u64 {
+            let ci = if k == 0u64 {
+                c0_idx
+            } else {
+                bits.extract_u32(67u32 + 2u32 * (k.to_u32() - 1u32), 2u32).to_u64()
+            }
+            let ai = if k == 0u64 {
+                a0_idx
+            } else {
+                bits.extract_u32(98u32 + 2u32 * (k.to_u32() - 1u32), 2u32).to_u64()
+            }
+            let cw = BC7_WEIGHTS2[ci]
+            let aw = BC7_WEIGHTS2[ai]
+            for c in 0u64..3u64 {
+                out[k][c] = (((64u32 - cw) * c0[c] + cw * c1[c] + 32u32) >> 6u32).to_u8()
+            }
+            out[k][3u64] = (((64u32 - aw) * a0 + aw * a1 + 32u32) >> 6u32).to_u8()
+        }
+    }
+    out
+}

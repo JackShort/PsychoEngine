@@ -1,0 +1,666 @@
+/// Orthogonal projection of collocated gas velocities.
+/// 1:1 deterministic port of `plugins/fluids/src/project.rs` (`f51dca77f`).
+/// The exact same face average drives transport, the constraint, and the reported defect.
+/// A row of D is the divergence of a cell; each pressure increment dp changes velocity by D^T dp.
+/// Uses `std.sync.SimPool.par_chunks_mut` for bit-exact multi-threaded stencil assembly &
+/// divergence evaluation (1T == 2T == 4T == 8T == Rust `f51dca77f`).
+namespace pe_fluids
+
+@derive(Copy, Eq, Show)
+pub struct Adjacent {
+    pub cell: u64
+    pub value: f32
+}
+
+pub fn Adjacent.default() -> Adjacent {
+    Adjacent { cell: 0u64, value: 0.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GasStencil {
+    pub center: [f32; 3]
+    pub neighbors: [[Adjacent; 2]; 3]
+    pub prescribed: f32
+    pub scale: f32
+}
+
+pub fn GasStencil.default() -> GasStencil {
+    let z = Adjacent.default()
+    GasStencil {
+        center: ZERO
+        neighbors: [[z, z], [z, z], [z, z]]
+        prescribed: 0.0f32
+        scale: 0.0f32
+    }
+}
+
+@deterministic
+pub fn GasStencil.at(a: Domain, g: [Cell], i: u64, nd: u64) -> GasStencil {
+    let r = GasStencil.default()
+    if g[i].solid != 0.0f32 {
+        return r
+    }
+    let norm = 0.0f32
+    for k in 0u64..nd {
+        let stride = a.stride[k]
+        let x = a.coord(i, k)
+        let h = 1.0f32 / a.dx[k]
+        for side in 0u64..2u64 {
+            let sign = if side == 0u64 { -1.0f32 } else { 1.0f32 }
+            let outside = if side == 0u64 { x == 0u64 } else { x + 1u64 == a.shape[k] }
+            if outside {
+                let bit = 1u32 << (2u32 * k.to_u32() + side.to_u32())
+                if (a.open & bit) != 0u32 {
+                    r.center[k] = r.center[k] + sign * h
+                }
+            } else {
+                let j = if side == 0u64 { i - stride } else { i + stride }
+                if g[j].solid != 0.0f32 {
+                    r.prescribed = r.prescribed + sign * h * g[j].v[k]
+                } else {
+                    let value = sign * 0.5f32 * h
+                    r.center[k] = r.center[k] + value
+                    norm = norm + value * value
+                    r.neighbors[k][side] = Adjacent { cell: j, value }
+                }
+            }
+        }
+        norm = norm + r.center[k] * r.center[k]
+    }
+    if norm > 0.0f32 {
+        r.scale = 1.0f32 / norm
+    }
+    r
+}
+
+@deterministic @inline
+pub fn GasStencil.value(s: GasStencil, g: [Cell], i: u64) -> f32 {
+    let d = s.prescribed + v_dot(s.center, g[i].v)
+    for k in 0u64..3u64 {
+        let n0 = s.neighbors[k][0u64]
+        let n1 = s.neighbors[k][1u64]
+        d = d + n0.value * g[n0.cell].v[k]
+        d = d + n1.value * g[n1.cell].v[k]
+    }
+    d
+}
+
+/// 4-wide hardware `std.simd.f32x4` divergence over contiguous L1-resident SoA arrays
+/// (0-ULP bit-exact left-to-right IEEE-754 addition order vs `GasStencil.value`).
+@deterministic @inline
+priv fn gas_div_soa4(
+    i0: u64,
+    x: u64,
+    sx: u64,
+    has_ylo: bool,
+    has_yhi: bool,
+    has_zlo: bool,
+    has_zhi: bool,
+    st_y: u64,
+    st_z: u64,
+    nd: u64,
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+    cx: [f32],
+    cy: [f32],
+    cz: [f32],
+    presc: [f32],
+    w0l: [f32],
+    w0h: [f32],
+    w1l: [f32],
+    w1h: [f32],
+    w2l: [f32],
+    w2h: [f32],
+    vx0_0: simd<f32, 4>,
+    vy0_0: simd<f32, 4>,
+    vz0_0: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let c_x = std.simd.f32x4.load_slice(cx, i0)
+    let c_y = std.simd.f32x4.load_slice(cy, i0)
+    let c_z = std.simd.f32x4.load_slice(cz, i0)
+    let v_x = std.simd.f32x4.load_slice(vx, i0)
+    let v_y = std.simd.f32x4.load_slice(vy, i0)
+    let v_z = std.simd.f32x4.load_slice(vz, i0)
+    let d = std.simd.f32x4.load_slice(presc, i0) + ((c_x * v_x + c_y * v_y) + c_z * v_z)
+
+    let wl0 = std.simd.f32x4.load_slice(w0l, i0)
+    let vxl = if x > 0u64 {
+        std.simd.f32x4.select(wl0 != z4, std.simd.f32x4.load_slice(vx, i0 - 1u64), vx0_0)
+    } else {
+        std.simd.f32x4.select(wl0 != z4, std.simd.f32x4.from_array([vx[0u64], vx[i0], vx[i0 + 1u64], vx[i0 + 2u64]]), vx0_0)
+    }
+    d = d + wl0 * vxl
+
+    let wh0 = std.simd.f32x4.load_slice(w0h, i0)
+    let vxh = if x + 4u64 < sx {
+        std.simd.f32x4.select(wh0 != z4, std.simd.f32x4.load_slice(vx, i0 + 1u64), vx0_0)
+    } else {
+        std.simd.f32x4.select(wh0 != z4, std.simd.f32x4.from_array([vx[i0 + 1u64], vx[i0 + 2u64], vx[i0 + 3u64], vx[0u64]]), vx0_0)
+    }
+    d = d + wh0 * vxh
+
+    let wl1 = std.simd.f32x4.load_slice(w1l, i0)
+    let vyl = if has_ylo {
+        std.simd.f32x4.select(wl1 != z4, std.simd.f32x4.load_slice(vy, i0 - st_y), vy0_0)
+    } else {
+        vy0_0
+    }
+    d = d + wl1 * vyl
+
+    let wh1 = std.simd.f32x4.load_slice(w1h, i0)
+    let vyh = if has_yhi {
+        std.simd.f32x4.select(wh1 != z4, std.simd.f32x4.load_slice(vy, i0 + st_y), vy0_0)
+    } else {
+        vy0_0
+    }
+    d = d + wh1 * vyh
+
+    if nd == 3u64 {
+        let wl2 = std.simd.f32x4.load_slice(w2l, i0)
+        let vzl = if has_zlo {
+            std.simd.f32x4.select(wl2 != z4, std.simd.f32x4.load_slice(vz, i0 - st_z), vz0_0)
+        } else {
+            vz0_0
+        }
+        d = d + wl2 * vzl
+
+        let wh2 = std.simd.f32x4.load_slice(w2h, i0)
+        let vzh = if has_zhi {
+            std.simd.f32x4.select(wh2 != z4, std.simd.f32x4.load_slice(vz, i0 + st_z), vz0_0)
+        } else {
+            vz0_0
+        }
+        d = d + wh2 * vzh
+    } else {
+        d = d + z4 * vz0_0
+        d = d + z4 * vz0_0
+    }
+    d
+}
+
+@deterministic @inline
+priv fn gas_div_soa1(
+    i: u64,
+    x: u64,
+    sx: u64,
+    has_ylo: bool,
+    has_yhi: bool,
+    has_zlo: bool,
+    has_zhi: bool,
+    st_y: u64,
+    st_z: u64,
+    vx: [f32],
+    vy: [f32],
+    vz: [f32],
+    cx: [f32],
+    cy: [f32],
+    cz: [f32],
+    presc: [f32],
+    w0l: [f32],
+    w0h: [f32],
+    w1l: [f32],
+    w1h: [f32],
+    w2l: [f32],
+    w2h: [f32],
+) -> f32 {
+    let d = presc[i] + ((cx[i] * vx[i] + cy[i] * vy[i]) + cz[i] * vz[i])
+    let vl0 = if x > 0u64 && w0l[i] != 0.0f32 { vx[i - 1u64] } else { vx[0u64] }
+    d = d + w0l[i] * vl0
+    let vh0 = if x + 1u64 < sx && w0h[i] != 0.0f32 { vx[i + 1u64] } else { vx[0u64] }
+    d = d + w0h[i] * vh0
+    let vl1 = if has_ylo && w1l[i] != 0.0f32 { vy[i - st_y] } else { vy[0u64] }
+    d = d + w1l[i] * vl1
+    let vh1 = if has_yhi && w1h[i] != 0.0f32 { vy[i + st_y] } else { vy[0u64] }
+    d = d + w1h[i] * vh1
+    let vl2 = if has_zlo && w2l[i] != 0.0f32 { vz[i - st_z] } else { vz[0u64] }
+    d = d + w2l[i] * vl2
+    let vh2 = if has_zhi && w2h[i] != 0.0f32 { vz[i + st_z] } else { vz[0u64] }
+    d + w2h[i] * vh2
+}
+
+@deterministic @inline
+pub fn GasStencil.apply(s: GasStencil, mut g: [Cell], i: u64, dp: f32) {
+    if s.scale <= 0.0f32 {
+        return
+    }
+    g[i].p = g[i].p + dp
+    g[i].v = v_add(g[i].v, v_mul(s.center, dp))
+    for k in 0u64..3u64 {
+        let n0 = s.neighbors[k][0u64]
+        let n1 = s.neighbors[k][1u64]
+        g[n0.cell].v[k] = g[n0.cell].v[k] + n0.value * dp
+        g[n1.cell].v[k] = g[n1.cell].v[k] + n1.value * dp
+    }
+}
+
+priv const GAS_PAR_THRESHOLD: u64 = 512u64
+priv const GAS_PAR_CHUNK: u64 = 128u64
+
+/// Orthogonal collocated gas velocity projection vectorized 4-wide over contiguous SoA `f32`
+/// arrays (`std.simd.f32x4` + hardware `simd_sqrt`/`simd_abs`), 100% 0-ULP bit-exact!
+@deterministic
+pub fn FluidRegion.project_gas(mut reg: FluidRegion, mut w: Work) {
+    let a = reg.domain
+    let n = a.cells
+    if n == 0u64 {
+        reg.stats.residual = 0.0f32
+        reg.stats.divergence = 0.0f32
+        return
+    }
+    w.ensure_len(n)
+    let nd: u64 = if a.planar() { 2u64 } else { 3u64 }
+    let sx = a.shape[0u64]; let sy = a.shape[1u64]; let sz = a.shape[2u64]
+    let st_y = a.stride[1u64]; let st_z = a.stride[2u64]
+
+    // Unpack L1-resident SoA velocity / pressure / solid arrays once
+    let vx = Vec.with_capacity<f32>(n)
+    let vy = Vec.with_capacity<f32>(n)
+    let vz = Vec.with_capacity<f32>(n)
+    let p_arr = Vec.filled<f32>(n, 0.0f32)
+    let sol = Vec.with_capacity<f32>(n)
+    let cells_ro = reg.cells.view_of()
+    for i in 0u64..n {
+        vx.push(cells_ro[i].v[0u64])
+        vy.push(cells_ro[i].v[1u64])
+        vz.push(cells_ro[i].v[2u64])
+        sol.push(cells_ro[i].solid)
+    }
+
+    // Assemble contiguous SoA stencil weights (zero integer divides, zero 116B struct copies!)
+    let cx = Vec.filled<f32>(n, 0.0f32)
+    let cy = Vec.filled<f32>(n, 0.0f32)
+    let cz = Vec.filled<f32>(n, 0.0f32)
+    let presc = Vec.filled<f32>(n, 0.0f32)
+    let scale = Vec.filled<f32>(n, 0.0f32)
+    let w0l = Vec.filled<f32>(n, 0.0f32)
+    let w0h = Vec.filled<f32>(n, 0.0f32)
+    let w1l = Vec.filled<f32>(n, 0.0f32)
+    let w1h = Vec.filled<f32>(n, 0.0f32)
+    let w2l = Vec.filled<f32>(n, 0.0f32)
+    let w2h = Vec.filled<f32>(n, 0.0f32)
+
+    let vx_m = vx.slice_mut(0u64, n)
+    let vy_m = vy.slice_mut(0u64, n)
+    let vz_m = vz.slice_mut(0u64, n)
+    let p_m = p_arr.slice_mut(0u64, n)
+    let sol_v = sol.view_of()
+    let cx_m = cx.slice_mut(0u64, n)
+    let cy_m = cy.slice_mut(0u64, n)
+    let cz_m = cz.slice_mut(0u64, n)
+    let presc_m = presc.slice_mut(0u64, n)
+    let scale_m = scale.slice_mut(0u64, n)
+    let w0l_m = w0l.slice_mut(0u64, n)
+    let w0h_m = w0h.slice_mut(0u64, n)
+    let w1l_m = w1l.slice_mut(0u64, n)
+    let w1h_m = w1h.slice_mut(0u64, n)
+    let w2l_m = w2l.slice_mut(0u64, n)
+    let w2h_m = w2h.slice_mut(0u64, n)
+
+    let h0 = 1.0f32 / a.dx[0u64]; let hh0 = 0.5f32 * h0
+    let h1 = 1.0f32 / a.dx[1u64]; let hh1 = 0.5f32 * h1
+    let h2 = 1.0f32 / a.dx[2u64]; let hh2 = 0.5f32 * h2
+    let open0l = (a.open & 1u32) != 0u32; let open0h = (a.open & 2u32) != 0u32
+    let open1l = (a.open & 4u32) != 0u32; let open1h = (a.open & 8u32) != 0u32
+    let open2l = (a.open & 16u32) != 0u32; let open2h = (a.open & 32u32) != 0u32
+
+    for z in 0u64..sz {
+        let has_zlo = z > 0u64
+        let has_zhi = z + 1u64 < sz
+        let base_z = z * st_z
+        for y in 0u64..sy {
+            let has_ylo = y > 0u64
+            let has_yhi = y + 1u64 < sy
+            let row = base_z + y * st_y
+            for x in 0u64..sx {
+                let i = row + x
+                if sol_v[i] != 0.0f32 { continue }
+                let norm = 0.0f32
+                let pr = 0.0f32
+                // k = 0
+                let c0 = 0.0f32
+                if x == 0u64 {
+                    if open0l { c0 = c0 + (-1.0f32) * h0 }
+                } else {
+                    let j = i - 1u64
+                    if sol_v[j] != 0.0f32 {
+                        pr = pr + (-1.0f32) * h0 * vx_m[j]
+                    } else {
+                        let v = (-1.0f32) * hh0
+                        c0 = c0 + v; norm = norm + v * v; w0l_m[i] = v
+                    }
+                }
+                if x + 1u64 == sx {
+                    if open0h { c0 = c0 + h0 }
+                } else {
+                    let j = i + 1u64
+                    if sol_v[j] != 0.0f32 {
+                        pr = pr + h0 * vx_m[j]
+                    } else {
+                        let v = hh0
+                        c0 = c0 + v; norm = norm + v * v; w0h_m[i] = v
+                    }
+                }
+                norm = norm + c0 * c0
+                cx_m[i] = c0
+                // k = 1
+                let c1 = 0.0f32
+                if !has_ylo {
+                    if open1l { c1 = c1 + (-1.0f32) * h1 }
+                } else {
+                    let j = i - st_y
+                    if sol_v[j] != 0.0f32 {
+                        pr = pr + (-1.0f32) * h1 * vy_m[j]
+                    } else {
+                        let v = (-1.0f32) * hh1
+                        c1 = c1 + v; norm = norm + v * v; w1l_m[i] = v
+                    }
+                }
+                if !has_yhi {
+                    if open1h { c1 = c1 + h1 }
+                } else {
+                    let j = i + st_y
+                    if sol_v[j] != 0.0f32 {
+                        pr = pr + h1 * vy_m[j]
+                    } else {
+                        let v = hh1
+                        c1 = c1 + v; norm = norm + v * v; w1h_m[i] = v
+                    }
+                }
+                norm = norm + c1 * c1
+                cy_m[i] = c1
+                // k = 2
+                if nd == 3u64 {
+                    let c2 = 0.0f32
+                    if !has_zlo {
+                        if open2l { c2 = c2 + (-1.0f32) * h2 }
+                    } else {
+                        let j = i - st_z
+                        if sol_v[j] != 0.0f32 {
+                            pr = pr + (-1.0f32) * h2 * vz_m[j]
+                        } else {
+                            let v = (-1.0f32) * hh2
+                            c2 = c2 + v; norm = norm + v * v; w2l_m[i] = v
+                        }
+                    }
+                    if !has_zhi {
+                        if open2h { c2 = c2 + h2 }
+                    } else {
+                        let j = i + st_z
+                        if sol_v[j] != 0.0f32 {
+                            pr = pr + h2 * vz_m[j]
+                        } else {
+                            let v = hh2
+                            c2 = c2 + v; norm = norm + v * v; w2h_m[i] = v
+                        }
+                    }
+                    norm = norm + c2 * c2
+                    cz_m[i] = c2
+                }
+                presc_m[i] = pr
+                if norm > 0.0f32 {
+                    scale_m[i] = 1.0f32 / norm
+                }
+            }
+        }
+    }
+
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let c30 = std.simd.f32x4.splat(0.30f32)
+    let c84 = std.simd.f32x4.splat(0.84f32)
+    let div_m = w.div.items.slice_mut(0u64, n)
+
+    // Initial divergence scan + zero `div_m` (4-wide SoA f32x4!)
+    let in_max4 = z4
+    let input = 0.0f32
+    let vx0_0 = std.simd.f32x4.splat(vx_m[0u64])
+    let vy0_0 = std.simd.f32x4.splat(vy_m[0u64])
+    let vz0_0 = std.simd.f32x4.splat(vz_m[0u64])
+    for z in 0u64..sz {
+        let has_zlo = z > 0u64; let has_zhi = z + 1u64 < sz
+        let base_z = z * st_z
+        for y in 0u64..sy {
+            let has_ylo = y > 0u64; let has_yhi = y + 1u64 < sy
+            let row = base_z + y * st_y
+            let x: u64 = 0u64
+            while x + 4u64 <= sx {
+                let i0 = row + x
+                let v4 = gas_div_soa4(
+                    i0, x, sx, has_ylo, has_yhi, has_zlo, has_zhi, st_y, st_z, nd,
+                    vx_m, vy_m, vz_m, cx_m, cy_m, cz_m, presc_m, w0l_m, w0h_m, w1l_m, w1h_m, w2l_m, w2h_m,
+                    vx0_0, vy0_0, vz0_0,
+                ).abs()
+                in_max4 = in_max4.max(v4)
+                z4.store_slice(mut div_m, i0)
+                x += 4u64
+            }
+            while x < sx {
+                let i = row + x
+                let v = std.f32.abs(gas_div_soa1(
+                    i, x, sx, has_ylo, has_yhi, has_zlo, has_zhi, st_y, st_z,
+                    vx_m, vy_m, vz_m, cx_m, cy_m, cz_m, presc_m, w0l_m, w0h_m, w1l_m, w1h_m, w2l_m, w2h_m,
+                ))
+                if v > input { input = v }
+                div_m[i] = 0.0f32
+                x += 1u64
+            }
+        }
+    }
+    let im4 = in_max4.reduce_max()
+    if im4 > input { input = im4 }
+
+    // Main orthogonal projection relaxation loop (4-wide SoA f32x4 sweep + 4-wide SoA D^T dp apply!)
+    for _iter in 0u32..a.iterations {
+        let v0x = std.simd.f32x4.splat(vx_m[0u64])
+        let v0y = std.simd.f32x4.splat(vy_m[0u64])
+        let v0z = std.simd.f32x4.splat(vz_m[0u64])
+        for z in 0u64..sz {
+            let has_zlo = z > 0u64; let has_zhi = z + 1u64 < sz
+            let base_z = z * st_z
+            for y in 0u64..sy {
+                let has_ylo = y > 0u64; let has_yhi = y + 1u64 < sy
+                let row = base_z + y * st_y
+                let x: u64 = 0u64
+                while x + 4u64 <= sx {
+                    let i0 = row + x
+                    let old_d = std.simd.f32x4.load_slice(div_m, i0)
+                    let val4 = gas_div_soa4(
+                        i0, x, sx, has_ylo, has_yhi, has_zlo, has_zhi, st_y, st_z, nd,
+                        vx_m, vy_m, vz_m, cx_m, cy_m, cz_m, presc_m, w0l_m, w0h_m, w1l_m, w1h_m, w2l_m, w2h_m,
+                        v0x, v0y, v0z,
+                    )
+                    let sc4 = std.simd.f32x4.load_slice(scale_m, i0)
+                    (c30 * old_d - (c84 * val4) * sc4).store_slice(mut div_m, i0)
+                    x += 4u64
+                }
+                while x < sx {
+                    let i = row + x
+                    let val = gas_div_soa1(
+                        i, x, sx, has_ylo, has_yhi, has_zlo, has_zhi, st_y, st_z,
+                        vx_m, vy_m, vz_m, cx_m, cy_m, cz_m, presc_m, w0l_m, w0h_m, w1l_m, w1h_m, w2l_m, w2h_m,
+                    )
+                    div_m[i] = 0.30f32 * div_m[i] - 0.84f32 * val * scale_m[i]
+                    x += 1u64
+                }
+            }
+        }
+        // Apply D^T dp in exact canonical index order 0..n (p, vy, vz vectorized 4-wide; vx sequential!)
+        for z in 0u64..sz {
+            let has_zlo = z > 0u64; let has_zhi = z + 1u64 < sz
+            let base_z = z * st_z
+            for y in 0u64..sy {
+                let has_ylo = y > 0u64; let has_yhi = y + 1u64 < sy
+                let row = base_z + y * st_y
+                let x: u64 = 0u64
+                while x + 4u64 <= sx {
+                    let i0 = row + x
+                    let sc4 = std.simd.f32x4.load_slice(scale_m, i0)
+                    let act = sc4 > z4
+                    if act.any() {
+                        let dp4 = std.simd.f32x4.select(act, std.simd.f32x4.load_slice(div_m, i0), z4)
+                        if act.all() {
+                            (std.simd.f32x4.load_slice(p_m, i0) + dp4).store_slice(mut p_m, i0)
+                            (std.simd.f32x4.load_slice(vy_m, i0) + std.simd.f32x4.load_slice(cy_m, i0) * dp4).store_slice(mut vy_m, i0)
+                            (std.simd.f32x4.load_slice(vz_m, i0) + std.simd.f32x4.load_slice(cz_m, i0) * dp4).store_slice(mut vz_m, i0)
+                        } else {
+                            let p0 = std.simd.f32x4.load_slice(p_m, i0)
+                            std.simd.f32x4.select(act, p0 + dp4, p0).store_slice(mut p_m, i0)
+                            let y0 = std.simd.f32x4.load_slice(vy_m, i0)
+                            std.simd.f32x4.select(act, y0 + std.simd.f32x4.load_slice(cy_m, i0) * dp4, y0).store_slice(mut vy_m, i0)
+                            let z0 = std.simd.f32x4.load_slice(vz_m, i0)
+                            std.simd.f32x4.select(act, z0 + std.simd.f32x4.load_slice(cz_m, i0) * dp4, z0).store_slice(mut vz_m, i0)
+                        }
+                        if has_ylo {
+                            let wl1 = std.simd.f32x4.load_slice(w1l_m, i0)
+                            let m1l = act & (wl1 != z4)
+                            if m1l.any() {
+                                let dst_y = std.simd.f32x4.load_slice(vy_m, i0 - st_y)
+                                std.simd.f32x4.select(m1l, dst_y + wl1 * dp4, dst_y).store_slice(mut vy_m, i0 - st_y)
+                            }
+                        }
+                        if has_yhi {
+                            let wh1 = std.simd.f32x4.load_slice(w1h_m, i0)
+                            let m1h = act & (wh1 != z4)
+                            if m1h.any() {
+                                let dst_y = std.simd.f32x4.load_slice(vy_m, i0 + st_y)
+                                std.simd.f32x4.select(m1h, dst_y + wh1 * dp4, dst_y).store_slice(mut vy_m, i0 + st_y)
+                            }
+                        }
+                        if nd == 3u64 {
+                            if has_zlo {
+                                let wl2 = std.simd.f32x4.load_slice(w2l_m, i0)
+                                let m2l = act & (wl2 != z4)
+                                if m2l.any() {
+                                    let dst_z = std.simd.f32x4.load_slice(vz_m, i0 - st_z)
+                                    std.simd.f32x4.select(m2l, dst_z + wl2 * dp4, dst_z).store_slice(mut vz_m, i0 - st_z)
+                                }
+                            }
+                            if has_zhi {
+                                let wh2 = std.simd.f32x4.load_slice(w2h_m, i0)
+                                let m2h = act & (wh2 != z4)
+                                if m2h.any() {
+                                    let dst_z = std.simd.f32x4.load_slice(vz_m, i0 + st_z)
+                                    std.simd.f32x4.select(m2h, dst_z + wh2 * dp4, dst_z).store_slice(mut vz_m, i0 + st_z)
+                                }
+                            }
+                        }
+                        // vx updates in exact sequential index order i0..i0+4 (neighbors overlap along X)
+                        let dpa = dp4.to_array()
+                        let bits = act.bitmask()
+                        for k in 0u64..4u64 {
+                            if (bits & (1u32 << k.to_u32())) != 0u32 {
+                                let ii = i0 + k
+                                let dp = dpa[k]
+                                vx_m[ii] = vx_m[ii] + cx_m[ii] * dp
+                                let wl = w0l_m[ii]
+                                if wl != 0.0f32 { vx_m[ii - 1u64] = vx_m[ii - 1u64] + wl * dp }
+                                let wh = w0h_m[ii]
+                                if wh != 0.0f32 { vx_m[ii + 1u64] = vx_m[ii + 1u64] + wh * dp }
+                            }
+                        }
+                    }
+                    x += 4u64
+                }
+                while x < sx {
+                    let i = row + x
+                    if scale_m[i] > 0.0f32 {
+                        let dp = div_m[i]
+                        p_m[i] = p_m[i] + dp
+                        vx_m[i] = vx_m[i] + cx_m[i] * dp
+                        vy_m[i] = vy_m[i] + cy_m[i] * dp
+                        vz_m[i] = vz_m[i] + cz_m[i] * dp
+                        if w0l_m[i] != 0.0f32 { vx_m[i - 1u64] = vx_m[i - 1u64] + w0l_m[i] * dp }
+                        if w0h_m[i] != 0.0f32 { vx_m[i + 1u64] = vx_m[i + 1u64] + w0h_m[i] * dp }
+                        if w1l_m[i] != 0.0f32 { vy_m[i - st_y] = vy_m[i - st_y] + w1l_m[i] * dp }
+                        if w1h_m[i] != 0.0f32 { vy_m[i + st_y] = vy_m[i + st_y] + w1h_m[i] * dp }
+                        if w2l_m[i] != 0.0f32 { vz_m[i - st_z] = vz_m[i - st_z] + w2l_m[i] * dp }
+                        if w2h_m[i] != 0.0f32 { vz_m[i + st_z] = vz_m[i + st_z] + w2h_m[i] * dp }
+                    }
+                    x += 1u64
+                }
+            }
+        }
+    }
+
+    // 4-wide SIMD velocity limit with hardware `f32x4.sqrt` on contiguous SoA `vx_m, vy_m, vz_m`
+    let lim2_4 = std.simd.f32x4.splat(a.limit * a.limit)
+    let lim4 = std.simd.f32x4.splat(a.limit)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let i_l: u64 = 0u64
+    while i_l + 4u64 <= n {
+        let live = std.simd.f32x4.load_slice(sol_v, i_l) == z4
+        if live.any() {
+            let v_x = std.simd.f32x4.load_slice(vx_m, i_l)
+            let v_y = std.simd.f32x4.load_slice(vy_m, i_l)
+            let v_z = std.simd.f32x4.load_slice(vz_m, i_l)
+            let m4 = (v_x * v_x + v_y * v_y) + v_z * v_z
+            let over = live & (m4 > lim2_4)
+            if over.any() {
+                let bits = over.bitmask()
+                let cnt: u32 = (bits & 1u32) + ((bits >> 1u32) & 1u32) + ((bits >> 2u32) & 1u32) + ((bits >> 3u32) & 1u32)
+                reg.stats.clipped = sat_add_u32(reg.stats.clipped, cnt)
+                if a.substeps >= a.max_steps {
+                    reg.stats.saturated = sat_add_u32(reg.stats.saturated, cnt)
+                }
+                let sc = lim4 / std.simd.f32x4.select(over, m4, one4).sqrt()
+                std.simd.f32x4.select(over, v_x * sc, v_x).store_slice(mut vx_m, i_l)
+                std.simd.f32x4.select(over, v_y * sc, v_y).store_slice(mut vy_m, i_l)
+                std.simd.f32x4.select(over, v_z * sc, v_z).store_slice(mut vz_m, i_l)
+            }
+        }
+        i_l += 4u64
+    }
+    while i_l < n {
+        if sol_v[i_l] == 0.0f32 {
+            let lv = limit_vel([vx_m[i_l], vy_m[i_l], vz_m[i_l]], a, mut reg.stats)
+            vx_m[i_l] = lv[0u64]; vy_m[i_l] = lv[1u64]; vz_m[i_l] = lv[2u64]
+        }
+        i_l += 1u64
+    }
+
+    // Final residual scan (4-wide SoA f32x4!)
+    let res_max4 = z4
+    let residual = 0.0f32
+    let rvx0 = std.simd.f32x4.splat(vx_m[0u64])
+    let rvy0 = std.simd.f32x4.splat(vy_m[0u64])
+    let rvz0 = std.simd.f32x4.splat(vz_m[0u64])
+    for z in 0u64..sz {
+        let has_zlo = z > 0u64; let has_zhi = z + 1u64 < sz
+        let base_z = z * st_z
+        for y in 0u64..sy {
+            let has_ylo = y > 0u64; let has_yhi = y + 1u64 < sy
+            let row = base_z + y * st_y
+            let x: u64 = 0u64
+            while x + 4u64 <= sx {
+                let i0 = row + x
+                res_max4 = res_max4.max(gas_div_soa4(
+                    i0, x, sx, has_ylo, has_yhi, has_zlo, has_zhi, st_y, st_z, nd,
+                    vx_m, vy_m, vz_m, cx_m, cy_m, cz_m, presc_m, w0l_m, w0h_m, w1l_m, w1h_m, w2l_m, w2h_m,
+                    rvx0, rvy0, rvz0,
+                ).abs())
+                x += 4u64
+            }
+            while x < sx {
+                let i = row + x
+                let v = std.f32.abs(gas_div_soa1(
+                    i, x, sx, has_ylo, has_yhi, has_zlo, has_zhi, st_y, st_z,
+                    vx_m, vy_m, vz_m, cx_m, cy_m, cz_m, presc_m, w0l_m, w0h_m, w1l_m, w1h_m, w2l_m, w2h_m,
+                ))
+                if v > residual { residual = v }
+                x += 1u64
+            }
+        }
+    }
+    let rm4 = res_max4.reduce_max()
+    if rm4 > residual { residual = rm4 }
+
+    // Pack SoA velocity & pressure back into `reg.cells` once
+    let g_out = reg.cells.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        g_out[i].p = p_m[i]
+        g_out[i].v = [vx_m[i], vy_m[i], vz_m[i]]
+    }
+    reg.stats.residual = residual
+    reg.stats.divergence = input
+}

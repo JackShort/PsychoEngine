@@ -1,0 +1,1027 @@
+/// Deterministic scalar IEEE-754 math, pose frames, GPU skinning palette (`@pod` +
+/// `@gpu_layout(std430)` + `@derive(abi.C, abi.Wgsl)`), and pure-Blood physics/terrain/presentation
+/// adapter matching `plugins/character-animation/src/math.rs` (`f51dca77f`) 1:1.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+pub const HZ: u32 = 60u32
+pub const DT_60HZ: f32 = 1.0f32 / 60.0f32
+pub const PI_F32: f32 = 3.14159265358979323846f32
+pub const FRAC_PI_2_F32: f32 = 1.57079632679489661923f32
+pub const TAU_F32: f32 = 6.28318530717958647692f32
+pub const PI_F64: f64 = 3.14159265358979323846
+pub const TAU_F64: f64 = 6.28318530717958647692
+pub const F32_MAX: f32 = 3.4028234663852886e38f32
+
+pub const IDENTITY: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+pub const UP: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+pub const FORWARD: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+pub const ZERO_V2: [f32; 2] = [0.0f32, 0.0f32]
+pub const ZERO_V3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+pub const ZERO_V4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+pub const GROUND_ID: str = "ground"
+
+// ============================================================================
+// GPU Skinning Palette (`@pod` + `@gpu_layout(std430)` + `@derive(abi.C, abi.Wgsl)`)
+// ============================================================================
+
+/// 64-byte `std430` GPU skinning matrix entry (column-major `mat4x4<f32>`) for zero-`unsafe`
+/// upload of solved skeletal pose palettes via `std.pod.vec_as_bytes`.
+@repr(C)
+@pod
+@gpu_layout(std430)
+@derive(Eq, Show, abi.C, abi.Wgsl)
+pub struct SkinningJointGpu {
+    pub col0: [f32; 4]
+    pub col1: [f32; 4]
+    pub col2: [f32; 4]
+    pub col3: [f32; 4]
+}
+
+@deterministic
+pub fn SkinningJointGpu.from_mat4(m: pe_math.Mat4) -> SkinningJointGpu {
+    SkinningJointGpu {
+        col0: [canon_f32(m.x_axis.x), canon_f32(m.x_axis.y), canon_f32(m.x_axis.z), canon_f32(m.x_axis.w)]
+        col1: [canon_f32(m.y_axis.x), canon_f32(m.y_axis.y), canon_f32(m.y_axis.z), canon_f32(m.y_axis.w)]
+        col2: [canon_f32(m.z_axis.x), canon_f32(m.z_axis.y), canon_f32(m.z_axis.z), canon_f32(m.z_axis.w)]
+        col3: [canon_f32(m.w_axis.x), canon_f32(m.w_axis.y), canon_f32(m.w_axis.z), canon_f32(m.w_axis.w)]
+    }
+}
+
+/// Builds a `std430`-verified GPU skinning palette from world joint matrices and optional
+/// inverse-bind matrices (or identity when `inv_bind` is empty).
+@deterministic
+pub fn build_skinning_palette(world_mats: [pe_math.Mat4], inv_bind: [pe_math.Mat4]) -> Vec<SkinningJointGpu> {
+    let n = world_mats.len()
+    let out = Vec.with_capacity<SkinningJointGpu>(n)
+    for i in 0u64..n {
+        let m = if i < inv_bind.len() {
+            world_mats[i].mul_mat4(inv_bind[i])
+        } else {
+            world_mats[i]
+        }
+        out.push(SkinningJointGpu.from_mat4(m))
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Blood Bit & Scalar Deterministic Math Helpers
+// ============================================================================
+
+@deterministic
+@inline
+pub fn popcount_u32(x: u32) -> u32 {
+    let v = x
+    v = v - ((v >> 1u32) & 0x55555555u32)
+    v = (v & 0x33333333u32) + ((v >> 2u32) & 0x33333333u32)
+    v = (v + (v >> 4u32)) & 0x0f0f0f0fu32
+    v = v + (v >> 8u32)
+    v = v + (v >> 16u32)
+    v & 0x3fu32
+}
+
+@deterministic
+@inline
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+@deterministic
+@inline
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a.to_u64() + b.to_u64()
+    if s > 4294967295u64 { 4294967295u32 } else { s.to_u32() }
+}
+
+@deterministic
+@inline
+pub fn sq(x: f32) -> f32 {
+    x * x
+}
+
+@deterministic
+@inline
+pub fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@deterministic
+@inline
+pub fn hypot_f32(x: f32, y: f32) -> f32 {
+    sqrt_f32(x * x + y * y)
+}
+
+@deterministic
+@inline
+pub fn saturate(x: f32) -> f32 {
+    pe_math.f32_clamp(x, 0.0f32, 1.0f32)
+}
+
+@deterministic
+@inline
+pub fn smooth(x: f32) -> f32 {
+    let t = saturate(x)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic
+@inline
+pub fn wave(phase: f32) -> f32 {
+    let frac = phase - std.f32.floor(phase)
+    std.f32.sin(frac * TAU_F32)
+}
+
+@deterministic
+@overflow(wrap)
+@inline
+pub fn hash_u32(seed_in: u32) -> u32 {
+    let seed = seed_in
+    seed = seed ^ (seed >> 16u32)
+    seed = seed * 0x7feb352du32
+    seed = seed ^ (seed >> 15u32)
+    (seed * 0x846ca68bu32) ^ (seed >> 16u32)
+}
+
+@deterministic
+@overflow(wrap)
+@inline
+pub fn fnv1a_32(s: str) -> u32 {
+    let bytes: [u8] = s
+    let h: u32 = 2166136261u32
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u32()) * 16777619u32
+    }
+    h
+}
+
+@deterministic
+@inline
+pub fn len_sq2(v: [f32; 2]) -> f32 {
+    v[0u64] * v[0u64] + v[1u64] * v[1u64]
+}
+
+@deterministic
+@inline
+pub fn len_sq3(v: [f32; 3]) -> f32 {
+    (v[0u64] * v[0u64] + v[1u64] * v[1u64]) + v[2u64] * v[2u64]
+}
+
+@deterministic
+@inline
+pub fn len_sq4(v: [f32; 4]) -> f32 {
+    ((v[0u64] * v[0u64] + v[1u64] * v[1u64]) + v[2u64] * v[2u64]) + v[3u64] * v[3u64]
+}
+
+@deterministic
+@inline
+pub fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64]]
+}
+
+@deterministic
+@inline
+pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+@deterministic
+@inline
+pub fn sub4(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64], a[3u64] - b[3u64]]
+}
+
+@deterministic
+@inline
+pub fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+@deterministic
+@inline
+pub fn scale2(v: [f32; 2], k: f32) -> [f32; 2] {
+    [v[0u64] * k, v[1u64] * k]
+}
+
+@deterministic
+@inline
+pub fn scale3(v: [f32; 3], k: f32) -> [f32; 3] {
+    [v[0u64] * k, v[1u64] * k, v[2u64] * k]
+}
+
+@deterministic
+@inline
+pub fn scale4(v: [f32; 4], k: f32) -> [f32; 4] {
+    [v[0u64] * k, v[1u64] * k, v[2u64] * k, v[3u64] * k]
+}
+
+@deterministic
+@inline
+pub fn xyz(v: [f32; 4]) -> [f32; 3] {
+    [v[0u64], v[1u64], v[2u64]]
+}
+
+@deterministic
+@inline
+pub fn row(v: [f32; 3], w: f32) -> [f32; 4] {
+    [v[0u64], v[1u64], v[2u64], w]
+}
+
+@deterministic
+@inline
+pub fn lerp2(a: [f32; 2], b: [f32; 2], k: f32) -> [f32; 2] {
+    [a[0u64] + (b[0u64] - a[0u64]) * k, a[1u64] + (b[1u64] - a[1u64]) * k]
+}
+
+@deterministic
+@inline
+pub fn lerp3(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * k,
+        a[1u64] + (b[1u64] - a[1u64]) * k,
+        a[2u64] + (b[2u64] - a[2u64]) * k,
+    ]
+}
+
+@deterministic
+@inline
+pub fn lerp4(a: [f32; 4], b: [f32; 4], k: f32) -> [f32; 4] {
+    [
+        a[0u64] + (b[0u64] - a[0u64]) * k,
+        a[1u64] + (b[1u64] - a[1u64]) * k,
+        a[2u64] + (b[2u64] - a[2u64]) * k,
+        a[3u64] + (b[3u64] - a[3u64]) * k,
+    ]
+}
+
+@deterministic
+@inline
+pub fn normalized2(v: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
+    let n = len_sq2(v)
+    if n < 1.0e-6f32 { fallback } else { scale2(v, 1.0f32 / sqrt_f32(n)) }
+}
+
+@deterministic
+@inline
+pub fn normalized3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let n = len_sq3(v)
+    if n < 1.0e-6f32 { fallback } else { scale3(v, 1.0f32 / sqrt_f32(n)) }
+}
+
+@deterministic
+@inline
+pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0u64] * b[0u64] + a[1u64] * b[1u64]) + a[2u64] * b[2u64]
+}
+
+@deterministic
+@inline
+pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+@deterministic
+@inline
+pub fn length3(v: [f32; 3]) -> f32 {
+    sqrt_f32(dot3(v, v))
+}
+
+@deterministic
+@inline
+pub fn limited3(v: [f32; 3], max: f32) -> [f32; 3] {
+    let n = dot3(v, v)
+    if n > max * max && n > 1.0e-8f32 {
+        scale3(v, max / sqrt_f32(n))
+    } else {
+        v
+    }
+}
+
+@deterministic
+@inline
+pub fn norm_quat(q: [f32; 4]) -> pe_math.Quat {
+    let n = len_sq4(q)
+    if !std.f32.is_finite(n) || n < 1.0e-12f32 {
+        pe_math.Quat.identity()
+    } else {
+        let inv = 1.0f32 / sqrt_f32(n)
+        pe_math.Quat.from_xyzw(q[0u64] * inv, q[1u64] * inv, q[2u64] * inv, q[3u64] * inv)
+    }
+}
+
+@deterministic
+@inline
+pub fn qinv(q: [f32; 4]) -> [f32; 4] {
+    [-q[0u64], -q[1u64], -q[2u64], q[3u64]]
+}
+
+@deterministic
+@inline
+pub fn qmul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    pe_math.Quat.from_array(a).mul_quat(pe_math.Quat.from_array(b)).to_array()
+}
+
+@deterministic
+@inline
+pub fn qnorm(q: [f32; 4]) -> [f32; 4] {
+    norm_quat(q).to_array()
+}
+
+@deterministic
+@inline
+pub fn qmix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let qa = norm_quat(a)
+    let qb_raw = norm_quat(b)
+    let qb = if qa.dot(qb_raw) < 0.0f32 {
+        pe_math.Quat.from_xyzw(-qb_raw.x, -qb_raw.y, -qb_raw.z, -qb_raw.w)
+    } else {
+        qb_raw
+    }
+    let s = saturate(t)
+    let mixed = pe_math.Quat.from_xyzw(
+        qa.x + (qb.x - qa.x) * s,
+        qa.y + (qb.y - qa.y) * s,
+        qa.z + (qb.z - qa.z) * s,
+        qa.w + (qb.w - qa.w) * s,
+    )
+    if mixed.length_squared() < 1.0e-12f32 {
+        qa.to_array()
+    } else {
+        mixed.normalize().to_array()
+    }
+}
+
+@deterministic
+@inline
+pub fn rot3(q: [f32; 4], x: [f32; 3]) -> [f32; 3] {
+    pe_math.Quat.from_array(q).mul_vec3(pe_math.Vec3.from_array(x)).to_array()
+}
+
+@deterministic
+@inline
+pub fn orthogonal(v: [f32; 3]) -> [f32; 3] {
+    let fallback = if std.f32.abs(v[1u64]) < 0.86f32 { UP } else { FORWARD }
+    normalized3(cross3(v, fallback), [1.0f32, 0.0f32, 0.0f32])
+}
+
+@deterministic
+@inline
+pub fn turn(a: [f32; 3], b: [f32; 3]) -> [f32; 4] {
+    let first = normalized3(a, UP)
+    let end = normalized3(b, UP)
+    let w = 1.0f32 + dot3(first, end)
+    if w < 1.0e-5f32 {
+        return row(orthogonal(first), 0.0f32)
+    }
+    qnorm(row(cross3(first, end), w))
+}
+
+@deterministic
+@inline
+pub fn axis_angle_quat(axis: [f32; 3], radians: f32) -> [f32; 4] {
+    let u = normalized3(axis, UP)
+    let half = 0.5f32 * radians
+    let s = std.f32.sin(half)
+    let c = std.f32.cos(half)
+    qnorm([u[0u64] * s, u[1u64] * s, u[2u64] * s, c])
+}
+
+@deterministic
+@inline
+pub fn limit_cone(axis: [f32; 3], want: [f32; 3], cos_max: f32) -> [f32; 3] {
+    let z = dot3(axis, want)
+    if z >= cos_max { return want }
+    let side = normalized3(sub3(want, scale3(axis, z)), orthogonal(axis))
+    add3(scale3(axis, cos_max), scale3(side, sqrt_f32(1.0f32 - cos_max * cos_max)))
+}
+
+@deterministic
+@inline
+pub fn signed_angle_2d(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let x = a[0u64] * b[0u64] + a[1u64] * b[1u64]
+    let y = a[1u64] * b[0u64] - a[0u64] * b[1u64]
+    if x == 0.0f32 && y == 0.0f32 { 0.0f32 } else { std.f32.atan2(y, x) }
+}
+
+@deterministic
+pub fn clamp_swing_quat(reference: [f32; 4], goal: [f32; 4], cone: f32) -> ([f32; 4], bool) {
+    let half = 0.5f32 * pe_math.f32_clamp(cone, 0.0f32, PI_F32)
+    let threshold = pe_math.f32_clamp(std.f32.cos(half), 0.0f32, 1.0f32)
+    let r = qnorm(qmul(goal, qinv(reference)))
+    if std.f32.abs(r[3u64]) >= threshold {
+        return (goal, false)
+    }
+    let axis = normalized3(xyz(r), UP)
+    let sin_half = sqrt_f32(1.0f32 - threshold * threshold)
+    let clipped = row(
+        scale3(axis, if r[3u64] < 0.0f32 { -sin_half } else { sin_half }),
+        threshold,
+    )
+    (qnorm(qmul(clipped, reference)), true)
+}
+
+/// Exact `glam::Quat::from_mat3` (Day's method) used by `quat_from_mat4`.
+@deterministic
+pub fn quat_from_mat4(m: pe_math.Mat4) -> [f32; 4] {
+    let x = normalized3([m.x_axis.x, m.x_axis.y, m.x_axis.z], [1.0f32, 0.0f32, 0.0f32])
+    let y = normalized3([m.y_axis.x, m.y_axis.y, m.y_axis.z], [0.0f32, 1.0f32, 0.0f32])
+    let z = normalized3([m.z_axis.x, m.z_axis.y, m.z_axis.z], [0.0f32, 0.0f32, 1.0f32])
+    let m00 = x[0u64]; let m01 = x[1u64]; let m02 = x[2u64]
+    let m10 = y[0u64]; let m11 = y[1u64]; let m12 = y[2u64]
+    let m20 = z[0u64]; let m21 = z[1u64]; let m22 = z[2u64]
+    if m22 <= 0.0f32 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0f32 - m22
+        if dif10 <= 0.0f32 {
+            let four_xsq = omm22 - dif10
+            let inv4x = 0.5f32 / sqrt_f32(four_xsq)
+            return qnorm([
+                four_xsq * inv4x,
+                (m01 + m10) * inv4x,
+                (m02 + m20) * inv4x,
+                (m12 - m21) * inv4x,
+            ])
+        } else {
+            let four_ysq = omm22 + dif10
+            let inv4y = 0.5f32 / sqrt_f32(four_ysq)
+            return qnorm([
+                (m01 + m10) * inv4y,
+                four_ysq * inv4y,
+                (m12 + m21) * inv4y,
+                (m20 - m02) * inv4y,
+            ])
+        }
+    } else {
+        let sum10 = m11 + m00
+        let opm22 = 1.0f32 + m22
+        if sum10 <= 0.0f32 {
+            let four_zsq = opm22 - sum10
+            let inv4z = 0.5f32 / sqrt_f32(four_zsq)
+            return qnorm([
+                (m02 + m20) * inv4z,
+                (m12 + m21) * inv4z,
+                four_zsq * inv4z,
+                (m01 - m10) * inv4z,
+            ])
+        } else {
+            let four_wsq = opm22 + sum10
+            let inv4w = 0.5f32 / sqrt_f32(four_wsq)
+            return qnorm([
+                (m12 - m21) * inv4w,
+                (m20 - m02) * inv4w,
+                (m01 - m10) * inv4w,
+                four_wsq * inv4w,
+            ])
+        }
+    }
+}
+
+@deterministic
+@inline
+pub fn turn_vector(from: [f32; 4], to: [f32; 4]) -> [f32; 3] {
+    let q = qmul(to, qinv(from))
+    scale3(xyz(q), if q[3u64] < 0.0f32 { -2.0f32 } else { 2.0f32 })
+}
+
+// ============================================================================
+// ActorPose (`math.rs::ActorPose`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ActorPose {
+    pub translation: pe_math.Vec3
+    pub rotation: pe_math.Quat
+    pub scale: pe_math.Vec3
+}
+
+pub fn ActorPose.identity() -> ActorPose {
+    ActorPose {
+        translation: pe_math.Vec3.zero()
+        rotation: pe_math.Quat.identity()
+        scale: pe_math.Vec3.one()
+    }
+}
+
+@deterministic
+pub fn ActorPose.from_arrays(translation: [f32; 3], rotation: [f32; 4], scale: [f32; 3]) -> ActorPose {
+    ActorPose {
+        translation: pe_math.Vec3.from_array(translation)
+        rotation: norm_quat(rotation)
+        scale: pe_math.Vec3.from_array(scale)
+    }
+}
+
+@deterministic
+pub fn ActorPose.world_point(p: ActorPose, local: [f32; 3]) -> [f32; 3] {
+    let scaled = pe_math.Vec3.from_array(local).mul(p.scale)
+    p.translation.add(p.rotation.mul_vec3(scaled)).to_array()
+}
+
+@deterministic
+pub fn ActorPose.local_point(p: ActorPose, world: [f32; 3]) -> [f32; 3] {
+    let inv_rot = p.rotation.conjugate()
+    let delta = inv_rot.mul_vec3(pe_math.Vec3.from_array(world).sub(p.translation))
+    [
+        delta.x / pe_math.f32_max(p.scale.x, 1.0e-4f32),
+        delta.y / pe_math.f32_max(p.scale.y, 1.0e-4f32),
+        delta.z / pe_math.f32_max(p.scale.z, 1.0e-4f32),
+    ]
+}
+
+@deterministic
+pub fn ActorPose.joint_world_matrix(p: ActorPose, local_pos: [f32; 3], local_rot: [f32; 4]) -> pe_math.Mat4 {
+    let world_pos = pe_math.Vec3.from_array(p.world_point(local_pos))
+    let world_rot = p.rotation.mul_quat(norm_quat(local_rot)).normalize()
+    pe_math.Mat4.from_scale_rotation_translation(p.scale, world_rot, world_pos)
+}
+
+pub fn ActorPose.encode(p: ActorPose, mut w: BinWriter) {
+    w.vec3(p.translation)
+    w.quat(p.rotation)
+    w.vec3(p.scale)
+}
+
+pub fn ActorPose.decode(mut r: BinReader, data: [u8]) -> ActorPose fails { AnimError } {
+    ActorPose {
+        translation: r.vec3(data)?
+        rotation: r.quat(data)?
+        scale: r.vec3(data)?
+    }
+}
+
+// ============================================================================
+// Pure-Blood World Adapter (`AnimTerrain`, `AnimPhysics`, `AnimPresentation`)
+// Matches `world::Terrain`, `world::physics::Physics`, `world::arcade::Presentation`.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AnimTerrain {
+    pub void_floor: bool
+    pub elevation: f32
+    pub slope_x: f32
+    pub slope_z: f32
+}
+
+pub fn AnimTerrain.flat(elevation: f32) -> AnimTerrain {
+    AnimTerrain { void_floor: false, elevation, slope_x: 0.0f32, slope_z: 0.0f32 }
+}
+
+pub fn AnimTerrain.void() -> AnimTerrain {
+    AnimTerrain { void_floor: true, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32 }
+}
+
+@deterministic
+pub fn AnimTerrain.height(t: AnimTerrain, x: f32, z: f32) -> f32 {
+    t.elevation + t.slope_x * x + t.slope_z * z
+}
+
+@deterministic
+pub fn AnimTerrain.normal(t: AnimTerrain) -> [f32; 3] {
+    normalized3([-t.slope_x, 1.0f32, -t.slope_z], UP)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimShape {
+    Sphere { radius: f32 }
+    Box { half_extents: [f32; 3] }
+    Capsule { radius: f32, half_height: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimBodyKind {
+    Static
+    Kinematic
+    Dynamic
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimBody {
+    pub kind: AnimBodyKind
+    pub shape: AnimShape
+    pub mass: f32
+    pub layer: u32
+    pub sensor: bool
+}
+
+pub fn AnimBody.dynamic_sphere(radius: f32, mass: f32, layer: u32) -> AnimBody {
+    AnimBody { kind: .Dynamic, shape: .Sphere { radius }, mass, layer, sensor: false }
+}
+
+pub fn AnimBody.static_box(half_extents: [f32; 3], layer: u32) -> AnimBody {
+    AnimBody { kind: .Static, shape: .Box { half_extents }, mass: 0.0f32, layer, sensor: false }
+}
+
+/// Exact principal inertia moments matching `crates/world/src/physics/shape.rs` formulas.
+@deterministic
+pub fn AnimBody.principal_inertia(b: AnimBody) -> [f32; 3] {
+    let m = pe_math.f32_max(b.mass, 1.0e-3f32)
+    match b.shape {
+        .Sphere { radius } => {
+            let i = 0.4f32 * m * radius * radius
+            [i, i, i]
+        }
+        .Box { half_extents } => {
+            let x = half_extents[0u64] * 2.0f32
+            let y = half_extents[1u64] * 2.0f32
+            let z = half_extents[2u64] * 2.0f32
+            [m * (y * y + z * z) / 12.0f32, m * (x * x + z * z) / 12.0f32, m * (x * x + y * y) / 12.0f32]
+        }
+        .Capsule { radius, half_height } => {
+            let h = half_height * 2.0f32
+            let r2 = radius * radius
+            let vc = PI_F32 * r2 * h
+            let vs = (4.0f32 / 3.0f32) * PI_F32 * r2 * radius
+            let tot = pe_math.f32_max(vc + vs, 1.0e-6f32)
+            let mc = m * vc / tot
+            let ms = m * vs / tot
+            let iy = 0.5f32 * mc * r2 + 0.4f32 * ms * r2
+            let ix = mc * (h * h / 12.0f32 + r2 * 0.25f32)
+                + ms * (0.4f32 * r2 + half_height * half_height + 0.75f32 * radius * half_height)
+            [ix, iy, ix]
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimBodyPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub enabled: bool
+}
+
+pub fn AnimBodyPose.at(translation: [f32; 3], rotation: [f32; 4]) -> AnimBodyPose {
+    AnimBodyPose {
+        translation,
+        rotation: qnorm(rotation),
+        velocity: ZERO_V3,
+        angular_velocity: ZERO_V3,
+        enabled: true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimBodyAction {
+    Force { value: [f32; 3] }
+    Torque { value: [f32; 3] }
+    Impulse { value: [f32; 3] }
+    AngularImpulse { value: [f32; 3] }
+}
+
+@derive(Eq, Show)
+pub struct AnimHit {
+    pub id: str
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance: f32
+}
+
+pub struct AnimBodyEntry {
+    pub id: str
+    pub body: AnimBody
+    pub pose: AnimBodyPose
+    pub force_acc: [f32; 3]
+    pub torque_acc: [f32; 3]
+}
+
+pub struct AnimPhysics {
+    pub gravity: [f32; 3]
+    pub entries: pe_codec.SortedMap<AnimBodyEntry>
+}
+
+pub fn AnimPhysics.new() -> AnimPhysics {
+    AnimPhysics {
+        gravity: [0.0f32, -9.81f32, 0.0f32]
+        entries: pe_codec.SortedMap.new<AnimBodyEntry>()
+    }
+}
+
+pub fn AnimPhysics.insert(mut p: AnimPhysics, id: str, body: AnimBody, translation: [f32; 3], rotation: [f32; 4]) {
+    let _ = p.entries.insert(id.clone(), AnimBodyEntry {
+        id: id.clone(),
+        body,
+        pose: AnimBodyPose.at(translation, rotation),
+        force_acc: ZERO_V3,
+        torque_acc: ZERO_V3,
+    })
+}
+
+pub fn AnimPhysics.body_view(p: AnimPhysics, id: str) -> Option<AnimBody> {
+    if p.entries.get_view(id) is .Some(e) { .Some(e.body) } else { .None }
+}
+
+pub fn AnimPhysics.pose_view(p: AnimPhysics, id: str) -> Option<AnimBodyPose> {
+    if p.entries.get_view(id) is .Some(e) { .Some(e.pose) } else { .None }
+}
+
+@deterministic
+pub fn AnimPhysics.apply(mut p: AnimPhysics, id: str, action: AnimBodyAction) {
+    let .Some(old) = p.entries.remove(id) else { return }
+    let entry = old
+    if entry.body.kind is .Dynamic && entry.pose.enabled {
+        let inv_m = 1.0f32 / pe_math.f32_max(entry.body.mass, 1.0e-3f32)
+        let mom = entry.body.principal_inertia()
+        match action {
+            .Force { value } => { entry.force_acc = add3(entry.force_acc, value) }
+            .Torque { value } => { entry.torque_acc = add3(entry.torque_acc, value) }
+            .Impulse { value } => { entry.pose.velocity = add3(entry.pose.velocity, scale3(value, inv_m)) }
+            .AngularImpulse { value } => {
+                let loc = rot3(qinv(entry.pose.rotation), value)
+                let dw_loc: [f32; 3] = [
+                    loc[0u64] / pe_math.f32_max(mom[0u64], 1.0e-6f32),
+                    loc[1u64] / pe_math.f32_max(mom[1u64], 1.0e-6f32),
+                    loc[2u64] / pe_math.f32_max(mom[2u64], 1.0e-6f32),
+                ]
+                entry.pose.angular_velocity = add3(entry.pose.angular_velocity, rot3(entry.pose.rotation, dw_loc))
+            }
+        }
+    }
+    let _ = p.entries.insert(id.clone(), move entry)
+}
+
+@deterministic
+pub fn AnimPhysics.step(mut p: AnimPhysics, terrain: AnimTerrain, dt: f32) {
+    let keys = p.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(entry) = p.entries.remove(id) else { continue }
+        if entry.body.kind is .Dynamic && entry.pose.enabled {
+            let inv_m = 1.0f32 / pe_math.f32_max(entry.body.mass, 1.0e-3f32)
+            let mom = entry.body.principal_inertia()
+            let acc = add3(p.gravity, scale3(entry.force_acc, inv_m))
+            entry.pose.velocity = add3(entry.pose.velocity, scale3(acc, dt))
+            let t_loc = rot3(qinv(entry.pose.rotation), entry.torque_acc)
+            let alpha_loc: [f32; 3] = [
+                t_loc[0u64] / pe_math.f32_max(mom[0u64], 1.0e-6f32),
+                t_loc[1u64] / pe_math.f32_max(mom[1u64], 1.0e-6f32),
+                t_loc[2u64] / pe_math.f32_max(mom[2u64], 1.0e-6f32),
+            ]
+            entry.pose.angular_velocity = add3(entry.pose.angular_velocity, scale3(rot3(entry.pose.rotation, alpha_loc), dt))
+            entry.pose.translation = add3(entry.pose.translation, scale3(entry.pose.velocity, dt))
+            let w_len = length3(entry.pose.angular_velocity)
+            if w_len > 1.0e-6f32 {
+                let dq = axis_angle_quat(scale3(entry.pose.angular_velocity, 1.0f32 / w_len), w_len * dt)
+                entry.pose.rotation = qnorm(qmul(dq, entry.pose.rotation))
+            }
+            // Ground floor contact support
+            if !terrain.void_floor {
+                let rad = match entry.body.shape {
+                    .Sphere { radius } => radius
+                    .Box { half_extents } => half_extents[1u64]
+                    .Capsule { radius, half_height } => radius + half_height
+                }
+                let fy = terrain.height(entry.pose.translation[0u64], entry.pose.translation[2u64]) + rad
+                if entry.pose.translation[1u64] < fy {
+                    entry.pose.translation[1u64] = fy
+                    if entry.pose.velocity[1u64] < 0.0f32 { entry.pose.velocity[1u64] = 0.0f32 }
+                }
+            }
+        }
+        entry.force_acc = ZERO_V3
+        entry.torque_acc = ZERO_V3
+        let _ = p.entries.insert(id.clone(), move entry)
+    }
+}
+
+@deterministic
+pub fn AnimPhysics.shift_frame(mut p: AnimPhysics, delta: [f32; 3]) {
+    let keys = p.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(entry) = p.entries.remove(id) else { continue }
+        entry.pose.translation = add3(entry.pose.translation, delta)
+        let _ = p.entries.insert(id.clone(), move entry)
+    }
+}
+
+@deterministic
+pub fn AnimPhysics.query_ray(
+    p: AnimPhysics,
+    terrain: AnimTerrain,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_dist: f32,
+    mask: u32,
+    ignore: Option<str>,
+    include_terrain: bool,
+) -> Option<AnimHit> {
+    let dir = normalized3(direction, [0.0f32, -1.0f32, 0.0f32])
+    let best_d = max_dist + 1.0f32
+    let best: Option<AnimHit> = .None
+    if include_terrain && !terrain.void_floor && (mask & 1u32) != 0u32 {
+        let n = terrain.normal()
+        let denom = dot3(dir, n)
+        if std.f32.abs(denom) > 1.0e-6f32 {
+            let fy = terrain.height(origin[0u64], origin[2u64])
+            let t = dot3(sub3([origin[0u64], fy, origin[2u64]], origin), n) / denom
+            if t >= 0.0f32 && t <= max_dist && t < best_d {
+                best_d = t
+                best = .Some(AnimHit {
+                    id: GROUND_ID
+                    point: add3(origin, scale3(dir, t))
+                    normal: n
+                    distance: t
+                })
+            }
+        }
+    }
+    for i in 0u64..p.entries.len() {
+        let .Some(e) = p.entries.val_at_view(i) else { continue }
+        if !e.pose.enabled || e.body.sensor || (e.body.layer & mask) == 0u32 { continue }
+        if ignore is .Some(ig) && ig == e.id { continue }
+        let hit_opt = ray_intersect_body(e.body.shape, e.pose.translation, e.pose.rotation, origin, dir, best_d)
+        if hit_opt is .Some((t, n)) && t >= 0.0f32 && t <= max_dist && t < best_d {
+            best_d = t
+            best = .Some(AnimHit {
+                id: e.id.clone()
+                point: add3(origin, scale3(dir, t))
+                normal: n
+                distance: t
+            })
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn ray_intersect_body(
+    shape: AnimShape,
+    center: [f32; 3],
+    rotation: [f32; 4],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_t: f32,
+) -> Option<(f32, [f32; 3])> {
+    let inv_q = qinv(rotation)
+    let lo = rot3(inv_q, sub3(origin, center))
+    let ld = rot3(inv_q, dir)
+    match shape {
+        .Sphere { radius } => {
+            let b = dot3(lo, ld)
+            let c = dot3(lo, lo) - radius * radius
+            let disc = b * b - c
+            if disc < 0.0f32 { return .None }
+            let t = -b - sqrt_f32(disc)
+            if t < 0.0f32 || t > max_t { return .None }
+            let hit_l = add3(lo, scale3(ld, t))
+            .Some((t, rot3(rotation, normalized3(hit_l, UP))))
+        }
+        .Box { half_extents } => {
+            let tmin = 0.0f32
+            let tmax = max_t
+            let hit_n = UP
+            for axis in 0u64..3u64 {
+                let d = ld[axis]
+                let o = lo[axis]
+                let h = half_extents[axis]
+                if std.f32.abs(d) < 1.0e-8f32 {
+                    if o < -h || o > h { return .None }
+                } else {
+                    let inv = 1.0f32 / d
+                    let t1 = (-h - o) * inv
+                    let t2 = (h - o) * inv
+                    let n_sign = -1.0f32
+                    if t1 > t2 {
+                        let tmp = t1; t1 = t2; t2 = tmp
+                        n_sign = 1.0f32
+                    }
+                    if t1 > tmin {
+                        tmin = t1
+                        hit_n = ZERO_V3
+                        hit_n[axis] = n_sign
+                    }
+                    if t2 < tmax { tmax = t2 }
+                    if tmin > tmax { return .None }
+                }
+            }
+            .Some((tmin, rot3(rotation, hit_n)))
+        }
+        .Capsule { radius, half_height } => {
+            let ext: [f32; 3] = [radius, half_height + radius, radius]
+            ray_intersect_body(.Box { half_extents: ext }, center, rotation, origin, dir, max_t)
+        }
+    }
+}
+
+@deterministic
+pub fn AnimPhysics.query_overlap_capsule(
+    p: AnimPhysics,
+    radius: f32,
+    half_height: f32,
+    translation: [f32; 3],
+    mask: u32,
+    ignore: Option<str>,
+) -> bool {
+    let cap_lo = translation[1u64] - half_height
+    let cap_hi = translation[1u64] + half_height
+    for i in 0u64..p.entries.len() {
+        let .Some(e) = p.entries.val_at_view(i) else { continue }
+        if !e.pose.enabled || e.body.sensor || (e.body.layer & mask) == 0u32 { continue }
+        if ignore is .Some(ig) && ig == e.id { continue }
+        let c = e.pose.translation
+        let cy = pe_math.f32_clamp(c[1u64], cap_lo, cap_hi)
+        let d = sub3(c, [translation[0u64], cy, translation[2u64]])
+        match e.body.shape {
+            .Sphere { radius: br } => {
+                let lim = radius + br
+                if len_sq3(d) < lim * lim { return true }
+            }
+            .Box { half_extents } => {
+                let near_x = pe_math.f32_clamp(translation[0u64], c[0u64] - half_extents[0u64], c[0u64] + half_extents[0u64])
+                let near_y = pe_math.f32_clamp(cy, c[1u64] - half_extents[1u64], c[1u64] + half_extents[1u64])
+                let near_z = pe_math.f32_clamp(translation[2u64], c[2u64] - half_extents[2u64], c[2u64] + half_extents[2u64])
+                let dd = sub3([translation[0u64], cy, translation[2u64]], [near_x, near_y, near_z])
+                if len_sq3(dd) < radius * radius { return true }
+            }
+            .Capsule { radius: br, half_height: bh } => {
+                let lim = radius + br
+                let dy = pe_math.f32_max(0.0f32, std.f32.abs(c[1u64] - translation[1u64]) - (half_height + bh))
+                let d2 = d[0u64] * d[0u64] + dy * dy + d[2u64] * d[2u64]
+                if d2 < lim * lim { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Visual IK cue projected onto `AnimPresentation` when `write_presentation` is enabled.
+@derive(Eq)
+pub struct AnimVisualIk {
+    pub root: str
+    pub joint: str
+    pub end: str
+    pub target: [f32; 3]
+    pub pole: Option<[f32; 3]>
+    pub weight: f32
+}
+
+/// Visual look-at cue projected onto `AnimPresentation` when `write_presentation` is enabled.
+@derive(Eq, Show)
+pub struct AnimVisualLook {
+    pub node: str
+    pub axis: [f32; 3]
+    pub target: [f32; 3]
+    pub weight: f32
+    pub limit: f32
+}
+
+pub struct AnimPresentation {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub ik: Vec<AnimVisualIk>
+    pub look: Vec<AnimVisualLook>
+}
+
+pub fn AnimPresentation.at(translation: [f32; 3]) -> AnimPresentation {
+    AnimPresentation {
+        translation,
+        rotation: IDENTITY,
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        ik: Vec.new<AnimVisualIk>(),
+        look: Vec.new<AnimVisualLook>(),
+    }
+}
+
+pub fn AnimPresentation.clone_pres(p: AnimPresentation) -> AnimPresentation {
+    let ik = Vec.with_capacity<AnimVisualIk>(p.ik.len())
+    for i in 0u64..p.ik.len() {
+        let it = p.ik[i]
+        ik.push(AnimVisualIk {
+            root: it.root.clone(), joint: it.joint.clone(), end: it.end.clone(),
+            target: it.target, pole: it.pole, weight: it.weight,
+        })
+    }
+    let look = Vec.with_capacity<AnimVisualLook>(p.look.len())
+    for i in 0u64..p.look.len() {
+        let it = p.look[i]
+        look.push(AnimVisualLook {
+            node: it.node.clone(), axis: it.axis, target: it.target, weight: it.weight, limit: it.limit,
+        })
+    }
+    AnimPresentation { translation: p.translation, rotation: p.rotation, scale: p.scale, ik: move ik, look: move look }
+}
+
+/// Resolve an entity's authoritative world root pose from `AnimPhysics` and `AnimPresentation`.
+@deterministic
+pub fn actor_pose(
+    id: str,
+    physics: AnimPhysics,
+    poses: pe_codec.SortedMap<AnimPresentation>,
+) -> Option<ActorPose> {
+    if poses.get_view(id) is .Some(pres) {
+        if physics.pose_view(id) is .Some(bp) {
+            return .Some(ActorPose.from_arrays(bp.translation, bp.rotation, pres.scale))
+        }
+        return .Some(ActorPose.from_arrays(pres.translation, pres.rotation, pres.scale))
+    }
+    if physics.pose_view(id) is .Some(bp) {
+        return .Some(ActorPose.from_arrays(bp.translation, bp.rotation, [1.0f32, 1.0f32, 1.0f32]))
+    }
+    .None
+}

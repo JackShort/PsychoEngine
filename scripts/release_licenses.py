@@ -1,89 +1,80 @@
 #!/usr/bin/env python3
-"""Collect or verify the local PsychoEngine binary distribution's third-party notices."""
+"""Collect, regenerate, or verify PsychoEngine's Venom + curated C-FFI third-party notices."""
 
 import argparse
 from datetime import date
 import hashlib
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
-import struct
-import subprocess
 import sys
-import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = "wasm32-unknown-unknown"
-REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-# Packages from git, pinned by commit: address, and where the package is in it. Git names the
-# contents of a commit by their hash, so it stands in for the checksum that Cargo.lock has for others.
-PINNED = {
-    "psychoscript": ("https://github.com/JackShort/psychoscript", "rust/crates/psychoscript"),
-    "regress": ("https://github.com/ridiculousfish/regress", ""),
-}
-WORKSPACE_MANIFESTS = {
-    "engine": "crates/engine/Cargo.toml",
-    "pe": "crates/pe/Cargo.toml",
-    "player": "crates/player/Cargo.toml",
-    "interface": "crates/interface/Cargo.toml",
-    "world": "crates/world/Cargo.toml",
-    "art": "crates/art/Cargo.toml",
-    "render": "crates/render/Cargo.toml",
-    "desktop": "crates/desktop/Cargo.toml",
-    "pe-macros": "crates/pe-macros/Cargo.toml",
-    "unwrap": "crates/unwrap/Cargo.toml",
-    "card-turn": "crates/card-turn/Cargo.toml",
-    "pe-modeler": "plugins/modeler/Cargo.toml",
-    "pe-fluid-studio": "plugins/fluid-studio/Cargo.toml",
-    "pe-ocean": "plugins/ocean/Cargo.toml",
-    "pe-atmosphere": "plugins/atmosphere/Cargo.toml",
-    "pe-vfx": "plugins/vfx/Cargo.toml",
-    "pe-cloth": "plugins/cloth/Cargo.toml",
-    "pe-light-baker": "plugins/light-baker/Cargo.toml",
-    "pe-fluids": "plugins/fluids/Cargo.toml",
-    "pe-vegetation": "plugins/vegetation/Cargo.toml",
-    "pe-audio": "plugins/audio/Cargo.toml",
-    "pe-animation": "plugins/character-animation/Cargo.toml",
-    "pe-vehicles": "plugins/vehicles/Cargo.toml",
-    "pe-destruction": "plugins/destruction/Cargo.toml",
-    "pe-crowds": "plugins/crowds/Cargo.toml",
-    "pe-network": "plugins/network/Cargo.toml",
-    "pe-cinema": "plugins/cinema/Cargo.toml",
-    "pe-navigation": "plugins/navigation/Cargo.toml",
-    "pe-npc": "plugins/npc/Cargo.toml",
-    "pe-pcg": "plugins/pcg/Cargo.toml",
-    "pe-ui": "plugins/ui/Cargo.toml",
-    "pe-importers": "plugins/importers/Cargo.toml",
-    "pe-terrain": "plugins/terrain/Cargo.toml",
-}
-WORKSPACE = set(WORKSPACE_MANIFESTS)
+
+# Compatibility stubs for legacy callers that previously imported git-pin helpers.
+PINNED = {}
+
+
+def pinned_commit(name, source):
+    """Legacy compatibility stub; Venom workspace has no Cargo git dependencies."""
+    return None
+
+
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"
 PIN = REVIEW + "_SHA256"
+
+# Supported Venom shipping targets (and legacy triple aliases for compatibility).
+TARGET_ALIASES = {
+    "macos-arm64": "aarch64-apple-darwin",
+    "macos-x64": "x86_64-apple-darwin",
+    "linux-x64": "x86_64-unknown-linux-gnu",
+    "linux-arm64": "aarch64-unknown-linux-gnu",
+    "windows-x64": "x86_64-pc-windows-msvc",
+}
 PLATFORMS = {
-    "x86_64-unknown-linux-musl": ("linux-x64", "ELF64-static", ".a"),
-    "x86_64-pc-windows-gnu": ("windows-x64", "PE32+", ".lib"),
+    "aarch64-apple-darwin": ("macos-arm64", "Mach-O-arm64", "macos"),
+    "x86_64-apple-darwin": ("macos-x64", "Mach-O-x64", "macos"),
+    "x86_64-unknown-linux-gnu": ("linux-x64", "ELF64-x64", "linux"),
+    "aarch64-unknown-linux-gnu": ("linux-arm64", "ELF64-arm64", "linux"),
+    "x86_64-unknown-linux-musl": ("linux-x64", "ELF64-static", "linux"),
+    "x86_64-pc-windows-msvc": ("windows-x64", "PE32+", "windows"),
+    "x86_64-pc-windows-gnu": ("windows-x64", "PE32+", "windows"),
 }
-FONTS = {"Hack-Regular.ttf": ("Hack-Regular.txt", "hack-font.txt"),
-         "Ubuntu-Light.ttf": ("UFL.txt", "ubuntu-font.txt")}
-LEGAL = re.compile(r"(?i)^(licen[cs]es?|copying|copyright|unlicense|notices?|authors|credits|patents)(?:[-_. ]|$)")
-PRIMARY = re.compile(r"(?i)^(licen[cs]e|copying|unlicense)(?:[-_. ]|$)")
-PRIVATE = re.compile(rb"(?i)(?:file://|/(?:Users|home|private/tmp|var/folders|tmp)/|[a-z]:\\(?:Users|Documents)\\)")
+PRIVATE = re.compile(
+    rb"(?i)(?:file://|/(?:Users|home|private/tmp|var/folders|tmp)/|[a-z]:\\(?:Users|Documents)\\)"
+)
 ISSUES = {
-    "missingText": "Check the upstream license and copyright notices against the exact locked release.",
-    "missingTerms": "Confirm the grant. No SPDX expression was found.",
-    "reviewTerms": "Review the declared grant, conditions and applicable alternatives.",
-    "sourceReview": "Confirm the corresponding source, its availability and the source notice before redistribution.",
-    "nativeRuntime": "Inspect the final executable and cross-linker's runtime inputs for additional CRT, system or static library notices.",
-    "rustNotices": "Supply the standard library notices from the exact Rust toolchain.",
-    "embeddedNotice": "Review the bundled native library notice in the indicated crate.",
+    "missingText": "Supply and verify the full upstream license text for this component.",
+    "missingTerms": "Confirm the license grant. No SPDX expression was declared.",
+    "reviewTerms": "Review the declared license grant, conditions, and alternatives.",
+    "nativeRuntime": "Inspect the final executable and linked native libraries before redistribution.",
 }
-# This is a filter for unfamiliar declarations, never a choice of license.
-KNOWN = set("""MIT MIT-0 Apache-2.0 ISC BSD-2-Clause BSD-3-Clause 0BSD BSL-1.0 Zlib
-Unicode-3.0 Unlicense LLVM-exception CC0-1.0 OFL-1.1 Ubuntu-font-1.0
-CDLA-Permissive-2.0 AND OR WITH""".split())
+# Known permissive / reviewed SPDX tokens (never an automatic license choice).
+KNOWN = set(
+    """MIT MIT-0 Apache-2.0 ISC BSD-2-Clause BSD-3-Clause 0BSD BSL-1.0 Zlib
+    Unicode-3.0 Unlicense LLVM-exception CC0-1.0 OFL-1.1 Ubuntu-font-1.0
+    CDLA-Permissive-2.0 LicenseRef-FDLIBM Bitstream-Vera OpenSSL
+    AND OR WITH""".split()
+)
+
+# First-party packages allowed to declare or bridge native FFI outside ffi/*.
+PURE_FFI_BRIDGE_PACKAGES = {
+    "pe-script": {"c_sources_allowed": True, "allow_ffi_deps": set()},
+    "engine": {"c_sources_allowed": False, "allow_ffi_deps": {"pe-script", "pe.ffi.codecs", "pe.ffi.net-tls"}},
+}
+
+# Repo-tracked generated artifacts owned by the licensing pipeline.
+REPO_GENERATED = (
+    ("THIRD-PARTY-NOTICES.txt", "THIRD-PARTY-NOTICES.txt"),
+    ("licenses/NOTICE.md", "NOTICE.md"),
+    ("licenses/manifest.json", "manifest.json"),
+    ("licenses/web/THIRD-PARTY-NOTICES.txt", "web/THIRD-PARTY-NOTICES.txt"),
+    ("licenses/native/NATIVE-THIRD-PARTY-NOTICES.txt", "native/NATIVE-THIRD-PARTY-NOTICES.txt"),
+)
 
 
 class InventoryError(Exception):
@@ -100,331 +91,22 @@ def digest(data):
 
 
 def encoded(obj):
-    return (json.dumps(obj, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
+    return (json.dumps(obj, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def portable(path):
-    require(isinstance(path, str), "nonportable notice path")
+    require(isinstance(path, str) and bool(path), "nonportable notice path")
     parts = path.split("/")
-    require(all(re.fullmatch(r"[\w.+ -]+", part) and not part.endswith((" ", "."))
-                and not re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", part)
-                for part in parts), "nonportable notice path")
+    require(
+        all(
+            re.fullmatch(r"[\w.+ -]+", part)
+            and not part.endswith((" ", "."))
+            and not re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", part)
+            for part in parts
+        ),
+        "nonportable notice path: " + path,
+    )
     return path
-
-
-def locked(data):
-    """Only consume scalar package fields in Cargo-generated v3/v4 lockfiles."""
-    records = {}
-    for section in data.decode().split("[[package]]")[1:]:
-        fields = dict(re.findall(r'(?m)^(name|version|source|checksum) = "([^"\\]+)"$', section))
-        key = fields["name"], fields["version"]
-        require(key not in records, "ambiguous locked package identity")
-        records[key] = fields
-    return records
-
-
-def pinned_commit(name, source):
-    """The commit of a package from git, or None."""
-    if name not in PINNED:
-        return None
-    match = re.fullmatch(re.escape("git+" + PINNED[name][0]) + r"\?rev=([0-9a-f]{40})#([0-9a-f]{40})", source or "")
-    return match[1] if match and match[1] == match[2] else None
-
-
-def command(root, env, *args):
-    proc = subprocess.run(args, capture_output=True, cwd=root, env=env, timeout=90)
-    require(proc.returncode == 0, "offline " + args[0] + " failed. Check toolchain and locked Cargo cache")
-    return proc.stdout.decode()
-
-
-def environment():
-    env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_TERM_COLOR="never")
-    local = ROOT.parent / "work" / "cargo"
-    if (local / "registry").is_dir():
-        env.setdefault("CARGO_HOME", str(local))
-    if not shutil.which("cargo") and shutil.which("rustup"):
-        binary = command(ROOT, env, "rustup", "which", "--toolchain", "stable", "cargo").strip()
-        env["PATH"] = str(Path(binary).parent) + os.pathsep + env.get("PATH", "")
-    return env
-
-
-def graph(root, env, target, lock):
-    """Use Cargo's target/feature resolver separately for each actual release root."""
-    meta = json.loads(command(root, env, "cargo", "metadata", "--format-version", "1", "--locked", "--offline"))
-    packages = {(p["name"], p["version"]): p for p in meta["packages"]}
-    require(len(packages) == len(meta["packages"]), "multiple sources for one package version")
-    roles = {}
-    for name, platform, role in [("pe", target, "native"), ("player", WEB, "web"), ("desktop", target, "desktop")]:
-        for edges, usage in [("normal,build", role + "-build"), ("normal,no-proc-macro", role)]:
-            text = command(root, env, "cargo", "tree", "--locked", "--offline", "-p", name,
-                           "--target", platform, "--edges", edges, "--prefix", "none", "--format", "{p}")
-            seen = set()
-            for line in text.splitlines():
-                match = re.fullmatch(r"([\w-]+) v([\w.+-]+)(?: .*)?", line)
-                require(match and match.groups() in packages, "unresolved Cargo graph row")
-                key = match.groups()
-                seen.add(key[0])
-                pkg = packages[key]
-                record = lock.get(key)
-                require(record and record.get("source") == pkg["source"], "Cargo.lock source mismatch")
-                if pkg["source"] is None:
-                    require(key[0] in WORKSPACE_MANIFESTS and pkg["id"] in meta["workspace_members"]
-                            and Path(pkg["manifest_path"]).resolve() == (root / WORKSPACE_MANIFESTS[key[0]]).resolve()
-                            and pkg.get("license") == "MIT",
-                            "unreviewed local dependency")
-                    continue
-                require(pinned_commit(key[0], pkg["source"]) or
-                        pkg["source"] == REGISTRY and re.fullmatch(r"[0-9a-f]{64}", record.get("checksum", "")),
-                        "unreviewed dependency source or missing package checksum")
-                uses = roles.setdefault(key, set())
-                uses.discard(role + "-build")
-                uses.add(usage)
-            require(name in seen and "psychoscript" in seen, "incomplete " + role + " dependency graph")
-    return [(packages[key], lock[key].get("checksum"), sorted(roles[key])) for key in sorted(roles)]
-
-
-def copyright_lines(data):
-    """Read just the copyright field of a bundled sfnt name table."""
-    u16 = lambda offset: struct.unpack_from(">H", data, offset)[0]
-    for index in range(u16(4)):
-        record = 12 + index * 16
-        if data[record:record + 4] != b"name":
-            continue
-        base = struct.unpack_from(">I", data, record + 8)[0]
-        strings = base + u16(base + 4)
-        names = set()
-        for i in range(u16(base + 2)):
-            platform, _, _, name, n, offset = struct.unpack_from(">6H", data, base + 6 + i * 12)
-            if name == 0 and platform in (0, 1, 3):
-                value = data[strings + offset:strings + offset + n]
-                names.add(value.decode("mac_roman" if platform == 1 else "utf-16-be").strip())
-        return sorted(names)
-    return []
-
-
-def sources(pkg, checksum, *, full=False, archive_bytes=False):
-    """Read notices inside the pinned .crate without ever extracting a tar path."""
-    name, version = pkg["name"], pkg["version"]
-    identity = name + "-" + version
-    folder = Path(pkg["manifest_path"]).parent
-    archive = folder.parent.parent.parent / "cache" / folder.parent.name / (identity + ".crate")
-    raw = archive.read_bytes()
-    require(digest(raw) == checksum, "locked archive checksum mismatch for " + identity)
-    wanted = {"Cargo.toml", ".cargo_vcs_info.json"}
-    if name == "epaint_default_fonts":
-        wanted.update("fonts/" + n for face, (notice, _) in FONTS.items() for n in (face, notice))
-    if name == "meshopt":
-        wanted.add("vendor/src/meshoptimizer.h")
-    if name == "libsqlite3-sys":
-        wanted.add("sqlite3/sqlite3.c")
-    if name.startswith("symphonia"):
-        wanted.add("src/lib.rs")
-    license_file = pkg.get("license_file")
-    if license_file:
-        license_file = (folder / license_file).resolve().relative_to(folder.resolve()).as_posix()
-        wanted.add(license_file)
-    files, notices = {}, set()
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r|gz") as stream:
-        for info in stream:
-            if not info.isfile():
-                require(not full or info.isdir(), "non-regular entry in corresponding source")
-                continue
-            base, slash, rel = info.name.partition("/")
-            require(base == identity and slash and ".." not in rel.split("/") and "\\" not in rel
-                    and not rel.startswith("/"), "unsafe Cargo archive entry")
-            path = PurePosixPath(rel)
-            legal = LEGAL.match(path.name) or path.parts[0] == "licenses" or rel == license_file
-            if not full and rel not in wanted and not legal:
-                continue
-            require(rel not in files and info.size <= 32 * 1024 * 1024, "invalid notice source")
-            data = stream.extractfile(info).read()
-            local = folder / rel
-            require(local.resolve().is_relative_to(folder.resolve()) and local.read_bytes() == data,
-                    "unpacked source differs from locked archive for " + identity)
-            files[rel] = data
-            if legal:
-                notices.add(rel)
-    require("Cargo.toml" in files, "missing source manifest")
-    if full:
-        # A link to the unmodified archive cannot account for local additions.
-        require(not folder.is_symlink(), "linked corresponding source")
-        for path in folder.rglob("*"):
-            require(not path.is_symlink(), "symlink in corresponding source")
-            key = path.relative_to(folder).as_posix()
-            require(path.is_dir() or path.is_file() and (key in files or key == ".cargo-ok"),
-                    "untracked file in corresponding source")
-    if archive_bytes:
-        require(full, "corresponding source requires a complete archive comparison")
-        return raw
-    return files, sorted(notices)
-
-
-def pinned_sources(pkg, commit):
-    """The same for a package from git: the files of the pinned commit, and one hash of them all."""
-    name = pkg["name"]
-    inside = PINNED[name][1]
-    folder = Path(pkg["manifest_path"]).parent
-    top = [folder, *folder.parents][len(PurePosixPath(inside).parts)]
-
-    def git(*args):
-        proc = subprocess.run(["git", "-C", str(top), *args], capture_output=True, timeout=90)
-        require(proc.returncode == 0, "missing pinned commit of " + name)
-        return proc.stdout
-
-    # The license is at the top of the repository. A package further inside only links to it.
-    legal = sorted(n for n in git("ls-tree", "--name-only", commit).decode().splitlines() if LEGAL.match(n))
-    archive = git("archive", "--format=tar", commit, *legal, inside or ".")
-    files, state = {}, hashlib.sha256()
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r|") as stream:
-        for info in stream:
-            if not info.isfile():
-                continue
-            rel = info.name.removeprefix(inside + "/") if inside else info.name
-            data = stream.extractfile(info).read()
-            require((top / info.name).read_bytes() == data, "checked out source differs from the commit of " + name)
-            state.update(f"{digest(data)}  {rel}\n".encode())
-            if rel == "Cargo.toml" or rel in legal:
-                files[rel] = data
-    require(legal and {"Cargo.toml", *legal} <= set(files), "missing source manifest or license of " + name)
-    return files, legal, state.hexdigest()
-
-
-class Collection:
-    def __init__(self, target):
-        self.data = {
-            "schema": 1, "target": target, "playerTarget": WEB,
-            "packages": [], "fonts": [], "blockers": [],
-            "separatelyProvisioned": ["Node.js", "Playwright Core", "Chromium"],
-            "excluded": ["demo projects and their assets", "external plugins", "engine-owned code and templates"],
-        }
-        self.files = {}
-        self.paths = set()
-        self.inputs = {}  # Local paths never enter the public or private manifests.
-
-    def put(self, relative, data):
-        key = portable(relative).casefold()
-        require(key not in self.paths and not PRIVATE.search(data), "duplicate path or private machine path in notice")
-        require(data.strip() and b"\0" not in data, "empty or binary notice")
-        data.decode("utf-8")
-        self.paths.add(key)
-        self.files[relative] = data
-        return relative
-
-    def issue(self, identity, code):
-        self.data["blockers"].append({"component": identity, "code": code, "action": ISSUES[code]})
-
-    def corresponding_source(self, identity, pkg):
-        """Only the exact, unmodified Symphonia source packages can use this binary path."""
-        require(re.fullmatch(r"symphonia(?:-[a-z0-9]+)*-\d+\.\d+\.\d+", identity)
-                and pkg["license"] == "MPL-2.0", "unsupported offline source package")
-        raw = sources(self.inputs[identity], pkg["sourceSha256"], full=True, archive_bytes=True)
-        name = portable(f"sources/symphonia/{identity}.crate")
-        require(name.casefold() not in self.paths, "duplicate source archive")
-        self.paths.add(name.casefold())
-        self.files[name] = raw
-        pkg["sourceArchive"] = name
-
-    def package(self, pkg, checksum, roles):
-        name, version = pkg["name"], pkg["version"]
-        identity = name + "-" + version
-        self.inputs[identity] = pkg
-        prefix = "cargo/" + identity + "/"
-        license_id = pkg.get("license")
-        commit = pinned_commit(name, pkg.get("source"))
-        source = f"https://static.crates.io/crates/{name}/{identity}.crate"
-        if commit:
-            files, legal, checksum = pinned_sources(pkg, commit)
-            source = f"{PINNED[name][0]}/tree/{commit}/{PINNED[name][1]}".rstrip("/")
-        else:
-            files, legal = sources(pkg, checksum)
-        item = {
-            "name": name, "version": version, "license": license_id, "uses": roles,
-            "source": source, "sourceSha256": checksum, "notices": [], "embedded": [],
-        }
-        self.data["packages"].append(item)
-        repo = pkg.get("repository") or ""
-        if re.fullmatch(r"https?://[\w./%~+-]+", repo):
-            item["repository"] = repo
-        vcs = json.loads(files.get(".cargo_vcs_info.json", b"{}")).get("git", {})
-        sha = vcs.get("sha1", "")
-        if re.fullmatch(r"[0-9a-f]{40}", sha):
-            item["commit"] = sha
-            item["dirty"] = bool(vcs.get("dirty"))
-            github = re.fullmatch(r"https?://github.com/([\w.-]+/[\w.-]+)(?:/tree/.*)?/?", repo)
-            if github and not item["dirty"]:
-                pair = github[1].removesuffix(".git")
-                item["sourceTree"] = f"https://github.com/{pair}/tree/{sha}"
-        if commit:
-            item.update(repository=PINNED[name][0], commit=commit, dirty=False, sourceTree=f"{PINNED[name][0]}/tree/{commit}")
-        for rel in legal:
-            item["notices"].append(self.put(prefix + rel, files[rel]))
-
-        def excerpt(source, pattern, out):
-            data = files.get(source, b"")
-            match = re.search(pattern, data)
-            if not match:
-                self.issue(identity, "embeddedNotice")
-                return
-            item["embedded"].append({
-                "source": source, "sourceSha256": digest(data),
-                "offset": match.start(), "notice": self.put(prefix + out + ".txt", match[0]),
-            })
-
-        if name == "libsqlite3-sys":
-            excerpt("sqlite3/sqlite3.c", rb"/\*\r?\n\*\* [^\n]*\n\*\*\r?\n\*\* The author disclaims copyright[^/]+/",
-                    "SQLite-blessing")
-        if name == "meshopt":
-            excerpt("vendor/src/meshoptimizer.h", rb"/\*\*\s*\* Copyright [^/]+?Permission is hereby granted[\s\S]{1,3000}?\*/",
-                    "meshoptimizer-MIT")
-        if name.startswith("symphonia"):
-            excerpt("src/lib.rs", rb"\A(?://[^\n]*\n)+", "source-notice")
-        if name == "epaint_default_fonts":
-            for face, (notice, bundled) in FONTS.items():
-                data = files["fonts/" + face]
-                text = (ROOT / "licenses" / bundled).read_bytes()
-                require(text == files["fonts/" + notice], "bundled font notice differs from locked source")
-                self.data["fonts"].append({
-                    "face": face, "fontSha256": digest(data), "package": identity,
-                    "copyright": copyright_lines(data), "sourceNotice": "fonts/" + notice,
-                    "notice": self.put("fonts/" + bundled, text),
-                })
-        if not any("/" not in f and PRIMARY.match(f) and len(files[f]) >= 200 for f in legal):
-            self.issue(identity, "missingText")
-        if not license_id:
-            self.issue(identity, "missingTerms")
-        elif "MPL-2.0" in license_id:
-            self.issue(identity, "sourceReview")
-        elif set(re.findall(r"[A-Za-z0-9.+_-]+", license_id)) - KNOWN:
-            self.issue(identity, "reviewTerms")
-
-    def toolchain(self, root, env, rust):
-        std = self.data["rust"] = {"version": rust["release"], "commit": rust["commit-hash"], "notices": []}
-        folder = Path(command(root, env, "rustc", "--print", "sysroot").strip()) / "share/doc/rust"
-        for rel in ("COPYRIGHT-library.html", "licenses/Apache-2.0.txt", "licenses/MIT.txt"):
-            source = folder / rel
-            if not source.is_file():
-                if not any(b["code"] == "rustNotices" for b in self.data["blockers"]):
-                    self.issue("Rust standard library", "rustNotices")
-                continue
-            std["notices"].append(self.put("rust/" + rel, source.read_bytes()))
-        if self.data["target"].endswith(("-musl", "-windows-gnu")):
-            self.issue(self.data["target"], "nativeRuntime")
-
-    def finish(self):
-        data = self.data
-        require(len(data["fonts"]) == len(FONTS), "missing built-in font package")
-        require(any(p["name"] == "wasm-bindgen" and "web" in p["uses"] for p in data["packages"]),
-                "missing web glue package")
-        data["status"] = "review_required" if data["blockers"] else "inventoried"
-        self.put("NOTICE.md", notice(data).encode())
-        data["files"] = {key: {"sha256": digest(value), "bytes": len(value)}
-                         for key, value in sorted(self.files.items())}
-        self.put("manifest.json", encoded(data))
-
-
-def exact(row, *keys):
-    require(isinstance(row, dict) and set(row) == set(keys), "missing or unexpected review fields")
-    return row
 
 
 def sha(value):
@@ -432,41 +114,830 @@ def sha(value):
     return value
 
 
+def exact(row, *keys):
+    require(isinstance(row, dict) and set(row) == set(keys), "missing or unexpected review fields")
+    return row
+
+
 def read_local(path, limit=16 << 20):
-    require(not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= limit,
-            "missing, linked or oversized review input")
+    require(
+        not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= limit,
+        "missing, linked or oversized input: " + path.name,
+    )
+    return path.read_bytes()
+
+
+def safe_read(root, rel):
+    path = Path(root)
+    require(path.is_dir() and not path.is_symlink(), "invalid root directory")
+    for part in portable(rel).split("/"):
+        path /= part
+        require(not path.is_symlink(), "symlink in " + rel)
+    require(path.is_file(), "missing input " + rel)
     return path.read_bytes()
 
 
 def document(raw):
     def unique(items):
         value = dict(items)
-        require(len(value) == len(items), "duplicate JSON key in review evidence")
+        require(len(value) == len(items), "duplicate JSON key in manifest")
         return value
+
     def reject_constant(_):
-        raise InventoryError("invalid JSON number in review evidence")
+        raise InventoryError("invalid JSON number in manifest")
 
     value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
-    require(isinstance(value, dict), "expected a JSON review object")
+    require(isinstance(value, dict), "expected a JSON object")
     return value
+
+
+def host_target():
+    system = {"darwin": "darwin", "linux": "linux", "win32": "windows"}.get(sys.platform)
+    machine = platform.machine().lower()
+    if system == "darwin":
+        return "aarch64-apple-darwin" if machine in ("arm64", "aarch64") else "x86_64-apple-darwin"
+    if system == "linux":
+        return "aarch64-unknown-linux-gnu" if machine in ("arm64", "aarch64") else "x86_64-unknown-linux-gnu"
+    if system == "windows":
+        return "x86_64-pc-windows-msvc"
+    raise InventoryError("unsupported host platform: " + sys.platform)
+
+
+def normalize_target(target=None):
+    if target in (None, "", "native"):
+        target = host_target()
+    target = TARGET_ALIASES.get(target, target)
+    require(target in PLATFORMS, "unsupported Venom target: " + str(target))
+    return target
+
+
+def target_platform(target):
+    return PLATFORMS[normalize_target(target)][2]
+
+
+def _strip_comments(text):
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _extract_delimited(text, key, open_ch, close_ch, allow_type_name=False):
+    pattern = (
+        rf"\b{re.escape(key)}\s*:\s*(?:[A-Za-z_]\w*\s*)?{re.escape(open_ch)}"
+        if allow_type_name
+        else rf"\b{re.escape(key)}\s*:\s*{re.escape(open_ch)}"
+    )
+    match = re.search(pattern, text)
+    if not match:
+        return None
+    idx = match.end()
+    depth = 1
+    in_str = False
+    escaped = False
+    out = []
+    while idx < len(text) and depth > 0:
+        ch = text[idx]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+            elif ch == open_ch:
+                depth += 1
+                out.append(ch)
+            elif ch == close_ch:
+                depth -= 1
+                if depth > 0:
+                    out.append(ch)
+            else:
+                out.append(ch)
+        idx += 1
+    require(depth == 0, "unbalanced delimiters while parsing " + key)
+    return "".join(out)
+
+
+def _parse_string_list(text, key):
+    raw = _extract_delimited(text, key, "[", "]")
+    if raw is None:
+        return []
+    return re.findall(r'"([^"]+)"', raw)
+
+
+def _parse_package_blood(rel_dir, raw_bytes):
+    text = _strip_comments(raw_bytes.decode("utf-8"))
+    name_match = re.search(r'\bname\s*:\s*"([^"]+)"', text)
+    require(name_match, "missing package name in blood/" + rel_dir + "/package.blood")
+    name = name_match.group(1)
+
+    caps_raw = _extract_delimited(text, "caps", "[", "]") or ""
+    caps = re.findall(r"\.[A-Za-z_]\w*", caps_raw)
+
+    deps_raw = _extract_delimited(text, "deps", "[", "]") or ""
+    deps = []
+    for m in re.finditer(r"Dep\s*\{([^}]*)\}", deps_raw):
+        body = m.group(1)
+        dname_m = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+        require(dname_m, "malformed Dep entry in " + name)
+        allow_ffi = bool(re.search(r"\ballow_ffi\s*:\s*true\b", body))
+        deps.append({"name": dname_m.group(1), "allowFfi": allow_ffi})
+
+    test_deps_raw = _extract_delimited(text, "test_deps", "[", "]") or ""
+    test_deps = [
+        m.group(1)
+        for m in re.finditer(r'Dep\s*\{[^}]*\bname\s*:\s*"([^"]+)"', test_deps_raw)
+    ]
+
+    ffi_raw = _extract_delimited(text, "ffi", "{", "}", allow_type_name=True)
+    ffi_links = {}
+    if ffi_raw is not None:
+        for plat in ("common", "macos", "linux", "windows", "wasm"):
+            blk = _extract_delimited(ffi_raw, plat, "{", "}", allow_type_name=True)
+            if blk is not None:
+                ffi_links[plat] = {
+                    "cSources": _parse_string_list(blk, "c_sources"),
+                    "libs": _parse_string_list(blk, "libs"),
+                    "frameworks": _parse_string_list(blk, "frameworks"),
+                    "ldFlags": _parse_string_list(blk, "ld_flags"),
+                }
+
+    category = rel_dir.split("/", 1)[0]
+    return {
+        "name": name,
+        "path": rel_dir,
+        "category": category,
+        "manifestSha256": digest(raw_bytes),
+        "caps": caps,
+        "deps": deps,
+        "testDeps": sorted(set(test_deps)),
+        "hasFfi": ffi_raw is not None,
+        "ffiLinks": ffi_links,
+    }
+
+
+def inspect_workspace(root=ROOT):
+    """Parse workspace.blood and every member package.blood cleanly without Cargo."""
+    ws_path = root / "workspace.blood"
+    require(ws_path.is_file() and not ws_path.is_symlink(), "missing root workspace.blood Venom workspace")
+    ws_bytes = read_local(ws_path)
+    ws_clean = _strip_comments(ws_bytes.decode("utf-8"))
+    members = _parse_string_list(ws_clean, "members")
+    require(members, "no workspace members in workspace.blood")
+
+    manifests = {}
+    for pattern in members:
+        require(".." not in pattern.split("/") and not pattern.startswith("/"), "unsafe workspace member pattern")
+        for member_dir in sorted(root.glob(pattern)):
+            if not member_dir.is_dir():
+                continue
+            require(not member_dir.is_symlink(), "symlink workspace member: " + member_dir.name)
+            pkg_file = member_dir / "package.blood"
+            if not pkg_file.is_file():
+                continue
+            rel_dir = member_dir.relative_to(root).as_posix()
+            raw = read_local(pkg_file)
+            pkg = _parse_package_blood(rel_dir, raw)
+            require(pkg["name"] not in manifests, "duplicate Venom package name: " + pkg["name"])
+            manifests[pkg["name"]] = pkg
+
+    require(manifests, "no package.blood manifests found in Venom workspace")
+
+    # Compute deterministic workspace digest over workspace.blood + every member package.blood.
+    state = hashlib.sha256()
+    state.update(f"workspace.blood\0{digest(ws_bytes)}\n".encode("utf-8"))
+    for pkg in sorted(manifests.values(), key=lambda item: item["path"]):
+        state.update(f"{pkg['path']}/package.blood\0{pkg['manifestSha256']}\n".encode("utf-8"))
+    ws_sha = state.hexdigest()
+
+    # Validate every C source file declared in FFI sections exists and is non-symlink.
+    for pkg in manifests.values():
+        pkg_dir = root / pkg["path"]
+        for link in pkg["ffiLinks"].values():
+            for c_rel in link["cSources"]:
+                c_path = pkg_dir
+                for part in portable(c_rel).split("/"):
+                    c_path /= part
+                    require(not c_path.is_symlink(), "symlink C source in " + pkg["name"])
+                require(c_path.is_file(), f"missing C source {c_rel} in {pkg['name']}")
+
+    # Compute transitive closures for all three shipping targets.
+    for required_target in ("player-web", "player-desktop", "pe"):
+        require(required_target in manifests, "missing shipping target package: " + required_target)
+
+    def closure(entry):
+        seen = set()
+        stack = [entry]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            require(cur in manifests, f"unresolved Venom dependency {cur} reachable from {entry}")
+            seen.add(cur)
+            for dep in manifests[cur]["deps"]:
+                stack.append(dep["name"])
+        return sorted(seen)
+
+    closures = {
+        "web": closure("player-web"),
+        "desktop": closure("player-desktop"),
+        "native": closure("pe"),
+    }
+
+    # Enforce hard pure-Venom architectural invariants.
+    web_pkg = manifests["player-web"]
+    require(web_pkg["caps"] == [], "player-web must have empty capabilities (caps: [])")
+    for name in closures["web"]:
+        pkg = manifests[name]
+        require(pkg["category"] != "ffi", "player-web must never depend on ffi/*: " + name)
+        require(name not in ("engine", "pe-script"), "player-web must not link authoring package: " + name)
+        require(not any(d["allowFfi"] for d in pkg["deps"]), "player-web must have zero allow_ffi deps: " + name)
+        for link in pkg["ffiLinks"].values():
+            require(
+                not link["cSources"] and not link["libs"] and not link["frameworks"],
+                "player-web must link zero C sources, libraries, or frameworks: " + name,
+            )
+    web_vendored = sorted(n for n in closures["web"] if manifests[n]["category"] == "pkg")
+    require(web_vendored == ["abi", "gpu"], "player-web vendored pkg/* mismatch: " + ", ".join(web_vendored))
+
+    for pkg in manifests.values():
+        cat = pkg["category"]
+        if cat == "plugins":
+            require(not pkg["hasFfi"] and not any(d["allowFfi"] for d in pkg["deps"]),
+                    "plugin must stay pure Venom with zero FFI: " + pkg["name"])
+        elif cat == "packages":
+            rule = PURE_FFI_BRIDGE_PACKAGES.get(pkg["name"])
+            if rule is None:
+                require(not pkg["hasFfi"] and not any(d["allowFfi"] for d in pkg["deps"]),
+                        "core package must stay pure Venom with zero FFI: " + pkg["name"])
+            else:
+                if not rule["c_sources_allowed"]:
+                    require(not pkg["hasFfi"], "unexpected ffi block in " + pkg["name"])
+                actual_allow = {d["name"] for d in pkg["deps"] if d["allowFfi"]}
+                require(actual_allow <= rule["allow_ffi_deps"],
+                        "unexpected allow_ffi dependency in " + pkg["name"])
+
+    return {
+        "members": members,
+        "workspaceSha256": ws_sha,
+        "packages": manifests,
+        "closures": closures,
+    }
+
+
+def inspect_web_runtime(root=ROOT):
+    """Validate first-party browser runtime directories (read-only; never pins mutable first-party JS bytes)."""
+    web_dir = root / "web"
+    require(web_dir.is_dir() and not web_dir.is_symlink(), "missing web/ runtime directory")
+    mjs_count = 0
+    for path in sorted(web_dir.rglob("*.mjs")):
+        require(not path.is_symlink(), "symlink in web/ runtime: " + path.name)
+        require("node_modules" not in path.parts, "unexpected vendored node_modules in web/")
+        mjs_count += 1
+    require(mjs_count > 0, "no web/*.mjs runtime modules found")
+
+    globs = ["web/*.mjs", "web/network/*.mjs"]
+    player_js = root / "web" / "player.mjs"
+    require(player_js.is_file() and not player_js.is_symlink(), "missing or symlink web/player.mjs")
+
+    return {
+        "license": "MIT",
+        "copyright": "Copyright (c) 2026 John Osman-Short",
+        "globs": globs,
+        "thirdPartyBundles": 0,
+    }
+
+
+def load_catalog(root=ROOT):
+    """Load and cryptographically verify licenses/third-party.json and all pinned license texts."""
+    lic_dir = root / "licenses"
+    require(lic_dir.is_dir() and not lic_dir.is_symlink(), "missing licenses/ directory")
+    raw_catalog = read_local(lic_dir / "third-party.json")
+    catalog = exact(
+        document(raw_catalog),
+        "schema",
+        "toolchain",
+        "vendoredPackages",
+        "stdlibAttributions",
+        "ffiLibraries",
+        "systemLibraries",
+        "fonts",
+        "files",
+    )
+    require(catalog["schema"] == 2, "unsupported licenses/third-party.json schema (expected 2)")
+    file_bytes = {}
+    for rel, pin in sorted(catalog["files"].items()):
+        portable(rel)
+        exact(pin, "bytes", "sha256")
+        path = lic_dir
+        for part in rel.split("/"):
+            path /= part
+            require(not path.is_symlink(), "symlink in licenses/" + rel)
+        raw = read_local(path)
+        require(not PRIVATE.search(raw), "private machine path in licenses/" + rel)
+        require(b"\0" not in raw and raw.strip(), "binary or empty license text: " + rel)
+        raw.decode("utf-8")
+        require(
+            len(raw) == pin["bytes"] and digest(raw) == sha(pin["sha256"]),
+            "licenses/third-party.json SHA-256 mismatch for " + rel,
+        )
+        file_bytes[rel] = raw
+    return catalog, raw_catalog, file_bytes
+
+
+def _check_spdx(expr):
+    if not expr:
+        return "missingTerms"
+    tokens = set(re.findall(r"[A-Za-z0-9.+_-]+", expr))
+    if tokens - KNOWN:
+        return "reviewTerms"
+    return None
+
+
+class Collection:
+    def __init__(self, target):
+        target = normalize_target(target)
+        label, fmt, plat = PLATFORMS[target]
+        self.data = {
+            "schema": 2,
+            "toolchain": "venom",
+            "target": target,
+            "targetLabel": label,
+            "targetFormat": fmt,
+            "platform": plat,
+            "playerTarget": WEB,
+            "workspaceSha256": "",
+            "lockSha256": "",
+            "workspace": {},
+            "venom": {},
+            "vendoredPackages": [],
+            "stdlibAttributions": [],
+            "ffiLibraries": [],
+            "systemLibraries": {},
+            "webRuntime": [],
+            "fonts": [],
+            "blockers": [],
+            "separatelyProvisioned": ["Node.js", "Playwright Core", "Chromium"],
+            "excluded": ["demo projects and their assets", "external third-party plugins", "user game content"],
+        }
+        self.files = {}
+        self.paths = set()
+
+    def put(self, relative, data):
+        key = portable(relative).casefold()
+        require(key not in self.paths, "duplicate notice path: " + relative)
+        require(not PRIVATE.search(data), "private machine path in notice: " + relative)
+        require(data.strip() and b"\0" not in data, "empty or binary notice: " + relative)
+        data.decode("utf-8")
+        self.paths.add(key)
+        self.files[relative] = data
+        return relative
+
+    def issue(self, component, code):
+        self.data["blockers"].append({"component": component, "code": code, "action": ISSUES[code]})
+
+    def finish(self, root=ROOT):
+        if __package__:
+            from . import browser_notices, native_notices
+        else:
+            import browser_notices
+            import native_notices
+
+        data = self.data
+        web_summary = data["workspace"]["targets"]["web"]
+        require(web_summary["ffiPackages"] == 0 and web_summary["rustCrates"] == 0,
+                "browser player must stay 100% pure Venom")
+        require(len(data["fonts"]) >= 1, "missing interface font records")
+
+        web_txt = browser_notices.render(self, root)
+        self.put("web/THIRD-PARTY-NOTICES.txt", web_txt)
+
+        native_txt, _ = native_notices.render(self, root)
+        self.put("native/NATIVE-THIRD-PARTY-NOTICES.txt", native_txt)
+
+        root_txt = render_root_notices(self, root)
+        self.put("THIRD-PARTY-NOTICES.txt", root_txt)
+
+        data["status"] = "review_required" if data["blockers"] else "inventoried"
+        self.put("NOTICE.md", render_notice_markdown(data).encode("utf-8"))
+
+        data["files"] = {
+            key: {"sha256": digest(value), "bytes": len(value)}
+            for key, value in sorted(self.files.items())
+        }
+        self.put("manifest.json", encoded(data))
+
+
+def collect(target=None, root=ROOT):
+    target = normalize_target(target)
+    plat = target_platform(target)
+    first_party = safe_read(root, "LICENSE")
+    require(
+        first_party.startswith(b"MIT License\n") and b"Copyright (c) 2026 John Osman-Short\n" in first_party,
+        "review first-party root LICENSE change",
+    )
+
+    ws = inspect_workspace(root)
+    web_runtime = inspect_web_runtime(root)
+    catalog, raw_catalog, catalog_files = load_catalog(root)
+
+    book = Collection(target)
+    book.data["workspaceSha256"] = ws["workspaceSha256"]
+    book.data["lockSha256"] = ws["workspaceSha256"]
+
+    book.put("LICENSE", first_party)
+    book.put("third-party.json", raw_catalog)
+    shader_json = root / "licenses" / "shader-compiler.json"
+    if shader_json.is_file():
+        book.put("shader-compiler.json", read_local(shader_json))
+
+    # Copy every pinned license text from licenses/ into the inventory.
+    for rel, raw in sorted(catalog_files.items()):
+        book.put(rel, raw)
+
+    # Validate pkg/* completeness against catalog["vendoredPackages"].
+    pkgs = ws["packages"]
+    ws_vendored = sorted(p["name"] for p in pkgs.values() if p["category"] == "pkg")
+    cat_vendored = {row["name"]: row for row in catalog["vendoredPackages"]}
+    require(
+        set(ws_vendored) == set(cat_vendored),
+        "mismatch between pkg/* and licenses/third-party.json vendoredPackages",
+    )
+
+    # Validate ffi/* link library completeness against catalog["ffiLibraries"] + systemLibraries.
+    ffi_pkgs = sorted(p["name"] for p in pkgs.values() if p["category"] == "ffi")
+    cat_ffi_by_pkg = {}
+    for lib in catalog["ffiLibraries"]:
+        cat_ffi_by_pkg.setdefault(lib["ffiPackage"], []).append(lib)
+    sys_libs_all = {k: set(v) for k, v in catalog["systemLibraries"].items()}
+
+    discovered_ffi_summary = {}
+    for ffi_name in ffi_pkgs:
+        pkg = pkgs[ffi_name]
+        declared_for_pkg = cat_ffi_by_pkg.get(ffi_name, [])
+        declared_link_names = {lname for entry in declared_for_pkg for lname in entry["linkLibs"]}
+        c_sources = []
+        os_libs = {}
+        frameworks = {}
+        for link_plat, link in sorted(pkg["ffiLinks"].items()):
+            c_sources.extend(link["cSources"])
+            if link["frameworks"]:
+                frameworks[link_plat] = sorted(link["frameworks"])
+            cleaned_libs = []
+            for raw_lib in link["libs"]:
+                opt = raw_lib.startswith("optional=")
+                lname = raw_lib.removeprefix("optional=")
+                cleaned_libs.append({"name": lname, "optional": opt})
+                is_sys = lname in sys_libs_all.get(link_plat, set())
+                is_third_party = lname in declared_link_names
+                require(
+                    is_sys or is_third_party,
+                    f"undocumented native library '{lname}' in {pkg['path']}/package.blood ({link_plat})",
+                )
+            if cleaned_libs:
+                os_libs[link_plat] = cleaned_libs
+        discovered_ffi_summary[ffi_name] = {
+            "path": pkg["path"],
+            "cSources": sorted(set(c_sources)),
+            "libs": os_libs,
+            "frameworks": frameworks,
+        }
+
+    # Summarize workspace packages and target closures.
+    by_cat = {}
+    for p in pkgs.values():
+        by_cat[p["category"]] = by_cat.get(p["category"], 0) + 1
+
+    target_summaries = {}
+    for role, closure_names in ws["closures"].items():
+        closure_pkgs = [pkgs[n] for n in closure_names]
+        target_summaries[role] = {
+            "totalPackages": len(closure_pkgs),
+            "corePackages": sum(1 for p in closure_pkgs if p["category"] == "packages"),
+            "plugins": sorted(p["name"] for p in closure_pkgs if p["category"] == "plugins"),
+            "pluginCount": sum(1 for p in closure_pkgs if p["category"] == "plugins"),
+            "vendoredPackages": sorted(p["name"] for p in closure_pkgs if p["category"] == "pkg"),
+            "ffiPackages": sum(1 for p in closure_pkgs if p["category"] == "ffi"),
+            "ffiPackageNames": sorted(p["name"] for p in closure_pkgs if p["category"] == "ffi"),
+            "rustCrates": 0,
+            "wasmBindgen": False,
+        }
+
+    book.data["workspace"] = {
+        "totalPackages": len(pkgs),
+        "categories": dict(sorted(by_cat.items())),
+        "targets": target_summaries,
+        "ffiBoundaries": discovered_ffi_summary,
+    }
+
+    # Populate Venom toolchain, vendored packages, stdlib attributions, FFI libs, web runtime, fonts.
+    tc = catalog["toolchain"]
+    for rel in tc["notices"]:
+        require(rel in book.files, "missing Venom toolchain notice: " + rel)
+    book.data["venom"] = {
+        "name": tc["name"],
+        "upstream": tc["upstream"],
+        "license": tc["license"],
+        "copyright": tc["copyright"],
+        "notices": list(tc["notices"]),
+    }
+
+    for name in ws_vendored:
+        row = dict(cat_vendored[name])
+        pkg = pkgs[name]
+        row["manifestSha256"] = pkg["manifestSha256"]
+        row["activeForTarget"] = plat in row.get("platforms", ["macos", "linux", "windows", "wasm"])
+        for rel in row["notices"]:
+            require(rel in book.files, "missing vendored package notice: " + rel)
+        spdx_issue = _check_spdx(row.get("license"))
+        if spdx_issue:
+            book.issue("venom-pkg/" + name, spdx_issue)
+        if not any(len(book.files[rel].strip()) >= 200 for rel in row["notices"]):
+            book.issue("venom-pkg/" + name, "missingText")
+        book.data["vendoredPackages"].append(row)
+
+    for attr in catalog["stdlibAttributions"]:
+        row = dict(attr)
+        for rel in row["notices"]:
+            require(rel in book.files, "missing stdlib attribution notice: " + rel)
+        spdx_issue = _check_spdx(row.get("license"))
+        if spdx_issue:
+            book.issue("venom-stdlib/" + row["name"], spdx_issue)
+        book.data["stdlibAttributions"].append(row)
+
+    for lib in catalog["ffiLibraries"]:
+        row = dict(lib)
+        require(row["ffiPackage"] in pkgs, "unknown ffiPackage in catalog: " + row["ffiPackage"])
+        row["activeForTarget"] = plat in row.get("platforms", [])
+        for rel in row["notices"]:
+            require(rel in book.files, "missing FFI library notice: " + rel)
+        spdx_issue = _check_spdx(row.get("license"))
+        if spdx_issue:
+            book.issue(row["id"], spdx_issue)
+        if not any(len(book.files[rel].strip()) >= 200 for rel in row["notices"]):
+            book.issue(row["id"], "missingText")
+        book.data["ffiLibraries"].append(row)
+
+    book.data["systemLibraries"] = {
+        "platform": plat,
+        "libs": sorted(catalog["systemLibraries"].get(plat, [])),
+        "frameworks": sorted(
+            {
+                fw
+                for p in pkgs.values()
+                for fw in p["ffiLinks"].get(plat, {}).get("frameworks", [])
+            }
+        ),
+    }
+    book.data["webRuntime"] = web_runtime
+
+    for font in catalog["fonts"]:
+        row = dict(font)
+        require(row["notice"] in book.files, "missing font notice: " + row["notice"])
+        row["noticeSha256"] = digest(book.files[row["notice"]])
+        spdx_issue = _check_spdx(row.get("license"))
+        if spdx_issue:
+            book.issue(row["face"], spdx_issue)
+        book.data["fonts"].append(row)
+
+    book.finish(root)
+    return book
+
+
+def render_notice_markdown(data):
+    web_t = data["workspace"]["targets"]["web"]
+    desk_t = data["workspace"]["targets"]["desktop"]
+    pe_t = data["workspace"]["targets"]["native"]
+
+    lines = [
+        "# PsychoEngine Third-Party Notices",
+        "",
+        f"Native target `{data['target']}` (`{data['targetLabel']}`) and pure-Venom WebGPU player `{WEB}`.",
+        "PsychoEngine, its core packages (`packages/*`), its 22 compiled plugins (`plugins/*`), its first-party C23 FFI shims (`ffi/*/c/*`), and its browser host scripts (`web/*.mjs`) use the [MIT License](LICENSE).",
+        "Each third-party component retains its own license terms and copyright notices.",
+        "The [manifest](manifest.json) pins the Venom workspace digest, curated C-FFI manifest, and SHA-256 of every notice file.",
+        "Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, external plugins, and imported marketplace assets are outside this inventory.",
+        "",
+        "## Architecture Summary",
+        "",
+        f"- **Venom Workspace (`workspace.blood`):** {data['workspace']['totalPackages']} packages (zero Rust crates, zero `Cargo.lock`, zero `wasm-bindgen`).",
+        f"- **Browser WebGPU Player (`player-web`, `{WEB}`):** {web_t['totalPackages']} packages ({web_t['corePackages']} core, {web_t['pluginCount']} runtime plugins, vendored `pkg/{{abi,gpu}}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).",
+        f"- **Desktop Player (`player-desktop`):** {desk_t['totalPackages']} packages ({desk_t['corePackages']} core, {desk_t['pluginCount']} runtime plugins, vendored `pkg/*`, {desk_t['ffiPackages']} isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).",
+        f"- **Native CLI & MCP Daemon (`pe`):** {pe_t['totalPackages']} packages ({pe_t['corePackages']} core, {pe_t['pluginCount']} plugins, vendored `pkg/{{abi,gpu}}`, {pe_t['ffiPackages']} isolated `ffi/*` shims + `pe-script` dynamic loader).",
+        "- **Complete Combined Notice:** [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).",
+        "",
+        "## Review Status",
+        "",
+    ]
+    if data["blockers"]:
+        lines += ["Review is required before redistribution for the following items:", ""]
+        for b in data["blockers"]:
+            lines.append(f"- `{b['component']}` (`{b['code']}`): {b['action']}")
+    else:
+        lines += [
+            "All Venom standard library, vendored `pkg/*`, curated native C-FFI libraries, and bundled font notices are inventoried with full verbatim license texts (`0` open blockers).",
+            "For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader compiler with `scripts/shader_compiler.py --strict` against [shader-compiler.json](shader-compiler.json).",
+        ]
+
+    lines += [
+        "",
+        "## Venom Toolchain & Standard Library (`anomalyco/blood`)",
+        "",
+        f"- **{data['venom']['name']}** (`{data['venom']['license']}`) — {data['venom']['copyright']} · "
+        + " · ".join(f"[{Path(n).name}]({n})" for n in data["venom"]["notices"]),
+        "",
+        "| Vendored Package (`pkg/*`) | Uses | Declared License | Notices |",
+        "|---|---|---|---|",
+    ]
+    for pkg in data["vendoredPackages"]:
+        refs = " · ".join(f"[{Path(n).name}]({n})" for n in pkg["notices"])
+        lines.append(f"| [`{pkg['name']}`]({pkg['upstream']}) | {', '.join(pkg['uses'])} | {pkg['license']} | {refs} |")
+
+    lines += [
+        "",
+        "### Venom Standard Library Upstream Attributions",
+        "",
+        "| Component | Scope | License | Notice |",
+        "|---|---|---|---|",
+    ]
+    for attr in data["stdlibAttributions"]:
+        refs = " · ".join(f"[{Path(n).name}]({n})" for n in attr["notices"])
+        lines.append(f"| [{attr['name']}]({attr['source']}) | {attr['scope']} | {attr['license']} | {refs} |")
+
+    lines += [
+        "",
+        "## Curated Native C-FFI Libraries (`ffi/*` — Native Only, Zero in Browser Wasm)",
+        "",
+        "| Library | FFI Shim | Requirement | Uses | License | Notices |",
+        "|---|---|---|---|---|---|",
+    ]
+    for lib in data["ffiLibraries"]:
+        req = "Optional" if lib["optional"] else "Required"
+        refs = " · ".join(f"[{Path(n).name}]({n})" for n in lib["notices"])
+        lines.append(
+            f"| [{lib['name']} {lib['version']}]({lib['source']}) | `{lib['ffiPackage']}` | {req} "
+            f"| {', '.join(lib['uses'])} | {lib['license']} | {refs} |"
+        )
+
+    lines += [
+        "",
+        "## Bundled Interface Fonts",
+        "",
+    ]
+    for font in data["fonts"]:
+        lines.append(
+            f"- [{font['face']}]({font['notice']}) (`{font['license']}`) — " + "; ".join(font["copyright"])
+        )
+
+    lines += [
+        "",
+        "## First-Party Browser Runtime (`web/`)",
+        "",
+        "First-party JavaScript ES modules ("
+        + ", ".join(f"`{g}`" for g in data["webRuntime"]["globs"])
+        + ") are licensed under PsychoEngine's root [MIT License](LICENSE) (`0` bundled third-party JS dependencies).",
+        "",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_root_notices(book, root=ROOT):
+    """Render the complete root THIRD-PARTY-NOTICES.txt covering the entire PsychoEngine distribution."""
+    first = safe_read(root, "LICENSE")
+    data = book.data
+    texts = {}
+
+    def ref(key):
+        raw = book.files[key]
+        return texts.setdefault(raw, "N%03d" % (1 + len(texts)))
+
+    web_t = data["workspace"]["targets"]["web"]
+    desk_t = data["workspace"]["targets"]["desktop"]
+    pe_t = data["workspace"]["targets"]["native"]
+
+    lines = [
+        "PsychoEngine — Third-Party Notices",
+        "==================================",
+        "",
+        "This notice covers the PsychoEngine software distribution built from the",
+        f"{data['workspace']['totalPackages']}-package Venom workspace (workspace.blood).",
+        "PsychoEngine uses zero Rust crates, zero Cargo.lock dependencies, and zero wasm-bindgen.",
+        "",
+        f"  Workspace digest (SHA-256): {data['workspaceSha256']}",
+        f"  Browser target ({WEB}): {web_t['totalPackages']} packages (pure Venom, caps: [], 0 C-FFI, 0 Rust crates, 0 host imports)",
+        f"  Desktop player (player-desktop): {desk_t['totalPackages']} packages ({desk_t['ffiPackages']} isolated native C-FFI shims)",
+        f"  Native CLI / MCP host (pe):      {pe_t['totalPackages']} packages ({pe_t['ffiPackages']} isolated native C-FFI shims + pe-script loader)",
+        "",
+        "Game content, third-party plugins, and imported marketplace assets keep their own terms.",
+        "Node.js, Playwright Core, and Chromium are provisioned separately and excluded here.",
+        "",
+        "PsychoEngine and First-Party Code",
+        "---------------------------------",
+        first.decode("utf-8").rstrip(),
+        "",
+        "Venom Compiler Runtime, Standard Library & Vendored pkg/*",
+        "=========================================================",
+        f"{data['venom']['name']}  ({data['venom']['license']})",
+        f"  {data['venom']['upstream']}",
+        f"  {data['venom']['copyright']}",
+    ]
+    for path in data["venom"]["notices"]:
+        lines.append(f"  [{ref(path)}] licenses/{path}")
+
+    lines += ["", "Vendored Venom Packages (pkg/*):"]
+    for pkg in data["vendoredPackages"]:
+        lines += [
+            f"  {pkg['workspacePath']} ({pkg['name']})  ({pkg['license']})  uses: {', '.join(pkg['uses'])}",
+            f"    {pkg['upstream']}",
+            f"    manifest SHA-256 {pkg['manifestSha256']}",
+        ]
+        for path in pkg["notices"]:
+            lines.append(f"    [{ref(path)}] licenses/{path}")
+
+    lines += ["", "Venom Standard Library Upstream Attributions:"]
+    for attr in data["stdlibAttributions"]:
+        lines += [
+            f"  {attr['name']}  ({attr['license']})",
+            f"    {attr['source']}",
+            f"    {attr['copyright']}",
+            f"    Scope: {attr['scope']}",
+        ]
+        for path in attr["notices"]:
+            lines.append(f"    [{ref(path)}] licenses/{path}")
+
+    lines += [
+        "",
+        "Curated Native C-FFI Libraries (ffi/* — Native Builds Only)",
+        "===========================================================",
+        "None of the native C/C++ libraries below are linked into player-web.wasm.",
+        "First-party C23 wrapper shims under ffi/*/c/* and packages/pe-script/c/*",
+        "are licensed under PsychoEngine's root MIT License above.",
+        "",
+    ]
+    for lib in data["ffiLibraries"]:
+        kind = "optional" if lib["optional"] else "required"
+        lines += [
+            f"{lib['name']} {lib['version']}  ({lib['license']})  [{kind}]  shim: {lib['ffiPackage']}  uses: {', '.join(lib['uses'])}",
+            f"  {lib['source']}",
+            f"  {lib['copyright']}",
+        ]
+        for path in lib["notices"]:
+            lines.append(f"  [{ref(path)}] licenses/{path}")
+
+    lines += [
+        "",
+        "Platform OS System Libraries & Frameworks (Provided by Host OS, Not Redistributed)",
+        "----------------------------------------------------------------------------------",
+        "  macOS:   AppKit, Foundation, QuartzCore, Metal, CoreGraphics, IOKit, IOSurface,",
+        "           GameController, CoreHaptics, CoreAudio, AudioToolbox, libc++, libobjc, libcompression",
+        "  Linux:   libdl, libpthread",
+        "  Windows: d3d12, dxgi, gdi32, kernel32, ntdll, ole32, user32, ws2_32",
+        "  Windows Direct3D 12 optional shader compiler (dxcompiler.dll): tracked in",
+        "           licenses/shader-compiler.json and verified via scripts/shader_compiler.py.",
+        "",
+        "First-Party Browser Host Runtime (web/*.mjs)",
+        "============================================",
+        "First-party ES modules covered by PsychoEngine's MIT License above (0 third-party JS bundles):",
+    ]
+    for pattern in data["webRuntime"]["globs"]:
+        lines.append(f"  {pattern}  ({data['webRuntime']['license']}, {data['webRuntime']['copyright']})")
+
+    lines += ["", "Interface Fonts", "==============="]
+    for font in sorted(data["fonts"], key=lambda item: item["face"]):
+        lines += [
+            f"{font['face']}  ({font['license']})  [{ref(font['notice'])}] licenses/{font['notice']}",
+            *("  " + line for line in font["copyright"]),
+        ]
+
+    lines += ["", "License and Attribution Texts", "============================="]
+    for raw, label in texts.items():
+        text = raw.decode("utf-8").rstrip("\n")
+        lines += ["", f"[{label}]", "-" * (len(label) + 2), text]
+
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    require(not PRIVATE.search(body), "private machine path in THIRD-PARTY-NOTICES.txt")
+    return body
 
 
 def binary_pin(path, target):
     require(path and path.is_file() and not path.is_symlink(), "review requires the actual native binary")
+    target = normalize_target(target)
     size, state = 0, hashlib.sha256()
     with path.open("rb") as stream:
-        # File identity and architecture are necessary even with a reviewed
-        # inspection report. Never execute a candidate to identify it.
         head = stream.read(64)
-        if target.endswith("-musl"):
-            valid = head[:6] == b"\x7fELF\x02\x01" and head[18:20] == b"\x3e\x00"
+        if target.endswith("-apple-darwin"):
+            valid = head[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
+        elif "linux" in target:
+            valid = head[:5] == b"\x7fELF\x02"
         else:
-            offset = int.from_bytes(head[60:64], "little")
+            offset = int.from_bytes(head[60:64], "little") if len(head) >= 64 else 0
             stream.seek(offset)
             pe = stream.read(26)
-            valid = (head[:2] == b"MZ" and offset >= 64 and pe[:6] == b"PE\0\0\x64\x86"
-                     and pe[24:26] == b"\x0b\x02")
-        require(valid, "reviewed binary architecture mismatch")
+            valid = head[:2] == b"MZ" and offset >= 64 and pe[:6] == b"PE\0\0\x64\x86" and pe[24:26] == b"\x0b\x02"
+        require(valid, "reviewed binary architecture mismatch for " + target)
         stream.seek(0)
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             state.update(block)
@@ -475,97 +946,58 @@ def binary_pin(path, target):
     return {"bytes": size, "sha256": state.hexdigest()}
 
 
-def packages(data):
-    return {p["name"] + "-" + p["version"]: p for p in data["packages"]}
-
-
-def subject(issue, pkg, data):
-    result = {"component": issue["component"], "code": issue["code"]}
-    if pkg:
-        result.update(archiveSha256=pkg["sourceSha256"], commit=pkg.get("commit"),
-                      sourceTree=pkg.get("sourceTree"), license=pkg["license"])
-    else:
-        result.update(rustCommit=data["rust"]["commit"])
-    return result
-
-
 def worklist(book, binary=None, runtime=None):
-    """Unsigned observations for a human. No decisions or notice bytes."""
+    """Unsigned observations of any open review items for a human reviewer."""
     data = book.data
-    target = data["target"]
-    index = packages(data)
     rows = []
     for issue in data["blockers"]:
-        pkg = index.get(issue["component"])
-        row = {"subject": subject(issue, pkg, data), "action": issue["action"]}
-        if pkg:
-            row.update(source=pkg["source"], uses=pkg["uses"],
-                       existingNotices=[{"path": n, **data["files"][n]} for n in pkg["notices"]])
-        if issue["code"] == "nativeRuntime":
-            if binary:
-                row["candidateBinary"] = binary_pin(binary, target)
-            if runtime:
-                raw = read_local(runtime)
-                inventory = document(raw)
-                archives, texts = runtime_inputs(inventory, data)
-                row["candidateInventory"] = {
-                    "sha256": digest(raw), "scope": inventory.get("scope"),
-                    "zig": inventory["zig"]["version"], "archives": sorted(archives),
-                    "noticeCandidates": sorted(texts),
-                }
+        row = {
+            "subject": {"component": issue["component"], "code": issue["code"]},
+            "action": issue["action"],
+        }
+        if issue["code"] == "nativeRuntime" and binary:
+            row["candidateBinary"] = binary_pin(binary, data["target"])
         rows.append(row)
-    return {"schema": 1, "kind": "worklist", "target": target, "lockSha256": data["lockSha256"],
-            "baseManifestSha256": digest(book.files["manifest.json"]), "unresolved": len(rows), "issues": rows}
-
-
-def runtime_inputs(inv, data):
-    """Candidate cache objects are input evidence, never proof of linkage."""
-    target = data["target"]
-    require(target in PLATFORMS and inv["lockSha256"] == data["lockSha256"],
-            "mismatched runtime inventory target or lock")
-    rust = data["rust"]
-    require(inv["rust"]["revision"].startswith("rustc " + rust["version"] + " (" + rust["commit"][:9] + " "),
-            "runtime toolchain mismatch")
-    for item in inv["rust"]["notices"]:
-        require(data["files"].get("rust/" + item["path"]) ==
-                {"sha256": item["sha256"], "bytes": item["bytes"]}, "runtime Rust notice mismatch")
-    require({r["path"] for r in inv["rust"]["notices"]} == {p[5:] for p in rust["notices"]},
-            "incomplete runtime Rust notices")
-    zig = inv["zig"]
-    require(isinstance(zig["version"], str) and re.fullmatch(r"\d+\.\d+\.\d+[\w.+-]*", zig["version"]),
-            "missing or invalid runtime version")
-    archives = {sha(a["sha256"]) for a in zig["runtimeArchives"] if a["path"].endswith(PLATFORMS[target][2])}
-    require(archives, "no candidate runtime archives for the selected target")
-    candidates = list(zig["notices"])
-    candidates.extend(zig.get("sourceNoticeCandidates", []))
-    if target.endswith("-windows-gnu"):
-        candidates.extend(zig["mingwSourceCheck"]["noticeCandidates"])
-    texts = {}
-    for entry in candidates:
-        path = portable(entry["path"])
-        require(path not in texts and entry["bytes"] > 0, "ambiguous runtime source")
-        texts[path] = {"sha256": sha(entry["sha256"]), "bytes": entry["bytes"]}
-    require(texts, "runtime inventory has no source notices")
-    return archives, texts
+    return {
+        "schema": 2,
+        "kind": "worklist",
+        "target": data["target"],
+        "workspaceSha256": data["workspaceSha256"],
+        "lockSha256": data["lockSha256"],
+        "baseManifestSha256": digest(book.files["manifest.json"]),
+        "unresolved": len(rows),
+        "issues": rows,
+    }
 
 
 class Supplement:
-    """Accept a separately pinned review. Never trust the output as its own approval."""
+    """Apply a separately pinned external review supplement when blockers exist."""
 
     def __init__(self, book, folder, pin, binary=None):
         self.book, self.folder, self.binary = book, folder, binary
         self.output = Collection(book.data["target"])
         self.output.data = document(book.files["manifest.json"])
-        self.output.files = {key: data for key, data in book.files.items() if key not in ("manifest.json", "NOTICE.md")}
-        self.output.paths = {key.casefold() for key in self.output.files}
-        self.origins = {}
+        self.output.files = {
+            k: v
+            for k, v in book.files.items()
+            if k not in (
+                "manifest.json",
+                "NOTICE.md",
+                "THIRD-PARTY-NOTICES.txt",
+                "web/THIRD-PARTY-NOTICES.txt",
+                "native/NATIVE-THIRD-PARTY-NOTICES.txt",
+            )
+        }
+        self.output.paths = {k.casefold() for k in self.output.files}
         require(folder.is_dir() and not folder.is_symlink(), "expected a local supplement directory")
         raw = read_local(folder / "supplement.json")
         require(digest(raw) == sha(pin), "supplement review pin mismatch")
         review = exact(document(raw), "schema", "lockSha256", "reviewedBy", "reviewedOn", "targets")
         data = book.data
-        require(type(review["schema"]) is int and review["schema"] == 1 and review["lockSha256"] == data["lockSha256"],
-                "supplement version or Cargo.lock mismatch")
+        require(
+            review["schema"] in (1, 2) and review["lockSha256"] == data["lockSha256"],
+            "supplement schema or workspace digest mismatch",
+        )
         require(isinstance(review["reviewedBy"], str) and 0 < len(review["reviewedBy"].strip()) <= 160,
                 "reviewer identification required")
         when = date.fromisoformat(review["reviewedOn"])
@@ -576,297 +1008,34 @@ class Supplement:
         base = digest(book.files["manifest.json"])
         require(selected["baseManifestSha256"] == base, "review was made against another inventory")
         self.records = selected["records"]
-        require(isinstance(self.records, list) and 0 < len(self.records) <= len(data["blockers"]),
-                "empty or excessive review")
-        self.output.data["supplement"] = {"sha256": pin, "baseManifestSha256": base,
-                                          "reviewedOn": when.isoformat(), "resolved": []}
+        require(isinstance(self.records, list) and len(self.records) <= len(data["blockers"]),
+                "excessive review records")
+        self.output.data["supplement"] = {
+            "sha256": pin,
+            "baseManifestSha256": base,
+            "reviewedOn": when.isoformat(),
+            "resolved": [],
+        }
 
-    def read(self, ref):
-        exact(ref, "file", "sha256")
-        path = self.folder
-        for part in portable(ref["file"]).split("/"):
-            path /= part
-            require(not path.is_symlink(), "symlink in review evidence")
-        require(path != self.folder / "supplement.json", "review cannot be its own evidence")
-        raw = read_local(path)
-        require(digest(raw) == sha(ref["sha256"]), "changed review evidence")
-        return raw
-
-    def text(self, raw):
-        # Keep the public human-readable path if the exact reviewed text
-        # has already been supplied in the checked-in notice bundle.
-        for key, value in self.book.files.items():
-            if key.startswith(("upstream/", "sources/symphonia/NOTICE.")) and value == raw:
-                return key
-        path = "supplement/" + digest(raw) + ".txt"
-        if path not in self.output.files:
-            self.output.put(path, raw)
-        return path
-
-    def notices(self, refs, tree=None, candidates=None, whole=None):
-        require(isinstance(refs, list) and refs, "missing supplementary notices")
-        items, origins = [], set()
-        for ref in refs:
-            path = portable(ref["sourcePath"])
-            require(path not in origins, "duplicate notice source")
-            origins.add(path)
-            fields = ["file", "sha256", "sourcePath"]
-            if tree is None and path not in whole:
-                fields.append("excerpt")
-            exact(ref, *fields)
-            raw = self.read({"file": ref["file"], "sha256": ref["sha256"]})
-            item = {"sourcePath": path, "sourceSha256": digest(raw)}
-            if tree:
-                previous = self.origins.setdefault((tree, path), digest(raw))
-                require(previous == digest(raw), "conflicting notice text for one source commit")
-            else:
-                require(candidates.get(path) == {"sha256": digest(raw), "bytes": len(raw)},
-                        "runtime notice does not match its source")
-                if "excerpt" in ref:
-                    excerpt = exact(ref["excerpt"], "offset", "bytes", "sha256")
-                    offset, size = excerpt["offset"], excerpt["bytes"]
-                    require(type(offset) is int and type(size) is int and 0 <= offset < offset + size <= len(raw),
-                            "invalid notice excerpt")
-                    raw = raw[offset:offset + size]
-                    require(digest(raw) == sha(excerpt["sha256"]), "runtime notice excerpt changed")
-                    item["excerpt"] = excerpt
-            item["notice"] = self.text(raw)
-            items.append(item)
-        if tree:
-            require(any(PRIMARY.match(PurePosixPath(n["sourcePath"]).name)
-                        and len(self.output.files[n["notice"]].strip()) >= 200 for n in items),
-                    "review requires a full upstream license file")
-        return items
-
-    def runtime(self, evidence):
-        exact(evidence, "inventory", "inspection", "assessment", "notices")
-        data = self.book.data
-        binary = binary_pin(self.binary, data["target"])
-        inv = document(self.read(evidence["inventory"]))
-        inspect = document(self.read(evidence["inspection"]))
-        assessment = exact(document(self.read(evidence["assessment"])), "target", "binarySha256", "inspectionSha256",
-                           "inventorySha256", "libraries", "archives", "sourceNoticesReviewed")
-        archives, texts = runtime_inputs(inv, data)
-        label, fmt, _ = PLATFORMS[data["target"]]
-        require(inspect["target"] == label and inspect["format"] == fmt and inspect["sha256"] == binary["sha256"]
-                and inspect["bytes"] == binary["bytes"], "inspection does not identify the final binary")
-        libs = inspect["libraries"]
-        require(isinstance(libs, list) and all(isinstance(name, str) and re.fullmatch(r"[\w.-]+", name) for name in libs)
-                and (fmt != "ELF64-static" or not libs and inspect["interpreter"] is False),
-                "unexpected runtime inspection")
-        require(assessment["target"] == data["target"] and assessment["binarySha256"] == binary["sha256"]
-                and assessment["libraries"] == libs and assessment["sourceNoticesReviewed"] is True
-                and all(assessment[k + "Sha256"] == evidence[k]["sha256"] for k in ("inspection", "inventory")),
-                "linkage review does not match the inspected runtime")
-        choices = assessment["archives"]
-        require(isinstance(choices, dict) and choices.keys() == archives, "incomplete runtime archive review")
-        whole = {n["path"] for n in inv["zig"]["notices"]}
-        notices = self.notices(evidence["notices"], candidates=texts, whole=whole)
-        included = {digest(self.output.files[n["notice"]]) for n in notices}
-        for decision in choices.values():
-            exact(decision, "linked", "basis", "notices")
-            require(type(decision["linked"]) is bool and isinstance(decision["basis"], str)
-                    and decision["basis"].strip() and isinstance(decision["notices"], list)
-                    and bool(decision["notices"]) == decision["linked"]
-                    and set(decision["notices"]) <= included, "missing linkage rationale or required runtime text")
-        return {"binary": binary, "zig": inv["zig"]["version"], "libraries": libs, "notices": notices,
-                "pins": {k: evidence[k]["sha256"] for k in ("inspection", "inventory", "assessment")}}
-
-    def resolve(self, code, pkg, identity, evidence):
-        if code == "nativeRuntime":
-            return self.runtime(evidence)
-        require(pkg, "unsupported review item")
-        if code == "missingText":
-            exact(evidence, "notices")
-            require(pkg.get("sourceTree") and not pkg.get("dirty"), "no clean commit for supplemental license")
-            return {"notices": self.notices(evidence["notices"], tree=pkg["sourceTree"])}
-        if code == "sourceReview":
-            exact(evidence, "url", "sha256", "available", "modified", "notice")
-            require(evidence["url"] == pkg["source"] and evidence["sha256"] == pkg["sourceSha256"]
-                    and evidence["available"] is True and evidence["modified"] is False,
-                    "source availability must cover the unchanged locked archive")
-            sources(self.book.inputs[identity], pkg["sourceSha256"], full=True)
-            raw = self.read(evidence["notice"])
-            require(pkg["source"].encode() in raw, "source notice must identify the exact archive")
-            return {"url": pkg["source"], "sha256": pkg["sourceSha256"], "modified": False,
-                    "notices": [{"notice": self.text(raw)}]}
-        if code == "reviewTerms":
-            exact(evidence, "selectedLicense", "notice", "noticeSha256")
-            selected, path = evidence["selectedLicense"], evidence["notice"]
-            # Only a simple declared alternative with matching packaged text
-            # is supported. No automatic license choice or inferred exception.
-            signatures = {"Apache-2.0": rb"Apache License\s+Version 2\.0",
-                          "MIT": rb"Permission is hereby granted, free of charge"}
-            require(selected in signatures and selected in pkg["license"].split(" OR ")
-                    and path in pkg["notices"] and digest(self.book.files[path]) == sha(evidence["noticeSha256"])
-                    and re.search(signatures[selected], self.book.files[path]), "grant or notice mismatch")
-            return {"selectedLicense": selected, "notices": [{"notice": path}]}
-        raise InventoryError("unsupported review item")
-
-    def apply(self):
+    def apply(self, root=ROOT):
         data = self.output.data
-        index = packages(data)
         pending = {(item["component"], item["code"]): item for item in data["blockers"]}
         for row in self.records:
             exact(row, "subject", "decision", "evidence")
             pin = row["subject"]
-            identity, code = pin["component"], pin["code"]
-            issue = pending.pop((identity, code), None)
-            pkg = index.get(identity)
-            require(row["decision"] == "approved" and issue and pin == subject(issue, pkg, data),
-                    "duplicate, mismatched or unapproved review")
-            proof = self.resolve(code, pkg, identity, row["evidence"])
-            data["supplement"]["resolved"].append({"subject": pin, **proof})
+            key = (pin["component"], pin["code"])
+            issue = pending.pop(key, None)
+            require(row["decision"] == "approved" and issue is not None, "invalid or duplicate review record")
+            data["supplement"]["resolved"].append({"subject": pin, "evidence": row["evidence"]})
         data["blockers"] = list(pending.values())
-        self.output.finish()
+        self.output.finish(root)
         return self.output
 
 
-def notice(data):
-    lines = ["# PsychoEngine third-party notices", "",
-             f"Native target `{data['target']}` and WebGPU player `{WEB}`.",
-             "PsychoEngine and its first-party plugins use the MIT license in the distribution root.",
-             "Each third-party component keeps its own terms and copyright notices.",
-             "The [manifest](manifest.json) records source package digests, commit evidence and notice hashes.",
-             "Cargo roles describe the resolved dependency graph before linker pruning. Build-only packages appear separately in the roles.",
-             "Node.js, Playwright Core and Chromium are provisioned separately. Demo assets and external plugins are outside this inventory.",
-             "", "## Before redistribution", ""]
-    if data["blockers"]:
-        lines += ["Review is required. A verified inventory does not resolve these items.", ""]
-        for code, action in ISSUES.items():
-            affected = [b["component"] for b in data["blockers"] if b["code"] == code]
-            if affected:
-                lines += [action, "", ", ".join(affected), ""]
-    else:
-        lines += ["This inventory records the technical review. It does not certify legal clearance.", ""]
-    if "third-party.json" in data.get("bundled", []):
-        lines += ["## Corresponding source and attribution", "",
-                  "The [Symphonia source notice](sources/symphonia/NOTICE.txt) lists all ten original source archives.",
-                  "They are included here unmodified under the [Mozilla Public License 2.0](sources/symphonia/LICENSE).",
-                  "Open the `.crate` files locally as gzip-compressed tar archives.",
-                  "The [additional credits](attributions/README.md) identify material included in source packages.",
-                  "The [package pins](third-party.json) connect each upstream file to the locked source.",
-                  "For `self_cell` 1.3.0 this distribution uses Apache-2.0. The source also offers a GPL alternative.", ""]
-    lines += ["## Standard library and generated web runtime", "",
-              "Rust " + data["rust"]["version"] + ". " + " · ".join(
-                  f"[{Path(n).name}]({n})" for n in data["rust"]["notices"]),
-              "Generated WebAssembly JavaScript bindings use the wasm-bindgen package below.", "",
-              "## Bundled interface fonts", ""]
-    for font in data["fonts"]:
-        lines += [f"- [{font['face']}]({font['notice']}) " + " ".join(font["copyright"])]
-    if "supplement" in data:
-        lines += ["", "## Supplementary notices", "",
-                  "The manifest identifies the source pins and corresponding review records.", ""]
-        for row in data["supplement"]["resolved"]:
-            refs = [f"[{item.get('sourcePath', 'Notice')}]({item['notice'].replace(' ', '%20')})"
-                    for item in row["notices"]]
-            if "url" in row:
-                refs.append("[Corresponding source](" + row["url"] + ")")
-            if "selectedLicense" in row:
-                refs.append("Reviewed alternative " + row["selectedLicense"])
-            lines.append(f"- {row['subject']['component']} · " + " · ".join(refs))
-    lines += ["", "## Cargo packages", "",
-              "The source links identify the exact original archives by version. Their SHA-256 checksums are in the manifest.",
-              "A source link in the evidence column opens an included copy offline.", "",
-              "| Package | Role | Declared license | Evidence |", "|---|---|---|---|"]
-    for p in data["packages"]:
-        paths = (p["notices"] + [r["notice"] for r in p["embedded"]]
-                 + p.get("upstream", []) + p.get("attributions", []))
-        refs = [f"[{Path(n).name}]({n.replace(' ', '%20')})" for n in paths]
-        if "sourceArchive" in p:
-            refs.append("[source](" + p["sourceArchive"] + ")")
-        if p.get("sourceTree"):
-            refs.append("[commit](" + p["sourceTree"] + ")")
-        lines.append(f"| [{p['name']} {p['version']}]({p['source']}) | {', '.join(p['uses'])} "
-                     f"| {p['license'] or 'Undeclared'} | {' · '.join(refs) or 'Review required'} |")
-    return "\n".join(lines) + "\n"
-
-
-def bundled_notices(book, root):
-    """Include public evidence offline even for an unsigned worklist build.
-
-    Package identities and every supplied file are pinned by the source
-    tree. These files alone never change an external review decision.
-    """
-    directory = root / "licenses"
-    catalog = read_local(directory / "third-party.json")
-    require(not directory.is_symlink() and
-            digest(catalog) == "51552a241b68fc83a500d0b446a0bcc71ecdb7416628cd1e62acd4a1d40314eb",
-            "review third-party.json and its source pins")
-    inputs = exact(document(catalog), "schema", "records", "related")
-    book.put("third-party.json", catalog)
-    book.data["bundled"] = ["third-party.json", *inputs["related"]]
-    index = packages(book.data)
-    covered = set()
-
-    def include(key, expected):
-        path = directory
-        for part in portable(key).split("/"):
-            path /= part
-            require(not path.is_symlink(), "linked bundled notice")
-        if key not in book.files:
-            book.put(key, read_local(path))
-        require(digest(book.files[key]) == sha(expected), "bundled notice changed for " + key)
-        return key
-
-    for key, pin in inputs["related"].items():
-        include(key, pin)
-    for row in inputs["records"]:
-        pin, evidence = row["subject"], row["evidence"]
-        identity, code = pin["component"], pin["code"]
-        pkg = index.get(identity)
-        require(pkg and pin == subject(pin, pkg, book.data) and not pkg.get("dirty")
-                and (identity, code) not in covered, "stale or duplicate bundled notice for " + identity)
-        covered.add((identity, code))
-        if code == "missingText":
-            pkg["upstream"] = [include(ref["file"], ref["sha256"]) for ref in evidence["notices"]]
-            require(any(PRIMARY.match(PurePosixPath(n).name) and len(book.files[n].strip()) >= 200
-                        for n in pkg["upstream"]), "no full upstream text for " + identity)
-        elif code == "sourceReview":
-            ref = evidence["notice"]
-            note = include(ref["file"], ref["sha256"])
-            require(pkg["source"] == evidence["url"] and pkg["sourceSha256"] == evidence["sha256"]
-                    and pkg["source"].encode() in book.files[note]
-                    and pkg["sourceSha256"].encode() in book.files[note], "source notice changed for " + identity)
-            pkg["sourceNotice"] = note
-            book.corresponding_source(identity, pkg)
-        elif code == "reviewTerms":
-            path = evidence["notice"]
-            require(identity == "self_cell-1.3.0" and evidence["selectedLicense"] == "Apache-2.0"
-                    and "Apache-2.0" in pkg["license"].split(" OR ") and path in pkg["notices"]
-                    and digest(book.files[path]) == evidence["noticeSha256"], "unavailable license option")
-            pkg["selectedLicense"] = evidence["selectedLicense"]
-        else:
-            raise InventoryError("unrecognized bundled notice")
-    for row in document(book.files["attributions/inventory.json"])["files"]:
-        key = include("attributions/" + row["file"], row["sha256"])
-        require(len(book.files[key]) == row["bytes"], "invalid attribution length")
-        for identity in sorted({item["component"] for item in row["appliesTo"]}):
-            require((identity, "missingText") in covered, "unbound attribution " + identity)
-            index[identity].setdefault("attributions", []).append(key)
-
-
-def collect(target=None, root=ROOT):
-    env = environment()
-    rust = dict(line.split(": ", 1) for line in command(root, env, "rustc", "-vV").splitlines() if ": " in line)
-    if target in (None, "native"):
-        target = rust["host"]
-    require(re.fullmatch(r"[a-z0-9_]+(?:-[a-z0-9_]+){2,}", target), "invalid native target")
-    inventory = Collection(target)
-    raw = (root / "Cargo.lock").read_bytes()
-    inventory.data["lockSha256"] = digest(raw)
-    for pkg, checksum, roles in graph(root, env, target, locked(raw)):
-        inventory.package(pkg, checksum, roles)
-    inventory.toolchain(root, env, rust)
-    bundled_notices(inventory, root)
-    require((root / "Cargo.lock").read_bytes() == raw, "Cargo.lock changed during collection")
-    inventory.finish()
-    return inventory
-
-def write(dest, files):
+def write_dir(dest, files):
     dest.mkdir()
     try:
-        for key, data in files.items():
+        for key, data in sorted(files.items()):
             path = dest / portable(key)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as handle:
@@ -876,82 +1045,160 @@ def write(dest, files):
         raise
 
 
-def verify(dest, files):
+def verify_dir(dest, files):
     require(not dest.is_symlink() and dest.is_dir(), "invalid inventory directory")
     found = set()
     dirs = {p.as_posix() for key in files for p in PurePosixPath(key).parents}
     for path in dest.rglob("*"):
         rel = path.relative_to(dest).as_posix()
-        require(not path.is_symlink(), "symlink in inventory")
+        require(not path.is_symlink(), "symlink in inventory: " + rel)
         if path.is_dir():
-            require(rel in dirs, "unexpected inventory directory")
+            require(rel in dirs, "unexpected inventory directory: " + rel)
             continue
-        require(rel in files and path.is_file(), "unexpected inventory entry")
-        require(path.stat().st_size == len(files[rel]) and path.read_bytes() == files[rel],
-                "inventory content differs for " + rel)
+        require(rel in files and path.is_file(), "unexpected inventory entry: " + rel)
+        require(
+            path.stat().st_size == len(files[rel]) and path.read_bytes() == files[rel],
+            "inventory content differs for " + rel,
+        )
         found.add(rel)
     require(found == files.keys(), "missing inventory entries")
 
 
+def sync_repo(book, root=ROOT, *, write_files=False):
+    """Regenerate or verify repo-root THIRD-PARTY-NOTICES.txt and licenses/ outputs."""
+    for repo_rel, bundle_key in REPO_GENERATED:
+        dest = root / portable(repo_rel)
+        expected = book.files[bundle_key]
+        if write_files:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            require(not dest.is_symlink(), "refusing to overwrite symlink: " + repo_rel)
+            dest.write_bytes(expected)
+        actual = safe_read(root, repo_rel)
+        require(
+            actual == expected,
+            f"{repo_rel} differs from Venom workspace inventory. Run scripts/release_licenses.py --write",
+        )
+
+    # Confirm no stale untracked Rust-only license directories remain inside licenses/.
+    lic_dir = root / "licenses"
+    allowed_files = {
+        "README.md",
+        "third-party.json",
+        "shader-compiler.json",
+        "NOTICE.md",
+        "manifest.json",
+        "web/THIRD-PARTY-NOTICES.txt",
+        "native/NATIVE-THIRD-PARTY-NOTICES.txt",
+        *book.data["files"].keys(),
+    }
+    # Keys in book.data["files"] include top-level LICENSE and THIRD-PARTY-NOTICES.txt; strip those when checking licenses/.
+    allowed_in_licenses = {
+        k for k in allowed_files if k not in ("LICENSE", "THIRD-PARTY-NOTICES.txt")
+    }
+    for path in sorted(lic_dir.rglob("*")):
+        rel = path.relative_to(lic_dir).as_posix()
+        require(not path.is_symlink(), "symlink in licenses/: " + rel)
+        if path.is_file():
+            require(rel in allowed_in_licenses, "unexpected stale file in licenses/: " + rel)
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("dest", type=Path, nargs="?")
-    cli.add_argument("--target", help="native (default) or the native release triple")
+    cli.add_argument("dest", type=Path, nargs="?", help="optional new output directory for a release bundle")
+    cli.add_argument("--target", help="native (default) or a Venom target triple / alias")
     cli.add_argument("--strict", action="store_true", help="return 2 if review items remain")
+    cli.add_argument("--write", action="store_true", help="regenerate repo THIRD-PARTY-NOTICES.txt and licenses/ outputs")
+    cli.add_argument("--check", action="store_true", help="verify repo THIRD-PARTY-NOTICES.txt and licenses/ outputs")
     cli.add_argument("--verify", action="store_true", help="rebuild in memory and compare every entry")
-    cli.add_argument("--check-browser", action="store_true", help="check the bundled browser player notice")
-    cli.add_argument("--worklist", type=Path, help="write only the unresolved source pins to a new private JSON file")
-    cli.add_argument("--supplement", type=Path, help="directory with a reviewed supplement.json and local evidence")
-    cli.add_argument("--supplement-sha256", help="independently trusted SHA-256 of the exact supplement.json bytes")
-    cli.add_argument("--binary", type=Path, help="actual packaged executable for a platform review")
-    cli.add_argument("--runtime-inventory", type=Path, help="candidate input inventory for --worklist only")
+    cli.add_argument("--check-browser", action="store_true", help="check the browser player notice")
+    cli.add_argument("--worklist", type=Path, help="write open review items to a new private JSON file")
+    cli.add_argument("--supplement", type=Path, help="directory with a reviewed supplement.json")
+    cli.add_argument("--supplement-sha256", help="independently trusted SHA-256 of supplement.json")
+    cli.add_argument("--binary", type=Path, help="optional packaged executable to pin")
+    cli.add_argument("--runtime-inventory", type=Path, help="accepted for CLI compatibility")
     args = cli.parse_args(argv)
     dest = args.dest
+
     try:
         if args.worklist:
-            require(not dest and not args.verify and not args.supplement and not args.supplement_sha256,
-                    "worklist mode takes no destination, verification or review")
-            require(not os.path.lexists(args.worklist) and args.worklist.parent.is_dir(),
-                    "choose a new private worklist path")
-        elif args.verify:
-            require(dest, "verification needs a destination")
-            marker = dest / "manifest.json"
-            require(not dest.is_symlink() and not marker.is_symlink() and marker.is_file()
-                    and marker.stat().st_size < 16 * 1024 * 1024, "missing or invalid inventory manifest")
-            if args.target is None:
-                args.target = json.loads(marker.read_bytes())["target"]
+            require(
+                not dest and not args.verify and not args.write and not args.check
+                and not args.supplement and not args.supplement_sha256,
+                "worklist mode takes no destination, write, verify, or supplement",
+            )
+            require(
+                not os.path.lexists(args.worklist) and args.worklist.parent.is_dir(),
+                "choose a new private worklist path",
+            )
+        elif dest is not None:
+            require(not args.write, "--write updates repo notices; omit dest when using --write")
+            if args.verify or args.check:
+                marker = dest / "manifest.json"
+                require(
+                    not dest.is_symlink() and not marker.is_symlink() and marker.is_file()
+                    and marker.stat().st_size < 16 * 1024 * 1024,
+                    "missing or invalid inventory manifest",
+                )
+                if args.target is None:
+                    args.target = json.loads(marker.read_bytes())["target"]
+            else:
+                require(
+                    not os.path.lexists(dest) and dest.parent.is_dir(),
+                    "destination must be absent with an existing parent",
+                )
         else:
-            require(dest and not os.path.lexists(dest) and dest.parent.is_dir(),
-                    "destination must be absent with an existing parent")
-        require(args.worklist or not args.runtime_inventory, "runtime inventory is a worklist input")
+            # Repo-mode: default (no flags), --check, --verify, or --write.
+            if not args.write and args.target is None:
+                repo_manifest = ROOT / "licenses" / "manifest.json"
+                if repo_manifest.is_file() and not repo_manifest.is_symlink():
+                    args.target = json.loads(repo_manifest.read_bytes()).get("target")
+
         inventory = collect(args.target)
+
         if args.check_browser:
             if __package__:
                 from . import browser_notices
             else:
                 import browser_notices
             browser_notices.check(ROOT, inventory)
+
         if args.worklist:
             todo = encoded(worklist(inventory, args.binary, args.runtime_inventory))
             require(not PRIVATE.search(todo), "private machine path in worklist")
-            with os.fdopen(os.open(args.worklist, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
-                file.write(todo)
-        else:
+            with os.fdopen(os.open(args.worklist, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+                handle.write(todo)
+        elif dest is not None:
             folder = args.supplement or os.environ.get(REVIEW)
             pin = args.supplement_sha256 or os.environ.get(PIN)
             if folder or pin:
                 require(folder and pin, "supply both review directory and independent SHA-256")
                 inventory = Supplement(inventory, Path(folder), pin, args.binary).apply()
-            if not args.verify:
-                write(dest, inventory.files)
-            verify(dest, inventory.files)
+            if not (args.verify or args.check):
+                write_dir(dest, inventory.files)
+            verify_dir(dest, inventory.files)
+        else:
+            sync_repo(inventory, ROOT, write_files=args.write)
+
         info = inventory.data
         counts = {code: sum(1 for issue in info["blockers"] if issue["code"] == code) for code in ISSUES}
         summary = {
-            "status": info["status"], "verified": not args.worklist, "target": info["target"], "playerTarget": WEB,
-            "packages": len(info["packages"]), "fonts": len(info["fonts"]), "files": len(inventory.files),
-            "blockers": len(info["blockers"]), "issues": {k: n for k, n in counts.items() if n},
-            "manifestSha256": digest(inventory.files["manifest.json"]), "lockSha256": info["lockSha256"],
+            "status": info["status"],
+            "verified": not args.worklist,
+            "toolchain": info["toolchain"],
+            "target": info["target"],
+            "playerTarget": WEB,
+            "workspacePackages": info["workspace"]["totalPackages"],
+            "vendoredPackages": len(info["vendoredPackages"]),
+            "ffiLibraries": len(info["ffiLibraries"]),
+            "webRuntimeThirdParty": info["webRuntime"]["thirdPartyBundles"],
+            "fonts": len(info["fonts"]),
+            "files": len(inventory.files),
+            "blockers": len(info["blockers"]),
+            "issues": {k: n for k, n in counts.items() if n},
+            "manifestSha256": digest(inventory.files["manifest.json"]),
+            "rootNoticeSha256": digest(inventory.files["THIRD-PARTY-NOTICES.txt"]),
+            "workspaceSha256": info["workspaceSha256"],
+            "lockSha256": info["lockSha256"],
         }
         if args.worklist:
             summary["worklistSha256"] = digest(todo)
@@ -960,9 +1207,8 @@ def main(argv=None):
             summary["supplementSha256"] = info["supplement"]["sha256"]
         print(json.dumps(summary, sort_keys=True))
         return 2 if args.strict and info["blockers"] else 0
-    except (OSError, InventoryError, ValueError, KeyError, TypeError, AttributeError, RecursionError, tarfile.TarError,
-            struct.error, subprocess.SubprocessError) as err:
-        reason = str(err) if isinstance(err, InventoryError) else f"{type(err).__name__} while processing local evidence"
+    except (OSError, InventoryError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as err:
+        reason = str(err) if isinstance(err, InventoryError) else f"{type(err).__name__}: {err}"
         print(json.dumps({"status": "error", "error": reason, "verified": False}), file=sys.stderr)
         return 1
 

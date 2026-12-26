@@ -1,0 +1,1063 @@
+/// Cut a mesh into charts and lay each one flat.
+///
+/// Exact 1:1 port of `crates/unwrap/src/grow.rs` (`f51dca77f`), using
+/// `std.sync.SimPool` for bit-exact multi-threaded organic patch flattening.
+namespace unwrap
+
+/// Neighbours in one curved surface that meet more sharply stay apart (~80 degrees).
+priv const FOLD: f64 = 1.40
+
+/// A bevel stays with its neighbour up to this angle between facets.
+priv const BEVEL_ANGLE: f64 = 1.09
+
+/// How far a triangle may be squeezed or drawn out.
+pub const STRETCH: f64 = 1.45
+
+/// Seams are least seen from here.
+pub const VIEW: DVec3 = DVec3 { x: 0.28, y: 0.6, z: -0.75 }
+
+/// How deep neighbours may reach into each other for the length of a side.
+priv const SLACK: f64 = 1.0e-6
+
+/// One flattened UV chart of triangles in metres (counter-clockwise).
+pub struct Chart {
+    /// Triangles of the mesh.
+    pub triangles: Vec<u32>
+    /// The corners of each triangle in metres, counter-clockwise.
+    pub uv: Vec<[DVec2; 3]>
+    /// Sides that no other triangle of the chart shares.
+    pub outline: Vec<[DVec2; 2]>
+}
+
+pub fn Chart.empty() -> Chart {
+    Chart {
+        triangles: Vec.new<u32>()
+        uv: Vec.new<[DVec2; 3]>()
+        outline: Vec.new<[DVec2; 2]>()
+    }
+}
+
+pub fn Chart.clone_chart(c: Chart) -> Chart {
+    let tris = Vec.with_capacity<u32>(c.triangles.len())
+    for i in 0u64..c.triangles.len() { tris.push(c.triangles[i]) }
+    let uvs = Vec.with_capacity<[DVec2; 3]>(c.uv.len())
+    for i in 0u64..c.uv.len() { uvs.push(c.uv[i]) }
+    let out = Vec.with_capacity<[DVec2; 2]>(c.outline.len())
+    for i in 0u64..c.outline.len() { out.push(c.outline[i]) }
+    Chart { triangles: move tris, uv: move uvs, outline: move out }
+}
+
+/// Counter-clockwise convex hull (Andrew, 1979).
+@deterministic
+priv fn hull_2d(move points: Vec<DVec2>) -> Vec<DVec2> {
+    points.sort_by(|a: DVec2, b: DVec2| -> Ordering {
+        match f64_total_cmp(a.x, b.x) {
+            .Equal => f64_total_cmp(a.y, b.y)
+            ord => ord
+        }
+    })
+    let unique = Vec.with_capacity<DVec2>(points.len())
+    for i in 0u64..points.len() {
+        let p = points[i]
+        if unique.is_empty() || unique[unique.len() - 1u64] != p {
+            unique.push(p)
+        }
+    }
+    if unique.len() < 3u64 {
+        return unique
+    }
+    let out = Vec.with_capacity<DVec2>(unique.len() * 2u64)
+    let n = unique.len()
+    for pass in 0u64..2u64 {
+        let start = out.len()
+        for k in 0u64..n {
+            let p = unique[if pass == 0u64 { k } else { n - 1u64 - k }]
+            while out.len() >= start + 2u64 {
+                let len = out.len()
+                let a = out[len - 2u64]
+                let b = out[len - 1u64]
+                if dvec2_perp_dot(b - a, p - a) <= 0.0 {
+                    out.truncate(len - 1u64)
+                } else {
+                    break
+                }
+            }
+            out.push(p)
+        }
+        if !out.is_empty() {
+            out.truncate(out.len() - 1u64)
+        }
+    }
+    out
+}
+
+/// Turn a chart so that its smallest bounding box is upright, scale by `weight`,
+/// and shift its lowest corner to `(0, 0)`.
+@deterministic
+pub fn Chart.settle(mut c: Chart, weight: f64) {
+    let pts = Vec.with_capacity<DVec2>(c.outline.len())
+    for i in 0u64..c.outline.len() {
+        pts.push(c.outline[i][0u64])
+    }
+    let h = hull_2d(move pts)
+    let best_area = F64_POS_INF
+    let best_x = DVec2.X
+    let hn = h.len()
+    for k in 0u64..hn {
+        let edge = h[(k + 1u64) % hn] - h[k]
+        if dvec2_try_normalize(edge) is .Some(x) {
+            let lo = DVec2.new(F64_POS_INF, F64_POS_INF)
+            let hi = DVec2.new(F64_NEG_INF, F64_NEG_INF)
+            for j in 0u64..hn {
+                let p = h[j]
+                let q = DVec2.new(DVec2.dot(x, p), dvec2_perp_dot(x, p))
+                lo = dvec2_min(lo, q)
+                hi = dvec2_max(hi, q)
+            }
+            let sz = hi - lo
+            let area = sz.x * sz.y
+            if area < best_area * (1.0 - 1.0e-9) {
+                best_area = area
+                best_x = x
+            }
+        }
+    }
+    let x = best_x
+    for i in 0u64..c.uv.len() {
+        for k in 0u64..3u64 {
+            let p = c.uv[i][k]
+            c.uv[i][k] = DVec2.new(DVec2.dot(x, p), dvec2_perp_dot(x, p)) * weight
+        }
+    }
+    let lo = DVec2.new(F64_POS_INF, F64_POS_INF)
+    for i in 0u64..c.outline.len() {
+        for k in 0u64..2u64 {
+            let p = c.outline[i][k]
+            let q = DVec2.new(DVec2.dot(x, p), dvec2_perp_dot(x, p)) * weight
+            c.outline[i][k] = q
+            lo = dvec2_min(lo, q)
+        }
+    }
+    if !c.outline.is_empty() {
+        for i in 0u64..c.uv.len() {
+            for k in 0u64..3u64 {
+                c.uv[i][k] = c.uv[i][k] - lo
+            }
+        }
+        for i in 0u64..c.outline.len() {
+            for k in 0u64..2u64 {
+                c.outline[i][k] = c.outline[i][k] - lo
+            }
+        }
+    }
+}
+
+/// How much longer or shorter the most changed line of a triangle gets, 1 for
+/// none. Endless when it turns over. None for one too thin to have a shape,
+/// whose neighbours decide.
+@deterministic
+pub fn stretch(from: [DVec2; 3], to: [DVec2; 3]) -> Option<f64> {
+    let a = from[1u64] - from[0u64]
+    let b = from[2u64] - from[0u64]
+    let c = to[1u64] - to[0u64]
+    let d = to[2u64] - to[0u64]
+    let area = dvec2_perp_dot(a, b)
+    let longest = f64_max(f64_max(DVec2.length_sq(a), DVec2.length_sq(b)), DVec2.length_sq(a - b))
+    if area <= longest * 1.0e-7 {
+        return .None
+    }
+    // Columns of the matrix that takes the flat triangle to the placed one.
+    let x = (c * b.y - d * a.y) / area
+    let y = (d * a.x - c * b.x) / area
+    let det = dvec2_perp_dot(x, y)
+    let sum = DVec2.length_sq(x) + DVec2.length_sq(y)
+    let disc = f64_max(sum * sum - 4.0 * det * det, 0.0)
+    let most = std.f64.sqrt((sum + std.f64.sqrt(disc)) * 0.5)
+    if det > 0.0 {
+        .Some(f64_max(most, most / det))
+    } else {
+        .Some(F64_POS_INF)
+    }
+}
+
+/// Whether a triangle keeps its winding and stays within the allowed stretch.
+@inline
+@deterministic
+priv fn gentle(from: [DVec2; 3], to: [DVec2; 3]) -> bool {
+    match stretch(from, to) {
+        .Some(s) => s < STRETCH
+        .None => true
+    }
+}
+
+// ============================================================================
+// Multi-scale spatial overlap detector (`Cover`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct CellKey {
+    pub x: i64
+    pub y: i64
+}
+
+impl Ord for CellKey {
+    fn cmp(a: CellKey, b: CellKey) -> Ordering {
+        if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else if a.y < b.y { .Less }
+        else if a.y > b.y { .Greater }
+        else { .Equal }
+    }
+    fn unordered(_v: CellKey) -> bool { false }
+}
+
+priv struct CoverGrid {
+    pub size: i32
+    pub cells: std.BTreeMap<CellKey, Vec<u32>>
+    pub all: Vec<u32>
+}
+
+/// Triangles already placed, to keep a chart from covering itself. A plate
+/// full of holes mixes triangles of very different sizes, so there is a grid
+/// for every size.
+pub struct Cover {
+    priv list: Vec<[DVec2; 3]>
+    priv grids: Vec<CoverGrid>
+}
+
+pub fn Cover.new() -> Cover {
+    Cover {
+        list: Vec.new<[DVec2; 3]>()
+        grids: Vec.new<CoverGrid>()
+    }
+}
+
+/// The cells of width `2^size` that a triangle may touch.
+@deterministic
+priv fn cover_span(t: [DVec2; 3], size: i32) -> [[i64; 2]; 2] {
+    let cell = f64_exp2(size.to_f64())
+    let p_lo = dvec2_min(dvec2_min(t[0u64], t[1u64]), t[2u64])
+    let p_hi = dvec2_max(dvec2_max(t[0u64], t[1u64]), t[2u64])
+    [
+        [std.f64.floor(p_lo.x / cell).to_i64(), std.f64.floor(p_lo.y / cell).to_i64()],
+        [std.f64.floor(p_hi.x / cell).to_i64(), std.f64.floor(p_hi.y / cell).to_i64()],
+    ]
+}
+
+@deterministic
+pub fn Cover.add(mut cov: Cover, t: [DVec2; 3]) {
+    let id = cov.list.len().to_u32()
+    cov.list.push(t)
+    let lo_v = dvec2_min(dvec2_min(t[0u64], t[1u64]), t[2u64])
+    let hi_v = dvec2_max(dvec2_max(t[0u64], t[1u64]), t[2u64])
+    let long = dvec2_max_element(hi_v - lo_v)
+    let size = std.f64.ceil(f64_log2(f64_max(long, 1.0e-9))).to_i32()
+
+    let gi: u64 = for idx in 0u64..cov.grids.len() {
+        if cov.grids[idx].size == size { break idx }
+    } else {
+        let next_gi = cov.grids.len()
+        cov.grids.push(CoverGrid {
+            size
+            cells: std.BTreeMap.new<CellKey, Vec<u32>>()
+            all: Vec.new<u32>()
+        })
+        next_gi
+    }
+    cov.grids[gi].all.push(id)
+    let sp = cover_span(t, size)
+    let lo = sp[0u64]
+    let hi = sp[1u64]
+    let x = lo[0u64]
+    while x <= hi[0u64] {
+        let y = lo[1u64]
+        while y <= hi[1u64] {
+            let ck = CellKey { x, y }
+            let bucket = match cov.grids[gi].cells.remove(ck) {
+                .Some(v) => move v
+                .None => Vec.new<u32>()
+            }
+            bucket.push(id)
+            cov.grids[gi].cells.insert(ck, move bucket)
+            y += 1i64
+        }
+        x += 1i64
+    }
+}
+
+/// Whether `pred` holds for any triangle that may lie close enough.
+@deterministic
+pub fn Cover.near(cov: Cover, t: [DVec2; 3], pred: |u32| -> bool from { pred }) -> bool {
+    for gi in 0u64..cov.grids.len() {
+        let size = cov.grids[gi].size
+        let sp = cover_span(t, size)
+        let lo = sp[0u64]
+        let hi = sp[1u64]
+        let dx = hi[0u64] - lo[0u64] + 1i64
+        let dy = hi[1u64] - lo[1u64] + 1i64
+        let all_len = cov.grids[gi].all.len().to_i64()
+        let too_many = dx > all_len || dy > all_len || (dx * dy) > all_len
+        if too_many {
+            let all_v = cov.grids[gi].all.view_of()
+            for k in 0u64..all_v.len() {
+                if pred(all_v[k]) { return true }
+            }
+        } else {
+            let x = lo[0u64]
+            while x <= hi[0u64] {
+                let y = lo[1u64]
+                while y <= hi[1u64] {
+                    if cov.grids[gi].cells.get_view(CellKey { x, y }) is .Some(bucket) {
+                        for k in 0u64..bucket.len() {
+                            if pred(bucket[k]) { return true }
+                        }
+                    }
+                    y += 1i64
+                }
+                x += 1i64
+            }
+        }
+    }
+    false
+}
+
+/// Whether `t` overlaps any triangle already in `cov`.
+@deterministic
+pub fn Cover.hits(cov: Cover, t: [DVec2; 3]) -> bool {
+    cov.near(t, |i: u32| -> bool { tri_overlap(t, cov.list[i.to_u64()]) })
+}
+
+@deterministic
+priv fn tri_parted(a: [DVec2; 3], b: [DVec2; 3]) -> bool {
+    for k in 0u64..3u64 {
+        let side = a[(k + 1u64) % 3u64] - a[k]
+        let length = DVec2.length(side)
+        if length < 1.0e-12 {
+            return true
+        }
+        let d0 = dvec2_perp_dot(side, b[0u64] - a[k])
+        let d1 = dvec2_perp_dot(side, b[1u64] - a[k])
+        let d2 = dvec2_perp_dot(side, b[2u64] - a[k])
+        let deep = f64_max(f64_max(d0, d1), d2)
+        if deep <= length * f64_max(length * SLACK, 1.0e-9) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether two counter-clockwise triangles share more than a rim, by separating axes.
+@deterministic
+priv fn tri_overlap(a: [DVec2; 3], b: [DVec2; 3]) -> bool {
+    let a0 = dvec2_min(dvec2_min(a[0u64], a[1u64]), a[2u64])
+    let a1 = dvec2_max(dvec2_max(a[0u64], a[1u64]), a[2u64])
+    let b0 = dvec2_min(dvec2_min(b[0u64], b[1u64]), b[2u64])
+    let b1 = dvec2_max(dvec2_max(b[0u64], b[1u64]), b[2u64])
+    if a1.x <= b0.x || a1.y <= b0.y || b1.x <= a0.x || b1.y <= a0.y {
+        return false
+    }
+    !tri_parted(a, b) && !tri_parted(b, a)
+}
+
+// ============================================================================
+// Chart growth (`Plan`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct Corner2 {
+    pub point: u32
+    pub pos: DVec2
+}
+
+priv struct Laid {
+    pub corners: Vec<Corner2>
+    pub off: f64
+}
+
+@deterministic
+priv fn Laid.at(laid: Laid, point: u32) -> Option<DVec2> {
+    for i in 0u64..laid.corners.len() {
+        if laid.corners[i].point == point {
+            return .Some(laid.corners[i].pos)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv struct GrowNext {
+    pub cost: f64
+    pub facet: u32
+    pub via: u32
+}
+
+impl Ord for GrowNext {
+    fn cmp(a: GrowNext, b: GrowNext) -> Ordering {
+        // Max-heap pops greatest, and nearest (smallest cost) should come first.
+        match f64_total_cmp(b.cost, a.cost) {
+            .Equal => match u32_cmp(b.facet, a.facet) {
+                .Equal => u32_cmp(b.via, a.via)
+                ord => ord
+            }
+            ord => ord
+        }
+    }
+    fn unordered(_v: GrowNext) -> bool { false }
+}
+
+@derive(Copy, Eq)
+priv struct StripEntry {
+    pub dist: u64
+    pub facet: u32
+    pub label: u32
+}
+
+impl Ord for StripEntry {
+    fn cmp(a: StripEntry, b: StripEntry) -> Ordering {
+        // Min-heap order by (dist, facet, label).
+        match u64_cmp(b.dist, a.dist) {
+            .Equal => match u32_cmp(b.facet, a.facet) {
+                .Equal => u32_cmp(b.label, a.label)
+                ord => ord
+            }
+            ord => ord
+        }
+    }
+    fn unordered(_v: StripEntry) -> bool { false }
+}
+
+priv struct Plan {
+    pub mates: Vec<u32>
+    pub of: Vec<u32>
+    pub facets: Vec<Facet>
+    pub members: Vec<Vec<u32>>
+    pub across: Vec<f64>
+}
+
+@deterministic
+priv fn Plan.ends(solid: Shape, h: u32) -> [u32; 2] {
+    let t = solid.triangles[(h / 3u32).to_u64()]
+    let k = (h % 3u32).to_u64()
+    [t[k], t[(k + 1u64) % 3u64]]
+}
+
+@deterministic
+priv fn Plan.bevel(plan: Plan, solid: Shape, f: u32) -> bool {
+    solid.kinds[plan.facets[f.to_u64()].surface.to_u64()] == SurfaceKind.Bevel
+}
+
+@deterministic
+priv fn Plan.flat(plan: Plan, solid: Shape, f: u32) -> Vec<Corner2> {
+    let facet = plan.facets[f.to_u64()]
+    let (u0, v0) = dvec3_any_orthonormal_pair(facet.normal)
+    let (u, v) = if DVec3.dot(DVec3.cross(u0, v0), facet.normal) < 0.0 {
+        (v0, u0)
+    } else {
+        (u0, v0)
+    }
+    let mem = plan.members[f.to_u64()].view_of()
+    let list = Vec.with_capacity<u32>(mem.len() * 3u64)
+    for mi in 0u64..mem.len() {
+        let tri = solid.triangles[mem[mi].to_u64()]
+        list.push(tri[0u64])
+        list.push(tri[1u64])
+        list.push(tri[2u64])
+    }
+    list.sort_by(|a: u32, b: u32| -> Ordering { u32_cmp(a, b) })
+    let out = Vec.with_capacity<Corner2>(list.len())
+    for i in 0u64..list.len() {
+        let idx = list[i]
+        if i == 0u64 || idx != list[i - 1u64] {
+            let d = solid.points[idx.to_u64()] - facet.center
+            out.push(Corner2 {
+                point: idx
+                pos: DVec2.new(DVec3.dot(d, u), DVec3.dot(d, v))
+            })
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn Plan.joins(plan: Plan, solid: Shape, f: u32, g: u32, seed_kind: SurfaceKind) -> bool {
+    let a = plan.facets[f.to_u64()]
+    let b = plan.facets[g.to_u64()]
+    let angle = std.f64.atan2(DVec3.length(DVec3.cross(a.normal, b.normal)), DVec3.dot(a.normal, b.normal))
+    if a.surface == b.surface {
+        return match solid.kinds[a.surface.to_u64()] {
+            .Free => angle < CREASE
+            _ => angle < FOLD
+        }
+    }
+    solid.kinds[b.surface.to_u64()] == SurfaceKind.Bevel
+        && angle < BEVEL_ANGLE
+        && (seed_kind != SurfaceKind.Free || angle < CREASE)
+}
+
+@deterministic
+priv fn Plan.step(plan: Plan, solid: Shape, h: u32) -> f64 {
+    let e = Plan.ends(solid, h)
+    let a = solid.points[e[0u64].to_u64()]
+    let b = solid.points[e[1u64].to_u64()]
+    let d2 = f64_max(dvec3_distance_squared(a, b), 1.0e-18)
+
+    let f0 = plan.of[(h / 3u32).to_u64()]
+    let d0 = if plan.bevel(solid, f0) {
+        let p = plan.facets[f0.to_u64()].center
+        let t = f64_clamp(DVec3.dot(p - a, b - a) / d2, 0.0, 1.0)
+        dvec3_distance(p, DVec3.lerp(a, b, t))
+    } else {
+        0.0
+    }
+    let m = plan.mates[h.to_u64()]
+    let f1 = plan.of[(m / 3u32).to_u64()]
+    let d1 = if plan.bevel(solid, f1) {
+        let p = plan.facets[f1.to_u64()].center
+        let t = f64_clamp(DVec3.dot(p - a, b - a) / d2, 0.0, 1.0)
+        dvec3_distance(p, DVec3.lerp(a, b, t))
+    } else {
+        0.0
+    }
+    d0 + d1
+}
+
+@deterministic
+priv fn Plan.compute_strips(plan: Plan, solid: Shape) -> Vec<f64> {
+    let nf = plan.facets.len()
+    let near_d0 = Vec.filled<f64>(nf, F64_POS_INF)
+    let near_l0 = Vec.filled<u32>(nf, NONE_U32)
+    let near_d1 = Vec.filled<f64>(nf, F64_POS_INF)
+    let near_l1 = Vec.filled<u32>(nf, NONE_U32)
+
+    let heap = std.BinaryHeap.new<StripEntry>()
+    for h in 0u64..plan.mates.len() {
+        let m = plan.mates[h]
+        if m == NONE_U32 { continue }
+        let f = plan.of[h / 3u64]
+        let g = plan.of[(m / 3u32).to_u64()]
+        if plan.bevel(solid, f) && !plan.bevel(solid, g) {
+            let d = plan.step(solid, h.to_u32())
+            heap.push(StripEntry {
+                dist: (d * 1.0e9).to_u64()
+                facet: f
+                label: plan.facets[g.to_u64()].surface
+            })
+        }
+    }
+
+    while heap.pop() is .Some(entry) {
+        let fi = entry.facet.to_u64()
+        if near_l1[fi] != NONE_U32 || near_l0[fi] == entry.label {
+            continue
+        }
+        let d_m = entry.dist.to_f64() * 1.0e-9
+        if near_l0[fi] == NONE_U32 {
+            near_d0[fi] = d_m
+            near_l0[fi] = entry.label
+        } else {
+            near_d1[fi] = d_m
+            near_l1[fi] = entry.label
+        }
+        let mem = plan.members[fi].view_of()
+        for mi in 0u64..mem.len() {
+            let t = mem[mi]
+            for k in 0u32..3u32 {
+                let h = t * 3u32 + k
+                let m = plan.mates[h.to_u64()]
+                if m == NONE_U32 { continue }
+                let g = plan.of[(m / 3u32).to_u64()]
+                if g != entry.facet && plan.bevel(solid, g) {
+                    let nd = d_m + plan.step(solid, h)
+                    heap.push(StripEntry {
+                        dist: (nd * 1.0e9).to_u64()
+                        facet: g
+                        label: entry.label
+                    })
+                }
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<f64>(nf)
+    for fi in 0u64..nf {
+        if near_l1[fi] == NONE_U32 {
+            out.push(F64_POS_INF)
+        } else {
+            out.push(near_d0[fi] + near_d1[fi])
+        }
+    }
+    out
+}
+
+/// Facets of one surface that hang together and still need a place.
+@deterministic
+priv fn Plan.island(plan: Plan, seed: u32, done: [bool]) -> Vec<u32> {
+    let list = Vec.new<u32>()
+    let seen = std.BTreeSet.new<u32>()
+    list.push(seed)
+    let _ = seen.insert(seed)
+    let seed_surf = plan.facets[seed.to_u64()].surface
+    let i: u64 = 0u64
+    while i < list.len() {
+        let f = list[i]
+        let mem = plan.members[f.to_u64()].view_of()
+        for mi in 0u64..mem.len() {
+            let t = mem[mi]
+            for k in 0u32..3u32 {
+                let mate = plan.mates[(t * 3u32 + k).to_u64()]
+                if mate == NONE_U32 { continue }
+                let g = plan.of[(mate / 3u32).to_u64()]
+                if plan.facets[g.to_u64()].surface == seed_surf && !done[g.to_u64()] {
+                    if !seen.contains(g) {
+                        let _ = seen.insert(g)
+                        list.push(g)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    list
+}
+
+@deterministic
+priv fn Plan.corners_of(solid: Shape, t: u32, laid: Laid) -> Option<[DVec2; 3]> {
+    let tri = solid.triangles[t.to_u64()]
+    let .Some(a) = laid.at(tri[0u64]) else { return .None }
+    let .Some(b) = laid.at(tri[1u64]) else { return .None }
+    let .Some(c) = laid.at(tri[2u64]) else { return .None }
+    .Some([a, b, c])
+}
+
+@deterministic
+priv fn Plan.fit(plan: Plan, solid: Shape, f: u32, flat: [Corner2], known: [Corner2], cover: Cover) -> Option<Laid> {
+    if known.len() < 2u64 { return .None }
+    let n = known.len().to_f64()
+    let from = DVec2.ZERO
+    let to = DVec2.ZERO
+    for ki in 0u64..known.len() {
+        let kpt = known[ki].point
+        let own_p = DVec2.ZERO
+        for fi in 0u64..flat.len() {
+            if flat[fi].point == kpt {
+                own_p = flat[fi].pos
+                break
+            }
+        }
+        from = from + own_p
+        to = to + known[ki].pos
+    }
+    from = from / n
+    to = to / n
+    let dot_acc = 0.0
+    let cross_acc = 0.0
+    for ki in 0u64..known.len() {
+        let kpt = known[ki].point
+        let own_p = DVec2.ZERO
+        for fi in 0u64..flat.len() {
+            if flat[fi].point == kpt {
+                own_p = flat[fi].pos
+                break
+            }
+        }
+        let a = own_p - from
+        let b = known[ki].pos - to
+        dot_acc += DVec2.dot(a, b)
+        cross_acc += dvec2_perp_dot(a, b)
+    }
+    let .Some(turn) = dvec2_try_normalize(DVec2.new(dot_acc, cross_acc)) else { return .None }
+
+    let corners = Vec.with_capacity<Corner2>(flat.len())
+    for fi in 0u64..flat.len() {
+        let pt = flat[fi].point
+        let p = flat[fi].pos
+        let has_fixed = false
+        let fixed_pos = DVec2.ZERO
+        for ki in 0u64..known.len() {
+            if known[ki].point == pt {
+                has_fixed = true
+                fixed_pos = known[ki].pos
+                break
+            }
+        }
+        let placed_p = if has_fixed { fixed_pos } else { dvec2_rotate(turn, p - from) + to }
+        corners.push(Corner2 { point: pt, pos: placed_p })
+    }
+    let candidate = Laid { corners: move corners, off: 0.0 }
+
+    let mem = plan.members[f.to_u64()].view_of()
+    for mi in 0u64..mem.len() {
+        let t = mem[mi]
+        let .Some(placed) = Plan.corners_of(solid, t, candidate) else { return .None }
+        let tri = solid.triangles[t.to_u64()]
+        let plain: [DVec2; 3] = [DVec2.ZERO, DVec2.ZERO, DVec2.ZERO]
+        for k in 0u64..3u64 {
+            let pt = tri[k]
+            for fi in 0u64..flat.len() {
+                if flat[fi].point == pt {
+                    plain[k] = flat[fi].pos
+                    break
+                }
+            }
+        }
+        if !gentle(plain, placed) || cover.hits(placed) {
+            return .None
+        }
+    }
+    .Some(move candidate)
+}
+
+@deterministic
+priv fn Plan.unfold(
+    plan: Plan,
+    solid: Shape,
+    f: u32,
+    via: u32,
+    laid: std.BTreeMap<u32, Laid>,
+    cover: Cover,
+) -> Option<Laid> {
+    let flat = plan.flat(solid, f)
+    let known = Vec.new<Corner2>()
+    let mem = plan.members[f.to_u64()].view_of()
+    for mi in 0u64..mem.len() {
+        let t = mem[mi]
+        for k in 0u32..3u32 {
+            let h = t * 3u32 + k
+            let mate = plan.mates[h.to_u64()]
+            if mate == NONE_U32 { continue }
+            let g = plan.of[(mate / 3u32).to_u64()]
+            if laid.get_view(g) is .Some(other) {
+                let e = Plan.ends(solid, h)
+                for ei in 0u64..2u64 {
+                    if other.at(e[ei]) is .Some(p) {
+                        known.push(Corner2 { point: e[ei], pos: p })
+                    }
+                }
+            }
+        }
+    }
+    known.sort_by(|a: Corner2, b: Corner2| -> Ordering { u32_cmp(a.point, b.point) })
+    let size = std.f64.sqrt(plan.facets[f.to_u64()].area)
+    let torn: bool = for i in 1u64..known.len() {
+        if known[i - 1u64].point == known[i].point
+            && dvec2_distance(known[i - 1u64].pos, known[i].pos) > size * 0.5
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    let dedup = Vec.with_capacity<Corner2>(known.len())
+    for i in 0u64..known.len() {
+        if dedup.is_empty() || dedup[dedup.len() - 1u64].point != known[i].point {
+            dedup.push(known[i])
+        }
+    }
+    if !torn {
+        if plan.fit(solid, f, flat.view_of(), dedup.view_of(), cover) is .Some(new_laid) {
+            return .Some(move new_laid)
+        }
+    }
+    let from_f = plan.of[(plan.mates[via.to_u64()] / 3u32).to_u64()]
+    let .Some(from_laid) = laid.get_view(from_f) else { return .None }
+    let via_ends = Plan.ends(solid, via)
+    let edge = Vec.with_capacity<Corner2>(2u64)
+    for ei in 0u64..2u64 {
+        if from_laid.at(via_ends[ei]) is .Some(p) {
+            edge.push(Corner2 { point: via_ends[ei], pos: p })
+        }
+    }
+    let .Some(alone) = plan.fit(solid, f, flat.view_of(), edge.view_of(), cover) else { return .None }
+    // A tear must be a real seam, not a crack between close neighbours.
+    let gap = 0.0
+    for i in 0u64..dedup.len() {
+        if alone.at(dedup[i].point) is .Some(p) {
+            gap = f64_max(gap, dvec2_distance(p, dedup[i].pos))
+        }
+    }
+    if gap > size * 1.5 {
+        .Some(move alone)
+    } else {
+        .None
+    }
+}
+
+@deterministic
+priv fn Plan.reach(
+    plan: Plan,
+    solid: Shape,
+    f: u32,
+    middle: DVec2,
+    start_kind: SurfaceKind,
+    done: [bool],
+    mut heap: std.BinaryHeap<GrowNext>,
+) {
+    let mem = plan.members[f.to_u64()].view_of()
+    let mid_len = DVec2.length(middle)
+    for mi in 0u64..mem.len() {
+        let t = mem[mi]
+        for k in 0u32..3u32 {
+            let h = t * 3u32 + k
+            let mate = plan.mates[h.to_u64()]
+            if mate == NONE_U32 { continue }
+            let g = plan.of[(mate / 3u32).to_u64()]
+            if g == f || done[g.to_u64()] || !plan.joins(solid, f, g, start_kind) {
+                continue
+            }
+            let st = dvec3_distance(plan.facets[f.to_u64()].center, plan.facets[g.to_u64()].center)
+            heap.push(GrowNext { cost: mid_len + st, facet: g, via: mate })
+        }
+    }
+}
+
+@deterministic
+priv fn Plan.finish_chart(plan: Plan, solid: Shape, order: [u32], laid: std.BTreeMap<u32, Laid>) -> Chart {
+    let out = Chart.empty()
+    for oi in 0u64..order.len() {
+        let f = order[oi]
+        let .Some(lf) = laid.get_view(f) else { continue }
+        let mem = plan.members[f.to_u64()].view_of()
+        for mi in 0u64..mem.len() {
+            let t = mem[mi]
+            let .Some(uv) = Plan.corners_of(solid, t, lf) else { continue }
+            for k in 0u64..3u64 {
+                let h = t * 3u32 + k.to_u32()
+                let mate = plan.mates[h.to_u64()]
+                let shared = false
+                if mate != NONE_U32 {
+                    let g = plan.of[(mate / 3u32).to_u64()]
+                    if g == f {
+                        shared = true
+                    } else if laid.get_view(g) is .Some(lg) {
+                        let e = Plan.ends(solid, h)
+                        if lg.at(e[0u64]) is .Some(pa) {
+                            if lg.at(e[1u64]) is .Some(pb) {
+                                if dvec2_distance(pa, uv[k]) < 1.0e-9
+                                    && dvec2_distance(pb, uv[(k + 1u64) % 3u64]) < 1.0e-9
+                                {
+                                    shared = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if !shared {
+                    out.outline.push([uv[k], uv[(k + 1u64) % 3u64]])
+                }
+            }
+            out.triangles.push(t)
+            out.uv.push(uv)
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn Plan.grow(plan: Plan, solid: Shape, seed: u32, mut done: Vec<bool>, limit: f64) -> (Chart, Vec<u32>) {
+    let start_kind = solid.kinds[plan.facets[seed.to_u64()].surface.to_u64()]
+    let laid = std.BTreeMap.new<u32, Laid>()
+    let order = Vec.new<u32>()
+    let cover = Cover.new()
+    let heap = std.BinaryHeap.new<GrowNext>()
+    let lo = DVec2.ZERO
+    let hi = DVec2.ZERO
+
+    let first = Laid { corners: plan.flat(solid, seed), off: 0.0 }
+    for ci in 0u64..first.corners.len() {
+        let p = first.corners[ci].pos
+        lo = dvec2_min(lo, p)
+        hi = dvec2_max(hi, p)
+    }
+    let seed_mem = plan.members[seed.to_u64()].view_of()
+    for mi in 0u64..seed_mem.len() {
+        if Plan.corners_of(solid, seed_mem[mi], first) is .Some(c) {
+            cover.add(c)
+        }
+    }
+    laid.insert(seed, move first)
+    order.push(seed)
+    done[seed.to_u64()] = true
+    plan.reach(solid, seed, DVec2.ZERO, start_kind, done.view_of(), mut heap)
+
+    while heap.pop() is .Some(nxt) {
+        let facet = nxt.facet
+        let via = nxt.via
+        if done[facet.to_u64()] { continue }
+        let .Some(new_laid) = plan.unfold(solid, facet, via, laid, cover) else { continue }
+        if start_kind != SurfaceKind.Bevel && plan.bevel(solid, facet) {
+            let from_f = plan.of[(plan.mates[via.to_u64()] / 3u32).to_u64()]
+            let from_off = match laid.get_view(from_f) {
+                .Some(fl) => fl.off
+                .None => 0.0
+            }
+            new_laid.off = from_off + plan.step(solid, via)
+            if new_laid.off > plan.across[facet.to_u64()] * 1.05 + 1.0e-9 {
+                continue
+            }
+        }
+        let sum_c = DVec2.ZERO
+        let a = lo
+        let b = hi
+        for ci in 0u64..new_laid.corners.len() {
+            let p = new_laid.corners[ci].pos
+            sum_c = sum_c + p
+            a = dvec2_min(a, p)
+            b = dvec2_max(b, p)
+        }
+        let middle = sum_c / new_laid.corners.len().to_f64()
+        let new_span = dvec2_max_element(b - a)
+        let old_span = dvec2_max_element(hi - lo)
+        if new_span > limit && new_span > old_span + 1.0e-9 {
+            continue
+        }
+        lo = a
+        hi = b
+        done[facet.to_u64()] = true
+        let fmem = plan.members[facet.to_u64()].view_of()
+        for mi in 0u64..fmem.len() {
+            if Plan.corners_of(solid, fmem[mi], new_laid) is .Some(c) {
+                cover.add(c)
+            }
+        }
+        laid.insert(facet, move new_laid)
+        order.push(facet)
+        plan.reach(solid, facet, middle, start_kind, done.view_of(), mut heap)
+    }
+    let ch = plan.finish_chart(solid, order.view_of(), laid)
+    (move ch, move order)
+}
+
+/// Cut `solid` into flattened UV charts. `take` says which surfaces get texture.
+/// No curved chart grows longer than `limit` metres.
+@deterministic
+pub fn charts(solid: Shape, take: |u32| -> bool from { take }, limit: f64) -> Vec<Chart> {
+    let mate_list = mates(solid)
+    let (of, facet_list) = facets(solid, mate_list.view_of())
+    let nf = facet_list.len()
+    let members = Vec.with_capacity<Vec<u32>>(nf)
+    for _i in 0u64..nf {
+        members.push(Vec.new<u32>())
+    }
+    for t in 0u64..of.len() {
+        members[of[t].to_u64()].push(t.to_u32())
+    }
+    let plan = Plan {
+        mates: move mate_list
+        of: move of
+        facets: move facet_list
+        members: move members
+        across: Vec.new<f64>()
+    }
+    plan.across = plan.compute_strips(solid)
+
+    let sizes = Vec.filled<f64>(solid.kinds.len(), 0.0)
+    for fi in 0u64..nf {
+        let f = plan.facets[fi]
+        sizes[f.surface.to_u64()] = sizes[f.surface.to_u64()] + f.area
+    }
+    let view = DVec3.normalize(VIEW)
+
+    let seeds = Vec.with_capacity<u32>(nf)
+    let done = Vec.with_capacity<bool>(nf)
+    for fi in 0u64..nf {
+        let taken = take(plan.facets[fi].surface)
+        done.push(!taken)
+        if taken {
+            seeds.push(fi.to_u32())
+        }
+    }
+
+    // Whole surfaces from large to small. Bevels come last.
+    seeds.sort_by(|a: u32, b: u32| -> Ordering {
+        let fa = plan.facets[a.to_u64()]
+        let fb = plan.facets[b.to_u64()]
+        let ka = solid.kinds[fa.surface.to_u64()]
+        let kb = solid.kinds[fb.surface.to_u64()]
+        let ba: u32 = if ka == SurfaceKind.Bevel { 1u32 } else { 0u32 }
+        let bb: u32 = if kb == SurfaceKind.Bevel { 1u32 } else { 0u32 }
+        match u32_cmp(ba, bb) {
+            .Equal => match f64_total_cmp(-sizes[fa.surface.to_u64()], -sizes[fb.surface.to_u64()]) {
+                .Equal => match u32_cmp(fa.surface, fb.surface) {
+                    .Equal => {
+                        let na = if ka == SurfaceKind.Flat { fa.area } else { DVec3.dot(fa.normal, view) }
+                        let nb = if kb == SurfaceKind.Flat { fb.area } else { DVec3.dot(fb.normal, view) }
+                        match f64_total_cmp(-na, -nb) {
+                            .Equal => u32_cmp(a, b)
+                            ord => ord
+                        }
+                    }
+                    ord => ord
+                }
+                ord => ord
+            }
+            ord => ord
+        }
+    })
+
+    let out = Vec.new<Chart>()
+    for si in 0u64..seeds.len() {
+        let seed = seeds[si]
+        if done[seed.to_u64()] { continue }
+        let surface = plan.facets[seed.to_u64()].surface
+        let skind = solid.kinds[surface.to_u64()]
+        if skind == SurfaceKind.Free {
+            let list = plan.island(seed, done.view_of())
+            let triangles = Vec.new<u32>()
+            for li in 0u64..list.len() {
+                let f = list[li]
+                done[f.to_u64()] = true
+                let mem = plan.members[f.to_u64()].view_of()
+                for mi in 0u64..mem.len() {
+                    triangles.push(mem[mi])
+                }
+            }
+            let patch_list = patches(solid, plan.mates.view_of(), triangles.view_of())
+            let np = patch_list.len()
+            let laid_slots = Vec.with_capacity<Vec<Chart>>(np)
+            for _pi in 0u64..np { laid_slots.push(Vec.new<Chart>()) }
+            std.sync.SimPool.par_chunks_mut<Vec<Chart>>(mut laid_slots.slice_mut(0u64, np), 1u64, |pi: u64, mut slot: [Vec<Chart>]| {
+                slot[0u64] = lay(solid, plan.mates.view_of(), patch_list[pi].view_of(), limit)
+            })
+            for pi in 0u64..np {
+                let chs = laid_slots[pi].view_of()
+                for ci in 0u64..chs.len() {
+                    out.push(chs[ci].clone_chart())
+                }
+            }
+            continue
+        }
+
+        let whole = plan.island(seed, done.view_of())
+        let whole_area = 0.0
+        for wi in 0u64..whole.len() {
+            whole_area += plan.facets[whole[wi].to_u64()].area
+        }
+        let (chart, taken) = plan.grow(solid, seed, mut done, limit)
+        let own_area = 0.0
+        for ti in 0u64..taken.len() {
+            let f = taken[ti]
+            if plan.facets[f.to_u64()].surface == surface {
+                own_area += plan.facets[f.to_u64()].area
+            }
+        }
+        if own_area >= whole_area * 0.999 {
+            out.push(move chart)
+            continue
+        }
+        for ti in 0u64..taken.len() { done[taken[ti].to_u64()] = false }
+        let triangles = Vec.new<u32>()
+        for wi in 0u64..whole.len() {
+            let f = whole[wi]
+            done[f.to_u64()] = true
+            let mem = plan.members[f.to_u64()].view_of()
+            for mi in 0u64..mem.len() {
+                triangles.push(mem[mi])
+            }
+        }
+        let laid = lay(solid, plan.mates.view_of(), triangles.view_of(), limit)
+        for ci in 0u64..laid.len() {
+            out.push(laid[ci].clone_chart())
+        }
+    }
+    out
+}

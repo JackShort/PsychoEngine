@@ -1,0 +1,152 @@
+/// Pure-Blood linear-memory session harness uniting `pe-math`, `pe-codec`, `pe-gpu-abi`,
+/// and `test-plugin` for Wasm32 cdylib targets and `web/player.mjs`.
+/// Pure Blood: `caps: []`, zero `unsafe`, zero FFI, zero `@export` (Wasm targets export thin
+/// `@export("pe_*")` trampolines forwarding directly to these functions).
+namespace test_plugin
+
+pub struct WasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: TestOceanState
+    pub render_inst: Option<TestOceanRenderInst>
+    pub tick: u32
+}
+
+/// Runs ALL 21 Phase 0 golden micro-math vectors + 2 `glam_libm_auxiliary` vectors,
+/// writes the 64-byte lowercase hex BLAKE3 digest into `out_hex`, and returns `1` iff every bit
+/// and the aggregate digest `c75b29f3...` match 100%.
+pub fn run_verify_golden_math(mut out_hex: [u8]) -> u32 {
+    let report = pe_math.verify_golden_micro_math()
+    let hex: str = std.enc.hex_32(report.blake3_bytes)
+    let hb: [u8] = hex
+    if out_hex.len() >= hb.len() {
+        let _ = std.slice.copy_bytes(mut out_hex[0u64..hb.len()], hb)
+    }
+    if report.vectors_matched == report.vectors_checked
+        && report.aux_matched == report.aux_checked
+        && report.blake3_matches
+    {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// Computes `pe_codec.digest(src)` (BLAKE3) and writes 64 lowercase hex bytes into `out_hex`.
+pub fn run_codec_blake3_hex(src: [u8], mut out_hex: [u8]) -> u32 {
+    let hex: str = pe_codec.digest(src)
+    let hb: [u8] = hex
+    if out_hex.len() < hb.len() { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..hb.len()], hb)
+    hb.len().to_u32()
+}
+
+pub fn session_open(width: u32, height: u32) -> u64 {
+    std.hot.box_new<WasmSession>(WasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: TestOceanState.new(2.0f32, 0.45f32)
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<WasmSession>(handle)
+}
+
+/// Steps `TestOceanSimPlugin` + `TestOceanRenderPlugin` for one frame, writing the 12-word `FrameHeader`.
+pub fn session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<WasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    let sim_plugin = TestOceanSimPlugin {}
+    let render_plugin = TestOceanRenderPlugin {}
+
+    s.tick += 1u32
+    let tctx = pe_plugin.SimTickCtx {
+        tick: s.tick
+        dt: dt_sec
+        seed: 42u32
+        origin: s.sim.origin
+    }
+    if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+    if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+
+    // Lazily create GPU resources on frame 0
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(render_plugin, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 6.0f32, 12.0f32), sun_dir: fv.sun_dir, sun_strength: 1.0f32,
+        weather: fv.weather, storm: fv.storm, screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: s.sim.origin,
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: s.sim.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<TestOceanRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(render_plugin, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let enc1_ok = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .PreCompute, mut enc, pass_ctx)).is_ok()
+        let enc2_ok = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .Water, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) {
+            let _ = s.device.complete_fence(fence)
+        }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && enc1_ok && enc2_ok) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+/// Encodes all 36 WebGPU opcodes (`1..=36`) into the session command stream for live `player.mjs` verification.
+pub fn session_frame_all36(handle: u64, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<WasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmSession>(handle, move s) }
+
+    let res = try pe_gpu_abi.encode_all_36_opcodes_demo(mut s.device)
+    match res {
+        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Err(_) => 0u32
+    }
+}
+
+pub fn session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmSession>(handle, move s) }
+    let n: u64 = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<WasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WasmSession>(handle, move s) }
+    let n: u64 = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}

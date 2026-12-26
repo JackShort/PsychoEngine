@@ -1,0 +1,54 @@
+// Pure-Venom reference solution for `tasks/hud_score_counter` (`caps: []`, `@deterministic`).
+// Spawns `player` + three sensor orbs (`orb_1`, `orb_2`, `orb_3` at x = 1.5, 3.0, 4.5 m),
+// installs pure-Venom collection gameplay (`score >= 3 => won = true`), and binds portable HUD UI.
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[${v.x},${v.y},${v.z}]")
+}
+
+priv fn push_orb(mut out: std.bytes.Bytes, id: str, pos: Vec3) {
+    out.push_str(",{\"op\":\"create\",\"id\":\"${id}\",\"at\":")
+    push_vec3(mut out, pos)
+    out.push_str(",\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"sphere\",\"size\":[0.5,0.5,0.5],\"color\":\"#ffd24a\"},\"Body\":{\"kind\":\"static\",\"terrain\":false,\"sensor\":true,\"shape\":{\"type\":\"sphere\",\"radius\":0.35}}}}")
+}
+
+priv fn hud_jsx_escaped() -> str {
+    "function view(ui) {\\n  const st = (ui.game && ui.game.state) || {};\\n  const score = st.score || 0;\\n  const won = Boolean(st.won);\\n  return (<screen id=\\\"hud\\\"><panel class=\\\"hud\\\"><text id=\\\"score\\\" class=\\\"score\\\">{\\\"Score: \\\" + score}</text>{won ? <text id=\\\"victory\\\" class=\\\"victory\\\">Victory</text> : null}</panel></screen>);\\n}\\nfunction handle() {}"
+}
+
+priv fn hud_css_escaped() -> str {
+    "screen { padding: 16px; flex-direction: column; gap: 8px; }\\n.hud { flex-direction: column; gap: 8px; }\\n.score { color: #ffffff; font-size: 20px; }\\n.victory { color: #ffe066; font-size: 28px; }"
+}
+
+priv fn gameplay_venom_escaped() -> str {
+    "@deterministic\\npub fn step(state: str, input: str) -> Result<str, str> {\\n    let cs = std.json.Cursor.new(state)\\n    let ci = std.json.Cursor.new(input)\\n    let score = cs.u64_or(\\\"score\\\", 0u64) catch { _ => 0u64 }\\n    let px = ci.f64_or(\\\"playerX\\\", 0.0f64) catch { _ => 0.0f64 }\\n    let mx = ci.f64_or(\\\"moveX\\\", 0.0f64) catch { _ => 0.0f64 }\\n    let dt = ci.f64_or(\\\"dt\\\", 0.0166667f64) catch { _ => 0.0166667f64 }\\n    let nx = px + mx * 6.0f64 * dt\\n    let won = score >= 3u64\\n    .Ok(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"score\\\\\\\":$${score},\\\\\\\"won\\\\\\\":$${won}},\\\\\\\"actors\\\\\\\":{\\\\\\\"player\\\\\\\":{\\\\\\\"translation\\\\\\\":[$${nx},0,0]}}}\\\")\\n}"
+}
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let _ = input
+    let player_start = Vec3.ZERO
+    let orb_step = Vec3.new(1.5f32, 0.0f32, 0.0f32)
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"steps\":[{\"op\":\"scene.patch\",\"requestKey\":\"hud_score_counter/scene\",\"ops\":[")
+    out.push_str("{\"op\":\"terrain.configure\",\"value\":{\"form\":\"void\",\"water\":\"dry\"}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"play\",\"value\":{\"state\":{\"score\":0,\"collected\":[],\"won\":false},\"controls\":{\"move\":true}}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"},")
+    out.push_str("{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"")
+    out.push_str(gameplay_venom_escaped())
+    out.push_str("\"},")
+    out.push_str("{\"op\":\"create\",\"id\":\"player\",\"at\":")
+    push_vec3(mut out, player_start)
+    out.push_str(",\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"sphere\",\"size\":[0.6,0.6,0.6],\"color\":\"#4aa3ff\"},\"Body\":{\"kind\":\"kinematic\",\"terrain\":false,\"shape\":{\"type\":\"sphere\",\"radius\":0.3}}}}")
+    push_orb(mut out, "orb_1", orb_step * 1.0f32)
+    push_orb(mut out, "orb_2", orb_step * 2.0f32)
+    push_orb(mut out, "orb_3", orb_step * 3.0f32)
+    out.push_str("]},{\"op\":\"ui.set\",\"requestKey\":\"hud_score_counter/ui\",\"source\":{\"version\":1,\"jsx\":\"")
+    out.push_str(hud_jsx_escaped())
+    out.push_str("\",\"css\":\"")
+    out.push_str(hud_css_escaped())
+    out.push_str("\"}}]}")
+    .Ok(out.into_str_lossy())
+}

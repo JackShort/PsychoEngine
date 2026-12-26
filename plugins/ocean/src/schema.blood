@@ -1,0 +1,1244 @@
+/// Unified schema for `pe-ocean`: spectral JONSWAP ocean, bounded hydrology
+/// (Ocean/Lake/River/Waterfall/DryDeck), scheduled ripples, and Venom `@component` / `@world_coord`
+/// entity components (`ocean.Hull`, `ocean.Piece`, `ocean.PieceParts`, `ocean.Rock`).
+/// 1:1 port of `plugins/ocean/src/schema.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`).
+namespace pe_ocean
+
+pub const MAX_SAFE_COUNT: u64 = 1000000u64
+pub const HYDRO_GPU_WORDS: u64 = 256u64
+pub const HYDRO_GPU_BYTES: u64 = 4096u64
+pub const DEFAULT_SPRAY_CAPACITY: u32 = 12288u32
+pub const MIN_SPRAY_CAPACITY: u32 = 64u32
+pub const MAX_SPRAY_CAPACITY: u32 = 16777216u32
+
+// Bitmask for `SpectralConfig.sources` (`0..=511`).
+pub const SRC_WHITECAPS: u32   = 1u32 << 0u32
+pub const SRC_SURF: u32        = 1u32 << 1u32
+pub const SRC_HULL_WAKE: u32   = 1u32 << 2u32
+pub const SRC_RIPPLES: u32     = 1u32 << 3u32
+pub const SRC_CREST_SPRAY: u32 = 1u32 << 4u32
+pub const SRC_ROCK_SPRAY: u32  = 1u32 << 5u32
+pub const SRC_BOW_SPRAY: u32   = 1u32 << 6u32
+pub const SRC_STERN_SPRAY: u32 = 1u32 << 7u32
+pub const SRC_BATHYMETRY: u32  = 1u32 << 8u32
+pub const SRC_ALL: u32         = 511u32
+
+/// Error returned by ocean schema validation or authoring commands.
+@derive(Eq, Show)
+pub struct OceanError {
+    pub message: str
+}
+
+pub fn ocean_err(message: str) -> OceanError {
+    OceanError { message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Venom v1 `@component` & `@world_coord` Metadata Anchors
+// ---------------------------------------------------------------------------
+
+/// Compiler-checked floating-origin coordinate anchor for streamed ocean frames.
+/// `@world_coord` generates `std.WorldCoord.shift_frame` shifting every `std.WorldPos` field
+/// and statically refusing any unshifted nested world coordinate.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct OceanWorldAnchor {
+    pub frame: std.WorldPos
+    pub bodies_frame: std.WorldPos
+    pub dry_frame: std.WorldPos
+    pub coast: std.WorldPos
+    pub shore_middles: Vec<std.WorldPos>
+}
+
+pub fn OceanWorldAnchor.zero() -> OceanWorldAnchor {
+    OceanWorldAnchor {
+        frame: std.WorldPos.zero()
+        bodies_frame: std.WorldPos.zero()
+        dry_frame: std.WorldPos.zero()
+        coast: std.WorldPos.zero()
+        shore_middles: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Canonical `@component` metadata anchor for `ocean.Hull`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct OceanHullMeta {
+    pub bow_minus_z: bool
+    pub density: f32
+    pub drag_x: f32
+    pub drag_y: f32
+    pub drag_z: f32
+    pub lift_heave: f32
+    pub lift_sway: f32
+    pub damping: f32
+    pub friction: f32
+    pub spin: f32
+    pub ballast: f32
+    pub wake: f32
+}
+
+/// Canonical `@component` metadata anchor for `ocean.Piece`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct OceanPieceMeta {
+    pub model: u32
+    pub volume_m3: f32
+    pub density: f32
+    pub drag_x: f32
+    pub drag_y: f32
+    pub drag_z: f32
+    pub damping: f32
+    pub spin: f32
+    pub friction: f32
+}
+
+/// Canonical `@component` metadata anchor for `ocean.PieceParts`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct OceanPiecePartsMeta {
+    pub count: u32
+}
+
+/// Canonical `@component` & `@world_coord` metadata anchor for `ocean.Rock`.
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct OceanRockMeta {
+    pub position: std.WorldPos
+    pub radius: f32
+    pub top: f32
+}
+
+// ---------------------------------------------------------------------------
+// Spectral Configuration
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SpectralConfig {
+    pub level: f32
+    pub wind: [f32; 2]
+    pub fetch: f32
+    pub current: [f32; 2]
+    pub swell_a: [f32; 4]
+    pub swell_b: [f32; 4]
+    pub seed: u32
+    pub sources: u32
+    pub weather: f32
+    pub foam_life: f32
+    pub density: f32
+    pub spray_capacity: u32
+}
+
+pub fn SpectralConfig.default() -> SpectralConfig {
+    SpectralConfig {
+        level: 0.0f32
+        wind: [-10.0f32, 0.0f32]
+        fetch: 90000.0f32
+        current: [0.0f32, 0.0f32]
+        swell_a: [-1.0f32, 0.2f32, 0.75f32, 38.0f32]
+        swell_b: [-0.4f32, -1.0f32, 0.2f32, 16.0f32]
+        seed: 0u32
+        sources: SRC_ALL
+        weather: 0.25f32
+        foam_life: 1.0f32
+        density: 1025.0f32
+        spray_capacity: DEFAULT_SPRAY_CAPACITY
+    }
+}
+
+@deterministic
+pub fn SpectralConfig.validate(s: SpectralConfig) fails { OceanError } {
+    if !std.f32.is_finite(s.level) || s.level < -9000.0f32 || s.level > 9000.0f32 {
+        fail ocean_err("ocean.spectral.level must be within [-9000, 9000] m")
+    }
+    for i in 0u64..2u64 {
+        let w = s.wind[i]
+        if !std.f32.is_finite(w) || w < -50.0f32 || w > 50.0f32 {
+            fail ocean_err("ocean.spectral.wind components must be within [-50, 50] m/s")
+        }
+        let c = s.current[i]
+        if !std.f32.is_finite(c) || c < -80.0f32 || c > 80.0f32 {
+            fail ocean_err("ocean.spectral.current components must be within [-80, 80] m/s")
+        }
+    }
+    if !std.f32.is_finite(s.fetch) || s.fetch < 1.0f32 || s.fetch > 10000000.0f32 {
+        fail ocean_err("ocean.spectral.fetch must be within [1, 10000000] m")
+    }
+    for i in 0u64..4u64 {
+        let a = s.swell_a[i]
+        let b = s.swell_b[i]
+        if !std.f32.is_finite(a) || a < -192.0f32 || a > 192.0f32 {
+            fail ocean_err("ocean.spectral.swellA components must be finite within [-192, 192]")
+        }
+        if !std.f32.is_finite(b) || b < -192.0f32 || b > 192.0f32 {
+            fail ocean_err("ocean.spectral.swellB components must be finite within [-192, 192]")
+        }
+    }
+    if s.seed > 16777215u32 {
+        fail ocean_err("ocean.spectral.seed must be within [0, 16777215]")
+    }
+    if s.sources > SRC_ALL {
+        fail ocean_err("ocean.spectral.sources must be within [0, 511]")
+    }
+    if !std.f32.is_finite(s.weather) || s.weather < 0.0f32 || s.weather > 1.0f32 {
+        fail ocean_err("ocean.spectral.weather must be within [0, 1]")
+    }
+    if !std.f32.is_finite(s.foam_life) || s.foam_life < 0.05f32 || s.foam_life > 10.0f32 {
+        fail ocean_err("ocean.spectral.foamLife must be within [0.05, 10]")
+    }
+    if !std.f32.is_finite(s.density) || s.density < 1.0f32 || s.density > 2000.0f32 {
+        fail ocean_err("ocean.spectral.density must be within [1, 2000] kg/m^3")
+    }
+    if s.spray_capacity < MIN_SPRAY_CAPACITY || s.spray_capacity > MAX_SPRAY_CAPACITY {
+        fail ocean_err("ocean.spectral.sprayCapacity out of valid range")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Hydrology Types (`Ocean`, `Lake`, `River`, `Waterfall`, `DryDeck`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum WaterKind {
+    Ocean
+    Lake
+    River
+    Waterfall
+}
+
+@inline
+pub fn WaterKind.code(k: WaterKind) -> u8 {
+    match k {
+        .Ocean => 1u8
+        .Lake => 2u8
+        .River => 3u8
+        .Waterfall => 4u8
+    }
+}
+
+pub fn WaterKind.name(k: WaterKind) -> str {
+    match k {
+        .Ocean => "ocean"
+        .Lake => "lake"
+        .River => "river"
+        .Waterfall => "waterfall"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HarmonicWave {
+    pub amplitude: f32
+    pub direction: [f32; 2]
+    pub wavelength: f32
+    pub speed: Option<f32>
+    pub phase: f32
+}
+
+@derive(Eq)
+pub enum WaterShape {
+    Ocean { height: Option<f32> }
+    Lake { height: Option<f32>, center: [f32; 2], radius: [f32; 2], yaw: f32 }
+    River { points: Vec<[f32; 3]>, width: f32, speed: f32 }
+    Waterfall { edge: [[f32; 2]; 2], top: f32, bottom: f32, thickness: f32, speed: f32 }
+}
+
+@derive(Eq)
+pub struct WaterBody {
+    pub id: str
+    pub flow: [f32; 2]
+    pub density: f32
+    pub drag: f32
+    pub shore_foam: f32
+    pub waves: Vec<HarmonicWave>
+    pub shape: WaterShape
+}
+
+pub fn WaterBody.kind(b: WaterBody) -> WaterKind {
+    match b.shape {
+        .Ocean { .. } => .Ocean
+        .Lake { .. } => .Lake
+        .River { .. } => .River
+        .Waterfall { .. } => .Waterfall
+    }
+}
+
+@derive(Eq, Show)
+pub struct DryDeck {
+    pub center: [f32; 3]
+    pub size: [f32; 3]
+    pub yaw: f32
+    pub follow: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScheduledRipple {
+    pub tick: u32
+    pub point: [f32; 2]
+    pub amplitude: f32
+    pub radius: f32
+}
+
+@derive(Eq)
+pub struct OceanConfig {
+    pub spectral: Option<SpectralConfig>
+    pub bodies: Vec<WaterBody>
+    pub dry: Vec<DryDeck>
+    pub ripples: Vec<ScheduledRipple>
+}
+
+pub fn OceanConfig.default() -> OceanConfig {
+    OceanConfig {
+        spectral: .None
+        bodies: Vec.new<WaterBody>()
+        dry: Vec.new<DryDeck>()
+        ripples: Vec.new<ScheduledRipple>()
+    }
+}
+
+@deterministic
+@inline
+pub fn valid_xy(v: [f32; 2]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.abs(v[0u64]) <= 100000.0f32
+        && std.f32.is_finite(v[1u64]) && std.f32.abs(v[1u64]) <= 100000.0f32
+}
+
+@deterministic
+@inline
+pub fn valid_altitude(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.abs(v) <= 100000.0f32
+}
+
+@deterministic
+@inline
+pub fn valid_size(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.01f32 && v <= 100000.0f32
+}
+
+/// Validates a 3D query point within +/-100,000 m (matches `hydrology::validate_point`).
+@deterministic
+pub fn validate_point(p: [f32; 3]) fails { OceanError } {
+    for i in 0u64..3u64 {
+        let v = p[i]
+        if !std.f32.is_finite(v) || std.f32.abs(v) > 100000.0f32 {
+            fail ocean_err("water query point must be finite within [-100000, 100000] m")
+        }
+    }
+}
+
+priv fn validate_harmonic_wave(w: HarmonicWave) fails { OceanError } {
+    if !std.f32.is_finite(w.amplitude) || w.amplitude <= 0.0f32 || w.amplitude > 20.0f32 {
+        fail ocean_err("harmonic wave amplitude must be within (0, 20] m")
+    }
+    if !std.f32.is_finite(w.wavelength) || w.wavelength < 0.2f32 || w.wavelength > 5000.0f32 {
+        fail ocean_err("harmonic wave wavelength must be within [0.2, 5000] m")
+    }
+    let dl = std.f32.sqrt(w.direction[0u64] * w.direction[0u64] + w.direction[1u64] * w.direction[1u64])
+    if !std.f32.is_finite(dl) || dl < 1.0e-5f32 {
+        fail ocean_err("harmonic wave direction must be non-zero")
+    }
+    // Steepness safety limit matching schema.rs: k * A <= 0.75 (i.e. A / wavelength <= 0.75 / TAU)
+    let steep = w.amplitude * 6.283185307179586f32 / w.wavelength
+    if steep > 0.75f32 {
+        fail ocean_err("harmonic wave steepness exceeds 0.75")
+    }
+    if w.speed is .Some(sp) {
+        if !std.f32.is_finite(sp) || sp < 0.0f32 || sp > 100.0f32 {
+            fail ocean_err("harmonic wave speed must be within [0, 100] m/s")
+        }
+    }
+    if !std.f32.is_finite(w.phase) {
+        fail ocean_err("harmonic wave phase must be finite")
+    }
+}
+
+pub fn OceanConfig.validate_bodies_and_dry(c: OceanConfig) fails { OceanError } {
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.bodies.len() {
+        let b = c.bodies[i]
+        if !pe_plugin.valid_id(b.id) {
+            fail ocean_err("water body has invalid id")
+        }
+        if seen.contains(b.id) {
+            fail ocean_err("duplicate water body id")
+        }
+        let _ = seen.insert(b.id.clone(), true)
+        if !std.f32.is_finite(b.density) || b.density <= 0.0f32 || b.density > 20.0f32 {
+            fail ocean_err("water body density out of range")
+        }
+        if !std.f32.is_finite(b.drag) || b.drag < 0.0f32 || b.drag > 100.0f32 {
+            fail ocean_err("water body drag out of range")
+        }
+        if !std.f32.is_finite(b.shore_foam) || b.shore_foam < 0.0f32 || b.shore_foam > 1.0f32 {
+            fail ocean_err("water body shoreFoam must be within [0, 1]")
+        }
+        for k in 0u64..2u64 {
+            if !std.f32.is_finite(b.flow[k]) || std.f32.abs(b.flow[k]) > 100.0f32 {
+                fail ocean_err("water body flow out of range")
+            }
+        }
+        for wi in 0u64..b.waves.len() {
+            validate_harmonic_wave(b.waves[wi])?
+        }
+        match b.shape {
+            .Ocean { height } => {
+                if height is .Some(h) {
+                    if !valid_altitude(h) { fail ocean_err("ocean height out of range") }
+                }
+            }
+            .Lake { height, center, radius, yaw } => {
+                if height is .Some(h) {
+                    if !valid_altitude(h) { fail ocean_err("lake height out of range") }
+                }
+                if !valid_xy(center) || !valid_size(radius[0u64]) || !valid_size(radius[1u64]) || !std.f32.is_finite(yaw) {
+                    fail ocean_err("invalid lake geometry")
+                }
+            }
+            .River { points, width, speed } => {
+                if points.len() < 2u64 || !valid_size(width) || !std.f32.is_finite(speed) || speed < 0.0f32 || speed > 100.0f32 {
+                    fail ocean_err("invalid river geometry")
+                }
+                for pi in 0u64..points.len() {
+                    let pt = points[pi]
+                    if !valid_xy([pt[0u64], pt[2u64]]) || !valid_altitude(pt[1u64]) {
+                        fail ocean_err("river point out of range")
+                    }
+                    if pi > 0u64 {
+                        let prev = points[pi - 1u64]
+                        let dx = pt[0u64] - prev[0u64]
+                        let dz = pt[2u64] - prev[2u64]
+                        if dx * dx + dz * dz < 1.0e-4f32 {
+                            fail ocean_err("river segment must have non-zero horizontal length")
+                        }
+                    }
+                }
+            }
+            .Waterfall { edge, top, bottom, thickness, speed } => {
+                if !valid_xy(edge[0u64]) || !valid_xy(edge[1u64]) || !valid_altitude(top) || !valid_altitude(bottom) {
+                    fail ocean_err("waterfall coordinates out of range")
+                }
+                if top <= bottom + 0.05f32 {
+                    fail ocean_err("waterfall top must be strictly above bottom")
+                }
+                let dx = edge[1u64][0u64] - edge[0u64][0u64]
+                let dz = edge[1u64][1u64] - edge[0u64][1u64]
+                if dx * dx + dz * dz < 1.0e-4f32 {
+                    fail ocean_err("waterfall edge must have non-zero width")
+                }
+                if !valid_size(thickness) || !std.f32.is_finite(speed) || speed <= 0.0f32 || speed > 100.0f32 {
+                    fail ocean_err("invalid waterfall thickness or speed")
+                }
+            }
+        }
+    }
+    for i in 0u64..c.dry.len() {
+        let d = c.dry[i]
+        if !valid_xy([d.center[0u64], d.center[2u64]]) || !valid_altitude(d.center[1u64]) {
+            fail ocean_err("dry deck center out of range")
+        }
+        if !valid_size(d.size[0u64]) || !valid_size(d.size[1u64]) || !valid_size(d.size[2u64]) || !std.f32.is_finite(d.yaw) {
+            fail ocean_err("dry deck size or yaw invalid")
+        }
+    }
+}
+
+pub fn OceanConfig.validate_ripples(c: OceanConfig) fails { OceanError } {
+    for i in 0u64..c.ripples.len() {
+        let r = c.ripples[i]
+        if i > 0u64 && r.tick < c.ripples[i - 1u64].tick {
+            fail ocean_err("scheduled ripples must be sorted by non-decreasing tick")
+        }
+        if !valid_xy(r.point) || !std.f32.is_finite(r.amplitude) || std.f32.abs(r.amplitude) > 20.0f32 {
+            fail ocean_err("scheduled ripple point or amplitude invalid")
+        }
+        if !std.f32.is_finite(r.radius) || r.radius < 0.05f32 || r.radius > 100.0f32 {
+            fail ocean_err("scheduled ripple radius out of [0.05, 100]")
+        }
+    }
+}
+
+pub fn OceanConfig.validate(c: OceanConfig) fails { OceanError } {
+    if c.spectral is .Some(sp) {
+        sp.validate()?
+    }
+    if c.bodies.len() > MAX_SAFE_COUNT || c.dry.len() > MAX_SAFE_COUNT {
+        fail ocean_err("hydrology exceeds safe count budget")
+    }
+    if c.spectral is .None && c.bodies.is_empty() && !c.dry.is_empty() {
+        fail ocean_err("hydrology requires at least 1 water body or spectral ocean alongside dry boxes")
+    }
+    c.validate_bodies_and_dry()?
+    c.validate_ripples()?
+}
+
+pub fn OceanConfig.validate_non_empty(c: OceanConfig) fails { OceanError } {
+    if c.spectral is .None && c.bodies.is_empty() {
+        fail ocean_err("ocean config requires spectral settings or at least 1 water body")
+    }
+    c.validate()?
+}
+
+// ---------------------------------------------------------------------------
+// Entity Components & Live Diagnostics
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct HullComponent {
+    pub bow_minus_z: bool
+    pub columns: [[f32; 4]; 12]
+    pub heights: [f32; 12]
+    pub density: f32
+    pub drag: [f32; 3]
+    pub lift: [f32; 2]
+    pub damping: f32
+    pub friction: f32
+    pub spin: f32
+    pub ballast: f32
+    pub wake: f32
+}
+
+pub fn HullComponent.default() -> HullComponent {
+    HullComponent {
+        bow_minus_z: false
+        columns: [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 12]
+        heights: [0.0f32; 12]
+        density: 1025.0f32
+        drag: [0.13f32, 1.10f32, 1.05f32]
+        lift: [0.18f32, 0.52f32]
+        damping: 0.60f32
+        friction: 0.04f32
+        spin: 0.24f32
+        ballast: -1.0f32
+        wake: 1.0f32
+    }
+}
+
+pub fn HullComponent.validate(h: HullComponent) fails { OceanError } {
+    for i in 0u64..12u64 {
+        for j in 0u64..4u64 {
+            let v = h.columns[i][j]
+            if !std.f32.is_finite(v) || v < -1000.0f32 || v > 1000.0f32 {
+                fail ocean_err("ocean.Hull.columns out of [-1000, 1000]")
+            }
+        }
+        let ht = h.heights[i]
+        if !std.f32.is_finite(ht) || ht < 0.0f32 || ht > 1000.0f32 {
+            fail ocean_err("ocean.Hull.heights out of [0, 1000]")
+        }
+    }
+    if !std.f32.is_finite(h.density) || h.density < 1.0f32 || h.density > 2000.0f32
+        || !std.f32.is_finite(h.damping) || h.damping < 0.0f32 || h.damping > 3.0f32
+        || !std.f32.is_finite(h.friction) || h.friction < 0.0f32 || h.friction > 8.0f32
+        || !std.f32.is_finite(h.spin) || h.spin < 0.0f32 || h.spin > 8.0f32
+        || !std.f32.is_finite(h.ballast) || h.ballast < -1.0f32 || h.ballast > 1000.0f32
+        || !std.f32.is_finite(h.wake) || h.wake < 0.0f32 || h.wake > 8.0f32
+    {
+        fail ocean_err("ocean.Hull parameter out of valid range")
+    }
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(h.drag[i]) || h.drag[i] < 0.0f32 || h.drag[i] > 8.0f32 {
+            fail ocean_err("ocean.Hull.drag out of [0, 8]")
+        }
+    }
+    for i in 0u64..2u64 {
+        if !std.f32.is_finite(h.lift[i]) || h.lift[i] < 0.0f32 || h.lift[i] > 4.0f32 {
+            fail ocean_err("ocean.Hull.lift out of [0, 4]")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HullDiagnostics {
+    pub geometry: u32
+    pub capacity: f32
+    pub section_area: f32
+    pub displacement: f32
+    pub center: [f32; 3]
+    pub immersion: f32
+    pub load: [f32; 12]
+    pub buoyancy: [f32; 3]
+    pub drag_force: [f32; 3]
+    pub lift_force: [f32; 3]
+    pub moment: [f32; 3]
+    pub contact_frame: [[f32; 3]; 3]
+}
+
+pub fn HullDiagnostics.zero() -> HullDiagnostics {
+    HullDiagnostics {
+        geometry: 0u32
+        capacity: 0.0f32
+        section_area: 0.0f32
+        displacement: 0.0f32
+        center: [0.0f32, 0.0f32, 0.0f32]
+        immersion: 0.0f32
+        load: [0.0f32; 12]
+        buoyancy: [0.0f32, 0.0f32, 0.0f32]
+        drag_force: [0.0f32, 0.0f32, 0.0f32]
+        lift_force: [0.0f32, 0.0f32, 0.0f32]
+        moment: [0.0f32, 0.0f32, 0.0f32]
+        contact_frame: [[0.0f32, 0.0f32, 0.0f32]; 3]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PieceComponent {
+    pub model: u32
+    pub column: [f32; 4]
+    pub half_extents: [f32; 3]
+    pub density: f32
+    pub drag: [f32; 3]
+    pub damping: f32
+    pub spin: f32
+    pub friction: f32
+}
+
+pub fn PieceComponent.default() -> PieceComponent {
+    PieceComponent {
+        model: 0u32
+        column: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        half_extents: [0.0f32, 0.0f32, 0.0f32]
+        density: 1025.0f32
+        drag: [0.85f32, 1.02f32, 0.85f32]
+        damping: 0.45f32
+        spin: 0.45f32
+        friction: 0.08f32
+    }
+}
+
+pub fn PieceComponent.validate(p: PieceComponent) fails { OceanError } {
+    if p.model > 1u32
+        || !std.f32.is_finite(p.column[3u64]) || p.column[3u64] < 0.0f32 || p.column[3u64] > 1.0e9f32
+        || !std.f32.is_finite(p.density) || p.density < 1.0f32 || p.density > 2000.0f32
+        || !std.f32.is_finite(p.damping) || p.damping < 0.0f32 || p.damping > 3.0f32
+        || !std.f32.is_finite(p.spin) || p.spin < 0.0f32 || p.spin > 8.0f32
+        || !std.f32.is_finite(p.friction) || p.friction < 0.0f32 || p.friction > 8.0f32
+    {
+        fail ocean_err("ocean.Piece parameter out of valid range")
+    }
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(p.column[i]) || p.column[i] < -1000.0f32 || p.column[i] > 1000.0f32
+            || !std.f32.is_finite(p.half_extents[i]) || p.half_extents[i] < 0.0f32 || p.half_extents[i] > 1000.0f32
+            || !std.f32.is_finite(p.drag[i]) || p.drag[i] < 0.0f32 || p.drag[i] > 8.0f32
+        {
+            fail ocean_err("ocean.Piece vector parameter out of valid range")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PieceDiagnostics {
+    pub geometry: u32
+    pub displacement: f32
+    pub capacity: f32
+    pub section_area: f32
+    pub center: [f32; 3]
+    pub buoyancy: [f32; 3]
+    pub drag_force: [f32; 3]
+    pub moment: [f32; 3]
+}
+
+pub fn PieceDiagnostics.zero() -> PieceDiagnostics {
+    PieceDiagnostics {
+        geometry: 0u32
+        displacement: 0.0f32
+        capacity: 0.0f32
+        section_area: 0.0f32
+        center: [0.0f32, 0.0f32, 0.0f32]
+        buoyancy: [0.0f32, 0.0f32, 0.0f32]
+        drag_force: [0.0f32, 0.0f32, 0.0f32]
+        moment: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+@derive(Eq)
+pub struct PiecePartsComponent {
+    pub count: u32
+    pub orientations: Vec<[f32; 4]>
+    pub columns: Vec<[f32; 4]>
+    pub half_extents: Vec<[f32; 3]>
+}
+
+pub fn PiecePartsComponent.default() -> PiecePartsComponent {
+    PiecePartsComponent {
+        count: 0u32
+        orientations: Vec.new<[f32; 4]>()
+        columns: Vec.new<[f32; 4]>()
+        half_extents: Vec.new<[f32; 3]>()
+    }
+}
+
+pub fn PiecePartsComponent.validate(pp: PiecePartsComponent) fails { OceanError } {
+    if pp.count.to_u64() > MAX_SAFE_COUNT || pp.orientations.len() > MAX_SAFE_COUNT
+        || pp.columns.len() > MAX_SAFE_COUNT || pp.half_extents.len() > MAX_SAFE_COUNT
+    {
+        fail ocean_err("ocean.PieceParts count exceeds limit")
+    }
+    for i in 0u64..pp.orientations.len() {
+        let q = pp.orientations[i]
+        let l2 = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+        if !std.f32.is_finite(l2) || std.f32.abs(std.f32.sqrt(l2) - 1.0f32) > 0.001f32 {
+            fail ocean_err("ocean.PieceParts.orientations must be unit quaternions")
+        }
+    }
+    for i in 0u64..pp.columns.len() {
+        let c = pp.columns[i]
+        for j in 0u64..3u64 {
+            if !std.f32.is_finite(c[j]) || c[j] < -1000.0f32 || c[j] > 1000.0f32 {
+                fail ocean_err("ocean.PieceParts.columns out of range")
+            }
+        }
+        if !std.f32.is_finite(c[3u64]) || c[3u64] < 0.0f32 || c[3u64] > 1.0e9f32 {
+            fail ocean_err("ocean.PieceParts.columns volume out of range")
+        }
+    }
+    for i in 0u64..pp.half_extents.len() {
+        let e = pp.half_extents[i]
+        for j in 0u64..3u64 {
+            if !std.f32.is_finite(e[j]) || e[j] < 0.0f32 || e[j] > 1000.0f32 {
+                fail ocean_err("ocean.PieceParts.halfExtents out of range")
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RockComponent {
+    pub radius: f32
+    pub top: f32
+}
+
+pub fn RockComponent.default() -> RockComponent {
+    RockComponent { radius: 1.0f32, top: 1.0f32 }
+}
+
+pub fn RockComponent.validate(r: RockComponent) fails { OceanError } {
+    if !std.f32.is_finite(r.radius) || r.radius < 0.05f32 || r.radius > 32.0f32 {
+        fail ocean_err("ocean.Rock.radius must be within [0.05, 32] m")
+    }
+    if !std.f32.is_finite(r.top) || r.top < -100.0f32 || r.top > 100.0f32 {
+        fail ocean_err("ocean.Rock.top must be within [-100, 100] m")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Parsing & Canonical Serialization Helpers for `OceanConfig`
+// ---------------------------------------------------------------------------
+
+pub fn json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let x = std.num.parse_f64(value.text) catch { std.Malformed { .. } => return .None }
+            .Some(x)
+        }
+        _ => .None
+    }
+}
+
+pub fn json_as_f32(v: std.json.Value) -> Option<f32> {
+    match json_as_f64(v) {
+        .Some(x) => .Some(x.to_f32())
+        .None => .None
+    }
+}
+
+pub fn json_as_u32(v: std.json.Value) -> Option<u32> {
+    match json_as_f64(v) {
+        .Some(value) => if value >= 0.0 { .Some(value.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn json_as_f32_2(v: std.json.Value) -> Option<[f32; 2]> {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { return .None }
+            let .Some(a) = json_as_f32(items[0u64]) else { return .None }
+            let .Some(b) = json_as_f32(items[1u64]) else { return .None }
+            .Some([a, b])
+        }
+        _ => .None
+    }
+}
+
+pub fn json_as_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { return .None }
+            let .Some(a) = json_as_f32(items[0u64]) else { return .None }
+            let .Some(b) = json_as_f32(items[1u64]) else { return .None }
+            let .Some(c) = json_as_f32(items[2u64]) else { return .None }
+            .Some([a, b, c])
+        }
+        _ => .None
+    }
+}
+
+pub fn json_as_f32_4(v: std.json.Value) -> Option<[f32; 4]> {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { return .None }
+            let .Some(a) = json_as_f32(items[0u64]) else { return .None }
+            let .Some(b) = json_as_f32(items[1u64]) else { return .None }
+            let .Some(c) = json_as_f32(items[2u64]) else { return .None }
+            let .Some(d) = json_as_f32(items[3u64]) else { return .None }
+            .Some([a, b, c, d])
+        }
+        _ => .None
+    }
+}
+
+pub fn parse_spectral_json(val: std.json.Value) -> SpectralConfig fails { OceanError } {
+    let sp = SpectralConfig.default()
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "level" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid spectral.level") }
+                    sp.level = x
+                } else if k == "wind" {
+                    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid spectral.wind") }
+                    sp.wind = x
+                } else if k == "fetch" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid spectral.fetch") }
+                    sp.fetch = x
+                } else if k == "current" {
+                    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid spectral.current") }
+                    sp.current = x
+                } else if k == "swellA" {
+                    let .Some(x) = json_as_f32_4(v) else { fail ocean_err("invalid spectral.swellA") }
+                    sp.swell_a = x
+                } else if k == "swellB" {
+                    let .Some(x) = json_as_f32_4(v) else { fail ocean_err("invalid spectral.swellB") }
+                    sp.swell_b = x
+                } else if k == "seed" {
+                    let .Some(x) = json_as_u32(v) else { fail ocean_err("invalid spectral.seed") }
+                    sp.seed = x
+                } else if k == "sources" {
+                    let .Some(x) = json_as_u32(v) else { fail ocean_err("invalid spectral.sources") }
+                    sp.sources = x
+                } else if k == "weather" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid spectral.weather") }
+                    sp.weather = x
+                } else if k == "foamLife" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid spectral.foamLife") }
+                    sp.foam_life = x
+                } else if k == "density" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid spectral.density") }
+                    sp.density = x
+                } else if k == "sprayCapacity" {
+                    let .Some(x) = json_as_u32(v) else { fail ocean_err("invalid spectral.sprayCapacity") }
+                    sp.spray_capacity = x
+                } else {
+                    fail ocean_err("unknown field in ocean.spectral: ${k}")
+                }
+            }
+        }
+        _ => fail ocean_err("ocean.spectral must be an object")
+    }
+    sp
+}
+
+priv fn parse_wave_json(val: std.json.Value) -> HarmonicWave fails { OceanError } {
+    let amp: f32 = 0.0f32
+    let dir: [f32; 2] = [0.0f32, 0.0f32]
+    let wl: f32 = 0.0f32
+    let speed: Option<f32> = .None
+    let phase: f32 = 0.0f32
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "amplitude" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid wave.amplitude") }
+                    amp = x
+                } else if k == "direction" {
+                    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid wave.direction") }
+                    dir = x
+                } else if k == "wavelength" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid wave.wavelength") }
+                    wl = x
+                } else if k == "speed" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid wave.speed") }
+                    speed = .Some(x)
+                } else if k == "phase" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid wave.phase") }
+                    phase = x
+                } else {
+                    fail ocean_err("unknown wave field: ${k}")
+                }
+            }
+        }
+        _ => fail ocean_err("wave must be an object")
+    }
+    HarmonicWave { amplitude: amp, direction: dir, wavelength: wl, speed, phase }
+}
+
+priv fn parse_body_json(val: std.json.Value) -> WaterBody fails { OceanError } {
+    let id: str = ""
+    let kind: str = ""
+    let flow: [f32; 2] = [0.0f32, 0.0f32]
+    let density: f32 = 1.0f32
+    let drag: f32 = 2.5f32
+    let shore_foam: f32 = 1.0f32
+    let waves = Vec.new<HarmonicWave>()
+    let height: Option<f32> = .None
+    let center: [f32; 2] = [0.0f32, 0.0f32]
+    let radius: [f32; 2] = [0.0f32, 0.0f32]
+    let yaw: f32 = 0.0f32
+    let points = Vec.new<[f32; 3]>()
+    let width: f32 = 0.0f32
+    let speed: f32 = 1.0f32
+    let has_speed = false
+    let edge: [[f32; 2]; 2] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+    let top: f32 = 0.0f32
+    let bottom: f32 = 0.0f32
+    let thickness: f32 = 0.25f32
+
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "id" {
+                    match v { .Str { value } => { id = value.clone() }, _ => fail ocean_err("invalid body.id") }
+                } else if k == "kind" {
+                    match v { .Str { value } => { kind = value.clone() }, _ => fail ocean_err("invalid body.kind") }
+                } else if k == "flow" {
+                    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid body.flow") }
+                    flow = x
+                } else if k == "density" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid body.density") }
+                    density = x
+                } else if k == "drag" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid body.drag") }
+                    drag = x
+                } else if k == "shoreFoam" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid body.shoreFoam") }
+                    shore_foam = x
+                } else if k == "waves" {
+                    match v {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                waves.push(parse_wave_json(items[j])?)
+                            }
+                        }
+                        _ => fail ocean_err("body.waves must be an array")
+                    }
+                } else if k == "height" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid body.height") }
+                    height = .Some(x)
+                } else if k == "center" {
+                    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid lake.center") }
+                    center = x
+                } else if k == "radius" {
+                    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid lake.radius") }
+                    radius = x
+                } else if k == "yaw" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid lake.yaw") }
+                    yaw = x
+                } else if k == "points" {
+                    match v {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                let .Some(pt) = json_as_f32_3(items[j]) else { fail ocean_err("invalid river point") }
+                                points.push(pt)
+                            }
+                        }
+                        _ => fail ocean_err("river.points must be an array")
+                    }
+                } else if k == "width" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid river.width") }
+                    width = x
+                } else if k == "speed" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid body.speed") }
+                    speed = x
+                    has_speed = true
+                } else if k == "edge" {
+                    match v {
+                        .List { items } => {
+                            if items.len() != 2u64 { fail ocean_err("waterfall.edge must have 2 points") }
+                            let .Some(e0) = json_as_f32_2(items[0u64]) else { fail ocean_err("invalid waterfall.edge[0]") }
+                            let .Some(e1) = json_as_f32_2(items[1u64]) else { fail ocean_err("invalid waterfall.edge[1]") }
+                            edge = [e0, e1]
+                        }
+                        _ => fail ocean_err("invalid waterfall.edge")
+                    }
+                } else if k == "top" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid waterfall.top") }
+                    top = x
+                } else if k == "bottom" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid waterfall.bottom") }
+                    bottom = x
+                } else if k == "thickness" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid waterfall.thickness") }
+                    thickness = x
+                } else {
+                    fail ocean_err("unknown field in water body: ${k}")
+                }
+            }
+        }
+        _ => fail ocean_err("water body must be an object")
+    }
+
+    let shape = if kind == "ocean" {
+        WaterShape.Ocean { height }
+    } else if kind == "lake" {
+        WaterShape.Lake { height, center, radius, yaw }
+    } else if kind == "river" {
+        WaterShape.River { points: move points, width, speed: if has_speed { speed } else { 1.0f32 } }
+    } else if kind == "waterfall" {
+        WaterShape.Waterfall { edge, top, bottom, thickness, speed: if has_speed { speed } else { 4.0f32 } }
+    } else {
+        fail ocean_err("unknown water body kind: ${kind}")
+    }
+    WaterBody { id, flow, density, drag, shore_foam, waves: move waves, shape: move shape }
+}
+
+priv fn parse_dry_json(val: std.json.Value) -> DryDeck fails { OceanError } {
+    let center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let size: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let yaw: f32 = 0.0f32
+    let follow: Option<str> = .None
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "center" {
+                    let .Some(x) = json_as_f32_3(v) else { fail ocean_err("invalid dry.center") }
+                    center = x
+                } else if k == "size" {
+                    let .Some(x) = json_as_f32_3(v) else { fail ocean_err("invalid dry.size") }
+                    size = x
+                } else if k == "yaw" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid dry.yaw") }
+                    yaw = x
+                } else if k == "follow" {
+                    match v {
+                        .Str { value } => { follow = .Some(value.clone()) }
+                        .Null => { follow = .None }
+                        _ => fail ocean_err("invalid dry.follow")
+                    }
+                } else {
+                    fail ocean_err("unknown field in dry deck: ${k}")
+                }
+            }
+        }
+        _ => fail ocean_err("dry deck must be an object")
+    }
+    DryDeck { center, size, yaw, follow }
+}
+
+priv fn parse_ripple_json(val: std.json.Value) -> ScheduledRipple fails { OceanError } {
+    let tick: u32 = 0u32
+    let point: [f32; 2] = [0.0f32, 0.0f32]
+    let amp: f32 = 0.0f32
+    let radius: f32 = 0.0f32
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "tick" {
+                    let .Some(x) = json_as_u32(v) else { fail ocean_err("invalid ripple.tick") }
+                    tick = x
+                } else if k == "point" {
+                    let .Some(x) = json_as_f32_2(v) else { fail ocean_err("invalid ripple.point") }
+                    point = x
+                } else if k == "amplitude" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid ripple.amplitude") }
+                    amp = x
+                } else if k == "radius" {
+                    let .Some(x) = json_as_f32(v) else { fail ocean_err("invalid ripple.radius") }
+                    radius = x
+                } else {
+                    fail ocean_err("unknown field in ripple: ${k}")
+                }
+            }
+        }
+        _ => fail ocean_err("ripple must be an object")
+    }
+    ScheduledRipple { tick, point, amplitude: amp, radius }
+}
+
+/// Parses an `OceanConfig` from JSON text, rejecting unknown fields (`deny_unknown_fields`).
+pub fn OceanConfig.from_json_str(text: str) -> OceanConfig fails { OceanError } {
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail ocean_err("malformed ocean config JSON")
+    }
+    OceanConfig.from_json_value(parsed)?
+}
+
+pub fn OceanConfig.from_json_value(val: std.json.Value) -> OceanConfig fails { OceanError } {
+    let cfg = OceanConfig.default()
+    match val {
+        .Null => return cfg
+        .Bool { value } => {
+            if value { return cfg }
+            fail ocean_err("ocean plugin is explicitly disabled")
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "spectral" {
+                    if !(v is .Null) {
+                        cfg.spectral = .Some(parse_spectral_json(v)?)
+                    }
+                } else if k == "bodies" {
+                    match v {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                cfg.bodies.push(parse_body_json(items[j])?)
+                            }
+                        }
+                        _ => fail ocean_err("ocean.bodies must be an array")
+                    }
+                } else if k == "dry" {
+                    match v {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                cfg.dry.push(parse_dry_json(items[j])?)
+                            }
+                        }
+                        _ => fail ocean_err("ocean.dry must be an array")
+                    }
+                } else if k == "ripples" {
+                    match v {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                cfg.ripples.push(parse_ripple_json(items[j])?)
+                            }
+                        }
+                        _ => fail ocean_err("ocean.ripples must be an array")
+                    }
+                } else {
+                    fail ocean_err("unknown field in ocean config: ${k}")
+                }
+            }
+        }
+        _ => fail ocean_err("invalid ocean plugin config")
+    }
+    cfg
+}
+
+priv fn fmt_f32(v: f32) -> str {
+    pe_codec.fmt_f32_shortest(canon_zero(v))
+}
+
+priv fn fmt_f32_2(v: [f32; 2]) -> str {
+    "[${fmt_f32(v[0u64])},${fmt_f32(v[1u64])}]"
+}
+
+priv fn fmt_f32_3(v: [f32; 3]) -> str {
+    "[${fmt_f32(v[0u64])},${fmt_f32(v[1u64])},${fmt_f32(v[2u64])}]"
+}
+
+priv fn fmt_f32_4(v: [f32; 4]) -> str {
+    "[${fmt_f32(v[0u64])},${fmt_f32(v[1u64])},${fmt_f32(v[2u64])},${fmt_f32(v[3u64])}]"
+}
+
+pub fn SpectralConfig.to_json_str(sp: SpectralConfig) -> str {
+    let cap_part = if sp.spray_capacity == DEFAULT_SPRAY_CAPACITY {
+        ""
+    } else {
+        ",\"sprayCapacity\":${sp.spray_capacity}"
+    }
+    "{\"current\":${fmt_f32_2(sp.current)},\"density\":${fmt_f32(sp.density)},\"fetch\":${fmt_f32(sp.fetch)},\"foamLife\":${fmt_f32(sp.foam_life)},\"level\":${fmt_f32(sp.level)},\"seed\":${sp.seed},\"sources\":${sp.sources}${cap_part},\"swellA\":${fmt_f32_4(sp.swell_a)},\"swellB\":${fmt_f32_4(sp.swell_b)},\"weather\":${fmt_f32(sp.weather)},\"wind\":${fmt_f32_2(sp.wind)}}"
+}
+
+priv fn wave_to_json_str(w: HarmonicWave) -> str {
+    let sp = match w.speed {
+        .Some(v) => ",\"speed\":${fmt_f32(v)}"
+        .None => ""
+    }
+    "{\"amplitude\":${fmt_f32(w.amplitude)},\"direction\":${fmt_f32_2(w.direction)},\"phase\":${fmt_f32(w.phase)}${sp},\"wavelength\":${fmt_f32(w.wavelength)}}"
+}
+
+priv fn body_to_json_str(b: WaterBody) -> str {
+    let waves_s: str = ""
+    if !b.waves.is_empty() {
+        waves_s.push(",\"waves\":[")
+        for i in 0u64..b.waves.len() {
+            if i > 0u64 { waves_s.push(",") }
+            waves_s.push(wave_to_json_str(b.waves[i]))
+        }
+        waves_s.push("]")
+    }
+    let sf_s = if b.shore_foam == 1.0f32 { "" } else { ",\"shoreFoam\":${fmt_f32(b.shore_foam)}" }
+    let shape_s = match b.shape {
+        .Ocean { height } => {
+            let hs = match height { .Some(h) => ",\"height\":${fmt_f32(h)}", .None => "" }
+            "\"kind\":\"ocean\"${hs}"
+        }
+        .Lake { height, center, radius, yaw } => {
+            let hs = match height { .Some(h) => ",\"height\":${fmt_f32(h)}", .None => "" }
+            "\"center\":${fmt_f32_2(center)}${hs},\"kind\":\"lake\",\"radius\":${fmt_f32_2(radius)},\"yaw\":${fmt_f32(yaw)}"
+        }
+        .River { points, width, speed } => {
+            let ps: str = "["
+            for i in 0u64..points.len() {
+                if i > 0u64 { ps.push(",") }
+                ps.push(fmt_f32_3(points[i]))
+            }
+            ps.push("]")
+            "\"kind\":\"river\",\"points\":${ps},\"speed\":${fmt_f32(speed)},\"width\":${fmt_f32(width)}"
+        }
+        .Waterfall { edge, top, bottom, thickness, speed } => {
+            "\"bottom\":${fmt_f32(bottom)},\"edge\":[${fmt_f32_2(edge[0u64])},${fmt_f32_2(edge[1u64])}],\"kind\":\"waterfall\",\"speed\":${fmt_f32(speed)},\"thickness\":${fmt_f32(thickness)},\"top\":${fmt_f32(top)}"
+        }
+    }
+    "{\"density\":${fmt_f32(b.density)},\"drag\":${fmt_f32(b.drag)},\"flow\":${fmt_f32_2(b.flow)},\"id\":\"${b.id}\",${shape_s}${sf_s}${waves_s}}"
+}
+
+priv fn dry_to_json_str(d: DryDeck) -> str {
+    let f_s = match d.follow {
+        .Some(ref_id) => ",\"follow\":\"${ref_id}\""
+        .None => ""
+    }
+    "{\"center\":${fmt_f32_3(d.center)}${f_s},\"size\":${fmt_f32_3(d.size)},\"yaw\":${fmt_f32(d.yaw)}}"
+}
+
+priv fn ripple_to_json_str(r: ScheduledRipple) -> str {
+    "{\"amplitude\":${fmt_f32(r.amplitude)},\"point\":${fmt_f32_2(r.point)},\"radius\":${fmt_f32(r.radius)},\"tick\":${r.tick}}"
+}
+
+/// Canonical deterministic JSON serialization of `OceanConfig` (matches snapshot stability).
+pub fn OceanConfig.to_canonical_json(c: OceanConfig) -> str {
+    let out: str = "{"
+    let first = true
+    if !c.bodies.is_empty() {
+        out.push("\"bodies\":[")
+        for i in 0u64..c.bodies.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(body_to_json_str(c.bodies[i]))
+        }
+        out.push("]")
+        first = false
+    }
+    if !c.dry.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"dry\":[")
+        for i in 0u64..c.dry.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(dry_to_json_str(c.dry[i]))
+        }
+        out.push("]")
+        first = false
+    }
+    if !c.ripples.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"ripples\":[")
+        for i in 0u64..c.ripples.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(ripple_to_json_str(c.ripples[i]))
+        }
+        out.push("]")
+        first = false
+    }
+    if c.spectral is .Some(sp) {
+        if !first { out.push(",") }
+        out.push("\"spectral\":")
+        out.push(sp.to_json_str())
+    }
+    out.push("}")
+    out
+}

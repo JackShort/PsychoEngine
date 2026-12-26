@@ -1,0 +1,1499 @@
+/// GPU Draw List (`@pod` + `@gpu_layout(std430)` + `@derive(abi.C, abi.Wgsl)` matching
+/// `crates/render/src/shaders/{ui,ui-surface}.wgsl`), Skyline image atlas packer,
+/// shelf-based paged glyph atlas (`PAGE=2048`, `KEPT_PAGES=4`, `MAX_PAGES=16`),
+/// Gaussian text-shadow blur, synthetic bold, 9-slice, gradients, curved diegetic strips,
+/// and 2D orthographic plane compositing.
+/// Matches `crates/interface/src/draw.rs` & `draw/pages.rs` (`f51dca77f`).
+namespace interface
+
+pub const ATLAS_EDGE: u32 = 2048u32
+pub const ATLAS_MAX_EDGE: u32 = 4096u32
+pub const NATIVE_MAX_EDGE: u32 = 16384u32
+pub const GLYPH_PAGE: u32 = 2048u32
+pub const GLYPH_KEPT_PAGES: u64 = 4u64
+pub const GLYPH_MAX_PAGES: u64 = 16u64
+pub const DEFAULT_QUAD_CAPACITY: u64 = 16_384u64
+pub const MAX_QUADS: u64 = 262_144u64
+pub const MAX_GLYPH_EDGE: u64 = 4096u64
+
+priv const GLYPH_PATIENCE: u64 = 240u64
+priv const DRAW_KIND_IMAGE: f32 = 1.0f32
+priv const DRAW_KIND_GLYPH: f32 = 4.0f32
+priv const DRAW_KIND_EXACT_GLYPH: f32 = 5.0f32
+priv const SHADOW_SOFT: f32 = 2.5f32
+
+// ---------------------------------------------------------------------------
+// `@pod` + `@gpu_layout(std430|std140)` GPU Draw & Display Uniform Structs
+// Exact byte-for-byte match to `crates/render/src/shaders/ui.wgsl`!
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn ui_f32x4(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a, b, c, d])
+}
+
+@inline
+priv fn ui_f32x4_arr(a: [f32; 4]) -> simd<f32, 4> {
+    std.simd.f32x4.from_array(a)
+}
+
+/// Exact 128-byte `std430` storage record matching `ui.wgsl::Draw` (8 × `vec4f`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct UiDraw {
+    pub rect: simd<f32, 4>
+    pub x: simd<f32, 4>
+    pub y: simd<f32, 4>
+    pub clip: simd<f32, 4>
+    pub sprite: simd<f32, 4>
+    pub fill: simd<f32, 4>
+    pub edge: simd<f32, 4>
+    pub shape: simd<f32, 4>
+}
+
+pub fn UiDraw.from_rows(rows: [[f32; 4]; 8]) -> UiDraw {
+    UiDraw {
+        rect: ui_f32x4_arr(rows[0u64])
+        x: ui_f32x4_arr(rows[1u64])
+        y: ui_f32x4_arr(rows[2u64])
+        clip: ui_f32x4_arr(rows[3u64])
+        sprite: ui_f32x4_arr(rows[4u64])
+        fill: ui_f32x4_arr(rows[5u64])
+        edge: ui_f32x4_arr(rows[6u64])
+        shape: ui_f32x4_arr(rows[7u64])
+    }
+}
+
+pub fn UiDraw.to_rows(d: UiDraw) -> [[f32; 4]; 8] {
+    [
+        std.simd.f32x4.to_array(d.rect),
+        std.simd.f32x4.to_array(d.x),
+        std.simd.f32x4.to_array(d.y),
+        std.simd.f32x4.to_array(d.clip),
+        std.simd.f32x4.to_array(d.sprite),
+        std.simd.f32x4.to_array(d.fill),
+        std.simd.f32x4.to_array(d.edge),
+        std.simd.f32x4.to_array(d.shape),
+    ]
+}
+
+/// Exact 32-byte `std140` uniform buffer matching `ui.wgsl::Display`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct UiDisplayUniform {
+    pub inverse_size_srgb_planar: simd<f32, 4>
+    pub depth_offset_panel_pad: simd<f32, 4>
+}
+
+pub fn UiDisplayUniform.new(
+    logical_size: [f32; 2],
+    srgb_gain: f32,
+    planar: bool,
+    scene_depth_offset: [f32; 2],
+    panel_shift: f32,
+) -> UiDisplayUniform {
+    UiDisplayUniform {
+        inverse_size_srgb_planar: ui_f32x4(
+            1.0f32 / f32_max(logical_size[0u64], 1.0f32),
+            1.0f32 / f32_max(logical_size[1u64], 1.0f32),
+            srgb_gain,
+            if planar { 1.0f32 } else { 0.0f32 },
+        )
+        depth_offset_panel_pad: ui_f32x4(
+            scene_depth_offset[0u64],
+            scene_depth_offset[1u64],
+            panel_shift,
+            0.0f32,
+        )
+    }
+}
+
+/// Packs `quads` + tail `panels` into contiguous `std430` GPU storage bytes with zero `std.Unsafe`.
+pub fn pack_ui_draws_bytes(quads: [UiDraw], panels: [UiDraw]) -> Vec<u8> {
+    let total = (quads.len() + panels.len()) * 128u64
+    let out = Vec.with_capacity<u8>(total)
+    for i in 0u64..quads.len() {
+        let bs = std.pod.to_bytes<UiDraw>(quads[i])
+        push_slice_u8(mut out, bs.view_of())
+    }
+    for i in 0u64..panels.len() {
+        let bs = std.pod.to_bytes<UiDraw>(panels[i])
+        push_slice_u8(mut out, bs.view_of())
+    }
+    out
+}
+
+/// Deterministic BLAKE3 digest of the full GPU draw buffer (`quads` + `panels`).
+pub fn digest_ui_draws(quads: [UiDraw], panels: [UiDraw]) -> str {
+    let bytes = pack_ui_draws_bytes(quads, panels)
+    pe_codec.digest(bytes.view_of())
+}
+
+@derive(Copy, Eq, Show)
+pub enum DrawFilter {
+    All
+    WorldOnly
+    ScreenOnly
+}
+
+// ---------------------------------------------------------------------------
+// Shelf-Based Paged Glyph Allocator (`crates/interface/src/draw/pages.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct GlyphShelf {
+    pub y: u32
+    pub height: u32
+    /// Free slots `[x, width]` from left to right.
+    pub free: Vec<[u32; 2]>
+}
+
+pub fn GlyphShelf.new(y: u32, height: u32) -> GlyphShelf {
+    let free = Vec.with_capacity<[u32; 2]>(4u64)
+    free.push([0u32, GLYPH_PAGE])
+    GlyphShelf { y, height, free: move free }
+}
+
+pub fn GlyphShelf.open(s: GlyphShelf) -> bool {
+    s.free.len() > 0u64 && s.free[0u64][1u64] == GLYPH_PAGE
+}
+
+pub fn GlyphShelf.fits(s: GlyphShelf, w: u32) -> bool {
+    for i in 0u64..s.free.len() {
+        if s.free[i][1u64] >= w { return true }
+    }
+    false
+}
+
+pub fn GlyphShelf.take(mut s: GlyphShelf, w: u32) -> u32 {
+    for i in 0u64..s.free.len() {
+        if s.free[i][1u64] >= w {
+            let x = s.free[i][0u64]
+            let rem = s.free[i][1u64] - w
+            if rem == 0u32 {
+                // Remove slot preserving order
+                let last = s.free.len() - 1u64
+                for j in i..last { s.free[j] = s.free[j + 1u64] }
+                s.free.truncate(last)
+            } else {
+                s.free[i] = [x + w, rem]
+            }
+            return x
+        }
+    }
+    0u32
+}
+
+pub fn GlyphShelf.give(mut s: GlyphShelf, x: u32, w: u32) {
+    let ins: u64 = 0u64
+    while ins < s.free.len() && s.free[ins][0u64] < x { ins += 1u64 }
+    s.free.push([x, w])
+    let j = s.free.len() - 1u64
+    while j > ins {
+        s.free.swap(j - 1u64, j)
+        j -= 1u64
+    }
+    // Coalesce right then left
+    if ins + 1u64 < s.free.len() && s.free[ins][0u64] + s.free[ins][1u64] == s.free[ins + 1u64][0u64] {
+        s.free[ins][1u64] += s.free[ins + 1u64][1u64]
+        let last = s.free.len() - 1u64
+        for k in (ins + 1u64)..last { s.free[k] = s.free[k + 1u64] }
+        s.free.truncate(last)
+    }
+    if ins > 0u64 && s.free[ins - 1u64][0u64] + s.free[ins - 1u64][1u64] == s.free[ins][0u64] {
+        s.free[ins - 1u64][1u64] += s.free[ins][1u64]
+        let last = s.free.len() - 1u64
+        for k in ins..last { s.free[k] = s.free[k + 1u64] }
+        s.free.truncate(last)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlyphSpot {
+    pub page: u64
+    pub origin: [u32; 2]
+}
+
+pub fn GlyphSpot.zero() -> GlyphSpot { GlyphSpot { page: 0u64, origin: [0u32, 0u32] } }
+
+pub struct GlyphPages {
+    pub pages: Vec<Vec<GlyphShelf>>
+}
+
+pub fn GlyphPages.empty() -> GlyphPages {
+    GlyphPages { pages: Vec.new<Vec<GlyphShelf>>() }
+}
+
+pub fn GlyphPages.len(gp: GlyphPages) -> u64 { gp.pages.len() }
+
+pub fn GlyphPages.add(mut gp: GlyphPages) {
+    let sh = Vec.with_capacity<GlyphShelf>(8u64)
+    sh.push(GlyphShelf.new(0u32, GLYPH_PAGE))
+    gp.pages.push(move sh)
+}
+
+pub fn GlyphPages.pop(mut gp: GlyphPages) {
+    if gp.pages.len() > 0u64 { gp.pages.truncate(gp.pages.len() - 1u64) }
+}
+
+pub fn GlyphPages.clear(mut gp: GlyphPages) {
+    gp.pages.clear()
+}
+
+pub fn GlyphPages.place(mut gp: GlyphPages, w: u32, h: u32) -> Option<GlyphSpot> {
+    let step = next_power_of_two_u32(u32_max(h / 8u32, 2u32))
+    let wanted = u32_min(next_multiple_of_u32(h, step), GLYPH_PAGE)
+    let loose = h + h / 4u32 + 2u32
+    let found = false
+    let best_rank: u32 = 999999u32
+    let best_h: u32 = 999999u32
+    let best_p: u64 = 0u64
+    let best_s: u64 = 0u64
+
+    for p in 0u64..gp.pages.len() {
+        for s in 0u64..gp.pages[p].len() {
+            let sh = gp.pages[p][s]
+            let is_open = sh.open()
+            let rank: u32 = if is_open {
+                if sh.height >= wanted { 1u32 } else { continue }
+            } else {
+                if sh.height >= h { if sh.height > loose { 2u32 } else { 0u32 } } else { continue }
+            }
+            let better = !found || rank < best_rank || (rank == best_rank && sh.height < best_h)
+            if better && sh.fits(w) {
+                found = true
+                best_rank = rank
+                best_h = sh.height
+                best_p = p
+                best_s = s
+            }
+        }
+    }
+    if !found { return .None }
+    if best_rank == 1u32 && gp.pages[best_p][best_s].height > wanted {
+        let rest_y = gp.pages[best_p][best_s].y + wanted
+        let rest_h = gp.pages[best_p][best_s].height - wanted
+        gp.pages[best_p][best_s].height = wanted
+        gp.pages[best_p].push(GlyphShelf.new(rest_y, rest_h))
+        let j = gp.pages[best_p].len() - 1u64
+        while j > best_s + 1u64 {
+            gp.pages[best_p].swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+    let y = gp.pages[best_p][best_s].y
+    let x = gp.pages[best_p][best_s].take(w)
+    .Some(GlyphSpot { page: best_p, origin: [x, y] })
+}
+
+pub fn GlyphPages.give(mut gp: GlyphPages, spot: GlyphSpot, w: u32) {
+    let p = spot.page
+    if p >= gp.pages.len() { return }
+    let s: u64 = 0u64
+    while s < gp.pages[p].len() && gp.pages[p][s].y < spot.origin[1u64] { s += 1u64 }
+    if s >= gp.pages[p].len() { return }
+    gp.pages[p][s].give(spot.origin[0u64], w)
+    // Coalesce adjacent open shelves (s+1 into s, then s into s-1)
+    if s + 1u64 < gp.pages[p].len() && gp.pages[p][s].open() && gp.pages[p][s + 1u64].open() {
+        gp.pages[p][s].height += gp.pages[p][s + 1u64].height
+        let last = gp.pages[p].len() - 1u64
+        for k in (s + 1u64)..last { gp.pages[p].swap(k, k + 1u64) }
+        gp.pages[p].truncate(last)
+    }
+    if s > 0u64 && gp.pages[p][s - 1u64].open() && gp.pages[p][s].open() {
+        gp.pages[p][s - 1u64].height += gp.pages[p][s].height
+        let last = gp.pages[p].len() - 1u64
+        for k in s..last { gp.pages[p].swap(k, k + 1u64) }
+        gp.pages[p].truncate(last)
+    }
+}
+
+pub fn GlyphPages.largest(gp: GlyphPages) -> [u32; 2] {
+    let best: [u32; 2] = [0u32, 0u32]
+    let best_area: u64 = 0u64
+    for p in 0u64..gp.pages.len() {
+        for s in 0u64..gp.pages[p].len() {
+            let h = gp.pages[p][s].height
+            for fi in 0u64..gp.pages[p][s].free.len() {
+                let w = gp.pages[p][s].free[fi][1u64]
+                let area = w.to_u64() * h.to_u64()
+                if area > best_area {
+                    best_area = area
+                    best = [w, h]
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn GlyphPages.check_used_texels(gp: GlyphPages) -> u32 {
+    let used: u32 = 0u32
+    for p in 0u64..gp.pages.len() {
+        for s in 0u64..gp.pages[p].len() {
+            let free_w: u32 = 0u32
+            for fi in 0u64..gp.pages[p][s].free.len() {
+                free_w += gp.pages[p][s].free[fi][1u64]
+            }
+            used += gp.pages[p][s].height * (GLYPH_PAGE - free_w)
+        }
+    }
+    used
+}
+
+/// Texture upload patch (4 B/texel for images when `page` is `.None`, 1 B/texel for glyph pages).
+pub struct Patch {
+    pub page: Option<u64>
+    pub origin: [u32; 2]
+    pub size: [u32; 2]
+    pub pixels: Vec<u8>
+}
+
+priv fn patch_lt(a: Patch, b: Patch) -> bool {
+    let pa = match a.page { .Some(v) => v + 1u64, .None => 0u64 }
+    let pb = match b.page { .Some(v) => v + 1u64, .None => 0u64 }
+    if pa != pb { return pa < pb }
+    if a.origin[1u64] != b.origin[1u64] { return a.origin[1u64] < b.origin[1u64] }
+    a.origin[0u64] < b.origin[0u64]
+}
+
+priv fn flush_patch_run(mut patches: Vec<Patch>, mut run: Vec<Patch>) {
+    if run.len() == 0u64 { return }
+    if run.len() == 1u64 {
+        let single = run.pop() catch { NotFound => return }
+        patches.push(move single)
+        return
+    }
+    let page = run[0u64].page
+    let origin = run[0u64].origin
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    for i in 0u64..run.len() {
+        width += run[i].size[0u64]
+        height = u32_max(height, run[i].size[1u64])
+    }
+    let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64(), 0u8)
+    let w64 = width.to_u64()
+    for i in 0u64..run.len() {
+        let left = (run[i].origin[0u64] - origin[0u64]).to_u64()
+        let pw = run[i].size[0u64].to_u64()
+        let ph = run[i].size[1u64].to_u64()
+        for row in 0u64..ph {
+            for col in 0u64..pw {
+                pixels[row * w64 + left + col] = run[i].pixels[row * pw + col]
+            }
+        }
+    }
+    run.clear()
+    patches.push(Patch { page, origin, size: [width, height], pixels: move pixels })
+}
+
+/// Coalesces horizontally adjacent glyph upload patches on the same shelf (`pages::join`).
+pub fn join_patches(mut patches: Vec<Patch>, from: u64) {
+    if from >= patches.len() { return }
+    let tail = Vec.with_capacity<Patch>(patches.len() - from)
+    while patches.len() > from {
+        let p = patches.pop() catch { NotFound => break }
+        tail.push(move p)
+    }
+    // Sort tail by (page, y, x)
+    let n = tail.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && patch_lt(tail[j], tail[j - 1u64]) {
+            tail.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let run = Vec.new<Patch>()
+    // Pop from end by reversing first so we process in sorted order without cloning
+    let lo: u64 = 0u64
+    let hi: u64 = if n > 0u64 { n - 1u64 } else { 0u64 }
+    while lo < hi { tail.swap(lo, hi); lo += 1u64; hi -= 1u64 }
+    while tail.len() > 0u64 {
+        let patch = tail.pop() catch { NotFound => break }
+        let contiguous = if run.len() > 0u64 {
+            let last = run[run.len() - 1u64]
+            last.page == patch.page
+                && last.origin[1u64] == patch.origin[1u64]
+                && last.origin[0u64] + last.size[0u64] == patch.origin[0u64]
+        } else { false }
+        if !contiguous && run.len() > 0u64 {
+            flush_patch_run(mut patches, mut run)
+        }
+        run.push(move patch)
+    }
+    flush_patch_run(mut patches, mut run)
+}
+
+// ---------------------------------------------------------------------------
+// Skyline + Row Image Atlas Packer (`crates/interface/src/draw.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct Skyline {
+    edge: u32
+    steps: Vec<[u32; 2]>
+}
+
+priv fn Skyline.new(edge: u32) -> Skyline {
+    let steps = Vec.new<[u32; 2]>()
+    steps.push([0u32, 0u32])
+    Skyline { edge, steps: move steps }
+}
+
+priv fn Skyline.cover(mut sky: Skyline, x: u32, w: u32, y: u32) {
+    let from: u64 = 0u64
+    while from < sky.steps.len() && sky.steps[from][0u64] < x { from += 1u64 }
+    let to: u64 = from
+    while to < sky.steps.len() && sky.steps[to][0u64] < x + w { to += 1u64 }
+    let next_x = if to < sky.steps.len() { sky.steps[to][0u64] } else { sky.edge }
+    let has_rest = x + w < next_x
+    let rest_y = if to > 0u64 { sky.steps[to - 1u64][1u64] } else { 0u32 }
+
+    let next_steps = Vec.with_capacity< [u32; 2] >(sky.steps.len() + 2u64)
+    for i in 0u64..from { next_steps.push(sky.steps[i]) }
+    next_steps.push([x, y])
+    if has_rest { next_steps.push([x + w, rest_y]) }
+    for i in to..sky.steps.len() { next_steps.push(sky.steps[i]) }
+    sky.steps = move next_steps
+}
+
+priv fn Skyline.place(mut sky: Skyline, w: u32, h: u32) -> Option<[u32; 2]> {
+    let found = false
+    let best_y: u32 = 0xffff_ffffu32
+    let best_x: u32 = 0xffff_ffffu32
+    for i in 0u64..sky.steps.len() {
+        let sx = sky.steps[i][0u64]
+        if sx + w > sky.edge { break }
+        let max_y: u32 = 0u32
+        let j = i
+        while j < sky.steps.len() && sky.steps[j][0u64] < sx + w {
+            max_y = u32_max(max_y, sky.steps[j][1u64])
+            j += 1u64
+        }
+        if !found || max_y < best_y || (max_y == best_y && sx < best_x) {
+            found = true
+            best_y = max_y
+            best_x = sx
+        }
+    }
+    if !found || best_y + h > sky.edge { return .None }
+    sky.cover(best_x, w, best_y + h)
+    .Some([best_x, best_y])
+}
+
+priv fn Skyline.bottom(sky: Skyline) -> u32 {
+    let m: u32 = 0u32
+    for i in 0u64..sky.steps.len() { m = u32_max(m, sky.steps[i][1u64]) }
+    m
+}
+
+pub fn arrange_atlas_boxes(sizes: [[u32; 2]], edge: u32) -> Option<(Vec<[u32; 2]>, u32)> {
+    let sky = Skyline.new(edge)
+    let sky_spots = Vec.with_capacity<[u32; 2]>(sizes.len())
+    let sky_ok = true
+    for i in 0u64..sizes.len() {
+        match sky.place(sizes[i][0u64], sizes[i][1u64]) {
+            .Some(pt) => sky_spots.push(pt)
+            .None => { sky_ok = false; break }
+        }
+    }
+    let sky_bottom = sky.bottom()
+
+    let row_spots = Vec.with_capacity<[u32; 2]>(sizes.len())
+    let rx: u32 = 0u32
+    let ry: u32 = 0u32
+    let strip: u32 = 0u32
+    let row_ok = true
+    for i in 0u64..sizes.len() {
+        let w = sizes[i][0u64]
+        let h = sizes[i][1u64]
+        if rx + w > edge {
+            rx = 0u32
+            ry += strip
+            strip = 0u32
+        }
+        if w > edge || ry + h > edge { row_ok = false; break }
+        row_spots.push([rx, ry])
+        rx += w
+        strip = u32_max(strip, h)
+    }
+    let row_bottom = ry + strip
+
+    if sky_ok && row_ok {
+        if sky_bottom <= row_bottom { .Some((move sky_spots, sky_bottom)) }
+        else { .Some((move row_spots, row_bottom)) }
+    } else if sky_ok {
+        .Some((move sky_spots, sky_bottom))
+    } else if row_ok {
+        .Some((move row_spots, row_bottom))
+    } else {
+        .None
+    }
+}
+
+/// Computes optimal atlas texture dimensions `[width, height]` for image sizes (`draw::image_size`).
+pub fn image_atlas_size(images: [[u32; 2]], max_edge: u32) -> [u32; 2] fails { UiError } {
+    if images.len() == 0u64 { return [1u32, 1u32] }
+    let sizes = Vec.with_capacity<[u32; 2]>(images.len())
+    let area: u64 = 0u64
+    for i in 0u64..images.len() {
+        let pw = images[i][0u64] + 2u32
+        let ph = images[i][1u64] + 2u32
+        sizes.push([pw, ph])
+        area += pw.to_u64() * ph.to_u64()
+    }
+    // Sort by height descending
+    let n = sizes.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && sizes[j - 1u64][1u64] < sizes[j][1u64] {
+            sizes.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let edge: u32 = 1u32
+    while edge <= ATLAS_EDGE {
+        if edge.to_u64() * edge.to_u64() >= area {
+            if arrange_atlas_boxes(sizes.view_of(), edge) is .Some((_, rows)) {
+                let h = next_power_of_two_u32(rows)
+                return [edge, u32_min(h, edge)]
+            }
+        }
+        edge = edge << 1u32
+    }
+    let big_edge = ATLAS_EDGE + 128u32
+    while big_edge <= max_edge {
+        if big_edge.to_u64() * big_edge.to_u64() >= area {
+            if arrange_atlas_boxes(sizes.view_of(), big_edge) is .Some((_, rows)) {
+                let h = next_multiple_of_u32(rows, 128u32)
+                return [big_edge, u32_min(h, big_edge)]
+            }
+        }
+        big_edge += 128u32
+    }
+    fail UiError.LimitExceeded("cannot pack ${fmt_u64(sizes.len())} UI images into a ${fmt_u64(max_edge.to_u64())} x ${fmt_u64(max_edge.to_u64())} atlas")
+}
+
+// ---------------------------------------------------------------------------
+// Separable Gaussian Shadow Blur (`soften`) & 1px Clamped Frame (`framed`)
+// ---------------------------------------------------------------------------
+
+priv fn blur_margin(sigma: f32) -> u64 {
+    std.f32.ceil(sigma * 3.0f32).to_u64()
+}
+
+pub fn soften_glyph_alpha(alpha: [u8], w: u64, h: u64, sigma: f32) -> Vec<u8> {
+    let pad = blur_margin(sigma)
+    let klen = 2u64 * pad + 1u64
+    let kernel = Vec.with_capacity<f32>(klen)
+    let sum = 0.0f32
+    for i in 0u64..klen {
+        let d = (i.to_f32() - pad.to_f32()) / sigma
+        let v = std.f32.exp(-0.5f32 * d * d)
+        kernel.push(v)
+        sum += v
+    }
+    for i in 0u64..klen { kernel[i] = kernel[i] / sum }
+
+    let wide = w + 2u64 * pad
+    let tall = h + 2u64 * pad
+    let rows = Vec.filled<f32>(wide * h, 0.0f32)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let a = alpha[y * w + x].to_f32()
+            for ki in 0u64..klen {
+                rows[y * wide + x + ki] += a * kernel[ki]
+            }
+        }
+    }
+    let out_f = Vec.filled<f32>(wide * tall, 0.0f32)
+    for y in 0u64..h {
+        for ki in 0u64..klen {
+            let kv = kernel[ki]
+            let dst_row = (y + ki) * wide
+            let src_row = y * wide
+            for x in 0u64..wide {
+                out_f[dst_row + x] += rows[src_row + x] * kv
+            }
+        }
+    }
+    let out = Vec.with_capacity<u8>(wide * tall)
+    for i in 0u64..out_f.len() {
+        out.push(f32_min(std.f32.round(out_f[i]), 255.0f32).to_u8())
+    }
+    out
+}
+
+pub fn frame_pixels(pixels: [u8], size: [u32; 2], bpp: u64) -> Vec<u8> {
+    let w = size[0u64].to_u64()
+    let h = size[1u64].to_u64()
+    let row = w * bpp
+    let out = Vec.with_capacity<u8>((row + 2u64 * bpp) * (h + 2u64))
+    for r_idx in 0u64..(h + 2u64) {
+        let src_r = if r_idx == 0u64 { 0u64 } else if r_idx > h { h - 1u64 } else { r_idx - 1u64 }
+        let line_start = src_r * row
+        push_slice_u8(mut out, pixels[line_start..(line_start + bpp)])
+        push_slice_u8(mut out, pixels[line_start..(line_start + row)])
+        push_slice_u8(mut out, pixels[(line_start + row - bpp)..(line_start + row)])
+    }
+    out
+}
+
+priv fn inside_box(origin: [u32; 2], size: [u32; 2]) -> Box2 {
+    Box2 {
+        x: (origin[0u64] + 1u32).to_f32()
+        y: (origin[1u64] + 1u32).to_f32()
+        width: size[0u64].to_f32()
+        height: size[1u64].to_f32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atlas Draw List Builder (`Atlas`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DrawSource {
+    subrect: [f32; 4]
+    kind: f32
+    page: f32
+}
+
+priv fn DrawSource.none() -> DrawSource {
+    DrawSource { subrect: [0.0f32; 4], kind: 0.0f32, page: 0.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct CachedGlyphKey {
+    font: u64
+    index: u16
+    height_q: u16
+    blur_q: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct CachedGlyph {
+    key: CachedGlyphKey
+    subrect: Box2
+    offset: [f32; 2]
+    spot: GlyphSpot
+    used: u64
+}
+
+priv fn glyph_texels(g: CachedGlyph) -> u32 {
+    (g.subrect.width.to_u32() + 2u32) * (g.subrect.height.to_u32() + 2u32)
+}
+
+pub struct Atlas {
+    pub quads: Vec<UiDraw>
+    pub panels: Vec<UiDraw>
+    pub patches: Vec<Patch>
+    pub generation: u32
+    pub draw_version: u64
+    pub dropped: u64
+    pub refused: Option<[u32; 2]>
+    priv glyphs: Vec<CachedGlyph>
+    priv pages: GlyphPages
+    priv draw_seq: u64
+    priv begun: bool
+    priv cramped: Option<u64>
+    priv images: pe_codec.SortedMap<Box2>
+    pub size: [u32; 2]
+    priv source_digest: str
+    priv pixel_ratio: f32
+    pub occupied: u32
+    pub inked: u32
+    pub text_count: u64
+}
+
+pub fn Atlas.empty() -> Atlas {
+    Atlas {
+        quads: Vec.new<UiDraw>()
+        panels: Vec.new<UiDraw>()
+        patches: Vec.new<Patch>()
+        generation: 0u32
+        draw_version: 0u64
+        dropped: 0u64
+        refused: .None
+        glyphs: Vec.new<CachedGlyph>()
+        pages: GlyphPages.empty()
+        draw_seq: 0u64
+        begun: false
+        cramped: .None
+        images: pe_codec.SortedMap.new<Box2>()
+        size: [1u32, 1u32]
+        source_digest: ""
+        pixel_ratio: 1.0f32
+        occupied: 0u32
+        inked: 0u32
+        text_count: 0u64
+    }
+}
+
+pub fn Atlas.from_package(pkg: Package) -> Atlas fails { UiError } {
+    let atlas = Atlas.empty()
+    atlas.reset(pkg)?
+    atlas
+}
+
+pub fn Atlas.page_count(a: Atlas) -> u64 { a.pages.len() }
+
+pub fn Atlas.glyph_count(a: Atlas) -> u64 { a.glyphs.len() }
+
+pub fn Atlas.forget_glyphs(mut a: Atlas) {
+    let img_patches = Vec.new<Patch>()
+    while a.patches.len() > 0u64 {
+        let p = a.patches.pop() catch { NotFound => break }
+        if p.page is .None { img_patches.push(move p) }
+    }
+    a.patches = move img_patches
+    a.glyphs.clear()
+    a.pages.clear()
+    a.inked = 0u32
+}
+
+pub fn Atlas.reset(mut a: Atlas, pkg: Package) fails { UiError } {
+    a.generation += 1u32
+    a.source_digest = pkg.digest.clone()
+    a.occupied = 0u32
+    a.size = pkg.atlas_size
+    a.images.clear()
+    a.patches.clear()
+    a.forget_glyphs()
+    a.cramped = .None
+    if pkg.images.len() == 0u64 { return }
+
+    // Sort image indices by height descending
+    let order = Vec.with_capacity<u64>(pkg.images.len())
+    for i in 0u64..pkg.images.len() { order.push(i) }
+    let i: u64 = 1u64
+    while i < order.len() {
+        let j = i
+        while j > 0u64 && pkg.images[order[j - 1u64]].size[1u64] < pkg.images[order[j]].size[1u64] {
+            order.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let sizes = Vec.with_capacity<[u32; 2]>(order.len())
+    for k in 0u64..order.len() {
+        let sz = pkg.images[order[k]].size
+        sizes.push([sz[0u64] + 2u32, sz[1u64] + 2u32])
+    }
+    let (spots, _) = match arrange_atlas_boxes(sizes.view_of(), a.size[0u64]) {
+        .Some(res) => res
+        .None => fail UiError.LimitExceeded("UI atlas cannot pack images")
+    }
+    for k in 0u64..order.len() {
+        let img = pkg.images[order[k]]
+        let origin = spots[k]
+        let w = img.size[0u64]
+        let h = img.size[1u64]
+        a.occupied += (w + 2u32) * (h + 2u32)
+        let pix = frame_pixels(img.pixels.view_of(), img.size, 4u64)
+        a.patches.push(Patch { page: .None, origin, size: [w + 2u32, h + 2u32], pixels: move pix })
+        let _ = a.images.insert(move img.name.clone(), inside_box(origin, img.size))
+    }
+}
+
+priv fn Atlas.next_draw(mut a: Atlas) {
+    a.draw_seq += 1u64
+    a.begun = false
+    if a.pages.len() <= GLYPH_KEPT_PAGES || (a.draw_seq % GLYPH_PATIENCE) != 0u64 { return }
+    let last = a.pages.len() - 1u64
+    let recent_texels: u32 = 0u32
+    for i in 0u64..a.glyphs.len() {
+        let g = a.glyphs[i]
+        if g.subrect.width > 0.0f32 && g.used + GLYPH_PATIENCE >= a.draw_seq {
+            recent_texels += glyph_texels(g)
+        }
+    }
+    let cap_texels = last.to_u32() * (GLYPH_PAGE * GLYPH_PAGE / 4u32 * 3u32)
+    if recent_texels < cap_texels {
+        let kept = Vec.with_capacity<CachedGlyph>(a.glyphs.len())
+        for i in 0u64..a.glyphs.len() {
+            let g = a.glyphs[i]
+            if g.subrect.width > 0.0f32 && g.spot.page == last {
+                a.inked -= glyph_texels(g)
+            } else {
+                kept.push(g)
+            }
+        }
+        a.glyphs = move kept
+        a.pages.pop()
+        let kept_p = Vec.new<Patch>()
+        while a.patches.len() > 0u64 {
+            let p = a.patches.pop() catch { NotFound => break }
+            let is_last = match p.page { .Some(pg) => pg == last, .None => false }
+            if !is_last { kept_p.push(move p) }
+        }
+        a.patches = move kept_p
+    }
+}
+
+priv fn Atlas.make_room(mut a: Atlas) -> bool {
+    let page_cnt = a.pages.len()
+    if page_cnt >= GLYPH_KEPT_PAGES {
+        // Evict oldest unused glyph from an earlier draw
+        let oldest_idx: Option<u64> = .None
+        let oldest_used = a.draw_seq
+        for i in 0u64..a.glyphs.len() {
+            let g = a.glyphs[i]
+            if g.used < a.draw_seq && g.subrect.width > 0.0f32 {
+                if page_cnt < GLYPH_MAX_PAGES && g.used + GLYPH_PATIENCE >= a.draw_seq { continue }
+                if g.used < oldest_used {
+                    oldest_used = g.used
+                    oldest_idx = .Some(i)
+                }
+            }
+        }
+        if oldest_idx is .Some(ei) {
+            let g = a.glyphs[ei]
+            let last = a.glyphs.len() - 1u64
+            a.glyphs.swap(ei, last)
+            a.glyphs.truncate(last)
+            a.inked -= glyph_texels(g)
+            a.pages.give(g.spot, g.subrect.width.to_u32() + 2u32)
+            return true
+        }
+    }
+    if page_cnt < GLYPH_MAX_PAGES {
+        a.pages.add()
+        return true
+    }
+    false
+}
+
+priv fn Atlas.fetch_glyph(mut a: Atlas, pkg: Package, key: CachedGlyphKey) -> Option<CachedGlyph> {
+    for i in 0u64..a.glyphs.len() {
+        if a.glyphs[i].key == key {
+            a.glyphs[i].used = a.draw_seq
+            return .Some(a.glyphs[i])
+        }
+    }
+    if key.font >= pkg.fonts.faces.len() { return .None }
+    let face = pkg.fonts.faces[key.font].raster
+    if key.index >= face.glyph_count() { return .None }
+    let height = key.height_q.to_f32() * 0.25f32
+    let m = face.metrics_indexed(key.index, height)
+    if m.width > MAX_GLYPH_EDGE || m.height > MAX_GLYPH_EDGE { return .None }
+    let sigma = key.blur_q.to_f32() * 0.25f32
+    let faint = (m.width * m.height).to_f32() * 510.0f32 < pe_math.TAU_F32 * sigma * sigma
+    if m.width == 0u64 || m.height == 0u64 || faint {
+        let g = CachedGlyph { key, subrect: Box2.zero(), offset: [0.0f32, 0.0f32], spot: GlyphSpot.zero(), used: a.draw_seq }
+        a.glyphs.push(g)
+        return .Some(g)
+    }
+    let pad = if key.blur_q > 0u16 { blur_margin(sigma) } else { 0u64 }
+    let size: [u32; 2] = [(m.width + 2u64 * pad).to_u32(), (m.height + 2u64 * pad).to_u32()]
+    let w = size[0u64] + 2u32
+    let h = size[1u64] + 2u32
+    let spot = loop {
+        match a.pages.place(w, h) {
+            .Some(sp) => break sp
+            .None => {
+                if w > GLYPH_PAGE || h > GLYPH_PAGE || !a.make_room() {
+                    let bigger = match a.refused {
+                        .Some(prev) => w * h > prev[0u64] * prev[1u64]
+                        .None => true
+                    }
+                    if bigger { a.refused = .Some([w, h]) }
+                    return .None
+                }
+            }
+        }
+    }
+    let (_, alpha) = face.rasterize_indexed(key.index, height)
+    let final_alpha = if key.blur_q > 0u16 {
+        soften_glyph_alpha(alpha.view_of(), m.width, m.height, sigma)
+    } else {
+        alpha
+    }
+    let framed = frame_pixels(final_alpha.view_of(), size, 1u64)
+    a.patches.push(Patch { page: .Some(spot.page), origin: spot.origin, size: [w, h], pixels: move framed })
+    a.inked += w * h
+    let g = CachedGlyph {
+        key
+        subrect: inside_box(spot.origin, size)
+        offset: [m.xmin.to_f32() - pad.to_f32(), -(m.height.to_f32() + m.ymin.to_f32()) - pad.to_f32()]
+        spot
+        used: a.draw_seq
+    }
+    a.glyphs.push(g)
+    .Some(g)
+}
+
+priv fn Atlas.image_source(a: Atlas, b: Box2) -> DrawSource {
+    let w = a.size[0u64].to_f32()
+    let h = a.size[1u64].to_f32()
+    DrawSource { subrect: [b.x / w, b.y / h, b.width / w, b.height / h], kind: DRAW_KIND_IMAGE, page: 0.0f32 }
+}
+
+priv fn Atlas.push_raw(
+    mut a: Atlas,
+    b: Box2,
+    matrix: Affine2,
+    depth: f32,
+    clip: Box2,
+    src: DrawSource,
+    color: [f32; 4],
+    edge: [f32; 4],
+    radius: f32,
+    width: f32,
+) {
+    if a.quads.len() + a.panels.len() >= MAX_QUADS {
+        a.dropped += 1u64
+        return
+    }
+    if b.width <= 0.0f32 || b.height <= 0.0f32 { return }
+    let x = matrix.x_axis
+    let y = matrix.y_axis
+    let t = matrix.translation
+    a.quads.push(UiDraw {
+        rect: ui_f32x4_arr(b.coords())
+        x: ui_f32x4(x.x, y.x, t.x, depth)
+        y: ui_f32x4(x.y, y.y, t.y, a.pixel_ratio)
+        clip: ui_f32x4_arr(clip.coords())
+        sprite: ui_f32x4_arr(src.subrect)
+        fill: ui_f32x4_arr(color)
+        edge: ui_f32x4_arr(edge)
+        shape: ui_f32x4(radius, width, src.kind, src.page)
+    })
+}
+
+priv fn Atlas.push_node_quad(
+    mut a: Atlas,
+    n: Node,
+    matrix: Affine2,
+    node_clip: Box2,
+    node_depth: Option<f32>,
+    panels: [Panel],
+    diegetic_bands: [[f32; 2]],
+    b: Box2,
+    src: DrawSource,
+    color_in: [f32; 4],
+    edge_in: [f32; 4],
+    radius: f32,
+    width: f32,
+) {
+    if b.width <= 0.0f32 || b.height <= 0.0f32 { return }
+    let color = color_in
+    let edge = edge_in
+    color[3u64] = color[3u64] * n.alpha
+    edge[3u64] = edge[3u64] * n.alpha
+    if n.panel_idx is .Some(p_idx) {
+        if n.panel_diegetic && diegetic_bands.len() >= 2u64 {
+            let transformed = b.transformed(matrix)
+            let x_min = transformed.x
+            let x_max = transformed.x + transformed.width
+            for strip_idx in 0u64..diegetic_bands.len() {
+                let s0 = diegetic_bands[strip_idx][0u64]
+                let s1 = diegetic_bands[strip_idx][1u64]
+                if x_max <= s0 || x_min >= s1 { continue }
+                if strip_idx < panels.len() && (panels[strip_idx].hidden is .Some(_)) { continue }
+                let strip_clip = n.panel_clip.intersect(Box2 { x: s0, y: -1.0e5f32, width: s1 - s0, height: 2.0e5f32 })
+                if strip_clip.area() <= 0.0f32 { continue }
+                let depth = -((MAX_QUADS + 1u64 - strip_idx).to_f32())
+                a.push_raw(b, matrix, depth, strip_clip, src, color, edge, radius, width)
+            }
+            return
+        }
+        let depth = -((MAX_QUADS + 1u64 - p_idx).to_f32())
+        a.push_raw(b, matrix, depth, n.panel_clip, src, color, edge, radius, width)
+    } else {
+        let d = match node_depth { .Some(v) => v, .None => -1.0f32 }
+        a.push_raw(b, matrix, d, node_clip, src, color, edge, radius, width)
+    }
+}
+
+priv fn Atlas.push_letter(
+    mut a: Atlas,
+    n: Node,
+    matrix: Affine2,
+    node_clip: Box2,
+    node_depth: Option<f32>,
+    panels: [Panel],
+    diegetic_bands: [[f32; 2]],
+    b_in: Box2,
+    source_in: Box2,
+    page: u64,
+    color: [f32; 4],
+    exact_in: bool,
+) {
+    let b = b_in
+    let source = source_in
+    let exact = exact_in
+    if n.field is .Some(_) {
+        let clip = b.intersect(n.content)
+        if clip.area() == 0.0f32 { return }
+        if clip != b {
+            exact = false
+            let ratio = pe_math.Vec2.new(source.width / b.width, source.height / b.height)
+            let lo = source.lo().add(clip.lo().sub(b.lo()).mul(ratio))
+            let hi = source.lo().add(clip.hi().sub(b.lo()).mul(ratio))
+            source = Box2.from_min(lo, hi)
+            b = clip
+        }
+    }
+    let inv_page = 1.0f32 / GLYPH_PAGE.to_f32()
+    let subrect: [f32; 4] = [source.x * inv_page, source.y * inv_page, source.width * inv_page, source.height * inv_page]
+    let kind = if exact { DRAW_KIND_EXACT_GLYPH } else { DRAW_KIND_GLYPH }
+    a.push_node_quad(
+        n, matrix, node_clip, node_depth, panels, diegetic_bands,
+        b, DrawSource { subrect, kind, page: -(page.to_f32()) }, color, [0.0f32; 4], 0.0f32, 0.0f32,
+    )
+}
+
+priv fn Atlas.push_sprite(
+    mut a: Atlas,
+    n: Node,
+    matrix: Affine2,
+    node_clip: Box2,
+    node_depth: Option<f32>,
+    panels: [Panel],
+    diegetic_bands: [[f32; 2]],
+    key: str,
+) {
+    let source = match a.images.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => { a.dropped += 1u64; return }
+    }
+    let b = n.content
+    let tint: [f32; 4] = if n.flag("tint") { n.paint.color } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    match j_get_f64(n.props, "slice") {
+        .Some(raw_sl) => {
+            let slice = f32_min(f32_max(raw_sl.to_f32(), 0.0f32), f32_min(source.width, source.height) * 0.5f32)
+            let px = f32_min(slice, f32_min(b.width, b.height) * 0.5f32)
+            let xs: [f32; 4] = [b.x, b.x + px, b.x + b.width - px, b.x + b.width]
+            let ys: [f32; 4] = [b.y, b.y + px, b.y + b.height - px, b.y + b.height]
+            let us: [f32; 4] = [source.x, source.x + slice, source.x + source.width - slice, source.x + source.width]
+            let vs: [f32; 4] = [source.y, source.y + slice, source.y + source.height - slice, source.y + source.height]
+            for j in 0u64..3u64 {
+                for i in 0u64..3u64 {
+                    let dst_r = Box2 { x: xs[i], y: ys[j], width: xs[i + 1u64] - xs[i], height: ys[j + 1u64] - ys[j] }
+                    let src_r = Box2 { x: us[i], y: vs[j], width: us[i + 1u64] - us[i], height: vs[j + 1u64] - vs[j] }
+                    a.push_node_quad(n, matrix, node_clip, node_depth, panels, diegetic_bands, dst_r, a.image_source(src_r), tint, [0.0f32; 4], 0.0f32, 0.0f32)
+                }
+            }
+        }
+        .None => {
+            a.push_node_quad(n, matrix, node_clip, node_depth, panels, diegetic_bands, b, a.image_source(source), tint, [0.0f32; 4], n.paint.radius, 0.0f32)
+        }
+    }
+}
+
+priv fn gauge_text_px(size: f32, ratio: f32, axis_aligned: bool) -> (f32, u16, bool, f32) {
+    let desired = f32_clamp(size * ratio, 4.0f32, 1024.0f32)
+    let key_q = f32_clamp(std.f32.round(desired * 4.0f32), 16.0f32, 4096.0f32).to_u16()
+    let raster_px = key_q.to_f32() * 0.25f32
+    let scale = if desired < 1024.0f32 { 1.0f32 / ratio } else { size / raster_px }
+    (desired, key_q, axis_aligned && desired < 1024.0f32, scale)
+}
+
+priv fn Atlas.process_tree(
+    mut a: Atlas,
+    pkg: Package,
+    tree: Tree,
+    ray_hit: Option<RayHit>,
+    view_proj: Option<ViewProjection>,
+    filter: DrawFilter,
+) -> bool {
+    a.quads.clear()
+    a.text_count = 0u64
+    a.dropped = 0u64
+    a.refused = .None
+
+    let panels = match view_proj {
+        .Some(vp) => {
+            let v = Vec.with_capacity<Panel>(vp.panels.len())
+            for i in 0u64..vp.panels.len() { v.push(vp.panels[i].clone_panel()) }
+            v
+        }
+        .None => {
+            let v = Vec.with_capacity<Panel>(tree.panels.len())
+            for i in 0u64..tree.panels.len() { v.push(tree.panels[i].clone_panel()) }
+            v
+        }
+    }
+    let diegetic_bands = Vec.new<[f32; 2]>()
+    match view_proj {
+        .Some(vp) => { for i in 0u64..vp.diegetic_bands.len() { diegetic_bands.push(vp.diegetic_bands[i]) } }
+        .None => {
+            if tree.diegetic is .Some(d) {
+                for i in 0u64..d.bands.len() { diegetic_bands.push(d.bands[i]) }
+            }
+        }
+    }
+
+    let packed = true
+    for oi in 0u64..tree.order.len() {
+        let ix = tree.order[oi]
+        let n = tree.nodes[ix]
+        let is_spatial = (n.panel_idx is .Some(_)) || n.world_root
+        if filter == .WorldOnly && !is_spatial { continue }
+        if filter == .ScreenOnly && is_spatial { continue }
+
+        let (visible, matrix, node_clip, node_depth) = match view_proj {
+            .Some(vp) => {
+                let vn = vp.nodes[ix]
+                (vn.visible, vn.matrix, vn.clip, vn.depth)
+            }
+            .None => (n.visible, n.matrix, n.clip, n.depth)
+        }
+        if !visible { continue }
+        let p = n.paint
+        if p.bg[3u64] > 0.0f32 || (p.gradient is .Some(_)) || p.border_width > 0.0f32 {
+            let start_q = a.quads.len()
+            a.push_node_quad(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), n.local, DrawSource.none(), p.bg, p.border, p.radius, p.border_width)
+            if p.gradient is .Some(grad) {
+                let end_c = grad.end
+                end_c[3u64] = end_c[3u64] * n.alpha
+                let from_q = std.f32.round(grad.stops[0u64] * 4095.0f32)
+                let to_q = std.f32.round(grad.stops[1u64] * 4095.0f32)
+                let packed_stops = from_q * 4096.0f32 + to_q
+                for qi in start_q..a.quads.len() {
+                    let sh = std.simd.f32x4.to_array(a.quads[qi].shape)
+                    a.quads[qi].sprite = ui_f32x4_arr(end_c)
+                    a.quads[qi].shape = ui_f32x4(sh[0u64], sh[1u64], packed_stops, grad.degrees + 1.0f32)
+                }
+            }
+        }
+        if n.attr("src") is .Some(src) {
+            a.push_sprite(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), src)
+        }
+        if n.paragraph is .None { continue }
+        let para = match n.paragraph { .Some(pr) => pr, .None => continue }
+        let text = p.text
+        let axis_aligned = (n.panel_idx is .None)
+            && std.f32.abs(matrix.x_axis.x - 1.0f32) < 1.0e-5f32
+            && std.f32.abs(matrix.x_axis.y) < 1.0e-5f32
+            && std.f32.abs(matrix.y_axis.x) < 1.0e-5f32
+            && std.f32.abs(matrix.y_axis.y - 1.0f32) < 1.0e-5f32
+        let ratio = a.pixel_ratio
+        let whole = gauge_text_px(text.size, ratio, axis_aligned)
+        let tx = if axis_aligned { matrix.translation.x } else { 0.0f32 }
+        let ty = if axis_aligned { matrix.translation.y } else { 0.0f32 }
+        let content = n.content
+
+        if n.field is .Some(field) {
+            let light = p.color[0u64] * 0.2126f32 + p.color[1u64] * 0.7152f32 + p.color[2u64] * 0.0722f32 > 0.5f32
+            let marked: [f32; 4] = if !tree.viewport.contrast { [0.22f32, 0.51f32, 0.94f32, 0.45f32] }
+                else if light { [0.04f32, 0.26f32, 0.78f32, 1.0f32] }
+                else { [0.62f32, 0.82f32, 1.0f32, 1.0f32] }
+            let band_col = if field.composing() { p.color } else { marked }
+            for bi in 0u64..field.bands.len() {
+                a.push_node_quad(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), field.bands[bi], DrawSource.none(), band_col, [0.0f32; 4], 0.0f32, 0.0f32)
+            }
+        }
+
+        let top = content.y
+        let align_center = match n.style.get_cloned("align-items") { .Some(s) => s == "center", .None => false }
+        if n.tag == "button" || n.tag == "input" || align_center {
+            top += f32_max((content.height - para.size[1u64]) * 0.5f32, 0.0f32)
+        }
+
+        let num_passes: u64 = if p.shadow is .Some(_) { 2u64 } else { 1u64 }
+        for pass in 0u64..num_passes {
+            let under = num_passes == 2u64 && pass == 0u64
+            let max_sz = text.size
+            for si in 0u64..para.styles.len() { max_sz = f32_max(max_sz, para.styles[si].text.size) }
+            let sh_reach = match p.shadow { .Some(sh) => std.f32.abs(sh.offset[1u64]) + sh.blur * 2.0f32, .None => 0.0f32 }
+            let reach = max_sz * 2.0f32 + sh_reach
+            let y = top
+            for row in 0u64..para.lines.len() {
+                let line = para.lines[row]
+                let above = y + ty + line.height + reach < node_clip.y
+                let below = y + ty - reach > node_clip.y + node_clip.height
+                if axis_aligned && (n.field is .None) && (above || below) {
+                    y += line.height
+                    continue
+                }
+                let x = content.x + (content.width - line.width) * text.alignment()
+                if n.field is .Some(field) {
+                    if field.origin(row) is .Some(orig) {
+                        x = orig[0u64]
+                        y = orig[1u64]
+                    }
+                }
+                if !under {
+                    for ici in 0u64..line.icons.len() {
+                        let ic = line.icons[ici]
+                        let r_idx = ic.run.to_u64()
+                        if r_idx >= para.styles.len() { continue }
+                        let rst = para.styles[r_idx]
+                        let src_box_opt: Option<Box2> = match rst.icon {
+                            .Some(ic_name) => match a.images.get_view(ic_name) { .Some(v) => .Some(v.to_owned()), .None => .None }
+                            .None => .None
+                        }
+                        match src_box_opt {
+                            .None => { a.dropped += 1u64 }
+                            .Some(src_box) => {
+                                let tint = if rst.tint { rst.color } else { [1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+                                let ib = Box2 { x: x + ic.pos[0u64], y: y + ic.pos[1u64], width: ic.size[0u64], height: ic.size[1u64] }
+                                a.push_node_quad(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), ib, a.image_source(src_box), tint, [0.0f32; 4], 0.0f32, 0.0f32)
+                            }
+                        }
+                    }
+                }
+
+                for gi in 0u64..line.glyphs.len() {
+                    if a.quads.len() + a.panels.len() >= MAX_QUADS {
+                        a.dropped += 1u64
+                        continue
+                    }
+                    let g = line.glyphs[gi]
+                    let r_idx = g.run.to_u64()
+                    let (g_size, g_weight, ink, desired_px, key_q, exact, base_scale) = if r_idx < para.styles.len() {
+                        let rst = para.styles[r_idx]
+                        let (dp, kq, ex, sc) = gauge_text_px(rst.text.size, ratio, axis_aligned)
+                        (rst.text.size, rst.text.weight, rst.color, dp, kq, ex, sc)
+                    } else {
+                        (text.size, text.weight, p.color, whole.0, whole.1, whole.2, whole.3)
+                    }
+                    let blur = match p.shadow {
+                        .Some(sh) => if under { sh.blur * 0.5f32 * ratio } else { 0.0f32 }
+                        .None => 0.0f32
+                    }
+                    let (height_q, scale) = if blur > SHADOW_SOFT {
+                        let hq_f = f32_clamp(std.f32.round(desired_px * SHADOW_SOFT / blur * 4.0f32), 4.0f32, 4096.0f32)
+                        (hq_f.to_u16(), g_size / (hq_f * 0.25f32))
+                    } else {
+                        (key_q, base_scale)
+                    }
+                    let blur_q = f32_min(std.f32.round(blur / ratio / scale * 4.0f32), 65535.0f32).to_u16()
+                    let tile = match a.fetch_glyph(pkg, CachedGlyphKey { font: g.font, index: g.index, height_q, blur_q }) {
+                        .Some(t) => t
+                        .None => {
+                            packed = false
+                            if !under || blur_q > 0u16 { a.dropped += 1u64 }
+                            continue
+                        }
+                    }
+                    if tile.subrect.area() == 0.0f32 { continue }
+                    let bx = x + g.pos[0u64] + tile.offset[0u64] * scale
+                    let by = y + g.pos[1u64] + tile.offset[1u64] * scale
+                    let bw = tile.subrect.width * scale
+                    let bh = tile.subrect.height * scale
+                    if blur_q == 0u16 {
+                        bx = std.f32.round((bx + tx) * ratio) / ratio - tx
+                        by = std.f32.round((by + ty) * ratio) / ratio - ty
+                    }
+                    if under {
+                        if p.shadow is .Some(sh) {
+                            bx += sh.offset[0u64]
+                            by += sh.offset[1u64]
+                            if blur_q == 0u16 {
+                                bx = std.f32.round((bx + tx) * ratio) / ratio - tx
+                                by = std.f32.round((by + ty) * ratio) / ratio - ty
+                            }
+                            a.push_letter(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), Box2 { x: bx, y: by, width: bw, height: bh }, tile.subrect, tile.spot.page, sh.color, exact && blur_q == 0u16)
+                        }
+                        continue
+                    }
+                    if g_weight >= 600u16 {
+                        let shift = if desired_px >= 18.0f32 {
+                            f32_max(std.f32.round(g_size * 0.027f32 * ratio), 1.0f32) / ratio
+                        } else {
+                            g_size * 0.027f32
+                        }
+                        a.push_letter(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), Box2 { x: bx + shift, y: by, width: bw, height: bh }, tile.subrect, tile.spot.page, ink, exact && desired_px >= 18.0f32)
+                    }
+                    a.push_letter(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), Box2 { x: bx, y: by, width: bw, height: bh }, tile.subrect, tile.spot.page, ink, exact)
+                    a.text_count += 1u64
+                }
+                y += line.height
+            }
+        }
+
+        if n.field is .Some(field) {
+            if field.caret is .Some(caret) {
+                a.push_node_quad(n, matrix, node_clip, node_depth, panels.view_of(), diegetic_bands.view_of(), caret, DrawSource.none(), p.color, [0.0f32; 4], 0.0f32, 0.0f32)
+            }
+        }
+    }
+
+    // 3D laser pointer reticle on active panel hit
+    if filter != .ScreenOnly {
+        if ray_hit is .Some(hit) {
+            let panel_idx: Option<u64> = if hit.panel == DIEGETIC_ID && diegetic_bands.len() > 0u64 {
+                let found_b: Option<u64> = .None
+                for bi in 0u64..diegetic_bands.len() {
+                    if hit.local[0u64] >= diegetic_bands[bi][0u64] && hit.local[0u64] <= diegetic_bands[bi][1u64] {
+                        found_b = .Some(bi)
+                        break
+                    }
+                }
+                match found_b { .Some(k) => .Some(k), .None => .Some(0u64) }
+            } else {
+                let found_p: Option<u64> = .None
+                for pi in 0u64..panels.len() {
+                    if panels[pi].id == hit.panel && !panels[pi].diegetic { found_p = .Some(panels[pi].index); break }
+                }
+                found_p
+            }
+            if panel_idx is .Some(idx) {
+                if idx < panels.len() && (panels[idx].hidden is .None) {
+                    let r = 7.0f32
+                    let rect = Box2 { x: hit.local[0u64] - r, y: hit.local[1u64] - r, width: r * 2.0f32, height: r * 2.0f32 }
+                    let depth = -((MAX_QUADS + 1u64 - idx).to_f32())
+                    a.push_raw(rect, Affine2.identity(), depth, panels[idx].extent(), DrawSource.none(), [1.0f32, 1.0f32, 1.0f32, 0.95f32], [0.08f32, 0.14f32, 0.20f32, 0.95f32], r, 2.0f32)
+                }
+            }
+        }
+    }
+    packed
+}
+
+priv fn Atlas.fill_draws(
+    mut a: Atlas,
+    pkg: Package,
+    tree: Tree,
+    ray_hit: Option<RayHit>,
+    view: Option<ViewProjection>,
+    filter: DrawFilter,
+) fails { UiError } {
+    if a.source_digest != pkg.digest { a.reset(pkg)? }
+    let old = a.patches.len()
+    let hopeless = match a.cramped { .Some(d) => d + GLYPH_PATIENCE >= a.draw_seq, .None => false }
+    let first = !a.begun
+    a.begun = true
+    let ok = a.process_tree(pkg, tree, ray_hit, view, filter)
+    if !ok && first && !hopeless && a.inked < GLYPH_MAX_PAGES.to_u32() * (GLYPH_PAGE * GLYPH_PAGE / 8u32 * 7u32) {
+        a.forget_glyphs()
+        a.generation += 1u32
+        old = a.patches.len()
+        if !a.process_tree(pkg, tree, ray_hit, view, filter) {
+            a.cramped = .Some(a.draw_seq)
+        }
+    }
+    join_patches(mut a.patches, old)
+    a.draw_version += 1u64
+}
+
+pub fn Atlas.prepare_tree(
+    mut a: Atlas,
+    pkg: Package,
+    tree: Tree,
+    ray_hit: Option<RayHit>,
+    filter: DrawFilter,
+) fails { UiError } {
+    if filter == .All { a.next_draw() }
+    a.pixel_ratio = tree.viewport.pixel_ratio * tree.viewport.scale
+    a.panels.clear()
+    if filter != .ScreenOnly {
+        let i: i64 = tree.panels.len().to_i64() - 1i64
+        while i >= 0i64 {
+            a.panels.push(UiDraw.from_rows(tree.panels[i.to_u64()].uniform_rows()))
+            i -= 1i64
+        }
+    }
+    a.fill_draws(pkg, tree, ray_hit, .None, filter)?
+}
+
+pub fn Atlas.prepare_for_view(
+    mut a: Atlas,
+    pkg: Package,
+    tree: Tree,
+    ray_hit: Option<RayHit>,
+    vp: [f32; 16],
+    view_logical: [f32; 2],
+    filter: DrawFilter,
+) fails { UiError } {
+    a.pixel_ratio = tree.viewport.pixel_ratio * tree.viewport.scale
+    let projected = tree.reproject_for_view(vp, view_logical)
+    a.panels.clear()
+    if filter != .ScreenOnly {
+        let i: i64 = projected.panels.len().to_i64() - 1i64
+        while i >= 0i64 {
+            a.panels.push(UiDraw.from_rows(projected.panels[i.to_u64()].uniform_rows()))
+            i -= 1i64
+        }
+    }
+    a.fill_draws(pkg, tree, ray_hit, .Some(move projected), filter)?
+}
+
+/// Inserts a 2D orthographic `PlaneBatch` underneath the existing UI draw list.
+pub fn Atlas.composite_plane(mut a: Atlas, batch: PlaneBatch) fails { UiError } {
+    let extra = batch.items.len() + 1u64
+    if a.quads.len() + a.panels.len() + extra > MAX_QUADS {
+        fail UiError.LimitExceeded("planar world and UI exceed ${fmt_u64(MAX_QUADS)} quads")
+    }
+    let viewport: [f32; 4] = [0.0f32, 0.0f32, batch.logical.x, batch.logical.y]
+    let plane_quads = Vec.with_capacity<UiDraw>(extra + a.quads.len())
+    plane_quads.push(UiDraw {
+        rect: ui_f32x4_arr(viewport)
+        x: ui_f32x4(1.0f32, 0.0f32, 0.0f32, -1.0f32)
+        y: ui_f32x4(0.0f32, 1.0f32, 0.0f32, a.pixel_ratio)
+        clip: ui_f32x4_arr(viewport)
+        sprite: ui_f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        fill: ui_f32x4_arr(batch.clear)
+        edge: ui_f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        shape: ui_f32x4(0.0f32, 0.0f32, -1.0f32, 0.0f32)
+    })
+    let aw = a.size[0u64].to_f32()
+    let ah = a.size[1u64].to_f32()
+    for i in 0u64..batch.items.len() {
+        let item = batch.items[i]
+        let img = match a.images.get_view(item.image) {
+            .Some(v) => v.to_owned()
+            .None => fail UiError.NotFound("missing planar image")
+        }
+        let src = match item.source {
+            .Some(r) => r
+            .None => [0u32, 0u32, img.width.to_u32(), img.height.to_u32()]
+        }
+        let uv: [f32; 4] = [img.x + src[0u64].to_f32(), img.y + src[1u64].to_f32(), src[2u64].to_f32(), src[3u64].to_f32()]
+        if item.flip[0u64] { uv[0u64] += uv[2u64]; uv[2u64] = -uv[2u64] }
+        if item.flip[1u64] { uv[1u64] += uv[3u64]; uv[3u64] = -uv[3u64] }
+        let (s, c) = std.f32.sin_cos(item.angle)
+        let ox = -item.anchor.x * item.size.x
+        let oy = -item.anchor.y * item.size.y
+        plane_quads.push(UiDraw {
+            rect: ui_f32x4(ox, oy, item.size.x, item.size.y)
+            x: ui_f32x4(c, -s, item.position.x, -1.0f32)
+            y: ui_f32x4(s, c, item.position.y, a.pixel_ratio)
+            clip: ui_f32x4_arr(viewport)
+            sprite: ui_f32x4(uv[0u64] / aw, uv[1u64] / ah, uv[2u64] / aw, uv[3u64] / ah)
+            fill: ui_f32x4_arr(item.tint)
+            edge: ui_f32x4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            shape: ui_f32x4(0.0f32, 0.0f32, if item.nearest { 3.0f32 } else { 2.0f32 }, 0.0f32)
+        })
+    }
+    for i in 0u64..a.quads.len() { plane_quads.push(a.quads[i]) }
+    a.quads = move plane_quads
+    a.draw_version += 1u64
+}
+
+pub fn Atlas.report(a: Atlas) -> std.json.Value {
+    let o = std.json.object()
+    o.push("atlas", j_u32_arr2(a.size))
+    o.push("glyphPages", j_u64(a.pages.len()))
+    o.push("glyphPixels", j_u64(a.inked.to_u64()))
+    o.push("generation", j_u64(a.generation.to_u64()))
+    o.push("glyphs", j_u64(a.glyphs.len()))
+    o.push("images", j_u64(a.images.len()))
+    o.push("dropCount", j_u64(a.dropped))
+    o.push("capacity", j_u64(MAX_QUADS))
+    o.push("worldSurfaces", j_u64(a.panels.len()))
+    o.push("instances", j_u64(a.quads.len()))
+    o.push("text", j_u64(a.text_count))
+    o.push("atlasPixels", j_u64(a.occupied.to_u64()))
+    o.push("uploads", j_u64(a.patches.len()))
+    if a.refused is .Some(g) {
+        let u = std.json.object()
+        u.push("glyph", j_u32_arr2(g))
+        u.push("free", j_u32_arr2(a.pages.largest()))
+        o.push("unfit", u.finish())
+    }
+    o.finish()
+}

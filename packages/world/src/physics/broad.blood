@@ -1,0 +1,433 @@
+/// Deterministic sweep-and-prune broadphase + `QueryFilter` + `MoveAndSlide` character
+/// locomotion controller matching `crates/world/src/physics/{broad.rs, query.rs, controller.rs}`.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub struct BroadInterval {
+    pub index: u64
+    pub bounds: Bounds
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodyPair {
+    pub a: u64
+    pub b: u64
+}
+
+@deterministic
+priv fn pair_less(x: BodyPair, y: BodyPair) -> bool {
+    if x.a != y.a { x.a < y.a } else { x.b < y.b }
+}
+
+@deterministic
+pub fn sort_body_pairs(mut xs: Vec<BodyPair>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && pair_less(tmp, xs[j - gap]) {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+@deterministic
+priv fn interval_less_x(a: BroadInterval, b: BroadInterval) -> bool {
+    let c = f64_total_cmp(a.bounds.min.x, b.bounds.min.x)
+    if c != 0i32 { c < 0i32 } else { a.index < b.index }
+}
+
+@deterministic
+priv fn sort_intervals_x(mut xs: Vec<BroadInterval>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && interval_less_x(tmp, xs[j - gap]) {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap /= 2u64
+    }
+}
+
+/// Deterministic X-axis sweep-and-prune collecting all overlapping `(mobile, mobile)` and
+/// `(mobile, static)` pairs whose filter passes `allow(lo, hi)`. Output is sorted in canonical
+/// `(lo, hi)` order — 100% identical to Rust's `BroadPhaseCache::collect_sorted_pairs`.
+@deterministic
+pub fn broad_collect_pairs(
+    mobile_in: [BroadInterval],
+    fixed_in: [BroadInterval],
+    mut out: Vec<BodyPair>,
+    allow: |u64, u64| -> bool,
+) {
+    let nm = mobile_in.len()
+    let nf = fixed_in.len()
+    if nm == 0u64 { return }
+
+    let mobile = Vec.with_capacity<BroadInterval>(nm)
+    for i in 0u64..nm { mobile.push(mobile_in[i]) }
+    sort_intervals_x(mut mobile)
+
+    // 1. Mobile vs Mobile
+    for i in 0u64..nm {
+        let a = mobile[i]
+        let max_x = a.bounds.max.x
+        let j = i + 1u64
+        while j < nm {
+            let b = mobile[j]
+            if b.bounds.min.x > max_x { break }
+            if a.bounds.min.y <= b.bounds.max.y && a.bounds.max.y >= b.bounds.min.y
+                && a.bounds.min.z <= b.bounds.max.z && a.bounds.max.z >= b.bounds.min.z
+            {
+                let lo = if a.index < b.index { a.index } else { b.index }
+                let hi = if a.index < b.index { b.index } else { a.index }
+                if allow(lo, hi) {
+                    out.push(BodyPair { a: lo, b: hi })
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    // 2. Mobile vs Static
+    if nf > 0u64 {
+        let fixed = Vec.with_capacity<BroadInterval>(nf)
+        for i in 0u64..nf { fixed.push(fixed_in[i]) }
+        sort_intervals_x(mut fixed)
+
+        let fi_start: u64 = 0u64
+        // Sweep both sorted lists simultaneously using max_x tracking on `fixed`
+        let fixed_prefix_max = Vec.with_capacity<f64>(nf)
+        let running: f64 = -1.0e308
+        for i in 0u64..nf {
+            if fixed[i].bounds.max.x > running { running = fixed[i].bounds.max.x }
+            fixed_prefix_max.push(running)
+        }
+        let _ = fi_start
+        for i in 0u64..nm {
+            let a = mobile[i]
+            let ax_min = a.bounds.min.x
+            let ax_max = a.bounds.max.x
+            // Binary search first fixed interval whose prefix_max >= ax_min
+            let lo_idx: u64 = 0u64
+            let hi_idx: u64 = nf
+            while lo_idx < hi_idx {
+                let mid = lo_idx + (hi_idx - lo_idx) / 2u64
+                if fixed_prefix_max[mid] < ax_min {
+                    lo_idx = mid + 1u64
+                } else {
+                    hi_idx = mid
+                }
+            }
+            let j = lo_idx
+            while j < nf {
+                let b = fixed[j]
+                if b.bounds.min.x > ax_max { break }
+                if b.bounds.max.x >= ax_min
+                    && a.bounds.min.y <= b.bounds.max.y && a.bounds.max.y >= b.bounds.min.y
+                    && a.bounds.min.z <= b.bounds.max.z && a.bounds.max.z >= b.bounds.min.z
+                {
+                    let lo = if a.index < b.index { a.index } else { b.index }
+                    let hi = if a.index < b.index { b.index } else { a.index }
+                    if allow(lo, hi) {
+                        out.push(BodyPair { a: lo, b: hi })
+                    }
+                }
+                j += 1u64
+            }
+        }
+    }
+
+    sort_body_pairs(mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Character Locomotion (`MoveAndSlide`) matching `crates/world/src/physics/controller.rs`
+// ---------------------------------------------------------------------------
+
+priv const CTRL_SKIN: f64 = 0.00012
+
+pub struct QueryFilter {
+    pub layer: u32
+    pub mask: u32
+    pub ignore: Option<str>
+    pub sensors: bool
+    pub terrain: bool
+    pub limit: u64
+}
+
+pub fn QueryFilter.default() -> QueryFilter {
+    QueryFilter {
+        layer: 0xffffffffu32
+        mask: 0xffffffffu32
+        ignore: .None
+        sensors: false
+        terrain: true
+        limit: 64u64
+    }
+}
+
+priv fn filter_admits(f: QueryFilter, id: str, body: Body) -> bool {
+    if (body.layer & f.mask) == 0u32 || (body.mask & f.layer) == 0u32 { return false }
+    if !f.sensors && body.sensor { return false }
+    if f.ignore is .Some(ig) {
+        if ig == id { return false }
+    }
+    true
+}
+
+priv fn hit_from_cast(id: str, sensor: bool, move surface: Option<str>, cast: CastHit, travel_len: f64) -> Hit {
+    let dist = cast.fraction * travel_len
+    let pen = pe_math.f64_max(-cast.contact.gap, 0.0)
+    Hit {
+        id: id.clone()
+        sensor: sensor
+        point: arr_f32(cast.contact.p)
+        normal: arr_f32(cast.contact.n)
+        distance: zero_f32(dist.to_f32())
+        fraction: zero_f32(cast.fraction.to_f32())
+        penetration: zero_f32(pen.to_f32())
+        surface: move surface
+        triangle: if cast.feature.triangle == 0xffffffffu32 { .None } else { .Some(cast.feature.triangle) }
+        part: if cast.feature.part == 0xffffffffu32 { .None } else { .Some(cast.feature.part.to_u16()) }
+    }
+}
+
+priv fn hit_better(a: Hit, b: Hit) -> bool {
+    let fa = a.fraction.to_f64()
+    let fb = b.fraction.to_f64()
+    if fa != fb { return fa < fb }
+    if a.penetration != b.penetration { return a.penetration > b.penetration }
+    pe_codec.cmp_str_bytes(a.id, b.id) is .Less
+}
+
+/// Scans `Physics` for the closest solid hit along `d` from `(shape, p, q)`.
+pub fn physics_scan_first(
+    w: Physics,
+    terrain: Terrain,
+    shape: Shape,
+    p: pe_math.DVec3,
+    q: pe_math.DQuat,
+    d: pe_math.DVec3,
+    filter: QueryFilter,
+    use_target: bool,
+    ignore_extra: Option<str>,
+) -> Option<Hit> {
+    let d_zero = dvec3_is_zero(d)
+    let travel_len = d.length()
+    let sweep_b = shape_swept_bounds(shape, .None, p, q, d, pe_math.DVec3.zero(), pe_math.DVec3.zero()).grow(CAST_EPS)
+    let best: Option<Hit> = .None
+
+    // Check terrain first
+    if filter.terrain && !(terrain.form is .Void) && (w.config.terrain_layer & filter.mask) != 0u32 {
+        let skip_g = match ignore_extra { .Some(ig) => ig == GROUND_ID, .None => false }
+        if !skip_g {
+            if surface_cast_linear(shape, p, q, d, terrain, d_zero) is .Some(ch) {
+                let surf: Option<str> = match w.config.terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
+                best = .Some(hit_from_cast(GROUND_ID, false, move surf, ch, travel_len))
+            }
+        }
+    }
+
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        if !e.pose.enabled { continue }
+        if !filter_admits(filter, e.id, e.body) { continue }
+        if ignore_extra is .Some(ig) {
+            if ig == e.id { continue }
+        }
+        let ep = vec3_d(e.pose.translation)
+        let eq = quat_d(e.pose.rotation)
+        if use_target {
+            if e.target is .Some((tt, tr)) {
+                ep = vec3_d(tt)
+                eq = quat_d(tr)
+            }
+        }
+        let eb = shape_bounds(e.body.shape, e.mesh_tree, ep, eq)
+        if !sweep_b.intersects(eb) { continue }
+
+        let ch_opt: Option<CastHit> = if d_zero {
+            let patch = pair_contacts(shape, .None, p, q, e.body.shape, e.mesh_tree, ep, eq, 0.0)
+            match patch.deepest_feature() {
+                .Some((c, feat)) => {
+                    if (-c.gap) > 0.00001 {
+                        .Some(CastHit { fraction: 0.0, contact: c, feature: feat })
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        } else {
+            match e.body.shape {
+                .Mesh { .. } => .None
+                _ => {
+                    match cast_prim_linear(shape, p, q, d, e.body.shape, ep, eq) {
+                        .Some(ch) => {
+                            if ch.fraction > 0.0 || d.dot(ch.contact.n) < -1.0e-9 {
+                                .Some(ch)
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None
+                    }
+                }
+            }
+        }
+        if ch_opt is .Some(ch) {
+            let surf: Option<str> = match e.body.surface { .Some(s) => .Some(s.clone()), .None => .None }
+            let h = hit_from_cast(e.id.clone(), e.body.sensor, move surf, ch, travel_len)
+            let take = match best {
+                .None => true
+                .Some(old) => hit_better(h, old)
+            }
+            if take { best = .Some(move h) }
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn ctrl_travel(p: pe_math.DVec3, d: pe_math.DVec3, hit: Option<Hit>) -> pe_math.DVec3 {
+    match hit {
+        .Some(h) => p.add(d.normalize_or_zero().scale(pe_math.f64_max(h.distance.to_f64() - CTRL_SKIN, 0.0)))
+        .None => p.add(d)
+    }
+}
+
+/// Executes `CharacterMove` (`MoveAndSlide`) for kinematic body `idx` matching `controller.rs::plan`.
+pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterMove) -> Movement {
+    let e = w.entries[idx]
+    let filter = QueryFilter {
+        layer: e.body.layer
+        mask: e.body.mask
+        ignore: .Some(e.id.clone())
+        sensors: false
+        terrain: e.body.terrain
+        limit: 1u64
+    }
+    let up = pe_math.DVec3.unit_y()
+    let angle_rad = req.max_slope_degrees.to_f64() * (pe_math.PI_F64 / 180.0)
+    let (_, floor_y) = std.f64.sin_cos(angle_rad)
+
+    let start = vec3_d(e.pose.translation)
+    let p = start
+    let facing = quat_d(e.pose.rotation)
+    let requested_raw = vec3_d(req.displacement)
+    // One that falls by its script stays at the edge of the world, too (`eb89a7473`).
+    let requested = if physics_leaves(start, requested_raw) { pe_math.DVec3.zero() } else { requested_raw }
+    let remaining = requested
+    let snap = req.snap_distance.to_f64() + 3.0 * CTRL_SKIN
+
+    let floor = physics_scan_first(w, terrain, e.body.shape, p, facing, up.scale(-snap), filter, false, .None)
+    let standing = match floor {
+        .Some(h) => vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y
+        .None => false
+    }
+
+    let hits = Vec.new<Hit>()
+    let blocked = false
+
+    // Depenetration pass (up to 4 iterations)
+    for _ in 0u64..4u64 {
+        let .Some(h) = physics_scan_first(w, terrain, e.body.shape, p, facing, pe_math.DVec3.zero(), filter, true, .None) else {
+            break
+        }
+        p = p.add(vec3_d(h.normal).scale(h.penetration.to_f64() + CTRL_SKIN))
+        hits.push(move h)
+    }
+
+    let allow_snap = standing && remaining.dot(up) <= 0.0
+    let planes = Vec.new<pe_math.DVec3>()
+    let lifted = false
+    let max_slides = req.max_slides.to_u64()
+
+    for _ in 0u64..max_slides {
+        if remaining.length_squared() < 1.0e-14 { break }
+        let .Some(h) = physics_scan_first(w, terrain, e.body.shape, p, facing, remaining, filter, true, .None) else {
+            p = p.add(remaining)
+            remaining = pe_math.DVec3.zero()
+            break
+        }
+        let next = ctrl_travel(p, remaining, .Some(h.clone_hit()))
+        remaining = remaining.sub(next.sub(p))
+        p = next
+        let walkable = vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y
+        let n = vec3_d(h.normal).normalize()
+        if allow_snap && !lifted && walkable && h.id == GROUND_ID
+            && remaining.sub(up.scale(remaining.dot(up))).length_squared() > 1.0e-12
+        {
+            let lift = up.scale(2.0 * CTRL_SKIN)
+            let ceil_hit = physics_scan_first(w, terrain, e.body.shape, p, facing, lift, filter, true, .Some(GROUND_ID))
+            p = ctrl_travel(p, lift, ceil_hit)
+            lifted = true
+        }
+        hits.push(move h)
+        if !walkable {
+            blocked = true
+            let ny = n.dot(up)
+            if ny > 0.0 {
+                let wall = n.sub(up.scale(ny)).normalize_or_zero()
+                if remaining.dot(up) < 0.0 {
+                    remaining = remaining.sub(wall.scale(pe_math.f64_min(wall.dot(remaining), 0.0)))
+                } else {
+                    n = wall
+                }
+            }
+        }
+        if dvec3_is_zero(n) { break }
+        remaining = remaining.sub(n.scale(pe_math.f64_min(n.dot(remaining), 0.0)))
+        for pi in 0u64..planes.len() {
+            let old = planes[pi]
+            if old.dot(remaining) < -1.0e-9 {
+                let crease = old.cross(n).normalize_or_zero()
+                remaining = crease.scale(crease.dot(remaining))
+            }
+        }
+        planes.push(n)
+    }
+
+    if remaining.length_squared() > 1.0e-10 { blocked = true }
+
+    let ground: Option<Hit> = .None
+    if requested.dot(up) <= 0.0 {
+        let depth = if allow_snap { snap } else { 3.0 * CTRL_SKIN }
+        if physics_scan_first(w, terrain, e.body.shape, p, facing, up.scale(-depth), filter, true, .None) is .Some(h) {
+            if vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y {
+                p = ctrl_travel(p, up.scale(-depth), .Some(h.clone_hit()))
+                ground = .Some(move h)
+            }
+        }
+    }
+
+    let support: Option<str> = match ground { .Some(h) => .Some(h.id.clone()), .None => .None }
+    let normal: [f32; 3] = match ground { .Some(h) => h.normal, .None => [0.0f32, 0.0f32, 0.0f32] }
+    if ground is .Some(h) { hits.push(move h) }
+
+    Movement {
+        translation: arr_f32(p)
+        rotation: .None
+        displacement: arr_f32(p.sub(start))
+        grounded: support is .Some(_)
+        support: move support
+        normal: normal
+        stepped: false
+        blocked: blocked
+        hits: move hits
+    }
+}

@@ -1,0 +1,191 @@
+/// Opt-in single-point thermal blackbody reduction of a bounded hot gas volume.
+/// 1:1 deterministic port of `plugins/fluids/src/radiation.rs` (`f51dca77f`).
+/// Reads committed cell heat and concentration only; exposes live `pe_plugin.PluginLight`
+/// entries directly to core clustered lighting via `pe_plugin.LightFeed`.
+namespace pe_fluids
+
+priv const RAD_PI: f32 = 3.14159265358979323846264338327950288f32
+
+@derive(Copy, Eq, Show)
+pub struct Thermal {
+    pub enabled: bool
+    pub priority: u32
+    pub ambient: f32
+    pub peak: f32
+    pub emissivity: f32
+    pub area_density: f32
+    pub cutoff: f32
+    pub range: f32
+    pub scattering: f32
+}
+
+pub fn Thermal.default() -> Thermal {
+    Thermal {
+        enabled: false
+        priority: 0u32
+        ambient: 0.0f32
+        peak: 0.0f32
+        emissivity: 0.0f32
+        area_density: 0.0f32
+        cutoff: 0.0f32
+        range: 0.0f32
+        scattering: 0.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Emission {
+    pub tick: u32
+    pub contributing: u32
+    pub watts: f32
+    pub kelvin: f32
+    pub area: f32
+    pub flux: f32
+    pub rejected: bool
+    pub light: Option<pe_plugin.PluginLight>
+}
+
+pub fn Emission.default() -> Emission {
+    Emission {
+        tick: 0u32
+        contributing: 0u32
+        watts: 0.0f32
+        kelvin: 0.0f32
+        area: 0.0f32
+        flux: 0.0f32
+        rejected: false
+        light: .None
+    }
+}
+
+@deterministic @inline
+priv fn fourth(x: f32) -> f32 {
+    let y = x * x
+    y * y
+}
+
+/// Hemispherical tristimulus exitance per square metre. The Y lane integrates
+/// the photopic observer and therefore has units of lm/m^2.
+@deterministic
+priv fn spectral(t: f32) -> [f32; 3] {
+    let phase = (t - EXITANCE_LOW) / EXITANCE_STEP
+    let raw_i = if phase <= 0.0f32 { 0u64 } else { phase.to_u64() }
+    let i = min_u64(raw_i, 519u64)
+    let a = EXITANCE_XYZ[i]
+    let b = EXITANCE_XYZ[i + 1u64]
+    v_add(a, v_mul(v_sub(b, a), sat(phase - i.to_f32())))
+}
+
+/// D65 XYZ to linear sRGB. Gamut clip after summing over the entire region.
+@deterministic
+priv fn xyz_to_srgb(xyz: [f32; 3]) -> [f32; 3] {
+    let x = xyz[0u64]
+    let y = xyz[1u64]
+    let z = xyz[2u64]
+    let r = 3.24097f32 * x - 1.5373832f32 * y - 0.49861076f32 * z
+    let g = -0.96924365f32 * x + 1.8759675f32 * y + 0.04155506f32 * z
+    let b = 0.05563008f32 * x - 0.20397696f32 * y + 1.0569715f32 * z
+    let peak = max_f32(max_f32(max_f32(r, g), b), 1.0e-20f32)
+    [sat(r / peak), sat(g / peak), sat(b / peak)]
+}
+
+pub fn Thermal.from_config(cfg: RadiatorConfig) -> Thermal {
+    Thermal {
+        enabled: cfg.enabled
+        priority: cfg.priority
+        ambient: cfg.ambient_k
+        peak: cfg.full_heat_k
+        emissivity: cfg.emissivity
+        area_density: cfg.area_per_m3
+        cutoff: cfg.cutoff_lux
+        range: cfg.max_radius
+        scattering: cfg.scattering
+    }
+}
+
+pub fn Thermal.validate_domain(a: Domain) -> Option<EditError> {
+    if a.solver >= SOLVER_SHALLOW {
+        return .Some(EditError { code: 5u32, field: field_key("solver"), limit: 2u32 })
+    }
+    if a.mode != MODE_COMBINED {
+        return .Some(EditError { code: 5u32, field: field_key("mode"), limit: 3u32 })
+    }
+    .None
+}
+
+@deterministic
+pub fn Thermal.integrate(
+    th: Thermal,
+    a: Domain,
+    cells: [Cell],
+    old: Option<pe_plugin.PluginLight>,
+    tick: u32,
+) -> Emission {
+    let e = Emission.default()
+    e.tick = tick
+    e.kelvin = th.ambient
+    if !th.enabled || th.emissivity == 0.0f32 || th.area_density == 0.0f32 {
+        return e
+    }
+    let unit_area = a.dv() * th.area_density * th.emissivity
+    let background = fourth(th.ambient)
+    let xyz = ZERO
+    let centroid = ZERO
+    let n = min_u64(a.cells, cells.len())
+    for i in 0u64..n {
+        let c = cells[i]
+        if c.h <= 0.0f32 || c.d <= 0.0f32 || c.solid != 0.0f32 {
+            continue
+        }
+        let k = th.ambient + sat(c.h) * (th.peak - th.ambient)
+        let area = unit_area * sat(c.d)
+        e.area = e.area + area
+        if k > e.kelvin { e.kelvin = k }
+        e.watts = e.watts + area * EXITANCE_SIGMA * (fourth(k) - background)
+        if k < EXITANCE_LOW {
+            continue
+        }
+        let delta = v_mul(spectral(k), area)
+        xyz = v_add(xyz, delta)
+        centroid = v_add(centroid, v_mul(a.point(i), delta[1u64]))
+        e.contributing = e.contributing + 1u32
+    }
+    e.flux = xyz[1u64]
+    if e.flux < 0.01f32 {
+        return e
+    }
+    let position = a.world(v_mul(centroid, 1.0f32 / e.flux))
+    if !std.f32.is_finite(position[0u64]) || std.f32.abs(position[0u64]) > 10_000.0f32
+        || !std.f32.is_finite(position[1u64]) || std.f32.abs(position[1u64]) > 10_000.0f32
+        || !std.f32.is_finite(position[2u64]) || std.f32.abs(position[2u64]) > 10_000.0f32
+    {
+        e.rejected = true
+        return e
+    }
+    let lumens = min_f32(e.flux, 200_000.0f32)
+    let prev_pos = match old {
+        .Some(l) => if l.id == a.id { l.position } else { pe_math.Vec3.from_array(position) }
+        .None => pe_math.Vec3.from_array(position)
+    }
+    let previous_lumens = match old {
+        .Some(l) => if l.id == a.id { l.lumens } else { 0.0f32 }
+        .None => 0.0f32
+    }
+    let radius = clamp_f32(
+        sqrt_f32(max_f32(lumens, previous_lumens) / (4.0f32 * RAD_PI * th.cutoff)),
+        0.1f32,
+        th.range,
+    )
+    e.light = .Some(pe_plugin.PluginLight {
+        id: a.id
+        priority: th.priority
+        position: pe_math.Vec3.from_array(position)
+        previous_position: prev_pos
+        radius
+        color: pe_math.Vec3.from_array(xyz_to_srgb(xyz))
+        lumens
+        previous_lumens
+        scattering: th.scattering
+    })
+    e
+}

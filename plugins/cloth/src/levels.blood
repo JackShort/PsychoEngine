@@ -1,0 +1,428 @@
+/// Cosmetic LOD quality tier switching (`QualityRange`) with zero global mutable state.
+/// Exact 1:1 port of `plugins/cloth/src/levels.rs` (`f51dca77f`).
+namespace pe_cloth
+
+pub fn levels_select(qr_opt: Option<QualityRangeComponent>, resolving: bool) -> u32 fails { ClothError } {
+    let .Some(qr) = qr_opt else { return 0u32 }
+    if qr.near >= qr.far {
+        fail cloth_err("cloth QualityRange requires near < far")
+    }
+    if !resolving {
+        return 1u32 + if qr.selected { 1u32 } else { 0u32 }
+    }
+    let lower = if !qr.selected { qr.distance >= qr.far } else { qr.distance > qr.near }
+    1u32 + if lower { 1u32 } else { 0u32 }
+}
+
+pub fn levels_validate(rec: EntityClothRecords, mut d: Data) fails { ClothError } {
+    if d.level == 0u32 { return }
+    let .Some(qr) = rec.quality_range else {
+        fail cloth_err("cloth QualityRange missing during level validation")
+    }
+    let count = qr.reconstruct
+    if count > 0u32 {
+        let .Some(hc) = rec.edge_curves else { fail cloth_err("cloth QualityRange reconstruct requires EdgeCurves") }
+        let .Some(lc) = rec.lower_edge_curves else { fail cloth_err("cloth QualityRange reconstruct requires LowerEdgeCurves") }
+        let .Some(us) = rec.surface else { fail cloth_err("cloth QualityRange reconstruct requires Surface") }
+        let .Some(ls) = rec.lower_surface else { fail cloth_err("cloth QualityRange reconstruct requires LowerSurface") }
+        if hc.vertices != lc.vertices || hc.vertices != d.render.vertices || count != us.vertices || ls.vertices >= count {
+            fail cloth_err("cloth QualityRange reconstruct vertex count mismatch")
+        }
+        if d.level == 2u32 {
+            d.display = count
+        }
+    } else if rec.edge_curves.is_some() || rec.lower_edge_curves.is_some() {
+        fail cloth_err("cloth QualityRange with EdgeCurves requires reconstruct > 0")
+    }
+    let .Some(us) = rec.surface else { fail cloth_err("cloth QualityRange requires Surface") }
+    let .Some(ls) = rec.lower_surface else { fail cloth_err("cloth QualityRange requires LowerSurface") }
+    if us.authority || ls.authority || d.surface.authority || d.small
+        || (d.playback.enabled && !distance_enabled(rec.quality_range))
+    {
+        fail cloth_err("cloth QualityRange requires cosmetic-only full-layout surfaces")
+    }
+    let k = (2u32 * (d.level - 1u32)).to_u64()
+    if qr.identity[k] != d.surface.topology
+        || qr.identity[k + 1u64] != d.surface.binding
+        || qr.identity[0u64] == qr.identity[2u64]
+        || d.surface.quality != d.level - 1u32
+    {
+        fail cloth_err("cloth QualityRange identity/quality mismatch")
+    }
+}
+
+@deterministic
+priv fn project_triple(
+    old: Sheet,
+    triple: [u32; 3],
+    w: [f32; 3],
+) -> (pe_math.Vec3, pe_math.Vec3, Option<u64>) fails { ClothError } {
+    let i = triple[0u64].to_u64()
+    let k = triple[1u64].to_u64()
+    let l = triple[2u64].to_u64()
+    let b = w[0u64]; let c = w[1u64]; let h = w[2u64]
+    let a = 1.0f32 - b - c
+    let max_idx = if i > k { if i > l { i } else { l } } else { if k > l { k } else { l } }
+    if max_idx >= old.n.to_u64()
+        || std.f32.abs(a) > 2.0f32 || std.f32.abs(b) > 2.0f32 || std.f32.abs(c) > 2.0f32 || std.f32.abs(h) > 0.1f32
+    {
+        fail cloth_err("cloth QualityRange projection weights or indices out of bounds")
+    }
+    if i == k && k == l {
+        if b != 0.0f32 || c != 0.0f32 || h != 0.0f32 {
+            fail cloth_err("cloth QualityRange direct vertex copy must have zero barycentric offsets")
+        }
+        return (old.x[i], old.v[i], .Some(i))
+    }
+    if i == k || k == l || l == i {
+        fail cloth_err("cloth QualityRange degenerate projection triangle")
+    }
+    let x = old.x[i].scale(a).add(old.x[k].scale(b)).add(old.x[l].scale(c))
+    let v = old.v[i].scale(a).add(old.v[k].scale(b)).add(old.v[l].scale(c))
+    if h != 0.0f32 && old.tick != 0u32 {
+        let u = old.x[k].sub(old.x[i])
+        let wv = old.x[l].sub(old.x[i])
+        let n = u.cross(wv)
+        let length = vec_len(n)
+        if length <= 1.0e-8f32 {
+            fail cloth_err("cloth QualityRange degenerate projection normal")
+        }
+        let unit = n.scale(1.0f32 / length)
+        let dn = old.v[k].sub(old.v[i]).cross(wv).add(u.cross(old.v[l].sub(old.v[i])))
+        x = x.add(unit.scale(h))
+        v = v.add(dn.sub(unit.scale(unit.dot(dn))).scale(h / length))
+    }
+    if x.length_squared() > 1.0e10f32 || v.length_squared() > 1.0e8f32 {
+        fail cloth_err("cloth QualityRange projected state out of bounds")
+    }
+    (x, v, .None)
+}
+
+pub fn levels_restore(
+    mut p: Sheet,
+    old: Sheet,
+    d: Data,
+    qr: QualityRangeComponent,
+) fails { ClothError } {
+    let reducing = d.level == 2u32
+    let from: u64 = if reducing { 0u64 } else { 2u64 }
+    if old.owner != p.owner
+        || old.authority
+        || old.topology != qr.identity[from]
+        || old.binding != qr.identity[from + 1u64]
+        || old.mounts != p.mounts
+        || old.seams != p.seams
+        || old.rv != p.rv
+        || old.rf != p.rf
+        || old.n == p.n
+        || (old.n > p.n) != reducing
+    {
+        fail cloth_err("cloth QualityRange incompatible tier transfer")
+    }
+    let map_len = if reducing { qr.outward_len() } else { qr.inward_len() }
+    let w_len = if reducing { qr.to_lower.len() } else { qr.to_upper.len() }
+    if map_len < p.n.to_u64() || w_len < p.n.to_u64() {
+        fail cloth_err("cloth QualityRange transfer map shorter than target vertex count")
+    }
+    for j in 0u64..p.n.to_u64() {
+        let triple = if reducing { qr.outward_triple(j)? } else { qr.inward_triple(j)? }
+        let wt = if reducing { qr.to_lower[j] } else { qr.to_upper[j] }
+        let (x, v, source) = project_triple(old, triple, wt)?
+        p.x[j] = x
+        p.v[j] = v
+        if source is .Some(i) {
+            p.target[j] = old.target[i]
+            p.pinned[j] = old.pinned[i]
+        } else {
+            if reducing || d.anchors.slots[j] != 0u32 {
+                fail cloth_err("cloth QualityRange cannot interpolate anchored or reduced vertex")
+            }
+            p.target[j] = x
+        }
+    }
+    for i in 0u64..old.edits.len() {
+        let ed = old.edits[i]
+        if ed.property != 0u32 && !material_target(d, ed.region_id, ed.property) {
+            fail cloth_err("cloth QualityRange material edit target missing on destination tier")
+        }
+    }
+    for i in 0u64..p.mounts.to_u64() {
+        if p.bind[i].id != old.bind[i].id {
+            fail cloth_err("cloth QualityRange attachment ID mismatch across tiers")
+        }
+        p.bind[i] = old.bind[i].clone_att()
+    }
+    for i in 0u64..p.seams.to_u64() {
+        let seam = p.weld[i]
+        let prev = old.weld[i]
+        if seam.id != prev.id || seam.segment != prev.segment || seam.duration != prev.duration {
+            fail cloth_err("cloth QualityRange stitch mismatch across tiers")
+        }
+        let t_a = if reducing { qr.outward_triple(seam.a.to_u64())? } else { qr.inward_triple(seam.a.to_u64())? }
+        let t_b = if reducing { qr.outward_triple(seam.b.to_u64())? } else { qr.inward_triple(seam.b.to_u64())? }
+        if t_a[0u64] != prev.a || t_a[1u64] != prev.a || t_a[2u64] != prev.a
+            || t_b[0u64] != prev.b || t_b[1u64] != prev.b || t_b[2u64] != prev.b
+        {
+            fail cloth_err("cloth QualityRange stitch vertex mapping mismatch")
+        }
+        let next_st = prev
+        next_st.a = seam.a
+        next_st.b = seam.b
+        p.weld[i] = next_st
+    }
+    p.events = old.events
+    p.history = clone_vec_u32(old.history.view_of())
+    p.broken = old.broken
+    p.previous0 = old.previous0.clone_tr()
+    p.previous1 = old.previous1.clone_tr()
+    p.previous2 = old.previous2.clone_tr()
+    p.m = old.m
+    p.edits = clone_vec_edits(old.edits.view_of())
+    p.origin = old.origin
+    p.rebase = old.rebase
+    p.active = old.active
+    p.tick = old.tick
+    p.restart = old.restart
+}
+
+pub struct LevelTrace {
+    pub rows: Vec<[[u32; 4]; 4]>
+    pub errors: Vec<[[u32; 4]; 3]>
+}
+
+pub fn LevelTrace.new() -> LevelTrace {
+    LevelTrace {
+        rows: Vec.new<[[u32; 4]; 4]>()
+        errors: Vec.new<[[u32; 4]; 3]>()
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_step(h: u32, v: u32) -> u32 {
+    (h ^ v) * 16_777_619u32
+}
+
+pub fn LevelTrace.commit(
+    mut tr: LevelTrace,
+    p: Sheet,
+    old_opt: Option<Sheet>,
+    d: Data,
+    mut qr_opt: Option<QualityRangeComponent>,
+    tick: u32,
+    prev: u32,
+) fails { ClothError } {
+    if d.level == 0u32 { return }
+    let taken = std.mem.replace(mut qr_opt, Option<QualityRangeComponent>.None)
+    let .Some(qr) = move taken else { fail cloth_err("cloth QualityRange missing during commit") }
+    let owner_tok = fnv1a_32(p.owner)
+    let err_row: [[u32; 4]; 3] = [[0u32; 4]; 3]
+    err_row[0u64] = [tick, owner_tok, prev, p.topology]
+    if prev != 0u32 && prev != p.topology {
+        if old_opt is .Some(old_sheet) {
+            levels_measure(p, old_sheet, d, qr, mut err_row)?
+        }
+    }
+    let level = d.level - 1u32
+    let marker = qr.marker[level.to_u64()]
+    if marker >= p.n {
+        qr_opt = .Some(move qr)
+        fail cloth_err("cloth QualityRange marker index out of bounds")
+    }
+    qr.selected = level != 0u32
+    let j = marker.to_u64()
+    let pins: u32 = 0u32
+    let lim = if p.mounts.to_u64() < 32u64 { p.mounts.to_u64() } else { 32u64 }
+    for i in 0u64..lim {
+        if p.bind[i].attached { pins = pins | (1u32 << i.to_u32()) }
+    }
+    let fingerprint: u32 = 0u32
+    let edits: u32 = 0u32
+    for i in 0u64..p.edits.len() {
+        let item = p.edits[i]
+        if item.property == 0u32 { continue }
+        edits += 1u32
+        fingerprint = fnv_step(fingerprint, item.region_id)
+        fingerprint = fnv_step(fingerprint, item.property)
+        fingerprint = fnv_step(fingerprint, std.f32.to_bits(item.value))
+    }
+    let opening: u32 = 0u32
+    let ev_n = if p.events.to_u64() < p.history.len() { p.events.to_u64() } else { p.history.len() }
+    for i in 0u64..ev_n {
+        let ev = p.weld[p.history[i].to_u64()]
+        opening = fnv_step(opening, ev.id)
+        opening = fnv_step(opening, ev.segment)
+        opening = fnv_step(opening, ev.at)
+        opening = fnv_step(opening, ev.cause)
+    }
+    let row: [[u32; 4]; 4] = [[0u32; 4]; 4]
+    row[0u64] = [tick, owner_tok, p.topology, p.binding]
+    row[1u64] = [p.n, level, pins, edits | (p.events << 8u32) | (p.pinned[j] << 16u32)]
+    row[2u64] = pack_vec4_bits(p.x[j], 0.0f32)
+    row[2u64][3u64] = fingerprint
+    row[3u64] = pack_vec4_bits(p.v[j], 0.0f32)
+    row[3u64][3u64] = opening
+    tr.rows.push(row)
+    tr.errors.push(err_row)
+    qr_opt = .Some(move qr)
+}
+
+priv fn levels_measure(
+    p: Sheet,
+    old: Sheet,
+    d: Data,
+    qr: QualityRangeComponent,
+    mut row: [[u32; 4]; 3],
+) fails { ClothError } {
+    let reducing = d.level == 2u32
+    let map_len = if reducing { qr.inward_len() } else { qr.outward_len() }
+    let w_len = if reducing { qr.to_upper.len() } else { qr.to_lower.len() }
+    if map_len < old.n.to_u64() || w_len < old.n.to_u64() {
+        fail cloth_err("cloth QualityRange inverse map too short")
+    }
+    let sum0: f32 = 0.0f32; let sum1: f32 = 0.0f32
+    let peak0: f32 = 0.0f32; let peak1: f32 = 0.0f32
+    let worst0: u32 = 0u32; let worst1: u32 = 0u32
+    let kept: u32 = 0u32
+    for i in 0u64..old.n.to_u64() {
+        let triple = if reducing { qr.inward_triple(i)? } else { qr.outward_triple(i)? }
+        let wt = if reducing { qr.to_upper[i] } else { qr.to_lower[i] }
+        let (x, v, direct) = project_triple(p, triple, wt)?
+        let e0 = x.sub(old.x[i]).length_squared()
+        let e1 = v.sub(old.v[i]).length_squared()
+        if direct.is_some() {
+            if e0 != 0.0f32 || e1 != 0.0f32 {
+                fail cloth_err("cloth QualityRange direct copy error nonzero")
+            }
+            kept += 1u32
+        }
+        sum0 += e0; sum1 += e1
+        if e0 > peak0 { peak0 = e0; worst0 = i.to_u32() }
+        if e1 > peak1 { peak1 = e1; worst1 = i.to_u32() }
+    }
+    row[1u64] = [old.n, kept, worst0, worst1]
+    row[2u64] = [
+        std.f32.to_bits(sqrt_f32(peak0)),
+        std.f32.to_bits(sqrt_f32(peak1)),
+        std.f32.to_bits(sqrt_f32(sum0 / old.n.to_f32())),
+        std.f32.to_bits(sqrt_f32(sum1 / old.n.to_f32())),
+    ]
+}
+
+@deterministic @inline
+pub fn resolve_display_triangle(d: Data, tri: f32) -> Option<[u32; 3]> {
+    if d.display == 0u32 || !std.f32.is_finite(tri) || tri < 0.0f32 { return .None }
+    let raw = tri.to_u32()
+    if raw.to_f32() != tri { return .None }
+    if !d.render.display_faces.is_empty() {
+        let idx = raw.to_u64()
+        if idx >= d.render.display_faces.len() { return .None }
+        let f = d.render.display_faces[idx]
+        let a = f[0u64]; let b = f[1u64]; let c = f[2u64]
+        let mx = if a > b { if a > c { a } else { c } } else { if b > c { b } else { c } }
+        if mx < d.display && a != b && b != c && c != a { return .Some([a, b, c]) }
+        return .None
+    }
+    if raw < 256u32 || raw >= 256u32 + 96u32 * 96u32 * 96u32 { return .None }
+    let word = raw - 256u32
+    let a = word % 96u32
+    let b = (word / 96u32) % 96u32
+    let c = word / (96u32 * 96u32)
+    let mx = if a > b { if a > c { a } else { c } } else { if b > c { b } else { c } }
+    if mx < d.display && a != b && b != c && c != a { .Some([a, b, c]) } else { .None }
+}
+
+@deterministic @inline
+pub fn valid_triangle(d: Data, tri: f32) -> bool {
+    if d.display == 0u32 {
+        return std.f32.is_finite(tri) && tri >= 0.0f32 && tri < d.surface.triangles.to_f32()
+    }
+    resolve_display_triangle(d, tri).is_some()
+}
+
+priv fn old_point(out: Vec<[u32; 4]>, off_before: u64, i: u64) -> pe_math.Vec3 {
+    let row = out[off_before + i]
+    pe_math.Vec3.new(
+        std.f32.from_bits(row[0u64]),
+        std.f32.from_bits(row[1u64]),
+        std.f32.from_bits(row[2u64]),
+    )
+}
+
+pub fn levels_presentation(
+    p: Sheet,
+    old_opt: Option<Sheet>,
+    d: Data,
+    qr_opt: Option<QualityRangeComponent>,
+    prior_topology: u32,
+    mut out: Vec<[u32; 4]>,
+    normal: [pe_math.Vec3],
+) fails { ClothError } {
+    if d.display == 0u32 { return }
+    if p.n >= d.display || d.display.to_u64() > SAFE_MAX_COUNT {
+        fail cloth_err("cloth QualityRange invalid reconstruct display count")
+    }
+    let .Some(qr) = qr_opt else { fail cloth_err("cloth QualityRange missing for presentation reconstruct") }
+    if qr.inward_len() < d.display.to_u64() || qr.outward_len() < p.n.to_u64() || qr.to_upper.len() < d.display.to_u64() {
+        fail cloth_err("cloth QualityRange reconstruct tables too short")
+    }
+    let transferred = prior_topology != 0u32 && prior_topology != p.topology
+    let has_prev = false
+    let prev_x = Vec.new<pe_math.Vec3>()
+    if transferred {
+        let .Some(previous) = old_opt else { fail cloth_err("cloth QualityRange missing previous high-tier sheet") }
+        if previous.owner != p.owner || previous.n != d.display || previous.topology != prior_topology {
+            fail cloth_err("cloth QualityRange previous sheet topology mismatch")
+        }
+        has_prev = true
+        prev_x = clone_vec_vec3(previous.x.view_of())
+    }
+    let off_now = out[8u64][0u64].to_u64()
+    let off_before = out[8u64][1u64].to_u64()
+    let off_normal = out[8u64][2u64].to_u64()
+    let reset = std.f32.from_bits(out[7u64][3u64]) < 0.0f32
+    let next = p.n.to_u64()
+    for k in 0u64..d.display.to_u64() {
+        let triple = qr.inward_triple(k)?
+        let (now, _vel, source) = project_triple(p, triple, qr.to_upper[k])?
+        if source is .Some(low) {
+            let out_t = qr.outward_triple(low)?
+            let ku = k.to_u32()
+            if out_t[0u64] != ku || out_t[1u64] != ku || out_t[2u64] != ku {
+                fail cloth_err("cloth QualityRange outward mapping mismatch")
+            }
+            continue
+        }
+        if next >= d.display.to_u64() {
+            fail cloth_err("cloth QualityRange reconstructed vertex overflow")
+        }
+        let i = triple[0u64].to_u64(); let j = triple[1u64].to_u64(); let l = triple[2u64].to_u64()
+        let b = qr.to_upper[k][0u64]; let c = qr.to_upper[k][1u64]; let h = qr.to_upper[k][2u64]
+        let a = 1.0f32 - b - c
+        let prior = if reset {
+            now
+        } else if has_prev {
+            prev_x[k]
+        } else {
+            let u = old_point(out, off_before, i)
+            let v = old_point(out, off_before, j)
+            let wv = old_point(out, off_before, l)
+            let n = v.sub(u).cross(wv.sub(u))
+            u.scale(a).add(v.scale(b)).add(wv.scale(c)).add(n.scale(h / pe_math.f32_max(vec_len(n), 1.0e-8f32)))
+        }
+        let nv = normal[i].scale(a).add(normal[j].scale(b)).add(normal[l].scale(c))
+        if nv.length_squared() < 1.0e-10f32 {
+            nv = p.x[j].sub(p.x[i]).cross(p.x[l].sub(p.x[i]))
+        }
+        nv = nv.scale(1.0f32 / pe_math.f32_max(vec_len(nv), 1.0e-8f32))
+        let depth = pe_math.f32_max(p.depth[i] * a + p.depth[j] * b + p.depth[l] * c, 0.0f32)
+        let strain = pe_math.f32_max(p.strain[i] * a + p.strain[j] * b + p.strain[l] * c, 0.0f32)
+        out[off_now + next] = pack_vec4_bits(now, 0.0f32)
+        out[off_before + next] = pack_vec4_bits(prior, depth)
+        out[off_normal + next] = pack_vec4_bits(nv, strain)
+        next += 1u64
+    }
+    if next != d.display.to_u64() {
+        fail cloth_err("cloth QualityRange incomplete display reconstruction")
+    }
+    out[4u64][3u64] = 2u32 | (d.display << 8u32)
+}

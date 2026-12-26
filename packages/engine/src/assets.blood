@@ -1,0 +1,219 @@
+/// Immutable content-addressed asset registry, reference tracking (`asset_users`),
+/// distribution rights checks, and storage budget reporting matching `crates/engine/src/assets.rs`.
+namespace engine
+
+pub const MAX_ASSET_COUNT: u64 = 4096u64
+pub const MAX_ASSET_FILE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_ASSET_TOTAL_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+pub fn canonical_asset_source(digest: str, format: str) -> str {
+    "assets/data/${digest}.${format}"
+}
+
+pub fn is_supported_asset_format(fmt: str) -> bool {
+    fmt == "glb"
+        || fmt == "gltf"
+        || fmt == "png"
+        || fmt == "ttf"
+        || fmt == "otf"
+        || fmt == "glyphs"
+        || fmt == "svg"
+        || fmt == "wav"
+        || fmt == "sky"
+        || fmt == "surface"
+        || fmt == "prototype"
+        || fmt == "model"
+        || fmt == "profile"
+        || fmt == "light"
+}
+
+/// Finds all project references (entities, sky, UI, materials, material instances, audio cues,
+/// surface slots, recipes) that consume asset `asset_id` (`assets.rs::users`).
+pub fn asset_users(p: Project, asset_id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let needle = "\"${asset_id}\""
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let used = false
+        for ci in 0u64..e.components.len() {
+            if e.components.val_at_view(ci) is .Some(cjson) {
+                if cjson.contains(needle) {
+                    used = true
+                    break
+                }
+            }
+        }
+        if used { out.push(e.id.clone()) }
+    }
+    if p.game.sky_asset is .Some(sky) {
+        if sky == asset_id { out.push("environment.sky") }
+    }
+    if p.ui_json.contains(needle) {
+        out.push("ui:resource")
+    }
+    for i in 0u64..p.materials.len() {
+        if p.materials.key_at(i) is .Some(mid) && p.materials.val_at_view(i) is .Some(mjson) {
+            if mjson.contains(needle) { out.push("material:${mid}") }
+        }
+    }
+    for i in 0u64..p.material_instances.len() {
+        if p.material_instances.key_at(i) is .Some(iid) && p.material_instances.val_at_view(i) is .Some(ijson) {
+            if ijson.contains(needle) { out.push("materialInstance:${iid}") }
+        }
+    }
+    for i in 0u64..p.scene.recipes.len() {
+        if p.scene.recipes.key_at(i) is .Some(rk) && p.scene.recipes.val_at_view(i) is .Some(rjson) {
+            if rjson.contains(needle) { out.push("recipe:${rk}") }
+        }
+    }
+    if p.assets.get_view(asset_id) is .Some(asset) {
+        if asset.format == "wav" {
+            if parse_json_obj(asset.settings_json) is .Ok(sv) {
+                if j_opt_str(sv, "cue") is .Some(cue) {
+                    out.push("audio:${cue}")
+                }
+            }
+        } else if asset.format == "surface" {
+            if parse_json_obj(asset.settings_json) is .Ok(sv) {
+                if j_opt_u64(sv, "slot", 9999u64) is .Ok(slot) {
+                    if slot < 9999u64 { out.push("material:${slot}") }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Validates every asset record's digest, format, canonical source path, author, license,
+/// material slot uniqueness, and total byte budget (`assets.rs::validate`).
+pub fn validate_assets_list(p: Project) -> Vec<str> {
+    let issues = Vec.new<str>()
+    if p.assets.len() > MAX_ASSET_COUNT {
+        issues.push("asset count (${p.assets.len()}) exceeds project budget (${MAX_ASSET_COUNT})")
+    }
+    let total_bytes: u64 = 0u64
+    let used_slots = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
+            if !world.valid_id(k) {
+                issues.push("invalid asset ID '${k}'")
+            }
+            if a.bytes == 0u64 || a.bytes > MAX_ASSET_FILE_BYTES || !is_hex_64(a.digest) {
+                issues.push("invalid source metadata for asset '${k}'")
+            }
+            if !is_supported_asset_format(a.format) {
+                issues.push("unsupported format '${a.format}' for asset '${k}'")
+            }
+            if a.source != canonical_asset_source(a.digest, a.format) {
+                issues.push("asset '${k}' has noncanonical source path '${a.source}'")
+            }
+            if a.author.trim().len() == 0u64 || a.license.trim().len() == 0u64 {
+                issues.push("enter an author and license for asset '${k}'")
+            }
+            if a.format == "surface" {
+                if parse_json_obj(a.settings_json) is .Ok(sv) {
+                    if j_opt_u64(sv, "slot", 9999u64) is .Ok(slot) {
+                        if slot >= 64u64 {
+                            issues.push("invalid material slot on surface asset '${k}'")
+                        } else {
+                            let sk = "${slot}"
+                            if used_slots.contains(sk) {
+                                issues.push("duplicate material slot ${slot} on asset '${k}'")
+                            } else {
+                                let _ = used_slots.insert(sk, true)
+                            }
+                        }
+                    }
+                }
+            }
+            total_bytes += a.bytes
+        }
+    }
+    if total_bytes > MAX_ASSET_TOTAL_BYTES {
+        issues.push("total asset bytes (${total_bytes}) exceed budget (${MAX_ASSET_TOTAL_BYTES})")
+    }
+    issues
+}
+
+/// Checks that every runtime-referenced asset is valid and marked `distribute == true`.
+pub fn check_distribution_rights(p: Project) -> Result<(), EngineFault> {
+    let issues = validate_assets_list(p)
+    if !issues.is_empty() {
+        return .Err(EngineFault.new("validation_failed", issues[0u64]))
+    }
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
+            if !asset_users(p, k).is_empty() && !a.distribute {
+                return .Err(EngineFault.new(
+                    "rights_denied",
+                    "asset '${k}' lacks permission to distribute with the exported game",
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Registers an asset into `p` from inline payload bytes (computing BLAKE3 digest & canonical path).
+pub fn import_asset_bytes(
+    mut p: Project,
+    asset_id: str,
+    format: str,
+    payload: [u8],
+    author: str,
+    license: str,
+    distribute: bool,
+    settings_json: str,
+) -> Result<AssetRecord, EngineFault> {
+    let _ = check_id(asset_id)?
+    if !is_supported_asset_format(format) {
+        return .Err(EngineFault.new("invalid_request", "unsupported asset format '${format}'"))
+    }
+    if payload.len() == 0u64 {
+        return .Err(EngineFault.new("invalid_request", "asset payload cannot be empty"))
+    }
+    let digest = pe_codec.digest(payload)
+    let rec = AssetRecord {
+        id: asset_id.clone()
+        format: format.clone()
+        digest: digest.clone()
+        bytes: payload.len()
+        source: canonical_asset_source(digest, format)
+        author: author.clone()
+        license: license.clone()
+        distribute
+        settings_json: pe_codec.canonicalize_json(settings_json) catch { std.json.Bad { .. } => "{}" }
+    }
+    let _ = p.assets.insert(asset_id.clone(), rec.clone_asset())
+    .Ok(move rec)
+}
+
+/// Produces a JSON summary of asset storage usage (`assets.rs::source_usage`).
+pub fn source_usage_json(p: Project) -> str {
+    let total: u64 = 0u64
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"assets\":")
+    jb.push_u64(p.assets.len())
+    jb.push_raw(",\"limit\":")
+    jb.push_u64(MAX_ASSET_TOTAL_BYTES)
+    jb.push_raw(",\"entries\":[")
+    for i in 0u64..p.assets.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
+            total += a.bytes
+            jb.push_raw("{\"asset\":")
+            jb.push_str(k)
+            jb.push_raw(",\"format\":")
+            jb.push_str(a.format)
+            jb.push_raw(",\"bytes\":")
+            jb.push_u64(a.bytes)
+            jb.push_raw(",\"users\":")
+            jb.push_u64(asset_users(p, k).len())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("],\"bytes\":")
+    jb.push_u64(total)
+    jb.push_byte(125u8)
+    jb.into_str()
+}

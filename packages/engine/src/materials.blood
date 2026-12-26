@@ -1,0 +1,202 @@
+/// Material authoring, presets, WGSL identifier checking, color grading, and real GPU block
+/// texture baking (`MLB1` BC7 / ASTC 4x4 / ETC2 RGBA8 via `art.prepare_material_from_tile`)
+/// matching `crates/engine/src/materials.rs` and `crates/engine/src/grading.rs`.
+namespace engine
+
+pub struct MaterialPreset {
+    pub id: str
+    pub base_color: str
+    pub roughness: f32
+    pub metallic: f32
+    pub emissive: f32
+    pub summary: str
+}
+
+pub fn builtin_material_presets() -> Vec<MaterialPreset> {
+    let out = Vec.with_capacity<MaterialPreset>(8u64)
+    out.push(MaterialPreset { id: "stone", base_color: "#7a7d80", roughness: 0.86f32, metallic: 0.0f32, emissive: 0.0f32, summary: "Weathered matte masonry and rock" })
+    out.push(MaterialPreset { id: "metal", base_color: "#aeb6bf", roughness: 0.28f32, metallic: 1.0f32, emissive: 0.0f32, summary: "Brushed steel and structural alloy" })
+    out.push(MaterialPreset { id: "wood", base_color: "#8a6242", roughness: 0.72f32, metallic: 0.0f32, emissive: 0.0f32, summary: "Seasoned timber planks" })
+    out.push(MaterialPreset { id: "water", base_color: "#1b5e7a", roughness: 0.06f32, metallic: 0.0f32, emissive: 0.0f32, summary: "Clear reflective surface" })
+    out.push(MaterialPreset { id: "foliage", base_color: "#3f7a44", roughness: 0.65f32, metallic: 0.0f32, emissive: 0.0f32, summary: "Two-sided leaf canopy" })
+    out.push(MaterialPreset { id: "glass", base_color: "#d9f0ff", roughness: 0.05f32, metallic: 0.0f32, emissive: 0.0f32, summary: "Architectural glazing" })
+    out.push(MaterialPreset { id: "emissive", base_color: "#a4f0ff", roughness: 0.25f32, metallic: 0.0f32, emissive: 3.5f32, summary: "Self-lit indicator or beacon" })
+    out.push(MaterialPreset { id: "fabric", base_color: "#9a4c4c", roughness: 0.92f32, metallic: 0.0f32, emissive: 0.0f32, summary: "Woven cloth with soft sheen" })
+    out
+}
+
+pub fn find_material_preset(name: str) -> Option<MaterialPreset> {
+    let presets = builtin_material_presets()
+    for i in 0u64..presets.len() {
+        if presets[i].id == name {
+            let p = presets[i]
+            return .Some(MaterialPreset {
+                id: p.id.clone()
+                base_color: p.base_color.clone()
+                roughness: p.roughness
+                metallic: p.metallic
+                emissive: p.emissive
+                summary: p.summary.clone()
+            })
+        }
+    }
+    .None
+}
+
+pub fn material_presets_json() -> str {
+    let presets = builtin_material_presets()
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"presets\":[")
+    for i in 0u64..presets.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let p = presets[i]
+        jb.push_raw("{\"id\":")
+        jb.push_str(p.id)
+        jb.push_raw(",\"baseColor\":")
+        jb.push_str(p.base_color)
+        jb.push_raw(",\"roughness\":")
+        jb.push_f32(p.roughness)
+        jb.push_raw(",\"metallic\":")
+        jb.push_f32(p.metallic)
+        jb.push_raw(",\"emissive\":")
+        jb.push_f32(p.emissive)
+        jb.push_raw(",\"summary\":")
+        jb.push_str(p.summary)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Validates a WGSL identifier (`[A-Za-z_][A-Za-z0-9_]*`, non-empty, <= 64 bytes).
+pub fn valid_wgsl_ident(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let c0 = b[0u64]
+    let ok0 = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || c0 == 95u8
+    if !ok0 { return false }
+    for i in 1u64..n {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a material JSON definition (`roughness`/`metallic` in `[0,1]`, valid hex `baseColor`).
+pub fn validate_material_json(mat_id: str, raw_json: str) -> Result<(), EngineFault> {
+    let _ = check_id(mat_id)?
+    let v = parse_json_obj(raw_json)?
+    if j_opt_str(v, "baseColor") is .Some(col) {
+        if !world.valid_color(col) {
+            return .Err(EngineFault.new("validation_failed", "material '${mat_id}' has invalid baseColor '${col}'"))
+        }
+    }
+    let rough = j_opt_f64(v, "roughness", 0.5)
+    if rough < 0.0 || rough > 1.0 {
+        return .Err(EngineFault.new("validation_failed", "material '${mat_id}' roughness must be in 0..1"))
+    }
+    let metal = j_opt_f64(v, "metallic", 0.0)
+    if metal < 0.0 || metal > 1.0 {
+        return .Err(EngineFault.new("validation_failed", "material '${mat_id}' metallic must be in 0..1"))
+    }
+    .Ok(())
+}
+
+/// Sets or updates a material definition on `p` (`material.set`).
+pub fn set_material(mut p: Project, mat_id: str, spec_json: str) -> Result<str, EngineFault> {
+    validate_material_json(mat_id, spec_json)?
+    let canon = pe_codec.canonicalize_json(spec_json) catch { std.json.Bad { .. } => spec_json.clone() }
+    let _ = p.materials.insert(mat_id.clone(), canon.clone())
+    .Ok("{\"id\":\"${mat_id}\",\"digest\":\"${pe_codec.digest_str(canon)}\"}")
+}
+
+/// Creates or updates a material instance inheriting from a parent material (`material.instance`).
+pub fn set_material_instance(mut p: Project, inst_id: str, parent_id: str, params_json: str) -> Result<str, EngineFault> {
+    let _ = check_id(inst_id)?
+    if !p.materials.contains(parent_id) {
+        return .Err(EngineFault.new("validation_failed", "unknown parent material '${parent_id}'"))
+    }
+    let _ = parse_json_obj(params_json)?
+    let canon_params = pe_codec.canonicalize_json(params_json) catch { std.json.Bad { .. } => "{}" }
+    let body = "{\"parent\":\"${parent_id}\",\"params\":${canon_params}}"
+    let _ = p.material_instances.insert(inst_id.clone(), body.clone())
+    .Ok("{\"id\":\"${inst_id}\",\"parent\":\"${parent_id}\",\"digest\":\"${pe_codec.digest_str(body)}\"}")
+}
+
+pub fn remove_material(mut p: Project, id: str) -> Result<str, EngineFault> {
+    if p.material_instances.remove(id) is .Some(_) {
+        return .Ok("{\"removed\":\"${id}\",\"kind\":\"materialInstance\"}")
+    }
+    if p.materials.remove(id) is .Some(_) {
+        return .Ok("{\"removed\":\"${id}\",\"kind\":\"material\"}")
+    }
+    .Err(EngineFault.new("not_found", "unknown material or instance '${id}'"))
+}
+
+pub struct BakedMaterialResult {
+    pub slot: u32
+    pub edge: u32
+    pub bc7_bytes: u64
+    pub astc_bytes: u64
+    pub etc2_bytes: u64
+    pub bc7_digest: str
+    pub astc_digest: str
+    pub etc2_digest: str
+}
+
+/// Bakes a deterministic procedural material tile into real GPU block formats (`MLB1` BC7,
+/// ASTC 4x4, and ETC2 RGBA8) using pure-Venom `art.prepare_material_from_tile`!
+pub fn bake_material_tile(slot: u32, edge: u32, r_base: u8, g_base: u8, b_base: u8, roughness_u8: u8, metallic_u8: u8) -> Result<BakedMaterialResult, EngineFault> {
+    if edge < 4u32 || edge > 256u32 || (edge % 4u32) != 0u32 {
+        return .Err(EngineFault.new("invalid_request", "material tile edge must be a multiple of 4 in 4..256"))
+    }
+    let texels = edge.to_u64() * edge.to_u64()
+    let color = Vec.with_capacity<u8>(texels * 4u64)
+    let response = Vec.with_capacity<u8>(texels * 4u64)
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            let ripple = ((x ^ y) & 15u32).to_u8()
+            let r = if r_base.to_u32() + ripple.to_u32() > 255u32 { 255u8 } else { (r_base.to_u32() + ripple.to_u32()).to_u8() }
+            let g = if g_base.to_u32() + (ripple / 2u8).to_u32() > 255u32 { 255u8 } else { (g_base.to_u32() + (ripple / 2u8).to_u32()).to_u8() }
+            let b = b_base
+            color.push(r); color.push(g); color.push(b); color.push(255u8)
+            response.push(128u8); response.push(128u8); response.push(roughness_u8); response.push(metallic_u8)
+        }
+    }
+    let tile = art.MaterialTile { slot, edge, flags: 0u32, color: move color, response: move response }
+    let mlb_bc7 = art.prepare_material_from_tile(tile, .Bc7, edge)
+    let mlb_astc = art.prepare_material_from_tile(tile, .Astc4x4, edge)
+    let mlb_etc2 = art.prepare_material_from_tile(tile, .Etc2Rgba8, edge)
+
+    .Ok(BakedMaterialResult {
+        slot
+        edge
+        bc7_bytes: mlb_bc7.len()
+        astc_bytes: mlb_astc.len()
+        etc2_bytes: mlb_etc2.len()
+        bc7_digest: pe_codec.digest(mlb_bc7.view_of())
+        astc_digest: pe_codec.digest(mlb_astc.view_of())
+        etc2_digest: pe_codec.digest(mlb_etc2.view_of())
+    })
+}
+
+/// Validates and updates project color grading settings (`grading.rs`).
+pub fn set_grading(mut p: Project, grading_json: str) -> Result<str, EngineFault> {
+    let v = parse_json_obj(grading_json)?
+    let exp = j_opt_f64(v, "exposure", 1.05)
+    let contrast = j_opt_f64(v, "contrast", 1.0)
+    let sat = j_opt_f64(v, "saturation", 1.0)
+    if exp <= 0.0 || exp > 16.0 || contrast < 0.0 || contrast > 4.0 || sat < 0.0 || sat > 4.0 {
+        return .Err(EngineFault.new("validation_failed", "grading parameters out of range"))
+    }
+    let canon = pe_codec.canonicalize_json(grading_json) catch { std.json.Bad { .. } => grading_json.clone() }
+    p.game.grading_json = canon.clone()
+    p.game.exposure = exp.to_f32()
+    .Ok("{\"grading\":${canon}}")
+}
+
+pub fn inspect_grading(p: Project, rev: str) -> str {
+    "{\"revision\":\"${rev}\",\"exposure\":${pe_codec.fmt_f32_shortest(p.game.exposure)},\"grading\":${p.game.grading_json}}"
+}

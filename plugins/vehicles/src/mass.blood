@@ -1,0 +1,401 @@
+/// Composite rigid-body mass frame and energy-conserving physical separation.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/mass.rs` (`f51dca77f`).
+/// Resolves the retained solid assembly in deterministic slot order, verifies
+/// passive child releases against the incoming center-of-mass velocity field
+/// and rotational kinetic energy, and publishes a single atomic
+/// `BodyAction.MassProperties` edit on physics.
+namespace pe_vehicles
+
+priv const F32_EPSILON: f32 = 1.1920929e-7f32
+
+@deterministic
+priv fn mass_point(row: [f32; 4]) -> pe_math.Vec3 {
+    pe_math.Vec3.new(row[1u64], row[2u64], row[3u64])
+}
+
+@deterministic
+priv fn mass_close(x: f32, y: f32) -> bool {
+    std.f32.abs(x - y) <= 2.0e-5f32 * (1.0f32 + f32_max(std.f32.abs(x), std.f32.abs(y)))
+}
+
+@deterministic
+priv fn mass_same(a: pe_math.Vec3, b: pe_math.Vec3) -> bool {
+    mass_close(a.x, b.x) && mass_close(a.y, b.y) && mass_close(a.z, b.z)
+}
+
+@deterministic
+priv fn mass_same_origin(a: pe_math.Vec3, b: pe_math.Vec3) -> bool {
+    let aa = a.to_array()
+    let bb = b.to_array()
+    for i in 0u64..3u64 {
+        let lim = 2.0e-5f32 + 3.0f32 * F32_EPSILON * f32_max(std.f32.abs(aa[i]), std.f32.abs(bb[i]))
+        if std.f32.abs(aa[i] - bb[i]) > lim { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn spin_energy(b: BodySnapshot, frame: MassFrameData) -> f64 {
+    let w = Axes.of(frame.inertia_orientation)
+        .local(Axes.of(b.rotation).local(b.angular_velocity))
+        .to_array()
+    let value = 0.0
+    for i in 0u64..3u64 {
+        let rate = w[i].to_f64()
+        value = value + 0.5 * frame.inertia[i].to_f64() * rate * rate
+    }
+    value
+}
+
+@deterministic
+priv fn drift_energy(mass: f32, relative: pe_math.Vec3) -> f64 {
+    let vx = relative.x.to_f64()
+    let vy = relative.y.to_f64()
+    let vz = relative.z.to_f64()
+    0.5 * mass.to_f64() * (vx * vx + vy * vy + vz * vz)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Tensor {
+    pub diag: [f64; 3]
+    pub off: [f64; 3]
+}
+
+@deterministic
+priv fn Tensor.empty() -> Tensor {
+    Tensor { diag: [0.0, 0.0, 0.0], off: [0.0, 0.0, 0.0] }
+}
+
+@deterministic
+priv fn Tensor.add(mut t: Tensor, solid: [f32; 4], principal_diag: [f32; 3], off: [f32; 3], center: [f64; 3]) {
+    let p: [f32; 3] = [solid[1u64], solid[2u64], solid[3u64]]
+    let kg = solid[0u64].to_f64()
+    for i in 0u64..3u64 {
+        let j = (i + 1u64) % 3u64
+        let k = (i + 2u64) % 3u64
+        let x = p[j].to_f64() - center[j]
+        let y = p[k].to_f64() - center[k]
+        t.diag[i] = t.diag[i] + principal_diag[i].to_f64() + kg * (x * x + y * y)
+        t.off[i] = t.off[i] + off[i].to_f64() - kg * x * y
+    }
+}
+
+@deterministic
+priv fn Tensor.project(moments: [f32; 3], axes: Axes) -> Tensor {
+    let t = Tensor.empty()
+    let cx = axes.x_axis().to_array()
+    let cy = axes.y_axis().to_array()
+    let cz = axes.z_axis().to_array()
+    let cols: [[f64; 3]; 3] = [
+        [cx[0u64].to_f64(), cx[1u64].to_f64(), cx[2u64].to_f64()],
+        [cy[0u64].to_f64(), cy[1u64].to_f64(), cy[2u64].to_f64()],
+        [cz[0u64].to_f64(), cz[1u64].to_f64(), cz[2u64].to_f64()],
+    ]
+    for i in 0u64..3u64 {
+        for k in 0u64..3u64 {
+            let m = moments[k].to_f64()
+            let axis = cols[k]
+            t.diag[i] = t.diag[i] + m * axis[i] * axis[i]
+            t.off[i] = t.off[i] + m * axis[(i + 1u64) % 3u64] * axis[(i + 2u64) % 3u64]
+        }
+    }
+    t
+}
+
+@deterministic
+priv fn Tensor.matches(a: Tensor, b: Tensor) -> bool {
+    let scale = f64_max(f64_max(a.diag[0u64], a.diag[1u64]), a.diag[2u64])
+    let tol = 8.0e-6 * scale + 1.0e-12
+    for i in 0u64..3u64 {
+        if std.f64.abs(b.diag[i] - a.diag[i]) > tol || std.f64.abs(b.off[i] - a.off[i]) > tol {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn mass_aggregate(cfg: MassComponent, attached: [bool]) -> Option<(f32, [f32; 3], Tensor)> {
+    let cnt = cfg.count.to_u64()
+    let count = if cnt < attached.len() { cnt } else { attached.len() }
+    let mass = cfg.base[0u64].to_f64()
+    let center: [f64; 3] = [
+        mass * cfg.base[1u64].to_f64(),
+        mass * cfg.base[2u64].to_f64(),
+        mass * cfg.base[3u64].to_f64(),
+    ]
+    for i in 0u64..count {
+        if !attached[i] { continue }
+        let solid = cfg.solids[i]
+        let kg = solid[0u64].to_f64()
+        mass = mass + kg
+        for k in 0u64..3u64 {
+            center[k] = center[k] + solid[1u64 + k].to_f64() * kg
+        }
+    }
+    if cfg.base[0u64] < 0.001f32 || mass < 0.001 || mass > 1.0e6 {
+        return .None
+    }
+    for k in 0u64..3u64 { center[k] = center[k] / mass }
+    let tensor = Tensor.empty()
+    tensor.add(cfg.base, cfg.inertia, cfg.fixed_products, center)
+    for i in 0u64..count {
+        if attached[i] {
+            tensor.add(cfg.solids[i], cfg.moments[i], cfg.products[i], center)
+        }
+    }
+    .Some((mass.to_f32(), [center[0u64].to_f32(), center[1u64].to_f32(), center[2u64].to_f32()], tensor))
+}
+
+@deterministic
+priv fn released_frame(
+    cfg: MassComponent,
+    i: u64,
+    parent: BodySnapshot,
+    child: BodySnapshot,
+    physics: VehiclePhysicsWorld,
+) -> Option<f64> {
+    let .Some(frame) = physics.mass_frame(child.id) else { return .None }
+    if !mass_same(pe_math.Vec3.from_array(frame.center_of_mass), pe_math.Vec3.zero())
+        || !mass_close(frame.mass, cfg.solids[i][0u64])
+    {
+        return .None
+    }
+    let destination = Axes.of(parent.rotation)
+    let child_space = Axes.of(child.rotation)
+    let principal_axes_m = Axes.of(frame.inertia_orientation)
+    let axes = Axes { mat: destination.mat.transpose().mul_mat3(child_space.mat).mul_mat3(principal_axes_m.mat) }
+    let m_i = cfg.moments[i]
+    let p_i = cfg.products[i]
+    let desired = Tensor {
+        diag: [m_i[0u64].to_f64(), m_i[1u64].to_f64(), m_i[2u64].to_f64()]
+        off: [p_i[0u64].to_f64(), p_i[1u64].to_f64(), p_i[2u64].to_f64()]
+    }
+    if !desired.matches(Tensor.project(frame.inertia, axes)) {
+        return .None
+    }
+    .Some(spin_energy(child, frame) + drift_energy(frame.mass, child.velocity.sub(parent.velocity)))
+}
+
+priv fn bool_vecs_eq(a: [bool], b: [bool]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Reconcile the enabled part/wheel mask and prepared free bodies as one atomic
+/// transaction on `physics`. Returns the effective `MassFrameData` for this tick.
+@deterministic
+pub fn mass_prepare(
+    mut entry: VehicleEntry,
+    mut body: BodySnapshot,
+    tick: u32,
+    mut physics: VehiclePhysicsWorld,
+) -> MassFrameData fails { VehiclesError } {
+    let .Some(previous) = physics.mass_frame(body.id) else {
+        fail veh_err("vehicles.mass(40): missing mass frame on ${body.id}")
+    }
+    if entry.mass.is_none() { return previous }
+
+    let m_opt = std.mem.replace(mut entry.mass, Option<MassEntry>.None)
+    let .Some(mass_entry) = m_opt else { return previous }
+    let count = mass_entry.config.count.to_u64()
+    let wheel_offset = if mass_entry.config.wheel_slot_offset > 1u32 { mass_entry.config.wheel_slot_offset.to_u64() } else { 1u64 }
+    let wheel_count = entry.vehicle.count.to_u64()
+
+    let current_attached = Vec.with_capacity<bool>(count)
+    for i in 0u64..count {
+        let slot = if i < mass_entry.config.slots.len() { mass_entry.config.slots[i].to_u64() } else { 0u64 }
+        let on = if slot < wheel_offset {
+            match entry.parts {
+                .Some(p) => slot < p.config.count.to_u64() && p.config.is_slot_active(slot)
+                .None => false
+            }
+        } else {
+            let w = slot - wheel_offset
+            match entry.ground {
+                .Some(g) => w < wheel_count && g.config.is_slot_active(w)
+                .None => false
+            }
+        }
+        current_attached.push(on)
+    }
+
+    let low_mask = 0u32
+    for i in 0u64..count {
+        let slot = if i < mass_entry.config.slots.len() { mass_entry.config.slots[i] } else { 0u32 }
+        if current_attached[i] && slot < 32u32 {
+            low_mask = low_mask | (1u32 << slot)
+        }
+    }
+
+    mass_entry.config.ensure_len()
+    let first = mass_entry.runtime.updated == 0u32
+    let old = Vec.with_capacity<bool>(count)
+    if first {
+        for _i in 0u64..count { old.push(true) }
+    } else if mass_entry.runtime.attached.len() == count {
+        for i in 0u64..count { old.push(mass_entry.runtime.attached[i]) }
+    } else {
+        for i in 0u64..count {
+            let slot = mass_entry.config.slots[i]
+            old.push(slot < 32u32 && (mass_entry.runtime.mask & (1u32 << slot)) != 0u32)
+        }
+    }
+
+    if !first && bool_vecs_eq(old.view_of(), current_attached.view_of()) {
+        entry.mass = .Some(move mass_entry)
+        return previous
+    }
+
+    let axes = Axes.of(body.rotation)
+    let departing_j = 0.0
+    let release = false
+    let attached_flag = false
+    let seen_slots = Vec.new<u32>()
+    let seen_free = Vec.new<str>()
+
+    for i in 0u64..count {
+        let slot = mass_entry.config.slots[i]
+        let solid = mass_entry.config.solids[i]
+        let .Some(child_id_view) = mass_entry.config.free[i] else {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(41): missing free body at slot ${i}")
+        }
+        let child_id = child_id_view.clone()
+        let dup_slot = false
+        for k in 0u64..seen_slots.len() { if seen_slots[k] == slot { dup_slot = true; break } }
+        let dup_free = false
+        for k in 0u64..seen_free.len() { if seen_free[k] == child_id { dup_free = true; break } }
+        if solid[0u64] < 0.001f32 || child_id == body.id || dup_free || dup_slot {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(41): invalid detachable solid config at slot ${i}")
+        }
+        seen_slots.push(slot)
+        seen_free.push(child_id.clone())
+
+        let is_attached = current_attached[i]
+        if !first && old[i] == is_attached { continue }
+        let .Some(child) = physics.body_snapshot(child_id) else {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(42): unknown release body ${child_id}")
+        }
+        let live = child.enabled
+        if (!is_attached) != live || child.kind != .Dynamic || !mass_close(child.mass, solid[0u64]) {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(43): release body ${child_id} enabled/dynamic/mass mismatch")
+        }
+        if live {
+            let mount = body.world_point(mass_point(solid))
+            let lever = axes.world(mass_point(solid).sub(pe_math.Vec3.from_array(previous.center_of_mass)))
+            let expected_v = body.velocity.add(body.angular_velocity.cross(lever))
+            if !mass_same_origin(child.translation, mount)
+                || !mass_same(child.velocity, expected_v)
+                || !mass_same(child.angular_velocity, body.angular_velocity)
+            {
+                entry.mass = .Some(move mass_entry)
+                fail veh_err("vehicles.mass(44): release body ${child_id} pose or velocity handoff mismatch")
+            }
+            let .Some(dj) = released_frame(mass_entry.config, i, body, child, physics) else {
+                entry.mass = .Some(move mass_entry)
+                fail veh_err("vehicles.mass(46): release body ${child_id} tensor mismatch")
+            }
+            departing_j = departing_j + dj
+            release = true
+        } else if !first {
+            attached_flag = true
+        }
+    }
+
+    if release && attached_flag {
+        entry.mass = .Some(move mass_entry)
+        fail veh_err("vehicles.mass(47): cannot combine attach and release in the same tick")
+    }
+
+    let previous_tensor = Tensor.project(previous.inertia, Axes.of(previous.inertia_orientation))
+    if release {
+        let .Some((mass_old, center_old, expected)) = mass_aggregate(mass_entry.config, old.view_of()) else {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(45): invalid prior assembly")
+        }
+        if !mass_close(previous.mass, mass_old)
+            || !mass_same(pe_math.Vec3.from_array(previous.center_of_mass), pe_math.Vec3.from_array(center_old))
+            || !expected.matches(previous_tensor)
+        {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(46): incoming root mass frame does not match assembly")
+        }
+    }
+
+    let .Some((mass_new, center_new, tensor)) = mass_aggregate(mass_entry.config, current_attached.view_of()) else {
+        entry.mass = .Some(move mass_entry)
+        fail veh_err("vehicles.mass(45): invalid retained assembly")
+    }
+    let update = release
+        || attached_flag
+        || !mass_close(previous.mass, mass_new)
+        || !mass_same(pe_math.Vec3.from_array(previous.center_of_mass), pe_math.Vec3.from_array(center_new))
+        || !tensor.matches(previous_tensor)
+
+    let frame = previous
+    if update {
+        let .Some((principal_diag, q)) = principal_axes(tensor.diag, tensor.off) else {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(48): non-positive-definite principal inertia")
+        }
+        let props = MassFrameData {
+            mass: mass_new
+            center_of_mass: norm_v(center_new)
+            inertia: norm_v([principal_diag[0u64].to_f32(), principal_diag[1u64].to_f32(), principal_diag[2u64].to_f32()])
+            inertia_orientation: norm_q([q[0u64].to_f32(), q[1u64].to_f32(), q[2u64].to_f32(), q[3u64].to_f32()])
+            auto_inertia: false
+        }
+        if !tensor.matches(Tensor.project(props.inertia, Axes.of(props.inertia_orientation))) {
+            entry.mass = .Some(move mass_entry)
+            fail veh_err("vehicles.mass(48): principal frame reconstruction error")
+        }
+        let shift = body.angular_velocity.cross(
+            axes.world(pe_math.Vec3.from_array(center_new).sub(pe_math.Vec3.from_array(previous.center_of_mass))),
+        )
+        if release {
+            let before = spin_energy(body, previous)
+            let after = departing_j + spin_energy(body, props) + drift_energy(props.mass, shift)
+            let delta = after - before
+            let limit = 1.0e-4 + 1.0e-3 * before
+            if !std.f64.is_finite(delta) || std.f64.abs(delta) > limit {
+                entry.mass = .Some(move mass_entry)
+                fail veh_err("vehicles.mass(49): passive release energy drift exceeds limit")
+            }
+            mass_entry.runtime.handoff_energy = norm_q([before.to_f32(), after.to_f32(), delta.to_f32(), limit.to_f32()])
+            mass_entry.runtime.handoff_tick = tick
+        }
+        let edit = MassPropertiesPatch {
+            mass: .Some(props.mass)
+            inertia: .Some(props.inertia)
+            inertia_orientation: .Some(props.inertia_orientation)
+            center_of_mass: .Some(props.center_of_mass)
+            auto_inertia: false
+            keep: .Velocity
+        }
+        if (try physics.apply(body.id, BodyAction.MassProperties { patch: edit })) is .Err(e) {
+            entry.mass = .Some(move mass_entry)
+            fail e
+        }
+        body.mass = props.mass
+        body.axis_inertia = norm_v([tensor.diag[0u64].to_f32(), tensor.diag[1u64].to_f32(), tensor.diag[2u64].to_f32()])
+        body.velocity = body.velocity.add(shift)
+        frame = props
+    }
+
+    let c = frame.center_of_mass
+    mass_entry.runtime.updated = tick
+    mass_entry.runtime.mask = low_mask
+    mass_entry.runtime.attached = move current_attached
+    mass_entry.runtime.current = norm_q([frame.mass, c[0u64], c[1u64], c[2u64]])
+    mass_entry.runtime.current_inertia = norm_v(body.axis_inertia)
+    mass_entry.runtime.current_principal = norm_v(frame.inertia)
+    mass_entry.runtime.current_orientation = norm_q(frame.inertia_orientation)
+    entry.mass = .Some(move mass_entry)
+    frame
+}

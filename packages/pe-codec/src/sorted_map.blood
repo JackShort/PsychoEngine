@@ -1,0 +1,162 @@
+/// Deterministic lexicographically sorted map (`SortedMap<V>`) matching Rust `BTreeMap<String, V>`,
+/// plus UTF-8 byte-order string comparison/sorting and insertion-ordered map helpers.
+namespace pe_codec
+
+/// Compares two UTF-8 strings lexicographically by raw byte value (matching Rust `str::cmp`).
+pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let na: u64 = ab.len()
+    let nb: u64 = bb.len()
+    let n: u64 = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+/// Sorts `xs` in-place in deterministic lexicographical UTF-8 byte order.
+pub fn sort_strings(mut xs: Vec<str>) {
+    let n: u64 = xs.len()
+    if n <= 1u64 { return }
+    // Deterministic insertion sort (stable, zero extra allocation, fast for registries/JSON objects)
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && cmp_str_bytes(xs[j - 1u64], xs[j]) is .Greater {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Deterministic string-keyed map keeping keys in strict lexicographical UTF-8 byte order
+/// regardless of insertion or removal sequence (1:1 replacement for Rust `BTreeMap<String, V>`).
+pub struct SortedMap<V> {
+    priv keys_vec: Vec<str>
+    priv vals_vec: Vec<V>
+}
+
+pub fn SortedMap.new<V>() -> SortedMap<V> {
+    SortedMap { keys_vec: Vec.new<str>(), vals_vec: Vec.new<V>() }
+}
+
+pub fn SortedMap.with_capacity<V>(cap: u64) -> SortedMap<V> {
+    SortedMap {
+        keys_vec: Vec.with_capacity<str>(cap)
+        vals_vec: Vec.with_capacity<V>(cap)
+    }
+}
+
+@inline pub fn SortedMap.len<V>(m: SortedMap<V>) -> u64 { m.keys_vec.len() }
+@inline pub fn SortedMap.is_empty<V>(m: SortedMap<V>) -> bool { m.keys_vec.is_empty() }
+@inline pub fn SortedMap.keys_view<V>(m: SortedMap<V>) -> [str] { m.keys_vec.view_of() }
+
+priv fn sorted_find(keys: [str], key: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match cmp_str_bytes(keys[mid], key) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, lo)
+}
+
+pub fn SortedMap.contains<V>(m: SortedMap<V>, key: str) -> bool {
+    let (found, _idx) = sorted_find(m.keys_vec.view_of(), key)
+    found
+}
+
+pub fn SortedMap.get_view<V>(m: SortedMap<V>, key: str) -> Option<view V> {
+    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+    if !found { return .None }
+    m.vals_vec.get_view(idx)
+}
+
+pub fn SortedMap.get_cloned<V: std.Clone>(m: SortedMap<V>, key: str) -> Option<V> {
+    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+    if !found { return .None }
+    m.vals_vec.get_cloned(idx)
+}
+
+pub fn SortedMap.key_at<V>(m: SortedMap<V>, idx: u64) -> Option<view str> {
+    m.keys_vec.get_view(idx)
+}
+
+pub fn SortedMap.val_at_view<V>(m: SortedMap<V>, idx: u64) -> Option<view V> {
+    m.vals_vec.get_view(idx)
+}
+
+/// Inserts or replaces `key`, preserving strict lexicographical key order.
+/// Returns the previous value if `key` already existed.
+pub fn SortedMap.insert<V>(mut m: SortedMap<V>, move key: str, move value: V) -> Option<V> {
+    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+    if found {
+        let last = m.vals_vec.len()
+        m.vals_vec.push(move value)
+        m.vals_vec.swap(idx, last)
+        let old = m.vals_vec.pop() catch { NotFound => return .None }
+        return .Some(move old)
+    }
+    // Append then bubble into sorted slot `idx` without requiring `V: Clone`.
+    let n: u64 = m.keys_vec.len()
+    m.keys_vec.push(move key)
+    m.vals_vec.push(move value)
+    let j: u64 = n
+    while j > idx {
+        m.keys_vec.swap(j - 1u64, j)
+        m.vals_vec.swap(j - 1u64, j)
+        j -= 1u64
+    }
+    .None
+}
+
+/// Removes `key` if present, preserving strict lexicographical order of remaining entries.
+pub fn SortedMap.remove<V>(mut m: SortedMap<V>, key: str) -> Option<V> {
+    let (found, idx) = sorted_find(m.keys_vec.view_of(), key)
+    if !found { return .None }
+    let last: u64 = m.keys_vec.len() - 1u64
+    let j: u64 = idx
+    while j < last {
+        m.keys_vec.swap(j, j + 1u64)
+        m.vals_vec.swap(j, j + 1u64)
+        j += 1u64
+    }
+    m.keys_vec.truncate(last)
+    let removed = m.vals_vec.pop() catch { NotFound => return .None }
+    .Some(move removed)
+}
+
+pub fn SortedMap.clear<V>(mut m: SortedMap<V>) {
+    m.keys_vec.clear()
+    m.vals_vec.clear()
+}
+
+pub fn SortedMap.keys_cloned<V>(m: SortedMap<V>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(m.keys_vec.len())
+    for i in 0u64..m.keys_vec.len() {
+        out.push(m.keys_vec[i].clone())
+    }
+    out
+}
+
+pub fn SortedMap.clone_map<V: std.Clone>(m: SortedMap<V>) -> SortedMap<V> {
+    let out = SortedMap.with_capacity<V>(m.len())
+    for i in 0u64..m.keys_vec.len() {
+        out.keys_vec.push(m.keys_vec[i].clone())
+        out.vals_vec.push(m.vals_vec[i].clone())
+    }
+    out
+}
+
+/// Insertion-order-preserving deterministic map constructor (wraps `std.OrderedMap`).
+@inline
+pub fn ordered_map_new<K, V>() -> std.OrderedMap<K, V> {
+    std.OrderedMap.new<K, V>()
+}

@@ -1,0 +1,132 @@
+/// Pure-Blood linear-memory session & parity digest harness for freestanding
+/// `wasm32-unknown-unknown` execution via Node 24 (`--opt z --fp-strict`, 0 host imports).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_vehicles
+
+pub struct VehiclesWasmSession {
+    pub state: VehiclesState
+    pub tick: u32
+}
+
+/// Build the canonical electric-rover straight-line + cornering demo state (matching `use.psy` & Rust oracle).
+pub fn make_demo_electric_state(seed: u32) -> VehiclesState {
+    let proj = ProjectView.default()
+    let body = RigidBody.default_dynamic(1450.0f32, RigidShape.Box { half_extents: [0.88f32, 0.30f32, 1.90f32] })
+    let ent = EntityView.with_body("rover", [0.0f32, 0.63f32, 0.0f32], move body)
+    ent.attach_vehicle_data("Vehicle", jobj_empty())
+    ent.attach_vehicle_data("Ground", jobj_empty())
+    proj.entities.push(move ent)
+    VehiclesState.from_project(proj, VehiclesConfig.default(), seed) catch {
+        VehiclesError { .. } => VehiclesState.default()
+    }
+}
+
+/// Build the canonical combustion 6-speed sports-car state (matching Rust oracle `combustion` scenario).
+pub fn make_demo_combustion_state(seed: u32) -> VehiclesState {
+    let proj = ProjectView.default()
+    let body = RigidBody.default_dynamic(1450.0f32, RigidShape.Box { half_extents: [0.88f32, 0.30f32, 1.90f32] })
+    let ent = EntityView.with_body("rig", [0.0f32, 0.63f32, 0.0f32], move body)
+    ent.attach_vehicle_data("Vehicle", jobj_empty())
+    ent.attach_vehicle_data("Ground", jobj_empty())
+    ent.attach_vehicle_data("Drive", jobj_empty())
+    proj.entities.push(move ent)
+    VehiclesState.from_project(proj, VehiclesConfig.default(), seed) catch {
+        VehiclesError { .. } => VehiclesState.default()
+    }
+}
+
+/// Build a canonical multi-vehicle fleet state (N cars on flat terrain) for SimPool & Wasm benchmarks.
+pub fn make_demo_fleet_state(n: u64, seed: u32) -> VehiclesState {
+    let proj = ProjectView.default()
+    for i in 0u64..n {
+        let body = RigidBody.default_dynamic(1450.0f32, RigidShape.Box { half_extents: [0.88f32, 0.30f32, 1.90f32] })
+        let ent = EntityView.with_body("car_${i}", [i.to_f32() * 5.0f32, 0.63f32, 0.0f32], move body)
+        let vc = JObj.new()
+        let ctrls: [f32; 4] = [0.75f32, if (i % 2u64) == 0u64 { 0.15f32 } else { -0.15f32 }, 0.0f32, 0.0f32]
+        vc.put("controls", jvec4(ctrls))
+        ent.attach_vehicle_data("Vehicle", vc.build())
+        proj.entities.push(move ent)
+    }
+    VehiclesState.from_project(proj, VehiclesConfig.default(), seed) catch {
+        VehiclesError { .. } => VehiclesState.default()
+    }
+}
+
+/// Runs deterministic electric rover acceleration + braking + cornering and writes the 64-byte
+/// lowercase hex BLAKE3 digest of `PluginState.snapshot()` into `out_hex`, returning `64` on success.
+pub fn run_vehicles_electric_digest(ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let st = make_demo_electric_state(42u32)
+    let drive_args = jparse("{\"target\":\"rover\",\"throttle\":0.8,\"steer\":0.2,\"brake\":0.0,\"park\":0.0}") catch {
+        VehiclesError { .. } => return 0u32
+    }
+    if (try handle_vehicles_command(mut st, "drive", drive_args, 1u32)).is_err() { return 0u32 }
+    let dt = 1.0f32 / 60.0f32
+    for _t in 0u32..ticks {
+        if (try st.step_full_tick(dt)).is_err() { return 0u32 }
+    }
+    let hex: str = pe_plugin.PluginState.digest(st)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Runs deterministic combustion automatic-upshift scenario and writes 64-byte hex BLAKE3 digest.
+pub fn run_vehicles_combustion_digest(ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let st = make_demo_combustion_state(42u32)
+    let drive_args = jparse("{\"target\":\"rig\",\"throttle\":1.0,\"steer\":0.0,\"brake\":0.0,\"park\":0.0}") catch {
+        VehiclesError { .. } => return 0u32
+    }
+    if (try handle_vehicles_command(mut st, "drive", drive_args, 1u32)).is_err() { return 0u32 }
+    let dt = 1.0f32 / 60.0f32
+    for _t in 0u32..ticks {
+        if (try st.step_full_tick(dt)).is_err() { return 0u32 }
+    }
+    let hex: str = pe_plugin.PluginState.digest(st)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Opens a live vehicles Wasm session with a 4-car electric fleet.
+pub fn vehicles_session_open() -> u64 {
+    let st = make_demo_fleet_state(4u64, 42u32)
+    std.hot.box_new<VehiclesWasmSession>(VehiclesWasmSession { state: move st, tick: 0u32 })
+}
+
+pub fn vehicles_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<VehiclesWasmSession>(handle)
+}
+
+/// Steps the live Wasm session one 60 Hz tick and writes telemetry `[speed, rpm, contacts, yaw_rate]`
+/// for `car_0` into `out_telemetry` (length >= 4), returning `1` on success.
+pub fn vehicles_session_step(handle: u64, dt_sec: f32, mut out_telemetry: [f32]) -> u32 {
+    if out_telemetry.len() < 4u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<VehiclesWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VehiclesWasmSession>(handle, move s) }
+
+    if (try s.state.step_full_tick(dt_sec)).is_err() { return 0u32 }
+    s.tick = s.state.tick
+    if s.state.vehicles.get_view("car_0") is .Some(e) {
+        out_telemetry[0u64] = e.runtime.speed
+        out_telemetry[1u64] = e.runtime.motor_rpm
+        out_telemetry[2u64] = e.runtime.contacts.to_f32()
+        out_telemetry[3u64] = e.runtime.yaw_rate
+    }
+    1u32
+}
+
+/// Writes the 64-byte lowercase hex BLAKE3 digest of the live session's `VehiclesState` snapshot.
+pub fn vehicles_session_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<VehiclesWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VehiclesWasmSession>(handle, move s) }
+    let hex: str = pe_plugin.PluginState.digest(s.state)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}

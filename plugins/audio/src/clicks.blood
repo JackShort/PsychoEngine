@@ -1,0 +1,341 @@
+/// Fourth-difference click candidate localization and bidirectional AR(8)
+/// ridge-regularized least-squares click interpolation repair.
+/// 1:1 port of `plugins/audio/src/clicks.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+priv const CLICK_SIDE: u64 = 32u64
+priv const CLICK_ORDER: u64 = 8u64
+pub const CLICK_LIMIT: u64 = 4096u64
+priv const CLICK_FLOOR: f64 = 0.02
+priv const CLICK_CONTRAST: f64 = 10.0
+
+@derive(Copy, Eq, Show)
+pub enum ClickChannel {
+    Left
+    Right
+    Both
+}
+
+@deterministic @inline
+pub fn ClickChannel.mask(c: ClickChannel) -> u8 {
+    match c {
+        .Left => 1u8
+        .Right => 2u8
+        .Both => 3u8
+    }
+}
+
+pub fn ClickChannel.as_str(c: ClickChannel) -> str {
+    match c {
+        .Left => "left"
+        .Right => "right"
+        .Both => "both"
+    }
+}
+
+pub fn ClickChannel.parse(s: str) -> ClickChannel fails { AudioError } {
+    if s == "left" { return .Left }
+    if s == "right" { return .Right }
+    if s == "both" { return .Both }
+    fail audio_err("invalid click repair channel `${s}`")
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClickRegion {
+    pub start: u64
+    pub end: u64
+    pub channel: ClickChannel
+}
+
+pub fn ClickRegion.to_json(r: ClickRegion) -> std.json.Value {
+    let o = JObj.new()
+    o.put("start", ju64(r.start))
+    o.put("end", ju64(r.end))
+    o.put("channel", jstr(r.channel.as_str()))
+    o.build()
+}
+
+pub fn clicks_validate(regions: [ClickRegion], n: u64) -> u64 fails { AudioError } {
+    if regions.len() == 0u64 || regions.len() > CLICK_LIMIT {
+        fail audio_err("repairClicks requires 1..${CLICK_LIMIT} regions")
+    }
+    let work: u64 = 0u64
+    let max_end = sat_sub_u64(n, CLICK_SIDE)
+    for i in 0u64..regions.len() {
+        let r = regions[i]
+        let w = sat_sub_u64(r.end, r.start)
+        if w == 0u64 || w > CLICK_ORDER || r.start < CLICK_SIDE || r.end > max_end {
+            fail audio_err("region ${i} needs 1..8 frames and 32 intact frames on both sides")
+        }
+        for j in 0u64..i {
+            let other = regions[j]
+            if (r.channel.mask() & other.channel.mask()) != 0u8
+                && r.start < other.end + CLICK_SIDE
+                && other.start < r.end + CLICK_SIDE
+            {
+                fail audio_err("region ${i} overlaps a repair or its 32-frame same-channel context")
+            }
+        }
+        let ch_cnt: u64 = match r.channel { .Both => 2u64, _ => 1u64 }
+        work += ch_cnt * 16_384u64
+    }
+    work
+}
+
+@deterministic @inline
+priv fn click_residual(x: [[f32; 2]], i: u64, ch: u64) -> f64 {
+    let y0 = x[i][ch].to_f64()
+    let y1 = x[i - 1u64][ch].to_f64()
+    let y2 = x[i - 2u64][ch].to_f64()
+    let y3 = x[i - 3u64][ch].to_f64()
+    let y4 = x[i - 4u64][ch].to_f64()
+    (y0 + y4) - 4.0 * (y1 + y3) + 6.0 * y2
+}
+
+@deterministic
+pub fn clicks_scan(data: [[f32; 2]]) -> std.json.Value {
+    let hits = Vec.new<std.json.Value>()
+    let total: u64 = 0u64
+    let dense: u64 = 0u64
+    let edge: u64 = 0u64
+    let masked: u64 = 0u64
+    let has_span: [bool; 2] = [false, false]
+    let span_a: [u64; 2] = [0u64, 0u64]
+    let span_last: [u64; 2] = [0u64, 0u64]
+    let n = data.len()
+
+    let i: u64 = 4u64
+    while i <= n {
+        for ch in 0u64..2u64 {
+            if i < n && std.f64.abs(click_residual(data, i, ch)) >= CLICK_FLOOR {
+                if !has_span[ch] {
+                    has_span[ch] = true
+                    span_a[ch] = i
+                    span_last[ch] = i
+                } else {
+                    span_last[ch] = i
+                }
+                continue
+            }
+            if !has_span[ch] { continue }
+            let a = span_a[ch]
+            let last = span_last[ch]
+            if i < n && i - last <= 4u64 { continue }
+            has_span[ch] = false
+            let run = last + 1u64 - a
+            if run < 5u64 || run > CLICK_ORDER + 4u64 {
+                dense += 1u64
+                continue
+            }
+            let b = last - 3u64
+            if a < CLICK_SIDE || b + CLICK_SIDE > n {
+                edge += 1u64
+                continue
+            }
+            let power: f64 = 0.0
+            for k in (a - CLICK_SIDE + 4u64)..a {
+                let v = click_residual(data, k, ch)
+                power = power + v * v
+            }
+            for k in (b + 4u64)..(b + CLICK_SIDE) {
+                let v = click_residual(data, k, ch)
+                power = power + v * v
+            }
+            let rms = std.f64.sqrt(power / (2u64 * (CLICK_SIDE - 4u64)).to_f64())
+            let ra = std.f64.abs(click_residual(data, a, ch))
+            let rl = std.f64.abs(click_residual(data, last, ch))
+            let boundary = if ra < rl { ra } else { rl }
+            if boundary < CLICK_CONTRAST * rms {
+                masked += 1u64
+                continue
+            }
+            total += 1u64
+            if hits.len() < CLICK_LIMIT {
+                let channel = if ch == 0u64 { ClickChannel.Left } else { ClickChannel.Right }
+                let reg = ClickRegion { start: a, end: b, channel }
+                let row = JObj.new()
+                row.put("region", reg.to_json())
+                row.put("boundaryResidual", jf64(boundary))
+                row.put("contextRms", jf64(rms))
+                hits.push(row.build())
+            }
+        }
+        i += 1u64
+    }
+
+    let excl = JObj.new()
+    excl.put("width", ju64(dense))
+    excl.put("edge", ju64(edge))
+    excl.put("context", ju64(masked))
+    let omitted = total - hits.len()
+    let out = JObj.new()
+    out.put("sampleRate", ju64(RATE))
+    out.put("frames", ju64(n))
+    out.put("contextFrames", ju64(CLICK_SIDE))
+    out.put("maximumWidth", ju64(CLICK_ORDER))
+    out.put("threshold", jf64(CLICK_FLOOR))
+    out.put("minimumContrast", jf64(CLICK_CONTRAST))
+    out.put("method", jstr("fourthDifference"))
+    out.put("candidates", jlist(move hits))
+    out.put("total", ju64(total))
+    out.put("omitted", ju64(omitted))
+    out.put("excluded", excl.build())
+    out.build()
+}
+
+/// 8x8 symmetric positive-definite least-squares normal equation accumulator.
+priv struct ArFit {
+    normal: [f64; 64]
+    target: [f64; 8]
+}
+
+@deterministic
+priv fn ArFit.zero() -> ArFit {
+    ArFit { normal: [0.0; 64], target: [0.0; 8] }
+}
+
+@deterministic
+priv fn ArFit.observe(mut fit: ArFit, a: [f64; 8], b: f64) {
+    for i in 0u64..CLICK_ORDER {
+        let x = a[i]
+        fit.target[i] = fit.target[i] + x * b
+        let row_off = i * CLICK_ORDER
+        for j in 0u64..CLICK_ORDER {
+            fit.normal[row_off + j] = fit.normal[row_off + j] + x * a[j]
+        }
+    }
+}
+
+@deterministic
+priv fn ArFit.solve(mut fit: ArFit, n: u64) -> [f64; 8] fails { AudioError } {
+    let trace: f64 = 0.0
+    for i in 0u64..n { trace = trace + fit.normal[i * CLICK_ORDER + i] }
+    let ridge = 1.0e-12 + 1.0e-8 * trace / n.to_f64()
+    for i in 0u64..n {
+        fit.normal[i * CLICK_ORDER + i] = fit.normal[i * CLICK_ORDER + i] + ridge
+    }
+    for i in 0u64..n {
+        let pivot = fit.normal[i * CLICK_ORDER + i]
+        if !std.f64.is_finite(pivot) || pivot <= 0.0 {
+            fail audio_err("unstable repair model")
+        }
+        for j in (i + 1u64)..n {
+            let k = fit.normal[j * CLICK_ORDER + i] / pivot
+            for t in (i + 1u64)..n {
+                fit.normal[j * CLICK_ORDER + t] = fit.normal[j * CLICK_ORDER + t] - k * fit.normal[i * CLICK_ORDER + t]
+            }
+            fit.target[j] = fit.target[j] - k * fit.target[i]
+        }
+    }
+    let x: [f64; 8] = [0.0; 8]
+    let rev: u64 = n
+    while rev > 0u64 {
+        let i = rev - 1u64
+        let y = fit.target[i]
+        for j in (i + 1u64)..n {
+            y = y - fit.normal[i * CLICK_ORDER + j] * x[j]
+        }
+        x[i] = y / fit.normal[i * CLICK_ORDER + i]
+        rev -= 1u64
+    }
+    x
+}
+
+@deterministic
+priv fn click_interpolate(data: [[f32; 2]], r: ClickRegion, ch: u64) -> [f64; 8] fails { AudioError } {
+    let model = ArFit.zero()
+    let peak: f64 = 0.0
+    let side_starts: [u64; 2] = [r.start - CLICK_SIDE, r.end]
+    for si in 0u64..2u64 {
+        let s0 = side_starts[si]
+        let win_count = CLICK_SIDE - CLICK_ORDER
+        for wi in 0u64..win_count {
+            let w0 = s0 + wi
+            // Forward (reverse = false)
+            let row_f: [f64; 8] = [0.0; 8]
+            for k in 0u64..CLICK_ORDER {
+                row_f[k] = data[w0 + (CLICK_ORDER - (k + 1u64))][ch].to_f64()
+            }
+            model.observe(row_f, data[w0 + CLICK_ORDER][ch].to_f64())
+            // Reverse (reverse = true)
+            let row_r: [f64; 8] = [0.0; 8]
+            for k in 0u64..CLICK_ORDER {
+                row_r[k] = data[w0 + (k + 1u64)][ch].to_f64()
+            }
+            model.observe(row_r, data[w0][ch].to_f64())
+        }
+        for fi in 0u64..CLICK_SIDE {
+            let av = std.f64.abs(data[s0 + fi][ch].to_f64())
+            if av > peak { peak = av }
+        }
+    }
+    let coeff = model.solve(CLICK_ORDER)?
+    let width = r.end - r.start
+    let gap = ArFit.zero()
+    for i in 0u64..(width + CLICK_ORDER) {
+        // Forward
+        let row_f: [f64; 8] = [0.0; 8]
+        let known_f: f64 = 0.0
+        for k in 0u64..=CLICK_ORDER {
+            let at = r.start + i - k
+            let w = if k == 0u64 { 1.0 } else { -coeff[k - 1u64] }
+            if at >= r.start && at < r.end {
+                row_f[at - r.start] = w
+            } else {
+                known_f = known_f + w * data[at][ch].to_f64()
+            }
+        }
+        gap.observe(row_f, -known_f)
+
+        // Reverse
+        let row_r: [f64; 8] = [0.0; 8]
+        let known_r: f64 = 0.0
+        for k in 0u64..=CLICK_ORDER {
+            let at = r.end - 1u64 + k - i
+            let w = if k == 0u64 { 1.0 } else { -coeff[k - 1u64] }
+            if at >= r.start && at < r.end {
+                row_r[at - r.start] = w
+            } else {
+                known_r = known_r + w * data[at][ch].to_f64()
+            }
+        }
+        gap.observe(row_r, -known_r)
+    }
+    let out = gap.solve(width)?
+    let limit = if peak <= 1.0 {
+        let m = 1.12 * peak
+        let cap = 32767.0 / 32768.0
+        if m < cap { m } else { cap }
+    } else {
+        peak
+    }
+    for i in 0u64..width {
+        if !std.f64.is_finite(out[i]) { fail audio_err("nonfinite click interpolation") }
+        out[i] = pe_math.f64_clamp(out[i], -limit, limit)
+    }
+    out
+}
+
+@deterministic
+pub fn clicks_repair(source: [[f32; 2]], mut output: [[f32; 2]], regions: [ClickRegion]) fails { AudioError } {
+    for ri in 0u64..regions.len() {
+        let r = regions[ri]
+        let mask = r.channel.mask()
+        for ch in 0u64..2u64 {
+            let bit: u8 = if ch == 0u64 { 1u8 } else { 2u8 }
+            if (mask & bit) != 0u8 {
+                let fit = click_interpolate(source, r, ch)?
+                let width = r.end - r.start
+                for wi in 0u64..width {
+                    let cur = output[r.start + wi]
+                    if ch == 0u64 {
+                        output[r.start + wi] = [fit[wi].to_f32(), cur[1u64]]
+                    } else {
+                        output[r.start + wi] = [cur[0u64], fit[wi].to_f32()]
+                    }
+                }
+            }
+        }
+    }
+}

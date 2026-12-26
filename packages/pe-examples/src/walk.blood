@@ -1,0 +1,306 @@
+/// Pure-Venom `@deterministic` port of `examples/programs/lib/walk.psy`.
+///
+/// Shared kinematic character locomotion & 1st/3rd-person camera controller used by
+/// `witchlight` and `low-signal`. Uses Venom v4's first-class `Vec2`/`Vec3`/`Quat`,
+/// native operators, and `.xz` swizzles.
+namespace pe_examples
+
+@derive(Eq, Show)
+pub struct WalkMotion {
+    pub yaw: f64
+    pub pitch: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub heading: f64
+    pub has_heading: bool
+    pub facing: f64
+    pub has_facing: bool
+    pub last_x: f64
+    pub last_z: f64
+    pub has_last: bool
+    pub phase: f64
+    pub arm: f64
+}
+
+@deterministic
+pub fn WalkMotion.default() -> WalkMotion {
+    WalkMotion {
+        yaw: 0.0
+        pitch: 0.0
+        vx: 0.0
+        vy: 0.0
+        vz: 0.0
+        heading: 0.0
+        has_heading: false
+        facing: 0.0
+        has_facing: false
+        last_x: 0.0
+        last_z: 0.0
+        has_last: false
+        phase: 0.0
+        arm: 1.0
+    }
+}
+
+@deterministic
+pub fn WalkMotion.clone_wm(m: WalkMotion) -> WalkMotion {
+    WalkMotion {
+        yaw: m.yaw, pitch: m.pitch, vx: m.vx, vy: m.vy, vz: m.vz,
+        heading: m.heading, has_heading: m.has_heading, facing: m.facing, has_facing: m.has_facing,
+        last_x: m.last_x, last_z: m.last_z, has_last: m.has_last, phase: m.phase, arm: m.arm,
+    }
+}
+
+pub fn WalkMotion.append_json(m: WalkMotion, mut jb: world.JsonBuf) {
+    jb.push_raw("{\"yaw\":")
+    jb.push_f64(m.yaw)
+    jb.push_raw(",\"pitch\":")
+    jb.push_f64(m.pitch)
+    jb.push_raw(",\"vx\":")
+    jb.push_f64(m.vx)
+    jb.push_raw(",\"vy\":")
+    jb.push_f64(m.vy)
+    jb.push_raw(",\"vz\":")
+    jb.push_f64(m.vz)
+    jb.push_raw(",\"heading\":")
+    jb.push_f64(m.heading)
+    jb.push_raw(",\"hasHeading\":")
+    jb.push_bool(m.has_heading)
+    jb.push_raw(",\"facing\":")
+    jb.push_f64(m.facing)
+    jb.push_raw(",\"hasFacing\":")
+    jb.push_bool(m.has_facing)
+    jb.push_raw(",\"lastX\":")
+    jb.push_f64(m.last_x)
+    jb.push_raw(",\"lastZ\":")
+    jb.push_f64(m.last_z)
+    jb.push_raw(",\"hasLast\":")
+    jb.push_bool(m.has_last)
+    jb.push_raw(",\"phase\":")
+    jb.push_f64(m.phase)
+    jb.push_raw(",\"arm\":")
+    jb.push_f64(m.arm)
+    jb.push_byte(125u8)
+}
+
+pub fn WalkMotion.from_json(v: std.json.Value) -> WalkMotion {
+    WalkMotion {
+        yaw: j_f64(v, "yaw", 0.0)
+        pitch: j_f64(v, "pitch", 0.0)
+        vx: j_f64(v, "vx", 0.0)
+        vy: j_f64(v, "vy", 0.0)
+        vz: j_f64(v, "vz", 0.0)
+        heading: j_f64(v, "heading", 0.0)
+        has_heading: j_bool(v, "hasHeading", false)
+        facing: j_f64(v, "facing", 0.0)
+        has_facing: j_bool(v, "hasFacing", false)
+        last_x: j_f64(v, "lastX", 0.0)
+        last_z: j_f64(v, "lastZ", 0.0)
+        has_last: j_bool(v, "hasLast", false)
+        phase: j_f64(v, "phase", 0.0)
+        arm: j_f64(v, "arm", 1.0)
+    }
+}
+
+@derive(Eq, Show)
+pub struct WalkOptions {
+    pub height: f64
+    pub eye_height: f64
+    pub look_speed: f64
+    pub speed: f64
+    pub response: f64
+    pub stride: f64
+    pub sway: f64
+    pub fov: f64
+    pub face_motion: bool
+    pub locked: bool
+    pub distance: f64
+    pub pivot: f64
+    pub lift: f64
+    pub shoulder: f64
+    pub jump: f64
+    pub has_camera_arm: bool
+}
+
+@deterministic
+pub fn WalkOptions.default() -> WalkOptions {
+    WalkOptions {
+        height: 0.86
+        eye_height: 1.62
+        look_speed: 2.25
+        speed: 3.9
+        response: 19.0
+        stride: 1.65
+        sway: 0.014
+        fov: 68.0
+        face_motion: false
+        locked: false
+        distance: 0.0
+        pivot: 1.22
+        lift: 0.72
+        shoulder: 0.0
+        jump: 0.0
+        has_camera_arm: false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalkInput {
+    pub move_x: f64
+    pub move_y: f64
+    pub look_x: f64
+    pub look_y: f64
+}
+
+@derive(Eq, Show)
+pub struct WalkResult {
+    pub next_pos: Vec3
+    pub displacement: Vec3
+    pub rotation: Quat
+    pub camera: CameraOut
+    pub speed: f64
+    pub footstep: bool
+    pub feet: Vec3
+    pub heading: f64
+    pub forward: Vec3
+}
+
+/// Deterministic 1:1 port of `examples/programs/lib/walk.psy::walk`.
+@deterministic
+pub fn walk_step(
+    mut s: WalkMotion,
+    pos: Vec3,
+    grounded: bool,
+    inp: WalkInput,
+    tick: u32,
+    dt: f64,
+    o: WalkOptions,
+) -> WalkResult {
+    let up = o.height
+    let eye_h = o.eye_height
+    s.yaw = s.yaw + inp.look_x * dt * o.look_speed
+    s.pitch = clamp64(s.pitch + inp.look_y * dt * 1.33, -1.19, 1.14)
+
+    let dx = inp.move_x
+    let dz = inp.move_y
+    let sin_y = std.f64.sin(s.yaw)
+    let cos_y = std.f64.cos(s.yaw)
+    let in_len = max64(1.0, std.f64.sqrt(dx * dx + dz * dz))
+    let gain = if o.locked { 0.0 } else { o.speed / in_len }
+    let approach = 1.0 - std.f64.exp(-o.response * dt)
+
+    s.vx = s.vx * (1.0 - approach) + (cos_y * dx + sin_y * dz) * gain * approach
+    s.vz = s.vz * (1.0 - approach) + (sin_y * dx - cos_y * dz) * gain * approach
+    let planar_speed = std.f64.sqrt(s.vx * s.vx + s.vz * s.vz)
+    if planar_speed < 0.008 {
+        s.vx = 0.0
+        s.vz = 0.0
+    }
+    s.vy = if grounded { 0.0 } else { max64(-19.0, s.vy - dt * 19.0) }
+    if o.jump > 0.0 && grounded && !o.locked {
+        s.vy = o.jump
+    }
+
+    let disp = Vec3.new((s.vx * dt).to_f32(), (s.vy * dt).to_f32(), (s.vz * dt).to_f32())
+    if planar_speed > 0.12 {
+        s.heading = std.f64.atan2(s.vx, -s.vz)
+        s.has_heading = true
+    }
+    let angle = if o.face_motion {
+        if s.has_heading { s.heading } else { s.yaw }
+    } else {
+        s.yaw
+    }
+    let cur_facing = if s.has_facing { s.facing } else { angle }
+    let d_raw = angle - cur_facing
+    let d = std.f64.atan2(std.f64.sin(d_raw), std.f64.cos(d_raw))
+    s.facing = cur_facing + d * min64(1.0, dt * 16.0)
+    s.has_facing = true
+
+    let rotation = Quat.new(
+        0.0f32,
+        (-std.f64.sin(s.facing * 0.5)).to_f32(),
+        0.0f32,
+        std.f64.cos(s.facing * 0.5).to_f32(),
+    )
+
+    // Use Venom v4 `.xz` swizzle for planar stride tracking
+    let p_xz: Vec2 = pos.xz
+    let actual = if s.has_last {
+        let d_xz = p_xz - Vec2.new(s.last_x.to_f32(), s.last_z.to_f32())
+        d_xz.length().to_f64()
+    } else {
+        0.0
+    }
+    s.last_x = pos.x.to_f64()
+    s.last_z = pos.z.to_f64()
+    s.has_last = true
+
+    let prev_phase = s.phase
+    s.phase = prev_phase + actual / o.stride
+    let footstep = js_floor_i64(prev_phase * 2.0) != js_floor_i64(s.phase * 2.0) && grounded
+    let sway = std.f64.sin(6.283185 * s.phase) * min64(planar_speed, 1.0) * o.sway
+
+    let cos_p = std.f64.cos(s.pitch)
+    let sin_p = std.f64.sin(s.pitch)
+    let forward = Vec3.new((sin_y * cos_p).to_f32(), sin_p.to_f32(), (-cos_y * cos_p).to_f32())
+
+    let cam: CameraOut = if o.distance > 0.0 {
+        let offset = o.shoulder
+        let pivot = Vec3.new(
+            (pos.x.to_f64() + cos_y * offset).to_f32(),
+            (pos.y.to_f64() + o.pivot - up).to_f32(),
+            (pos.z.to_f64() + sin_y * offset).to_f32(),
+        )
+        let arm_vec = Vec3.new(
+            (-forward.x.to_f64() * o.distance).to_f32(),
+            (o.lift - forward.y.to_f64() * o.distance).to_f32(),
+            (-forward.z.to_f64() * o.distance).to_f32(),
+        )
+        let prev_arm = s.arm
+        if o.has_camera_arm {
+            s.arm = 1.0
+        } else {
+            s.arm = min64(1.0, prev_arm + (1.0 - prev_arm) * dt * 9.0)
+        }
+        let eye = pivot + arm_vec * s.arm.to_f32()
+        let target = pivot + forward * 1.4f32
+        CameraOut {
+            eye
+            target
+            fov: o.fov.to_f32()
+            roll: 0.0f32
+            cut: tick == 1u32 || (prev_arm - s.arm) > 0.5
+        }
+    } else {
+        let h = pos.y.to_f64() + eye_h - up
+        let eye = Vec3.new(
+            (pos.x.to_f64() + sway * cos_y).to_f32(),
+            (h + abs64(sway) * 1.55).to_f32(),
+            (pos.z.to_f64() + sway * sin_y).to_f32(),
+        )
+        let target = eye + forward * 3.0f32
+        CameraOut {
+            eye
+            target
+            fov: o.fov.to_f32()
+            roll: 0.0f32
+            cut: tick == 1u32
+        }
+    }
+
+    let next_pos = pos + disp
+    let feet = pos - Vec3.new(0.0f32, up.to_f32(), 0.0f32)
+    WalkResult {
+        next_pos
+        displacement: disp
+        rotation
+        camera: cam
+        speed: actual / dt
+        footstep
+        feet
+        heading: s.facing
+        forward
+    }
+}

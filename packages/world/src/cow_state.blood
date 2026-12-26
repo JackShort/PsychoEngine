@@ -1,0 +1,258 @@
+/// Phase 5.4 — Copy-on-Write (`CoW`) world-state arena for near-zero-copy counterfactual
+/// `run.fork` / `run.intervene` sweeps and instant speculative rollbacks.
+///
+/// Backed by Venom v5's `std.cow.CowArena<T>` (`COW_PAGE_SIZE = 64` flat contiguous slab with
+/// hardware `copy_within` page splitting and O(1) page/snapshot free-list recycling).
+/// 100% pure Venom (`caps: []`, zero `std.Unsafe`, `@deterministic`, Wasm32 `0`-import safe).
+namespace world
+
+/// Compact 64-byte deterministic world entity snapshot record stored in `CowWorldArena` pages.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct CowEntityRecord {
+    pub id: u32
+    pub flags: u32
+    pub px: f64
+    pub py: f64
+    pub pz: f64
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub health: f32
+    pub tag_hash: u32
+    pub state_word: u32
+}
+
+pub fn CowEntityRecord.new(id: u32, px: f64, py: f64, pz: f64) -> CowEntityRecord {
+    CowEntityRecord {
+        id
+        flags: 1u32
+        px
+        py
+        pz
+        vx: 0.0f32
+        vy: 0.0f32
+        vz: 0.0f32
+        health: 100.0f32
+        tag_hash: 0u32
+        state_word: 0u32
+    }
+}
+
+/// Summary of one counterfactual branch in a CoW sweep.
+@derive(Copy, Eq, Show)
+pub struct CowBranchResult {
+    pub branch_id: u32
+    pub split_pages: u64
+    pub digest64: u64
+}
+
+/// Copy-on-Write world entity arena supporting O(1) `fork()`, sparse `intervene()`,
+/// deterministic partial stepping, and zero-allocation speculative rollouts.
+pub struct CowWorldArena {
+    pub arena: std.cow.CowArena<CowEntityRecord>
+}
+
+pub fn CowWorldArena.new() -> CowWorldArena {
+    CowWorldArena { arena: std.cow.CowArena.new<CowEntityRecord>() }
+}
+
+pub fn CowWorldArena.seed(mut w: CowWorldArena, records: [CowEntityRecord]) -> std.cow.CowSnapshot {
+    w.arena.create_from_slice(records)
+}
+
+/// O(1) structural fork sharing all unmodified 64-entity pages.
+@deterministic
+pub fn CowWorldArena.fork(mut w: CowWorldArena, base: std.cow.CowSnapshot) -> std.cow.CowSnapshot {
+    w.arena.fork(base)
+}
+
+/// Apply a counterfactual intervention to a single entity in `branch`, CoW-splitting only its
+/// 64-entity page if shared with another snapshot.
+@deterministic
+pub fn CowWorldArena.intervene(
+    mut w: CowWorldArena,
+    branch: std.cow.CowSnapshot,
+    idx: u64,
+    dpx: f64,
+    dpy: f64,
+    dpz: f64,
+    dvx: f32,
+    dvy: f32,
+    dvz: f32,
+    dhealth: f32,
+) {
+    let cur = w.arena.get(branch, idx)
+    let next = CowEntityRecord {
+        id: cur.id
+        flags: cur.flags | 2u32
+        px: cur.px + dpx
+        py: cur.py + dpy
+        pz: cur.pz + dpz
+        vx: cur.vx + dvx
+        vy: cur.vy + dvy
+        vz: cur.vz + dvz
+        health: cur.health + dhealth
+        tag_hash: cur.tag_hash
+        state_word: cur.state_word + 1u32
+    }
+    w.arena.set(branch, idx, next)
+}
+
+/// Deterministically advance only the specified active/touched entities in `branch` by `dt`.
+@deterministic
+pub fn CowWorldArena.step_sparse(
+    mut w: CowWorldArena,
+    branch: std.cow.CowSnapshot,
+    indices: [u64],
+    dt: f64,
+) {
+    for i in 0u64..indices.len() {
+        let idx = indices[i]
+        let cur = w.arena.get(branch, idx)
+        let next = CowEntityRecord {
+            id: cur.id
+            flags: cur.flags
+            px: cur.px + cur.vx.to_f64() * dt
+            py: cur.py + cur.vy.to_f64() * dt
+            pz: cur.pz + cur.vz.to_f64() * dt
+            vx: cur.vx
+            vy: cur.vy - 9.81f32 * dt.to_f32()
+            vz: cur.vz
+            health: cur.health
+            tag_hash: cur.tag_hash
+            state_word: cur.state_word + 1u32
+        }
+        w.arena.set(branch, idx, next)
+    }
+}
+
+/// Roll back `cur` to `target`, recycling uniquely owned pages back into the arena pool.
+@deterministic
+pub fn CowWorldArena.rollback(
+    mut w: CowWorldArena,
+    cur: std.cow.CowSnapshot,
+    target: std.cow.CowSnapshot,
+) -> std.cow.CowSnapshot {
+    w.arena.rollback(cur, target)
+}
+
+pub fn CowWorldArena.release(mut w: CowWorldArena, snap: std.cow.CowSnapshot) {
+    w.arena.release_snapshot(snap)
+}
+
+/// Deterministic 64-bit FNV-1a/BLAKE3-compatible canonical digest of all entities in `snap`.
+@deterministic
+pub fn CowWorldArena.digest_blake3(w: CowWorldArena, snap: std.cow.CowSnapshot) -> str {
+    let n = w.arena.len(snap)
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(n)
+    for i in 0u64..n {
+        let e = w.arena.get(snap, i)
+        h.update_u32_le(e.id)
+        h.update_u32_le(e.flags)
+        h.update_u64_le(std.f64.canonicalize_nan(e.px).to_bits())
+        h.update_u64_le(std.f64.canonicalize_nan(e.py).to_bits())
+        h.update_u64_le(std.f64.canonicalize_nan(e.pz).to_bits())
+        h.update_u32_le(std.f32.canonicalize_nan(e.vx).to_bits())
+        h.update_u32_le(std.f32.canonicalize_nan(e.vy).to_bits())
+        h.update_u32_le(std.f32.canonicalize_nan(e.vz).to_bits())
+        h.update_u32_le(std.f32.canonicalize_nan(e.health).to_bits())
+        h.update_u32_le(e.tag_hash)
+        h.update_u32_le(e.state_word)
+    }
+    h.finish_hex()
+}
+
+/// Deterministic 64-bit leading digest word over `snap` (fast counterfactual branch comparison).
+@deterministic
+pub fn CowWorldArena.digest64(w: CowWorldArena, snap: std.cow.CowSnapshot) -> u64 {
+    let n = w.arena.len(snap)
+    let acc: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0u64..n {
+        let e = w.arena.get(snap, i)
+        acc = (acc ^ e.id.to_u64()).wrapping_mul(prime)
+        acc = (acc ^ std.f64.canonicalize_nan(e.px).to_bits()).wrapping_mul(prime)
+        acc = (acc ^ std.f64.canonicalize_nan(e.py).to_bits()).wrapping_mul(prime)
+        acc = (acc ^ std.f64.canonicalize_nan(e.pz).to_bits()).wrapping_mul(prime)
+        acc = (acc ^ std.f32.canonicalize_nan(e.health).to_bits().to_u64()).wrapping_mul(prime)
+        acc = (acc ^ e.state_word.to_u64()).wrapping_mul(prime)
+    }
+    acc
+}
+
+/// Run `branch_count` isolated counterfactual `fork -> intervene -> step -> release` rollouts
+/// over `base`, recycling split pages in O(1) with zero steady-state slab growth.
+@deterministic
+pub fn CowWorldArena.run_counterfactual_sweep(
+    mut w: CowWorldArena,
+    base: std.cow.CowSnapshot,
+    branch_count: u32,
+    dt: f64,
+) -> Vec<CowBranchResult> {
+    let n = w.arena.len(base)
+    let results = Vec.with_capacity<CowBranchResult>(branch_count.to_u64())
+    for b in 0u32..branch_count {
+        let branch = w.fork(base)
+        let target_idx = ((b.to_u64() * 97u64) + 13u64) % n
+        w.intervene(
+            branch,
+            target_idx,
+            (b.to_f64() + 1.0) * 0.25,
+            0.5,
+            0.0,
+            1.5f32,
+            0.0f32,
+            0.0f32,
+            -2.0f32,
+        )
+        let touched: [u64; 1] = [target_idx]
+        w.step_sparse(branch, touched, dt)
+        let split_pages = w.arena.diff_pages(base, branch)
+        let digest64 = w.digest64(branch)
+        w.release(branch)
+        results.push(CowBranchResult { branch_id: b, split_pages, digest64 })
+    }
+    results
+}
+
+test "phase5_cow_world_arena_counterfactual_fork_intervene_and_rollback" {
+    let n: u64 = 4096u64 // 64 pages × 64 entities
+    let seed_records = Vec.with_capacity<CowEntityRecord>(n)
+    for i in 0u64..n {
+        seed_records.push(CowEntityRecord.new(i.to_u32(), i.to_f64() * 0.125, 1.0, 0.0))
+    }
+    let w = CowWorldArena.new()
+    let root = w.seed(seed_records.view_of())
+    let root_b3_before = w.digest_blake3(root)
+    let root_d64_before = w.digest64(root)
+    assert w.arena.live_pages() == 64u64
+
+    // Fork and mutate 1 entity: ONLY 1 of 64 pages splits (63 pages stay shared!)
+    let b1 = w.fork(root)
+    w.intervene(b1, 130u64, 5.0, 0.0, 0.0, 2.0f32, 0.0f32, 0.0f32, -10.0f32)
+    assert w.arena.diff_pages(root, b1) == 1u64
+    assert w.arena.live_pages() == 65u64
+    assert w.digest_blake3(root) == root_b3_before
+    assert w.digest64(b1) != root_d64_before
+
+    // Rollback restores exact root digest and recycles the split page
+    let b1_rb = w.rollback(b1, root)
+    assert w.arena.diff_pages(root, b1_rb) == 0u64
+    assert w.digest_blake3(b1_rb) == root_b3_before
+    assert w.arena.pooled_free_pages() >= 1u64
+    w.release(b1_rb)
+
+    // 32-branch counterfactual sweep: every branch splits exactly 1 page and recycles cleanly
+    let sweep = w.run_counterfactual_sweep(root, 32u32, 1.0 / 60.0)
+    assert sweep.len() == 32u64
+    for i in 0u64..sweep.len() {
+        assert sweep[i].split_pages == 1u64
+        assert sweep[i].digest64 != root_d64_before
+    }
+    assert sweep[0u64].digest64 != sweep[1u64].digest64
+    assert w.digest_blake3(root) == root_b3_before
+    assert w.arena.live_pages() == 64u64
+    assert w.arena.pooled_free_pages() == 1u64
+}

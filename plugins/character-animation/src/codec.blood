@@ -1,0 +1,739 @@
+/// Canonical little-endian binary codec (`PEAN` v1) and JSON utilities for `pe-animation`.
+/// 1:1 port of `plugins/character-animation/src/codec.rs` (`f51dca77f`).
+/// Normalizes `-0.0` and non-finite floats to `+0.0` on encode, rejects non-finite floats
+/// and oversized allocations on decode, and preserves bit-exact IEEE-754 float identity.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+pub const MAX_SEQ_LEN: u64 = 16777216u64
+pub const MAX_STRING_LEN: u64 = 1048576u64
+
+@derive(Eq, Show)
+pub struct AnimError {
+    pub message: str
+}
+
+pub fn anim_err(message: str) -> AnimError {
+    AnimError { message: message.clone() }
+}
+
+/// Normalizes `-0.0` and non-finite `f32` values to `+0.0` for canonical binary snapshots.
+@deterministic
+@inline
+pub fn canon_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v == 0.0f32 { 0.0f32 } else { v }
+}
+
+/// Normalizes `-0.0` and non-finite `f64` values to `+0.0`.
+@deterministic
+@inline
+pub fn canon_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v == 0.0 { 0.0 } else { v }
+}
+
+// ============================================================================
+// Binary Writer (`BinWriter`)
+// ============================================================================
+
+pub struct BinWriter {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn BinWriter.new() -> BinWriter {
+    BinWriter { buf: std.bytes.Bytes.with_capacity(4096u64) }
+}
+
+pub fn BinWriter.into_vec(move w: BinWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn BinWriter.bytes(mut w: BinWriter, b: [u8]) {
+    w.buf.push_bytes(b)
+}
+
+pub fn BinWriter.u8(mut w: BinWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn BinWriter.bool(mut w: BinWriter, v: bool) {
+    w.u8(if v { 1u8 } else { 0u8 })
+}
+
+pub fn BinWriter.u32(mut w: BinWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+pub fn BinWriter.u64(mut w: BinWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+pub fn BinWriter.f32(mut w: BinWriter, v: f32) {
+    w.u32(std.f32.to_bits(canon_f32(v)))
+}
+
+pub fn BinWriter.str(mut w: BinWriter, s: str) {
+    let raw: [u8] = s
+    w.u32(raw.len().to_u32())
+    w.bytes(raw)
+}
+
+pub fn BinWriter.opt_str(mut w: BinWriter, v: Option<str>) {
+    match v {
+        .None => w.u8(0u8)
+        .Some(s) => {
+            w.u8(1u8)
+            w.str(s)
+        }
+    }
+}
+
+pub fn BinWriter.v2(mut w: BinWriter, v: [f32; 2]) {
+    w.f32(v[0u64])
+    w.f32(v[1u64])
+}
+
+pub fn BinWriter.v3(mut w: BinWriter, v: [f32; 3]) {
+    w.f32(v[0u64])
+    w.f32(v[1u64])
+    w.f32(v[2u64])
+}
+
+pub fn BinWriter.v4(mut w: BinWriter, v: [f32; 4]) {
+    w.f32(v[0u64])
+    w.f32(v[1u64])
+    w.f32(v[2u64])
+    w.f32(v[3u64])
+}
+
+pub fn BinWriter.vec3(mut w: BinWriter, v: pe_math.Vec3) {
+    w.f32(v.x)
+    w.f32(v.y)
+    w.f32(v.z)
+}
+
+pub fn BinWriter.quat(mut w: BinWriter, q: pe_math.Quat) {
+    w.f32(q.x)
+    w.f32(q.y)
+    w.f32(q.z)
+    w.f32(q.w)
+}
+
+pub fn BinWriter.mat4(mut w: BinWriter, m: pe_math.Mat4) {
+    let cols = m.to_cols_array()
+    for i in 0u64..16u64 { w.f32(cols[i]) }
+}
+
+pub fn BinWriter.u32_2(mut w: BinWriter, a: [u32; 2]) {
+    w.u32(a[0u64])
+    w.u32(a[1u64])
+}
+
+pub fn BinWriter.u32_4(mut w: BinWriter, a: [u32; 4]) {
+    for i in 0u64..4u64 { w.u32(a[i]) }
+}
+
+pub fn BinWriter.u32_8(mut w: BinWriter, a: [u32; 8]) {
+    for i in 0u64..8u64 { w.u32(a[i]) }
+}
+
+pub fn BinWriter.v2_3(mut w: BinWriter, a: [[f32; 2]; 3]) {
+    for i in 0u64..3u64 { w.v2(a[i]) }
+}
+
+pub fn BinWriter.v4_2(mut w: BinWriter, a: [[f32; 4]; 2]) {
+    for i in 0u64..2u64 { w.v4(a[i]) }
+}
+
+pub fn BinWriter.v4_3(mut w: BinWriter, a: [[f32; 4]; 3]) {
+    for i in 0u64..3u64 { w.v4(a[i]) }
+}
+
+pub fn BinWriter.v4_4(mut w: BinWriter, a: [[f32; 4]; 4]) {
+    for i in 0u64..4u64 { w.v4(a[i]) }
+}
+
+pub fn BinWriter.v4_6(mut w: BinWriter, a: [[f32; 4]; 6]) {
+    for i in 0u64..6u64 { w.v4(a[i]) }
+}
+
+pub fn BinWriter.v4_8(mut w: BinWriter, a: [[f32; 4]; 8]) {
+    for i in 0u64..8u64 { w.v4(a[i]) }
+}
+
+pub fn BinWriter.vec_u32(mut w: BinWriter, xs: [u32]) {
+    w.u32(xs.len().to_u32())
+    for i in 0u64..xs.len() { w.u32(xs[i]) }
+}
+
+pub fn BinWriter.vec_u64(mut w: BinWriter, xs: [u64]) {
+    w.u32(xs.len().to_u32())
+    for i in 0u64..xs.len() { w.u64(xs[i]) }
+}
+
+pub fn BinWriter.vec_f32(mut w: BinWriter, xs: [f32]) {
+    w.u32(xs.len().to_u32())
+    for i in 0u64..xs.len() { w.f32(xs[i]) }
+}
+
+pub fn BinWriter.vec_v3(mut w: BinWriter, xs: [[f32; 3]]) {
+    w.u32(xs.len().to_u32())
+    for i in 0u64..xs.len() { w.v3(xs[i]) }
+}
+
+pub fn BinWriter.vec_v4(mut w: BinWriter, xs: [[f32; 4]]) {
+    w.u32(xs.len().to_u32())
+    for i in 0u64..xs.len() { w.v4(xs[i]) }
+}
+
+pub fn BinWriter.vec_mat4(mut w: BinWriter, xs: [pe_math.Mat4]) {
+    w.u32(xs.len().to_u32())
+    for i in 0u64..xs.len() { w.mat4(xs[i]) }
+}
+
+pub fn BinWriter.vec_opt_str(mut w: BinWriter, xs: [Option<str>]) {
+    w.u32(xs.len().to_u32())
+    for i in 0u64..xs.len() { w.opt_str(xs[i]) }
+}
+
+// ============================================================================
+// Binary Reader (`BinReader`)
+// ============================================================================
+
+@derive(Copy)
+pub struct BinReader {
+    pub pos: u64
+}
+
+pub fn BinReader.new() -> BinReader {
+    BinReader { pos: 0u64 }
+}
+
+pub fn BinReader.remaining(r: BinReader, data: [u8]) -> u64 {
+    if r.pos >= data.len() { 0u64 } else { data.len() - r.pos }
+}
+
+pub fn BinReader.check_take(r: BinReader, data: [u8], n: u64) fails { AnimError } {
+    if n > r.remaining(data) {
+        fail anim_err("truncated pe-animation snapshot")
+    }
+}
+
+pub fn BinReader.u8(mut r: BinReader, data: [u8]) -> u8 fails { AnimError } {
+    r.check_take(data, 1u64)?
+    let v = data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn BinReader.bool(mut r: BinReader, data: [u8]) -> bool fails { AnimError } {
+    let b = r.u8(data)?
+    if b == 0u8 { false } else if b == 1u8 { true } else {
+        fail anim_err("invalid bool byte in pe-animation snapshot")
+    }
+}
+
+pub fn BinReader.u32(mut r: BinReader, data: [u8]) -> u32 fails { AnimError } {
+    r.check_take(data, 4u64)?
+    let p = r.pos
+    let v = data[p].to_u32()
+        | (data[p + 1u64].to_u32() << 8u32)
+        | (data[p + 2u64].to_u32() << 16u32)
+        | (data[p + 3u64].to_u32() << 24u32)
+    r.pos = p + 4u64
+    v
+}
+
+pub fn BinReader.u64(mut r: BinReader, data: [u8]) -> u64 fails { AnimError } {
+    let lo = r.u32(data)?.to_u64()
+    let hi = r.u32(data)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn BinReader.f32(mut r: BinReader, data: [u8]) -> f32 fails { AnimError } {
+    let v = std.f32.from_bits(r.u32(data)?)
+    if !std.f32.is_finite(v) {
+        fail anim_err("non-finite float in pe-animation snapshot")
+    }
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+pub fn BinReader.string(mut r: BinReader, data: [u8], max_len: u64) -> str fails { AnimError } {
+    let len = r.u32(data)?.to_u64()
+    if len > max_len {
+        fail anim_err("string exceeds limit in pe-animation snapshot")
+    }
+    r.check_take(data, len)?
+    let buf = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { buf.push(data[r.pos + i]) }
+    r.pos += len
+    std.text.from_utf8(buf) catch {
+        std.Malformed => fail anim_err("invalid utf-8 in pe-animation snapshot")
+    }
+}
+
+pub fn BinReader.opt_str(mut r: BinReader, data: [u8]) -> Option<str> fails { AnimError } {
+    let tag = r.u8(data)?
+    if tag == 0u8 {
+        .None
+    } else if tag == 1u8 {
+        .Some(r.string(data, MAX_STRING_LEN)?)
+    } else {
+        fail anim_err("invalid option tag in pe-animation snapshot")
+    }
+}
+
+pub fn BinReader.v2(mut r: BinReader, data: [u8]) -> [f32; 2] fails { AnimError } {
+    [r.f32(data)?, r.f32(data)?]
+}
+
+pub fn BinReader.v3(mut r: BinReader, data: [u8]) -> [f32; 3] fails { AnimError } {
+    [r.f32(data)?, r.f32(data)?, r.f32(data)?]
+}
+
+pub fn BinReader.v4(mut r: BinReader, data: [u8]) -> [f32; 4] fails { AnimError } {
+    [r.f32(data)?, r.f32(data)?, r.f32(data)?, r.f32(data)?]
+}
+
+pub fn BinReader.vec3(mut r: BinReader, data: [u8]) -> pe_math.Vec3 fails { AnimError } {
+    pe_math.Vec3.new(r.f32(data)?, r.f32(data)?, r.f32(data)?)
+}
+
+pub fn BinReader.quat(mut r: BinReader, data: [u8]) -> pe_math.Quat fails { AnimError } {
+    pe_math.Quat.from_xyzw(r.f32(data)?, r.f32(data)?, r.f32(data)?, r.f32(data)?)
+}
+
+pub fn BinReader.mat4(mut r: BinReader, data: [u8]) -> pe_math.Mat4 fails { AnimError } {
+    let a: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 { a[i] = r.f32(data)? }
+    pe_math.Mat4.from_cols_array(a)
+}
+
+pub fn BinReader.u32_2(mut r: BinReader, data: [u8]) -> [u32; 2] fails { AnimError } {
+    [r.u32(data)?, r.u32(data)?]
+}
+
+pub fn BinReader.u32_4(mut r: BinReader, data: [u8]) -> [u32; 4] fails { AnimError } {
+    [r.u32(data)?, r.u32(data)?, r.u32(data)?, r.u32(data)?]
+}
+
+pub fn BinReader.u32_8(mut r: BinReader, data: [u8]) -> [u32; 8] fails { AnimError } {
+    let a: [u32; 8] = [0u32; 8]
+    for i in 0u64..8u64 { a[i] = r.u32(data)? }
+    a
+}
+
+pub fn BinReader.v2_3(mut r: BinReader, data: [u8]) -> [[f32; 2]; 3] fails { AnimError } {
+    [r.v2(data)?, r.v2(data)?, r.v2(data)?]
+}
+
+pub fn BinReader.v4_2(mut r: BinReader, data: [u8]) -> [[f32; 4]; 2] fails { AnimError } {
+    [r.v4(data)?, r.v4(data)?]
+}
+
+pub fn BinReader.v4_3(mut r: BinReader, data: [u8]) -> [[f32; 4]; 3] fails { AnimError } {
+    [r.v4(data)?, r.v4(data)?, r.v4(data)?]
+}
+
+pub fn BinReader.v4_4(mut r: BinReader, data: [u8]) -> [[f32; 4]; 4] fails { AnimError } {
+    [r.v4(data)?, r.v4(data)?, r.v4(data)?, r.v4(data)?]
+}
+
+pub fn BinReader.v4_6(mut r: BinReader, data: [u8]) -> [[f32; 4]; 6] fails { AnimError } {
+    [r.v4(data)?, r.v4(data)?, r.v4(data)?, r.v4(data)?, r.v4(data)?, r.v4(data)?]
+}
+
+pub fn BinReader.v4_8(mut r: BinReader, data: [u8]) -> [[f32; 4]; 8] fails { AnimError } {
+    [
+        r.v4(data)?, r.v4(data)?, r.v4(data)?, r.v4(data)?,
+        r.v4(data)?, r.v4(data)?, r.v4(data)?, r.v4(data)?,
+    ]
+}
+
+pub fn BinReader.seq_len(mut r: BinReader, data: [u8], min_elem_bytes: u64) -> u64 fails { AnimError } {
+    let n = r.u32(data)?.to_u64()
+    if n > MAX_SEQ_LEN {
+        fail anim_err("sequence exceeds limit in pe-animation snapshot")
+    }
+    if min_elem_bytes > 0u64 && n > r.remaining(data) / min_elem_bytes {
+        fail anim_err("sequence exceeds remaining snapshot bytes")
+    }
+    n
+}
+
+pub fn BinReader.vec_u32(mut r: BinReader, data: [u8]) -> Vec<u32> fails { AnimError } {
+    let n = r.seq_len(data, 4u64)?
+    let out = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { out.push(r.u32(data)?) }
+    out
+}
+
+pub fn BinReader.vec_u64(mut r: BinReader, data: [u8]) -> Vec<u64> fails { AnimError } {
+    let n = r.seq_len(data, 8u64)?
+    let out = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n { out.push(r.u64(data)?) }
+    out
+}
+
+pub fn BinReader.vec_f32(mut r: BinReader, data: [u8]) -> Vec<f32> fails { AnimError } {
+    let n = r.seq_len(data, 4u64)?
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { out.push(r.f32(data)?) }
+    out
+}
+
+pub fn BinReader.vec_v3(mut r: BinReader, data: [u8]) -> Vec<[f32; 3]> fails { AnimError } {
+    let n = r.seq_len(data, 12u64)?
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for _ in 0u64..n { out.push(r.v3(data)?) }
+    out
+}
+
+pub fn BinReader.vec_v4(mut r: BinReader, data: [u8]) -> Vec<[f32; 4]> fails { AnimError } {
+    let n = r.seq_len(data, 16u64)?
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    for _ in 0u64..n { out.push(r.v4(data)?) }
+    out
+}
+
+pub fn BinReader.vec_mat4(mut r: BinReader, data: [u8]) -> Vec<pe_math.Mat4> fails { AnimError } {
+    let n = r.seq_len(data, 64u64)?
+    let out = Vec.with_capacity<pe_math.Mat4>(n)
+    for _ in 0u64..n { out.push(r.mat4(data)?) }
+    out
+}
+
+pub fn BinReader.vec_opt_str(mut r: BinReader, data: [u8]) -> Vec<Option<str>> fails { AnimError } {
+    let n = r.seq_len(data, 1u64)?
+    let out = Vec.with_capacity<Option<str>>(n)
+    for _ in 0u64..n { out.push(r.opt_str(data)?) }
+    out
+}
+
+// ============================================================================
+// JSON Parsing & Formatting Helpers
+// ============================================================================
+
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        let i: u64 = keys.len()
+        while i > 0u64 {
+            i -= 1u64
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn json_has(v: std.json.Value, key: str) -> bool {
+    json_get(v, key).is_some()
+}
+
+pub fn json_parse_f64(v: std.json.Value, label: str) -> f64 fails { AnimError } {
+    match v {
+        .Number { value } => {
+            let x = std.num.parse_f64(value.text) catch {
+                std.Malformed => fail anim_err("${label}: invalid number")
+            }
+            if !std.f64.is_finite(x) { fail anim_err("${label}: non-finite number") }
+            x
+        }
+        _ => fail anim_err("${label}: expected number")
+    }
+}
+
+pub fn json_parse_f32(v: std.json.Value, label: str) -> f32 fails { AnimError } {
+    let x = json_parse_f64(v, label)?.to_f32()
+    if !std.f32.is_finite(x) { fail anim_err("${label}: non-finite f32") }
+    x
+}
+
+pub fn json_parse_u32(v: std.json.Value, label: str) -> u32 fails { AnimError } {
+    let x = json_parse_f64(v, label)?
+    if x < 0.0 || x > 4294967295.0 || std.f64.floor(x) != x {
+        fail anim_err("${label}: expected u32 integer")
+    }
+    x.to_u64().to_u32()
+}
+
+pub fn json_parse_u64(v: std.json.Value, label: str) -> u64 fails { AnimError } {
+    let x = json_parse_f64(v, label)?
+    if x < 0.0 || std.f64.floor(x) != x {
+        fail anim_err("${label}: expected u64 integer")
+    }
+    x.to_u64()
+}
+
+pub fn json_parse_bool(v: std.json.Value, label: str) -> bool fails { AnimError } {
+    match v {
+        .Bool { value } => value
+        _ => fail anim_err("${label}: expected boolean")
+    }
+}
+
+pub fn json_parse_str(v: std.json.Value, label: str) -> str fails { AnimError } {
+    match v {
+        .Str { value } => value.clone()
+        _ => fail anim_err("${label}: expected string")
+    }
+}
+
+pub fn json_parse_opt_str(v: std.json.Value, label: str) -> Option<str> fails { AnimError } {
+    match v {
+        .Null => .None
+        .Str { value } => .Some(value.clone())
+        _ => fail anim_err("${label}: expected string or null")
+    }
+}
+
+pub fn json_parse_v2(v: std.json.Value, label: str) -> [f32; 2] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [f32; 2]") }
+    if items.len() != 2u64 { fail anim_err("${label}: expected 2 elements") }
+    [json_parse_f32(items[0u64], label)?, json_parse_f32(items[1u64], label)?]
+}
+
+pub fn json_parse_v3(v: std.json.Value, label: str) -> [f32; 3] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [f32; 3]") }
+    if items.len() != 3u64 { fail anim_err("${label}: expected 3 elements") }
+    [
+        json_parse_f32(items[0u64], label)?,
+        json_parse_f32(items[1u64], label)?,
+        json_parse_f32(items[2u64], label)?,
+    ]
+}
+
+pub fn json_parse_v4(v: std.json.Value, label: str) -> [f32; 4] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [f32; 4]") }
+    if items.len() != 4u64 { fail anim_err("${label}: expected 4 elements") }
+    [
+        json_parse_f32(items[0u64], label)?,
+        json_parse_f32(items[1u64], label)?,
+        json_parse_f32(items[2u64], label)?,
+        json_parse_f32(items[3u64], label)?,
+    ]
+}
+
+pub fn json_parse_v2_3(v: std.json.Value, label: str) -> [[f32; 2]; 3] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [[f32; 2]; 3]") }
+    if items.len() != 3u64 { fail anim_err("${label}: expected 3 elements") }
+    [
+        json_parse_v2(items[0u64], label)?,
+        json_parse_v2(items[1u64], label)?,
+        json_parse_v2(items[2u64], label)?,
+    ]
+}
+
+pub fn json_parse_v4_2(v: std.json.Value, label: str) -> [[f32; 4]; 2] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [[f32; 4]; 2]") }
+    if items.len() != 2u64 { fail anim_err("${label}: expected 2 elements") }
+    [json_parse_v4(items[0u64], label)?, json_parse_v4(items[1u64], label)?]
+}
+
+pub fn json_parse_v4_3(v: std.json.Value, label: str) -> [[f32; 4]; 3] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [[f32; 4]; 3]") }
+    if items.len() != 3u64 { fail anim_err("${label}: expected 3 elements") }
+    [
+        json_parse_v4(items[0u64], label)?,
+        json_parse_v4(items[1u64], label)?,
+        json_parse_v4(items[2u64], label)?,
+    ]
+}
+
+pub fn json_parse_v4_4(v: std.json.Value, label: str) -> [[f32; 4]; 4] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [[f32; 4]; 4]") }
+    if items.len() != 4u64 { fail anim_err("${label}: expected 4 elements") }
+    [
+        json_parse_v4(items[0u64], label)?,
+        json_parse_v4(items[1u64], label)?,
+        json_parse_v4(items[2u64], label)?,
+        json_parse_v4(items[3u64], label)?,
+    ]
+}
+
+pub fn json_parse_v4_6(v: std.json.Value, label: str) -> [[f32; 4]; 6] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [[f32; 4]; 6]") }
+    if items.len() != 6u64 { fail anim_err("${label}: expected 6 elements") }
+    [
+        json_parse_v4(items[0u64], label)?,
+        json_parse_v4(items[1u64], label)?,
+        json_parse_v4(items[2u64], label)?,
+        json_parse_v4(items[3u64], label)?,
+        json_parse_v4(items[4u64], label)?,
+        json_parse_v4(items[5u64], label)?,
+    ]
+}
+
+pub fn json_parse_v4_8(v: std.json.Value, label: str) -> [[f32; 4]; 8] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [[f32; 4]; 8]") }
+    if items.len() != 8u64 { fail anim_err("${label}: expected 8 elements") }
+    [
+        json_parse_v4(items[0u64], label)?,
+        json_parse_v4(items[1u64], label)?,
+        json_parse_v4(items[2u64], label)?,
+        json_parse_v4(items[3u64], label)?,
+        json_parse_v4(items[4u64], label)?,
+        json_parse_v4(items[5u64], label)?,
+        json_parse_v4(items[6u64], label)?,
+        json_parse_v4(items[7u64], label)?,
+    ]
+}
+
+pub fn json_parse_u32_2(v: std.json.Value, label: str) -> [u32; 2] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [u32; 2]") }
+    if items.len() != 2u64 { fail anim_err("${label}: expected 2 elements") }
+    [json_parse_u32(items[0u64], label)?, json_parse_u32(items[1u64], label)?]
+}
+
+pub fn json_parse_u32_4(v: std.json.Value, label: str) -> [u32; 4] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [u32; 4]") }
+    if items.len() != 4u64 { fail anim_err("${label}: expected 4 elements") }
+    [
+        json_parse_u32(items[0u64], label)?,
+        json_parse_u32(items[1u64], label)?,
+        json_parse_u32(items[2u64], label)?,
+        json_parse_u32(items[3u64], label)?,
+    ]
+}
+
+pub fn json_parse_u32_8(v: std.json.Value, label: str) -> [u32; 8] fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected [u32; 8]") }
+    if items.len() != 8u64 { fail anim_err("${label}: expected 8 elements") }
+    let out: [u32; 8] = [0u32; 8]
+    for i in 0u64..8u64 { out[i] = json_parse_u32(items[i], label)? }
+    out
+}
+
+pub fn json_parse_vec_v4(v: std.json.Value, label: str) -> Vec<[f32; 4]> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected array of vec4") }
+    let out = Vec.with_capacity<[f32; 4]>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_v4(items[i], label)?) }
+    out
+}
+
+pub fn json_parse_vec_u32(v: std.json.Value, label: str) -> Vec<u32> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected array of u32") }
+    let out = Vec.with_capacity<u32>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_u32(items[i], label)?) }
+    out
+}
+
+pub fn json_parse_vec_u64(v: std.json.Value, label: str) -> Vec<u64> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected array of u64") }
+    let out = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_u64(items[i], label)?) }
+    out
+}
+
+pub fn json_parse_vec_f32(v: std.json.Value, label: str) -> Vec<f32> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected array of f32") }
+    let out = Vec.with_capacity<f32>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_f32(items[i], label)?) }
+    out
+}
+
+pub fn json_parse_vec_opt_str(v: std.json.Value, label: str) -> Vec<Option<str>> fails { AnimError } {
+    let .List { items } = v else { fail anim_err("${label}: expected array of optional strings") }
+    let out = Vec.with_capacity<Option<str>>(items.len())
+    for i in 0u64..items.len() { out.push(json_parse_opt_str(items[i], label)?) }
+    out
+}
+
+pub fn json_esc(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut b, s, opt)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn json_fmt_f32(x: f32) -> str {
+    pe_codec.fmt_f32_shortest(canon_f32(x))
+}
+
+pub fn json_fmt_f64(x: f64) -> str {
+    pe_codec.fmt_f64_shortest(canon_f64(x))
+}
+
+pub fn json_fmt_opt_str(v: Option<str>) -> str {
+    match v {
+        .None => "null"
+        .Some(s) => json_esc(s)
+    }
+}
+
+pub fn json_fmt_v2(v: [f32; 2]) -> str {
+    "[${json_fmt_f32(v[0u64])},${json_fmt_f32(v[1u64])}]"
+}
+
+pub fn json_fmt_v3(v: [f32; 3]) -> str {
+    "[${json_fmt_f32(v[0u64])},${json_fmt_f32(v[1u64])},${json_fmt_f32(v[2u64])}]"
+}
+
+pub fn json_fmt_v4(v: [f32; 4]) -> str {
+    "[${json_fmt_f32(v[0u64])},${json_fmt_f32(v[1u64])},${json_fmt_f32(v[2u64])},${json_fmt_f32(v[3u64])}]"
+}
+
+pub fn json_fmt_mat4(m: pe_math.Mat4) -> str {
+    let a = m.to_cols_array()
+    let b = std.bytes.Bytes.with_capacity(160u64)
+    b.push_byte(91u8)
+    for i in 0u64..16u64 {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(json_fmt_f32(a[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn json_fmt_v4_slice(xs: [[f32; 4]]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 32u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(json_fmt_v4(xs[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn json_fmt_u32_slice(xs: [u32]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 8u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_u64(xs[i].to_u64())
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn json_fmt_f32_slice(xs: [f32]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 12u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(json_fmt_f32(xs[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn json_fmt_bool_slice(xs: [bool]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 6u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(if xs[i] { "true" } else { "false" })
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn json_fmt_opt_str_slice(xs: [Option<str>]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 12u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(json_fmt_opt_str(xs[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}

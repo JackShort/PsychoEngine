@@ -1,0 +1,1033 @@
+/// Charts for surfaces that curve two ways, such as a bent pipe or a body.
+///
+/// Exact 1:1 port of `crates/unwrap/src/bend.rs` (`f51dca77f`):
+/// - Tube seam cutting along least-visible edge path
+/// - Least Squares Conformal Maps (Lévy, Petitjean, Ray & Maillot, 2002) via PCG
+/// - Local/Global ARAP area equalization (Liu, Zhang, Xu, Gotsman & Gortler, 2008)
+/// - Sharp-tip rim cuts (Gu, Gortler & Hoppe, "Geometry Images", 2002)
+/// - Deterministic recursive halving with `std.sync.SimPool` island parallelism
+namespace unwrap
+
+/// Cuts to sharp tips before a patch is halved.
+priv const CUTS: u64 = 3u64
+
+/// The share of a patch that may stretch too much for such a cut to help.
+priv const TIP: f64 = 0.2
+
+/// Triangles of a free patch face within this of its middle.
+priv const CONE: f64 = 0.55
+
+/// A patch cut open: one vertex for each group of corners that stay joined.
+priv struct OpenPatch {
+    pub vertex: Vec<[u32; 3]>
+    pub count: u64
+}
+
+@derive(Copy, Eq)
+priv struct MinDistIdx {
+    pub dist: u64
+    pub idx: u64
+}
+
+impl Ord for MinDistIdx {
+    fn cmp(a: MinDistIdx, b: MinDistIdx) -> Ordering {
+        match u64_cmp(b.dist, a.dist) {
+            .Equal => u64_cmp(b.idx, a.idx)
+            ord => ord
+        }
+    }
+    fn unordered(_v: MinDistIdx) -> bool { false }
+}
+
+@derive(Copy, Eq)
+priv struct MinDistVert {
+    pub dist: u64
+    pub vert: u32
+}
+
+impl Ord for MinDistVert {
+    fn cmp(a: MinDistVert, b: MinDistVert) -> Ordering {
+        match u64_cmp(b.dist, a.dist) {
+            .Equal => u32_cmp(b.vert, a.vert)
+            ord => ord
+        }
+    }
+    fn unordered(_v: MinDistVert) -> bool { false }
+}
+
+@derive(Copy, Eq)
+priv struct EdgeWeight {
+    pub to: u32
+    pub weight: f64
+}
+
+@derive(Copy, Eq)
+priv struct DirectedSideKey {
+    pub a: u32
+    pub b: u32
+}
+
+impl Ord for DirectedSideKey {
+    fn cmp(x: DirectedSideKey, y: DirectedSideKey) -> Ordering {
+        match u32_cmp(x.a, y.a) {
+            .Equal => u32_cmp(x.b, y.b)
+            ord => ord
+        }
+    }
+    fn unordered(_v: DirectedSideKey) -> bool { false }
+}
+
+@derive(Copy, Eq)
+priv struct OutlineEntry {
+    pub key: DirectedSideKey
+    pub seg: [DVec2; 2]
+}
+
+priv enum JudgeResult {
+    Ok(Chart)
+    Retry(Option<u32>)
+}
+
+@inline
+@deterministic
+priv fn tri_middle(s: Shape, t: u32) -> DVec3 {
+    let c = s.corners(t.to_u64())
+    (c[0u64] + c[1u64] + c[2u64]) / 3.0
+}
+
+@deterministic
+priv fn skin_alone(solid: Shape, t: u32) -> Chart {
+    let c = solid.corners(t.to_u64())
+    let a = c[0u64]
+    let b = c[1u64]
+    let p2 = c[2u64]
+    let x = dvec3_normalize_or(b - a, DVec3.X)
+    let y = DVec3.cross(solid.normal(t.to_u64()), x)
+    let uv0 = DVec2.ZERO
+    let uv1 = DVec2.new(DVec3.dot(b - a, x), DVec3.dot(b - a, y))
+    let uv2 = DVec2.new(DVec3.dot(p2 - a, x), DVec3.dot(p2 - a, y))
+    let tris = Vec.with_capacity<u32>(1u64)
+    tris.push(t)
+    let uvs = Vec.with_capacity<[DVec2; 3]>(1u64)
+    uvs.push([uv0, uv1, uv2])
+    let outline = Vec.with_capacity<[DVec2; 2]>(3u64)
+    outline.push([uv0, uv1])
+    outline.push([uv1, uv2])
+    outline.push([uv2, uv0])
+    Chart { triangles: move tris, uv: move uvs, outline: move outline }
+}
+
+/// Split an organic surface into patches that each face one way.
+@deterministic
+pub fn patches(solid: Shape, mate_list: [u32], triangles: [u32]) -> Vec<Vec<u32>> {
+    let view = DVec3.normalize(VIEW)
+    let n = triangles.len()
+    let inside = std.BTreeMap.new<u32, u64>()
+    let normals = Vec.with_capacity<DVec3>(n)
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let t = triangles[i]
+        inside.insert(t, i)
+        normals.push(solid.normal(t.to_u64()))
+        order.push(i)
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        match f64_total_cmp(DVec3.dot(normals[b], view), DVec3.dot(normals[a], view)) {
+            .Equal => u64_cmp(a, b)
+            ord => ord
+        }
+    })
+    let unassigned: u64 = 0xffff_ffff_ffff_ffffu64
+    let of = Vec.filled<u64>(n, unassigned)
+    let cos_crease = std.f64.cos(CREASE)
+    let out = Vec.new<Vec<u32>>()
+
+    for oi in 0u64..n {
+        let seed = order[oi]
+        if of[seed] != unassigned { continue }
+        let id = out.len()
+        let heap = std.BinaryHeap.new<MinDistIdx>()
+        heap.push(MinDistIdx { dist: 0u64, idx: seed })
+        let mean = normals[seed]
+        let list = Vec.new<u32>()
+        let start = tri_middle(solid, triangles[seed])
+        while heap.pop() is .Some(top) {
+            let i = top.idx
+            if of[i] != unassigned || DVec3.dot(normals[i], dvec3_normalize_or(mean, view)) < CONE {
+                continue
+            }
+            of[i] = id
+            let ti = triangles[i]
+            list.push(ti)
+            mean = mean + solid.cross(ti.to_u64())
+            for k in 0u32..3u32 {
+                let m = mate_list[(ti * 3u32 + k).to_u64()]
+                if m == NONE_U32 { continue }
+                let g = m / 3u32
+                if inside.get_cloned(g) is .Some(jv) {
+                    let j: u64 = jv
+                    if of[j] == unassigned && DVec3.dot(normals[i], normals[j]) > cos_crease {
+                        let d = dvec3_distance(tri_middle(solid, g), start)
+                        heap.push(MinDistIdx { dist: (d * 1.0e9).to_u64(), idx: j })
+                    }
+                }
+            }
+        }
+        list.sort_by(|a: u32, b: u32| -> Ordering { u32_cmp(a, b) })
+        out.push(move list)
+    }
+    out
+}
+
+@deterministic
+priv fn skin_islands(mate_list: [u32], triangles: [u32]) -> Vec<Vec<u32>> {
+    let left = std.BTreeMap.new<u32, bool>()
+    for i in 0u64..triangles.len() {
+        left.insert(triangles[i], false)
+    }
+    let out = Vec.new<Vec<u32>>()
+    for si in 0u64..triangles.len() {
+        let seed = triangles[si]
+        let visited: bool = match left.get_cloned(seed) {
+            .Some(v) => v
+            .None => true
+        }
+        if visited { continue }
+        left.insert(seed, true)
+        let list = Vec.new<u32>()
+        list.push(seed)
+        let idx: u64 = 0u64
+        while idx < list.len() {
+            let t = list[idx]
+            for k in 0u32..3u32 {
+                let m = mate_list[(t * 3u32 + k).to_u64()]
+                if m == NONE_U32 { continue }
+                let g = m / 3u32
+                if left.get_view(g) is .Some(gv) {
+                    if !gv {
+                        left.insert(g, true)
+                        list.push(g)
+                    }
+                }
+            }
+            idx += 1u64
+        }
+        list.sort_by(|a: u32, b: u32| -> Ordering { u32_cmp(a, b) })
+        out.push(move list)
+    }
+    out
+}
+
+/// Distances over the triangles from one or more seeds, by place in the list.
+@deterministic
+priv fn skin_spread(solid: Shape, mate_list: [u32], list: [u32], seeds: [u64]) -> (Vec<f64>, Vec<u64>) {
+    let n = list.len()
+    let place = std.BTreeMap.new<u32, u64>()
+    for i in 0u64..n {
+        place.insert(list[i], i)
+    }
+    let far_d = Vec.filled<f64>(n, F64_POS_INF)
+    let far_k = Vec.filled<u64>(n, 0u64)
+    let heap = std.BinaryHeap.new<MinDistIdx>()
+    for k in 0u64..seeds.len() {
+        let s = seeds[k]
+        far_d[s] = 0.0
+        far_k[s] = k
+        heap.push(MinDistIdx { dist: 0u64, idx: s })
+    }
+    while heap.pop() is .Some(top) {
+        let i = top.idx
+        if top.dist.to_f64() * 1.0e-9 > far_d[i] + 1.0e-9 {
+            continue
+        }
+        let ti = list[i]
+        for k in 0u32..3u32 {
+            let m = mate_list[(ti * 3u32 + k).to_u64()]
+            if m == NONE_U32 { continue }
+            let g = m / 3u32
+            if place.get_cloned(g) is .Some(jv) {
+                let j: u64 = jv
+                let next = far_d[i] + dvec3_distance(tri_middle(solid, ti), tri_middle(solid, g))
+                if next + 1.0e-9 < far_d[j] {
+                    far_d[j] = next
+                    far_k[j] = far_k[i]
+                    heap.push(MinDistIdx { dist: (next * 1.0e9).to_u64(), idx: j })
+                }
+            }
+        }
+    }
+    (move far_d, move far_k)
+}
+
+@deterministic
+priv fn furthest_idx(far_d: [f64]) -> u64 {
+    let best: u64 = 0u64
+    for i in 1u64..far_d.len() {
+        if far_d[i] > far_d[best] { best = i }
+    }
+    best
+}
+
+@deterministic
+priv fn skin_halve(solid: Shape, mate_list: [u32], list: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let s0: [u64; 1] = [0u64]
+    let (d0, _) = skin_spread(solid, mate_list, list, s0)
+    let a = furthest_idx(d0.view_of())
+    let sa: [u64; 1] = [a]
+    let (da, _) = skin_spread(solid, mate_list, list, sa)
+    let b = furthest_idx(da.view_of())
+    if a == b {
+        let mid = list.len() / 2u64
+        let left = Vec.with_capacity<u32>(mid)
+        let right = Vec.with_capacity<u32>(list.len() - mid)
+        for i in 0u64..mid { left.push(list[i]) }
+        for i in mid..list.len() { right.push(list[i]) }
+        return (move left, move right)
+    }
+    let sab: [u64; 2] = [a, b]
+    let (_, owner_k) = skin_spread(solid, mate_list, list, sab)
+    let p0 = Vec.new<u32>()
+    let p1 = Vec.new<u32>()
+    for i in 0u64..list.len() {
+        if owner_k[i] == 0u64 { p0.push(list[i]) } else { p1.push(list[i]) }
+    }
+    (move p0, move p1)
+}
+
+priv struct BoundaryLoop {
+    pub length: f64
+    pub points: Vec<u32>
+}
+
+/// Boundary loops with their lengths and vertex indices.
+@deterministic
+priv fn skin_loops(solid: Shape, mate_list: [u32], list: [u32], place: std.BTreeMap<u32, u32>) -> Vec<BoundaryLoop> {
+    let next = std.BTreeMap.new<u32, Vec<u32>>()
+    for i in 0u64..list.len() {
+        let t = list[i]
+        let c = solid.triangles[t.to_u64()]
+        for k in 0u64..3u64 {
+            let m = mate_list[t.to_u64() * 3u64 + k]
+            let is_boundary = m == NONE_U32 || !place.contains(m / 3u32)
+            if is_boundary {
+                let from_v = c[k]
+                let to_v = c[(k + 1u64) % 3u64]
+                let adj = match next.remove(from_v) {
+                    .Some(v) => move v
+                    .None => Vec.new<u32>()
+                }
+                adj.push(to_v)
+                next.insert(from_v, move adj)
+            }
+        }
+    }
+    let out = Vec.new<BoundaryLoop>()
+    loop {
+        let .Some((start, _)) = next.first_key_value_cloned() else { break }
+        let at = start
+        let pts = Vec.new<u32>()
+        let length = 0.0
+        loop {
+            let .Some(adj) = next.remove(at) else { break }
+            let to_opt = try {
+                Option<u32>.Some(adj.pop()?)
+            } catch {
+                NotFound {} => Option<u32>.None
+            }
+            if !adj.is_empty() {
+                next.insert(at, move adj)
+            }
+            let .Some(to) = to_opt else { break }
+            length += dvec3_distance(solid.points[at.to_u64()], solid.points[to.to_u64()])
+            pts.push(at)
+            at = to
+        }
+        out.push(BoundaryLoop { length, points: move pts })
+    }
+    out
+}
+
+/// The cheapest line between two vertex sets, along edges that face away from the viewer.
+@deterministic
+priv fn skin_path(solid: Shape, list: [u32], from: [u32], to: [u32]) -> Option<(Vec<u32>, f64)> {
+    let view = DVec3.normalize(VIEW)
+    let edges = std.BTreeMap.new<u32, Vec<EdgeWeight>>()
+    for i in 0u64..list.len() {
+        let t = list[i]
+        let c = solid.triangles[t.to_u64()]
+        let seen = 1.0 + 3.0 * f64_max(DVec3.dot(solid.normal(t.to_u64()), view) + 0.6, 0.0)
+        for k in 0u64..3u64 {
+            let a = c[k]
+            let b = c[(k + 1u64) % 3u64]
+            let d = dvec3_distance(solid.points[a.to_u64()], solid.points[b.to_u64()]) * seen
+            let la = match edges.remove(a) { .Some(v) => move v, .None => Vec.new<EdgeWeight>() }
+            la.push(EdgeWeight { to: b, weight: d })
+            edges.insert(a, move la)
+            let lb = match edges.remove(b) { .Some(v) => move v, .None => Vec.new<EdgeWeight>() }
+            lb.push(EdgeWeight { to: a, weight: d })
+            edges.insert(b, move lb)
+        }
+    }
+
+    let to_set = std.BTreeSet.new<u32>()
+    for i in 0u64..to.len() { let _ = to_set.insert(to[i]) }
+
+    let far_dist = std.BTreeMap.new<u32, u64>()
+    let far_prev = std.BTreeMap.new<u32, u32>()
+    let heap = std.BinaryHeap.new<MinDistVert>()
+    for i in 0u64..from.len() {
+        let p = from[i]
+        far_dist.insert(p, 0u64)
+        far_prev.insert(p, NONE_U32)
+        heap.push(MinDistVert { dist: 0u64, vert: p })
+    }
+
+    while heap.pop() is .Some(top) {
+        let d = top.dist
+        let p = top.vert
+        if far_dist.get_view(p) is .Some(best_d) {
+            if best_d < d { continue }
+        }
+        if to_set.contains(p) {
+            let path = Vec.new<u32>()
+            path.push(p)
+            let at = p
+            let length = 0.0
+            loop {
+                let up: u32 = match far_prev.get_cloned(at) {
+                    .Some(u) => u
+                    .None => NONE_U32
+                }
+                if up == NONE_U32 { break }
+                length += dvec3_distance(solid.points[at.to_u64()], solid.points[up.to_u64()])
+                path.push(up)
+                at = up
+            }
+            return .Some((move path, length))
+        }
+        if edges.get_view(p) is .Some(adj) {
+            for ai in 0u64..adj.len() {
+                let ew = adj[ai]
+                let next_d = d + (ew.weight * 1.0e9).to_u64() + 1u64
+                let better = match far_dist.get_view(ew.to) {
+                    .Some(cur_d) => next_d < cur_d
+                    .None => true
+                }
+                if better {
+                    far_dist.insert(ew.to, next_d)
+                    far_prev.insert(ew.to, p)
+                    heap.push(MinDistVert { dist: next_d, vert: ew.to })
+                }
+            }
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn uf_find(mut root: Vec<u32>, start: u32) -> u32 {
+    let i = start
+    while root[i.to_u64()] != i {
+        let p = root[i.to_u64()]
+        root[i.to_u64()] = root[p.to_u64()]
+        i = root[i.to_u64()]
+    }
+    i
+}
+
+@deterministic
+priv fn skin_open(solid: Shape, mate_list: [u32], list: [u32], place: std.BTreeMap<u32, u32>, cut: [u64]) -> OpenPatch {
+    let n = list.len()
+    let root = Vec.with_capacity<u32>(n * 3u64)
+    for idx in 0u64..(n * 3u64) { root.push(idx.to_u32()) }
+
+    for i in 0u64..n {
+        let t = list[i]
+        let c = solid.triangles[t.to_u64()]
+        for k in 0u64..3u64 {
+            let m = mate_list[t.to_u64() * 3u64 + k]
+            if m == NONE_U32 { continue }
+            let .Some(j) = place.get_view(m / 3u32) else { continue }
+            let a = c[k]
+            let b = c[(k + 1u64) % 3u64]
+            if binary_search_u64(cut, edge_key(a, b)) {
+                continue
+            }
+            let base_i = i.to_u32() * 3u32
+            let ku = k.to_u32()
+            let mn = m % 3u32
+            let x0 = uf_find(mut root, base_i + ku)
+            let y0 = uf_find(mut root, j * 3u32 + (mn + 1u32) % 3u32)
+            let lo0 = if x0 < y0 { x0 } else { y0 }
+            let hi0 = if x0 < y0 { y0 } else { x0 }
+            root[hi0.to_u64()] = lo0
+
+            let x1 = uf_find(mut root, base_i + (ku + 1u32) % 3u32)
+            let y1 = uf_find(mut root, j * 3u32 + mn)
+            let lo1 = if x1 < y1 { x1 } else { y1 }
+            let hi1 = if x1 < y1 { y1 } else { x1 }
+            root[hi1.to_u64()] = lo1
+        }
+    }
+
+    let number = std.BTreeMap.new<u32, u32>()
+    let next_id: u32 = 0u32
+    let vertex = Vec.with_capacity<[u32; 3]>(n)
+    for i in 0u64..n {
+        let tri_v: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0u64..3u64 {
+            let r = uf_find(mut root, i.to_u32() * 3u32 + k.to_u32())
+            let id: u32 = match number.get_cloned(r) {
+                .Some(existing) => existing
+                .None => {
+                    let nid = next_id
+                    next_id += 1u32
+                    number.insert(r, nid)
+                    nid
+                }
+            }
+            tri_v[k] = id
+        }
+        vertex.push(tri_v)
+    }
+    OpenPatch { vertex: move vertex, count: next_id.to_u64() }
+}
+
+@inline
+@deterministic
+priv fn cmul(a: DVec2, b: DVec2) -> DVec2 {
+    DVec2.new((a.x * b.x) - (a.y * b.y), (a.x * b.y) + (a.y * b.x))
+}
+
+@deterministic
+priv fn vec_dot_2d(a: [DVec2], b: [DVec2]) -> f64 {
+    let sum = 0.0
+    for i in 0u64..a.len() {
+        sum += DVec2.dot(a[i], b[i])
+    }
+    sum
+}
+
+/// LSCM (Lévy et al. 2002): minimise angle distortion by preconditioned conjugate gradients,
+/// with the two furthest vertices pinned.
+@deterministic
+priv fn skin_conformal(solid: Shape, list: [u32], open: OpenPatch) -> Option<Vec<DVec2>> {
+    let n = open.count
+    if n < 2u64 { return .None }
+    let points = Vec.filled<DVec3>(n, DVec3.ZERO)
+    for i in 0u64..list.len() {
+        let t = list[i]
+        let tri = solid.triangles[t.to_u64()]
+        for k in 0u64..3u64 {
+            points[open.vertex[i][k].to_u64()] = solid.points[tri[k].to_u64()]
+        }
+    }
+    let weights = Vec.with_capacity<[DVec2; 3]>(list.len())
+    for i in 0u64..list.len() {
+        let t = list[i].to_u64()
+        let c = solid.corners(t)
+        let normal = solid.cross(t)
+        let x = dvec3_normalize_or(c[1u64] - c[0u64], DVec3.X)
+        let area = f64_max(DVec3.length(normal), 1.0e-18)
+        let y = DVec3.cross(normal / area, x)
+        let z0 = DVec2.ZERO
+        let z1 = DVec2.new(DVec3.dot(c[1u64] - c[0u64], x), DVec3.dot(c[1u64] - c[0u64], y))
+        let z2 = DVec2.new(DVec3.dot(c[2u64] - c[0u64], x), DVec3.dot(c[2u64] - c[0u64], y))
+        let inv_s = 1.0 / std.f64.sqrt(area)
+        weights.push([(z2 - z1) * inv_s, (z0 - z2) * inv_s, (z1 - z0) * inv_s])
+    }
+
+    let a: u64 = 0u64
+    let da_max = -1.0
+    for i in 0u64..n {
+        let d = dvec3_distance_squared(points[i], points[0u64])
+        if d > da_max { da_max = d; a = i }
+    }
+    let b: u64 = 0u64
+    let db_max = -1.0
+    for i in 0u64..n {
+        let d = dvec3_distance_squared(points[i], points[a])
+        if d > db_max { db_max = d; b = i }
+    }
+    if a == b { return .None }
+
+    let axis = points[b] - points[a]
+    let normal = DVec3.ZERO
+    for i in 0u64..list.len() {
+        normal = normal + solid.cross(list[i].to_u64())
+    }
+    let along = DVec3.normalize(axis)
+    let up = dvec3_normalize_or(DVec3.cross(normal, axis), dvec3_any_orthonormal_vector(along))
+
+    let x = Vec.with_capacity<DVec2>(n)
+    for i in 0u64..n {
+        let dp = points[i] - points[a]
+        x.push(DVec2.new(DVec3.dot(dp, along), DVec3.dot(dp, up)))
+    }
+
+    let scale = Vec.filled<f64>(n, 1.0e-30)
+    for i in 0u64..open.vertex.len() {
+        let v = open.vertex[i]
+        let w = weights[i]
+        for k in 0u64..3u64 {
+            let vi = v[k].to_u64()
+            scale[vi] = scale[vi] + DVec2.length_sq(w[k])
+        }
+    }
+
+    let r = Vec.filled<DVec2>(n, DVec2.ZERO)
+    let q = Vec.filled<DVec2>(n, DVec2.ZERO)
+
+    // r = -A(x)
+    for i in 0u64..open.vertex.len() {
+        let v = open.vertex[i]
+        let w = weights[i]
+        let rv = cmul(w[0u64], x[v[0u64].to_u64()]) + cmul(w[1u64], x[v[1u64].to_u64()]) + cmul(w[2u64], x[v[2u64].to_u64()])
+        for k in 0u64..3u64 {
+            let vi = v[k].to_u64()
+            r[vi] = r[vi] + cmul(DVec2.new(w[k].x, -w[k].y), rv)
+        }
+    }
+    r[a] = DVec2.ZERO
+    r[b] = DVec2.ZERO
+    for i in 0u64..n { r[i] = -r[i] }
+
+    let z = Vec.with_capacity<DVec2>(n)
+    let p = Vec.with_capacity<DVec2>(n)
+    for i in 0u64..n {
+        let zi = r[i] / scale[i]
+        z.push(zi)
+        p.push(zi)
+    }
+
+    let rz = vec_dot_2d(r.view_of(), z.view_of())
+    let first = rz
+    let iters = n * 2u64
+    let max_iters = if iters < 50u64 { 50u64 } else if iters > 3000u64 { 3000u64 } else { iters }
+
+    for _iter in 0u64..max_iters {
+        if rz <= first * 1.0e-13 || rz < 1.0e-26 { break }
+        for i in 0u64..n { q[i] = DVec2.ZERO }
+        for i in 0u64..open.vertex.len() {
+            let v = open.vertex[i]
+            let w = weights[i]
+            let rv = cmul(w[0u64], p[v[0u64].to_u64()]) + cmul(w[1u64], p[v[1u64].to_u64()]) + cmul(w[2u64], p[v[2u64].to_u64()])
+            for k in 0u64..3u64 {
+                let vi = v[k].to_u64()
+                q[vi] = q[vi] + cmul(DVec2.new(w[k].x, -w[k].y), rv)
+            }
+        }
+        q[a] = DVec2.ZERO
+        q[b] = DVec2.ZERO
+
+        let pq = f64_max(vec_dot_2d(p.view_of(), q.view_of()), 1.0e-300)
+        let step = rz / pq
+        for i in 0u64..n {
+            x[i] = x[i] + p[i] * step
+            r[i] = r[i] - q[i] * step
+            z[i] = r[i] / scale[i]
+        }
+        let next = vec_dot_2d(r.view_of(), z.view_of())
+        let keep = next / rz
+        rz = next
+        for i in 0u64..n {
+            p[i] = z[i] + p[i] * keep
+        }
+    }
+
+    for i in 0u64..n {
+        if !dvec2_is_finite(x[i]) { return .None }
+    }
+    .Some(move x)
+}
+
+@inline
+@deterministic
+priv fn tri_area_2d(uv: [DVec2; 3]) -> f64 {
+    dvec2_perp_dot(uv[1u64] - uv[0u64], uv[2u64] - uv[0u64])
+}
+
+/// Local/Global ARAP (Liu et al. 2008): alternate local best rigid rotation per triangle
+/// and global cotangent-weighted Laplacian solve.
+@deterministic
+priv fn skin_even(solid: Shape, list: [u32], open: OpenPatch, move x: Vec<DVec2>) -> Option<Vec<DVec2>> {
+    let n = open.count
+    let nt = list.len()
+    let flat = Vec.with_capacity<[DVec2; 3]>(nt)
+    let weights = Vec.with_capacity<[f64; 3]>(nt)
+    let real = 0.0
+    for i in 0u64..nt {
+        let fuv = skin_alone(solid, list[i]).uv[0u64]
+        real += tri_area_2d(fuv)
+        let w: [f64; 3] = [0.0, 0.0, 0.0]
+        for k in 0u64..3u64 {
+            let prev_k = (k + 2u64) % 3u64
+            let next_k = (k + 1u64) % 3u64
+            let a = fuv[k] - fuv[prev_k]
+            let b = fuv[next_k] - fuv[prev_k]
+            w[k] = f64_clamp(DVec2.dot(a, b) / f64_max(dvec2_perp_dot(a, b), 1.0e-18), 0.02, 20.0) * 0.5
+        }
+        flat.push(fuv)
+        weights.push(w)
+    }
+
+    let now = 0.0
+    for i in 0u64..nt {
+        let v = open.vertex[i]
+        now += tri_area_2d([x[v[0u64].to_u64()], x[v[1u64].to_u64()], x[v[2u64].to_u64()]])
+    }
+    if now <= 0.0 { return .None }
+    let grow = std.f64.sqrt(real / now)
+    for i in 0u64..n { x[i] = x[i] * grow }
+
+    let scale = Vec.filled<f64>(n, 1.0e-12)
+    for i in 0u64..nt {
+        let v = open.vertex[i]
+        let w = weights[i]
+        for k in 0u64..3u64 {
+            let a = v[k].to_u64()
+            let b = v[(k + 1u64) % 3u64].to_u64()
+            scale[a] = scale[a] + w[k]
+            scale[b] = scale[b] + w[k]
+        }
+    }
+
+    let want = Vec.filled<DVec2>(n, DVec2.ZERO)
+    let have = Vec.filled<DVec2>(n, DVec2.ZERO)
+    let r = Vec.filled<DVec2>(n, DVec2.ZERO)
+    let z = Vec.filled<DVec2>(n, DVec2.ZERO)
+    let p = Vec.filled<DVec2>(n, DVec2.ZERO)
+    let q = Vec.filled<DVec2>(n, DVec2.ZERO)
+    let max_inner = if n < 20u64 { 20u64 } else if n > 400u64 { 400u64 } else { n }
+
+    for _outer in 0u64..12u64 {
+        for i in 0u64..n {
+            want[i] = DVec2.ZERO
+            have[i] = DVec2.ZERO
+        }
+        for i in 0u64..nt {
+            let v = open.vertex[i]
+            let w = weights[i]
+            let fp = flat[i]
+            let turn_acc = DVec2.ZERO
+            for k in 0u64..3u64 {
+                let nk = (k + 1u64) % 3u64
+                let a = fp[k] - fp[nk]
+                let b = x[v[k].to_u64()] - x[v[nk].to_u64()]
+                turn_acc = turn_acc + DVec2.new(DVec2.dot(a, b), dvec2_perp_dot(a, b)) * w[k]
+            }
+            let turn = dvec2_normalize_or(turn_acc, DVec2.X)
+            for k in 0u64..3u64 {
+                let nk = (k + 1u64) % 3u64
+                let a_idx = v[k].to_u64()
+                let b_idx = v[nk].to_u64()
+                let pull = dvec2_rotate(turn, fp[k] - fp[nk]) * w[k]
+                want[a_idx] = want[a_idx] + pull
+                want[b_idx] = want[b_idx] - pull
+                let hpull = (x[a_idx] - x[b_idx]) * w[k]
+                have[a_idx] = have[a_idx] + hpull
+                have[b_idx] = have[b_idx] - hpull
+            }
+        }
+        for i in 0u64..n {
+            r[i] = want[i] - have[i]
+            z[i] = r[i] / scale[i]
+            p[i] = z[i]
+        }
+        let rz = vec_dot_2d(r.view_of(), z.view_of())
+        let first = rz
+        for _inner in 0u64..max_inner {
+            if rz <= first * 1.0e-6 || rz < 1.0e-24 { break }
+            for i in 0u64..n { q[i] = DVec2.ZERO }
+            for i in 0u64..nt {
+                let v = open.vertex[i]
+                let w = weights[i]
+                for k in 0u64..3u64 {
+                    let a_idx = v[k].to_u64()
+                    let b_idx = v[(k + 1u64) % 3u64].to_u64()
+                    let pull = (p[a_idx] - p[b_idx]) * w[k]
+                    q[a_idx] = q[a_idx] + pull
+                    q[b_idx] = q[b_idx] - pull
+                }
+            }
+            let pq = f64_max(vec_dot_2d(p.view_of(), q.view_of()), 1.0e-300)
+            let step = rz / pq
+            for i in 0u64..n {
+                x[i] = x[i] + p[i] * step
+                r[i] = r[i] - q[i] * step
+                z[i] = r[i] / scale[i]
+            }
+            let next = vec_dot_2d(r.view_of(), z.view_of())
+            let keep = next / rz
+            rz = next
+            for i in 0u64..n {
+                p[i] = z[i] + p[i] * keep
+            }
+        }
+        if first < real * 1.0e-8 { break }
+    }
+
+    for i in 0u64..n {
+        if !dvec2_is_finite(x[i]) { return .None }
+    }
+    .Some(move x)
+}
+
+@derive(Copy, Eq)
+priv struct PointStretch {
+    pub sum: f64
+    pub count: u32
+}
+
+/// Turn positions into a chart of the right size, or return the point where it stretches most.
+@deterministic
+priv fn skin_judge(solid: Shape, list: [u32], open: OpenPatch, x: [DVec2]) -> JudgeResult {
+    let nt = list.len()
+    let raw_uv = Vec.with_capacity<[DVec2; 3]>(nt)
+    let real = Vec.with_capacity<f64>(nt)
+    let all = 0.0
+    let flat = 0.0
+    for i in 0u64..nt {
+        let v = open.vertex[i]
+        let uvt: [DVec2; 3] = [x[v[0u64].to_u64()], x[v[1u64].to_u64()], x[v[2u64].to_u64()]]
+        let r = DVec3.length(solid.cross(list[i].to_u64()))
+        all += r
+        flat += tri_area_2d(uvt)
+        raw_uv.push(uvt)
+        real.push(r)
+    }
+    if !(flat > 0.0 && all > 0.0) {
+        return .Retry(.None)
+    }
+    let grow = std.f64.sqrt(all / flat)
+    let uv = Vec.with_capacity<[DVec2; 3]>(nt)
+    for i in 0u64..nt {
+        let uvt = raw_uv[i]
+        uv.push([uvt[0u64] * grow, uvt[1u64] * grow, uvt[2u64] * grow])
+    }
+
+    let bad = 0.0
+    let points = std.BTreeMap.new<u32, PointStretch>()
+    let point_keys = Vec.new<u32>()
+    for i in 0u64..nt {
+        if real[i] < all * 1.0e-7 { continue }
+        let t = list[i]
+        let by = match stretch(skin_alone(solid, t).uv[0u64], uv[i]) {
+            .Some(s) => s
+            .None => 1.0
+        }
+        if by >= STRETCH { bad += real[i] }
+        let clamped_by = f64_min(by, 100.0)
+        let tri = solid.triangles[t.to_u64()]
+        for k in 0u64..3u64 {
+            let pt = tri[k]
+            let prev: PointStretch = match points.get_cloned(pt) {
+                .Some(ps) => ps
+                .None => {
+                    point_keys.push(pt)
+                    PointStretch { sum: 0.0, count: 0u32 }
+                }
+            }
+            points.insert(pt, PointStretch { sum: prev.sum + clamped_by, count: prev.count + 1u32 })
+        }
+    }
+    if bad > all * TIP {
+        return .Retry(.None)
+    }
+    if bad > 0.0 {
+        point_keys.sort_by(|a: u32, b: u32| -> Ordering { u32_cmp(a, b) })
+        let has_worst = false
+        let worst_pt: u32 = 0u32
+        let worst_mean = -1.0
+        for i in 0u64..point_keys.len() {
+            let pt = point_keys[i]
+            if i > 0u64 && pt == point_keys[i - 1u64] { continue }
+            if points.get_view(pt) is .Some(ps) {
+                let m = ps.sum / ps.count.to_f64()
+                if !has_worst || m > worst_mean {
+                    has_worst = true
+                    worst_pt = pt
+                    worst_mean = m
+                }
+            }
+        }
+        return .Retry(if has_worst { .Some(worst_pt) } else { .None })
+    }
+
+    let cover = Cover.new()
+    let order = Vec.with_capacity<u64>(nt)
+    for i in 0u64..nt { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        match f64_total_cmp(real[b], real[a]) {
+            .Equal => u64_cmp(a, b)
+            ord => ord
+        }
+    })
+    for oi in 0u64..nt {
+        let i = order[oi]
+        if real[i] < all * 1.0e-7 { continue }
+        if cover.hits(uv[i]) {
+            return .Retry(.None)
+        }
+        cover.add(uv[i])
+    }
+
+    let sides = std.BTreeMap.new<DirectedSideKey, [DVec2; 2]>()
+    let side_keys = Vec.new<DirectedSideKey>()
+    for i in 0u64..nt {
+        let v = open.vertex[i]
+        let uvt = uv[i]
+        for k in 0u64..3u64 {
+            let j = (k + 1u64) % 3u64
+            let rev = DirectedSideKey { a: v[j], b: v[k] }
+            if sides.remove(rev) is .None {
+                let fwd = DirectedSideKey { a: v[k], b: v[j] }
+                sides.insert(fwd, [uvt[k], uvt[j]])
+                side_keys.push(fwd)
+            }
+        }
+    }
+    let outline_entries = Vec.new<OutlineEntry>()
+    for i in 0u64..side_keys.len() {
+        let k = side_keys[i]
+        if sides.remove(k) is .Some(seg) {
+            outline_entries.push(OutlineEntry { key: k, seg })
+        }
+    }
+    outline_entries.sort_by(|x: OutlineEntry, y: OutlineEntry| -> Ordering {
+        Ord.cmp(x.key, y.key)
+    })
+    let outline = Vec.with_capacity<[DVec2; 2]>(outline_entries.len())
+    for i in 0u64..outline_entries.len() {
+        outline.push(outline_entries[i].seg)
+    }
+    let tris = Vec.with_capacity<u32>(nt)
+    for i in 0u64..nt { tris.push(list[i]) }
+    .Ok(Chart { triangles: move tris, uv: move uv, outline: move outline })
+}
+
+@deterministic
+priv fn skin_flatten(solid: Shape, mate_list: [u32], list: [u32], limit: f64) -> Option<Chart> {
+    let place = std.BTreeMap.new<u32, u32>()
+    for i in 0u64..list.len() {
+        place.insert(list[i], i.to_u32())
+    }
+    let loops = skin_loops(solid, mate_list, list, place)
+    if loops.is_empty() { return .None }
+    loops.sort_by(|a: BoundaryLoop, b: BoundaryLoop| -> Ordering {
+        f64_total_cmp(b.length, a.length)
+    })
+
+    let cut = Vec.new<u64>()
+    if loops.len() > 1u64 && loops[1u64].length > loops[0u64].length * 0.12 {
+        let .Some((path, length)) = skin_path(solid, list, loops[0u64].points.view_of(), loops[1u64].points.view_of()) else {
+            return .None
+        }
+        if length > limit { return .None }
+        for i in 1u64..path.len() {
+            cut.push(edge_key(path[i - 1u64], path[i]))
+        }
+        cut.sort_by(|a: u64, b: u64| -> Ordering { u64_cmp(a, b) })
+    }
+
+    let rim = Vec.new<u32>()
+    let rim_set = std.BTreeSet.new<u32>()
+    for li in 0u64..loops.len() {
+        let pts = loops[li].points.view_of()
+        for pi in 0u64..pts.len() {
+            let p = pts[pi]
+            rim.push(p)
+            let _ = rim_set.insert(p)
+        }
+    }
+    for ci in 0u64..cut.len() {
+        let ek = cut[ci]
+        let a = (ek >> 32u64).to_u32()
+        let b = (ek & 0xffff_ffffu64).to_u32()
+        rim.push(a); let _ = rim_set.insert(a)
+        rim.push(b); let _ = rim_set.insert(b)
+    }
+
+    for _cut_iter in 0u64..=CUTS {
+        let open = skin_open(solid, mate_list, list, place, cut.view_of())
+        let .Some(first) = skin_conformal(solid, list, open) else { return .None }
+        let .Some(uv) = skin_even(solid, list, open, move first) else { return .None }
+        let tip = match skin_judge(solid, list, open, uv.view_of()) {
+            .Ok(ch) => return .Some(move ch)
+            .Retry(worst) => match worst {
+                .Some(p) => if !rim_set.contains(p) { p } else { return .None }
+                .None => return .None
+            }
+        }
+        let tip_arr: [u32; 1] = [tip]
+        let .Some((path, length)) = skin_path(solid, list, rim.view_of(), tip_arr) else {
+            return .None
+        }
+        if length > limit { return .None }
+        for i in 1u64..path.len() {
+            cut.push(edge_key(path[i - 1u64], path[i]))
+        }
+        cut.sort_by(|a: u64, b: u64| -> Ordering { u64_cmp(a, b) })
+        for i in 0u64..path.len() {
+            rim.push(path[i])
+            let _ = rim_set.insert(path[i])
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn split_one(solid: Shape, mate_list: [u32], list: [u32], limit: f64, depth: u32) -> Vec<Chart> {
+    if skin_flatten(solid, mate_list, list, limit) is .Some(ch) {
+        let single = Vec.with_capacity<Chart>(1u64)
+        single.push(move ch)
+        return single
+    }
+    if list.len() == 1u64 || depth > 24u32 {
+        let solos = Vec.with_capacity<Chart>(list.len())
+        for k in 0u64..list.len() {
+            solos.push(skin_alone(solid, list[k]))
+        }
+        return solos
+    }
+    let (a, b) = skin_halve(solid, mate_list, list)
+    let ca = split_recursive(solid, mate_list, a.view_of(), limit, depth + 1u32)
+    let cb = split_recursive(solid, mate_list, b.view_of(), limit, depth + 1u32)
+    for k in 0u64..cb.len() {
+        ca.push(cb[k].clone_chart())
+    }
+    ca
+}
+
+@deterministic
+priv fn split_recursive(solid: Shape, mate_list: [u32], triangles: [u32], limit: f64, depth: u32) -> Vec<Chart> {
+    let isles = skin_islands(mate_list, triangles)
+    let ni = isles.len()
+    let slots = Vec.with_capacity<Vec<Chart>>(ni)
+    for _i in 0u64..ni { slots.push(Vec.new<Chart>()) }
+
+    if ni > 1u64 && depth == 0u32 {
+        std.sync.SimPool.par_chunks_mut<Vec<Chart>>(mut slots.slice_mut(0u64, ni), 1u64, |idx: u64, mut slot: [Vec<Chart>]| {
+            slot[0u64] = split_one(solid, mate_list, isles[idx].view_of(), limit, depth)
+        })
+    } else {
+        for idx in 0u64..ni {
+            slots[idx] = split_one(solid, mate_list, isles[idx].view_of(), limit, depth)
+        }
+    }
+
+    let out = Vec.new<Chart>()
+    for idx in 0u64..ni {
+        let chs = slots[idx].view_of()
+        for ci in 0u64..chs.len() {
+            out.push(chs[ci].clone_chart())
+        }
+    }
+    out
+}
+
+/// Lay out a patch of triangles into one or more flattened UV charts.
+@deterministic
+pub fn lay(solid: Shape, mate_list: [u32], triangles: [u32], limit: f64) -> Vec<Chart> {
+    split_recursive(solid, mate_list, triangles, limit, 0u32)
+}

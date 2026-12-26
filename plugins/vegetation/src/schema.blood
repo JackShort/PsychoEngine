@@ -1,0 +1,1815 @@
+/// Unified schema for `pe-vegetation`: project-level configuration (`VegetationConfig`),
+/// species trait profiles, procedural stands, canopy patches, groundcover/grass,
+/// wind & trampling response, budgets, entity components (`vegetation.Plot`,
+/// `vegetation.Stand`, `vegetation.Trampler`), and Venom v3 `@component` / `@state` /
+/// `@world_coord` compiler-checked derives.
+///
+/// 1:1 port of `plugins/vegetation/src/schema.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vegetation
+
+pub const SAFE_MAX_U32: u32 = 2_147_483_647u32       // u32::MAX / 2
+pub const SAFE_MAX_COUNT: u64 = 2_147_483_647u64
+
+pub const DEFAULT_MAX_PLOTS: u64 = 128u64
+pub const DEFAULT_MAX_DORMANT: u64 = 128u64
+pub const DEFAULT_MAX_RETIRED: u64 = 128u64
+pub const DEFAULT_MAX_SPECIES: u64 = 16u64
+pub const DEFAULT_MAX_VISITS: u64 = 12u64
+pub const DEFAULT_MAX_STANDS: u64 = 32u64
+pub const DEFAULT_MAX_CANOPIES: u64 = 64u64
+pub const DEFAULT_MAX_BEND_CONTACTS: u64 = 16u64
+pub const DEFAULT_MAX_GPU_INSTANCES: u32 = 4_096u32
+
+pub const MAX_PLOTS: u64 = SAFE_MAX_COUNT
+pub const MAX_DORMANT: u64 = SAFE_MAX_COUNT
+pub const MAX_RETIRED: u64 = SAFE_MAX_COUNT
+pub const MAX_SPECIES: u64 = SAFE_MAX_COUNT
+pub const MAX_VISITS: u64 = SAFE_MAX_COUNT
+pub const MAX_STANDS: u64 = SAFE_MAX_COUNT
+pub const MAX_CANOPIES: u64 = SAFE_MAX_COUNT
+pub const MAX_BEND_CONTACTS: u64 = SAFE_MAX_COUNT
+pub const MAX_GPU_INSTANCES: u32 = SAFE_MAX_U32
+
+pub const GUILD_BROADLEAF: u32 = 1u32
+pub const GUILD_NEEDLE: u32 = 2u32
+pub const GUILD_MEADOW: u32 = 3u32
+pub const GUILD_REED: u32 = 4u32
+
+pub const COMP_PLOT: str = "vegetation.Plot"
+pub const COMP_STAND: str = "vegetation.Stand"
+pub const COMP_TRAMPLER: str = "vegetation.Trampler"
+
+pub const COMP_PLOT_SUMMARY: str = "Live vegetation specimen or colony plot participating in canopy competition, soil moisture, seasonal phenology, and regrowth."
+pub const COMP_STAND_SUMMARY: str = "Procedural foliage stand volume spawning GPU groundcover tufts and canopy clusters around an entity."
+pub const COMP_TRAMPLER_SUMMARY: str = "Swept-disk foliage trampling emitter that bends grass and understory along the entity's motion path."
+
+/// Validation diagnostic matching `world::Issue`.
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub rule: str
+    pub path: str
+    pub message: str
+}
+
+// ============================================================================
+// Venom v3 `@world_coord`, `@state`, and `@component` Compiler-Checked Derives
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed vegetation frames.
+/// `@derive(std.WorldCoord)` synthesizes `std.WorldCoord.shift_frame(mut anchor, delta)`
+/// shifting every `std.WorldPos` field so no world coordinate can be missed on rebase.
+/// `@derive(std.State)` synthesizes canonical binary `snapshot`/`restore`/`state_hash`.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct VegetationWorldAnchor {
+    pub frame: std.WorldPos
+    pub plot_authored_positions: Vec<std.WorldPos>
+    pub plant_positions: Vec<std.WorldPos>
+    pub dormant_positions: Vec<std.WorldPos>
+    pub contact_from_positions: Vec<std.WorldPos>
+    pub contact_to_positions: Vec<std.WorldPos>
+    pub stand_positions: Vec<std.WorldPos>
+    pub instance_positions: Vec<std.WorldPos>
+    pub trampler_prev_positions: Vec<std.WorldPos>
+    pub body_prev_positions: Vec<std.WorldPos>
+}
+
+pub fn VegetationWorldAnchor.zero() -> VegetationWorldAnchor {
+    VegetationWorldAnchor {
+        frame: std.WorldPos.zero()
+        plot_authored_positions: Vec.new<std.WorldPos>()
+        plant_positions: Vec.new<std.WorldPos>()
+        dormant_positions: Vec.new<std.WorldPos>()
+        contact_from_positions: Vec.new<std.WorldPos>()
+        contact_to_positions: Vec.new<std.WorldPos>()
+        stand_positions: Vec.new<std.WorldPos>()
+        instance_positions: Vec.new<std.WorldPos>()
+        trampler_prev_positions: Vec.new<std.WorldPos>()
+        body_prev_positions: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Compiler-checked `@component` descriptor for `vegetation.Plot`.
+@derive(Eq, Show, std.Component)
+pub struct PlotComponentMeta {
+    pub guild: u32
+    pub initial: f32
+    pub exposure: f32
+    pub fertility: f32
+    pub irrigation: f32
+    pub species: u32
+    pub stable: u32
+    pub profile: u32
+    pub patch: bool
+    pub age_days: u32
+    pub flowering: f32
+    pub removed: bool
+    pub biome: u32
+    pub size: f32
+    pub leaves: f32
+    pub tint_r: f32
+    pub tint_g: f32
+    pub tint_b: f32
+    pub water: f32
+    pub light: f32
+    pub health: f32
+}
+
+/// Compiler-checked `@component` descriptor for `vegetation.Stand`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct StandComponentMeta {
+    pub radius_m: f32
+    pub density: f32
+    pub canopy_height_m: f32
+    pub blade_height_min: f32
+    pub blade_height_max: f32
+    pub max_slope_deg: f32
+    pub seed: u32
+    pub tint_r: f32
+    pub tint_g: f32
+    pub tint_b: f32
+    pub wind_scale: f32
+}
+
+/// Compiler-checked `@component` descriptor for `vegetation.Trampler`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct TramplerComponentMeta {
+    pub radius: f32
+    pub strength: f32
+    pub height_m: f32
+    pub offset_x: f32
+    pub offset_y: f32
+    pub offset_z: f32
+    pub heading_x: f32
+    pub heading_z: f32
+}
+
+// ============================================================================
+// Validation Bounds Helpers
+// ============================================================================
+
+@deterministic @inline
+pub fn valid_range(v: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(v) && v >= lo && v <= hi
+}
+
+@deterministic @inline
+pub fn valid_vec2(v: [f32; 2], lo: f32, hi: f32) -> bool {
+    valid_range(v[0u64], lo, hi) && valid_range(v[1u64], lo, hi)
+}
+
+@deterministic @inline
+pub fn valid_vec3(v: [f32; 3], lo: f32, hi: f32) -> bool {
+    valid_range(v[0u64], lo, hi) && valid_range(v[1u64], lo, hi) && valid_range(v[2u64], lo, hi)
+}
+
+@deterministic @inline
+pub fn valid_vec4(v: [f32; 4], lo: f32, hi: f32) -> bool {
+    valid_range(v[0u64], lo, hi)
+        && valid_range(v[1u64], lo, hi)
+        && valid_range(v[2u64], lo, hi)
+        && valid_range(v[3u64], lo, hi)
+}
+
+// ============================================================================
+// Configuration Structs (`VegetationConfig` & Sub-configs)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ClimateConfig {
+    pub mean: f32
+    pub amplitude: f32
+    pub rain: f32
+    pub water_table: f32
+    pub solar: f32
+    pub weather: f32
+}
+
+pub fn ClimateConfig.default() -> ClimateConfig {
+    ClimateConfig {
+        mean: 12.0f32
+        amplitude: 14.0f32
+        rain: 2.5f32
+        water_table: -8.0f32
+        solar: 1.0f32
+        weather: 0.35f32
+    }
+}
+
+pub fn ClimateConfig.validate(c: ClimateConfig) fails { VegError } {
+    if !valid_range(c.mean, -60.0f32, 60.0f32) {
+        fail veg_err("vegetation.climate.mean must be within [-60, 60] C")
+    }
+    if !valid_range(c.amplitude, 0.0f32, 50.0f32) {
+        fail veg_err("vegetation.climate.amplitude must be within [0, 50] C")
+    }
+    if !valid_range(c.rain, 0.0f32, 100.0f32) {
+        fail veg_err("vegetation.climate.rain must be within [0, 100] mm/day")
+    }
+    if !valid_range(c.water_table, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("vegetation.climate.waterTable must be within [-10000, 10000] m")
+    }
+    if !valid_range(c.solar, 0.0f32, 2.0f32) {
+        fail veg_err("vegetation.climate.solar must be within [0, 2]")
+    }
+    if !valid_range(c.weather, 0.0f32, 1.0f32) {
+        fail veg_err("vegetation.climate.weather must be within [0, 1]")
+    }
+}
+
+pub fn ClimateConfig.from_json(v: std.json.Value) -> ClimateConfig fails { VegError } {
+    let allowed: [str; 6] = ["mean", "amplitude", "rain", "waterTable", "solar", "weather"]
+    check_unknown_fields(v, allowed, "vegetation.climate")?
+    let d = ClimateConfig.default()
+    ClimateConfig {
+        mean: jread_f32(v, "mean", d.mean, "vegetation.climate")?
+        amplitude: jread_f32(v, "amplitude", d.amplitude, "vegetation.climate")?
+        rain: jread_f32(v, "rain", d.rain, "vegetation.climate")?
+        water_table: jread_f32(v, "waterTable", d.water_table, "vegetation.climate")?
+        solar: jread_f32(v, "solar", d.solar, "vegetation.climate")?
+        weather: jread_f32(v, "weather", d.weather, "vegetation.climate")?
+    }
+}
+
+pub fn ClimateConfig.to_json(c: ClimateConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("mean", jf32(c.mean))
+    o.put("amplitude", jf32(c.amplitude))
+    o.put("rain", jf32(c.rain))
+    o.put("waterTable", jf32(c.water_table))
+    o.put("solar", jf32(c.solar))
+    o.put("weather", jf32(c.weather))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct CalendarConfig {
+    pub day: u32
+    pub interval: u32
+    pub days: u32
+}
+
+pub fn CalendarConfig.default() -> CalendarConfig {
+    CalendarConfig { day: 145u32, interval: 30u32, days: 7u32 }
+}
+
+pub fn CalendarConfig.validate(c: CalendarConfig) fails { VegError } {
+    if c.day > 364u32 {
+        fail veg_err("vegetation.calendar.day must be within [0, 364]")
+    }
+    if c.interval < 1u32 || c.interval > 3600u32 {
+        fail veg_err("vegetation.calendar.interval must be within [1, 3600] ticks")
+    }
+    if c.days > 7u32 {
+        fail veg_err("vegetation.calendar.days must be within [0, 7] days")
+    }
+}
+
+pub fn CalendarConfig.from_json(v: std.json.Value) -> CalendarConfig fails { VegError } {
+    let allowed: [str; 3] = ["day", "interval", "days"]
+    check_unknown_fields(v, allowed, "vegetation.calendar")?
+    let d = CalendarConfig.default()
+    CalendarConfig {
+        day: jread_u32(v, "day", d.day, "vegetation.calendar")?
+        interval: jread_u32(v, "interval", d.interval, "vegetation.calendar")?
+        days: jread_u32(v, "days", d.days, "vegetation.calendar")?
+    }
+}
+
+pub fn CalendarConfig.to_json(c: CalendarConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("day", ju32(c.day))
+    o.put("interval", ju32(c.interval))
+    o.put("days", ju32(c.days))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindResponseConfig {
+    pub enabled: bool
+    pub baseline: [f32; 3]
+    pub stiffness: f32
+    pub flutter: f32
+    pub frequency: f32
+    pub response_ticks: u32
+    pub atmosphere_coupling: f32
+}
+
+pub fn WindResponseConfig.default() -> WindResponseConfig {
+    WindResponseConfig {
+        enabled: true
+        baseline: [1.7f32, 0.0f32, 0.6f32]
+        stiffness: 0.65f32
+        flutter: 0.25f32
+        frequency: 1.0f32
+        response_ticks: 0u32
+        atmosphere_coupling: 1.0f32
+    }
+}
+
+pub fn WindResponseConfig.validate(c: WindResponseConfig) fails { VegError } {
+    if !valid_vec3(c.baseline, -256.0f32, 256.0f32) {
+        fail veg_err("vegetation.wind.baseline components must be within [-256, 256] m/s")
+    }
+    if !valid_range(c.stiffness, 0.0f32, 1.0f32) {
+        fail veg_err("vegetation.wind.stiffness must be within [0, 1]")
+    }
+    if !valid_range(c.flutter, 0.0f32, 1.0f32) {
+        fail veg_err("vegetation.wind.flutter must be within [0, 1]")
+    }
+    if !valid_range(c.frequency, 0.25f32, 4.0f32) {
+        fail veg_err("vegetation.wind.frequency must be within [0.25, 4]")
+    }
+    if c.response_ticks > 3600u32 {
+        fail veg_err("vegetation.wind.responseTicks must be within [0, 3600]")
+    }
+    if !valid_range(c.atmosphere_coupling, 0.0f32, 1.0f32) {
+        fail veg_err("vegetation.wind.atmosphereCoupling must be within [0, 1]")
+    }
+}
+
+pub fn WindResponseConfig.from_json(v: std.json.Value) -> WindResponseConfig fails { VegError } {
+    let allowed: [str; 7] = ["enabled", "baseline", "stiffness", "flutter", "frequency", "responseTicks", "atmosphereCoupling"]
+    check_unknown_fields(v, allowed, "vegetation.wind")?
+    let d = WindResponseConfig.default()
+    WindResponseConfig {
+        enabled: jread_bool(v, "enabled", d.enabled, "vegetation.wind")?
+        baseline: jread_vec3(v, "baseline", d.baseline, "vegetation.wind")?
+        stiffness: jread_f32(v, "stiffness", d.stiffness, "vegetation.wind")?
+        flutter: jread_f32(v, "flutter", d.flutter, "vegetation.wind")?
+        frequency: jread_f32(v, "frequency", d.frequency, "vegetation.wind")?
+        response_ticks: jread_u32(v, "responseTicks", d.response_ticks, "vegetation.wind")?
+        atmosphere_coupling: jread_f32(v, "atmosphereCoupling", d.atmosphere_coupling, "vegetation.wind")?
+    }
+}
+
+pub fn WindResponseConfig.to_json(c: WindResponseConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(c.enabled))
+    o.put("baseline", jvec3(c.baseline))
+    o.put("stiffness", jf32(c.stiffness))
+    o.put("flutter", jf32(c.flutter))
+    o.put("frequency", jf32(c.frequency))
+    o.put("responseTicks", ju32(c.response_ticks))
+    o.put("atmosphereCoupling", jf32(c.atmosphere_coupling))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct TramplingConfig {
+    pub enabled: bool
+    pub recover_ticks: u32
+    pub max_sources: u32
+    pub body_radius_scale: f32
+    pub strength: f32
+}
+
+pub fn TramplingConfig.default() -> TramplingConfig {
+    TramplingConfig {
+        enabled: true
+        recover_ticks: 36u32
+        max_sources: 8u32
+        body_radius_scale: 1.0f32
+        strength: 0.85f32
+    }
+}
+
+pub fn TramplingConfig.validate(c: TramplingConfig) fails { VegError } {
+    if c.recover_ticks < 1u32 || c.recover_ticks > 600u32 {
+        fail veg_err("vegetation.trampling.recoverTicks must be within [1, 600]")
+    }
+    if c.max_sources < 1u32 || c.max_sources > SAFE_MAX_U32 {
+        fail veg_err("vegetation.trampling.maxSources must be within [1, SAFE_MAX_U32]")
+    }
+    if !valid_range(c.body_radius_scale, 0.1f32, 4.0f32) {
+        fail veg_err("vegetation.trampling.bodyRadiusScale must be within [0.1, 4]")
+    }
+    if !valid_range(c.strength, 0.0f32, 1.0f32) {
+        fail veg_err("vegetation.trampling.strength must be within [0, 1]")
+    }
+}
+
+pub fn TramplingConfig.from_json(v: std.json.Value) -> TramplingConfig fails { VegError } {
+    let allowed: [str; 5] = ["enabled", "recoverTicks", "maxSources", "bodyRadiusScale", "strength"]
+    check_unknown_fields(v, allowed, "vegetation.trampling")?
+    let d = TramplingConfig.default()
+    TramplingConfig {
+        enabled: jread_bool(v, "enabled", d.enabled, "vegetation.trampling")?
+        recover_ticks: jread_u32(v, "recoverTicks", d.recover_ticks, "vegetation.trampling")?
+        max_sources: jread_u32(v, "maxSources", d.max_sources, "vegetation.trampling")?
+        body_radius_scale: jread_f32(v, "bodyRadiusScale", d.body_radius_scale, "vegetation.trampling")?
+        strength: jread_f32(v, "strength", d.strength, "vegetation.trampling")?
+    }
+}
+
+pub fn TramplingConfig.to_json(c: TramplingConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(c.enabled))
+    o.put("recoverTicks", ju32(c.recover_ticks))
+    o.put("maxSources", ju32(c.max_sources))
+    o.put("bodyRadiusScale", jf32(c.body_radius_scale))
+    o.put("strength", jf32(c.strength))
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct GroundcoverConfig {
+    pub enabled: bool
+    pub density: f32
+    pub max_distance_m: f32
+    pub blade_height_m: [f32; 2]
+    pub blade_width_m: f32
+    pub max_slope_deg: f32
+    pub shore_clearance_m: f32
+    pub road_clearance_m: f32
+    pub wind_bend: f32
+    pub albedo: [f32; 3]
+    pub tip_albedo: [f32; 3]
+    pub translucency: f32
+}
+
+pub fn GroundcoverConfig.clone_val(g: GroundcoverConfig) -> GroundcoverConfig {
+    GroundcoverConfig {
+        enabled: g.enabled, density: g.density, max_distance_m: g.max_distance_m,
+        blade_height_m: g.blade_height_m, blade_width_m: g.blade_width_m,
+        max_slope_deg: g.max_slope_deg, shore_clearance_m: g.shore_clearance_m,
+        road_clearance_m: g.road_clearance_m, wind_bend: g.wind_bend,
+        albedo: g.albedo, tip_albedo: g.tip_albedo, translucency: g.translucency,
+    }
+}
+
+pub fn GroundcoverConfig.default() -> GroundcoverConfig {
+    GroundcoverConfig {
+        enabled: true
+        density: 1.0f32
+        max_distance_m: 64.0f32
+        blade_height_m: [0.18f32, 0.52f32]
+        blade_width_m: 0.045f32
+        max_slope_deg: 36.0f32
+        shore_clearance_m: -0.01f32
+        road_clearance_m: 0.55f32
+        wind_bend: 0.35f32
+        albedo: [0.24f32, 0.44f32, 0.14f32]
+        tip_albedo: [0.48f32, 0.68f32, 0.22f32]
+        translucency: 0.38f32
+    }
+}
+
+pub fn GroundcoverConfig.validate(c: GroundcoverConfig) fails { VegError } {
+    if !valid_range(c.density, 0.0f32, 4.0f32) {
+        fail veg_err("vegetation.groundcover.density must be within [0, 4]")
+    }
+    if !valid_range(c.max_distance_m, 2.0f32, 100_000.0f32) {
+        fail veg_err("vegetation.groundcover.maxDistanceM must be within [2, 100000] m")
+    }
+    if !valid_vec2(c.blade_height_m, 0.02f32, 6.0f32) || c.blade_height_m[0u64] > c.blade_height_m[1u64] {
+        fail veg_err("vegetation.groundcover.bladeHeightM must be ordered within [0.02, 6] m")
+    }
+    if !valid_range(c.blade_width_m, 0.005f32, 1.0f32) {
+        fail veg_err("vegetation.groundcover.bladeWidthM must be within [0.005, 1] m")
+    }
+    if !valid_range(c.max_slope_deg, 0.0f32, 89.0f32) {
+        fail veg_err("vegetation.groundcover.maxSlopeDeg must be within [0, 89] deg")
+    }
+    if !valid_range(c.shore_clearance_m, -2.0f32, 20.0f32) {
+        fail veg_err("vegetation.groundcover.shoreClearanceM must be within [-2, 20] m")
+    }
+    if !valid_range(c.road_clearance_m, 0.0f32, 32.0f32) {
+        fail veg_err("vegetation.groundcover.roadClearanceM must be within [0, 32] m")
+    }
+    if !valid_range(c.wind_bend, 0.0f32, 2.0f32) {
+        fail veg_err("vegetation.groundcover.windBend must be within [0, 2]")
+    }
+    if !valid_vec3(c.albedo, 0.0f32, 2.0f32) || !valid_vec3(c.tip_albedo, 0.0f32, 2.0f32) {
+        fail veg_err("vegetation.groundcover albedo/tipAlbedo must be within [0, 2]")
+    }
+    if !valid_range(c.translucency, 0.0f32, 1.0f32) {
+        fail veg_err("vegetation.groundcover.translucency must be within [0, 1]")
+    }
+}
+
+pub fn GroundcoverConfig.from_json(v: std.json.Value) -> GroundcoverConfig fails { VegError } {
+    let allowed: [str; 12] = [
+        "enabled", "density", "maxDistanceM", "bladeHeightM", "bladeWidthM",
+        "maxSlopeDeg", "shoreClearanceM", "roadClearanceM", "windBend",
+        "albedo", "tipAlbedo", "translucency",
+    ]
+    check_unknown_fields(v, allowed, "vegetation.groundcover")?
+    let d = GroundcoverConfig.default()
+    GroundcoverConfig {
+        enabled: jread_bool(v, "enabled", d.enabled, "vegetation.groundcover")?
+        density: jread_f32(v, "density", d.density, "vegetation.groundcover")?
+        max_distance_m: jread_f32(v, "maxDistanceM", d.max_distance_m, "vegetation.groundcover")?
+        blade_height_m: jread_vec2(v, "bladeHeightM", d.blade_height_m, "vegetation.groundcover")?
+        blade_width_m: jread_f32(v, "bladeWidthM", d.blade_width_m, "vegetation.groundcover")?
+        max_slope_deg: jread_f32(v, "maxSlopeDeg", d.max_slope_deg, "vegetation.groundcover")?
+        shore_clearance_m: jread_f32(v, "shoreClearanceM", d.shore_clearance_m, "vegetation.groundcover")?
+        road_clearance_m: jread_f32(v, "roadClearanceM", d.road_clearance_m, "vegetation.groundcover")?
+        wind_bend: jread_f32(v, "windBend", d.wind_bend, "vegetation.groundcover")?
+        albedo: jread_vec3(v, "albedo", d.albedo, "vegetation.groundcover")?
+        tip_albedo: jread_vec3(v, "tipAlbedo", d.tip_albedo, "vegetation.groundcover")?
+        translucency: jread_f32(v, "translucency", d.translucency, "vegetation.groundcover")?
+    }
+}
+
+pub fn GroundcoverConfig.to_json(c: GroundcoverConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("enabled", jbool(c.enabled))
+    o.put("density", jf32(c.density))
+    o.put("maxDistanceM", jf32(c.max_distance_m))
+    o.put("bladeHeightM", jvec2(c.blade_height_m))
+    o.put("bladeWidthM", jf32(c.blade_width_m))
+    o.put("maxSlopeDeg", jf32(c.max_slope_deg))
+    o.put("shoreClearanceM", jf32(c.shore_clearance_m))
+    o.put("roadClearanceM", jf32(c.road_clearance_m))
+    o.put("windBend", jf32(c.wind_bend))
+    o.put("albedo", jvec3(c.albedo))
+    o.put("tipAlbedo", jvec3(c.tip_albedo))
+    o.put("translucency", jf32(c.translucency))
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct StandConfig {
+    pub id: str
+    pub biome: str
+    pub bounds: [f32; 4]
+    pub seed: u32
+    pub density: f32
+    pub canopy_height_m: f32
+    pub canopy_radius_m: f32
+    pub max_slope_deg: f32
+    pub shore_margin_m: f32
+}
+
+pub fn StandConfig.default() -> StandConfig {
+    StandConfig {
+        id: "stand"
+        biome: "woodland"
+        bounds: [-24.0f32, -24.0f32, 24.0f32, 24.0f32]
+        seed: 0u32
+        density: 1.0f32
+        canopy_height_m: 8.0f32
+        canopy_radius_m: 4.5f32
+        max_slope_deg: 36.0f32
+        shore_margin_m: -0.01f32
+    }
+}
+
+pub fn StandConfig.clone_val(s: StandConfig) -> StandConfig {
+    StandConfig {
+        id: s.id.clone()
+        biome: s.biome.clone()
+        bounds: s.bounds
+        seed: s.seed
+        density: s.density
+        canopy_height_m: s.canopy_height_m
+        canopy_radius_m: s.canopy_radius_m
+        max_slope_deg: s.max_slope_deg
+        shore_margin_m: s.shore_margin_m
+    }
+}
+
+pub fn StandConfig.validate(s: StandConfig, prefix: str) fails { VegError } {
+    if !pe_plugin.valid_id(s.id) {
+        fail veg_err("${prefix}.id must be a valid identifier")
+    }
+    if !pe_plugin.valid_id(s.biome) {
+        fail veg_err("${prefix}.biome must be a valid identifier")
+    }
+    if !valid_vec4(s.bounds, -10_000.0f32, 10_000.0f32)
+        || s.bounds[2u64] <= s.bounds[0u64]
+        || s.bounds[3u64] <= s.bounds[1u64]
+    {
+        fail veg_err("${prefix}.bounds must be increasing [x0, z0, x1, z1] within +/-10000 m")
+    }
+    if !valid_range(s.density, 0.0f32, 4.0f32) {
+        fail veg_err("${prefix}.density must be within [0, 4]")
+    }
+    if !valid_range(s.canopy_height_m, 0.05f32, 120.0f32) {
+        fail veg_err("${prefix}.canopyHeightM must be within [0.05, 120] m")
+    }
+    if !valid_range(s.canopy_radius_m, 0.05f32, 30.0f32) {
+        fail veg_err("${prefix}.canopyRadiusM must be within [0.05, 30] m")
+    }
+    if !valid_range(s.max_slope_deg, 0.0f32, 89.0f32) {
+        fail veg_err("${prefix}.maxSlopeDeg must be within [0, 89] deg")
+    }
+    if !valid_range(s.shore_margin_m, -4.0f32, 40.0f32) {
+        fail veg_err("${prefix}.shoreMarginM must be within [-4, 40] m")
+    }
+}
+
+pub fn StandConfig.from_json(v: std.json.Value, prefix: str) -> StandConfig fails { VegError } {
+    let allowed: [str; 9] = [
+        "id", "biome", "bounds", "seed", "density",
+        "canopyHeightM", "canopyRadiusM", "maxSlopeDeg", "shoreMarginM",
+    ]
+    check_unknown_fields(v, allowed, prefix)?
+    let d = StandConfig.default()
+    StandConfig {
+        id: jread_str(v, "id", d.id, prefix)?
+        biome: jread_str(v, "biome", d.biome, prefix)?
+        bounds: jread_vec4(v, "bounds", d.bounds, prefix)?
+        seed: jread_u32(v, "seed", d.seed, prefix)?
+        density: jread_f32(v, "density", d.density, prefix)?
+        canopy_height_m: jread_f32(v, "canopyHeightM", d.canopy_height_m, prefix)?
+        canopy_radius_m: jread_f32(v, "canopyRadiusM", d.canopy_radius_m, prefix)?
+        max_slope_deg: jread_f32(v, "maxSlopeDeg", d.max_slope_deg, prefix)?
+        shore_margin_m: jread_f32(v, "shoreMarginM", d.shore_margin_m, prefix)?
+    }
+}
+
+pub fn StandConfig.to_json(s: StandConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(s.id))
+    o.put("biome", jstr(s.biome))
+    o.put("bounds", jvec4(s.bounds))
+    o.put("seed", ju32(s.seed))
+    o.put("density", jf32(s.density))
+    o.put("canopyHeightM", jf32(s.canopy_height_m))
+    o.put("canopyRadiusM", jf32(s.canopy_radius_m))
+    o.put("maxSlopeDeg", jf32(s.max_slope_deg))
+    o.put("shoreMarginM", jf32(s.shore_margin_m))
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct CanopyConfig {
+    pub id: str
+    pub center: [f32; 3]
+    pub radius_m: f32
+    pub height_m: f32
+    pub guild: u32
+    pub density: f32
+    pub tint: [f32; 3]
+}
+
+pub fn CanopyConfig.default() -> CanopyConfig {
+    CanopyConfig {
+        id: "canopy"
+        center: [0.0f32, 0.0f32, 0.0f32]
+        radius_m: 4.5f32
+        height_m: 8.0f32
+        guild: GUILD_BROADLEAF
+        density: 1.0f32
+        tint: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub fn CanopyConfig.clone_val(c: CanopyConfig) -> CanopyConfig {
+    CanopyConfig {
+        id: c.id.clone()
+        center: c.center
+        radius_m: c.radius_m
+        height_m: c.height_m
+        guild: c.guild
+        density: c.density
+        tint: c.tint
+    }
+}
+
+pub fn CanopyConfig.validate(c: CanopyConfig, prefix: str) fails { VegError } {
+    if !pe_plugin.valid_id(c.id) {
+        fail veg_err("${prefix}.id must be a valid identifier")
+    }
+    if !valid_vec3(c.center, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("${prefix}.center must be within +/-10000 m")
+    }
+    if !valid_range(c.radius_m, 0.05f32, 30.0f32) {
+        fail veg_err("${prefix}.radiusM must be within [0.05, 30] m")
+    }
+    if !valid_range(c.height_m, 0.02f32, 120.0f32) {
+        fail veg_err("${prefix}.heightM must be within [0.02, 120] m")
+    }
+    if c.guild < 1u32 || c.guild > 4u32 {
+        fail veg_err("${prefix}.guild must be within [1, 4]")
+    }
+    if !valid_range(c.density, 0.0f32, 4.0f32) {
+        fail veg_err("${prefix}.density must be within [0, 4]")
+    }
+    if !valid_vec3(c.tint, 0.0f32, 4.0f32) {
+        fail veg_err("${prefix}.tint must be within [0, 4]")
+    }
+}
+
+pub fn CanopyConfig.from_json(v: std.json.Value, prefix: str) -> CanopyConfig fails { VegError } {
+    let allowed: [str; 7] = ["id", "center", "radiusM", "heightM", "guild", "density", "tint"]
+    check_unknown_fields(v, allowed, prefix)?
+    let d = CanopyConfig.default()
+    CanopyConfig {
+        id: jread_str(v, "id", d.id, prefix)?
+        center: jread_vec3(v, "center", d.center, prefix)?
+        radius_m: jread_f32(v, "radiusM", d.radius_m, prefix)?
+        height_m: jread_f32(v, "heightM", d.height_m, prefix)?
+        guild: jread_u32(v, "guild", d.guild, prefix)?
+        density: jread_f32(v, "density", d.density, prefix)?
+        tint: jread_vec3(v, "tint", d.tint, prefix)?
+    }
+}
+
+pub fn CanopyConfig.to_json(c: CanopyConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(c.id))
+    o.put("center", jvec3(c.center))
+    o.put("radiusM", jf32(c.radius_m))
+    o.put("heightM", jf32(c.height_m))
+    o.put("guild", ju32(c.guild))
+    o.put("density", jf32(c.density))
+    o.put("tint", jvec3(c.tint))
+    o.build()
+}
+
+@derive(Eq, Show)
+pub struct SpeciesProfileConfig {
+    pub slot: u32
+    pub species: u32
+    pub guild: u32
+    pub mature_days: u32
+    pub height_m: f32
+    pub radius_m: f32
+    pub winter_cover: f32
+    pub leaf_on: [f32; 2]
+    pub leaf_off: [f32; 2]
+    pub flower: [f32; 2]
+    pub size_at_quarters: [f32; 4]
+    pub summer_color: [f32; 3]
+    pub fall_color: [f32; 3]
+}
+
+pub fn SpeciesProfileConfig.clone_val(s: SpeciesProfileConfig) -> SpeciesProfileConfig {
+    SpeciesProfileConfig {
+        slot: s.slot, species: s.species, guild: s.guild, mature_days: s.mature_days,
+        height_m: s.height_m, radius_m: s.radius_m, winter_cover: s.winter_cover,
+        leaf_on: s.leaf_on, leaf_off: s.leaf_off, flower: s.flower,
+        size_at_quarters: s.size_at_quarters, summer_color: s.summer_color, fall_color: s.fall_color,
+    }
+}
+
+pub fn SpeciesProfileConfig.default() -> SpeciesProfileConfig {
+    SpeciesProfileConfig {
+        slot: 1u32
+        species: 101u32
+        guild: GUILD_BROADLEAF
+        mature_days: 11_200u32
+        height_m: 18.0f32
+        radius_m: 9.0f32
+        winter_cover: 0.0f32
+        leaf_on: [78.0f32, 119.0f32]
+        leaf_off: [253.0f32, 316.0f32]
+        flower: [0.0f32, 0.0f32]
+        size_at_quarters: [0.38f32, 0.75f32, 0.94f32, 1.0f32]
+        summer_color: [1.0f32, 1.0f32, 1.0f32]
+        fall_color: [2.75f32, 0.39f32, 0.10f32]
+    }
+}
+
+pub fn SpeciesProfileConfig.validate(s: SpeciesProfileConfig, prefix: str) fails { VegError } {
+    if s.slot < 1u32 || s.slot > SAFE_MAX_U32 {
+        fail veg_err("${prefix}.slot must be within [1, MAX_SPECIES]")
+    }
+    if s.species < 5u32 {
+        fail veg_err("${prefix}.species must be >= 5")
+    }
+    if s.guild < 1u32 || s.guild > 4u32 {
+        fail veg_err("${prefix}.guild must be within [1, 4]")
+    }
+    if s.mature_days < 1u32 || s.mature_days > 365_000u32 {
+        fail veg_err("${prefix}.matureDays must be within [1, 365000]")
+    }
+    if !valid_range(s.height_m, 0.02f32, 120.0f32) {
+        fail veg_err("${prefix}.heightM must be within [0.02, 120] m")
+    }
+    if !valid_range(s.radius_m, 0.01f32, 30.0f32) {
+        fail veg_err("${prefix}.radiusM must be within [0.01, 30] m")
+    }
+    if !valid_range(s.winter_cover, 0.0f32, 1.0f32) {
+        fail veg_err("${prefix}.winterCover must be within [0, 1]")
+    }
+    if !valid_vec2(s.leaf_on, 0.0f32, 364.0f32)
+        || !valid_vec2(s.leaf_off, 0.0f32, 364.0f32)
+        || !valid_vec2(s.flower, 0.0f32, 364.0f32)
+        || s.leaf_on[1u64] <= s.leaf_on[0u64]
+        || s.leaf_off[1u64] <= s.leaf_off[0u64]
+        || s.leaf_off[0u64] < s.leaf_on[1u64]
+        || s.flower[1u64] < s.flower[0u64]
+    {
+        fail veg_err("${prefix}: leafOn/leafOff ramps must be nonempty and ordered within [0, 364]")
+    }
+    if !valid_vec4(s.size_at_quarters, 0.05f32, 1.0f32)
+        || s.size_at_quarters[1u64] < s.size_at_quarters[0u64]
+        || s.size_at_quarters[2u64] < s.size_at_quarters[1u64]
+        || s.size_at_quarters[3u64] < s.size_at_quarters[2u64]
+    {
+        fail veg_err("${prefix}.sizeAtQuarters must be 4 ascending values within [0.05, 1]")
+    }
+    if !valid_vec3(s.summer_color, 0.0f32, 4.0f32) || !valid_vec3(s.fall_color, 0.0f32, 4.0f32) {
+        fail veg_err("${prefix}: summerColor/fallColor must be within [0, 4]")
+    }
+}
+
+pub fn SpeciesProfileConfig.from_json(v: std.json.Value, prefix: str) -> SpeciesProfileConfig fails { VegError } {
+    let allowed: [str; 13] = [
+        "slot", "species", "guild", "matureDays", "heightM", "radiusM",
+        "winterCover", "leafOn", "leafOff", "flower", "sizeAtQuarters",
+        "summerColor", "fallColor",
+    ]
+    check_unknown_fields(v, allowed, prefix)?
+    let d = SpeciesProfileConfig.default()
+    SpeciesProfileConfig {
+        slot: jread_u32(v, "slot", d.slot, prefix)?
+        species: jread_u32(v, "species", d.species, prefix)?
+        guild: jread_u32(v, "guild", d.guild, prefix)?
+        mature_days: jread_u32(v, "matureDays", d.mature_days, prefix)?
+        height_m: jread_f32(v, "heightM", d.height_m, prefix)?
+        radius_m: jread_f32(v, "radiusM", d.radius_m, prefix)?
+        winter_cover: jread_f32(v, "winterCover", d.winter_cover, prefix)?
+        leaf_on: jread_vec2(v, "leafOn", d.leaf_on, prefix)?
+        leaf_off: jread_vec2(v, "leafOff", d.leaf_off, prefix)?
+        flower: jread_vec2(v, "flower", d.flower, prefix)?
+        size_at_quarters: jread_vec4(v, "sizeAtQuarters", d.size_at_quarters, prefix)?
+        summer_color: jread_vec3(v, "summerColor", d.summer_color, prefix)?
+        fall_color: jread_vec3(v, "fallColor", d.fall_color, prefix)?
+    }
+}
+
+pub fn SpeciesProfileConfig.to_json(s: SpeciesProfileConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("slot", ju32(s.slot))
+    o.put("species", ju32(s.species))
+    o.put("guild", ju32(s.guild))
+    o.put("matureDays", ju32(s.mature_days))
+    o.put("heightM", jf32(s.height_m))
+    o.put("radiusM", jf32(s.radius_m))
+    o.put("winterCover", jf32(s.winter_cover))
+    o.put("leafOn", jvec2(s.leaf_on))
+    o.put("leafOff", jvec2(s.leaf_off))
+    o.put("flower", jvec2(s.flower))
+    o.put("sizeAtQuarters", jvec4(s.size_at_quarters))
+    o.put("summerColor", jvec3(s.summer_color))
+    o.put("fallColor", jvec3(s.fall_color))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct VegetationBudgets {
+    pub max_plots: u32
+    pub max_dormant: u32
+    pub max_retired: u32
+    pub max_gpu_instances: u32
+    pub max_bend_contacts: u32
+    pub max_visits: u32
+}
+
+pub fn VegetationBudgets.default() -> VegetationBudgets {
+    VegetationBudgets {
+        max_plots: SAFE_MAX_U32
+        max_dormant: SAFE_MAX_U32
+        max_retired: SAFE_MAX_U32
+        max_gpu_instances: SAFE_MAX_U32
+        max_bend_contacts: SAFE_MAX_U32
+        max_visits: DEFAULT_MAX_VISITS.to_u32()
+    }
+}
+
+pub fn VegetationBudgets.validate(b: VegetationBudgets) fails { VegError } {
+    if b.max_plots < 1u32 || b.max_plots > SAFE_MAX_U32 {
+        fail veg_err("vegetation.budgets.maxPlots must be within [1, MAX_PLOTS]")
+    }
+    if b.max_dormant < 1u32 || b.max_dormant > SAFE_MAX_U32 {
+        fail veg_err("vegetation.budgets.maxDormant must be within [1, MAX_DORMANT]")
+    }
+    if b.max_retired < 1u32 || b.max_retired > SAFE_MAX_U32 {
+        fail veg_err("vegetation.budgets.maxRetired must be within [1, MAX_RETIRED]")
+    }
+    if b.max_gpu_instances > MAX_GPU_INSTANCES {
+        fail veg_err("vegetation.budgets.maxGpuInstances must be within [0, MAX_GPU_INSTANCES]")
+    }
+    if b.max_bend_contacts < 1u32 || b.max_bend_contacts > SAFE_MAX_U32 {
+        fail veg_err("vegetation.budgets.maxBendContacts must be within [1, MAX_BEND_CONTACTS]")
+    }
+    if b.max_visits < 1u32 || b.max_visits > SAFE_MAX_U32 {
+        fail veg_err("vegetation.budgets.maxVisits must be within [1, MAX_VISITS]")
+    }
+}
+
+pub fn VegetationBudgets.from_json(v: std.json.Value) -> VegetationBudgets fails { VegError } {
+    let allowed: [str; 6] = [
+        "maxPlots", "maxDormant", "maxRetired",
+        "maxGpuInstances", "maxBendContacts", "maxVisits",
+    ]
+    check_unknown_fields(v, allowed, "vegetation.budgets")?
+    let d = VegetationBudgets.default()
+    VegetationBudgets {
+        max_plots: jread_u32(v, "maxPlots", d.max_plots, "vegetation.budgets")?
+        max_dormant: jread_u32(v, "maxDormant", d.max_dormant, "vegetation.budgets")?
+        max_retired: jread_u32(v, "maxRetired", d.max_retired, "vegetation.budgets")?
+        max_gpu_instances: jread_u32(v, "maxGpuInstances", d.max_gpu_instances, "vegetation.budgets")?
+        max_bend_contacts: jread_u32(v, "maxBendContacts", d.max_bend_contacts, "vegetation.budgets")?
+        max_visits: jread_u32(v, "maxVisits", d.max_visits, "vegetation.budgets")?
+    }
+}
+
+pub fn VegetationBudgets.to_json(b: VegetationBudgets) -> std.json.Value {
+    let o = JObj.new()
+    o.put("maxPlots", ju32(b.max_plots))
+    o.put("maxDormant", ju32(b.max_dormant))
+    o.put("maxRetired", ju32(b.max_retired))
+    o.put("maxGpuInstances", ju32(b.max_gpu_instances))
+    o.put("maxBendContacts", ju32(b.max_bend_contacts))
+    o.put("maxVisits", ju32(b.max_visits))
+    o.build()
+}
+
+pub struct VegetationConfig {
+    pub active: bool
+    pub seed: u32
+    pub climate: ClimateConfig
+    pub calendar: CalendarConfig
+    pub wind: WindResponseConfig
+    pub trampling: TramplingConfig
+    pub groundcover: GroundcoverConfig
+    pub stands: Vec<StandConfig>
+    pub canopies: Vec<CanopyConfig>
+    pub species: Vec<SpeciesProfileConfig>
+    pub budgets: VegetationBudgets
+}
+
+pub fn VegetationConfig.default() -> VegetationConfig {
+    VegetationConfig {
+        active: true
+        seed: 0u32
+        climate: ClimateConfig.default()
+        calendar: CalendarConfig.default()
+        wind: WindResponseConfig.default()
+        trampling: TramplingConfig.default()
+        groundcover: GroundcoverConfig.default()
+        stands: Vec.new<StandConfig>()
+        canopies: Vec.new<CanopyConfig>()
+        species: Vec.new<SpeciesProfileConfig>()
+        budgets: VegetationBudgets.default()
+    }
+}
+
+pub fn VegetationConfig.clone_val(c: VegetationConfig) -> VegetationConfig {
+    let st = Vec.with_capacity<StandConfig>(c.stands.len())
+    for i in 0u64..c.stands.len() { st.push(c.stands[i].clone_val()) }
+    let cn = Vec.with_capacity<CanopyConfig>(c.canopies.len())
+    for i in 0u64..c.canopies.len() { cn.push(c.canopies[i].clone_val()) }
+    let sp = Vec.with_capacity<SpeciesProfileConfig>(c.species.len())
+    for i in 0u64..c.species.len() { sp.push(c.species[i].clone_val()) }
+    VegetationConfig {
+        active: c.active
+        seed: c.seed
+        climate: c.climate
+        calendar: c.calendar
+        wind: c.wind
+        trampling: c.trampling
+        groundcover: c.groundcover.clone_val()
+        stands: move st
+        canopies: move cn
+        species: move sp
+        budgets: c.budgets
+    }
+}
+
+pub fn VegetationConfig.from_json(v: std.json.Value) -> VegetationConfig fails { VegError } {
+    match v {
+        .Null => return VegetationConfig.default()
+        .Bool { value } => {
+            if value { return VegetationConfig.default() }
+            fail veg_err("vegetation plugin is explicitly disabled")
+        }
+        .Object { .. } => {}
+        _ => fail veg_err("invalid vegetation plugin config: expected object, null, or true")
+    }
+    let allowed: [str; 11] = [
+        "active", "seed", "climate", "calendar", "wind", "trampling",
+        "groundcover", "stands", "canopies", "species", "budgets",
+    ]
+    check_unknown_fields(v, allowed, "vegetation")?
+    let cfg = VegetationConfig.default()
+    cfg.active = jread_bool(v, "active", cfg.active, "vegetation")?
+    cfg.seed = jread_u32(v, "seed", cfg.seed, "vegetation")?
+    if jget(v, "climate") is .Some(cv) { cfg.climate = ClimateConfig.from_json(cv)? }
+    if jget(v, "calendar") is .Some(cv) { cfg.calendar = CalendarConfig.from_json(cv)? }
+    if jget(v, "wind") is .Some(cv) { cfg.wind = WindResponseConfig.from_json(cv)? }
+    if jget(v, "trampling") is .Some(cv) { cfg.trampling = TramplingConfig.from_json(cv)? }
+    if jget(v, "groundcover") is .Some(cv) { cfg.groundcover = GroundcoverConfig.from_json(cv)? }
+    if jget(v, "budgets") is .Some(cv) { cfg.budgets = VegetationBudgets.from_json(cv)? }
+    if jget(v, "stands") is .Some(sv) {
+        match sv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    cfg.stands.push(StandConfig.from_json(items[i], "vegetation.stands")?)
+                }
+            }
+            _ => fail veg_err("vegetation.stands must be an array")
+        }
+    }
+    if jget(v, "canopies") is .Some(cv) {
+        match cv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    cfg.canopies.push(CanopyConfig.from_json(items[i], "vegetation.canopies")?)
+                }
+            }
+            _ => fail veg_err("vegetation.canopies must be an array")
+        }
+    }
+    if jget(v, "species") is .Some(sv) {
+        match sv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    cfg.species.push(SpeciesProfileConfig.from_json(items[i], "vegetation.species")?)
+                }
+            }
+            _ => fail veg_err("vegetation.species must be an array")
+        }
+    }
+    cfg
+}
+
+pub fn VegetationConfig.to_json(c: VegetationConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("active", jbool(c.active))
+    o.put("seed", ju32(c.seed))
+    o.put("climate", c.climate.to_json())
+    o.put("calendar", c.calendar.to_json())
+    o.put("wind", c.wind.to_json())
+    o.put("trampling", c.trampling.to_json())
+    o.put("groundcover", c.groundcover.to_json())
+    if !c.stands.is_empty() {
+        let items = Vec.with_capacity<std.json.Value>(c.stands.len())
+        for i in 0u64..c.stands.len() { items.push(c.stands[i].to_json()) }
+        o.put("stands", jlist(move items))
+    }
+    if !c.canopies.is_empty() {
+        let items = Vec.with_capacity<std.json.Value>(c.canopies.len())
+        for i in 0u64..c.canopies.len() { items.push(c.canopies[i].to_json()) }
+        o.put("canopies", jlist(move items))
+    }
+    if !c.species.is_empty() {
+        let items = Vec.with_capacity<std.json.Value>(c.species.len())
+        for i in 0u64..c.species.len() { items.push(c.species[i].to_json()) }
+        o.put("species", jlist(move items))
+    }
+    o.put("budgets", c.budgets.to_json())
+    o.build()
+}
+
+pub fn VegetationConfig.validate(c: VegetationConfig) fails { VegError } {
+    c.climate.validate()?
+    c.calendar.validate()?
+    c.wind.validate()?
+    c.trampling.validate()?
+    c.groundcover.validate()?
+    c.budgets.validate()?
+
+    if c.stands.len() > MAX_STANDS {
+        fail veg_err("vegetation supports at most MAX_STANDS stands")
+    }
+    let stand_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.stands.len() {
+        c.stands[i].validate("vegetation.stands")?
+        if stand_ids.contains(c.stands[i].id) {
+            let sid = c.stands[i].id
+            fail veg_err("duplicate vegetation stand id ${sid}")
+        }
+        let _ = stand_ids.insert(c.stands[i].id.clone(), true)
+    }
+
+    if c.canopies.len() > MAX_CANOPIES {
+        fail veg_err("vegetation supports at most MAX_CANOPIES canopies")
+    }
+    let canopy_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.canopies.len() {
+        c.canopies[i].validate("vegetation.canopies")?
+        if canopy_ids.contains(c.canopies[i].id) {
+            let cid = c.canopies[i].id
+            fail veg_err("duplicate vegetation canopy id ${cid}")
+        }
+        let _ = canopy_ids.insert(c.canopies[i].id.clone(), true)
+    }
+
+    if c.species.len() > MAX_SPECIES {
+        fail veg_err("vegetation supports at most MAX_SPECIES preloaded species profiles")
+    }
+    for i in 0u64..c.species.len() {
+        c.species[i].validate("vegetation.species")?
+        for j in 0u64..i {
+            if c.species[j].slot == c.species[i].slot {
+                fail veg_err("duplicate vegetation species slot")
+            }
+            if c.species[j].species == c.species[i].species {
+                fail veg_err("duplicate vegetation species id")
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Entity Components (`PlotComponent`, `StandComponent`, `TramplerComponent`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct PlotComponent {
+    pub guild: u32
+    pub initial: f32
+    pub exposure: f32
+    pub fertility: f32
+    pub irrigation: f32
+    pub species: u32
+    pub stable: u32
+    pub profile: u32
+    pub patch: bool
+    pub age_days: u32
+    pub flowering: f32
+    pub removed: bool
+    pub biome: u32
+    pub size: f32
+    pub leaves: f32
+    pub tint: [f32; 3]
+    pub water: f32
+    pub light: f32
+    pub health: f32
+}
+
+pub fn PlotComponent.default() -> PlotComponent {
+    PlotComponent {
+        guild: 0u32
+        initial: 0.55f32
+        exposure: 1.0f32
+        fertility: 0.82f32
+        irrigation: 0.0f32
+        species: 0u32
+        stable: 0u32
+        profile: 0u32
+        patch: false
+        age_days: 0u32
+        flowering: 0.0f32
+        removed: false
+        biome: 0u32
+        size: 0.0f32
+        leaves: 0.0f32
+        tint: [0.0f32, 0.0f32, 0.0f32]
+        water: 0.0f32
+        light: 0.0f32
+        health: 0.0f32
+    }
+}
+
+pub fn PlotComponent.validate(c: PlotComponent) fails { VegError } {
+    if c.guild > 4u32 {
+        fail veg_err("vegetation.Plot.guild must be within [0, 4]")
+    }
+    if c.profile > SAFE_MAX_U32 {
+        fail veg_err("vegetation.Plot.profile must be within [0, MAX_SPECIES]")
+    }
+    if c.biome > 4u32 {
+        fail veg_err("vegetation.Plot.biome must be within [0, 4]")
+    }
+    if !valid_range(c.initial, 0.0f32, 1.0f32)
+        || !valid_range(c.exposure, 0.0f32, 1.0f32)
+        || !valid_range(c.fertility, 0.0f32, 1.0f32)
+        || !valid_range(c.irrigation, 0.0f32, 40.0f32)
+        || !valid_range(c.flowering, 0.0f32, 1.0f32)
+        || !valid_range(c.size, 0.0f32, 1.0f32)
+        || !valid_range(c.leaves, 0.0f32, 1.0f32)
+        || !valid_range(c.water, 0.0f32, 1.0f32)
+        || !valid_range(c.light, 0.0f32, 1.0f32)
+        || !valid_range(c.health, 0.0f32, 1.0f32)
+        || !valid_vec3(c.tint, 0.0f32, 8.0f32)
+    {
+        fail veg_err("vegetation.Plot field out of valid bounds")
+    }
+}
+
+pub fn PlotComponent.from_json(v: std.json.Value) -> PlotComponent fails { VegError } {
+    let allowed: [str; 19] = [
+        "guild", "initial", "exposure", "fertility", "irrigation", "species",
+        "stable", "profile", "patch", "ageDays", "flowering", "removed",
+        "biome", "size", "leaves", "tint", "water", "light", "health",
+    ]
+    check_unknown_fields(v, allowed, "vegetation.Plot")?
+    let d = PlotComponent.default()
+    PlotComponent {
+        guild: jread_u32(v, "guild", d.guild, "vegetation.Plot")?
+        initial: jread_f32(v, "initial", d.initial, "vegetation.Plot")?
+        exposure: jread_f32(v, "exposure", d.exposure, "vegetation.Plot")?
+        fertility: jread_f32(v, "fertility", d.fertility, "vegetation.Plot")?
+        irrigation: jread_f32(v, "irrigation", d.irrigation, "vegetation.Plot")?
+        species: jread_u32(v, "species", d.species, "vegetation.Plot")?
+        stable: jread_u32(v, "stable", d.stable, "vegetation.Plot")?
+        profile: jread_u32(v, "profile", d.profile, "vegetation.Plot")?
+        patch: jread_bool(v, "patch", d.patch, "vegetation.Plot")?
+        age_days: jread_u32(v, "ageDays", d.age_days, "vegetation.Plot")?
+        flowering: jread_f32(v, "flowering", d.flowering, "vegetation.Plot")?
+        removed: jread_bool(v, "removed", d.removed, "vegetation.Plot")?
+        biome: jread_u32(v, "biome", d.biome, "vegetation.Plot")?
+        size: jread_f32(v, "size", d.size, "vegetation.Plot")?
+        leaves: jread_f32(v, "leaves", d.leaves, "vegetation.Plot")?
+        tint: jread_vec3(v, "tint", d.tint, "vegetation.Plot")?
+        water: jread_f32(v, "water", d.water, "vegetation.Plot")?
+        light: jread_f32(v, "light", d.light, "vegetation.Plot")?
+        health: jread_f32(v, "health", d.health, "vegetation.Plot")?
+    }
+}
+
+pub fn plot_component_schema_json() -> str {
+    "{\"title\":\"vegetation.Plot\",\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"guild\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4},\"initial\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"exposure\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"fertility\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"irrigation\":{\"type\":\"number\",\"minimum\":0,\"maximum\":40},\"species\":{\"type\":\"integer\",\"minimum\":0},\"stable\":{\"type\":\"integer\",\"minimum\":0},\"profile\":{\"type\":\"integer\",\"minimum\":0},\"patch\":{\"type\":\"boolean\"},\"ageDays\":{\"type\":\"integer\",\"minimum\":0},\"flowering\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"removed\":{\"type\":\"boolean\"},\"biome\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4},\"size\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"leaves\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"tint\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"water\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"light\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"health\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}}}"
+}
+
+@derive(Eq, Show)
+pub struct StandComponent {
+    pub biome: str
+    pub radius_m: f32
+    pub density: f32
+    pub canopy_height_m: f32
+    pub blade_height_m: [f32; 2]
+    pub max_slope_deg: f32
+    pub seed: u32
+    pub tint: [f32; 3]
+    pub wind_scale: f32
+}
+
+pub fn StandComponent.default() -> StandComponent {
+    StandComponent {
+        biome: "woodland"
+        radius_m: 16.0f32
+        density: 1.0f32
+        canopy_height_m: 8.0f32
+        blade_height_m: [0.18f32, 0.52f32]
+        max_slope_deg: 36.0f32
+        seed: 0u32
+        tint: [1.0f32, 1.0f32, 1.0f32]
+        wind_scale: 1.0f32
+    }
+}
+
+pub fn StandComponent.clone_val(c: StandComponent) -> StandComponent {
+    StandComponent {
+        biome: c.biome.clone()
+        radius_m: c.radius_m
+        density: c.density
+        canopy_height_m: c.canopy_height_m
+        blade_height_m: c.blade_height_m
+        max_slope_deg: c.max_slope_deg
+        seed: c.seed
+        tint: c.tint
+        wind_scale: c.wind_scale
+    }
+}
+
+pub fn StandComponent.validate(c: StandComponent) fails { VegError } {
+    if !pe_plugin.valid_id(c.biome) {
+        fail veg_err("vegetation.Stand.biome must be a valid identifier")
+    }
+    if !valid_range(c.radius_m, 0.5f32, 512.0f32)
+        || !valid_range(c.density, 0.0f32, 4.0f32)
+        || !valid_range(c.canopy_height_m, 0.05f32, 120.0f32)
+        || !valid_vec2(c.blade_height_m, 0.02f32, 6.0f32)
+        || c.blade_height_m[0u64] > c.blade_height_m[1u64]
+        || !valid_range(c.max_slope_deg, 0.0f32, 89.0f32)
+        || !valid_vec3(c.tint, 0.0f32, 4.0f32)
+        || !valid_range(c.wind_scale, 0.0f32, 4.0f32)
+    {
+        fail veg_err("vegetation.Stand field out of valid bounds")
+    }
+}
+
+pub fn StandComponent.from_json(v: std.json.Value) -> StandComponent fails { VegError } {
+    let allowed: [str; 9] = [
+        "biome", "radiusM", "density", "canopyHeightM", "bladeHeightM",
+        "maxSlopeDeg", "seed", "tint", "windScale",
+    ]
+    check_unknown_fields(v, allowed, "vegetation.Stand")?
+    let d = StandComponent.default()
+    StandComponent {
+        biome: jread_str(v, "biome", d.biome, "vegetation.Stand")?
+        radius_m: jread_f32(v, "radiusM", d.radius_m, "vegetation.Stand")?
+        density: jread_f32(v, "density", d.density, "vegetation.Stand")?
+        canopy_height_m: jread_f32(v, "canopyHeightM", d.canopy_height_m, "vegetation.Stand")?
+        blade_height_m: jread_vec2(v, "bladeHeightM", d.blade_height_m, "vegetation.Stand")?
+        max_slope_deg: jread_f32(v, "maxSlopeDeg", d.max_slope_deg, "vegetation.Stand")?
+        seed: jread_u32(v, "seed", d.seed, "vegetation.Stand")?
+        tint: jread_vec3(v, "tint", d.tint, "vegetation.Stand")?
+        wind_scale: jread_f32(v, "windScale", d.wind_scale, "vegetation.Stand")?
+    }
+}
+
+pub fn stand_component_schema_json() -> str {
+    "{\"title\":\"vegetation.Stand\",\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"biome\":{\"type\":\"string\"},\"radiusM\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":512},\"density\":{\"type\":\"number\",\"minimum\":0,\"maximum\":4},\"canopyHeightM\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":120},\"bladeHeightM\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2},\"maxSlopeDeg\":{\"type\":\"number\",\"minimum\":0,\"maximum\":89},\"seed\":{\"type\":\"integer\",\"minimum\":0},\"tint\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"windScale\":{\"type\":\"number\",\"minimum\":0,\"maximum\":4}}}"
+}
+
+@derive(Copy, Eq, Show)
+pub struct TramplerComponent {
+    pub radius: f32
+    pub strength: f32
+    pub height_m: f32
+    pub offset: [f32; 3]
+    pub heading: [f32; 2]
+}
+
+pub fn TramplerComponent.default() -> TramplerComponent {
+    TramplerComponent {
+        radius: 0.55f32
+        strength: 0.85f32
+        height_m: 1.2f32
+        offset: [0.0f32, 0.0f32, 0.0f32]
+        heading: [0.0f32, 1.0f32]
+    }
+}
+
+pub fn TramplerComponent.validate(c: TramplerComponent) fails { VegError } {
+    if !valid_range(c.radius, 0.05f32, 32.0f32)
+        || !valid_range(c.strength, 0.0f32, 1.0f32)
+        || !valid_range(c.height_m, 0.05f32, 20.0f32)
+        || !valid_vec3(c.offset, -100.0f32, 100.0f32)
+        || !valid_vec2(c.heading, -1.0f32, 1.0f32)
+    {
+        fail veg_err("vegetation.Trampler field out of valid bounds")
+    }
+}
+
+pub fn TramplerComponent.from_json(v: std.json.Value) -> TramplerComponent fails { VegError } {
+    let allowed: [str; 5] = ["radius", "strength", "heightM", "offset", "heading"]
+    check_unknown_fields(v, allowed, "vegetation.Trampler")?
+    let d = TramplerComponent.default()
+    TramplerComponent {
+        radius: jread_f32(v, "radius", d.radius, "vegetation.Trampler")?
+        strength: jread_f32(v, "strength", d.strength, "vegetation.Trampler")?
+        height_m: jread_f32(v, "heightM", d.height_m, "vegetation.Trampler")?
+        offset: jread_vec3(v, "offset", d.offset, "vegetation.Trampler")?
+        heading: jread_vec2(v, "heading", d.heading, "vegetation.Trampler")?
+    }
+}
+
+pub fn trampler_component_schema_json() -> str {
+    "{\"title\":\"vegetation.Trampler\",\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"radius\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":32},\"strength\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"heightM\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":20},\"offset\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"heading\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2}}}"
+}
+
+// ============================================================================
+// Pure-Blood World/Project/Terrain/Physics View Types (1:1 with `crates/world`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum VegLandform {
+    Flat
+    Void
+    Hills
+    Island
+    Valley
+}
+
+@derive(Copy, Eq, Show)
+pub enum VegWaterKind {
+    Dry
+    Sea
+    River
+}
+
+pub struct VegRoadPath {
+    pub width: f32
+    pub points: Vec<[f32; 2]>
+}
+
+pub fn VegRoadPath.clone_val(p: VegRoadPath) -> VegRoadPath {
+    let pts = Vec.with_capacity<[f32; 2]>(p.points.len())
+    for i in 0u64..p.points.len() { pts.push(p.points[i]) }
+    VegRoadPath { width: p.width, points: move pts }
+}
+
+pub struct VegTerrain {
+    pub form: VegLandform
+    pub water: VegWaterKind
+    pub elevation: f32
+    pub relief: f32
+    pub wavelength: f32
+    pub seed: u32
+    pub paths: Vec<VegRoadPath>
+}
+
+pub fn VegTerrain.flat() -> VegTerrain {
+    VegTerrain {
+        form: .Flat
+        water: .Dry
+        elevation: 0.0f32
+        relief: 0.0f32
+        wavelength: 64.0f32
+        seed: 0u32
+        paths: Vec.new<VegRoadPath>()
+    }
+}
+
+pub fn VegTerrain.void_land() -> VegTerrain {
+    let t = VegTerrain.flat()
+    t.form = .Void
+    t
+}
+
+pub fn VegTerrain.clone_val(t: VegTerrain) -> VegTerrain {
+    let ps = Vec.with_capacity<VegRoadPath>(t.paths.len())
+    for i in 0u64..t.paths.len() { ps.push(t.paths[i].clone_val()) }
+    VegTerrain {
+        form: t.form
+        water: t.water
+        elevation: t.elevation
+        relief: t.relief
+        wavelength: t.wavelength
+        seed: t.seed
+        paths: move ps
+    }
+}
+
+@deterministic @inline
+pub fn VegTerrain.has_ground(t: VegTerrain) -> bool {
+    !(t.form is .Void)
+}
+
+@deterministic @inline
+pub fn VegTerrain.hole(_t: VegTerrain, _x: f32, _z: f32) -> bool {
+    false
+}
+
+@deterministic @inline
+pub fn VegTerrain.height(t: VegTerrain, x: f32, z: f32) -> f32 {
+    match t.form {
+        .Flat | .Void => t.elevation
+        .Hills | .Island | .Valley => {
+            let wl = if t.wavelength > 1.0f32 { t.wavelength } else { 1.0f32 }
+            let u = x / wl
+            let v = z / wl
+            let h = t.elevation + t.relief * (0.5f32 * std.f32.sin(u) * std.f32.cos(v))
+            if h < -10_000.0f32 { -10_000.0f32 } else if h > 10_000.0f32 { 10_000.0f32 } else { h }
+        }
+    }
+}
+
+@deterministic
+pub fn VegTerrain.ground_at(t: VegTerrain, p: [f32; 3], _sink: f32) -> Option<f32> {
+    if !t.has_ground() { return .None }
+    .Some(t.height(p[0u64], p[2u64]))
+}
+
+@deterministic
+pub fn VegTerrain.normal(t: VegTerrain, x: f32, z: f32) -> pe_math.Vec3 {
+    if t.form is .Flat || t.form is .Void {
+        return pe_math.Vec3.unit_y()
+    }
+    let h = 0.25f32
+    let nx = t.height(x - h, z) - t.height(x + h, z)
+    let ny = h * 2.0f32
+    let nz = t.height(x, z - h) - t.height(x, z + h)
+    pe_math.Vec3.new(nx, ny, nz).normalize_or_zero()
+}
+
+@deterministic
+pub fn VegTerrain.road(t: VegTerrain, x: f32, z: f32) -> f32 {
+    if t.paths.is_empty() { return 1000.0f32 }
+    let d2 = 1.0e6f32
+    for pi in 0u64..t.paths.len() {
+        let path = t.paths[pi]
+        let w2 = path.width * path.width
+        let safe_w2 = if w2 > 1.0e-6f32 { w2 } else { 1.0e-6f32 }
+        if path.points.len() >= 2u64 {
+            for k in 0u64..(path.points.len() - 1u64) {
+                let a = path.points[k]
+                let b = path.points[k + 1u64]
+                let dx = b[0u64] - a[0u64]
+                let dz = b[1u64] - a[1u64]
+                let l2 = dx * dx + dz * dz
+                let denom = if l2 > 0.0001f32 { l2 } else { 0.0001f32 }
+                let raw_t = ((x - a[0u64]) * dx + (z - a[1u64]) * dz) / denom
+                let tt = if raw_t < 0.0f32 { 0.0f32 } else if raw_t > 1.0f32 { 1.0f32 } else { raw_t }
+                let ex = x - (a[0u64] + dx * tt)
+                let ez = z - (a[1u64] + dz * tt)
+                let cand = (ex * ex + ez * ez) * 4.0f32 / safe_w2
+                if cand < d2 { d2 = cand }
+            }
+        }
+    }
+    std.f32.sqrt(d2)
+}
+
+@deterministic @inline
+pub fn VegTerrain.water_at(t: VegTerrain, _x: f32, _z: f32) -> bool {
+    match t.water {
+        .Dry => false
+        .Sea | .River => true
+    }
+}
+
+@deterministic @inline
+pub fn VegTerrain.bank(t: VegTerrain, x: f32, z: f32, level: f32) -> f32 {
+    match t.water {
+        .Dry => 1000.0f32
+        .Sea | .River => (t.height(x, z) - level - 0.06f32) * 2.8f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VegStageWeather {
+    pub sun: [f32; 3]
+    pub sun_strength: f32
+    pub clouds: f32
+    pub rain: f32
+    pub snow: f32
+    pub wind: f32
+    pub wetness: Option<f32>
+    pub snow_cover: Option<f32>
+}
+
+pub fn VegStageWeather.default() -> VegStageWeather {
+    VegStageWeather {
+        sun: [0.0f32, 1.0f32, 0.0f32]
+        sun_strength: 1.0f32
+        clouds: 0.0f32
+        rain: 0.0f32
+        snow: 0.0f32
+        wind: 0.0f32
+        wetness: .None
+        snow_cover: .None
+    }
+}
+
+pub struct VegStage {
+    pub terrain: VegTerrain
+    pub water_y: f32
+    pub weather: VegStageWeather
+}
+
+pub fn VegStage.flat() -> VegStage {
+    VegStage {
+        terrain: VegTerrain.flat()
+        water_y: 0.0f32
+        weather: VegStageWeather.default()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VegBodyPose {
+    pub enabled: bool
+    pub translation: [f32; 3]
+    pub velocity: [f32; 3]
+    pub half_extents: [f32; 3]
+}
+
+pub fn VegBodyPose.default() -> VegBodyPose {
+    VegBodyPose {
+        enabled: true
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        half_extents: [0.5f32, 0.5f32, 0.5f32]
+    }
+}
+
+pub struct VegPhysics {
+    pub bodies: pe_codec.SortedMap<VegBodyPose>
+}
+
+pub fn VegPhysics.new() -> VegPhysics {
+    VegPhysics { bodies: pe_codec.SortedMap.new<VegBodyPose>() }
+}
+
+pub fn VegPhysics.insert(mut p: VegPhysics, id: str, pose: VegBodyPose) {
+    let _ = p.bodies.insert(id.clone(), pose)
+}
+
+pub struct VegEntity {
+    pub id: str
+    pub position: [f32; 3]
+    pub plugin_data: pe_codec.SortedMap<std.json.Value>
+}
+
+pub fn VegEntity.new(id: str, position: [f32; 3]) -> VegEntity {
+    VegEntity {
+        id: id.clone()
+        position
+        plugin_data: pe_codec.SortedMap.new<std.json.Value>()
+    }
+}
+
+pub fn VegEntity.with_component(mut e: VegEntity, key: str, move data: std.json.Value) {
+    let _ = e.plugin_data.insert(key.clone(), move data)
+}
+
+pub struct VegProject {
+    pub plugin_configs: pe_codec.SortedMap<std.json.Value>
+    pub entities: Vec<VegEntity>
+    pub terrain: VegTerrain
+    pub water_y: f32
+    pub rain: f32
+    pub weather: VegStageWeather
+    pub level_ids: Vec<str>
+}
+
+pub fn VegProject.flat() -> VegProject {
+    VegProject {
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+        entities: Vec.new<VegEntity>()
+        terrain: VegTerrain.flat()
+        water_y: 0.0f32
+        rain: 0.0f32
+        weather: VegStageWeather.default()
+        level_ids: Vec.new<str>()
+    }
+}
+
+pub fn VegProject.to_stage(p: VegProject) -> VegStage {
+    VegStage {
+        terrain: p.terrain.clone_val()
+        water_y: p.water_y
+        weather: p.weather
+    }
+}
+
+pub fn read_entity_component_raw(e: VegEntity, short_name: str) -> Option<std.json.Value> {
+    let key = "vegetation.${short_name}"
+    match e.plugin_data.get_view(key) {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
+}
+
+pub fn VegetationConfig.from_project(project: VegProject) -> Option<VegetationConfig> fails { VegError } {
+    let .Some(raw) = project.plugin_configs.get_view("vegetation") else { return .None }
+    match raw {
+        .Bool { value } => {
+            if !value { return .None }
+        }
+        _ => {}
+    }
+    .Some(VegetationConfig.from_json(raw)?)
+}
+
+pub fn VegetationConfig.is_project_active(project: VegProject) -> bool {
+    if project.plugin_configs.get_view("vegetation") is .Some(raw) {
+        return match raw {
+            .Bool { value } => value
+            _ => true
+        }
+    }
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        if e.plugin_data.contains(COMP_PLOT)
+            || e.plugin_data.contains(COMP_STAND)
+            || e.plugin_data.contains(COMP_TRAMPLER)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate full project-level vegetation configuration, entity components, and caps.
+pub fn VegetationConfig.validate_project_issues(project: VegProject) -> Vec<ValidationIssue> {
+    let issues = Vec.new<ValidationIssue>()
+    let max_plots: u64 = MAX_PLOTS
+    let max_bend_contacts: u64 = MAX_BEND_CONTACTS
+    let stand_count: u64 = 0u64
+
+    if project.plugin_configs.get_view("vegetation") is .Some(raw) {
+        let is_disabled = match raw {
+            .Bool { value } => !value
+            _ => false
+        }
+        if !is_disabled {
+            let parsed = try VegetationConfig.from_json(raw)
+            match parsed {
+                .Ok(cfg) => {
+                    let vres = try cfg.validate()
+                    if vres is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "vegetation.config"
+                            path: "game.pluginConfigs.vegetation"
+                            message: err.message
+                        })
+                    }
+                    max_plots = cfg.budgets.max_plots.to_u64()
+                    max_bend_contacts = cfg.budgets.max_bend_contacts.to_u64()
+                    stand_count += cfg.stands.len()
+                }
+                .Err(err) => {
+                    issues.push(ValidationIssue {
+                        rule: "vegetation.config"
+                        path: "game.pluginConfigs.vegetation"
+                        message: err.message
+                    })
+                }
+            }
+        }
+    }
+
+    let plot_count: u64 = 0u64
+    let trampler_count: u64 = 0u64
+    let seen_stables = Vec.new<u32>()
+
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        let eid = e.id
+        if read_entity_component_raw(e, "Plot") is .Some(raw) {
+            plot_count += 1u64
+            match try PlotComponent.from_json(raw) {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "vegetation.plot"
+                            path: "scene.entities.${eid}.Plot"
+                            message: err.message
+                        })
+                    }
+                    if c.stable != 0u32 {
+                        let dup: bool = for k in 0u64..seen_stables.len() {
+                            if seen_stables[k] == c.stable { break true }
+                        } else { false }
+                        if dup {
+                            issues.push(ValidationIssue {
+                                rule: "vegetation.duplicate_stable"
+                                path: "scene.entities.${eid}.Plot.stable"
+                                message: "duplicate vegetation Plot stable ID"
+                            })
+                        } else {
+                            seen_stables.push(c.stable)
+                        }
+                    }
+                }
+                .Err(err) => {
+                    let msg = err.message
+                    issues.push(ValidationIssue {
+                        rule: "vegetation.plot"
+                        path: "scene.entities.${eid}.Plot"
+                        message: "invalid vegetation.Plot: ${msg}"
+                    })
+                }
+            }
+        }
+        if read_entity_component_raw(e, "Stand") is .Some(raw) {
+            stand_count += 1u64
+            match try StandComponent.from_json(raw) {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "vegetation.stand"
+                            path: "scene.entities.${eid}.Stand"
+                            message: err.message
+                        })
+                    }
+                }
+                .Err(err) => {
+                    let msg = err.message
+                    issues.push(ValidationIssue {
+                        rule: "vegetation.stand"
+                        path: "scene.entities.${eid}.Stand"
+                        message: "invalid vegetation.Stand: ${msg}"
+                    })
+                }
+            }
+        }
+        if read_entity_component_raw(e, "Trampler") is .Some(raw) {
+            trampler_count += 1u64
+            match try TramplerComponent.from_json(raw) {
+                .Ok(c) => {
+                    if (try c.validate()) is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "vegetation.trampler"
+                            path: "scene.entities.${eid}.Trampler"
+                            message: err.message
+                        })
+                    }
+                }
+                .Err(err) => {
+                    let msg = err.message
+                    issues.push(ValidationIssue {
+                        rule: "vegetation.trampler"
+                        path: "scene.entities.${eid}.Trampler"
+                        message: "invalid vegetation.Trampler: ${msg}"
+                    })
+                }
+            }
+        }
+    }
+
+    if plot_count > max_plots {
+        issues.push(ValidationIssue {
+            rule: "vegetation.capacity"
+            path: "scene.entities"
+            message: "vegetation supports at most maxPlots active Plot entities"
+        })
+    }
+    if stand_count > MAX_STANDS {
+        issues.push(ValidationIssue {
+            rule: "vegetation.capacity"
+            path: "scene.entities"
+            message: "vegetation supports at most MAX_STANDS Stand entries"
+        })
+    }
+    if trampler_count > max_bend_contacts {
+        issues.push(ValidationIssue {
+            rule: "vegetation.capacity"
+            path: "scene.entities"
+            message: "vegetation supports at most maxBendContacts Trampler entities"
+        })
+    }
+    issues
+}

@@ -1,0 +1,1695 @@
+/// Unified native `pe-fluids` simulation runtime (`FluidsState` + `FluidsSimPlugin: pe_plugin.SimPlugin`
+/// + `pe_plugin.PluginState` + `pe_plugin.LightFeed` + canonical `b"PEFL"` v2 binary `snapshot`/`restore`
+/// + `@world_coord` floating-origin `shift_frame` + full 29-method Psychoscript API).
+///
+/// 1:1 deterministic port of `plugins/fluids/src/sim.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_fluids
+
+pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 70u8, 76u8] // "PEFL"
+pub const SNAPSHOT_VERSION: u32 = 2u32
+pub const SIM_HZ: f32 = 60.0f32
+
+/// Complete deterministic runtime state for `pe-fluids`.
+pub struct FluidsState {
+    // --- Authoritative state (serialized in canonical `b"PEFL"` v2 binary snapshot) ---
+    pub tick: u32
+    pub seq: u32
+    pub world_seed: u32
+    pub detailed: bool
+    pub config: FluidsConfig
+    pub regions: Vec<FluidRegion>
+    pub transfers: Vec<TransferRecord>
+
+    // --- Derived deterministic caches (rebuilt on init/tick/command/restore) ---
+    pub active: bool
+    pub gpu_flow: Vec<GpuDisplaySlot>
+    pub gpu_detail: Option<DetailPackets>
+    pub has_coarse_visible: bool
+    pub has_detail_active: bool
+    pub gpu_slot_region_ids: Vec<u32>
+    pub world_anchor: FluidsWorldAnchor
+}
+
+pub fn FluidsState.default() -> FluidsState {
+    let flow = Vec.with_capacity<GpuDisplaySlot>(GPU_SLOTS)
+    for _i in 0u64..GPU_SLOTS { flow.push(GpuDisplaySlot.default()) }
+    FluidsState {
+        tick: 0u32
+        seq: 0u32
+        world_seed: 0u32
+        detailed: false
+        config: FluidsConfig.default()
+        regions: Vec.new<FluidRegion>()
+        transfers: Vec.new<TransferRecord>()
+        active: false
+        gpu_flow: move flow
+        gpu_detail: .None
+        has_coarse_visible: false
+        has_detail_active: false
+        gpu_slot_region_ids: Vec.filled<u32>(GPU_SLOTS, 0u32)
+        world_anchor: FluidsWorldAnchor.zero()
+    }
+}
+
+pub fn FluidsState.slot(s: FluidsState, id: u32) -> Option<u64> {
+    if id == 0u32 { return .None }
+    for i in 0u64..s.regions.len() {
+        if s.regions[i].domain.id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn FluidsState.has_detail(s: FluidsState) -> bool {
+    for i in 0u64..s.regions.len() {
+        if s.regions[i].detail.on() { return true }
+    }
+    false
+}
+
+/// Resolved detailed 3D GPU brick pool capacity (defaults to 512 when omitted).
+pub fn FluidsState.detail_bricks(s: FluidsState) -> u32 {
+    let raw = s.config.resolved_detail_bricks()
+    for i in 0u64..s.regions.len() {
+        if s.regions[i].detail.on() {
+            raw = max_u32(raw, s.regions[i].detail.bricks_for(0u64))
+        }
+    }
+    normalize_bricks(raw)
+}
+
+/// Resolved detailed 3D GPU liquid particle pool capacity (defaults to 131_072 when omitted).
+pub fn FluidsState.detail_particles(s: FluidsState) -> u32 {
+    let raw = s.config.resolved_detail_particles()
+    for i in 0u64..s.regions.len() {
+        if s.regions[i].detail.on() {
+            raw = max_u32(raw, s.regions[i].detail.particles_for(0u64))
+        }
+    }
+    normalize_particles(raw)
+}
+
+/// Required `vec4f` stride per coarse GPU `flow` slot across all active slots (minimum 848).
+pub fn FluidsState.gpu_flow_stride(s: FluidsState) -> u32 {
+    let best = GPU_FLOW_ROWS_PER_SLOT
+    for i in 0u64..s.gpu_flow.len() {
+        if s.gpu_flow[i].rows.len() > best { best = s.gpu_flow[i].rows.len() }
+    }
+    best.to_u32()
+}
+
+/// Synchronize the `@world_coord` anchor from live region/source/collider/sensor/nozzle/field/light positions.
+pub fn FluidsState.sync_world_anchor(mut s: FluidsState) {
+    s.world_anchor.region_centers.clear()
+    s.world_anchor.source_centers.clear()
+    s.world_anchor.collider_centers.clear()
+    s.world_anchor.sensor_centers.clear()
+    s.world_anchor.nozzle_centers.clear()
+    s.world_anchor.field_centers.clear()
+    s.world_anchor.light_positions.clear()
+    s.world_anchor.prev_light_positions.clear()
+    for i in 0u64..s.regions.len() {
+        let r = s.regions[i]
+        s.world_anchor.region_centers.push(std.WorldPos.new(r.domain.center[0u64].to_f64(), r.domain.center[1u64].to_f64(), r.domain.center[2u64].to_f64()))
+        for j in 0u64..r.sources.len() {
+            let c = r.sources[j].geo.center
+            s.world_anchor.source_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+        }
+        for j in 0u64..r.colliders.len() {
+            let c = r.colliders[j].geo.center
+            s.world_anchor.collider_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+        }
+        for j in 0u64..r.sensors.len() {
+            let c = r.sensors[j].geo.center
+            s.world_anchor.sensor_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+        }
+        for j in 0u64..r.detail.nozzles.len() {
+            let c = r.detail.nozzles[j].geo.center
+            s.world_anchor.nozzle_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+        }
+        for j in 0u64..r.fields.len() {
+            let c = r.fields[j].center
+            s.world_anchor.field_centers.push(std.WorldPos.new(c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()))
+        }
+        if r.emission.light is .Some(l) {
+            s.world_anchor.light_positions.push(std.WorldPos.new(l.position.x.to_f64(), l.position.y.to_f64(), l.position.z.to_f64()))
+            s.world_anchor.prev_light_positions.push(std.WorldPos.new(l.previous_position.x.to_f64(), l.previous_position.y.to_f64(), l.previous_position.z.to_f64()))
+        }
+    }
+}
+
+/// Construct a fresh `FluidsState` from `project`, `config`, and deterministic `seed`.
+pub fn FluidsState.from_project(
+    project: FluidsProjectView,
+    config: FluidsConfig,
+    seed: u32,
+) -> FluidsState fails { FluidsError } {
+    config.validate()?
+    let materials = stock_materials()
+    for i in 0u64..config.materials.len() {
+        if config.materials.key_at(i) is .Some(name) && config.materials.val_at_view(i) is .Some(ov) {
+            let m = materials.get_cloned(name) ?? MaterialProps.default()
+            m.apply_override(ov)
+            m.validate()?
+            let _ = materials.insert(name.to_owned(), m)
+        }
+    }
+
+    let state = FluidsState.default()
+    state.world_seed = seed
+    state.config = config.clone_val()
+    state.active = true
+
+    // 1. Declarative regions from `game.pluginConfigs["fluids"].regions`.
+    for i in 0u64..config.regions.len() {
+        state.add_region_from_config(config.regions[i], materials, config.shared_fields.view_of(), .Some(project.terrain.clone_val()))?
+    }
+
+    // 2. Entity-attached `fluids.Domain` components.
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        if e.domain is .Some(comp) {
+            comp.validate()?
+            let pos = project.terrain.position_on_ground(e.translation)
+            let rc = comp.to_region_config(e.id, pos, e.rotation)
+            state.add_region_from_config(rc, materials, config.shared_fields.view_of(), .Some(project.terrain.clone_val()))?
+        }
+    }
+
+    // 3. Entity-attached `fluids.Emitter`, `Collider`, `Field`, `Watcher` components.
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        let pos = project.terrain.position_on_ground(e.translation)
+        let rq = e.rotation
+
+        if e.emitter is .Some(comp) {
+            comp.validate()?
+            let .Some(idx) = state.slot(comp.region_id) else {
+                fail fluid_err("entity fluids.Emitter references missing region")
+            }
+            let id = if comp.id != 0u32 { comp.id } else { fnv1a_24(e.id) }
+            let src = Source.default()
+            src.id = id
+            src.geo = Geom {
+                center: v_add(pos, rot(rq, comp.center))
+                offset: comp.center
+                half: comp.half
+                q: rq
+                velocity: comp.velocity
+                target: .Some(e.id.clone())
+                shape: comp.shape
+                missing: false
+            }
+            src.drain = comp.drain
+            src.rate = comp.flow_m3s
+            src.heat = comp.heat
+            src.concentration = comp.concentration
+            src.seed = comp.seed
+            src.start = comp.start
+            src.end = comp.end
+            src.ramp = comp.ramp_ticks
+            src.pulse = comp.pulse_ticks
+            src.duty = comp.duty
+            src.supply = comp.supply
+            if (try upsert_source(mut state.regions[idx].sources, MAX_SOURCES, move src, false)).is_err() {
+                fail fluid_err("entity fluids.Emitter rejected")
+            }
+            if comp.nozzle is .Some(n) {
+                let n_geo = Geom {
+                    center: v_add(pos, rot(rq, n.center))
+                    offset: n.center
+                    half: n.half
+                    q: n.rotation
+                    velocity: n.velocity
+                    target: match n.target { .Some(t) => .Some(t.clone()), .None => .Some(e.id.clone()) }
+                    shape: n.shape
+                    missing: false
+                }
+                if (try upsert_nozzle(mut state.regions[idx].detail.nozzles, MAX_NOZZLES, Nozzle { id, geo: move n_geo }, false)).is_err() {
+                    fail fluid_err("entity fluids.Emitter nozzle rejected")
+                }
+            }
+        }
+
+        if e.collider is .Some(comp) {
+            comp.validate()?
+            let .Some(idx) = state.slot(comp.region_id) else {
+                fail fluid_err("entity fluids.Collider references missing region")
+            }
+            let id = if comp.id != 0u32 { comp.id } else { fnv1a_24(e.id) }
+            let shape = comp.shape
+            let half = comp.half
+            if comp.shape == 3u32 {
+                if e.body_shape_kind == 1u32 || e.body_shape_kind == 2u32 {
+                    shape = e.body_shape_kind
+                    half = e.body_dims
+                } else {
+                    shape = 1u32
+                }
+            }
+            let solid = Solid {
+                id
+                geo: Geom {
+                    center: v_add(pos, rot(rq, comp.center))
+                    offset: comp.center
+                    half
+                    q: rq
+                    velocity: comp.velocity
+                    target: .Some(e.id.clone())
+                    shape
+                    missing: false
+                }
+            }
+            if (try upsert_solid(mut state.regions[idx].colliders, MAX_COLLIDERS, move solid, false)).is_err() {
+                fail fluid_err("entity fluids.Collider rejected")
+            }
+        }
+
+        if e.field is .Some(comp) {
+            comp.validate()?
+            let .Some(idx) = state.slot(comp.region_id) else {
+                fail fluid_err("entity fluids.Field references missing region")
+            }
+            let id = if comp.id != 0u32 { comp.id } else { fnv1a_24(e.id) }
+            let fld = Field {
+                id
+                kind: comp.kind
+                oper: comp.operation
+                priority: comp.priority
+                start: comp.start
+                end: comp.end
+                center: v_add(pos, rot(rq, comp.center))
+                half: comp.half
+                axis: v_unit(rot(rq, comp.axis))
+                vector: comp.vector
+                k: comp.strength
+                fall: comp.falloff
+            }
+            if (try upsert_field(mut state.regions[idx].fields, MAX_FIELDS, fld, false)).is_err() {
+                fail fluid_err("entity fluids.Field rejected")
+            }
+        }
+
+        if e.watcher is .Some(comp) {
+            comp.validate()?
+            let .Some(idx) = state.slot(comp.region_id) else {
+                fail fluid_err("entity fluids.Watcher references missing region")
+            }
+            let id = if comp.id != 0u32 { comp.id } else { fnv1a_24(e.id) }
+            let sns = Sensor.default()
+            sns.id = id
+            sns.geo = Geom {
+                center: v_add(pos, rot(rq, comp.center))
+                offset: comp.center
+                half: comp.half
+                q: rq
+                velocity: ZERO
+                target: .Some(e.id.clone())
+                shape: 1u32
+                missing: false
+            }
+            sns.enter = comp.enter
+            sns.exit = comp.exit
+            if (try upsert_sensor(mut state.regions[idx].sensors, MAX_SENSORS, move sns, false)).is_err() {
+                fail fluid_err("entity fluids.Watcher rejected")
+            }
+        }
+    }
+
+    state.refresh_gpu_caches(.None)
+    // Sample initial ground heights for active shallow detailed regions.
+    let taken = std.mem.replace(mut state.gpu_detail, Option<DetailPackets>.None)
+    if taken is .Some(packets) {
+        for slot_idx in 0u64..packets.region_ids.len() {
+            let reg_id = packets.region_ids[slot_idx]
+            if state.slot(reg_id) is .Some(ri) {
+                if state.regions[ri].detail.on() && state.regions[ri].domain.solver == SOLVER_SHALLOW {
+                    packets.ground[slot_idx] = sample_ground(state.regions[ri].domain, .Some(project.terrain.clone_val()))
+                    state.regions[ri].detail.ground = 2u32
+                    packets.ground_generation = packets.ground_generation + 1u32
+                }
+            }
+        }
+        state.gpu_detail = .Some(move packets)
+    }
+    state.sync_world_anchor()
+    state
+}
+
+priv fn FluidsState.add_region_from_config(
+    mut s: FluidsState,
+    rc: RegionConfig,
+    materials: pe_codec.SortedMap<MaterialProps>,
+    shared_fields: [FieldConfig],
+    terrain: Option<TerrainView>,
+) fails { FluidsError } {
+    if s.regions.len() >= MAX_REGIONS { fail fluid_err("fluids exceeds MAX_REGIONS") }
+    let id = rc.id.to_handle()?
+    if s.slot(id) is .Some(_) { fail fluid_err("duplicate fluid region handle $id") }
+    let solver = rc.solver.to_code()?
+    let mode = rc.mode.to_code()?
+    let mat_handle = rc.material.to_handle()?
+
+    let mat = match rc.material.name() {
+        .Some(name) => materials.get_cloned(name) ?? MaterialProps.default()
+        .None => MaterialProps.default()
+    }
+    if rc.response is .Some(ov) { mat.apply_override(ov) }
+
+    let a = Domain.default()
+    a.id = id
+    a.solver = solver
+    a.mode = mode
+    a.material = mat_handle
+    a.size = rc.size
+    a.count = rc.particles.to_u64()
+    a.iterations = rc.iterations
+    a.interval = rc.interval
+    a.max_steps = rc.max_substeps
+    a.limit = rc.max_speed
+    a.center = rc.center
+    a.q = rc.rotation
+    a.seed = if rc.seed != 0u32 { rc.seed } else { s.world_seed }
+    a.open = rc.open_faces
+    a.terrain = rc.terrain
+    a.slope = rc.slope
+    a.gravity = rot(inv_quat(rc.rotation), rc.gravity)
+    a.delay = rc.return_ticks
+    a.start = 1u32
+    a.time = 0u32
+
+    let min_dx: f32 = 3.40282347e+38f32
+    a.cells = 1u64
+    for k in 0u64..3u64 {
+        a.shape[k] = rc.resolution[k].to_u64()
+        a.stride[k] = a.cells
+        a.cells = a.cells * a.shape[k]
+        a.dx[k] = a.size[k] / a.shape[k].to_f32()
+        let flat = (a.planar() && k == 2u64) || (a.solver == SOLVER_SHALLOW && k == 1u64)
+        if !flat && a.dx[k] < min_dx { min_dx = a.dx[k] }
+    }
+    let ratio = a.limit * a.interval.to_f32() / (60.0f32 * min_dx * 0.8f32)
+    let ratio_u = if ratio <= 0.0f32 { 0u32 } else { ratio.to_u32() }
+    a.substeps = max_u32(ratio_u + (if ratio > ratio_u.to_f32() { 1u32 } else { 0u32 }), 1u32)
+    let unit_work: u64 = if a.solver == SOLVER_SHALLOW {
+        12_600u64
+    } else {
+        let base: u64 = match a.solver {
+            1u32 => 15_600u64
+            2u32 => 18_600u64
+            4u32 => 12_200u64
+            _ => 14_100u64
+        }
+        base + a.iterations.to_u64() * 900u64
+    }
+    a.work = min_u64(88_000u64 + a.substeps.to_u64() * (unit_work * a.cells + 8_300u64 * a.count), 4_294_967_295u64).to_u32()
+
+    let area = a.size[0u64] * a.size[2u64]
+    let h = rc.initial_volume / area
+    let cells = Vec.with_capacity<Cell>(a.cells)
+    for i in 0u64..a.cells {
+        let x = a.point(i)
+        let bed = if a.terrain {
+            let b_opt = match terrain {
+                .Some(tv) => a.ground_bed(tv, x)
+                .None => Option<f32>.None
+            }
+            let .Some(bv) = b_opt else { fail fluid_err("fluid region requires terrain ground") }
+            bv
+        } else {
+            x[0u64] * a.slope[0u64] + x[2u64] * a.slope[2u64]
+                - a.size[0u64] * min_f32(a.slope[0u64], 0.0f32)
+                - a.size[2u64] * min_f32(a.slope[2u64], 0.0f32)
+        }
+        let d_val = if a.solver < SOLVER_SHALLOW { rc.initial_concentration }
+            else if a.solver == SOLVER_SHALLOW { h }
+            else { 0.0f32 }
+        cells.push(Cell { v: ZERO, d: d_val, h: rc.initial_heat, p: 0.0f32, bed, solid: 0.0f32 })
+    }
+
+    let thermal = match rc.radiator { .Some(r) => Thermal.from_config(r), .None => Thermal.default() }
+    let pool_bricks = s.detail_bricks()
+    let pool_particles = s.detail_particles()
+    let det = match rc.detail {
+        .Some(dc) => Detail.from_config(dc, a, rc.initial_volume.to_f64(), .None, pool_bricks, pool_particles)
+        .None => Detail.default()
+    }
+    if det.on() { s.detailed = true }
+
+    let reg = FluidRegion.default()
+    reg.domain = a
+    reg.cells = move cells
+    reg.parcels = Vec.filled<Parcel>(a.count, Parcel.default())
+    reg.mat = mat
+    reg.thermal = thermal
+    reg.detail = move det
+    reg.ledger.initial = rc.initial_volume.to_f64()
+    reg.ledger.contained = rc.initial_volume.to_f64()
+    if a.solver >= SOLVER_FLIP2D {
+        reg.ledger.reservoir = rc.initial_volume.to_f64()
+    }
+
+    for i in 0u64..rc.emitters.len() {
+        let sc = rc.emitters[i]
+        let sid = sc.id.to_handle()?
+        let src = Source.default()
+        src.id = sid
+        src.geo = Geom {
+            center: sc.center, offset: sc.center, half: sc.half, q: sc.rotation,
+            velocity: sc.velocity,
+            target: match sc.target { .Some(t) => .Some(t.clone()), .None => .None },
+            shape: sc.shape, missing: false
+        }
+        src.drain = false
+        src.rate = sc.flow_m3s
+        src.heat = sc.heat
+        src.concentration = sc.concentration
+        src.seed = sc.seed
+        src.start = sc.start
+        src.end = sc.end
+        src.ramp = sc.ramp_ticks
+        src.pulse = sc.pulse_ticks
+        src.duty = sc.duty
+        src.supply = sc.supply
+        if (try upsert_source(mut reg.sources, MAX_SOURCES, move src, false)).is_err() {
+            fail fluid_err("region emitter rejected")
+        }
+        if sc.nozzle is .Some(n) {
+            let nz = Nozzle {
+                id: sid
+                geo: Geom {
+                    center: n.center, offset: n.center, half: n.half, q: n.rotation,
+                    velocity: n.velocity,
+                    target: match n.target { .Some(t) => .Some(t.clone()), .None => .None },
+                    shape: n.shape, missing: false
+                }
+            }
+            if (try upsert_nozzle(mut reg.detail.nozzles, MAX_NOZZLES, move nz, false)).is_err() {
+                fail fluid_err("region nozzle rejected")
+            }
+        }
+    }
+
+    for i in 0u64..rc.drains.len() {
+        let sc = rc.drains[i]
+        let sid = sc.id.to_handle()?
+        let src = Source.default()
+        src.id = sid
+        src.geo = Geom {
+            center: sc.center, offset: sc.center, half: sc.half, q: sc.rotation,
+            velocity: sc.velocity,
+            target: match sc.target { .Some(t) => .Some(t.clone()), .None => .None },
+            shape: sc.shape, missing: false
+        }
+        src.drain = true
+        src.rate = sc.flow_m3s
+        src.heat = sc.heat
+        src.concentration = sc.concentration
+        src.seed = sc.seed
+        src.start = sc.start
+        src.end = sc.end
+        src.ramp = sc.ramp_ticks
+        src.pulse = sc.pulse_ticks
+        src.duty = sc.duty
+        src.supply = 0u32
+        if (try upsert_source(mut reg.sources, MAX_SOURCES, move src, false)).is_err() {
+            fail fluid_err("region drain rejected")
+        }
+    }
+
+    for i in 0u64..rc.colliders.len() {
+        let cc = rc.colliders[i]
+        let cid = cc.id.to_handle()?
+        let solid = Solid {
+            id: cid
+            geo: Geom {
+                center: cc.center, offset: cc.center, half: cc.half, q: cc.rotation,
+                velocity: cc.velocity,
+                target: match cc.target { .Some(t) => .Some(t.clone()), .None => .None },
+                shape: cc.shape, missing: false
+            }
+        }
+        if (try upsert_solid(mut reg.colliders, MAX_COLLIDERS, move solid, false)).is_err() {
+            fail fluid_err("region collider rejected")
+        }
+    }
+
+    for i in 0u64..rc.fields.len() {
+        let fc = rc.fields[i]
+        let fid = fc.id.to_handle()?
+        if (fc.kind == 7u32 || fc.kind == 8u32) && a.solver >= SOLVER_SHALLOW { continue }
+        let fld = Field {
+            id: fid, kind: fc.kind, oper: fc.operation, priority: fc.priority,
+            start: fc.start, end: fc.end, center: fc.center, half: fc.half,
+            axis: v_unit(fc.axis), vector: fc.vector, k: fc.strength, fall: fc.falloff
+        }
+        if (try upsert_field(mut reg.fields, MAX_FIELDS, fld, false)).is_err() {
+            fail fluid_err("region field rejected")
+        }
+    }
+    for i in 0u64..shared_fields.len() {
+        let fc = shared_fields[i]
+        let fid = fc.id.to_handle()?
+        if (fc.kind == 7u32 || fc.kind == 8u32) && a.solver >= SOLVER_SHALLOW { continue }
+        let fld = Field {
+            id: fid, kind: fc.kind, oper: fc.operation, priority: fc.priority,
+            start: fc.start, end: fc.end, center: fc.center, half: fc.half,
+            axis: v_unit(fc.axis), vector: fc.vector, k: fc.strength, fall: fc.falloff
+        }
+        if (try upsert_field(mut reg.fields, MAX_FIELDS, fld, false)).is_err() {
+            fail fluid_err("region shared field rejected")
+        }
+    }
+
+    for i in 0u64..rc.watchers.len() {
+        let wc = rc.watchers[i]
+        let wid = wc.id.to_handle()?
+        let sns = Sensor.default()
+        sns.id = wid
+        sns.geo = Geom {
+            center: wc.center, offset: wc.center, half: wc.half, q: wc.rotation,
+            velocity: wc.velocity,
+            target: match wc.target { .Some(t) => .Some(t.clone()), .None => .None },
+            shape: 1u32, missing: false
+        }
+        sns.enter = wc.enter
+        sns.exit = wc.exit
+        if (try upsert_sensor(mut reg.sensors, MAX_SENSORS, move sns, false)).is_err() {
+            fail fluid_err("region watcher rejected")
+        }
+    }
+
+    s.regions.push(move reg)
+}
+
+/// Advance all fluid regions during `pre_physics` (sync target-bound sources).
+@deterministic
+pub fn FluidsState.step_pre_physics(mut s: FluidsState, world: Option<WorldAccess>) {
+    if !s.active { return }
+    for ri in 0u64..s.regions.len() {
+        if s.regions[ri].domain.cache_tick != 0u32 { continue }
+        for si in 0u64..s.regions[ri].sources.len() {
+            if s.regions[ri].sources[si].geo.target is .Some(_) {
+                s.regions[ri].sources[si].geo.update(false, 0.0f32, world)
+            }
+        }
+    }
+}
+
+/// Advance all fluid regions during `post_physics` (1:1 match to `plugins/fluids/src/sim.rs`).
+@deterministic
+@overflow(wrap)
+pub fn FluidsState.step_post_physics(mut s: FluidsState, tick: u32, world: Option<WorldAccess>) {
+    if !s.active { return }
+    s.tick = tick
+    let work = Work.default()
+    for ri in 0u64..s.regions.len() {
+        if s.regions[ri].domain.id == 0u32 || s.regions[ri].domain.cache_tick != 0u32 {
+            continue
+        }
+        if s.regions[ri].domain.moved != tick {
+            s.regions[ri].domain.frame = ZERO
+        }
+
+        // Optional Atmosphere wind coupling
+        if world is .Some(w) {
+            if w.wind_override is .Some(wind) {
+                let bp = s.regions[ri].boundary.provider
+                let bs = s.regions[ri].boundary.stamp
+                if (bp == 0u32 || (bp == 2u32 && bs == 0u32)) && v_dot(wind, wind) > 1.0e-8f32 {
+                    s.regions[ri].boundary.provider = 2u32
+                    s.regions[ri].boundary.wind = wind
+                    s.regions[ri].boundary.stamp = 0u32
+                }
+            }
+            if w.water_override is .Some(ws) {
+                if s.regions[ri].domain.solver == SOLVER_SHALLOW
+                    && s.regions[ri].boundary.provider == 4u32
+                    && s.regions[ri].boundary.stamp == 0u32
+                {
+                    s.regions[ri].boundary.height = ws.height
+                    s.regions[ri].boundary.velocity = ws.velocity.to_array()
+                }
+            }
+        }
+
+        // Keep detailed emitter nozzles synced with live poses.
+        if s.regions[ri].detail.on() {
+            for zi in 0u64..s.regions[ri].detail.nozzles.len() {
+                s.regions[ri].detail.nozzles[zi].geo.update(false, 0.0f32, world)
+            }
+        }
+
+        let start = s.regions[ri].domain.start
+        let interval = max_u32(s.regions[ri].domain.interval, 1u32)
+        let should_step = tick >= start && ((tick - start + 1u32) % interval) == 0u32
+        if should_step {
+            let substeps = s.regions[ri].domain.substeps
+            let dt = s.regions[ri].domain.interval.to_f32() / (SIM_HZ * substeps.to_f32())
+            let seq = s.seq
+            for step in 0u32..substeps {
+                s.regions[ri].prepare(mut work, tick, dt, world)
+                s.regions[ri].inject(tick, dt, world)
+                s.regions[ri].transport(mut work, tick, dt, step)
+                s.regions[ri].finish(tick, mut seq, world)
+            }
+            s.seq = seq
+            s.regions[ri].domain.time = tick
+            s.regions[ri].stats.steps = s.regions[ri].stats.steps + 1u32
+        }
+
+        // Thermal blackbody reduction (updates centroid even when region moves between intervals).
+        if s.regions[ri].thermal.enabled {
+            let em = s.regions[ri].thermal.integrate(
+                s.regions[ri].domain,
+                s.regions[ri].cells.view_of(),
+                s.regions[ri].emission.light,
+                tick,
+            )
+            s.regions[ri].emission = em
+        } else {
+            s.regions[ri].emission.light = .None
+        }
+    }
+
+    s.refresh_gpu_caches(world)
+    s.sync_world_anchor()
+}
+
+/// Rebuild the GPU coarse (`gpu_flow`) and optional detailed (`gpu_detail`) packets.
+@deterministic
+@overflow(wrap)
+pub fn FluidsState.refresh_gpu_caches(mut s: FluidsState, world: Option<WorldAccess>) {
+    s.has_coarse_visible = false
+    s.has_detail_active = false
+
+    let chosen = Vec.with_capacity<u64>(max_u64(s.regions.len(), GPU_SLOTS))
+    let detail_count: u64 = 0u64
+    for i in 0u64..s.regions.len() {
+        let r = s.regions[i]
+        if r.domain.mode != MODE_GAMEPLAY && r.detail.on() && detail_count < MAX_DETAIL_SLOTS {
+            chosen.push(i)
+            detail_count += 1u64
+        }
+    }
+    for i in 0u64..s.regions.len() {
+        if s.regions[i].domain.mode != MODE_GAMEPLAY {
+            let already = for j in 0u64..chosen.len() {
+                if chosen[j] == i { break true }
+            } else { false }
+            if !already { chosen.push(i) }
+        }
+    }
+
+    let slot_count = max_u64(chosen.len(), GPU_SLOTS)
+    let next_flow = Vec.with_capacity<GpuDisplaySlot>(slot_count)
+    for _k in 0u64..slot_count { next_flow.push(GpuDisplaySlot.default()) }
+    s.gpu_flow = move next_flow
+    s.gpu_slot_region_ids = Vec.filled<u32>(slot_count, 0u32)
+
+    s.has_detail_active = detail_count > 0u64
+    let pool_bricks = s.detail_bricks()
+    let pool_particles = s.detail_particles()
+    let detail_slot_cap = max_u64(detail_count, GPU_SLOTS)
+    let atlas_h = atlas_height_for_bricks_and_slots(pool_bricks, detail_slot_cap.to_u32())
+    let glow_h = glow_height_for_bricks_and_slots(pool_bricks, detail_slot_cap.to_u32())
+
+    let prev_packets = std.mem.replace(mut s.gpu_detail, Option<DetailPackets>.None)
+    let packets_opt: Option<DetailPackets> = if detail_count > 0u64 {
+        let zero_spec: [[f32; 4]; 80] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 80]
+        let zero_g: [f32; 1024] = [0.0f32; 1024]
+        let prev_gen: u32 = match prev_packets { .Some(pr) => pr.ground_generation, .None => 0u32 }
+        let p = DetailPackets {
+            spec: Vec.filled<[[f32; 4]; 80]>(detail_slot_cap, zero_spec)
+            ground: Vec.filled<[f32; 1024]>(detail_slot_cap, zero_g)
+            region_ids: Vec.filled<u32>(detail_slot_cap, 0u32)
+            ground_generation: prev_gen
+        }
+        if prev_packets is .Some(prev) {
+            for slot in 0u64..detail_count {
+                let reg_id = s.regions[chosen[slot]].domain.id
+                for old_slot in 0u64..prev.region_ids.len() {
+                    if prev.region_ids[old_slot] == reg_id && old_slot < prev.ground.len() {
+                        p.ground[slot] = prev.ground[old_slot]
+                        break
+                    }
+                }
+            }
+        }
+        .Some(move p)
+    } else {
+        .None
+    }
+
+    for slot in 0u64..chosen.len() {
+        let reg_idx = chosen[slot]
+        s.gpu_slot_region_ids[slot] = s.regions[reg_idx].domain.id
+        s.gpu_flow[slot] = s.regions[reg_idx].pack_gpu_slot(s.tick)
+        if !s.regions[reg_idx].detail.on() || slot >= detail_count {
+            s.has_coarse_visible = true
+        }
+        if slot < detail_count && s.regions[reg_idx].detail.on() {
+            let p_taken = std.mem.replace(mut packets_opt, Option<DetailPackets>.None)
+            if p_taken is .Some(p) {
+                p.region_ids[slot] = s.regions[reg_idx].domain.id
+                if s.regions[reg_idx].detail.ground == 1u32 && s.regions[reg_idx].domain.solver == SOLVER_SHALLOW {
+                    let tv_opt: Option<TerrainView> = match world { .Some(w) => Option<TerrainView>.Some(w.terrain), .None => Option<TerrainView>.None }
+                    p.ground[slot] = sample_ground(s.regions[reg_idx].domain, tv_opt)
+                    s.regions[reg_idx].detail.ground = 2u32
+                    p.ground_generation = p.ground_generation + 1u32
+                }
+                describe_region(
+                    mut p.spec[slot],
+                    s.regions[reg_idx],
+                    slot,
+                    detail_count,
+                    pool_bricks,
+                    pool_particles,
+                    atlas_h,
+                    glow_h,
+                    s.tick,
+                    world,
+                )
+                packets_opt = .Some(move p)
+            }
+        }
+    }
+
+    s.gpu_detail = move packets_opt
+}
+
+/// Move every world-space place in regions, inputs, lights, GPU packets, and `@world_coord` anchor by `delta`.
+@deterministic
+pub fn FluidsState.shift(mut s: FluidsState, delta: [f32; 3]) {
+    let dv = pe_math.Vec3.from_array(delta)
+    for ri in 0u64..s.regions.len() {
+        s.regions[ri].domain.center = v_add(s.regions[ri].domain.center, delta)
+        for i in 0u64..s.regions[ri].sources.len() {
+            s.regions[ri].sources[i].geo.center = v_add(s.regions[ri].sources[i].geo.center, delta)
+        }
+        for i in 0u64..s.regions[ri].colliders.len() {
+            s.regions[ri].colliders[i].geo.center = v_add(s.regions[ri].colliders[i].geo.center, delta)
+        }
+        for i in 0u64..s.regions[ri].sensors.len() {
+            s.regions[ri].sensors[i].geo.center = v_add(s.regions[ri].sensors[i].geo.center, delta)
+        }
+        for i in 0u64..s.regions[ri].detail.nozzles.len() {
+            s.regions[ri].detail.nozzles[i].geo.center = v_add(s.regions[ri].detail.nozzles[i].geo.center, delta)
+        }
+        for i in 0u64..s.regions[ri].fields.len() {
+            s.regions[ri].fields[i].center = v_add(s.regions[ri].fields[i].center, delta)
+        }
+        s.regions[ri].boundary.height = s.regions[ri].boundary.height + delta[1u64]
+        if s.regions[ri].emission.light is .Some(light) {
+            let nl = light
+            nl.position = nl.position.add(dv)
+            nl.previous_position = nl.previous_position.add(dv)
+            s.regions[ri].emission.light = .Some(nl)
+        }
+        if s.regions[ri].cached_display is .Some(cd) {
+            let c2 = cd.clone_val()
+            c2.shift(delta)
+            s.regions[ri].cached_display = .Some(move c2)
+        }
+    }
+    for slot in 0u64..s.gpu_slot_region_ids.len() {
+        let id = s.gpu_slot_region_ids[slot]
+        if id == 0u32 { continue }
+        if s.slot(id) is .Some(_) {
+            s.gpu_flow[slot].shift(delta)
+        }
+    }
+    let p_taken = std.mem.replace(mut s.gpu_detail, Option<DetailPackets>.None)
+    match move p_taken {
+        .Some(p) => {
+            for slot in 0u64..s.gpu_slot_region_ids.len() {
+                let id = s.gpu_slot_region_ids[slot]
+                if id == 0u32 { continue }
+                if s.slot(id) is .Some(ri) && s.regions[ri].detail.on() && slot < p.spec.len() {
+                    let rows = p.spec[slot]
+                    shift_detail_region(mut rows, s.regions[ri].fields.len(), delta)
+                    p.spec[slot] = rows
+                }
+            }
+            s.gpu_detail = .Some(move p)
+        }
+        .None => {}
+    }
+    // Compiler-checked floating-origin rebase on `@world_coord` anchor
+    std.WorldCoord.shift_frame(mut s.world_anchor, std.WorldPos.new(delta[0u64].to_f64(), delta[1u64].to_f64(), delta[2u64].to_f64()))
+}
+
+// ============================================================================
+// `pe_plugin.LightFeed` Implementation
+// ============================================================================
+
+impl pe_plugin.LightFeed for FluidsState {
+    fn collect_lights(s: FluidsState, mut out: Vec<pe_plugin.PluginLight>) {
+        let lights = Vec.new<pe_plugin.PluginLight>()
+        for i in 0u64..s.regions.len() {
+            if s.regions[i].emission.light is .Some(l) {
+                lights.push(l)
+            }
+        }
+        // Sort by (Reverse(priority), ascending id)
+        let n = lights.len()
+        let i: u64 = 1u64
+        while i < n {
+            let j = i
+            while j > 0u64 {
+                let a = lights[j - 1u64]
+                let b = lights[j]
+                let swap_needed = (a.priority < b.priority) || (a.priority == b.priority && a.id > b.id)
+                if !swap_needed { break }
+                lights.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        for k in 0u64..lights.len() {
+            out.push(lights[k])
+        }
+    }
+}
+
+// ============================================================================
+// Canonical Deterministic Binary Snapshot / Restore (`b"PEFL"` v2)
+// Byte-for-byte identical to Rust `plugins/fluids/src/sim.rs`!
+// ============================================================================
+
+priv fn put_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1u8 } else { 0u8 }) }
+priv fn put_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(std.f32.to_bits(canon_f32(v))) }
+priv fn put_f64(mut out: std.bytes.Bytes, v: f64) { out.push_u64_le(std.f64.to_bits(canon_f64(v))) }
+priv fn put_v3(mut out: std.bytes.Bytes, v: [f32; 3]) { put_f32(mut out, v[0u64]); put_f32(mut out, v[1u64]); put_f32(mut out, v[2u64]) }
+priv fn put_q4(mut out: std.bytes.Bytes, q: [f32; 4]) { put_f32(mut out, q[0u64]); put_f32(mut out, q[1u64]); put_f32(mut out, q[2u64]); put_f32(mut out, q[3u64]) }
+
+priv fn put_raw_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for i in 0u64..bytes.len() { out.push_byte(bytes[i]) }
+}
+
+priv fn put_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(text) => {
+            out.push_byte(1u8)
+            let bytes: [u8] = text
+            out.push_u32_le(bytes.len().to_u32())
+            put_raw_bytes(mut out, bytes)
+        }
+        .None => out.push_byte(0u8)
+    }
+}
+
+priv fn put_geom(mut out: std.bytes.Bytes, g: Geom) {
+    put_v3(mut out, g.center)
+    put_v3(mut out, g.offset)
+    put_v3(mut out, g.half)
+    put_q4(mut out, g.q)
+    put_v3(mut out, g.velocity)
+    put_opt_str(mut out, g.target)
+    out.push_u32_le(g.shape)
+    put_bool(mut out, g.missing)
+}
+
+@derive(Copy)
+priv struct SnapReader {
+    pub pos: u64
+}
+
+priv fn SnapReader.u8(mut r: SnapReader, bytes: [u8]) -> u8 fails { pe_plugin.PluginError } {
+    if r.pos + 1u64 > bytes.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated pe-fluids snapshot" } }
+    let v = bytes[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn SnapReader.bool(mut r: SnapReader, bytes: [u8]) -> bool fails { pe_plugin.PluginError } {
+    let b = r.u8(bytes)?
+    if b == 0u8 { false } else if b == 1u8 { true }
+    else { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid bool byte in pe-fluids snapshot" } }
+}
+
+priv fn SnapReader.u32(mut r: SnapReader, bytes: [u8]) -> u32 fails { pe_plugin.PluginError } {
+    if r.pos + 4u64 > bytes.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated pe-fluids snapshot" } }
+    let p = r.pos
+    r.pos += 4u64
+    bytes[p].to_u32()
+        | (bytes[p + 1u64].to_u32() << 8u32)
+        | (bytes[p + 2u64].to_u32() << 16u32)
+        | (bytes[p + 3u64].to_u32() << 24u32)
+}
+
+priv fn SnapReader.u64(mut r: SnapReader, bytes: [u8]) -> u64 fails { pe_plugin.PluginError } {
+    let lo = r.u32(bytes)?.to_u64()
+    let hi = r.u32(bytes)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn SnapReader.f32(mut r: SnapReader, bytes: [u8]) -> f32 fails { pe_plugin.PluginError } {
+    let v = std.f32.from_bits(r.u32(bytes)?)
+    if !std.f32.is_finite(v) { fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite f32 in pe-fluids snapshot" } }
+    canon_f32(v)
+}
+
+priv fn SnapReader.f64(mut r: SnapReader, bytes: [u8]) -> f64 fails { pe_plugin.PluginError } {
+    let v = std.f64.from_bits(r.u64(bytes)?)
+    if !std.f64.is_finite(v) { fail pe_plugin.PluginError.RestoreFailed { reason: "non-finite f64 in pe-fluids snapshot" } }
+    canon_f64(v)
+}
+
+priv fn SnapReader.v3(mut r: SnapReader, bytes: [u8]) -> [f32; 3] fails { pe_plugin.PluginError } {
+    [r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?]
+}
+
+priv fn SnapReader.q4(mut r: SnapReader, bytes: [u8]) -> [f32; 4] fails { pe_plugin.PluginError } {
+    [r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?, r.f32(bytes)?]
+}
+
+priv fn SnapReader.opt_str(mut r: SnapReader, bytes: [u8]) -> Option<str> fails { pe_plugin.PluginError } {
+    let tag = r.u8(bytes)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid optional string tag in pe-fluids snapshot" } }
+    let slen = r.u32(bytes)?.to_u64()
+    if slen > 4096u64 || r.pos + slen > bytes.len() {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "oversized or truncated string in pe-fluids snapshot" }
+    }
+    let slice = bytes[r.pos..r.pos + slen]
+    r.pos += slen
+    let text = std.text.from_utf8_slice(slice) catch {
+        std.Malformed => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid utf-8 in pe-fluids snapshot" }
+    }
+    .Some(text)
+}
+
+priv fn SnapReader.geom(mut r: SnapReader, bytes: [u8]) -> Geom fails { pe_plugin.PluginError } {
+    Geom {
+        center: r.v3(bytes)?
+        offset: r.v3(bytes)?
+        half: r.v3(bytes)?
+        q: r.q4(bytes)?
+        velocity: r.v3(bytes)?
+        target: r.opt_str(bytes)?
+        shape: r.u32(bytes)?
+        missing: r.bool(bytes)?
+    }
+}
+
+impl pe_plugin.PluginState for FluidsState {
+    fn snapshot(s: FluidsState) -> Vec<u8> {
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        put_raw_bytes(mut out, SNAPSHOT_MAGIC)
+        out.push_u32_le(SNAPSHOT_VERSION)
+        out.push_u32_le(s.tick)
+        out.push_u32_le(s.seq)
+        out.push_u32_le(s.world_seed)
+        put_bool(mut out, s.detailed)
+        out.push_u32_le(match s.config.detail_bricks { .Some(v) => v, .None => 0u32 })
+        out.push_u32_le(match s.config.detail_particles { .Some(v) => v, .None => 0u32 })
+
+        out.push_u32_le(s.regions.len().to_u32())
+        for ri in 0u64..s.regions.len() {
+            let r = s.regions[ri]
+            let a = r.domain
+            out.push_u32_le(a.id)
+            out.push_u32_le(a.solver)
+            out.push_u32_le(a.mode)
+            out.push_u32_le(a.material)
+            for k in 0u64..3u64 { out.push_u32_le(a.shape[k].to_u32()) }
+            out.push_u32_le(a.count.to_u32())
+            put_v3(mut out, a.size)
+            put_v3(mut out, a.center)
+            put_q4(mut out, a.q)
+            put_v3(mut out, a.frame)
+            out.push_u32_le(a.work)
+            out.push_u32_le(a.iterations)
+            out.push_u32_le(a.interval)
+            out.push_u32_le(a.substeps)
+            out.push_u32_le(a.max_steps)
+            put_f32(mut out, a.limit)
+            out.push_u32_le(a.seed)
+            out.push_u32_le(a.open)
+            put_bool(mut out, a.terrain)
+            put_v3(mut out, a.slope)
+            put_v3(mut out, a.gravity)
+            out.push_u32_le(a.delay)
+            out.push_u32_le(a.start)
+            out.push_u32_le(a.time)
+            out.push_u32_le(a.moved)
+            out.push_u32_le(a.cache_tick)
+
+            // Cells
+            out.push_u32_le(r.cells.len().to_u32())
+            for ci in 0u64..r.cells.len() {
+                let c = r.cells[ci]
+                put_v3(mut out, c.v)
+                put_f32(mut out, c.d)
+                put_f32(mut out, c.h)
+                put_f32(mut out, c.p)
+                put_f32(mut out, c.bed)
+                put_f32(mut out, c.solid)
+            }
+            // Parcels
+            out.push_u32_le(r.parcels.len().to_u32())
+            for pi in 0u64..r.parcels.len() {
+                let p = r.parcels[pi]
+                put_v3(mut out, p.x)
+                put_f32(mut out, p.m)
+                put_v3(mut out, p.v)
+                put_f32(mut out, p.age)
+            }
+            // Material
+            let m = r.mat
+            put_f32(mut out, m.density)
+            put_f32(mut out, m.viscosity)
+            put_f32(mut out, m.drag)
+            put_f32(mut out, m.dissipation)
+            put_f32(mut out, m.cooling)
+            put_f32(mut out, m.buoyancy)
+            put_f32(mut out, m.vorticity)
+            put_f32(mut out, m.extinction)
+            put_v3(mut out, m.absorption)
+            put_v3(mut out, m.tint)
+            put_f32(mut out, m.scattering)
+            put_f32(mut out, m.roughness)
+            put_f32(mut out, m.ior)
+            put_f32(mut out, m.emission)
+
+            // Boundary
+            let b = r.boundary
+            out.push_u32_le(b.face)
+            put_f32(mut out, b.height)
+            put_v3(mut out, b.velocity)
+            out.push_u32_le(b.stamp)
+            out.push_u32_le(b.provider)
+            put_v3(mut out, b.wind)
+
+            // Ledger
+            let l = r.ledger
+            put_f64(mut out, l.initial)
+            put_f64(mut out, l.reservoir)
+            put_f64(mut out, l.requested)
+            put_f64(mut out, l.admitted)
+            put_f64(mut out, l.removed)
+            put_f64(mut out, l.overflow)
+            put_f64(mut out, l.escaped)
+            put_f64(mut out, l.transfer_in)
+            put_f64(mut out, l.transfer_out)
+            put_f64(mut out, l.emitted)
+            put_f64(mut out, l.returned)
+            put_f64(mut out, l.contained)
+            put_f64(mut out, l.displaced)
+            put_f64(mut out, l.loss)
+
+            // Diagnostics
+            let st = r.stats
+            out.push_u32_le(st.active)
+            out.push_u32_le(st.solids)
+            out.push_u32_le(st.particles)
+            out.push_u32_le(st.reseeded)
+            out.push_u32_le(st.rejected)
+            out.push_u32_le(st.clipped)
+            out.push_u32_le(st.saturated)
+            put_f32(mut out, st.residual)
+            put_f32(mut out, st.divergence)
+            put_f32(mut out, st.peak)
+            out.push_u32_le(st.steps)
+            out.push_u32_le(st.missing)
+
+            // Sources
+            out.push_u32_le(r.sources.len().to_u32())
+            for si in 0u64..r.sources.len() {
+                let src = r.sources[si]
+                out.push_u32_le(src.id)
+                put_geom(mut out, src.geo)
+                put_bool(mut out, src.drain)
+                put_f32(mut out, src.rate)
+                put_f32(mut out, src.heat)
+                put_f32(mut out, src.concentration)
+                out.push_u32_le(src.seed)
+                out.push_u32_le(src.start)
+                out.push_u32_le(src.end)
+                out.push_u32_le(src.ramp)
+                out.push_u32_le(src.pulse)
+                put_f32(mut out, src.duty)
+                out.push_u32_le(src.supply)
+                put_f64(mut out, src.requested)
+                put_f64(mut out, src.admitted)
+                put_f64(mut out, src.removed)
+                put_f64(mut out, src.overflow)
+                put_bool(mut out, src.active)
+            }
+
+            // Colliders
+            out.push_u32_le(r.colliders.len().to_u32())
+            for ci in 0u64..r.colliders.len() {
+                out.push_u32_le(r.colliders[ci].id)
+                put_geom(mut out, r.colliders[ci].geo)
+            }
+
+            // Fields
+            out.push_u32_le(r.fields.len().to_u32())
+            for fi in 0u64..r.fields.len() {
+                let f = r.fields[fi]
+                out.push_u32_le(f.id)
+                out.push_u32_le(f.kind)
+                out.push_u32_le(f.oper)
+                out.push_u32_le(f.priority)
+                out.push_u32_le(f.start)
+                out.push_u32_le(f.end)
+                put_v3(mut out, f.center)
+                put_v3(mut out, f.half)
+                put_v3(mut out, f.axis)
+                put_v3(mut out, f.vector)
+                put_f32(mut out, f.k)
+                put_f32(mut out, f.fall)
+            }
+
+            // Sensors
+            out.push_u32_le(r.sensors.len().to_u32())
+            for si in 0u64..r.sensors.len() {
+                let sns = r.sensors[si]
+                out.push_u32_le(sns.id)
+                put_geom(mut out, sns.geo)
+                put_f32(mut out, sns.enter)
+                put_f32(mut out, sns.exit)
+                put_f32(mut out, sns.fraction)
+                put_bool(mut out, sns.active)
+                out.push_u32_le(sns.event)
+                out.push_u32_le(sns.stamp)
+                out.push_u32_le(sns.enters)
+                out.push_u32_le(sns.exits)
+            }
+
+            // Thermal + Emission
+            let th = r.thermal
+            put_bool(mut out, th.enabled)
+            out.push_u32_le(th.priority)
+            put_f32(mut out, th.ambient)
+            put_f32(mut out, th.peak)
+            put_f32(mut out, th.emissivity)
+            put_f32(mut out, th.area_density)
+            put_f32(mut out, th.cutoff)
+            put_f32(mut out, th.range)
+            put_f32(mut out, th.scattering)
+
+            let em = r.emission
+            out.push_u32_le(em.tick)
+            out.push_u32_le(em.contributing)
+            put_f32(mut out, em.watts)
+            put_f32(mut out, em.kelvin)
+            put_f32(mut out, em.area)
+            put_f32(mut out, em.flux)
+            put_bool(mut out, em.rejected)
+            match em.light {
+                .Some(pl) => {
+                    out.push_byte(1u8)
+                    out.push_u32_le(pl.id)
+                    out.push_u32_le(pl.priority)
+                    put_v3(mut out, pl.position.to_array())
+                    put_v3(mut out, pl.previous_position.to_array())
+                    put_f32(mut out, pl.radius)
+                    put_v3(mut out, pl.color.to_array())
+                    put_f32(mut out, pl.lumens)
+                    put_f32(mut out, pl.previous_lumens)
+                    put_f32(mut out, pl.scattering)
+                }
+                .None => out.push_byte(0u8)
+            }
+
+            // Detail config & nozzles
+            let d = r.detail
+            put_bool(mut out, d.enabled)
+            out.push_u32_le(d.share)
+            out.push_u32_le(d.generation)
+            out.push_u32_le(d.ground)
+            put_f32(mut out, d.follow)
+            put_f32(mut out, d.shadow)
+            put_f32(mut out, d.turbulence)
+            put_f32(mut out, d.fuel)
+            put_f32(mut out, d.ignition)
+            put_f32(mut out, d.burn)
+            put_f32(mut out, d.chill)
+            put_f32(mut out, d.lift)
+            put_f32(mut out, d.release)
+            put_f32(mut out, d.expansion)
+            put_f32(mut out, d.soot)
+            put_f32(mut out, d.kelvin)
+            put_f32(mut out, d.cohesion)
+            put_f32(mut out, d.yields)
+            put_f32(mut out, d.splash)
+            put_f32(mut out, d.foam)
+            put_f32(mut out, d.capacity)
+            out.push_u32_le(d.bricks)
+            out.push_u32_le(d.particles)
+            out.push_u32_le(d.atlas_height)
+            out.push_u32_le(d.glow_height)
+            for q in 0u64..2u64 {
+                for k in 0u64..3u64 { out.push_u32_le(d.dims[q][k]) }
+            }
+            out.push_u32_le(d.nozzles.len().to_u32())
+            for ni in 0u64..d.nozzles.len() {
+                out.push_u32_le(d.nozzles[ni].id)
+                put_geom(mut out, d.nozzles[ni].geo)
+            }
+
+            put_q4(mut out, r.impact)
+            match r.cached_display {
+                .Some(disp) => {
+                    out.push_byte(2u8)
+                    out.push_u32_le(disp.rows.len().to_u32())
+                    for rwi in 0u64..disp.rows.len() { put_q4(mut out, disp.rows[rwi]) }
+                }
+                .None => out.push_byte(0u8)
+            }
+        }
+
+        // Transfers
+        out.push_u32_le(s.transfers.len().to_u32())
+        for ti in 0u64..s.transfers.len() {
+            let tr = s.transfers[ti].transfer
+            let terms = s.transfers[ti].terms
+            out.push_u32_le(tr.event)
+            out.push_u32_le(tr.source)
+            out.push_u32_le(tr.destination)
+            out.push_u32_le(tr.stamp)
+            out.push_u32_le(tr.tick)
+            put_f32(mut out, tr.debited)
+            put_f32(mut out, tr.credited)
+            put_f32(mut out, tr.spill)
+            out.push_u32_le(tr.duplicates)
+            out.push_u32_le(terms.gate)
+            put_f32(mut out, terms.requested)
+            put_bool(mut out, terms.spill_allowed)
+        }
+
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    fn restore(mut s: FluidsState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let r = SnapReader { pos: 0u64 }
+        if bytes.len() < 8u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated pe-fluids snapshot" }
+        }
+        for i in 0u64..4u64 {
+            if bytes[i] != SNAPSHOT_MAGIC[i] {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "invalid pe-fluids snapshot magic" }
+            }
+        }
+        r.pos = 4u64
+        let version = r.u32(bytes)?
+        if version != SNAPSHOT_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported pe-fluids snapshot version" }
+        }
+        let tick = r.u32(bytes)?
+        let seq = r.u32(bytes)?
+        let world_seed = r.u32(bytes)?
+        let detailed = r.bool(bytes)?
+        let raw_db = r.u32(bytes)?
+        let cfg_detail_bricks: Option<u32> = if raw_db == 0u32 { .None } else { .Some(raw_db) }
+        let raw_dp = r.u32(bytes)?
+        let cfg_detail_particles: Option<u32> = if raw_dp == 0u32 { .None } else { .Some(raw_dp) }
+
+        let region_count = r.u32(bytes)?.to_u64()
+        if region_count > MAX_REGIONS {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "pe-fluids snapshot exceeds MAX_REGIONS" }
+        }
+        let regions = Vec.with_capacity<FluidRegion>(region_count)
+        for _ri in 0u64..region_count {
+            let id = r.u32(bytes)?
+            let solver = r.u32(bytes)?
+            let mode = r.u32(bytes)?
+            let material = r.u32(bytes)?
+            let shape: [u64; 3] = [r.u32(bytes)?.to_u64(), r.u32(bytes)?.to_u64(), r.u32(bytes)?.to_u64()]
+            let count = r.u32(bytes)?.to_u64()
+            let size = r.v3(bytes)?
+            let center = r.v3(bytes)?
+            let q = r.q4(bytes)?
+            let frame = r.v3(bytes)?
+            let work = r.u32(bytes)?
+            let iterations = r.u32(bytes)?
+            let interval = max_u32(r.u32(bytes)?, 1u32)
+            let substeps = max_u32(r.u32(bytes)?, 1u32)
+            let max_steps = max_u32(r.u32(bytes)?, 1u32)
+            let limit = r.f32(bytes)?
+            let seed = r.u32(bytes)?
+            let open = r.u32(bytes)?
+            let terrain = r.bool(bytes)?
+            let slope = r.v3(bytes)?
+            let gravity = r.v3(bytes)?
+            let delay = r.u32(bytes)?
+            let start = r.u32(bytes)?
+            let time = r.u32(bytes)?
+            let moved = r.u32(bytes)?
+            let cache_tick = r.u32(bytes)?
+
+            let stride: [u64; 3] = [1u64, 1u64, 1u64]
+            let total_cells: u64 = 1u64
+            let dx: [f32; 3] = ZERO
+            for k in 0u64..3u64 {
+                if shape[k] == 0u64 {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "zero axis dimension in pe-fluids snapshot" }
+                }
+                stride[k] = total_cells
+                total_cells = total_cells * shape[k]
+                dx[k] = size[k] / shape[k].to_f32()
+            }
+            if total_cells > MAX_CELLS || count > MAX_PARCELS {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "grid or parcel count exceeds bounds in pe-fluids snapshot" }
+            }
+
+            let cell_len = r.u32(bytes)?.to_u64()
+            if cell_len != total_cells {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "cell count mismatch in pe-fluids snapshot" }
+            }
+            let cells = Vec.with_capacity<Cell>(cell_len)
+            for _ci in 0u64..cell_len {
+                cells.push(Cell {
+                    v: r.v3(bytes)?, d: r.f32(bytes)?, h: r.f32(bytes)?,
+                    p: r.f32(bytes)?, bed: r.f32(bytes)?, solid: r.f32(bytes)?
+                })
+            }
+
+            let parcel_len = r.u32(bytes)?.to_u64()
+            if parcel_len != count {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "parcel count mismatch in pe-fluids snapshot" }
+            }
+            let parcels = Vec.with_capacity<Parcel>(parcel_len)
+            for _pi in 0u64..parcel_len {
+                parcels.push(Parcel {
+                    x: r.v3(bytes)?, m: r.f32(bytes)?, v: r.v3(bytes)?, age: r.f32(bytes)?
+                })
+            }
+
+            let mat = MaterialProps {
+                density: r.f32(bytes)?, viscosity: r.f32(bytes)?, drag: r.f32(bytes)?,
+                dissipation: r.f32(bytes)?, cooling: r.f32(bytes)?, buoyancy: r.f32(bytes)?,
+                vorticity: r.f32(bytes)?, extinction: r.f32(bytes)?,
+                absorption: r.v3(bytes)?, tint: r.v3(bytes)?,
+                scattering: r.f32(bytes)?, roughness: r.f32(bytes)?, ior: r.f32(bytes)?, emission: r.f32(bytes)?
+            }
+            let boundary = Boundary {
+                face: r.u32(bytes)?, height: r.f32(bytes)?, velocity: r.v3(bytes)?,
+                stamp: r.u32(bytes)?, provider: r.u32(bytes)?, wind: r.v3(bytes)?
+            }
+            let ledger = Ledger {
+                initial: r.f64(bytes)?, reservoir: r.f64(bytes)?, requested: r.f64(bytes)?,
+                admitted: r.f64(bytes)?, removed: r.f64(bytes)?, overflow: r.f64(bytes)?,
+                escaped: r.f64(bytes)?, transfer_in: r.f64(bytes)?, transfer_out: r.f64(bytes)?,
+                emitted: r.f64(bytes)?, returned: r.f64(bytes)?, contained: r.f64(bytes)?,
+                displaced: r.f64(bytes)?, loss: r.f64(bytes)?
+            }
+            let stats = Diagnostics {
+                active: r.u32(bytes)?, solids: r.u32(bytes)?, particles: r.u32(bytes)?,
+                reseeded: r.u32(bytes)?, rejected: r.u32(bytes)?, clipped: r.u32(bytes)?,
+                saturated: r.u32(bytes)?, residual: r.f32(bytes)?, divergence: r.f32(bytes)?,
+                peak: r.f32(bytes)?, steps: r.u32(bytes)?, missing: r.u32(bytes)?
+            }
+
+            let src_len = r.u32(bytes)?.to_u64()
+            if src_len > MAX_SOURCES {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "source count exceeds MAX_SOURCES" }
+            }
+            let sources = Vec.with_capacity<Source>(src_len)
+            for _si in 0u64..src_len {
+                sources.push(Source {
+                    id: r.u32(bytes)?, geo: r.geom(bytes)?, drain: r.bool(bytes)?,
+                    rate: r.f32(bytes)?, heat: r.f32(bytes)?, concentration: r.f32(bytes)?,
+                    seed: r.u32(bytes)?, start: r.u32(bytes)?, end: r.u32(bytes)?,
+                    ramp: r.u32(bytes)?, pulse: r.u32(bytes)?, duty: r.f32(bytes)?,
+                    supply: r.u32(bytes)?, requested: r.f64(bytes)?, admitted: r.f64(bytes)?,
+                    removed: r.f64(bytes)?, overflow: r.f64(bytes)?, active: r.bool(bytes)?
+                })
+            }
+
+            let col_len = r.u32(bytes)?.to_u64()
+            if col_len > MAX_COLLIDERS {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "collider count exceeds MAX_COLLIDERS" }
+            }
+            let colliders = Vec.with_capacity<Solid>(col_len)
+            for _ci in 0u64..col_len {
+                colliders.push(Solid { id: r.u32(bytes)?, geo: r.geom(bytes)? })
+            }
+
+            let fld_len = r.u32(bytes)?.to_u64()
+            if fld_len > MAX_FIELDS {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "field count exceeds MAX_FIELDS" }
+            }
+            let fields = Vec.with_capacity<Field>(fld_len)
+            for _fi in 0u64..fld_len {
+                fields.push(Field {
+                    id: r.u32(bytes)?, kind: r.u32(bytes)?, oper: r.u32(bytes)?,
+                    priority: r.u32(bytes)?, start: r.u32(bytes)?, end: r.u32(bytes)?,
+                    center: r.v3(bytes)?, half: r.v3(bytes)?, axis: r.v3(bytes)?,
+                    vector: r.v3(bytes)?, k: r.f32(bytes)?, fall: r.f32(bytes)?
+                })
+            }
+
+            let sns_len = r.u32(bytes)?.to_u64()
+            if sns_len > MAX_SENSORS {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "sensor count exceeds MAX_SENSORS" }
+            }
+            let sensors = Vec.with_capacity<Sensor>(sns_len)
+            for _si in 0u64..sns_len {
+                sensors.push(Sensor {
+                    id: r.u32(bytes)?, geo: r.geom(bytes)?, enter: r.f32(bytes)?,
+                    exit: r.f32(bytes)?, fraction: r.f32(bytes)?, active: r.bool(bytes)?,
+                    event: r.u32(bytes)?, stamp: r.u32(bytes)?, enters: r.u32(bytes)?, exits: r.u32(bytes)?
+                })
+            }
+
+            let thermal = Thermal {
+                enabled: r.bool(bytes)?, priority: r.u32(bytes)?, ambient: r.f32(bytes)?,
+                peak: r.f32(bytes)?, emissivity: r.f32(bytes)?, area_density: r.f32(bytes)?,
+                cutoff: r.f32(bytes)?, range: r.f32(bytes)?, scattering: r.f32(bytes)?
+            }
+            let em_tick = r.u32(bytes)?
+            let em_contrib = r.u32(bytes)?
+            let em_watts = r.f32(bytes)?
+            let em_kelvin = r.f32(bytes)?
+            let em_area = r.f32(bytes)?
+            let em_flux = r.f32(bytes)?
+            let em_rej = r.bool(bytes)?
+            let ltag = r.u8(bytes)?
+            let light_opt: Option<pe_plugin.PluginLight> = if ltag == 0u8 {
+                .None
+            } else if ltag == 1u8 {
+                .Some(pe_plugin.PluginLight {
+                    id: r.u32(bytes)?, priority: r.u32(bytes)?,
+                    position: pe_math.Vec3.from_array(r.v3(bytes)?),
+                    previous_position: pe_math.Vec3.from_array(r.v3(bytes)?),
+                    radius: r.f32(bytes)?,
+                    color: pe_math.Vec3.from_array(r.v3(bytes)?),
+                    lumens: r.f32(bytes)?, previous_lumens: r.f32(bytes)?, scattering: r.f32(bytes)?
+                })
+            } else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "invalid light tag in pe-fluids snapshot" }
+            }
+            let emission = Emission {
+                tick: em_tick, contributing: em_contrib, watts: em_watts, kelvin: em_kelvin,
+                area: em_area, flux: em_flux, rejected: em_rej, light: light_opt
+            }
+
+            let det = Detail.default()
+            det.enabled = r.bool(bytes)?
+            det.share = r.u32(bytes)?
+            det.generation = r.u32(bytes)?
+            det.ground = r.u32(bytes)?
+            det.follow = r.f32(bytes)?
+            det.shadow = r.f32(bytes)?
+            det.turbulence = r.f32(bytes)?
+            det.fuel = r.f32(bytes)?
+            det.ignition = r.f32(bytes)?
+            det.burn = r.f32(bytes)?
+            det.chill = r.f32(bytes)?
+            det.lift = r.f32(bytes)?
+            det.release = r.f32(bytes)?
+            det.expansion = r.f32(bytes)?
+            det.soot = r.f32(bytes)?
+            det.kelvin = r.f32(bytes)?
+            det.cohesion = r.f32(bytes)?
+            det.yields = r.f32(bytes)?
+            det.splash = r.f32(bytes)?
+            det.foam = r.f32(bytes)?
+            det.capacity = r.f32(bytes)?
+            det.bricks = r.u32(bytes)?
+            det.particles = r.u32(bytes)?
+            det.atlas_height = r.u32(bytes)?
+            det.glow_height = r.u32(bytes)?
+            for q_idx in 0u64..2u64 {
+                for k in 0u64..3u64 { det.dims[q_idx][k] = r.u32(bytes)? }
+            }
+            let noz_len = r.u32(bytes)?.to_u64()
+            if noz_len > MAX_NOZZLES {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "nozzle count exceeds MAX_NOZZLES" }
+            }
+            for _ni in 0u64..noz_len {
+                det.nozzles.push(Nozzle { id: r.u32(bytes)?, geo: r.geom(bytes)? })
+            }
+            if det.enabled && solver == SOLVER_SHALLOW {
+                det.ground = 1u32
+            }
+
+            let impact = r.q4(bytes)?
+            let ctag = r.u8(bytes)?
+            let cached_display: Option<GpuDisplaySlot> = if ctag == 0u8 {
+                .None
+            } else if ctag == 1u8 {
+                let crows = Vec.with_capacity<[f32; 4]>(GPU_FLOW_ROWS_PER_SLOT)
+                for _k in 0u64..GPU_FLOW_ROWS_PER_SLOT { crows.push(r.q4(bytes)?) }
+                .Some(GpuDisplaySlot { rows: move crows })
+            } else if ctag == 2u8 {
+                let clen = r.u32(bytes)?.to_u64()
+                if clen > 256_000u64 {
+                    fail pe_plugin.PluginError.RestoreFailed { reason: "cached_display row count exceeds bound" }
+                }
+                let crows = Vec.with_capacity<[f32; 4]>(clen)
+                for _k in 0u64..clen { crows.push(r.q4(bytes)?) }
+                .Some(GpuDisplaySlot { rows: move crows })
+            } else {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "invalid cached_display tag" }
+            }
+
+            regions.push(FluidRegion {
+                domain: Domain {
+                    id, solver, mode, material, shape, stride, cells: total_cells, count,
+                    size, dx, center, q, frame, work, iterations, interval, substeps, max_steps,
+                    limit, seed, open, terrain, slope, gravity, delay, start, time, moved, cache_tick
+                }
+                cells: move cells
+                parcels: move parcels
+                mat
+                boundary
+                ledger
+                stats
+                sources: move sources
+                colliders: move colliders
+                fields: move fields
+                sensors: move sensors
+                thermal
+                emission
+                detail: move det
+                impact
+                cached_display: move cached_display
+            })
+        }
+
+        let tr_len = r.u32(bytes)?.to_u64()
+        if tr_len > MAX_TRANSFERS {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "transfer count exceeds MAX_TRANSFERS" }
+        }
+        let transfers = Vec.with_capacity<TransferRecord>(tr_len)
+        for _ti in 0u64..tr_len {
+            let tr = Transfer {
+                event: r.u32(bytes)?, source: r.u32(bytes)?, destination: r.u32(bytes)?,
+                stamp: r.u32(bytes)?, tick: r.u32(bytes)?, debited: r.f32(bytes)?,
+                credited: r.f32(bytes)?, spill: r.f32(bytes)?, duplicates: r.u32(bytes)?
+            }
+            let terms = ReleaseTerms {
+                gate: r.u32(bytes)?, requested: r.f32(bytes)?, spill_allowed: r.bool(bytes)?
+            }
+            transfers.push(TransferRecord { transfer: tr, terms })
+        }
+
+        if r.pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in pe-fluids snapshot" }
+        }
+
+        s.tick = tick
+        s.seq = seq
+        s.world_seed = world_seed
+        s.detailed = detailed
+        s.active = !regions.is_empty() || !transfers.is_empty() || tick > 0u32 || seq > 0u32
+        s.config.detail_bricks = cfg_detail_bricks
+        s.config.detail_particles = cfg_detail_particles
+        s.regions = move regions
+        s.transfers = move transfers
+        s.refresh_gpu_caches(.None)
+        s.sync_world_anchor()
+    }
+}
+
+// ============================================================================
+// `pe_plugin.SimPlugin` Implementation (`FluidsSimPlugin`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct FluidsSimPlugin {}
+
+/// All 29 Psychoscript method names exposed by `pe-fluids` (15 commands + 14 queries).
+pub const SCRIPT_METHOD_NAMES: [str; 29] = [
+    "create", "move", "cacheFrame", "material", "radiator", "detail", "nozzle",
+    "emitter", "drain", "setFlow", "collider", "field", "watch", "boundary", "release",
+    "validate", "detailInfo", "radiation", "transfer", "sample", "sampleBatch",
+    "volume", "inspect", "profile", "contact", "visibility", "flux", "slice", "fieldAt",
+]
+
+/// All 5 entity component schema names exposed by `pe-fluids`.
+pub const SCRIPT_COMPONENT_NAMES: [str; 5] = [
+    COMP_DOMAIN, COMP_EMITTER, COMP_COLLIDER, COMP_FIELD, COMP_WATCHER,
+]
+
+impl pe_plugin.SimPlugin<FluidsState> for FluidsSimPlugin {
+    fn id(_p: FluidsSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn dependencies(_p: FluidsSimPlugin) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: FluidsSimPlugin) -> Vec<str> {
+        let out = Vec.with_capacity<str>(2u64)
+        out.push("atmosphere")
+        out.push("ocean")
+        out
+    }
+
+    fn init(_p: FluidsSimPlugin, seed: u32, config_json: str) -> FluidsState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        if trimmed.is_empty() || trimmed == "null" || trimmed == "false" {
+            let dormant = FluidsState.default()
+            dormant.world_seed = seed
+            dormant.active = false
+            return dormant
+        }
+        let parsed = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid fluids config JSON" }
+        }
+        if parsed.as_bool() == .Some(false) {
+            let dormant = FluidsState.default()
+            dormant.world_seed = seed
+            dormant.active = false
+            return dormant
+        }
+        if jget(parsed, "enabled") is .Some(ev) {
+            if ev.as_bool() == .Some(false) {
+                let dormant = FluidsState.default()
+                dormant.world_seed = seed
+                dormant.active = false
+                return dormant
+            }
+        }
+        let cfg = FluidsConfig.from_json(parsed) catch {
+            FluidsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let proj = FluidsProjectView.default()
+        FluidsState.from_project(proj, cfg, seed) catch {
+            FluidsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: FluidsSimPlugin, mut state: FluidsState, _ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.step_pre_physics(.None)
+    }
+
+    fn post_physics(_p: FluidsSimPlugin, mut state: FluidsState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.step_post_physics(ctx.tick, .None)
+    }
+
+    fn carry(_p: FluidsSimPlugin, _prev: FluidsState, mut _next: FluidsState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        // Local fluid volumes are stage-scoped; fresh levels start from their authored fluid state.
+    }
+
+    fn shift_frame(_p: FluidsSimPlugin, mut state: FluidsState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift(delta.to_array())
+    }
+}

@@ -1,0 +1,225 @@
+/// Pure-Blood linear-memory session harness uniting `ClothSimPlugin`, `ClothRenderPlugin`,
+/// `XpbdClothSim`, `HairStrandGroomSim`, and `pe-gpu-abi` for freestanding `wasm32-unknown-unknown`
+/// execution via `web/player.mjs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_cloth
+
+pub struct ClothWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub sim: ClothState
+    pub render_inst: Option<ClothRenderInst>
+    pub tick: u32
+}
+
+/// Build a canonical live multi-cloth project containing a procedural wind-driven sail panel
+/// (`sail`), a cosmetic draped garment (`cape`), and an analytical body collider.
+pub fn make_demo_cloth_state(seed: u32) -> ClothState {
+    let cfg = ClothConfig.default()
+    cfg.wind = [0.0f32, 0.0f32, 3.0f32]
+    cfg.wind_coupling = 1.0f32
+    let p_fab = FabricComponent.default()
+    p_fab.kind = 2u32
+    p_fab.motif = 2u32
+    p_fab.width = 2.4f32
+    p_fab.height = 1.8f32
+    p_fab.wind = [0.0f32, 0.0f32, 8.0f32]
+    p_fab.climate = [0.0f32, 0.0f32, 0.0f32]
+    p_fab.terrain = false
+    cfg.panels.push(PanelConfig {
+        id: "sail_0"
+        follow: .None
+        position: [0.0f32, 3.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        fabric: move p_fab
+    })
+    let g_comp = GarmentComponent.default()
+    g_comp.wind = [1.5f32, 0.0f32, 2.5f32]
+    cfg.garments.push(GarmentPresetConfig {
+        id: "cape_0"
+        actor: .None
+        position: [2.5f32, 2.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        garment: move g_comp
+    })
+    cfg.colliders.push(ClothColliderConfig.Sphere {
+        id: "mast_ball"
+        follow: .None
+        center: [0.0f32, 2.2f32, 0.45f32]
+        radius: 0.35f32
+    })
+
+    let st = ClothState.from_project(ClothProjectView.default(), move cfg, seed) catch {
+        ClothError { .. } => ClothState.default()
+    }
+    st.stage.weather.wind = 2.0f32
+    st
+}
+
+/// Runs a deterministic multi-tick sail + garment + collider simulation and writes the 64-byte
+/// lowercase hex BLAKE3 digest of `PluginState.snapshot()` into `out_hex`, returning `64` on success.
+pub fn run_cloth_sim_digest(ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let state = make_demo_cloth_state(73u32)
+    let sim_plugin = ClothSimPlugin {}
+    let dt = 1.0f32 / 60.0f32
+    for t in 1u32..=ticks {
+        let tctx = pe_plugin.SimTickCtx { tick: t, dt, seed: 73u32, origin: state.frame }
+        if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut state, tctx)).is_err() { return 0u32 }
+        if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut state, tctx)).is_err() { return 0u32 }
+    }
+    let hex: str = pe_plugin.PluginState.digest(state)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Runs deterministic presentation XPBD cloth drape + wind + sphere collider push-out and writes
+/// the 64-byte lowercase hex BLAKE3 digest into `out_hex`, returning `64` on success.
+pub fn run_cloth_xpbd_digest(steps: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let pat = PatternParams {
+        width: 0.7f32, hem: 0.9f32, length: 1.1f32, wrap: 0.02f32,
+        trail: 0.1f32, pleats: 2.0f32, depth: 0.015f32,
+    }
+    let params = ClothParams.default()
+    params.wind = pe_math.Vec3.new(2.5f32, 0.0f32, 4.0f32)
+    let topo = ClothTopology.from_pattern(pat, 6u64, 5u64, params)
+    let sim = XpbdClothSim.new(move topo, params)
+    sim.colliders.push(ClothCollider.Sphere {
+        center: pe_math.Vec3.new(0.0f32, -0.55f32, -0.15f32)
+        radius: 0.22f32
+    })
+    for _ in 0u32..steps {
+        sim.step(1.0f32 / 60.0f32)
+    }
+    let h = pe_codec.Blake3Hasher.new()
+    for i in 0u64..sim.positions.len() {
+        let p = sim.positions[i]
+        let v = sim.velocities[i]
+        h.update_f32_le(norm_zero(p.x))
+        h.update_f32_le(norm_zero(p.y))
+        h.update_f32_le(norm_zero(p.z))
+        h.update_f32_le(norm_zero(v.x))
+        h.update_f32_le(norm_zero(v.y))
+        h.update_f32_le(norm_zero(v.z))
+    }
+    let hex = h.finish_hex()
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Opens a live cloth Wasm session initialized with a procedural sail panel + cosmetic cape.
+pub fn cloth_session_open(width: u32, height: u32) -> u64 {
+    let sim = make_demo_cloth_state(73u32)
+    std.hot.box_new<ClothWasmSession>(ClothWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        sim: move sim
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn cloth_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<ClothWasmSession>(handle)
+}
+
+/// Steps `ClothSimPlugin` + `ClothRenderPlugin` (`VertexDeform` + `Opaque`) for one frame,
+/// writing the 12-word `pe_gpu_abi.FrameHeader`.
+pub fn cloth_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<ClothWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<ClothWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    let sim_plugin = ClothSimPlugin {}
+    let render_plugin = ClothRenderPlugin {}
+
+    s.tick += 1u32
+    let tctx = pe_plugin.SimTickCtx {
+        tick: s.tick
+        dt: dt_sec
+        seed: 73u32
+        origin: s.sim.frame
+    }
+    if (try pe_plugin.SimPlugin.pre_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+    if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut s.sim, tctx)).is_err() { return 0u32 }
+
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(render_plugin, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 3.0f32, 8.0f32),
+        sun_dir: pe_math.Vec3.new(0.4f32, 0.8f32, 0.35f32).normalize(),
+        sun_strength: 1.0f32,
+        weather: pe_math.Vec4.new(s.sim.stage.weather.wind, 0.25f32, 0.0f32, 0.0f32),
+        storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: true, offline: false,
+        origin: s.sim.frame,
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: frame.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<ClothRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try pe_plugin.RenderPlugin.prepare(render_plugin, mut inst, mut s.device, s.sim, frame)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let e1 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .VertexDeform, mut enc, pass_ctx)).is_ok()
+        let e2 = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .Opaque, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) { let _ = s.device.complete_fence(fence) }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && e1 && e2) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+pub fn cloth_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<ClothWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<ClothWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn cloth_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<ClothWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<ClothWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn cloth_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<ClothWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<ClothWasmSession>(handle, move s) }
+    let hex: str = pe_plugin.PluginState.digest(s.sim)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}

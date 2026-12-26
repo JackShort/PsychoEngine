@@ -1,0 +1,2341 @@
+/// Unified schema for `pe-fluids`: coarse local fluid regions (gas2d, gas3d, shallow,
+/// flip2d, flip3d), thermal blackbody radiators, optional detailed 3D GPU fire/smoke/water/mud
+/// solver settings, materials, emitters/drains, colliders, fields, watchers, and Venom
+/// `@component` / `@state` / `@world_coord` entity components (`fluids.Domain`,
+/// `fluids.Emitter`, `fluids.Collider`, `fluids.Field`, `fluids.Watcher`).
+///
+/// 1:1 port of `plugins/fluids/src/schema.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_fluids
+
+pub const PLUGIN_ID: str = "fluids"
+
+// ============================================================================
+// Native Unconstrained Capacities
+// ============================================================================
+
+pub const MAX_REGIONS: u64 = 1_000_000u64 // matches `world::budgets::SAFE_MAX_COUNT`
+pub const MAX_RESOLUTION_AXIS: u64 = 512u64
+pub const MAX_CELLS: u64 = 1_048_576u64
+pub const MAX_PARCELS: u64 = 1_048_576u64
+pub const MAX_SOURCES: u64 = 1_000_000u64
+pub const MAX_COLLIDERS: u64 = 1_000_000u64
+pub const MAX_FIELDS: u64 = 1_000_000u64
+pub const MAX_SENSORS: u64 = 1_000_000u64
+pub const MAX_NOZZLES: u64 = 1_000_000u64
+pub const MAX_TRANSFERS: u64 = 1_000_000u64
+pub const MAX_CUSTOM_MATERIALS: u64 = 1_000_000u64
+
+pub const GPU_SLOTS: u64 = 2u64
+pub const MAX_DETAIL_SLOTS: u64 = 64u64
+pub const DEFAULT_DETAIL_BRICKS: u32 = 512u32
+pub const MIN_DETAIL_BRICKS: u32 = 128u32
+pub const MAX_DETAIL_BRICKS: u32 = 16_384u32
+pub const DEFAULT_DETAIL_PARTICLES: u32 = 131_072u32
+pub const MIN_DETAIL_PARTICLES: u32 = 2_048u32
+pub const MAX_DETAIL_PARTICLES: u32 = 4_194_304u32
+pub const LEGACY_GPU_CELLS: u64 = 320u64
+pub const LEGACY_GPU_PARCELS: u64 = 96u64
+pub const GPU_CELLS: u64 = 16_384u64
+pub const GPU_PARCELS: u64 = 16_384u64
+/// Minimum / legacy `cacheFrame` `vec4f` rows per region (16 + 2*320 + 2*96 = 848).
+pub const GPU_FLOW_ROWS_PER_SLOT: u64 = 848u64
+/// Byte size of the 2-slot coarse GPU `flow` buffer (27,136 B).
+pub const GPU_FLOW_BYTES: u32 = 27_136u32
+/// `vec4f` rows per region in the detailed GPU `spec` storage buffer.
+pub const GPU_DETAIL_ROWS_PER_SLOT: u64 = 80u64
+/// Terrain height grid width per region in the detailed GPU `ground` buffer (32x32).
+pub const GPU_GROUND_GRID: u64 = 32u64
+/// Byte size of both detailed GPU buffers combined (2 * (80*16 + 32*32*4) = 10,752 B).
+pub const GPU_DETAIL_CHANNEL_BYTES: u32 = 10_752u32
+/// Legacy light channel bytes reported by `validate` / `profile` (2 * 64 B = 128 B).
+pub const GPU_LIGHT_BYTES: u32 = 128u32
+
+// Solver codes (see METHODS.md)
+pub const SOLVER_GAS2D: u32 = 1u32
+pub const SOLVER_GAS3D: u32 = 2u32
+pub const SOLVER_SHALLOW: u32 = 3u32
+pub const SOLVER_FLIP2D: u32 = 4u32
+pub const SOLVER_FLIP3D: u32 = 5u32
+
+// Mode codes
+pub const MODE_VISUAL: u32 = 1u32
+pub const MODE_GAMEPLAY: u32 = 2u32
+pub const MODE_COMBINED: u32 = 3u32
+
+// Availability channel bitmask
+pub const CH_POINT: u32 = 1u32
+pub const CH_FLOW: u32 = 2u32
+pub const CH_DEPTH: u32 = 4u32
+pub const CH_CONCENTRATION: u32 = 8u32
+pub const CH_HEAT: u32 = 16u32
+pub const CH_OCCUPANCY: u32 = 32u32
+pub const CH_IMMERSION: u32 = 64u32
+
+pub const COMP_DOMAIN: str = "fluids.Domain"
+pub const COMP_EMITTER: str = "fluids.Emitter"
+pub const COMP_COLLIDER: str = "fluids.Collider"
+pub const COMP_FIELD: str = "fluids.Field"
+pub const COMP_WATCHER: str = "fluids.Watcher"
+
+@deterministic @inline
+pub fn solver_channels(solver: u32) -> u32 {
+    CH_POINT
+        | CH_FLOW
+        | (if solver == SOLVER_SHALLOW {
+            CH_DEPTH | CH_IMMERSION
+        } else if solver >= SOLVER_FLIP2D {
+            CH_OCCUPANCY | CH_IMMERSION
+        } else {
+            CH_CONCENTRATION | CH_HEAT
+        })
+}
+
+pub fn parse_solver_str(s: str) -> Option<u32> {
+    if s == "gas2d" { return .Some(SOLVER_GAS2D) }
+    if s == "gas3d" { return .Some(SOLVER_GAS3D) }
+    if s == "shallow" { return .Some(SOLVER_SHALLOW) }
+    if s == "flip2d" { return .Some(SOLVER_FLIP2D) }
+    if s == "flip3d" { return .Some(SOLVER_FLIP3D) }
+    .None
+}
+
+pub fn solver_name(code: u32) -> str {
+    match code {
+        1u32 => "gas2d"
+        2u32 => "gas3d"
+        3u32 => "shallow"
+        4u32 => "flip2d"
+        5u32 => "flip3d"
+        _ => "unknown"
+    }
+}
+
+pub fn parse_mode_str(s: str) -> Option<u32> {
+    if s == "visual" { return .Some(MODE_VISUAL) }
+    if s == "gameplay" { return .Some(MODE_GAMEPLAY) }
+    if s == "combined" { return .Some(MODE_COMBINED) }
+    .None
+}
+
+// ============================================================================
+// Venom v1/v2/v3 `@world_coord`, `@state`, and `@component` Derives
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed fluid volumes.
+/// `@world_coord` synthesizes `std.WorldCoord.shift_frame(mut anchor, delta)` shifting
+/// every `std.WorldPos` field and rejecting any unshifted nested world coordinates at compile time.
+/// `@state` synthesizes canonical binary `snapshot`/`restore`/`state_hash` (BLAKE3).
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct FluidsWorldAnchor {
+    pub origin: std.WorldPos
+    pub region_centers: Vec<std.WorldPos>
+    pub source_centers: Vec<std.WorldPos>
+    pub collider_centers: Vec<std.WorldPos>
+    pub sensor_centers: Vec<std.WorldPos>
+    pub nozzle_centers: Vec<std.WorldPos>
+    pub field_centers: Vec<std.WorldPos>
+    pub light_positions: Vec<std.WorldPos>
+    pub prev_light_positions: Vec<std.WorldPos>
+}
+
+pub fn FluidsWorldAnchor.zero() -> FluidsWorldAnchor {
+    FluidsWorldAnchor {
+        origin: std.WorldPos.zero()
+        region_centers: Vec.new<std.WorldPos>()
+        source_centers: Vec.new<std.WorldPos>()
+        collider_centers: Vec.new<std.WorldPos>()
+        sensor_centers: Vec.new<std.WorldPos>()
+        nozzle_centers: Vec.new<std.WorldPos>()
+        field_centers: Vec.new<std.WorldPos>()
+        light_positions: Vec.new<std.WorldPos>()
+        prev_light_positions: Vec.new<std.WorldPos>()
+    }
+}
+
+/// Canonical `@component` metadata anchor for `fluids.Domain`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct FluidDomainMeta {
+    pub region_id: u32
+    pub solver: u32
+    pub mode: u32
+    pub particles: u32
+    pub iterations: u32
+    pub interval: u32
+    pub max_substeps: u32
+    pub max_speed: f32
+    pub open_faces: u32
+    pub terrain: bool
+    pub initial_volume: f32
+    pub return_ticks: u32
+    pub initial_concentration: f32
+    pub initial_heat: f32
+    pub seed: u32
+}
+
+/// Canonical `@component` metadata anchor for `fluids.Emitter`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct FluidEmitterMeta {
+    pub region_id: u32
+    pub id: u32
+    pub drain: bool
+    pub shape: u32
+    pub flow_m3s: f32
+    pub heat: f32
+    pub concentration: f32
+    pub start: u32
+    pub end: u32
+    pub ramp_ticks: u32
+    pub pulse_ticks: u32
+    pub duty: f32
+    pub seed: u32
+    pub supply: u32
+}
+
+/// Canonical `@component` metadata anchor for `fluids.Collider`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct FluidColliderMeta {
+    pub region_id: u32
+    pub id: u32
+    pub shape: u32
+    pub half_x: f32
+    pub half_y: f32
+    pub half_z: f32
+}
+
+/// Canonical `@component` metadata anchor for `fluids.Field`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct FluidFieldMeta {
+    pub region_id: u32
+    pub id: u32
+    pub kind: u32
+    pub operation: u32
+    pub priority: u32
+    pub start: u32
+    pub end: u32
+    pub strength: f32
+    pub falloff: f32
+}
+
+/// Canonical `@component` metadata anchor for `fluids.Watcher`.
+@derive(Copy, Eq, Show, std.Component)
+pub struct FluidWatcherMeta {
+    pub region_id: u32
+    pub id: u32
+    pub enter: f32
+    pub exit: f32
+}
+
+// ============================================================================
+// Validation Helpers
+// ============================================================================
+
+@deterministic
+pub fn valid_point(v: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(v[i]) || v[i] < -10_000.0f32 || v[i] > 10_000.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+pub fn valid_extents(v: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(v[i]) || v[i] < 0.001f32 || v[i] > 10_000.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+pub fn valid_velocity(v: [f32; 3]) -> bool {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(v[i]) || v[i] < -120.0f32 || v[i] > 120.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn in_range_f32(v: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(v) && v >= lo && v <= hi
+}
+
+// ============================================================================
+// MaterialProps & MaterialOverride & Stock Library
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct MaterialProps {
+    pub density: f32
+    pub viscosity: f32
+    pub drag: f32
+    pub dissipation: f32
+    pub cooling: f32
+    pub buoyancy: f32
+    pub vorticity: f32
+    pub extinction: f32
+    pub absorption: [f32; 3]
+    pub tint: [f32; 3]
+    pub scattering: f32
+    pub roughness: f32
+    pub ior: f32
+    pub emission: f32
+}
+
+pub fn MaterialProps.default() -> MaterialProps {
+    MaterialProps {
+        density: 1000.0f32
+        viscosity: 1.0e-6f32
+        drag: 0.05f32
+        dissipation: 0.15f32
+        cooling: 0.25f32
+        buoyancy: 3.0f32
+        vorticity: 0.4f32
+        extinction: 1.0f32
+        absorption: [0.35f32, 0.16f32, 0.08f32]
+        tint: [0.13f32, 0.58f32, 0.74f32]
+        scattering: 0.7f32
+        roughness: 0.17f32
+        ior: 1.33f32
+        emission: 0.0f32
+    }
+}
+
+pub fn MaterialProps.validate(m: MaterialProps) fails { FluidsError } {
+    if !in_range_f32(m.density, 0.01f32, 30_000.0f32)
+        || !in_range_f32(m.viscosity, 0.0f32, 100.0f32)
+        || !in_range_f32(m.drag, 0.0f32, 50.0f32)
+        || !in_range_f32(m.dissipation, 0.0f32, 100.0f32)
+        || !in_range_f32(m.cooling, 0.0f32, 100.0f32)
+        || !in_range_f32(m.buoyancy, -50.0f32, 50.0f32)
+        || !in_range_f32(m.vorticity, 0.0f32, 10.0f32)
+        || !in_range_f32(m.extinction, 0.0f32, 200.0f32)
+        || !in_range_f32(m.absorption[0u64], 0.0f32, 100.0f32)
+        || !in_range_f32(m.absorption[1u64], 0.0f32, 100.0f32)
+        || !in_range_f32(m.absorption[2u64], 0.0f32, 100.0f32)
+        || !in_range_f32(m.tint[0u64], 0.0f32, 30.0f32)
+        || !in_range_f32(m.tint[1u64], 0.0f32, 30.0f32)
+        || !in_range_f32(m.tint[2u64], 0.0f32, 30.0f32)
+        || !in_range_f32(m.scattering, 0.0f32, 1.0f32)
+        || !in_range_f32(m.roughness, 0.0f32, 1.0f32)
+        || !in_range_f32(m.ior, 1.0f32, 3.0f32)
+        || !in_range_f32(m.emission, 0.0f32, 100.0f32)
+    {
+        fail fluid_err("fluids material property out of valid range")
+    }
+}
+
+@derive(Copy, Eq)
+pub struct MaterialOverride {
+    pub density: Option<f32>
+    pub viscosity: Option<f32>
+    pub drag: Option<f32>
+    pub dissipation: Option<f32>
+    pub cooling: Option<f32>
+    pub buoyancy: Option<f32>
+    pub vorticity: Option<f32>
+    pub extinction: Option<f32>
+    pub absorption: Option<[f32; 3]>
+    pub tint: Option<[f32; 3]>
+    pub scattering: Option<f32>
+    pub roughness: Option<f32>
+    pub ior: Option<f32>
+    pub emission: Option<f32>
+}
+
+pub fn MaterialOverride.default() -> MaterialOverride {
+    MaterialOverride {
+        density: .None
+        viscosity: .None
+        drag: .None
+        dissipation: .None
+        cooling: .None
+        buoyancy: .None
+        vorticity: .None
+        extinction: .None
+        absorption: .None
+        tint: .None
+        scattering: .None
+        roughness: .None
+        ior: .None
+        emission: .None
+    }
+}
+
+pub fn MaterialProps.apply_override(mut m: MaterialProps, patch: MaterialOverride) {
+    if patch.density is .Some(v) { m.density = v }
+    if patch.viscosity is .Some(v) { m.viscosity = v }
+    if patch.drag is .Some(v) { m.drag = v }
+    if patch.dissipation is .Some(v) { m.dissipation = v }
+    if patch.cooling is .Some(v) { m.cooling = v }
+    if patch.buoyancy is .Some(v) { m.buoyancy = v }
+    if patch.vorticity is .Some(v) { m.vorticity = v }
+    if patch.extinction is .Some(v) { m.extinction = v }
+    if patch.absorption is .Some(v) { m.absorption = v }
+    if patch.tint is .Some(v) { m.tint = v }
+    if patch.scattering is .Some(v) { m.scattering = v }
+    if patch.roughness is .Some(v) { m.roughness = v }
+    if patch.ior is .Some(v) { m.ior = v }
+    if patch.emission is .Some(v) { m.emission = v }
+}
+
+/// Parse a `MaterialOverride` from a JSON object (rejecting unknown keys).
+pub fn MaterialOverride.from_json(v: std.json.Value) -> MaterialOverride fails { FluidsError } {
+    let out = MaterialOverride.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "density" { out.density = .Some(parse_f32_val(val, k)?) }
+                else if k == "viscosity" { out.viscosity = .Some(parse_f32_val(val, k)?) }
+                else if k == "drag" { out.drag = .Some(parse_f32_val(val, k)?) }
+                else if k == "dissipation" { out.dissipation = .Some(parse_f32_val(val, k)?) }
+                else if k == "cooling" { out.cooling = .Some(parse_f32_val(val, k)?) }
+                else if k == "buoyancy" { out.buoyancy = .Some(parse_f32_val(val, k)?) }
+                else if k == "vorticity" { out.vorticity = .Some(parse_f32_val(val, k)?) }
+                else if k == "extinction" { out.extinction = .Some(parse_f32_val(val, k)?) }
+                else if k == "absorption" { out.absorption = .Some(parse_vec3_val(val, k)?) }
+                else if k == "tint" { out.tint = .Some(parse_vec3_val(val, k)?) }
+                else if k == "scattering" { out.scattering = .Some(parse_f32_val(val, k)?) }
+                else if k == "roughness" { out.roughness = .Some(parse_f32_val(val, k)?) }
+                else if k == "ior" { out.ior = .Some(parse_f32_val(val, k)?) }
+                else if k == "emission" { out.emission = .Some(parse_f32_val(val, k)?) }
+                else { fail fluid_err("unknown material property $k") }
+            }
+        }
+        _ => fail fluid_err("material override expects a JSON object")
+    }
+    out
+}
+
+/// Embedded stock material library (`water`, `mud`, `oil`, `slime`, `lava`, `ink`,
+/// `moltenMetal`, `smoke`, `fire`, `steam`, `dust`, `mist`, `magicalVapour`).
+pub fn stock_materials() -> pe_codec.SortedMap<MaterialProps> {
+    let out = pe_codec.SortedMap.new<MaterialProps>()
+    let parsed = std.json.Value.parse(MATERIALS_JSON) catch {
+        std.json.Bad { .. } => return out
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let ov = MaterialOverride.from_json(values[i]) catch {
+                    FluidsError { .. } => MaterialOverride.default()
+                }
+                let mat = MaterialProps.default()
+                mat.apply_override(ov)
+                let _ = out.insert(keys[i].clone(), mat)
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// ============================================================================
+// JSON Primitive Helpers for Schema Parsing
+// ============================================================================
+
+priv fn parse_f32_val(v: std.json.Value, k: str) -> f32 fails { FluidsError } {
+    let .Some(f) = v.as_f64() else { fail fluid_err("expected number for $k") }
+    let r = f.to_f32()
+    if !std.f32.is_finite(r) { fail fluid_err("non-finite number for $k") }
+    r
+}
+
+priv fn parse_u32_val(v: std.json.Value, k: str) -> u32 fails { FluidsError } {
+    let .Some(u) = j_as_u64_exact(v) else { fail fluid_err("expected u32 for $k") }
+    if u > 4_294_967_295u64 { fail fluid_err("u32 overflow for $k") }
+    u.to_u32()
+}
+
+priv fn parse_bool_val(v: std.json.Value, k: str) -> bool fails { FluidsError } {
+    let .Some(b) = v.as_bool() else { fail fluid_err("expected bool for $k") }
+    b
+}
+
+priv fn parse_vec3_val(v: std.json.Value, k: str) -> [f32; 3] fails { FluidsError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail fluid_err("expected 3 numbers for $k") }
+            [parse_f32_val(items[0u64], k)?, parse_f32_val(items[1u64], k)?, parse_f32_val(items[2u64], k)?]
+        }
+        _ => fail fluid_err("expected array of 3 numbers for $k")
+    }
+}
+
+priv fn parse_u32x3_val(v: std.json.Value, k: str) -> [u32; 3] fails { FluidsError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail fluid_err("expected 3 integers for $k") }
+            [parse_u32_val(items[0u64], k)?, parse_u32_val(items[1u64], k)?, parse_u32_val(items[2u64], k)?]
+        }
+        _ => fail fluid_err("expected array of 3 integers for $k")
+    }
+}
+
+priv fn parse_quat_val(v: std.json.Value, k: str) -> [f32; 4] fails { FluidsError } {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail fluid_err("expected 4 numbers for $k") }
+            [
+                parse_f32_val(items[0u64], k)?,
+                parse_f32_val(items[1u64], k)?,
+                parse_f32_val(items[2u64], k)?,
+                parse_f32_val(items[3u64], k)?,
+            ]
+        }
+        _ => fail fluid_err("expected array of 4 numbers for $k")
+    }
+}
+
+// ============================================================================
+// Untagged Spec Types (SolverSpec, ModeSpec, IdSpec)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum SolverSpec {
+    Code { code: u32 }
+    Name { name: str }
+}
+
+pub fn SolverSpec.default() -> SolverSpec { SolverSpec.Code { code: SOLVER_SHALLOW } }
+
+pub fn SolverSpec.clone_val(s: SolverSpec) -> SolverSpec {
+    match s {
+        .Code { code } => SolverSpec.Code { code }
+        .Name { name } => SolverSpec.Name { name: name.clone() }
+    }
+}
+
+pub fn SolverSpec.to_code(s: SolverSpec) -> u32 fails { FluidsError } {
+    match s {
+        .Code { code } => {
+            if code >= 1u32 && code <= 5u32 { code }
+            else { fail fluid_err("invalid solver code $code; expected 1..=5") }
+        }
+        .Name { name } => {
+            match parse_solver_str(name) {
+                .Some(c) => c
+                .None => fail fluid_err("unknown solver $name; expected gas2d/gas3d/shallow/flip2d/flip3d")
+            }
+        }
+    }
+}
+
+pub fn SolverSpec.from_json(v: std.json.Value) -> SolverSpec fails { FluidsError } {
+    if v.as_str() is .Some(s) { return SolverSpec.Name { name: s.clone() } }
+    let u = parse_u32_val(v, "solver")?
+    SolverSpec.Code { code: u }
+}
+
+@derive(Eq, Show)
+pub enum ModeSpec {
+    Code { code: u32 }
+    Name { name: str }
+}
+
+pub fn ModeSpec.default() -> ModeSpec { ModeSpec.Code { code: MODE_COMBINED } }
+
+pub fn ModeSpec.clone_val(m: ModeSpec) -> ModeSpec {
+    match m {
+        .Code { code } => ModeSpec.Code { code }
+        .Name { name } => ModeSpec.Name { name: name.clone() }
+    }
+}
+
+pub fn ModeSpec.to_code(m: ModeSpec) -> u32 fails { FluidsError } {
+    match m {
+        .Code { code } => {
+            if code >= 1u32 && code <= 3u32 { code }
+            else { fail fluid_err("invalid mode code $code; expected 1..=3") }
+        }
+        .Name { name } => {
+            match parse_mode_str(name) {
+                .Some(c) => c
+                .None => fail fluid_err("unknown mode $name; expected visual/gameplay/combined")
+            }
+        }
+    }
+}
+
+pub fn ModeSpec.from_json(v: std.json.Value) -> ModeSpec fails { FluidsError } {
+    if v.as_str() is .Some(s) { return ModeSpec.Name { name: s.clone() } }
+    let u = parse_u32_val(v, "mode")?
+    ModeSpec.Code { code: u }
+}
+
+@derive(Eq, Show)
+pub enum IdSpec {
+    Num { num: u32 }
+    Name { name: str }
+}
+
+pub fn IdSpec.clone_val(id: IdSpec) -> IdSpec {
+    match id {
+        .Num { num } => IdSpec.Num { num }
+        .Name { name } => IdSpec.Name { name: name.clone() }
+    }
+}
+
+pub fn IdSpec.to_handle(id: IdSpec) -> u32 fails { FluidsError } {
+    match id {
+        .Num { num } => {
+            if num >= 1u32 && num <= 16_777_215u32 { num }
+            else { fail fluid_err("invalid fluid handle $num; expected 1..=16777215") }
+        }
+        .Name { name } => {
+            let bytes: [u8] = name
+            if bytes.len() == 0u64 || bytes.len() > 64u64 {
+                fail fluid_err("invalid fluid identifier $name")
+            }
+            fnv1a_24(name)
+        }
+    }
+}
+
+pub fn IdSpec.name(id: IdSpec) -> Option<str> {
+    match id {
+        .Name { name } => .Some(name.clone())
+        .Num { .. } => .None
+    }
+}
+
+pub fn IdSpec.from_json(v: std.json.Value, key: str) -> IdSpec fails { FluidsError } {
+    if v.as_str() is .Some(s) { return IdSpec.Name { name: s.clone() } }
+    let u = parse_u32_val(v, key)?
+    IdSpec.Num { num: u }
+}
+
+// ============================================================================
+// Sub-Configs: RadiatorConfig, DetailConfig, NozzleConfig, SourceConfig,
+//              ColliderConfig, FieldConfig, WatcherConfig, RegionConfig, FluidsConfig
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RadiatorConfig {
+    pub enabled: bool
+    pub ambient_k: f32
+    pub full_heat_k: f32
+    pub emissivity: f32
+    pub area_per_m3: f32
+    pub cutoff_lux: f32
+    pub max_radius: f32
+    pub scattering: f32
+    pub priority: u32
+}
+
+pub fn RadiatorConfig.default() -> RadiatorConfig {
+    RadiatorConfig {
+        enabled: false
+        ambient_k: 293.15f32
+        full_heat_k: 2100.0f32
+        emissivity: 0.75f32
+        area_per_m3: 0.01f32
+        cutoff_lux: 1.0f32
+        max_radius: 12.0f32
+        scattering: 0.35f32
+        priority: 5u32
+    }
+}
+
+pub fn RadiatorConfig.validate(r: RadiatorConfig) fails { FluidsError } {
+    if !in_range_f32(r.ambient_k, 150.0f32, 500.0f32)
+        || !in_range_f32(r.full_heat_k, 600.0f32, 3200.0f32)
+        || !in_range_f32(r.emissivity, 0.0f32, 1.0f32)
+        || !in_range_f32(r.area_per_m3, 0.0f32, 100.0f32)
+        || !in_range_f32(r.cutoff_lux, 0.01f32, 500.0f32)
+        || !in_range_f32(r.max_radius, 0.1f32, 100.0f32)
+        || !in_range_f32(r.scattering, 0.0f32, 4.0f32)
+        || r.priority > 65_535u32
+    {
+        fail fluid_err("fluids radiator parameter out of valid range")
+    }
+}
+
+pub fn RadiatorConfig.from_json(v: std.json.Value) -> RadiatorConfig fails { FluidsError } {
+    let out = RadiatorConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "enabled" { out.enabled = parse_bool_val(val, k)? }
+                else if k == "ambientK" { out.ambient_k = parse_f32_val(val, k)? }
+                else if k == "fullHeatK" { out.full_heat_k = parse_f32_val(val, k)? }
+                else if k == "emissivity" { out.emissivity = parse_f32_val(val, k)? }
+                else if k == "areaPerM3" { out.area_per_m3 = parse_f32_val(val, k)? }
+                else if k == "cutoffLux" { out.cutoff_lux = parse_f32_val(val, k)? }
+                else if k == "maxRadius" { out.max_radius = parse_f32_val(val, k)? }
+                else if k == "scattering" { out.scattering = parse_f32_val(val, k)? }
+                else if k == "priority" { out.priority = parse_u32_val(val, k)? }
+                else { fail fluid_err("unknown radiator property $k") }
+            }
+        }
+        _ => fail fluid_err("radiator expects a JSON object")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct DetailConfig {
+    pub enabled: bool
+    pub share: u32
+    pub follow: f32
+    pub shadow: f32
+    pub turbulence: f32
+    pub fuel_ratio: f32
+    pub ignition: f32
+    pub burn_rate: f32
+    pub cooling_gain: f32
+    pub buoyancy_gain: f32
+    pub heat_release: f32
+    pub expansion: f32
+    pub soot: f32
+    pub flame_k: f32
+    pub cohesion: f32
+    pub yield_stress: f32
+    pub splash: f32
+    pub foam: f32
+    pub capacity: f32
+    pub bricks: Option<u32>
+    pub particles: Option<u32>
+}
+
+pub fn DetailConfig.default() -> DetailConfig {
+    DetailConfig {
+        enabled: true
+        share: 1u32
+        follow: 0.6f32
+        shadow: 1.0f32
+        turbulence: 0.0f32
+        fuel_ratio: 0.0f32
+        ignition: 0.15f32
+        burn_rate: 3.0f32
+        cooling_gain: 1.0f32
+        buoyancy_gain: 1.0f32
+        heat_release: 1.6f32
+        expansion: 0.8f32
+        soot: 0.6f32
+        flame_k: 1900.0f32
+        cohesion: 0.0f32
+        yield_stress: 0.0f32
+        splash: 0.95f32
+        foam: 0.6f32
+        capacity: 0.0f32
+        bricks: .None
+        particles: .None
+    }
+}
+
+pub fn DetailConfig.validate(d: DetailConfig) fails { FluidsError } {
+    if d.bricks is .Some(b) {
+        if b < MIN_DETAIL_BRICKS || b > MAX_DETAIL_BRICKS {
+            fail fluid_err("fluids detail.bricks out of valid range")
+        }
+    }
+    if d.particles is .Some(p) {
+        if p < MIN_DETAIL_PARTICLES || p > MAX_DETAIL_PARTICLES {
+            fail fluid_err("fluids detail.particles out of valid range")
+        }
+    }
+    if d.share < 1u32 || d.share > MAX_DETAIL_SLOTS.to_u32()
+        || !in_range_f32(d.follow, 0.0f32, 20.0f32)
+        || !in_range_f32(d.shadow, 0.0f32, 1.0f32)
+        || !in_range_f32(d.turbulence, 0.0f32, 40.0f32)
+        || !in_range_f32(d.fuel_ratio, 0.0f32, 20.0f32)
+        || !in_range_f32(d.ignition, 0.0f32, 1.0f32)
+        || !in_range_f32(d.burn_rate, 0.0f32, 60.0f32)
+        || !in_range_f32(d.cooling_gain, 0.0f32, 50.0f32)
+        || !in_range_f32(d.buoyancy_gain, 0.0f32, 10.0f32)
+        || !in_range_f32(d.heat_release, 0.0f32, 20.0f32)
+        || !in_range_f32(d.expansion, 0.0f32, 10.0f32)
+        || !in_range_f32(d.soot, 0.0f32, 10.0f32)
+        || !in_range_f32(d.flame_k, 800.0f32, 6000.0f32)
+        || !in_range_f32(d.cohesion, 0.0f32, 50.0f32)
+        || !in_range_f32(d.yield_stress, 0.0f32, 5000.0f32)
+        || !in_range_f32(d.splash, 0.0f32, 1.0f32)
+        || !in_range_f32(d.foam, 0.0f32, 4.0f32)
+        || !in_range_f32(d.capacity, 0.0f32, 1_000_000.0f32)
+    {
+        fail fluid_err("fluids detail parameter out of valid range")
+    }
+}
+
+pub fn DetailConfig.from_json(v: std.json.Value) -> DetailConfig fails { FluidsError } {
+    let out = DetailConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "enabled" { out.enabled = parse_bool_val(val, k)? }
+                else if k == "share" { out.share = parse_u32_val(val, k)? }
+                else if k == "follow" { out.follow = parse_f32_val(val, k)? }
+                else if k == "shadow" { out.shadow = parse_f32_val(val, k)? }
+                else if k == "turbulence" { out.turbulence = parse_f32_val(val, k)? }
+                else if k == "fuelRatio" { out.fuel_ratio = parse_f32_val(val, k)? }
+                else if k == "ignition" { out.ignition = parse_f32_val(val, k)? }
+                else if k == "burnRate" { out.burn_rate = parse_f32_val(val, k)? }
+                else if k == "coolingGain" { out.cooling_gain = parse_f32_val(val, k)? }
+                else if k == "buoyancyGain" { out.buoyancy_gain = parse_f32_val(val, k)? }
+                else if k == "heatRelease" { out.heat_release = parse_f32_val(val, k)? }
+                else if k == "expansion" { out.expansion = parse_f32_val(val, k)? }
+                else if k == "soot" { out.soot = parse_f32_val(val, k)? }
+                else if k == "flameK" { out.flame_k = parse_f32_val(val, k)? }
+                else if k == "cohesion" { out.cohesion = parse_f32_val(val, k)? }
+                else if k == "yieldStress" { out.yield_stress = parse_f32_val(val, k)? }
+                else if k == "splash" { out.splash = parse_f32_val(val, k)? }
+                else if k == "foam" { out.foam = parse_f32_val(val, k)? }
+                else if k == "capacity" { out.capacity = parse_f32_val(val, k)? }
+                else if k == "bricks" { out.bricks = .Some(parse_u32_val(val, k)?) }
+                else if k == "particles" { out.particles = .Some(parse_u32_val(val, k)?) }
+                else { fail fluid_err("unknown detail property $k") }
+            }
+        }
+        _ => fail fluid_err("detail expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct NozzleConfig {
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+}
+
+pub fn NozzleConfig.default() -> NozzleConfig {
+    NozzleConfig {
+        shape: 2u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+    }
+}
+
+pub fn NozzleConfig.clone_val(n: NozzleConfig) -> NozzleConfig {
+    NozzleConfig {
+        shape: n.shape
+        center: n.center
+        half: n.half
+        rotation: n.rotation
+        velocity: n.velocity
+        target: match n.target { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub fn NozzleConfig.validate(n: NozzleConfig) fails { FluidsError } {
+    if n.shape < 1u32 || n.shape > 4u32
+        || !valid_point(n.center)
+        || !valid_extents(n.half)
+        || !check_unit_quat(n.rotation)
+        || !valid_velocity(n.velocity)
+    {
+        fail fluid_err("fluids nozzle parameter out of valid range")
+    }
+}
+
+pub fn NozzleConfig.from_json(v: std.json.Value) -> NozzleConfig fails { FluidsError } {
+    let out = NozzleConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "shape" { out.shape = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("nozzle.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else { fail fluid_err("unknown nozzle property $k") }
+            }
+        }
+        _ => fail fluid_err("nozzle expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SourceConfig {
+    pub id: IdSpec
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+    pub flow_m3s: f32
+    pub heat: f32
+    pub concentration: f32
+    pub start: u32
+    pub end: u32
+    pub ramp_ticks: u32
+    pub pulse_ticks: u32
+    pub duty: f32
+    pub seed: u32
+    pub supply: u32
+    pub nozzle: Option<NozzleConfig>
+}
+
+pub fn SourceConfig.default() -> SourceConfig {
+    SourceConfig {
+        id: IdSpec.Num { num: 1u32 }
+        shape: 1u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+        flow_m3s: 0.0f32
+        heat: 0.0f32
+        concentration: 1.0f32
+        start: 0u32
+        end: 0u32
+        ramp_ticks: 0u32
+        pulse_ticks: 0u32
+        duty: 1.0f32
+        seed: 0u32
+        supply: 0u32
+        nozzle: .None
+    }
+}
+
+pub fn SourceConfig.clone_val(s: SourceConfig) -> SourceConfig {
+    SourceConfig {
+        id: s.id.clone_val()
+        shape: s.shape
+        center: s.center
+        half: s.half
+        rotation: s.rotation
+        velocity: s.velocity
+        target: match s.target { .Some(t) => .Some(t.clone()), .None => .None }
+        flow_m3s: s.flow_m3s
+        heat: s.heat
+        concentration: s.concentration
+        start: s.start
+        end: s.end
+        ramp_ticks: s.ramp_ticks
+        pulse_ticks: s.pulse_ticks
+        duty: s.duty
+        seed: s.seed
+        supply: s.supply
+        nozzle: match s.nozzle { .Some(nz) => .Some(nz.clone_val()), .None => .None }
+    }
+}
+
+pub fn SourceConfig.from_json(v: std.json.Value) -> SourceConfig fails { FluidsError } {
+    let out = SourceConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "shape" { out.shape = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("source.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else if k == "flowM3s" { out.flow_m3s = parse_f32_val(val, k)? }
+                else if k == "heat" { out.heat = parse_f32_val(val, k)? }
+                else if k == "concentration" { out.concentration = parse_f32_val(val, k)? }
+                else if k == "start" { out.start = parse_u32_val(val, k)? }
+                else if k == "end" { out.end = parse_u32_val(val, k)? }
+                else if k == "rampTicks" { out.ramp_ticks = parse_u32_val(val, k)? }
+                else if k == "pulseTicks" { out.pulse_ticks = parse_u32_val(val, k)? }
+                else if k == "duty" { out.duty = parse_f32_val(val, k)? }
+                else if k == "seed" { out.seed = parse_u32_val(val, k)? }
+                else if k == "supply" { out.supply = parse_u32_val(val, k)? }
+                else if k == "nozzle" { out.nozzle = .Some(NozzleConfig.from_json(val)?) }
+                else { fail fluid_err("unknown source property $k") }
+            }
+        }
+        _ => fail fluid_err("source expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ColliderConfig {
+    pub id: IdSpec
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+}
+
+pub fn ColliderConfig.default() -> ColliderConfig {
+    ColliderConfig {
+        id: IdSpec.Num { num: 1u32 }
+        shape: 1u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+    }
+}
+
+pub fn ColliderConfig.clone_val(c: ColliderConfig) -> ColliderConfig {
+    ColliderConfig {
+        id: c.id.clone_val()
+        shape: c.shape
+        center: c.center
+        half: c.half
+        rotation: c.rotation
+        velocity: c.velocity
+        target: match c.target { .Some(t) => .Some(t.clone()), .None => .None }
+    }
+}
+
+pub fn ColliderConfig.from_json(v: std.json.Value) -> ColliderConfig fails { FluidsError } {
+    let out = ColliderConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "shape" { out.shape = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("collider.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else { fail fluid_err("unknown collider property $k") }
+            }
+        }
+        _ => fail fluid_err("collider expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct FieldConfig {
+    pub id: IdSpec
+    pub kind: u32
+    pub operation: u32
+    pub priority: u32
+    pub start: u32
+    pub end: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub axis: [f32; 3]
+    pub vector: [f32; 3]
+    pub strength: f32
+    pub falloff: f32
+}
+
+pub fn FieldConfig.default() -> FieldConfig {
+    FieldConfig {
+        id: IdSpec.Num { num: 1u32 }
+        kind: 1u32
+        operation: 1u32
+        priority: 0u32
+        start: 0u32
+        end: 0u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        axis: [0.0f32, 1.0f32, 0.0f32]
+        vector: ZERO
+        strength: 0.0f32
+        falloff: 1.0f32
+    }
+}
+
+pub fn FieldConfig.clone_val(f: FieldConfig) -> FieldConfig {
+    FieldConfig {
+        id: f.id.clone_val()
+        kind: f.kind
+        operation: f.operation
+        priority: f.priority
+        start: f.start
+        end: f.end
+        center: f.center
+        half: f.half
+        axis: f.axis
+        vector: f.vector
+        strength: f.strength
+        falloff: f.falloff
+    }
+}
+
+pub fn FieldConfig.from_json(v: std.json.Value) -> FieldConfig fails { FluidsError } {
+    let out = FieldConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "kind" { out.kind = parse_u32_val(val, k)? }
+                else if k == "operation" { out.operation = parse_u32_val(val, k)? }
+                else if k == "priority" { out.priority = parse_u32_val(val, k)? }
+                else if k == "start" { out.start = parse_u32_val(val, k)? }
+                else if k == "end" { out.end = parse_u32_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "axis" { out.axis = parse_vec3_val(val, k)? }
+                else if k == "vector" { out.vector = parse_vec3_val(val, k)? }
+                else if k == "strength" { out.strength = parse_f32_val(val, k)? }
+                else if k == "falloff" { out.falloff = parse_f32_val(val, k)? }
+                else { fail fluid_err("unknown field property $k") }
+            }
+        }
+        _ => fail fluid_err("field expects a JSON object")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct WatcherConfig {
+    pub id: IdSpec
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+    pub enter: f32
+    pub exit: f32
+}
+
+pub fn WatcherConfig.default() -> WatcherConfig {
+    WatcherConfig {
+        id: IdSpec.Num { num: 1u32 }
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+        enter: 0.6f32
+        exit: 0.4f32
+    }
+}
+
+pub fn WatcherConfig.clone_val(w: WatcherConfig) -> WatcherConfig {
+    WatcherConfig {
+        id: w.id.clone_val()
+        center: w.center
+        half: w.half
+        rotation: w.rotation
+        velocity: w.velocity
+        target: match w.target { .Some(t) => .Some(t.clone()), .None => .None }
+        enter: w.enter
+        exit: w.exit
+    }
+}
+
+pub fn WatcherConfig.from_json(v: std.json.Value) -> WatcherConfig fails { FluidsError } {
+    let out = WatcherConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "half" { out.half = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "velocity" { out.velocity = parse_vec3_val(val, k)? }
+                else if k == "target" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("watcher.target expects string") }
+                    out.target = .Some(s.clone())
+                }
+                else if k == "enter" { out.enter = parse_f32_val(val, k)? }
+                else if k == "exit" { out.exit = parse_f32_val(val, k)? }
+                else { fail fluid_err("unknown watcher property $k") }
+            }
+        }
+        _ => fail fluid_err("watcher expects a JSON object")
+    }
+    out
+}
+
+pub struct RegionConfig {
+    pub id: IdSpec
+    pub solver: SolverSpec
+    pub mode: ModeSpec
+    pub material: IdSpec
+    pub size: [f32; 3]
+    pub resolution: [u32; 3]
+    pub center: [f32; 3]
+    pub rotation: [f32; 4]
+    pub particles: u32
+    pub iterations: u32
+    pub interval: u32
+    pub max_substeps: u32
+    pub max_speed: f32
+    pub required: u32
+    pub seed: u32
+    pub open_faces: u32
+    pub terrain: bool
+    pub slope: [f32; 3]
+    pub initial_volume: f32
+    pub return_ticks: u32
+    pub initial_concentration: f32
+    pub initial_heat: f32
+    pub gravity: [f32; 3]
+    pub response: Option<MaterialOverride>
+    pub radiator: Option<RadiatorConfig>
+    pub detail: Option<DetailConfig>
+    pub requires_providers: Vec<str>
+    pub emitters: Vec<SourceConfig>
+    pub drains: Vec<SourceConfig>
+    pub colliders: Vec<ColliderConfig>
+    pub fields: Vec<FieldConfig>
+    pub watchers: Vec<WatcherConfig>
+}
+
+pub fn RegionConfig.default() -> RegionConfig {
+    RegionConfig {
+        id: IdSpec.Num { num: 1u32 }
+        solver: SolverSpec.default()
+        mode: ModeSpec.default()
+        material: IdSpec.Name { name: "water" }
+        size: [4.0f32, 2.0f32, 5.0f32]
+        resolution: [8u32, 1u32, 10u32]
+        center: ZERO
+        rotation: IDENTITY_Q
+        particles: 0u32
+        iterations: 3u32
+        interval: 1u32
+        max_substeps: 1u32
+        max_speed: 8.0f32
+        required: 0u32
+        seed: 0u32
+        open_faces: 0u32
+        terrain: false
+        slope: ZERO
+        initial_volume: 0.0f32
+        return_ticks: 0u32
+        initial_concentration: 0.0f32
+        initial_heat: 0.0f32
+        gravity: [0.0f32, -9.81f32, 0.0f32]
+        response: .None
+        radiator: .None
+        detail: .None
+        requires_providers: Vec.new<str>()
+        emitters: Vec.new<SourceConfig>()
+        drains: Vec.new<SourceConfig>()
+        colliders: Vec.new<ColliderConfig>()
+        fields: Vec.new<FieldConfig>()
+        watchers: Vec.new<WatcherConfig>()
+    }
+}
+
+pub fn RegionConfig.clone_val(r: RegionConfig) -> RegionConfig {
+    let req = Vec.with_capacity<str>(r.requires_providers.len())
+    for i in 0u64..r.requires_providers.len() { req.push(r.requires_providers[i].clone()) }
+    let em = Vec.with_capacity<SourceConfig>(r.emitters.len())
+    for i in 0u64..r.emitters.len() { em.push(r.emitters[i].clone_val()) }
+    let dr = Vec.with_capacity<SourceConfig>(r.drains.len())
+    for i in 0u64..r.drains.len() { dr.push(r.drains[i].clone_val()) }
+    let co = Vec.with_capacity<ColliderConfig>(r.colliders.len())
+    for i in 0u64..r.colliders.len() { co.push(r.colliders[i].clone_val()) }
+    let fl = Vec.with_capacity<FieldConfig>(r.fields.len())
+    for i in 0u64..r.fields.len() { fl.push(r.fields[i].clone_val()) }
+    let wt = Vec.with_capacity<WatcherConfig>(r.watchers.len())
+    for i in 0u64..r.watchers.len() { wt.push(r.watchers[i].clone_val()) }
+    RegionConfig {
+        id: r.id.clone_val()
+        solver: r.solver.clone_val()
+        mode: r.mode.clone_val()
+        material: r.material.clone_val()
+        size: r.size
+        resolution: r.resolution
+        center: r.center
+        rotation: r.rotation
+        particles: r.particles
+        iterations: r.iterations
+        interval: r.interval
+        max_substeps: r.max_substeps
+        max_speed: r.max_speed
+        required: r.required
+        seed: r.seed
+        open_faces: r.open_faces
+        terrain: r.terrain
+        slope: r.slope
+        initial_volume: r.initial_volume
+        return_ticks: r.return_ticks
+        initial_concentration: r.initial_concentration
+        initial_heat: r.initial_heat
+        gravity: r.gravity
+        response: r.response
+        radiator: r.radiator
+        detail: r.detail
+        requires_providers: move req
+        emitters: move em
+        drains: move dr
+        colliders: move co
+        fields: move fl
+        watchers: move wt
+    }
+}
+
+pub fn RegionConfig.from_json(v: std.json.Value) -> RegionConfig fails { FluidsError } {
+    let out = RegionConfig.default()
+    match v {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "id" { out.id = IdSpec.from_json(val, k)? }
+                else if k == "solver" { out.solver = SolverSpec.from_json(val)? }
+                else if k == "mode" { out.mode = ModeSpec.from_json(val)? }
+                else if k == "material" { out.material = IdSpec.from_json(val, k)? }
+                else if k == "size" { out.size = parse_vec3_val(val, k)? }
+                else if k == "resolution" { out.resolution = parse_u32x3_val(val, k)? }
+                else if k == "center" { out.center = parse_vec3_val(val, k)? }
+                else if k == "rotation" { out.rotation = parse_quat_val(val, k)? }
+                else if k == "particles" { out.particles = parse_u32_val(val, k)? }
+                else if k == "iterations" { out.iterations = parse_u32_val(val, k)? }
+                else if k == "interval" { out.interval = parse_u32_val(val, k)? }
+                else if k == "maxSubsteps" { out.max_substeps = parse_u32_val(val, k)? }
+                else if k == "maxSpeed" { out.max_speed = parse_f32_val(val, k)? }
+                else if k == "required" { out.required = parse_u32_val(val, k)? }
+                else if k == "seed" { out.seed = parse_u32_val(val, k)? }
+                else if k == "openFaces" { out.open_faces = parse_u32_val(val, k)? }
+                else if k == "terrain" { out.terrain = parse_bool_val(val, k)? }
+                else if k == "slope" { out.slope = parse_vec3_val(val, k)? }
+                else if k == "initialVolume" { out.initial_volume = parse_f32_val(val, k)? }
+                else if k == "returnTicks" { out.return_ticks = parse_u32_val(val, k)? }
+                else if k == "initialConcentration" { out.initial_concentration = parse_f32_val(val, k)? }
+                else if k == "initialHeat" { out.initial_heat = parse_f32_val(val, k)? }
+                else if k == "gravity" { out.gravity = parse_vec3_val(val, k)? }
+                else if k == "response" { out.response = .Some(MaterialOverride.from_json(val)?) }
+                else if k == "radiator" { out.radiator = .Some(RadiatorConfig.from_json(val)?) }
+                else if k == "detail" { out.detail = .Some(DetailConfig.from_json(val)?) }
+                else if k == "requires" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                let .Some(s) = items[j].as_str() else { fail fluid_err("requires expects string") }
+                                out.requires_providers.push(s.clone())
+                            }
+                        }
+                        _ => fail fluid_err("requires expects array")
+                    }
+                }
+                else if k == "emitters" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() { out.emitters.push(SourceConfig.from_json(items[j])?) }
+                        }
+                        _ => fail fluid_err("emitters expects array")
+                    }
+                }
+                else if k == "drains" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() { out.drains.push(SourceConfig.from_json(items[j])?) }
+                        }
+                        _ => fail fluid_err("drains expects array")
+                    }
+                }
+                else if k == "colliders" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() { out.colliders.push(ColliderConfig.from_json(items[j])?) }
+                        }
+                        _ => fail fluid_err("colliders expects array")
+                    }
+                }
+                else if k == "fields" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() { out.fields.push(FieldConfig.from_json(items[j])?) }
+                        }
+                        _ => fail fluid_err("fields expects array")
+                    }
+                }
+                else if k == "watchers" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() { out.watchers.push(WatcherConfig.from_json(items[j])?) }
+                        }
+                        _ => fail fluid_err("watchers expects array")
+                    }
+                }
+                else { fail fluid_err("unknown region property $k") }
+            }
+        }
+        _ => fail fluid_err("region expects a JSON object")
+    }
+    out
+}
+
+pub fn RegionConfig.validate(
+    r: RegionConfig,
+    library: pe_codec.SortedMap<MaterialProps>,
+    shared_fields: [FieldConfig],
+    mut detail_shares: Vec<u32>,
+) fails { FluidsError } {
+    let solver = r.solver.to_code()?
+    let mode = r.mode.to_code()?
+    let _handle = r.id.to_handle()?
+    let _mat_handle = r.material.to_handle()?
+    if r.material.name() is .Some(mat_name) {
+        if !library.contains(mat_name) {
+            fail fluid_err("unknown material $mat_name")
+        }
+    }
+    if r.response is .Some(ov) {
+        let m = match r.material.name() {
+            .Some(n) => library.get_cloned(n) ?? MaterialProps.default()
+            .None => MaterialProps.default()
+        }
+        m.apply_override(ov)
+        m.validate()?
+    }
+    for k in 0u64..3u64 {
+        if !in_range_f32(r.size[k], 0.01f32, 1000.0f32) {
+            fail fluid_err("size must be finite within [0.01, 1000] m")
+        }
+    }
+    if !valid_point(r.center) {
+        fail fluid_err("center out of +/-10000 m bounds")
+    }
+    if !check_yaw_quat(r.rotation) {
+        fail fluid_err("rotation must be a normalized yaw quaternion")
+    }
+    let planar = solver == SOLVER_GAS2D || solver == SOLVER_FLIP2D
+    let cells: u64 = 1u64
+    let min_dx: f32 = 3.40282347e+38f32
+    for k in 0u64..3u64 {
+        let n = r.resolution[k].to_u64()
+        let flat = (planar && k == 2u64) || (solver == SOLVER_SHALLOW && k == 1u64)
+        if n == 0u64 || n > MAX_RESOLUTION_AXIS || (flat && n != 1u64) || (!flat && n < 2u64) {
+            fail fluid_err("resolution axis disagrees with solver")
+        }
+        cells = cells * n
+        let dx = r.size[k] / n.to_f32()
+        if !flat && dx < min_dx { min_dx = dx }
+    }
+    if cells > MAX_CELLS {
+        fail fluid_err("resolution exceeds MAX_CELLS")
+    }
+    let particles = r.particles.to_u64()
+    if particles > MAX_PARCELS || (solver >= SOLVER_FLIP2D) != (particles > 0u64) {
+        fail fluid_err("particles must be 1..=MAX_PARCELS for FLIP and 0 otherwise")
+    }
+    if r.iterations < 1u32 || r.iterations > 16u32
+        || r.interval < 1u32 || r.interval > 12u32
+        || r.max_substeps < 1u32 || r.max_substeps > 8u32
+        || !in_range_f32(r.max_speed, 0.001f32, 1000.0f32)
+    {
+        fail fluid_err("iterations, interval, maxSubsteps, or maxSpeed out of range")
+    }
+    let avail = if mode == MODE_VISUAL { 0u32 } else { solver_channels(solver) }
+    if (r.required & (~avail)) != 0u32 {
+        fail fluid_err("required channels exceed solver mask")
+    }
+    let ratio = r.max_speed * r.interval.to_f32() / (60.0f32 * min_dx * 0.8f32)
+    let ratio_u = if ratio <= 0.0f32 { 0u32 } else { ratio.to_u32() }
+    let substeps = max_u32(ratio_u + (if ratio > ratio_u.to_f32() { 1u32 } else { 0u32 }), 1u32)
+    if substeps > r.max_substeps {
+        fail fluid_err("Courant condition requires more substeps than maxSubsteps")
+    }
+    if r.open_faces > 63u32
+        || (planar && (r.open_faces & 48u32) != 0u32)
+        || (solver == SOLVER_SHALLOW && (r.open_faces & 12u32) != 0u32)
+    {
+        fail fluid_err("openFaces opens an invalid or out-of-plane face")
+    }
+    if r.terrain && solver != SOLVER_SHALLOW {
+        fail fluid_err("terrain requires shallow solver")
+    }
+    for k in 0u64..3u64 {
+        if !in_range_f32(r.slope[k], -4.0f32, 4.0f32) || !in_range_f32(r.gravity[k], -30.0f32, 30.0f32) {
+            fail fluid_err("slope or gravity out of valid range")
+        }
+    }
+    if !in_range_f32(r.initial_concentration, 0.0f32, 1.0f32)
+        || !in_range_f32(r.initial_heat, 0.0f32, 1.0f32)
+        || !in_range_f32(r.initial_volume, 0.0f32, 1.0e8f32)
+    {
+        fail fluid_err("initial fill out of valid range")
+    }
+    if r.return_ticks > 0u32
+        && (solver < SOLVER_FLIP2D || r.interval != 1u32 || r.return_ticks > r.particles)
+    {
+        fail fluid_err("returnTicks requires full-rate FLIP with particles >= returnTicks")
+    }
+    let area = r.size[0u64] * r.size[2u64]
+    if r.initial_volume > 0.0f32
+        && (solver < SOLVER_SHALLOW
+            || (solver >= SOLVER_FLIP2D && r.return_ticks == 0u32)
+            || r.initial_volume / area > r.size[1u64])
+    {
+        fail fluid_err("initialVolume requires sufficient shallow or delayed-FLIP capacity")
+    }
+    if r.radiator is .Some(rad) {
+        rad.validate()?
+        if solver >= SOLVER_SHALLOW || mode != MODE_COMBINED {
+            fail fluid_err("radiator requires gas2d or gas3d in combined mode")
+        }
+    }
+    if r.detail is .Some(det) {
+        det.validate()?
+        if det.enabled {
+            if !(solver == SOLVER_GAS3D || solver == SOLVER_SHALLOW || solver == SOLVER_FLIP3D)
+                || mode == MODE_GAMEPLAY
+            {
+                fail fluid_err("detail requires gas3d, shallow, or flip3d in visual or combined mode")
+            }
+            if detail_shares.len() >= MAX_DETAIL_SLOTS {
+                fail fluid_err("at most 64 detailed regions are supported")
+            }
+            detail_shares.push(det.share)
+        }
+    }
+    if r.emitters.len() + r.drains.len() > MAX_SOURCES {
+        fail fluid_err("emitters + drains exceed limit")
+    }
+    if r.colliders.len() > MAX_COLLIDERS {
+        fail fluid_err("colliders exceed limit")
+    }
+    if r.fields.len() + shared_fields.len() > MAX_FIELDS {
+        fail fluid_err("fields + sharedFields exceed limit")
+    }
+    if r.watchers.len() > MAX_SENSORS {
+        fail fluid_err("watchers exceed limit")
+    }
+    for i in 0u64..r.emitters.len() {
+        if r.emitters[i].nozzle is .Some(nz) { nz.validate()? }
+    }
+    for i in 0u64..r.drains.len() {
+        if r.drains[i].nozzle is .Some(nz) { nz.validate()? }
+    }
+}
+
+pub struct FluidsConfig {
+    pub enabled: Option<bool>
+    pub schema: Option<u32>
+    pub name: Option<str>
+    pub detail_bricks: Option<u32>
+    pub detail_particles: Option<u32>
+    pub materials: pe_codec.SortedMap<MaterialOverride>
+    pub regions: Vec<RegionConfig>
+    pub shared_fields: Vec<FieldConfig>
+}
+
+pub fn FluidsConfig.default() -> FluidsConfig {
+    FluidsConfig {
+        enabled: .None
+        schema: .None
+        name: .None
+        detail_bricks: .None
+        detail_particles: .None
+        materials: pe_codec.SortedMap.new<MaterialOverride>()
+        regions: Vec.new<RegionConfig>()
+        shared_fields: Vec.new<FieldConfig>()
+    }
+}
+
+pub fn FluidsConfig.clone_val(c: FluidsConfig) -> FluidsConfig {
+    let mats = pe_codec.SortedMap.new<MaterialOverride>()
+    for i in 0u64..c.materials.len() {
+        if c.materials.key_at(i) is .Some(k) && c.materials.get_cloned(k) is .Some(v) {
+            let _ = mats.insert(k.to_owned(), v)
+        }
+    }
+    let regs = Vec.with_capacity<RegionConfig>(c.regions.len())
+    for i in 0u64..c.regions.len() { regs.push(c.regions[i].clone_val()) }
+    let sf = Vec.with_capacity<FieldConfig>(c.shared_fields.len())
+    for i in 0u64..c.shared_fields.len() { sf.push(c.shared_fields[i].clone_val()) }
+    FluidsConfig {
+        enabled: c.enabled
+        schema: c.schema
+        name: match c.name { .Some(s) => .Some(s.clone()), .None => .None }
+        detail_bricks: c.detail_bricks
+        detail_particles: c.detail_particles
+        materials: move mats
+        regions: move regs
+        shared_fields: move sf
+    }
+}
+
+pub fn FluidsConfig.from_json(v: std.json.Value) -> FluidsConfig fails { FluidsError } {
+    match v {
+        .Null => return FluidsConfig.default()
+        .Bool { value } => {
+            if value { return FluidsConfig.default() }
+            fail fluid_err("fluids plugin is explicitly disabled")
+        }
+        .Object { keys, values } => {
+            let out = FluidsConfig.default()
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if val.is_null() { continue }
+                if k == "enabled" { out.enabled = .Some(parse_bool_val(val, k)?) }
+                else if k == "schema" { out.schema = .Some(parse_u32_val(val, k)?) }
+                else if k == "name" {
+                    let .Some(s) = val.as_str() else { fail fluid_err("name expects string") }
+                    out.name = .Some(s.clone())
+                }
+                else if k == "detailBricks" { out.detail_bricks = .Some(parse_u32_val(val, k)?) }
+                else if k == "detailParticles" { out.detail_particles = .Some(parse_u32_val(val, k)?) }
+                else if k == "materials" {
+                    match val {
+                        .Object { keys: mk, values: mv } => {
+                            let mn = min_u64(mk.len(), mv.len())
+                            for j in 0u64..mn {
+                                let ov = MaterialOverride.from_json(mv[j])?
+                                let _ = out.materials.insert(mk[j].clone(), ov)
+                            }
+                        }
+                        _ => fail fluid_err("materials expects object")
+                    }
+                }
+                else if k == "regions" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() { out.regions.push(RegionConfig.from_json(items[j])?) }
+                        }
+                        _ => fail fluid_err("regions expects array")
+                    }
+                }
+                else if k == "sharedFields" {
+                    match val {
+                        .List { items } => {
+                            for j in 0u64..items.len() { out.shared_fields.push(FieldConfig.from_json(items[j])?) }
+                        }
+                        _ => fail fluid_err("sharedFields expects array")
+                    }
+                }
+                else { fail fluid_err("invalid fluids plugin config: unknown field $k") }
+            }
+            out
+        }
+        _ => fail fluid_err("invalid fluids plugin config")
+    }
+}
+
+pub fn FluidsConfig.from_json_str(text: str) -> FluidsConfig fails { FluidsError } {
+    let val = parse_json_str(text)?
+    FluidsConfig.from_json(val)?
+}
+
+pub fn FluidsConfig.has_detail(c: FluidsConfig) -> bool {
+    for i in 0u64..c.regions.len() {
+        if c.regions[i].detail is .Some(d) {
+            if d.enabled { return true }
+        }
+    }
+    false
+}
+
+pub fn FluidsConfig.resolved_detail_bricks(c: FluidsConfig) -> u32 {
+    let raw = match c.detail_bricks { .Some(b) => b, .None => DEFAULT_DETAIL_BRICKS }
+    for i in 0u64..c.regions.len() {
+        if c.regions[i].detail is .Some(d) {
+            if d.enabled {
+                if d.bricks is .Some(b) { raw = max_u32(raw, b) }
+            }
+        }
+    }
+    normalize_bricks(raw)
+}
+
+pub fn FluidsConfig.resolved_detail_particles(c: FluidsConfig) -> u32 {
+    let raw = match c.detail_particles { .Some(p) => p, .None => DEFAULT_DETAIL_PARTICLES }
+    for i in 0u64..c.regions.len() {
+        if c.regions[i].detail is .Some(d) {
+            if d.enabled {
+                if d.particles is .Some(p) { raw = max_u32(raw, p) }
+            }
+        }
+    }
+    normalize_particles(raw)
+}
+
+pub fn FluidsConfig.validate(c: FluidsConfig) fails { FluidsError } {
+    if c.detail_bricks is .Some(b) {
+        if b < MIN_DETAIL_BRICKS || b > MAX_DETAIL_BRICKS {
+            fail fluid_err("fluids.detailBricks out of valid range")
+        }
+    }
+    if c.detail_particles is .Some(p) {
+        if p < MIN_DETAIL_PARTICLES || p > MAX_DETAIL_PARTICLES {
+            fail fluid_err("fluids.detailParticles out of valid range")
+        }
+    }
+    if c.materials.len() > MAX_CUSTOM_MATERIALS {
+        fail fluid_err("fluids.materials exceeds maximum count")
+    }
+    let library = stock_materials()
+    for i in 0u64..c.materials.len() {
+        if c.materials.key_at(i) is .Some(name) && c.materials.val_at_view(i) is .Some(ov) {
+            if !pe_plugin.valid_id(name) {
+                fail fluid_err("invalid fluids material name $name")
+            }
+            let entry = library.get_cloned(name) ?? MaterialProps.default()
+            entry.apply_override(ov)
+            entry.validate()?
+            let _ = library.insert(name.to_owned(), entry)
+        }
+    }
+    if c.regions.len() > MAX_REGIONS {
+        fail fluid_err("fluids exceeds MAX_REGIONS")
+    }
+    if c.shared_fields.len() > MAX_FIELDS {
+        fail fluid_err("fluids.sharedFields exceeds MAX_FIELDS")
+    }
+    let seen_handles = Vec.new<u32>()
+    let detail_shares = Vec.new<u32>()
+    for i in 0u64..c.regions.len() {
+        let h = c.regions[i].id.to_handle()?
+        for j in 0u64..seen_handles.len() {
+            if seen_handles[j] == h {
+                fail fluid_err("fluids.regions duplicates region handle $h")
+            }
+        }
+        seen_handles.push(h)
+        c.regions[i].validate(library, c.shared_fields.view_of(), mut detail_shares)?
+    }
+}
+
+// ============================================================================
+// Entity Components (1:1 port of `fluids.{Domain,Emitter,Collider,Field,Watcher}`)
+// ============================================================================
+
+pub struct FluidDomainComponent {
+    pub region_id: u32
+    pub solver: u32
+    pub mode: u32
+    pub material: str
+    pub size: [f32; 3]
+    pub resolution: [u32; 3]
+    pub particles: u32
+    pub iterations: u32
+    pub interval: u32
+    pub max_substeps: u32
+    pub max_speed: f32
+    pub open_faces: u32
+    pub terrain: bool
+    pub slope: [f32; 3]
+    pub initial_volume: f32
+    pub return_ticks: u32
+    pub initial_concentration: f32
+    pub initial_heat: f32
+    pub gravity: [f32; 3]
+    pub seed: u32
+    pub response: Option<MaterialOverride>
+    pub radiator: Option<RadiatorConfig>
+    pub detail: Option<DetailConfig>
+}
+
+pub fn FluidDomainComponent.default() -> FluidDomainComponent {
+    FluidDomainComponent {
+        region_id: 0u32
+        solver: SOLVER_SHALLOW
+        mode: MODE_COMBINED
+        material: "water"
+        size: [4.0f32, 2.0f32, 5.0f32]
+        resolution: [8u32, 1u32, 10u32]
+        particles: 0u32
+        iterations: 3u32
+        interval: 1u32
+        max_substeps: 1u32
+        max_speed: 8.0f32
+        open_faces: 0u32
+        terrain: false
+        slope: ZERO
+        initial_volume: 0.0f32
+        return_ticks: 0u32
+        initial_concentration: 0.0f32
+        initial_heat: 0.0f32
+        gravity: [0.0f32, -9.81f32, 0.0f32]
+        seed: 0u32
+        response: .None
+        radiator: .None
+        detail: .None
+    }
+}
+
+pub fn FluidDomainComponent.to_region_config(
+    c: FluidDomainComponent,
+    entity_id: str,
+    center: [f32; 3],
+    rotation: [f32; 4],
+) -> RegionConfig {
+    let id = if c.region_id != 0u32 { IdSpec.Num { num: c.region_id } } else { IdSpec.Name { name: entity_id.clone() } }
+    let rc = RegionConfig.default()
+    rc.id = move id
+    rc.solver = SolverSpec.Code { code: c.solver }
+    rc.mode = ModeSpec.Code { code: c.mode }
+    rc.material = IdSpec.Name { name: c.material.clone() }
+    rc.size = c.size
+    rc.resolution = c.resolution
+    rc.center = center
+    rc.rotation = rotation
+    rc.particles = c.particles
+    rc.iterations = c.iterations
+    rc.interval = c.interval
+    rc.max_substeps = c.max_substeps
+    rc.max_speed = c.max_speed
+    rc.seed = c.seed
+    rc.open_faces = c.open_faces
+    rc.terrain = c.terrain
+    rc.slope = c.slope
+    rc.initial_volume = c.initial_volume
+    rc.return_ticks = c.return_ticks
+    rc.initial_concentration = c.initial_concentration
+    rc.initial_heat = c.initial_heat
+    rc.gravity = c.gravity
+    rc.response = c.response
+    rc.radiator = c.radiator
+    rc.detail = c.detail
+    rc
+}
+
+pub fn FluidDomainComponent.validate(c: FluidDomainComponent) fails { FluidsError } {
+    let lib = stock_materials()
+    let cfg = c.to_region_config("domain", ZERO, IDENTITY_Q)
+    let shares = Vec.new<u32>()
+    let empty_sf = Vec.new<FieldConfig>()
+    cfg.validate(lib, empty_sf.view_of(), mut shares)?
+}
+
+pub struct FluidEmitterComponent {
+    pub region_id: u32
+    pub id: u32
+    pub drain: bool
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub flow_m3s: f32
+    pub heat: f32
+    pub concentration: f32
+    pub start: u32
+    pub end: u32
+    pub ramp_ticks: u32
+    pub pulse_ticks: u32
+    pub duty: f32
+    pub seed: u32
+    pub supply: u32
+    pub nozzle: Option<NozzleConfig>
+}
+
+pub fn FluidEmitterComponent.default() -> FluidEmitterComponent {
+    FluidEmitterComponent {
+        region_id: 1u32
+        id: 0u32
+        drain: false
+        shape: 1u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+        flow_m3s: 0.0f32
+        heat: 0.0f32
+        concentration: 1.0f32
+        start: 0u32
+        end: 0u32
+        ramp_ticks: 0u32
+        pulse_ticks: 0u32
+        duty: 1.0f32
+        seed: 0u32
+        supply: 0u32
+        nozzle: .None
+    }
+}
+
+pub fn FluidEmitterComponent.validate(c: FluidEmitterComponent) fails { FluidsError } {
+    if c.region_id < 1u32 || c.region_id > 16_777_215u32
+        || c.id > 16_777_215u32
+        || c.shape < 1u32 || c.shape > 4u32
+        || !valid_point(c.center)
+        || !valid_extents(c.half)
+        || !check_unit_quat(c.rotation)
+        || !valid_velocity(c.velocity)
+        || !in_range_f32(c.flow_m3s, 0.0f32, 10_000.0f32)
+        || !in_range_f32(c.heat, 0.0f32, 1.0f32)
+        || !in_range_f32(c.concentration, 0.0f32, 1.0f32)
+        || !in_range_f32(c.duty, 0.0f32, 1.0f32)
+        || c.supply > 1u32
+        || (c.end != 0u32 && c.end < c.start)
+    {
+        fail fluid_err("fluids.Emitter parameter out of valid range")
+    }
+    if c.nozzle is .Some(n) { n.validate()? }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FluidColliderComponent {
+    pub region_id: u32
+    pub id: u32
+    pub shape: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+}
+
+pub fn FluidColliderComponent.default() -> FluidColliderComponent {
+    FluidColliderComponent {
+        region_id: 1u32
+        id: 0u32
+        shape: 1u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        velocity: ZERO
+    }
+}
+
+pub fn FluidColliderComponent.validate(c: FluidColliderComponent) fails { FluidsError } {
+    if c.region_id < 1u32 || c.region_id > 16_777_215u32
+        || c.id > 16_777_215u32
+        || c.shape < 1u32 || c.shape > 3u32
+        || !valid_point(c.center)
+        || !valid_extents(c.half)
+        || !check_unit_quat(c.rotation)
+        || !valid_velocity(c.velocity)
+    {
+        fail fluid_err("fluids.Collider parameter out of valid range")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FluidFieldComponent {
+    pub region_id: u32
+    pub id: u32
+    pub kind: u32
+    pub operation: u32
+    pub priority: u32
+    pub start: u32
+    pub end: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub axis: [f32; 3]
+    pub vector: [f32; 3]
+    pub strength: f32
+    pub falloff: f32
+}
+
+pub fn FluidFieldComponent.default() -> FluidFieldComponent {
+    FluidFieldComponent {
+        region_id: 1u32
+        id: 0u32
+        kind: 1u32
+        operation: 1u32
+        priority: 0u32
+        start: 0u32
+        end: 0u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        axis: [0.0f32, 1.0f32, 0.0f32]
+        vector: ZERO
+        strength: 0.0f32
+        falloff: 1.0f32
+    }
+}
+
+pub fn FluidFieldComponent.validate(c: FluidFieldComponent) fails { FluidsError } {
+    let axis_len2 = v_dot(c.axis, c.axis)
+    if c.region_id < 1u32 || c.region_id > 16_777_215u32
+        || c.id > 16_777_215u32
+        || c.kind < 1u32 || c.kind > 9u32
+        || c.operation < 1u32 || c.operation > 2u32
+        || c.priority > 65_535u32
+        || (c.end != 0u32 && c.end < c.start)
+        || !valid_point(c.center)
+        || !valid_extents(c.half)
+        || !in_range_f32(c.axis[0u64], -1.0f32, 1.0f32)
+        || !in_range_f32(c.axis[1u64], -1.0f32, 1.0f32)
+        || !in_range_f32(c.axis[2u64], -1.0f32, 1.0f32)
+        || axis_len2 < 1.0e-8f32
+        || !valid_velocity(c.vector)
+        || !in_range_f32(c.strength, -120.0f32, 120.0f32)
+        || !in_range_f32(c.falloff, 0.0f32, 12.0f32)
+    {
+        fail fluid_err("fluids.Field parameter out of valid range")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FluidWatcherComponent {
+    pub region_id: u32
+    pub id: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub rotation: [f32; 4]
+    pub enter: f32
+    pub exit: f32
+}
+
+pub fn FluidWatcherComponent.default() -> FluidWatcherComponent {
+    FluidWatcherComponent {
+        region_id: 1u32
+        id: 0u32
+        center: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        rotation: IDENTITY_Q
+        enter: 0.6f32
+        exit: 0.4f32
+    }
+}
+
+pub fn FluidWatcherComponent.validate(c: FluidWatcherComponent) fails { FluidsError } {
+    if c.region_id < 1u32 || c.region_id > 16_777_215u32
+        || c.id > 16_777_215u32
+        || !valid_point(c.center)
+        || !valid_extents(c.half)
+        || !check_unit_quat(c.rotation)
+        || !in_range_f32(c.enter, 0.0f32, 1.0f32)
+        || !in_range_f32(c.exit, 0.0f32, 1.0f32)
+        || c.enter <= c.exit
+    {
+        fail fluid_err("fluids.Watcher parameter out of valid range (enter must exceed exit)")
+    }
+}
+
+// ============================================================================
+// Portable TerrainView & FluidsProjectView (decoupled from `world` crate)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct TerrainBrush {
+    pub center: [f32; 2]
+    pub radius: f32
+    pub core: f32
+    pub add: f32
+    pub level: Option<f32>
+}
+
+pub struct TerrainView {
+    pub has_ground_flag: bool
+    pub elevation: f32
+    pub brushes: Vec<TerrainBrush>
+}
+
+pub fn TerrainView.void_dry() -> TerrainView {
+    TerrainView { has_ground_flag: false, elevation: 0.0f32, brushes: Vec.new<TerrainBrush>() }
+}
+
+pub fn TerrainView.flat(elevation: f32) -> TerrainView {
+    TerrainView { has_ground_flag: true, elevation, brushes: Vec.new<TerrainBrush>() }
+}
+
+pub fn TerrainView.clone_val(t: TerrainView) -> TerrainView {
+    let bs = Vec.with_capacity<TerrainBrush>(t.brushes.len())
+    for i in 0u64..t.brushes.len() { bs.push(t.brushes[i]) }
+    TerrainView { has_ground_flag: t.has_ground_flag, elevation: t.elevation, brushes: move bs }
+}
+
+@deterministic @inline
+pub fn TerrainView.has_ground(t: TerrainView) -> bool { t.has_ground_flag }
+
+@deterministic @inline
+priv fn smoothstep_f32(a: f32, b: f32, x: f32) -> f32 {
+    let denom = b - a
+    let u = if denom <= 1.0e-6f32 {
+        if x >= b { 1.0f32 } else { 0.0f32 }
+    } else {
+        sat((x - a) / denom)
+    }
+    u * u * (3.0f32 - 2.0f32 * u)
+}
+
+@deterministic
+pub fn TerrainView.height(t: TerrainView, x: f32, z: f32) -> f32 {
+    let y = t.elevation
+    for i in 0u64..t.brushes.len() {
+        let b = t.brushes[i]
+        let dx = x - b.center[0u64]
+        let dz = z - b.center[1u64]
+        let d2 = dx * dx + dz * dz
+        if d2 >= b.radius * b.radius { continue }
+        let k = 1.0f32 - smoothstep_f32(b.core * b.radius, b.radius, sqrt_f32(d2))
+        let base = match b.level { .Some(lv) => lv, .None => y }
+        y = y + (base + b.add - y) * k
+    }
+    clamp_f32(y, -10_000.0f32, 10_000.0f32)
+}
+
+@deterministic @inline
+pub fn TerrainView.hole(_t: TerrainView, _x: f32, _z: f32) -> bool { false }
+
+@deterministic @inline
+pub fn TerrainView.under(_t: TerrainView, _p: [f32; 3], _sink: f32) -> bool { false }
+
+@deterministic
+pub fn TerrainView.position_on_ground(t: TerrainView, pos: [f32; 3]) -> [f32; 3] {
+    if !t.has_ground() { return pos }
+    [pos[0u64], pos[1u64] + t.height(pos[0u64], pos[2u64]), pos[2u64]]
+}
+
+pub struct FluidEntityView {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub body_shape_kind: u32 // 0=none, 1=box, 2=sphere
+    pub body_dims: [f32; 3]
+    pub domain: Option<FluidDomainComponent>
+    pub emitter: Option<FluidEmitterComponent>
+    pub collider: Option<FluidColliderComponent>
+    pub field: Option<FluidFieldComponent>
+    pub watcher: Option<FluidWatcherComponent>
+}
+
+pub fn FluidEntityView.new(id: str) -> FluidEntityView {
+    FluidEntityView {
+        id: id.clone()
+        translation: ZERO
+        rotation: IDENTITY_Q
+        body_shape_kind: 0u32
+        body_dims: ZERO
+        domain: .None
+        emitter: .None
+        collider: .None
+        field: .None
+        watcher: .None
+    }
+}
+
+pub struct FluidsProjectView {
+    pub plugin_config_raw: Option<str>
+    pub terrain: TerrainView
+    pub entities: Vec<FluidEntityView>
+}
+
+pub fn FluidsProjectView.default() -> FluidsProjectView {
+    FluidsProjectView {
+        plugin_config_raw: .None
+        terrain: TerrainView.void_dry()
+        entities: Vec.new<FluidEntityView>()
+    }
+}
+
+pub fn FluidsProjectView.has_entity(p: FluidsProjectView, id: str) -> bool {
+    for i in 0u64..p.entities.len() {
+        if p.entities[i].id == id { return true }
+    }
+    false
+}
+
+/// Returns `true` if `project` configures `fluids` or attaches any `fluids.*` entity component.
+pub fn project_uses_fluids(project: FluidsProjectView) -> bool {
+    if project.plugin_config_raw is .Some(raw) {
+        let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => jnull() }
+        match parsed {
+            .Bool { value } => { if value { return true } }
+            .Object { .. } => {
+                if jget(parsed, "enabled") is .Some(ev) {
+                    if ev.as_bool() == .Some(false) {
+                        // explicitly disabled
+                    } else {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+            .Null => return true
+            _ => return true
+        }
+    }
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        if e.domain is .Some(_) || e.emitter is .Some(_) || e.collider is .Some(_)
+            || e.field is .Some(_) || e.watcher is .Some(_)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Collect structured validation issues for project validation (`SimPlugin` / `AuthorPlugin`).
+pub fn validate_project_issues(project: FluidsProjectView) -> Vec<ValidationIssue> {
+    let issues = Vec.new<ValidationIssue>()
+    let cfg_regions: u64 = 0u64
+    if project.plugin_config_raw is .Some(raw) {
+        let parsed = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => {
+                issues.push(ValidationIssue {
+                    rule: "fluids.config"
+                    path: "game.pluginConfigs.fluids"
+                    message: "invalid JSON in fluids plugin config"
+                })
+                return issues
+            }
+        }
+        let is_false = parsed.as_bool() == .Some(false)
+        if !is_false {
+            match try FluidsConfig.from_json(parsed) {
+                .Ok(cfg) => {
+                    cfg_regions = cfg.regions.len()
+                    if (try cfg.validate()) is .Err(e) {
+                        issues.push(ValidationIssue {
+                            rule: "fluids.config"
+                            path: "game.pluginConfigs.fluids"
+                            message: e.message.clone()
+                        })
+                    }
+                    for ri in 0u64..cfg.regions.len() {
+                        let r = cfg.regions[ri]
+                        for si in 0u64..r.emitters.len() {
+                            if r.emitters[si].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].emitters[$si].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                        for si in 0u64..r.drains.len() {
+                            if r.drains[si].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].drains[$si].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                        for ci in 0u64..r.colliders.len() {
+                            if r.colliders[ci].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].colliders[$ci].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                        for wi in 0u64..r.watchers.len() {
+                            if r.watchers[wi].target is .Some(t) {
+                                if !project.has_entity(t) {
+                                    issues.push(ValidationIssue {
+                                        rule: "fluids.target"
+                                        path: "game.pluginConfigs.fluids.regions[$ri].watchers[$wi].target"
+                                        message: "unknown target entity $t"
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    issues.push(ValidationIssue {
+                        rule: "fluids.config"
+                        path: "game.pluginConfigs.fluids"
+                        message: e.message.clone()
+                    })
+                }
+            }
+        }
+    }
+
+    let domain_entities: u64 = 0u64
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        let eid = e.id
+        if e.domain is .Some(c) {
+            domain_entities += 1u64
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.domain"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Domain"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.emitter is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.emitter"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Emitter"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.collider is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.collider"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Collider"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.field is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.field"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Field"
+                    message: err.message.clone()
+                })
+            }
+        }
+        if e.watcher is .Some(c) {
+            if (try c.validate()) is .Err(err) {
+                issues.push(ValidationIssue {
+                    rule: "fluids.watcher"
+                    path: "scene.entities.$eid.components.PluginData.fluids.Watcher"
+                    message: err.message.clone()
+                })
+            }
+        }
+    }
+    if cfg_regions + domain_entities > MAX_REGIONS {
+        issues.push(ValidationIssue {
+            rule: "fluids.capacity"
+            path: "scene.entities"
+            message: "fluids exceeds MAX_REGIONS combined config + entity regions"
+        })
+    }
+    issues
+}

@@ -1,0 +1,326 @@
+/// Deterministic SDK runtime (`world.sdk`) matching `crates/world/src/sdk/*` in 100% pure Venom:
+/// - Generational entity handles (`ActorRef { world_id, id, generation }`)
+/// - Prefab definitions & bounded object pools (`staged` slots)
+/// - Behavior bindings (`onSpawn`, `onTick`, `onTrigger`, `onBatch`, `onMessage`, `onTimer`, `onDestroy`)
+/// - Deterministic timer queue, message bus, direct typed `WorldView` construction, and canonical
+///   JSON snapshot serialization.
+namespace world
+
+pub struct ActorRef {
+    pub world_id: str
+    pub id: str
+    pub generation: u32
+}
+
+pub fn ActorRef.clone_ref(r: ActorRef) -> ActorRef {
+    ActorRef { world_id: r.world_id.clone(), id: r.id.clone(), generation: r.generation }
+}
+
+pub struct BehaviorBinding {
+    pub name: str
+    pub module: str
+    pub params_json: str
+    pub state_json: str
+    pub initial_state_json: str
+}
+
+pub fn BehaviorBinding.clone_binding(b: BehaviorBinding) -> BehaviorBinding {
+    BehaviorBinding {
+        name: b.name.clone()
+        module: b.module.clone()
+        params_json: b.params_json.clone()
+        state_json: b.state_json.clone()
+        initial_state_json: b.initial_state_json.clone()
+    }
+}
+
+pub struct SdkActor {
+    pub id: str
+    pub pool: Option<str>
+    pub active: bool
+    pub generation: u32
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub visible: bool
+    pub components: pe_codec.SortedMap<str>
+    pub bindings: Vec<BehaviorBinding>
+}
+
+pub fn SdkActor.clone_actor(a: SdkActor) -> SdkActor {
+    let comps = pe_codec.SortedMap.new<str>()
+    for i in 0u64..a.components.len() {
+        let k = match a.components.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let v = match a.components.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => "" }
+        let _ = comps.insert(move k, move v)
+    }
+    let binds = Vec.with_capacity<BehaviorBinding>(a.bindings.len())
+    for i in 0u64..a.bindings.len() {
+        binds.push(a.bindings[i].clone_binding())
+    }
+    SdkActor {
+        id: a.id.clone()
+        pool: match a.pool { .Some(s) => .Some(s.clone()), .None => .None }
+        active: a.active
+        generation: a.generation
+        translation: a.translation
+        rotation: a.rotation
+        scale: a.scale
+        visible: a.visible
+        components: move comps
+        bindings: move binds
+    }
+}
+
+pub struct SdkTimer {
+    pub owner_actor: str // "" for "world"
+    pub owner_binding: str
+    pub key: str
+    pub due_tick: u32
+    pub interval: u32
+    pub data_json: str
+}
+
+pub fn SdkTimer.clone_timer(t: SdkTimer) -> SdkTimer {
+    SdkTimer {
+        owner_actor: t.owner_actor.clone()
+        owner_binding: t.owner_binding.clone()
+        key: t.key.clone()
+        due_tick: t.due_tick
+        interval: t.interval
+        data_json: t.data_json.clone()
+    }
+}
+
+pub struct SdkMessage {
+    pub from_actor: str
+    pub from_gen: u32
+    pub to_actor: str // "" for "world"
+    pub to_binding: str
+    pub name: str
+    pub data_json: str
+}
+
+pub fn SdkMessage.clone_msg(m: SdkMessage) -> SdkMessage {
+    SdkMessage {
+        from_actor: m.from_actor.clone()
+        from_gen: m.from_gen
+        to_actor: m.to_actor.clone()
+        to_binding: m.to_binding.clone()
+        name: m.name.clone()
+        data_json: m.data_json.clone()
+    }
+}
+
+pub struct BehaviorDef {
+    pub name: str
+    pub batch: bool
+}
+
+pub struct SdkStore {
+    pub world_id: str
+    pub actors: Vec<SdkActor>
+    pub timers: Vec<SdkTimer>
+    pub inbox: Vec<SdkMessage>
+    pub behaviors: Vec<BehaviorDef>
+}
+
+pub fn SdkStore.new(world_id: str) -> SdkStore {
+    SdkStore {
+        world_id: world_id.clone()
+        actors: Vec.new<SdkActor>()
+        timers: Vec.new<SdkTimer>()
+        inbox: Vec.new<SdkMessage>()
+        behaviors: Vec.new<BehaviorDef>()
+    }
+}
+
+pub fn SdkStore.clone_store(s: SdkStore) -> SdkStore {
+    let actors = Vec.with_capacity<SdkActor>(s.actors.len())
+    for i in 0u64..s.actors.len() { actors.push(s.actors[i].clone_actor()) }
+    let timers = Vec.with_capacity<SdkTimer>(s.timers.len())
+    for i in 0u64..s.timers.len() { timers.push(s.timers[i].clone_timer()) }
+    let inbox = Vec.with_capacity<SdkMessage>(s.inbox.len())
+    for i in 0u64..s.inbox.len() { inbox.push(s.inbox[i].clone_msg()) }
+    let behaviors = Vec.with_capacity<BehaviorDef>(s.behaviors.len())
+    for i in 0u64..s.behaviors.len() {
+        behaviors.push(BehaviorDef { name: s.behaviors[i].name.clone(), batch: s.behaviors[i].batch })
+    }
+    SdkStore {
+        world_id: s.world_id.clone()
+        actors: move actors
+        timers: move timers
+        inbox: move inbox
+        behaviors: move behaviors
+    }
+}
+
+pub fn SdkStore.find_actor(s: SdkStore, id: str) -> Option<u64> {
+    for i in 0u64..s.actors.len() {
+        if s.actors[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SdkStore.actor_views(s: SdkStore) -> Vec<ActorView> {
+    let out = Vec.with_capacity<ActorView>(s.actors.len())
+    for i in 0u64..s.actors.len() {
+        let a = s.actors[i]
+        if a.active {
+            out.push(ActorView {
+                id: a.id.clone()
+                translation: a.translation
+                rotation: a.rotation
+                scale: a.scale
+                visible: a.visible
+                generation: a.generation
+                active: a.active
+            })
+        }
+    }
+    out
+}
+
+pub fn SdkStore.free_pool_slots(s: SdkStore) -> Vec<FreePoolSlot> {
+    let out = Vec.new<FreePoolSlot>()
+    for i in 0u64..s.actors.len() {
+        let a = s.actors[i]
+        if a.active { continue }
+        if a.pool is .Some(pname) {
+            out.push(FreePoolSlot {
+                pool: pname.clone()
+                slot: ActorRef {
+                    world_id: s.world_id.clone()
+                    id: a.id.clone()
+                    generation: a.generation + 1u32
+                }
+            })
+        }
+    }
+    out
+}
+
+pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor) {
+    s.actors.push(move actor)
+}
+
+pub fn SdkStore.register_behavior(mut s: SdkStore, name: str, batch: bool) {
+    s.behaviors.push(BehaviorDef { name: name.clone(), batch: batch })
+}
+
+pub fn SdkStore.schedule_timer(mut s: SdkStore, owner_actor: str, owner_binding: str, key: str, due_tick: u32, interval: u32, data_json: str) {
+    for i in 0u64..s.timers.len() {
+        if s.timers[i].owner_actor == owner_actor && s.timers[i].owner_binding == owner_binding && s.timers[i].key == key {
+            s.timers[i].due_tick = due_tick
+            s.timers[i].interval = interval
+            s.timers[i].data_json = data_json.clone()
+            return
+        }
+    }
+    s.timers.push(SdkTimer {
+        owner_actor: owner_actor.clone()
+        owner_binding: owner_binding.clone()
+        key: key.clone()
+        due_tick: due_tick
+        interval: interval
+        data_json: data_json.clone()
+    })
+}
+
+pub fn SdkStore.cancel_timer(mut s: SdkStore, owner_actor: str, owner_binding: str, key: str) -> bool {
+    let kept = Vec.with_capacity<SdkTimer>(s.timers.len())
+    let cancelled = false
+    for i in 0u64..s.timers.len() {
+        if s.timers[i].owner_actor == owner_actor && s.timers[i].owner_binding == owner_binding && s.timers[i].key == key {
+            cancelled = true
+        } else {
+            kept.push(s.timers[i].clone_timer())
+        }
+    }
+    s.timers = move kept
+    cancelled
+}
+
+pub fn SdkStore.clear_timers_for(mut s: SdkStore, actor_id: str) {
+    let kept = Vec.with_capacity<SdkTimer>(s.timers.len())
+    for i in 0u64..s.timers.len() {
+        if s.timers[i].owner_actor != actor_id {
+            kept.push(s.timers[i].clone_timer())
+        }
+    }
+    s.timers = move kept
+}
+
+pub fn SdkStore.append_snapshot_json(s: SdkStore, mut jb: JsonBuf) {
+    jb.push_raw("{\"world\":")
+    jb.push_str(s.world_id)
+    jb.push_raw(",\"actors\":[")
+    for i in 0u64..s.actors.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let a = s.actors[i]
+        jb.push_raw("{\"id\":")
+        jb.push_str(a.id)
+        jb.push_raw(",\"active\":")
+        jb.push_bool(a.active)
+        jb.push_raw(",\"generation\":")
+        jb.push_u64(a.generation.to_u64())
+        jb.push_raw(",\"translation\":")
+        jb.push_f32_3(a.translation)
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(a.rotation)
+        jb.push_raw(",\"visible\":")
+        jb.push_bool(a.visible)
+        jb.push_raw(",\"components\":{")
+        for ci in 0u64..a.components.len() {
+            if ci > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(a.components.key_at(ci) ?? "")
+            jb.push_byte(58u8)
+            jb.push_raw(a.components.val_at_view(ci) ?? "null")
+        }
+        jb.push_raw("},\"bindings\":[")
+        for bi in 0u64..a.bindings.len() {
+            if bi > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("{\"name\":")
+            jb.push_str(a.bindings[bi].name)
+            jb.push_raw(",\"state\":")
+            jb.push_raw(a.bindings[bi].state_json)
+            jb.push_byte(125u8)
+        }
+        jb.push_raw("]}")
+    }
+    jb.push_raw("],\"timers\":[")
+    for i in 0u64..s.timers.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let t = s.timers[i]
+        jb.push_raw("{\"actor\":")
+        jb.push_str(t.owner_actor)
+        jb.push_raw(",\"binding\":")
+        jb.push_str(t.owner_binding)
+        jb.push_raw(",\"key\":")
+        jb.push_str(t.key)
+        jb.push_raw(",\"due\":")
+        jb.push_u64(t.due_tick.to_u64())
+        jb.push_raw(",\"interval\":")
+        jb.push_u64(t.interval.to_u64())
+        jb.push_raw(",\"data\":")
+        jb.push_raw(t.data_json)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("],\"inbox\":[")
+    for i in 0u64..s.inbox.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let m = s.inbox[i]
+        jb.push_raw("{\"from\":")
+        jb.push_str(m.from_actor)
+        jb.push_raw(",\"to\":")
+        jb.push_str(m.to_actor)
+        jb.push_raw(",\"binding\":")
+        jb.push_str(m.to_binding)
+        jb.push_raw(",\"name\":")
+        jb.push_str(m.name)
+        jb.push_raw(",\"data\":")
+        jb.push_raw(m.data_json)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+}

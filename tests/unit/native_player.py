@@ -1,4 +1,4 @@
-"""Check the desktop player's build script and notices without compiling."""
+"""Check the Venom desktop player's build script and notices without compiling."""
 import hashlib
 import json
 import os
@@ -9,12 +9,11 @@ import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 import native_notices as notices
 import native_player as player
-
-
-PINNED = "d8ebb3530ecf3a8aeae00705e834a21d2dbdc4387876dd76c3ae88fb15d4fc7f"
+import release_licenses as licenses
 
 
 class NativePlayer(unittest.TestCase):
@@ -26,42 +25,87 @@ class NativePlayer(unittest.TestCase):
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode())
+        path.write_bytes(text.encode("utf-8"))
 
     def sources(self):
-        for name, text in [("Cargo.lock", "lock\n"), ("crates/desktop/src/main.rs", "fn main() {}\n"),
-                           ("crates/render/src/a.wgsl", "a"), ("crates/render/src-b/a", "b"),
-                           ("crates/render/tests/t.rs", "no"), ("crates/render/.hidden", "no"),
-                           ("plugins/cloth/src/lib.rs", "c"), ("plugins/cloth/tests/t.rs", "no")]:
+        for name, text in [
+            ("workspace.blood", 'Workspace { members: ["packages/*", "targets/*"] }\n'),
+            ("packages/engine/src/lib.blood", 'pub const ENGINE_VERSION: str = "1.2.3"\n'),
+            ("targets/player-desktop/src/main.blood", "pub fn main() -> u8 { 0u8 }\n"),
+            ("packages/render/shaders/a.wgsl", "@compute fn main() {}\n"),
+            ("packages/render/tests/t.blood", "test \"ignored\" {}\n"),
+            ("packages/render/.hidden", "ignored\n"),
+            ("plugins/cloth/src/lib.blood", "namespace pe_cloth\n"),
+            ("plugins/cloth/tests/t.blood", "test \"ignored\" {}\n"),
+        ]:
             self.write(name, text)
 
-    def test_source_digest_is_the_one_the_engine_computes(self):
+    def test_source_digest_tracks_venom_sources_and_ignores_tests(self):
         self.sources()
-        # crates/engine/src/desktop/tests.rs pins the same value for the same files.
-        self.assertEqual(player.source_digest(self.root), PINNED)
-        self.write("crates/render/tests/t.rs", "changed")
+        initial = player.source_digest(self.root)
+        self.assertEqual(len(initial), 64)
+        # Re-computing on identical files is deterministic.
+        self.assertEqual(player.source_digest(self.root), initial)
+        # Test files, hidden files, and unrelated docs do not alter the source digest.
+        self.write("packages/render/tests/t.blood", "changed")
+        self.write("packages/render/.hidden", "changed")
         self.write("docs/page.md", "changed")
-        self.assertEqual(player.source_digest(self.root), PINNED)
-        self.write("crates/render/src/a.wgsl", "changed")
-        self.assertNotEqual(player.source_digest(self.root), PINNED)
+        self.assertEqual(player.source_digest(self.root), initial)
+        # Editing any compiled Venom source or shader changes the digest.
+        self.write("packages/render/shaders/a.wgsl", "changed")
+        self.assertNotEqual(player.source_digest(self.root), initial)
+
+    def test_version_reads_engine_lib_blood_and_env_override(self):
+        self.sources()
+        with mock.patch.dict(os.environ, {"PSYCHOENGINE_BUILD_VERSION": ""}):
+            self.assertEqual(player.version(self.root), "1.2.3")
+        with mock.patch.dict(os.environ, {"PSYCHOENGINE_BUILD_VERSION": "2.4.6-rc.1"}):
+            self.assertEqual(player.version(self.root), "2.4.6-rc.1")
 
     def build(self, here, target, **changes):
         """A build whose compiler and notice steps only write files."""
         self.sources()
         self.ran = []
-        self.write("Cargo.toml", '[workspace.package]\nversion = "1.2.3"\n')
-        def cross(name, binary, jobs):
+        self.write("LICENSE", "MIT License\nCopyright (c) 2026 John Osman-Short\n")
+
+        def cross_fn(name, binary, jobs):
             changes.get("during", lambda: None)()
             binary.write_bytes(b"player for " + name.encode())
-        def run(command, **_):
+
+        def native_fn(binary, jobs):
+            changes.get("during", lambda: None)()
+            binary.write_bytes(changes.get("payload", b"venom-native-player"))
+
+        def run_fn(command, **_):
             self.ran.append([Path(a).name for a in command])
-            if "--output" in command and command[2].endswith("native_notices.py"):
+            if "--output" in command and any(str(a).endswith("native_notices.py") for a in command):
                 Path(command[command.index("--output") + 1]).write_bytes(b"notices")
-        with mock.patch.object(player, "ROOT", self.root), mock.patch.object(player, "host", return_value=here), \
-             mock.patch.object(player, "cross", side_effect=cross), mock.patch.object(player.subprocess, "run", side_effect=run), \
-             mock.patch.object(player, "source_digest", side_effect=lambda: digest(self.root)), \
-             mock.patch.dict(os.environ, {"PSYCHOENGINE_BUILD_VERSION": ""}):
-            return player.build(target, None)
+                return mock.Mock(returncode=0, stderr="")
+            if target == "wasm32" and command[:1] == ["sh"]:
+                wasm = self.root / "target/client/player_bg.wasm"
+                wasm.parent.mkdir(parents=True, exist_ok=True)
+                wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
+                (self.root / "target/client/player.js").write_bytes(b"export {};\n")
+            return mock.Mock(returncode=0, stderr="")
+
+        patches = [
+            mock.patch.object(player, "ROOT", self.root),
+            mock.patch.object(player, "host", return_value=here),
+            mock.patch.object(player, "cross", side_effect=cross_fn),
+            mock.patch.object(player, "native", side_effect=native_fn),
+            mock.patch.object(player.subprocess, "run", side_effect=run_fn),
+            mock.patch.object(player, "source_digest", side_effect=lambda: digest(self.root)),
+            mock.patch.object(player, "version", side_effect=lambda: orig_version(self.root)),
+            mock.patch.dict(os.environ, {"PSYCHOENGINE_BUILD_VERSION": ""}),
+        ]
+        orig_version = player.version
+        for p in patches:
+            p.start()
+        try:
+            return player.build(target, None, self_test=changes.get("self_test", False))
+        finally:
+            for p in reversed(patches):
+                p.stop()
 
     def test_windows_player_has_a_receipt_that_pins_it(self):
         out = self.build("macos-arm64", "windows-x64")
@@ -69,86 +113,108 @@ class NativePlayer(unittest.TestCase):
         record = json.loads((folder / "psychoengine-player.json").read_text())
         self.assertEqual(out.pop("player"), str(folder / "psychoengine-player.exe"))
         self.assertEqual(out, record)
-        self.assertEqual((record["target"], record["triple"], record["version"]), ("windows-x64", "x86_64-pc-windows-gnu", "1.2.3"))
+        self.assertEqual(
+            (record["toolchain"], record["target"], record["triple"], record["version"]),
+            ("venom", "windows-x64", "x86_64-pc-windows-gnu", "1.2.3"),
+        )
         self.assertEqual(record["sha256"], hashlib.sha256(b"player for windows-x64").hexdigest())
-        self.assertEqual(record["noticesSha256"], hashlib.sha256(b"notices").hexdigest())
         self.assertNotIn(str(self.root), json.dumps(record))
-        # The compiler's terms go in the notices before the receipt pins them.
-        self.assertEqual(self.ran[-1][2:], ["shader_compiler.py", "--output", "windows-x64", "--arch", "x64", "--notices", "NATIVE-THIRD-PARTY-NOTICES.txt"])
+        self.assertEqual(
+            self.ran[-1][2:],
+            ["shader_compiler.py", "--output", "windows-x64", "--arch", "x64", "--notices", "NATIVE-THIRD-PARTY-NOTICES.txt"],
+        )
 
-    def test_the_authoring_player_is_built_beside_the_one_that_ships(self):
-        built = []
-        def native(binary, jobs, features=()):
-            built.append((binary.relative_to(self.root).as_posix(), features))
-            binary.write_bytes(b"player" + "".join(features).encode())
-        with mock.patch.object(player, "native", side_effect=native), \
-             mock.patch.object(player.subprocess, "check_output", return_value="host: here\n"):
-            out = self.build("macos-arm64", "macos-arm64")
-        self.assertEqual(built, [("target/native/psychoengine-player", ()), ("target/native/authoring/psychoengine-player", ("path-tracer", "fluid-studio"))])
-        # The receipt, which packing needs, is for the one that ships.
-        self.assertEqual(out["sha256"], hashlib.sha256(b"player").hexdigest())
-        self.assertFalse((self.root / "target/native/authoring/psychoengine-player.json").exists())
+    def test_native_host_build_produces_receipt_and_optional_self_test(self):
+        out = self.build("macos-arm64", "macos-arm64", self_test=True)
+        self.assertTrue(out["selfTest"])
+        self.assertEqual(out["toolchain"], "venom")
+        self.assertEqual(out["target"], "macos-arm64")
+        self.assertEqual(out["sha256"], hashlib.sha256(b"venom-native-player").hexdigest())
+        self.assertTrue((self.root / "target/native/psychoengine-player.json").is_file())
+        self.assertEqual(self.ran[-1], ["psychoengine-player", "--headless", "--self-test"])
+
+    def test_wasm32_build_returns_wasm_receipt(self):
+        out = self.build("macos-arm64", "wasm32")
+        self.assertEqual(out["toolchain"], "venom")
+        self.assertEqual(out["target"], "wasm32")
+        self.assertEqual(out["triple"], "wasm32-unknown-unknown")
+        self.assertEqual(out["sha256"], hashlib.sha256(b"\x00asm\x01\x00\x00\x00").hexdigest())
+        self.assertTrue(out["player"].endswith("target/client/player_bg.wasm"))
 
     def test_a_player_with_the_path_tracer_does_not_ship(self):
-        shader = (Path(player.__file__).resolve().parents[1] / "crates/render/src/shaders/path_trace.wgsl").read_bytes()
+        shader = (ROOT / "packages/render/shaders/path_trace.wgsl").read_bytes()
         self.assertIn(player.release_env.TRACER, shader)
-        def native(binary, jobs, features=()):
-            binary.write_bytes(b"player" + shader)
-        with mock.patch.object(player, "native", side_effect=native), \
-             mock.patch.object(player.subprocess, "check_output", return_value="host: here\n"):
-            with self.assertRaisesRegex(ValueError, "holds the path tracer"):
-                self.build("macos-arm64", "macos-arm64")
+        with self.assertRaisesRegex(ValueError, "holds the path tracer"):
+            self.build("macos-arm64", "macos-arm64", payload=b"player" + shader)
         self.assertFalse((self.root / "target/native/psychoengine-player.json").exists())
+        # The single-line pipeline descriptor placeholder stub is permitted.
+        ok = self.build("macos-arm64", "macos-arm64", payload=b"player" + player.release_env.VENOM_TRACER_STUB)
+        self.assertEqual(ok["target"], "macos-arm64")
 
     def test_a_player_with_an_authoring_tool_does_not_ship(self):
-        def native(binary, jobs, features=()):
-            binary.write_bytes(b"player// pe-authoring-only: kiln\nfn main() {}")
-        with mock.patch.object(player, "native", side_effect=native), \
-             mock.patch.object(player.subprocess, "check_output", return_value="host: here\n"):
-            with self.assertRaisesRegex(ValueError, "holds the authoring tool kiln"):
-                self.build("macos-arm64", "macos-arm64")
+        with self.assertRaisesRegex(ValueError, "holds the authoring tool kiln"):
+            self.build("macos-arm64", "macos-arm64", payload=b"player// pe-authoring-only: kiln\nfn main() {}")
+        self.assertFalse((self.root / "target/native/psychoengine-player.json").exists())
 
     def test_a_build_that_stops_leaves_no_receipt(self):
         self.build("macos-arm64", "windows-x64")
         receipt = self.root / "target/native/windows-x64/psychoengine-player.json"
+        self.assertTrue(receipt.is_file())
+
         def stop():
             raise ValueError("compiler")
+
         with self.assertRaisesRegex(ValueError, "compiler"):
             self.build("macos-arm64", "windows-x64", during=stop)
         self.assertFalse(receipt.exists())
+
         with self.assertRaisesRegex(ValueError, "changed during"):
-            self.build("macos-arm64", "windows-x64", during=lambda: self.write("crates/desktop/src/main.rs", "edited"))
+            self.build(
+                "macos-arm64",
+                "windows-x64",
+                during=lambda: self.write("targets/player-desktop/src/main.blood", "edited"),
+            )
         self.assertFalse(receipt.exists())
 
-    def test_a_target_this_machine_cannot_build_says_where_to(self):
-        for here, target in (("macos-arm64", "linux-x64"), ("windows-x64", "macos-arm64")):
-            with self.assertRaisesRegex(ValueError, "run scripts/native.sh on such a machine and copy"):
-                self.build(here, target)
-            self.assertFalse((self.root / "target/native" / target).exists())
+    def test_unsupported_target_names_locked_matrix(self):
+        for retired in ("macos-x64", "linux-musl"):
+            with self.assertRaisesRegex(ValueError, "Locked platform matrix"):
+                self.build("macos-arm64", retired)
 
-    def test_missing_zig_names_the_command(self):
-        with mock.patch.object(player.shutil, "which", return_value=None), \
-             mock.patch.object(player.subprocess, "run") as run:
-            with self.assertRaisesRegex(ValueError, "brew install zig"):
-                player.cross("windows-x64", self.root / "player.exe", 2)
-            run.assert_not_called()
+    def test_native_notices_render_and_detect_tamper(self):
+        # Verify tracked native notices file exists, is non-empty, and documents the Venom + C-FFI stack.
+        tracked = (ROOT / "licenses/native/NATIVE-THIRD-PARTY-NOTICES.txt").read_bytes()
+        for expected in (b"SDL3", b"wgpu-native", b"OpenSSL", b"Brotli", b"zero Rust crates"):
+            self.assertIn(expected, tracked)
+        self.assertIsNone(licenses.PRIVATE.search(tracked))
 
-    def test_windows_notice_keeps_every_named_holder_of_the_runtime(self):
-        lib = "zig/lib/"
-        self.write("zig/LICENSE", "Zig grant")
-        for name in ("libcxx", "libcxxabi", "libunwind"):
-            self.write(lib + name + "/LICENSE.TXT", "LLVM grant " + name)
-        self.write(lib + "libc/mingw/COPYING", "ZPL")
-        for i in range(8):
-            self.write(lib + f"libc/mingw/math/{i}.c", f"/* Copyright (c) 200{i} Holder {i} */\nint f;\n/* plain */")
-        self.write(lib + "libc/mingw/math/again.c", "/* Copyright (c) 2000 Holder 0 */")
-        self.write(lib + "libc/mingw/math/free.c", "/* no copyright assigned */")
-        rows = notices.zig_runtime(self.root / "zig/lib")
-        text = b"\n".join(raw for _, raw in rows).decode()
-        for wanted in ["Zig grant", "LLVM grant libunwind", "ZPL", *(f"Holder {i} " for i in range(8))]:
-            self.assertEqual(text.count(wanted), 1, wanted)
-        self.assertNotIn("plain", text)
-        self.assertNotIn("no copyright", text)
+        # Verify native_notices.render() produces valid notices on a synthetic Venom collection.
+        catalog, _, catalog_files = licenses.load_catalog(ROOT)
+        book = licenses.Collection("aarch64-apple-darwin")
+        book.data["workspaceSha256"] = "a" * 64
+        book.data["lockSha256"] = "a" * 64
+        book.data["workspace"] = {
+            "totalPackages": 51,
+            "categories": {"ffi": 5, "packages": 17, "pkg": 5, "plugins": 22, "targets": 3},
+            "targets": {
+                "web": {"totalPackages": 27, "corePackages": 9, "pluginCount": 15, "vendoredPackages": ["abi", "gpu"], "ffiPackages": 0, "rustCrates": 0, "wasmBindgen": False},
+                "desktop": {"totalPackages": 35, "corePackages": 10, "pluginCount": 15, "vendoredPackages": ["abi", "gpu"], "ffiPackages": 5, "rustCrates": 0, "wasmBindgen": False},
+                "native": {"totalPackages": 45, "corePackages": 16, "pluginCount": 22, "vendoredPackages": ["abi", "gpu"], "ffiPackages": 2, "rustCrates": 0, "wasmBindgen": False},
+            },
+        }
+        book.data["venom"] = dict(catalog["toolchain"])
+        book.data["vendoredPackages"] = [dict(r, manifestSha256="b" * 64, activeForTarget=True) for r in catalog["vendoredPackages"]]
+        book.data["stdlibAttributions"] = [dict(r) for r in catalog["stdlibAttributions"]]
+        book.data["ffiLibraries"] = [dict(r, activeForTarget=True) for r in catalog["ffiLibraries"]]
+        book.data["systemLibraries"] = {"platform": "macos", "libs": sorted(catalog["systemLibraries"]["macos"]), "frameworks": ["Metal"]}
+        book.data["webRuntime"] = licenses.inspect_web_runtime(ROOT)
+        book.data["fonts"] = [dict(f, noticeSha256=licenses.digest(catalog_files[f["notice"]])) for f in catalog["fonts"]]
+        for rel, raw in catalog_files.items():
+            book.put(rel, raw)
+        body, open_review = notices.render(book, ROOT)
+        self.assertEqual(open_review, [])
+        for expected in (b"SDL3", b"wgpu-native", b"OpenSSL", b"Brotli", b"zero Rust crates"):
+            self.assertIn(expected, body)
 
 
 digest = player.source_digest

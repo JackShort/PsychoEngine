@@ -1,0 +1,1676 @@
+/// Core rigid-body physics data structures, `Physics` world container, and exact canonical
+/// JSON serialization (`snapshot_json`, `fingerprint`, `digest_u64`) matching Rust
+/// `crates/world/src/physics.rs` (`serde_json::to_vec(&w)`) byte-for-byte.
+namespace world
+
+pub const GROUND_ID: str = "@terrain"
+pub const MAX_BODIES: u64 = 8192u64
+pub const MAX_CONTACTS: u64 = 2147483647u64
+pub const MAX_JOINTS: u64 = 2147483647u64
+pub const MAX_SPEED: f32 = 10000.0f32
+pub const MAX_SPIN: f32 = 1000.0f32
+pub const MAX_POSITION: f32 = 100000.0f32
+/// A body that falls or flies this far stops there. That leaves room for a
+/// child or a camera beside it before their own limit at `MAX_POSITION` (`eb89a7473`).
+pub const EDGE: f32 = MAX_POSITION - 1000.0f32
+pub const MAX_FORCE: f32 = 1.0e8f32
+
+/// Whether a body has come so far that it goes no farther (`crates/world/src/physics.rs::at_edge`).
+@deterministic
+pub fn physics_at_edge(translation: [f32; 3]) -> bool {
+    std.f32.abs(translation[0u64]) >= EDGE
+        || std.f32.abs(translation[1u64]) >= EDGE
+        || std.f32.abs(translation[2u64]) >= EDGE
+}
+pub const DEFAULT_CONTACT_HERTZ: f32 = 50.0f32
+pub const DEFAULT_CONTACT_DAMPING_RATIO: f32 = 10.0f32
+pub const DEFAULT_CONTACT_SPEED: f32 = 3.0f32
+pub const DEFAULT_SPECULATIVE_DISTANCE: f32 = 0.02f32
+
+@derive(Copy, Eq, Show)
+pub enum BodyKind {
+    Static
+    Dynamic
+    Kinematic
+}
+
+pub enum Shape {
+    Sphere { radius: f32 }
+    Box { half_extents: [f32; 3] }
+    Capsule { radius: f32, half_height: f32 }
+    Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+}
+
+pub fn Shape.clone_shape(s: Shape) -> Shape {
+    match s {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Mesh { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() { ts.push(triangles[i]) }
+            .Mesh { vertices: move vs, triangles: move ts }
+        }
+    }
+}
+
+pub struct Body {
+    pub kind: BodyKind
+    pub shape: Shape
+    pub enabled: bool
+    pub sensor: bool
+    pub layer: u32
+    pub mask: u32
+    pub group: u32
+    pub terrain: bool
+    pub mass: f32
+    pub inertia: Option<[f32; 3]>
+    pub inertia_orientation: Option<[f32; 4]>
+    pub center_of_mass: [f32; 3]
+    pub friction: f32
+    pub restitution: f32
+    pub gravity_scale: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub lock_rotation: bool
+    pub ccd: bool
+    pub can_sleep: bool
+    pub buoyancy: f32
+    pub surface: Option<str>
+    pub frame: Option<str>
+}
+
+pub fn Body.default() -> Body {
+    Body {
+        kind: .Dynamic
+        shape: .Sphere { radius: 0.5f32 }
+        enabled: true
+        sensor: false
+        layer: 1u32
+        mask: 0xffffffffu32
+        group: 0u32
+        terrain: true
+        mass: 1.0f32
+        inertia: .None
+        inertia_orientation: .None
+        center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+        friction: 0.6f32
+        restitution: 0.0f32
+        gravity_scale: 1.0f32
+        linear_damping: 0.0f32
+        angular_damping: 0.0f32
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        lock_rotation: false
+        ccd: false
+        can_sleep: true
+        buoyancy: 0.0f32
+        surface: .None
+        frame: .None
+    }
+}
+
+pub fn Body.clone_body(b: Body) -> Body {
+    Body {
+        kind: b.kind
+        shape: b.shape.clone_shape()
+        enabled: b.enabled
+        sensor: b.sensor
+        layer: b.layer
+        mask: b.mask
+        group: b.group
+        terrain: b.terrain
+        mass: b.mass
+        inertia: b.inertia
+        inertia_orientation: b.inertia_orientation
+        center_of_mass: b.center_of_mass
+        friction: b.friction
+        restitution: b.restitution
+        gravity_scale: b.gravity_scale
+        linear_damping: b.linear_damping
+        angular_damping: b.angular_damping
+        velocity: b.velocity
+        angular_velocity: b.angular_velocity
+        lock_rotation: b.lock_rotation
+        ccd: b.ccd
+        can_sleep: b.can_sleep
+        buoyancy: b.buoyancy
+        surface: match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        frame: match b.frame { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub fn Body.canonicalize(mut b: Body) {
+    b.center_of_mass = zero3(b.center_of_mass)
+    b.velocity = zero3(b.velocity)
+    b.angular_velocity = zero3(b.angular_velocity)
+    b.friction = zero_f32(b.friction)
+    b.restitution = zero_f32(b.restitution)
+    b.gravity_scale = zero_f32(b.gravity_scale)
+    b.linear_damping = zero_f32(b.linear_damping)
+    b.angular_damping = zero_f32(b.angular_damping)
+    b.buoyancy = zero_f32(b.buoyancy)
+    match b.shape {
+        .Capsule { radius, half_height } => {
+            b.shape = .Capsule { radius, half_height: zero_f32(half_height) }
+        }
+        .Mesh { vertices, triangles } => {
+            let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0u64..vertices.len() {
+                vs.push(zero3(vertices[i]))
+            }
+            let ts = Vec.with_capacity<[u16; 3]>(triangles.len())
+            for i in 0u64..triangles.len() {
+                ts.push(triangles[i])
+            }
+            b.shape = .Mesh { vertices: move vs, triangles: move ts }
+        }
+        _ => {}
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spring {
+    pub stiffness: f32
+    pub damping: f32
+    pub rest: f32
+    pub max_force: f32
+}
+
+pub fn Spring.default() -> Spring {
+    Spring { stiffness: 0.0f32, damping: 0.0f32, rest: 0.0f32, max_force: 0.0f32 }
+}
+
+@derive(Copy, Eq)
+pub enum JointKind {
+    Ball
+    Distance { distance: f32, spring: Option<Spring> }
+    Rope { length: f32 }
+    Hinge {
+        axis_a: [f32; 3]
+        axis_b: [f32; 3]
+        motor_speed: f32
+        max_torque: f32
+        limits: Option<[f32; 2]>
+        spring: Option<Spring>
+    }
+    Fixed { rotation: [f32; 4] }
+    Slider {
+        axis_b: [f32; 3]
+        rotation: [f32; 4]
+        limits: Option<[f32; 2]>
+        motor_speed: f32
+        max_force: f32
+        spring: Option<Spring>
+    }
+    ConeTwist {
+        axis_a: [f32; 3]
+        axis_b: [f32; 3]
+        swing: f32
+        twist: Option<[f32; 2]>
+        spring: Option<Spring>
+        target: Option<[f32; 4]>
+    }
+}
+
+pub struct Joint {
+    pub id: Option<str>
+    pub a: str
+    pub b: str
+    pub anchor_a: [f32; 3]
+    pub anchor_b: [f32; 3]
+    pub kind: JointKind
+    pub contacts: bool
+    pub enabled: bool
+    pub break_force: Option<f32>
+    pub break_torque: Option<f32>
+}
+
+pub fn Joint.default(a: str, b: str) -> Joint {
+    Joint {
+        id: .None
+        a: a.clone()
+        b: b.clone()
+        anchor_a: [0.0f32, 0.0f32, 0.0f32]
+        anchor_b: [0.0f32, 0.0f32, 0.0f32]
+        kind: .Ball
+        contacts: false
+        enabled: true
+        break_force: .None
+        break_torque: .None
+    }
+}
+
+pub fn Joint.clone_joint(j: Joint) -> Joint {
+    Joint {
+        id: match j.id { .Some(s) => .Some(s.clone()), .None => .None }
+        a: j.a.clone()
+        b: j.b.clone()
+        anchor_a: j.anchor_a
+        anchor_b: j.anchor_b
+        kind: j.kind
+        contacts: j.contacts
+        enabled: j.enabled
+        break_force: j.break_force
+        break_torque: j.break_torque
+    }
+}
+
+pub fn canonicalize_spring(s: Option<Spring>) -> Option<Spring> {
+    match s {
+        .Some(sp) => .Some(Spring {
+            stiffness: zero_f32(sp.stiffness)
+            damping: zero_f32(sp.damping)
+            rest: zero_f32(sp.rest)
+            max_force: zero_f32(sp.max_force)
+        })
+        .None => .None
+    }
+}
+
+pub fn Joint.canonicalize(mut j: Joint) {
+    j.anchor_a = zero3(j.anchor_a)
+    j.anchor_b = zero3(j.anchor_b)
+    if j.break_force is .Some(v) { j.break_force = .Some(zero_f32(v)) }
+    if j.break_torque is .Some(v) { j.break_torque = .Some(zero_f32(v)) }
+    match j.kind {
+        .Ball => {}
+        .Distance { distance, spring } => {
+            j.kind = .Distance { distance: zero_f32(distance), spring: canonicalize_spring(spring) }
+        }
+        .Rope { length } => {
+            j.kind = .Rope { length: zero_f32(length) }
+        }
+        .Hinge { axis_a, axis_b, motor_speed, max_torque, limits, spring } => {
+            j.kind = .Hinge {
+                axis_a: zero3(axis_a)
+                axis_b: zero3(axis_b)
+                motor_speed: zero_f32(motor_speed)
+                max_torque: zero_f32(max_torque)
+                limits: match limits { .Some(r) => .Some(zero2(r)), .None => .None }
+                spring: canonicalize_spring(spring)
+            }
+        }
+        .Fixed { rotation } => {
+            j.kind = .Fixed { rotation: zero4(rotation) }
+        }
+        .Slider { axis_b, rotation, limits, motor_speed, max_force, spring } => {
+            j.kind = .Slider {
+                axis_b: zero3(axis_b)
+                rotation: zero4(rotation)
+                limits: match limits { .Some(r) => .Some(zero2(r)), .None => .None }
+                motor_speed: zero_f32(motor_speed)
+                max_force: zero_f32(max_force)
+                spring: canonicalize_spring(spring)
+            }
+        }
+        .ConeTwist { axis_a, axis_b, swing, twist, spring, target } => {
+            j.kind = .ConeTwist {
+                axis_a: zero3(axis_a)
+                axis_b: zero3(axis_b)
+                swing: zero_f32(swing)
+                twist: match twist { .Some(r) => .Some(zero2(r)), .None => .None }
+                spring: canonicalize_spring(spring)
+                target: match target { .Some(q) => .Some(zero4(q)), .None => .None }
+            }
+        }
+    }
+}
+
+pub struct PhysicsConfig {
+    pub gravity: [f32; 3]
+    pub substeps: u8
+    pub iterations: u8
+    pub terrain_layer: u32
+    pub terrain_friction: f32
+    pub terrain_restitution: f32
+    pub terrain_surface: Option<str>
+    pub contact_hertz: f32
+    pub contact_damping_ratio: f32
+    pub contact_speed: f32
+    pub speculative_distance: f32
+    pub joints: Vec<Joint>
+}
+
+pub fn PhysicsConfig.default() -> PhysicsConfig {
+    PhysicsConfig {
+        gravity: [0.0f32, -9.81f32, 0.0f32]
+        substeps: 4u8
+        iterations: 4u8
+        terrain_layer: 1u32
+        terrain_friction: 0.7f32
+        terrain_restitution: 0.0f32
+        terrain_surface: .None
+        contact_hertz: DEFAULT_CONTACT_HERTZ
+        contact_damping_ratio: DEFAULT_CONTACT_DAMPING_RATIO
+        contact_speed: DEFAULT_CONTACT_SPEED
+        speculative_distance: DEFAULT_SPECULATIVE_DISTANCE
+        joints: Vec.new<Joint>()
+    }
+}
+
+pub fn PhysicsConfig.canonicalize(mut c: PhysicsConfig) {
+    c.gravity = zero3(c.gravity)
+    c.terrain_friction = zero_f32(c.terrain_friction)
+    c.terrain_restitution = zero_f32(c.terrain_restitution)
+    c.contact_hertz = zero_f32(c.contact_hertz)
+    c.contact_damping_ratio = zero_f32(c.contact_damping_ratio)
+    c.contact_speed = zero_f32(c.contact_speed)
+    c.speculative_distance = zero_f32(c.speculative_distance)
+    for i in 0u64..c.joints.len() {
+        c.joints[i].canonicalize()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CharacterMove {
+    pub displacement: [f32; 3]
+    pub step_height: f32
+    pub snap_distance: f32
+    pub max_slope_degrees: f32
+    pub carry: bool
+    pub carry_rotation: bool
+    pub local_space: bool
+    pub max_slides: u8
+}
+
+pub fn CharacterMove.default() -> CharacterMove {
+    CharacterMove {
+        displacement: [0.0f32, 0.0f32, 0.0f32]
+        step_height: 0.3f32
+        snap_distance: 0.08f32
+        max_slope_degrees: 50.0f32
+        carry: true
+        carry_rotation: false
+        local_space: false
+        max_slides: 5u8
+    }
+}
+
+pub struct Hit {
+    pub id: str
+    pub sensor: bool
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance: f32
+    pub fraction: f32
+    pub penetration: f32
+    pub surface: Option<str>
+    pub triangle: Option<u32>
+    pub part: Option<u16>
+}
+
+pub fn Hit.clone_hit(h: Hit) -> Hit {
+    Hit {
+        id: h.id.clone()
+        sensor: h.sensor
+        point: h.point
+        normal: h.normal
+        distance: h.distance
+        fraction: h.fraction
+        penetration: h.penetration
+        surface: match h.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        triangle: h.triangle
+        part: h.part
+    }
+}
+
+pub struct Movement {
+    pub translation: [f32; 3]
+    pub rotation: Option<[f32; 4]>
+    pub displacement: [f32; 3]
+    pub grounded: bool
+    pub support: Option<str>
+    pub normal: [f32; 3]
+    pub stepped: bool
+    pub blocked: bool
+    pub hits: Vec<Hit>
+}
+
+pub fn Movement.clone_movement(m: Movement) -> Movement {
+    let hs = Vec.with_capacity<Hit>(m.hits.len())
+    for i in 0u64..m.hits.len() { hs.push(m.hits[i].clone_hit()) }
+    Movement {
+        translation: m.translation
+        rotation: m.rotation
+        displacement: m.displacement
+        grounded: m.grounded
+        support: match m.support { .Some(s) => .Some(s.clone()), .None => .None }
+        normal: m.normal
+        stepped: m.stepped
+        blocked: m.blocked
+        hits: move hs
+    }
+}
+
+pub struct Pose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub enabled: bool
+    pub sleeping: bool
+    pub grounded: bool
+    pub support: Option<str>
+    pub frame: Option<str>
+    pub movement: Option<Movement>
+}
+
+pub fn Pose.clone_pose(p: Pose) -> Pose {
+    Pose {
+        translation: p.translation
+        rotation: p.rotation
+        velocity: p.velocity
+        angular_velocity: p.angular_velocity
+        enabled: p.enabled
+        sleeping: p.sleeping
+        grounded: p.grounded
+        support: match p.support { .Some(s) => .Some(s.clone()), .None => .None }
+        frame: match p.frame { .Some(s) => .Some(s.clone()), .None => .None }
+        movement: match p.movement { .Some(m) => .Some(m.clone_movement()), .None => .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContactPhase {
+    Begin
+    Stay
+    End
+}
+
+pub struct ContactEvent {
+    pub a: str
+    pub b: str
+    pub phase: ContactPhase
+    pub sensor: bool
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub penetration: f32
+    pub impulse: f32
+    pub tangent_impulse: f32
+    pub closing_speed: f32
+    pub tangent_speed: f32
+    pub part_a: Option<u16>
+    pub part_b: Option<u16>
+    pub surface_a: Option<str>
+    pub surface_b: Option<str>
+}
+
+pub fn ContactEvent.clone_event(e: ContactEvent) -> ContactEvent {
+    ContactEvent {
+        a: e.a.clone()
+        b: e.b.clone()
+        phase: e.phase
+        sensor: e.sensor
+        point: e.point
+        normal: e.normal
+        penetration: e.penetration
+        impulse: e.impulse
+        tangent_impulse: e.tangent_impulse
+        closing_speed: e.closing_speed
+        tangent_speed: e.tangent_speed
+        part_a: e.part_a
+        part_b: e.part_b
+        surface_a: match e.surface_a { .Some(s) => .Some(s.clone()), .None => .None }
+        surface_b: match e.surface_b { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+}
+
+pub struct JointBreakEvent {
+    pub id: Option<str>
+    pub index: u64
+    pub a: str
+    pub b: str
+    pub force: f32
+    pub torque: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CachedPoint {
+    pub local_a: [f32; 3]
+    pub local_b: [f32; 3]
+    pub feature: u64
+    pub normal_impulse: f32
+    pub tangent_impulse: [f32; 3]
+}
+
+@deterministic
+pub fn CachedPoint.world_a(pt: CachedPoint, origin: pe_math.DVec3, q: pe_math.DQuat) -> pe_math.DVec3 {
+    origin.add(q.mul_vec3(vec3_d(pt.local_a)))
+}
+
+@deterministic
+pub fn CachedPoint.world_b(pt: CachedPoint, origin: pe_math.DVec3, q: pe_math.DQuat) -> pe_math.DVec3 {
+    origin.add(q.mul_vec3(vec3_d(pt.local_b)))
+}
+
+pub struct CachedManifold {
+    pub a: str
+    pub b: str
+    pub normal: [f32; 3]
+    pub points: Vec<CachedPoint>
+}
+
+pub fn CachedManifold.clone_manifold(m: CachedManifold) -> CachedManifold {
+    let pts = Vec.with_capacity<CachedPoint>(m.points.len())
+    for i in 0u64..m.points.len() { pts.push(m.points[i]) }
+    CachedManifold { a: m.a.clone(), b: m.b.clone(), normal: m.normal, points: move pts }
+}
+
+pub enum BodyAction {
+    Velocity { v: [f32; 3] }
+    AngularVelocity { w: [f32; 3] }
+    Impulse { v: [f32; 3] }
+    AngularImpulse { w: [f32; 3] }
+    Force { v: [f32; 3] }
+    Torque { w: [f32; 3] }
+    Teleport { translation: [f32; 3], rotation: [f32; 4] }
+    KinematicTarget { translation: [f32; 3], rotation: [f32; 4] }
+    MoveAndSlide { request: CharacterMove }
+    Frame { frame: Option<str> }
+    Enabled { enabled: bool }
+    Wake
+}
+
+pub struct BodyEntry {
+    pub id: str
+    pub body: Body
+    pub moments: pe_math.DVec3
+    pub mesh_tree: Option<MeshTree>
+    pub pose: Pose
+    pub force: [f32; 3]
+    pub torque: [f32; 3]
+    pub quiet: u16
+    pub target: Option<([f32; 3], [f32; 4])>
+    pub controller: Option<CharacterMove>
+    pub frame_motion: Option<([f32; 3], [f32; 3])>
+    pub lift: Option<f32>
+}
+
+pub struct Physics {
+    pub config: PhysicsConfig
+    pub water_tick: Option<u32>
+    /// Bodies kept in strict lexicographical UTF-8 byte order by `id` (matching Rust `BTreeMap`).
+    pub entries: Vec<BodyEntry>
+    pub events: Vec<ContactEvent>
+    pub broken_joints: Vec<JointBreakEvent>
+    pub joint_impulses: Vec<[f32; 6]>
+    pub contact_impulses: Vec<CachedManifold>
+    pub callbacks_consumed: bool
+    pub body_limit: Option<u64>
+    pub pair_limit: Option<u64>
+}
+
+pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
+    config.canonicalize()
+    .Ok(Physics {
+        config: move config
+        water_tick: .None
+        entries: Vec.new<BodyEntry>()
+        events: Vec.new<ContactEvent>()
+        broken_joints: Vec.new<JointBreakEvent>()
+        joint_impulses: Vec.new<[f32; 6]>()
+        contact_impulses: Vec.new<CachedManifold>()
+        callbacks_consumed: false
+        body_limit: .None
+        pair_limit: .None
+    })
+}
+
+pub fn Physics.default() -> Physics {
+    Physics {
+        config: PhysicsConfig.default()
+        water_tick: .None
+        entries: Vec.new<BodyEntry>()
+        events: Vec.new<ContactEvent>()
+        broken_joints: Vec.new<JointBreakEvent>()
+        joint_impulses: Vec.new<[f32; 6]>()
+        contact_impulses: Vec.new<CachedManifold>()
+        callbacks_consumed: false
+        body_limit: .None
+        pair_limit: .None
+    }
+}
+
+pub fn Physics.len(w: Physics) -> u64 { w.entries.len() }
+pub fn Physics.is_empty(w: Physics) -> bool { w.entries.is_empty() }
+
+/// Set the limit on overlapping pairs in one tick (`crates/world/src/physics.rs::limit_pairs`).
+pub fn Physics.limit_pairs(mut w: Physics, pairs: Option<u64>) {
+    w.pair_limit = pairs
+}
+
+/// Most pairs of overlapping bodies allowed in one tick (`crates/world/src/physics.rs::most_pairs`).
+pub fn Physics.most_pairs(w: Physics) -> u64 {
+    match w.pair_limit {
+        .Some(p) => p
+        .None => {
+            let by_bodies = w.entries.len() * 64u64
+            if by_bodies > DEFAULT_WORLD_PAIRS { by_bodies } else { DEFAULT_WORLD_PAIRS }
+        }
+    }
+}
+
+/// Lookup a body's current pose by ID.
+pub fn Physics.pose(w: Physics, id: str) -> Option<Pose> {
+    let (found, idx) = w.find_body(id)
+    if found { .Some(w.entries[idx].pose.clone_pose()) } else { .None }
+}
+
+/// Lookup a body's static definition by ID.
+pub fn Physics.body(w: Physics, id: str) -> Option<Body> {
+    let (found, idx) = w.find_body(id)
+    if found { .Some(w.entries[idx].body.clone_body()) } else { .None }
+}
+
+/// Transfers a live body's motion into a freshly staged physics world during live scene reload
+/// (`crates/world/src/physics.rs::inherit_motion`, `8aa169cd5`).
+pub fn Physics.inherit_motion(
+    mut w: Physics,
+    id: str,
+    old: Pose,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    stop: bool,
+) -> Result<(), str> {
+    if !bounded3(translation, MAX_POSITION) {
+        return .Err("Physics position outside position bounds or not a number")
+    }
+    if !valid_rotation(rotation) {
+        return .Err("invalid physics rotation")
+    }
+    let (found, idx) = w.find_body(id)
+    if !found {
+        return .Err("missing destination body ${id}")
+    }
+    w.entries[idx].pose.translation = zero3(translation)
+    w.entries[idx].pose.rotation = unit_quat(rotation)
+    w.entries[idx].pose.enabled = old.enabled
+    if stop {
+        w.entries[idx].pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+        w.entries[idx].pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+    } else {
+        w.entries[idx].pose.velocity = old.velocity
+        w.entries[idx].pose.angular_velocity = old.angular_velocity
+    }
+    .Ok(())
+}
+
+/// Returns IDs of all non-static bodies stopped at the world edge (`>= 99 km`), in canonical order.
+pub fn Physics.bodies_at_edge(w: Physics) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        if !(e.body.kind is .Static) && physics_at_edge(e.pose.translation) {
+            out.push(e.id.clone())
+        }
+    }
+    out
+}
+
+/// Returns `(total, active, sleeping, static_count)` matching `crates/world/src/physics.rs::body_counts`.
+pub fn Physics.body_counts(w: Physics) -> (u64, u64, u64, u64) {
+    let active: u64 = 0u64
+    let sleeping: u64 = 0u64
+    let stat: u64 = 0u64
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        match e.body.kind {
+            .Static => { stat += 1u64 }
+            _ => {
+                if !e.pose.enabled || e.pose.sleeping {
+                    sleeping += 1u64
+                } else {
+                    active += 1u64
+                }
+            }
+        }
+    }
+    (w.entries.len(), active, sleeping, stat)
+}
+
+/// Binary search `entries` by `id` (lexicographical UTF-8 byte order).
+pub fn Physics.find_body(w: Physics, id: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = w.entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(w.entries[mid].id, id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, lo)
+}
+
+pub fn Physics.insert(
+    mut w: Physics,
+    id: str,
+    body_in: Body,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) -> Result<(), str> {
+    if !valid_id(id) {
+        return .Err("invalid body ID")
+    }
+    if !bounded3(translation, MAX_POSITION) {
+        return .Err("Physics position outside position bounds or not a number")
+    }
+    if !valid_rotation(rotation) {
+        return .Err("invalid physics rotation")
+    }
+    if !bounded3(body_in.velocity, MAX_SPEED) || !bounded3(body_in.angular_velocity, MAX_SPIN) {
+        return .Err("Physics velocity or spin outside bounds")
+    }
+    let (found, idx) = w.find_body(id)
+    if found {
+        return .Err("duplicate body ID")
+    }
+    let body = body_in.clone_body()
+    body.canonicalize()
+    let moments = compute_inertia(body)
+    let tree: Option<MeshTree> = match body.shape {
+        .Mesh { vertices, triangles } => .Some(MeshTree.build(vertices.view_of(), triangles.view_of()))
+        _ => .None
+    }
+    let pose = Pose {
+        translation: zero3(translation)
+        rotation: unit_quat(rotation)
+        velocity: zero3(body.velocity)
+        angular_velocity: zero3(body.angular_velocity)
+        enabled: body.enabled
+        sleeping: false
+        grounded: false
+        support: .None
+        frame: match body.frame { .Some(f) => .Some(f.clone()), .None => .None }
+        movement: .None
+    }
+    let entry = BodyEntry {
+        id: id.clone()
+        body: move body
+        moments: moments
+        mesh_tree: move tree
+        pose: move pose
+        force: [0.0f32, 0.0f32, 0.0f32]
+        torque: [0.0f32, 0.0f32, 0.0f32]
+        quiet: 0u16
+        target: .None
+        controller: .None
+        frame_motion: .None
+        lift: .None
+    }
+    let n = w.entries.len()
+    w.entries.push(move entry)
+    let j = n
+    while j > idx {
+        w.entries.swap(j - 1u64, j)
+        j -= 1u64
+    }
+    .Ok(())
+}
+
+pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> {
+    joint.canonicalize()
+    let a_id = joint.a.clone()
+    let b_id = joint.b.clone()
+    w.config.joints.push(move joint)
+    if !w.joint_impulses.is_empty() {
+        w.joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    let (fa, ia) = w.find_body(a_id)
+    if fa {
+        w.entries[ia].quiet = 0u16
+        w.entries[ia].lift = .None
+        w.entries[ia].pose.sleeping = false
+    }
+    let (fb, ib) = w.find_body(b_id)
+    if fb {
+        w.entries[ib].quiet = 0u16
+        w.entries[ib].lift = .None
+        w.entries[ib].pose.sleeping = false
+    }
+    .Ok(w.config.joints.len() - 1u64)
+}
+
+pub fn Physics.set_joint_break(mut w: Physics, index: u64, break_force: Option<f32>, break_torque: Option<f32>) -> Result<(), str> {
+    if index >= w.config.joints.len() {
+        return .Err("unknown joint index")
+    }
+    w.config.joints[index].break_force = match break_force { .Some(v) => .Some(zero_f32(v)), .None => .None }
+    w.config.joints[index].break_torque = match break_torque { .Some(v) => .Some(zero_f32(v)), .None => .None }
+    let a_id = w.config.joints[index].a.clone()
+    let b_id = w.config.joints[index].b.clone()
+    let (fa, ia) = w.find_body(a_id)
+    if fa {
+        w.entries[ia].quiet = 0u16
+        w.entries[ia].lift = .None
+        w.entries[ia].pose.sleeping = false
+    }
+    let (fb, ib) = w.find_body(b_id)
+    if fb {
+        w.entries[ib].quiet = 0u16
+        w.entries[ib].lift = .None
+        w.entries[ib].pose.sleeping = false
+    }
+    .Ok(())
+}
+
+pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), str> {
+    let (found, idx) = w.find_body(id)
+    if !found { return .Err("unknown physics body") }
+    match action {
+        .Velocity { v } => {
+            if !bounded3(v, MAX_SPEED) { return .Err("Physics velocity outside bounds") }
+            w.entries[idx].pose.velocity = zero3(v)
+            w.entries[idx].target = .None
+            w.entries[idx].controller = .None
+        }
+        .AngularVelocity { w: av } => {
+            if !bounded3(av, MAX_SPIN) { return .Err("Physics spin outside bounds") }
+            w.entries[idx].pose.angular_velocity = zero3(av)
+            w.entries[idx].target = .None
+            w.entries[idx].controller = .None
+        }
+        .Impulse { v } => {
+            if !bounded3(v, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+            let dv = vec3_d(v).scale(1.0 / w.entries[idx].body.mass.to_f64())
+            let next_v = arr_f32(vec3_d(w.entries[idx].pose.velocity).add(dv))
+            if !bounded3(next_v, MAX_SPEED) { return .Err("Physics velocity outside bounds") }
+            w.entries[idx].pose.velocity = next_v
+        }
+        .AngularImpulse { w: aw } => {
+            if !bounded3(aw, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+            if !w.entries[idx].body.lock_rotation {
+                let inv_i = inv_inertia_world(quat_d(w.entries[idx].pose.rotation), w.entries[idx].moments, w.entries[idx].body.inertia_orientation)
+                let dw = inv_i.mul_vec3(vec3_d(aw))
+                let next_w = arr_f32(vec3_d(w.entries[idx].pose.angular_velocity).add(dw))
+                if !bounded3(next_w, MAX_SPIN) { return .Err("Physics spin outside bounds") }
+                w.entries[idx].pose.angular_velocity = next_w
+            }
+        }
+        .Force { v } => {
+            if !bounded3(v, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+            let next_f = arr_f32(vec3_d(w.entries[idx].force).add(vec3_d(v)))
+            if !bounded3(next_f, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+            w.entries[idx].force = next_f
+        }
+        .Torque { w: tw } => {
+            if !bounded3(tw, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+            if !w.entries[idx].body.lock_rotation {
+                let next_t = arr_f32(vec3_d(w.entries[idx].torque).add(vec3_d(tw)))
+                if !bounded3(next_t, MAX_FORCE) { return .Err("Invalid force, torque or impulse") }
+                w.entries[idx].torque = next_t
+            }
+        }
+        .Teleport { translation, rotation } => {
+            if !bounded3(translation, MAX_POSITION) {
+                return .Err("Physics position outside position bounds or not a number")
+            }
+            if !valid_rotation(rotation) { return .Err("invalid physics rotation") }
+            w.entries[idx].pose.translation = zero3(translation)
+            w.entries[idx].pose.rotation = unit_quat(rotation)
+            w.entries[idx].pose.grounded = false
+            w.entries[idx].pose.support = .None
+            w.entries[idx].pose.movement = .None
+            w.entries[idx].target = .None
+            w.entries[idx].controller = .None
+        }
+        .KinematicTarget { translation, rotation } => {
+            if !bounded3(translation, MAX_POSITION) {
+                return .Err("Physics position outside position bounds or not a number")
+            }
+            if !valid_rotation(rotation) { return .Err("invalid physics rotation") }
+            w.entries[idx].target = .Some((zero3(translation), unit_quat(rotation)))
+            w.entries[idx].controller = .None
+        }
+        .MoveAndSlide { request } => {
+            if !bounded3(request.displacement, MAX_POSITION) {
+                return .Err("Physics displacement outside bounds or not a number")
+            }
+            let req = CharacterMove {
+                displacement: zero3(request.displacement)
+                step_height: zero_f32(request.step_height)
+                snap_distance: zero_f32(request.snap_distance)
+                max_slope_degrees: zero_f32(request.max_slope_degrees)
+                carry: request.carry
+                carry_rotation: request.carry_rotation
+                local_space: request.local_space
+                max_slides: request.max_slides
+            }
+            if w.entries[idx].target is .Some((_, orient)) {
+                w.entries[idx].pose.rotation = orient
+                w.entries[idx].target = .None
+            }
+            w.entries[idx].controller = .Some(req)
+        }
+        .Frame { frame } => {
+            match frame {
+                .Some(fid) => {
+                    if fid == id { return .Err("Body cannot use itself as a reference frame") }
+                    if w.entries[idx].body.kind is .Static { return .Err("Static body cannot ride a reference frame") }
+                    let (ff, fi) = w.find_body(fid)
+                    if !ff { return .Err("Unknown reference frame body") }
+                    if w.entries[fi].pose.frame is .Some(_) {
+                        return .Err("Reference frame cannot itself ride another reference frame")
+                    }
+                    let tv = w.entries[fi].pose.velocity
+                    let tw = w.entries[fi].pose.angular_velocity
+                    w.entries[idx].pose.frame = .Some(fid.clone())
+                    w.entries[idx].frame_motion = .Some((tv, tw))
+                }
+                .None => {
+                    w.entries[idx].pose.frame = .None
+                    w.entries[idx].frame_motion = .None
+                }
+            }
+        }
+        .Enabled { enabled } => {
+            w.entries[idx].pose.enabled = enabled
+            w.entries[idx].pose.movement = .None
+            if !enabled {
+                w.entries[idx].pose.grounded = false
+                w.entries[idx].pose.support = .None
+                w.entries[idx].force = [0.0f32, 0.0f32, 0.0f32]
+                w.entries[idx].torque = [0.0f32, 0.0f32, 0.0f32]
+                w.entries[idx].target = .None
+                w.entries[idx].controller = .None
+            }
+        }
+        .Wake => {}
+    }
+    w.entries[idx].pose.sleeping = false
+    w.entries[idx].quiet = 0u16
+    w.entries[idx].lift = .None
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Exact `serde_json::to_vec(&Physics)` Serializer for Bit-Exact Fingerprints
+// ---------------------------------------------------------------------------
+
+priv fn push_spring_json(mut jb: JsonBuf, s: Spring) {
+    jb.push_raw("{\"stiffness\":")
+    jb.push_f32(s.stiffness)
+    jb.push_raw(",\"damping\":")
+    jb.push_f32(s.damping)
+    if s.rest != 0.0f32 {
+        jb.push_raw(",\"rest\":")
+        jb.push_f32(s.rest)
+    }
+    if s.max_force != 0.0f32 {
+        jb.push_raw(",\"maxForce\":")
+        jb.push_f32(s.max_force)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn is_identity_quat(q: [f32; 4]) -> bool {
+    q[0u64] == 0.0f32 && q[1u64] == 0.0f32 && q[2u64] == 0.0f32 && q[3u64] == 1.0f32
+}
+
+priv fn push_joint_kind_json(mut jb: JsonBuf, k: JointKind) {
+    match k {
+        .Ball => jb.push_raw("{\"type\":\"ball\"}")
+        .Distance { distance, spring } => {
+            jb.push_raw("{\"type\":\"distance\",\"distance\":")
+            jb.push_f32(distance)
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            jb.push_byte(125u8)
+        }
+        .Rope { length } => {
+            jb.push_raw("{\"type\":\"rope\",\"length\":")
+            jb.push_f32(length)
+            jb.push_byte(125u8)
+        }
+        .Hinge { axis_a, axis_b, motor_speed, max_torque, limits, spring } => {
+            jb.push_raw("{\"type\":\"hinge\",\"axisA\":")
+            jb.push_f32_3(axis_a)
+            jb.push_raw(",\"axisB\":")
+            jb.push_f32_3(axis_b)
+            jb.push_raw(",\"motorSpeed\":")
+            jb.push_f32(motor_speed)
+            jb.push_raw(",\"maxTorque\":")
+            jb.push_f32(max_torque)
+            if limits is .Some(lim) {
+                jb.push_raw(",\"limits\":")
+                jb.push_f32_2(lim)
+            }
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            jb.push_byte(125u8)
+        }
+        .Fixed { rotation } => {
+            jb.push_raw("{\"type\":\"fixed\",\"rotation\":")
+            jb.push_f32_4(rotation)
+            jb.push_byte(125u8)
+        }
+        .Slider { axis_b, rotation, limits, motor_speed, max_force, spring } => {
+            jb.push_raw("{\"type\":\"slider\",\"axisB\":")
+            jb.push_f32_3(axis_b)
+            if !is_identity_quat(rotation) {
+                jb.push_raw(",\"rotation\":")
+                jb.push_f32_4(rotation)
+            }
+            if limits is .Some(lim) {
+                jb.push_raw(",\"limits\":")
+                jb.push_f32_2(lim)
+            }
+            if motor_speed != 0.0f32 {
+                jb.push_raw(",\"motorSpeed\":")
+                jb.push_f32(motor_speed)
+            }
+            if max_force != 0.0f32 {
+                jb.push_raw(",\"maxForce\":")
+                jb.push_f32(max_force)
+            }
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            jb.push_byte(125u8)
+        }
+        .ConeTwist { axis_a, axis_b, swing, twist, spring, target } => {
+            jb.push_raw("{\"type\":\"coneTwist\",\"axisA\":")
+            jb.push_f32_3(axis_a)
+            jb.push_raw(",\"axisB\":")
+            jb.push_f32_3(axis_b)
+            jb.push_raw(",\"swing\":")
+            jb.push_f32(swing)
+            if twist is .Some(tw) {
+                jb.push_raw(",\"twist\":")
+                jb.push_f32_2(tw)
+            }
+            if spring is .Some(sp) {
+                jb.push_raw(",\"spring\":")
+                push_spring_json(mut jb, sp)
+            }
+            if target is .Some(tq) {
+                jb.push_raw(",\"target\":")
+                jb.push_f32_4(tq)
+            }
+            jb.push_byte(125u8)
+        }
+    }
+}
+
+priv fn push_joint_json(mut jb: JsonBuf, j: Joint) {
+    jb.push_byte(123u8)
+    let first: bool = true
+    if j.id is .Some(jid) {
+        jb.push_raw("\"id\":")
+        jb.push_str(jid)
+        first = false
+    }
+    if !first { jb.push_byte(44u8) }
+    jb.push_raw("\"a\":")
+    jb.push_str(j.a)
+    jb.push_raw(",\"b\":")
+    jb.push_str(j.b)
+    jb.push_raw(",\"anchorA\":")
+    jb.push_f32_3(j.anchor_a)
+    jb.push_raw(",\"anchorB\":")
+    jb.push_f32_3(j.anchor_b)
+    jb.push_raw(",\"kind\":")
+    push_joint_kind_json(mut jb, j.kind)
+    jb.push_raw(",\"contacts\":")
+    jb.push_bool(j.contacts)
+    if !j.enabled {
+        jb.push_raw(",\"enabled\":false")
+    }
+    if j.break_force is .Some(bf) {
+        jb.push_raw(",\"breakForce\":")
+        jb.push_f32(bf)
+    }
+    if j.break_torque is .Some(bt) {
+        jb.push_raw(",\"breakTorque\":")
+        jb.push_f32(bt)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_shape_json(mut jb: JsonBuf, s: Shape) {
+    match s {
+        .Sphere { radius } => {
+            jb.push_raw("{\"type\":\"sphere\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_byte(125u8)
+        }
+        .Box { half_extents } => {
+            jb.push_raw("{\"type\":\"box\",\"halfExtents\":")
+            jb.push_f32_3(half_extents)
+            jb.push_byte(125u8)
+        }
+        .Capsule { radius, half_height } => {
+            jb.push_raw("{\"type\":\"capsule\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_raw(",\"halfHeight\":")
+            jb.push_f32(half_height)
+            jb.push_byte(125u8)
+        }
+        .Mesh { vertices, triangles } => {
+            jb.push_raw("{\"type\":\"mesh\",\"vertices\":[")
+            for i in 0u64..vertices.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_f32_3(vertices[i])
+            }
+            jb.push_raw("],\"triangles\":[")
+            for i in 0u64..triangles.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_u16_3(triangles[i])
+            }
+            jb.push_raw("]}")
+        }
+    }
+}
+
+priv fn push_body_json(mut jb: JsonBuf, b: Body) {
+    jb.push_raw("{\"kind\":")
+    match b.kind {
+        .Static => jb.push_raw("\"static\"")
+        .Dynamic => jb.push_raw("\"dynamic\"")
+        .Kinematic => jb.push_raw("\"kinematic\"")
+    }
+    jb.push_raw(",\"shape\":")
+    push_shape_json(mut jb, b.shape)
+    jb.push_raw(",\"enabled\":")
+    jb.push_bool(b.enabled)
+    jb.push_raw(",\"sensor\":")
+    jb.push_bool(b.sensor)
+    jb.push_raw(",\"layer\":")
+    jb.push_u32(b.layer)
+    jb.push_raw(",\"mask\":")
+    jb.push_u32(b.mask)
+    if b.group != 0u32 {
+        jb.push_raw(",\"group\":")
+        jb.push_u32(b.group)
+    }
+    jb.push_raw(",\"terrain\":")
+    jb.push_bool(b.terrain)
+    jb.push_raw(",\"mass\":")
+    jb.push_f32(b.mass)
+    if b.inertia is .Some(in_v) {
+        jb.push_raw(",\"inertia\":")
+        jb.push_f32_3(in_v)
+    }
+    if b.inertia_orientation is .Some(io_q) {
+        jb.push_raw(",\"inertiaOrientation\":")
+        jb.push_f32_4(io_q)
+    }
+    if b.center_of_mass[0u64] != 0.0f32 || b.center_of_mass[1u64] != 0.0f32 || b.center_of_mass[2u64] != 0.0f32 {
+        jb.push_raw(",\"centerOfMass\":")
+        jb.push_f32_3(b.center_of_mass)
+    }
+    jb.push_raw(",\"friction\":")
+    jb.push_f32(b.friction)
+    jb.push_raw(",\"restitution\":")
+    jb.push_f32(b.restitution)
+    jb.push_raw(",\"gravityScale\":")
+    jb.push_f32(b.gravity_scale)
+    jb.push_raw(",\"linearDamping\":")
+    jb.push_f32(b.linear_damping)
+    jb.push_raw(",\"angularDamping\":")
+    jb.push_f32(b.angular_damping)
+    jb.push_raw(",\"velocity\":")
+    jb.push_f32_3(b.velocity)
+    jb.push_raw(",\"angularVelocity\":")
+    jb.push_f32_3(b.angular_velocity)
+    jb.push_raw(",\"lockRotation\":")
+    jb.push_bool(b.lock_rotation)
+    jb.push_raw(",\"ccd\":")
+    jb.push_bool(b.ccd)
+    jb.push_raw(",\"canSleep\":")
+    jb.push_bool(b.can_sleep)
+    jb.push_raw(",\"buoyancy\":")
+    jb.push_f32(b.buoyancy)
+    if b.surface is .Some(sf) {
+        jb.push_raw(",\"surface\":")
+        jb.push_str(sf)
+    }
+    if b.frame is .Some(fr) {
+        jb.push_raw(",\"frame\":")
+        jb.push_str(fr)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_hit_json(mut jb: JsonBuf, h: Hit) {
+    jb.push_raw("{\"id\":")
+    jb.push_str(h.id)
+    jb.push_raw(",\"sensor\":")
+    jb.push_bool(h.sensor)
+    jb.push_raw(",\"point\":")
+    jb.push_f32_3(h.point)
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(h.normal)
+    jb.push_raw(",\"distance\":")
+    jb.push_f32(h.distance)
+    jb.push_raw(",\"fraction\":")
+    jb.push_f32(h.fraction)
+    jb.push_raw(",\"penetration\":")
+    jb.push_f32(h.penetration)
+    if h.surface is .Some(sf) {
+        jb.push_raw(",\"surface\":")
+        jb.push_str(sf)
+    }
+    if h.triangle is .Some(tr) {
+        jb.push_raw(",\"triangle\":")
+        jb.push_u32(tr)
+    }
+    if h.part is .Some(pt) {
+        jb.push_raw(",\"part\":")
+        jb.push_u16(pt)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_movement_json(mut jb: JsonBuf, m: Movement) {
+    jb.push_raw("{\"translation\":")
+    jb.push_f32_3(m.translation)
+    if m.rotation is .Some(rq) {
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(rq)
+    }
+    jb.push_raw(",\"displacement\":")
+    jb.push_f32_3(m.displacement)
+    jb.push_raw(",\"grounded\":")
+    jb.push_bool(m.grounded)
+    jb.push_raw(",\"support\":")
+    match m.support {
+        .Some(sup) => jb.push_str(sup)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(m.normal)
+    jb.push_raw(",\"stepped\":")
+    jb.push_bool(m.stepped)
+    jb.push_raw(",\"blocked\":")
+    jb.push_bool(m.blocked)
+    jb.push_raw(",\"hits\":[")
+    for i in 0u64..m.hits.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_hit_json(mut jb, m.hits[i])
+    }
+    jb.push_raw("]}")
+}
+
+priv fn push_pose_json(mut jb: JsonBuf, p: Pose) {
+    jb.push_raw("{\"translation\":")
+    jb.push_f32_3(p.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(p.rotation)
+    jb.push_raw(",\"velocity\":")
+    jb.push_f32_3(p.velocity)
+    jb.push_raw(",\"angularVelocity\":")
+    jb.push_f32_3(p.angular_velocity)
+    jb.push_raw(",\"enabled\":")
+    jb.push_bool(p.enabled)
+    jb.push_raw(",\"sleeping\":")
+    jb.push_bool(p.sleeping)
+    jb.push_raw(",\"grounded\":")
+    jb.push_bool(p.grounded)
+    jb.push_raw(",\"support\":")
+    match p.support {
+        .Some(sup) => jb.push_str(sup)
+        .None => jb.push_raw("null")
+    }
+    if p.frame is .Some(fr) {
+        jb.push_raw(",\"frame\":")
+        jb.push_str(fr)
+    }
+    if p.movement is .Some(mv) {
+        jb.push_raw(",\"movement\":")
+        push_movement_json(mut jb, mv)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_character_move_json(mut jb: JsonBuf, m: CharacterMove) {
+    jb.push_raw("{\"displacement\":")
+    jb.push_f32_3(m.displacement)
+    jb.push_raw(",\"stepHeight\":")
+    jb.push_f32(m.step_height)
+    jb.push_raw(",\"snapDistance\":")
+    jb.push_f32(m.snap_distance)
+    jb.push_raw(",\"maxSlopeDegrees\":")
+    jb.push_f32(m.max_slope_degrees)
+    jb.push_raw(",\"carry\":")
+    jb.push_bool(m.carry)
+    if m.carry_rotation {
+        jb.push_raw(",\"carryRotation\":true")
+    }
+    if m.local_space {
+        jb.push_raw(",\"localSpace\":true")
+    }
+    jb.push_raw(",\"maxSlides\":")
+    jb.push_u8(m.max_slides)
+    jb.push_byte(125u8)
+}
+
+priv fn push_contact_event_json(mut jb: JsonBuf, e: ContactEvent) {
+    jb.push_raw("{\"a\":")
+    jb.push_str(e.a)
+    jb.push_raw(",\"b\":")
+    jb.push_str(e.b)
+    jb.push_raw(",\"phase\":")
+    match e.phase {
+        .Begin => jb.push_raw("\"begin\"")
+        .Stay => jb.push_raw("\"stay\"")
+        .End => jb.push_raw("\"end\"")
+    }
+    jb.push_raw(",\"sensor\":")
+    jb.push_bool(e.sensor)
+    jb.push_raw(",\"point\":")
+    jb.push_f32_3(e.point)
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(e.normal)
+    jb.push_raw(",\"penetration\":")
+    jb.push_f32(e.penetration)
+    jb.push_raw(",\"impulse\":")
+    jb.push_f32(e.impulse)
+    if e.tangent_impulse != 0.0f32 {
+        jb.push_raw(",\"tangentImpulse\":")
+        jb.push_f32(e.tangent_impulse)
+    }
+    if e.closing_speed != 0.0f32 {
+        jb.push_raw(",\"closingSpeed\":")
+        jb.push_f32(e.closing_speed)
+    }
+    if e.tangent_speed != 0.0f32 {
+        jb.push_raw(",\"tangentSpeed\":")
+        jb.push_f32(e.tangent_speed)
+    }
+    if e.part_a is .Some(pa) {
+        jb.push_raw(",\"partA\":")
+        jb.push_u16(pa)
+    }
+    if e.part_b is .Some(pb) {
+        jb.push_raw(",\"partB\":")
+        jb.push_u16(pb)
+    }
+    if e.surface_a is .Some(sa) {
+        jb.push_raw(",\"surfaceA\":")
+        jb.push_str(sa)
+    }
+    if e.surface_b is .Some(sb) {
+        jb.push_raw(",\"surfaceB\":")
+        jb.push_str(sb)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_cached_manifold_json(mut jb: JsonBuf, m: CachedManifold) {
+    jb.push_raw("{\"a\":")
+    jb.push_str(m.a)
+    jb.push_raw(",\"b\":")
+    jb.push_str(m.b)
+    jb.push_raw(",\"normal\":")
+    jb.push_f32_3(m.normal)
+    jb.push_raw(",\"points\":[")
+    for i in 0u64..m.points.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let pt = m.points[i]
+        jb.push_raw("{\"localA\":")
+        jb.push_f32_3(pt.local_a)
+        jb.push_raw(",\"localB\":")
+        jb.push_f32_3(pt.local_b)
+        jb.push_raw(",\"feature\":")
+        jb.push_u64(pt.feature)
+        jb.push_raw(",\"normalImpulse\":")
+        jb.push_f32(pt.normal_impulse)
+        jb.push_raw(",\"tangentImpulse\":")
+        jb.push_f32_3(pt.tangent_impulse)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+}
+
+/// Encodes `Physics` into the exact compact JSON emitted by Rust `serde_json::to_vec(&w)`.
+pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
+    let jb = JsonBuf.with_capacity(4096u64)
+    jb.push_raw("{\"config\":{\"gravity\":")
+    jb.push_f32_3(w.config.gravity)
+    jb.push_raw(",\"substeps\":")
+    jb.push_u8(w.config.substeps)
+    jb.push_raw(",\"iterations\":")
+    jb.push_u8(w.config.iterations)
+    jb.push_raw(",\"terrainLayer\":")
+    jb.push_u32(w.config.terrain_layer)
+    jb.push_raw(",\"terrainFriction\":")
+    jb.push_f32(w.config.terrain_friction)
+    jb.push_raw(",\"terrainRestitution\":")
+    jb.push_f32(w.config.terrain_restitution)
+    if w.config.terrain_surface is .Some(ts) {
+        jb.push_raw(",\"terrainSurface\":")
+        jb.push_str(ts)
+    }
+    if w.config.contact_hertz != DEFAULT_CONTACT_HERTZ {
+        jb.push_raw(",\"contactHertz\":")
+        jb.push_f32(w.config.contact_hertz)
+    }
+    if w.config.contact_damping_ratio != DEFAULT_CONTACT_DAMPING_RATIO {
+        jb.push_raw(",\"contactDampingRatio\":")
+        jb.push_f32(w.config.contact_damping_ratio)
+    }
+    if w.config.contact_speed != DEFAULT_CONTACT_SPEED {
+        jb.push_raw(",\"contactSpeed\":")
+        jb.push_f32(w.config.contact_speed)
+    }
+    if w.config.speculative_distance != DEFAULT_SPECULATIVE_DISTANCE {
+        jb.push_raw(",\"speculativeDistance\":")
+        jb.push_f32(w.config.speculative_distance)
+    }
+    jb.push_raw(",\"joints\":[")
+    for i in 0u64..w.config.joints.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_joint_json(mut jb, w.config.joints[i])
+    }
+    jb.push_raw("]}")
+
+    if w.water_tick is .Some(wt) {
+        jb.push_raw(",\"waterTick\":")
+        jb.push_u32(wt)
+    }
+
+    jb.push_raw(",\"bodies\":{")
+    for i in 0u64..w.entries.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let e = w.entries[i]
+        jb.push_key(e.id)
+        jb.push_raw("{\"body\":")
+        push_body_json(mut jb, e.body)
+        jb.push_raw(",\"pose\":")
+        push_pose_json(mut jb, e.pose)
+        jb.push_raw(",\"force\":")
+        jb.push_f32_3(e.force)
+        jb.push_raw(",\"torque\":")
+        jb.push_f32_3(e.torque)
+        jb.push_raw(",\"quiet\":")
+        jb.push_u16(e.quiet)
+        jb.push_raw(",\"target\":")
+        match e.target {
+            .Some((t, r)) => {
+                jb.push_byte(91u8)
+                jb.push_f32_3(t)
+                jb.push_byte(44u8)
+                jb.push_f32_4(r)
+                jb.push_byte(93u8)
+            }
+            .None => jb.push_raw("null")
+        }
+        if e.controller is .Some(ctrl) {
+            jb.push_raw(",\"controller\":")
+            push_character_move_json(mut jb, ctrl)
+        }
+        if e.frame_motion is .Some((fv, fw)) {
+            jb.push_raw(",\"frame_motion\":[")
+            jb.push_f32_3(fv)
+            jb.push_byte(44u8)
+            jb.push_f32_3(fw)
+            jb.push_byte(93u8)
+        }
+        if e.lift is .Some(lf) {
+            jb.push_raw(",\"lift\":")
+            jb.push_f32(lf)
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("},\"events\":[")
+    for i in 0u64..w.events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_contact_event_json(mut jb, w.events[i])
+    }
+    jb.push_byte(93u8)
+
+    if !w.broken_joints.is_empty() {
+        jb.push_raw(",\"brokenJoints\":[")
+        for i in 0u64..w.broken_joints.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let bj = w.broken_joints[i]
+            jb.push_byte(123u8)
+            if bj.id is .Some(bid) {
+                jb.push_raw("\"id\":")
+                jb.push_str(bid)
+                jb.push_byte(44u8)
+            }
+            jb.push_raw("\"index\":")
+            jb.push_u64(bj.index)
+            jb.push_raw(",\"a\":")
+            jb.push_str(bj.a)
+            jb.push_raw(",\"b\":")
+            jb.push_str(bj.b)
+            jb.push_raw(",\"force\":")
+            jb.push_f32(bj.force)
+            jb.push_raw(",\"torque\":")
+            jb.push_f32(bj.torque)
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+
+    if !w.joint_impulses.is_empty() {
+        jb.push_raw(",\"jointImpulses\":[")
+        for i in 0u64..w.joint_impulses.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f32_6(w.joint_impulses[i])
+        }
+        jb.push_byte(93u8)
+    }
+
+    if !w.contact_impulses.is_empty() {
+        jb.push_raw(",\"contactImpulses\":[")
+        for i in 0u64..w.contact_impulses.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_cached_manifold_json(mut jb, w.contact_impulses[i])
+        }
+        jb.push_byte(93u8)
+    }
+
+    if w.callbacks_consumed {
+        jb.push_raw(",\"callbacksConsumed\":true")
+    }
+    if w.body_limit is .Some(bl) {
+        jb.push_raw(",\"bodyLimit\":")
+        jb.push_u64(bl)
+    }
+    if w.pair_limit is .Some(pl) {
+        jb.push_raw(",\"pairLimit\":")
+        jb.push_u64(pl)
+    }
+    jb.push_byte(125u8)
+    jb
+}
+
+pub fn Physics.snapshot_json(w: Physics) -> str {
+    w.snapshot_json_buf().into_str()
+}
+
+pub fn Physics.clone_physics(w: Physics) -> Physics {
+    let j_copy = Vec.with_capacity<Joint>(w.config.joints.len())
+    for i in 0u64..w.config.joints.len() { j_copy.push(w.config.joints[i].clone_joint()) }
+    let cfg = PhysicsConfig {
+        gravity: w.config.gravity
+        substeps: w.config.substeps
+        iterations: w.config.iterations
+        contact_hertz: w.config.contact_hertz
+        contact_damping_ratio: w.config.contact_damping_ratio
+        contact_speed: w.config.contact_speed
+        speculative_distance: w.config.speculative_distance
+        terrain_layer: w.config.terrain_layer
+        terrain_friction: w.config.terrain_friction
+        terrain_restitution: w.config.terrain_restitution
+        terrain_surface: match w.config.terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
+        joints: move j_copy
+    }
+    let entries = Vec.with_capacity<BodyEntry>(w.entries.len())
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        let bcopy = e.body.clone_body()
+        let tree: Option<MeshTree> = match bcopy.shape {
+            .Mesh { vertices, triangles } => .Some(MeshTree.build(vertices.view_of(), triangles.view_of()))
+            _ => .None
+        }
+        entries.push(BodyEntry {
+            id: e.id.clone()
+            body: move bcopy
+            pose: e.pose.clone_pose()
+            force: e.force
+            torque: e.torque
+            target: e.target
+            controller: e.controller
+            quiet: e.quiet
+            lift: e.lift
+            frame_motion: e.frame_motion
+            moments: e.moments
+            mesh_tree: move tree
+        })
+    }
+    let events = Vec.with_capacity<ContactEvent>(w.events.len())
+    for i in 0u64..w.events.len() { events.push(w.events[i].clone_event()) }
+    let broken = Vec.with_capacity<JointBreakEvent>(w.broken_joints.len())
+    for i in 0u64..w.broken_joints.len() {
+        let bj = w.broken_joints[i]
+        broken.push(JointBreakEvent {
+            id: match bj.id { .Some(s) => .Some(s.clone()), .None => .None }
+            index: bj.index
+            a: bj.a.clone()
+            b: bj.b.clone()
+            force: bj.force
+            torque: bj.torque
+        })
+    }
+    let j_imp = Vec.with_capacity<[f32; 6]>(w.joint_impulses.len())
+    for i in 0u64..w.joint_impulses.len() { j_imp.push(w.joint_impulses[i]) }
+    let c_imp = Vec.with_capacity<CachedManifold>(w.contact_impulses.len())
+    for i in 0u64..w.contact_impulses.len() { c_imp.push(w.contact_impulses[i].clone_manifold()) }
+    Physics {
+        config: move cfg
+        water_tick: w.water_tick
+        entries: move entries
+        events: move events
+        broken_joints: move broken
+        joint_impulses: move j_imp
+        contact_impulses: move c_imp
+        callbacks_consumed: w.callbacks_consumed
+        body_limit: w.body_limit
+        pair_limit: w.pair_limit
+    }
+}
+
+pub fn Physics.fingerprint(w: Physics) -> str {
+    w.snapshot_json_buf().blake3_hex()
+}
+
+/// 64-bit digest prefix matching `crates/world/examples/physics_portable.rs::digest`.
+pub fn Physics.digest_u64(w: Physics) -> u64 {
+    digest_prefix_u64(w.fingerprint())
+}

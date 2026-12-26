@@ -1,12 +1,12 @@
 # Virtual material textures
 
-A material can keep a 4096-pixel source. The importer cuts every level finer than 512 into small tiles. At run time the renderer streams only the tiles the camera needs into one cache of fixed size. Close-ups show the source's detail, and memory stays bounded however many 4K materials a level holds. The 512 array of every material stays resident as the fallback, so a stalled download never shows a hole.
+A material can keep a source of 4096 or 8192 pixels. The importer cuts every level finer than 512 into small tiles. At run time the renderer streams only the tiles the camera needs into one cache of fixed size. Close-ups show the source's detail, and memory stays bounded however many large materials a level holds. The 512 array of every material stays resident as the fallback, so a stalled download never shows a hole.
 
 Model materials, their relief and emissive maps, cutouts, terrain layers, fixed surfaces and textured decals all stream this way. Standard uses this path. Compact and Mobile keep their 256 arrays and compile the same shader as before. Builds cooked before this feature load unchanged.
 
 ## Authoring
 
-Request `textureEdge: 4096` on a model import, globally or per named material, as for [1K and 2K detail](material-detail.md):
+Request `textureEdge: 4096` or `8192` on a model import, globally or per named material, as for [1K and 2K detail](material-detail.md):
 
 ```json
 {
@@ -15,8 +15,8 @@ Request `textureEdge: 4096` on a model import, globally or per named material, a
 }
 ```
 
-* A pair takes the largest of 1024, 2048 and 4096 that is no greater than the request or its largest source image. A 3000-pixel source streams at 2048.
-* `textureEdge: 4096` always streams tiles. Add `"virtual": true` to a 1024 or 2048 request to stream tiles instead of whole [detail pyramids](material-detail.md).
+* A pair takes the largest of 1024, 2048, 4096 and 8192 that is no greater than the request or its largest source image. A 3000-pixel source streams at 2048.
+* `textureEdge: 4096` and `8192` always stream tiles. Add `"virtual": true` to a 1024 or 2048 request to stream tiles instead of whole [detail pyramids](material-detail.md).
 * A `surface` import takes the same settings. Its tiles stream wherever the surface is drawn: on a terrain layer, a primitive's `material`, or a textured decal.
 * A cutout streams tiles. Each tiled level is cut from the finest level as its mips are, so every level keeps the covered area at the material's cutoff, as [materials](materials.md) describes.
 * A blended material keeps the whole-pyramid path, at most 2048, because transparent surfaces write no feedback.
@@ -47,8 +47,8 @@ The noise rows come from a cook whose two coarser levels still used a box filter
 ## Cooked format
 
 * A tile holds 128 × 128 texels and a 4-texel border copied from its neighbours. The copy wraps at the edges, as the repeating sampler does. A tile with its border is 136 texels square.
-* Levels finer than 512 are tiled. A 4096 source has three: 32², 16² and 8² tiles, 1,344 in all. A 2048 source has two, 320 tiles. The 512 array holds the rest.
-* A page file holds up to 4 × 4 tiles of one level: `materials/<slot>-v<level>-<x>-<y>.mat`. A 4096 source has 84 and a 2048 source 20. Every file is sealed by the build manifest's length and SHA-256 like any other asset. Streaming needs no HTTP range requests.
+* Levels finer than 512 are tiled. An 8192 source has four: 64², 32², 16² and 8² tiles, 5,440 in all. A 4096 source has three, 1,344 tiles. A 2048 source has two, 320 tiles. The 512 array holds the rest.
+* A page file holds up to 4 × 4 tiles of one level: `materials/<slot>-v<level>-<x>-<y>.mat`. An 8192 source has 340, a 4096 source 84 and a 2048 source 20. Every file is sealed by the build manifest's length and SHA-256 like any other asset. Streaming needs no HTTP range requests.
 * A page starts `MVP1` with its edge, level, position, flags, tiles per side and plane count. A colour tile has three planes: colour as JPEG, normal XY and roughness as JPEG, and alpha with metalness deflated. A relief tile has a fourth: height as a greyscale JPEG, which takes the place of the colour's alpha. Its third plane then holds only the response map's alpha. The image library's JPEG encoder halves colour resolution horizontally, so height gets a plane of its own at full resolution. A reader refuses a plane count it does not know, and every page of a layer must use the same layout.
 * In the cooked model, pages follow the ordinary `MAT1` tiles. Readers that predate them stop at `MVP1`, and the 64, 256 and 512 packets are byte-identical to a cook without tiles.
 

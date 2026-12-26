@@ -1,0 +1,631 @@
+/// Comprehensive verification test suite for `targets/pe/` (`name: "pe"`):
+/// 1. Full 21-plugin stock `AuthorPlugin` registration into `engine.EnginePluginHost` with
+///    0 command-name collisions, 0 MCP underscore collisions, and exact command/schema totals!
+/// 2. Selective `--plugins=ocean,navigation` pruning verifying ONLY requested plugins register!
+/// 3. Native Venom custom build orchestrator (`custom_build.blood`) — auto-detect from `game.json`,
+///    target pruning (`web` vs `pe`), transitive `required_deps` closure, and minimal manifest output!
+/// 4. `pe mcp` live JSON-RPC 2.0 `initialize` + `tools/list` + `tools/call` dispatching into real
+///    compiled plugins (`ocean.*`, `atmosphere.*`, `navigation.*`, `vfx.*`, `cloth.*`, `vehicles.*`,
+///    etc.) + strict `Grant` enforcement!
+/// 5. `pe fork` lifecycle (`init`/`status`/`verify`/`qualify` ABBA judge/`remap` leak check/`pin`/`rollback`)!
+/// 6. `installation` strict SemVer matrix, CLI version selectors, checkout freshness, pin/unpin/rollback!
+/// 7. `pe verify --echo` proving 4/4 G12 `EchoGame` routes pass with bit-exact `6485c8558934857e`!
+/// 8. `pe pack` + `pe verify` + `pe serve --self-test` + live Baku-style `pe run <script.venom>`
+///    (`cdylib` compile + execute + BLAKE3 cache hit + confinement + `ProjectStore.checkpoint()` rollback)!
+namespace pe
+
+// ---------------------------------------------------------------------------
+// 1. Full 22-Plugin Stock Registration (0 Collisions + 100% Owner Indexing)
+// ---------------------------------------------------------------------------
+
+test "stock_22_plugins_register_zero_collisions_and_exact_totals" {
+    let host = engine.EnginePluginHost.new()
+    let summary = match register_stock_plugins(mut host, PluginFilter.all_compiled()) {
+        .Ok(s) => move s
+        .Err(f) => {
+            assert false // Registration failed: f.message
+            return
+        }
+    }
+
+    assert summary.total_plugins == 22u64
+    assert summary.collisions == 0u64
+    assert summary.total_commands == host.commands.len()
+    assert summary.total_schemas == host.schemas.len()
+    // Every single registered plugin command MUST be indexed in host.owners for MCP discovery!
+    assert host.commands_names().len() == summary.total_commands
+    assert summary.total_commands == 267u64 // 257 + 10 pe-modeler commands (incl. scene.lint)
+    assert summary.total_schemas == 120u64  // 114 + 6 pe-modeler schemas
+
+    // Spot-check commands across all 22 compiled plugins
+    let sample_cmds: [str; 22] = [
+        "ocean.describe",
+        "atmosphere.describe",
+        "vfx.describe",
+        "cloth.describe",
+        "fluids.describe",
+        "vegetation.describe",
+        "audio.describe",
+        "animation.describe",
+        "vehicles.describe",
+        "destruction.describe",
+        "crowds.describe",
+        "network.services",
+        "sequence.create",
+        "navigation.inspect",
+        "npc.spots",
+        "geometry.mesh",
+        "ui.set",
+        "fab.search",
+        "model.build",
+        "fluid.build",
+        "scene.bake",
+        "terrain.plan",
+    ]
+    for i in 0u64..22u64 {
+        assert host.commands.contains(sample_cmds[i])
+    }
+    assert host.commands.contains("model.inspect")
+    assert host.commands.contains("scene.lint")
+
+    // Verify plugin summary JSON serializes cleanly and reports all 22 plugins
+    let json = summary.to_json(false)
+    assert json.contains("\"totalPlugins\":22")
+    assert json.contains("\"collisions\":0")
+    assert json.contains("\"reservedSlots\":[]")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Selective `--plugins=ocean,navigation` Pruning Test
+// ---------------------------------------------------------------------------
+
+test "selective_plugins_pruning_registers_only_requested_plugins" {
+    let filter = match PluginFilter.parse_csv("ocean,navigation", .Pe, true) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    }
+    assert filter.count() == 2u64
+    assert filter.has(IDX_OCEAN)
+    assert filter.has(IDX_NAVIGATION)
+    assert !filter.has(IDX_ATMOSPHERE)
+    assert !filter.has(IDX_VFX)
+
+    let host = engine.EnginePluginHost.new()
+    let summary = match register_stock_plugins(mut host, filter) {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    assert summary.total_plugins == 2u64
+    assert summary.total_commands == 20u64 // ocean(12) + navigation(8)
+    assert summary.total_schemas == 7u64   // ocean(4) + navigation(3)
+    assert host.commands.contains("ocean.describe")
+    assert host.commands.contains("water.configure")
+    assert host.commands.contains("navigation.inspect")
+    assert host.commands.contains("navigation.path")
+    // Pruned plugins MUST NOT be registered!
+    assert !host.commands.contains("atmosphere.describe")
+    assert !host.commands.contains("vfx.describe")
+    assert !host.commands.contains("terrain.plan")
+
+    // Attempting to execute a pruned plugin command via StockPluginBundle MUST fail cleanly
+    let bundle = StockPluginBundle.new(filter)
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_0")
+    assert (try pe_plugin.AuthorPlugin.execute_command(bundle, mut ctx, "atmosphere.describe", "{}")).is_err()
+    assert (try pe_plugin.AuthorPlugin.execute_command(bundle, mut ctx, "ocean.describe", "{}")).is_ok()
+    // `scene.lint` routes to `IDX_MODELER`
+    let mod_only = StockPluginBundle.new(match PluginFilter.parse_csv("modeler", .Pe, true) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    })
+    assert (try pe_plugin.AuthorPlugin.execute_command(mod_only, mut ctx, "scene.lint", "{}")).is_ok()
+    assert (try pe_plugin.AuthorPlugin.execute_command(bundle, mut ctx, "scene.lint", "{}")).is_err()
+
+    // Alias resolution (`animation` -> `character-animation`, `mesh-terrain` -> `terrain`)
+    let alias_f = match PluginFilter.parse_csv("animation,mesh-terrain", .Pe, true) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    }
+    assert alias_f.count() == 2u64
+    assert alias_f.has(IDX_ANIMATION) && alias_f.has(IDX_TERRAIN)
+
+    // `--plugins=none` registers 0 plugins; unknown plugin ID returns error
+    let empty_f = match PluginFilter.parse_csv("none", .Pe, true) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    }
+    assert empty_f.count() == 0u64
+    assert PluginFilter.parse_csv("does-not-exist", .Pe, true) is .Err(engine.EngineFault { code: "unknown_plugin", .. })
+    // `--plugins=modeler` (live compiled!) automatically pulls its transitive `required_deps` (`importers`, `pcg`)!
+    let mod_f = match PluginFilter.parse_csv("modeler", .Pe, true) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    }
+    assert mod_f.count() == 3u64
+    assert mod_f.has(IDX_MODELER) && mod_f.has(IDX_IMPORTERS) && mod_f.has(IDX_PCG)
+    assert !mod_f.has(IDX_OCEAN)
+    let mod_host = engine.EnginePluginHost.new()
+    let mod_sum = match register_stock_plugins(mut mod_host, mod_f) {
+        .Ok(s) => move s
+        .Err(_) => { assert false; return }
+    }
+    assert mod_sum.total_plugins == 3u64
+    assert mod_host.commands.contains("model.build")
+    assert mod_host.commands.contains("fab.search")
+    assert mod_host.commands.contains("geometry.mesh")
+    assert !mod_host.commands.contains("ocean.describe")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Native Venom Custom Build Orchestrator (`custom_build.blood`)
+// ---------------------------------------------------------------------------
+
+test "native_venom_custom_build_pruning_and_manifest_generation" {
+    provide { std.sys.SystemFs } {
+        let tmp = "/tmp/pe-test-custom-build"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        // Create a project game.json with ocean enabled, terrain (author-only) enabled, cloth disabled
+        let proj_dir = "${tmp}/game"
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+        let game_json = "{\"id\":\"harbor\",\"name\":\"Harbor\",\"pluginConfigs\":{\"ocean\":{\"preset\":\"harbor\"},\"navigation\":{\"cellSize\":0.5},\"terrain\":{\"size\":64},\"cloth\":{\"disabled\":true},\"vfx\":false}}"
+        assert (try std.sys.Fs.write("${proj_dir}/game.json", std.bytes.of_str(game_json))).is_ok()
+
+        let detected = match detect_plugins_from_game_json(game_json) {
+            .Ok(d) => move d
+            .Err(_) => { assert false; return }
+        }
+        assert detected.len() == 3u64 // navigation, ocean, terrain (cloth & vfx excluded!)
+
+        // Build custom `web` target with auto-detection -> prunes author-only `terrain`, keeps ONLY `ocean` + `navigation`!
+        let out_web = "${tmp}/out-web"
+        let req_web = CustomBuildRequest {
+            target: .Web
+            output_dir: out_web.clone()
+            project_dir: .Some(proj_dir.clone())
+            selection: .Auto
+            third_party: Vec.new<ThirdPartyPlugin>()
+            compile: false
+            release: true
+            force: false
+        }
+        let receipt_web = match execute_custom_build(req_web) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert receipt_web.contains("\"target\":\"web\"")
+        assert receipt_web.contains("\"selectedCount\":2")
+        let pkg_web = std.sys.Fs.read_text("${out_web}/package.blood") catch { _ => { assert false; return } }
+        assert pkg_web.contains("pe-ocean") && pkg_web.contains("pe-navigation")
+        assert !pkg_web.contains("pe-terrain") && !pkg_web.contains("pe-vfx") && !pkg_web.contains("pe-cloth")
+        assert !pkg_web.contains("engine") // zero engine/author leakage in web target!
+
+        // Third-party plugin parsing & error validation
+        assert parse_third_party_plugin("my-plugin=/opt/my-plugin") is .Ok(_)
+        assert parse_third_party_plugin("missing-equals") is .Err(_)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `pe mcp` Live JSON-RPC 2.0 + Real Compiled Plugin Dispatch + Grant Enforcement
+// ---------------------------------------------------------------------------
+
+test "mcp_jsonrpc_dispatches_all_22_plugins_and_enforces_grants" {
+    let svc = engine.EngineService.local("/projects/pe-mcp-test", engine.Project.blank("pe-mcp", "PE MCP"))
+    let filter = PluginFilter.all_compiled()
+    let reg = match register_stock_plugins(mut svc.plugins, filter) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    let bundle = StockPluginBundle.new(filter)
+
+    // Run full MCP self-test (initialize + tools/list verifying ALL 22 plugins / 267 cmds + live dispatches + Grant check)
+    let report = match run_mcp_self_test(mut svc, bundle, reg, []) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert report.contains("\"ok\":true")
+    assert report.contains("\"pluginsRegistered\":22")
+    assert report.contains("\"pluginCommandsRegistered\":267")
+    assert report.contains("\"allPluginCommandsExposed\":true")
+    assert report.contains("\"missingCommands\":0")
+    assert report.contains("\"model.inspect\"")
+    assert report.contains("\"dispatchesOk\":true")
+    assert report.contains("\"grantDeniedOnReadOnly\":true")
+    assert report.contains("\"grantAllowedOnStage\":true")
+    assert report.contains("\"resourcesOk\":true")
+
+    // Additional live JSON-RPC dispatches across diverse compiled plugins (incl. model_build Stage Grant check!)
+    let mcp = engine.McpServer.new([], .None)
+    let ro_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\"]}}}",
+    ) { .Some(x) => x, .None => { assert false; return } }
+    let .Some(ro_sid) = extract_session_from_mcp_reply(ro_r) else { assert false; return }
+    let mod_denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"model_build\",\"arguments\":{\"session\":\"${ro_sid}\"}}}",
+    ) { .Some(x) => x, .None => { assert false; return } }
+    assert mod_denied.contains("\"isError\":true") && mod_denied.contains("capability_denied")
+
+    let open_r = match mcp.handle_raw_with_plugin<StockPluginBundle>(
+        mut svc,
+        .Some(bundle),
+        "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"session_open\",\"arguments\":{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}}}",
+    ) { .Some(x) => x, .None => { assert false; return } }
+    let .Some(sid) = extract_session_from_mcp_reply(open_r) else { assert false; return }
+
+    let extra_tools: [str; 9] = [
+        "cloth_describe",
+        "fluids_describe",
+        "vehicles_describe",
+        "crowds_describe",
+        "destruction_describe",
+        "vegetation_describe",
+        "audio_describe",
+        "animation_describe",
+        "model_build",
+    ]
+    for i in 0u64..9u64 {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":${200u64 + i},\"method\":\"tools/call\",\"params\":{\"name\":\"${extra_tools[i]}\",\"arguments\":{\"session\":\"${sid}\"}}}"
+        let resp = match mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), req) {
+            .Some(x) => x
+            .None => { assert false; return }
+        }
+        assert resp.contains("\"isError\":false")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `pe fork` Lifecycle (Init / Status / Verify / Qualify ABBA / Remap / Pin / Rollback)
+// ---------------------------------------------------------------------------
+
+test "fork_pin_rollback_qualify_and_remap" {
+    provide { std.sys.SystemFs } {
+        let tmp = "/tmp/pe-test-fork-lifecycle"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        // 1. Remap rules preserve spaces, exclude .stage-*, and catch leaked local paths
+        let rules = match build_remap_rules("/tmp/engine fork space/cache", .Some("/Users/tester"), .Some("/tmp/venom-std-store-v4")) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        let encoded = encode_remap_flags(rules.view_of())
+        assert encoded.contains("--remap-path-prefix=/tmp/engine fork space=/fork")
+        assert encoded.contains("--remap-path-prefix=/tmp/engine fork space/cache=/build")
+        assert !encoded.contains(".stage-")
+        assert verify_no_leaked_paths(rules.view_of(), b"clean binary payload /fork/src/main.blood") is .Ok(())
+        assert verify_no_leaked_paths(rules.view_of(), b"leaked /Users/tester/secret.blood") is .Err(engine.EngineFault { code: "leaked_host_path", .. })
+
+        // 2. ABBA Timing Judge (`Within`, `Over`, `Undecided` on GPU clock drift)
+        let trials_stable = match (try std.json.Value.parse("[{\"source\":\"a\",\"gpu\":[10.0,10.1,10.0]},{\"source\":\"b\",\"gpu\":[10.2,10.2,10.3]},{\"source\":\"b\",\"gpu\":[10.2,10.2,10.2]},{\"source\":\"a\",\"gpu\":[10.0,10.0,10.1]}]")) {
+            .Ok(v) => move v, .Err(_) => { assert false; return }
+        }
+        let delta_ok = match engine.parse_json_obj("{\"deltaPct\":{\"gpuMedian\":2.0}}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let delta_over = match engine.parse_json_obj("{\"deltaPct\":{\"gpuMedian\":8.5}}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert judge_abba_timing(delta_ok, trials_stable, .Some(5.0)) is .Within
+        assert judge_abba_timing(delta_over, trials_stable, .Some(5.0)) is .Over
+
+        let trials_noisy = match (try std.json.Value.parse("[{\"source\":\"a\",\"gpu\":[10.0,10.0]},{\"source\":\"b\",\"gpu\":[10.0,10.0]},{\"source\":\"b\",\"gpu\":[10.0,10.0]},{\"source\":\"a\",\"gpu\":[12.0,12.0]}]")) {
+            .Ok(v) => move v, .Err(_) => { assert false; return }
+        }
+        assert judge_abba_timing(delta_ok, trials_noisy, .Some(5.0)) is .Undecided { .. }
+
+        // 3. Full ForkWorkspace init -> status -> record revisions -> qualify -> pin -> rollback!
+        let up_src = "${tmp}/upstream_src"
+        let proj_src = "${tmp}/proj_src"
+        let fork_dir = "${tmp}/my_fork"
+        assert (try std.sys.Fs.make_dir_all(up_src)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(proj_src)).is_ok()
+        assert (try std.sys.Fs.write("${up_src}/engine.blood", std.bytes.of_str("pub fn v() -> u32 { 1u32 }\n"))).is_ok()
+        assert (try std.sys.Fs.write("${proj_src}/game.json", std.bytes.of_str("{\"id\":\"demo\"}"))).is_ok()
+
+        let ws = match ForkWorkspace.init(ForkInitParams {
+            fork_dir: fork_dir.clone()
+            upstream_src_dir: up_src
+            project_dir: proj_src
+            project_name: "demo"
+        }) {
+            .Ok(w) => move w, .Err(_) => { assert false; return }
+        }
+        let st0 = match ws.status_json() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert st0.contains("\"patchCount\":0")
+
+        // Modify edit/ copy and verify diff is tracked
+        assert (try std.sys.Fs.write("${fork_dir}/edit/engine.blood", std.bytes.of_str("pub fn v() -> u32 { 2u32 }\n"))).is_ok()
+        let st1 = match ws.status_json() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert st1.contains("\"patchCount\":1")
+
+        let ed_tree = match hash_directory_tree("${fork_dir}/edit", false) { .Ok(t) => move t, .Err(_) => { assert false; return } }
+        let rev_up = match ws.record_revision(ws.base.source_hash, "build-up") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let rev_ed = match ws.record_revision(seal_file_tree(ed_tree), "build-ed") { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        // Upstream-first rule: trying to pin edited revision first MUST fail
+        let proof_ed_first = match ws.record_qualification(rev_ed, rev_ed, true, .Some(true)) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        assert ws.select_pin(0u64, .Some(rev_ed.clone()), .Some(proof_ed_first), false) is .Err(engine.EngineFault { code: "upstream_first", .. })
+
+        // Qualify & pin unchanged upstream (generation 0 -> 1)
+        let proof_up = match ws.record_qualification(rev_up, rev_up, true, .Some(true)) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        let pin1 = match ws.select_pin(0u64, .Some(rev_up.clone()), .Some(proof_up.clone()), false) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        assert pin1.generation == 1u64 && pin1.active == .Some(rev_up.clone())
+
+        // Stale CAS generation MUST be rejected
+        assert ws.select_pin(0u64, .Some(rev_ed.clone()), .Some(proof_up), false) is .Err(engine.EngineFault { code: "stale_generation", .. })
+
+        // Qualify & pin edited candidate against active upstream (generation 1 -> 2)
+        let proof_cand = match ws.record_qualification(rev_up, rev_ed, true, .Some(true)) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        let pin2 = match ws.select_pin(1u64, .Some(rev_ed.clone()), .Some(proof_cand), false) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        assert pin2.generation == 2u64 && pin2.active == .Some(rev_ed.clone()) && pin2.history.len() == 1u64
+
+        // Rollback restores exact upstream revision (generation 2 -> 3)
+        let pin3 = match ws.select_pin(2u64, .None, .None, true) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        assert pin3.generation == 3u64 && pin3.active == .Some(rev_up) && pin3.reason == "rollback"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Installation Strict SemVer, Selector & Checkout Freshness Checks
+// ---------------------------------------------------------------------------
+
+test "installation_strict_semver_selectors_and_pin_rollback" {
+    // Reject malformed / hostile version strings
+    let bad: [str; 10] = [
+        "", ".", "1.2", "v1.2.3/", "v01.0.0",
+        "../../v1.3.0", "0.1.0\n1.0.0", "0.1.0+sources", "v/../0.1.0", "0.0.1-3\\foo",
+    ]
+    for i in 0u64..10u64 {
+        assert validate_version(bad[i]) is .Err(_)
+    }
+    assert validate_version("v0.1.0-rc.1") is .Ok("0.1.0-rc.1")
+    assert validate_version("0.2.0-venom") is .Ok("0.2.0-venom")
+
+    // Selector request forms
+    let sel1 = match select_version_route(["session.open", "game", "--session", "s_123"], |_op, _p| -> Result<str, engine.EngineFault> { .Ok("{}") }) {
+        .Ok(s) => move s, .Err(_) => { assert false; return }
+    }
+    assert sel1.session == .Some("s_123") && sel1.project == .Some("game")
+
+    let sel2 = match select_version_route(["session.open", "{\"project\":\"game\",\"session\":\"s_456\"}"], |_op, _p| -> Result<str, engine.EngineFault> { .Ok("{}") }) {
+        .Ok(s) => move s, .Err(_) => { assert false; return }
+    }
+    assert sel2.session == .Some("s_456") && sel2.project == .Some("game")
+
+    // Ordinary script payloads MUST NOT select the engine version!
+    let sel3 = match select_version_route(["script.run", "-", "--input", "{\"session\":\"s_unrelated\"}"], |_op, _p| -> Result<str, engine.EngineFault> {
+        assert false // must not read stdin for script.run!
+        .Ok("{}")
+    }) {
+        .Ok(s) => move s, .Err(_) => { assert false; return }
+    }
+    assert sel3.session is .None && sel3.project is .None && sel3.stdin_payload is .None
+
+    // Managed installation pin/unpin & rollback transaction on disk
+    provide { std.sys.SystemFs } {
+        let tmp = "/tmp/pe-test-install-mgr"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        assert (try std.sys.Fs.make_dir_all("${tmp}/versions/0.1.0")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${tmp}/versions/0.2.0-venom")).is_ok()
+        assert (try std.sys.Fs.write("${tmp}/versions/0.1.0/distribution.json", std.bytes.of_str("{\"schema\":\"psychoengine.distribution.v1\",\"version\":\"0.1.0\",\"files\":{}}"))).is_ok()
+        assert (try std.sys.Fs.write("${tmp}/active", std.bytes.of_str("0.2.0-venom\n0.1.0\n"))).is_ok()
+
+        assert write_pin_file(tmp, "v0.2.0-venom") is .Ok("0.2.0-venom")
+        assert read_pin_file(tmp) is .Ok(.Some("0.2.0-venom"))
+        assert remove_pin_file(tmp) is .Ok(())
+        assert read_pin_file(tmp) is .Ok(.None)
+
+        let rb = match rollback_installation(tmp, "0.2.0-venom") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+        assert rb.current == "0.1.0" && rb.previous == .Some("0.2.0-venom")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `pe verify --echo` 4/4 G12 EchoGame Routes (`6485c8558934857e`)
+// ---------------------------------------------------------------------------
+
+test "verify_echo_four_g12_routes_match_golden_digest" {
+    let rep = match run_echo_verify_suite() {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert rep.verdict == "pass"
+    assert rep.routes_passed == 4u64
+    assert rep.total_routes == 4u64
+    assert rep.switches_digest64 == "6485c8558934857e"
+    assert rep.golden_matched
+    assert rep.won
+    assert rep.spawns == 1u64
+    assert rep.cancels == 1u64
+    assert rep.snapshot_seek_fork_ok
+    assert rep.budget_rollback_ok
+    assert rep.hot_reload_ok
+}
+
+// ---------------------------------------------------------------------------
+// 8. `pe pack` + `pe verify` + `pe serve --self-test` + Live `pe run` (`pe-script`)
+// ---------------------------------------------------------------------------
+
+test "pack_verify_serve_and_live_pe_script_run_with_cache_hit_and_rollback" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        pe.ffi.codecs.CodecsRaw,
+        pe_script.ScriptDlRaw,
+    } {
+        let tmp = "/tmp/pe-test-e2e-pack-run"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        // Pack -> verify -> serve loopback HTTP/1.1 self-test
+        let dist_dir = "${tmp}/dist"
+        let zip_path = "${tmp}/bundle.zip"
+        let packed = match run_pack_command(.None, dist_dir, "portable", false, .Some(zip_path.clone())) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert packed.contains("\"ok\":true") && packed.contains("\"zipBytes\":")
+        let verified = match verify_bundle_dir_on_disk(dist_dir, true, "static-10mib", .None) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert verified.contains("\"verified\":true")
+        let served = match run_serve_command(ServeOptions { dir: dist_dir, port: 0u16, once: true, self_test: true }) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert served.contains("\"ok\":true") && served.contains("\"status\":200")
+
+        // Live Baku-style `pe run <script.venom>` -> cold cdylib compile + BLAKE3 cache hit + atomic rollback on error!
+        let script_file = "${tmp}/hello.venom"
+        let good_src = "pub fn run(state: str, input: str) -> Result<str, str> {\n    .Ok(\"$${state}+$${input}\")\n}\n"
+        assert (try std.sys.Fs.write(script_file, std.bytes.of_str(good_src))).is_ok()
+
+        let store = engine.ProjectStore.open_in_memory(tmp, engine.Project.blank("run-demo", "Run Demo"), "local")
+        let sargs = ScriptRunArgs.defaults()
+        sargs.script_path = .Some(script_file)
+        sargs.cache_dir = "${tmp}/cache"
+        sargs.initial_state = "s0"
+        sargs.input_json = "tick1"
+        sargs.verify_cache_hit = true
+
+        let out = match execute_venom_script_run(sargs, mut store) {
+            .Ok(o) => move o
+            .Err(_) => { assert false; return }
+        }
+        assert !out.cache_hit
+        assert out.second_run_cache_hit == .Some(true)
+        assert out.state_after == "s0+tick1"
+
+        // Confinement rejection (`std.sys.Fs`) rolls back store cleanly without invoking compiler!
+        let bad_args = ScriptRunArgs.defaults()
+        bad_args.eval_source = .Some("pub fn run(s: str, _i: str) -> Result<str, str> { let _ = std.sys.Fs.read(\"/etc/passwd\"); .Ok(s) }")
+        bad_args.cache_dir = "${tmp}/cache"
+        let before_d = store.state_digest()
+        assert execute_venom_script_run(bad_args, mut store) is .Err(engine.EngineFault { code: "confinement_denied", .. })
+        assert store.state_digest() == before_d
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Resident Unix Socket Binding, Stale Cleanup, PID Lockfile, `pe __stay` & Binary HTTP
+// ---------------------------------------------------------------------------
+
+test "unix_daemon_socket_privacy_stale_cleanup_pid_and_stay_offer" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+    } {
+        let dir = "/tmp/pe-test-unix-daemon"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+
+        // Relative socket path MUST be refused
+        match bind_unix_daemon_socket("relative.sock") {
+            .Ok(bad_fd) => { std.sys.Net.close_quiet(move bad_fd); assert false }
+            .Err(f) => assert f.code == "invalid_socket"
+        }
+
+        // Bind owner-only 0600 Unix socket + PID lockfile
+        let sock = "${dir}/daemon.sock"
+        let listener = match bind_unix_daemon_socket(sock) {
+            .Ok(fd) => move fd
+            .Err(_) => { assert false; return }
+        }
+        assert (std.sys.Fs.exists(sock) catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists(daemon_pid_path(sock)) catch { std.sys.IoError { .. } => false })
+        // Attempting to bind a second daemon on a LIVE socket MUST fail with socket_in_use!
+        match bind_unix_daemon_socket(sock) {
+            .Ok(dup_fd) => { std.sys.Net.close_quiet(move dup_fd); assert false }
+            .Err(f) => assert f.code == "socket_in_use"
+        }
+
+        // Close listener (leaving stale socket file on disk) -> new bind cleans stale socket & succeeds!
+        std.sys.Net.close_quiet(move listener)
+        let listener2 = match bind_unix_daemon_socket(sock) {
+            .Ok(fd) => move fd
+            .Err(_) => { assert false; return }
+        }
+        std.sys.Net.close_quiet(move listener2)
+        let _ = try std.sys.Fs.remove(sock)
+        let _ = try std.sys.Fs.remove(daemon_pid_path(sock))
+
+        // Verify binary-safe HTTP serving of a .wasm payload via serve_one_http_request
+        let wasm_bytes = Vec.new<u8>()
+        wasm_bytes.push(0u8); wasm_bytes.push(97u8); wasm_bytes.push(115u8); wasm_bytes.push(109u8)
+        wasm_bytes.push(1u8); wasm_bytes.push(0u8); wasm_bytes.push(0u8); wasm_bytes.push(0u8)
+        assert (try std.sys.Fs.write("${dir}/player_bg.wasm", wasm_bytes)).is_ok()
+        let resp_wire = serve_one_http_request(dir, "GET /player_bg.wasm?v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let resp_txt = std.text.from_utf8_lossy(resp_wire.view_of())
+        assert resp_txt.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp_txt.contains("Content-Type: application/wasm\r\n")
+        assert resp_txt.contains("Content-Length: 8\r\n")
+
+        // Verify `pe __stay` offer JSON format (`origin/main` `15a492278`)
+        let offer = resident_stay_offer_json(dir, "local", pe_plugin.GrantSet.all())
+        assert offer.contains("\"address\":\"/tmp/pe-res-") && offer.contains("\"api\":1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. `pe guide --text` Plain-Text Output (`913ba58a0`)
+// ---------------------------------------------------------------------------
+
+test "pe_guide_text_flag_prints_plain_text_only_for_guides" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        pe.ffi.codecs.CodecsRaw,
+        pe_script.ScriptDlRaw,
+    } {
+        assert CLI_HELP.contains("pe guide model --text")
+
+        // Both flag orders print plain text, not JSON
+        let o1 = execute_cli(["guide", "scripts", "--text"])
+        assert o1.exit_code == 0u8 && (o1.output_json is .None)
+        match o1.output_text {
+            .Some(txt) => assert txt.starts_with("# Pure-Venom Scripting") && txt.ends_with("\n")
+            .None => assert false
+        }
+
+        let o2 = execute_cli(["guide", "--text", "scripts"])
+        assert o2.exit_code == 0u8 && (o2.output_json is .None)
+        match o2.output_text {
+            .Some(txt) => assert txt.starts_with("# Pure-Venom Scripting")
+            .None => assert false
+        }
+
+        // Without --text, guide returns JSON
+        let o3 = execute_cli(["guide", "scripts"])
+        assert o3.exit_code == 0u8 && (o3.output_text is .None)
+        match o3.output_json {
+            .Some(j) => assert j.contains("\"topic\":\"scripts\"") && j.contains("\"guide\":")
+            .None => assert false
+        }
+
+        // A command description has no guide text of its own -> falls back to JSON
+        let o4 = execute_cli(["guide", "scene.patch", "--text"])
+        assert o4.exit_code == 0u8 && (o4.output_text is .None)
+        match o4.output_json {
+            .Some(j) => assert j.contains("\"name\":\"scene.patch\"")
+            .None => assert false
+        }
+    }
+}

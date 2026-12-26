@@ -1,0 +1,109 @@
+// G12 Conformance Gameplay Rules (`tests/fixtures/echo.game.venom`, `caps: []`, `@deterministic`).
+// Records player movement tape while Space (`record`) is held (120-tick budget timer), spawns
+// `afterimage` prefab to retrace path, tracks dual-switch pairing (`links >= 7 => open = true`),
+// and lowers `gate` cleanly.
+
+@derive(Copy, Eq, Show)
+pub struct EchoState {
+    pub x: f32
+    pub recording: bool
+    pub ran_out: bool
+    pub stale: bool
+    pub links: u64
+    pub releases: u64
+    pub path_len: u64
+    pub left_player: bool
+    pub left_copy: bool
+    pub right_player: bool
+    pub right_copy: bool
+    pub open: bool
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let s = EchoState {
+        x: (cs.f64_or("x", -3.0f64) catch { _ => -3.0f64 }).to_f32()
+        recording: cs.bool_or("recording", false) catch { _ => false }
+        ran_out: cs.bool_or("ranOut", false) catch { _ => false }
+        stale: cs.bool_or("stale", false) catch { _ => false }
+        links: cs.u64_or("links", 0u64) catch { _ => 0u64 }
+        releases: cs.u64_or("releases", 0u64) catch { _ => 0u64 }
+        path_len: cs.u64_or("pathLen", 0u64) catch { _ => 0u64 }
+        left_player: cs.bool_or("leftPlayer", false) catch { _ => false }
+        left_copy: cs.bool_or("leftCopy", false) catch { _ => false }
+        right_player: cs.bool_or("rightPlayer", false) catch { _ => false }
+        right_copy: cs.bool_or("rightCopy", false) catch { _ => false }
+        open: cs.bool_or("open", false) catch { _ => false }
+    }
+
+    let running = ci.bool_or("running", false) catch { _ => false }
+    let pressed_rec = ci.bool_or("pressedRecord", false) catch { _ => false }
+    let held_rec = ci.bool_or("record", false) catch { _ => false }
+    let released_rec = ci.bool_or("releasedRecord", false) catch { _ => false }
+    let budget_fired = ci.bool_or("timerBudget", false) catch { _ => false }
+    let expired_msg = ci.bool_or("expired", false) catch { _ => false }
+    let move_x = (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+
+    if budget_fired { s.ran_out = true }
+    if expired_msg {
+        s.left_copy = false
+        s.right_copy = false
+    }
+
+    let spawn_echo = false
+    let schedule_budget = false
+    let cancel_budget = false
+
+    if !running && pressed_rec {
+        s.path_len = 0u64
+        s.recording = true
+        s.ran_out = false
+        schedule_budget = true
+    }
+    if s.recording && held_rec && !s.ran_out && s.path_len < 120u64 {
+        s.path_len += 1u64
+    }
+    if s.recording && (released_rec || s.ran_out) {
+        if !s.ran_out { cancel_budget = true }
+        s.recording = false
+        if s.path_len > 0u64 {
+            if s.releases > 0u64 && !running { s.stale = true }
+            spawn_echo = true
+            s.releases += 1u64
+        }
+    }
+
+    s.x = clamp_f32(s.x + move_x * 0.1f32, -5.0f32, 5.0f32)
+    let paired = (s.left_copy && s.right_player) || (s.left_player && s.right_copy)
+    s.links = if paired { s.links + 1u64 } else { 0u64 }
+    s.open = s.links >= 7u64
+
+    let drop_raw = s.links.to_f32() * 0.35f32
+    let gate_drop = if drop_raw < 2.4f32 { drop_raw } else { 2.4f32 }
+    let gate_y = 1.1f32 - gate_drop
+    let tape_sec = (120u64 - s.path_len).to_f32() / 60.0f32
+    let prompt = if s.recording { "Recording   /   Release Space to rewind" }
+        else if running { "Keep both switches lit" }
+        else { "Hold Space as you cross" }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"state\":{\"x\":${s.x},\"recording\":${s.recording},\"ranOut\":${s.ran_out},\"stale\":${s.stale},\"links\":${s.links},\"releases\":${s.releases},\"pathLen\":${s.path_len},\"open\":${s.open}},")
+    out.push_str("\"actors\":{\"player\":{\"translation\":[${s.x},0.39,0]},\"gate\":{\"translation\":[0,${gate_y},-2.41]}},")
+    out.push_str("\"commands\":{\"scheduleBudget\":${schedule_budget},\"cancelBudget\":${cancel_budget},\"spawnAfterimage\":${spawn_echo}},")
+    out.push_str("\"ui\":{\"tapeSeconds\":${tape_sec},\"prompt\":\"${prompt}\"},")
+    out.push_str("\"finish\":")
+    if s.open {
+        out.push_str("{\"win\":true,\"reason\":\"The echo held the other switch.\"}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(125u8)
+    .Ok(out.into_str_lossy())
+}

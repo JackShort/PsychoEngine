@@ -1,0 +1,742 @@
+/// WGSL shader linker matching `crates/render/src/shader_source.rs` (`f51dca77f`).
+/// Prepends precision aliases, optional `diagnostic(off, derivative_uniformity);`,
+/// and `@group(0) @binding(0)` global frame declarations (`global.wgsl` vertical slice).
+namespace pe_render
+
+@derive(Copy, Eq, Show)
+pub struct ShaderLinkOpts {
+    pub lighting: bool = false
+    pub enable_f16: bool = false
+    pub disable_derivative_uniformity: bool = false
+    pub ray_query: bool = false
+}
+
+pub const GLOBAL_WGSL_PRELUDE: str = "// PsychoEngine Venom @group(0) global frame declarations (Reverse-Z: near=1, far=0)\nstruct AirCell {\n    center: vec4<f32>,\n    radius: vec4<f32>,\n    albedo: vec4<f32>,\n    style: vec4<u32>,\n}\nstruct ReflectionBox {\n    center_fade: vec4<f32>,\n    extent_gain: vec4<f32>,\n    capture: vec4<f32>,\n}\nstruct FoliageBend {\n    base: vec4<f32>,\n    turn: vec4<f32>,\n    size: vec4<f32>,\n    reach: vec4<f32>,\n}\nstruct Frame {\n    clip: mat4x4<f32>,\n    previous: mat4x4<f32>,\n    inv_clip: mat4x4<f32>,\n    sun_near: mat4x4<f32>,\n    sun_far: mat4x4<f32>,\n    eye: vec4<f32>,\n    view: vec4<f32>,\n    sun: vec4<f32>,\n    weather: vec4<f32>,\n    grade: vec4<f32>,\n    screen: vec4<f32>,\n    lens: vec4<f32>,\n    grid0: vec4<f32>,\n    grid1: vec4<f32>,\n    grid2: vec4<f32>,\n    dims0: vec4<u32>,\n    dims1: vec4<u32>,\n    grid_params: vec4<f32>,\n    counts: vec4<u32>,\n    settings: vec4<u32>,\n    trace: vec4<u32>,\n    aux: vec4<f32>,\n    mask: vec4<u32>,\n    land: vec4<f32>,\n    trail: vec4<f32>,\n    lake: vec4<f32>,\n    sky: vec4<f32>,\n    zenith: vec4<f32>,\n    storm: vec4<f32>,\n    air_counts: vec4<u32>,\n}\n@group(0) @binding(0) var<uniform> f: Frame;\nconst PI: f32 = 3.14159265;\nfn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }\nfn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }\nstruct FullscreenQuad {\n    @builtin(position) pos: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n}\n@vertex fn fullscreen(@builtin(vertex_index) i: u32) -> FullscreenQuad {\n    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n    var o: FullscreenQuad;\n    o.pos = vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);\n    o.uv = uv;\n    return o;\n}\n"
+
+pub const LIGHTING_WGSL_SNIPPET: str = "fn eval_sun_pbr(n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, rough: f32, metallic: f32) -> vec3<f32> {\n    let l = normalize(f.sun.xyz);\n    let h = normalize(l + v);\n    let nl = max(dot(n, l), 0.0);\n    let nh = max(dot(n, h), 0.0);\n    let r2 = max(rough * rough, 0.04);\n    let spec = pow(nh, 2.0 / (r2 * r2) - 2.0) * mix(0.04, 1.0, metallic);\n    let diff = albedo * (1.0 - metallic) * (1.0 / PI);\n    return (diff + vec3<f32>(spec)) * nl * f.sun.w + albedo * f.zenith.rgb * 0.25;\n}\n"
+
+pub const DEPTH_PREPASS_BODY_WGSL: str = "struct PrepassIn { @location(0) pos: vec3<f32> }\n@vertex fn vs_prepass(v: PrepassIn) -> @builtin(position) vec4<f32> {\n    return f.clip * vec4<f32>(v.pos, 1.0);\n}\n@fragment fn fs_prepass() -> @location(0) vec4<f32> {\n    return vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n"
+
+pub const OPAQUE_PBR_BODY_WGSL: str = "struct OpaqueIn { @location(0) pos: vec3<f32>, @location(1) norm: vec3<f32> }\nstruct OpaqueOut { @builtin(position) clip_pos: vec4<f32>, @location(0) world_pos: vec3<f32>, @location(1) world_norm: vec3<f32> }\n@vertex fn vs_opaque(v: OpaqueIn) -> OpaqueOut {\n    var o: OpaqueOut;\n    o.clip_pos = f.clip * vec4<f32>(v.pos, 1.0);\n    o.world_pos = v.pos;\n    o.world_norm = normalize(v.norm);\n    return o;\n}\n@fragment fn fs_opaque(i: OpaqueOut) -> @location(0) vec4<f32> {\n    let v = normalize(f.eye.xyz - i.world_pos);\n    let lit = eval_sun_pbr(normalize(i.world_norm), v, vec3<f32>(0.72, 0.74, 0.78), 0.42, 0.05);\n    return vec4<f32>(lit, 1.0);\n}\n"
+
+pub const POST_TONEMAP_BODY_WGSL: str = "@fragment fn fs_tonemap(q: FullscreenQuad) -> @location(0) vec4<f32> {\n    let sky = mix(f.land.rgb, f.zenith.rgb, sat(1.0 - q.uv.y));\n    let mapped = sky / (sky + vec3<f32>(1.0));\n    return vec4<f32>(mapped, 1.0);\n}\n"
+
+/// Dedicated forward hair shader entry point matching `shaders/main.wgsl::hair_surface` (`27e1d619c`, `736491d4b`).
+pub const HAIR_SURFACE_BODY_WGSL: str = "const HAIR_STOP: f32 = 300.0;\nconst HAIR_SPREAD: f32 = 0.02;\nstruct HairIn { @location(0) pos: vec3<f32>, @location(1) norm: vec3<f32> }\nstruct HairOut { @builtin(position) clip_pos: vec4<f32>, @location(0) world_pos: vec3<f32>, @location(1) world_norm: vec3<f32> }\n@vertex fn vs_hair(v: HairIn) -> HairOut {\n    var o: HairOut;\n    o.clip_pos = f.clip * vec4<f32>(v.pos, 1.0);\n    o.world_pos = v.pos;\n    o.world_norm = normalize(v.norm);\n    return o;\n}\n@fragment fn hair_surface(i: HairOut) -> @location(0) vec4<f32> {\n    let v = normalize(f.eye.xyz - i.world_pos);\n    let lit = eval_sun_pbr(normalize(i.world_norm), v, vec3<f32>(0.24, 0.16, 0.10), 0.45, 0.0);\n    return vec4<f32>(lit, 1.0);\n}\n"
+
+/// Dedicated forward clearcoat shader entry point matching `shaders/main.wgsl::coat_surface` (`342480d83`).
+pub const COAT_SURFACE_BODY_WGSL: str = "struct CoatIn { @location(0) pos: vec3<f32>, @location(1) norm: vec3<f32> }\nstruct CoatOut { @builtin(position) clip_pos: vec4<f32>, @location(0) world_pos: vec3<f32>, @location(1) world_norm: vec3<f32> }\n@vertex fn vs_coat(v: CoatIn) -> CoatOut {\n    var o: CoatOut;\n    o.clip_pos = f.clip * vec4<f32>(v.pos, 1.0);\n    o.world_pos = v.pos;\n    o.world_norm = normalize(v.norm);\n    return o;\n}\n@fragment fn coat_surface(i: CoatOut) -> @location(0) vec4<f32> {\n    let n = normalize(i.world_norm);\n    let v = normalize(f.eye.xyz - i.world_pos);\n    let base_lit = eval_sun_pbr(n, v, vec3<f32>(0.55, 0.05, 0.06), 0.25, 0.70);\n    let coat_lit = eval_sun_pbr(n, v, vec3<f32>(0.04, 0.04, 0.04), 0.10, 0.0);\n    return vec4<f32>(base_lit + coat_lit, 1.0);\n}\n"
+
+/// Dedicated lean transparent shader entry point matching `shaders/main.wgsl::transparent_plain` (`342480d83`).
+pub const TRANSPARENT_PLAIN_BODY_WGSL: str = "struct SheerIn { @location(0) pos: vec3<f32>, @location(1) norm: vec3<f32> }\nstruct SheerOut { @builtin(position) clip_pos: vec4<f32>, @location(0) world_pos: vec3<f32>, @location(1) world_norm: vec3<f32> }\n@vertex fn vs_sheer(v: SheerIn) -> SheerOut {\n    var o: SheerOut;\n    o.clip_pos = f.clip * vec4<f32>(v.pos, 1.0);\n    o.world_pos = v.pos;\n    o.world_norm = normalize(v.norm);\n    return o;\n}\n@fragment fn transparent_plain(i: SheerOut) -> @location(0) vec4<f32> {\n    let v = normalize(f.eye.xyz - i.world_pos);\n    let lit = eval_sun_pbr(normalize(i.world_norm), v, vec3<f32>(0.90, 0.70, 0.50), 0.20, 0.0);\n    return vec4<f32>(lit, 0.5);\n}\n"
+
+/// Frosted-glass refraction scene mip chain entry points matching `shaders/screen.wgsl::{scene_first, scene_level}` (`8554a6668`).
+pub const REFRACTION_MIP_BODY_WGSL: str = "@fragment fn scene_first(q: FullscreenQuad) -> @location(0) vec4<f32> {\n    return vec4<f32>(q.uv, 0.0, 0.5);\n}\n@fragment fn scene_level(q: FullscreenQuad) -> @location(0) vec4<f32> {\n    return vec4<f32>(q.uv, 0.0, 0.5);\n}\n"
+
+/// Assembles a complete WGSL module with precision aliases, `@group(0)` global declarations,
+/// optional lighting helpers, and body source (exact pattern of `crates/render/src/shader_source.rs`).
+pub fn link_shader(src: str, opts: ShaderLinkOpts) -> str {
+    let out: str = ""
+    if opts.ray_query {
+        out.push("enable wgpu_ray_query;\n")
+    }
+    if opts.enable_f16 {
+        out.push("enable f16;\n")
+    }
+    if opts.disable_derivative_uniformity {
+        out.push("diagnostic(off, derivative_uniformity);\n")
+    }
+    if opts.enable_f16 {
+        out.push("alias hp = f16;\nalias hp2 = vec2<f16>;\nalias hp3 = vec3<f16>;\nalias hp4 = vec4<f16>;\n")
+    } else {
+        out.push("alias hp = f32;\nalias hp2 = vec2<f32>;\nalias hp3 = vec3<f32>;\nalias hp4 = vec4<f32>;\n")
+    }
+    out.push(GLOBAL_WGSL_PRELUDE)
+    if opts.lighting {
+        out.push(LIGHTING_WGSL_SNIPPET)
+    }
+    out.push(src)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// WGSL Browser Built-in Function Shadowing Validator (`6b4edea07`)
+// ---------------------------------------------------------------------------
+// Mirrors `crates/render/tests/lost_stores.rs::hidden`: detects variable,
+// constant, override, or parameter declarations whose name hides one of the
+// 118 WGSL built-in functions that the same scope calls (accepted by desktop
+// naga/wgpu, rejected by WebGPU browsers).
+
+pub const WGSL_BUILTIN_FUNCTIONS: [str; 118] = [
+    "abs", "acos", "acosh", "all", "any", "arrayLength", "asin", "asinh", "atan", "atan2", "atanh",
+    "atomicAdd", "atomicAnd", "atomicCompareExchangeWeak", "atomicExchange", "atomicLoad",
+    "atomicMax", "atomicMin", "atomicOr", "atomicStore", "atomicSub", "atomicXor", "bitcast",
+    "ceil", "clamp", "cos", "cosh", "countLeadingZeros", "countOneBits", "countTrailingZeros",
+    "cross", "degrees", "determinant", "distance", "dot", "dot4I8Packed", "dot4U8Packed", "dpdx",
+    "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine", "exp", "exp2", "extractBits",
+    "faceForward", "firstLeadingBit", "firstTrailingBit", "floor", "fma", "fract", "frexp",
+    "fwidth", "fwidthCoarse", "fwidthFine", "insertBits", "inverseSqrt", "ldexp", "length", "log",
+    "log2", "max", "min", "mix", "modf", "normalize", "pack2x16float", "pack2x16snorm",
+    "pack2x16unorm", "pack4x8snorm", "pack4x8unorm", "pack4xI8", "pack4xI8Clamp", "pack4xU8",
+    "pack4xU8Clamp", "pow", "quantizeToF16", "radians", "reflect", "refract", "reverseBits",
+    "round", "saturate", "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step",
+    "storageBarrier", "tan", "tanh", "textureBarrier", "textureDimensions", "textureGather",
+    "textureGatherCompare", "textureLoad", "textureNumLayers", "textureNumLevels",
+    "textureNumSamples", "textureSample", "textureSampleBias", "textureSampleCompare",
+    "textureSampleCompareLevel", "textureSampleGrad", "textureSampleLevel", "textureStore",
+    "transpose", "trunc", "unpack2x16float", "unpack2x16snorm", "unpack2x16unorm",
+    "unpack4x8snorm", "unpack4x8unorm", "workgroupBarrier", "workgroupUniformLoad",
+]
+
+pub fn is_wgsl_builtin_fn(name: str) -> bool {
+    for i in 0u64..118u64 {
+        if WGSL_BUILTIN_FUNCTIONS[i] == name { return true }
+    }
+    false
+}
+
+priv fn wgsl_is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn wgsl_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn wgsl_strip_line_comments(text: str) -> Vec<u8> {
+    let n = text.len
+    let out = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    let in_comment = false
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 {
+            in_comment = false
+            out.push(b)
+            i += 1u64
+        } else if in_comment {
+            i += 1u64
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            in_comment = true
+            i += 2u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn wgsl_bytes_eq(buf: [u8], start: u64, end: u64, lit: str) -> bool {
+    let llen = lit.len
+    if end - start != llen { return false }
+    for k in 0u64..llen {
+        if buf[start + k] != lit.byte(k) { return false }
+    }
+    true
+}
+
+priv fn wgsl_trim_end(buf: [u8], end: u64) -> u64 {
+    let e = end
+    while e > 0u64 && wgsl_is_ws_byte(buf[e - 1u64]) { e -= 1u64 }
+    e
+}
+
+priv fn wgsl_trim_start(buf: [u8], start: u64, end: u64) -> u64 {
+    let s = start
+    while s < end && wgsl_is_ws_byte(buf[s]) { s += 1u64 }
+    s
+}
+
+priv fn wgsl_brace_level(buf: [u8], start: u64, end: u64, open_b: u8, close_b: u8) -> i32 {
+    let n = 0i32
+    for i in start..end {
+        if buf[i] == open_b { n += 1i32 }
+        else if buf[i] == close_b { n -= 1i32 }
+    }
+    n
+}
+
+priv fn wgsl_ends_with_kw(buf: [u8], end: u64, kw: str) -> Option<u64> {
+    let klen = kw.len
+    if end < klen { return .None }
+    let start = end - klen
+    if !wgsl_bytes_eq(buf, start, end, kw) { return .None }
+    if start > 0u64 && wgsl_is_word_byte(buf[start - 1u64]) { return .None }
+    .Some(start)
+}
+
+priv fn wgsl_rfind_lit(buf: [u8], end: u64, lit: str) -> Option<u64> {
+    let llen = lit.len
+    if end < llen { return .None }
+    let i = end - llen
+    loop {
+        if wgsl_bytes_eq(buf, i, i + llen, lit) { return .Some(i) }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+/// Returns 1-indexed line numbers in `text` where a WGSL variable, constant, override,
+/// or parameter hides a WGSL built-in function that its own scope calls (`6b4edea07`).
+pub fn find_wgsl_hidden_builtins(text: str) -> Vec<u64> {
+    let code = wgsl_strip_line_comments(text)
+    let buf = code.view_of()
+    let len = buf.len()
+
+    // Tokenize all identifier words as (start, end)
+    let words = Vec.new<(u64, u64)>()
+    let idx = 0u64
+    while idx < len {
+        if wgsl_is_word_byte(buf[idx]) {
+            let s = idx
+            while idx < len && wgsl_is_word_byte(buf[idx]) { idx += 1u64 }
+            words.push((s, idx))
+        } else {
+            idx += 1u64
+        }
+    }
+
+    let lines = Vec.new<u64>()
+    for wi in 0u64..words.len() {
+        let (at, wend) = words[wi]
+        let is_bi = false
+        for bi in 0u64..118u64 {
+            if wgsl_bytes_eq(buf, at, wend, WGSL_BUILTIN_FUNCTIONS[bi]) {
+                is_bi = true
+                break
+            }
+        }
+        if !is_bi { continue }
+
+        let before_end = wgsl_trim_end(buf, at)
+        // Handle `var<storage,read> name`
+        let plain_end = before_end
+        if before_end > 0u64 && buf[before_end - 1u64] == 62u8 { // '>'
+            if wgsl_rfind_lit(buf, before_end, "var<") is .Some(vpos) {
+                let bad_sep = false
+                for k in vpos..before_end {
+                    let c = buf[k]
+                    if c == 59u8 || c == 123u8 || c == 40u8 { bad_sep = true; break }
+                }
+                if !bad_sep { plain_end = vpos + 3u64 }
+            }
+        }
+
+        let kw_rest: Option<u64> = if wgsl_ends_with_kw(buf, plain_end, "let") is .Some(r) { .Some(r) }
+            else if wgsl_ends_with_kw(buf, plain_end, "const") is .Some(r) { .Some(r) }
+            else if wgsl_ends_with_kw(buf, plain_end, "override") is .Some(r) { .Some(r) }
+            else { wgsl_ends_with_kw(buf, plain_end, "var") }
+
+        let after_start = wgsl_trim_start(buf, wend, len)
+        let has_colon = after_start < len && buf[after_start] == 58u8 // ':'
+        let parameter = false
+        if has_colon {
+            if wgsl_rfind_lit(buf, at, "fn ") is .Some(fpos) {
+                let has_brace = false
+                for k in fpos..at {
+                    if buf[k] == 123u8 { has_brace = true; break }
+                }
+                if !has_brace && wgsl_brace_level(buf, fpos, at, 40u8, 41u8) > 0i32 {
+                    parameter = true
+                }
+            }
+        }
+
+        let scope_from = 0u64
+        let block_flag = false
+        let matched = false
+        if kw_rest is .Some(rest_end) {
+            matched = true
+            if wgsl_brace_level(buf, 0u64, before_end, 123u8, 125u8) == 0i32 {
+                scope_from = 0u64
+                block_flag = false
+            } else {
+                let semi_off = 0u64
+                for k in at..len {
+                    if buf[k] == 59u8 { semi_off = k - at; break }
+                }
+                scope_from = at + semi_off
+                let re = wgsl_trim_end(buf, rest_end)
+                block_flag = re > 0u64 && buf[re - 1u64] == 40u8 // '('
+            }
+        } else if parameter {
+            matched = true
+            scope_from = at
+            block_flag = true
+        }
+        if !matched { continue }
+
+        let scope_end = len
+        if scope_from > 0u64 {
+            let deep = 0i32
+            let limit = if block_flag { 1i32 } else { 0i32 }
+            for k in scope_from..len {
+                if buf[k] == 123u8 { deep += 1i32 }
+                else if buf[k] == 125u8 {
+                    deep -= 1i32
+                    if deep < limit { scope_end = k; break }
+                }
+            }
+        }
+
+        // Check if `name(` is called (not `.name(`) inside `[scope_from, scope_end)`
+        let called = false
+        for si in 0u64..words.len() {
+            let (ws, we) = words[si]
+            if ws < scope_from { continue }
+            if we > scope_end { break }
+            if we - ws != wend - at { continue }
+            let same = true
+            for k in 0u64..(wend - at) {
+                if buf[ws + k] != buf[at + k] { same = false; break }
+            }
+            if !same { continue }
+            if ws > scope_from && buf[ws - 1u64] == 46u8 { continue } // '.'
+            let ns = wgsl_trim_start(buf, we, scope_end)
+            if ns < scope_end && buf[ns] == 40u8 { // '('
+                called = true
+                break
+            }
+        }
+        if called {
+            let ln = 1u64
+            for k in 0u64..at {
+                if buf[k] == 10u8 { ln += 1u64 }
+            }
+            lines.push(ln)
+        }
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// WGSL Browser Operator Precedence & Vulkan Lost-Store Validators
+// (`crates/render/tests/lost_stores.rs::{unclear, mixes, stores}`)
+// ---------------------------------------------------------------------------
+
+priv fn wgsl_str_eq_slice(buf: [u8], s: u64, e: u64, lit: str) -> bool {
+    wgsl_bytes_eq(buf, s, e, lit)
+}
+
+priv fn wgsl_is_shift_op(op: str) -> bool {
+    op == "<<" || op == ">>"
+}
+
+priv fn wgsl_is_compare_op(op: str) -> bool {
+    op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">="
+}
+
+priv fn wgsl_is_bit_op(op: str) -> bool {
+    op == "&" || op == "|" || op == "^"
+}
+
+/// Whether these WGSL binary operators may stand side by side without parentheses (`lost_stores.rs::mixes`).
+priv fn wgsl_ops_mix(row: [str]) -> bool {
+    let n = row.len()
+    if n == 0u64 { return true }
+    let any_bit = false
+    for i in 0u64..n {
+        if wgsl_is_bit_op(row[i]) { any_bit = true; break }
+    }
+    if any_bit {
+        for i in 0u64..n {
+            if row[i] != row[0u64] { return false }
+        }
+        return true
+    }
+    let has_and = false
+    let has_or = false
+    for i in 0u64..n {
+        if row[i] == "&&" { has_and = true }
+        if row[i] == "||" { has_or = true }
+    }
+    if has_and && has_or { return false }
+
+    // Split by "&&" / "||"; each part has < 2 compares, and each compare side has < 2 ops if any is shift
+    let part_start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || row[i] == "&&" || row[i] == "||" {
+            let cmp_cnt = 0u64
+            let side_start = part_start
+            let j = part_start
+            while j <= i {
+                if j == i || wgsl_is_compare_op(row[j]) {
+                    if j < i { cmp_cnt += 1u64 }
+                    let side_len = j - side_start
+                    if side_len >= 2u64 {
+                        for k in side_start..j {
+                            if wgsl_is_shift_op(row[k]) { return false }
+                        }
+                    }
+                    side_start = j + 1u64
+                }
+                j += 1u64
+            }
+            if cmp_cnt >= 2u64 { return false }
+            part_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wgsl_starts_with_at(buf: [u8], pos: u64, end: u64, lit: str) -> bool {
+    let l = lit.len
+    if pos + l > end { return false }
+    wgsl_bytes_eq(buf, pos, pos + l, lit)
+}
+
+priv fn wgsl_is_template_head(buf: [u8], ns: u64, ne: u64) -> bool {
+    let prefixes: [str; 8] = ["array", "ptr", "atomic", "var", "bitcast", "vec", "mat", "texture_"]
+    for pi in 0u64..8u64 {
+        if wgsl_starts_with_at(buf, ns, ne, prefixes[pi]) { return true }
+    }
+    false
+}
+
+/// Returns 1-indexed line numbers in `text` with operators that a browser WGSL compiler
+/// refuses without explicit parentheses (`crates/render/tests/lost_stores.rs::unclear`).
+pub fn find_wgsl_unclear_operators(text: str) -> Vec<u64> {
+    let raw: [u8] = text
+    let total = raw.len()
+    let lines = Vec.new<u64>()
+    let open = Vec.new<Vec<str>>()
+    open.push(Vec.new<str>())
+    let value = false
+
+    let line_num = 0u64
+    let line_start = 0u64
+    while line_start <= total {
+        let line_end = line_start
+        while line_end < total && raw[line_end] != 10u8 { line_end += 1u64 }
+        // Trim optional '\r'
+        let eff_end = if line_end > line_start && raw[line_end - 1u64] == 13u8 { line_end - 1u64 } else { line_end }
+        // Strip '//' comment on this line
+        let code_end = eff_end
+        let ci = line_start
+        while ci + 1u64 < eff_end {
+            if raw[ci] == 47u8 && raw[ci + 1u64] == 47u8 {
+                code_end = ci
+                break
+            }
+            ci += 1u64
+        }
+        let name_s = line_start
+        let name_e = line_start
+        let at = line_start
+        while at < code_end {
+            let b = raw[at]
+            if wgsl_is_word_byte(b) || b == 46u8 {
+                let s = at
+                while at < code_end && (wgsl_is_word_byte(raw[at]) || raw[at] == 46u8) { at += 1u64 }
+                name_s = s
+                name_e = at
+                let is_kw = wgsl_str_eq_slice(raw, s, at, "return")
+                    || wgsl_str_eq_slice(raw, s, at, "if")
+                    || wgsl_str_eq_slice(raw, s, at, "while")
+                    || wgsl_str_eq_slice(raw, s, at, "switch")
+                    || wgsl_str_eq_slice(raw, s, at, "case")
+                    || wgsl_str_eq_slice(raw, s, at, "else")
+                value = !is_kw
+                continue
+            }
+            if wgsl_is_ws_byte(b) {
+                at += 1u64
+                continue
+            }
+            let template = b == 60u8 && wgsl_is_template_head(raw, name_s, name_e)
+            if value && template {
+                let deep = 0i32
+                while at < code_end {
+                    if raw[at] == 60u8 { deep += 1i32 }
+                    else if raw[at] == 62u8 { deep -= 1i32 }
+                    at += 1u64
+                    if deep == 0i32 { break }
+                }
+                name_s = at
+                name_e = at
+                continue
+            }
+            name_s = at
+            name_e = at
+
+            let multi: [str; 21] = [
+                "<<=", ">>=", "<<", ">>", "&&", "||", "==", "!=", "<=", ">=",
+                "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "->", "++", "--",
+            ]
+            let sign_len = 0u64
+            for mi in 0u64..21u64 {
+                if wgsl_starts_with_at(raw, at, code_end, multi[mi]) {
+                    sign_len = multi[mi].len
+                    break
+                }
+            }
+            if sign_len == 0u64 {
+                sign_len = 1u64
+            }
+            let sign_str = std.text.from_utf8_lossy(raw[at..(at + sign_len)])
+            at += sign_len
+
+            if sign_str == "(" || sign_str == "[" {
+                open.push(Vec.new<str>())
+                value = false
+                continue
+            }
+            if sign_str == "!" || sign_str == "~" || sign_str == "@" {
+                continue
+            }
+            let is_bin = sign_str == "+" || sign_str == "-" || sign_str == "*" || sign_str == "/" || sign_str == "%"
+                || sign_str == "&" || sign_str == "|" || sign_str == "^" || sign_str == "<<" || sign_str == ">>"
+                || sign_str == "&&" || sign_str == "||" || sign_str == "==" || sign_str == "!="
+                || sign_str == "<" || sign_str == ">" || sign_str == "<=" || sign_str == ">="
+            if is_bin {
+                if value {
+                    let top = open.len() - 1u64
+                    open[top].push(sign_str.clone())
+                }
+                value = false
+                continue
+            }
+            let ends = Vec.new<str>()
+            if sign_str == ")" || sign_str == "]" {
+                value = true
+                if !open.is_empty() {
+                    let popped = open.pop() catch { NotFound => Vec.new<str>() }
+                    ends = move popped
+                }
+            } else {
+                value = false
+                let top = open.len() - 1u64
+                ends = std.mem.replace(mut open[top], Vec.new<str>())
+            }
+            if open.is_empty() { open.push(Vec.new<str>()) }
+            if !wgsl_ops_mix(ends.view_of()) {
+                lines.push(line_num + 1u64)
+            }
+        }
+        line_num += 1u64
+        if line_end >= total { break }
+        line_start = line_end + 1u64
+    }
+    lines
+}
+
+priv fn wgsl_is_uint_lit(buf: [u8], s: u64, e: u64) -> bool {
+    let te = e
+    while te > s && (buf[te - 1u64] == 117u8 || buf[te - 1u64] == 105u8) { te -= 1u64 } // 'u' | 'i'
+    if te <= s { return false }
+    for k in s..te {
+        if buf[k] < 48u8 || buf[k] > 57u8 { return false }
+    }
+    true
+}
+
+priv fn wgsl_declared_var(buf: [u8], before_end: u64, name_s: u64, name_e: u64) -> Option<(bool, u64, u64)> {
+    let nlen = name_e - name_s
+    let found: Option<(bool, u64, u64)> = .None
+    let i = 0u64
+    while i + 3u64 <= before_end {
+        if wgsl_bytes_eq(buf, i, i + 3u64, "var")
+            && (i == 0u64 || !wgsl_is_word_byte(buf[i - 1u64]))
+            && (i + 3u64 == before_end || !wgsl_is_word_byte(buf[i + 3u64]))
+        {
+            let r = i + 3u64
+            let space_s = r
+            let space_e = r
+            if r < before_end && buf[r] == 60u8 { // '<'
+                let close = r + 1u64
+                while close < before_end && buf[close] != 62u8 { close += 1u64 }
+                if close < before_end {
+                    space_s = r + 1u64
+                    space_e = close
+                    r = close + 1u64
+                } else {
+                    r = r + 1u64
+                }
+            }
+            while r < before_end && wgsl_is_ws_byte(buf[r]) { r += 1u64 }
+            if r + nlen <= before_end {
+                let eq = true
+                for k in 0u64..nlen {
+                    if buf[r + k] != buf[name_s + k] { eq = false; break }
+                }
+                if eq && (r + nlen == before_end || !wgsl_is_word_byte(buf[r + nlen])) {
+                    let ks = r + nlen
+                    while ks < before_end && (buf[ks] == 32u8 || buf[ks] == 58u8 || buf[ks] == 61u8) { ks += 1u64 }
+                    let is_buf = wgsl_starts_with_at(buf, space_s, space_e, "storage")
+                        || wgsl_starts_with_at(buf, space_s, space_e, "workgroup")
+                    found = .Some((is_buf, ks, before_end))
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn wgsl_counted_loop(buf: [u8], before_end: u64, idx_s: u64, idx_e: u64) -> bool {
+    let idx_len = idx_e - idx_s
+    let deep = 0i32
+    let at = before_end
+    while at > 0u64 {
+        at -= 1u64
+        let b = buf[at]
+        if b == 125u8 { // '}'
+            deep += 1i32
+        } else if b == 123u8 && deep > 0i32 { // '{'
+            deep -= 1i32
+        } else if b == 123u8 {
+            let head_s = at
+            while head_s > 0u64 && buf[head_s - 1u64] != 123u8 && buf[head_s - 1u64] != 125u8 {
+                head_s -= 1u64
+            }
+            // Find last "for" in [head_s, at)
+            let for_pos: Option<u64> = .None
+            let k = head_s
+            while k + 3u64 <= at {
+                if wgsl_bytes_eq(buf, k, k + 3u64, "for") { for_pos = .Some(k) }
+                k += 1u64
+            }
+            let .Some(open) = for_pos else { continue }
+            // Split [open, at) on ';' — require exactly 3 parts
+            let s1: Option<u64> = .None
+            let s2: Option<u64> = .None
+            let semi_cnt = 0u64
+            for p in open..at {
+                if buf[p] == 59u8 {
+                    semi_cnt += 1u64
+                    if semi_cnt == 1u64 { s1 = .Some(p) }
+                    else if semi_cnt == 2u64 { s2 = .Some(p) }
+                }
+            }
+            if semi_cnt != 2u64 { continue }
+            let .Some(p1) = s1 else { continue }
+            let .Some(p2) = s2 else { continue }
+            let f = open + 3u64
+            while f < p1 && (buf[f] == 32u8 || buf[f] == 40u8) { f += 1u64 }
+            if wgsl_starts_with_at(buf, f, p1, "var") { f += 3u64 }
+            while f < p1 && wgsl_is_ws_byte(buf[f]) { f += 1u64 }
+            if f + idx_len > p1 { continue }
+            let eq = true
+            for c in 0u64..idx_len { if buf[f + c] != buf[idx_s + c] { eq = false; break } }
+            if !eq || (f + idx_len < p1 && wgsl_is_word_byte(buf[f + idx_len])) { continue }
+
+            let l = p1 + 1u64
+            while l < p2 && wgsl_is_ws_byte(buf[l]) { l += 1u64 }
+            if l + idx_len > p2 { return false }
+            let eq2 = true
+            for c in 0u64..idx_len { if buf[l + c] != buf[idx_s + c] { eq2 = false; break } }
+            if !eq2 { return false }
+            let e_s = l + idx_len
+            while e_s < p2 && (buf[e_s] == 32u8 || buf[e_s] == 60u8 || buf[e_s] == 61u8) { e_s += 1u64 }
+            let e_e = wgsl_trim_end(buf, p2)
+            while e_s < e_e && wgsl_is_ws_byte(buf[e_s]) { e_s += 1u64 }
+            return wgsl_is_uint_lit(buf, e_s, e_e)
+        }
+    }
+    false
+}
+
+/// Returns 1-indexed line numbers of dynamic vector-component stores that Vulkan drivers
+/// can drop (`crates/render/tests/lost_stores.rs::stores`).
+pub fn find_wgsl_lost_stores(text: str) -> Vec<u64> {
+    let code = wgsl_strip_line_comments(text)
+    let buf = code.view_of()
+    let len = buf.len()
+    let lines = Vec.new<u64>()
+
+    for end in 0u64..len {
+        if buf[end] != 93u8 { continue } // ']'
+        let nxt = wgsl_trim_start(buf, end + 1u64, len)
+        let op = nxt
+        while op < len {
+            let b = buf[op]
+            if b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 37u8 || b == 38u8 || b == 124u8 || b == 94u8 {
+                op += 1u64
+            } else { break }
+        }
+        if op >= len || buf[op] != 61u8 { continue } // '='
+        if op + 1u64 < len && (buf[op + 1u64] == 61u8 || buf[op + 1u64] == 62u8) { continue } // "==" or "=>"
+
+        // Walk back over `root.field[index][index]`
+        let at = end + 1u64
+        let deep = 0i32
+        let close = end
+        let idx_starts = Vec.new<u64>()
+        let idx_ends = Vec.new<u64>()
+        while at > 0u64 {
+            let from = at - 1u64
+            let b = buf[from]
+            if b == 93u8 { // ']'
+                if deep == 0i32 { close = from }
+                deep += 1i32
+            } else if b == 91u8 { // '['
+                deep -= 1i32
+                if deep < 0i32 { break }
+                if deep == 0i32 {
+                    let is = wgsl_trim_start(buf, from + 1u64, close)
+                    let ie = wgsl_trim_end(buf, close)
+                    idx_starts.push(is)
+                    idx_ends.push(ie)
+                }
+            } else if deep > 0i32 || wgsl_is_word_byte(b) || b == 46u8 {
+                // keep walking
+            } else {
+                break
+            }
+            at = from
+        }
+        if idx_starts.is_empty() { continue }
+        // Root identifier at `at..end`
+        let root_s = at
+        let root_e = at
+        while root_e < end && wgsl_is_word_byte(buf[root_e]) { root_e += 1u64 }
+        if root_e <= root_s { continue }
+        let rb0 = buf[root_s]
+        let alpha = (rb0 >= 65u8 && rb0 <= 90u8) || (rb0 >= 97u8 && rb0 <= 122u8) || rb0 == 95u8
+        if !alpha { continue }
+
+        let idx0_s = idx_starts[0u64]
+        let idx0_e = idx_ends[0u64]
+        if wgsl_is_uint_lit(buf, idx0_s, idx0_e) { continue }
+
+        let .Some((is_buf, ks_init, ke_init)) = wgsl_declared_var(buf, at, root_s, root_e) else { continue }
+        let kind_s = ks_init
+        let kind_e = ke_init
+        // If `root.field[...]`, look up field type in struct definition
+        if root_e < end && buf[root_e] == 46u8 {
+            let fs = root_e + 1u64
+            let fe = fs
+            while fe < end && wgsl_is_word_byte(buf[fe]) { fe += 1u64 }
+            let flen = fe - fs
+            kind_s = 0u64
+            kind_e = 0u64
+            let p = 0u64
+            while p + flen <= len {
+                if (p == 0u64 || !wgsl_is_word_byte(buf[p - 1u64])) {
+                    let eq = true
+                    for c in 0u64..flen { if buf[p + c] != buf[fs + c] { eq = false; break } }
+                    if eq {
+                        let cpos = wgsl_trim_start(buf, p + flen, len)
+                        if cpos < len && buf[cpos] == 58u8 { // ':'
+                            kind_s = wgsl_trim_start(buf, cpos + 1u64, len)
+                            kind_e = len
+                            break
+                        }
+                    }
+                }
+                p += 1u64
+            }
+        }
+        let whole = wgsl_starts_with_at(buf, kind_s, kind_e, "array") && idx_starts.len() == 1u64
+        if !is_buf && !whole && !wgsl_counted_loop(buf, at, idx0_s, idx0_e) {
+            let ln = 1u64
+            for k in 0u64..at { if buf[k] == 10u8 { ln += 1u64 } }
+            lines.push(ln)
+        }
+    }
+    lines
+}

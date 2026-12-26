@@ -1,0 +1,694 @@
+/// What stays loaded of a scene, in several files (`crates/art/src/scene/foundation.rs`, `0bb59db6d`).
+///
+/// `foundation.mesh` holds the fixed scenery and small models. Each large model (`>= 256 KiB`
+/// resident geometry) gets its own content-addressed file `foundation-{32-hex-blake3}.mesh` so
+/// changing one model leaves all other models' files unchanged. Players concatenate `foundation.mesh`
+/// followed by its parts in name order, and `Geometry.decode_for` reconstructs the exact bit-identical
+/// stream while refusing any missing or damaged file with the name of its model.
+///
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI; native + `wasm32` clean.
+namespace art
+
+/// Minimum resident geometry weight (256 KiB) for a model to get its own foundation file.
+pub const FOUNDATION_LARGE: u64 = 256u64 << 10u64
+
+/// Prefix before the 32-hex BLAKE3 content digest in each large model's foundation file name.
+pub const FOUNDATION_PREFIX: str = "foundation-"
+
+/// One additional content-addressed file of a scene's foundation (`foundation::Part`).
+pub struct FoundationPart {
+    pub name: str
+    pub bytes: u64
+    /// Sources of the models stored in this file (more than one if identical contents).
+    pub models: Vec<str>
+    /// Start places `[vertices, indices, keys, packed, deltas, traced]` in the whole stream.
+    pub at: Vec<[u32; 6]>
+}
+
+pub fn FoundationPart.clone_part(p: FoundationPart) -> FoundationPart {
+    let models = Vec.with_capacity<str>(p.models.len())
+    for i in 0u64..p.models.len() { models.push(p.models[i].clone()) }
+    let at = Vec.with_capacity<[u32; 6]>(p.at.len())
+    for i in 0u64..p.at.len() { at.push(p.at[i]) }
+    FoundationPart { name: p.name.clone(), bytes: p.bytes, models: move models, at: move at }
+}
+
+pub fn FoundationPart.to_json(p: FoundationPart) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    b.push_str("{\"name\":")
+    std.json.push_str_with(mut b, p.name, opt)
+    b.push_str(",\"bytes\":")
+    b.push_u64(p.bytes)
+    b.push_str(",\"models\":[")
+    for i in 0u64..p.models.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        std.json.push_str_with(mut b, p.models[i], opt)
+    }
+    b.push_str("],\"at\":[")
+    for i in 0u64..p.at.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let pl = p.at[i]
+        b.push_byte(91u8)
+        for k in 0u64..6u64 {
+            if k > 0u64 { b.push_byte(44u8) }
+            b.push_u64(pl[k].to_u64())
+        }
+        b.push_byte(93u8)
+    }
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn FoundationPart.from_json(v: std.json.Value) -> Option<FoundationPart> {
+    let name = match v.get_view("name") {
+        .Some(.Str { value }) => value.clone()
+        _ => return .None
+    }
+    let bytes = match v.get_view("bytes") {
+        .Some(bv) => match bv.as_u64() { .Some(n) => n, .None => return .None }
+        .None => 0u64
+    }
+    let models = Vec.new<str>()
+    if v.get_view("models") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { models.push(value.clone()) }
+        }
+    }
+    let at = Vec.new<[u32; 6]>()
+    if v.get_view("at") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .List { items: coords } {
+                if coords.len() == 6u64 {
+                    let pl: [u32; 6] = [0u32; 6]
+                    let ok = true
+                    for k in 0u64..6u64 {
+                        match coords[k].as_u64() {
+                            .Some(c) => if c <= 0xffff_ffffu64 { pl[k] = c.to_u32() } else { ok = false }
+                            .None => ok = false
+                        }
+                    }
+                    if ok { at.push(pl) }
+                }
+            }
+        }
+    }
+    .Some(FoundationPart { name, bytes, models: move models, at: move at })
+}
+
+/// What one large model occupies in the concatenated resident stream (`foundation::Share`).
+@derive(Copy, Eq, Show)
+pub struct FoundationShare {
+    pub slot: u32
+    pub from: [u32; 6]
+    pub to: [u32; 6]
+}
+
+@inline
+pub fn FoundationShare.range_len(s: FoundationShare, list: u64) -> u64 {
+    if s.to[list] >= s.from[list] { (s.to[list] - s.from[list]).to_u64() } else { 0u64 }
+}
+
+/// Approximate packed geometry byte weight of a model's resident stream (`foundation::weight`).
+@inline @deterministic
+pub fn foundation_weight(stream: VisualStream) -> u64 {
+    stream.vertices.len() * 16u64 + stream.indices.len() * 4u64
+}
+
+/// Repeat the last vertex up to a `VISUAL_PACK_GROUP` (1,024-vertex) border (`foundation::pad`).
+@deterministic
+pub fn foundation_pad(mut stream: VisualStream) {
+    let n = stream.vertices.len()
+    if n == 0u64 { return }
+    let target = next_multiple_of_u64(n, VISUAL_PACK_GROUP)
+    if target == n { return }
+    let last = stream.vertices[n - 1u64]
+    stream.vertices.reserve(target - n)
+    for _ in n..target {
+        stream.vertices.push(last)
+    }
+}
+
+/// Appends a cooked model stream to `base` following `crates/art/src/visual/cook.rs`:
+/// pads large clustered resident models onto 1,024-vertex group borders and records their `FoundationShare`.
+@deterministic
+pub fn foundation_cook_append(
+    mut base: VisualStream,
+    model: VisualStream,
+    slot: u32,
+    clusters: bool,
+    own_page: bool,
+    mut shares: Vec<FoundationShare>,
+) -> (u32, u32) {
+    let large = clusters && !own_page && foundation_weight(model) >= FOUNDATION_LARGE
+    if large {
+        foundation_pad(mut base)
+    }
+    let from: [u32; 6] = [
+        base.vertices.len().to_u32(),
+        base.indices.len().to_u32(),
+        base.keys.len().to_u32(),
+        base.packed.len().to_u32(),
+        base.deltas.len().to_u32(),
+        0u32,
+    ]
+    let vertex_base = if own_page { 0u32 } else { base.vertices.len().to_u32() }
+    let vertex_count = model.vertices.len().to_u32()
+    if !own_page {
+        for i in 0u64..model.indices.len() {
+            base.indices.push(model.indices[i] + vertex_base)
+        }
+        for i in 0u64..model.keys.len() { base.keys.push(model.keys[i]) }
+        for i in 0u64..model.packed.len() { base.packed.push(model.packed[i]) }
+        for i in 0u64..model.vertices.len() { base.vertices.push(model.vertices[i]) }
+        for i in 0u64..model.deltas.len() { base.deltas.push(model.deltas[i]) }
+        if large {
+            foundation_pad(mut base)
+            let to: [u32; 6] = [
+                base.vertices.len().to_u32(),
+                base.indices.len().to_u32(),
+                base.keys.len().to_u32(),
+                base.packed.len().to_u32(),
+                base.deltas.len().to_u32(),
+                0u32,
+            ]
+            shares.push(FoundationShare { slot, from, to })
+        }
+    }
+    (vertex_base, vertex_count)
+}
+
+/// Fills in traced-triangle `[from[5], to[5]]` spans on `shares` from coarse ray runs
+/// (`crates/art/src/props.rs::cook_lit`).
+@deterministic
+pub fn foundation_attach_traced_runs(shares: [FoundationShare], coarse_runs: [(u32, [u32; 2])]) -> Vec<FoundationShare> {
+    let out = Vec.with_capacity<FoundationShare>(shares.len())
+    let end: u32 = 0u32
+    for i in 0u64..shares.len() {
+        let s = shares[i]
+        let from_t: u32 = 0xffff_ffffu32
+        let to_t: u32 = end
+        for j in 0u64..coarse_runs.len() {
+            let (slot, piece) = coarse_runs[j]
+            if slot == s.slot && piece[1u64] > 0u32 {
+                if piece[0u64] < from_t { from_t = piece[0u64] }
+                let hi = piece[0u64] + piece[1u64]
+                if hi > to_t { to_t = hi }
+            }
+        }
+        s.from[5u64] = min_u32(from_t, to_t)
+        s.to[5u64] = to_t
+        end = to_t
+        out.push(s)
+    }
+    out
+}
+
+priv fn renumber_groups_sub(mut groups: Vec<u32>, start: u64, end: u64, sub: u32) {
+    let at = start
+    while at < end {
+        let .Some(h) = PackHead.read_at(groups.view_of(), at) else { break }
+        groups[at] = std.u32.wrapping_sub(groups[at], sub)
+        at += h.blocks * VISUAL_PACK_BLOCK
+    }
+}
+
+priv fn renumber_groups_add(mut groups: Vec<u32>, start: u64, end: u64, add: u32) {
+    let at = start
+    while at < end {
+        let .Some(h) = PackHead.read_at(groups.view_of(), at) else { break }
+        groups[at] = std.u32.wrapping_add(groups[at], add)
+        at += h.blocks * VISUAL_PACK_BLOCK
+    }
+}
+
+priv fn renumber_rest_groups(mut groups: Vec<u32>, shares: [FoundationShare]) {
+    let at: u64 = 0u64
+    while at < groups.len() {
+        let .Some(h) = PackHead.read_at(groups.view_of(), at) else { break }
+        let idx = groups[at]
+        let removed: u32 = 0u32
+        for si in 0u64..shares.len() {
+            if shares[si].from[0u64] <= idx {
+                removed += shares[si].to[0u64] - shares[si].from[0u64]
+            } else {
+                break
+            }
+        }
+        groups[at] = idx - removed
+        at += h.blocks * VISUAL_PACK_BLOCK
+    }
+}
+
+priv fn own_vertex_index(i: u32, shares: [FoundationShare]) -> u32 {
+    let removed: u32 = 0u32
+    for si in 0u64..shares.len() {
+        if shares[si].from[0u64] <= i {
+            removed += shares[si].to[0u64] - shares[si].from[0u64]
+        } else {
+            break
+        }
+    }
+    i - removed
+}
+
+priv fn group_word_at(starts: [u32], total_words: u64, vertex: u64) -> u64 {
+    let g = div_ceil_u64(vertex, VISUAL_PACK_GROUP)
+    if g < starts.len() { starts[g].to_u64() * VISUAL_PACK_BLOCK } else { total_words }
+}
+
+/// Takes the large models of `shares` (ordered along the stream) out of `whole` (`foundation::split`).
+@deterministic
+pub fn foundation_split(whole: VisualStream, shares: [FoundationShare]) -> (VisualStream, Vec<VisualStream>) {
+    let starts = pack_starts(whole.groups.view_of())
+    let total_words = whole.groups.len()
+    let parts = Vec.with_capacity<VisualStream>(shares.len())
+
+    for si in 0u64..shares.len() {
+        let s = shares[si]
+        let base = s.from[0u64]
+        let v0 = s.from[0u64].to_u64(); let v1 = s.to[0u64].to_u64()
+        let i0 = s.from[1u64].to_u64(); let i1 = s.to[1u64].to_u64()
+        let k0 = s.from[2u64].to_u64(); let k1 = s.to[2u64].to_u64()
+        let p0 = s.from[3u64].to_u64(); let p1 = s.to[3u64].to_u64()
+        let d0 = s.from[4u64].to_u64(); let d1 = s.to[4u64].to_u64()
+        let t0 = s.from[5u64].to_u64(); let t1 = s.to[5u64].to_u64()
+        let w0 = group_word_at(starts.view_of(), total_words, v0)
+        let w1 = group_word_at(starts.view_of(), total_words, v1)
+
+        let pv = Vec.with_capacity<ModelVertex>(v1 - v0)
+        for j in v0..v1 { pv.push(whole.vertices[j]) }
+        let pi = Vec.with_capacity<u32>(i1 - i0)
+        for j in i0..i1 { pi.push(whole.indices[j] - base) }
+        let pk = Vec.with_capacity<VisualKey>(k1 - k0)
+        for j in k0..k1 { pk.push(whole.keys[j]) }
+        let pp = Vec.with_capacity<u32>(p1 - p0)
+        for j in p0..p1 { pp.push(whole.packed[j]) }
+        let pd = Vec.with_capacity<MorphDelta>(d1 - d0)
+        for j in d0..d1 { pd.push(whole.deltas[j]) }
+        let pt = Vec.with_capacity<u32>(t1 - t0)
+        for j in t0..t1 { pt.push(whole.traced[j] - base) }
+        let pg = Vec.with_capacity<u32>(w1 - w0)
+        for j in w0..w1 { pg.push(whole.groups[j]) }
+        let pg_len = pg.len()
+        renumber_groups_sub(mut pg, 0u64, pg_len, base)
+
+        parts.push(VisualStream {
+            vertices: move pv
+            indices: move pi
+            keys: move pk
+            packed: move pp
+            deltas: move pd
+            traced: move pt
+            groups: move pg
+            triangles: Vec.new<u32>()
+        })
+    }
+
+    // Build `rest`: everything not taken by `shares`, renumbered to its own compact vertex space
+    let rv = Vec.new<ModelVertex>(); let at_v: u64 = 0u64
+    let ri = Vec.new<u32>(); let at_i: u64 = 0u64
+    let rk = Vec.new<VisualKey>(); let at_k: u64 = 0u64
+    let rp = Vec.new<u32>(); let at_p: u64 = 0u64
+    let rd = Vec.new<MorphDelta>(); let at_d: u64 = 0u64
+    let rt = Vec.new<u32>(); let at_t: u64 = 0u64
+    let rg = Vec.new<u32>(); let at_g: u64 = 0u64
+
+    for si in 0u64..shares.len() {
+        let s = shares[si]
+        for j in at_v..s.from[0u64].to_u64() { rv.push(whole.vertices[j]) }
+        at_v = s.to[0u64].to_u64()
+        for j in at_i..s.from[1u64].to_u64() { ri.push(own_vertex_index(whole.indices[j], shares)) }
+        at_i = s.to[1u64].to_u64()
+        for j in at_k..s.from[2u64].to_u64() { rk.push(whole.keys[j]) }
+        at_k = s.to[2u64].to_u64()
+        for j in at_p..s.from[3u64].to_u64() { rp.push(whole.packed[j]) }
+        at_p = s.to[3u64].to_u64()
+        for j in at_d..s.from[4u64].to_u64() { rd.push(whole.deltas[j]) }
+        at_d = s.to[4u64].to_u64()
+        for j in at_t..s.from[5u64].to_u64() { rt.push(own_vertex_index(whole.traced[j], shares)) }
+        at_t = s.to[5u64].to_u64()
+        let gw0 = group_word_at(starts.view_of(), total_words, s.from[0u64].to_u64())
+        let gw1 = group_word_at(starts.view_of(), total_words, s.to[0u64].to_u64())
+        for j in at_g..gw0 { rg.push(whole.groups[j]) }
+        at_g = gw1
+    }
+    for j in at_v..whole.vertices.len() { rv.push(whole.vertices[j]) }
+    for j in at_i..whole.indices.len() { ri.push(own_vertex_index(whole.indices[j], shares)) }
+    for j in at_k..whole.keys.len() { rk.push(whole.keys[j]) }
+    for j in at_p..whole.packed.len() { rp.push(whole.packed[j]) }
+    for j in at_d..whole.deltas.len() { rd.push(whole.deltas[j]) }
+    for j in at_t..whole.traced.len() { rt.push(own_vertex_index(whole.traced[j], shares)) }
+    for j in at_g..total_words { rg.push(whole.groups[j]) }
+    renumber_rest_groups(mut rg, shares)
+
+    let rest = VisualStream {
+        vertices: move rv
+        indices: move ri
+        keys: move rk
+        packed: move rp
+        deltas: move rd
+        traced: move rt
+        groups: move rg
+        triangles: Vec.new<u32>()
+    }
+    (move rest, move parts)
+}
+
+/// List lengths of a packed `VisualStream` (`foundation::lengths`).
+@deterministic
+pub fn foundation_lengths(s: VisualStream) -> [u64; 6] {
+    let hs = pack_heads(s.groups.view_of())
+    let verts: u64 = 0u64
+    for i in 0u64..hs.len() { verts += hs[i].count }
+    [verts, s.indices.len(), s.keys.len(), s.packed.len(), s.deltas.len(), s.traced.len()]
+}
+
+priv fn read_u32_checked(file: [u8], at: u64) -> Option<u64> {
+    if at + 4u64 > file.len() { return .None }
+    .Some(read_u32_le(file, at).to_u64())
+}
+
+/// Inspects the list lengths & block count of a `VIZ6` part file without allocating (`foundation::lengths_in`).
+@deterministic
+pub fn foundation_lengths_in(file: [u8]) -> Option<([u64; 6], u64)> {
+    let .Some(vertices) = read_u32_checked(file, 4u64) else { return .None }
+    let .Some(indices) = read_u32_checked(file, 8u64) else { return .None }
+    let .Some(keys) = read_u32_checked(file, 12u64) else { return .None }
+    let .Some(blocks) = read_u32_checked(file, 16u64) else { return .None }
+    let .Some(triangles) = read_u32_checked(file, 20u64) else { return .None }
+    let geom_words = blocks * VISUAL_PACK_BLOCK + (if triangles == 0u64 { indices } else { triangles })
+    let at = 24u64 + geom_words * 4u64 + keys * VISUAL_KEY_BYTES
+    let .Some(packed) = read_u32_checked(file, at) else { return .None }
+    at += 4u64 + packed * 4u64
+    let .Some(deltas) = read_u32_checked(file, at) else { return .None }
+    at += 4u64 + deltas * MORPH_DELTA_BYTES
+    let traced: u64 = if at == file.len() {
+        0u64
+    } else {
+        match read_u32_checked(file, at + 4u64) {
+            .Some(t) => t
+            .None => return .None
+        }
+    }
+    let end = at + (if traced == 0u64 { 0u64 } else { 8u64 + traced * 4u64 })
+    if end != file.len() { return .None }
+    .Some(([vertices, indices, keys, packed, deltas, traced], blocks))
+}
+
+priv struct FoundationJoin {
+    out: VisualStream
+    rest: VisualStream
+    starts: Vec<u32>
+    all: [u64; 6]
+    used: [u64; 6]
+    have: [u64; 6]
+}
+
+priv fn FoundationJoin.new(move rest: VisualStream, counts: [u64; 6], blocks: u64) -> FoundationJoin {
+    let out = VisualStream.new()
+    out.indices.reserve(counts[1u64])
+    out.keys.reserve(counts[2u64])
+    out.packed.reserve(counts[3u64])
+    out.deltas.reserve(counts[4u64])
+    out.traced.reserve(counts[5u64])
+    out.groups.reserve(blocks * VISUAL_PACK_BLOCK)
+    let starts = pack_starts(rest.groups.view_of())
+    let all = foundation_lengths(rest)
+    FoundationJoin {
+        out: move out
+        rest: move rest
+        starts: move starts
+        all
+        used: [0u64; 6]
+        have: [0u64; 6]
+    }
+}
+
+priv fn FoundationJoin.rest_to(mut j: FoundationJoin, to: [u64; 6]) -> bool {
+    for k in 0u64..6u64 {
+        if to[k] < j.used[k] || to[k] > j.all[k] { return false }
+    }
+    let by = (j.have[0u64] - j.used[0u64]).to_u32()
+    for i in j.used[1u64]..to[1u64] { j.out.indices.push(std.u32.wrapping_add(j.rest.indices[i], by)) }
+    for i in j.used[2u64]..to[2u64] { j.out.keys.push(j.rest.keys[i]) }
+    for i in j.used[3u64]..to[3u64] { j.out.packed.push(j.rest.packed[i]) }
+    for i in j.used[4u64]..to[4u64] { j.out.deltas.push(j.rest.deltas[i]) }
+    for i in j.used[5u64]..to[5u64] { j.out.traced.push(std.u32.wrapping_add(j.rest.traced[i], by)) }
+    let w0 = group_word_at(j.starts.view_of(), j.rest.groups.len(), j.used[0u64])
+    let w1 = group_word_at(j.starts.view_of(), j.rest.groups.len(), to[0u64])
+    if w0 > w1 || w1 > j.rest.groups.len() { return false }
+    let gstart = j.out.groups.len()
+    for i in w0..w1 { j.out.groups.push(j.rest.groups[i]) }
+    let gend = j.out.groups.len()
+    renumber_groups_add(mut j.out.groups, gstart, gend, by)
+    for k in 0u64..6u64 {
+        j.have[k] += to[k] - j.used[k]
+    }
+    j.used = to
+    true
+}
+
+priv fn FoundationJoin.add_part(mut j: FoundationJoin, at: [u32; 6], part: VisualStream) -> bool {
+    let own = foundation_lengths(part)
+    if (at[0u64].to_u64() % VISUAL_PACK_GROUP) != 0u64
+        || own[0u64] == 0u64
+        || (own[0u64] % VISUAL_PACK_GROUP) != 0u64
+    {
+        return false
+    }
+    let to: [u64; 6] = j.used
+    for k in 0u64..6u64 {
+        let atk = at[k].to_u64()
+        if atk < j.have[k] { return false }
+        to[k] += atk - j.have[k]
+    }
+    if !j.rest_to(to) { return false }
+    let vbase = at[0u64]
+    for i in 0u64..part.indices.len() { j.out.indices.push(std.u32.wrapping_add(part.indices[i], vbase)) }
+    for i in 0u64..part.keys.len() { j.out.keys.push(part.keys[i]) }
+    for i in 0u64..part.packed.len() { j.out.packed.push(part.packed[i]) }
+    for i in 0u64..part.deltas.len() { j.out.deltas.push(part.deltas[i]) }
+    for i in 0u64..part.traced.len() { j.out.traced.push(std.u32.wrapping_add(part.traced[i], vbase)) }
+    let gstart = j.out.groups.len()
+    for i in 0u64..part.groups.len() { j.out.groups.push(part.groups[i]) }
+    let gend = j.out.groups.len()
+    renumber_groups_add(mut j.out.groups, gstart, gend, vbase)
+    for k in 0u64..6u64 {
+        j.have[k] += own[k]
+    }
+    true
+}
+
+priv fn FoundationJoin.finish(move j: FoundationJoin) -> Option<VisualStream> {
+    if !j.rest_to(j.all) { return .None }
+    j.out.unpack()
+    .Some(move j.out)
+}
+
+priv fn join_str_comma(items: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(items[i])
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn foundation_fault(part: FoundationPart) -> str {
+    "invalid geometry of ${join_str_comma(part.models.view_of())} in ${part.name}.mesh"
+}
+
+priv fn place_lt(a: [u32; 6], b: [u32; 6]) -> bool {
+    for k in 0u64..6u64 {
+        if a[k] != b[k] { return a[k] < b[k] }
+    }
+    false
+}
+
+priv struct PlacementItem {
+    at: [u32; 6]
+    part_idx: u64
+    file_start: u64
+    file_end: u64
+}
+
+priv fn sort_placement_items(mut items: Vec<PlacementItem>) {
+    let n = items.len()
+    for i in 1u64..n {
+        let key = items[i]
+        let j = i
+        while j > 0u64 && place_lt(key.at, items[j - 1u64].at) {
+            items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items[j] = key
+    }
+}
+
+priv fn str_prefix32(s: str) -> str {
+    let b: [u8] = s
+    if b.len() <= 32u64 { return s.clone() }
+    std.text.from_utf8_lossy(b[0u64..32u64])
+}
+
+/// Reconstructs the complete `VisualStream` from `rest` (`foundation.mesh` visual suffix) and
+/// concatenated `files` (each `FoundationPart` in `page.parts` order) (`foundation::whole`).
+pub fn foundation_whole(
+    page: ScenePage,
+    rest_bytes: [u8],
+    files: [u8],
+    native: bool,
+) -> VisualStream fails { ArtError } {
+    let rest = VisualStream.packed_for(rest_bytes, native)?
+    if rest.groups.is_empty() != rest.indices.is_empty() {
+        fail .InvalidFormat("the foundation has files of models, but its own are not packed")
+    }
+    let items = Vec.new<PlacementItem>()
+    let all = foundation_lengths(rest)
+    let blocks = rest.blocks()
+    let fpos: u64 = 0u64
+
+    for pi in 0u64..page.parts.len() {
+        let part = page.parts[pi]
+        if fpos + part.bytes > files.len() {
+            fail .InvalidData(foundation_fault(part))
+        }
+        let fstart = fpos
+        let fend = fpos + part.bytes
+        let fslice = files[fstart..fend]
+        let .Some((own, own_blocks)) = foundation_lengths_in(fslice) else {
+            fail .InvalidData(foundation_fault(part))
+        }
+        for ai in 0u64..part.at.len() {
+            for k in 0u64..6u64 {
+                all[k] = std.u64.saturating_add(all[k], own[k])
+            }
+            blocks = std.u64.saturating_add(blocks, own_blocks)
+            items.push(PlacementItem { at: part.at[ai], part_idx: pi, file_start: fstart, file_end: fend })
+        }
+        fpos = fend
+    }
+
+    if page.visual_vertices.to_u64() != all[0u64]
+        || page.visual_indices.to_u64() != all[1u64]
+        || page.visual_blocks.to_u64() != blocks
+    {
+        fail .InvalidData("the files of the foundation do not have the geometry that it lists")
+    }
+
+    sort_placement_items(mut items)
+
+    let join = FoundationJoin.new(move rest, all, blocks)
+    for ii in 0u64..items.len() {
+        let item = items[ii]
+        let part = page.parts[item.part_idx]
+        let fslice = files[item.file_start..item.file_end]
+        let pb: [u8] = part.name
+        let pref_len = FOUNDATION_PREFIX.len()
+        let named = part.name.starts_with(FOUNDATION_PREFIX)
+            && pb.len() == pref_len + 32u64
+            && pe_codec.digest(fslice).starts_with(std.text.from_utf8_lossy(pb[pref_len..pb.len()]))
+        if !named {
+            fail .InvalidData(foundation_fault(part))
+        }
+        let stream = VisualStream.packed_for(fslice, native) catch {
+            _err => fail .InvalidData(foundation_fault(part))
+        }
+        if !join.add_part(item.at, stream) {
+            fail .InvalidData(foundation_fault(part))
+        }
+    }
+
+    let .Some(out) = FoundationJoin.finish(move join) else {
+        fail .InvalidData("the files of the foundation do not fit together")
+    }
+    out.validate_for(native)?
+    out
+}
+
+/// Encodes a foundation `Geometry` with per-model content-addressed part files (`Geometry::encode_foundation`).
+pub fn encode_foundation_geometry(
+    mut g: Geometry,
+    shares_in: [FoundationShare],
+    model_sources: [str],
+) -> (ScenePage, Vec<u8>, Vec<Vec<u8>>) {
+    let shares = Vec.new<FoundationShare>()
+    for i in 0u64..shares_in.len() {
+        let s = shares_in[i]
+        if s.to[0u64] > s.from[0u64] && s.to[1u64] > s.from[1u64] {
+            shares.push(s)
+        }
+    }
+    // Clips of models with no geometry here need some geometry beside them.
+    let sum0: u64 = 0u64; let sum2: u64 = 0u64; let sum3: u64 = 0u64; let sum5: u64 = 0u64
+    for i in 0u64..shares.len() {
+        sum0 += shares[i].range_len(0u64)
+        sum2 += shares[i].range_len(2u64)
+        sum3 += shares[i].range_len(3u64)
+        sum5 += shares[i].range_len(5u64)
+    }
+    if sum0 == g.visuals.vertices.len()
+        && (sum2 != g.visuals.keys.len() || sum3 != g.visuals.packed.len() || sum5 != g.visuals.traced.len())
+        && !shares.is_empty()
+    {
+        let _ = try shares.pop()
+    }
+    if shares.is_empty() || g.visuals.groups.is_empty() {
+        let (page, bytes) = g.encode(0u32, "foundation", 0u32)
+        return (move page, move bytes, Vec.new<Vec<u8>>())
+    }
+
+    let total_v = g.visuals.vertices.len().to_u32()
+    let total_i = g.visuals.indices.len().to_u32()
+    let total_b = g.visuals.blocks().to_u32()
+    let (rest, part_streams) = foundation_split(g.visuals, shares.view_of())
+    g.visuals = move rest
+    let (page, base_bytes) = g.encode(0u32, "foundation", 0u32)
+    page.visual_vertices = total_v
+    page.visual_indices = total_i
+    page.visual_blocks = total_b
+
+    // Deduplicate identical model part files by sorted name (`foundation-{32-hex}`)
+    let parts_map = pe_codec.SortedMap.new<FoundationPart>()
+    let bytes_map = pe_codec.SortedMap.new<Vec<u8>>()
+
+    for i in 0u64..part_streams.len() {
+        let p = part_streams[i]
+        let share = shares[i]
+        let out = Vec.with_capacity<u8>(p.byte_len())
+        p.write(mut out)
+        let name = "${FOUNDATION_PREFIX}${str_prefix32(pe_codec.digest(out.view_of()))}"
+        let src_name = if share.slot.to_u64() < model_sources.len() {
+            model_sources[share.slot.to_u64()].clone()
+        } else {
+            "model-${share.slot}"
+        }
+        let existing = match parts_map.remove(name) {
+            .Some(fp) => move fp
+            .None => {
+                let sz = out.len()
+                let _ = bytes_map.insert(name.clone(), move out)
+                FoundationPart {
+                    name: name.clone()
+                    bytes: sz
+                    models: Vec.new<str>()
+                    at: Vec.new<[u32; 6]>()
+                }
+            }
+        }
+        existing.models.push(src_name)
+        existing.at.push(share.from)
+        let _ = parts_map.insert(name, move existing)
+    }
+
+    let parts_out = Vec.with_capacity<FoundationPart>(parts_map.len())
+    let files_out = Vec.with_capacity<Vec<u8>>(bytes_map.len())
+    let keys = parts_map.keys_cloned()
+    for i in 0u64..keys.len() {
+        if parts_map.remove(keys[i]) is .Some(fp) { parts_out.push(move fp) }
+        if bytes_map.remove(keys[i]) is .Some(fb) { files_out.push(move fb) }
+    }
+    page.parts = move parts_out
+    (move page, move base_bytes, move files_out)
+}

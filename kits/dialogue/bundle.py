@@ -14,7 +14,7 @@ def manifest():
         license="Original engine example. Permission granted to use, modify and distribute with games.",
         description="Branching dialogue with conditions and effects over flags, counters, inventories and quests.",
         sdk=dict(libraries={"dialogue.rules":"dialogue.rules"},
-                 scripts={"dialogue.rules":(base/"rules.psy").read_text()},
+                 scripts={"dialogue.rules":(base/"rules.venom").read_text()},
                  events={"dialogue.opened":event(dialogue=text,node=text),
                          "dialogue.line":event(dialogue=text,node=text,turn=count),
                          "dialogue.chosen":event(dialogue=text,node=text,choice=text,next=text),

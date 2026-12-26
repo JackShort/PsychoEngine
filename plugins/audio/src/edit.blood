@@ -1,0 +1,301 @@
+/// Deterministic immutable clip-graph executor for validated `RecipePlan`s.
+/// 1:1 port of `plugins/audio/src/edit.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+@deterministic
+priv fn curve_weights(i: u64, n: u64, curve: Curve) -> (f32, f32) {
+    if i == 0u64 { return (1.0f32, 0.0f32) }
+    if i + 1u64 == n { return (0.0f32, 1.0f32) }
+    let t = i.to_f32() / (n - 1u64).to_f32()
+    match curve {
+        .Linear => (1.0f32 - t, t)
+        .Smooth => {
+            let k = 0.5f32 - 0.5f32 * std.f32.cos(pe_math.PI_F32 * t)
+            (1.0f32 - k, k)
+        }
+        .EqualPower => {
+            let (s, c) = std.f32.sin_cos(pe_math.FRAC_PI_2_F32 * t)
+            (c, s)
+        }
+    }
+}
+
+@deterministic
+priv fn blend_clips(mut dst: Vec<[f32; 2]>, left: [[f32; 2]], right: [[f32; 2]], curve: Curve) {
+    let n = left.len()
+    for i in 0u64..n {
+        let (x, y) = curve_weights(i, n, curve)
+        let a = left[i]
+        let b = right[i]
+        dst.push([a[0u64] * x + b[0u64] * y, a[1u64] * x + b[1u64] * y])
+    }
+}
+
+@deterministic
+priv fn apply_fade(mut data: [[f32; 2]], up: u64, down: u64, curve: Curve) {
+    let n = data.len()
+    let up_n = if up < n { up } else { n }
+    for i in 0u64..up_n {
+        let (_, k) = curve_weights(i, up, curve)
+        data[i] = [data[i][0u64] * k, data[i][1u64] * k]
+    }
+    let down_n = if down < n { down } else { n }
+    for i in 0u64..down_n {
+        let (_, k) = curve_weights(i, down, curve)
+        let idx = n - 1u64 - i
+        data[idx] = [data[idx][0u64] * k, data[idx][1u64] * k]
+    }
+}
+
+@deterministic
+priv fn op_splice(src: Clip, start: u64, end: u64, insert: Option<Clip>, n: u64) -> Clip fails { AudioError } {
+    let out = Vec.with_capacity<[f32; 2]>(n)
+    for i in 0u64..start { out.push(src.data[i]) }
+    let marks = src.marks.slice(0u64, start)
+    marks.loops.clear()
+    if insert is .Some(mid) {
+        for i in 0u64..mid.data.len() { out.push(mid.data[i]) }
+        marks.extend(mid.marks, start)?
+    }
+    let resume = out.len()
+    let tail = src.marks.slice(end, src.len())
+    tail.loops.clear()
+    marks.extend(tail, resume)?
+    for i in end..src.data.len() { out.push(src.data[i]) }
+    for i in 0u64..src.marks.loops.len() {
+        let r = src.marks.loops[i]
+        let a = if r.start < start {
+            r.start
+        } else {
+            let m = if r.start > end { r.start } else { end }
+            resume + (m - end)
+        }
+        let b = if r.end > end {
+            resume + (r.end - end)
+        } else {
+            if r.end < start { r.end } else { start }
+        }
+        if sat_sub_u64(b, a) >= 2u64 {
+            marks.loops.push(SampleLoop { start: a, end: b })
+        }
+    }
+    Clip.new(move out, move marks)
+}
+
+@deterministic
+priv fn op_repair_loop(src: Clip, a: u64, b: u64, f: u64, curve: Curve) -> Clip {
+    let n = b - a - f
+    let data = Vec.with_capacity<[f32; 2]>(n)
+    for i in (a + f)..(b - f) { data.push(src.data[i]) }
+    blend_clips(mut data, src.data.view_of()[(b - f)..b], src.data.view_of()[a..(a + f)], curve)
+    let marks = src.marks.slice(a, b)
+    for i in 0u64..marks.markers.len() {
+        let m = marks.markers[i]
+        marks.markers[i] = Marker { frame: (m.frame + n - f) % n, name: m.name.clone() }
+    }
+    marks.loops.clear()
+    marks.loops.push(SampleLoop { start: 0u64, end: n })
+    Clip.new(move data, move marks)
+}
+
+@deterministic
+priv fn bank_get(bank: pe_codec.SortedMap<Clip>, key: str) -> Clip fails { AudioError } {
+    let .Some(c) = bank.get_view(key) else { fail audio_err("missing clip in bank: ${key}") }
+    c.clone_clip()
+}
+
+@deterministic
+priv fn run_edit_op(op: Op, bank: pe_codec.SortedMap<Clip>, n: u64) -> (Clip, Option<Clip>) fails { AudioError } {
+    if op is .Synth { frames: _, seed, voices } {
+        return (synth_render(n, seed, voices.view_of()), .None)
+    }
+    let ins = op.inputs()
+    let a = bank_get(bank, ins[0u64])?
+    let other: Option<Clip> = .None
+    let out: Clip = match op {
+        .Trim { start, end, .. } => a.slice(start, end)
+        .Split { at, .. } => {
+            other = .Some(a.slice(at, a.len()))
+            a.slice(0u64, at)
+        }
+        .Splice { start, end, insert, .. } => {
+            let mid: Option<Clip> = match insert {
+                .Some(k) => .Some(bank_get(bank, k)?)
+                .None => .None
+            }
+            op_splice(a, start, end, mid, n)?
+        }
+        .Concat { inputs } => {
+            let data = Vec.with_capacity<[f32; 2]>(n)
+            let marks = Marks.empty()
+            for i in 0u64..inputs.len() {
+                let b = bank_get(bank, inputs[i])?
+                marks.extend(b.marks, data.len())?
+                for k in 0u64..b.data.len() { data.push(b.data[k]) }
+            }
+            Clip.new(move data, move marks)
+        }
+        .Crossfade { right, frames: cf, curve, .. } => {
+            let b = bank_get(bank, right)?
+            let p = a.len() - cf
+            let data = Vec.with_capacity<[f32; 2]>(n)
+            for i in 0u64..p { data.push(a.data[i]) }
+            blend_clips(mut data, a.data.view_of()[p..a.len()], b.data.view_of()[0u64..cf], curve)
+            for i in cf..b.len() { data.push(b.data[i]) }
+            let marks = a.marks.clone_marks()
+            marks.extend(b.marks, p)?
+            Clip.new(move data, move marks)
+        }
+        .Layer { layers, .. } => {
+            let data = Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32])
+            let marks = Marks.empty()
+            for li in 0u64..layers.len() {
+                let layer = layers[li]
+                let b = bank_get(bank, layer.input)?
+                let k = dsp_gain(layer.gain_db)
+                let lg = k * std.f32.sqrt(1.0f32 - layer.pan)
+                let rg = k * std.f32.sqrt(1.0f32 + layer.pan)
+                let avail = sat_sub_u64(n, layer.at)
+                let cnt = if b.data.len() < avail { b.data.len() } else { avail }
+                for j in 0u64..cnt {
+                    let dst = data[layer.at + j]
+                    let src = b.data[j]
+                    data[layer.at + j] = [dst[0u64] + src[0u64] * lg, dst[1u64] + src[1u64] * rg]
+                }
+                marks.extend(b.marks, layer.at)?
+            }
+            Clip.new(move data, move marks)
+        }
+        .Loop { start, end, crossfade, curve, .. } => {
+            let e = match end { .Some(u) => u, .None => a.len() }
+            op_repair_loop(a, start, e, crossfade, curve)
+        }
+        .Stretch { .. } => Clip.new(warp_stretch(a.data.view_of(), n), a.marks.scale(a.len(), n))
+        .Pitch { semitones, .. } => Clip.new(warp_pitch(a.data.view_of(), semitones), a.marks.clone_marks())
+        _ => {
+            let data = Vec.with_capacity<[f32; 2]>(n)
+            for i in 0u64..a.data.len() { data.push(a.data[i]) }
+            while data.len() < n { data.push([0.0f32, 0.0f32]) }
+            let marks = a.marks.clone_marks()
+            match op {
+                .Markers { markers, loops, replace, .. } => {
+                    if replace { marks = Marks.empty() }
+                    let add = Marks {
+                        markers: {
+                            let ms = Vec.with_capacity<Marker>(markers.len())
+                            for i in 0u64..markers.len() { ms.push(markers[i].clone_m()) }
+                            move ms
+                        },
+                        loops: {
+                            let ls = Vec.with_capacity<SampleLoop>(loops.len())
+                            for i in 0u64..loops.len() { ls.push(loops[i]) }
+                            move ls
+                        },
+                    }
+                    marks.extend(add, 0u64)?
+                }
+                .Fade { fade_in, fade_out, curve, .. } => {
+                    apply_fade(mut data.items.slice_mut(0u64, n), fade_in, fade_out, curve)
+                }
+                .Reverse { .. } => {
+                    let lo: u64 = 0u64
+                    let hi: u64 = n
+                    while lo + 1u64 < hi {
+                        data.swap(lo, hi - 1u64)
+                        lo += 1u64
+                        hi -= 1u64
+                    }
+                    marks.reverse(n)
+                }
+                .RepairClicks { regions, .. } => {
+                    clicks_repair(a.data.view_of(), mut data.items.slice_mut(0u64, n), regions.view_of())?
+                }
+                .Gain { db, .. } => dsp_amplify(mut data.items.slice_mut(0u64, n), dsp_gain(db))
+                .Normalize { target_dbfs, .. } => dsp_normalize(mut data.items.slice_mut(0u64, n), target_dbfs)
+                .Filter { kind, hz, q, .. } => {
+                    let bq = Biquad.filter(kind, hz, q)
+                    bq.apply(mut data.items.slice_mut(0u64, n))
+                }
+                .Eq { kind, hz, q, db, .. } => {
+                    let bq = Biquad.equalizer(kind, hz, q, db)
+                    bq.apply(mut data.items.slice_mut(0u64, n))
+                }
+                .Compress { threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db, .. } => {
+                    dsp_compress(mut data.items.slice_mut(0u64, n), threshold_db, ratio, attack_ms, release_ms, knee_db, makeup_db)
+                }
+                .Distort { drive_db, mix, .. } => dsp_distort(mut data.items.slice_mut(0u64, n), drive_db, mix)
+                .Delay { delay_ms, feedback, mix, ping_pong, .. } => {
+                    dsp_delay(mut data.items.slice_mut(0u64, n), delay_ms, feedback, mix, ping_pong)
+                }
+                .Reverb { decay_seconds, damping, predelay_ms, mix, .. } => {
+                    dsp_reverb(mut data.items.slice_mut(0u64, n), decay_seconds, damping, predelay_ms, mix)
+                }
+                _ => fail audio_err("operation implementation unavailable")
+            }
+            Clip.new(move data, move marks)
+        }
+    }
+    (move out, move other)
+}
+
+@deterministic
+pub fn RecipePlan.render(
+    plan: RecipePlan,
+    args: RecipeArgs,
+    inputs: pe_codec.SortedMap<WavInput>,
+    raw_files: pe_codec.SortedMap<Vec<u8>>,
+) -> pe_codec.SortedMap<Clip> fails { AudioError } {
+    let bank = pe_codec.SortedMap.new<Clip>()
+    let left = pe_codec.SortedMap.with_capacity<u64>(plan.uses.len())
+    for i in 0u64..plan.uses.len() {
+        if plan.uses.key_at(i) is .Some(k) && plan.uses.val_at_view(i) is .Some(u) {
+            let _ = left.insert(k.to_owned(), u.to_owned())
+        }
+    }
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(id) && inputs.val_at_view(i) is .Some(source) {
+            if left.contains(id) {
+                let .Some(raw) = raw_files.get_view(id) else { fail audio_err("missing raw WAV for ${id}") }
+                let clip = source.decode(raw.view_of()) catch {
+                    AudioError { message } => fail audio_err("${id}: ${message}")
+                }
+                let _ = bank.insert(id.to_owned(), move clip)
+            }
+        }
+    }
+    for oi in 0u64..plan.order.len() {
+        let step_idx = plan.order[oi]
+        let s = args.steps[step_idx]
+        let expected_n = match plan.frames.get_view(s.id) { .Some(v) => v.to_owned(), .None => 0u64 }
+        let (out, other) = run_edit_op(s.op, bank, expected_n) catch {
+            AudioError { message } => fail audio_err("${s.id}: ${message}")
+        }
+        let ins = s.op.inputs()
+        for j in 0u64..ins.len() {
+            let key = ins[j]
+            let .Some(cur) = left.get_view(key) else { fail audio_err("internal reference count") }
+            let next = cur - 1u64
+            let _ = left.insert(key.clone(), next)
+            if next == 0u64 {
+                let _ = bank.remove(key)
+            }
+        }
+        out.check(expected_n) catch {
+            AudioError { message } => fail audio_err("${s.id}: ${message}")
+        }
+        if left.contains(s.id) {
+            let _ = bank.insert(s.id.clone(), move out)
+        }
+        if s.op.second() is .Some(sec_key) && other is .Some(sec_clip) {
+            let sec_n = match plan.frames.get_view(sec_key) { .Some(v) => v.to_owned(), .None => 0u64 }
+            sec_clip.check(sec_n) catch {
+                AudioError { message } => fail audio_err("${sec_key}: ${message}")
+            }
+            if left.contains(sec_key) {
+                let _ = bank.insert(move sec_key, move sec_clip)
+            }
+        }
+    }
+    bank
+}

@@ -1,0 +1,337 @@
+/// Building-floor grass clearing extraction & user-override preservation so ground
+/// grass stays out of rooms when buildings are placed and moves/disappears with them.
+///
+/// 1:1 pure-Venom port of `origin/main` (`b96f5bcfb`) commit:
+/// - `plugins/modeler/src/place/clearing.rs`
+namespace pe_modeler
+
+/// Ground grass reach above y = 0 in metres (`clearing.rs::TALL`).
+pub const CLEARING_TALL: f64  = 0.35
+/// Maximum floor depth below y = 0 in metres (`clearing.rs::DEEP`).
+pub const CLEARING_DEEP: f64  = 0.05
+/// Minimum total floor area in m^2 (`clearing.rs::LEAST`). Less is a foot or step.
+pub const CLEARING_LEAST: f64 = 1.0
+/// Narrow plank gap filled into the floor (`clearing.rs::GAP`).
+pub const CLEARING_GAP: f64   = 0.1
+/// Interior hole filled into the floor when bounded on both axes (`clearing.rs::HOLE`).
+pub const CLEARING_HOLE: f64  = 1.0
+/// Maximum clearing rectangles emitted per building entity (`world::Clearing::AREAS`).
+pub const CLEARING_MAX_AREAS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub struct ClearingArea {
+    pub center: [f64; 2]
+    pub size: [f64; 2]
+}
+
+@derive(Eq, Show)
+pub struct BuildingClearing {
+    pub areas: Vec<ClearingArea>
+}
+
+pub fn BuildingClearing.clone_clearing(c: BuildingClearing) -> BuildingClearing {
+    let areas = Vec.with_capacity<ClearingArea>(c.areas.len())
+    for i in 0u64..c.areas.len() { areas.push(c.areas[i]) }
+    BuildingClearing { areas: move areas }
+}
+
+@deterministic
+priv fn round_mm(v: f64) -> f64 {
+    let s = v * 1000.0
+    let fl = std.f64.floor(s)
+    let r = if s - fl >= 0.5 { fl + 1.0 } else { fl }
+    let q = r / 1000.0
+    if q == 0.0 { 0.0 } else { q }
+}
+
+/// Unique sorted grid coordinates along one axis, coarsened to uniform steps when > `most`.
+priv fn clearing_axis_lines(raw: [f64], most: u64) -> Vec<f64> {
+    if raw.is_empty() { return Vec.new<f64>() }
+    let sorted = Vec.with_capacity<f64>(raw.len())
+    for i in 0u64..raw.len() { sorted.push(raw[i]) }
+    let si = 1u64
+    while si < sorted.len() {
+        let key = sorted[si]
+        let sj = si
+        while sj > 0u64 && key < sorted[sj - 1u64] { sorted[sj] = sorted[sj - 1u64]; sj -= 1u64 }
+        sorted[sj] = key
+        si += 1u64
+    }
+    let lo = sorted[0u64]
+    let hi = sorted[sorted.len() - 1u64]
+    let dedup = Vec.with_capacity<f64>(sorted.len())
+    for i in 0u64..sorted.len() {
+        if dedup.is_empty() || sorted[i] - dedup[dedup.len() - 1u64] >= 0.005 {
+            dedup.push(sorted[i])
+        }
+    }
+    if dedup.len() > most {
+        let even = Vec.with_capacity<f64>(most + 1u64)
+        for k in 0u64..(most + 1u64) {
+            even.push(lo + (hi - lo) * k.to_f64() / most.to_f64())
+        }
+        return even
+    }
+    dedup
+}
+
+/// Computes bounded gap span width for each cell of a 1D row (`clearing.rs::gaps`).
+priv fn clearing_row_gaps(row: [bool], lines: [f64]) -> Vec<f64> {
+    let n = row.len()
+    let out = Vec.filled<f64>(n, unwrap.F64_POS_INF)
+    let last: Option<u64> = .None
+    for k in 0u64..n {
+        if row[k] {
+            if last is .Some(from) {
+                let span = lines[k] - lines[from]
+                for i in from..k { out[i] = span }
+            }
+            out[k] = 0.0
+            last = .Some(k + 1u64)
+        }
+    }
+    out
+}
+
+priv fn clearing_line_span(lines: [f64], lo: f64, hi: f64) -> (u64, u64) {
+    let n = lines.len()
+    if n < 2u64 { return (0u64, 0u64) }
+    let a = 0u64
+    while a < n && lines[a] < lo { a += 1u64 }
+    let start = if a > 0u64 { a - 1u64 } else { 0u64 }
+    let b = start
+    while b < n && lines[b] < hi { b += 1u64 }
+    let end = if b < n - 1u64 { b } else { n - 1u64 }
+    (start, end)
+}
+
+@deterministic
+priv fn perp_dot_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0u64] * b[1u64] - a[1u64] * b[0u64]
+}
+
+/// Extracts floor grass-clearing rectangles for a placed building model (`clearing.rs::draft`, `b96f5bcfb`).
+/// Ignores jointed or reaching parts; keeps upward-facing faces (`ny > 0.7 |n|`) within `y in [-0.05, 0.35)`,
+/// fills narrow plank gaps `< 0.1 m` and bounded holes `< 1.0 m`, merges adjacent runs into rectangles,
+/// and returns `Some(BuildingClearing)` when total area `>= 1.0 m^2`.
+pub fn extract_floor_clearing(model: Model, scale: DVec3) -> Option<BuildingClearing> {
+    let world = model.world_rest()
+    let faces = Vec.new<[[f64; 2]; 3]>()
+    for pi in 0u64..model.parts.len() {
+        let p = model.parts[pi]
+        if p.joint is .Some(_) || p.reach is .Some(_) { continue }
+        let xf = world[pi]
+        let s = p.solid
+        for t in 0u64..s.triangles.len() {
+            let cs = s.corners(t)
+            let a = xf.transform_point3(cs[0u64])
+            let b = xf.transform_point3(cs[1u64])
+            let c = xf.transform_point3(cs[2u64])
+            let sa = DVec3.new(a.x * scale.x, a.y * scale.y, a.z * scale.z)
+            let sb = DVec3.new(b.x * scale.x, b.y * scale.y, b.z * scale.z)
+            let sc = DVec3.new(c.x * scale.x, c.y * scale.y, c.z * scale.z)
+            let up = DVec3.cross(sb - sa, sc - sa)
+            let ulen = DVec3.length(up)
+            let in_y = sa.y >= -CLEARING_DEEP && sa.y < CLEARING_TALL
+                && sb.y >= -CLEARING_DEEP && sb.y < CLEARING_TALL
+                && sc.y >= -CLEARING_DEEP && sc.y < CLEARING_TALL
+            if up.y > 0.7 * ulen && in_y {
+                faces.push([[sa.x, sa.z], [sb.x, sb.z], [sc.x, sc.z]])
+            }
+        }
+    }
+    if faces.is_empty() { return .None }
+
+    let raw_x = Vec.with_capacity<f64>(faces.len() * 3u64)
+    let raw_z = Vec.with_capacity<f64>(faces.len() * 3u64)
+    for fi in 0u64..faces.len() {
+        for k in 0u64..3u64 {
+            raw_x.push(faces[fi][k][0u64])
+            raw_z.push(faces[fi][k][1u64])
+        }
+    }
+
+    let most = 96u64
+    while true {
+        let xs = clearing_axis_lines(raw_x.view_of(), most)
+        let zs = clearing_axis_lines(raw_z.view_of(), most)
+        if xs.len() < 2u64 || zs.len() < 2u64 { return .None }
+        let wide = xs.len() - 1u64
+        let tall = zs.len() - 1u64
+        let floor = Vec.filled<bool>(tall * wide, false)
+
+        for fi in 0u64..faces.len() {
+            let f = faces[fi]
+            let lo_x = unwrap.f64_min(f[0u64][0u64], unwrap.f64_min(f[1u64][0u64], f[2u64][0u64]))
+            let hi_x = unwrap.f64_max(f[0u64][0u64], unwrap.f64_max(f[1u64][0u64], f[2u64][0u64]))
+            let lo_z = unwrap.f64_min(f[0u64][1u64], unwrap.f64_min(f[1u64][1u64], f[2u64][1u64]))
+            let hi_z = unwrap.f64_max(f[0u64][1u64], unwrap.f64_max(f[1u64][1u64], f[2u64][1u64]))
+            let (x0, x1) = clearing_line_span(xs.view_of(), lo_x, hi_x)
+            let (z0, z1) = clearing_line_span(zs.view_of(), lo_z, hi_z)
+            for j in z0..z1 {
+                let pz = (zs[j] + zs[j + 1u64]) * 0.5
+                for i in x0..x1 {
+                    let px = (xs[i] + xs[i + 1u64]) * 0.5
+                    let s0 = perp_dot_2d([f[1u64][0u64] - f[0u64][0u64], f[1u64][1u64] - f[0u64][1u64]], [px - f[0u64][0u64], pz - f[0u64][1u64]])
+                    let s1 = perp_dot_2d([f[2u64][0u64] - f[1u64][0u64], f[2u64][1u64] - f[1u64][1u64]], [px - f[1u64][0u64], pz - f[1u64][1u64]])
+                    let s2 = perp_dot_2d([f[0u64][0u64] - f[2u64][0u64], f[0u64][1u64] - f[2u64][1u64]], [px - f[2u64][0u64], pz - f[2u64][1u64]])
+                    let inside = (s0 <= 1.0e-12 && s1 <= 1.0e-12 && s2 <= 1.0e-12)
+                        || (s0 >= -1.0e-12 && s1 >= -1.0e-12 && s2 >= -1.0e-12)
+                    if inside { floor[j * wide + i] = true }
+                }
+            }
+        }
+
+        // Pass 1: fill narrow gaps (< GAP in either axis); Pass 2: fill bounded holes (< HOLE in both axes)
+        for pass in 0u32..2u32 {
+            let across = Vec.with_capacity<Vec<f64>>(tall)
+            for j in 0u64..tall {
+                let row = Vec.with_capacity<bool>(wide)
+                for i in 0u64..wide { row.push(floor[j * wide + i]) }
+                across.push(clearing_row_gaps(row.view_of(), xs.view_of()))
+            }
+            let along = Vec.with_capacity<Vec<f64>>(wide)
+            for i in 0u64..wide {
+                let col = Vec.with_capacity<bool>(tall)
+                for j in 0u64..tall { col.push(floor[j * wide + i]) }
+                along.push(clearing_row_gaps(col.view_of(), zs.view_of()))
+            }
+            for j in 0u64..tall {
+                for i in 0u64..wide {
+                    let ga = across[j][i]
+                    let gb = along[i][j]
+                    floor[j * wide + i] = if pass == 0u32 {
+                        unwrap.f64_min(ga, gb) < CLEARING_GAP
+                    } else {
+                        unwrap.f64_max(ga, gb) < CLEARING_HOLE
+                    }
+                }
+            }
+        }
+
+        // Merge vertical runs of matching `[i, end)` spans into rectangles
+        let done = Vec.new<[u64; 4]>()
+        let open = Vec.new<[u64; 4]>()
+        for j in 0u64..tall {
+            let next = Vec.new<[u64; 4]>()
+            let i = 0u64
+            while i < wide {
+                let end = i
+                while end < wide && floor[j * wide + end] { end += 1u64 }
+                if end > i {
+                    let found_k: Option<u64> = .None
+                    for ok in 0u64..open.len() {
+                        if open[ok][0u64] == i && open[ok][1u64] == end {
+                            found_k = .Some(ok)
+                            break
+                        }
+                    }
+                    match found_k {
+                        .Some(ok) => {
+                            let r = open[ok]
+                            let last = open.len() - 1u64
+                            if ok < last { open[ok] = open[last] }
+                            let _ = try open.pop()
+                            next.push([r[0u64], r[1u64], r[2u64], j + 1u64])
+                        }
+                        .None => {
+                            next.push([i, end, j, j + 1u64])
+                        }
+                    }
+                }
+                i = end + 1u64
+            }
+            for ok in 0u64..open.len() { done.push(open[ok]) }
+            open = move next
+        }
+        for ok in 0u64..open.len() { done.push(open[ok]) }
+
+        if done.len() > CLEARING_MAX_AREAS && most > 3u64 {
+            most = most / 2u64
+            continue
+        }
+
+        // Sort rectangles deterministically by `(z0, x0)` and convert to `ClearingArea`
+        let si = 1u64
+        while si < done.len() {
+            let key = done[si]
+            let sj = si
+            while sj > 0u64 && (key[2u64] < done[sj - 1u64][2u64] || (key[2u64] == done[sj - 1u64][2u64] && key[0u64] < done[sj - 1u64][0u64])) {
+                done[sj] = done[sj - 1u64]
+                sj -= 1u64
+            }
+            done[sj] = key
+            si += 1u64
+        }
+
+        let areas = Vec.with_capacity<ClearingArea>(done.len())
+        let total_area = 0.0
+        for ri in 0u64..done.len() {
+            let r = done[ri]
+            let x0 = xs[r[0u64]]; let x1 = xs[r[1u64]]
+            let z0 = zs[r[2u64]]; let z1 = zs[r[3u64]]
+            let sx = x1 - x0
+            let sz = z1 - z0
+            if unwrap.f64_min(sx, sz) >= 0.05 {
+                total_area += sx * sz
+                areas.push(ClearingArea {
+                    center: [round_mm((x0 + x1) * 0.5), round_mm((z0 + z1) * 0.5)]
+                    size: [round_mm(sx), round_mm(sz)]
+                })
+            }
+        }
+        if total_area >= CLEARING_LEAST {
+            return .Some(BuildingClearing { areas: move areas })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Decides how to update an entity's `Clearing` component on re-placement (`clearing.rs::change`, `b96f5bcfb`).
+/// Returns `None` for no change, `Some(Some(c))` to write `c`, or `Some(None)` to remove it.
+/// Any clearing that a human authored or manually removed is preserved untouched!
+@derive(Copy, Eq, Show)
+pub struct ClearingUpdateContext {
+    pub on_ground: bool
+    pub moved_now: bool
+}
+
+pub fn decide_clearing_change(
+    new_clearing: Option<BuildingClearing>,
+    existing: Option<BuildingClearing>,
+    past_ours: [Option<BuildingClearing>],
+    ctx: ClearingUpdateContext,
+) -> Option<Option<BuildingClearing>> {
+    let want: Option<BuildingClearing> = if ctx.on_ground {
+        match new_clearing {
+            .Some(c) => .Some(c.clone_clearing())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let ours = match existing {
+        .Some(cur) => {
+            for i in 0u64..past_ours.len() {
+                if past_ours[i] is .Some(old) {
+                    if old == cur { break true }
+                }
+            } else { false }
+        }
+        .None => {
+            if ctx.moved_now {
+                true
+            } else {
+                for i in 0u64..past_ours.len() {
+                    if past_ours[i] is .Some(_) { break false }
+                } else { true }
+            }
+        }
+    }
+    if ours && existing != want {
+        .Some(move want)
+    } else {
+        .None
+    }
+}

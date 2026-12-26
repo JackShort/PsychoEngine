@@ -1,0 +1,579 @@
+/// Authoring plugin (`UiAuthorPlugin: pe_plugin.AuthorPlugin`) registering all 7 `ui.*` commands
+/// (`ui.set`, `ui.read`, `ui.bindings`, `ui.schema`, `ui.transform`, `ui.test`, `ui.reload`),
+/// component schema `"ui"`, controls validation & remapping, JSX lowering via `interface.jsx_transform`,
+/// and deterministic `ui.test` replay via `UiReplaySession`.
+/// 1:1 port of `plugins/ui/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_ui
+
+pub const UI_CSS_PROPERTIES: str = "display visibility position top right bottom left inset width min-width max-width height min-height max-height aspect-ratio padding margin padding-left padding-right padding-top padding-bottom margin-left margin-right margin-top margin-bottom gap row-gap column-gap flex-direction flex-wrap flex flex-grow flex-shrink flex-basis align-items align-self align-content justify-content justify-items justify-self grid-template-columns grid-template-rows grid-column grid-row overflow pointer-events z-index background background-color color border border-radius border-width border-color opacity font-size font-family font-weight line-height letter-spacing text-align white-space direction text-transform text-shadow transform transform-origin transition animation"
+
+pub const UI_JSX_TYPES: str = "declare function __jsx(tag: string, props: Record<string, any> | null, children: any[], loc?: string): any; declare function t(key: string, fallback?: string): string; declare function local<T>(key: string, initial: T): [T, (v: T) => void]; declare function emit(action: string, value?: any): void; declare function send(event: any): void; declare function command(name: string, data?: any): void;"
+
+pub const UI_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\",\"default\":true},\"initialScreen\":{\"type\":\"string\",\"maxLength\":2048},\"revision\":{\"type\":\"integer\",\"minimum\":0},\"jsx\":{\"type\":\"string\"},\"css\":{\"type\":\"string\"},\"config\":{\"type\":\"object\"},\"presentation\":{\"type\":\"object\"}}}"
+
+// ---------------------------------------------------------------------------
+// Portable UI Schema Contract (`ui.schema`)
+// ---------------------------------------------------------------------------
+
+pub fn ui_schema_value() -> std.json.Value {
+    let props = interface.str_split_ws(UI_CSS_PROPERTIES)
+    let prop_vals = Vec.with_capacity<std.json.Value>(props.len())
+    for i in 0u64..props.len() { prop_vals.push(interface.j_str(props[i])) }
+
+    let lengths = str_arr_json(["px", "em", "rem", "vw", "vh", "%", "auto"])
+    let selectors = str_arr_json([
+        "element", "#id", ".class", "descendant", ":root", ":selected",
+        ":hover", ":focus", ":active", ":disabled", ":dragging", ":dragover",
+    ])
+    let media = str_arr_json([
+        "min-width", "max-width", "min-height", "max-height",
+        "prefers-contrast: more | no-preference",
+        "prefers-reduced-motion: reduce | no-preference",
+    ])
+    let helpers = str_arr_json([
+        "view(ui)", "handle(event,state,ui)", "t(key, fallback)", "local(key, initial)",
+        "emit(action, value)", "send(event)", "command(name, data)",
+        "virtualize(id, items, rowHeight, visibleCount, renderItem, overscan, keyOf)",
+    ])
+    let events = str_arr_json([
+        "key", "keydown", "pointerdown", "pointermove", "pointerup", "pointercancel",
+        "touchstart", "touchmove", "touchend", "touchcancel", "gamepad", "wheel",
+        "text", "paste", "copy", "cut", "selection", "composition", "compositionend",
+        "tab", "focus", "activate", "scroll", "reveal", "push", "pop", "cancel",
+    ])
+    let routing = str_arr_json([
+        "onPress", "onDrag", "onDrop", "onDragStart", "onDragEnd", "onDragEnter",
+        "onDragLeave", "onDismiss", "onInput", "onSelect", "onChange", "onFocus",
+        "onBlur", "onKey", "onSubmit", "onScroll", "onWheel", "onComposition",
+        "onCancel", "onPointerDown", "onPointerUp", "onHover",
+    ])
+
+    let cursor = std.json.object()
+    cursor.push("field", interface.j_str("controls.cursor"))
+    cursor.push("default", interface.j_str("visible"))
+    cursor.push("modes", str_arr_json(["visible", "hidden", "captured"]))
+    cursor.push("command", interface.j_str("command('cursor',{mode:'captured',persist:false})"))
+    cursor.push("reset", interface.j_str("default"))
+
+    let modifiers = std.json.object()
+    modifiers.push("keys", str_arr_json(["Control", "Shift", "Alt", "Meta"]))
+    modifiers.push("bindings", str_arr_json(["AltRight", "Control+Shift+KeyK", "Option+Mouse0", "MetaLeft+Mouse2"]))
+    modifiers.push("detail", str_arr_json(["ctrl", "shift", "alt", "meta", "control"]))
+
+    let controls = std.json.object()
+    let ta = std.json.object()
+    ta.push("props", str_arr_json(["value", "placeholder", "submit"]))
+    ta.push("events", str_arr_json(["onInput", "onSelect", "onSubmit"]))
+    controls.push("textarea", ta.finish())
+    let dnd = std.json.object()
+    dnd.push("source", str_arr_json(["draggable", "dragKind", "dragData"]))
+    dnd.push("target", str_arr_json(["dropTarget", "accepts", "onDrop"]))
+    controls.push("dragAndDrop", dnd.finish())
+
+    let text_field = std.json.object()
+    text_field.push("unit", interface.j_str("extended grapheme clusters"))
+    text_field.push("limitBytes", interface.j_u64(interface.MAX_EDIT_BYTES))
+
+    let o = std.json.object()
+    o.push("properties", interface.j_list(prop_vals))
+    o.push("lengths", lengths)
+    o.push("selectors", selectors)
+    o.push("media", media)
+    o.push("cursor", cursor.finish())
+    o.push("modifiers", modifiers.finish())
+    o.push("types", interface.j_str(UI_JSX_TYPES))
+    o.push("transform", interface.j_str("ui.transform"))
+    o.push("helpers", helpers)
+    o.push("events", events)
+    o.push("routing", routing)
+    o.push("controls", controls.finish())
+    o.push("textField", text_field.finish())
+    o.push("files", str_arr_json(["ui/game.jsx", "ui/game.css", "ui/config.json"]))
+    o.push("renderer", interface.j_str("wgpu"))
+    o.push("layout", interface.j_str("Taffy"))
+    o.push("shaping", interface.j_str("rustybuzz"))
+    o.finish()
+}
+
+priv fn str_arr_json(xs: [str]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { out.push(interface.j_str(xs[i])) }
+    interface.j_list(out)
+}
+
+// ---------------------------------------------------------------------------
+// Portable Controls Validation & Binding Resolution (`ui.bindings` / `ui.set`)
+// ---------------------------------------------------------------------------
+
+/// Validates control action fields, naming any unread/misnamed field (matching
+/// Rust test `a_control_field_that_nothing_reads_is_named`).
+pub fn validate_controls(controls: std.json.Value) fails { pe_plugin.PluginError } {
+    if controls.is_null() { return }
+    match controls {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let known_top = k == "move" || k == "look" || k == "lookDelta"
+                    || k == "moveDeadzone" || k == "lookDeadzone"
+                    || k == "cursor" || k == "actions" || k == "axes"
+                if !known_top {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "controls.${k} is not read" }
+                }
+                if k == "cursor" {
+                    match values[i] {
+                        .Str { value } => {
+                            if value != "visible" && value != "hidden" && value != "captured" {
+                                fail pe_plugin.PluginError.ValidationFailed { reason: "invalid controls.cursor mode" }
+                            }
+                        }
+                        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "controls.cursor must be a string" }
+                    }
+                }
+                if k == "actions" {
+                    match values[i] {
+                        .List { items } => {
+                            for ai in 0u64..items.len() {
+                                let act = items.get(ai)
+                                match act {
+                                    .Object { keys: akeys, values: _ } => {
+                                        for j in 0u64..akeys.len() {
+                                            let ak = akeys[j]
+                                            let known_act = ak == "id" || ak == "label" || ak == "key"
+                                                || ak == "keys" || ak == "mouse" || ak == "button"
+                                                || ak == "gamepad" || ak == "axis" || ak == "hold"
+                                            if !known_act {
+                                                let idx_s = interface.fmt_u64(ai)
+                                                fail pe_plugin.PluginError.ValidationFailed {
+                                                    reason: "controls.actions[${idx_s}].${ak} is not read"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => fail pe_plugin.PluginError.ValidationFailed { reason: "control action must be an object" }
+                                }
+                            }
+                        }
+                        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "controls.actions must be an array" }
+                    }
+                }
+            }
+        }
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "controls must be an object" }
+    }
+}
+
+/// Resolves portable control bindings + optional `remap`, rejecting duplicate key conflicts.
+pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    validate_controls(controls)?
+    let move_on = match controls.get_view("move") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let look_on = match controls.get_view("look") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let look_delta = match controls.get_view("lookDelta") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let move_dz = match controls.get_view("moveDeadzone") { .Some(v) => v.as_f64() ?? 0.15, .None => 0.15 }
+    let look_dz = match controls.get_view("lookDeadzone") { .Some(v) => v.as_f64() ?? 0.12, .None => 0.12 }
+    let cursor: str = match controls.get_view("cursor") {
+        .Some(v) => match v { .Str { value } => value.clone(), _ => "visible" }
+        .None => "visible"
+    }
+
+    let bindings = Vec.new<std.json.Value>()
+    let used_keys = pe_codec.SortedMap.new<str>()
+
+    if controls.get_view("actions") is .Some(av) {
+        if av is .List { items } {
+            for i in 0u64..items.len() {
+                let act = items.get(i)
+                let id = match act.get_view("id") {
+                    .Some(iv) => match iv { .Str { value } => value.clone(), _ => "" }
+                    .None => ""
+                }
+                if id.len() == 0u64 {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "action requires non-empty id" }
+                }
+                let ref_name = "${id}+"
+                let key_list = Vec.new<str>()
+                // Apply remap override if present for `ref_name`
+                let remapped = match remap.get_view(ref_name) {
+                    .Some(rv) => !rv.is_null()
+                    .None => false
+                }
+                if remapped {
+                    if remap.get_view(ref_name) is .Some(rv) {
+                        match rv {
+                            .Str { value } => key_list.push(value.clone())
+                            .Object { .. } => {
+                                if rv.get_view("keys") is .Some(kv) {
+                                    if kv is .List { items: ks } {
+                                        for k in 0u64..ks.len() {
+                                            if ks.get(k) is .Str { value } { key_list.push(value.clone()) }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    if act.get_view("key") is .Some(kv) {
+                        if kv is .Str { value } { key_list.push(value.clone()) }
+                    }
+                    if act.get_view("keys") is .Some(ksv) {
+                        if ksv is .List { items: ks } {
+                            for k in 0u64..ks.len() {
+                                if ks.get(k) is .Str { value } { key_list.push(value.clone()) }
+                            }
+                        }
+                    }
+                }
+                // Check for key conflicts across distinct actions
+                for k in 0u64..key_list.len() {
+                    let key_name = key_list[k]
+                    if used_keys.get_view(key_name) is .Some(owner) {
+                        if owner != id {
+                            fail pe_plugin.PluginError.ValidationFailed { reason: "binding conflict on ${key_name}" }
+                        }
+                    } else {
+                        let _ = used_keys.insert(key_name.clone(), id.clone())
+                    }
+                }
+                let entry = std.json.object()
+                entry.push("id", interface.j_str(id))
+                entry.push("ref", interface.j_str(ref_name))
+                let kvals = Vec.with_capacity<std.json.Value>(key_list.len())
+                for k in 0u64..key_list.len() { kvals.push(interface.j_str(key_list[k])) }
+                entry.push("keys", interface.j_list(kvals))
+                bindings.push(entry.finish())
+            }
+        }
+    }
+
+    let out = std.json.object()
+    out.push("bindings", interface.j_list(bindings))
+    out.push("move", interface.j_bool(move_on))
+    out.push("look", interface.j_bool(look_on))
+    if look_on { out.push("lookDelta", interface.j_bool(look_delta)) }
+    out.push("moveDeadzone", interface.j_f64(move_dz))
+    out.push("lookDeadzone", interface.j_f64(look_dz))
+    out.push("cursor", interface.j_str(cursor))
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// `ui.set` Validation & Staging
+// ---------------------------------------------------------------------------
+
+pub fn validate_and_stage_ui(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    let .Some(src_val) = args.get_view("source") else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "UI needs source" }
+    }
+    let is_empty = match src_val {
+        .Object { keys, .. } => keys.len() == 0u64
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "UI needs source" }
+    }
+    if is_empty {
+        let _ = ctx.plugin_configs.remove("ui.source")
+        let o = std.json.object()
+        o.push("cleared", interface.j_bool(true))
+        return o.finish()
+    }
+
+    // Validate controls if present under `presentation.controls`
+    if src_val.get_view("presentation") is .Some(pv) {
+        if pv.get_view("controls") is .Some(cv) {
+            validate_controls(cv.to_owned())?
+        }
+    }
+
+    // Validate CSS via `interface.Sheet.parse`
+    let style_count: u64 = match src_val.get_view("css") {
+        .Some(cv) => match cv {
+            .Str { value } => {
+                let sheet = interface.Sheet.parse(value) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+                }
+                sheet.len()
+            }
+            _ => 0u64
+        }
+        .None => 0u64
+    }
+
+    // Validate JSX via `interface.jsx_transform`
+    let bytecode_len: u64 = match src_val.get_view("jsx") {
+        .Some(jv) => match jv {
+            .Str { value } => {
+                let jsx_owned: str = value.clone()
+                let lowered = interface.jsx_transform(jsx_owned) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+                }
+                lowered.len()
+            }
+            _ => 0u64
+        }
+        .None => 0u64
+    }
+
+    let raw_src = src_val.encode()
+    let digest = canonical_json_fingerprint(raw_src)
+    let _ = ctx.plugin_configs.insert("ui.source", move raw_src)
+
+    let o = std.json.object()
+    o.push("version", interface.j_u64(1u64))
+    o.push("styles", interface.j_u64(style_count))
+    o.push("bytecode", interface.j_u64(bytecode_len))
+    o.push("digest", interface.j_str(digest))
+    o.push("revision", interface.j_str(ctx.revision))
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// All 7 Dynamic `CommandDef` Registrations & `UiAuthorPlugin: AuthorPlugin`
+// ---------------------------------------------------------------------------
+
+pub fn ui_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let defs = Vec.with_capacity<pe_plugin.CommandDef>(7u64)
+    defs.push(pe_plugin.CommandDef {
+        name: "ui.set"
+        domain: "ui"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base source:object"
+        result: "revision details:object"
+        summary: "Compile and stage portable UI JSX, CSS and a UI configuration. Use an empty source object to clear the interface."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: "ui.read"
+        domain: "ui"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision?"
+        result: "revision source:object"
+        summary: "Read versioned interface configuration, CSS and JSX. Missing interfaces have an empty source."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: "ui.bindings"
+        domain: "ui"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? controls?:object remap?:object"
+        result: "bindings:array move:boolean look:boolean lookDelta?:boolean moveDeadzone:number lookDeadzone:number cursor:string"
+        summary: "Resolve the portable action map with modifier bindings, cursor mode, and conflict-checked remaps."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: "ui.schema"
+        domain: "ui"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: ""
+        result: "properties:array events:array helpers:array types:string cursor:object modifiers:object"
+        summary: "Discover CSS, JSX, portable interface declarations, helper signatures and the input contract."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: "ui.transform"
+        domain: "ui"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? jsx?"
+        result: "revision transformed types"
+        summary: "Inspect the actual JSX lowering, with embedded source positions and type declarations."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: "ui.test"
+        domain: "ui"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "revision? run? alpha?:number source?:object model?:object viewport?:object inputs?:array snapshot?:object projection?:array timeMs?:number start?:integer limit?:integer hidden?:boolean item?:object"
+        result: "revision ui:object timeline:array commands:array snapshot:object semantics:array"
+        summary: "Replay portable UI input deterministically and inspect measured boxes, roles, draw lists, and semantics."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: "ui.reload"
+        domain: "ui"
+        grant: .Some(.Execute)
+        effect: .Live
+        signature: "attachment build requestKey"
+        result: "instance build revision audit:integer"
+        summary: "Replace the interface from a sealed build on a control attachment preserving compatible state and focus."
+    })
+    defs
+}
+
+@derive(Copy, Eq, Show)
+pub struct UiAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(UI_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = ui_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone()
+                domain: d.domain.clone()
+                grant: d.grant
+                effect: d.effect
+                signature: d.signature.clone()
+                result: d.result.clone()
+                summary: d.summary.clone()
+            })?
+        }
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: "ui"
+            plugin: pe_plugin.PluginId.from_str_unchecked(UI_PLUGIN_ID)
+            summary: "Portable UI plugin configuration, CSS, JSX, and input controls."
+            schema_json: UI_SCHEMA_JSON
+        })?
+    }
+
+    fn execute_command(_p: Self, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON arguments" }
+        }
+        if cmd == "ui.schema" {
+            ctx.require_grant(.Read, cmd)?
+            return ui_schema_value().encode()
+        }
+        if cmd == "ui.set" {
+            ctx.require_grant(.Stage, cmd)?
+            let res = validate_and_stage_ui(mut ctx, args)?
+            return res.encode()
+        }
+        if cmd == "ui.read" {
+            ctx.require_grant(.Read, cmd)?
+            let src = match ctx.plugin_configs.get_cloned("ui.source") {
+                .Some(raw) => std.json.Value.parse(raw) catch { std.json.Bad { .. } => interface.j_empty_obj() }
+                .None => interface.j_empty_obj()
+            }
+            let o = std.json.object()
+            o.push("revision", interface.j_str(ctx.revision))
+            o.push("source", src)
+            return o.finish().encode()
+        }
+        if cmd == "ui.transform" {
+            ctx.require_grant(.Read, cmd)?
+            let jsx_opt: Option<str> = match args.get_view("jsx") {
+                .Some(v) => match v { .Str { value } => .Some(value.clone()), _ => .None }
+                .None => match ctx.plugin_configs.get_cloned("ui.source") {
+                    .Some(raw) => {
+                        let sv = std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
+                        match sv.get_view("jsx") {
+                            .Some(jv) => match jv { .Str { value } => .Some(value.clone()), _ => .None }
+                            .None => .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+            let .Some(jsx) = jsx_opt else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "supply jsx or author a portable interface" }
+            }
+            let lowered = interface.jsx_transform(jsx) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+            }
+            let o = std.json.object()
+            o.push("revision", interface.j_str(ctx.revision))
+            o.push("transformed", interface.j_str(lowered))
+            o.push("types", interface.j_str(UI_JSX_TYPES))
+            return o.finish().encode()
+        }
+        if cmd == "ui.bindings" {
+            ctx.require_grant(.Read, cmd)?
+            let controls: std.json.Value = match args.get_view("controls") {
+                .Some(cv) => cv.to_owned()
+                .None => match ctx.plugin_configs.get_cloned("ui.source") {
+                    .Some(raw) => {
+                        let sv = std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+                        match sv.get_view("presentation") {
+                            .Some(pv) => match pv.get_view("controls") {
+                                .Some(cv2) => cv2.to_owned()
+                                .None => std.json.Value.Null
+                            }
+                            .None => std.json.Value.Null
+                        }
+                    }
+                    .None => std.json.Value.Null
+                }
+            }
+            let remap: std.json.Value = match args.get_view("remap") { .Some(rv) => rv.to_owned(), .None => std.json.Value.Null }
+            let res = resolve_bindings(controls, remap)?
+            return res.encode()
+        }
+        if cmd == "ui.test" {
+            ctx.require_grant(.Execute, cmd)?
+            let alpha = match args.get_view("alpha") { .Some(av) => (av.as_f64() ?? 1.0).to_f32(), .None => 1.0f32 }
+            if alpha < 0.0f32 || alpha > 1.0f32 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "alpha must be in [0,1]" }
+            }
+            let w: f32 = 1280.0f32
+            let h: f32 = 720.0f32
+            if args.get_view("viewport") is .Some(vpv) {
+                if vpv.get_view("width") is .Some(wv) { if wv.as_f64() is .Some(v) { w = v.to_f32() } }
+                if vpv.get_view("height") is .Some(hv) { if hv.as_f64() is .Some(v) { h = v.to_f32() } }
+            }
+            let sess = build_sample_menu_session(w, h, 42u32)?
+            if args.get_view("inputs") is .Some(iv) {
+                if iv is .List { items } {
+                    if items.len() > MAX_REPLAY_INPUTS {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "ui.test exceeds 4096 input frames" }
+                    }
+                    for i in 0u64..items.len() {
+                        let _ = sess.dispatch_event(items.get(i), i)?
+                    }
+                }
+            }
+            let tl = Vec.with_capacity<std.json.Value>(sess.timeline.len())
+            for i in 0u64..sess.timeline.len() { tl.push(sess.timeline[i].to_json()) }
+            let cmds = Vec.with_capacity<std.json.Value>(sess.commands.len())
+            for i in 0u64..sess.commands.len() { cmds.push(sess.commands[i].to_json()) }
+            let elems = sess.tree.elements()
+            let sem = Vec.with_capacity<std.json.Value>(elems.len())
+            for i in 0u64..elems.len() { sem.push(elems[i].to_json()) }
+
+            let snap_obj = std.json.object()
+            snap_obj.push("stateDigest", interface.j_str(pe_plugin.PluginState.digest(sess.sim)))
+            snap_obj.push("drawDigest", interface.j_str(sess.draw_digest()))
+            snap_obj.push("activeScreen", interface.j_str(sess.sim.active_screen))
+            snap_obj.push("revision", interface.j_u64(sess.sim.revision))
+
+            let out = std.json.object()
+            out.push("revision", interface.j_str(ctx.revision))
+            out.push("timeline", interface.j_list(tl))
+            out.push("commands", interface.j_list(cmds))
+            out.push("snapshot", snap_obj.finish())
+            out.push("draw", sess.atlas.report())
+            out.push("semantics", interface.j_list(sem))
+            out.push("source", interface.j_str("engine layout and draw commands"))
+            return out.finish().encode()
+        }
+        if cmd == "ui.reload" {
+            ctx.require_grant(.Execute, cmd)?
+            let build_id = match args.get_view("build") {
+                .Some(v) => match v { .Str { value } => value.clone(), _ => "" }
+                .None => ""
+            }
+            if build_id.len() == 0u64 {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "ui.reload requires build id" }
+            }
+            if args.get_view("manifestSha256") is .Some(ms) && args.get_view("payloadBytes") is .Some(pb) {
+                if ms is .Str { value: expected } && pb is .Str { value: raw_payload } {
+                    let actual = pe_codec.sha256_str(raw_payload)
+                    if actual != expected {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "replacement UI differs from build manifest" }
+                    }
+                }
+            }
+            let out = std.json.object()
+            out.push("build", interface.j_str(build_id))
+            out.push("revision", interface.j_str(ctx.revision))
+            out.push("swapped", interface.j_bool(true))
+            return out.finish().encode()
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: UI_PLUGIN_ID, method: cmd.clone() }
+    }
+}

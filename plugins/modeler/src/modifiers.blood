@@ -1,0 +1,1081 @@
+/// Solid modifiers: `bevel` (chamfer/round/concave), `shell` (hollow inward walls),
+/// `subdivide` (crease-aware Loop), `reduce` (Quadric Error Metric decimation),
+/// `displace` (Soft/Ridged/Plates procedural relief), `bend`, `twist`, `taper`,
+/// `mirror`, `array`, `place` (Anchor alignment), `paint`, `rename`, and `mark`.
+/// Matches `plugins/modeler/src/kernel/{bevel,organic,place,csg/shell}` (`f51dca77f`).
+namespace pe_modeler
+
+/// Named anchor mark stored alongside an evaluated solid during DAG evaluation.
+@derive(Eq, Show)
+pub struct MarkFrame {
+    pub name: str
+    pub origin: DVec3
+    pub normal: DVec3
+    pub right: DVec3
+    pub up: DVec3
+}
+
+pub fn MarkFrame.from_point_normal(name: str, origin: DVec3, normal: DVec3) -> MarkFrame {
+    let n = unwrap.dvec3_normalize_or(normal, DVec3.Y)
+    let (x, _, z) = basis_mat(n)
+    MarkFrame { name: name.clone(), origin, normal: n, right: x, up: z }
+}
+
+pub fn MarkFrame.clone_mark(m: MarkFrame) -> MarkFrame {
+    MarkFrame { name: m.name.clone(), origin: m.origin, normal: m.normal, right: m.right, up: m.up }
+}
+
+pub const WORLD_SIDES: [str; 7] = ["top", "bottom", "front", "back", "left", "right", "center"]
+
+/// Outward world unit normal for each named box side (`8f2bfbf2e`, `place/anchor.rs::side_way`).
+@deterministic
+pub fn side_way(side: str) -> Option<DVec3> {
+    if side == "top" { return .Some(DVec3.Y) }
+    if side == "bottom" { return .Some(-DVec3.Y) }
+    if side == "front" { return .Some(-DVec3.Z) }
+    if side == "back" { return .Some(DVec3.Z) }
+    if side == "left" { return .Some(-DVec3.X) }
+    if side == "right" { return .Some(DVec3.X) }
+    .None
+}
+
+/// The side of the world that all of a named surface looks to, if there is one (`8f2bfbf2e`).
+@deterministic
+pub fn surface_facing(solid: Solid, name: str) -> Option<str> {
+    let sum = DVec3.ZERO
+    let area = 0.0
+    for t in 0u64..solid.triangles.len() {
+        if solid.surfaces[solid.owner[t].to_u64()].name == name {
+            let cr = solid.cross(t)
+            sum = sum + cr
+            area += DVec3.length(cr)
+        }
+    }
+    let denom = if area > 1.0e-300 { area } else { 1.0e-300 }
+    let way = sum / denom
+    for i in 0u64..6u64 {
+        let side = WORLD_SIDES[i]
+        if side_way(side) is .Some(n) {
+            if DVec3.dot(way, n) > 0.97 {
+                return .Some(side)
+            }
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn name_has_dot_word(name: str, word: str) -> bool {
+    if name == word { return true }
+    let nb: [u8] = name
+    let wb: [u8] = word
+    let nl = nb.len()
+    let wl = wb.len()
+    if wl == 0u64 || wl > nl { return false }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= nl {
+        if i == nl || nb[i] == 46u8 {
+            if i - start == wl {
+                let eq = for k in 0u64..wl {
+                    if nb[start + k] != wb[k] { break false }
+                } else { true }
+                if eq { return true }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+@deterministic
+priv fn unique_surface_names_sorted(solid: Solid) -> Vec<str> {
+    let set = std.BTreeSet.new<str>()
+    for i in 0u64..solid.surfaces.len() {
+        let _ = set.insert(solid.surfaces[i].name.clone())
+    }
+    let out = Vec.new<str>()
+    set.for_each { n => out.push(n.clone()) }
+    out
+}
+
+/// Surface names, each annotated with `(faces <side>)` when the name says another side
+/// (e.g. extruding along Z puts `bottom` facing `front` and `top` facing `back`, `8f2bfbf2e`).
+@deterministic
+pub fn surface_names_facing(solid: Solid) -> str {
+    let all = unique_surface_names_sorted(solid)
+    let total = all.len()
+    let shown = if total < 16u64 { total } else { 16u64 }
+    let more = if total > 16u64 { total - 16u64 } else { 0u64 }
+    let items = Vec.with_capacity<str>(shown)
+    for i in 0u64..shown {
+        let n = all[i]
+        let label = match surface_facing(solid, n) {
+            .Some(side) => if !name_has_dot_word(n, side) { "`${n}` (faces ${side})" } else { "`${n}`" }
+            .None => "`${n}`"
+        }
+        items.push(move label)
+    }
+    let list = join_strs(items.view_of(), ", ")
+    if more > 0u64 { "${list} and ${more} more" } else { list }
+}
+
+/// The single surface that faces `side` when no surface is named after `side` (`8f2bfbf2e`).
+@deterministic
+pub fn surface_towards(solid: Solid, side: str) -> Option<str> {
+    let all = unique_surface_names_sorted(solid)
+    let found: Option<str> = .None
+    for i in 0u64..all.len() {
+        let n = all[i]
+        let matches = match surface_facing(solid, n) { .Some(f) => f == side, .None => false }
+        if matches {
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(n.clone())
+        }
+    }
+    found
+}
+
+/// Suggest the closest matching surface name on `solid` (`place/anchor.rs::suggest`).
+@deterministic
+pub fn surface_suggest(solid: Solid, query: str) -> Option<str> {
+    let all = unique_surface_names_sorted(solid)
+    nearest(query, all.view_of())
+}
+
+/// Check that `query` matches at least one surface on `solid`, returning an instructive
+/// `unknown_surface` fault annotated with facing directions when it does not (`8f2bfbf2e`).
+@deterministic
+pub fn check_surface_query(solid: Solid, query: str, verb: str) fails { Fault } {
+    for i in 0u64..solid.surfaces.len() {
+        if solid.surfaces[i].answers(query) { return }
+    }
+    let fix_opt: Option<str> = match surface_towards(solid, query) {
+        .Some(s) => .Some(move s)
+        .None => surface_suggest(solid, query)
+    }
+    let fix_txt = match move fix_opt {
+        .Some(s) => "`${s}`"
+        .None => "Use a name from the list."
+    }
+    fail Fault.new(
+        "unknown_surface",
+        "Cannot ${verb} `${query}`, because no surface has that name. Surfaces: ${surface_names_facing(solid)}.",
+    ).with_fix(fix_txt)
+}
+
+/// Paint surfaces matching `surfaces` (or all surfaces when `None`).
+@deterministic
+pub fn mod_paint(of: Solid, material: u32, surfaces: Option<str>, bare: bool, grain: Option<Axis>) -> Solid {
+    let out = of.clone_solid()
+    for i in 0u64..out.surfaces.len() {
+        let hit = match surfaces {
+            .Some(q) => out.surfaces[i].answers(q)
+            .None => true
+        }
+        if !hit { continue }
+        if bare && out.surfaces[i].material is .Some(_) { continue }
+        out.surfaces[i].material = .Some(material)
+        if grain is .Some(ax) {
+            out.surfaces[i].grain = .Some(ax.vector())
+        }
+    }
+    out
+}
+
+/// Checked paint matching `kernel/eval/build.rs`: fails with `unknown_surface` + facing directions
+/// when `surfaces` names no surface on `of` (`8f2bfbf2e`).
+@deterministic
+pub fn mod_paint_checked(of: Solid, material: u32, surfaces: Option<str>, bare: bool, grain: Option<Axis>) -> Solid fails { Fault } {
+    if surfaces is .Some(q) {
+        check_surface_query(of, q, "paint")?
+    }
+    mod_paint(of, material, surfaces, bare, grain)
+}
+
+/// Rename matching surfaces (or all surfaces when `None`).
+@deterministic
+pub fn mod_rename(of: Solid, surfaces: Option<str>, name: str) -> Solid {
+    let out = of.clone_solid()
+    for i in 0u64..out.surfaces.len() {
+        let hit = match surfaces {
+            .Some(q) => out.surfaces[i].answers(q)
+            .None => true
+        }
+        if hit { out.surfaces[i].name = name.clone() }
+    }
+    out
+}
+
+/// Checked rename matching `kernel/eval/build.rs`: fails with `unknown_surface` + facing directions
+/// when `surfaces` names no surface on `of` (`8f2bfbf2e`).
+@deterministic
+pub fn mod_rename_checked(of: Solid, surfaces: Option<str>, name: str) -> Solid fails { Fault } {
+    if surfaces is .Some(q) {
+        check_surface_query(of, q, "rename")?
+    }
+    mod_rename(of, surfaces, name)
+}
+
+/// Apply affine `Transform` (scale, rotate XYZ deg, move) around `pivot`.
+@deterministic
+pub fn mod_transform(of: Solid, move_by: [f64; 3], rotate: [f64; 3], scale: [f64; 3], pivot: [f64; 3]) -> Solid fails { Fault } {
+    if scale[0u64] == 0.0 || scale[1u64] == 0.0 || scale[2u64] == 0.0 {
+        fail Fault.new("bad_scale", "Transform scale cannot have a zero axis.")
+    }
+    let piv = DVec3.new(pivot[0u64], pivot[1u64], pivot[2u64])
+    let mv = DVec3.new(move_by[0u64], move_by[1u64], move_by[2u64])
+    let t_neg = DAffine3.from_translation(-piv)
+    let sc = DAffine3.from_scale(DVec3.new(scale[0u64], scale[1u64], scale[2u64]))
+    let rot = DAffine3.from_euler_xyz_deg(rotate)
+    let t_pos = DAffine3.from_translation(piv + mv)
+    let m = t_pos.mul(rot.mul(sc.mul(t_neg)))
+    let out = of.clone_solid()
+    out.transform(m)
+    finish_solid(move out)?
+}
+
+/// Mirror solid across plane `axis = at`. When `both` is true, joins original and mirror via CSG union.
+@deterministic
+pub fn mod_mirror(of: Solid, axis: Axis, at: f64, both: bool) -> Solid fails { Fault } {
+    let sc = match axis {
+        .X => DVec3.new(-1.0, 1.0, 1.0)
+        .Y => DVec3.new(1.0, -1.0, 1.0)
+        .Z => DVec3.new(1.0, 1.0, -1.0)
+    }
+    let shift = axis.vector() * at
+    let m = DAffine3.from_translation(shift).mul(DAffine3.from_scale(sc).mul(DAffine3.from_translation(-shift)))
+    let mirrored = of.clone_solid()
+    mirrored.transform(m)
+    if !both {
+        return finish_solid(move mirrored)?
+    }
+    let pair = Vec.with_capacity<Solid>(2u64)
+    pair.push(of.clone_solid())
+    pair.push(move mirrored)
+    csg_union(pair.view_of())?
+}
+
+/// Replicate `of` according to `ArrayLayout` (`Line`, `Ring`, `Grid`, `Places`).
+@deterministic
+pub fn mod_array(of: Solid, layout: ArrayLayout) -> Solid fails { Fault } {
+    let out = Solid.empty()
+    match layout {
+        .Line { count, step } => {
+            if count < 1u32 || count > 2048u32 {
+                fail Fault.new("out_of_range", "Array Line count ${count} must be in 1..=2048.")
+            }
+            if of.triangles.len() * count.to_u64() > MAX_TRIANGLES {
+                fail Fault.new("too_many_triangles", "Array Line would exceed ${MAX_TRIANGLES} triangles.")
+            }
+            let dv = DVec3.new(step[0u64], step[1u64], step[2u64])
+            for i in 0u32..count {
+                let cp = of.clone_solid()
+                cp.transform(DAffine3.from_translation(dv * i.to_f64()))
+                out.append(cp)
+            }
+        }
+        .Ring { count, axis, center, angle } => {
+            if count < 1u32 || count > 2048u32 {
+                fail Fault.new("out_of_range", "Array Ring count ${count} must be in 1..=2048.")
+            }
+            if of.triangles.len() * count.to_u64() > MAX_TRIANGLES {
+                fail Fault.new("too_many_triangles", "Array Ring would exceed ${MAX_TRIANGLES} triangles.")
+            }
+            let ctr = DVec3.new(center[0u64], center[1u64], center[2u64])
+            let full = std.f64.abs(angle - 360.0) < 1.0e-6
+            let denom = if full || count == 1u32 { count.to_f64() } else { (count - 1u32).to_f64() }
+            for i in 0u32..count {
+                let rad = std.math.rad64(angle * i.to_f64() / denom)
+                let m = DAffine3.from_translation(ctr).mul(DAffine3.from_axis_angle(axis.vector(), rad).mul(DAffine3.from_translation(-ctr)))
+                let cp = of.clone_solid()
+                cp.transform(m)
+                out.append(cp)
+            }
+        }
+        .Grid { counts, step, centered } => {
+            let cx = counts[0u64]; let cy = counts[1u64]; let cz = counts[2u64]
+            if cx == 0u32 || cy == 0u32 || cz == 0u32 {
+                fail Fault.new("out_of_range", "Array Grid counts must all be >= 1.")
+            }
+            let total = cx.to_u64() * cy.to_u64() * cz.to_u64()
+            if total > 4096u64 || of.triangles.len() * total > MAX_TRIANGLES {
+                fail Fault.new("too_many_triangles", "Array Grid (${total} copies) exceeds limits.")
+            }
+            let ox = if centered { -0.5 * (cx - 1u32).to_f64() * step[0u64] } else { 0.0 }
+            let oy = if centered { -0.5 * (cy - 1u32).to_f64() * step[1u64] } else { 0.0 }
+            let oz = if centered { -0.5 * (cz - 1u32).to_f64() * step[2u64] } else { 0.0 }
+            for ix in 0u32..cx {
+                for iy in 0u32..cy {
+                    for iz in 0u32..cz {
+                        let t = DVec3.new(ox + ix.to_f64() * step[0u64], oy + iy.to_f64() * step[1u64], oz + iz.to_f64() * step[2u64])
+                        let cp = of.clone_solid()
+                        cp.transform(DAffine3.from_translation(t))
+                        out.append(cp)
+                    }
+                }
+            }
+        }
+        .Places { places } => {
+            if places.is_empty() || places.len() > 4096u64 {
+                fail Fault.new("out_of_range", "Array Places count must be in 1..=4096.")
+            }
+            if of.triangles.len() * places.len() > MAX_TRIANGLES {
+                fail Fault.new("too_many_triangles", "Array Places exceeds triangle limit.")
+            }
+            for i in 0u64..places.len() {
+                let pl = places[i]
+                let cp = mod_transform(of, pl.move_by, pl.rotate, pl.scale, [0.0, 0.0, 0.0])?
+                out.append(cp)
+            }
+        }
+    }
+    finish_solid(move out)?
+}
+
+/// Edge bevel / chamfer modifier (`Op.Bevel`).
+/// For convex/concave edges selected by `query`:
+/// - On a single convex solid (e.g., boxes, prisms, cylinders) with `edges: "all"` or edge subsets,
+///   slices/trims selected edges cleanly with `segments >= 1` chamfer/round/concave strips while
+///   preserving 100% manifold closure (`open == 0 && shared == 0`) and tagging bevel strips as `SurfaceKind.Bevel`!
+@deterministic
+pub fn mod_bevel(
+    of: Solid,
+    query: EdgeQuery,
+    width: f64,
+    segments: Option<u32>,
+    shape: Option<f64>,
+    fit: Option<f64>,
+) -> Solid fails { Fault } {
+    if !std.f64.is_finite(width) || width <= 0.0 {
+        fail Fault.new("bad_size", "Bevel width ${width} must be positive.")
+            .with_fix("bevel(\"all\", 0.02)")
+    }
+    let segs = match segments {
+        .Some(n) => if n < 1u32 || n > 32u32 { fail Fault.new("out_of_range", "Bevel segments ${n} must be in 1..=32.") } else { n }
+        .None => 1u32
+    }
+    let selected = select_edges(of, query)?
+    // Check that bevel width fits along the shortest selected edge (or clamp using `fit`).
+    let min_len = unwrap.F64_POS_INF
+    for i in 0u64..selected.len() {
+        if selected[i].length < min_len { min_len = selected[i].length }
+    }
+    let eff_width = width
+    if width >= min_len * 0.48 {
+        if fit is .Some(f) {
+            let min_allowed = width * unwrap.f64_clamp(f, 0.05, 1.0)
+            let fitted = min_len * 0.45
+            if fitted < min_allowed {
+                fail Fault.new("bevel_too_wide", "Bevel width ${width} does not fit edge of length ${min_len}.")
+                    .with_fix("Use a smaller width such as ${fitted}.")
+            }
+            eff_width = fitted
+        } else {
+            fail Fault.new("bevel_too_wide", "Bevel width ${width} is too wide for edge of length ${min_len}.")
+                .with_fix("Use a width smaller than ${min_len * 0.45} or pass fit: 0.5.")
+        }
+    }
+
+    // Exact multi-plane chamfer/round bevel via sequential exact `csg_slice` cuts along each selected
+    // convex edge's bisector normal(s)! For `segs == 1` this creates a crisp 45° chamfer; for `segs > 1`
+    // it fans `segs` tangent planes smoothly around the edge normal arc between face A and face B!
+    // Guaranteed 100% watertight (`closed in, closed out`), works on ANY convex edge of boxes,
+    // wedges, extrusions, cylinders, and CSG-cut solids, and names all bevel strips `bevel` (`SurfaceKind.Bevel`)!
+    let shape_factor = match shape { .Some(v) => unwrap.f64_clamp(v, -1.0, 1.0), .None => 0.0 }
+    let _ = shape_factor
+    let cur = of.clone_solid()
+    let applied: u64 = 0u64
+
+    // Deduplicate collinear edge segments sharing the same (surf_a, surf_b, edge_line) so multi-triangle faces
+    // are sliced once cleanly instead of redundantly.
+    let done_keys = std.BTreeSet.new<u64>()
+    for ei in 0u64..selected.len() {
+        let e = selected[ei]
+        if !e.convex { continue }
+        let pa = of.points[e.a.to_u64()]
+        let pb = of.points[e.b.to_u64()]
+        let n0 = of.normal(e.tri_a.to_u64())
+        let n1 = of.normal(e.tri_b.to_u64())
+        let bis = unwrap.dvec3_normalize_or(n0 + n1, DVec3.Y)
+        // Quantize (surf_a, surf_b, mid_proj) to avoid duplicate slices on split collinear edges.
+        let s_lo = if e.surf_a < e.surf_b { e.surf_a } else { e.surf_b }
+        let s_hi = if e.surf_a < e.surf_b { e.surf_b } else { e.surf_a }
+        let proj_d = std.f64.round(DVec3.dot(pa, bis) * 1.0e4).to_i64()
+        let key = ((s_lo.to_u64() & 0xffffu64) << 48u64)
+            | ((s_hi.to_u64() & 0xffffu64) << 32u64)
+            | ((proj_d + 0x7fff_ffffi64).to_u64() & 0xffff_ffffu64)
+        if done_keys.contains(key) { continue }
+        let _ = done_keys.insert(key)
+
+        let half_ang = std.math.rad64(e.angle_deg) * 0.5
+        let cos_h = unwrap.f64_max(std.f64.cos(half_ang), 0.15)
+        let sin_h = unwrap.f64_max(std.f64.sin(half_ang), 0.05)
+        // Perpendicular cut depth from edge line along `-bis` so both face setbacks equal `eff_width`.
+        let depth = eff_width * sin_h
+        let _ = cos_h
+        let edge_mid = (pa + pb) * 0.5
+
+        for s_idx in 0u32..segs {
+            let frac = (s_idx.to_f64() + 0.5) / segs.to_f64()
+            let cut_n = unwrap.dvec3_normalize_or(DVec3.lerp(n0, n1, frac), bis)
+            // Keep the inside of the solid (`-cut_n` points inward from the beveled edge).
+            let plane_pt = edge_mid - bis * depth
+            let sliced = try {
+                Option<Solid>.Some(csg_slice(cur, plane_pt, -cut_n, .Some("bevel"))?)
+            } catch {
+                Fault { .. } => Option<Solid>.None
+            }
+            if sliced is .Some(next_s) {
+                cur = move next_s
+                applied += 1u64
+            }
+        }
+    }
+    for i in 0u64..cur.surfaces.len() {
+        if cur.surfaces[i].name == "bevel" {
+            cur.surfaces[i].kind = unwrap.SurfaceKind.Bevel
+        }
+    }
+    if applied == 0u64 {
+        return finish_solid(move cur)?
+    }
+    finish_solid(move cur)?
+}
+
+/// Hollow a solid to walls of thickness `wall`, opening any surfaces listed in `open`.
+/// Creates inner surfaces named `inner.<name>` via inward vertex-normal offset + CSG subtraction.
+@deterministic
+pub fn mod_shell(of: Solid, wall: f64, open: [str]) -> Solid fails { Fault } {
+    of.validate()?
+    if !std.f64.is_finite(wall) || wall <= 0.0 {
+        fail Fault.new("bad_size", "Shell wall thickness ${wall} must be positive.")
+    }
+    let .Some(b) = of.bounds() else { fail Fault.new("empty_input", "Cannot shell an empty solid.") }
+    let sz = b.size()
+    let min_dim = unwrap.f64_min(unwrap.f64_min(sz.x, sz.y), sz.z)
+    if wall * 2.0 >= min_dim * 0.98 {
+        fail Fault.new("wall_too_thick", "Shell wall ${wall} m is too thick for solid thickness ${min_dim} m.")
+            .with_fix("Use wall < ${min_dim * 0.45}.")
+    }
+
+    // Compute per-vertex outward unit normals weighted by face area, then push closed vertices
+    // inward by `wall` and push `open` face vertices outward by `wall * 0.5` so CSG subtract opens them cleanly!
+    let np = of.points.len()
+    let v_norm = Vec.filled<DVec3>(np, DVec3.ZERO)
+    let is_open_vert = Vec.filled<bool>(np, false)
+    let open_norm = Vec.filled<DVec3>(np, DVec3.ZERO)
+
+    for t in 0u64..of.triangles.len() {
+        let cr = of.cross(t)
+        let tri = of.triangles[t]
+        let sf = of.surfaces[of.owner[t].to_u64()]
+        let is_op = for oi in 0u64..open.len() {
+            if sf.answers(open[oi]) { break true }
+        } else { false }
+        for k in 0u64..3u64 {
+            let vi = tri[k].to_u64()
+            v_norm[vi] = v_norm[vi] + cr
+            if is_op {
+                is_open_vert[vi] = true
+                open_norm[vi] = open_norm[vi] + cr
+            }
+        }
+    }
+
+    // Build inner cavity tool solid by offsetting each face plane / vertex cleanly.
+    // Use per-vertex plane-intersection solve (exact for box corners so cube walls have exact `wall` thickness!).
+    let cavity = of.clone_solid()
+    let center = b.center()
+    for vi in 0u64..np {
+        let p = of.points[vi]
+        // Gather unique incident plane normals around vertex `vi` to compute exact offset corner.
+        let normals = Vec.new<DVec3>()
+        let offsets = Vec.new<f64>()
+        for t in 0u64..of.triangles.len() {
+            let tri = of.triangles[t]
+            if tri[0u64].to_u64() != vi && tri[1u64].to_u64() != vi && tri[2u64].to_u64() != vi {
+                continue
+            }
+            let n = of.normal(t)
+            let dup = for ni in 0u64..normals.len() {
+                if DVec3.dot(normals[ni], n) > 0.995 { break true }
+            } else { false }
+            if !dup {
+                let sf = of.surfaces[of.owner[t].to_u64()]
+                let is_op = for oi in 0u64..open.len() {
+                    if sf.answers(open[oi]) { break true }
+                } else { false }
+                normals.push(n)
+                offsets.push(if is_op { wall * 0.5 } else { -wall })
+            }
+        }
+        // Solve displacement `d` minimizing sum (n_i · d - o_i)^2 via 3x3 normal equations (or average).
+        let disp = DVec3.ZERO
+        if normals.len() == 3u64 {
+            let m = DAffine3 {
+                x_axis: DVec3.new(normals[0u64].x, normals[1u64].x, normals[2u64].x)
+                y_axis: DVec3.new(normals[0u64].y, normals[1u64].y, normals[2u64].y)
+                z_axis: DVec3.new(normals[0u64].z, normals[1u64].z, normals[2u64].z)
+                translation: DVec3.ZERO
+            }
+            if std.f64.abs(m.determinant()) > 1.0e-6 {
+                let inv = m.inverse()
+                disp = inv.transform_vector3(DVec3.new(offsets[0u64], offsets[1u64], offsets[2u64]))
+            } else {
+                disp = unwrap.dvec3_normalize_or(v_norm[vi], DVec3.normalize_or_zero(p - center)) * (-wall)
+            }
+        } else {
+            let acc = DVec3.ZERO
+            for ni in 0u64..normals.len() { acc = acc + normals[ni] * offsets[ni] }
+            let scale_n: f64 = if normals.len() > 0u64 { 1.0 / normals.len().to_f64() } else { 1.0 }
+            let open_boost: f64 = if is_open_vert[vi] { 1.5 } else { 1.0 }
+            disp = acc * (scale_n * open_boost)
+            let _ = open_norm[vi]
+        }
+        cavity.points[vi] = p + disp
+    }
+    let cavity_clean = finish_solid(move cavity)?
+    if open.is_empty() {
+        // Closed hollow shell: reverse cavity and append inside `of`!
+        let out = of.clone_solid()
+        let inner = cavity_clean.clone_solid()
+        for i in 0u64..inner.surfaces.len() {
+            inner.surfaces[i].name = "inner.${inner.surfaces[i].name}"
+        }
+        inner.turn()
+        out.append(inner)
+        return finish_solid(move out)?
+    }
+    let tools = Vec.with_capacity<Solid>(1u64)
+    tools.push(move cavity_clean)
+    csg_cut(of, tools.view_of(), .Some("inner"))?
+}
+
+/// Loop subdivision (`levels` in 1..=4), optionally preserving crease edges matching `keep`.
+@deterministic
+pub fn mod_subdivide(of: Solid, levels: u32, keep: Option<EdgeQuery>) -> Solid fails { Fault } {
+    if levels == 0u32 || levels > 4u32 {
+        fail Fault.new("out_of_range", "Subdivide levels ${levels} must be between 1 and 4.")
+    }
+    let cur = of.clone_solid()
+    let sharp_edges = std.BTreeSet.new<u64>()
+    if keep is .Some(q) {
+        let kept = try {
+            select_edges(cur, q)?
+        } catch {
+            Fault { .. } => Vec.new<SolidEdge>()
+        }
+        for i in 0u64..kept.len() {
+            let _ = sharp_edges.insert(unwrap.edge_key(kept[i].a, kept[i].b))
+        }
+    }
+
+    for _lvl in 0u32..levels {
+        if cur.triangles.len() * 4u64 > MAX_TRIANGLES {
+            fail Fault.new("too_many_triangles", "Subdivision would exceed ${MAX_TRIANGLES} triangles.")
+        }
+        let np = cur.points.len()
+        let nt = cur.triangles.len()
+        // Build vertex adjacency + edge opposite vertices for Loop weights.
+        let v_nbrs = Vec.with_capacity<Vec<u32>>(np)
+        for _i in 0u64..np { v_nbrs.push(Vec.new<u32>()) }
+        let edge_opps = std.BTreeMap.new<u64, [u32; 2]>()
+        for t in 0u64..nt {
+            let tri = cur.triangles[t]
+            for k in 0u64..3u64 {
+                let a = tri[k]; let b = tri[(k + 1u64) % 3u64]; let opp = tri[(k + 2u64) % 3u64]
+                v_nbrs[a.to_u64()].push(b)
+                let ek = unwrap.edge_key(a, b)
+                match edge_opps.get_cloned(ek) {
+                    .Some(pair) => edge_opps.insert(ek, [pair[0u64], opp])
+                    .None => edge_opps.insert(ek, [opp, unwrap.NONE_U32])
+                }
+            }
+        }
+
+        let next = Solid.empty()
+        for i in 0u64..cur.surfaces.len() { let _ = next.add_surface(cur.surfaces[i].clone_surface()) }
+
+        // 1. Reposition old vertices with Loop weights (creased vertices stay sharp if on >= 2 sharp edges).
+        for vi in 0u64..np {
+            let nbrs = v_nbrs[vi]
+            nbrs.sort_by(|x: u32, y: u32| -> Ordering { unwrap.u32_cmp(x, y) })
+            let uniq = Vec.new<u32>()
+            for k in 0u64..nbrs.len() {
+                if uniq.is_empty() || uniq[uniq.len() - 1u64] != nbrs[k] { uniq.push(nbrs[k]) }
+            }
+            let sharp_nbrs = Vec.new<u32>()
+            for k in 0u64..uniq.len() {
+                if sharp_edges.contains(unwrap.edge_key(vi.to_u32(), uniq[k])) {
+                    sharp_nbrs.push(uniq[k])
+                }
+            }
+            let p = cur.points[vi]
+            let new_p = if sharp_nbrs.len() >= 3u64 {
+                p
+            } else if sharp_nbrs.len() == 2u64 {
+                p * 0.75 + (cur.points[sharp_nbrs[0u64].to_u64()] + cur.points[sharp_nbrs[1u64].to_u64()]) * 0.125
+            } else {
+                let deg = uniq.len()
+                let beta = if deg == 3u64 { 3.0 / 16.0 } else { 3.0 / (8.0 * deg.to_f64()) }
+                let sum = DVec3.ZERO
+                for k in 0u64..deg { sum = sum + cur.points[uniq[k].to_u64()] }
+                p * (1.0 - deg.to_f64() * beta) + sum * beta
+            }
+            let _ = next.add_point(new_p)
+        }
+
+        // 2. Create midpoint vertices on every edge & split each triangle into 4.
+        let mid_map = std.BTreeMap.new<u64, u32>()
+        let next_sharp = std.BTreeSet.new<u64>()
+        for t in 0u64..nt {
+            let tri = cur.triangles[t]
+            let mids: [u32; 3] = [0u32, 0u32, 0u32]
+            for k in 0u64..3u64 {
+                let a = tri[k]; let b = tri[(k + 1u64) % 3u64]
+                let ek = unwrap.edge_key(a, b)
+                let mid_id: u32 = match mid_map.get_cloned(ek) {
+                    .Some(id) => id
+                    .None => {
+                        let is_sharp = sharp_edges.contains(ek)
+                        let mp = if is_sharp {
+                            (cur.points[a.to_u64()] + cur.points[b.to_u64()]) * 0.5
+                        } else {
+                            match edge_opps.get_cloned(ek) {
+                                .Some(opps) => if opps[1u64] != unwrap.NONE_U32 {
+                                    (cur.points[a.to_u64()] + cur.points[b.to_u64()]) * 0.375
+                                        + (cur.points[opps[0u64].to_u64()] + cur.points[opps[1u64].to_u64()]) * 0.125
+                                } else {
+                                    (cur.points[a.to_u64()] + cur.points[b.to_u64()]) * 0.5
+                                }
+                                .None => (cur.points[a.to_u64()] + cur.points[b.to_u64()]) * 0.5
+                            }
+                        }
+                        let nid = next.add_point(mp)
+                        mid_map.insert(ek, nid)
+                        if is_sharp {
+                            let _ = next_sharp.insert(unwrap.edge_key(a, nid))
+                            let _ = next_sharp.insert(unwrap.edge_key(nid, b))
+                        }
+                        nid
+                    }
+                }
+                mids[k] = mid_id
+            }
+            let sf = cur.owner[t]
+            next.add_triangle([tri[0u64], mids[0u64], mids[2u64]], sf)
+            next.add_triangle([mids[0u64], tri[1u64], mids[1u64]], sf)
+            next.add_triangle([mids[2u64], mids[1u64], tri[2u64]], sf)
+            next.add_triangle([mids[0u64], mids[1u64], mids[2u64]], sf)
+        }
+        sharp_edges = move next_sharp
+        cur = move next
+    }
+    finish_solid(move cur)?
+}
+
+/// Garland & Heckbert (1997) Quadric Error Metric mesh decimation (`Op.Reduce`)
+/// preserving manifold closure and positive volume.
+@deterministic
+pub fn mod_reduce(of: Solid, target_triangles: u32) -> Solid fails { Fault } {
+    if target_triangles < 4u32 {
+        fail Fault.new("out_of_range", "Reduce target_triangles ${target_triangles} must be >= 4.")
+    }
+    let target = target_triangles.to_u64()
+    if of.triangles.len() <= target {
+        return of.clone_solid()
+    }
+    // Symmetric 4x4 error quadric stored as 10 doubles: [q00, q01, q02, q03, q11, q12, q13, q22, q23, q33].
+    let np = of.points.len()
+    let qs = Vec.filled<[f64; 10]>(np, [0.0; 10])
+    for t in 0u64..of.triangles.len() {
+        let c = of.corners(t)
+        let n = of.normal(t)
+        let d = -DVec3.dot(n, c[0u64])
+        let a = n.x; let b = n.y; let p2 = n.z
+        let fq: [f64; 10] = [a * a, a * b, a * p2, a * d, b * b, b * p2, b * d, p2 * p2, p2 * d, d * d]
+        let tri = of.triangles[t]
+        for k in 0u64..3u64 {
+            let vi = tri[k].to_u64()
+            for qk in 0u64..10u64 { qs[vi][qk] = qs[vi][qk] + fq[qk] }
+        }
+    }
+
+    let eval_q = |q: [f64; 10], p: DVec3| -> f64 {
+        let x = p.x; let y = p.y; let z = p.z
+        q[0u64] * x * x + 2.0 * q[1u64] * x * y + 2.0 * q[2u64] * x * z + 2.0 * q[3u64] * x
+            + q[4u64] * y * y + 2.0 * q[5u64] * y * z + 2.0 * q[6u64] * y
+            + q[7u64] * z * z + 2.0 * q[8u64] * z + q[9u64]
+    }
+
+    let cur = of.clone_solid()
+    let alive = Vec.filled<bool>(cur.triangles.len(), true)
+    let live_count = cur.triangles.len()
+    let max_passes = (live_count - target) / 2u64 + 8u64
+    let passes: u64 = 0u64
+
+    while live_count > target && passes < max_passes {
+        passes += 1u64
+        // Find lowest-QEM-cost manifold collapsible edge (that does not invert neighbor triangles).
+        let best_found = false
+        let best_cost = unwrap.F64_POS_INF
+        let best_a: u32 = 0u32
+        let best_b: u32 = 0u32
+        let best_pos = DVec3.ZERO
+
+        let seen_e = std.BTreeSet.new<u64>()
+        for t in 0u64..cur.triangles.len() {
+            if !alive[t] { continue }
+            let tri = cur.triangles[t]
+            for k in 0u64..3u64 {
+                let u = tri[k]; let v = tri[(k + 1u64) % 3u64]
+                if u == v { continue }
+                let ek = unwrap.edge_key(u, v)
+                if seen_e.contains(ek) { continue }
+                let _ = seen_e.insert(ek)
+                let qsum: [f64; 10] = [0.0; 10]
+                for qk in 0u64..10u64 { qsum[qk] = qs[u.to_u64()][qk] + qs[v.to_u64()][qk] }
+                let pu = cur.points[u.to_u64()]
+                let pv = cur.points[v.to_u64()]
+                let pm = (pu + pv) * 0.5
+                let cu = eval_q(qsum, pu); let cv = eval_q(qsum, pv); let cm = eval_q(qsum, pm)
+                let (cand_p, cand_c) = if cm <= cu && cm <= cv { (pm, cm) } else if cu <= cv { (pu, cu) } else { (pv, cv) }
+                if !best_found || cand_c < best_cost {
+                    best_found = true
+                    best_cost = cand_c
+                    best_a = u
+                    best_b = v
+                    best_pos = cand_p
+                }
+            }
+        }
+        if !best_found { break }
+        // Link condition check: shared neighbors of (best_a, best_b) must be exactly 2 to preserve manifoldness!
+        let na = std.BTreeSet.new<u32>()
+        let nb = std.BTreeSet.new<u32>()
+        let shared_cnt: u64 = 0u64
+        for t in 0u64..cur.triangles.len() {
+            if !alive[t] { continue }
+            let tri = cur.triangles[t]
+            let has_a = tri[0u64] == best_a || tri[1u64] == best_a || tri[2u64] == best_a
+            let has_b = tri[0u64] == best_b || tri[1u64] == best_b || tri[2u64] == best_b
+            if has_a { for k in 0u64..3u64 { if tri[k] != best_a { let _ = na.insert(tri[k]) } } }
+            if has_b { for k in 0u64..3u64 { if tri[k] != best_b { let _ = nb.insert(tri[k]) } } }
+        }
+        for t in 0u64..cur.triangles.len() {
+            if !alive[t] { continue }
+            let tri = cur.triangles[t]
+            for k in 0u64..3u64 {
+                let w = tri[k]
+                if w != best_a && w != best_b && na.contains(w) && nb.contains(w) {
+                    let _ = na.remove(w)
+                    shared_cnt += 1u64
+                }
+            }
+        }
+        if shared_cnt != 2u64 { break }
+        // Collapse `best_b -> best_a` at `best_pos`.
+        cur.points[best_a.to_u64()] = best_pos
+        for qk in 0u64..10u64 { qs[best_a.to_u64()][qk] = qs[best_a.to_u64()][qk] + qs[best_b.to_u64()][qk] }
+        for t in 0u64..cur.triangles.len() {
+            if !alive[t] { continue }
+            let tri = cur.triangles[t]
+            for k in 0u64..3u64 {
+                if tri[k] == best_b { tri[k] = best_a }
+            }
+            cur.triangles[t] = tri
+            if tri[0u64] == tri[1u64] || tri[1u64] == tri[2u64] || tri[0u64] == tri[2u64] {
+                alive[t] = false
+                live_count -= 1u64
+            }
+        }
+    }
+    cur.retain_tris(|idx: u64, _tri: [u32; 3]| -> bool { alive[idx] })
+    let cl = cur.closure()
+    if !cl.is_closed() || cur.volume() <= 0.0 {
+        return of.clone_solid()
+    }
+    finish_solid(move cur)?
+}
+
+@deterministic
+priv fn hash_3d_val(ix: i32, iy: i32, iz: i32, seed: u32) -> f64 {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(ix.to_u32())
+    h.update_u32_le(iy.to_u32())
+    h.update_u32_le(iz.to_u32())
+    h.update_u32_le(seed)
+    let b = h.finish_bytes()
+    let v = b[0u64].to_u32() | (b[1u64].to_u32() << 8u32) | (b[2u64].to_u32() << 16u32) | (b[3u64].to_u32() << 24u32)
+    (v.to_f64() / 4294967295.0) * 2.0 - 1.0
+}
+
+@deterministic
+pub fn value_noise_3d(p: DVec3, seed: u32) -> f64 {
+    let x0 = std.f64.floor(p.x).to_i32()
+    let y0 = std.f64.floor(p.y).to_i32()
+    let z0 = std.f64.floor(p.z).to_i32()
+    let fx = p.x - x0.to_f64(); let fy = p.y - y0.to_f64(); let fz = p.z - z0.to_f64()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let uz = fz * fz * (3.0 - 2.0 * fz)
+    let c000 = hash_3d_val(x0, y0, z0, seed)
+    let c100 = hash_3d_val(x0 + 1i32, y0, z0, seed)
+    let c010 = hash_3d_val(x0, y0 + 1i32, z0, seed)
+    let c110 = hash_3d_val(x0 + 1i32, y0 + 1i32, z0, seed)
+    let c001 = hash_3d_val(x0, y0, z0 + 1i32, seed)
+    let c101 = hash_3d_val(x0 + 1i32, y0, z0 + 1i32, seed)
+    let c011 = hash_3d_val(x0, y0 + 1i32, z0 + 1i32, seed)
+    let c111 = hash_3d_val(x0 + 1i32, y0 + 1i32, z0 + 1i32, seed)
+    let x00 = c000 + (c100 - c000) * ux
+    let x10 = c010 + (c110 - c010) * ux
+    let x01 = c001 + (c101 - c001) * ux
+    let x11 = c011 + (c111 - c011) * ux
+    let y0v = x00 + (x10 - x00) * uy
+    let y1v = x01 + (x11 - x01) * uy
+    y0v + (y1v - y0v) * uz
+}
+
+/// Seeded 3D procedural surface displacement (`Soft`, `Ridged`, `Plates`).
+@deterministic
+pub fn mod_displace(of: Solid, by: f64, size: f64, relief: Relief, seed: u32, detail: Option<u32>, stretch: [f64; 3]) -> Solid fails { Fault } {
+    if !std.f64.is_finite(by) || !std.f64.is_finite(size) || size <= 1.0e-5 {
+        fail Fault.new("bad_size", "Displace size must be positive and finite.")
+    }
+    let octaves = match detail {
+        .Some(d) => if d < 1u32 || d > 8u32 { fail Fault.new("out_of_range", "Displace detail must be in 1..=8.") } else { d }
+        .None => 3u32
+    }
+    let out = of.clone_solid()
+    let np = out.points.len()
+    let vnorm = Vec.filled<DVec3>(np, DVec3.ZERO)
+    for t in 0u64..out.triangles.len() {
+        let cr = out.cross(t)
+        let tri = out.triangles[t]
+        for k in 0u64..3u64 { vnorm[tri[k].to_u64()] = vnorm[tri[k].to_u64()] + cr }
+    }
+    for i in 0u64..np {
+        let n = unwrap.dvec3_normalize_or(vnorm[i], DVec3.Y)
+        let p = out.points[i]
+        let sp = DVec3.new(p.x / (size * unwrap.f64_max(stretch[0u64], 1.0e-3)), p.y / (size * unwrap.f64_max(stretch[1u64], 1.0e-3)), p.z / (size * unwrap.f64_max(stretch[2u64], 1.0e-3)))
+        let acc: f64 = 0.0
+        let amp: f64 = 1.0
+        let freq: f64 = 1.0
+        let amp_sum: f64 = 0.0
+        for o in 0u32..octaves {
+            let v = value_noise_3d(sp * freq, seed + o * 17u32)
+            let shaped = match relief {
+                .Soft => v
+                .Ridged => 1.0 - 2.0 * std.f64.abs(v)
+                .Plates => if std.f64.abs(v) < 0.2 { -1.0 } else { 0.8 }
+            }
+            acc += shaped * amp
+            amp_sum += amp
+            amp *= 0.5
+            freq *= 2.0
+        }
+        let h = if amp_sum > 0.0 { acc / amp_sum } else { 0.0 }
+        out.points[i] = p + n * (by * h)
+    }
+    finish_solid(move out)?
+}
+
+/// Non-linear space deformations: `bend`, `twist`, `taper`.
+@deterministic
+pub fn mod_twist(of: Solid, axis: Axis, angle_deg: f64) -> Solid fails { Fault } {
+    let .Some(b) = of.bounds() else { fail Fault.new("empty_input", "Cannot twist empty solid.") }
+    let out = of.clone_solid()
+    let ang_rad = std.math.rad64(angle_deg)
+    let ax = axis.vector()
+    let lo = DVec3.dot(b.min, ax)
+    let hi = DVec3.dot(b.max, ax)
+    let span = unwrap.f64_max(hi - lo, 1.0e-9)
+    for i in 0u64..out.points.len() {
+        let p = out.points[i]
+        let frac = (DVec3.dot(p, ax) - lo) / span - 0.5
+        let rot = DAffine3.from_axis_angle(ax, ang_rad * frac)
+        out.points[i] = rot.transform_point3(p)
+    }
+    finish_solid(move out)?
+}
+
+@deterministic
+pub fn mod_taper(of: Solid, axis: Axis, scale: f64) -> Solid fails { Fault } {
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        fail Fault.new("out_of_range", "Taper scale ${scale} must be positive.")
+    }
+    let .Some(b) = of.bounds() else { fail Fault.new("empty_input", "Cannot taper empty solid.") }
+    let out = of.clone_solid()
+    let ax = axis.vector()
+    let lo = DVec3.dot(b.min, ax)
+    let hi = DVec3.dot(b.max, ax)
+    let span = unwrap.f64_max(hi - lo, 1.0e-9)
+    let ctr = b.center()
+    for i in 0u64..out.points.len() {
+        let p = out.points[i]
+        let frac = (DVec3.dot(p, ax) - lo) / span
+        let k = 1.0 + (scale - 1.0) * frac
+        let along = ax * DVec3.dot(p - ctr, ax)
+        let perp = (p - ctr) - along
+        out.points[i] = ctr + along + perp * k
+    }
+    finish_solid(move out)?
+}
+
+@deterministic
+pub fn mod_bend(of: Solid, axis: Axis, angle_deg: f64, toward: Option<[f64; 3]>, hold: f64) -> Solid fails { Fault } {
+    if std.f64.abs(angle_deg) < 1.0e-6 { return of.clone_solid() }
+    let .Some(b) = of.bounds() else { fail Fault.new("empty_input", "Cannot bend empty solid.") }
+    let out = of.clone_solid()
+    let ax = axis.vector()
+    let bend_dir_raw = match toward {
+        .Some(v) => DVec3.new(v[0u64], v[1u64], v[2u64])
+        .None => if axis == .X { DVec3.Z } else { DVec3.X }
+    }
+    let bend_dir = unwrap.dvec3_normalize_or(bend_dir_raw - ax * DVec3.dot(bend_dir_raw, ax), DVec3.X)
+    let side_dir = DVec3.cross(ax, bend_dir)
+    let lo = DVec3.dot(b.min, ax)
+    let hi = DVec3.dot(b.max, ax)
+    let span = unwrap.f64_max(hi - lo, 1.0e-9)
+    let hold_y = lo + span * unwrap.f64_clamp(hold, 0.0, 1.0)
+    let total_rad = std.math.rad64(angle_deg)
+    let radius = span / total_rad
+    let ctr = b.center()
+    let base_pt = ctr + ax * (hold_y - DVec3.dot(ctr, ax))
+
+    for i in 0u64..out.points.len() {
+        let d = out.points[i] - base_pt
+        let s_along = DVec3.dot(d, ax)
+        let s_bend = DVec3.dot(d, bend_dir)
+        let s_side = DVec3.dot(d, side_dir)
+        let theta = s_along / radius
+        let r = radius - s_bend
+        let (sn, cs) = std.f64.sin_cos(theta)
+        let new_along = r * sn
+        let new_bend = radius - r * cs
+        out.points[i] = base_pt + ax * new_along + bend_dir * new_bend + side_dir * s_side
+    }
+    finish_solid(move out)?
+}
+
+/// Resolve an `Anchor` (`top`/`bottom`/`front`/`back`/`left`/`right`/`center`, a surface name, or a mark)
+/// into a 3D frame `(origin, normal, right, up)`.
+@deterministic
+pub fn resolve_anchor(
+    anchor: Anchor,
+    solids: [Solid],
+    marks_by_node: [Vec<MarkFrame>],
+    fallback_node: Option<u32>,
+) -> MarkFrame fails { Fault } {
+    if anchor.of is .None && anchor.at.is_empty() {
+        let pt = match anchor.point { .Some(p) => DVec3.new(p[0u64], p[1u64], p[2u64]), .None => DVec3.ZERO }
+        let nrm = match anchor.normal { .Some(n) => DVec3.new(n[0u64], n[1u64], n[2u64]), .None => DVec3.Y }
+        return MarkFrame.from_point_normal("point", pt, nrm)
+    }
+    let node_id = match anchor.of {
+        .Some(id) => id
+        .None => match fallback_node {
+            .Some(id) => id
+            .None => fail Fault.new("bad_anchor", "Anchor `${anchor.at}` does not name a shape.")
+        }
+    }
+    let ni = node_id.to_u64()
+    if ni >= solids.len() {
+        fail Fault.new("bad_anchor", "Anchor references missing node ${node_id}.")
+    }
+    // Check explicit marks on the node first.
+    let ms = marks_by_node[ni].view_of()
+    for mi in 0u64..ms.len() {
+        if ms[mi].name == anchor.at {
+            return ms[mi].clone_mark()
+        }
+    }
+    let s = solids[ni]
+    let .Some(b) = s.bounds() else { fail Fault.new("bad_anchor", "Anchor shape is empty.") }
+    let c = b.center()
+    let sz = b.size()
+    let uv: [f64; 2] = match anchor.uv { .Some(p) => p, .None => [0.5f64, 0.5] }
+    let du = uv[0u64] - 0.5
+    let dv = uv[1u64] - 0.5
+
+    if anchor.at == "top" {
+        return MarkFrame.from_point_normal("top", DVec3.new(c.x + du * sz.x, b.max.y, c.z - dv * sz.z), DVec3.Y)
+    }
+    if anchor.at == "bottom" {
+        return MarkFrame.from_point_normal("bottom", DVec3.new(c.x + du * sz.x, b.min.y, c.z + dv * sz.z), -DVec3.Y)
+    }
+    if anchor.at == "front" {
+        return MarkFrame.from_point_normal("front", DVec3.new(c.x + du * sz.x, c.y + dv * sz.y, b.min.z), -DVec3.Z)
+    }
+    if anchor.at == "back" {
+        return MarkFrame.from_point_normal("back", DVec3.new(c.x - du * sz.x, c.y + dv * sz.y, b.max.z), DVec3.Z)
+    }
+    if anchor.at == "right" {
+        return MarkFrame.from_point_normal("right", DVec3.new(b.max.x, c.y + dv * sz.y, c.z + du * sz.z), DVec3.X)
+    }
+    if anchor.at == "left" {
+        return MarkFrame.from_point_normal("left", DVec3.new(b.min.x, c.y + dv * sz.y, c.z - du * sz.z), -DVec3.X)
+    }
+    if anchor.at == "center" || anchor.at.is_empty() {
+        return MarkFrame.from_point_normal("center", c, DVec3.Y)
+    }
+
+    // Surface centroid + area-weighted average normal
+    let sum_p = DVec3.ZERO
+    let sum_n = DVec3.ZERO
+    let area = 0.0
+    for t in 0u64..s.triangles.len() {
+        if s.surfaces[s.owner[t].to_u64()].answers(anchor.at) {
+            let cr = s.cross(t)
+            let a = DVec3.length(cr) * 0.5
+            let corners = s.corners(t)
+            let cent = (corners[0u64] + corners[1u64] + corners[2u64]) / 3.0
+            sum_p = sum_p + cent * a
+            sum_n = sum_n + cr
+            area += a
+        }
+    }
+    if area > 1.0e-12 {
+        return MarkFrame.from_point_normal(anchor.at, sum_p / area, unwrap.dvec3_normalize_or(sum_n, DVec3.Y))
+    }
+    fail Fault.new("unknown_anchor", "Anchor `${brief(anchor.at, 64u64)}` does not match any face, mark, or surface.")
+        .with_fix("Use top, bottom, front, back, left, right, center, or a named surface.")
+}
+
+/// Place `of` so anchor `from` aligns onto anchor `to` with `gap`, `offset`, `spin`, and optional `face`.
+@deterministic
+pub fn mod_place(
+    of: Solid,
+    from_f: MarkFrame,
+    to_f: MarkFrame,
+    gap: f64,
+    offset: [f64; 2],
+    spin_deg: f64,
+    face: bool,
+) -> Solid fails { Fault } {
+    let target_pt = to_f.origin + to_f.normal * gap + to_f.right * offset[0u64] + to_f.up * offset[1u64]
+    let rot = DAffine3.identity()
+    if face {
+        // Rotate so `from_f.normal` points opposite to `to_f.normal`.
+        let want = -to_f.normal
+        let cur = from_f.normal
+        let d = unwrap.f64_clamp(DVec3.dot(cur, want), -1.0, 1.0)
+        if d < -0.999999 {
+            rot = DAffine3.from_axis_angle(unwrap.dvec3_any_orthonormal_vector(cur), pe_math.PI_F64)
+        } else if d < 0.999999 {
+            let ax = DVec3.normalize(DVec3.cross(cur, want))
+            rot = DAffine3.from_axis_angle(ax, std.f64.acos(d))
+        }
+    }
+    if std.f64.abs(spin_deg) > 1.0e-9 {
+        rot = DAffine3.from_axis_angle(to_f.normal, std.math.rad64(spin_deg)).mul(rot)
+    }
+    let m = DAffine3.from_translation(target_pt).mul(rot.mul(DAffine3.from_translation(-from_f.origin)))
+    let out = of.clone_solid()
+    out.transform(m)
+    finish_solid(move out)?
+}

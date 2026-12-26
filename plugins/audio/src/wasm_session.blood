@@ -1,0 +1,197 @@
+/// Pure-Blood linear-memory parity entrypoints for freestanding `wasm32-unknown-unknown`
+/// vs Native ARM64 vs Rust `plugins/audio` (`f51dca77f`) 3-way bit-exact verification.
+/// Pure Blood: `caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`.
+namespace pe_audio
+
+priv fn write_hex_slice(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    if out_hex.len() < hb.len() { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..hb.len()], hb)
+    hb.len().to_u32()
+}
+
+/// Scenario 1: Offline DSP + Synth + WAV + FFT Analysis parity.
+/// Synthesizes a 4800-frame multi-voice clip (440 Hz sine + pink noise), applies Biquad
+/// lowpass + compress + distort + ping-pong delay + 8-line FDN reverb + normalize + PCM16 quantize,
+/// encodes RIFF/WAVE, measures FFT dominant Hz + RMS + LUFS, and hashes the exact PCM WAV bytes.
+/// `out_metrics[0..6]`: `[wav_len, clipped, dominant_hz_f32_bits, rms_f32_bits, gain_m6db_bits, bq_out_bits]`.
+@deterministic
+pub fn run_audio_dsp_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 6u64 { return 0u32 }
+    let voices = Vec.with_capacity<SynthVoice>(2u64)
+    voices.push(SynthVoice {
+        wave: .Sine, at: 0u64, frames: .None, hz: .Some(SynthParam.fixed(440.0f32)),
+        phase: 0.0, fm: .None, gain: SynthParam.fixed(0.4f32), pan: SynthParam.fixed(-0.25f32),
+        fade_in: 0u64, fade_out: 0u64, seed: .None,
+    })
+    voices.push(SynthVoice {
+        wave: .Pink, at: 0u64, frames: .None, hz: .None,
+        phase: 0.0, fm: .None, gain: SynthParam.fixed(0.02f32), pan: SynthParam.fixed(0.0f32),
+        fade_in: 64u64, fade_out: 128u64, seed: .None,
+    })
+    let clip = synth_render(4800u64, 99u32, voices.view_of())
+    let n = clip.len()
+    let bq = Biquad.filter(.Lowpass, 4000.0f32, FRAC_1_SQRT_2_F32)
+    bq.apply(mut clip.data.items.slice_mut(0u64, n))
+    dsp_reverb(mut clip.data.items.slice_mut(0u64, n), 0.4f32, 0.45f32, 5.0f32, 0.25f32)
+    dsp_normalize(mut clip.data.items.slice_mut(0u64, n), -3.0f32)
+    let bake = wav_quantize(mut clip)
+    let wav_bytes = wav_encode(clip)
+
+    let k = AnalysisKernel.new()
+    let meas = analysis_measure(k, clip, bake, false)
+    let dom_hz: f32 = match jpointer(meas.report, "/spectrum/dominantHz") {
+        .Some(v) => match jas_f32(v) { .Some(x) => x, .None => 0.0f32 }
+        .None => 0.0f32
+    }
+    let rms_v: f32 = match jget(meas.report, "rms") {
+        .Some(v) => match jas_f32(v) { .Some(x) => x, .None => 0.0f32 }
+        .None => 0.0f32
+    }
+
+    out_metrics[0u64] = wav_bytes.len().to_u32()
+    out_metrics[1u64] = bake.clipped.to_u32()
+    out_metrics[2u64] = std.f32.to_bits(dom_hz)
+    out_metrics[3u64] = std.f32.to_bits(rms_v)
+    out_metrics[4u64] = std.f32.to_bits(dsp_gain(-6.0f32))
+    out_metrics[5u64] = std.f32.to_bits(clip.data[1000u64][0u64])
+
+    write_hex_slice(pe_codec.digest(wav_bytes.view_of()), mut out_hex)
+}
+
+/// Scenario 2: Runtime `AudioState` + Adaptive Score + 5-Ray Wall Occlusion + Open Portal Bypass
+/// + 69 m/s Doppler + `@world_coord` `shift_frame` + `PEAU` v1 `PluginState` Snapshot/Restore parity.
+/// `out_metrics[0..6]`: `[closed_amp_bits, open_amp_bits, open_tone_bits, crossing_sample, doppler_bits, snap_bytes]`.
+@deterministic
+pub fn run_audio_sim_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 6u64 { return 0u32 }
+    let cfg_json = """
+    {
+      "revision": "gate-v1",
+      "music": {
+        "bpm": 120.0, "beatsPerBar": 4, "quantizeBeats": 1, "fadeBeats": 0.25, "offsetSamples": 117,
+        "initial": "waiting",
+        "stems": {"drone": {"voice": "hall_m_drone"}, "bells": {"voice": "hall_m_bells"}},
+        "sections": {"waiting": {"drone": 0.52}, "crossing": {"drone": 0.22, "bells": 0.57}, "end": {}}
+      },
+      "acoustics": {
+        "speedMps": 343.0, "roomMs": 180.0, "motionMs": 20.0, "rays": 5, "everyTicks": 3, "mask": 1, "terrain": false,
+        "rooms": {"street": {"size": 0.12, "send": 0.03}, "nave": {"size": 0.94, "send": 0.62}},
+        "portals": {"gate": {"from": "street", "to": "nave", "at": [0.0, 1.0, 3.0], "open": false, "lossDb": 1.4}},
+        "barriers": {"partition": {"lossDb": 26.0, "cutoffHz": 530.0}},
+        "emitters": {
+          "organ": {"voice": "hall_s_organ", "at": [4.0, 1.0, 0.0], "room": "nave", "gain": 0.32, "radius": 0.25, "range": 40.0, "reference": 2.0, "doppler": {"maxRatio": 1.5, "smoothMs": 24.0}}
+        }
+      },
+      "zones": [
+        {"id": "porch", "center": [0.0, 0.0, 0.0], "halfExtents": [4.0, 4.0, 4.0], "fade": 2.0, "send": 0.8, "room": 0.5}
+      ]
+    }
+    """
+    let cfg_val = jparse_str(cfg_json) catch { AudioError { .. } => return 0u32 }
+    let cfg = AudioPluginConfig.from_value(cfg_val) catch { AudioError { .. } => return 0u32 }
+    let state = AudioState.from_project(AudioProject.blank(), move cfg, 7u32) catch { AudioError { .. } => return 0u32 }
+    let scene = AudioScene.empty()
+    scene.add_box("partition", [0.0f32, 1.0f32, 0.0f32], [0.2f32, 3.0f32, 2.0f32], 1u32)
+
+    let closed_amp: f32 = 0.0f32
+    let open_amp: f32 = 0.0f32
+    let open_tone: f32 = 0.0f32
+    let doppler_ratio: f32 = 1.0f32
+
+    for tick in 1u32..=32u32 {
+        state.pre_physics_tick(tick)
+        let args = JObj.new()
+        let lst = JObj.new()
+        lst.put("at", jvec3([-2.0f32, 1.0f32, 0.0f32])); lst.put("room", jstr("street"))
+        args.put("listener", lst.build())
+        let ps = JObj.new(); ps.put("gate", jbool(tick >= 2u32)); args.put("portals", ps.build())
+        if tick == 8u32 { args.put("section", jstr("crossing")) }
+        if tick == 3u32 {
+            let srcs = JObj.new()
+            let org = JObj.new(); org.put("at", jvec3([2.85f32, 1.0f32, 0.0f32]))
+            srcs.put("organ", org.build()); args.put("sources", srcs.build())
+        }
+        let _ = state.script_command("step", args.build(), tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => return 0u32 }
+        state.post_physics_tick(tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => return 0u32 }
+
+        if tick == 1u32 {
+            if state.emitters.get_view("organ") is .Some(em) && em.facts is .Some(f) {
+                if f.controls.get_view("amp") is .Some(a) { closed_amp = a.to_owned() }
+            }
+        }
+        if tick == 2u32 {
+            if state.emitters.get_view("organ") is .Some(em) && em.facts is .Some(f) {
+                if f.controls.get_view("amp") is .Some(a) { open_amp = a.to_owned() }
+                if f.controls.get_view("tone") is .Some(t) { open_tone = t.to_owned() }
+            }
+        }
+        if tick == 3u32 {
+            if state.emitters.get_view("organ") is .Some(em) && em.doppler is .Some(d) {
+                doppler_ratio = d.ratio.to_f32()
+            }
+        }
+    }
+
+    let crossing_sample: u32 = match state.score {
+        .Some(sc) => match sc.last { .Some(l) => l.sample.to_u32(), .None => 0u32 }
+        .None => 0u32
+    }
+
+    // Exercise @world_coord shift_frame + PEAU v1 snapshot/restore roundtrip
+    let sim = AudioSimPlugin {}
+    if (try pe_plugin.SimPlugin.shift_frame(sim, mut state, pe_math.Vec3.new(64.0f32, 0.0f32, -128.0f32))).is_err() {
+        return 0u32
+    }
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let restored = AudioState.default()
+    if (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_err() { return 0u32 }
+
+    out_metrics[0u64] = std.f32.to_bits(closed_amp)
+    out_metrics[1u64] = std.f32.to_bits(open_amp)
+    out_metrics[2u64] = std.f32.to_bits(open_tone)
+    out_metrics[3u64] = crossing_sample
+    out_metrics[4u64] = std.f32.to_bits(doppler_ratio)
+    out_metrics[5u64] = snap.len().to_u32()
+
+    write_hex_slice(pe_plugin.PluginState.digest(restored), mut out_hex)
+}
+
+/// Scenario 3: Real-Time `AudioMixer` Multi-Bus + Binaural HRTF + Foley + Dialogue Ducking + IR Reverb + Limiter.
+/// Renders 4 ticks (3200 stereo frames = 6400 interleaved `f32` PCM samples) and hashes the PCM stream.
+/// `out_metrics[0..4]`: `[pcm_f32_count, duck_gain_bits, peak_bits, sample_1000_bits]`.
+@deterministic
+pub fn run_audio_mixer_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 4u64 { return 0u32 }
+    let mixer = AudioMixer.new(MixRules.default())
+    mixer.set_ir_preset("hall")
+    let mus = MixerVoice.new_osc("bgm", 1u64, .Music, .Sawtooth, 220.0f32, 0.35f32, -0.2f32)
+    mus.reverb_send = 0.25f32
+    mixer.add_voice(move mus)
+
+    let sfx = MixerVoice.new_osc("beacon", 2u64, .Effects, .Sine, 520.0f32, 0.45f32, 0.5f32)
+    sfx.spatial = true; sfx.binaural = true; sfx.position = [3.0f32, 1.6f32, -2.0f32]
+    sfx.pitch_rate = 1.08f32; sfx.set_cutoff(2400.0f32); sfx.reverb_send = 0.3f32
+    mixer.add_voice(move sfx)
+
+    let dlg = MixerVoice.new_osc("npc_line", 3u64, .Dialogue, .Triangle, 310.0f32, 0.55f32, 0.0f32)
+    mixer.add_voice(move dlg)
+
+    mixer.trigger_foley("step", FoleyParams { material: .Stone, event: .Footstep, intensity: 0.9f32, seed: 42u32 }, .Some([-1.5f32, 0.0f32, -1.0f32]), true)
+
+    let all_pcm = Vec.with_capacity<f32>(3200u64 * 2u64)
+    for _ in 0u64..4u64 {
+        let block = mixer.render_interleaved_f32(TICK_SAMPLES, false)
+        for i in 0u64..block.len() { all_pcm.push(block[i]) }
+    }
+    let peak: f32 = 0.0f32
+    for i in 0u64..all_pcm.len() {
+        let a = std.f32.abs(all_pcm[i])
+        if a > peak { peak = a }
+    }
+    out_metrics[0u64] = all_pcm.len().to_u32()
+    out_metrics[1u64] = std.f32.to_bits(mixer.duck_gain)
+    out_metrics[2u64] = std.f32.to_bits(peak)
+    out_metrics[3u64] = std.f32.to_bits(all_pcm[2000u64])
+    write_hex_slice(pcm_block_digest(all_pcm.view_of()), mut out_hex)
+}

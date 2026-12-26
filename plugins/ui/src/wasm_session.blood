@@ -1,0 +1,193 @@
+/// Pure-Blood linear-memory session harness uniting `UiSimPlugin`, `UiReplaySession`,
+/// `UiRenderPlugin`, `interface.Atlas`, and `pe-gpu-abi` for freestanding `wasm32-unknown-unknown`
+/// execution via `web/player.mjs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`).
+namespace pe_ui
+
+pub struct UiWasmSession {
+    pub device: pe_gpu_abi.GpuDevice
+    pub replay: UiReplaySession
+    pub render_inst: Option<UiRenderInst>
+    pub tick: u32
+}
+
+/// Runs a deterministic multi-event UI replay (focus -> activate -> viewport resize -> step)
+/// and writes the 64-byte lowercase hex combined BLAKE3 digest of `UiPluginState` + `UiDraw` buffer.
+@deterministic
+pub fn run_ui_replay_digest(width: u32, height: u32, ticks: u32, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let sess = match try build_sample_menu_session(width.to_f32(), height.to_f32(), 42u32) {
+        .Ok(s) => move s
+        .Err(_) => return 0u32
+    }
+    let ev1 = std.json.Value.parse("{\"type\":\"focus\",\"node\":\"begin\",\"atMs\":16}") catch {
+        std.json.Bad { .. } => return 0u32
+    }
+    let ev2 = std.json.Value.parse("{\"type\":\"activate\",\"node\":\"begin\",\"atMs\":32}") catch {
+        std.json.Bad { .. } => return 0u32
+    }
+    if (try sess.dispatch_event(ev1, 0u64)).is_err() { return 0u32 }
+    if (try sess.dispatch_event(ev2, 1u64)).is_err() { return 0u32 }
+
+    let sim_plugin = UiSimPlugin {}
+    for t in 1u32..=ticks {
+        let tctx = pe_plugin.SimTickCtx {
+            tick: t
+            dt: 1.0f32 / 60.0f32
+            seed: 42u32
+            origin: pe_math.Vec3.zero()
+        }
+        if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut sess.sim, tctx)).is_err() { return 0u32 }
+    }
+    if (try sess.update(32.0f32 + ticks.to_f32() * (1000.0f32 / 60.0f32))).is_err() { return 0u32 }
+
+    let hex = sess.combined_digest()
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+/// Opens a live UI Wasm session initialized with the portable menu layout and `pe-gpu-abi` device.
+pub fn ui_session_open(width: u32, height: u32) -> u64 {
+    let sess = match try build_sample_menu_session(width.to_f32(), height.to_f32(), 42u32) {
+        .Ok(s) => move s
+        .Err(_) => return 0u64
+    }
+    std.hot.box_new<UiWasmSession>(UiWasmSession {
+        device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
+        replay: move sess
+        render_inst: .None
+        tick: 0u32
+    })
+}
+
+pub fn ui_session_close(handle: u64) -> bool {
+    std.hot.try_box_drop<UiWasmSession>(handle)
+}
+
+/// Steps `UiSimPlugin` + `UiReplaySession` + `UiRenderPlugin` (`Overlay` pass on `pe-gpu-abi`)
+/// for one frame and writes the 12-word `pe_gpu_abi.FrameHeader`.
+pub fn ui_session_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<UiWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<UiWasmSession>(handle, move s) }
+
+    s.device.begin_frame()
+    let sim_plugin = UiSimPlugin {}
+    let render_plugin = UiRenderPlugin {}
+
+    s.tick += 1u32
+    let tctx = pe_plugin.SimTickCtx {
+        tick: s.tick
+        dt: dt_sec
+        seed: 42u32
+        origin: pe_math.Vec3.zero()
+    }
+    if (try pe_plugin.SimPlugin.post_physics(sim_plugin, mut s.replay.sim, tctx)).is_err() { return 0u32 }
+
+    // Inject deterministic replay inputs on frame 1 (focus) and frame 2 (activate)
+    if s.tick == 1u32 {
+        let ev = std.json.Value.parse("{\"type\":\"focus\",\"node\":\"begin\",\"atMs\":16}") catch {
+            std.json.Bad { .. } => return 0u32
+        }
+        if (try s.replay.dispatch_event(ev, 0u64)).is_err() { return 0u32 }
+    } else if s.tick == 2u32 {
+        let ev = std.json.Value.parse("{\"type\":\"activate\",\"node\":\"begin\",\"atMs\":32}") catch {
+            std.json.Bad { .. } => return 0u32
+        }
+        if (try s.replay.dispatch_event(ev, 1u64)).is_err() { return 0u32 }
+    } else {
+        let next_ms = s.replay.time_ms + dt_sec * 1000.0f32
+        if (try s.replay.update(next_ms)).is_err() { return 0u32 }
+    }
+
+    if s.render_inst is .None {
+        s.device.configure_surface(s.device.width, s.device.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let created = try pe_plugin.RenderPlugin.create(render_plugin, mut s.device)
+        match created {
+            .Ok(inst) => { s.render_inst = .Some(move inst) }
+            .Err(_) => { return 0u32 }
+        }
+    }
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.zero(), sun_dir: pe_math.Vec3.unit_y(), sun_strength: 1.0f32,
+        weather: pe_math.Vec4.zero(), storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(s.device.width.to_f32(), s.device.height.to_f32(), 1.0f32, 1.0f32),
+        time_seconds: s.tick.to_f32() * dt_sec, dt: dt_sec, tick: s.tick, alpha: 1.0f32, gpu_frame: s.tick,
+        reset: false, camera_cut: false, restart: false, compact_profile: true, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32
+        depth_view_id: 0u32
+        width: s.device.width
+        height: s.device.height
+        origin: frame.origin
+    }
+
+    let taken = std.mem.replace(mut s.render_inst, Option<UiRenderInst>.None)
+    if taken is .Some(inst) {
+        let prep_ok = (try inst.prepare_atlas(mut s.device, s.replay.sim, mut s.replay.atlas, frame, 1.0f32, false)).is_ok()
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let enc_ok = (try pe_plugin.RenderPlugin.encode(render_plugin, mut inst, .Overlay, mut enc, pass_ctx)).is_ok()
+        let sub = try s.device.queue_submit(enc)
+        if sub is .Ok(fence) { let _ = s.device.complete_fence(fence) }
+        s.render_inst = .Some(move inst)
+        if !(prep_ok && enc_ok) { return 0u32 }
+    }
+
+    let fh = s.device.finish_frame()
+    if fh.write_words(mut header) { 1u32 } else { 0u32 }
+}
+
+pub fn ui_session_read_cmds(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<UiWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<UiWasmSession>(handle, move s) }
+    let n = s.device.stream.cmds.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn ui_session_read_payload(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<UiWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<UiWasmSession>(handle, move s) }
+    let n = s.device.stream.payload.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+    }
+    n.to_u32()
+}
+
+pub fn ui_session_state_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<UiWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<UiWasmSession>(handle, move s) }
+    let hex = pe_plugin.PluginState.digest(s.replay.sim)
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+pub fn ui_session_draw_digest(handle: u64, mut out_hex: [u8]) -> u32 {
+    if out_hex.len() < 64u64 { return 0u32 }
+    let .Some(s) = std.hot.try_box_take<UiWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<UiWasmSession>(handle, move s) }
+    let hex = s.replay.draw_digest()
+    let hb: [u8] = hex
+    if hb.len() != 64u64 { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..64u64], hb)
+    64u32
+}
+
+pub fn ui_session_quad_count(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<UiWasmSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<UiWasmSession>(handle, move s) }
+    s.replay.atlas.quads.len().to_u32()
+}

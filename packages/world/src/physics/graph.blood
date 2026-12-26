@@ -1,0 +1,164 @@
+/// Deterministic Box3D constraint graph coloring (`24` conflict-free parallel colors +
+/// `1` serial overflow color) with Venom `std.sync.ColorGraphProof` verification.
+/// 1:1 port of `crates/world/src/physics/graph.rs` — zero `std.Unsafe`.
+namespace world
+
+pub const COLOR_COUNT: u64 = 24u64
+pub const OVERFLOW_COLOR: u64 = 24u64
+pub const TOTAL_BUCKETS: u64 = 25u64
+priv const COLOR_MASK: u32 = 0x00ffffffu32 // (1 << 24) - 1
+priv const DYNAMIC_BIT: u32 = 0x80000000u32
+
+@derive(Copy, Eq, Show)
+pub struct LocalPair {
+    pub a: u32
+    pub b: u32
+}
+
+pub struct ColorPartition {
+    pub body_colors: Vec<u32>
+    pub assigned: Vec<u8>
+    pub order: Vec<u32>
+    pub starts: [u64; 25]
+    pub ends: [u64; 25]
+    pub active_colors: u64
+    pub has_overflow: bool
+}
+
+@deterministic
+pub fn ColorPartition.new() -> ColorPartition {
+    ColorPartition {
+        body_colors: Vec.new<u32>()
+        assigned: Vec.new<u8>()
+        order: Vec.new<u32>()
+        starts: [0u64; 25]
+        ends: [0u64; 25]
+        active_colors: 0u64
+        has_overflow: false
+    }
+}
+
+@deterministic
+pub fn ColorPartition.clear(mut cp: ColorPartition) {
+    cp.assigned.clear()
+    cp.order.clear()
+    for c in 0u64..TOTAL_BUCKETS {
+        cp.starts[c] = 0u64
+        cp.ends[c] = 0u64
+    }
+    cp.active_colors = 0u64
+    cp.has_overflow = false
+}
+
+/// Deterministically colors `pairs` in canonical index order `0..pairs.len()`.
+/// Static/kinematic bodies (`!is_dynamic[i]`) never conflict.
+@deterministic
+pub fn ColorPartition.build(mut cp: ColorPartition, is_dynamic: [bool], pairs: [LocalPair]) {
+    let n = pairs.len()
+    if n == 0u64 {
+        cp.clear()
+        return
+    }
+    let body_count = is_dynamic.len()
+    cp.body_colors.clear()
+    for i in 0u64..body_count {
+        cp.body_colors.push(if is_dynamic[i] { DYNAMIC_BIT } else { 0u32 })
+    }
+    cp.assigned.clear()
+    let counts: [u64; 25] = [0u64; 25]
+    for k in 0u64..n {
+        let p = pairs[k]
+        let ai = p.a.to_u64()
+        let bi = p.b.to_u64()
+        let ma = cp.body_colors[ai]
+        let mb = cp.body_colors[bi]
+        let free: u32 = COLOR_MASK ^ ((ma | mb) & COLOR_MASK)
+        let color: u64 = if free != 0u32 {
+            let c = std.u32.trailing_zeros(free).to_u64()
+            let bit = 1u32 << c.to_u32()
+            if ma != 0u32 { cp.body_colors[ai] = ma | bit }
+            if mb != 0u32 { cp.body_colors[bi] = mb | bit }
+            c
+        } else {
+            OVERFLOW_COLOR
+        }
+        counts[color] += 1u64
+        cp.assigned.push(color.to_u8())
+    }
+
+    let offsets: [u64; 25] = [0u64; 25]
+    let cursor: u64 = 0u64
+    let active: u64 = 0u64
+    for c in 0u64..COLOR_COUNT {
+        let len = counts[c]
+        offsets[c] = cursor
+        cp.starts[c] = cursor
+        cp.ends[c] = cursor + len
+        cursor += len
+        if len > 0u64 { active = c + 1u64 }
+    }
+    let ov_len = counts[OVERFLOW_COLOR]
+    offsets[OVERFLOW_COLOR] = cursor
+    cp.starts[OVERFLOW_COLOR] = cursor
+    cp.ends[OVERFLOW_COLOR] = cursor + ov_len
+    cp.active_colors = active
+    cp.has_overflow = ov_len > 0u64
+
+    cp.order.clear()
+    for _ in 0u64..n { cp.order.push(0u32) }
+    for idx in 0u64..n {
+        let c = cp.assigned[idx].to_u64()
+        let slot = offsets[c]
+        cp.order[slot] = idx.to_u32()
+        offsets[c] = slot + 1u64
+    }
+}
+
+@deterministic
+pub fn ColorPartition.bucket_range(cp: ColorPartition, color: u64) -> (u64, u64) {
+    (cp.starts[color], cp.ends[color])
+}
+
+/// Builds a sealed Venom `std.sync.ColorGraphProof` certifying pairwise disjointness of
+/// active dynamic bodies across every parallel color batch (`0..active_colors`).
+@deterministic
+pub fn ColorPartition.build_body_proof(cp: ColorPartition, is_dynamic: [bool], pairs: [LocalPair]) -> Result<std.sync.ColorGraphProof, std.sync.DisjointViolation> {
+    let batches = Vec.with_capacity<Vec<u32>>(cp.active_colors)
+    for c in 0u64..cp.active_colors {
+        let lo = cp.starts[c]
+        let hi = cp.ends[c]
+        let b = Vec.with_capacity<u32>((hi - lo) * 2u64)
+        for k in lo..hi {
+            let pair = pairs[cp.order[k].to_u64()]
+            if is_dynamic[pair.a.to_u64()] { b.push(pair.a) }
+            if is_dynamic[pair.b.to_u64()] { b.push(pair.b) }
+        }
+        batches.push(move b)
+    }
+    std.sync.ColorGraphProof.verify(move batches, is_dynamic.len())
+}
+
+pub struct ColorGraph {
+    pub contacts: ColorPartition
+    pub joints: ColorPartition
+}
+
+@deterministic
+pub fn ColorGraph.new() -> ColorGraph {
+    ColorGraph {
+        contacts: ColorPartition.new()
+        joints: ColorPartition.new()
+    }
+}
+
+@deterministic
+pub fn ColorGraph.build_contacts_only(mut cg: ColorGraph, is_dynamic: [bool], touch_pairs: [LocalPair]) {
+    cg.contacts.build(is_dynamic, touch_pairs)
+    cg.joints.clear()
+}
+
+@deterministic
+pub fn ColorGraph.build(mut cg: ColorGraph, is_dynamic: [bool], touch_pairs: [LocalPair], joint_pairs: [LocalPair]) {
+    cg.contacts.build(is_dynamic, touch_pairs)
+    cg.joints.build(is_dynamic, joint_pairs)
+}

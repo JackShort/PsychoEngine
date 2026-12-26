@@ -1,0 +1,127 @@
+/// Lightweight 2D orthographic & interface-only `PlanarRenderer` sharing `pe-gpu-abi`,
+/// `UiOverlayPipelines`, 1x1 dummy depth binding, and frame-graph inspection matching
+/// `crates/render/src/planar.rs` (`f51dca77f`).
+namespace pe_render
+
+/// 2D orthographic projection mapping logical `[0..width] x [0..height]` (top-left origin)
+/// to WebGPU NDC `[-1..1] x [1..-1]`.
+@deterministic
+pub fn planar_ortho_projection(width: u32, height: u32) -> pe_math.Mat4 {
+    let w = pe_math.f32_max(width.to_f32(), 1.0f32)
+    let h = pe_math.f32_max(height.to_f32(), 1.0f32)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(2.0f32 / w, 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, -2.0f32 / h, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        w_axis: pe_math.Vec4.new(-1.0f32, 1.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+/// Complete 2D planar renderer for orthographic worlds and UI-only titles (`planar.rs::PlanarRenderer`).
+pub struct PlanarRenderer {
+    pub width: u32
+    pub height: u32
+    pub compact: bool
+    pub frames: u32
+    pub last_tick: u32
+    pub presented: bool
+    pub projection: pe_math.Mat4
+    pub dummy_depth_tex: Option<pe_gpu_abi.Texture>
+    pub dummy_depth_view: Option<pe_gpu_abi.TextureView>
+    pub ui_pipes: Option<UiOverlayPipelines>
+}
+
+pub fn PlanarRenderer.new(width: u32, height: u32, compact: bool) -> PlanarRenderer {
+    let w = if width > 0u32 { width } else { 1u32 }
+    let h = if height > 0u32 { height } else { 1u32 }
+    PlanarRenderer {
+        width: w
+        height: h
+        compact
+        frames: 0u32
+        last_tick: 0u32
+        presented: false
+        projection: planar_ortho_projection(w, h)
+        dummy_depth_tex: .None
+        dummy_depth_view: .None
+        ui_pipes: .None
+    }
+}
+
+pub fn PlanarRenderer.resize(mut pr: PlanarRenderer, width: u32, height: u32) {
+    let w = if width > 0u32 { width } else { 1u32 }
+    let h = if height > 0u32 { height } else { 1u32 }
+    if w != pr.width || h != pr.height {
+        pr.width = w
+        pr.height = h
+        pr.presented = false
+        pr.projection = planar_ortho_projection(w, h)
+    }
+}
+
+priv fn PlanarRenderer.ensure_gpu(mut pr: PlanarRenderer, mut device: pe_gpu_abi.GpuDevice) fails { pe_gpu_abi.AbiError } {
+    if pr.dummy_depth_tex is .None {
+        device.configure_surface(pr.width, pr.height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let dt = device.create_texture(gpu.TextureDesc {
+            width: 1u32, height: 1u32, format: .Depth32Float
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED)
+        }, 1u32)?
+        let dv = device.create_texture_view(dt, 0u32, 1u32, 0u32)?
+        pr.dummy_depth_tex = .Some(dt)
+        pr.dummy_depth_view = .Some(dv)
+    }
+    if pr.ui_pipes is .None {
+        let up = UiOverlayPipelines.create(mut device, 256u32, 256u32, 1u32, 512u64)?
+        pr.ui_pipes = .Some(move up)
+    }
+}
+
+/// Executes one planar 2D frame over `pe-gpu-abi`, rendering `quads` directly to the swapchain.
+pub fn PlanarRenderer.draw_frame(
+    mut pr: PlanarRenderer,
+    mut device: pe_gpu_abi.GpuDevice,
+    quads: [interface.UiDraw],
+    tick: u32,
+) -> pe_gpu_abi.FrameHeader fails { pe_gpu_abi.AbiError } {
+    device.begin_frame()
+    pr.ensure_gpu(mut device)?
+
+    let depth_id = match pr.dummy_depth_view { .Some(v) => v.id, .None => 0u32 }
+    let view = UiOverlayView.screen_default(pr.width, pr.height, depth_id)
+    let taken_ui = std.mem.replace(mut pr.ui_pipes, Option<UiOverlayPipelines>.None)
+    let .Some(ui) = taken_ui else { fail .InvalidPassState }
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let empty_panels: [interface.UiDraw; 0] = []
+    let enc_res = try encode_ui_overlay(ui, mut device, mut enc, 0u32, view, quads, empty_panels, true, true)
+    pr.ui_pipes = .Some(move ui)
+    match enc_res {
+        .Ok(_) => {}
+        .Err(e) => { fail e }
+    }
+
+    let q = device.queue()
+    let fence = q.submit(mut device, enc)?
+    let _ = device.complete_fence(fence)
+    pr.frames += 1u32
+    pr.last_tick = tick
+    pr.presented = true
+    device.finish_frame()
+}
+
+pub fn PlanarRenderer.frame_graph_json(pr: PlanarRenderer) -> str {
+    if !pr.presented { return "{\"available\":false,\"mode\":\"planar\"}" }
+    let fr = pr.frames
+    let tk = pr.last_tick
+    let w = pr.width
+    let h = pr.height
+    "{\"available\":true,\"mode\":\"planar\",\"frame\":$fr,\"tick\":$tk,\"extent\":[$w,$h],\"stages\":[\"ui\"]}"
+}
+
+/// Formats one named GPU timing row for a planar UI frame (`planar.rs::gpu_parts`, `8cb8a1e02`).
+pub fn PlanarRenderer.timing_row(pr: PlanarRenderer, start_tick: u64, end_tick: u64, ui_from: u64, ui_to: u64, tick_ms: f32) -> GpuFramePartsRow {
+    let passes: [GpuPassInterval; 1] = [
+        GpuPassInterval { from_tick: ui_from, to_tick: ui_to, part: GPU_CORE_PASS_COUNT },
+    ]
+    split_gpu_frame_parts(pr.frames, start_tick, end_tick, passes, tick_ms)
+}

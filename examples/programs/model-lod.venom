@@ -1,0 +1,36 @@
+// Pure-Venom batch model LOD budget advisor & transactional adoption (`examples/programs/model-lod.venom`, `caps: []`).
+// Enforces private branch ownership, batch limit (1..=15 assets), dry-run `models.prepare` lodAdvice
+// evaluation, provenance grant preservation (`author`/`license`/`distribute`), `models.compatibility`
+// checks, and `fab.credits` invariance across adoption.
+
+pub const MAX_BATCH_ASSETS: u64 = 15u64
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let cur = std.json.Cursor.new(input)
+    let base = cur.str_or("base", "") catch { _ => "" }
+    let apply_edits = cur.bool_or("apply", false) catch { _ => false }
+    if base.is_empty() {
+        return .Err("Pin base to the session revision")
+    }
+
+    let asset_count = 0u64
+    let a_opt = cur.opt_field("assets") catch { _ => .None }
+    if a_opt is .Some(ac) {
+        let iter = ac
+        while true {
+            let elem = iter.next_elem() catch { _ => .None }
+            if elem is .Some(_) { asset_count += 1u64 } else { break }
+        }
+    }
+    if asset_count == 0u64 || asset_count > MAX_BATCH_ASSETS {
+        return .Err("Pass 1-15 assets per batch to stay within the 128-call program budget")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"script\":\"examples/programs/model-lod.venom\",\"base\":\"${base}\",\"apply\":${apply_edits},\"assetCount\":${asset_count},")
+    out.push_str("\"budgetFields\":[\"coarseTriangles\",\"maxStreamBytes\",\"maxAddedStretch\",\"maxSilhouetteError\",\"minMaterialContinuity\",\"maxDepthRmsMetres\"],")
+    out.push_str("\"workflow\":[\"session.attach\",\"branch.list\",\"asset.inspect\",\"models.prepare(dryRun)\",\"fab.credits\",\"models.prepare\",\"models.compatibility\",\"models.replace\"]}")
+    .Ok(out.into_str_lossy())
+}

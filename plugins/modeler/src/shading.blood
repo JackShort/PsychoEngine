@@ -1,0 +1,242 @@
+/// Material shading families, slabs (`Coat`, `Sheen`, `BlendMask`), and `Anisotropy`.
+/// 1:1 port of `plugins/modeler/src/kernel/shading.rs` (`f51dca77f`).
+namespace pe_modeler
+
+@derive(Copy, Eq, Show)
+pub enum ShadingFamily {
+    Standard
+    Clearcoat
+    Glass
+    Skin
+    Hair
+    Fabric
+    Foliage
+    Eye
+}
+
+pub fn ShadingFamily.name(f: ShadingFamily) -> str {
+    match f {
+        .Standard => "standard"
+        .Clearcoat => "clearcoat"
+        .Glass => "glass"
+        .Skin => "skin"
+        .Hair => "hair"
+        .Fabric => "fabric"
+        .Foliage => "foliage"
+        .Eye => "eye"
+    }
+}
+
+pub fn ShadingFamily.from_name(s: str) -> Option<ShadingFamily> {
+    if s == "standard" { return .Some(.Standard) }
+    if s == "clearcoat" { return .Some(.Clearcoat) }
+    if s == "glass" { return .Some(.Glass) }
+    if s == "skin" { return .Some(.Skin) }
+    if s == "hair" { return .Some(.Hair) }
+    if s == "fabric" { return .Some(.Fabric) }
+    if s == "foliage" { return .Some(.Foliage) }
+    if s == "eye" { return .Some(.Eye) }
+    .None
+}
+
+@inline
+pub fn ShadingFamily.brushed(f: ShadingFamily) -> bool {
+    f == .Standard || f == .Clearcoat
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Scalar
+    Height
+    Slope
+    HeightSlope
+    VertexR
+    Noise
+}
+
+@derive(Eq, Show)
+pub struct CoatSlab {
+    pub weight: Option<f64>
+    pub roughness: Option<f64>
+    pub ior: Option<f64>
+    pub tint: Option<[f64; 3]>
+    pub normal_scale: Option<f64>
+}
+
+pub fn CoatSlab.default() -> CoatSlab {
+    CoatSlab { weight: .None, roughness: .None, ior: .None, tint: .None, normal_scale: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SheenSlab {
+    pub weight: Option<f64>
+    pub roughness: Option<f64>
+    pub color: Option<[f64; 3]>
+}
+
+pub fn SheenSlab.default() -> SheenSlab {
+    SheenSlab { weight: .None, roughness: .None, color: .None }
+}
+
+@derive(Eq, Show)
+pub struct BlendMask {
+    pub mode: Option<BlendMode>
+    pub contrast: Option<f64>
+    pub slope_bias: Option<f64>
+    pub slope_sharpness: Option<f64>
+    pub height_bias: Option<f64>
+}
+
+pub fn BlendMask.default() -> BlendMask {
+    BlendMask { mode: .None, contrast: .None, slope_bias: .None, slope_sharpness: .None, height_bias: .None }
+}
+
+@derive(Eq, Show)
+pub struct Shading {
+    pub family: ShadingFamily
+    pub weight: Option<f64>
+    pub roughness: Option<f64>
+    pub ior: Option<f64>
+    pub iris: Option<f64>
+    pub depth: Option<f64>
+    pub skin_specular: Option<f64>
+    pub coat: Option<CoatSlab>
+    pub sheen: Option<SheenSlab>
+    pub blend_mask: Option<BlendMask>
+    pub displacement_scale: Option<f64>
+    pub displacement_frequency: Option<f64>
+}
+
+pub fn Shading.new(family: ShadingFamily) -> Shading {
+    Shading {
+        family
+        weight: .None
+        roughness: .None
+        ior: .None
+        iris: .None
+        depth: .None
+        skin_specular: .None
+        coat: .None
+        sheen: .None
+        blend_mask: .None
+        displacement_scale: .None
+        displacement_frequency: .None
+    }
+}
+
+pub fn Shading.clone_shading(s: Shading) -> Shading {
+    let coat_c: Option<CoatSlab> = match s.coat {
+        .Some(c) => .Some(CoatSlab {
+            weight: c.weight, roughness: c.roughness, ior: c.ior, tint: c.tint, normal_scale: c.normal_scale
+        })
+        .None => .None
+    }
+    let sheen_c: Option<SheenSlab> = match s.sheen {
+        .Some(sh) => .Some(SheenSlab { weight: sh.weight, roughness: sh.roughness, color: sh.color })
+        .None => .None
+    }
+    let bm_c: Option<BlendMask> = match s.blend_mask {
+        .Some(b) => .Some(BlendMask {
+            mode: b.mode, contrast: b.contrast, slope_bias: b.slope_bias,
+            slope_sharpness: b.slope_sharpness, height_bias: b.height_bias,
+        })
+        .None => .None
+    }
+    Shading {
+        family: s.family
+        weight: s.weight
+        roughness: s.roughness
+        ior: s.ior
+        iris: s.iris
+        depth: s.depth
+        skin_specular: s.skin_specular
+        coat: move coat_c
+        sheen: move sheen_c
+        blend_mask: move bm_c
+        displacement_scale: s.displacement_scale
+        displacement_frequency: s.displacement_frequency
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Anisotropy {
+    pub strength: Option<f64>
+    pub rotation: Option<f64>
+}
+
+priv fn check_unit_range(mat_name: str, key: str, value: Option<f64>, lo: f64, hi: f64) fails { Fault } {
+    if value is .Some(v) {
+        if !std.f64.is_finite(v) || v < lo || v > hi {
+            let clamped = if v > hi { hi } else { lo }
+            fail Fault.new(
+                "out_of_range",
+                "Material `${mat_name}`: shading.${key} is ${v}. It needs a number from ${lo} to ${hi}.",
+            ).with_fix("${key}: ${clamped}")
+        }
+    }
+}
+
+priv fn check_rgb_range(mat_name: str, key: str, value: Option<[f64; 3]>) fails { Fault } {
+    if value is .Some(rgb) {
+        for i in 0u64..3u64 {
+            check_unit_range(mat_name, key, .Some(rgb[i]), 0.0, 1.0)?
+        }
+    }
+}
+
+pub fn Shading.check(s: Shading, name: str) fails { Fault } {
+    if s.iris is .Some(_) && s.family != .Eye {
+        fail Fault.new("unknown_option", "Material `${name}`: shading.iris is only for family \"eye\".").with_fix("shading: { family: \"eye\" }")
+    }
+    if s.depth is .Some(_) && s.family != .Eye {
+        fail Fault.new("unknown_option", "Material `${name}`: shading.depth is only for family \"eye\".").with_fix("shading: { family: \"eye\" }")
+    }
+    if s.skin_specular is .Some(_) && s.family != .Skin {
+        fail Fault.new("unknown_option", "Material `${name}`: shading.skinSpecular is only for family \"skin\".").with_fix("shading: { family: \"skin\" }")
+    }
+    check_unit_range(name, "weight", s.weight, 0.0, 1.0)?
+    check_unit_range(name, "roughness", s.roughness, 0.0, 1.0)?
+    check_unit_range(name, "ior", s.ior, 1.0, 2.5)?
+    check_unit_range(name, "iris", s.iris, 0.05, 0.5)?
+    check_unit_range(name, "depth", s.depth, 0.0, 1.0)?
+    check_unit_range(name, "skinSpecular", s.skin_specular, 0.0, 1.0)?
+    check_unit_range(name, "displacementScale", s.displacement_scale, 0.0, 0.25)?
+    check_unit_range(name, "displacementFrequency", s.displacement_frequency, 0.5, 32.0)?
+    if s.coat is .Some(c) {
+        check_unit_range(name, "coat.weight", c.weight, 0.0, 1.0)?
+        check_unit_range(name, "coat.roughness", c.roughness, 0.0, 1.0)?
+        check_unit_range(name, "coat.ior", c.ior, 1.0, 2.5)?
+        check_unit_range(name, "coat.normalScale", c.normal_scale, 0.0, 1.0)?
+        check_rgb_range(name, "coat.tint", c.tint)?
+    }
+    if s.sheen is .Some(sh) {
+        check_unit_range(name, "sheen.weight", sh.weight, 0.0, 1.0)?
+        check_unit_range(name, "sheen.roughness", sh.roughness, 0.0, 1.0)?
+        check_rgb_range(name, "sheen.color", sh.color)?
+    }
+    if s.blend_mask is .Some(b) {
+        check_unit_range(name, "blendMask.contrast", b.contrast, 0.0, 1.0)?
+        check_unit_range(name, "blendMask.slopeBias", b.slope_bias, -1.0, 1.0)?
+        check_unit_range(name, "blendMask.slopeSharpness", b.slope_sharpness, 0.0, 1.0)?
+        check_unit_range(name, "blendMask.heightBias", b.height_bias, -1.0, 1.0)?
+    }
+}
+
+pub fn Anisotropy.check(a: Anisotropy, name: str, family: ShadingFamily) fails { Fault } {
+    if !family.brushed() {
+        fail Fault.new(
+            "unknown_option",
+            "Material `${name}`: anisotropy shows on standard and clearcoat, not on ${family.name()}.",
+        ).with_fix("Remove anisotropy or use shading family \"standard\".")
+    }
+    if a.strength is .Some(st) {
+        if !std.f64.is_finite(st) || st < 0.0 || st > 1.0 {
+            fail Fault.new("out_of_range", "Material `${name}`: anisotropy.strength must be in [0, 1].")
+        }
+    }
+    if a.rotation is .Some(r) {
+        if !std.f64.is_finite(r) {
+            fail Fault.new("not_a_number", "Material `${name}`: anisotropy.rotation must be finite radians.")
+        }
+    }
+}

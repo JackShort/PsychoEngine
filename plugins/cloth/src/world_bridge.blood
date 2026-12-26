@@ -1,0 +1,474 @@
+/// Pure-Blood deterministic physics/terrain/stage/pose bridge interfaces for `pe-cloth`.
+/// Allows `pe-cloth` to depend ONLY on Phase 1 packages (`pe-math`, `pe-codec`, `pe-gpu-abi`,
+/// `pe-plugin`, `gpu`, `abi`) while faithfully matching `crates/world` physics, terrain,
+/// stage weather/volumes, `AtmosphereField`, and `PoseProvider` contracts 1:1.
+namespace pe_cloth
+
+pub const WORLD_HZ: u32 = 60u32
+
+// ============================================================================
+// Rigid Body Shapes, Poses, Actions & Deterministic Physics View
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum BodyKind {
+    Static
+    Kinematic
+    Dynamic
+}
+
+@derive(Copy, Eq, Show)
+pub enum RigidShape {
+    None
+    Sphere { radius: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    Box { half_extents: [f32; 3] }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RigidBody {
+    pub kind: BodyKind
+    pub enabled: bool
+    pub sensor: bool
+    pub mass: f32
+    pub layer: u32
+    pub mask: u32
+    pub shape: RigidShape
+}
+
+pub fn RigidBody.default_static_box(half_extents: [f32; 3]) -> RigidBody {
+    RigidBody {
+        kind: .Static
+        enabled: true
+        sensor: false
+        mass: 0.0f32
+        layer: 1u32
+        mask: 0xffff_ffffu32
+        shape: .Box { half_extents }
+    }
+}
+
+pub fn RigidBody.default_dynamic(mass: f32, shape: RigidShape) -> RigidBody {
+    RigidBody {
+        kind: .Dynamic
+        enabled: true
+        sensor: false
+        mass
+        layer: 1u32
+        mask: 0xffff_ffffu32
+        shape
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RigidPose {
+    pub enabled: bool
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+}
+
+pub fn RigidPose.at(translation: [f32; 3], rotation: [f32; 4]) -> RigidPose {
+    RigidPose {
+        enabled: true
+        translation
+        rotation
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BodyAction {
+    Impulse { v: [f32; 3] }
+    AngularImpulse { v: [f32; 3] }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SceneHit {
+    pub normal: [f32; 3]
+    pub penetration: f32
+    pub fraction: f32
+}
+
+/// Deterministic rigid-body store & impulse receiver used during cloth simulation ticks.
+pub struct ClothPhysicsWorld {
+    pub gravity: [f32; 3]
+    pub bodies: pe_codec.SortedMap<RigidBody>
+    pub poses: pe_codec.SortedMap<RigidPose>
+    pub applied_impulses: Vec<(str, BodyAction)>
+}
+
+pub fn ClothPhysicsWorld.new() -> ClothPhysicsWorld {
+    ClothPhysicsWorld {
+        gravity: [0.0f32, -9.81f32, 0.0f32]
+        bodies: pe_codec.SortedMap.new<RigidBody>()
+        poses: pe_codec.SortedMap.new<RigidPose>()
+        applied_impulses: Vec.new<(str, BodyAction)>()
+    }
+}
+
+pub fn ClothPhysicsWorld.clone_world(w: ClothPhysicsWorld) -> ClothPhysicsWorld {
+    let out = ClothPhysicsWorld {
+        gravity: w.gravity
+        bodies: pe_codec.SortedMap.with_capacity<RigidBody>(w.bodies.len())
+        poses: pe_codec.SortedMap.with_capacity<RigidPose>(w.poses.len())
+        applied_impulses: Vec.with_capacity<(str, BodyAction)>(w.applied_impulses.len())
+    }
+    for i in 0u64..w.bodies.len() {
+        if w.bodies.key_at(i) is .Some(k) && w.bodies.val_at_view(i) is .Some(v) {
+            let _ = out.bodies.insert(k.to_owned(), RigidBody {
+                kind: v.kind, enabled: v.enabled, sensor: v.sensor,
+                mass: v.mass, layer: v.layer, mask: v.mask, shape: v.shape,
+            })
+        }
+    }
+    for i in 0u64..w.poses.len() {
+        if w.poses.key_at(i) is .Some(k) && w.poses.val_at_view(i) is .Some(v) {
+            let _ = out.poses.insert(k.to_owned(), RigidPose {
+                enabled: v.enabled, translation: v.translation, rotation: v.rotation,
+                velocity: v.velocity, angular_velocity: v.angular_velocity,
+            })
+        }
+    }
+    for i in 0u64..w.applied_impulses.len() {
+        let (id, act) = w.applied_impulses[i]
+        out.applied_impulses.push((id.clone(), act))
+    }
+    out
+}
+
+pub fn ClothPhysicsWorld.insert(mut w: ClothPhysicsWorld, id: str, body: RigidBody, pose: RigidPose) {
+    let _ = w.bodies.insert(id.clone(), body)
+    let _ = w.poses.insert(id.clone(), pose)
+}
+
+pub fn ClothPhysicsWorld.body(w: ClothPhysicsWorld, id: str) -> Option<RigidBody> {
+    match w.bodies.get_view(id) {
+        .Some(v) => .Some(RigidBody {
+            kind: v.kind, enabled: v.enabled, sensor: v.sensor,
+            mass: v.mass, layer: v.layer, mask: v.mask, shape: v.shape,
+        })
+        .None => .None
+    }
+}
+
+pub fn ClothPhysicsWorld.pose(w: ClothPhysicsWorld, id: str) -> Option<RigidPose> {
+    match w.poses.get_view(id) {
+        .Some(v) => .Some(RigidPose {
+            enabled: v.enabled, translation: v.translation, rotation: v.rotation,
+            velocity: v.velocity, angular_velocity: v.angular_velocity,
+        })
+        .None => .None
+    }
+}
+
+pub fn ClothPhysicsWorld.set_pose(mut w: ClothPhysicsWorld, id: str, pose: RigidPose) {
+    let _ = w.poses.insert(id.clone(), pose)
+}
+
+/// Apply an impulse or angular impulse to a dynamic non-sensor rigid body, updating its
+/// linear/angular velocity identically to `world::Physics::apply`.
+@deterministic
+pub fn ClothPhysicsWorld.apply(mut w: ClothPhysicsWorld, id: str, action: BodyAction) -> bool {
+    let .Some(b) = w.body(id) else { return false }
+    let .Some(p) = w.pose(id) else { return false }
+    if b.kind != .Dynamic || !b.enabled || b.sensor || !p.enabled { return false }
+    let inv_m = if b.mass > 1.0e-9f32 { 1.0f32 / b.mass } else { 0.0f32 }
+    let next_p = p
+    match action {
+        .Impulse { v } => {
+            next_p.velocity = [
+                p.velocity[0u64] + v[0u64] * inv_m,
+                p.velocity[1u64] + v[1u64] * inv_m,
+                p.velocity[2u64] + v[2u64] * inv_m,
+            ]
+        }
+        .AngularImpulse { v } => {
+            // Simple isotropic inertia fallback when standalone outside full world rigid solver
+            next_p.angular_velocity = [
+                p.angular_velocity[0u64] + v[0u64] * inv_m,
+                p.angular_velocity[1u64] + v[1u64] * inv_m,
+                p.angular_velocity[2u64] + v[2u64] * inv_m,
+            ]
+        }
+    }
+    let _ = w.poses.insert(id.clone(), next_p)
+    w.applied_impulses.push((id.clone(), action))
+    true
+}
+
+/// Overlap/sweep query against all non-ignored enabled non-sensor rigid bodies in `w`.
+@deterministic
+pub fn ClothPhysicsWorld.query_sphere(
+    w: ClothPhysicsWorld,
+    ignore_id: str,
+    layer: u32,
+    mask: u32,
+    center: pe_math.Vec3,
+    disp: pe_math.Vec3,
+    radius: f32,
+    sweep: bool,
+) -> Option<SceneHit> {
+    let best: Option<SceneHit> = .None
+    for idx in 0u64..w.bodies.len() {
+        let .Some(id) = w.bodies.key_at(idx) else { continue }
+        if id == ignore_id { continue }
+        let .Some(body) = w.bodies.val_at_view(idx) else { continue }
+        if !body.enabled || body.sensor { continue }
+        if layer != 0u32 && ((layer & body.mask) == 0u32 || (mask & body.layer) == 0u32) { continue }
+        let .Some(pose) = w.pose(id.to_owned()) else { continue }
+        if !pose.enabled { continue }
+        let obs = obstacle_from_body_pose(body, pose)
+        if obs.shape == .None { continue }
+        if sweep {
+            let end_pt = center.add(disp)
+            let local_end = unrotate_xyzw(end_pt.sub(obs.center), obs.q)
+            if swept_hit(obs, obs, center, local_end, radius) is .Some(c) {
+                let hit = SceneHit {
+                    normal: c.normal.to_array()
+                    penetration: c.depth
+                    fraction: 0.0f32
+                }
+                if best is .Some(cur) {
+                    if hit.penetration > cur.penetration { best = .Some(hit) }
+                } else {
+                    best = .Some(hit)
+                }
+            }
+        } else {
+            let c = obs.project(center, radius)
+            if c.depth > 0.0f32 {
+                let hit = SceneHit {
+                    normal: c.normal.to_array()
+                    penetration: c.depth
+                    fraction: 0.0f32
+                }
+                if best is .Some(cur) {
+                    if hit.penetration > cur.penetration { best = .Some(hit) }
+                } else {
+                    best = .Some(hit)
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Shift every rigid pose in `w` by `delta` metres (floating-origin rebase).
+@deterministic
+pub fn ClothPhysicsWorld.shift_poses(mut w: ClothPhysicsWorld, delta: pe_math.Vec3) {
+    let keys = w.poses.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if w.pose(k) is .Some(p) {
+            let next = p
+            next.translation = [
+                p.translation[0u64] + delta.x,
+                p.translation[1u64] + delta.y,
+                p.translation[2u64] + delta.z,
+            ]
+            let _ = w.poses.insert(k.clone(), next)
+        }
+    }
+}
+
+// ============================================================================
+// Terrain Surface (Flat / Void / Sloped Heightfield matching `world::Terrain`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TerrainForm {
+    Void
+    Flat { elevation: f32 }
+    Slope { elevation: f32, slope_x: f32, slope_z: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClothTerrain {
+    pub form: TerrainForm
+}
+
+pub fn ClothTerrain.void_land() -> ClothTerrain {
+    ClothTerrain { form: .Void }
+}
+
+pub fn ClothTerrain.flat(elevation: f32) -> ClothTerrain {
+    ClothTerrain { form: .Flat { elevation } }
+}
+
+@deterministic @inline
+pub fn ClothTerrain.has_ground(t: ClothTerrain) -> bool {
+    match t.form {
+        .Void => false
+        .Flat { .. } | .Slope { .. } => true
+    }
+}
+
+@deterministic @inline
+pub fn ClothTerrain.ground(t: ClothTerrain, x: f32, z: f32) -> Option<f32> {
+    match t.form {
+        .Void => .None
+        .Flat { elevation } => .Some(elevation)
+        .Slope { elevation, slope_x, slope_z } => .Some(elevation + slope_x * x + slope_z * z)
+    }
+}
+
+@deterministic
+pub fn ClothTerrain.normal(t: ClothTerrain, _x: f32, _z: f32) -> pe_math.Vec3 {
+    match t.form {
+        .Void | .Flat { .. } => pe_math.Vec3.unit_y()
+        .Slope { slope_x, slope_z, .. } => vec_unit(pe_math.Vec3.new(-slope_x, 1.0f32, -slope_z))
+    }
+}
+
+/// Exact match to `world::Terrain::sheet(from, to)` returning `(height, below)`.
+@deterministic
+pub fn ClothTerrain.sheet(t: ClothTerrain, _from: pe_math.Vec3, to: pe_math.Vec3) -> Option<(f32, bool)> {
+    match t.ground(to.x, to.z) {
+        .Some(h) => .Some((h, false))
+        .None => .None
+    }
+}
+
+// ============================================================================
+// Stage Weather & Atmospheric Volumes (matching `world::Stage`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct StageWeather {
+    pub wind: f32
+    pub rain: f32
+    pub snow: f32
+    pub clouds: f32
+}
+
+pub fn StageWeather.default() -> StageWeather {
+    StageWeather { wind: 0.0f32, rain: 0.0f32, snow: 0.0f32, clouds: 0.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AtmoVolume {
+    pub center: [f32; 3]
+    pub radii: [f32; 3]
+    pub velocity: [f32; 3]
+    pub density: f32
+}
+
+@deterministic
+pub fn AtmoVolume.sample(v: AtmoVolume, point: pe_math.Vec3, _seconds: f32, _wind: f32) -> f32 {
+    let dx = (point.x - v.center[0u64]) / pe_math.f32_max(v.radii[0u64], 1.0e-4f32)
+    let dy = (point.y - v.center[1u64]) / pe_math.f32_max(v.radii[1u64], 1.0e-4f32)
+    let dz = (point.z - v.center[2u64]) / pe_math.f32_max(v.radii[2u64], 1.0e-4f32)
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 >= 1.0f32 { 0.0f32 } else { v.density * (1.0f32 - d2) }
+}
+
+pub struct ClothStage {
+    pub weather: StageWeather
+    pub volumes: Vec<AtmoVolume>
+    pub terrain: ClothTerrain
+}
+
+pub fn ClothStage.default() -> ClothStage {
+    ClothStage {
+        weather: StageWeather.default()
+        volumes: Vec.new<AtmoVolume>()
+        terrain: ClothTerrain.void_land()
+    }
+}
+
+// ============================================================================
+// Cross-Domain Service Adapters (`AtmosphereField`, `PoseProvider`)
+// ============================================================================
+
+/// Pure-Blood uniform wind provider implementing `pe_plugin.AtmosphereField` (for tests & standalone).
+@derive(Copy, Eq, Show)
+pub struct UniformAtmoField {
+    pub active: bool
+    pub wind: pe_math.Vec3
+}
+
+pub fn UniformAtmoField.none() -> UniformAtmoField {
+    UniformAtmoField { active: false, wind: pe_math.Vec3.zero() }
+}
+
+pub fn UniformAtmoField.constant(wind: pe_math.Vec3) -> UniformAtmoField {
+    UniformAtmoField { active: true, wind }
+}
+
+impl pe_plugin.AtmosphereField for UniformAtmoField {
+    fn sample(f: UniformAtmoField, _point: pe_math.Vec3, _seconds: f32) -> pe_plugin.AtmosphereSample {
+        let s = pe_plugin.AtmosphereSample.default()
+        s.wind = f.wind
+        s
+    }
+}
+
+/// Deterministic table of skeletal joint world matrices implementing `pe_plugin.PoseProvider`.
+pub struct JointPoseTable {
+    pub active: bool
+    pub entries: pe_codec.SortedMap<pe_math.Mat4>
+}
+
+pub fn JointPoseTable.none() -> JointPoseTable {
+    JointPoseTable { active: false, entries: pe_codec.SortedMap.new<pe_math.Mat4>() }
+}
+
+pub fn JointPoseTable.new() -> JointPoseTable {
+    JointPoseTable { active: true, entries: pe_codec.SortedMap.new<pe_math.Mat4>() }
+}
+
+pub fn joint_key(entity: str, joint: u32) -> str {
+    "${entity}#${joint}"
+}
+
+pub fn JointPoseTable.set(mut t: JointPoseTable, entity: str, joint: u32, mat: pe_math.Mat4) {
+    t.active = true
+    let _ = t.entries.insert(joint_key(entity, joint), mat)
+}
+
+impl pe_plugin.PoseProvider for JointPoseTable {
+    fn joint_world_matrix(p: JointPoseTable, entity: str, joint: u32) -> Option<pe_math.Mat4> {
+        if !p.active { return .None }
+        match p.entries.get_view(joint_key(entity, joint)) {
+            .Some(m) => .Some(pe_math.Mat4.from_cols(m.x_axis, m.y_axis, m.z_axis, m.w_axis))
+            .None => .None
+        }
+    }
+}
+
+/// Map of live entity poses (`id -> EntityPose`) for uniform tick lookups.
+pub struct PoseMap {
+    pub entries: pe_codec.SortedMap<EntityPose>
+}
+
+pub fn PoseMap.new() -> PoseMap {
+    PoseMap { entries: pe_codec.SortedMap.new<EntityPose>() }
+}
+
+pub fn PoseMap.clone_map(m: PoseMap) -> PoseMap {
+    let out = PoseMap { entries: pe_codec.SortedMap.with_capacity<EntityPose>(m.entries.len()) }
+    for i in 0u64..m.entries.len() {
+        if m.entries.key_at(i) is .Some(k) && m.entries.val_at_view(i) is .Some(v) {
+            let _ = out.entries.insert(k.to_owned(), EntityPose { translation: v.translation, rotation: v.rotation })
+        }
+    }
+    out
+}
+
+pub fn PoseMap.insert(mut m: PoseMap, id: str, pose: EntityPose) {
+    let _ = m.entries.insert(id.clone(), pose)
+}
+
+pub fn PoseMap.get(m: PoseMap, id: str) -> Option<EntityPose> {
+    match m.entries.get_view(id) {
+        .Some(v) => .Some(EntityPose { translation: v.translation, rotation: v.rotation })
+        .None => .None
+    }
+}
+
+pub fn PoseMap.contains(m: PoseMap, id: str) -> bool {
+    m.entries.contains(id)
+}

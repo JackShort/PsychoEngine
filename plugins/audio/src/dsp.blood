@@ -1,0 +1,899 @@
+/// Deterministic 48 kHz stereo DSP primitives:
+/// 1. Exact 1:1 port of `plugins/audio/src/dsp.rs` (`f51dca77f`): `gain`, `amplify`,
+///    `normalize`, `Biquad` (Direct Form II Transposed in f64), `compress` (soft-knee
+///    linked peak detector), `distort` (1st-order ADAA), fractional `delay`, and
+///    8-line Walsh-Hadamard FDN `reverb`.
+/// 2. Real-time synthesis & spatialization DSP blocks: `EnvelopeAdsr`, `Lfo`,
+///    `SoftLimiter`, synthetic stereo convolution IR presets (`room`, `chamber`, `hall`,
+///    `cathedral`, `plate`, `vault`, `cavern`) + `StereoConvolver`, `BinauralPanner`
+///    (ITD/ILD/shadow filter HRTF approximation) & directional cone attenuation.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const DSP_FS: f64 = 48_000.0
+pub const INV_SQRT8: f32 = 0.70710678118654752440f32 * 0.5f32
+
+@derive(Copy, Eq, Show)
+pub enum FilterKind {
+    Lowpass
+    Highpass
+    Bandpass
+    Notch
+}
+
+@derive(Copy, Eq, Show)
+pub enum EqKind {
+    Peak
+    LowShelf
+    HighShelf
+}
+
+/// Linear amplitude gain from dB (`exp2(db / 6.0206)`, exact match to `dsp.rs::gain`).
+@deterministic @inline
+pub fn dsp_gain(db: f32) -> f32 {
+    std.f32.exp2(db * (1.0f32 / 6.0206f32))
+}
+
+@deterministic
+pub fn dsp_amplify(mut data: [[f32; 2]], k: f32) {
+    let n = data.len()
+    let kv4 = std.simd.f32x4.splat(k)
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        let a = data[i]
+        let b = data[i + 1u64]
+        let v = std.simd.f32x4.to_array(std.simd.f32x4.from_array([a[0u64], a[1u64], b[0u64], b[1u64]]) * kv4)
+        data[i] = [v[0u64], v[1u64]]
+        data[i + 1u64] = [v[2u64], v[3u64]]
+        i += 2u64
+    }
+    while i < n {
+        data[i] = [data[i][0u64] * k, data[i][1u64] * k]
+        i += 1u64
+    }
+}
+
+@deterministic
+pub fn dsp_normalize(mut data: [[f32; 2]], target: f32) {
+    let n = data.len()
+    let peak_v = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let f0 = data[i]; let f1 = data[i + 1u64]; let f2 = data[i + 2u64]; let f3 = data[i + 3u64]
+        let v = std.simd.f32x8.from_array([
+            f0[0u64], f0[1u64], f1[0u64], f1[1u64], f2[0u64], f2[1u64], f3[0u64], f3[1u64],
+        ])
+        peak_v = std.simd.f32x8.max(peak_v, std.simd.f32x8.abs(v))
+        i += 4u64
+    }
+    let peak: f32 = std.simd.f32x8.reduce_max(peak_v)
+    while i < n {
+        let l = std.f32.abs(data[i][0u64])
+        let r = std.f32.abs(data[i][1u64])
+        if l > peak { peak = l }
+        if r > peak { peak = r }
+        i += 1u64
+    }
+    if peak > 0.0f32 {
+        let g = dsp_gain(target)
+        let cap: f32 = 32767.0f32 / 32768.0f32
+        let clamped = if g < cap { g } else { cap }
+        let k: f64 = clamped.to_f64() / peak.to_f64()
+        let kv = std.simd.f64x4.splat(k)
+        let j: u64 = 0u64
+        while j + 2u64 <= n {
+            let a = data[j]; let b = data[j + 1u64]
+            let s = std.simd.f64x4.to_array(std.simd.f64x4.from_array([
+                a[0u64].to_f64(), a[1u64].to_f64(), b[0u64].to_f64(), b[1u64].to_f64(),
+            ]) * kv)
+            data[j] = [s[0u64].to_f32(), s[1u64].to_f32()]
+            data[j + 1u64] = [s[2u64].to_f32(), s[3u64].to_f32()]
+            j += 2u64
+        }
+        while j < n {
+            let l = (data[j][0u64].to_f64() * k).to_f32()
+            let r = (data[j][1u64].to_f64() * k).to_f32()
+            data[j] = [l, r]
+            j += 1u64
+        }
+    }
+}
+
+/// Direct Form II Transposed stereo biquad filter with `f64` history (`a0 = 1`).
+@derive(Eq, Show)
+pub struct Biquad {
+    pub b: [f64; 3]
+    pub a: [f64; 2]
+    pub z0: [f64; 2]
+    pub z1: [f64; 2]
+}
+
+@deterministic
+pub fn Biquad.new(b: [f64; 3], a: [f64; 2]) -> Biquad {
+    Biquad { b, a, z0: [0.0, 0.0], z1: [0.0, 0.0] }
+}
+
+@deterministic
+priv fn Biquad.normalized(b: [f64; 3], a: [f64; 3]) -> Biquad {
+    Biquad.new(
+        [b[0u64] / a[0u64], b[1u64] / a[0u64], b[2u64] / a[0u64]],
+        [a[1u64] / a[0u64], a[2u64] / a[0u64]],
+    )
+}
+
+@deterministic
+priv fn biquad_shape(hz: f32, q: f32) -> (f64, f64) {
+    let (s, c) = std.f64.sin_cos(pe_math.TAU_F64 * hz.to_f64() / DSP_FS)
+    (s / (2.0 * q.to_f64()), c)
+}
+
+@deterministic
+pub fn Biquad.filter(kind: FilterKind, hz: f32, q: f32) -> Biquad {
+    let (a, c) = biquad_shape(hz, q)
+    let b: [f64; 3] = match kind {
+        .Lowpass => [(1.0 - c) * 0.5, 1.0 - c, (1.0 - c) * 0.5]
+        .Highpass => [(1.0 + c) * 0.5, -1.0 - c, (1.0 + c) * 0.5]
+        .Bandpass => [a, 0.0, -a]
+        .Notch => [1.0, -2.0 * c, 1.0]
+    }
+    Biquad.normalized(b, [1.0 + a, -2.0 * c, 1.0 - a])
+}
+
+@deterministic
+pub fn Biquad.equalizer(kind: EqKind, hz: f32, q: f32, db: f32) -> Biquad {
+    let (a, c) = biquad_shape(hz, q)
+    let g = std.f64.pow(10.0, db.to_f64() / 40.0)
+    let h = g + 1.0
+    let l = g - 1.0
+    let d = 2.0 * std.f64.sqrt(g) * a
+    match kind {
+        .Peak => Biquad.normalized(
+            [1.0 + a * g, -2.0 * c, 1.0 - a * g],
+            [1.0 + a / g, -2.0 * c, 1.0 - a / g],
+        )
+        .LowShelf => Biquad.normalized(
+            [g * (h - l * c + d), 2.0 * g * (l - h * c), g * (h - l * c - d)],
+            [h + l * c + d, -2.0 * (l + h * c), h + l * c - d],
+        )
+        .HighShelf => Biquad.normalized(
+            [g * (h + l * c + d), -2.0 * g * (l + h * c), g * (h + l * c - d)],
+            [h - l * c + d, 2.0 * (l - h * c), h - l * c - d],
+        )
+    }
+}
+
+@deterministic @inline
+pub fn Biquad.tick(mut bq: Biquad, frame: [f64; 2]) -> [f64; 2] {
+    let x0 = frame[0u64]
+    let y0 = bq.b[0u64] * x0 + bq.z0[0u64]
+    bq.z0[0u64] = bq.b[1u64] * x0 - bq.a[0u64] * y0 + bq.z1[0u64]
+    bq.z1[0u64] = bq.b[2u64] * x0 - bq.a[1u64] * y0
+
+    let x1 = frame[1u64]
+    let y1 = bq.b[0u64] * x1 + bq.z0[1u64]
+    bq.z0[1u64] = bq.b[1u64] * x1 - bq.a[0u64] * y1 + bq.z1[1u64]
+    bq.z1[1u64] = bq.b[2u64] * x1 - bq.a[1u64] * y1
+    [y0, y1]
+}
+
+@deterministic
+pub fn Biquad.apply(mut bq: Biquad, mut data: [[f32; 2]]) {
+    for i in 0u64..data.len() {
+        let out = bq.tick([data[i][0u64].to_f64(), data[i][1u64].to_f64()])
+        data[i] = [out[0u64].to_f32(), out[1u64].to_f32()]
+    }
+}
+
+@deterministic
+priv fn compress_smooth(ms: f32) -> f32 {
+    if ms == 0.0f32 {
+        1.0f32
+    } else {
+        -std.f32.expm1(-1000.0f32 / (ms * RATE_F32))
+    }
+}
+
+/// Linked peak detector, soft knee in dB, and independent exponential attack/release.
+@deterministic
+pub fn dsp_compress(
+    mut data: [[f32; 2]],
+    threshold: f32,
+    ratio: f32,
+    attack_ms: f32,
+    release_ms: f32,
+    knee: f32,
+    makeup: f32,
+) {
+    let up = compress_smooth(attack_ms)
+    let down = compress_smooth(release_ms)
+    let slope = 1.0f32 - 1.0f32 / ratio
+    let min_level = dsp_gain(threshold - knee * 0.5f32)
+    let reduction: f32 = 0.0f32
+    for i in 0u64..data.len() {
+        let al = std.f32.abs(data[i][0u64])
+        let ar = std.f32.abs(data[i][1u64])
+        let peak = if al > ar { al } else { ar }
+        let target: f32 = if peak <= min_level {
+            0.0f32
+        } else {
+            let x = 20.0f32 * std.f32.log10(peak) - threshold
+            if x >= knee * 0.5f32 || knee == 0.0f32 {
+                if x > 0.0f32 { x * slope } else { 0.0f32 }
+            } else {
+                let y = x + knee * 0.5f32
+                slope * y * y / (2.0f32 * knee)
+            }
+        }
+        let w = if target > reduction { up } else { down }
+        reduction = reduction + (target - reduction) * w
+        let k = dsp_gain(makeup - reduction)
+        data[i] = [data[i][0u64] * k, data[i][1u64] * k]
+    }
+}
+
+/// First-order antiderivative antialiasing of `x / sqrt(1 + x^2)` — 4-wide hardware `simd_sqrt`.
+@deterministic
+pub fn dsp_distort(mut data: [[f32; 2]], drive_db: f32, mix: f32) {
+    let n = data.len()
+    if mix == 0.0f32 || n == 0u64 { return }
+    let k = dsp_gain(drive_db)
+    let kv = std.simd.f32x4.splat(k)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let dry_v = std.simd.f32x4.splat(1.0f32 - mix)
+    let mix_v = std.simd.f32x4.splat(mix)
+    let prev0 = data[0u64][0u64] * k
+    let prev1 = data[0u64][1u64] * k
+    let prev_root0 = std.f32.sqrt(1.0f32 + prev0 * prev0)
+    let prev_root1 = std.f32.sqrt(1.0f32 + prev1 * prev1)
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        let f0 = data[i]
+        let f1 = data[i + 1u64]
+        let raw = std.simd.f32x4.from_array([f0[0u64], f0[1u64], f1[0u64], f1[1u64]])
+        let xv = raw * kv
+        let rv = std.simd.f32x4.sqrt(one4 + xv * xv)
+        let xa = std.simd.f32x4.to_array(xv)
+        let ra = std.simd.f32x4.to_array(rv)
+        let pxv = std.simd.f32x4.from_array([prev0, prev1, xa[0u64], xa[1u64]])
+        let prv = std.simd.f32x4.from_array([prev_root0, prev_root1, ra[0u64], ra[1u64]])
+        let yv = (xv + pxv) / (rv + prv)
+        let outa = std.simd.f32x4.to_array(raw * dry_v + yv * mix_v)
+        data[i] = [outa[0u64], outa[1u64]]
+        data[i + 1u64] = [outa[2u64], outa[3u64]]
+        prev0 = xa[2u64]; prev1 = xa[3u64]
+        prev_root0 = ra[2u64]; prev_root1 = ra[3u64]
+        i += 2u64
+    }
+    while i < n {
+        let x0 = data[i][0u64] * k
+        let root0 = std.f32.sqrt(1.0f32 + x0 * x0)
+        let y0 = (x0 + prev0) / (root0 + prev_root0)
+        let out0 = data[i][0u64] * (1.0f32 - mix) + y0 * mix
+        prev0 = x0
+        prev_root0 = root0
+
+        let x1 = data[i][1u64] * k
+        let root1 = std.f32.sqrt(1.0f32 + x1 * x1)
+        let y1 = (x1 + prev1) / (root1 + prev_root1)
+        let out1 = data[i][1u64] * (1.0f32 - mix) + y1 * mix
+        prev1 = x1
+        prev_root1 = root1
+
+        data[i] = [out0, out1]
+        i += 1u64
+    }
+}
+
+@deterministic
+pub fn dsp_delay(mut data: [[f32; 2]], delay_ms: f32, feedback: f32, mix: f32, ping_pong: bool) {
+    if mix == 0.0f32 { return }
+    let d = delay_ms * 48.0f32
+    let whole = d.to_u64()
+    let frac = d - whole.to_f32()
+    let size = whole + 2u64
+    let ring = Vec.filled<[f32; 2]>(size, [0.0f32, 0.0f32])
+    let at: u64 = 0u64
+    for i in 0u64..data.len() {
+        let a = ring[(at + 2u64) % size]
+        let b = ring[(at + 1u64) % size]
+        let l = a[0u64] + frac * (b[0u64] - a[0u64])
+        let r = a[1u64] + frac * (b[1u64] - a[1u64])
+        let f0 = data[i][0u64]
+        let f1 = data[i][1u64]
+        if ping_pong {
+            ring[at] = [
+                (f0 + f1) * 0.5f32 + feedback * r,
+                (f0 - f1) * 0.5f32 + feedback * l,
+            ]
+        } else {
+            ring[at] = [f0 + feedback * l, f1 + feedback * r]
+        }
+        data[i] = [
+            f0 * (1.0f32 - mix) + l * mix,
+            f1 * (1.0f32 - mix) + r * mix,
+        ]
+        at += 1u64
+        if at == size { at = 0u64 }
+    }
+}
+
+/// 8-point orthonormal Walsh-Hadamard mixing matrix via hardware `std.simd.f32x4`.
+@deterministic @inline
+priv fn fdn_scatter_simd(xv: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.to_array(xv)
+    // Stage 1 (stride 1): (0,1), (2,3), (4,5), (6,7)
+    let ev = std.simd.f32x4.from_array([x[0u64], x[2u64], x[4u64], x[6u64]])
+    let od = std.simd.f32x4.from_array([x[1u64], x[3u64], x[5u64], x[7u64]])
+    let s1 = std.simd.f32x4.to_array(ev + od)
+    let d1 = std.simd.f32x4.to_array(ev - od)
+    // Stage 2 (stride 2): (0,2), (1,3), (4,6), (5,7)
+    let a2 = std.simd.f32x4.from_array([s1[0u64], d1[0u64], s1[2u64], d1[2u64]])
+    let b2 = std.simd.f32x4.from_array([s1[1u64], d1[1u64], s1[3u64], d1[3u64]])
+    let s2 = std.simd.f32x4.to_array(a2 + b2)
+    let d2 = std.simd.f32x4.to_array(a2 - b2)
+    // Stage 3 (stride 4): (0..4) +/- (4..8)
+    let lo4 = std.simd.f32x4.from_array([s2[0u64], s2[1u64], d2[0u64], d2[1u64]])
+    let hi4 = std.simd.f32x4.from_array([s2[2u64], s2[3u64], d2[2u64], d2[3u64]])
+    let inv = std.simd.f32x4.splat(INV_SQRT8)
+    let out_lo = std.simd.f32x4.to_array((lo4 + hi4) * inv)
+    let out_hi = std.simd.f32x4.to_array((lo4 - hi4) * inv)
+    std.simd.f32x8.from_array([
+        out_lo[0u64], out_lo[1u64], out_lo[2u64], out_lo[3u64],
+        out_hi[0u64], out_hi[1u64], out_hi[2u64], out_hi[3u64],
+    ])
+}
+
+/// 8-point orthonormal Walsh-Hadamard mixing matrix.
+@deterministic
+pub fn fdn_scatter(x_in: [f32; 8]) -> [f32; 8] {
+    std.simd.f32x8.to_array(fdn_scatter_simd(std.simd.f32x8.from_array(x_in)))
+}
+
+/// Stereo 8-line Feedback Delay Network reverb with sparse early reflections and 8-wide SIMD damping/mixing.
+@deterministic
+pub fn dsp_reverb(mut data: [[f32; 2]], decay: f32, damping: f32, predelay_ms: f32, mix: f32) {
+    if mix == 0.0f32 { return }
+    let lengths: [u64; 8] = [1187u64, 1361u64, 1483u64, 1607u64, 1709u64, 1847u64, 1999u64, 2131u64]
+    let feedback: [f32; 8] = [0.0f32; 8]
+    for i in 0u64..8u64 {
+        feedback[i] = dsp_gain(-60.0f32 * lengths[i].to_f32() / (decay * RATE_F32))
+    }
+    let fb_v = std.simd.f32x8.from_array(feedback)
+    let l0 = Vec.filled<f32>(lengths[0u64], 0.0f32)
+    let l1 = Vec.filled<f32>(lengths[1u64], 0.0f32)
+    let l2 = Vec.filled<f32>(lengths[2u64], 0.0f32)
+    let l3 = Vec.filled<f32>(lengths[3u64], 0.0f32)
+    let l4 = Vec.filled<f32>(lengths[4u64], 0.0f32)
+    let l5 = Vec.filled<f32>(lengths[5u64], 0.0f32)
+    let l6 = Vec.filled<f32>(lengths[6u64], 0.0f32)
+    let l7 = Vec.filled<f32>(lengths[7u64], 0.0f32)
+    let h0: u64 = 0u64; let h1: u64 = 0u64; let h2: u64 = 0u64; let h3: u64 = 0u64
+    let h4: u64 = 0u64; let h5: u64 = 0u64; let h6: u64 = 0u64; let h7: u64 = 0u64
+    let filtered_v = std.simd.f32x8.splat(0.0f32)
+    let pre = std.f32.round(predelay_ms * 48.0f32).to_u64()
+    let init_len = pre + 961u64
+    let initial = Vec.filled<[f32; 2]>(init_len, [0.0f32, 0.0f32])
+    let pos: u64 = 0u64
+    let damp_v = std.simd.f32x8.splat(1.0f32 - damping)
+    let inv_s8 = std.simd.f32x8.splat(INV_SQRT8)
+    let dry_k = 1.0f32 - mix
+
+    for fi in 0u64..data.len() {
+        let cur = data[fi]
+        initial[pos] = cur
+        let p_pre = if pos >= pre { pos - pre } else { pos + init_len - pre }
+        let t0 = initial[p_pre]
+        let p319 = if p_pre >= 319u64 { p_pre - 319u64 } else { p_pre + init_len - 319u64 }
+        let p677 = if p_pre >= 677u64 { p_pre - 677u64 } else { p_pre + init_len - 677u64 }
+        let p859 = if p_pre >= 859u64 { p_pre - 859u64 } else { p_pre + init_len - 859u64 }
+        let p373 = if p_pre >= 373u64 { p_pre - 373u64 } else { p_pre + init_len - 373u64 }
+        let p617 = if p_pre >= 617u64 { p_pre - 617u64 } else { p_pre + init_len - 617u64 }
+        let p919 = if p_pre >= 919u64 { p_pre - 919u64 } else { p_pre + init_len - 919u64 }
+        let t319 = initial[p319]
+        let t677 = initial[p677]
+        let t859 = initial[p859]
+        let t373 = initial[p373]
+        let t617 = initial[p617]
+        let t919 = initial[p919]
+        let l = t0[0u64]
+        let r = t0[1u64]
+        let early_l = 0.31f32 * t319[1u64] - 0.19f32 * t677[0u64] + 0.13f32 * t859[1u64]
+        let early_r = 0.31f32 * t373[0u64] - 0.19f32 * t617[1u64] + 0.13f32 * t919[0u64]
+        pos += 1u64
+        if pos == init_len { pos = 0u64 }
+
+        let taps_v = std.simd.f32x8.from_array([
+            l0[h0], l1[h1], l2[h2], l3[h3], l4[h4], l5[h5], l6[h6], l7[h7],
+        ])
+        filtered_v = filtered_v + (taps_v - filtered_v) * damp_v
+        let diffuse_v = fdn_scatter_simd(filtered_v)
+        let sum_lr = l + r
+        let diff_lr = l - r
+        let in_v = std.simd.f32x8.from_array([sum_lr, diff_lr, sum_lr, diff_lr, sum_lr, diff_lr, sum_lr, diff_lr])
+        let wr = std.simd.f32x8.to_array(inv_s8 * in_v + fb_v * diffuse_v)
+        let diff_a = std.simd.f32x8.to_array(diffuse_v)
+
+        l0[h0] = wr[0u64]; l1[h1] = wr[1u64]; l2[h2] = wr[2u64]; l3[h3] = wr[3u64]
+        l4[h4] = wr[4u64]; l5[h5] = wr[5u64]; l6[h6] = wr[6u64]; l7[h7] = wr[7u64]
+
+        h0 += 1u64; if h0 == 1187u64 { h0 = 0u64 }
+        h1 += 1u64; if h1 == 1361u64 { h1 = 0u64 }
+        h2 += 1u64; if h2 == 1483u64 { h2 = 0u64 }
+        h3 += 1u64; if h3 == 1607u64 { h3 = 0u64 }
+        h4 += 1u64; if h4 == 1709u64 { h4 = 0u64 }
+        h5 += 1u64; if h5 == 1847u64 { h5 = 0u64 }
+        h6 += 1u64; if h6 == 1999u64 { h6 = 0u64 }
+        h7 += 1u64; if h7 == 2131u64 { h7 = 0u64 }
+
+        data[fi] = [
+            dry_k * cur[0u64] + mix * (early_l + 1.2f32 * diff_a[2u64]),
+            dry_k * cur[1u64] + mix * (early_r + 1.2f32 * diff_a[5u64]),
+        ]
+    }
+}
+
+// ============================================================================
+// Real-Time DSP Building Blocks (ADSR, LFO, Soft Limiter, IR Convolver, HRTF)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EnvStage {
+    Idle
+    Attack
+    Decay
+    Sustain
+    Release
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnvelopeAdsr {
+    pub attack_samples: u32
+    pub decay_samples: u32
+    pub sustain_level: f32
+    pub release_samples: u32
+    pub stage: EnvStage
+    pub level: f32
+    pub release_start: f32
+    pub elapsed: u32
+}
+
+@deterministic
+pub fn EnvelopeAdsr.new(attack_ms: f32, decay_ms: f32, sustain: f32, release_ms: f32) -> EnvelopeAdsr {
+    let a = std.f32.round(pe_math.f32_max(attack_ms, 0.0f32) * 48.0f32).to_u32()
+    let d = std.f32.round(pe_math.f32_max(decay_ms, 0.0f32) * 48.0f32).to_u32()
+    let r = std.f32.round(pe_math.f32_max(release_ms, 0.0f32) * 48.0f32).to_u32()
+    EnvelopeAdsr {
+        attack_samples: a, decay_samples: d,
+        sustain_level: pe_math.f32_clamp(sustain, 0.0f32, 1.0f32),
+        release_samples: r, stage: .Idle, level: 0.0f32, release_start: 0.0f32, elapsed: 0u32,
+    }
+}
+
+@deterministic
+pub fn EnvelopeAdsr.trigger(mut e: EnvelopeAdsr) {
+    e.elapsed = 0u32
+    if e.attack_samples == 0u32 {
+        e.level = 1.0f32
+        e.stage = if e.decay_samples > 0u32 { .Decay } else { .Sustain }
+    } else {
+        e.stage = .Attack
+    }
+}
+
+@deterministic
+pub fn EnvelopeAdsr.release(mut e: EnvelopeAdsr) {
+    if e.stage is .Idle { return }
+    e.release_start = e.level
+    e.elapsed = 0u32
+    if e.release_samples == 0u32 {
+        e.level = 0.0f32
+        e.stage = .Idle
+    } else {
+        e.stage = .Release
+    }
+}
+
+@deterministic
+pub fn EnvelopeAdsr.next(mut e: EnvelopeAdsr) -> f32 {
+    match e.stage {
+        .Idle => 0.0f32
+        .Attack => {
+            e.elapsed += 1u32
+            if e.elapsed >= e.attack_samples {
+                e.level = 1.0f32
+                e.elapsed = 0u32
+                e.stage = if e.decay_samples > 0u32 { .Decay } else { .Sustain }
+            } else {
+                e.level = e.elapsed.to_f32() / e.attack_samples.to_f32()
+            }
+            e.level
+        }
+        .Decay => {
+            e.elapsed += 1u32
+            if e.elapsed >= e.decay_samples {
+                e.level = e.sustain_level
+                e.elapsed = 0u32
+                e.stage = .Sustain
+            } else {
+                let t = e.elapsed.to_f32() / e.decay_samples.to_f32()
+                e.level = 1.0f32 + (e.sustain_level - 1.0f32) * t
+            }
+            e.level
+        }
+        .Sustain => {
+            e.level = e.sustain_level
+            e.level
+        }
+        .Release => {
+            e.elapsed += 1u32
+            if e.elapsed >= e.release_samples {
+                e.level = 0.0f32
+                e.stage = .Idle
+            } else {
+                let t = e.elapsed.to_f32() / e.release_samples.to_f32()
+                e.level = e.release_start * (1.0f32 - t)
+            }
+            e.level
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LfoShape {
+    Sine
+    Triangle
+    Saw
+    Square
+}
+
+@derive(Copy, Eq, Show)
+pub struct Lfo {
+    pub shape: LfoShape
+    pub hz: f32
+    pub phase: f64
+}
+
+@deterministic
+pub fn Lfo.new(shape: LfoShape, hz: f32, phase: f64) -> Lfo {
+    Lfo { shape, hz, phase }
+}
+
+@deterministic
+pub fn Lfo.next(mut lfo: Lfo) -> f32 {
+    let p = lfo.phase
+    let v: f32 = match lfo.shape {
+        .Sine => std.f64.sin(pe_math.TAU_F64 * p).to_f32()
+        .Triangle => (1.0 - 4.0 * std.f64.abs(p - 0.5)).to_f32()
+        .Saw => (2.0 * p - 1.0).to_f32()
+        .Square => if p < 0.5 { 1.0f32 } else { -1.0f32 }
+    }
+    let next_p = p + lfo.hz.to_f64() / DSP_FS
+    lfo.phase = next_p - std.f64.floor(next_p)
+    v
+}
+
+/// Deterministic stereo soft-knee bus limiter guaranteeing output stays bounded within `[-ceiling, ceiling]`.
+@derive(Copy, Eq, Show)
+pub struct SoftLimiter {
+    pub threshold: f32
+    pub ceiling: f32
+    pub release_coeff: f32
+    pub env: f32
+}
+
+@deterministic
+pub fn SoftLimiter.new(threshold: f32, ceiling: f32, release_ms: f32) -> SoftLimiter {
+    let rel = if release_ms <= 0.0f32 { 1.0f32 } else { -std.f32.expm1(-1000.0f32 / (release_ms * RATE_F32)) }
+    SoftLimiter { threshold, ceiling, release_coeff: rel, env: 0.0f32 }
+}
+
+@deterministic
+pub fn SoftLimiter.default_master() -> SoftLimiter {
+    SoftLimiter.new(0.85f32, 0.9999f32, 60.0f32)
+}
+
+@deterministic @inline
+pub fn SoftLimiter.process(mut lim: SoftLimiter, frame: [f32; 2]) -> [f32; 2] {
+    let al = std.f32.abs(frame[0u64])
+    let ar = std.f32.abs(frame[1u64])
+    let peak = if al > ar { al } else { ar }
+    if peak > lim.env {
+        lim.env = peak
+    } else {
+        lim.env = lim.env + (peak - lim.env) * lim.release_coeff
+    }
+    let g: f32 = if lim.env > lim.threshold {
+        let excess = lim.env - lim.threshold
+        let knee_span = pe_math.f32_max(lim.ceiling - lim.threshold, 0.001f32)
+        let shaped = lim.threshold + knee_span * std.f32.tanh(excess / knee_span)
+        shaped / lim.env
+    } else {
+        1.0f32
+    }
+    let l = pe_math.f32_clamp(frame[0u64] * g, -lim.ceiling, lim.ceiling)
+    let r = pe_math.f32_clamp(frame[1u64] * g, -lim.ceiling, lim.ceiling)
+    [l, r]
+}
+
+/// Directional source cone attenuation factor in `[outer_gain, 1.0]`.
+@deterministic
+pub fn cone_attenuation(
+    source_pos: pe_math.Vec3,
+    source_forward: pe_math.Vec3,
+    listener_pos: pe_math.Vec3,
+    inner_cos: f32,
+    outer_cos: f32,
+    outer_gain: f32,
+) -> f32 {
+    let to_listener = listener_pos.sub(source_pos).normalize_or_zero()
+    let fwd = source_forward.normalize_or_zero()
+    if to_listener.length_squared() < 1.0e-8f32 || fwd.length_squared() < 1.0e-8f32 {
+        return 1.0f32
+    }
+    let cos_ang = pe_math.f32_clamp(fwd.dot(to_listener), -1.0f32, 1.0f32)
+    if cos_ang >= inner_cos { return 1.0f32 }
+    if cos_ang <= outer_cos { return pe_math.f32_clamp(outer_gain, 0.0f32, 1.0f32) }
+    let t = (cos_ang - outer_cos) / pe_math.f32_max(inner_cos - outer_cos, 1.0e-5f32)
+    let smooth = t * t * (3.0f32 - 2.0f32 * t)
+    outer_gain + (1.0f32 - outer_gain) * smooth
+}
+
+/// Deterministic binaural HRTF approximation: interaural time delay (ITD up to 0.65 ms = 31 samples),
+/// equal-power interaural level difference (ILD), and head-shadow low-pass on the contralateral ear.
+pub struct BinauralPanner {
+    pub delay_l: [f32; 40]
+    pub delay_r: [f32; 40]
+    pub write_pos: u64
+    pub shadow_l: f32
+    pub shadow_r: f32
+}
+
+@deterministic
+pub fn BinauralPanner.new() -> BinauralPanner {
+    BinauralPanner {
+        delay_l: [0.0f32; 40], delay_r: [0.0f32; 40],
+        write_pos: 0u64, shadow_l: 0.0f32, shadow_r: 0.0f32,
+    }
+}
+
+/// Process one mono sample with azimuth `pan` in `[-1.0 (full left), +1.0 (full right)]`.
+@deterministic
+pub fn BinauralPanner.process_mono(mut p: BinauralPanner, sample: f32, pan: f32) -> [f32; 2] {
+    let clamped = pe_math.f32_clamp(pan, -1.0f32, 1.0f32)
+    // Equal-power panning gains
+    let angle = (clamped + 1.0f32) * pe_math.FRAC_PI_4_F32
+    let (gain_r, gain_l) = std.f32.sin_cos(angle)
+    // Woodworth spherical-head ITD at 48 kHz (~31 samples max for 0.65 ms)
+    let itd_samples = std.f32.abs(clamped) * 31.0f32
+    let delay_left: f32 = if clamped > 0.0f32 { itd_samples } else { 0.0f32 }
+    let delay_right: f32 = if clamped < 0.0f32 { itd_samples } else { 0.0f32 }
+
+    let cap: u64 = 40u64
+    p.delay_l[p.write_pos] = sample
+    p.delay_r[p.write_pos] = sample
+
+    let dl_i = delay_left.to_u64()
+    let dl_f = delay_left - dl_i.to_f32()
+    let la = p.delay_l[(p.write_pos + cap - dl_i) % cap]
+    let lb = p.delay_l[(p.write_pos + cap - dl_i - 1u64) % cap]
+    let raw_l = la + dl_f * (lb - la)
+
+    let dr_i = delay_right.to_u64()
+    let dr_f = delay_right - dr_i.to_f32()
+    let ra = p.delay_r[(p.write_pos + cap - dr_i) % cap]
+    let rb = p.delay_r[(p.write_pos + cap - dr_i - 1u64) % cap]
+    let raw_r = ra + dr_f * (rb - ra)
+
+    p.write_pos = (p.write_pos + 1u64) % cap
+
+    // Head-shadow 1-pole low-pass on contralateral ear
+    let alpha_l = if clamped > 0.0f32 { 1.0f32 - 0.65f32 * clamped } else { 1.0f32 }
+    let alpha_r = if clamped < 0.0f32 { 1.0f32 + 0.65f32 * clamped } else { 1.0f32 }
+    p.shadow_l = p.shadow_l + (raw_l - p.shadow_l) * alpha_l
+    p.shadow_r = p.shadow_r + (raw_r - p.shadow_r) * alpha_r
+
+    [p.shadow_l * gain_l, p.shadow_r * gain_r]
+}
+
+/// Deterministic synthetic stereo impulse response generator for the 7 named `IR_PRESETS`
+/// (`room`, `chamber`, `hall`, `cathedral`, `plate`, `vault`, `cavern`).
+@derive(Copy, Eq, Show)
+pub struct IrPresetParams {
+    pub decay: f32
+    pub damping: f32
+    pub predelay: f32
+    pub density: f32
+    pub width: f32
+    pub seed: u32
+}
+
+@deterministic
+pub fn ir_preset_params(name: str) -> Option<IrPresetParams> {
+    if name == "room" { return .Some(IrPresetParams { decay: 0.55f32, damping: 0.55f32, predelay: 0.006f32, density: 0.75f32, width: 0.70f32, seed: 0x0101_0001u32 }) }
+    if name == "chamber" { return .Some(IrPresetParams { decay: 0.95f32, damping: 0.45f32, predelay: 0.012f32, density: 0.85f32, width: 0.85f32, seed: 0x0202_0002u32 }) }
+    if name == "hall" { return .Some(IrPresetParams { decay: 1.85f32, damping: 0.40f32, predelay: 0.022f32, density: 0.90f32, width: 0.95f32, seed: 0x0303_0003u32 }) }
+    if name == "cathedral" { return .Some(IrPresetParams { decay: 3.40f32, damping: 0.30f32, predelay: 0.036f32, density: 0.95f32, width: 1.00f32, seed: 0x0404_0004u32 }) }
+    if name == "plate" { return .Some(IrPresetParams { decay: 1.60f32, damping: 0.25f32, predelay: 0.002f32, density: 0.98f32, width: 0.92f32, seed: 0x0505_0005u32 }) }
+    if name == "vault" { return .Some(IrPresetParams { decay: 2.35f32, damping: 0.50f32, predelay: 0.018f32, density: 0.80f32, width: 0.88f32, seed: 0x0606_0006u32 }) }
+    if name == "cavern" { return .Some(IrPresetParams { decay: 3.10f32, damping: 0.62f32, predelay: 0.042f32, density: 0.72f32, width: 1.00f32, seed: 0x0707_0007u32 }) }
+    .None
+}
+
+@deterministic @overflow(wrap)
+priv fn ir_prng_next(mut st: u32) -> f32 {
+    st = st + 0x9e37_79b9u32
+    let x = st
+    x = (x ^ (x >> 16u32)) * 0x7feb_352du32
+    x = (x ^ (x >> 15u32)) * 0x846c_a68bu32
+    x = x ^ (x >> 16u32)
+    (x >> 8u32).to_f32() * (1.0f32 / 8_388_608.0f32) - 1.0f32
+}
+
+/// Deterministic compact stereo FIR convolver for real-time acoustic IR reverb presets.
+pub struct StereoConvolver {
+    pub taps: Vec<[f32; 2]>
+    pub hist: Vec<[f32; 2]>
+    pub pos: u64
+}
+
+@deterministic
+pub fn StereoConvolver.from_preset(name: str, tap_count: u64) -> StereoConvolver {
+    let p = match ir_preset_params(name) {
+        .Some(v) => v
+        .None => IrPresetParams { decay: 0.8f32, damping: 0.45f32, predelay: 0.01f32, density: 0.8f32, width: 0.85f32, seed: 0x1234_5678u32 }
+    }
+    let n = if tap_count < 64u64 { 64u64 } else if tap_count > 4096u64 { 4096u64 } else { tap_count }
+    let taps = Vec.with_capacity<[f32; 2]>(n)
+    let st: u32 = p.seed
+    let pre = std.f32.round(p.predelay * RATE_F32).to_u64()
+    let lp_l: f32 = 0.0f32
+    let lp_r: f32 = 0.0f32
+    let alpha = 1.0f32 - pe_math.f32_clamp(p.damping, 0.0f32, 0.95f32)
+    let energy: f64 = 0.0
+    for i in 0u64..n {
+        if i < pre {
+            taps.push([0.0f32, 0.0f32])
+        } else {
+            let t_sec = (i - pre).to_f32() / RATE_F32
+            let env = dsp_gain(-60.0f32 * t_sec / pe_math.f32_max(p.decay, 0.05f32))
+            let nl = ir_prng_next(mut st)
+            let nr = ir_prng_next(mut st)
+            let mid = (nl + nr) * 0.5f32
+            let side = (nl - nr) * 0.5f32 * p.width
+            let sl = (mid + side) * env
+            let sr = (mid - side) * env
+            lp_l = lp_l + (sl - lp_l) * alpha
+            lp_r = lp_r + (sr - lp_r) * alpha
+            taps.push([lp_l, lp_r])
+            energy = energy + lp_l.to_f64() * lp_l.to_f64() + lp_r.to_f64() * lp_r.to_f64()
+        }
+    }
+    if energy > 1.0e-12 {
+        let norm = (1.0 / std.f64.sqrt(energy * 0.5)).to_f32()
+        for i in 0u64..n {
+            taps[i] = [taps[i][0u64] * norm, taps[i][1u64] * norm]
+        }
+    }
+    StereoConvolver {
+        taps: move taps,
+        hist: Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32]),
+        pos: 0u64,
+    }
+}
+
+@deterministic
+pub fn StereoConvolver.tick(mut c: StereoConvolver, input: [f32; 2]) -> [f32; 2] {
+    let n = c.taps.len()
+    if n == 0u64 { return [0.0f32, 0.0f32] }
+    c.hist[c.pos] = input
+    let acc_l: f32 = 0.0f32
+    let acc_r: f32 = 0.0f32
+    let idx = c.pos
+    for k in 0u64..n {
+        let h = c.hist[idx]
+        let t = c.taps[k]
+        acc_l = acc_l + h[0u64] * t[0u64]
+        acc_r = acc_r + h[1u64] * t[1u64]
+        idx = if idx == 0u64 { n - 1u64 } else { idx - 1u64 }
+    }
+    c.pos = (c.pos + 1u64) % n
+    [acc_l, acc_r]
+}
+
+/// 8-frame-wide hardware SIMD (`std.simd.f32x8`) block FIR convolution — computes 8 consecutive
+/// stereo output frames simultaneously with strict left-to-right tap `k = 0..n` accumulation order
+/// per lane (0-ULP bit-exact identical to calling `StereoConvolver.tick` per frame!).
+@deterministic
+pub fn StereoConvolver.process_block(mut c: StereoConvolver, input: [[f32; 2]], mut out: [[f32; 2]]) {
+    let frames = input.len()
+    let n = c.taps.len()
+    if frames == 0u64 { return }
+    if n == 0u64 {
+        for fi in 0u64..frames { out[fi] = [0.0f32, 0.0f32] }
+        return
+    }
+    let hist_len = n - 1u64
+    let total = hist_len + frames
+    let buf_l = Vec.with_capacity<f32>(total)
+    let buf_r = Vec.with_capacity<f32>(total)
+    // Linearize previous `n - 1` history frames: oldest at index 0, newest (`c.pos - 1`) at `n - 2`
+    let start_h = (c.pos + 1u64) % n
+    for i in 0u64..hist_len {
+        let idx = (start_h + i) % n
+        let h = c.hist[idx]
+        buf_l.push(h[0u64])
+        buf_r.push(h[1u64])
+    }
+    for fi in 0u64..frames {
+        let s = input[fi]
+        buf_l.push(s[0u64])
+        buf_r.push(s[1u64])
+    }
+    let bl = buf_l.view_of()
+    let br = buf_r.view_of()
+    let taps_ro = c.taps.view_of()
+
+    let fi: u64 = 0u64
+    while fi + 8u64 <= frames {
+        let acc_l = std.simd.f32x8.splat(0.0f32)
+        let acc_r = std.simd.f32x8.splat(0.0f32)
+        let base = hist_len + fi
+        for k in 0u64..n {
+            let at = base - k
+            let hl = std.simd.f32x8.load_slice(bl, at)
+            let hr = std.simd.f32x8.load_slice(br, at)
+            let t = taps_ro[k]
+            acc_l = acc_l + hl * std.simd.f32x8.splat(t[0u64])
+            acc_r = acc_r + hr * std.simd.f32x8.splat(t[1u64])
+        }
+        let al = std.simd.f32x8.to_array(acc_l)
+        let ar = std.simd.f32x8.to_array(acc_r)
+        for j in 0u64..8u64 {
+            out[fi + j] = [al[j], ar[j]]
+        }
+        fi += 8u64
+    }
+    while fi + 4u64 <= frames {
+        let acc_l = std.simd.f32x4.splat(0.0f32)
+        let acc_r = std.simd.f32x4.splat(0.0f32)
+        let base = hist_len + fi
+        for k in 0u64..n {
+            let at = base - k
+            let hl = std.simd.f32x4.load_slice(bl, at)
+            let hr = std.simd.f32x4.load_slice(br, at)
+            let t = taps_ro[k]
+            acc_l = acc_l + hl * std.simd.f32x4.splat(t[0u64])
+            acc_r = acc_r + hr * std.simd.f32x4.splat(t[1u64])
+        }
+        let al = std.simd.f32x4.to_array(acc_l)
+        let ar = std.simd.f32x4.to_array(acc_r)
+        for j in 0u64..4u64 {
+            out[fi + j] = [al[j], ar[j]]
+        }
+        fi += 4u64
+    }
+    while fi < frames {
+        let acc_l: f32 = 0.0f32
+        let acc_r: f32 = 0.0f32
+        let base = hist_len + fi
+        for k in 0u64..n {
+            let at = base - k
+            let t = taps_ro[k]
+            acc_l = acc_l + bl[at] * t[0u64]
+            acc_r = acc_r + br[at] * t[1u64]
+        }
+        out[fi] = [acc_l, acc_r]
+        fi += 1u64
+    }
+
+    // Advance ring history state identically to `frames` sequential `tick()` calls
+    let keep = if frames < n { frames } else { n }
+    let src_start = frames - keep
+    let cur_pos = (c.pos + src_start) % n
+    for i in 0u64..keep {
+        c.hist[cur_pos] = input[src_start + i]
+        cur_pos += 1u64
+        if cur_pos == n { cur_pos = 0u64 }
+    }
+    c.pos = cur_pos
+}

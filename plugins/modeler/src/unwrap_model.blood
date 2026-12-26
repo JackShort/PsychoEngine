@@ -1,0 +1,197 @@
+/// Model-level UV unwrapping integrating `packages/unwrap/` with twin-part chart
+/// deduplication, content-addressed `UnwrapCache`, `SimPool` parallelism, and V-flipped `[0, 1]` UVs.
+/// 1:1 port of `plugins/modeler/src/kernel/unwrap/mod.rs` (`f51dca77f`).
+namespace pe_modeler
+
+/// Complete UV atlas layout for a `Model`.
+/// `uvs[part][tri]` holds `[[u, v]; 3]` in `[0, 1]` (V down, image convention).
+pub struct UvLayout {
+    pub uvs: Vec<Vec<[[f32; 2]; 3]>>
+    pub twin: Vec<u64>
+    pub charts: Vec<Vec<unwrap.Chart>>
+    pub density: f64
+    pub filled: f64
+    pub area: f64
+    pub chart_count: u64
+}
+
+/// Content-addressed chart cache reusing untouched parts across rebuilds.
+pub struct UnwrapCache {
+    pub charts: std.BTreeMap<str, Vec<unwrap.Chart>>
+}
+
+pub fn UnwrapCache.new() -> UnwrapCache {
+    UnwrapCache { charts: std.BTreeMap.new<str, Vec<unwrap.Chart>>() }
+}
+
+@deterministic
+priv fn unwrap_part_key(p: ModelPart, limit: f64, weight: f64) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(p.digest)
+    match p.material {
+        .Some(m) => h.update_u32_le(m + 1u32)
+        .None => h.update_u32_le(0u32)
+    }
+    h.update_f64_le(limit)
+    h.update_f64_le(weight)
+    h.finish_hex()
+}
+
+/// Unwrap all textured parts of `model` into a single `[0, 1]^2` UV atlas using `unwrap` + `SimPool`.
+@deterministic
+pub fn unwrap_model(
+    model: Model,
+    weights: [f64],
+    atlas: Option<u64>,
+    mut cache: UnwrapCache,
+) -> UvLayout fails { Fault } {
+    let np = model.parts.len()
+    let heavy = |i: u64| -> f64 {
+        if i < weights.len() && weights[i] > 0.0 { weights[i] } else { 1.0 }
+    }
+
+    // Detect identical unskinned twin parts so they share one set of charts.
+    let twin = Vec.with_capacity<u64>(np)
+    for i in 0u64..np {
+        let is_skinned = match model.skeleton {
+            .Some(sk) => sk.weights.contains(i)
+            .None => false
+        }
+        let found = i
+        if !is_skinned {
+            for j in 0u64..i {
+                let j_skinned = match model.skeleton {
+                    .Some(sk) => sk.weights.contains(j)
+                    .None => false
+                }
+                if !j_skinned
+                    && heavy(i) == heavy(j)
+                    && model.parts[i].material == model.parts[j].material
+                    && same_shape(model.parts[i].solid, model.parts[j].solid)
+                {
+                    found = j
+                    break
+                }
+            }
+        }
+        twin.push(found)
+    }
+
+    // Total weighted surface area across unique parts -> snapped chart length limit.
+    let total_area = 0.0
+    for i in 0u64..np {
+        if twin[i] != i { continue }
+        let w = heavy(i)
+        total_area += model.parts[i].solid.area() * w * w
+    }
+    let raw_limit = std.f64.sqrt(total_area * 1.3) * 1.5
+    let log_l = unwrap.f64_log2(unwrap.f64_max(raw_limit, 1.0e-9))
+    let limit = unwrap.f64_exp2(std.f64.round(log_l * 2.0) / 2.0)
+
+    // Build keys and cut/flatten charts for unique parts in parallel via `SimPool.par_chunks_mut`.
+    let keys = Vec.with_capacity<str>(np)
+    for i in 0u64..np {
+        keys.push(unwrap_part_key(model.parts[i], limit, heavy(i)))
+    }
+    let chart_slots = Vec.with_capacity<Vec<unwrap.Chart>>(np)
+    for _i in 0u64..np { chart_slots.push(Vec.new<unwrap.Chart>()) }
+
+    // Pre-populate cached hits on the main thread, then compute misses in parallel via SimPool!
+    let need_build = Vec.filled<bool>(np, false)
+    for i in 0u64..np {
+        if twin[i] != i || model.parts[i].solid.is_empty() { continue }
+        if cache.charts.get_view(keys[i]) is .Some(cached) {
+            let cp = Vec.with_capacity<unwrap.Chart>(cached.len())
+            for ci in 0u64..cached.len() { cp.push(cached[ci].clone_chart()) }
+            chart_slots[i] = move cp
+        } else {
+            need_build[i] = true
+        }
+    }
+
+    std.sync.SimPool.par_chunks_mut<Vec<unwrap.Chart>>(mut chart_slots.slice_mut(0u64, np), 1u64, |i: u64, mut slot: [Vec<unwrap.Chart>]| {
+        if !need_build[i] { return }
+        let shape = model.parts[i].solid.to_unwrap_shape()
+        let w = heavy(i)
+        let list = unwrap.charts(shape, |_surf: u32| -> bool { true }, limit / w)
+        for ci in 0u64..list.len() {
+            list[ci].settle(w)
+        }
+        slot[0u64] = move list
+    })
+
+    for i in 0u64..np {
+        if need_build[i] {
+            let cp = Vec.with_capacity<unwrap.Chart>(chart_slots[i].len())
+            for ci in 0u64..chart_slots[i].len() { cp.push(chart_slots[i][ci].clone_chart()) }
+            cache.charts.insert(keys[i].clone(), move cp)
+        }
+    }
+
+    // Collect pieces and pack into `[0, 1024]^2` atlas via `unwrap.pack`.
+    let owner_p = Vec.new<u64>()
+    let owner_c = Vec.new<u64>()
+    let pieces = Vec.new<unwrap.Piece>()
+    for i in 0u64..np {
+        for ci in 0u64..chart_slots[i].len() {
+            owner_p.push(i)
+            owner_c.push(ci)
+            pieces.push(unwrap.Piece.of(chart_slots[i][ci]))
+        }
+    }
+    if pieces.len() > 60_000u64 {
+        fail Fault.new("too_many_charts", "The surface falls into ${pieces.len()} pieces, too many for one texture.")
+            .with_fix("Use smoother shapes with fewer loose triangles.")
+    }
+    let .Some((density, places)) = unwrap.pack(pieces.view_of(), atlas) else {
+        fail Fault.new("too_many_charts", "Could not pack ${pieces.len()} charts into the UV atlas.")
+    }
+
+    let uvs = Vec.with_capacity<Vec<[[f32; 2]; 3]>>(np)
+    for i in 0u64..np {
+        if chart_slots[i].is_empty() {
+            uvs.push(Vec.new<[[f32; 2]; 3]>())
+        } else {
+            uvs.push(Vec.filled<[[f32; 2]; 3]>(model.parts[i].solid.triangles.len(), [[0.0f32, 0.0f32]; 3]))
+        }
+    }
+    let grid_f = unwrap.GRID.to_f64()
+    for oi in 0u64..owner_p.len() {
+        let pi = owner_p[oi]
+        let ci = owner_c[oi]
+        let pl = places[oi]
+        let ch = chart_slots[pi][ci]
+        for ti in 0u64..ch.triangles.len() {
+            let t = ch.triangles[ti].to_u64()
+            let uvt = ch.uv[ti]
+            let out_t: [[f32; 2]; 3] = [[0.0f32, 0.0f32]; 3]
+            for k in 0u64..3u64 {
+                let q = pl.apply(uvt[k]) / grid_f
+                out_t[k] = [q.x.to_f32(), (1.0 - q.y).to_f32()]
+            }
+            uvs[pi][t] = out_t
+        }
+    }
+    // Share UVs with twin parts.
+    for i in 0u64..np {
+        let tw = twin[i]
+        if tw != i {
+            let cp = Vec.with_capacity<[[f32; 2]; 3]>(uvs[tw].len())
+            for k in 0u64..uvs[tw].len() { cp.push(uvs[tw][k]) }
+            uvs[i] = move cp
+        }
+    }
+
+    let area = 0.0
+    for i in 0u64..pieces.len() { area += pieces[i].area }
+    let filled = area * density * density / (grid_f * grid_f)
+    UvLayout {
+        uvs: move uvs
+        twin: move twin
+        charts: move chart_slots
+        density: density / grid_f
+        filled
+        area
+        chart_count: owner_p.len()
+    }
+}

@@ -1,0 +1,84 @@
+/// World plugin spine bridging `pe_plugin` (`SimRegistry`, `PluginStateStore`, `WaterField`,
+/// `WorldPos`, `shift_world_positions`) into the `world` simulation loop.
+namespace world
+
+/// Flat constant-elevation fallback `WaterField` (used when no ocean/fluid plugin is mounted).
+@derive(Copy, Eq, Show)
+pub struct FlatWaterField {
+    pub level: f32
+    pub density: f32
+    pub drag: f32
+}
+
+pub fn FlatWaterField.new(level: f32) -> FlatWaterField {
+    FlatWaterField { level: level, density: 1.0f32, drag: 2.5f32 }
+}
+
+impl pe_plugin.WaterField for FlatWaterField {
+    fn sample(f: FlatWaterField, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = f.level
+        s.density = f.density
+        s.drag = f.drag
+        .Some(s)
+    }
+}
+
+/// Active plugin host attached to a `world` simulation state.
+pub struct WorldPlugins {
+    pub registry: pe_plugin.SimRegistry
+    pub states: pe_plugin.PluginStateStore
+    pub commands: pe_plugin.CommandRegistry
+    pub schemas: pe_plugin.SchemaRegistry
+}
+
+pub fn WorldPlugins.new() -> WorldPlugins {
+    WorldPlugins {
+        registry: pe_plugin.SimRegistry.new()
+        states: pe_plugin.PluginStateStore.new()
+        commands: pe_plugin.CommandRegistry.new()
+        schemas: pe_plugin.SchemaRegistry.new()
+    }
+}
+
+pub fn WorldPlugins.register_sim(
+    mut p: WorldPlugins,
+    id: str,
+    move deps: Vec<str>,
+    move optional_deps: Vec<str>,
+) -> Result<(), str> {
+    let r = try p.registry.register(id, move deps, move optional_deps)
+    match r {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err("failed to register simulation plugin")
+    }
+}
+
+pub fn WorldPlugins.execution_order(p: WorldPlugins) -> Vec<str> {
+    p.registry.order()
+}
+
+pub fn WorldPlugins.snapshot_json(p: WorldPlugins) -> str {
+    p.states.to_base64_json()
+}
+
+pub fn WorldPlugins.restore_json(mut p: WorldPlugins, json: str) -> Result<(), str> {
+    let incoming = try pe_plugin.PluginStateStore.from_base64_json(json)
+    match incoming {
+        .Err(_) => return .Err("invalid plugin state JSON")
+        .Ok(store) => {
+            let r = try p.states.restore_atomic(store)
+            match r {
+                .Ok(_) => .Ok(())
+                .Err(_) => .Err("failed atomic plugin state restore")
+            }
+        }
+    }
+}
+
+/// Shifts a slice of `@world_coord` transforms atomically on `level.rebased`.
+pub fn rebase_world_transforms(mut xs: [WorldTransform], delta: std.WorldPos) {
+    for i in 0u64..xs.len() {
+        WorldTransform.shift_frame(mut xs[i], delta)
+    }
+}

@@ -1,0 +1,50 @@
+/// Modeler guide topics, search keywords, and `scene.lint` input JSON schema enrichment.
+/// 1:1 port of `plugins/modeler/src/{guide.md, guide.rs}` across commits:
+/// - `f8c75d449`: brick aging & mortar colour guidance
+/// - `7c0f22199`: `model lint` topic, fault search keywords, `scene.lint` schema
+/// - `b79448f7d`: `dark`, `texture`, `collider`, `coarse` kinds & schema description
+/// - `231d4d729`: `allow` example `[["nozzle", "hearth"], ["rope*", "*"]]`
+namespace pe_modeler
+
+pub const GUIDE_BRICK_NOTE: str = "Old brick needs no layer. `material(\"hearth\", \"brick\", { mortar: \"#6b6258\", wear: 0.7, dirt: 0.7 })`: above 0.2, `wear` rounds the bricks, breaks pieces off and washes out the joints, and `dirt` darkens the joints and leaves clouds of smoke on the wall. `mortar` is the colour of the joints, for this preset only. Soot around a fire is a layer that follows a part: `{ name: \"soot\", color: \"#120f0d\", roughness: 1, amount: 0.95, uneven: 0.8, on: { near: { part: \"fire\", width: 0.45 } } }`."
+
+pub const GUIDE_LINT_TOPIC: str = "## lint\n\n`scene.lint` finds what a picture of a scene hides. It measures the surfaces that the game draws, of models from recipes, imported ones and primitives alike. `scene.audit` looks at the colliders instead, so a scene wants both.\n\n- `moving`: something goes into another thing while the game runs, with how deep, where, and from which tick to which.\n- `inside`: a body that is not fixed stands in something at rest.\n- `floats`: a thing hangs less than half a metre above what is under it and touches nothing. Higher up it counts as hung there.\n- `buried`: most of it is under the ground.\n- `flicker`: two surfaces lie in one plane, look the same way, and somebody on the floor could see them.\n- `hidden`: a thing lies in another as a whole.\n- `dark`: a lamp stands inside something, its light ends within 5 cm, or nothing is near enough to be lit.\n- `texture`: a picture without coordinates, or pulled to more than eight times its length over a fifth of the surface.\n\nTwo more only answer when you name them in `kinds`, since much of what they say is meant. `collider` tells how far each collider stands out of what is drawn, so that a player bumps into nothing, or falls short of it, so that they walk into the thing. `coarse` names models with less than an eighth of the texels per metre of the solid things beside them.\n\nAt rest it needs nothing but the scene. For what moves, start a run, step it through what you want to see (open the door, work the bellows), and pass `run` with `ticks: [from, to, step]`. `near: 5` then also tells where something passes another thing with less than 5 mm between them.\n\nTwo fixed things that stand in each other are only counted, since walls, posts and rocks are built that way and no measurement tells a band across a door from a gate in its frame. Look at them once with `kinds: [\"built\"], pictures: true`. Parts of one placement, and things that a joint holds together, are never told against each other: the checks of `model.build` do that. Name other pairs that are meant in `allow`.\n\nWork with a baseline in a scene that has old faults: `save: \"monday\"` keeps what is there, `against: \"monday\"` tells only what is new or got more than a millimetre and a tenth deeper, and what is solved. A thing that was renamed is found again if the same asset stands within 5 cm.\n\nIt leaves out models past three million triangles in sum and pairs whose surfaces are too tangled to follow, such as two dense trees in one place, and says which (`left`, `givenUp`). A character with bones is measured in the pose it was modeled in, and a thing that changes its size during a run is not measured there."
+
+/// Lookup a named modeler guide topic (`guide.rs::topics`).
+pub fn guide_topic(topic: str) -> Option<str> {
+    if topic == "model lint" { return .Some(GUIDE_LINT_TOPIC) }
+    if topic == "model materials" { return .Some(GUIDE_BRICK_NOTE) }
+    .None
+}
+
+priv fn words_has_any(words: [str], list: [str]) -> bool {
+    for i in 0u64..words.len() {
+        for j in 0u64..list.len() {
+            if words[i] == list[j] { return true }
+        }
+    }
+    false
+}
+
+/// Match guide search queries to modeler commands & topics (`guide.rs::search_words`).
+pub fn guide_search_words(phrase: str, words: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let faults: [str; 11] = [
+        "lint", "clipping", "clips", "interpenetrate", "interpenetration",
+        "penetration", "z-fighting", "zfighting", "flicker", "flickers", "floating",
+    ]
+    let subjects: [str; 8] = ["scene", "model", "models", "props", "prop", "level", "mesh", "meshes"]
+    if words_has_any(words, faults) && (words_has_any(words, subjects) || phrase.contains("each other")) {
+        out.push("scene.lint")
+        out.push("scene.audit")
+        out.push("model.inspect")
+        out.push("model lint")
+    }
+    out
+}
+
+/// Canonical `scene.lint` input JSON schema matching `guide.rs::schema("scene.lint", ...)`
+/// through `b79448f7d` and `231d4d729` (all 12 `LintKind` enum values and exact descriptions).
+pub fn scene_lint_input_schema_json() -> str {
+    "{\"type\":\"object\",\"properties\":{\"revision\":{\"type\":\"string\"},\"level\":{\"type\":\"string\"},\"run\":{\"type\":\"string\",\"description\":\"A run to look at instead of the scene at rest. It needs its own steps first: run.start, run.step.\"},\"ticks\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"description\":\"[from, to] or [from, to, step] of the run. Without it 60 moments spread over all of it.\"},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"moving\",\"inside\",\"floats\",\"buried\",\"flicker\",\"hidden\",\"dark\",\"texture\",\"near\",\"built\",\"collider\",\"coarse\"]},\"description\":\"Only these. built lists fixed things that stand in each other, which is otherwise only counted. collider and coarse look only when named.\"},\"allow\":{\"type\":\"array\",\"description\":\"Pairs that are meant to be in each other: [[\\\"nozzle\\\", \\\"hearth\\\"], [\\\"rope*\\\", \\\"*\\\"]], by entity, placement or asset.\"},\"near\":{\"type\":\"number\",\"description\":\"Also tell where something that moves passes something else with a smaller gap than this, in millimetres.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Findings in the answer, 20 without it.\"},\"save\":{\"type\":\"string\",\"description\":\"Keep the findings under this name.\"},\"against\":{\"type\":\"string\",\"description\":\"Tell only what is new or worse than under this name, and count what is solved.\"},\"pictures\":{\"description\":\"true, or how many: a sheet with the worst pairs, the place marked.\"}}}"
+}

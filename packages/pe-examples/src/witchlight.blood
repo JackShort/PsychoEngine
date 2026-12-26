@@ -1,0 +1,437 @@
+/// Pure-Venom `@deterministic` port of `examples/programs/witchlight.game.psy` + `examples/witchlight/game.json`.
+///
+/// 3rd-person atmospheric exploration & shrine-kindling adventure using shared `walk_step`
+/// locomotion, two-level progression (`wood` -> `summit` carry transition), 48-tick spell
+/// channeling, weather shifts, animation clip selection, victory celebration, and abyss hazard.
+namespace pe_examples
+
+pub const WITCHLIGHT_STATE_SCHEMA: str = "witchlight.state.v1:level,entered,stage,channel,celebrate,z,active,pos,motion,weather"
+
+@derive(Copy, Eq, Show)
+pub struct WitchlightInput {
+    pub move_x: f64
+    pub move_y: f64
+    pub look_x: f64
+    pub look_y: f64
+    pub cast: bool
+    pub run: bool
+}
+
+@deterministic
+pub fn WitchlightInput.default() -> WitchlightInput {
+    WitchlightInput { move_x: 0.0, move_y: 0.0, look_x: 0.0, look_y: 0.0, cast: false, run: false }
+}
+
+/// Canonical persistent simulation state for `WitchlightGame`.
+pub struct WitchlightState {
+    pub level_id: str
+    pub level_entered: u32
+    pub stage: i32
+    pub channel: i32
+    pub celebrate: i32
+    pub z: f64
+    pub active: str
+    pub player_pos: Vec3
+    pub aura_visible: bool
+    pub sun_strength: f64
+    pub fog: f64
+    pub wind: f64
+    pub clouds: f64
+    pub motion: WalkMotion
+    pub camera: CameraOut
+    pub input: WitchlightInput
+    pub use_route_input: bool
+}
+
+pub fn WitchlightState.default() -> WitchlightState {
+    WitchlightState {
+        level_id: "wood"
+        level_entered: 0u32
+        stage: 0i32
+        channel: 0i32
+        celebrate: 0i32
+        z: 9.0
+        active: "idle"
+        player_pos: Vec3.new(0.0f32, 0.86f32, 9.0f32)
+        aura_visible: false
+        sun_strength: 4.43
+        fog: 0.69
+        wind: 0.57
+        clouds: 0.24
+        motion: WalkMotion.default()
+        camera: CameraOut.default()
+        input: WitchlightInput.default()
+        use_route_input: false
+    }
+}
+
+pub fn WitchlightState.clone_wl(s: WitchlightState) -> WitchlightState {
+    WitchlightState {
+        level_id: s.level_id.clone()
+        level_entered: s.level_entered
+        stage: s.stage
+        channel: s.channel
+        celebrate: s.celebrate
+        z: s.z
+        active: s.active.clone()
+        player_pos: s.player_pos
+        aura_visible: s.aura_visible
+        sun_strength: s.sun_strength
+        fog: s.fog
+        wind: s.wind
+        clouds: s.clouds
+        motion: s.motion.clone_wm()
+        camera: s.camera
+        input: s.input
+        use_route_input: s.use_route_input
+    }
+}
+
+/// Pure-Venom `world.GameplayModule` implementing `Witchlight`.
+pub struct WitchlightGame {
+    pub state: WitchlightState
+    pub revision: u32
+    pub layout_schema: str
+}
+
+pub fn WitchlightGame.new() -> WitchlightGame {
+    WitchlightGame {
+        state: WitchlightState.default()
+        revision: 1u32
+        layout_schema: WITCHLIGHT_STATE_SCHEMA
+    }
+}
+
+pub fn WitchlightGame.with_revision(rev: u32, schema: str) -> WitchlightGame {
+    WitchlightGame {
+        state: WitchlightState.default()
+        revision: rev
+        layout_schema: schema.clone()
+    }
+}
+
+impl world.GameplayModule for WitchlightGame {
+    fn abi_tag(m: WitchlightGame) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new(
+            "witchlight.game.venom",
+            m.layout_schema,
+            world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+        )
+    }
+
+    fn module_id(_m: WitchlightGame) -> str { "witchlight.game.venom" }
+
+    fn clone_module(m: WitchlightGame) -> WitchlightGame {
+        WitchlightGame {
+            state: m.state.clone_wl()
+            revision: m.revision
+            layout_schema: m.layout_schema.clone()
+        }
+    }
+
+    fn snapshot_state_json(m: WitchlightGame) -> str {
+        let s = m.state
+        let jb = world.JsonBuf.with_capacity(640u64)
+        jb.push_raw("{\"level\":")
+        jb.push_str(s.level_id)
+        jb.push_raw(",\"entered\":")
+        jb.push_u64(s.level_entered.to_u64())
+        jb.push_raw(",\"stage\":")
+        jb.push_i64(s.stage.to_i64())
+        jb.push_raw(",\"channel\":")
+        jb.push_i64(s.channel.to_i64())
+        jb.push_raw(",\"celebrate\":")
+        jb.push_i64(s.celebrate.to_i64())
+        jb.push_raw(",\"z\":")
+        jb.push_f64(s.z)
+        jb.push_raw(",\"active\":")
+        jb.push_str(s.active)
+        jb.push_raw(",\"pos\":")
+        push_vec3_json(mut jb, s.player_pos)
+        jb.push_raw(",\"aura\":")
+        jb.push_bool(s.aura_visible)
+        jb.push_raw(",\"sun\":")
+        jb.push_f64(s.sun_strength)
+        jb.push_raw(",\"fog\":")
+        jb.push_f64(s.fog)
+        jb.push_raw(",\"wind\":")
+        jb.push_f64(s.wind)
+        jb.push_raw(",\"clouds\":")
+        jb.push_f64(s.clouds)
+        jb.push_raw(",\"motion\":")
+        s.motion.append_json(mut jb)
+        jb.push_raw(",\"camera\":")
+        push_camera_json(mut jb, s.camera)
+        jb.push_raw(",\"in\":{\"mx\":")
+        jb.push_f64(s.input.move_x)
+        jb.push_raw(",\"my\":")
+        jb.push_f64(s.input.move_y)
+        jb.push_raw(",\"lx\":")
+        jb.push_f64(s.input.look_x)
+        jb.push_raw(",\"ly\":")
+        jb.push_f64(s.input.look_y)
+        jb.push_raw(",\"cast\":")
+        jb.push_bool(s.input.cast)
+        jb.push_raw(",\"run\":")
+        jb.push_bool(s.input.run)
+        jb.push_raw(",\"route\":")
+        jb.push_bool(s.use_route_input)
+        jb.push_raw("}}")
+        jb.into_str()
+    }
+
+    fn restore_state_json(mut m: WitchlightGame, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid WitchlightState JSON" })
+        }
+        let next = WitchlightState.default()
+        next.level_id = j_str(v, "level", "wood")
+        next.level_entered = j_u32(v, "entered", 0u32)
+        next.stage = j_i64(v, "stage", 0i64).to_i32()
+        next.channel = j_i64(v, "channel", 0i64).to_i32()
+        next.celebrate = j_i64(v, "celebrate", 0i64).to_i32()
+        next.z = j_f64(v, "z", 9.0)
+        next.active = j_str(v, "active", "idle")
+        next.player_pos = j_vec3(v, "pos", Vec3.new(0.0f32, 0.86f32, 9.0f32))
+        next.aura_visible = j_bool(v, "aura", false)
+        next.sun_strength = j_f64(v, "sun", 4.43)
+        next.fog = j_f64(v, "fog", 0.69)
+        next.wind = j_f64(v, "wind", 0.57)
+        next.clouds = j_f64(v, "clouds", 0.24)
+        if v.get_view("motion") is .Some(mv) {
+            next.motion = WalkMotion.from_json(mv)
+        }
+        if v.get_view("in") is .Some(iv) {
+            next.input.move_x = j_f64(iv, "mx", 0.0)
+            next.input.move_y = j_f64(iv, "my", 0.0)
+            next.input.look_x = j_f64(iv, "lx", 0.0)
+            next.input.look_y = j_f64(iv, "ly", 0.0)
+            next.input.cast = j_bool(iv, "cast", false)
+            next.input.run = j_bool(iv, "run", false)
+            next.use_route_input = j_bool(iv, "route", false)
+        }
+        m.state = move next
+        .Ok(())
+    }
+
+    fn on_world_timer(mut m: WitchlightGame, mut ctx: world.HookCtx, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(2u64)?
+        if is_route_input_timer(timer.key) {
+            let v = std.json.Value.parse(timer.data_json) catch {
+                std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid witchlight input JSON" })
+            }
+            m.state.use_route_input = true
+            m.state.input.move_x = j_f64(v, "moveX", 0.0)
+            m.state.input.move_y = j_f64(v, "moveY", 0.0)
+            m.state.input.look_x = j_f64(v, "lookX", 0.0)
+            m.state.input.look_y = j_f64(v, "lookY", 0.0)
+            m.state.input.cast = j_bool(v, "cast", false)
+            m.state.input.run = j_bool(v, "run", false)
+        }
+        .Ok(())
+    }
+
+    fn on_world_message(mut _m: WitchlightGame, mut ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(1u64)
+    }
+
+    /// 1:1 pure-Venom port of `examples/programs/witchlight.game.psy::step`.
+    fn step(mut m: WitchlightGame, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(12u64)?
+        let tick = ctx.view.tick
+        let dt = ctx.view.dt
+        let summit = m.state.level_id == "summit"
+        let p = m.state.player_pos
+
+        let move_x: f64 = if m.state.use_route_input { m.state.input.move_x } else { ctx.view.controls.move_x.to_f64() }
+        let move_y: f64 = if m.state.use_route_input { m.state.input.move_y } else { ctx.view.controls.move_y.to_f64() }
+        let look_x: f64 = if m.state.use_route_input { m.state.input.look_x } else { 0.0 }
+        let look_y: f64 = if m.state.use_route_input { m.state.input.look_y } else { 0.0 }
+        let cast_in: bool = if m.state.use_route_input { m.state.input.cast } else { ctx.view.controls.record }
+        let run_in: bool = if m.state.use_route_input { m.state.input.run } else { false }
+
+        let target = if summit {
+            Vec3.new(0.0f32, 2.84f32, -5.4f32)
+        } else if m.state.stage == 0i32 {
+            Vec3.new(1.22f32, 2.84f32, 3.0f32)
+        } else {
+            Vec3.new(0.0f32, 2.9f32, -11.0f32)
+        }
+
+        // Planar distance using Venom v4 `.xz` swizzles
+        let delta_xz: Vec2 = target.xz - p.xz
+        let distance = delta_xz.length().to_f64()
+        let near = distance < (if m.state.stage == 1i32 { 2.65 } else { 2.48 })
+        let charging = near && cast_in && m.state.stage != 1i32 && m.state.celebrate == 0i32
+        m.state.channel = if charging { m.state.channel + 1i32 } else { 0i32 }
+
+        let transitioning = false
+        if m.state.channel == 48i32 {
+            ctx.event("kindled", "{\"place\":\"${m.state.level_id}\"}")
+            ctx.sound("player", "wake", 1.0f32, 0.7f32)
+            m.state.channel = 0i32
+            if !summit {
+                m.state.stage = 1i32
+                m.state.sun_strength = 5.22
+                m.state.clouds = 0.12
+                m.state.wind = 1.2
+            } else {
+                m.state.stage = 3i32
+                m.state.celebrate = 1i32
+                m.state.sun_strength = 6.3
+                m.state.fog = 0.4
+                m.state.wind = 1.34
+            }
+        }
+
+        if m.state.stage == 1i32 && near && !summit && target.z == -11.0f32 {
+            m.state.stage = 2i32
+            m.state.level_id = "summit"
+            m.state.level_entered = tick
+            m.state.player_pos = Vec3.new(0.0f32, 0.86f32, 5.0f32)
+            m.state.motion.vx = 0.0
+            m.state.motion.vy = 0.0
+            m.state.motion.vz = 0.0
+            m.state.motion.has_last = false
+            transitioning = true
+            ctx.sound("player", "wake", 1.0f32, 0.7f32)
+            ctx.event("level.loaded", "{\"to\":\"summit\"}")
+            ctx.change_actor_translation("player", [0.0f32, 0.86f32, 5.0f32])
+            ctx.change_actor_translation("witch", [0.0f32, 0.0f32, 5.0f32])
+            ctx.change_actor_translation("aura", [0.0f32, 1.26f32, 5.0f32])
+        }
+
+        let opts = WalkOptions {
+            height: 0.86
+            eye_height: 1.62
+            look_speed: 2.25
+            speed: if run_in { 6.27 } else { 3.96 }
+            response: 19.0
+            stride: if run_in { 2.81 } else { 2.06 }
+            sway: 0.014
+            fov: 48.0
+            face_motion: true
+            locked: m.state.celebrate > 0i32 || m.state.channel > 0i32 || transitioning
+            distance: 3.06
+            pivot: 1.41
+            lift: 0.71
+            shoulder: 0.46
+            jump: 0.0
+            has_camera_arm: true
+        }
+        let w = walk_step(
+            mut m.state.motion,
+            m.state.player_pos,
+            true,
+            WalkInput { move_x, move_y, look_x, look_y },
+            tick,
+            dt,
+            opts,
+        )
+        m.state.player_pos = w.next_pos
+
+        let action = if m.state.celebrate > 0i32 {
+            "victory_celebration"
+        } else if m.state.channel > 0i32 {
+            "cast_a_spell"
+        } else {
+            "idle"
+        }
+        m.state.active = action
+        m.state.aura_visible = m.state.stage > 0i32 || m.state.channel > 5i32
+        let aura_pos = w.feet + Vec3.new(0.0f32, 0.64f32, 0.0f32)
+
+        ctx.change_actor_translation("player", vec3_to_arr(m.state.player_pos))
+        ctx.change_actor_translation("witch", vec3_to_arr(w.feet))
+        ctx.change_actor_translation("aura", vec3_to_arr(aura_pos))
+
+        if w.footstep {
+            ctx.sound("player", "foot", if run_in { 1.11f32 } else { 0.94f32 }, 0.45f32)
+        }
+        if m.state.celebrate > 0i32 {
+            m.state.celebrate += 1i32
+            if m.state.celebrate == 115i32 {
+                ctx.finish(true, "Light returns to the tower. Below the clouds, the old road shines.")
+            }
+        }
+        if m.state.player_pos.y < -2.4f32 {
+            ctx.finish(false, "The light sank beneath the mist.")
+        }
+
+        let cam = w.camera
+        if m.state.level_entered == tick {
+            cam.cut = true
+        }
+        m.state.camera = cam
+        m.state.z = m.state.player_pos.z.to_f64()
+
+        let task = if transitioning {
+            "Beyond the clouds"
+        } else if m.state.celebrate > 0i32 {
+            "The beacon burns"
+        } else if m.state.stage == 0i32 {
+            "Find the forest shrine"
+        } else if summit {
+            "Light the beacon"
+        } else {
+            "Cross the mossy arch"
+        }
+        let dist_i = js_round_i64(distance)
+        ctx.set_ui("{\"task\":\"${task}\",\"level\":\"${m.state.level_id}\",\"stage\":${m.state.stage},\"distance\":${dist_i}}")
+        .Ok(())
+    }
+
+    fn on_behavior_spawn(mut _m: WitchlightGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: WitchlightGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: WitchlightGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: WitchlightGame, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: WitchlightGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: WitchlightGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: WitchlightGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+pub fn witchlight_build_arcade(route: str) -> Result<world.Arcade, str> {
+    let cfg = world.PhysicsConfig.default()
+    let phys = world.Physics.new(move cfg)?
+    let sdk = world.SdkStore.new("main")
+
+    sdk.register_actor(make_sdk_actor("player", Vec3.new(0.0f32, 0.86f32, 9.0f32)))
+    sdk.register_actor(make_sdk_actor("witch", Vec3.new(0.0f32, 0.0f32, 9.0f32)))
+    sdk.register_actor(make_sdk_actor("aura", Vec3.new(0.0f32, 1.1f32, 9.0f32)))
+    sdk.register_actor(make_sdk_actor("gate", Vec3.new(0.0f32, -0.26f32, -11.0f32)))
+
+    if route == "spark" {
+        schedule_route_input(mut sdk, 1u32, "{\"moveY\":1}")
+        schedule_route_input(mut sdk, 91u32, "{\"cast\":1}")
+        schedule_route_input(mut sdk, 158u32, "{}")
+    } else if route == "ascent" || route == "soak_300" {
+        schedule_route_input(mut sdk, 1u32, "{\"moveY\":1}")
+        schedule_route_input(mut sdk, 91u32, "{\"cast\":1}")
+        schedule_route_input(mut sdk, 144u32, "{\"moveY\":1,\"run\":1}")
+        schedule_route_input(mut sdk, 326u32, "{\"moveY\":1,\"run\":1,\"cast\":1}")
+        schedule_route_input(mut sdk, 461u32, "{}")
+    }
+
+    let init_state = WitchlightGame.new().snapshot_state_json()
+    .Ok(world.Arcade {
+        physics: move phys
+        terrain: world.Terrain.default()
+        water_y: -1.2f32
+        sdk: move sdk
+        previous: pe_codec.SortedMap.new<world.Presentation>()
+        locals: pe_codec.SortedMap.new<world.Transform>()
+        state_json: init_state
+        ui_json: "null"
+        controls: world.ControlsState.default()
+        params: world.ParamStore.new()
+        plugins: world.WorldPlugins.new()
+        telemetry: world.BudgetTelemetry.default()
+        last_steps_used: 0u64
+    })
+}
+
+pub fn witchlight_new_run(route: str) -> Result<world.Run<WitchlightGame>, str> {
+    let arc = witchlight_build_arcade(route)?
+    let sim = world.SimState.new(move arc, 1u32, 36000u32, 0u8)
+    world.Run.new(move sim, WitchlightGame.new(), "witchlight:${route}")
+}

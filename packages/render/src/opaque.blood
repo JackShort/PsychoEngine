@@ -1,0 +1,307 @@
+/// Reverse-Z depth prepass & forward opaque PBR pipeline descriptors, front-to-back draw
+/// sorting/batching, and pass encoding targeting `pe-gpu-abi`.
+namespace pe_render
+
+/// Single opaque mesh draw submission sorted front-to-back for Reverse-Z Early-Z efficiency.
+@derive(Copy, Eq, Show)
+pub struct OpaqueDrawItem {
+    pub mesh_id: u32
+    pub material_id: u32
+    pub vertex_buf_id: u32
+    pub index_buf_id: u32
+    pub index_count: u32
+    pub instance_count: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub distance_sq: f32
+}
+
+/// Draw list that sorts opaque items front-to-back (and batches ties by `material_id`, `mesh_id`).
+pub struct OpaqueDrawList {
+    pub items: Vec<OpaqueDrawItem>
+}
+
+pub fn OpaqueDrawList.new() -> OpaqueDrawList {
+    OpaqueDrawList { items: Vec.with_capacity<OpaqueDrawItem>(64u64) }
+}
+
+pub fn OpaqueDrawList.clear(mut list: OpaqueDrawList) {
+    list.items.clear()
+}
+
+pub fn OpaqueDrawList.push(mut list: OpaqueDrawList, item: OpaqueDrawItem) {
+    list.items.push(item)
+}
+
+pub fn OpaqueDrawList.len(list: OpaqueDrawList) -> u64 {
+    list.items.len()
+}
+
+priv fn draw_item_before(a: OpaqueDrawItem, b: OpaqueDrawItem) -> bool {
+    if a.distance_sq < b.distance_sq { return true }
+    if a.distance_sq > b.distance_sq { return false }
+    if a.material_id < b.material_id { return true }
+    if a.material_id > b.material_id { return false }
+    a.mesh_id < b.mesh_id
+}
+
+/// Deterministic in-place insertion sort (stable, zero extra allocations, fast for draw batches).
+pub fn OpaqueDrawList.sort_front_to_back(mut list: OpaqueDrawList) {
+    let n = list.items.len()
+    let i = 1u64
+    while i < n {
+        let key = list.items[i]
+        let j = i
+        while j > 0u64 && draw_item_before(key, list.items[j - 1u64]) {
+            list.items[j] = list.items[j - 1u64]
+            j -= 1u64
+        }
+        list.items[j] = key
+        i += 1u64
+    }
+}
+
+/// Counts contiguous material batches after sorting.
+pub fn OpaqueDrawList.material_batches(list: OpaqueDrawList) -> u32 {
+    let n = list.items.len()
+    if n == 0u64 { return 0u32 }
+    let batches = 1u32
+    let last_mat = list.items[0u64].material_id
+    for i in 1u64..n {
+        if list.items[i].material_id != last_mat {
+            batches += 1u32
+            last_mat = list.items[i].material_id
+        }
+    }
+    batches
+}
+
+/// Core opaque & post-process pipelines owned by the vertical-slice renderer.
+pub struct OpaquePipelines {
+    pub frame_buf: pe_gpu_abi.Buffer
+    pub default_vbuf: pe_gpu_abi.Buffer
+    pub default_ibuf: pe_gpu_abi.Buffer
+    pub frame_bgl: pe_gpu_abi.BindGroupLayout
+    pub frame_pipe_layout: pe_gpu_abi.PipelineLayout
+    pub frame_bg: pe_gpu_abi.BindGroup
+    pub prepass_pipe: pe_gpu_abi.RenderPipeline
+    pub opaque_pipe: pe_gpu_abi.RenderPipeline
+    pub tonemap_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn OpaquePipelines.create(mut device: pe_gpu_abi.GpuDevice) -> OpaquePipelines fails { pe_gpu_abi.AbiError } {
+    let frame_buf = device.create_buffer("pe_frame_uniforms", gpu.BufferDesc {
+        size: std.Pod.pod_size<FrameUniforms>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+
+    // Minimal default unit-triangle vertex + index buffers (so headless vertical slice renders cleanly)
+    let default_vbuf = device.create_buffer("pe_default_verts", gpu.BufferDesc {
+        size: 192u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_COPY_DST)
+    })?
+    let default_ibuf = device.create_buffer("pe_default_indices", gpu.BufferDesc {
+        size: 72u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST)
+    })?
+
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32
+            visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE
+            kind: pe_gpu_abi.RES_BUFFER
+            aux: 0u32
+        },
+    ]
+    let frame_bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [frame_bgl]
+    let frame_pipe_layout = device.create_pipeline_layout(bgls)?
+
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32
+            res_kind: pe_gpu_abi.RES_BUFFER
+            res_id: frame_buf.id
+            offset: 0u32
+            size: std.Pod.pod_size<FrameUniforms>().to_u32()
+        },
+    ]
+    let frame_bg = device.create_bind_group(frame_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+
+    let prepass_wgsl = link_shader(DEPTH_PREPASS_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let opaque_wgsl = link_shader(OPAQUE_PBR_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let tonemap_wgsl = link_shader(POST_TONEMAP_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+
+    let prepass_mod = device.create_shader_module("pe_depth_prepass", prepass_wgsl)?
+    let opaque_mod = device.create_shader_module("pe_opaque_pbr", opaque_wgsl)?
+    let tonemap_mod = device.create_shader_module("pe_post_tonemap", tonemap_wgsl)?
+
+    // Reverse-Z Depth Prepass (depth_write = true, depth_compare = GreaterEqual, near=1, far=0)
+    let prepass_pipe = device.create_render_pipeline(
+        frame_pipe_layout.id,
+        prepass_mod,
+        "vs_prepass",
+        "fs_prepass",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 24u32
+            cull: .Back
+            depth_write: true
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        },
+        true,
+    )?
+
+    // Forward Opaque PBR Pass (Equal/GreaterEqual against Reverse-Z prepass, writes HDR Rgba16Float)
+    let opaque_pipe = device.create_render_pipeline(
+        frame_pipe_layout.id,
+        opaque_mod,
+        "vs_opaque",
+        "fs_opaque",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 24u32
+            cull: .Back
+            depth_write: false
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        },
+        true,
+    )?
+
+    // Fullscreen Post-Process / Tonemap Present Pass (writes swapchain / display target)
+    let tonemap_pipe = device.create_render_pipeline(
+        frame_pipe_layout.id,
+        tonemap_mod,
+        "fullscreen",
+        "fs_tonemap",
+        gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .None
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: false
+            samples: 1u32
+        },
+        true,
+    )?
+
+    OpaquePipelines {
+        frame_buf
+        default_vbuf
+        default_ibuf
+        frame_bgl
+        frame_pipe_layout
+        frame_bg
+        prepass_pipe
+        opaque_pipe
+        tonemap_pipe
+    }
+}
+
+/// Encodes the Reverse-Z depth prepass (clears depth to `0.0`, writes depth with `GreaterEqual`).
+pub fn encode_depth_prepass(
+    pipes: OpaquePipelines,
+    draws: OpaqueDrawList,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    depth_view_id: u32,
+    width: u32,
+    height: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("pe_depth_prepass", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Clear
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: depth_view_id
+        depth_load: .Clear
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(pipes.prepass_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pipes.frame_bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.set_vertex_buffer(0u32, pipes.default_vbuf, 0u32, 192u32)
+    enc.set_index_buffer(pipes.default_ibuf, .U16, 0u32, 72u32)
+    if draws.items.is_empty() {
+        enc.draw_indexed(3u32, 1u32, 0u32, 0i32, 0u32)
+    } else {
+        for i in 0u64..draws.items.len() {
+            let item = draws.items[i]
+            enc.draw_indexed(item.index_count, item.instance_count, item.first_index, item.base_vertex, 0u32)
+        }
+    }
+    enc.end_render_pass()
+}
+
+/// Encodes the forward opaque PBR pass over the prepass depth buffer.
+pub fn encode_opaque_pass(
+    pipes: OpaquePipelines,
+    draws: OpaqueDrawList,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    depth_view_id: u32,
+    width: u32,
+    height: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("pe_opaque_pbr", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.02f32, g: 0.04f32, b: 0.08f32, a: 1.0f32 }
+        depth_view: depth_view_id
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(pipes.opaque_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pipes.frame_bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.set_vertex_buffer(0u32, pipes.default_vbuf, 0u32, 192u32)
+    enc.set_index_buffer(pipes.default_ibuf, .U16, 0u32, 72u32)
+    if draws.items.is_empty() {
+        enc.draw_indexed(3u32, 1u32, 0u32, 0i32, 0u32)
+    } else {
+        for i in 0u64..draws.items.len() {
+            let item = draws.items[i]
+            enc.draw_indexed(item.index_count, item.instance_count, item.first_index, item.base_vertex, 0u32)
+        }
+    }
+    enc.end_render_pass()
+}
+
+/// Encodes the fullscreen post-process / tonemap pass writing to `target_view_id` (`0` = swapchain).
+pub fn encode_post_present_pass(
+    pipes: OpaquePipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    target_view_id: u32,
+    width: u32,
+    height: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("pe_post_tonemap", pe_gpu_abi.RenderPassDesc {
+        color_view: target_view_id
+        color_load: .Clear
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: 0u32
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(pipes.tonemap_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pipes.frame_bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}

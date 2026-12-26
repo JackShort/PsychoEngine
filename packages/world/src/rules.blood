@@ -1,0 +1,435 @@
+/// Pure-Venom Gameplay & Authoring Scripting Contract (`world.rules`, `caps: []`, zero FFI).
+///
+/// Designed for BOTH:
+/// 1. Statically compiled `*.game.venom` modules (desktop & freestanding `wasm32` browser builds,
+///    zero JSON marshaling on hot paths, compile-time `@deterministic` verification), AND
+/// 2. Baku-style hot-loaded `cdylib` / side-module scripts (`@derive(abi.C)` `ScriptAbiTag` with
+///    `abi_version` + `state_layout_hash`, canonical `snapshot_state_json`/`restore_state_json`,
+///    cooperative `StepBudget` fuel counter ready for Venom's `--fuel` loop-backedge pass, and
+///    atomic `SimState` rollback on any `ScriptError`).
+namespace world
+
+pub const SCRIPT_ABI_VERSION: u32 = 1u32
+pub const SCRIPT_FLAG_DETERMINISTIC: u32 = 1u32
+pub const SCRIPT_FLAG_HOT_RELOADABLE: u32 = 2u32
+pub const DEFAULT_GAMEPLAY_MAX_STEPS: u64 = 100000000u64
+
+/// C-ABI compatibility tag exported by every statically linked or hot-loaded Venom gameplay module.
+@repr(C)
+@derive(abi.C, Copy, Eq, Show)
+pub struct ScriptAbiTag {
+    pub abi_version: u32
+    pub flags: u32
+    pub state_layout_hash: u64
+    pub module_hash: u64
+}
+
+@deterministic
+pub fn ScriptAbiTag.new(module_id: str, state_schema: str, flags: u32) -> ScriptAbiTag {
+    let sb: [u8] = state_schema
+    let mb: [u8] = module_id
+    ScriptAbiTag {
+        abi_version: SCRIPT_ABI_VERSION
+        flags: flags
+        state_layout_hash: digest_prefix_u64(pe_codec.digest(sb))
+        module_hash: digest_prefix_u64(pe_codec.digest(mb))
+    }
+}
+
+@deterministic
+pub fn ScriptAbiTag.compatible_with(old: ScriptAbiTag, incoming: ScriptAbiTag) -> bool {
+    old.abi_version == incoming.abi_version && old.state_layout_hash == incoming.state_layout_hash
+}
+
+/// Deterministic cooperative fuel / step budget counter (hook target for Venom `--fuel`).
+@derive(Copy, Eq, Show)
+pub struct StepBudget {
+    pub limit: u64
+    pub used: u64
+    pub exhausted: bool
+}
+
+@deterministic
+pub fn StepBudget.new(limit: u64) -> StepBudget {
+    StepBudget { limit: limit, used: 0u64, exhausted: false }
+}
+
+@deterministic
+pub fn StepBudget.remaining(b: StepBudget) -> u64 {
+    if b.used >= b.limit { 0u64 } else { b.limit - b.used }
+}
+
+@deterministic
+pub fn StepBudget.consume(mut b: StepBudget, cost: u64) -> Result<(), ScriptError> {
+    let next = b.used + cost
+    if next > b.limit {
+        b.used = b.limit
+        b.exhausted = true
+        return .Err(.BudgetExceeded { used: next, limit: b.limit })
+    }
+    b.used = next
+    .Ok(())
+}
+
+/// Typed scripting failure triggering atomic tick rollback in `SimState.step`.
+pub enum ScriptError {
+    BudgetExceeded { used: u64, limit: u64 }
+    PoolExhausted { pool: str }
+    AbiMismatch { expected_hash: u64, actual_hash: u64 }
+    InvalidState { msg: str }
+    Runtime { msg: str }
+}
+
+pub fn ScriptError.message(e: ScriptError) -> str {
+    match e {
+        .BudgetExceeded { .. } => "script_budget_exceeded"
+        .PoolExhausted { pool } => {
+            let b = std.bytes.Bytes.with_capacity(15u64 + pool.len())
+            b.push_str("pool_exhausted:")
+            b.push_str(pool)
+            b.into_str_lossy()
+        }
+        .AbiMismatch { .. } => "script_abi_mismatch"
+        .InvalidState { msg } => msg.clone()
+        .Runtime { msg } => msg.clone()
+    }
+}
+
+/// Direct read-only view of an active actor exposed to Venom gameplay & behavior hooks.
+pub struct ActorView {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub visible: bool
+    pub generation: u32
+    pub active: bool
+}
+
+pub fn ActorView.clone_view(a: ActorView) -> ActorView {
+    ActorView {
+        id: a.id.clone()
+        translation: a.translation
+        rotation: a.rotation
+        scale: a.scale
+        visible: a.visible
+        generation: a.generation
+        active: a.active
+    }
+}
+
+/// Typed sensor overlap payload delivered to `GameplayModule.on_behavior_trigger`.
+pub struct TriggerHit {
+    pub other_id: str
+    pub phase: ContactPhase
+}
+
+/// Typed timer payload delivered to `on_world_timer` / `on_behavior_timer`.
+pub struct TimerEvent {
+    pub key: str
+    pub data_json: str
+}
+
+/// Typed message payload delivered to `on_world_message` / `on_behavior_message`.
+pub struct MessageEvent {
+    pub sender: ActorRef
+    pub name: str
+    pub data_json: str
+}
+
+/// Typed pool slot pairing a prefab pool name with its next staged generational handle.
+pub struct FreePoolSlot {
+    pub pool: str
+    pub slot: ActorRef
+}
+
+pub fn FreePoolSlot.clone_slot(s: FreePoolSlot) -> FreePoolSlot {
+    FreePoolSlot { pool: s.pool.clone(), slot: s.slot.clone_ref() }
+}
+
+/// Read-only direct typed view of the deterministic simulation world for one hook call.
+pub struct WorldView {
+    pub world_id: str
+    pub tick: u32
+    pub seat: u8
+    pub dt: f64
+    pub seed: u32
+    pub controls: ControlsState
+    pub actors: Vec<ActorView>
+    pub free_pools: Vec<FreePoolSlot>
+}
+
+pub fn WorldView.actor(v: WorldView, id: str) -> Option<ActorView> {
+    for i in 0u64..v.actors.len() {
+        if v.actors[i].id == id {
+            return .Some(v.actors[i].clone_view())
+        }
+    }
+    .None
+}
+
+pub fn WorldView.has_actor(v: WorldView, id: str) -> bool {
+    for i in 0u64..v.actors.len() {
+        if v.actors[i].id == id { return true }
+    }
+    false
+}
+
+pub fn WorldView.actor_count(v: WorldView) -> u64 {
+    v.actors.len()
+}
+
+pub fn WorldView.is_valid(v: WorldView, r: ActorRef) -> bool {
+    if r.world_id != v.world_id { return false }
+    for i in 0u64..v.actors.len() {
+        if v.actors[i].id == r.id && v.actors[i].active && v.actors[i].generation == r.generation {
+            return true
+        }
+    }
+    false
+}
+
+/// Typed SDK intent emitted by Venom gameplay or behavior hooks (zero JSON overhead).
+pub enum ScriptIntent {
+    Spawn { owner: str, pool: str, target: ActorRef, translation: Option<[f32; 3]> }
+    Destroy { owner: str, target: ActorRef }
+    ChangeTranslation { owner: str, target: ActorRef, translation: [f32; 3] }
+    WriteComponent { owner: str, target: ActorRef, key: str, value_json: str }
+    ScheduleTimer { owner_actor: str, owner_binding: str, key: str, delay: u32, interval: u32, data_json: str }
+    CancelTimer { owner_actor: str, owner_binding: str, key: str }
+    SendMessage { from_actor: str, target: Option<ActorRef>, binding: str, name: str, data_json: str }
+    Sound { owner: str, cue: str, pitch: f32, gain: f32 }
+    GameEvent { owner: str, kind: str, detail_json: str }
+    SetUi { ui_json: str }
+    Finish { win: bool, reason: str }
+}
+
+/// Typed per-actor row passed to batched behavior hooks (`on_behavior_batch`).
+pub struct BehaviorRow {
+    pub owner_actor: str
+    pub owner_binding: str
+    pub me: ActorRef
+    pub state_json: str
+    pub params_json: str
+}
+
+/// Mutable hook execution context passed to every pure-Venom gameplay & behavior hook.
+pub struct HookCtx {
+    pub view: WorldView
+    pub owner_actor: str
+    pub owner_binding: str
+    pub me: ActorRef
+    pub budget: StepBudget
+    pub intents: Vec<ScriptIntent>
+    pub made: Vec<ActorRef>
+    pub claimed_slots: Vec<bool>
+}
+
+pub fn HookCtx.new(
+    move view: WorldView,
+    owner_actor: str,
+    owner_binding: str,
+    move me: ActorRef,
+    budget: StepBudget,
+) -> HookCtx {
+    let claimed = Vec.with_capacity<bool>(view.free_pools.len())
+    for _ in 0u64..view.free_pools.len() { claimed.push(false) }
+    HookCtx {
+        view: move view
+        owner_actor: owner_actor.clone()
+        owner_binding: owner_binding.clone()
+        me: move me
+        budget: budget
+        intents: Vec.new<ScriptIntent>()
+        made: Vec.new<ActorRef>()
+        claimed_slots: move claimed
+    }
+}
+
+/// Charges deterministic cooperative fuel (wired for Venom `--fuel` backedge budgeting).
+pub fn HookCtx.charge(mut ctx: HookCtx, cost: u64) -> Result<(), ScriptError> {
+    ctx.budget.consume(cost)
+}
+
+/// Checks whether a generational `ActorRef` is currently alive (or spawned earlier in this hook).
+pub fn HookCtx.valid(ctx: HookCtx, r: ActorRef) -> bool {
+    if ctx.view.is_valid(r) { return true }
+    for i in 0u64..ctx.made.len() {
+        let m = ctx.made[i]
+        if m.world_id == r.world_id && m.id == r.id && m.generation == r.generation {
+            return true
+        }
+    }
+    false
+}
+
+/// Claims the next free pooled prefab slot and emits a typed `Spawn` intent.
+pub fn HookCtx.spawn(mut ctx: HookCtx, pool: str, translation: Option<[f32; 3]>) -> Result<ActorRef, ScriptError> {
+    ctx.charge(4u64)?
+    for i in 0u64..ctx.view.free_pools.len() {
+        if !ctx.claimed_slots[i] && ctx.view.free_pools[i].pool == pool {
+            ctx.claimed_slots[i] = true
+            let slot = ctx.view.free_pools[i].slot.clone_ref()
+            ctx.made.push(slot.clone_ref())
+            ctx.intents.push(.Spawn {
+                owner: ctx.owner_actor.clone()
+                pool: pool.clone()
+                target: slot.clone_ref()
+                translation: translation
+            })
+            return .Ok(move slot)
+        }
+    }
+    .Err(.PoolExhausted { pool: pool.clone() })
+}
+
+pub fn HookCtx.destroy(mut ctx: HookCtx, target: ActorRef) {
+    ctx.intents.push(.Destroy { owner: ctx.owner_actor.clone(), target: target.clone_ref() })
+}
+
+pub fn HookCtx.destroy_self(mut ctx: HookCtx) {
+    let t = ctx.me.clone_ref()
+    ctx.intents.push(.Destroy { owner: ctx.owner_actor.clone(), target: move t })
+}
+
+pub fn HookCtx.change_translation(mut ctx: HookCtx, target: ActorRef, tr: [f32; 3]) {
+    ctx.intents.push(.ChangeTranslation { owner: ctx.owner_actor.clone(), target: target.clone_ref(), translation: tr })
+}
+
+pub fn HookCtx.change_actor_translation(mut ctx: HookCtx, actor_id: str, tr: [f32; 3]) {
+    let t = ActorRef { world_id: ctx.view.world_id.clone(), id: actor_id.clone(), generation: 1u32 }
+    ctx.intents.push(.ChangeTranslation { owner: ctx.owner_actor.clone(), target: move t, translation: tr })
+}
+
+pub fn HookCtx.write_component(mut ctx: HookCtx, owner: str, target: ActorRef, key: str, value_json: str) {
+    ctx.intents.push(.WriteComponent {
+        owner: owner.clone()
+        target: target.clone_ref()
+        key: key.clone()
+        value_json: value_json.clone()
+    })
+}
+
+pub fn HookCtx.schedule(mut ctx: HookCtx, key: str, delay: u32, data_json: str, interval: u32) {
+    ctx.intents.push(.ScheduleTimer {
+        owner_actor: ctx.owner_actor.clone()
+        owner_binding: ctx.owner_binding.clone()
+        key: key.clone()
+        delay: delay
+        interval: interval
+        data_json: data_json.clone()
+    })
+}
+
+pub fn HookCtx.cancel(mut ctx: HookCtx, key: str) {
+    ctx.intents.push(.CancelTimer {
+        owner_actor: ctx.owner_actor.clone()
+        owner_binding: ctx.owner_binding.clone()
+        key: key.clone()
+    })
+}
+
+pub fn HookCtx.send(mut ctx: HookCtx, target: ActorRef, binding: str, name: str, data_json: str) {
+    ctx.intents.push(.SendMessage {
+        from_actor: if ctx.owner_actor.len() == 0u64 { "world" } else { ctx.owner_actor.clone() }
+        target: .Some(target.clone_ref())
+        binding: binding.clone()
+        name: name.clone()
+        data_json: data_json.clone()
+    })
+}
+
+pub fn HookCtx.send_world(mut ctx: HookCtx, from_actor: str, name: str, data_json: str) {
+    ctx.intents.push(.SendMessage {
+        from_actor: from_actor.clone()
+        target: .None
+        binding: ""
+        name: name.clone()
+        data_json: data_json.clone()
+    })
+}
+
+pub fn HookCtx.sound(mut ctx: HookCtx, owner: str, cue: str, pitch: f32, gain: f32) {
+    ctx.intents.push(.Sound { owner: owner.clone(), cue: cue.clone(), pitch: pitch, gain: gain })
+}
+
+pub fn HookCtx.event(mut ctx: HookCtx, kind: str, detail_json: str) {
+    ctx.intents.push(.GameEvent { owner: ctx.owner_actor.clone(), kind: kind.clone(), detail_json: detail_json.clone() })
+}
+
+pub fn HookCtx.set_ui(mut ctx: HookCtx, ui_json: str) {
+    ctx.intents.push(.SetUi { ui_json: ui_json.clone() })
+}
+
+pub fn HookCtx.finish(mut ctx: HookCtx, win: bool, reason: str) {
+    ctx.intents.push(.Finish { win: win, reason: reason.clone() })
+}
+
+/// Core Pure-Venom Gameplay Scripting Trait (`caps: []`, zero FFI, `@deterministic`-ready).
+///
+/// Implemented directly by statically compiled `*.game.venom` modules AND by Baku-style
+/// hot-reloadable `cdylib` adapters.
+pub trait GameplayModule {
+    fn abi_tag(m: Self) -> ScriptAbiTag;
+    fn module_id(m: Self) -> str;
+    fn clone_module(m: Self) -> Self;
+    fn snapshot_state_json(m: Self) -> str;
+    fn restore_state_json(mut m: Self, json: str) -> Result<(), ScriptError>;
+    fn step(mut m: Self, mut ctx: HookCtx) -> Result<(), ScriptError>;
+    fn on_world_timer(mut m: Self, mut ctx: HookCtx, timer: TimerEvent) -> Result<(), ScriptError>;
+    fn on_world_message(mut m: Self, mut ctx: HookCtx, msg: MessageEvent) -> Result<(), ScriptError>;
+    fn on_behavior_spawn(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str) -> Result<(), ScriptError>;
+    fn on_behavior_tick(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str) -> Result<(), ScriptError>;
+    fn on_behavior_trigger(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str, hit: TriggerHit) -> Result<(), ScriptError>;
+    fn on_behavior_batch(mut m: Self, module_name: str, mut ctx: HookCtx, mut rows: [BehaviorRow]) -> Result<(), ScriptError>;
+    fn on_behavior_message(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str, msg: MessageEvent) -> Result<(), ScriptError>;
+    fn on_behavior_timer(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str, timer: TimerEvent) -> Result<(), ScriptError>;
+    fn on_behavior_destroy(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str) -> Result<(), ScriptError>;
+}
+
+/// Baku-style atomic hot-reload transfer between compatible module versions.
+/// Verifies `ScriptAbiTag` compatibility (`abi_version` + `state_layout_hash`) and transfers
+/// canonical `@state` JSON; on error, returns `.Err` leaving the caller's live module untouched.
+pub fn hot_reload_module<M: GameplayModule>(old_mod: M, move new_mod: M) -> Result<M, ScriptError> {
+    let old_tag = old_mod.abi_tag()
+    let new_tag = new_mod.abi_tag()
+    if !ScriptAbiTag.compatible_with(old_tag, new_tag) {
+        return .Err(.AbiMismatch {
+            expected_hash: old_tag.state_layout_hash
+            actual_hash: new_tag.state_layout_hash
+        })
+    }
+    let snap = old_mod.snapshot_state_json()
+    new_mod.restore_state_json(snap)?
+    .Ok(move new_mod)
+}
+
+/// Default no-op `GameplayModule` for pure-physics or headless sandbox runs.
+@derive(Copy, Eq, Show)
+pub struct NoopModule {
+    pub version_tag: u32
+}
+
+pub fn NoopModule.new() -> NoopModule {
+    NoopModule { version_tag: 1u32 }
+}
+
+impl GameplayModule for NoopModule {
+    fn abi_tag(_m: NoopModule) -> ScriptAbiTag {
+        ScriptAbiTag.new("noop", "noop_v1", SCRIPT_FLAG_DETERMINISTIC | SCRIPT_FLAG_HOT_RELOADABLE)
+    }
+    fn module_id(_m: NoopModule) -> str { "noop" }
+    fn clone_module(m: NoopModule) -> NoopModule { m }
+    fn snapshot_state_json(_m: NoopModule) -> str { "{}" }
+    fn restore_state_json(mut _m: NoopModule, _json: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn step(mut _m: NoopModule, mut ctx: HookCtx) -> Result<(), ScriptError> { ctx.charge(1u64) }
+    fn on_world_timer(mut _m: NoopModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: NoopModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: NoopModule, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: NoopModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}

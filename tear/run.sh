@@ -1,44 +1,100 @@
-#!/bin/bash
-# tear/run.sh [--gpu] [TEAR TEST FLAGS...]: build PsychoEngine's release binary (engine)
-# and the Tear host binary (pe-tear) into one target folder, then run `tear test` with the
-# tear CLI built from the exact revision pinned in tear/Cargo.toml.
-#   tear/run.sh                              # every GPU-free model at default count
-#   tear/run.sh --test store-concurrent --runs 200 --time 4m
-#   tear/run.sh --test store-concurrent --plant-bug
-#   tear/run.sh --test store-concurrent --replay tpbt1_...
-set -euo pipefail
-cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:$PATH"
+#!/bin/sh
+# tear/run.sh [FLAGS...]: run Pure-Venom `pe-verify` PBT, exhaustive BFS MBT, concurrent
+# SimPool CAS, fail-first `verify.breaks` mutation gates, and the 19-plugin gauntlet
+# (zero Cargo / zero Rust!).
+#
+# Examples:
+#   ./tear/run.sh                         # full pe-verify suite in --release
+#   ./tear/run.sh --test M-STORE          # filter by substring (-k)
+#   ./tear/run.sh --plant-bug             # run all 8/8 fail-first verify.breaks mutation checks
+#   ./tear/run.sh --list                  # list all pe-verify tests
+set -eu
 
-gpu=0
-args=()
-for a in "$@"; do
-  if [ "$a" = "--gpu" ]; then gpu=1; else args+=("$a"); fi
+ROOT=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+
+if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
+  exec "$ROOT/scripts/with-env" "$0" "$@"
+fi
+
+if [ ! -x "$VENOM_BIN" ]; then
+  echo "tear/run.sh: Venom compiler not found at VENOM_BIN=$VENOM_BIN" >&2
+  exit 1
+fi
+if [ ! -d "$BLOOD_STD_STORE" ]; then
+  echo "tear/run.sh: Venom std-store not found at BLOOD_STD_STORE=$BLOOD_STD_STORE" >&2
+  exit 1
+fi
+
+DB_DIR="${VENOM_DB:-$ROOT/target/venom-db}"
+mkdir -p "$DB_DIR"
+
+plant_bug=0
+list_only=0
+filter=""
+seed=""
+trials=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      sed -n '2,10p' "$0"
+      exit 0
+      ;;
+    --gpu)
+      # Pure-Venom pe-verify models run deterministically without a GPU adapter.
+      ;;
+    --plant-bug)
+      plant_bug=1
+      ;;
+    --list)
+      list_only=1
+      ;;
+    --test|-k)
+      shift
+      filter="${1:-}"
+      ;;
+    --seed)
+      shift
+      seed="${1:-}"
+      ;;
+    --runs|--trials)
+      shift
+      trials="${1:-}"
+      ;;
+    --time)
+      # Accepted for backward compatibility with Tear CLI invocations.
+      shift
+      ;;
+    --replay)
+      shift
+      exec sh -c 'cd "$1" && exec "$VENOM_BIN" test --release --db "$2" packages/pe-verify --replay "$3"' _ "$ROOT" "$DB_DIR" "${1:-}"
+      ;;
+    *)
+      echo "tear/run.sh: unknown option '$1' (try --help)" >&2
+      exit 2
+      ;;
+  esac
+  shift
 done
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-export CARGO_NET_GIT_FETCH_WITH_CLI=true
-
-rev=$(sed -n 's/^tear-host = .*rev = "\([0-9a-f]*\)".*/\1/p' tear/Cargo.toml)
-if [ -z "$rev" ]; then
-  echo "tear/run.sh: failed to parse tear-host rev from tear/Cargo.toml" >&2
-  exit 3
-fi
-tear="$HOME/.cache/tear-cli-${rev:0:7}/bin/tear"
-[ -x "$tear" ] || cargo install --locked --git https://github.com/anomalyco/tear --rev "$rev" --root "$HOME/.cache/tear-cli-${rev:0:7}" tear-cli
-
-./scripts/with-env cargo build --release -q --bin engine
-./scripts/with-env cargo build --release -q --manifest-path tear/Cargo.toml --bin pe-tear
-
-export PE_TEAR_BIN="$CARGO_TARGET_DIR/release/engine"
-export PE_TEAR_GPU="$gpu"
-export TEAR_CALL_TIMEOUT_MS="${TEAR_CALL_TIMEOUT_MS:-20000}"
-
-host="$CARGO_TARGET_DIR/release/pe-tear"
-count=$("$host" --count)
-if [ "$count" -eq 0 ]; then
-  echo "tear/run.sh: pe-tear serves 0 model-based tests (PE_TEAR_GPU=$gpu)" >&2
-  exit 3
+if [ "$plant_bug" -eq 1 ]; then
+  exec python3 -B "$ROOT/scripts/check-faults.py"
 fi
 
-exec "$tear" test --host "$host" --progress ${args[@]+"${args[@]}"}
+set -- test --release --db "$DB_DIR" packages/pe-verify
+if [ "$list_only" -eq 1 ]; then
+  set -- "$@" --list
+fi
+if [ -n "$filter" ]; then
+  set -- "$@" -k "$filter"
+fi
+if [ -n "$seed" ]; then
+  set -- "$@" --seed "$seed"
+fi
+if [ -n "$trials" ]; then
+  set -- "$@" --trials "$trials"
+fi
+
+cd "$ROOT"
+exec "$VENOM_BIN" "$@"

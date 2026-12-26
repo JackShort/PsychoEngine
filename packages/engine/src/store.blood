@@ -1,0 +1,1297 @@
+/// Content-addressed revision, branch, session, staging, receipt, event-log, and atomic
+/// checkpoint/rollback store matching `crates/engine/src/store.rs` and `pieces.rs`.
+///
+/// Core store operations execute deterministically in memory with zero OS I/O; disk persistence
+/// (`save_to_disk` / `load_from_disk` / `sync_workspace`) is cleanly scoped to `needs { std.sys.Fs }`.
+namespace engine
+
+pub const PIECE_CHUNK_BYTES: u64 = 16384u64
+pub const MAX_COMMIT_MSG_BYTES: u64 = 400u64
+
+/// Content-addressed chunked blob store (`pieces.rs` parity) deduplicating large project JSON trees
+/// across revisions by BLAKE3 chunk hash.
+pub struct PieceStore {
+    /// Full tree digest -> ordered chunk digests.
+    pub manifests: pe_codec.SortedMap<Vec<str>>
+    /// Chunk BLAKE3 digest -> raw chunk text.
+    pub chunks: pe_codec.SortedMap<str>
+    /// Full tree digest -> byte length.
+    pub sizes: pe_codec.SortedMap<u64>
+}
+
+pub fn PieceStore.new() -> PieceStore {
+    PieceStore {
+        manifests: pe_codec.SortedMap.new<Vec<str>>()
+        chunks: pe_codec.SortedMap.new<str>()
+        sizes: pe_codec.SortedMap.new<u64>()
+    }
+}
+
+pub fn PieceStore.clone_store(ps: PieceStore) -> PieceStore {
+    let man = pe_codec.SortedMap.with_capacity<Vec<str>>(ps.manifests.len())
+    for i in 0u64..ps.manifests.len() {
+        if ps.manifests.key_at(i) is .Some(k) && ps.manifests.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<str>(v.len())
+            for j in 0u64..v.len() { copy.push(v[j].clone()) }
+            let _ = man.insert(k.to_owned(), move copy)
+        }
+    }
+    let sz = pe_codec.SortedMap.with_capacity<u64>(ps.sizes.len())
+    for i in 0u64..ps.sizes.len() {
+        if ps.sizes.key_at(i) is .Some(k) && ps.sizes.val_at_view(i) is .Some(v) {
+            let _ = sz.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    PieceStore {
+        manifests: move man
+        chunks: ps.chunks.clone_map()
+        sizes: move sz
+    }
+}
+
+/// Splits `tree_json` into deterministic BLAKE3-addressed chunks and stores them idempotently.
+pub fn PieceStore.put(mut ps: PieceStore, tree_json: str) -> str {
+    let b: [u8] = tree_json
+    let full_digest = pe_codec.digest(b)
+    if ps.manifests.contains(full_digest) { return full_digest }
+
+    let chunk_ids = Vec.new<str>()
+    let offset: u64 = 0u64
+    let n = b.len()
+    if n == 0u64 {
+        let empty_d = pe_codec.digest_str("")
+        let _ = ps.chunks.insert(empty_d.clone(), "")
+        chunk_ids.push(empty_d)
+    } else {
+        while offset < n {
+            let end = if offset + PIECE_CHUNK_BYTES < n { offset + PIECE_CHUNK_BYTES } else { n }
+            let part = std.text.from_utf8_lossy(b[offset..end])
+            let cid = pe_codec.digest_str(part)
+            if !ps.chunks.contains(cid) {
+                let _ = ps.chunks.insert(cid.clone(), part)
+            }
+            chunk_ids.push(cid)
+            offset = end
+        }
+    }
+    let _ = ps.manifests.insert(full_digest.clone(), move chunk_ids)
+    let _ = ps.sizes.insert(full_digest.clone(), n)
+    full_digest
+}
+
+/// Reassembles and integrity-verifies a stored tree JSON by its BLAKE3 digest.
+pub fn PieceStore.get(ps: PieceStore, digest: str) -> Result<str, EngineFault> {
+    let .Some(chunk_ids) = ps.manifests.get_view(digest) else {
+        return .Err(EngineFault.new("store_missing", "unknown tree digest '${digest}'"))
+    }
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    for i in 0u64..chunk_ids.len() {
+        let cid = chunk_ids[i]
+        let .Some(part) = ps.chunks.get_view(cid) else {
+            return .Err(EngineFault.new("store_corrupt", "missing tree chunk '${cid}'"))
+        }
+        out.push_str(part)
+    }
+    let text = out.into_str_lossy()
+    if pe_codec.digest_str(text) != digest {
+        return .Err(EngineFault.new("store_corrupt", "tree digest mismatch for '${digest}'"))
+    }
+    .Ok(text)
+}
+
+pub fn PieceStore.unique_chunks(ps: PieceStore) -> u64 { ps.chunks.len() }
+
+// ---------------------------------------------------------------------------
+// Revisions, Branches, Sessions, Stages, Receipts, Events & Undo/Redo
+// ---------------------------------------------------------------------------
+
+pub struct Revision {
+    pub sequence: u64
+    pub id: str
+    pub tree: str
+    pub parent: Option<str>
+    pub merged: Option<str>
+    pub actor: str
+    pub message: str
+    pub created: u64
+}
+
+pub fn Revision.clone_rev(r: Revision) -> Revision {
+    Revision {
+        sequence: r.sequence
+        id: r.id.clone()
+        tree: r.tree.clone()
+        parent: match r.parent { .Some(s) => .Some(s.clone()), .None => .None }
+        merged: match r.merged { .Some(s) => .Some(s.clone()), .None => .None }
+        actor: r.actor.clone()
+        message: r.message.clone()
+        created: r.created
+    }
+}
+
+pub fn Revision.to_json(r: Revision) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"revision\":")
+    jb.push_str(r.id)
+    jb.push_raw(",\"sequence\":")
+    jb.push_u64(r.sequence)
+    jb.push_raw(",\"tree\":")
+    jb.push_str(r.tree)
+    jb.push_raw(",\"parent\":")
+    match r.parent { .Some(p) => jb.push_str(p), .None => jb.push_raw("null") }
+    jb.push_raw(",\"merged\":")
+    match r.merged { .Some(m) => jb.push_str(m), .None => jb.push_raw("null") }
+    jb.push_raw(",\"actor\":")
+    jb.push_str(r.actor)
+    jb.push_raw(",\"message\":")
+    jb.push_str(r.message)
+    jb.push_raw(",\"time\":")
+    jb.push_u64(r.created)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub struct Branch {
+    pub name: str
+    pub head: str
+    pub owner: Option<str>
+    pub undo_stack: Vec<str>
+    pub redo_stack: Vec<str>
+}
+
+pub fn Branch.clone_branch(b: Branch) -> Branch {
+    let u = Vec.with_capacity<str>(b.undo_stack.len())
+    for i in 0u64..b.undo_stack.len() { u.push(b.undo_stack[i].clone()) }
+    let r = Vec.with_capacity<str>(b.redo_stack.len())
+    for i in 0u64..b.redo_stack.len() { r.push(b.redo_stack[i].clone()) }
+    Branch {
+        name: b.name.clone()
+        head: b.head.clone()
+        owner: match b.owner { .Some(s) => .Some(s.clone()), .None => .None }
+        undo_stack: move u
+        redo_stack: move r
+    }
+}
+
+pub struct Session {
+    pub id: str
+    pub actor: str
+    pub branch: str
+    pub grants: pe_plugin.GrantSet
+    pub opened: u64
+    pub active: bool
+}
+
+pub fn Session.clone_session(s: Session) -> Session {
+    Session {
+        id: s.id.clone()
+        actor: s.actor.clone()
+        branch: s.branch.clone()
+        grants: s.grants
+        opened: s.opened
+        active: s.active
+    }
+}
+
+pub fn grant_set_names(g: pe_plugin.GrantSet) -> Vec<str> {
+    let out = Vec.new<str>()
+    if g.has(.Read) { out.push("read") }
+    if g.has(.Stage) { out.push("stage") }
+    if g.has(.Commit) { out.push("commit") }
+    if g.has(.Execute) { out.push("execute") }
+    if g.has(.Acquire) { out.push("acquire") }
+    if g.has(.Native) { out.push("native") }
+    out
+}
+
+pub fn parse_grant_set(names: [str]) -> Result<pe_plugin.GrantSet, EngineFault> {
+    let gs = pe_plugin.GrantSet.empty()
+    for i in 0u64..names.len() {
+        let .Some(g) = pe_plugin.Grant.from_name(names[i]) else {
+            return .Err(EngineFault.new("invalid_request", "unknown grant '${names[i]}'"))
+        }
+        gs = gs.with(g)
+    }
+    .Ok(gs)
+}
+
+pub fn Session.require_grant(s: Session, grant: pe_plugin.Grant) -> Result<(), EngineFault> {
+    if !s.active {
+        return .Err(EngineFault.with_detail(
+            "session_closed",
+            "Session is already closed",
+            "{\"session\":\"${s.id}\"}",
+        ))
+    }
+    if !s.grants.has(grant) {
+        return .Err(EngineFault.with_detail(
+            "capability_denied",
+            "Session does not hold this grant",
+            "{\"capability\":\"${grant.name()}\"}",
+        ))
+    }
+    .Ok(())
+}
+
+pub fn Session.info_json(s: Session, head_rev: str) -> str {
+    let caps = grant_set_names(s.grants)
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"session\":")
+    jb.push_str(s.id)
+    jb.push_raw(",\"branch\":")
+    jb.push_str(s.branch)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(head_rev)
+    jb.push_raw(",\"capabilities\":")
+    jb.push_str_list(caps.view_of())
+    jb.push_raw(",\"actor\":")
+    jb.push_str(s.actor)
+    jb.push_raw(",\"active\":")
+    jb.push_bool(s.active)
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(ENGINE_API.to_u64())
+    jb.push_raw(",\"api\":")
+    jb.push_str(ENGINE_VERSION)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub struct StageRecord {
+    pub id: str
+    pub session: str
+    pub tree: str
+    pub base: str
+    pub merged: Option<str>
+    pub created: u64
+}
+
+pub fn StageRecord.clone_stage(st: StageRecord) -> StageRecord {
+    StageRecord {
+        id: st.id.clone()
+        session: st.session.clone()
+        tree: st.tree.clone()
+        base: st.base.clone()
+        merged: match st.merged { .Some(s) => .Some(s.clone()), .None => .None }
+        created: st.created
+    }
+}
+
+pub struct IdempotencyReceipt {
+    pub input_hash: str
+    pub result_json: str
+    pub created: u64
+}
+
+pub fn IdempotencyReceipt.clone_receipt(r: IdempotencyReceipt) -> IdempotencyReceipt {
+    IdempotencyReceipt {
+        input_hash: r.input_hash.clone()
+        result_json: r.result_json.clone()
+        created: r.created
+    }
+}
+
+pub struct StoreEvent {
+    pub sequence: u64
+    pub kind: str
+    pub actor: str
+    pub data_json: str
+    pub time: u64
+}
+
+pub fn StoreEvent.clone_event(e: StoreEvent) -> StoreEvent {
+    StoreEvent {
+        sequence: e.sequence
+        kind: e.kind.clone()
+        actor: e.actor.clone()
+        data_json: e.data_json.clone()
+        time: e.time
+    }
+}
+
+pub fn StoreEvent.to_json(e: StoreEvent) -> str {
+    let jb = JsonOut.with_capacity(192u64)
+    jb.push_raw("{\"seq\":")
+    jb.push_u64(e.sequence)
+    jb.push_raw(",\"kind\":")
+    jb.push_str(e.kind)
+    jb.push_raw(",\"actor\":")
+    jb.push_str(e.actor)
+    jb.push_raw(",\"data\":")
+    jb.push_raw(e.data_json)
+    jb.push_raw(",\"time\":")
+    jb.push_u64(e.time)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Complete snapshot of `ProjectStore` state for atomic `checkpoint()` / `rollback()`.
+pub struct StoreCheckpoint {
+    pub pieces: PieceStore
+    pub revisions: pe_codec.SortedMap<Revision>
+    pub revision_order: Vec<str>
+    pub branches: pe_codec.SortedMap<Branch>
+    pub sessions: pe_codec.SortedMap<Session>
+    pub stages: pe_codec.SortedMap<StageRecord>
+    pub receipts: pe_codec.SortedMap<IdempotencyReceipt>
+    pub events: Vec<StoreEvent>
+    pub next_seq: u64
+    pub next_token: u64
+    pub clock_tick: u64
+    pub checkout_revision: str
+    pub checkout_files: pe_codec.SortedMap<str>
+}
+
+/// Core content-addressed project revision/branch/session/audit store.
+pub struct ProjectStore {
+    pub root_label: str
+    pub pieces: PieceStore
+    pub revisions: pe_codec.SortedMap<Revision>
+    pub revision_order: Vec<str>
+    pub branches: pe_codec.SortedMap<Branch>
+    pub sessions: pe_codec.SortedMap<Session>
+    pub stages: pe_codec.SortedMap<StageRecord>
+    pub receipts: pe_codec.SortedMap<IdempotencyReceipt>
+    pub events: Vec<StoreEvent>
+    pub next_seq: u64
+    pub next_token: u64
+    pub clock_tick: u64
+    pub checkout_revision: str
+    pub checkout_files: pe_codec.SortedMap<str>
+    pub saved_checkpoint: Option<StoreCheckpoint>
+    pub rollback_count: u64
+}
+
+priv fn clone_rev_map(m: pe_codec.SortedMap<Revision>) -> pe_codec.SortedMap<Revision> {
+    let out = pe_codec.SortedMap.with_capacity<Revision>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_rev())
+        }
+    }
+    out
+}
+
+priv fn clone_branch_map(m: pe_codec.SortedMap<Branch>) -> pe_codec.SortedMap<Branch> {
+    let out = pe_codec.SortedMap.with_capacity<Branch>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_branch())
+        }
+    }
+    out
+}
+
+priv fn clone_session_map(m: pe_codec.SortedMap<Session>) -> pe_codec.SortedMap<Session> {
+    let out = pe_codec.SortedMap.with_capacity<Session>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_session())
+        }
+    }
+    out
+}
+
+priv fn clone_stage_map(m: pe_codec.SortedMap<StageRecord>) -> pe_codec.SortedMap<StageRecord> {
+    let out = pe_codec.SortedMap.with_capacity<StageRecord>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_stage())
+        }
+    }
+    out
+}
+
+priv fn clone_receipt_map(m: pe_codec.SortedMap<IdempotencyReceipt>) -> pe_codec.SortedMap<IdempotencyReceipt> {
+    let out = pe_codec.SortedMap.with_capacity<IdempotencyReceipt>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_receipt())
+        }
+    }
+    out
+}
+
+/// Deep-clones a `ProjectStore` (used when syncing a `SqliteProjectStore` into `EngineService`).
+pub fn ProjectStore.clone_store(st: ProjectStore) -> ProjectStore {
+    let rev_order = Vec.with_capacity<str>(st.revision_order.len())
+    for i in 0u64..st.revision_order.len() { rev_order.push(st.revision_order[i].clone()) }
+    let events = Vec.with_capacity<StoreEvent>(st.events.len())
+    for i in 0u64..st.events.len() { events.push(st.events[i].clone_event()) }
+    ProjectStore {
+        root_label: st.root_label.clone()
+        pieces: st.pieces.clone_store()
+        revisions: clone_rev_map(st.revisions)
+        revision_order: move rev_order
+        branches: clone_branch_map(st.branches)
+        sessions: clone_session_map(st.sessions)
+        stages: clone_stage_map(st.stages)
+        receipts: clone_receipt_map(st.receipts)
+        events: move events
+        next_seq: st.next_seq
+        next_token: st.next_token
+        clock_tick: st.clock_tick
+        checkout_revision: st.checkout_revision.clone()
+        checkout_files: st.checkout_files.clone_map()
+        saved_checkpoint: .None
+        rollback_count: st.rollback_count
+    }
+}
+
+/// Initializes an in-memory `ProjectStore` with root commit on `main`.
+pub fn ProjectStore.open_in_memory(root_label: str, initial: Project, actor: str) -> ProjectStore {
+    let ps = PieceStore.new()
+    let tree_json = initial.to_json()
+    let tree_digest = ps.put(tree_json)
+    let rev_id = "r_${short_digest(tree_digest, 32u64)}"
+
+    let revisions = pe_codec.SortedMap.new<Revision>()
+    let _ = revisions.insert(rev_id.clone(), Revision {
+        sequence: 1u64
+        id: rev_id.clone()
+        tree: tree_digest
+        parent: .None
+        merged: .None
+        actor: actor.clone()
+        message: "Imported local project"
+        created: 1u64
+    })
+    let rev_order = Vec.new<str>()
+    rev_order.push(rev_id.clone())
+
+    let branches = pe_codec.SortedMap.new<Branch>()
+    let _ = branches.insert("main", Branch {
+        name: "main"
+        head: rev_id.clone()
+        owner: .None
+        undo_stack: Vec.new<str>()
+        redo_stack: Vec.new<str>()
+    })
+
+    let checkout_files = pe_codec.SortedMap.new<str>()
+    let recs = initial.source_records()
+    for i in 0u64..recs.len() {
+        if recs.key_at(i) is .Some(k) && recs.val_at_view(i) is .Some(v) {
+            let _ = checkout_files.insert(k.to_owned(), pe_codec.digest_str(v))
+        }
+    }
+
+    let events = Vec.new<StoreEvent>()
+    events.push(StoreEvent {
+        sequence: 1u64
+        kind: "project.initialized"
+        actor: actor.clone()
+        data_json: "{\"revision\":\"${rev_id}\",\"branch\":\"main\"}"
+        time: 1u64
+    })
+
+    ProjectStore {
+        root_label: root_label.clone()
+        pieces: move ps
+        revisions: move revisions
+        revision_order: move rev_order
+        branches: move branches
+        sessions: pe_codec.SortedMap.new<Session>()
+        stages: pe_codec.SortedMap.new<StageRecord>()
+        receipts: pe_codec.SortedMap.new<IdempotencyReceipt>()
+        events: move events
+        next_seq: 2u64
+        next_token: 1u64
+        clock_tick: 1u64
+        checkout_revision: rev_id
+        checkout_files: move checkout_files
+        saved_checkpoint: .None
+        rollback_count: 0u64
+    }
+}
+
+/// Deterministic store token generator (`prefix_<16hex>`).
+pub fn ProjectStore.mint_token(mut st: ProjectStore, prefix: str) -> str {
+    let n = st.next_token
+    st.next_token += 1u64
+    let d = pe_codec.digest_str("${st.root_label}:${prefix}:${n}:${st.clock_tick}")
+    "${prefix}_${short_digest(d, 16u64)}"
+}
+
+/// Records an audit event in the store's sequential log.
+pub fn ProjectStore.emit_event(mut st: ProjectStore, kind: str, actor: str, data_json: str) -> u64 {
+    let seq = st.events.len() + 1u64
+    st.clock_tick += 1u64
+    st.events.push(StoreEvent {
+        sequence: seq
+        kind: kind.clone()
+        actor: actor.clone()
+        data_json: data_json.clone()
+        time: st.clock_tick
+    })
+    seq
+}
+
+/// Captures an atomic in-memory checkpoint of the entire store before risky/scripted operations.
+pub fn ProjectStore.checkpoint(mut st: ProjectStore) {
+    let ro = Vec.with_capacity<str>(st.revision_order.len())
+    for i in 0u64..st.revision_order.len() { ro.push(st.revision_order[i].clone()) }
+    let evs = Vec.with_capacity<StoreEvent>(st.events.len())
+    for i in 0u64..st.events.len() { evs.push(st.events[i].clone_event()) }
+    st.saved_checkpoint = .Some(StoreCheckpoint {
+        pieces: st.pieces.clone_store()
+        revisions: clone_rev_map(st.revisions)
+        revision_order: move ro
+        branches: clone_branch_map(st.branches)
+        sessions: clone_session_map(st.sessions)
+        stages: clone_stage_map(st.stages)
+        receipts: clone_receipt_map(st.receipts)
+        events: move evs
+        next_seq: st.next_seq
+        next_token: st.next_token
+        clock_tick: st.clock_tick
+        checkout_revision: st.checkout_revision.clone()
+        checkout_files: st.checkout_files.clone_map()
+    })
+}
+
+/// Atomically restores the store to its last `checkpoint()` (incrementing `rollback_count`).
+pub fn ProjectStore.rollback(mut st: ProjectStore) -> bool {
+    let cp_opt = st.saved_checkpoint
+    match cp_opt {
+        .None => false
+        .Some(cp) => {
+            st.pieces = cp.pieces.clone_store()
+            st.revisions = clone_rev_map(cp.revisions)
+            let ro = Vec.with_capacity<str>(cp.revision_order.len())
+            for i in 0u64..cp.revision_order.len() { ro.push(cp.revision_order[i].clone()) }
+            st.revision_order = move ro
+            st.branches = clone_branch_map(cp.branches)
+            st.sessions = clone_session_map(cp.sessions)
+            st.stages = clone_stage_map(cp.stages)
+            st.receipts = clone_receipt_map(cp.receipts)
+            let evs = Vec.with_capacity<StoreEvent>(cp.events.len())
+            for i in 0u64..cp.events.len() { evs.push(cp.events[i].clone_event()) }
+            st.events = move evs
+            st.next_seq = cp.next_seq
+            st.next_token = cp.next_token
+            st.clock_tick = cp.clock_tick
+            st.checkout_revision = cp.checkout_revision.clone()
+            st.checkout_files = cp.checkout_files.clone_map()
+            st.rollback_count += 1u64
+            true
+        }
+    }
+}
+
+/// Canonical digest over all branch heads, revisions, and events (for rollback & PBT invariants).
+pub fn ProjectStore.state_digest(st: ProjectStore) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(st.revisions.len())
+    for i in 0u64..st.revision_order.len() {
+        let rid = st.revision_order[i]
+        h.update_str(rid)
+        if st.revisions.get_view(rid) is .Some(r) {
+            h.update_str(r.tree)
+        }
+    }
+    h.update_u64_le(st.branches.len())
+    for i in 0u64..st.branches.len() {
+        if st.branches.key_at(i) is .Some(k) && st.branches.val_at_view(i) is .Some(b) {
+            h.update_str(k)
+            h.update_str(b.head)
+        }
+    }
+    h.update_u64_le(st.events.len())
+    h.finish_hex()
+}
+
+pub fn ProjectStore.branch_head(st: ProjectStore, branch: str) -> Result<str, EngineFault> {
+    match st.branches.get_view(branch) {
+        .Some(b) => .Ok(b.head.clone())
+        .None => .Err(EngineFault.new("unknown_branch", "unknown branch '${branch}'"))
+    }
+}
+
+pub fn ProjectStore.read_revision(st: ProjectStore, rev_id: str) -> Result<Project, EngineFault> {
+    let .Some(rev) = st.revisions.get_view(rev_id) else {
+        return .Err(EngineFault.new("unknown_revision", "unknown revision '${rev_id}'"))
+    }
+    let tree_json = st.pieces.get(rev.tree)?
+    Project.from_json(tree_json)
+}
+
+pub fn ProjectStore.get_session(st: ProjectStore, actor: str, sid: str) -> Result<Session, EngineFault> {
+    let .Some(s) = st.sessions.get_view(sid) else {
+        return .Err(EngineFault.with_detail(
+            "session_unknown",
+            "No such local session for this actor",
+            "{\"session\":\"${sid}\"}",
+        ))
+    }
+    if s.actor != actor {
+        return .Err(EngineFault.with_detail(
+            "session_unknown",
+            "Session belongs to a different actor",
+            "{\"session\":\"${sid}\"}",
+        ))
+    }
+    .Ok(s.clone_session())
+}
+
+/// Checks idempotency receipt (`actor/op/request_key`) and returns prior result or `request_key_mismatch`.
+pub fn ProjectStore.check_receipt(
+    st: ProjectStore,
+    actor: str,
+    op: str,
+    key: str,
+    input_hash: str,
+) -> Result<Option<str>, EngineFault> {
+    let rkey = "${actor}\n${op}\n${key}"
+    match st.receipts.get_view(rkey) {
+        .None => .Ok(.None)
+        .Some(rec) => {
+            if rec.input_hash != input_hash {
+                return .Err(EngineFault.with_detail(
+                    "request_key_mismatch",
+                    "This requestKey already belongs to different input",
+                    "{\"key\":\"${key}\",\"operation\":\"${op}\"}",
+                ))
+            }
+            .Ok(.Some(rec.result_json.clone()))
+        }
+    }
+}
+
+pub fn ProjectStore.save_receipt(
+    mut st: ProjectStore,
+    actor: str,
+    op: str,
+    key: str,
+    input_hash: str,
+    result_json: str,
+) {
+    let rkey = "${actor}\n${op}\n${key}"
+    let _ = st.receipts.insert(rkey, IdempotencyReceipt {
+        input_hash: input_hash.clone()
+        result_json: result_json.clone()
+        created: st.clock_tick
+    })
+}
+
+/// Opens a new authoring session on an existing branch or a new private branch (`session.open`).
+pub fn ProjectStore.open_session(
+    mut st: ProjectStore,
+    actor: str,
+    branch_opt: Option<str>,
+    from_branch: str,
+    grants: pe_plugin.GrantSet,
+    allowed: pe_plugin.GrantSet,
+) -> Result<(Session, str), EngineFault> {
+    if !grants.has(.Read) || (grants.bits & ~allowed.bits) != 0u32 {
+        return .Err(EngineFault.new("capability_denied", "requested capabilities outside service grants"))
+    }
+    let sid = st.mint_token("s")
+    let target_branch = match branch_opt {
+        .None => {
+            let base_rev = st.branch_head(from_branch)?
+            let bname = "private-${sid}"
+            let _ = st.branches.insert(bname.clone(), Branch {
+                name: bname.clone()
+                head: base_rev
+                owner: .Some(actor.clone())
+                undo_stack: Vec.new<str>()
+                redo_stack: Vec.new<str>()
+            })
+            bname
+        }
+        .Some(name) => {
+            if name == "new" {
+                let base_rev = st.branch_head(from_branch)?
+                let bname = "private-${sid}"
+                let _ = st.branches.insert(bname.clone(), Branch {
+                    name: bname.clone()
+                    head: base_rev
+                    owner: .Some(actor.clone())
+                    undo_stack: Vec.new<str>()
+                    redo_stack: Vec.new<str>()
+                })
+                bname
+            } else {
+                let _ = check_id(name)?
+                let .Some(b) = st.branches.get_view(name) else {
+                    return .Err(EngineFault.new("unknown_branch", "unknown branch '${name}'"))
+                }
+                if b.owner is .Some(own) {
+                    if own != actor {
+                        return .Err(EngineFault.new("capability_denied", "branch '${name}' is private to a different writer"))
+                    }
+                }
+                name.clone()
+            }
+        }
+    }
+    st.clock_tick += 1u64
+    let sess = Session {
+        id: sid.clone()
+        actor: actor.clone()
+        branch: target_branch.clone()
+        grants
+        opened: st.clock_tick
+        active: true
+    }
+    let _ = st.sessions.insert(sid, sess.clone_session())
+    let head_rev = st.branch_head(target_branch)?
+    let info = sess.info_json(head_rev)
+    let _ = st.emit_event("session.opened", actor, info)
+    .Ok((move sess, info))
+}
+
+pub fn ProjectStore.close_session(mut st: ProjectStore, actor: str, sid: str) -> Result<str, EngineFault> {
+    let sess = st.get_session(actor, sid)?
+    sess.active = false
+    let _ = st.sessions.insert(sid.clone(), sess.clone_session())
+    let head_rev = st.branch_head(sess.branch)?
+    let _ = st.emit_event("session.closed", actor, "{\"session\":\"${sid}\"}")
+    .Ok("{\"session\":\"${sid}\",\"closed\":true,\"revision\":\"${head_rev}\"}")
+}
+
+/// Forks a new branch from a revision or the session's current branch head (`branch.fork`).
+pub fn ProjectStore.fork_branch(
+    mut st: ProjectStore,
+    sess: Session,
+    name: str,
+    rev_opt: Option<str>,
+    shared: bool,
+) -> Result<str, EngineFault> {
+    sess.require_grant(.Stage)?
+    let _ = check_id(name)?
+    if name == "new" {
+        return .Err(EngineFault.new("invalid_request", "reserved branch name"))
+    }
+    if st.branches.contains(name) {
+        return .Err(EngineFault.new("branch_exists", "branch '${name}' already exists"))
+    }
+    let rev = match rev_opt {
+        .Some(r) => {
+            if !st.revisions.contains(r) {
+                return .Err(EngineFault.new("unknown_revision", "unknown revision '${r}'"))
+            }
+            r
+        }
+        .None => st.branch_head(sess.branch)?
+    }
+    let owner: Option<str> = if shared { .None } else { .Some(sess.actor.clone()) }
+    let _ = st.branches.insert(name.clone(), Branch {
+        name: name.clone()
+        head: rev.clone()
+        owner: match owner { .Some(o) => .Some(o), .None => .None }
+        undo_stack: Vec.new<str>()
+        redo_stack: Vec.new<str>()
+    })
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"branch\":")
+    jb.push_str(name)
+    jb.push_raw(",\"owner\":")
+    match shared { true => jb.push_raw("null"), false => jb.push_str(sess.actor) }
+    jb.push_raw(",\"revision\":")
+    jb.push_str(rev)
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    let _ = st.emit_event("branch.created", sess.actor, out)
+    .Ok(out)
+}
+
+/// Finds the lowest common ancestor (LCA) of two revisions in the DAG (`store.rs::ancestor`).
+pub fn ProjectStore.find_common_ancestor(st: ProjectStore, ours: str, theirs: str) -> Result<str, EngineFault> {
+    let left_set = pe_codec.SortedMap.new<bool>()
+    let right_set = pe_codec.SortedMap.new<bool>()
+    let _ = left_set.insert(ours.clone(), true)
+    let _ = right_set.insert(theirs.clone(), true)
+
+    let i: i64 = st.revision_order.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let cur = st.revision_order[i.to_u64()]
+        let in_l = left_set.contains(cur)
+        let in_r = right_set.contains(cur)
+        if in_l && in_r { return .Ok(cur.clone()) }
+        if st.revisions.get_view(cur) is .Some(rev) {
+            if rev.parent is .Some(par) {
+                if in_l { let _ = left_set.insert(par.clone(), true) }
+                if in_r { let _ = right_set.insert(par.clone(), true) }
+            }
+            if rev.merged is .Some(m) {
+                if in_l { let _ = left_set.insert(m.clone(), true) }
+                if in_r { let _ = right_set.insert(m.clone(), true) }
+            }
+        }
+        i -= 1i64
+    }
+    .Err(EngineFault.new("unrelated_histories", "unrelated histories between '${ours}' and '${theirs}'"))
+}
+
+/// Internal commit publication advancing a branch head via CAS and updating its undo stack.
+pub fn ProjectStore.commit_tree(
+    mut st: ProjectStore,
+    sess: Session,
+    expected_base: str,
+    merged: Option<str>,
+    next_project: Project,
+    message: str,
+) -> Result<Revision, EngineFault> {
+    if message.len() > MAX_COMMIT_MSG_BYTES {
+        return .Err(EngineFault.new("invalid_request", "commit message exceeds 400 bytes"))
+    }
+    let current = st.branch_head(sess.branch)?
+    if current != expected_base {
+        return .Err(EngineFault.with_detail(
+            "revision_conflict",
+            "The target branch advanced",
+            "{\"base\":\"${expected_base}\",\"head\":\"${current}\",\"retry\":\"read_then_rebase\"}",
+        ))
+    }
+    next_project.validate()?
+    let tree_json = next_project.to_json()
+    let tree_digest = st.pieces.put(tree_json)
+
+    let rev_id = st.mint_token("r")
+    let seq = st.next_seq
+    st.next_seq += 1u64
+    st.clock_tick += 1u64
+    let rev = Revision {
+        sequence: seq
+        id: rev_id.clone()
+        tree: tree_digest.clone()
+        parent: .Some(expected_base.clone())
+        merged: match merged { .Some(m) => .Some(m.clone()), .None => .None }
+        actor: sess.actor.clone()
+        message: message.clone()
+        created: st.clock_tick
+    }
+    let _ = st.revisions.insert(rev_id.clone(), rev.clone_rev())
+    st.revision_order.push(rev_id.clone())
+
+    // Update branch head + linear undo stack (clear redo stack on fresh commit)
+    let .Some(b_view) = st.branches.get_view(sess.branch) else {
+        return .Err(EngineFault.new("unknown_branch", "branch vanished"))
+    }
+    let b = b_view.clone_branch()
+    b.undo_stack.push(expected_base.clone())
+    b.redo_stack.clear()
+    b.head = rev_id.clone()
+    let _ = st.branches.insert(sess.branch.clone(), move b)
+
+    let ev_data = "{\"branch\":\"${sess.branch}\",\"revision\":\"${rev_id}\",\"base\":\"${expected_base}\",\"tree\":\"${tree_digest}\"}"
+    let _ = st.emit_event("revision.committed", sess.actor, ev_data)
+    .Ok(move rev)
+}
+
+/// Stages a validated candidate project without advancing the branch head (`tx.stage`).
+pub fn ProjectStore.stage_tree(
+    mut st: ProjectStore,
+    sess: Session,
+    expected_base: str,
+    next_project: Project,
+) -> Result<StageRecord, EngineFault> {
+    sess.require_grant(.Stage)?
+    let current = st.branch_head(sess.branch)?
+    if current != expected_base {
+        return .Err(EngineFault.with_detail(
+            "revision_conflict",
+            "The target branch advanced",
+            "{\"base\":\"${expected_base}\",\"head\":\"${current}\"}",
+        ))
+    }
+    next_project.validate()?
+    let tree_digest = st.pieces.put(next_project.to_json())
+    let stage_id = st.mint_token("st")
+    st.clock_tick += 1u64
+    let rec = StageRecord {
+        id: stage_id.clone()
+        session: sess.id.clone()
+        tree: tree_digest
+        base: expected_base.clone()
+        merged: .None
+        created: st.clock_tick
+    }
+    let _ = st.stages.insert(stage_id.clone(), rec.clone_stage())
+    let _ = st.emit_event("transaction.staged", sess.actor, "{\"stageId\":\"${stage_id}\",\"session\":\"${sess.id}\",\"base\":\"${expected_base}\"}")
+    .Ok(move rec)
+}
+
+/// Commits a previously staged transaction if the branch head still equals its base (`tx.commit`).
+pub fn ProjectStore.commit_stage(
+    mut st: ProjectStore,
+    sess: Session,
+    stage_id: str,
+    message: str,
+) -> Result<Revision, EngineFault> {
+    sess.require_grant(.Commit)?
+    let .Some(sv) = st.stages.get_view(stage_id) else {
+        return .Err(EngineFault.new("unknown_stage", "unknown stage '${stage_id}'"))
+    }
+    let rec = sv.clone_stage()
+    if rec.session != sess.id {
+        return .Err(EngineFault.new("unknown_stage", "stage '${stage_id}' belongs to another session"))
+    }
+    let tree_json = st.pieces.get(rec.tree)?
+    let proj = Project.from_json(tree_json)?
+    let rev = st.commit_tree(sess, rec.base, rec.merged, proj, message)?
+    let _ = st.stages.remove(stage_id)
+    .Ok(move rev)
+}
+
+/// Three-way semantic branch merge (`branch.merge`).
+pub fn ProjectStore.merge_branch(
+    mut st: ProjectStore,
+    sess: Session,
+    from_branch: str,
+    message: str,
+) -> Result<(Revision, str), EngineFault> {
+    sess.require_grant(.Commit)?
+    let base_rev = st.branch_head(sess.branch)?
+    let other_rev = st.branch_head(from_branch)?
+    if other_rev == base_rev {
+        return .Err(EngineFault.new("invalid_request", "branch already at the requested revision"))
+    }
+    let common_rev = st.find_common_ancestor(base_rev, other_rev)?
+    if common_rev == other_rev {
+        return .Err(EngineFault.new("invalid_request", "source is already an ancestor"))
+    }
+    let p_common = st.read_revision(common_rev)?
+    let p_ours = st.read_revision(base_rev)?
+    let p_theirs = st.read_revision(other_rev)?
+    let merged_proj = merge_projects(p_common, p_ours, p_theirs)?
+    let rev = st.commit_tree(sess, base_rev, .Some(other_rev), merged_proj, message)?
+    .Ok((move rev, common_rev))
+}
+
+/// Semantic revert of a revision in the current branch's lineage (`revision.revert`).
+pub fn ProjectStore.revert_revision(
+    mut st: ProjectStore,
+    sess: Session,
+    target_rev: str,
+    message: str,
+) -> Result<Revision, EngineFault> {
+    sess.require_grant(.Commit)?
+    let head_rev = st.branch_head(sess.branch)?
+    let anc = st.find_common_ancestor(head_rev, target_rev)?
+    if anc != target_rev {
+        return .Err(EngineFault.new("invalid_request", "revision '${target_rev}' is not in this branch"))
+    }
+    let .Some(trec) = st.revisions.get_view(target_rev) else {
+        return .Err(EngineFault.new("unknown_revision", "unknown revision '${target_rev}'"))
+    }
+    let .Some(before_rev) = trec.parent else {
+        return .Err(EngineFault.new("invalid_request", "root revision cannot be reverted"))
+    }
+    let p_target = st.read_revision(target_rev)?
+    let p_head = st.read_revision(head_rev)?
+    let p_before = st.read_revision(before_rev)?
+    let reverted = merge_projects(p_target, p_head, p_before)?
+    st.commit_tree(sess, head_rev, .None, reverted, message)
+}
+
+/// Linear branch undo: pops the branch's `undo_stack`, pushes current head onto `redo_stack`,
+/// and records an audit event (`undo`).
+pub fn ProjectStore.undo(mut st: ProjectStore, sess: Session) -> Result<str, EngineFault> {
+    sess.require_grant(.Commit)?
+    let .Some(bv) = st.branches.get_view(sess.branch) else {
+        return .Err(EngineFault.new("unknown_branch", "unknown branch"))
+    }
+    let b = bv.clone_branch()
+    if b.undo_stack.is_empty() {
+        return .Err(EngineFault.new("nothing_to_undo", "branch '${sess.branch}' has no revision to undo"))
+    }
+    let prev = b.undo_stack.pop() catch { _ => return .Err(EngineFault.new("nothing_to_undo", "empty undo stack")) }
+    let old_head = b.head.clone()
+    b.redo_stack.push(old_head.clone())
+    b.head = prev.clone()
+    let _ = st.branches.insert(sess.branch.clone(), move b)
+    let _ = st.emit_event("branch.undo", sess.actor, "{\"branch\":\"${sess.branch}\",\"from\":\"${old_head}\",\"to\":\"${prev}\"}")
+    .Ok(prev)
+}
+
+/// Linear branch redo: pops the branch's `redo_stack`, pushes current head back onto `undo_stack`.
+pub fn ProjectStore.redo(mut st: ProjectStore, sess: Session) -> Result<str, EngineFault> {
+    sess.require_grant(.Commit)?
+    let .Some(bv) = st.branches.get_view(sess.branch) else {
+        return .Err(EngineFault.new("unknown_branch", "unknown branch"))
+    }
+    let b = bv.clone_branch()
+    if b.redo_stack.is_empty() {
+        return .Err(EngineFault.new("nothing_to_redo", "branch '${sess.branch}' has no revision to redo"))
+    }
+    let next_rev = b.redo_stack.pop() catch { _ => return .Err(EngineFault.new("nothing_to_redo", "empty redo stack")) }
+    let old_head = b.head.clone()
+    b.undo_stack.push(old_head.clone())
+    b.head = next_rev.clone()
+    let _ = st.branches.insert(sess.branch.clone(), move b)
+    let _ = st.emit_event("branch.redo", sess.actor, "{\"branch\":\"${sess.branch}\",\"from\":\"${old_head}\",\"to\":\"${next_rev}\"}")
+    .Ok(next_rev)
+}
+
+/// Lists branch lineage revisions newest-first (`revision.list`).
+pub fn ProjectStore.history_rows(st: ProjectStore, start_rev: str) -> Result<Vec<str>, EngineFault> {
+    if !st.revisions.contains(start_rev) {
+        return .Err(EngineFault.new("unknown_revision", "unknown revision '${start_rev}'"))
+    }
+    let lineage = pe_codec.SortedMap.new<bool>()
+    let _ = lineage.insert(start_rev.clone(), true)
+    let i: i64 = st.revision_order.len().to_i64() - 1i64
+    let rows = Vec.new<str>()
+    while i >= 0i64 {
+        let rid = st.revision_order[i.to_u64()]
+        if lineage.contains(rid) {
+            if st.revisions.get_view(rid) is .Some(rev) {
+                rows.push(rev.to_json())
+                if rev.parent is .Some(p) { let _ = lineage.insert(p.clone(), true) }
+                if rev.merged is .Some(m) { let _ = lineage.insert(m.clone(), true) }
+            }
+        }
+        i -= 1i64
+    }
+    .Ok(move rows)
+}
+
+/// Lists all branches in deterministic sorted order (`branch.list`).
+pub fn ProjectStore.branches_json(st: ProjectStore) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"branches\":[")
+    for i in 0u64..st.branches.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if st.branches.val_at_view(i) is .Some(b) {
+            jb.push_raw("{\"branch\":")
+            jb.push_str(b.name)
+            jb.push_raw(",\"revision\":")
+            jb.push_str(b.head)
+            jb.push_raw(",\"owner\":")
+            match b.owner { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Reads sequential audit events strictly after `after_seq` (`events.read`).
+pub fn ProjectStore.read_events_json(st: ProjectStore, after_seq: u64, limit_raw: u64) -> str {
+    let cap = if limit_raw < 1u64 { 1u64 } else if limit_raw > 250u64 { 250u64 } else { limit_raw }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"rows\":[")
+    let emitted: u64 = 0u64
+    let cursor = after_seq
+    let more = false
+    for i in 0u64..st.events.len() {
+        let ev = st.events[i]
+        if ev.sequence <= after_seq { continue }
+        if emitted == cap {
+            more = true
+            break
+        }
+        if emitted > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(ev.to_json())
+        cursor = ev.sequence
+        emitted += 1u64
+    }
+    jb.push_raw("],\"after\":")
+    jb.push_u64(cursor)
+    jb.push_raw(",\"more\":")
+    jb.push_bool(more)
+    jb.push_raw(",\"gap\":false}")
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Scoped `std.sys.Fs` Disk Persistence for Store Journal + Content Blobs
+// ---------------------------------------------------------------------------
+
+/// Encodes store metadata (revisions, branches, sessions, events, counters) as canonical JSON.
+pub fn ProjectStore.journal_to_json(st: ProjectStore) -> str {
+    let jb = JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"schema\":1,\"rootLabel\":")
+    jb.push_str(st.root_label)
+    jb.push_raw(",\"nextSeq\":")
+    jb.push_u64(st.next_seq)
+    jb.push_raw(",\"nextToken\":")
+    jb.push_u64(st.next_token)
+    jb.push_raw(",\"clockTick\":")
+    jb.push_u64(st.clock_tick)
+    jb.push_raw(",\"checkoutRevision\":")
+    jb.push_str(st.checkout_revision)
+    jb.push_raw(",\"revisions\":[")
+    for i in 0u64..st.revision_order.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if st.revisions.get_view(st.revision_order[i]) is .Some(r) {
+            jb.push_raw(r.to_json())
+        }
+    }
+    jb.push_raw("],\"branches\":[")
+    for i in 0u64..st.branches.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if st.branches.val_at_view(i) is .Some(b) {
+            jb.push_raw("{\"name\":")
+            jb.push_str(b.name)
+            jb.push_raw(",\"head\":")
+            jb.push_str(b.head)
+            jb.push_raw(",\"owner\":")
+            match b.owner { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
+            jb.push_raw(",\"undo\":")
+            jb.push_str_list(b.undo_stack.view_of())
+            jb.push_raw(",\"redo\":")
+            jb.push_str_list(b.redo_stack.view_of())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("],\"events\":[")
+    for i in 0u64..st.events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(st.events[i].to_json())
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Persists store journal, content-addressed tree blobs, and checked-out source files to `root`.
+pub fn ProjectStore.save_to_disk(st: ProjectStore, root: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let eng_dir = "${root}/.engine"
+    let trees_dir = "${root}/.engine/trees"
+    if (try std.sys.Fs.make_dir_all(trees_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to create '${trees_dir}'"))
+    }
+    // Persist every unique tree blob content-addressed by BLAKE3 digest
+    for i in 0u64..st.pieces.manifests.len() {
+        if st.pieces.manifests.key_at(i) is .Some(digest) {
+            let tree_path = "${trees_dir}/${digest}.json"
+            let exists = std.sys.Fs.exists(tree_path) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                let body = st.pieces.get(digest)?
+                let b = std.bytes.of_str(body)
+                if (try std.sys.Fs.write(tree_path, b)).is_err() {
+                    return .Err(EngineFault.new("io_error", "failed to write tree '${tree_path}'"))
+                }
+            }
+        }
+    }
+    let jpath = "${eng_dir}/journal.json"
+    let jbytes = std.bytes.of_str(st.journal_to_json())
+    if (try std.sys.Fs.write(jpath, jbytes)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to write journal '${jpath}'"))
+    }
+    // Materialize checked-out main head to working source files
+    let head_rev = st.branch_head("main")?
+    let head_proj = st.read_revision(head_rev)?
+    let _ = write_project_dir(root, head_proj)?
+    .Ok(())
+}
+
+/// Reloads a persisted `ProjectStore` from `root/.engine/` and verifies every tree BLAKE3 digest.
+pub fn ProjectStore.load_from_disk(root: str) -> Result<ProjectStore, EngineFault> needs { std.sys.Fs } {
+    let jpath = "${root}/.engine/journal.json"
+    let jtxt = std.sys.Fs.read_text(jpath) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to read '${jpath}'"))
+    }
+    let v = parse_json_obj(jtxt)?
+    let root_label = match j_opt_str(v, "rootLabel") { .Some(s) => s, .None => root.clone() }
+    let next_seq = j_opt_u64(v, "nextSeq", 2u64)?
+    let next_token = j_opt_u64(v, "nextToken", 1u64)?
+    let clock_tick = j_opt_u64(v, "clockTick", 1u64)?
+    let checkout_revision = j_req_str(v, "checkoutRevision")?
+
+    let pieces = PieceStore.new()
+    let revisions = pe_codec.SortedMap.new<Revision>()
+    let rev_order = Vec.new<str>()
+    if v.get_view("revisions") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let rv = items[i]
+            let rid = j_req_str(rv, "revision")?
+            let seq = j_opt_u64(rv, "sequence", i + 1u64)?
+            let tree = j_req_str(rv, "tree")?
+            let parent = j_opt_str(rv, "parent")
+            let merged = j_opt_str(rv, "merged")
+            let actor = match j_opt_str(rv, "actor") { .Some(s) => s, .None => "local" }
+            let message = match j_opt_str(rv, "message") { .Some(s) => s, .None => "" }
+            let created = j_opt_u64(rv, "time", 1u64)?
+
+            // Load and verify content-addressed tree blob from disk
+            if !pieces.manifests.contains(tree) {
+                let tpath = "${root}/.engine/trees/${tree}.json"
+                let tbody = std.sys.Fs.read_text(tpath) catch {
+                    _ => return .Err(EngineFault.new("store_corrupt", "missing tree blob '${tpath}'"))
+                }
+                let actual = pieces.put(tbody)
+                if actual != tree {
+                    return .Err(EngineFault.new("store_corrupt", "tree blob checksum mismatch for '${tree}'"))
+                }
+            }
+            let _ = revisions.insert(rid.clone(), Revision {
+                sequence: seq
+                id: rid.clone()
+                tree
+                parent
+                merged
+                actor
+                message
+                created
+            })
+            rev_order.push(rid)
+        }
+    }
+
+    let branches = pe_codec.SortedMap.new<Branch>()
+    if v.get_view("branches") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let bv = items[i]
+            let name = j_req_str(bv, "name")?
+            let head = j_req_str(bv, "head")?
+            let owner = j_opt_str(bv, "owner")
+            let undo_stack = j_opt_str_list(bv, "undo")
+            let redo_stack = j_opt_str_list(bv, "redo")
+            let _ = branches.insert(name.clone(), Branch {
+                name
+                head
+                owner
+                undo_stack: move undo_stack
+                redo_stack: move redo_stack
+            })
+        }
+    }
+
+    let events = Vec.new<StoreEvent>()
+    if v.get_view("events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ev = items[i]
+            let seq = j_opt_u64(ev, "seq", i + 1u64)?
+            let kind = match j_opt_str(ev, "kind") { .Some(s) => s, .None => "event" }
+            let actor = match j_opt_str(ev, "actor") { .Some(s) => s, .None => "local" }
+            let data_json = match j_field_json(ev, "data") { .Some(s) => s, .None => "{}" }
+            let time = j_opt_u64(ev, "time", 1u64)?
+            events.push(StoreEvent { sequence: seq, kind, actor, data_json, time })
+        }
+    }
+
+    let st = ProjectStore {
+        root_label
+        pieces: move pieces
+        revisions: move revisions
+        revision_order: move rev_order
+        branches: move branches
+        sessions: pe_codec.SortedMap.new<Session>()
+        stages: pe_codec.SortedMap.new<StageRecord>()
+        receipts: pe_codec.SortedMap.new<IdempotencyReceipt>()
+        events: move events
+        next_seq
+        next_token
+        clock_tick
+        checkout_revision
+        checkout_files: pe_codec.SortedMap.new<str>()
+        saved_checkpoint: .None
+        rollback_count: 0u64
+    }
+    // Populate checkout file digest map from disk head
+    if st.branch_head("main") is .Ok(hrev) {
+        if st.read_revision(hrev) is .Ok(hp) {
+            let recs = hp.source_records()
+            for i in 0u64..recs.len() {
+                if recs.key_at(i) is .Some(k) && recs.val_at_view(i) is .Some(val) {
+                    let _ = st.checkout_files.insert(k.to_owned(), pe_codec.digest_str(val))
+                }
+            }
+        }
+    }
+    .Ok(move st)
+}

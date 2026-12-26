@@ -1,0 +1,893 @@
+/// Fast live-edit drafts (`crates/engine/src/live/draft.rs`, `live/build.rs`, `live/update.rs`,
+/// commit `91c947034`): shows moves and Visual color/material edits in a running development game
+/// before the whole build finishes by writing only `world.json` + draft `manifest.json` with the
+/// exact 20-hex build ID the full build will produce from `parts.b3`.
+namespace engine
+
+/// Drafts retained per project (`live/draft.rs::KEPT`).
+pub const DRAFT_KEPT: u64 = 8u64
+pub const DRAFT_WORLD_FILE: str = "world.json"
+/// Baked light asset format (`crates/engine/src/baked_light.rs::FORMAT`).
+pub const BAKED_LIGHT_FORMAT: str = "light"
+
+pub fn is_valid_build_id(build_id: str) -> bool {
+    let b: [u8] = build_id
+    if b.len() != 20u64 { return false }
+    for i in 0u64..20u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Computes the 20-hex build ID of `manifest_json` when `world.json` is replaced with `world_bytes`.
+/// Returns `.None` if this engine would generate a different HTML wrapper or wire/version/target.
+pub fn BuildParts.with_world(
+    parts: BuildParts,
+    manifest_json: str,
+    next_proj: Project,
+    world_bytes: [u8],
+    template: str,
+    originals: bool,
+) -> Result<Option<str>, EngineFault> {
+    let mv = parse_json_obj(manifest_json)?
+    let build = j_req_str(mv, "build")?
+    let wire = match j_opt_str(mv, "wire") { .Some(s) => s, .None => "" }
+    let version = match j_opt_str(mv, "version") {
+        .Some(s) => s
+        .None => match j_opt_str(mv, "engine") { .Some(s) => s, .None => "" }
+    }
+    let expected_target = if originals { "native" } else { "web" }
+    let manifest_target = match j_opt_str(mv, "target") { .Some(s) => s, .None => "web" }
+    let entry_sha = match mv.get_view("entry") {
+        .Some(ev) => match j_opt_str(ev, "sha256") { .Some(s) => s, .None => "" }
+        .None => ""
+    }
+    let page_bytes = std.bytes.of_str(pack_html_page(template, build, next_proj))
+    let expected_entry_sha = pe_codec.sha256(page_bytes.view_of())
+
+    let names = Vec.new<str>()
+    match mv.get_view("files") {
+        .Some(.Object { keys, .. }) => {
+            for i in 0u64..keys.len() { names.push(keys[i].clone()) }
+        }
+        _ => return .Err(EngineFault.new("invalid_manifest", "missing files"))
+    }
+    pe_codec.sort_strings(mut names)
+
+    let same = names.len() == parts.digests.len()
+        && wire == WIRE_FORMAT
+        && version == ENGINE_VERSION
+        && manifest_target == expected_target
+        && entry_sha == expected_entry_sha
+    if !same {
+        return .Ok(.None)
+    }
+
+    let world_b3 = pe_codec.digest_bytes(world_bytes)
+    let next_digests = Vec.with_capacity<[u8; 32]>(parts.digests.len())
+    for i in 0u64..names.len() {
+        if names[i] == DRAFT_WORLD_FILE {
+            next_digests.push(world_b3)
+        } else {
+            next_digests.push(parts.digests[i])
+        }
+    }
+    .Ok(.Some(compute_build_identity(template, originals, names.view_of(), next_digests.view_of())))
+}
+
+// ---------------------------------------------------------------------------
+// Draft Eligibility Check (`crates/engine/src/live/draft.rs::obstacle`)
+// ---------------------------------------------------------------------------
+
+priv fn project_has_levels(p: Project) -> bool {
+    let trimmed = p.game.levels_json.trim()
+    if trimmed.len() == 0u64 || trimmed == "{}" || trimmed == "null" {
+        return false
+    }
+    match parse_json_obj(trimmed) {
+        .Ok(.Object { keys, .. }) => keys.len() > 0u64
+        _ => true
+    }
+}
+
+priv fn project_has_baked_light(p: Project) -> bool {
+    for i in 0u64..p.assets.len() {
+        if p.assets.val_at_view(i) is .Some(a) {
+            if a.format == BAKED_LIGHT_FORMAT { return true }
+        }
+    }
+    false
+}
+
+priv fn bare_project_fingerprint(p: Project) -> str {
+    let bare = p.clone_project()
+    bare.scene.entities = Vec.new<EntityDoc>()
+    bare.scene.instances = pe_codec.SortedMap.new<PrefabInstanceDoc>()
+    bare.fingerprint()
+}
+
+priv fn transform_equal(a: world.Transform, b: world.Transform) -> bool {
+    a.translation[0u64] == b.translation[0u64]
+        && a.translation[1u64] == b.translation[1u64]
+        && a.translation[2u64] == b.translation[2u64]
+        && a.rotation[0u64] == b.rotation[0u64]
+        && a.rotation[1u64] == b.rotation[1u64]
+        && a.rotation[2u64] == b.rotation[2u64]
+        && a.rotation[3u64] == b.rotation[3u64]
+        && a.scale[0u64] == b.scale[0u64]
+        && a.scale[1u64] == b.scale[1u64]
+        && a.scale[2u64] == b.scale[2u64]
+}
+
+priv fn rotation_and_scale_equal(a: world.Transform, b: world.Transform) -> bool {
+    a.rotation[0u64] == b.rotation[0u64]
+        && a.rotation[1u64] == b.rotation[1u64]
+        && a.rotation[2u64] == b.rotation[2u64]
+        && a.rotation[3u64] == b.rotation[3u64]
+        && a.scale[0u64] == b.scale[0u64]
+        && a.scale[1u64] == b.scale[1u64]
+        && a.scale[2u64] == b.scale[2u64]
+}
+
+priv fn push_plain_visual_value(mut jb: JsonOut, v: std.json.Value) {
+    match v {
+        .Object { keys, values } => {
+            // Sort keys deterministically while stripping place/surface look fields
+            let kept = pe_codec.SortedMap.new<str>()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "translation" || k == "rotation" || k == "scale" || k == "color" || k == "roughness" || k == "metallic" {
+                    continue
+                }
+                if k == "parts" {
+                    let pb = JsonOut.with_capacity(128u64)
+                    pb.push_byte(91u8)
+                    if values[i] is .List { items } {
+                        for pi in 0u64..items.len() {
+                            if pi > 0u64 { pb.push_byte(44u8) }
+                            push_plain_visual_value(mut pb, items[pi])
+                        }
+                    }
+                    pb.push_byte(93u8)
+                    let _ = kept.insert("parts", pb.into_str())
+                } else {
+                    let raw = std.json.encode<std.json.Value>(values[i])
+                    let canon = pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+                    let _ = kept.insert(k.clone(), canon)
+                }
+            }
+            jb.push_byte(123u8)
+            for i in 0u64..kept.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                if kept.key_at(i) is .Some(k) && kept.val_at_view(i) is .Some(val_str) {
+                    jb.push_str(k.to_owned())
+                    jb.push_byte(58u8)
+                    jb.push_raw(val_str.to_owned())
+                }
+            }
+            jb.push_byte(125u8)
+        }
+        _ => {
+            let raw = std.json.encode<std.json.Value>(v)
+            let canon = pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+            jb.push_raw(canon)
+        }
+    }
+}
+
+priv fn plain_visual_json(raw: str) -> str {
+    let parsed = match parse_json_obj(raw) {
+        .Ok(v) => move v
+        .Err(_) => return raw.clone()
+    }
+    let jb = JsonOut.with_capacity(raw.len() + 16u64)
+    push_plain_visual_value(mut jb, parsed)
+    jb.into_str()
+}
+
+/// Whether two states of an entity differ at most in its Transform and in Visual places/colors/roughness/metallic.
+pub fn entity_alike(a: EntityDoc, b: EntityDoc) -> bool {
+    if a.id != b.id || a.name != b.name || a.parent != b.parent || a.tags.len() != b.tags.len() {
+        return false
+    }
+    for i in 0u64..a.tags.len() {
+        if a.tags[i] != b.tags[i] { return false }
+    }
+    if a.components.len() != b.components.len() {
+        return false
+    }
+    for i in 0u64..a.components.len() {
+        let .Some(ka) = a.components.key_at(i) else { return false }
+        let .Some(kb) = b.components.key_at(i) else { return false }
+        if ka.to_owned() != kb.to_owned() { return false }
+        let .Some(va) = a.components.val_at_view(i) else { return false }
+        let .Some(vb) = b.components.val_at_view(i) else { return false }
+        let key = ka.to_owned()
+        if key == "Visual" {
+            if plain_visual_json(va.to_owned()) != plain_visual_json(vb.to_owned()) {
+                return false
+            }
+        } else {
+            let ca = pe_codec.canonicalize_json(va.to_owned()) catch { std.json.Bad { .. } => va.to_owned() }
+            let cb = pe_codec.canonicalize_json(vb.to_owned()) catch { std.json.Bad { .. } => vb.to_owned() }
+            if ca != cb { return false }
+        }
+    }
+    true
+}
+
+priv fn visual_value_same_axes(a: std.json.Value, b: std.json.Value) -> bool {
+    let ra = j_opt_f32_4(a, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let rb = j_opt_f32_4(b, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let sa = j_opt_f32_3(a, "scale", [1.0f32, 1.0f32, 1.0f32])
+    let sb = j_opt_f32_3(b, "scale", [1.0f32, 1.0f32, 1.0f32])
+    if ra[0u64] != rb[0u64] || ra[1u64] != rb[1u64] || ra[2u64] != rb[2u64] || ra[3u64] != rb[3u64] {
+        return false
+    }
+    if sa[0u64] != sb[0u64] || sa[1u64] != sb[1u64] || sa[2u64] != sb[2u64] {
+        return false
+    }
+    match (a.get_view("parts"), b.get_view("parts")) {
+        (.Some(.List { items: pa }), .Some(.List { items: pb })) => {
+            if pa.len() != pb.len() { return false }
+            for i in 0u64..pa.len() {
+                if !visual_value_same_axes(pa[i], pb[i]) { return false }
+            }
+            true
+        }
+        (.None, .None) => true
+        (.Some(.List { items }), .None) => items.len() == 0u64
+        (.None, .Some(.List { items })) => items.len() == 0u64
+        _ => false
+    }
+}
+
+priv fn entity_visual_same_axes(a: EntityDoc, b: EntityDoc) -> bool {
+    match (a.components.get_view("Visual"), b.components.get_view("Visual")) {
+        (.Some(va), .Some(vb)) => {
+            let pa = match parse_json_obj(va.to_owned()) { .Ok(v) => move v, .Err(_) => return false }
+            let pb = match parse_json_obj(vb.to_owned()) { .Ok(v) => move v, .Err(_) => return false }
+            visual_value_same_axes(pa, pb)
+        }
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn is_builtin_non_shared_component(key: str) -> bool {
+    key == "Transform"
+        || key == "Visual"
+        || key == "Body"
+        || key == "Driver"
+        || key == "Ragdoll"
+        || key == "Collider"
+        || key == "Camera"
+        || key == "RenderTarget"
+        || key == "Emitter"
+        || key == "Decal"
+        || key == "BendVolume"
+        || key == "Policy"
+        || key == "Spot"
+        || key == "Visibility"
+        || key == "Custom"
+}
+
+/// Whether `e` contributes to shared scene geometry, lighting, or native plugin data
+/// (`c.prop.is_some() || c.light.is_some() || c.clearing.is_some() || !c.plugin_data.is_empty()`).
+priv fn entity_is_shared(e: EntityDoc) -> bool {
+    for i in 0u64..e.components.len() {
+        if e.components.key_at(i) is .Some(kv) {
+            let k = kv.to_owned()
+            if k == "Prop" || k == "Light" || k == "Clearing" {
+                return true
+            }
+            if k == "PluginData" {
+                if e.components.val_at_view(i) is .Some(val_v) {
+                    if parse_json_obj(val_v.to_owned()) is .Ok(.Object { keys, .. }) {
+                        if keys.len() > 0u64 { return true }
+                    }
+                }
+            } else if !is_builtin_non_shared_component(k) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn entity_json_str(e: EntityDoc) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    push_entity_json(mut jb, e)
+    jb.into_str()
+}
+
+priv fn entity_carried_by_moved(p: Project, entity_idx: u64, moved: pe_codec.SortedMap<bool>) -> bool {
+    let cur_opt: Option<u64> = .Some(entity_idx)
+    let limit = p.scene.entities.len()
+    for _ in 0u64..limit {
+        let .Some(idx) = cur_opt else { break }
+        let e = p.scene.entities[idx]
+        if moved.contains(e.id) { return true }
+        cur_opt = match e.parent {
+            .Some(pid) => p.find_entity_index(pid)
+            .None => .None
+        }
+    }
+    false
+}
+
+/// What differs between two states of an authoring `Project` whose objects only moved or changed
+/// Visual places/surface looks (`crates/world/src/rearranged.rs` + `crates/engine/src/live/draft.rs`,
+/// commit `599cf247c`).
+pub struct RearrangedProject {
+    /// Objects that differ themselves, in their place or in how they look.
+    pub changed: pe_codec.SortedMap<bool>
+    /// Objects whose place changed, plus all descendants that hang on them via `parent`.
+    pub moved: pe_codec.SortedMap<bool>
+}
+
+pub fn RearrangedProject.empty() -> RearrangedProject {
+    RearrangedProject {
+        changed: pe_codec.SortedMap.new<bool>()
+        moved: pe_codec.SortedMap.new<bool>()
+    }
+}
+
+/// Returns `.None` if anything other than entity transforms or Visual places/colors/roughness/metallic changed.
+pub fn RearrangedProject.between(old: Project, new_proj: Project) -> Option<RearrangedProject> {
+    if old.scene.entities.len() != new_proj.scene.entities.len()
+        || bare_project_fingerprint(old) != bare_project_fingerprint(new_proj)
+    {
+        return .None
+    }
+    let changed = pe_codec.SortedMap.new<bool>()
+    let direct_moved = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..old.scene.entities.len() {
+        let a = old.scene.entities[i]
+        let b = new_proj.scene.entities[i]
+        if entity_json_str(a) == entity_json_str(b) { continue }
+        if !entity_alike(a, b) {
+            return .None
+        }
+        if !transform_equal(a.transform, b.transform) {
+            let _ = direct_moved.insert(b.id.clone(), true)
+        }
+        let _ = changed.insert(b.id.clone(), true)
+    }
+    let moved = pe_codec.SortedMap.new<bool>()
+    if direct_moved.len() > 0u64 {
+        for i in 0u64..new_proj.scene.entities.len() {
+            if entity_carried_by_moved(new_proj, i, direct_moved) {
+                let _ = moved.insert(new_proj.scene.entities[i].id.clone(), true)
+            }
+        }
+    }
+    .Some(RearrangedProject { changed: move changed, moved: move moved })
+}
+
+/// Whether anything that moved (directly or via an ancestor) goes into shared geometry or light.
+pub fn RearrangedProject.shares(r: RearrangedProject, new_proj: Project) -> bool {
+    for i in 0u64..r.moved.len() {
+        if r.moved.key_at(i) is .Some(id_v) {
+            if new_proj.find_entity_index(id_v.to_owned()) is .Some(idx) {
+                if entity_is_shared(new_proj.scene.entities[idx]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn entity_turned_or_scaled(old: Project, new_proj: Project, entity_id: str) -> bool {
+    let .Some(oi) = old.find_entity_index(entity_id) else { return true }
+    let .Some(ni) = new_proj.find_entity_index(entity_id) else { return true }
+    let a = old.scene.entities[oi]
+    let b = new_proj.scene.entities[ni]
+    !rotation_and_scale_equal(a.transform, b.transform) || !entity_visual_same_axes(a, b)
+}
+
+/// Returns why more than `world.json` may differ between `old` and `new`, or `.None` when a draft is safe.
+pub fn draft_obstacle(old: Project, new_proj: Project, coarse: bool) -> Option<str> {
+    if project_has_levels(new_proj) {
+        return .Some("the project has levels")
+    }
+    if project_has_baked_light(new_proj) {
+        return .Some("the project has baked light")
+    }
+    let .Some(change) = RearrangedProject.between(old, new_proj) else {
+        return .Some("more than places and colours changed")
+    }
+    if coarse {
+        for i in 0u64..change.changed.len() {
+            if change.changed.key_at(i) is .Some(id_v) {
+                if entity_turned_or_scaled(old, new_proj, id_v.to_owned()) {
+                    return .Some("rays see its models as coarse as their scale allows")
+                }
+            }
+        }
+    }
+    if change.shares(new_proj) {
+        return .Some("what moved is part of the shared geometry or light")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Draft Store, Manifest Generation, Verification & Rollback
+// ---------------------------------------------------------------------------
+
+pub struct DraftRecord {
+    pub build_id: str
+    pub revision: str
+    pub base: str
+    pub seal: str
+    pub created: u64
+    pub manifest_json: str
+    pub world_bytes: Vec<u8>
+}
+
+pub fn DraftRecord.clone_draft(d: DraftRecord) -> DraftRecord {
+    let wb = Vec.with_capacity<u8>(d.world_bytes.len())
+    wb.push_bytes(d.world_bytes.view_of())
+    DraftRecord {
+        build_id: d.build_id.clone()
+        revision: d.revision.clone()
+        base: d.base.clone()
+        seal: d.seal.clone()
+        created: d.created
+        manifest_json: d.manifest_json.clone()
+        world_bytes: move wb
+    }
+}
+
+pub struct DraftOutcome {
+    pub revision: str
+    pub draft: bool
+    pub build_id: Option<str>
+    pub base: Option<str>
+    pub reason: Option<str>
+}
+
+pub fn DraftOutcome.to_json(o: DraftOutcome) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"revision\":")
+    jb.push_str(o.revision)
+    jb.push_raw(",\"draft\":")
+    jb.push_bool(o.draft)
+    if o.build_id is .Some(b) {
+        jb.push_raw(",\"build\":")
+        jb.push_str(b)
+    }
+    if o.base is .Some(base) {
+        jb.push_raw(",\"base\":")
+        jb.push_str(base)
+    }
+    if o.reason is .Some(r) {
+        jb.push_raw(",\"reason\":")
+        jb.push_str(r)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn build_draft_manifest_json(
+    base_manifest_json: str,
+    build_id: str,
+    from_build: str,
+    next_proj: Project,
+    world_bytes: [u8],
+) -> Result<str, EngineFault> {
+    let mv = parse_json_obj(base_manifest_json)?
+    let world_sha = pe_codec.sha256(world_bytes)
+    let world_b3 = pe_codec.digest(world_bytes)
+    let scene_fp = pe_codec.digest_str(next_proj.scene.to_json())
+
+    let top = pe_codec.SortedMap.new<str>()
+    if mv is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "build" || k == "base" || k == "scene" || k == "files" { continue }
+            let raw = std.json.encode<std.json.Value>(values[i])
+            let canon = pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+            let _ = top.insert(k.clone(), canon)
+        }
+    }
+
+    // Rewrite every file entry path to `app-<build>/<name>` and replace `world.json` metadata
+    let files_out = JsonOut.with_capacity(1024u64)
+    files_out.push_byte(123u8)
+    let file_count: u64 = 0u64
+    let wrote_world = false
+    match mv.get_view("files") {
+        .Some(.Object { keys, values }) => {
+            let sorted_names = Vec.with_capacity<str>(keys.len())
+            for i in 0u64..keys.len() { sorted_names.push(keys[i].clone()) }
+            pe_codec.sort_strings(mut sorted_names)
+            for si in 0u64..sorted_names.len() {
+                let fname = sorted_names[si]
+                if file_count > 0u64 { files_out.push_byte(44u8) }
+                files_out.push_str(fname)
+                files_out.push_byte(58u8)
+                if fname == DRAFT_WORLD_FILE {
+                    wrote_world = true
+                    files_out.push_raw("{\"path\":")
+                    files_out.push_str("app-${build_id}/${DRAFT_WORLD_FILE}")
+                    files_out.push_raw(",\"sha256\":")
+                    files_out.push_str(world_sha)
+                    files_out.push_raw(",\"blake3\":")
+                    files_out.push_str(world_b3)
+                    files_out.push_raw(",\"bytes\":")
+                    files_out.push_u64(world_bytes.len())
+                    files_out.push_raw(",\"transfer\":")
+                    files_out.push_u64(world_bytes.len())
+                    files_out.push_raw(",\"startup\":true,\"type\":")
+                    files_out.push_str(mime_for_path(DRAFT_WORLD_FILE))
+                    files_out.push_byte(125u8)
+                } else {
+                    // Find original value and rewrite its `"path"` field
+                    let orig_idx: u64 = 0u64
+                    for j in 0u64..keys.len() {
+                        if keys[j] == fname { orig_idx = j; break }
+                    }
+                    let fobj = pe_codec.SortedMap.new<str>()
+                    if values[orig_idx] is .Object { keys: fkeys, values: fvals } {
+                        for j in 0u64..fkeys.len() {
+                            if fkeys[j] == "path" { continue }
+                            let raw = std.json.encode<std.json.Value>(fvals[j])
+                            let canon = pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+                            let _ = fobj.insert(fkeys[j].clone(), canon)
+                        }
+                    }
+                    let pb = JsonOut.with_capacity(64u64)
+                    pb.push_str("app-${build_id}/${fname}")
+                    let _ = fobj.insert("path", pb.into_str())
+                    files_out.push_byte(123u8)
+                    for j in 0u64..fobj.len() {
+                        if j > 0u64 { files_out.push_byte(44u8) }
+                        if fobj.key_at(j) is .Some(fk) && fobj.val_at_view(j) is .Some(fv) {
+                            files_out.push_str(fk.to_owned())
+                            files_out.push_byte(58u8)
+                            files_out.push_raw(fv.to_owned())
+                        }
+                    }
+                    files_out.push_byte(125u8)
+                }
+                file_count += 1u64
+            }
+        }
+        _ => return .Err(EngineFault.new("invalid_manifest", "missing files"))
+    }
+    if !wrote_world {
+        if file_count > 0u64 { files_out.push_byte(44u8) }
+        files_out.push_str(DRAFT_WORLD_FILE)
+        files_out.push_raw(":{\"path\":")
+        files_out.push_str("app-${build_id}/${DRAFT_WORLD_FILE}")
+        files_out.push_raw(",\"sha256\":")
+        files_out.push_str(world_sha)
+        files_out.push_raw(",\"blake3\":")
+        files_out.push_str(world_b3)
+        files_out.push_raw(",\"bytes\":")
+        files_out.push_u64(world_bytes.len())
+        files_out.push_raw(",\"transfer\":")
+        files_out.push_u64(world_bytes.len())
+        files_out.push_raw(",\"startup\":true,\"type\":")
+        files_out.push_str(mime_for_path(DRAFT_WORLD_FILE))
+        files_out.push_byte(125u8)
+    }
+    files_out.push_byte(125u8)
+
+    let jb = JsonOut.with_capacity(base_manifest_json.len() + 256u64)
+    jb.push_raw("{\"base\":")
+    jb.push_str(from_build)
+    jb.push_raw(",\"build\":")
+    jb.push_str(build_id)
+    jb.push_raw(",\"scene\":")
+    jb.push_str(scene_fp)
+    for i in 0u64..top.len() {
+        if top.key_at(i) is .Some(k) && top.val_at_view(i) is .Some(v) {
+            jb.push_byte(44u8)
+            jb.push_str(k.to_owned())
+            jb.push_byte(58u8)
+            jb.push_raw(v.to_owned())
+        }
+    }
+    jb.push_raw(",\"files\":")
+    jb.push_raw(files_out.into_str())
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+/// Separate in-memory draft store (`development_drafts`). Drafts are NEVER added to build lists.
+pub struct DraftStore {
+    pub drafts: pe_codec.SortedMap<DraftRecord>
+    /// Insertion/update order (newest at end) for `tidy(DRAFT_KEPT)`.
+    pub order: Vec<str>
+    pub clock: u64
+    pub rollbacks: u64
+}
+
+pub fn DraftStore.new() -> DraftStore {
+    DraftStore {
+        drafts: pe_codec.SortedMap.new<DraftRecord>()
+        order: Vec.new<str>()
+        clock: 1u64
+        rollbacks: 0u64
+    }
+}
+
+/// Keeps only the newest `kept` drafts (`live/draft.rs::tidy`).
+pub fn DraftStore.tidy(mut ds: DraftStore, kept: u64) -> Vec<str> {
+    let removed = Vec.new<str>()
+    while ds.order.len() > kept {
+        if (try ds.order.remove(0u64)) is .Ok(old_id) {
+            let _ = ds.drafts.remove(old_id)
+            removed.push(old_id)
+        } else {
+            break
+        }
+    }
+    removed
+}
+
+/// Looks up an unsealed draft by build ID and verifies its manifest seal (`live/draft.rs::find`).
+/// Returns `.None` once a finished sealed build with the same ID exists in `jobs.seals`.
+pub fn DraftStore.find(ds: DraftStore, jobs: JobQueue, build_id: str) -> Result<Option<DraftRecord>, EngineFault> {
+    if jobs.seals.contains(build_id) {
+        return .Ok(.None)
+    }
+    let .Some(rec) = ds.drafts.get_view(build_id) else {
+        return .Ok(.None)
+    }
+    let mb = std.bytes.of_str(rec.manifest_json)
+    if pe_codec.sha256(mb.view_of()) != rec.seal {
+        return .Err(EngineFault.new("corrupt_draft", "the draft of build ${build_id} changed on the drive"))
+    }
+    .Ok(.Some(rec.clone_draft()))
+}
+
+/// Returns the latest revision recorded for `build_id` across finished builds and drafts
+/// (`live/draft.rs::revision`).
+pub fn revision_for_build_or_draft(jobs: JobQueue, ds: DraftStore, build_id: str) -> Result<str, EngineFault> {
+    let best_rev: Option<str> = .None
+    let best_time: u64 = 0u64
+    let best_is_draft = false
+    if jobs.sealed_builds.get_view(build_id) is .Some(sb) {
+        best_rev = .Some(sb.revision.clone())
+        best_time = sb.created
+        best_is_draft = false
+    } else if jobs.seals.get_view(build_id) is .Some(seal) {
+        best_rev = .Some(seal.revision.clone())
+        best_time = 1u64
+        best_is_draft = false
+    }
+    if ds.drafts.get_view(build_id) is .Some(dr) {
+        let take = match best_rev {
+            .None => true
+            .Some(_) => dr.created > best_time || (dr.created == best_time && !best_is_draft)
+        }
+        if take {
+            best_rev = .Some(dr.revision.clone())
+        }
+    }
+    match best_rev {
+        .Some(r) => .Ok(r)
+        .None => .Err(EngineFault.new("unknown_build", "unknown build '${build_id}'"))
+    }
+}
+
+/// Resolves a manifest file for a draft or finished build (`crates/engine/src/live/update.rs::resolve_manifest_file`).
+/// A draft serves only `world.json`; every other file resolves from its finished `base` build folder.
+pub fn resolve_draft_manifest_file(
+    engine_root: str,
+    snap_path: str,
+    manifest_json: str,
+    build_id: str,
+    name: str,
+) -> Result<str, EngineFault> {
+    let clean = sanitize_rel_path(name)?
+    let mv = parse_json_obj(manifest_json)?
+    if clean != DRAFT_WORLD_FILE {
+        if j_opt_str(mv, "base") is .Some(base) {
+            if !is_valid_build_id(base) {
+                return .Err(EngineFault.new("invalid_manifest", "malformed draft base build id"))
+            }
+            return .Ok("${engine_root}/builds/${base}/app-${base}/${clean}")
+        }
+    }
+    if mv.get_view("files") is .Some(files_v) {
+        if files_v.get_view(clean) is .Some(item_v) {
+            if j_opt_str(item_v, "path") is .Some(rel) {
+                let safe_rel = sanitize_rel_path(rel)?
+                return .Ok("${snap_path}/${safe_rel}")
+            }
+        }
+    }
+    .Ok("${snap_path}/app-${build_id}/${clean}")
+}
+
+/// Verifies a draft snapshot before live swap (`crates/engine/src/live/build.rs::Snapshot::next`):
+/// ensures the finished `base` build exists (and is verified if not already checked) and verifies
+/// `sha256(world_bytes) == manifest["files"]["world.json"]["sha256"]`.
+pub fn verify_draft_next(
+    jobs: JobQueue,
+    draft: DraftRecord,
+    checked_builds: pe_codec.SortedMap<bool>,
+) -> Result<(), EngineFault> {
+    let mv = parse_json_obj(draft.manifest_json)?
+    let manifest_build = j_req_str(mv, "build")?
+    if manifest_build != draft.build_id {
+        return .Err(EngineFault.new("invalid_draft", "wrong build ID"))
+    }
+    if j_opt_str(mv, "base") is .Some(base) {
+        if !checked_builds.contains(base) && !jobs.seals.contains(base) {
+            return .Err(EngineFault.new("missing_base", "draft base build '${base}' is missing or unverified"))
+        }
+        let expected_sha = match mv.get_view("files") {
+            .Some(fv) => match fv.get_view(DRAFT_WORLD_FILE) {
+                .Some(wv) => j_req_str(wv, "sha256")?
+                .None => return .Err(EngineFault.new("invalid_draft", "missing world.json in draft manifest"))
+            }
+            .None => return .Err(EngineFault.new("invalid_draft", "missing files in draft manifest"))
+        }
+        if pe_codec.sha256(draft.world_bytes.view_of()) != expected_sha {
+            return .Err(EngineFault.new("digest_mismatch", "digest mismatch: world.json of a draft"))
+        }
+    }
+    .Ok(())
+}
+
+/// Creates a live draft for `revision` standing on `from_build` (`crates/engine/src/live/draft.rs::draft`).
+/// Chases `manifest["base"]` if `from_build` is itself a draft, checks `parts.b3`, `draft_obstacle`,
+/// compiled script digest (`orders.psbc` if present), and player template identity.
+pub fn DraftStore.create_draft(
+    mut ds: DraftStore,
+    store: ProjectStore,
+    jobs: JobQueue,
+    from_build: str,
+    revision: str,
+    compiled_script_bytes: Option<Vec<u8>>,
+) -> Result<DraftOutcome, EngineFault> {
+    // Resolve running build (draft or sealed whole build) and chase to finished `base`.
+    let base_id = match ds.find(jobs, from_build)? {
+        .Some(dr) => dr.base
+        .None => from_build.clone()
+    }
+    let .Some(base_snap) = jobs.sealed_builds.get_view(base_id) else {
+        return .Err(EngineFault.new("unknown_build", "unknown build '${from_build}'"))
+    }
+    let base_proj = store.read_revision(base_snap.revision)?
+    let next_proj = store.read_revision(revision)?
+
+    let .Some(parts_v) = base_snap.parts else {
+        return .Ok(DraftOutcome {
+            revision: revision.clone()
+            draft: false
+            build_id: .None
+            base: .None
+            reason: .Some("the build that runs was made by an earlier engine")
+        })
+    }
+    if draft_obstacle(base_proj, next_proj, parts_v.coarse) is .Some(why) {
+        return .Ok(DraftOutcome {
+            revision: revision.clone()
+            draft: false
+            build_id: .None
+            base: .None
+            reason: .Some(why)
+        })
+    }
+
+    // Check compiled script digest if the base build carries `orders.psbc`
+    if compiled_script_bytes is .Some(prog) {
+        let base_mv = parse_json_obj(base_snap.manifest_json)?
+        if base_mv.get_view("files") is .Some(fv) {
+            if fv.get_view("orders.psbc") is .Some(ov) {
+                if j_opt_str(ov, "sha256") is .Some(base_sha) {
+                    if pe_codec.sha256(prog.view_of()) != base_sha {
+                        return .Ok(DraftOutcome {
+                            revision: revision.clone()
+                            draft: false
+                            build_id: .None
+                            base: .None
+                            reason: .Some("the scripts changed")
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let world_bytes = std.bytes.of_str(next_proj.to_json())
+    let .Some(build_id) = parts_v.with_world(
+        base_snap.manifest_json,
+        next_proj,
+        world_bytes.view_of(),
+        base_snap.template,
+        base_snap.originals_only,
+    )? else {
+        return .Ok(DraftOutcome {
+            revision: revision.clone()
+            draft: false
+            build_id: .None
+            base: .None
+            reason: .Some("the build that runs has another player")
+        })
+    }
+    if !is_valid_build_id(build_id) {
+        return .Err(EngineFault.new("invalid_build_id", "invalid build id"))
+    }
+
+    let draft_manifest = build_draft_manifest_json(
+        base_snap.manifest_json,
+        build_id,
+        base_id,
+        next_proj,
+        world_bytes.view_of(),
+    )?
+    let manifest_bytes = std.bytes.of_str(draft_manifest)
+    let seal = pe_codec.sha256(manifest_bytes.view_of())
+
+    ds.clock += 1u64
+    let rec = DraftRecord {
+        build_id: build_id.clone()
+        revision: revision.clone()
+        base: base_id.clone()
+        seal
+        created: ds.clock
+        manifest_json: draft_manifest
+        world_bytes: move world_bytes
+    }
+
+    // Move updated build_id to newest slot in `order`
+    let next_order = Vec.with_capacity<str>(ds.order.len() + 1u64)
+    for i in 0u64..ds.order.len() {
+        if ds.order[i] != build_id { next_order.push(ds.order[i].clone()) }
+    }
+    next_order.push(build_id.clone())
+    ds.order = move next_order
+    let _ = ds.drafts.insert(build_id.clone(), move rec)
+    let _ = ds.tidy(DRAFT_KEPT)
+
+    .Ok(DraftOutcome {
+        revision: revision.clone()
+        draft: true
+        build_id: .Some(build_id)
+        base: .Some(base_id)
+        reason: .None
+    })
+}
+
+/// Removes a draft and records rollback when its background whole build fails or produces
+/// a different build ID than predicted (`91c947034`).
+pub fn DraftStore.rollback_draft(mut ds: DraftStore, draft_build_id: str) -> bool {
+    let existed = ds.drafts.remove(draft_build_id).is_some()
+    let next_order = Vec.with_capacity<str>(ds.order.len())
+    for i in 0u64..ds.order.len() {
+        if ds.order[i] != draft_build_id { next_order.push(ds.order[i].clone()) }
+    }
+    ds.order = move next_order
+    if existed { ds.rollbacks += 1u64 }
+    existed
+}
+
+/// Persists a draft's `app-<build>/world.json` and `manifest.json` under `<root>/.engine/drafts/<build>/`.
+pub fn write_draft_to_disk(project_root: str, rec: DraftRecord) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    if !is_valid_build_id(rec.build_id) {
+        return .Err(EngineFault.new("invalid_build_id", "invalid build id"))
+    }
+    let folder = "${project_root}/.engine/drafts/${rec.build_id}"
+    let app_dir = "${folder}/app-${rec.build_id}"
+    std.sys.Fs.make_dir_all(app_dir) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to create draft directory"))
+    }
+    std.sys.Fs.write("${app_dir}/${DRAFT_WORLD_FILE}", rec.world_bytes) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to write draft world.json"))
+    }
+    std.sys.Fs.write("${folder}/manifest.json", std.bytes.of_str(rec.manifest_json)) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to write draft manifest.json"))
+    }
+    .Ok(folder)
+}

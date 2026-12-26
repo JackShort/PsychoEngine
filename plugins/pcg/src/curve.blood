@@ -1,0 +1,606 @@
+/// Adaptive arc-length splines (`Bezier`, `CatmullRom`, `Linear`) with parallel-transport
+/// frames, periodic closed-curve seam twist distribution, terrain conformance, and
+/// `SimPool` parallel batch sampling (1:1 port of `plugins/pcg/src/gen/curve.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const MAX_ARC_POINTS: u64 = 32_769u64
+
+@derive(Copy, Eq, Show)
+pub enum CurveKind {
+    CatmullRom
+    Bezier
+    Linear
+}
+
+pub fn CurveKind.from_str(s: str) -> CurveKind fails { PcgError } {
+    if s == "catmullRom" { return .CatmullRom }
+    if s == "bezier" { return .Bezier }
+    if s == "linear" { return .Linear }
+    fail pcg_err("Unknown curve kind $s")
+}
+
+pub fn CurveKind.name(k: CurveKind) -> str {
+    match k { .CatmullRom => "catmullRom", .Bezier => "bezier", .Linear => "linear" }
+}
+
+@derive(Eq)
+pub struct Curve {
+    pub kind: CurveKind
+    pub points: Vec<[f32; 3]>
+    pub closed: bool
+    pub conform: bool
+    pub tension: f32
+    pub widths: Vec<f32>
+    pub twist: Vec<f32>
+    pub elevation: Vec<f32>
+    pub up: [f32; 3]
+    pub tolerance: f32
+}
+
+pub fn Curve.default() -> Curve {
+    Curve {
+        kind: .CatmullRom
+        points: Vec.new<[f32; 3]>()
+        closed: false
+        conform: false
+        tension: 0.0f32
+        widths: Vec.new<f32>()
+        twist: Vec.new<f32>()
+        elevation: Vec.new<f32>()
+        up: Y_UP_F32
+        tolerance: 0.0005f32
+    }
+}
+
+pub fn Curve.clone_curve(c: Curve) -> Curve {
+    let ws = Vec.with_capacity<f32>(c.widths.len())
+    for i in 0u64..c.widths.len() { ws.push(c.widths[i]) }
+    let ts = Vec.with_capacity<f32>(c.twist.len())
+    for i in 0u64..c.twist.len() { ts.push(c.twist[i]) }
+    let es = Vec.with_capacity<f32>(c.elevation.len())
+    for i in 0u64..c.elevation.len() { es.push(c.elevation[i]) }
+    Curve {
+        kind: c.kind
+        points: clone_vec3_list(c.points.view_of())
+        closed: c.closed
+        conform: c.conform
+        tension: c.tension
+        widths: move ws
+        twist: move ts
+        elevation: move es
+        up: c.up
+        tolerance: c.tolerance
+    }
+}
+
+pub fn Curve.to_json(c: Curve) -> std.json.Value {
+    let o = JObj.new()
+    o.put("kind", jstr(c.kind.name()))
+    let ps = Vec.with_capacity<std.json.Value>(c.points.len())
+    for i in 0u64..c.points.len() { ps.push(jvec3(c.points[i])) }
+    o.put("points", jlist(move ps))
+    o.put("closed", jbool(c.closed))
+    o.put("conform", jbool(c.conform))
+    o.put("tension", jf32(c.tension))
+    let ws = Vec.with_capacity<std.json.Value>(c.widths.len())
+    for i in 0u64..c.widths.len() { ws.push(jf32(c.widths[i])) }
+    o.put("widths", jlist(move ws))
+    let ts = Vec.with_capacity<std.json.Value>(c.twist.len())
+    for i in 0u64..c.twist.len() { ts.push(jf32(c.twist[i])) }
+    o.put("twist", jlist(move ts))
+    let es = Vec.with_capacity<std.json.Value>(c.elevation.len())
+    for i in 0u64..c.elevation.len() { es.push(jf32(c.elevation[i])) }
+    o.put("elevation", jlist(move es))
+    o.put("up", jvec3(c.up))
+    o.put("tolerance", jf32(c.tolerance))
+    o.build()
+}
+
+pub fn Curve.from_json(v: std.json.Value) -> Curve fails { PcgError } {
+    jcheck_fields(v, ["kind", "points", "closed", "conform", "tension", "widths", "twist", "elevation", "up", "tolerance"], "Curve")?
+    let c = Curve.default()
+    if jget_str(v, "kind") is .Some(s) { c.kind = CurveKind.from_str(s)? }
+    let .Some(pv) = jget(v, "points") else { fail pcg_err("Curve requires points") }
+    match pv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(p) = j_as_vec3_f32(items[i]) else { fail pcg_err("Invalid curve point") }
+                c.points.push(p)
+            }
+        }
+        _ => fail pcg_err("Curve.points must be an array")
+    }
+    if jget_bool(v, "closed") is .Some(b) { c.closed = b }
+    if jget_bool(v, "conform") is .Some(b) { c.conform = b }
+    if jget_f32(v, "tension") is .Some(x) { c.tension = x }
+    if jget(v, "widths") is .Some(wv) { c.widths = j_as_f32_vec(wv) ?? Vec.new<f32>() }
+    if jget(v, "twist") is .Some(tv) { c.twist = j_as_f32_vec(tv) ?? Vec.new<f32>() }
+    if jget(v, "elevation") is .Some(ev) { c.elevation = j_as_f32_vec(ev) ?? Vec.new<f32>() }
+    if jget(v, "up") is .Some(uv) { if j_as_vec3_f32(uv) is .Some(a) { c.up = a } }
+    if jget_f32(v, "tolerance") is .Some(x) { c.tolerance = x }
+    c
+}
+
+@derive(Eq)
+pub struct Sampling {
+    pub segments: Option<u64>
+    pub parameters: Vec<f64>
+    pub fractions: Vec<f64>
+    pub distances: Vec<f64>
+}
+
+pub fn Sampling.default() -> Sampling {
+    Sampling {
+        segments: .None
+        parameters: Vec.new<f64>()
+        fractions: Vec.new<f64>()
+        distances: Vec.new<f64>()
+    }
+}
+
+pub fn Sampling.from_json(v: std.json.Value) -> Sampling fails { PcgError } {
+    jcheck_fields(v, ["segments", "parameters", "fractions", "distances"], "Sampling")?
+    let s = Sampling.default()
+    s.segments = jget_u64(v, "segments")
+    if jget(v, "parameters") is .Some(pv) { s.parameters = j_as_f64_vec(pv) ?? Vec.new<f64>() }
+    if jget(v, "fractions") is .Some(fv) { s.fractions = j_as_f64_vec(fv) ?? Vec.new<f64>() }
+    if jget(v, "distances") is .Some(dv) { s.distances = j_as_f64_vec(dv) ?? Vec.new<f64>() }
+    s
+}
+
+@derive(Copy, Eq, Show)
+pub struct CurveSample {
+    pub parameter: f64
+    pub fraction: f64
+    pub distance: f64
+    pub position: [f32; 3]
+    pub tangent: [f32; 3]
+    pub right: [f32; 3]
+    pub up: [f32; 3]
+    pub rotation: [f32; 4]
+    pub width: f32
+    pub twist: f32
+    pub elevation: f32
+}
+
+pub fn CurveSample.zero() -> CurveSample {
+    CurveSample {
+        parameter: 0.0, fraction: 0.0, distance: 0.0
+        position: [0.0f32; 3], tangent: [0.0f32, 0.0f32, -1.0f32]
+        right: [1.0f32, 0.0f32, 0.0f32], up: Y_UP_F32
+        rotation: UNIT_QUAT_F32
+        width: 1.0f32, twist: 0.0f32, elevation: 0.0f32
+    }
+}
+
+pub fn CurveSample.to_json(s: CurveSample) -> std.json.Value {
+    let o = JObj.new()
+    o.put("parameter", jf64(s.parameter))
+    o.put("fraction", jf64(s.fraction))
+    o.put("distance", jf64(s.distance))
+    o.put("position", jvec3(s.position))
+    o.put("tangent", jvec3(s.tangent))
+    o.put("right", jvec3(s.right))
+    o.put("up", jvec3(s.up))
+    o.put("rotation", jvec4(s.rotation))
+    o.put("width", jf32(s.width))
+    o.put("twist", jf32(s.twist))
+    o.put("elevation", jf32(s.elevation))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+priv struct ArcNode {
+    pub u: f64
+    pub distance: f64
+    pub tangent: pe_math.DVec3
+    pub right: pe_math.DVec3
+}
+
+pub struct ArcTable {
+    pub curve: Curve
+    pub terrain: Terrain
+    priv nodes: Vec<ArcNode>
+    priv seam: f64
+}
+
+@deterministic
+pub fn Curve.spans(c: Curve) -> u64 {
+    let end: u64 = if c.closed { 0u64 } else { 1u64 }
+    if c.points.len() <= end { return 0u64 }
+    let div: u64 = if c.kind == .Bezier { 3u64 } else { 1u64 }
+    (c.points.len() - end) / div
+}
+
+priv fn check_channel(label: str, values: [f32], expected: u64, lo: f32, hi: f32) fails { PcgError } {
+    if values.len() > 1u64 && values.len() != expected {
+        fail pcg_err("$label requires a constant or $expected anchor values in [$lo,$hi]")
+    }
+    for i in 0u64..values.len() {
+        let v = values[i]
+        if !std.f32.is_finite(v) || v < lo || v > hi {
+            fail pcg_err("$label requires a constant or $expected anchor values in [$lo,$hi]")
+        }
+    }
+}
+
+pub fn Curve.validate(c: Curve) fails { PcgError } {
+    let n = c.points.len()
+    if n < 2u64 || n > 769u64 {
+        fail pcg_err("Expected 2–769 curve points within ±4096 m")
+    }
+    for i in 0u64..n {
+        if !checked_point(c.points[i]) {
+            fail pcg_err("Expected 2–769 curve points within ±4096 m")
+        }
+    }
+    let end: u64 = if c.closed { 0u64 } else { 1u64 }
+    let spans = c.spans()
+    if spans == 0u64 || spans > 256u64
+        || (c.kind == .Bezier && n != 3u64 * spans + end)
+        || (c.kind != .Bezier && c.closed && n < 3u64)
+    {
+        fail pcg_err("Expected 1–256 spans, 3n+1 Bezier controls (3n when closed), or at least 3 closed linear or Catmull–Rom points")
+    }
+    if !std.f32.is_finite(c.tolerance) || c.tolerance < 0.00001f32 || c.tolerance > 0.1f32
+        || !std.f32.is_finite(c.tension) || c.tension < 0.0f32 || c.tension > 1.0f32
+        || !checked_point(c.up) || vector(c.up).length_squared() < EPS_F64
+    {
+        fail pcg_err("Expected a nonzero up vector, tension 0–1 and arc tolerance 0.00001–0.1 m")
+    }
+    check_channel("widths", c.widths.view_of(), spans + end, 0.001f32, 1024.0f32)?
+    check_channel("twist", c.twist.view_of(), spans + end, -36000.0f32, 36000.0f32)?
+    check_channel("elevation", c.elevation.view_of(), spans + end, -1024.0f32, 1024.0f32)?
+}
+
+@deterministic
+priv fn Curve.point(c: Curve, i: u64) -> pe_math.DVec3 {
+    vector(c.points[i % c.points.len()])
+}
+
+@deterministic
+priv fn Curve.split_u(c: Curve, u: f64) -> (u64, f64) {
+    let raw = if u <= 0.0 { 0u64 } else { u.to_u64() }
+    let sp = c.spans()
+    let i = if raw >= sp { sp - 1u64 } else { raw }
+    (i, u - i.to_f64())
+}
+
+@deterministic
+pub fn Curve.channel(c: Curve, values: [f32], u: f64, default_val: f64) -> (f64, f64) {
+    if values.is_empty() { return (default_val, 0.0) }
+    let (i, t) = c.split_u(u)
+    let a = values[i % values.len()].to_f64()
+    let b = values[(i + 1u64) % values.len()].to_f64()
+    (a + (b - a) * t, b - a)
+}
+
+@deterministic
+priv fn Curve.base(c: Curve, u: f64) -> (pe_math.DVec3, pe_math.DVec3) {
+    let (i, t) = c.split_u(u)
+    let v = 1.0 - t
+    match c.kind {
+        .Bezier => {
+            let start = i * 3u64
+            let a = c.point(start)
+            let b = c.point(start + 1u64)
+            let cc = c.point(start + 2u64)
+            let d = c.point(start + 3u64)
+            let pos = a.scale(v * v * v)
+                .add(b.scale(3.0 * v * v * t))
+                .add(cc.scale(3.0 * v * t * t))
+                .add(d.scale(t * t * t))
+            let deriv = b.sub(a).scale(v * v)
+                .add(cc.sub(b).scale(2.0 * v * t))
+                .add(d.sub(cc).scale(t * t))
+                .scale(3.0)
+            (pos, deriv)
+        }
+        .Linear => {
+            let a = c.point(i)
+            let b = c.point(i + 1u64)
+            (a.lerp(b, t), b.sub(a))
+        }
+        .CatmullRom => {
+            let n = c.points.len()
+            let b = c.point(i)
+            let cc = c.point(i + 1u64)
+            let a = if i == 0u64 && !c.closed { b.scale(2.0).sub(cc) } else { c.point(i + n - 1u64) }
+            let d = if i + 2u64 == n && !c.closed { cc.scale(2.0).sub(b) } else { c.point(i + 2u64) }
+            let k = (1.0 - c.tension.to_f64()) * 0.5
+            let m = cc.sub(a).scale(k)
+            let nn = d.sub(b).scale(k)
+            let x = b.sub(cc).scale(2.0).add(m).add(nn)
+            let y = cc.sub(b).scale(3.0).sub(m.scale(2.0)).sub(nn)
+            let pos = b.add(x.scale(t).add(y).scale(t).add(m).scale(t))
+            let deriv = x.scale(3.0 * t).add(y.scale(2.0)).scale(t).add(m)
+            (pos, deriv)
+        }
+    }
+}
+
+@deterministic
+pub fn Curve.position(c: Curve, terrain: Terrain, u: f64) -> pe_math.DVec3 {
+    let (p, _d) = c.base(u)
+    let (elev, _de) = c.channel(c.elevation.view_of(), u, 0.0)
+    p.y = p.y + elev
+    if c.conform {
+        p.y = p.y + terrain.height(p.x.to_f32(), p.z.to_f32()).to_f64()
+    }
+    p
+}
+
+@deterministic
+pub fn Curve.tangent(c: Curve, terrain: Terrain, u: f64) -> pe_math.DVec3 fails { PcgError } {
+    let (p, d) = c.base(u)
+    let (_elev, de) = c.channel(c.elevation.view_of(), u, 0.0)
+    d.y = d.y + de
+    if c.conform {
+        let n = terrain.normal(p.x.to_f32(), p.z.to_f32()).as_dvec3()
+        d.y = d.y - (d.x * n.x + d.z * n.z) / n.y
+    }
+    if d.length_squared() > EPS_F64 {
+        return d.normalize()
+    }
+    let pos = c.position(terrain, u)
+    let start = c.position(terrain, pe_math.f64_max(u - 1.0e-4, 0.0))
+    let end = c.position(terrain, pe_math.f64_min(u + 1.0e-4, c.spans().to_f64()))
+    if dvec3_try_normalize(end.sub(pos)) is .Some(v) { return v }
+    if dvec3_try_normalize(pos.sub(start)) is .Some(v) { return v }
+    fail pcg_err("Curve has no tangent at span $u")
+}
+
+/// Conservative horizontal support including Catmull–Rom overshoot via cubic Bezier control hull.
+@deterministic
+pub fn Curve.footprint(c: Curve) -> [f32; 4] fails { PcgError } {
+    c.validate()?
+    let lo = pe_math.DVec3.splat(1.0e300)
+    let hi = pe_math.DVec3.splat(-1.0e300)
+    for i in 0u64..c.spans() {
+        let u = i.to_f64()
+        let (a, _) = c.base(u)
+        let (p, _) = c.base(u + 1.0 / 3.0)
+        let (q, _) = c.base(u + 2.0 / 3.0)
+        let (b, _) = c.base(u + 1.0)
+        let x = p.scale(18.0).sub(q.scale(9.0)).sub(a.scale(5.0)).add(b.scale(2.0)).scale(1.0 / 6.0)
+        let y = q.scale(18.0).sub(p.scale(9.0)).sub(b.scale(5.0)).add(a.scale(2.0)).scale(1.0 / 6.0)
+        let pts: [pe_math.DVec3; 4] = [a, x, y, b]
+        for k in 0u64..4u64 {
+            lo = lo.min(pts[k])
+            hi = hi.max(pts[k])
+        }
+    }
+    [lo.x.to_f32(), lo.z.to_f32(), hi.x.to_f32(), hi.z.to_f32()]
+}
+
+@deterministic
+priv fn transport_frame(from: pe_math.DVec3, to: pe_math.DVec3, right: pe_math.DVec3) -> pe_math.DVec3 {
+    let dir = if from.dot(to) < -0.999999 {
+        right
+    } else {
+        dquat_from_rotation_arc(from, to).mul_vec3(right)
+    }
+    let proj = dir.sub(to.scale(dir.dot(to)))
+    dvec3_try_normalize(proj) ?? dvec3_any_orthonormal(to)
+}
+
+@deterministic
+priv fn ArcTable.right_for(table: ArcTable, node: ArcNode, tangent: pe_math.DVec3) -> pe_math.DVec3 {
+    if table.curve.conform {
+        if dvec3_try_normalize(tangent.cross(vector(table.curve.up))) is .Some(r) {
+            return r
+        }
+    }
+    transport_frame(node.tangent, tangent, node.right)
+}
+
+@deterministic
+priv fn ArcTable.subdivide(
+    mut table: ArcTable,
+    lo: f64,
+    hi: f64,
+    start: pe_math.DVec3,
+    end: pe_math.DVec3,
+    depth: u64,
+) fails { PcgError } {
+    if table.nodes.len() >= MAX_ARC_POINTS {
+        fail pcg_err("Curve exceeds 32768 arc intervals. Split it or increase tolerance")
+    }
+    let mid = (lo + hi) * 0.5
+    let point = table.curve.position(table.terrain, mid)
+    let tol = table.curve.tolerance.to_f64()
+    let chord = end.sub(start)
+    let too_long = table.curve.conform && (chord.x * chord.x + chord.z * chord.z > 0.0625)
+    let mid_chord = start.add(end).scale(0.5)
+    if depth < 15u64 && (too_long || dvec3_dist_sq(point, mid_chord) > tol * tol) {
+        table.subdivide(lo, mid, start, point, depth + 1u64)?
+        table.subdivide(mid, hi, point, end, depth + 1u64)?
+    } else {
+        let last = table.nodes[table.nodes.len() - 1u64]
+        let tangent = table.curve.tangent(table.terrain, hi)?
+        let right = table.right_for(last, tangent)
+        let distance = last.distance + chord.length()
+        table.nodes.push(ArcNode { u: hi, distance, tangent, right })
+    }
+}
+
+@deterministic
+pub fn Curve.prepare(c: Curve, terrain: Terrain) -> ArcTable fails { PcgError } {
+    c.validate()?
+    if c.conform {
+        terrain.validate()?
+        if terrain.form == .Void {
+            fail pcg_err("Cannot conform a curve to void terrain")
+        }
+    }
+    let table = ArcTable {
+        curve: c.clone_curve()
+        terrain: terrain.clone_terrain()
+        nodes: Vec.new<ArcNode>()
+        seam: 0.0
+    }
+    let tangent = table.curve.tangent(table.terrain, 0.0)?
+    let right = dvec3_try_normalize(tangent.cross(vector(table.curve.up))) ?? dvec3_any_orthonormal(tangent)
+    table.nodes.push(ArcNode { u: 0.0, distance: 0.0, tangent, right })
+    let p = table.curve.position(table.terrain, 0.0)
+    for seg in 0u64..table.curve.spans() {
+        let initial = table.length()
+        for j in 0u64..8u64 {
+            let lo = seg.to_f64() + j.to_f64() * 0.125
+            let end = table.curve.position(table.terrain, lo + 0.125)
+            table.subdivide(lo, lo + 0.125, p, end, 0u64)?
+            p = end
+        }
+        if table.length() - initial < 0.00001 {
+            fail pcg_err("Zero-length curve span $seg")
+        }
+    }
+    if table.curve.closed {
+        let first = table.nodes[0u64]
+        let last = table.nodes[table.nodes.len() - 1u64]
+        let end = transport_frame(last.tangent, first.tangent, last.right)
+        table.seam = dvec2_to_angle(pe_math.DVec2.new(
+            end.dot(first.right),
+            first.tangent.dot(end.cross(first.right)),
+        ))
+    }
+    table
+}
+
+@inline pub fn ArcTable.length(t: ArcTable) -> f64 { t.nodes[t.nodes.len() - 1u64].distance }
+@inline pub fn ArcTable.intervals(t: ArcTable) -> u64 { t.nodes.len() - 1u64 }
+
+@deterministic
+priv fn ArcTable.sample_at(table: ArcTable, u: f64, distance: f64, near: ArcNode) -> CurveSample fails { PcgError } {
+    let c = table.curve
+    let len = table.length()
+    let fraction = distance / len
+    let parameter = u / c.spans().to_f64()
+    let (twist, _) = c.channel(c.twist.view_of(), u, 0.0)
+    let position = c.position(table.terrain, u)
+    let is_seam = c.closed && fraction == 1.0
+    let tangent = if is_seam { table.nodes[0u64].tangent } else { c.tangent(table.terrain, u)? }
+    let right = if is_seam {
+        spin(tangent, f64_to_rad(twist)).mul_vec3(table.nodes[0u64].right)
+    } else {
+        spin(tangent, f64_to_rad(twist) + table.seam * fraction).mul_vec3(table.right_for(near, tangent))
+    }
+    let up = right.cross(tangent).normalize()
+    let m = pe_math.DMat3.from_cols(right, up, tangent.neg())
+    let q = dquat_from_mat3(m).normalize()
+    let q_pos = if q.w < 0.0 { pe_math.DQuat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } } else { q }
+    let (width, _) = c.channel(c.widths.view_of(), u, 1.0)
+    let (elev, _) = c.channel(c.elevation.view_of(), u, 0.0)
+    CurveSample {
+        parameter, fraction, distance
+        position: xyz(position)
+        tangent: xyz(tangent)
+        right: xyz(right)
+        up: xyz(up)
+        rotation: dquat_to_f32_array(q_pos)
+        width: width.to_f32()
+        twist: twist.to_f32()
+        elevation: elev.to_f32()
+    }
+}
+
+@deterministic
+pub fn ArcTable.at_distance(table: ArcTable, distance: f64) -> CurveSample fails { PcgError } {
+    let len = table.length()
+    if !std.f64.is_finite(distance) || distance < 0.0 || distance > len {
+        fail pcg_err("Expected distance 0–$len m")
+    }
+    // partition_point(|n| n.distance <= distance) clamped to [1, len-1]
+    let lo: u64 = 0u64
+    let hi: u64 = table.nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if table.nodes[mid].distance <= distance { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = if lo < 1u64 { 1u64 } else if lo >= table.nodes.len() { table.nodes.len() - 1u64 } else { lo }
+    let a = table.nodes[idx - 1u64]
+    let b = table.nodes[idx]
+    let t = if b.distance == a.distance { 1.0 } else { (distance - a.distance) / (b.distance - a.distance) }
+    table.sample_at(a.u + (b.u - a.u) * t, distance, a)?
+}
+
+@deterministic
+pub fn ArcTable.at_parameter(table: ArcTable, parameter: f64) -> CurveSample fails { PcgError } {
+    if !std.f64.is_finite(parameter) || parameter < 0.0 || parameter > 1.0 {
+        fail pcg_err("Expected parameter in [0,1]")
+    }
+    let u = parameter * table.curve.spans().to_f64()
+    let lo: u64 = 0u64
+    let hi: u64 = table.nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if table.nodes[mid].u <= u { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = if lo < 1u64 { 1u64 } else if lo >= table.nodes.len() { table.nodes.len() - 1u64 } else { lo }
+    let a = table.nodes[idx - 1u64]
+    let b = table.nodes[idx]
+    let dist = a.distance + (b.distance - a.distance) * ((u - a.u) / (b.u - a.u))
+    table.sample_at(u, dist, a)?
+}
+
+@deterministic
+pub fn ArcTable.samples(table: ArcTable, request: Sampling) -> Vec<CurveSample> fails { PcgError } {
+    let modes: u64 = (if request.segments is .Some(_) { 1u64 } else { 0u64 })
+        + (if !request.parameters.is_empty() { 1u64 } else { 0u64 })
+        + (if !request.fractions.is_empty() { 1u64 } else { 0u64 })
+        + (if !request.distances.is_empty() { 1u64 } else { 0u64 })
+    if modes > 1u64 || request.parameters.len() + request.fractions.len() + request.distances.len() > 4097u64 {
+        fail pcg_err("Choose segments or up to 4097 parameters, fractions or distances")
+    }
+    if !request.parameters.is_empty() {
+        let out = Vec.with_capacity<CurveSample>(request.parameters.len())
+        for i in 0u64..request.parameters.len() { out.push(table.at_parameter(request.parameters[i])?) }
+        return out
+    }
+    if !request.distances.is_empty() {
+        let out = Vec.with_capacity<CurveSample>(request.distances.len())
+        for i in 0u64..request.distances.len() { out.push(table.at_distance(request.distances[i])?) }
+        return out
+    }
+    if !request.fractions.is_empty() {
+        let len = table.length()
+        let out = Vec.with_capacity<CurveSample>(request.fractions.len())
+        for i in 0u64..request.fractions.len() { out.push(table.at_distance(len * request.fractions[i])?) }
+        return out
+    }
+    let n = request.segments ?? 32u64
+    if n < 1u64 || n > 4096u64 {
+        fail pcg_err("Expected 1–4096 intervals")
+    }
+    let len = table.length()
+    let out = Vec.with_capacity<CurveSample>(n + 1u64)
+    for i in 0u64..=n {
+        out.push(table.at_distance(len * (i.to_f64() / n.to_f64()))?)
+    }
+    out
+}
+
+/// Deterministic `SimPool`-parallel uniform distance curve sampler (bit-exact across 1/2/4/8 threads).
+@deterministic
+pub fn ArcTable.samples_parallel(table: ArcTable, segments: u64) -> Vec<CurveSample> fails { PcgError } {
+    if segments < 1u64 || segments > 4096u64 {
+        fail pcg_err("Expected 1–4096 intervals")
+    }
+    let total = segments + 1u64
+    let len = table.length()
+    let out = Vec.with_capacity<CurveSample>(total)
+    for _ in 0u64..total { out.push(CurveSample.zero()) }
+    let chunk: u64 = 32u64
+    std.sync.SimPool.par_chunks_mut<CurveSample>(mut out.items.slice_mut(0u64, total), chunk, |chunk_idx, mut dst| {
+        let base = chunk_idx * chunk
+        for k in 0u64..dst.len() {
+            let idx = base + k
+            let d = len * (idx.to_f64() / segments.to_f64())
+            if (try table.at_distance(d)) is .Ok(s) {
+                dst[k] = s
+            }
+        }
+    })
+    out
+}

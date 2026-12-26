@@ -1,0 +1,482 @@
+/// Pure-Venom `@deterministic` port of `examples/programs/after-hours.game.psy` + `examples/after-hours/game.json`.
+///
+/// Streetball free-throw & perimeter shooting challenge: 5 makes in 8 attempts across 8 court spots,
+/// shot charge-timing error curve, 2-substep parabolic ball kinematics + floor/rim bounce collision,
+/// rim-plane crossing interpolation (`x*x + z*z < 0.0175`), net ripple animation, and HUD telemetry.
+namespace pe_examples
+
+pub const AFTER_HOURS_STATE_SCHEMA: str = "after_hours.state.v1:made,attempts,air,charge,target,release,scored,touched,net,cut,x,z,streak,ball,vel"
+
+@deterministic
+priv fn after_hours_spot(idx: u64) -> Vec2 {
+    if idx == 0u64 { Vec2.new(0.0f32, 4.6f32) }
+    else if idx == 1u64 { Vec2.new(-2.3f32, 4.5f32) }
+    else if idx == 2u64 { Vec2.new(2.15f32, 5.5f32) }
+    else if idx == 3u64 { Vec2.new(-3.35f32, 3.5f32) }
+    else if idx == 4u64 { Vec2.new(0.0f32, 5.8f32) }
+    else if idx == 5u64 { Vec2.new(2.5f32, 3.6f32) }
+    else if idx == 6u64 { Vec2.new(-1.1f32, 5.3f32) }
+    else { Vec2.new(0.0f32, 4.6f32) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AfterHoursInput {
+    pub move_x: f64
+    pub move_y: f64
+    pub shoot: bool
+}
+
+@deterministic
+pub fn AfterHoursInput.default() -> AfterHoursInput {
+    AfterHoursInput { move_x: 0.0, move_y: 0.0, shoot: false }
+}
+
+/// Canonical persistent simulation state for `AfterHoursGame`.
+pub struct AfterHoursState {
+    pub made: i32
+    pub attempts: i32
+    pub air: i32
+    pub charge: i32
+    pub target: i32
+    pub release: i32
+    pub scored: bool
+    pub touched: bool
+    pub net: i32
+    pub cut: bool
+    pub call: str
+    pub x: f64
+    pub z: f64
+    pub streak: i32
+    pub ball_pos: Vec3
+    pub ball_vel: Vec3
+    pub last_pos: Vec3
+    pub mesh_scale: Vec3
+    pub camera: CameraOut
+    pub input: AfterHoursInput
+    pub use_route_input: bool
+}
+
+pub fn AfterHoursState.default() -> AfterHoursState {
+    let init_ball = Vec3.new(0.13f32, 1.39f32, 4.42f32)
+    AfterHoursState {
+        made: 0i32
+        attempts: 0i32
+        air: 0i32
+        charge: 0i32
+        target: 42i32
+        release: 0i32
+        scored: false
+        touched: false
+        net: 0i32
+        cut: false
+        call: ""
+        x: 0.0
+        z: 4.6
+        streak: 0i32
+        ball_pos: init_ball
+        ball_vel: Vec3.ZERO
+        last_pos: init_ball
+        mesh_scale: Vec3.ONE
+        camera: CameraOut.default()
+        input: AfterHoursInput.default()
+        use_route_input: false
+    }
+}
+
+pub fn AfterHoursState.clone_ah(s: AfterHoursState) -> AfterHoursState {
+    AfterHoursState {
+        made: s.made
+        attempts: s.attempts
+        air: s.air
+        charge: s.charge
+        target: s.target
+        release: s.release
+        scored: s.scored
+        touched: s.touched
+        net: s.net
+        cut: s.cut
+        call: s.call.clone()
+        x: s.x
+        z: s.z
+        streak: s.streak
+        ball_pos: s.ball_pos
+        ball_vel: s.ball_vel
+        last_pos: s.last_pos
+        mesh_scale: s.mesh_scale
+        camera: s.camera
+        input: s.input
+        use_route_input: s.use_route_input
+    }
+}
+
+/// Pure-Venom `world.GameplayModule` implementing `After Hours`.
+pub struct AfterHoursGame {
+    pub state: AfterHoursState
+    pub revision: u32
+    pub layout_schema: str
+}
+
+pub fn AfterHoursGame.new() -> AfterHoursGame {
+    AfterHoursGame {
+        state: AfterHoursState.default()
+        revision: 1u32
+        layout_schema: AFTER_HOURS_STATE_SCHEMA
+    }
+}
+
+pub fn AfterHoursGame.with_revision(rev: u32, schema: str) -> AfterHoursGame {
+    AfterHoursGame {
+        state: AfterHoursState.default()
+        revision: rev
+        layout_schema: schema.clone()
+    }
+}
+
+impl world.GameplayModule for AfterHoursGame {
+    fn abi_tag(m: AfterHoursGame) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new(
+            "after-hours.game.venom",
+            m.layout_schema,
+            world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+        )
+    }
+
+    fn module_id(_m: AfterHoursGame) -> str { "after-hours.game.venom" }
+
+    fn clone_module(m: AfterHoursGame) -> AfterHoursGame {
+        AfterHoursGame {
+            state: m.state.clone_ah()
+            revision: m.revision
+            layout_schema: m.layout_schema.clone()
+        }
+    }
+
+    fn snapshot_state_json(m: AfterHoursGame) -> str {
+        let s = m.state
+        let jb = world.JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"made\":")
+        jb.push_i64(s.made.to_i64())
+        jb.push_raw(",\"attempts\":")
+        jb.push_i64(s.attempts.to_i64())
+        jb.push_raw(",\"air\":")
+        jb.push_i64(s.air.to_i64())
+        jb.push_raw(",\"charge\":")
+        jb.push_i64(s.charge.to_i64())
+        jb.push_raw(",\"target\":")
+        jb.push_i64(s.target.to_i64())
+        jb.push_raw(",\"release\":")
+        jb.push_i64(s.release.to_i64())
+        jb.push_raw(",\"scored\":")
+        jb.push_bool(s.scored)
+        jb.push_raw(",\"touched\":")
+        jb.push_bool(s.touched)
+        jb.push_raw(",\"net\":")
+        jb.push_i64(s.net.to_i64())
+        jb.push_raw(",\"cut\":")
+        jb.push_bool(s.cut)
+        jb.push_raw(",\"call\":")
+        jb.push_str(s.call)
+        jb.push_raw(",\"x\":")
+        jb.push_f64(s.x)
+        jb.push_raw(",\"z\":")
+        jb.push_f64(s.z)
+        jb.push_raw(",\"streak\":")
+        jb.push_i64(s.streak.to_i64())
+        jb.push_raw(",\"ball\":")
+        push_vec3_json(mut jb, s.ball_pos)
+        jb.push_raw(",\"vel\":")
+        push_vec3_json(mut jb, s.ball_vel)
+        jb.push_raw(",\"last\":")
+        push_vec3_json(mut jb, s.last_pos)
+        jb.push_raw(",\"meshScale\":")
+        push_vec3_json(mut jb, s.mesh_scale)
+        jb.push_raw(",\"camera\":")
+        push_camera_json(mut jb, s.camera)
+        jb.push_raw(",\"in\":{\"mx\":")
+        jb.push_f64(s.input.move_x)
+        jb.push_raw(",\"my\":")
+        jb.push_f64(s.input.move_y)
+        jb.push_raw(",\"shoot\":")
+        jb.push_bool(s.input.shoot)
+        jb.push_raw(",\"route\":")
+        jb.push_bool(s.use_route_input)
+        jb.push_raw("}}")
+        jb.into_str()
+    }
+
+    fn restore_state_json(mut m: AfterHoursGame, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid AfterHoursState JSON" })
+        }
+        let next = AfterHoursState.default()
+        next.made = j_i64(v, "made", 0i64).to_i32()
+        next.attempts = j_i64(v, "attempts", 0i64).to_i32()
+        next.air = j_i64(v, "air", 0i64).to_i32()
+        next.charge = j_i64(v, "charge", 0i64).to_i32()
+        next.target = j_i64(v, "target", 42i64).to_i32()
+        next.release = j_i64(v, "release", 0i64).to_i32()
+        next.scored = j_bool(v, "scored", false)
+        next.touched = j_bool(v, "touched", false)
+        next.net = j_i64(v, "net", 0i64).to_i32()
+        next.cut = j_bool(v, "cut", false)
+        next.call = j_str(v, "call", "")
+        next.x = j_f64(v, "x", 0.0)
+        next.z = j_f64(v, "z", 4.6)
+        next.streak = j_i64(v, "streak", 0i64).to_i32()
+        next.ball_pos = j_vec3(v, "ball", Vec3.new(0.13f32, 1.39f32, 4.42f32))
+        next.ball_vel = j_vec3(v, "vel", Vec3.ZERO)
+        next.last_pos = j_vec3(v, "last", next.ball_pos)
+        next.mesh_scale = j_vec3(v, "meshScale", Vec3.ONE)
+        if v.get_view("in") is .Some(iv) {
+            next.input.move_x = j_f64(iv, "mx", 0.0)
+            next.input.move_y = j_f64(iv, "my", 0.0)
+            next.input.shoot = j_bool(iv, "shoot", false)
+            next.use_route_input = j_bool(iv, "route", false)
+        }
+        m.state = move next
+        .Ok(())
+    }
+
+    fn on_world_timer(mut m: AfterHoursGame, mut ctx: world.HookCtx, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(2u64)?
+        if is_route_input_timer(timer.key) {
+            let v = std.json.Value.parse(timer.data_json) catch {
+                std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid after-hours input JSON" })
+            }
+            m.state.use_route_input = true
+            m.state.input.move_x = j_f64(v, "moveX", 0.0)
+            m.state.input.move_y = j_f64(v, "moveY", 0.0)
+            m.state.input.shoot = j_bool(v, "shoot", false)
+        }
+        .Ok(())
+    }
+
+    fn on_world_message(mut _m: AfterHoursGame, mut ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        ctx.charge(1u64)
+    }
+
+    /// 1:1 pure-Venom port of `examples/programs/after-hours.game.psy::step`.
+    fn step(mut m: AfterHoursGame, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(12u64)?
+        let tick = ctx.view.tick
+        let move_x: f64 = if m.state.use_route_input { m.state.input.move_x } else { ctx.view.controls.move_x.to_f64() }
+        let move_y: f64 = if m.state.use_route_input { m.state.input.move_y } else { ctx.view.controls.move_y.to_f64() }
+        let shoot: bool = if m.state.use_route_input { m.state.input.shoot } else { ctx.view.controls.record }
+
+        let ready = m.state.air == 0i32
+        let clamp_charge: i32 = 68i32
+
+        if ready {
+            m.state.x = clamp64(m.state.x + move_x * 0.038, -3.8, 3.8)
+            m.state.z = clamp64(m.state.z - move_y * 0.038, 3.05, 6.32)
+            let spot_dist = std.f64.sqrt(m.state.x * m.state.x + m.state.z * m.state.z)
+            m.state.target = js_round_i64(42.0 + 5.0 * (spot_dist - 4.6)).to_i32()
+            if shoot { m.state.charge += 1i32 }
+            m.state.call = ""
+            let lift = min64(1.0, m.state.charge.to_f64() / 40.0)
+            let origin = Vec3.new(
+                (m.state.x + 0.18).to_f32(),
+                (1.525 + lift * 0.248 + 0.012 * std.f64.sin(tick.to_f64() * 0.12)).to_f32(),
+                (m.state.z - 0.55).to_f32(),
+            )
+            if m.state.charge > 0i32 && (!shoot || m.state.charge > clamp_charge) {
+                let delta = m.state.charge - m.state.target
+                let sign: f64 = if delta < 0i32 { -1.0 } else { 1.0 }
+                let factor = sign * pow_pos64(abs64(delta.to_f64()) / 12.0, 1.6)
+                let miss = clamp64(factor, -2.3, 2.3)
+                let t = 0.93 + 0.04 * (m.state.z - 4.6)
+                let vy = (3.05 - origin.y.to_f64()) / t + 0.5 * 9.81 * (t + 0.01)
+                let vel = Vec3.new(
+                    (-origin.x.to_f64() / t).to_f32(),
+                    (vy + 0.41 * miss).to_f32(),
+                    ((-origin.z.to_f64() - 0.32 * miss) / t).to_f32(),
+                )
+                m.state.ball_pos = origin
+                m.state.ball_vel = vel
+                m.state.last_pos = origin
+                m.state.release = delta
+                m.state.attempts += 1i32
+                m.state.air = 1i32
+                m.state.charge = 0i32
+                m.state.scored = false
+                m.state.touched = false
+                m.state.net = 0i32
+                ctx.sound("ball", "release", 1.0f32, 0.32f32)
+                ctx.event("release", "{\"chargeError\":${delta}}")
+            } else {
+                m.state.ball_pos = origin
+                m.state.ball_vel = Vec3.new(0.0f32, 0.1635f32, 0.0f32)
+                m.state.last_pos = origin
+            }
+            ctx.change_actor_translation("ball", vec3_to_arr(m.state.ball_pos))
+        } else {
+            m.state.air += 1i32
+            // 2-substep deterministic gravity + floor & rim collision matching game.json physics
+            let sub_dt: f32 = (FIXED_DT * 0.5).to_f32()
+            let g = Vec3.new(0.0f32, -9.81f32, 0.0f32)
+            let hit_floor = false
+            let hit_rim = false
+            for _sub in 0u32..2u32 {
+                m.state.ball_vel = m.state.ball_vel + g * sub_dt
+                m.state.ball_pos = m.state.ball_pos + m.state.ball_vel * sub_dt
+
+                // Floor bounce at y = 0.12 (ball radius above y = 0.0 court plane)
+                if m.state.ball_pos.y < 0.12f32 {
+                    m.state.ball_pos = Vec3.new(m.state.ball_pos.x, 0.12f32, m.state.ball_pos.z)
+                    if m.state.ball_vel.y < -0.5f32 {
+                        hit_floor = true
+                    }
+                    m.state.ball_vel = Vec3.new(
+                        m.state.ball_vel.x * 0.88f32,
+                        -m.state.ball_vel.y * 0.72f32,
+                        m.state.ball_vel.z * 0.88f32,
+                    )
+                }
+
+                // Toroidal hoop rim collision at center (0, 3.05, 0), ring radius 0.225, combined tube+ball radius 0.138
+                let rim_h = m.state.ball_pos.y - 3.05f32
+                let radial_v: Vec2 = m.state.ball_pos.xz
+                let r_xz = radial_v.length()
+                if r_xz > 0.05f32 {
+                    let dr = r_xz - 0.225f32
+                    let tube_d2 = dr * dr + rim_h * rim_h
+                    if tube_d2 < (0.135f32 * 0.135f32) && tube_d2 > 1e-8f32 {
+                        let tube_d = std.f64.sqrt(tube_d2.to_f64()).to_f32()
+                        let n_xz = radial_v / r_xz
+                        let n = Vec3.new((n_xz.x * dr) / tube_d, rim_h / tube_d, (n_xz.y * dr) / tube_d)
+                        let vn = m.state.ball_vel.x * n.x + m.state.ball_vel.y * n.y + m.state.ball_vel.z * n.z
+                        if vn < 0.0f32 {
+                            m.state.ball_vel = m.state.ball_vel - n * (1.55f32 * vn)
+                            m.state.ball_pos = m.state.ball_pos + n * (0.135f32 - tube_d)
+                            hit_rim = true
+                        }
+                    }
+                }
+            }
+            if hit_floor { ctx.sound("ball", "bounce", 0.55f32, 0.27f32) }
+            if hit_rim {
+                m.state.touched = true
+                ctx.sound("ball", "frame", 1.0f32, 0.23f32)
+            }
+
+            let p = m.state.ball_pos
+            if !m.state.scored && m.state.last_pos.y >= 3.05f32 && p.y < 3.05f32 {
+                let denom = (m.state.last_pos.y - p.y).to_f64()
+                if denom > 1e-7 {
+                    let w = (m.state.last_pos.y.to_f64() - 3.05) / denom
+                    let cx = m.state.last_pos.x.to_f64() + (p.x - m.state.last_pos.x).to_f64() * w
+                    let cz = m.state.last_pos.z.to_f64() + (p.z - m.state.last_pos.z).to_f64() * w
+                    if cx * cx + cz * cz < 0.0175 {
+                        m.state.scored = true
+                        m.state.made += 1i32
+                        m.state.streak += 1i32
+                        m.state.net = 1i32
+                        m.state.call = if m.state.touched { "In off the rim" } else { "Swish" }
+                        ctx.sound("ball", "make", 1.0f32, 0.56f32)
+                        ctx.event("basket", "{\"streak\":${m.state.streak}}")
+                    }
+                }
+            }
+            m.state.last_pos = p
+            ctx.change_actor_translation("ball", vec3_to_arr(p))
+
+            if m.state.net > 0i32 {
+                let angle = (m.state.net - 1i32).to_f64() / 29.0
+                let fall = std.f64.sin(3.141592653589793 * angle) * 0.195
+                m.state.mesh_scale = Vec3.new((1.0 + fall * 0.36).to_f32(), (1.0 + fall).to_f32(), (1.0 + fall * 0.36).to_f32())
+                m.state.net = if m.state.net < 30i32 { m.state.net + 1i32 } else { 0i32 }
+            }
+            if !m.state.scored && m.state.air > 72i32 {
+                m.state.call = if m.state.release < 0i32 { "Short" } else { "Too strong" }
+            }
+            if m.state.air > 113i32 {
+                if !m.state.scored { m.state.streak = 0i32 }
+                if m.state.made >= 5i32 || m.state.attempts >= 8i32 {
+                    ctx.finish(m.state.made >= 5i32, "${m.state.made} baskets in ${m.state.attempts} attempts.")
+                } else {
+                    let q = after_hours_spot((m.state.attempts.to_u64()) % 8u64)
+                    m.state.x = q.x.to_f64()
+                    m.state.z = q.y.to_f64()
+                    m.state.air = 0i32
+                    m.state.cut = true
+                }
+            }
+        }
+
+        let cut = ready && m.state.cut
+        if cut { m.state.cut = false }
+        let height = if m.state.air > 0i32 {
+            min64(1.0, std.f64.sin(3.141592653589793 * min64(1.0, m.state.air.to_f64() / 69.0))) * 0.68
+        } else {
+            0.0
+        }
+        m.state.camera = CameraOut {
+            eye: Vec3.new((m.state.x * 1.09).to_f32(), 1.72f32, (m.state.z + 0.34).to_f32())
+            target: Vec3.new(0.0f32, (2.21 + height).to_f32(), 0.0f32)
+            fov: 51.0f32
+            roll: 0.0f32
+            cut: cut || tick == 1u32
+        }
+
+        ctx.set_ui("{\"made\":${m.state.made},\"attempts\":${m.state.attempts},\"callout\":\"${m.state.call}\"}")
+        .Ok(())
+    }
+
+    fn on_behavior_spawn(mut _m: AfterHoursGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: AfterHoursGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: AfterHoursGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: AfterHoursGame, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: AfterHoursGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: AfterHoursGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: AfterHoursGame, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+pub fn after_hours_build_arcade(route: str) -> Result<world.Arcade, str> {
+    let cfg = world.PhysicsConfig.default()
+    cfg.gravity = [0.0f32, -9.81f32, 0.0f32]
+    let phys = world.Physics.new(move cfg)?
+    let sdk = world.SdkStore.new("main")
+
+    sdk.register_actor(make_sdk_actor("ball", Vec3.new(0.13f32, 1.39f32, 4.42f32)))
+    sdk.register_actor(make_sdk_actor("rim", Vec3.new(0.0f32, 3.05f32, 0.0f32)))
+    sdk.register_actor(make_sdk_actor("floor", Vec3.new(0.0f32, -0.08f32, 5.5f32)))
+    sdk.register_actor(make_sdk_actor("mesh", Vec3.new(0.0f32, 3.038f32, 0.0f32)))
+
+    if route == "swish" {
+        schedule_route_input(mut sdk, 1u32, "{\"shoot\":1}")
+        schedule_route_input(mut sdk, 43u32, "{}")
+    } else if route == "miss" {
+        schedule_route_input(mut sdk, 1u32, "{\"shoot\":1}")
+        schedule_route_input(mut sdk, 13u32, "{}")
+    } else if route == "soak_300" {
+        // Shot 1: swish (charge 42 ticks, air 114 ticks -> resets at tick ~157)
+        schedule_route_input(mut sdk, 1u32, "{\"shoot\":1}")
+        schedule_route_input(mut sdk, 43u32, "{}")
+        // Shot 2: short shot from spot 1 (starts at tick ~160, releases at tick 178)
+        schedule_route_input(mut sdk, 160u32, "{\"shoot\":1}")
+        schedule_route_input(mut sdk, 178u32, "{}")
+    }
+
+    let init_state = AfterHoursGame.new().snapshot_state_json()
+    .Ok(world.Arcade {
+        physics: move phys
+        terrain: world.Terrain.default()
+        water_y: -0.6f32
+        sdk: move sdk
+        previous: pe_codec.SortedMap.new<world.Presentation>()
+        locals: pe_codec.SortedMap.new<world.Transform>()
+        state_json: init_state
+        ui_json: "null"
+        controls: world.ControlsState.default()
+        params: world.ParamStore.new()
+        plugins: world.WorldPlugins.new()
+        telemetry: world.BudgetTelemetry.default()
+        last_steps_used: 0u64
+    })
+}
+
+pub fn after_hours_new_run(route: str) -> Result<world.Run<AfterHoursGame>, str> {
+    let arc = after_hours_build_arcade(route)?
+    let sim = world.SimState.new(move arc, 1u32, 36000u32, 0u8)
+    world.Run.new(move sim, AfterHoursGame.new(), "after-hours:${route}")
+}

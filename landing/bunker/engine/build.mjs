@@ -155,8 +155,8 @@ if(action==='import'){
  }
 }
 if(action==='scene'||action==='import'){
- const source=read('../../../examples/programs/lib/scene.psy')+'\n'+read('bunker.psy')
- const edit=pe('script.run',{source,input:{models,modules:{},gameplay:read('bunker.game.psy')}},true)
+ const source=read('bunker.venom')
+ const edit=pe('script.run',{source,input:{models,modules:{},gameplay:read('bunker.game.venom')}},true)
  head=edit.result.revision
  console.log('Scene',head)
 }

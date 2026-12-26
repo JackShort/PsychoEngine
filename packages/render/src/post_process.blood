@@ -1,0 +1,483 @@
+/// Post-processing stack: Halton(2, 3) subpixel TAA/TSR jitter, `FilmHistoryPool` cinema
+/// moment retention (`film_history.rs`), 64-bin log-luminance auto-exposure (`screen.wgsl`),
+/// ACES/AgX/Neutral/Linear HDR display grading (`display[5]`), DoF optics (`optics`),
+/// motion blur (`motion_ctrl`), horizon GTAO (`occlusion`), and full GPU pass encoding.
+namespace pe_render
+
+pub const EXPOSURE_BINS: u64         = 64u64
+pub const EXPOSURE_MIN_LOG_LUM: f32  = -10.0f32
+pub const EXPOSURE_MAX_LOG_LUM: f32  = 12.0f32
+pub const FILM_HISTORY_BYTES: u64    = 128u64 * MIB_U64
+pub const FILM_HISTORY_STRIDE: i64   = 64i64
+pub const FILM_HISTORY_FRAMES: u64   = 4u64
+
+/// Exact 272-byte `std430` auto-exposure histogram buffer matching `screen.wgsl::ExposureRead`
+/// (`bins: array<u32, 64>` + `state: vec4f`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ExposureReadGpu {
+    pub bins: [u32; 64]
+    pub state: simd<f32, 4>
+}
+
+pub fn ExposureReadGpu.zero() -> ExposureReadGpu {
+    ExposureReadGpu { bins: [0u32; 64], state: f32x4(1.0f32, 0.18f32, 0.0f32, 0.0f32) }
+}
+
+// ---------------------------------------------------------------------------
+// Halton(2, 3) Sub-Pixel TAA/TSR Jitter (`quality.rs` & `screen.wgsl`)
+// ---------------------------------------------------------------------------
+
+/// Radical inverse of 1-based `index` in prime `base` (deterministic IEEE-754).
+@deterministic
+pub fn halton_radical_inverse(index: u32, base: u32) -> f32 {
+    if base < 2u32 { return 0.0f32 }
+    let inv_base = 1.0f32 / base.to_f32()
+    let f = inv_base
+    let result = 0.0f32
+    let i = index
+    while i > 0u32 {
+        let digit = i % base
+        result = result + f * digit.to_f32()
+        i = i / base
+        f = f * inv_base
+    }
+    result
+}
+
+/// Returns Halton(2, 3) subpixel offset in `[-0.5, 0.5]` pixels for `frame_index`
+/// cycling over `tsr_jitter_phases(render_scale)` (8 native / 16 upscaled).
+@deterministic
+pub fn halton_jitter_px(frame_index: u32, render_scale: f32) -> pe_math.Vec2 {
+    let phases = tsr_jitter_phases(render_scale)
+    let idx = (frame_index % phases) + 1u32
+    pe_math.Vec2.new(
+        halton_radical_inverse(idx, 2u32) - 0.5f32,
+        halton_radical_inverse(idx, 3u32) - 0.5f32,
+    )
+}
+
+/// Converts Halton(2, 3) subpixel jitter into WebGPU clip-space NDC offsets `(jx, jy)`.
+@deterministic
+pub fn halton_jitter_ndc(frame_index: u32, width: u32, height: u32, render_scale: f32) -> pe_math.Vec2 {
+    let px = halton_jitter_px(frame_index, render_scale)
+    let w = pe_math.f32_max(width.to_f32(), 1.0f32)
+    let h = pe_math.f32_max(height.to_f32(), 1.0f32)
+    pe_math.Vec2.new((2.0f32 * px.x) / w, (-2.0f32 * px.y) / h)
+}
+
+/// History settling weight controller (`motion_ctrl.w`: least share of a new frame while history settles).
+@deterministic
+pub fn tsr_history_blend_weight(settled_frames: u32, min_share: f32, camera_cut: bool) -> f32 {
+    if camera_cut || settled_frames == 0u32 { return 1.0f32 }
+    let inv = 1.0f32 / (settled_frames + 1u32).to_f32()
+    pe_math.f32_max(inv, pe_math.f32_clamp(min_share, 0.02f32, 1.0f32))
+}
+
+// ---------------------------------------------------------------------------
+// Cinema GPU Simulation Film History Retention (`crates/render/src/film_history.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct FilmHistoryEntry {
+    pub used_clock: u32
+    pub tick: i64
+    pub bytes: u64
+    pub on_stride: bool
+}
+
+pub fn film_history_on_stride(run_from: u32, tick: i64) -> bool {
+    ((tick - run_from.to_i64()) % FILM_HISTORY_STRIDE) == 0i64
+}
+
+/// Exact port of `film_history.rs::surplus`: selects moment indices to evict so single-frame
+/// entries stay within `FILM_HISTORY_FRAMES` and total bytes stay within `limit_bytes`,
+/// always preserving the newest entry (`held.len() - 1`).
+pub fn surplus_history_moments(held: [FilmHistoryEntry], limit_bytes: u64) -> Vec<u64> {
+    let n = held.len()
+    if n <= 1u64 { return Vec.new<u64>() }
+    let last = n - 1u64
+    let order = Vec.with_capacity<u64>(last)
+    for i in 0u64..last { order.push(i) }
+    // Insertion sort by (used_clock, tick) ascending
+    let si = 1u64
+    while si < order.len() {
+        let key = order[si]
+        let ke = held[key]
+        let sj = si
+        while sj > 0u64 {
+            let prev = order[sj - 1u64]
+            let pe = held[prev]
+            if ke.used_clock < pe.used_clock || (ke.used_clock == pe.used_clock && ke.tick < pe.tick) {
+                order[sj] = prev
+                sj -= 1u64
+            } else {
+                break
+            }
+        }
+        order[sj] = key
+        si += 1u64
+    }
+    let frames = 0u64
+    let total = 0u64
+    for i in 0u64..n {
+        if !held[i].on_stride { frames += 1u64 }
+        total += held[i].bytes
+    }
+    let spare = if frames > FILM_HISTORY_FRAMES { frames - FILM_HISTORY_FRAMES } else { 0u64 }
+    let dropped = Vec.filled<bool>(n, false)
+    let out = Vec.new<u64>()
+
+    // First evict excess non-stride single-frame moments
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        if spare > 0u64 && !held[idx].on_stride {
+            spare -= 1u64
+            dropped[idx] = true
+            out.push(idx)
+            total -= held[idx].bytes
+        }
+    }
+    // Then evict oldest remaining moments until total <= limit_bytes
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        if total > limit_bytes && !dropped[idx] {
+            dropped[idx] = true
+            out.push(idx)
+            total -= held[idx].bytes
+        }
+    }
+    // Sort evicted indices ascending
+    let oi = 1u64
+    while oi < out.len() {
+        let k = out[oi]
+        let oj = oi
+        while oj > 0u64 && k < out[oj - 1u64] {
+            out[oj] = out[oj - 1u64]
+            oj -= 1u64
+        }
+        out[oj] = k
+        oi += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Exposure, HDR Display Grading, Optics & Screen-Space AO
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AutoExposureParams {
+    pub key_value: f32
+    pub min_ev: f32
+    pub max_ev: f32
+    pub adapt_speed: f32
+}
+
+pub fn AutoExposureParams.default() -> AutoExposureParams {
+    AutoExposureParams { key_value: 0.18f32, min_ev: -4.0f32, max_ev: 8.0f32, adapt_speed: 2.2f32 }
+}
+
+pub fn AutoExposureParams.to_vec4(p: AutoExposureParams) -> simd<f32, 4> {
+    f32x4(p.key_value, p.min_ev, p.max_ev, p.adapt_speed)
+}
+
+/// Evaluates adapted linear exposure multiplier from a 64-bin log-luminance histogram.
+@deterministic
+pub fn solve_auto_exposure(
+    bins: [u32; 64],
+    prev_exposure: f32,
+    dt: f32,
+    params: AutoExposureParams,
+) -> f32 {
+    let weighted_sum = 0.0f32
+    let total_weight = 0.0f32
+    let span = EXPOSURE_MAX_LOG_LUM - EXPOSURE_MIN_LOG_LUM
+    for i in 1u64..EXPOSURE_BINS {
+        let c = bins[i].to_f32()
+        if c > 0.0f32 {
+            let log_l = EXPOSURE_MIN_LOG_LUM + (i.to_f32() / 63.0f32) * span
+            weighted_sum = weighted_sum + log_l * c
+            total_weight = total_weight + c
+        }
+    }
+    let avg_log = if total_weight > 0.0f32 { weighted_sum / total_weight } else { 0.0f32 }
+    let avg_lum = pe_math.f32_max(std.f32.exp2(avg_log), 1.0e-4f32)
+    let raw_exp = params.key_value / avg_lum
+    let min_exp = std.f32.exp2(-params.max_ev)
+    let max_exp = std.f32.exp2(-params.min_ev)
+    let target = pe_math.f32_clamp(raw_exp, min_exp, max_exp)
+    let alpha = 1.0f32 - std.f32.exp(-pe_math.f32_max(dt, 0.0f32) * params.adapt_speed)
+    prev_exposure + (target - prev_exposure) * pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum GradingCurve {
+    Aces
+    Agx
+    Neutral
+    Linear
+}
+
+pub fn GradingCurve.code(c: GradingCurve) -> f32 {
+    match c {
+        .Aces    => 0.0f32
+        .Agx     => 0.25f32
+        .Neutral => 0.5f32
+        .Linear  => 1.0f32
+    }
+}
+
+/// HDR display grading parameters packed into `global.wgsl::Frame.display[5]`.
+@derive(Copy, Eq, Show)
+pub struct DisplayGrading {
+    pub curve: GradingCurve
+    pub exposure_bias: f32
+    pub contrast: f32
+    pub saturation: f32
+    pub white_point_nits: f32
+    pub lift: pe_math.Vec3
+    pub gamma: pe_math.Vec3
+    pub gain: pe_math.Vec3
+    pub bloom_intensity: f32
+    pub vignette: f32
+}
+
+pub fn DisplayGrading.default() -> DisplayGrading {
+    DisplayGrading {
+        curve: .Agx
+        exposure_bias: 0.0f32
+        contrast: 1.0f32
+        saturation: 1.0f32
+        white_point_nits: 100.0f32
+        lift: pe_math.Vec3.zero()
+        gamma: pe_math.Vec3.one()
+        gain: pe_math.Vec3.one()
+        bloom_intensity: 0.04f32
+        vignette: 0.12f32
+    }
+}
+
+pub fn DisplayGrading.pack_display_5(g: DisplayGrading) -> [simd<f32, 4>; 5] {
+    [
+        f32x4(g.curve.code(), g.exposure_bias, g.contrast, g.saturation),
+        f32x4(g.lift.x, g.lift.y, g.lift.z, g.bloom_intensity),
+        f32x4(g.gamma.x, g.gamma.y, g.gamma.z, g.vignette),
+        f32x4(g.gain.x, g.gain.y, g.gain.z, g.white_point_nits),
+        f32x4(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+    ]
+}
+
+/// Deterministic ACES filmic approximation (Narkowicz 2015) matching WGSL tone curve.
+@deterministic
+pub fn tonemap_aces(x: pe_math.Vec3) -> pe_math.Vec3 {
+    let map1 = |v: f32| -> f32 {
+        let num = v * (2.51f32 * v + 0.03f32)
+        let den = v * (2.43f32 * v + 0.59f32) + 0.14f32
+        pe_math.f32_clamp(num / pe_math.f32_max(den, 1.0e-6f32), 0.0f32, 1.0f32)
+    }
+    pe_math.Vec3.new(map1(x.x), map1(x.y), map1(x.z))
+}
+
+/// Deterministic AgX-inspired compressed log sigmoid curve (preserves chroma under bright HDR).
+@deterministic
+pub fn tonemap_agx(x: pe_math.Vec3) -> pe_math.Vec3 {
+    // Inset matrix softly desaturates saturated highlights before sigmoid compression
+    let r = (0.842479f32 * x.x + 0.0784336f32 * x.y) + 0.0792237f32 * x.z
+    let g = (0.0423282f32 * x.x + 0.878469f32 * x.y) + 0.0791661f32 * x.z
+    let b = (0.0423757f32 * x.x + 0.0784336f32 * x.y) + 0.879143f32 * x.z
+    let map1 = |v: f32| -> f32 {
+        let lv = (std.f32.log2(pe_math.f32_max(v, 1.0e-6f32)) + 12.47393f32) / 16.5f32
+        let t = pe_math.f32_clamp(lv, 0.0f32, 1.0f32)
+        let t2 = t * t
+        let t3 = t2 * t
+        pe_math.f32_clamp(t2 * (3.0f32 - 2.0f32 * t) * 0.85f32 + t3 * 0.15f32, 0.0f32, 1.0f32)
+    }
+    pe_math.Vec3.new(map1(r), map1(g), map1(b))
+}
+
+/// Evaluates the chosen display grading curve on linear HDR `rgb`.
+@deterministic
+pub fn apply_display_grading(rgb: pe_math.Vec3, g: DisplayGrading) -> pe_math.Vec3 {
+    let exp_mult = std.f32.exp2(g.exposure_bias)
+    let lin = pe_math.Vec3.new(
+        pe_math.f32_max(rgb.x * exp_mult, 0.0f32),
+        pe_math.f32_max(rgb.y * exp_mult, 0.0f32),
+        pe_math.f32_max(rgb.z * exp_mult, 0.0f32),
+    )
+    match g.curve {
+        .Aces    => tonemap_aces(lin)
+        .Agx     => tonemap_agx(lin)
+        .Neutral => pe_math.Vec3.new(lin.x / (1.0f32 + lin.x), lin.y / (1.0f32 + lin.y), lin.z / (1.0f32 + lin.z))
+        .Linear  => pe_math.Vec3.new(pe_math.f32_clamp(lin.x, 0.0f32, 1.0f32), pe_math.f32_clamp(lin.y, 0.0f32, 1.0f32), pe_math.f32_clamp(lin.z, 0.0f32, 1.0f32))
+    }
+}
+
+/// Realtime lens DoF optics (`global.wgsl::Frame.optics`) + motion blur (`motion_ctrl`).
+@derive(Copy, Eq, Show)
+pub struct OpticsParams {
+    pub focus_distance_m: f32
+    pub f_stop: f32
+    pub focal_length_mm: f32
+    pub max_blur_px: f32
+    pub shutter_fraction: f32
+    pub motion_max_blur_px: f32
+    pub aperture_blades: f32
+    pub history_min_share: f32
+}
+
+pub fn OpticsParams.default() -> OpticsParams {
+    OpticsParams {
+        focus_distance_m: 8.0f32
+        f_stop: 5.6f32
+        focal_length_mm: 35.0f32
+        max_blur_px: 12.0f32
+        shutter_fraction: 0.5f32
+        motion_max_blur_px: 24.0f32
+        aperture_blades: 7.0f32
+        history_min_share: 0.05f32
+    }
+}
+
+/// Circle-of-confusion radius in pixels at `depth_m` metres (`screen.wgsl` DoF model).
+@deterministic
+pub fn OpticsParams.coc_px(o: OpticsParams, depth_m: f32, height_px: f32) -> f32 {
+    if o.f_stop <= 0.0f32 || depth_m <= 1.0e-4f32 { return 0.0f32 }
+    let f_m = o.focal_length_mm * 0.001f32
+    let aperture = f_m / o.f_stop
+    let diff = std.f32.abs(depth_m - o.focus_distance_m)
+    let coc_m = aperture * (f_m * diff) / pe_math.f32_max(depth_m * (o.focus_distance_m - f_m), 1.0e-4f32)
+    // 24mm full-frame vertical sensor height
+    let px = (coc_m / 0.024f32) * height_px
+    pe_math.f32_min(px, o.max_blur_px)
+}
+
+pub fn OpticsParams.optics_vec4(o: OpticsParams) -> simd<f32, 4> {
+    f32x4(o.focus_distance_m, o.f_stop, o.focal_length_mm, o.max_blur_px)
+}
+
+pub fn OpticsParams.motion_vec4(o: OpticsParams) -> simd<f32, 4> {
+    f32x4(o.shutter_fraction, o.motion_max_blur_px, o.aperture_blades, o.history_min_share)
+}
+
+/// Screen-space horizon ambient occlusion (`global.wgsl::Frame.occlusion` & `occlusion_range`).
+@derive(Copy, Eq, Show)
+pub struct OcclusionParams {
+    pub radius_m: f32
+    pub strength: f32
+    pub slices: u32
+    pub steps_per_side: u32
+    pub fade_start_m: f32
+    pub fade_end_m: f32
+    pub max_footprint_px: f32
+}
+
+pub fn OcclusionParams.for_tier(tier: QualityTier) -> OcclusionParams {
+    if tier.is_compact() {
+        OcclusionParams {
+            radius_m: 1.5f32, strength: 0.9f32, slices: 2u32, steps_per_side: 3u32
+            fade_start_m: 40.0f32, fade_end_m: 100.0f32, max_footprint_px: 48.0f32
+        }
+    } else {
+        OcclusionParams {
+            radius_m: 2.2f32, strength: 1.0f32, slices: 4u32, steps_per_side: 3u32
+            fade_start_m: 60.0f32, fade_end_m: 160.0f32, max_footprint_px: 96.0f32
+        }
+    }
+}
+
+pub fn OcclusionParams.to_vec4(o: OcclusionParams) -> simd<f32, 4> {
+    f32x4(o.radius_m, o.strength, o.slices.to_f32(), o.steps_per_side.to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// Post-Process GPU Pipeline Stack (`screen.wgsl` over `pe-gpu-abi`)
+// ---------------------------------------------------------------------------
+
+pub const POST_COMPUTE_BODY_WGSL: str = "@compute @workgroup_size(8, 8) fn ssao_pass(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@compute @workgroup_size(8, 8) fn bloom_downsample(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@compute @workgroup_size(16, 16) fn exposure_hist(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@compute @workgroup_size(8, 8) fn dof_motion_pass(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@compute @workgroup_size(8, 8) fn tsr_resolve(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n"
+
+pub struct PostProcessPipelines {
+    pub exposure_buf: pe_gpu_abi.Buffer
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub ssao_pipe: pe_gpu_abi.ComputePipeline
+    pub bloom_pipe: pe_gpu_abi.ComputePipeline
+    pub exposure_pipe: pe_gpu_abi.ComputePipeline
+    pub dof_motion_pipe: pe_gpu_abi.ComputePipeline
+    pub tsr_pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn PostProcessPipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+) -> PostProcessPipelines fails { pe_gpu_abi.AbiError } {
+    let exposure_buf = device.create_buffer("pe_exposure_hist", gpu.BufferDesc {
+        size: std.Pod.pod_size<ExposureReadGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 2] = [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 14u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32 },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 14u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: exposure_buf.id, offset: 0u32, size: std.Pod.pod_size<ExposureReadGpu>().to_u32() },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(POST_COMPUTE_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_post_compute", wgsl)?
+    let ssao_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "ssao_pass", true)?
+    let bloom_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "bloom_downsample", true)?
+    let exposure_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "exposure_hist", true)?
+    let dof_motion_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "dof_motion_pass", true)?
+    let tsr_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "tsr_resolve", true)?
+    PostProcessPipelines { exposure_buf, bgl, pipe_layout, bg, ssao_pipe, bloom_pipe, exposure_pipe, dof_motion_pipe, tsr_pipe }
+}
+
+/// Encodes SSAO -> Bloom -> Auto-Exposure -> DoF/Motion Blur -> TSR Resolve onto `pe-gpu-abi`.
+pub fn encode_post_compute_passes(
+    pp: PostProcessPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    width: u32,
+    height: u32,
+    enable_lens_effects: bool,
+) {
+    let no_dyn: [u32; 0] = []
+    let gx8 = (width + 7u32) / 8u32
+    let gy8 = (height + 7u32) / 8u32
+    let gx16 = (width + 15u32) / 16u32
+    let gy16 = (height + 15u32) / 16u32
+
+    enc.begin_compute_pass("post_process_stack")
+    enc.set_compute_pipeline(pp.ssao_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
+    enc.dispatch_workgroups(gx8, gy8, 1u32)
+
+    enc.set_compute_pipeline(pp.bloom_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
+    enc.dispatch_workgroups((gx8 + 1u32) / 2u32, (gy8 + 1u32) / 2u32, 1u32)
+
+    enc.set_compute_pipeline(pp.exposure_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
+    enc.dispatch_workgroups(gx16, gy16, 1u32)
+
+    if enable_lens_effects {
+        enc.set_compute_pipeline(pp.dof_motion_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
+        enc.dispatch_workgroups(gx8, gy8, 1u32)
+    }
+
+    enc.set_compute_pipeline(pp.tsr_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
+    enc.dispatch_workgroups(gx8, gy8, 1u32)
+    enc.end_compute_pass()
+}

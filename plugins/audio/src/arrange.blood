@@ -1,0 +1,907 @@
+/// Adaptive score and acoustic arrangement compiler producing continuous graphs,
+/// parameters, sample SHA-256 pins, and the deterministic controller library.
+/// 1:1 port of `plugins/audio/src/arrange.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const MAX_ARRANGEMENT_UNITS: u64 = 65_536u64
+pub const MAX_DEPENDENCY_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+priv enum ArrSource {
+    Sample { file: str, start: u64, end: Option<u64>, beats: Option<u32>, fit_rate: bool }
+    Oscillator { hz: f32 }
+    Patch { node: str, controls: pe_codec.SortedMap<f32> }
+}
+
+priv fn ArrSource.parse(v: std.json.Value) -> ArrSource fails { AudioError } {
+    let ty = jreq_str(v, "type", "source")?
+    if ty == "sample" {
+        jdeny_unknown(v, ["type", "file", "start", "end", "beats", "fitRate"], "source.sample")?
+        let end: Option<u64> = match jget(v, "end") {
+            .Some(ev) => if ev.is_null() { .None } else { let .Some(x) = jas_u64(ev) else { fail audio_err("source.end must be integer") }; .Some(x) }
+            .None => .None
+        }
+        let beats: Option<u32> = match jget(v, "beats") {
+            .Some(bv) => if bv.is_null() { .None } else { let .Some(x) = jas_u64(bv) else { fail audio_err("source.beats must be integer") }; .Some(x.to_u32()) }
+            .None => .None
+        }
+        return ArrSource.Sample {
+            file: jreq_str(v, "file", "source.sample")?,
+            start: jopt_u64_field(v, "start", 0u64, "source.sample")?,
+            end, beats,
+            fit_rate: jopt_bool_field(v, "fitRate", false, "source.sample")?,
+        }
+    }
+    if ty == "oscillator" {
+        jdeny_unknown(v, ["type", "hz"], "source.oscillator")?
+        return ArrSource.Oscillator { hz: jreq_f32(v, "hz", "source.oscillator")? }
+    }
+    if ty == "patch" {
+        jdeny_unknown(v, ["type", "node", "controls"], "source.patch")?
+        let ctrls = pe_codec.SortedMap.new<f32>()
+        if jget(v, "controls") is .Some(cv) && !cv.is_null() {
+            match cv {
+                .Object { keys, values } => {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n {
+                        let .Some(x) = jas_f32(values[i]) else { fail audio_err("patch control must be number") }
+                        let _ = ctrls.insert(keys[i].clone(), x)
+                    }
+                }
+                _ => fail audio_err("source.patch.controls must be object")
+            }
+        }
+        return ArrSource.Patch { node: jreq_str(v, "node", "source.patch")?, controls: move ctrls }
+    }
+    fail audio_err("unknown arrangement source type `${ty}`")
+}
+
+priv fn ArrSource.to_json(s: ArrSource) -> std.json.Value {
+    let o = JObj.new()
+    match s {
+        .Sample { file, start, end, beats, fit_rate } => {
+            o.put("type", jstr("sample")); o.put("file", jstr(file)); o.put("start", ju64(start))
+            o.put("end", match end { .Some(u) => ju64(u), .None => jnull() })
+            o.put("beats", match beats { .Some(u) => ju32(u), .None => jnull() })
+            o.put("fitRate", jbool(fit_rate))
+        }
+        .Oscillator { hz } => { o.put("type", jstr("oscillator")); o.put("hz", jf32(hz)) }
+        .Patch { node, controls } => {
+            o.put("type", jstr("patch")); o.put("node", jstr(node))
+            let cs = JObj.new()
+            for i in 0u64..controls.len() {
+                if controls.key_at(i) is .Some(k) && controls.val_at_view(i) is .Some(v) { cs.put(k.to_owned(), jf32(v.clone())) }
+            }
+            o.put("controls", cs.build())
+        }
+    }
+    o.build()
+}
+
+@derive(Eq, Show)
+priv struct SamplePin {
+    sha256: str
+    sample_rate: u64
+    channels: u64
+    frames: u64
+    bytes: u64
+}
+
+priv fn SamplePin.parse(v: std.json.Value) -> SamplePin fails { AudioError } {
+    jdeny_unknown(v, ["sha256", "sampleRate", "channels", "frames", "bytes"], "pin")?
+    SamplePin {
+        sha256: jreq_str(v, "sha256", "pin")?,
+        sample_rate: jreq_u64(v, "sampleRate", "pin")?,
+        channels: jreq_u64(v, "channels", "pin")?,
+        frames: jreq_u64(v, "frames", "pin")?,
+        bytes: jreq_u64(v, "bytes", "pin")?,
+    }
+}
+
+priv fn SamplePin.to_json(p: SamplePin) -> std.json.Value {
+    let o = JObj.new()
+    o.put("sha256", jstr(p.sha256)); o.put("sampleRate", ju64(p.sample_rate))
+    o.put("channels", ju64(p.channels)); o.put("frames", ju64(p.frames)); o.put("bytes", ju64(p.bytes))
+    o.build()
+}
+
+priv struct ArrBuilder {
+    graphs: pe_codec.SortedMap<std.json.Value>
+    params: pe_codec.SortedMap<std.json.Value>
+    pins: pe_codec.SortedMap<SamplePin>
+    cost: u64
+    timings: Vec<std.json.Value>
+}
+
+priv fn ArrBuilder.new() -> ArrBuilder {
+    ArrBuilder {
+        graphs: pe_codec.SortedMap.new<std.json.Value>(),
+        params: pe_codec.SortedMap.new<std.json.Value>(),
+        pins: pe_codec.SortedMap.new<SamplePin>(),
+        cost: 0u64, timings: Vec.new<std.json.Value>(),
+    }
+}
+
+priv fn ArrBuilder.parameter(mut b: ArrBuilder, name: str, min_v: f32, max_v: f32, def_v: f32, ms: f32) -> std.json.Value fails { AudioError } {
+    let val = JObj.new()
+    val.put("default", jf32(def_v)); val.put("min", jf32(min_v)); val.put("max", jf32(max_v)); val.put("smoothMs", jf32(ms))
+    if b.params.contains(name) { fail audio_err("parameter name collision") }
+    let _ = b.params.insert(name.clone(), val.build())
+    let ref_o = JObj.new()
+    ref_o.put("parameter", jstr(name))
+    ref_o.build()
+}
+
+priv fn ArrBuilder.compile_source(
+    mut b: ArrBuilder,
+    voice: str,
+    s: ArrSource,
+    tempo: Option<u64>,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> std.json.Value fails { AudioError } {
+    match s {
+        .Oscillator { hz } => {
+            check_f32_range(hz, 0.1f32, 20_000.0f32, "oscillator hz")?
+            b.cost += 2u64
+            let o = JObj.new()
+            o.put("id", jstr("raw")); o.put("type", jstr("oscillator")); o.put("hz", jf32(hz))
+            o.build()
+        }
+        .Patch { node, controls } => {
+            if node == "glass" { b.cost += 5u64 }
+            else if node == "reed" { b.cost += 11u64 }
+            else if node == "air" { b.cost += 6u64 }
+            else { fail audio_err("source patch requires glass, reed or air") }
+            let lib = dsp_library()
+            let .Some(nodes) = jget(lib, "nodes") else { fail audio_err("invalid dsp library") }
+            let .Some(ndef) = jget(nodes, node) else { fail audio_err("unknown DSP node") }
+            let .Some(cdef) = jget(ndef, "controls") else { fail audio_err("unknown DSP control") }
+            let cs = JObj.new()
+            for i in 0u64..controls.len() {
+                if controls.key_at(i) is .Some(cname) && controls.val_at_view(i) is .Some(cval) {
+                    let .Some(spec) = jget(cdef, cname) else { fail audio_err("unknown DSP control") }
+                    let .Some(lo_v) = jget(spec, "min") else { fail audio_err("unknown DSP control") }
+                    let .Some(hi_v) = jget(spec, "max") else { fail audio_err("unknown DSP control") }
+                    let lo = match jas_f32(lo_v) { .Some(x) => x, .None => fail audio_err("unknown DSP control") }
+                    let hi = match jas_f32(hi_v) { .Some(x) => x, .None => fail audio_err("unknown DSP control") }
+                    let cv = cval.clone()
+                    check_f32_range(cv, lo, hi, cname.to_owned())?
+                    cs.put(cname.to_owned(), jf32(cv))
+                }
+            }
+            let o = JObj.new()
+            o.put("id", jstr("raw")); o.put("type", jstr("plugin")); o.put("node", jstr(node))
+            o.put("plugin", jstr("audio")); o.put("controls", cs.build())
+            o.build()
+        }
+        .Sample { file, start, end, beats, fit_rate } => {
+            if file == "recipe" || !valid_entity_id(file) { fail audio_err("invalid sample asset ID") }
+            if !b.pins.contains(file) {
+                let .Some(data) = files.get_view(file) else { fail audio_err("missing WAV input ${file}") }
+                let meta = WavInput.graph(data.view_of())?
+                if meta.is_float || meta.bits != 16u64 || meta.rate > 96_000u64 {
+                    fail audio_err("sample readers require PCM16 at 8-96 kHz")
+                }
+                let _ = b.pins.insert(file.clone(), SamplePin {
+                    sha256: pe_codec.sha256(data.view_of()),
+                    sample_rate: meta.rate, frames: meta.total_frames,
+                    channels: meta.channels, bytes: data.len(),
+                })
+            }
+            let .Some(pin) = b.pins.get_view(file) else { fail audio_err("missing sample pin") }
+            let e = match end { .Some(u) => u, .None => pin.frames }
+            if e > pin.frames || sat_sub_u64(e, start) < 4u64 { fail audio_err("invalid sample interval") }
+            let frames = e - start
+            let rate: f32 = 1.0f32
+            if tempo is .Some(bpm) {
+                let .Some(bts) = beats else { fail audio_err("music samples need a loop length in beats") }
+                if bts < 1u32 || bts > 256u32 { fail audio_err("beats outside 1..256") }
+                let goal = bts.to_u64() * 60_000u64 * pin.sample_rate
+                if fit_rate {
+                    rate = (frames.to_f64() * bpm.to_f64() / goal.to_f64()).to_f32()
+                    check_f32_range(rate, 0.0625f32, 4.0f32, "fitted sample rate")?
+                } else if frames * bpm != goal {
+                    fail audio_err("sample loop is off tempo. Stretch it offline or opt in to fitRate to change its pitch")
+                }
+                let expected = goal.to_f64() * RATE_F64 / (bpm.to_f64() * pin.sample_rate.to_f64())
+                let period = frames.to_f64() * RATE_F64 / (rate.to_f64() * pin.sample_rate.to_f64())
+                let t = JObj.new()
+                t.put("graph", jstr(voice)); t.put("file", jstr(file)); t.put("beats", ju32(bts))
+                t.put("rate", jf32(rate)); t.put("targetFrames", jf64(expected)); t.put("readerFrames", jf64(period))
+                t.put("roundingErrorFrames", jf64(period - expected))
+                t.put("semitones", jf64(12.0 * std.f64.log2(rate.to_f64())))
+                b.timings.push(t.build())
+            } else if beats is .Some(_) || fit_rate {
+                fail audio_err("only music readers accept beats and fitRate")
+            }
+            b.cost += 6u64
+            let o = JObj.new()
+            o.put("id", jstr("raw")); o.put("type", jstr("sample")); o.put("file", jstr(file))
+            o.put("start", ju64(start)); o.put("end", ju64(e)); o.put("loop", jbool(true)); o.put("rate", jf32(rate))
+            o.build()
+        }
+    }
+}
+
+priv fn link_doppler(
+    d: DopplerConfig,
+    mut b: ArrBuilder,
+    voice: str,
+    source: ArrSource,
+    mut raw: std.json.Value,
+) -> std.json.Value fails { AudioError } {
+    if !std.f64.is_finite(d.max_ratio) || d.max_ratio < 1.01 || d.max_ratio > 2.0 {
+        fail audio_err("doppler.maxRatio outside 1.01..2")
+    }
+    check_f32_range(d.smooth_ms, 0.0f32, 1000.0f32, "doppler.smoothMs")?
+    let (low, high) = d.bounds()
+    let id = "${voice}_rate"
+    let rate = b.parameter(id, low.to_f32(), high.to_f32(), 1.0f32, d.smooth_ms)?
+    match source {
+        .Sample { .. } => { jset(mut raw, "rate", move rate) }
+        .Oscillator { hz } => {
+            if hz * low.to_f32() < 0.0f32 || hz * high.to_f32() > 21_600.0f32 {
+                fail audio_err("${voice}: doppler takes hz outside 0..21600 Hz. Reduce maxRatio or adjust the source")
+            }
+            let sc = JObj.new()
+            sc.put("parameter", jstr(id)); sc.put("scale", jf32(hz))
+            jset(mut raw, "hz", sc.build())
+        }
+        .Patch { node, controls } => {
+            let lib = dsp_library()
+            let .Some(nodes) = jget(lib, "nodes") else { fail audio_err("invalid dsp library") }
+            let .Some(ndef) = jget(nodes, node) else { fail audio_err("unknown doppler patch") }
+            let .Some(cdef) = jget(ndef, "controls") else { fail audio_err("unknown doppler patch") }
+            let keys = Vec.new<str>()
+            if node == "glass" { keys.push("hz"); keys.push("overtone"); keys.push("depth") }
+            else if node == "reed" { keys.push("hz"); keys.push("vibrato"); keys.push("depth"); keys.push("cutoff") }
+            else if node == "air" { keys.push("center") }
+            else { fail audio_err("unknown doppler patch") }
+
+            let cur_ctrls = match jget(raw, "controls") { .Some(cv) => move cv, .None => jobj_empty() }
+            for ki in 0u64..keys.len() {
+                let k = keys[ki]
+                let .Some(spec) = jget(cdef, k) else { fail audio_err("unknown doppler control") }
+                let lo = match jget(spec, "min") { .Some(v) => match jas_f32(v) { .Some(x) => x, .None => 0.0f32 }, .None => 0.0f32 }
+                let hi = match jget(spec, "max") { .Some(v) => match jas_f32(v) { .Some(x) => x, .None => 0.0f32 }, .None => 0.0f32 }
+                let def_v = match jget(spec, "default") { .Some(v) => match jas_f32(v) { .Some(x) => x, .None => 0.0f32 }, .None => 0.0f32 }
+                let val = match controls.get_view(k) { .Some(v) => v.to_owned(), .None => def_v }
+                if val * low.to_f32() < lo || val * high.to_f32() > hi {
+                    fail audio_err("${voice}: doppler takes ${k} outside ${pe_codec.fmt_f32_shortest(lo)}..${pe_codec.fmt_f32_shortest(hi)} Hz. Reduce maxRatio or adjust the source")
+                }
+                let sc = JObj.new()
+                sc.put("parameter", jstr(id)); sc.put("scale", jf32(val))
+                jset(mut cur_ctrls, k, sc.build())
+            }
+            jset(mut raw, "controls", move cur_ctrls)
+        }
+    }
+    let out = JObj.new()
+    out.put("min", jf64(low)); out.put("max", jf64(high))
+    out.build()
+}
+
+priv fn transmission_json(loss_db: f32, hz: f32) -> std.json.Value fails { AudioError } {
+    check_f32_range(loss_db, 0.0f32, 96.0f32, "lossDb")?
+    check_f32_range(hz, 80.0f32, 20_000.0f32, "cutoffHz")?
+    let o = JObj.new()
+    o.put("gain", jf32(dsp_gain(-loss_db))); o.put("cutoff", jf32(hz))
+    o.build()
+}
+
+priv fn arr_count_map_keys(v: std.json.Value, min_n: u64, max_n: u64, kind: str) -> Vec<str> fails { AudioError } {
+    match v {
+        .Object { keys, values: _ } => {
+            if keys.len() < min_n || keys.len() > max_n {
+                fail audio_err("${kind} requires ${min_n}..${max_n} entries")
+            }
+            let out = Vec.with_capacity<str>(keys.len())
+            for i in 0u64..keys.len() {
+                if !valid_ident_name(keys[i]) {
+                    fail audio_err("${kind}.${keys[i]}: use 1-32 letters, digits or underscores starting with a letter")
+                }
+                out.push(keys[i].clone())
+            }
+            pe_codec.sort_strings(mut out)
+            out
+        }
+        _ => fail audio_err("${kind} must be an object")
+    }
+}
+
+priv fn compile_arr_music(
+    v: std.json.Value,
+    ns: str,
+    mut b: ArrBuilder,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> std.json.Value fails { AudioError } {
+    jdeny_unknown(v, ["bpm", "beatsPerBar", "quantizeBeats", "fadeBeats", "offsetSamples", "initial", "stems", "sections"], "music")?
+    let bpm = jreq_f64(v, "bpm", "music")?
+    let beats_per_bar = jopt_u64_field(v, "beatsPerBar", 4u64, "music")?.to_u32()
+    let quantize_beats = jopt_u64_field(v, "quantizeBeats", 1u64, "music")?.to_u32()
+    let fade_beats = jopt_f32_field(v, "fadeBeats", 1.0f32, "music")?
+    let offset_samples = jopt_u64_field(v, "offsetSamples", 0u64, "music")?.to_u32()
+    let initial = jreq_str(v, "initial", "music")?
+    let .Some(stems_v) = jget(v, "stems") else { fail audio_err("music requires stems") }
+    let .Some(secs_v) = jget(v, "sections") else { fail audio_err("music requires sections") }
+
+    let stem_keys = arr_count_map_keys(stems_v, 1u64, MAX_STEMS, "stems")?
+    let sec_keys = arr_count_map_keys(secs_v, 1u64, MAX_SECTIONS, "sections")?
+    if !jhas(secs_v, initial) { fail audio_err("unknown initial score section") }
+
+    let milli = std.f64.round(bpm * 1000.0)
+    if !std.f64.is_finite(bpm) || milli < 30_000.0 || milli > 300_000.0 || std.f64.abs(bpm * 1000.0 - milli) >= 1.0e-6 {
+        fail audio_err("music bpm must be 30..300 with up to three decimals")
+    }
+    if beats_per_bar < 1u32 || beats_per_bar > 16u32 || quantize_beats < 1u32 || quantize_beats > 64u32 {
+        fail audio_err("beatsPerBar must be 1..16 and quantizeBeats 1..64")
+    }
+    if offset_samples >= 800u32 { fail audio_err("offsetSamples must be 0..799") }
+    let fade = (fade_beats.to_f64() * 60_000.0 / bpm).to_f32()
+    check_f32_range(fade, 0.0f32, 10_000.0f32, "fade time in milliseconds")?
+
+    for si in 0u64..sec_keys.len() {
+        if jget(secs_v, sec_keys[si]) is .Some(row) {
+            match row {
+                .Object { keys: rks, values: rvs } => {
+                    let rn = if rks.len() < rvs.len() { rks.len() } else { rvs.len() }
+                    for j in 0u64..rn {
+                        if !jhas(stems_v, rks[j]) { fail audio_err("unknown stem in section") }
+                        let .Some(g) = jas_f32(rvs[j]) else { fail audio_err("stem gain must be number") }
+                        check_f32_range(g, 0.0f32, 2.0f32, "stem gain")?
+                    }
+                }
+                _ => fail audio_err("section must be object")
+            }
+        }
+    }
+
+    let stems_arr = Vec.with_capacity<std.json.Value>(stem_keys.len())
+    let .Some(init_row) = jget(secs_v, initial) else { fail audio_err("unknown initial score section") }
+    for si in 0u64..stem_keys.len() {
+        let key = stem_keys[si]
+        let .Some(spec_v) = jget(stems_v, key) else { continue }
+        jdeny_unknown(spec_v, ["source", "pan"], "music.stems.${key}")?
+        let pan = jopt_f32_field(spec_v, "pan", 0.0f32, "music.stems.${key}")?
+        check_f32_range(pan, -1.0f32, 1.0f32, "stem pan")?
+        let .Some(src_v) = jget(spec_v, "source") else { fail audio_err("stem requires source") }
+        let src = ArrSource.parse(src_v)?
+        let voice = "${ns}_m_${key}"
+        let level = "${voice}_amp"
+        let start_g: f32 = match jget(init_row, key) {
+            .Some(gv) => match jas_f32(gv) { .Some(x) => x, .None => 0.0f32 }
+            .None => 0.0f32
+        }
+        let gain_ref = b.parameter(level, 0.0f32, 2.0f32, start_g, fade)?
+        let raw = b.compile_source(voice, src, .Some(milli.to_u64()), files)?
+        let out_node = JObj.new()
+        out_node.put("id", jstr("out")); out_node.put("type", jstr("gain"))
+        out_node.put("input", jstr("raw")); out_node.put("pan", jf32(pan)); out_node.put("gain", move gain_ref)
+        let nodes = Vec.with_capacity<std.json.Value>(2u64)
+        nodes.push(move raw); nodes.push(out_node.build())
+        let g = JObj.new()
+        g.put("continuous", jbool(true)); g.put("bus", jstr("music")); g.put("fade", jf32(0.005f32))
+        g.put("nodes", jlist(move nodes))
+        let _ = b.graphs.insert(voice.clone(), g.build())
+        b.cost += 1u64
+        let se = JObj.new()
+        se.put("id", jstr(key)); se.put("voice", jstr(voice)); se.put("level", jstr(level))
+        stems_arr.push(se.build())
+    }
+
+    let out = JObj.new()
+    out.put("milliBpm", ju64(milli.to_u64()))
+    out.put("meter", ju32(beats_per_bar))
+    out.put("quantum", ju32(quantize_beats))
+    out.put("fadeFrames", ju32(std.f32.round(fade * 48.0f32).to_u32()))
+    out.put("offset", ju32(offset_samples))
+    out.put("initial", jstr(initial))
+    out.put("stems", jlist(move stems_arr))
+    out.put("sections", jclone(secs_v))
+    out.build()
+}
+
+priv fn compile_arr_acoustics(
+    v: std.json.Value,
+    ns: str,
+    mut b: ArrBuilder,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> (std.json.Value, u64) fails { AudioError } {
+    jdeny_unknown(
+        v,
+        ["rooms", "emitters", "portals", "barriers", "unknown", "mask", "terrain", "speedMps", "rays", "everyTicks", "motionMs", "roomMs"],
+        "acoustics",
+    )?
+    let .Some(rooms_v) = jget(v, "rooms") else { fail audio_err("acoustics requires rooms") }
+    let .Some(emitters_v) = jget(v, "emitters") else { fail audio_err("acoustics requires emitters") }
+    let portals_v = match jget(v, "portals") { .Some(pv) => move pv, .None => jobj_empty() }
+    let barriers_v = match jget(v, "barriers") { .Some(bv) => move bv, .None => jobj_empty() }
+    let unknown_mat = match jget(v, "unknown") { .Some(uv) => BarrierMaterial.parse(uv)?, .None => BarrierMaterial.default() }
+
+    let room_keys = arr_count_map_keys(rooms_v, 1u64, MAX_ROOMS, "rooms")?
+    let portal_keys = arr_count_map_keys(portals_v, 0u64, MAX_PORTALS, "portals")?
+    let emitter_keys = arr_count_map_keys(emitters_v, 1u64, MAX_EMITTERS, "emitters")?
+
+    let mask = jopt_u64_field(v, "mask", 0xffff_ffffu64, "acoustics")?.to_u32()
+    let terrain = jopt_bool_field(v, "terrain", true, "acoustics")?
+    let speed_mps = jopt_f32_field(v, "speedMps", 343.0f32, "acoustics")?
+    let rays = jopt_u64_field(v, "rays", 5u64, "acoustics")?.to_u32()
+    let every_ticks = jopt_u64_field(v, "everyTicks", 3u64, "acoustics")?.to_u32()
+    let motion_ms = jopt_f32_field(v, "motionMs", 45.0f32, "acoustics")?
+    let room_ms = jopt_f32_field(v, "roomMs", 220.0f32, "acoustics")?
+
+    if !(rays == 1u32 || rays == 3u32 || rays == 5u32) || every_ticks < 1u32 || every_ticks > 60u32 {
+        fail audio_err("rays must be 1, 3 or 5 and everyTicks must be 1..60")
+    }
+    if mask == 0u32 { fail audio_err("mask cannot be empty") }
+    check_f32_range(speed_mps, 50.0f32, 3000.0f32, "speedMps")?
+    check_f32_range(motion_ms, 0.0f32, 1000.0f32, "motionMs")?
+    check_f32_range(room_ms, 0.0f32, 10_000.0f32, "roomMs")?
+
+    // Parse rooms + collect IR presets
+    let ir_set = pe_codec.SortedMap.new<bool>()
+    let has_algo: bool = false
+    let room_send = Vec.with_capacity<f32>(room_keys.len())
+    let room_size = Vec.with_capacity<Option<f32>>(room_keys.len())
+    let room_ir = Vec.with_capacity<Option<str>>(room_keys.len())
+    for i in 0u64..room_keys.len() {
+        let .Some(rv) = jget(rooms_v, room_keys[i]) else { fail audio_err("missing room") }
+        jdeny_unknown(rv, ["size", "send", "ir"], "room")?
+        let send = jreq_f32(rv, "send", "room")?
+        check_f32_range(send, 0.0f32, 1.0f32, "room send")?
+        let ir: Option<str> = match jget(rv, "ir") {
+            .Some(iv) => if iv.is_null() { .None } else { let .Some(x) = jas_str(iv) else { fail audio_err("room.ir must be string") }; .Some(move x) }
+            .None => .None
+        }
+        let sz: Option<f32> = match jget(rv, "size") {
+            .Some(sv) => if sv.is_null() { .None } else { let .Some(x) = jas_f32(sv) else { fail audio_err("room.size must be number") }; .Some(x) }
+            .None => .None
+        }
+        if ir is .Some(ir_n) {
+            if !is_ir_preset(ir_n) {
+                fail audio_err("room ir must be room, chamber, hall, cathedral, plate, vault or cavern")
+            }
+            if sz is .Some(s) { check_f32_range(s, 0.0f32, 1.0f32, "room size")? }
+            let _ = ir_set.insert(ir_n.clone(), true)
+        } else {
+            let .Some(s) = sz else { fail audio_err("room requires size or ir") }
+            check_f32_range(s, 0.0f32, 1.0f32, "room size")?
+            has_algo = true
+        }
+        room_send.push(send); room_size.push(sz); room_ir.push(move ir)
+    }
+    let ir_presets = ir_set.keys_cloned()
+    let rooms_out = JObj.new()
+    for i in 0u64..room_keys.len() {
+        let entry = JObj.new()
+        if room_ir[i] is .Some(_) {
+            entry.put("tight", jf32(0.0f32)); entry.put("wide", jf32(0.0f32))
+        } else {
+            let sz = match room_size[i] { .Some(s) => s, .None => 0.5f32 }
+            let (a, bb) = std.f32.sin_cos(sz * pe_math.FRAC_PI_2_F32)
+            entry.put("tight", jf32(room_send[i] * pe_math.f32_max(bb, 0.0f32)))
+            entry.put("wide", jf32(room_send[i] * pe_math.f32_max(a, 0.0f32)))
+        }
+        if !ir_presets.is_empty() {
+            let ws = Vec.with_capacity<std.json.Value>(ir_presets.len())
+            for pi in 0u64..ir_presets.len() {
+                let w: f32 = match room_ir[i] {
+                    .Some(rn) => if rn == ir_presets[pi] { room_send[i] } else { 0.0f32 }
+                    .None => 0.0f32
+                }
+                ws.push(jf32(w))
+            }
+            entry.put("ir", jlist(move ws))
+        }
+        rooms_out.put(room_keys[i], entry.build())
+    }
+
+    // Portals & routes
+    let portals_out = JObj.new()
+    let edges = Vec.with_capacity<PortalEdge>(portal_keys.len())
+    for i in 0u64..portal_keys.len() {
+        let key = portal_keys[i]
+        let .Some(pv) = jget(portals_v, key) else { continue }
+        jdeny_unknown(pv, ["from", "to", "at", "open", "lossDb", "cutoffHz"], "portal")?
+        let from = jreq_str(pv, "from", "portal")?
+        let to = jreq_str(pv, "to", "portal")?
+        if from == to || !jhas(rooms_v, from) || !jhas(rooms_v, to) {
+            fail audio_err("portal needs two different declared rooms")
+        }
+        let .Some(atv) = jget(pv, "at") else { fail audio_err("portal requires at") }
+        let at64 = jparse_vec3_f64(atv, "portal.at")?
+        if !valid_point3_f64(at64) { fail audio_err("world point outside +-100000 m") }
+        let open = jopt_bool_field(pv, "open", true, "portal")?
+        let loss_db = jopt_f32_field(pv, "lossDb", 2.0f32, "portal")?
+        let cutoff_hz = jopt_f32_field(pv, "cutoffHz", 14_000.0f32, "portal")?
+        let t = transmission_json(loss_db, cutoff_hz)?
+        let po = JObj.new()
+        po.put("at", jvec3_f64(at64)); po.put("open", jbool(open))
+        po.put("gain", match jget(t, "gain") { .Some(tv) => move tv, .None => jf32(1.0f32) })
+        po.put("cutoff", match jget(t, "cutoff") { .Some(tv) => move tv, .None => jf32(14_000.0f32) })
+        portals_out.put(key, po.build())
+        edges.push(PortalEdge {
+            id: key.clone(), from: move from, to: move to,
+            at: [at64[0u64].to_f32(), at64[1u64].to_f32(), at64[2u64].to_f32()],
+            open, loss_db,
+        })
+    }
+    let routes = compile_routes_from_edges(room_keys.view_of(), edges.view_of())
+    let max_hops: u64 = 0u64
+    let routes_json = JObj.new()
+    for i in 0u64..routes.map.len() {
+        if routes.map.key_at(i) is .Some(rk) && routes.map.val_at_view(i) is .Some(inner) {
+            let io = JObj.new()
+            for j in 0u64..inner.len() {
+                if inner.key_at(j) is .Some(dk) && inner.val_at_view(j) is .Some(paths) {
+                    let ps = Vec.with_capacity<std.json.Value>(paths.len())
+                    for pi in 0u64..paths.len() {
+                        if paths[pi].len() > max_hops { max_hops = paths[pi].len() }
+                        ps.push(jstrs(paths[pi].view_of()))
+                    }
+                    io.put(dk.to_owned(), jlist(move ps))
+                }
+            }
+            routes_json.put(rk.to_owned(), io.build())
+        }
+    }
+    if max_hops < 3u64 { max_hops = 3u64 }
+
+    // Barriers
+    let barriers_out = JObj.new()
+    if barriers_v is .Object { keys: bks, values: bvs } {
+        let bn = if bks.len() < bvs.len() { bks.len() } else { bvs.len() }
+        if bn > MAX_BARRIERS { fail audio_err("barrier material budget exceeded") }
+        for i in 0u64..bn {
+            let bk = bks[i]
+            if bk != "@terrain" && !valid_entity_id(bk) { fail audio_err("barrier needs a valid physical object ID") }
+            let mat = BarrierMaterial.parse(bvs[i])?
+            barriers_out.put(bk, transmission_json(mat.loss_db, mat.cutoff_hz)?)
+        }
+    }
+    let unknown_j = transmission_json(unknown_mat.loss_db, unknown_mat.cutoff_hz)?
+
+    // Emitters
+    let emitters_arr = Vec.with_capacity<std.json.Value>(emitter_keys.len())
+    for i in 0u64..emitter_keys.len() {
+        let key = emitter_keys[i]
+        let .Some(ev) = jget(emitters_v, key) else { continue }
+        jdeny_unknown(
+            ev,
+            ["source", "at", "room", "body", "enabled", "pulse", "tailMs", "radius", "range", "reference", "gain", "doppler"],
+            "emitter.${key}",
+        )?
+        let .Some(src_v) = jget(ev, "source") else { fail audio_err("emitter requires source") }
+        let src = ArrSource.parse(src_v)?
+        let .Some(atv) = jget(ev, "at") else { fail audio_err("emitter requires at") }
+        let at64 = jparse_vec3_f64(atv, "emitter.at")?
+        if !valid_point3_f64(at64) { fail audio_err("world point outside +-100000 m") }
+        let room = jreq_str(ev, "room", "emitter")?
+        let body: Option<str> = match jget(ev, "body") {
+            .Some(bv) => if bv.is_null() { .None } else { let .Some(x) = jas_str(bv) else { fail audio_err("emitter.body must be string") }; .Some(move x) }
+            .None => .None
+        }
+        let enabled = jopt_bool_field(ev, "enabled", true, "emitter")?
+        let pulse = jopt_bool_field(ev, "pulse", false, "emitter")?
+        let tail_ms: Option<f32> = match jget(ev, "tailMs") {
+            .Some(tv) => if tv.is_null() { .None } else { let .Some(x) = jas_f32(tv) else { fail audio_err("emitter.tailMs must be number") }; .Some(x) }
+            .None => .None
+        }
+        let radius = jopt_f32_field(ev, "radius", 0.32f32, "emitter")?
+        let range = jopt_f32_field(ev, "range", 90.0f32, "emitter")?
+        let reference = jopt_f32_field(ev, "reference", 1.0f32, "emitter")?
+        let gain_v = jopt_f32_field(ev, "gain", 1.0f32, "emitter")?
+        let doppler: Option<DopplerConfig> = match jget(ev, "doppler") {
+            .Some(dv) => if dv.is_null() { .None } else { .Some(DopplerConfig.parse(dv)?) }
+            .None => .None
+        }
+
+        check_f32_range(radius, 0.0f32, 50.0f32, "emitter radius")?
+        check_f32_range(range, 0.1f32, 10_000.0f32, "emitter range")?
+        check_f32_range(reference, 0.05f32, range, "emitter reference distance")?
+        check_f32_range(gain_v, 0.0f32, 2.0f32, "emitter gain")?
+        if body is .Some(bd) && !valid_entity_id(bd) { fail audio_err("invalid emitter body") }
+        if !jhas(rooms_v, room) { fail audio_err("unknown emitter room") }
+        if pulse && doppler is .Some(_) { fail audio_err("doppler needs a sustained source, pulse duration is fixed") }
+
+        let voice = "${ns}_s_${key}"
+        let raw = b.compile_source(voice, src, .None, files)?
+        let pulse_len: Option<u64> = if pulse {
+            match src {
+                .Sample { file, start, end, .. } => {
+                    if !enabled { fail audio_err("a pulse uses trigger in place of enabled") }
+                    let tail = match tail_ms { .Some(tm) => tm, .None => 1200.0f32 }
+                    check_f32_range(tail, 0.0f32, 10_000.0f32, "pulse tailMs")?
+                    let .Some(pin) = b.pins.get_view(file) else { fail audio_err("missing pin") }
+                    let e_fr = match end { .Some(u) => u, .None => pin.frames }
+                    let length = e_fr - start
+                    jset(mut raw, "loop", jbool(false))
+                    let dur = (length * RATE + pin.sample_rate - 1u64) / pin.sample_rate
+                    .Some(dur + std.f32.round(tail * 48.0f32).to_u64())
+                }
+                _ => fail audio_err("a pulse emitter needs a WAV sample")
+            }
+        } else {
+            if tail_ms is .Some(_) { fail audio_err("tailMs applies to a pulse only") }
+            .None
+        }
+
+        let row = JObj.new()
+        row.put("id", jstr(key)); row.put("voice", jstr(voice))
+        row.put("body", jopt_str(match body { .Some(s) => .Some(s.clone()), .None => .None }))
+        row.put("room", jstr(room)); row.put("at", jvec3_f64(at64))
+        row.put("enabled", jbool(enabled))
+        row.put("pulse", match pulse_len { .Some(u) => ju64(u), .None => jnull() })
+        row.put("range", jf32(range)); row.put("radius", jf32(radius))
+        row.put("gain", jf32(gain_v)); row.put("reference", jf32(reference))
+        if doppler is .Some(dc) {
+            row.put("doppler", link_doppler(dc, mut b, voice, src, mut raw)?)
+        }
+
+        let hz_p = b.parameter("${voice}_tone", 80.0f32, 20_000.0f32, 20_000.0f32, motion_ms)?
+        let gain_p = b.parameter("${voice}_amp", 0.0f32, 2.0f32, 0.0f32, motion_ms)?
+        let pan_p = b.parameter("${voice}_pan", -1.0f32, 1.0f32, 0.0f32, motion_ms)?
+
+        let nodes = Vec.new<std.json.Value>()
+        nodes.push(move raw)
+        let color = JObj.new()
+        color.put("id", jstr("color")); color.put("type", jstr("filter")); color.put("mode", jstr("lowpass"))
+        color.put("input", jstr("raw")); color.put("hz", move hz_p)
+        nodes.push(color.build())
+        let main_n = JObj.new()
+        main_n.put("id", jstr("main")); main_n.put("type", jstr("gain")); main_n.put("input", jstr("color"))
+        main_n.put("gain", move gain_p); main_n.put("pan", move pan_p)
+        nodes.push(main_n.build())
+
+        if ir_presets.is_empty() {
+            let tight_p = b.parameter("${voice}_tight", 0.0f32, 1.0f32, 0.0f32, room_ms)?
+            let wide_p = b.parameter("${voice}_wide", 0.0f32, 1.0f32, 0.0f32, room_ms)?
+            b.cost += 23u64
+            let sm = JObj.new()
+            sm.put("id", jstr("small")); sm.put("type", jstr("reverb")); sm.put("input", jstr("main"))
+            sm.put("mix", ju32(1u32)); sm.put("room", jf32(0.22f32)); sm.put("damping", jf32(0.68f32))
+            nodes.push(sm.build())
+            let lg = JObj.new()
+            lg.put("id", jstr("large")); lg.put("type", jstr("reverb")); lg.put("input", jstr("main"))
+            lg.put("mix", ju32(1u32)); lg.put("room", jf32(0.88f32)); lg.put("damping", jf32(0.24f32))
+            nodes.push(lg.build())
+            let nr = JObj.new()
+            nr.put("id", jstr("near")); nr.put("type", jstr("gain")); nr.put("input", jstr("small")); nr.put("gain", move tight_p)
+            nodes.push(nr.build())
+            let fr = JObj.new()
+            fr.put("id", jstr("far")); fr.put("type", jstr("gain")); fr.put("input", jstr("large")); fr.put("gain", move wide_p)
+            nodes.push(fr.build())
+            let mx = JObj.new()
+            mx.put("id", jstr("out")); mx.put("type", jstr("mix")); mx.put("inputs", jstrs(["main", "near", "far"]))
+            nodes.push(mx.build())
+        } else {
+            let mix_inputs = Vec.new<str>()
+            mix_inputs.push("main")
+            b.cost += 4u64
+            if has_algo {
+                let tight_p = b.parameter("${voice}_tight", 0.0f32, 1.0f32, 0.0f32, room_ms)?
+                let wide_p = b.parameter("${voice}_wide", 0.0f32, 1.0f32, 0.0f32, room_ms)?
+                let sm = JObj.new()
+                sm.put("id", jstr("small")); sm.put("type", jstr("reverb")); sm.put("input", jstr("main"))
+                sm.put("mix", ju32(1u32)); sm.put("room", jf32(0.22f32)); sm.put("damping", jf32(0.68f32))
+                nodes.push(sm.build())
+                let lg = JObj.new()
+                lg.put("id", jstr("large")); lg.put("type", jstr("reverb")); lg.put("input", jstr("main"))
+                lg.put("mix", ju32(1u32)); lg.put("room", jf32(0.88f32)); lg.put("damping", jf32(0.24f32))
+                nodes.push(lg.build())
+                let nr = JObj.new()
+                nr.put("id", jstr("near")); nr.put("type", jstr("gain")); nr.put("input", jstr("small")); nr.put("gain", move tight_p)
+                nodes.push(nr.build())
+                let fr = JObj.new()
+                fr.put("id", jstr("far")); fr.put("type", jstr("gain")); fr.put("input", jstr("large")); fr.put("gain", move wide_p)
+                nodes.push(fr.build())
+                mix_inputs.push("near"); mix_inputs.push("far")
+                b.cost += 18u64
+            }
+            for k in 0u64..ir_presets.len() {
+                let wp = b.parameter("${voice}_ir_${k}", 0.0f32, 1.0f32, 0.0f32, room_ms)?
+                let cid = "conv_${k}"
+                let wid = "wet_${k}"
+                let cv = JObj.new()
+                cv.put("id", jstr(cid)); cv.put("type", jstr("reverb")); cv.put("input", jstr("main"))
+                cv.put("mix", ju32(1u32)); cv.put("ir", jstr(ir_presets[k]))
+                nodes.push(cv.build())
+                let wn = JObj.new()
+                wn.put("id", jstr(wid)); wn.put("type", jstr("gain")); wn.put("input", jstr(cid)); wn.put("gain", move wp)
+                nodes.push(wn.build())
+                mix_inputs.push(move wid)
+                b.cost += 13u64
+            }
+            b.cost += (mix_inputs.len() + 2u64) / 3u64
+            let mx = JObj.new()
+            mx.put("id", jstr("out")); mx.put("type", jstr("mix")); mx.put("inputs", jstrs(mix_inputs.view_of()))
+            nodes.push(mx.build())
+        }
+
+        let gr = JObj.new()
+        gr.put("continuous", jbool(true)); gr.put("bus", jstr("effects")); gr.put("fade", jf32(0.003f32))
+        gr.put("nodes", jlist(move nodes))
+        let _ = b.graphs.insert(voice.clone(), gr.build())
+        emitters_arr.push(row.build())
+    }
+
+    let out = JObj.new()
+    out.put("rooms", rooms_out.build()); out.put("portals", portals_out.build())
+    out.put("routes", routes_json.build()); out.put("emitters", jlist(move emitters_arr))
+    out.put("barriers", barriers_out.build()); out.put("unknown", move unknown_j)
+    out.put("mask", ju32(mask)); out.put("terrain", jbool(terrain)); out.put("speed", jf32(speed_mps))
+    out.put("every", ju32(every_ticks)); out.put("rays", ju32(rays))
+    if !ir_presets.is_empty() {
+        out.put("irCount", ju64(ir_presets.len()))
+        out.put("hasAlgo", jbool(has_algo))
+    }
+    (out.build(), max_hops)
+}
+
+pub fn cook_arrange(args: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> (std.json.Value, Vec<CookProduct>) fails { AudioError } {
+    let is_branch: bool = false
+    let doc: std.json.Value = match files.get_view("recipe") {
+        .Some(rec_bytes) => {
+            let old = jparse_bytes(rec_bytes.view_of())?
+            let empty_args = match args { .Object { keys, .. } => keys.len() == 0u64, _ => false }
+            if empty_args {
+                move old
+            } else {
+                is_branch = true
+                jdeny_unknown(args, ["revision", "music", "acoustics"], "arrangement branch")?
+                let rev = jreq_str(args, "revision", "arrangement branch")?
+                let old_rev = jreq_str(old, "revision", "arrangement")?
+                let next = jclone(old)
+                if jget(args, "music") is .Some(mv) && !mv.is_null() { jset(mut next, "music", move mv) }
+                if jget(args, "acoustics") is .Some(av) && !av.is_null() { jset(mut next, "acoustics", move av) }
+                jset(mut next, "parent", jstr(old_rev))
+                jset(mut next, "revision", jstr(rev))
+                jset(mut next, "parentHash", jstr(pe_codec.sha256(rec_bytes.view_of())))
+                move next
+            }
+        }
+        .None => jclone(args)
+    }
+
+    jdeny_unknown(doc, ["version", "name", "revision", "parent", "parentHash", "music", "acoustics", "samples"], "arrangement")?
+    let version = jopt_u64_field(doc, "version", 1u64, "arrangement")?
+    if version != 1u64 { fail audio_err("expected arrangement version 1") }
+    let name = jreq_str(doc, "name", "arrangement")?
+    if !valid_ident_name(name) { fail audio_err("use 1-32 letters, digits or underscores starting with a letter") }
+    let revision = jreq_str(doc, "revision", "arrangement")?
+    if !valid_cook_id(revision) { fail audio_err("invalid arrangement revision") }
+    let parent: Option<str> = match jget(doc, "parent") {
+        .Some(pv) => if pv.is_null() { .None } else { let .Some(x) = jas_str(pv) else { fail audio_err("arrangement.parent must be string") }; .Some(move x) }
+        .None => .None
+    }
+    let parent_hash: Option<str> = match jget(doc, "parentHash") {
+        .Some(pv) => if pv.is_null() { .None } else { let .Some(x) = jas_str(pv) else { fail audio_err("arrangement.parentHash must be string") }; .Some(move x) }
+        .None => .None
+    }
+    if parent is .Some(p) && (!valid_cook_id(p) || p == revision) {
+        fail audio_err("expected distinct parent revision")
+    }
+    if parent_hash is .Some(ph) && (parent is .None || !is_sha256_hex(ph)) {
+        fail audio_err("invalid parent digest")
+    }
+    let music_in: Option<std.json.Value> = match jget(doc, "music") { .Some(mv) => if mv.is_null() { .None } else { .Some(move mv) }, .None => .None }
+    let ac_in: Option<std.json.Value> = match jget(doc, "acoustics") { .Some(av) => if av.is_null() { .None } else { .Some(move av) }, .None => .None }
+    if music_in is .None && ac_in is .None { fail audio_err("arrange requires music or acoustics") }
+
+    // Existing pins from stored document
+    let old_pins = pe_codec.SortedMap.new<SamplePin>()
+    if jget(doc, "samples") is .Some(sv) && sv is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n { let _ = old_pins.insert(keys[i].clone(), SamplePin.parse(values[i])?) }
+    }
+
+    let b = ArrBuilder.new()
+    let music_out: std.json.Value = match music_in {
+        .Some(mv) => compile_arr_music(mv, name, mut b, files)?
+        .None => jnull()
+    }
+    let max_hops: u64 = 3u64
+    let emitter_count: u64 = 0u64
+    let rays_count: u64 = 5u64
+    let ac_out: std.json.Value = match ac_in {
+        .Some(av) => {
+            if jget(av, "emitters") is .Some(ev) && ev is .Object { keys, .. } { emitter_count = keys.len() }
+            rays_count = jopt_u64_field(av, "rays", 5u64, "acoustics")?
+            let (compiled, mh) = compile_arr_acoustics(av, name, mut b, files)?
+            max_hops = mh
+            move compiled
+        }
+        .None => jnull()
+    }
+
+    let dep_bytes: u64 = 0u64
+    for i in 0u64..b.pins.len() {
+        if b.pins.val_at_view(i) is .Some(p) { dep_bytes += p.bytes }
+    }
+    if dep_bytes > MAX_DEPENDENCY_BYTES { fail audio_err("graph sample inputs exceed 256 MiB") }
+    let num_files = files.len() - (if files.contains("recipe") { 1u64 } else { 0u64 })
+    if num_files != b.pins.len() { fail audio_err("unreferenced file in arrangement") }
+
+    for i in 0u64..old_pins.len() {
+        if old_pins.key_at(i) is .Some(pid) && old_pins.val_at_view(i) is .Some(op) {
+            match b.pins.get_view(pid) {
+                .Some(np) => {
+                    if !(np.sha256 == op.sha256 && np.sample_rate == op.sample_rate
+                        && np.channels == op.channels && np.frames == op.frames && np.bytes == op.bytes)
+                    {
+                        fail audio_err("changed or removed WAV pin ${pid}")
+                    }
+                }
+                .None => if !is_branch { fail audio_err("changed or removed WAV pin ${pid}") }
+            }
+        }
+    }
+
+    let pins_json = JObj.new()
+    for i in 0u64..b.pins.len() {
+        if b.pins.key_at(i) is .Some(k) && b.pins.val_at_view(i) is .Some(p) {
+            pins_json.put(k.to_owned(), p.to_json())
+        }
+    }
+    let pins_val = pins_json.build()
+    let stored_doc = jclone(doc)
+    jset(mut stored_doc, "version", ju64(1u64))
+    jset(mut stored_doc, "samples", jclone(pins_val))
+    if b.cost > MAX_ARRANGEMENT_UNITS { fail audio_err("arrangement exceeds continuous processor units budget") }
+    let raw = jencode_canonical_bytes(stored_doc)
+    if raw.len() > MAX_DOCUMENT_BYTES { fail audio_err("arrangement document exceeds 16 MiB") }
+    let digest = pe_codec.sha256(raw.view_of())
+
+    let runtime = JObj.new()
+    runtime.put("music", move music_out)
+    runtime.put("acoustics", move ac_out)
+    runtime.put("revision", jstr(digest))
+    let runtime_str = jencode_canonical(runtime.build())
+    let code = "const C=${runtime_str}\n${RUNTIME_PSY_TEMPLATE}"
+    let code_bytes: [u8] = code
+    if code_bytes.len() > MAX_DOCUMENT_BYTES { fail audio_err("generated library exceeds 16 MiB") }
+
+    let max_scene = emitter_count * ((max_hops + 1u64) * 3u64 + rays_count)
+    let voice_count = b.graphs.len()
+
+    let params_o = JObj.new()
+    for i in 0u64..b.params.len() {
+        if b.params.key_at(i) is .Some(k) && b.params.val_at_view(i) is .Some(v) { params_o.put(k.to_owned(), jclone(v)) }
+    }
+    let graphs_o = JObj.new()
+    for i in 0u64..b.graphs.len() {
+        if b.graphs.key_at(i) is .Some(k) && b.graphs.val_at_view(i) is .Some(v) { graphs_o.put(k.to_owned(), jclone(v)) }
+    }
+    let audio_o = JObj.new()
+    audio_o.put("parameters", params_o.build()); audio_o.put("graphs", graphs_o.build())
+
+    let budget_o = JObj.new()
+    budget_o.put("unitsPerSample", ju64(b.cost))
+    budget_o.put("voices", ju64(voice_count))
+    budget_o.put("libraryBytes", ju64(code_bytes.len()))
+    budget_o.put("sampleBytes", ju64(dep_bytes))
+    budget_o.put("parameters", ju64(b.params.len()))
+    budget_o.put("maxQueries", ju64(max_scene))
+
+    let install_o = JObj.new()
+    install_o.put("library", jstr(name))
+    install_o.put("script", jstr("${name}_control"))
+    install_o.put("source", jstr(code))
+    install_o.put("audio", audio_o.build())
+
+    let rep = JObj.new()
+    rep.put("version", ju64(1u64))
+    rep.put("name", jstr(name))
+    rep.put("revision", jstr(revision))
+    rep.put("parent", jopt_str(match parent { .Some(s) => .Some(s.clone()), .None => .None }))
+    rep.put("parentHash", jopt_str(match parent_hash { .Some(s) => .Some(s.clone()), .None => .None }))
+    rep.put("recipeSha256", jstr(digest))
+    rep.put("readers", jlist(move b.timings))
+    rep.put("samples", move pins_val)
+    rep.put("budget", budget_o.build())
+    rep.put("install", install_o.build())
+
+    let products = Vec.with_capacity<CookProduct>(1u64)
+    products.push(CookProduct { id: "source", mime: "application/json", data: move raw })
+    (rep.build(), move products)
+}

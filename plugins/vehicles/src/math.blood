@@ -1,0 +1,406 @@
+/// Portable deterministic rigid-body and vector math for `pe-vehicles`.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/math.rs` (`f51dca77f`).
+/// Uses scalar IEEE-754 `pe_math` + pure-Blood `std.f32` math so native ARM64,
+/// x86-64, and freestanding Wasm32 share identical reduction order under `--fp-strict`.
+/// Coordinate convention: metres, seconds, radians, +Y up, -Z forward, +X right.
+namespace pe_vehicles
+
+pub const GROUND_ID: str = "@terrain"
+/// Canonical FNV-1a 32-bit numeric support key for `"@terrain"`.
+pub const GROUND_KEY: u32 = 492005080u32
+
+/// FNV-1a 32-bit identifier hash matching PsychoEngine's canonical entity key (`pe_plugin.entity_key`).
+@deterministic
+@overflow(wrap)
+pub fn veh_entity_key(name: str) -> u32 {
+    let bytes: [u8] = name
+    let value: u32 = 2166136261u32
+    for i in 0u64..bytes.len() {
+        value = (value ^ bytes[i].to_u32()) * 16777619u32
+    }
+    value
+}
+
+/// Normalize negative zero to `+0.0` for canonical deterministic snapshots.
+@deterministic
+@inline
+pub fn norm_f32(x: f32) -> f32 {
+    if x == 0.0f32 { 0.0f32 } else { x }
+}
+
+@deterministic
+@inline
+pub fn norm_v(v: [f32; 3]) -> [f32; 3] {
+    [norm_f32(v[0u64]), norm_f32(v[1u64]), norm_f32(v[2u64])]
+}
+
+@deterministic
+@inline
+pub fn norm_q(q: [f32; 4]) -> [f32; 4] {
+    [norm_f32(q[0u64]), norm_f32(q[1u64]), norm_f32(q[2u64]), norm_f32(q[3u64])]
+}
+
+@deterministic
+@inline
+pub fn norm_f64(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+@deterministic
+@inline
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    f32_min(f32_max(x, lo), hi)
+}
+
+@deterministic
+@inline
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@deterministic
+@inline
+pub fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    f64_min(f64_max(x, lo), hi)
+}
+
+/// Exact Rust `f32::signum`: returns `1.0` for `+0.0`/positive, `-1.0` for `-0.0`/negative.
+@deterministic
+@inline
+pub fn signum_f32(x: f32) -> f32 {
+    if std.f32.is_nan(x) { return x }
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x8000_0000u32) != 0u32 { -1.0f32 } else { 1.0f32 }
+}
+
+/// Remainder matching Rust `a % b` (`fmodf`) for finite positive `b`.
+@deterministic
+@inline
+pub fn rem_tau_f32(x: f32) -> f32 {
+    let tau = pe_math.TAU_F32
+    let q = std.f32.trunc(x / tau)
+    x - q * tau
+}
+
+@deterministic
+@inline
+pub fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@deterministic
+@inline
+pub fn sin_cos_f32(a: f32) -> (f32, f32) {
+    std.f32.sin_cos(a)
+}
+
+/// Portable SunPro/FDLIBM `atanf` matching Rust `libm::atanf` bit-for-bit across ARM64/x86-64/Wasm32.
+@deterministic
+priv fn fdlibm_atanf(x_in: f32) -> f32 {
+    let atan_hi: [f32; 4] = [4.6364760399e-01f32, 7.8539812565e-01f32, 9.8279368877e-01f32, 1.5707962513e+00f32]
+    let atan_lo: [f32; 4] = [5.0121582440e-09f32, 3.7748947079e-08f32, 3.4473217170e-08f32, 7.5497894159e-08f32]
+    let a_t: [f32; 5] = [3.3333328366e-01f32, -1.9999158382e-01f32, 1.4253635705e-01f32, -1.0648017377e-01f32, 6.1687607318e-02f32]
+    let x1p_120 = std.f32.from_bits(0x0380_0000u32)
+    let x = x_in
+    let ix = std.f32.to_bits(x)
+    let sign = (ix >> 31u32) != 0u32
+    ix = ix & 0x7fff_ffffu32
+    if ix >= 0x4c80_0000u32 {
+        if std.f32.is_nan(x) { return x }
+        let z = atan_hi[3u64] + x1p_120
+        return if sign { -z } else { z }
+    }
+    let id: i32 = if ix < 0x3ee0_0000u32 {
+        if ix < 0x3980_0000u32 { return x }
+        -1i32
+    } else {
+        x = std.f32.abs(x)
+        if ix < 0x3f98_0000u32 {
+            if ix < 0x3f30_0000u32 {
+                x = (2.0f32 * x - 1.0f32) / (2.0f32 + x)
+                0i32
+            } else {
+                x = (x - 1.0f32) / (x + 1.0f32)
+                1i32
+            }
+        } else if ix < 0x401c_0000u32 {
+            x = (x - 1.5f32) / (1.0f32 + 1.5f32 * x)
+            2i32
+        } else {
+            x = -1.0f32 / x
+            3i32
+        }
+    }
+    let z = x * x
+    let w = z * z
+    let s1 = z * (a_t[0u64] + w * (a_t[2u64] + w * a_t[4u64]))
+    let s2 = w * (a_t[1u64] + w * a_t[3u64])
+    if id < 0i32 { return x - x * (s1 + s2) }
+    let uid = id.to_u64()
+    let out = atan_hi[uid] - ((x * (s1 + s2) - atan_lo[uid]) - x)
+    if sign { -out } else { out }
+}
+
+/// Portable SunPro/FDLIBM `atan2f` matching Rust `libm::atan2f` bit-for-bit across ARM64/x86-64/Wasm32.
+@deterministic
+priv fn fdlibm_atan2f(y: f32, x: f32) -> f32 {
+    let pi = 3.1415927410e+00f32
+    let pi_lo = -8.7422776573e-08f32
+    if std.f32.is_nan(x) || std.f32.is_nan(y) { return x + y }
+    let ix = std.f32.to_bits(x)
+    let iy = std.f32.to_bits(y)
+    if ix == 0x3f80_0000u32 { return fdlibm_atanf(y) }
+    let m = ((iy >> 31u32) & 1u32) | ((ix >> 30u32) & 2u32)
+    ix = ix & 0x7fff_ffffu32
+    iy = iy & 0x7fff_ffffu32
+    if iy == 0u32 {
+        if m == 0u32 || m == 1u32 { return y }
+        if m == 2u32 { return pi }
+        return -pi
+    }
+    if ix == 0u32 {
+        return if (m & 1u32) != 0u32 { -pi / 2.0f32 } else { pi / 2.0f32 }
+    }
+    if ix == 0x7f80_0000u32 {
+        if iy == 0x7f80_0000u32 {
+            if m == 0u32 { return pi / 4.0f32 }
+            if m == 1u32 { return -pi / 4.0f32 }
+            if m == 2u32 { return 3.0f32 * pi / 4.0f32 }
+            return -3.0f32 * pi / 4.0f32
+        } else {
+            if m == 0u32 { return 0.0f32 }
+            if m == 1u32 { return -0.0f32 }
+            if m == 2u32 { return pi }
+            return -pi
+        }
+    }
+    if (ix + (26u32 << 23u32) < iy) || (iy == 0x7f80_0000u32) {
+        return if (m & 1u32) != 0u32 { -pi / 2.0f32 } else { pi / 2.0f32 }
+    }
+    let z = if ((m & 2u32) != 0u32) && (iy + (26u32 << 23u32) < ix) {
+        0.0f32
+    } else {
+        fdlibm_atanf(std.f32.abs(y / x))
+    }
+    if m == 0u32 { z }
+    else if m == 1u32 { -z }
+    else if m == 2u32 { pi - (z - pi_lo) }
+    else { (z - pi_lo) - pi }
+}
+
+/// Signed angle in `[-pi/2, pi/2]` for a nonnegative second argument `x`.
+@deterministic
+@inline
+pub fn angle_f32(y: f32, x: f32) -> f32 {
+    fdlibm_atan2f(y, f32_max(x, 0.0f32))
+}
+
+@deterministic
+@inline
+pub fn approach(x: f32, goal: f32, step: f32) -> f32 {
+    x + f32_clamp(goal - x, -step, step)
+}
+
+@deterministic
+@inline
+pub fn unit_or_zero(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let len = sqrt_f32(v.length_squared())
+    if len <= 1.0e-6f32 { pe_math.Vec3.zero() } else { pe_math.Vec3.new(v.x / len, v.y / len, v.z / len) }
+}
+
+@deterministic
+@inline
+pub fn unit_safe(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let d = f32_max(sqrt_f32(v.length_squared()), 1.0e-6f32)
+    pe_math.Vec3.new(v.x / d, v.y / d, v.z / d)
+}
+
+@deterministic
+@inline
+pub fn reject(v: pe_math.Vec3, n: pe_math.Vec3) -> pe_math.Vec3 {
+    v.sub(n.scale(v.dot(n)))
+}
+
+/// Orthonormal 3x3 basis columns `[right, up, back]` built from a unit XYZW quaternion.
+@derive(Copy, Eq, Show)
+pub struct Axes {
+    pub mat: pe_math.Mat3
+}
+
+@deterministic
+@inline
+pub fn Axes.identity() -> Axes {
+    Axes { mat: pe_math.Mat3.identity() }
+}
+
+@deterministic
+@inline
+pub fn Axes.of(q: [f32; 4]) -> Axes {
+    let quat = pe_math.Quat.from_array(q).normalize()
+    Axes { mat: pe_math.Mat3.from_quat(quat) }
+}
+
+@deterministic
+@inline
+pub fn Axes.x_axis(a: Axes) -> pe_math.Vec3 { a.mat.x_axis }
+
+@deterministic
+@inline
+pub fn Axes.y_axis(a: Axes) -> pe_math.Vec3 { a.mat.y_axis }
+
+@deterministic
+@inline
+pub fn Axes.z_axis(a: Axes) -> pe_math.Vec3 { a.mat.z_axis }
+
+@deterministic
+@inline
+pub fn Axes.world(a: Axes, v: pe_math.Vec3) -> pe_math.Vec3 {
+    a.mat.mul_vec3(v)
+}
+
+@deterministic
+@inline
+pub fn Axes.local(a: Axes, v: pe_math.Vec3) -> pe_math.Vec3 {
+    a.mat.transpose().mul_vec3(v)
+}
+
+/// Authoritative mass-frame snapshot of a rigid body read directly from physics.
+@derive(Copy, Eq, Show)
+pub struct MassFrameData {
+    pub mass: f32
+    pub inertia: [f32; 3]
+    pub center_of_mass: [f32; 3]
+    pub inertia_orientation: [f32; 4]
+    pub auto_inertia: bool
+}
+
+pub fn MassFrameData.default() -> MassFrameData {
+    MassFrameData {
+        mass: 1.0f32
+        inertia: [1.0f32, 1.0f32, 1.0f32]
+        center_of_mass: [0.0f32, 0.0f32, 0.0f32]
+        inertia_orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        auto_inertia: true
+    }
+}
+
+/// Velocity predictor for solving coupled tire impulses.
+///
+/// Static and kinematic supports have zero inverse mass and zero inverse inertia.
+@derive(Copy, Eq, Show)
+pub struct Motion {
+    pub inv_mass: f32
+    pub inv_inertia: pe_math.Vec3
+    pub axes: Axes
+    pub inertial: Axes
+    pub x: pe_math.Vec3
+    pub v: pe_math.Vec3
+    pub w: pe_math.Vec3
+}
+
+@deterministic
+pub fn Motion.default() -> Motion {
+    Motion {
+        inv_mass: 0.0f32
+        inv_inertia: pe_math.Vec3.zero()
+        axes: Axes.identity()
+        inertial: Axes.identity()
+        x: pe_math.Vec3.zero()
+        v: pe_math.Vec3.zero()
+        w: pe_math.Vec3.zero()
+    }
+}
+
+@deterministic
+pub fn Motion.at_frame(
+    translation: pe_math.Vec3,
+    rotation: [f32; 4],
+    velocity: pe_math.Vec3,
+    angular_velocity: pe_math.Vec3,
+    active: bool,
+    frame: MassFrameData,
+) -> Motion {
+    let axes = Axes.of(rotation)
+    let is_id = frame.inertia_orientation[0u64] == 0.0f32
+        && frame.inertia_orientation[1u64] == 0.0f32
+        && frame.inertia_orientation[2u64] == 0.0f32
+        && frame.inertia_orientation[3u64] == 1.0f32
+    let inertial = if !active || is_id {
+        axes
+    } else {
+        let local_basis = Axes.of(frame.inertia_orientation)
+        Axes { mat: axes.mat.mul_mat3(local_basis.mat) }
+    }
+    let inv_mass = if active { 1.0f32 / frame.mass } else { 0.0f32 }
+    let inv_inertia = if active {
+        pe_math.Vec3.new(
+            1.0f32 / f32_max(frame.inertia[0u64], 1.0e-7f32),
+            1.0f32 / f32_max(frame.inertia[1u64], 1.0e-7f32),
+            1.0f32 / f32_max(frame.inertia[2u64], 1.0e-7f32),
+        )
+    } else {
+        pe_math.Vec3.zero()
+    }
+    Motion {
+        inv_mass
+        inv_inertia
+        axes
+        inertial
+        x: translation.add(axes.world(pe_math.Vec3.from_array(frame.center_of_mass)))
+        v: velocity
+        w: angular_velocity
+    }
+}
+
+@deterministic
+@inline
+pub fn Motion.at(m: Motion, p: pe_math.Vec3) -> pe_math.Vec3 {
+    m.v.add(m.w.cross(p.sub(m.x)))
+}
+
+@deterministic
+@inline
+pub fn Motion.angular(m: Motion, torque: pe_math.Vec3) -> pe_math.Vec3 {
+    let a = m.inertial.local(torque)
+    m.inertial.world(a.mul(m.inv_inertia))
+}
+
+@deterministic
+pub fn Motion.impulse(mut m: Motion, j: pe_math.Vec3, p: pe_math.Vec3) {
+    m.v = m.v.add(j.scale(m.inv_mass))
+    m.w = m.w.add(m.angular(p.sub(m.x).cross(j)))
+}
+
+@deterministic
+@inline
+pub fn Motion.inverse(m: Motion, p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3) -> f32 {
+    let r = p.sub(m.x)
+    m.inv_mass * a.dot(b) + r.cross(a).dot(m.angular(r.cross(b)))
+}
+
+/// Simulation step timing and effective gravity.
+@derive(Copy, Eq, Show)
+pub struct StepFrame {
+    pub tick: u32
+    pub dt: f32
+    pub gravity: pe_math.Vec3
+}

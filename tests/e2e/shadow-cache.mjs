@@ -1,4 +1,4 @@
-// scripts/with-env python3 -B scripts/author.py tests/fixtures/bench-courtyard.psy --out target/cache
+// scripts/with-env python3 -B scripts/author.py tests/fixtures/bench-courtyard.venom --out target/cache
 // scripts/with-env node tests/e2e/shadow-cache.mjs target/cache
 import assert from 'node:assert/strict'
 import {readFile} from 'node:fs/promises'

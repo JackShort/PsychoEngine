@@ -1,0 +1,162 @@
+/// Presentation-only cubic edge-curve GPU packet builder (dynamically sized per sheet).
+/// Exact 1:1 port of `plugins/cloth/src/curves.rs` (`f51dca77f`).
+namespace pe_cloth
+
+pub struct CurveEntry {
+    pub owner_tok: u32
+    pub topology: u32
+    pub binding: u32
+    pub amount_bits: u32
+    pub locks: Vec<[u32; 4]>
+    pub words: Vec<[u32; 4]>
+    pub vertex_count: u32
+}
+
+pub fn CurveEntry.clone_entry(e: CurveEntry) -> CurveEntry {
+    CurveEntry {
+        owner_tok: e.owner_tok
+        topology: e.topology
+        binding: e.binding
+        amount_bits: e.amount_bits
+        locks: clone_vec_arr4_u32(e.locks.view_of())
+        words: clone_vec_arr4_u32(e.words.view_of())
+        vertex_count: e.vertex_count
+    }
+}
+
+pub struct Curves {
+    pub slots: Vec<Option<CurveEntry>>
+    pub gpu_words: Vec<[u32; 4]>
+}
+
+pub fn Curves.new() -> Curves {
+    Curves {
+        slots: Vec.new<Option<CurveEntry>>()
+        gpu_words: Vec.new<[u32; 4]>()
+    }
+}
+
+pub fn Curves.clone_curves(c: Curves) -> Curves {
+    let slots = Vec.with_capacity<Option<CurveEntry>>(c.slots.len())
+    for i in 0u64..c.slots.len() {
+        slots.push(match c.slots[i] { .Some(e) => .Some(e.clone_entry()), .None => .None })
+    }
+    Curves {
+        slots: move slots
+        gpu_words: clone_vec_arr4_u32(c.gpu_words.view_of())
+    }
+}
+
+priv fn count_ones_u32(v: u32) -> u32 {
+    let x = v
+    let c: u32 = 0u32
+    while x != 0u32 {
+        x = x & (x - 1u32)
+        c += 1u32
+    }
+    c
+}
+
+pub fn Curves.panel(mut c: Curves, slot: u64, p: Sheet, d: Data) fails { ClothError } {
+    let .Some(ec) = d.edge_curves else { return }
+    let playback = d.playback
+    let count = if p.n > d.display { p.n } else { d.display }
+    if ec.topology != p.topology || ec.vertices != p.rv {
+        fail cloth_err("cloth EdgeCurves topology or vertex count mismatch")
+    }
+    if ec.map.len() < p.rv.to_u64() {
+        fail cloth_err("cloth EdgeCurves map shorter than render vertex count")
+    }
+    while c.slots.len() <= slot {
+        c.slots.push(.None)
+    }
+    let owner_tok = fnv1a_32(p.owner)
+    let use_cache = playback.enabled
+    if use_cache {
+        let total_ones: u32 = 0u32
+        let extra_bits = false
+        for wi in 0u64..playback.opened.len() {
+            let w = playback.opened[wi]
+            total_ones += count_ones_u32(w)
+            let base = wi * 32u64
+            if base >= p.seams.to_u64() {
+                if w != 0u32 { extra_bits = true }
+            } else {
+                let rem = p.seams.to_u64() - base
+                let valid = if rem < 32u64 { rem } else { 32u64 }
+                if valid < 32u64 && (w >> valid.to_u32()) != 0u32 { extra_bits = true }
+            }
+        }
+        if total_ones != playback.events || extra_bits {
+            fail cloth_err("cloth EdgeCurves playback stitch damage mismatch")
+        }
+    }
+    let lv = (count.to_u64() + 127u64) / 128u64
+    let lock_vec4s = if lv < 1u64 { 1u64 } else { lv }
+    let locks = Vec.filled<[u32; 4]>(lock_vec4s, [0u32, 0u32, 0u32, 0u32])
+    for k in 0u64..p.seams.to_u64() {
+        let stitch = p.weld[k]
+        let closed = if use_cache {
+            let wi = k / 32u64
+            let w = if wi < playback.opened.len() { playback.opened[wi] } else { 0u32 }
+            (w & (1u32 << (k % 32u64).to_u32())) == 0u32
+        } else {
+            stitch.cause == 0u32
+        }
+        if closed {
+            let ab: [u64; 2] = [stitch.a.to_u64(), stitch.b.to_u64()]
+            for m in 0u64..2u64 {
+                let idx = ab[m]
+                let v4 = idx / 128u64
+                let lane = (idx / 32u64) % 4u64
+                let bit = (idx % 32u64).to_u32()
+                if v4 < locks.len() {
+                    locks[v4][lane] = locks[v4][lane] | (1u32 << bit)
+                }
+            }
+        }
+    }
+    let word_vec4s = (p.rv.to_u64() + 3u64) / 4u64
+    let words = Vec.filled<[u32; 4]>(word_vec4s, [0u32, 0u32, 0u32, 0u32])
+    for i in 0u64..p.rv.to_u64() {
+        let word = ec.map[i]
+        if word != 0u32 {
+            let top = word >> 28u32
+            let i0 = word & 127u32
+            let i1 = (word >> 7u32) & 127u32
+            let i2 = (word >> 14u32) & 127u32
+            let i3 = (word >> 21u32) & 127u32
+            if top < 1u32 || top > 11u32 || i0 >= count || i1 >= count || i2 >= count || i3 >= count || i1 == i2 {
+                fail cloth_err("cloth EdgeCurves stencil word out of range")
+            }
+        }
+        words[i / 4u64][i % 4u64] = word
+    }
+    c.slots[slot] = .Some(CurveEntry {
+        owner_tok
+        topology: p.topology
+        binding: p.binding
+        amount_bits: std.f32.to_bits(ec.amount)
+        locks: move locks
+        words: move words
+        vertex_count: p.rv
+    })
+}
+
+pub fn Curves.finalize(mut c: Curves) {
+    c.gpu_words.clear()
+    if c.slots.is_empty() { return }
+    let dir_len = c.slots.len()
+    for _i in 0u64..dir_len {
+        c.gpu_words.push([0u32, 0u32, 0u32, 0u32])
+    }
+    for slot in 0u64..dir_len {
+        if c.slots[slot] is .Some(entry) {
+            let entry_offset = c.gpu_words.len().to_u32()
+            c.gpu_words[slot] = [entry.owner_tok, entry.topology, entry.binding, entry_offset]
+            c.gpu_words.push([entry.amount_bits, entry.locks.len().to_u32(), entry.vertex_count, 0u32])
+            for k in 0u64..entry.locks.len() { c.gpu_words.push(entry.locks[k]) }
+            for k in 0u64..entry.words.len() { c.gpu_words.push(entry.words[k]) }
+        }
+    }
+}

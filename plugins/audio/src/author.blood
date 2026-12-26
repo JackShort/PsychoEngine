@@ -1,0 +1,383 @@
+/// Unified authoring and native cooker plugin (`AudioAuthorPlugin: pe_plugin.AuthorPlugin`).
+/// Registers all 8 non-colliding `audio.*` commands (`describe`, `validate`, `edit`,
+/// `analyze`, `arrange`, `configure`, `clear`, `probe`), all 5 Venom `@component`
+/// schemas (`audio.Emitter`, `audio.Zone`, `audio.Portal`, `audio.Barrier`, `audio.Listener`),
+/// `scene.patch` ops, and `Grant` enforcement.
+/// 1:1 port of `plugins/audio/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const EXPECTED_AUDIO_COMMANDS: [str; 8] = [
+    "audio.describe",
+    "audio.validate",
+    "audio.edit",
+    "audio.analyze",
+    "audio.arrange",
+    "audio.configure",
+    "audio.clear",
+    "audio.probe",
+]
+
+@derive(Copy, Eq, Show)
+pub struct AudioAuthorPlugin {}
+
+pub fn audio_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(8u64)
+    out.push(pe_plugin.CommandDef {
+        name: "audio.describe", domain: "audio", grant: .None, effect: .Read,
+        signature: "",
+        result: "version:integer clock:object limits:object methods:object operators:array waves:array examples:object dsp:object",
+        summary: "List audio recipe operators, DSP library nodes, clock units, limits, and runnable synthesis/editing/arrangement examples.",
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "audio.validate", domain: "audio", grant: .None, effect: .Read,
+        signature: "session? args?:object files?:any revision? steps?:array",
+        result: "version:integer stage recipeSha256 plan:object output sources:object rendered:boolean",
+        summary: "Validate an audio edit/synthesis recipe, source hashes, WAV headers, frame budgets, and active order without rendering PCM.",
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "audio.edit", domain: "audio", grant: .None, effect: .Read,
+        signature: "session? args?:object files?:any revision? steps?:array includeBase64?:boolean",
+        result: "report:object products:object",
+        summary: "Synthesize, edit, loop-repair, or click-repair stereo 48 kHz WAV audio deterministically and compute loudness, spectrum, and charts.",
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "audio.analyze", domain: "audio", grant: .None, effect: .Read,
+        signature: "session? revision? args?:object files:any output? compare? scanClicks?:boolean includeBase64?:boolean",
+        result: "report:object products:object",
+        summary: "Measure one WAV or A/B compare two on the 48 kHz stereo clock: peak/RMS/LUFS, FFT spectrum, loop seam, optional click scan, and PNG charts.",
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "audio.arrange", domain: "audio", grant: .None, effect: .Read,
+        signature: "session? args?:object files?:any name? revision? music?:object acoustics?:object",
+        result: "report:object products:object",
+        summary: "Compile a beat-synchronous adaptive music score and room/portal/IR/Doppler acoustics into play.audio graphs, parameters, and controller library.",
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "audio.configure", domain: "audio", grant: .Some(.Stage), effect: .Edit,
+        signature: "base level? value:object",
+        result: "revision details:object",
+        summary: "Set and validate game.pluginConfigs.audio (mix rules, adaptive music, room/portal/emitter acoustics, zones, soundscapes, DSP presets, environment coupling).",
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "audio.clear", domain: "audio", grant: .Some(.Stage), effect: .Edit,
+        signature: "base level?",
+        result: "revision details:object",
+        summary: "Remove game.pluginConfigs.audio and return the audio plugin to dormant state (unless audio entity components remain).",
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "audio.probe", domain: "audio", grant: .Some(.Read), effect: .Read,
+        signature: "revision? level? points?:array",
+        result: "revision configured:boolean config:any limits:object dspNodes:array playAudioSize:object zones?:array",
+        summary: "Inspect authored game.pluginConfigs.audio, audio entity components, embedded DSP nodes, ER-85 play.audio budget status, and optional spatial zone samples.",
+    })
+    out
+}
+
+priv fn decode_inline_file_val(val: std.json.Value, id: str) -> Vec<u8> fails { AudioError } {
+    if jas_str(val) is .Some(b64) {
+        return pe_codec.base64_decode(b64) catch {
+            std.Malformed => fail audio_err("files.${id}: invalid base64")
+        }
+    }
+    if val.is_object() || val is .List { .. } {
+        return jencode_canonical_bytes(val)
+    }
+    fail audio_err("files.${id} must be a base64 string or JSON document")
+}
+
+priv fn resolve_inline_files(args: std.json.Value) -> pe_codec.SortedMap<Vec<u8>> fails { AudioError } {
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    let .Some(fv) = jget(args, "files") else { return out }
+    match fv {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let bytes = decode_inline_file_val(values[i], keys[i])?
+                let _ = out.insert(keys[i].clone(), move bytes)
+            }
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let entry = items[i]
+                let id = jreq_str(entry, "id", "files[]")?
+                let bytes: Vec<u8> = if jget(entry, "base64") is .Some(bv) && jas_str(bv) is .Some(b64) {
+                    pe_codec.base64_decode(b64) catch { std.Malformed => fail audio_err("files.${id}: invalid base64") }
+                } else if jget(entry, "json") is .Some(jv) {
+                    jencode_canonical_bytes(jv)
+                } else {
+                    fail audio_err("files.${id} requires base64 or json")
+                }
+                if jget(entry, "sha256") is .Some(sv) && jas_str(sv) is .Some(expected) {
+                    let actual = pe_codec.sha256(bytes.view_of())
+                    if actual != expected {
+                        fail audio_err("files.${id} SHA-256 mismatch: expected ${expected}, got ${actual}")
+                    }
+                }
+                let _ = out.insert(move id, move bytes)
+            }
+        }
+        _ => fail audio_err("files must be an object map or array of {id, base64|json}")
+    }
+    out
+}
+
+priv fn dispatch_cook_cmd(method: str, raw_args: std.json.Value) -> std.json.Value fails { AudioError } {
+    let include_b64 = jopt_bool_field(raw_args, "includeBase64", false, "audio.${method}")?
+    let files = resolve_inline_files(raw_args)?
+    let inner_args: std.json.Value = match jget(raw_args, "args") {
+        .Some(inner) => move inner
+        .None => match raw_args {
+            .Object { keys, values } => {
+                let o = JObj.new()
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let k = keys[i]
+                    if k != "files" && k != "includeBase64" {
+                        o.put(k, jclone(values[i]))
+                    }
+                }
+                o.build()
+            }
+            _ => jclone(raw_args)
+        }
+    }
+    let (report, products) = cook_handler(method, inner_args, files)?
+    if method == "validate" { return report }
+    let out_prods = JObj.new()
+    for i in 0u64..products.len() {
+        let p = products[i]
+        let entry = JObj.new()
+        entry.put("mime", jstr(p.mime))
+        entry.put("bytes", ju64(p.data.len()))
+        entry.put("sha256", jstr(pe_codec.sha256(p.data.view_of())))
+        if p.mime == "application/json" {
+            if (try jparse_bytes(p.data.view_of())) is .Ok(parsed) {
+                entry.put("json", move parsed)
+            }
+        } else if include_b64 {
+            entry.put("base64", jstr(pe_codec.base64_encode(p.data.view_of())))
+        }
+        out_prods.put(p.id, entry.build())
+    }
+    let out = JObj.new()
+    out.put("report", move report)
+    out.put("products", out_prods.build())
+    out.build()
+}
+
+/// Apply `audio.configure` or `audio.clear` directly to an `AudioProject` (`scene.patch`).
+pub fn apply_audio_project_edit(mut proj: AudioProject, op: str, args: std.json.Value) -> std.json.Value fails { AudioError } {
+    if op == "audio.configure" {
+        let .Some(raw) = jget(args, "value") else { fail audio_err("audio.configure requires value: object") }
+        let cfg = AudioPluginConfig.from_value(raw)?
+        cfg.validate()?
+        let serialized = cfg.to_json()
+        let _ = proj.plugin_configs.insert("audio", move serialized)
+        let o = JObj.new()
+        o.put("op", jstr(op)); o.put("enabled", jbool(cfg.enabled))
+        o.put("music", jbool(cfg.music is .Some(_))); o.put("acoustics", jbool(cfg.acoustics is .Some(_)))
+        o.put("zones", ju64(cfg.zones.len())); o.put("soundscapes", ju64(cfg.soundscapes.len()))
+        o.put("graphs", ju64(cfg.graphs.len())); o.put("presets", ju64(cfg.presets.len()))
+        return o.build()
+    }
+    if op == "audio.clear" {
+        if proj.plugin_configs.remove("audio") is .None {
+            fail audio_err("no configured audio plugin config to clear")
+        }
+        let o = JObj.new()
+        o.put("op", jstr(op)); o.put("cleared", jbool(true))
+        return o.build()
+    }
+    fail audio_err("unknown audio edit ${op}")
+}
+
+/// Inspect authored `AudioProject` configuration, DSP nodes, limits, ER-85 size, and optional zone samples.
+pub fn probe_audio_project(proj: AudioProject, rev: str, args: std.json.Value) -> std.json.Value fails { AudioError } {
+    let cfg_opt: Option<AudioPluginConfig> = match proj.plugin_configs.get_view("audio") {
+        .None => .None
+        .Some(v) => {
+            if jas_bool(v) is .Some(b) && !b { .None }
+            else {
+                let c = AudioPluginConfig.from_value(jclone(v))?
+                if !c.enabled { .None } else { .Some(move c) }
+            }
+        }
+    }
+    let cfg_for_state = match cfg_opt { .Some(c) => c.clone_cfg(), .None => AudioPluginConfig.default() }
+    let state = AudioState.from_project(proj, move cfg_for_state, proj.seed)?
+    let lib = dsp_library()
+    let dsp_nodes = Vec.new<str>()
+    if jget(lib, "nodes") is .Some(nv) && nv is .Object { keys, .. } {
+        for i in 0u64..keys.len() { dsp_nodes.push(keys[i].clone()) }
+        pe_codec.sort_strings(mut dsp_nodes)
+    }
+
+    let play_size = JObj.new()
+    if proj.play_audio is .Some(pa) && pa.is_object() {
+        let bytes = jencode_canonical_bytes(pa).len()
+        let has_graphs = jhas(pa, "graphs")
+        let check_res = try check_play_audio_budget(pa, proj.web_constrained)
+        play_size.put("present", jbool(true))
+        play_size.put("bytes", ju64(bytes))
+        play_size.put("limit", if proj.web_constrained { ju64(if has_graphs { 128u64 * 1024u64 } else { 32u64 * 1024u64 }) } else { jnull() })
+        play_size.put("ok", jbool(check_res.is_ok()))
+        if check_res is .Err(AudioError { message }) { play_size.put("error", jstr(message)) } else { play_size.put("error", jnull()) }
+    } else {
+        play_size.put("present", jbool(false)); play_size.put("bytes", ju64(0u64)); play_size.put("ok", jbool(true))
+    }
+
+    let limits = JObj.new()
+    limits.put("stems", ju64(MAX_STEMS)); limits.put("sections", ju64(MAX_SECTIONS))
+    limits.put("rooms", ju64(MAX_ROOMS)); limits.put("portals", ju64(MAX_PORTALS))
+    limits.put("barriers", ju64(MAX_BARRIERS)); limits.put("emitters", ju64(MAX_EMITTERS))
+    limits.put("zones", ju64(MAX_ZONES)); limits.put("soundscapes", ju64(MAX_SOUNDSCAPES))
+    limits.put("listeners", ju64(MAX_LISTENERS)); limits.put("sampleRate", ju64(RATE)); limits.put("tickSamples", ju64(TICK_SAMPLES))
+
+    let out = JObj.new()
+    out.put("revision", jstr(rev))
+    out.put("configured", jbool(cfg_opt is .Some(_)))
+    out.put("config", match cfg_opt { .Some(c) => c.to_json(), .None => jnull() })
+    out.put("rooms", ju64(state.rooms.len())); out.put("portals", ju64(state.portals.len()))
+    out.put("barriers", ju64(state.barriers.len())); out.put("emitters", ju64(state.emitters.len()))
+    out.put("zonesCount", ju64(state.zones.len()))
+    out.put("dspNodes", jstrs(dsp_nodes.view_of()))
+    let irs = ir_preset_names()
+    out.put("irPresets", jstrs(irs.view_of()))
+    out.put("playAudioSize", play_size.build())
+    out.put("limits", limits.build())
+
+    if jget(args, "points") is .Some(pv) && pv is .List { items } {
+        if items.len() == 0u64 || items.len() > SAFE_MAX_COUNT {
+            fail audio_err("audio.probe.points expects at least 1 XYZ point")
+        }
+        let samples = Vec.with_capacity<std.json.Value>(items.len())
+        for i in 0u64..items.len() {
+            let pt = jparse_vec3(items[i], "points[${i}]")?
+            if !valid_point3(pt) { fail audio_err("points[${i}] must be finite within +-100000 m") }
+            let eval = evaluate_zones(state.zones.view_of(), pt)
+            let room = detect_room_at(state.rooms, state.zones.view_of(), pt)
+            let so = JObj.new()
+            so.put("point", jvec3(pt))
+            so.put("room", jopt_str(room))
+            so.put("activeZone", jopt_str(match eval.active_zone { .Some(v) => .Some(v.clone()), .None => .None }))
+            so.put("activeSoundscape", jopt_str(match eval.active_soundscape { .Some(v) => .Some(v.clone()), .None => .None }))
+            so.put("peakSend", jf32(eval.peak_send))
+            let ss = JObj.new()
+            for j in 0u64..eval.sends.len() {
+                if eval.sends.key_at(j) is .Some(k) && eval.sends.val_at_view(j) is .Some(v) { ss.put(k.to_owned(), jf32(v.clone())) }
+            }
+            so.put("sends", ss.build())
+            samples.push(so.build())
+        }
+        out.put("zones", jlist(move samples))
+    }
+    out.build()
+}
+
+impl pe_plugin.AuthorPlugin for AudioAuthorPlugin {
+    fn id(_p: AudioAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(AUDIO_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: AudioAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = audio_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone(), domain: d.domain.clone(), grant: d.grant, effect: d.effect,
+                signature: d.signature.clone(), result: d.result.clone(), summary: d.summary.clone(),
+            })?
+        }
+    }
+
+    fn register_schemas(_p: AudioAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(AUDIO_PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_AUDIO_EMITTER, plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw),
+            summary: SUMMARY_AUDIO_EMITTER, schema_json: std.Component.component_schema_json<AudioEmitterMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_AUDIO_ZONE, plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw),
+            summary: SUMMARY_AUDIO_ZONE, schema_json: std.Component.component_schema_json<AudioZoneMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_AUDIO_PORTAL, plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw),
+            summary: SUMMARY_AUDIO_PORTAL, schema_json: std.Component.component_schema_json<AudioPortalMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_AUDIO_BARRIER, plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw),
+            summary: SUMMARY_AUDIO_BARRIER, schema_json: std.Component.component_schema_json<AudioBarrierMeta>(),
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_AUDIO_LISTENER, plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw),
+            summary: SUMMARY_AUDIO_LISTENER, schema_json: std.Component.component_schema_json<AudioListenerMeta>(),
+        })?
+    }
+
+    fn execute_command(_p: AudioAuthorPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            jparse_str(args_json) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        if cmd == "audio.describe" {
+            let (rep, _) = cook_describe(args, pe_codec.SortedMap.new<Vec<u8>>()) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(rep)
+        }
+        if cmd == "audio.validate" || cmd == "audio.edit" || cmd == "audio.analyze" || cmd == "audio.arrange" {
+            let short = if cmd == "audio.validate" { "validate" }
+                else if cmd == "audio.edit" { "edit" }
+                else if cmd == "audio.analyze" { "analyze" }
+                else { "arrange" }
+            let res = dispatch_cook_cmd(short, args) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(res)
+        }
+        if cmd == "audio.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(raw) = jget(args, "value") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "audio.configure requires value: object" }
+            }
+            let cfg = AudioPluginConfig.from_value(raw) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            cfg.validate() catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let _ = ctx.plugin_configs.insert("audio", jencode_canonical(cfg.to_json()))
+            let o = JObj.new()
+            o.put("revision", jstr(ctx.revision)); o.put("op", jstr(cmd)); o.put("enabled", jbool(cfg.enabled))
+            o.put("zones", ju64(cfg.zones.len())); o.put("soundscapes", ju64(cfg.soundscapes.len()))
+            return jencode_canonical(o.build())
+        }
+        if cmd == "audio.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            if ctx.plugin_configs.remove("audio") is .None {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "no configured audio plugin config to clear" }
+            }
+            let o = JObj.new()
+            o.put("revision", jstr(ctx.revision)); o.put("op", jstr(cmd)); o.put("cleared", jbool(true))
+            return jencode_canonical(o.build())
+        }
+        if cmd == "audio.probe" {
+            ctx.require_grant(.Read, cmd)?
+            let proj = AudioProject.blank()
+            if ctx.plugin_configs.get_view("audio") is .Some(cfg_txt) {
+                if (try jparse_str(cfg_txt.to_owned())) is .Ok(cv) {
+                    let _ = proj.plugin_configs.insert("audio", move cv)
+                }
+            }
+            let rep = probe_audio_project(proj, ctx.revision, args) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return jencode_canonical(rep)
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "audio", method: cmd.clone() }
+    }
+}

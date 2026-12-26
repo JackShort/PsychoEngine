@@ -1,0 +1,770 @@
+/// Comprehensive test suite for `pe-fluid-studio`:
+/// - `Fault` edit distance & nearest suggestions (`fault.rs` parity)
+/// - `Doc` cubic Hermite spline path & extent projection (`doc.rs` parity)
+/// - Pure-Venom metered recipes + `std.fuel` infinite-loop & `MemoryBudget` traps + all 5 stock recipes
+/// - `Volume` sparse/dense `BrickTable`, 27-neighbor halo, `PEFLUID1` codec & BLAKE3 digest
+/// - `StudioMesh` `PEMODEL1` codec, closed-surface union-find, SDF & thin-wall voxelization
+/// - Divergence-free 3D curl noise & periodic Worley bump tile
+/// - ALL 10 WGSL `@pod @gpu_layout(std140|std430) @derive(abi.C, abi.Wgsl)` lockstep checks + `RenderPlugin`
+/// - `Film`, `Lens`, Horn-Schunck `Motion`, `Sheet` bitmap font, PNG & `art` BC7 encoding, `AuthorPlugin`
+/// - `pkg/verify` 64-trial Property-Based Testing (PBT)
+namespace pe_fluid_studio
+
+priv fn test_motion_cloud(x0: f32, y0: f32) -> Plane {
+    let ts = Vec.with_capacity<[f32; 6]>(48u64 * 48u64)
+    for i in 0u64..(48u64 * 48u64) {
+        let x = (i % 48u64).to_f32() / 48.0f32 - x0
+        let y = (i / 48u64).to_f32() / 48.0f32 - y0
+        let g = std.f32.exp(-(x * x + 1.7f32 * y * y) / 0.008f32)
+        ts.push([0.5f32 * g, 0.3f32 * g, g, 2.0f32 * g * g, 0.8f32 * g * g, 0.1f32 * g * g])
+    }
+    Plane { width: 48u32, height: 48u32, texels: move ts }
+}
+
+test "fault_edit_distance_and_nearest" {
+    let names: [str; 3] = ["smoke", "temperature", "velocity"]
+    assert nearest("temprature", names) == .Some("temperature")
+    assert nearest("SMOKE", names) == .Some("smoke")
+    assert nearest("zebra", names) == .None
+    let f = unknown("channel", "temprature", names)
+    assert f.code == "unknown_channel"
+    assert f.fix == "temperature"
+    assert f.format().contains("Try: temperature")
+}
+
+test "doc_hermite_spline_path_and_along" {
+    let keys = Vec.with_capacity<Key>(3u64)
+    keys.push(Key { time: 0.0f32, at: [0.0f32, 0.0f32, 0.0f32] })
+    keys.push(Key { time: 1.0f32, at: [2.0f32, 0.0f32, 0.0f32] })
+    keys.push(Key { time: 2.0f32, at: [4.0f32, 0.0f32, 0.0f32] })
+    let body = sphere(0.2f32).at_pos(1.0f32, 0.5f32, 0.0f32).with_path(move keys)
+    let (p0, v0) = body.place(0.0f32)
+    assert std.f32.abs(p0.x - 1.0f32) < 1.0e-5f32 && std.f32.abs(v0.x) < 1.0e-5f32
+    let (pm, vm) = body.place(0.5f32)
+    assert std.f32.abs(pm.x - 2.0f32) < 1.0e-4f32 && std.f32.abs(vm.x - 2.0f32) < 1.0e-4f32
+    let (p2, v2) = body.place(2.5f32)
+    assert std.f32.abs(p2.x - 5.0f32) < 1.0e-5f32 && std.f32.abs(v2.x) < 1.0e-5f32
+    let b2 = box_shape(2.0f32, 4.0f32, 6.0f32).at_pos(1.0f32, 0.0f32, 0.0f32)
+    let (lo, hi) = b2.along(pe_math.Vec3.unit_x())
+    assert std.f32.abs(lo - 0.0f32) < 1.0e-5f32 && std.f32.abs(hi - 2.0f32) < 1.0e-5f32
+}
+
+test "recipe_pure_venom_metered_stock_and_fuel_limits" {
+    // 1. All 5 stock recipes run cleanly under `std.fuel` metering
+    let camp = run_stock_recipe("campfire", pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default())?
+    assert camp.doc.sources.len() == 1u64
+    assert camp.doc.colliders.len() == 3u64
+    assert camp.doc.burns()
+    assert camp.fuel_consumed > 0u64
+
+    let chim = run_stock_recipe("chimney", pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default())?
+    assert chim.doc.sources.len() == 1u64
+    assert std.f32.abs(chim.doc.wind[0u64] - 0.6f32) < 1.0e-5f32
+
+    let exp = run_stock_recipe("explosion", pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default())?
+    assert exp.doc.detail is .Some(_)
+    assert std.f32.abs(exp.doc.burning.expand - 6.0f32) < 1.0e-5f32
+
+    let stm = run_stock_recipe("steam", pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default())?
+    assert std.f32.abs(stm.doc.cell - 0.005f32) < 1.0e-6f32
+
+    let earth = run_stock_recipe("thrown-earth", pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default())?
+    assert earth.doc.sources.len() == 362u64 // 340 streaks + 6 core + 16 skirt
+    assert earth.fuel_consumed > 5000u64
+    assert earth.bytes_reserved > 100_000u64
+
+    // Quality draft cell scaling respects thinnest shape
+    let orig_cell = camp.doc.cell
+    scale_doc_cell(mut camp.doc, 2.0f32)
+    assert camp.doc.cell > orig_cell && camp.doc.cell <= orig_cell * 2.01f32
+
+    // 2. Hostile runaway loop caught deterministically by `std.fuel` (`code == "too_slow"`)
+    let tight_fuel = RecipeLimits { fuel_budget: 250u64, memory_budget: DEFAULT_MEMORY_BUDGET, max_calls: 100_000u64 }
+    let fuel_res = try run_metered_recipe(pe_codec.SortedMap.new<std.json.Value>(), tight_fuel) { mut b => try {
+        for i in 0u32..500u32 {
+            std.fuel.charge(10u64)
+            let so = SourceOpts.default(); so.smoke = 1.0f32
+            b.source("s${i}", sphere(0.2f32), so)?
+        }
+    } }
+    let trapped_fuel = match fuel_res {
+        .Ok(_) => false
+        .Err(f) => f.code == "too_slow"
+    }
+    assert trapped_fuel
+
+    // 3. Memory budget limit caught deterministically (`code == "memory_limit"`)
+    let tight_mem = RecipeLimits { fuel_budget: DEFAULT_FUEL_BUDGET, memory_budget: 2048u64, max_calls: 10_000u64 }
+    let mem_res = try run_metered_recipe(pe_codec.SortedMap.new<std.json.Value>(), tight_mem) { mut b => try {
+        for i in 0u32..64u32 {
+            let so = SourceOpts.default(); so.smoke = 1.0f32
+            b.source("m${i}", sphere(0.2f32), so)?
+        }
+    } }
+    let trapped_mem = match mem_res {
+        .Ok(_) => false
+        .Err(f) => f.code == "memory_limit"
+    }
+    assert trapped_mem
+}
+
+test "volume_pefluid1_codec_halo_and_digest" {
+    let places = Vec.with_capacity<[i32; 3]>(2u64)
+    places.push([0i32, 0i32, 0i32])
+    places.push([1i32, 0i32, 0i32])
+    let n = 2u64 * BRICK_CELLS
+    let gas = Vec.filled<[pe_math.Half; 4]>(n, [pe_math.HALF_ZERO; 4])
+    let motion = Vec.filled<[pe_math.Half; 4]>(n, [pe_math.HALF_ZERO; 4])
+    gas[0u64] = [pe_math.Half.from_f32(0.75f32), pe_math.Half.from_f32(850.0f32), pe_math.Half.from_f32(0.25f32), pe_math.Half.from_f32(0.1f32)]
+    gas[BRICK_CELLS + 10u64] = [pe_math.Half.from_f32(0.5f32), pe_math.Half.from_f32(420.0f32), pe_math.HALF_ZERO, pe_math.HALF_ZERO]
+    motion[0u64] = [pe_math.Half.from_f32(1.0f32), pe_math.Half.from_f32(2.0f32), pe_math.Half.from_f32(-0.5f32), pe_math.HALF_ZERO]
+    let most = Vec.filled<[f32; 4]>(2u64, [0.75f32, 850.0f32, 0.25f32, 0.1f32])
+    let vol = Volume {
+        cell: 0.05f32, origin: [0.0f32; 3], time: 0.2916667f32,
+        places: move places, most: move most, gas: move gas, motion: move motion,
+        drift: Vec.new<[[pe_math.Half; 4]; 2]>(), turns: [0.0f32; 2],
+    }
+    let bytes = vol.write()
+    assert bytes[0u64] == 80u8 // 'P'
+    assert bytes[7u64] == 49u8 // '1'
+    let .Some(restored) = Volume.read(bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert restored.digest() == vol.digest()
+    assert restored.digest().len() == 16u64
+    assert std.f64.abs(restored.smoke() - vol.smoke()) < 1.0e-12
+    assert vol.differs(restored) < 1.0e-6f32
+    vol.bound()
+    assert vol.places.len() == 2u64
+    // Sparse BrickTable fallback when bricks are far apart
+    let far_slots: [BrickSlot; 2] = [
+        BrickSlot { place: [0i32, 0i32, 0i32], slot: 0u32 },
+        BrickSlot { place: [1000i32, 1000i32, 1000i32], slot: 1u32 },
+    ]
+    let st = BrickTable.new(far_slots)
+    assert st.is_sparse()
+    assert st.get([1000i32, 1000i32, 1000i32]) == .Some(1u32)
+    assert st.get([500i32, 0i32, 0i32]) == .None
+}
+
+test "mesh_pemodel1_closed_sdf_and_voxelization" {
+    let verts = Vec.with_capacity<[f32; 3]>(8u64)
+    verts.push([0.0f32, 0.0f32, 0.0f32])
+    verts.push([1.0f32, 0.0f32, 0.0f32])
+    verts.push([1.0f32, 1.0f32, 0.0f32])
+    verts.push([0.0f32, 1.0f32, 0.0f32])
+    verts.push([0.0f32, 0.0f32, 1.0f32])
+    verts.push([1.0f32, 0.0f32, 1.0f32])
+    verts.push([1.0f32, 1.0f32, 1.0f32])
+    verts.push([0.0f32, 1.0f32, 1.0f32])
+    let tris = Vec.with_capacity<[u32; 3]>(12u64)
+    tris.push([0u32, 2u32, 1u32]); tris.push([0u32, 3u32, 2u32])
+    tris.push([4u32, 5u32, 6u32]); tris.push([4u32, 6u32, 7u32])
+    tris.push([0u32, 1u32, 5u32]); tris.push([0u32, 5u32, 4u32])
+    tris.push([2u32, 3u32, 7u32]); tris.push([2u32, 7u32, 6u32])
+    tris.push([0u32, 4u32, 7u32]); tris.push([0u32, 7u32, 3u32])
+    tris.push([1u32, 2u32, 6u32]); tris.push([1u32, 6u32, 5u32])
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(1u64)
+    poses.push(move verts)
+    let mesh = StudioMesh { triangles: move tris, poses: move poses, seconds: 0.0f32, once: false }
+    let encoded = mesh.write()
+    let .Some(decoded) = StudioMesh.read(encoded.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded.triangles.len() == 12u64
+    let cl_all = decoded.closed()
+    assert cl_all.len() == 12u64
+    for i in 0u64..cl_all.len() { assert cl_all[i] }
+    let .Some(decoded2) = StudioMesh.read(encoded.view_of()) else {
+        assert false
+        return
+    }
+    let solid = SolidMesh.new(move decoded2, false)
+    assert solid.closed.len() == 12u64
+    let bary = nearest_triangle_bary(
+        pe_math.Vec3.new(0.25f32, 0.25f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    )
+    assert std.f32.abs(bary.x + bary.y + bary.z - 1.0f32) < 1.0e-5f32
+    let fcells = Vec.filled<[f32; 4]>(BRICK_CELLS, [0.0f32, 0.0f32, 0.0f32, -0.5f32])
+    let ftbl = Vec.with_capacity<u32>(1u64); ftbl.push(2u32)
+    let field = MeshField { low: [0i32, 0i32, 0i32], size: [1i32, 1i32, 1i32], table: move ftbl, cells: move fcells, thin: 0u64 }
+    assert std.f32.abs(field.get([3i32, 3i32, 3i32]) + 0.5f32) < 1.0e-5f32
+    assert field.get([20i32, 0i32, 0i32]) > 1.0e30f32
+    let f_arr: [MeshField; 1] = [field]
+    let packed = pack_model_fields(f_arr)
+    assert packed.len() == 2u64 + 1u64 + BRICK_CELLS
+    let _ = decoded.triangles.pop()?
+    let cl_open = decoded.closed()
+    assert !cl_open[0u64]
+}
+
+test "noise_curl_divergence_free_and_worley_bumps" {
+    let e: u64 = 16u64
+    let tile = curl_noise_tile_sized(42u32, e, 4u64)
+    assert tile.len() == e * e * e
+    let sq_sum: f64 = 0.0
+    let max_div: f32 = 0.0f32
+    for z in 0u64..e {
+        let zp = (z + 1u64) % e
+        let zm = (z + e - 1u64) % e
+        for y in 0u64..e {
+            let yp = (y + 1u64) % e
+            let ym = (y + e - 1u64) % e
+            for x in 0u64..e {
+                let xp = (x + 1u64) % e
+                let xm = (x + e - 1u64) % e
+                let v = tile[x + e * (y + e * z)]
+                sq_sum += (v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]).to_f64()
+                let div = (tile[xp + e * (y + e * z)][0u64] - tile[xm + e * (y + e * z)][0u64])
+                    + (tile[x + e * (yp + e * z)][1u64] - tile[x + e * (ym + e * z)][1u64])
+                    + (tile[x + e * (y + e * zp)][2u64] - tile[x + e * (y + e * zm)][2u64])
+                max_div = pe_math.f32_max(max_div, std.f32.abs(div))
+            }
+        }
+    }
+    let rms = std.f64.sqrt(sq_sum / (e * e * e).to_f64())
+    assert std.f64.abs(rms - 1.0) < 1.0e-3
+    assert max_div < 1.0e-4f32
+
+    let bumps = worley_bumps_sized(16u64)
+    assert bumps.len() == 16u64 * 16u64 * 16u64
+    let mn: f32 = 1.0e9f32
+    let mx: f32 = -1.0e9f32
+    for i in 0u64..bumps.len() {
+        mn = pe_math.f32_min(mn, bumps[i])
+        mx = pe_math.f32_max(mx, bumps[i])
+    }
+    assert mn >= 0.0f32 && mn < 0.3f32 && mx > 0.8f32 && mx <= 1.0f32
+}
+
+test "gpu_wgsl_layout_lockstep_all_10_structs_and_render_plugin" {
+    // Verify ALL 10 WGSL-locked @pod @gpu_layout @derive(abi.C, abi.Wgsl) structs
+    assert std.mem.size_of<StepUniformGpu>() == 240u64
+    assert std.GpuLayout.gpu_size<StepUniformGpu>() == 240u64
+    assert std.GpuLayout.gpu_align<StepUniformGpu>() == 16u64
+
+    assert std.mem.size_of<ForceGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<ForceGpu>() == 48u64
+    assert std.GpuLayout.gpu_align<ForceGpu>() == 16u64
+
+    assert std.mem.size_of<ThingGpu>() == 144u64
+    assert std.GpuLayout.gpu_size<ThingGpu>() == 144u64
+    assert std.GpuLayout.gpu_align<ThingGpu>() == 16u64
+
+    assert std.mem.size_of<MeasureGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<MeasureGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<MeasureGpu>() == 16u64
+
+    assert std.mem.size_of<LevelUniformGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<LevelUniformGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<LevelUniformGpu>() == 16u64
+
+    assert std.mem.size_of<LeadUniformGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<LeadUniformGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<LeadUniformGpu>() == 16u64
+
+    assert std.mem.size_of<ViewUniformGpu>() == 336u64
+    assert std.GpuLayout.gpu_size<ViewUniformGpu>() == 336u64
+    assert std.GpuLayout.gpu_align<ViewUniformGpu>() == 16u64
+
+    assert std.mem.size_of<LampGpu>() == 32u64
+    assert std.GpuLayout.gpu_size<LampGpu>() == 32u64
+    assert std.GpuLayout.gpu_align<LampGpu>() == 16u64
+
+    assert std.mem.size_of<BentGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<BentGpu>() == 48u64
+    assert std.GpuLayout.gpu_align<BentGpu>() == 16u64
+
+    assert std.mem.size_of<FieldHeaderGpu>() == 32u64
+    assert std.GpuLayout.gpu_size<FieldHeaderGpu>() == 32u64
+    assert std.GpuLayout.gpu_align<FieldHeaderGpu>() == 16u64
+
+    // Multigrid 27-neighbor links (slot 0 = open air, slot 1 = solid ground, bricks at slots 2 & 3)
+    let bslots: [BrickSlot; 2] = [
+        BrickSlot { place: [0i32, 0i32, 0i32], slot: 2u32 },
+        BrickSlot { place: [1i32, 0i32, 0i32], slot: 3u32 },
+    ]
+    let btbl = BrickTable.new(bslots)
+    let links = multigrid_links(bslots, btbl, true, 4u64)
+    assert links.len() == 108u64
+    assert links[2u64 * 27u64 + 14u64] == 3u32  // slot 2 (+X) -> slot 3
+    assert links[3u64 * 27u64 + 12u64] == 2u32  // slot 3 (-X) -> slot 2
+    assert links[2u64 * 27u64 + 10u64] == 1u32  // slot 2 (-Y) -> solid ground (slot 1)
+    assert links[2u64 * 27u64 + 12u64] == 0u32  // slot 2 (-X) -> open air (slot 0)
+    let gplaces: [[i32; 3]; 2] = [[0i32, 0i32, 0i32], [1i32, 0i32, 0i32]]
+    assert grow_bricks(gplaces).len() == 36u64
+
+    let bb_orange = black_body(1900.0)
+    let bb_white = black_body(6500.0)
+    assert bb_orange[0u64] > bb_orange[1u64] && bb_orange[1u64] > bb_orange[2u64]
+    assert bb_white[0u64] > 0.5 && bb_white[2u64] > 0.5
+    assert smoke_whiteness(0.82f32) > 0.7f32
+
+    // SimPlugin + RenderPlugin over pe-gpu-abi (dormant = 0 GPU allocs; active = 5 compute dispatches)
+    let sim_plugin = FluidStudioSimPlugin {}
+    let st = pe_plugin.SimPlugin.init(sim_plugin, 1u32, "{\"recipe\":\"campfire\"}")?
+    pe_plugin.SimPlugin.post_physics(sim_plugin, mut st, pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 24.0f32, seed: 1u32, origin: pe_math.Vec3.zero() })?
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let st2 = FluidStudioState.default()
+    pe_plugin.PluginState.restore(mut st2, snap.view_of())?
+    assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(st2)
+
+    let rp = FluidStudioRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 240u32, 1u64)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let dormant = FluidStudioState.default()
+    let fv = pe_plugin.FrameView.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, fv)?
+    assert inst.gpu is .None
+
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
+    assert inst.gpu is .Some(_)
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let pass_ctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 240u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
+    assert inst.dispatches_encoded == 5u64
+}
+
+test "film_lens_motion_sheet_png_art_and_export" {
+    // 1. Film Fire.fit & FilmSheet playback accuracy (exact port of film.rs test)
+    let texels = Vec.with_capacity<[f32; 6]>(256u64)
+    for i in 0u32..256u32 {
+        let x = i.to_f32() / 255.0f32
+        texels.push([0.3f32 * x, 0.2f32 * x, x, 6.0f32 * x * x, 2.2f32 * x * x * x, 0.4f32 * x * x * x * x * x])
+    }
+    let flames = Plane { width: 16u32, height: 16u32, texels: move texels }
+    assert flames.sound()
+    let p_arr: [Plane; 1] = [flames]
+    let fire = Fire.fit(p_arr)
+    assert fire.strength > 1.0f32 && fire.color[1u64] > fire.color[2u64]
+    let sh = FilmSheet.new(p_arr, 1u32, fire)
+    let smoke: [f32; 3] = [0.2f32; 3]
+    let day = StudioScene.day()
+    let ref_c = day.studio(p_arr[0u64], smoke)
+    let play_c = sh.play(1u32, 1u32, 0u32, fire, smoke, day)
+    let worst: f32 = 0.0f32
+    for i in 0u64..ref_c.len() {
+        let a = film_screen(ref_c[i])
+        let b = film_screen(play_c[i])
+        let d0 = std.f32.abs(a[0u64].to_f32() - b[0u64].to_f32())
+        let d1 = std.f32.abs(a[1u64].to_f32() - b[1u64].to_f32())
+        let d2 = std.f32.abs(a[2u64].to_f32() - b[2u64].to_f32())
+        worst = pe_math.f32_max(worst, (d0 + d1 + d2) / 3.0f32)
+    }
+    assert worst < 10.0f32
+
+    // Plane f16 serialization, half, shine
+    let half_p = p_arr[0u64].half()
+    assert half_p.width == 8u32
+    let half_rt = Plane.from_bytes(8u32, 8u32, half_p.to_bytes().view_of())
+    assert std.f32.abs(half_rt.texels[63u64][2u64] - half_p.texels[63u64][2u64]) < 1.0e-2f32
+    let sizes1: [[f32; 2]; 1] = [[2.0f32, 4.0f32]]
+    let (sh_lights, _sh_h) = film_shine(p_arr, 0.0f32, sizes1)
+    assert sh_lights[0u64][0u64] > 0.0f32
+
+    // 2. Lens plan & zoom fitting
+    let doc = Doc.default()
+    doc.ground = .Some(0.0f32)
+    doc.seconds = 2.0f32
+    let run = SimRun.default()
+    for i in 0u32..=48u32 {
+        let s = 0.5f32 + 4.0f32 * std.f32.sqrt(i.to_f32() / 48.0f32)
+        let vis: Option<BoundsRange> = if i > 0u32 {
+            .Some(BoundsRange { lo: [-s, 0.0f32, -s], hi: [s, 1.5f32 * s, s] })
+        } else {
+            .None
+        }
+        let m = Moment.default(); m.frame = i; m.visible = vis
+        run.moments.push(move m)
+    }
+    let .Some(pl) = lens_plan(doc, run, 0.0f32, 0.0f32, .None, 1.0f32) else {
+        assert false
+        return
+    }
+    assert pl.frames.len() == 48u64
+    assert std.f32.abs(pl.seconds - 2.0f32) < 1.0e-3f32
+    let reaches = Vec.with_capacity<Option<[f32; 3]>>(pl.frames.len())
+    for i in 0u64..pl.frames.len() {
+        let s = 0.5f32 + 4.0f32 * std.f32.sqrt(pl.frames[i].to_f32() / 48.0f32)
+        reaches.push(.Some([s, 0.0f32, 1.5f32 * s]))
+    }
+    let .Some(flm) = lens_film(pl, reaches.view_of()) else {
+        assert false
+        return
+    }
+    assert flm.columns * flm.rows == 64u32
+    assert flm.lens.zoom[0u64] > 0.1f32 && flm.lens.zoom[0u64] < 0.5f32
+
+    // 3. Horn-Schunck optical flow tracking a moving Gaussian cloud
+    let clouds: [Plane; 3] = [test_motion_cloud(0.4f32, 0.5f32), test_motion_cloud(0.46f32, 0.47f32), test_motion_cloud(0.52f32, 0.44f32)]
+    let pairs: [[u64; 2]; 1] = [[0u64, 2u64]]
+    let shares3: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let mfields = motion_between(clouds, pairs, 0.5f32, shares3)
+    assert mfields[0u64].sound()
+    let mv = mfields[0u64].get([0.46f32, 0.47f32])
+    assert std.f32.abs(mv[0u64] - 0.12f32) < 0.03f32 && std.f32.abs(mv[1u64] + 0.06f32) < 0.03f32
+    let far = motion_farthest(mfields.view_of())
+    assert far >= 0.08f32 && far <= 0.3f32
+
+    // 4. Sheet composer + pure-Blood PNG encoder + art MLB1 BC7 material packet
+    let tiles = Vec.with_capacity<SheetTile>(3u64)
+    tiles.push(SheetTile { image: StudioImage.filled(200u32, 100u32, [100u8, 0u8, 0u8, 255u8]), label: "0.5 s", top: .Some("12 K") })
+    tiles.push(SheetTile { image: StudioImage.filled(200u32, 100u32, [150u8, 0u8, 0u8, 255u8]), label: "1.0 s", top: .Some("12 K") })
+    tiles.push(SheetTile { image: StudioImage.filled(200u32, 100u32, [200u8, 0u8, 0u8, 255u8]), label: "1.5 s", top: .Some("12 K") })
+    let composed = compose_sheet(tiles.view_of(), 2u64)
+    assert composed.width == 404u32
+    assert composed.height == 252u32
+    assert composed.get_pixel(5u32, 5u32)[0u64] == 100u8
+    assert composed.get_pixel(300u32, 5u32)[0u64] == 150u8
+    assert composed.get_pixel(5u32, 200u32)[0u64] == 200u8
+
+    let png_bytes = encode_png_rgba(StudioImage.filled(8u32, 8u32, [255u8, 128u8, 64u8, 255u8]))
+    assert png_bytes.len() > 40u64
+    assert png_bytes[0u64] == 137u8
+    assert png_bytes[1u64] == 80u8
+    assert png_bytes[2u64] == 78u8
+    assert png_bytes[3u64] == 71u8
+
+    // Encode a 64x64 FilmSheet into art MLB1 (BC7) packet and verify via art.prepared_material_header
+    let big_plane = Plane { width: 64u32, height: 64u32, texels: Vec.filled<[f32; 6]>(64u64 * 64u64, [0.4f32, 0.3f32, 0.9f32, 2.0f32, 0.8f32, 0.1f32]) }
+    let bp_arr: [Plane; 1] = [big_plane]
+    let big_sheet = FilmSheet.new(bp_arr, 1u32, fire)
+    let (mat_pkt, gfx_b) = encode_film_material_packet(big_sheet, .None, 0u32, art.BlockFormat.Bc7)
+    assert art.is_prepared_material(mat_pkt.view_of())
+    let hdr = art.prepared_material_header(mat_pkt.view_of(), mat_pkt.len())?
+    assert hdr.edge == 64u32
+    assert hdr.format == art.BlockFormat.Bc7
+    assert gfx_b > 0u64
+}
+
+test "author_plugin_commands_grants_views_guides_and_film_light" {
+    // 1. Guides & search words
+    assert GUIDE_TOPICS.len() == 9u64
+    for i in 0u64..9u64 {
+        let .Some(txt) = lookup_fluid_guide(GUIDE_TOPICS[i]) else {
+            assert false
+            return
+        }
+        assert txt.len() > 50u64
+    }
+    assert lookup_fluid_guide("fluid.api") == lookup_fluid_guide("fluid api")
+    assert lookup_fluid_guide("fluid soup") is .None
+    let words: [str; 1] = ["explosion"]
+    assert fluid_search_words("make explosion", words).len() == 4u64
+
+    // 2. Pure-Venom FilmLightController (replacing film-light.psy)
+    let keys = Vec.with_capacity<FilmLightKey>(3u64)
+    keys.push(FilmLightKey { at: 0.0f32, lumens: 0.0, color: "#ff8020" })
+    keys.push(FilmLightKey { at: 0.5f32, lumens: 1000.0, color: "#ffffff" })
+    keys.push(FilmLightKey { at: 1.0f32, lumens: 0.0, color: "#ff4010" })
+    let ctrl = FilmLightController.new(move keys)
+    let (l0, _c0) = ctrl.on_tick(0i64, true)
+    assert std.f64.abs(l0 - 0.0) < 1.0e-6
+    let (l15, _c15) = ctrl.on_tick(15i64, true)
+    assert std.f64.abs(l15 - 500.0) < 1.0e-3
+    let (l30, c30) = ctrl.on_tick(30i64, true)
+    assert std.f64.abs(l30 - 1000.0) < 1.0e-3 && c30 == "#ffffff"
+
+    // 3. View sheets & short_num (exact parity with `author/views.rs::tests::numbers_stay_short`)
+    assert short_num(1234.5f32) == "1234"
+    assert short_num(12.34f32) == "12.3"
+    assert short_num(0.01234f32) == "0.0123"
+    assert short_num(2.0f32) == "2"
+    let doc = Doc.default(); doc.seconds = 2.0f32; doc.fps = 24.0f32
+    let empty_v = std.json.object().finish()
+    let plain = build_view_sheets(doc, empty_v)?
+    assert plain.len() == 2u64
+    assert plain[0u64].shots.len() == 8u64
+    assert plain[1u64].shots.len() == 4u64
+
+    // 4. AuthorPlugin registration, grants, and end-to-end build -> inspect -> bake -> export
+    let ap = FluidStudioAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
+    assert cmds.len() == 4u64
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
+    assert schemas.len() == 1u64
+
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-fs-1")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BUILD, "{\"id\":\"camp\",\"recipe\":\"campfire\"}")).is_err()
+
+    ctx.grants = pe_plugin.GrantSet.all()
+    let built = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BUILD, "{\"id\":\"camp\",\"recipe\":\"campfire\",\"quality\":\"draft\"}")?
+    assert built.contains("\"digest\"")
+    let insp = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_INSPECT, "{\"id\":\"camp\",\"what\":\"pictures\"}")?
+    assert insp.contains("\"shots\":12")
+    let baked = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BAKE, "{\"id\":\"camp\",\"as\":\"camp-film\"}")?
+    assert baked.contains("\"graphicsBytes\"")
+    let exp_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_EXPORT, "{\"asset\":\"camp-film\",\"path\":\"dist/camp.png\"}")?
+    assert exp_out.contains("dist/camp.png") && exp_out.contains("dist/camp.json")
+}
+
+test "pbt_fluid_studio_verify_invariants" {
+    verify.property(seed: 20261226u64, trials: 64u64) { mut t =>
+        let seed = t.uint_span(0u64, 65535u64).to_u32()
+        let v = 0.05f32 + (t.uint_span(1u64, 500u64).to_f32() * 0.01f32)
+        // 1. PEFLUID1 Volume roundtrip is bit-exact
+        let places = Vec.with_capacity<[i32; 3]>(1u64)
+        places.push([(seed & 7u32).to_i32(), ((seed >> 3u32) & 7u32).to_i32(), 0i32])
+        let gas = Vec.filled<[pe_math.Half; 4]>(BRICK_CELLS, [pe_math.HALF_ZERO; 4])
+        let motion = Vec.filled<[pe_math.Half; 4]>(BRICK_CELLS, [pe_math.HALF_ZERO; 4])
+        gas[0u64] = [pe_math.Half.from_f32(v), pe_math.Half.from_f32(300.0f32 + v * 100.0f32), pe_math.Half.from_f32(0.25f32), pe_math.HALF_ZERO]
+        let most = Vec.filled<[f32; 4]>(1u64, [v, 300.0f32 + v * 100.0f32, 0.25f32, 0.0f32])
+        let vol = Volume {
+            cell: 0.04f32, origin: [0.0f32; 3], time: v, places: move places, most: move most,
+            gas: move gas, motion: move motion, drift: Vec.new<[[pe_math.Half; 4]; 2]>(), turns: [0.0f32; 2],
+        }
+        let bytes = vol.write()
+        let .Some(rt) = Volume.read(bytes.view_of()) else { return false }
+        if rt.digest() != vol.digest() { return false }
+
+        // 2. FluidStudioState snapshot/restore digest invariance
+        let st = FluidStudioState.default()
+        st.tick = seed & 1023u32
+        st.time = v
+        st.active = true
+        st.active_bricks = 1u32
+        st.volume = move vol
+        let snap = pe_plugin.PluginState.snapshot(st)
+        let st2 = FluidStudioState.default()
+        if (try pe_plugin.PluginState.restore(mut st2, snap.view_of())).is_err() { return false }
+        if pe_plugin.PluginState.digest(st) != pe_plugin.PluginState.digest(st2) { return false }
+
+        // 3. Edit distance symmetry
+        let a_b: [u8; 4] = [(65u32 + (seed & 15u32)).to_u8(), 97u8, 98u8, 99u8]
+        let b_b: [u8; 4] = [97u8, (65u32 + ((seed >> 4u32) & 15u32)).to_u8(), 99u8, 100u8]
+        edit_distance(a_b, b_b) == edit_distance(b_b, a_b)
+    }
+}
+
+// ============================================================================
+// `origin/main` (`8cb8a1e02`) Parity Regression Tests
+// (`2932a9d15`, `1f0feb1bc`, `3f4e49c25`, `f2c7c1923`, `55cee7f27`, `a2aedf996`)
+// ============================================================================
+
+test "origin_main_1f0feb1bc_block_of_fire_sends_as_much_light_as_one_sees" {
+    let make_block = |soot: f32| -> pe_math.Vec3 {
+        let v = Volume.default()
+        v.cell = 0.125f32
+        for n in 0i32..8i32 {
+            v.places.push([(n % 2i32) - 1i32, (n / 2i32) % 2i32, (n / 4i32) - 1i32])
+        }
+        let cell_h: [pe_math.Half; 4] = [
+            pe_math.HALF_ZERO,
+            pe_math.Half.from_f32(1500.0f32),
+            pe_math.HALF_ZERO,
+            pe_math.Half.from_f32(soot),
+        ]
+        v.gas = Vec.filled<[pe_math.Half; 4]>(8u64 * BRICK_CELLS, cell_h)
+        v.bound()
+        let per_cell = volume_light_sent(v, 10.0f32, |g| pe_math.Vec3.new(3.0f32, 2.0f32, 1.0f32).scale(10.0f32 * (g[0u64] + g[3u64])))
+        let sum = pe_math.Vec3.zero()
+        for i in 0u64..per_cell.len() { sum = sum.add(per_cell[i]) }
+        sum
+    }
+    // 2 m wide -> 8 m^3 volume behind 4 m^2 per side.
+    let thin = make_block(1.0e-4f32)
+    let thick = make_block(100.0f32)
+    let thin_exp = pe_math.Vec3.new(3.0f32, 2.0f32, 1.0f32).scale(10.0f32 * 1.0e-4f32 * 8.0f32)
+    let thick_exp = pe_math.Vec3.new(3.0f32, 2.0f32, 1.0f32).scale(4.0f32)
+    assert std.f32.abs(thin.x / thin_exp.x - 1.0f32) < 0.01f32
+    assert std.f32.abs(thin.y / thin_exp.y - 1.0f32) < 0.01f32
+    assert std.f32.abs(thin.z / thin_exp.z - 1.0f32) < 0.01f32
+    assert std.f32.abs(thick.x / thick_exp.x - 1.0f32) < 1.0e-3f32
+    assert std.f32.abs(thick.y / thick_exp.y - 1.0f32) < 1.0e-3f32
+    assert std.f32.abs(thick.z / thick_exp.z - 1.0f32) < 1.0e-3f32
+
+    // Verify draw.wgsl finite-radius lamp floor formula & LampGpu 32-byte layout lockstep
+    assert std.mem.size_of<LampGpu>() == 32u64
+    let lamp = LampGpu {
+        at: std.simd.f32x4.from_array([0.0f32, 0.5f32, 0.0f32, 0.4f32])
+        power: std.simd.f32x4.from_array([10.0f32, 5.0f32, 2.0f32, 0.0f32])
+    }
+    let c = draw_wgsl_floor_lamp_contrib(lamp, pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_y())
+    let r = 1.0f32 + 0.25f32 + 0.16f32
+    let expected_x = 10.0f32 * (0.5f32 + LAMP_HORIZON_SHARE * 0.4f32) / (r * std.f32.sqrt(r))
+    assert std.f32.abs(c.x - expected_x) < 1.0e-5f32
+}
+
+test "origin_main_f2c7c1923_ground_light_past_soot_and_solids_and_lamp_share" {
+    // 1. Channel.Ground metadata
+    assert Channel.Ground.ordinal() == 10u32
+    assert Channel.Ground.is_film()
+    assert Channel.Ground.name() == "ground"
+    assert GROUND_RINGS[0u64] == 1.0f32 && GROUND_RINGS[3u64] == 4.0f32
+
+    // 2. GroundMeasure height & share exact parity with `author/bake.rs::tests::a_lamp_gives_the_ground_what_the_fire_gives_it`
+    let rings: [f32; 4] = [0.7f32, 1.0f32, 1.5f32, 2.5f32]
+    let gets_fn = |up: f32, far: f32| -> f32 {
+        let h = std.f32.sqrt(up * up + far * far)
+        up / (h * h * h)
+    }
+    let make_gm = |behind: u64| -> GroundMeasure {
+        let row = Vec.with_capacity<[f32; 4]>(5u64)
+        for i in 0u64..4u64 {
+            row.push([3.0f32 * gets_fn(0.3f32, rings[i]), 0.0f32, 0.0f32, if i < behind { 1.0f32 } else { 0.0f32 }])
+        }
+        row.push([6.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let ms = Vec.with_capacity<Vec<[f32; 4]>>(1u64)
+        ms.push(move row)
+        GroundMeasure { rings, floor: 1.0f32, moments: move ms }
+    }
+    let gm4 = make_gm(4u64)
+    assert std.f32.abs(gm4.share(0u64, 1.3f32) - 0.5f32) < 1.0e-3f32
+    assert std.f32.abs(make_gm(2u64).share(0u64, 1.3f32) - 0.5f32) < 1.0e-3f32
+    assert std.f32.abs(make_gm(0u64).share(0u64, 1.3f32) - 0.5f32) < 1.0e-3f32
+    assert std.f32.abs(gm4.height(1.0f32, 0.2f32) - 0.3f32) < 0.01f32
+
+    let empty_m = Vec.with_capacity<Vec<[f32; 4]>>(1u64)
+    empty_m.push(Vec.new<[f32; 4]>())
+    let none_gm = GroundMeasure { rings, floor: 0.0f32, moments: move empty_m }
+    assert none_gm.share(0u64, 0.3f32) == 1.0f32 && none_gm.height(0.0f32, 0.3f32) == 0.3f32
+
+    // 3. Updated 600x lamp reach formula
+    assert lamp_reach_m(10.0) > 9.0 && lamp_reach_m(0.01) == 2.0 && lamp_reach_m(1_000_000.0) == 200.0
+
+    // 4. Physical raymarched `ground_light` on a 0.8 m cube of fire with soot, sill ring, and wall collider
+    let make_cube_vol = |soot: f32| -> Volume {
+        let v = Volume.default()
+        v.cell = 0.05f32
+        v.turns = [1.0f32, 0.0f32]
+        for n in 0i32..64i32 {
+            let px = (n % 4i32) - 2i32
+            let py = ((n / 4i32) % 4i32) - 1i32
+            let pz = (n / 16i32) - 2i32
+            v.places.push([px, py, pz])
+            let is_fire = px >= -1i32 && px < 1i32 && py >= 0i32 && py < 2i32 && pz >= -1i32 && pz < 1i32
+            let cell_h: [pe_math.Half; 4] = if is_fire {
+                [pe_math.HALF_ZERO, pe_math.Half.from_f32(1500.0f32), pe_math.HALF_ZERO, pe_math.Half.from_f32(soot)]
+            } else {
+                [pe_math.HALF_ZERO; 4]
+            }
+            for _ in 0u64..BRICK_CELLS { v.gas.push(cell_h) }
+        }
+        v.bound()
+        v
+    }
+    let d_free = Doc.default()
+    d_free.cell = 0.05f32
+    d_free.ground = .Some(0.0f32)
+    d_free.look.density = 40.0f32
+    let test_rings: [f32; 2] = [8.0f32, 16.0f32]
+    let free_res = ground_light(d_free, make_cube_vol(1.0e-3f32), pe_math.Vec3.zero(), test_rings, |g| pe_math.Vec3.new(g[3u64] * 40.0f32, 0.0f32, 0.0f32))
+    let thin_sends = 0.8f32 * 0.8f32 * 0.8f32 * 0.04f32
+    for i in 0u64..2u64 {
+        let far = test_rings[i]
+        let h = std.f32.sqrt(0.4f32 * 0.4f32 + far * far)
+        let right = thin_sends * 0.4f32 / (h * h * h)
+        let (got, share) = free_res.rings[i]
+        assert share == 1.0f32 && std.f32.abs(got.x / right - 1.0f32) < 0.08f32
+    }
+    // Thick cube: only outer sides shine
+    let thick_res = ground_light(d_free, make_cube_vol(1.0f32), pe_math.Vec3.zero(), test_rings, |g| pe_math.Vec3.new(g[3u64] * 40.0f32, 0.0f32, 0.0f32))
+    let thick_sends = 0.85f32 * 0.825f32 * 4.0f32 / pe_math.PI_F32
+    for i in 0u64..2u64 {
+        let far = test_rings[i]
+        let h = std.f32.sqrt(0.4f32 * 0.4f32 + far * far)
+        let right = thick_sends * 0.4f32 / (h * h * h)
+        let (got, share) = thick_res.rings[i]
+        assert share == 1.0f32 && std.f32.abs(got.x / right - 1.0f32) < 0.08f32
+    }
+    // Sill ring attenuates lower flames while leaving all sectors open (share == 1.0)
+    let d_sill = d_free.clone_doc()
+    d_sill.colliders.push(Collider { name: "sill", body: Body.new(.Ring { radius: 1.0f32, thick: 0.3f32 }) })
+    let sill_res = ground_light(d_sill, make_cube_vol(1.0e-3f32), pe_math.Vec3.zero(), test_rings, |g| pe_math.Vec3.new(g[3u64] * 40.0f32, 0.0f32, 0.0f32))
+    for i in 0u64..2u64 {
+        let ratio = sill_res.rings[i].0.x / free_res.rings[i].0.x
+        assert sill_res.rings[i].1 == 1.0f32 && ratio > 0.3f32 && ratio < 0.95f32
+    }
+    // Tall ring blocks every sector -> share == 0 and falls back to gas-only light
+    let d_shut = d_free.clone_doc()
+    d_shut.colliders.push(Collider { name: "wall", body: Body.new(.Ring { radius: 1.0f32, thick: 0.9f32 }) })
+    let shut_res = ground_light(d_shut, make_cube_vol(1.0e-3f32), pe_math.Vec3.zero(), test_rings, |g| pe_math.Vec3.new(g[3u64] * 40.0f32, 0.0f32, 0.0f32))
+    for i in 0u64..2u64 {
+        let ratio = shut_res.rings[i].0.x / free_res.rings[i].0.x
+        assert shut_res.rings[i].1 == 0.0f32 && std.f32.abs(ratio - 1.0f32) < 1.0e-3f32
+    }
+}
+
+test "origin_main_55cee7f27_film_cache_key_tracks_look_and_detail_not_stage_or_exposure" {
+    let wish = BakeCacheWish { azimuth: 0.0f32, elevation: 0.0f32, hide: false, right: false }
+    let mk_plan = || -> Plan {
+        let fs = Vec.with_capacity<u32>(2u64)
+        fs.push(0u32); fs.push(1u32)
+        Plan {
+            frames: move fs, seconds: 1.0f32, ease: 1.0f32, looped: false,
+            lens: Lens { at: [0.0f32; 3], radius: 1.0f32, aspect: 1.0f32, foot: 0.0f32, zoom: [1.0f32, 1.0f32] }
+        }
+    }
+    let base = Doc.default()
+    let plain = film_cache_key(base, mk_plan(), wish)
+    assert plain.len() == 16u64
+
+    let d_glow = base.clone_doc(); d_glow.look.glow = 2.0f32
+    assert film_cache_key(d_glow, mk_plan(), wish) != plain
+    let d_dens = base.clone_doc(); d_dens.look.density = 6.0f32
+    assert film_cache_key(d_dens, mk_plan(), wish) != plain
+    let d_warm = base.clone_doc(); d_warm.look.warmer = 100.0f32
+    assert film_cache_key(d_warm, mk_plan(), wish) != plain
+    let d_smoke = base.clone_doc(); d_smoke.look.smoke = [0.25f32; 3]
+    assert film_cache_key(d_smoke, mk_plan(), wish) != plain
+    let d_det1 = base.clone_doc(); d_det1.detail = .Some(Detail { size: 0.2f32, depth: 0.1f32, rough: 0.5f32, crisp: 0.5f32, licks: 0.0f32, cracks: 0.0f32 })
+    let d_det2 = base.clone_doc(); d_det2.detail = .Some(Detail { size: 0.3f32, depth: 0.1f32, rough: 0.5f32, crisp: 0.5f32, licks: 0.0f32, cracks: 0.0f32 })
+    assert film_cache_key(d_det1, mk_plan(), wish) != plain
+    assert film_cache_key(d_det1, mk_plan(), wish) != film_cache_key(d_det2, mk_plan(), wish)
+
+    // Stage and exposure are display-only and MUST NOT invalidate the film cache key.
+    let d_stage = base.clone_doc(); d_stage.look.stage = .Some(.Night); d_stage.look.exposure = 3.0f32
+    assert film_cache_key(d_stage, mk_plan(), wish) == plain
+}
+
+test "origin_main_2932a9d15_3f4e49c25_a2aedf996_broken_off_retry_background_and_packing" {
+    // 2932a9d15: Retries broken-off GPU work up to 5 times and fails cleanly on persistent loss.
+    let tr = GpuBrokenOffTracker.new()
+    let tries: u32 = 0u32
+    let ok_res = tr.whole<u32>(|mut t| -> Result<u32, str> {
+        tries += 1u32
+        if tries <= 2u32 { t.pretend_loss() }
+        match t.check_fetch(0u32) {
+            .Ok(()) => .Ok(42u32)
+            .Err(e) => .Err(e)
+        }
+    })
+    assert ok_res == .Ok(42u32)
+    assert tries == 3u32
+    assert tr.retry_rests.len() == 2u64
+
+    let tr2 = GpuBrokenOffTracker.new()
+    let fail_res = tr2.whole<u32>(|mut t| -> Result<u32, str> {
+        t.pretend_loss()
+        match t.check_fetch(0u32) {
+            .Ok(()) => .Ok(1u32)
+            .Err(e) => .Err(e)
+        }
+    })
+    match fail_res {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.contains("5 times in a row") && msg.contains(BROKEN_OFF_WHY)
+    }
+
+    // 3f4e49c25 & a2aedf996: background=true returns waitMs=0, excluded from page bind key, bake records packing phase.
+    let a_bg = std.json.Value.parse("{\"id\":\"camp\",\"background\":true,\"waitMs\":5000}") catch { std.json.Bad { .. } => .Null }
+    let a_fg = std.json.Value.parse("{\"id\":\"camp\",\"waitMs\":1234}") catch { std.json.Bad { .. } => .Null }
+    assert effective_wait_ms(a_bg) == 0u64
+    assert effective_wait_ms(a_fg) == 1234u64
+    assert inspect_page_bind_key("dig1", a_bg) == inspect_page_bind_key("dig1", a_fg)
+
+    let ap = FluidStudioAuthorPlugin {}
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-bg")
+    let built_bg = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BUILD, "{\"id\":\"camp\",\"recipe\":\"campfire\",\"quality\":\"draft\",\"background\":true}")?
+    assert built_bg.contains("\"waitMs\":0") && built_bg.contains("\"state\":\"running\"")
+    let _ = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BAKE, "{\"id\":\"camp\",\"as\":\"camp-film\"}")?
+    assert ctx.plugin_configs.get_cloned("film.camp-film.phase") == .Some(BAKE_PHASE_PACKING)
+}

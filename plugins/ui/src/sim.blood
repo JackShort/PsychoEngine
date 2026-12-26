@@ -1,0 +1,661 @@
+/// Deterministic simulation runtime for `pe-ui` (`UiPluginState`, `UiSimPlugin: SimPlugin`,
+/// `PluginState` canonical `PEUI` v1 binary snapshot/restore/digest, dormancy, and
+/// `UiReplaySession` wiring `packages/interface` `Tree`, `Router`, `Atlas`, and `Viewport`).
+/// 1:1 port of `plugins/ui/src/sim.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_ui
+
+pub const UI_PLUGIN_ID: str = "ui"
+pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 85u8, 73u8] // "PEUI"
+pub const SNAPSHOT_VERSION: u32 = 1u32
+pub const MAX_SCREEN_LEN: u64 = 2048u64
+pub const MAX_DIGEST_LEN: u64 = 256u64
+pub const MAX_REPLAY_INPUTS: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Project View & Zero-Overhead Dormancy Check
+// ---------------------------------------------------------------------------
+
+/// Lightweight pure-Blood projection of project fields read by `pe-ui`.
+pub struct UiProjectView {
+    pub game_name: str
+    pub game_description: str
+    pub ui_source_json: Option<str>
+    pub ui_plugin_config_json: Option<str>
+}
+
+pub fn UiProjectView.default() -> UiProjectView {
+    UiProjectView {
+        game_name: ""
+        game_description: ""
+        ui_source_json: .None
+        ui_plugin_config_json: .None
+    }
+}
+
+/// Returns `true` when `"ui"` is explicitly enabled in `project.game.plugin_configs`,
+/// matching `plugins/ui/src/sim.rs::is_project_active` 1:1:
+/// - absent (`None`) -> `false` (dormant!)
+/// - `false` -> `false`
+/// - `{"enabled": false}` -> `false`
+/// - any other JSON value (e.g. `true`, `{}`, `{"enabled": true, ...}`) -> `true`
+@deterministic
+pub fn is_config_active(config_json: Option<str>) -> bool {
+    let .Some(raw) = config_json else { return false }
+    let trimmed = interface.str_trim(raw)
+    if trimmed.len() == 0u64 { return false }
+    let val = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return false }
+    is_config_value_active(val)
+}
+
+@deterministic
+pub fn is_config_value_active(val: std.json.Value) -> bool {
+    match val {
+        .Null => false
+        .Bool { value } => value
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == "enabled" {
+                    if values[i] is .Bool { value } {
+                        if !value { return false }
+                    }
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+@deterministic
+pub fn is_project_active(project: UiProjectView) -> bool {
+    is_config_active(project.ui_plugin_config_json)
+}
+
+@deterministic
+pub fn project_has_ui(project: UiProjectView) -> bool {
+    let .Some(raw) = project.ui_source_json else { return false }
+    let trimmed = interface.str_trim(raw)
+    if trimmed.len() == 0u64 || trimmed == "null" { return false }
+    let val = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return false }
+    !val.is_null()
+}
+
+@deterministic
+pub fn is_project_used(project: UiProjectView) -> bool {
+    is_project_active(project) || project_has_ui(project)
+}
+
+/// Canonical JSON fingerprint matching `world::fingerprint` (canonical sorted JSON -> BLAKE3 hex).
+@deterministic
+pub fn canonical_json_fingerprint(raw: str) -> str {
+    let canon = pe_codec.canonicalize_json(raw) catch {
+        std.json.Bad { .. } => raw.clone()
+    }
+    pe_codec.digest_str(canon)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `UiPluginState` & Byte-Exact `PEUI` v1 Binary Snapshot
+// ---------------------------------------------------------------------------
+
+/// Deterministic per-world runtime state for `pe-ui` matching `plugins/ui/src/sim.rs::UiPluginState` 1:1.
+@derive(Eq, Show)
+pub struct UiPluginState {
+    pub tick: u32
+    pub seed: u32
+    pub revision: u64
+    pub has_ui: bool
+    pub active_screen: str
+    pub source_digest: str
+    pub update_count: u64
+}
+
+pub fn UiPluginState.default() -> UiPluginState {
+    UiPluginState {
+        tick: 0u32
+        seed: 0u32
+        revision: 0u64
+        has_ui: false
+        active_screen: ""
+        source_digest: ""
+        update_count: 0u64
+    }
+}
+
+pub fn UiPluginState.clone_state(s: UiPluginState) -> UiPluginState {
+    UiPluginState {
+        tick: s.tick
+        seed: s.seed
+        revision: s.revision
+        has_ui: s.has_ui
+        active_screen: s.active_screen.clone()
+        source_digest: s.source_digest.clone()
+        update_count: s.update_count
+    }
+}
+
+/// Builds initial deterministic state from a project view, plugin config JSON, and seed.
+@deterministic
+pub fn UiPluginState.from_init(project: UiProjectView, config_json: str, seed: u32) -> UiPluginState fails { pe_plugin.PluginError } {
+    let has_ui = project_has_ui(project)
+    let cfg = std.json.Value.parse(config_json) catch { std.json.Bad { .. } => .Null }
+    let revision: u64 = match cfg.get_view("revision") {
+        .Some(rv) => match rv.as_u64() { .Some(n) => n, .None => if has_ui { 1u64 } else { 0u64 } }
+        .None => if has_ui { 1u64 } else { 0u64 }
+    }
+    let active_screen: str = match cfg.get_view("initialScreen") {
+        .Some(sv) => match sv { .Str { value } => value.clone(), _ => "" }
+        .None => ""
+    }
+    if active_screen.len() > MAX_SCREEN_LEN {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "ui.initialScreen exceeds 2048 bytes" }
+    }
+    let source_digest: str = if has_ui {
+        match project.ui_source_json {
+            .Some(src) => canonical_json_fingerprint(src)
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    UiPluginState {
+        tick: 0u32
+        seed
+        revision
+        has_ui
+        active_screen: move active_screen
+        source_digest: move source_digest
+        update_count: 0u64
+    }
+}
+
+@deterministic
+pub fn UiPluginState.bump_revision(mut s: UiPluginState) {
+    if s.revision < std.u64.MAX {
+        s.revision += 1u64
+    }
+}
+
+@deterministic
+pub fn UiPluginState.set_active_screen(mut s: UiPluginState, screen: str) fails { pe_plugin.PluginError } {
+    if screen.len() > MAX_SCREEN_LEN {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "ui active screen exceeds 2048 bytes" }
+    }
+    if s.active_screen != screen {
+        s.active_screen = screen.clone()
+        s.bump_revision()
+    }
+}
+
+// Binary writer/reader matching Rust `plugins/ui/src/sim.rs` (`PEUI` v1) byte-for-byte.
+
+priv fn write_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn write_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn write_str_le(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    write_u32_le(mut out, b.len().to_u32())
+    for i in 0u64..b.len() { out.push(b[i]) }
+}
+
+@derive(Copy)
+priv struct SnapReader {
+    pos: u64
+}
+
+priv fn SnapReader.take_u8(mut r: SnapReader, data: [u8]) -> u8 fails { pe_plugin.PluginError } {
+    if r.pos >= data.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated ui snapshot" } }
+    let v = data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn SnapReader.take_bool(mut r: SnapReader, data: [u8]) -> bool fails { pe_plugin.PluginError } {
+    let b = r.take_u8(data)?
+    if b == 0u8 { false }
+    else if b == 1u8 { true }
+    else { fail pe_plugin.PluginError.RestoreFailed { reason: "invalid bool byte in ui snapshot" } }
+}
+
+priv fn SnapReader.take_u32(mut r: SnapReader, data: [u8]) -> u32 fails { pe_plugin.PluginError } {
+    if r.pos > data.len() || data.len() - r.pos < 4u64 {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "truncated ui snapshot" }
+    }
+    let p = r.pos
+    r.pos += 4u64
+    data[p].to_u32()
+        | (data[p + 1u64].to_u32() << 8u32)
+        | (data[p + 2u64].to_u32() << 16u32)
+        | (data[p + 3u64].to_u32() << 24u32)
+}
+
+priv fn SnapReader.take_u64(mut r: SnapReader, data: [u8]) -> u64 fails { pe_plugin.PluginError } {
+    if r.pos > data.len() || data.len() - r.pos < 8u64 {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "truncated ui snapshot" }
+    }
+    let p = r.pos
+    r.pos += 8u64
+    data[p].to_u64()
+        | (data[p + 1u64].to_u64() << 8u64)
+        | (data[p + 2u64].to_u64() << 16u64)
+        | (data[p + 3u64].to_u64() << 24u64)
+        | (data[p + 4u64].to_u64() << 32u64)
+        | (data[p + 5u64].to_u64() << 40u64)
+        | (data[p + 6u64].to_u64() << 48u64)
+        | (data[p + 7u64].to_u64() << 56u64)
+}
+
+priv fn SnapReader.take_str(mut r: SnapReader, data: [u8], max_len: u64) -> str fails { pe_plugin.PluginError } {
+    let n = r.take_u32(data)?.to_u64()
+    if n > max_len {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "string exceeds limit in ui snapshot" }
+    }
+    if r.pos > data.len() || data.len() - r.pos < n {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "truncated ui snapshot" }
+    }
+    let slice = data[r.pos..(r.pos + n)]
+    r.pos += n
+    let copy = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { copy.push(slice[i]) }
+    let parsed = std.text.from_utf8(copy) catch {
+        _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid utf-8 in ui snapshot" }
+    }
+    parsed
+}
+
+impl pe_plugin.PluginState for UiPluginState {
+    fn snapshot(s: Self) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(128u64)
+        for i in 0u64..4u64 { out.push(SNAPSHOT_MAGIC[i]) }
+        write_u32_le(mut out, SNAPSHOT_VERSION)
+        write_u32_le(mut out, s.tick)
+        write_u32_le(mut out, s.seed)
+        write_u64_le(mut out, s.revision)
+        out.push(if s.has_ui { 1u8 } else { 0u8 })
+        write_str_le(mut out, s.active_screen)
+        write_str_le(mut out, s.source_digest)
+        write_u64_le(mut out, s.update_count)
+        out
+    }
+
+    fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let r = SnapReader { pos: 0u64 }
+        if bytes.len() < 4u64
+            || bytes[0u64] != SNAPSHOT_MAGIC[0u64]
+            || bytes[1u64] != SNAPSHOT_MAGIC[1u64]
+            || bytes[2u64] != SNAPSHOT_MAGIC[2u64]
+            || bytes[3u64] != SNAPSHOT_MAGIC[3u64]
+        {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid ui snapshot magic" }
+        }
+        r.pos = 4u64
+        let version = r.take_u32(bytes)?
+        if version != SNAPSHOT_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported ui snapshot version" }
+        }
+        let tick = r.take_u32(bytes)?
+        let seed = r.take_u32(bytes)?
+        let revision = r.take_u64(bytes)?
+        let has_ui = r.take_bool(bytes)?
+        let active_screen = r.take_str(bytes, MAX_SCREEN_LEN)?
+        let source_digest = r.take_str(bytes, MAX_DIGEST_LEN)?
+        let update_count = r.take_u64(bytes)?
+        if r.pos != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unexpected trailing bytes in ui snapshot" }
+        }
+        // Atomic commit only after full validation succeeds.
+        s.tick = tick
+        s.seed = seed
+        s.revision = revision
+        s.has_ui = has_ui
+        s.active_screen = move active_screen
+        s.source_digest = move source_digest
+        s.update_count = update_count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `UiSimPlugin`: Tier 1 `pe_plugin.SimPlugin<UiPluginState>`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct UiSimPlugin {}
+
+impl pe_plugin.SimPlugin<UiPluginState> for UiSimPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(UI_PLUGIN_ID)
+    }
+
+    fn init(_p: Self, seed: u32, config_json: str) -> UiPluginState fails { pe_plugin.PluginError } {
+        let proj = UiProjectView.default()
+        let cfg = std.json.Value.parse(config_json) catch { std.json.Bad { .. } => .Null }
+        let has_src = match cfg.get_view("uiSource") {
+            .Some(v) => !v.is_null()
+            .None => match cfg.get_view("hasUi") {
+                .Some(b) => b.as_bool() ?? false
+                .None => false
+            }
+        }
+        if has_src {
+            proj.ui_source_json = match cfg.get_view("uiSource") {
+                .Some(v) => .Some(v.encode())
+                .None => .Some("{\"version\":1}")
+            }
+        }
+        UiPluginState.from_init(proj, config_json, seed)?
+    }
+
+    fn post_physics(_p: Self, mut state: UiPluginState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        ui_sim_post_physics(mut state, ctx)
+    }
+
+    fn carry(_p: Self, prev: UiPluginState, mut next: UiPluginState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        next.active_screen = prev.active_screen.clone()
+        next.revision = prev.revision
+    }
+}
+
+@deterministic
+pub fn ui_sim_post_physics(mut state: UiPluginState, ctx: pe_plugin.SimTickCtx) {
+    state.tick = ctx.tick
+    if state.update_count < std.u64.MAX {
+        state.update_count += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Portable UI Replay Session (`UiReplaySession`)
+// Wires `interface.{Package, Tree, Router, Atlas, Viewport}` for `ui.test` & Wasm32!
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct UiCommand {
+    pub name: str
+    pub data_json: str
+}
+
+pub fn UiCommand.clone_cmd(c: UiCommand) -> UiCommand {
+    UiCommand { name: c.name.clone(), data_json: c.data_json.clone() }
+}
+
+pub fn UiCommand.to_json(c: UiCommand) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", interface.j_str(c.name))
+    let data = std.json.Value.parse(c.data_json) catch { std.json.Bad { .. } => .Null }
+    o.push("data", data)
+    o.finish()
+}
+
+pub struct UiTimelineEntry {
+    pub index: u64
+    pub time_ms: f32
+    pub source: str
+    pub event_type: str
+    pub digest: str
+    pub focus: str
+    pub consumed: bool
+    pub commands: Vec<UiCommand>
+}
+
+pub fn UiTimelineEntry.to_json(e: UiTimelineEntry) -> std.json.Value {
+    let o = std.json.object()
+    o.push("index", interface.j_u64(e.index))
+    o.push("timeMs", interface.j_f32(e.time_ms))
+    o.push("source", interface.j_str(e.source))
+    o.push("type", interface.j_str(e.event_type))
+    o.push("digest", interface.j_str(e.digest))
+    o.push("focus", if e.focus.len() == 0u64 { .Null } else { interface.j_str(e.focus) })
+    o.push("consumed", interface.j_bool(e.consumed))
+    let cs = Vec.with_capacity<std.json.Value>(e.commands.len())
+    for i in 0u64..e.commands.len() { cs.push(e.commands[i].to_json()) }
+    o.push("commands", interface.j_list(cs))
+    o.finish()
+}
+
+/// Deterministic portable UI runtime session connecting `UiPluginState` with
+/// `interface`'s CSS cascade, Flexbox/Grid layout (`Tree`), input routing (`Router`),
+/// and GPU quad + glyph atlas generation (`Atlas`).
+pub struct UiReplaySession {
+    pub sim: UiPluginState
+    pub pkg: interface.Package
+    pub tree: interface.Tree
+    pub router: interface.Router
+    pub atlas: interface.Atlas
+    pub viewport: interface.Viewport
+    pub roots: Vec<interface.Piece>
+    pub commands: Vec<UiCommand>
+    pub timeline: Vec<UiTimelineEntry>
+    pub time_ms: f32
+    pub projection: Option<[f32; 16]>
+}
+
+pub fn UiReplaySession.new(
+    move sim: UiPluginState,
+    move pkg: interface.Package,
+    move roots: Vec<interface.Piece>,
+    view: interface.Viewport,
+) -> UiReplaySession fails { pe_plugin.PluginError } {
+    let atlas = interface.Atlas.from_package(pkg) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    UiReplaySession {
+        sim: move sim
+        pkg: move pkg
+        tree: interface.Tree.empty()
+        router: interface.Router.default()
+        atlas: move atlas
+        viewport: view.clone_vp()
+        roots: move roots
+        commands: Vec.new<UiCommand>()
+        timeline: Vec.new<UiTimelineEntry>()
+        time_ms: 0.0f32
+        projection: .None
+    }
+}
+
+/// Resolves layout, updates the draw list & glyph atlas, and returns the canonical BLAKE3 draw digest.
+@deterministic
+pub fn UiReplaySession.update(mut s: UiReplaySession, time_ms: f32) -> str fails { pe_plugin.PluginError } {
+    s.time_ms = time_ms
+    let strings = interface.Fields.new()
+    s.tree.resolve(
+        mut s.pkg,
+        s.roots.view_of(),
+        s.router.input,
+        strings,
+        s.viewport,
+        time_ms,
+        s.projection,
+        .None,
+    ) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    s.router.reconcile(s.tree)
+    s.atlas.prepare_tree(s.pkg, s.tree, .None, .All) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    s.draw_digest()
+}
+
+/// Routes one deterministic UI event (pointer/key/focus/activate/text/gamepad/scroll/wait/viewport)
+/// and drains emitted router events into `UiCommand` actions.
+@deterministic
+pub fn UiReplaySession.dispatch_event(mut s: UiReplaySession, event: std.json.Value, index: u64) -> bool fails { pe_plugin.PluginError } {
+    let ev_type = match event.get_view("type") {
+        .Some(v) => match v { .Str { value } => value.clone(), _ => "" }
+        .None => ""
+    }
+    let at_ms = match event.get_view("atMs") {
+        .Some(v) => (v.as_f64() ?? (s.time_ms.to_f64() + 1000.0 / 60.0)).to_f32()
+        .None => s.time_ms + 1000.0f32 / 60.0f32
+    }
+    if at_ms < s.time_ms || at_ms >= 1.0e8f32 {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "input times must be ordered" }
+    }
+    let source = if ev_type == "focus" || ev_type == "activate" || ev_type == "push"
+        || ev_type == "pop" || ev_type == "model" || ev_type == "viewport" || ev_type == "reveal"
+    {
+        "direct experiment"
+    } else {
+        "recorded device"
+    }
+
+    let consumed = false
+    if ev_type == "wait" {
+        consumed = false
+    } else if ev_type == "viewport" {
+        if event.get_view("viewport") is .Some(vpv) {
+            if vpv.get_view("width") is .Some(wv) {
+                if wv.as_f64() is .Some(w) { s.viewport.size[0u64] = w.to_f32() }
+            }
+            if vpv.get_view("height") is .Some(hv) {
+                if hv.as_f64() is .Some(h) { s.viewport.size[1u64] = h.to_f32() }
+            }
+        }
+        consumed = false
+    } else if ev_type == "model" {
+        if event.get_view("model") is .Some(mv) {
+            if mv.get_view("screen") is .Some(sv) {
+                if sv is .Str { value } {
+                    let screen_owned: str = value.clone()
+                    s.sim.set_active_screen(screen_owned)?
+                }
+            }
+        }
+        consumed = false
+    } else {
+        let hot = s.pkg.config.hot_keys.clone_map()
+        consumed = s.router.route(s.tree, event, hot) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+        }
+    }
+
+    // Drain router outbox/events into deterministic UiCommands (e.g. onPress action -> command)
+    let emitted = Vec.new<UiCommand>()
+    for i in 0u64..s.router.events.len() {
+        let ev = s.router.events[i]
+        let act = match ev.get_view("action") {
+            .Some(v) => match v { .Str { value } => value.clone(), _ => "" }
+            .None => ""
+        }
+        if act.len() > 0u64 {
+            let cmd = UiCommand { name: act.clone(), data_json: ev.encode() }
+            emitted.push(cmd.clone_cmd())
+            s.commands.push(move cmd)
+            if act == "start" || act == "play" {
+                s.sim.set_active_screen("playing")?
+            } else if act == "pause" {
+                s.sim.set_active_screen("paused")?
+            } else if act == "menu" {
+                s.sim.set_active_screen("menu")?
+            }
+        }
+    }
+    s.router.events.clear()
+    s.router.outbox.clear()
+
+    let dig = s.update(at_ms)?
+    s.sim.bump_revision()
+    let focus_now = s.router.input.focus.clone()
+    s.timeline.push(UiTimelineEntry {
+        index
+        time_ms: at_ms
+        source: source.clone()
+        event_type: ev_type
+        digest: dig
+        focus: focus_now
+        consumed
+        commands: move emitted
+    })
+    consumed
+}
+
+/// Canonical BLAKE3 digest over GPU draw quads + tail panels (`interface.digest_ui_draws`).
+@deterministic
+pub fn UiReplaySession.draw_digest(s: UiReplaySession) -> str {
+    interface.digest_ui_draws(s.atlas.quads.view_of(), s.atlas.panels.view_of())
+}
+
+/// Combined canonical BLAKE3 digest of both `UiPluginState` (`PEUI` v1) and GPU draw list.
+@deterministic
+pub fn UiReplaySession.combined_digest(s: UiReplaySession) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    let snap = pe_plugin.PluginState.snapshot(s.sim)
+    h.update(snap.view_of())
+    let draw_bytes = interface.pack_ui_draws_bytes(s.atlas.quads.view_of(), s.atlas.panels.view_of())
+    h.update(draw_bytes.view_of())
+    h.update_u64_le(s.timeline.len())
+    h.update_u64_le(s.commands.len())
+    if s.router.input.focus.len() > 0u64 {
+        h.update_str(s.router.input.focus)
+    }
+    h.finish_hex()
+}
+
+/// Builds a canonical portable menu/HUD `Piece` tree + CSS `Package` for deterministic replay & testing.
+pub fn build_sample_menu_session(width: f32, height: f32, seed: u32) -> UiReplaySession fails { pe_plugin.PluginError } {
+    let css = "screen { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; width: 100%; height: 100%; background: #12161c; } button { background: #e5cd97; padding: 16px; border-radius: 6px; color: #12161c; width: 220px; height: 52px; } button:focus { border: 2px solid #ffffff; background: #f2dfb0; } #hud { display: flex; flex-direction: row; gap: 8px; padding: 8px; background: #1e2633; border-radius: 4px; }"
+    let sheet = interface.Sheet.parse(css) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+    }
+    let pkg = interface.Package.empty()
+    pkg.sheet = move sheet
+    pkg.refresh_digest()
+
+    let p_begin = std.json.object()
+    p_begin.push("id", interface.j_str("begin"))
+    p_begin.push("onPress", interface.j_str("start"))
+    let btn_begin = interface.Piece.element("button", p_begin.finish(), "Play", Vec.new<interface.Piece>())
+
+    let p_opts = std.json.object()
+    p_opts.push("id", interface.j_str("options"))
+    p_opts.push("onPress", interface.j_str("menu"))
+    let btn_opts = interface.Piece.element("button", p_opts.finish(), "Options", Vec.new<interface.Piece>())
+
+    let p_hud = std.json.object()
+    p_hud.push("id", interface.j_str("hud"))
+    let hud_box = interface.Piece.element("panel", p_hud.finish(), "", Vec.new<interface.Piece>())
+
+    let kids = Vec.with_capacity<interface.Piece>(3u64)
+    kids.push(move hud_box)
+    kids.push(move btn_begin)
+    kids.push(move btn_opts)
+
+    let p_scr = std.json.object()
+    p_scr.push("id", interface.j_str("menu"))
+    let root = interface.Piece.element("screen", p_scr.finish(), "", move kids)
+
+    let roots = Vec.with_capacity<interface.Piece>(1u64)
+    roots.push(move root)
+
+    let sim = UiPluginState {
+        tick: 0u32
+        seed
+        revision: 1u64
+        has_ui: true
+        active_screen: "menu"
+        source_digest: pkg.digest.clone()
+        update_count: 0u64
+    }
+    let vp = interface.Viewport.default()
+    vp.size = [width, height]
+    let sess = UiReplaySession.new(move sim, move pkg, move roots, vp)?
+    let _ = sess.update(0.0f32)?
+    sess
+}

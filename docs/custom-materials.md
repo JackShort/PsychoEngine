@@ -1,6 +1,6 @@
 # Custom programmable materials
 
-PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and static procedural materials can be baked directly into standard texture assets with `material.bake`.
+PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`/`Hair`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and static procedural materials can be baked directly into standard texture assets with `material.bake`.
 
 Run `pe guide materials` for a quick interactive summary, or `pe describe material.<op>` for exact JSON schemas. For built-in PBR surface families (`clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`), relief maps, and per-actor overrides, see [Surface response](materials.md). For full-screen compute and linear post-processing chains, see [Author a WebGPU pass](graphics.md).
 
@@ -14,7 +14,7 @@ Run `pe guide materials` for a quick interactive summary, or `pe describe materi
 
 - **Pairwise disjoint IDs:** IDs across `materials`, `materialInstances`, and imported `"surface"` assets in `assets` must be unique and non-colliding.
 - **Pure-data PBR materials:** A `Material` without `surface`, `mask`, or `vertex` is a pure-data PBR material. It compiles zero WGSL, adds zero shader cost, and renders through base `main.wgsl` directly.
-- **Per-Master compilation & decoupled opaque G-buffer (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. Opaque and masked Masters compile only the lighting-free `custom_gbuf.wgsl` thin G-buffer shader and share a single unified `custom_resolve` lighting pass; translucent/`Deep`/`Living` Masters compile forward pipelines lazily on demand. The legacy 64 programmable Master Material cap is lifted; active instances share one parameter table, which grows with what is on screen.
+- **Per-Master compilation & decoupled opaque G-buffer (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. Opaque and masked Masters compile only the lighting-free `custom_gbuf.wgsl` thin G-buffer shader and share a single unified `custom_resolve` lighting pass; translucent/`Deep`/`Living`/`Hair` Masters compile forward pipelines lazily on demand. The legacy 64 programmable Master Material cap is lifted; active instances share one parameter table, which grows with what is on screen.
 - **Deterministic identifiers:** Function names and material parameter names must be valid non-reserved ASCII WGSL identifiers (`[A-Za-z_][A-Za-z0-9_]*`, up to 64 chars, not `_`, not starting with `__`, not a WGSL keyword/predeclared type, and not colliding with `oe_*` stdlib or internal prefixes).
 
 ## Authoring commands
@@ -471,7 +471,7 @@ Parameters declared in `Material.params` are packed deterministically (sorted by
 | `"vec3"` | `[x, y, z]` | `vec3f` | 3 | Each component finite within `±1e6` and optional `min`/`max`. |
 | `"vec4"` | `[x, y, z, w]` | `vec4f` | 4 | Each component finite within `±1e6` and optional `min`/`max`. |
 | `"color"` | `"#RRGGBB"` or linear `[r, g, b]` | `vec3f` | 3 | `#RRGGBB` converts via gamma-2 linear; linear `[r, g, b]` allows HDR values in `[0, 64]`. |
-| `"surface"` | `""` or imported `"surface"` asset ID | `u32` | 1 | Pass to `oe_sample` or `oe_triplanar`. Empty `""` packs sentinel `248u` (samples as neutral white, roughness `0.5`, metallic `0.0`). |
+| `"surface"` | `""` or imported `"surface"` asset ID | `u32` | 1 | Pass to `oe_sample` or `oe_triplanar`. Empty `""` packs sentinel `2016u` (samples as neutral white, roughness `0.5`, metallic `0.0`). |
 
 ### Built-in `oe_*` standard library reference
 
@@ -634,7 +634,7 @@ Programmable materials compile through a decoupled material/lighting pipeline an
   - Verified bindings: `custom_resolve` binds **4 storage buffers (5 with `+rays`)**, **9 sampled textures**, **3 samplers**, and **3 uniforms**; `custom_gbuf_model` binds **1 storage (2 with virtual tiles)**, **3 sampled (6 with detail+virtual)**, **1 sampler (2 with virtual)**, and **2–4 uniforms**. See [Binding budget](binding-budget.md).
 - **True `unlit: true` parity:** Both deferred (`CGBUF_UNLIT`) and forward (`custom_unlit`) paths short-circuit before snow accumulation, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen evaluation — eliminating dielectric Fresnel specular leak and outputting pure emission + aerial fog.
 - **Deferred thin G-buffer for custom opaque first-person viewmodels (0 extra VRAM):** Opaque and masked `Program::Plain` custom first-person viewmodels also route through `custom_gbuf.wgsl` + unified `custom_resolve` rather than compiling forward `main.wgsl` pipelines (`forwardPipelines == 0`). After `Pass::Compose` finishes reading the world frame, the viewmodel pass reuses `Targets.custom_gbuf` (cleared and rasterized against the isolated `viewmodel_depth` buffer) and resolves directly into the viewmodel color target with **0 B extra VRAM**.
-- **Lazy forward fallback only when needed:** Forward `main.wgsl` pipelines are compiled lazily on demand only for custom surfaces that require forward evaluation: translucent Masters (`blend: "translucent"`, world and viewmodel), `Deep` / `Living` families (`skin`, `hair`, `eye`, relief POM — world and viewmodel), terrain ground custom masters, and rare tinted-slab, UV2 lightmapped, or live RTT pieces.
+- **Lazy forward fallback only when needed:** Forward `main.wgsl` pipelines are compiled lazily on demand only for custom surfaces that require forward evaluation: translucent Masters (`blend: "translucent"`, world and viewmodel), `Deep` / `Living` / `Hair` families (`skin`, `hair`, `eye`, relief POM — world and viewmodel), terrain ground custom masters, and rare tinted-slab, UV2 lightmapped, or live RTT pieces.
 
 ### Per-Master caching, hot-reload & compile telemetry
 
@@ -656,7 +656,7 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 | `deferredOpaqueMasters` | top-level | Number of active programmable Master Materials compiled onto the decoupled thin G-buffer path. |
 | `deferredResolveReady` | top-level | `true` when the shared unified `custom_resolve` lighting pipeline is compiled and ready for the active environment. |
 | `dxilCache` | top-level | Windows Direct3D 12 first-launch DXIL disk-cache telemetry (hits, misses, unsigned skipped blobs, compile/read timings; folder controlled by `PSYCHOENGINE_SHADER_CACHE`). |
-| `path` | per-master | Routing mode for this Master: `"deferred"` (thin G-buffer only), `"forward"` (forward `main.wgsl` only), or `"hybrid"` (both, e.g., an opaque Master also used on a `Deep`/`Living` surface, terrain ground, lightmapped/RTT piece, or translucent instance). |
+| `path` | per-master | Routing mode for this Master: `"deferred"` (thin G-buffer only), `"forward"` (forward `main.wgsl` only), or `"hybrid"` (both, e.g., an opaque Master also used on a `Deep`/`Living`/`Hair` surface, terrain ground, lightmapped/RTT piece, or translucent instance). |
 | `gbufPipelines` | per-master | Number of lean `custom_gbuf.wgsl` thin G-buffer pipelines compiled for this Master. |
 | `forwardPipelines` | per-master | Number of forward `main.wgsl` pipelines compiled lazily for this Master (`0` for pure deferred opaque/masked Masters, including `Program::Plain` first-person viewmodels). |
 

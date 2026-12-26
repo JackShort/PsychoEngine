@@ -1,0 +1,126 @@
+/// Core plugin identifiers (`PluginId`, `valid_id`, `entity_key`), floating-origin `WorldPos`
+/// & `shift_place()` helpers, and structured `PluginError`.
+namespace pe_plugin
+
+/// Validated canonical plugin identifier (matches Rust `world::plugin::PluginId`).
+@derive(Eq, Show)
+pub struct PluginId {
+    pub raw: str
+}
+
+pub fn PluginId.new(raw: str) -> PluginId fails { PluginError } {
+    if !valid_id(raw) { fail PluginError.InvalidId { id: raw.clone() } }
+    PluginId { raw: raw.clone() }
+}
+
+@inline
+pub fn PluginId.from_str_unchecked(raw: str) -> PluginId {
+    PluginId { raw: raw.clone() }
+}
+
+@inline
+pub fn PluginId.as_str(id: PluginId) -> str {
+    id.raw.clone()
+}
+
+/// Unified error type across simulation, render, and authoring plugin contracts.
+@derive(Eq, Show)
+pub enum PluginError {
+    InvalidId { id: str }
+    DuplicatePlugin { id: str }
+    CyclicDependency { id: str }
+    MissingDependency { plugin: str, dep: str }
+    InvalidWaterPoint
+    InvalidWaterSample
+    RestoreFailed { reason: str }
+    UnknownMethod { plugin: str, method: str }
+    InvalidCommand { reason: str }
+    InvalidSchema { reason: str }
+    GrantDenied { required: str, command: str }
+    GpuFailed { inner: pe_gpu_abi.AbiError }
+    ValidationFailed { reason: str }
+}
+
+/// Exact match to `crates/world/src/schema.rs::valid_id`:
+/// non-empty, <= 96 bytes, first byte ASCII alphanumeric, all bytes ASCII alphanumeric or `_`, `-`, `.`.
+pub fn valid_id(s: str) -> bool {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 || n > 96u64 { return false }
+    if !is_ascii_alnum(bytes[0u64]) { return false }
+    for i in 0u64..n {
+        let c = bytes[i]
+        if !(is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8) {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+/// FNV-1a 32-bit hash over the exact UTF-8 identifier (matches `crates/world/src/plugin.rs::entity_key` bit-for-bit).
+@overflow(wrap)
+pub fn entity_key(id: str) -> u32 {
+    let bytes: [u8] = id
+    let value: u32 = 2166136261u32
+    for i in 0u64..bytes.len() {
+        value = (value ^ bytes[i].to_u32()) * 16777619u32
+    }
+    value
+}
+
+/// Tagged world-space position coordinate (metres) participating in floating-origin `shift_frame(delta)`.
+@derive(Copy, Eq, Show)
+pub struct WorldPos {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@inline pub fn WorldPos.new(x: f32, y: f32, z: f32) -> WorldPos { WorldPos { x, y, z } }
+@inline pub fn WorldPos.zero() -> WorldPos { WorldPos { x: 0.0f32, y: 0.0f32, z: 0.0f32 } }
+@inline pub fn WorldPos.from_vec3(v: pe_math.Vec3) -> WorldPos { WorldPos { x: v.x, y: v.y, z: v.z } }
+@inline pub fn WorldPos.to_vec3(p: WorldPos) -> pe_math.Vec3 { pe_math.Vec3 { x: p.x, y: p.y, z: p.z } }
+@inline pub fn WorldPos.to_array(p: WorldPos) -> [f32; 3] { [p.x, p.y, p.z] }
+
+/// Shifts a world-space coordinate by `delta` metres during floating-origin `shift_frame`.
+@inline
+pub fn WorldPos.shift(p: WorldPos, delta: pe_math.Vec3) -> WorldPos {
+    WorldPos { x: p.x + delta.x, y: p.y + delta.y, z: p.z + delta.z }
+}
+
+/// Shifts a world-space coordinate in place by `[dx, dy, dz]` metres.
+@inline
+pub fn WorldPos.shift_in_place(mut p: WorldPos, delta: [f32; 3]) {
+    p.x = p.x + delta[0u64]
+    p.y = p.y + delta[1u64]
+    p.z = p.z + delta[2u64]
+}
+
+/// Rebases a world-space coordinate from `prev_origin` to `next_origin` (exact floating-frame rebase).
+@inline
+pub fn WorldPos.rebase_origin(p: WorldPos, prev_origin: pe_math.Vec3, next_origin: pe_math.Vec3) -> WorldPos {
+    let delta = prev_origin.sub(next_origin)
+    p.shift(delta)
+}
+
+/// Add `delta` to the leading XYZ point of `row` (exact match to `crates/world/src/plugin.rs::shift_place`).
+pub fn shift_place(mut row: [f32], delta: [f32; 3]) {
+    let n: u64 = if row.len() < 3u64 { row.len() } else { 3u64 }
+    for i in 0u64..n {
+        row[i] = row[i] + delta[i]
+    }
+}
+
+/// Shift every `WorldPos` in a contiguous slice by `delta` metres.
+pub fn shift_world_positions(mut pts: [WorldPos], delta: [f32; 3]) {
+    for p in mut pts {
+        p.shift_in_place(delta)
+    }
+}

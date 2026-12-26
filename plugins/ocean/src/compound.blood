@@ -1,0 +1,198 @@
+/// Multi-part `HydroShape.Compound` flotation (`plugins/ocean/src/compound.rs`).
+/// Each part samples the local free surface independently so air gaps between pontoons
+/// never displace water; net force and torque are solved in the true principal inertia frame.
+namespace pe_ocean
+
+pub const COMPOUND_EXACT_STATUS: u32 = 11u32
+pub const COMPOUND_PROXY_STATUS: u32 = 12u32
+pub const COMPOUND_INVALID_RANGE: u32 = 13u32
+
+@derive(Copy, Eq, Show)
+priv struct CompoundContact {
+    pub point: [f32; 3]
+    pub half: [f32; 3]
+    pub area: f32
+    pub wet: f32
+    pub normal: [f32; 3]
+    pub flow: [f32; 3]
+}
+
+priv fn CompoundContact.zero() -> CompoundContact {
+    CompoundContact {
+        point: [0.0f32, 0.0f32, 0.0f32]
+        half: [0.0f32, 0.0f32, 0.0f32]
+        area: 0.0f32
+        wet: 0.0f32
+        normal: [0.0f32, 1.0f32, 0.0f32]
+        flow: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// Returns `(err_status_or_0, Option<Wrench>, PieceDiagnostics)`.
+@deterministic
+pub fn compound_solve(
+    mut b: HydroBodyView,
+    cfg: PieceComponent,
+    parts_cfg: Option<PiecePartsComponent>,
+    frame: StepFrame,
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) -> (u32, Option<Wrench>, PieceDiagnostics) {
+    let parts_list = match b.shape {
+        .Compound { parts } => parts
+        _ => return (COMPOUND_INVALID_RANGE, .None, PieceDiagnostics.zero())
+    }
+    let count = parts_list.len()
+    if count == 0u64 || count > MAX_SAFE_COUNT || count.to_f32() != b.dimensions[0u64] {
+        return (COMPOUND_INVALID_RANGE, .None, PieceDiagnostics.zero())
+    }
+    let prepared = cfg.model == 1u32
+    if prepared {
+        match parts_cfg {
+            .None => return (PIECE_INVALID, .None, PieceDiagnostics.zero())
+            .Some(p) => if p.count.to_u64() != count { return (PIECE_INVALID, .None, PieceDiagnostics.zero()) }
+        }
+    }
+
+    let principal = h_axes(b.inertia_orientation)
+    let a = h_axes(b.rotation)
+    let pivot_world = h_world_vec(a, b.center_of_mass)
+    let h = read_piece(cfg)
+    let total_status = if prepared { COMPOUND_PROXY_STATUS } else { COMPOUND_EXACT_STATUS }
+    let total_capacity = 0.0f32
+    let total_area = 0.0f32
+    let total_second: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let contacts = Vec.filled<CompoundContact>(count, CompoundContact.zero())
+    let pressure_moment: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let volume = 0.0f32
+    let area = 0.0f32
+
+    for i in 0u64..count {
+        let cp = parts_list[i]
+        if cp.vertices.len() < 4u64 || cp.vertices.len() > GEOM_VERTICES
+            || cp.triangles.len() < 4u64 || cp.triangles.len() > GEOM_TRIANGLES
+        {
+            return (COMPOUND_INVALID_RANGE, .None, PieceDiagnostics.zero())
+        }
+        let bounds: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32]; 3]
+        let orientation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if prepared {
+            if parts_cfg is .Some(p) {
+                if i < p.orientations.len() { orientation = p.orientations[i] }
+                let col: [f32; 4] = if i < p.columns.len() { p.columns[i] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+                let ext: [f32; 3] = if i < p.half_extents.len() { p.half_extents[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+                let st = piece_prepare(col, ext, mut bounds)
+                if !(st is .Some(PIECE_COLUMN)) {
+                    return (PIECE_INVALID, .None, PieceDiagnostics.zero())
+                }
+            }
+        }
+        let subshape = GeomPart {
+            vertices: cp.vertices.clone()
+            triangles: cp.triangles.clone()
+            pivot: b.center_of_mass
+            principal
+            orientation
+        }
+        let plane = GeomPlane.empty()
+        h.columns[0u64] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        h.heights[0u64] = 0.0f32
+        let load_err = geom_load(
+            mut b,
+            false,
+            prepared,
+            a,
+            mut h,
+            mut bounds,
+            mut plane,
+            .Some(move subshape),
+            receiving,
+            sample,
+        )
+        if load_err != 0u32 {
+            return (load_err, .None, PieceDiagnostics.zero())
+        }
+        total_capacity = total_capacity + plane.capacity
+        total_area = total_area + plane.area
+        total_second = h_add(total_second, plane.second)
+        let col0 = h.columns[0u64]
+        let s = col0[3u64]
+        let wet = h.heights[0u64]
+        if wet <= 0.0f32 || s < HYDRO_MIN_AREA { continue }
+        let point: [f32; 3] = [col0[0u64], col0[1u64] + 0.5f32 * wet, col0[2u64]]
+        let dv = s * wet
+        volume = volume + dv
+        pressure_moment = h_add(pressure_moment, h_mul(h_world_vec(a, point), dv))
+        area = area + s
+        let ws = if prepared {
+            plane.incident
+        } else {
+            let p_world = h_add(b.translation, h_world_vec(a, point))
+            sample(plane.mask, p_world)
+        }
+        contacts[i] = CompoundContact {
+            point
+            half: bounds[1u64]
+            area: s
+            wet
+            normal: ws.normal
+            flow: ws.velocity
+        }
+    }
+
+    let gravity = std.f32.max(-frame.gravity[1u64] * b.gravity_scale, 0.0f32)
+    let heave = 2.0f32 * h.damping * sqrt_f32(h.density * gravity * area * b.mass)
+    h.area = area
+    let drag: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let moment: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..count {
+        let c = contacts[i]
+        if c.wet <= 0.0f32 { continue }
+        let r = h_sub(c.point, b.center_of_mass)
+        let lever = h_world_vec(a, r)
+        let velocity = h_add(b.velocity, h_cross(b.angular_velocity, lever))
+        b.dimensions = c.half
+        let (local_drag, _) = hydro_resistance(
+            h,
+            b,
+            frame,
+            r,
+            h_local_vec(a, h_sub(velocity, c.flow)),
+            h_local_vec(a, c.normal),
+            c.area,
+            c.wet,
+            heave,
+            .Some(principal),
+        )
+        let force = h_world_vec(a, local_drag)
+        drag = h_add(drag, force)
+        moment = h_add(moment, h_cross(lever, force))
+    }
+
+    let buoyancy: [f32; 3] = [0.0f32, volume * h.density * gravity, 0.0f32]
+    let principal_world: [[f32; 3]; 3] = [
+        h_world_vec(a, principal[0u64]),
+        h_world_vec(a, principal[1u64]),
+        h_world_vec(a, principal[2u64]),
+    ]
+    let out = hydro_finish(
+        b,
+        frame,
+        h,
+        principal_world,
+        pivot_world,
+        total_status,
+        total_area,
+        [[0.0f32, 0.0f32, 0.0f32]; 3],
+        total_second,
+        volume,
+        total_capacity,
+        pressure_moment,
+        buoyancy,
+        drag,
+        [0.0f32, 0.0f32, 0.0f32],
+        moment,
+        [0.0f32; 12],
+    )
+    (0u32, out.wrench, out.piece_diag)
+}

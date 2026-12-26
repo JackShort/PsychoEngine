@@ -1,0 +1,174 @@
+/// Live verification tests for `ffi/sdl3` against Homebrew `SDL3 3.4.22`.
+namespace pe.ffi.sdl3
+
+test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof report" {
+    provide { Sdl3Raw } {
+        let rep = PeSdlLayoutReport {
+            surface_size: 0u32, surface_align: 0u32,
+            hdr_size: 0u32, hdr_align: 0u32,
+            win_state_size: 0u32, win_state_align: 0u32,
+            event_size: 0u32, event_align: 0u32,
+            pad_size: 0u32, pad_align: 0u32,
+            rumble_size: 0u32, rumble_align: 0u32,
+            audio_size: 0u32, audio_align: 0u32,
+        }
+        Sdl3Raw.layout_report(mut rep)
+        assert rep.surface_size.to_u64()   == std.mem.size_of<PeSdlSurfaceHandles>()
+        assert rep.surface_align.to_u64()  == std.mem.align_of<PeSdlSurfaceHandles>()
+        assert rep.hdr_size.to_u64()       == std.mem.size_of<PeSdlHdrInfo>()
+        assert rep.hdr_align.to_u64()      == std.mem.align_of<PeSdlHdrInfo>()
+        assert rep.win_state_size.to_u64() == std.mem.size_of<PeSdlWindowState>()
+        assert rep.win_state_align.to_u64()== std.mem.align_of<PeSdlWindowState>()
+        assert rep.event_size.to_u64()     == std.mem.size_of<PeSdlEvent>()
+        assert rep.event_align.to_u64()    == std.mem.align_of<PeSdlEvent>()
+        assert rep.pad_size.to_u64()       == std.mem.size_of<PeSdlPad>()
+        assert rep.pad_align.to_u64()      == std.mem.align_of<PeSdlPad>()
+        assert rep.rumble_size.to_u64()    == std.mem.size_of<PeSdlRumbleCap>()
+        assert rep.rumble_align.to_u64()   == std.mem.align_of<PeSdlRumbleCap>()
+        assert rep.audio_size.to_u64()     == std.mem.size_of<PeSdlAudioStats>()
+        assert rep.audio_align.to_u64()    == std.mem.align_of<PeSdlAudioStats>()
+
+        // Verify @derive(abi.C) header emission contains C11 struct definitions & _Static_asserts
+        let hdr = sdl3_abi_header()
+        assert hdr.contains("PeSdlSurfaceHandles")
+        assert hdr.contains("PeSdlAudioStats")
+        assert hdr.contains("PeSdlEvent")
+        assert hdr.contains("PeSdlPad")
+    }
+}
+
+test "zero-window headless bypass for --preview-worker never initializes SDL" {
+    provide { Sdl3Raw } {
+        let preview_args: [str; 3] = ["psychoengine-player", "--preview-worker", "/tmp/pw"]
+        let route_args: [str; 3]   = ["psychoengine-player", "--route", "r.json"]
+        let normal_args: [str; 2]  = ["psychoengine-player", "content"]
+        assert should_bypass_sdl(preview_args)
+        assert should_bypass_sdl(route_args)
+        assert !should_bypass_sdl(normal_args)
+
+        let sess = SdlSession.headless()
+        assert sess.is_headless()
+        assert Sdl3Raw.was_initialized() == 0u32
+        sess.close()
+        assert Sdl3Raw.was_initialized() == 0u32
+    }
+}
+
+test "physical SDL_Scancode maps to exact W3C KeyboardEvent.code names" {
+    assert scancode_to_browser_code(4u32)   == .Some("KeyA")
+    assert scancode_to_browser_code(26u32)  == .Some("KeyW")
+    assert scancode_to_browser_code(29u32)  == .Some("KeyZ")
+    assert scancode_to_browser_code(30u32)  == .Some("Digit1")
+    assert scancode_to_browser_code(39u32)  == .Some("Digit0")
+    assert scancode_to_browser_code(40u32)  == .Some("Enter")
+    assert scancode_to_browser_code(41u32)  == .Some("Escape")
+    assert scancode_to_browser_code(42u32)  == .Some("Backspace")
+    assert scancode_to_browser_code(44u32)  == .Some("Space")
+    assert scancode_to_browser_code(68u32)  == .Some("F11")
+    assert scancode_to_browser_code(79u32)  == .Some("ArrowRight")
+    assert scancode_to_browser_code(82u32)  == .Some("ArrowUp")
+    // Critical crates/desktop/src/input.rs modifier parity
+    assert scancode_to_browser_code(224u32) == .Some("ControlLeft")
+    assert scancode_to_browser_code(225u32) == .Some("ShiftLeft")
+    assert scancode_to_browser_code(226u32) == .Some("AltLeft")
+    assert scancode_to_browser_code(227u32) == .Some("MetaLeft")
+    assert scancode_to_browser_code(228u32) == .Some("ControlRight")
+    assert scancode_to_browser_code(229u32) == .Some("ShiftRight")
+    assert scancode_to_browser_code(230u32) == .Some("AltRight")
+    assert scancode_to_browser_code(231u32) == .Some("MetaRight")
+    assert scancode_to_browser_code(0u32)   == .None
+}
+
+test "live SDL3 3.4 version, gamepad/rumble capability, and lock-free SPSC audio ring" {
+    provide { Sdl3Raw } {
+        let ver = linked_version()
+        assert ver.major == 3i32 && ver.minor >= 4i32
+
+        // Deterministic null-mode lock-free SPSC audio ring test (works without opening OS audio)
+        let .Some(ring) = AudioRing.open_null(48000u32, 2u32, 512u32) else {
+            assert false
+            return
+        }
+        let samples: [f32; 8] = [0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0]
+        let pushed = ring.push_f32(samples)
+        assert pushed == 4u64
+        let out: [f32; 12] = [0.0; 12]
+        // Request 6 frames when only 4 are queued -> 4 real frames + 2 zero-filled frames + 1 underrun
+        let got = ring.drain_null_f32(mut out)
+        assert got == 4u64
+        assert out[0] == 0.25 && out[1] == -0.25 && out[6] == 1.0 && out[7] == -1.0
+        assert out[8] == 0.0 && out[9] == 0.0 && out[10] == 0.0 && out[11] == 0.0
+        let .Some(st) = ring.stats() else { assert false; return }
+        assert st.pushed_frames == 4u64
+        assert st.consumed_frames == 4u64
+        assert st.queued_frames == 0u32
+        assert st.underruns == 1u64
+        assert st.capacity_frames == 512u32
+        ring.close()
+
+        // Live SDL3 gamepad + audio subsystem init (no window opened!)
+        let .Some(sess) = SdlSession.open(INIT_GAMEPAD | INIT_AUDIO) else {
+            assert false
+            return
+        }
+        assert Sdl3Raw.was_initialized() == 1u32
+        let cap = PeSdlRumbleCap { driver_supported: 0u32, game_controller_present: 0u32, core_haptics_present: 0u32, platform_id: 0u32 }
+        Sdl3Raw.rumble_capability(mut cap)
+        assert cap.driver_supported == 1u32
+        if std.os.target_os() == 1u8 {
+            assert cap.platform_id == 1u32
+            assert cap.game_controller_present == 1u32
+            assert cap.core_haptics_present == 1u32
+        }
+
+        // Gamepad read works cleanly (0 or more physical controllers attached)
+        let pads: [PeSdlPad; 4] = [PeSdlPad {
+            instance_id: 0u32, connected: 0u32, rumble_supported: 0u32, name_len: 0u32,
+            buttons: [0.0; 16], axes: [0.0; 4], name: [0u8; 64],
+        }; 4]
+        let pad_n = Sdl3Raw.read_pads(mut pads)
+        assert pad_n <= 4u32
+
+        // Live audio stream open/pause/close smoke (succeeds when host has an audio output device)
+        match AudioRing.open_device(48000u32, 2u32, 1024u32) {
+            .Some(live_ring) => {
+                let _ = live_ring.push_f32(samples)
+                assert live_ring.set_paused(true)
+                assert live_ring.set_paused(false)
+                live_ring.close()
+            }
+            .None => {}
+        }
+
+        sess.close()
+        assert Sdl3Raw.was_initialized() == 0u32
+    }
+}
+
+test "macOS App Nap AwakeGuard begins and ends cleanly via pkg/objc" {
+    assert awake_needed(false, false, false)
+    assert awake_needed(false, true, true)
+    assert !awake_needed(false, true, false)
+    assert awake_needed(true, true, false)
+
+    provide {
+        MacAwakeObjc,
+        objc.Runtime,
+        objc.DarwinAutoreleasePool,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let g = AwakeGuard.inactive()
+        assert !g.is_held()
+        g.set(true)
+        if std.os.target_os() == 1u8 {
+            assert g.is_held()
+        }
+        g.set(true)
+        g.set(false)
+        assert !g.is_held()
+        g.set(true)
+        g.release()
+    }
+}

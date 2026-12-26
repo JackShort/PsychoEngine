@@ -1,0 +1,774 @@
+/// Nondestructive terrain layer stack compiling named height brushes, paths, and
+/// curve paths with dependency tracking, selective incremental recomputation,
+/// and detached orphan override preservation (1:1 port of `plugins/pcg/src/gen/layers.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+@deterministic
+@inline
+pub fn footprint_intersects(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] <= b[2u64] && b[0u64] <= a[2u64] && a[1u64] <= b[3u64] && b[1u64] <= a[3u64]
+}
+
+@deterministic
+@inline
+pub fn footprint_pad(f: [f32; 4], d: f32) -> [f32; 4] {
+    [f[0u64] - d, f[1u64] - d, f[2u64] + d, f[3u64] + d]
+}
+
+@derive(Eq)
+pub struct Changes {
+    pub all: bool
+    pub regions: Vec<[f32; 4]>
+    pub recomputed: Vec<str>
+    pub reused: Vec<str>
+}
+
+pub fn Changes.default() -> Changes {
+    Changes {
+        all: false
+        regions: Vec.new<[f32; 4]>()
+        recomputed: Vec.new<str>()
+        reused: Vec.new<str>()
+    }
+}
+
+@deterministic
+pub fn Changes.affects(c: Changes, bounds: [f32; 4]) -> bool {
+    if c.all { return true }
+    for i in 0u64..c.regions.len() {
+        if footprint_intersects(footprint_pad(c.regions[i], 0.25f32), bounds) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Changes.add(mut c: Changes, bounds: [f32; 4]) {
+    if c.all { return }
+    for i in 0u64..c.regions.len() {
+        if c.regions[i] == bounds { return }
+    }
+    c.regions.push(bounds)
+}
+
+@deterministic
+pub fn brush_bounds(b: Brush) -> [f32; 4] {
+    let x = b.center[0u64]
+    let z = b.center[1u64]
+    footprint_pad([x, z, x, z], b.radius)
+}
+
+@deterministic
+pub fn path_bounds(p: Trail) -> [f32; 4] {
+    let b: [f32; 4] = [1.0e38f32, 1.0e38f32, -1.0e38f32, -1.0e38f32]
+    for i in 0u64..p.points.len() {
+        let pt = p.points[i]
+        b = [
+            pe_math.f32_min(b[0u64], pt[0u64]),
+            pe_math.f32_min(b[1u64], pt[1u64]),
+            pe_math.f32_max(b[2u64], pt[0u64]),
+            pe_math.f32_max(b[3u64], pt[1u64]),
+        ]
+    }
+    footprint_pad(b, 2.0f32 * p.width)
+}
+
+@deterministic
+pub fn Changes.between(before: Terrain, after: Terrain) -> Changes {
+    let ch = Changes.default()
+    if before.form != after.form
+        || before.water != after.water
+        || before.seed != after.seed
+        || before.elevation != after.elevation
+        || before.relief != after.relief
+        || before.wavelength != after.wavelength
+        || before.center != after.center
+        || before.radius != after.radius
+        || before.shore != after.shore
+        || before.field != after.field
+        || before.wade_depth != after.wade_depth
+        || before.max_grade != after.max_grade
+    {
+        ch.all = true
+        return ch
+    }
+    // Diff brushes ignoring matching prefix and suffix
+    let start_b: u64 = 0u64
+    let min_b = min_u64(before.brushes.len(), after.brushes.len())
+    while start_b < min_b && before.brushes[start_b] == after.brushes[start_b] { start_b += 1u64 }
+    let rem_ab = before.brushes.len() - start_b
+    let rem_bb = after.brushes.len() - start_b
+    let end_b: u64 = 0u64
+    let min_rem_b = min_u64(rem_ab, rem_bb)
+    while end_b < min_rem_b && before.brushes[before.brushes.len() - 1u64 - end_b] == after.brushes[after.brushes.len() - 1u64 - end_b] {
+        end_b += 1u64
+    }
+    for i in start_b..(before.brushes.len() - end_b) { ch.add(brush_bounds(before.brushes[i])) }
+    for i in start_b..(after.brushes.len() - end_b) { ch.add(brush_bounds(after.brushes[i])) }
+
+    // Diff paths ignoring matching prefix and suffix
+    let start_p: u64 = 0u64
+    let min_p = min_u64(before.paths.len(), after.paths.len())
+    while start_p < min_p && before.paths[start_p] == after.paths[start_p] { start_p += 1u64 }
+    let rem_ap = before.paths.len() - start_p
+    let rem_bp = after.paths.len() - start_p
+    let end_p: u64 = 0u64
+    let min_rem_p = min_u64(rem_ap, rem_bp)
+    while end_p < min_rem_p && before.paths[before.paths.len() - 1u64 - end_p] == after.paths[after.paths.len() - 1u64 - end_p] {
+        end_p += 1u64
+    }
+    for i in start_p..(before.paths.len() - end_p) { ch.add(path_bounds(before.paths[i])) }
+    for i in start_p..(after.paths.len() - end_p) { ch.add(path_bounds(after.paths[i])) }
+    ch
+}
+
+pub fn Changes.to_json(c: Changes) -> std.json.Value {
+    let o = JObj.new()
+    o.put("all", jbool(c.all))
+    let rs = Vec.with_capacity<std.json.Value>(c.regions.len())
+    for i in 0u64..c.regions.len() { rs.push(jvec4(c.regions[i])) }
+    o.put("regions", jlist(move rs))
+    o.put("recomputed", jstr_list(c.recomputed.view_of()))
+    o.put("reused", jstr_list(c.reused.view_of()))
+    o.build()
+}
+
+@derive(Eq)
+pub enum LayerInput {
+    Brush { value: Brush }
+    Path { value: Trail }
+    CurvePath { curve: Curve, segments: u64, width: f32 }
+}
+
+pub fn LayerInput.clone_input(inp: LayerInput) -> LayerInput {
+    match inp {
+        .Brush { value } => .Brush { value }
+        .Path { value } => .Path { value: value.clone_trail() }
+        .CurvePath { curve, segments, width } => .CurvePath { curve: curve.clone_curve(), segments, width }
+    }
+}
+
+pub fn LayerInput.to_json(inp: LayerInput) -> std.json.Value {
+    let o = JObj.new()
+    match inp {
+        .Brush { value } => {
+            o.put("type", jstr("brush"))
+            o.put("value", value.to_json())
+        }
+        .Path { value } => {
+            o.put("type", jstr("path"))
+            o.put("value", value.to_json())
+        }
+        .CurvePath { curve, segments, width } => {
+            o.put("type", jstr("curvePath"))
+            let vo = JObj.new()
+            vo.put("curve", curve.to_json())
+            vo.put("segments", ju64(segments))
+            vo.put("width", jf32(width))
+            o.put("value", vo.build())
+        }
+    }
+    o.build()
+}
+
+pub fn LayerInput.from_json(v: std.json.Value) -> LayerInput fails { PcgError } {
+    jcheck_fields(v, ["type", "value"], "LayerInput")?
+    let .Some(ty) = jget_str(v, "type") else { fail pcg_err("LayerInput requires type") }
+    let .Some(val) = jget(v, "value") else { fail pcg_err("LayerInput requires value") }
+    if ty == "brush" {
+        return .Brush { value: Brush.from_json(val)? }
+    }
+    if ty == "path" {
+        return .Path { value: Trail.from_json(val)? }
+    }
+    if ty == "curvePath" {
+        jcheck_fields(val, ["curve", "segments", "width"], "CurvePath")?
+        let .Some(cv) = jget(val, "curve") else { fail pcg_err("CurvePath requires curve") }
+        let .Some(segments) = jget_u64(val, "segments") else { fail pcg_err("CurvePath requires segments") }
+        let .Some(width) = jget_f32(val, "width") else { fail pcg_err("CurvePath requires width") }
+        return .CurvePath { curve: Curve.from_json(cv)?, segments, width }
+    }
+    fail pcg_err("Unknown LayerInput type $ty")
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayerCost {
+    pub height_brushes: u64
+    pub path_segments: u64
+    pub arc_intervals: u64
+}
+
+pub fn LayerCost.default() -> LayerCost {
+    LayerCost { height_brushes: 0u64, path_segments: 0u64, arc_intervals: 0u64 }
+}
+
+pub fn LayerCost.to_json(c: LayerCost) -> std.json.Value {
+    let o = JObj.new()
+    o.put("heightBrushes", ju64(c.height_brushes))
+    o.put("pathSegments", ju64(c.path_segments))
+    o.put("arcIntervals", ju64(c.arc_intervals))
+    o.build()
+}
+
+pub fn LayerCost.from_json(v: std.json.Value) -> LayerCost {
+    LayerCost {
+        height_brushes: jget_u64(v, "heightBrushes") ?? 0u64
+        path_segments: jget_u64(v, "pathSegments") ?? 0u64
+        arc_intervals: jget_u64(v, "arcIntervals") ?? 0u64
+    }
+}
+
+@derive(Eq)
+pub struct LayerSpec {
+    pub id: str
+    pub enabled: bool
+    pub depends_on: Vec<str>
+    pub input: LayerInput
+    pub manual: Option<LayerInput>
+}
+
+pub fn LayerSpec.clone_spec(s: LayerSpec) -> LayerSpec {
+    let deps = Vec.with_capacity<str>(s.depends_on.len())
+    for i in 0u64..s.depends_on.len() { deps.push(s.depends_on[i].clone()) }
+    LayerSpec {
+        id: s.id.clone()
+        enabled: s.enabled
+        depends_on: move deps
+        input: s.input.clone_input()
+        manual: match s.manual { .Some(m) => .Some(m.clone_input()), .None => .None }
+    }
+}
+
+pub fn LayerSpec.effective_clone(s: LayerSpec) -> LayerInput {
+    match s.manual {
+        .Some(m) => m.clone_input()
+        .None => s.input.clone_input()
+    }
+}
+
+pub fn LayerSpec.to_json(s: LayerSpec) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(s.id))
+    o.put("enabled", jbool(s.enabled))
+    o.put("dependsOn", jstr_list(s.depends_on.view_of()))
+    o.put("input", s.input.to_json())
+    if s.manual is .Some(m) { o.put("manual", m.to_json()) }
+    o.build()
+}
+
+pub fn LayerSpec.from_json(v: std.json.Value) -> LayerSpec fails { PcgError } {
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("LayerSpec requires id") }
+    let enabled = jget_bool(v, "enabled") ?? true
+    let depends_on = match jget(v, "dependsOn") { .Some(dv) => j_as_str_vec(dv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+    let .Some(iv) = jget(v, "input") else { fail pcg_err("LayerSpec requires input") }
+    let manual: Option<LayerInput> = match jget(v, "manual") {
+        .Some(mv) => if mv is .Null { .None } else { .Some(LayerInput.from_json(mv)?) }
+        .None => .None
+    }
+    LayerSpec { id, enabled, depends_on: move depends_on, input: LayerInput.from_json(iv)?, manual: move manual }
+}
+
+@derive(Eq)
+pub struct TerrainLayer {
+    pub spec: LayerSpec
+    pub bounds: [f32; 4]
+    pub cost: LayerCost
+    pub blocked_by: Vec<str>
+    pub active: bool
+    pub output: LayerInput
+}
+
+pub fn TerrainLayer.clone_layer(l: TerrainLayer) -> TerrainLayer {
+    let bb = Vec.with_capacity<str>(l.blocked_by.len())
+    for i in 0u64..l.blocked_by.len() { bb.push(l.blocked_by[i].clone()) }
+    TerrainLayer {
+        spec: l.spec.clone_spec()
+        bounds: l.bounds
+        cost: l.cost
+        blocked_by: move bb
+        active: l.active
+        output: l.output.clone_input()
+    }
+}
+
+pub fn TerrainLayer.to_json(l: TerrainLayer) -> std.json.Value {
+    let o = JObj.new()
+    o.put("spec", l.spec.to_json())
+    o.put("bounds", jvec4(l.bounds))
+    o.put("cost", l.cost.to_json())
+    o.put("blockedBy", jstr_list(l.blocked_by.view_of()))
+    o.put("active", jbool(l.active))
+    o.put("output", l.output.to_json())
+    o.build()
+}
+
+pub fn TerrainLayer.from_json(v: std.json.Value) -> TerrainLayer fails { PcgError } {
+    let .Some(sv) = jget(v, "spec") else { fail pcg_err("TerrainLayer requires spec") }
+    let .Some(bv) = jget(v, "bounds") else { fail pcg_err("TerrainLayer requires bounds") }
+    let .Some(bounds) = j_as_vec4_f32(bv) else { fail pcg_err("Invalid TerrainLayer.bounds") }
+    let cost = match jget(v, "cost") { .Some(cv) => LayerCost.from_json(cv), .None => LayerCost.default() }
+    let blocked_by = match jget(v, "blockedBy") { .Some(bbv) => j_as_str_vec(bbv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+    let active = jget_bool(v, "active") ?? false
+    let .Some(ov) = jget(v, "output") else { fail pcg_err("TerrainLayer requires output") }
+    TerrainLayer {
+        spec: LayerSpec.from_json(sv)?
+        bounds
+        cost
+        blocked_by: move blocked_by
+        active
+        output: LayerInput.from_json(ov)?
+    }
+}
+
+@deterministic
+priv fn compile_layer_input(inp: LayerInput, terrain: Terrain) -> (LayerInput, [f32; 4], LayerCost) fails { PcgError } {
+    let cost = LayerCost.default()
+    let emitted = match inp {
+        .CurvePath { curve, segments, width } => {
+            if segments < 1u64 || segments > 255u64 {
+                fail pcg_err("Expected 1–255 terrain path segments")
+            }
+            let arc = curve.prepare(terrain)?
+            cost.arc_intervals = arc.intervals()
+            let req = Sampling.default()
+            req.segments = .Some(segments)
+            let samples = arc.samples(req)?
+            let pts = Vec.with_capacity<[f32; 2]>(samples.len())
+            for i in 0u64..samples.len() {
+                pts.push([samples[i].position[0u64], samples[i].position[2u64]])
+            }
+            LayerInput.Path { value: Trail { points: move pts, width } }
+        }
+        _ => inp.clone_input()
+    }
+    let test_t = Terrain.default()
+    let bounds: [f32; 4] = match emitted {
+        .Brush { value } => {
+            cost.height_brushes = 1u64
+            test_t.brushes.push(value)
+            brush_bounds(value)
+        }
+        .Path { value } => {
+            for i in 0u64..(if value.points.len() > 0u64 { value.points.len() - 1u64 } else { 0u64 }) {
+                if value.points[i] == value.points[i + 1u64] {
+                    fail pcg_err("Repeated path points")
+                }
+            }
+            cost.path_segments = if value.points.len() > 0u64 { value.points.len() - 1u64 } else { 0u64 }
+            test_t.paths.push(value.clone_trail())
+            path_bounds(value)
+        }
+        _ => fail pcg_err("Invalid compiled terrain operation")
+    }
+    test_t.validate()?
+    let final_bounds = match inp {
+        .CurvePath { curve, .. } => {
+            let q = curve.footprint()?
+            [
+                pe_math.f32_min(q[0u64], bounds[0u64]),
+                pe_math.f32_min(q[1u64], bounds[1u64]),
+                pe_math.f32_max(q[2u64], bounds[2u64]),
+                pe_math.f32_max(q[3u64], bounds[3u64]),
+            ]
+        }
+        _ => bounds
+    }
+    (move emitted, final_bounds, cost)
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerAction {
+    Set
+    Remove
+    Override
+    ClearOverride
+}
+
+pub fn LayerAction.from_str(s: str) -> LayerAction fails { PcgError } {
+    if s == "set" { return .Set }
+    if s == "remove" { return .Remove }
+    if s == "override" { return .Override }
+    if s == "clearOverride" { return .ClearOverride }
+    fail pcg_err("Unknown LayerAction $s")
+}
+
+@derive(Eq)
+pub struct LayerEdit {
+    pub id: str
+    pub action: LayerAction
+    pub input: Option<LayerInput>
+    pub enabled: Option<bool>
+    pub index: Option<u64>
+    pub depends_on: Option<Vec<str>>
+}
+
+pub fn LayerEdit.from_json(v: std.json.Value) -> LayerEdit fails { PcgError } {
+    jcheck_fields(v, ["id", "action", "input", "enabled", "index", "dependsOn"], "LayerEdit")?
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("LayerEdit requires id") }
+    let action: LayerAction = match jget_str(v, "action") { .Some(s) => LayerAction.from_str(s)?, .None => .Set }
+    let input: Option<LayerInput> = match jget(v, "input") {
+        .Some(iv) => if iv is .Null { .None } else { .Some(LayerInput.from_json(iv)?) }
+        .None => .None
+    }
+    let enabled = jget_bool(v, "enabled")
+    let index = jget_u64(v, "index")
+    let depends_on: Option<Vec<str>> = match jget(v, "dependsOn") {
+        .Some(dv) => if dv is .Null { .None } else { .Some(j_as_str_vec(dv) ?? Vec.new<str>()) }
+        .None => .None
+    }
+    LayerEdit { id, action, input: move input, enabled, index, depends_on: move depends_on }
+}
+
+pub struct TerrainStack {
+    pub layers: Vec<TerrainLayer>
+    pub orphans: pe_codec.SortedMap<LayerInput>
+}
+
+pub fn TerrainStack.default() -> TerrainStack {
+    TerrainStack {
+        layers: Vec.new<TerrainLayer>()
+        orphans: pe_codec.SortedMap.new<LayerInput>()
+    }
+}
+
+pub fn TerrainStack.clone_stack(s: TerrainStack) -> TerrainStack {
+    let ls = Vec.with_capacity<TerrainLayer>(s.layers.len())
+    for i in 0u64..s.layers.len() { ls.push(s.layers[i].clone_layer()) }
+    let orphs = pe_codec.SortedMap.new<LayerInput>()
+    let okeys = s.orphans.keys_cloned()
+    for i in 0u64..okeys.len() {
+        if s.orphans.get_view(okeys[i]) is .Some(v) {
+            let _ = orphs.insert(okeys[i].clone(), v.clone_input())
+        }
+    }
+    TerrainStack { layers: move ls, orphans: move orphs }
+}
+
+pub fn TerrainStack.to_json(s: TerrainStack) -> std.json.Value {
+    let o = JObj.new()
+    let ls = Vec.with_capacity<std.json.Value>(s.layers.len())
+    for i in 0u64..s.layers.len() { ls.push(s.layers[i].to_json()) }
+    o.put("layers", jlist(move ls))
+    let oo = JObj.new()
+    let okeys = s.orphans.keys_cloned()
+    for i in 0u64..okeys.len() {
+        if s.orphans.get_view(okeys[i]) is .Some(v) {
+            oo.put(okeys[i], v.to_json())
+        }
+    }
+    o.put("orphans", oo.build())
+    o.build()
+}
+
+pub fn TerrainStack.from_json(v: std.json.Value) -> TerrainStack fails { PcgError } {
+    let st = TerrainStack.default()
+    if jget(v, "layers") is .Some(lv) {
+        match lv {
+            .List { items } => {
+                for i in 0u64..items.len() { st.layers.push(TerrainLayer.from_json(items[i])?) }
+            }
+            _ => {}
+        }
+    }
+    if jget(v, "orphans") is .Some(ov) {
+        match ov {
+            .Object { keys, values } => {
+                let n = min_u64(keys.len(), values.len())
+                for i in 0u64..n {
+                    let _ = st.orphans.insert(keys[i].clone(), LayerInput.from_json(values[i])?)
+                }
+            }
+            _ => {}
+        }
+    }
+    st
+}
+
+pub fn TerrainStack.reads(s: TerrainStack, bounds: [f32; 4]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..s.layers.len() {
+        let l = s.layers[i]
+        if l.active && footprint_intersects(footprint_pad(l.bounds, 0.25f32), bounds) {
+            out.push(l.spec.id.clone())
+        }
+    }
+    out
+}
+
+pub fn TerrainStack.specs(s: TerrainStack) -> Vec<LayerSpec> {
+    let out = Vec.with_capacity<LayerSpec>(s.layers.len())
+    for i in 0u64..s.layers.len() { out.push(s.layers[i].spec.clone_spec()) }
+    out
+}
+
+priv fn TerrainStack.take_prefix(s: TerrainStack, mut t: Terrain, strict: bool) fails { PcgError } {
+    let active_b = Vec.new<Brush>()
+    let active_p = Vec.new<Trail>()
+    for i in 0u64..s.layers.len() {
+        let l = s.layers[i]
+        if !l.active { continue }
+        match l.output {
+            .Brush { value } => active_b.push(value)
+            .Path { value } => active_p.push(value.clone_trail())
+            _ => fail pcg_err("Invalid compiled terrain layer")
+        }
+    }
+    let nb = active_b.len()
+    let b_match = t.brushes.len() >= nb
+    if b_match {
+        for i in 0u64..nb {
+            if t.brushes[i] != active_b[i] { b_match = false; break }
+        }
+    }
+    if b_match {
+        let rest = Vec.with_capacity<Brush>(t.brushes.len() - nb)
+        for i in nb..t.brushes.len() { rest.push(t.brushes[i]) }
+        t.brushes = move rest
+    } else if strict {
+        fail pcg_err("The named height layer prefix changed. Reconfigure the base terrain or use a layer override")
+    }
+
+    let np = active_p.len()
+    let p_match = t.paths.len() >= np
+    if p_match {
+        for i in 0u64..np {
+            if t.paths[i] != active_p[i] { p_match = false; break }
+        }
+    }
+    if p_match {
+        let rest = Vec.with_capacity<Trail>(t.paths.len() - np)
+        for i in np..t.paths.len() { rest.push(t.paths[i].clone_trail()) }
+        t.paths = move rest
+    } else if strict {
+        fail pcg_err("The named path layer prefix changed. Reconfigure the base terrain or use a layer override")
+    }
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+
+@deterministic
+priv fn TerrainStack.compile_stack(
+    s: TerrainStack,
+    move t: Terrain,
+    move specs: Vec<LayerSpec>,
+    move orphans: pe_codec.SortedMap<LayerInput>,
+    move changes: Changes,
+) -> (TerrainStack, Terrain, Changes) fails { PcgError } {
+    if specs.len() > 4096u64 || orphans.len() > 4096u64 {
+        fail pcg_err("At most 4096 terrain layers and 4096 detached overrides")
+    }
+    if !specs.is_empty() && (t.form == .Valley || t.form == .Void) {
+        fail pcg_err("Choose flat, hills or island for terrain operations")
+    }
+    let manual_brushes = t.brushes
+    let manual_paths = t.paths
+    t.brushes = Vec.new<Brush>()
+    t.paths = Vec.new<Trail>()
+    t.validate()?
+
+    // Check duplicate layer IDs
+    let all_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..specs.len() {
+        if all_ids.contains(specs[i].id) { fail pcg_err("Duplicate layer IDs") }
+        let _ = all_ids.insert(specs[i].id.clone(), true)
+    }
+
+    let active_map = pe_codec.SortedMap.new<bool>()
+    let layers = Vec.with_capacity<TerrainLayer>(specs.len())
+
+    for si in 0u64..specs.len() {
+        let spec = specs[si].clone_spec()
+        let id = spec.id.clone()
+        if !pe_plugin.valid_id(id) || spec.depends_on.len() > 4096u64 {
+            fail pcg_err("Invalid ID or duplicated dependencies on layer $id")
+        }
+        // Check duplicate depends_on entries
+        for a in 0u64..spec.depends_on.len() {
+            for b in (a + 1u64)..spec.depends_on.len() {
+                if spec.depends_on[a] == spec.depends_on[b] {
+                    fail pcg_err("Invalid ID or duplicated dependencies on layer $id")
+                }
+            }
+        }
+        let blocked_by = Vec.new<str>()
+        for di in 0u64..spec.depends_on.len() {
+            let d = spec.depends_on[di]
+            if all_ids.contains(d) && !active_map.contains(d) {
+                fail pcg_err("$id must follow its dependency $d")
+            }
+            let is_act = active_map.get_cloned(d) ?? false
+            if !is_act { blocked_by.push(d.clone()) }
+        }
+        let enabled = spec.enabled && blocked_by.is_empty()
+        let _ = active_map.insert(id.clone(), enabled)
+
+        // Locate prior layer by id
+        let prior_idx: i64 = -1i64
+        for pi in 0u64..s.layers.len() {
+            if s.layers[pi].spec.id == id { prior_idx = pi.to_i64(); break }
+        }
+        let eff = spec.effective_clone()
+        let is_conform_curve = match eff {
+            .CurvePath { curve, .. } => curve.conform
+            _ => false
+        }
+        let can_reuse = false
+        if prior_idx >= 0i64 {
+            let pl = s.layers[prior_idx.to_u64()]
+            if pl.spec.effective_clone() == eff && (!is_conform_curve || !changes.affects(pl.bounds)) {
+                can_reuse = true
+            }
+        }
+        if spec.manual is .Some(_) {
+            let input_changed = if prior_idx >= 0i64 { s.layers[prior_idx.to_u64()].spec.input != spec.input } else { true }
+            if input_changed {
+                let _ = compile_layer_input(spec.input, t)?
+            }
+        }
+        let (output, bounds, cost) = if can_reuse {
+            let before = s.layers[prior_idx.to_u64()]
+            changes.reused.push(id.clone())
+            (before.output.clone_input(), before.bounds, before.cost)
+        } else {
+            changes.recomputed.push(id.clone())
+            compile_layer_input(eff, t)?
+        }
+        let prev_active = if prior_idx >= 0i64 { s.layers[prior_idx.to_u64()].active } else { false }
+        let out_changed = if prior_idx >= 0i64 { s.layers[prior_idx.to_u64()].output != output } else { true }
+        if enabled && (!prev_active || out_changed) {
+            changes.add(bounds)
+        }
+        if prev_active && (!enabled || out_changed) {
+            changes.add(s.layers[prior_idx.to_u64()].bounds)
+        }
+        if enabled {
+            match output {
+                .Brush { value } => t.brushes.push(value)
+                .Path { value } => t.paths.push(value.clone_trail())
+                _ => fail pcg_err("Invalid terrain cache entry")
+            }
+        }
+        layers.push(TerrainLayer {
+            spec: move spec
+            bounds
+            cost
+            blocked_by: move blocked_by
+            active: enabled
+            output: move output
+        })
+    }
+    for i in 0u64..manual_brushes.len() { t.brushes.push(manual_brushes[i]) }
+    for i in 0u64..manual_paths.len() { t.paths.push(manual_paths[i].clone_trail()) }
+    t.validate()?
+    (TerrainStack { layers: move layers, orphans: move orphans }, move t, move changes)
+}
+
+@deterministic
+pub fn TerrainStack.rebase(s: TerrainStack, terrain: Terrain) -> (TerrainStack, Terrain, Changes) fails { PcgError } {
+    let raw = terrain.clone_terrain()
+    s.take_prefix(mut raw, false)?
+    let ch = Changes.default()
+    ch.all = true
+    let orphs = pe_codec.SortedMap.new<LayerInput>()
+    let okeys = s.orphans.keys_cloned()
+    for i in 0u64..okeys.len() {
+        if s.orphans.get_view(okeys[i]) is .Some(v) { let _ = orphs.insert(okeys[i].clone(), v.clone_input()) }
+    }
+    s.compile_stack(move raw, s.specs(), move orphs, move ch)?
+}
+
+@deterministic
+pub fn TerrainStack.apply(s: TerrainStack, terrain: Terrain, move request: LayerEdit) -> (TerrainStack, Terrain, Changes) fails { PcgError } {
+    let raw = terrain.clone_terrain()
+    s.take_prefix(mut raw, true)?
+    let specs = s.specs()
+    let orphans = pe_codec.SortedMap.new<LayerInput>()
+    let okeys = s.orphans.keys_cloned()
+    for i in 0u64..okeys.len() {
+        if s.orphans.get_view(okeys[i]) is .Some(v) { let _ = orphans.insert(okeys[i].clone(), v.clone_input()) }
+    }
+    let changes = Changes.default()
+    if !pe_plugin.valid_id(request.id) { fail pcg_err("Invalid terrain layer ID") }
+    let old_opt = Option<u64>.None
+    for i in 0u64..specs.len() {
+        if specs[i].id == request.id { old_opt = .Some(i); break }
+    }
+    if request.action != .Set && (request.index is .Some(_) || request.enabled is .Some(_) || request.depends_on is .Some(_)) {
+        fail pcg_err("Only a set operation can reorder or change layer dependencies")
+    }
+    if (request.action == .Remove || request.action == .ClearOverride) && request.input is .Some(_) {
+        fail pcg_err("Unexpected layer input")
+    }
+    let is_new = old_opt is .None
+    let spec: LayerSpec = match old_opt {
+        .Some(idx) => {
+            let removed = specs[idx].clone_spec()
+            let next_specs = Vec.with_capacity<LayerSpec>(specs.len() - 1u64)
+            for k in 0u64..specs.len() { if k != idx { next_specs.push(specs[k].clone_spec()) } }
+            specs = move next_specs
+            removed
+        }
+        .None => {
+            if request.action != .Set { fail pcg_err("Unknown terrain layer ${request.id}") }
+            let .Some(inp) = request.input else { fail pcg_err("New layers require input") }
+            LayerSpec {
+                id: request.id.clone()
+                enabled: true
+                depends_on: Vec.new<str>()
+                manual: orphans.remove(request.id)
+                input: inp.clone_input()
+            }
+        }
+    }
+    if request.action == .Remove {
+        if spec.manual is .Some(m) {
+            let _ = orphans.insert(request.id.clone(), m.clone_input())
+        }
+        if old_opt is .Some(oi) && s.layers[oi].active {
+            changes.add(s.layers[oi].bounds)
+        }
+    } else {
+        match request.action {
+            .Override => {
+                let .Some(inp) = request.input else { fail pcg_err("Expected a manual override input") }
+                spec.manual = .Some(inp.clone_input())
+            }
+            .ClearOverride => { spec.manual = .None }
+            .Set => {
+                if request.input is .Some(v) { spec.input = v.clone_input() }
+                if request.enabled is .Some(v) { spec.enabled = v }
+                if request.depends_on is .Some(v) {
+                    for k in 0u64..v.len() {
+                        let found = false
+                        for j in 0u64..specs.len() { if specs[j].id == v[k] { found = true; break } }
+                        if !found { fail pcg_err("Layer dependencies must refer to existing layers") }
+                    }
+                    let deps = Vec.with_capacity<str>(v.len())
+                    for k in 0u64..v.len() { deps.push(v[k].clone()) }
+                    spec.depends_on = move deps
+                }
+            }
+            .Remove => {}
+        }
+        let insertion = match request.index {
+            .Some(idx) => idx
+            .None => match old_opt { .Some(oi) => oi, .None => specs.len() }
+        }
+        if insertion > specs.len() { fail pcg_err("Layer index out of range") }
+        if !is_new {
+            if old_opt is .Some(oi) && oi != insertion && s.layers[oi].active {
+                changes.add(s.layers[oi].bounds)
+            }
+        }
+        let next_specs = Vec.with_capacity<LayerSpec>(specs.len() + 1u64)
+        for k in 0u64..insertion { next_specs.push(specs[k].clone_spec()) }
+        next_specs.push(move spec)
+        for k in insertion..specs.len() { next_specs.push(specs[k].clone_spec()) }
+        specs = move next_specs
+    }
+    s.compile_stack(move raw, move specs, move orphans, move changes)?
+}

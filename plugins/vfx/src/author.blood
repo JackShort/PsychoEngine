@@ -1,0 +1,280 @@
+/// Native Tier-1 VFX authoring, cooker, and flipbook PNG baker (`VfxAuthorPlugin: pe_plugin.AuthorPlugin`).
+/// Registers all 24 authoring commands (`vfx.configure` (`Grant.Stage`), `vfx.clear` (`Grant.Stage`),
+/// and all 22 `vfx.*` cooker/baker/preview commands) and all 3 `@component` schemas
+/// (`vfx.Emitter`, `vfx.Source`, `vfx.Decal`).
+/// 1:1 port of `plugins/vfx/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+priv fn decode_file_entry(val: std.json.Value) -> Vec<u8> fails { VfxError } {
+    if val.as_str() is .Some(s) {
+        let dec = try pe_codec.base64_decode(s)
+        if dec is .Ok(raw) { return move raw }
+        let b: [u8] = s
+        let out = Vec.with_capacity<u8>(b.len())
+        for i in 0u64..b.len() { out.push(b[i]) }
+        return out
+    }
+    if val.is_object() {
+        if jget(val, "base64") is .Some(bv) && bv.as_str() is .Some(b64) {
+            return pe_codec.base64_decode(b64) catch {
+                std.Malformed => fail vfx_err("invalid base64 file payload")
+            }
+        }
+        if jget(val, "text") is .Some(tv) && tv.as_str() is .Some(txt) {
+            let b: [u8] = txt
+            let out = Vec.with_capacity<u8>(b.len())
+            for i in 0u64..b.len() { out.push(b[i]) }
+            return out
+        }
+        if jget(val, "json") is .Some(doc) {
+            let s = jencode(doc)
+            let b: [u8] = s
+            let out = Vec.with_capacity<u8>(b.len())
+            for i in 0u64..b.len() { out.push(b[i]) }
+            return out
+        }
+    }
+    let s = jencode(val)
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+/// Extract optional inline binary/JSON files passed via `args.files`.
+pub fn decode_files_arg(args: std.json.Value) -> pe_codec.SortedMap<Vec<u8>> fails { VfxError } {
+    let files = cook_files_new()
+    let .Some(raw) = jget(args, "files") else { return files }
+    match raw {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let bytes = decode_file_entry(values[i])?
+                let _ = files.insert(keys[i].clone(), move bytes)
+            }
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let id = check_string(item, "id") catch {
+                    _ => fail vfx_err("files[] entry missing string 'id'")
+                }
+                let bytes = if jget(item, "base64") is .Some(bv) && bv.as_str() is .Some(b64) {
+                    pe_codec.base64_decode(b64) catch {
+                        std.Malformed => fail vfx_err("files[${id}] invalid base64")
+                    }
+                } else if jget(item, "text") is .Some(tv) && tv.as_str() is .Some(txt) {
+                    let b: [u8] = txt
+                    let out = Vec.with_capacity<u8>(b.len())
+                    for k in 0u64..b.len() { out.push(b[k]) }
+                    out
+                } else if jget(item, "json") is .Some(doc) {
+                    let s = jencode(doc)
+                    let b: [u8] = s
+                    let out = Vec.with_capacity<u8>(b.len())
+                    for k in 0u64..b.len() { out.push(b[k]) }
+                    out
+                } else {
+                    fail vfx_err("files[${id}] must provide 'base64', 'text', or 'json'")
+                }
+                let _ = files.insert(move id, move bytes)
+            }
+        }
+        _ => fail vfx_err("args.files must be an object or array")
+    }
+    files
+}
+
+/// Run any of the 22 native VFX cooker / flipbook baker methods directly in-process.
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { VfxError } {
+    let files = decode_files_arg(args)?
+    let clean_args = jclone(args)
+    let _ = jremove(mut clean_args, "files")
+    let (report, products) = cook_execute(method, clean_args, files)?
+    let encoded = Vec.with_capacity<std.json.Value>(products.len())
+    for i in 0u64..products.len() {
+        let p = products[i]
+        let row = JObj.new()
+        row.put("id", jstr(p.id)); row.put("mime", jstr(p.mime))
+        row.put("bytes", ju64(p.data.len()))
+        row.put("sha256", jstr(pe_codec.sha256(p.data.view_of())))
+        if p.mime == COOK_MIME_JSON {
+            if (try parse_json_bytes(p.data.view_of())) is .Ok(parsed) {
+                row.put("json", move parsed)
+            }
+        } else {
+            row.put("base64", jstr(pe_codec.base64_encode(p.data.view_of())))
+        }
+        encoded.push(row.build())
+    }
+    let out = JObj.new()
+    out.put("ok", jbool(true)); out.put("method", jstr(method))
+    out.put("report", move report); out.put("products", jlist(move encoded))
+    out.build()
+}
+
+/// Apply `vfx.configure` or `vfx.clear` transactionally to `AuthorCtx.plugin_configs["vfx"]`.
+pub fn apply_vfx_edit(mut ctx: pe_plugin.AuthorCtx, op: str, args: std.json.Value) -> std.json.Value fails { VfxError } {
+    if op == "vfx.configure" {
+        let .Some(raw) = jget(args, "value") else { fail vfx_err("vfx.configure requires 'value' object") }
+        let cfg = parse_vfx_config(raw)?
+        cfg.validate()?
+        let cfg_json = vfx_config_to_json(cfg)
+        let _ = ctx.plugin_configs.insert("vfx", jencode(cfg_json))
+        let proj = VfxProjectView.default()
+        proj.plugin_config_raw = .Some(move cfg_json)
+        let bundle = compile_project_vfx(proj)?
+        let out = JObj.new()
+        out.put("configured", jbool(true)); out.put("enabled", jbool(cfg.enabled))
+        out.put("preset", match cfg.preset { .Some(p) => jstr(p), .None => jnull() })
+        out.put("emitters", jstrs(bundle.compiled.emitter_names.view_of()))
+        out.put("planVersion", ju32(bundle.compiled.plan.version()))
+        out.put("configBytes", ju64(bundle.compiled.plan.encoded_len()))
+        out.put("instances", ju64(bundle.auto_instances.len()))
+        return out.build()
+    }
+    if op == "vfx.clear" {
+        if ctx.plugin_configs.remove("vfx") is .None {
+            fail vfx_err("game.pluginConfigs.vfx is not configured")
+        }
+        let out = JObj.new()
+        out.put("configured", jbool(false)); out.put("cleared", jbool(true))
+        return out.build()
+    }
+    fail vfx_err("unsupported vfx patch op '${op}'")
+}
+
+priv struct CookCmdSpec {
+    pub name: str
+    pub method: str
+    pub signature: str
+    pub summary: str
+}
+
+priv fn cook_cmd_specs() -> [CookCmdSpec; 22] {
+    [
+        CookCmdSpec { name: "vfx.describe", method: "describe", signature: "topic?", summary: "Topic documentation, schema units, module rules, and tested Psychoscript examples for VFX authoring." },
+        CookCmdSpec { name: "vfx.list", method: "list", signature: "", summary: "List all stock VFX presets, shapes, built-in modules, resource kinds, and runtime budget limits." },
+        CookCmdSpec { name: "vfx.create", method: "create", signature: "preset? effect?:object files?:object expected? changes?:array", summary: "Create and compile a VFX effect from a preset or JSON document into a binary Plan and GPU tables." },
+        CookCmdSpec { name: "vfx.validate", method: "validate", signature: "preset? effect?:object files?:object expected? changes?:array", summary: "Validate a VFX effect document, module graphs, curves, events, budgets, and graphics inputs." },
+        CookCmdSpec { name: "vfx.read", method: "read", signature: "preset? effect?:object files?:object expected? changes?:array", summary: "Read normalized editable source JSON alongside compiled diagnostics." },
+        CookCmdSpec { name: "vfx.patch", method: "patch", signature: "preset? effect?:object expected changes:array files?:object", summary: "Apply atomic path-addressed changes with expected digest verification and recompile." },
+        CookCmdSpec { name: "vfx.derive", method: "derive", signature: "id preset? effect?:object expected changes?:array files?:object", summary: "Derive a child effect variant inheriting from a parent effect with sparse overrides." },
+        CookCmdSpec { name: "vfx.rebase", method: "rebase", signature: "preset? effect?:object expected resolutions?:object files?:object", summary: "Rebase a derived VFX variant onto an updated parent effect with conflict detection." },
+        CookCmdSpec { name: "vfx.flatten", method: "flatten", signature: "preset? effect?:object expected files?:object", summary: "Flatten an inherited VFX variant into a standalone effect document." },
+        CookCmdSpec { name: "vfx.compose", method: "compose", signature: "id members:array files?:object", summary: "Compose multiple VFX effects into a single linked multi-member VFX library Plan." },
+        CookCmdSpec { name: "vfx.resource", method: "resource", signature: "resource?:object target? files?:object", summary: "Validate and canonicalize an external VFX resource (curve, gradient, spline, mesh, mask, vectorField, distanceField)." },
+        CookCmdSpec { name: "vfx.sample", method: "sample", signature: "preset? effect?:object files?:object emitter member? seed?:integer ordinal?:integer position?:array ages:array", summary: "Evaluate closed-form analytic particle motion samples at given tick ages without stepping." },
+        CookCmdSpec { name: "vfx.previewBirth", method: "previewBirth", signature: "preset? effect?:object files?:object expected? emitter ordinal?:integer seed?:integer position?:array params?:object event?:object eventIndex?:integer", summary: "Trace particleSpawn and particleEvent custom module execution on a single deterministic birth." },
+        CookCmdSpec { name: "vfx.previewDisplay", method: "previewDisplay", signature: "preset? effect?:object files?:object emitter particle:object params?:object instanceTick?:integer", summary: "Evaluate a GPU presentation program on CPU reference particle inputs." },
+        CookCmdSpec { name: "vfx.report", method: "report", signature: "preset? effect?:object files?:object member? seed?:integer position?:array seconds?:number params?:object distancesM?:array every?:integer imageHeight?:integer vfov?:number", summary: "Run deterministic headless 60 Hz reference simulation and emit per-emitter coverage/event metrics." },
+        CookCmdSpec { name: "vfx.baseline", method: "baseline", signature: "preset? effect?:object files?:object member? seed?:integer position?:array seconds?:number params?:object distancesM?:array every?:integer imageHeight?:integer vfov?:number", summary: "Record a canonical deterministic baseline report artifact for regression checking." },
+        CookCmdSpec { name: "vfx.check", method: "check", signature: "preset? effect?:object files:object thresholds:array member? seed?:integer position?:array seconds?:number params?:object distancesM?:array every?:integer imageHeight?:integer vfov?:number", summary: "Compare a current VFX simulation measurement against a recorded baseline artifact." },
+        CookCmdSpec { name: "vfx.diff", method: "diff", signature: "preset? effect?:object files:object", summary: "Compute structural diffs between two versions of a VFX effect document." },
+        CookCmdSpec { name: "vfx.publish", method: "publish", signature: "preset? effect?:object files?:object", summary: "Package a verified vfx.asset/1 bundle with canonical SHA-256 lineage digests." },
+        CookCmdSpec { name: "vfx.sheet", method: "sheet", signature: "preset? effect?:object files?:object member? seed?:integer position?:array params?:object seconds?:array distancesM?:array sweep?:object target?:array direction?:array vfov?:number resolution?:array profile? exposure?:number warmup?:integer", summary: "Compute deterministic multi-frame preview contact-sheet schedules for visual inspection." },
+        CookCmdSpec { name: "vfx.bake", method: "bake", signature: "preset? effect?:object files?:object atlas?:object cache?:object member? seed?:integer position?:array params?:object seconds?:number dependencies?:object expectedBake?", summary: "Bake deterministic extruded 8-bit sRGB PNG flipbook atlases and timed particle caches." },
+        CookCmdSpec { name: "vfx.clip", method: "clip", signature: "preset? effect?:object files?:object clip?:object member? seed?:integer position?:array params?:object seconds?:number dependencies?:object expectedBake?", summary: "Generate deterministic camera-authored film clip plans and loop timing metadata for VFX takes." },
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct VfxAuthorPlugin {}
+
+impl pe_plugin.AuthorPlugin for VfxAuthorPlugin {
+    fn id(_p: VfxAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("vfx")
+    }
+
+    fn register_commands(_p: VfxAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "vfx.configure"
+            domain: "vfx"
+            grant: .Some(.Stage)
+            effect: .Edit
+            signature: "base level? value:object"
+            result: "revision details:object"
+            summary: "Set game.pluginConfigs.vfx with a preset, authored effect document, budgets, or initial instances."
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "vfx.clear"
+            domain: "vfx"
+            grant: .Some(.Stage)
+            effect: .Edit
+            signature: "base level?"
+            result: "revision details:object"
+            summary: "Remove game.pluginConfigs.vfx so the VFX plugin returns to zero-cost dormancy when no entity components are attached."
+        })?
+        let specs = cook_cmd_specs()
+        for i in 0u64..22u64 {
+            let sp = specs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: sp.name
+                domain: "vfx"
+                grant: .None
+                effect: .Read
+                signature: sp.signature
+                result: "ok:boolean method report:object products:array"
+                summary: sp.summary
+            })?
+        }
+    }
+
+    fn register_schemas(_p: VfxAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked("vfx")
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_VFX_EMITTER
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: SUMMARY_VFX_EMITTER
+            schema_json: vfx_emitter_schema_json()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_VFX_SOURCE
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: SUMMARY_VFX_SOURCE
+            schema_json: vfx_source_schema_json()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_VFX_DECAL
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: SUMMARY_VFX_DECAL
+            schema_json: vfx_decal_schema_json()
+        })?
+    }
+
+    fn execute_command(
+        _p: VfxAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            parse_json_str(args_json) catch {
+                VfxError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        if cmd == "vfx.configure" || cmd == "vfx.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            let details = apply_vfx_edit(mut ctx, cmd, args) catch {
+                VfxError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("details", move details)
+            return jencode(out.build())
+        }
+        let specs = cook_cmd_specs()
+        for i in 0u64..22u64 {
+            if specs[i].name == cmd {
+                let res = cook_handle(specs[i].method, args) catch {
+                    VfxError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                return jencode(res)
+            }
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "vfx", method: cmd.clone() }
+    }
+}

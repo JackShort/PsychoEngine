@@ -1,0 +1,294 @@
+/// Worker byte-transfer codecs matching `web/materials.mjs` (`pe_prepare_tile`,
+/// `pe_prepare_virtual_page`, `pe_prepare_background`).
+/// Uses two-phase sizing: if `out.len() < needed`, writes nothing and returns `needed`
+/// so JS allocates exact output bytes for zero-copy transferable `postMessage([tile.buffer])`.
+namespace pe_gpu_abi
+
+@overflow(wrap)
+priv fn write_u32_le(mut out: [u8], at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn fnv1a_bytes(data: [u8]) -> u32 {
+    let h: u32 = 2166136261u32
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u32()) * 16777619u32
+    }
+    h
+}
+
+/// Worker tile packet processor (`pe_prepare_tile`).
+/// Accepts a raw RGBA8 tile (`edge * edge * 4` bytes) and writes an `"MLB1"` 16-byte header +
+/// 2x2 box-filtered mip level (`(edge/2)*(edge/2)*4` bytes).
+pub fn prepare_tile_into(src: [u8], format: u32, edge: u32, mut out: [u8]) -> i64 {
+    if edge < 2u32 || (edge & 1u32) != 0u32 { return -1i64 }
+    let e64: u64 = edge.to_u64()
+    let expected: u64 = e64 * e64 * 4u64
+    if src.len() != expected { return -2i64 }
+    let half: u64 = e64 / 2u64
+    let body_bytes: u64 = half * half * 4u64
+    let needed: u64 = 16u64 + body_bytes
+    if out.len() < needed { return needed.to_i64() }
+
+    // Header: "MLB1" + format + half_edge + body_bytes
+    out[0u64] = 77u8 // 'M'
+    out[1u64] = 76u8 // 'L'
+    out[2u64] = 66u8 // 'B'
+    out[3u64] = 49u8 // '1'
+    write_u32_le(mut out, 4u64, format)
+    write_u32_le(mut out, 8u64, half.to_u32())
+    write_u32_le(mut out, 12u64, body_bytes.to_u32())
+
+    for y in 0u64..half {
+        for x in 0u64..half {
+            let dst_base: u64 = 16u64 + (y * half + x) * 4u64
+            let s00: u64 = ((y * 2u64) * e64 + (x * 2u64)) * 4u64
+            let s10: u64 = s00 + 4u64
+            let s01: u64 = s00 + e64 * 4u64
+            let s11: u64 = s01 + 4u64
+            for c in 0u64..4u64 {
+                let sum: u32 = src[s00 + c].to_u32()
+                    + src[s10 + c].to_u32()
+                    + src[s01 + c].to_u32()
+                    + src[s11 + c].to_u32()
+                out[dst_base + c] = (sum >> 2u32).to_u8()
+            }
+        }
+    }
+    needed.to_i64()
+}
+
+priv fn popcount16(mask: u32) -> u32 {
+    let count: u32 = 0u32
+    for slot in 0u32..16u32 {
+        if ((mask >> slot) & 1u32) != 0u32 { count += 1u32 }
+    }
+    count
+}
+
+/// Worker virtual-texture page processor (`pe_prepare_virtual_page`).
+/// Selects the tiles indicated by `mask` (up to 16 tiles in `src`, evenly divided by active count
+/// or 16-tile fixed slices) and wraps them with an `"MVP1"` 16-byte header (`magic`, `mask`,
+/// `format`, `body_bytes`).
+pub fn prepare_virtual_page_into(src: [u8], mask: u32, format: u32, mut out: [u8]) -> i64 {
+    if src.is_empty() || mask == 0u32 { return -1i64 }
+    let active_bits: u32 = popcount16(mask)
+    if active_bits == 0u32 { return -1i64 }
+    // Each page carries 16 slots when divisible by 16, else single-tile passthrough
+    let body_bytes: u64 = if (src.len() % 16u64) == 0u64 {
+        let slot_bytes = src.len() / 16u64
+        slot_bytes * active_bits.to_u64()
+    } else {
+        src.len()
+    }
+    let needed: u64 = 16u64 + body_bytes
+    if out.len() < needed { return needed.to_i64() }
+
+    out[0u64] = 77u8 // 'M'
+    out[1u64] = 86u8 // 'V'
+    out[2u64] = 80u8 // 'P'
+    out[3u64] = 49u8 // '1'
+    write_u32_le(mut out, 4u64, mask)
+    write_u32_le(mut out, 8u64, format)
+    write_u32_le(mut out, 12u64, body_bytes.to_u32())
+
+    if (src.len() % 16u64) == 0u64 {
+        let slot_bytes = src.len() / 16u64
+        let dst_off: u64 = 16u64
+        for slot in 0u32..16u32 {
+            if ((mask >> slot) & 1u32) != 0u32 {
+                let src_off = slot.to_u64() * slot_bytes
+                let _ = std.slice.copy_bytes(mut out[dst_off..dst_off + slot_bytes], src[src_off..src_off + slot_bytes])
+                dst_off += slot_bytes
+            }
+        }
+    } else {
+        let _ = std.slice.copy_bytes(mut out[16u64..16u64 + src.len()], src)
+    }
+    needed.to_i64()
+}
+
+/// Worker backdrop packet processor (`pe_prepare_background`).
+/// Validates non-empty backdrop payload and wraps it in an `"MBG1"` 16-byte header
+/// (`magic`, `version=1`, `body_bytes`, `fnv1a_checksum`).
+pub fn prepare_background_into(src: [u8], mut out: [u8]) -> i64 {
+    if src.is_empty() { return -1i64 }
+    let needed: u64 = 16u64 + src.len()
+    if out.len() < needed { return needed.to_i64() }
+
+    out[0u64] = 77u8 // 'M'
+    out[1u64] = 66u8 // 'B'
+    out[2u64] = 71u8 // 'G'
+    out[3u64] = 49u8 // '1'
+    write_u32_le(mut out, 4u64, 1u32)
+    write_u32_le(mut out, 8u64, src.len().to_u32())
+    write_u32_le(mut out, 12u64, fnv1a_bytes(src))
+    let _ = std.slice.copy_bytes(mut out[16u64..16u64 + src.len()], src)
+    needed.to_i64()
+}
+
+/// Encodes a complete synthetic frame exercising EVERY SINGLE ONE of the 36 WebGPU opcodes
+/// (`1..=36`) for deterministic ABI verification on both native tests and Wasm32 + `player.mjs`.
+pub fn encode_all_36_opcodes_demo(mut d: GpuDevice) -> FrameHeader fails { AbiError } {
+    d.begin_frame()
+    // 13: OP_CONFIGURE_SURFACE
+    d.configure_surface(d.width, d.height, FMT_BGRA8UNORM, 0u32)
+
+    // 1: OP_CREATE_BUFFER (uniform, vertex, index, indirect, readback)
+    let ubuf = d.create_buffer("u_frame", gpu.BufferDesc {
+        size: 80u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST),
+    })?
+    let vbuf = d.create_buffer("v_mesh", gpu.BufferDesc {
+        size: 192u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST),
+    })?
+    let ibuf = d.create_buffer("i_mesh", gpu.BufferDesc {
+        size: 72u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST),
+    })?
+    let ind_buf = d.create_buffer("indirect", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_INDIRECT | gpu.BUF_COPY_DST),
+    })?
+    let staging = d.create_buffer("staging", gpu.BufferDesc {
+        size: 1024u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST),
+    })?
+    let temp_buf = d.create_buffer("temp_retire", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST),
+    })?
+
+    // 2: OP_CREATE_TEXTURE (color + depth + copy dst)
+    let tex_a = d.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_SAMPLED),
+    }, 1u32)?
+    let tex_b = d.create_texture(gpu.TextureDesc {
+        width: 4u32, height: 4u32, format: .Rgba8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST | gpu.TEX_SAMPLED),
+    }, 1u32)?
+    let depth_tex = d.create_texture(gpu.TextureDesc {
+        width: d.width, height: d.height, format: .Depth32Float,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+    }, 1u32)?
+
+    // 3: OP_CREATE_TEXTURE_VIEW
+    let tex_view = d.create_texture_view(tex_a, 0u32, 1u32, 0u32)?
+    let depth_view = d.create_texture_view(depth_tex, 0u32, 1u32, 0u32)?
+
+    // 4: OP_CREATE_SAMPLER
+    let samp = d.create_sampler(SamplerDesc { address_mode: 1u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32 })?
+
+    // 5: OP_CREATE_SHADER_MODULE
+    let cs_mod = d.create_shader_module("cs_deform", "@compute @workgroup_size(64) fn main() {}")?
+    let rs_mod = d.create_shader_module("rs_mesh", "@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.0); } @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }")?
+
+    // 6: OP_CREATE_BIND_GROUP_LAYOUT
+    let bgl_entries: [BindGroupLayoutEntry; 3] = [
+        BindGroupLayoutEntry { binding: 0u32, visibility: STAGE_VERTEX | STAGE_FRAGMENT | STAGE_COMPUTE, kind: RES_BUFFER, aux: 0u32 },
+        BindGroupLayoutEntry { binding: 1u32, visibility: STAGE_FRAGMENT, kind: RES_TEXTURE_VIEW, aux: 0u32 },
+        BindGroupLayoutEntry { binding: 2u32, visibility: STAGE_FRAGMENT, kind: RES_SAMPLER, aux: 0u32 },
+    ]
+    let bgl = d.create_bind_group_layout(bgl_entries)?
+
+    // 7: OP_CREATE_PIPELINE_LAYOUT
+    let bgls: [BindGroupLayout; 1] = [bgl]
+    let pipe_layout = d.create_pipeline_layout(bgls)?
+
+    // 8: OP_CREATE_BIND_GROUP
+    let bg_entries: [BindGroupEntry; 3] = [
+        BindGroupEntry { binding: 0u32, res_kind: RES_BUFFER, res_id: ubuf.id, offset: 0u32, size: 80u32 },
+        BindGroupEntry { binding: 1u32, res_kind: RES_TEXTURE_VIEW, res_id: tex_view.id, offset: 0u32, size: 0u32 },
+        BindGroupEntry { binding: 2u32, res_kind: RES_SAMPLER, res_id: samp.id, offset: 0u32, size: 0u32 },
+    ]
+    let bg = d.create_bind_group(bgl.id, BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+
+    // 9: OP_CREATE_RENDER_PIPELINE
+    let rpipe = d.create_render_pipeline(pipe_layout.id, rs_mod, "vs", "fs", gpu.RenderPipelineDesc {
+        color_format: .Bgra8Unorm
+        depth_format: .Some(.Depth32Float)
+        vertex_stride: 24u32
+        cull: .Back
+        depth_write: true
+        depth_compare: .GreaterEqual
+        alpha_blend: false
+        samples: 1u32
+    }, true)?
+
+    // 10: OP_CREATE_COMPUTE_PIPELINE
+    let cpipe = d.create_compute_pipeline(pipe_layout.id, cs_mod, "main", true)?
+
+    // 11: OP_CREATE_QUERY_SET
+    let qset = d.create_query_set(QUERY_TIMESTAMP, 2u32)?
+
+    // 12: OP_DESTROY_RESOURCE (retire an unreferenced temp buffer immediately)
+    let _ = d.retire_resource(temp_buf.lease)
+
+    // 14: OP_WRITE_BUFFER (via FrameRing + Queue)
+    let _ring_slice = d.alloc_upload(80u64, 16u64)?
+    let zeros80 = Vec.filled<u8>(80u64, 0u8)
+    let q = d.queue()
+    q.write_buffer(mut d, ubuf, 0u32, zeros80.view_of())?
+
+    // 15: OP_WRITE_TEXTURE (via RowLayout 256B aligned pitch)
+    let pixels = Vec.filled<u8>(4u64 * 4u64 * 4u64, 255u8)
+    q.write_texture(mut d, tex_a, 0u32, 0u32, 0u32, 4u32, 4u32, pixels.view_of())?
+
+    // Record CommandEncoder exercising ops 17..=36
+    let enc = CommandEncoder.new()
+    // 35: OP_ERROR_SCOPE (push)
+    enc.push_error_scope(ERR_FILTER_VALIDATION)
+
+    // 23: OP_CLEAR_BUFFER
+    enc.clear_buffer(vbuf, 0u32, 192u32)
+    // 20: OP_COPY_BUFFER_TO_BUFFER
+    enc.copy_buffer_to_buffer(vbuf, 0u32, staging, 0u32, 64u32)
+    // 22: OP_COPY_TEXTURE_TO_TEXTURE
+    enc.copy_texture_to_texture(tex_a, 0u32, tex_b, 0u32, 0u32, 0u32, 4u32, 4u32)
+    // 21: OP_COPY_TEXTURE_TO_BUFFER
+    let .Some(tex_layout) = gpu.RowLayout.new(4u32, 4u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else { fail .InvalidLayout }
+    enc.copy_texture_to_buffer(tex_b, 0u32, staging, 0u32, tex_layout)?
+
+    // 18: OP_BEGIN_COMPUTE_PASS, 25: OP_SET_PIPELINE, 26: OP_SET_BIND_GROUP, 34: OP_DISPATCH_WORKGROUPS, 19: OP_END_PASS
+    enc.begin_compute_pass("deform")
+    enc.set_compute_pipeline(cpipe)
+    let no_dyn: [u32; 0] = []
+    enc.set_bind_group(PASS_COMPUTE, 0u32, bg, no_dyn)
+    enc.dispatch_workgroups(2u32, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    // 17: OP_BEGIN_RENDER_PASS, 25..=33, 19: OP_END_PASS
+    enc.begin_render_pass("main_opaque", RenderPassDesc {
+        color_view: 0u32
+        color_load: .Clear
+        clear_color: gpu.ClearColor { r: 0.05f32, g: 0.07f32, b: 0.11f32, a: 1.0f32 }
+        depth_view: depth_view.id
+        depth_load: .Clear
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(rpipe)
+    enc.set_bind_group(PASS_RENDER, 0u32, bg, no_dyn)
+    enc.set_vertex_buffer(0u32, vbuf, 0u32, 192u32)
+    enc.set_index_buffer(ibuf, .U16, 0u32, 72u32)
+    enc.set_viewport(0.0f32, 0.0f32, d.width.to_f32(), d.height.to_f32(), 0.0f32, 1.0f32)
+    if gpu.DeviceBox.new(0u32, 0u32, d.width, d.height) is .Some(scissor) {
+        enc.set_scissor_rect(scissor)
+    }
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.draw_indexed(36u32, 1u32, 0u32, 0i32, 0u32)
+    enc.draw_indirect(ind_buf, 0u32)
+    enc.draw_indexed_indirect(ind_buf, 16u32)
+    enc.end_render_pass()
+
+    // 24: OP_RESOLVE_QUERY_SET
+    enc.resolve_query_set(qset, 0u32, 2u32, staging, 0u32)
+    // 36: OP_MAP_ASYNC
+    enc.request_readback(1u32, staging, 0u32, 64u32)
+    // 35: OP_ERROR_SCOPE (pop)
+    enc.pop_error_scope(1u32)
+
+    // 16: OP_SUBMIT
+    let fence = q.submit(mut d, enc)?
+    let _ = d.complete_fence(fence)
+    d.finish_frame()
+}

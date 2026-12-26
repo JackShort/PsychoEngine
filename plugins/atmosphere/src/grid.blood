@@ -1,0 +1,206 @@
+/// Projected climate field v1 grid (`X` varies fastest).
+///
+/// 1:1 deterministic port of `plugins/atmosphere/src/grid.rs` (`f51dca77f`).
+/// Native and browser clients share the exact 12-word header + `N * 8` lane word
+/// layout, and `field` queries reconstruct values by trilinear interpolation.
+namespace pe_atmosphere
+
+@deterministic
+@inline
+pub fn script_lanes(w: [f32; 4]) -> [f32; 8] {
+    [1.0f32, 0.0f32, w[0u64], w[3u64], w[1u64], w[2u64], 1.0f32, 1.0f32]
+}
+
+@deterministic
+@inline
+priv fn grid_product(n: [u32; 3]) -> u32 {
+    let p: u64 = n[0u64].to_u64() * n[1u64].to_u64() * n[2u64].to_u64()
+    if p > 4_294_967_295u64 { 4_294_967_295u32 } else { p.to_u32() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldQueryReading {
+    pub tick: u32
+    pub weight: f32
+    pub inside: bool
+    pub mask: u32
+    pub clipped: u32
+    pub lanes: [f32; 8]
+}
+
+@deterministic
+pub fn AtmosphereState.dynamic_grid(s: AtmosphereState) -> bool {
+    let pv = s.p.view_of()
+    for i in 0u64..s.n[CLOUD].to_u64() {
+        if pv[packet_at(pv, CLOUD, i) + 3u64][3u64] > 0.0f32 {
+            return true
+        }
+    }
+    if (s.mask & 4u32) != 0u32 {
+        for i in 0u64..s.n[REGION].to_u64() {
+            if (pv[packet_at(pv, REGION, i)][2u64].to_u32() & (512u32 | 1024u32)) != 0u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn AtmosphereState.cells(s: AtmosphereState) -> u32 {
+    if !s.active { 0u32 } else { grid_product(s.resolution) }
+}
+
+@deterministic
+pub fn AtmosphereState.budget_cells(s: AtmosphereState) -> [u32; 3] {
+    s.requested
+}
+
+/// Recompute the projected climate field v1 grid without mutating tick counters.
+@deterministic
+pub fn AtmosphereState.build_grid_words(mut s: AtmosphereState) -> u64 {
+    let n = s.budget_cells()
+    s.resolution = n
+    s.p[5u64] = row([n[0u64].to_f32(), n[1u64].to_f32(), n[2u64].to_f32()], s.p[5u64][3u64])
+    let center = xyz(s.p[0u64])
+    let h = v3_scale(xyz(s.p[1u64]), 0.5f32)
+    let lo = v3_sub(center, h)
+    let hi = v3_add(center, h)
+    let total_words: u64 = 12u64 + grid_product(n).to_u64() * 8u64
+    if s.grid.len() < total_words {
+        s.grid.reserve(total_words - s.grid.len())
+        while s.grid.len() < total_words {
+            s.grid.push(0u32)
+        }
+    }
+    s.grid[0u64] = 1u32
+    s.grid[1u64] = n[0u64]
+    s.grid[2u64] = n[1u64]
+    s.grid[3u64] = n[2u64]
+    s.grid[4u64] = std.f32.to_bits(lo[0u64])
+    s.grid[5u64] = std.f32.to_bits(lo[1u64])
+    s.grid[6u64] = std.f32.to_bits(lo[2u64])
+    s.grid[7u64] = s.mask
+    s.grid[8u64] = std.f32.to_bits(hi[0u64])
+    s.grid[9u64] = std.f32.to_bits(hi[1u64])
+    s.grid[10u64] = std.f32.to_bits(hi[2u64])
+    s.grid[11u64] = std.f32.to_bits(s.p[5u64][3u64])
+    let fallback = script_lanes(s.p[4u64])
+    s.clipped = 0u32
+
+    let nx = n[0u64].to_u64()
+    let ny = n[1u64].to_u64()
+    let nz = n[2u64].to_u64()
+    let pts_x = Vec.with_capacity<f32>(nx)
+    for j in 0u64..nx {
+        pts_x.push(if nx == 1u64 { center[0u64] } else { blend(lo[0u64], hi[0u64], j.to_f32() / (nx - 1u64).to_f32()) })
+    }
+    let pts_y = Vec.with_capacity<f32>(ny)
+    for j in 0u64..ny {
+        pts_y.push(if ny == 1u64 { center[1u64] } else { blend(lo[1u64], hi[1u64], j.to_f32() / (ny - 1u64).to_f32()) })
+    }
+    let pts_z = Vec.with_capacity<f32>(nz)
+    for j in 0u64..nz {
+        pts_z.push(if nz == 1u64 { center[2u64] } else { blend(lo[2u64], hi[2u64], j.to_f32() / (nz - 1u64).to_f32()) })
+    }
+
+    let idx: u64 = 12u64
+    let mask = s.mask
+    for iz in 0u64..nz {
+        let z = pts_z[iz]
+        for iy in 0u64..ny {
+            let y = pts_y[iy]
+            for ix in 0u64..nx {
+                let x = pts_x[ix]
+                let v = s.evaluate([x, y, z], true)
+                s.clipped = s.clipped | v.clipped
+                let scalar = if v.vector == 0u32 {
+                    fallback[2u64]
+                } else {
+                    pe_math.f32_clamp(v3_dot(v.wind, s.axis), -10.0f32, 10.0f32)
+                }
+                s.grid[idx + 0u64] = std.f32.to_bits(if (mask & 1u32)   != 0u32 { v.density }    else { fallback[0u64] })
+                s.grid[idx + 1u64] = std.f32.to_bits(if (mask & 2u32)   != 0u32 { v.extinction } else { fallback[1u64] })
+                s.grid[idx + 2u64] = std.f32.to_bits(if (mask & 4u32)   != 0u32 { scalar }       else { fallback[2u64] })
+                s.grid[idx + 3u64] = std.f32.to_bits(if (mask & 8u32)   != 0u32 { v.coverage }   else { fallback[3u64] })
+                s.grid[idx + 4u64] = std.f32.to_bits(if (mask & 16u32)  != 0u32 { v.rain }       else { fallback[4u64] })
+                s.grid[idx + 5u64] = std.f32.to_bits(if (mask & 32u32)  != 0u32 { v.snow }       else { fallback[5u64] })
+                s.grid[idx + 6u64] = std.f32.to_bits(if (mask & 64u32)  != 0u32 { v.direct }     else { fallback[6u64] })
+                s.grid[idx + 7u64] = std.f32.to_bits(if (mask & 128u32) != 0u32 { v.ambient }    else { fallback[7u64] })
+                idx += 8u64
+            }
+        }
+    }
+    s.grid_len = idx
+    idx
+}
+
+@deterministic
+pub fn AtmosphereState.publish_grid(mut s: AtmosphereState) {
+    let _ = s.build_grid_words()
+    s.work = grid_product(s.resolution)
+    if s.updates < 4_294_967_295u32 { s.updates += 1u32 }
+}
+
+@deterministic
+pub fn AtmosphereState.sample_grid_field(s: AtmosphereState, x: [f32; 3]) -> FieldQueryReading {
+    let a = script_lanes(s.baseline())
+    let t: f32 = 0.0f32
+    let inside = false
+    if s.active && s.grid.len() >= 12u64 && s.grid[0u64] == 1u32 {
+        let d: f32 = 3.4028234663852886e+38f32
+        let ci: [u32; 3] = [0u32, 0u32, 0u32]
+        let cj: [u32; 3] = [0u32, 0u32, 0u32]
+        let cq: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        for k in 0u64..3u64 {
+            let lo = std.f32.from_bits(s.grid[4u64 + k])
+            let hi = std.f32.from_bits(s.grid[8u64 + k])
+            d = pe_math.f32_min(d, pe_math.f32_min(x[k] - lo, hi - x[k]))
+            let gk = s.grid[1u64 + k]
+            let count = if gk > 0u32 { gk - 1u32 } else { 0u32 }
+            let span = pe_math.f32_max(hi - lo, 1.0e-6f32)
+            let u = sat((x[k] - lo) / span) * count.to_f32()
+            ci[k] = u.to_u32()
+            cj[k] = if ci[k] + 1u32 < count { ci[k] + 1u32 } else { count }
+            cq[k] = u - ci[k].to_f32()
+        }
+        inside = d >= 0.0f32
+        t = inward(d, std.f32.from_bits(s.grid[11u64]))
+        if t > 0.0f32 {
+            let g1 = s.grid[1u64].to_u64()
+            let g2 = s.grid[2u64].to_u64()
+            for k in 0u64..8u64 {
+                if (s.mask & (1u32 << k.to_u32())) == 0u32 { continue }
+                let i0 = ci[0u64].to_u64()
+                let j0 = cj[0u64].to_u64()
+                let i1 = ci[1u64].to_u64()
+                let j1 = cj[1u64].to_u64()
+                let i2 = ci[2u64].to_u64()
+                let j2 = cj[2u64].to_u64()
+                let r000 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (i0 + g1 * (i1 + g2 * i2))])
+                let r100 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (j0 + g1 * (i1 + g2 * i2))])
+                let r010 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (i0 + g1 * (j1 + g2 * i2))])
+                let r110 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (j0 + g1 * (j1 + g2 * i2))])
+                let r001 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (i0 + g1 * (i1 + g2 * j2))])
+                let r101 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (j0 + g1 * (i1 + g2 * j2))])
+                let r011 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (i0 + g1 * (j1 + g2 * j2))])
+                let r111 = std.f32.from_bits(s.grid[12u64 + k + 8u64 * (j0 + g1 * (j1 + g2 * j2))])
+                let u00 = blend(r000, r100, cq[0u64])
+                let u10 = blend(r010, r110, cq[0u64])
+                let u01 = blend(r001, r101, cq[0u64])
+                let u11 = blend(r011, r111, cq[0u64])
+                let v0 = blend(u00, u10, cq[1u64])
+                let v1 = blend(u01, u11, cq[1u64])
+                a[k] = blend(a[k], blend(v0, v1, cq[2u64]), t)
+            }
+        }
+    }
+    FieldQueryReading {
+        tick: s.tick
+        weight: t
+        inside
+        mask: if s.active { s.mask } else { 0u32 }
+        clipped: if s.active { s.clipped } else { 0u32 }
+        lanes: a
+    }
+}

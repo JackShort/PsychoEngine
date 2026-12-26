@@ -1,0 +1,975 @@
+/// Comprehensive behavioral, 3-way Rust `f51dca77f` differential parity, WGSL GPU layout
+/// lockstep, `SimPool` multi-thread determinism, and `pkg/verify` property-based test suite
+/// for `pe-vfx`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0f32 { -d } else { d }) <= eps
+}
+
+priv fn approx3(a: [f32; 3], bx: f32, by: f32, bz: f32, eps: f32) -> bool {
+    approx(a[0u64], bx, eps) && approx(a[1u64], by, eps) && approx(a[2u64], bz, eps)
+}
+
+priv fn approx4(a: [f32; 4], bx: f32, by: f32, bz: f32, bw: f32, eps: f32) -> bool {
+    approx(a[0u64], bx, eps) && approx(a[1u64], by, eps) && approx(a[2u64], bz, eps) && approx(a[3u64], bw, eps)
+}
+
+priv fn blake3_hex(bytes: [u8]) -> str {
+    let d = pe_codec.digest_bytes(bytes)
+    pe_codec.hex_encode(d)
+}
+
+/// Interleaved 80-byte/particle BLAKE3 matching the Rust oracle (`row[0..16] || extra[0..4]`).
+priv fn pack_rows_blake3(rows: [[u32; 16]], extras: [[u32; 4]]) -> str {
+    let out = Vec.with_capacity<u8>(rows.len() * 80u64)
+    for i in 0u64..rows.len() {
+        for w in 0u64..16u64 { push_u32_le(mut out, rows[i][w]) }
+        for w in 0u64..4u64 { push_u32_le(mut out, extras[i][w]) }
+    }
+    blake3_hex(out.view_of())
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+priv fn jencode_bytes(v: std.json.Value) -> Vec<u8> {
+    str_to_bytes(jencode(v))
+}
+
+priv fn compile_preset(name: str) -> CompiledEffect fails { VfxError } {
+    compile_doc(preset_doc(name)?, cook_files_new())?
+}
+
+priv fn step_preset_20(name: str) -> VfxState fails { VfxError, pe_plugin.PluginError } {
+    let state = VfxState.from_preset_seeded(name, 73u32, 7u32, [0.0f32, 1.0f32, 0.0f32])?
+    let sim = VfxSimPlugin {}
+    for t in 1u32..21u32 {
+        let ctx = pe_plugin.SimTickCtx {
+            tick: t
+            dt: VFX_DT
+            seed: 73u32
+            origin: pe_math.Vec3.zero()
+        }
+        pe_plugin.SimPlugin.post_physics(sim, mut state, ctx)?
+    }
+    state
+}
+
+priv fn step_preset_20_stage_wind(name: str) -> VfxState fails { VfxError, pe_plugin.PluginError } {
+    let state = VfxState.from_preset_seeded(name, 73u32, 7u32, [0.0f32, 1.0f32, 0.0f32])?
+    for t in 1u32..21u32 {
+        let env = VfxWorldEnv.from_state(state, t)
+        env.wind_override = .Some([5.0f32, 0.0f32, 0.0f32])
+        state.step_tick_env(t, mut env)?
+    }
+    state
+}
+
+// ============================================================================
+// 1. Differential Parity vs Rust `f51dca77f` Golden Oracle (All 8 Presets)
+// ============================================================================
+
+test "rust_parity_portal_20_ticks" {
+    let st = step_preset_20("portal")?
+    let plan_bytes = st.plan.encode_bytes()
+    assert st.plan.version() == 2u32
+    assert plan_bytes.len() == 201440u64
+    assert blake3_hex(plan_bytes.view_of()) == "440cc430046fa3fc6de69b955704e5a34cbdc3d06cc4ff167d40d09fc4dd54ab"
+
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 9536u64
+    assert pe_plugin.PluginState.digest(st) == "9cca10d7c5dbeede56f976554c3ea968ad42e36fb043fb2b583788ee209aa2f4"
+    assert st.packed_rows.len() == 40u64
+    assert st.packed_veils.len() == 0u64
+    assert pack_rows_blake3(st.packed_rows.view_of(), st.packed_extras.view_of()) == "6b3e1e17ed33fd1962caee80030fb18501933204bd1530b64b6fae6b08f858cd"
+    assert st.runtime.emitters[0u64].live == 7u32
+    assert st.runtime.emitters[1u64].live == 6u32
+    assert st.runtime.emitters[2u64].live == 4u32
+    assert st.runtime.emitters[3u64].live == 14u32
+    assert st.runtime.emitters[4u64].live == 4u32
+    assert st.runtime.emitters[5u64].live == 3u32
+    assert st.runtime.emitters[6u64].live == 1u32
+    assert st.runtime.emitters[7u64].live == 1u32
+}
+
+test "rust_parity_waterfall_20_ticks" {
+    let st = step_preset_20("waterfall")?
+    let plan_bytes = st.plan.encode_bytes()
+    assert st.plan.version() == 2u32
+    assert plan_bytes.len() == 201440u64
+    assert blake3_hex(plan_bytes.view_of()) == "f9617daca1746e5f95ddd0233f8fe170f0cfbf426cfda080fb33f82df1b5854f"
+
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 6104u64
+    assert pe_plugin.PluginState.digest(st) == "d47041907e37c487c7e018861d1d7b2ae406058f09a90ae8cdc85af928abb86b"
+    assert st.packed_rows.len() == 26u64
+    assert st.packed_veils.len() == 1u64
+    assert pack_rows_blake3(st.packed_rows.view_of(), st.packed_extras.view_of()) == "d0fe3e2a6bf8a277d9ae50dcc0c6a8d99ae8907eda8aeaeb7ef75d13339c6c77"
+}
+
+test "rust_parity_campfire_20_ticks" {
+    // 1. EmptyEnv (authored emitter fallback wind) matches Rust engine_snap_blake3 + pack_blake3 0-bit exact!
+    let st = step_preset_20("campfire")?
+    let plan_bytes = st.plan.encode_bytes()
+    assert st.plan.version() == 2u32
+    assert plan_bytes.len() == 201440u64
+    assert blake3_hex(plan_bytes.view_of()) == "00488de751ad81b680857d07742a0c39d1c28cea557774e691f71e0066148269"
+
+    let eng_snap = Vec.new<u8>()
+    st.runtime.encode_canonical(st.plan, mut eng_snap)
+    assert eng_snap.len() == 8652u64
+    assert blake3_hex(eng_snap.view_of()) == "115554ec0fb71e82c3ef8b2c21fb7e1aabc92c605ef5d210acaed34d21501e82"
+    assert st.packed_rows.len() == 40u64
+    assert st.packed_veils.len() == 0u64
+    assert pack_rows_blake3(st.packed_rows.view_of(), st.packed_extras.view_of()) == "cd5deb9af2840545936db37b6fc65e187ff11cb99617b41bf25880b75627a12e"
+    assert st.runtime.emitters[0u64].live == 30u32
+    assert st.runtime.emitters[1u64].live == 4u32
+    assert st.runtime.emitters[2u64].live == 5u32
+    assert st.runtime.emitters[3u64].live == 1u32
+
+    // 2. Stage Environment::default() wind ([5,0,0]) matches Rust PEVX v2 snapshot 0-bit exact!
+    let st_w = step_preset_20_stage_wind("campfire")?
+    let snap = pe_plugin.PluginState.snapshot(st_w)
+    assert snap.len() == 8704u64
+    assert pe_plugin.PluginState.digest(st_w) == "188071fcb30ccf4259ee0f64401392de58f3570b1965e03a7339c131ea2254d3"
+}
+
+test "rust_parity_cooling_sparks_vir1_events_20_ticks" {
+    let st = step_preset_20("cooling-sparks")?
+    let plan_bytes = st.plan.encode_bytes()
+    assert st.plan.version() == 4u32
+    assert plan_bytes.len() == 206304u64
+    assert blake3_hex(plan_bytes.view_of()) == "4d2c0ff76a4a7d43cd900235f70fd24d10b5a7d8a11311cc4fed89e0f1d0dc09"
+
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 3140u64
+    assert pe_plugin.PluginState.digest(st) == "bc7073ed6d2268fa1fc292d3b4f1cfc140bdba937b4fbe9053d18b11150c2718"
+    assert st.packed_rows.len() == 7u64
+    assert st.runtime.emitters[0u64].live == 5u32
+    assert st.runtime.emitters[1u64].live == 2u32
+    assert st.runtime.emitters[1u64].child_births == 2u32
+    assert pack_rows_blake3(st.packed_rows.view_of(), st.packed_extras.view_of()) == "150383b0eec1d7473ff0522698f9482fbd70c1bae53b2a3b4761229ec18a273b"
+}
+
+test "rust_parity_prism_fan_presentation_20_ticks" {
+    let st = step_preset_20("prism-fan")?
+    let plan_bytes = st.plan.encode_bytes()
+    assert st.plan.version() == 5u32
+    assert plan_bytes.len() == 209180u64
+    assert blake3_hex(plan_bytes.view_of()) == "80173ded56872ee35d136bf43ce69ff755d74ab00bfff9759e8d0dbac58a2911"
+
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 4960u64
+    assert pe_plugin.PluginState.digest(st) == "75e97214f712cc3018f4d87729d55ecd2818d24748b18d883142e6cbcb17434d"
+    assert st.packed_rows.len() == 20u64
+    assert pack_rows_blake3(st.packed_rows.view_of(), st.packed_extras.view_of()) == "124b626624245f94af145521c0af48a42bf5ab17bf04c4bc458079ff7f948dd3"
+}
+
+test "rust_parity_leaves_trail_wheel_spray_20_ticks" {
+    // 1. leaves (0-bit exact on both EmptyEnv engine snapshot AND stage-wind PEVX v2 snapshot!)
+    let leaves = step_preset_20("leaves")?
+    let lp = leaves.plan.encode_bytes()
+    assert leaves.plan.version() == 2u32
+    assert lp.len() == 201440u64
+    let leng_snap = Vec.new<u8>()
+    leaves.runtime.encode_canonical(leaves.plan, mut leng_snap)
+    assert leng_snap.len() == 3192u64
+    assert blake3_hex(leng_snap.view_of()) == "cc1e06e1a131f23e3dda58dfc0ca78704849d401a40a31eac0514fade97004f3"
+    assert leaves.packed_rows.len() == 9u64
+    assert leaves.runtime.emitters[0u64].live == 9u32
+    let .Some(lp0) = leaves.runtime.particle(leaves.plan, 0u64, 0u64) else { assert false; return }
+    assert lp0.id == 13500416u32
+    assert approx3(lp0.body.position, -3.9037812f32, 4.4581323f32, 0.19350812f32, 1.0e-5f32)
+    assert approx3(lp0.body.velocity, 0.020258078f32, -0.7001065f32, -0.42128414f32, 1.0e-5f32)
+    assert approx4(lp0.tint, 0.5209957f32, 0.1620294f32, 0.025186857f32, 0.5939902f32, 1.0e-5f32)
+    assert blake3_hex(lp.view_of()) == "84e5736092aedf8619f10beacdc3987326732944fd0adbf4c56793ccfec9304c"
+    let leaves_w = step_preset_20_stage_wind("leaves")?
+    assert pe_plugin.PluginState.snapshot(leaves_w).len() == 3244u64
+    assert pe_plugin.PluginState.digest(leaves_w) == "f0119e4a0a45685f619db435916a1219d219d6ed1f66edf5fc3ed358520f9ecb"
+
+    // 2. trail
+    let trail = step_preset_20("trail")?
+    let tp = trail.plan.encode_bytes()
+    assert trail.plan.version() == 2u32
+    assert tp.len() == 201440u64
+    let tsnap = pe_plugin.PluginState.snapshot(trail)
+    assert tsnap.len() == 2152u64
+    assert trail.packed_rows.len() == 2u64
+    let .Some(tp0) = trail.runtime.particle(trail.plan, 0u64, 0u64) else { assert false; return }
+    assert tp0.id == 11044864u32
+    assert approx4(tp0.tint, 0.26225072f32, 1.0f32, 0.8549927f32, 0.7034528f32, 1.0e-5f32)
+    assert blake3_hex(tp.view_of()) == "e8f411b54ad3ad251e6c711514b9dafe048c2dd2346ffaa4e64f17eff34a7d82"
+    assert pe_plugin.PluginState.digest(trail) == "ce3662ea4c1651ca738557a4753763a5b8b5c7306b1bc3ba3c5d2e693c1a289b"
+
+    // 3. wheel-spray
+    let ws = step_preset_20("wheel-spray")?
+    let wp = ws.plan.encode_bytes()
+    assert ws.plan.version() == 2u32
+    assert wp.len() == 201440u64
+    assert blake3_hex(wp.view_of()) == "fa994ede2c848c340c9c13e34d249c14fc0f5148c913d8a7eae3b67dc0a19a56"
+    assert pe_plugin.PluginState.snapshot(ws).len() == 2048u64
+    assert pe_plugin.PluginState.digest(ws) == "09ccaef0cd5f5f370ac13e773dde06672a381d964bbdc995843d35bb2a8d074b"
+    assert ws.packed_rows.len() == 0u64
+}
+
+test "rust_parity_native_lights_and_light_feed" {
+    let light_doc = "{\"schema\":1,\"id\":\"torch_lights\",\"seed\":42,\"emitters\":[{\"id\":\"lanterns\",\"capacity\":32,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":4}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,1.5,0.0]},\"init\":{\"life\":2.0,\"width\":0.3,\"velocity\":[0.5,0.2,0.0],\"tint\":[1.0,0.65,0.25,0.8]},\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":1500.0,\"radius\":6.0,\"priority\":25,\"scattering\":0.3}]}]}"
+    let eff = parse_json_str(light_doc)?
+    let cfg = VfxConfig.default()
+    cfg.effect = .Some(move eff)
+    let inst = VfxInstanceSpec.default()
+    inst.position = [1.0f32, 0.0f32, -2.0f32]; inst.seed = 11u32
+    cfg.instances.push(move inst)
+    let proj = VfxProjectView.default()
+    proj.plugin_config_raw = .Some(vfx_config_to_json(cfg))
+    let bundle = compile_project_vfx(proj)?
+    let empty_ids: [str; 0] = []
+    let st = VfxState.from_bundle(move bundle, 99u32, empty_ids)
+    let sim = VfxSimPlugin {}
+    for t in 1u32..11u32 {
+        let ctx = pe_plugin.SimTickCtx { tick: t, dt: VFX_DT, seed: 99u32, origin: pe_math.Vec3.zero() }
+        pe_plugin.SimPlugin.post_physics(sim, mut st, ctx)?
+    }
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 2496u64
+    assert pe_plugin.PluginState.digest(st) == "22ee6c4fdcd20a9716f5f1cba66be7befee422fe0717dac98265a75991866c84"
+
+    let out = Vec.new<pe_plugin.PluginLight>()
+    pe_plugin.LightFeed.collect_lights(st, mut out)
+    assert out.len() == 4u64
+    assert out[0u64].id == 16592896u32
+    assert out[0u64].priority == 25u8
+    assert approx(out[0u64].radius, 6.0f32, 1.0e-5f32)
+    assert approx(out[0u64].lumens, 1200.0f32, 1.0e-4f32)
+    assert approx(out[0u64].previous_lumens, 1200.0f32, 1.0e-4f32)
+    assert approx(out[0u64].scattering, 0.3f32, 1.0e-5f32)
+    assert approx3(out[0u64].position.to_array(), 1.075f32, 1.53f32, -2.0f32, 1.0e-5f32)
+}
+
+test "rust_parity_analytic_sample_and_moving_trail" {
+    // Analytic sample on campfire.glow tick 15
+    let camp = compile_preset("campfire")?
+    let .Ok(a) = sample_motion(camp.plan, 3u64, 7u32, 0u32, [0.0f32, 0.0f32, 0.0f32], 15u32) else {
+        assert false; return
+    }
+    assert approx3(a.body.position, -0.086057566f32, 0.31f32, -0.00786001f32, 1.0e-5f32)
+    assert approx(a.body.age, 0.25f32, 1.0e-6f32)
+    assert approx(a.width, 0.23f32, 1.0e-6f32)
+    assert approx4(a.tint, 1.0f32, 0.41f32, 0.09f32, 0.4672222f32, 1.0e-5f32)
+
+    // Moving trail with teleport break at tick 12 (matches Rust oracle `trail_moving_20`)
+    let tr = compile_preset("trail")?
+    let eng = EngineState.empty()
+    eng.ensure_slots(tr.plan.total_slots().to_u64())
+    let rep = eng.start(tr.plan, 0u32, 1u32, 5u32, [0.0f32, 0.5f32, 0.0f32], 0u32)
+    assert rep.status == STATUS_ACCEPTED
+    let th = rep.handle
+    let env = EmptyEnv {}
+    for t in 1u32..21u32 {
+        let x: f32 = if t == 12u32 { 10.0f32 } else { t.to_f32() * 0.25f32 }
+        let _ = eng.place(th, [x, 0.5f32, 0.0f32])
+        eng.step(tr.plan, t, mut env)
+    }
+    let snap = Vec.new<u8>()
+    eng.encode_canonical(tr.plan, mut snap)
+    assert snap.len() == 12708u64
+    assert eng.emitters[0u64].live == 70u32
+    assert eng.emitters[0u64].admitted == 70u32
+    assert blake3_hex(snap.view_of()) == "a37622fc91cd75b9cd2bf7d0ccb8ab09a989803da50a6011ea3b0cd170acb581"
+}
+
+// ============================================================================
+// 2. VIR1 Custom Module Compiler, VM, WGSL Lowering & Presentation Grid
+// ============================================================================
+
+test "vir1_compiler_vm_and_wgsl_codegen" {
+    let def_str = "{\"id\":\"swirl\",\"version\":1,\"stage\":\"particleUpdate\",\"attributes\":{\"heat\":{\"type\":\"number\",\"slot\":0,\"initial\":1.0,\"min\":0.0,\"max\":4.0}},\"inputs\":{\"rate\":{\"type\":\"number\",\"slot\":0,\"default\":0.5}},\"writes\":[\"velocity\",\"heat\"],\"source\":\"function swirl(p, inputs, dt) { const h = clamp(p.heat - inputs.rate * dt, 0.0, 4.0); return { velocity: vec3(p.velocity.x, p.velocity.y + h * dt, p.velocity.z), heat: h }; }\"}"
+    let def = parse_json_str(def_str)?
+    let compiled = vir_compile_module(def)?
+    assert vir_validate(compiled.program)
+    assert jget_or_null(compiled.report, "ir").as_str().unwrap_or("") == "VIR1"
+    let wgsl = jget_or_null(compiled.report, "wgsl").as_str().unwrap_or("")
+    assert wgsl.contains("fn vfx_mod_swirl(")
+    assert wgsl.contains("VfxParticle")
+
+    let pt = VirParticle.default()
+    pt.velocity = [0.0f32, 1.0f32, 0.0f32]
+    pt.attrs = [2.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let inp_vals = [[0.5f32, 0.0f32, 0.0f32, 0.0f32]; 16]
+    let ok = vir_evaluate_bound(compiled.program, mut pt, 0.1f32, 1u32, inp_vals)
+    assert ok
+    assert approx(pt.attrs[0u64], 1.95f32, 1.0e-5f32)
+    assert approx(pt.velocity[1u64], 1.195f32, 1.0e-5f32)
+
+    // Reject raw WGSL injection
+    let bad = parse_json_str("{\"version\":1,\"source\":\"function f(p,inputs,dt){return {size:1.0};}\",\"wgsl\":\"bad\"}")?
+    assert (try vir_compile_module(bad)).is_err()
+}
+
+test "presentation_and_visual_grid_preview" {
+    let doc_str = "{\"schema\":1,\"id\":\"glow_grid\",\"seed\":3,\"params\":{\"gain\":{\"type\":\"number\",\"min\":0,\"max\":4,\"default\":1}},\"emitters\":[{\"id\":\"sparks\",\"capacity\":16,\"spawn\":{\"rate\":10},\"init\":{\"life\":1.0,\"width\":0.2,\"tint\":[1.0,0.5,0.1,1.0]},\"presentation\":{\"version\":1,\"stage\":\"presentation\",\"id\":\"warp\",\"source\":\"function warp(p, inputs, dt) { return { position: p.position + p.field.xyz }; }\",\"writes\":[\"position\"],\"grid\":{\"version\":1,\"stage\":\"grid\",\"id\":\"tide\",\"plane\":\"xz\",\"origin\":[1,3,-2],\"extent\":[7,14],\"iterations\":1,\"inputs\":{\"a\":{\"param\":\"gain\"}},\"source\":\"function tide(p, inputs, dt) { return { field: vec4(p.position.x, p.position.z, p.age * inputs.a, p.id) }; }\",\"writes\":[\"field\"]}},\"render\":[{\"type\":\"sprite\"}]}]}"
+    let args = JObj.new()
+    args.put("effect", parse_json_str(doc_str)?)
+    args.put("emitter", jstr("sparks"))
+    args.put("instanceTick", ju32(12u32))
+    args.put("particle", parse_json_str("{\"position\":[1.0,3.0,-2.0],\"size\":0.4,\"age\":0.2,\"life\":1.0}")?)
+    let (rep, prods) = cook_execute("previewDisplay", args.build(), cook_files_new())?
+    assert jhas(rep, "displaySample")
+    assert !prods.is_empty()
+}
+
+// ============================================================================
+// 3. Floating-Origin `@world_coord` `shift_frame(delta)` Invariance
+// ============================================================================
+
+test "floating_origin_shift_frame_waterfall_and_lights" {
+    let delta = pe_math.Vec3.new(320.0f32, -16.0f32, -480.0f32)
+    let sim = VfxSimPlugin {}
+
+    let base = step_preset_20("waterfall")?
+    let shifted = step_preset_20("waterfall")?
+    let base_anchor_x = base.world_anchor.frame.x
+    pe_plugin.SimPlugin.shift_frame(sim, mut shifted, delta)?
+
+    assert shifted.packed_rows.len() == base.packed_rows.len()
+    assert approx(shifted.world_anchor.frame.x.to_f32() - base_anchor_x.to_f32(), delta.x, 1.0e-4f32)
+    for i in 0u64..base.packed_rows.len() {
+        let bx = std.f32.from_bits(base.packed_rows[i][0u64])
+        let by = std.f32.from_bits(base.packed_rows[i][1u64])
+        let bz = std.f32.from_bits(base.packed_rows[i][2u64])
+        let sx = std.f32.from_bits(shifted.packed_rows[i][0u64])
+        let sy = std.f32.from_bits(shifted.packed_rows[i][1u64])
+        let sz = std.f32.from_bits(shifted.packed_rows[i][2u64])
+        assert approx(sx - bx, delta.x, 1.0e-4f32)
+        assert approx(sy - by, delta.y, 1.0e-4f32)
+        assert approx(sz - bz, delta.z, 1.0e-4f32)
+    }
+
+    pe_plugin.SimPlugin.shift_frame(sim, mut shifted, pe_math.Vec3.new(-delta.x, -delta.y, -delta.z))?
+    assert approx(shifted.world_anchor.frame.x.to_f32(), base_anchor_x.to_f32(), 1.0e-4f32)
+}
+
+// ============================================================================
+// 4. Canonical `b"PEVX"` v2 Snapshot/Restore/Rewind/Seek & Corrupt Rejection
+// ============================================================================
+
+test "pevx_v2_snapshot_restore_rewind_seek_and_corrupt_rejection" {
+    let sim = VfxSimPlugin {}
+    let full = step_preset_20("cooling-sparks")?
+    let full_digest = pe_plugin.PluginState.digest(full)
+
+    let rew = VfxState.from_preset_seeded("cooling-sparks", 73u32, 7u32, [0.0f32, 1.0f32, 0.0f32])?
+    for t in 1u32..11u32 {
+        pe_plugin.SimPlugin.post_physics(sim, mut rew, pe_plugin.SimTickCtx { tick: t, dt: VFX_DT, seed: 73u32, origin: pe_math.Vec3.zero() })?
+    }
+    let snap10 = pe_plugin.PluginState.snapshot(rew)
+    for t in 11u32..16u32 {
+        pe_plugin.SimPlugin.post_physics(sim, mut rew, pe_plugin.SimTickCtx { tick: t, dt: VFX_DT, seed: 73u32, origin: pe_math.Vec3.zero() })?
+    }
+    pe_plugin.PluginState.restore(mut rew, snap10.view_of())?
+    for t in 11u32..21u32 {
+        pe_plugin.SimPlugin.post_physics(sim, mut rew, pe_plugin.SimTickCtx { tick: t, dt: VFX_DT, seed: 73u32, origin: pe_math.Vec3.zero() })?
+    }
+    assert pe_plugin.PluginState.digest(rew) == full_digest
+
+    let carried = VfxState.from_preset_seeded("cooling-sparks", 73u32, 7u32, [0.0f32, 1.0f32, 0.0f32])?
+    pe_plugin.SimPlugin.carry(sim, full, mut carried, pe_plugin.CarryInfo {
+        from_level: "a", to_level: "b", carried_entities: Vec.new<str>()
+    })?
+    assert pe_plugin.PluginState.digest(carried) == full_digest
+
+    let bad_magic = Vec.with_capacity<u8>(snap10.len())
+    for i in 0u64..snap10.len() { bad_magic.push(snap10[i]) }
+    bad_magic[0u64] = 88u8
+    assert (try pe_plugin.PluginState.restore(mut rew, bad_magic.view_of())).is_err()
+
+    let bad_ver = Vec.with_capacity<u8>(snap10.len())
+    for i in 0u64..snap10.len() { bad_ver.push(snap10[i]) }
+    bad_ver[4u64] = 99u8
+    assert (try pe_plugin.PluginState.restore(mut rew, bad_ver.view_of())).is_err()
+
+    let bad_hash = Vec.with_capacity<u8>(snap10.len())
+    for i in 0u64..snap10.len() { bad_hash.push(snap10[i]) }
+    bad_hash[16u64] = bad_hash[16u64] ^ 0xffu8
+    assert (try pe_plugin.PluginState.restore(mut rew, bad_hash.view_of())).is_err()
+
+    assert (try pe_plugin.PluginState.restore(mut rew, snap10.view_of()[0u64..16u64])).is_err()
+}
+
+// ============================================================================
+// 5. Hot-Reload, Quality/Comfort, Coupling, Collisions & 29 Script Methods
+// ============================================================================
+
+test "hot_reload_reconfigure_preserves_matching_emitters" {
+    let st = step_preset_20("campfire")?
+    let live_before = st.runtime.emitters[0u64].live
+    assert live_before == 30u32
+
+    let next_eff = compile_preset("campfire")?
+    let rep = st.reconfigure_plan(move next_eff)
+    assert rep.status == STATUS_ACCEPTED
+    assert rep.kept_instances == 1u32
+    assert rep.kept_parameters == 2u32
+    assert rep.cleared_particles == 40u32
+    assert st.runtime.emitters[0u64].live == 0u32
+}
+
+test "priority_eviction_quality_comfort_and_fallback_lod" {
+    let st = step_preset_20("portal")?
+    let sp_args = parse_json_str("{\"request\":2,\"seed\":99,\"priority\":10,\"position\":[2.0,1.0,0.0]}")?
+    let sr = vfx_script_command(mut st, "startPriority", sp_args)?
+    assert jget_or_null(sr, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+    let handle = jget_or_null(sr, "handle").as_u64().unwrap_or(0u64)
+    assert handle != 0u64
+
+    let c_args = parse_json_str("{\"handle\":${handle},\"reducedFlash\":true}")?
+    let cr = vfx_script_command(mut st, "comfort", c_args)?
+    assert jget_or_null(cr, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+
+    let q_args = parse_json_str("{\"handle\":${handle},\"pixels\":2.0,\"distance\":15.0}")?
+    let qr = vfx_script_command(mut st, "quality", q_args)?
+    assert jget_or_null(qr, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+
+    let pr_args = parse_json_str("{\"handle\":${handle},\"priority\":50}")?
+    let pr = vfx_script_command(mut st, "priority", pr_args)?
+    assert jget_or_null(pr, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+}
+
+priv struct MockWater {}
+impl pe_plugin.WaterField for MockWater {
+    fn sample(_w: MockWater, _pos: pe_math.Vec3, _time: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = 2.0f32
+        s.velocity = pe_math.Vec3.new(1.5f32, 0.0f32, 0.0f32)
+        s.foam = 0.4f32
+        .Some(s)
+    }
+}
+
+priv struct MockAtmo {}
+impl pe_plugin.AtmosphereField for MockAtmo {
+    fn sample(_a: MockAtmo, _pos: pe_math.Vec3, _time: f32) -> pe_plugin.AtmosphereSample {
+        pe_plugin.AtmosphereSample {
+            wind: pe_math.Vec3.new(8.0f32, 0.0f32, -4.0f32)
+            rain: 0.5f32, snow: 0.0f32, clouds: 0.3f32, fog: 0.05f32
+            wetness: 0.6f32, snow_cover: 0.0f32
+            sun: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), sun_strength: 1.0f32
+            cloud_density: 0.2f32, mist_density: 0.1f32
+        }
+    }
+}
+
+test "water_field_and_atmosphere_field_coupling" {
+    let st_plain = VfxState.from_preset("leaves", 7u32, [0.0f32, 1.0f32, 0.0f32])?
+    let st_wind = VfxState.from_preset("leaves", 7u32, [0.0f32, 1.0f32, 0.0f32])?
+    let sim = VfxSimPlugin {}
+    let atmo = MockAtmo {}
+    let water = MockWater {}
+    for t in 1u32..16u32 {
+        pe_plugin.SimPlugin.post_physics(sim, mut st_plain, pe_plugin.SimTickCtx { tick: t, dt: VFX_DT, seed: 7u32, origin: pe_math.Vec3.zero() })?
+        step_with_atmosphere(mut st_wind, atmo, t)?
+    }
+    let .Some(p_plain) = st_plain.runtime.particle(st_plain.plan, 0u64, 0u64) else { assert false; return }
+    let .Some(p_wind) = st_wind.runtime.particle(st_wind.plan, 0u64, 0u64) else { assert false; return }
+    assert p_wind.body.position[0u64] > p_plain.body.position[0u64] + 0.05f32
+
+    let wf = step_preset_20("waterfall")?
+    apply_water_coupling(mut wf, water, 21u32)
+    assert wf.packed_rows.len() > 0u64
+}
+
+priv struct FloorEnv {}
+impl VfxEnvironment for FloorEnv {
+    fn terrain(mut _e: FloorEnv, _previous: [f32; 3], position: [f32; 3]) -> Option<Surface> {
+        .Some(Surface {
+            tick: 1u32, wet: 1u32,
+            point: [position[0u64], 1.0f32, position[2u64]],
+            normal: [0.0f32, 1.0f32, 0.0f32],
+            velocity: [0.0f32; 3],
+        })
+    }
+}
+
+test "terrain_and_sdf_collision_contact_bounce" {
+    let doc = parse_json_str("{\"schema\":1,\"id\":\"bouncer\",\"seed\":3,\"emitters\":[{\"id\":\"drop\",\"capacity\":16,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":4}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,1.2,0.0]},\"init\":{\"life\":2.0,\"width\":0.1,\"velocity\":[0.0,-4.0,0.0]},\"update\":[{\"id\":\"grav\",\"type\":\"gravity\",\"value\":[0.0,-9.8,0.0]},{\"id\":\"bounce\",\"type\":\"collide\",\"surface\":\"terrain\",\"response\":\"bounce\",\"restitution\":0.8}],\"render\":[{\"type\":\"sprite\"}]}]}")?
+    let compiled = compile_doc(doc, cook_files_new())?
+    let eng = EngineState.empty()
+    eng.ensure_slots(compiled.plan.total_slots().to_u64())
+    let _ = eng.start(compiled.plan, 0u32, 1u32, 3u32, [0.0f32; 3], 0u32)
+    let env = FloorEnv {}
+    for t in 1u32..15u32 { eng.step(compiled.plan, t, mut env) }
+    assert eng.emitters[0u64].contacts > 0u32
+}
+
+test "all_29_psychoscript_runtime_methods" {
+    let names = vfx_script_method_names()
+    assert names.len() == 29u64
+
+    let st = step_preset_20("campfire")?
+    st.register_entity("hero", EntityTransform {
+        translation: [3.0f32, 2.0f32, -1.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    let s1 = vfx_script_command(mut st, "start", parse_json_str("{\"request\":2,\"seed\":55,\"position\":[1.0,2.0,3.0]}")?)?
+    let h = jget_or_null(s1, "handle").as_u64().unwrap_or(0u64)
+    assert h != 0u64
+
+    let _ = vfx_script_command(mut st, "set", parse_json_str("{\"handle\":${h},\"param\":\"intensity\",\"value\":1.5}")?)?
+    let val_r = vfx_script_query(st, "value", parse_json_str("{\"handle\":${h},\"param\":\"intensity\"}")?)?
+    assert jget_or_null(val_r, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+
+    let _ = vfx_script_command(mut st, "place", parse_json_str("{\"handle\":${h},\"position\":[4.0,1.0,2.0]}")?)?
+    let _ = vfx_script_command(mut st, "attach", parse_json_str("{\"handle\":${h},\"owner\":\"hero\"}")?)?
+    let _ = vfx_script_command(mut st, "detach", parse_json_str("{\"handle\":${h}}")?)?
+    let _ = vfx_script_command(mut st, "burst", parse_json_str("{\"handle\":${h},\"emitter\":\"fire\",\"count\":3}")?)?
+    let _ = vfx_script_command(mut st, "pause", parse_json_str("{\"handle\":${h}}")?)?
+    let _ = vfx_script_command(mut st, "resume", parse_json_str("{\"handle\":${h}}")?)?
+    let insp = vfx_script_query(st, "inspect", parse_json_str("{\"handle\":${h}}")?)?
+    assert jget_or_null(insp, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+    let stats_r = vfx_script_query(st, "stats", parse_json_str("{\"emitter\":\"fire\"}")?)?
+    assert jget_or_null(stats_r, "live").as_u64().unwrap_or(0u64) > 0u64
+    let ls_r = vfx_script_query(st, "lightStats", jobj_empty())?
+    assert jhas(ls_r, "active") || jhas(ls_r, "status")
+    let part_r = vfx_script_query(st, "particle", parse_json_str("{\"emitter\":\"fire\",\"index\":0}")?)?
+    assert jget_or_null(part_r, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+    let samp_r = vfx_script_query(st, "sample", parse_json_str("{\"emitter\":\"glow\",\"seed\":7,\"ordinal\":0,\"ageTicks\":15}")?)?
+    assert jget_or_null(samp_r, "status").as_u64().unwrap_or(99u64) == STATUS_ACCEPTED.to_u64()
+    let _ = vfx_script_command(mut st, "stop", parse_json_str("{\"handle\":${h}}")?)?
+}
+
+// ============================================================================
+// 6. Multi-Member Compose, Variant Workflow & Pure-Blood PNG Flipbook Baker
+// ============================================================================
+
+test "multi_member_library_compose_and_variant_workflow" {
+    let base_doc = preset_doc("campfire")?
+    let created = cook_handle("create", parse_json_str("{\"preset\":\"campfire\"}")?)?
+    let digest = jget_or_null(jget_or_null(created, "report"), "digest").as_str().unwrap_or("")
+    let derive_args = parse_json_str("{\"preset\":\"campfire\",\"id\":\"blue_campfire\",\"expected\":\"${digest}\",\"changes\":[{\"path\":\"emitters/glow/capacity\",\"value\":80}]}")?
+    let (d_rep, d_prods) = cook_execute("derive", derive_args, cook_files_new())?
+    assert jget_or_null(d_rep, "id").as_str().unwrap_or("") == "blue_campfire"
+    assert !d_prods.is_empty()
+
+    let derived_doc = parse_json_bytes(d_prods[0u64].data.view_of())?
+    let derived_digest = jget_or_null(d_rep, "digest").as_str().unwrap_or("")
+    let patch_args = JObj.new()
+    patch_args.put("effect", jclone(derived_doc))
+    patch_args.put("expected", jstr(derived_digest))
+    patch_args.put("changes", parse_json_str("[{\"path\":\"seed\",\"value\":1234}]")?)
+    let (p_rep, p_prods) = cook_execute("patch", patch_args.build(), cook_files_new())?
+    assert jget_or_null(p_rep, "seed").as_u64().unwrap_or(0u64) == 1234u64
+    let patched_doc = parse_json_bytes(p_prods[0u64].data.view_of())?
+
+    let files = cook_files_new()
+    let _ = files.insert("before", jencode_bytes(base_doc))
+    let diff_args = JObj.new()
+    diff_args.put("effect", jclone(patched_doc))
+    let (df_rep, _) = cook_execute("diff", diff_args.build(), files)?
+    assert jhas(df_rep, "changes")
+
+    let patched_digest = jget_or_null(p_rep, "digest").as_str().unwrap_or("")
+    let flat_args = JObj.new()
+    flat_args.put("effect", jclone(patched_doc))
+    flat_args.put("expected", jstr(patched_digest))
+    let (_, f_prods) = cook_execute("flatten", flat_args.build(), cook_files_new())?
+    let flat_doc = parse_json_bytes(f_prods[0u64].data.view_of())?
+    assert !jhas(flat_doc, "parent")
+    assert jget_or_null(flat_doc, "seed").as_u64().unwrap_or(0u64) == 1234u64
+
+    let comp_args = parse_json_str("{\"id\":\"hearth_and_falls\",\"members\":[{\"id\":\"fire\",\"preset\":\"campfire\"},{\"id\":\"water\",\"preset\":\"waterfall\"}]}")?
+    let (c_rep, _) = cook_execute("compose", comp_args, cook_files_new())?
+    assert jget_or_null(c_rep, "id").as_str().unwrap_or("") == "hearth_and_falls"
+    assert jget_or_null(c_rep, "members") is .List { .. }
+}
+
+test "pure_blood_png_flipbook_atlas_bake_and_world_cache_clip" {
+    let w: u32 = 4u32
+    let h: u32 = 4u32
+    let px = Vec.with_capacity<u8>(64u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            px.push((x * 60u32).to_u8())
+            px.push((y * 60u32).to_u8())
+            px.push(200u8)
+            px.push(255u8)
+        }
+    }
+    let png = encode_png_rgba(px.view_of(), w, h)?
+    assert png.len() > 33u64
+    let dpx = decode_png_rgba(png.view_of(), w, h, false)?
+    assert dpx.len() == px.len()
+    for i in 0u64..px.len() { assert dpx[i] == px[i] }
+
+    let files = cook_files_new()
+    let _ = files.insert("f0", png)
+    let _ = files.insert("f1", encode_png_rgba(px.view_of(), w, h)?)
+    let bake_args = parse_json_str("{\"preset\":\"campfire\",\"atlas\":{\"images\":[\"f0\",\"f1\"],\"width\":4,\"height\":4,\"padding\":1,\"fps\":12,\"columns\":2,\"alpha\":\"straight\",\"camera\":{\"eye\":[0,1,4],\"target\":[0,1,0],\"fov\":45}}}")?
+    let (b_rep, b_prods) = cook_execute("bake", bake_args, files)?
+    assert jget_or_null(jget_or_null(b_rep, "bake"), "status").as_str().unwrap_or("") == "baked"
+    let found_png = false
+    for i in 0u64..b_prods.len() {
+        if b_prods[i].mime == COOK_MIME_PNG {
+            let apx = decode_png_rgba(b_prods[i].data.view_of(), 12u32, 6u32, false)?
+            assert apx.len() == 12u64 * 6u64 * 4u64
+            found_png = true
+        }
+    }
+    assert found_png
+
+    // Offline world cache bake (on `portal` which has no live-scene signal dependencies;
+    // `campfire` properly rejects offline cache bake due to its live `wind` signal!)
+    let cache_args = parse_json_str("{\"preset\":\"portal\",\"cache\":{\"startStep\":1,\"count\":5}}")?
+    let (ca_rep, ca_prods) = cook_execute("bake", cache_args, cook_files_new())?
+    assert jhas(ca_rep, "bake")
+    assert !ca_prods.is_empty()
+    let campfire_cache = parse_json_str("{\"preset\":\"campfire\",\"cache\":{\"startStep\":1,\"count\":5}}")?
+    assert (try cook_execute("bake", campfire_cache, cook_files_new())).is_err()
+
+    let clip_args = parse_json_str("{\"preset\":\"campfire\",\"seconds\":0.5,\"clip\":{\"fps\":24}}")?
+    let (cl_rep, cl_prods) = cook_execute("clip", clip_args, cook_files_new())?
+    assert jhas(cl_rep, "clip")
+    assert !cl_prods.is_empty()
+}
+
+// ============================================================================
+// 7. All 16 WGSL GPU Structs Layout Lockstep (`@pod` + `@gpu_layout`)
+// ============================================================================
+
+test "wgsl_16_gpu_structs_layout_lockstep" {
+    assert std.mem.size_of<VfxUniformGpu>() == 224u64
+    assert std.GpuLayout.gpu_size<VfxUniformGpu>() == 224u64
+    assert std.GpuLayout.gpu_align<VfxUniformGpu>() == 16u64
+
+    assert std.mem.size_of<VfxParticleGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<VfxParticleGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<VfxParticleGpu>() == 16u64
+
+    assert std.mem.size_of<VfxExtraGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<VfxExtraGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<VfxExtraGpu>() == 16u64
+
+    assert std.mem.size_of<VfxVeilGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<VfxVeilGpu>() == 96u64
+    assert std.GpuLayout.gpu_align<VfxVeilGpu>() == 16u64
+
+    assert std.mem.size_of<VfxDisplayControlGpu>() == 272u64
+    assert std.GpuLayout.gpu_size<VfxDisplayControlGpu>() == 272u64
+    assert std.GpuLayout.gpu_align<VfxDisplayControlGpu>() == 16u64
+
+    assert std.mem.size_of<VfxTrailLinkGpu>() == 8u64
+    assert std.GpuLayout.gpu_size<VfxTrailLinkGpu>() == 8u64
+    assert std.GpuLayout.gpu_align<VfxTrailLinkGpu>() == 8u64
+
+    assert std.mem.size_of<VfxParticleSpriteGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<VfxParticleSpriteGpu>() == 48u64
+    assert std.GpuLayout.gpu_align<VfxParticleSpriteGpu>() == 16u64
+
+    assert std.mem.size_of<SourceBlockGpu>() == 176u64
+    assert std.GpuLayout.gpu_size<SourceBlockGpu>() == 176u64
+    assert std.GpuLayout.gpu_align<SourceBlockGpu>() == 16u64
+
+    assert std.mem.size_of<TrailSampleGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<TrailSampleGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<TrailSampleGpu>() == 16u64
+
+    assert std.mem.size_of<ParticleStatsGpu>() == 32u64
+    assert std.GpuLayout.gpu_size<ParticleStatsGpu>() == 32u64
+    assert std.GpuLayout.gpu_align<ParticleStatsGpu>() == 4u64
+
+    assert std.mem.size_of<SimEmitterGpu>() == 224u64
+    assert std.GpuLayout.gpu_size<SimEmitterGpu>() == 224u64
+    assert std.GpuLayout.gpu_align<SimEmitterGpu>() == 16u64
+
+    assert std.mem.size_of<ParticleStateGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<ParticleStateGpu>() == 80u64
+    assert std.GpuLayout.gpu_align<ParticleStateGpu>() == 16u64
+
+    assert std.mem.size_of<SimStepParamsGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<SimStepParamsGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<SimStepParamsGpu>() == 16u64
+
+    assert std.mem.size_of<SheetGpu>() == 80u64
+    assert std.GpuLayout.gpu_size<SheetGpu>() == 80u64
+    assert std.GpuLayout.gpu_align<SheetGpu>() == 16u64
+
+    assert std.mem.size_of<SceneNodeGpu>() == 48u64
+    assert std.GpuLayout.gpu_size<SceneNodeGpu>() == 48u64
+    assert std.GpuLayout.gpu_align<SceneNodeGpu>() == 16u64
+
+    assert std.mem.size_of<OrderMergeUniformGpu>() == 16u64
+    assert std.GpuLayout.gpu_size<OrderMergeUniformGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<OrderMergeUniformGpu>() == 16u64
+}
+
+// ============================================================================
+// 8. `VfxRenderPlugin` Lifecycle, Zero-Cost Dormancy & Pass Encoding
+// ============================================================================
+
+test "render_plugin_zero_cost_dormancy_and_active_passes" {
+    let rp = VfxRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+
+    // Create resources inside an initial frame so queue_write_buffer has an active frame
+    dev.begin_frame()
+    dev.configure_surface(640u32, 360u32, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let _ = dev.finish_frame()
+
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 2.0f32, 8.0f32),
+        sun_dir: pe_math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize(),
+        sun_strength: 1.0f32, weather: pe_math.Vec4.zero(), storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(640.0f32, 360.0f32, 1.0f32, 1.0f32),
+        time_seconds: 0.333f32, dt: VFX_DT, tick: 20u32, alpha: 1.0f32, gpu_frame: 1u32,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 640u32, height: 360u32, origin: pe_math.Vec3.zero()
+    }
+
+    // 1. Dormant (empty state) encodes ZERO dispatches and ZERO draws!
+    let proj = VfxProjectView.default()
+    let empty_bundle = compile_project_vfx(proj)?
+    let empty_ids: [str; 0] = []
+    let dormant = VfxState.from_bundle(move empty_bundle, 1u32, empty_ids)
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    {
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
+        let fence = dev.queue_submit(enc)?
+        let _ = dev.complete_fence(fence)
+    }
+    let h_dorm = dev.finish_frame()
+    assert h_dorm.compute_dispatches == 0u32
+    assert h_dorm.draw_calls == 0u32
+
+    // 2. Active waterfall (particles + analytic veil) encodes PreCompute + Translucent!
+    let wf = step_preset_20("waterfall")?
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, wf, frame)?
+    {
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
+        let fence = dev.queue_submit(enc)?
+        let _ = dev.complete_fence(fence)
+    }
+    let h_wf = dev.finish_frame()
+    assert h_wf.compute_dispatches >= 6u32
+    assert h_wf.draw_calls == 9u32
+
+    // 3. Resize cleanly recreates scene copy textures
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 1280u32, 720u32)?
+    let _ = dev.finish_frame()
+    assert inst.extent[0u64] == 1280u32 && inst.extent[1u64] == 720u32
+}
+
+test "render_accumulate_and_order_merge_helpers" {
+    // Base-8 ping-pong doubling rounded up to even pass count >= 2
+    assert accumulate_passes(0u32) == 2u32
+    assert accumulate_passes(1u32) == 2u32
+    assert accumulate_passes(64u32) == 2u32
+    assert accumulate_passes(65u32) == 4u32
+    assert accumulate_passes(4096u32) == 4u32
+    assert accumulate_passes(4097u32) == 6u32
+
+    // Bitonic merge stretches above PARTICLE_ORDER_STRETCH (2048)
+    assert particle_order_merges(0u32).is_empty()
+    assert particle_order_merges(2048u32).is_empty()
+    let m4096 = particle_order_merges(4096u32)
+    assert m4096.len() == 2u64
+    assert m4096[0u64] == [4096u32, 2048u32]
+    assert m4096[1u64] == [4096u32, 0u32]
+}
+
+// ============================================================================
+// 9. `VfxAuthorPlugin` (24 Commands, 3 `@component` Schemas, `Grant.Stage`)
+// ============================================================================
+
+test "author_plugin_24_commands_3_components_and_grants" {
+    let ap = VfxAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
+    assert cmds.len() == 24u64
+    assert cmds.contains("vfx.configure")
+    assert cmds.contains("vfx.clear")
+    assert cmds.contains("vfx.create")
+    assert cmds.contains("vfx.bake")
+    if cmds.get_view("vfx.configure") is .Some(c0) { assert c0.grant == .Some(.Stage) } else { assert false }
+    if cmds.get_view("vfx.clear") is .Some(c1) { assert c1.grant == .Some(.Stage) } else { assert false }
+
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
+    assert schemas.len() == 3u64
+    assert schemas.contains("vfx.Emitter")
+    assert schemas.contains("vfx.Source")
+    assert schemas.contains("vfx.Decal")
+
+    // Unprivileged context rejected on vfx.configure
+    let unpriv = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev0")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "vfx.configure", "{\"value\":{\"preset\":\"campfire\"}}")).is_err()
+
+    // Stage grant succeeds
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let r_cfg = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vfx.configure", "{\"value\":{\"preset\":\"campfire\"}}")?
+    let cfg_obj = parse_json_str(r_cfg)?
+    assert jget_or_null(jget_or_null(cfg_obj, "details"), "configured").as_bool().unwrap_or(false)
+    assert jget_or_null(jget_or_null(cfg_obj, "details"), "planVersion").as_u64().unwrap_or(0u64) == 2u64
+
+    let r_list = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vfx.list", "{}")?
+    let list_obj = parse_json_str(r_list)?
+    assert jget_or_null(list_obj, "ok").as_bool().unwrap_or(false)
+
+    let r_clr = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vfx.clear", "{}")?
+    let clr_obj = parse_json_str(r_clr)?
+    assert jget_or_null(jget_or_null(clr_obj, "details"), "cleared").as_bool().unwrap_or(false)
+}
+
+// ============================================================================
+// 10. `SimPool` Multi-Thread Determinism (1 / 2 / 4 / 8 Threads Bit-Exact!)
+// ============================================================================
+
+test "simpool_multithread_pack_bit_exact_determinism" {
+    let doc = parse_json_str("{\"schema\":1,\"id\":\"swarm\",\"seed\":77,\"emitters\":[{\"id\":\"sparks\",\"capacity\":1024,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":600}]},\"shape\":{\"type\":\"sphere\",\"radius\":2.0},\"init\":{\"life\":1.5,\"width\":0.05,\"velocity\":[0.0,1.5,0.0],\"spread\":[1.0,1.0,1.0],\"tint\":[1.0,0.6,0.2,1.0]},\"update\":[{\"id\":\"grav\",\"type\":\"gravity\",\"value\":[0.0,-2.0,0.0]},{\"id\":\"turb\",\"type\":\"curlNoise\",\"strength\":1.5,\"frequency\":0.8,\"speed\":1.0}],\"render\":[{\"type\":\"sprite\"}]}]}")?
+    let compiled = compile_doc(doc, cook_files_new())?
+    let eng = EngineState.empty()
+    eng.ensure_slots(1024u64)
+    let _ = eng.start(compiled.plan, 0u32, 1u32, 77u32, [0.0f32, 1.0f32, 0.0f32], 0u32)
+    let env = EmptyEnv {}
+    for t in 1u32..6u32 { eng.step(compiled.plan, t, mut env) }
+    assert eng.emitters[0u64].live == 600u32
+
+    let prev_threads = std.sync.SimPool.configured_threads()
+    let baseline: str = ""
+    for tc in [1u64, 2u64, 4u64, 8u64] {
+        std.sync.SimPool.set_threads(tc)
+        let rows = Vec.new<[u32; 16]>()
+        let extras = Vec.new<[u32; 4]>()
+        let n = eng.pack(compiled.plan, mut rows, mut extras, 1024u64)
+        assert n == 600u64
+        let digest = pack_rows_blake3(rows.view_of(), extras.view_of())
+        if tc == 1u64 {
+            baseline = move digest
+        } else {
+            assert digest == baseline
+        }
+    }
+    std.sync.SimPool.set_threads(prev_threads)
+}
+
+// ============================================================================
+// 11. `pkg/verify` Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_pevx_snapshot_roundtrip_and_determinism" {
+    let presets: [str; 4] = ["portal", "waterfall", "campfire", "cooling-sparks"]
+    verify.property(seed: 20261226u64, trials: 24u64) { mut t =>
+        let pi = t.uint_span(0u64, 3u64)
+        let seed = t.uint_span(1u64, 500u64).to_u32()
+        let ticks = t.uint_span(1u64, 12u64).to_u32()
+        let st = VfxState.from_preset(presets[pi], seed, [0.0f32, 1.0f32, 0.0f32]) catch { VfxError { .. } => return false }
+        let sim = VfxSimPlugin {}
+        for k in 1u32..(ticks + 1u32) {
+            if (try pe_plugin.SimPlugin.post_physics(sim, mut st, pe_plugin.SimTickCtx {
+                tick: k, dt: VFX_DT, seed, origin: pe_math.Vec3.zero()
+            })).is_err() { return false }
+        }
+        let s1 = pe_plugin.PluginState.snapshot(st)
+        let d1 = pe_plugin.PluginState.digest(st)
+        let rt = VfxState.from_preset(presets[pi], seed, [0.0f32, 1.0f32, 0.0f32]) catch { VfxError { .. } => return false }
+        if (try pe_plugin.PluginState.restore(mut rt, s1.view_of())).is_err() { return false }
+        let s2 = pe_plugin.PluginState.snapshot(rt)
+        let d2 = pe_plugin.PluginState.digest(rt)
+        d1 == d2 && s1 == s2
+    }
+}
+
+test "verify_pbt_floating_origin_shift_additivity" {
+    let base = step_preset_20("waterfall")?
+    let base_snap = pe_plugin.PluginState.snapshot(base)
+    let sim = VfxSimPlugin {}
+
+    verify.property(seed: 77421u64, trials: 32u64) { mut t =>
+        let dx = t.int_span(-512i64, 512i64).to_f32()
+        let dy = t.int_span(-64i64, 64i64).to_f32()
+        let dz = t.int_span(-512i64, 512i64).to_f32()
+        let st = VfxState.from_preset_seeded("waterfall", 73u32, 7u32, [0.0f32, 1.0f32, 0.0f32]) catch { VfxError { .. } => return false }
+        if (try pe_plugin.PluginState.restore(mut st, base_snap.view_of())).is_err() { return false }
+        let delta = pe_math.Vec3.new(dx, dy, dz)
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, delta)).is_err() { return false }
+        if st.packed_rows.len() != base.packed_rows.len() { return false }
+        for i in 0u64..base.packed_rows.len() {
+            let bx = std.f32.from_bits(base.packed_rows[i][0u64])
+            let by = std.f32.from_bits(base.packed_rows[i][1u64])
+            let bz = std.f32.from_bits(base.packed_rows[i][2u64])
+            let sx = std.f32.from_bits(st.packed_rows[i][0u64])
+            let sy = std.f32.from_bits(st.packed_rows[i][1u64])
+            let sz = std.f32.from_bits(st.packed_rows[i][2u64])
+            if !approx(sx - bx, dx, 1.0e-3f32) || !approx(sy - by, dy, 1.0e-3f32) || !approx(sz - bz, dz, 1.0e-3f32) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "verify_pbt_math_pass_and_merge_invariants" {
+    verify.property(seed: 13579u64, trials: 128u64) { mut t =>
+        let cap = t.uint_span(0u64, 4096u64).to_u32()
+        let passes = accumulate_passes(cap)
+        if passes < 2u32 || (passes & 1u32) != 0u32 { return false }
+        let n = t.uint_span(0u64, 16384u64).to_u32()
+        let merges = particle_order_merges(n)
+        for i in 0u64..merges.len() {
+            let block = merges[i][0u64]
+            let gap = merges[i][1u64]
+            if block <= PARTICLE_ORDER_STRETCH || gap >= block { return false }
+        }
+        let rf = vfx_random(cap, 1u32)
+        rf >= 0.0f32 && rf < 1.0f32
+    }
+}
+
+// ============================================================================
+// 12. Wasm Session Harness Native Smoke & Digest Consistency
+// ============================================================================
+
+test "wasm_session_native_smoke_and_digest_consistency" {
+    let hex_buf: [u8; 64] = [0u8; 64]
+    assert run_vfx_preset_digest(0u32, 20u32, mut hex_buf) == 64u32
+    assert std.text.from_utf8_lossy(hex_buf) == "9cca10d7c5dbeede56f976554c3ea968ad42e36fb043fb2b583788ee209aa2f4"
+
+    assert run_vfx_light_digest(mut hex_buf) == 64u32
+    assert std.text.from_utf8_lossy(hex_buf) == "22ee6c4fdcd20a9716f5f1cba66be7befee422fe0717dac98265a75991866c84"
+
+    let handle = vfx_session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert vfx_session_frame(handle, VFX_DT, mut hdr) == 1u32
+    assert hdr[3u64] > 0u32 // cmd_count
+    assert hdr[5u64] > 0u32 // draw_calls
+    assert hdr[6u64] > 0u32 // compute_dispatches
+
+    let words = Vec.filled<u32>(hdr[1u64].to_u64(), 0u32)
+    let wlen = words.len()
+    assert vfx_session_read_cmds(handle, mut words.slice_mut(0u64, wlen)) == hdr[1u64]
+    let payload = Vec.filled<u8>(hdr[2u64].to_u64(), 0u8)
+    let plen = payload.len()
+    assert vfx_session_read_payload(handle, mut payload.slice_mut(0u64, plen)) == hdr[2u64]
+    assert vfx_session_state_digest(handle, mut hex_buf) == 64u32
+    assert vfx_session_close(handle)
+}

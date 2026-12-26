@@ -55,15 +55,15 @@ def content(path):
 def prepare(source, name, fixture):
     """Copy a fixture. The desktop player needs an interface, so add an empty one where it has none."""
     fixtures = root/"tests/fixtures"
-    for suffix in (".psy", ".game.psy", ".data.json"):
+    for suffix in (".venom", ".game.venom", ".data.json"):
         if fixture and (fixtures/(fixture+suffix)).exists():
             shutil.copy(fixtures/(fixture+suffix), source/(name+suffix))
     for suffix in (".ui", ".assets", ".modules"):
         if fixture and (fixtures/(fixture+suffix)).is_dir():
             shutil.copytree(fixtures/(fixture+suffix), source/(name+suffix), dirs_exist_ok=True)
     if not fixture:
-        (source/(name+".psy")).write_text(EMPTY)
-        (source/(name+".game.psy")).write_text("function step(f){return {state:{}}}\nreturn {step}\n")
+        (source/(name+".venom")).write_text(EMPTY)
+        (source/(name+".game.venom")).write_text("@deterministic\npub fn step(state: str, input: str) -> Result<str, str> { let _ = input; .Ok(state.clone()) }\n")
     interface = source/(name+".ui")
     if not interface.exists():
         interface.mkdir()
@@ -79,7 +79,7 @@ def scenes(args):
 
     def export(name):
         prepare(source, name, SCENES[name])
-        run = subprocess.run([sys.executable, "-B", str(root/"scripts/author.py"), str(source/(name+".psy")),
+        run = subprocess.run([sys.executable, "-B", str(root/"scripts/author.py"), str(source/(name+".venom")),
                               "--engine", str(args.engine), "--out", str(args.out/name), "--skip-routes"],
                              capture_output=True, text=True, cwd=root)
         print(name, "exported" if not run.returncode else run.stderr[-1500:], flush=True)

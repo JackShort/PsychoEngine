@@ -1,0 +1,409 @@
+/// Authoring plugin (`NpcAuthorPlugin: pe_plugin.AuthorPlugin`) implementing all 4 `npc.*`
+/// commands (`npc.policy.set`, `npc.policy.remove`, `npc.policy.inspect`, `npc.spots`),
+/// `@component` schema registration (`std.Component.component_schema_json`), example payloads,
+/// and `Grant` capability enforcement (`Stage`, `Read`, `Execute`).
+/// 1:1 port of `plugins/npc/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+pub const NPC_GUIDE: str = "Configure shared senses in game.play.npc or attach Policy and Spot components directly to entities for self-contained NPC prefabs. Author named declarative state/utility policies with npc.policy.set {base,id,value:{entry,modes,transitions}} and verify them with npc.policy.inspect. On every decideEvery tick the engine evaluates the policy against frozen Observation + facts, updates f.npc.agents.<id>.policy (SDK c.npc.policy) and automatically emits npc::Trace records. Attach Spot components in local space (inheriting live or static entity world transforms, optional snapToNav) or declare play.npc.spots, then reserve them deterministically with npc.claims/npc.releases or SDK c.claimSpot/c.releaseSpot. Run composable scored-point queries via f.request/c.request/c.scene ({type:'spots',from,criteria}) or inspect offline/live with npc.spots. See docs/npc.md and docs/scene-queries.md."
+
+pub const EXPECTED_NPC_COMMANDS: [str; 4] = [
+    "npc.policy.set",
+    "npc.policy.remove",
+    "npc.policy.inspect",
+    "npc.spots",
+]
+
+@derive(Copy, Eq, Show)
+pub struct NpcAuthorPlugin {}
+
+/// Constructs all 4 `npc.*` `CommandDef` entries matching `plugins/npc/src/author.rs::command_defs`.
+pub fn npc_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(4u64)
+    out.push(pe_plugin.CommandDef {
+        name: "npc.policy.set"
+        domain: "npc"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id value:object"
+        result: "revision details:object"
+        summary: "Create or replace a named play.npc.policies entry: a declarative state/utility policy with entry, modes (minTicks, timeout, cooldown, priority, interrupt, interruptible, utility score terms) and ordered transitions (from, to, when, onTimeout, interrupt). Evaluated deterministically on decideEvery ticks with automatic npc::Trace emission. See docs/npc.md."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "npc.policy.remove"
+        domain: "npc"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id"
+        result: "revision details:object"
+        summary: "Remove one named NPC policy from play.npc.policies."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "npc.policy.inspect"
+        domain: "npc"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? id? value?:object"
+        result: "revision policies:array verdict"
+        summary: "Inspect stored play.npc.policies and entity inline Policy components, or validate an inline value without storing it. Reports modes, transitions, bound agents and any undeclared fact keys."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "npc.spots"
+        domain: "npc"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? run? level? query:object"
+        result: "revision tick:integer type candidates:array evaluated:integer passed:integer returned:integer"
+        summary: "Run a deterministic scored spatial query (type: spots) against an authored revision or a committed simulation run. Supports navRing, navGrid, spots and actors generators with reachable, pathCost, coverFrom, lineOfSight, exposure, distance, facing/dot and spacing criteria. See docs/npc.md and docs/scene-queries.md."
+    })
+    out
+}
+
+/// Returns canonical example JSON payloads for all 4 `npc.*` commands (`author.rs::example`).
+pub fn npc_example_json(op: str) -> str {
+    if op == "npc.policy.set" {
+        return "{\"id\":\"sentry\",\"value\":{\"entry\":\"patrol\",\"modes\":{\"patrol\":{},\"chase\":{\"minTicks\":30,\"cooldown\":60},\"search\":{\"timeout\":180}},\"transitions\":[{\"from\":\"patrol\",\"to\":\"chase\",\"when\":[{\"sensor\":\"hasVisible\"}],\"reason\":\"spotted\"},{\"from\":\"chase\",\"to\":\"search\",\"when\":[{\"sensor\":\"hasVisible\",\"value\":false}]},{\"from\":\"search\",\"to\":\"patrol\",\"onTimeout\":true}]}}"
+    }
+    if op == "npc.policy.remove" || op == "npc.policy.inspect" {
+        return "{\"id\":\"sentry\"}"
+    }
+    if op == "npc.spots" {
+        return "{\"query\":{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true},\"criteria\":[{\"kind\":\"coverFrom\",\"from\":\"player\",\"filter\":true,\"weight\":2.0},{\"kind\":\"distance\",\"to\":\"player\",\"prefer\":8.0,\"weight\":1.0}],\"limit\":4}}"
+    }
+    "{}"
+}
+
+/// Builds a canonical description JSON object for one validated `Policy` (`author.rs::describe`).
+pub fn describe_policy_json(
+    name: str,
+    policy: Policy,
+    declared_facts: [str],
+    bound_agents: [str],
+) -> (str, bool) {
+    let facts = policy.referenced_facts()
+    let missing_facts = Vec.new<str>()
+    for i in 0u64..facts.len() {
+        if !vec_contains_str(declared_facts, facts[i]) {
+            missing_facts.push(facts[i].clone())
+        }
+    }
+    let compatible = missing_facts.is_empty()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"boundAgents\":"); push_json_str_vec(mut out, bound_agents)
+    out.push_str(",\"compatible\":"); out.push_str(if compatible { "true" } else { "false" })
+    out.push_str(",\"digest\":"); push_json_str(mut out, policy.fingerprint())
+    out.push_str(",\"entry\":"); push_json_str(mut out, policy.entry)
+    out.push_str(",\"facts\":"); push_json_str_vec(mut out, facts.view_of())
+    out.push_str(",\"id\":"); push_json_str(mut out, name)
+    out.push_str(",\"missingFacts\":"); push_json_str_vec(mut out, missing_facts.view_of())
+    out.push_str(",\"modes\":[")
+    for i in 0u64..policy.modes.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if policy.modes.key_at(i) is .Some(mk_v) && policy.modes.val_at_view(i) is .Some(mode) {
+            let mk = mk_v.to_owned()
+            let leaving = Vec.new<str>()
+            for ti in 0u64..policy.transitions.len() {
+                let tr = policy.transitions[ti]
+                if tr.from == mk || (tr.from == POLICY_ANY && tr.to != mk) {
+                    leaving.push(tr.to.clone())
+                }
+            }
+            out.push_str("{\"baseScore\":"); push_json_f32(mut out, mode.base_score)
+            out.push_str(",\"cooldown\":")
+            match mode.cooldown { .Some(v) => out.push_u64(v.to_u64()), .None => out.push_str("null") }
+            out.push_str(",\"entry\":"); out.push_str(if mk == policy.entry { "true" } else { "false" })
+            out.push_str(",\"interrupt\":"); out.push_str(if mode.interrupt { "true" } else { "false" })
+            out.push_str(",\"interruptible\":"); out.push_str(if mode.interruptible { "true" } else { "false" })
+            out.push_str(",\"minTicks\":")
+            match mode.min_ticks { .Some(v) => out.push_u64(v.to_u64()), .None => out.push_str("null") }
+            out.push_str(",\"mode\":"); push_json_str(mut out, mk)
+            out.push_str(",\"priority\":"); out.push_i64(mode.priority.to_i64())
+            out.push_str(",\"scoreTerms\":"); out.push_u64(mode.score.len())
+            out.push_str(",\"stayBonus\":"); push_json_f32(mut out, mode.stay_bonus)
+            out.push_str(",\"timeout\":")
+            match mode.timeout { .Some(v) => out.push_u64(v.to_u64()), .None => out.push_str("null") }
+            out.push_str(",\"to\":"); push_json_str_vec(mut out, leaving.view_of())
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("],\"transitions\":"); out.push_u64(policy.transitions.len())
+    out.push_byte(125u8)
+    (std.text.from_utf8_lossy(out.view_of()), compatible)
+}
+
+/// Applies `npc.policy.set` or `npc.policy.remove` directly to an `NpcConfig` (`author.rs::edit`).
+pub fn edit_npc_policy(mut cfg: NpcConfig, op: str, args_json: str) -> str fails { NpcError } {
+    let args = parse_json_str(args_json)?
+    let .Some(id_v) = json_get_field(args, "id") else { fail npc_err("${op} requires id") }
+    let name = json_as_str(id_v, "id")?
+    if !valid_npc_name(name) { fail npc_err("invalid NPC policy id '${name}'") }
+    let declared = cfg.facts.keys_cloned()
+    let empty_agents = Vec.new<str>()
+    if op == "npc.policy.set" {
+        let .Some(val) = json_get_field(args, "value") else {
+            fail npc_err("an NPC policy is an object with entry, modes and optional transitions")
+        }
+        let policy = Policy.from_json(val)?
+        policy.validate()?
+        let (summary_json, _) = describe_policy_json(name, policy, declared.view_of(), empty_agents.view_of())
+        let prev_digest: Option<str> = match cfg.policies.insert(name.clone(), move policy) {
+            .Some(old) => .Some(old.fingerprint())
+            .None => .None
+        }
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"op\":\"npc.policy.set\",\"id\":"); push_json_str(mut out, name)
+        out.push_str(",\"policies\":"); out.push_u64(cfg.policies.len())
+        out.push_str(",\"policy\":"); out.push_str(summary_json)
+        out.push_str(",\"previous\":")
+        match prev_digest { .Some(d) => push_json_str(mut out, d), .None => out.push_str("null") }
+        out.push_byte(125u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    if op == "npc.policy.remove" {
+        let .Some(prev) = cfg.policies.remove(name) else {
+            fail npc_err("missing NPC policy ${name}")
+        }
+        let prev_d = prev.fingerprint()
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        out.push_str("{\"op\":\"npc.policy.remove\",\"id\":"); push_json_str(mut out, name)
+        out.push_str(",\"policies\":"); out.push_u64(cfg.policies.len())
+        out.push_str(",\"previous\":"); push_json_str(mut out, prev_d)
+        out.push_byte(125u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    fail npc_err("unknown NPC edit ${op}")
+}
+
+/// Inspects stored policies or validates an inline preview `value` (`author.rs::policy_inspect`).
+pub fn inspect_npc_policies(cfg: NpcConfig, entities: [NpcEntity], rev: str, args_json: str) -> str fails { NpcError } {
+    let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json })?
+    let declared = cfg.facts.keys_cloned()
+    let bindings = pe_codec.SortedMap.new<Vec<str>>()
+    for i in 0u64..cfg.agents.len() {
+        if cfg.agents.key_at(i) is .Some(aid_v) && cfg.agents.val_at_view(i) is .Some(ag) {
+            if ag.policy is .Some(pname) {
+                let list = match bindings.remove(pname) { .Some(v) => v, .None => Vec.new<str>() }
+                list.push(aid_v.to_owned())
+                let _ = bindings.insert(pname.clone(), move list)
+            }
+        }
+    }
+    for i in 0u64..entities.len() {
+        if entities[i].policy_json is .Some(raw_b) {
+            let b = PolicyBinding.from_json(parse_json_str(raw_b)?)?
+            if b.policy is .Some(pname) {
+                let list = match bindings.remove(pname) { .Some(v) => v, .None => Vec.new<str>() }
+                if !vec_contains_str(list.view_of(), entities[i].id) { list.push(entities[i].id.clone()) }
+                pe_codec.sort_strings(mut list)
+                let _ = bindings.insert(pname.clone(), move list)
+            }
+        }
+    }
+    let named: Option<str> = match json_get_field(args, "id") {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+    let rows = Vec.new<str>()
+    let any_missing = false
+    let is_preview = false
+    if json_get_field(args, "value") is .Some(val) {
+        is_preview = true
+        let policy = Policy.from_json(val)?
+        policy.validate()?
+        let key = match named { .Some(n) => n.clone(), .None => "preview" }
+        let empty = Vec.new<str>()
+        let (desc, compat) = describe_policy_json(key, policy, declared.view_of(), empty.view_of())
+        if !compat { any_missing = true }
+        rows.push(desc)
+    } else {
+        if named is .Some(want) {
+            if !cfg.policies.contains(want) { fail npc_err("unknown NPC policy ${want}") }
+        }
+        for i in 0u64..cfg.policies.len() {
+            if cfg.policies.key_at(i) is .Some(k_v) && cfg.policies.val_at_view(i) is .Some(pol) {
+                let k = k_v.to_owned()
+                let wanted = match named { .Some(w) => w == k, .None => true }
+                if wanted {
+                    pol.validate()?
+                    let empty = Vec.new<str>()
+                    let agents_v = match bindings.get_view(k) { .Some(v) => clone_str_vec(v.view_of()), .None => empty }
+                    let (desc, compat) = describe_policy_json(k, pol, declared.view_of(), agents_v.view_of())
+                    if !compat { any_missing = true }
+                    rows.push(desc)
+                }
+            }
+        }
+        if named is .None {
+            for i in 0u64..entities.len() {
+                if entities[i].policy_json is .Some(raw_b) {
+                    let b = PolicyBinding.from_json(parse_json_str(raw_b)?)?
+                    if b.inline is .Some(inl) {
+                        inl.validate()?
+                        let one = Vec.with_capacity<str>(1u64)
+                        one.push(entities[i].id.clone())
+                        let (desc, compat) = describe_policy_json("entity:${entities[i].id}", inl, declared.view_of(), one.view_of())
+                        if !compat { any_missing = true }
+                        rows.push(desc)
+                    }
+                }
+            }
+        }
+    }
+    let verdict = if any_missing { "missing_facts" } else { "ok" }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"policies\":[")
+    for i in 0u64..rows.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(rows[i])
+    }
+    out.push_str("],\"preview\":"); out.push_str(if is_preview { "true" } else { "false" })
+    out.push_str(",\"revision\":"); push_json_str(mut out, rev)
+    out.push_str(",\"verdict\":"); push_json_str(mut out, verdict)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Serializes an `NpcConfig`'s stored policies back into `ctx.plugin_configs["npc.policies"]` JSON.
+priv fn load_ctx_policies(ctx: pe_plugin.AuthorCtx) -> NpcConfig {
+    let cfg = NpcConfig.default()
+    if ctx.plugin_configs.get_view("npc.policies") is .Some(raw) {
+        let val = parse_json_str(raw.to_owned()) catch { NpcError { .. } => return cfg }
+        if val is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let pol = Policy.from_json(values[i]) catch { NpcError { .. } => continue }
+                let _ = cfg.policies.insert(keys[i].clone(), move pol)
+            }
+        }
+    }
+    if ctx.plugin_configs.get_view("npc.facts") is .Some(raw_f) {
+        let val = parse_json_str(raw_f.to_owned()) catch { NpcError { .. } => return cfg }
+        if val is .List { items } {
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value: fk } {
+                    let _ = cfg.facts.insert(fk.clone(), FactSpec.new(.Boolean, .None, .Private))
+                }
+            }
+        }
+    }
+    cfg
+}
+
+priv fn save_ctx_policies(mut ctx: pe_plugin.AuthorCtx, cfg: NpcConfig) {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    for i in 0u64..cfg.policies.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if cfg.policies.key_at(i) is .Some(k) && cfg.policies.val_at_view(i) is .Some(p) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            out.push_str(p.to_json_str())
+        }
+    }
+    out.push_byte(125u8)
+    let _ = ctx.plugin_configs.insert("npc.policies", std.text.from_utf8_lossy(out.view_of()))
+}
+
+impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
+    fn id(_p: NpcAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(NPC_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: NpcAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = npc_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone(), domain: d.domain.clone(), grant: d.grant, effect: d.effect,
+                signature: d.signature.clone(), result: d.result.clone(), summary: d.summary.clone(),
+            })?
+        }
+    }
+
+    fn register_schemas(_p: NpcAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(NPC_PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: "npc.Profile"
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "NPC perception profile: vision cone, proximity, hearing, occlusion, and sense/decide cadence."
+            schema_json: std.Component.component_schema_json<NpcProfileMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "npc.Policy"
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Declarative NPC state/utility policy binding with hysteresis, timeouts, cooldowns, and interrupts."
+            schema_json: std.Component.component_schema_json<NpcPolicyMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "npc.Spot"
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Entity-owned world-space claimable tactical spot with capacity, lease ticks, and navmesh snap."
+            schema_json: std.Component.component_schema_json<NpcSpotMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "npc.Config"
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "NPC SimPlugin runtime configuration (enabled, probeEvery)."
+            schema_json: std.Component.component_schema_json<NpcPluginConfigMeta>()
+        })?
+    }
+
+    fn execute_command(
+        _p: NpcAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        if cmd == "npc.policy.set" || cmd == "npc.policy.remove" {
+            ctx.require_grant(.Stage, cmd)?
+            let cfg = load_ctx_policies(ctx)
+            let details = edit_npc_policy(mut cfg, cmd, args_json) catch {
+                NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            save_ctx_policies(mut ctx, cfg)
+            return "{\"revision\":\"${ctx.revision}\",\"details\":${details}}"
+        }
+        if cmd == "npc.policy.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let cfg = load_ctx_policies(ctx)
+            let empty_ents = Vec.new<NpcEntity>()
+            let out = inspect_npc_policies(cfg, empty_ents.view_of(), ctx.revision, args_json) catch {
+                NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            return out
+        }
+        if cmd == "npc.spots" {
+            ctx.require_grant(.Read, cmd)?
+            let parsed = parse_json_str(args_json) catch {
+                NpcError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+            let is_live = match json_get_field(parsed, "run") { .Some(.Str { .. }) => true, _ => false }
+            if is_live {
+                ctx.require_grant(.Execute, cmd)?
+                if json_get_field(parsed, "level") is .Some(.Str { .. }) {
+                    fail pe_plugin.PluginError.InvalidCommand {
+                        reason: "level selection applies only to offline npc.spots; live runs query the loaded level"
+                    }
+                }
+                if json_get_field(parsed, "revision") is .Some(.Str { value: req_rev }) {
+                    if req_rev != ctx.revision {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "requested revision does not match run" }
+                    }
+                }
+            }
+            let .Some(qval) = json_get_field(parsed, "query") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "npc.spots requires a query object" }
+            }
+            let query = SpotsQuery.from_json(qval) catch {
+                NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let scene = NpcScene.new("author")
+            let report = run_spots_query(scene, .None, .None, query) catch {
+                NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let src = if is_live { "live" } else { "authored" }
+            return "{\"revision\":\"${ctx.revision}\",\"source\":\"${src}\",\"tick\":0,\"report\":${report.to_json_str()}}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: NPC_PLUGIN_ID, method: cmd.clone() }
+    }
+}

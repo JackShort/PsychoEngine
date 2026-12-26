@@ -19,7 +19,7 @@ function validTrigger(e,buses){
     (e.priority==null||validEvent(e.priority)&&e.priority<=5)
 }
 
-// Resolve only identities requested by the validated Rust plans. The same PCM16 bytes feed both execution paths.
+// Resolve only identities requested by the validated Venom plans. The same PCM16 bytes feed both execution paths.
 export const sampleLibraryVersion=1
 async function bindFiles(bank,plan,build,config,samples,progress){
   const files=[]
@@ -299,7 +299,7 @@ class Continuous{
   }
   submit(cue,e,time,elapsed){
     const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move,voice}=e
-    // velocity, spatial and move are read by the Rust stream under graphMix.spatial.
+    // velocity, spatial and move are read by the Venom stream under graphMix.spatial.
     const sample=Math.round(time*RATE)
     const start={sample,cue,instance,gain,pitch,priority,bus,at,range,parameter,value,stop,velocity,spatial,move,elapsed,voice}
     // What a probe measured before the start is heard from its first sample.

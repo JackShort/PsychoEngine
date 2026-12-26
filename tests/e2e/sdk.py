@@ -91,7 +91,7 @@ def run(folder, engine, reuse=False, browser=True):
     host=[p for p in host if p.is_file()]
     before={p.name:sha(p) for p in host}
     if not reuse:
-        subprocess.run([sys.executable,"scripts/author.py","tests/fixtures/echo.psy","--out",folder,
+        subprocess.run([sys.executable,"scripts/author.py","tests/fixtures/echo.venom","--out",folder,
                         "--engine",engine,*(["--browser"] if browser else [])],cwd=root,check=True,timeout=300)
     report=json.loads((folder/"author.json").read_text())
     bid=report["build"]
@@ -156,8 +156,8 @@ def run(folder, engine, reuse=False, browser=True):
     (folder/"evidence.json").write_text(json.dumps(check,indent=2))
     print("Recovered, replayed and branched",flush=True)
     # Make one rule stricter, with a compatible reload while the echo exists.
-    src=(root/"tests/fixtures/echo.game.psy").read_text()
-    rewind=(root/"tests/fixtures/echo.modules/rewind.psy").read_text()
+    src=(root/"tests/fixtures/echo.game.venom").read_text()
+    rewind=(root/"tests/fixtures/echo.modules/rewind.venom").read_text()
     play=json.loads((Path(report["project"])/"game.json").read_text())["play"]
     version2=src.replace("s.links>=7","s.links>=16")
     assert version2!=src

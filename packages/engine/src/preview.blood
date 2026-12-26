@@ -1,0 +1,340 @@
+/// Headless preview worker protocol, backend resolution (`auto`/`native`/`browser`),
+/// stage cook-key hashing, and CLI contract matching `crates/engine/src/preview.rs`
+/// and `targets/player-desktop/src/preview_worker.blood` 1:1.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum PreviewBackendRequest {
+    Auto
+    Native
+    Browser
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewBackend {
+    Native
+    Browser
+}
+
+pub fn PreviewBackend.as_str(b: PreviewBackend) -> str {
+    match b { .Native => "native", .Browser => "browser" }
+}
+
+pub struct ResolvedPreviewBackend {
+    pub backend: PreviewBackend
+    pub player_bin: Option<str>
+    pub fallback_reason: Option<str>
+}
+
+pub fn parse_preview_backend(raw: str) -> Result<PreviewBackendRequest, EngineFault> {
+    if raw == "auto" { return .Ok(.Auto) }
+    if raw == "native" { return .Ok(.Native) }
+    if raw == "browser" { return .Ok(.Browser) }
+    .Err(EngineFault.new("invalid_request", "unsupported preview backend '${raw}'; choose auto, native or browser"))
+}
+
+pub fn resolve_preview_backend(req: PreviewBackendRequest, local_player_bin: Option<str>) -> Result<ResolvedPreviewBackend, EngineFault> {
+    match req {
+        .Auto => match local_player_bin {
+            .Some(bin) => .Ok(ResolvedPreviewBackend { backend: .Native, player_bin: .Some(bin.clone()), fallback_reason: .None })
+            .None => .Ok(ResolvedPreviewBackend { backend: .Browser, player_bin: .None, fallback_reason: .Some("native player binary not found") })
+        }
+        .Native => match local_player_bin {
+            .Some(bin) => .Ok(ResolvedPreviewBackend { backend: .Native, player_bin: .Some(bin.clone()), fallback_reason: .None })
+            .None => .Err(EngineFault.new("missing_player", "native preview backend requested, but player-desktop binary was not found"))
+        }
+        .Browser => .Ok(ResolvedPreviewBackend { backend: .Browser, player_bin: .None, fallback_reason: .None })
+    }
+}
+
+/// Request payload exchanged with `targets/player-desktop` (`--preview-worker <DIR>`).
+pub struct PreviewRequest {
+    pub id: str
+    pub session_id: str
+    pub revision: str
+    pub stage_key: str
+    pub worker_dir: str
+    pub width: u32
+    pub height: u32
+    pub frames: u32
+    pub graphics_memory_mib: Option<u32>
+    pub self_test: bool
+    pub camera_eye: [f32; 3]
+    pub camera_target: [f32; 3]
+}
+
+/// Response returned by the preview worker (`player-desktop/src/preview_worker.blood`).
+pub struct PreviewResponse {
+    pub id: str
+    pub mode: str
+    pub ok: bool
+    pub frames_rendered: u32
+    pub draw_calls: u32
+    pub compute_dispatches: u32
+    pub readback_blake3: str
+    pub shapes_blake3: str
+    pub error: Option<str>
+}
+
+/// Computes the deterministic BLAKE3 stage cook key for preview caching (`preview.rs::cook_key`).
+pub fn compute_preview_cook_key(p: Project, width: u32, height: u32) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(ENGINE_VERSION)
+    h.update_str(p.fingerprint())
+    h.update_u32_le(width)
+    h.update_u32_le(height)
+    "stg_${short_digest(h.finish_hex(), 20u64)}"
+}
+
+/// Builds the exact argv slice consumed by `targets/player-desktop/src/preview_worker.blood::parse_cli`:
+/// `["--preview-worker", worker_dir, "--headless", "--frames", N, "--graphics-memory", MB, ...]`.
+pub fn build_preview_worker_argv(req: PreviewRequest) -> Vec<str> {
+    let args = Vec.with_capacity<str>(10u64)
+    args.push("--preview-worker")
+    args.push(req.worker_dir.clone())
+    args.push("--headless")
+    args.push("--frames")
+    args.push("${req.frames}")
+    if req.graphics_memory_mib is .Some(mb) {
+        args.push("--graphics-memory")
+        args.push("${mb}")
+    }
+    if req.self_test {
+        args.push("--self-test")
+    }
+    args
+}
+
+pub fn PreviewRequest.to_json(req: PreviewRequest) -> str {
+    let jb = JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(req.id)
+    jb.push_raw(",\"session\":")
+    jb.push_str(req.session_id)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(req.revision)
+    jb.push_raw(",\"stageKey\":")
+    jb.push_str(req.stage_key)
+    jb.push_raw(",\"workerDir\":")
+    jb.push_str(req.worker_dir)
+    jb.push_raw(",\"width\":")
+    jb.push_u64(req.width.to_u64())
+    jb.push_raw(",\"height\":")
+    jb.push_u64(req.height.to_u64())
+    jb.push_raw(",\"frames\":")
+    jb.push_u64(req.frames.to_u64())
+    jb.push_raw(",\"graphicsMemoryMiB\":")
+    match req.graphics_memory_mib { .Some(m) => jb.push_u64(m.to_u64()), .None => jb.push_raw("null") }
+    jb.push_raw(",\"selfTest\":")
+    jb.push_bool(req.self_test)
+    jb.push_raw(",\"camera\":{\"eye\":")
+    jb.push_f32_3(req.camera_eye)
+    jb.push_raw(",\"target\":")
+    jb.push_f32_3(req.camera_target)
+    jb.push_raw("},\"argv\":")
+    let argv = build_preview_worker_argv(req)
+    jb.push_str_list(argv.view_of())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn PreviewResponse.to_json(res: PreviewResponse) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(res.id)
+    jb.push_raw(",\"mode\":")
+    jb.push_str(res.mode)
+    jb.push_raw(",\"ok\":")
+    jb.push_bool(res.ok)
+    jb.push_raw(",\"framesRendered\":")
+    jb.push_u64(res.frames_rendered.to_u64())
+    jb.push_raw(",\"drawCalls\":")
+    jb.push_u64(res.draw_calls.to_u64())
+    jb.push_raw(",\"computeDispatches\":")
+    jb.push_u64(res.compute_dispatches.to_u64())
+    jb.push_raw(",\"readbackBlake3\":")
+    jb.push_str(res.readback_blake3)
+    jb.push_raw(",\"shapesBlake3\":")
+    jb.push_str(res.shapes_blake3)
+    jb.push_raw(",\"error\":")
+    match res.error { .Some(e) => jb.push_str(e), .None => jb.push_raw("null") }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn PreviewResponse.from_json(raw: str) -> Result<PreviewResponse, EngineFault> {
+    let v = parse_json_obj(raw)?
+    .Ok(PreviewResponse {
+        id: j_req_str(v, "id")?
+        mode: match j_opt_str(v, "mode") { .Some(s) => s, .None => "preview-worker" }
+        ok: j_opt_bool(v, "ok", false)
+        frames_rendered: (j_opt_u64(v, "framesRendered", 0u64)?).to_u32()
+        draw_calls: (j_opt_u64(v, "drawCalls", 0u64)?).to_u32()
+        compute_dispatches: (j_opt_u64(v, "computeDispatches", 0u64)?).to_u32()
+        readback_blake3: match j_opt_str(v, "readbackBlake3") { .Some(s) => s, .None => "" }
+        shapes_blake3: match j_opt_str(v, "shapesBlake3") { .Some(s) => s, .None => "" }
+        error: j_opt_str(v, "error")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live Native Preview Worker Subprocess Discovery & Execution (`std.sys.Process`)
+// ---------------------------------------------------------------------------
+
+/// Locates `target/native/psychoengine-player` on disk (checking `PSYCHOENGINE_PLAYER_BIN`,
+/// `<repo_root>/target/native/psychoengine-player`, and relative `target/native/psychoengine-player`).
+pub fn discover_native_player_bin(repo_root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PSYCHOENGINE_PLAYER_BIN") is .Some(custom) {
+        if custom.len() > 0u64 && (std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }) {
+            return .Some(custom)
+        }
+    }
+    let candidates: [str; 3] = [
+        "${repo_root}/target/native/psychoengine-player",
+        "target/native/psychoengine-player",
+        "${repo_root}/target/native/psychoengine-player.exe",
+    ]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(candidates[i]) catch { std.sys.IoError { .. } => false }) {
+            return .Some(candidates[i].clone())
+        }
+    }
+    .None
+}
+
+/// Spawns `player_bin --preview-worker <worker_dir> --headless --frames <N> ...` via `std.sys.Process`,
+/// exchanges `<worker_dir>/preview_request.json` and `<worker_dir>/preview_report.json`, and returns
+/// the parsed `PreviewResponse` with live rendered readback & shapes BLAKE3 digests!
+pub fn invoke_preview_worker(
+    player_bin: str,
+    req: PreviewRequest,
+) -> Result<PreviewResponse, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(player_bin) catch { std.sys.IoError { .. } => false }) {
+        return .Err(EngineFault.new("missing_player", "native preview player binary not found at '${player_bin}'"))
+    }
+    if (try std.sys.Fs.make_dir_all(req.worker_dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating preview worker directory '${req.worker_dir}'"))
+    }
+    let req_path = "${req.worker_dir}/preview_request.json"
+    if (try std.sys.Fs.write(req_path, std.bytes.of_str(req.to_json()))).is_err() {
+        return .Err(EngineFault.new("io_error", "failed writing '${req_path}'"))
+    }
+
+    let cmd = std.sys.command(player_bin)
+    let argv = build_preview_worker_argv(req)
+    for i in 0u64..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.timeout(mut cmd, 60_000_000_000u64)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("preview_worker_spawn", "failed spawning '${player_bin}'"))
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                let err_txt = out.stderr.trim()
+                let msg = if err_txt.len() > 0u64 { err_txt } else { "preview worker exited with code ${code}" }
+                return .Err(EngineFault.new("preview_worker_failed", msg))
+            }
+        }
+        _ => return .Err(EngineFault.new("preview_worker_failed", "preview worker terminated abnormally"))
+    }
+
+    let report_path = "${req.worker_dir}/preview_report.json"
+    let report_raw = std.sys.Fs.read_text(report_path) catch {
+        _ => return .Err(EngineFault.new("preview_worker_failed", "missing '${report_path}' after worker exit"))
+    }
+    let rv = parse_json_obj(report_raw)?
+    let mode = match j_opt_str(rv, "mode") { .Some(s) => s, .None => "preview-worker" }
+    let frames = (j_opt_u64(rv, "frames", req.frames.to_u64())?).to_u32()
+    let draws = (j_opt_u64(rv, "draws", 0u64)?).to_u32()
+    let dispatches = (j_opt_u64(rv, "dispatches", 0u64)?).to_u32()
+    let readback = match j_opt_str(rv, "readbackBlake3") { .Some(s) => s, .None => "" }
+    let shapes = match j_opt_str(rv, "artShapesBlake3") {
+        .Some(s) => s
+        .None => match j_opt_str(rv, "shapesBlake3") { .Some(s2) => s2, .None => "" }
+    }
+    let ok = readback.len() > 0u64 && frames > 0u32
+    .Ok(PreviewResponse {
+        id: req.id.clone()
+        mode
+        ok
+        frames_rendered: frames
+        draw_calls: draws
+        compute_dispatches: dispatches
+        readback_blake3: readback
+        shapes_blake3: shapes
+        error: if ok { .None } else { .Some("preview report missing readback digest") }
+    })
+}
+
+/// Resolves the preview backend and executes a live native preview worker capture when available.
+pub fn execute_preview_capture(
+    repo_root: str,
+    req: PreviewRequest,
+    backend_req: PreviewBackendRequest,
+) -> Result<PreviewResponse, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved = resolve_preview_backend(backend_req, discover_native_player_bin(repo_root))?
+    match resolved.backend {
+        .Native => match resolved.player_bin {
+            .Some(bin) => invoke_preview_worker(bin, req)
+            .None => .Err(EngineFault.new("missing_player", "native player binary unavailable"))
+        }
+        .Browser => .Ok(PreviewResponse {
+            id: req.id.clone()
+            mode: "browser-deferred"
+            ok: true
+            frames_rendered: 0u32
+            draw_calls: 0u32
+            compute_dispatches: 0u32
+            readback_blake3: ""
+            shapes_blake3: ""
+            error: resolved.fallback_reason
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content-Addressed Preview Page Cache (`crates/engine/src/preview/pages.rs`, `0bb59db6d`)
+// ---------------------------------------------------------------------------
+
+/// Strips `foundation-` prefix from a page name to obtain its content digest portion.
+pub fn preview_page_contents(name: str) -> str {
+    if name.starts_with(art.FOUNDATION_PREFIX) {
+        let nb: [u8] = name
+        return std.text.from_utf8_lossy(nb[art.FOUNDATION_PREFIX.len()..nb.len()])
+    }
+    name.clone()
+}
+
+/// Returns the cached filename for a content-addressed `.mesh` page (either `{32-hex}.mesh`
+/// or `foundation-{32-hex}.mesh`), or `.None` for fixed-name pages like `foundation.mesh` or `models-32.mesh`.
+pub fn preview_page_cache_name(file: str) -> Option<str> {
+    let leaf = match rsplit_once_byte(file, 47u8) {
+        .Some((_, tail)) => tail
+        .None => file.clone()
+    }
+    if !leaf.ends_with(".mesh") { return .None }
+    let lb: [u8] = leaf
+    let stem = std.text.from_utf8_lossy(lb[0u64..(lb.len() - 5u64)])
+    let digest = preview_page_contents(stem)
+    let db: [u8] = digest
+    if db.len() != 32u64 { return .None }
+    for i in 0u64..32u64 {
+        let c = db[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return .None }
+    }
+    .Some(leaf)
+}
+
+/// Verifies that a cached page's name (`{32-hex}.mesh` or `foundation-{32-hex}.mesh`) matches `data`.
+pub fn verify_preview_page_digest(name: str, data: [u8]) -> bool {
+    let contents = preview_page_contents(name)
+    let dig = pe_codec.digest(data)
+    let db: [u8] = dig
+    if db.len() < 32u64 { return false }
+    let prefix32 = std.text.from_utf8_lossy(db[0u64..32u64])
+    contents.starts_with(prefix32)
+}

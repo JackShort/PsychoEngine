@@ -1,0 +1,1685 @@
+/// Damage accumulation modes (0..=4), spatial bond selection, clearance overlap checks,
+/// scheduled multi-tick fields (`timeline`), contact reduction (`contact`), and two-phase
+/// topology handoff (`dispatch::before` / `dispatch::after`).
+///
+/// 1:1 port of `damage.rs`, `timeline.rs`, `contact.rs`, and `dispatch.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+// Timeline finish reasons (`timeline.rs`)
+pub const TL_DONE: u32      = 1u32
+pub const TL_CANCELLED: u32 = 2u32
+pub const TL_RESTORED: u32  = 3u32
+pub const TL_EXHAUSTED: u32 = 4u32
+pub const TL_FAILED: u32    = 5u32
+
+/// Scan at most 64 contact rows per body plus overflow tracking (`contact.rs::PAGE`).
+pub const CONTACT_PAGE: u64 = 64u64
+
+@inline
+@deterministic
+pub fn sqrt_f32_safe(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+// ============================================================================
+// CollectionRuntime (authoritative assembly + optional debris state)
+// ============================================================================
+
+pub struct CollectionRuntime {
+    pub id: str
+    pub collection: CollectionComponent
+    pub links: LinksComponent
+    pub dispatch: DispatchComponent
+    pub scheduled: ScheduledComponent
+    pub history: HistoryComponent
+    pub contact_tail: ContactTailComponent
+    pub fragment_policy: Option<FragmentPolicyComponent>
+    pub debris: Option<DebrisComponent>
+    pub submerged: PartSet
+    pub cached_graph: Option<Graph>
+}
+
+pub fn CollectionRuntime.new(id: str) -> CollectionRuntime {
+    CollectionRuntime {
+        id: id.clone()
+        collection: CollectionComponent.default()
+        links: LinksComponent.default()
+        dispatch: DispatchComponent.default()
+        scheduled: ScheduledComponent.default()
+        history: HistoryComponent.default()
+        contact_tail: ContactTailComponent.default()
+        fragment_policy: .None
+        debris: .None
+        submerged: PartSet.default()
+        cached_graph: .None
+    }
+}
+
+pub fn CollectionRuntime.duplicate(rt: CollectionRuntime) -> CollectionRuntime {
+    let fp: Option<FragmentPolicyComponent> = match rt.fragment_policy {
+        .Some(v) => .Some(v.duplicate())
+        .None => .None
+    }
+    let deb: Option<DebrisComponent> = match rt.debris {
+        .Some(v) => .Some(v.duplicate())
+        .None => .None
+    }
+    CollectionRuntime {
+        id: rt.id.clone()
+        collection: rt.collection.duplicate()
+        links: rt.links.duplicate()
+        dispatch: rt.dispatch.duplicate()
+        scheduled: rt.scheduled.duplicate()
+        history: rt.history.duplicate()
+        contact_tail: rt.contact_tail.duplicate()
+        fragment_policy: move fp
+        debris: move deb
+        submerged: rt.submerged.duplicate()
+        cached_graph: .None
+    }
+}
+
+@inline
+pub fn CollectionRuntime.has_collection(rt: CollectionRuntime) -> bool {
+    rt.collection.revision != 0u32 && rt.collection.count > 0u32
+}
+
+@inline
+pub fn CollectionRuntime.has_debris(rt: CollectionRuntime) -> bool {
+    match rt.debris {
+        .Some(d) => d.revision != 0u32
+        .None => false
+    }
+}
+
+@inline
+pub fn CollectionRuntime.size(rt: CollectionRuntime) -> AssemblySize {
+    rt.collection.size()
+}
+
+pub fn CollectionRuntime.normalize(mut rt: CollectionRuntime) {
+    let sz = rt.size()
+    let made = match rt.cached_graph {
+        .Some(g) => g.fits(rt.collection, rt.dispatch)
+        .None => false
+    }
+    if made
+        && rt.links.id.len() == sz.bond_rows()
+        && rt.dispatch.now.len() == sz.part_rows()
+        && rt.history.tick.len() == sz.ring_rows()
+    {
+        return
+    }
+    rt.collection.normalize()
+    rt.links.fit(sz)
+    rt.dispatch.fit(sz)
+    rt.scheduled.fit(sz)
+    rt.history.fit(sz)
+    rt.contact_tail.fit(sz)
+    rt.submerged.fit(sz.parts)
+    if rt.fragment_policy is .Some(fp) {
+        let fpc = fp.duplicate()
+        fpc.normalize()
+        rt.fragment_policy = .Some(move fpc)
+    }
+    if rt.debris is .Some(deb) {
+        let dc = deb.duplicate()
+        dc.fit(sz)
+        rt.debris = .Some(move dc)
+    }
+    if rt.has_collection() {
+        rt.cached_graph = .Some(Graph.from_components(rt.collection, rt.links, rt.dispatch))
+    } else {
+        rt.cached_graph = .None
+    }
+}
+
+pub fn CollectionRuntime.build_graph(rt: CollectionRuntime) -> Graph {
+    Graph.from_components(rt.collection, rt.links, rt.dispatch)
+}
+
+pub fn CollectionRuntime.is_small_v1(rt: CollectionRuntime) -> bool {
+    let deb_ok = match rt.debris {
+        .Some(d) => d.materials.len() <= DEBRIS_PALETTE
+        .None => true
+    }
+    rt.size().small()
+        && !rt.collection.split
+        && rt.dispatch.last_payload.len() == PAYLOAD_WORDS
+        && rt.scheduled.slots() == S
+        && rt.scheduled.active_hi == 0u32
+        && deb_ok
+}
+
+pub fn CollectionRuntime.initial_state(rt: CollectionRuntime) -> (Flags, PartSet) {
+    if rt.dispatch.effective != 0u32 {
+        (rt.dispatch.plan.duplicate(), rt.dispatch.plan_pins.duplicate())
+    } else {
+        (rt.links.failed.duplicate(), rt.dispatch.pins.duplicate())
+    }
+}
+
+// ============================================================================
+// Selection & Spatial Distance (`damage.rs`)
+// ============================================================================
+
+pub struct Selection {
+    pub bits: Flags
+    pub weights: Vec<f32>
+}
+
+pub fn Selection.new(bonds: u64) -> Selection {
+    let rows = if bonds > B { bonds } else { B }
+    Selection {
+        bits: Flags.sized(rows)
+        weights: Vec.filled<f32>(rows, 0.0f32)
+    }
+}
+
+pub fn Selection.mark(mut s: Selection, i: u64, w: f32) {
+    if i < s.weights.len() && w > 0.0f32 {
+        s.bits.mark(i, true)
+        s.weights[i] = w
+    }
+}
+
+/// Normalized shape distance metric (`0`=uniform, `1`=sphere, `2`=box, `3`=slab, `4`=r^2).
+@deterministic
+pub fn shape_distance(shape: u32, d: [f32; 3], extent: [f32; 3]) -> Result<f32, u32> {
+    let dv = pe_math.Vec3.from_array(d)
+    let ev = pe_math.Vec3.from_array(extent)
+    if shape == 0u32 { return .Ok(0.0f32) }
+    if shape == 1u32 && ev.x > 0.0f32 { return .Ok(sqrt_f32_safe(dv.length_squared()) / ev.x) }
+    if shape == 2u32 && ev.x > 0.0f32 && ev.y > 0.0f32 && ev.z > 0.0f32 {
+        let ax = std.f32.abs(dv.x / ev.x)
+        let ay = std.f32.abs(dv.y / ev.y)
+        let az = std.f32.abs(dv.z / ev.z)
+        return .Ok(pe_math.f32_max(pe_math.f32_max(ax, ay), az))
+    }
+    if shape == 3u32 && ev.length_squared() > 1.0e-12f32 {
+        return .Ok(std.f32.abs(dv.dot(ev)) / ev.length_squared())
+    }
+    if shape == 4u32 && ev.x > 0.0f32 {
+        return .Ok(dv.length_squared() / (ev.x * ev.x))
+    }
+    .Err(RANGE)
+}
+
+pub fn query_connection_json(rt_opt: Option<view CollectionRuntime>, bond_key: u32) -> std.json.Value {
+    let found = false
+    let failed_v = false
+    let pending_v = false
+    let input_v = 0.0f32
+    let weight_v = 0.0f32
+    let retained_v = 0.0f32
+    let threshold_v = 0.0f32
+    let cause_v = 0u32
+    let at_v = 0u32
+    let material_v = 0u32
+    let edge_v = ju32(0u32)
+    let point_v = [0.0f32, 0.0f32, 0.0f32]
+
+    if rt_opt is .Some(rt) && rt.has_collection() {
+        let g = rt.build_graph()
+        if g.bond_index(bond_key) is .Some(i) {
+            found = true
+            let f_bit = rt.links.failed.has(i)
+            let g_bit = rt.links.goal.has(i)
+            failed_v = f_bit
+            pending_v = f_bit != g_bit
+            if i < rt.links.input.len() { input_v = rt.links.input[i] }
+            if i < rt.links.weight.len() { weight_v = rt.links.weight[i] }
+            if i < rt.links.retained.len() { retained_v = rt.links.retained[i] }
+            if i < rt.links.threshold.len() { threshold_v = rt.links.threshold[i] }
+            if i < rt.links.cause.len() { cause_v = rt.links.cause[i] }
+            if i < rt.links.at.len() { at_v = rt.links.at[i] }
+            if i < rt.links.material.len() { material_v = rt.links.material[i] }
+            if i < rt.links.edge.len() { edge_v = rt.links.edge[i].to_json() }
+            if i < rt.links.centre.len() { point_v = rt.links.centre[i] }
+        }
+    }
+    let o = JObj.new()
+    o.put("available", jbool(found))
+    o.put("failed", jbool(failed_v))
+    o.put("pending", jbool(pending_v))
+    o.put("input", jf32(input_v))
+    o.put("weight", jf32(weight_v))
+    o.put("retained", jf32(retained_v))
+    o.put("threshold", jf32(threshold_v))
+    o.put("cause", ju32(cause_v))
+    o.put("at", ju32(at_v))
+    o.put("material", ju32(material_v))
+    o.put("edge", move edge_v)
+    o.put("point", jvec3(point_v))
+    o.build()
+}
+
+pub fn select_bonds(
+    rt: CollectionRuntime,
+    g: Graph,
+    args: std.json.Value,
+    physics: PhysicsWorld,
+) -> Result<Selection, u32> {
+    if !rt.has_collection() { return .Err(ABSENT) }
+    let material = arg_u32(args, "material")
+    let group = match arg_set(args, "group") {
+        .Ok(s) => move s
+        .Err(c) => return .Err(c)
+    }
+    let bond = arg_u32(args, "bond")
+    let shape = arg_u32(args, "shape")
+    let p = arg_vec3(args, "point")
+    let ext = arg_vec3(args, "extent")
+    let falloff = arg_f32(args, "falloff")
+    let world_space = arg_bool(args, "world")
+
+    if !group.within(g.bits) || falloff < 0.0f32 || falloff > 1.0f32 || shape > 4u32 {
+        return .Err(RANGE)
+    }
+    let world_centres: Option<Vec<[f32; 3]>> = if world_space {
+        let owners = g.owners_from_names(rt.dispatch.now.view_of())
+        let poses = PartPoses.read(rt.collection, rt.dispatch, g, owners, physics)
+        .Some(batch_bond_world_centres(poses, g, rt.links.centre.view_of()))
+    } else {
+        .None
+    }
+    let selected = Selection.new(g.b)
+    let anywhere = group.is_empty()
+    for i in 0u64..g.b {
+        let mat_i = if i < rt.links.material.len() { rt.links.material[i] } else { 0u32 }
+        if rt.links.goal.has(i) || (material != 0u32 && material != mat_i) || (bond != 0u32 && g.bonds[i] != bond) {
+            continue
+        }
+        let .Some(ends) = g.edge[i] else { return .Err(MALFORMED) }
+        let e0 = ends[0u64].to_u64()
+        let e1 = ends[1u64].to_u64()
+        if !anywhere && !group.has(e0) && !group.has(e1) { continue }
+        let point = match world_centres {
+            .Some(wc) => wc[i]
+            .None => if i < rt.links.centre.len() { rt.links.centre[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        }
+        let diff = [point[0u64] - p[0u64], point[1u64] - p[1u64], point[2u64] - p[2u64]]
+        let r = match shape_distance(shape, diff, ext) {
+            .Ok(rv) => rv
+            .Err(c) => return .Err(c)
+        }
+        if r <= 1.0f32 {
+            selected.mark(i, 1.0f32 - r * falloff)
+        }
+    }
+    if selected.bits.count() == 0u32 { return .Err(NO_MATCH) }
+    .Ok(move selected)
+}
+
+pub fn query_select_json(
+    rt_opt: Option<view CollectionRuntime>,
+    args: std.json.Value,
+    physics: PhysicsWorld,
+) -> std.json.Value {
+    let picked = Selection.new(B)
+    let code: u32 = ABSENT
+    if rt_opt is .Some(rt) && rt.has_collection() {
+        let g = rt.build_graph()
+        match select_bonds(rt, g, args, physics) {
+            .Ok(s) => { picked = move s; code = 0u32 }
+            .Err(c) => { picked = Selection.new(g.b); code = c }
+        }
+    }
+    let o = JObj.new()
+    o.put("affected", picked.bits.to_json())
+    o.put("weights", jf32_list(picked.weights.view_of()))
+    o.put("selected", ju32(picked.bits.count()))
+    o.put("code", ju32(code))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+priv struct BondHit {
+    pub bond: u64
+    pub amount: f32
+    pub retained: f32
+    pub threshold: f32
+}
+
+/// Accumulate bond loads (`uniform` or per-bond `loads`), running preflight before committing
+/// any goal break (`damage.rs::accumulate`).
+@deterministic
+pub fn damage_accumulate(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    selection: Selection,
+    uniform: f32,
+    loads_opt: Option<[f32]>,
+    mode: u32,
+    cause: u32,
+    tick: u32,
+) -> Reply {
+    let goal = rt.links.goal.duplicate()
+    let mems = selection.bits.members()
+    let hits = Vec.with_capacity<BondHit>(mems.len())
+    let breaks = false
+    for mi in 0u64..mems.len() {
+        let i = mems[mi]
+        if i >= g.b { break }
+        if goal.has(i) { continue }
+        let amount = match loads_opt {
+            .Some(all) => all[i]
+            .None => uniform
+        }
+        let applied = amount * selection.weights[i]
+        let retained = rt.links.retained[i]
+        let threshold = rt.links.threshold[i]
+        let broken = false
+        if mode == 0u32 {
+            retained = pe_math.f32_min(retained * rt.links.retention[i] + applied, 1.0e8f32)
+            broken = retained >= threshold
+        } else if mode == 1u32 {
+            broken = applied * (0.5f32 + 0.5f32 * rt.links.brittle[i]) >= threshold
+        } else if mode == 2u32 {
+            let whole = applied >= threshold
+            threshold = pe_math.f32_max(threshold - applied, 0.00001f32)
+            broken = whole || retained >= threshold
+        } else if mode == 3u32 {
+            broken = true
+        } else if mode == 4u32 {
+            retained = pe_math.f32_max(retained - applied, 0.0f32)
+            broken = false
+        } else {
+            return Reply.fail(RANGE)
+        }
+        goal.mark(i, broken)
+        if broken { breaks = true }
+        hits.push(BondHit { bond: i, amount, retained, threshold })
+    }
+    if hits.is_empty() { return Reply.fail(NO_MATCH) }
+    if breaks {
+        let (now_f, _now_p) = rt.initial_state()
+        if g.preflight_transition(now_f, goal, rt.dispatch.goal_pins, false) is .Err(code) {
+            return Reply.fail(code)
+        }
+        rt.links.goal = move goal
+    }
+    for hi in 0u64..hits.len() {
+        let h = hits[hi]
+        rt.links.at[h.bond] = tick
+        rt.links.input[h.bond] = h.amount
+        rt.links.weight[h.bond] = selection.weights[h.bond]
+        rt.links.cause[h.bond] = cause
+        rt.links.retained[h.bond] = h.retained
+        rt.links.threshold[h.bond] = h.threshold
+    }
+    Reply.ok(hits.len().to_u32(), tick + if breaks { 1u32 } else { 0u32 })
+}
+
+@deterministic
+pub fn damage_pulse(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    selection: Selection,
+    amount: f32,
+    mode: u32,
+    cause: u32,
+    tick: u32,
+) -> Reply {
+    damage_accumulate(mut rt, g, selection, amount, .None, mode, cause, tick)
+}
+
+// ============================================================================
+// Timeline Scheduled Damage Fields (`timeline.rs`)
+// ============================================================================
+
+priv fn tl_slot_active(q: ScheduledComponent, i: u64) -> bool {
+    i < q.slots() && (q.active_mask() & (1u64 << i)) != 0u64
+}
+
+priv fn tl_find_slot(q: ScheduledComponent, req: u32) -> Option<u64> {
+    if req == 0u32 { return .None }
+    let n = q.slots()
+    for i in 0u64..n {
+        if i < q.request.len() && q.request[i] == req { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tl_strides(q: ScheduledComponent) -> (u64, u64) {
+    let slots = q.slots()
+    (q.affected.len() / slots, q.weights.len() / slots)
+}
+
+priv fn tl_read_selection(q: ScheduledComponent, i: u64) -> Selection {
+    let (words, rows) = tl_strides(q)
+    let ws = Vec.with_capacity<u32>(words)
+    for k in 0u64..words { ws.push(q.affected[i * words + k]) }
+    let wts = Vec.with_capacity<f32>(rows)
+    for k in 0u64..rows { wts.push(q.weights[i * rows + k]) }
+    Selection { bits: Flags.from_words(ws.view_of()), weights: move wts }
+}
+
+priv fn tl_write_selection(mut q: ScheduledComponent, i: u64, sel: Selection) {
+    let (words, rows) = tl_strides(q)
+    for k in 0u64..words {
+        q.affected[i * words + k] = sel.bits.word_at(k)
+    }
+    for k in 0u64..rows {
+        q.weights[i * rows + k] = if k < sel.weights.len() { sel.weights[k] } else { 0.0f32 }
+    }
+}
+
+priv fn tl_finish_slot(mut q: ScheduledComponent, i: u64, reason: u32, code: u32, tick: u32) {
+    let mask = q.active_mask() & ((1u64 << i) ^ 0xffff_ffff_ffff_ffffu64)
+    q.set_active_mask(mask)
+    q.reason[i] = reason
+    q.code[i] = code
+    q.last[i] = tick
+}
+
+pub fn timeline_enqueue(
+    mut rt: CollectionRuntime,
+    request_id: u32,
+    tick: u32,
+    pick: Selection,
+    amount: f32,
+    mode: u32,
+    cause: u32,
+    delay: u32,
+    duration: u32,
+) -> Reply {
+    if rt.scheduled.request.len() < S || rt.scheduled.affected.is_empty() || rt.scheduled.weights.is_empty() {
+        let sz = rt.size()
+        rt.scheduled.fit(sz)
+    }
+    rt.scheduled.mask_to_slots()
+    let start_u64 = tick.to_u64() + delay.to_u64()
+    if start_u64 > 0xffff_ffffu64 { return Reply.fail(RANGE) }
+    let start = start_u64.to_u32()
+    let dur_m1 = if duration > 0u32 { duration - 1u32 } else { 0u32 }
+    let end_u64 = start_u64 + dur_m1.to_u64()
+    if end_u64 > 0xffff_ffffu64 { return Reply.fail(RANGE) }
+    let end = end_u64.to_u32()
+
+    let slots = rt.scheduled.slots()
+    let chosen: Option<u64> = .None
+    let best_req: u32 = 0xffff_ffffu32
+    for i in 0u64..slots {
+        if !tl_slot_active(rt.scheduled, i) {
+            let r = rt.scheduled.request[i]
+            if chosen is .None || r < best_req {
+                chosen = .Some(i)
+                best_req = r
+            }
+        }
+    }
+    let idx: u64 = 0u64
+    if chosen is .Some(free) {
+        idx = free
+    } else if slots < MAX_SCHEDULED_FIELDS {
+        let (words, rows) = tl_strides(rt.scheduled)
+        let new_slots = slots + 1u64
+        resize_u32(mut rt.scheduled.request, new_slots, 0u32)
+        resize_u32(mut rt.scheduled.end, new_slots, 0u32)
+        resize_u32(mut rt.scheduled.start, new_slots, 0u32)
+        resize_f32(mut rt.scheduled.amount, new_slots, 0.0f32)
+        resize_u32(mut rt.scheduled.mode, new_slots, 0u32)
+        resize_u32(mut rt.scheduled.affected, new_slots * words, 0u32)
+        resize_f32(mut rt.scheduled.weights, new_slots * rows, 0.0f32)
+        resize_u32(mut rt.scheduled.cause, new_slots, 0u32)
+        resize_u32(mut rt.scheduled.reason, new_slots, 0u32)
+        resize_u32(mut rt.scheduled.last, new_slots, 0u32)
+        resize_u32(mut rt.scheduled.code, new_slots, 0u32)
+        idx = slots
+    } else {
+        return Reply.fail(BUSY)
+    }
+    rt.scheduled.request[idx] = request_id
+    rt.scheduled.start[idx] = start
+    rt.scheduled.end[idx] = end
+    rt.scheduled.amount[idx] = amount
+    rt.scheduled.mode[idx] = mode
+    rt.scheduled.cause[idx] = cause
+    rt.scheduled.code[idx] = 0u32
+    rt.scheduled.reason[idx] = 0u32
+    rt.scheduled.last[idx] = 0u32
+    tl_write_selection(mut rt.scheduled, idx, pick)
+    let mask = rt.scheduled.active_mask() | (1u64 << idx)
+    rt.scheduled.set_active_mask(mask)
+    Reply.ok(pick.bits.count(), start)
+}
+
+pub fn timeline_cancel(mut rt: CollectionRuntime, field_id: u32, tick: u32) -> Reply {
+    rt.scheduled.mask_to_slots()
+    let .Some(i) = tl_find_slot(rt.scheduled, field_id) else { return Reply.fail(NO_MATCH) }
+    if !tl_slot_active(rt.scheduled, i) { return Reply.fail(NO_MATCH) }
+    let affected = tl_read_selection(rt.scheduled, i).bits.count()
+    tl_finish_slot(mut rt.scheduled, i, TL_CANCELLED, 0u32, tick)
+    Reply.ok(affected, tick)
+}
+
+pub fn query_field_json(rt_opt: Option<view CollectionRuntime>, which: u32) -> std.json.Value {
+    if rt_opt is .Some(rt) {
+        if tl_find_slot(rt.scheduled, which) is .Some(i) {
+            let pick = tl_read_selection(rt.scheduled, i)
+            let o = JObj.new()
+            o.put("available", jbool(true))
+            o.put("active", jbool(tl_slot_active(rt.scheduled, i)))
+            o.put("field", ju32(which))
+            o.put("start", ju32(rt.scheduled.start[i]))
+            o.put("end", ju32(rt.scheduled.end[i]))
+            o.put("last", ju32(rt.scheduled.last[i]))
+            o.put("code", ju32(rt.scheduled.code[i]))
+            o.put("mode", ju32(rt.scheduled.mode[i]))
+            o.put("cause", ju32(rt.scheduled.cause[i]))
+            o.put("reason", ju32(rt.scheduled.reason[i]))
+            o.put("amount", jf32(rt.scheduled.amount[i]))
+            o.put("affected", pick.bits.to_json())
+            o.put("weights", jf32_list(pick.weights.view_of()))
+            return o.build()
+        }
+    }
+    let rows = match rt_opt {
+        .Some(rt) => rt.size().bond_rows()
+        .None => SIZE_SMALL.bond_rows()
+    }
+    let o = JObj.new()
+    o.put("available", jbool(false))
+    o.put("active", jbool(false))
+    o.put("field", ju32(which))
+    o.put("start", ju32(0u32))
+    o.put("end", ju32(0u32))
+    o.put("last", ju32(0u32))
+    o.put("code", ju32(0u32))
+    o.put("mode", ju32(0u32))
+    o.put("cause", ju32(0u32))
+    o.put("reason", ju32(0u32))
+    o.put("amount", jf32(0.0f32))
+    o.put("affected", Flags.sized(rows).to_json())
+    o.put("weights", jf32_list(Vec.filled<f32>(rows, 0.0f32).view_of()))
+    o.build()
+}
+
+pub fn timeline_schedule(mut rt: CollectionRuntime, g: Graph, tick: u32) {
+    rt.scheduled.mask_to_slots()
+    let left = rt.scheduled.active_mask()
+    if left == 0u64 { return }
+    let slots = rt.scheduled.slots()
+    while left != 0u64 {
+        let best_i: u64 = 0u64
+        let best_req: u32 = 0xffff_ffffu32
+        let found = false
+        for j in 0u64..slots {
+            if (left & (1u64 << j)) != 0u64 {
+                let r = rt.scheduled.request[j]
+                if !found || r < best_req {
+                    best_i = j; best_req = r; found = true
+                }
+            }
+        }
+        if !found { break }
+        left = left & ((1u64 << best_i) ^ 0xffff_ffff_ffff_ffffu64)
+        if tick < rt.scheduled.start[best_i] { continue }
+        if tick > rt.scheduled.end[best_i] {
+            tl_finish_slot(mut rt.scheduled, best_i, TL_DONE, 0u32, tick)
+            continue
+        }
+        let pick = tl_read_selection(rt.scheduled, best_i)
+        let amount = rt.scheduled.amount[best_i]
+        let mode = rt.scheduled.mode[best_i]
+        let cause = rt.scheduled.cause[best_i]
+        let end = rt.scheduled.end[best_i]
+        let resp = damage_pulse(mut rt, g, pick, amount, mode, cause, tick)
+        rt.scheduled.last[best_i] = tick
+        if resp.code == 0u32 {
+            if tick == end {
+                tl_finish_slot(mut rt.scheduled, best_i, TL_DONE, 0u32, tick)
+            }
+        } else if resp.code == NO_MATCH {
+            tl_finish_slot(mut rt.scheduled, best_i, TL_EXHAUSTED, NO_MATCH, tick)
+        } else {
+            tl_finish_slot(mut rt.scheduled, best_i, TL_FAILED, resp.code, tick)
+            rt.dispatch.status = resp.code
+        }
+    }
+}
+
+pub fn timeline_restore(mut rt: CollectionRuntime, g: Graph, group: PartSet, tick: u32) {
+    rt.scheduled.mask_to_slots()
+    if rt.scheduled.active_mask() == 0u64 { return }
+    let slots = rt.scheduled.slots()
+    for i in 0u64..slots {
+        if !tl_slot_active(rt.scheduled, i) { continue }
+        let pick = tl_read_selection(rt.scheduled, i)
+        for k in 0u64..g.b {
+            if g.touches(k, group) {
+                pick.bits.mark(k, false)
+                pick.weights[k] = 0.0f32
+            }
+        }
+        tl_write_selection(mut rt.scheduled, i, pick)
+        if pick.bits.count() == 0u32 {
+            tl_finish_slot(mut rt.scheduled, i, TL_RESTORED, 0u32, tick)
+        }
+    }
+}
+
+// ============================================================================
+// Clearance & Structural Commands (`damage.rs`)
+// ============================================================================
+
+pub fn shifted_clearance(
+    rt: CollectionRuntime,
+    g: Graph,
+    group: PartSet,
+    shift: [f32; 3],
+    physics: PhysicsWorld,
+) -> Result<(), u32> {
+    if !g.valid_set(group) || g.free { return .Err(RANGE) }
+    if rt.collection.support is .Some(parent) {
+        let ok = match physics.pose(parent) {
+            .Some(p) => p.enabled
+            .None => false
+        }
+        if !ok { return .Err(MISSING) }
+    }
+    let owners = g.owners_from_names(rt.dispatch.now.view_of())
+    let (p0, q) = collection_transform(rt.collection, physics)
+    let p = p0.add(pe_math.Vec3.from_array(shift))
+    let q_arr = q.to_array()
+    let max_b = physics.max_bodies + 1u64
+    let limit = if 4096u64 < max_b { 4096u64 } else { max_b }
+    let lim = if limit < 1u64 { 1u64 } else { limit }
+
+    let mems = group.members()
+    for mi in 0u64..mems.len() {
+        let i = mems[mi]
+        let half = if i < rt.collection.radius.len() { rt.collection.radius[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        if half[0u64] < 0.001f32 || half[1u64] < 0.001f32 || half[2u64] < 0.001f32 {
+            return .Err(RANGE)
+        }
+        let local = if i < rt.collection.local.len() { rt.collection.local[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        let shrunk = [
+            pe_math.f32_max(half[0u64] - 0.0005f32, 0.001f32),
+            pe_math.f32_max(half[1u64] - 0.0005f32, 0.001f32),
+            pe_math.f32_max(half[2u64] - 0.0005f32, 0.001f32),
+        ]
+        let tr = p.add(q.mul_vec3(pe_math.Vec3.from_array(local))).to_array()
+        let hits = physics.overlap_box(shrunk, tr, q_arr, rt.collection.layer, rt.collection.mask, .None, lim)
+        for hi in 0u64..hits.len() {
+            if hits[hi].penetration <= 0.0001f32 { continue }
+            let own = match g.slot_of(hits[hi].id) {
+                .Some(slot) => {
+                    if g.pool_row(slot) is .None {
+                        true
+                    } else {
+                        let pts = owners.parts_of(slot)
+                        let has_any = false
+                        for pi in 0u64..pts.len() {
+                            if group.has(pts[pi]) { has_any = true; break }
+                        }
+                        has_any
+                    }
+                }
+                .None => false
+            }
+            if !own { return .Err(BLOCKED) }
+        }
+        if hits.len() >= lim && physics.len() > lim { return .Err(BLOCKED) }
+    }
+    .Ok(())
+}
+
+pub fn clearance(rt: CollectionRuntime, g: Graph, group: PartSet, physics: PhysicsWorld) -> Result<(), u32> {
+    shifted_clearance(rt, g, group, [0.0f32, 0.0f32, 0.0f32], physics)
+}
+
+pub fn finish_restore(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    group: PartSet,
+    tick: u32,
+    physics: PhysicsWorld,
+) -> Result<(), u32> {
+    if clearance(rt, g, group, physics) is .Err(c) { return .Err(c) }
+    for i in 0u64..g.b {
+        if !g.touches(i, group) { continue }
+        rt.links.at[i] = tick
+        rt.links.input[i] = 0.0f32
+        rt.links.weight[i] = 1.0f32
+        rt.links.cause[i] = 0u32
+        rt.links.retained[i] = 0.0f32
+        rt.links.threshold[i] = rt.links.original[i]
+    }
+    timeline_restore(mut rt, g, group, tick)
+    .Ok(())
+}
+
+@deterministic
+pub fn world_center_of_mass(translation: [f32; 3], rotation: [f32; 4], local_com: [f32; 3]) -> [f32; 3] {
+    let p = pe_math.Vec3.from_array(translation)
+    let q = quat_from_arr_safe(rotation)
+    p.add(q.mul_vec3(pe_math.Vec3.from_array(local_com))).to_array()
+}
+
+priv fn field_cmd(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    args: std.json.Value,
+    request_id: u32,
+    tick: u32,
+    physics: PhysicsWorld,
+) -> Reply {
+    let pick = match select_bonds(rt, g, args, physics) {
+        .Ok(s) => move s
+        .Err(c) => return Reply.fail(c)
+    }
+    let amount = arg_f32(args, "amount")
+    let mode = arg_u32(args, "mode")
+    let cause = arg_u32(args, "cause")
+    let delay = arg_u32(args, "delay")
+    let dur_raw = arg_u32(args, "duration")
+    let duration = if dur_raw < 1u32 { 1u32 } else { dur_raw }
+    if amount < 0.0f32 || amount > 1.0e5f32 || mode > 4u32 || delay > 36_000u32 || duration > 36_000u32 {
+        return Reply.fail(RANGE)
+    }
+    if duration == 1u32 && delay == 0u32 {
+        return damage_pulse(mut rt, g, pick, amount, mode, cause, tick)
+    }
+    timeline_enqueue(mut rt, request_id, tick, pick, amount, mode, cause, delay, duration)
+}
+
+priv fn reconfigure_cmd(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    tick: u32,
+    method: str,
+    args: std.json.Value,
+    physics: PhysicsWorld,
+) -> Reply {
+    let goal = rt.links.goal.duplicate()
+    let pins = rt.dispatch.goal_pins.duplicate()
+    let mask = PartSet.sized(g.n)
+    let cause: u32 = 0u32
+    let restore = false
+    let group = match arg_set(args, "group") {
+        .Ok(s) => move s
+        .Err(c) => return Reply.fail(c)
+    }
+    group.fit(g.n)
+
+    if method == "detach" {
+        let bond = arg_u32(args, "bond")
+        if group.is_empty() == (bond == 0u32) || !group.within(g.bits) {
+            return Reply.fail(RANGE)
+        }
+        cause = arg_u32(args, "cause")
+        if bond != 0u32 {
+            let .Some(i) = g.bond_index(bond) else { return Reply.fail(NO_MATCH) }
+            goal.mark(i, true)
+        } else {
+            pins.remove(group)
+            let mems = group.members()
+            for mi in 0u64..mems.len() {
+                let part = mems[mi]
+                let ls = g.links_start(part)
+                let le = g.links_end(part)
+                for li in ls..le {
+                    let lk = g.links[li]
+                    if !group.has(lk[1u64].to_u64()) {
+                        goal.mark(lk[0u64].to_u64(), true)
+                    }
+                }
+            }
+        }
+    } else if method == "anchor" {
+        if !g.valid_set(group) || g.free { return Reply.fail(RANGE) }
+        if arg_bool(args, "release") {
+            pins.remove(group)
+        } else {
+            if !group.within(rt.dispatch.supported) { return Reply.fail(CONFLICT) }
+            pins.add(group)
+        }
+    } else if method == "connect" {
+        let .Some(i) = g.bond_index(arg_u32(args, "bond")) else { return Reply.fail(NO_MATCH) }
+        let ok = match g.edge[i] {
+            .Some(ends) => rt.dispatch.supported.has(ends[0u64].to_u64()) && rt.dispatch.supported.has(ends[1u64].to_u64())
+            .None => false
+        }
+        if !ok { return Reply.fail(CONFLICT) }
+        goal.mark(i, false)
+    } else if method == "restore" {
+        mask = if group.is_empty() { g.bits.duplicate() } else { group.duplicate() }
+        if !g.valid_set(mask) || g.free { return Reply.fail(RANGE) }
+        if rt.dispatch.effective != 0u32
+            || !Flags.eq_flags(goal, rt.links.failed)
+            || !PartSet.eq_set(pins, rt.dispatch.pins)
+            || !rt.dispatch.impulse_part.is_empty()
+        {
+            return Reply.fail(BUSY)
+        }
+        let mems = mask.members()
+        for mi in 0u64..mems.len() {
+            let part = mems[mi]
+            let ls = g.links_start(part)
+            let le = g.links_end(part)
+            for li in ls..le {
+                let lk = g.links[li]
+                let other = lk[1u64].to_u64()
+                if !mask.has(other) && !rt.dispatch.supported.has(other) {
+                    return Reply.fail(CONFLICT)
+                }
+                goal.mark(lk[0u64].to_u64(), false)
+            }
+        }
+        pins.remove(mask)
+        let anchors = rt.collection.original.duplicate()
+        anchors.keep(mask)
+        pins.add(anchors)
+        if clearance(rt, g, mask, physics) is .Err(code) { return Reply.fail(code) }
+        restore = true
+    } else {
+        return Reply.fail(RANGE)
+    }
+
+    let bonds_ch = goal.changed(rt.links.goal)
+    let anchors_ch = pins.changed(rt.dispatch.goal_pins)
+    let count = if restore { mask.count() } else { bonds_ch.count() + anchors_ch.count() }
+    if count == 0u32 { return Reply.fail(NO_MATCH) }
+    let (now_f, _now_p) = rt.initial_state()
+    if g.preflight_transition(now_f, goal, pins, restore) is .Err(code) {
+        return Reply.fail(code)
+    }
+    if restore {
+        let solved = g.solve(goal, pins)
+        let ok = match solved {
+            .Ok(lay) => mask.within(lay.supported)
+            .Err(_) => false
+        }
+        if !ok { return Reply.fail(CONFLICT) }
+        rt.links.goal = move goal
+        rt.dispatch.goal_pins = move pins
+        rt.dispatch.restoring = move mask
+        return Reply.ok(count, tick + 1u32)
+    }
+    let bm = bonds_ch.members()
+    for bi in 0u64..bm.len() {
+        let i = bm[bi]
+        if i >= g.b { break }
+        rt.links.at[i] = tick
+        rt.links.input[i] = 0.0f32
+        rt.links.weight[i] = 1.0f32
+        rt.links.cause[i] = cause
+        if !goal.has(i) {
+            rt.links.retained[i] = 0.0f32
+            rt.links.threshold[i] = rt.links.original[i]
+        }
+    }
+    rt.links.goal = move goal
+    let am = anchors_ch.members()
+    for ai in 0u64..am.len() {
+        let i = am[ai]
+        if i >= g.n { break }
+        rt.dispatch.pin_cause[i] = cause
+    }
+    rt.dispatch.goal_pins = move pins
+    Reply.ok(count, tick + 1u32)
+}
+
+pub fn damage_command(
+    mut rt: CollectionRuntime,
+    method: str,
+    args: std.json.Value,
+    request_id: u32,
+    tick: u32,
+    physics: PhysicsWorld,
+) -> Reply {
+    if !rt.dispatch.restoring.is_empty() { return Reply.fail(BUSY) }
+    if method == "cancel" {
+        return timeline_cancel(mut rt, arg_u32(args, "field"), tick)
+    }
+    if method == "impulse" {
+        let group = match arg_set(args, "group") {
+            .Ok(s) => move s
+            .Err(_) => return Reply.fail(RANGE)
+        }
+        let part = group.first() ?? MAX_PARTS
+        if group.count() != 1u32 || part >= rt.collection.count.to_u64() {
+            return Reply.fail(RANGE)
+        }
+        if !rt.dispatch.impulse_part.is_empty() { return Reply.fail(BUSY) }
+        let vec = arg_vec3(args, "vector")
+        if !finite_v3(vec) || std.f32.abs(vec[0u64]) > 1.0e6f32 || std.f32.abs(vec[1u64]) > 1.0e6f32 || std.f32.abs(vec[2u64]) > 1.0e6f32 {
+            return Reply.fail(RANGE)
+        }
+        let future = rt.dispatch.effective == tick
+        let is_sup = if future { rt.dispatch.next_supported.has(part) } else { rt.dispatch.supported.has(part) }
+        if is_sup { return Reply.fail(AUTHORITY) }
+        rt.dispatch.impulse_part.clear()
+        rt.dispatch.impulse_part.mark(part, true)
+        rt.dispatch.impulse_point = arg_vec3(args, "point")
+        rt.dispatch.impulse = vec
+        return Reply.ok(1u32, tick)
+    }
+    let g = rt.build_graph()
+    if method == "apply" {
+        field_cmd(mut rt, g, args, request_id, tick, physics)
+    } else {
+        reconfigure_cmd(mut rt, g, tick, method, args, physics)
+    }
+}
+
+// ============================================================================
+// Contact Index & Impulse Reduction (`contact.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ContactRef {
+    pub event_idx: u64
+    pub side: u8 // 0 => other is b, 1 => other is a
+}
+
+pub struct ContactIndex {
+    pub by_body: pe_codec.SortedMap<Vec<ContactRef>>
+}
+
+pub fn ContactIndex.new(events: [ContactEvent]) -> ContactIndex {
+    let by_body = pe_codec.SortedMap.new<Vec<ContactRef>>()
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        let list_a = match by_body.remove(ev.a) {
+            .Some(v) => move v
+            .None => Vec.new<ContactRef>()
+        }
+        list_a.push(ContactRef { event_idx: i, side: 0u8 })
+        let _ = by_body.insert(ev.a.clone(), move list_a)
+        if ev.b != ev.a {
+            let list_b = match by_body.remove(ev.b) {
+                .Some(v) => move v
+                .None => Vec.new<ContactRef>()
+            }
+            list_b.push(ContactRef { event_idx: i, side: 1u8 })
+            let _ = by_body.insert(ev.b.clone(), move list_b)
+        }
+    }
+    ContactIndex { by_body: move by_body }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BondLoad {
+    pub centre: [f32; 3]
+    pub input: f32
+    pub dose: f32
+}
+
+pub struct ContactImpacts {
+    pub rate: f32
+    pub radius: f32
+    pub floor: f32
+    pub poses: Option<PartPoses>
+    priv loads: Vec<BondLoad>
+    pub count: u32
+}
+
+pub fn ContactImpacts.new(rt: CollectionRuntime, g: Graph, min_impact_floor: f32) -> ContactImpacts {
+    let rate = if g.b > 0u64 && rt.dispatch.restoring.is_empty() { rt.collection.impulse_scale } else { 0.0f32 }
+    let floor = pe_math.f32_max(rt.collection.impact_floor, min_impact_floor)
+    ContactImpacts {
+        rate
+        radius: rt.collection.impact_radius
+        floor
+        poses: .None
+        loads: Vec.new<BondLoad>()
+        count: 0u32
+    }
+}
+
+pub fn ContactImpacts.ensure_poses(
+    mut imp: ContactImpacts,
+    rt: CollectionRuntime,
+    g: Graph,
+    owners: Owners,
+    physics: PhysicsWorld,
+) {
+    if imp.poses is .None {
+        imp.poses = .Some(PartPoses.read(rt.collection, rt.dispatch, g, owners, physics))
+    }
+}
+
+pub fn ContactImpacts.member(
+    mut imp: ContactImpacts,
+    rt: CollectionRuntime,
+    g: Graph,
+    owners: Owners,
+    slot: u32,
+    point: [f32; 3],
+    physics: PhysicsWorld,
+) -> u64 {
+    let parts = owners.parts_of(slot)
+    if parts.is_empty() { return 0u64 }
+    let best = parts[0u64]
+    if parts.len() == 1u64 { return best }
+    imp.ensure_poses(rt, g, owners, physics)
+    let .Some(pose) = imp.poses else { return best }
+    let p = pose.rotation[best].conjugate().mul_vec3(pe_math.Vec3.from_array(point).sub(pose.origin[best]))
+    let nearest = 3.4028234e38f32
+    for pi in 0u64..parts.len() {
+        let i = parts[pi]
+        let centre = pe_math.Vec3.from_array(if i < rt.collection.local.len() { rt.collection.local[i] } else { [0.0f32, 0.0f32, 0.0f32] })
+        let half = pe_math.Vec3.from_array(if i < rt.collection.radius.len() { rt.collection.radius[i] } else { [0.0f32, 0.0f32, 0.0f32] })
+        let d = p.sub(centre).abs().sub(half).max(pe_math.Vec3.zero())
+        let dist = d.length_squared()
+        if dist < nearest {
+            best = i
+            nearest = dist
+        }
+    }
+    best
+}
+
+pub fn ContactImpacts.add(
+    mut imp: ContactImpacts,
+    rt: CollectionRuntime,
+    g: Graph,
+    owners: Owners,
+    body_a: Option<u32>,
+    body_b: Option<u32>,
+    point: [f32; 3],
+    impulse: f32,
+    physics: PhysicsWorld,
+) {
+    if impulse <= imp.floor || imp.radius <= 0.0f32 || imp.rate <= 0.0f32 { return }
+    imp.ensure_poses(rt, g, owners, physics)
+    if imp.loads.is_empty() {
+        let .Some(pose) = imp.poses else { return }
+        let wc = batch_bond_world_centres(pose, g, rt.links.centre.view_of())
+        for k in 0u64..g.b {
+            imp.loads.push(BondLoad { centre: wc[k], input: 0.0f32, dose: 0.0f32 })
+        }
+    }
+    let scale = pe_math.f32_min((impulse - imp.floor) * imp.rate, 100_000.0f32)
+    let p = pe_math.Vec3.from_array(point)
+    let r2 = imp.radius * imp.radius
+    let any = false
+    let bodies: [Option<u32>; 2] = [body_a, body_b]
+    for bi in 0u64..2u64 {
+        let .Some(slot) = bodies[bi] else { continue }
+        let pts = owners.parts_of(slot)
+        for pi in 0u64..pts.len() {
+            let part = pts[pi]
+            let ls = g.links_start(part)
+            let le = g.links_end(part)
+            for li in ls..le {
+                let lk = g.links[li]
+                let k = lk[0u64].to_u64()
+                let other = lk[1u64].to_u64()
+                let other_slot = owners.slot[other]
+                let other_in_bodies = (body_a == .Some(other_slot)) || (body_b == .Some(other_slot))
+                if rt.links.goal.has(k) || (other < part && other_in_bodies) { continue }
+                let d2 = pe_math.Vec3.from_array(imp.loads[k].centre).sub(p).length_squared()
+                if d2 >= r2 { continue }
+                let weight = 1.0f32 - sqrt_f32_safe(d2) / imp.radius
+                if weight > 0.0f32 {
+                    imp.loads[k].input = imp.loads[k].input + scale
+                    imp.loads[k].dose = imp.loads[k].dose + scale * weight
+                    any = true
+                }
+            }
+        }
+    }
+    if any { imp.count += 1u32 }
+}
+
+pub fn ContactImpacts.finish(imp: ContactImpacts, mut rt: CollectionRuntime, g: Graph, tick: u32) {
+    let count: u32 = 0u32
+    if imp.count > 0u32 {
+        let selected = Selection.new(g.b)
+        let inputs = Vec.filled<f32>(g.b, 0.0f32)
+        for k in 0u64..imp.loads.len() {
+            let ld = imp.loads[k]
+            if ld.input > 0.0f32 {
+                selected.mark(k, ld.dose / ld.input)
+                inputs[k] = pe_math.f32_min(ld.input, 100_000.0f32)
+            }
+        }
+        let resp = damage_accumulate(mut rt, g, selected, 0.0f32, .Some(inputs.view_of()), 0u32, EV_HIT, tick)
+        if resp.code == 0u32 {
+            count = resp.count
+        } else if resp.code != NO_MATCH {
+            rt.dispatch.status = resp.code
+        }
+    }
+    rt.dispatch.impact_count = imp.count
+    rt.dispatch.loaded_bonds = count
+}
+
+/// Filter & rank up to `CONTACT_PAGE` contacts on one actor body.
+pub fn choose_contacts(events: [ContactEvent], refs: [ContactRef], ignores: [bool]) -> (u64, u32) {
+    let n = refs.len()
+    if n <= RANK_KEEP {
+        let mask: u64 = 0u64
+        for i in 0u64..n {
+            let ev = events[refs[i].event_idx]
+            if !ignores[i] && !ev.sensor && !(ev.phase is .End) {
+                mask = mask | (1u64 << i)
+            }
+        }
+        return (mask, 0u32)
+    }
+    let rows = Vec.with_capacity<ContactRankRow>(n)
+    for i in 0u64..n {
+        let ev = events[refs[i].event_idx]
+        if !ignores[i] && !ev.sensor && !(ev.phase is .End) {
+            rows.push(ContactRankRow {
+                index: i
+                begin: ev.phase is .Begin
+                impulse: ev.impulse
+            })
+        }
+    }
+    rank_strongest(rows.view_of())
+}
+
+// ============================================================================
+// Two-Phase Handoff & Post-Physics Observation (`dispatch.rs`)
+// ============================================================================
+
+priv fn check_body(
+    collection_id: str,
+    body_id: str,
+    mask: PartSet,
+    dynamic: bool,
+    active: bool,
+    physics: PhysicsWorld,
+    nodes: pe_codec.SortedMap<NodeComponent>,
+) -> Result<(), u32> {
+    let .Some(rec) = physics.body_view(body_id) else { return .Err(MISSING) }
+    if rec.pose.enabled != active { return .Err(CONFLICT) }
+    let kind_ok = if dynamic { rec.def.kind is .Dynamic } else { rec.def.kind is .Kinematic }
+    if !kind_ok { return .Err(MALFORMED) }
+    let .Some(node) = nodes.get_view(body_id) else { return .Err(AUTHORITY) }
+    let owner_ok = match node.owner {
+        .Some(o) => o == collection_id
+        .None => false
+    }
+    if !owner_ok || !PartSet.eq_set(node.members, mask) { return .Err(AUTHORITY) }
+    .Ok(())
+}
+
+priv fn verify_bodies(
+    rt: CollectionRuntime,
+    g: Graph,
+    owners: Owners,
+    physics: PhysicsWorld,
+    nodes: pe_codec.SortedMap<NodeComponent>,
+) -> Result<(), u32> {
+    for row in 0u64..g.masks.len() {
+        let .Some(id) = g.pool[row] else { return .Err(MALFORMED) }
+        let slot = (g.n + row).to_u32()
+        let pts = owners.parts_of(slot)
+        let mask = g.masks[row]
+        for pi in 0u64..pts.len() {
+            if !mask.has(pts[pi]) { return .Err(CONFLICT) }
+        }
+        let carried = pts.len().to_u32()
+        if carried != 0u32 && carried != mask.count() { return .Err(CONFLICT) }
+        if check_body(rt.id, id, mask, true, carried != 0u32, physics, nodes) is .Err(c) {
+            return .Err(c)
+        }
+    }
+    let own = PartSet.sized(g.n)
+    for i in 0u64..g.hold.len() {
+        if g.hold[i] is .Some(id) {
+            own.mark(i, true)
+            let res = check_body(rt.id, id, own, false, owners.slot[i] == i.to_u32(), physics, nodes)
+            own.mark(i, false)
+            if res is .Err(c) { return .Err(c) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn announce_handoff(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    tick: u32,
+    next: GraphLayout,
+    plan: Flags,
+    pins: PartSet,
+    physics: PhysicsWorld,
+) {
+    let previous = g.owners_from_names(rt.dispatch.now.view_of())
+    let positions = PartPoses.read(rt.collection, rt.dispatch, g, next.owners, physics)
+    let moved = PartSet.sized(g.n)
+    let origin = Vec.filled<u32>(g.n, 0u32)
+
+    let changed = plan.changed(rt.links.failed).members()
+    for ci in 0u64..changed.len() {
+        let k = changed[ci]
+        if k >= g.b { break }
+        let .Some(ends) = g.edge[k] else { continue }
+        let i = ends[0u64].to_u64()
+        let j = ends[1u64].to_u64()
+        let broken = plan.has(k)
+        let cause = if k < rt.links.cause.len() { rt.links.cause[k] } else { 0u32 }
+        let inp = if k < rt.links.input.len() { rt.links.input[k] } else { 0.0f32 }
+        let w = if k < rt.links.weight.len() { rt.links.weight[k] } else { 0.0f32 }
+        let centre = if k < rt.links.centre.len() { rt.links.centre[k] } else { [0.0f32, 0.0f32, 0.0f32] }
+        let mat = if k < rt.links.material.len() { rt.links.material[k] } else { 0u32 }
+        push_regular_event(mut rt.history, tick, DestructionEvent {
+            kind: if broken { EV_BREAK } else { EV_REPAIR }
+            part: g.part_ids[i]
+            bond: g.bonds[k]
+            point: positions.world_point(i, centre)
+            cause
+            material: mat
+            input: inp
+            applied: inp * w
+        })
+        if broken {
+            origin[i] = cause
+            origin[j] = cause
+        }
+    }
+
+    let previous_pins = rt.dispatch.pins.duplicate()
+    let restoring = rt.dispatch.restoring.duplicate()
+    for i in 0u64..g.n {
+        let before = previous.slot[i]
+        let body = next.owners.slot[i]
+        let anchored = previous_pins.has(i) != pins.has(i)
+        if before == body && !anchored && !restoring.has(i) { continue }
+        let local = if i < rt.collection.local.len() { rt.collection.local[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        let point = positions.world_point(i, local)
+        let mat = if i < rt.collection.material.len() { rt.collection.material[i] } else { 0u32 }
+        if restoring.has(i) {
+            push_regular_event(mut rt.history, tick, DestructionEvent {
+                kind: EV_RESTORE, part: g.part_ids[i], bond: 0u32, point,
+                cause: 0u32, material: mat, input: 0.0f32, applied: 0.0f32,
+            })
+        } else if anchored {
+            let pc = if i < rt.dispatch.plan_pin_cause.len() { rt.dispatch.plan_pin_cause[i] } else { 0u32 }
+            origin[i] = pc
+            push_regular_event(mut rt.history, tick, DestructionEvent {
+                kind: EV_ANCHOR, part: g.part_ids[i], bond: 0u32, point,
+                cause: pc, material: mat, input: 0.0f32, applied: if pins.has(i) { 1.0f32 } else { 0.0f32 },
+            })
+        }
+        if before == body { continue }
+        moved.mark(i, true)
+        if body == NONE || next.supported.has(i) || next.owners.first_part(body) != .Some(i) { continue }
+        let body_parts = next.owners.parts_of(body)
+        let dcause: u32 = 0u32
+        for bi in 0u64..body_parts.len() {
+            let c = origin[body_parts[bi]]
+            if c != 0u32 { dcause = c; break }
+        }
+        push_regular_event(mut rt.history, tick, DestructionEvent {
+            kind: EV_DETACH, part: g.part_ids[i], bond: 0u32, point,
+            cause: dcause, material: mat, input: 0.0f32, applied: 0.0f32,
+        })
+    }
+
+    rt.dispatch.sleep.remove(moved)
+    rt.dispatch.landed.remove(moved)
+    rt.submerged.remove(moved)
+    rt.dispatch.moved = move moved
+}
+
+@overflow(wrap)
+priv fn accept_handoff(
+    mut rt: CollectionRuntime,
+    g: Graph,
+    tick: u32,
+    physics: PhysicsWorld,
+    nodes: pe_codec.SortedMap<NodeComponent>,
+) -> Result<(), u32> {
+    if rt.dispatch.commit != tick { return .Err(MISSING) }
+    let cancelled = rt.dispatch.abort
+    let restoring = rt.dispatch.restoring.duplicate()
+    if cancelled != 0u32 {
+        if restoring.is_empty() { return .Err(CONFLICT) }
+        if verify_bodies(rt, g, g.owners_from_names(rt.dispatch.now.view_of()), physics, nodes) is .Err(c) {
+            return .Err(c)
+        }
+        rt.links.goal = rt.links.failed.duplicate()
+        rt.dispatch.plan = rt.links.failed.duplicate()
+        rt.dispatch.next = clone_vec_opt_str(rt.dispatch.now.view_of())
+        rt.dispatch.next_supported = rt.dispatch.supported.duplicate()
+        rt.dispatch.goal_pins = rt.dispatch.pins.duplicate()
+        rt.dispatch.plan_pins = rt.dispatch.pins.duplicate()
+        rt.dispatch.status = cancelled
+        rt.dispatch.last_code = cancelled
+        rt.dispatch.moved.clear()
+        rt.dispatch.commit = 0u32
+        rt.dispatch.effective = 0u32
+        rt.dispatch.restoring.clear()
+        rt.dispatch.abort = 0u32
+        rt.dispatch.last_affected = 0u32
+        rt.dispatch.last_tick = 0u32
+        return .Ok(())
+    }
+    let failed = rt.dispatch.plan.duplicate()
+    let pins = rt.dispatch.plan_pins.duplicate()
+    let next = match g.solve(failed, pins) {
+        .Ok(l) => move l
+        .Err(c) => return .Err(c)
+    }
+    if !Owners.eq_owners(next.owners, g.owners_from_names(rt.dispatch.next.view_of()))
+        || !PartSet.eq_set(next.supported, rt.dispatch.next_supported)
+        || !next.cuts.is_empty()
+    {
+        return .Err(CONFLICT)
+    }
+    if verify_bodies(rt, g, next.owners, physics, nodes) is .Err(c) { return .Err(c) }
+    if !restoring.is_empty() {
+        if finish_restore(mut rt, g, restoring, tick, physics) is .Err(c) { return .Err(c) }
+    }
+    announce_handoff(mut rt, g, tick, next, failed, pins, physics)
+    rt.links.failed = move failed
+    g.write_owner_names(next.owners, mut rt.dispatch.now)
+    rt.dispatch.load = next.count
+    rt.dispatch.supported = next.supported.duplicate()
+    rt.dispatch.pins = move pins
+    rt.dispatch.topology = rt.dispatch.topology + 1u32
+    rt.dispatch.restoring.clear()
+    rt.dispatch.effective = 0u32
+    rt.dispatch.commit = 0u32
+    .Ok(())
+}
+
+priv fn divide_causes(mut rt: CollectionRuntime, g: Graph, next: GraphLayout, step: Flags, tick: u32) {
+    let cause = Vec.filled<u32>(g.n, 0u32)
+    let ch = step.changed(rt.links.failed).members()
+    for ci in 0u64..ch.len() {
+        let k = ch[ci]
+        if k < g.b && step.has(k) {
+            if g.edge[k] is .Some(ends) {
+                let c_k = rt.links.cause[k]
+                let g0 = next.group[ends[0u64].to_u64()]
+                if g0 != NONE && cause[g0.to_u64()] == 0u32 { cause[g0.to_u64()] = c_k }
+                let g1 = next.group[ends[1u64].to_u64()]
+                if g1 != NONE && cause[g1.to_u64()] == 0u32 { cause[g1.to_u64()] = c_k }
+            }
+        }
+    }
+    let pch = rt.dispatch.pins.changed(rt.dispatch.goal_pins).members()
+    for pi in 0u64..pch.len() {
+        let part = pch[pi]
+        if part >= g.n { break }
+        let gp = next.group[part]
+        if gp != NONE && cause[gp.to_u64()] == 0u32 { cause[gp.to_u64()] = rt.dispatch.pin_cause[part] }
+    }
+    for ci in 0u64..next.cuts.len() {
+        let k = next.cuts[ci].to_u64()
+        let .Some(ends) = g.edge[k] else { continue }
+        rt.links.at[k] = tick
+        rt.links.input[k] = 0.0f32
+        rt.links.weight[k] = 1.0f32
+        rt.links.cause[k] = cause[next.group[ends[0u64].to_u64()].to_u64()]
+    }
+}
+
+priv fn propose_handoff(mut rt: CollectionRuntime, g: Graph, tick: u32) -> Result<(), u32> {
+    let restore = !rt.dispatch.restoring.is_empty()
+    let pending = rt.links.failed.difference_count(rt.links.goal)
+        + rt.dispatch.goal_pins.difference_count(rt.dispatch.pins)
+    rt.dispatch.pending = pending
+    if pending == 0u32 && !restore { return .Ok(()) }
+    let step = if restore {
+        rt.links.goal.duplicate()
+    } else {
+        g.next_step(rt.links.failed, rt.links.goal)
+    }
+    let next = match g.solve(step, rt.dispatch.goal_pins) {
+        .Ok(l) => move l
+        .Err(c) => return .Err(c)
+    }
+    if !next.cuts.is_empty() {
+        divide_causes(mut rt, g, next, step, tick)
+        for ci in 0u64..next.cuts.len() {
+            let k = next.cuts[ci].to_u64()
+            step.mark(k, true)
+            rt.links.goal.mark(k, true)
+        }
+        rt.dispatch.pending += next.cuts.len().to_u32()
+    }
+    g.write_owner_names(next.owners, mut rt.dispatch.next)
+    rt.dispatch.next_supported = next.supported.duplicate()
+    rt.dispatch.plan = move step
+    rt.dispatch.plan_pins = rt.dispatch.goal_pins.duplicate()
+    rt.dispatch.plan_pin_cause = clone_vec_u32(rt.dispatch.pin_cause.view_of())
+    rt.dispatch.effective = tick + 1u32
+    .Ok(())
+}
+
+/// Pre-physics assembly step (`dispatch.rs::before`).
+pub fn dispatch_before(
+    mut rt: CollectionRuntime,
+    tick: u32,
+    mut physics: PhysicsWorld,
+    nodes: pe_codec.SortedMap<NodeComponent>,
+) -> Result<(), u32> {
+    rt.normalize()
+    let g = rt.build_graph()
+    let waiting = rt.dispatch.effective
+    if rt.dispatch.state_tick == 0u32 {
+        if g.validate(rt.links.threshold.view_of()) is .Err(c) { return .Err(c) }
+        let initial = match g.solve(rt.links.failed, rt.dispatch.pins) {
+            .Ok(l) => move l
+            .Err(c) => return .Err(c)
+        }
+        if !Owners.eq_owners(initial.owners, g.owners_from_names(rt.dispatch.now.view_of()))
+            || !PartSet.eq_set(initial.supported, rt.dispatch.supported)
+            || !initial.cuts.is_empty()
+        {
+            return .Err(CONFLICT)
+        }
+        if verify_bodies(rt, g, initial.owners, physics, nodes) is .Err(c) { return .Err(c) }
+        rt.dispatch.load = initial.count
+    }
+    if waiting != 0u32 {
+        if waiting != tick { return .Err(STALE) }
+        if accept_handoff(mut rt, g, tick, physics, nodes) is .Err(c) { return .Err(c) }
+    } else if !rt.dispatch.moved.is_empty() {
+        rt.dispatch.moved.clear()
+    }
+
+    if !rt.dispatch.impulse_part.is_empty() {
+        if !g.valid_set(rt.dispatch.impulse_part) || rt.dispatch.impulse_part.count() != 1u32 {
+            return .Err(RANGE)
+        }
+        if rt.dispatch.impulse_part.first() is .Some(i) {
+            if i < rt.dispatch.now.len() {
+                if rt.dispatch.now[i] is .Some(actor) {
+                    if !physics.apply_impulse_at(actor, rt.dispatch.impulse, rt.dispatch.impulse_point) {
+                        return .Err(RANGE)
+                    }
+                }
+            }
+        }
+        rt.dispatch.impulse_part.clear()
+    }
+
+    if rt.collection.support is .Some(parent) {
+        let enabled = match physics.pose(parent) {
+            .Some(p) => p.enabled
+            .None => false
+        }
+        if !enabled {
+            let empty_pins = PartSet.sized(g.n)
+            let (now_f, _now_p) = rt.initial_state()
+            if g.preflight_transition(now_f, rt.links.goal, empty_pins, false) is .Err(c) {
+                return .Err(c)
+            }
+            rt.dispatch.goal_pins.clear()
+        }
+    }
+
+    if rt.dispatch.restoring.is_empty() {
+        timeline_schedule(mut rt, g, tick)
+    }
+    if propose_handoff(mut rt, g, tick) is .Err(c) { return .Err(c) }
+    rt.dispatch.state_tick = tick
+    .Ok(())
+}
+
+/// Optional water height sampler closure input for post-physics splash entry (`WaterField` hook).
+pub struct WaterHeightOverride {
+    pub active: bool
+    pub surface_y: f32
+}
+
+pub fn WaterHeightOverride.none() -> WaterHeightOverride {
+    WaterHeightOverride { active: false, surface_y: 0.0f32 }
+}
+
+/// Post-physics assembly step (`dispatch.rs::after`).
+pub fn dispatch_after(
+    mut rt: CollectionRuntime,
+    tick: u32,
+    physics: PhysicsWorld,
+    contacts: ContactIndex,
+    water: WaterHeightOverride,
+    couple_ocean: bool,
+    min_impact_floor: f32,
+) -> Result<(), u32> {
+    rt.normalize()
+    let g = rt.build_graph()
+    let owners = g.owners_from_names(rt.dispatch.now.view_of())
+    let log = Observations.new(tick, rt.size())
+    let count: u32 = 0u32
+    let dropped: u32 = 0u32
+    let loads = ContactImpacts.new(rt, g, min_impact_floor)
+    let overflow: u32 = 0u32
+    let splash_enabled = couple_ocean && water.active && match rt.debris {
+        .Some(d) => d.splash
+        .None => false
+    }
+
+    for i in 0u64..g.n {
+        let slot = owners.slot[i]
+        if slot == NONE { return .Err(MISSING) }
+        if owners.first_part(slot) != .Some(i) { continue }
+        let .Some(actor) = g.body_of(slot) else { return .Err(MISSING) }
+        let .Some(rec) = physics.body_view(actor) else { return .Err(MISSING) }
+        let pose = rec.pose
+        if !pose.enabled { return .Err(CONFLICT) }
+        let dynamic = rec.def.kind is .Dynamic
+        let part_id = g.part_ids[i]
+        let part_mat = if i < rt.collection.material.len() { rt.collection.material[i] } else { 0u32 }
+        let slot_parts = owners.parts_of(slot)
+
+        if dynamic {
+            let any_sleep = false
+            for pi in 0u64..slot_parts.len() {
+                if rt.dispatch.sleep.has(slot_parts[pi]) { any_sleep = true; break }
+            }
+            if pose.sleeping != any_sleep {
+                for pi in 0u64..slot_parts.len() { rt.dispatch.sleep.mark(slot_parts[pi], pose.sleeping) }
+                log.push(mut rt.history, DestructionEvent {
+                    kind: if pose.sleeping { EV_SLEEP } else { EV_WAKE }
+                    part: part_id, bond: 0u32, point: pose.translation,
+                    cause: 0u32, material: part_mat, input: 0.0f32, applied: 0.0f32,
+                })
+            }
+            if splash_enabled {
+                let in_water = pose.translation[1u64] <= water.surface_y
+                let any_sub = false
+                for pi in 0u64..slot_parts.len() {
+                    if rt.submerged.has(slot_parts[pi]) { any_sub = true; break }
+                }
+                if in_water != any_sub {
+                    for pi in 0u64..slot_parts.len() { rt.submerged.mark(slot_parts[pi], in_water) }
+                    if in_water {
+                        log.push(mut rt.history, DestructionEvent {
+                            kind: EV_ENTER
+                            part: part_id, bond: 0u32, point: pose.translation,
+                            cause: 0u32, material: part_mat, input: 0.0f32, applied: 0.0f32,
+                        })
+                    }
+                }
+            }
+        }
+
+        let .Some(rows_view) = contacts.by_body.get_view(actor) else { continue }
+        let total_for_actor = rows_view.len()
+        if total_for_actor > CONTACT_PAGE { overflow += 1u32 }
+        let take_n = if total_for_actor < CONTACT_PAGE { total_for_actor } else { CONTACT_PAGE }
+        let page_refs = Vec.with_capacity<ContactRef>(take_n)
+        let page_siblings = Vec.with_capacity<Option<u64>>(take_n)
+        let page_ignores = Vec.with_capacity<bool>(take_n)
+        for ci in 0u64..take_n {
+            let cr = rows_view[ci]
+            let ev = physics.events[cr.event_idx]
+            let other_id = if cr.side == 0u8 { ev.b } else { ev.a }
+            let sib: Option<u64> = match g.slot_of(other_id) {
+                .Some(os) => owners.first_part(os)
+                .None => .None
+            }
+            page_refs.push(cr)
+            page_siblings.push(sib)
+            page_ignores.push(!dynamic && (sib is .Some(_)))
+        }
+        let (chosen_mask, omitted) = choose_contacts(physics.events.view_of(), page_refs.view_of(), page_ignores.view_of())
+        dropped += omitted
+        let chosen = chosen_mask
+        while chosen != 0u64 {
+            let idx = ctz_u64(chosen).to_u64()
+            chosen = chosen & (chosen - 1u64)
+            let cr = page_refs[idx]
+            let cev = physics.events[cr.event_idx]
+            let other_id = if cr.side == 0u8 { cev.b } else { cev.a }
+            let sib = page_siblings[idx]
+            if !dynamic && (sib is .Some(_)) { continue }
+            let first = match sib {
+                .None => true
+                .Some(j) => owners.slot[j] == j.to_u32() || i < j
+            }
+            if first { count += 1u32 }
+            let is_begin = (cev.phase is .Begin) && first
+            let any_landed = false
+            for pi in 0u64..slot_parts.len() {
+                if rt.dispatch.landed.has(slot_parts[pi]) { any_landed = true; break }
+            }
+            let is_landing = dynamic
+                && std.f32.abs(cev.normal[1u64]) >= 0.55f32
+                && cev.point[1u64] <= pose.translation[1u64]
+                && cev.impulse > 0.0f32
+                && !any_landed
+            if !is_begin && !is_landing { continue }
+            let mem = loads.member(rt, g, owners, slot, cev.point, physics)
+            let hit_part = g.part_ids[mem]
+            let hit_mat = if mem < rt.collection.material.len() { rt.collection.material[mem] } else { 0u32 }
+            let hit_cause = entity_key(other_id)
+            if is_begin {
+                log.push(mut rt.history, DestructionEvent {
+                    kind: EV_CONTACT
+                    part: hit_part, bond: 0u32, point: cev.point,
+                    cause: hit_cause, material: hit_mat, input: cev.impulse, applied: 0.0f32,
+                })
+                let other_slot: Option<u32> = match sib {
+                    .Some(j) => {
+                        let os = owners.slot[j]
+                        if os != slot { .Some(os) } else { .None }
+                    }
+                    .None => .None
+                }
+                loads.add(rt, g, owners, .Some(slot), other_slot, cev.point, cev.impulse, physics)
+            }
+            if is_landing {
+                log.push(mut rt.history, DestructionEvent {
+                    kind: EV_LAND
+                    part: hit_part, bond: 0u32, point: cev.point,
+                    cause: hit_cause, material: hit_mat, input: cev.impulse, applied: 0.0f32,
+                })
+                for pi in 0u64..slot_parts.len() { rt.dispatch.landed.mark(slot_parts[pi], true) }
+            }
+        }
+    }
+
+    loads.finish(mut rt, g, tick)
+    let appended = log.finish(mut rt.history, mut rt.contact_tail)
+    rt.dispatch.contact_count = count
+    rt.dispatch.truncated = dropped
+    rt.dispatch.extra_contacts = appended
+    rt.dispatch.overflow_bodies = overflow
+    .Ok(())
+}

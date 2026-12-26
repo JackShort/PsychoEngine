@@ -1,0 +1,361 @@
+/// Cosmetic distant-clip continuation and motion capture without global mutable state.
+/// Exact 1:1 port of `plugins/cloth/src/distance.rs` (`f51dca77f`).
+namespace pe_cloth
+
+pub fn distance_enabled(qr_opt: Option<QualityRangeComponent>) -> bool {
+    match qr_opt {
+        .Some(q) => q.distant[1u64] > 0.0f32
+        .None => false
+    }
+}
+
+pub fn distance_query_json(p: Sheet, qr_opt: Option<QualityRangeComponent>) -> std.json.Value {
+    let q = match qr_opt { .Some(v) => v.clone_comp(), .None => QualityRangeComponent.default() }
+    let mode = q.representation
+    let ready = !p.owner.is_empty() && !p.authority && p.tick != 0u32 && p.active && mode != 0u32
+    let obj = jobj_empty()
+    jset(mut obj, "ready", jbool(ready))
+    jset(mut obj, "authority", jbool(p.authority))
+    jset(mut obj, "tick", ju32(p.tick))
+    jset(mut obj, "instance", ju32(if p.owner.is_empty() { 0u32 } else { fnv1a_32(p.owner) }))
+    jset(mut obj, "active", jbool(p.active))
+    jset(mut obj, "mode", ju32(if ready { mode } else { 0u32 }))
+    jset(mut obj, "refusal", ju32(if ready { q.refusal } else { 0u32 }))
+    jset(mut obj, "distance", jf32(q.distance))
+    jset(mut obj, "near", jf32(q.near))
+    jset(mut obj, "far", jf32(q.far))
+    jset(mut obj, "distant", jvec2(q.distant))
+    jset(mut obj, "steps", ju32(p.substeps))
+    jset(mut obj, "iterations", ju32(p.iterations))
+    obj
+}
+
+@deterministic @inline @overflow(wrap)
+priv fn dmix(h: u32, v: u32) -> u32 {
+    (h ^ v) * 16_777_619u32
+}
+
+@deterministic @inline
+priv fn dmix_xyz(h: u32, p: pe_math.Vec3) -> u32 {
+    let h1 = dmix(h, std.f32.to_bits(p.x))
+    let h2 = dmix(h1, std.f32.to_bits(p.y))
+    dmix(h2, std.f32.to_bits(p.z))
+}
+
+@deterministic
+priv fn distance_before(p: Sheet, d: Data, c: PanelFabric, tick: u32, gravity: pe_math.Vec3) -> u32 {
+    let h = fnv1a_32("cloth-motion-1")
+    h = dmix(h, fnv1a_32(p.owner))
+    h = dmix(h, p.tick)
+    h = dmix(h, p.topology)
+    h = dmix(h, p.binding)
+    h = dmix(h, p.n)
+    h = dmix(h, p.events)
+    h = dmix(h, tick)
+    h = dmix(h, std.f32.to_bits(c.pressure))
+    h = dmix(h, std.f32.to_bits(c.skin))
+    h = dmix(h, std.f32.to_bits(d.surface.lift))
+    h = dmix_xyz(h, gravity)
+    h = dmix_xyz(h, p.origin.sub(d.frame))
+    h = dmix_xyz(h, p.rebase.add(d.frame))
+    h = dmix_xyz(h, c.wind)
+    for i in 0u64..p.n.to_u64() {
+        h = dmix_xyz(dmix_xyz(h, p.x[i]), p.v[i])
+        h = dmix(h, p.pinned[i])
+        let fab = d.textile.fabric[i]
+        for k in 0u64..4u64 { h = dmix(h, std.f32.to_bits(fab[k])) }
+    }
+    for i in 0u64..d.surface.edges.to_u64() {
+        let comp = d.textile.compliance[i]
+        for k in 0u64..4u64 { h = dmix(h, std.f32.to_bits(comp[k])) }
+        let gr = d.textile.grain[i]
+        h = dmix(h, std.f32.to_bits(gr[0u64]))
+        h = dmix(h, std.f32.to_bits(gr[1u64]))
+    }
+    for i in 0u64..d.surface.bends.to_u64() {
+        h = dmix(h, std.f32.to_bits(d.textile.bend[i]))
+    }
+    for i in 0u64..p.edits.len() {
+        let ed = p.edits[i]
+        h = dmix(dmix(dmix(h, ed.property), ed.region_id), std.f32.to_bits(ed.value))
+    }
+    for i in 0u64..p.mounts.to_u64() {
+        let a = p.bind[i]
+        h = dmix(dmix(h, a.id), if a.attached { 1u32 } else { 0u32 })
+    }
+    for i in 0u64..p.seams.to_u64() {
+        let w = p.weld[i]
+        h = dmix(dmix(dmix(h, w.id), w.segment), w.cause)
+    }
+    h
+}
+
+@deterministic
+priv fn distance_digest(p: Sheet, before_hash: u32) -> u32 {
+    let h = dmix(dmix_xyz(before_hash, p.m.wind), std.f32.to_bits(p.m.pascals))
+    for i in 0u64..p.n.to_u64() {
+        h = dmix(dmix_xyz(dmix_xyz(h, p.x[i]), p.v[i]), p.pinned[i])
+    }
+    h
+}
+
+priv fn clip_read_f(w: [u32], idx: u64) -> Result<f32, u32> {
+    let f = std.f32.from_bits(w[idx])
+    if !std.f32.is_finite(f) { return .Err(13u32) }
+    .Ok(f)
+}
+
+priv fn clip_read_v3(w: [u32], idx: u64) -> Result<[f32; 3], u32> {
+    let .Ok(x) = clip_read_f(w, idx) else { return .Err(13u32) }
+    let .Ok(y) = clip_read_f(w, idx + 1u64) else { return .Err(13u32) }
+    let .Ok(z) = clip_read_f(w, idx + 2u64) else { return .Err(13u32) }
+    .Ok([x, y, z])
+}
+
+priv fn unpack_clip(
+    p: Sheet,
+    mut d: Data,
+    clip_opt: Option<ClipFrameData>,
+    mut velocities: Vec<[f32; 3]>,
+) -> Result<Option<(u32, u32)>, u32> {
+    let .Some(clip) = clip_opt else { return .Ok(.None) }
+    if !clip.enabled { return .Ok(.None) }
+    let frame = d.frame
+    if d.playback.enabled || p.n > 96u32 || clip.words.len() < 896u64 { return .Err(13u32) }
+    let w = clip.words.view_of()
+    if w[0u64] != 1u32 || w[5u64] != p.n || w[18u64] > 64u32 || w[19u64] > 1u32 { return .Err(13u32) }
+    for i in 25u64..32u64 { if w[i] != 0u32 { return .Err(13u32) } }
+    let tail_start = 32u64 + 9u64 * p.n.to_u64()
+    for i in tail_start..896u64 { if w[i] != 0u32 { return .Err(13u32) } }
+    let .Ok(orig_raw) = clip_read_v3(w, 8u64) else { return .Err(13u32) }
+    let .Ok(prev_raw) = clip_read_v3(w, 11u64) else { return .Err(13u32) }
+    let .Ok(wind_v) = clip_read_v3(w, 14u64) else { return .Err(13u32) }
+    let .Ok(press_v) = clip_read_f(w, 17u64) else { return .Err(13u32) }
+    let n = p.n.to_u64()
+    d.playback.solver = w[1u64]
+    d.playback.topology = w[2u64]
+    d.playback.binding = w[3u64]
+    d.playback.sample_tick = w[4u64]
+    d.playback.origin = pe_math.Vec3.from_array(orig_raw).add(frame).to_array()
+    d.playback.previous_origin = pe_math.Vec3.from_array(prev_raw).add(frame).to_array()
+    d.playback.wind = wind_v
+    d.playback.pressure = press_v
+    d.playback.events = w[18u64]
+    d.playback.discontinuity = w[19u64] != 0u32
+    d.playback.opened.clear()
+    d.playback.opened.push(w[20u64])
+    d.playback.opened.push(w[21u64])
+    while d.playback.pinned.len() < n { d.playback.pinned.push(0u32) }
+    while d.playback.current.len() < n { d.playback.current.push([0.0f32, 0.0f32, 0.0f32]) }
+    while d.playback.previous.len() < n { d.playback.previous.push([0.0f32, 0.0f32, 0.0f32]) }
+    velocities.clear()
+    for _k in 0u64..n { velocities.push([0.0f32, 0.0f32, 0.0f32]) }
+    for i in 0u64..96u64 {
+        let pin_bit = (w[22u64 + i / 32u64] >> (i % 32u64).to_u32()) & 1u32
+        if i >= n {
+            if pin_bit != 0u32 { return .Err(13u32) }
+            continue
+        }
+        d.playback.pinned[i] = pin_bit
+        let off = 32u64 + i * 9u64
+        let .Ok(c_v) = clip_read_v3(w, off) else { return .Err(13u32) }
+        let .Ok(p_v) = clip_read_v3(w, off + 3u64) else { return .Err(13u32) }
+        let .Ok(v_v) = clip_read_v3(w, off + 6u64) else { return .Err(13u32) }
+        d.playback.current[i] = c_v
+        d.playback.previous[i] = p_v
+        velocities[i] = v_v
+    }
+    d.playback.enabled = true
+    .Ok(.Some((w[6u64], w[7u64])))
+}
+
+priv fn compatible_clip(
+    p: Sheet,
+    mut d: Data,
+    c: PanelFabric,
+    pose: EntityPose,
+    tick: u32,
+    gravity: pe_math.Vec3,
+    clip_frame: Option<ClipFrameData>,
+    clip_motion: Option<ClipMotionData>,
+    mut velocities: Vec<[f32; 3]>,
+) -> Result<u32, u32> {
+    let proof_res = unpack_clip(p, mut d, clip_frame, mut velocities)
+    let proof = match proof_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let b = d.playback
+    if !b.enabled { return .Err(1u32) }
+    if b.solver != SHEET_SOLVER || b.binding != p.binding || b.topology != p.topology { return .Err(2u32) }
+    if p.tick == 0u32 || p.tick + 1u32 != tick || b.sample_tick != tick { return .Err(3u32) }
+    if b.discontinuity || p.restart || !p.active { return .Err(4u32) }
+    let w_raw = (p.seams.to_u64() + 31u64) / 32u64
+    let wn0 = if w_raw < 2u64 { 2u64 } else { w_raw }
+    let words_needed = if wn0 > b.opened.len() { wn0 } else { b.opened.len() }
+    let opened = Vec.filled<u32>(words_needed, 0u32)
+    for k in 0u64..p.seams.to_u64() {
+        let st = p.weld[k]
+        if st.cause != 0u32 {
+            opened[k / 32u64] = opened[k / 32u64] | (1u32 << (k % 32u64).to_u32())
+        }
+        if st.at == tick || d.stitches.load[k] > 0.0f32 { return .Err(5u32) }
+    }
+    let opened_match = true
+    for wi in 0u64..words_needed {
+        let bo = if wi < b.opened.len() { b.opened[wi] } else { 0u32 }
+        if opened[wi] != bo { opened_match = false; break }
+    }
+    if p.events != b.events || !opened_match { return .Err(5u32) }
+    let idq: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    if !vec3_eq(pose.translation.add(c.offset), p.origin)
+        || !arr4_f32_eq(pose.rotation, idq)
+        || !vec3_eq(p.origin, pe_math.Vec3.from_array(b.origin))
+        || !vec3_eq(p.origin, pe_math.Vec3.from_array(b.previous_origin))
+        || !vec3_eq(p.rebase, pe_math.Vec3.from_array(d.surface.rebase))
+        || !vec3_eq(p.rebase, d.frame.neg())
+        || !arr4_f32_eq(c.rotation, idq)
+    {
+        return .Err(6u32)
+    }
+    if c.terrain || c.collide_owner || c.supports0.is_some() || c.supports1.is_some()
+        || d.surface.self_contact || d.surface.scene_contact || p.flow.active
+        || !vec3_is_zero(c.climate) || c.advection != 0.0f32
+        || !vec3_eq(vec_limit(c.wind, 48.0f32), pe_math.Vec3.from_array(b.wind))
+    {
+        return .Err(9u32)
+    }
+    for k in 0u64..p.mounts.to_u64() {
+        let a = p.bind[k]
+        if a.attached && (a.body != p.owner || a.space != 0u32 || a.mode != 0u32
+            || a.relocated || a.compliance != 0.0f32 || a.strength != 1.0f32)
+        {
+            return .Err(10u32)
+        }
+    }
+    let from: u32 = 0u32
+    let to: u32 = 0u32
+    if proof is .Some((pf, pt)) {
+        from = pf; to = pt
+    } else if clip_motion is .Some(cm) {
+        let n = p.n.to_u64()
+        velocities.clear()
+        for _k in 0u64..n { velocities.push([0.0f32, 0.0f32, 0.0f32]) }
+        let cn = if cm.velocity.len() < n { cm.velocity.len() } else { n }
+        for k in 0u64..cn { velocities[k] = cm.velocity[k] }
+        from = cm.before; to = cm.after
+    } else {
+        return .Err(7u32)
+    }
+    let fingerprint = distance_before(p, d, c, tick, gravity)
+    if from != fingerprint { return .Err(11u32) }
+    let seal = dmix(dmix_xyz(from, pe_math.Vec3.from_array(b.wind)), std.f32.to_bits(b.pressure))
+    for i in 0u64..p.n.to_u64() {
+        let x = pe_math.Vec3.from_array(b.current[i])
+        let v = pe_math.Vec3.from_array(velocities[i])
+        if !vec3_eq(p.x[i], pe_math.Vec3.from_array(b.previous[i])) || p.pinned[i] != b.pinned[i] {
+            return .Err(11u32)
+        }
+        let idx = d.anchors.slots[i].to_u64()
+        let pinned = idx != 0u64 && p.bind[idx - 1u64].attached
+        if (pinned && (d.anchors.weight[i] != 1.0f32
+            || !vec3_eq(pe_math.Vec3.from_array(d.anchors.local[i]), p.target[i])
+            || !vec3_eq(p.x[i], x)))
+            || pinned != (p.pinned[i] != 0u32)
+        {
+            return .Err(10u32)
+        }
+        if p.x[i].sub(x).length_squared() > 0.25f32 || v.length_squared() > 2304.0f32 || x.length_squared() > 1.0e8f32 {
+            return .Err(12u32)
+        }
+        seal = dmix(dmix_xyz(dmix_xyz(seal, x), v), b.pinned[i])
+    }
+    if to != seal { return .Err(8u32) }
+    .Ok(fingerprint)
+}
+
+pub struct GuardedMotion {
+    pub fingerprint: u32
+    pub velocities: Vec<[f32; 3]>
+}
+
+pub fn distance_prepare(
+    p: Sheet,
+    mut d: Data,
+    c: PanelFabric,
+    pose: EntityPose,
+    tick: u32,
+    gravity: pe_math.Vec3,
+    mut rec: EntityClothRecords,
+) -> GuardedMotion fails { ClothError } {
+    let guarded = GuardedMotion {
+        fingerprint: 0u32
+        velocities: Vec.filled<[f32; 3]>(p.n.to_u64(), [0.0f32, 0.0f32, 0.0f32])
+    }
+    if d.level == 0u32 { return guarded }
+    let .Some(qr) = rec.quality_range else {
+        fail cloth_err("cloth QualityRange missing during distance prepare")
+    }
+    let exit = qr.distant[0u64]
+    let enter = qr.distant[1u64]
+    let far = qr.far
+    let dist = qr.distance
+    if (enter != 0.0f32 || exit != 0.0f32) && (exit < far || exit >= enter) {
+        fail cloth_err("cloth QualityRange distant thresholds require far <= exit < enter")
+    }
+    let far_visible = enter > 0.0f32 && d.level == 2u32 && (if !qr.at_distance { dist >= enter } else { dist > exit })
+    d.distant = far_visible
+    d.capture = qr.capture
+    let mode = d.level
+    let why: u32 = 0u32
+    let fingerprint: u32 = 0u32
+    if far_visible {
+        let cf: Option<ClipFrameData> = match rec.clip_frame { .Some(x) => .Some(x.clone_cf()), .None => .None }
+        let cm: Option<ClipMotionData> = match rec.clip_motion { .Some(x) => .Some(x.clone_cm()), .None => .None }
+        match compatible_clip(p, mut d, c, pose, tick, gravity, cf, cm, mut guarded.velocities) {
+            .Ok(guard) => { mode = 4u32; fingerprint = guard }
+            .Err(code) => { mode = 3u32; why = code }
+        }
+    }
+    if mode != 4u32 { d.playback.enabled = false }
+    if d.capture && mode != 4u32 {
+        fingerprint = distance_before(p, d, c, tick, gravity)
+    }
+    if rec.quality_range is .Some(qrm_v) {
+        let qrm = qrm_v.clone_comp()
+        qrm.at_distance = d.distant
+        qrm.representation = mode
+        qrm.refusal = why
+        rec.quality_range = .Some(move qrm)
+    }
+    guarded.fingerprint = fingerprint
+    guarded
+}
+
+pub struct MotionSamples {
+    pub frames: Vec<Vec<[u32; 4]>>
+}
+
+pub fn MotionSamples.new() -> MotionSamples {
+    MotionSamples { frames: Vec.new<Vec<[u32; 4]>>() }
+}
+
+pub fn MotionSamples.finish(mut smp: MotionSamples, mut p: Sheet, d: Data, guarded: GuardedMotion) {
+    if d.level == 0u32 { return }
+    if d.playback.enabled {
+        let lim = if guarded.velocities.len() < p.n.to_u64() { guarded.velocities.len() } else { p.n.to_u64() }
+        for i in 0u64..lim {
+            p.v[i] = pe_math.Vec3.from_array(guarded.velocities[i])
+        }
+        p.restart = false
+    }
+    if !d.capture { return }
+    let n = p.n.to_u64()
+    let lane = Vec.with_capacity<[u32; 4]>(2u64 + n)
+    lane.push([p.tick, fnv1a_32(p.owner), p.topology, p.binding])
+    lane.push([guarded.fingerprint, distance_digest(p, guarded.fingerprint), p.n, SHEET_SOLVER])
+    for i in 0u64..n {
+        lane.push(pack_vec4_bits(p.v[i], 0.0f32))
+    }
+    smp.frames.push(move lane)
+}

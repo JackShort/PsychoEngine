@@ -1,0 +1,580 @@
+/// Live deterministic cinema sequencer runtime (`CinemaSimPlugin: pe_plugin.SimPlugin`,
+/// `CinemaSimState: pe_plugin.PluginState`) with frame-accurate seeking/scrubbing,
+/// marker & cue firing, zero-cost dormancy, compiler-checked `@world_coord` floating-origin
+/// `shift_frame(delta)`, level `carry`, and canonical binary `PECN` v1 `snapshot`/`restore`/`digest`.
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+pub const PECN_MAGIC: [u8; 4] = [80u8, 69u8, 67u8, 78u8] // "PECN"
+pub const PECN_VERSION: u32 = 1u32
+
+/// Activation configuration for live runtime cinema playback.
+@derive(Copy, Eq, Show)
+pub struct CinemaConfig {
+    pub enabled: bool
+    pub looping: bool
+    pub width: u32
+    pub height: u32
+}
+
+@deterministic
+pub fn CinemaConfig.default() -> CinemaConfig {
+    CinemaConfig { enabled: false, looping: false, width: 1280u32, height: 720u32 }
+}
+
+/// Deterministic event emitted when playhead crosses a sequence marker or audio cue.
+@derive(Eq, Show)
+pub struct FiredCueEvent {
+    pub kind: str
+    pub frame: u32
+    pub label: str
+}
+
+/// Deterministic runtime sequencer state (`PluginState`: `PECN` v1 binary snapshot/restore/digest).
+pub struct CinemaSimState {
+    pub active: bool
+    pub config: CinemaConfig
+    pub seed: u32
+    pub tick: u32
+    pub playing: bool
+    pub playhead_frame: f64
+    pub last_fired_frame: i64
+    pub frame_origin: [f64; 3]
+    /// Compiler-checked `@world_coord` + `@state` floating-origin coordinate anchor.
+    pub anchor: CinemaWorldAnchor
+    pub scene: CinemaScene
+    pub sequence: Option<Sequence>
+    pub last_pose: FramePoseSummary
+    pub fired_events: Vec<FiredCueEvent>
+}
+
+pub fn CinemaSimState.dormant(seed: u32) -> CinemaSimState {
+    CinemaSimState {
+        active: false
+        config: CinemaConfig.default()
+        seed
+        tick: 0u32
+        playing: false
+        playhead_frame: 0.0
+        last_fired_frame: -1i64
+        frame_origin: [0.0, 0.0, 0.0]
+        anchor: CinemaWorldAnchor.zero()
+        scene: CinemaScene.blank()
+        sequence: .None
+        last_pose: FramePoseSummary.empty()
+        fired_events: Vec.new<FiredCueEvent>()
+    }
+}
+
+/// Syncs `CinemaWorldAnchor` (`@world_coord`) from all current camera, keyframe, and light world positions.
+@deterministic
+pub fn CinemaSimState.sync_anchor(mut s: CinemaSimState) {
+    s.anchor.frame = std.WorldPos.new(s.frame_origin[0u64], s.frame_origin[1u64], s.frame_origin[2u64])
+    s.anchor.camera_eye = std.WorldPos.new(s.last_pose.eye.x, s.last_pose.eye.y, s.last_pose.eye.z)
+    s.anchor.camera_target = std.WorldPos.new(s.last_pose.target.x, s.last_pose.target.y, s.last_pose.target.z)
+    s.anchor.keyframe_eyes.clear()
+    s.anchor.keyframe_targets.clear()
+    s.anchor.light_positions.clear()
+    s.anchor.light_targets.clear()
+    if s.sequence is .Some(seq) {
+        for si in 0u64..seq.shots.len() {
+            let shot = seq.shots[si]
+            if shot.follow is .None {
+                if shot.tracks.get_view("eye") is .Some(tr) {
+                    collect_track_world_positions(tr, mut s.anchor.keyframe_eyes)
+                }
+            }
+            if shot.look_at is .None {
+                if shot.tracks.get_view("target") is .Some(tr) {
+                    collect_track_world_positions(tr, mut s.anchor.keyframe_targets)
+                }
+            }
+            for li in 0u64..shot.lights.len() {
+                if shot.lights.val_at_view(li) is .Some(lamp) {
+                    if !lamp.camera_relative && lamp.follow is .None {
+                        if lamp.tracks.get_view("position") is .Some(tr) {
+                            collect_track_world_positions(tr, mut s.anchor.light_positions)
+                        }
+                    }
+                    if lamp.look_at is .None {
+                        if lamp.tracks.get_view("target") is .Some(tr) {
+                            collect_track_world_positions(tr, mut s.anchor.light_targets)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn collect_track_world_positions(tr: Track, mut dst: Vec<std.WorldPos>) {
+    match tr {
+        .Constant { value } => {
+            if value is .Vector { v } {
+                dst.push(std.WorldPos.new(v[0u64], v[1u64], v[2u64]))
+            }
+        }
+        .Animated { curve } => {
+            for i in 0u64..curve.keys.len() {
+                if curve.keys[i].value is .Vector { v } {
+                    dst.push(std.WorldPos.new(v[0u64], v[1u64], v[2u64]))
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates the sequence at `frame` and updates `s.last_pose` and `s.anchor`.
+@deterministic
+pub fn CinemaSimState.evaluate_at(mut s: CinemaSimState, frame: f64) -> FramePoseSummary fails { CinemaError } {
+    let .Some(seq_view) = s.sequence else {
+        s.last_pose = FramePoseSummary.empty()
+        return s.last_pose.clone_pose()
+    }
+    let seq = seq_view.clone_seq()
+    let end = seq.end()
+    if end == 0u32 {
+        s.last_pose = FramePoseSummary.empty()
+        return s.last_pose.clone_pose()
+    }
+    let clamped_f = pe_math.f64_clamp(frame, 0.0, (end - 1u32).to_f64())
+    let frame_idx = std.f64.floor(clamped_f).to_u32()
+    let take = Take.from_scene(s.scene.clone_scene(), seq.clone_seq(), seq.take_end(), s.seed)?
+    let d = Director { scene: s.scene.clone_scene(), seq: seq.clone_seq(), take: move take, width: s.config.width, height: s.config.height }
+    let .Some(vs) = d.seq.dominant_view(frame_idx) else {
+        s.last_pose = FramePoseSummary.empty()
+        return s.last_pose
+    }
+    let shot = d.seq.shots[vs.shot_index]
+    let cam = d.camera(shot, clamped_f)?
+    let pose = FramePoseSummary {
+        frame: frame_idx
+        tick: cam.tick
+        ok: true
+        eye: cam.eye
+        target: cam.target
+        fov: cam.fov
+        focal: cam.focal
+        focus: cam.focus
+        aperture: cam.aperture
+        shutter: cam.shutter
+        roll: cam.roll
+        exposure: cam.exposure
+    }
+    s.last_pose = pose.clone_pose()
+    s.sync_anchor()
+    pose
+}
+
+/// Loads a validated sequence into live runtime state, activating the sequencer.
+pub fn CinemaSimState.load_sequence(mut s: CinemaSimState, move seq: Sequence, autoplay: bool) fails { CinemaError } {
+    seq.validate(s.scene)?
+    s.sequence = .Some(move seq)
+    s.active = true
+    s.config.enabled = true
+    s.playing = autoplay
+    s.playhead_frame = 0.0
+    s.last_fired_frame = -1i64
+    s.fired_events.clear()
+    let _ = s.evaluate_at(0.0)?
+}
+
+/// Deterministic seek/scrub to exact fractional frame `target_frame`.
+@deterministic
+pub fn CinemaSimState.seek_frame(mut s: CinemaSimState, target_frame: f64) -> FramePoseSummary fails { CinemaError } {
+    if !s.active { return FramePoseSummary.empty() }
+    let end: u32 = match s.sequence { .Some(seq) => seq.end(), .None => 0u32 }
+    if end == 0u32 { return FramePoseSummary.empty() }
+    let clamped = pe_math.f64_clamp(target_frame, 0.0, (end - 1u32).to_f64())
+    s.playhead_frame = clamped
+    s.last_fired_frame = std.f64.floor(clamped).to_i64() - 1i64
+    s.evaluate_at(clamped)?
+}
+
+/// Fires markers and audio cues whose frame falls in `(prev_frame, cur_frame]`.
+@deterministic
+priv fn CinemaSimState.fire_interval_events(mut s: CinemaSimState, prev_i: i64, cur_i: i64) {
+    let .Some(seq) = s.sequence else { return }
+    for i in 0u64..seq.markers.len() {
+        let m = seq.markers[i]
+        let mf = m.frame.to_i64()
+        if mf > prev_i && mf <= cur_i {
+            s.fired_events.push(FiredCueEvent { kind: "marker", frame: m.frame, label: m.label.clone() })
+        }
+    }
+    for i in 0u64..seq.cues.len() {
+        let c = seq.cues[i]
+        let cf = c.frame.to_i64()
+        if cf > prev_i && cf <= cur_i {
+            s.fired_events.push(FiredCueEvent { kind: "cue", frame: c.frame, label: c.cue.clone() })
+        }
+    }
+}
+
+/// Advances playhead by `dt` seconds deterministically (zero-cost no-op when dormant!).
+@deterministic
+pub fn CinemaSimState.step(mut s: CinemaSimState, tick: u32, dt: f32) fails { CinemaError } {
+    if !s.active || !s.playing { return }
+    s.tick = tick
+    let fps: [u32; 2] = match s.sequence { .Some(seq) => seq.fps, .None => return }
+    let end: u32 = match s.sequence { .Some(seq) => seq.end(), .None => return }
+    if end == 0u32 { return }
+    let df = dt.to_f64() * fps[0u64].to_f64() / fps[1u64].to_f64()
+    let next_f = s.playhead_frame + df
+    let end_f = end.to_f64()
+    if next_f >= end_f {
+        if s.config.looping {
+            next_f = next_f - end_f * std.f64.floor(next_f / end_f)
+            s.last_fired_frame = -1i64
+        } else {
+            next_f = (end - 1u32).to_f64()
+            s.playing = false
+        }
+    }
+    let cur_i = std.f64.floor(next_f).to_i64()
+    s.fire_interval_events(s.last_fired_frame, cur_i)
+    s.last_fired_frame = cur_i
+    s.playhead_frame = next_f
+    let _ = s.evaluate_at(next_f)?
+}
+
+/// Compiler-checked floating-origin rebase shifting all world-space camera keyframes,
+/// lights, entities, last_pose, and `@world_coord` `CinemaWorldAnchor` by `+delta`.
+@deterministic
+pub fn CinemaSimState.shift_origin(mut s: CinemaSimState, delta: pe_math.Vec3) {
+    let d64 = delta.as_dvec3()
+    // Compiler-checked `@world_coord` shift: `std.WorldPos.shift` subtracts delta, so pass `-delta`.
+    let neg_delta = std.WorldPos.new(-d64.x, -d64.y, -d64.z)
+    std.WorldCoord.shift_frame(mut s.anchor, neg_delta)
+    s.frame_origin = [
+        s.frame_origin[0u64] + d64.x,
+        s.frame_origin[1u64] + d64.y,
+        s.frame_origin[2u64] + d64.z,
+    ]
+    if s.last_pose.ok {
+        s.last_pose.eye = s.last_pose.eye.add(d64)
+        s.last_pose.target = s.last_pose.target.add(d64)
+    }
+    // Shift all root entities in scene and camera targets
+    for i in 0u64..s.scene.entities.len() {
+        if s.scene.entities[i].parent is .None {
+            s.scene.entities[i].translation = [
+                s.scene.entities[i].translation[0u64] + delta.x,
+                s.scene.entities[i].translation[1u64] + delta.y,
+                s.scene.entities[i].translation[2u64] + delta.z,
+            ]
+        }
+        if s.scene.entities[i].camera is .Some(cam) {
+            let shifted = cam.clone_cam()
+            shifted.target = [cam.target[0u64] + delta.x, cam.target[1u64] + delta.y, cam.target[2u64] + delta.z]
+            s.scene.entities[i].camera = .Some(move shifted)
+        }
+    }
+    // Shift authored non-following eye/target/light tracks in active sequence
+    if s.sequence is .Some(seq_v) {
+        let seq = seq_v.clone_seq()
+        for si in 0u64..seq.shots.len() {
+            let shot = seq.shots[si].clone_shot()
+            if shot.follow is .None {
+                if shot.tracks.remove("eye") is .Some(tr) {
+                    tr.shift_world_in_place(d64)
+                    let _ = shot.tracks.insert("eye", move tr)
+                }
+            }
+            if shot.look_at is .None {
+                if shot.tracks.remove("target") is .Some(tr) {
+                    tr.shift_world_in_place(d64)
+                    let _ = shot.tracks.insert("target", move tr)
+                }
+            }
+            let light_keys = shot.lights.keys_cloned()
+            for li in 0u64..light_keys.len() {
+                let lk = light_keys[li]
+                if shot.lights.remove(lk) is .Some(lamp) {
+                    if !lamp.camera_relative && lamp.follow is .None {
+                        if lamp.tracks.remove("position") is .Some(tr) {
+                            tr.shift_world_in_place(d64)
+                            let _ = lamp.tracks.insert("position", move tr)
+                        }
+                    }
+                    if lamp.look_at is .None {
+                        if lamp.tracks.remove("target") is .Some(tr) {
+                            tr.shift_world_in_place(d64)
+                            let _ = lamp.tracks.insert("target", move tr)
+                        }
+                    }
+                    let _ = shot.lights.insert(lk.clone(), move lamp)
+                }
+            }
+            seq.shots[si] = move shot
+        }
+        s.sequence = .Some(move seq)
+    }
+    s.sync_anchor()
+}
+
+// ============================================================================
+// Canonical Binary `PECN` v1 `PluginState` Snapshot / Restore / Digest
+// ============================================================================
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn push_f64_le(mut out: Vec<u8>, v: f64) {
+    push_u64_le(mut out, std.f64.to_bits(v))
+}
+
+priv fn push_str_bin(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    push_u32_le(mut out, bs.len().to_u32())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+}
+
+priv fn take_u8(bs: [u8], mut off: u64) -> u8 fails { pe_plugin.PluginError } {
+    if off >= bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN u8" } }
+    let v = bs[off]
+    off += 1u64
+    v
+}
+
+priv fn take_u32(bs: [u8], mut off: u64) -> u32 fails { pe_plugin.PluginError } {
+    if off + 4u64 > bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN u32" } }
+    let v = bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn take_u64(bs: [u8], mut off: u64) -> u64 fails { pe_plugin.PluginError } {
+    let lo = take_u32(bs, mut off)?.to_u64()
+    let hi = take_u32(bs, mut off)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn take_f64(bs: [u8], mut off: u64) -> f64 fails { pe_plugin.PluginError } {
+    std.f64.from_bits(take_u64(bs, mut off)?)
+}
+
+priv fn take_str_bin(bs: [u8], mut off: u64) -> str fails { pe_plugin.PluginError } {
+    let len = take_u32(bs, mut off)?.to_u64()
+    if off + len > bs.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated PECN str" } }
+    let s = std.text.from_utf8_lossy(bs[off..(off + len)])
+    off += len
+    s
+}
+
+impl pe_plugin.PluginState for CinemaSimState {
+    fn snapshot(s: CinemaSimState) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(256u64)
+        for i in 0u64..4u64 { out.push(PECN_MAGIC[i]) }
+        push_u32_le(mut out, PECN_VERSION)
+        out.push(if s.active { 1u8 } else { 0u8 })
+        out.push(if s.config.enabled { 1u8 } else { 0u8 })
+        out.push(if s.config.looping { 1u8 } else { 0u8 })
+        out.push(if s.playing { 1u8 } else { 0u8 })
+        push_u32_le(mut out, s.config.width)
+        push_u32_le(mut out, s.config.height)
+        push_u32_le(mut out, s.seed)
+        push_u32_le(mut out, s.tick)
+        push_f64_le(mut out, s.playhead_frame)
+        push_u64_le(mut out, s.last_fired_frame.to_u64())
+        for i in 0u64..3u64 { push_f64_le(mut out, s.frame_origin[i]) }
+        // Last evaluated camera pose
+        out.push(if s.last_pose.ok { 1u8 } else { 0u8 })
+        push_u32_le(mut out, s.last_pose.frame)
+        push_u32_le(mut out, s.last_pose.tick)
+        push_f64_le(mut out, s.last_pose.eye.x)
+        push_f64_le(mut out, s.last_pose.eye.y)
+        push_f64_le(mut out, s.last_pose.eye.z)
+        push_f64_le(mut out, s.last_pose.target.x)
+        push_f64_le(mut out, s.last_pose.target.y)
+        push_f64_le(mut out, s.last_pose.target.z)
+        push_f64_le(mut out, s.last_pose.fov)
+        push_f64_le(mut out, s.last_pose.focal)
+        push_f64_le(mut out, s.last_pose.focus)
+        push_f64_le(mut out, s.last_pose.aperture)
+        push_f64_le(mut out, s.last_pose.shutter)
+        push_f64_le(mut out, s.last_pose.roll)
+        push_f64_le(mut out, s.last_pose.exposure)
+        // Compiler-derived `@state` anchor 32-byte BLAKE3 hash
+        let anchor_hash = std.State.state_hash(s.anchor)
+        for i in 0u64..32u64 { out.push(anchor_hash[i]) }
+        // Sequence JSON (canonical)
+        if s.sequence is .Some(seq) {
+            out.push(1u8)
+            push_str_bin(mut out, jencode_canonical(seq.to_json()))
+        } else {
+            out.push(0u8)
+        }
+        // Fired events
+        push_u32_le(mut out, s.fired_events.len().to_u32())
+        for i in 0u64..s.fired_events.len() {
+            push_str_bin(mut out, s.fired_events[i].kind)
+            push_u32_le(mut out, s.fired_events[i].frame)
+            push_str_bin(mut out, s.fired_events[i].label)
+        }
+        out
+    }
+
+    fn restore(mut s: CinemaSimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        let off: u64 = 0u64
+        if bytes.len() < 12u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "PECN buffer too short" }
+        }
+        for i in 0u64..4u64 {
+            if bytes[i] != PECN_MAGIC[i] {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "invalid PECN magic" }
+            }
+        }
+        off = 4u64
+        let ver = take_u32(bytes, mut off)?
+        if ver != PECN_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported PECN version" }
+        }
+        let active = take_u8(bytes, mut off)? != 0u8
+        let enabled = take_u8(bytes, mut off)? != 0u8
+        let looping = take_u8(bytes, mut off)? != 0u8
+        let playing = take_u8(bytes, mut off)? != 0u8
+        let width = take_u32(bytes, mut off)?
+        let height = take_u32(bytes, mut off)?
+        let seed = take_u32(bytes, mut off)?
+        let tick = take_u32(bytes, mut off)?
+        let playhead = take_f64(bytes, mut off)?
+        let last_fired = take_u64(bytes, mut off)?.to_i64()
+        let fo0 = take_f64(bytes, mut off)?
+        let fo1 = take_f64(bytes, mut off)?
+        let fo2 = take_f64(bytes, mut off)?
+        let pose_ok = take_u8(bytes, mut off)? != 0u8
+        let pose_frame = take_u32(bytes, mut off)?
+        let pose_tick = take_u32(bytes, mut off)?
+        let ex = take_f64(bytes, mut off)?; let ey = take_f64(bytes, mut off)?; let ez = take_f64(bytes, mut off)?
+        let tx = take_f64(bytes, mut off)?; let ty = take_f64(bytes, mut off)?; let tz = take_f64(bytes, mut off)?
+        let fov = take_f64(bytes, mut off)?
+        let focal = take_f64(bytes, mut off)?
+        let focus = take_f64(bytes, mut off)?
+        let aperture = take_f64(bytes, mut off)?
+        let shutter = take_f64(bytes, mut off)?
+        let roll = take_f64(bytes, mut off)?
+        let exposure = take_f64(bytes, mut off)?
+        for _ in 0u64..32u64 { let _ = take_u8(bytes, mut off)? }
+        let has_seq = take_u8(bytes, mut off)? != 0u8
+        let seq_opt: Option<Sequence> = if has_seq {
+            let seq_text = take_str_bin(bytes, mut off)?
+            let parsed = parse_json_str(seq_text) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            let seq = Sequence.from_json(parsed) catch {
+                CinemaError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+            }
+            .Some(move seq)
+        } else { .None }
+        let ev_count = take_u32(bytes, mut off)?.to_u64()
+        let events = Vec.with_capacity<FiredCueEvent>(ev_count)
+        for _ in 0u64..ev_count {
+            let k = take_str_bin(bytes, mut off)?
+            let fr = take_u32(bytes, mut off)?
+            let lb = take_str_bin(bytes, mut off)?
+            events.push(FiredCueEvent { kind: k, frame: fr, label: lb })
+        }
+        if off != bytes.len() {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "trailing bytes in PECN snapshot" }
+        }
+        s.active = active
+        s.config = CinemaConfig { enabled, looping, width, height }
+        s.seed = seed
+        s.tick = tick
+        s.playing = playing
+        s.playhead_frame = playhead
+        s.last_fired_frame = last_fired
+        s.frame_origin = [fo0, fo1, fo2]
+        s.last_pose = FramePoseSummary {
+            frame: pose_frame, tick: pose_tick, ok: pose_ok,
+            eye: pe_math.DVec3 { x: ex, y: ey, z: ez }
+            target: pe_math.DVec3 { x: tx, y: ty, z: tz }
+            fov, focal, focus, aperture, shutter, roll, exposure
+        }
+        s.sequence = move seq_opt
+        s.fired_events = move events
+        s.sync_anchor()
+    }
+}
+
+/// Zero-sized `pe_plugin.SimPlugin` descriptor for deterministic live cinema sequencing.
+@derive(Copy, Eq, Show)
+pub struct CinemaSimPlugin {}
+
+impl pe_plugin.SimPlugin<CinemaSimState> for CinemaSimPlugin {
+    fn id(_p: CinemaSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("cinema")
+    }
+
+    fn init(_p: CinemaSimPlugin, seed: u32, config_json: str) -> CinemaSimState fails { pe_plugin.PluginError } {
+        let state = CinemaSimState.dormant(seed)
+        let trimmed = config_json.trim()
+        if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
+            return state
+        }
+        let val = parse_json_str(trimmed) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let enabled = jread_bool(val, "enabled", false, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let looping = jread_bool(val, "looping", false, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let width = jread_u32(val, "width", 1280u32, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let height = jread_u32(val, "height", 720u32, "cinema.config") catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        state.config = CinemaConfig { enabled, looping, width, height }
+        if jget(val, "sequence") is .Some(sv) {
+            if !sv.is_null() {
+                let seq = Sequence.from_json(sv) catch {
+                    CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                state.load_sequence(move seq, enabled) catch {
+                    CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+            }
+        }
+        state
+    }
+
+    fn post_physics(_p: CinemaSimPlugin, mut state: CinemaSimState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        if !state.active { return }
+        state.step(ctx.tick, ctx.dt) catch {
+            CinemaError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn carry(_p: CinemaSimPlugin, prev: CinemaSimState, mut next: CinemaSimState, _info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        next.config = prev.config
+        next.active = prev.active
+        next.playing = prev.playing
+        next.playhead_frame = prev.playhead_frame
+        next.last_fired_frame = prev.last_fired_frame
+        if prev.sequence is .Some(seq) {
+            next.sequence = .Some(seq.clone_seq())
+        }
+        next.sync_anchor()
+    }
+
+    fn shift_frame(_p: CinemaSimPlugin, mut state: CinemaSimState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift_origin(delta)
+    }
+}

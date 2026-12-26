@@ -1,0 +1,68 @@
+// Pure-Venom reference solution for `tasks/counterfactual_gravity_fork` (`caps: []`, `@deterministic`).
+// Authors a gravity-drop scene (floor + dynamic ball at y = 6.0 m) with a pure-Venom
+// fixed-step gameplay module that tracks `maxDrop` across counterfactual gravity forks.
+
+@derive(Copy, Eq, Show)
+pub struct GravitySceneSpec {
+    pub floor_pos: Vec3
+    pub floor_size: Vec3
+    pub ball_pos: Vec3
+    pub ball_radius: f32
+    pub ball_mass: f32
+    pub gravity_y: f32
+}
+
+pub fn default_spec() -> GravitySceneSpec {
+    GravitySceneSpec {
+        floor_pos: Vec3.new(0.0f32, -0.25f32, 0.0f32)
+        floor_size: Vec3.new(16.0f32, 0.5f32, 16.0f32)
+        ball_pos: Vec3.new(0.0f32, 6.0f32, 0.0f32)
+        ball_radius: 0.4f32
+        ball_mass: 2.0f32
+        gravity_y: -9.81f32
+    }
+}
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[${v.x},${v.y},${v.z}]")
+}
+
+priv fn gameplay_venom_escaped() -> str {
+    "@deterministic\\npub fn step(state: str, input: str) -> Result<str, str> {\\n    let cur_s = std.json.Cursor.new(state)\\n    let prev = cur_s.f64_or(\\\"maxDrop\\\", 0.0f64) catch { _ => 0.0f64 }\\n    let cur_i = std.json.Cursor.new(input)\\n    let ball_y = cur_i.f64_or(\\\"ballY\\\", 6.0f64) catch { _ => 6.0f64 }\\n    let drop = if 6.0f64 > ball_y { 6.0f64 - ball_y } else { 0.0f64 }\\n    let best = if drop > prev { drop } else { prev }\\n    .Ok(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"maxDrop\\\\\\\":$${best}}}\\\")\\n}"
+}
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let cur = std.json.Cursor.new(input)
+    let gravity_y = (cur.f64_or("gravityY", -9.81f64) catch { _ => -9.81f64 }).to_f32()
+    let spec = default_spec()
+    let half_floor = spec.floor_size * 0.5f32
+    let diam = spec.ball_radius * 2.0f32
+    let ball_size = Vec3.new(diam, diam, diam)
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"op\":\"scene.patch\",\"requestKey\":\"counterfactual_gravity_fork/gravity\",\"ops\":[")
+    out.push_str("{\"op\":\"terrain.configure\",\"value\":{\"form\":\"void\",\"water\":\"dry\"}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"play\",\"value\":{\"state\":{\"maxDrop\":0},\"physics\":{\"gravity\":[0,")
+    out.push_str("${gravity_y}")
+    out.push_str(",0]}}},")
+    out.push_str("{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"},")
+    out.push_str("{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"")
+    out.push_str(gameplay_venom_escaped())
+    out.push_str("\"},")
+    out.push_str("{\"op\":\"create\",\"id\":\"floor\",\"at\":")
+    push_vec3(mut out, spec.floor_pos)
+    out.push_str(",\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":")
+    push_vec3(mut out, spec.floor_size)
+    out.push_str(",\"color\":\"#58626e\"},\"Body\":{\"kind\":\"static\",\"terrain\":false,\"shape\":{\"type\":\"box\",\"halfExtents\":")
+    push_vec3(mut out, half_floor)
+    out.push_str("}}}},")
+    out.push_str("{\"op\":\"create\",\"id\":\"ball\",\"at\":")
+    push_vec3(mut out, spec.ball_pos)
+    out.push_str(",\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"sphere\",\"size\":")
+    push_vec3(mut out, ball_size)
+    out.push_str(",\"color\":\"#e56a4c\"},\"Body\":{\"kind\":\"dynamic\",\"mass\":${spec.ball_mass},\"restitution\":0.2,\"terrain\":false,\"shape\":{\"type\":\"sphere\",\"radius\":${spec.ball_radius}}}}}")
+    out.push_str("]}")
+    .Ok(out.into_str_lossy())
+}

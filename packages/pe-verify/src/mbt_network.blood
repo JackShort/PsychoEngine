@@ -1,0 +1,471 @@
+/// M-NET-1..6, P-NET-1..6, and P-PARSE-2 (`pe_verify`):
+///
+/// Ports `verify/tests/mbt_network.rs`, `tear/src/network_room.rs`, `tear/tests/pbt_network.rs`,
+/// and `verify/tests/pbt_parsers.rs` (P-PARSE-2) directly against REAL pure-Blood `pe_network`
+/// (`Room`, `SimWorld`, `RelayRouter`, `WsFrameParser`, `BinaryEntityDelta`, `SpatialGrid`,
+/// `pack_quat_smallest_three`/`unpack_quat_smallest_three`, `project_seats_simpool`)!
+namespace pe_verify
+
+/// Parameters for `P-NET-1` quantized binary delta round-trip check.
+@derive(Copy, Eq, Show)
+pub struct NetDeltaSpec {
+    pub has_prev: bool
+    pub prev_pos: [i32; 3]
+    pub prev_rot: u32
+    pub prev_vis: bool
+    pub cur_pos: [i32; 3]
+    pub cur_rot: u32
+    pub cur_vis: bool
+}
+
+/// P-NET-1 helper: builds a `pe_network.QuantizedEntity` from quantized mm coords, packed quat,
+/// visibility, and component entries, round-tripping through `BinaryEntityDelta` + `encode_delta`
+/// + `decode_delta` + `apply_entity_delta`.
+pub fn net_delta_roundtrip_check(
+    spec: NetDeltaSpec,
+    prev_comps: [(u8, i32)],
+    cur_comps: [(u8, i32)],
+) -> bool {
+    let has_prev = spec.has_prev
+    let prev_pos = spec.prev_pos
+    let prev_rot = spec.prev_rot
+    let prev_vis = spec.prev_vis
+    let cur_pos = spec.cur_pos
+    let cur_rot = spec.cur_rot
+    let cur_vis = spec.cur_vis
+    let keys: [str; 3] = ["hp", "team", "buff"]
+    let mk_map = |xs: [(u8, i32)]| -> pe_network.ComponentMap {
+        let m = pe_network.ComponentMap.new()
+        for i in 0u64..xs.len() {
+            let (k, v) = xs[i]
+            m.insert(keys[(k.to_u64()) % 3u64], "${v}")
+        }
+        m
+    }
+    let cur_cm = mk_map(cur_comps)
+    let cur_ent = pe_network.QuantizedEntity {
+        net_id: 1u32
+        id: "e1"
+        pos: cur_pos
+        rot: cur_rot
+        scale: [1000i32, 1000i32, 1000i32]
+        visible: cur_vis
+        clip: ""
+        seconds_ms: 0u32
+        tint: [255u8, 255u8, 255u8]
+        emission: 0u16
+        opacity: 255u8
+        parent_net_id: 0u32
+        parent_id: .None
+        components: cur_cm.duplicate()
+        state_hash: 0u64
+        last_changed_tick: 1u32
+        sleeping: false
+        slab_offset: 0u32
+        slab_len: 0u32
+    }
+    let mirror = if has_prev {
+        let pcm = mk_map(prev_comps)
+        pe_network.QuantizedEntity {
+            net_id: 1u32
+            id: "e1"
+            pos: prev_pos
+            rot: prev_rot
+            scale: [1000i32, 1000i32, 1000i32]
+            visible: prev_vis
+            clip: ""
+            seconds_ms: 0u32
+            tint: [255u8, 255u8, 255u8]
+            emission: 0u16
+            opacity: 255u8
+            parent_net_id: 0u32
+            parent_id: .None
+            components: move pcm
+            state_hash: 0u64
+            last_changed_tick: 0u32
+            sleeping: false
+            slab_offset: 0u32
+            slab_len: 0u32
+        }
+    } else {
+        pe_network.QuantizedEntity {
+            net_id: 1u32
+            id: "e1"
+            pos: [0i32, 0i32, 0i32]
+            rot: 0u32
+            scale: [1000i32, 1000i32, 1000i32]
+            visible: true
+            clip: ""
+            seconds_ms: 0u32
+            tint: [255u8, 255u8, 255u8]
+            emission: 0u16
+            opacity: 255u8
+            parent_net_id: 0u32
+            parent_id: .None
+            components: pe_network.ComponentMap.new()
+            state_hash: 0u64
+            last_changed_tick: 0u32
+            sleeping: false
+            slab_offset: 0u32
+            slab_len: 0u32
+        }
+    }
+    let delta_opt = if has_prev {
+        pe_network.BinaryEntityDelta.from_quantized(
+            cur_ent,
+            .Some(mirror),
+            .Some(cur_ent.components),
+            .Some(mirror.components),
+        )
+    } else {
+        pe_network.BinaryEntityDelta.from_quantized(
+            cur_ent,
+            .None,
+            .Some(cur_ent.components),
+            .None,
+        )
+    }
+    if delta_opt is .Some(d) {
+        let ents = Vec.new<pe_network.BinaryEntityDelta>()
+        ents.push(move d)
+        let frame = pe_network.BinaryDeltaFrame {
+            flags: if has_prev { 0u8 } else { 1u8 }
+            from_tick: if has_prev { 1u32 } else { 0u32 }
+            to_tick: 2u32
+            server_tick: 2u32
+            ack: 0u32
+            next_seq: 1u32
+            seat: 0u8
+            generation: 1u32
+            digest: ""
+            names: Vec.new<pe_network.WireNameBinding>()
+            entities: move ents
+            removed: Vec.new<u32>()
+            state_json: .None
+            events: Vec.new<pe_network.BinaryEvent>()
+            clock_json: .None
+            commits: Vec.new<pe_network.WireCommit>()
+            ack_seq: .None
+            ack_tick: .None
+        }
+        let wire = pe_network.encode_delta(frame)
+        let decoded = pe_network.decode_delta(wire.view_of()) catch {
+            pe_network.NetworkError { .. } => return false
+        }
+        if decoded.entities.len() != 1u64 { return false }
+        let apply_res = try pe_network.apply_entity_delta(mut mirror, decoded.entities[0u64])
+        if apply_res.is_err() { return false }
+    }
+    mirror.pos == cur_ent.pos
+        && mirror.rot == cur_ent.rot
+        && mirror.visible == cur_ent.visible
+        && pe_network.ComponentMap.equals(mirror.components, cur_ent.components)
+}
+
+/// P-NET-5 helper: computes exact sorted indices from BOTH `pe_network.SpatialGrid.query_radius`
+/// and brute-force Euclidean scan so `verify.compare` proves exact set parity!
+pub fn net_spatial_grid_query_sorted(positions: [[f32; 3]], cell_size: f32, center: [f32; 3], radius: f32) -> Vec<u32> {
+    let slab = pe_network.TickSlab.new()
+    let srcs = Vec.with_capacity<pe_network.SlabSourceEntity>(positions.len())
+    for i in 0u64..positions.len() {
+        srcs.push(pe_network.SlabSourceEntity.simple("e${i}", positions[i], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    }
+    slab.capture(1u32, srcs.view_of())
+    let grid = pe_network.SpatialGrid.build(slab, cell_size)
+    let got = grid.query_radius(slab, center, radius)
+    // Insertion sort to canonical sorted order
+    let i: u64 = 1u64
+    while i < got.len() {
+        let key = got[i]
+        let j = i
+        while j > 0u64 && got[j - 1u64] > key {
+            got[j] = got[j - 1u64]
+            j -= 1u64
+        }
+        got[j] = key
+        i += 1u64
+    }
+    got
+}
+
+pub fn net_bruteforce_query_sorted(positions: [[f32; 3]], center: [f32; 3], radius: f32) -> Vec<u32> {
+    let slab = pe_network.TickSlab.new()
+    let srcs = Vec.with_capacity<pe_network.SlabSourceEntity>(positions.len())
+    for i in 0u64..positions.len() {
+        srcs.push(pe_network.SlabSourceEntity.simple("e${i}", positions[i], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    }
+    slab.capture(1u32, srcs.view_of())
+    let out = Vec.new<u32>()
+    for i in 0u64..slab.current.len() {
+        let ent = slab.current[i]
+        let p = ent.world_pos()
+        if pe_network.vec3_distance(p, center) <= radius {
+            out.push(ent.net_id)
+        }
+    }
+    let i: u64 = 1u64
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// Executes a real `pe_network.Room` + `RelayRouter` stateful trace covering `M-NET-1..6`:
+/// exclusive seat ownership, disconnect/reconnect monotonic generation fencing, link impairment
+/// (latency, jitter, packet loss), rollback/resimulation convergence after `settle = true`,
+/// and `RelayRouter` max_rooms / auth token enforcement.
+pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
+    let seats = Vec.with_capacity<pe_network.SeatConfig>(2u64)
+    let s0 = pe_network.SeatConfig.default()
+    s0.axes.push("p0")
+    let s1 = pe_network.SeatConfig.default()
+    s1.axes.push("p1")
+    seats.push(move s0)
+    seats.push(move s1)
+
+    let cfg = pe_network.RoomConfig.default_with_seats(move seats, seed)
+    let world = pe_network.SimWorld.new(seed, 2000u32)
+    world.add_entity(pe_network.SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
+    world.add_entity(pe_network.SimEntity.new("p1", [2.0f32, 0.0f32, 0.0f32], .Some(1u64)))
+    let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move world)
+
+    let clients: [str; 3] = ["c0", "c1", "c2"]
+    let joined: [bool; 3] = [false, false, false]
+    let disconnected: [bool; 3] = [false, false, false]
+    let peer_seat: [u64; 3] = [0u64, 0u64, 0u64]
+    let peer_gen: [u32; 3] = [0u32, 0u32, 0u32]
+
+    let relay = pe_network.RelayRouter.new(.Some("secret"), 2u64)
+    let open_rooms: u64 = 0u64
+
+    for step_i in 0u64..ops_mask.len() {
+        let op = ops_mask[step_i]
+        let cidx = (op & 3u8).to_u64() % 3u64
+        let cid = clients[cidx]
+        let kind = (op >> 2u8) & 7u8
+
+        if kind == 0u8 {
+            // Join seat 0 or 1
+            let seat = ((op >> 5u8) & 1u8).to_u64()
+            let imp = pe_network.Impairment.default()
+            imp.latency = (op & 3u8).to_u32()
+            imp.loss = ((op & 1u8).to_f64()) * 0.15
+            let res = try room.join(cid, seat, imp, pe_network.Interest.default())
+            if joined[cidx] {
+                if res.is_ok() { return false }
+            } else {
+                // Check if seat already owned by another peer
+                let occ = room.seat_occupied(seat)
+                match res {
+                    .Ok(gen) => {
+                        if gen != 1u32 { return false }
+                        joined[cidx] = true
+                        disconnected[cidx] = false
+                        peer_seat[cidx] = seat
+                        peer_gen[cidx] = gen
+                    }
+                    .Err(_) => {
+                        if !occ { return false }
+                    }
+                }
+            }
+        } else if kind == 1u8 {
+            // Disconnect
+            let res = try room.disconnect(cid)
+            if joined[cidx] && !disconnected[cidx] {
+                if res.is_err() { return false }
+                disconnected[cidx] = true
+            } else {
+                if res.is_ok() { return false }
+            }
+        } else if kind == 2u8 {
+            // Reconnect -> strictly monotonic generation
+            let imp = pe_network.Impairment.default()
+            imp.latency = 1u32
+            let res = try room.reconnect(cid, imp)
+            if joined[cidx] && disconnected[cidx] {
+                match res {
+                    .Ok(new_gen) => {
+                        if new_gen <= peer_gen[cidx] { return false }
+                        peer_gen[cidx] = new_gen
+                        disconnected[cidx] = false
+                    }
+                    .Err(_) => return false
+                }
+            } else {
+                if res.is_ok() { return false }
+            }
+        } else if kind == 3u8 || kind == 4u8 {
+            // Submit seat input
+            if joined[cidx] && !disconnected[cidx] {
+                let axes = pe_codec.SortedMap.new<i16>()
+                let ax_name = if peer_seat[cidx] == 0u64 { "p0" } else { "p1" }
+                let val: i16 = if (op & 1u8) == 0u8 { 500i16 } else { -500i16 }
+                let _ = axes.insert(ax_name, val)
+                let req_tick = room.tick() + 1u32
+                let sub_res = try room.submit_input(cid, req_tick, 0u32, move axes, .None)
+                match sub_res {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+        } else if kind == 5u8 {
+            // Advance 1..3 ticks
+            let dt = 1u32 + (op & 1u8).to_u32()
+            if (try room.advance(dt, false)).is_err() { return false }
+        } else if kind == 6u8 {
+            // Relay room open / bad token / cap enforcement (M-NET-4..6)
+            let bad_tok = (op & 1u8) == 1u8
+            let tok: Option<str> = if bad_tok { .Some("wrong") } else { .Some("secret") }
+            let rid = "r${step_i}"
+            let res = try relay.open_room(rid, 9999u64, false, false, tok)
+            if bad_tok {
+                if res.is_ok() { return false }
+            } else if open_rooms >= 2u64 {
+                if res.is_ok() { return false }
+            } else {
+                if res.is_err() { return false }
+                open_rooms += 1u64
+            }
+        } else {
+            // Relay token verification sanity
+            if !relay.verify_token(.Some("secret")) { return false }
+            if relay.verify_token(.Some("bad")) { return false }
+        }
+
+        // M-NET-1: active peers never exceed 2-seat room capacity
+        if room.active_replica_count() > 2u64 { return false }
+    }
+
+    // M-NET-3: settle & assert every connected peer converged to authoritative server digest!
+    if (try room.advance(1u32, true)).is_err() { return false }
+    if room.active_replica_count() > 0u64 && !room.is_converged() { return false }
+    true
+}
+
+// ============================================================================
+// Exhaustive Finite-State `verify.Model` for M-NET-1..4 + Fail-First Bug Gate
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NetFsmState {
+    pub seat_owner: [u8; 2]       // 0 = none, 1..=3 = client id
+    pub peer_gen: [u8; 3]         // 0 = never joined, >= 1 monotonic generation
+    pub peer_disc: [bool; 3]
+    pub stale_accepted: bool
+    pub dup_seat_owner: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NetFsmAct {
+    Join { client: u8, seat: u8 }
+    Disconnect { client: u8 }
+    Reconnect { client: u8 }
+    Input { client: u8, stale_gen: bool }
+}
+
+@derive(Copy)
+pub struct NetFsmModel {
+    pub plant_accept_stale_gen: bool
+}
+
+impl verify.Named<NetFsmAct> for NetFsmModel {
+    fn action_name(_m: NetFsmModel, a: NetFsmAct) -> str {
+        match a {
+            .Join { .. } => "network.join"
+            .Disconnect { .. } => "network.disconnect"
+            .Reconnect { .. } => "network.reconnect"
+            .Input { .. } => "network.input"
+        }
+    }
+}
+
+impl verify.Model<NetFsmState, NetFsmAct> for NetFsmModel {
+    fn init(_m: NetFsmModel, mut out: Vec<NetFsmState>) {
+        out.push(NetFsmState {
+            seat_owner: [0u8, 0u8]
+            peer_gen: [0u8, 0u8, 0u8]
+            peer_disc: [false, false, false]
+            stale_accepted: false
+            dup_seat_owner: false
+        })
+    }
+
+    fn actions(_m: NetFsmModel, s: NetFsmState, mut out: Vec<NetFsmAct>) {
+        for c in 0u8..3u8 {
+            if s.peer_gen[c.to_u64()] == 0u8 {
+                out.push(.Join { client: c, seat: 0u8 })
+                out.push(.Join { client: c, seat: 1u8 })
+            } else {
+                if !s.peer_disc[c.to_u64()] {
+                    out.push(.Disconnect { client: c })
+                    out.push(.Input { client: c, stale_gen: false })
+                    if s.peer_gen[c.to_u64()] > 1u8 {
+                        out.push(.Input { client: c, stale_gen: true })
+                    }
+                } else if s.peer_gen[c.to_u64()] < 3u8 {
+                    out.push(.Reconnect { client: c })
+                }
+            }
+        }
+    }
+
+    fn step(m: NetFsmModel, s: NetFsmState, a: NetFsmAct) -> Option<NetFsmState> {
+        let next = s
+        match a {
+            .Join { client, seat } => {
+                let ci = client.to_u64()
+                let si = seat.to_u64()
+                if s.peer_gen[ci] != 0u8 || s.seat_owner[si] != 0u8 {
+                    return .Some(next)
+                }
+                next.seat_owner[si] = client + 1u8
+                next.peer_gen[ci] = 1u8
+                next.peer_disc[ci] = false
+                if next.seat_owner[0u64] != 0u8 && next.seat_owner[0u64] == next.seat_owner[1u64] {
+                    next.dup_seat_owner = true
+                }
+                .Some(next)
+            }
+            .Disconnect { client } => {
+                let ci = client.to_u64()
+                if s.peer_gen[ci] == 0u8 || s.peer_disc[ci] { return .Some(next) }
+                next.peer_disc[ci] = true
+                .Some(next)
+            }
+            .Reconnect { client } => {
+                let ci = client.to_u64()
+                if s.peer_gen[ci] == 0u8 || !s.peer_disc[ci] { return .Some(next) }
+                next.peer_gen[ci] = s.peer_gen[ci] + 1u8
+                next.peer_disc[ci] = false
+                .Some(next)
+            }
+            .Input { client, stale_gen } => {
+                let ci = client.to_u64()
+                if s.peer_gen[ci] == 0u8 || s.peer_disc[ci] { return .Some(next) }
+                if stale_gen && s.peer_gen[ci] > 1u8 {
+                    if m.plant_accept_stale_gen {
+                        next.stale_accepted = true
+                    }
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: NetFsmModel, s: NetFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.dup_seat_owner {
+            broken.push(verify.FailureId.invariant("network.join", .Custom("M-NET-1:duplicate_seat_owner")))
+        }
+        if s.stale_accepted {
+            broken.push(verify.FailureId.invariant("network.input", .Custom("M-NET-2:stale_gen_accepted")))
+        }
+    }
+}

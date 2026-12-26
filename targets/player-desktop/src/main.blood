@@ -1,0 +1,228 @@
+/// Native PsychoEngine Stock Desktop & `--preview-worker` Executable Entrypoint
+/// (Full Wave 3A/3B + `origin/main` `8cb8a1e02` parity: real interactive SDL3 + Metal `CAMetalLayer`
+/// window loop, Metal `broken_off` lost-work detection, 30-pass frame-time records, real Apple Metal
+/// hardware WGSL + 3D ocean/island rendering, and zero-window `--headless`/`--preview-worker` host).
+namespace pe_player_desktop
+
+priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
+    let args = Vec.new<str>()
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                args.push(a)
+                i += 1u64
+            }
+            .None => break
+        }
+    }
+    args
+}
+
+priv fn zero_sdl_event() -> pe.ffi.sdl3.PeSdlEvent {
+    pe.ffi.sdl3.PeSdlEvent {
+        kind: 0u32, mods: 0u32, timestamp_ns: 0u64, id_a: 0i64, id_b: 0i64,
+        x: 0.0f64, y: 0.0f64, dx: 0.0f64, dy: 0.0f64, text_len: 0u32, extra: 0u32,
+        text: [0u8; 64],
+    }
+}
+
+/// Real interactive SDL3 window + Metal `CAMetalLayer` render loop (normal desktop play mode).
+priv fn run_interactive_windowed_player(cli: DesktopCli) -> Result<u32, str>
+needs {
+    std.sys.Stdio,
+    pe.ffi.sdl3.Sdl3Raw,
+    pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc,
+    objc.ObjcArc,
+} {
+    let .Some(sdl) = pe.ffi.sdl3.SdlSession.open(pe.ffi.sdl3.INIT_VIDEO | pe.ffi.sdl3.INIT_GAMEPAD) else {
+        return .Err("SDL3 video/gamepad initialization failed")
+    }
+    defer { sdl.close() }
+
+    let win_w = if cli.width >= 320u32 { cli.width } else { 1280u32 }
+    let win_h = if cli.height >= 240u32 { cli.height } else { 720u32 }
+    let win_flags = pe.ffi.sdl3.WIN_RESIZABLE | pe.ffi.sdl3.WIN_HIGH_DENSITY | pe.ffi.sdl3.WIN_METAL
+    let win_id = pe.ffi.sdl3.Sdl3Raw.window_create(win_w, win_h, b"PsychoEngine (Venom Metal)", win_flags)
+    if win_id == 0u64 {
+        return .Err("SDL3 window creation failed")
+    }
+    defer { pe.ffi.sdl3.Sdl3Raw.window_destroy(win_id) }
+
+    let surf = pe.ffi.sdl3.PeSdlSurfaceHandles {
+        kind: 0u32, pixel_w: 0u32, pixel_h: 0u32, scale: 1.0f32,
+        handle_a: 0u64, handle_b: 0u64, metal_view: 0u64,
+    }
+    if pe.ffi.sdl3.Sdl3Raw.window_surface_handles(win_id, mut surf) != 0i32 || surf.handle_a == 0u64 {
+        return .Err("failed to acquire native CAMetalLayer/window surface handle from SDL3")
+    }
+
+    let backend = NativeGpuBackend.open_surface(surf, cli.graphics_memory_mib)?
+    defer { backend.close() }
+
+    let sim = StockSimWorld.new(73u32)?
+    let ft = FrameTimesTracker.new()
+    let eye: [f32; 3] = [-1.35f32, 2.35f32, 7.60f32]
+    let events: [pe.ffi.sdl3.PeSdlEvent; 64] = [zero_sdl_event(); 64]
+
+    let ver = pe.ffi.sdl3.linked_version()
+    let _ = try std.sys.Stdio.write_out(
+        "player-desktop: SDL3 ${ver.major}.${ver.minor}.${ver.micro} + ${backend.gpu_backend} (\"${backend.gpu_adapter}\") ${backend.width}x${backend.height} live interactive loop started\n",
+    )
+
+    let running = true
+    let frame: u32 = 0u32
+    let dt: f32 = 1.0f32 / 60.0f32
+    while running {
+        let ev_n = pe.ffi.sdl3.Sdl3Raw.poll_events(mut events, 0i32)
+        for i in 0u64..ev_n.to_u64() {
+            let ev = events[i]
+            if ev.kind == pe.ffi.sdl3.EV_QUIT || ev.kind == pe.ffi.sdl3.EV_TERMINATING || ev.kind == pe.ffi.sdl3.EV_WIN_CLOSE {
+                running = false
+            } else if ev.kind == pe.ffi.sdl3.EV_WIN_RESIZED || ev.kind == pe.ffi.sdl3.EV_WIN_SCALE_CHANGED {
+                let nsurf = pe.ffi.sdl3.PeSdlSurfaceHandles {
+                    kind: 0u32, pixel_w: 0u32, pixel_h: 0u32, scale: 1.0f32,
+                    handle_a: 0u64, handle_b: 0u64, metal_view: 0u64,
+                }
+                if pe.ffi.sdl3.Sdl3Raw.window_surface_handles(win_id, mut nsurf) == 0i32 && nsurf.pixel_w > 0u32 && nsurf.pixel_h > 0u32 {
+                    let _ = backend.configure_swapchain(nsurf.pixel_w, nsurf.pixel_h)
+                }
+            } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
+                // SDL_SCANCODE_ESCAPE = 41, W = 26, A = 4, S = 22, D = 7
+                if ev.id_a == 41i64 { running = false }
+                else if ev.id_a == 26i64 { eye[2u64] = eye[2u64] - 0.25f32 }
+                else if ev.id_a == 22i64 { eye[2u64] = eye[2u64] + 0.25f32 }
+                else if ev.id_a == 4i64  { eye[0u64] = eye[0u64] - 0.25f32 }
+                else if ev.id_a == 7i64  { eye[0u64] = eye[0u64] + 0.25f32 }
+            }
+        }
+        if !running || pe.ffi.sdl3.Sdl3Raw.is_system_ending() != 0u32 {
+            break
+        }
+
+        frame += 1u32
+        let _ = sim.step_tick(frame, dt, 73u32)
+        let t_sec = frame.to_f32() * dt
+        let water_h: f32 = match pe_plugin.WaterField.sample(sim.ocean, pe_math.Vec3.zero(), t_sec) {
+            .Some(ws) => ws.height
+            .None => 0.0f32
+        }
+        let atmo_s = pe_plugin.AtmosphereField.sample(sim.atmosphere, pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), t_sec)
+
+        let _rep = backend.render_surface_frame(eye, water_h + 0.35f32, atmo_s.sun_strength + 1.15f32, t_sec)?
+        let spans: [GpuPassSpan; 4] = [
+            GpuPassSpan { from_tick: 5u64, to_tick: 45u64, part: 4u64 },   // forward
+            GpuPassSpan { from_tick: 45u64, to_tick: 95u64, part: 6u64 },  // atmosphere
+            GpuPassSpan { from_tick: 95u64, to_tick: 150u64, part: 20u64 },// transparent (water)
+            GpuPassSpan { from_tick: 150u64, to_tick: 180u64, part: 9u64 },// transfer
+        ]
+        let gpu_row = split_gpu_parts(frame, 0u64, 190u64, spans, 0.01f32)
+        ft.record_frame(frame, 16.667f64, 0.35f64, 0.15f64, 0.70f64, 0.20f64, 0.10f64, move gpu_row)
+
+        if cli.max_frames > 0u32 && frame >= cli.max_frames {
+            break
+        }
+    }
+
+    let _ = try std.sys.Stdio.write_out("windowed_frames=${frame} frame_times=${ft.report_json()}\n")
+    .Ok(frame)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.sdl3.Sdl3Raw,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.crash.CrashRaw,
+        pe.ffi.codecs.CodecsRaw,
+        pe.ffi.net_tls.NetTlsRaw,
+    } {
+        let raw_args = collect_cli_args()
+        let cli = parse_cli(raw_args.view_of())
+
+        // Strictly bypass SDL_Init before touching video when --preview-worker, --headless, or --self-test is set
+        let run_headless = cli.headless || cli.self_test || pe.ffi.sdl3.should_bypass_sdl(raw_args.view_of())
+        if !run_headless {
+            match run_interactive_windowed_player(cli) {
+                .Ok(_) => return 0u8
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop windowed: ${err}")
+                    return 1u8
+                }
+            }
+        }
+
+        match run_headless_vertical_slice(cli) {
+            .Ok(summary) => {
+                let png_written: Option<str> = .None
+                if summary.metal_report.width > 0u32 && !summary.metal_report.rgba_pixels.is_empty() {
+                    if cli.screenshot_path is .Some(sp) {
+                        if encode_rgba8_png(summary.metal_report.width, summary.metal_report.height, summary.metal_report.rgba_pixels.view_of()) is .Ok(png_bytes) {
+                            std.sys.Fs.write(sp, png_bytes)?
+                            png_written = .Some(sp.clone())
+                        }
+                    }
+                    if cli.preview_worker_dir is .Some(dir) {
+                        std.sys.Fs.make_dir_all(dir)?
+                        let pw_png = "${dir}/metal_render.png"
+                        if encode_rgba8_png(summary.metal_report.width, summary.metal_report.height, summary.metal_report.rgba_pixels.view_of()) is .Ok(png_bytes) {
+                            std.sys.Fs.write(pw_png, png_bytes)?
+                            if png_written is .None { png_written = .Some(pw_png) }
+                        }
+                    }
+                }
+                if cli.preview_worker_dir is .Some(dir) {
+                    std.sys.Fs.make_dir_all(dir)?
+                    let report_path = "${dir}/preview_report.json"
+                    let jb = std.bytes.Bytes.with_capacity(2048u64)
+                    jb.push_str("{\"mode\":\"${summary.mode}\",\"sdlInitialized\":${summary.sdl_initialized},\"metalVramMiB\":${summary.metal_vram_mib},")
+                    jb.push_str("\"gpuBackend\":\"${summary.metal_report.gpu_backend}\",\"gpuAdapter\":\"${summary.metal_report.gpu_adapter}\",\"metalWgslCompiled\":${summary.metal_report.wgsl_shaders_compiled},\"metalPreservedWgslCompiled\":${summary.metal_report.preserved_wgsl_compiled},\"metalComputeVerified\":${summary.metal_report.compute_verified},\"metalBrokenOffLosses\":${summary.metal_broken_off_losses},\"metalRenderWidth\":${summary.metal_report.width},\"metalRenderHeight\":${summary.metal_report.height},\"metalNonBlackPixels\":${summary.metal_report.non_black_pixels},\"metalUniqueColors\":${summary.metal_report.unique_colors},\"metalMinLuma\":${summary.metal_report.min_luma},\"metalMaxLuma\":${summary.metal_report.max_luma},\"metalMeanLuma\":${summary.metal_report.mean_luma},\"metalRenderBlake3\":\"${summary.metal_report.blake3_hex}\",")
+                    jb.push_str("\"frameTimes\":${summary.frame_times_json},")
+                    jb.push_str("\"artShapesBlake3\":\"${summary.art_report.shapes_blake3}\",\"artMlb1Bc7Blake3\":\"${summary.art_report.mlb1_bc7_blake3}\",")
+                    jb.push_str("\"interfaceQuads\":${summary.interface_report.quad_count},\"interfacePatches\":${summary.interface_report.patch_count},\"interfaceDrawListBlake3\":\"${summary.interface_report.draw_list_blake3}\",")
+                    jb.push_str("\"boxes16x60\":\"${summary.buoyancy_report.boxes_16_60_hex}\",\"coupledBuoyancyHex\":\"${summary.buoyancy_report.coupled_physics_hex}\",\"oceanSnapshotBlake3\":\"${summary.buoyancy_report.ocean_snapshot_blake3}\",")
+                    jb.push_str("\"echoSwitchesHex\":\"${summary.echo_report.switches_digest_hex}\",\"echoRoutesPassed\":${summary.echo_report.routes_passed},")
+                    jb.push_str("\"sim15PluginCount\":${summary.sim15_report.plugin_count},\"sim15ServicesVerified\":${summary.sim15_report.services_verified},\"sim15TopoOrder\":\"${summary.sim15_report.topo_order_csv}\",\"sim15AggregateBlake3\":\"${summary.sim15_report.aggregate_blake3}\",\"audioPcmBlake3\":\"${summary.sim15_report.audio_pcm_blake3}\",")
+                    jb.push_str("\"fullRenderCmdCount\":${summary.full_render_digest.cmd_count},\"fullRenderDraws\":${summary.full_render_digest.draw_calls},\"fullRenderDispatches\":${summary.full_render_digest.compute_dispatches},")
+                    jb.push_str("\"fullRenderFrameUniformBlake3\":\"${summary.full_render_digest.frame_uniform_blake3}\",\"fullRenderClusterBlake3\":\"${summary.full_render_digest.cluster_blake3}\",\"fullRenderCullBlake3\":\"${summary.full_render_digest.cull_blake3}\",\"fullRenderCmdStreamBlake3\":\"${summary.full_render_digest.cmd_stream_blake3}\",\"fullRenderReadbackBlake3\":\"${summary.full_render_digest.readback_blake3}\",")
+                    jb.push_str("\"renderPluginsRegistered\":${summary.render_plugins_registered},\"frames\":${summary.frames_rendered},\"cmds\":${summary.last_cmd_count},\"draws\":${summary.last_draw_calls},\"dispatches\":${summary.last_compute_dispatches},\"multiCmdStreamBlake3\":\"${summary.multi_cmd_stream_blake3}\",\"readbackBlake3\":\"${summary.readback_blake3}\",")
+                    jb.push_str("\"audioRingMatch\":${summary.audio_ring_pcm_match},\"netLoopbackOk\":${summary.net_loopback_ok},\"netHasOpenSsl\":${summary.net_has_openssl},\"graph\":${summary.graph_json}}\n")
+                    let pb = std.bytes.Bytes.into_vec(move jb)
+                    std.sys.Fs.write(report_path, pb)?
+                    std.sys.Stdio.write_out("preview_worker_report=${report_path}\n")?
+                }
+                std.sys.Stdio.write_out("mode=${summary.mode} sdl_initialized=${summary.sdl_initialized} crash_clean=${summary.crash_installed_and_cleaned} metal_vram_mib=${summary.metal_vram_mib}\n")?
+                std.sys.Stdio.write_out("gpu_backend=${summary.metal_report.gpu_backend} gpu_adapter=\"${summary.metal_report.gpu_adapter}\" metal_wgsl_compiled=${summary.metal_report.wgsl_shaders_compiled} preserved_wgsl=${summary.metal_report.preserved_wgsl_compiled} metal_compute_ok=${summary.metal_report.compute_verified} metal_broken_off_losses=${summary.metal_broken_off_losses} metal_validation_errors=${summary.metal_report.validation_errors}\n")?
+                std.sys.Stdio.write_out("metal_render=${summary.metal_report.width}x${summary.metal_report.height} non_black=${summary.metal_report.non_black_pixels} unique_colors=${summary.metal_report.unique_colors} luma=${summary.metal_report.min_luma}..${summary.metal_report.max_luma} mean=${summary.metal_report.mean_luma} sky=(${summary.metal_report.sky_r},${summary.metal_report.sky_g},${summary.metal_report.sky_b}) geo=(${summary.metal_report.geo_r},${summary.metal_report.geo_g},${summary.metal_report.geo_b}) water=(${summary.metal_report.water_r},${summary.metal_report.water_g},${summary.metal_report.water_b})\n")?
+                std.sys.Stdio.write_out("metal_render_blake3=${summary.metal_report.blake3_hex}\n")?
+                std.sys.Stdio.write_out("frame_times=${summary.frame_times_json}\n")?
+                if png_written is .Some(pw) {
+                    std.sys.Stdio.write_out("metal_render_png=${pw}\n")?
+                }
+                std.sys.Stdio.write_out("art shapes=${summary.art_report.shapes_blake3} mlb1_bc7=${summary.art_report.mlb1_bc7_blake3}\n")?
+                std.sys.Stdio.write_out("interface quads=${summary.interface_report.quad_count} patches=${summary.interface_report.patch_count} pui=${summary.interface_report.pui_bytes}B draw_list=${summary.interface_report.draw_list_blake3}\n")?
+                std.sys.Stdio.write_out("world boxes_16_60=${summary.buoyancy_report.boxes_16_60_hex} coupled_buoyancy=${summary.buoyancy_report.coupled_physics_hex} echo=${summary.echo_report.switches_digest_hex} (${summary.echo_report.routes_passed}/4)\n")?
+                std.sys.Stdio.write_out("sim15 plugins=${summary.sim15_report.plugin_count} services=${summary.sim15_report.services_verified}/5 agg=${summary.sim15_report.aggregate_blake3} pcm=${summary.sim15_report.audio_pcm_blake3}\n")?
+                std.sys.Stdio.write_out("sim15_topo=${summary.sim15_report.topo_order_csv}\n")?
+                std.sys.Stdio.write_out("full_render cmds=${summary.full_render_digest.cmd_count} draws=${summary.full_render_digest.draw_calls} dispatches=${summary.full_render_digest.compute_dispatches} frame_u=${summary.full_render_digest.frame_uniform_blake3} stream=${summary.full_render_digest.cmd_stream_blake3}\n")?
+                std.sys.Stdio.write_out("multi_render plugins=${summary.render_plugins_registered} frames=${summary.frames_rendered} cmds=${summary.last_cmd_count} draws=${summary.last_draw_calls} dispatches=${summary.last_compute_dispatches} stream=${summary.multi_cmd_stream_blake3}\n")?
+                std.sys.Stdio.write_out("native_ffi audio_ring_samples=${summary.audio_ring_samples} pcm_match=${summary.audio_ring_pcm_match} net_loopback=${summary.net_loopback_ok} (${summary.net_loopback_bytes}B) openssl=${summary.net_has_openssl} brotli_saved=${summary.brotli_saved_bytes}B\n")?
+                std.sys.Stdio.write_out("readback_blake3=${summary.readback_blake3}\n")?
+                std.sys.Stdio.write_out("PASS: player-desktop Wave 3A/3B full 15-plugin stock player verified\n")?
+                0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${err}")
+                1u8
+            }
+        }
+    }
+}

@@ -1,0 +1,162 @@
+/// Continuous double-precision sphere-vs-triangle sweep (`crates/art/src/camera.rs`)
+/// and deterministic camera framing / Reverse-Z view-projection helpers.
+namespace art
+
+priv const CAMERA_SWEEP_EPS: f64 = 1e-10
+
+@derive(Copy, Eq, Show)
+pub struct Sweep {
+    pub clearance: f64
+    pub contact: f64
+    pub t: f64
+}
+
+@deterministic
+@inline
+pub fn Sweep.empty() -> Sweep {
+    let inf = std.f64.from_bits(std.f64.INF)
+    Sweep { clearance: inf, contact: inf, t: 0.0 }
+}
+
+@deterministic
+@inline
+pub fn Sweep.enter(mut s: Sweep, t: f64, d: f64) {
+    if d < s.clearance {
+        s.clearance = d
+        s.t = t
+    }
+    if d <= 1e-9 {
+        s.contact = pe_math.f64_min(s.contact, t)
+    }
+}
+
+@derive(Copy)
+priv struct SweepSpan {
+    lo: f64
+    hi: f64
+}
+
+@deterministic
+priv fn SweepSpan.bound(mut sp: SweepSpan, x: f64, v: f64) -> bool {
+    if std.f64.abs(v) < 1e-18 {
+        return x >= -CAMERA_SWEEP_EPS
+    }
+    let t = (-CAMERA_SWEEP_EPS - x) / v
+    if v > 0.0 {
+        sp.lo = pe_math.f64_max(sp.lo, t)
+    } else {
+        sp.hi = pe_math.f64_min(sp.hi, t)
+    }
+    sp.lo <= sp.hi
+}
+
+@deterministic
+priv fn SweepSpan.visit(sp: SweepSpan, x: pe_math.DVec3, v: pe_math.DVec3, r: f64, mut best: Sweep) {
+    let speed = v.length_squared()
+    let center = if speed > 1e-24 { -x.dot(v) / speed } else { sp.lo }
+    let t = pe_math.f64_clamp(center, sp.lo, sp.hi)
+    let min_d = x.add(v.scale(t)).length() - r
+    best.enter(t, min_d)
+    if min_d <= CAMERA_SWEEP_EPS {
+        let offset = if speed > 1e-24 {
+            let perp = x.add(v.scale(center)).length_squared()
+            std.f64.sqrt(pe_math.f64_max(r * r - perp, 0.0) / speed)
+        } else {
+            0.0
+        }
+        best.contact = pe_math.f64_min(best.contact, pe_math.f64_clamp(center - offset, sp.lo, sp.hi))
+    }
+}
+
+/// Contact and minimum signed clearance along `origin..end` against a two-sided triangle.
+/// Exact port of `crates/art/src/camera.rs::sweep_triangle`.
+@deterministic
+pub fn sweep_triangle(points: [pe_math.DVec3; 3], origin: pe_math.DVec3, end: pe_math.DVec3, radius: f64) -> Sweep {
+    let best = Sweep.empty()
+    let v = end.sub(origin)
+    let a = points[0u64]
+    let b = points[1u64]
+    let c = points[2u64]
+    let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    let face = SweepSpan { lo: 0.0, hi: 1.0 }
+    let inside = normal.length_squared() > 0.0
+    let starts: [pe_math.DVec3; 3] = [a, b, c]
+    let stops: [pe_math.DVec3; 3] = [b, c, a]
+    for ei in 0u64..3u64 {
+        let start = starts[ei]
+        let stop = stops[ei]
+        let edge = stop.sub(start)
+        let off = origin.sub(start)
+        let unit_span = SweepSpan { lo: 0.0, hi: 1.0 }
+        unit_span.visit(off, v, radius, mut best)
+        let length = edge.length()
+        if length <= 1e-14 { continue }
+        let axis = edge.scale(1.0 / length)
+        let side = normal.cross(axis)
+        let b_ok = face.bound(off.dot(side), v.dot(side))
+        inside = inside && b_ok
+        let along = off.dot(axis)
+        let rate = v.dot(axis)
+        let segment = SweepSpan { lo: 0.0, hi: 1.0 }
+        if segment.bound(along, rate) && segment.bound(length - along, -rate) {
+            segment.visit(off.sub(axis.scale(along)), v.sub(axis.scale(rate)), radius, mut best)
+        }
+    }
+    if inside {
+        face.visit(
+            normal.scale(origin.sub(a).dot(normal)),
+            normal.scale(v.dot(normal)),
+            radius,
+            mut best,
+        )
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Camera Framing Helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CameraFrame {
+    pub eye: pe_math.Vec3
+    pub target: pe_math.Vec3
+    pub up: pe_math.Vec3
+    pub fov_deg: f32
+    pub aspect: f32
+    pub z_near: f32
+}
+
+@deterministic
+pub fn CameraFrame.view(cam: CameraFrame) -> pe_math.Mat4 {
+    pe_math.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+}
+
+@deterministic
+pub fn CameraFrame.projection_reverse_z(cam: CameraFrame) -> pe_math.Mat4 {
+    let fov_rad = cam.fov_deg * (pe_math.PI_F32 / 180.0f32)
+    pe_math.Mat4.perspective_infinite_reverse_rh(fov_rad, cam.aspect, cam.z_near)
+}
+
+@deterministic
+pub fn CameraFrame.view_projection(cam: CameraFrame) -> pe_math.Mat4 {
+    cam.projection_reverse_z().mul_mat4(cam.view())
+}
+
+/// Frame a bounding sphere `[cx, cy, cz, radius]` along a unit direction from target.
+@deterministic
+pub fn frame_sphere(sphere: [f32; 4], dir_from_target: pe_math.Vec3, fov_deg: f32, aspect: f32, margin: f32) -> CameraFrame {
+    let center = pe_math.Vec3.new(sphere[0u64], sphere[1u64], sphere[2u64])
+    let radius = pe_math.f32_max(sphere[3u64], 0.01f32)
+    let half_fov = (fov_deg * 0.5f32) * (pe_math.PI_F32 / 180.0f32)
+    let dist = (radius * margin) / pe_math.f32_max(std.f32.sin(half_fov), 0.05f32)
+    let dir = vec3_normalize_or(dir_from_target, pe_math.Vec3.new(0.0f32, 0.35f32, 1.0f32).normalize())
+    CameraFrame {
+        eye: center.add(dir.scale(dist))
+        target: center
+        up: pe_math.Vec3.unit_y()
+        fov_deg
+        aspect
+        z_near: pe_math.f32_max(dist * 0.005f32, 0.05f32)
+    }
+}

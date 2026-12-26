@@ -1,0 +1,59 @@
+/// Bounded keyed virtual scroll windows validation and item reveal calculation.
+/// Matches `crates/interface/src/window.rs` (`f51dca77f`).
+namespace interface
+
+pub const WINDOW_MAX_ID_LEN: u64 = 2048u64
+
+pub fn validate_windows(windows: std.json.Value) fails { UiError } {
+    match windows {
+        .Object { keys, values } => {
+            let n = u64_min(keys.len(), values.len())
+            for i in 0u64..n {
+                let id = keys.get(i)
+                let w = values.get(i)
+                match w.get_view("keys") {
+                    .Some(kv) => match kv {
+                        .List { items } => {
+                            let seen = Fields.new()
+                            for k in 0u64..items.len() {
+                                let key = match items.get(k).as_str() {
+                                    .Some(s) => s
+                                    .None => fail UiError.Invalid("expected a virtual item key")
+                                }
+                                if key.len() == 0u64 || key.len() > WINDOW_MAX_ID_LEN || str_has_control(key) || seen.contains(key) {
+                                    fail UiError.Invalid("window ${id} has an invalid or duplicate key ${key}")
+                                }
+                                let _ = seen.insert(move key, "1")
+                            }
+                        }
+                        _ => {}
+                    }
+                    .None => {}
+                }
+            }
+        }
+        _ => fail UiError.Invalid("expected virtual window records")
+    }
+}
+
+/// Computes target scroll offset and CSS-pixel scroll delta to reveal `index` of height `row_height`.
+pub fn virtual_window_scroll_target(
+    index: u64,
+    row_height: f64,
+    current_scroll: f32,
+    content_height: f32,
+    scroll_limit: f32,
+) -> f64 {
+    let top = row_height * index.to_f64()
+    let start = current_scroll.to_f64()
+    let ch = content_height.to_f64()
+    let end = start + ch
+    let target = if top < start || row_height > ch {
+        top
+    } else if top + row_height > end {
+        top + row_height - ch
+    } else {
+        start
+    }
+    f64_clamp(target, 0.0, scroll_limit.to_f64())
+}

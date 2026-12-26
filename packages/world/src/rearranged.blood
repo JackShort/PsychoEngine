@@ -1,0 +1,409 @@
+/// What differs between two states of a project whose objects only moved or look different
+/// (`crates/world/src/rearranged.rs`, `599cf247c`).
+///
+/// Such a change needs none of the shared work that a scene is made with, so a build can reuse all
+/// but its world, and a running picture keeps its meshes, textures, streamed pages, and histories.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace world
+
+/// Canonical sorted sets of entity IDs that changed or moved between two project revisions
+/// (`crates/world/src/rearranged.rs::Rearranged`, `599cf247c`).
+@derive(Eq, Show)
+pub struct Rearranged {
+    /// Objects that differ themselves, in their place or in how they look.
+    pub changed: Vec<str>
+    /// Objects whose place is another one, or that hang on such an object.
+    pub moved: Vec<str>
+}
+
+pub fn Rearranged.empty() -> Rearranged {
+    Rearranged { changed: Vec.new<str>(), moved: Vec.new<str>() }
+}
+
+pub fn Rearranged.clone_rearranged(r: Rearranged) -> Rearranged {
+    let ch = Vec.with_capacity<str>(r.changed.len())
+    for i in 0u64..r.changed.len() { ch.push(r.changed[i].clone()) }
+    let mv = Vec.with_capacity<str>(r.moved.len())
+    for i in 0u64..r.moved.len() { mv.push(r.moved[i].clone()) }
+    Rearranged { changed: move ch, moved: move mv }
+}
+
+priv fn insert_sorted_unique(mut set: Vec<str>, id: str) {
+    let lo: u64 = 0u64
+    let hi: u64 = set.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(set[mid], id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return }
+        }
+    }
+    set.push(id.clone())
+    let k = set.len() - 1u64
+    while k > lo {
+        set.swap(k, k - 1u64)
+        k -= 1u64
+    }
+}
+
+priv fn sorted_set_contains(set: [str], id: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = set.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(set[mid], id) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return true }
+        }
+    }
+    false
+}
+
+/// Returns sorted union of `changed` and `moved`.
+pub fn Rearranged.all_ids(r: Rearranged) -> Vec<str> {
+    let out = Vec.with_capacity<str>(r.changed.len() + r.moved.len())
+    for i in 0u64..r.changed.len() { insert_sorted_unique(mut out, r.changed[i]) }
+    for i in 0u64..r.moved.len() { insert_sorted_unique(mut out, r.moved[i]) }
+    out
+}
+
+priv fn eq_f32_3(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64]
+}
+
+priv fn eq_f32_4(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+priv fn eq_opt_str(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn eq_str_vec(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn eq_str_map(a: pe_codec.SortedMap<str>, b: pe_codec.SortedMap<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ka = a.key_at(i) ?? ""
+        let kb = b.key_at(i) ?? ""
+        if ka != kb { return false }
+        let va = a.val_at_view(i) ?? ""
+        let vb = b.val_at_view(i) ?? ""
+        if va != vb { return false }
+    }
+    true
+}
+
+priv fn eq_transform(a: Transform, b: Transform) -> bool {
+    eq_f32_3(a.translation, b.translation)
+        && eq_f32_4(a.rotation, b.rotation)
+        && eq_f32_3(a.scale, b.scale)
+}
+
+priv fn eq_visual_exact(a: VisualSpec, b: VisualSpec) -> bool {
+    if a.kind != b.kind || !eq_opt_str(a.asset, b.asset)
+        || !eq_f32_3(a.translation, b.translation)
+        || !eq_f32_4(a.rotation, b.rotation)
+        || !eq_f32_3(a.scale, b.scale)
+        || !eq_f32_3(a.size, b.size)
+        || a.color != b.color
+        || a.roughness != b.roughness
+        || a.metallic != b.metallic
+        || a.opacity != b.opacity
+        || a.gi != b.gi
+        || a.parts.len() != b.parts.len()
+    {
+        return false
+    }
+    for i in 0u64..a.parts.len() {
+        if !eq_visual_exact(a.parts[i], b.parts[i]) { return false }
+    }
+    true
+}
+
+/// Strips `translation`, `rotation`, `scale`, `color`, `roughness`, `metallic` recursively
+/// across `parts` (`crates/world/src/rearranged.rs::alike::plain`).
+priv fn eq_visual_bare(a: VisualSpec, b: VisualSpec) -> bool {
+    if a.kind != b.kind || !eq_opt_str(a.asset, b.asset)
+        || !eq_f32_3(a.size, b.size)
+        || a.opacity != b.opacity
+        || a.gi != b.gi
+        || a.parts.len() != b.parts.len()
+    {
+        return false
+    }
+    for i in 0u64..a.parts.len() {
+        if !eq_visual_bare(a.parts[i], b.parts[i]) { return false }
+    }
+    true
+}
+
+priv fn eq_light_exact(a: LightSpec, b: LightSpec) -> bool {
+    a.color == b.color
+        && a.lumens == b.lumens
+        && a.radius == b.radius
+        && a.source == b.source
+        && a.shadow == b.shadow
+}
+
+priv fn eq_shape(a: Shape, b: Shape) -> bool {
+    match (a, b) {
+        (.Sphere { radius: r1 }, .Sphere { radius: r2 }) => r1 == r2
+        (.Box { half_extents: h1 }, .Box { half_extents: h2 }) => eq_f32_3(h1, h2)
+        (.Capsule { radius: r1, half_height: hh1 }, .Capsule { radius: r2, half_height: hh2 }) => r1 == r2 && hh1 == hh2
+        (.Cylinder { radius: r1, half_height: hh1 }, .Cylinder { radius: r2, half_height: hh2 }) => r1 == r2 && hh1 == hh2
+        (.Mesh { vertices: v1, triangles: t1 }, .Mesh { vertices: v2, triangles: t2 }) => {
+            if v1.len() != v2.len() || t1.len() != t2.len() { return false }
+            for i in 0u64..v1.len() { if !eq_f32_3(v1[i], v2[i]) { return false } }
+            for i in 0u64..t1.len() {
+                if t1[i][0u64] != t2[i][0u64] || t1[i][1u64] != t2[i][1u64] || t1[i][2u64] != t2[i][2u64] { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn eq_body(a: Body, b: Body) -> bool {
+    a.kind == b.kind
+        && eq_shape(a.shape, b.shape)
+        && a.mass == b.mass
+        && a.friction == b.friction
+        && a.restitution == b.restitution
+        && a.sensor == b.sensor
+        && a.enabled == b.enabled
+        && a.terrain == b.terrain
+        && a.layer == b.layer
+        && a.mask == b.mask
+        && eq_f32_3(a.velocity, b.velocity)
+        && eq_f32_3(a.angular_velocity, b.angular_velocity)
+        && eq_opt_str(a.frame, b.frame)
+}
+
+priv fn eq_entity_exact(a: Entity, b: Entity) -> bool {
+    if a.id != b.id || a.name != b.name || !eq_opt_str(a.parent, b.parent)
+        || !eq_str_vec(a.tags.view_of(), b.tags.view_of())
+        || !eq_transform(a.transform, b.transform)
+        || a.has_prop != b.has_prop
+        || a.has_clearing != b.has_clearing
+        || a.has_render_target != b.has_render_target
+        || a.has_emitter != b.has_emitter
+        || a.has_decal != b.has_decal
+        || a.has_bend_volume != b.has_bend_volume
+        || !eq_str_map(a.plugin_data, b.plugin_data)
+        || !eq_str_map(a.custom_json, b.custom_json)
+    {
+        return false
+    }
+    let body_ok = match (a.body, b.body) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_body(x, y)
+        _ => false
+    }
+    if !body_ok { return false }
+    let vis_ok = match (a.visual, b.visual) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_visual_exact(x, y)
+        _ => false
+    }
+    if !vis_ok { return false }
+    match (a.light, b.light) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_light_exact(x, y)
+        _ => false
+    }
+}
+
+/// Whether two states of an object differ at most in its place (`Transform`) and in how its
+/// surfaces look (`Visual.{translation, rotation, scale, color, roughness, metallic}`).
+priv fn entity_alike(a: Entity, b: Entity) -> bool {
+    if a.id != b.id || a.name != b.name || !eq_opt_str(a.parent, b.parent)
+        || !eq_str_vec(a.tags.view_of(), b.tags.view_of())
+        || a.has_prop != b.has_prop
+        || a.has_clearing != b.has_clearing
+        || a.has_render_target != b.has_render_target
+        || a.has_emitter != b.has_emitter
+        || a.has_decal != b.has_decal
+        || a.has_bend_volume != b.has_bend_volume
+        || !eq_str_map(a.plugin_data, b.plugin_data)
+        || !eq_str_map(a.custom_json, b.custom_json)
+    {
+        return false
+    }
+    let body_ok = match (a.body, b.body) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_body(x, y)
+        _ => false
+    }
+    if !body_ok { return false }
+    let vis_ok = match (a.visual, b.visual) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_visual_bare(x, y)
+        _ => false
+    }
+    if !vis_ok { return false }
+    match (a.light, b.light) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_light_exact(x, y)
+        _ => false
+    }
+}
+
+priv fn eq_sky(a: Sky, b: Sky) -> bool {
+    eq_opt_str(a.asset, b.asset) && a.tint == b.tint && a.brightness == b.brightness
+        && a.yaw == b.yaw && a.ambient == b.ambient && a.filter == b.filter
+}
+
+priv fn eq_env(a: Environment, b: Environment) -> bool {
+    if !eq_f32_3(a.sun, b.sun) || a.sun_strength != b.sun_strength
+        || a.fog != b.fog || a.exposure != b.exposure || a.wind != b.wind
+        || a.clouds != b.clouds || a.rain != b.rain || a.water_y != b.water_y
+        || a.vegetation != b.vegetation || a.day_cycle != b.day_cycle
+        || a.terrain_seed != b.terrain_seed
+    {
+        return false
+    }
+    match (a.sky, b.sky) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => eq_sky(x, y)
+        _ => false
+    }
+}
+
+priv fn eq_terrain(a: Terrain, b: Terrain) -> bool {
+    if a.form != b.form || a.seed != b.seed || a.wavelength != b.wavelength
+        || a.relief != b.relief || a.elevation != b.elevation || a.shore != b.shore
+        || a.center[0u64] != b.center[0u64] || a.center[1u64] != b.center[1u64]
+        || a.radius[0u64] != b.radius[0u64] || a.radius[1u64] != b.radius[1u64]
+        || a.brushes.len() != b.brushes.len()
+    {
+        return false
+    }
+    for i in 0u64..a.brushes.len() {
+        if a.brushes[i] != b.brushes[i] { return false }
+    }
+    match (a.field, b.field) {
+        (.None, .None) => true
+        (.Some(fa), .Some(fb)) => {
+            if fa.columns != fb.columns || fa.rows != fb.rows || fa.spacing != fb.spacing
+                || fa.origin[0u64] != fb.origin[0u64] || fa.origin[1u64] != fb.origin[1u64]
+                || fa.cm.len() != fb.cm.len()
+            {
+                return false
+            }
+            for i in 0u64..fa.cm.len() { if fa.cm[i] != fb.cm[i] { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Compares everything in two `Project`s outside `scene.entities` (`rearranged.rs::bare`).
+priv fn bare_project_eq(old: Project, new: Project) -> bool {
+    let g1 = old.game
+    let g2 = new.game
+    if g1.schema != g2.schema || g1.id != g2.id || g1.name != g2.name || g1.scene != g2.scene
+        || g1.seed != g2.seed || g1.tick_limit != g2.tick_limit || g1.rules != g2.rules
+        || g1.description != g2.description
+        || !eq_env(g1.environment, g2.environment)
+        || !eq_str_map(g1.plugin_configs, g2.plugin_configs)
+        || !eq_str_map(old.scripts, new.scripts)
+        || old.scene.schema != new.scene.schema
+        || old.scene.scene != new.scene.scene
+        || old.scene.prefabs.len() != new.scene.prefabs.len()
+    {
+        return false
+    }
+    let terr_ok = match (g1.terrain, g2.terrain) {
+        (.None, .None) => true
+        (.Some(t1), .Some(t2)) => eq_terrain(t1, t2)
+        _ => false
+    }
+    if !terr_ok { return false }
+    for i in 0u64..old.scene.prefabs.len() {
+        let ka = old.scene.prefabs.key_at(i) ?? ""
+        let kb = new.scene.prefabs.key_at(i) ?? ""
+        if ka != kb { return false }
+        match (old.scene.prefabs.val_at_view(i), new.scene.prefabs.val_at_view(i)) {
+            (.Some(ea), .Some(eb)) => { if !eq_entity_exact(ea, eb) { return false } }
+            (.None, .None) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Returns `Some(Rearranged)` if `old` and `new` differ ONLY in entity transforms and surface look
+/// (`Visual.{translation,rotation,scale,color,roughness,metallic}`), or `None` if anything else changed
+/// (`crates/world/src/rearranged.rs::Rearranged::between`, `599cf247c`).
+pub fn Rearranged.between(old: Project, new: Project) -> Option<Rearranged> {
+    let n = old.scene.entities.len()
+    if n != new.scene.entities.len() || !bare_project_eq(old, new) {
+        return .None
+    }
+    let found = Rearranged.empty()
+    for i in 0u64..n {
+        let a = old.scene.entities[i]
+        let b = new.scene.entities[i]
+        if eq_entity_exact(a, b) { continue }
+        if !entity_alike(a, b) { return .None }
+        if !eq_transform(a.transform, b.transform) {
+            insert_sorted_unique(mut found.moved, b.id)
+        }
+        insert_sorted_unique(mut found.changed, b.id)
+    }
+    if !found.moved.is_empty() {
+        let direct = Vec.with_capacity<str>(found.moved.len())
+        for i in 0u64..found.moved.len() { direct.push(found.moved[i].clone()) }
+        let carried = Vec.new<str>()
+        for i in 0u64..n {
+            let cur: Option<u64> = .Some(i)
+            let steps: u64 = 0u64
+            let hits = false
+            while cur is .Some(ci) && steps < n {
+                steps += 1u64
+                let ent = new.scene.entities[ci]
+                if sorted_set_contains(direct.view_of(), ent.id) {
+                    hits = true
+                    break
+                }
+                cur = match ent.parent {
+                    .Some(pid) => new.find_entity(pid)
+                    .None => .None
+                }
+            }
+            if hits {
+                insert_sorted_unique(mut carried, new.scene.entities[i].id)
+            }
+        }
+        found.moved = move carried
+    }
+    .Some(move found)
+}
+
+/// Whether something that moved goes into the geometry or the light that all objects share
+/// (`crates/world/src/rearranged.rs::Rearranged::shares`, `599cf247c`).
+pub fn Rearranged.shares(r: Rearranged, new: Project) -> bool {
+    for i in 0u64..r.moved.len() {
+        if new.find_entity(r.moved[i]) is .Some(ei) {
+            let e = new.scene.entities[ei]
+            if e.has_prop || !(e.light is .None) || e.has_clearing || !e.plugin_data.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,1125 @@
+/// Comprehensive verification suite for `pe-crowds`:
+/// - Dormancy, schema validation, dynamic lifted budgets (>4096 members, 80 groups, 20 streams, 300 obstacles)
+/// - Collective steering, all 10 formation shapes, custom role offsets, narrow gates, obstacle avoidance
+/// - Reverse-Dijkstra flow fields, link invalidation, congestion replan, walk surface import
+/// - `pe_plugin.NavProvider` + `pe_plugin.WaterField` coupling & `SimRegistry` optional_dependencies order
+/// - Interaction points, fair priority/aging reservation queues, occupancy, TTL expiry & release
+/// - Logical pedestrian streams, planar two-way junctions (mutual exclusion), barriers, redirects, audience
+/// - Kinematic controller (`MoveAndSlide`) & passive observer (`owner=2`) social diagnostics
+/// - Canonical `PECR` v1 binary snapshot/restore, corruption guards, level `carry`
+/// - Compiler-checked `@world_coord` floating-origin `shift_frame(delta)` invariance
+/// - All 7 `plugins/crowds/tests/cases.json` contract cases
+/// - All 7 WGSL `@pod` + `@gpu_layout` structs verified byte-for-byte against `plugins/crowds/shaders/*.wgsl`
+/// - `CrowdsRenderPlugin` dormancy, `PreCompute` + `Opaque` passes, dynamic capacity growth & resize
+/// - `CrowdsAuthorPlugin` 9 commands, 2 `@component` schemas, all 10 stock presets, RFC 6902 edits, grants
+/// - `SimPool` 1/2/4/8-thread bit-exact determinism
+/// - `pkg/verify` seeded PBT suites
+/// - `wasm_session` native smoke & scenario digest verification
+namespace pe_crowds
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn add_walker_ent(
+    mut p: CrowdProjectView,
+    id: str,
+    pos: [f32; 3],
+    member_json: str,
+    kinematic: bool,
+) {
+    let body = if kinematic {
+        CrowdBodyDesc.kinematic_capsule(0.27f32, 0.63f32, 70.0f32)
+    } else {
+        CrowdBodyDesc.dynamic_sphere(0.27f32, 70.0f32)
+    }
+    p.entities.push(CrowdEntityView {
+        id: id.clone()
+        translation: pos
+        rotation: QUAT_IDENTITY
+        body: .Some(body)
+        member_raw: .Some(member_json.clone())
+        obstacle_raw: .None
+    })
+}
+
+priv fn add_observer_ent(mut p: CrowdProjectView, id: str, pos: [f32; 3], member_json: str) {
+    p.entities.push(CrowdEntityView {
+        id: id.clone()
+        translation: pos
+        rotation: QUAT_IDENTITY
+        body: .None
+        member_raw: .Some(member_json.clone())
+        obstacle_raw: .None
+    })
+}
+
+priv fn add_obstacle_ent(
+    mut p: CrowdProjectView,
+    id: str,
+    pos: [f32; 3],
+    half_extents: [f32; 3],
+    margin: f32,
+) {
+    p.entities.push(CrowdEntityView {
+        id: id.clone()
+        translation: pos
+        rotation: QUAT_IDENTITY
+        body: .Some(CrowdBodyDesc.static_box(half_extents))
+        member_raw: .None
+        obstacle_raw: .Some("{\"margin\":${fmt_f32_serde(margin)},\"weight\":1.5}")
+    })
+}
+
+priv fn init_test_state(p: CrowdProjectView, seed: u32) -> CrowdsState fails { CrowdsError } {
+    let cfg = match CrowdsConfig.from_project(p)? {
+        .Some(c) => c
+        .None => CrowdsConfig.default()
+    }
+    CrowdsState.from_project(p, move cfg, seed)?
+}
+
+priv fn cmd_ok(
+    mut st: CrowdsState,
+    tick: u32,
+    phys: CrowdPhysicsWorld,
+    method: str,
+    args_str: str,
+) -> std.json.Value fails { CrowdsError } {
+    let empty_surfs: [WalkSurfaceProfileView; 0] = []
+    st.execute_command(method, parse_json_str(args_str)?, tick, phys, empty_surfs)?
+}
+
+priv fn qry_ok(st: CrowdsState, method: str, args_str: str) -> std.json.Value fails { CrowdsError } {
+    st.execute_query(method, parse_json_str(args_str)?)?
+}
+
+priv fn step_tick(mut st: CrowdsState, mut phys: CrowdPhysicsWorld, terrain: CrowdTerrainView, tick: u32) {
+    steer_step(mut st, mut phys, terrain, tick)
+    phys.step_at(terrain, tick)
+    steer_commit(mut st, phys, tick)
+}
+
+// ============================================================================
+// 1. Dormancy, Schema Validation & Dynamic Budgets
+// ============================================================================
+
+test "dormant_activation_and_validation_catches_errors" {
+    let empty = CrowdProjectView.empty()
+    assert !CrowdsConfig.is_project_active(empty)
+
+    let disabled = CrowdProjectView.empty()
+    disabled.config_present = true
+    disabled.config_disabled = true
+    assert !CrowdsConfig.is_project_active(disabled)
+
+    let enabled = CrowdProjectView.with_config("{}")
+    assert CrowdsConfig.is_project_active(enabled)
+
+    let native = CrowdProjectView.empty()
+    add_walker_ent(mut native, "w1", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1}", false)
+    assert CrowdsConfig.is_project_active(native)
+    let st = init_test_state(native, 73u32)?
+    assert st.ids.len() == 1u64 && st.ids[0u64] == 1u32
+    assert st.members[1u64].entity_id == "w1"
+    assert st.members[1u64].slot == 1u32
+
+    // Duplicate ID, duplicate slot, non-reciprocal partner
+    let bad = CrowdProjectView.with_config("{}")
+    add_walker_ent(mut bad, "a", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1,\"slot\":2,\"partner\":2}", false)
+    add_walker_ent(mut bad, "b", [2.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1,\"slot\":2}", false)
+    let issues = CrowdsConfig.validate_project_issues(bad)
+    let has_dup: bool = false
+    let has_slot: bool = false
+    let has_partner: bool = false
+    for i in 0u64..issues.len() {
+        if issues[i].rule == "crowds.member.duplicate" { has_dup = true }
+        if issues[i].rule == "crowds.member.slot" { has_slot = true }
+        if issues[i].rule == "crowds.member.partner" { has_partner = true }
+    }
+    assert has_dup && has_slot && has_partner
+
+    // 300 observers with 512 budget (exceeding legacy 384 KiB / 256 cap)
+    let big = CrowdProjectView.with_config("{\"budgets\":{\"maxMembers\":512,\"maxGroups\":32}}")
+    for i in 1u32..301u32 {
+        add_observer_ent(
+            mut big,
+            "obs${i}",
+            [(i % 20u32).to_f32() * 1.5f32, 0.9f32, (i / 20u32).to_f32() * 1.5f32],
+            "{\"id\":${i},\"group\":1,\"owner\":2}",
+        )
+    }
+    assert CrowdsConfig.validate_project_issues(big).is_empty()
+    let big_st = init_test_state(big, 11u32)?
+    assert big_st.ids.len() == 300u64
+    assert big_st.max_members == 512u64
+}
+
+// ============================================================================
+// 2. Collective Steering, Formations, Gates & Obstacles
+// ============================================================================
+
+test "six_person_formation_reaches_destination_and_emits_events" {
+    let p = CrowdProjectView.with_config("{}")
+    for n in 0u32..6u32 {
+        let x = ((n % 3u32).to_f32() - 1.0f32) * 1.2f32
+        let z = -((n / 3u32).to_f32()) * 1.5f32
+        add_walker_ent(mut p, "visitor${n + 1u32}", [x, 1.0f32, z], "{\"id\":${n + 1u32},\"group\":1}", false)
+    }
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 73u32)?
+
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":1,\"limits\":[2.4,7.0,6.0,0.08],\"seed\":73,\"style\":2}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "formation", "{\"group\":1,\"columns\":3,\"spacing\":[1.2,1.5]}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"stamp\":7,\"destination\":[0.0,1.0,4.0]}")?, "accepted")) == .Some(true)
+
+    for tick in 1u32..181u32 {
+        step_tick(mut st, mut phys, p.terrain, tick)
+    }
+
+    let grp = qry_ok(st, "inspect", "{\"group\":1}")?
+    assert j_as_bool(jget_or_null(grp, "done")) == .Some(true)
+    assert j_as_u64(jget_or_null(grp, "arrived")) == .Some(6u64)
+    assert j_as_u64(jget_or_null(grp, "order")) == .Some(7u64)
+    assert st.figure_count() == 6u32
+
+    let dens = qry_ok(st, "density", "{\"center\":[0.0,1.0,3.2],\"radii\":[3.0,2.0,3.0],\"group\":1}")?
+    assert j_as_u64(jget_or_null(dens, "count")) == .Some(6u64)
+    assert j_as_f64(jget_or_null(dens, "density")).unwrap_or(0.0) > 0.0
+
+    let ev = qry_ok(st, "events", "{\"after\":0}")?
+    assert j_as_u64(jget_or_null(ev, "sequence")) == .Some(1u64)
+    assert j_as_u64(jget_or_null(ev, "kind")) == .Some(1u64)
+    assert j_as_u64(jget_or_null(ev, "value")) == .Some(STATUS_ARRIVED.to_u64())
+
+    let pg = qry_ok(st, "page", "{\"first\":1}")?
+    if jget_or_null(pg, "ids") is .List { items } {
+        assert j_as_u64(items[0u64]) == .Some(1u64)
+        assert j_as_u64(items[5u64]) == .Some(6u64)
+    } else { assert false }
+}
+
+test "all_10_formation_shapes_and_custom_role_offsets" {
+    let p = CrowdProjectView.with_config("{}")
+    for i in 1u32..5u32 {
+        add_walker_ent(mut p, "m${i}", [i.to_f32() * 1.5f32, 0.9f32, 0.0f32], "{\"id\":${i},\"group\":1,\"role\":${i}}", false)
+    }
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 19u32)?
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,10.0]}")?
+
+    for shape in 0u32..8u32 {
+        let ack = cmd_ok(mut st, 1u32, phys, "formation", "{\"group\":1,\"shape\":${shape},\"columns\":2,\"spacing\":[1.4,1.5],\"radius\":3.0,\"arc\":2.5}")?
+        assert j_as_bool(jget_or_null(ack, "accepted")) == .Some(true)
+        let d1 = formation_destination(st, 1u64)
+        let d2 = formation_destination(st, 2u64)
+        if shape > 0u32 {
+            assert v_length(v_sub(d1, d2)) > 0.1f32
+        }
+    }
+
+    // Upload 5 custom role-tagged offsets (1 vacant seat, role 5 unused) and assign shape 8
+    let off_ack = cmd_ok(mut st, 1u32, phys, "offsets", "{\"group\":1,\"first\":1,\"count\":5,\"points\":[[-2,0,0],[0,0,0],[2,0,0],[-1,0,-2],[1,0,-2]],\"roles\":[4,3,2,1,5]}")?
+    assert j_as_bool(jget_or_null(off_ack, "accepted")) == .Some(true)
+    let f8 = cmd_ok(mut st, 1u32, phys, "formation", "{\"group\":1,\"shape\":8,\"columns\":2,\"spacing\":[1.4,1.5],\"switchCost\":1.0}")?
+    assert j_as_bool(jget_or_null(f8, "accepted")) == .Some(true)
+    assert st.groups[1u64].vacant == 1u32
+    // Role matching: member 1 (role 1) takes slot 4 (role 1), member 4 (role 4) takes slot 1 (role 4)
+    assert st.members[1u64].slot == 4u32
+    assert st.members[4u64].slot == 1u32
+}
+
+test "gate_passage_narrowing_regroup_and_obstacle_avoidance" {
+    let p = CrowdProjectView.with_config("{}")
+    for i in 0u32..4u32 {
+        add_walker_ent(
+            mut p,
+            "march${i + 1u32}",
+            [((i % 2u32).to_f32() - 0.5f32) * 1.4f32, 0.9f32, -4.0f32 - (i / 2u32).to_f32() * 1.4f32],
+            "{\"id\":${i + 1u32},\"group\":1}",
+            false,
+        )
+    }
+    add_obstacle_ent(mut p, "pillar", [3.0f32, 0.9f32, 0.0f32], [0.5f32, 1.0f32, 0.5f32], 0.15f32)
+
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 42u32)?
+    let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":1,\"limits\":[3.0,8.0,7.0,0.1]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "formation", "{\"group\":1,\"columns\":2,\"spacing\":[1.4,1.4]}")?
+    let gate_ack = cmd_ok(mut st, 1u32, phys, "gate", "{\"group\":1,\"id\":1,\"center\":[0.0,0.9,0.0],\"width\":0.9,\"approach\":4.0}")?
+    assert j_as_bool(jget_or_null(gate_ack, "accepted")) == .Some(true)
+    assert j_as_u64(jget_or_null(gate_ack, "detail")) == .Some(1u64)
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,6.5]}")?
+
+    for tick in 1u32..421u32 { step_tick(mut st, mut phys, p.terrain, tick) }
+
+    let grp = qry_ok(st, "inspect", "{\"group\":1}")?
+    assert j_as_u64(jget_or_null(grp, "crossings")) == .Some(4u64)
+    assert j_as_u64(jget_or_null(grp, "columns")) == .Some(2u64)
+    assert j_as_bool(jget_or_null(grp, "done")) == .Some(true)
+}
+
+// ============================================================================
+// 3. Flow Fields, Link Invalidation & Walk Surface Import
+// ============================================================================
+
+test "flow_field_reroutes_on_link_closure_and_surface_import" {
+    let p = CrowdProjectView.with_config("{}")
+    add_walker_ent(mut p, "runner", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1}", false)
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 7u32)?
+
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "nodes", "{\"first\":1,\"count\":4,\"points\":[[0,0.9,0],[0,0.9,2],[3,0.9,2],[0,0.9,4]]}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "links", "{\"first\":1,\"count\":4,\"rows\":[[1,2,2.0,1.5],[2,4,2.0,1.5],[1,3,3.5,1.5],[3,4,3.5,1.5]]}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "flowField", "{\"field\":1,\"goal\":4,\"budget\":16}")?, "accepted")) == .Some(true)
+
+    step_tick(mut st, mut phys, p.terrain, 1u32)
+    let c1 = qry_ok(st, "flowCell", "{\"field\":1,\"id\":1}")?
+    assert j_as_bool(jget_or_null(c1, "settled")) == .Some(true)
+    assert j_as_u64(jget_or_null(c1, "next")) == .Some(2u64)
+    assert approx(j_as_f64(jget_or_null(c1, "distance")).unwrap_or(0.0).to_f32(), 4.0f32, 1.0e-4f32)
+
+    // Close edge 1 -> 2; must invalidate & reroute via node 3 (cost 7.0)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 2u32, phys, "link", "{\"id\":1,\"open\":false}")?, "accepted")) == .Some(true)
+    step_tick(mut st, mut phys, p.terrain, 2u32)
+    step_tick(mut st, mut phys, p.terrain, 3u32)
+    let c1_after = qry_ok(st, "flowCell", "{\"field\":1,\"id\":1}")?
+    assert j_as_bool(jget_or_null(c1_after, "settled")) == .Some(true)
+    assert j_as_u64(jget_or_null(c1_after, "next")) == .Some(3u64)
+    assert approx(j_as_f64(jget_or_null(c1_after, "distance")).unwrap_or(0.0).to_f32(), 7.0f32, 1.0e-4f32)
+
+    // Walk surface import & manual link refusal (code 18)
+    let st_s = init_test_state(p, 73u32)?
+    let cells = Vec.new<WalkSurfaceCellView>()
+    let e0 = Vec.new<WalkSurfaceEdgeView>()
+    e0.push(WalkSurfaceEdgeView { to: 1u32, cost_mm: 1000u32, diagonal: false, link: .None })
+    cells.push(WalkSurfaceCellView { foot: [0.0f32, 0.0f32, 0.0f32], support: .Some("floor"), removed: false, blocked: false, edges: move e0 })
+    let e1 = Vec.new<WalkSurfaceEdgeView>()
+    e1.push(WalkSurfaceEdgeView { to: 0u32, cost_mm: 1000u32, diagonal: false, link: .None })
+    cells.push(WalkSurfaceCellView { foot: [1.0f32, 0.0f32, 0.0f32], support: .Some("floor"), removed: false, blocked: false, edges: move e1 })
+    let prof = WalkSurfaceProfileView {
+        name: "walk", radius: 0.3f32, height: 1.8f32, padding: 0.05f32
+        terrain: true, has_wade_depth: false, is_walk_medium: true
+        mesh_revision_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        nav_revision_hex: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        links: Vec.new<WalkSurfaceLinkView>(), cells: move cells
+    }
+    let surfs = Vec.new<WalkSurfaceProfileView>()
+    surfs.push(move prof)
+    let imp_ack = st_s.execute_command("surface", parse_json_str("{\"index\":0,\"baked\":true}")?, 1u32, phys, surfs.view_of())?
+    assert j_as_bool(jget_or_null(imp_ack, "accepted")) == .Some(true)
+    assert j_as_u64(jget_or_null(imp_ack, "detail")) == .Some(fnv1a_key("walk").to_u64())
+    let sinfo = qry_ok(st_s, "surfaceInfo", "{}")?
+    assert j_as_u64(jget_or_null(sinfo, "cells")) == .Some(2u64)
+    assert j_as_u64(jget_or_null(sinfo, "edges")) == .Some(2u64)
+    let refuse = st_s.execute_command("link", parse_json_str("{\"id\":1,\"open\":false}")?, 2u32, phys, surfs.view_of())?
+    assert j_as_bool(jget_or_null(refuse, "accepted")) == .Some(false)
+    assert j_as_u64(jget_or_null(refuse, "code")) == .Some(18u64)
+}
+
+// ============================================================================
+// 4. `NavProvider` + `WaterField` Coupling & `SimRegistry` Ordering
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct HalfPlaneNav {
+    pub has_floor: bool
+    pub floor_y: f32
+}
+
+impl pe_plugin.NavProvider for HalfPlaneNav {
+    fn is_walkable(n: Self, point: pe_math.Vec3) -> bool {
+        point.z <= 1.0f32 && (!n.has_floor || std.f32.abs(point.y - n.floor_y) < 0.5f32)
+    }
+
+    fn floor(n: Self, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        let y = if n.has_floor && std.f32.abs(from.y - n.floor_y) < 0.5f32 { n.floor_y } else { to.y }
+        if pe_plugin.NavProvider.is_walkable(n, pe_math.Vec3.new(to.x, y, to.z)) { .Some(y) } else { .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct MockOceanField {}
+
+impl pe_plugin.WaterField for MockOceanField {
+    fn sample(_f: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = 0.0f32
+        s.velocity = pe_math.Vec3.new(1.5f32, 0.0f32, 0.0f32)
+        s.density = 1025.0f32
+        s.drag = 2.0f32
+        .Some(s)
+    }
+}
+
+test "nav_provider_deflects_walkers_and_water_field_pushes_swimmers" {
+    // Verify optional_dependencies topological ordering places `ocean` before `crowds`!
+    let reg = pe_plugin.SimRegistry.new()
+    let sim = CrowdsSimPlugin {}
+    reg.register("crowds", pe_plugin.SimPlugin.dependencies(sim), pe_plugin.SimPlugin.optional_dependencies(sim))?
+    reg.register("ocean", Vec.new<str>(), Vec.new<str>())?
+    let order = reg.order()
+    let ocean_idx: u64 = 99u64
+    let crowds_idx: u64 = 99u64
+    for i in 0u64..order.len() {
+        if order[i] == "ocean" { ocean_idx = i }
+        if order[i] == "crowds" { crowds_idx = i }
+    }
+    assert ocean_idx < crowds_idx
+
+    let p = CrowdProjectView.with_config("{}")
+    add_walker_ent(mut p, "walker", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1}", false)
+    add_walker_ent(mut p, "fish", [0.0f32, -2.0f32, 0.0f32], "{\"id\":2,\"group\":2}", false)
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 73u32)?
+
+    let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":1,\"limits\":[2.0,8.0,6.0,0.08]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,5.0]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":2,\"volume\":true,\"bounds\":[-5.0,-0.5],\"limits\":[2.0,8.0,6.0,0.08]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":2,\"destination\":[0.0,-2.0,5.0]}")?
+
+    let nav = HalfPlaneNav { has_floor: false, floor_y: 0.0f32 }
+    let ocean = MockOceanField {}
+    for tick in 1u32..91u32 {
+        steer_step_coupled<HalfPlaneNav, MockOceanField>(mut st, mut phys, p.terrain, tick, .Some(nav), .Some(ocean))
+        phys.step_at(p.terrain, tick)
+        steer_commit(mut st, phys, tick)
+    }
+
+    let wp = st.members[1u64].pos
+    assert wp[2u64] < 1.35f32 && std.f32.abs(wp[0u64]) > 0.2f32
+    let fp = st.members[2u64].pos
+    assert fp[2u64] > 1.0f32
+}
+
+// ============================================================================
+// 5. Interaction Points, Fair Reservations & Occupancy
+// ============================================================================
+
+test "interaction_point_reservation_occupancy_and_release" {
+    let p = CrowdProjectView.with_config("{}")
+    add_walker_ent(mut p, "guest1", [0.0f32, 0.9f32, -2.0f32], "{\"id\":1,\"group\":1}", false)
+    add_walker_ent(mut p, "guest2", [0.8f32, 0.9f32, -2.0f32], "{\"id\":2,\"group\":1}", false)
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 73u32)?
+
+    let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":1,\"limits\":[2.2,7.0,7.0,0.08]}")?
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "interactionPoint", "{\"point\":1,\"capacity\":1,\"origin\":[0.0,0.9,0.0],\"offsets\":[[0.0,0.0,0.0]],\"wait\":[0.0,0.0,-1.5],\"step\":[0.0,0.0,-1.0]}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "reserve", "{\"id\":1,\"point\":1,\"priority\":10}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "reserve", "{\"id\":2,\"point\":1,\"priority\":1}")?, "accepted")) == .Some(true)
+
+    for tick in 1u32..161u32 { step_tick(mut st, mut phys, p.terrain, tick) }
+
+    let q = qry_ok(st, "queue", "{\"point\":1}")?
+    if jget_or_null(q, "owners") is .List { items } {
+        assert j_as_u64(items[0u64]) == .Some(1u64)
+    } else { assert false }
+    assert j_as_u64(jget_or_null(q, "waiting")) == .Some(1u64)
+    assert st.members[1u64].status == STATUS_OCCUPIED
+
+    let tok = st.members[1u64].booking.token
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 161u32, phys, "release", "{\"id\":1,\"token\":${tok}}")?, "accepted")) == .Some(true)
+    assert st.members[1u64].booking.point == 0u32
+}
+
+// ============================================================================
+// 6. Pedestrian Streams, Junctions, Barriers, Redirects & Audience
+// ============================================================================
+
+test "streams_junction_barrier_redirect_and_audience" {
+    let p = CrowdProjectView.with_config("{}")
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 73u32)?
+
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "stream", "{\"stream\":1,\"count\":12,\"columns\":3,\"origin\":[-6.0,0.0,0.0],\"direction\":[1.0,0.0,0.0],\"distance\":18.0}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "stream", "{\"stream\":2,\"count\":12,\"columns\":3,\"origin\":[0.0,0.0,-6.0],\"direction\":[0.0,0.0,1.0],\"distance\":18.0}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "junction", "{\"stream\":1,\"other\":2,\"quantum\":120,\"clearance\":0.12}")?, "accepted")) == .Some(true)
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "audience", "{\"count\":200,\"columns\":20,\"origin\":[10.0,0.0,10.0],\"step\":[1.0,0.1,1.0]}")?, "accepted")) == .Some(true)
+
+    for tick in 1u32..261u32 {
+        step_tick(mut st, mut phys, p.terrain, tick)
+        // Mutual exclusion invariant on EVERY tick!
+        let in1 = u32_sat_sub(st.district.arms[0u64].entered, st.district.arms[0u64].exited)
+        let in2 = u32_sat_sub(st.district.arms[1u64].entered, st.district.arms[1u64].exited)
+        assert in1 == 0u32 || in2 == 0u32
+    }
+
+    let c1 = qry_ok(st, "crossing", "{\"stream\":1}")?
+    let c2 = qry_ok(st, "crossing", "{\"stream\":2}")?
+    assert j_as_u64(jget_or_null(c1, "other")) == .Some(2u64)
+    assert j_as_u64(jget_or_null(c1, "admitted")).unwrap_or(0u64) > 0u64 || j_as_u64(jget_or_null(c2, "admitted")).unwrap_or(0u64) > 0u64
+
+    let pop = qry_ok(st, "population", "{\"stream\":1}")?
+    assert j_as_u64(jget_or_null(pop, "count")) == .Some(12u64)
+    assert j_as_u64(jget_or_null(pop, "logical")) == .Some(24u64)
+    assert j_as_u64(jget_or_null(pop, "ambient")) == .Some(200u64)
+    assert st.district_total() == 224u32
+
+    let first_id = DEFAULT_MAX_MEMBERS.to_u32() + 1u32
+    let peds = qry_ok(st, "pedestrians", "{\"stream\":1,\"offset\":0}")?
+    if jget_or_null(peds, "ids") is .List { items } {
+        assert j_as_u64(items[0u64]) == .Some(first_id.to_u64())
+    } else { assert false }
+
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 261u32, phys, "redirect", "{\"stream\":1,\"id\":${first_id},\"distance\":24.0}")?, "accepted")) == .Some(true)
+}
+
+// ============================================================================
+// 7. Kinematic Controller & Passive Observer Monitoring
+// ============================================================================
+
+test "kinematic_controller_and_passive_observer" {
+    let p = CrowdProjectView.with_config("{}")
+    add_walker_ent(mut p, "kin1", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1}", true)
+    add_observer_ent(mut p, "obs1", [0.8f32, 0.9f32, 0.0f32], "{\"id\":2,\"group\":1,\"owner\":2,\"monitor\":2}")
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 73u32)?
+
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "motor", "{\"group\":1,\"stepHeight\":0.3,\"snapDistance\":0.26,\"slope\":50.0,\"slides\":5,\"carry\":true}")?, "accepted")) == .Some(true)
+    let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":1,\"limits\":[2.0,8.0,6.0,0.08]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,4.0]}")?
+
+    for tick in 1u32..31u32 { step_tick(mut st, mut phys, p.terrain, tick) }
+
+    let ctrl = qry_ok(st, "controller", "{\"id\":1}")?
+    let flags = j_as_u64(jget_or_null(ctrl, "flags")).unwrap_or(0u64).to_u32()
+    assert (flags & MOVEMENT_READY) != 0u32
+    assert (flags & MOVEMENT_GROUNDED) != 0u32
+    if jget_or_null(ctrl, "accepted") is .List { items } {
+        assert j_as_f64(items[2u64]).unwrap_or(0.0) > 0.0
+    } else { assert false }
+
+    // Passive observer detects kin1 as nearest neighbor
+    assert st.members[2u64].social_out[0u64].to_u32() == 1u32
+    assert st.members[2u64].social_out[1u64].to_u32() == 1u32
+
+    // Elevated terrain ground placement -> observer starts with 0 velocity on tick 1
+    p.terrain = CrowdTerrainView.flat(5.0f32)
+    let high = init_test_state(p, 73u32)?
+    assert approx(high.members[1u64].pos[1u64], 5.9f32, 1.0e-4f32)
+    assert approx(high.members[2u64].pos[1u64], 5.9f32, 1.0e-4f32)
+    let phys_h = CrowdPhysicsWorld.from_project(p)
+    step_tick(mut high, mut phys_h, p.terrain, 1u32)
+    assert high.members[2u64].velocity == ZERO
+}
+
+// ============================================================================
+// 8. Canonical `PECR` v1 Snapshot / Restore, Corruption Guards & Level Carry
+// ============================================================================
+
+test "pecr_snapshot_restore_rewind_seek_corruption_guards_and_carry" {
+    let p = CrowdProjectView.with_config("{}")
+    for i in 1u32..5u32 {
+        add_walker_ent(mut p, "w${i}", [(i.to_f32() - 2.5f32) * 1.2f32, 0.9f32, -3.0f32], "{\"id\":${i},\"group\":1}", false)
+    }
+    let phys_a = CrowdPhysicsWorld.from_project(p)
+    let st_a = init_test_state(p, 73u32)?
+    let _ = cmd_ok(mut st_a, 1u32, phys_a, "configure", "{\"group\":1,\"limits\":[2.2,6.0,6.0,0.08],\"style\":2}")?
+    let _ = cmd_ok(mut st_a, 1u32, phys_a, "formation", "{\"group\":1,\"columns\":2,\"spacing\":[1.2,1.4]}")?
+    let _ = cmd_ok(mut st_a, 1u32, phys_a, "move", "{\"group\":1,\"destination\":[0.0,0.9,5.0]}")?
+    let _ = cmd_ok(mut st_a, 1u32, phys_a, "stream", "{\"stream\":1,\"count\":8,\"columns\":2,\"origin\":[8.0,0.0,0.0],\"direction\":[0.0,0.0,1.0],\"distance\":14.0}")?
+
+    for tick in 1u32..41u32 { step_tick(mut st_a, mut phys_a, p.terrain, tick) }
+
+    let snap = pe_plugin.PluginState.snapshot(st_a)
+    assert snap[0u64] == 80u8 && snap[1u64] == 69u8 && snap[2u64] == 67u8 && snap[3u64] == 82u8 // PECR
+    assert snap[4u64] == 1u8 && snap[5u64] == 0u8 && snap[6u64] == 0u8 && snap[7u64] == 0u8   // v1
+
+    let blank_p = CrowdProjectView.with_config("{}")
+    let st_b = init_test_state(blank_p, 0u32)?
+    pe_plugin.PluginState.restore(mut st_b, snap.view_of())?
+    assert pe_plugin.PluginState.digest(st_a) == pe_plugin.PluginState.digest(st_b)
+
+    let phys_b = phys_a.duplicate()
+    for tick in 41u32..101u32 {
+        step_tick(mut st_a, mut phys_a, p.terrain, tick)
+        step_tick(mut st_b, mut phys_b, p.terrain, tick)
+    }
+    assert pe_plugin.PluginState.digest(st_a) == pe_plugin.PluginState.digest(st_b)
+
+    // Corruption guards
+    let bad_magic = Vec.with_capacity<u8>(snap.len())
+    for i in 0u64..snap.len() { bad_magic.push(snap[i]) }
+    bad_magic[0u64] = 88u8
+    assert (try pe_plugin.PluginState.restore(mut st_b, bad_magic.view_of())).is_err()
+
+    let bad_ver = Vec.with_capacity<u8>(snap.len())
+    for i in 0u64..snap.len() { bad_ver.push(snap[i]) }
+    bad_ver[4u64] = 99u8
+    assert (try pe_plugin.PluginState.restore(mut st_b, bad_ver.view_of())).is_err()
+
+    assert (try pe_plugin.PluginState.restore(mut st_b, snap.items.slice(0u64, snap.len() - 5u64))).is_err()
+
+    let trailing = Vec.with_capacity<u8>(snap.len() + 1u64)
+    for i in 0u64..snap.len() { trailing.push(snap[i]) }
+    trailing.push(0u8)
+    assert (try pe_plugin.PluginState.restore(mut st_b, trailing.view_of())).is_err()
+
+    // Level transition carry
+    let dst = init_test_state(p, 73u32)?
+    st_a.members[1u64].personal = 1u32
+    st_a.members[1u64].goal = [9.0f32, 0.9f32, 9.0f32]
+    let sim = CrowdsSimPlugin {}
+    pe_plugin.SimPlugin.carry(sim, st_a, mut dst, pe_plugin.CarryInfo {
+        from_level: "l1", to_level: "l2", carried_entities: Vec.new<str>()
+    })?
+    assert dst.members[1u64].personal == 1u32
+    assert dst.members[1u64].goal == [9.0f32, 0.9f32, 9.0f32]
+}
+
+// ============================================================================
+// 9. Lifted Caps (>4096 Members, 80 Groups, 20 Streams, 300 Obstacles)
+// ============================================================================
+
+test "lifted_caps_members_over_4096_groups_80_streams_20_obstacles_300" {
+    let gs = Vec.new<std.json.Value>()
+    for g in 1u32..81u32 {
+        let go = JObj.new()
+        go.put("group", ju32(g)); go.put("style", ju32(2u32)); go.put("tint", jvec3([0.2f32, 0.5f32, 0.8f32]))
+        gs.push(go.build())
+    }
+    let ss = Vec.new<std.json.Value>()
+    for s in 1u32..21u32 {
+        let so = JObj.new()
+        so.put("stream", ju32(s)); so.put("count", ju32(12u32)); so.put("columns", ju32(4u32))
+        so.put("origin", jvec3([s.to_f32() * 8.0f32, 0.0f32, 0.0f32]))
+        so.put("direction", jvec3([0.0f32, 0.0f32, 1.0f32]))
+        so.put("distance", jf32(24.0f32))
+        ss.push(so.build())
+    }
+    let cfg_obj = JObj.new()
+    cfg_obj.put("active", jbool(true))
+    cfg_obj.put("groups", jlist(move gs))
+    cfg_obj.put("streams", jlist(move ss))
+    let p = CrowdProjectView.with_config(jencode_ordered(cfg_obj.build()))
+    add_walker_ent(mut p, "hero_5000", [0.0f32, 0.9f32, 0.0f32], "{\"id\":5000,\"group\":80}", false)
+    add_walker_ent(mut p, "hero_5001", [2.0f32, 0.9f32, 0.0f32], "{\"id\":5001,\"group\":80}", false)
+    for o in 0u32..300u32 {
+        let x = (o % 20u32).to_f32() * 3.0f32 + 40.0f32
+        let z = (o / 20u32).to_f32() * 3.0f32 + 40.0f32
+        add_obstacle_ent(mut p, "obs_${o}", [x, 0.5f32, z], [0.4f32, 0.5f32, 0.4f32], 0.2f32)
+    }
+    assert CrowdsConfig.validate_project_issues(p).is_empty()
+
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 73u32)?
+    assert st.max_members >= 5001u64
+    assert st.max_groups >= 80u64
+    assert st.district.active_stream_count() == 20u64
+    assert st.obstacles.len() == 300u64
+    assert st.ids.len() == 2u64 && st.ids[0u64] == 5000u32 && st.ids[1u64] == 5001u32
+
+    assert j_as_bool(jget_or_null(cmd_ok(mut st, 1u32, phys, "move", "{\"group\":80,\"destination\":[0.0,0.9,10.0]}")?, "accepted")) == .Some(true)
+    for tick in 1u32..11u32 { step_tick(mut st, mut phys, p.terrain, tick) }
+
+    assert st.gpu_district[0u64][3u64] == 20.0f32
+    assert st.gpu_district.len() == 8u64 + 20u64 * 5u64 + 20u64 * 12u64
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let restored = init_test_state(p, 73u32)?
+    pe_plugin.PluginState.restore(mut restored, snap.view_of())?
+    assert pe_plugin.PluginState.digest(restored) == pe_plugin.PluginState.digest(st)
+}
+
+// ============================================================================
+// 10. Floating-Origin `@world_coord` `shift_frame(delta)` Invariance
+// ============================================================================
+
+fn mk_shift_scene() -> (CrowdProjectView, CrowdsState, CrowdPhysicsWorld) fails { CrowdsError } {
+    let p = CrowdProjectView.with_config("{}")
+    add_walker_ent(mut p, "w0", [-9.0f32, 0.91f32, 12.0f32], "{\"id\":1,\"group\":1}", false)
+    add_walker_ent(mut p, "w1", [-9.5f32, 0.91f32, 13.0f32], "{\"id\":2,\"group\":1}", false)
+    add_walker_ent(mut p, "w2", [-5.0f32, 0.91f32, -6.0f32], "{\"id\":3,\"group\":2}", false)
+    add_walker_ent(mut p, "w3", [12.0f32, 0.91f32, 0.0f32], "{\"id\":4,\"group\":0}", false)
+    add_walker_ent(mut p, "w4", [-8.0f32, 0.91f32, 4.0f32], "{\"id\":5,\"group\":0}", false)
+    add_walker_ent(mut p, "w5", [-10.0f32, 0.91f32, -20.0f32], "{\"id\":6,\"group\":3}", false)
+    add_obstacle_ent(mut p, "post", [3.0f32, 1.0f32, 12.2f32], [0.4f32, 1.0f32, 0.4f32], 0.3f32)
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 73u32)?
+    let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":1,\"limits\":[1.6,8,6,0.08],\"style\":2}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[9,0.9,12]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "gate", "{\"group\":1,\"id\":3,\"center\":[0,0.9,12],\"width\":2}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":2,\"limits\":[1.4,8,6,0.08]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "steering", "{\"group\":2,\"interest\":[-4,0.9,-6],\"influences\":[1,0,0,0.2]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "nodes", "{\"first\":1,\"count\":3,\"points\":[[-10,0,-20],[-2,0,-20],[6,0,-16]]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "links", "{\"first\":1,\"count\":2,\"rows\":[[1,2,8,2],[2,3,9,2]]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "flowField", "{\"field\":1,\"goal\":3}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":3,\"destination\":[6,0.9,-16],\"field\":1}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "interactionPoint", "{\"point\":1,\"capacity\":2,\"origin\":[14,0.9,2],\"offsets\":[[0,0,0],[1,0,0]]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "reserve", "{\"id\":4,\"point\":1}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "goal", "{\"id\":5,\"destination\":[-12,0.9,6]}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "stream", "{\"stream\":1,\"count\":12,\"columns\":3,\"origin\":[24,0,30],\"direction\":[1,0,0],\"distance\":18}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "stream", "{\"stream\":2,\"count\":12,\"columns\":3,\"origin\":[30,0,24],\"direction\":[0,0,1],\"distance\":18}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "junction", "{\"stream\":1,\"other\":2,\"quantum\":120,\"clearance\":0.12}")?
+    let _ = cmd_ok(mut st, 1u32, phys, "audience", "{\"count\":40,\"columns\":10,\"origin\":[10,0,40],\"step\":[1,0.1,1]}")?
+    (p, move st, move phys)
+}
+
+test "floating_origin_shift_frame_invariance" {
+    let (p_a, st_a, phys_a) = mk_shift_scene()?
+    let (p_b, st_b, phys_b) = mk_shift_scene()?
+    let delta: [f32; 3] = [-128.0f32, 0.0f32, 64.0f32]
+    let sim = CrowdsSimPlugin {}
+
+    for tick in 1u32..31u32 {
+        step_tick(mut st_a, mut phys_a, p_a.terrain, tick)
+        step_tick(mut st_b, mut phys_b, p_b.terrain, tick)
+    }
+    // Rebase world B by `delta` at tick 30 using compiler-checked `@world_coord` shift_frame!
+    pe_plugin.SimPlugin.shift_frame(sim, mut st_b, pe_math.Vec3.from_array(delta))?
+    phys_b.shift(delta)
+
+    // Verify all shifted places moved by exact `delta`
+    assert approx(st_b.members[1u64].pos[0u64] - st_a.members[1u64].pos[0u64], delta[0u64], 1.0e-3f32)
+    assert approx(st_b.groups[1u64].gate.center[2u64] - st_a.groups[1u64].gate.center[2u64], delta[2u64], 1.0e-3f32)
+    assert approx(st_b.points[1u64].pos[0u64] - st_a.points[1u64].pos[0u64], delta[0u64], 1.0e-3f32)
+    assert approx(st_b.planner.nodes[1u64].pos[0u64] - st_a.planner.nodes[1u64].pos[0u64], delta[0u64], 1.0e-3f32)
+    assert approx(st_b.district.lanes[0u64].origin[0u64] - st_a.district.lanes[0u64].origin[0u64], delta[0u64], 1.0e-3f32)
+    assert approx(st_b.district.zones[0u64].center[2u64] - st_a.district.zones[0u64].center[2u64], delta[2u64], 1.0e-3f32)
+    assert approx(st_b.gpu_figures[1u64][0u64] - st_a.gpu_figures[1u64][0u64], delta[0u64], 1.0e-3f32)
+
+    // Continue stepping both worlds; trajectories remain invariant modulo `delta`!
+    for tick in 31u32..71u32 {
+        step_tick(mut st_a, mut phys_a, p_a.terrain, tick)
+        step_tick(mut st_b, mut phys_b, p_b.terrain, tick)
+    }
+    for id in 1u64..7u64 {
+        assert approx(st_b.members[id].pos[0u64] - st_a.members[id].pos[0u64], delta[0u64], 1.0e-2f32)
+        assert approx(st_b.members[id].pos[2u64] - st_a.members[id].pos[2u64], delta[2u64], 1.0e-2f32)
+        assert st_b.members[id].status == st_a.members[id].status
+    }
+}
+
+// ============================================================================
+// 11. All 7 Contract Cases from `plugins/crowds/tests/cases.json`
+// ============================================================================
+
+test "seven_cases_json_contract_parity" {
+    // 1. arrive -> status 2
+    {
+        let p = CrowdProjectView.with_config("{}")
+        add_walker_ent(mut p, "m001", ZERO, "{\"id\":1,\"group\":1}", false)
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, 73u32)?
+        let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0,0,1]}")?
+        for t in 1u32..81u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":1}")?, "status")) == .Some(STATUS_ARRIVED.to_u64())
+    }
+    // 2. queue -> m1 status 9 (OCCUPIED), m2 status 8 (QUEUED)
+    {
+        let p = CrowdProjectView.with_config("{}")
+        add_walker_ent(mut p, "m001", ZERO, "{\"id\":1,\"group\":1}", false)
+        add_walker_ent(mut p, "m002", [0.0f32, 0.0f32, -1.5f32], "{\"id\":2,\"group\":1}", false)
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, 73u32)?
+        let _ = cmd_ok(mut st, 1u32, phys, "interactionPoint", "{\"point\":1,\"capacity\":1,\"origin\":[0,0,0],\"offsets\":[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],\"closed\":0}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "reserve", "{\"point\":1,\"id\":2}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "reserve", "{\"point\":1,\"id\":1}")?
+        for t in 1u32..7u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":1}")?, "status")) == .Some(STATUS_OCCUPIED.to_u64())
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":2}")?, "status")) == .Some(STATUS_QUEUED.to_u64())
+    }
+    // 3. closed seat -> status 8 (QUEUED)
+    {
+        let p = CrowdProjectView.with_config("{}")
+        add_walker_ent(mut p, "m001", ZERO, "{\"id\":1,\"group\":1}", false)
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, 73u32)?
+        let _ = cmd_ok(mut st, 1u32, phys, "interactionPoint", "{\"point\":1,\"capacity\":1,\"origin\":[0,0,0],\"offsets\":[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],\"closed\":1}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "reserve", "{\"point\":1,\"id\":1}")?
+        for t in 1u32..9u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":1}")?, "status")) == .Some(STATUS_QUEUED.to_u64())
+    }
+    // 4. profile/oversize gate (width 0.51 < 2*(0.27+0.045)) -> status 16 (OVERSIZE)
+    {
+        let p = CrowdProjectView.with_config("{}")
+        add_walker_ent(mut p, "m001", ZERO, "{\"id\":1,\"group\":1}", false)
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, 73u32)?
+        let _ = cmd_ok(mut st, 1u32, phys, "gate", "{\"group\":1,\"width\":0.51,\"center\":[0,0,1]}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0,0,4]}")?
+        for t in 1u32..11u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":1}")?, "status")) == .Some(STATUS_OVERSIZE.to_u64())
+    }
+    // 5. generation replace -> stale generation 1 goal rejected -> status 0 (IDLE)
+    {
+        let p = CrowdProjectView.with_config("{}")
+        add_walker_ent(mut p, "m001", ZERO, "{\"id\":1,\"group\":1}", false)
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, 73u32)?
+        let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0,0,4]}")?
+        for t in 1u32..3u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        let _ = cmd_ok(mut st, 3u32, phys, "replace", "{\"group\":2,\"id\":1,\"generation\":2}")?
+        step_tick(mut st, mut phys, p.terrain, 3u32)
+        let stale = cmd_ok(mut st, 4u32, phys, "goal", "{\"id\":1,\"generation\":1,\"destination\":[0,0,4]}")?
+        assert j_as_bool(jget_or_null(stale, "accepted")) == .Some(false)
+        assert j_as_u64(jget_or_null(stale, "code")) == .Some(2u64)
+        for t in 4u32..8u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":1}")?, "status")) == .Some(STATUS_IDLE.to_u64())
+    }
+    // 6. volumetric 3D travel -> status 2 (ARRIVED)
+    {
+        let p = CrowdProjectView.with_config("{}")
+        add_walker_ent(mut p, "m001", ZERO, "{\"id\":1,\"group\":1}", false)
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, 73u32)?
+        let _ = cmd_ok(mut st, 1u32, phys, "configure", "{\"group\":1,\"volume\":true,\"bounds\":[-2,3]}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0,1,0]}")?
+        for t in 1u32..76u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":1}")?, "status")) == .Some(STATUS_ARRIVED.to_u64())
+    }
+    // 7. one-way reversed edge (2 -> 1, goal 2) -> status 4 (UNREACHABLE)
+    {
+        let p = CrowdProjectView.with_config("{}")
+        add_walker_ent(mut p, "m001", ZERO, "{\"id\":1,\"group\":1}", false)
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, 73u32)?
+        let _ = cmd_ok(mut st, 1u32, phys, "nodes", "{\"first\":1,\"count\":2,\"points\":[[0,0,0],[2,0,0]]}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "links", "{\"first\":1,\"count\":1,\"rows\":[[2,1,2,1]]}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "flowField", "{\"goal\":2,\"field\":1}")?
+        let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[2,0,0],\"field\":1}")?
+        for t in 1u32..11u32 { step_tick(mut st, mut phys, p.terrain, t) }
+        assert j_as_u64(jget_or_null(qry_ok(st, "trace", "{\"id\":1}")?, "status")) == .Some(STATUS_UNREACHABLE.to_u64())
+    }
+}
+
+// ============================================================================
+// 12. WGSL `@pod` + `@gpu_layout` Lockstep (All 7 GPU Structs)
+// ============================================================================
+
+test "wgsl_7_gpu_structs_layout_lockstep" {
+    assert std.mem.size_of<CrowdUniformGpu>() == 64u64
+    assert std.mem.align_of<CrowdUniformGpu>() == 16u64
+    assert std.mem.size_of<CrowdFigureRecordGpu>() == 64u64
+    assert std.mem.align_of<CrowdFigureRecordGpu>() == 16u64
+    assert std.mem.size_of<CrowdLevelGpu>() == 16u64
+    assert std.mem.align_of<CrowdLevelGpu>() == 16u64
+    assert std.mem.size_of<CrowdDistrictHeaderGpu>() == 128u64
+    assert std.mem.align_of<CrowdDistrictHeaderGpu>() == 16u64
+    assert std.mem.size_of<CrowdStreamHeaderGpu>() == 80u64
+    assert std.mem.align_of<CrowdStreamHeaderGpu>() == 16u64
+    assert std.mem.size_of<CrowdTravelRecordGpu>() == 16u64
+    assert std.mem.align_of<CrowdTravelRecordGpu>() == 16u64
+    assert std.mem.size_of<CrowdDrawRowGpu>() == 4u64
+    assert std.mem.align_of<CrowdDrawRowGpu>() == 4u64
+
+    let u = CrowdUniformGpu {
+        clock: std.simd.f32x4.from_array([1.0f32, DT, 60.0f32, 0.5f32])
+        lod: std.simd.f32x4.from_array([14.0f32, 10.0f32, 4.0f32, 0.0f32])
+        flags: std.simd.u32x4.from_array([1u32, 7u32, 256u32, 64u32])
+        counts: std.simd.u32x4.from_array([6u32, 16u32, 40u32, 14u32])
+    }
+    let bytes = pack_crowd_uniform_bytes(u)
+    assert bytes.len() == 64u64
+    // Verify counts.x (6) at byte offset 48
+    assert bytes[48u64] == 6u8 && bytes[49u64] == 0u8
+}
+
+// ============================================================================
+// 13. `CrowdsRenderPlugin` Zero-Cost Dormancy, Passes & Capacity Growth
+// ============================================================================
+
+test "render_plugin_zero_cost_dormancy_and_active_passes" {
+    let rp = CrowdsRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(256u32, 144u32, 1u64)
+    dev.begin_frame()
+    dev.configure_surface(256u32, 144u32, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+
+    let frame = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 256u32, height: 144u32, origin: pe_math.Vec3.zero()
+    }
+
+    // 1. Dormant / empty crowds encodes 0 dispatches & 0 draw calls
+    let empty_st = init_test_state(CrowdProjectView.with_config("{}"), 73u32)?
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, empty_st, frame)?
+    {
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pass_ctx)?
+        let fence = dev.queue_submit(enc)?
+        let _ = dev.complete_fence(fence)
+    }
+    let h0 = dev.finish_frame()
+    assert h0.compute_dispatches == 0u32
+    assert h0.draw_calls == 0u32
+    assert !inst.active
+
+    // 2. Active scene with figures + contact shadows + stream + audience encodes 4 passes (1 compute + 3 draws)
+    let cfg_json = "{\"groups\":[{\"group\":1,\"style\":2,\"tint\":[0.8,0.2,0.1]}],\"streams\":[{\"stream\":1,\"count\":16,\"columns\":4,\"origin\":[0,0,0],\"direction\":[0,0,1],\"distance\":20}],\"audience\":{\"count\":40,\"columns\":10,\"origin\":[10,0,10],\"step\":[1,0.1,1]}}"
+    let p = CrowdProjectView.with_config(cfg_json)
+    add_walker_ent(mut p, "fig1", [0.0f32, 0.9f32, 0.0f32], "{\"id\":1,\"group\":1}", false)
+    let active_st = init_test_state(p, 73u32)?
+    assert active_st.figure_count() == 1u32
+    assert active_st.district_total() == 56u32
+
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active_st, frame)?
+    assert inst.active && inst.figure_count == 1u32 && inst.logical_count == 16u32 && inst.ambient_count == 40u32
+    {
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pass_ctx)?
+        let fence = dev.queue_submit(enc)?
+        let _ = dev.complete_fence(fence)
+    }
+    let h1 = dev.finish_frame()
+    assert h1.compute_dispatches == 1u32
+    assert h1.draw_calls == 3u32
+    assert inst.passes_encoded == 4u64
+
+    // 3. Resize
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 1280u32, 720u32)?
+    let _ = dev.finish_frame()
+    assert inst.extent[0u64] == 1280u32 && inst.extent[1u64] == 720u32
+}
+
+// ============================================================================
+// 14. `CrowdsAuthorPlugin` (9 Commands, 2 Schemas, All 10 Presets, Grants)
+// ============================================================================
+
+test "author_plugin_9_commands_all_10_presets_edit_validate_and_grants" {
+    let ap = CrowdsAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
+    assert cmds.len() == 9u64
+    for name in [
+        "crowds.describe", "crowds.create", "crowds.edit", "crowds.validate", "crowds.plan",
+        "crowds.configure", "crowds.clear", "crowds.inspect", "crowds.query",
+    ] {
+        assert cmds.contains(name)
+    }
+    assert SCRIPT_COMMANDS.len() == 26u64 && SCRIPT_QUERIES.len() == 14u64
+
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
+    assert schemas.len() == 2u64
+    assert schemas.contains("crowds.Member")
+    assert schemas.contains("crowds.Obstacle")
+
+    // Describe & round-trip EVERY built-in preset (all 10 presets!)
+    let info = cook_handle("describe", parse_json_str("{}")?)?
+    if jget_or_null(info, "presets") is .List { items } {
+        assert items.len() == 10u64
+        for i in 0u64..items.len() {
+            let pname = j_as_str(items[i]).unwrap_or("")
+            let created = cook_handle("create", parse_json_str("{\"preset\":\"${pname}\"}")?)?
+            assert j_as_bool(jget_or_null(created, "valid")) == .Some(true)
+            let sha = j_as_str(jget_or_null(created, "documentSha256")).unwrap_or("")
+            let src = jget_or_null(created, "source")
+            let plan_arg = JObj.new()
+            plan_arg.put("source", jclone(src))
+            let planned = cook_handle("plan", plan_arg.build())?
+            assert j_as_bool(jget_or_null(planned, "valid")) == .Some(true)
+            assert j_as_str(jget_or_null(planned, "documentSha256")) == .Some(sha)
+            assert jget_or_null(planned, "pluginConfig") is .Object { .. }
+            let val_arg = JObj.new()
+            val_arg.put("source", src)
+            let validated = cook_handle("validate", val_arg.build())?
+            assert j_as_bool(jget_or_null(validated, "valid")) == .Some(true)
+        }
+    } else { assert false }
+
+    // Selected command inspection
+    let sel = cook_handle("describe", parse_json_str("{\"command\":\"stream\"}")?)?
+    assert j_as_str(jget_or_null(jget_or_null(sel, "selected"), "method")) == .Some("stream")
+
+    // Atomic RFC 6902 edit with expected SHA-256 precondition
+    let created_w = cook_handle("create", parse_json_str("{\"preset\":\"walkers\"}")?)?
+    let sha_w = j_as_str(jget_or_null(created_w, "documentSha256")).unwrap_or("")
+    let edit_arg = JObj.new()
+    edit_arg.put("source", jget_or_null(created_w, "source"))
+    edit_arg.put("expected", jstr(sha_w))
+    edit_arg.put("changes", parse_json_str("[{\"op\":\"test\",\"path\":\"/groups/0/count\",\"value\":8},{\"op\":\"replace\",\"path\":\"/groups/0/count\",\"value\":6},{\"op\":\"replace\",\"path\":\"/groups/0/to/2\",\"value\":9}]")?)
+    let edited = cook_handle("edit", edit_arg.build())?
+    assert j_as_bool(jget_or_null(edited, "valid")) == .Some(true)
+
+    // Overlapping footprint fails cleanly under validate
+    let inv = cook_handle("validate", parse_json_str("{\"recipe\":{\"groups\":[{\"name\":\"x\",\"count\":4,\"from\":[0,0,0],\"formation\":{\"spacing\":[0.16,1],\"columns\":4}}]}}")?)?
+    assert j_as_bool(jget_or_null(inv, "valid")) == .Some(false)
+
+    // Grant enforcement on crowds.configure / crowds.clear / crowds.inspect / crowds.query
+    let unpriv = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev0")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "crowds.configure", "{\"value\":{\"active\":true}}")).is_err()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "crowds.inspect", "{}")).is_err()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "crowds.query", "{}")).is_err()
+
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let r_cfg = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "crowds.configure", "{\"value\":{\"active\":true,\"budgets\":{\"maxMembers\":512}}}")?
+    assert j_as_u64(jget_or_null(jget_or_null(parse_json_str(r_cfg)?, "details"), "maxMembers")) == .Some(512u64)
+    let r_ins = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "crowds.inspect", "{}")?
+    assert j_as_bool(jget_or_null(parse_json_str(r_ins)?, "configured")) == .Some(true)
+    let r_clr = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "crowds.clear", "{}")?
+    assert j_as_bool(jget_or_null(jget_or_null(parse_json_str(r_clr)?, "details"), "cleared")) == .Some(true)
+}
+
+// ============================================================================
+// 15. `SimPool` Multi-Thread Determinism (1 / 2 / 4 / 8 Threads Bit-Exact!)
+// ============================================================================
+
+fn mk_crowd_128() -> (CrowdProjectView, CrowdsState, CrowdPhysicsWorld) fails { CrowdsError } {
+    let p = CrowdProjectView.with_config("{\"groups\":[{\"group\":1,\"style\":2,\"limits\":[2.4,6.5,6.0,0.08]}]}")
+    for i in 0u32..128u32 {
+        let x = (i % 16u32).to_f32() * 1.1f32 - 8.5f32
+        let z = (i / 16u32).to_f32() * 1.1f32 - 4.0f32
+        let y = if i < 64u32 { 0.9f32 } else { 4.9f32 } // 2 stacked floors (>30 members!)
+        add_walker_ent(mut p, "agent${i + 1u32}", [x, y, z], "{\"id\":${i + 1u32},\"group\":1}", false)
+    }
+    let phys = CrowdPhysicsWorld.from_project(p)
+    let st = init_test_state(p, 99u32)?
+    let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,10.0]}")?
+    (p, move st, move phys)
+}
+
+test "simpool_multithread_1_2_4_8_bit_exact_determinism" {
+    let prev_threads = std.sync.SimPool.configured_threads()
+    let base_digest: str = ""
+    let base_figs: str = ""
+    for tc in [1u64, 2u64, 4u64, 8u64] {
+        std.sync.SimPool.set_threads(tc)
+        let (p, st, phys) = mk_crowd_128()?
+        for tick in 1u32..11u32 { step_tick(mut st, mut phys, p.terrain, tick) }
+        assert st.figure_count() == 128u32
+        let dig = pe_plugin.PluginState.digest(st)
+        let fig_bytes = pack_vec4f_rows(st.gpu_figures.view_of(), st.gpu_figures.len())
+        let fig_dig = pe_codec.digest(fig_bytes.view_of())
+        if tc == 1u64 {
+            base_digest = move dig
+            base_figs = move fig_dig
+        } else {
+            assert dig == base_digest
+            assert fig_dig == base_figs
+        }
+    }
+    std.sync.SimPool.set_threads(prev_threads)
+}
+
+// ============================================================================
+// 16. `pkg/verify` Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_pecr_snapshot_roundtrip_and_determinism" {
+    verify.property(seed: 20261226u64, trials: 20u64) { mut t =>
+        let count = t.uint_span(2u64, 8u64).to_u32()
+        let seed = t.uint_span(1u64, 500u64).to_u32()
+        let ticks = t.uint_span(2u64, 15u64).to_u32()
+        let p = CrowdProjectView.with_config("{\"groups\":[{\"group\":1,\"style\":2}]}")
+        for i in 0u32..count {
+            add_walker_ent(mut p, "a${i + 1u32}", [i.to_f32() * 1.4f32, 0.9f32, 0.0f32], "{\"id\":${i + 1u32},\"group\":1}", false)
+        }
+        let phys = CrowdPhysicsWorld.from_project(p)
+        let st = init_test_state(p, seed) catch { CrowdsError { .. } => return false }
+        let _ = cmd_ok(mut st, 1u32, phys, "move", "{\"group\":1,\"destination\":[0.0,0.9,8.0]}") catch { CrowdsError { .. } => return false }
+        for k in 1u32..(ticks + 1u32) { step_tick(mut st, mut phys, p.terrain, k) }
+        let s1 = pe_plugin.PluginState.snapshot(st)
+        let d1 = pe_plugin.PluginState.digest(st)
+        let rt = init_test_state(CrowdProjectView.with_config("{}"), 0u32) catch { CrowdsError { .. } => return false }
+        if (try pe_plugin.PluginState.restore(mut rt, s1.view_of())).is_err() { return false }
+        let s2 = pe_plugin.PluginState.snapshot(rt)
+        let d2 = pe_plugin.PluginState.digest(rt)
+        d1 == d2 && s1 == s2
+    }
+}
+
+test "verify_pbt_floating_origin_shift_additivity" {
+    let p = CrowdProjectView.with_config("{\"groups\":[{\"group\":1,\"style\":2}],\"streams\":[{\"stream\":1,\"count\":8,\"columns\":2,\"origin\":[4,0,4],\"direction\":[0,0,1],\"distance\":16}]}")
+    add_walker_ent(mut p, "w1", [1.0f32, 0.9f32, -2.0f32], "{\"id\":1,\"group\":1}", false)
+    let base = init_test_state(p, 73u32)?
+    let base_snap = pe_plugin.PluginState.snapshot(base)
+    let sim = CrowdsSimPlugin {}
+
+    verify.property(seed: 88241u64, trials: 32u64) { mut t =>
+        let dx = t.int_span(-512i64, 512i64).to_f32()
+        let dy = t.int_span(-32i64, 32i64).to_f32()
+        let dz = t.int_span(-512i64, 512i64).to_f32()
+        let st = init_test_state(CrowdProjectView.with_config("{}"), 0u32) catch { CrowdsError { .. } => return false }
+        if (try pe_plugin.PluginState.restore(mut st, base_snap.view_of())).is_err() { return false }
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(dx, dy, dz))).is_err() { return false }
+        if !approx(st.members[1u64].pos[0u64] - base.members[1u64].pos[0u64], dx, 1.0e-3f32) { return false }
+        if !approx(st.members[1u64].pos[1u64] - base.members[1u64].pos[1u64], dy, 1.0e-3f32) { return false }
+        if !approx(st.members[1u64].pos[2u64] - base.members[1u64].pos[2u64], dz, 1.0e-3f32) { return false }
+        if !approx(st.district.lanes[0u64].origin[0u64] - base.district.lanes[0u64].origin[0u64], dx, 1.0e-3f32) { return false }
+        // Inverse shift restores exact coordinates!
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(-dx, -dy, -dz))).is_err() { return false }
+        approx(st.members[1u64].pos[0u64], base.members[1u64].pos[0u64], 1.0e-3f32)
+            && approx(st.district.lanes[0u64].origin[2u64], base.district.lanes[0u64].origin[2u64], 1.0e-3f32)
+    }
+}
+
+test "verify_pbt_junction_math_and_capacity_invariants" {
+    verify.property(seed: 13579u64, trials: 128u64) { mut t =>
+        let n = t.uint_span(0u64, 100_000u64).to_u32()
+        let rf = noise(n)
+        if rf < 0.0f32 || rf >= 1.0f32 { return false }
+        let cap = grown_capacity(n, HW_MAX_FIGURES)
+        if cap < 1u32 || cap > HW_MAX_FIGURES { return false }
+        if n > 0u32 && n <= HW_MAX_FIGURES && cap < n { return false }
+        let s = smooth(t.int_span(-10i64, 20i64).to_f32() * 0.1f32)
+        s >= 0.0f32 && s <= 1.0f32
+    }
+}
+
+// ============================================================================
+// 17. Wasm Session Native Smoke & Scenario Digest Consistency
+// ============================================================================
+
+test "wasm_session_native_smoke_and_scenario_digests" {
+    let hex_buf: [u8; 64] = [0u8; 64]
+    for idx in 0u32..5u32 {
+        assert run_crowds_scenario_digest(idx, mut hex_buf) == 64u32
+    }
+
+    let handle = crowds_session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert crowds_session_frame(handle, DT, mut hdr) == 1u32
+    assert hdr[3u64] > 0u32 // cmd_count
+    assert hdr[5u64] == 3u32 // district + shadows + figures draws
+    assert hdr[6u64] == 1u32 // tiers compute dispatch
+
+    let words = Vec.filled<u32>(hdr[1u64].to_u64(), 0u32)
+    let wlen = words.len()
+    assert crowds_session_read_cmds(handle, mut words.items.slice_mut(0u64, wlen)) == hdr[1u64]
+    let payload = Vec.filled<u8>(hdr[2u64].to_u64(), 0u8)
+    let plen = payload.len()
+    assert crowds_session_read_payload(handle, mut payload.items.slice_mut(0u64, plen)) == hdr[2u64]
+    assert crowds_session_state_digest(handle, mut hex_buf) == 64u32
+    assert crowds_session_close(handle)
+}
+
+// ============================================================================
+// 18. Rust `f51dca77f` 0-Bit Differential Parity (5 Sim Scenarios + 10 Presets)
+// ============================================================================
+
+test "rust_f51dca77f_differential_parity_5_scenarios_and_10_presets" {
+    let expected_scenarios: [str; 5] = [
+        "ecc76928a93c95287f9a79503377d3085b2a841c9835cccef6c10f535a02b99a",
+        "d3efb29dbadc4273900fedcf321a2fe6662b3bb052cf56d7f69a38f18f54436e",
+        "ed951a950d0a68f93f7ba843cc4b3af409642c825755379b0a6f9d9c00240afb",
+        "daf6ebddbcdf39cd06e41bc823b15c26cfbd4edfe5931e67e8122dc3cc043d11",
+        "f691b4913fa0806ea9bad684e010b303a068881f02f99b7bf3c07f2b59b5ce47",
+    ]
+    let hex_buf: [u8; 64] = [0u8; 64]
+    for idx in 0u32..5u32 {
+        assert run_crowds_scenario_digest(idx, mut hex_buf) == 64u32
+        assert std.text.from_utf8_lossy(hex_buf) == expected_scenarios[idx.to_u64()]
+    }
+
+    let expected_presets: [str; 10] = [
+        "5c44d07f9a9bfedf89a1162ab060681b753887a7b06fe98c8aab24341fed270b",
+        "4fc6f42ebc5347bff0b8b34f1703acf38e21bbcbdb9044e901c000cd9782b526",
+        "d8dac9e0b6799de1ee36f893a45c3d41df10f621c5c71b87a05c586c780d26ea",
+        "ee22c4638e16e5c7bb863b950e36e56ceae224fddd846932583dec91fe6730a0",
+        "16dc6dcdb8f39d3b74ef01a86d3d45fd89069f8210e8ee30fae8cba5627323e5",
+        "1a399e8a887ee618306b66567977d491ef66bc83043aa220859563febee58d89",
+        "8e636a1e3e3e0690dd7278ae990322a5a0a2ea5fb6a68df8a05d873df3f8cb6f",
+        "ee69ef4fd65c834c2a4fb170db3cecf9a3353fe59b0da64df6a85960cac888d9",
+        "5415ec74bd069138749949264c567ca8cf8bb67969c126322752ca0a980e075d",
+        "a6fe9f25d6b18c61fa5d6c6b3a336662e0ea5be981f5783b2b2b86aea529cd29",
+    ]
+    for idx in 0u32..10u32 {
+        assert run_crowds_preset_sha256(idx, mut hex_buf) == 64u32
+        assert std.text.from_utf8_lossy(hex_buf) == expected_presets[idx.to_u64()]
+    }
+}

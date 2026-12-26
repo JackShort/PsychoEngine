@@ -1,0 +1,173 @@
+/// Built-in engine loading/replay overlay panel and accidental-press slip guard.
+/// Matches `crates/interface/src/opening.rs` (`f51dca77f`).
+namespace interface
+
+pub const OPENING_PANEL: str = "engine-opening"
+pub const OPENING_CANCEL: str = "engine-opening-cancel"
+pub const OPENING_SETTLE_MS: f32 = 400.0f32
+
+pub fn opening_owns(id: str) -> bool {
+    str_starts_with(id, OPENING_PANEL)
+}
+
+priv fn opening_locale_text(row: u64, locale: str) -> str {
+    let map = Fields.new()
+    if row == 1u64 {
+        let _ = map.insert("en", "Opening your save")
+        let _ = map.insert("de", "Spielstand wird geöffnet")
+        let _ = map.insert("es", "Abriendo la partida guardada")
+        let _ = map.insert("fr", "Ouverture de la sauvegarde")
+        let _ = map.insert("it", "Apertura del salvataggio")
+        let _ = map.insert("nl", "Opgeslagen spel wordt geopend")
+        let _ = map.insert("pt", "Abrindo o jogo salvo")
+    } else if row == 2u64 {
+        let _ = map.insert("en", "Opening the replay")
+        let _ = map.insert("de", "Aufzeichnung wird geöffnet")
+        let _ = map.insert("es", "Abriendo la repetición")
+        let _ = map.insert("fr", "Ouverture de l’enregistrement")
+        let _ = map.insert("it", "Apertura della registrazione")
+        let _ = map.insert("nl", "Opname wordt geopend")
+        let _ = map.insert("pt", "Abrindo a gravação")
+    } else {
+        let _ = map.insert("en", "Cancel")
+        let _ = map.insert("de", "Abbrechen")
+        let _ = map.insert("es", "Cancelar")
+        let _ = map.insert("fr", "Annuler")
+        let _ = map.insert("it", "Annulla")
+        let _ = map.insert("nl", "Annuleren")
+        let _ = map.insert("pt", "Cancelar")
+    }
+    Caption.Many(map).read(locale)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Opening {
+    pub replay: bool
+    pub percent: u64
+}
+
+priv fn opening_elem(
+    tag: str,
+    suffix: str,
+    props_in: std.json.Value,
+    style: std.json.Value,
+    text: str,
+    move children: Vec<Piece>,
+) -> Piece {
+    let p1 = j_set(props_in, "id", j_str("${OPENING_PANEL}${suffix}"))
+    let p2 = j_set(p1, "style", style)
+    Piece.element(tag, p2, text, move children)
+}
+
+pub fn Opening.piece(o: Opening, locale: str) -> Piece {
+    let title = opening_locale_text(if o.replay { 2u64 } else { 1u64 }, locale)
+    let pct = "${fmt_u64(o.percent)}%"
+    let cancel_label = opening_locale_text(3u64, locale)
+
+    // Title + percent row
+    let top_kids = Vec.new<Piece>()
+    let title_st = std.json.object()
+    title_st.push("flexShrink", j_i64(1i64))
+    title_st.push("fontSize", j_str("19px"))
+    let title_p = std.json.object()
+    title_p.push("role", j_str("status"))
+    top_kids.push(opening_elem("text", "-title", title_p.finish(), title_st.finish(), title, Vec.new<Piece>()))
+
+    let pct_st = std.json.object()
+    pct_st.push("fontSize", j_str("16px"))
+    pct_st.push("color", j_str("#c9ced3"))
+    let pct_p = std.json.object()
+    pct_p.push("aria-hidden", j_bool(true))
+    top_kids.push(opening_elem("text", "-percent", pct_p.finish(), pct_st.finish(), pct, Vec.new<Piece>()))
+
+    let top_st = std.json.object()
+    top_st.push("justifyContent", j_str("space-between"))
+    top_st.push("alignItems", j_str("baseline"))
+    top_st.push("gap", j_str("16px"))
+
+    // Progress bar
+    let done_st = std.json.object()
+    done_st.push("width", j_str(pct))
+    done_st.push("height", j_str("6px"))
+    done_st.push("borderRadius", j_str("3px"))
+    done_st.push("background", j_str("#ffffff"))
+    let bar_kids = Vec.new<Piece>()
+    bar_kids.push(opening_elem("panel", "-done", j_empty_obj(), done_st.finish(), "", Vec.new<Piece>()))
+
+    let bar_p = std.json.object()
+    bar_p.push("role", j_str("progressbar"))
+    bar_p.push("aria-label", j_str(title))
+    bar_p.push("min", j_i64(0i64))
+    bar_p.push("max", j_i64(100i64))
+    bar_p.push("value", j_u64(o.percent))
+    let bar_st = std.json.object()
+    bar_st.push("height", j_str("6px"))
+    bar_st.push("borderRadius", j_str("3px"))
+    bar_st.push("background", j_str("#ffffff33"))
+
+    // Cancel button
+    let btn_p = std.json.object()
+    btn_p.push("onPress", j_str(OPENING_CANCEL))
+    btn_p.push("autofocus", j_bool(true))
+    let btn_st = std.json.object()
+    btn_st.push("alignSelf", j_str("flex-end"))
+    btn_st.push("minWidth", j_str("110px"))
+    btn_st.push("minHeight", j_str("44px"))
+    btn_st.push("padding", j_str("10px 18px"))
+    btn_st.push("alignItems", j_str("center"))
+    btn_st.push("justifyContent", j_str("center"))
+    btn_st.push("fontSize", j_str("17px"))
+    btn_st.push("border", j_str("2px solid #ffffff"))
+    btn_st.push("borderRadius", j_str("4px"))
+    btn_st.push("background", j_str("#2b3136"))
+
+    // Dialog box
+    let box_kids = Vec.new<Piece>()
+    box_kids.push(opening_elem("panel", "-top", j_empty_obj(), top_st.finish(), "", move top_kids))
+    box_kids.push(opening_elem("panel", "-bar", bar_p.finish(), bar_st.finish(), "", move bar_kids))
+    box_kids.push(opening_elem("button", "-cancel", btn_p.finish(), btn_st.finish(), cancel_label, Vec.new<Piece>()))
+
+    let box_p = std.json.object()
+    box_p.push("aria-label", j_str(title))
+    box_p.push("onDismiss", j_str(OPENING_CANCEL))
+    let box_st = std.json.object()
+    box_st.push("flexDirection", j_str("column"))
+    box_st.push("alignItems", j_str("stretch"))
+    box_st.push("width", j_str("360px"))
+    box_st.push("maxWidth", j_str("92%"))
+    box_st.push("padding", j_str("24px"))
+    box_st.push("gap", j_str("16px"))
+    box_st.push("border", j_str("1px solid #ffffff2e"))
+    box_st.push("borderRadius", j_str("8px"))
+    box_st.push("background", j_str("#16191c"))
+
+    let screen_kids = Vec.new<Piece>()
+    screen_kids.push(opening_elem("dialog", "-box", box_p.finish(), box_st.finish(), "", move box_kids))
+
+    let scr_st = std.json.object()
+    scr_st.push("position", j_str("absolute"))
+    scr_st.push("inset", j_str("0px"))
+    scr_st.push("zIndex", j_i64(1_000_000i64))
+    scr_st.push("color", j_str("#ffffff"))
+    scr_st.push("fontFamily", j_str("system"))
+    scr_st.push("lineHeight", j_f64(1.3))
+    scr_st.push("alignItems", j_str("center"))
+    scr_st.push("justifyContent", j_str("center"))
+    scr_st.push("background", j_str("#000000a6"))
+
+    opening_elem("screen", "", j_empty_obj(), scr_st.finish(), "", move screen_kids)
+}
+
+/// Returns true if an accidental press occurred right after the opening panel appeared.
+pub fn opening_is_slip(opens_since: Option<f32>, events: [std.json.Value], time: f32) -> bool {
+    let since = match opens_since { .Some(s) => s, .None => return false }
+    if time - since >= OPENING_SETTLE_MS { return false }
+    let has_press = false
+    let has_explicit = false
+    for i in 0u64..events.len() {
+        let kind = match j_get_str(events[i], "kind") { .Some(k) => k, .None => "" }
+        if kind == "press" { has_press = true }
+        if kind == "dismiss" || kind == "key" { has_explicit = true }
+    }
+    has_press && !has_explicit
+}

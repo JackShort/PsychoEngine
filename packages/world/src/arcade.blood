@@ -1,0 +1,903 @@
+/// Scripted world runtime state (`world.Arcade`) combining deterministic `Physics`,
+/// `SdkStore`, `ParamStore`, `WorldPlugins`, control edges, UI/state snapshots, and
+/// 100% pure-Venom `GameplayModule` execution (zero FFI, zero JSON marshaling per hook).
+namespace world
+
+/// Current held controls & single-tick edges (`pressed` / `released`).
+@derive(Copy, Eq, Show)
+pub struct ControlsState {
+    pub move_x: f32
+    pub move_y: f32
+    pub record: bool
+    pub prev_record: bool
+    pub pressed_record: bool
+    pub released_record: bool
+}
+
+pub fn ControlsState.default() -> ControlsState {
+    ControlsState {
+        move_x: 0.0f32
+        move_y: 0.0f32
+        record: false
+        prev_record: false
+        pressed_record: false
+        released_record: false
+    }
+}
+
+/// World-space presentation pose matching `crates/world/src/arcade.rs::Presentation`.
+@derive(Copy, Eq, Show)
+pub struct Presentation {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn Presentation.default() -> Presentation {
+    Presentation {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: IDENTITY_QUAT
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+/// Composes a parent world `Presentation` with a child's local `Transform`
+/// (`crates/world/src/arcade.rs::compose_world_pose`, `8aa169cd5`).
+@deterministic
+pub fn compose_world_pose(parent: Presentation, local: Transform) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let pt = pe_math.Vec3.new(parent.translation[0u64], parent.translation[1u64], parent.translation[2u64])
+    let pq = pe_math.Quat.from_xyzw(parent.rotation[0u64], parent.rotation[1u64], parent.rotation[2u64], parent.rotation[3u64]).normalize()
+    let ps = pe_math.Vec3.new(parent.scale[0u64], parent.scale[1u64], parent.scale[2u64])
+    let lt = pe_math.Vec3.new(local.translation[0u64], local.translation[1u64], local.translation[2u64])
+    let lq = pe_math.Quat.from_xyzw(local.rotation[0u64], local.rotation[1u64], local.rotation[2u64], local.rotation[3u64]).normalize()
+    let ls = pe_math.Vec3.new(local.scale[0u64], local.scale[1u64], local.scale[2u64])
+    let scaled_lt = pe_math.Vec3.new(ps.x * lt.x, ps.y * lt.y, ps.z * lt.z)
+    let wt = pt.add(pq.mul_vec3(scaled_lt))
+    let wq = pq.mul_quat(lq).normalize()
+    let ws = pe_math.Vec3.new(ps.x * ls.x, ps.y * ls.y, ps.z * ls.z)
+    ([wt.x, wt.y, wt.z], [wq.x, wq.y, wq.z, wq.w], [ws.x, ws.y, ws.z])
+}
+
+/// Converts a world-space `(wt, wq, ws)` pose back into a parent-local `Transform`
+/// (`crates/world/src/arcade.rs::world_to_local_transform`, `8aa169cd5`).
+@deterministic
+pub fn world_to_local_transform(
+    parent: Presentation,
+    wt: [f32; 3],
+    wq: [f32; 4],
+    ws: [f32; 3],
+) -> Transform {
+    let pt = pe_math.Vec3.new(parent.translation[0u64], parent.translation[1u64], parent.translation[2u64])
+    let pq = pe_math.Quat.from_xyzw(parent.rotation[0u64], parent.rotation[1u64], parent.rotation[2u64], parent.rotation[3u64]).normalize()
+    let inv_q = pq.conjugate()
+    let ps = pe_math.Vec3.new(parent.scale[0u64], parent.scale[1u64], parent.scale[2u64])
+    let inv_s = pe_math.Vec3.new(
+        if std.f32.abs(ps.x) > 1e-6f32 { 1.0f32 / ps.x } else { 1.0f32 },
+        if std.f32.abs(ps.y) > 1e-6f32 { 1.0f32 / ps.y } else { 1.0f32 },
+        if std.f32.abs(ps.z) > 1e-6f32 { 1.0f32 / ps.z } else { 1.0f32 },
+    )
+    let wt_v = pe_math.Vec3.new(wt[0u64], wt[1u64], wt[2u64])
+    let rel = inv_q.mul_vec3(wt_v.sub(pt))
+    let lt = pe_math.Vec3.new(rel.x * inv_s.x, rel.y * inv_s.y, rel.z * inv_s.z)
+    let wq_n = pe_math.Quat.from_xyzw(wq[0u64], wq[1u64], wq[2u64], wq[3u64]).normalize()
+    let lq = inv_q.mul_quat(wq_n).normalize()
+    let ls = pe_math.Vec3.new(ws[0u64] * inv_s.x, ws[1u64] * inv_s.y, ws[2u64] * inv_s.z)
+    Transform {
+        translation: [lt.x, lt.y, lt.z]
+        rotation: [lq.x, lq.y, lq.z, lq.w]
+        scale: [ls.x, ls.y, ls.z]
+    }
+}
+
+/// Complete deterministic scripted world state (`crates/world/src/arcade.rs::Arcade`).
+pub struct Arcade {
+    pub physics: Physics
+    pub terrain: Terrain
+    pub water_y: f32
+    pub sdk: SdkStore
+    pub previous: pe_codec.SortedMap<Presentation>
+    pub locals: pe_codec.SortedMap<Transform>
+    pub state_json: str
+    pub ui_json: str
+    pub controls: ControlsState
+    pub params: ParamStore
+    pub plugins: WorldPlugins
+    pub telemetry: BudgetTelemetry
+    pub last_steps_used: u64
+}
+
+priv fn clone_pres_map(m: pe_codec.SortedMap<Presentation>) -> pe_codec.SortedMap<Presentation> {
+    let out = pe_codec.SortedMap.new<Presentation>()
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if m.val_at_view(i) is .Some(v) {
+            let owned = Presentation { translation: v.translation, rotation: v.rotation, scale: v.scale }
+            let _ = out.insert(move k, move owned)
+        }
+    }
+    out
+}
+
+priv fn clone_transform_map(m: pe_codec.SortedMap<Transform>) -> pe_codec.SortedMap<Transform> {
+    let out = pe_codec.SortedMap.new<Transform>()
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if m.val_at_view(i) is .Some(v) {
+            let owned = Transform { translation: v.translation, rotation: v.rotation, scale: v.scale }
+            let _ = out.insert(move k, move owned)
+        }
+    }
+    out
+}
+
+pub fn Arcade.clone_arcade(a: Arcade) -> Arcade {
+    Arcade {
+        physics: a.physics.clone_physics()
+        terrain: a.terrain.clone_terrain()
+        water_y: a.water_y
+        sdk: a.sdk.clone_store()
+        previous: clone_pres_map(a.previous)
+        locals: clone_transform_map(a.locals)
+        state_json: a.state_json.clone()
+        ui_json: a.ui_json.clone()
+        controls: a.controls
+        params: ParamStore.new()
+        plugins: WorldPlugins.new()
+        telemetry: a.telemetry.clone_telemetry()
+        last_steps_used: a.last_steps_used
+    }
+}
+
+/// Evaluates an authored entity's initial world pose from `project` (`terrain` + parent chain).
+pub fn authored_world_pose(project: Project, terrain: Terrain, entity_idx: u64) -> Presentation {
+    let n = project.scene.entities.len()
+    let chain = Vec.new<u64>()
+    let cur: Option<u64> = .Some(entity_idx)
+    while cur is .Some(ci) && chain.len() < n {
+        chain.push(ci)
+        cur = match project.scene.entities[ci].parent {
+            .Some(pid) => project.find_entity(pid)
+            .None => .None
+        }
+    }
+    let up: Option<Presentation> = .None
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let e = project.scene.entities[chain[k]]
+        let at = e.transform
+        let next_p = match up {
+            .Some(parent_p) => {
+                let (wt, wq, ws) = compose_world_pose(parent_p, at)
+                Presentation { translation: wt, rotation: wq, scale: ws }
+            }
+            .None => {
+                let x = at.translation[0u64]
+                let y = at.translation[1u64]
+                let z = at.translation[2u64]
+                let rq = pe_math.Quat.from_xyzw(at.rotation[0u64], at.rotation[1u64], at.rotation[2u64], at.rotation[3u64]).normalize()
+                Presentation {
+                    translation: [x, y + terrain.height(x, z), z]
+                    rotation: [rq.x, rq.y, rq.z, rq.w]
+                    scale: at.scale
+                }
+            }
+        }
+        up = .Some(next_p)
+    }
+    match up {
+        .Some(p) => p
+        .None => Presentation.default()
+    }
+}
+
+/// Builds a fresh deterministic `Arcade` from a `Project` (resolving parent-child world poses,
+/// terrain elevation for root entities, `locals`, `previous`, SDK actors, and Physics bodies).
+pub fn Arcade.from_project(project: Project) -> Result<Arcade, str> {
+    let terrain = project.game.terrain_or_default()
+    let phys = Physics.new(PhysicsConfig.default())?
+    let sdk = SdkStore.new(project.scene.scene)
+    let previous = pe_codec.SortedMap.new<Presentation>()
+    let locals = pe_codec.SortedMap.new<Transform>()
+
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let wp = authored_world_pose(project, terrain, i)
+        let _ = previous.insert(e.id.clone(), wp)
+        if !(e.parent is .None) {
+            let _ = locals.insert(e.id.clone(), e.transform)
+        }
+        sdk.register_actor(SdkActor {
+            id: e.id.clone()
+            pool: .None
+            active: true
+            generation: 1u32
+            translation: wp.translation
+            rotation: wp.rotation
+            scale: wp.scale
+            visible: true
+            components: clone_str_map(e.custom_json)
+            bindings: Vec.new<BehaviorBinding>()
+        })
+        if e.body is .Some(b) {
+            phys.insert(e.id, b, wp.translation, wp.rotation)?
+        }
+    }
+
+    let (tb, ta, ts, tst) = phys.body_counts()
+    let tel = BudgetTelemetry.default()
+    tel.bodies = tb
+    tel.bodies_active = ta
+    tel.bodies_sleeping = ts
+    tel.bodies_static = tst
+
+    .Ok(Arcade {
+        physics: move phys
+        terrain: move terrain
+        water_y: project.game.environment.water_y
+        sdk: move sdk
+        previous: move previous
+        locals: move locals
+        state_json: "{}"
+        ui_json: "null"
+        controls: ControlsState.default()
+        params: ParamStore.new()
+        plugins: WorldPlugins.new()
+        telemetry: move tel
+        last_steps_used: 0u64
+    })
+}
+
+pub fn Arcade.append_snapshot_json(a: Arcade, mut jb: JsonBuf) {
+    jb.push_raw("{\"state\":")
+    jb.push_raw(a.state_json)
+    jb.push_raw(",\"ui\":")
+    jb.push_raw(a.ui_json)
+    jb.push_raw(",\"controls\":{\"moveX\":")
+    jb.push_f32(a.controls.move_x)
+    jb.push_raw(",\"moveY\":")
+    jb.push_f32(a.controls.move_y)
+    jb.push_raw(",\"record\":")
+    jb.push_bool(a.controls.record)
+    jb.push_raw("},\"sdk\":")
+    a.sdk.append_snapshot_json(mut jb)
+    jb.push_raw(",\"physics\":")
+    jb.push_raw(a.physics.snapshot_json())
+    jb.push_byte(125u8)
+}
+
+priv fn jval_f64_arc(v: std.json.Value, fallback: f64) -> f64 {
+    match v {
+        .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => fallback }
+        _ => fallback
+    }
+}
+
+/// Applies input JSON (`{moveX, moveY, record}`) into `ControlsState`.
+pub fn Arcade.apply_input_json(mut a: Arcade, input_json: str) -> Result<(), str> {
+    let v = std.json.Value.parse(input_json) catch {
+        std.json.Bad { .. } => return .Err("invalid input JSON")
+    }
+    a.controls.move_x = match v.get_view("moveX") { .Some(mv) => jval_f64_arc(mv, 0.0).to_f32(), .None => 0.0f32 }
+    a.controls.move_y = match v.get_view("moveY") { .Some(mv) => jval_f64_arc(mv, 0.0).to_f32(), .None => 0.0f32 }
+    a.controls.record = match v.get_view("record") {
+        .Some(rv) => match rv {
+            .Bool { value } => value
+            .Number { value } => (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }) != 0.0
+            _ => false
+        }
+        .None => false
+    }
+    .Ok(())
+}
+
+priv fn arcade_make_view(a: Arcade, tick: u32, seat: u8, seed: u32) -> WorldView {
+    WorldView {
+        world_id: a.sdk.world_id.clone()
+        tick: tick
+        seat: seat
+        dt: 1.0 / HZ.to_f64()
+        seed: seed
+        controls: a.controls
+        actors: a.sdk.actor_views()
+        free_pools: a.sdk.free_pool_slots()
+    }
+}
+
+priv fn arcade_apply_actor_translation(mut a: Arcade, id: str, tr: [f32; 3]) {
+    if a.sdk.find_actor(id) is .Some(ai) {
+        a.sdk.actors[ai].translation = tr
+        let rot = a.sdk.actors[ai].rotation
+        let _ = a.physics.apply(id, .Teleport { translation: tr, rotation: rot })
+    }
+}
+
+priv fn arcade_process_intents<M: GameplayModule>(
+    mut a: Arcade,
+    mut module: M,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+    intents: [ScriptIntent],
+    mut budget: StepBudget,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    for ii in 0u64..intents.len() {
+        match intents[ii] {
+            .Spawn { target, translation, .. } => {
+                if a.sdk.find_actor(target.id) is .Some(ai) {
+                    a.sdk.actors[ai].active = true
+                    a.sdk.actors[ai].visible = true
+                    a.sdk.actors[ai].generation += 1u32
+                    for bi in 0u64..a.sdk.actors[ai].bindings.len() {
+                        a.sdk.actors[ai].bindings[bi].state_json = a.sdk.actors[ai].bindings[bi].initial_state_json.clone()
+                    }
+                    if translation is .Some(tr) {
+                        a.sdk.actors[ai].translation = tr
+                    }
+                    let pos = a.sdk.actors[ai].translation
+                    let rot = a.sdk.actors[ai].rotation
+                    let _ = a.physics.apply(target.id, .Enabled { enabled: true })
+                    let _ = a.physics.apply(target.id, .Teleport { translation: pos, rotation: rot })
+                    events.push(SimEvent.new(tick, "entity.spawn", target.id))
+                    let nb = a.sdk.actors[ai].bindings.len()
+                    for bi in 0u64..nb {
+                        arcade_run_behavior_spawn(
+                            mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out,
+                        )?
+                    }
+                }
+            }
+            .Destroy { target, .. } => {
+                if a.sdk.find_actor(target.id) is .Some(ai) {
+                    if a.sdk.actors[ai].active {
+                        let nb = a.sdk.actors[ai].bindings.len()
+                        for bi in 0u64..nb {
+                            arcade_run_behavior_destroy(
+                                mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out,
+                            )?
+                        }
+                        a.sdk.actors[ai].active = false
+                        a.sdk.actors[ai].visible = false
+                        a.sdk.clear_timers_for(target.id)
+                        let _ = a.physics.apply(target.id, .Enabled { enabled: false })
+                        events.push(SimEvent.new(tick, "entity.destroy", target.id))
+                    }
+                }
+            }
+            .ChangeTranslation { target, translation, .. } => {
+                arcade_apply_actor_translation(mut a, target.id, translation)
+            }
+            .WriteComponent { target, key, value_json, .. } => {
+                if a.sdk.find_actor(target.id) is .Some(ai) {
+                    let _ = a.sdk.actors[ai].components.insert(key.clone(), value_json.clone())
+                }
+            }
+            .ScheduleTimer { owner_actor, owner_binding, key, delay, interval, data_json } => {
+                a.sdk.schedule_timer(owner_actor, owner_binding, key, tick + delay, interval, data_json)
+            }
+            .CancelTimer { owner_actor, owner_binding, key } => {
+                if a.sdk.cancel_timer(owner_actor, owner_binding, key) {
+                    events.push(SimEvent.new(tick, "timer.cancelled", key))
+                }
+            }
+            .SendMessage { from_actor, target, binding, name, data_json } => {
+                let from_gen: u32 = match a.sdk.find_actor(from_actor) {
+                    .Some(fi) => a.sdk.actors[fi].generation
+                    .None => 0u32
+                }
+                let to_actor: str = match target {
+                    .Some(tr) => tr.id.clone()
+                    .None => ""
+                }
+                let to_label = if to_actor.len() == 0u64 {
+                    "world"
+                } else if binding.len() > 0u64 {
+                    let sb = std.bytes.Bytes.with_capacity(to_actor.len() + 1u64 + binding.len())
+                    sb.push_str(to_actor); sb.push_byte(47u8); sb.push_str(binding)
+                    sb.into_str_lossy()
+                } else {
+                    to_actor.clone()
+                }
+                let jb = JsonBuf.with_capacity(128u64)
+                jb.push_raw("{\"from\":")
+                jb.push_str(from_actor)
+                jb.push_raw(",\"to\":")
+                jb.push_str(to_label)
+                jb.push_raw(",\"name\":")
+                jb.push_str(name)
+                jb.push_byte(125u8)
+                events.push(SimEvent.new(tick, "message.sent", jb.into_str()))
+                a.sdk.inbox.push(SdkMessage {
+                    from_actor: from_actor.clone()
+                    from_gen: from_gen
+                    to_actor: to_actor
+                    to_binding: binding.clone()
+                    name: name.clone()
+                    data_json: data_json.clone()
+                })
+            }
+            .Sound { cue, .. } => {
+                events.push(SimEvent.new(tick, "audio", cue))
+            }
+            .GameEvent { kind, detail_json, .. } => {
+                let full_kind = std.bytes.Bytes.with_capacity(5u64 + kind.len())
+                full_kind.push_str("game.")
+                full_kind.push_str(kind)
+                events.push(SimEvent.new(tick, full_kind.into_str_lossy(), detail_json))
+            }
+            .SetUi { ui_json } => {
+                a.ui_json = ui_json.clone()
+            }
+            .Finish { win, reason } => {
+                finish_out = .Some(MatchEnd {
+                    winner: if win { .Some(0u8) } else { .None }
+                    reason: reason.clone()
+                    tick: tick
+                    active: [1u64]
+                })
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn arcade_make_behavior_ctx(a: Arcade, tick: u32, seat: u8, seed: u32, ai: u64, bi: u64, budget: StepBudget) -> HookCtx {
+    let act = a.sdk.actors[ai]
+    let me = ActorRef { world_id: a.sdk.world_id.clone(), id: act.id.clone(), generation: act.generation }
+    let view = arcade_make_view(a, tick, seat, seed)
+    HookCtx.new(move view, act.id, act.bindings[bi].name, move me, budget)
+}
+
+priv fn arcade_run_behavior_spawn<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, ai: u64, bi: u64,
+    mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let mod_name = a.sdk.actors[ai].bindings[bi].module.clone()
+    let st = a.sdk.actors[ai].bindings[bi].state_json.clone()
+    let pr = a.sdk.actors[ai].bindings[bi].params_json.clone()
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    module.on_behavior_spawn(mod_name, mut ctx, mut st, pr)?
+    budget = ctx.budget
+    a.sdk.actors[ai].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_destroy<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, ai: u64, bi: u64,
+    mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let mod_name = a.sdk.actors[ai].bindings[bi].module.clone()
+    let st = a.sdk.actors[ai].bindings[bi].state_json.clone()
+    let pr = a.sdk.actors[ai].bindings[bi].params_json.clone()
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    module.on_behavior_destroy(mod_name, mut ctx, mut st, pr)?
+    budget = ctx.budget
+    a.sdk.actors[ai].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_tick<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, ai: u64, bi: u64,
+    mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let mod_name = a.sdk.actors[ai].bindings[bi].module.clone()
+    let st = a.sdk.actors[ai].bindings[bi].state_json.clone()
+    let pr = a.sdk.actors[ai].bindings[bi].params_json.clone()
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    module.on_behavior_tick(mod_name, mut ctx, mut st, pr)?
+    budget = ctx.budget
+    a.sdk.actors[ai].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_trigger<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, ai: u64, bi: u64,
+    hit: TriggerHit, mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let mod_name = a.sdk.actors[ai].bindings[bi].module.clone()
+    let st = a.sdk.actors[ai].bindings[bi].state_json.clone()
+    let pr = a.sdk.actors[ai].bindings[bi].params_json.clone()
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    module.on_behavior_trigger(mod_name, mut ctx, mut st, pr, hit)?
+    budget = ctx.budget
+    a.sdk.actors[ai].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_message<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, ai: u64, bi: u64,
+    msg: MessageEvent, mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let mod_name = a.sdk.actors[ai].bindings[bi].module.clone()
+    let st = a.sdk.actors[ai].bindings[bi].state_json.clone()
+    let pr = a.sdk.actors[ai].bindings[bi].params_json.clone()
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    module.on_behavior_message(mod_name, mut ctx, mut st, pr, msg)?
+    budget = ctx.budget
+    a.sdk.actors[ai].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_run_behavior_timer<M: GameplayModule>(
+    mut a: Arcade, mut module: M, tick: u32, seat: u8, seed: u32, ai: u64, bi: u64,
+    timer: TimerEvent, mut budget: StepBudget, mut events: Vec<SimEvent>, mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let mod_name = a.sdk.actors[ai].bindings[bi].module.clone()
+    let st = a.sdk.actors[ai].bindings[bi].state_json.clone()
+    let pr = a.sdk.actors[ai].bindings[bi].params_json.clone()
+    let ctx = arcade_make_behavior_ctx(a, tick, seat, seed, ai, bi, budget)
+    module.on_behavior_timer(mod_name, mut ctx, mut st, pr, timer)?
+    budget = ctx.budget
+    a.sdk.actors[ai].bindings[bi].state_json = st
+    arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)
+}
+
+priv fn arcade_drain_inbox<M: GameplayModule>(
+    mut a: Arcade,
+    mut module: M,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+    mut budget: StepBudget,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), ScriptError> {
+    let guard: u64 = 0u64
+    while !a.sdk.inbox.is_empty() && guard < 16u64 {
+        guard += 1u64
+        let batch = Vec.with_capacity<SdkMessage>(a.sdk.inbox.len())
+        for i in 0u64..a.sdk.inbox.len() { batch.push(a.sdk.inbox[i].clone_msg()) }
+        a.sdk.inbox.clear()
+        for mi in 0u64..batch.len() {
+            let msg = batch[mi]
+            let ev = MessageEvent {
+                sender: ActorRef { world_id: a.sdk.world_id.clone(), id: msg.from_actor.clone(), generation: msg.from_gen }
+                name: msg.name.clone()
+                data_json: msg.data_json.clone()
+            }
+            if msg.to_actor.len() == 0u64 {
+                let view = arcade_make_view(a, tick, seat, seed)
+                let me = ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
+                let ctx = HookCtx.new(move view, "", "", move me, budget)
+                module.on_world_message(mut ctx, ev)?
+                budget = ctx.budget
+                arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out)?
+            } else if a.sdk.find_actor(msg.to_actor) is .Some(ai) {
+                if a.sdk.actors[ai].active {
+                    let nb = a.sdk.actors[ai].bindings.len()
+                    for bi in 0u64..nb {
+                        if msg.to_binding.len() == 0u64 || a.sdk.actors[ai].bindings[bi].name == msg.to_binding {
+                            let ev_c = MessageEvent {
+                                sender: ev.sender.clone_ref()
+                                name: ev.name.clone()
+                                data_json: ev.data_json.clone()
+                            }
+                            arcade_run_behavior_message(
+                                mut a, mut module, tick, seat, seed, ai, bi, ev_c, mut budget, mut events, mut finish_out,
+                            )?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Executes one complete deterministic 60 Hz scripted tick via pure-Venom `GameplayModule`
+/// (timers -> inbox -> behavior `onTick` -> game `step` -> `Physics.step_at` -> sensor `onTrigger`
+/// -> batched `onBatch` -> inbox flush -> canonical `state_json` sync).
+pub fn Arcade.step_tick<M: GameplayModule>(
+    mut a: Arcade,
+    mut module: M,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+    commands: [Command],
+    max_steps: u64,
+    mut events: Vec<SimEvent>,
+    mut receipts: Vec<Receipt>,
+) -> Result<Option<MatchEnd>, str> {
+    let finish_out: Option<MatchEnd> = .None
+    let budget = StepBudget.new(max_steps)
+
+    // 1. Apply commands scheduled for this tick and compute button edges.
+    a.controls.prev_record = a.controls.record
+    for i in 0u64..commands.len() {
+        let cmd = commands[i]
+        match a.apply_input_json(cmd.input_json) {
+            .Ok(()) => {
+                receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: true, reason: "" })
+            }
+            .Err(err) => {
+                receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: false, reason: err })
+            }
+        }
+    }
+    a.controls.pressed_record = a.controls.record && !a.controls.prev_record
+    a.controls.released_record = !a.controls.record && a.controls.prev_record
+
+    // 2. Fire due timers (world + active behaviors).
+    let due = Vec.new<SdkTimer>()
+    let kept = Vec.with_capacity<SdkTimer>(a.sdk.timers.len())
+    for i in 0u64..a.sdk.timers.len() {
+        let t = a.sdk.timers[i]
+        if t.due_tick <= tick {
+            due.push(t.clone_timer())
+            if t.interval > 0u32 {
+                let nt = t.clone_timer()
+                nt.due_tick = tick + t.interval
+                kept.push(move nt)
+            }
+        } else {
+            kept.push(t.clone_timer())
+        }
+    }
+    a.sdk.timers = move kept
+
+    for di in 0u64..due.len() {
+        let t = due[di]
+        let tev = TimerEvent { key: t.key.clone(), data_json: t.data_json.clone() }
+        if t.owner_actor.len() == 0u64 {
+            let view = arcade_make_view(a, tick, seat, seed)
+            let me = ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
+            let ctx = HookCtx.new(move view, "", "", move me, budget)
+            if module.on_world_timer(mut ctx, tev) is .Err(e) { return .Err(e.message()) }
+            budget = ctx.budget
+            if arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out) is .Err(e) {
+                return .Err(e.message())
+            }
+        } else if a.sdk.find_actor(t.owner_actor) is .Some(ai) {
+            if a.sdk.actors[ai].active {
+                let nb = a.sdk.actors[ai].bindings.len()
+                for bi in 0u64..nb {
+                    if a.sdk.actors[ai].bindings[bi].name == t.owner_binding {
+                        let tev_c = TimerEvent { key: tev.key.clone(), data_json: tev.data_json.clone() }
+                        if arcade_run_behavior_timer(mut a, mut module, tick, seat, seed, ai, bi, tev_c, mut budget, mut events, mut finish_out) is .Err(e) {
+                            return .Err(e.message())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Deliver queued messages before tick hooks.
+    if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
+        return .Err(e.message())
+    }
+
+    // 4. Behavior `onTick` hooks on active non-batch actors.
+    let na = a.sdk.actors.len()
+    for ai in 0u64..na {
+        if !a.sdk.actors[ai].active { continue }
+        let nb = a.sdk.actors[ai].bindings.len()
+        for bi in 0u64..nb {
+            let mod_name = a.sdk.actors[ai].bindings[bi].module
+            let is_batch = false
+            for k in 0u64..a.sdk.behaviors.len() {
+                if a.sdk.behaviors[k].name == mod_name && a.sdk.behaviors[k].batch { is_batch = true; break }
+            }
+            if !is_batch {
+                if arcade_run_behavior_tick(mut a, mut module, tick, seat, seed, ai, bi, mut budget, mut events, mut finish_out) is .Err(e) {
+                    return .Err(e.message())
+                }
+            }
+        }
+    }
+    if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
+        return .Err(e.message())
+    }
+
+    // 5. Game `step(ctx)` with direct typed `WorldView`.
+    {
+        let view = arcade_make_view(a, tick, seat, seed)
+        let me = ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
+        let ctx = HookCtx.new(move view, "", "", move me, budget)
+        if module.step(mut ctx) is .Err(e) { return .Err(e.message()) }
+        budget = ctx.budget
+        if arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out) is .Err(e) {
+            return .Err(e.message())
+        }
+    }
+
+    // Deliver immediate spawn/retrace messages before physics step.
+    if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
+        return .Err(e.message())
+    }
+
+    // 6. Deterministic 60 Hz physics step (generates exact sensor ContactEvents).
+    a.telemetry.bodies_at_edge.clear()
+    a.physics.step_at(a.terrain, a.water_y, tick)?
+    let (tb, ta, ts, tst) = a.physics.body_counts()
+    a.telemetry.bodies = tb
+    a.telemetry.bodies_active = ta
+    a.telemetry.bodies_sleeping = ts
+    a.telemetry.bodies_static = tst
+    for pi in 0u64..a.physics.entries.len() {
+        let pe = a.physics.entries[pi]
+        if !(pe.body.kind is .Static) && physics_at_edge(pe.pose.translation) {
+            a.telemetry.bodies_at_edge.push(pe.id.clone())
+        }
+        if pe.body.kind is .Dynamic && pe.pose.enabled {
+            if a.sdk.find_actor(pe.id) is .Some(ai) {
+                a.sdk.actors[ai].translation = pe.pose.translation
+                a.sdk.actors[ai].rotation = pe.pose.rotation
+            }
+        }
+    }
+
+    // 7. Dispatch sensor `ContactEvent`s to `onTrigger`.
+    let phys_ev_n = a.physics.events.len()
+    let ce_list = Vec.with_capacity<ContactEvent>(phys_ev_n)
+    for i in 0u64..phys_ev_n {
+        ce_list.push(a.physics.events[i].clone_event())
+    }
+    for ci in 0u64..ce_list.len() {
+        let ce = ce_list[ci]
+        if !ce.sensor { continue }
+        let sides_self: [str; 2] = [ce.a.clone(), ce.b.clone()]
+        let sides_other: [str; 2] = [ce.b.clone(), ce.a.clone()]
+        for si in 0u64..2u64 {
+            if a.sdk.find_actor(sides_self[si]) is .Some(ai) {
+                if !a.sdk.actors[ai].active { continue }
+                let nb = a.sdk.actors[ai].bindings.len()
+                for bi in 0u64..nb {
+                    let hit = TriggerHit { other_id: sides_other[si].clone(), phase: ce.phase }
+                    if arcade_run_behavior_trigger(mut a, mut module, tick, seat, seed, ai, bi, hit, mut budget, mut events, mut finish_out) is .Err(e) {
+                        return .Err(e.message())
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Dispatch batched behaviors (`onBatch`, e.g. `pads`).
+    let nb_def = a.sdk.behaviors.len()
+    for bdi in 0u64..nb_def {
+        if !a.sdk.behaviors[bdi].batch { continue }
+        let mod_name = a.sdk.behaviors[bdi].name.clone()
+        let row_actors = Vec.new<u64>()
+        let row_binds = Vec.new<u64>()
+        let rows = Vec.new<BehaviorRow>()
+        for ai in 0u64..a.sdk.actors.len() {
+            if !a.sdk.actors[ai].active { continue }
+            for bi in 0u64..a.sdk.actors[ai].bindings.len() {
+                if a.sdk.actors[ai].bindings[bi].module == mod_name {
+                    row_actors.push(ai)
+                    row_binds.push(bi)
+                    let act = a.sdk.actors[ai]
+                    rows.push(BehaviorRow {
+                        owner_actor: act.id.clone()
+                        owner_binding: act.bindings[bi].name.clone()
+                        me: ActorRef { world_id: a.sdk.world_id.clone(), id: act.id.clone(), generation: act.generation }
+                        state_json: act.bindings[bi].state_json.clone()
+                        params_json: act.bindings[bi].params_json.clone()
+                    })
+                }
+            }
+        }
+        if rows.is_empty() { continue }
+        let view = arcade_make_view(a, tick, seat, seed)
+        let me = ActorRef { world_id: a.sdk.world_id.clone(), id: mod_name.clone(), generation: 0u32 }
+        let ctx = HookCtx.new(move view, "", "", move me, budget)
+        let nr = rows.len()
+        if module.on_behavior_batch(mod_name, mut ctx, mut rows.slice_mut(0u64, nr)) is .Err(e) {
+            return .Err(e.message())
+        }
+        budget = ctx.budget
+        for ri in 0u64..nr {
+            a.sdk.actors[row_actors[ri]].bindings[row_binds[ri]].state_json = rows[ri].state_json.clone()
+        }
+        if arcade_process_intents(mut a, mut module, tick, seat, seed, ctx.intents.view_of(), mut budget, mut events, mut finish_out) is .Err(e) {
+            return .Err(e.message())
+        }
+    }
+
+    // 9. Flush messages emitted by `onBatch` (e.g. "weight" -> world) so next tick sees them.
+    if arcade_drain_inbox(mut a, mut module, tick, seat, seed, mut budget, mut events, mut finish_out) is .Err(e) {
+        return .Err(e.message())
+    }
+
+    // 10. Sync canonical module state JSON & fuel telemetry for snapshot/digest/hot-reload.
+    a.state_json = module.snapshot_state_json()
+    a.last_steps_used = budget.used
+
+    .Ok(move finish_out)
+}
+
+/// Builds the exact G12 `echo` scene (`ground`, `gate`, `player`, `left`, `right`, pooled
+/// `afterimage` prefab, zero-gravity sensor physics, `pads` & `rewind` behaviors).
+pub fn echo_build_arcade() -> Result<Arcade, str> {
+    let cfg = PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let phys = Physics.new(move cfg)?
+
+    let kin_body = Body.default()
+    kin_body.kind = .Kinematic
+    kin_body.terrain = false
+    kin_body.shape = .Sphere { radius: 0.27f32 }
+    kin_body.layer = 2u32
+    kin_body.mask = 4u32
+
+    let sens_body = Body.default()
+    sens_body.kind = .Static
+    sens_body.sensor = true
+    sens_body.terrain = false
+    sens_body.shape = .Box { half_extents: [0.41f32, 0.52f32, 0.47f32] }
+    sens_body.layer = 4u32
+    sens_body.mask = 2u32
+
+    phys.insert("player", kin_body, [-3.0f32, 0.39f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.insert("left", sens_body, [-3.0f32, 0.06f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.insert("right", sens_body, [3.0f32, 0.06f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.insert("afterimage_0", kin_body, [-3.0f32, 0.39f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    phys.apply("afterimage_0", .Enabled { enabled: false })?
+
+    let sdk = SdkStore.new("main")
+    sdk.register_behavior("pads", true)
+    sdk.register_behavior("rewind", false)
+
+    let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let unit_s: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+    sdk.register_actor(SdkActor {
+        id: "player", pool: .None, active: true, generation: 1u32,
+        translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true,
+        components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<BehaviorBinding>(),
+    })
+    sdk.register_actor(SdkActor {
+        id: "gate", pool: .None, active: true, generation: 1u32,
+        translation: [0.0f32, 1.1f32, -2.41f32], rotation: id_q, scale: unit_s, visible: true,
+        components: pe_codec.SortedMap.new<str>(), bindings: Vec.new<BehaviorBinding>(),
+    })
+    let plate_names: [str; 2] = ["left", "right"]
+    let plate_xs: [f32; 2] = [-3.0f32, 3.0f32]
+    for i in 0u64..2u64 {
+        let comps = pe_codec.SortedMap.new<str>()
+        let _ = comps.insert("Plate", "{\"player\":false,\"copy\":false}")
+        let binds = Vec.new<BehaviorBinding>()
+        binds.push(BehaviorBinding {
+            name: "switch", module: "pads", params_json: "{}",
+            state_json: "{\"player\":false,\"copy\":false,\"dirty\":false}",
+            initial_state_json: "{\"player\":false,\"copy\":false,\"dirty\":false}",
+        })
+        sdk.register_actor(SdkActor {
+            id: plate_names[i].clone(), pool: .None, active: true, generation: 1u32,
+            translation: [plate_xs[i], 0.06f32, 0.0f32], rotation: id_q, scale: unit_s, visible: true,
+            components: move comps, bindings: move binds,
+        })
+    }
+    let echo_comps = pe_codec.SortedMap.new<str>()
+    let _ = echo_comps.insert("Memory", "{\"path\":[]}")
+    let echo_binds = Vec.new<BehaviorBinding>()
+    echo_binds.push(BehaviorBinding {
+        name: "walk", module: "rewind", params_json: "{\"hold\":48}",
+        state_json: "{\"positions\":[],\"started\":false,\"done\":false}",
+        initial_state_json: "{\"positions\":[],\"started\":false,\"done\":false}",
+    })
+    sdk.register_actor(SdkActor {
+        id: "afterimage_0", pool: .Some("afterimage"), active: false, generation: 0u32,
+        translation: [-3.0f32, 0.39f32, 0.0f32], rotation: id_q, scale: unit_s, visible: false,
+        components: move echo_comps, bindings: move echo_binds,
+    })
+
+    let init_state = EchoGame.new().snapshot_state_json()
+    .Ok(Arcade {
+        physics: move phys
+        terrain: Terrain.default()
+        water_y: -1000.0f32
+        sdk: move sdk
+        previous: pe_codec.SortedMap.new<Presentation>()
+        locals: pe_codec.SortedMap.new<Transform>()
+        state_json: init_state
+        ui_json: "null"
+        controls: ControlsState.default()
+        params: ParamStore.new()
+        plugins: WorldPlugins.new()
+        telemetry: BudgetTelemetry.default()
+        last_steps_used: 0u64
+    })
+}

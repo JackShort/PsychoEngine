@@ -1,0 +1,351 @@
+/// Native offline Audio cooker dispatching `describe`, `validate`, `edit`, `analyze`,
+/// and `arrange` deterministically with zero device, filesystem, or clock access.
+/// 1:1 port of `plugins/audio/src/cook.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+pub const MAX_WIRE: u64 = 536_870_912u64       // 512 MiB
+pub const MAX_HEADER: u64 = 16_777_216u64      // 16 MiB
+pub const MAX_FILES: u64 = 1024u64
+pub const MAX_DOCUMENT_BYTES: u64 = 16_777_216u64
+
+pub struct CookProduct {
+    pub id: str
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+pub fn CookProduct.new(id: str, mime: str, move data: Vec<u8>) -> CookProduct {
+    CookProduct { id: id.clone(), mime: mime.clone(), data: move data }
+}
+
+priv fn parse_document(base: Option<view Vec<u8>>, args: std.json.Value) -> RecipeArgs fails { AudioError } {
+    let .Some(raw_bytes) = base else { return RecipeArgs.parse(args)? }
+    let old_val = jparse_bytes(raw_bytes.view_of()) catch {
+        AudioError { message } => fail audio_err("invalid recipe document: ${message}")
+    }
+    let old = RecipeArgs.parse(old_val)?
+    for i in 0u64..old.sources.len() {
+        if old.sources.val_at_view(i) is .Some(s) && !is_sha256_hex(s.sha256) {
+            fail audio_err("recipe documents must pin each source SHA-256")
+        }
+    }
+    let empty_args = match args { .Object { keys, .. } => keys.len() == 0u64, _ => false }
+    if empty_args { return move old }
+
+    // Branch update
+    jdeny_unknown(
+        args,
+        ["revision", "name", "append", "sources", "compare", "output", "images", "referenceAudio", "scanClicks"],
+        "recipe branch",
+    )?
+    let rev = jreq_str(args, "revision", "recipe branch")?
+    if jget(args, "sources") is .Some(sv) && !sv.is_null() {
+        match sv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let k = keys[i]
+                    if old.sources.contains(k) {
+                        fail audio_err("a branch cannot replace inherited source ${k}")
+                    }
+                    let _ = old.sources.insert(k.clone(), SourceMeta.parse(values[i])?)
+                }
+            }
+            _ => fail audio_err("branch.sources must be object")
+        }
+    }
+    let append_steps = Vec.new<Step>()
+    if jget(args, "append") is .Some(av) && !av.is_null() {
+        match av {
+            .List { items } => { for i in 0u64..items.len() { append_steps.push(Step.parse(items[i])?) } }
+            _ => fail audio_err("branch.append must be array")
+        }
+    }
+    old.parent = .Some(old.revision.clone())
+    old.parent_hash = .Some(pe_codec.sha256(raw_bytes.view_of()))
+    old.revision = move rev
+    if jget(args, "name") is .Some(nv) && !nv.is_null() {
+        let .Some(s) = jas_str(nv) else { fail audio_err("branch.name must be string") }
+        old.name = move s
+    }
+    if jget(args, "compare") is .Some(cv) && !cv.is_null() {
+        let .Some(s) = jas_str(cv) else { fail audio_err("branch.compare must be string") }
+        old.compare = .Some(move s)
+    }
+    if jget(args, "images") is .Some(iv) && !iv.is_null() {
+        let .Some(b) = jas_bool(iv) else { fail audio_err("branch.images must be bool") }
+        old.images = b
+    }
+    if jget(args, "referenceAudio") is .Some(rv) && !rv.is_null() {
+        let .Some(b) = jas_bool(rv) else { fail audio_err("branch.referenceAudio must be bool") }
+        old.reference_audio = b
+    }
+    if jget(args, "scanClicks") is .Some(sv) && !sv.is_null() {
+        let .Some(b) = jas_bool(sv) else { fail audio_err("branch.scanClicks must be bool") }
+        old.scan_clicks = b
+    }
+    if jget(args, "output") is .Some(ov) && !ov.is_null() {
+        let .Some(s) = jas_str(ov) else { fail audio_err("branch.output must be string") }
+        old.output = .Some(move s)
+    } else if !append_steps.is_empty() {
+        old.output = .Some(append_steps[append_steps.len() - 1u64].id.clone())
+    }
+    for i in 0u64..append_steps.len() {
+        // Move steps into old.steps via pop-reverse? Wait: Step.parse again or push from drained vec!
+        let j = Step.parse(append_steps[i].to_json())?
+        old.steps.push(move j)
+    }
+    move old
+}
+
+pub fn cook_describe(args: std.json.Value, files: pe_codec.SortedMap<Vec<u8>>) -> (std.json.Value, Vec<CookProduct>) fails { AudioError } {
+    let empty_obj = match args { .Object { keys, .. } => keys.len() == 0u64, _ => false }
+    if !empty_obj || !files.is_empty() {
+        fail audio_err("describe takes no options or files")
+    }
+    let clock = JObj.new()
+    clock.put("sampleRate", ju64(RATE)); clock.put("layout", jstr("stereo")); clock.put("units", jstr("frames"))
+    clock.put("end", jstr("exclusive")); clock.put("sourceRange", jstr("native frame clock before resampling"))
+    clock.put("delivery", jstr("PCM16 RIFF/WAVE"))
+
+    let limits = JObj.new()
+    limits.put("files", ju64(MAX_FILES)); limits.put("steps", ju64(MAX_STEPS))
+    limits.put("clipFrames", ju64(MAX_FRAMES)); limits.put("liveFrames", ju64(MAX_LIVE))
+    limits.put("workUnits", ju64(MAX_WORK)); limits.put("packetBytes", ju64(MAX_WIRE))
+    limits.put("documentBytes", ju64(MAX_DOCUMENT_BYTES))
+    limits.put("markers", ju64(CUES)); limits.put("loops", ju64(LOOPS))
+    limits.put("voicesPerSynth", ju64(MAX_VOICES)); limits.put("pointsPerControl", ju64(MAX_CONTROL_POINTS))
+
+    let methods = JObj.new()
+    methods.put("arrange", jstr("Compile a music and acoustic controller with its continuous graphs. Set doppler:{} on a sustained emitter to follow motion. See examples.flyby."))
+    methods.put("edit", jstr("Send WAVs plus a revision and steps. A synth step can generate its own input. Use repairClicks on reviewed channels and frame ranges."))
+    methods.put("validate", jstr("Plan a graph without a render. Sample validity, output clipping and VM cost require a render."))
+    methods.put("analyze", jstr("Send WAV files. Name compare and output for an ordered A/B comparison. Set scanClicks:true for per-channel impulse candidates."))
+
+    let ops = jstrs([
+        "trim", "split", "splice", "concat", "crossfade", "fade", "reverse", "gain",
+        "normalize", "pitch", "stretch", "eq", "filter", "compress", "distort", "delay", "reverb",
+        "layer", "markers", "loop", "synth", "repairClicks",
+    ])
+    let waves = jstrs(["sine", "triangle", "square", "sawtooth", "white", "pink", "brown"])
+
+    let workflow = JObj.new()
+    workflow.put("apply", jstr("audio.configure or scene.patch with compiled graphs/config"))
+    workflow.put("branch", jstr("Bind input recipe to the document and supply the same WAVs plus a new revision and append or output."))
+    workflow.put("replay", jstr("Same document and WAVs with empty args"))
+    workflow.put("bake", jstr("Import or retain rendered result WAV with a new asset ID and rights"))
+    workflow.put("live", jstr("Use runtime.audition and runtime.audioCapture on an attached development game"))
+
+    let examples = JObj.new()
+    examples.put("loop", jparse_str(EXAMPLE_LOOP_JSON)?)
+    examples.put("clicks", jparse_str(EXAMPLE_CLICKS_JSON)?)
+    examples.put("arrangement", jparse_str(EXAMPLE_HALL_JSON)?)
+    examples.put("flyby", jparse_str(EXAMPLE_FLYBY_JSON)?)
+    examples.put("generated", jparse_str(EXAMPLE_CHORD_JSON)?)
+    examples.put("continuous", jparse_str(EXAMPLE_GLASS_JSON)?)
+
+    let about = JObj.new()
+    about.put("version", ju64(1u64))
+    about.put("clock", clock.build())
+    about.put("limits", limits.build())
+    about.put("methods", methods.build())
+    about.put("operators", move ops)
+    about.put("waves", move waves)
+    about.put("workflow", workflow.build())
+    about.put("examples", examples.build())
+    about.put("dsp", dsp_library())
+    (about.build(), Vec.new<CookProduct>())
+}
+
+pub fn cook_handler(
+    method: str,
+    arguments: std.json.Value,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> (std.json.Value, Vec<CookProduct>) fails { AudioError } {
+    if files.len() > MAX_FILES { fail audio_err("too many inputs") }
+    if method == "describe" { return cook_describe(arguments, files)? }
+    if method == "arrange" { return cook_arrange(arguments, files)? }
+    let is_edit: bool = if method == "edit" || method == "validate" {
+        true
+    } else if method == "analyze" {
+        false
+    } else {
+        fail audio_err("unknown audio method")
+    }
+    if !is_edit && files.contains("recipe") { fail audio_err("analyze accepts WAV inputs only") }
+
+    let has_recipe = files.contains("recipe")
+    let args = parse_document(files.get_view("recipe"), arguments)?
+    let inputs = pe_codec.SortedMap.new<WavInput>()
+    let fkeys = files.keys_cloned()
+    for i in 0u64..fkeys.len() {
+        let id = fkeys[i]
+        if id == "recipe" { continue }
+        if !valid_cook_id(id) { fail audio_err("invalid input clip ID") }
+        if has_recipe && !args.sources.contains(id) {
+            fail audio_err("additional input ${id} must be named in branch sources")
+        }
+        let meta = match args.sources.remove(id) {
+            .Some(m) => move m
+            .None => SourceMeta.default()
+        }
+        let .Some(data) = files.get_view(id) else { continue }
+        let reader = WavInput.read(data.view_of(), meta.range) catch {
+            AudioError { message } => fail audio_err("${id}: ${message}")
+        }
+        meta.bind(pe_codec.sha256(data.view_of()), mut reader) catch {
+            AudioError { message } => fail audio_err("${id}: ${message}")
+        }
+        let _ = args.sources.insert(id.clone(), move meta)
+        let _ = inputs.insert(id.clone(), move reader)
+    }
+
+    let in_keys = inputs.keys_cloned()
+    let first: str = if !in_keys.is_empty() { in_keys[0u64].clone() } else { "" }
+    let last: str = if !in_keys.is_empty() { in_keys[in_keys.len() - 1u64].clone() } else { first.clone() }
+    if first.is_empty() && (!is_edit || args.steps.is_empty()) {
+        fail audio_err("a source WAV or synth step is required")
+    }
+
+    let plan = args.plan(inputs, first, last, is_edit)?
+    let raw = jencode_canonical_bytes(args.to_json())
+    if raw.len() > MAX_DOCUMENT_BYTES { fail audio_err("audio document exceeds 16 MiB") }
+    let digest = pe_codec.sha256(raw.view_of())
+
+    let frames_o = JObj.new()
+    for i in 0u64..plan.frames.len() {
+        if plan.frames.key_at(i) is .Some(k) && plan.frames.val_at_view(i) is .Some(f) {
+            frames_o.put(k.to_owned(), ju64(f.clone()))
+        }
+    }
+    let processed = Vec.with_capacity<str>(plan.order.len())
+    for i in 0u64..plan.order.len() { processed.push(args.steps[plan.order[i]].id.clone()) }
+    let schedule = JObj.new()
+    schedule.put("frames", frames_o.build())
+    schedule.put("processed", jstrs(processed.view_of()))
+    schedule.put("workUnits", ju64(plan.work))
+    schedule.put("workLimit", ju64(MAX_WORK))
+    schedule.put("peakFrames", ju64(plan.peak_frames))
+    schedule.put("liveFrameLimit", ju64(MAX_LIVE))
+    schedule.put("clipFrameLimit", ju64(MAX_FRAMES))
+    let sched_val = schedule.build()
+
+    let sources_o = JObj.new()
+    for i in 0u64..args.sources.len() {
+        if args.sources.key_at(i) is .Some(k) && args.sources.val_at_view(i) is .Some(m) {
+            sources_o.put(k.to_owned(), m.to_json())
+        }
+    }
+    let sources_val = sources_o.build()
+
+    if method == "validate" {
+        let rep = JObj.new()
+        rep.put("version", ju64(1u64)); rep.put("stage", jstr("preflight"))
+        rep.put("recipeSha256", jstr(digest)); rep.put("plan", move sched_val)
+        rep.put("output", jstr(plan.output))
+        rep.put("compare", jopt_str(match plan.compare { .Some(c) => .Some(c.clone()), .None => .None }))
+        rep.put("sources", move sources_val); rep.put("rendered", jbool(false))
+        return (rep.build(), Vec.new<CookProduct>())
+    }
+
+    let products = Vec.new<CookProduct>()
+    products.push(CookProduct.new("source", "application/json", move raw))
+    let bank = plan.render(args, inputs, files)?
+    let .Some(after) = bank.remove(plan.output) else { fail audio_err("missing render") }
+    let after_bake = wav_quantize(mut after)
+    let kernel = AnalysisKernel.new()
+    let after_meas = analysis_measure(kernel, after, after_bake, args.images)
+    if args.scan_clicks {
+        jset(mut after_meas.report, "clicks", clicks_scan(after.data.view_of()))
+    }
+    products.push(CookProduct.new("result", "audio/wav", wav_encode(after)))
+
+    let has_before: bool = false
+    let before_clip = Clip.empty()
+    let before_meas = Measurement { report: jnull(), grid: Vec.new<Vec<f32>>() }
+    if plan.compare is .Some(cid) {
+        if cid != plan.output {
+            let .Some(bc) = bank.remove(cid) else { fail audio_err("missing comparison clip") }
+            let b_bake = wav_quantize(mut bc)
+            let b_m = analysis_measure(kernel, bc, b_bake, args.images)
+            if args.scan_clicks {
+                jset(mut b_m.report, "clicks", clicks_scan(bc.data.view_of()))
+            }
+            if args.reference_audio {
+                products.push(CookProduct.new("before", "audio/wav", wav_encode(bc)))
+            }
+            before_clip = move bc
+            before_meas = move b_m
+            has_before = true
+        } else {
+            if args.reference_audio {
+                products.push(CookProduct.new("before", "audio/wav", wav_encode(after)))
+            }
+            before_clip = after.clone_clip()
+            // Copy report + grid
+            let g_copy = Vec.with_capacity<Vec<f32>>(after_meas.grid.len())
+            for gi in 0u64..after_meas.grid.len() {
+                let r = Vec.with_capacity<f32>(after_meas.grid[gi].len())
+                for gj in 0u64..after_meas.grid[gi].len() { r.push(after_meas.grid[gi][gj]) }
+                g_copy.push(move r)
+            }
+            before_meas = Measurement { report: jclone(after_meas.report), grid: move g_copy }
+            has_before = true
+        }
+    }
+
+    let delta_val: std.json.Value = if has_before {
+        analysis_delta(before_clip, after, before_meas.report, after_meas.report)
+    } else {
+        jnull()
+    }
+
+    if args.images {
+        let wf = if has_before {
+            charts_draw_pair(before_clip, before_meas, after, after_meas, false)
+        } else {
+            charts_draw_one(after, after_meas, false)
+        }
+        let sp = if has_before {
+            charts_draw_pair(before_clip, before_meas, after, after_meas, true)
+        } else {
+            charts_draw_one(after, after_meas, true)
+        }
+        products.push(CookProduct.new("waveform", "image/png", move wf))
+        products.push(CookProduct.new("spectrogram", "image/png", move sp))
+    }
+
+    let clock_o = JObj.new()
+    clock_o.put("sampleRate", ju64(RATE)); clock_o.put("layout", jstr("stereo"))
+    clock_o.put("encoding", jstr("pcm16")); clock_o.put("units", jstr("frames"))
+    clock_o.put("ranges", jstr("halfOpen")); clock_o.put("origin", jstr("offline"))
+    let live_o = JObj.new()
+    live_o.put("available", jbool(false)); live_o.put("reason", jstr("offline measurement of delivered PCM"))
+
+    let rep = JObj.new()
+    rep.put("version", ju64(1u64))
+    rep.put("name", jstr(args.name))
+    rep.put("revision", jstr(args.revision))
+    rep.put("parent", jopt_str(match args.parent { .Some(p) => .Some(p.clone()), .None => .None }))
+    rep.put("parentHash", jopt_str(match args.parent_hash { .Some(p) => .Some(p.clone()), .None => .None }))
+    rep.put("recipeSha256", jstr(digest))
+    rep.put("sources", move sources_val)
+    rep.put("output", jstr(plan.output))
+    rep.put("compare", jopt_str(match plan.compare { .Some(c) => .Some(c.clone()), .None => .None }))
+    rep.put("after", jclone(after_meas.report))
+    rep.put("before", if has_before { jclone(before_meas.report) } else { jnull() })
+    rep.put("difference", move delta_val)
+    rep.put("clock", clock_o.build())
+    rep.put("plan", move sched_val)
+    rep.put("live", live_o.build())
+    let rep_val = rep.build()
+
+    let head_len = jencode_canonical_bytes(rep_val).len() + 4096u64
+    let prod_bytes: u64 = 0u64
+    for i in 0u64..products.len() { prod_bytes += products[i].data.len() }
+    if head_len > MAX_HEADER || head_len + prod_bytes > MAX_WIRE {
+        fail audio_err("authoring output exceeds packet budget")
+    }
+    (move rep_val, move products)
+}

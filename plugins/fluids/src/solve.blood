@@ -1,0 +1,1222 @@
+/// Native fluid region state, bounded `Vec` storage, world physics/terrain bridge,
+/// per-tick preparation/injection/contact finishing, and GPU presentation packing.
+/// 1:1 deterministic port of `plugins/fluids/src/solve.rs` (`f51dca77f`).
+namespace pe_fluids
+
+/// Per-cell coarse simulation state.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub v: [f32; 3]
+    pub d: f32
+    pub h: f32
+    pub p: f32
+    pub bed: f32
+    pub solid: f32
+}
+
+pub fn Cell.default() -> Cell {
+    Cell { v: ZERO, d: 0.0f32, h: 0.0f32, p: 0.0f32, bed: 0.0f32, solid: 0.0f32 }
+}
+
+/// Per-parcel FLIP liquid state.
+@derive(Copy, Eq, Show)
+pub struct Parcel {
+    pub x: [f32; 3]
+    pub m: f32
+    pub v: [f32; 3]
+    pub age: f32
+}
+
+pub fn Parcel.default() -> Parcel {
+    Parcel { x: ZERO, m: 0.0f32, v: ZERO, age: 0.0f32 }
+}
+
+/// Dynamic GPU coarse presentation packet for one fluid slot (minimum 848 rows,
+/// scaling dynamically up to `GPU_CELLS` = 16,384 cells and `GPU_PARCELS` = 16,384 parcels).
+pub struct GpuDisplaySlot {
+    pub rows: Vec<[f32; 4]>
+}
+
+pub fn GpuDisplaySlot.default() -> GpuDisplaySlot {
+    GpuDisplaySlot {
+        rows: Vec.filled<[f32; 4]>(GPU_FLOW_ROWS_PER_SLOT, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+pub fn GpuDisplaySlot.clone_val(s: GpuDisplaySlot) -> GpuDisplaySlot {
+    let out = Vec.with_capacity<[f32; 4]>(s.rows.len())
+    for i in 0u64..s.rows.len() { out.push(s.rows[i]) }
+    GpuDisplaySlot { rows: move out }
+}
+
+/// Move the domain and, if there is one, the custom field. The rest is relative to the domain.
+@deterministic
+pub fn GpuDisplaySlot.shift(mut s: GpuDisplaySlot, delta: [f32; 3]) {
+    if s.rows.len() > 1u64 {
+        s.rows[1u64][0u64] = s.rows[1u64][0u64] + delta[0u64]
+        s.rows[1u64][1u64] = s.rows[1u64][1u64] + delta[1u64]
+        s.rows[1u64][2u64] = s.rows[1u64][2u64] + delta[2u64]
+    }
+    if s.rows.len() > 12u64 && s.rows[12u64][3u64] != 0.0f32 {
+        s.rows[10u64][0u64] = s.rows[10u64][0u64] + delta[0u64]
+        s.rows[10u64][1u64] = s.rows[10u64][1u64] + delta[1u64]
+        s.rows[10u64][2u64] = s.rows[10u64][2u64] + delta[2u64]
+    }
+}
+
+/// Reusable per-tick scratch buffers (zero globals, thread-safe).
+pub struct Work {
+    pub prev: Vec<Cell>
+    pub delta: Vec<f32>
+    pub pressure: Vec<f32>
+    pub div: Vec<f32>
+    pub wall: Vec<[f32; 3]>
+    pub curl: Vec<[f32; 3]>
+    pub mass: Vec<f32>
+    pub prior: Vec<[f32; 3]>
+    pub stencil: Vec<GasStencil>
+}
+
+pub fn Work.default() -> Work {
+    Work {
+        prev: Vec.new<Cell>()
+        delta: Vec.new<f32>()
+        pressure: Vec.new<f32>()
+        div: Vec.new<f32>()
+        wall: Vec.new<[f32; 3]>()
+        curl: Vec.new<[f32; 3]>()
+        mass: Vec.new<f32>()
+        prior: Vec.new<[f32; 3]>()
+        stencil: Vec.new<GasStencil>()
+    }
+}
+
+pub fn Work.ensure_len(mut w: Work, n: u64) {
+    if w.prev.len() < n { w.prev.reserve(n - w.prev.len()); while w.prev.len() < n { w.prev.push(Cell.default()) } }
+    if w.delta.len() < n { w.delta.reserve(n - w.delta.len()); while w.delta.len() < n { w.delta.push(0.0f32) } }
+    if w.pressure.len() < n { w.pressure.reserve(n - w.pressure.len()); while w.pressure.len() < n { w.pressure.push(0.0f32) } }
+    if w.div.len() < n { w.div.reserve(n - w.div.len()); while w.div.len() < n { w.div.push(0.0f32) } }
+    if w.wall.len() < n { w.wall.reserve(n - w.wall.len()); while w.wall.len() < n { w.wall.push(ZERO) } }
+    if w.curl.len() < n { w.curl.reserve(n - w.curl.len()); while w.curl.len() < n { w.curl.push(ZERO) } }
+    if w.mass.len() < n { w.mass.reserve(n - w.mass.len()); while w.mass.len() < n { w.mass.push(0.0f32) } }
+    if w.prior.len() < n { w.prior.reserve(n - w.prior.len()); while w.prior.len() < n { w.prior.push(ZERO) } }
+    if w.stencil.len() < n { w.stencil.reserve(n - w.stencil.len()); while w.stencil.len() < n { w.stencil.push(GasStencil.default()) } }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BodySnapshot {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub angular_velocity: [f32; 3]
+    pub shape_kind: u32 // 1=box, 2=sphere, 0=other
+    pub dimensions: [f32; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoseEntry {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub visible: bool
+}
+
+/// Read-only view of live world physics, poses, terrain, and optional sibling service samples.
+pub struct WorldAccess {
+    pub terrain: TerrainView
+    pub poses: pe_codec.SortedMap<PoseEntry>
+    pub bodies: pe_codec.SortedMap<BodySnapshot>
+    pub wind_override: Option<[f32; 3]>
+    pub water_override: Option<pe_plugin.WaterSurfaceSample>
+}
+
+pub fn WorldAccess.empty() -> WorldAccess {
+    WorldAccess {
+        terrain: TerrainView.void_dry()
+        poses: pe_codec.SortedMap.new<PoseEntry>()
+        bodies: pe_codec.SortedMap.new<BodySnapshot>()
+        wind_override: .None
+        water_override: .None
+    }
+}
+
+pub fn WorldAccess.from_terrain(terrain: TerrainView) -> WorldAccess {
+    WorldAccess {
+        terrain: terrain.clone_val()
+        poses: pe_codec.SortedMap.new<PoseEntry>()
+        bodies: pe_codec.SortedMap.new<BodySnapshot>()
+        wind_override: .None
+        water_override: .None
+    }
+}
+
+pub fn WorldAccess.pose_of(w: WorldAccess, target: str) -> Option<([f32; 3], [f32; 4])> {
+    if w.bodies.get_view(target) is .Some(b) {
+        return .Some((b.translation, b.rotation))
+    }
+    if w.poses.get_view(target) is .Some(p) {
+        if p.visible {
+            return .Some((p.translation, p.rotation))
+        }
+    }
+    .None
+}
+
+pub fn WorldAccess.body_of(w: WorldAccess, target: str) -> Option<BodySnapshot> {
+    w.bodies.get_cloned(target)
+}
+
+@derive(Eq, Show)
+pub struct Geom {
+    pub center: [f32; 3]
+    pub offset: [f32; 3]
+    pub half: [f32; 3]
+    pub q: [f32; 4]
+    pub velocity: [f32; 3]
+    pub target: Option<str>
+    pub shape: u32
+    pub missing: bool
+}
+
+pub fn Geom.default() -> Geom {
+    Geom {
+        center: ZERO
+        offset: ZERO
+        half: [0.5f32, 0.5f32, 0.5f32]
+        q: IDENTITY_Q
+        velocity: ZERO
+        target: .None
+        shape: 1u32
+        missing: false
+    }
+}
+
+pub fn Geom.clone_val(g: Geom) -> Geom {
+    Geom {
+        center: g.center
+        offset: g.offset
+        half: g.half
+        q: g.q
+        velocity: g.velocity
+        target: match g.target { .Some(t) => .Some(t.clone()), .None => .None }
+        shape: g.shape
+        missing: g.missing
+    }
+}
+
+@deterministic
+pub fn Geom.update(mut g: Geom, motion: bool, dt: f32, world: Option<WorldAccess>) {
+    if g.target is .Some(target) {
+        g.missing = true
+        if world is .Some(w) {
+            if w.pose_of(target) is .Some((tr, rq)) {
+                g.center = v_add(tr, rot(rq, g.offset))
+                g.q = rq
+                g.missing = false
+                if motion {
+                    g.velocity = match w.body_of(target) {
+                        .Some(b) => v_add(b.velocity, v_cross(b.angular_velocity, v_sub(g.center, b.translation)))
+                        .None => ZERO
+                    }
+                }
+            }
+        }
+    } else if motion {
+        g.center = v_add(g.center, v_mul(g.velocity, dt))
+    }
+}
+
+@deterministic @inline
+pub fn Geom.hit(g: Geom, world_pt: [f32; 3], ball: bool) -> bool {
+    let delta = v_sub(world_pt, g.center)
+    if ball {
+        return v_dot(delta, delta) <= g.half[0u64] * g.half[0u64]
+    }
+    let x = rot(inv_quat(g.q), delta)
+    std.f32.abs(x[0u64]) <= g.half[0u64]
+        && std.f32.abs(x[1u64]) <= g.half[1u64]
+        && std.f32.abs(x[2u64]) <= g.half[2u64]
+}
+
+@derive(Eq, Show)
+pub struct Source {
+    pub id: u32
+    pub geo: Geom
+    pub drain: bool
+    pub rate: f32
+    pub heat: f32
+    pub concentration: f32
+    pub seed: u32
+    pub start: u32
+    pub end: u32
+    pub ramp: u32
+    pub pulse: u32
+    pub duty: f32
+    pub supply: u32
+    pub requested: f64
+    pub admitted: f64
+    pub removed: f64
+    pub overflow: f64
+    pub active: bool
+}
+
+pub fn Source.default() -> Source {
+    Source {
+        id: 0u32
+        geo: Geom.default()
+        drain: false
+        rate: 0.0f32
+        heat: 0.0f32
+        concentration: 0.0f32
+        seed: 0u32
+        start: 0u32
+        end: 0u32
+        ramp: 0u32
+        pulse: 0u32
+        duty: 0.0f32
+        supply: 0u32
+        requested: 0.0
+        admitted: 0.0
+        removed: 0.0
+        overflow: 0.0
+        active: false
+    }
+}
+
+pub fn Source.clone_val(s: Source) -> Source {
+    Source {
+        id: s.id
+        geo: s.geo.clone_val()
+        drain: s.drain
+        rate: s.rate
+        heat: s.heat
+        concentration: s.concentration
+        seed: s.seed
+        start: s.start
+        end: s.end
+        ramp: s.ramp
+        pulse: s.pulse
+        duty: s.duty
+        supply: s.supply
+        requested: s.requested
+        admitted: s.admitted
+        removed: s.removed
+        overflow: s.overflow
+        active: s.active
+    }
+}
+
+@derive(Eq, Show)
+pub struct Solid {
+    pub id: u32
+    pub geo: Geom
+}
+
+pub fn Solid.clone_val(s: Solid) -> Solid {
+    Solid { id: s.id, geo: s.geo.clone_val() }
+}
+
+@derive(Eq, Show)
+pub struct Sensor {
+    pub id: u32
+    pub geo: Geom
+    pub enter: f32
+    pub exit: f32
+    pub fraction: f32
+    pub active: bool
+    pub event: u32
+    pub stamp: u32
+    pub enters: u32
+    pub exits: u32
+}
+
+pub fn Sensor.default() -> Sensor {
+    Sensor {
+        id: 0u32
+        geo: Geom.default()
+        enter: 0.0f32
+        exit: 0.0f32
+        fraction: 0.0f32
+        active: false
+        event: 0u32
+        stamp: 0u32
+        enters: 0u32
+        exits: 0u32
+    }
+}
+
+pub fn Sensor.clone_val(s: Sensor) -> Sensor {
+    Sensor {
+        id: s.id
+        geo: s.geo.clone_val()
+        enter: s.enter
+        exit: s.exit
+        fraction: s.fraction
+        active: s.active
+        event: s.event
+        stamp: s.stamp
+        enters: s.enters
+        exits: s.exits
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub id: u32
+    pub kind: u32
+    pub oper: u32
+    pub priority: u32
+    pub start: u32
+    pub end: u32
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub axis: [f32; 3]
+    pub vector: [f32; 3]
+    pub k: f32
+    pub fall: f32
+}
+
+pub fn Field.default() -> Field {
+    Field {
+        id: 0u32, kind: 0u32, oper: 0u32, priority: 0u32, start: 0u32, end: 0u32,
+        center: ZERO, half: ZERO, axis: ZERO, vector: ZERO, k: 0.0f32, fall: 0.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Boundary {
+    pub face: u32
+    pub height: f32
+    pub velocity: [f32; 3]
+    pub stamp: u32
+    pub provider: u32
+    pub wind: [f32; 3]
+}
+
+pub fn Boundary.default() -> Boundary {
+    Boundary { face: 0u32, height: 0.0f32, velocity: ZERO, stamp: 0u32, provider: 0u32, wind: ZERO }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ledger {
+    pub initial: f64
+    pub reservoir: f64
+    pub requested: f64
+    pub admitted: f64
+    pub removed: f64
+    pub overflow: f64
+    pub escaped: f64
+    pub transfer_in: f64
+    pub transfer_out: f64
+    pub emitted: f64
+    pub returned: f64
+    pub contained: f64
+    pub displaced: f64
+    pub loss: f64
+}
+
+pub fn Ledger.default() -> Ledger {
+    Ledger {
+        initial: 0.0, reservoir: 0.0, requested: 0.0, admitted: 0.0,
+        removed: 0.0, overflow: 0.0, escaped: 0.0, transfer_in: 0.0,
+        transfer_out: 0.0, emitted: 0.0, returned: 0.0, contained: 0.0,
+        displaced: 0.0, loss: 0.0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Diagnostics {
+    pub active: u32
+    pub solids: u32
+    pub particles: u32
+    pub reseeded: u32
+    pub rejected: u32
+    pub clipped: u32
+    pub saturated: u32
+    pub residual: f32
+    pub divergence: f32
+    pub peak: f32
+    pub steps: u32
+    pub missing: u32
+}
+
+pub fn Diagnostics.default() -> Diagnostics {
+    Diagnostics {
+        active: 0u32, solids: 0u32, particles: 0u32, reseeded: 0u32,
+        rejected: 0u32, clipped: 0u32, saturated: 0u32,
+        residual: 0.0f32, divergence: 0.0f32, peak: 0.0f32,
+        steps: 0u32, missing: 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Domain {
+    pub id: u32
+    pub solver: u32
+    pub mode: u32
+    pub material: u32
+    pub shape: [u64; 3]
+    pub stride: [u64; 3]
+    pub cells: u64
+    pub count: u64
+    pub size: [f32; 3]
+    pub dx: [f32; 3]
+    pub center: [f32; 3]
+    pub q: [f32; 4]
+    pub frame: [f32; 3]
+    pub work: u32
+    pub iterations: u32
+    pub interval: u32
+    pub substeps: u32
+    pub max_steps: u32
+    pub limit: f32
+    pub seed: u32
+    pub open: u32
+    pub terrain: bool
+    pub slope: [f32; 3]
+    pub gravity: [f32; 3]
+    pub delay: u32
+    pub start: u32
+    pub time: u32
+    pub moved: u32
+    pub cache_tick: u32
+}
+
+pub fn Domain.default() -> Domain {
+    Domain {
+        id: 0u32, solver: 0u32, mode: 0u32, material: 0u32,
+        shape: [0u64, 0u64, 0u64], stride: [0u64, 0u64, 0u64],
+        cells: 0u64, count: 0u64,
+        size: ZERO, dx: ZERO, center: ZERO, q: IDENTITY_Q, frame: ZERO,
+        work: 0u32, iterations: 0u32, interval: 1u32, substeps: 1u32, max_steps: 1u32,
+        limit: 8.0f32, seed: 0u32, open: 0u32, terrain: false, slope: ZERO,
+        gravity: [0.0f32, -9.81f32, 0.0f32],
+        delay: 0u32, start: 0u32, time: 0u32, moved: 0u32, cache_tick: 0u32
+    }
+}
+
+@deterministic @inline
+pub fn Domain.local(a: Domain, p: [f32; 3]) -> [f32; 3] {
+    v_add(rot(inv_quat(a.q), v_sub(p, a.center)), v_mul(a.size, 0.5f32))
+}
+
+@deterministic @inline
+pub fn Domain.world(a: Domain, p: [f32; 3]) -> [f32; 3] {
+    v_add(a.center, rot(a.q, v_sub(p, v_mul(a.size, 0.5f32))))
+}
+
+@deterministic @inline
+pub fn Domain.base(a: Domain) -> f32 {
+    a.center[1u64] - 0.5f32 * a.size[1u64]
+}
+
+@deterministic
+pub fn Domain.ground_bed(a: Domain, t: TerrainView, p: [f32; 3]) -> Option<f32> {
+    if !t.has_ground() { return .None }
+    let wp = a.world(p)
+    let bed = t.height(wp[0u64], wp[2u64]) - a.base()
+    if t.under(a.center, 0.25f32 * a.size[1u64]) {
+        return .Some(0.0f32)
+    }
+    .Some(if t.hole(wp[0u64], wp[2u64]) { min_f32(bed, 0.0f32) } else { bed })
+}
+
+@deterministic @inline
+pub fn Domain.area(a: Domain) -> f32 { a.dx[0u64] * a.dx[2u64] }
+
+@deterministic @inline
+pub fn Domain.dv(a: Domain) -> f32 { a.area() * a.dx[1u64] }
+
+@deterministic @inline
+pub fn Domain.planar(a: Domain) -> bool { a.solver == SOLVER_GAS2D || a.solver == SOLVER_FLIP2D }
+
+@deterministic @inline
+pub fn Domain.index(a: Domain, p: [f32; 3]) -> u64 {
+    let n: u64 = 0u64
+    for k in 0u64..3u64 {
+        let max_i = sat_sub_u64(a.shape[k], 1u64)
+        let idx = if p[k] <= 0.0f32 {
+            0u64
+        } else {
+            min_u64((p[k] / a.dx[k]).to_u64(), max_i)
+        }
+        n = n + idx * a.stride[k]
+    }
+    n
+}
+
+@deterministic @inline
+pub fn Domain.coord(a: Domain, i: u64, k: u64) -> u64 {
+    (i / a.stride[k]) % a.shape[k]
+}
+
+@deterministic @inline
+pub fn Domain.point(a: Domain, i: u64) -> [f32; 3] {
+    [
+        (a.coord(i, 0u64).to_f32() + 0.5f32) * a.dx[0u64],
+        (a.coord(i, 1u64).to_f32() + 0.5f32) * a.dx[1u64],
+        (a.coord(i, 2u64).to_f32() + 0.5f32) * a.dx[2u64],
+    ]
+}
+
+@deterministic @inline
+pub fn Domain.inside(a: Domain, p: [f32; 3]) -> bool {
+    p[0u64] >= 0.0f32 && p[0u64] <= a.size[0u64]
+        && p[1u64] >= 0.0f32 && p[1u64] <= a.size[1u64]
+        && p[2u64] >= 0.0f32 && p[2u64] <= a.size[2u64]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transfer {
+    pub event: u32
+    pub source: u32
+    pub destination: u32
+    pub stamp: u32
+    pub tick: u32
+    pub debited: f32
+    pub credited: f32
+    pub spill: f32
+    pub duplicates: u32
+}
+
+pub fn Transfer.default() -> Transfer {
+    Transfer {
+        event: 0u32, source: 0u32, destination: 0u32, stamp: 0u32, tick: 0u32,
+        debited: 0.0f32, credited: 0.0f32, spill: 0.0f32, duplicates: 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReleaseTerms {
+    pub gate: u32
+    pub requested: f32
+    pub spill_allowed: bool
+}
+
+pub fn ReleaseTerms.default() -> ReleaseTerms {
+    ReleaseTerms { gate: 0u32, requested: 0.0f32, spill_allowed: false }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TransferRecord {
+    pub transfer: Transfer
+    pub terms: ReleaseTerms
+}
+
+/// One complete dynamically-sized fluid simulation region.
+pub struct FluidRegion {
+    pub domain: Domain
+    pub cells: Vec<Cell>
+    pub parcels: Vec<Parcel>
+    pub mat: MaterialProps
+    pub boundary: Boundary
+    pub ledger: Ledger
+    pub stats: Diagnostics
+    pub sources: Vec<Source>
+    pub colliders: Vec<Solid>
+    pub fields: Vec<Field>
+    pub sensors: Vec<Sensor>
+    pub thermal: Thermal
+    pub emission: Emission
+    pub detail: Detail
+    /// Strongest bed impact `[local_x, local_y, local_z, speed]` for GPU spray arcs.
+    pub impact: [f32; 4]
+    /// Held visual cache packet populated by `cacheFrame`.
+    pub cached_display: Option<GpuDisplaySlot>
+}
+
+pub fn FluidRegion.default() -> FluidRegion {
+    FluidRegion {
+        domain: Domain.default()
+        cells: Vec.new<Cell>()
+        parcels: Vec.new<Parcel>()
+        mat: MaterialProps.default()
+        boundary: Boundary.default()
+        ledger: Ledger.default()
+        stats: Diagnostics.default()
+        sources: Vec.new<Source>()
+        colliders: Vec.new<Solid>()
+        fields: Vec.new<Field>()
+        sensors: Vec.new<Sensor>()
+        thermal: Thermal.default()
+        emission: Emission.default()
+        detail: Detail.default()
+        impact: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        cached_display: .None
+    }
+}
+
+pub fn FluidRegion.clone_val(r: FluidRegion) -> FluidRegion {
+    let cs = Vec.with_capacity<Cell>(r.cells.len())
+    for i in 0u64..r.cells.len() { cs.push(r.cells[i]) }
+    let ps = Vec.with_capacity<Parcel>(r.parcels.len())
+    for i in 0u64..r.parcels.len() { ps.push(r.parcels[i]) }
+    let ss = Vec.with_capacity<Source>(r.sources.len())
+    for i in 0u64..r.sources.len() { ss.push(r.sources[i].clone_val()) }
+    let cols = Vec.with_capacity<Solid>(r.colliders.len())
+    for i in 0u64..r.colliders.len() { cols.push(r.colliders[i].clone_val()) }
+    let flds = Vec.with_capacity<Field>(r.fields.len())
+    for i in 0u64..r.fields.len() { flds.push(r.fields[i]) }
+    let sns = Vec.with_capacity<Sensor>(r.sensors.len())
+    for i in 0u64..r.sensors.len() { sns.push(r.sensors[i].clone_val()) }
+    FluidRegion {
+        domain: r.domain
+        cells: move cs
+        parcels: move ps
+        mat: r.mat
+        boundary: r.boundary
+        ledger: r.ledger
+        stats: r.stats
+        sources: move ss
+        colliders: move cols
+        fields: move flds
+        sensors: move sns
+        thermal: r.thermal
+        emission: r.emission
+        detail: r.detail.clone_val()
+        impact: r.impact
+        cached_display: match r.cached_display { .Some(cd) => .Some(cd.clone_val()), .None => .None }
+    }
+}
+
+/// Pure function evaluating ellipsoidal force/thermal/density fields (usable from SimPool closures).
+@deterministic
+pub fn eval_fields_isolated(
+    a: Domain,
+    fields: [Field],
+    local: [f32; 3],
+    velocity: [f32; 3],
+    t: u32,
+    id: u32,
+) -> ([f32; 3], f32, f32) {
+    if fields.len() == 0u64 {
+        return (ZERO, 0.0f32, 0.0f32)
+    }
+    let p = a.world(local)
+    let force = ZERO
+    let heat = 0.0f32
+    let density = 0.0f32
+    for idx in 0u64..fields.len() {
+        let b = fields[idx]
+        if (id != 0u32 && b.id != id) || !active_window(t, b.start, b.end) {
+            continue
+        }
+        let x = v_sub(p, b.center)
+        let z0 = x[0u64] / b.half[0u64]
+        let z1 = x[1u64] / b.half[1u64]
+        let z2 = x[2u64] / b.half[2u64]
+        let r2 = z0 * z0 + z1 * z1 + z2 * z2
+        if r2 >= 1.0f32 {
+            continue
+        }
+        let gain = (1.0f32 - r2) / (1.0f32 + b.fall * r2)
+        let k = b.k * gain
+        if b.kind == 7u32 {
+            heat = if b.oper == 2u32 { k } else { heat + k }
+            continue
+        }
+        if b.kind == 8u32 {
+            density = if b.oper == 2u32 { k } else { density + k }
+            continue
+        }
+        let effect = match b.kind {
+            1u32 => v_mul(v_sub(b.vector, rot(a.q, velocity)), k)
+            2u32 => v_mul(v_unit(x), k)
+            3u32 => {
+                let swirl = v_cross(b.axis, x)
+                v_mul(swirl, k / max_f32(v_len(swirl), 0.05f32))
+            }
+            4u32 => {
+                let h = a.seed ^ b.id ^ hash_u32(t / 6u32) ^ hash_u32(a.index(local).to_u32())
+                v_mul([rand_signed(h), rand_signed(h ^ 1441u32), rand_signed(h ^ 7483u32)], k)
+            }
+            5u32 => v_mul(b.vector, k)
+            6u32 => v_mul(rot(a.q, velocity), -k)
+            _ => v_mul(v_cross(b.axis, x), k)
+        }
+        force = if b.oper == 2u32 { effect } else { v_add(force, effect) }
+    }
+    (rot(inv_quat(a.q), force), heat, density)
+}
+
+@deterministic @inline
+pub fn FluidRegion.field(reg: FluidRegion, local: [f32; 3], velocity: [f32; 3], t: u32) -> ([f32; 3], f32, f32) {
+    eval_fields_isolated(reg.domain, reg.fields.view_of(), local, velocity, t, 0u32)
+}
+
+@deterministic @inline
+pub fn FluidRegion.isolated(reg: FluidRegion, local: [f32; 3], velocity: [f32; 3], t: u32, id: u32) -> ([f32; 3], f32, f32) {
+    eval_fields_isolated(reg.domain, reg.fields.view_of(), local, velocity, t, id)
+}
+
+@deterministic
+pub fn FluidRegion.prepare(mut reg: FluidRegion, mut w: Work, t: u32, dt: f32, world: Option<WorldAccess>) {
+    let n = reg.domain.cells
+    w.ensure_len(n)
+    reg.stats.solids = 0u32
+    reg.stats.missing = 0u32
+    reg.ledger.displaced = 0.0
+    let a = reg.domain
+    let eff_dt = if t == a.start { 0.0f32 } else { dt }
+    for i in 0u64..reg.colliders.len() {
+        reg.colliders[i].geo.update(true, eff_dt, world)
+        if reg.colliders[i].geo.missing {
+            reg.stats.missing = reg.stats.missing + 1u32
+        }
+    }
+    let displaced = 0.0f32
+    let inv_aq = inv_quat(a.q)
+    for i in 0u64..n {
+        reg.cells[i].solid = 0.0f32
+        w.wall[i] = ZERO
+        if reg.colliders.is_empty() {
+            continue
+        }
+        let p = a.world(a.point(i))
+        for j in 0u64..reg.colliders.len() {
+            let b = reg.colliders[j]
+            if b.geo.missing { continue }
+            if a.solver == SOLVER_SHALLOW {
+                p[1u64] = max_f32(min_f32(b.geo.center[1u64], a.base() + a.size[1u64]), a.base() + reg.cells[i].bed)
+            }
+            if !b.geo.hit(p, b.geo.shape == 2u32) {
+                continue
+            }
+            reg.cells[i].solid = (j + 1u64).to_f32()
+            reg.stats.solids = reg.stats.solids + 1u32
+            w.wall[i] = rot(inv_aq, b.geo.velocity)
+            if a.solver == SOLVER_SHALLOW {
+                displaced = displaced + reg.cells[i].d
+            }
+            reg.cells[i].d = 0.0f32
+            reg.cells[i].h = 0.0f32
+            reg.cells[i].v = w.wall[i]
+            break
+        }
+    }
+    if displaced > 0.0f32 {
+        reg.ledger.displaced = displaced.to_f64() * a.area().to_f64()
+        let open = sat_sub_u64(n, reg.stats.solids.to_u64())
+        if open > 0u64 {
+            let share = displaced / open.to_f32()
+            for i in 0u64..n {
+                if reg.cells[i].solid == 0.0f32 {
+                    reg.cells[i].d = reg.cells[i].d + share
+                }
+            }
+        } else {
+            reg.ledger.escaped = reg.ledger.escaped + reg.ledger.displaced
+        }
+    }
+}
+
+@deterministic
+pub fn FluidRegion.inject(mut reg: FluidRegion, t: u32, dt: f32, world: Option<WorldAccess>) {
+    let a = reg.domain
+    let inv_aq = inv_quat(a.q)
+    if a.solver >= SOLVER_FLIP2D {
+        for i in 0u64..a.count {
+            if reg.parcels[i].m <= 0.0f32 { continue }
+            reg.parcels[i].age = reg.parcels[i].age + a.interval.to_f32()
+            if a.delay > 0u32 && reg.parcels[i].age >= a.delay.to_f32() {
+                let pm = reg.parcels[i].m.to_f64()
+                reg.ledger.returned = reg.ledger.returned + pm
+                reg.ledger.reservoir = reg.ledger.reservoir + pm
+                reg.parcels[i].m = 0.0f32
+            }
+        }
+    }
+    let indices = Vec.with_capacity<u64>(min_u64(a.cells, 64u64))
+    for si in 0u64..reg.sources.len() {
+        reg.sources[si].geo.update(false, dt, world)
+        if reg.sources[si].geo.missing {
+            reg.stats.missing = reg.stats.missing + 1u32
+        }
+        reg.sources[si].active = false
+        let s_start = reg.sources[si].start
+        let s_end = reg.sources[si].end
+        let s_rate = reg.sources[si].rate
+        if !active_window(t, s_start, s_end) || s_rate == 0.0f32 || reg.sources[si].geo.missing {
+            continue
+        }
+        let age = sat_sub_u32(t, s_start)
+        let s_pulse = reg.sources[si].pulse
+        let s_duty = reg.sources[si].duty
+        if s_pulse != 0u32 && (age % s_pulse).to_f32() >= s_pulse.to_f32() * s_duty {
+            continue
+        }
+        let s_ramp = reg.sources[si].ramp
+        let ramp = if s_ramp == 0u32 {
+            1.0f32
+        } else {
+            sat((age + 1u32).to_f32() / s_ramp.to_f32())
+        }
+        let amount = s_rate * dt * ramp
+        reg.sources[si].active = true
+        reg.sources[si].requested = reg.sources[si].requested + amount.to_f64()
+        let geo_center = reg.sources[si].geo.center
+        let geo_q = reg.sources[si].geo.q
+        let geo_half = reg.sources[si].geo.half
+        let geo_shape = reg.sources[si].geo.shape
+        let geo_vel = reg.sources[si].geo.velocity
+        let s_drain = reg.sources[si].drain
+        let s_id = reg.sources[si].id
+        let s_seed = reg.sources[si].seed
+        let s_supply = reg.sources[si].supply
+        let s_heat = reg.sources[si].heat
+        let s_conc = reg.sources[si].concentration
+
+        let p = a.local(geo_center)
+        let velocity = rot(inv_aq, geo_vel)
+        let used = 0.0f32
+
+        if a.solver >= SOLVER_FLIP2D {
+            if s_drain {
+                for pi in 0u64..a.count {
+                    if reg.parcels[pi].m <= 0.0f32 || !reg.sources[si].geo.hit(a.world(reg.parcels[pi].x), false) {
+                        continue
+                    }
+                    let removed = min_f32(reg.parcels[pi].m, amount - used)
+                    used = used + removed
+                    reg.parcels[pi].m = reg.parcels[pi].m - removed
+                    if used >= amount { break }
+                }
+                if a.delay != 0u32 {
+                    let z = min_f32(amount - used, reg.ledger.reservoir.to_f32())
+                    reg.ledger.reservoir = max_f64(reg.ledger.reservoir - z.to_f64(), 0.0)
+                    used = used + z
+                }
+            } else {
+                let x = p
+                if geo_shape == 2u32 || geo_shape == 3u32 {
+                    let h = hash_u32(a.seed ^ s_id ^ s_seed ^ hash_u32(t))
+                    let off0 = geo_half[0u64] * rand_signed(h ^ 0u32)
+                    let off1 = if geo_shape == 3u32 { 0.0f32 } else { geo_half[1u64] * rand_signed(h ^ 17u32) }
+                    let off2 = geo_half[2u64] * rand_signed(h ^ 34u32)
+                    x = a.local(v_add(geo_center, rot(geo_q, [off0, off1, off2])))
+                }
+                if a.planar() {
+                    x[2u64] = 0.5f32 * a.size[2u64]
+                }
+                if a.inside(x) && reg.cells[a.index(x)].solid == 0.0f32 {
+                    let free_slot: i64 = -1i64
+                    for pi in 0u64..a.count {
+                        if reg.parcels[pi].m <= 0.0f32 {
+                            free_slot = pi.to_i64()
+                            break
+                        }
+                    }
+                    if free_slot >= 0i64 {
+                        used = if s_supply == 1u32 {
+                            min_f32(amount, reg.ledger.reservoir.to_f32())
+                        } else {
+                            amount
+                        }
+                        reg.parcels[free_slot.to_u64()] = Parcel {
+                            x
+                            m: used
+                            v: velocity
+                            age: 0.0f32
+                        }
+                        if s_supply == 1u32 {
+                            reg.ledger.reservoir = max_f64(reg.ledger.reservoir - used.to_f64(), 0.0)
+                        }
+                        reg.ledger.emitted = reg.ledger.emitted + used.to_f64()
+                    } else {
+                        reg.stats.rejected = reg.stats.rejected + 1u32
+                    }
+                }
+            }
+        } else {
+            let one = geo_shape == 1u32 || geo_shape == 4u32
+            let from = if one { a.index(p) } else { 0u64 }
+            let to = if one { from + (if a.inside(p) { 1u64 } else { 0u64 }) } else { a.cells }
+            indices.clear()
+            for i in from..to {
+                if reg.cells[i].solid != 0.0f32 { continue }
+                if !one {
+                    let q = a.world(a.point(i))
+                    if a.solver == SOLVER_SHALLOW || geo_shape == 3u32 {
+                        q[1u64] = geo_center[1u64]
+                    }
+                    if !reg.sources[si].geo.hit(q, false) {
+                        continue
+                    }
+                }
+                indices.push(i)
+            }
+            let unit_vol = if a.solver == SOLVER_SHALLOW { a.area() } else { a.dv() }
+            let denom = max_u64(indices.len(), 1u64).to_f32()
+            let share = amount / denom
+            for k in 0u64..indices.len() {
+                let j = indices[k]
+                let quantity = reg.cells[j].d * unit_vol
+                if s_drain {
+                    let take = min_f32(share, quantity)
+                    reg.cells[j].d = max_f32(reg.cells[j].d - take / unit_vol, 0.0f32)
+                    used = used + take
+                } else {
+                    let cap = if a.solver == SOLVER_SHALLOW { a.size[1u64] - reg.cells[j].bed } else { 1.0f32 }
+                    let fill = min_f32(share, max_f32(cap - reg.cells[j].d, 0.0f32) * unit_vol)
+                    let blend = if a.solver == SOLVER_SHALLOW {
+                        fill / max_f32(quantity + fill, 1.0e-9f32)
+                    } else {
+                        sat(share / unit_vol)
+                    }
+                    let change = if a.solver == SOLVER_SHALLOW { fill } else { fill * s_conc }
+                    reg.cells[j].d = min_f32(reg.cells[j].d + change / unit_vol, cap)
+                    reg.cells[j].v = v_add(reg.cells[j].v, v_mul(v_sub(velocity, reg.cells[j].v), blend))
+                    reg.cells[j].h = sat(reg.cells[j].h + share / unit_vol * s_heat)
+                    used = used + change
+                }
+            }
+        }
+        if s_drain {
+            reg.sources[si].removed = reg.sources[si].removed + used.to_f64()
+            reg.ledger.removed = reg.ledger.removed + used.to_f64()
+        } else {
+            let overflow = max_f32(amount - used, 0.0f32).to_f64()
+            reg.sources[si].admitted = reg.sources[si].admitted + used.to_f64()
+            reg.sources[si].overflow = reg.sources[si].overflow + overflow
+            reg.ledger.overflow = reg.ledger.overflow + overflow
+            reg.ledger.requested = reg.ledger.requested + amount.to_f64()
+            if s_supply == 0u32 {
+                reg.ledger.admitted = reg.ledger.admitted + used.to_f64()
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn FluidRegion.finish(mut reg: FluidRegion, t: u32, mut seq: u32, world: Option<WorldAccess>) {
+    let a = reg.domain
+    reg.stats.active = 0u32
+    reg.stats.particles = 0u32
+    reg.stats.peak = 0.0f32
+    let volume = reg.ledger.reservoir
+    for i in 0u64..a.cells {
+        let c = reg.cells[i]
+        if c.solid != 0.0f32 { continue }
+        if c.d > 1.0e-6f32 { reg.stats.active = reg.stats.active + 1u32 }
+        if a.solver == SOLVER_SHALLOW {
+            volume = volume + c.d.to_f64() * a.area().to_f64()
+        }
+        let v2 = v_dot(c.v, c.v)
+        if v2 > reg.stats.peak { reg.stats.peak = v2 }
+    }
+    reg.stats.peak = sqrt_f32(reg.stats.peak)
+    for i in 0u64..a.count {
+        let p = reg.parcels[i]
+        if p.m > 0.0f32 {
+            reg.stats.particles = reg.stats.particles + 1u32
+            volume = volume + p.m.to_f64()
+        }
+    }
+    reg.ledger.contained = volume
+    if a.solver >= SOLVER_SHALLOW {
+        reg.ledger.loss = reg.ledger.initial + reg.ledger.admitted + reg.ledger.transfer_in
+            - reg.ledger.removed
+            - reg.ledger.escaped
+            - reg.ledger.transfer_out
+            - volume
+    }
+    let pool_h = reg.ledger.reservoir.to_f32() / (a.size[0u64] * a.size[2u64])
+    for si in 0u64..reg.sensors.len() {
+        reg.sensors[si].geo.update(false, 0.0f32, world)
+        if reg.sensors[si].geo.missing {
+            reg.stats.missing = reg.stats.missing + 1u32
+            continue
+        }
+        let count: u32 = 0u32
+        let s_half = reg.sensors[si].geo.half
+        let s_center = reg.sensors[si].geo.center
+        let s_q = reg.sensors[si].geo.q
+        for j in 0u32..27u32 {
+            let ox = s_half[0u64] * (j % 3u32).to_f32() - s_half[0u64]
+            let oy = s_half[1u64] * ((j / 3u32) % 3u32).to_f32() - s_half[1u64]
+            let oz = s_half[2u64] * ((j / 9u32) % 3u32).to_f32() - s_half[2u64]
+            let wp = v_add(s_center, rot(s_q, [ox, oy, oz]))
+            let local = a.local(wp)
+            if !a.inside(local) { continue }
+            let c = reg.cells[a.index(local)]
+            if c.solid != 0.0f32 { continue }
+            let wet = if a.solver == SOLVER_SHALLOW {
+                c.d > 1.0e-6f32 && local[1u64] >= c.bed && local[1u64] <= c.bed + c.d
+            } else {
+                c.d > 0.0001f32 || local[1u64] <= pool_h
+            }
+            if wet { count = count + 1u32 }
+        }
+        reg.sensors[si].fraction = count.to_f32() / 27.0f32
+        let cur_active = reg.sensors[si].active
+        let frac = reg.sensors[si].fraction
+        if (!cur_active && frac >= reg.sensors[si].enter) || (cur_active && frac <= reg.sensors[si].exit) {
+            seq = sat_add_u32(seq, 1u32)
+            reg.sensors[si].event = seq
+            reg.sensors[si].stamp = t
+            reg.sensors[si].active = !cur_active
+            if reg.sensors[si].active {
+                reg.sensors[si].enters = reg.sensors[si].enters + 1u32
+            } else {
+                reg.sensors[si].exits = reg.sensors[si].exits + 1u32
+            }
+        }
+    }
+    reg.domain.time = t
+}
+
+@deterministic
+pub fn fit_gpu_shape(shape_in: [u64; 3]) -> [u64; 3] {
+    let shape = shape_in
+    while shape[0u64] * shape[1u64] * shape[2u64] > GPU_CELLS {
+        let best: u64 = 0u64
+        for k in 1u64..3u64 {
+            if shape[k] > shape[best] { best = k }
+        }
+        if shape[best] <= 1u64 { break }
+        shape[best] = max_u64(div_ceil_u64(shape[best], 2u64), 1u64)
+    }
+    shape
+}
+
+/// Pack this region into a dynamically sized coarse GPU `flow` slot packet.
+@deterministic
+pub fn FluidRegion.pack_gpu_slot(reg: FluidRegion, t: u32) -> GpuDisplaySlot {
+    if reg.cached_display is .Some(cached) {
+        return cached.clone_val()
+    }
+    let a = reg.domain
+    if a.id == 0u32 {
+        return GpuDisplaySlot.default()
+    }
+    let m = reg.mat
+    let gpu_shape = fit_gpu_shape(a.shape)
+    let gpu_cells = gpu_shape[0u64] * gpu_shape[1u64] * gpu_shape[2u64]
+    let gpu_parcels = min_u64(a.count, GPU_PARCELS)
+    let parcel_off = if gpu_cells <= LEGACY_GPU_CELLS && gpu_parcels <= LEGACY_GPU_PARCELS {
+        16u64 + 2u64 * LEGACY_GPU_CELLS
+    } else {
+        16u64 + 2u64 * gpu_cells
+    }
+    let total_rows = max_u64(parcel_off + 2u64 * gpu_parcels, GPU_FLOW_ROWS_PER_SLOT)
+    let rows = Vec.filled<[f32; 4]>(total_rows, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+
+    rows[0u64] = [a.id.to_f32(), a.solver.to_f32(), a.mode.to_f32(), t.to_f32()]
+    rows[1u64] = pack(a.center, a.material.to_f32())
+    rows[2u64] = pack(a.size, a.seed.to_f32())
+    rows[3u64] = [
+        gpu_shape[0u64].to_f32(),
+        gpu_shape[1u64].to_f32(),
+        gpu_shape[2u64].to_f32(),
+        gpu_parcels.to_f32(),
+    ]
+    rows[4u64] = a.q
+    rows[5u64] = pack(m.tint, m.extinction)
+    rows[6u64] = pack(m.absorption, m.emission)
+    rows[7u64] = [m.ior, m.roughness, m.scattering, m.viscosity]
+    rows[8u64] = [
+        reg.ledger.reservoir.to_f32() / max_f32(a.size[0u64] * a.size[2u64], 1.0e-6f32),
+        min_u32(reg.stats.particles, GPU_PARCELS.to_u32()).to_f32(),
+        a.delay.to_f32(),
+        a.time.to_f32(),
+    ]
+    rows[9u64] = pack(reg.boundary.wind, reg.boundary.stamp.to_f32())
+    let found_custom = for fi in 0u64..reg.fields.len() {
+        let f = reg.fields[fi]
+        if f.kind == 9u32 && active_window(a.time, f.start, f.end) {
+            rows[10u64] = pack(f.center, f.k)
+            rows[11u64] = pack(f.half, f.fall)
+            rows[12u64] = pack(f.axis, 1.0f32)
+            break true
+        }
+    } else { false }
+    if !found_custom {
+        rows[12u64] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    rows[13u64] = pack(a.frame, reg.stats.solids.to_f32())
+    rows[14u64] = reg.impact
+    rows[15u64] = [
+        if reg.detail.on() { 1.0f32 } else { 0.0f32 },
+        parcel_off.to_f32(),
+        gpu_cells.to_f32(),
+        gpu_parcels.to_f32(),
+    ]
+
+    if gpu_shape[0u64] == a.shape[0u64] && gpu_shape[1u64] == a.shape[1u64] && gpu_shape[2u64] == a.shape[2u64] {
+        let n_copy = min_u64(min_u64(gpu_cells, GPU_CELLS), reg.cells.len())
+        for i in 0u64..n_copy {
+            let c = reg.cells[i]
+            rows[16u64 + 2u64 * i] = pack(c.v, c.d)
+            rows[17u64 + 2u64 * i] = [c.h, c.p, c.bed, c.solid]
+        }
+    } else {
+        for gz in 0u64..gpu_shape[2u64] {
+            let z0 = gz * a.shape[2u64] / gpu_shape[2u64]
+            let z1 = max_u64((gz + 1u64) * a.shape[2u64] / gpu_shape[2u64], z0 + 1u64)
+            for gy in 0u64..gpu_shape[1u64] {
+                let y0 = gy * a.shape[1u64] / gpu_shape[1u64]
+                let y1 = max_u64((gy + 1u64) * a.shape[1u64] / gpu_shape[1u64], y0 + 1u64)
+                for gx in 0u64..gpu_shape[0u64] {
+                    let x0 = gx * a.shape[0u64] / gpu_shape[0u64]
+                    let x1 = max_u64((gx + 1u64) * a.shape[0u64] / gpu_shape[0u64], x0 + 1u64)
+                    let acc = Cell.default()
+                    let cnt = 0.0f32
+                    for z in z0..z1 {
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                let idx = x * a.stride[0u64] + y * a.stride[1u64] + z * a.stride[2u64]
+                                let c = reg.cells[idx]
+                                acc.v = v_add(acc.v, c.v)
+                                acc.d = acc.d + c.d
+                                acc.h = acc.h + c.h
+                                acc.p = acc.p + c.p
+                                acc.bed = acc.bed + c.bed
+                                acc.solid = acc.solid + (if c.solid != 0.0f32 { 1.0f32 } else { 0.0f32 })
+                                cnt = cnt + 1.0f32
+                            }
+                        }
+                    }
+                    let inv = 1.0f32 / max_f32(cnt, 1.0f32)
+                    let gi = gx + gpu_shape[0u64] * (gy + gpu_shape[1u64] * gz)
+                    rows[16u64 + 2u64 * gi] = pack(v_mul(acc.v, inv), acc.d * inv)
+                    rows[17u64 + 2u64 * gi] = [acc.h * inv, acc.p * inv, acc.bed * inv, acc.solid * inv]
+                }
+            }
+        }
+    }
+
+    if a.count <= GPU_PARCELS {
+        let n_p = min_u64(gpu_parcels, reg.parcels.len())
+        for i in 0u64..n_p {
+            let p = reg.parcels[i]
+            rows[parcel_off + 2u64 * i] = pack(p.x, p.m)
+            rows[parcel_off + 2u64 * i + 1u64] = pack(p.v, p.age)
+        }
+    } else {
+        let active = Vec.new<u64>()
+        let total_m = 0.0f32
+        for i in 0u64..a.count {
+            if reg.parcels[i].m > 0.0f32 {
+                active.push(i)
+                total_m = total_m + reg.parcels[i].m
+            }
+        }
+        if !active.is_empty() {
+            let take = min_u64(active.len(), GPU_PARCELS)
+            let kept_m = 0.0f32
+            let chosen = Vec.with_capacity<u64>(take)
+            for slot in 0u64..take {
+                let src_idx = active[slot * active.len() / take]
+                kept_m = kept_m + reg.parcels[src_idx].m
+                chosen.push(src_idx)
+            }
+            let mass_scale = if kept_m > 1.0e-12f32 { total_m / kept_m } else { 1.0f32 }
+            for i in 0u64..chosen.len() {
+                let p = reg.parcels[chosen[i]]
+                rows[parcel_off + 2u64 * i] = pack(p.x, p.m * mass_scale)
+                rows[parcel_off + 2u64 * i + 1u64] = pack(p.v, p.age)
+            }
+        }
+    }
+
+    GpuDisplaySlot { rows: move rows }
+}

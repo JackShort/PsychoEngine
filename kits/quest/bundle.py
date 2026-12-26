@@ -14,7 +14,7 @@ def manifest():
         license="Original engine example. Permission granted to use, modify and distribute with games.",
         description="Quests with ordered stages, counted objectives, prerequisites, failure, time limits and progress queries.",
         sdk=dict(libraries={"quest.rules":"quest.rules"},
-                 scripts={"quest.rules":(base/"rules.psy").read_text()},
+                 scripts={"quest.rules":(base/"rules.venom").read_text()},
                  events={"quest.started":event(quest=text),
                          "quest.progress":event(quest=text,objective=text,count=count,target=count),
                          "quest.stage":event(quest=text,stage=text,next=text),

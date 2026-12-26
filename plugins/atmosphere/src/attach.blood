@@ -1,0 +1,284 @@
+/// Optional attachment of a weather region, cloud volume, or surface receiver
+/// to a live scene actor pose.
+///
+/// 1:1 deterministic port of `plugins/atmosphere/src/attach.rs` (`f51dca77f`).
+/// Access is read-only. World offsets are metres and ignore actor scale.
+namespace pe_atmosphere
+
+@derive(Eq, Show)
+pub struct Link {
+    pub id: u32
+    pub target: Option<str>
+    pub offset: [f32; 3]
+    pub orient: bool
+    pub available: bool
+}
+
+pub fn Link.default() -> Link {
+    Link {
+        id: 0u32
+        target: .None
+        offset: [0.0f32, 0.0f32, 0.0f32]
+        orient: false
+        available: false
+    }
+}
+
+pub fn Link.clone_val(l: Link) -> Link {
+    let t: Option<str> = match l.target {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    Link { id: l.id, target: t, offset: l.offset, orient: l.orient, available: l.available }
+}
+
+/// Read-only actor world pose (translation + unit XYZW rotation) fed from physics/presentation.
+@derive(Copy, Eq, Show)
+pub struct ActorPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub enabled: bool
+}
+
+pub fn ActorPose.new(translation: [f32; 3], rotation: [f32; 4]) -> ActorPose {
+    ActorPose { translation, rotation, enabled: true }
+}
+
+/// Deterministic sorted map of live actor poses (`entity_id -> ActorPose`).
+pub struct PoseTable {
+    pub poses: pe_codec.SortedMap<ActorPose>
+}
+
+pub fn PoseTable.new() -> PoseTable {
+    PoseTable { poses: pe_codec.SortedMap.new<ActorPose>() }
+}
+
+pub fn PoseTable.set(mut t: PoseTable, id: str, pose: ActorPose) {
+    let _ = t.poses.insert(id.clone(), pose)
+}
+
+pub fn PoseTable.remove(mut t: PoseTable, id: str) {
+    let _ = t.poses.remove(id)
+}
+
+@deterministic
+pub fn resolve_entity_pose(target: str, poses: PoseTable) -> Option<([f32; 3], [f32; 4])> {
+    let .Some(p) = poses.poses.get_view(target) else { return .None }
+    if !p.enabled { return .None }
+    .Some((p.translation, p.rotation))
+}
+
+@deterministic
+pub fn AtmosphereState.link_index(s: AtmosphereState, g: u64, item_id: u32) -> Option<u64> {
+    if item_id == 0u32 || g >= 3u64 { return .None }
+    let list = s.links_for_view(g)
+    for i in 0u64..list.len() {
+        if list[i].id == item_id { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+pub fn AtmosphereState.detach(mut s: AtmosphereState, g: u64, item_id: u32) {
+    if s.link_index(g, item_id) is .Some(i) {
+        if g == 0u64 { s.links0[i] = Link.default() }
+        else if g == 1u64 { s.links1[i] = Link.default() }
+        else if g == 2u64 { s.links2[i] = Link.default() }
+    }
+}
+
+@deterministic
+pub fn AtmosphereState.controlled(s: AtmosphereState, g: u64, item_id: u32) -> u32 {
+    let .Some(i) = s.link_index(g, item_id) else { return 0u32 }
+    let list = s.links_for_view(g)
+    let rotate = list[i].orient
+    if g == REGION {
+        8192u32 | (if rotate { 65536u32 } else { 0u32 })
+    } else if g == CLOUD {
+        1u32 | 1024u32
+    } else {
+        1u32 | (if rotate { 4u32 } else { 0u32 })
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AttachFlags {
+    pub orient: bool
+    pub available: bool
+}
+
+pub fn AtmosphereState.attach_direct(
+    mut s: AtmosphereState,
+    g: u64,
+    item_id: u32,
+    target: Option<str>,
+    offset: [f32; 3],
+    flags: AttachFlags,
+) -> Ack {
+    let orient = flags.orient
+    let available = flags.available
+    if g >= 3u64 { return ack_err(2u32, "kind", 3u32) }
+    if s.find(g, item_id) is .None { return ack_err(3u32, "id", item_id) }
+    let target_id: str = match target {
+        .Some(ts) => {
+            if ts.is_empty() {
+                s.detach(g, item_id)
+                return ack_ok()
+            }
+            ts.clone()
+        }
+        .None => {
+            s.detach(g, item_id)
+            return ack_ok()
+        }
+    }
+    if !valid_vec3(offset, -100_000.0f32, 100_000.0f32) {
+        return ack_err(2u32, "offset", 100_000u32)
+    }
+    let link = Link {
+        id: item_id
+        target: .Some(target_id)
+        offset
+        orient
+        available
+    }
+    let slot_opt: Option<u64> = match s.link_index(g, item_id) {
+        .Some(idx) => .Some(idx)
+        .None => {
+            let list = s.links_for_view(g)
+            let free: Option<u64> = .None
+            for i in 0u64..list.len() {
+                if list[i].id == 0u32 {
+                    free = .Some(i)
+                    break
+                }
+            }
+            free
+        }
+    }
+    match slot_opt {
+        .Some(slot) => {
+            if g == 0u64 { s.links0[slot] = move link }
+            else if g == 1u64 { s.links1[slot] = move link }
+            else { s.links2[slot] = move link }
+        }
+        .None => {
+            let cur_len = s.links_for_view(g).len()
+            if cur_len < CAP {
+                if g == 0u64 { s.links0.push(move link) }
+                else if g == 1u64 { s.links1.push(move link) }
+                else { s.links2.push(move link) }
+            } else {
+                return ack_err(4u32, "id", CAP.to_u32())
+            }
+        }
+    }
+    let mask = s.controlled(g, item_id)
+    s.cancel(g, item_id, mask)
+    ack_ok()
+}
+
+pub fn AtmosphereState.attach_cmd(mut s: AtmosphereState, args: std.json.Value, poses: PoseTable) -> Ack {
+    let kind = arg_u32(args, "kind", 1u32)
+    if kind < 1u32 || kind > 3u32 { return ack_err(2u32, "kind", 3u32) }
+    let g = (kind - 1u32).to_u64()
+    let item_id = arg_u32(args, "id", 0u32)
+    if item_id == 0u32 || s.find(g, item_id) is .None {
+        return ack_err(3u32, "id", item_id)
+    }
+    let target_opt: Option<str> = match jget(args, "target") {
+        .Some(tv) => match tv.as_str() {
+            .Some(ts) => if ts.is_empty() { .None } else { .Some(ts) }
+            .None => .None
+        }
+        .None => .None
+    }
+    let .Some(target_id) = target_opt else {
+        s.detach(g, item_id)
+        return ack_ok()
+    }
+    if resolve_entity_pose(target_id, poses) is .None {
+        return ack_err(3u32, "target", 0u32)
+    }
+    let offset = arg_vec3(args, "offset", [0.0f32, 0.0f32, 0.0f32])
+    let orient = arg_bool(args, "orient", true)
+    s.attach_direct(g, item_id, .Some(target_id), offset, AttachFlags { orient, available: true })
+}
+
+pub fn AtmosphereState.attachment_query(s: AtmosphereState, args: std.json.Value) -> std.json.Value {
+    let raw_kind = arg_u32(args, "kind", 1u32)
+    let kind = if raw_kind < 1u32 { 1u32 } else if raw_kind > 3u32 { 3u32 } else { raw_kind }
+    let g = (kind - 1u32).to_u64()
+    let item_id = arg_u32(args, "id", 0u32)
+    let link = match s.link_index(g, item_id) {
+        .Some(i) => Link.clone_val(s.links_for_view(g)[i])
+        .None => Link.default()
+    }
+    let target_val = if link.available {
+        match link.target {
+            .Some(ts) => jstr(ts)
+            .None => jnull()
+        }
+    } else {
+        jnull()
+    }
+    let m = JObj.new()
+    m.put("tick", ju32(s.tick))
+    m.put("id", ju32(item_id))
+    m.put("kind", ju32(kind))
+    m.put("found", jbool(s.find(g, item_id) is .Some(_)))
+    m.put("attached", jbool(link.id != 0u32))
+    m.put("available", jbool(link.available))
+    m.put("target", move target_val)
+    m.put("offset", jvec3(link.offset))
+    m.put("orient", jbool(link.orient))
+    m.build()
+}
+
+@deterministic
+pub fn AtmosphereState.update_anchors(mut s: AtmosphereState, poses: PoseTable) {
+    for g in 0u64..3u64 {
+        let len = s.links_for_view(g).len()
+        for i in 0u64..len {
+            let link_id = s.links_for_view(g)[i].id
+            if link_id == 0u32 { continue }
+            let .Some(slot) = s.find(g, link_id) else { continue }
+            if s.calls < 4_294_967_295u32 { s.calls += 1u32 }
+            let link_copy = Link.clone_val(s.links_for_view(g)[i])
+            let .Some(target) = link_copy.target else {
+                s.set_link_available(g, i, false)
+                continue
+            }
+            let .Some((translation, rotation)) = resolve_entity_pose(target, poses) else {
+                s.set_link_available(g, i, false)
+                continue
+            }
+            let b = packet_at(s.p.view_of(), g, slot)
+            let pos = b + (if g == SURFACE { 0u64 } else { 1u64 })
+            let offset = if link_copy.orient { rotate_by(link_copy.offset, rotation) } else { link_copy.offset }
+            let world_xyz = v3_add(translation, offset)
+            if !valid_vec3(world_xyz, -100_000.0f32, 100_000.0f32) {
+                s.set_link_available(g, i, false)
+                continue
+            }
+            s.set_link_available(g, i, true)
+            let next = row(world_xyz, s.p[pos][3u64])
+            if s.p[pos][0u64] != next[0u64] || s.p[pos][1u64] != next[1u64]
+                || s.p[pos][2u64] != next[2u64] || s.p[pos][3u64] != next[3u64]
+            {
+                s.p[pos] = next
+                s.dirty = true
+            }
+            if g != CLOUD && link_copy.orient {
+                let rot = b + (if g == REGION { 3u64 } else { 2u64 })
+                let cur_rot = s.p[rot]
+                if cur_rot[0u64] != rotation[0u64] || cur_rot[1u64] != rotation[1u64]
+                    || cur_rot[2u64] != rotation[2u64] || cur_rot[3u64] != rotation[3u64]
+                {
+                    s.p[rot] = rotation
+                    s.dirty = true
+                }
+            }
+        }
+    }
+}

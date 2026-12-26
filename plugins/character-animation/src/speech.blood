@@ -1,0 +1,162 @@
+/// Explicit author-supplied phonetic coarticulation and procedural facial micro-motion.
+/// 1:1 port of `plugins/character-animation/src/speech.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_animation
+
+/// Jaw, rounding, spread, bilabial closure in normalized rig weights.
+pub const VISEME_SHAPES: [[f32; 4]; 9] = [
+    [0.0f32, 0.0f32, 0.0f32, 0.0f32],    // 0: rest
+    [0.95f32, 0.08f32, 0.12f32, 0.0f32], // 1: A
+    [0.41f32, 0.01f32, 0.89f32, 0.0f32], // 2: I/E
+    [0.63f32, 0.82f32, 0.0f32, 0.0f32],  // 3: O
+    [0.30f32, 0.98f32, 0.0f32, 0.0f32],  // 4: U/W
+    [0.01f32, 0.0f32, 0.0f32, 1.0f32],   // 5: P/B/M
+    [0.13f32, 0.01f32, 0.26f32, 0.48f32],// 6: F/V
+    [0.34f32, 0.04f32, 0.22f32, 0.06f32],// 7: T/D/L/N
+    [0.17f32, 0.26f32, 0.44f32, 0.12f32],// 8: S/Z/SH
+]
+
+/// Evaluate phonetic cues `[mid, width, phoneme, amount]` at `seconds`.
+/// Returns `(mouth_weights, active_cue_count, valid)`.
+@deterministic
+pub fn speech_articulate(seconds: f32, speech: [[f32; 4]; 8]) -> ([f32; 4], u32, bool) {
+    let out: [f32; 4] = ZERO_V4
+    let total: f32 = 0.0f32
+    let seal: f32 = 0.0f32
+    let count: u32 = 0u32
+    for c_idx in 0u64..8u64 {
+        let cue = speech[c_idx]
+        let mid = cue[0u64]
+        let width = cue[1u64]
+        let phoneme = cue[2u64]
+        let amount = cue[3u64]
+        if amount == 0.0f32 { continue }
+        if phoneme < 0.0f32 || !std.f32.is_finite(phoneme) {
+            return (ZERO_V4, 0u32, false)
+        }
+        let i = phoneme.to_u64()
+        if i >= 9u64
+            || i.to_f32() != phoneme
+            || amount < 0.0f32 || amount > 1.0f32 || !std.f32.is_finite(amount)
+            || width < 0.01f32 || width > 3.0f32 || !std.f32.is_finite(width)
+            || !std.f32.is_finite(mid)
+        {
+            return (ZERO_V4, 0u32, false)
+        }
+        let lead = if seconds >= mid {
+            1.0f32
+        } else if i >= 3u64 && i <= 5u64 {
+            1.38f32
+        } else {
+            1.13f32
+        }
+        let envelope = smooth(1.0f32 - std.f32.abs(seconds - mid) / (width * lead))
+        if envelope == 0.0f32 { continue }
+        count += 1u32
+        let strength = amount * envelope
+        if i == 5u64 {
+            seal = pe_math.f32_max(seal, strength)
+        }
+        let shape = VISEME_SHAPES[i]
+        for k in 0u64..4u64 {
+            out[k] = out[k] + shape[k] * strength
+        }
+        total = total + envelope
+    }
+    let denom = pe_math.f32_max(total, 1.0f32)
+    for k in 0u64..4u64 {
+        out[k] = out[k] / denom
+    }
+    out[3u64] = pe_math.f32_max(out[3u64], seal)
+    for k in 0u64..3u64 {
+        out[k] = out[k] * (1.0f32 - seal)
+    }
+    (out, count, true)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Face {
+    pub focus: [f32; 3]
+    pub mouth: [f32; 4]
+    pub expression: [f32; 4]
+    pub eyes: [f32; 4]
+}
+
+pub fn Face.default() -> Face {
+    Face {
+        focus: ZERO_V3
+        mouth: ZERO_V4
+        expression: ZERO_V4
+        eyes: ZERO_V4
+    }
+}
+
+pub fn Face.encode(f: Face, mut w: BinWriter) {
+    w.v3(f.focus)
+    w.v4(f.mouth)
+    w.v4(f.expression)
+    w.v4(f.eyes)
+}
+
+pub fn Face.decode(mut r: BinReader, data: [u8]) -> Face fails { AnimError } {
+    Face {
+        focus: r.v3(data)?
+        mouth: r.v4(data)?
+        expression: r.v4(data)?
+        eyes: r.v4(data)?
+    }
+}
+
+@deterministic
+@overflow(wrap)
+pub fn Face.drive(
+    mut f: Face,
+    tick: u32,
+    seed: u32,
+    gaze: [f32; 3],
+    mood: [f32; 4],
+    auto_blink: bool,
+    blink: f32,
+    mouth: [f32; 4],
+    initial: bool,
+) {
+    let look = normalized3(gaze, [0.0f32, 0.0f32, 1.0f32])
+    let next = lerp3(f.focus, look, if initial { 1.0f32 } else { 0.141f32 })
+    if !initial && len_sq3(add3(f.focus, look)) < 0.001f32 {
+        let axis: u64 = if std.f32.abs(f.focus[0u64]) < 0.8f32 { 0u64 } else { 2u64 }
+        next[axis] = next[axis] + 0.14f32
+    }
+    f.focus = normalized3(next, look)
+
+    let saccade = hash_u32(seed ^ (tick / 15u32))
+    let dx = ((saccade & 1023u32).to_f32() - 511.5f32) * 0.000046f32
+    let dy = (((saccade >> 10u32) & 1023u32).to_f32() - 511.5f32) * 0.000030f32
+    let eye_x = pe_math.f32_clamp(2.4f32 * look[0u64] - 1.65f32 * f.focus[0u64] + dx, -1.0f32, 1.0f32)
+    let eye_y = pe_math.f32_clamp(2.6f32 * look[1u64] - 1.79f32 * f.focus[1u64] + dy, -1.0f32, 1.0f32)
+
+    let warmth = mood[0u64]
+    let brow = mood[1u64]
+    let narrowing = mood[2u64]
+    let activation = mood[3u64]
+    let affect: [f32; 4] = [
+        saturate(warmth),
+        saturate(-warmth),
+        brow,
+        saturate(narrowing),
+    ]
+    f.expression = lerp4(f.expression, affect, if initial { 1.0f32 } else { 0.19f32 })
+
+    let period: u32 = 197u32
+    let onset = 24u32 + hash_u32(seed ^ ((tick / period) * 7919u32)) % 132u32
+    let time = (tick % period).to_f32() - onset.to_f32()
+    let base_lid = 0.28f32 * saturate(narrowing) + 0.12f32 * saturate(-activation)
+    let t0 = time
+    let c0 = if auto_blink { smooth(t0 / 3.0f32) * smooth((10.0f32 - t0) / 6.0f32) } else { 0.0f32 }
+    let lid0 = pe_math.f32_max(pe_math.f32_max(blink, c0), base_lid)
+    let t1 = time - 0.38f32
+    let c1 = if auto_blink { smooth(t1 / 3.0f32) * smooth((10.0f32 - t1) / 6.0f32) } else { 0.0f32 }
+    let lid1 = pe_math.f32_max(pe_math.f32_max(blink, c1), base_lid)
+    f.eyes = [lid0, lid1, eye_x, eye_y]
+
+    f.mouth = lerp4(f.mouth, mouth, if initial { 1.0f32 } else { 0.61f32 + 0.39f32 * mouth[3u64] })
+}

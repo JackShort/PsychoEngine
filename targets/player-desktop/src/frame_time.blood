@@ -1,0 +1,327 @@
+/// Desktop Frame-Time & All-30-Named-GPU-Pass Timing Record (`origin/main` `8cb8a1e02` parity).
+///
+/// Matches `crates/render/src/gpu_parts.rs` (10 core `PASS_NAMES` + 19 `OTHERS` + `sunCasters`
+/// = 30 distinct timed GPU passes + `unnamed` remainder summing to exact GPU `span`) and
+/// `crates/desktop/src/frame_time.rs` (10 CPU parts: `eventWait`, `events`, `update`, `acquire`,
+/// `encode`, `submit`, `present`, `after`, `script`, `skipped`, plus `unexplainedMs`, `longCount`,
+/// `long`, and aggregated `gpu.partsMs` / `gpu.unnamedMs`).
+namespace pe_player_desktop
+
+pub const GPU_PART_COUNT: u64 = 30u64
+pub const CPU_PART_COUNT: u64 = 10u64
+
+pub const GPU_PART_NAMES: [str; 30] = [
+    // 10 core PASS_NAMES (crates/render/src/timing.rs)
+    "culling",
+    "shadowNear",
+    "shadowFar",
+    "giUpdate",
+    "forward",
+    "pyramid",
+    "atmosphere",
+    "reconstruct",
+    "bloom",
+    "transfer",
+    // 19 OTHERS (crates/render/src/gpu_parts.rs)
+    "interface",
+    "screenPrograms",
+    "particles",
+    "fogLight",
+    "depthPrepass",
+    "lampShadows",
+    "occlusion",
+    "occlusionFilter",
+    "shadowDistant0",
+    "shadowDistant1",
+    "transparent",
+    "skin",
+    "tileRequests",
+    "shadowDetail",
+    "cloudShadow",
+    "cloudTrace",
+    "cloudResolve",
+    "geometryUnpack",
+    "reflectionRays",
+    // Final caster bucket
+    "sunCasters",
+]
+
+pub const CPU_PART_NAMES: [str; 10] = [
+    "eventWait",
+    "events",
+    "update",
+    "acquire",
+    "encode",
+    "submit",
+    "present",
+    "after",
+    "script",
+    "skipped",
+]
+
+pub const CPU_EVENT_WAIT: u64 = 0u64
+pub const CPU_EVENTS: u64     = 1u64
+pub const CPU_UPDATE: u64     = 2u64
+pub const CPU_ACQUIRE: u64    = 3u64
+pub const CPU_ENCODE: u64     = 4u64
+pub const CPU_SUBMIT: u64     = 5u64
+pub const CPU_PRESENT: u64    = 6u64
+pub const CPU_AFTER: u64      = 7u64
+pub const CPU_SCRIPT: u64     = 8u64
+pub const CPU_SKIPPED: u64    = 9u64
+
+/// Maps a hardware GPU timestamp query pair index to its canonical index in `GPU_PART_NAMES`
+/// (exact parity with `crates/render/src/gpu_parts.rs::part`). Pair 14 (frame-start mark) has `.None`.
+pub fn gpu_part_for_pair(pair: u64) -> Option<u64> {
+    if pair <= 10u64 {
+        // 0..=9 = core PASS_NAMES, 10 = interface
+        return .Some(pair)
+    }
+    if pair >= 11u64 && pair <= 13u64 {
+        // Screen program pairs map to "screenPrograms" (index 11)
+        return .Some(11u64)
+    }
+    if pair == 14u64 {
+        // Frame-start mark has no part of its own
+        return .None
+    }
+    if pair >= 15u64 && pair <= 17u64 {
+        // 15=particles (12), 16=fogLight (13), 17=depthPrepass (14)
+        return .Some(12u64 + (pair - 15u64))
+    }
+    if pair >= 18u64 && pair < 26u64 {
+        // Local lamp shadow update slots -> "lampShadows" (index 15)
+        return .Some(15u64)
+    }
+    if pair >= 26u64 && pair < 40u64 {
+        // Lighting pairs 0..=13 -> indices 16..=29 ("occlusion".."sunCasters")
+        return .Some(16u64 + (pair - 26u64))
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuPassSpan {
+    pub from_tick: u64
+    pub to_tick: u64
+    pub part: u64
+}
+
+pub struct GpuPartsRow {
+    pub frame: u32
+    pub span_ms: f32
+    pub unnamed_ms: f32
+    pub has_part: [bool; 30]
+    pub parts_ms: [f32; 30]
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Splits a GPU frame between `[start_tick, end_tick]` among all overlapping/non-overlapping timed
+/// passes so each overlapping pass is charged once from `max(from, done)` and
+/// `sum(parts_ms) + unnamed_ms == span_ms` (exact parity with `crates/render/src/gpu_parts.rs::split`).
+pub fn split_gpu_parts(
+    frame: u32,
+    start_tick: u64,
+    end_tick: u64,
+    passes_in: [GpuPassSpan],
+    ms_per_tick: f32,
+) -> GpuPartsRow {
+    let passes = Vec.with_capacity<GpuPassSpan>(passes_in.len())
+    for i in 0u64..passes_in.len() { passes.push(passes_in[i]) }
+    // Deterministic insertion sort by (from_tick, to_tick, part)
+    let n = passes.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = passes[i]
+        let j = i
+        while j > 0u64 {
+            let prev = passes[j - 1u64]
+            let before = if key.from_tick != prev.from_tick {
+                key.from_tick < prev.from_tick
+            } else if key.to_tick != prev.to_tick {
+                key.to_tick < prev.to_tick
+            } else {
+                key.part < prev.part
+            }
+            if !before { break }
+            passes[j] = prev
+            j -= 1u64
+        }
+        passes[j] = key
+        i += 1u64
+    }
+
+    let has_part: [bool; 30] = [false; 30]
+    let parts_ms: [f32; 30] = [0.0f32; 30]
+    let end_clamped = if end_tick > start_tick { end_tick } else { start_tick }
+    let done = start_tick
+    let unnamed_ticks: u64 = 0u64
+
+    for k in 0u64..n {
+        let p = passes[k]
+        if p.part >= GPU_PART_COUNT { continue }
+        let from_t = clamp_u64(p.from_tick, start_tick, end_clamped)
+        let to_t = if p.to_tick < end_tick { p.to_tick } else { end_tick }
+        unnamed_ticks += sat_sub_u64(from_t, done)
+        let eff_start = if from_t > done { from_t } else { done }
+        let dt_ticks = sat_sub_u64(to_t, eff_start)
+        has_part[p.part] = true
+        parts_ms[p.part] = parts_ms[p.part] + dt_ticks.to_f32() * ms_per_tick
+        if to_t > done { done = to_t }
+    }
+    unnamed_ticks += sat_sub_u64(end_tick, done)
+
+    GpuPartsRow {
+        frame
+        span_ms: sat_sub_u64(end_tick, start_tick).to_f32() * ms_per_tick
+        unnamed_ms: unnamed_ticks.to_f32() * ms_per_tick
+        has_part
+        parts_ms
+    }
+}
+
+pub fn GpuPartsRow.parts_sum_ms(r: GpuPartsRow) -> f32 {
+    let s: f32 = 0.0f32
+    for i in 0u64..GPU_PART_COUNT {
+        if r.has_part[i] { s = s + r.parts_ms[i] }
+    }
+    s
+}
+
+pub struct FrameRecord {
+    pub frame_id: u32
+    pub total_ms: f64
+    pub target_ms: f64
+    pub has_cpu: [bool; 10]
+    pub cpu_ms: [f64; 10]
+    pub has_gpu: bool
+    pub gpu_row: GpuPartsRow
+}
+
+pub struct FrameTimesTracker {
+    pub records: Vec<FrameRecord>
+}
+
+pub fn FrameTimesTracker.new() -> FrameTimesTracker {
+    FrameTimesTracker { records: Vec.with_capacity<FrameRecord>(64u64) }
+}
+
+pub fn FrameTimesTracker.record_frame(
+    mut ft: FrameTimesTracker,
+    frame_id: u32,
+    target_ms: f64,
+    update_ms: f64,
+    acquire_ms: f64,
+    encode_ms: f64,
+    submit_ms: f64,
+    present_ms: f64,
+    move gpu_row: GpuPartsRow,
+) {
+    let has_cpu: [bool; 10] = [false; 10]
+    let cpu_ms: [f64; 10] = [0.0f64; 10]
+    has_cpu[CPU_UPDATE] = true;  cpu_ms[CPU_UPDATE] = update_ms
+    has_cpu[CPU_ACQUIRE] = true; cpu_ms[CPU_ACQUIRE] = acquire_ms
+    has_cpu[CPU_ENCODE] = true;  cpu_ms[CPU_ENCODE] = encode_ms
+    has_cpu[CPU_SUBMIT] = true;  cpu_ms[CPU_SUBMIT] = submit_ms
+    has_cpu[CPU_PRESENT] = true; cpu_ms[CPU_PRESENT] = present_ms
+    let total_ms = update_ms + acquire_ms + encode_ms + submit_ms + present_ms
+    ft.records.push(FrameRecord {
+        frame_id
+        total_ms
+        target_ms
+        has_cpu
+        cpu_ms
+        has_gpu: true
+        gpu_row: move gpu_row
+    })
+}
+
+priv fn round3_str(v: f64) -> str {
+    let scaled = (v * 1000.0f64 + 0.5f64).to_i64()
+    let neg = scaled < 0i64
+    let mag = if neg { -scaled } else { scaled }
+    let whole = mag / 1000i64
+    let frac = mag % 1000i64
+    let f_str = if frac < 10i64 {
+        "00${frac}"
+    } else if frac < 100i64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    if neg { "-${whole}.${f_str}" } else { "${whole}.${f_str}" }
+}
+
+/// Emits the desktop frame-times JSON report matching `crates/desktop/src/frame_time.rs::report`
+/// with all active named GPU passes from `GPU_PART_NAMES` (`30` timed pass names) + `unnamedMs`.
+pub fn FrameTimesTracker.report_json(ft: FrameTimesTracker) -> str {
+    let n = ft.records.len()
+    let total_ms: f64 = 0.0f64
+    let total_unexplained: f64 = 0.0f64
+    let cpu_has: [bool; 10] = [false; 10]
+    let cpu_sum: [f64; 10] = [0.0f64; 10]
+    let gpu_frames: u64 = 0u64
+    let gpu_span: f64 = 0.0f64
+    let gpu_unnamed: f64 = 0.0f64
+    let gpu_has: [bool; 30] = [false; 30]
+    let gpu_sum: [f64; 30] = [0.0f64; 30]
+    let long_count: u64 = 0u64
+
+    for i in 0u64..n {
+        let r = ft.records[i]
+        total_ms += r.total_ms
+        if r.total_ms > r.target_ms * 1.5f64 { long_count += 1u64 }
+        let part_sum: f64 = 0.0f64
+        for p in 0u64..CPU_PART_COUNT {
+            if r.has_cpu[p] {
+                cpu_has[p] = true
+                cpu_sum[p] += r.cpu_ms[p]
+                part_sum += r.cpu_ms[p]
+            }
+        }
+        total_unexplained += r.total_ms - part_sum
+        if r.has_gpu {
+            gpu_frames += 1u64
+            gpu_span += r.gpu_row.span_ms.to_f64()
+            gpu_unnamed += r.gpu_row.unnamed_ms.to_f64()
+            for g in 0u64..GPU_PART_COUNT {
+                if r.gpu_row.has_part[g] {
+                    gpu_has[g] = true
+                    gpu_sum[g] += r.gpu_row.parts_ms[g].to_f64()
+                }
+            }
+        }
+    }
+
+    let jb = std.bytes.Bytes.with_capacity(1024u64)
+    jb.push_str("{\"frames\":${n},\"ms\":${round3_str(total_ms)},\"partsMs\":{")
+    for p in 0u64..CPU_PART_COUNT {
+        if p > 0u64 { jb.push_str(",") }
+        jb.push_str("\"${CPU_PART_NAMES[p]}\":")
+        if cpu_has[p] { jb.push_str(round3_str(cpu_sum[p])) } else { jb.push_str("null") }
+    }
+    jb.push_str("},\"unexplainedMs\":${round3_str(total_unexplained)},\"namedPassCapacity\":${GPU_PART_COUNT},\"gpu\":")
+    if gpu_frames == 0u64 {
+        jb.push_str("null")
+    } else {
+        jb.push_str("{\"frames\":${gpu_frames},\"spanMs\":${round3_str(gpu_span)},\"partsMs\":{")
+        let first = true
+        for g in 0u64..GPU_PART_COUNT {
+            if gpu_has[g] {
+                if !first { jb.push_str(",") }
+                first = false
+                jb.push_str("\"${GPU_PART_NAMES[g]}\":${round3_str(gpu_sum[g])}")
+            }
+        }
+        jb.push_str("},\"unnamedMs\":${round3_str(gpu_unnamed)}}")
+    }
+    jb.push_str(",\"longCount\":${long_count}}")
+    jb.into_str_lossy()
+}

@@ -1,0 +1,130 @@
+/// Fixed-step simulation state (`world.SimState`) and single-tick atomic commit barrier
+/// matching `crates/world/src/sim.rs` in 100% pure Venom (zero FFI).
+namespace world
+
+pub struct SimStep {
+    pub events: Vec<SimEvent>
+    pub receipts: Vec<Receipt>
+}
+
+pub fn SimStep.empty() -> SimStep {
+    SimStep { events: Vec.new<SimEvent>(), receipts: Vec.new<Receipt>() }
+}
+
+pub struct SimState {
+    pub tick: u32
+    pub limit: u32
+    pub seed: u32
+    pub player: u8
+    pub result: Option<MatchEnd>
+    pub play: Arcade
+    pub orders: u32
+}
+
+pub fn SimState.new(move play: Arcade, seed: u32, limit: u32, player: u8) -> SimState {
+    SimState {
+        tick: 0u32
+        limit: limit
+        seed: seed
+        player: player
+        result: .None
+        play: move play
+        orders: 0u32
+    }
+}
+
+pub fn SimState.clone_state(s: SimState) -> SimState {
+    let res: Option<MatchEnd> = match s.result {
+        .Some(me) => {
+            let act = Vec.with_capacity<u64>(me.active.len())
+            for i in 0u64..me.active.len() { act.push(me.active[i]) }
+            .Some(MatchEnd { winner: me.winner, reason: me.reason.clone(), tick: me.tick, active: move act })
+        }
+        .None => .None
+    }
+    SimState {
+        tick: s.tick
+        limit: s.limit
+        seed: s.seed
+        player: s.player
+        result: move res
+        play: s.play.clone_arcade()
+        orders: s.orders
+    }
+}
+
+/// Canonical JSON snapshot covering tick, seed, outcome, orders, state, SDK, and physics.
+pub fn SimState.snapshot_json(s: SimState) -> str {
+    let jb = JsonBuf.with_capacity(4096u64)
+    jb.push_raw("{\"tick\":")
+    jb.push_u64(s.tick.to_u64())
+    jb.push_raw(",\"limit\":")
+    jb.push_u64(s.limit.to_u64())
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(s.seed.to_u64())
+    jb.push_raw(",\"player\":")
+    jb.push_u64(s.player.to_u64())
+    jb.push_raw(",\"orders\":")
+    jb.push_u64(s.orders.to_u64())
+    jb.push_raw(",\"result\":")
+    match s.result {
+        .None => jb.push_raw("null")
+        .Some(me) => {
+            jb.push_raw("{\"winner\":")
+            match me.winner { .Some(w) => jb.push_u64(w.to_u64()), .None => jb.push_raw("null") }
+            jb.push_raw(",\"reason\":")
+            jb.push_str(me.reason)
+            jb.push_raw(",\"tick\":")
+            jb.push_u64(me.tick.to_u64())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw(",\"play\":")
+    s.play.append_snapshot_json(mut jb)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Full 64-hex-char BLAKE3 digest of `SimState`.
+pub fn SimState.digest(s: SimState) -> str {
+    let txt = s.snapshot_json()
+    let b: [u8] = txt
+    pe_codec.digest(b)
+}
+
+/// Leading 64-bit digest prefix of `SimState`.
+pub fn SimState.digest_u64(s: SimState) -> u64 {
+    digest_prefix_u64(s.digest())
+}
+
+/// Atomic single-tick simulation step: stages BOTH `Arcade` AND `module` so any `ScriptError`
+/// (e.g. `BudgetExceeded`, `PoolExhausted`) leaves live state and module 100% rolled back!
+pub fn SimState.step<M: GameplayModule>(
+    mut s: SimState,
+    commands: [Command],
+    mut module: M,
+    max_steps: u64,
+) -> Result<SimStep, str> {
+    if !(s.result is .None) {
+        return .Err("match_finished")
+    }
+    let next_tick = s.tick + 1u32
+    let staged_play = s.play.clone_arcade()
+    let staged_mod = module.clone_module()
+    let events = Vec.new<SimEvent>()
+    let receipts = Vec.new<Receipt>()
+    let finish = staged_play.step_tick(
+        mut staged_mod, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
+    )?
+    // Commit barrier: only after all pure-Venom hooks & physics succeeded without error.
+    s.play = move staged_play
+    module = move staged_mod
+    s.tick = next_tick
+    s.orders += commands.len().to_u32()
+    if finish is .Some(me) {
+        s.result = .Some(move me)
+    } else if s.tick >= s.limit {
+        s.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick: s.tick, active: [1u64] })
+    }
+    .Ok(SimStep { events: move events, receipts: move receipts })
+}

@@ -1,0 +1,369 @@
+/// Versioned daemon request/response envelope framing (`transport.rs`, `transport/protocol.rs`),
+/// connection slot limiting, Windows pipe/SDDL validation, HTTP/1.1 framing, and TLS/loopback
+/// socket helpers bridged to `pe.ffi.net-tls`.
+namespace engine
+
+pub const TRANSPORT_REQUEST_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+pub const TRANSPORT_RESPONSE_LIMIT: u64 = 128u64 * 1024u64 * 1024u64
+pub const TRANSPORT_MAX_CONNECTIONS: u64 = 128u64
+pub const WINDOWS_PIPE_PREFIX: str = "\\\\.\\pipe\\"
+
+/// Encodes a single daemon protocol JSON line (`payload + "\n"`) checking `TRANSPORT_REQUEST_LIMIT`.
+pub fn encode_framed_line(json_body: str) -> Result<Vec<u8>, EngineFault> {
+    let b: [u8] = json_body
+    if b.len() + 1u64 > TRANSPORT_REQUEST_LIMIT {
+        return .Err(EngineFault.new("oversized_request", "request exceeds 64 MiB"))
+    }
+    let out = Vec.with_capacity<u8>(b.len() + 1u64)
+    out.push_bytes(b)
+    out.push(10u8)
+    .Ok(move out)
+}
+
+/// Extracts the first newline-delimited JSON line from `buffer`, returning `(parsed_line, consumed_bytes)`.
+pub fn decode_framed_line(buffer: [u8]) -> Result<Option<(str, u64)>, EngineFault> {
+    if buffer.len() == 0u64 { return .Ok(.None) }
+    let limit = if buffer.len() < TRANSPORT_REQUEST_LIMIT + 1u64 { buffer.len() } else { TRANSPORT_REQUEST_LIMIT + 1u64 }
+    let nl_pos: Option<u64> = .None
+    for i in 0u64..limit {
+        if buffer[i] == 10u8 {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    match nl_pos {
+        .Some(pos) => {
+            if pos + 1u64 > TRANSPORT_REQUEST_LIMIT {
+                return .Err(EngineFault.new("oversized_request", "request exceeds 64 MiB"))
+            }
+            let line = std.text.from_utf8_lossy(buffer[0u64..pos])
+            .Ok(.Some((line, pos + 1u64)))
+        }
+        .None => {
+            if buffer.len() > TRANSPORT_REQUEST_LIMIT {
+                return .Err(EngineFault.new("oversized_request", "request exceeds 64 MiB"))
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+/// Handles one versioned daemon envelope (`{"api":1,"id":...,"actor":...,"schema":...,"op":...,"args":{...}}`)
+/// against `svc`, matching `transport.rs::handle` 1:1.
+pub fn handle_daemon_envelope(mut svc: EngineService, raw_json: str) -> str {
+    let req = match parse_json_obj(raw_json) {
+        .Ok(v) => move v
+        .Err(_) => return "{\"error\":\"invalid envelope\"}"
+    }
+    let schema = registry_schema_digest()
+    let id_json = match j_field_json(req, "id") { .Some(s) => s, .None => "null" }
+
+    let api = match j_opt_u64(req, "api", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }
+    let op_opt = j_opt_str(req, "op")
+    let op_name = match op_opt { .Some(o) => o, .None => "" }
+
+    let result: Result<str, EngineFault> = if api != ENGINE_API.to_u64() {
+        .Err(EngineFault.new("invalid_request", "incompatible API version"))
+    } else if id_json == "null" {
+        .Err(EngineFault.new("invalid_request", "missing correlation ID"))
+    } else if j_opt_str(req, "actor") != .Some(svc.actor.clone()) {
+        .Err(EngineFault.new("invalid_request", "local service actor mismatch"))
+    } else {
+        let schema_ok = match j_opt_str(req, "schema") {
+            .Some(s) => s == schema
+            .None => true
+        }
+        if !schema_ok {
+            .Err(EngineFault.with_detail("schema_changed", "Refresh describe and sdk.types", "{\"schema\":\"${schema}\"}"))
+        } else if op_name.len() == 0u64 {
+            .Err(EngineFault.new("invalid_request", "missing op"))
+        } else {
+            let args_json = match j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+            svc.call(op_name, args_json)
+        }
+    }
+
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"api\":")
+    jb.push_u64(ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":")
+    jb.push_raw(id_json)
+    jb.push_raw(",\"actor\":")
+    jb.push_str(svc.actor)
+    jb.push_raw(",\"schema\":")
+    jb.push_str(schema)
+    match result {
+        .Ok(res_json) => {
+            jb.push_raw(",\"result\":")
+            jb.push_raw(res_json)
+        }
+        .Err(fault) => {
+            jb.push_raw(",\"error\":")
+            jb.push_raw(fault.to_envelope_json(op_name))
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Bounded concurrent connection counter (`transport/protocol.rs::Slots`).
+pub struct ConnectionSlots {
+    pub active: u64
+    pub max: u64
+}
+
+pub fn ConnectionSlots.new(max: u64) -> ConnectionSlots {
+    ConnectionSlots { active: 0u64, max }
+}
+
+pub fn ConnectionSlots.try_acquire(mut s: ConnectionSlots) -> bool {
+    if s.active >= s.max { return false }
+    s.active += 1u64
+    true
+}
+
+pub fn ConnectionSlots.release(mut s: ConnectionSlots) {
+    if s.active > 0u64 { s.active -= 1u64 }
+}
+
+/// Validates a local Windows named pipe address `\\.\pipe\NAME` (`transport/protocol.rs::pipe_name`).
+pub fn validate_windows_pipe_name(address: str) -> Result<str, EngineFault> {
+    let lower = ascii_lower(address)
+    if !lower.starts_with(WINDOWS_PIPE_PREFIX) {
+        return .Err(EngineFault.new("invalid_pipe", "pipe address must start with \\\\.\\pipe\\"))
+    }
+    if address.len() > 256u64 {
+        return .Err(EngineFault.new("invalid_pipe", "pipe address exceeds 256 characters"))
+    }
+    let ab: [u8] = address
+    let name = std.text.from_utf8_lossy(ab[WINDOWS_PIPE_PREFIX.len()..ab.len()])
+    if name.len() == 0u64 || name.contains("/") || name.contains("\\") || has_control_char(name) {
+        return .Err(EngineFault.new("invalid_pipe", "invalid Windows pipe name"))
+    }
+    .Ok(address.clone())
+}
+
+/// Generates an owner-only Windows SDDL security descriptor (`transport/protocol.rs::pipe_sddl`).
+pub fn build_pipe_sddl(sid: str) -> Result<str, EngineFault> {
+    if !sid.starts_with("S-1-") || sid.len() > 184u64 {
+        return .Err(EngineFault.new("invalid_sid", "unexpected account identifier"))
+    }
+    let b: [u8] = sid
+    for i in 4u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || c == 45u8
+        if !ok { return .Err(EngineFault.new("invalid_sid", "unexpected account identifier")) }
+    }
+    .Ok("O:${sid}D:P(A;;GA;;;${sid})")
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Deterministic HTTP/1.1 Dispatch Framing + `pe.ffi.net-tls` Bridge
+// ---------------------------------------------------------------------------
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+pub struct HttpResponse {
+    pub status: u32
+    pub reason: str
+    pub content_type: str
+    pub body: str
+}
+
+pub fn parse_http_request(raw: str) -> Result<HttpRequest, EngineFault> {
+    let (head, body) = match split_once_str(raw, "\r\n\r\n") {
+        .Some((h, b)) => (h, b)
+        .None => match split_once_str(raw, "\n\n") {
+            .Some((h, b)) => (h, b)
+            .None => (raw.clone(), "")
+        }
+    }
+    let first_line = match split_once_byte(head, 10u8) {
+        .Some((l, _)) => l.trim()
+        .None => head.trim()
+    }
+    let .Some((method, rest)) = split_once_byte(first_line, 32u8) else {
+        return .Err(EngineFault.new("bad_http", "malformed HTTP request line"))
+    }
+    let path = match split_once_byte(rest, 32u8) {
+        .Some((p, _)) => p
+        .None => rest
+    }
+    .Ok(HttpRequest { method, path, body })
+}
+
+priv fn split_once_str(haystack: str, needle: str) -> Option<(str, str)> {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hlen = hb.len()
+    let nlen = nb.len()
+    if nlen == 0u64 || nlen > hlen { return .None }
+    for i in 0u64..(hlen - nlen + 1u64) {
+        let matched = true
+        for j in 0u64..nlen {
+            if hb[i + j] != nb[j] { matched = false; break }
+        }
+        if matched {
+            return .Some((
+                std.text.from_utf8_lossy(hb[0u64..i]),
+                std.text.from_utf8_lossy(hb[(i + nlen)..hlen]),
+            ))
+        }
+    }
+    .None
+}
+
+pub fn encode_http_response(res: HttpResponse) -> str {
+    "HTTP/1.1 ${res.status} ${res.reason}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\nConnection: close\r\n\r\n${res.body}"
+}
+
+pub const DAEMON_SHUTDOWN_OP: str = "daemon.shutdown"
+pub const DAEMON_STATUS_OP: str = "daemon.status"
+pub const DAEMON_CLI_OP: str = "daemon.cli"
+
+/// Binary-safe HTTP/1.1 response supporting `.wasm`, `.png`, `.mp4`, `.js`, and JSON payloads.
+pub struct HttpBinaryResponse {
+    pub status: u32
+    pub reason: str
+    pub content_type: str
+    pub extra_headers: str
+    pub body: Vec<u8>
+}
+
+pub fn encode_http_binary_response(res: HttpBinaryResponse, head_only: bool) -> std.bytes.Bytes {
+    let header = "HTTP/1.1 ${res.status} ${res.reason}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\n${res.extra_headers}Connection: close\r\n\r\n"
+    let total = header.len() + if head_only { 0u64 } else { res.body.len() }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str(header)
+    if !head_only {
+        out.push_bytes(res.body.view_of())
+    }
+    out
+}
+
+pub fn http_text_response(status: u32, reason: str, content_type: str, body_str: str) -> HttpBinaryResponse {
+    let b: [u8] = body_str
+    let v = Vec.with_capacity<u8>(b.len())
+    v.push_bytes(b)
+    HttpBinaryResponse {
+        status
+        reason: reason.clone()
+        content_type: content_type.clone()
+        extra_headers: ""
+        body: move v
+    }
+}
+
+/// Returns the canonical HTTP MIME type for a static preview asset path.
+pub fn mime_type_for_path(path: str) -> str {
+    let lower = ascii_lower(path)
+    if lower.ends_with(".wasm") { return "application/wasm" }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".mp4") { return "video/mp4" }
+    if lower.ends_with(".wav") { return "audio/wav" }
+    if lower.ends_with(".wgsl") || lower.ends_with(".txt") || lower.ends_with(".md") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+/// Strips optional `?query` and `#fragment` suffixes from an HTTP request target path.
+pub fn strip_http_query(path: str) -> str {
+    let p = match split_once_byte(path, 63u8) { .Some((left, _)) => left, .None => path.clone() }
+    match split_once_byte(p, 35u8) { .Some((left, _)) => left, .None => p }
+}
+
+/// Parses an HTTP/1.1 buffer to check whether the full headers + `Content-Length` body have arrived.
+/// Returns `Ok(.None)` when more bytes are needed, or `Ok(.Some(HttpRequest))` once complete.
+pub fn try_parse_complete_http_request(buf: [u8]) -> Result<Option<HttpRequest>, EngineFault> {
+    if buf.len() == 0u64 { return .Ok(.None) }
+    // Locate `\r\n\r\n` or `\n\n` header terminator
+    let sep_pos: Option<(u64, u64)> = .None
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n && buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            sep_pos = .Some((i, 4u64))
+            break
+        }
+        if i + 1u64 < n && buf[i] == 10u8 && buf[i + 1u64] == 10u8 {
+            sep_pos = .Some((i, 2u64))
+            break
+        }
+        i += 1u64
+    }
+    let .Some((hdr_end, sep_len)) = sep_pos else {
+        if n > 65536u64 {
+            return .Err(EngineFault.new("bad_http", "HTTP headers exceed 64 KiB"))
+        }
+        return .Ok(.None)
+    }
+    let head = std.text.from_utf8_lossy(buf[0u64..hdr_end])
+    let lines = head.split("\n")
+    if lines.len() == 0u64 {
+        return .Err(EngineFault.new("bad_http", "empty HTTP request"))
+    }
+    let req_line = lines[0u64].trim()
+    let .Some((method, rest)) = split_once_byte(req_line, 32u8) else {
+        return .Err(EngineFault.new("bad_http", "malformed HTTP request line"))
+    }
+    let path = match split_once_byte(rest, 32u8) { .Some((p, _)) => p, .None => rest }
+    let content_len: u64 = 0u64
+    for li in 1u64..lines.len() {
+        let ln = lines[li].trim()
+        if split_once_byte(ln, 58u8) is .Some((k, v)) {
+            if ascii_lower(k.trim()) == "content-length" {
+                content_len = std.num.parse_u64(v.trim()) catch {
+                    std.Malformed => return .Err(EngineFault.new("bad_http", "invalid Content-Length"))
+                    std.Overflow => return .Err(EngineFault.new("bad_http", "oversized Content-Length"))
+                }
+            }
+        }
+    }
+    if content_len > TRANSPORT_REQUEST_LIMIT {
+        return .Err(EngineFault.new("oversized_request", "HTTP body exceeds 64 MiB"))
+    }
+    let body_start = hdr_end + sep_len
+    if n < body_start + content_len {
+        return .Ok(.None)
+    }
+    let body = if content_len > 0u64 {
+        std.text.from_utf8_lossy(buf[body_start..(body_start + content_len)])
+    } else {
+        ""
+    }
+    .Ok(.Some(HttpRequest { method, path, body }))
+}
+
+/// Encodes a versioned daemon request envelope (`{"api":1,"id":...,"actor":...,"op":...,"args":...}`).
+pub fn encode_daemon_request_envelope(id: str, actor: str, op: str, args_json: str) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"api\":")
+    jb.push_u64(ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":")
+    jb.push_str(id)
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"op\":")
+    jb.push_str(op)
+    jb.push_raw(",\"args\":")
+    jb.push_raw(if args_json.len() > 0u64 { args_json } else { "{}" })
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Creates a loopback TLS server config + IPv4 endpoint via isolated `pe.ffi.net-tls`!
+pub fn local_tls_daemon_endpoint(port: u16, require_mtls: bool) -> (pe.ffi.net_tls.PeNetAddr, pe.ffi.net_tls.PeNetTlsConfig) {
+    (
+        pe.ffi.net_tls.loopback_v4(port),
+        pe.ffi.net_tls.tls_server_config(require_mtls, pe.ffi.net_tls.TLS_VER_1_3),
+    )
+}

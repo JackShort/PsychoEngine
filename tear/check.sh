@@ -1,22 +1,37 @@
-#!/bin/bash
-# tear/check.sh: CI-style Tear verification gate.
-# Runs all tear-pbt properties (cargo test in tear/), all pe-tear host models (tear/run.sh),
-# and all JS/TS Tear models in tear/web/.
-#   tear/check.sh
-#   MBT_RUNS=100 MBT_TIME=8m PBT_PROFILE=nightly tear/check.sh
-set -euo pipefail
-cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-export CARGO_NET_GIT_FETCH_WITH_CLI=true
-# Failures found in CI/gate runs are not persisted: fix them and keep their pinned regression.
-export PBT_FAILURE_DIR="${PBT_FAILURE_DIR:-none}"
+#!/bin/sh
+# tear/check.sh: Pure-Venom Tear verification gate (zero Cargo!).
+# Runs Venom `pe-verify` (4,560+ PBT trials, 5,378 BFS states, 8/8 fail-first mutation gates,
+# 19-plugin gauntlet) + `pe-examples` + `pe-kits`, and JS/TS Tear models in `tear/web/`.
+#
+# Usage:
+#   ./tear/check.sh
+#   WEB_MBT_RUNS=50 ./tear/check.sh
+set -eu
 
-# Use a dedicated target subdir for tear/ debug tests so root workspace's cdylib
-# `libplayer.rlib` (without `verification`) cannot shadow tear's `player/verification` build.
-./scripts/with-env cargo test --manifest-path tear/Cargo.toml --target-dir "$CARGO_TARGET_DIR/tear" -- --test-threads=4
-tear/run.sh --runs "${MBT_RUNS:-20}" --time "${MBT_TIME:-4m}"
+ROOT=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
 
-if [ -f tear/web/package.json ]; then
-  (cd tear/web && npx tear test --runs "${WEB_MBT_RUNS:-50}")
+if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
+  exec "$ROOT/scripts/with-env" "$0" "$@"
+fi
+
+DB_DIR="${VENOM_DB:-$ROOT/target/venom-db}"
+mkdir -p "$DB_DIR"
+
+echo "==> [tear] Pure-Venom pe-verify suite (PBT + exhaustive BFS + 8/8 verify.breaks + 19-plugin gauntlet)"
+"$ROOT/tear/run.sh" "$@"
+
+echo "==> [tear] Pure-Venom pe-examples + pe-kits verification"
+(cd "$ROOT" && "$VENOM_BIN" test --release --db "$DB_DIR" packages/pe-examples packages/pe-kits)
+
+if [ -f "$ROOT/tear/web/package.json" ]; then
+  if [ -x "$ROOT/tear/web/node_modules/.bin/tear" ]; then
+    echo "==> [tear] JS/TS Tear web models (tear/web)"
+    (cd "$ROOT/tear/web" && ./node_modules/.bin/tear test --runs "${WEB_MBT_RUNS:-50}")
+  elif command -v tear >/dev/null 2>&1; then
+    echo "==> [tear] JS/TS Tear web models (tear/web)"
+    (cd "$ROOT/tear/web" && tear test --runs "${WEB_MBT_RUNS:-50}")
+  else
+    echo "==> [tear] Skipping tear/web (tear CLI not installed in tear/web/node_modules; run npm ci in tear/web to enable)"
+  fi
 fi

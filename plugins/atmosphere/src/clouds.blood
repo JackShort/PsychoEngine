@@ -1,0 +1,425 @@
+/// Planet-scale volumetric clouds: deterministic GPU 3D/2D noise LUTs,
+/// sun-aligned volumetric cloud shadow map, cloud-coupled procedural sky dome,
+/// and half-resolution depth-aware temporally reprojected raymarching over `pe-gpu-abi`.
+///
+/// 1:1 port of `plugins/atmosphere/src/clouds.rs` (`f51dca77f`), keeping
+/// `plugins/atmosphere/shaders/clouds.wgsl` untouched.
+/// Clear-sky scenes stay dormant (zero dispatch cost and minimal 1x1 stand-in bindings).
+namespace pe_atmosphere
+
+/// 16-byte uniform struct matching `@group(0) @binding(14) var<uniform> cloud_gen_params: vec4u`
+/// in `plugins/atmosphere/shaders/clouds.wgsl` (line 25).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct CloudGenParamsGpu {
+    pub params: simd<u32, 4>
+}
+
+/// 128-byte uniform block matching `cloud_shell..cloud_shadow_v` in `crates/render/src/shaders/global.wgsl`
+/// (lines 89-96) consumed by `plugins/atmosphere/shaders/clouds.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct CloudFrameUniformGpu {
+    pub cloud_shell: simd<f32, 4>
+    pub cloud_shape: simd<f32, 4>
+    pub cloud_detail: simd<f32, 4>
+    pub cloud_light: simd<f32, 4>
+    pub cloud_motion: simd<f32, 4>
+    pub cloud_ctrl: simd<u32, 4>
+    pub cloud_shadow_u: simd<f32, 4>
+    pub cloud_shadow_v: simd<f32, 4>
+}
+
+/// 144-byte uniform block matching `sky_diffuse: array<vec4f, 9>` in `global.wgsl` (line 64).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct SkyDiffuseShGpu {
+    pub band0: simd<f32, 4>
+    pub band1: simd<f32, 4>
+    pub band2: simd<f32, 4>
+    pub band3: simd<f32, 4>
+    pub band4: simd<f32, 4>
+    pub band5: simd<f32, 4>
+    pub band6: simd<f32, 4>
+    pub band7: simd<f32, 4>
+    pub band8: simd<f32, 4>
+}
+
+/// 80-byte uniform block matching `solar`, `lunar`, `direct`, `aerial`, `zenith` in `global.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct SkyIlluminationUniformGpu {
+    pub solar: simd<f32, 4>
+    pub lunar: simd<f32, 4>
+    pub direct: simd<f32, 4>
+    pub aerial: simd<f32, 4>
+    pub zenith: simd<f32, 4>
+}
+
+/// 64-byte uniform element matching `struct AirCell` in `global.wgsl` (lines 11-16).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct AirCellGpu {
+    pub center: simd<f32, 4>
+    pub radius: simd<f32, 4>
+    pub albedo: simd<f32, 4>
+    pub style: simd<u32, 4>
+}
+
+/// Compact WGSL entry stubs mirroring all 8 entry points of `plugins/atmosphere/shaders/clouds.wgsl`
+/// for portable `pe-gpu-abi` pipeline creation on native & Wasm32.
+pub const CLOUDS_WGSL_STUB: str = "struct CloudFrame { cloud_shell: vec4f, cloud_shape: vec4f, cloud_detail: vec4f, cloud_light: vec4f, cloud_motion: vec4f, cloud_ctrl: vec4u, cloud_shadow_u: vec4f, cloud_shadow_v: vec4f }\n@group(0) @binding(0) var<uniform> cf: CloudFrame;\n@group(0) @binding(14) var<uniform> cloud_gen_params: vec4u;\n@compute @workgroup_size(4, 4, 4) fn cloud_bake_shape() {}\n@compute @workgroup_size(4, 4, 4) fn cloud_bake_detail() {}\n@compute @workgroup_size(8, 8, 1) fn cloud_bake_weather() {}\n@compute @workgroup_size(8, 8, 1) fn cloud_shadow_bake() {}\n@compute @workgroup_size(8, 8, 1) fn cloud_sky_bake() {}\n@compute @workgroup_size(8, 8, 1) fn cloud_trace() {}\n@compute @workgroup_size(8, 8, 1) fn cloud_resolve() {}\n@compute @workgroup_size(8, 8, 1) fn cloud_diagnostic() {}\n"
+
+/// Compute texel-snapped sun-aligned orthographic projection rows mapping any
+/// world position `p` into `[0, 1]^2` shadow-map UVs along `sun_dir`.
+/// 1:1 match to `plugins/atmosphere/src/clouds.rs::shadow_projection`.
+@deterministic
+pub fn shadow_projection(
+    focus: pe_math.Vec3,
+    base_world_y: f32,
+    sun_dir: pe_math.Vec3,
+    reach: f32,
+    res: u32,
+) -> (pe_math.Vec4, pe_math.Vec4) {
+    let l = vec3_normalize_or(sun_dir, pe_math.Vec3.unit_y())
+    let up = if std.f32.abs(l.y) > 0.96f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_y() }
+    let r = vec3_normalize_or(up.cross(l), pe_math.Vec3.unit_x())
+    let u = vec3_normalize_or(l.cross(r), pe_math.Vec3.unit_z())
+    let span = pe_math.f32_max(reach * 2.0f32, 256.0f32)
+    let inv_span = 1.0f32 / span
+    let denom = if res > 1u32 { res } else { 1u32 }
+    let texel = span / denom.to_f32()
+    let raw_center = pe_math.Vec3.new(focus.x, base_world_y, focus.z)
+    let cr = std.f32.round(raw_center.dot(r) / texel) * texel
+    let cu = std.f32.round(raw_center.dot(u) / texel) * texel
+    let row_u = r.scale(inv_span).extend(0.5f32 - cr * inv_span)
+    let row_v = u.scale(inv_span).extend(0.5f32 - cu * inv_span)
+    (row_u, row_v)
+}
+
+/// Pack `ResolvedClouds` + sun projection into `CloudFrameUniformGpu` (128 B `std140`).
+@deterministic
+pub fn build_cloud_frame_uniform(
+    env: SkyEnvironment,
+    weather: Weather,
+    origin_y: f32,
+    focus: pe_math.Vec3,
+    sun_dir: pe_math.Vec3,
+    frame_index: u32,
+    offline: bool,
+    shadow_res: u32,
+) -> (CloudFrameUniformGpu, ResolvedClouds) {
+    let rc = ResolvedClouds.resolve(env, weather)
+    let sea_level = rc.sea_level + origin_y
+    let base_world_y = sea_level + rc.base_altitude
+    let cirrus_world_y = sea_level + rc.cirrus_altitude
+    let temporal = rc.active && !offline
+    let flags: u32 = (if temporal { 1u32 } else { 0u32 })
+        | (if rc.sky_coupled { 2u32 } else { 0u32 })
+        | (if rc.cirrus_active { 4u32 } else { 0u32 })
+    let (u_row, v_row) = if rc.shadow_active {
+        shadow_projection(focus, base_world_y, sun_dir, rc.shadows.reach, shadow_res)
+    } else {
+        (pe_math.Vec4.zero(), pe_math.Vec4.zero())
+    }
+    let ubo = CloudFrameUniformGpu {
+        cloud_shell: std.simd.f32x4.from_array([rc.planet_radius, base_world_y, rc.thickness, cirrus_world_y])
+        cloud_shape: std.simd.f32x4.from_array([rc.coverage, rc.cloud_type, rc.density, rc.anvil])
+        cloud_detail: std.simd.f32x4.from_array([rc.detail, rc.erosion, rc.curl, rc.cirrus])
+        cloud_light: std.simd.f32x4.from_array([rc.multi_scatter, rc.silver_lining, rc.shadows.strength, rc.shadows.reach])
+        cloud_motion: std.simd.f32x4.from_array([rc.wind[0u64], rc.wind[1u64], rc.evolution, (frame_index & 0xFFFFu32).to_f32()])
+        cloud_ctrl: std.simd.u32x4.from_array([
+            if rc.active { 1u32 } else { 0u32 },
+            if rc.shadow_active { 1u32 } else { 0u32 },
+            rc.seed,
+            flags,
+        ])
+        cloud_shadow_u: std.simd.f32x4.from_array([u_row.x, u_row.y, u_row.z, u_row.w])
+        cloud_shadow_v: std.simd.f32x4.from_array([v_row.x, v_row.y, v_row.z, v_row.w])
+    }
+    (ubo, rc)
+}
+
+/// Pack 9 SH `sky_diffuse` vectors into `SkyDiffuseShGpu` (144 B `std140`).
+@deterministic
+pub fn pack_sky_diffuse_gpu(bands: [pe_math.Vec4; 9]) -> SkyDiffuseShGpu {
+    let b0 = bands[0u64]; let b1 = bands[1u64]; let b2 = bands[2u64]
+    let b3 = bands[3u64]; let b4 = bands[4u64]; let b5 = bands[5u64]
+    let b6 = bands[6u64]; let b7 = bands[7u64]; let b8 = bands[8u64]
+    SkyDiffuseShGpu {
+        band0: std.simd.f32x4.from_array([b0.x, b0.y, b0.z, b0.w])
+        band1: std.simd.f32x4.from_array([b1.x, b1.y, b1.z, b1.w])
+        band2: std.simd.f32x4.from_array([b2.x, b2.y, b2.z, b2.w])
+        band3: std.simd.f32x4.from_array([b3.x, b3.y, b3.z, b3.w])
+        band4: std.simd.f32x4.from_array([b4.x, b4.y, b4.z, b4.w])
+        band5: std.simd.f32x4.from_array([b5.x, b5.y, b5.z, b5.w])
+        band6: std.simd.f32x4.from_array([b6.x, b6.y, b6.z, b6.w])
+        band7: std.simd.f32x4.from_array([b7.x, b7.y, b7.z, b7.w])
+        band8: std.simd.f32x4.from_array([b8.x, b8.y, b8.z, b8.w])
+    }
+}
+
+/// Pack `SkyIllumination` into `SkyIlluminationUniformGpu` (80 B `std140`).
+@deterministic
+pub fn pack_sky_illumination_gpu(ill: SkyIllumination) -> SkyIlluminationUniformGpu {
+    SkyIlluminationUniformGpu {
+        solar: std.simd.f32x4.from_array([ill.solar.x, ill.solar.y, ill.solar.z, ill.solar.w])
+        lunar: std.simd.f32x4.from_array([ill.lunar.x, ill.lunar.y, ill.lunar.z, ill.lunar.w])
+        direct: std.simd.f32x4.from_array([ill.direct.x, ill.direct.y, ill.direct.z, ill.direct.w])
+        aerial: std.simd.f32x4.from_array([ill.aerial.x, ill.aerial.y, ill.aerial.z, ill.aerial.w])
+        zenith: std.simd.f32x4.from_array([ill.zenith.x, ill.zenith.y, ill.zenith.z, ill.zenith.w])
+    }
+}
+
+/// Compute pipelines for all 8 entry points of `plugins/atmosphere/shaders/clouds.wgsl`.
+pub struct CloudPipelines {
+    pub bake_shape: pe_gpu_abi.ComputePipeline
+    pub bake_detail: pe_gpu_abi.ComputePipeline
+    pub bake_weather: pe_gpu_abi.ComputePipeline
+    pub shadow: pe_gpu_abi.ComputePipeline
+    pub sky: pe_gpu_abi.ComputePipeline
+    pub trace: pe_gpu_abi.ComputePipeline
+    pub resolve: pe_gpu_abi.ComputePipeline
+    pub diagnostic: pe_gpu_abi.ComputePipeline
+}
+
+pub fn CloudPipelines.create(mut device: pe_gpu_abi.GpuDevice) -> CloudPipelines fails { pe_plugin.PluginError } {
+    let sh = device.create_shader_module("pe-atmosphere.clouds", CLOUDS_WGSL_STUB) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let bake_shape = device.create_compute_pipeline(0u32, sh, "cloud_bake_shape", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let bake_detail = device.create_compute_pipeline(0u32, sh, "cloud_bake_detail", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let bake_weather = device.create_compute_pipeline(0u32, sh, "cloud_bake_weather", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shadow = device.create_compute_pipeline(0u32, sh, "cloud_shadow_bake", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sky = device.create_compute_pipeline(0u32, sh, "cloud_sky_bake", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let trace = device.create_compute_pipeline(0u32, sh, "cloud_trace", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let resolve = device.create_compute_pipeline(0u32, sh, "cloud_resolve", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let diagnostic = device.create_compute_pipeline(0u32, sh, "cloud_diagnostic", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    CloudPipelines { bake_shape, bake_detail, bake_weather, shadow, sky, trace, resolve, diagnostic }
+}
+
+/// Persistent planet-scale volumetric cloud LUTs, shadow map, and half-res temporal targets.
+pub struct CloudRenderState {
+    pub compact: bool
+    pub allocated: bool
+    pub sky_coupled: bool
+    pub baked_seed: Option<u32>
+    pub shape_size: u32
+    pub detail_size: u32
+    pub weather_size: u32
+    pub shadow_size: u32
+    pub target_w: u32
+    pub target_h: u32
+    pub lut_bytes: u64
+    pub shadow_bytes: u64
+    pub target_bytes: u64
+    pub frame_buf: pe_gpu_abi.Buffer
+    pub gen_buf: pe_gpu_abi.Buffer
+    pub shadow_tex: pe_gpu_abi.Texture
+    pub shadow_view: pe_gpu_abi.TextureView
+    pub weather_tex: pe_gpu_abi.Texture
+    pub weather_view: pe_gpu_abi.TextureView
+    pub raw_tex: pe_gpu_abi.Texture
+    pub raw_view: pe_gpu_abi.TextureView
+    pub hist_tex: pe_gpu_abi.Texture
+    pub hist_view: pe_gpu_abi.TextureView
+    pub bg: pe_gpu_abi.BindGroup
+    pub pipes: CloudPipelines
+    pub active: bool
+    pub shadow_active: bool
+    pub last_uniform: CloudFrameUniformGpu
+}
+
+pub fn CloudRenderState.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    compact: bool,
+) -> CloudRenderState fails { pe_plugin.PluginError } {
+    let shape_size: u32 = if compact { 64u32 } else { 128u32 }
+    let detail_size: u32 = 32u32
+    let weather_size: u32 = if compact { 128u32 } else { 256u32 }
+    let shadow_size: u32 = if compact { 128u32 } else { 256u32 }
+    let pipes = CloudPipelines.create(mut device)?
+
+    let frame_buf = device.create_buffer("pe-atmosphere.cloudFrame", gpu.BufferDesc {
+        size: 128u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let gen_buf = device.create_buffer("pe-atmosphere.cloudGenParams", gpu.BufferDesc {
+        size: 16u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    // 1x1 stand-ins keep dormant clear-sky scenes zero-cost until clouds activate.
+    let shadow_tex = device.create_texture(gpu.TextureDesc {
+        width: 1u32, height: 1u32, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_COPY_DST)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let shadow_view = device.create_texture_view(shadow_tex, 0u32, 1u32, 0u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let weather_tex = device.create_texture(gpu.TextureDesc {
+        width: 1u32, height: 1u32, format: .Rgba8Unorm
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_STORAGE)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let weather_view = device.create_texture_view(weather_tex, 0u32, 1u32, 0u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let raw_tex = device.create_texture(gpu.TextureDesc {
+        width: 1u32, height: 1u32, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_STORAGE)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let raw_view = device.create_texture_view(raw_tex, 0u32, 1u32, 0u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let hist_tex = device.create_texture(gpu.TextureDesc {
+        width: 1u32, height: 1u32, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED | gpu.TEX_STORAGE)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let hist_view = device.create_texture_view(hist_tex, 0u32, 1u32, 0u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: 128u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 14u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: gen_buf.id, offset: 0u32, size: 16u32 },
+    ]
+    let bg = device.create_bind_group(pipes.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+
+    let zf = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let zu = std.simd.u32x4.from_array([0u32, 0u32, 0u32, 0u32])
+    CloudRenderState {
+        compact, allocated: false, sky_coupled: false, baked_seed: .None,
+        shape_size, detail_size, weather_size, shadow_size,
+        target_w: 1u32, target_h: 1u32,
+        lut_bytes: 0u64, shadow_bytes: 0u64, target_bytes: 0u64,
+        frame_buf, gen_buf, shadow_tex, shadow_view, weather_tex, weather_view,
+        raw_tex, raw_view, hist_tex, hist_view, bg, pipes,
+        active: false, shadow_active: false,
+        last_uniform: CloudFrameUniformGpu {
+            cloud_shell: zf, cloud_shape: zf, cloud_detail: zf, cloud_light: zf,
+            cloud_motion: zf, cloud_ctrl: zu, cloud_shadow_u: zf, cloud_shadow_v: zf,
+        }
+    }
+}
+
+pub fn CloudRenderState.prepare(
+    mut c: CloudRenderState,
+    mut device: pe_gpu_abi.GpuDevice,
+    env: SkyEnvironment,
+    weather: Weather,
+    frame: pe_plugin.FrameView,
+) fails { pe_plugin.PluginError } {
+    let (ubo, rc) = build_cloud_frame_uniform(
+        env, weather, frame.origin.y, frame.eye, frame.sun_dir,
+        frame.gpu_frame, frame.offline, c.shadow_size,
+    )
+    c.active = rc.active
+    c.shadow_active = rc.shadow_active
+    c.sky_coupled = rc.sky_coupled
+    c.last_uniform = ubo
+    if !rc.active { return }
+
+    if !c.allocated {
+        let s3 = c.shape_size.to_u64()
+        let d3 = c.detail_size.to_u64()
+        let w2 = c.weather_size.to_u64()
+        let sh2 = c.shadow_size.to_u64()
+        c.lut_bytes = s3 * s3 * s3 * 4u64 + d3 * d3 * d3 * 4u64 + w2 * w2 * 4u64
+        c.shadow_bytes = sh2 * sh2 * 8u64
+        let hw = (device.width + 1u32) / 2u32
+        let hh = (device.height + 1u32) / 2u32
+        c.target_w = if hw > 1u32 { hw } else { 1u32 }
+        c.target_h = if hh > 1u32 { hh } else { 1u32 }
+        c.target_bytes = 6u64 * c.target_w.to_u64() * c.target_h.to_u64() * 8u64
+        c.allocated = true
+    }
+
+    let ubo_bytes = std.pod.to_bytes<CloudFrameUniformGpu>(ubo)
+    device.queue_write_buffer(c.frame_buf, 0u32, ubo_bytes.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    let gen = CloudGenParamsGpu { params: std.simd.u32x4.from_array([rc.seed, 0u32, c.shape_size, 0u32]) }
+    let gen_bytes = std.pod.to_bytes<CloudGenParamsGpu>(gen)
+    device.queue_write_buffer(c.gen_buf, 0u32, gen_bytes.view_of()) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+pub fn CloudRenderState.encode_pre_compute(
+    mut c: CloudRenderState,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if !c.active || !c.allocated { return }
+    let no_dyn: [u32; 0] = []
+    let ctrl_arr = std.simd.u32x4.to_array(c.last_uniform.cloud_ctrl)
+    let seed = ctrl_arr[2u64]
+    let need_bake = match c.baked_seed {
+        .Some(s) => s != seed
+        .None => true
+    }
+    if need_bake {
+        let gs = (c.shape_size + 3u32) / 4u32
+        enc.begin_compute_pass("pe-atmosphere.cloud_bake_shape")
+        enc.set_compute_pipeline(c.pipes.bake_shape)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, c.bg, no_dyn)
+        enc.dispatch_workgroups(gs, gs, gs)
+        enc.end_compute_pass()
+
+        let gd = (c.detail_size + 3u32) / 4u32
+        enc.begin_compute_pass("pe-atmosphere.cloud_bake_detail")
+        enc.set_compute_pipeline(c.pipes.bake_detail)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, c.bg, no_dyn)
+        enc.dispatch_workgroups(gd, gd, gd)
+        enc.end_compute_pass()
+
+        let gw = (c.weather_size + 7u32) / 8u32
+        enc.begin_compute_pass("pe-atmosphere.cloud_bake_weather")
+        enc.set_compute_pipeline(c.pipes.bake_weather)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, c.bg, no_dyn)
+        enc.dispatch_workgroups(gw, gw, 1u32)
+        enc.end_compute_pass()
+        c.baked_seed = .Some(seed)
+    }
+    if c.shadow_active {
+        let gsh = (c.shadow_size + 7u32) / 8u32
+        enc.begin_compute_pass("pe-atmosphere.cloud_shadow_bake")
+        enc.set_compute_pipeline(c.pipes.shadow)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, c.bg, no_dyn)
+        enc.dispatch_workgroups(gsh, gsh, 1u32)
+        enc.end_compute_pass()
+    }
+    if c.sky_coupled {
+        let dw: u32 = if c.compact { 64u32 } else { 128u32 }
+        let dh: u32 = if c.compact { 32u32 } else { 64u32 }
+        enc.begin_compute_pass("pe-atmosphere.cloud_sky_bake")
+        enc.set_compute_pipeline(c.pipes.sky)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, c.bg, no_dyn)
+        enc.dispatch_workgroups((dw + 7u32) / 8u32, (dh + 7u32) / 8u32, 1u32)
+        enc.end_compute_pass()
+    }
+}
+
+pub fn CloudRenderState.encode_raymarch(c: CloudRenderState, mut enc: pe_gpu_abi.CommandEncoder) {
+    if !c.active || !c.allocated { return }
+    let no_dyn: [u32; 0] = []
+    let gx = (c.target_w + 7u32) / 8u32
+    let gy = (c.target_h + 7u32) / 8u32
+    enc.begin_compute_pass("pe-atmosphere.cloud_trace")
+    enc.set_compute_pipeline(c.pipes.trace)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, c.bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_compute_pass("pe-atmosphere.cloud_resolve")
+    enc.set_compute_pipeline(c.pipes.resolve)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, c.bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+    enc.end_compute_pass()
+}

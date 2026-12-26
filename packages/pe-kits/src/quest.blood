@@ -1,0 +1,1235 @@
+/// Tier 2 Kit: `quest` (`1.0.0`) — Quests with ordered stages, counted/optional/fail
+/// objectives, prerequisite DAGs with cycle detection, branching rewards, time limits,
+/// signal event triggers, and save/restore (`kits/quest/{rules,example}.psy`, `example.json`).
+namespace pe_kits
+
+pub const QUEST_VERSION: u32 = 1u32
+pub const QUEST_MAX_QUESTS: u64 = 4096u64
+pub const QUEST_MAX_STAGES: u64 = 256u64
+pub const QUEST_MAX_OBJECTIVES: u64 = 64u64
+pub const QUEST_MAX_TARGET: i64 = 100_000_000i64
+
+/// Stored status of one quest (`idle` dynamically reads as `locked` or `available`).
+@derive(Copy, Eq, Show)
+pub enum QuestStoredStatus {
+    Idle
+    Active
+    Completed
+    Failed
+}
+
+@deterministic
+pub fn QuestStoredStatus.as_str(s: QuestStoredStatus) -> str {
+    match s {
+        .Idle => "idle"
+        .Active => "active"
+        .Completed => "completed"
+        .Failed => "failed"
+    }
+}
+
+@deterministic
+pub fn QuestStoredStatus.parse(s: str) -> Option<QuestStoredStatus> {
+    if s == "idle" { .Some(.Idle) }
+    else if s == "active" { .Some(.Active) }
+    else if s == "completed" { .Some(.Completed) }
+    else if s == "failed" { .Some(.Failed) }
+    else { .None }
+}
+
+/// Externally observable status of a quest (`locked`/`available`/`active`/`completed`/`failed`/`unknown`).
+@derive(Copy, Eq, Show)
+pub enum QuestStatus {
+    Locked
+    Available
+    Active
+    Completed
+    Failed
+    Unknown
+}
+
+@deterministic
+pub fn QuestStatus.as_str(s: QuestStatus) -> str {
+    match s {
+        .Locked => "locked"
+        .Available => "available"
+        .Active => "active"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Unknown => "unknown"
+    }
+}
+
+@deterministic
+pub fn QuestStatus.parse(s: str) -> Option<QuestStatus> {
+    if s == "locked" { .Some(.Locked) }
+    else if s == "available" { .Some(.Available) }
+    else if s == "active" { .Some(.Active) }
+    else if s == "completed" { .Some(.Completed) }
+    else if s == "failed" { .Some(.Failed) }
+    else { .None }
+}
+
+/// Venom `@component` exposing a quest's runtime progress fields.
+@component
+@derive(Eq, Show)
+pub struct QuestProgressComp {
+    pub quest_id: str
+    pub status_code: u8
+    pub stage_index: u32
+    pub started_tick: u32
+    pub ended_tick: u32
+    pub runs: u32
+}
+
+/// Venom `@state` canonical header summarizing a `QuestState` journal.
+@state
+@derive(Copy, Eq, Show)
+pub struct QuestStateHeader {
+    pub version: u32
+    pub quest_count: u32
+    pub active_count: u32
+    pub completed_count: u32
+    pub failed_count: u32
+}
+
+/// Role of an objective inside a stage (prevents invalid `optional && fail` at construction).
+@derive(Copy, Eq, Show)
+pub enum ObjectiveRole {
+    Required
+    Optional
+    Fail
+}
+
+/// Single objective inside a quest stage.
+pub struct ObjectiveDef {
+    pub id: str
+    pub on_signal: str // "" if not listening to a signal
+    pub target: i64
+    pub optional: bool
+    pub fail: bool
+}
+
+pub fn ObjectiveDef.new(id: str, on_signal: str, target: i64, role: ObjectiveRole) -> ObjectiveDef {
+    ObjectiveDef {
+        id: id.clone()
+        on_signal: on_signal.clone()
+        target
+        optional: role is .Optional
+        fail: role is .Fail
+    }
+}
+
+pub fn ObjectiveDef.clone_obj(o: ObjectiveDef) -> ObjectiveDef {
+    ObjectiveDef { id: o.id.clone(), on_signal: o.on_signal.clone(), target: o.target, optional: o.optional, fail: o.fail }
+}
+
+@inline @deterministic
+priv fn obj_needed(o: ObjectiveDef) -> bool {
+    !o.optional && !o.fail
+}
+
+/// Ordered stage within a quest.
+pub struct StageDef {
+    pub id: str
+    pub objectives: Vec<ObjectiveDef>
+}
+
+pub fn StageDef.clone_stage(s: StageDef) -> StageDef {
+    let objs = Vec.with_capacity<ObjectiveDef>(s.objectives.len())
+    for i in 0u64..s.objectives.len() { objs.push(s.objectives[i].clone_obj()) }
+    StageDef { id: s.id.clone(), objectives: move objs }
+}
+
+/// Quest definition supporting prerequisites, repeatability, tick limit, and base/branching rewards.
+pub struct QuestDef {
+    pub stages: Vec<StageDef>
+    pub prereqs: Vec<str>
+    pub repeatable: bool
+    pub has_limit: bool
+    pub limit: i64
+    pub has_reward: bool
+    pub reward: pe_codec.SortedMap<i64>
+    /// Optional bonus reward table paid when all optional objectives were also completed.
+    pub bonus_reward: pe_codec.SortedMap<i64>
+}
+
+pub fn QuestDef.new(move stages: Vec<StageDef>) -> QuestDef {
+    QuestDef {
+        stages: move stages
+        prereqs: Vec.new<str>()
+        repeatable: false
+        has_limit: false
+        limit: 0i64
+        has_reward: false
+        reward: pe_codec.SortedMap.new<i64>()
+        bonus_reward: pe_codec.SortedMap.new<i64>()
+    }
+}
+
+pub fn QuestDef.clone_quest(q: QuestDef) -> QuestDef {
+    let st = Vec.with_capacity<StageDef>(q.stages.len())
+    for i in 0u64..q.stages.len() { st.push(q.stages[i].clone_stage()) }
+    QuestDef {
+        stages: move st
+        prereqs: vec_str_clone(q.prereqs.view_of())
+        repeatable: q.repeatable
+        has_limit: q.has_limit
+        limit: q.limit
+        has_reward: q.has_reward
+        reward: map_clone_i64(q.reward)
+        bonus_reward: map_clone_i64(q.bonus_reward)
+    }
+}
+
+pub struct QuestCatalog {
+    pub version: u32
+    pub quests: pe_codec.SortedMap<QuestDef>
+}
+
+pub fn QuestCatalog.new() -> QuestCatalog {
+    QuestCatalog { version: QUEST_VERSION, quests: pe_codec.SortedMap.new<QuestDef>() }
+}
+
+pub fn QuestCatalog.clone_cat(b: QuestCatalog) -> QuestCatalog {
+    let qs = pe_codec.SortedMap.with_capacity<QuestDef>(b.quests.len())
+    for i in 0u64..b.quests.len() {
+        let k = match b.quests.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if b.quests.val_at_view(i) is .Some(v) { let _ = qs.insert(move k, v.clone_quest()) }
+    }
+    QuestCatalog { version: b.version, quests: move qs }
+}
+
+/// Runtime entry for one quest inside `QuestState`.
+pub struct QuestEntry {
+    pub status: QuestStoredStatus
+    pub stage: u64
+    pub counts: pe_codec.SortedMap<i64>
+    pub started: u32
+    pub ended: u32
+    pub runs: u32
+    pub reason: str
+}
+
+pub fn QuestEntry.clone_entry(e: QuestEntry) -> QuestEntry {
+    QuestEntry {
+        status: e.status
+        stage: e.stage
+        counts: map_clone_i64(e.counts)
+        started: e.started
+        ended: e.ended
+        runs: e.runs
+        reason: e.reason.clone()
+    }
+}
+
+pub struct QuestState {
+    pub version: u32
+    pub quests: pe_codec.SortedMap<QuestEntry>
+}
+
+pub fn QuestState.clone_state(s: QuestState) -> QuestState {
+    let qs = pe_codec.SortedMap.with_capacity<QuestEntry>(s.quests.len())
+    for i in 0u64..s.quests.len() {
+        let k = match s.quests.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if s.quests.val_at_view(i) is .Some(v) { let _ = qs.insert(move k, v.clone_entry()) }
+    }
+    QuestState { version: s.version, quests: move qs }
+}
+
+pub struct QuestRewardPaid {
+    pub quest: str
+    pub items: pe_codec.SortedMap<i64>
+}
+
+pub fn QuestRewardPaid.clone_paid(p: QuestRewardPaid) -> QuestRewardPaid {
+    QuestRewardPaid { quest: p.quest.clone(), items: map_clone_i64(p.items) }
+}
+
+pub struct ObjectiveStatus {
+    pub id: str
+    pub count: i64
+    pub target: i64
+    pub done: bool
+    pub optional: bool
+    pub fail: bool
+}
+
+pub struct QuestStartReply {
+    pub quest: str
+    pub stage: str
+    pub events: Vec<KitEvent>
+}
+
+pub struct QuestProgressReply {
+    pub quest: str
+    pub objective: str
+    pub count: i64
+    pub target: i64
+    pub completed: Vec<str>
+    pub failed: Vec<str>
+    pub rewards: Vec<QuestRewardPaid>
+    pub events: Vec<KitEvent>
+}
+
+pub struct QuestNotifyReply {
+    pub signal: str
+    pub matched: u64
+    pub completed: Vec<str>
+    pub failed: Vec<str>
+    pub rewards: Vec<QuestRewardPaid>
+    pub events: Vec<KitEvent>
+}
+
+pub struct QuestFailReply {
+    pub quest: str
+    pub failed: Vec<str>
+    pub events: Vec<KitEvent>
+}
+
+pub struct QuestExpireReply {
+    pub failed: Vec<str>
+    pub events: Vec<KitEvent>
+}
+
+pub struct QuestDescription {
+    pub quest: str
+    pub status: QuestStatus
+    pub stage: str
+    pub index: u64
+    pub stages: u64
+    pub done: u64
+    pub required: u64
+    pub started: u32
+    pub ended: u32
+    pub runs: u32
+    pub reason: str
+    pub remaining: i64
+    pub objectives: Vec<ObjectiveStatus>
+}
+
+pub struct QuestRestoreReply {
+    pub state: QuestState
+    pub events: Vec<KitEvent>
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn quest_all_objectives(q: QuestDef) -> Vec<ObjectiveDef> {
+    let out = Vec.new<ObjectiveDef>()
+    for si in 0u64..q.stages.len() {
+        for oi in 0u64..q.stages[si].objectives.len() {
+            out.push(q.stages[si].objectives[oi].clone_obj())
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn quest_fresh_entry(q: QuestDef, runs: u32) -> QuestEntry {
+    let counts = pe_codec.SortedMap.new<i64>()
+    for si in 0u64..q.stages.len() {
+        for oi in 0u64..q.stages[si].objectives.len() {
+            let _ = counts.insert(q.stages[si].objectives[oi].id.clone(), 0i64)
+        }
+    }
+    QuestEntry {
+        status: .Idle
+        stage: 0u64
+        counts: move counts
+        started: 0u32
+        ended: 0u32
+        runs
+        reason: ""
+    }
+}
+
+@deterministic
+priv fn quest_dfs_cycle(
+    book: QuestCatalog,
+    id: str,
+    mut color: pe_codec.SortedMap<u8>,
+    mut issues: Vec<KitIssue>,
+) {
+    let cur = match color.get_view(id) { .Some(v) => v.to_owned(), .None => 0u8 }
+    if cur == 2u8 { return }
+    if cur == 1u8 {
+        issues.push(KitIssue.new("cycle", id))
+        return
+    }
+    let _ = color.insert(id.clone(), 1u8)
+    if book.quests.get_view(id) is .Some(q) {
+        for i in 0u64..q.prereqs.len() {
+            quest_dfs_cycle(book, q.prereqs[i], mut color, mut issues)
+        }
+    }
+    let _ = color.insert(id.clone(), 2u8)
+}
+
+@deterministic
+priv fn quest_within(book: QuestCatalog, s: QuestState, id: str) -> bool {
+    book.quests.contains(id) && s.quests.contains(id)
+}
+
+@deterministic
+priv fn quest_unmet_prereq(book: QuestCatalog, s: QuestState, id: str) -> Option<str> {
+    let .Some(q) = book.quests.get_view(id) else { return .None }
+    for i in 0u64..q.prereqs.len() {
+        let other = q.prereqs[i]
+        let done = match s.quests.get_view(other) {
+            .Some(entry) => entry.status is .Completed
+            .None => false
+        }
+        if !done { return .Some(other.clone()) }
+    }
+    .None
+}
+
+@deterministic
+priv fn quest_startable(book: QuestCatalog, s: QuestState, id: str) -> Result<(), KitError> {
+    if !quest_within(book, s, id) { return .Err(KitError.new("quest", id)) }
+    let .Some(entry) = s.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    let .Some(def) = book.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    if entry.status is .Active { return .Err(KitError.new("active", id)) }
+    if !(entry.status is .Idle) && !def.repeatable {
+        return .Err(KitError.new(entry.status.as_str(), id))
+    }
+    if quest_unmet_prereq(book, s, id) is .Some(missing) {
+        return .Err(KitError.new("locked", missing))
+    }
+    .Ok(())
+}
+
+@deterministic
+priv fn quest_end_entry(mut entry: QuestEntry, id: str, outcome: QuestStoredStatus, tick: u32, reason: str) -> KitEvent {
+    entry.status = outcome
+    entry.ended = tick
+    entry.reason = reason.clone()
+    let jb = world.JsonBuf.with_capacity(96u64)
+    if outcome is .Completed {
+        entry.runs += 1u32
+        jb.push_raw("{\"quest\":")
+        jb.push_str(id)
+        jb.push_raw(",\"runs\":")
+        jb.push_u32(entry.runs)
+        jb.push_byte(125u8)
+        return KitEvent.new("quest.completed", jb.into_str())
+    }
+    jb.push_raw("{\"quest\":")
+    jb.push_str(id)
+    jb.push_raw(",\"reason\":")
+    jb.push_str(reason)
+    jb.push_byte(125u8)
+    KitEvent.new("quest.failed", jb.into_str())
+}
+
+@deterministic
+priv fn quest_credit(
+    book: QuestCatalog,
+    mut s: QuestState,
+    id: str,
+    obj: ObjectiveDef,
+    amount: i64,
+    tick: u32,
+    mut events: Vec<KitEvent>,
+    mut completed: Vec<str>,
+    mut failed: Vec<str>,
+    mut rewards: Vec<QuestRewardPaid>,
+) {
+    let .Some(def) = book.quests.get_view(id) else { return }
+    let entry = match s.quests.get_view(id) {
+        .Some(e) => e.clone_entry()
+        .None => return
+    }
+    let prev = map_get_i64(entry.counts, obj.id, 0i64)
+    let next_val = if prev + amount > obj.target { obj.target } else { prev + amount }
+    let _ = entry.counts.insert(obj.id.clone(), next_val)
+
+    let pjb = world.JsonBuf.with_capacity(128u64)
+    pjb.push_raw("{\"count\":")
+    pjb.push_i64(next_val)
+    pjb.push_raw(",\"objective\":")
+    pjb.push_str(obj.id)
+    pjb.push_raw(",\"quest\":")
+    pjb.push_str(id)
+    pjb.push_raw(",\"target\":")
+    pjb.push_i64(obj.target)
+    pjb.push_byte(125u8)
+    events.push(KitEvent.new("quest.progress", pjb.into_str()))
+
+    if obj.fail {
+        if next_val >= obj.target {
+            let fev = quest_end_entry(mut entry, id, .Failed, tick, obj.id)
+            events.push(move fev)
+            failed.push(id.clone())
+        }
+        let _ = s.quests.insert(id.clone(), move entry)
+        return
+    }
+
+    // Check if every needed objective in the current stage is complete
+    let cur_stage = def.stages[entry.stage]
+    let stage_done = for oi in 0u64..cur_stage.objectives.len() {
+        let xo = cur_stage.objectives[oi]
+        if obj_needed(xo) && map_get_i64(entry.counts, xo.id, 0i64) < xo.target {
+            break false
+        }
+    } else {
+        true
+    }
+    if !stage_done {
+        let _ = s.quests.insert(id.clone(), move entry)
+        return
+    }
+
+    let has_next = (entry.stage + 1u64) < def.stages.len()
+    let next_stage_id = if has_next { def.stages[entry.stage + 1u64].id.clone() } else { "" }
+    let sjb = world.JsonBuf.with_capacity(128u64)
+    sjb.push_raw("{\"next\":")
+    sjb.push_str(next_stage_id)
+    sjb.push_raw(",\"quest\":")
+    sjb.push_str(id)
+    sjb.push_raw(",\"stage\":")
+    sjb.push_str(cur_stage.id)
+    sjb.push_byte(125u8)
+    events.push(KitEvent.new("quest.stage", sjb.into_str()))
+
+    if has_next {
+        entry.stage += 1u64
+        let _ = s.quests.insert(id.clone(), move entry)
+        return
+    }
+
+    // Final stage completed -> mark completed and pay rewards (including optional bonus branch!)
+    let cev = quest_end_entry(mut entry, id, .Completed, tick, "")
+    events.push(move cev)
+    completed.push(id.clone())
+    if def.has_reward {
+        let paid = map_clone_i64(def.reward)
+        // Branching reward: if bonus_reward is populated and all optional objectives are done, merge bonus.
+        if !def.bonus_reward.is_empty() {
+            let all_opt_done = true
+            let has_opt = false
+            for si in 0u64..def.stages.len() {
+                for oi in 0u64..def.stages[si].objectives.len() {
+                    let xo = def.stages[si].objectives[oi]
+                    if xo.optional {
+                        has_opt = true
+                        if map_get_i64(entry.counts, xo.id, 0i64) < xo.target { all_opt_done = false }
+                    }
+                }
+            }
+            if has_opt && all_opt_done {
+                for bi in 0u64..def.bonus_reward.len() {
+                    let bk = match def.bonus_reward.key_at(bi) { .Some(kv) => kv.to_owned(), .None => "" }
+                    let bv = match def.bonus_reward.val_at_view(bi) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+                    let cur_v = map_get_i64(paid, bk, 0i64)
+                    let _ = paid.insert(move bk, cur_v + bv)
+                }
+            }
+        }
+        rewards.push(QuestRewardPaid { quest: id.clone(), items: move paid })
+    }
+    let _ = s.quests.insert(id.clone(), move entry)
+}
+
+// ---------------------------------------------------------------------------
+// Public `quest.rules` API
+// ---------------------------------------------------------------------------
+
+/// Validates a quest catalog including prerequisite DAG cycle detection (`"cycle"`).
+@deterministic
+pub fn quest_inspect(book: QuestCatalog) -> InspectReport {
+    kit_charge_fuel(5u64)
+    let issues = Vec.new<KitIssue>()
+    if book.version != QUEST_VERSION {
+        issues.push(KitIssue.new("version", "version"))
+        return InspectReport.from_issues(move issues)
+    }
+    let n = book.quests.len()
+    if n == 0u64 || n > QUEST_MAX_QUESTS {
+        issues.push(KitIssue.new("count", "quests"))
+    }
+    for qi in 0u64..n {
+        let id = match book.quests.key_at(qi) { .Some(kv) => kv.to_owned(), .None => "" }
+        if !is_valid_id(id) { issues.push(KitIssue.new("identifier", id)) }
+        let .Some(q) = book.quests.val_at_view(qi) else { continue }
+        if q.stages.len() == 0u64 || q.stages.len() > QUEST_MAX_STAGES {
+            issues.push(KitIssue.new("quest", id))
+            continue
+        }
+        if q.has_limit && (!is_whole(q.limit) || q.limit <= 0i64) {
+            issues.push(KitIssue.new("limit", id))
+        }
+        for ri in 0u64..q.prereqs.len() {
+            let other = q.prereqs[ri]
+            if !book.quests.contains(other) || other == id {
+                issues.push(KitIssue.new("requires", "${id}.${other}"))
+            }
+        }
+        let stage_ids = Vec.new<str>()
+        let seen_objs = Vec.new<str>()
+        for si in 0u64..q.stages.len() {
+            let st = q.stages[si]
+            let path = "${id}.${st.id}"
+            if !is_valid_id(st.id) || vec_str_contains(stage_ids.view_of(), st.id) {
+                issues.push(KitIssue.new("stage", path))
+                continue
+            }
+            stage_ids.push(st.id.clone())
+            if st.objectives.len() == 0u64 || st.objectives.len() > QUEST_MAX_OBJECTIVES {
+                issues.push(KitIssue.new("stage", path))
+                continue
+            }
+            let has_needed = false
+            for oi in 0u64..st.objectives.len() {
+                let o = st.objectives[oi]
+                let at = "${path}.${o.id}"
+                if !is_valid_id(o.id) || vec_str_contains(seen_objs.view_of(), o.id) {
+                    issues.push(KitIssue.new("objective", at))
+                    continue
+                }
+                seen_objs.push(o.id.clone())
+                if !is_whole(o.target) || o.target <= 0i64 || o.target > QUEST_MAX_TARGET {
+                    issues.push(KitIssue.new("target", at))
+                }
+                if o.on_signal.len() > 0u64 && !is_valid_id(o.on_signal) {
+                    issues.push(KitIssue.new("signal", at))
+                }
+                if o.fail && o.optional {
+                    issues.push(KitIssue.new("objective", at))
+                }
+                if obj_needed(o) { has_needed = true }
+            }
+            if !has_needed {
+                issues.push(KitIssue.new("unwinnable", path))
+            }
+        }
+    }
+    if issues.len() == 0u64 {
+        let color = pe_codec.SortedMap.new<u8>()
+        for qi in 0u64..n {
+            let id = match book.quests.key_at(qi) { .Some(kv) => kv.to_owned(), .None => "" }
+            quest_dfs_cycle(book, id, mut color, mut issues)
+        }
+    }
+    InspectReport.from_issues(move issues)
+}
+
+@deterministic
+pub fn quest_initial(book: QuestCatalog) -> QuestState {
+    let qs = pe_codec.SortedMap.with_capacity<QuestEntry>(book.quests.len())
+    for i in 0u64..book.quests.len() {
+        let id = match book.quests.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if book.quests.val_at_view(i) is .Some(q) {
+            let _ = qs.insert(move id, quest_fresh_entry(q, 0u32))
+        }
+    }
+    QuestState { version: QUEST_VERSION, quests: move qs }
+}
+
+@deterministic
+pub fn quest_state_header(s: QuestState) -> QuestStateHeader {
+    let active: u32 = 0u32
+    let comp: u32 = 0u32
+    let fail: u32 = 0u32
+    for i in 0u64..s.quests.len() {
+        if s.quests.val_at_view(i) is .Some(e) {
+            match e.status {
+                .Active => { active += 1u32 }
+                .Completed => { comp += 1u32 }
+                .Failed => { fail += 1u32 }
+                .Idle => {}
+            }
+        }
+    }
+    QuestStateHeader {
+        version: s.version
+        quest_count: s.quests.len().to_u32()
+        active_count: active
+        completed_count: comp
+        failed_count: fail
+    }
+}
+
+@deterministic
+pub fn quest_schema_json(book: QuestCatalog) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"type\":\"object\",\"properties\":{\"quests\":{\"type\":\"object\",\"properties\":{")
+    for qi in 0u64..book.quests.len() {
+        if qi > 0u64 { jb.push_byte(44u8) }
+        let qid = match book.quests.key_at(qi) { .Some(kv) => kv.to_owned(), .None => "" }
+        jb.push_key(qid)
+        if book.quests.val_at_view(qi) is .Some(q) {
+            let all = quest_all_objectives(q)
+            let obj_map = pe_codec.SortedMap.new<i64>()
+            for oi in 0u64..all.len() { let _ = obj_map.insert(all[oi].id.clone(), all[oi].target) }
+            jb.push_raw("{\"type\":\"object\",\"properties\":{\"counts\":{\"type\":\"object\",\"properties\":{")
+            for oi in 0u64..obj_map.len() {
+                if oi > 0u64 { jb.push_byte(44u8) }
+                let ok = match obj_map.key_at(oi) { .Some(k) => k.to_owned(), .None => "" }
+                let ov = match obj_map.val_at_view(oi) { .Some(v) => v.to_owned(), .None => 1i64 }
+                jb.push_key(ok)
+                jb.push_raw("{\"type\":\"integer\",\"minimum\":0,\"maximum\":")
+                jb.push_i64(ov)
+                jb.push_byte(125u8)
+            }
+            jb.push_raw("}},\"ended\":{\"type\":\"integer\",\"minimum\":0},\"reason\":{\"type\":\"string\",\"maxLength\":64},\"runs\":{\"type\":\"integer\",\"minimum\":0},\"stage\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":")
+            jb.push_u64(if q.stages.len() > 0u64 { q.stages.len() - 1u64 } else { 0u64 })
+            jb.push_raw("},\"started\":{\"type\":\"integer\",\"minimum\":0},\"status\":{\"type\":\"string\",\"enum\":[\"idle\",\"active\",\"completed\",\"failed\"]}},\"required\":[\"counts\",\"ended\",\"reason\",\"runs\",\"stage\",\"started\",\"status\"]}")
+        }
+    }
+    jb.push_raw("}},\"version\":{\"type\":\"integer\",\"enum\":[1]}},\"required\":[\"quests\",\"version\"]}")
+    jb.into_str()
+}
+
+@deterministic
+pub fn quest_status(book: QuestCatalog, s: QuestState, id: str) -> QuestStatus {
+    if !quest_within(book, s, id) { return .Unknown }
+    let .Some(entry) = s.quests.get_view(id) else { return .Unknown }
+    match entry.status {
+        .Active => .Active
+        .Completed => .Completed
+        .Failed => .Failed
+        .Idle => match quest_unmet_prereq(book, s, id) {
+            .Some(_) => .Locked
+            .None => .Available
+        }
+    }
+}
+
+@deterministic
+pub fn quest_stage(book: QuestCatalog, s: QuestState, id: str) -> str {
+    if !quest_within(book, s, id) { return "" }
+    let .Some(entry) = s.quests.get_view(id) else { return "" }
+    if !(entry.status is .Active) { return "" }
+    let .Some(def) = book.quests.get_view(id) else { return "" }
+    if entry.stage < def.stages.len() { def.stages[entry.stage].id.clone() } else { "" }
+}
+
+@deterministic
+pub fn quest_objective(book: QuestCatalog, s: QuestState, id: str, name: str) -> Option<ObjectiveStatus> {
+    if !quest_within(book, s, id) { return .None }
+    let .Some(def) = book.quests.get_view(id) else { return .None }
+    let .Some(entry) = s.quests.get_view(id) else { return .None }
+    let all = quest_all_objectives(def)
+    for i in 0u64..all.len() {
+        if all[i].id == name {
+            let c = map_get_i64(entry.counts, name, 0i64)
+            return .Some(ObjectiveStatus {
+                id: name.clone()
+                count: c
+                target: all[i].target
+                done: c >= all[i].target
+                optional: all[i].optional
+                fail: all[i].fail
+            })
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn quest_available(book: QuestCatalog, s: QuestState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..book.quests.len() {
+        let id = match book.quests.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if quest_startable(book, s, id) is .Ok(()) {
+            out.push(move id)
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn quest_start(book: QuestCatalog, mut s: QuestState, id: str, tick: u32) -> Result<QuestStartReply, KitError> {
+    kit_charge_fuel(3u64)
+    quest_startable(book, s, id)?
+    if !is_whole(tick.to_i64()) { return .Err(KitError.new("tick", id)) }
+    let .Some(def) = book.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    let prev_runs = match s.quests.get_view(id) { .Some(e) => e.runs, .None => 0u32 }
+    let entry = quest_fresh_entry(def, prev_runs)
+    entry.status = .Active
+    entry.started = tick
+    let _ = s.quests.insert(id.clone(), move entry)
+    let st_id = def.stages[0u64].id.clone()
+    let jb = world.JsonBuf.with_capacity(64u64)
+    jb.push_raw("{\"quest\":")
+    jb.push_str(id)
+    jb.push_byte(125u8)
+    let events = Vec.new<KitEvent>()
+    events.push(KitEvent.new("quest.started", jb.into_str()))
+    .Ok(QuestStartReply { quest: id.clone(), stage: move st_id, events: move events })
+}
+
+@deterministic
+pub fn quest_progress(
+    book: QuestCatalog,
+    mut s: QuestState,
+    id: str,
+    obj_name: str,
+    amount: i64,
+    tick: u32,
+) -> Result<QuestProgressReply, KitError> {
+    kit_charge_fuel(4u64)
+    if !quest_within(book, s, id) { return .Err(KitError.new("quest", id)) }
+    let .Some(def) = book.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    let .Some(entry) = s.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    if !(entry.status is .Active) { return .Err(KitError.new("inactive", id)) }
+    if !is_whole(amount) || amount <= 0i64 || !is_whole(tick.to_i64()) {
+        return .Err(KitError.new("quantity", obj_name))
+    }
+    let stage = def.stages[entry.stage]
+    let found_obj: Option<ObjectiveDef> = .None
+    for oi in 0u64..stage.objectives.len() {
+        if stage.objectives[oi].id == obj_name {
+            found_obj = .Some(stage.objectives[oi].clone_obj())
+            break
+        }
+    }
+    let .Some(obj) = found_obj else {
+        let reason = if entry.counts.contains(obj_name) { "stage" } else { "objective" }
+        return .Err(KitError.new(reason, obj_name))
+    }
+    if map_get_i64(entry.counts, obj_name, 0i64) >= obj.target {
+        return .Err(KitError.new("done", obj_name))
+    }
+    let events = Vec.new<KitEvent>()
+    let completed = Vec.new<str>()
+    let failed = Vec.new<str>()
+    let rewards = Vec.new<QuestRewardPaid>()
+    let target = obj.target
+    quest_credit(book, mut s, id, obj, amount, tick, mut events, mut completed, mut failed, mut rewards)
+    let final_count = match s.quests.get_view(id) {
+        .Some(e) => map_get_i64(e.counts, obj_name, 0i64)
+        .None => 0i64
+    }
+    .Ok(QuestProgressReply {
+        quest: id.clone()
+        objective: obj_name.clone()
+        count: final_count
+        target
+        completed: move completed
+        failed: move failed
+        rewards: move rewards
+        events: move events
+    })
+}
+
+/// Broadcasts a gameplay signal to every active quest whose current stage listens for it.
+@deterministic
+pub fn quest_notify(
+    book: QuestCatalog,
+    mut s: QuestState,
+    signal: str,
+    amount: i64,
+    tick: u32,
+) -> Result<QuestNotifyReply, KitError> {
+    kit_charge_fuel(4u64)
+    if signal.len() == 0u64 { return .Err(KitError.of("signal")) }
+    if !is_whole(amount) || amount <= 0i64 || !is_whole(tick.to_i64()) {
+        return .Err(KitError.new("quantity", signal))
+    }
+    let events = Vec.new<KitEvent>()
+    let completed = Vec.new<str>()
+    let failed = Vec.new<str>()
+    let rewards = Vec.new<QuestRewardPaid>()
+    let matched: u64 = 0u64
+
+    let qids = book.quests.keys_cloned()
+    for qi in 0u64..qids.len() {
+        let id = qids[qi]
+        let stage_idx: u64 = 0u64
+        let is_act = false
+        if s.quests.get_view(id) is .Some(entry) {
+            is_act = entry.status is .Active
+            stage_idx = entry.stage
+        }
+        if !is_act { continue }
+        let objs = match book.quests.get_view(id) {
+            .Some(def) => {
+                let st = def.stages[stage_idx]
+                let v = Vec.with_capacity<ObjectiveDef>(st.objectives.len())
+                for oi in 0u64..st.objectives.len() { v.push(st.objectives[oi].clone_obj()) }
+                move v
+            }
+            .None => Vec.new<ObjectiveDef>()
+        }
+        for oi in 0u64..objs.len() {
+            let o = objs[oi]
+            if o.on_signal != signal { continue }
+            let cur_cnt = match s.quests.get_view(id) {
+                .Some(e) => map_get_i64(e.counts, o.id, 0i64)
+                .None => o.target
+            }
+            if cur_cnt >= o.target { continue }
+            matched += 1u64
+            quest_credit(book, mut s, id, o, amount, tick, mut events, mut completed, mut failed, mut rewards)
+            // Stop scanning this quest if it ended or moved to another stage
+            let still_same = match s.quests.get_view(id) {
+                .Some(e) => (e.status is .Active) && e.stage == stage_idx
+                .None => false
+            }
+            if !still_same { break }
+        }
+    }
+    .Ok(QuestNotifyReply {
+        signal: signal.clone()
+        matched
+        completed: move completed
+        failed: move failed
+        rewards: move rewards
+        events: move events
+    })
+}
+
+@deterministic
+pub fn quest_fail(
+    book: QuestCatalog,
+    mut s: QuestState,
+    id: str,
+    reason: str,
+    tick: u32,
+) -> Result<QuestFailReply, KitError> {
+    if !quest_within(book, s, id) { return .Err(KitError.new("quest", id)) }
+    let entry = match s.quests.get_view(id) {
+        .Some(e) => e.clone_entry()
+        .None => return .Err(KitError.new("quest", id))
+    }
+    if !(entry.status is .Active) { return .Err(KitError.new("inactive", id)) }
+    if reason.len() == 0u64 || reason.len() > 64u64 || !is_whole(tick.to_i64()) {
+        return .Err(KitError.new("reason", id))
+    }
+    let fev = quest_end_entry(mut entry, id, .Failed, tick, reason)
+    let _ = s.quests.insert(id.clone(), move entry)
+    let events = Vec.new<KitEvent>(); events.push(move fev)
+    let failed = Vec.new<str>(); failed.push(id.clone())
+    .Ok(QuestFailReply { quest: id.clone(), failed: move failed, events: move events })
+}
+
+@deterministic
+pub fn quest_abandon(book: QuestCatalog, mut s: QuestState, id: str) -> Result<Vec<KitEvent>, KitError> {
+    if !quest_within(book, s, id) { return .Err(KitError.new("quest", id)) }
+    let .Some(def) = book.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    let .Some(entry) = s.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    if !(entry.status is .Active) { return .Err(KitError.new("inactive", id)) }
+    let runs = entry.runs
+    let _ = s.quests.insert(id.clone(), quest_fresh_entry(def, runs))
+    let jb = world.JsonBuf.with_capacity(64u64)
+    jb.push_raw("{\"quest\":")
+    jb.push_str(id)
+    jb.push_byte(125u8)
+    let events = Vec.new<KitEvent>(); events.push(KitEvent.new("quest.abandoned", jb.into_str()))
+    .Ok(move events)
+}
+
+/// Fails every active quest whose tick time limit has elapsed (`tick - started >= limit`).
+@deterministic
+pub fn quest_expire(book: QuestCatalog, mut s: QuestState, tick: u32) -> Result<QuestExpireReply, KitError> {
+    if !is_whole(tick.to_i64()) { return .Err(KitError.of("tick")) }
+    let events = Vec.new<KitEvent>()
+    let failed = Vec.new<str>()
+    let qids = book.quests.keys_cloned()
+    for qi in 0u64..qids.len() {
+        let id = qids[qi]
+        let .Some(def) = book.quests.get_view(id) else { continue }
+        if !def.has_limit || def.limit <= 0i64 { continue }
+        let entry = match s.quests.get_view(id) { .Some(e) => e.clone_entry(), .None => continue }
+        if !(entry.status is .Active) { continue }
+        let elapsed = tick.to_i64() - entry.started.to_i64()
+        if elapsed < def.limit { continue }
+        let fev = quest_end_entry(mut entry, id, .Failed, tick, "timeout")
+        let _ = s.quests.insert(id.clone(), move entry)
+        events.push(move fev)
+        failed.push(id.clone())
+    }
+    .Ok(QuestExpireReply { failed: move failed, events: move events })
+}
+
+@deterministic
+pub fn quest_describe(book: QuestCatalog, s: QuestState, id: str, tick_opt: Option<u32>) -> Option<QuestDescription> {
+    if !quest_within(book, s, id) { return .None }
+    let .Some(def) = book.quests.get_view(id) else { return .None }
+    let .Some(entry) = s.quests.get_view(id) else { return .None }
+    let active = entry.status is .Active
+    let all = quest_all_objectives(def)
+    let required: u64 = 0u64
+    let done: u64 = 0u64
+    for i in 0u64..all.len() {
+        if obj_needed(all[i]) {
+            required += 1u64
+            if map_get_i64(entry.counts, all[i].id, 0i64) >= all[i].target { done += 1u64 }
+        }
+    }
+    let remaining: i64 = match tick_opt {
+        .Some(tk) => {
+            if active && def.has_limit && def.limit > 0i64 {
+                let left = def.limit - (tk.to_i64() - entry.started.to_i64())
+                if left < 0i64 { 0i64 } else { left }
+            } else { -1i64 }
+        }
+        .None => -1i64
+    }
+    let objs = Vec.new<ObjectiveStatus>()
+    if active && entry.stage < def.stages.len() {
+        let cur = def.stages[entry.stage]
+        for oi in 0u64..cur.objectives.len() {
+            if quest_objective(book, s, id, cur.objectives[oi].id) is .Some(os) {
+                objs.push(move os)
+            }
+        }
+    }
+    .Some(QuestDescription {
+        quest: id.clone()
+        status: quest_status(book, s, id)
+        stage: if active && entry.stage < def.stages.len() { def.stages[entry.stage].id.clone() } else { "" }
+        index: entry.stage
+        stages: def.stages.len()
+        done
+        required
+        started: entry.started
+        ended: entry.ended
+        runs: entry.runs
+        reason: entry.reason.clone()
+        remaining
+        objectives: move objs
+    })
+}
+
+@deterministic
+pub fn quest_journal(
+    book: QuestCatalog,
+    s: QuestState,
+    filter_status: Option<QuestStatus>,
+    tick_opt: Option<u32>,
+) -> Vec<QuestDescription> {
+    let rows = Vec.new<QuestDescription>()
+    for qi in 0u64..book.quests.len() {
+        let id = match book.quests.key_at(qi) { .Some(kv) => kv.to_owned(), .None => "" }
+        if quest_describe(book, s, id, tick_opt) is .Some(row) {
+            let keep = match filter_status {
+                .Some(want) => row.status == want
+                .None => true
+            }
+            if keep { rows.push(move row) }
+        }
+    }
+    rows
+}
+
+/// Rejects any `QuestState` that `book` could not have produced.
+@deterministic
+pub fn quest_check(book: QuestCatalog, s: QuestState) -> Result<(), KitError> {
+    if s.version != QUEST_VERSION { return .Err(KitError.of("state")) }
+    if !maps_same_keys(book.quests, s.quests) { return .Err(KitError.of("quest")) }
+    for qi in 0u64..book.quests.len() {
+        let id = match book.quests.key_at(qi) { .Some(kv) => kv.to_owned(), .None => "" }
+        let .Some(def) = book.quests.val_at_view(qi) else { return .Err(KitError.new("quest", id)) }
+        let .Some(e) = s.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+        if e.stage >= def.stages.len() { return .Err(KitError.new("stage", id)) }
+        if !is_whole(e.started.to_i64()) || !is_whole(e.ended.to_i64()) || !is_whole(e.runs.to_i64()) || e.reason.len() > 64u64 {
+            return .Err(KitError.new("status", id))
+        }
+        let all = quest_all_objectives(def)
+        let expected = pe_codec.SortedMap.new<i64>()
+        for oi in 0u64..all.len() { let _ = expected.insert(all[oi].id.clone(), all[oi].target) }
+        if !maps_same_keys(expected, e.counts) {
+            return .Err(KitError.new("objective", id))
+        }
+        for oi in 0u64..all.len() {
+            let cnt = map_get_i64(e.counts, all[oi].id, -1i64)
+            if !is_whole(cnt) || cnt > all[oi].target {
+                return .Err(KitError.new("quantity", all[oi].id))
+            }
+        }
+    }
+    .Ok(())
+}
+
+@deterministic
+pub fn quest_state_to_json(s: QuestState) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"quests\":{")
+    for qi in 0u64..s.quests.len() {
+        if qi > 0u64 { jb.push_byte(44u8) }
+        let qid = match s.quests.key_at(qi) { .Some(kv) => kv.to_owned(), .None => "" }
+        jb.push_key(qid)
+        if s.quests.val_at_view(qi) is .Some(e) {
+            jb.push_raw("{\"counts\":{")
+            for ci in 0u64..e.counts.len() {
+                if ci > 0u64 { jb.push_byte(44u8) }
+                let ok = match e.counts.key_at(ci) { .Some(k) => k.to_owned(), .None => "" }
+                let ov = match e.counts.val_at_view(ci) { .Some(v) => v.to_owned(), .None => 0i64 }
+                jb.push_key(ok)
+                jb.push_i64(ov)
+            }
+            jb.push_raw("},\"ended\":")
+            jb.push_u32(e.ended)
+            jb.push_raw(",\"reason\":")
+            jb.push_str(e.reason)
+            jb.push_raw(",\"runs\":")
+            jb.push_u32(e.runs)
+            jb.push_raw(",\"stage\":")
+            jb.push_u64(e.stage)
+            jb.push_raw(",\"started\":")
+            jb.push_u32(e.started)
+            jb.push_raw(",\"status\":")
+            jb.push_str(e.status.as_str())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("},\"version\":")
+    jb.push_u32(s.version)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+@deterministic
+pub fn quest_state_from_json(json: str) -> Result<QuestState, KitError> {
+    let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return .Err(KitError.of("state")) }
+    let ver = match v.get_view("version") {
+        .Some(vv) => match json_as_exact_i64(vv) {
+            .Some(n) => if n >= 0i64 && n <= MAX_WHOLE { n.to_u32() } else { return .Err(KitError.of("state")) }
+            .None => return .Err(KitError.of("state"))
+        }
+        .None => return .Err(KitError.of("state"))
+    }
+    let quests = pe_codec.SortedMap.new<QuestEntry>()
+    match v.get_view("quests") {
+        .Some(.Object { keys, values }) => {
+            for qi in 0u64..keys.len() {
+                let qid = keys[qi].clone()
+                let qv = values[qi]
+                let st_str = match qv.get_view("status") {
+                    .Some(sv) => match json_as_str(sv) { .Some(s) => move s, .None => return .Err(KitError.new("status", qid)) }
+                    .None => return .Err(KitError.new("status", qid))
+                }
+                let status = match QuestStoredStatus.parse(st_str) {
+                    .Some(st) => st
+                    .None => return .Err(KitError.new("status", qid))
+                }
+                let stage = match qv.get_view("stage") {
+                    .Some(sv) => match json_as_exact_i64(sv) {
+                        .Some(n) => if is_whole(n) { n.to_u64() } else { return .Err(KitError.new("stage", qid)) }
+                        .None => return .Err(KitError.new("stage", qid))
+                    }
+                    .None => return .Err(KitError.new("stage", qid))
+                }
+                let started = match qv.get_view("started") {
+                    .Some(sv) => match json_as_exact_i64(sv) {
+                        .Some(n) => if is_whole(n) { n.to_u32() } else { return .Err(KitError.new("status", qid)) }
+                        .None => return .Err(KitError.new("status", qid))
+                    }
+                    .None => return .Err(KitError.new("status", qid))
+                }
+                let ended = match qv.get_view("ended") {
+                    .Some(sv) => match json_as_exact_i64(sv) {
+                        .Some(n) => if is_whole(n) { n.to_u32() } else { return .Err(KitError.new("status", qid)) }
+                        .None => return .Err(KitError.new("status", qid))
+                    }
+                    .None => return .Err(KitError.new("status", qid))
+                }
+                let runs = match qv.get_view("runs") {
+                    .Some(sv) => match json_as_exact_i64(sv) {
+                        .Some(n) => if is_whole(n) { n.to_u32() } else { return .Err(KitError.new("status", qid)) }
+                        .None => return .Err(KitError.new("status", qid))
+                    }
+                    .None => return .Err(KitError.new("status", qid))
+                }
+                let reason = match qv.get_view("reason") {
+                    .Some(sv) => match json_as_str(sv) { .Some(s) => move s, .None => return .Err(KitError.new("status", qid)) }
+                    .None => return .Err(KitError.new("status", qid))
+                }
+                let counts = pe_codec.SortedMap.new<i64>()
+                match qv.get_view("counts") {
+                    .Some(.Object { keys: ckeys, values: cvals }) => {
+                        for ci in 0u64..ckeys.len() {
+                            let cv = match json_as_exact_i64(cvals[ci]) {
+                                .Some(n) => n
+                                .None => return .Err(KitError.new("quantity", ckeys[ci]))
+                            }
+                            let _ = counts.insert(ckeys[ci].clone(), cv)
+                        }
+                    }
+                    _ => return .Err(KitError.new("status", qid))
+                }
+                let _ = quests.insert(move qid, QuestEntry { status, stage, counts: move counts, started, ended, runs, reason: move reason })
+            }
+        }
+        _ => return .Err(KitError.of("state"))
+    }
+    .Ok(QuestState { version: ver, quests: move quests })
+}
+
+@deterministic
+pub fn quest_save(s: QuestState) -> SaveSection {
+    SaveSection.new(QUEST_VERSION, quest_state_to_json(s))
+}
+
+@deterministic
+pub fn quest_contract() -> SectionContract {
+    SectionContract.exact(QUEST_VERSION)
+}
+
+@deterministic
+pub fn quest_restore(book: QuestCatalog, section: SaveSection) -> Result<QuestRestoreReply, KitError> {
+    let up = saves_upgrade_section(section, quest_contract())?
+    let parsed = quest_state_from_json(up.data_json)?
+    quest_check(book, parsed)?
+    let jb = world.JsonBuf.with_capacity(48u64)
+    jb.push_raw("{\"quests\":")
+    jb.push_u64(parsed.quests.len())
+    jb.push_byte(125u8)
+    let events = Vec.new<KitEvent>()
+    events.push(KitEvent.new("quest.restored", jb.into_str()))
+    .Ok(QuestRestoreReply { state: move parsed, events: move events })
+}
+
+// ---------------------------------------------------------------------------
+// Port of `kits/quest/example.json`
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn quest_example_catalog() -> QuestCatalog {
+    let b = QuestCatalog.new()
+
+    // lamp: gather (herbs:3, oil:optional) -> deliver (keeper:1), reward: { coin: 20 }
+    let s1_objs = Vec.new<ObjectiveDef>()
+    s1_objs.push(ObjectiveDef.new("herbs", "herb.picked", 3i64, .Required))
+    s1_objs.push(ObjectiveDef.new("oil", "oil.found", 1i64, .Optional))
+    let s2_objs = Vec.new<ObjectiveDef>()
+    s2_objs.push(ObjectiveDef.new("keeper", "keeper.met", 1i64, .Required))
+    let lamp_stages = Vec.new<StageDef>()
+    lamp_stages.push(StageDef { id: "gather", objectives: move s1_objs })
+    lamp_stages.push(StageDef { id: "deliver", objectives: move s2_objs })
+    let lamp = QuestDef.new(move lamp_stages)
+    lamp.has_reward = true
+    let _ = lamp.reward.insert("coin", 20i64)
+    let _ = b.quests.insert("lamp", move lamp)
+
+    // gate: requires ["lamp"], cross (light:1, alarm:2 fail)
+    let g_objs = Vec.new<ObjectiveDef>()
+    g_objs.push(ObjectiveDef.new("light", "gate.lit", 1i64, .Required))
+    g_objs.push(ObjectiveDef.new("alarm", "guard.alerted", 2i64, .Fail))
+    let g_stages = Vec.new<StageDef>()
+    g_stages.push(StageDef { id: "cross", objectives: move g_objs })
+    let gate = QuestDef.new(move g_stages)
+    gate.prereqs.push("lamp")
+    let _ = b.quests.insert("gate", move gate)
+
+    // rounds: repeatable, limit 50, walk (posts:2)
+    let r_objs = Vec.new<ObjectiveDef>()
+    r_objs.push(ObjectiveDef.new("posts", "post.checked", 2i64, .Required))
+    let r_stages = Vec.new<StageDef>()
+    r_stages.push(StageDef { id: "walk", objectives: move r_objs })
+    let rounds = QuestDef.new(move r_stages)
+    rounds.repeatable = true
+    rounds.has_limit = true
+    rounds.limit = 50i64
+    let _ = b.quests.insert("rounds", move rounds)
+
+    b
+}

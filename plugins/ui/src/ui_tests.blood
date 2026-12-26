@@ -1,0 +1,290 @@
+/// Comprehensive test suite for `pe-ui`:
+/// - Dormancy & activation rules matching `plugins/ui/src/sim.rs` (`f51dca77f`) 1:1
+/// - Byte-exact `PEUI` v1 `PluginState` snapshot / atomic corrupt-reject restore / BLAKE3 digest
+/// - Long screen IDs (> 256 bytes, up to 2048 bytes)
+/// - `RenderPlugin` zero-GPU-allocation dormancy + active `Overlay` pass + glyph/image patch uploads
+/// - WGSL byte-for-byte layout lockstep (`interface.UiDraw` 128B std430, `interface.UiDisplayUniform`
+///   32B std140, `UiSurfaceRecordGpu` 128B std430 matching `ui.wgsl` + `ui-surface.wgsl`)
+/// - All 7 `AuthorPlugin` commands + `Grant` checks + unused control field check + `ui.test` replay
+/// - `pkg/verify` property-based tests & `wasm_session` smoke test
+namespace pe_ui
+
+test "ui_plugin_is_dormant_on_blank_and_disabled_projects" {
+    let proj = UiProjectView.default()
+    assert !is_project_active(proj)
+    assert !is_project_used(proj)
+
+    // Authored project.ui keeps SimPlugin dormant unless plugin_configs["ui"] enables it.
+    proj.ui_source_json = .Some("{\"jsx\":\"function view(){return <screen/>}\"}")
+    assert !is_project_active(proj)
+    assert is_project_used(proj)
+
+    proj.ui_plugin_config_json = .Some("false")
+    assert !is_project_active(proj)
+
+    proj.ui_plugin_config_json = .Some("{\"enabled\":false}")
+    assert !is_project_active(proj)
+
+    proj.ui_plugin_config_json = .Some("true")
+    assert is_project_active(proj)
+
+    proj.ui_plugin_config_json = .Some("{\"enabled\":true,\"initialScreen\":\"hud\"}")
+    assert is_project_active(proj)
+}
+
+test "ui_plugin_init_post_physics_and_deterministic_peui_snapshot_restore" {
+    let proj = UiProjectView.default()
+    proj.ui_source_json = .Some("{\"jsx\":\"function view(){return <screen id='hud'/>}\"}")
+    let cfg = "{\"enabled\":true,\"initialScreen\":\"menu\",\"revision\":3}"
+    let st = UiPluginState.from_init(proj, cfg, 42u32)?
+    assert st.tick == 0u32
+    assert st.seed == 42u32
+    assert st.revision == 3u64
+    assert st.has_ui
+    assert st.active_screen == "menu"
+    assert st.source_digest.len() == 64u64
+    assert st.update_count == 0u64
+
+    let sim_plugin = UiSimPlugin {}
+    for tick in 1u32..=2u32 {
+        let tctx = pe_plugin.SimTickCtx {
+            tick
+            dt: 1.0f32 / 60.0f32
+            seed: 42u32
+            origin: pe_math.Vec3.zero()
+        }
+        pe_plugin.SimPlugin.post_physics(sim_plugin, mut st, tctx)?
+    }
+    st.set_active_screen("playing")?
+
+    let bytes_a = pe_plugin.PluginState.snapshot(st)
+    let digest_a = pe_plugin.PluginState.digest(st)
+    // Verify exact `PEUI` v1 header bytes
+    assert bytes_a[0u64] == 80u8 && bytes_a[1u64] == 69u8 && bytes_a[2u64] == 85u8 && bytes_a[3u64] == 73u8
+    assert bytes_a[4u64] == 1u8 && bytes_a[5u64] == 0u8 && bytes_a[6u64] == 0u8 && bytes_a[7u64] == 0u8
+
+    let restored = UiPluginState.default()
+    pe_plugin.PluginState.restore(mut restored, bytes_a.view_of())?
+    assert restored.tick == 2u32
+    assert restored.seed == 42u32
+    assert restored.revision == 4u64
+    assert restored.has_ui
+    assert restored.active_screen == "playing"
+    assert restored.update_count == 2u64
+    assert pe_plugin.PluginState.snapshot(restored) == bytes_a
+    assert pe_plugin.PluginState.digest(restored) == digest_a
+
+    // Atomic corrupt snapshot rejection
+    let before = restored.clone_state()
+    let bad_magic: [u8; 4] = [66u8, 65u8, 68u8, 33u8]
+    assert (try pe_plugin.PluginState.restore(mut restored, bad_magic)).is_err()
+    assert (try pe_plugin.PluginState.restore(mut restored, bytes_a.view_of()[0u64..(bytes_a.len() - 1u64)])).is_err()
+
+    let with_trailing = Vec.with_capacity<u8>(bytes_a.len() + 1u64)
+    for i in 0u64..bytes_a.len() { with_trailing.push(bytes_a[i]) }
+    with_trailing.push(0xaau8)
+    assert (try pe_plugin.PluginState.restore(mut restored, with_trailing.view_of())).is_err()
+
+    let bad_ver = Vec.with_capacity<u8>(bytes_a.len())
+    for i in 0u64..bytes_a.len() { bad_ver.push(bytes_a[i]) }
+    bad_ver[4u64] = 99u8
+    assert (try pe_plugin.PluginState.restore(mut restored, bad_ver.view_of())).is_err()
+    assert restored == before
+}
+
+test "ui_plugin_state_accepts_long_screen_ids_over_256_bytes_and_registers" {
+    let st = UiPluginState.default()
+    let long_s = ""
+    for _i in 0u64..60u64 { long_s.push("nested/") } // 420 bytes > 256
+    assert long_s.len() == 420u64
+    st.set_active_screen(long_s)?
+    let bytes = pe_plugin.PluginState.snapshot(st)
+    let rt = UiPluginState.default()
+    pe_plugin.PluginState.restore(mut rt, bytes.view_of())?
+    assert rt.active_screen == long_s
+
+    let reg = pe_plugin.SimRegistry.new()
+    reg.register("ui", Vec.new<str>(), Vec.new<str>())?
+    assert reg.order().len() == 1u64 && reg.order()[0u64] == "ui"
+}
+
+test "ui_wgsl_gpu_layout_lockstep_against_ui_and_ui_surface_wgsl" {
+    // 1. `interface.UiDraw` == `ui.wgsl::Draw` (8 x vec4f = 128 B, align 16, std430)
+    assert std.mem.size_of<interface.UiDraw>() == 128u64
+    assert std.GpuLayout.gpu_size<interface.UiDraw>() == 128u64
+    assert std.GpuLayout.gpu_align<interface.UiDraw>() == 16u64
+    // 2. `interface.UiDisplayUniform` == `ui.wgsl::Display` (2 x vec4f = 32 B, align 16, std140)
+    assert std.mem.size_of<interface.UiDisplayUniform>() == 32u64
+    assert std.GpuLayout.gpu_size<interface.UiDisplayUniform>() == 32u64
+    assert std.GpuLayout.gpu_align<interface.UiDisplayUniform>() == 16u64
+    // 3. `UiSurfaceRecordGpu` == `ui-surface.wgsl` tail record (8 x vec4f = 128 B, align 16, std430)
+    assert std.mem.size_of<UiSurfaceRecordGpu>() == 128u64
+    assert std.GpuLayout.gpu_size<UiSurfaceRecordGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<UiSurfaceRecordGpu>() == 16u64
+
+    // Verify all 6 @group(0) bindings matching ui.wgsl bindings 0..=5
+    let entries = ui_bind_group_layout_entries()
+    for i in 0u64..6u64 {
+        assert entries[i].binding == i.to_u32()
+    }
+}
+
+test "ui_render_plugin_dormancy_and_active_overlay_gpu_encoding" {
+    let rp = UiRenderPlugin {}
+    assert pe_plugin.RenderPlugin.id(rp).as_str() == "ui"
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 1u64 && stages[0u64] == .Overlay
+
+    // Dormant render instance: zero GPU allocations and zero passes
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    assert !inst.has_gpu_resources()
+    assert inst.gpu_bytes() == 0u64
+    let dormant_sim = UiPluginState.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant_sim, pe_plugin.FrameView.default())?
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    let pctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Overlay, mut enc0, pctx)?
+    assert enc0.stream.draw_calls == 0u32
+    assert inst.passes_encoded == 0u64
+
+    // Active render instance with live `interface.Atlas` draws + synthetic glyph patch upload
+    let sess = build_sample_menu_session(1280.0f32, 720.0f32, 42u32)?
+    assert sess.atlas.quads.len() > 0u64
+    // Push a deterministic 4x4 glyph patch to exercise `queue_write_texture`
+    sess.atlas.patches.push(interface.Patch {
+        page: .Some(0u64)
+        origin: [2u32, 2u32]
+        size: [4u32, 4u32]
+        pixels: Vec.filled<u8>(16u64, 255u8)
+    })
+    dev.begin_frame()
+    inst.prepare_atlas(mut dev, sess.sim, mut sess.atlas, pe_plugin.FrameView.default(), 1.0f32, false)?
+    assert inst.has_gpu_resources()
+    assert inst.gpu_bytes() > 0u64
+    assert inst.glyph_uploads == 1u64
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Overlay, mut enc1, pctx)?
+    assert enc1.stream.draw_calls == 1u32
+    assert inst.passes_encoded == 1u64
+    let fence = dev.queue_submit(enc1) catch { _ => { assert false; return } }
+    assert dev.complete_fence(fence)
+}
+
+test "ui_author_plugin_all_7_commands_grants_controls_and_replay" {
+    let ap = UiAuthorPlugin {}
+    assert pe_plugin.AuthorPlugin.id(ap).as_str() == "ui"
+
+    let creg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut creg)?
+    assert creg.len() == 7u64
+    assert creg.contains("ui.set") && creg.contains("ui.read") && creg.contains("ui.bindings")
+        && creg.contains("ui.schema") && creg.contains("ui.transform")
+        && creg.contains("ui.test") && creg.contains("ui.reload")
+
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut sreg)?
+    assert sreg.contains("ui")
+
+    // Grant enforcement: read-only session cannot call `ui.set` or `ui.test`
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-0")
+    assert (try pe_plugin.dispatch_author_command(ap, creg, mut ro_ctx, "ui.set", "{\"source\":{}}")).is_err()
+    assert (try pe_plugin.dispatch_author_command(ap, creg, mut ro_ctx, "ui.test", "{}")).is_err()
+
+    // Full grant session: exercise all 7 commands
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-1")
+
+    // 1. ui.schema
+    let s_raw = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.schema", "{}")?
+    let sv = std.json.Value.parse(s_raw) catch { std.json.Bad { .. } => { assert false; .Null } }
+    assert sv.get_view("renderer") is .Some(.Str { value: "wgpu" })
+    assert sv.get_view("layout") is .Some(.Str { value: "Taffy" })
+
+    // 2. ui.set — unread control field rejection (matching Rust `a_control_field_that_nothing_reads_is_named`)
+    let bad_ctrl = "{\"source\":{\"presentation\":{\"controls\":{\"move\":false,\"actions\":[{\"id\":\"jump\",\"label\":\"Jump\",\"binding\":\"Space\"}]}}}}"
+    let bad_res = try pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.set", bad_ctrl)
+    assert bad_res.is_err()
+
+    let good_src = "{\"source\":{\"jsx\":\"function view(u){return <screen id='menu'><button id='begin' onPress='start'>Play</button></screen>}\",\"css\":\"screen { align-items:center; justify-content:center } button { background:#e5cd97; padding:20px; color:#12161c }\",\"presentation\":{\"controls\":{\"cursor\":\"captured\",\"actions\":[{\"id\":\"jump\",\"label\":\"Jump\",\"key\":\"Space\"}]}}}}"
+    let set_raw = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.set", good_src)?
+    let set_v = std.json.Value.parse(set_raw) catch { std.json.Bad { .. } => { assert false; .Null } }
+    let styles_n: u64 = match set_v.get_view("styles") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+    assert styles_n == 2u64
+
+    // 3. ui.read
+    let read_raw = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.read", "{}")?
+    assert interface.str_contains(read_raw, "begin")
+
+    // 4. ui.transform
+    let tf_raw = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.transform", "{}")?
+    assert interface.str_contains(tf_raw, "__jsx")
+
+    // 5. ui.bindings with remap
+    let bind_raw = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.bindings", "{\"remap\":{\"jump+\":\"KeyF\"}}")?
+    assert interface.str_contains(bind_raw, "KeyF")
+    assert interface.str_contains(bind_raw, "captured")
+
+    // 6. ui.test deterministic replay
+    let test_raw = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.test", "{\"inputs\":[{\"type\":\"focus\",\"node\":\"begin\",\"atMs\":16},{\"type\":\"activate\",\"node\":\"begin\",\"atMs\":32}]}")?
+    let tv = std.json.Value.parse(test_raw) catch { std.json.Bad { .. } => { assert false; .Null } }
+    assert interface.str_contains(test_raw, "\"name\":\"start\"")
+    assert tv.get_view("semantics") is .Some(.List { .. })
+
+    // 7. ui.reload manifest SHA-256 check
+    let payload = "pui-test-payload"
+    let sha = pe_codec.sha256_str(payload)
+    let ok_rel = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.reload", "{\"build\":\"b1\",\"manifestSha256\":\"${sha}\",\"payloadBytes\":\"${payload}\"}")?
+    assert interface.str_contains(ok_rel, "\"swapped\":true")
+    assert (try pe_plugin.dispatch_author_command(ap, creg, mut ctx, "ui.reload", "{\"build\":\"b1\",\"manifestSha256\":\"0000\",\"payloadBytes\":\"${payload}\"}")).is_err()
+}
+
+test "verify_pbt_peui_snapshot_roundtrip_and_replay_determinism" {
+    verify.property(seed: 20261226u64, trials: 64u64) { mut t =>
+        let tick = t.uint_span(0u64, 10000u64).to_u32()
+        let seed = t.uint_span(0u64, 100000u64).to_u32()
+        let rev = t.uint_span(0u64, 500u64)
+        let has_ui = t.uint_span(0u64, 1u64) == 1u64
+        let scr_idx = t.uint_span(0u64, 3u64)
+        let screen = if scr_idx == 0u64 { "" } else if scr_idx == 1u64 { "menu" } else if scr_idx == 2u64 { "hud/combat" } else { "pause" }
+        let st = UiPluginState {
+            tick
+            seed
+            revision: rev
+            has_ui
+            active_screen: screen.clone()
+            source_digest: if has_ui { pe_codec.digest_str(screen) } else { "" }
+            update_count: tick.to_u64()
+        }
+        let b1 = pe_plugin.PluginState.snapshot(st)
+        let d1 = pe_plugin.PluginState.digest(st)
+        let rt = UiPluginState.default()
+        if (try pe_plugin.PluginState.restore(mut rt, b1.view_of())).is_err() { return false }
+        let b2 = pe_plugin.PluginState.snapshot(rt)
+        let d2 = pe_plugin.PluginState.digest(rt)
+        b1 == b2 && d1 == d2 && rt == st
+    }
+}
+
+test "ui_wasm_session_native_smoke_and_replay_determinism" {
+    let h1: [u8; 64] = [0u8; 64]
+    let h2: [u8; 64] = [0u8; 64]
+    assert run_ui_replay_digest(1280u32, 720u32, 10u32, mut h1) == 64u32
+    assert run_ui_replay_digest(1280u32, 720u32, 10u32, mut h2) == 64u32
+    assert std.text.from_utf8_lossy(h1) == std.text.from_utf8_lossy(h2)
+
+    let hd = ui_session_open(1280u32, 720u32)
+    assert hd != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert ui_session_frame(hd, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert ui_session_frame(hd, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert ui_session_quad_count(hd) > 0u32
+    assert hdr[5u64] == 1u32 // 1 draw call at RenderStage.Overlay
+    let sdig: [u8; 64] = [0u8; 64]
+    let ddig: [u8; 64] = [0u8; 64]
+    assert ui_session_state_digest(hd, mut sdig) == 64u32
+    assert ui_session_draw_digest(hd, mut ddig) == 64u32
+    assert ui_session_close(hd)
+}

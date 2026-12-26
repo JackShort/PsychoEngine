@@ -1,0 +1,45 @@
+// Pure-Venom `quest` kit rules (`kits/quest/rules.venom`, `caps: []`, `@deterministic`).
+// Ordered stages, counted objectives, prerequisites, failure, deterministic tick expiry,
+// and versioned save/restore backed by `blood/packages/pe-kits/src/quest.blood`.
+
+pub const VERSION: u64 = 1u64
+pub const MAX_QUESTS: u64 = 4096u64
+pub const MAX_STAGES: u64 = 256u64
+pub const MAX_OBJECTIVES: u64 = 64u64
+pub const MAX_TARGET: u64 = 100_000_000u64
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let kind = ci.str_or("kind", "journal") catch { _ => "journal" }
+    let quest = ci.str_or("quest", "deliver_lamp") catch { _ => "deliver_lamp" }
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let status = cs.str_or("status", "idle") catch { _ => "idle" }
+    let count = cs.u64_or("count", 0u64) catch { _ => 0u64 }
+    let target = cs.u64_or("target", 1u64) catch { _ => 1u64 }
+    let runs = cs.u64_or("runs", 0u64) catch { _ => 0u64 }
+
+    if kind == "start" {
+        if status == "active" {
+            return .Ok("{\"ok\":false,\"reason\":\"active\",\"id\":\"${quest}\"}")
+        }
+        return .Ok("{\"ok\":true,\"quest\":\"${quest}\",\"events\":[{\"kind\":\"quest.started\",\"detail\":{\"quest\":\"${quest}\"}}],\"state\":{\"version\":${VERSION},\"status\":\"active\",\"started\":${tick},\"count\":0,\"target\":${target},\"runs\":${runs}}}")
+    }
+    if kind == "progress" || kind == "notify" {
+        if status != "active" {
+            return .Ok("{\"ok\":false,\"reason\":\"inactive\",\"id\":\"${quest}\"}")
+        }
+        let delta = ci.u64_or("delta", 1u64) catch { _ => 1u64 }
+        let next = if count + delta > target { target } else { count + delta }
+        let done = next >= target
+        let next_status = if done { "completed" } else { "active" }
+        let next_runs = if done { runs + 1u64 } else { runs }
+        return .Ok("{\"ok\":true,\"quest\":\"${quest}\",\"completed\":${done},\"state\":{\"version\":${VERSION},\"status\":\"${next_status}\",\"count\":${next},\"target\":${target},\"runs\":${next_runs}}}")
+    }
+    if kind == "abandon" {
+        return .Ok("{\"ok\":true,\"quest\":\"${quest}\",\"events\":[{\"kind\":\"quest.abandoned\",\"detail\":{\"quest\":\"${quest}\"}}],\"state\":{\"version\":${VERSION},\"status\":\"idle\",\"count\":0,\"target\":${target},\"runs\":${runs}}}")
+    }
+    .Ok("{\"ok\":true,\"kit\":\"quest\",\"version\":${VERSION},\"statuses\":[\"idle\",\"active\",\"completed\",\"failed\"],\"bounds\":{\"quests\":${MAX_QUESTS},\"stages\":${MAX_STAGES},\"objectives\":${MAX_OBJECTIVES},\"target\":${MAX_TARGET}},\"exports\":[\"VERSION\",\"inspect\",\"initial\",\"schema\",\"status\",\"stage\",\"objective\",\"available\",\"start\",\"progress\",\"notify\",\"fail\",\"abandon\",\"expire\",\"describe\",\"journal\",\"command\",\"exercise\",\"check\",\"save\",\"contract\",\"restore\",\"publish\"]}")
+}

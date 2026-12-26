@@ -85,8 +85,8 @@ class Picture:
 
 
 def study(engine, out, name):
-    code = with_libraries(FLUIDS / "examples/study.psy")
-    game = with_libraries(FLUIDS / "examples/study.game.psy")
+    code = with_libraries(FLUIDS / "examples/study.venom")
+    game = with_libraries(FLUIDS / "examples/study.game.venom")
     return Studio(engine, out, name, code, dict(gameplay=game, modules={}, data=dict(name=name)))
 
 

@@ -1,0 +1,279 @@
+/// Unit, determinism (`SimPool` 1T==2T==4T==8T), and `verify` property tests for `unwrap`.
+/// Ports every test from `crates/unwrap/src/{tests.rs,grow.rs}` (`f51dca77f`) and adds
+/// curved-cylinder unrolling, organic sphere LSCM+ARAP flattening, atlas packing, and PBT.
+namespace unwrap
+
+@deterministic
+priv fn make_box(size: DVec3) -> Shape {
+    let points = Vec.with_capacity<DVec3>(8u64)
+    for i in 0u32..8u32 {
+        let x = (i & 1u32).to_f64() * size.x
+        let y = ((i >> 1u32) & 1u32).to_f64() * size.y
+        let z = (i >> 2u32).to_f64() * size.z
+        points.push(DVec3.new(x, y, z))
+    }
+    let sides: [[u32; 4]; 6] = [
+        [0u32, 2u32, 3u32, 1u32],
+        [4u32, 5u32, 7u32, 6u32],
+        [0u32, 1u32, 5u32, 4u32],
+        [2u32, 6u32, 7u32, 3u32],
+        [0u32, 4u32, 6u32, 2u32],
+        [1u32, 3u32, 7u32, 5u32],
+    ]
+    let triangles = Vec.with_capacity<[u32; 3]>(12u64)
+    let owner = Vec.with_capacity<u32>(12u64)
+    for s in 0u64..6u64 {
+        let q = sides[s]
+        triangles.push([q[0u64], q[1u64], q[2u64]])
+        triangles.push([q[0u64], q[2u64], q[3u64]])
+        owner.push(s.to_u32())
+        owner.push(s.to_u32())
+    }
+    let kinds = Vec.filled<SurfaceKind>(6u64, SurfaceKind.Flat)
+    Shape.new(move points, move triangles, move owner, move kinds)
+}
+
+@deterministic
+priv fn make_cylinder(radius: f64, height: f64, segs: u32) -> Shape {
+    let points = Vec.new<DVec3>()
+    let triangles = Vec.new<[u32; 3]>()
+    let owner = Vec.new<u32>()
+    let half_h = height * 0.5
+    let tau = pe_math.TAU_F64
+    for i in 0u32..segs {
+        let ang = tau * i.to_f64() / segs.to_f64()
+        let (s, c) = std.f64.sin_cos(ang)
+        points.push(DVec3.new(c * radius, -half_h, s * radius))
+    }
+    for i in 0u32..segs {
+        let ang = tau * i.to_f64() / segs.to_f64()
+        let (s, c) = std.f64.sin_cos(ang)
+        points.push(DVec3.new(c * radius, half_h, s * radius))
+    }
+    let bot_c = points.len().to_u32()
+    points.push(DVec3.new(0.0, -half_h, 0.0))
+    let top_c = points.len().to_u32()
+    points.push(DVec3.new(0.0, half_h, 0.0))
+
+    for i in 0u32..segs {
+        let j = (i + 1u32) % segs
+        // Side (outward CCW viewed from outside)
+        triangles.push([i, i + segs, j + segs]); owner.push(0u32)
+        triangles.push([i, j + segs, j]); owner.push(0u32)
+        // Bottom cap (-Y normal)
+        triangles.push([bot_c, i, j]); owner.push(1u32)
+        // Top cap (+Y normal)
+        triangles.push([top_c, j + segs, i + segs]); owner.push(2u32)
+    }
+    let kinds = Vec.with_capacity<SurfaceKind>(3u64)
+    kinds.push(SurfaceKind.Curved)
+    kinds.push(SurfaceKind.Flat)
+    kinds.push(SurfaceKind.Flat)
+    Shape.new(move points, move triangles, move owner, move kinds)
+}
+
+@deterministic
+priv fn make_free_sphere(radius: f64, rings: u32, segs: u32) -> Shape {
+    let points = Vec.new<DVec3>()
+    let triangles = Vec.new<[u32; 3]>()
+    let owner = Vec.new<u32>()
+    let pi = pe_math.PI_F64
+    let tau = pe_math.TAU_F64
+
+    points.push(DVec3.new(0.0, -radius, 0.0))
+    for r in 1u32..rings {
+        let phi = -pi * 0.5 + pi * r.to_f64() / rings.to_f64()
+        let (sp, cp) = std.f64.sin_cos(phi)
+        for s in 0u32..segs {
+            let theta = tau * s.to_f64() / segs.to_f64()
+            let (st, ct) = std.f64.sin_cos(theta)
+            points.push(DVec3.new(ct * cp * radius, sp * radius, st * cp * radius))
+        }
+    }
+    let north = points.len().to_u32()
+    points.push(DVec3.new(0.0, radius, 0.0))
+
+    // South cap
+    for s in 0u32..segs {
+        let n = (s + 1u32) % segs
+        triangles.push([0u32, 1u32 + s, 1u32 + n]); owner.push(0u32)
+    }
+    // Middle bands
+    for r in 0u32..(rings - 2u32) {
+        let row0 = 1u32 + r * segs
+        let row1 = row0 + segs
+        for s in 0u32..segs {
+            let n = (s + 1u32) % segs
+            triangles.push([row0 + s, row1 + s, row1 + n]); owner.push(0u32)
+            triangles.push([row0 + s, row1 + n, row0 + n]); owner.push(0u32)
+        }
+    }
+    // North cap
+    let last_row = 1u32 + (rings - 2u32) * segs
+    for s in 0u32..segs {
+        let n = (s + 1u32) % segs
+        triangles.push([last_row + s, north, last_row + n]); owner.push(0u32)
+    }
+    let kinds = Vec.with_capacity<SurfaceKind>(1u64)
+    kinds.push(SurfaceKind.Free)
+    Shape.new(move points, move triangles, move owner, move kinds)
+}
+
+test "every_triangle_of_a_box_keeps_its_size_and_has_one_place" {
+    let shape = make_box(DVec3.new(1.0, 2.0, 3.0))
+    let all = charts(shape, |_s: u32| -> bool { true }, F64_POS_INF)
+    assert all.len() == 6u64
+    let seen = Vec.new<u32>()
+    let area = 0.0
+    for i in 0u64..all.len() {
+        all[i].settle(1.0)
+        for j in 0u64..all[i].triangles.len() {
+            seen.push(all[i].triangles[j])
+        }
+        area += Piece.of(all[i]).area
+    }
+    seen.sort_by(|a: u32, b: u32| -> Ordering { u32_cmp(a, b) })
+    assert seen.len() == 12u64
+    for t in 0u64..12u64 {
+        assert seen[t] == t.to_u32()
+    }
+    assert std.f64.abs(area - 22.0) < 1.0e-9
+
+    let pieces = Vec.with_capacity<Piece>(all.len())
+    for i in 0u64..all.len() { pieces.push(Piece.of(all[i])) }
+    let .Some((density, places)) = pack(pieces.view_of(), .Some(1024u64)) else {
+        assert false
+        return
+    }
+    assert density > 100.0 && places.len() == 6u64
+}
+
+@overflow(wrap)
+@deterministic
+priv fn lcg_next(x: u32) -> u32 {
+    x * 1_664_525u32 + 1_013_904_223u32
+}
+
+test "boxes_lie_apart_and_come_out_the_same_every_time" {
+    let x: u32 = 7u32
+    let sizes = Vec.with_capacity<[u32; 2]>(600u64)
+    for i in 0u64..600u64 {
+        if (i % 50u64) == 0u64 {
+            sizes.push([0u32, 0u32])
+        } else {
+            x = lcg_next(x)
+            let w = 1u32 + ((x >> 8u32) % 40u32)
+            x = lcg_next(x)
+            let h = 1u32 + ((x >> 8u32) % 24u32)
+            sizes.push([w, h])
+        }
+    }
+    let .Some((size, at)) = squarish(sizes.view_of(), 4u32, 4096u32) else {
+        assert false
+        return
+    }
+    let .Some((size2, at2)) = squarish(sizes.view_of(), 4u32, 4096u32) else {
+        assert false
+        return
+    }
+    assert size == size2 && at == at2
+
+    let w_total = size[0u64].to_u64()
+    let h_total = size[1u64].to_u64()
+    let used = Vec.filled<bool>(w_total * h_total, false)
+    let used_count: u64 = 0u64
+    for i in 0u64..sizes.len() {
+        let s = sizes[i]
+        let p = at[i]
+        let y = p[1u64].to_u64()
+        while y < (p[1u64] + s[1u64]).to_u64() {
+            let xx = p[0u64].to_u64()
+            while xx < (p[0u64] + s[0u64]).to_u64() {
+                let idx = y * w_total + xx
+                assert !used[idx]
+                used[idx] = true
+                used_count += 1u64
+                xx += 1u64
+            }
+            y += 1u64
+        }
+    }
+    let full = used_count.to_f64() / used.len().to_f64()
+    assert full > 0.85
+    let too_wide: [[u32; 2]; 1] = [[5u32, 1u32]]
+    assert rects(too_wide, 4u32) is .None
+}
+
+test "looking_for_overlaps_asks_only_what_is_near" {
+    let cover = Cover.new()
+    let mk = |x: f64, y: f64, w: f64| -> [DVec2; 3] {
+        [DVec2.new(x, y), DVec2.new(x + w, y), DVec2.new(x, y + w)]
+    }
+    cover.add(mk(-10.0, -10.0, 9.0))
+    for i in 0u32..10_000u32 {
+        cover.add(mk((i % 100u32).to_f64() * 0.02, (i / 100u32).to_f64() * 0.02, 0.01))
+    }
+    let asked: u64 = 0u64
+    let far = mk(0.4125, 0.6125, 0.005)
+    let hit_near = cover.near(far, |_idx: u32| -> bool {
+        asked += 1u64
+        false
+    })
+    assert !hit_near && !cover.hits(far)
+    assert asked < 100u64
+    assert cover.hits(mk(0.402, 0.602, 0.005))
+    assert cover.hits(mk(-9.0, -9.0, 0.01))
+}
+
+test "curved_cylinder_unrolls_and_organic_sphere_flattens_with_simpool_determinism" {
+    // 1. Curved cylinder: side unrolls cleanly + 2 flat caps = 3 charts!
+    let cyl = make_cylinder(0.5, 2.0, 24u32)
+    let cyl_charts = charts(cyl, |_s: u32| -> bool { true }, F64_POS_INF)
+    assert cyl_charts.len() == 3u64
+    let cyl_tris: u64 = 0u64
+    for i in 0u64..cyl_charts.len() { cyl_tris += cyl_charts[i].triangles.len() }
+    assert cyl_tris == cyl.triangles.len()
+
+    // 2. Organic Free sphere: LSCM + ARAP + tip cutting + SimPool 1T == 2T == 4T == 8T bit-exact!
+    let sph1 = make_free_sphere(1.0, 8u32, 16u32)
+    let d1 = std.sync.SimPool.with_threads<str>(1u64, || -> str {
+        digest_charts_and_pack(sph1, .Some(1024u64))
+    })
+    let sph2 = make_free_sphere(1.0, 8u32, 16u32)
+    let d2 = std.sync.SimPool.with_threads<str>(2u64, || -> str {
+        digest_charts_and_pack(sph2, .Some(1024u64))
+    })
+    let sph4 = make_free_sphere(1.0, 8u32, 16u32)
+    let d4 = std.sync.SimPool.with_threads<str>(4u64, || -> str {
+        digest_charts_and_pack(sph4, .Some(1024u64))
+    })
+    let sph8 = make_free_sphere(1.0, 8u32, 16u32)
+    let d8 = std.sync.SimPool.with_threads<str>(8u64, || -> str {
+        digest_charts_and_pack(sph8, .Some(1024u64))
+    })
+    assert d1 == d2 && d2 == d4 && d4 == d8
+}
+
+test "verify_pbt_box_unwrap_area_and_non_overlapping_rects" {
+    // Seeded deterministic property test via `pkg/verify`.
+    verify.property(seed: 0x554E_5752_4150_2026u64, trials: 16u64) { mut tr =>
+        let sx = 0.25 + tr.uint_span(1u64, 40u64).to_f64() * 0.1
+        let sy = 0.25 + tr.uint_span(1u64, 40u64).to_f64() * 0.1
+        let sz = 0.25 + tr.uint_span(1u64, 40u64).to_f64() * 0.1
+        let expected_area = 2.0 * (sx * sy + sy * sz + sz * sx)
+        let bx = make_box(DVec3.new(sx, sy, sz))
+        let chs = charts(bx, |_s: u32| -> bool { true }, F64_POS_INF)
+        if chs.len() != 6u64 { return false }
+        let total_area = 0.0
+        let pieces = Vec.with_capacity<Piece>(6u64)
+        for i in 0u64..6u64 {
+            chs[i].settle(1.0)
+            let pc = Piece.of(chs[i])
+            total_area += pc.area
+            pieces.push(move pc)
+        }
+        if std.f64.abs(total_area - expected_area) >= 1.0e-8 { return false }
+        let packed = pack(pieces.view_of(), .Some(512u64))
+        packed is .Some(_)
+    }
+}

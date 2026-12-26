@@ -1,0 +1,529 @@
+/// Installation selector, strict SemVer validator, distribution inventory verifier,
+/// checkout freshness scanner, `pe doctor`, and version `pin`/`unpin`/`versions`/`rollback`
+/// porting `crates/pe/src/installation.rs` 1:1 into pure Venom.
+namespace pe
+
+pub const VERSION_PIN_FILE: str = ".psychoengine-version"
+pub const DISTRIBUTION_MANIFEST: str = "distribution.json"
+pub const DISPATCHER_PROTOCOL: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Strict SemVer Validation (`installation.rs::version`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+priv fn parse_strict_numeric_ident(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    // SemVer forbids leading zeros on multi-digit numeric identifiers (`01`)
+    if b.len() > 1u64 && b[0u64] == 48u8 { return .None }
+    for i in 0u64..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+    }
+    let val = std.num.parse_u64(s) catch { std.Malformed => return .None, std.Overflow => return .None }
+    .Some(val)
+}
+
+priv fn valid_prerelease(pre: str) -> bool {
+    if pre.len() == 0u64 { return false }
+    let parts = pre.split(".")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        let b: [u8] = p
+        if b.len() == 0u64 { return false }
+        let all_digits = true
+        for j in 0u64..b.len() {
+            let c = b[j]
+            let is_dig = c >= 48u8 && c <= 57u8
+            let is_alnum = is_dig || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8
+            if !is_alnum { return false }
+            if !is_dig { all_digits = false }
+        }
+        if all_digits && b.len() > 1u64 && b[0u64] == 48u8 { return false }
+    }
+    true
+}
+
+/// Validates and normalizes a strict release SemVer (`0.1.0`, `v0.1.0-rc.1`, `0.2.0-venom`).
+/// Rejects build metadata (`+`), path separators, leading zeros (`v01.0.0`), non-ASCII, and
+/// missing patch components (`1.2`), matching `crates/pe/src/installation.rs::strict_versions`.
+pub fn validate_version(raw: str) -> Result<str, engine.EngineFault> {
+    let v = if raw.starts_with("v") {
+        let rb: [u8] = raw
+        std.text.from_utf8_lossy(rb[1u64..rb.len()])
+    } else {
+        raw.clone()
+    }
+    let vb: [u8] = v
+    if vb.len() == 0u64 || vb.len() > 80u64 {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    for i in 0u64..vb.len() {
+        let c = vb[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 || c == 45u8
+        if !ok {
+            return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+        }
+    }
+
+    let (core, pre_opt): (str, Option<str>) = match engine.split_once_byte(v, 45u8) {
+        .Some((c, p)) => (c, .Some(p))
+        .None => (v.clone(), .None)
+    }
+    let nums = core.split(".")
+    if nums.len() != 3u64 {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    let .Some(maj) = parse_strict_numeric_ident(nums[0u64]) else {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    let .Some(min) = parse_strict_numeric_ident(nums[1u64]) else {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    let .Some(pat) = parse_strict_numeric_ident(nums[2u64]) else {
+        return .Err(engine.EngineFault.new("invalid_version", "expected a release version such as 0.1.0"))
+    }
+    match pre_opt {
+        .Some(pre) => {
+            if !valid_prerelease(pre) {
+                return .Err(engine.EngineFault.new("invalid_version", "invalid prerelease tag in '${raw}'"))
+            }
+            .Ok("${maj}.${min}.${pat}-${pre}")
+        }
+        .None => .Ok("${maj}.${min}.${pat}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level CLI Version Selector (`installation.rs::selectors`)
+// ---------------------------------------------------------------------------
+
+pub struct VersionSelection {
+    pub session: Option<str>
+    pub project: Option<str>
+    pub stdin_payload: Option<str>
+}
+
+pub fn VersionSelection.empty() -> VersionSelection {
+    VersionSelection { session: .None, project: .None, stdin_payload: .None }
+}
+
+/// Scans top-level CLI arguments for `--session`, `--project`, `--args`, inline JSON objects,
+/// or positional project paths (`session.open`, `export`, `cook`, `dev.route`), WITHOUT
+/// inspecting user data payloads (`script.run`, `script.submit`, `--input`).
+pub fn select_version_route(
+    args: [str],
+    read_source: |str, str| -> Result<str, engine.EngineFault>,
+) -> Result<VersionSelection, engine.EngineFault> {
+    let sel = VersionSelection.empty()
+    let op = ""
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let word = args[i]
+        i += 1u64
+        if word == "--json" || word == "--pretty" || word == "--direct" || word == "--no-output-schema" {
+            continue
+        }
+        if word == "--help" || word == "help" || word == "-h" {
+            break
+        }
+        let source_opt: Option<str> = .None
+        let parse_inline = false
+
+        if word.starts_with("--") {
+            let wb: [u8] = word
+            let flag = std.text.from_utf8_lossy(wb[2u64..wb.len()])
+            let (fname, fval) = match engine.split_once_byte(flag, 61u8) {
+                .Some(pair) => pair
+                .None => {
+                    if i < n && args[i].starts_with("--") {
+                        continue
+                    }
+                    if i >= n { break }
+                    let v = args[i]
+                    i += 1u64
+                    (flag, v.clone())
+                }
+            }
+            if fname == "args" {
+                source_opt = .Some(fval)
+            } else if fname == "session" {
+                sel.session = .Some(fval)
+                continue
+            } else if fname == "project" {
+                sel.project = .Some(fval)
+                continue
+            } else {
+                continue
+            }
+        } else if op.len() == 0u64 {
+            op = word.clone()
+            continue
+        } else if word == "-" && op != "script.run" && op != "script.submit" {
+            source_opt = .Some("-")
+        } else if word.starts_with("{") {
+            parse_inline = true
+        } else {
+            if op == "export" || op == "cook" || op == "dev.route" || op == "session.open" {
+                sel.project = .Some(word.clone())
+            }
+            continue
+        }
+
+        let payload = if parse_inline {
+            word.clone()
+        } else if source_opt is .Some(src_path) {
+            let txt = read_source(op, src_path)?
+            if src_path == "-" { sel.stdin_payload = .Some(txt.clone()) }
+            txt
+        } else {
+            continue
+        }
+
+        if engine.parse_json_obj(payload) is .Ok(v) {
+            if engine.j_opt_str(v, "session") is .Some(s) { sel.session = .Some(s) }
+            if engine.j_opt_str(v, "project") is .Some(p) { sel.project = .Some(p) }
+        }
+    }
+    .Ok(move sel)
+}
+
+// ---------------------------------------------------------------------------
+// Managed Installation Records (`active`, `versions`, `pin`, `unpin`, `rollback`)
+// ---------------------------------------------------------------------------
+
+pub struct ActiveRecord {
+    pub current: str
+    pub previous: Option<str>
+}
+
+pub fn read_active_record(prefix: str) -> Result<ActiveRecord, engine.EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${prefix}/active") catch {
+        _ => return .Err(engine.EngineFault.new("not_installed", "could not read PsychoEngine activation record at '${prefix}/active'"))
+    }
+    let lines = raw.lines()
+    if lines.len() == 0u64 || lines.len() > 2u64 {
+        return .Err(engine.EngineFault.new("invalid_installation", "invalid activation record"))
+    }
+    let cur = validate_version(lines[0u64].trim())?
+    let prev: Option<str> = if lines.len() == 2u64 && lines[1u64].trim().len() > 0u64 {
+        .Some(validate_version(lines[1u64].trim())?)
+    } else {
+        .None
+    }
+    .Ok(ActiveRecord { current: cur, previous: prev })
+}
+
+pub fn write_pin_file(project_dir: str, ver: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let norm = validate_version(ver)?
+    let p = "${project_dir}/${VERSION_PIN_FILE}"
+    if (try std.sys.Fs.write(p, std.bytes.of_str("${norm}\n"))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to write '${p}'"))
+    }
+    .Ok(norm)
+}
+
+pub fn read_pin_file(project_dir: str) -> Result<Option<str>, engine.EngineFault> needs { std.sys.Fs } {
+    let p = "${project_dir}/${VERSION_PIN_FILE}"
+    let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+    if !ex { return .Ok(.None) }
+    let raw = std.sys.Fs.read_text(p) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "failed to read '${p}'"))
+    }
+    .Ok(.Some(validate_version(raw.trim())?))
+}
+
+pub fn remove_pin_file(project_dir: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let p = "${project_dir}/${VERSION_PIN_FILE}"
+    let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+    if ex {
+        if (try std.sys.Fs.remove(p)).is_err() {
+            return .Err(engine.EngineFault.new("io_error", "failed to remove '${p}'"))
+        }
+    }
+    .Ok(())
+}
+
+/// Rolls back `prefix/active` from `expected` to its recorded `previous` release after verifying
+/// the target version directory exists.
+pub fn rollback_installation(prefix: str, expected: str) -> Result<ActiveRecord, engine.EngineFault> needs { std.sys.Fs } {
+    let rec = read_active_record(prefix)?
+    if rec.current != expected {
+        return .Err(engine.EngineFault.new("conflict", "activation changed before rollback, retry"))
+    }
+    let .Some(prev) = rec.previous else {
+        return .Err(engine.EngineFault.new("no_previous", "there is no previous release to roll back to"))
+    }
+    let prev_dir = "${prefix}/versions/${prev}"
+    let ok = std.sys.Fs.exists("${prev_dir}/${DISTRIBUTION_MANIFEST}") catch { std.sys.IoError { .. } => false }
+    if !ok {
+        return .Err(engine.EngineFault.new("missing_release", "previous release '${prev}' is incomplete"))
+    }
+    let next_body = "${prev}\n${rec.current}\n"
+    if (try std.sys.Fs.write("${prefix}/active", std.bytes.of_str(next_body))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to write rollback active record"))
+    }
+    .Ok(ActiveRecord { current: prev, previous: .Some(rec.current) })
+}
+
+/// Verifies a signed distribution directory (`distribution.json` schema, version, and SHA-256 of
+/// every listed file).
+pub fn verify_distribution_dir(home: str, expected_version: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${home}/${DISTRIBUTION_MANIFEST}") catch {
+        _ => return .Err(engine.EngineFault.new("missing_manifest", "missing ${DISTRIBUTION_MANIFEST}"))
+    }
+    let v = engine.parse_json_obj(raw)?
+    let schema = match engine.j_opt_str(v, "schema") { .Some(s) => s, .None => "" }
+    let ver = match engine.j_opt_str(v, "version") { .Some(s) => s, .None => "" }
+    if schema != "psychoengine.distribution.v1" || ver != expected_version {
+        return .Err(engine.EngineFault.new("invalid_manifest", "distribution metadata does not match PsychoEngine ${expected_version}"))
+    }
+    let total_bytes: u64 = 0u64
+    let file_count: u64 = 0u64
+    if v.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let rel = keys[i]
+            if rel.contains("..") || rel.starts_with("/") || rel.contains("\\") {
+                return .Err(engine.EngineFault.new("invalid_manifest", "unsafe distribution path '${rel}'"))
+            }
+            let expected_sha = match engine.j_opt_str(values[i], "sha256") { .Some(s) => s, .None => "" }
+            let expected_len = engine.j_opt_u64(values[i], "bytes", 0u64)?
+            let full = "${home}/${rel}"
+            let data = std.sys.Fs.read(full) catch {
+                _ => return .Err(engine.EngineFault.new("missing_file", "missing distribution file '${rel}'"))
+            }
+            if data.len() != expected_len {
+                return .Err(engine.EngineFault.new("size_mismatch", "incorrect size for '${rel}'"))
+            }
+            if pe_codec.sha256(data.view_of()) != expected_sha {
+                return .Err(engine.EngineFault.new("checksum_mismatch", "checksum mismatch for '${rel}'"))
+            }
+            total_bytes += data.len()
+            file_count += 1u64
+        }
+    } else {
+        return .Err(engine.EngineFault.new("invalid_manifest", "missing files inventory"))
+    }
+    .Ok("{\"verified\":true,\"files\":${file_count},\"bytes\":${total_bytes}}")
+}
+
+// ---------------------------------------------------------------------------
+// Checkout Source Freshness Scanner & `pe doctor`
+// ---------------------------------------------------------------------------
+
+pub struct FreshnessReport {
+    pub binary_stale: bool
+    pub player_stale: bool
+    pub newest_source: Option<str>
+    pub action: Option<str>
+}
+
+priv fn is_tracked_source_name(name: str) -> bool {
+    name == "package.blood"
+        || name == "workspace.blood"
+        || name.ends_with(".blood")
+        || name.ends_with(".venom")
+        || name.ends_with(".wgsl")
+        || name.ends_with(".c")
+        || name.ends_with(".h")
+}
+
+priv fn scan_newest_mtime(
+    root: str,
+    rel_dir: str,
+    mut best_ns: i64,
+    mut best_rel: Option<str>,
+    depth: u32,
+) needs { std.sys.Fs } {
+    if depth > 8u32 { return }
+    let full = if rel_dir.len() == 0u64 { root.clone() } else { "${root}/${rel_dir}" }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.name.starts_with(".") || ent.name == "target" || ent.name == "dist" || ent.name == "node_modules" {
+            continue
+        }
+        let child_rel = if rel_dir.len() == 0u64 { ent.name.clone() } else { "${rel_dir}/${ent.name}" }
+        let child_full = "${root}/${child_rel}"
+        if ent.kind is .Dir {
+            scan_newest_mtime(root, child_rel, mut best_ns, mut best_rel, depth + 1u32)
+        } else if ent.kind is .File && is_tracked_source_name(ent.name) {
+            if (try std.sys.Fs.stat(child_full)) is .Ok(st) {
+                if st.modified.ns > best_ns {
+                    best_ns = st.modified.ns
+                    best_rel = .Some(child_rel)
+                }
+            }
+        }
+    }
+}
+
+pub fn check_checkout_freshness(home: str, binary_path: str, player_wasm_path: str) -> FreshnessReport needs { std.sys.Fs } {
+    let best_ns: i64 = 0i64
+    let best_rel: Option<str> = .None
+    let dirs: [str; 4] = ["packages", "plugins", "ffi", "targets"]
+    for i in 0u64..4u64 {
+        scan_newest_mtime(home, dirs[i], mut best_ns, mut best_rel, 0u32)
+    }
+
+    let bin_ns: i64 = match (try std.sys.Fs.stat(binary_path)) {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0i64
+    }
+    let player_ns: i64 = match (try std.sys.Fs.stat(player_wasm_path)) {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0i64
+    }
+
+    let binary_stale = bin_ns > 0i64 && best_ns > bin_ns
+    let player_stale = if best_ns > 0i64 { player_ns == 0i64 || best_ns > player_ns } else { false }
+    let action: Option<str> = if binary_stale || player_stale {
+        .Some("Rebuild the Venom checkout CLI and player target")
+    } else {
+        .None
+    }
+    FreshnessReport {
+        binary_stale
+        player_stale
+        newest_source: move best_rel
+        action: move action
+    }
+}
+
+/// Runs `pe doctor`, inspecting workspace/distribution mode, skill presence, Venom compiler &
+/// std-store availability (`pe-script`), compiled plugin registry health, and checkout freshness.
+pub fn run_doctor(
+    home: str,
+    exe_path: str,
+    reg_summary: PluginRegistrationSummary,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let packaged = std.sys.Fs.exists("${home}/${DISTRIBUTION_MANIFEST}") catch { std.sys.IoError { .. } => false }
+    let sdk_mode = std.sys.Fs.exists("${home}/sdk.json") catch { std.sys.IoError { .. } => false }
+    let mode = if packaged { "distribution" } else if sdk_mode { "sdk" } else { "checkout" }
+
+    let skill_path = "${home}/skills/psychoengine/SKILL.md"
+    let skill_ok = std.sys.Fs.exists(skill_path) catch { std.sys.IoError { .. } => false }
+    if !skill_ok {
+        let alt1 = "${home}/.agents/skills/psychoengine/SKILL.md"
+        if (std.sys.Fs.exists(alt1) catch { std.sys.IoError { .. } => false }) {
+            skill_path = alt1
+            skill_ok = true
+        } else {
+            let alt2 = "${home}/packages/engine/skills/psychoengine/SKILL.md"
+            if (std.sys.Fs.exists(alt2) catch { std.sys.IoError { .. } => false }) {
+                skill_path = alt2
+                skill_ok = true
+            }
+        }
+    }
+
+    let user_home = match std.sys.Env.var("HOME") { .Some(v) => v, .None => "" }
+    let default_venom_bin = if user_home.len() > 0u64 { "${user_home}/.blood/bin/venom" } else { "venom" }
+    let default_std_store = if user_home.len() > 0u64 { "${user_home}/.blood/toolchains/venom-v5/std-store" } else { "" }
+    let venom_bin = match std.sys.Env.var("VENOM_BIN") { .Some(v) => v, .None => default_venom_bin }
+    let std_store = match std.sys.Env.var("BLOOD_STD_STORE") { .Some(v) => v, .None => default_std_store }
+    let venom_ready = std.sys.Fs.exists(venom_bin) catch { std.sys.IoError { .. } => false }
+    let store_ready = std.sys.Fs.exists(std_store) catch { std.sys.IoError { .. } => false }
+
+    let player_wasm = "${home}/target/client/player_bg.wasm"
+    let player_web_src = "${home}/targets/player-web/package.blood"
+    let player_ready = (std.sys.Fs.exists(player_wasm) catch { std.sys.IoError { .. } => false })
+        || (std.sys.Fs.exists(player_web_src) catch { std.sys.IoError { .. } => false })
+
+    let pin_opt: Option<str> = match read_pin_file(home) { .Ok(v) => v, .Err(_) => .None }
+    let inv_json = if packaged {
+        match verify_distribution_dir(home, engine.ENGINE_VERSION) {
+            .Ok(j) => j
+            .Err(f) => "{\"verified\":false,\"error\":${encode_str_json(f.message)}}"
+        }
+    } else {
+        "null"
+    }
+
+    let jb = engine.JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"name\":\"PsychoEngine\",\"version\":")
+    jb.push_str(engine.ENGINE_VERSION)
+    jb.push_raw(",\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"dispatcherProtocol\":")
+    jb.push_u64(DISPATCHER_PROTOCOL.to_u64())
+    jb.push_raw(",\"schema\":")
+    jb.push_str(engine.registry_schema_digest())
+    jb.push_raw(",\"mode\":")
+    jb.push_str(mode)
+    jb.push_raw(",\"home\":")
+    jb.push_str(home)
+    jb.push_raw(",\"executable\":")
+    jb.push_str(exe_path)
+    jb.push_raw(",\"inventory\":")
+    jb.push_raw(inv_json)
+    jb.push_raw(",\"plugins\":{\"compiled\":")
+    jb.push_u64(COMPILED_PLUGIN_COUNT)
+    jb.push_raw(",\"active\":")
+    jb.push_u64(reg_summary.total_plugins)
+    jb.push_raw(",\"commands\":")
+    jb.push_u64(reg_summary.total_commands)
+    jb.push_raw(",\"schemas\":")
+    jb.push_u64(reg_summary.total_schemas)
+    jb.push_raw(",\"collisions\":")
+    jb.push_u64(reg_summary.collisions)
+    jb.push_raw(",\"reservedSlots\":[]}")
+    jb.push_raw(",\"venomToolchain\":{\"compiler\":")
+    jb.push_str(venom_bin)
+    jb.push_raw(",\"compilerReady\":")
+    jb.push_bool(venom_ready)
+    jb.push_raw(",\"stdStore\":")
+    jb.push_str(std_store)
+    jb.push_raw(",\"stdStoreReady\":")
+    jb.push_bool(store_ready)
+    jb.push_raw(",\"scripting\":\"Venom (pe-script cdylib + --fuel)\"}")
+    jb.push_raw(",\"player\":{\"ready\":")
+    jb.push_bool(player_ready)
+    jb.push_raw(",\"wasm\":")
+    jb.push_str(player_wasm)
+    jb.push_raw("},\"skill\":")
+    jb.push_str(skill_path)
+    jb.push_raw(",\"skillReady\":")
+    jb.push_bool(skill_ok)
+    if pin_opt is .Some(pv) {
+        jb.push_raw(",\"projectPin\":")
+        jb.push_str(pv)
+    }
+    if mode == "checkout" {
+        let fresh = check_checkout_freshness(home, exe_path, player_wasm)
+        jb.push_raw(",\"checkout\":{\"binaryStale\":")
+        jb.push_bool(fresh.binary_stale)
+        jb.push_raw(",\"playerStale\":")
+        jb.push_bool(fresh.player_stale)
+        if fresh.newest_source is .Some(ns) {
+            jb.push_raw(",\"newestSource\":")
+            jb.push_str(ns)
+        }
+        if fresh.action is .Some(act) {
+            jb.push_raw(",\"action\":")
+            jb.push_str(act)
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw(",\"mcp\":{\"name\":\"psychoengine\",\"command\":\"pe\",\"args\":[\"mcp\"]}")
+    jb.push_raw(",\"ready\":")
+    jb.push_bool(venom_ready && store_ready && reg_summary.collisions == 0u64)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn encode_str_json(s: str) -> str {
+    let jb = engine.JsonOut.with_capacity(s.len() + 8u64)
+    jb.push_str(s)
+    jb.into_str()
+}

@@ -1,0 +1,661 @@
+/// Pure-Blood deterministic ETC2 RGBA8 block encoder (`etc2-rgba8unorm`) — vectorized onto
+/// Venom v4 hardware SIMD (`std.simd.{f32x8, i32x8, f32x4}` + `@llvm.fabs.v8f32`), 0-ULP
+/// bit-exact parity with `crates/art/src/material/etc2.rs` (`f51dca77f`).
+/// Each 4x4 block is 16 bytes: big-endian EAC alpha word followed by big-endian ETC2 colour word.
+namespace art
+
+priv const ETC_MODIFIERS: [[i32; 2]; 8] = [
+    [2i32, 8i32],
+    [5i32, 17i32],
+    [9i32, 29i32],
+    [13i32, 42i32],
+    [18i32, 60i32],
+    [24i32, 80i32],
+    [33i32, 106i32],
+    [47i32, 183i32],
+]
+
+priv const EAC_ALPHA: [[i32; 8]; 16] = [
+    [-3i32, -6i32, -9i32, -15i32, 2i32, 5i32, 8i32, 14i32],
+    [-3i32, -7i32, -10i32, -13i32, 2i32, 6i32, 9i32, 12i32],
+    [-2i32, -5i32, -8i32, -13i32, 1i32, 4i32, 7i32, 12i32],
+    [-2i32, -4i32, -6i32, -13i32, 1i32, 3i32, 5i32, 12i32],
+    [-3i32, -6i32, -8i32, -12i32, 2i32, 5i32, 7i32, 11i32],
+    [-3i32, -7i32, -9i32, -11i32, 2i32, 6i32, 8i32, 10i32],
+    [-4i32, -7i32, -8i32, -11i32, 3i32, 6i32, 7i32, 10i32],
+    [-3i32, -5i32, -8i32, -11i32, 2i32, 4i32, 7i32, 10i32],
+    [-2i32, -6i32, -8i32, -10i32, 1i32, 5i32, 7i32, 9i32],
+    [-2i32, -5i32, -8i32, -10i32, 1i32, 4i32, 7i32, 9i32],
+    [-2i32, -4i32, -8i32, -10i32, 1i32, 3i32, 7i32, 9i32],
+    [-2i32, -5i32, -7i32, -10i32, 1i32, 4i32, 6i32, 9i32],
+    [-3i32, -4i32, -7i32, -10i32, 2i32, 3i32, 6i32, 9i32],
+    [-1i32, -2i32, -3i32, -10i32, 0i32, 1i32, 2i32, 9i32],
+    [-4i32, -6i32, -8i32, -9i32, 3i32, 5i32, 7i32, 8i32],
+    [-3i32, -5i32, -7i32, -9i32, 2i32, 4i32, 6i32, 8i32],
+]
+
+priv const ETC_HALVES: [[[u64; 8]; 2]; 2] = [
+    [[0u64, 1u64, 4u64, 5u64, 8u64, 9u64, 12u64, 13u64], [2u64, 3u64, 6u64, 7u64, 10u64, 11u64, 14u64, 15u64]],
+    [[0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64], [8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]],
+]
+
+priv const ETC_TEXEL_SHIFT: [u64; 16] = [
+    45u64, 33u64, 21u64, 9u64,
+    42u64, 30u64, 18u64, 6u64,
+    39u64, 27u64, 15u64, 3u64,
+    36u64, 24u64, 12u64, 0u64,
+]
+
+/// Encode an RGBA8 image (or 4-row-aligned strip) into ETC2 RGBA8 blocks.
+@deterministic
+pub fn etc2_encode_rgba(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bx = div_ceil_u64(w, 4u64)
+    let by = div_ceil_u64(h, 4u64)
+    let out = Vec.with_capacity<u8>(bx * by * 16u64)
+    for ty in 0u64..by {
+        for tx in 0u64..bx {
+            let block = extract_block_4x4(rgba, w, h, tx, ty)
+            let packed = etc2_encode_block(block)
+            for k in 0u64..16u64 {
+                out.push(packed[k])
+            }
+        }
+    }
+    out
+}
+
+/// Encode a single 4x4 RGBA8 block into 16 bytes of ETC2 RGBA8.
+@deterministic
+pub fn etc2_encode_block(pixels: [[u8; 4]; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let a = etc2_encode_alpha(pixels)
+    let c = etc2_encode_color(pixels)
+    write_u64_be(mut out, 0u64, a)
+    write_u64_be(mut out, 8u64, c)
+    out
+}
+
+@deterministic
+priv fn score_alpha_table(a0: simd<f32, 8>, a1: simd<f32, 8>, lo: i32, hi: i32, t: u64, mult: i32, limit: i32) -> (i32, u64) {
+    let table = EAC_ALPHA[t]
+    let base = pe_math.f32_clamp(
+        std.f32.round((lo + hi - (table[3u64] + table[7u64]) * mult).to_f32() * 0.5f32),
+        0.0f32,
+        255.0f32,
+    ).to_i32()
+    let lv = std.simd.i32x8.to_array(std.simd.i32x8.clamp(
+        std.simd.i32x8.splat(base) + std.simd.i32x8.from_array(table) * std.simd.i32x8.splat(mult),
+        0i32,
+        255i32,
+    ))
+    let best_d0 = std.simd.f32x8.abs(a0 - std.simd.f32x8.splat(lv[0u64].to_f32()))
+    let best_d1 = std.simd.f32x8.abs(a1 - std.simd.f32x8.splat(lv[0u64].to_f32()))
+    let best_i0 = std.simd.i32x8.splat(0i32)
+    let best_i1 = std.simd.i32x8.splat(0i32)
+    for i in 1u64..8u64 {
+        let lf = std.simd.f32x8.splat(lv[i].to_f32())
+        let iv = std.simd.i32x8.splat(i.to_i32())
+        let d0 = std.simd.f32x8.abs(a0 - lf)
+        let m0 = d0 < best_d0
+        best_d0 = std.simd.f32x8.select(m0, d0, best_d0)
+        best_i0 = std.simd.i32x8.select(m0, iv, best_i0)
+        let d1 = std.simd.f32x8.abs(a1 - lf)
+        let m1 = d1 < best_d1
+        best_d1 = std.simd.f32x8.select(m1, d1, best_d1)
+        best_i1 = std.simd.i32x8.select(m1, iv, best_i1)
+    }
+    // Exact integer squared-error sum (<= 16 * 255^2 = 1,040,400 < 2^24)
+    let err = std.simd.f32x8.reduce_add(best_d0 * best_d0 + best_d1 * best_d1).to_i32()
+    if err >= limit {
+        return (std.i32.MAX, 0u64)
+    }
+    let idx0 = std.simd.i32x8.to_array(best_i0)
+    let idx1 = std.simd.i32x8.to_array(best_i1)
+    let bits: u64 = (base.to_u64() << 56u64) | (mult.to_u64() << 52u64) | (t << 48u64)
+    for k in 0u64..8u64 {
+        bits |= idx0[k].to_u64() << ETC_TEXEL_SHIFT[k]
+        bits |= idx1[k].to_u64() << ETC_TEXEL_SHIFT[k + 8u64]
+    }
+    (err, bits)
+}
+
+@deterministic
+priv fn alpha_scale(lo: i32, hi: i32, t: u64) -> i32 {
+    let range = EAC_ALPHA[t][7u64] - EAC_ALPHA[t][3u64]
+    pe_math.f32_clamp(std.f32.round((hi - lo).to_f32() / range.to_f32()), 1.0f32, 15.0f32).to_i32()
+}
+
+@deterministic
+priv fn etc2_encode_alpha(pixels: [[u8; 4]; 16]) -> u64 {
+    let a0 = std.simd.f32x8.from_array([
+        pixels[0u64][3u64].to_f32(), pixels[1u64][3u64].to_f32(), pixels[2u64][3u64].to_f32(), pixels[3u64][3u64].to_f32(),
+        pixels[4u64][3u64].to_f32(), pixels[5u64][3u64].to_f32(), pixels[6u64][3u64].to_f32(), pixels[7u64][3u64].to_f32(),
+    ])
+    let a1 = std.simd.f32x8.from_array([
+        pixels[8u64][3u64].to_f32(), pixels[9u64][3u64].to_f32(), pixels[10u64][3u64].to_f32(), pixels[11u64][3u64].to_f32(),
+        pixels[12u64][3u64].to_f32(), pixels[13u64][3u64].to_f32(), pixels[14u64][3u64].to_f32(), pixels[15u64][3u64].to_f32(),
+    ])
+    let lo = std.simd.f32x8.reduce_min(std.simd.f32x8.min(a0, a1)).to_i32()
+    let hi = std.simd.f32x8.reduce_max(std.simd.f32x8.max(a0, a1)).to_i32()
+    if lo == hi {
+        let bits: u64 = (lo.to_u64() << 56u64) | (1u64 << 52u64) | (13u64 << 48u64)
+        for i in 0u64..16u64 {
+            bits |= 4u64 << (45u64 - 3u64 * i)
+        }
+        return bits
+    }
+    if hi - lo <= 5i32 {
+        let base = min_i32(lo + 3i32, 255i32)
+        let bits: u64 = (base.to_u64() << 56u64) | (1u64 << 52u64) | (13u64 << 48u64)
+        for k in 0u64..16u64 {
+            let diff = pixels[k][3u64].to_i32() - base
+            let idx: u64 = if diff == 0i32 {
+                4u64
+            } else if diff == 1i32 {
+                5u64
+            } else if diff == 2i32 {
+                6u64
+            } else {
+                (-1i32 - diff).to_u64()
+            }
+            bits |= idx << ETC_TEXEL_SHIFT[k]
+        }
+        return bits
+    }
+    let best_err: i32 = std.i32.MAX
+    let best_bits: u64 = 0u64
+    let at: u64 = 0u64
+    for t in 0u64..16u64 {
+        let (e, b) = score_alpha_table(a0, a1, lo, hi, t, alpha_scale(lo, hi, t), best_err)
+        if e < best_err {
+            best_err = e
+            best_bits = b
+            at = t
+        }
+    }
+    let sc = alpha_scale(lo, hi, at)
+    let cand: [i32; 2] = [sc - 1i32, sc + 1i32]
+    for ci in 0u64..2u64 {
+        let mult = cand[ci]
+        if mult >= 1i32 && mult <= 15i32 {
+            let (e, b) = score_alpha_table(a0, a1, lo, hi, at, mult, best_err)
+            if e < best_err {
+                best_err = e
+                best_bits = b
+            }
+        }
+    }
+    best_bits
+}
+
+@inline priv fn expand5(v: i32) -> i32 { (v << 3i32) | (v >> 2i32) }
+@inline priv fn expand4(v: i32) -> i32 { (v << 4i32) | v }
+@inline priv fn expand6(v: i32) -> i32 { (v << 2i32) | (v >> 4i32) }
+@inline priv fn expand7(v: i32) -> i32 { (v << 1i32) | (v >> 6i32) }
+
+@derive(Copy)
+priv struct EtcHalf {
+    base: [i32; 3]
+    table: u64
+    index: [u8; 8]
+    err: i32
+}
+
+@deterministic
+priv fn etc_fit_half(pixels: [[u8; 4]; 16], members: [u64; 8], base: [i32; 3]) -> EtcHalf {
+    let r_v = std.simd.i32x8.from_array([
+        pixels[members[0u64]][0u64].to_i32(), pixels[members[1u64]][0u64].to_i32(),
+        pixels[members[2u64]][0u64].to_i32(), pixels[members[3u64]][0u64].to_i32(),
+        pixels[members[4u64]][0u64].to_i32(), pixels[members[5u64]][0u64].to_i32(),
+        pixels[members[6u64]][0u64].to_i32(), pixels[members[7u64]][0u64].to_i32(),
+    ])
+    let g_v = std.simd.i32x8.from_array([
+        pixels[members[0u64]][1u64].to_i32(), pixels[members[1u64]][1u64].to_i32(),
+        pixels[members[2u64]][1u64].to_i32(), pixels[members[3u64]][1u64].to_i32(),
+        pixels[members[4u64]][1u64].to_i32(), pixels[members[5u64]][1u64].to_i32(),
+        pixels[members[6u64]][1u64].to_i32(), pixels[members[7u64]][1u64].to_i32(),
+    ])
+    let b_v = std.simd.i32x8.from_array([
+        pixels[members[0u64]][2u64].to_i32(), pixels[members[1u64]][2u64].to_i32(),
+        pixels[members[2u64]][2u64].to_i32(), pixels[members[3u64]][2u64].to_i32(),
+        pixels[members[4u64]][2u64].to_i32(), pixels[members[5u64]][2u64].to_i32(),
+        pixels[members[6u64]][2u64].to_i32(), pixels[members[7u64]][2u64].to_i32(),
+    ])
+    let d0 = r_v - std.simd.i32x8.splat(base[0u64])
+    let d1 = g_v - std.simd.i32x8.splat(base[1u64])
+    let d2 = b_v - std.simd.i32x8.splat(base[2u64])
+    let sum_v = d0 + d1 + d2
+    let fixed = std.simd.i32x8.reduce_add(d0 * d0 + d1 * d1 + d2 * d2)
+    let z8 = std.simd.i32x8.splat(0i32)
+    let neg_m = sum_v < z8
+    let a_v = std.simd.i32x8.select(neg_m, z8 - sum_v, sum_v)
+    let two_a = a_v + a_v
+    let three_v = std.simd.i32x8.splat(3i32)
+
+    let best_err: i32 = std.i32.MAX
+    let best_t: u64 = 0u64
+    let best_big = std.simd.boolx8.splat(false)
+    for t in 0u64..8u64 {
+        let small = ETC_MODIFIERS[t][0u64]
+        let large = ETC_MODIFIERS[t][1u64]
+        let big = std.simd.i32x8.splat(3i32 * (small + large)) < two_a
+        let m = std.simd.i32x8.select(big, std.simd.i32x8.splat(large), std.simd.i32x8.splat(small))
+        let term = three_v * m * m - m * two_a
+        let err = fixed + std.simd.i32x8.reduce_add(term)
+        if err < best_err {
+            best_err = err
+            best_t = t
+            best_big = big
+        }
+    }
+    let big_a = std.simd.boolx8.to_array(best_big)
+    let neg_a = std.simd.boolx8.to_array(neg_m)
+    let index: [u8; 8] = [0u8; 8]
+    for j in 0u64..8u64 {
+        index[j] = (if big_a[j] { 1u8 } else { 0u8 }) + (if neg_a[j] { 2u8 } else { 0u8 })
+    }
+    EtcHalf { base, table: best_t, index, err: best_err }
+}
+
+@inline
+priv fn etc_modifier(table: u64, index: u8) -> i32 {
+    let m = ETC_MODIFIERS[table][(index & 1u8).to_u64()]
+    if (index & 2u8) != 0u8 { -m } else { m }
+}
+
+@deterministic
+priv fn etc_recentre(pixels: [[u8; 4]; 16], members: [u64; 8], h: EtcHalf) -> [f32; 3] {
+    let mv = std.simd.i32x8.from_array([
+        etc_modifier(h.table, h.index[0u64]), etc_modifier(h.table, h.index[1u64]),
+        etc_modifier(h.table, h.index[2u64]), etc_modifier(h.table, h.index[3u64]),
+        etc_modifier(h.table, h.index[4u64]), etc_modifier(h.table, h.index[5u64]),
+        etc_modifier(h.table, h.index[6u64]), etc_modifier(h.table, h.index[7u64]),
+    ])
+    let r_v = std.simd.i32x8.from_array([
+        pixels[members[0u64]][0u64].to_i32(), pixels[members[1u64]][0u64].to_i32(),
+        pixels[members[2u64]][0u64].to_i32(), pixels[members[3u64]][0u64].to_i32(),
+        pixels[members[4u64]][0u64].to_i32(), pixels[members[5u64]][0u64].to_i32(),
+        pixels[members[6u64]][0u64].to_i32(), pixels[members[7u64]][0u64].to_i32(),
+    ]) - mv
+    let g_v = std.simd.i32x8.from_array([
+        pixels[members[0u64]][1u64].to_i32(), pixels[members[1u64]][1u64].to_i32(),
+        pixels[members[2u64]][1u64].to_i32(), pixels[members[3u64]][1u64].to_i32(),
+        pixels[members[4u64]][1u64].to_i32(), pixels[members[5u64]][1u64].to_i32(),
+        pixels[members[6u64]][1u64].to_i32(), pixels[members[7u64]][1u64].to_i32(),
+    ]) - mv
+    let b_v = std.simd.i32x8.from_array([
+        pixels[members[0u64]][2u64].to_i32(), pixels[members[1u64]][2u64].to_i32(),
+        pixels[members[2u64]][2u64].to_i32(), pixels[members[3u64]][2u64].to_i32(),
+        pixels[members[4u64]][2u64].to_i32(), pixels[members[5u64]][2u64].to_i32(),
+        pixels[members[6u64]][2u64].to_i32(), pixels[members[7u64]][2u64].to_i32(),
+    ]) - mv
+    [
+        std.simd.i32x8.reduce_add(r_v).to_f32() / 8.0f32,
+        std.simd.i32x8.reduce_add(g_v).to_f32() / 8.0f32,
+        std.simd.i32x8.reduce_add(b_v).to_f32() / 8.0f32,
+    ]
+}
+
+@deterministic
+@inline
+priv fn etc_quantize(mean: [f32; 3], levels: f32) -> [i32; 3] {
+    [
+        std.f32.round(pe_math.f32_clamp(mean[0u64], 0.0f32, 255.0f32) * levels / 255.0f32).to_i32(),
+        std.f32.round(pe_math.f32_clamp(mean[1u64], 0.0f32, 255.0f32) * levels / 255.0f32).to_i32(),
+        std.f32.round(pe_math.f32_clamp(mean[2u64], 0.0f32, 255.0f32) * levels / 255.0f32).to_i32(),
+    ]
+}
+
+@inline
+priv fn etc_near(q: [[i32; 3]; 2]) -> bool {
+    for c in 0u64..3u64 {
+        let d = q[1u64][c] - q[0u64][c]
+        if d < -4i32 || d > 3i32 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct EtcPair {
+    flip: bool
+    differential: bool
+    q: [[i32; 3]; 2]
+    h: [EtcHalf; 2]
+}
+
+@deterministic
+priv fn etc_pair_fits(pixels: [[u8; 4]; 16], flip: bool, differential: bool, q: [[i32; 3]; 2]) -> [EtcHalf; 2] {
+    let fi: u64 = if flip { 1u64 } else { 0u64 }
+    let b0: [i32; 3] = if differential {
+        [expand5(q[0u64][0u64]), expand5(q[0u64][1u64]), expand5(q[0u64][2u64])]
+    } else {
+        [expand4(q[0u64][0u64]), expand4(q[0u64][1u64]), expand4(q[0u64][2u64])]
+    }
+    let b1: [i32; 3] = if differential {
+        [expand5(q[1u64][0u64]), expand5(q[1u64][1u64]), expand5(q[1u64][2u64])]
+    } else {
+        [expand4(q[1u64][0u64]), expand4(q[1u64][1u64]), expand4(q[1u64][2u64])]
+    }
+    [
+        etc_fit_half(pixels, ETC_HALVES[fi][0u64], b0),
+        etc_fit_half(pixels, ETC_HALVES[fi][1u64], b1),
+    ]
+}
+
+@deterministic
+priv fn etc_pair_new(pixels: [[u8; 4]; 16], flip: bool) -> EtcPair {
+    let fi: u64 = if flip { 1u64 } else { 0u64 }
+    let mean: [[f32; 3]; 2] = [[0.0f32; 3]; 2]
+    for half in 0u64..2u64 {
+        let mem = ETC_HALVES[fi][half]
+        let sr = std.simd.i32x8.reduce_add(std.simd.i32x8.from_array([
+            pixels[mem[0u64]][0u64].to_i32(), pixels[mem[1u64]][0u64].to_i32(),
+            pixels[mem[2u64]][0u64].to_i32(), pixels[mem[3u64]][0u64].to_i32(),
+            pixels[mem[4u64]][0u64].to_i32(), pixels[mem[5u64]][0u64].to_i32(),
+            pixels[mem[6u64]][0u64].to_i32(), pixels[mem[7u64]][0u64].to_i32(),
+        ]))
+        let sg = std.simd.i32x8.reduce_add(std.simd.i32x8.from_array([
+            pixels[mem[0u64]][1u64].to_i32(), pixels[mem[1u64]][1u64].to_i32(),
+            pixels[mem[2u64]][1u64].to_i32(), pixels[mem[3u64]][1u64].to_i32(),
+            pixels[mem[4u64]][1u64].to_i32(), pixels[mem[5u64]][1u64].to_i32(),
+            pixels[mem[6u64]][1u64].to_i32(), pixels[mem[7u64]][1u64].to_i32(),
+        ]))
+        let sb = std.simd.i32x8.reduce_add(std.simd.i32x8.from_array([
+            pixels[mem[0u64]][2u64].to_i32(), pixels[mem[1u64]][2u64].to_i32(),
+            pixels[mem[2u64]][2u64].to_i32(), pixels[mem[3u64]][2u64].to_i32(),
+            pixels[mem[4u64]][2u64].to_i32(), pixels[mem[5u64]][2u64].to_i32(),
+            pixels[mem[6u64]][2u64].to_i32(), pixels[mem[7u64]][2u64].to_i32(),
+        ]))
+        mean[half] = [sr.to_f32() / 8.0f32, sg.to_f32() / 8.0f32, sb.to_f32() / 8.0f32]
+    }
+    let coarse: [[i32; 3]; 2] = [etc_quantize(mean[0u64], 31.0f32), etc_quantize(mean[1u64], 31.0f32)]
+    let differential = etc_near(coarse)
+    let q: [[i32; 3]; 2] = if differential {
+        coarse
+    } else {
+        [etc_quantize(mean[0u64], 15.0f32), etc_quantize(mean[1u64], 15.0f32)]
+    }
+    let h = etc_pair_fits(pixels, flip, differential, q)
+    EtcPair { flip, differential, q, h }
+}
+
+@inline
+priv fn etc_pair_bound(p: EtcPair) -> i32 {
+    p.h[0u64].err + p.h[1u64].err
+}
+
+@deterministic
+priv fn etc_pair_refine(mut p: EtcPair, pixels: [[u8; 4]; 16]) {
+    let levels: f32 = if p.differential { 31.0f32 } else { 15.0f32 }
+    let fi: u64 = if p.flip { 1u64 } else { 0u64 }
+    let moved: [[i32; 3]; 2] = [
+        etc_quantize(etc_recentre(pixels, ETC_HALVES[fi][0u64], p.h[0u64]), levels),
+        etc_quantize(etc_recentre(pixels, ETC_HALVES[fi][1u64], p.h[1u64]), levels),
+    ]
+    let same = moved[0u64][0u64] == p.q[0u64][0u64]
+        && moved[0u64][1u64] == p.q[0u64][1u64]
+        && moved[0u64][2u64] == p.q[0u64][2u64]
+        && moved[1u64][0u64] == p.q[1u64][0u64]
+        && moved[1u64][1u64] == p.q[1u64][1u64]
+        && moved[1u64][2u64] == p.q[1u64][2u64]
+    if !same && (!p.differential || etc_near(moved)) {
+        let again = etc_pair_fits(pixels, p.flip, p.differential, moved)
+        if again[0u64].err + again[1u64].err < etc_pair_bound(p) {
+            p.q = moved
+            p.h = again
+        }
+    }
+}
+
+@deterministic
+priv fn etc_pair_error(p: EtcPair, pixels: [[u8; 4]; 16]) -> i32 {
+    let fi: u64 = if p.flip { 1u64 } else { 0u64 }
+    let err: i32 = 0i32
+    for half in 0u64..2u64 {
+        let h = p.h[half]
+        let mem = ETC_HALVES[fi][half]
+        let mv = std.simd.i32x8.from_array([
+            etc_modifier(h.table, h.index[0u64]), etc_modifier(h.table, h.index[1u64]),
+            etc_modifier(h.table, h.index[2u64]), etc_modifier(h.table, h.index[3u64]),
+            etc_modifier(h.table, h.index[4u64]), etc_modifier(h.table, h.index[5u64]),
+            etc_modifier(h.table, h.index[6u64]), etc_modifier(h.table, h.index[7u64]),
+        ])
+        let pr = std.simd.i32x8.from_array([
+            pixels[mem[0u64]][0u64].to_i32(), pixels[mem[1u64]][0u64].to_i32(),
+            pixels[mem[2u64]][0u64].to_i32(), pixels[mem[3u64]][0u64].to_i32(),
+            pixels[mem[4u64]][0u64].to_i32(), pixels[mem[5u64]][0u64].to_i32(),
+            pixels[mem[6u64]][0u64].to_i32(), pixels[mem[7u64]][0u64].to_i32(),
+        ])
+        let pg = std.simd.i32x8.from_array([
+            pixels[mem[0u64]][1u64].to_i32(), pixels[mem[1u64]][1u64].to_i32(),
+            pixels[mem[2u64]][1u64].to_i32(), pixels[mem[3u64]][1u64].to_i32(),
+            pixels[mem[4u64]][1u64].to_i32(), pixels[mem[5u64]][1u64].to_i32(),
+            pixels[mem[6u64]][1u64].to_i32(), pixels[mem[7u64]][1u64].to_i32(),
+        ])
+        let pb = std.simd.i32x8.from_array([
+            pixels[mem[0u64]][2u64].to_i32(), pixels[mem[1u64]][2u64].to_i32(),
+            pixels[mem[2u64]][2u64].to_i32(), pixels[mem[3u64]][2u64].to_i32(),
+            pixels[mem[4u64]][2u64].to_i32(), pixels[mem[5u64]][2u64].to_i32(),
+            pixels[mem[6u64]][2u64].to_i32(), pixels[mem[7u64]][2u64].to_i32(),
+        ])
+        let dr = pr - std.simd.i32x8.clamp(std.simd.i32x8.splat(h.base[0u64]) + mv, 0i32, 255i32)
+        let dg = pg - std.simd.i32x8.clamp(std.simd.i32x8.splat(h.base[1u64]) + mv, 0i32, 255i32)
+        let db = pb - std.simd.i32x8.clamp(std.simd.i32x8.splat(h.base[2u64]) + mv, 0i32, 255i32)
+        err += std.simd.i32x8.reduce_add(dr * dr + dg * dg + db * db)
+    }
+    err
+}
+
+@deterministic
+priv fn etc_pair_pack(p: EtcPair) -> u64 {
+    let fi: u64 = if p.flip { 1u64 } else { 0u64 }
+    let hi: u64 = 0u64
+    for c in 0u64..3u64 {
+        let pair: i32 = if p.differential {
+            (p.q[0u64][c] << 3i32) | ((p.q[1u64][c] - p.q[0u64][c]) & 7i32)
+        } else {
+            (p.q[0u64][c] << 4i32) | p.q[1u64][c]
+        }
+        hi |= pair.to_u64() << (24u64 - 8u64 * c)
+    }
+    hi |= (p.h[0u64].table << 5u64) | (p.h[1u64].table << 2u64)
+    hi |= (if p.differential { 2u64 } else { 0u64 }) | (if p.flip { 1u64 } else { 0u64 })
+    let lo: u64 = 0u64
+    for half in 0u64..2u64 {
+        for j in 0u64..8u64 {
+            let k = ETC_HALVES[fi][half][j]
+            let idx = p.h[half].index[j].to_u64()
+            let texel = (k % 4u64) * 4u64 + (k / 4u64)
+            lo |= ((idx & 1u64) << texel) | ((idx >> 1u64) << (16u64 + texel))
+        }
+    }
+    (hi << 32u64) | lo
+}
+
+@deterministic
+pub fn etc2_pack_planar(o: [i32; 3], h: [i32; 3], v: [i32; 3]) -> u64 {
+    let ro = o[0u64].to_u64()
+    let go = o[1u64].to_u64()
+    let bo = o[2u64].to_u64()
+    let rh = h[0u64].to_u64()
+    let gh = h[1u64].to_u64()
+    let bh = h[2u64].to_u64()
+    let rv = v[0u64].to_u64()
+    let gv = v[1u64].to_u64()
+    let bv = v[2u64].to_u64()
+    let bits: u64 = (ro << 57u64) | ((go >> 6u64) << 56u64) | ((go & 63u64) << 49u64) | ((bo >> 5u64) << 48u64)
+    bits |= (((bo >> 3u64) & 3u64) << 43u64) | ((bo & 7u64) << 39u64)
+    bits |= ((rh >> 1u64) << 34u64) | (1u64 << 33u64) | ((rh & 1u64) << 32u64)
+    bits |= (gh << 25u64) | (bh << 19u64) | (rv << 13u64) | (gv << 6u64) | bv
+    if ((bits >> 58u64) & 1u64) != 0u64 {
+        bits |= 1u64 << 63u64
+    }
+    if ((bits >> 50u64) & 1u64) != 0u64 {
+        bits |= 1u64 << 55u64
+    }
+    if ((bits >> 43u64) & 3u64) + ((bits >> 40u64) & 3u64) < 4u64 {
+        bits |= 1u64 << 42u64
+    } else {
+        bits |= 7u64 << 45u64
+    }
+    bits
+}
+
+@deterministic
+priv fn etc2_planar(pixels: [[u8; 4]; 16]) -> ([[i32; 3]; 3], i32) {
+    let corners: [[i32; 3]; 3] = [[0i32; 3]; 3]
+    let err: i32 = 0i32
+    let wx = std.simd.i32x8.from_array([-3i32, -1i32, 1i32, 3i32, -3i32, -1i32, 1i32, 3i32])
+    let wy0 = std.simd.i32x8.from_array([-3i32, -3i32, -3i32, -3i32, -1i32, -1i32, -1i32, -1i32])
+    let wy1 = std.simd.i32x8.from_array([1i32, 1i32, 1i32, 1i32, 3i32, 3i32, 3i32, 3i32])
+    let px_c = std.simd.i32x8.from_array([0i32, 1i32, 2i32, 3i32, 0i32, 1i32, 2i32, 3i32])
+    let py0 = std.simd.i32x8.from_array([0i32, 0i32, 0i32, 0i32, 1i32, 1i32, 1i32, 1i32])
+    let py1 = std.simd.i32x8.from_array([2i32, 2i32, 2i32, 2i32, 3i32, 3i32, 3i32, 3i32])
+    let sh2 = std.simd.i32x8.splat(2i32)
+    for c in 0u64..3u64 {
+        let v0 = std.simd.i32x8.from_array([
+            pixels[0u64][c].to_i32(), pixels[1u64][c].to_i32(), pixels[2u64][c].to_i32(), pixels[3u64][c].to_i32(),
+            pixels[4u64][c].to_i32(), pixels[5u64][c].to_i32(), pixels[6u64][c].to_i32(), pixels[7u64][c].to_i32(),
+        ])
+        let v1 = std.simd.i32x8.from_array([
+            pixels[8u64][c].to_i32(), pixels[9u64][c].to_i32(), pixels[10u64][c].to_i32(), pixels[11u64][c].to_i32(),
+            pixels[12u64][c].to_i32(), pixels[13u64][c].to_i32(), pixels[14u64][c].to_i32(), pixels[15u64][c].to_i32(),
+        ])
+        let sum = std.simd.i32x8.reduce_add(v0 + v1)
+        let dx_i = std.simd.i32x8.reduce_add(wx * v0 + wx * v1)
+        let dy_i = std.simd.i32x8.reduce_add(wy0 * v0 + wy1 * v1)
+        let dx = dx_i.to_f32() / 40.0f32
+        let dy = dy_i.to_f32() / 40.0f32
+        let o_f = sum.to_f32() / 16.0f32 - 1.5f32 * (dx + dy)
+        let levels: f32 = if c == 1u64 { 127.0f32 } else { 63.0f32 }
+        let q0 = std.f32.round(pe_math.f32_clamp(o_f, 0.0f32, 255.0f32) * levels / 255.0f32).to_i32()
+        let q1 = std.f32.round(pe_math.f32_clamp(o_f + 4.0f32 * dx, 0.0f32, 255.0f32) * levels / 255.0f32).to_i32()
+        let q2 = std.f32.round(pe_math.f32_clamp(o_f + 4.0f32 * dy, 0.0f32, 255.0f32) * levels / 255.0f32).to_i32()
+        let eo = if c == 1u64 { expand7(q0) } else { expand6(q0) }
+        let eh = if c == 1u64 { expand7(q1) } else { expand6(q1) }
+        let ev = if c == 1u64 { expand7(q2) } else { expand6(q2) }
+        let dh = std.simd.i32x8.splat(eh - eo)
+        let dv = std.simd.i32x8.splat(ev - eo)
+        let base_c = std.simd.i32x8.splat(4i32 * eo + 2i32)
+        let pred0 = std.simd.i32x8.clamp((px_c * dh + py0 * dv + base_c) >> sh2, 0i32, 255i32)
+        let pred1 = std.simd.i32x8.clamp((px_c * dh + py1 * dv + base_c) >> sh2, 0i32, 255i32)
+        let d0 = v0 - pred0
+        let d1 = v1 - pred1
+        err += std.simd.i32x8.reduce_add(d0 * d0 + d1 * d1)
+        corners[0u64][c] = q0
+        corners[1u64][c] = q1
+        corners[2u64][c] = q2
+    }
+    (corners, err)
+}
+
+@deterministic
+priv fn etc2_encode_color(pixels: [[u8; 4]; 16]) -> u64 {
+    let side = etc_pair_new(pixels, false)
+    let stacked = etc_pair_new(pixels, true)
+    let best = if etc_pair_bound(stacked) < etc_pair_bound(side) { stacked } else { side }
+    etc_pair_refine(mut best, pixels)
+    let err = etc_pair_error(best, pixels)
+    if err > 48i32 {
+        let (corners, plane_err) = etc2_planar(pixels)
+        if plane_err < err {
+            return etc2_pack_planar(corners[0u64], corners[1u64], corners[2u64])
+        }
+    }
+    etc_pair_pack(best)
+}
+
+@inline
+priv fn etc_field(bits: u64, at: u64, n: u64) -> i32 {
+    ((bits >> at) & ((1u64 << n) - 1u64)).to_i32()
+}
+
+@inline
+priv fn etc_signed3(bits: u64, at: u64) -> i32 {
+    let v = etc_field(bits, at, 3u64)
+    if v >= 4i32 { v - 8i32 } else { v }
+}
+
+@deterministic
+priv fn etc2_decode_color(bits: u64) -> [[u8; 3]; 16] {
+    let out: [[u8; 3]; 16] = [[0u8; 3]; 16]
+    let differential = etc_field(bits, 33u64, 1u64) == 1i32
+    if differential {
+        let b = etc_field(bits, 43u64, 5u64) + etc_signed3(bits, 40u64)
+        if b < 0i32 || b > 31i32 {
+            let o: [i32; 3] = [
+                expand6(etc_field(bits, 57u64, 6u64)),
+                expand7((etc_field(bits, 56u64, 1u64) << 6i32) | etc_field(bits, 49u64, 6u64)),
+                expand6((etc_field(bits, 48u64, 1u64) << 5i32) | (etc_field(bits, 43u64, 2u64) << 3i32) | etc_field(bits, 39u64, 3u64)),
+            ]
+            let h: [i32; 3] = [
+                expand6((etc_field(bits, 34u64, 5u64) << 1i32) | etc_field(bits, 32u64, 1u64)),
+                expand7(etc_field(bits, 25u64, 7u64)),
+                expand6(etc_field(bits, 19u64, 6u64)),
+            ]
+            let v: [i32; 3] = [
+                expand6(etc_field(bits, 13u64, 6u64)),
+                expand7(etc_field(bits, 6u64, 7u64)),
+                expand6(etc_field(bits, 0u64, 6u64)),
+            ]
+            for k in 0u64..16u64 {
+                let x = (k % 4u64).to_i32()
+                let y = (k / 4u64).to_i32()
+                for c in 0u64..3u64 {
+                    let val = (x * (h[c] - o[c]) + y * (v[c] - o[c]) + 4i32 * o[c] + 2i32) >> 2i32
+                    out[k][c] = clamp_i32(val, 0i32, 255i32).to_u8()
+                }
+            }
+            return out
+        }
+    }
+    let base: [[i32; 3]; 2] = [[0i32; 3]; 2]
+    for c in 0u64..3u64 {
+        let at = 56u64 - 8u64 * c
+        if differential {
+            let first = etc_field(bits, at + 3u64, 5u64)
+            base[0u64][c] = expand5(first)
+            base[1u64][c] = expand5(first + etc_signed3(bits, at))
+        } else {
+            base[0u64][c] = expand4(etc_field(bits, at + 4u64, 4u64))
+            base[1u64][c] = expand4(etc_field(bits, at, 4u64))
+        }
+    }
+    let tables: [u64; 2] = [etc_field(bits, 37u64, 3u64).to_u64(), etc_field(bits, 34u64, 3u64).to_u64()]
+    let flip = etc_field(bits, 32u64, 1u64) == 1i32
+    let fi: u64 = if flip { 1u64 } else { 0u64 }
+    for k in 0u64..16u64 {
+        let in_second = false
+        for j in 0u64..8u64 {
+            if ETC_HALVES[fi][1u64][j] == k { in_second = true }
+        }
+        let half: u64 = if in_second { 1u64 } else { 0u64 }
+        let texel = (k % 4u64) * 4u64 + (k / 4u64)
+        let idx = (etc_field(bits, texel, 1u64) | (etc_field(bits, 16u64 + texel, 1u64) << 1i32)).to_u8()
+        let m = etc_modifier(tables[half], idx)
+        for c in 0u64..3u64 {
+            out[k][c] = clamp_i32(base[half][c] + m, 0i32, 255i32).to_u8()
+        }
+    }
+    out
+}
+
+/// Independent ETC2 RGBA8 reference decoder for verification.
+@deterministic
+pub fn etc2_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
+    let alpha = read_u64_be(bytes, 0u64)
+    let color = etc2_decode_color(read_u64_be(bytes, 8u64))
+    let base = (alpha >> 56u64).to_i32()
+    let mult = ((alpha >> 52u64) & 15u64).to_i32()
+    let table = EAC_ALPHA[((alpha >> 48u64) & 15u64)]
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    for k in 0u64..16u64 {
+        let texel = (k % 4u64) * 4u64 + (k / 4u64)
+        let idx = (alpha >> (45u64 - 3u64 * texel)) & 7u64
+        let a = clamp_i32(base + table[idx] * mult, 0i32, 255i32).to_u8()
+        out[k] = [color[k][0u64], color[k][1u64], color[k][2u64], a]
+    }
+    out
+}

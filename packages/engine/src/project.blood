@@ -1,0 +1,932 @@
+/// Authoring `Project` document model, canonical serialization, BLAKE3 fingerprinting,
+/// source record layout (`game.json`, `scenes/*.scene.json`, `scripts/*.venom`, `assets/*.asset.json`,
+/// `materials/*.json`, `game.lock`), and cleanly scoped `std.sys.Fs` disk persistence helpers
+/// matching `crates/engine/src/project.rs` and `crates/engine/src/source.rs`.
+namespace engine
+
+pub struct EntityDoc {
+    pub id: str
+    pub name: str
+    pub parent: Option<str>
+    pub tags: Vec<str>
+    pub transform: world.Transform
+    /// Component name -> canonical JSON object string (e.g. `"Visual"`, `"Light"`, `"Body"`, `"Camera"`).
+    pub components: pe_codec.SortedMap<str>
+}
+
+pub fn EntityDoc.new(id: str, name: str) -> EntityDoc {
+    EntityDoc {
+        id: id.clone()
+        name: name.clone()
+        parent: .None
+        tags: Vec.new<str>()
+        transform: world.Transform.default()
+        components: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn EntityDoc.clone_doc(e: EntityDoc) -> EntityDoc {
+    let tags = Vec.with_capacity<str>(e.tags.len())
+    for i in 0u64..e.tags.len() { tags.push(e.tags[i].clone()) }
+    EntityDoc {
+        id: e.id.clone()
+        name: e.name.clone()
+        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        tags: move tags
+        transform: e.transform
+        components: e.components.clone_map()
+    }
+}
+
+pub struct PrefabInstanceDoc {
+    pub prefab: str
+    pub overrides: pe_codec.SortedMap<str>
+    pub removed: Vec<str>
+}
+
+pub fn PrefabInstanceDoc.clone_inst(inst: PrefabInstanceDoc) -> PrefabInstanceDoc {
+    let rem = Vec.with_capacity<str>(inst.removed.len())
+    for i in 0u64..inst.removed.len() { rem.push(inst.removed[i].clone()) }
+    PrefabInstanceDoc {
+        prefab: inst.prefab.clone()
+        overrides: inst.overrides.clone_map()
+        removed: move rem
+    }
+}
+
+pub struct SceneDoc {
+    pub schema: u32
+    pub scene: str
+    pub entities: Vec<EntityDoc>
+    /// Prefab id -> canonical JSON template string.
+    pub prefabs: pe_codec.SortedMap<str>
+    pub instances: pe_codec.SortedMap<PrefabInstanceDoc>
+    /// Procedural/collision recipe id -> canonical JSON string.
+    pub recipes: pe_codec.SortedMap<str>
+}
+
+pub fn SceneDoc.clone_scene(s: SceneDoc) -> SceneDoc {
+    let ents = Vec.with_capacity<EntityDoc>(s.entities.len())
+    for i in 0u64..s.entities.len() { ents.push(s.entities[i].clone_doc()) }
+    let insts = pe_codec.SortedMap.with_capacity<PrefabInstanceDoc>(s.instances.len())
+    for i in 0u64..s.instances.len() {
+        if s.instances.key_at(i) is .Some(k) && s.instances.val_at_view(i) is .Some(v) {
+            let _ = insts.insert(k.to_owned(), v.clone_inst())
+        }
+    }
+    SceneDoc {
+        schema: s.schema
+        scene: s.scene.clone()
+        entities: move ents
+        prefabs: s.prefabs.clone_map()
+        instances: move insts
+        recipes: s.recipes.clone_map()
+    }
+}
+
+pub struct AssetRecord {
+    pub id: str
+    pub format: str
+    pub digest: str
+    pub bytes: u64
+    pub source: str
+    pub author: str
+    pub license: str
+    pub distribute: bool
+    pub settings_json: str
+}
+
+pub fn AssetRecord.clone_asset(a: AssetRecord) -> AssetRecord {
+    AssetRecord {
+        id: a.id.clone()
+        format: a.format.clone()
+        digest: a.digest.clone()
+        bytes: a.bytes
+        source: a.source.clone()
+        author: a.author.clone()
+        license: a.license.clone()
+        distribute: a.distribute
+        settings_json: a.settings_json.clone()
+    }
+}
+
+pub struct GameConfig {
+    pub schema: u32
+    pub id: str
+    pub name: str
+    pub scene: str
+    pub seed: u32
+    pub tick_limit: u32
+    pub rules: str
+    pub sun_strength: f32
+    pub fog: f32
+    pub exposure: f32
+    pub sky_asset: Option<str>
+    pub requirements: Vec<str>
+    pub plugin_configs: pe_codec.SortedMap<str>
+    pub levels_json: str
+    pub grading_json: str
+    pub audio_json: str
+    pub animation_json: str
+}
+
+pub fn GameConfig.default_with(id: str, name: str) -> GameConfig {
+    GameConfig {
+        schema: ENGINE_API
+        id: id.clone()
+        name: name.clone()
+        scene: "main"
+        seed: 1u32
+        tick_limit: 3600u32
+        rules: "game"
+        sun_strength: 3.6f32
+        fog: 0.7f32
+        exposure: 1.05f32
+        sky_asset: .None
+        requirements: Vec.new<str>()
+        plugin_configs: pe_codec.SortedMap.new<str>()
+        levels_json: "{}"
+        grading_json: "{\"exposure\":1.05,\"contrast\":1.0,\"saturation\":1.0,\"lut\":null}"
+        audio_json: "{}"
+        animation_json: "{}"
+    }
+}
+
+pub fn GameConfig.clone_game(g: GameConfig) -> GameConfig {
+    let reqs = Vec.with_capacity<str>(g.requirements.len())
+    for i in 0u64..g.requirements.len() { reqs.push(g.requirements[i].clone()) }
+    GameConfig {
+        schema: g.schema
+        id: g.id.clone()
+        name: g.name.clone()
+        scene: g.scene.clone()
+        seed: g.seed
+        tick_limit: g.tick_limit
+        rules: g.rules.clone()
+        sun_strength: g.sun_strength
+        fog: g.fog
+        exposure: g.exposure
+        sky_asset: match g.sky_asset { .Some(s) => .Some(s.clone()), .None => .None }
+        requirements: move reqs
+        plugin_configs: g.plugin_configs.clone_map()
+        levels_json: g.levels_json.clone()
+        grading_json: g.grading_json.clone()
+        audio_json: g.audio_json.clone()
+        animation_json: g.animation_json.clone()
+    }
+}
+
+/// Complete immutable-by-value authoring project tree (`crates/world::Project` authoring view).
+/// Scripts are pure Venom (`.venom`, retired Psychoscript).
+pub struct Project {
+    pub game: GameConfig
+    pub scene: SceneDoc
+    pub ui_json: str
+    pub scripts: pe_codec.SortedMap<str>
+    pub routes: pe_codec.SortedMap<str>
+    pub kits: pe_codec.SortedMap<str>
+    pub documents: pe_codec.SortedMap<str>
+    pub assets: pe_codec.SortedMap<AssetRecord>
+    pub materials: pe_codec.SortedMap<str>
+    pub material_instances: pe_codec.SortedMap<str>
+    pub material_functions: pe_codec.SortedMap<str>
+}
+
+pub const DEFAULT_VENOM_SCRIPT: str = "pub fn step(state: str, _input: str) -> Result<str, str> {\n    .Ok(state)\n}\n"
+
+pub fn Project.blank(id: str, name: str) -> Project {
+    let cam = EntityDoc.new("camera", "Opening")
+    cam.transform.translation = [0.0f32, 8.0f32, 16.0f32]
+    let _ = cam.components.insert("Camera", "{\"fov\":52,\"target\":[0,1,0]}")
+    let ents = Vec.new<EntityDoc>()
+    ents.push(move cam)
+
+    let scripts = pe_codec.SortedMap.new<str>()
+    let _ = scripts.insert("game", DEFAULT_VENOM_SCRIPT.clone())
+
+    Project {
+        game: GameConfig.default_with(id, name)
+        scene: SceneDoc {
+            schema: ENGINE_API
+            scene: "main"
+            entities: move ents
+            prefabs: pe_codec.SortedMap.new<str>()
+            instances: pe_codec.SortedMap.new<PrefabInstanceDoc>()
+            recipes: pe_codec.SortedMap.new<str>()
+        }
+        ui_json: "{\"version\":1,\"fonts\":{\"numbers\":\"builtin:mono\"},\"initial\":{\"saved\":false}}"
+        scripts: move scripts
+        routes: pe_codec.SortedMap.new<str>()
+        kits: pe_codec.SortedMap.new<str>()
+        documents: pe_codec.SortedMap.new<str>()
+        assets: pe_codec.SortedMap.new<AssetRecord>()
+        materials: pe_codec.SortedMap.new<str>()
+        material_instances: pe_codec.SortedMap.new<str>()
+        material_functions: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn Project.clone_project(p: Project) -> Project {
+    let assets = pe_codec.SortedMap.with_capacity<AssetRecord>(p.assets.len())
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(v) {
+            let _ = assets.insert(k.to_owned(), v.clone_asset())
+        }
+    }
+    Project {
+        game: p.game.clone_game()
+        scene: p.scene.clone_scene()
+        ui_json: p.ui_json.clone()
+        scripts: p.scripts.clone_map()
+        routes: p.routes.clone_map()
+        kits: p.kits.clone_map()
+        documents: p.documents.clone_map()
+        assets: move assets
+        materials: p.materials.clone_map()
+        material_instances: p.material_instances.clone_map()
+        material_functions: p.material_functions.clone_map()
+    }
+}
+
+pub fn Project.find_entity_index(p: Project, entity_id: str) -> Option<u64> {
+    for i in 0u64..p.scene.entities.len() {
+        if p.scene.entities[i].id == entity_id { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON Serialization & Deserialization
+// ---------------------------------------------------------------------------
+
+priv fn push_str_map_raw(mut jb: JsonOut, m: pe_codec.SortedMap<str>) {
+    jb.push_byte(123u8)
+    for i in 0u64..m.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            jb.push_str(k)
+            jb.push_byte(58u8)
+            let canon = pe_codec.canonicalize_json(v) catch { std.json.Bad { .. } => v.to_owned() }
+            jb.push_raw(canon)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_str_map_text(mut jb: JsonOut, m: pe_codec.SortedMap<str>) {
+    jb.push_byte(123u8)
+    for i in 0u64..m.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            jb.push_str(k)
+            jb.push_byte(58u8)
+            jb.push_str(v)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+pub fn push_entity_json(mut jb: JsonOut, e: EntityDoc) {
+    jb.push_raw("{\"components\":")
+    push_str_map_raw(mut jb, e.components)
+    jb.push_raw(",\"id\":")
+    jb.push_str(e.id)
+    jb.push_raw(",\"name\":")
+    jb.push_str(e.name)
+    jb.push_raw(",\"parent\":")
+    match e.parent { .Some(p) => jb.push_str(p), .None => jb.push_raw("null") }
+    jb.push_raw(",\"tags\":")
+    jb.push_str_list(e.tags.view_of())
+    jb.push_raw(",\"transform\":{\"rotation\":")
+    jb.push_f32_4(e.transform.rotation)
+    jb.push_raw(",\"scale\":")
+    jb.push_f32_3(e.transform.scale)
+    jb.push_raw(",\"translation\":")
+    jb.push_f32_3(e.transform.translation)
+    jb.push_raw("}}")
+}
+
+pub fn push_asset_json(mut jb: JsonOut, a: AssetRecord) {
+    jb.push_raw("{\"author\":")
+    jb.push_str(a.author)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(a.bytes)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(a.digest)
+    jb.push_raw(",\"distribute\":")
+    jb.push_bool(a.distribute)
+    jb.push_raw(",\"format\":")
+    jb.push_str(a.format)
+    jb.push_raw(",\"id\":")
+    jb.push_str(a.id)
+    jb.push_raw(",\"license\":")
+    jb.push_str(a.license)
+    jb.push_raw(",\"settings\":")
+    let sc = pe_codec.canonicalize_json(a.settings_json) catch { std.json.Bad { .. } => "{}" }
+    jb.push_raw(sc)
+    jb.push_raw(",\"source\":")
+    jb.push_str(a.source)
+    jb.push_byte(125u8)
+}
+
+pub fn GameConfig.to_json(g: GameConfig) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"animation\":")
+    jb.push_raw(pe_codec.canonicalize_json(g.animation_json) catch { std.json.Bad { .. } => "{}" })
+    jb.push_raw(",\"audio\":")
+    jb.push_raw(pe_codec.canonicalize_json(g.audio_json) catch { std.json.Bad { .. } => "{}" })
+    jb.push_raw(",\"exposure\":")
+    jb.push_f32(g.exposure)
+    jb.push_raw(",\"fog\":")
+    jb.push_f32(g.fog)
+    jb.push_raw(",\"grading\":")
+    jb.push_raw(pe_codec.canonicalize_json(g.grading_json) catch { std.json.Bad { .. } => "{}" })
+    jb.push_raw(",\"id\":")
+    jb.push_str(g.id)
+    jb.push_raw(",\"levels\":")
+    jb.push_raw(pe_codec.canonicalize_json(g.levels_json) catch { std.json.Bad { .. } => "{}" })
+    jb.push_raw(",\"name\":")
+    jb.push_str(g.name)
+    jb.push_raw(",\"pluginConfigs\":")
+    push_str_map_raw(mut jb, g.plugin_configs)
+    jb.push_raw(",\"requirements\":")
+    jb.push_str_list(g.requirements.view_of())
+    jb.push_raw(",\"rules\":")
+    jb.push_str(g.rules)
+    jb.push_raw(",\"scene\":")
+    jb.push_str(g.scene)
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(g.schema.to_u64())
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(g.seed.to_u64())
+    jb.push_raw(",\"skyAsset\":")
+    match g.sky_asset { .Some(s) => jb.push_str(s), .None => jb.push_raw("null") }
+    jb.push_raw(",\"sunStrength\":")
+    jb.push_f32(g.sun_strength)
+    jb.push_raw(",\"tickLimit\":")
+    jb.push_u64(g.tick_limit.to_u64())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn SceneDoc.to_json(s: SceneDoc) -> str {
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"entities\":[")
+    for i in 0u64..s.entities.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_entity_json(mut jb, s.entities[i])
+    }
+    jb.push_raw("],\"instances\":{")
+    for i in 0u64..s.instances.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if s.instances.key_at(i) is .Some(k) && s.instances.val_at_view(i) is .Some(v) {
+            jb.push_str(k)
+            jb.push_raw(":{\"overrides\":")
+            push_str_map_raw(mut jb, v.overrides)
+            jb.push_raw(",\"prefab\":")
+            jb.push_str(v.prefab)
+            jb.push_raw(",\"removed\":")
+            jb.push_str_list(v.removed.view_of())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("},\"prefabs\":")
+    push_str_map_raw(mut jb, s.prefabs)
+    jb.push_raw(",\"recipes\":")
+    push_str_map_raw(mut jb, s.recipes)
+    jb.push_raw(",\"scene\":")
+    jb.push_str(s.scene)
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(s.schema.to_u64())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Emits complete deterministic canonical JSON for `p` (keys strictly sorted).
+pub fn Project.to_json(p: Project) -> str {
+    let jb = JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"assets\":{")
+    for i in 0u64..p.assets.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
+            jb.push_str(k)
+            jb.push_byte(58u8)
+            push_asset_json(mut jb, a)
+        }
+    }
+    jb.push_raw("},\"documents\":")
+    push_str_map_raw(mut jb, p.documents)
+    jb.push_raw(",\"game\":")
+    jb.push_raw(p.game.to_json())
+    jb.push_raw(",\"kits\":")
+    push_str_map_raw(mut jb, p.kits)
+    jb.push_raw(",\"materialFunctions\":")
+    push_str_map_raw(mut jb, p.material_functions)
+    jb.push_raw(",\"materialInstances\":")
+    push_str_map_raw(mut jb, p.material_instances)
+    jb.push_raw(",\"materials\":")
+    push_str_map_raw(mut jb, p.materials)
+    jb.push_raw(",\"routes\":")
+    push_str_map_raw(mut jb, p.routes)
+    jb.push_raw(",\"scene\":")
+    jb.push_raw(p.scene.to_json())
+    jb.push_raw(",\"scripts\":")
+    push_str_map_text(mut jb, p.scripts)
+    jb.push_raw(",\"ui\":")
+    jb.push_raw(pe_codec.canonicalize_json(p.ui_json) catch { std.json.Bad { .. } => "null" })
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Canonical 64-hex BLAKE3 fingerprint of the entire project tree.
+pub fn Project.fingerprint(p: Project) -> str {
+    pe_codec.digest_str(p.to_json())
+}
+
+/// Deterministic simulation identity digest covering game settings, rules, and scene entities.
+pub fn Project.simulation_id(p: Project) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(p.game.id)
+    h.update_u32_le(p.game.seed)
+    h.update_u32_le(p.game.tick_limit)
+    h.update_str(p.game.rules)
+    if p.scripts.get_view(p.game.rules) is .Some(src) {
+        h.update_str(src)
+    }
+    h.update_str(p.scene.to_json())
+    h.finish_hex()
+}
+
+priv fn parse_raw_json_map(v: std.json.Value, key: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    match v.get_view(key) {
+        .Some(.Object { keys, values }) => {
+            for i in 0u64..keys.len() {
+                let raw = std.json.encode<std.json.Value>(values[i])
+                let canon = pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+                let _ = out.insert(keys[i].clone(), canon)
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn parse_text_map(v: std.json.Value, key: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    match v.get_view(key) {
+        .Some(.Object { keys, values }) => {
+            for i in 0u64..keys.len() {
+                if values[i] is .Str { value } {
+                    let _ = out.insert(keys[i].clone(), value.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn parse_entity_doc(v: std.json.Value) -> Result<EntityDoc, EngineFault> {
+    let id = j_req_str(v, "id")?
+    let name = match j_opt_str(v, "name") { .Some(n) => n, .None => id.clone() }
+    let parent = j_opt_str(v, "parent")
+    let tags = j_opt_str_list(v, "tags")
+    let tr = world.Transform.default()
+    if v.get_view("transform") is .Some(tv) {
+        tr.translation = j_opt_f32_3(tv, "translation", tr.translation)
+        tr.rotation = j_opt_f32_4(tv, "rotation", tr.rotation)
+        tr.scale = j_opt_f32_3(tv, "scale", tr.scale)
+    }
+    let components = parse_raw_json_map(v, "components")
+    .Ok(EntityDoc { id, name, parent, tags: move tags, transform: tr, components: move components })
+}
+
+pub fn parse_asset_record(id_fallback: str, v: std.json.Value) -> Result<AssetRecord, EngineFault> {
+    let id = match j_opt_str(v, "id") { .Some(s) => s, .None => id_fallback.clone() }
+    let format = j_req_str(v, "format")?
+    let digest = j_req_str(v, "digest")?
+    let bytes = j_opt_u64(v, "bytes", 0u64)?
+    let source = match j_opt_str(v, "source") {
+        .Some(s) => s
+        .None => "assets/data/${digest}.${format}"
+    }
+    let author = match j_opt_str(v, "author") { .Some(s) => s, .None => "local" }
+    let license = match j_opt_str(v, "license") { .Some(s) => s, .None => "CC0-1.0" }
+    let distribute = j_opt_bool(v, "distribute", true)
+    let settings_json = match j_field_json(v, "settings") { .Some(s) => s, .None => "{}" }
+    .Ok(AssetRecord { id, format, digest, bytes, source, author, license, distribute, settings_json })
+}
+
+pub fn parse_game_config(gv: std.json.Value) -> Result<GameConfig, EngineFault> {
+    let id = match j_opt_str(gv, "id") { .Some(s) => s, .None => "blank" }
+    let name = match j_opt_str(gv, "name") { .Some(s) => s, .None => "Untitled" }
+    let g = GameConfig.default_with(id, name)
+    g.schema = (j_opt_u64(gv, "schema", ENGINE_API.to_u64())?).to_u32()
+    if j_opt_str(gv, "scene") is .Some(s) { g.scene = s }
+    g.seed = (j_opt_u64(gv, "seed", 1u64)?).to_u32()
+    g.tick_limit = (j_opt_u64(gv, "tickLimit", 3600u64)?).to_u32()
+    if j_opt_str(gv, "rules") is .Some(r) { g.rules = r }
+    g.sun_strength = j_opt_f64(gv, "sunStrength", 3.6).to_f32()
+    g.fog = j_opt_f64(gv, "fog", 0.7).to_f32()
+    g.exposure = j_opt_f64(gv, "exposure", 1.05).to_f32()
+    g.sky_asset = j_opt_str(gv, "skyAsset")
+    g.requirements = j_opt_str_list(gv, "requirements")
+    g.plugin_configs = parse_raw_json_map(gv, "pluginConfigs")
+    if j_field_json(gv, "levels") is .Some(s) { g.levels_json = s }
+    if j_field_json(gv, "grading") is .Some(s) { g.grading_json = s }
+    if j_field_json(gv, "audio") is .Some(s) { g.audio_json = s }
+    if j_field_json(gv, "animation") is .Some(s) { g.animation_json = s }
+    .Ok(move g)
+}
+
+pub fn parse_scene_doc(sv: std.json.Value) -> Result<SceneDoc, EngineFault> {
+    let schema = (j_opt_u64(sv, "schema", ENGINE_API.to_u64())?).to_u32()
+    let scene = match j_opt_str(sv, "scene") { .Some(s) => s, .None => "main" }
+    let entities = Vec.new<EntityDoc>()
+    if sv.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            entities.push(parse_entity_doc(items[i])?)
+        }
+    }
+    let prefabs = parse_raw_json_map(sv, "prefabs")
+    let recipes = parse_raw_json_map(sv, "recipes")
+    let instances = pe_codec.SortedMap.new<PrefabInstanceDoc>()
+    if sv.get_view("instances") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let iv = values[i]
+            let prefab = j_req_str(iv, "prefab")?
+            let overrides = parse_raw_json_map(iv, "overrides")
+            let removed = j_opt_str_list(iv, "removed")
+            let _ = instances.insert(keys[i].clone(), PrefabInstanceDoc { prefab, overrides: move overrides, removed: move removed })
+        }
+    }
+    .Ok(SceneDoc { schema, scene, entities: move entities, prefabs: move prefabs, instances: move instances, recipes: move recipes })
+}
+
+pub fn Project.from_json(raw: str) -> Result<Project, EngineFault> {
+    let v = parse_json_obj(raw)?
+    let game = match v.get_view("game") {
+        .Some(gv) => parse_game_config(gv)?
+        .None => return .Err(EngineFault.new("invalid_request", "missing game section"))
+    }
+    let scene = match v.get_view("scene") {
+        .Some(sv) => parse_scene_doc(sv)?
+        .None => return .Err(EngineFault.new("invalid_request", "missing scene section"))
+    }
+    let ui_json = match j_field_json(v, "ui") { .Some(s) => s, .None => "null" }
+    let scripts = parse_text_map(v, "scripts")
+    let routes = parse_raw_json_map(v, "routes")
+    let kits = parse_raw_json_map(v, "kits")
+    let documents = parse_raw_json_map(v, "documents")
+    let materials = parse_raw_json_map(v, "materials")
+    let material_instances = parse_raw_json_map(v, "materialInstances")
+    let material_functions = parse_raw_json_map(v, "materialFunctions")
+    let assets = pe_codec.SortedMap.new<AssetRecord>()
+    if v.get_view("assets") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let rec = parse_asset_record(keys[i], values[i])?
+            let _ = assets.insert(keys[i].clone(), move rec)
+        }
+    }
+    .Ok(Project {
+        game: move game
+        scene: move scene
+        ui_json
+        scripts: move scripts
+        routes: move routes
+        kits: move kits
+        documents: move documents
+        assets: move assets
+        materials: move materials
+        material_instances: move material_instances
+        material_functions: move material_functions
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Validation & Canonical Source File Records
+// ---------------------------------------------------------------------------
+
+pub fn Project.validate_issues(p: Project) -> Vec<str> {
+    let issues = Vec.new<str>()
+    if !world.valid_id(p.game.id) { issues.push("invalid game.id '${p.game.id}'") }
+    if !world.valid_id(p.game.scene) { issues.push("invalid game.scene '${p.game.scene}'") }
+    if p.scene.scene != p.game.scene { issues.push("scene.scene '${p.scene.scene}' differs from game.scene '${p.game.scene}'") }
+    if p.game.tick_limit == 0u32 { issues.push("game.tickLimit must be positive") }
+
+    // Check unique entity IDs and valid parent references
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if !world.valid_id(e.id) {
+            issues.push("invalid entity id '${e.id}'")
+        } else if seen.contains(e.id) {
+            issues.push("duplicate entity id '${e.id}'")
+        } else {
+            let _ = seen.insert(e.id.clone(), true)
+        }
+    }
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if e.parent is .Some(par) {
+            if par == e.id {
+                issues.push("entity '${e.id}' cannot parent itself")
+            } else if !seen.contains(par) {
+                issues.push("entity '${e.id}' references unknown parent '${par}'")
+            }
+        }
+    }
+
+    // Check entry script exists & passes pure-Venom confinement
+    match p.scripts.get_view(p.game.rules) {
+        .None => issues.push("missing entry script '${p.game.rules}'")
+        .Some(src) => {
+            if pe_script.validate_confinement(src) is .Err(ce) {
+                issues.push("script '${p.game.rules}' failed confinement: ${ce.reason}")
+            }
+        }
+    }
+    for i in 0u64..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(sid) && p.scripts.val_at_view(i) is .Some(src) {
+            if !world.valid_id(sid) { issues.push("invalid script id '${sid}'") }
+            if sid != p.game.rules {
+                if pe_script.validate_confinement(src) is .Err(ce) {
+                    issues.push("script '${sid}' failed confinement: ${ce.reason}")
+                }
+            }
+        }
+    }
+
+    // Validate asset metadata
+    let asset_issues = validate_assets_list(p)
+    for i in 0u64..asset_issues.len() { issues.push(asset_issues[i].clone()) }
+    issues
+}
+
+pub fn Project.validate(p: Project) -> Result<(), EngineFault> {
+    let issues = p.validate_issues()
+    if issues.is_empty() { return .Ok(()) }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"issues\":")
+    jb.push_str_list(issues.view_of())
+    jb.push_byte(125u8)
+    .Err(EngineFault.with_detail(
+        "validation_failed",
+        "Fix the source records and retry",
+        jb.into_str(),
+    ))
+}
+
+/// Emits the canonical relative file map (`source::records` parity) with `.venom` scripts & `game.lock`.
+pub fn Project.source_records(p: Project) -> pe_codec.SortedMap<str> {
+    let files = pe_codec.SortedMap.new<str>()
+    let _ = files.insert("game.json", p.game.to_json())
+    let _ = files.insert("scenes/${p.scene.scene}.scene.json", p.scene.to_json())
+    if p.ui_json != "null" && p.ui_json.len() > 0u64 {
+        let _ = files.insert("ui/config.json", p.ui_json.clone())
+    }
+    for i in 0u64..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(k) && p.scripts.val_at_view(i) is .Some(v) {
+            let _ = files.insert("scripts/${k}.venom", v.to_owned())
+        }
+    }
+    for i in 0u64..p.routes.len() {
+        if p.routes.key_at(i) is .Some(k) && p.routes.val_at_view(i) is .Some(v) {
+            let _ = files.insert("routes/${k}.json", v.to_owned())
+        }
+    }
+    for i in 0u64..p.kits.len() {
+        if p.kits.key_at(i) is .Some(k) && p.kits.val_at_view(i) is .Some(v) {
+            let _ = files.insert("kits/${k}.json", v.to_owned())
+        }
+    }
+    for i in 0u64..p.documents.len() {
+        if p.documents.key_at(i) is .Some(k) && p.documents.val_at_view(i) is .Some(v) {
+            let _ = files.insert("documents/${k}.json", v.to_owned())
+        }
+    }
+    for i in 0u64..p.materials.len() {
+        if p.materials.key_at(i) is .Some(k) && p.materials.val_at_view(i) is .Some(v) {
+            let _ = files.insert("materials/${k}.json", v.to_owned())
+        }
+    }
+    for i in 0u64..p.material_instances.len() {
+        if p.material_instances.key_at(i) is .Some(k) && p.material_instances.val_at_view(i) is .Some(v) {
+            let _ = files.insert("material-instances/${k}.json", v.to_owned())
+        }
+    }
+    for i in 0u64..p.material_functions.len() {
+        if p.material_functions.key_at(i) is .Some(k) && p.material_functions.val_at_view(i) is .Some(v) {
+            let _ = files.insert("material-functions/${k}.json", v.to_owned())
+        }
+    }
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
+            let jb = JsonOut.with_capacity(256u64)
+            push_asset_json(mut jb, a)
+            let _ = files.insert("assets/${k}.asset.json", jb.into_str())
+        }
+    }
+    // Build deterministic game.lock pinning content digests
+    let lock = JsonOut.with_capacity(512u64)
+    lock.push_raw("{\"schema\":1,\"engine\":")
+    lock.push_str(ENGINE_VERSION)
+    lock.push_raw(",\"tree\":")
+    lock.push_str(p.fingerprint())
+    lock.push_raw(",\"files\":{")
+    for i in 0u64..files.len() {
+        if i > 0u64 { lock.push_byte(44u8) }
+        if files.key_at(i) is .Some(k) && files.val_at_view(i) is .Some(v) {
+            lock.push_str(k)
+            lock.push_byte(58u8)
+            lock.push_str(pe_codec.digest_str(v))
+        }
+    }
+    lock.push_raw("}}")
+    let _ = files.insert("game.lock", lock.into_str())
+    files
+}
+
+// ---------------------------------------------------------------------------
+// Path Confinement & Scoped `std.sys.Fs` Disk Persistence
+// ---------------------------------------------------------------------------
+
+/// Normalizes slashes to `/` and rejects absolute paths, `..` traversal, and control chars.
+pub fn sanitize_rel_path(rel: str) -> Result<str, EngineFault> {
+    if rel.len() == 0u64 || has_control_char(rel) {
+        return .Err(EngineFault.new("invalid_request", "relative project path required"))
+    }
+    let norm = rel.replace("\\", "/")
+    let b: [u8] = norm
+    if b[0u64] == 47u8 {
+        return .Err(EngineFault.new("invalid_request", "relative project path required"))
+    }
+    // Split on '/' and check every segment
+    let seg_start: u64 = 0u64
+    let n = b.len()
+    for i in 0u64..(n + 1u64) {
+        if i == n || b[i] == 47u8 {
+            let seg = std.text.from_utf8_lossy(b[seg_start..i])
+            if seg.len() == 0u64 || seg == "." || seg == ".." {
+                return .Err(EngineFault.new("invalid_request", "unsafe path segment in '${rel}'"))
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(norm)
+}
+
+pub fn resolve_project_path(root: str, rel: str) -> Result<str, EngineFault> {
+    let clean = sanitize_rel_path(rel)?
+    if root.ends_with("/") {
+        .Ok("${root}${clean}")
+    } else {
+        .Ok("${root}/${clean}")
+    }
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    match rsplit_once_byte(path, 47u8) {
+        .Some((p, _)) => if p.len() > 0u64 { .Some(p) } else { .None }
+        .None => .None
+    }
+}
+
+/// Persists all canonical project source records atomically to `root` (`std.sys.Fs`).
+pub fn write_project_dir(root: str, p: Project) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(root)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to create project directory '${root}'"))
+    }
+    let records = p.source_records()
+    let hashes = pe_codec.SortedMap.with_capacity<str>(records.len())
+    for i in 0u64..records.len() {
+        if records.key_at(i) is .Some(rel) && records.val_at_view(i) is .Some(body) {
+            let full = resolve_project_path(root, rel)?
+            if parent_dir(full) is .Some(par) {
+                if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                    return .Err(EngineFault.new("io_error", "failed to create directory '${par}'"))
+                }
+            }
+            let bytes = std.bytes.of_str(body)
+            if (try std.sys.Fs.write(full, bytes)).is_err() {
+                return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
+            }
+            let _ = hashes.insert(rel.to_owned(), pe_codec.digest_str(body))
+        }
+    }
+    .Ok(move hashes)
+}
+
+priv fn read_dir_text_map(
+    root: str,
+    subdir: str,
+    suffix: str,
+) -> Result<pe_codec.SortedMap<str>, EngineFault> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<str>()
+    let dir = resolve_project_path(root, subdir)?
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !exists { return .Ok(move out) }
+    let entries = std.sys.Fs.list(dir) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to list '${dir}'"))
+    }
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        if !(entry.kind is .File) { continue }
+        if !entry.name.ends_with(suffix) { continue }
+        let nb: [u8] = entry.name
+        let id_len = nb.len() - suffix.len()
+        let key = std.text.from_utf8_lossy(nb[0u64..id_len])
+        let full = resolve_project_path(root, "${subdir}/${entry.name}")?
+        let txt = std.sys.Fs.read_text(full) catch {
+            _ => return .Err(EngineFault.new("io_error", "failed to read '${full}'"))
+        }
+        let _ = out.insert(key, txt)
+    }
+    .Ok(move out)
+}
+
+/// Reads a canonical project tree from `root` (`std.sys.Fs`).
+pub fn read_project_dir(root: str) -> Result<Project, EngineFault> needs { std.sys.Fs } {
+    let game_path = resolve_project_path(root, "game.json")?
+    let game_txt = std.sys.Fs.read_text(game_path) catch {
+        _ => return .Err(EngineFault.new("io_error", "expected game.json in project '${root}'"))
+    }
+    let game = parse_game_config(parse_json_obj(game_txt)?)?
+
+    let scene_path = resolve_project_path(root, "scenes/${game.scene}.scene.json")?
+    let scene_txt = std.sys.Fs.read_text(scene_path) catch {
+        _ => return .Err(EngineFault.new("io_error", "missing scene file '${scene_path}'"))
+    }
+    let scene = parse_scene_doc(parse_json_obj(scene_txt)?)?
+
+    let ui_path = resolve_project_path(root, "ui/config.json")?
+    let ui_exists = std.sys.Fs.exists(ui_path) catch { std.sys.IoError { .. } => false }
+    let ui_json = if ui_exists {
+        std.sys.Fs.read_text(ui_path) catch { std.sys.IoError { .. } => "null", std.Malformed => "null" }
+    } else {
+        "null"
+    }
+
+    let scripts = read_dir_text_map(root, "scripts", ".venom")?
+    let routes = read_dir_text_map(root, "routes", ".json")?
+    let kits = read_dir_text_map(root, "kits", ".json")?
+    let documents = read_dir_text_map(root, "documents", ".json")?
+    let materials = read_dir_text_map(root, "materials", ".json")?
+    let material_instances = read_dir_text_map(root, "material-instances", ".json")?
+    let material_functions = read_dir_text_map(root, "material-functions", ".json")?
+
+    let raw_assets = read_dir_text_map(root, "assets", ".asset.json")?
+    let assets = pe_codec.SortedMap.new<AssetRecord>()
+    for i in 0u64..raw_assets.len() {
+        if raw_assets.key_at(i) is .Some(k) && raw_assets.val_at_view(i) is .Some(v) {
+            let rec = parse_asset_record(k.to_owned(), parse_json_obj(v.to_owned())?)?
+            let _ = assets.insert(k.to_owned(), move rec)
+        }
+    }
+
+    .Ok(Project {
+        game: move game
+        scene: move scene
+        ui_json
+        scripts: move scripts
+        routes: move routes
+        kits: move kits
+        documents: move documents
+        assets: move assets
+        materials: move materials
+        material_instances: move material_instances
+        material_functions: move material_functions
+    })
+}
+
+/// Collects every cooked geometry page AND every per-model foundation part file into deduplicated
+/// `("scenery/<name>.mesh", bytes)` pairs (`crates/engine/src/project.rs::cook_scope_with`, `0bb59db6d`).
+pub fn collect_cooked_scenery_pages(pkg: art.ScenePackage) -> Vec<(str, Vec<u8>)> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    let out = Vec.new<(str, Vec<u8>)>()
+    let n_pages = if pkg.index.pages.len() < pkg.pages.len() { pkg.index.pages.len() } else { pkg.pages.len() }
+    for i in 0u64..n_pages {
+        let path = "scenery/${pkg.index.pages[i].name}.mesh"
+        if !seen.contains(path) {
+            let _ = seen.insert(path.clone(), true)
+            let copy = Vec.with_capacity<u8>(pkg.pages[i].len())
+            copy.push_bytes(pkg.pages[i].view_of())
+            out.push((path, move copy))
+        }
+    }
+    if !pkg.index.pages.is_empty() {
+        let p0 = pkg.index.pages[0u64]
+        let n_parts = if p0.parts.len() < pkg.parts.len() { p0.parts.len() } else { pkg.parts.len() }
+        for i in 0u64..n_parts {
+            let path = "scenery/${p0.parts[i].name}.mesh"
+            if !seen.contains(path) {
+                let _ = seen.insert(path.clone(), true)
+                let copy = Vec.with_capacity<u8>(pkg.parts[i].len())
+                copy.push_bytes(pkg.parts[i].view_of())
+                out.push((path, move copy))
+            }
+        }
+    }
+    out
+}

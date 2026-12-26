@@ -1,0 +1,440 @@
+/// GPU/CPU frustum & Hi-Z Reverse-Z culling (`std.sync.SimPool` parallel deterministic),
+/// instanced draw batching, front-to-back/material sorting, and per-cascade shadow binning
+/// matching `crates/render/src/instances.rs` & `visibility.wgsl` (`f51dca77f`).
+namespace pe_render
+
+pub const WEB_MAX_INSTANCES: u64    = 500_000u64
+pub const WEB_MAX_GROUPS: u64       = 8_192u64
+pub const NATIVE_MAX_INSTANCES: u64 = 2_000_000u64
+pub const NATIVE_MAX_GROUPS: u64    = 65_536u64
+
+pub fn instance_limits(native: bool) -> (u64, u64) {
+    if native { (NATIVE_MAX_INSTANCES, NATIVE_MAX_GROUPS) } else { (WEB_MAX_INSTANCES, WEB_MAX_GROUPS) }
+}
+
+/// Exact 80-byte `std430` per-instance vertex/storage record matching `instances.rs::Object`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct InstanceObjectGpu {
+    pub model: Mat4Gpu
+    pub tint_tag: simd<f32, 4>
+}
+
+pub fn InstanceObjectGpu.identity() -> InstanceObjectGpu {
+    InstanceObjectGpu {
+        model: Mat4Gpu.identity()
+        tint_tag: f32x4(1.0f32, 1.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frustum Planes & Reverse-Z Hi-Z Occlusion Pyramid
+// ---------------------------------------------------------------------------
+
+/// Six normalized world-space frustum planes extracted from a Reverse-Z `clip` matrix
+/// (left, right, bottom, top, far `z >= 0`, near `w - z >= 0`), matching `lighting.rs::frustum_planes`.
+@derive(Copy, Eq, Show)
+pub struct FrustumPlanes {
+    pub planes: [pe_math.Vec4; 6]
+    pub valid: bool
+}
+
+@deterministic
+priv fn normalize_plane(p: pe_math.Vec4) -> pe_math.Vec4 {
+    let len = std.f32.sqrt((p.x * p.x + p.y * p.y) + p.z * p.z)
+    if len > 1.0e-6f32 {
+        let inv = 1.0f32 / len
+        pe_math.Vec4.new(p.x * inv, p.y * inv, p.z * inv, p.w * inv)
+    } else {
+        pe_math.Vec4.zero()
+    }
+}
+
+@deterministic
+priv fn mat4_row(m: pe_math.Mat4, r: u32) -> pe_math.Vec4 {
+    match r {
+        0u32 => pe_math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x)
+        1u32 => pe_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y)
+        2u32 => pe_math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z)
+        _    => pe_math.Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+    }
+}
+
+@deterministic
+pub fn FrustumPlanes.from_clip(clip: pe_math.Mat4) -> FrustumPlanes {
+    let r0 = mat4_row(clip, 0u32)
+    let r1 = mat4_row(clip, 1u32)
+    let r2 = mat4_row(clip, 2u32)
+    let r3 = mat4_row(clip, 3u32)
+    FrustumPlanes {
+        planes: [
+            normalize_plane(r3.add(r0)),
+            normalize_plane(r3.sub(r0)),
+            normalize_plane(r3.add(r1)),
+            normalize_plane(r3.sub(r1)),
+            normalize_plane(r2),
+            normalize_plane(r3.sub(r2)),
+        ]
+        valid: true
+    }
+}
+
+@deterministic
+pub fn FrustumPlanes.contains_sphere(fp: FrustumPlanes, center: pe_math.Vec3, radius: f32) -> bool {
+    if !fp.valid { return true }
+    let r = pe_math.f32_max(radius, 0.0f32)
+    for i in 0u64..6u64 {
+        let p = fp.planes[i]
+        let dist = ((p.x * center.x + p.y * center.y) + p.z * center.z) + p.w
+        if dist < -r { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn FrustumPlanes.intersects_aabb(fp: FrustumPlanes, lo: pe_math.Vec3, hi: pe_math.Vec3) -> bool {
+    if !fp.valid { return true }
+    let c = lo.add(hi).scale(0.5f32)
+    let e = hi.sub(lo).scale(0.5f32)
+    for i in 0u64..6u64 {
+        let p = fp.planes[i]
+        let d = ((p.x * c.x + p.y * c.y) + p.z * c.z) + p.w
+        let r = (std.f32.abs(p.x) * e.x + std.f32.abs(p.y) * e.y) + std.f32.abs(p.z) * e.z
+        if d + r < 0.0f32 { return false }
+    }
+    true
+}
+
+/// Software Reverse-Z Hi-Z min-depth tile pyramid matching `visibility.wgsl::depth_mip` (8x8)
+/// and `visibility.wgsl::hidden`. A tile stores the minimum Reverse-Z depth (farthest occluder
+/// in that tile; `0.0` = sky) so an object whose nearest front depth is strictly smaller than
+/// every touched tile's minimum depth is conservatively occluded.
+pub struct HiZPyramid {
+    pub width: u32
+    pub height: u32
+    pub tile_w: u32
+    pub tile_h: u32
+    pub prev_clip: pe_math.Mat4
+    pub focal_px: f32
+    pub near_m: f32
+    pub far_m: f32
+    pub tiles: Vec<f32>
+}
+
+pub fn HiZPyramid.from_depth(
+    width: u32,
+    height: u32,
+    depth_samples: [f32],
+    prev_clip: pe_math.Mat4,
+    focal_px: f32,
+    near_m: f32,
+    far_m: f32,
+) -> HiZPyramid {
+    let tw = (width + 7u32) / 8u32
+    let th = (height + 7u32) / 8u32
+    let tiles = Vec.filled<f32>(tw.to_u64() * th.to_u64(), 0.0f32)
+    for ty in 0u32..th {
+        for tx in 0u32..tw {
+            let zmin = 1.0f32
+            for j in 0u32..8u32 {
+                let py = if ty * 8u32 + j < height { ty * 8u32 + j } else { height - 1u32 }
+                for i in 0u32..8u32 {
+                    let px = if tx * 8u32 + i < width { tx * 8u32 + i } else { width - 1u32 }
+                    let idx = py.to_u64() * width.to_u64() + px.to_u64()
+                    let z = if idx < depth_samples.len() { depth_samples[idx] } else { 0.0f32 }
+                    if z < zmin { zmin = z }
+                }
+            }
+            tiles[ty.to_u64() * tw.to_u64() + tx.to_u64()] = zmin
+        }
+    }
+    HiZPyramid {
+        width, height, tile_w: tw, tile_h: th, prev_clip, focal_px, near_m, far_m, tiles: move tiles
+    }
+}
+
+/// Conservative Reverse-Z Hi-Z sphere occlusion test matching `visibility.wgsl::hidden`.
+@deterministic
+pub fn HiZPyramid.is_occluded(hiz: HiZPyramid, center: pe_math.Vec3, radius: f32) -> bool {
+    if hiz.tile_w == 0u32 || hiz.tile_h == 0u32 || hiz.tiles.is_empty() { return false }
+    let p = hiz.prev_clip.mul_vec4(pe_math.Vec4.new(center.x, center.y, center.z, 1.0f32))
+    if p.w <= 1.76f32 * radius { return false }
+    let inv_w = 1.0f32 / pe_math.f32_max(p.w, 1.0e-6f32)
+    let cx = p.x * inv_w * 0.5f32 + 0.5f32
+    let cy = -p.y * inv_w * 0.5f32 + 0.5f32
+    let ex = (radius * hiz.focal_px / (hiz.width.to_f32() * (p.w - radius))) * 1.84f32
+    let ey = (radius * hiz.focal_px / (hiz.height.to_f32() * (p.w - radius))) * 1.84f32
+    let lo_x = cx - ex
+    let lo_y = cy - ey
+    let hi_x = cx + ex
+    let hi_y = cy + ey
+    if lo_x <= 0.0f32 || lo_y <= 0.0f32 || hi_x >= 1.0f32 || hi_y >= 1.0f32 { return false }
+    let ax = std.f32.floor(lo_x * hiz.tile_w.to_f32()).to_i32()
+    let ay = std.f32.floor(lo_y * hiz.tile_h.to_f32()).to_i32()
+    let bx = std.f32.floor(hi_x * hiz.tile_w.to_f32()).to_i32()
+    let by = std.f32.floor(hi_y * hiz.tile_h.to_f32()).to_i32()
+    if (bx - ax) > 6i32 || (by - ay) > 6i32 { return false }
+    let front_d = pe_math.f32_max(hiz.near_m, p.w - radius)
+    if front_d >= hiz.far_m { return false }
+    let nearest = (hiz.near_m * (hiz.far_m - front_d)) / (front_d * (hiz.far_m - hiz.near_m))
+    let margin = pe_math.f32_max(1.0e-6f32, nearest * 0.005f32)
+    let y = ay
+    while y <= by {
+        let x = ax
+        while x <= bx {
+            if x >= 0i32 && y >= 0i32 && x < hiz.tile_w.to_i32() && y < hiz.tile_h.to_i32() {
+                let d = hiz.tiles[y.to_u64() * hiz.tile_w.to_u64() + x.to_u64()]
+                if d <= nearest + margin { return false }
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Deterministic Frustum + Hi-Z Culling & Instanced Batching (`SimPool`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CullCandidate {
+    pub instance_id: u32
+    pub mesh_id: u32
+    pub material_id: u32
+    pub index_count: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub center: pe_math.Vec3
+    pub radius: f32
+    pub fine_threshold_px: f32
+    pub casts_shadow: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct CullVerdict {
+    pub visible: bool
+    pub occluded: bool
+    pub use_fine: bool
+    pub distance_sq: f32
+    pub screen_px: f32
+    pub instance_id: u32
+    pub mesh_id: u32
+    pub material_id: u32
+    pub index_count: u32
+    pub first_index: u32
+    pub base_vertex: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CullWorkItem {
+    pub cand: CullCandidate
+    pub verdict: CullVerdict
+}
+
+@derive(Copy, Eq, Show)
+pub struct InstancedBatch {
+    pub mesh_id: u32
+    pub material_id: u32
+    pub first_instance: u32
+    pub instance_count: u32
+    pub index_count: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub min_distance_sq: f32
+}
+
+pub struct CullBatchResult {
+    pub visible_count: u32
+    pub culled_count: u32
+    pub occluded_count: u32
+    pub fine_count: u32
+    pub batches: Vec<InstancedBatch>
+    pub visible_order: Vec<u32>
+}
+
+@deterministic
+priv fn eval_cull_candidate(
+    c: CullCandidate,
+    frustum: FrustumPlanes,
+    eye: pe_math.Vec3,
+    focal_px: f32,
+    compact: bool,
+) -> CullVerdict {
+    let pad_r = c.radius + 0.25f32
+    let vis = frustum.contains_sphere(c.center, pad_r)
+    let dsq = c.center.distance_squared(eye)
+    let dist = std.f32.sqrt(dsq)
+    let denom = pe_math.f32_max(dist - 0.32f32 * c.radius, 0.1f32)
+    let px = (c.radius * focal_px * 2.0f32) / denom
+    let th = c.fine_threshold_px * (if compact { 1.34f32 } else { 1.0f32 })
+    let use_fine = vis && th > 0.0f32 && px >= th
+    CullVerdict {
+        visible: vis
+        occluded: false
+        use_fine
+        distance_sq: dsq
+        screen_px: px
+        instance_id: c.instance_id
+        mesh_id: c.mesh_id
+        material_id: c.material_id
+        index_count: c.index_count
+        first_index: c.first_index
+        base_vertex: c.base_vertex
+    }
+}
+
+priv fn verdict_before(a: CullVerdict, b: CullVerdict) -> bool {
+    if a.material_id < b.material_id { return true }
+    if a.material_id > b.material_id { return false }
+    if a.mesh_id < b.mesh_id { return true }
+    if a.mesh_id > b.mesh_id { return false }
+    if a.distance_sq < b.distance_sq { return true }
+    if a.distance_sq > b.distance_sq { return false }
+    a.instance_id < b.instance_id
+}
+
+/// Deterministic parallel frustum culling & instanced draw batching powered by
+/// Venom's `std.sync.SimPool.par_chunks_mut` (`1T == 2T == 4T == 8T` bit-exact!).
+pub fn cull_and_batch_instances_parallel(
+    candidates: [CullCandidate],
+    frustum: FrustumPlanes,
+    hiz: Option<HiZPyramid>,
+    eye: pe_math.Vec3,
+    focal_px: f32,
+    compact: bool,
+) -> CullBatchResult {
+    let n = candidates.len()
+    let work = Vec.with_capacity<CullWorkItem>(n)
+    for i in 0u64..n {
+        let c = candidates[i]
+        work.push(CullWorkItem {
+            cand: c
+            verdict: CullVerdict {
+                visible: false, occluded: false, use_fine: false,
+                distance_sq: 0.0f32, screen_px: 0.0f32,
+                instance_id: c.instance_id, mesh_id: c.mesh_id, material_id: c.material_id,
+                index_count: c.index_count, first_index: c.first_index, base_vertex: c.base_vertex,
+            }
+        })
+    }
+
+    // Parallel per-instance frustum + LOD evaluation via Venom SimPool
+    if n >= 32u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = work.items.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<CullWorkItem>(mut sl, 32u64, |_ci, mut chunk| {
+            for j in 0u64..chunk.len() {
+                chunk[j].verdict = eval_cull_candidate(chunk[j].cand, frustum, eye, focal_px, compact)
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            work[i].verdict = eval_cull_candidate(work[i].cand, frustum, eye, focal_px, compact)
+        }
+    }
+
+    // Optional Hi-Z occlusion check on frustum-visible survivors
+    let visible_items = Vec.with_capacity<CullVerdict>(n)
+    let culled_count = 0u32
+    let occluded_count = 0u32
+    let fine_count = 0u32
+    for i in 0u64..n {
+        let v = work[i].verdict
+        if !v.visible {
+            culled_count += 1u32
+        } else {
+            let occ = match hiz {
+                .Some(p) => p.is_occluded(work[i].cand.center, work[i].cand.radius + 0.25f32)
+                .None => false
+            }
+            if occ {
+                occluded_count += 1u32
+                culled_count += 1u32
+            } else {
+                if v.use_fine { fine_count += 1u32 }
+                visible_items.push(v)
+            }
+        }
+    }
+
+    // Deterministic sort by (material_id, mesh_id, distance_sq, instance_id) for instanced batching
+    let vn = visible_items.len()
+    let si = 1u64
+    while si < vn {
+        let key = visible_items[si]
+        let sj = si
+        while sj > 0u64 && verdict_before(key, visible_items[sj - 1u64]) {
+            visible_items[sj] = visible_items[sj - 1u64]
+            sj -= 1u64
+        }
+        visible_items[sj] = key
+        si += 1u64
+    }
+
+    // Coalesce contiguous identical (material_id, mesh_id) into instanced draw batches
+    let batches = Vec.with_capacity<InstancedBatch>(32u64)
+    let visible_order = Vec.with_capacity<u32>(vn)
+    for i in 0u64..vn {
+        let v = visible_items[i]
+        visible_order.push(v.instance_id)
+        let blen = batches.len()
+        if blen > 0u64
+            && batches[blen - 1u64].material_id == v.material_id
+            && batches[blen - 1u64].mesh_id == v.mesh_id
+        {
+            batches[blen - 1u64].instance_count += 1u32
+            if v.distance_sq < batches[blen - 1u64].min_distance_sq {
+                batches[blen - 1u64].min_distance_sq = v.distance_sq
+            }
+        } else {
+            batches.push(InstancedBatch {
+                mesh_id: v.mesh_id
+                material_id: v.material_id
+                first_instance: i.to_u32()
+                instance_count: 1u32
+                index_count: v.index_count
+                first_index: v.first_index
+                base_vertex: v.base_vertex
+                min_distance_sq: v.distance_sq
+            })
+        }
+    }
+
+    CullBatchResult {
+        visible_count: vn.to_u32()
+        culled_count
+        occluded_count
+        fine_count
+        batches: move batches
+        visible_order: move visible_order
+    }
+}
+
+/// Computes a deterministic BLAKE3 digest of a `CullBatchResult` for 1T/2T/4T/8T & Wasm32 parity checks.
+pub fn digest_cull_result(r: CullBatchResult) -> str {
+    let buf = Vec.with_capacity<u8>(64u64 + r.visible_order.len() * 4u64 + r.batches.len() * 16u64)
+    let push_u32 = |v: u32| {
+        buf.push((v & 255u32).to_u8())
+        buf.push(((v >> 8u32) & 255u32).to_u8())
+        buf.push(((v >> 16u32) & 255u32).to_u8())
+        buf.push(((v >> 24u32) & 255u32).to_u8())
+    }
+    push_u32(r.visible_count)
+    push_u32(r.culled_count)
+    push_u32(r.occluded_count)
+    push_u32(r.fine_count)
+    push_u32(r.batches.len().to_u32())
+    for i in 0u64..r.visible_order.len() {
+        push_u32(r.visible_order[i])
+    }
+    for i in 0u64..r.batches.len() {
+        push_u32(r.batches[i].mesh_id)
+        push_u32(r.batches[i].material_id)
+        push_u32(r.batches[i].first_instance)
+        push_u32(r.batches[i].instance_count)
+    }
+    pe_codec.digest(buf.view_of())
+}

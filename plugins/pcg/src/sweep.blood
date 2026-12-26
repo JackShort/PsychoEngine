@@ -1,0 +1,477 @@
+/// Profile sweeps with LODs, end caps (via pure-Blood `earcut.blood`), repeated rigid/bent
+/// meshes along curves, and road/ribbon junction fans (1:1 port of `plugins/pcg/src/gen/sweep.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+@derive(Eq)
+pub struct Sweep {
+    pub curve: Curve
+    pub profile: Vec<[f32; 2]>
+    pub closed_profile: bool
+    pub caps: bool
+    pub segments: u64
+    pub lods: Vec<u64>
+    pub start: f64
+    pub end: Option<f64>
+    pub uv_meters: [f32; 2]
+}
+
+pub fn Sweep.default_profile() -> Vec<[f32; 2]> {
+    let p = Vec.with_capacity<[f32; 2]>(2u64)
+    p.push([-0.5f32, 0.0f32])
+    p.push([0.5f32, 0.0f32])
+    p
+}
+
+pub fn Sweep.from_json(v: std.json.Value) -> Sweep fails { PcgError } {
+    jcheck_fields(v, ["curve", "profile", "closedProfile", "caps", "segments", "lods", "start", "end", "uvMeters"], "Sweep")?
+    let .Some(cv) = jget(v, "curve") else { fail pcg_err("Sweep requires curve") }
+    let curve = Curve.from_json(cv)?
+    let profile = match jget(v, "profile") {
+        .Some(pv) => {
+            match pv {
+                .List { items } => {
+                    let out = Vec.with_capacity<[f32; 2]>(items.len())
+                    for i in 0u64..items.len() {
+                        let .Some(pt) = j_as_vec2_f32(items[i]) else { fail pcg_err("Invalid profile point") }
+                        out.push(pt)
+                    }
+                    out
+                }
+                _ => fail pcg_err("Sweep.profile must be an array")
+            }
+        }
+        .None => Sweep.default_profile()
+    }
+    let closed_profile = jget_flag(v, "closedProfile")
+    let caps = jget_flag(v, "caps")
+    let segments = jget_u64(v, "segments") ?? 32u64
+    let lods = Vec.new<u64>()
+    if jget(v, "lods") is .Some(lv) {
+        match lv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let .Some(n) = j_as_u64(items[i]) else { fail pcg_err("Invalid LOD segment count") }
+                    lods.push(n)
+                }
+            }
+            _ => fail pcg_err("Sweep.lods must be an array")
+        }
+    }
+    let start = jget_f64(v, "start") ?? 0.0
+    let end = jget_f64(v, "end")
+    let uv_meters = match jget(v, "uvMeters") {
+        .Some(uvv) => j_as_vec2_f32(uvv) ?? [1.0f32, 1.0f32]
+        .None => [1.0f32, 1.0f32]
+    }
+    Sweep { curve: move curve, profile: move profile, closed_profile, caps, segments, lods: move lods, start, end, uv_meters }
+}
+
+@derive(Eq)
+pub struct Swept {
+    pub length: f64
+    pub start: f64
+    pub end: f64
+    pub levels: Vec<Mesh>
+    pub mouth0: Vec<[f32; 3]>
+    pub mouth1: Vec<[f32; 3]>
+}
+
+@deterministic
+priv fn sweep_range(table: ArcTable, start: f64, end_opt: Option<f64>) -> (f64, f64) fails { PcgError } {
+    let len = table.length()
+    let end = end_opt ?? len
+    if !std.f64.is_finite(end) || end < 0.0 || end > len
+        || !std.f64.is_finite(start) || start < 0.0 || start > end - 1.0e-5
+    {
+        fail pcg_err("Expected 0 ≤ start < end ≤ $len m")
+    }
+    (start, end)
+}
+
+@deterministic
+priv fn sweep_place(table: ArcTable, s: CurveSample, x: f64, y: f64) -> pe_math.DVec3 {
+    let origin = vector(s.position)
+    let p = origin.add(vector(s.right).scale(x * s.width.to_f64())).add(vector(s.up).scale(y))
+    if table.curve.conform {
+        let hp = table.terrain.height(p.x.to_f32(), p.z.to_f32()).to_f64()
+        let ho = table.terrain.height(origin.x.to_f32(), origin.z.to_f32()).to_f64()
+        p.y = p.y + (hp - ho)
+    }
+    p
+}
+
+priv fn check_uv_meters(uv: [f32; 2]) fails { PcgError } {
+    if !std.f32.is_finite(uv[0u64]) || uv[0u64] < 0.0001f32 || uv[0u64] > 4096.0f32
+        || !std.f32.is_finite(uv[1u64]) || uv[1u64] < 0.0001f32 || uv[1u64] > 4096.0f32
+    {
+        fail pcg_err("Expected UV repeat distances 0.0001–4096 m")
+    }
+}
+
+@deterministic
+priv fn sweep_add_caps(mut mesh: Mesh, profile: [[f32; 2]], n: u64) fails { PcgError } {
+    let flat = Vec.with_capacity<f64>(profile.len() * 2u64)
+    for i in 0u64..profile.len() {
+        flat.push(profile[i][0u64].to_f64())
+        flat.push(profile[i][1u64].to_f64())
+    }
+    let empty_holes = Vec.new<u64>()
+    let tris = earcut(flat.view_of(), empty_holes.view_of())?
+    if tris.len() != (profile.len() - 2u64) * 3u64 {
+        fail pcg_err("Cap outline must be a simple polygon without redundant vertices")
+    }
+    let ends: [bool; 2] = [false, true]
+    for ei in 0u64..2u64 {
+        let is_end = ends[ei]
+        let start = mesh.positions.len().to_u32()
+        let offset = if is_end { n * (profile.len() + 1u64) } else { 0u64 }
+        for i in 0u64..profile.len() {
+            mesh.positions.push(mesh.positions[offset + i])
+            mesh.uv.push(profile[i])
+        }
+        let nt = tris.len() / 3u64
+        for t in 0u64..nt {
+            let t0 = tris[t * 3u64]
+            let t1 = tris[t * 3u64 + 1u64]
+            let t2 = tris[t * 3u64 + 2u64]
+            let a = pe_math.DVec2.new(profile[t0][0u64].to_f64(), profile[t0][1u64].to_f64())
+            let b = pe_math.DVec2.new(profile[t1][0u64].to_f64(), profile[t1][1u64].to_f64())
+            let c = pe_math.DVec2.new(profile[t2][0u64].to_f64(), profile[t2][1u64].to_f64())
+            let id0 = start + t0.to_u32()
+            let id1 = start + t1.to_u32()
+            let id2 = start + t2.to_u32()
+            if (dvec2_perp_dot(b.sub(a), c.sub(a)) > 0.0) == is_end {
+                mesh.indices.push(id0); mesh.indices.push(id2); mesh.indices.push(id1)
+            } else {
+                mesh.indices.push(id0); mesh.indices.push(id1); mesh.indices.push(id2)
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn Sweep.build(sw: Sweep, terrain: Terrain) -> Swept fails { PcgError } {
+    let table = sw.curve.prepare(terrain)?
+    let (start, end) = sweep_range(table, sw.start, sw.end)?
+    check_uv_meters(sw.uv_meters)?
+    let min_prof: u64 = if sw.closed_profile { 3u64 } else { 2u64 }
+    if sw.profile.len() < min_prof || sw.profile.len() > 256u64 || (sw.caps && !sw.closed_profile) {
+        fail pcg_err("Expected 2–256 profile points within ±1024 m, or at least 3 for closed profiles. Caps require a closed profile")
+    }
+    for i in 0u64..sw.profile.len() {
+        let p = sw.profile[i]
+        if !std.f32.is_finite(p[0u64]) || std.f32.abs(p[0u64]) > 1024.0f32
+            || !std.f32.is_finite(p[1u64]) || std.f32.abs(p[1u64]) > 1024.0f32
+        {
+            fail pcg_err("Expected 2–256 profile points within ±1024 m, or at least 3 for closed profiles. Caps require a closed profile")
+        }
+    }
+    let looped = sw.curve.closed && start == 0.0 && end == table.length()
+    if looped && sw.caps {
+        fail pcg_err("A closed path has no ends to cap")
+    }
+    let profile = Vec.with_capacity<[f32; 2]>(sw.profile.len() + 1u64)
+    for i in 0u64..sw.profile.len() { profile.push(sw.profile[i]) }
+    if sw.closed_profile { profile.push(profile[0u64]) }
+    let columns = profile.len()
+    let cross = Vec.with_capacity<f64>(columns)
+    cross.push(0.0)
+    let signed = 0.0
+    for i in 0u64..(columns - 1u64) {
+        let a = pe_math.DVec2.new(profile[i][0u64].to_f64(), profile[i][1u64].to_f64())
+        let b = pe_math.DVec2.new(profile[i + 1u64][0u64].to_f64(), profile[i + 1u64][1u64].to_f64())
+        let d = dvec2_dist(a, b)
+        if d < 1.0e-6 {
+            fail pcg_err("Omit repeated consecutive or closing profile points")
+        }
+        cross.push(cross[cross.len() - 1u64] + d)
+        signed += dvec2_perp_dot(a, b)
+    }
+    if sw.closed_profile && std.f64.abs(signed) < 1.0e-10 {
+        fail pcg_err("Closed profile encloses zero area")
+    }
+    let min_seg: u64 = if looped { 3u64 } else { 1u64 }
+    if sw.lods.len() > 7u64 || sw.segments < min_seg || sw.segments > 4096u64 {
+        fail pcg_err("Use 1–4096 segments (at least 3 on a loop) and up to 7 strictly coarser LOD segment counts")
+    }
+    let lod_counts = Vec.with_capacity<u64>(1u64 + sw.lods.len())
+    lod_counts.push(sw.segments)
+    let prev = sw.segments
+    for i in 0u64..sw.lods.len() {
+        let nxt = sw.lods[i]
+        if nxt >= prev || nxt < min_seg {
+            fail pcg_err("Use 1–4096 segments (at least 3 on a loop) and up to 7 strictly coarser LOD segment counts")
+        }
+        lod_counts.push(nxt)
+        prev = nxt
+    }
+    let rows: u64 = 0u64
+    for i in 0u64..lod_counts.len() { rows += lod_counts[i] + 1u64 }
+    if rows * columns > MAX_VERTICES || (rows - lod_counts.len()) * (columns - 1u64) * 6u64 > MAX_INDICES {
+        fail pcg_err("Combined LOD budget exceeds 240000 vertices or triangles")
+    }
+
+    let levels = Vec.with_capacity<Mesh>(lod_counts.len())
+    let mouth0 = Vec.new<[f32; 3]>()
+    let mouth1 = Vec.new<[f32; 3]>()
+    let u_m = sw.uv_meters[0u64].to_f64()
+    let v_m = sw.uv_meters[1u64].to_f64()
+
+    for li in 0u64..lod_counts.len() {
+        let n = lod_counts[li]
+        let mesh = Mesh.default()
+        for i in 0u64..=n {
+            let distance = if i == n { end } else { start + (end - start) * (i.to_f64() / n.to_f64()) }
+            let s = table.at_distance(distance)?
+            for j in 0u64..columns {
+                let pt = profile[j]
+                let p = sweep_place(table, s, pt[0u64].to_f64(), pt[1u64].to_f64())
+                mesh.positions.push(xyz(p))
+                mesh.uv.push([(cross[j] / u_m).to_f32(), (distance / v_m).to_f32()])
+                if i > 0u64 && j > 0u64 {
+                    let a = ((i - 1u64) * columns + j - 1u64).to_u32()
+                    let b = a + columns.to_u32()
+                    mesh.indices.push(a); mesh.indices.push(a + 1u32); mesh.indices.push(b)
+                    mesh.indices.push(b); mesh.indices.push(a + 1u32); mesh.indices.push(b + 1u32)
+                }
+            }
+        }
+        if sw.closed_profile && signed > 0.0 {
+            let tris = mesh.indices.len() / 3u64
+            for t in 0u64..tris {
+                mesh.indices.swap(t * 3u64 + 1u64, t * 3u64 + 2u64)
+            }
+        }
+        if sw.caps {
+            sweep_add_caps(mut mesh, sw.profile.view_of(), n)?
+        }
+        if levels.is_empty() {
+            for k in 0u64..columns { mouth0.push(mesh.positions[k]) }
+            for k in 0u64..columns { mouth1.push(mesh.positions[n * columns + k]) }
+        }
+        let built = mesh.build()?
+        if sw.closed_profile {
+            for i in 0u64..=n {
+                built.smooth_seam(i * columns, (i + 1u64) * columns - 1u64)
+            }
+        }
+        if looped {
+            for j in 0u64..columns {
+                built.smooth_seam(j, n * columns + j)
+            }
+        }
+        levels.push(move built)
+    }
+    Swept { length: table.length(), start, end, levels: move levels, mouth0: move mouth0, mouth1: move mouth1 }
+}
+
+// ============================================================================
+// Repeat (Rigid & Deformed Copies Along Curve)
+// ============================================================================
+
+@derive(Eq)
+pub struct Repeat {
+    pub curve: Curve
+    pub mesh: Mesh
+    pub count: u64
+    pub deform: bool
+    pub stretch: bool
+    pub start: f64
+    pub end: Option<f64>
+}
+
+pub fn Repeat.from_json(v: std.json.Value) -> Repeat fails { PcgError } {
+    jcheck_fields(v, ["curve", "mesh", "count", "deform", "stretch", "start", "end"], "Repeat")?
+    let .Some(cv) = jget(v, "curve") else { fail pcg_err("Repeat requires curve") }
+    let .Some(mv) = jget(v, "mesh") else { fail pcg_err("Repeat requires mesh") }
+    let .Some(count) = jget_u64(v, "count") else { fail pcg_err("Repeat requires count") }
+    Repeat {
+        curve: Curve.from_json(cv)?
+        mesh: Mesh.from_json(mv)?
+        count
+        deform: jget_bool(v, "deform") ?? true
+        stretch: jget_bool(v, "stretch") ?? true
+        start: jget_f64(v, "start") ?? 0.0
+        end: jget_f64(v, "end")
+    }
+}
+
+@deterministic
+pub fn Repeat.build(rep: Repeat, terrain: Terrain) -> Mesh fails { PcgError } {
+    let table = rep.curve.prepare(terrain)?
+    let (start, end) = sweep_range(table, rep.start, rep.end)?
+    let src = rep.mesh.clone_mesh().build()?
+    let bounds = Bounds.measure(src.positions.view_of())?
+    if rep.count < 1u64 || rep.count > 4096u64
+        || src.positions.len() * rep.count > MAX_VERTICES
+        || src.indices.len() * rep.count > MAX_INDICES
+    {
+        fail pcg_err("Repeat requires 1–4096 copies within the combined mesh budget")
+    }
+    let length = bounds.max[2u64].to_f64() - bounds.min[2u64].to_f64()
+    if length < 1.0e-6 && rep.deform {
+        fail pcg_err("Bent copies need a nonzero local Z span")
+    }
+    let pitch = (end - start) / rep.count.to_f64()
+    if rep.deform && !rep.stretch && length > pitch {
+        fail pcg_err("The unscaled mesh is longer than the repeat interval")
+    }
+    let scale = if rep.stretch && length > 1.0e-6 { pitch / length } else { 1.0 }
+    let dst = Mesh.default()
+    for i in 0u64..rep.count {
+        let base = dst.positions.len().to_u32()
+        let midpoint = start + pitch * (i.to_f64() + 0.5)
+        let center = table.at_distance(midpoint)?
+        for j in 0u64..src.positions.len() {
+            let pt = src.positions[j]
+            let x = pt[0u64].to_f64(); let y = pt[1u64].to_f64(); let z = pt[2u64].to_f64()
+            let advance = (bounds.max[2u64].to_f64() - length * 0.5 - z) * scale
+            let p = if rep.deform {
+                let s = table.at_distance(pe_math.f64_clamp(midpoint + advance, start, end))?
+                sweep_place(table, s, x, y)
+            } else {
+                let t = vector(center.tangent)
+                let up = vector(center.up)
+                let right = vector(center.right)
+                let n = vector(src.normals[j])
+                let width = center.width.to_f64()
+                dst.normals.push(xyz(
+                    right.scale(n.x / width).add(up.scale(n.y)).sub(t.scale(n.z / scale)).normalize()
+                ))
+                vector(center.position).add(right.scale(x * width)).add(up.scale(y)).add(t.scale(advance))
+            }
+            dst.positions.push(xyz(p))
+            dst.uv.push(src.uv[j])
+        }
+        for k in 0u64..src.indices.len() {
+            dst.indices.push(base + src.indices[k])
+        }
+    }
+    dst.build()?
+}
+
+// ============================================================================
+// Junction (Shared Rim Fan Across 2–32 Sweep Mouths)
+// ============================================================================
+
+@derive(Eq)
+pub struct Junction {
+    pub mouths: Vec<Vec<[f32; 3]>>
+    pub center: Option<[f32; 3]>
+    pub uv_meters: [f32; 2]
+}
+
+pub fn Junction.from_json(v: std.json.Value) -> Junction fails { PcgError } {
+    jcheck_fields(v, ["mouths", "center", "uvMeters"], "Junction")?
+    let .Some(mv) = jget(v, "mouths") else { fail pcg_err("Junction requires mouths") }
+    let mouths = Vec.new<Vec<[f32; 3]>>()
+    match mv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: pts } => {
+                        let m = Vec.with_capacity<[f32; 3]>(pts.len())
+                        for j in 0u64..pts.len() {
+                            let .Some(p) = j_as_vec3_f32(pts[j]) else { fail pcg_err("Invalid mouth point") }
+                            m.push(p)
+                        }
+                        mouths.push(move m)
+                    }
+                    _ => fail pcg_err("Each junction mouth must be an array of points")
+                }
+            }
+        }
+        _ => fail pcg_err("Junction.mouths must be an array")
+    }
+    let center: Option<[f32; 3]> = match jget(v, "center") { .Some(cv) => j_as_vec3_f32(cv), .None => .None }
+    let uv_meters = match jget(v, "uvMeters") {
+        .Some(uvv) => j_as_vec2_f32(uvv) ?? [1.0f32, 1.0f32]
+        .None => [1.0f32, 1.0f32]
+    }
+    Junction { mouths: move mouths, center, uv_meters }
+}
+
+@derive(Copy, Eq, Show)
+priv struct RimEntry {
+    pub angle: f64
+    pub mouth: u64
+    pub slot: u64
+    pub pt: [f32; 3]
+}
+
+@deterministic
+pub fn Junction.build(jn: Junction) -> Mesh fails { PcgError } {
+    check_uv_meters(jn.uv_meters)?
+    if jn.mouths.len() < 2u64 || jn.mouths.len() > 32u64 {
+        fail pcg_err("Expected 2–32 junction mouths of 2–256 world points")
+    }
+    for i in 0u64..jn.mouths.len() {
+        let m = jn.mouths[i]
+        if m.len() < 2u64 || m.len() > 256u64 {
+            fail pcg_err("Expected 2–32 junction mouths of 2–256 world points")
+        }
+        for j in 0u64..m.len() {
+            if !checked_point(m[j]) {
+                fail pcg_err("Expected 2–32 junction mouths of 2–256 world points")
+            }
+        }
+    }
+    let center = match jn.center {
+        .Some(c) => vector(c)
+        .None => {
+            let sum = pe_math.DVec3.zero()
+            for i in 0u64..jn.mouths.len() {
+                let m = jn.mouths[i]
+                let msum = pe_math.DVec3.zero()
+                for j in 0u64..m.len() { msum = msum.add(vector(m[j])) }
+                sum = sum.add(msum.scale(1.0 / m.len().to_f64()))
+            }
+            sum.scale(1.0 / jn.mouths.len().to_f64())
+        }
+    }
+    let rim = Vec.new<RimEntry>()
+    for i in 0u64..jn.mouths.len() {
+        let m = jn.mouths[i]
+        for j in 0u64..m.len() {
+            let d = vector(m[j]).sub(center)
+            let ang = dvec2_to_angle(pe_math.DVec2.new(d.x, -d.z))
+            rim.push(RimEntry { angle: ang, mouth: i, slot: j, pt: m[j] })
+        }
+    }
+    // Sort rim by angle ascending (total_cmp)
+    let n = rim.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && f64_total_cmp(rim[j - 1u64].angle, rim[j].angle) is .Greater {
+            rim.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let mesh = Mesh.default()
+    mesh.positions.push(xyz(center))
+    let boundaries: u64 = 0u64
+    for k in 0u64..n {
+        let cur = rim[k]
+        let nxt = rim[(k + 1u64) % n]
+        if cur.mouth != nxt.mouth { boundaries += 1u64 }
+        let cross_y = vector(cur.pt).sub(center).cross(vector(nxt.pt).sub(center)).y
+        if (cur.mouth == nxt.mouth && abs_diff_u64(cur.slot, nxt.slot) != 1u64) || cross_y < 1.0e-10 {
+            fail pcg_err("Junction mouths cross or fail to enclose the center. Increase their trim distances")
+        }
+        mesh.positions.push(cur.pt)
+        mesh.indices.push(0u32)
+        mesh.indices.push((1u64 + k).to_u32())
+        mesh.indices.push((1u64 + (k + 1u64) % n).to_u32())
+    }
+    if boundaries != jn.mouths.len() {
+        fail pcg_err("Overlapping junction mouths")
+    }
+    for k in 0u64..mesh.positions.len() {
+        let p = mesh.positions[k]
+        mesh.uv.push([p[0u64] / jn.uv_meters[0u64], p[2u64] / jn.uv_meters[1u64]])
+    }
+    mesh.build()?
+}

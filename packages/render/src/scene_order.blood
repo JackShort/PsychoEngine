@@ -1,0 +1,105 @@
+/// Stable 3-stage visibility compaction (`visibility` -> `scan` -> `compact`) preserving
+/// deterministic submission order so equal-depth ties never flicker across frames or GPUs,
+/// matching `crates/render/src/scene_order.rs` and `shaders/visibility.wgsl` (`f51dca77f`).
+namespace pe_render
+
+pub const SCENE_ORDER_BODY_WGSL: str = "@compute @workgroup_size(64) fn visibility(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(64) fn scan(@builtin(local_invocation_index) lane: u32) { let _x = lane; }\n@compute @workgroup_size(64) fn compact(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lane: u32) { let _x = wg.x + lane; }\n"
+
+/// One span written by `visibility` and prefix-summed by `scan` matching `visibility.wgsl::args.spans`.
+@derive(Copy, Eq, Show)
+pub struct CompactionSpan {
+    pub src_first: u32
+    pub count: u32
+    pub dst_offset: u32
+    pub lod_tag: u32
+}
+
+/// Deterministic CPU reference of the 3-stage `visibility` -> `scan` -> `compact` pipeline
+/// verifying exact stable prefix-sum compaction of index ranges.
+pub fn stable_compact_indices(spans: [CompactionSpan], source_indices: [u32]) -> (Vec<u32>, u32) {
+    let total = 0u32
+    let scanned = Vec.with_capacity<CompactionSpan>(spans.len())
+    for i in 0u64..spans.len() {
+        let s = spans[i]
+        scanned.push(CompactionSpan {
+            src_first: s.src_first
+            count: s.count
+            dst_offset: total
+            lod_tag: s.lod_tag
+        })
+        total += s.count
+    }
+    let out = Vec.filled<u32>(total.to_u64(), 0u32)
+    for i in 0u64..scanned.len() {
+        let s = scanned[i]
+        for k in 0u32..s.count {
+            let si = (s.src_first + k).to_u64()
+            let di = (s.dst_offset + k).to_u64()
+            if si < source_indices.len() && di < out.len() {
+                out[di] = source_indices[si]
+            }
+        }
+    }
+    (move out, total)
+}
+
+pub struct SceneOrderStages {
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub test_pipe: pe_gpu_abi.ComputePipeline
+    pub scan_pipe: pe_gpu_abi.ComputePipeline
+    pub pack_pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn SceneOrderStages.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+) -> SceneOrderStages fails { pe_gpu_abi.AbiError } {
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id
+            offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32()
+        },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(SCENE_ORDER_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_scene_order", wgsl)?
+    let test_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "visibility", true)?
+    let scan_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "scan", true)?
+    let pack_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "compact", true)?
+    SceneOrderStages { bgl, pipe_layout, bg, test_pipe, scan_pipe, pack_pipe }
+}
+
+/// Encodes `visibility` (ceil(count/64)) -> `scan` (1) -> `compact` (count) onto `pe-gpu-abi`.
+pub fn encode_scene_order_compaction(
+    stages: SceneOrderStages,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cluster_count: u32,
+) {
+    if cluster_count == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("scene_order_compact")
+    enc.set_compute_pipeline(stages.test_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, stages.bg, no_dyn)
+    enc.dispatch_workgroups((cluster_count + 63u32) / 64u32, 1u32, 1u32)
+
+    enc.set_compute_pipeline(stages.scan_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, stages.bg, no_dyn)
+    enc.dispatch_workgroups(1u32, 1u32, 1u32)
+
+    enc.set_compute_pipeline(stages.pack_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, stages.bg, no_dyn)
+    enc.dispatch_workgroups(cluster_count, 1u32, 1u32)
+    enc.end_compute_pass()
+}

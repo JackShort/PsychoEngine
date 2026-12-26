@@ -1,0 +1,141 @@
+// Pure-Venom kinematic walk & camera boom library (`examples/programs/lib/walk.venom`, `caps: []`).
+// Drives a kinematic capsule centered at torso height (`up = 0.86`, `eye = 1.62`) with
+// exponential acceleration response, footstep phase, and optional 3rd-person sphere-sweep boom.
+
+@derive(Copy, Eq, Show)
+pub struct WalkOptions {
+    pub height: f32
+    pub eye_height: f32
+    pub look_speed: f32
+    pub speed: f32
+    pub response: f32
+    pub step_height: f32
+    pub stride: f32
+    pub sway: f32
+    pub fov: f32
+    pub distance: f32
+    pub shoulder: f32
+    pub pivot: f32
+    pub lift: f32
+    pub jump: f32
+    pub locked: bool
+    pub face_motion: bool
+}
+
+pub fn WalkOptions.defaults() -> WalkOptions {
+    WalkOptions {
+        height: 0.86f32
+        eye_height: 1.62f32
+        look_speed: 2.25f32
+        speed: 3.9f32
+        response: 19.0f32
+        step_height: 0.23f32
+        stride: 1.65f32
+        sway: 0.014f32
+        fov: 68.0f32
+        distance: 0.0f32
+        shoulder: 0.0f32
+        pivot: 1.22f32
+        lift: 0.72f32
+        jump: 0.0f32
+        locked: false
+        face_motion: false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalkResult {
+    pub displacement: Vec3
+    pub rotation: Quat
+    pub eye: Vec3
+    pub target: Vec3
+    pub forward: Vec3
+    pub feet: Vec3
+    pub speed: f32
+    pub heading: f32
+    pub fov: f32
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@deterministic
+pub fn walk_step(
+    pos: Vec3,
+    grounded: bool,
+    yaw_in: f32,
+    pitch_in: f32,
+    vel_in: Vec3,
+    move_in: Vec2,
+    look_in: Vec2,
+    dt: f32,
+    o: WalkOptions,
+) -> WalkResult {
+    let yaw = yaw_in + look_in.x * dt * o.look_speed
+    let pitch = clamp_f32(pitch_in + look_in.y * dt * 1.33f32, -1.19f32, 1.14f32)
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let (sp, cp) = std.f32.sin_cos(pitch)
+    let mlen = move_in.length()
+    let norm = if mlen > 1.0f32 { mlen } else { 1.0f32 }
+    let gain = if o.locked { 0.0f32 } else { o.speed / norm }
+    let approach = 1.0f32 - std.f32.exp(-o.response * dt)
+    let vx = vel_in.x * (1.0f32 - approach) + (cy * move_in.x + sy * move_in.y) * gain * approach
+    let vz = vel_in.z * (1.0f32 - approach) + (sy * move_in.x - cy * move_in.y) * gain * approach
+    let hspeed = Vec2.new(vx, vz).length()
+    if hspeed < 0.008f32 {
+        vx = 0.0f32
+        vz = 0.0f32
+    }
+    let vy = if grounded { 0.0f32 } else { clamp_f32(vel_in.y - dt * 19.0f32, -19.0f32, 19.0f32) }
+    if o.jump > 0.0f32 && grounded && !o.locked { vy = o.jump }
+    let heading = if hspeed > 0.12f32 && o.face_motion { std.f32.atan2(vx, -vz) } else { yaw }
+    let forward = Vec3.new(sy * cp, sp, -cy * cp)
+    let eye = if o.distance > 0.0f32 {
+        let piv = Vec3.new(pos.x + cy * o.shoulder, pos.y + o.pivot - o.height, pos.z + sy * o.shoulder)
+        piv + Vec3.new(-forward.x * o.distance, o.lift - forward.y * o.distance, -forward.z * o.distance)
+    } else {
+        Vec3.new(pos.x, pos.y + o.eye_height - o.height, pos.z)
+    }
+    let target = if o.distance > 0.0f32 {
+        let piv = Vec3.new(pos.x + cy * o.shoulder, pos.y + o.pivot - o.height, pos.z + sy * o.shoulder)
+        piv + forward * 1.4f32
+    } else {
+        eye + forward * 3.0f32
+    }
+    WalkResult {
+        displacement: Vec3.new(vx * dt, vy * dt, vz * dt)
+        rotation: Quat.from_rotation_y(-heading)
+        eye
+        target
+        forward
+        feet: Vec3.new(pos.x, pos.y - o.height, pos.z)
+        speed: hspeed
+        heading
+        fov: o.fov
+    }
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let yaw = (cs.f64_or("yaw", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let pitch = (cs.f64_or("pitch", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    let vel = Vec3.new(
+        (cs.f64_or("vx", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (cs.f64_or("vy", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (cs.f64_or("vz", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+    )
+    let mv = Vec2.new(
+        (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+    )
+    let lk = Vec2.new(
+        (ci.f64_or("lookX", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+        (ci.f64_or("lookY", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
+    )
+    let dt = (ci.f64_or("dt", 0.0166667f64) catch { _ => 0.0166667f64 }).to_f32()
+    let r = walk_step(Vec3.new(0.0f32, 0.86f32, 0.0f32), true, yaw, pitch, vel, mv, lk, dt, WalkOptions.defaults())
+    .Ok("{\"displacement\":[${r.displacement.x},${r.displacement.y},${r.displacement.z}],\"eye\":[${r.eye.x},${r.eye.y},${r.eye.z}],\"target\":[${r.target.x},${r.target.y},${r.target.z}],\"speed\":${r.speed},\"fov\":${r.fov}}")
+}

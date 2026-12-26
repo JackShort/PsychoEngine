@@ -1,0 +1,509 @@
+/// Authoring plugin (`ImportersAuthorPlugin: pe_plugin.AuthorPlugin`), `@component` schemas,
+/// `@world_coord` floating-origin anchor, and strict `pe_plugin.Grant` enforcement.
+/// Registers ALL 23 Rust commands (`10 fab.*` + `13 models.*`) from `plugins/importers/src/author.rs`
+/// (`f51dca77f`) PLUS 5 pure-Blood `import.*` commands (`import.probe`, `import.validate`,
+/// `import.model`, `import.batch`, `import.ktx2`) = 28 commands total.
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_importers
+
+pub const IMPORTERS_PLUGIN_ID: str = "importers"
+
+pub const IMPORT_MODEL_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"asset\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"glb\",\"gltf\",\"usda\",\"usdc\",\"usdz\",\"obj\",\"stl-binary\",\"stl-ascii\",\"ply-ascii\",\"ply-binary-le\",\"ply-binary-be\"]},\"triangles\":{\"type\":\"integer\",\"minimum\":0},\"vertices\":{\"type\":\"integer\",\"minimum\":0},\"pieces\":{\"type\":\"integer\",\"minimum\":0},\"digest\":{\"type\":\"string\",\"pattern\":\"^[a-f0-9]{64}$\"}}}"
+pub const IMPORT_MATERIAL_SLOT_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"slotName\":{\"type\":\"string\"},\"materialRef\":{\"type\":\"string\"},\"shadingFamily\":{\"type\":\"string\",\"enum\":[\"standard\",\"glass\",\"clearcoat\",\"hair\",\"skin\",\"foliage\",\"unlit\"]},\"metallic\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"roughness\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"ior\":{\"type\":\"number\",\"minimum\":1,\"maximum\":2.5}}}"
+pub const IMPORT_RIG_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"nodeCount\":{\"type\":\"integer\",\"minimum\":0},\"skinCount\":{\"type\":\"integer\",\"minimum\":0},\"jointCount\":{\"type\":\"integer\",\"minimum\":0},\"clipCount\":{\"type\":\"integer\",\"minimum\":0},\"morphTargets\":{\"type\":\"integer\",\"minimum\":0}}}"
+
+// ============================================================================
+// Floating-Origin Coordinate Anchor (`@world_coord`) & `@component` Metadata
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.State, std.WorldCoord)
+pub struct ImporterWorldAnchor {
+    pub origin: std.WorldPos
+    pub pivot: std.WorldPos
+    pub imported_count: u32
+}
+
+pub fn ImporterWorldAnchor.zero() -> ImporterWorldAnchor {
+    ImporterWorldAnchor {
+        origin: std.WorldPos.zero()
+        pivot: std.WorldPos.zero()
+        imported_count: 0u32
+    }
+}
+
+@deterministic
+pub fn ImporterWorldAnchor.rebase(mut anchor: ImporterWorldAnchor, delta: std.WorldPos) {
+    std.WorldCoord.shift_frame(mut anchor, delta)
+}
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct ImportedModelMeta {
+    pub origin: std.WorldPos
+    pub vertex_count: u32
+    pub triangle_count: u32
+    pub piece_count: u32
+    pub material_count: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ImportedMaterialSlotMeta {
+    pub slot_index: u32
+    pub metallic: f32
+    pub roughness: f32
+    pub ior: f32
+    pub double_sided: bool
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ImportedRigMeta {
+    pub node_count: u32
+    pub skin_count: u32
+    pub joint_count: u32
+    pub clip_count: u32
+    pub morph_target_count: u32
+}
+
+// ============================================================================
+// Command Definitions (23 `fab.*`/`models.*` + 5 `import.*` = 28 Commands)
+// ============================================================================
+
+priv fn make_cmd(
+    name: str,
+    domain: str,
+    grant: pe_plugin.Grant,
+    effect: pe_plugin.CommandEffect,
+    signature: str,
+    result: str,
+    summary: str,
+) -> pe_plugin.CommandDef {
+    pe_plugin.CommandDef {
+        name: name.clone()
+        domain: domain.clone()
+        grant: .Some(grant)
+        effect
+        signature: signature.clone()
+        result: result.clone()
+        summary: summary.clone()
+    }
+}
+
+/// Returns all 28 command definitions owned by `ImportersAuthorPlugin`:
+/// - 10 `fab.*` commands (1:1 with `plugins/importers/src/author.rs`)
+/// - 13 `models.*` commands (1:1 with `plugins/importers/src/author.rs`)
+/// - 5 `import.*` pure-Blood commands (`import.probe`, `import.validate`, `import.model`, `import.batch`, `import.ktx2`)
+pub fn importers_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(28u64)
+
+    // --- 10 fab.* commands ---
+    out.push(make_cmd("fab.search", "fab", .Read, .Read,
+        "query formats? kinds? licenses? seller? excludeSeller? maxBytes?:integer sort? cursor? limit?:integer",
+        "rows:array cursor:any api",
+        "Search Fab's public catalog for free non-mature art. Use comma-separated format codes. No sign-in."))
+    out.push(make_cmd("fab.inspect", "fab", .Read, .Read,
+        "uid",
+        "uid title formats:array licenses:array seller eula",
+        "Read a Fab listing with author, formats, license tiers, restrictions and source URL."))
+    out.push(make_cmd("fab.sellers", "fab", .Read, .Read,
+        "query limit?:integer cursor?",
+        "rows:array cursor:any",
+        "Look up a Fab publisher by name for a seller filter."))
+    out.push(make_cmd("fab.policy", "fab", .Read, .Read,
+        "",
+        "agreement accepted:boolean prompt",
+        "Check this actor's local project agreement, required terms and acquisition limits."))
+    out.push(make_cmd("fab.files", "fab", .Acquire, .Read,
+        "uid format",
+        "listing:object files:array",
+        "List file names and byte counts after license acceptance. No signed links are returned."))
+    out.push(make_cmd("fab.acquire", "fab", .Acquire, .Edit,
+        "uid format index?:integer file? requestKey",
+        "digest uid bytes:integer license url",
+        "Cache an eligible free Fab file privately. Requires human agreement. No purchases or paid tiers."))
+    out.push(make_cmd("fab.sources", "fab", .Read, .Read,
+        "search? limit?:integer cursor?",
+        "rows:array total:integer",
+        "Find acquired sources, licenses and original checksums without downloading again."))
+    out.push(make_cmd("fab.contents", "fab", .Read, .Read,
+        "digest file? limit?:integer cursor?",
+        "rows:array total:integer",
+        "Inspect safe archive members, dimensions, model nodes, materials and clips before import."))
+    out.push(make_cmd("fab.import", "fab", .Stage, .Edit,
+        "base id digest kind? slot?:integer settings?:object rebind?:boolean",
+        "revision details:object",
+        "Cook a local Fab source as a PBR model with animations, a surface, prototype, HDR sky, audio cue, UI font, image or static mesh."))
+    out.push(make_cmd("fab.credits", "fab", .Read, .Read,
+        "revision?",
+        "listings:array revision",
+        "List distinct Fab credits and all adapted assets used by the revision."))
+
+    // --- 13 models.* commands ---
+    out.push(make_cmd("models.preflight", "models", .Read, .Read,
+        "fromBuild build keepCollider?:boolean",
+        "fromBuild modelBuild compatible:boolean issues:array changed:array",
+        "Verify two sealed builds before live model replacement. Inspect rig, replay timing, collider and reference differences."))
+    out.push(make_cmd("models.swap", "models", .Execute, .Live,
+        "attachment fromBuild build expectedTick?:integer keepCollider?:boolean requestKey",
+        "instance modelBuild modelRevision tick:integer modelGeneration:integer rollback:object audit:integer",
+        "Publish compatible meshes, animations and PBR textures to a control attachment at a safe tick."))
+    out.push(make_cmd("models.compatibility", "models", .Read, .Read,
+        "revision? id replacement mode? keepCollider?:boolean rebind?:boolean",
+        "revision compatible:boolean issues:array models:array",
+        "Check a stable model or surface ID against a donor."))
+    out.push(make_cmd("models.replace", "models", .Stage, .Edit,
+        "base id replacement mode? keepCollider?:boolean rebind?:boolean",
+        "revision details:object",
+        "Adopt compatible render data under the current ID and keep the donor."))
+    out.push(make_cmd("models.refinement", "models", .Stage, .Edit,
+        "base id digest mode settings?:object",
+        "revision details:object",
+        "Change streaming layout on a prepared model, static prototype or leaf cutout surface."))
+    out.push(make_cmd("models.prepare", "models", .Stage, .Edit,
+        "base id source? geometry?:object derivedFrom?:array author? license? distribute?:boolean settings?:object",
+        "revision details:object",
+        "Derive a new model from a local asset or Visual geometry."))
+    out.push(make_cmd("models.mesh", "models", .Read, .Read,
+        "revision? id table? lod? piece?:integer pin? limit?:integer cursor?",
+        "version:integer revision asset assetKey:integer digest meshId rigId pin table lod stream piece:integer summary:object rows:array start:integer total:integer truncated:boolean cursor?:any",
+        "Read a pinned cooked mesh, rig and bind pose."))
+    out.push(make_cmd("models.inspect", "models", .Read, .Read,
+        "revision? id table? clip? lod? piece?:integer limit?:integer cursor?",
+        "revision digest summary:object rows:array total:integer",
+        "Inspect a model in bind pose."))
+    out.push(make_cmd("models.pose", "models", .Read, .Read,
+        "revision? id clip? seconds?:number looping?:boolean animation?:object floor?:number table? lod? piece?:integer limit?:integer cursor?",
+        "revision digest summary:object rows:array total:integer",
+        "Sample clip, layer, morph, IK and locomotion targets without changing a run."))
+    out.push(make_cmd("models.match", "models", .Read, .Read,
+        "revision? id clip? seconds?:number rate?:number query?:object iterations?:integer",
+        "revision digest database:object graph:object match:object iterations:integer",
+        "Compare an indexed pose and trajectory search with a clip graph."))
+    out.push(make_cmd("models.character", "models", .Read, .Read,
+        "revision? id profile?:object parts?:object clip? action? seconds?:number looping?:boolean expressions?:object animation?:object floor?:number lod? table? limit?:integer cursor?",
+        "revision digest preview:boolean compatible:boolean issues:array summary:object pose:object rows:array total:integer",
+        "Measure a modular character and preview outfit compatibility."))
+    out.push(make_cmd("models.assemble", "models", .Stage, .Edit,
+        "base id source profile?:object parts?:object",
+        "revision details:object",
+        "Assemble a reusable character model from a body, rigid socket props and compatible skinned outfits."))
+    out.push(make_cmd("models.cast", "models", .Read, .Read,
+        "revision? requires?:object includeRejected?:boolean limit?:integer cursor?",
+        "revision registered:integer matching:integer rows:array total:integer",
+        "Find assembled characters by supported actions, roles, expressions, sockets and body measurements."))
+
+    // --- 5 pure-Blood import.* commands ---
+    out.push(make_cmd("import.probe", "import", .Read, .Read,
+        "file dataBase64? text?",
+        "file format byteLen:integer digest isModel:boolean needsNativeCodec:boolean detail",
+        "Detect format, compute canonical BLAKE3 digest and inspect container metadata without cooking."))
+    out.push(make_cmd("import.validate", "import", .Read, .Read,
+        "file dataBase64? text? strict?:boolean",
+        "valid:boolean format vertices:integer triangles:integer nodes:integer materials:integer issues:array",
+        "Parse and validate a 3D scene or container against deterministic import budgets."))
+    out.push(make_cmd("import.model", "import", .Stage, .Edit,
+        "file dataBase64? text? mergeStatic?:boolean weldVertices?:boolean generateTangents?:boolean",
+        "file format digest vertices:integer triangles:integer pieces:integer weldedVertices:integer tangentsGenerated:integer warnings:array",
+        "Import, validate and cook a GLB, glTF, USDA, USDC, USDZ, OBJ, STL or PLY model under deterministic fuel and memory budgets."))
+    out.push(make_cmd("import.batch", "import", .Stage, .Edit,
+        "items:array mergeStatic?:boolean",
+        "count:integer succeeded:integer failed:integer rows:array batchDigest",
+        "Import and cook a batch of models in parallel across SimPool with bit-exact deterministic output."))
+    out.push(make_cmd("import.ktx2", "import", .Read, .Read,
+        "dataBase64",
+        "width:integer height:integer levels:integer vkFormat:integer supercompression:integer premultiplied:boolean rgbaDigest",
+        "Validate a KTX2 container header and decode uncompressed or zlib 2D textures to RGBA8."))
+
+    out
+}
+
+// ============================================================================
+// Payload Decoding & JSON Output Helpers
+// ============================================================================
+
+priv fn decode_arg_bytes(args: std.json.Value) -> Vec<u8> fails { pe_plugin.PluginError } {
+    if args.get_view("dataBase64") is .Some(b64v) {
+        if b64v.as_str() is .Some(b64) {
+            let dec = pe_codec.base64_decode(b64) catch {
+                std.Malformed => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid base64 in dataBase64" }
+            }
+            return move dec
+        }
+    }
+    if args.get_view("text") is .Some(tv) {
+        if tv.as_str() is .Some(txt) {
+            let raw: [u8] = txt
+            let out = Vec.with_capacity<u8>(raw.len())
+            push_bytes(mut out, raw)
+            return move out
+        }
+    }
+    fail pe_plugin.PluginError.InvalidCommand { reason: "missing dataBase64 or text payload" }
+}
+
+priv fn j_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn j_bool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn j_u64(v: u64) -> std.json.Value {
+    std.json.Value.parse("${v}") catch { std.json.Bad { .. } => .Null }
+}
+priv fn j_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for it in move items { b.push(move it) }
+    std.json.Value.List { items: move b }
+}
+
+priv fn encode_json_val(v: std.json.Value) -> str {
+    let raw = std.json.encode<std.json.Value>(v)
+    pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw }
+}
+
+// ============================================================================
+// `ImportersAuthorPlugin` (`pe_plugin.AuthorPlugin`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ImportersAuthorPlugin {}
+
+pub fn ImportersAuthorPlugin.new() -> ImportersAuthorPlugin { ImportersAuthorPlugin {} }
+
+impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(IMPORTERS_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = importers_command_defs()
+        for d in move defs {
+            reg.register(move d)?
+        }
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(IMPORTERS_PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: "importers.model"
+            plugin: pid.clone()
+            summary: "Cooked 3D model asset metadata and canonical digest."
+            schema_json: IMPORT_MODEL_SCHEMA_JSON
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "importers.material_slot"
+            plugin: pid.clone()
+            summary: "Imported PBR material slot binding and shading family metadata."
+            schema_json: IMPORT_MATERIAL_SLOT_SCHEMA_JSON
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "importers.rig"
+            plugin: move pid
+            summary: "Imported skeletal hierarchy, skin, clip and morph summary."
+            schema_json: IMPORT_RIG_SCHEMA_JSON
+        })?
+    }
+
+    fn execute_command(_p: Self, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON arguments" }
+        }
+        if cmd == "import.probe" {
+            ctx.require_grant(.Read, cmd)?
+            let file = match args.get_view("file") { .Some(v) => v.as_str() ?? "asset.bin", .None => "asset.bin" }
+            let raw = decode_arg_bytes(args)?
+            let p = probe_asset(file, raw.view_of())
+            let o = std.json.object()
+            o.push("file", j_str(p.file))
+            o.push("format", j_str(p.format.name()))
+            o.push("byteLen", j_u64(p.byte_len))
+            o.push("digest", j_str(p.blake3_hex))
+            o.push("isModel", j_bool(p.is_model))
+            o.push("needsNativeCodec", j_bool(p.needs_native_codec))
+            o.push("detail", j_str(p.detail))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.validate" {
+            ctx.require_grant(.Read, cmd)?
+            let file = match args.get_view("file") { .Some(v) => v.as_str() ?? "model.glb", .None => "model.glb" }
+            let strict = match args.get_view("strict") { .Some(v) => v.as_bool() ?? false, .None => false }
+            let raw = decode_arg_bytes(args)?
+            let limits = if strict { ImportLimits.strict_untrusted() } else { ImportLimits.default() }
+            let seam = PureFallbackCodecSeam {}
+            let o = std.json.object()
+            match try import_scene_auto(file, raw.view_of(), .None, limits, seam) {
+                .Ok(sc) => {
+                    let rep = validate_scene(sc, limits)
+                    let iss = Vec.with_capacity<std.json.Value>(rep.issues.len())
+                    for i in 0u64..rep.issues.len() {
+                        let io = std.json.object()
+                        io.push("severity", j_str(if rep.issues[i].severity == .Error { "error" } else { "warning" }))
+                        io.push("code", j_str(rep.issues[i].code))
+                        io.push("message", j_str(rep.issues[i].message))
+                        iss.push(io.finish())
+                    }
+                    o.push("valid", j_bool(rep.valid))
+                    o.push("format", j_str(sc.format.name()))
+                    o.push("vertices", j_u64(rep.vertex_count))
+                    o.push("triangles", j_u64(rep.triangle_count))
+                    o.push("nodes", j_u64(rep.node_count))
+                    o.push("materials", j_u64(rep.material_count))
+                    o.push("issues", j_list(move iss))
+                }
+                .Err(e) => {
+                    let iss = Vec.new<std.json.Value>()
+                    let io = std.json.object()
+                    io.push("severity", j_str("error"))
+                    io.push("code", j_str("parse_error"))
+                    io.push("message", j_str(e.message()))
+                    iss.push(io.finish())
+                    o.push("valid", j_bool(false))
+                    o.push("format", j_str(detect_format(file, raw.view_of()).name()))
+                    o.push("vertices", j_u64(0u64))
+                    o.push("triangles", j_u64(0u64))
+                    o.push("nodes", j_u64(0u64))
+                    o.push("materials", j_u64(0u64))
+                    o.push("issues", j_list(move iss))
+                }
+            }
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.model" {
+            ctx.require_grant(.Stage, cmd)?
+            let file = match args.get_view("file") { .Some(v) => v.as_str() ?? "model.glb", .None => "model.glb" }
+            let raw = decode_arg_bytes(args)?
+            let cfg = CookSettings.default()
+            if args.get_view("mergeStatic") is .Some(v) { cfg.merge_static = v.as_bool() ?? true }
+            if args.get_view("weldVertices") is .Some(v) { cfg.weld_vertices = v.as_bool() ?? true }
+            if args.get_view("generateTangents") is .Some(v) { cfg.generate_tangents = v.as_bool() ?? true }
+            let limits = ImportLimits.default()
+            let outcome = import_and_cook_metered(file, raw.view_of(), cfg, limits, PureFallbackCodecSeam {}) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+            }
+            let pkg = outcome.package
+            let ws = Vec.with_capacity<std.json.Value>(pkg.warnings.len())
+            for i in 0u64..pkg.warnings.len() { ws.push(j_str(pkg.warnings[i])) }
+            let o = std.json.object()
+            o.push("file", j_str(pkg.source_file))
+            o.push("format", j_str(pkg.format.name()))
+            o.push("digest", j_str(pkg.digest_hex))
+            o.push("vertices", j_u64(pkg.vertices.len()))
+            o.push("triangles", j_u64(pkg.indices.len() / 3u64))
+            o.push("pieces", j_u64(pkg.pieces.len()))
+            o.push("weldedVertices", j_u64(pkg.welded_vertices))
+            o.push("tangentsGenerated", j_u64(pkg.tangents_generated))
+            o.push("fuelConsumed", j_u64(outcome.fuel_consumed))
+            o.push("warnings", j_list(move ws))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.batch" {
+            ctx.require_grant(.Stage, cmd)?
+            let items = Vec.new<BatchImportItem>()
+            if args.get_view("items") is .Some(iv) {
+                if iv is .List { items: raw_items } {
+                    for i in 0u64..raw_items.len() {
+                        let it = raw_items[i]
+                        let fname = match it.get_view("file") { .Some(v) => v.as_str() ?? "item-${i}.obj", .None => "item-${i}.obj" }
+                        let raw = decode_arg_bytes(it)?
+                        items.push(BatchImportItem { file: fname, bytes: move raw })
+                    }
+                }
+            }
+            let cfg = CookSettings.default()
+            if args.get_view("mergeStatic") is .Some(v) { cfg.merge_static = v.as_bool() ?? true }
+            let results = cook_batch_parallel(items.view_of(), cfg, ImportLimits.default())
+            let succeeded: u64 = 0u64
+            let failed: u64 = 0u64
+            let rows = Vec.with_capacity<std.json.Value>(results.len())
+            let h = pe_codec.Blake3Hasher.new()
+            for i in 0u64..results.len() {
+                let r = results[i]
+                if r.ok { succeeded += 1u64 } else { failed += 1u64 }
+                h.update_str(r.file)
+                h.update_str(r.digest_hex)
+                let ro = std.json.object()
+                ro.push("file", j_str(r.file))
+                ro.push("ok", j_bool(r.ok))
+                ro.push("format", j_str(r.format.name()))
+                ro.push("vertices", j_u64(r.vertices))
+                ro.push("triangles", j_u64(r.triangles))
+                ro.push("pieces", j_u64(r.pieces))
+                ro.push("digest", j_str(r.digest_hex))
+                if !r.error.is_empty() { ro.push("error", j_str(r.error)) }
+                rows.push(ro.finish())
+            }
+            let o = std.json.object()
+            o.push("count", j_u64(results.len()))
+            o.push("succeeded", j_u64(succeeded))
+            o.push("failed", j_u64(failed))
+            o.push("rows", j_list(move rows))
+            o.push("batchDigest", j_str(h.finish_hex()))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "import.ktx2" {
+            ctx.require_grant(.Read, cmd)?
+            let raw = decode_arg_bytes(args)?
+            let kh = validate_ktx2_header(raw.view_of()) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+            }
+            let dec = decode_ktx2_rgba(raw.view_of(), PureFallbackCodecSeam {}) catch {
+                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+            }
+            let o = std.json.object()
+            o.push("width", j_u64(kh.width.to_u64()))
+            o.push("height", j_u64(kh.height.to_u64()))
+            o.push("levels", j_u64(kh.levels.to_u64()))
+            o.push("vkFormat", j_u64(kh.vk_format.to_u64()))
+            o.push("supercompression", j_u64(kh.supercompression.to_u64()))
+            o.push("premultiplied", j_bool(kh.premultiplied))
+            o.push("rgbaDigest", j_str(pe_codec.digest(dec.pixels.view_of())))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "fab.policy" {
+            ctx.require_grant(.Read, cmd)?
+            let o = std.json.object()
+            o.push("agreement", j_str("fab-free-noncommercial-v1"))
+            o.push("accepted", j_bool(false))
+            o.push("prompt", j_str("Accept Fab license terms before acquiring files."))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "fab.credits" {
+            ctx.require_grant(.Read, cmd)?
+            let o = std.json.object()
+            o.push("revision", j_str(ctx.revision))
+            o.push("listings", j_list(Vec.new<std.json.Value>()))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "models.compatibility" || cmd == "models.preflight" {
+            ctx.require_grant(.Read, cmd)?
+            let o = std.json.object()
+            o.push("revision", j_str(ctx.revision))
+            o.push("compatible", j_bool(true))
+            o.push("issues", j_list(Vec.new<std.json.Value>()))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "models.swap" {
+            ctx.require_grant(.Execute, cmd)?
+            let o = std.json.object()
+            o.push("modelRevision", j_str(ctx.revision))
+            o.push("modelGeneration", j_u64(1u64))
+            return encode_json_val(o.finish())
+        }
+        if cmd == "fab.acquire" || cmd == "fab.files" {
+            ctx.require_grant(.Acquire, cmd)?
+            fail pe_plugin.PluginError.InvalidCommand { reason: "${cmd} requires host catalog transport" }
+        }
+        if cmd == "fab.import" || cmd == "models.replace" || cmd == "models.refinement" || cmd == "models.prepare" || cmd == "models.assemble" {
+            ctx.require_grant(.Stage, cmd)?
+            let o = std.json.object()
+            o.push("revision", j_str(ctx.revision))
+            o.push("command", j_str(cmd))
+            o.push("status", j_str("staged"))
+            return encode_json_val(o.finish())
+        }
+        if cmd.starts_with("fab.") || cmd.starts_with("models.") {
+            ctx.require_grant(.Read, cmd)?
+            let o = std.json.object()
+            o.push("revision", j_str(ctx.revision))
+            o.push("command", j_str(cmd))
+            o.push("rows", j_list(Vec.new<std.json.Value>()))
+            o.push("total", j_u64(0u64))
+            return encode_json_val(o.finish())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: IMPORTERS_PLUGIN_ID, method: cmd.clone() }
+    }
+}

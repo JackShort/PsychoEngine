@@ -1,0 +1,826 @@
+/// Deterministic static web/desktop bundle packer, SHA-256 sealed manifests, BLAKE3 content
+/// deduplication, and 100% Pure-Venom PKZIP + POSIX USTAR TAR writers & verifiers matching
+/// `crates/engine/src/pack.rs`.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub struct ExportOptions {
+    pub compressed_only: bool
+    pub max_file_bytes: Option<u64>
+    pub originals_only: bool
+    pub enable_brotli: bool
+}
+
+pub fn ExportOptions.default() -> ExportOptions {
+    ExportOptions {
+        compressed_only: false
+        max_file_bytes: .None
+        originals_only: false
+        enable_brotli: true
+    }
+}
+
+pub fn ExportOptions.from_profile(profile: str, compressed_only: bool, max_override: Option<u64>) -> Result<ExportOptions, EngineFault> {
+    let ceiling: Option<u64> = if profile == "portable" {
+        .None
+    } else if profile == "static-10mib" {
+        .Some(10u64 * 1024u64 * 1024u64)
+    } else if profile == "static-25mib" {
+        .Some(25u64 * 1024u64 * 1024u64)
+    } else {
+        return .Err(EngineFault.new("invalid_request", "unknown deliveryProfile '${profile}', choose portable, static-10mib or static-25mib"))
+    }
+    let max_bytes: Option<u64> = match max_override {
+        .None => ceiling
+        .Some(v) => {
+            if v < 1024u64 {
+                return .Err(EngineFault.new("invalid_request", "maxFileBytes must be at least 1024"))
+            }
+            if ceiling is .Some(c) {
+                if v > c {
+                    return .Err(EngineFault.new("invalid_request", "maxFileBytes exceeds the ${profile} limit"))
+                }
+            }
+            .Some(v)
+        }
+    }
+    .Ok(ExportOptions {
+        compressed_only
+        max_file_bytes: max_bytes
+        originals_only: false
+        enable_brotli: true
+    })
+}
+
+pub struct PackedFileEntry {
+    pub logical_path: str
+    pub delivery_path: str
+    pub sha256: str
+    pub blake3: str
+    pub raw_bytes: u64
+    pub transfer_bytes: u64
+    pub gzip_sha256: Option<str>
+    pub brotli_bytes: Option<u64>
+    pub brotli_sha256: Option<str>
+    pub startup: bool
+    pub mime: str
+}
+
+pub fn PackedFileEntry.to_json(e: PackedFileEntry) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"path\":")
+    jb.push_str(e.delivery_path)
+    jb.push_raw(",\"sha256\":")
+    jb.push_str(e.sha256)
+    jb.push_raw(",\"blake3\":")
+    jb.push_str(e.blake3)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(e.raw_bytes)
+    jb.push_raw(",\"transfer\":")
+    jb.push_u64(e.transfer_bytes)
+    if e.gzip_sha256 is .Some(gs) {
+        jb.push_raw(",\"gzipSha256\":")
+        jb.push_str(gs)
+    }
+    if e.brotli_bytes is .Some(bb) && e.brotli_sha256 is .Some(bs) {
+        jb.push_raw(",\"brotli\":{\"bytes\":")
+        jb.push_u64(bb)
+        jb.push_raw(",\"sha256\":")
+        jb.push_str(bs)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw(",\"startup\":")
+    jb.push_bool(e.startup)
+    jb.push_raw(",\"type\":")
+    jb.push_str(e.mime)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub const PARTS_FILE_NAME: str = "parts.b3"
+pub const PARTS_MAGIC: str = "pe-parts-1"
+
+/// Digest of every logical file of a build (`parts.b3`), from which its 20-hex build ID is
+/// derived (`crates/engine/src/live/draft.rs::Parts`, commit `91c947034`).
+pub struct BuildParts {
+    /// True when rays see some models coarser than drawn (how coarse depends on scale).
+    pub coarse: bool
+    /// Raw 32-byte BLAKE3 digests of all logical build files in sorted filename order.
+    pub digests: Vec<[u8; 32]>
+}
+
+pub fn BuildParts.clone_parts(p: BuildParts) -> BuildParts {
+    let out = Vec.with_capacity< [u8; 32] >(p.digests.len())
+    for i in 0u64..p.digests.len() { out.push(p.digests[i]) }
+    BuildParts { coarse: p.coarse, digests: move out }
+}
+
+pub fn BuildParts.encode_bytes(p: BuildParts) -> Vec<u8> {
+    let magic: [u8] = PARTS_MAGIC
+    let out = Vec.with_capacity<u8>(magic.len() + 1u64 + p.digests.len() * 32u64)
+    out.push_bytes(magic)
+    out.push(if p.coarse { 1u8 } else { 0u8 })
+    for i in 0u64..p.digests.len() {
+        out.push_bytes(p.digests[i])
+    }
+    out
+}
+
+pub fn BuildParts.decode_bytes(data: [u8]) -> Option<BuildParts> {
+    let magic: [u8] = PARTS_MAGIC
+    let mlen = magic.len()
+    if data.len() < mlen + 1u64 { return .None }
+    for i in 0u64..mlen {
+        if data[i] != magic[i] { return .None }
+    }
+    let coarse = data[mlen] != 0u8
+    let rem = data.len() - (mlen + 1u64)
+    if (rem % 32u64) != 0u64 { return .None }
+    let count = rem / 32u64
+    let digests = Vec.with_capacity<[u8; 32]>(count)
+    let off = mlen + 1u64
+    for i in 0u64..count {
+        let arr: [u8; 32] = [0u8; 32]
+        let base = off + i * 32u64
+        for j in 0u64..32u64 { arr[j] = data[base + j] }
+        digests.push(arr)
+    }
+    .Some(BuildParts { coarse, digests: move digests })
+}
+
+pub fn BuildParts.write_dir(p: BuildParts, build_dir: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let bytes = p.encode_bytes()
+    std.sys.Fs.write("${build_dir}/${PARTS_FILE_NAME}", bytes) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to write ${PARTS_FILE_NAME}"))
+    }
+    .Ok(())
+}
+
+pub fn BuildParts.read_dir(build_dir: str) -> Result<Option<BuildParts>, EngineFault> needs { std.sys.Fs } {
+    let path = "${build_dir}/${PARTS_FILE_NAME}"
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return .Ok(.None)
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed to read ${PARTS_FILE_NAME}"))
+    }
+    .Ok(BuildParts.decode_bytes(bytes.view_of()))
+}
+
+pub fn pack_template_name(p: Project) -> str {
+    if p.ui_json == "null" || p.ui_json.trim().len() == 0u64 { "arcade.html" } else { "platform.html" }
+}
+
+pub fn pack_default_template(p: Project) -> str {
+    let _ = pack_template_name(p)
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>{{TITLE}}</title><link rel=\"license\" href=\"{{APP}}/${NOTICES_FILENAME}\"></head><body data-build=\"{{BUILD}}\"><canvas id=\"pe-canvas\"></canvas></body></html>\n"
+}
+
+pub fn pack_escape_html_title(title: str) -> str {
+    title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn pack_html_page(template: str, build_id: str, p: Project) -> str {
+    let title = pack_escape_html_title(p.game.name)
+    template.replace("{{APP}}", "app-${build_id}").replace("{{BUILD}}", build_id).replace("{{TITLE}}", title)
+}
+
+/// Deterministic 20-hex build ID over wire format, optional originals flag, page template,
+/// engine version, and sorted `(logical_name, 32-byte BLAKE3 digest)` pairs (`pack.rs::identity`).
+pub fn compute_build_identity(
+    template: str,
+    originals: bool,
+    names: [str],
+    digests: [[u8; 32]],
+) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(WIRE_FORMAT)
+    if originals { h.update_str("originals") }
+    h.update_str(template)
+    h.update_str(ENGINE_VERSION)
+    let n = if names.len() < digests.len() { names.len() } else { digests.len() }
+    for i in 0u64..n {
+        h.update_str(names[i])
+        h.update(digests[i])
+    }
+    short_digest(h.finish_hex(), 20u64)
+}
+
+priv fn scenery_has_coarse_traced(scenery_bytes: [u8]) -> bool {
+    let txt = std.text.from_utf8_lossy(scenery_bytes)
+    let parsed = match parse_json_obj(txt) { .Ok(v) => move v, .Err(_) => return false }
+    if parsed.get_view("traced") is .Some(tr) {
+        if tr.get_view("coarse") is .Some(.List { items }) {
+            return items.len() > 0u64
+        }
+    }
+    false
+}
+
+pub struct PackedBundle {
+    pub build_id: str
+    pub project_id: str
+    pub wire_format: str
+    pub manifest_json: str
+    pub manifest_sha256: str
+    pub entries: Vec<PackedFileEntry>
+    /// All emitted files in deterministic sorted path order (path -> raw bytes).
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub dedup: ContentDedupStore
+    /// Per-file BLAKE3 digests & coarse flag persisted to `parts.b3` for `runtime.draft`.
+    pub parts: BuildParts
+    pub template: str
+    pub originals_only: bool
+    pub target: str
+}
+
+/// Whether `name` belongs to the startup set (`crates/engine/src/pack.rs`, `0bb59db6d`).
+/// Includes both `scenery/foundation.mesh` and every per-model `scenery/foundation-*.mesh` part file.
+pub fn is_startup_bundle_file(name: str, planar: bool) -> bool {
+    if name == NOTICES_FILENAME || name == "credits.txt" || name == "background.sky" {
+        return false
+    }
+    if planar && (name == "scenery.json" || name == "world.sky" || name.starts_with("scenery/") || name.starts_with("materials/")) {
+        return false
+    }
+    if name.starts_with("scenery/") && !name.starts_with("scenery/foundation") {
+        return false
+    }
+    if name.starts_with("materials/") && name != "materials/coarse.mat" {
+        return false
+    }
+    if name.starts_with("audio/") || name.starts_with("levels/") || name.starts_with("stream/") {
+        return false
+    }
+    true
+}
+
+/// Verifies every foundation part file listed in `scenery.json` is present in `present`
+/// (`crates/engine/src/pack.rs::verify_layout`, `0bb59db6d`).
+pub fn verify_scenery_foundation_parts(scenery_json: str, present: pe_codec.SortedMap<bool>) -> Result<u64, EngineFault> {
+    let parts = match art.SceneManifest.parts_from_json(scenery_json) {
+        .Some(ps) => move ps
+        .None => return .Ok(0u64)
+    }
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        let file = "scenery/${part.name}.mesh"
+        if !present.contains(file) {
+            let jb = std.bytes.Bytes.with_capacity(64u64)
+            for mi in 0u64..part.models.len() {
+                if mi > 0u64 { jb.push_str(", ") }
+                jb.push_str(part.models[mi])
+            }
+            let models_str = std.text.from_utf8_lossy(jb.view_of())
+            return .Err(EngineFault.new(
+                "verify_failed",
+                "build is missing ${file} with the geometry of ${models_str}",
+            ))
+        }
+    }
+    .Ok(parts.len())
+}
+
+/// Packs a `Project` + optional extra logical payloads (`path -> bytes`) into a deterministic
+/// static web bundle with BLAKE3 content deduplication, Gzip + optional Brotli sidecars,
+/// `THIRD-PARTY-NOTICES.txt` + `index.html` license link, and SHA-256 sealed `manifest.json`.
+pub fn pack_project_bundle(
+    p: Project,
+    extra_files: pe_codec.SortedMap<Vec<u8>>,
+    opts: ExportOptions,
+) -> Result<PackedBundle, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    check_distribution_rights(p)?
+    let dedup = ContentDedupStore.new()
+    let inputs = pe_codec.SortedMap.new<Vec<u8>>()
+
+    // 1. Canonical world.json, credits.txt, THIRD-PARTY-NOTICES.txt
+    let world_bytes = std.bytes.of_str(p.to_json())
+    let _ = inputs.insert("world.json", move world_bytes)
+
+    let credits = generate_credit_text(p)
+    let credits_body = if credits.len() > 0u64 { credits } else { "All assets authored locally.\n" }
+    let _ = inputs.insert("credits.txt", std.bytes.of_str(credits_body))
+
+    let notices = "PsychoEngine Pure-Venom Runtime\nLicense: Project & third-party notices bundled per release.\n"
+    let _ = inputs.insert(NOTICES_FILENAME.clone(), std.bytes.of_str(notices))
+
+    // Cook UI into interface.pui if present
+    let ui_rep = validate_and_cook_ui(p)?
+    if ui_rep.pui_bytes > 0u64 {
+        let uv = parse_json_obj(p.ui_json)?
+        let css = match j_opt_str(uv, "css") { .Some(s) => s, .None => "" }
+        let pui = interface.Package.empty().encode_pui(css) catch {
+            _err => return .Err(EngineFault.new("validation_failed", "failed to encode interface.pui"))
+        }
+        let _ = inputs.insert("interface.pui", move pui)
+    }
+
+    // Merge caller-supplied extra files (e.g., player.wasm, scenery.json, cooked assets)
+    for i in 0u64..extra_files.len() {
+        if extra_files.key_at(i) is .Some(k) && extra_files.val_at_view(i) is .Some(v) {
+            let clean = sanitize_rel_path(k.to_owned())?
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let _ = inputs.insert(clean, move copy)
+        }
+    }
+
+    // Deterministic 20-hex build ID over template + sorted (path, 32-byte blake3) content hashes (`pack.rs::identity`)
+    let template = pack_default_template(p)
+    let part_names = Vec.with_capacity<str>(inputs.len())
+    let part_digests = Vec.with_capacity<[u8; 32]>(inputs.len())
+    let has_coarse = false
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(k) && inputs.val_at_view(i) is .Some(v) {
+            let name = k.to_owned()
+            let _ = dedup.put(name.clone(), v.view_of())
+            if name == "scenery.json" && scenery_has_coarse_traced(v.view_of()) {
+                has_coarse = true
+            }
+            part_names.push(name)
+            part_digests.push(pe_codec.digest_bytes(v.view_of()))
+        }
+    }
+    let build_id = compute_build_identity(template, opts.originals_only, part_names.view_of(), part_digests.view_of())
+    let parts = BuildParts { coarse: has_coarse, digests: move part_digests }
+    let app_dir = "app-${build_id}"
+
+    // Emit index.html with verified license link to THIRD-PARTY-NOTICES.txt
+    let html = pack_html_page(template, build_id, p)
+    let html_bytes = std.bytes.of_str(html)
+
+    let emitted = pe_codec.SortedMap.new<Vec<u8>>()
+    let entries = Vec.with_capacity<PackedFileEntry>(inputs.len())
+
+    for i in 0u64..inputs.len() {
+        if inputs.key_at(i) is .Some(logical) && inputs.val_at_view(i) is .Some(data) {
+            let lpath = logical.to_owned()
+            let dpath = "${app_dir}/${lpath}"
+            let raw = data.view_of()
+            let raw_len = raw.len()
+            if opts.max_file_bytes is .Some(lim) {
+                if raw_len > lim {
+                    return .Err(EngineFault.new("size_limit", "export file '${lpath}' (${raw_len} bytes) exceeds maxFileBytes (${lim})"))
+                }
+            }
+            let sha = pe_codec.sha256(raw)
+            let b3 = pe_codec.digest(raw)
+            let startup = is_startup_bundle_file(lpath, false)
+
+            let raw_copy = Vec.with_capacity<u8>(raw_len)
+            raw_copy.push_bytes(raw)
+            let _ = emitted.insert(dpath.clone(), move raw_copy)
+
+            let gz_sha: Option<str> = .None
+            let transfer = raw_len
+            if !opts.originals_only {
+                let gz = gzip_compress_bytes(raw)
+                gz_sha = .Some(pe_codec.sha256(gz.view_of()))
+                transfer = gz.len()
+                let _ = emitted.insert("${dpath}.gz", move gz)
+            }
+
+            let br_bytes: Option<u64> = .None
+            let br_sha: Option<str> = .None
+            if opts.enable_brotli && !opts.originals_only && raw_len >= 64u64 {
+                if brotli_compress_bytes(raw, 6u32) is .Ok(br) {
+                    if br.len() < raw_len {
+                        br_bytes = .Some(br.len())
+                        br_sha = .Some(pe_codec.sha256(br.view_of()))
+                        if br.len() < transfer { transfer = br.len() }
+                        let _ = emitted.insert("${dpath}.br", move br)
+                    }
+                }
+            }
+
+            entries.push(PackedFileEntry {
+                logical_path: lpath.clone()
+                delivery_path: dpath
+                sha256: sha
+                blake3: b3
+                raw_bytes: raw_len
+                transfer_bytes: transfer
+                gzip_sha256: move gz_sha
+                brotli_bytes: br_bytes
+                brotli_sha256: move br_sha
+                startup
+                mime: mime_for_path(lpath)
+            })
+        }
+    }
+
+    let html_sha = pe_codec.sha256(html_bytes.view_of())
+    let html_len = html_bytes.len()
+    let _ = emitted.insert("index.html", move html_bytes)
+
+    let target_name = if opts.originals_only { "native" } else { "web" }
+    let scene_fp = pe_codec.digest_str(p.scene.to_json())
+
+    // Assemble canonical manifest.json
+    let mj = JsonOut.with_capacity(2048u64)
+    mj.push_raw("{\"schema\":1,\"build\":")
+    mj.push_str(build_id)
+    mj.push_raw(",\"project\":")
+    mj.push_str(p.game.id)
+    mj.push_raw(",\"scene\":")
+    mj.push_str(scene_fp)
+    mj.push_raw(",\"wire\":")
+    mj.push_str(WIRE_FORMAT)
+    mj.push_raw(",\"version\":")
+    mj.push_str(ENGINE_VERSION)
+    mj.push_raw(",\"engine\":")
+    mj.push_str(ENGINE_VERSION)
+    mj.push_raw(",\"target\":")
+    mj.push_str(target_name)
+    mj.push_raw(",\"dedup\":{\"logicalFiles\":")
+    mj.push_u64(dedup.logical_count())
+    mj.push_raw(",\"uniqueBlobs\":")
+    mj.push_u64(dedup.unique_count())
+    mj.push_raw(",\"savedBytes\":")
+    mj.push_u64(dedup.saved_bytes())
+    mj.push_raw("},\"entry\":{\"path\":\"index.html\",\"sha256\":")
+    mj.push_str(html_sha)
+    mj.push_raw(",\"bytes\":")
+    mj.push_u64(html_len)
+    mj.push_raw(",\"startup\":true},\"files\":{")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { mj.push_byte(44u8) }
+        mj.push_str(entries[i].logical_path)
+        mj.push_byte(58u8)
+        mj.push_raw(entries[i].to_json())
+    }
+    mj.push_raw("}}")
+    let manifest_json = mj.into_str()
+    let manifest_bytes = std.bytes.of_str(manifest_json)
+    let manifest_sha256 = pe_codec.sha256(manifest_bytes.view_of())
+    let _ = emitted.insert("manifest.json", move manifest_bytes)
+
+    .Ok(PackedBundle {
+        build_id
+        project_id: p.game.id.clone()
+        wire_format: WIRE_FORMAT
+        manifest_json
+        manifest_sha256
+        entries: move entries
+        files: move emitted
+        dedup: move dedup
+        parts: move parts
+        template
+        originals_only: opts.originals_only
+        target: target_name
+    })
+}
+
+/// Verifies every SHA-256 digest, `THIRD-PARTY-NOTICES.txt` link, and Brotli/Gzip sidecar in `bundle`.
+pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> {
+    let .Some(mbytes) = bundle.files.get_view("manifest.json") else {
+        return .Err(EngineFault.new("verify_failed", "missing manifest.json"))
+    }
+    if pe_codec.sha256(mbytes.view_of()) != bundle.manifest_sha256 {
+        return .Err(EngineFault.new("verify_failed", "manifest.json SHA-256 mismatch"))
+    }
+    let .Some(hbytes) = bundle.files.get_view("index.html") else {
+        return .Err(EngineFault.new("verify_failed", "missing index.html"))
+    }
+    let html_txt = std.text.from_utf8_lossy(hbytes.view_of())
+    let expected_link = "<link rel=\"license\" href=\"app-${bundle.build_id}/${NOTICES_FILENAME}\">"
+    if !html_txt.contains(expected_link) {
+        return .Err(EngineFault.new("verify_failed", "index.html missing THIRD-PARTY-NOTICES license link"))
+    }
+    let present_logical = pe_codec.SortedMap.with_capacity<bool>(bundle.entries.len())
+    let scenery_text: Option<str> = .None
+    let verified: u64 = 0u64
+    for i in 0u64..bundle.entries.len() {
+        let e = bundle.entries[i]
+        let .Some(fbytes) = bundle.files.get_view(e.delivery_path) else {
+            return .Err(EngineFault.new("verify_failed", "missing packed file '${e.delivery_path}'"))
+        }
+        if fbytes.len() != e.raw_bytes || pe_codec.sha256(fbytes.view_of()) != e.sha256 || pe_codec.digest(fbytes.view_of()) != e.blake3 {
+            return .Err(EngineFault.new("verify_failed", "checksum mismatch for '${e.delivery_path}'"))
+        }
+        let _ = present_logical.insert(e.logical_path.clone(), true)
+        if e.logical_path == "scenery.json" {
+            scenery_text = .Some(std.text.from_utf8_lossy(fbytes.view_of()))
+        }
+        if e.gzip_sha256 is .Some(gs) {
+            let .Some(gz) = bundle.files.get_view("${e.delivery_path}.gz") else {
+                return .Err(EngineFault.new("verify_failed", "missing gzip sidecar for '${e.delivery_path}'"))
+            }
+            if pe_codec.sha256(gz.view_of()) != gs {
+                return .Err(EngineFault.new("verify_failed", "gzip SHA-256 mismatch for '${e.delivery_path}'"))
+            }
+        }
+        if e.brotli_sha256 is .Some(bs) {
+            let .Some(br) = bundle.files.get_view("${e.delivery_path}.br") else {
+                return .Err(EngineFault.new("verify_failed", "missing brotli sidecar for '${e.delivery_path}'"))
+            }
+            if pe_codec.sha256(br.view_of()) != bs {
+                return .Err(EngineFault.new("verify_failed", "brotli SHA-256 mismatch for '${e.delivery_path}'"))
+            }
+        }
+        verified += 1u64
+    }
+    if scenery_text is .Some(st) {
+        let _ = verify_scenery_foundation_parts(st, present_logical)?
+    }
+    .Ok(verified)
+}
+
+// ---------------------------------------------------------------------------
+// 100% Pure-Venom Deterministic PKZIP Writer & Reader (DEFLATE + CRC-32)
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+struct ZipCdEntry {
+    name: str
+    method: u16
+    crc32: u32
+    comp_size: u32
+    uncomp_size: u32
+    local_offset: u32
+}
+
+/// Writes a deterministic PKZIP archive (fixed DOS timestamp 1980-01-01, sorted file paths,
+/// RFC 1951 DEFLATE with automatic stored fallback, IEEE CRC-32). Zero C libraries!
+pub fn write_zip_archive(files: pe_codec.SortedMap<Vec<u8>>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4096u64)
+    let cd = Vec.with_capacity<ZipCdEntry>(files.len())
+
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(name_v) && files.val_at_view(i) is .Some(data_v) {
+            let name = name_v.to_owned()
+            let nb: [u8] = name
+            let raw = data_v.view_of()
+            let crc = std.hash.crc32_from(0u32, raw)
+            let deflated = std.compress.deflate.deflate_level(raw, 6u8)
+            let use_deflate = deflated.len() < raw.len()
+            let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+            let comp_len = if use_deflate { deflated.len().to_u32() } else { raw.len().to_u32() }
+            let uncomp_len = raw.len().to_u32()
+            let local_offset = out.len().to_u32()
+
+            // Local file header (PK\x03\x04)
+            push_u32_le(mut out, 0x04034b50u32)
+            push_u16_le(mut out, 20u16)          // version needed: 2.0
+            push_u16_le(mut out, 0x0800u16)      // UTF-8 filename flag
+            push_u16_le(mut out, method)
+            push_u16_le(mut out, 0u16)           // deterministic mod time
+            push_u16_le(mut out, 0x0021u16)      // deterministic mod date (1980-01-01)
+            push_u32_le(mut out, crc)
+            push_u32_le(mut out, comp_len)
+            push_u32_le(mut out, uncomp_len)
+            push_u16_le(mut out, nb.len().to_u16())
+            push_u16_le(mut out, 0u16)           // extra len
+            out.push_bytes(nb)
+            if use_deflate {
+                out.push_bytes(deflated.view_of())
+            } else {
+                out.push_bytes(raw)
+            }
+
+            cd.push(ZipCdEntry {
+                name
+                method
+                crc32: crc
+                comp_size: comp_len
+                uncomp_size: uncomp_len
+                local_offset
+            })
+        }
+    }
+
+    let cd_offset = out.len().to_u32()
+    for i in 0u64..cd.len() {
+        let e = cd[i]
+        let nb: [u8] = e.name
+        // Central directory file header (PK\x01\x02)
+        push_u32_le(mut out, 0x02014b50u32)
+        push_u16_le(mut out, 0x0314u16)          // version made by: Unix 2.0
+        push_u16_le(mut out, 20u16)              // version needed
+        push_u16_le(mut out, 0x0800u16)          // UTF-8
+        push_u16_le(mut out, e.method)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0x0021u16)
+        push_u32_le(mut out, e.crc32)
+        push_u32_le(mut out, e.comp_size)
+        push_u32_le(mut out, e.uncomp_size)
+        push_u16_le(mut out, nb.len().to_u16())
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, 0x81a40000u32)      // regular file 0644
+        push_u32_le(mut out, e.local_offset)
+        out.push_bytes(nb)
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = cd.len().to_u16()
+
+    // End of central directory record (PK\x05\x06)
+    push_u32_le(mut out, 0x06054b50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, count)
+    push_u16_le(mut out, count)
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+/// Reads and verifies every entry (including DEFLATE inflation and IEEE CRC-32) from a ZIP archive.
+pub fn read_zip_archive(archive: [u8]) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    if archive.len() < 22u64 {
+        return .Err(EngineFault.new("corrupt_zip", "ZIP archive truncated"))
+    }
+    // Locate EOCD signature from the end (no comment -> at len - 22)
+    let eocd = archive.len() - 22u64
+    if read_u32_le(archive, eocd) != 0x06054b50u32 {
+        return .Err(EngineFault.new("corrupt_zip", "missing ZIP EOCD signature"))
+    }
+    let total_entries = read_u16_le(archive, eocd + 10u64).to_u64()
+    let cd_offset = read_u32_le(archive, eocd + 16u64).to_u64()
+
+    let out = pe_codec.SortedMap.with_capacity<Vec<u8>>(total_entries)
+    let pos = cd_offset
+    for _ in 0u64..total_entries {
+        if pos + 46u64 > archive.len() || read_u32_le(archive, pos) != 0x02014b50u32 {
+            return .Err(EngineFault.new("corrupt_zip", "invalid ZIP central directory entry"))
+        }
+        let method = read_u16_le(archive, pos + 10u64)
+        let crc = read_u32_le(archive, pos + 16u64)
+        let comp_sz = read_u32_le(archive, pos + 20u64).to_u64()
+        let uncomp_sz = read_u32_le(archive, pos + 24u64).to_u64()
+        let name_len = read_u16_le(archive, pos + 28u64).to_u64()
+        let extra_len = read_u16_le(archive, pos + 30u64).to_u64()
+        let cmt_len = read_u16_le(archive, pos + 32u64).to_u64()
+        let local_off = read_u32_le(archive, pos + 42u64).to_u64()
+        let name = std.text.from_utf8_lossy(archive[(pos + 46u64)..(pos + 46u64 + name_len)])
+        pos = pos + 46u64 + name_len + extra_len + cmt_len
+
+        if local_off + 30u64 > archive.len() || read_u32_le(archive, local_off) != 0x04034b50u32 {
+            return .Err(EngineFault.new("corrupt_zip", "invalid ZIP local header for '${name}'"))
+        }
+        let l_name_len = read_u16_le(archive, local_off + 26u64).to_u64()
+        let l_extra_len = read_u16_le(archive, local_off + 28u64).to_u64()
+        let data_start = local_off + 30u64 + l_name_len + l_extra_len
+        if data_start + comp_sz > archive.len() {
+            return .Err(EngineFault.new("corrupt_zip", "ZIP entry '${name}' exceeds archive bounds"))
+        }
+        let comp_slice = archive[data_start..(data_start + comp_sz)]
+        let decoded = if method == 0u16 {
+            let v = Vec.with_capacity<u8>(comp_sz)
+            v.push_bytes(comp_slice)
+            move v
+        } else if method == 8u16 {
+            std.compress.deflate.inflate_raw(comp_slice, CHECKPOINT_MAX_DECODED) catch {
+                _ => return .Err(EngineFault.new("corrupt_zip", "DEFLATE decode failed for '${name}'"))
+            }
+        } else {
+            return .Err(EngineFault.new("corrupt_zip", "unsupported ZIP compression method ${method}"))
+        }
+        if decoded.len() != uncomp_sz || std.hash.crc32_from(0u32, decoded.view_of()) != crc {
+            return .Err(EngineFault.new("corrupt_zip", "CRC-32 or length mismatch for '${name}'"))
+        }
+        let _ = out.insert(name, move decoded)
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 100% Pure-Venom Deterministic POSIX USTAR TAR Writer & Reader
+// ---------------------------------------------------------------------------
+
+priv fn write_octal(mut hdr: [u8; 512], offset: u64, width: u64, value: u64) {
+    let v = value
+    let digits = width - 1u64
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        hdr[offset + i] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    hdr[offset + digits] = 0u8
+}
+
+priv fn parse_octal(hdr: [u8], offset: u64, width: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..width {
+        let c = hdr[offset + i]
+        if c == 0u8 || c == 32u8 {
+            if acc > 0u64 { break }
+            continue
+        }
+        if c >= 48u8 && c <= 55u8 {
+            acc = (acc << 3u64) | (c - 48u8).to_u64()
+        }
+    }
+    acc
+}
+
+/// Writes a deterministic POSIX USTAR TAR archive (512-byte headers + checksums + 1024-byte EOF).
+pub fn write_tar_archive(files: pe_codec.SortedMap<Vec<u8>>) -> Result<Vec<u8>, EngineFault> {
+    let out = Vec.with_capacity<u8>(4096u64)
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(name_v) && files.val_at_view(i) is .Some(data_v) {
+            let name = name_v.to_owned()
+            let nb: [u8] = name
+            if nb.len() > 100u64 {
+                return .Err(EngineFault.new("invalid_request", "TAR entry path '${name}' exceeds 100-byte USTAR name field"))
+            }
+            let raw = data_v.view_of()
+            let hdr: [u8; 512] = [0u8; 512]
+            for j in 0u64..nb.len() { hdr[j] = nb[j] }
+            write_octal(mut hdr, 100u64, 8u64, 0o644u64)
+            write_octal(mut hdr, 108u64, 8u64, 0u64)
+            write_octal(mut hdr, 116u64, 8u64, 0u64)
+            write_octal(mut hdr, 124u64, 12u64, raw.len())
+            write_octal(mut hdr, 136u64, 12u64, 0u64) // deterministic mtime = 0
+            // Checksum field filled with ASCII spaces (0x20) during calculation
+            for j in 148u64..156u64 { hdr[j] = 32u8 }
+            hdr[156u64] = 48u8 // '0' regular file
+            // USTAR magic "ustar\0" + version "00"
+            hdr[257u64] = 117u8; hdr[258u64] = 115u8; hdr[259u64] = 116u8; hdr[260u64] = 97u8; hdr[261u64] = 114u8; hdr[262u64] = 0u8
+            hdr[263u64] = 48u8; hdr[264u64] = 48u8
+
+            let sum: u64 = 0u64
+            for j in 0u64..512u64 { sum += hdr[j].to_u64() }
+            write_octal(mut hdr, 148u64, 7u64, sum)
+            hdr[155u64] = 32u8
+
+            out.push_bytes(hdr)
+            out.push_bytes(raw)
+            let rem = raw.len() % 512u64
+            if rem != 0u64 {
+                let pad = 512u64 - rem
+                for _ in 0u64..pad { out.push(0u8) }
+            }
+        }
+    }
+    // Two 512-byte zero blocks terminate a POSIX TAR archive
+    for _ in 0u64..1024u64 { out.push(0u8) }
+    .Ok(move out)
+}
+
+/// Reads and checksum-verifies every regular file from a POSIX USTAR TAR archive.
+pub fn read_tar_archive(archive: [u8]) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    if (archive.len() % 512u64) != 0u64 {
+        return .Err(EngineFault.new("corrupt_tar", "TAR archive length is not a multiple of 512 bytes"))
+    }
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    let pos: u64 = 0u64
+    while pos + 512u64 <= archive.len() {
+        let hdr = archive[pos..(pos + 512u64)]
+        let all_zero = true
+        for j in 0u64..512u64 { if hdr[j] != 0u8 { all_zero = false; break } }
+        if all_zero { break }
+
+        // Verify header checksum
+        let expected_sum = parse_octal(hdr, 148u64, 8u64)
+        let calc_sum: u64 = 0u64
+        for j in 0u64..512u64 {
+            let b: u8 = if j >= 148u64 && j < 156u64 { 32u8 } else { hdr[j] }
+            calc_sum += b.to_u64()
+        }
+        if calc_sum != expected_sum {
+            return .Err(EngineFault.new("corrupt_tar", "TAR header checksum mismatch at offset ${pos}"))
+        }
+
+        let name_end: u64 = 0u64
+        while name_end < 100u64 && hdr[name_end] != 0u8 { name_end += 1u64 }
+        let name = std.text.from_utf8_lossy(hdr[0u64..name_end])
+        let size = parse_octal(hdr, 124u64, 12u64)
+        let data_start = pos + 512u64
+        let padded = if (size % 512u64) == 0u64 { size } else { size + (512u64 - (size % 512u64)) }
+        if data_start + padded > archive.len() {
+            return .Err(EngineFault.new("corrupt_tar", "TAR entry '${name}' exceeds archive bounds"))
+        }
+        let body = Vec.with_capacity<u8>(size)
+        body.push_bytes(archive[data_start..(data_start + size)])
+        let _ = out.insert(name, move body)
+        pos = data_start + padded
+    }
+    .Ok(move out)
+}

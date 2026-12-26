@@ -1,0 +1,124 @@
+/// Desktop bundle, level foundation, and preview-worker scene foundation assembly
+/// matching `crates/desktop/src/{bundle.rs, levels.rs, runtime.rs, preview_worker/session.rs,
+/// preview_worker/diagnose.rs}` (`0bb59db6d`).
+namespace pe_player_desktop
+
+/// Prefix of per-model content-addressed foundation part files inside `scenery/`.
+pub const FOUNDATION_PART_PREFIX: str = "scenery/foundation-"
+
+/// Resolves the logical path of geometry page `id` from parsed `scenery.json` (`bundle.rs::page_file`).
+pub fn page_file(scenery: std.json.Value, prefix: str, id: u32) -> Option<str> {
+    let .Some(.List { items: pages }) = scenery.get_view("pages") else { return .None }
+    for i in 0u64..pages.len() {
+        let p = pages[i]
+        let pid_opt: Option<u64> = match p.get_view("id") {
+            .Some(v) => v.as_u64()
+            .None => .None
+        }
+        if pid_opt == .Some(id.to_u64()) {
+            if p.get_view("name") is .Some(.Str { value }) {
+                return .Some("${prefix}scenery/${value}.mesh")
+            }
+        }
+    }
+    .None
+}
+
+/// Concatenates the files of a foundation (`foundation.mesh` followed by every entry in
+/// `pages[0].parts`) as the renderer takes them (`crates/desktop/src/bundle.rs::foundation`, `0bb59db6d`).
+/// Wraps any part read error with `"Geometry of <model> • <error>"`.
+pub fn read_foundation(
+    scenery: std.json.Value,
+    prefix: str,
+    read: str -> Result<Vec<u8>, str>,
+) -> Result<Vec<u8>, str> {
+    let out = read("${prefix}scenery/foundation.mesh")?
+    let .Some(.List { items: pages }) = scenery.get_view("pages") else { return .Ok(move out) }
+    if pages.len() == 0u64 { return .Ok(move out) }
+    let .Some(.List { items: parts }) = pages[0u64].get_view("parts") else { return .Ok(move out) }
+
+    let extra_bytes: u64 = 0u64
+    let cap_limit: u64 = 1u64 << 32u64
+    for i in 0u64..parts.len() {
+        if parts[i].get_view("bytes") is .Some(bv) {
+            if bv.as_u64() is .Some(b) {
+                extra_bytes = std.u64.saturating_add(extra_bytes, b)
+            }
+        }
+    }
+    if extra_bytes > cap_limit { extra_bytes = cap_limit }
+    out.reserve(extra_bytes)
+
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        let name = match part.get_view("name") {
+            .Some(.Str { value }) => value.clone()
+            _ => return .Err("Invalid list of geometry")
+        }
+        let model_label: str = "a model"
+        if part.get_view("models") is .Some(.List { items: models }) {
+            if models.len() > 0u64 {
+                if models[0u64] is .Str { value } {
+                    model_label = value.clone()
+                }
+            }
+        }
+        let file = match read("${prefix}scenery/${name}.mesh") {
+            .Ok(bytes) => move bytes
+            .Err(e) => return .Err("Geometry of ${model_label} • ${e}")
+        }
+        art.push_slice(mut out, file.view_of())
+    }
+    .Ok(move out)
+}
+
+/// Parses `scenery_raw` and loads all files of a level's foundation (`levels.rs`, `runtime.rs`,
+/// `preview_worker/session.rs`, `preview_worker/diagnose.rs`).
+pub fn load_level_foundation(
+    scenery_raw: str,
+    prefix: str,
+    read: str -> Result<Vec<u8>, str>,
+) -> Result<Vec<u8>, str> {
+    let scenery = std.json.Value.parse(scenery_raw) catch {
+        std.json.Bad { .. } => return .Err("Invalid level scenery")
+    }
+    read_foundation(scenery, prefix, read)
+}
+
+/// Collects all manifest keys pinned for a level's foundation prefetch/load (`crates/desktop/src/levels.rs`, `0bb59db6d`):
+/// `scenery.json`, `scenery/foundation.mesh`, optional `materials/coarse.mat` and `world.sky`,
+/// plus every per-model `{prefix}scenery/foundation-*.mesh` file in sorted order.
+pub fn collect_level_foundation_keys(all_files: pe_codec.SortedMap<u64>, prefix: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let base_names: [str; 4] = [
+        "scenery.json",
+        "scenery/foundation.mesh",
+        "materials/coarse.mat",
+        "world.sky",
+    ]
+    for i in 0u64..4u64 {
+        let key = "${prefix}${base_names[i]}"
+        if i < 2u64 || all_files.contains(key) {
+            out.push(key)
+        }
+    }
+    let part_prefix = "${prefix}${FOUNDATION_PART_PREFIX}"
+    for i in 0u64..all_files.len() {
+        if all_files.key_at(i) is .Some(k) {
+            let ks = k.to_owned()
+            if ks.starts_with(part_prefix) {
+                out.push(ks)
+            }
+        }
+    }
+    out
+}
+
+/// Splits a concatenated foundation buffer into `(fixed_prefix_len, visual_suffix_len)` using
+/// `art.Geometry.fixed_bytes` (`crates/desktop/src/preview_worker/session.rs::split_foundation_sections`).
+pub fn split_foundation_sections(base: [u8]) -> (u64, u64) {
+    match art.Geometry.fixed_bytes(base) {
+        .Some(fixed_end) => (fixed_end, base.len() - fixed_end)
+        .None => (base.len(), 0u64)
+    }
+}

@@ -1,0 +1,188 @@
+/// Forward-stage specialization from resource declarations at connection
+/// (`crates/render/src/forward_features.rs`, `585ebc808`).
+///
+/// A zero mask retains the complete runtime path. Frame values, momentary
+/// visibility, uploaded mip counts and dynamic light lists never decide it.
+/// Locks every bit constant 1:1 against `shaders/global.wgsl`.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace pe_render
+
+pub const FWD_ABSENT_AIR_CELLS: u32        = 1u32
+pub const FWD_ABSENT_GROUND_TILES: u32     = 2u32
+pub const FWD_ABSENT_REFLECTION_BOXES: u32 = 4u32
+pub const FWD_ABSENT_LOCAL_DEPTH: u32      = 8u32
+pub const FWD_ABSENT_SKY_IMAGE: u32        = 16u32
+pub const FWD_ABSENT_LAMPS: u32            = 32u32
+pub const FWD_ABSENT_LAMP_SHAPES: u32      = 64u32
+pub const FWD_ABSENT_ALL: u32              = 127u32
+
+/// Light declaration metadata inspected at connection by `ForwardFeatures.classify`.
+@derive(Copy, Eq, Show)
+pub struct ForwardLightDecl {
+    pub shadow_mapped: bool
+    pub has_source_shape: bool
+}
+
+/// Recursive prefab-tree node metadata inspected for lamps & `Light` overrides.
+pub struct ForwardPrefabNode {
+    pub lights: Vec<ForwardLightDecl>
+    pub override_mentions_light: bool
+    pub children: Vec<ForwardPrefabNode>
+}
+
+pub fn ForwardPrefabNode.empty() -> ForwardPrefabNode {
+    ForwardPrefabNode {
+        lights: Vec.new<ForwardLightDecl>()
+        override_mentions_light: false
+        children: Vec.new<ForwardPrefabNode>()
+    }
+}
+
+/// Project-level resource declarations inspected by `ForwardFeatures.classify`
+/// (exact fields of `world::Project` inspected by `crates/render/src/forward_features.rs`).
+pub struct ForwardSceneDesc {
+    pub has_levels_config: bool
+    pub has_air_volumes: bool
+    pub has_ground_surfaces: bool
+    pub has_reflection_probes: bool
+    pub has_sky: bool
+    pub entity_lights: Vec<ForwardLightDecl>
+    pub prefab_lights: Vec<ForwardLightDecl>
+    pub prefab_trees: Vec<ForwardPrefabNode>
+    pub cutscene_shot_has_lights: bool
+}
+
+pub fn ForwardSceneDesc.empty() -> ForwardSceneDesc {
+    ForwardSceneDesc {
+        has_levels_config: false
+        has_air_volumes: false
+        has_ground_surfaces: false
+        has_reflection_probes: false
+        has_sky: false
+        entity_lights: Vec.new<ForwardLightDecl>()
+        prefab_lights: Vec.new<ForwardLightDecl>()
+        prefab_trees: Vec.new<ForwardPrefabNode>()
+        cutscene_shot_has_lights: false
+    }
+}
+
+/// Forward shader branch specialization mask (`override oe_forward_absent: u32 = 0u`).
+@derive(Copy, Eq, Show)
+pub struct ForwardFeatures {
+    pub absent: u32
+}
+
+pub fn ForwardFeatures.default() -> ForwardFeatures {
+    ForwardFeatures { absent: 0u32 }
+}
+
+pub fn ForwardFeatures.from_raw_mask(mask: u32) -> ForwardFeatures {
+    ForwardFeatures { absent: mask }
+}
+
+pub fn ForwardFeatures.raw_mask(f: ForwardFeatures) -> u32 {
+    f.absent
+}
+
+priv fn walk_prefab_lamps(node: ForwardPrefabNode, mut lit: bool, mut shaped: bool) {
+    for i in 0u64..node.lights.len() {
+        lit = true
+        if node.lights[i].has_source_shape { shaped = true }
+    }
+    if node.override_mentions_light {
+        lit = true
+        shaped = true
+    }
+    for i in 0u64..node.children.len() {
+        walk_prefab_lamps(node.children[i], mut lit, mut shaped)
+    }
+}
+
+/// Whether a project has a lamp, and one with a shape (sphere, rect, or tube).
+/// A script can give a lamp a shape later, and a request can bring lamps for one picture:
+/// see `SurfaceNeeds` in `surfaces.blood` (`crates/render/src/forward_features.rs::lamps`, `585ebc808`).
+pub fn classify_scene_lamps(desc: ForwardSceneDesc) -> (bool, bool) {
+    let lit = false
+    let shaped = false
+    for i in 0u64..desc.entity_lights.len() {
+        lit = true
+        if desc.entity_lights[i].has_source_shape { shaped = true }
+    }
+    for i in 0u64..desc.prefab_lights.len() {
+        lit = true
+        if desc.prefab_lights[i].has_source_shape { shaped = true }
+    }
+    for i in 0u64..desc.prefab_trees.len() {
+        walk_prefab_lamps(desc.prefab_trees[i], mut lit, mut shaped)
+    }
+    if desc.cutscene_shot_has_lights {
+        lit = true
+    }
+    (lit, shaped)
+}
+
+/// Computes `ForwardFeatures` from project resource declarations (`forward_features.rs::new`, `585ebc808`).
+/// Level projections replace terrain, lights, and environment without rebuilding pipelines,
+/// so `active_level || desc.has_levels_config` keeps all features active (`absent == 0`).
+pub fn ForwardFeatures.classify(desc: ForwardSceneDesc, active_level: bool) -> ForwardFeatures {
+    if active_level || desc.has_levels_config {
+        return ForwardFeatures.default()
+    }
+    let absent = 0u32
+    if !desc.has_air_volumes { absent |= FWD_ABSENT_AIR_CELLS }
+    if !desc.has_ground_surfaces { absent |= FWD_ABSENT_GROUND_TILES }
+    if !desc.has_reflection_probes { absent |= FWD_ABSENT_REFLECTION_BOXES }
+
+    let any_mapped = false
+    for i in 0u64..desc.entity_lights.len() {
+        if desc.entity_lights[i].shadow_mapped { any_mapped = true; break }
+    }
+    if !any_mapped { absent |= FWD_ABSENT_LOCAL_DEPTH }
+    if !desc.has_sky { absent |= FWD_ABSENT_SKY_IMAGE }
+
+    let (lit, shaped) = classify_scene_lamps(desc)
+    if !lit { absent |= FWD_ABSENT_LAMPS }
+    if !shaped { absent |= FWD_ABSENT_LAMP_SHAPES }
+    ForwardFeatures { absent }
+}
+
+/// Whether these programs light surfaces with lamps, and with rectangles, tubes, and spheres.
+@inline
+@deterministic
+pub fn ForwardFeatures.lamps(f: ForwardFeatures) -> (bool, bool) {
+    ((f.absent & FWD_ABSENT_LAMPS) == 0u32, (f.absent & FWD_ABSENT_LAMP_SHAPES) == 0u32)
+}
+
+/// Retains lamp lighting and/or area lamp shapes in addition to existing features.
+@inline
+@deterministic
+pub fn ForwardFeatures.with_lamps(f: ForwardFeatures, lit: bool, shaped: bool) -> ForwardFeatures {
+    let clear = (if lit { FWD_ABSENT_LAMPS } else { 0u32 })
+        | (if shaped { FWD_ABSENT_LAMP_SHAPES } else { 0u32 })
+    ForwardFeatures { absent: f.absent & (clear ^ 0xffff_ffffu32) }
+}
+
+/// What `other` has as well as what `f` has (`self.0 & other.0`).
+@inline
+@deterministic
+pub fn ForwardFeatures.union(f: ForwardFeatures, other: ForwardFeatures) -> ForwardFeatures {
+    ForwardFeatures { absent: f.absent & other.absent }
+}
+
+/// WGSL pipeline override constant `(name, value)` passed to forward fragment stages.
+pub fn ForwardFeatures.override_constant(f: ForwardFeatures) -> (str, f64) {
+    ("oe_forward_absent", f.absent.to_f64())
+}
+
+/// Paths retained at pipeline creation, independent of current visibility (`forward_features.rs::report`).
+pub fn ForwardFeatures.report_json(f: ForwardFeatures) -> str {
+    let b = |on: bool| -> str { if on { "true" } else { "false" } }
+    let vc = b((f.absent & FWD_ABSENT_AIR_CELLS) == 0u32)
+    let tl = b((f.absent & FWD_ABSENT_GROUND_TILES) == 0u32)
+    let rb = b((f.absent & FWD_ABSENT_REFLECTION_BOXES) == 0u32)
+    let ls = b((f.absent & FWD_ABSENT_LOCAL_DEPTH) == 0u32)
+    let si = b((f.absent & FWD_ABSENT_SKY_IMAGE) == 0u32)
+    let (lm, sh) = f.lamps()
+    "{\"volumeCells\":${vc},\"terrainLayers\":${tl},\"reflectionBoxes\":${rb},\"localShadowAtlas\":${ls},\"skyImage\":${si},\"lamps\":${b(lm)},\"lampShapes\":${b(sh)}}"
+}

@@ -1,0 +1,288 @@
+/// Stereo-linked Blackman-windowed sinc sample-rate conversion and WSOLA
+/// waveform-similarity time-stretching & pitch-shifting.
+/// 1:1 port of `plugins/audio/src/warp.rs` (`f51dca77f`), plus `SimPool` parallel resampling.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+priv const WARP_PHASES: u64 = 256u64
+
+/// Blackman-windowed low-pass sinc polyphase kernel table (`(WARP_PHASES + 1) * taps` floats).
+/// Unit DC gain at every phase.
+@deterministic
+priv fn build_kernels(taps: u64, cutoff: f64) -> Vec<f32> {
+    let half = taps / 2u64
+    let table = Vec.filled<f32>((WARP_PHASES + 1u64) * taps, 0.0f32)
+    let step = pe_math.PI_F64 / half.to_f64()
+    let (ds, dc) = std.f64.sin_cos(pe_math.PI_F64 * cutoff)
+    let (dws, dwc) = std.f64.sin_cos(step)
+    for p in 0u64..=WARP_PHASES {
+        let x: f64 = 1.0 - half.to_f64() - (p.to_f64() / WARP_PHASES.to_f64())
+        let (s, c) = std.f64.sin_cos(x * pe_math.PI_F64 * cutoff)
+        let (ws, wc) = std.f64.sin_cos(x * step)
+        let sum: f64 = 0.0
+        let base = p * taps
+        for k in 0u64..taps {
+            let sinc: f64 = if x == 0.0 { cutoff } else { s / (pe_math.PI_F64 * x) }
+            let window = 0.34 + 0.50 * wc + 0.16 * wc * wc
+            let z = sinc * window
+            table[base + k] = z.to_f32()
+            sum = sum + z
+            let ns = s * dc + c * ds
+            let nc = c * dc - s * ds
+            s = ns
+            c = nc
+            let nws = ws * dwc + wc * dws
+            let nwc = wc * dwc - ws * dws
+            ws = nws
+            wc = nwc
+            x = x + 1.0
+        }
+        let inv = sum.to_f32()
+        for k in 0u64..taps {
+            table[base + k] = table[base + k] / inv
+        }
+    }
+    table
+}
+
+@deterministic @inline
+priv fn mirror_index(i: i64, n: u64) -> u64 {
+    let period = (2u64 * n).to_i64()
+    let rem = i % period
+    let j = (if rem < 0i64 { rem + period } else { rem }).to_u64()
+    let alt = 2u64 * n - 1u64 - j
+    if j < alt { j } else { alt }
+}
+
+@deterministic
+priv fn resample_frame(
+    src: [[f32; 2]],
+    table: [f32],
+    taps: u64,
+    ratio: f64,
+    j: u64,
+) -> [f32; 2] {
+    let half = (taps / 2u64).to_i64()
+    let p = (j.to_f64() + 0.5) * ratio - 0.5
+    let anchor = std.f64.floor(p)
+    let start = anchor.to_i64() + 1i64 - half
+    let phi = (p - anchor) * WARP_PHASES.to_f64()
+    let raw_i = phi.to_u64()
+    let i = if raw_i < WARP_PHASES { raw_i } else { WARP_PHASES - 1u64 }
+    let base_a = i * taps
+    let base_b = (i + 1u64) * taps
+    let f = (phi - i.to_f64()).to_f32()
+    let l: f32 = 0.0f32
+    let r: f32 = 0.0f32
+    let src_len = src.len()
+    if start >= 0i64 && start.to_u64() + taps <= src_len {
+        let s0 = start.to_u64()
+        for k in 0u64..taps {
+            let a = table[base_a + k]
+            let b = table[base_b + k]
+            let w = a + f * (b - a)
+            let sample = src[s0 + k]
+            l = l + sample[0u64] * w
+            r = r + sample[1u64] * w
+        }
+    } else {
+        for k in 0u64..taps {
+            let a = table[base_a + k]
+            let b = table[base_b + k]
+            let w = a + f * (b - a)
+            let sample = src[mirror_index(start + k.to_i64(), src_len)]
+            l = l + sample[0u64] * w
+            r = r + sample[1u64] * w
+        }
+    }
+    [l, r]
+}
+
+@deterministic
+priv fn convert_sinc(src: [[f32; 2]], out_len: u64, taps: u64) -> Vec<[f32; 2]> {
+    let ratio = src.len().to_f64() / out_len.to_f64()
+    let cutoff = if ratio <= 1.0 { 1.0 } else { 0.935 / ratio }
+    let table = build_kernels(taps, cutoff)
+    let dst = Vec.with_capacity<[f32; 2]>(out_len)
+    for j in 0u64..out_len {
+        dst.push(resample_frame(src, table.view_of(), taps, ratio, j))
+    }
+    dst
+}
+
+@deterministic
+pub fn warp_resample(src: [[f32; 2]], out_len: u64) -> Vec<[f32; 2]> {
+    if src.len() == out_len {
+        let copy = Vec.with_capacity<[f32; 2]>(out_len)
+        for i in 0u64..out_len { copy.push(src[i]) }
+        return copy
+    }
+    if src.len() > out_len * 2u64 {
+        convert_sinc(src, out_len, 128u64)
+    } else {
+        convert_sinc(src, out_len, 64u64)
+    }
+}
+
+/// Parallel `SimPool` polyphase sinc resampling — bit-exact with `warp_resample` across 1T == NT!
+@deterministic
+pub fn warp_resample_parallel(src: [[f32; 2]], out_len: u64) -> Vec<[f32; 2]> {
+    if src.len() == out_len {
+        let copy = Vec.with_capacity<[f32; 2]>(out_len)
+        for i in 0u64..out_len { copy.push(src[i]) }
+        return copy
+    }
+    let taps: u64 = if src.len() > out_len * 2u64 { 128u64 } else { 64u64 }
+    let ratio = src.len().to_f64() / out_len.to_f64()
+    let cutoff = if ratio <= 1.0 { 1.0 } else { 0.935 / ratio }
+    let table = build_kernels(taps, cutoff)
+    let dst = Vec.filled<[f32; 2]>(out_len, [0.0f32, 0.0f32])
+    let chunk_size: u64 = if out_len >= 1024u64 { 256u64 } else { out_len }
+    if chunk_size > 0u64 {
+        std.sync.SimPool.par_chunks_mut<[f32; 2]>(
+            mut dst.items.slice_mut(0u64, out_len),
+            chunk_size,
+            |chunk_idx, mut chunk| {
+                let base = chunk_idx * chunk_size
+                for local_i in 0u64..chunk.len() {
+                    chunk[local_i] = resample_frame(src, table.view_of(), taps, ratio, base + local_i)
+                }
+            },
+        )
+    }
+    dst
+}
+
+@deterministic
+priv fn align_metric(old: [[f32; 2]], src: [[f32; 2]], at: u64, stride: u64, predicted: u64, scale: f32) -> f32 {
+    let dot: f32 = 0.0f32
+    let norm: f32 = 1.0e-18f32
+    let i: u64 = 0u64
+    let n = old.len()
+    while i < n {
+        let x = old[i][0u64]
+        let y = old[i][1u64]
+        let a = src[at + i][0u64]
+        let b = src[at + i][1u64]
+        dot = dot + (x * a + y * b)
+        norm = norm + (x * x + y * y + a * a + b * b)
+        i += stride
+    }
+    let d = (if at >= predicted { at - predicted } else { predicted - at }).to_f32()
+    2.0f32 * dot / norm - scale * d * d
+}
+
+@deterministic
+priv fn alignment(old: [[f32; 2]], src: [[f32; 2]], predicted: u64, max_start: u64) -> u64 {
+    let r_raw = old.len() * 3u64 / 4u64
+    let radius = if r_raw < 768u64 { r_raw } else { 768u64 }
+    let left = sat_sub_u64(predicted, radius)
+    let right_raw = predicted + radius
+    let right = if max_start < right_raw { max_start } else { right_raw }
+    let rr = radius * radius
+    let denom = if rr > 1u64 { rr } else { 1u64 }
+    let scale = 0.025f32 / denom.to_f32()
+
+    let best = predicted
+    let best_score = align_metric(old, src, predicted, 7u64, predicted, scale)
+    let at = left
+    while at <= right {
+        let v = align_metric(old, src, at, 7u64, predicted, scale)
+        if v > best_score {
+            best_score = v
+            best = at
+        }
+        at += 6u64
+    }
+    let coarse = best
+    best = predicted
+    best_score = align_metric(old, src, predicted, 1u64, predicted, scale)
+    let fine_l_raw = sat_sub_u64(coarse, 6u64)
+    let fine_l = if fine_l_raw > left { fine_l_raw } else { left }
+    let fine_r_raw = coarse + 6u64
+    let fine_r = if fine_r_raw < right { fine_r_raw } else { right }
+    for f_at in fine_l..=fine_r {
+        let v = align_metric(old, src, f_at, 1u64, predicted, scale)
+        if v > best_score {
+            best_score = v
+            best = f_at
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn grains(src: [[f32; 2]], out_len: u64) -> Vec<[f32; 2]> {
+    if src.len() == out_len {
+        let copy = Vec.with_capacity<[f32; 2]>(out_len)
+        for i in 0u64..out_len { copy.push(src[i]) }
+        return copy
+    }
+    let h1 = src.len() / 4u64
+    let h2 = out_len / 4u64
+    let h_min = if h1 < h2 { h1 } else { h2 }
+    let h = if h_min < 1024u64 { h_min } else { 1024u64 }
+    let weights = Vec.with_capacity<f32>(h)
+    for i in 0u64..h {
+        let w = (0.5 - 0.5 * std.f64.cos(pe_math.PI_F64 * i.to_f64() / (h - 1u64).to_f64())).to_f32()
+        weights.push(w)
+    }
+    let dst = Vec.filled<[f32; 2]>(out_len, [0.0f32, 0.0f32])
+    let two_h = 2u64 * h
+    for i in 0u64..two_h { dst[i] = src[i] }
+    let pos = h
+    while pos + h < out_len {
+        let rem = out_len - pos
+        let size = if rem < two_h { rem } else { two_h }
+        let last = src.len() - size
+        let pred_raw = scaled(pos, out_len, src.len())
+        let predicted = if pred_raw < last { pred_raw } else { last }
+        let offset = alignment(dst.view_of()[pos..(pos + h)], src, predicted, last)
+        for j in 0u64..h {
+            let a = dst[pos + j]
+            let b = src[offset + j]
+            let w = weights[j]
+            dst[pos + j] = [
+                a[0u64] + w * (b[0u64] - a[0u64]),
+                a[1u64] + w * (b[1u64] - a[1u64]),
+            ]
+        }
+        for j in h..size {
+            dst[pos + j] = src[offset + j]
+        }
+        pos += h
+    }
+    dst
+}
+
+@deterministic
+pub fn warp_stretch(src: [[f32; 2]], out_len: u64) -> Vec<[f32; 2]> {
+    if out_len > src.len() * 2u64 {
+        let mid = grains(src, src.len() * 2u64)
+        grains(mid.view_of(), out_len)
+    } else if src.len() > 2u64 * out_len {
+        let mid = grains(src, src.len() / 2u64)
+        grains(mid.view_of(), out_len)
+    } else {
+        grains(src, out_len)
+    }
+}
+
+@deterministic
+pub fn warp_pitch(src: [[f32; 2]], semitones: f32) -> Vec<[f32; 2]> {
+    let n = src.len()
+    if semitones == 0.0f32 {
+        let copy = Vec.with_capacity<[f32; 2]>(n)
+        for i in 0u64..n { copy.push(src[i]) }
+        return copy
+    }
+    let k = std.f64.exp2(std.f32.abs(semitones).to_f64() / 12.0)
+    let short_len = std.f64.round(n.to_f64() / k).to_u64()
+    if semitones > 0.0f32 {
+        let mid = warp_resample(src, short_len)
+        warp_stretch(mid.view_of(), n)
+    } else {
+        let mid = warp_stretch(src, short_len)
+        warp_resample(mid.view_of(), n)
+    }
+}

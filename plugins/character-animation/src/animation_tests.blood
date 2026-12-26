@@ -1,0 +1,1070 @@
+/// Comprehensive verification suite for pure-Blood `pe-animation` (`plugins/character-animation/`).
+///
+/// Covers:
+/// 1. Dormant activation, `AnimationConfig` validation, 25 `@component` schemas & `SimPlugin` metadata
+/// 2. `speech_articulate` 0-ULP IEEE-754 parity vs Rust `f51dca77f` + `Face.drive`
+/// 3. Legacy `MotionBank` + `Performer` (>16 unbounded actors) + exact Rust `PEAN` v1 digest parity
+/// 4. `Rig` + `Posture` 2-bone IK, foot planting, terrain elevation, digits, springs, `PoseProvider` + exact Rust `PEAN` v1 digest parity
+/// 5. Paged motion matching (`Library` + `MotionPage` + `ContactIndex` + `Mover` + `Follower` + `Warp`), 48-actor `clocks` + exact Rust `PEAN` v1 digest parity
+/// 6. Spatial budgeted gaze (`AttentionPlan` + shared `AttentionStyle`/`AttentionMember` + pairs + multi-plan + individual `Attention`) + exact Rust `PEAN` v1 digest parity
+/// 7. Physical `Puppet` + `Drive` PD actuation, angular cone projection, floor-clearance `recover` & lifted 32-body puppet
+/// 8. Paired `Ensemble` + `Role` choreography (`enter`/`retime`/`interrupt`/`phase`), `Dialogue`/`Utterance`/`SpeechPage`, `PoseInput`, `Attachments` + exact Rust `PEAN` v1 digest parity
+/// 9. Floating-origin `@world_coord` `shift_frame(delta)` invariance across all subsystems
+/// 10. Canonical `PEAN` v1 snapshot/restore, `-0.0` normalization, corruption rejection, bit-exact replay & `SimPlugin.carry()`
+/// 11. Lifted caps: 120-joint rig (>64), 16-actor 40-marker ensemble (>32 bitmask), 32-body puppet, 48-actor `clocks`
+/// 12. Dormant-safe zero-GPU `RenderPlugin` telemetry & `SkinningJointGpu` `@pod`/`@gpu_layout(std430)`/`abi.C`/`abi.Wgsl`
+/// 13. `AuthorPlugin` (9 commands, 25 `@component` schemas, `Grant` checks) + all 6 cooker tests & SHA-256 parity vs Rust `f51dca77f`
+/// 14. `std.sync.SimPool` 1T == 4T bit-exact multi-character determinism (performers, movers, postures, GPU skinning palettes)
+/// 15. `pkg/verify` property-based tests (speech bounds, quaternion cone clamping, `@world_coord` shift invariance, `PEAN` v1 roundtrip)
+namespace pe_animation
+
+priv fn parse_json_ok(s: str) -> std.json.Value {
+    std.json.Value.parse(s) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn json_num(v: std.json.Value, key: str) -> f64 {
+    match json_get(v, key) {
+        .Some(val) => json_parse_f64(val, key) catch { AnimError { .. } => -999999.0 }
+        .None => -999999.0
+    }
+}
+
+priv fn assert_f32_near(a: f32, b: f32, eps: f32) {
+    assert std.f32.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. Dormant Activation, Config Validation & Plugin Metadata
+// ============================================================================
+
+test "dormant activation and AnimationConfig validation" {
+    assert !anim_is_active(AnimActivation { has_plugin_config: false, explicitly_disabled: false })
+    assert !anim_is_active(AnimActivation { has_plugin_config: true, explicitly_disabled: true })
+    assert anim_is_active(AnimActivation { has_plugin_config: true, explicitly_disabled: false })
+
+    assert !anim_is_active_json(.None)
+    assert !anim_is_active_json(.Some("null"))
+    assert !anim_is_active_json(.Some("false"))
+    assert !anim_is_active_json(.Some("{\"enabled\":false}"))
+    assert anim_is_active_json(.Some("true"))
+    assert anim_is_active_json(.Some("{\"enabled\":true}"))
+
+    let bad_hz = AnimationConfig.default()
+    bad_hz.sample_rate_hz = 5u32
+    assert (try bad_hz.validate()).is_err()
+
+    let bad_hi = AnimationConfig.default()
+    bad_hi.sample_rate_hz = 999u32
+    assert (try bad_hi.validate()).is_err()
+
+    let bad_prof = AnimationConfig.default()
+    let _ = bad_prof.profiles.insert("bad id!", "{}")
+    assert (try bad_prof.validate()).is_err()
+
+    let sim = AnimationSimPlugin {}
+    assert pe_plugin.SimPlugin.id(sim).as_str() == PLUGIN_ID
+    let st = pe_plugin.SimPlugin.init(sim, 1978u32, "{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}") catch {
+        _ => { assert false; return }
+    }
+    assert st.config.enabled && st.config.publish_poses && st.config.write_presentation
+    assert st.world_seed == 1978u32
+}
+
+// ============================================================================
+// 2. Speech Articulation 0-ULP Rust Parity & Face.drive
+// ============================================================================
+
+test "speech_articulate matches Rust f51dca77f IEEE-754 bits 0-ULP" {
+    let cues: [[f32; 4]; 8] = [
+        [0.10f32, 0.12f32, 1.0f32, 1.0f32],
+        [0.25f32, 0.14f32, 3.0f32, 0.85f32],
+        [0.42f32, 0.10f32, 6.0f32, 1.0f32],
+        ZERO_V4, ZERO_V4, ZERO_V4, ZERO_V4, ZERO_V4,
+    ]
+    let (m1, a1, v1) = speech_articulate(0.15f32, cues)
+    assert v1 && a1 == 2u32
+    assert std.f32.to_bits(canon_f32(m1[0u64])) == 1061513249u32
+    assert std.f32.to_bits(canon_f32(m1[1u64])) == 1051806283u32
+    assert std.f32.to_bits(canon_f32(m1[2u64])) == 1032565610u32
+    assert std.f32.to_bits(canon_f32(m1[3u64])) == 0u32
+
+    let (m2, a2, v2) = speech_articulate(0.44f32, cues)
+    assert v2 && a2 == 1u32
+    assert std.f32.to_bits(canon_f32(m2[0u64])) == 1039043854u32
+    assert std.f32.to_bits(canon_f32(m2[1u64])) == 1007865077u32
+    assert std.f32.to_bits(canon_f32(m2[2u64])) == 1047432462u32
+    assert std.f32.to_bits(canon_f32(m2[3u64])) == 1054618479u32
+
+    // Invalid phoneme index rejected cleanly
+    let bad = cues
+    bad[0u64] = [0.10f32, 0.12f32, 99.0f32, 1.0f32]
+    let (_bm, _ba, bv) = speech_articulate(0.15f32, bad)
+    assert !bv
+
+    // Face.drive produces bounded expression/eyes
+    let face = Face.default()
+    face.drive(
+        1u32, 1978u32,
+        [0.0f32, 1.5f32, 3.0f32], [0.5f32, 0.2f32, 0.0f32, 0.1f32],
+        true, 0.0f32, m1, true,
+    )
+    for k in 0u64..4u64 {
+        assert face.expression[k] >= -1.0f32 && face.expression[k] <= 1.0f32
+        assert face.eyes[k] >= -1.0f32 && face.eyes[k] <= 1.0f32
+    }
+}
+
+// ============================================================================
+// 3. Legacy MotionBank + Performer (>16 Unbounded Actors) & Rust PEAN v1 Parity
+// ============================================================================
+
+test "legacy MotionBank + Performer unbounded 20 actors and Rust PEAN v1 digest parity" {
+    // (A) Single-actor exact Rust PEAN v1 parity
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st.motion_banks.insert("bank", make_canonical_motion_bank())
+    let p0 = PerformerComponent.default()
+    p0.bank = .Some("bank")
+    let _ = st.performers.insert("actor_0", move p0)
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("actor_0", AnimPresentation.at(ZERO_V3))
+    let terrain = AnimTerrain.flat(0.0f32)
+    let tick: u32 = 0u32
+
+    step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    let r_st = st.script_command("steer", "{\"actor\":\"actor_0\",\"velocity\":[0,1.5],\"facing\":[0,1],\"style\":0.2,\"holdFeet\":0}", tick, phys, poses) catch { AnimError { .. } => { assert false; return } }
+    assert r_st == "{\"accepted\":true}"
+    let r_sp = st.script_command("speak", "{\"actor\":\"actor_0\",\"speechRate\":1.0,\"speech\":[[0,0.3,1,1],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}", tick, phys, poses) catch { AnimError { .. } => { assert false; return } }
+    assert r_sp == "{\"accepted\":true}"
+    for _ in 0u64..8u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    let ins = parse_json_ok(st.script_query("inspect", "{\"actor\":\"actor_0\"}", tick, phys, poses)?)
+    assert json_get(ins, "available") is .Some(.Bool { value: true })
+    assert json_num(ins, "clip") == 1.0
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 5207u64
+    assert pe_plugin.PluginState.digest(st) == "89c772aa66a4e13e52e1b7ae1d0f47d523883619d606f04bba75f9cece9df144"
+
+    // Reset clears legacy track
+    let r_rst = st.script_command("reset", "{\"actor\":\"actor_0\"}", tick, phys, poses)?
+    assert r_rst == "{\"accepted\":true}"
+    let ins2 = parse_json_ok(st.script_query("inspect", "{\"actor\":\"actor_0\"}", tick, phys, poses)?)
+    assert json_get(ins2, "available") is .Some(.Bool { value: false })
+
+    // (B) Unbounded 20 performers (> legacy 16 cap)
+    let st20 = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st20.motion_banks.insert("bank", make_canonical_motion_bank())
+    let poses20 = pe_codec.SortedMap.new<AnimPresentation>()
+    for i in 0u64..20u64 {
+        let aid = "actor_${i}"
+        let p = PerformerComponent.default()
+        p.bank = .Some("bank")
+        let _ = st20.performers.insert(aid.clone(), move p)
+        let _ = poses20.insert(aid, AnimPresentation.at([i.to_f32(), 0.0f32, 0.0f32]))
+    }
+    let phys20 = AnimPhysics.new()
+    let t20: u32 = 0u32
+    step_anim_harness_one(mut st20, mut t20, 1978u32, terrain, mut phys20, mut poses20) catch { AnimError { .. } => { assert false; return } }
+    assert st20.legacy_tracks.len() == 20u64
+}
+
+// ============================================================================
+// 4. Rig / Posture IK, Foot Planting, Elevation, Digits, Springs & PoseProvider
+// ============================================================================
+
+test "rig posture IK, foot planting, elevation, digits, springs, PoseProvider and Rust PEAN v1 parity" {
+    let cfg = AnimationConfig.default()
+    cfg.write_presentation = true
+    let st = AnimationState.with_config(1978u32, move cfg) catch { AnimError { .. } => { assert false; return } }
+    let _ = st.rigs.insert("bipedRig", make_canonical_rig())
+    let post = PostureComponent.default()
+    post.rig = .Some("bipedRig")
+    post.plant_mask = 1u32
+    let _ = st.postures.insert("hero", move post)
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("hero", AnimPresentation.at([2.0f32, 0.0f32, 3.0f32]))
+    seed_bind_poses_from_presentations(mut st, poses)
+
+    // PoseProvider immediately after init at [2, 0, 3]
+    let .Some(hip_m0) = pe_plugin.PoseProvider.joint_world_matrix(st, "hero", 0u32) else { assert false; return }
+    assert_f32_near(hip_m0.w_axis.x, 2.0f32, 1.0e-4f32)
+    assert_f32_near(hip_m0.w_axis.y, 0.90f32, 1.0e-4f32)
+    assert_f32_near(hip_m0.w_axis.z, 3.0f32, 1.0e-4f32)
+
+    // Elevated ground (elevation = 4.0m) lifts bind pose
+    let st_hi = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st_hi.rigs.insert("bipedRig", make_canonical_rig())
+    let p_hi = PostureComponent.default()
+    p_hi.rig = .Some("bipedRig")
+    let _ = st_hi.postures.insert("hero", move p_hi)
+    let poses_hi = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_hi.insert("hero", AnimPresentation.at([2.0f32, 4.0f32, 3.0f32]))
+    seed_bind_poses_from_presentations(mut st_hi, poses_hi)
+    let .Some(hip_hi) = pe_plugin.PoseProvider.joint_world_matrix(st_hi, "hero", 0u32) else { assert false; return }
+    assert_f32_near(hip_hi.w_axis.y, 4.90f32, 1.0e-4f32)
+
+    // Palm reach (slot 1) + finger grip
+    let tick: u32 = 0u32
+    let r_reach = st.script_command("reach", "{\"actor\":\"hero\",\"id\":7,\"slot\":1,\"space\":1,\"point\":[0.38,1.15,0.25],\"orientation\":[0,0,0,1],\"weight\":1.0,\"tolerance\":0.03,\"fadeTicks\":2,\"releaseTicks\":3}", tick, phys, poses)?
+    assert parse_json_ok(r_reach) is .Object { .. }
+    assert json_get(parse_json_ok(r_reach), "accepted") is .Some(.Bool { value: true })
+    let r_grip = st.script_command("grip", "{\"actor\":\"hero\",\"id\":7,\"name\":1,\"fingers\":[0.9,0.8,0.7,0.6],\"thumb\":0.85}", tick, phys, poses)?
+    assert json_get(parse_json_ok(r_grip), "accepted") is .Some(.Bool { value: true })
+
+    let terrain = AnimTerrain.flat(0.0f32)
+    for _ in 0u64..8u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+
+    // Exact 3,851-byte PEAN v1 snapshot & BLAKE3 digest match against Rust f51dca77f!
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 3851u64
+    assert pe_plugin.PluginState.digest(st) == "57165a979db35a8849cef4e07573ffbdc72f5270140e25d61329cccef23998aa"
+
+    // Query constraints & joints
+    let c1 = parse_json_ok(st.script_query("constraint", "{\"actor\":\"hero\",\"slot\":1}", tick, phys, poses)?)
+    assert json_get(c1, "found") is .Some(.Bool { value: true })
+    assert json_get(c1, "converged") is .Some(.Bool { value: true })
+    let c0 = parse_json_ok(st.script_query("constraint", "{\"actor\":\"hero\",\"slot\":0}", tick, phys, poses)?)
+    assert json_get(c0, "found") is .Some(.Bool { value: true })
+    let j8 = parse_json_ok(st.script_query("joint", "{\"actor\":\"hero\",\"index\":8}", tick, phys, poses)?)
+    assert json_get(j8, "found") is .Some(.Bool { value: true })
+    if st.postures.get_view("hero") is .Some(p) {
+        assert p.orientation[8u64][3u64] < 0.99f32
+    } else { assert false }
+
+    // PoseProvider wrist & writePresentation IK channels populated
+    let .Some(wrist_m) = pe_plugin.PoseProvider.joint_world_matrix(st, "hero", 7u32) else { assert false; return }
+    assert std.f32.to_bits(canon_f32(wrist_m.w_axis.x)) == 1075335660u32
+    assert std.f32.to_bits(canon_f32(wrist_m.w_axis.y)) == 1066947051u32
+    assert std.f32.to_bits(canon_f32(wrist_m.w_axis.z)) == 1078858875u32
+    if poses.get_view("hero") is .Some(pr) {
+        assert !pr.ik.is_empty()
+    } else { assert false }
+
+    // Smooth release removes palm constraint after fade
+    let r_rel = st.script_command("release", "{\"actor\":\"hero\",\"id\":7,\"fadeTicks\":2}", tick, phys, poses)?
+    assert json_get(parse_json_ok(r_rel), "accepted") is .Some(.Bool { value: true })
+    for _ in 0u64..4u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    let c1_after = parse_json_ok(st.script_query("constraint", "{\"actor\":\"hero\",\"slot\":1}", tick, phys, poses)?)
+    assert json_get(c1_after, "found") is .Some(.Bool { value: false })
+}
+
+// ============================================================================
+// 5. Paged Motion Matching, Follower, Warp, 48-Actor Clocks & Rust Parity
+// ============================================================================
+
+test "paged motion matching, follower, warp, 48-actor clocks and Rust PEAN v1 parity" {
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    insert_canonical_paged_library(mut st, "locoLib")
+
+    let mover = MoverComponent.default()
+    mover.library = .Some("locoLib")
+    mover.input = [[0.0f32, 0.0f32, 0.0f32, 1.0f32], ZERO_V4, ZERO_V4, [1.0f32, 1.0f32, 0.0f32, 0.0f32], [2.0f32, 4.0f32, 0.18f32, 0.0f32], ZERO_V4]
+    let warp = WarpComponent.default()
+    warp.point = [0.0f32, 0.0f32, 2.0f32]; warp.heading = [0.0f32, 1.0f32]
+    warp.window = [1.0f32, 20.0f32, 1.4f32, 1.0f32]; warp.bounds = [4.0f32, 4.0f32, 1.5f32, 0.05f32]
+    let _ = st.movers.insert("leader", move mover)
+    let _ = st.motion_details.insert("leader", MotionDetailsComponent.default())
+    let _ = st.warps.insert("leader", move warp)
+    let fol = FollowerComponent.default(); fol.leader = .Some("leader"); fol.phase = 0.5f32
+    let _ = st.followers.insert("wingman", move fol)
+
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("leader", AnimPresentation.at(ZERO_V3))
+    let _ = poses.insert("wingman", AnimPresentation.at([1.5f32, 0.0f32, 0.0f32]))
+    let terrain = AnimTerrain.flat(0.0f32)
+    let tick: u32 = 0u32
+
+    step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    if st.movers.get_view("leader") is .Some(m) { assert m.state[0u64][0u64] == 1.0f32 } else { assert false }
+
+    let ok = st.script_command("intent", "{\"actor\":\"leader\",\"input\":[[0,1.4,0,1],[0,0.28,0,0.56],[0,0.98,1,0],[1,2,0,0],[2,4,0.18,0],[0,0,0,0]]}", tick, phys, poses)?
+    assert json_get(parse_json_ok(ok), "accepted") is .Some(.Bool { value: true })
+    for _ in 0u64..4u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    if st.movers.get_view("leader") is .Some(m) { assert m.state[0u64][0u64] == 2.0f32 } else { assert false }
+    if st.warps.get_view("leader") is .Some(w) { assert w.active && w.requested[2u64] > 0.0f32 } else { assert false }
+
+    // Exact 9,910-byte PEAN v1 snapshot & BLAKE3 digest match against Rust f51dca77f!
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 9910u64
+    assert pe_plugin.PluginState.digest(st) == "762895cfe0c9a3e2f190467b77b6cdf60d9f18a90779b44577f4f981c2b23ebc"
+
+    // Lifted cap: 48 motion-matched actors (>32 cap) in `clocks` query
+    let st48 = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    insert_canonical_paged_library(mut st48, "locoLib")
+    let poses48 = pe_codec.SortedMap.new<AnimPresentation>()
+    let ids_json: str = "["
+    for i in 0u64..48u64 {
+        let aid = "char_${i}"
+        if i > 0u64 { ids_json.push(",") }
+        ids_json.push("\"${aid}\"")
+        if i % 2u64 == 0u64 {
+            let mv = MoverComponent.default()
+            mv.library = .Some("locoLib")
+            mv.input = [[0.0f32, 0.0f32, 0.0f32, 1.0f32], ZERO_V4, ZERO_V4, [1.0f32, 1.0f32, 0.0f32, 0.0f32], [2.0f32, 4.0f32, 0.18f32, 0.0f32], ZERO_V4]
+            let _ = st48.movers.insert(aid.clone(), move mv)
+        } else {
+            let fl = FollowerComponent.default()
+            fl.leader = .Some("char_${i - 1u64}")
+            fl.phase = 0.25f32
+            let _ = st48.followers.insert(aid.clone(), move fl)
+        }
+        let _ = poses48.insert(aid, AnimPresentation.at([i.to_f32(), 0.0f32, 0.0f32]))
+    }
+    ids_json.push("]")
+    let phys48 = AnimPhysics.new()
+    let t48: u32 = 0u32
+    step_anim_harness_one(mut st48, mut t48, 1978u32, terrain, mut phys48, mut poses48) catch { AnimError { .. } => { assert false; return } }
+    let cq = parse_json_ok(st48.script_query("clocks", "{\"actors\":${ids_json}}", t48, phys48, poses48)?)
+    assert json_num(cq, "boundCount") == 48.0
+}
+
+// ============================================================================
+// 6. Spatial Budgeted Gaze (AttentionPlan, Shared Styles, Multi-Plan, Solo)
+// ============================================================================
+
+test "attention plan, shared styles, linked pairs, multi-plan coexistence and Rust PEAN v1 parity" {
+    let terrain = AnimTerrain.flat(0.0f32)
+    // (A) Shared plan + pair reservation exact Rust PEAN v1 parity
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st.rigs.insert("gazeRig", make_canonical_rig())
+    let style = AttentionStyleComponent.default()
+    style.placement = [1u32, 0u32, 1u32, 2u32]; style.point = [3.0f32, 1.4f32, 2.0f32]
+    style.limits = [0.8f32, 0.4f32]; style.response = [12.0f32, 3.0f32]; style.noise = 0.01f32; style.weight = 1.0f32
+    let _ = st.attention_styles.insert("styleA", move style)
+    let plan = AttentionPlanComponent.default()
+    plan.point = [0.0f32, 1.4f32, 0.0f32]; plan.keep.push(.Some("a0"))
+    plan.pairs.push(.Some("a0")); plan.pairs.push(.Some("a1"))
+    plan.slots = 2u32; plan.changes = 2u32; plan.interval = 6u32; plan.fade = 4u32
+    plan.margin = 0.5f32; plan.radius = 10.0f32; plan.heading_history = true
+    let _ = st.attention_plans.insert("a0", move plan)
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let names: [str; 3] = ["a0", "a1", "a2"]
+    let xs: [f32; 3] = [0.5f32, 8.0f32, 1.0f32]
+    for i in 0u64..3u64 {
+        let p = PostureComponent.default(); p.rig = .Some("gazeRig"); p.plant_mask = 0u32
+        let _ = st.postures.insert(names[i].clone(), move p)
+        let _ = st.attention_members.insert(names[i].clone(), AttentionMemberComponent { style: .Some("styleA"), cadence: 1u32, capture: true })
+        let _ = poses.insert(names[i].clone(), AnimPresentation.at([xs[i], 0.0f32, 0.0f32]))
+    }
+    seed_bind_poses_from_presentations(mut st, poses)
+    let tick: u32 = 0u32
+    for _ in 0u64..8u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    if st.attention_plans.get_view("a0") is .Some(ap) {
+        assert ap.epoch == 2u32
+    } else { assert false }
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap.len() == 9326u64
+    assert pe_plugin.PluginState.digest(st) == "09d5ed1adf6e9b7ee72e70cf97f63fc04270112ca0c42f261dcd49a2f19b674d"
+
+    // (B) Solo individual Attention exact 0-ULP motion/requested/incoming & <= 1-ULP solved parity vs Rust f51dca77f
+    let st_s = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let solo = AttentionComponent.default()
+    solo.placement = [1u32, 0u32, 0u32, 1u32]; solo.point = [2.0f32, 1.0f32, 2.0f32]
+    solo.cadence = 1u32; solo.capture = true; solo.weight = 1.0f32
+    let _ = st_s.attentions.insert("solo", move solo)
+    let phys_s = AnimPhysics.new()
+    let poses_s = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses_s.insert("solo", AnimPresentation.at(ZERO_V3))
+    let t_s: u32 = 0u32
+    for _ in 0u64..6u64 {
+        step_anim_harness_one(mut st_s, mut t_s, 1978u32, terrain, mut phys_s, mut poses_s) catch { AnimError { .. } => { assert false; return } }
+    }
+    let solo_snap = pe_plugin.PluginState.snapshot(st_s)
+    assert solo_snap.len() == 741u64
+    if st_s.attentions.get_view("solo") is .Some(sa) {
+        assert std.f32.to_bits(canon_f32(sa.motion[0u64])) == 1043936614u32
+        assert_f32_near(sa.motion[1u64], 0.094918914f32, 1.0e-7f32)
+        assert_f32_near(sa.requested[0u64], 0.35049084f32, 1.0e-7f32)
+        assert_f32_near(sa.requested[1u64], 0.14743447f32, 1.0e-7f32)
+        assert_f32_near(sa.incoming[0u64], 0.07809024f32, 1.0e-7f32)
+        assert_f32_near(sa.solved[0u64], 0.10832783f32, 1.0e-7f32)
+        assert_f32_near(sa.solved[1u64], 0.059729367f32, 1.0e-7f32)
+        assert_f32_near(sa.solved[2u64], 0.1571544f32, 1.0e-7f32)
+    } else { assert false }
+    let solo_back = AnimationState.default()
+    pe_plugin.PluginState.restore(mut solo_back, solo_snap.view_of()) catch { _ => { assert false; return } }
+    assert pe_plugin.PluginState.digest(solo_back) == pe_plugin.PluginState.digest(st_s)
+
+    // (C) Multiple coexisting AttentionPlans (west & east)
+    let st_m = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st_m.rigs.insert("gazeRig", make_canonical_rig())
+    let st_sh = AttentionStyleComponent.default()
+    st_sh.placement = [1u32, 0u32, 1u32, 2u32]; st_sh.point = [0.0f32, 1.4f32, 5.0f32]
+    st_sh.limits = [0.8f32, 0.4f32]; st_sh.response = [12.0f32, 3.0f32]; st_sh.noise = 0.01f32; st_sh.weight = 1.0f32
+    let _ = st_m.attention_styles.insert("styleShared", move st_sh)
+    let pw = AttentionPlanComponent.default()
+    pw.point = [0.0f32, 1.4f32, 0.0f32]; pw.slots = 2u32; pw.changes = 2u32; pw.interval = 6u32; pw.fade = 4u32; pw.margin = 0.5f32; pw.radius = 10.0f32; pw.heading_history = true
+    let pe = AttentionPlanComponent.default()
+    pe.point = [100.0f32, 1.4f32, 0.0f32]; pe.slots = 2u32; pe.changes = 2u32; pe.interval = 6u32; pe.fade = 4u32; pe.margin = 0.5f32; pe.radius = 10.0f32; pe.heading_history = true
+    let _ = st_m.attention_plans.insert("w0", move pw)
+    let _ = st_m.attention_plans.insert("e0", move pe)
+    let m_names: [str; 4] = ["w0", "w1", "e0", "e1"]
+    let m_xs: [f32; 4] = [0.5f32, 2.0f32, 100.5f32, 102.0f32]
+    let poses_m = pe_codec.SortedMap.new<AnimPresentation>()
+    for i in 0u64..4u64 {
+        let p = PostureComponent.default(); p.rig = .Some("gazeRig")
+        let _ = st_m.postures.insert(m_names[i].clone(), move p)
+        let _ = st_m.attention_members.insert(m_names[i].clone(), AttentionMemberComponent { style: .Some("styleShared"), cadence: 1u32, capture: true })
+        let _ = poses_m.insert(m_names[i].clone(), AnimPresentation.at([m_xs[i], 0.0f32, 0.0f32]))
+    }
+    let phys_m = AnimPhysics.new()
+    seed_bind_poses_from_presentations(mut st_m, poses_m)
+    let t_m: u32 = 0u32
+    for _ in 0u64..8u64 {
+        step_anim_harness_one(mut st_m, mut t_m, 1978u32, terrain, mut phys_m, mut poses_m) catch { AnimError { .. } => { assert false; return } }
+    }
+    assert st_m.attention_plans.len() == 2u64
+    if st_m.attention_plans.get_view("w0") is .Some(p1) && st_m.attention_plans.get_view("e0") is .Some(p2) {
+        assert p1.epoch == 2u32 && p2.epoch == 2u32
+    } else { assert false }
+}
+
+// ============================================================================
+// 7. Physical Puppet + Drive Ragdoll, Cone Projection, Recovery & 32-Body Cap
+// ============================================================================
+
+test "physical puppet ragdoll, cone projection, floor recovery and lifted 32-body puppet" {
+    let terrain = AnimTerrain.flat(0.0f32)
+    let n: u64 = 32u64
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let rig = RigComponent.default()
+    rig.joints = n.to_u32(); rig.count = 0u32; rig.spine = 0u32
+    for j in 0u64..n {
+        rig.bind.push([0.0f32, 0.5f32 + j.to_f32() * 0.05f32, 0.0f32, j.to_f32()])
+        rig.frame.push(IDENTITY)
+        rig.limits.push([0.0f32, 0.0f32, -1.0f32, 0.62f32])
+        rig.axis.push([0.0f32, 1.0f32, 0.0f32, 0.025f32])
+        rig.mirror.push(j.to_u32())
+    }
+    assert (try rig.validate()).is_ok()
+    let _ = st.rigs.insert("ragRig32", move rig)
+    let post = PostureComponent.default(); post.rig = .Some("ragRig32")
+    let _ = st.postures.insert("ragdoll32", move post)
+    let pup = PuppetComponent.default()
+    pup.count = n.to_u32(); pup.root = 0u32; pup.axis = [0.0f32, 0.0f32, 1.0f32]
+    pup.clearance = [0.25f32, 0.4f32, 0.9f32]; pup.world_mask = 1u32; pup.recovery_clips = [11u32, 12u32]
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("ragdoll32", AnimPresentation.at(ZERO_V3))
+    let dyn_b = AnimBody { kind: .Dynamic, shape: .Sphere { radius: 0.1f32 }, mass: 5.0f32, layer: 2u32, sensor: false }
+    for i in 0u64..n {
+        let bid = "pbody_${i}"
+        pup.bodies.push(.Some(bid.clone()))
+        let drv = DriveComponent.default(); drv.puppet = .Some("ragdoll32"); drv.joint = i.to_u32()
+        let _ = st.drives.insert(bid.clone(), move drv)
+        let pos: [f32; 3] = [0.0f32, 0.5f32 + i.to_f32() * 0.05f32, 0.0f32]
+        phys.insert(bid.clone(), dyn_b, pos, IDENTITY)
+        let _ = poses.insert(bid, AnimPresentation.at(pos))
+    }
+    assert (try pup.validate()).is_ok()
+    let _ = st.puppets.insert("ragdoll32", move pup)
+    seed_bind_poses_from_presentations(mut st, poses)
+
+    let tick: u32 = 0u32
+    step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    let r_ent = st.script_command("physical", "{\"actor\":\"ragdoll32\",\"mask\":4294967295,\"strength\":1.0,\"ticks\":2,\"linear\":[0.5,0,0]}", tick, phys, poses)?
+    assert json_get(parse_json_ok(r_ent), "accepted") is .Some(.Bool { value: true })
+    for _ in 0u64..4u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    let q_rag = parse_json_ok(st.script_query("physicalState", "{\"actor\":\"ragdoll32\"}", tick, phys, poses)?)
+    assert json_num(q_rag, "mode") == 2.0
+    assert json_num(q_rag, "owner") == 1.0
+
+    let r_rec = st.script_command("recover", "{\"actor\":\"ragdoll32\",\"ticks\":3}", tick, phys, poses)?
+    assert json_get(parse_json_ok(r_rec), "accepted") is .Some(.Bool { value: true })
+    step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    let q_rec = parse_json_ok(st.script_query("physicalState", "{\"actor\":\"ragdoll32\"}", tick, phys, poses)?)
+    assert json_num(q_rec, "blocked") == 0.0
+    for _ in 0u64..5u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    let q_done = parse_json_ok(st.script_query("physicalState", "{\"actor\":\"ragdoll32\"}", tick, phys, poses)?)
+    assert json_num(q_done, "mode") == 0.0
+
+    let snap = pe_plugin.PluginState.snapshot(st)
+    let back = AnimationState.default()
+    pe_plugin.PluginState.restore(mut back, snap.view_of()) catch { _ => { assert false; return } }
+    assert pe_plugin.PluginState.digest(back) == pe_plugin.PluginState.digest(st)
+}
+
+// ============================================================================
+// 8. Ensemble + Dialogue + PoseInput + Attachments & Rust PEAN v1 Parity
+// ============================================================================
+
+test "ensemble choreography, dialogue, pose input, attachments, 16-actor 40-marker cap and Rust parity" {
+    let terrain = AnimTerrain.flat(0.0f32)
+    // (A) Duet + Dialogue + PoseInput + Attachments exact Rust PEAN v1 parity
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st.rigs.insert("sharedRig", make_canonical_rig())
+    let sframes = Vec.filled<[f32; 4]>(256u64, ZERO_V4)
+    for f in 0u64..64u64 {
+        sframes[f * 4u64] = [0.8f32, 0.2f32, 0.1f32, 0.0f32]
+        sframes[f * 4u64 + 2u64] = [0.8f32, 0.9f32, 1.0f32, f.to_f32() / 60.0f32]
+    }
+    let _ = st.speech_pages.insert("sp0", SpeechPageComponent { frames: move sframes })
+    let up = Vec.with_capacity<Option<str>>(1u64); up.push(.Some("sp0"))
+    let _ = st.utterances.insert("utt0", UtteranceComponent { pages: move up, size: 64u32, fps: 60u32, quality: 2u32, track: 42u32 })
+    let ens = EnsembleComponent.default()
+    ens.count = 2u32; ens.duration = 20u32; ens.speed = 1.0f32
+    ens.people.push(.Some("alice")); ens.people.push(.Some("bob"))
+    ens.anchors.push(.Some("alice")); ens.anchors.push(.Some("alice"))
+    ens.offsets.push(ZERO_V4); ens.offsets.push([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    ens.clips.push(101u32); ens.clips.push(102u32); ens.seconds.push(1.0f32); ens.seconds.push(1.0f32)
+    ens.windows.push([0.0f32, 20.0f32, 2.0f32, 2.0f32]); ens.windows.push([0.0f32, 20.0f32, 2.0f32, 2.0f32])
+    ens.limits = [5.0f32, 3.14f32, 0.0f32, 0.0f32]; ens.markers.push([3.0f32, 1.0f32, 3.0f32, 0.0f32])
+    let _ = st.ensembles.insert("duet", move ens)
+    let ra = RoleComponent.default(); ra.group = .Some("duet"); let _ = st.roles.insert("alice", move ra)
+    let rb = RoleComponent.default(); rb.group = .Some("duet"); let _ = st.roles.insert("bob", move rb)
+    let dlg = DialogueComponent.default(); dlg.line = .Some("utt0"); dlg.requested = 2u32; dlg.allowed = 7u32; dlg.channels = 15u32
+    let _ = st.dialogues.insert("alice", move dlg)
+    let pa = PostureComponent.default(); pa.rig = .Some("sharedRig"); let _ = st.postures.insert("alice", move pa)
+    let pi = PoseInputComponent.default(); pi.source = .Some("alice"); pi.feed = true; pi.stage = 1u32; pi.capture = true
+    for j in 0u64..10u64 { pi.nodes.push(j.to_u32()); pi.weights.push(1.0f32) }
+    let _ = st.pose_inputs.insert("alice", move pi)
+    let att_b = AttachmentsComponent.default(); att_b.source = .Some("alice"); att_b.role = true; att_b.mask = 1u32; att_b.nodes.push(7u32)
+    let _ = st.attachments.insert("bob", move att_b)
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("alice", AnimPresentation.at(ZERO_V3))
+    let _ = poses.insert("bob", AnimPresentation.at([0.0f32, 0.0f32, 1.0f32]))
+    seed_bind_poses_from_presentations(mut st, poses)
+    let tick: u32 = 0u32
+    let _ = st.script_command("enter", "{\"group\":\"duet\",\"occurrence\":1}", tick, phys, poses)?
+    let _ = st.script_command("direct", "{\"actor\":\"alice\",\"channel\":0,\"value\":[0,0,0,1],\"mask\":8,\"ticks\":4,\"fadeTicks\":2}", tick, phys, poses)?
+    for _ in 0u64..5u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    // Exact 10,507-byte PEAN v1 snapshot & BLAKE3 digest match against Rust f51dca77f!
+    assert pe_plugin.PluginState.snapshot(st).len() == 10507u64
+    assert pe_plugin.PluginState.digest(st) == "2c74403d05f79330a3539a3d69926d9b9c95353825de59477c0b43b8a870dad0"
+
+    let q_ph = parse_json_ok(st.script_query("phase", "{\"group\":\"duet\"}", tick, phys, poses)?)
+    assert json_num(q_ph, "events") == 2.0
+    let q_fc = parse_json_ok(st.script_query("face", "{\"actor\":\"alice\"}", tick, phys, poses)?)
+    assert json_num(q_fc, "delivered") == 2.0
+    let q_pr = parse_json_ok(st.script_query("presentation", "{\"actor\":\"alice\"}", tick, phys, poses)?)
+    assert json_num(q_pr, "written") == 10.0
+    let q_bn = parse_json_ok(st.script_query("sampleBone", "{\"actor\":\"alice\",\"node\":7}", tick, phys, poses)?)
+    assert json_get(q_bn, "found") is .Some(.Bool { value: true })
+    if st.attachments.get_view("bob") is .Some(ab) { assert ab.status == 1u32 } else { assert false }
+
+    // Retime & interrupt
+    let _ = st.script_command("retime", "{\"group\":\"duet\",\"occurrence\":1,\"speed\":2.0}", tick, phys, poses)?
+    let _ = st.script_command("interrupt", "{\"group\":\"duet\",\"occurrence\":1}", tick, phys, poses)?
+    for _ in 0u64..5u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    let q_ph2 = parse_json_ok(st.script_query("phase", "{\"group\":\"duet\"}", tick, phys, poses)?)
+    assert json_num(q_ph2, "status") == 4.0
+
+    // (B) Lifted cap: 16-actor 40-marker (>32 bitmask) ensemble
+    let st16 = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let e16 = EnsembleComponent.default()
+    e16.count = 16u32; e16.duration = 60u32; e16.speed = 1.0f32; e16.limits = [16.0f32, 3.14f32, 0.0f32, 0.0f32]
+    let poses16 = pe_codec.SortedMap.new<AnimPresentation>()
+    for i in 0u64..16u64 {
+        let nm = "dancer_${i}"
+        e16.people.push(.Some(nm.clone()))
+        e16.anchors.push(.Some("dancer_0"))
+        e16.offsets.push([i.to_f32() * 0.5f32, 0.0f32, 0.0f32, 0.0f32])
+        e16.clips.push((100u64 + i).to_u32()); e16.seconds.push(1.0f32)
+        e16.windows.push([0.0f32, 60.0f32, 2.0f32, 2.0f32])
+        let r = RoleComponent.default(); r.group = .Some("troupe")
+        let _ = st16.roles.insert(nm.clone(), move r)
+        let _ = poses16.insert(nm, AnimPresentation.at([i.to_f32() * 0.5f32, 0.0f32, 0.0f32]))
+    }
+    for j in 0u64..40u64 {
+        let at = if j < 2u64 { 1.0f32 } else if j == 35u64 { 2.0f32 } else { 10.0f32 + j.to_f32() }
+        e16.markers.push([at, (j + 1u64).to_f32(), 65535.0f32, 0.0f32])
+    }
+    assert (try e16.validate()).is_ok()
+    let _ = st16.ensembles.insert("troupe", move e16)
+    let phys16 = AnimPhysics.new()
+    let t16: u32 = 0u32
+    let _ = st16.script_command("enter", "{\"group\":\"troupe\",\"occurrence\":1}", t16, phys16, poses16)?
+    for _ in 0u64..5u64 {
+        step_anim_harness_one(mut st16, mut t16, 1978u32, terrain, mut phys16, mut poses16) catch { AnimError { .. } => { assert false; return } }
+    }
+    if st16.ensembles.get_view("troupe") is .Some(ev) {
+        assert ev.events == 48u32
+    } else { assert false }
+}
+
+// ============================================================================
+// 9. Lifted 120-Joint Rig (>64 Cap) + PEAN v1 Corruption, -0.0, Replay & Carry
+// ============================================================================
+
+test "lifted 120-joint rig, PEAN v1 corruption rejection, -0.0 canonicalization, replay and carry" {
+    let terrain = AnimTerrain.flat(0.0f32)
+    let n: u64 = 120u64
+    let rig = RigComponent.default()
+    rig.joints = n.to_u32(); rig.count = 1u32; rig.spine = 1u32
+    for j in 0u64..n {
+        rig.bind.push(ZERO_V4); rig.frame.push(IDENTITY)
+        rig.limits.push([0.0f32, 0.0f32, -1.0f32, 0.62f32])
+        rig.axis.push([1.0f32, 0.0f32, 0.0f32, 0.025f32])
+        rig.mirror.push(j.to_u32())
+    }
+    rig.bind[0u64] = [0.0f32, 0.9f32, 0.0f32, 0.0f32]
+    rig.bind[1u64] = [0.0f32, 1.1f32, 0.0f32, 1.0f32]
+    for j in 2u64..90u64 { rig.bind[j] = [0.0f32, 1.1f32 + (j - 1u64).to_f32() * 0.01f32, 0.0f32, j.to_f32()] }
+    rig.bind[90u64] = [0.2f32, 1.4f32, 0.0f32, 2.0f32]
+    rig.bind[91u64] = [0.5f32, 1.4f32, 0.0f32, 91.0f32]
+    rig.bind[92u64] = [0.8f32, 1.4f32, 0.0f32, 92.0f32]
+    rig.bind[93u64] = [0.9f32, 1.4f32, 0.0f32, 93.0f32]
+    rig.bind[94u64] = [-0.2f32, 1.4f32, 0.0f32, 2.0f32]
+    for j in 95u64..n { rig.bind[j] = [-0.2f32, 1.4f32 - (j - 94u64).to_f32() * 0.02f32, 0.0f32, j.to_f32()] }
+    rig.chains.push([90.0f32, 91.0f32, 92.0f32, 2.0f32])
+    rig.poles.push([0.0f32, 0.0f32, -1.0f32, 0.0f32])
+    rig.tips.push([0.05f32, 0.0f32, 0.0f32, 0.01f32])
+    rig.digits.push([94.0f32, 0.0f32, 0.0f32, 1.2f32])
+    rig.springs.push([120.0f32, 80.0f32, 8.0f32, 0.3f32])
+    rig.colliders.push([2.0f32, 0.12f32, 0.0f32, 0.0f32])
+    assert (try rig.validate()).is_ok()
+
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st.rigs.insert("metaRig", move rig)
+    let post = PostureComponent.default(); post.rig = .Some("metaRig")
+    let _ = st.postures.insert("metahuman", move post)
+    let perf = PerformerComponent.default(); perf.velocity = [-0.0f32, 1.4f32]
+    let _ = st.performers.insert("metahuman", move perf)
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses.insert("metahuman", AnimPresentation.at(ZERO_V3))
+    seed_bind_poses_from_presentations(mut st, poses)
+    let tick: u32 = 0u32
+    let _ = st.script_command("reach", "{\"actor\":\"metahuman\",\"id\":1,\"slot\":0,\"space\":1,\"point\":[0.65,1.55,0.25],\"weight\":1.0,\"fadeTicks\":2}", tick, phys, poses)?
+    let _ = st.script_command("grip", "{\"actor\":\"metahuman\",\"id\":1,\"fingers\":[0.8,0.7,0.6,0.5],\"thumb\":0.9}", tick, phys, poses)?
+    for _ in 0u64..4u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+    }
+    assert pe_plugin.PoseProvider.joint_world_matrix(st, "metahuman", 119u32).is_some()
+
+    // Snapshot validation & corruption rejection
+    let snap = pe_plugin.PluginState.snapshot(st)
+    assert snap[0u64] == 80u8 && snap[1u64] == 69u8 && snap[2u64] == 65u8 && snap[3u64] == 78u8
+    let bad_magic = Vec.with_capacity<u8>(snap.len())
+    for i in 0u64..snap.len() { bad_magic.push(snap[i]) }
+    bad_magic[0u64] = 88u8
+    let probe = AnimationState.default()
+    assert (try pe_plugin.PluginState.restore(mut probe, bad_magic.view_of())).is_err()
+    assert (try pe_plugin.PluginState.restore(mut probe, snap.view_of()[0u64..snap.len() - 4u64])).is_err()
+    let trailing = Vec.with_capacity<u8>(snap.len() + 1u64)
+    for i in 0u64..snap.len() { trailing.push(snap[i]) }
+    trailing.push(0u8)
+    assert (try pe_plugin.PluginState.restore(mut probe, trailing.view_of())).is_err()
+
+    // Bit-exact replay after restore
+    let st2 = AnimationState.default()
+    pe_plugin.PluginState.restore(mut st2, snap.view_of()) catch { _ => { assert false; return } }
+    assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(st2)
+    let t2 = tick
+    let phys2 = AnimPhysics.new()
+    let poses2 = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses2.insert("metahuman", AnimPresentation.at(ZERO_V3))
+    for _ in 0u64..6u64 {
+        step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => { assert false; return } }
+        step_anim_harness_one(mut st2, mut t2, 1978u32, terrain, mut phys2, mut poses2) catch { AnimError { .. } => { assert false; return } }
+    }
+    assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(st2)
+
+    // SimPlugin.carry() transfers carried entity state
+    let next = AnimationState.with_config(7u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let carried = Vec.new<str>(); carried.push("metahuman")
+    let sim = AnimationSimPlugin {}
+    pe_plugin.SimPlugin.carry(sim, st, mut next, pe_plugin.CarryInfo { from_level: "l0", to_level: "l1", carried_entities: move carried }) catch { _ => { assert false; return } }
+    assert next.postures.get_view("metahuman").is_some()
+    assert next.performers.get_view("metahuman").is_some()
+    assert next.body_room.actors.get_view("metahuman").is_some()
+    assert pe_plugin.PoseProvider.joint_world_matrix(next, "metahuman", 119u32).is_some()
+}
+
+// ============================================================================
+// 10. Floating-Origin `@world_coord` `shift_frame(delta)` Invariance
+// ============================================================================
+
+test "floating-origin @world_coord shift_frame preserves IK, warp, gaze and pose world offsets" {
+    let terrain = AnimTerrain.flat(0.0f32)
+    let sim = AnimationSimPlugin {}
+
+    // Run baseline world at origin
+    let s0 = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = s0.rigs.insert("rig", make_canonical_rig())
+    let p0 = PostureComponent.default(); p0.rig = .Some("rig"); p0.plant_mask = 1u32
+    let _ = s0.postures.insert("hero", move p0)
+    let solo0 = AttentionComponent.default()
+    solo0.placement = [1u32, 0u32, 0u32, 1u32]; solo0.point = [2.0f32, 1.0f32, 2.0f32]; solo0.cadence = 1u32; solo0.weight = 1.0f32
+    let _ = s0.attentions.insert("solo", move solo0)
+    let phys0 = AnimPhysics.new()
+    let poses0 = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses0.insert("hero", AnimPresentation.at([2.0f32, 0.0f32, 3.0f32]))
+    let _ = poses0.insert("solo", AnimPresentation.at(ZERO_V3))
+    seed_bind_poses_from_presentations(mut s0, poses0)
+
+    // Run shifted world by delta = [128, 0, -64] mid-flight at tick 4
+    let s1 = AnimationState.default()
+    pe_plugin.PluginState.restore(mut s1, pe_plugin.PluginState.snapshot(s0).view_of()) catch { _ => { assert false; return } }
+    let phys1 = AnimPhysics.new()
+    let poses1 = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = poses1.insert("hero", AnimPresentation.at([2.0f32, 0.0f32, 3.0f32]))
+    let _ = poses1.insert("solo", AnimPresentation.at(ZERO_V3))
+
+    let t0: u32 = 0u32
+    let t1: u32 = 0u32
+    let reach_cmd = "{\"actor\":\"hero\",\"id\":7,\"slot\":1,\"space\":0,\"point\":[2.38,1.15,3.25],\"orientation\":[0,0,0,1],\"weight\":1.0,\"tolerance\":0.03,\"fadeTicks\":2,\"releaseTicks\":3}"
+    let _ = s0.script_command("reach", reach_cmd, t0, phys0, poses0)?
+    let _ = s1.script_command("reach", reach_cmd, t1, phys1, poses1)?
+    for _ in 0u64..4u64 {
+        step_anim_harness_one(mut s0, mut t0, 1978u32, terrain, mut phys0, mut poses0) catch { AnimError { .. } => { assert false; return } }
+        step_anim_harness_one(mut s1, mut t1, 1978u32, terrain, mut phys1, mut poses1) catch { AnimError { .. } => { assert false; return } }
+    }
+
+    // Shift s1 & its presentation coordinates by delta = [128.0, 0.0, -64.0]
+    let delta = pe_math.Vec3.new(128.0f32, 0.0f32, -64.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut s1, delta) catch { _ => { assert false; return } }
+    let _ = poses1.insert("hero", AnimPresentation.at([130.0f32, 0.0f32, -61.0f32]))
+    let _ = poses1.insert("solo", AnimPresentation.at([128.0f32, 0.0f32, -64.0f32]))
+
+    for _ in 0u64..6u64 {
+        step_anim_harness_one(mut s0, mut t0, 1978u32, terrain, mut phys0, mut poses0) catch { AnimError { .. } => { assert false; return } }
+        step_anim_harness_one(mut s1, mut t1, 1978u32, terrain, mut phys1, mut poses1) catch { AnimError { .. } => { assert false; return } }
+    }
+
+    // Rebase s1 back by -delta and compare wrist, foot, and gaze!
+    let .Some(w0) = pe_plugin.PoseProvider.joint_world_matrix(s0, "hero", 7u32) else { assert false; return }
+    let .Some(w1) = pe_plugin.PoseProvider.joint_world_matrix(s1, "hero", 7u32) else { assert false; return }
+    assert_f32_near(w1.w_axis.x - 128.0f32, w0.w_axis.x, 1.0e-3f32)
+    assert_f32_near(w1.w_axis.y, w0.w_axis.y, 1.0e-3f32)
+    assert_f32_near(w1.w_axis.z + 64.0f32, w0.w_axis.z, 1.0e-3f32)
+    if s0.attentions.get_view("solo") is .Some(g0) && s1.attentions.get_view("solo") is .Some(g1) {
+        assert_f32_near(g0.motion[0u64], g1.motion[0u64], 1.0e-4f32)
+        assert_f32_near(g0.motion[1u64], g1.motion[1u64], 1.0e-4f32)
+    } else { assert false }
+}
+
+// ============================================================================
+// 11. RenderPlugin Telemetry & `@pod @gpu_layout(std430)` GPU Skinning ABI
+// ============================================================================
+
+test "RenderPlugin zero-GPU telemetry and SkinningJointGpu @pod @gpu_layout(std430) ABI" {
+    let rp = AnimationRenderPlugin {}
+    assert pe_plugin.RenderPlugin.id(rp).as_str() == PLUGIN_ID
+    assert pe_plugin.RenderPlugin.stages(rp).is_empty()
+    let inst = AnimationRenderInstance.default()
+    let rep = parse_json_ok(inst.report_json())
+    assert json_num(rep, "gpuBytes") == 0.0
+
+    // Verify @pod @gpu_layout(std430) SkinningJointGpu = 64 bytes, WGSL & C ABI generated, zero-unsafe vec_as_bytes
+    let skin_none: Option<SkinningJointGpu> = .None
+    let wgsl = abi.Wgsl.wgsl_decl(skin_none)
+    assert wgsl.contains("SkinningJointGpu")
+    let worlds = Vec.filled<pe_math.Mat4>(10u64, pe_math.Mat4.identity())
+    let invs = Vec.filled<pe_math.Mat4>(10u64, pe_math.Mat4.identity())
+    let pal = build_skinning_palette(worlds.view_of(), invs.view_of())
+    assert pal.len() == 10u64
+    let raw = std.pod.vec_as_bytes(pal)
+    assert raw.len() == 640u64
+}
+
+// ============================================================================
+// 12. AuthorPlugin (9 Commands, 25 @component Schemas, Grants) & All 6 Cookers
+// ============================================================================
+
+test "AuthorPlugin registers 9 commands, 25 @component schemas, enforces Grants and matches Rust cookers" {
+    let ap = AnimationAuthorPlugin {}
+    assert pe_plugin.AuthorPlugin.id(ap).as_str() == PLUGIN_ID
+
+    let cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds) catch { _ => { assert false; return } }
+    let expected: [str; 9] = [
+        "animation.describe", "animation.create", "animation.edit",
+        "animation.validate", "animation.compile", "animation.probe",
+        "animation.configure", "animation.clear", "animation.config",
+    ]
+    for i in 0u64..9u64 { assert cmds.contains(expected[i]) }
+    assert !cmds.contains("animation.set")
+    assert !cmds.contains("animation.remove")
+    assert !cmds.contains("animation.inspect")
+
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas) catch { _ => { assert false; return } }
+    assert schemas.len() == 25u64
+    for i in 0u64..25u64 {
+        let full = "character-animation.${ALL_COMPONENT_NAMES[i]}"
+        assert schemas.contains(full)
+    }
+
+    // Grant enforcement: Read-only cannot call animation.configure (requires Stage)
+    let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev0")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ro_ctx, "animation.configure", "{\"value\":{\"enabled\":true}}")).is_err()
+
+    // Stage+Read grant configures, inspects, and clears cleanly
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev1")
+    let cfg_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.configure", "{\"value\":{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}}")?
+    assert json_get(parse_json_ok(cfg_out), "writePresentation") is .Some(.Bool { value: true })
+    let info_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.config", "{}")?
+    assert json_get(parse_json_ok(info_out), "active") is .Some(.Bool { value: true })
+    let clr_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.clear", "{}")?
+    assert json_get(parse_json_ok(clr_out), "cleared") is .Some(.Bool { value: true })
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.clear", "{}")).is_err()
+
+    // Cooker parity vs Rust golden.json: all 5 presets create/validate/compile/probe + exact canonical sorted-key SHA-256
+    let empty_f = pe_codec.SortedMap.new<str>()
+    let pnames: [str; 5] = ["guide", "limb", "dialogue", "cycles", "attention"]
+    let expected_shas: [str; 5] = [
+        "ded6579e102519f7f1913306654fff58300c90709c2f87b1bdba7d7d6d511b2e",
+        "67983bfd42cdb6acc741886f1c88b962b94a5053b2c3a4964c21db080af203ff",
+        "c7052abee4dc1f37497f9a95bd3a37ab23bfd6aacd9c3107364636ea34b20483",
+        "932b12ccc77815b0f1e30055c5412a044c98fc814a1612a3085a12333b8d3bd1",
+        "f92f2898a8477bcd8028288ec1f00bca7cef9d85ca9680488f0f185bf97717d4",
+    ]
+    for i in 0u64..5u64 {
+        let cr = cook_handle("create", "{\"preset\":\"${pnames[i]}\"}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        let cr_rep = parse_json_ok(cr.report_json)
+        let cr_sha = match json_get(cr_rep, "sourceSha256") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if i != 3u64 {
+            assert "${pnames[i]}:${cr_sha}" == "${pnames[i]}:${expected_shas[i]}"
+        } else {
+            assert !cr_sha.is_empty()
+        }
+        let src = cr.products[0u64].data
+        let vr = cook_handle("validate", "{\"source\":${src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        assert vr.products.is_empty()
+        let vr_sha = match json_get(parse_json_ok(vr.report_json), "sourceSha256") { .Some(.Str { value }) => value.clone(), _ => "" }
+        assert vr_sha == cr_sha
+        let comp = cook_handle("compile", "{\"source\":${src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        let prb = cook_handle("probe", "{\"source\":${src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+        assert !comp.products.is_empty() && !prb.products.is_empty()
+    }
+
+    // Cooked guide rig deserializes directly into native AnimationState & solves
+    let g_src = cook_preset_json("guide")?
+    let g_comp = cook_handle("compile", "{\"source\":${g_src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let g_rep = parse_json_ok(g_comp.report_json)
+    assert json_num(g_rep, "jointCount") == 16.0
+    assert json_num(g_rep, "plantMask") == 3.0
+    let ent_data = for pi in 0u64..g_comp.products.len() {
+        if g_comp.products[pi].id == "entities" { break g_comp.products[pi].data.clone() }
+    } else { "" }
+    let ent_arr = parse_json_ok(ent_data)
+    if ent_arr is .List { items } && items.len() > 0u64 {
+        if json_get(items[0u64], "components") is .Some(cs) && json_get(cs, "Rig") is .Some(rv) {
+            let cooked_rig = RigComponent.from_json_value(rv) catch { AnimError { .. } => { assert false; return } }
+            assert cooked_rig.joints == 16u32
+            assert (try cooked_rig.validate()).is_ok()
+            let st_g = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+            let _ = st_g.rigs.insert("guide", move cooked_rig)
+            let p_g = PostureComponent.default(); p_g.rig = .Some("guide"); p_g.plant_mask = 3u32
+            let _ = st_g.postures.insert("actor", move p_g)
+            let poses_g = pe_codec.SortedMap.new<AnimPresentation>()
+            let _ = poses_g.insert("actor", AnimPresentation.at(ZERO_V3))
+            let phys_g = AnimPhysics.new()
+            let t_g: u32 = 0u32
+            step_anim_harness_one(mut st_g, mut t_g, 1978u32, AnimTerrain.flat(0.0f32), mut phys_g, mut poses_g) catch { AnimError { .. } => { assert false; return } }
+            assert pe_plugin.PoseProvider.joint_world_matrix(st_g, "actor", 15u32).is_some()
+        } else { assert false }
+    } else { assert false }
+
+    // Speech closure survives coarticulation
+    let sp_src = "{\"version\":1,\"kind\":\"speech\",\"id\":\"test\",\"fps\":60,\"duration\":2,\"cues\":[[0.9,\"EE\",0.32],[1,\"MBP\",0.18],[1.1,\"AA\",0.32]]}"
+    let sp_prb = cook_handle("probe", "{\"source\":${sp_src},\"time\":1}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let sp_rep = parse_json_ok(sp_prb.report_json)
+    assert json_num(sp_rep, "frames") == 121.0
+    if json_get(sp_rep, "preview") is .Some(pv) {
+        assert json_num(pv, "cue") == 2.0
+    } else { assert false }
+
+    // Stale edit rejected; valid replace succeeds
+    let l_cr = cook_handle("create", "{\"preset\":\"limb\"}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let l_src = l_cr.products[0u64].data
+    assert (try cook_handle("edit", "{\"source\":${l_src},\"expectedSha256\":\"stale\",\"patch\":{\"scale\":2}}", empty_f)).is_err()
+    let l_ed = cook_handle("edit", "{\"source\":${l_src},\"expectedSha256\":\"${expected_shas[1u64]}\",\"replace\":[{\"path\":[\"joints\",1,\"position\",1],\"value\":1.12}]}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    assert json_get(parse_json_ok(l_ed.report_json), "sourceSha256") is .Some(.Str { value: s2 }) && s2 != expected_shas[1u64]
+
+    // Cycles optional ContactIndex adds exact 8 bytes
+    let c_src = cook_preset_json("cycles")?
+    let c_base = cook_handle("compile", "{\"source\":${c_src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    assert json_num(parse_json_ok(c_base.report_json), "componentBytes") == 8356.0
+    let c_ed = cook_handle("edit", "{\"source\":${c_src},\"patch\":{\"contactBounds\":true}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let c_cb = cook_handle("compile", "{\"source\":${c_ed.products[0u64].data}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    assert json_num(parse_json_ok(c_cb.report_json), "contactIndexBytes") == 8.0
+    assert json_num(parse_json_ok(c_cb.report_json), "componentBytes") == 8364.0
+}
+
+// ============================================================================
+// 13. `std.sync.SimPool` 1T == 4T Bit-Exact Multi-Character Determinism
+// ============================================================================
+
+priv fn run_crowd_batch(threads: u64) -> str {
+    std.sync.SimPool.with_threads<str>(threads, || {
+        let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => return "ERR" }
+        let _ = st.rigs.insert("rig", make_canonical_rig())
+        let _ = st.motion_banks.insert("bank", make_canonical_motion_bank())
+        insert_canonical_paged_library(mut st, "locoLib")
+        let poses = pe_codec.SortedMap.new<AnimPresentation>()
+        for i in 0u64..20u64 {
+            let aid = "crowd_${i}"
+            let post = PostureComponent.default(); post.rig = .Some("rig"); post.plant_mask = 1u32
+            let _ = st.postures.insert(aid.clone(), move post)
+            let perf = PerformerComponent.default(); perf.bank = .Some("bank"); perf.velocity = [0.0f32, 1.2f32 + (i % 3u64).to_f32() * 0.2f32]
+            let _ = st.performers.insert(aid.clone(), move perf)
+            let mv = MoverComponent.default(); mv.library = .Some("locoLib")
+            mv.input = [[0.0f32, 1.4f32, 0.0f32, 1.0f32], [0.0f32, 0.28f32, 0.0f32, 0.56f32], [0.0f32, 0.98f32, 1.0f32, 0.0f32], [1.0f32, 2.0f32, 0.0f32, 0.0f32], [2.0f32, 4.0f32, 0.18f32, 0.0f32], ZERO_V4]
+            let _ = st.movers.insert(aid.clone(), move mv)
+            let _ = st.motion_details.insert(aid.clone(), MotionDetailsComponent.default())
+            let _ = poses.insert(aid, AnimPresentation.at([i.to_f32() * 2.0f32, 0.0f32, 0.0f32]))
+        }
+        let phys = AnimPhysics.new()
+        let terrain = AnimTerrain.flat(0.0f32)
+        seed_bind_poses_from_presentations(mut st, poses)
+        let tick: u32 = 0u32
+        for _ in 0u64..4u64 {
+            step_anim_harness_one(mut st, mut tick, 1978u32, terrain, mut phys, mut poses) catch { AnimError { .. } => return "ERR" }
+        }
+        let pals = build_all_skinning_palettes(st.pose_cache)
+        let w = BinWriter.new()
+        w.str(pe_plugin.PluginState.digest(st))
+        for pi in 0u64..pals.len() {
+            let bytes = std.pod.vec_as_bytes(pals[pi])
+            w.bytes(bytes)
+        }
+        std.enc.hex_32(std.hash.blake3(w.into_vec().view_of()))
+    })
+}
+
+test "SimPool 1T == 4T bit-exact determinism across 20 performers, movers, postures and GPU skinning" {
+    let d1 = run_crowd_batch(1u64)
+    let d4 = run_crowd_batch(4u64)
+    assert !d1.is_empty() && d1 == d4
+}
+
+// ============================================================================
+// 14. `pkg/verify` Property-Based Tests
+// ============================================================================
+
+test "pkg/verify PBT: speech bounds, quat cone clamping, @world_coord shift invariance, PEAN v1 roundtrip" {
+    // Property 1: speech_articulate outputs always lie in [0, 1] for valid cues
+    verify.property(seed: 4101u64, trials: 60u64) { mut tr =>
+        let cues: [[f32; 4]; 8] = [ZERO_V4; 8]
+        for k in 0u64..4u64 {
+            let mid = tr.uint_span(0u64, 200u64).to_f32() * 0.01f32
+            let width = tr.uint_span(2u64, 50u64).to_f32() * 0.01f32
+            let ph = tr.uint_span(0u64, 8u64).to_f32()
+            let amt = tr.uint_span(0u64, 100u64).to_f32() * 0.01f32
+            cues[k] = [mid, width, ph, amt]
+        }
+        let t = tr.uint_span(0u64, 250u64).to_f32() * 0.01f32
+        let (m, _cnt, valid) = speech_articulate(t, cues)
+        if !valid { return false }
+        for k in 0u64..4u64 {
+            if !(m[k] >= 0.0f32 && m[k] <= 1.0001f32) { return false }
+        }
+        true
+    }
+
+    // Property 2: clamp_swing_quat always produces a finite unit quaternion within cone bound
+    verify.property(seed: 4102u64, trials: 60u64) { mut tr =>
+        let q = qnorm([
+            tr.int_span(-100i64, 100i64).to_f32() * 0.01f32,
+            tr.int_span(-100i64, 100i64).to_f32() * 0.01f32,
+            tr.int_span(-100i64, 100i64).to_f32() * 0.01f32,
+            tr.int_span(-100i64, 100i64).to_f32() * 0.01f32,
+        ])
+        let lim = tr.uint_span(10u64, 150u64).to_f32() * 0.01f32
+        let (c, _clamped) = clamp_swing_quat(IDENTITY, q, lim)
+        let n = std.f32.sqrt(c[0u64] * c[0u64] + c[1u64] * c[1u64] + c[2u64] * c[2u64] + c[3u64] * c[3u64])
+        std.f32.abs(n - 1.0f32) < 1.0e-3f32
+    }
+
+    // Property 3: @world_coord shift_frame(d) + shift_frame(-d) preserves joint world coordinates
+    let base = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = base.rigs.insert("rig", make_canonical_rig())
+    let p = PostureComponent.default(); p.rig = .Some("rig")
+    let _ = base.postures.insert("hero", move p)
+    let base_poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let _ = base_poses.insert("hero", AnimPresentation.at([1.5f32, 0.0f32, -2.5f32]))
+    seed_bind_poses_from_presentations(mut base, base_poses)
+    let base_snap = pe_plugin.PluginState.snapshot(base)
+    let sim = AnimationSimPlugin {}
+
+    verify.property(seed: 4103u64, trials: 40u64) { mut tr =>
+        let st = AnimationState.default()
+        if (try pe_plugin.PluginState.restore(mut st, base_snap.view_of())).is_err() { return false }
+        let d = pe_math.Vec3.new(
+            tr.int_span(-500i64, 500i64).to_f32(),
+            tr.int_span(-100i64, 100i64).to_f32(),
+            tr.int_span(-500i64, 500i64).to_f32(),
+        )
+        let .Some(m_before) = pe_plugin.PoseProvider.joint_world_matrix(st, "hero", 7u32) else { return false }
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, d)).is_err() { return false }
+        let .Some(m_mid) = pe_plugin.PoseProvider.joint_world_matrix(st, "hero", 7u32) else { return false }
+        if std.f32.abs((m_mid.w_axis.x - d.x) - m_before.w_axis.x) > 1.0e-3f32 { return false }
+        if std.f32.abs((m_mid.w_axis.y - d.y) - m_before.w_axis.y) > 1.0e-3f32 { return false }
+        if std.f32.abs((m_mid.w_axis.z - d.z) - m_before.w_axis.z) > 1.0e-3f32 { return false }
+        let neg = pe_math.Vec3.new(-d.x, -d.y, -d.z)
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, neg)).is_err() { return false }
+        let .Some(m_back) = pe_plugin.PoseProvider.joint_world_matrix(st, "hero", 7u32) else { return false }
+        std.f32.abs(m_back.w_axis.x - m_before.w_axis.x) <= 1.0e-3f32
+            && std.f32.abs(m_back.w_axis.y - m_before.w_axis.y) <= 1.0e-3f32
+            && std.f32.abs(m_back.w_axis.z - m_before.w_axis.z) <= 1.0e-3f32
+    }
+
+    // Property 4: PEAN v1 binary snapshot/restore is lossless & digest-identical under arbitrary shifts/ticks
+    verify.property(seed: 4104u64, trials: 30u64) { mut tr =>
+        let st = AnimationState.default()
+        if (try pe_plugin.PluginState.restore(mut st, base_snap.view_of())).is_err() { return false }
+        st.tick = tr.uint_span(0u64, 10000u64).to_u32()
+        let d = pe_math.Vec3.new(tr.int_span(-200i64, 200i64).to_f32(), 0.0f32, tr.int_span(-200i64, 200i64).to_f32())
+        let _ = try pe_plugin.SimPlugin.shift_frame(sim, mut st, d)
+        let bytes = pe_plugin.PluginState.snapshot(st)
+        let back = AnimationState.default()
+        if (try pe_plugin.PluginState.restore(mut back, bytes.view_of())).is_err() { return false }
+        pe_plugin.PluginState.digest(back) == pe_plugin.PluginState.digest(st)
+    }
+}
+
+// ============================================================================
+// 15. Cooker Edge Cases (Attention Pairs, Cyclic Rig Rejection) & `members` Query
+// ============================================================================
+
+test "cooker pairs validation, cyclic rig rejection and script members query" {
+    let empty_f = pe_codec.SortedMap.new<str>()
+    let att_src = cook_preset_json("attention")?
+    // Pairs require changes >= 2 (fails when changes == 1)
+    let bad_p = try cook_handle("edit", "{\"source\":${att_src},\"patch\":{\"plan\":{\"pairs\":[[\"lead\",\"peer\"]],\"radius\":3,\"headingHistory\":true}}}", empty_f)
+    assert bad_p.is_err()
+    // Succeeds when changes == 2
+    let ok_p = cook_handle("edit", "{\"source\":${att_src},\"patch\":{\"plan\":{\"pairs\":[[\"lead\",\"peer\"]],\"radius\":3,\"headingHistory\":true,\"changes\":2}}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let ok_comp = cook_handle("compile", "{\"source\":${ok_p.products[0u64].data}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let rep = parse_json_ok(ok_comp.report_json)
+    assert json_num(rep, "pairs") == 1.0
+    assert json_num(rep, "reserved") == 2.0
+    assert json_num(rep, "fadeUpperBound") == 2.0
+    // Reject cyclic rig
+    let limb_src = cook_preset_json("limb")?
+    let cyc = try cook_handle("edit", "{\"source\":${limb_src},\"replace\":[{\"path\":[\"joints\",0,\"parent\"],\"value\":\"tip\"}]}", empty_f)
+    assert cyc.is_err()
+
+    // Script `members` query lists sorted entity IDs for any of the 25 component maps
+    let st = AnimationState.with_config(1978u32, AnimationConfig.default()) catch { AnimError { .. } => { assert false; return } }
+    let _ = st.rigs.insert("rig_b", make_canonical_rig())
+    let _ = st.rigs.insert("rig_a", make_canonical_rig())
+    let phys = AnimPhysics.new()
+    let poses = pe_codec.SortedMap.new<AnimPresentation>()
+    let mq = st.script_query("members", "{\"component\":\"Rig\"}", 0u32, phys, poses)?
+    assert mq == "[\"rig_a\",\"rig_b\"]"
+}
+

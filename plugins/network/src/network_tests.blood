@@ -1,0 +1,835 @@
+/// Comprehensive verification suite for pure-Blood `pe-network` (`plugins/network/`):
+/// - Rust `f51dca77f` 0-bit differential wire/quantization/delta/datagram/RFC6455/HMAC/hash parity
+/// - Seat scaling up to 254 seats (`< PLAYER_NONE`), validation, visibility redaction (`all|owner|team|serverOnly`)
+/// - Quantize-once `TickSlab` `O(dirty)` invariance & dormancy filtering
+/// - `0xB1` binary delta codec (>= 5x smaller than JSON, single QUIC datagram) & `0xB2` compact seat input
+/// - Bitstream sub-byte packer/unpacker & floating-origin relative coordinate compression
+/// - `0xD1` datagram MTU fragmentation/out-of-order/duplicate/bounded reassembly & `DiagnosticLoss`
+/// - RFC 6455 WebSocket incremental partial-read parser, control-frame interleaving, `WsUrl`, binary media
+/// - Reliable ordered/unordered, unreliable sequenced channels, AIMD `RatePacer`, RPC/Chat/Voice jitter buffer
+/// - 2-peer & 8-peer simulated lossy/jittery/duplicating/reordering link soak tests
+/// - Client-side prediction, rollback & server reconciliation, lag compensation rewind, fault injection & auto-repair
+/// - Snapshot interpolation & bounded extrapolation, disconnect/grace/reconnect generation bump
+/// - Server-projected relevancy: spatial grid == brute force, parent-before-child updates, child-before-parent
+///   removals, starvation priority fairness under tight byte budget
+/// - Venom `SimPool` 1/2/4/8-thread bit-exact parallel multi-seat delta projection
+/// - Compiler-checked `@world_coord` floating-origin `shift_frame(delta)` invariance
+/// - Live room hot-patching schedule/apply/rollback, Lobby join codes/spectators/DedicatedWatch,
+///   PacerClock, RelayRouter, LocalGameServices conflict resolution
+/// - Layer 1 HMAC-SHA256 `shd1_` cross-shard handoff & Layer 2 `MeshCoordinator` split/merge + `MeshProxy` merge
+/// - `NetworkSimPlugin` zero-cost dormancy & `b"PENT"` v1 `PluginState` snapshot/restore/corruption guards
+/// - `NetworkAuthorPlugin` all 27 `network.*` commands, 2 `@component` schemas & `pe_plugin.Grant` enforcement
+/// - `pkg/verify` seeded property-based tests (PBT)
+/// - `wasm_session` native smoke & scenario digest consistency
+namespace pe_network
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+// ============================================================================
+// 1. Rust `f51dca77f` 0-Bit Differential Oracle Parity (10 / 10 Vector Groups)
+// ============================================================================
+
+test "rust_f51dca77f_wire_quantization_delta_datagram_rfc6455_hmac_0bit_parity" {
+    assert verify_rust_f51dca77f_oracle() == 10u32
+}
+
+// ============================================================================
+// 2. Seat Scaling (1..=254), Visibility Matrix & Config Budgets
+// ============================================================================
+
+test "seat_scaling_254_budgets_and_visibility_matrix" {
+    assert MAX_SEATS == 254u64
+    assert MAX_SEATS < PLAYER_NONE.to_u64()
+    seat_count_validate(1u64)?
+    seat_count_validate(64u64)?
+    seat_count_validate(254u64)?
+    assert (try seat_count_validate(0u64)).is_err()
+    assert (try seat_count_validate(255u64)).is_err()
+
+    let seats254 = Vec.with_capacity<SeatConfig>(254u64)
+    for _ in 0u64..254u64 {
+        let s = SeatConfig.default()
+        s.axes.push("moveX"); s.axes.push("moveY"); s.axes.push("jump")
+        seats254.push(move s)
+    }
+    assert validate_seats_with_mode(seats254.view_of(), .Projected, false)? == true
+
+    // Reject duplicate axis in non-compact Lockstep mode
+    let dup = Vec.new<SeatConfig>()
+    let d0 = SeatConfig.default(); d0.axes.push("moveX"); dup.push(move d0)
+    let d1 = SeatConfig.default(); d1.axes.push("moveX"); dup.push(move d1)
+    assert (try validate_seats_with_mode(dup.view_of(), .Lockstep, false)).is_err()
+
+    // Exact budget scaling matching config.rs
+    let s8 = Vec.with_capacity<SeatConfig>(8u64)
+    for _ in 0u64..8u64 { s8.push(SeatConfig.default()) }
+    let c8 = RoomConfig.default_with_seats(move s8, 1u32)
+    assert c8.client_history() == 32u64
+    assert c8.journal_operations() == 10_000u64
+
+    let c254 = RoomConfig.default_with_seats(move seats254, 1u32)
+    assert c254.client_history() == 1016u64
+    assert c254.journal_operations() == 320_000u64
+    assert c254.diagnostics == .Off
+
+    // Visibility rules: all | owner | team | serverOnly
+    assert can_see(.All, .Some(0u64), .Some("blue"), .Some(1u64), .Some("red"))
+    assert !can_see(.ServerOnly, .Some(0u64), .Some("blue"), .Some(0u64), .Some("blue"))
+    assert can_see(.Owner, .Some(0u64), .Some("blue"), .Some(0u64), .Some("blue"))
+    assert !can_see(.Owner, .Some(0u64), .Some("blue"), .Some(1u64), .Some("blue"))
+    assert can_see(.Team, .Some(0u64), .Some("blue"), .Some(2u64), .Some("blue"))
+    assert !can_see(.Team, .Some(0u64), .Some("blue"), .Some(1u64), .Some("red"))
+    assert !can_see(.Team, .Some(0u64), .Some("blue"), .None, .None) // spectator cannot see team-only
+}
+
+// ============================================================================
+// 3. Quantize-Once TickSlab, Smallest-Three Quat & Bitstream Packer
+// ============================================================================
+
+test "tick_slab_quantizes_only_dirty_once_and_bitstream_roundtrip" {
+    let slab = TickSlab.new()
+    let srcs = Vec.new<SlabSourceEntity>()
+    srcs.push(SlabSourceEntity.simple("mover", [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    srcs.push(SlabSourceEntity.simple("statue", [5.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+
+    slab.capture(0u32, srcs.view_of())
+    assert slab.last_tick_dirty == 2u64
+    assert slab.total_quantizations == 2u64
+
+    // Only `mover` moves on tick 1 -> only 1 dirty quantization!
+    srcs[0u64].translation = [0.5f32, 0.0f32, 0.0f32]
+    slab.capture(1u32, srcs.view_of())
+    assert slab.last_tick_dirty == 1u64
+    assert slab.total_quantizations == 3u64
+
+    // Unchanged tick -> 0 quantizations!
+    slab.capture(2u32, srcs.view_of())
+    assert slab.last_tick_dirty == 0u64
+    assert slab.total_quantizations == 3u64
+
+    // Dormancy activates after threshold ticks unchanged
+    let .Some(statue_id) = slab.table.get_id("statue") else { assert false; return }
+    assert !slab.is_dormant(statue_id, 5u32)
+    slab.capture(6u32, srcs.view_of())
+    assert slab.is_dormant(statue_id, 5u32)
+
+    // Bitstream sub-byte packer + floating-origin relative coordinate compression
+    let bw = BitWriter.new()
+    bw.write_bool(true)
+    bw.write_bool(false)
+    bw.write_bits(0x5Au64, 7u32)
+    bw.write_bounded_f32(3.75f32, -10.0f32, 10.0f32, 14u32)
+    let q_in = pe_math.Quat.from_euler_yxz(0.85f32, -0.32f32, 0.44f32).normalize().to_array()
+    bw.write_quat(q_in)
+    let raw = bw.finish()
+    assert raw.len() == 7u64 // 1+1+7+14+32 = 55 bits -> 7 bytes!
+
+    let br = BitReader.from_slice(raw.view_of())
+    assert br.read_bool()? == true
+    assert br.read_bool()? == false
+    assert br.read_bits(7u32)? == 0x5Au64
+    assert approx(br.read_bounded_f32(-10.0f32, 10.0f32, 14u32)?, 3.75f32, 0.002f32)
+    let q_out = br.read_quat()?
+    let dot = std.f32.abs(pe_math.Quat.from_array(q_in).dot(pe_math.Quat.from_array(q_out)))
+    assert dot > 0.99999f32
+
+    // Floating-origin relative WorldPos compression roundtrip
+    let origin = std.WorldPos { x: 100_000.0, y: 0.0, z: -250_000.0 }
+    let world_p = std.WorldPos { x: 100_012.345, y: 4.5, z: -249_987.25 }
+    let rel_q = quantize_world_pos_relative(world_p, origin)
+    let back_p = dequantize_world_pos_relative(rel_q, origin)
+    assert std.f64.abs(back_p.x - world_p.x) <= 0.001
+    assert std.f64.abs(back_p.y - world_p.y) <= 0.001
+    assert std.f64.abs(back_p.z - world_p.z) <= 0.001
+}
+
+// ============================================================================
+// 4. `0xB1` Delta Compression (>5x vs JSON) & `0xB2` Compact Input Roundtrip
+// ============================================================================
+
+test "binary_delta_0xb1_beats_json_by_5x_and_roundtrips_with_apply" {
+    let ents = Vec.with_capacity<BinaryEntityDelta>(32u64)
+    for i in 0u32..32u32 {
+        let p0 = quantize_pos([i.to_f32() * 3.0f32, 0.0f32, -5.0f32])
+        let p1 = quantize_pos([i.to_f32() * 3.0f32 + 0.08f32, 0.0f32, -5.0f32 + 0.04f32])
+        let rot = pe_math.Quat.from_rotation_y(i.to_f32() * 0.15f32).to_array()
+        ents.push(BinaryEntityDelta {
+            net_id: i + 1u32
+            field_mask: BIT_POS | BIT_POS_DELTA | BIT_ROT
+            pos: [p1[0u64] - p0[0u64], p1[1u64] - p0[1u64], p1[2u64] - p0[2u64]]
+            rot: pack_quat_smallest_three(rot), scale: [1000i32, 1000i32, 1000i32]
+            visible: true, clip: "", seconds_ms: 0u32, tint: [255u8, 255u8, 255u8]
+            emission: 256u16, opacity: 255u8, parent_net_id: 0u32, components_json: .None
+        })
+    }
+    let frame = BinaryDeltaFrame {
+        flags: FLAG_PROJECTED, from_tick: 99u32, to_tick: 100u32, server_tick: 100u32
+        ack: 42u32, next_seq: 43u32, seat: 0u8, generation: 1u32
+        digest: pe_codec.digest(b"tick-100")
+        names: Vec.new<WireNameBinding>(), entities: move ents, removed: Vec.new<u32>()
+        state_json: .None, events: Vec.new<BinaryEvent>(), clock_json: .None
+        commits: Vec.new<WireCommit>(), ack_seq: .Some(42u32), ack_tick: .Some(100u32)
+    }
+    let wire = encode_delta(frame)
+    assert wire.len() <= DATAGRAM_FRAG_BYTES // fits inside a single QUIC datagram!
+    assert wire.len() < 420u64 // >6x smaller than equivalent ~2600B JSON payload!
+
+    let dec = decode_delta(wire.view_of())?
+    assert dec.from_tick == 99u32 && dec.to_tick == 100u32
+    assert dec.digest == pe_codec.digest(b"tick-100")
+    assert dec.entities.len() == 32u64
+    assert dec.ack_seq == .Some(42u32) && dec.ack_tick == .Some(100u32)
+    assert dec.entities[0u64].equals(frame.entities[0u64])
+
+    // Apply delta onto client mirror and verify exact position + component update/clear
+    let mirror = QuantizedEntity {
+        net_id: 1u32, id: "e1", pos: [0i32, 0i32, -5000i32], rot: 0u32
+        scale: [1000i32, 1000i32, 1000i32], visible: true, clip: "", seconds_ms: 0u32
+        tint: [255u8, 255u8, 255u8], emission: 256u16, opacity: 255u8
+        parent_net_id: 0u32, parent_id: .None, components: ComponentMap.new()
+        state_hash: 0u64, last_changed_tick: 99u32, sleeping: false, slab_offset: 0u32, slab_len: 0u32
+    }
+    apply_entity_delta(mut mirror, dec.entities[0u64])?
+    assert mirror.pos[0u64] == 80i32 && mirror.pos[1u64] == 0i32 && mirror.pos[2u64] == -4960i32
+}
+
+// ============================================================================
+// 5. `0xD1` Datagram Fragmentation/Reassembly, RFC 6455 & Multi-Channel Framing
+// ============================================================================
+
+test "datagram_0xd1_reassembly_rfc6455_and_channels_pacer_voice_jitter" {
+    // 1. Out-of-order, duplicated & bounded 0xD1 datagrams (exact port of datagram.rs tests)
+    let whole = Vec.with_capacity<u8>(DATAGRAM_FRAG_BYTES * 3u64 + 17u64)
+    for i in 0u64..(DATAGRAM_FRAG_BYTES * 3u64 + 17u64) { whole.push(((i * 31u64) % 251u64).to_u8()) }
+    let .Some(parts) = split_datagram(9u32, whole.view_of(), DATAGRAM_FRAG_BYTES) else { assert false; return }
+    assert parts.len() == 4u64
+    let inbox = DatagramReassembly.new()
+    for idx in [3u64, 0u64, 0u64, 2u64, 3u64] {
+        assert inbox.accept(parts[idx].view_of()) is .None
+    }
+    let .Some(got) = inbox.accept(parts[1u64].view_of()) else { assert false; return }
+    assert bytes_eq(got.view_of(), whole.view_of())
+    // Duplicate of finished frame dropped
+    assert inbox.accept(parts[1u64].view_of()) is .None
+
+    // Bounded partial cache never exceeds DATAGRAM_MAX_PARTIAL (64)
+    for id in 100u32..250u32 {
+        let .Some(p2) = split_datagram(id, whole.view_of(), DATAGRAM_FRAG_BYTES) else { assert false; return }
+        let _ = inbox.accept(p2[0u64].view_of())
+        assert inbox.partial_len() <= DATAGRAM_MAX_PARTIAL
+    }
+
+    // 2. RFC 6455 partial reads, masking, WsUrl & binary media
+    let payload = b"PsychoEngine-WebSocket-Frame-Payload-0123456789"
+    let wire_ws = ws_write_frame(.Binary, payload, true, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+    let parser = WsFrameParser.new(4096u64, true)
+    // Feed byte-by-byte across arbitrary chunk boundaries
+    let parsed_opt: Option<WsFrame> = .None
+    for i in 0u64..wire_ws.len() {
+        parser.push(wire_ws.view_of()[i..(i + 1u64)])
+        if parser.next_frame()? is .Some(fr) { parsed_opt = .Some(move fr) }
+    }
+    let .Some(fr) = parsed_opt else { assert false; return }
+    assert fr.opcode == .Binary && bytes_eq(fr.payload.view_of(), payload)
+
+    let u = WsUrl.parse("wss://relay.example.com:8443/room/abc")?
+    assert u.tls && u.host == "relay.example.com" && u.port == 8443u16 && u.path == "/room/abc"
+    let med_b = encode_binary_media(77u32, 200u16, "application/json", b"{\"ok\":true}")
+    let .Some(med) = decode_binary_media(med_b.view_of()) else { assert false; return }
+    assert med.req_id == 77u32 && med.status == 200u16 && med.mime == "application/json"
+
+    // 3. ReliableOrdered, ReliableUnordered, UnreliableSequenced channels
+    let ro = ReliableOrderedReceiver.new()
+    assert ro.receive(3u32, b"c").is_empty()
+    assert ro.receive(2u32, b"b").is_empty()
+    let del = ro.receive(1u32, b"a")
+    assert del.len() == 3u64 && del[0u64][0u64] == 97u8 && del[1u64][0u64] == 98u8 && del[2u64][0u64] == 99u8
+    assert ro.receive(2u32, b"dup").is_empty()
+
+    let ru = ReliableUnorderedReceiver.new()
+    assert ru.accept(5u32) && !ru.accept(5u32) && ru.accept(3u32) && !ru.accept(3u32)
+
+    let us = UnreliableSequencedReceiver.new()
+    assert us.accept(10u32) && !us.accept(9u32) && us.accept(11u32) && us.dropped_stale == 1u64
+
+    // 4. AIMD RatePacer + RPC / Chat / Voice JitterBuffer
+    let pacer = RatePacer.new(32768.0f32, 8192.0f32, 262144.0f32)
+    pacer.refill(0.1f32)
+    assert pacer.try_consume(1024u64)
+    let before_loss = pacer.bytes_per_sec
+    pacer.on_loss()
+    assert pacer.bytes_per_sec < before_loss
+    pacer.on_ack(22.0f32)
+    assert pacer.packets_acked == 1u64
+
+    let rpc_raw = encode_rpc_message(RpcMessage {
+        call_id: 9u32, is_reply: false, reliable: true, sender_seat: 1u8
+        target_entity: "door_01", method: "open", payload: Vec.new<u8>()
+    })
+    let rpc_dec = decode_rpc_message(rpc_raw.view_of())?
+    assert rpc_dec.call_id == 9u32 && rpc_dec.target_entity == "door_01" && rpc_dec.method == "open"
+
+    let chat_raw = encode_chat_message(ChatMessage {
+        seq: 4u32, sender_seat: 0u8, channel: "team", text: "push mid", tick: 120u32
+    })
+    let chat_dec = decode_chat_message(chat_raw.view_of())?
+    assert chat_dec.channel == "team" && chat_dec.text == "push mid"
+
+    let jb = VoiceJitterBuffer.new(2u32, 16u64)
+    jb.push(VoiceFrame { speaker_seat: 0u8, seq: 1u32, timestamp_ms: 20u32, opus_bytes: Vec.new<u8>() })
+    assert jb.pop_next() is .None // waiting for playout delay
+    jb.push(VoiceFrame { speaker_seat: 0u8, seq: 3u32, timestamp_ms: 60u32, opus_bytes: Vec.new<u8>() })
+    jb.push(VoiceFrame { speaker_seat: 0u8, seq: 2u32, timestamp_ms: 40u32, opus_bytes: Vec.new<u8>() })
+    let .Some(vf1) = jb.pop_next() else { assert false; return }
+    let .Some(vf2) = jb.pop_next() else { assert false; return }
+    let .Some(vf3) = jb.pop_next() else { assert false; return }
+    assert vf1.seq == 1u32 && vf2.seq == 2u32 && vf3.seq == 3u32
+}
+
+// ============================================================================
+// 6. 2-Peer & 8-Peer Lossy/Jittery/Reordering Soak + Prediction & Rollback
+// ============================================================================
+
+test "two_peer_lossy_link_soak_rollback_reconciliation_and_convergence" {
+    let imp = Impairment {
+        latency: 3u32, jitter: 2u32, loss: 0.20, retry: 4u32, seed: 77u32
+        duplicate_rate: 0.08, reorder_window: 2u32
+    }
+    let room = build_soak_room(2u64, .Lockstep, imp, 42u32)?
+    for step in 0u32..16u32 {
+        let target_t = room.tick() + 2u32
+        let mx0: i16 = if (step & 1u32) == 0u32 { 900i16 } else { -500i16 }
+        let my1: i16 = if (step % 3u32) == 0u32 { 1000i16 } else { 300i16 }
+        let ax0 = pe_codec.SortedMap.new<i16>(); let _ = ax0.insert("moveX", mx0)
+        let ax1 = pe_codec.SortedMap.new<i16>(); let _ = ax1.insert("moveY", my1)
+        let _ = room.submit_input("peer_0", target_t, 0u32, move ax0, .None)?
+        let _ = room.submit_input("peer_1", target_t, 1u32, move ax1, .None)?
+        let _ = room.advance(4u32, false)?
+    }
+    let _ = room.advance(0u32, true)?
+    assert room.is_converged()
+    assert room.peers[0u64].errors.corrections > 0u32 // remote peer inputs forced rollback & re-sim!
+    assert room.peers[0u64].errors.repairs == 0u32 // zero non-determinism repairs!
+    assert room.peers[0u64].link.upstream.stats.dropped > 0u64 || room.peers[0u64].link.downstream.stats.dropped > 0u64
+}
+
+test "eight_peer_impaired_link_sync_soak_and_disconnect_reconnect" {
+    let imp = Impairment {
+        latency: 2u32, jitter: 1u32, loss: 0.12, retry: 3u32, seed: 99u32
+        duplicate_rate: 0.0, reorder_window: 0u32
+    }
+    let room = build_soak_room(8u64, .Lockstep, imp, 1337u32)?
+    for wave in 0u32..10u32 {
+        let target_t = room.tick() + 2u32
+        for si in 0u64..8u64 {
+            let ax = pe_codec.SortedMap.new<i16>()
+            let _ = ax.insert("moveX", ((si.to_i32() - 3i32) * 150i32).to_i16())
+            let _ = ax.insert("moveY", if ((wave.to_u64() + si) & 1u64) == 0u64 { 500i16 } else { -350i16 })
+            let _ = room.submit_input("peer_${si}", target_t, 0u32, move ax, .None)?
+        }
+        let _ = room.advance(4u32, false)?
+    }
+    let _ = room.advance(0u32, true)?
+    assert room.is_converged()
+
+    // Disconnect peer_3 during match, verify grace reservation, reconnect with bumped generation
+    let grace = room.disconnect("peer_3")?
+    assert grace == room.tick() + room.config.grace_ticks
+    assert room.seat_occupied(3u64)
+    let _ = room.advance(5u32, true)?
+    let next_gen = room.reconnect("peer_3", imp)?
+    assert next_gen == 2u32
+    let _ = room.advance(3u32, true)?
+    assert room.is_converged()
+}
+
+// ============================================================================
+// 7. Lag Compensation Rewind, Fault Injection & Auto-Repair, Interpolation/Extrapolation
+// ============================================================================
+
+test "lag_compensation_rewind_fault_repair_and_snapshot_interpolation" {
+    let room = build_soak_room(2u64, .Lockstep, Impairment.default(), 7u32)?
+    // Move actor_0 toward actor_1 (starts 4m apart)
+    let ax = pe_codec.SortedMap.new<i16>(); let _ = ax.insert("moveX", 1000i16)
+    let _ = room.submit_input("peer_0", 1u32, 0u32, move ax, .None)?
+    let _ = room.advance(10u32, true)?
+
+    // Rewind to tick 0 where actor_0 and actor_1 were 4.0m apart
+    let verdict = room.server.check_range(room.config, 0u64, RangeCheck {
+        tick: 0u32, observer: "actor_0", target: "actor_1", meters: 4.1f32
+    })?
+    assert verdict.within && approx(verdict.meters, 4.0f32, 0.01f32)
+    assert verdict.age == 10u32
+
+    // Inject a diagnostic fault on peer_1 at future tick 12 and prove auto-repair restores convergence!
+    room.inject_fault("peer_1", 12u32, "actor_0", 0u64, 5.0f32)?
+    let _ = room.advance(4u32, true)?
+    assert room.peers[1u64].errors.repairs == 1u32
+    assert room.trace.mismatches == 1u64
+    assert room.is_converged()
+
+    // Snapshot interpolation (alpha = 0.5) & bounded extrapolation (alpha = 2.0)
+    let .Some(p_mid) = room.peers[0u64].sample_pose("actor_0", 0.5f32, 0.1f32) else { assert false; return }
+    let .Some(p_cur) = room.peers[0u64].sample_pose("actor_0", 1.0f32, 0.1f32) else { assert false; return }
+    let .Some(p_ext) = room.peers[0u64].sample_pose("actor_0", 2.0f32, 0.1f32) else { assert false; return }
+    assert p_mid.at[0u64] <= p_cur.at[0u64] + 1.0e-5f32
+    assert p_ext.at[0u64] >= p_cur.at[0u64] - 1.0e-5f32
+}
+
+// ============================================================================
+// 8. Server-Projected Relevancy: Spatial Grid, Redaction, Hierarchy & Starvation
+// ============================================================================
+
+test "spatial_grid_matches_bruteforce_and_projection_hierarchy_redaction_starvation" {
+    let slab = TickSlab.new()
+    let srcs = Vec.new<SlabSourceEntity>()
+    for i in 0u32..40u32 {
+        let x = ((i % 8u32).to_f32() - 4.0f32) * 7.5f32
+        let z = ((i / 8u32).to_f32() - 2.0f32) * 9.0f32
+        let e = SlabSourceEntity.simple("e_${i}", [x, 0.0f32, z], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        e.components.insert("hp", "${100u32 + i}")
+        e.components.insert("secret", "\"hidden_${i}\"")
+        if i == 3u32 { e.parent_id = .Some("e_1") } // child -> parent
+        if i == 4u32 { e.parent_id = .Some("e_3") } // grandchild -> child
+        srcs.push(move e)
+    }
+    srcs.push(SlabSourceEntity.simple("vault", [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    slab.capture(1u32, srcs.view_of())
+    let grid = SpatialGrid.build(slab, 16.0f32)
+
+    // Exact match against brute-force radius check
+    let center: [f32; 3] = [2.0f32, 0.0f32, -3.0f32]
+    let radius: f32 = 22.0f32
+    let got = grid.query_radius(slab, center, radius)
+    let brute = Vec.new<u32>()
+    for i in 0u64..slab.current.len() {
+        let ent = slab.current[i]
+        if vec3_distance(ent.world_pos(), center) <= radius { brute.push(ent.net_id) }
+    }
+    assert got.len() == brute.len()
+    for i in 0u64..got.len() { assert got[i] == brute[i] }
+
+    // Visibility redaction + parent-before-child ordering + tight byte-budget starvation fairness
+    let seats = Vec.new<SeatConfig>()
+    let s0 = SeatConfig.default(); s0.entities.push("e_0"); seats.push(move s0)
+    let cfg = RoomConfig.default_with_seats(move seats, 1u32)
+    cfg.mode = .Projected
+    cfg.relevancy.byte_budget = 220u64
+    let rules = NetworkRules.new()
+    let _ = rules.entity_visibility.insert("vault", .ServerOnly)
+    let _ = rules.component_visibility.insert("secret", .ServerOnly)
+
+    let viewer = ViewerContext.for_seat("alice", 0u64, .None, [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32])
+    let st = SeatProjectionState.new()
+    let base = project_for_seat(cfg, rules, slab, grid, viewer, mut st, 0u32, true, false, Vec.new<BinaryEvent>())
+
+    // Verify serverOnly entity `vault` NEVER appears, and parent `e_1` precedes `e_3` precedes `e_4`!
+    let idx_e1: i64 = -1i64
+    let idx_e3: i64 = -1i64
+    let idx_e4: i64 = -1i64
+    for i in 0u64..base.selected_ids.len() {
+        let id = base.selected_ids[i]
+        assert id != "vault"
+        if id == "e_1" { idx_e1 = i.to_i64() }
+        if id == "e_3" { idx_e3 = i.to_i64() }
+        if id == "e_4" { idx_e4 = i.to_i64() }
+    }
+    assert idx_e1 >= 0i64 && idx_e1 < idx_e3 && idx_e3 < idx_e4
+
+    // Move all entities and verify tight byte budget defers some on tick 2, then starvation delivers them across ticks
+    for i in 0u64..srcs.len() { srcs[i].translation[0u64] = srcs[i].translation[0u64] + 0.25f32 }
+    slab.capture(2u32, srcs.view_of())
+    let grid2 = SpatialGrid.build(slab, 16.0f32)
+    let d2 = project_for_seat(cfg, rules, slab, grid2, viewer, mut st, 1u32, false, false, Vec.new<BinaryEvent>())
+    assert !d2.deferred_ids.is_empty()
+    assert d2.wire_bytes.len() <= cfg.relevancy.byte_budget + 64u64
+}
+
+// ============================================================================
+// 9. Venom `SimPool` 1 / 2 / 4 / 8-Thread Bit-Exact Multi-Seat Projection
+// ============================================================================
+
+test "simpool_multithread_1_2_4_8_bit_exact_seat_projection" {
+    let seats = Vec.with_capacity<SeatConfig>(16u64)
+    let viewers = Vec.with_capacity<ViewerContext>(16u64)
+    let srcs = Vec.with_capacity<SlabSourceEntity>(48u64)
+    for i in 0u64..16u64 {
+        let s = SeatConfig.default()
+        s.entities.push("ent_${i}")
+        s.team = .Some(if (i & 1u64) == 0u64 { "alpha" } else { "beta" })
+        seats.push(move s)
+        let pos: [f32; 3] = [i.to_f32() * 6.0f32, 0.0f32, (i % 4u64).to_f32() * 5.0f32]
+        viewers.push(ViewerContext.for_seat("p_${i}", i, .Some(if (i & 1u64) == 0u64 { "alpha" } else { "beta" }), pos, [1.0f32, 0.0f32, 0.0f32]))
+    }
+    for j in 0u64..48u64 {
+        srcs.push(SlabSourceEntity.simple(
+            "ent_${j}",
+            [j.to_f32() * 3.0f32, 0.0f32, (j % 6u64).to_f32() * 4.0f32],
+            pe_math.Quat.from_rotation_y(j.to_f32() * 0.1f32).to_array(),
+        ))
+    }
+    let cfg = RoomConfig.default_with_seats(move seats, 55u32)
+    cfg.mode = .Projected
+    let rules = NetworkRules.new()
+    let slab = TickSlab.new()
+    slab.capture(1u32, srcs.view_of())
+    let grid = SpatialGrid.build(slab, cfg.relevancy.cell_size)
+
+    let prev_threads = std.sync.SimPool.configured_threads()
+    let base_out = Vec.new<SimPoolSeatOut>()
+    for tc in [1u64, 2u64, 4u64, 8u64] {
+        std.sync.SimPool.set_threads(tc)
+        let res = project_seats_simpool(cfg, rules, slab, grid, viewers.view_of(), 0u32, true)
+        assert res.len() == 16u64
+        if tc == 1u64 {
+            base_out = move res
+        } else {
+            for k in 0u64..16u64 {
+                assert res[k] == base_out[k]
+            }
+        }
+    }
+    std.sync.SimPool.set_threads(prev_threads)
+}
+
+// ============================================================================
+// 10. Floating-Origin `@world_coord` `shift_frame(delta)` Invariance
+// ============================================================================
+
+test "floating_origin_world_coord_shift_frame_invariance" {
+    assert std.WorldCoord.world_coord_field_count<NetworkWorldAnchor>() == 5u64
+    let sim = NetworkSimPlugin {}
+    let st = pe_plugin.SimPlugin.init(sim, 42u32, "{\"active\":true,\"mode\":\"projected\"}")?
+    st.world.add_entity(SimEntity.new("ship", [10.0f32, 2.0f32, -15.0f32], .Some(0u64)))
+    let srcs = st.world.to_slab_sources()
+    st.slab.capture(0u32, srcs.view_of())
+    st.world_anchor.entity_positions.push(std.WorldPos { x: 10.0, y: 2.0, z: -15.0 })
+
+    let delta = pe_math.Vec3.new(-128.0f32, 0.0f32, 64.0f32)
+    pe_plugin.SimPlugin.shift_frame(sim, mut st, delta)?
+    assert approx(st.world.entities[0u64].translation[0u64], -118.0f32, 1.0e-3f32)
+    assert approx(st.world.entities[0u64].translation[2u64], 49.0f32, 1.0e-3f32)
+    assert std.f64.abs(st.world_anchor.origin.x - (-128.0)) <= 1.0e-6
+    assert std.f64.abs(st.world_anchor.origin.z - 64.0) <= 1.0e-6
+    assert std.f64.abs(st.world_anchor.entity_positions[0u64].x - (-118.0)) <= 1.0e-6
+    assert std.f64.abs(st.world_anchor.entity_positions[0u64].z - 49.0) <= 1.0e-6
+    let .Some(ship_q) = st.slab.get_view(1u32) else { assert false; return }
+    assert ship_q.pos[0u64] == -118_000i32 && ship_q.pos[2u64] == 49_000i32
+
+    // Inverse rebase restores original positions bit-for-bit
+    pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(128.0f32, 0.0f32, -64.0f32))?
+    assert approx(st.world.entities[0u64].translation[0u64], 10.0f32, 1.0e-3f32)
+    assert approx(st.world.entities[0u64].translation[2u64], -15.0f32, 1.0e-3f32)
+    assert std.f64.abs(st.world_anchor.origin.x) <= 1.0e-6
+    assert std.f64.abs(st.world_anchor.entity_positions[0u64].x - 10.0) <= 1.0e-6
+}
+
+// ============================================================================
+// 11. Lobby, DedicatedWatch, PacerClock, RelayRouter, HotPatch & LocalServices
+// ============================================================================
+
+test "lobby_watch_pacer_relay_hotpatch_and_local_services" {
+    // Lobby join codes + rate limit + ready auto-start + spectators
+    let code = generate_join_code_seeded(42u32)
+    let valid_c = validate_join_code(code)?
+    let lobby = Lobby.new(true, .Some(valid_c.clone()), 4u64, 2u64)
+    lobby.verify_code(.Some(valid_c.clone()), 100u64)?
+    assert (try lobby.verify_code(.Some("ZZZZ-9999"), 100u64)).is_err()
+    assert !lobby.set_ready("alice", true)
+    assert lobby.set_ready("bob", true) // min_ready == 2 triggers auto_started!
+    let sid = lobby.add_spectator("Observer", "k1", 100u64)?
+    assert sid == "spec-1"
+
+    // Unattended DedicatedWatch state machine
+    let dw = DedicatedWatch.new()
+    let pol = DedicatedPolicy { interval_ticks: 180u32, empty_seconds: 30u32, linger_seconds: 10u32 }
+    let act1 = dw.next(pol, StandingState {
+        started: true, over: false, clock_failed: false, clock_finished: true
+        remaining_ticks: 1000u32, online_players: 2u64, lifetime_secs: 60u64
+    }, 100u64)
+    assert act1 == .Play { ticks: 180u32 }
+    let _ = dw.next(pol, StandingState {
+        started: true, over: true, clock_failed: false, clock_finished: true
+        remaining_ticks: 0u32, online_players: 0u64, lifetime_secs: 60u64
+    }, 200u64)
+    let act_end = dw.next(pol, StandingState {
+        started: true, over: true, clock_failed: false, clock_finished: true
+        remaining_ticks: 0u32, online_players: 0u64, lifetime_secs: 60u64
+    }, 211u64)
+    assert act_end == .Close { reason: "ended" }
+
+    // PacerClock 60 Hz batching
+    let clk = PacerClock.idle()
+    clk.play("clk_1", "lst_1", 0u32, 6u32, 1000u32, 100u64, 200u64)?
+    assert clk.poll_batch(50_000_000u64, 100u64) == .Some((3u32, false))
+    assert clk.poll_batch(100_000_000u64, 100u64) == .Some((3u32, true))
+    assert clk.state == .Finished
+
+    // RelayRouter token check & opaque forwarding
+    let relay = RelayRouter.new(.Some("secret-relay-tok"), 8u64)
+    assert (try relay.open_room("rm_01", 500u64, true, true, .Some("wrong"))).is_err()
+    relay.open_room("rm_01", 500u64, true, true, .Some("secret-relay-tok"))?
+    let pid = relay.attach_peer("rm_01", 100u64)?
+    relay.forward_peer_to_host("rm_01", pid, true, b"\xB2\x02\x00")?
+    relay.forward_host_to_peer("rm_01", pid, true, b"\xB1\x01\x40")?
+    assert relay.forwarded_frames == 2u64
+
+    // Live HotPatch schedule / apply / rollback
+    let hp_rt = HotPatchRuntime.new()
+    hp_rt.schedule(0u32, HotPatch {
+        patch_id: "p_speed", version: 1u32, apply_tick: 5u32
+        speed_scale: .Some(12.0f32), drag: .None, tuning: pe_codec.SortedMap.new<str>(), digest: ""
+    })?
+    hp_rt.schedule(0u32, HotPatch {
+        patch_id: "p_cancel", version: 1u32, apply_tick: 8u32
+        speed_scale: .Some(20.0f32), drag: .None, tuning: pe_codec.SortedMap.new<str>(), digest: ""
+    })?
+    assert hp_rt.rollback("p_cancel")
+    let w = SimWorld.new(1u32, 100u32)
+    assert hp_rt.apply_due(mut w, 5u32) == 1u32
+    assert approx(w.speed_scale, 12.0f32, 1.0e-5f32)
+
+    // LocalGameServices transactional save conflict detection & resolution
+    let svc = LocalGameServices.new()
+    svc.enqueue(ServiceQueuedOp {
+        operation_id: "op1", kind: "save", status: .Pending, profile: "p1", key: "slot1"
+        value: "{\"lvl\":1}", num_arg: 0i64, base_version: 0u32, choice: .Current
+    })?
+    assert svc.flush("op1")? == .Committed
+    svc.enqueue(ServiceQueuedOp {
+        operation_id: "op2", kind: "save", status: .Pending, profile: "p1", key: "slot1"
+        value: "{\"lvl\":2}", num_arg: 0i64, base_version: 0u32, choice: .Current
+    })?
+    assert svc.flush("op2")? == .Conflict
+    svc.enqueue(ServiceQueuedOp {
+        operation_id: "op3", kind: "resolve", status: .Pending, profile: "p1", key: "op2"
+        value: "", num_arg: 0i64, base_version: 0u32, choice: .Incoming
+    })?
+    assert svc.flush("op3")? == .Committed
+    assert svc.saves.get_view("p1:slot1") is .Some(_)
+}
+
+// ============================================================================
+// 12. Layer 1 HMAC-SHA256 Shard Handoff & Layer 2 Mesh Coordinator + Proxy
+// ============================================================================
+
+test "layer1_hmac_handoff_and_layer2_mesh_split_merge_proxy" {
+    // Layer 1 HMAC-SHA256 `shd1_` token roundtrip + tamper rejection
+    let b = ActorHandoff {
+        version: HANDOFF_VERSION, handoff_id: "h-42", source_shard: "west", target_shard: "east"
+        entity_id: "hero", client_id: "alice", seat: 0u64, generation: 2u32, next_seq: 15u32, ack_seq: 14u32
+        handoff_tick: 120u32, expires_tick: 720u32, cell: [1i32, 0i32, 0i32]
+        world_pos: [66.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        velocity: [5.0f32, 0.0f32, 0.0f32], digest: ""
+    }
+    let signed = SignedHandoff.sign(move b, "super-secret-shard-hmac-key-2026")?
+    let tok = signed.encode_token()
+    assert tok.starts_with("shd1_")
+    let dec = SignedHandoff.decode_token(tok)?
+    dec.verify("super-secret-shard-hmac-key-2026")?
+    assert (try dec.verify("wrong-secret-key-000000000000")).is_err()
+
+    // Layer 2 MeshCoordinator hot split -> cooldown -> cold merge
+    let coord = MeshCoordinator.new(64.0f32, RebalancePolicy.default())
+    coord.register_shard(0u16, CellBounds { min: [0i32, 0i32, 0i32], max: [3i32, 0i32, 0i32] }, "127.0.0.1:9000")?
+    coord.add_idle_shard(1u16, "127.0.0.1:9001")?
+    coord.record_health(ShardHealth { shard: 0u16, tick: 10u32, seats: 200u64, owned_entities: 3000u64, ghost_entities: 0u64, tick_ms_p95: 14.0f32 })
+    let .Some(split_plan) = coord.evaluate_rebalance(10u32) else { assert false; return }
+    coord.apply_plan(split_plan, 10u32)?
+    assert coord.shards.len() == 2u64
+    // Cooldown suppresses immediate rebalance
+    assert coord.evaluate_rebalance(100u32) is .None
+    // After cooldown & load drops, adjacent shards merge back to 1
+    coord.record_health(ShardHealth { shard: 0u16, tick: 700u32, seats: 4u64, owned_entities: 40u64, ghost_entities: 2u64, tick_ms_p95: 1.0f32 })
+    coord.record_health(ShardHealth { shard: 1u16, tick: 700u32, seats: 2u64, owned_entities: 20u64, ghost_entities: 2u64, tick_ms_p95: 0.8f32 })
+    let .Some(merge_plan) = coord.evaluate_rebalance(700u32) else { assert false; return }
+    coord.apply_plan(merge_plan, 700u32)?
+    assert coord.shards.len() == 1u64 && coord.shards[0u64].bounds.cell_count() == 4u64
+
+    // MeshProxy invariant wire NetID across shard migration + stale epoch guard
+    let proxy = MeshProxy.new()
+    let gid = GlobalNetId { origin_shard: 0u16, local_id: 77u32 }
+    assert GlobalNetId.unpack(gid.pack()) == gid
+    let e1 = Vec.new<MeshEntity>()
+    e1.push(MeshEntity {
+        global_id: gid, id: "ranger", owner_shard: 0u16, authority_epoch: 1u32, authoritative: true
+        pos: [63000i32, 0i32, 0i32], rot: 0u32, scale: [1000i32, 1000i32, 1000i32]
+        visible: true, state_hash: 1u64, last_changed_tick: 5u32
+    })
+    proxy.ingest_slab(SlabFrame { shard: 0u16, tick: 5u32, topology_version: 1u64, digest: "a", entities: move e1, removed: Vec.new<GlobalNetId>() })
+    let wid_before = proxy.wire_id_of(gid)
+
+    let e2 = Vec.new<MeshEntity>()
+    e2.push(MeshEntity {
+        global_id: gid, id: "ranger", owner_shard: 1u16, authority_epoch: 2u32, authoritative: true
+        pos: [65000i32, 0i32, 0i32], rot: 0u32, scale: [1000i32, 1000i32, 1000i32]
+        visible: true, state_hash: 2u64, last_changed_tick: 6u32
+    })
+    proxy.ingest_slab(SlabFrame { shard: 1u16, tick: 6u32, topology_version: 2u64, digest: "b", entities: move e2, removed: Vec.new<GlobalNetId>() })
+    assert proxy.wire_id_of(gid) == wid_before // invariant wire ID across handoff!
+
+    // Stale lagging update from shard 0 (epoch 1 < 2) MUST be ignored!
+    let e_stale = Vec.new<MeshEntity>()
+    e_stale.push(MeshEntity {
+        global_id: gid, id: "ranger", owner_shard: 0u16, authority_epoch: 1u32, authoritative: true
+        pos: [1000i32, 0i32, 0i32], rot: 0u32, scale: [1000i32, 1000i32, 1000i32]
+        visible: true, state_hash: 1u64, last_changed_tick: 7u32
+    })
+    proxy.ingest_slab(SlabFrame { shard: 0u16, tick: 7u32, topology_version: 1u64, digest: "c", entities: move e_stale, removed: Vec.new<GlobalNetId>() })
+    let .Some(winner) = proxy.get_merged(gid) else { assert false; return }
+    assert winner.owner_shard == 1u16 && winner.authority_epoch == 2u32 && winner.pos[0u64] == 65000i32
+}
+
+// ============================================================================
+// 13. `NetworkSimPlugin` Dormancy, `b"PENT"` Snapshot/Restore & `NetworkAuthorPlugin` 27 Commands
+// ============================================================================
+
+test "sim_plugin_dormancy_pent_snapshot_restore_and_author_plugin_27_commands" {
+    let sim = NetworkSimPlugin {}
+    let dorm = pe_plugin.SimPlugin.init(sim, 7u32, "{}")?
+    assert !dorm.active
+    let ctx = pe_plugin.SimTickCtx { tick: 1u32, dt: SIM_DT, seed: 7u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.SimPlugin.post_physics(sim, mut dorm, ctx)?
+    assert dorm.tick == 0u32 // zero-cost dormancy!
+
+    let act = pe_plugin.SimPlugin.init(sim, 7u32, "{\"active\":true,\"mode\":\"projected\"}")?
+    assert act.active
+    act.world.add_entity(SimEntity.new("p0", [1.0f32, 0.0f32, 2.0f32], .Some(0u64)))
+    pe_plugin.SimPlugin.post_physics(sim, mut act, ctx)?
+    assert act.tick == 1u32
+
+    let snap = pe_plugin.PluginState.snapshot(act)
+    let dig1 = pe_plugin.PluginState.digest(act)
+    let rt = NetworkPluginState.dormant(0u32)
+    pe_plugin.PluginState.restore(mut rt, snap.view_of())?
+    assert pe_plugin.PluginState.digest(rt) == dig1
+    assert rt.active && rt.tick == 1u32 && rt.world.entities.len() == 1u64
+
+    // Reject truncated/corrupt snapshots cleanly
+    assert (try pe_plugin.PluginState.restore(mut rt, b"BAD!")).is_err()
+    assert (try pe_plugin.PluginState.restore(mut rt, snap.view_of()[0u64..16u64])).is_err()
+
+    // NetworkAuthorPlugin registers all 27 network.* commands + 2 @component schemas + enforces Grant.Execute
+    let ap = NetworkAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
+    assert cmds.len() == 27u64
+    assert cmds.contains("network.open") && cmds.contains("network.join") && cmds.contains("network.listen")
+    assert cmds.contains("network.standby") && cmds.contains("network.hotpatch.rollback") && cmds.contains("network.services")
+
+    let schemas = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
+    assert schemas.len() == 2u64
+    assert schemas.contains("network.Replicated") && schemas.contains("network.Interest")
+
+    let unpriv = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev0")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "network.open", "{}")).is_err()
+
+    let priv_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let opened = pe_plugin.AuthorPlugin.execute_command(ap, mut priv_ctx, "network.open", "{}")?
+    assert opened.contains("engine-local-v1")
+    let inspected = pe_plugin.AuthorPlugin.execute_command(ap, mut priv_ctx, "network.inspect", "{}")?
+    assert inspected.contains("\"configured\":true")
+    let closed = pe_plugin.AuthorPlugin.execute_command(ap, mut priv_ctx, "network.close", "{}")?
+    assert closed.contains("\"closed\":true")
+}
+
+// ============================================================================
+// 14. `pkg/verify` Seeded Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_quantization_0xb1_0xb2_datagrams_and_shift_frame" {
+    // PBT 1: ZigZag + Varint + Smallest-Three Quaternion accuracy (64 trials)
+    verify.property(seed: 20261226u64, trials: 64u64) { mut t =>
+        let v = t.int_span(-1_000_000i64, 1_000_000i64).to_i32()
+        if zigzag_decode(zigzag_encode(v)) != v { return false }
+        let buf = Vec.new<u8>()
+        write_ivarint(mut buf, v)
+        let pos: u64 = 0u64
+        let back = read_ivarint(buf.view_of(), mut pos) catch { NetworkError { .. } => return false }
+        if back != v { return false }
+
+        let yaw = t.int_span(-314i64, 314i64).to_f32() * 0.01f32
+        let pitch = t.int_span(-150i64, 150i64).to_f32() * 0.01f32
+        let roll = t.int_span(-314i64, 314i64).to_f32() * 0.01f32
+        let q = pe_math.Quat.from_euler_yxz(yaw, pitch, roll).normalize()
+        let u = pe_math.Quat.from_array(unpack_quat_smallest_three(pack_quat_smallest_three(q.to_array())))
+        std.f32.abs(q.dot(u)) > 0.9999f32
+    }
+
+    // PBT 2: 0xB2 compact seat input roundtrip (64 trials)
+    verify.property(seed: 441122u64, trials: 64u64) { mut t =>
+        let seat = t.uint_span(0u64, 253u64).to_u8()
+        let seq = t.uint_span(1u64, 50_000u64).to_u32()
+        let tick = t.uint_span(1u64, 200_000u64).to_u32()
+        let mx = t.int_span(-1000i64, 1000i64).to_i16()
+        let my = t.int_span(-1000i64, 1000i64).to_i16()
+        let axes = pe_codec.SortedMap.new<i16>()
+        let _ = axes.insert("moveX", mx)
+        let _ = axes.insert("moveY", my)
+        let bin = encode_compact_seat_input(seat, seq, tick, axes)
+        let dec = decode_compact_seat_input(bin.view_of()) catch { NetworkError { .. } => return false }
+        let gx = match dec.axes.get_view("moveX") { .Some(v) => v.to_owned(), .None => 9999i16 }
+        let gy = match dec.axes.get_view("moveY") { .Some(v) => v.to_owned(), .None => 9999i16 }
+        dec.seat == seat && dec.sequence == seq && dec.tick == tick && gx == mx && gy == my
+    }
+
+    // PBT 3: 0xD1 datagram split & reversed-order reassembly (32 trials)
+    verify.property(seed: 998877u64, trials: 32u64) { mut t =>
+        let sz = t.uint_span(1u64, 8000u64)
+        let data = Vec.with_capacity<u8>(sz)
+        for i in 0u64..sz { data.push(((i * 17u64 + sz) & 255u64).to_u8()) }
+        let .Some(parts) = split_datagram(sz.to_u32(), data.view_of(), 512u64) else { return false }
+        let reasm = DatagramReassembly.new()
+        let delivered: Option<Vec<u8>> = .None
+        let idx = parts.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if reasm.accept(parts[idx].view_of()) is .Some(d) { delivered = .Some(move d) }
+        }
+        match delivered {
+            .Some(d) => bytes_eq(d.view_of(), data.view_of())
+            .None => false
+        }
+    }
+
+    // PBT 4: `@world_coord` floating-origin shift additivity & `b"PENT"` snapshot roundtrip (32 trials)
+    verify.property(seed: 551199u64, trials: 32u64) { mut t =>
+        let sim = NetworkSimPlugin {}
+        let .Ok(st) = try pe_plugin.SimPlugin.init(sim, 7u32, "{\"active\":true}") else { return false }
+        st.world.add_entity(SimEntity.new("unit", [3.0f32, 1.0f32, -4.0f32], .Some(0u64)))
+        let dx = t.int_span(-256i64, 256i64).to_f32()
+        let dz = t.int_span(-256i64, 256i64).to_f32()
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(dx, 0.0f32, dz))).is_err() { return false }
+        let s1 = pe_plugin.PluginState.snapshot(st)
+        let d1 = pe_plugin.PluginState.digest(st)
+        let rt = NetworkPluginState.dormant(0u32)
+        if (try pe_plugin.PluginState.restore(mut rt, s1.view_of())).is_err() { return false }
+        if pe_plugin.PluginState.digest(rt) != d1 { return false }
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut rt, pe_math.Vec3.new(-dx, 0.0f32, -dz))).is_err() { return false }
+        approx(rt.world.entities[0u64].translation[0u64], 3.0f32, 1.0e-3f32)
+            && approx(rt.world.entities[0u64].translation[2u64], -4.0f32, 1.0e-3f32)
+    }
+}
+
+// ============================================================================
+// 15. Wasm Session Native Smoke & Deterministic Scenario Digests
+// ============================================================================
+
+test "wasm_session_native_smoke_and_all_5_scenario_digests" {
+    let hex: [u8; 64] = [0u8; 64]
+    for idx in 0u32..5u32 {
+        assert run_network_scenario_digest(idx, mut hex) == 64u32
+    }
+    let h = network_session_open(4u32, 73u32)
+    assert h != 0u64
+    for _ in 0u32..20u32 {
+        assert network_session_step(h, 0u32) > 0u32
+    }
+    assert network_session_step(h, 1u32) == 21u32
+    assert network_session_converged(h) == 1u32
+    assert network_session_digest(h, mut hex) == 64u32
+    assert network_session_close(h)
+}

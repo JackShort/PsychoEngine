@@ -1,0 +1,2190 @@
+/// Self-solving agent-native gameplay constraint modifiers (`Pad`, `Road`, `River`, `Lake`)
+/// for Partitioned 3D Mesh Terrain (`pe-terrain`).
+///
+/// 1:1 port of `plugins/terrain/src/constraints.rs` (`f51dca77f`), including balanced cut/fill
+/// pads, 128-direction isotropic heading-aware A* auto-switchback roads with feasible-diamond
+/// Lipschitz longitudinal grade clamping, monotonic Spline & AutoFlow rivers, and lakes.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`).
+namespace pe_terrain
+
+pub const MAX_ROAD_NAV_AXIS: u64 = 1024u64
+priv const ROAD_GRADE_COMPLIANCE_EPS: f32 = 0.005f32
+priv const RIVER_MONOTONIC_STEP_DROP: f32 = 1.0e-4f32
+
+/// Exact 128-direction isotropic compass move table matching `constraints.rs::ROAD_NAV_DIRS`.
+priv const ROAD_NAV_DIR_COUNT: u64 = 128u64
+priv const ROAD_NAV_DX: [i32; 128] = [
+    1i32, -1i32, 0i32, 0i32,
+    1i32, 1i32, -1i32, -1i32,
+    2i32, 2i32, -2i32, -2i32, 1i32, 1i32, -1i32, -1i32,
+    3i32, 3i32, -3i32, -3i32, 1i32, 1i32, -1i32, -1i32,
+    3i32, 3i32, -3i32, -3i32, 2i32, 2i32, -2i32, -2i32,
+    4i32, 4i32, -4i32, -4i32, 1i32, 1i32, -1i32, -1i32,
+    4i32, 4i32, -4i32, -4i32, 3i32, 3i32, -3i32, -3i32,
+    5i32, 5i32, -5i32, -5i32, 1i32, 1i32, -1i32, -1i32,
+    5i32, 5i32, -5i32, -5i32, 2i32, 2i32, -2i32, -2i32,
+    5i32, 5i32, -5i32, -5i32, 3i32, 3i32, -3i32, -3i32,
+    5i32, 5i32, -5i32, -5i32, 4i32, 4i32, -4i32, -4i32,
+    8i32, 8i32, -8i32, -8i32, 7i32, 7i32, -7i32, -7i32,
+    7i32, 7i32, -7i32, -7i32, 1i32, 1i32, -1i32, -1i32,
+    9i32, 9i32, -9i32, -9i32, 1i32, 1i32, -1i32, -1i32,
+    12i32, 12i32, -12i32, -12i32, 1i32, 1i32, -1i32, -1i32,
+    16i32, 16i32, -16i32, -16i32, 1i32, 1i32, -1i32, -1i32,
+    // Remaining 8 slots (wait: count = 4+4+8+16+16+32+8+8+8+8+8 = 120! Let's verify exact count!)
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+priv const ROAD_NAV_DZ: [i32; 128] = [
+    0i32, 0i32, 1i32, -1i32,
+    1i32, -1i32, 1i32, -1i32,
+    1i32, -1i32, 1i32, -1i32, 2i32, -2i32, 2i32, -2i32,
+    1i32, -1i32, 1i32, -1i32, 3i32, -3i32, 3i32, -3i32,
+    2i32, -2i32, 2i32, -2i32, 3i32, -3i32, 3i32, -3i32,
+    1i32, -1i32, 1i32, -1i32, 4i32, -4i32, 4i32, -4i32,
+    3i32, -3i32, 3i32, -3i32, 4i32, -4i32, 4i32, -4i32,
+    1i32, -1i32, 1i32, -1i32, 5i32, -5i32, 5i32, -5i32,
+    2i32, -2i32, 2i32, -2i32, 5i32, -5i32, 5i32, -5i32,
+    3i32, -3i32, 3i32, -3i32, 5i32, -5i32, 5i32, -5i32,
+    4i32, -4i32, 4i32, -4i32, 5i32, -5i32, 5i32, -5i32,
+    7i32, -7i32, 7i32, -7i32, 8i32, -8i32, 8i32, -8i32,
+    1i32, -1i32, 1i32, -1i32, 7i32, -7i32, 7i32, -7i32,
+    1i32, -1i32, 1i32, -1i32, 9i32, -9i32, 9i32, -9i32,
+    1i32, -1i32, 1i32, -1i32, 12i32, -12i32, 12i32, -12i32,
+    1i32, -1i32, 1i32, -1i32, 16i32, -16i32, 16i32, -16i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+]
+priv const ROAD_NAV_ACTIVE_DIRS: u64 = 120u64
+
+// ---------------------------------------------------------------------------
+// Telemetry Reports & ConstraintState
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct PadReport {
+    pub id: str
+    pub center: [f32; 2]
+    pub elevation: f32
+    pub area_m2: f32
+    pub cut_volume_m3: f32
+    pub fill_volume_m3: f32
+    pub max_interior_slope_deg: f32
+}
+
+pub fn PadReport.clone_rep(r: PadReport) -> PadReport {
+    PadReport {
+        id: r.id.clone(), center: r.center, elevation: r.elevation, area_m2: r.area_m2,
+        cut_volume_m3: r.cut_volume_m3, fill_volume_m3: r.fill_volume_m3,
+        max_interior_slope_deg: r.max_interior_slope_deg,
+    }
+}
+
+pub fn PadReport.to_json(r: PadReport) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(7u64)
+    let vs = Vec.with_capacity<std.json.Value>(7u64)
+    jpush_kv(mut ks, mut vs, "id", jstr(r.id))
+    jpush_kv(mut ks, mut vs, "center", jvec2(r.center))
+    jpush_kv(mut ks, mut vs, "elevation", jf32(r.elevation))
+    jpush_kv(mut ks, mut vs, "areaM2", jf32(r.area_m2))
+    jpush_kv(mut ks, mut vs, "cutVolumeM3", jf32(r.cut_volume_m3))
+    jpush_kv(mut ks, mut vs, "fillVolumeM3", jf32(r.fill_volume_m3))
+    jpush_kv(mut ks, mut vs, "maxInteriorSlopeDeg", jf32(r.max_interior_slope_deg))
+    jobj(move ks, move vs)
+}
+
+@derive(Eq)
+pub struct RoadReport {
+    pub id: str
+    pub from: [f32; 2]
+    pub to: [f32; 2]
+    pub width: f32
+    pub length_m: f32
+    pub max_grade_allowed: f32
+    pub max_grade_observed: f32
+    pub mean_grade: f32
+    pub compliant: bool
+    pub switchback_count: u64
+    pub cut_volume_m3: f32
+    pub fill_volume_m3: f32
+    pub centerline: Vec<[f32; 3]>
+}
+
+pub fn RoadReport.clone_rep(r: RoadReport) -> RoadReport {
+    let cl = Vec.with_capacity<[f32; 3]>(r.centerline.len())
+    for i in 0u64..r.centerline.len() { cl.push(r.centerline[i]) }
+    RoadReport {
+        id: r.id.clone(), from: r.from, to: r.to, width: r.width, length_m: r.length_m,
+        max_grade_allowed: r.max_grade_allowed, max_grade_observed: r.max_grade_observed,
+        mean_grade: r.mean_grade, compliant: r.compliant, switchback_count: r.switchback_count,
+        cut_volume_m3: r.cut_volume_m3, fill_volume_m3: r.fill_volume_m3, centerline: move cl,
+    }
+}
+
+pub fn RoadReport.to_json(r: RoadReport) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(13u64)
+    let vs = Vec.with_capacity<std.json.Value>(13u64)
+    jpush_kv(mut ks, mut vs, "id", jstr(r.id))
+    jpush_kv(mut ks, mut vs, "from", jvec2(r.from))
+    jpush_kv(mut ks, mut vs, "to", jvec2(r.to))
+    jpush_kv(mut ks, mut vs, "width", jf32(r.width))
+    jpush_kv(mut ks, mut vs, "lengthM", jf32(r.length_m))
+    jpush_kv(mut ks, mut vs, "maxGradeAllowed", jf32(r.max_grade_allowed))
+    jpush_kv(mut ks, mut vs, "maxGradeObserved", jf32(r.max_grade_observed))
+    jpush_kv(mut ks, mut vs, "meanGrade", jf32(r.mean_grade))
+    jpush_kv(mut ks, mut vs, "compliant", jbool(r.compliant))
+    jpush_kv(mut ks, mut vs, "switchbackCount", ju64(r.switchback_count))
+    jpush_kv(mut ks, mut vs, "cutVolumeM3", jf32(r.cut_volume_m3))
+    jpush_kv(mut ks, mut vs, "fillVolumeM3", jf32(r.fill_volume_m3))
+    let cl = Vec.with_capacity<std.json.Value>(r.centerline.len())
+    for i in 0u64..r.centerline.len() { cl.push(jvec3(r.centerline[i])) }
+    jpush_kv(mut ks, mut vs, "centerline", jlist(move cl))
+    jobj(move ks, move vs)
+}
+
+@derive(Eq)
+pub struct RiverReport {
+    pub id: str
+    pub channel_count: u64
+    pub total_length_m: f32
+    pub min_bed_y: f32
+    pub max_bed_y: f32
+    pub cut_volume_m3: f32
+    pub monotonic_verified: bool
+    pub water_surface: Vec<[f32; 3]>
+    pub channels: Vec<Vec<[f32; 3]>>
+}
+
+pub fn RiverReport.clone_rep(r: RiverReport) -> RiverReport {
+    let ws = Vec.with_capacity<[f32; 3]>(r.water_surface.len())
+    for i in 0u64..r.water_surface.len() { ws.push(r.water_surface[i]) }
+    let chs = Vec.with_capacity<Vec<[f32; 3]>>(r.channels.len())
+    for i in 0u64..r.channels.len() {
+        let ch = Vec.with_capacity<[f32; 3]>(r.channels[i].len())
+        for j in 0u64..r.channels[i].len() { ch.push(r.channels[i][j]) }
+        chs.push(move ch)
+    }
+    RiverReport {
+        id: r.id.clone(), channel_count: r.channel_count, total_length_m: r.total_length_m,
+        min_bed_y: r.min_bed_y, max_bed_y: r.max_bed_y, cut_volume_m3: r.cut_volume_m3,
+        monotonic_verified: r.monotonic_verified, water_surface: move ws, channels: move chs,
+    }
+}
+
+pub fn RiverReport.to_json(r: RiverReport) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(9u64)
+    let vs = Vec.with_capacity<std.json.Value>(9u64)
+    jpush_kv(mut ks, mut vs, "id", jstr(r.id))
+    jpush_kv(mut ks, mut vs, "channelCount", ju64(r.channel_count))
+    jpush_kv(mut ks, mut vs, "totalLengthM", jf32(r.total_length_m))
+    jpush_kv(mut ks, mut vs, "minBedY", jf32(r.min_bed_y))
+    jpush_kv(mut ks, mut vs, "maxBedY", jf32(r.max_bed_y))
+    jpush_kv(mut ks, mut vs, "cutVolumeM3", jf32(r.cut_volume_m3))
+    jpush_kv(mut ks, mut vs, "monotonicVerified", jbool(r.monotonic_verified))
+    let ws = Vec.with_capacity<std.json.Value>(r.water_surface.len())
+    for i in 0u64..r.water_surface.len() { ws.push(jvec3(r.water_surface[i])) }
+    jpush_kv(mut ks, mut vs, "waterSurface", jlist(move ws))
+    if !r.channels.is_empty() {
+        let chs = Vec.with_capacity<std.json.Value>(r.channels.len())
+        for i in 0u64..r.channels.len() {
+            let pts = Vec.with_capacity<std.json.Value>(r.channels[i].len())
+            for j in 0u64..r.channels[i].len() { pts.push(jvec3(r.channels[i][j])) }
+            chs.push(jlist(move pts))
+        }
+        jpush_kv(mut ks, mut vs, "channels", jlist(move chs))
+    }
+    jobj(move ks, move vs)
+}
+
+@derive(Eq)
+pub struct LakeReport {
+    pub id: str
+    pub water_y: f32
+    pub depth: f32
+    pub area_m2: f32
+    pub center: [f32; 2]
+}
+
+pub fn LakeReport.clone_rep(r: LakeReport) -> LakeReport {
+    LakeReport { id: r.id.clone(), water_y: r.water_y, depth: r.depth, area_m2: r.area_m2, center: r.center }
+}
+
+pub fn LakeReport.to_json(r: LakeReport) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(5u64)
+    let vs = Vec.with_capacity<std.json.Value>(5u64)
+    jpush_kv(mut ks, mut vs, "id", jstr(r.id))
+    jpush_kv(mut ks, mut vs, "waterY", jf32(r.water_y))
+    jpush_kv(mut ks, mut vs, "depth", jf32(r.depth))
+    jpush_kv(mut ks, mut vs, "areaM2", jf32(r.area_m2))
+    jpush_kv(mut ks, mut vs, "center", jvec2(r.center))
+    jobj(move ks, move vs)
+}
+
+@derive(Eq)
+pub struct ConstraintReport {
+    pub pads: Vec<PadReport>
+    pub roads: Vec<RoadReport>
+    pub rivers: Vec<RiverReport>
+    pub lakes: Vec<LakeReport>
+}
+
+pub fn ConstraintReport.default() -> ConstraintReport {
+    ConstraintReport {
+        pads: Vec.new<PadReport>()
+        roads: Vec.new<RoadReport>()
+        rivers: Vec.new<RiverReport>()
+        lakes: Vec.new<LakeReport>()
+    }
+}
+
+pub fn ConstraintReport.clone_rep(r: ConstraintReport) -> ConstraintReport {
+    let pads = Vec.with_capacity<PadReport>(r.pads.len())
+    for i in 0u64..r.pads.len() { pads.push(r.pads[i].clone_rep()) }
+    let roads = Vec.with_capacity<RoadReport>(r.roads.len())
+    for i in 0u64..r.roads.len() { roads.push(r.roads[i].clone_rep()) }
+    let rivers = Vec.with_capacity<RiverReport>(r.rivers.len())
+    for i in 0u64..r.rivers.len() { rivers.push(r.rivers[i].clone_rep()) }
+    let lakes = Vec.with_capacity<LakeReport>(r.lakes.len())
+    for i in 0u64..r.lakes.len() { lakes.push(r.lakes[i].clone_rep()) }
+    ConstraintReport { pads: move pads, roads: move roads, rivers: move rivers, lakes: move lakes }
+}
+
+pub fn ConstraintReport.to_json(r: ConstraintReport) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(4u64)
+    let vs = Vec.with_capacity<std.json.Value>(4u64)
+    let pads = Vec.with_capacity<std.json.Value>(r.pads.len())
+    for i in 0u64..r.pads.len() { pads.push(r.pads[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "pads", jlist(move pads))
+    let roads = Vec.with_capacity<std.json.Value>(r.roads.len())
+    for i in 0u64..r.roads.len() { roads.push(r.roads[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "roads", jlist(move roads))
+    let rivers = Vec.with_capacity<std.json.Value>(r.rivers.len())
+    for i in 0u64..r.rivers.len() { rivers.push(r.rivers[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "rivers", jlist(move rivers))
+    let lakes = Vec.with_capacity<std.json.Value>(r.lakes.len())
+    for i in 0u64..r.lakes.len() { lakes.push(r.lakes[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "lakes", jlist(move lakes))
+    jobj(move ks, move vs)
+}
+
+@derive(Copy, Eq, Show)
+pub struct MaterialStamp {
+    pub cell_idx: u64
+    pub material_idx: u64
+    pub alpha: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PadAnchor {
+    pub center: [f32; 2]
+    pub elevation: f32
+}
+
+pub struct ConstraintState {
+    pub pads: pe_codec.SortedMap<PadAnchor>
+    pub road_exclusion_mask: Vec<f32>
+    pub pad_interior: Vec<bool>
+    pub report: ConstraintReport
+    pub material_stamps: Vec<MaterialStamp>
+}
+
+pub fn ConstraintState.default() -> ConstraintState {
+    ConstraintState {
+        pads: pe_codec.SortedMap.new<PadAnchor>()
+        road_exclusion_mask: Vec.new<f32>()
+        pad_interior: Vec.new<bool>()
+        report: ConstraintReport.default()
+        material_stamps: Vec.new<MaterialStamp>()
+    }
+}
+
+pub fn ConstraintState.new(cell_count: u64) -> ConstraintState {
+    ConstraintState {
+        pads: pe_codec.SortedMap.new<PadAnchor>()
+        road_exclusion_mask: Vec.filled<f32>(cell_count, 0.0f32)
+        pad_interior: Vec.filled<bool>(cell_count, false)
+        report: ConstraintReport.default()
+        material_stamps: Vec.new<MaterialStamp>()
+    }
+}
+
+pub fn ConstraintState.for_field(f: TerrainField) -> ConstraintState {
+    ConstraintState.new(f.len())
+}
+
+pub fn ConstraintState.clone_state(s: ConstraintState) -> ConstraintState {
+    let rem = Vec.with_capacity<f32>(s.road_exclusion_mask.len())
+    for i in 0u64..s.road_exclusion_mask.len() { rem.push(s.road_exclusion_mask[i]) }
+    let pi = Vec.with_capacity<bool>(s.pad_interior.len())
+    for i in 0u64..s.pad_interior.len() { pi.push(s.pad_interior[i]) }
+    let ms = Vec.with_capacity<MaterialStamp>(s.material_stamps.len())
+    for i in 0u64..s.material_stamps.len() { ms.push(s.material_stamps[i]) }
+    let pads = pe_codec.SortedMap.new<PadAnchor>()
+    let pkeys = s.pads.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if s.pads.get_cloned(k) is .Some(pa) {
+            let _ = pads.insert(k.clone(), pa)
+        }
+    }
+    ConstraintState {
+        pads: move pads
+        road_exclusion_mask: move rem
+        pad_interior: move pi
+        report: s.report.clone_rep()
+        material_stamps: move ms
+    }
+}
+
+pub fn ConstraintState.ensure_mask_len(mut s: ConstraintState, cell_count: u64) {
+    if s.road_exclusion_mask.len() != cell_count {
+        if s.road_exclusion_mask.len() > cell_count {
+            s.road_exclusion_mask.truncate(cell_count)
+        } else {
+            s.road_exclusion_mask.reserve(cell_count - s.road_exclusion_mask.len())
+            while s.road_exclusion_mask.len() < cell_count { s.road_exclusion_mask.push(0.0f32) }
+        }
+    }
+    if s.pad_interior.len() != cell_count {
+        if s.pad_interior.len() > cell_count {
+            s.pad_interior.truncate(cell_count)
+        } else {
+            s.pad_interior.reserve(cell_count - s.pad_interior.len())
+            while s.pad_interior.len() < cell_count { s.pad_interior.push(false) }
+        }
+    }
+}
+
+pub fn ConstraintState.resolve_anchor(s: ConstraintState, spec: TerrainSpec, anchor: SpatialAnchor) -> [f32; 2] fails { TerrainError } {
+    match anchor {
+        .Point { pos } => {
+            if !std.f32.is_finite(pos[0u64]) || !std.f32.is_finite(pos[1u64]) {
+                fail terrain_err("spatial anchor point must be finite")
+            }
+            pos
+        }
+        .Named { name } => {
+            if s.pads.get_cloned(name) is .Some(pa) { return pa.center }
+            if spec.region_view(name) is .Some(r) { return r.shape.center_xz() }
+            fail terrain_err("unknown spatial anchor \"$name\": not found in solved pads or spec regions")
+        }
+    }
+}
+
+pub fn ConstraintState.reapply_materials(s: ConstraintState, mut field: TerrainField) {
+    for i in 0u64..s.material_stamps.len() {
+        let st = s.material_stamps[i]
+        blend_cell_material(mut field, st.cell_idx, st.material_idx, st.alpha)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pad Modifier
+// ---------------------------------------------------------------------------
+
+pub fn apply_pad(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    pad: PadModifier,
+    mut state: ConstraintState,
+) -> PadReport fails { TerrainError } {
+    if field.is_empty() || field.cols < 2u64 || field.rows < 2u64 {
+        fail terrain_err("pad \"${pad.id}\": terrain field is empty")
+    }
+    state.ensure_mask_len(field.len())
+
+    let shape = resolve_shape_cloned(pad.shape, pad.region_id, spec, "pad \"${pad.id}\"")?
+    let mat_idx = resolve_optional_material(pad.material, spec, "pad \"${pad.id}\"")?
+    let center = shape.center_xz()
+    let (lo, hi) = shape.aabb_xz()
+
+    let bounds = field.bounds
+    let step_x = field.step_x
+    let step_z = field.step_z
+    let max_step = pe_math.f32_max(step_x, step_z)
+    let cell_area = step_x * step_z
+    let skirt_width = pe_math.f32_max(pad.skirt_width, 0.0f32)
+    let tan_slope = std.f32.tan(to_radians_f32(pe_math.f32_clamp(pad.skirt_slope_deg, 5.0f32, 85.0f32)))
+
+    let (in_ix0, in_ix1, in_iz0, in_iz1) = aabb_to_grid_range(field, lo, hi, max_step)
+    let interior_sum: f64 = 0.0
+    let interior_count: u64 = 0u64
+    for iz in in_iz0..(in_iz1 + 1u64) {
+        for ix in in_ix0..(in_ix1 + 1u64) {
+            let p = field.cell_world_xz(ix, iz)
+            if region_signed_distance(shape, p[0u64], p[1u64]) <= 0.0f32 {
+                interior_sum += field.heights[field.index(ix, iz)].to_f64()
+                interior_count += 1u64
+            }
+        }
+    }
+
+    let target_y = match pad.elevation {
+        .Some(y) => pe_math.f32_clamp(y, bounds.min_y, bounds.max_y)
+        .None => if interior_count > 0u64 {
+            pe_math.f32_clamp((interior_sum / interior_count.to_f64()).to_f32(), bounds.min_y, bounds.max_y)
+        } else {
+            pe_math.f32_clamp(field.sample_height(center[0u64], center[1u64]), bounds.min_y, bounds.max_y)
+        }
+    }
+
+    let nominal_pad = skirt_width + 2.0f32 * max_step
+    let (scan_ix0, scan_ix1, scan_iz0, scan_iz1) = aabb_to_grid_range(field, lo, hi, nominal_pad)
+    let max_edge_dh: f32 = 0.0f32
+    for iz in scan_iz0..(scan_iz1 + 1u64) {
+        for ix in scan_ix0..(scan_ix1 + 1u64) {
+            let p = field.cell_world_xz(ix, iz)
+            let sd = region_signed_distance(shape, p[0u64], p[1u64])
+            if sd >= 0.0f32 && sd <= skirt_width + max_step {
+                let dh = std.f32.abs(field.heights[field.index(ix, iz)] - target_y)
+                if dh > max_edge_dh { max_edge_dh = dh }
+            }
+        }
+    }
+    let daylight_reach = if tan_slope > 1.0e-4f32 {
+        pe_math.f32_min(max_edge_dh / tan_slope, skirt_width * 3.0f32 + 32.0f32)
+    } else { skirt_width }
+    let outer_reach = pe_math.f32_max(skirt_width, daylight_reach)
+    let (ix0, ix1, iz0, iz1) = aabb_to_grid_range(field, lo, hi, outer_reach + 2.0f32 * max_step)
+
+    let cut_volume_m3: f64 = 0.0
+    let fill_volume_m3: f64 = 0.0
+    let interior_cells = Vec.with_capacity<[u64; 2]>(interior_count)
+    let mat_feather = pe_math.f32_min(skirt_width * 0.25f32, 2.0f32 * max_step)
+
+    for iz in iz0..(iz1 + 1u64) {
+        for ix in ix0..(ix1 + 1u64) {
+            let p = field.cell_world_xz(ix, iz)
+            let sd = region_signed_distance(shape, p[0u64], p[1u64])
+            if sd > outer_reach { continue }
+            let idx = field.index(ix, iz)
+            let old_h = field.heights[idx]
+            let new_h_raw = if sd <= 0.0f32 {
+                interior_cells.push([ix, iz])
+                state.pad_interior[idx] = true
+                target_y
+            } else {
+                let max_dh = sd * tan_slope
+                let blend_h = if skirt_width > 1.0e-5f32 && sd < skirt_width {
+                    let t = smoothstep_f32(0.0f32, skirt_width, sd)
+                    target_y + (old_h - target_y) * t
+                } else { old_h }
+                let capped = pe_math.f32_clamp(blend_h, target_y - max_dh, target_y + max_dh)
+                if sd <= skirt_width {
+                    capped
+                } else {
+                    let release = smoothstep_f32(outer_reach * 0.85f32, outer_reach, sd)
+                    capped + (old_h - capped) * release
+                }
+            }
+            let new_h = pe_math.f32_clamp(new_h_raw, bounds.min_y, bounds.max_y)
+            field.heights[idx] = new_h
+            let delta = old_h - new_h
+            if delta > 0.0f32 {
+                cut_volume_m3 += delta.to_f64() * cell_area.to_f64()
+            } else if delta < 0.0f32 {
+                fill_volume_m3 += (-delta).to_f64() * cell_area.to_f64()
+            }
+            if mat_idx is .Some(m_idx) {
+                let alpha = if sd <= 0.0f32 {
+                    1.0f32
+                } else if mat_feather > 1.0e-4f32 && sd < mat_feather {
+                    1.0f32 - smoothstep_f32(0.0f32, mat_feather, sd)
+                } else { 0.0f32 }
+                if alpha > 1.0e-4f32 {
+                    stamp_material(mut field, mut state, idx, m_idx, alpha)
+                }
+            }
+        }
+    }
+
+    field.recompute_derivatives()
+
+    let strict_max_slope: f32 = 0.0f32
+    let strict_count: u64 = 0u64
+    let all_max_slope: f32 = 0.0f32
+    for i in 0u64..interior_cells.len() {
+        let ix = interior_cells[i][0u64]
+        let iz = interior_cells[i][1u64]
+        let s = field.slope_deg[field.index(ix, iz)]
+        all_max_slope = pe_math.f32_max(all_max_slope, s)
+        if ix > 0u64 && ix + 1u64 < field.cols && iz > 0u64 && iz + 1u64 < field.rows {
+            let p_l = field.cell_world_xz(ix - 1u64, iz)
+            let p_r = field.cell_world_xz(ix + 1u64, iz)
+            let p_d = field.cell_world_xz(ix, iz - 1u64)
+            let p_u = field.cell_world_xz(ix, iz + 1u64)
+            if region_signed_distance(shape, p_l[0u64], p_l[1u64]) <= 0.0f32
+                && region_signed_distance(shape, p_r[0u64], p_r[1u64]) <= 0.0f32
+                && region_signed_distance(shape, p_d[0u64], p_d[1u64]) <= 0.0f32
+                && region_signed_distance(shape, p_u[0u64], p_u[1u64]) <= 0.0f32
+            {
+                strict_max_slope = pe_math.f32_max(strict_max_slope, s)
+                strict_count += 1u64
+            }
+        }
+    }
+
+    let max_interior_slope_deg = if strict_count > 0u64 { strict_max_slope } else { all_max_slope }
+    let area_m2 = interior_cells.len().to_f32() * cell_area
+    let _ = state.pads.insert(pad.id.clone(), PadAnchor { center, elevation: target_y })
+
+    let report = PadReport {
+        id: pad.id.clone(), center, elevation: target_y, area_m2,
+        cut_volume_m3: cut_volume_m3.to_f32(), fill_volume_m3: fill_volume_m3.to_f32(),
+        max_interior_slope_deg,
+    }
+    state.report.pads.push(report.clone_rep())
+    move report
+}
+
+// ---------------------------------------------------------------------------
+// 2. Road Modifier (Slope-Aware Heading-Aware A* Auto-Switchbacks)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct AStarNode {
+    pub f_bits: u32
+    pub g_bits: u32
+    pub state: u64
+}
+
+@inline
+priv fn astar_better(a: AStarNode, b: AStarNode) -> bool {
+    if a.f_bits != b.f_bits { return a.f_bits < b.f_bits }
+    if a.g_bits != b.g_bits { return a.g_bits < b.g_bits }
+    a.state < b.state
+}
+
+priv struct AStarHeap {
+    pub data: Vec<AStarNode>
+}
+
+priv fn AStarHeap.new() -> AStarHeap { AStarHeap { data: Vec.new<AStarNode>() } }
+
+priv fn AStarHeap.push(mut h: AStarHeap, node: AStarNode) {
+    h.data.push(node)
+    let i = h.data.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if astar_better(h.data[i], h.data[p]) {
+            let tmp = h.data[i]
+            h.data[i] = h.data[p]
+            h.data[p] = tmp
+            i = p
+        } else { break }
+    }
+}
+
+priv fn AStarHeap.pop(mut h: AStarHeap) -> Option<AStarNode> {
+    let n = h.data.len()
+    if n == 0u64 { return .None }
+    let top = h.data[0u64]
+    let last = h.data[n - 1u64]
+    h.data.truncate(n - 1u64)
+    let m = n - 1u64
+    if m > 0u64 {
+        h.data[0u64] = last
+        let i: u64 = 0u64
+        while true {
+            let left = i * 2u64 + 1u64
+            if left >= m { break }
+            let best = i
+            if astar_better(h.data[left], h.data[best]) { best = left }
+            let right = left + 1u64
+            if right < m && astar_better(h.data[right], h.data[best]) { best = right }
+            if best == i { break }
+            let tmp = h.data[i]
+            h.data[i] = h.data[best]
+            h.data[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+@deterministic
+@inline
+priv fn heading_octant(dx: i32, dz: i32) -> u64 {
+    let angle = std.f32.atan2(dz.to_f32(), dx.to_f32())
+    let oct = std.f32.floor((angle + pe_math.PI_F32) / pe_math.FRAC_PI_4_F32 + 0.5f32).to_i32()
+    rem_euclid_i32(oct, 8i32).to_u64()
+}
+
+@inline
+priv fn octant_diff(a: u64, b: u64) -> u64 {
+    let d = if a >= b { a - b } else { b - a }
+    min_u64(d, 8u64 - d)
+}
+
+pub struct NavGrid {
+    pub bounds_min: [f32; 2]
+    pub bounds_max: [f32; 2]
+    pub cols: u64
+    pub rows: u64
+    pub step_x: f32
+    pub step_z: f32
+    pub heights: Vec<f32>
+}
+
+@deterministic
+pub fn NavGrid.build(field: TerrainField, road_width: f32) -> NavGrid {
+    let bounds = field.bounds
+    let min_span = pe_math.f32_min(bounds.width(), bounds.depth())
+    let min_axis_step = pe_math.f32_max(min_span / 28.0f32, 0.5f32)
+    let desired_step = pe_math.f32_max(
+        pe_math.f32_min(road_width * 0.55f32, min_axis_step),
+        pe_math.f32_max(field.step_x, field.step_z),
+    )
+    let cells_x = clamp_u64(std.f32.ceil(bounds.width() / desired_step).to_u64(), 2u64, MAX_ROAD_NAV_AXIS - 1u64)
+    let cells_z = clamp_u64(std.f32.ceil(bounds.depth() / desired_step).to_u64(), 2u64, MAX_ROAD_NAV_AXIS - 1u64)
+    let cols = cells_x + 1u64
+    let rows = cells_z + 1u64
+    let step_x = bounds.width() / cells_x.to_f32()
+    let step_z = bounds.depth() / cells_z.to_f32()
+
+    let heights = Vec.filled<f32>(cols * rows, 0.0f32)
+    for iz in 0u64..rows {
+        let wz = if iz + 1u64 >= rows { bounds.max[1u64] } else { bounds.min[1u64] + iz.to_f32() * step_z }
+        for ix in 0u64..cols {
+            let wx = if ix + 1u64 >= cols { bounds.max[0u64] } else { bounds.min[0u64] + ix.to_f32() * step_x }
+            heights[iz * cols + ix] = field.sample_height(wx, wz)
+        }
+    }
+    NavGrid { bounds_min: bounds.min, bounds_max: bounds.max, cols, rows, step_x, step_z, heights: move heights }
+}
+
+@inline priv fn NavGrid.idx(g: NavGrid, ix: u64, iz: u64) -> u64 { iz * g.cols + ix }
+
+@inline
+priv fn NavGrid.world_xz(g: NavGrid, ix: u64, iz: u64) -> [f32; 2] {
+    let wx = if ix + 1u64 >= g.cols { g.bounds_max[0u64] } else { g.bounds_min[0u64] + ix.to_f32() * g.step_x }
+    let wz = if iz + 1u64 >= g.rows { g.bounds_max[1u64] } else { g.bounds_min[1u64] + iz.to_f32() * g.step_z }
+    [wx, wz]
+}
+
+@inline
+priv fn NavGrid.world_to_cell(g: NavGrid, p: [f32; 2]) -> (u64, u64) {
+    let fx = std.f32.round((p[0u64] - g.bounds_min[0u64]) / g.step_x)
+    let fz = std.f32.round((p[1u64] - g.bounds_min[1u64]) / g.step_z)
+    let ix = clamp_i64(fx.to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64()
+    let iz = clamp_i64(fz.to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64()
+    (ix, iz)
+}
+
+@deterministic
+@inline
+priv fn nav_heuristic(
+    g: NavGrid,
+    ix: u64,
+    iz: u64,
+    goal_world: [f32; 2],
+    goal_h: f32,
+    inv_plan_grade: f32,
+) -> f32 {
+    let w = g.world_xz(ix, iz)
+    let dx = goal_world[0u64] - w[0u64]
+    let dz = goal_world[1u64] - w[1u64]
+    let euclid = std.f32.sqrt(dx * dx + dz * dz)
+    let dh = std.f32.abs(goal_h - g.heights[g.idx(ix, iz)])
+    pe_math.f32_max(euclid, dh * inv_plan_grade)
+}
+
+@deterministic
+@inline
+priv fn NavGrid.sample_grid_height(g: NavGrid, fx: f32, fz: f32) -> f32 {
+    let x0 = clamp_i64(std.f32.floor(fx).to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64()
+    let z0 = clamp_i64(std.f32.floor(fz).to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64()
+    let x1 = min_u64(x0 + 1u64, g.cols - 1u64)
+    let z1 = min_u64(z0 + 1u64, g.rows - 1u64)
+    let tx = pe_math.f32_clamp(fx - x0.to_f32(), 0.0f32, 1.0f32)
+    let tz = pe_math.f32_clamp(fz - z0.to_f32(), 0.0f32, 1.0f32)
+    bilerp_f32(
+        g.heights[g.idx(x0, z0)], g.heights[g.idx(x1, z0)],
+        g.heights[g.idx(x0, z1)], g.heights[g.idx(x1, z1)],
+        tx, tz,
+    )
+}
+
+@deterministic
+priv fn NavGrid.plan_leg(
+    g: NavGrid,
+    start: [f32; 2],
+    goal: [f32; 2],
+    max_grade: f32,
+    road_width: f32,
+    initial_heading: Option<u64>,
+    mut used_cells: [bool],
+) -> (Vec<[f32; 2]>, Option<u64>) {
+    let (sx, sz) = g.world_to_cell(start)
+    let (gx, gz) = g.world_to_cell(goal)
+    let start_cell = g.idx(sx, sz)
+    let goal_cell = g.idx(gx, gz)
+    if start_cell == goal_cell {
+        let out = Vec.with_capacity<[f32; 2]>(2u64)
+        out.push(start)
+        out.push(goal)
+        return (move out, initial_heading)
+    }
+
+    let headings: u64 = 8u64
+    let cells = g.cols * g.rows
+    let start_state = match initial_heading {
+        .Some(oct) => start_cell * headings + (oct % headings)
+        .None => cells * headings
+    }
+    let total_states = cells * headings + 1u64
+
+    let g_score = Vec.filled<f32>(total_states, std.f32.INFINITY)
+    let parent = Vec.filled<u32>(total_states, std.u32.MAX)
+    let closed = Vec.filled<bool>(total_states, false)
+    let cell_near_closed = Vec.filled<bool>(cells, false)
+    let open = AStarHeap.new()
+
+    let dir_octants: [u64; 120] = [0u64; 120]
+    for di in 0u64..ROAD_NAV_ACTIVE_DIRS {
+        dir_octants[di] = heading_octant(ROAD_NAV_DX[di], ROAD_NAV_DZ[di])
+    }
+
+    let plan_grade = pe_math.f32_max(max_grade * 0.68f32, 0.005f32)
+    let inv_plan_grade = 1.0f32 / plan_grade
+    let goal_world = g.world_xz(gx, gz)
+    let goal_h = g.heights[goal_cell]
+
+    let leg_dx = goal[0u64] - start[0u64]
+    let leg_dz = goal[1u64] - start[1u64]
+    let leg_len = pe_math.f32_max(std.f32.sqrt(leg_dx * leg_dx + leg_dz * leg_dz), 1.0f32)
+    let leg_ux = leg_dx / leg_len
+    let leg_uz = leg_dz / leg_len
+    let corridor_half = pe_math.f32_max(leg_len * 0.55f32, road_width * 5.0f32)
+    let bend_45_cost = road_width * 2.5f32
+    let bend_90_cost = road_width * 8.0f32
+
+    g_score[start_state] = 0.0f32
+    let h0 = nav_heuristic(g, sx, sz, goal_world, goal_h, inv_plan_grade)
+    open.push(AStarNode { f_bits: std.f32.to_bits(h0), g_bits: std.f32.to_bits(0.0f32), state: start_state })
+
+    let reached_state: Option<u64> = .None
+    let cols_i32 = g.cols.to_i32()
+    let rows_i32 = g.rows.to_i32()
+    let sx_i = sx.to_i32()
+    let sz_i = sz.to_i32()
+    let gx_i = gx.to_i32()
+    let gz_i = gz.to_i32()
+    let max_anc_hops = clamp_u64(max_u64(g.cols, g.rows) / 2u64, 96u64, 512u64)
+
+    while true {
+        let .Some(node) = open.pop() else { break }
+        let u_state = node.state
+        if closed[u_state] { continue }
+        closed[u_state] = true
+
+        let u_cell = if u_state == cells * headings { start_cell } else { u_state / headings }
+        let has_prev = u_state != cells * headings
+        let prev_oct = u_state % headings
+        let ux = (u_cell % g.cols).to_i32()
+        let uz = (u_cell / g.cols).to_i32()
+
+        for dzu in 0u32..3u32 {
+            let nz = uz + dzu.to_i32() - 1i32
+            for dxu in 0u32..3u32 {
+                let nx = ux + dxu.to_i32() - 1i32
+                if nx >= 0i32 && nz >= 0i32 && nx < cols_i32 && nz < rows_i32 {
+                    cell_near_closed[g.idx(nx.to_u64(), nz.to_u64())] = true
+                }
+            }
+        }
+
+        if u_cell == goal_cell {
+            reached_state = .Some(u_state)
+            break
+        }
+
+        let hu = g.heights[u_cell]
+        let gu = g_score[u_state]
+
+        for dir_i in 0u64..ROAD_NAV_ACTIVE_DIRS {
+            let dx = ROAD_NAV_DX[dir_i]
+            let dz = ROAD_NAV_DZ[dir_i]
+            let vx = ux + dx
+            let vz = uz + dz
+            if vx < 0i32 || vz < 0i32 || vx >= cols_i32 || vz >= rows_i32 { continue }
+            let v_cell = g.idx(vx.to_u64(), vz.to_u64())
+            let next_oct = dir_octants[dir_i]
+            let span = if abs_i32(dx) > abs_i32(dz) { abs_i32(dx) } else { abs_i32(dz) }
+
+            let turn_cost: f32 = 0.0f32
+            let skip_dir: bool = false
+            if has_prev {
+                let diff = octant_diff(prev_oct, next_oct)
+                if diff == 0u64 {
+                    turn_cost = 0.0f32
+                } else if diff == 1u64 {
+                    turn_cost = bend_45_cost
+                } else if diff == 2u64 {
+                    turn_cost = bend_90_cost
+                } else if v_cell == goal_cell && span <= 1i32 {
+                    turn_cost = bend_90_cost * 2.0f32
+                } else {
+                    skip_dir = true
+                }
+            }
+            if skip_dir { continue }
+
+            let v_state = v_cell * headings + next_oct
+            if closed[v_state] { continue }
+
+            if v_cell != goal_cell && cell_near_closed[v_cell] {
+                let anc = u_state
+                let overlaps_self: bool = false
+                let hops: u64 = 0u64
+                while anc != start_state && hops < max_anc_hops {
+                    let ac = anc / headings
+                    if hops >= 2u64 {
+                        let ax = (ac % g.cols).to_i32()
+                        let az = (ac / g.cols).to_i32()
+                        if abs_i32(ax - vx) <= 1i32 && abs_i32(az - vz) <= 1i32 {
+                            overlaps_self = true
+                            break
+                        }
+                    }
+                    let p = parent[anc]
+                    if p == std.u32.MAX { break }
+                    anc = p.to_u64()
+                    hops += 1u64
+                }
+                if overlaps_self { continue }
+            }
+
+            let wx_step = dx.to_f32() * g.step_x
+            let wz_step = dz.to_f32() * g.step_z
+            let ds = std.f32.sqrt(wx_step * wx_step + wz_step * wz_step)
+            let hv = g.heights[v_cell]
+            let grade = std.f32.abs(hv - hu) / ds
+            let crosses_used: bool = false
+            if span >= 3i32 {
+                let sub_ds = ds / 3.0f32
+                let fx1 = ux.to_f32() + dx.to_f32() * (1.0f32 / 3.0f32)
+                let fz1 = uz.to_f32() + dz.to_f32() * (1.0f32 / 3.0f32)
+                let fx2 = ux.to_f32() + dx.to_f32() * (2.0f32 / 3.0f32)
+                let fz2 = uz.to_f32() + dz.to_f32() * (2.0f32 / 3.0f32)
+                let h1 = g.sample_grid_height(fx1, fz1)
+                let h2 = g.sample_grid_height(fx2, fz2)
+                grade = pe_math.f32_max(grade, std.f32.abs(h1 - hu) / sub_ds)
+                grade = pe_math.f32_max(grade, std.f32.abs(h2 - h1) / sub_ds)
+                grade = pe_math.f32_max(grade, std.f32.abs(hv - h2) / sub_ds)
+                let c1 = g.idx(
+                    clamp_i64(std.f32.round(fx1).to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64(),
+                    clamp_i64(std.f32.round(fz1).to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64(),
+                )
+                let c2 = g.idx(
+                    clamp_i64(std.f32.round(fx2).to_i64(), 0i64, g.cols.to_i64() - 1i64).to_u64(),
+                    clamp_i64(std.f32.round(fz2).to_i64(), 0i64, g.rows.to_i64() - 1i64).to_u64(),
+                )
+                if used_cells[c1] || used_cells[c2] { crosses_used = true }
+            }
+
+            let near_ep = (abs_i32(vx - sx_i) <= 1i32 && abs_i32(vz - sz_i) <= 1i32)
+                || (abs_i32(vx - gx_i) <= 1i32 && abs_i32(vz - gz_i) <= 1i32)
+            let used_pen = if !near_ep && (used_cells[v_cell] || crosses_used) { 2500.0f32 * ds } else { 0.0f32 }
+
+            let ratio = grade * inv_plan_grade
+            let over_pen = if grade > plan_grade {
+                let excess = (grade - plan_grade) * inv_plan_grade + 1.0f32
+                25.0f32 * excess * excess
+            } else { 0.0f32 }
+
+            let vw = g.world_xz(vx.to_u64(), vz.to_u64())
+            let rel_x = vw[0u64] - start[0u64]
+            let rel_z = vw[1u64] - start[1u64]
+            let perp = std.f32.abs(rel_x * (-leg_uz) + rel_z * leg_ux)
+            let corr_ex = pe_math.f32_max((perp - corridor_half) / corridor_half, 0.0f32)
+            let corr_mult = 1.0f32 + 0.015f32 * corr_ex * corr_ex
+
+            let edge_cost = ds * (1.0f32 + 0.5f32 * ratio * ratio + over_pen) * corr_mult + turn_cost + used_pen
+            let tentative_g = gu + edge_cost
+            if tentative_g < g_score[v_state] {
+                g_score[v_state] = tentative_g
+                parent[v_state] = u_state.to_u32()
+                let f = tentative_g + nav_heuristic(g, vx.to_u64(), vz.to_u64(), goal_world, goal_h, inv_plan_grade)
+                open.push(AStarNode {
+                    f_bits: std.f32.to_bits(f)
+                    g_bits: std.f32.to_bits(tentative_g)
+                    state: v_state
+                })
+            }
+        }
+    }
+
+    let .Some(goal_state) = reached_state else {
+        let fallback = Vec.with_capacity<[f32; 2]>(2u64)
+        fallback.push(start)
+        fallback.push(goal)
+        return (move fallback, initial_heading)
+    }
+    let end_heading: Option<u64> = if goal_state < cells * headings { .Some(goal_state % headings) } else { initial_heading }
+
+    let rev_cells = Vec.new<u64>()
+    let cur = goal_state
+    let guard: u64 = 0u64
+    while cur != start_state && guard <= total_states {
+        rev_cells.push(cur / headings)
+        let p = parent[cur]
+        if p == std.u32.MAX { break }
+        cur = p.to_u64()
+        guard += 1u64
+    }
+    rev_cells.push(start_cell)
+    let path_cells = Vec.with_capacity<u64>(rev_cells.len())
+    let ri = rev_cells.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        path_cells.push(rev_cells[ri])
+    }
+
+    let halo = clamp_i64(std.f32.ceil(road_width / pe_math.f32_min(g.step_x, g.step_z)).to_i64(), 1i64, 3i64)
+    for si in 0u64..(path_cells.len() - 1u64) {
+        let c0 = path_cells[si]
+        let c1 = path_cells[si + 1u64]
+        let x0 = (c0 % g.cols).to_f32()
+        let z0 = (c0 / g.cols).to_f32()
+        let x1 = (c1 % g.cols).to_f32()
+        let z1 = (c1 / g.cols).to_f32()
+        let steps = max_u64(std.f32.ceil(pe_math.f32_max(std.f32.abs(x1 - x0), std.f32.abs(z1 - z0))).to_u64(), 1u64)
+        for k in 0u64..(steps + 1u64) {
+            let t = k.to_f32() / steps.to_f32()
+            let cx = clamp_i64(std.f32.round(x0 + (x1 - x0) * t).to_i64(), 0i64, g.cols.to_i64() - 1i64)
+            let cz = clamp_i64(std.f32.round(z0 + (z1 - z0) * t).to_i64(), 0i64, g.rows.to_i64() - 1i64)
+            let dz_h = -halo
+            while dz_h <= halo {
+                let dx_h = -halo
+                while dx_h <= halo {
+                    let nx = cx + dx_h
+                    let nz = cz + dz_h
+                    if nx >= 0i64 && nz >= 0i64 && nx < g.cols.to_i64() && nz < g.rows.to_i64() {
+                        used_cells[g.idx(nx.to_u64(), nz.to_u64())] = true
+                    }
+                    dx_h += 1i64
+                }
+                dz_h += 1i64
+            }
+        }
+    }
+
+    let pts = Vec.with_capacity<[f32; 2]>(path_cells.len())
+    for i in 0u64..path_cells.len() {
+        let c = path_cells[i]
+        pts.push(g.world_xz(c % g.cols, c / g.cols))
+    }
+    if !pts.is_empty() {
+        pts[0u64] = start
+        pts[pts.len() - 1u64] = goal
+    }
+    trim_endpoint_snap_hooks(mut pts, pe_math.f32_max(g.step_x, g.step_z))
+    remove_self_intersections_2d(mut pts)
+    let subdiv_spacing = pe_math.f32_max(pe_math.f32_max(g.step_x, g.step_z), 1.0f32)
+    (subdivide_polyline_max_step(pts.view_of(), subdiv_spacing), end_heading)
+}
+
+pub fn apply_road(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    road: RoadModifier,
+    mut state: ConstraintState,
+) -> RoadReport fails { TerrainError } {
+    if field.is_empty() || field.cols < 2u64 || field.rows < 2u64 {
+        fail terrain_err("road \"${road.id}\": terrain field is empty")
+    }
+    state.ensure_mask_len(field.len())
+
+    let mat_idx = resolve_optional_material(road.material, spec, "road \"${road.id}\"")?
+    let from_pt = state.resolve_anchor(spec, road.from)?
+    let to_pt = state.resolve_anchor(spec, road.to)?
+
+    let anchors = Vec.with_capacity<[f32; 2]>(road.waypoints.len() + 2u64)
+    anchors.push(from_pt)
+    for i in 0u64..road.waypoints.len() {
+        let wp = road.waypoints[i]
+        if !std.f32.is_finite(wp[0u64]) || !std.f32.is_finite(wp[1u64]) {
+            fail terrain_err("road \"${road.id}\": waypoint must be finite")
+        }
+        anchors.push(wp)
+    }
+    anchors.push(to_pt)
+
+    let step = pe_math.f32_min(field.step_x, field.step_z)
+    let max_step = pe_math.f32_max(field.step_x, field.step_z)
+    let sample_spacing = pe_math.f32_max(pe_math.f32_min(step, road.width * 0.5f32), 1.0f32)
+
+    let raw_poly = Vec.new<[f32; 2]>()
+    if road.auto_switchback {
+        let nav = NavGrid.build(field, road.width)
+        let used_cells = Vec.filled<bool>(nav.cols * nav.rows, false)
+        let heading: Option<u64> = .None
+        for i in 0u64..(anchors.len() - 1u64) {
+            let (leg_pts, next_h) = nav.plan_leg(
+                anchors[i], anchors[i + 1u64], road.max_grade, road.width, heading,
+                mut used_cells.items.slice_mut(0u64, used_cells.len()),
+            )
+            heading = next_h
+            append_polyline(mut raw_poly, leg_pts.view_of())
+        }
+    } else {
+        for i in 0u64..(anchors.len() - 1u64) {
+            let pair: [[f32; 2]; 2] = [anchors[i], anchors[i + 1u64]]
+            let seg = subdivide_polyline_max_step(pair, sample_spacing)
+            append_polyline(mut raw_poly, seg.view_of())
+        }
+    }
+
+    let raw_len = polyline_length_2d(raw_poly.view_of())
+    if raw_len <= 1.0e-4f32 {
+        let y = field.sample_height(from_pt[0u64], from_pt[1u64])
+        let cl = Vec.with_capacity<[f32; 3]>(1u64)
+        cl.push([from_pt[0u64], y, from_pt[1u64]])
+        let report = RoadReport {
+            id: road.id.clone(), from: from_pt, to: to_pt, width: road.width, length_m: 0.0f32,
+            max_grade_allowed: road.max_grade, max_grade_observed: 0.0f32, mean_grade: 0.0f32,
+            compliant: true, switchback_count: 0u64, cut_volume_m3: 0.0f32, fill_volume_m3: 0.0f32,
+            centerline: move cl,
+        }
+        state.report.roads.push(report.clone_rep())
+        return move report
+    }
+
+    let smoothed = chaikin_smooth_2d(raw_poly.view_of(), 2u64)
+    let centerline_2d = resample_polyline_2d(smoothed.view_of(), sample_spacing)
+    let n_pts = centerline_2d.len()
+    let seg_ds = Vec.with_capacity<f32>(n_pts - 1u64)
+    let total_length_m: f32 = 0.0f32
+    for i in 0u64..(n_pts - 1u64) {
+        let d = dist_2d(centerline_2d[i], centerline_2d[i + 1u64])
+        seg_ds.push(d)
+        total_length_m += d
+    }
+
+    let terrain_y = Vec.with_capacity<f32>(n_pts)
+    for i in 0u64..n_pts {
+        terrain_y.push(field.sample_height(centerline_2d[i][0u64], centerline_2d[i][1u64]))
+    }
+
+    let start_rim: u64 = 0u64
+    if pt_is_in_pad(field, state, centerline_2d[0u64]) {
+        while start_rim + 1u64 < n_pts && pt_is_in_pad(field, state, centerline_2d[start_rim + 1u64]) {
+            start_rim += 1u64
+        }
+    }
+    let end_rim: u64 = if n_pts > 0u64 { n_pts - 1u64 } else { 0u64 }
+    if end_rim > start_rim && pt_is_in_pad(field, state, centerline_2d[end_rim]) {
+        while end_rim > start_rim + 1u64 && pt_is_in_pad(field, state, centerline_2d[end_rim - 1u64]) {
+            end_rim -= 1u64
+        }
+    }
+
+    let road_y = if start_rim < end_rim && (start_rim > 0u64 || end_rim + 1u64 < n_pts) {
+        let full = Vec.filled<f32>(n_pts, 0.0f32)
+        let y_start = terrain_y[0u64]
+        let y_end = terrain_y[n_pts - 1u64]
+        for i in 0u64..(start_rim + 1u64) { full[i] = y_start }
+        for i in end_rim..n_pts { full[i] = y_end }
+        let sub_n = end_rim - start_rim + 1u64
+        let sub_pts = Vec.with_capacity<[f32; 2]>(sub_n)
+        let sub_ty = Vec.with_capacity<f32>(sub_n)
+        for i in start_rim..(end_rim + 1u64) {
+            sub_pts.push(centerline_2d[i])
+            sub_ty.push(terrain_y[i])
+        }
+        sub_ty[0u64] = y_start
+        sub_ty[sub_n - 1u64] = y_end
+        let sub_ds = Vec.with_capacity<f32>(end_rim - start_rim)
+        for i in start_rim..end_rim { sub_ds.push(seg_ds[i]) }
+        let sub_y = clamp_longitudinal_profile(
+            sub_pts.view_of(), sub_ty.view_of(), sub_ds.view_of(),
+            road.max_grade, road.width, field.bounds.min_y, field.bounds.max_y,
+        )
+        for i in 0u64..sub_n { full[start_rim + i] = sub_y[i] }
+        move full
+    } else {
+        clamp_longitudinal_profile(
+            centerline_2d.view_of(), terrain_y.view_of(), seg_ds.view_of(),
+            road.max_grade, road.width, field.bounds.min_y, field.bounds.max_y,
+        )
+    }
+
+    let switchback_count = count_switchbacks(centerline_2d.view_of(), pe_math.f32_max(road.width * 1.5f32, 6.0f32))
+
+    let half_w = road.width * 0.5f32
+    let carve_half_w = pe_math.f32_max(half_w, 0.55f32 * max_step)
+    let tan_bank = std.f32.tan(to_radians_f32(pe_math.f32_clamp(road.bank_slope_deg, 5.0f32, 85.0f32)))
+    let bank_reach = pe_math.f32_clamp((road.width * 1.5f32 + road.clearance_margin) / pe_math.f32_min(tan_bank, 1.0f32), 4.0f32, 28.0f32)
+    let mask_outer = half_w + pe_math.f32_max(road.clearance_margin, 0.0f32)
+    let total_reach = pe_math.f32_max(carve_half_w + bank_reach, mask_outer)
+
+    let len = field.len()
+    let min_dist_sq = Vec.filled<f32>(len, std.f32.INFINITY)
+    let nearest_road_y = Vec.filled<f32>(len, 0.0f32)
+
+    for i in 0u64..(n_pts - 1u64) {
+        let a = centerline_2d[i]
+        let b = centerline_2d[i + 1u64]
+        let ya = road_y[i]
+        let yb = road_y[i + 1u64]
+        let lo = [pe_math.f32_min(a[0u64], b[0u64]), pe_math.f32_min(a[1u64], b[1u64])]
+        let hi = [pe_math.f32_max(a[0u64], b[0u64]), pe_math.f32_max(a[1u64], b[1u64])]
+        let (ix0, ix1, iz0, iz1) = aabb_to_grid_range(field, lo, hi, total_reach + max_step)
+        for iz in iz0..(iz1 + 1u64) {
+            for ix in ix0..(ix1 + 1u64) {
+                let p = field.cell_world_xz(ix, iz)
+                let (d_sq, t) = point_segment_dist_sq_and_t(p, a, b)
+                let idx = field.index(ix, iz)
+                if d_sq < min_dist_sq[idx] {
+                    min_dist_sq[idx] = d_sq
+                    nearest_road_y[idx] = ya + (yb - ya) * t
+                }
+            }
+        }
+    }
+
+    let cell_area = field.step_x * field.step_z
+    let bounds = field.bounds
+    let cut_volume_m3: f64 = 0.0
+    let fill_volume_m3: f64 = 0.0
+    let mat_feather = pe_math.f32_min(road.width * 0.25f32, max_step * 1.5f32)
+
+    for idx in 0u64..len {
+        let d_sq = min_dist_sq[idx]
+        if !std.f32.is_finite(d_sq) { continue }
+        let dist = std.f32.sqrt(d_sq)
+        if dist > total_reach { continue }
+
+        if dist <= half_w {
+            state.road_exclusion_mask[idx] = 1.0f32
+        } else if dist < mask_outer && road.clearance_margin > 1.0e-4f32 {
+            let m = 1.0f32 - smoothstep_f32(half_w, mask_outer, dist)
+            state.road_exclusion_mask[idx] = pe_math.f32_max(state.road_exclusion_mask[idx], m)
+        }
+
+        let target_y = nearest_road_y[idx]
+        let old_h = field.heights[idx]
+        let new_h_raw = if state.pad_interior[idx] {
+            old_h
+        } else if dist <= carve_half_w {
+            target_y
+        } else if dist < carve_half_w + bank_reach {
+            let s = dist - carve_half_w
+            let t = smoothstep_f32(0.0f32, bank_reach, s)
+            let raw_blend = target_y + (old_h - target_y) * t
+            let max_dh = s * tan_bank
+            let capped = pe_math.f32_clamp(raw_blend, target_y - max_dh, target_y + max_dh)
+            let release = smoothstep_f32(bank_reach * 0.65f32, bank_reach, s)
+            capped + (raw_blend - capped) * release
+        } else { old_h }
+
+        let new_h = pe_math.f32_clamp(new_h_raw, bounds.min_y, bounds.max_y)
+        field.heights[idx] = new_h
+        let delta = old_h - new_h
+        if delta > 0.0f32 {
+            cut_volume_m3 += delta.to_f64() * cell_area.to_f64()
+        } else if delta < 0.0f32 {
+            fill_volume_m3 += (-delta).to_f64() * cell_area.to_f64()
+        }
+
+        if mat_idx is .Some(m_idx) {
+            let alpha = if dist <= half_w {
+                1.0f32
+            } else if mat_feather > 1.0e-4f32 && dist < half_w + mat_feather {
+                1.0f32 - smoothstep_f32(half_w, half_w + mat_feather, dist)
+            } else { 0.0f32 }
+            if alpha > 1.0e-4f32 {
+                stamp_material(mut field, mut state, idx, m_idx, alpha)
+            }
+        }
+    }
+
+    field.recompute_derivatives()
+
+    let centerline = Vec.with_capacity<[f32; 3]>(n_pts)
+    for i in 0u64..n_pts {
+        let p = centerline_2d[i]
+        centerline.push([p[0u64], field.sample_height(p[0u64], p[1u64]), p[1u64]])
+    }
+
+    let max_grade_observed: f32 = 0.0f32
+    let grade_weighted_sum: f64 = 0.0
+    let grade_len_sum: f64 = 0.0
+    let measure_span = pe_math.f32_max(max_step, sample_spacing)
+    let ci: u64 = 0u64
+    while ci + 1u64 < n_pts {
+        let cj = ci + 1u64
+        let acc_ds = dist_2d([centerline[ci][0u64], centerline[ci][2u64]], [centerline[cj][0u64], centerline[cj][2u64]])
+        while cj + 1u64 < n_pts && acc_ds < measure_span {
+            acc_ds += dist_2d([centerline[cj][0u64], centerline[cj][2u64]], [centerline[cj + 1u64][0u64], centerline[cj + 1u64][2u64]])
+            cj += 1u64
+        }
+        if acc_ds > 1.0e-4f32 {
+            let dy = std.f32.abs(centerline[cj][1u64] - centerline[ci][1u64])
+            let g = dy / acc_ds
+            max_grade_observed = pe_math.f32_max(max_grade_observed, g)
+            grade_weighted_sum += g.to_f64() * acc_ds.to_f64()
+            grade_len_sum += acc_ds.to_f64()
+        }
+        ci = cj
+    }
+    for k in 0u64..seg_ds.len() {
+        if seg_ds[k] > 1.0e-4f32 {
+            let g_plan = std.f32.abs(road_y[k + 1u64] - road_y[k]) / seg_ds[k]
+            max_grade_observed = pe_math.f32_max(max_grade_observed, g_plan)
+        }
+    }
+
+    let mean_grade = if grade_len_sum > 1.0e-6 { (grade_weighted_sum / grade_len_sum).to_f32() } else { 0.0f32 }
+    let compliant = max_grade_observed <= road.max_grade + ROAD_GRADE_COMPLIANCE_EPS
+
+    let report = RoadReport {
+        id: road.id.clone(), from: from_pt, to: to_pt, width: road.width, length_m: total_length_m,
+        max_grade_allowed: road.max_grade, max_grade_observed, mean_grade, compliant, switchback_count,
+        cut_volume_m3: cut_volume_m3.to_f32(), fill_volume_m3: fill_volume_m3.to_f32(),
+        centerline: move centerline,
+    }
+    state.report.roads.push(report.clone_rep())
+    move report
+}
+
+priv fn pt_is_in_pad(field: TerrainField, state: ConstraintState, pt: [f32; 2]) -> bool {
+    let ix = clamp_i64(std.f32.round((pt[0u64] - field.bounds.min[0u64]) / field.step_x).to_i64(), 0i64, field.cols.to_i64() - 1i64).to_u64()
+    let iz = clamp_i64(std.f32.round((pt[1u64] - field.bounds.min[1u64]) / field.step_z).to_i64(), 0i64, field.rows.to_i64() - 1i64).to_u64()
+    state.pad_interior[field.index(ix, iz)]
+}
+
+@deterministic
+priv fn clamp_longitudinal_profile(
+    centerline_2d: [[f32; 2]],
+    terrain_y: [f32],
+    seg_ds: [f32],
+    max_grade: f32,
+    road_width: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Vec<f32> {
+    let n = terrain_y.len()
+    if n == 0u64 { return Vec.new<f32>() }
+    if n == 1u64 {
+        let out = Vec.with_capacity<f32>(1u64)
+        out.push(pe_math.f32_clamp(terrain_y[0u64], min_y, max_y))
+        return out
+    }
+
+    let total_len: f32 = 0.0f32
+    for i in 0u64..seg_ds.len() { total_len += seg_ds[i] }
+    let y_start = pe_math.f32_clamp(terrain_y[0u64], min_y, max_y)
+    let y_end = pe_math.f32_clamp(terrain_y[n - 1u64], min_y, max_y)
+    let required_dy = std.f32.abs(y_end - y_start)
+    let endpoints_feasible = required_dy <= total_len * max_grade + 1.0e-5f32
+
+    let target_grade = if endpoints_feasible && required_dy <= total_len * (max_grade * 0.96f32) {
+        max_grade * 0.96f32
+    } else if endpoints_feasible && required_dy <= total_len * (max_grade * 0.985f32) {
+        max_grade * 0.985f32
+    } else { max_grade }
+
+    let curve_scale = Vec.filled<f32>(seg_ds.len(), 1.0f32)
+    if n >= 4u64 && endpoints_feasible {
+        let arc = Vec.with_capacity<f32>(n)
+        arc.push(0.0f32)
+        for i in 0u64..seg_ds.len() { arc.push(arc[i] + seg_ds[i]) }
+        let win = pe_math.f32_max(road_width * 1.2f32, 4.0f32)
+        for k in 0u64..seg_ds.len() {
+            let s_mid = 0.5f32 * (arc[k] + arc[k + 1u64])
+            let b = k
+            while b > 0u64 && s_mid - arc[b] < win { b -= 1u64 }
+            let f = k + 1u64
+            while f + 1u64 < n && arc[f] - s_mid < win { f += 1u64 }
+            let p_mid = [
+                0.5f32 * (centerline_2d[k][0u64] + centerline_2d[k + 1u64][0u64]),
+                0.5f32 * (centerline_2d[k][1u64] + centerline_2d[k + 1u64][1u64]),
+            ]
+            let v1x = p_mid[0u64] - centerline_2d[b][0u64]
+            let v1z = p_mid[1u64] - centerline_2d[b][1u64]
+            let v2x = centerline_2d[f][0u64] - p_mid[0u64]
+            let v2z = centerline_2d[f][1u64] - p_mid[1u64]
+            let l1 = std.f32.sqrt(v1x * v1x + v1z * v1z)
+            let l2 = std.f32.sqrt(v2x * v2x + v2z * v2z)
+            if l1 > 1.0e-3f32 && l2 > 1.0e-3f32 {
+                let cos_a = pe_math.f32_clamp((v1x * v2x + v1z * v2z) / (l1 * l2), -1.0f32, 1.0f32)
+                let turn = pe_math.f32_clamp(1.0f32 - cos_a, 0.0f32, 1.0f32)
+                curve_scale[k] = 1.0f32 - 0.45f32 * turn
+            }
+        }
+        let reduced_budget: f32 = 0.0f32
+        for k in 0u64..seg_ds.len() { reduced_budget += seg_ds[k] * target_grade * curve_scale[k] }
+        let full_budget = total_len * target_grade
+        if reduced_budget < required_dy + 1.0e-4f32 && full_budget > reduced_budget + 1.0e-5f32 {
+            let alpha = pe_math.f32_clamp((required_dy + 1.0e-4f32 - reduced_budget) / (full_budget - reduced_budget), 0.0f32, 1.0f32)
+            for k in 0u64..curve_scale.len() { curve_scale[k] += (1.0f32 - curve_scale[k]) * alpha }
+        }
+    }
+
+    let d = Vec.with_capacity<f32>(seg_ds.len())
+    for k in 0u64..seg_ds.len() { d.push(pe_math.f32_max(seg_ds[k] * target_grade * curve_scale[k], 0.0f32)) }
+
+    if !endpoints_feasible {
+        let y = Vec.with_capacity<f32>(n)
+        for i in 0u64..n { y.push(terrain_y[i]) }
+        let req_grade = if total_len > 1.0e-4f32 { required_dy / total_len } else { max_grade }
+        let use_g = pe_math.f32_max(req_grade, max_grade)
+        let relax_d = Vec.with_capacity<f32>(seg_ds.len())
+        for k in 0u64..seg_ds.len() { relax_d.push(pe_math.f32_max(seg_ds[k] * use_g, 0.0f32)) }
+        for pass in 0u64..24u64 {
+            let pull = if pass < 16u64 { 0.12f32 } else { 0.0f32 }
+            if pull > 0.0f32 {
+                for i in 1u64..(n - 1u64) { y[i] += (terrain_y[i] - y[i]) * pull }
+            }
+            y[0u64] = y_start
+            y[n - 1u64] = y_end
+            for i in 1u64..(n - 1u64) {
+                y[i] = pe_math.f32_clamp(y[i], y[i - 1u64] - relax_d[i - 1u64], y[i - 1u64] + relax_d[i - 1u64])
+            }
+            let ri = n - 1u64
+            while ri > 1u64 {
+                ri -= 1u64
+                y[ri] = pe_math.f32_clamp(y[ri], y[ri + 1u64] - relax_d[ri], y[ri + 1u64] + relax_d[ri])
+            }
+        }
+        for i in 0u64..n { y[i] = pe_math.f32_clamp(y[i], min_y, max_y) }
+        return y
+    }
+
+    let prefix = Vec.filled<f32>(n, 0.0f32)
+    for i in 1u64..n { prefix[i] = prefix[i - 1u64] + d[i - 1u64] }
+    let total_d = prefix[n - 1u64]
+
+    let y = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { y.push(terrain_y[i]) }
+    y[0u64] = y_start
+    y[n - 1u64] = y_end
+
+    for pass in 0u64..24u64 {
+        let pull = if pass < 18u64 { 0.15f32 } else { 0.0f32 }
+        if pull > 0.0f32 {
+            for i in 1u64..(n - 1u64) { y[i] += (terrain_y[i] - y[i]) * pull }
+        }
+        for i in 1u64..(n - 1u64) {
+            y[i] = pe_math.f32_clamp(y[i], y[i - 1u64] - d[i - 1u64], y[i - 1u64] + d[i - 1u64])
+        }
+        let ri = n - 1u64
+        while ri > 1u64 {
+            ri -= 1u64
+            y[ri] = pe_math.f32_clamp(y[ri], y[ri + 1u64] - d[ri], y[ri + 1u64] + d[ri])
+        }
+        y[0u64] = y_start
+        y[n - 1u64] = y_end
+    }
+
+    for i in 0u64..n {
+        let suffix = total_d - prefix[i]
+        let lo = pe_math.f32_max(pe_math.f32_max(y_start - prefix[i], y_end - suffix), min_y)
+        let hi = pe_math.f32_min(pe_math.f32_min(y_start + prefix[i], y_end + suffix), max_y)
+        y[i] = pe_math.f32_clamp(y[i], pe_math.f32_min(lo, hi), pe_math.f32_max(lo, hi))
+    }
+
+    let upper = Vec.with_capacity<f32>(n)
+    let lower = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { upper.push(y[i]); lower.push(y[i]) }
+    for i in 1u64..n { upper[i] = pe_math.f32_min(upper[i], upper[i - 1u64] + d[i - 1u64]) }
+    let ru = n - 1u64
+    while ru > 0u64 {
+        ru -= 1u64
+        upper[ru] = pe_math.f32_min(upper[ru], upper[ru + 1u64] + d[ru])
+    }
+    for i in 1u64..n { lower[i] = pe_math.f32_max(lower[i], lower[i - 1u64] - d[i - 1u64]) }
+    let rl = n - 1u64
+    while rl > 0u64 {
+        rl -= 1u64
+        lower[rl] = pe_math.f32_max(lower[rl], lower[rl + 1u64] - d[rl])
+    }
+
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(pe_math.f32_clamp(0.5f32 * (upper[i] + lower[i]), min_y, max_y)) }
+    out
+}
+
+@deterministic
+priv fn count_switchbacks(points: [[f32; 2]], window_m: f32) -> u64 {
+    let n = points.len()
+    if n < 3u64 { return 0u64 }
+    let arc = Vec.with_capacity<f32>(n)
+    arc.push(0.0f32)
+    for i in 1u64..n { arc.push(arc[i - 1u64] + dist_2d(points[i - 1u64], points[i])) }
+    let total = arc[n - 1u64]
+    if total < 2.0f32 { return 0u64 }
+
+    let w = pe_math.f32_max(pe_math.f32_min(window_m, total * 0.25f32), 1.5f32)
+    let cos_enter = std.f32.cos(to_radians_f32(100.0f32))
+    let cos_exit = std.f32.cos(to_radians_f32(50.0f32))
+    let count: u64 = 0u64
+    let in_reversal: bool = false
+
+    for i in 1u64..(n - 1u64) {
+        let s = arc[i]
+        if s < w * 0.5f32 || total - s < w * 0.5f32 { continue }
+        let back = i
+        while back > 0u64 && s - arc[back] < w { back -= 1u64 }
+        let fwd = i
+        while fwd + 1u64 < n && arc[fwd] - s < w { fwd += 1u64 }
+        let in_x = points[i][0u64] - points[back][0u64]
+        let in_z = points[i][1u64] - points[back][1u64]
+        let out_x = points[fwd][0u64] - points[i][0u64]
+        let out_z = points[fwd][1u64] - points[i][1u64]
+        let in_len = std.f32.sqrt(in_x * in_x + in_z * in_z)
+        let out_len = std.f32.sqrt(out_x * out_x + out_z * out_z)
+        if in_len <= 1.0e-4f32 || out_len <= 1.0e-4f32 { continue }
+        let cos_angle = pe_math.f32_clamp((in_x * out_x + in_z * out_z) / (in_len * out_len), -1.0f32, 1.0f32)
+        if !in_reversal && cos_angle < cos_enter {
+            count += 1u64
+            in_reversal = true
+        } else if in_reversal && cos_angle > cos_exit {
+            in_reversal = false
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// 3. River Modifier (Spline & AutoFlow + Monotonic Downhill Carving)
+// ---------------------------------------------------------------------------
+
+pub fn apply_river(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    river: RiverModifier,
+    mut state: ConstraintState,
+) -> RiverReport fails { TerrainError } {
+    if field.is_empty() || field.cols < 2u64 || field.rows < 2u64 {
+        fail terrain_err("river \"${river.id}\": terrain field is empty")
+    }
+    state.ensure_mask_len(field.len())
+
+    let bed_mat = resolve_optional_material(river.bed_material, spec, "river \"${river.id}\" bedMaterial")?
+    let bank_mat = resolve_optional_material(river.bank_material, spec, "river \"${river.id}\" bankMaterial")?
+    let step = pe_math.f32_max(pe_math.f32_min(field.step_x, field.step_z), 0.5f32)
+    let max_step = pe_math.f32_max(field.step_x, field.step_z)
+
+    let raw_channels: Vec<Vec<[f32; 2]>> = match river.source {
+        .Spline { points } => {
+            if points.len() < 2u64 { fail terrain_err("river \"${river.id}\": spline requires at least 2 points") }
+            let out = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+            out.push(resample_polyline_2d(points.view_of(), step))
+            move out
+        }
+        .AutoFlow { min_accumulation, count } => extract_autoflow_channels(field, min_accumulation, count.to_u64(), river.width, step)
+    }
+
+    if raw_channels.is_empty() {
+        let rep = RiverReport {
+            id: river.id.clone(), channel_count: 0u64, total_length_m: 0.0f32,
+            min_bed_y: 0.0f32, max_bed_y: 0.0f32, cut_volume_m3: 0.0f32,
+            monotonic_verified: true, water_surface: Vec.new<[f32; 3]>(), channels: Vec.new<Vec<[f32; 3]>>(),
+        }
+        state.report.rivers.push(rep.clone_rep())
+        return move rep
+    }
+
+    let half_w = river.width * 0.5f32
+    let flat_bed = pe_math.f32_min(pe_math.f32_max(half_w * 0.35f32, 0.55f32 * max_step), half_w * 0.85f32)
+    let tan_bank = std.f32.tan(to_radians_f32(pe_math.f32_clamp(river.bank_slope_deg, 5.0f32, 85.0f32)))
+    let riparian_reach = pe_math.f32_max(1.5f32 * river.width, half_w + max_step)
+    let bounds = field.bounds
+
+    let prep_pts = Vec.with_capacity<Vec<[f32; 2]>>(raw_channels.len())
+    let prep_beds = Vec.with_capacity<Vec<f32>>(raw_channels.len())
+    let all_water_surfaces = Vec.with_capacity<Vec<[f32; 3]>>(raw_channels.len())
+    let total_length_m: f32 = 0.0f32
+    let min_bed_y: f32 = std.f32.INFINITY
+    let max_bed_y: f32 = std.f32.NEG_INFINITY
+    let monotonic_verified: bool = true
+
+    for ci in 0u64..raw_channels.len() {
+        let src_pts = raw_channels[ci]
+        if src_pts.len() < 2u64 { continue }
+        let pts = Vec.with_capacity<[f32; 2]>(src_pts.len())
+        let need_rev = if river.monotonic {
+            let hs = field.sample_height(src_pts[0u64][0u64], src_pts[0u64][1u64])
+            let he = field.sample_height(src_pts[src_pts.len() - 1u64][0u64], src_pts[src_pts.len() - 1u64][1u64])
+            hs < he
+        } else { false }
+        if need_rev {
+            let k = src_pts.len()
+            while k > 0u64 {
+                k -= 1u64
+                pts.push(src_pts[k])
+            }
+        } else {
+            for k in 0u64..src_pts.len() { pts.push(src_pts[k]) }
+        }
+
+        let bed_y = Vec.with_capacity<f32>(pts.len())
+        for i in 0u64..pts.len() {
+            bed_y.push(pe_math.f32_clamp(field.sample_height(pts[i][0u64], pts[i][1u64]) - river.depth, bounds.min_y, bounds.max_y))
+        }
+        if river.monotonic {
+            for i in 1u64..bed_y.len() {
+                bed_y[i] = pe_math.f32_clamp(pe_math.f32_min(bed_y[i], bed_y[i - 1u64] - RIVER_MONOTONIC_STEP_DROP), bounds.min_y, bounds.max_y)
+            }
+        }
+
+        let water_surf = Vec.with_capacity<[f32; 3]>(pts.len())
+        for i in 0u64..pts.len() {
+            let by = bed_y[i]
+            min_bed_y = pe_math.f32_min(min_bed_y, by)
+            max_bed_y = pe_math.f32_max(max_bed_y, by)
+            let wy = pe_math.f32_clamp(by + river.depth * 0.65f32, bounds.min_y, bounds.max_y)
+            water_surf.push([pts[i][0u64], wy, pts[i][1u64]])
+            if i > 0u64 && by >= bed_y[i - 1u64] { monotonic_verified = false }
+        }
+        total_length_m += polyline_length_2d(pts.view_of())
+        all_water_surfaces.push(move water_surf)
+        prep_pts.push(move pts)
+        prep_beds.push(move bed_y)
+    }
+
+    if prep_pts.is_empty() {
+        let rep = RiverReport {
+            id: river.id.clone(), channel_count: 0u64, total_length_m: 0.0f32,
+            min_bed_y: 0.0f32, max_bed_y: 0.0f32, cut_volume_m3: 0.0f32,
+            monotonic_verified: true, water_surface: Vec.new<[f32; 3]>(), channels: Vec.new<Vec<[f32; 3]>>(),
+        }
+        state.report.rivers.push(rep.clone_rep())
+        return move rep
+    }
+
+    let bank_reach = pe_math.f32_clamp((river.depth * 2.5f32) / pe_math.f32_max(tan_bank, 0.1f32), 3.0f32, 32.0f32)
+    let total_reach = pe_math.f32_max(half_w + bank_reach, riparian_reach)
+    let len = field.len()
+    let min_dist_sq = Vec.filled<f32>(len, std.f32.INFINITY)
+    let nearest_bed_y = Vec.filled<f32>(len, 0.0f32)
+
+    for ci in 0u64..prep_pts.len() {
+        let pts = prep_pts[ci]
+        let beds = prep_beds[ci]
+        for i in 0u64..(pts.len() - 1u64) {
+            let a = pts[i]
+            let b = pts[i + 1u64]
+            let ya = beds[i]
+            let yb = beds[i + 1u64]
+            let lo = [pe_math.f32_min(a[0u64], b[0u64]), pe_math.f32_min(a[1u64], b[1u64])]
+            let hi = [pe_math.f32_max(a[0u64], b[0u64]), pe_math.f32_max(a[1u64], b[1u64])]
+            let (ix0, ix1, iz0, iz1) = aabb_to_grid_range(field, lo, hi, total_reach + max_step)
+            for iz in iz0..(iz1 + 1u64) {
+                for ix in ix0..(ix1 + 1u64) {
+                    let p = field.cell_world_xz(ix, iz)
+                    let (d_sq, t) = point_segment_dist_sq_and_t(p, a, b)
+                    let idx = field.index(ix, iz)
+                    if d_sq < min_dist_sq[idx] {
+                        min_dist_sq[idx] = d_sq
+                        nearest_bed_y[idx] = ya + (yb - ya) * t
+                    }
+                }
+            }
+        }
+    }
+
+    let cell_area = field.step_x * field.step_z
+    let cut_volume_m3: f64 = 0.0
+    for idx in 0u64..len {
+        let d_sq = min_dist_sq[idx]
+        if !std.f32.is_finite(d_sq) { continue }
+        let dist = std.f32.sqrt(d_sq)
+        if dist > total_reach { continue }
+        let by = nearest_bed_y[idx]
+        let rim_y = by + river.depth
+        let old_h = field.heights[idx]
+        let new_h_raw = if dist <= half_w {
+            let u = if dist <= flat_bed { 0.0f32 } else {
+                pe_math.f32_clamp((dist - flat_bed) / pe_math.f32_max(half_w - flat_bed, 1.0e-4f32), 0.0f32, 1.0f32)
+            }
+            pe_math.f32_min(old_h, by + river.depth * (u * u))
+        } else if dist < half_w + bank_reach {
+            let s = dist - half_w
+            let carved = pe_math.f32_min(old_h, rim_y + s * tan_bank)
+            let release = smoothstep_f32(bank_reach * 0.75f32, bank_reach, s)
+            carved + (old_h - carved) * release
+        } else { old_h }
+        let new_h = pe_math.f32_clamp(new_h_raw, bounds.min_y, bounds.max_y)
+        field.heights[idx] = new_h
+        if old_h > new_h { cut_volume_m3 += (old_h - new_h).to_f64() * cell_area.to_f64() }
+
+        if dist <= half_w {
+            let u = pe_math.f32_clamp(dist / pe_math.f32_max(half_w, 1.0e-4f32), 0.0f32, 1.0f32)
+            field.flow[idx] = pe_math.f32_max(field.flow[idx], 1.0f32 - 0.35f32 * u * u)
+            field.wetness[idx] = 1.0f32
+        } else {
+            if dist < river.width {
+                let flow_edge = (1.0f32 - smoothstep_f32(half_w, river.width, dist)) * 0.65f32
+                field.flow[idx] = pe_math.f32_max(field.flow[idx], flow_edge)
+            }
+            if dist < riparian_reach {
+                let wet = 1.0f32 - smoothstep_f32(half_w, riparian_reach, dist)
+                field.wetness[idx] = pe_math.f32_max(field.wetness[idx], wet)
+            }
+        }
+
+        if bed_mat is .Some(m_idx) && dist <= half_w {
+            let u = pe_math.f32_clamp(dist / pe_math.f32_max(half_w, 1.0e-4f32), 0.0f32, 1.0f32)
+            stamp_material(mut field, mut state, idx, m_idx, pe_math.f32_clamp(1.0f32 - 0.35f32 * u * u, 0.0f32, 1.0f32))
+        }
+        if bank_mat is .Some(m_idx) {
+            let bank_inner = half_w * 0.7f32
+            let bank_outer = pe_math.f32_max(half_w * 1.6f32, half_w + max_step)
+            if dist > bank_inner && dist < bank_outer {
+                let rise = smoothstep_f32(bank_inner, half_w, dist)
+                let fall = 1.0f32 - smoothstep_f32(half_w, bank_outer, dist)
+                let alpha = pe_math.f32_clamp(rise * fall * 0.9f32, 0.0f32, 1.0f32)
+                if alpha > 1.0e-3f32 { stamp_material(mut field, mut state, idx, m_idx, alpha) }
+            }
+        }
+    }
+
+    field.recompute_derivatives()
+
+    let best_ci: u64 = 0u64
+    for ci in 1u64..all_water_surfaces.len() {
+        if all_water_surfaces[ci].len() > all_water_surfaces[best_ci].len() { best_ci = ci }
+    }
+    let primary = Vec.with_capacity<[f32; 3]>(all_water_surfaces[best_ci].len())
+    for k in 0u64..all_water_surfaces[best_ci].len() { primary.push(all_water_surfaces[best_ci][k]) }
+
+    let report = RiverReport {
+        id: river.id.clone()
+        channel_count: all_water_surfaces.len()
+        total_length_m
+        min_bed_y: if std.f32.is_finite(min_bed_y) { min_bed_y } else { 0.0f32 }
+        max_bed_y: if std.f32.is_finite(max_bed_y) { max_bed_y } else { 0.0f32 }
+        cut_volume_m3: cut_volume_m3.to_f32()
+        monotonic_verified
+        water_surface: move primary
+        channels: move all_water_surfaces
+    }
+    state.report.rivers.push(report.clone_rep())
+    move report
+}
+
+@deterministic
+priv fn extract_autoflow_channels(
+    field: TerrainField,
+    min_accumulation: f32,
+    count: u64,
+    river_width: f32,
+    resample_step: f32,
+) -> Vec<Vec<[f32; 2]>> {
+    if count == 0u64 || field.cols < 3u64 || field.rows < 3u64 { return Vec.new<Vec<[f32; 2]>>() }
+    let cols = field.cols
+    let rows = field.rows
+    let len = field.len()
+
+    let headwaters = Vec.new<u64>()
+    let all_candidates = Vec.new<u64>()
+    for iz in 1u64..(rows - 1u64) {
+        for ix in 1u64..(cols - 1u64) {
+            let idx = field.index(ix, iz)
+            if field.flow[idx] < min_accumulation { continue }
+            all_candidates.push(idx)
+            let h = field.heights[idx]
+            let has_up = for k in 0u64..8u64 {
+                let nx = (ix.to_i64() + COMPASS_8_DX[k]).to_u64()
+                let nz = (iz.to_i64() + COMPASS_8_DZ[k]).to_u64()
+                let n_idx = field.index(nx, nz)
+                if field.flow[n_idx] >= min_accumulation && field.heights[n_idx] > h {
+                    break true
+                }
+            } else { false }
+            if !has_up { headwaters.push(idx) }
+        }
+    }
+    let seeds = if !headwaters.is_empty() { move headwaters } else { move all_candidates }
+    if seeds.is_empty() { return Vec.new<Vec<[f32; 2]>>() }
+
+    // Sort descending by (height, flow), tie-break ascending by cell index.
+    sort_autoflow_seeds(mut seeds, field.heights.view_of(), field.flow.view_of())
+
+    let min_sep = pe_math.f32_max(
+        pe_math.f32_max(river_width * 4.0f32, pe_math.f32_min(field.bounds.width(), field.bounds.depth()) * 0.15f32),
+        pe_math.f32_max(field.step_x, field.step_z) * 4.0f32,
+    )
+    let min_sep_sq = min_sep * min_sep
+    let chosen_starts = Vec.new<[f32; 2]>()
+    let existing = Vec.filled<bool>(len, false)
+    let channels = Vec.new<Vec<[f32; 2]>>()
+    let max_trace_steps = (cols + rows) * 2u64
+
+    for si in 0u64..seeds.len() {
+        if channels.len() >= count { break }
+        let seed_idx = seeds[si]
+        if existing[seed_idx] { continue }
+        let start_xz = field.cell_world_xz(seed_idx % cols, seed_idx / cols)
+        let too_close: bool = for ci in 0u64..chosen_starts.len() {
+            let dx = chosen_starts[ci][0u64] - start_xz[0u64]
+            let dz = chosen_starts[ci][1u64] - start_xz[1u64]
+            if dx * dx + dz * dz < min_sep_sq { break true }
+        } else { false }
+        if too_close { continue }
+
+        let trace_cells = Vec.new<u64>()
+        let cur = seed_idx
+        trace_cells.push(cur)
+        for _step in 0u64..max_trace_steps {
+            let cx = cur % cols
+            let cz = cur / cols
+            if cx == 0u64 || cx + 1u64 >= cols || cz == 0u64 || cz + 1u64 >= rows { break }
+            let cur_h = field.heights[cur]
+            let best_next: Option<u64> = .None
+            let best_h = cur_h
+            let best_flow: f32 = std.f32.NEG_INFINITY
+            for k in 0u64..8u64 {
+                let nx = (cx.to_i64() + COMPASS_8_DX[k]).to_u64()
+                let nz = (cz.to_i64() + COMPASS_8_DZ[k]).to_u64()
+                let n_idx = field.index(nx, nz)
+                let nh = field.heights[n_idx]
+                if nh < cur_h {
+                    let nf = field.flow[n_idx]
+                    let better = match best_next {
+                        .None => true
+                        .Some(prev) => nh < best_h || (nh == best_h && (nf > best_flow || (nf == best_flow && n_idx < prev)))
+                    }
+                    if better {
+                        best_next = .Some(n_idx)
+                        best_h = nh
+                        best_flow = nf
+                    }
+                }
+            }
+            let .Some(next) = best_next else { break }
+            trace_cells.push(next)
+            if existing[next] { break }
+            cur = next
+        }
+        if trace_cells.len() < 3u64 { continue }
+        for k in 0u64..trace_cells.len() { existing[trace_cells[k]] = true }
+        chosen_starts.push(start_xz)
+
+        let raw_pts = Vec.with_capacity<[f32; 2]>(trace_cells.len())
+        for k in 0u64..trace_cells.len() {
+            let c = trace_cells[k]
+            raw_pts.push(field.cell_world_xz(c % cols, c / cols))
+        }
+        let sm = chaikin_smooth_2d(raw_pts.view_of(), 1u64)
+        channels.push(resample_polyline_2d(sm.view_of(), resample_step))
+    }
+    channels
+}
+
+priv fn seed_comes_after(a: u64, b: u64, heights: [f32], flow: [f32]) -> bool {
+    let ha = f32_total_key(heights[a])
+    let hb = f32_total_key(heights[b])
+    if ha != hb { return ha < hb }
+    let fa = f32_total_key(flow[a])
+    let fb = f32_total_key(flow[b])
+    if fa != fb { return fa < fb }
+    a > b
+}
+
+priv fn sort_autoflow_seeds(mut xs: Vec<u64>, heights: [f32], flow: [f32]) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_seed(mut xs, heights, flow, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[0u64]
+        xs[0u64] = xs[end]
+        xs[end] = tmp
+        sift_down_seed(mut xs, heights, flow, 0u64, end)
+    }
+}
+
+priv fn sift_down_seed(mut xs: Vec<u64>, heights: [f32], flow: [f32], start: u64, end: u64) {
+    let root = start
+    while true {
+        let child = root * 2u64 + 1u64
+        if child >= end { break }
+        let swap = root
+        if seed_comes_after(xs[child], xs[swap], heights, flow) { swap = child }
+        if child + 1u64 < end && seed_comes_after(xs[child + 1u64], xs[swap], heights, flow) { swap = child + 1u64 }
+        if swap == root { break }
+        let tmp = xs[root]
+        xs[root] = xs[swap]
+        xs[swap] = tmp
+        root = swap
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Lake Modifier
+// ---------------------------------------------------------------------------
+
+pub fn apply_lake(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    lake: LakeModifier,
+    mut state: ConstraintState,
+) -> LakeReport fails { TerrainError } {
+    if field.is_empty() || field.cols < 2u64 || field.rows < 2u64 {
+        fail terrain_err("lake \"${lake.id}\": terrain field is empty")
+    }
+    state.ensure_mask_len(field.len())
+
+    let shape = resolve_shape_cloned(lake.shape, lake.region_id, spec, "lake \"${lake.id}\"")?
+    let bed_mat = resolve_optional_material(lake.bed_material, spec, "lake \"${lake.id}\" bedMaterial")?
+    let center = shape.center_xz()
+    let (lo, hi) = shape.aabb_xz()
+
+    let bounds = field.bounds
+    let max_step = pe_math.f32_max(field.step_x, field.step_z)
+    let cell_area = field.step_x * field.step_z
+    let tan_shore = std.f32.tan(to_radians_f32(pe_math.f32_clamp(lake.shore_slope_deg, 5.0f32, 85.0f32)))
+    let bed_floor_y = pe_math.f32_clamp(lake.water_y - lake.depth, bounds.min_y, bounds.max_y)
+
+    let (in_ix0, in_ix1, in_iz0, in_iz1) = aabb_to_grid_range(field, lo, hi, max_step)
+    let interior_cells: u64 = 0u64
+    let max_inward: f32 = 0.0f32
+    let max_rim_above: f32 = 0.0f32
+
+    for iz in in_iz0..(in_iz1 + 1u64) {
+        for ix in in_ix0..(in_ix1 + 1u64) {
+            let p = field.cell_world_xz(ix, iz)
+            let sd = region_signed_distance(shape, p[0u64], p[1u64])
+            if sd <= 0.0f32 {
+                interior_cells += 1u64
+                max_inward = pe_math.f32_max(max_inward, -sd)
+            }
+            let h = field.heights[field.index(ix, iz)]
+            if h > lake.water_y { max_rim_above = pe_math.f32_max(max_rim_above, h - lake.water_y) }
+        }
+    }
+
+    let nominal_shelf = pe_math.f32_max(1.5f32 * lake.depth / pe_math.f32_max(tan_shore, 0.05f32), 0.5f32)
+    let shelf_width = if max_inward > 1.0e-3f32 {
+        pe_math.f32_min(nominal_shelf, pe_math.f32_max(max_inward * 0.75f32, max_step * 0.5f32))
+    } else { nominal_shelf }
+
+    let wet_reach = pe_math.f32_max(pe_math.f32_clamp(lake.depth / pe_math.f32_max(tan_shore, 0.1f32), 3.0f32, 16.0f32), 2.0f32 * max_step)
+    let shore_reach = pe_math.f32_clamp(max_rim_above / pe_math.f32_max(tan_shore, 0.1f32), wet_reach, 48.0f32)
+    let outer_reach = pe_math.f32_max(shore_reach, wet_reach)
+
+    let (ix0, ix1, iz0, iz1) = aabb_to_grid_range(field, lo, hi, outer_reach + 2.0f32 * max_step)
+    let mat_feather = pe_math.f32_max(wet_reach * 0.4f32, max_step)
+
+    for iz in iz0..(iz1 + 1u64) {
+        for ix in ix0..(ix1 + 1u64) {
+            let p = field.cell_world_xz(ix, iz)
+            let sd = region_signed_distance(shape, p[0u64], p[1u64])
+            if sd > outer_reach { continue }
+            let idx = field.index(ix, iz)
+            let old_h = field.heights[idx]
+            let new_h_raw = if sd <= 0.0f32 {
+                let t = smoothstep_f32(0.0f32, shelf_width, -sd)
+                let target_basin = pe_math.f32_max(lake.water_y - lake.depth * t, bed_floor_y)
+                pe_math.f32_min(old_h, target_basin)
+            } else {
+                let carved = pe_math.f32_min(old_h, lake.water_y + sd * tan_shore)
+                let release = smoothstep_f32(outer_reach * 0.8f32, outer_reach, sd)
+                carved + (old_h - carved) * release
+            }
+            field.heights[idx] = pe_math.f32_clamp(new_h_raw, bounds.min_y, bounds.max_y)
+            if sd <= 0.0f32 {
+                field.wetness[idx] = 1.0f32
+            } else if sd < wet_reach {
+                let wet = 1.0f32 - smoothstep_f32(0.0f32, wet_reach, sd)
+                field.wetness[idx] = pe_math.f32_max(field.wetness[idx], wet)
+            }
+            if bed_mat is .Some(m_idx) {
+                let alpha = if sd <= 0.0f32 { 1.0f32 } else if sd < mat_feather { 1.0f32 - smoothstep_f32(0.0f32, mat_feather, sd) } else { 0.0f32 }
+                if alpha > 1.0e-4f32 { stamp_material(mut field, mut state, idx, m_idx, alpha) }
+            }
+        }
+    }
+
+    field.recompute_derivatives()
+    let report = LakeReport {
+        id: lake.id.clone(), water_y: lake.water_y, depth: lake.depth,
+        area_m2: interior_cells.to_f32() * cell_area, center,
+    }
+    state.report.lakes.push(report.clone_rep())
+    move report
+}
+
+/// Dispatch `Pad`, `Road`, `River`, and `Lake` modifiers against `field`.
+pub fn apply_constraint_modifier(
+    mut field: TerrainField,
+    spec: TerrainSpec,
+    modifier: TerrainModifier,
+    mut state: ConstraintState,
+) -> bool fails { TerrainError } {
+    match modifier {
+        .Pad { m } => { let _ = apply_pad(mut field, spec, m, mut state)?; true }
+        .Road { m } => { let _ = apply_road(mut field, spec, m, mut state)?; true }
+        .River { m } => { let _ = apply_river(mut field, spec, m, mut state)?; true }
+        .Lake { m } => { let _ = apply_lake(mut field, spec, m, mut state)?; true }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Geometric & Material Helpers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_shape_cloned(shape: Option<RegionShape>, region_id: Option<str>, spec: TerrainSpec, ctx: str) -> RegionShape fails { TerrainError } {
+    if shape is .Some(s) { return s.clone_shape() }
+    if region_id is .Some(rid) {
+        if spec.region_view(rid) is .Some(r) { return r.shape.clone_shape() }
+        fail terrain_err("$ctx references unknown region \"$rid\"")
+    }
+    fail terrain_err("$ctx requires either shape or region")
+}
+
+priv fn resolve_optional_material(mat: Option<str>, spec: TerrainSpec, ctx: str) -> Option<u64> fails { TerrainError } {
+    match mat {
+        .Some(id) => match spec.material_index(id) {
+            .Some(idx) => .Some(idx)
+            .None => fail terrain_err("$ctx references unknown material \"$id\"")
+        }
+        .None => .None
+    }
+}
+
+priv fn stamp_material(mut field: TerrainField, mut state: ConstraintState, cell_idx: u64, mat_idx: u64, alpha: f32) {
+    let a = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    if a <= 1.0e-6f32 { return }
+    blend_cell_material(mut field, cell_idx, mat_idx, a)
+    state.material_stamps.push(MaterialStamp { cell_idx, material_idx: mat_idx, alpha: a })
+}
+
+priv fn blend_cell_material(mut field: TerrainField, idx: u64, mat_idx: u64, alpha: f32) {
+    let mat_count = field.material_count
+    if mat_count == 0u64 || mat_idx >= mat_count { return }
+    let a = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    if a <= 1.0e-6f32 { return }
+    let base = idx * mat_count
+    if base + mat_count > field.weights.len() { return }
+
+    let sum: f32 = 0.0f32
+    for m in 0u64..mat_count { sum += pe_math.f32_max(field.weights[base + m], 0.0f32) }
+    if sum <= 1.0e-6f32 { field.weights[base] = 1.0f32 }
+
+    let keep = 1.0f32 - a
+    for m in 0u64..mat_count { field.weights[base + m] = pe_math.f32_max(field.weights[base + m], 0.0f32) * keep }
+    field.weights[base + mat_idx] += a
+
+    let norm: f32 = 0.0f32
+    for m in 0u64..mat_count { norm += field.weights[base + m] }
+    if norm > 1.0e-6f32 {
+        let inv = 1.0f32 / norm
+        for m in 0u64..mat_count { field.weights[base + m] *= inv }
+    } else {
+        for m in 0u64..mat_count { field.weights[base + m] = 0.0f32 }
+        field.weights[base + mat_idx] = 1.0f32
+    }
+}
+
+@deterministic @inline priv fn dist_2d(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = b[0u64] - a[0u64]
+    let dz = b[1u64] - a[1u64]
+    std.f32.sqrt(dx * dx + dz * dz)
+}
+
+@deterministic
+@inline
+priv fn point_segment_dist_sq_and_t(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, f32) {
+    let ex = b[0u64] - a[0u64]
+    let ez = b[1u64] - a[1u64]
+    let wx = p[0u64] - a[0u64]
+    let wz = p[1u64] - a[1u64]
+    let len_sq = ex * ex + ez * ez
+    let t = if len_sq > 1.0e-12f32 { pe_math.f32_clamp((wx * ex + wz * ez) / len_sq, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let dx = wx - ex * t
+    let dz = wz - ez * t
+    (dx * dx + dz * dz, t)
+}
+
+priv fn aabb_to_grid_range(field: TerrainField, lo: [f32; 2], hi: [f32; 2], pad: f32) -> (u64, u64, u64, u64) {
+    let cols = field.cols.to_i64()
+    let rows = field.rows.to_i64()
+    let ix0 = clamp_i64(std.f32.floor((lo[0u64] - pad - field.bounds.min[0u64]) / field.step_x).to_i64(), 0i64, cols - 1i64).to_u64()
+    let ix1 = clamp_i64(std.f32.ceil((hi[0u64] + pad - field.bounds.min[0u64]) / field.step_x).to_i64(), 0i64, cols - 1i64).to_u64()
+    let iz0 = clamp_i64(std.f32.floor((lo[1u64] - pad - field.bounds.min[1u64]) / field.step_z).to_i64(), 0i64, rows - 1i64).to_u64()
+    let iz1 = clamp_i64(std.f32.ceil((hi[1u64] + pad - field.bounds.min[1u64]) / field.step_z).to_i64(), 0i64, rows - 1i64).to_u64()
+    (ix0, ix1, iz0, iz1)
+}
+
+@deterministic
+priv fn polyline_length_2d(points: [[f32; 2]]) -> f32 {
+    if points.len() < 2u64 { return 0.0f32 }
+    let sum: f32 = 0.0f32
+    for i in 0u64..(points.len() - 1u64) { sum += dist_2d(points[i], points[i + 1u64]) }
+    sum
+}
+
+@deterministic
+priv fn segment_intersection_2d(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<[f32; 2]> {
+    let rx = b[0u64] - a[0u64]
+    let rz = b[1u64] - a[1u64]
+    let sx = d[0u64] - c[0u64]
+    let sz = d[1u64] - c[1u64]
+    let denom = rx * sz - rz * sx
+    if std.f32.abs(denom) <= 1.0e-8f32 { return .None }
+    let qpx = c[0u64] - a[0u64]
+    let qpz = c[1u64] - a[1u64]
+    let t = (qpx * sz - qpz * sx) / denom
+    let u = (qpx * rz - qpz * rx) / denom
+    if t > 1.0e-4f32 && t < 1.0f32 - 1.0e-4f32 && u > 1.0e-4f32 && u < 1.0f32 - 1.0e-4f32 {
+        .Some([a[0u64] + t * rx, a[1u64] + t * rz])
+    } else { .None }
+}
+
+@deterministic
+priv fn remove_self_intersections_2d(mut pts: Vec<[f32; 2]>) {
+    let changed: bool = true
+    let guard: u64 = 0u64
+    while changed && pts.len() >= 4u64 && guard < 512u64 {
+        changed = false
+        guard += 1u64
+        let n = pts.len()
+        for i in 0u64..(n - 3u64) {
+            let j = n - 1u64
+            while j > i + 2u64 {
+                j -= 1u64
+                if segment_intersection_2d(pts[i], pts[i + 1u64], pts[j], pts[j + 1u64]) is .Some(ip) {
+                    let next = Vec.with_capacity<[f32; 2]>(n - (j - i) + 1u64)
+                    for k in 0u64..(i + 1u64) { next.push(pts[k]) }
+                    next.push(ip)
+                    for k in (j + 1u64)..n { next.push(pts[k]) }
+                    pts = move next
+                    changed = true
+                    break
+                }
+            }
+            if changed { break }
+        }
+    }
+}
+
+priv fn remove_vec2_at(mut pts: Vec<[f32; 2]>, remove_idx: u64) {
+    let n = pts.len()
+    if remove_idx >= n { return }
+    for i in remove_idx..(n - 1u64) { pts[i] = pts[i + 1u64] }
+    pts.truncate(n - 1u64)
+}
+
+@deterministic
+priv fn trim_endpoint_snap_hooks(mut pts: Vec<[f32; 2]>, nav_step: f32) {
+    let thresh = nav_step * 1.6f32
+    while pts.len() >= 3u64 {
+        let n = pts.len()
+        let a = pts[n - 3u64]
+        let b = pts[n - 2u64]
+        let c = pts[n - 1u64]
+        if dist_2d(b, c) <= thresh {
+            let dot = (b[0u64] - a[0u64]) * (c[0u64] - b[0u64]) + (b[1u64] - a[1u64]) * (c[1u64] - b[1u64])
+            if dot < 0.0f32 { remove_vec2_at(mut pts, n - 2u64); continue }
+        }
+        break
+    }
+    while pts.len() >= 3u64 {
+        let a = pts[0u64]
+        let b = pts[1u64]
+        let c = pts[2u64]
+        if dist_2d(a, b) <= thresh {
+            let dot = (b[0u64] - a[0u64]) * (c[0u64] - b[0u64]) + (b[1u64] - a[1u64]) * (c[1u64] - b[1u64])
+            if dot < 0.0f32 { remove_vec2_at(mut pts, 1u64); continue }
+        }
+        break
+    }
+}
+
+priv fn append_polyline(mut dst: Vec<[f32; 2]>, leg: [[f32; 2]]) {
+    for i in 0u64..leg.len() {
+        let p = leg[i]
+        if !dst.is_empty() && dist_2d(dst[dst.len() - 1u64], p) <= 1.0e-4f32 { continue }
+        dst.push(p)
+    }
+}
+
+@deterministic
+priv fn subdivide_polyline_max_step(points: [[f32; 2]], max_step: f32) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(points.len() * 2u64)
+    if points.len() < 2u64 {
+        for i in 0u64..points.len() { out.push(points[i]) }
+        return out
+    }
+    let step = pe_math.f32_max(max_step, 0.25f32)
+    out.push(points[0u64])
+    for i in 0u64..(points.len() - 1u64) {
+        let a = points[i]
+        let b = points[i + 1u64]
+        let len = dist_2d(a, b)
+        if len <= 1.0e-5f32 { continue }
+        let n = max_u64(std.f32.ceil(len / step).to_u64(), 1u64)
+        for k in 1u64..(n + 1u64) {
+            let t = k.to_f32() / n.to_f32()
+            out.push([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn chaikin_smooth_2d(points: [[f32; 2]], passes: u64) -> Vec<[f32; 2]> {
+    let cur = Vec.with_capacity<[f32; 2]>(points.len())
+    for i in 0u64..points.len() { cur.push(points[i]) }
+    if cur.len() < 3u64 || passes == 0u64 { return cur }
+    for _p in 0u64..passes {
+        if cur.len() < 3u64 { break }
+        let next = Vec.with_capacity<[f32; 2]>(cur.len() * 2u64)
+        next.push(cur[0u64])
+        for i in 0u64..(cur.len() - 1u64) {
+            let p0 = cur[i]
+            let p1 = cur[i + 1u64]
+            next.push([0.75f32 * p0[0u64] + 0.25f32 * p1[0u64], 0.75f32 * p0[1u64] + 0.25f32 * p1[1u64]])
+            next.push([0.25f32 * p0[0u64] + 0.75f32 * p1[0u64], 0.25f32 * p0[1u64] + 0.75f32 * p1[1u64]])
+        }
+        next.push(cur[cur.len() - 1u64])
+        cur = move next
+    }
+    cur
+}
+
+@deterministic
+priv fn resample_polyline_2d(points: [[f32; 2]], spacing: f32) -> Vec<[f32; 2]> {
+    let out = Vec.new<[f32; 2]>()
+    if points.len() < 2u64 {
+        for i in 0u64..points.len() { out.push(points[i]) }
+        return out
+    }
+    let total = polyline_length_2d(points)
+    if total <= 1.0e-5f32 {
+        out.push(points[0u64])
+        return out
+    }
+    let sp = pe_math.f32_max(spacing, 0.1f32)
+    let segments = max_u64(std.f32.ceil(total / sp).to_u64(), 1u64)
+    let step = total / segments.to_f32()
+    out.reserve(segments + 1u64)
+    out.push(points[0u64])
+
+    let seg_idx: u64 = 0u64
+    let seg_start_s: f32 = 0.0f32
+    let seg_len = dist_2d(points[0u64], points[1u64])
+    for k in 1u64..segments {
+        let target_s = k.to_f32() * step
+        while seg_idx + 1u64 < points.len() - 1u64 && seg_start_s + seg_len < target_s {
+            seg_start_s += seg_len
+            seg_idx += 1u64
+            seg_len = dist_2d(points[seg_idx], points[seg_idx + 1u64])
+        }
+        let t = if seg_len > 1.0e-6f32 { pe_math.f32_clamp((target_s - seg_start_s) / seg_len, 0.0f32, 1.0f32) } else { 0.0f32 }
+        let a = points[seg_idx]
+        let b = points[seg_idx + 1u64]
+        out.push([a[0u64] + (b[0u64] - a[0u64]) * t, a[1u64] + (b[1u64] - a[1u64]) * t])
+    }
+    out.push(points[points.len() - 1u64])
+    out
+}

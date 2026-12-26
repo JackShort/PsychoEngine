@@ -1,0 +1,520 @@
+/// Pure-Venom G12 Conformance Fixture (`world.EchoGame`, `caps: []`, zero FFI).
+///
+/// 1:1 port of `tests/fixtures/echo.psy` + `echo.game.psy` + `echo.modules/{plate.psy, rewind.psy}`:
+/// - Two pressure switches (`left`, `right`) driven by batched `pads` behavior (`onTrigger`, `onBatch`)
+/// - Player movement + Space-bar path recording (`budget` 120-tick timer, `cancel` on early release)
+/// - Pooled `afterimage` prefab spawned on release, retracing recorded positions in reverse (`rewind`
+///   behavior: `onSpawn`, `onMessage`, `onTick`, `onTimer`, `onDestroy` + `dissolve` & `expired`)
+/// - Gate opening once both switches are simultaneously held (`links >= 7`) with audio cues & UI!
+/// - Supports Baku-style `ScriptAbiTag` hot-reload (`snapshot_state_json` / `restore_state_json`).
+namespace world
+
+priv const ECHO_STATE_SCHEMA: str = "echo.state.v1:path,recording,previous,stale,links,releases,x,left,right,open,ranOut"
+
+/// Persistent canonical world state for `EchoGame` (serializable for BLAKE3 digest & hot-reload).
+pub struct EchoState {
+    pub path: Vec<[f32; 3]>
+    pub recording: bool
+    pub previous: Option<ActorRef>
+    pub stale: bool
+    pub links: u32
+    pub releases: u32
+    pub x: f64
+    pub left_player: bool
+    pub left_copy: bool
+    pub right_player: bool
+    pub right_copy: bool
+    pub open: bool
+    pub ran_out: bool
+}
+
+pub fn EchoState.default() -> EchoState {
+    EchoState {
+        path: Vec.new<[f32; 3]>()
+        recording: false
+        previous: .None
+        stale: false
+        links: 0u32
+        releases: 0u32
+        x: -3.0
+        left_player: false
+        left_copy: false
+        right_player: false
+        right_copy: false
+        open: false
+        ran_out: false
+    }
+}
+
+pub fn EchoState.clone_echo(s: EchoState) -> EchoState {
+    let p = Vec.with_capacity<[f32; 3]>(s.path.len())
+    for i in 0u64..s.path.len() { p.push(s.path[i]) }
+    EchoState {
+        path: move p
+        recording: s.recording
+        previous: match s.previous { .Some(r) => .Some(r.clone_ref()), .None => .None }
+        stale: s.stale
+        links: s.links
+        releases: s.releases
+        x: s.x
+        left_player: s.left_player
+        left_copy: s.left_copy
+        right_player: s.right_player
+        right_copy: s.right_copy
+        open: s.open
+        ran_out: s.ran_out
+    }
+}
+
+/// Pure-Venom `GameplayModule` implementing the full G12 `Echo` puzzle & both behavior modules.
+pub struct EchoGame {
+    pub state: EchoState
+    pub revision: u32
+    pub layout_schema: str
+}
+
+pub fn EchoGame.new() -> EchoGame {
+    EchoGame {
+        state: EchoState.default()
+        revision: 1u32
+        layout_schema: ECHO_STATE_SCHEMA
+    }
+}
+
+pub fn EchoGame.with_revision(rev: u32, schema: str) -> EchoGame {
+    EchoGame {
+        state: EchoState.default()
+        revision: rev
+        layout_schema: schema.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact JSON helpers for canonical state / behavior payloads
+// ---------------------------------------------------------------------------
+
+priv fn echo_j_bool(v: std.json.Value, key: str, def: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => def
+    }
+}
+
+priv fn echo_j_f64(v: std.json.Value, key: str, def: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(.Number { value }) => std.num.parse_f64(value.text) catch { std.Malformed => def }
+        _ => def
+    }
+}
+
+priv fn echo_j_u32(v: std.json.Value, key: str, def: u32) -> u32 {
+    let f = echo_j_f64(v, key, def.to_f64())
+    if f < 0.0 { 0u32 } else { f.to_u32() }
+}
+
+priv fn echo_j_str(v: std.json.Value, key: str, def: str) -> str {
+    match v.get_view(key) {
+        .Some(.Str { value }) => value.clone()
+        _ => def.clone()
+    }
+}
+
+priv fn echo_parse_path(v: std.json.Value) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: coords } => {
+                        if coords.len() >= 3u64 {
+                            let c0 = match coords[0u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }, _ => 0.0 }
+                            let c1 = match coords[1u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }, _ => 0.0 }
+                            let c2 = match coords[2u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }, _ => 0.0 }
+                            out.push([c0.to_f32(), c1.to_f32(), c2.to_f32()])
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn echo_encode_path(path: [[f32; 3]]) -> str {
+    let jb = JsonBuf.with_capacity(path.len() * 24u64 + 8u64)
+    jb.push_byte(91u8)
+    for i in 0u64..path.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_f32_3(path[i])
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn echo_encode_pressure(player: bool, copy: bool) -> str {
+    let jb = JsonBuf.with_capacity(40u64)
+    jb.push_raw("{\"player\":")
+    jb.push_bool(player)
+    jb.push_raw(",\"copy\":")
+    jb.push_bool(copy)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn echo_encode_plate_state(player: bool, copy: bool, dirty: bool) -> str {
+    let jb = JsonBuf.with_capacity(56u64)
+    jb.push_raw("{\"player\":")
+    jb.push_bool(player)
+    jb.push_raw(",\"copy\":")
+    jb.push_bool(copy)
+    jb.push_raw(",\"dirty\":")
+    jb.push_bool(dirty)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn echo_encode_rewind_state(positions: [[f32; 3]], started: bool, done: bool) -> str {
+    let jb = JsonBuf.with_capacity(positions.len() * 24u64 + 48u64)
+    jb.push_raw("{\"positions\":")
+    jb.push_raw(echo_encode_path(positions))
+    jb.push_raw(",\"started\":")
+    jb.push_bool(started)
+    jb.push_raw(",\"done\":")
+    jb.push_bool(done)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn echo_encode_gen_detail(gen: u32) -> str {
+    let jb = JsonBuf.with_capacity(32u64)
+    jb.push_raw("{\"generation\":")
+    jb.push_u64(gen.to_u64())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+impl GameplayModule for EchoGame {
+    fn abi_tag(m: EchoGame) -> ScriptAbiTag {
+        ScriptAbiTag.new("echo.game.venom", m.layout_schema, SCRIPT_FLAG_DETERMINISTIC | SCRIPT_FLAG_HOT_RELOADABLE)
+    }
+
+    fn module_id(_m: EchoGame) -> str { "echo.game.venom" }
+
+    fn clone_module(m: EchoGame) -> EchoGame {
+        EchoGame {
+            state: m.state.clone_echo()
+            revision: m.revision
+            layout_schema: m.layout_schema.clone()
+        }
+    }
+
+    fn snapshot_state_json(m: EchoGame) -> str {
+        let s = m.state
+        let jb = JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"path\":")
+        jb.push_raw(echo_encode_path(s.path.view_of()))
+        jb.push_raw(",\"recording\":")
+        jb.push_bool(s.recording)
+        jb.push_raw(",\"previous\":")
+        match s.previous {
+            .None => jb.push_raw("null")
+            .Some(r) => {
+                jb.push_raw("{\"world\":")
+                jb.push_str(r.world_id)
+                jb.push_raw(",\"id\":")
+                jb.push_str(r.id)
+                jb.push_raw(",\"generation\":")
+                jb.push_u64(r.generation.to_u64())
+                jb.push_byte(125u8)
+            }
+        }
+        jb.push_raw(",\"stale\":")
+        jb.push_bool(s.stale)
+        jb.push_raw(",\"links\":")
+        jb.push_u64(s.links.to_u64())
+        jb.push_raw(",\"releases\":")
+        jb.push_u64(s.releases.to_u64())
+        jb.push_raw(",\"x\":")
+        jb.push_f64(s.x)
+        jb.push_raw(",\"left\":")
+        jb.push_raw(echo_encode_pressure(s.left_player, s.left_copy))
+        jb.push_raw(",\"right\":")
+        jb.push_raw(echo_encode_pressure(s.right_player, s.right_copy))
+        jb.push_raw(",\"open\":")
+        jb.push_bool(s.open)
+        jb.push_raw(",\"ranOut\":")
+        jb.push_bool(s.ran_out)
+        jb.push_byte(125u8)
+        jb.into_str()
+    }
+
+    fn restore_state_json(mut m: EchoGame, json: str) -> Result<(), ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid EchoState JSON" })
+        }
+        let next = EchoState.default()
+        if v.get_view("path") is .Some(pv) { next.path = echo_parse_path(pv) }
+        next.recording = echo_j_bool(v, "recording", false)
+        next.previous = match v.get_view("previous") {
+            .Some(.Object { .. }) => {
+                let pv = v.get_view("previous")
+                match pv {
+                    .Some(po) => .Some(ActorRef {
+                        world_id: echo_j_str(po, "world", "main")
+                        id: echo_j_str(po, "id", "")
+                        generation: echo_j_u32(po, "generation", 0u32)
+                    })
+                    .None => .None
+                }
+            }
+            _ => .None
+        }
+        next.stale = echo_j_bool(v, "stale", false)
+        next.links = echo_j_u32(v, "links", 0u32)
+        next.releases = echo_j_u32(v, "releases", 0u32)
+        next.x = echo_j_f64(v, "x", -3.0)
+        if v.get_view("left") is .Some(lv) {
+            next.left_player = echo_j_bool(lv, "player", false)
+            next.left_copy = echo_j_bool(lv, "copy", false)
+        }
+        if v.get_view("right") is .Some(rv) {
+            next.right_player = echo_j_bool(rv, "player", false)
+            next.right_copy = echo_j_bool(rv, "copy", false)
+        }
+        next.open = echo_j_bool(v, "open", false)
+        next.ran_out = echo_j_bool(v, "ranOut", false)
+        m.state = move next
+        .Ok(())
+    }
+
+    /// 1:1 port of `echo.game.psy::onTimer`.
+    fn on_world_timer(mut m: EchoGame, mut ctx: HookCtx, timer: TimerEvent) -> Result<(), ScriptError> {
+        ctx.charge(2u64)?
+        if timer.key == "budget" {
+            m.state.ran_out = true
+        }
+        .Ok(())
+    }
+
+    /// 1:1 port of `echo.game.psy::onMessage`.
+    fn on_world_message(mut m: EchoGame, mut ctx: HookCtx, msg: MessageEvent) -> Result<(), ScriptError> {
+        ctx.charge(3u64)?
+        if msg.name == "weight" {
+            let v = std.json.Value.parse(msg.data_json) catch {
+                std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid weight payload" })
+            }
+            let pl = echo_j_bool(v, "player", false)
+            let cp = echo_j_bool(v, "copy", false)
+            if msg.sender.id == "left" {
+                m.state.left_player = pl
+                m.state.left_copy = cp
+            } else if msg.sender.id == "right" {
+                m.state.right_player = pl
+                m.state.right_copy = cp
+            }
+        } else if msg.name == "expired" {
+            m.state.left_copy = false
+            m.state.right_copy = false
+        }
+        .Ok(())
+    }
+
+    /// 1:1 port of `echo.game.psy::step`.
+    fn step(mut m: EchoGame, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        ctx.charge(10u64)?
+        let running = match m.state.previous {
+            .Some(prev) => ctx.valid(prev)
+            .None => false
+        }
+        if !running && ctx.view.controls.pressed_record {
+            m.state.path.clear()
+            m.state.recording = true
+            m.state.ran_out = false
+            ctx.schedule("budget", 120u32, "null", 0u32)
+        }
+        if m.state.recording && ctx.view.controls.record && !m.state.ran_out {
+            m.state.path.push([m.state.x.to_f32(), 0.39f32, 0.0f32])
+        }
+        if m.state.recording && (ctx.view.controls.released_record || m.state.ran_out) {
+            if !m.state.ran_out {
+                ctx.cancel("budget")
+            }
+            m.state.recording = false
+            if !m.state.path.is_empty() {
+                if m.state.previous is .Some(prev) {
+                    m.state.stale = !ctx.valid(prev)
+                }
+                let spawned = ctx.spawn("afterimage", .Some([m.state.x.to_f32(), 0.39f32, 0.0f32]))?
+                m.state.previous = .Some(spawned.clone_ref())
+                ctx.send(spawned, "walk", "retrace", echo_encode_path(m.state.path.view_of()))
+                ctx.sound("world", "release", 1.0f32, 0.42f32)
+                m.state.releases += 1u32
+            }
+        }
+        m.state.x = pe_math.f64_clamp(m.state.x + ctx.view.controls.move_x.to_f64() * 0.1, -5.0, 5.0)
+        let paired = (m.state.left_copy && m.state.right_player) || (m.state.left_player && m.state.right_copy)
+        m.state.links = if paired { m.state.links + 1u32 } else { 0u32 }
+        m.state.open = m.state.links >= 7u32
+        if m.state.open {
+            ctx.sound("world", "gate", 1.0f32, 1.0f32)
+        }
+
+        // Update player & gate actor transforms directly (zero JSON roundtrip!)
+        ctx.change_actor_translation("player", [m.state.x.to_f32(), 0.39f32, 0.0f32])
+        let gate_drop = pe_math.f64_min(2.4, m.state.links.to_f64() * 0.35)
+        ctx.change_actor_translation("gate", [0.0f32, (1.1 - gate_drop).to_f32(), -2.41f32])
+
+        // Emit HUD UI snapshot
+        let tape_sec = (120.0 - m.state.path.len().to_f64()) / 60.0
+        let left_lit = m.state.left_player || m.state.left_copy
+        let right_lit = m.state.right_player || m.state.right_copy
+        let prompt = if m.state.recording {
+            "Recording   /   Release Space to rewind"
+        } else if running {
+            "Keep both switches lit"
+        } else {
+            "Hold Space as you cross"
+        }
+        let ujb = JsonBuf.with_capacity(256u64)
+        ujb.push_raw("{\"stats\":[{\"label\":\"Tape\",\"value\":")
+        ujb.push_f64(tape_sec)
+        ujb.push_raw(",\"max\":2,\"decimals\":2,\"suffix\":\" s\"},{\"label\":\"Switches\",\"slot\":\"center\",\"value\":")
+        ujb.push_str(if left_lit && right_lit { "●   ●" } else if left_lit { "●   ○" } else if right_lit { "○   ●" } else { "○   ○" })
+        ujb.push_raw("}],\"prompt\":")
+        ujb.push_str(prompt)
+        ujb.push_byte(125u8)
+        ctx.set_ui(ujb.into_str())
+
+        if m.state.open {
+            ctx.finish(true, "The echo held the other switch.")
+        }
+        .Ok(())
+    }
+
+    /// 1:1 port of `rewind.psy::onSpawn`.
+    fn on_behavior_spawn(mut _m: EchoGame, module_name: str, mut ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> {
+        ctx.charge(2u64)?
+        if module_name == "rewind" {
+            ctx.event("appeared", echo_encode_gen_detail(ctx.me.generation))
+        }
+        .Ok(())
+    }
+
+    /// 1:1 port of `rewind.psy::onTick`.
+    fn on_behavior_tick(mut _m: EchoGame, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str) -> Result<(), ScriptError> {
+        ctx.charge(4u64)?
+        if module_name != "rewind" { return .Ok(()) }
+        let sv = std.json.Value.parse(state_json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid rewind state" })
+        }
+        let started = echo_j_bool(sv, "started", false)
+        let done = echo_j_bool(sv, "done", false)
+        if !started || done { return .Ok(()) }
+
+        let positions = match sv.get_view("positions") {
+            .Some(pv) => echo_parse_path(pv)
+            .None => Vec.new<[f32; 3]>()
+        }
+        if !positions.is_empty() {
+            let last = positions[positions.len() - 1u64]
+            let trimmed = Vec.with_capacity<[f32; 3]>(positions.len() - 1u64)
+            for i in 0u64..(positions.len() - 1u64) { trimmed.push(positions[i]) }
+            ctx.change_translation(ctx.me, last)
+            state_json = echo_encode_rewind_state(trimmed.view_of(), true, false)
+        } else {
+            let pv = std.json.Value.parse(params_json) catch {
+                std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid rewind params" })
+            }
+            let hold = echo_j_u32(pv, "hold", 48u32)
+            ctx.schedule("dissolve", hold, "null", 0u32)
+            state_json = echo_encode_rewind_state(positions.view_of(), true, true)
+        }
+        .Ok(())
+    }
+
+    /// 1:1 port of `plate.psy::onTrigger`.
+    fn on_behavior_trigger(mut _m: EchoGame, module_name: str, mut ctx: HookCtx, mut state_json: str, _params_json: str, hit: TriggerHit) -> Result<(), ScriptError> {
+        ctx.charge(2u64)?
+        if module_name != "pads" { return .Ok(()) }
+        let sv = std.json.Value.parse(state_json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid plate state" })
+        }
+        let pl = echo_j_bool(sv, "player", false)
+        let cp = echo_j_bool(sv, "copy", false)
+        let dirty = echo_j_bool(sv, "dirty", false)
+        let down = !(hit.phase is .End)
+        if hit.other_id == "player" {
+            if pl != down { pl = down; dirty = true }
+        } else {
+            if cp != down { cp = down; dirty = true }
+        }
+        state_json = echo_encode_plate_state(pl, cp, dirty)
+        .Ok(())
+    }
+
+    /// 1:1 port of `plate.psy::onBatch`.
+    fn on_behavior_batch(mut _m: EchoGame, module_name: str, mut ctx: HookCtx, mut rows: [BehaviorRow]) -> Result<(), ScriptError> {
+        ctx.charge(2u64 + rows.len())?
+        if module_name != "pads" { return .Ok(()) }
+        for i in 0u64..rows.len() {
+            let sv = std.json.Value.parse(rows[i].state_json) catch {
+                std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid plate batch state" })
+            }
+            let dirty = echo_j_bool(sv, "dirty", false)
+            if !dirty { continue }
+            let pl = echo_j_bool(sv, "player", false)
+            let cp = echo_j_bool(sv, "copy", false)
+            let payload = echo_encode_pressure(pl, cp)
+            let owner = rows[i].owner_actor.clone()
+            let me = rows[i].me.clone_ref()
+            ctx.write_component(owner, me, "Plate", payload.clone())
+            let vis_json = if cp {
+                "{\"tint\":[0.14,0.7,1.0],\"emission\":1.15}"
+            } else if pl {
+                "{\"tint\":[1.0,0.59,0.08],\"emission\":1.15}"
+            } else {
+                "{\"tint\":[0.3,0.37,0.45],\"emission\":0.1}"
+            }
+            ctx.write_component(owner, me, "Visual", vis_json)
+            ctx.send_world(owner, "weight", payload)
+            if pl || cp {
+                ctx.sound(owner, "arrive", if cp { 1.5f32 } else { 1.0f32 }, 0.6f32)
+            }
+            rows[i].state_json = echo_encode_plate_state(pl, cp, false)
+        }
+        .Ok(())
+    }
+
+    /// 1:1 port of `rewind.psy::onMessage`.
+    fn on_behavior_message(mut _m: EchoGame, module_name: str, mut ctx: HookCtx, mut state_json: str, _params_json: str, msg: MessageEvent) -> Result<(), ScriptError> {
+        ctx.charge(3u64)?
+        if module_name != "rewind" { return .Ok(()) }
+        let dv = std.json.Value.parse(msg.data_json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid rewind message" })
+        }
+        let positions = echo_parse_path(dv)
+        state_json = echo_encode_rewind_state(positions.view_of(), true, false)
+        .Ok(())
+    }
+
+    /// 1:1 port of `rewind.psy::onTimer`.
+    fn on_behavior_timer(mut _m: EchoGame, module_name: str, mut ctx: HookCtx, mut _state_json: str, _params_json: str, timer: TimerEvent) -> Result<(), ScriptError> {
+        ctx.charge(2u64)?
+        if module_name == "rewind" && timer.key == "dissolve" {
+            ctx.destroy_self()
+        }
+        .Ok(())
+    }
+
+    /// 1:1 port of `rewind.psy::onDestroy`.
+    fn on_behavior_destroy(mut _m: EchoGame, module_name: str, mut ctx: HookCtx, mut _state_json: str, _params_json: str) -> Result<(), ScriptError> {
+        ctx.charge(2u64)?
+        if module_name == "rewind" {
+            ctx.event("dissolve", echo_encode_gen_detail(ctx.me.generation))
+            ctx.send_world(ctx.owner_actor, "expired", "null")
+        }
+        .Ok(())
+    }
+}

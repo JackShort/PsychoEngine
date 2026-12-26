@@ -1,0 +1,1157 @@
+/// Pure-Blood assembly cooker: 9 built-in materials, 4 box-assembly presets (`lintel`,
+/// `wall`, `rail`, `free`), JSON Pointer `edit`, axis-aligned slab `fracture`, contact-seam
+/// `recipe_read`, BFS support `graph_layout`, Jacobi principal-axis inertia `geometry_proxy`,
+/// and full `package_compile` / `cook_handle` dispatcher.
+///
+/// 1:1 port of `plugins/destruction/src/cook/{mod,author,recipe,graph,geometry,package,presentation}.rs`
+/// (`f51dca77f`). Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+pub const COOK_MAX_SOURCE: u64 = 67_108_864u64 // 64 MiB
+
+pub const COOK_STYLES: [str; 6] = ["chip", "shard", "splinter", "grit", "flake", "prism"]
+
+pub const MATERIALS_JSON: str = "{\"glass\":{\"density\":2450,\"friction\":0.27,\"restitution\":0.18,\"brittleness\":0.98,\"resistance\":0.21,\"retention\":0.18,\"interior\":\"clear-edge\",\"cosmetic\":{\"style\":\"shard\",\"count\":11}},\"wood\":{\"density\":650,\"friction\":0.58,\"restitution\":0.28,\"brittleness\":0.48,\"resistance\":0.69,\"retention\":0.86,\"interior\":\"end-grain\",\"cosmetic\":{\"style\":\"splinter\",\"count\":6}},\"stone\":{\"density\":2540,\"friction\":0.69,\"restitution\":0.16,\"brittleness\":0.66,\"resistance\":0.84,\"retention\":0.91,\"interior\":\"fresh-stone\",\"cosmetic\":{\"style\":\"chip\",\"count\":6}},\"brick\":{\"density\":1870,\"friction\":0.71,\"restitution\":0.14,\"brittleness\":0.74,\"resistance\":0.48,\"retention\":0.79,\"interior\":\"fired-clay\",\"cosmetic\":{\"style\":\"chip\",\"count\":7}},\"concrete\":{\"density\":2320,\"friction\":0.75,\"restitution\":0.12,\"brittleness\":0.64,\"resistance\":0.92,\"retention\":0.93,\"interior\":\"aggregate\",\"cosmetic\":{\"style\":\"grit\",\"count\":8}},\"metal\":{\"density\":7700,\"friction\":0.44,\"restitution\":0.32,\"brittleness\":0.27,\"resistance\":1.3,\"retention\":0.98,\"interior\":\"brushed-edge\",\"cosmetic\":{\"style\":\"flake\",\"count\":3}},\"ceramic\":{\"density\":2120,\"friction\":0.33,\"restitution\":0.16,\"brittleness\":0.95,\"resistance\":0.32,\"retention\":0.35,\"interior\":\"body-clay\",\"cosmetic\":{\"style\":\"shard\",\"count\":9}},\"ice\":{\"density\":916,\"friction\":0.08,\"restitution\":0.22,\"brittleness\":0.87,\"resistance\":0.42,\"retention\":0.61,\"interior\":\"fractured-ice\",\"cosmetic\":{\"style\":\"shard\",\"count\":8}},\"crystal\":{\"density\":2670,\"friction\":0.36,\"restitution\":0.29,\"brittleness\":0.83,\"resistance\":0.75,\"retention\":0.65,\"interior\":\"mineral\",\"cosmetic\":{\"style\":\"prism\",\"count\":5}}}"
+
+// ============================================================================
+// 64-bit vector & quaternion math (`cook::geometry`)
+// ============================================================================
+
+@inline @deterministic pub fn v64_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]] }
+@inline @deterministic pub fn v64_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]] }
+@inline @deterministic pub fn v64_dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] }
+@inline @deterministic pub fn v64_scale(a: [f64; 3], s: f64) -> [f64; 3] { [a[0u64] * s, a[1u64] * s, a[2u64] * s] }
+@inline @deterministic pub fn v64_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1u64] * b[2u64] - a[2u64] * b[1u64], a[2u64] * b[0u64] - a[0u64] * b[2u64], a[0u64] * b[1u64] - a[1u64] * b[0u64]]
+}
+@inline @deterministic pub fn v64_norm(v: [f64; 3]) -> f64 { std.f64.sqrt(v64_dot(v, v)) }
+
+@deterministic
+pub fn v64_unit(v: [f64; 3]) -> [f64; 3] fails { DestructionError } {
+    let l = v64_norm(v)
+    if !std.f64.is_finite(l) || l <= 1.0e-14f64 { fail destr_err("A direction or triangle is degenerate") }
+    v64_scale(v, 1.0f64 / l)
+}
+
+@inline @deterministic pub fn q64_inv(q: [f64; 4]) -> [f64; 4] { [-q[0u64], -q[1u64], -q[2u64], q[3u64]] }
+
+@inline
+@deterministic
+pub fn q64_turn(q: [f64; 4], p: [f64; 3]) -> [f64; 3] {
+    let v = [q[0u64], q[1u64], q[2u64]]
+    let t = v64_scale(v64_cross(v, p), 2.0f64)
+    v64_add(p, v64_add(v64_scale(t, q[3u64]), v64_cross(v, t)))
+}
+
+// ============================================================================
+// Validation helpers (`cook/mod.rs`)
+// ============================================================================
+
+pub fn cook_id(v: std.json.Value, path: str) -> str fails { DestructionError } {
+    let name = v.as_str() ?? ""
+    let n = name.len()
+    if n == 0u64 || n > 56u64 { fail destr_err("$path expects a simple identifier with 1 to 56 ASCII characters") }
+    let c0 = name.byte(0u64)
+    let first_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    if !first_alpha { fail destr_err("$path expects a simple identifier with 1 to 56 ASCII characters") }
+    for i in 0u64..n {
+        let c = name.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8 || c == 46u8
+        if !ok { fail destr_err("$path expects a simple identifier with 1 to 56 ASCII characters") }
+    }
+    if name == "constructor" || name == "prototype" || name == "toString"
+        || name == "valueOf" || name == "hasOwnProperty" || name == "toJSON"
+    {
+        fail destr_err("$path expects a simple identifier with 1 to 56 ASCII characters")
+    }
+    name.clone()
+}
+
+pub fn cook_number(v: std.json.Value, path: str, lo: f64, hi: f64) -> f64 fails { DestructionError } {
+    let .Some(x) = v.as_f64() else { fail destr_err("$path expects a finite number in [$lo,$hi]") }
+    if !std.f64.is_finite(x) || x < lo || x > hi {
+        fail destr_err("$path expects a finite number in [$lo,$hi]")
+    }
+    x
+}
+
+pub fn cook_uint(obj: std.json.Value, k: str, lo: u32, hi: u32, default_val: u32) -> u32 fails { DestructionError } {
+    let .Some(v) = jget(obj, k) else { return default_val }
+    let .Some(u) = j_as_u32_exact(v) else { fail destr_err("$k expects an integer in [$lo,$hi]") }
+    if u < lo || u > hi { fail destr_err("$k expects an integer in [$lo,$hi]") }
+    u
+}
+
+pub fn cook_field(obj: std.json.Value, k: str, lo: f64, hi: f64, default_val: f64) -> f64 fails { DestructionError } {
+    let .Some(v) = jget(obj, k) else { return default_val }
+    cook_number(v, k, lo, hi)?
+}
+
+pub fn cook_flag(obj: std.json.Value, k: str, default_val: bool) -> bool fails { DestructionError } {
+    let .Some(v) = jget(obj, k) else { return default_val }
+    let .Some(b) = v.as_bool() else { fail destr_err("$k expects true or false") }
+    b
+}
+
+pub fn cook_vec3(v: std.json.Value, path: str, lo: f64, hi: f64) -> [f64; 3] fails { DestructionError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail destr_err("$path expects 3 values") }
+            [cook_number(items[0u64], path, lo, hi)?, cook_number(items[1u64], path, lo, hi)?, cook_number(items[2u64], path, lo, hi)?]
+        }
+        _ => fail destr_err("$path expects 3 values")
+    }
+}
+
+pub fn cook_check_keys(obj: std.json.Value, allowed: [str], path: str) fails { DestructionError } {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok = false
+                for j in 0u64..allowed.len() { if allowed[j] == k { ok = true; break } }
+                if !ok { fail destr_err("$path.$k is unknown") }
+            }
+        }
+        _ => fail destr_err("$path expects an object")
+    }
+}
+
+pub fn cook_tag_u32(v: std.json.Value) -> u32 {
+    jtag_sha256(v)
+}
+
+pub fn cook_digest(v: std.json.Value) -> str {
+    jsha256_canonical(v)
+}
+
+// ============================================================================
+// Material Profiles & Assembly Presets (`cook::author`)
+// ============================================================================
+
+pub fn material_presets_json() -> std.json.Value {
+    parse_json_str(MATERIALS_JSON) catch { DestructionError { .. } => jobj_empty() }
+}
+
+pub fn material_resolve(name: str, props_opt: Option<std.json.Value>) -> std.json.Value fails { DestructionError } {
+    let book = material_presets_json()
+    let .Some(base) = jget(book, name) else { fail destr_err("unknown material $name") }
+    let item = jclone(base)
+    let .Some(custom) = props_opt else { return item }
+    match custom {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                let v = values[i]
+                if k == "interior" {
+                    let s = cook_id(v, "properties.interior")?
+                    item = jwith(move item, "interior", jstr(s))
+                } else if k == "cosmetic" {
+                    cook_check_keys(v, ["style", "count"], "properties.cosmetic")?
+                    if jget(v, "count") is .None { fail destr_err("Expected cosmetic.count") }
+                    let cnt = cook_uint(v, "count", 0u32, 1024u32, 0u32)?
+                    let .Some(st) = jget_str(v, "style") else { fail destr_err("Expected cosmetic.style") }
+                    let valid_st = false
+                    for si in 0u64..6u64 { if COOK_STYLES[si] == st { valid_st = true; break } }
+                    if !valid_st { fail destr_err("Unknown cosmetic.style") }
+                    let co = JObj.new()
+                    co.put("style", jstr(st))
+                    co.put("count", ju32(cnt))
+                    item = jwith(move item, "cosmetic", co.build())
+                } else if k == "density" {
+                    item = jwith(move item, k, jf64(cook_number(v, k, 0.001f64, 1.0e5f64)?))
+                } else if k == "friction" {
+                    item = jwith(move item, k, jf64(cook_number(v, k, 0.0f64, 4.0f64)?))
+                } else if k == "restitution" {
+                    item = jwith(move item, k, jf64(cook_number(v, k, 0.0f64, 1.0f64)?))
+                } else if k == "brittleness" {
+                    item = jwith(move item, k, jf64(cook_number(v, k, 0.0f64, 1.0f64)?))
+                } else if k == "resistance" {
+                    item = jwith(move item, k, jf64(cook_number(v, k, 1.0e-5f64, 1.0e4f64)?))
+                } else if k == "retention" {
+                    item = jwith(move item, k, jf64(cook_number(v, k, 0.0f64, 1.0f64)?))
+                } else {
+                    fail destr_err("Unsupported override $k")
+                }
+            }
+        }
+        _ => fail destr_err("properties expects a map")
+    }
+    item
+}
+
+priv fn mk_piece_json(id: str, centre: [f64; 3], size: [f64; 3]) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(id))
+    o.put("centre", jvec3_f64(centre))
+    o.put("size", jvec3_f64(size))
+    o.build()
+}
+
+pub fn assembly_preset(name: str) -> std.json.Value fails { DestructionError } {
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("id", jstr(name))
+    o.put("groups", jobj_empty())
+    if name == "lintel" {
+        o.put("material", jstr("brick"))
+        let ps = Vec.with_capacity<std.json.Value>(3u64)
+        ps.push(mk_piece_json("foot", [-1.0f64, 1.9f64, 0.0f64], [1.0f64, 0.7f64, 0.4f64]))
+        ps.push(mk_piece_json("middle", [0.0f64, 1.9f64, 0.0f64], [1.0f64, 0.7f64, 0.4f64]))
+        ps.push(mk_piece_json("tip", [1.0f64, 1.9f64, 0.0f64], [1.0f64, 0.7f64, 0.4f64]))
+        o.put("pieces", jlist(move ps))
+        let grp = JObj.new()
+        let east = Vec.with_capacity<std.json.Value>(2u64)
+        east.push(jstr("middle")); east.push(jstr("tip"))
+        grp.put("east", jlist(move east))
+        o.put("groups", grp.build())
+        let ancs = Vec.with_capacity<std.json.Value>(1u64)
+        ancs.push(jstr("foot"))
+        o.put("anchors", jlist(move ancs))
+    } else if name == "wall" {
+        o.put("material", jstr("brick"))
+        let ps = Vec.with_capacity<std.json.Value>(9u64)
+        for j in 0u64..3u64 {
+            for i in 0u64..3u64 {
+                ps.push(mk_piece_json("row${j}block${i}", [i.to_f64() - 1.0f64, j.to_f64() * 0.5f64 + 0.25f64, 0.0f64], [1.0f64, 0.5f64, 0.43f64]))
+            }
+        }
+        o.put("pieces", jlist(move ps))
+        let ancs = Vec.with_capacity<std.json.Value>(3u64)
+        ancs.push(jstr("row0block0")); ancs.push(jstr("row0block1")); ancs.push(jstr("row0block2"))
+        o.put("anchors", jlist(move ancs))
+    } else if name == "rail" {
+        o.put("material", jstr("wood"))
+        let ps = Vec.with_capacity<std.json.Value>(3u64)
+        ps.push(mk_piece_json("post", [-1.0f64, 0.7f64, 0.0f64], [0.18f64, 1.4f64, 0.24f64]))
+        ps.push(mk_piece_json("beam", [0.0f64, 1.24f64, 0.0f64], [1.82f64, 0.22f64, 0.14f64]))
+        ps.push(mk_piece_json("end", [1.0f64, 0.7f64, 0.0f64], [0.18f64, 1.4f64, 0.24f64]))
+        o.put("pieces", jlist(move ps))
+        let ancs = Vec.with_capacity<std.json.Value>(2u64)
+        ancs.push(jstr("post")); ancs.push(jstr("end"))
+        o.put("anchors", jlist(move ancs))
+    } else if name == "free" {
+        o.put("material", jstr("metal"))
+        o.put("free", jbool(true))
+        o.put("spin", jvec3_f64([0.1f64, 0.6f64, -0.3f64]))
+        let ps = Vec.with_capacity<std.json.Value>(3u64)
+        ps.push(mk_piece_json("core", [0.0f64, 2.0f64, 0.0f64], [0.6f64, 0.6f64, 0.6f64]))
+        ps.push(mk_piece_json("cap", [0.55f64, 2.15f64, 0.1f64], [0.5f64, 0.2f64, 0.2f64]))
+        ps.push(mk_piece_json("brace", [0.15f64, 2.45f64, 0.1f64], [0.1f64, 0.3f64, 0.35f64]))
+        o.put("pieces", jlist(move ps))
+        o.put("anchors", jlist(Vec.new<std.json.Value>()))
+    } else {
+        fail destr_err("Use lintel, wall, rail or free")
+    }
+    jcanonicalize(o.build())
+}
+
+// ============================================================================
+// JSON Pointer Patch & Axis Slab Fracture (`cook::author`)
+// ============================================================================
+
+priv fn split_pointer(path: str) -> Vec<str> fails { DestructionError } {
+    if path.len() == 0u64 || path.len() > 1024u64 || path.byte(0u64) != 47u8 {
+        fail destr_err("Use JSON Pointer syntax")
+    }
+    let segs = Vec.new<str>()
+    let start: u64 = 1u64
+    for i in 1u64..path.len() {
+        let b = path.byte(i)
+        if b == 126u8 { fail destr_err("Use simple, unescaped assembly field names") }
+        if b == 47u8 {
+            segs.push(path[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    segs.push(path[start..path.len()].clone())
+    segs
+}
+
+priv fn parse_usize_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    if s.len() > 1u64 && s.byte(0u64) == 48u8 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn patch_at_segments(doc: std.json.Value, segs: [str], depth: u64, op: str, val_opt: Option<std.json.Value>) -> std.json.Value fails { DestructionError } {
+    let field = segs[depth]
+    let is_last = depth + 1u64 == segs.len()
+    match doc {
+        .List { items } => {
+            if is_last {
+                let idx = if field == "-" && op == "add" {
+                    items.len()
+                } else {
+                    let .Some(pos) = parse_usize_strict(field) else { fail destr_err("Invalid list index") }
+                    pos
+                }
+                if op == "test" {
+                    let .Some(val) = val_opt else { fail destr_err("Missing test value") }
+                    if idx >= items.len() || !jequal(items[idx], val) { fail destr_err("Cannot test at $field") }
+                    return jclone(doc)
+                }
+                let out = Vec.with_capacity<std.json.Value>(items.len() + 1u64)
+                if op == "add" {
+                    let .Some(val) = val_opt else { fail destr_err("Missing add value") }
+                    if idx > items.len() { fail destr_err("Cannot add at $field") }
+                    for i in 0u64..idx { out.push(jclone(items[i])) }
+                    out.push(jclone(val))
+                    for i in idx..items.len() { out.push(jclone(items[i])) }
+                } else if op == "replace" {
+                    let .Some(val) = val_opt else { fail destr_err("Missing replace value") }
+                    if idx >= items.len() { fail destr_err("Cannot replace at $field") }
+                    for i in 0u64..items.len() {
+                        if i == idx { out.push(jclone(val)) } else { out.push(jclone(items[i])) }
+                    }
+                } else if op == "remove" {
+                    if idx >= items.len() { fail destr_err("Cannot remove at $field") }
+                    for i in 0u64..items.len() {
+                        if i != idx { out.push(jclone(items[i])) }
+                    }
+                } else {
+                    fail destr_err("Unknown edit operation")
+                }
+                jlist(move out)
+            } else {
+                let .Some(idx) = parse_usize_strict(field) else { fail destr_err("Missing parent $field") }
+                if idx >= items.len() { fail destr_err("Missing parent $field") }
+                let out = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() {
+                    if i == idx {
+                        out.push(patch_at_segments(items[i], segs, depth + 1u64, op, val_opt)?)
+                    } else {
+                        out.push(jclone(items[i]))
+                    }
+                }
+                jlist(move out)
+            }
+        }
+        .Object { keys, values } => {
+            if is_last {
+                if op == "test" {
+                    let .Some(val) = val_opt else { fail destr_err("Missing test value") }
+                    let .Some(cur) = jget(doc, field) else { fail destr_err("Cannot test at $field") }
+                    if !jequal(cur, val) { fail destr_err("Cannot test at $field") }
+                    return jclone(doc)
+                }
+                if op == "remove" {
+                    if jget(doc, field) is .None { fail destr_err("Cannot remove at $field") }
+                    return jwithout(jclone(doc), field)
+                }
+                if op == "replace" {
+                    let .Some(val) = val_opt else { fail destr_err("Missing replace value") }
+                    if jget(doc, field) is .None { fail destr_err("Cannot replace at $field") }
+                    return jwith(jclone(doc), field, jclone(val))
+                }
+                if op == "add" {
+                    let .Some(val) = val_opt else { fail destr_err("Missing add value") }
+                    return jwith(jclone(doc), field, jclone(val))
+                }
+                fail destr_err("Unknown edit operation")
+            } else {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                let found = false
+                let o = JObj.new()
+                for i in 0u64..n {
+                    if keys[i] == field {
+                        found = true
+                        o.put(keys[i], patch_at_segments(values[i], segs, depth + 1u64, op, val_opt)?)
+                    } else {
+                        o.put(keys[i], jclone(values[i]))
+                    }
+                }
+                if !found { fail destr_err("Missing parent $field") }
+                o.build()
+            }
+        }
+        _ => fail destr_err("Cannot $op at $field")
+    }
+}
+
+pub fn cook_patch(doc: std.json.Value, action: std.json.Value) -> std.json.Value fails { DestructionError } {
+    cook_check_keys(action, ["op", "path", "value"], "operation")?
+    let .Some(op) = jget_str(action, "op") else { fail destr_err("Missing op") }
+    if op != "test" && op != "replace" && op != "add" && op != "remove" {
+        fail destr_err("Unknown edit operation")
+    }
+    let .Some(path) = jget_str(action, "path") else { fail destr_err("Provide a pointer to the target") }
+    let segs = split_pointer(path)?
+    let val_opt: Option<std.json.Value> = match jget(action, "value") {
+        .Some(v) => .Some(jcanonicalize(v))
+        .None => .None
+    }
+    if (op == "remove") != (val_opt is .None) {
+        fail destr_err("Only remove omits the value")
+    }
+    patch_at_segments(doc, segs.view_of(), 0u64, op, val_opt)?
+}
+
+pub fn cook_fracture_slabs(doc_in: std.json.Value, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let .Some(rv) = jget(args, "region") else { fail destr_err("Missing region") }
+    let name = cook_id(rv, "region")?
+    let axis = cook_uint(args, "axis", 0u32, 2u32, 0u32)?.to_u64()
+    let .Some(wv) = jget(args, "weights") else { fail destr_err("Missing weights") }
+    let weights = Vec.new<f64>()
+    let total = 0.0f64
+    match wv {
+        .List { items } => {
+            if items.len() < 2u64 || items.len() > MAX_PARTS { fail destr_err("weights expects 2 to $MAX_PARTS values") }
+            for i in 0u64..items.len() {
+                let w = cook_number(items[i], "weight", 1.0e-4f64, 1.0e5f64)?
+                weights.push(w)
+                total += w
+            }
+        }
+        _ => fail destr_err("weights expects a list")
+    }
+    let gap = cook_field(args, "gap", 0.0f64, 0.25f64, 0.0f64)?
+    if jget(doc_in, "joins") is .Some(jv) {
+        if jv is .List { items } {
+            for i in 0u64..items.len() {
+                let f = jget_str(items[i], "first") ?? ""
+                let s = jget_str(items[i], "second") ?? ""
+                if f == name || s == name {
+                    fail destr_err("Reassign explicit joins to child IDs in an edit before splitting their member")
+                }
+            }
+        }
+    }
+    let .Some(pv) = jget(doc_in, "pieces") else { fail destr_err("Missing pieces") }
+    let .List { items: pieces } = pv else { fail destr_err("Missing pieces") }
+    let pos_opt: Option<u64> = .None
+    for i in 0u64..pieces.len() {
+        if (jget_str(pieces[i], "id") ?? "") == name { pos_opt = .Some(i); break }
+    }
+    let .Some(pos) = pos_opt else { fail destr_err("Unknown region") }
+    if pieces.len() - 1u64 + weights.len() > MAX_PARTS {
+        fail destr_err("Fracture would exceed $MAX_PARTS parts")
+    }
+    let piece = pieces[pos]
+    let .Some(cv) = jget(piece, "centre") else { fail destr_err("Missing centre") }
+    let .Some(sv) = jget(piece, "size") else { fail destr_err("Missing size") }
+    let centre = cook_vec3(cv, "centre", -1.0e4f64, 1.0e4f64)?
+    let size = cook_vec3(sv, "size", 0.002f64, 2000.0f64)?
+    let u = centre[axis] - size[axis] * 0.5f64
+    let length = size[axis] - (weights.len() - 1u64).to_f64() * gap
+    let members = Vec.with_capacity<std.json.Value>(weights.len())
+    let new_pieces = Vec.with_capacity<std.json.Value>(pieces.len() - 1u64 + weights.len())
+    for i in 0u64..pos { new_pieces.push(jclone(pieces[i])) }
+    for i in 0u64..weights.len() {
+        let label = "$name.slab$i"
+        let sub_sz = size
+        sub_sz[axis] = length * weights[i] / total
+        if sub_sz[axis] < 0.002f64 { fail destr_err("Gap or weights would leave a sliver below 2 mm") }
+        let sub_c = centre
+        sub_c[axis] = u + sub_sz[axis] * 0.5f64
+        u += sub_sz[axis] + gap
+        let item = jwith(jwith(jwith(jclone(piece), "id", jstr(label)), "centre", jvec3_f64(sub_c)), "size", jvec3_f64(sub_sz))
+        new_pieces.push(move item)
+        members.push(jstr(label))
+    }
+    for i in (pos + 1u64)..pieces.len() { new_pieces.push(jclone(pieces[i])) }
+    let doc = jwith(jclone(doc_in), "pieces", jlist(move new_pieces))
+    // Update groups
+    let go = JObj.new()
+    if jget(doc, "groups") is .Some(gv) {
+        if gv is .Object { keys, values } {
+            let gn = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for gi in 0u64..gn {
+                let gk = keys[gi]
+                if values[gi] is .List { items: gitems } {
+                    let nl = Vec.new<std.json.Value>()
+                    for k in 0u64..gitems.len() {
+                        if (gitems[k].as_str() ?? "") == name {
+                            for mi in 0u64..members.len() { nl.push(jclone(members[mi])) }
+                        } else {
+                            nl.push(jclone(gitems[k]))
+                        }
+                    }
+                    go.put(gk, jlist(move nl))
+                } else {
+                    go.put(gk, jclone(values[gi]))
+                }
+            }
+        }
+    }
+    go.put(name, jlist(move members))
+    jcanonicalize(jwith(move doc, "groups", go.build()))
+}
+
+// ============================================================================
+// CookAssembly Recipe Reader, Support Layout, & Inertia Proxy
+// ============================================================================
+
+pub struct CookPart {
+    pub name: str
+    pub key: u32
+    pub centre: [f64; 3]
+    pub size: [f64; 3]
+    pub profile: str
+    pub density: f64
+    pub friction: f64
+    pub restitution: f64
+    pub brittleness: f64
+    pub resistance: f64
+    pub retention: f64
+    pub mass: f64
+    pub volume: f64
+}
+
+pub struct CookBond {
+    pub label: str
+    pub key: u32
+    pub a: u64
+    pub b: u64
+    pub centre: [f64; 3]
+    pub normal: [f64; 3]
+    pub area: f64
+    pub material: str
+    pub strength: f64
+    pub retention: f64
+    pub brittle: f64
+}
+
+pub struct CookAssembly {
+    pub name: str
+    pub parts: Vec<CookPart>
+    pub joins: Vec<CookBond>
+    pub pins: PartSet
+    pub rest: [f64; 3]
+    pub free: bool
+    pub limit: u64
+    pub split: bool
+    pub active: u32
+    pub rate: u32
+    pub impulse: f64
+    pub radius: f64
+    pub floor: f64
+}
+
+priv fn pair_contact_boxes(a: CookPart, b: CookPart, max_gap: f64) -> Option<([f64; 3], [f64; 3], f64)> fails { DestructionError } {
+    let contact: Option<u64> = .None
+    let coord = [0.0f64, 0.0f64, 0.0f64]
+    let face = [0.0f64, 0.0f64, 0.0f64]
+    let area = 1.0f64
+    for k in 0u64..3u64 {
+        let al = a.centre[k] - a.size[k] * 0.5f64
+        let ah = a.centre[k] + a.size[k] * 0.5f64
+        let bl = b.centre[k] - b.size[k] * 0.5f64
+        let bh = b.centre[k] + b.size[k] * 0.5f64
+        let lo = if al > bl { al } else { bl }
+        let hi = if ah < bh { ah } else { bh }
+        let ov = hi - lo
+        coord[k] = (lo + hi) * 0.5f64
+        if ov < -max_gap - 1.0e-8f64 { return .None }
+        if ov <= 1.0e-8f64 {
+            if contact is .Some(_) { return .None }
+            contact = .Some(k)
+            face[k] = if b.centre[k] >= a.centre[k] { 1.0f64 } else { -1.0f64 }
+        } else {
+            area *= ov
+        }
+    }
+    if contact is .None { fail destr_err("Overlapping regions ${a.name} and ${b.name}") }
+    .Some((coord, face, area))
+}
+
+pub fn cook_recipe_read(doc: std.json.Value) -> CookAssembly fails { DestructionError } {
+    let ver = cook_uint(doc, "version", 1u32, 1u32, 1u32)?
+    let _ = ver
+    let .Some(idv) = jget(doc, "id") else { fail destr_err("Missing id") }
+    let name = cook_id(idv, "id")?
+    let def_mat = jget_str(doc, "material") ?? "stone"
+    let base_props: Option<std.json.Value> = match jget(doc, "properties") {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
+    let _ = material_resolve(def_mat, base_props)?
+
+    let .Some(pv) = jget(doc, "pieces") else { fail destr_err("Missing pieces") }
+    let .List { items: piece_items } = pv else { fail destr_err("pieces expects a list") }
+    if piece_items.len() == 0u64 || piece_items.len() > MAX_PARTS {
+        fail destr_err("pieces expects 1 to $MAX_PARTS items")
+    }
+    let parts = Vec.with_capacity<CookPart>(piece_items.len())
+    let by_name = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..piece_items.len() {
+        let p = piece_items[i]
+        let .Some(pidv) = jget(p, "id") else { fail destr_err("Missing piece.id") }
+        let pname = cook_id(pidv, "piece.id")?
+        if by_name.contains(pname) { fail destr_err("Duplicate piece $pname") }
+        let .Some(cv) = jget(p, "centre") else { fail destr_err("Missing centre") }
+        let .Some(sv) = jget(p, "size") else { fail destr_err("Missing size") }
+        let centre = cook_vec3(cv, "centre", -1.0e4f64, 1.0e4f64)?
+        let size = cook_vec3(sv, "size", 0.002f64, 2000.0f64)?
+        let pmat = jget_str(p, "material") ?? def_mat.clone()
+        let pprops: Option<std.json.Value> = match jget(p, "properties") {
+            .Some(v) => .Some(jclone(v))
+            .None => match base_props { .Some(bp) => .Some(jclone(bp)), .None => .None }
+        }
+        let resolved = material_resolve(pmat, pprops)?
+        let density = (jget(resolved, "density") ?? jf64(2320.0f64)).as_f64() ?? 2320.0f64
+        let friction = (jget(resolved, "friction") ?? jf64(0.7f64)).as_f64() ?? 0.7f64
+        let restitution = (jget(resolved, "restitution") ?? jf64(0.15f64)).as_f64() ?? 0.15f64
+        let brittleness = (jget(resolved, "brittleness") ?? jf64(0.65f64)).as_f64() ?? 0.65f64
+        let resistance = (jget(resolved, "resistance") ?? jf64(0.8f64)).as_f64() ?? 0.8f64
+        let retention = (jget(resolved, "retention") ?? jf64(0.85f64)).as_f64() ?? 0.85f64
+        let volume = size[0u64] * size[1u64] * size[2u64]
+        let mass = volume * density
+        if mass < 0.001f64 || mass > 1.0e6f64 { fail destr_err("$pname mass outside [0.001, 1000000] kg") }
+        let key_arr = Vec.with_capacity<std.json.Value>(3u64)
+        key_arr.push(jstr(name)); key_arr.push(jstr("part")); key_arr.push(jstr(pname))
+        let key = cook_tag_u32(jlist(move key_arr))
+        let _ = by_name.insert(pname.clone(), i)
+        parts.push(CookPart {
+            name: move pname, key, centre, size, profile: move pmat,
+            density, friction, restitution, brittleness, resistance, retention, mass, volume
+        })
+    }
+
+    let gap = cook_field(doc, "joinGap", 0.0f64, 0.25f64, 0.0f64)?
+    let automatic = cook_flag(doc, "automatic", true)?
+    let joins = Vec.new<CookBond>()
+    let seen_edges = pe_codec.SortedMap.new<bool>()
+    if jget(doc, "joins") is .Some(jv) {
+        if jv is .List { items } {
+            for ji in 0u64..items.len() {
+                let it = items[ji]
+                let .Some(jidv) = jget(it, "id") else { fail destr_err("Missing join.id") }
+                let label = cook_id(jidv, "join.id")?
+                let f = jget_str(it, "first") ?? ""
+                let s = jget_str(it, "second") ?? ""
+                let .Some(ia) = by_name.get_view(f) else { fail destr_err("Unknown member $f") }
+                let .Some(ib) = by_name.get_view(s) else { fail destr_err("Unknown member $s") }
+                let a = ia.to_owned(); let b = ib.to_owned()
+                if a == b { fail destr_err("Use one join per distinct pair") }
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                let ek = "$lo:$hi"
+                if seen_edges.contains(ek) { fail destr_err("Use one join per distinct pair") }
+                let _ = seen_edges.insert(move ek, true)
+                let .Some(cv) = jget(it, "centre") else { fail destr_err("Missing join.centre") }
+                let .Some(nv) = jget(it, "normal") else { fail destr_err("Missing join.normal") }
+                let .Some(av) = jget(it, "area") else { fail destr_err("Missing join.area") }
+                let centre = cook_vec3(cv, "join.centre", -2.0e4f64, 2.0e4f64)?
+                let normal = cook_vec3(nv, "normal", -1.0f64, 1.0f64)?
+                let area = cook_number(av, "join.area", 1.0e-9f64, 1.0e8f64)?
+                let jmat = jget_str(it, "material") ?? def_mat.clone()
+                let res = material_resolve(jmat, .None)?
+                let jres = (jget(res, "resistance") ?? jf64(0.8f64)).as_f64() ?? 0.8f64
+                let jret = (jget(res, "retention") ?? jf64(0.85f64)).as_f64() ?? 0.85f64
+                let jbrt = (jget(res, "brittleness") ?? jf64(0.65f64)).as_f64() ?? 0.65f64
+                let strength = cook_field(it, "threshold", 1.0e-6f64, 1.0e6f64, jres * std.f64.sqrt(area))?
+                let ka = Vec.with_capacity<std.json.Value>(2u64)
+                ka.push(jstr(name)); ka.push(jstr(label))
+                joins.push(CookBond {
+                    label: move label, key: cook_tag_u32(jlist(move ka)),
+                    a: lo, b: hi, centre, normal, area, material: move jmat,
+                    strength, retention: jret, brittle: jbrt
+                })
+            }
+        }
+    }
+    if automatic {
+        let def_res = material_resolve(def_mat, base_props)?
+        let dres = (jget(def_res, "resistance") ?? jf64(0.8f64)).as_f64() ?? 0.8f64
+        let dret = (jget(def_res, "retention") ?? jf64(0.85f64)).as_f64() ?? 0.85f64
+        let dbrt = (jget(def_res, "brittleness") ?? jf64(0.65f64)).as_f64() ?? 0.65f64
+        for i in 0u64..parts.len() {
+            for j in (i + 1u64)..parts.len() {
+                let ek = "$i:$j"
+                if seen_edges.contains(ek) { continue }
+                if pair_contact_boxes(parts[i], parts[j], gap)? is .Some((centre, normal, area)) {
+                    if area < 1.0e-9f64 { continue }
+                    let _ = seen_edges.insert(move ek, true)
+                    let label = "seam.${parts[i].name}.${parts[j].name}"
+                    let ka = Vec.with_capacity<std.json.Value>(2u64)
+                    ka.push(jstr(name)); ka.push(jstr(label))
+                    joins.push(CookBond {
+                        label: move label, key: cook_tag_u32(jlist(move ka)),
+                        a: i, b: j, centre, normal, area, material: def_mat.clone(),
+                        strength: dres * std.f64.sqrt(area), retention: dret, brittle: dbrt
+                    })
+                }
+            }
+        }
+    }
+    if joins.len() > MAX_BONDS { fail destr_err("Assembly exceeds $MAX_BONDS joins") }
+
+    let pins = PartSet.sized(parts.len())
+    if jget(doc, "anchors") is .Some(av) {
+        if av is .List { items } {
+            for i in 0u64..items.len() {
+                if items[i].as_str() is .Some(an) {
+                    if by_name.get_view(an) is .Some(idx) { pins.mark(idx.to_owned(), true) }
+                    else { fail destr_err("Unknown anchor $an") }
+                }
+            }
+        }
+    }
+    let free = cook_flag(doc, "free", false)?
+    let rest = match jget(doc, "rest") { .Some(rv) => cook_vec3(rv, "rest", -1.0e5f64, 1.0e5f64)?, .None => [0.0f64, 0.0f64, 0.0f64] }
+    let limit = cook_uint(doc, "poolLimit", 1u32, MAX_POOL.to_u32(), P.to_u32())?.to_u64()
+    let split = cook_flag(doc, "split", false)?
+    let active = cook_uint(doc, "active", 1u32, MAX_POOL.to_u32(), 16u32)?
+    let rate = cook_uint(doc, "rate", 1u32, MAX_BONDS.to_u32(), 12u32)?
+    let impulse = cook_field(doc, "impulseScale", 0.0f64, 1.0e4f64, 0.0f64)?
+    let radius = cook_field(doc, "impactRadius", 0.0f64, 1.0e4f64, 0.5f64)?
+    let floor = cook_field(doc, "floor", -1.0e5f64, 1.0e5f64, 0.0f64)?
+    CookAssembly {
+        name: move name, parts: move parts, joins: move joins, pins: move pins,
+        rest, free, limit, split, active, rate, impulse, radius, floor
+    }
+}
+
+pub struct CookLayout {
+    pub static_mask: PartSet
+    pub loose: Vec<PartSet>
+    pub summary: std.json.Value
+}
+
+pub fn cook_graph_layout(a: CookAssembly, failed_names: [str]) -> CookLayout fails { DestructionError } {
+    let n = a.parts.len()
+    let adj = Vec.with_capacity<Vec<(u64, u32)>>(n)
+    for _ in 0u64..n { adj.push(Vec.new<(u64, u32)>()) }
+    for ji in 0u64..a.joins.len() {
+        let j = a.joins[ji]
+        let blocked = false
+        for fi in 0u64..failed_names.len() { if failed_names[fi] == j.label { blocked = true; break } }
+        if blocked { continue }
+        adj[j.a].push((j.b, j.key))
+        adj[j.b].push((j.a, j.key))
+    }
+    let every = PartSet.first_n(n)
+    let found = PartSet.sized(n)
+    let static_mask = PartSet.sized(n)
+    let loose = Vec.new<PartSet>()
+    let comps = Vec.new<std.json.Value>()
+    for root in 0u64..n {
+        if found.has(root) { continue }
+        let cur = PartSet.one(n, root)
+        let q = Vec.new<u64>()
+        q.push(root)
+        let head: u64 = 0u64
+        while head < q.len() {
+            let u = q[head]; head += 1u64
+            for k in 0u64..adj[u].len() {
+                let peer = adj[u][k].0
+                if every.has(peer) && !cur.has(peer) { cur.mark(peer, true); q.push(peer) }
+            }
+        }
+        found.add(cur)
+        let pins = a.pins.duplicate()
+        pins.keep(cur)
+        let attached = !pins.is_empty()
+        let mems = Vec.new<std.json.Value>()
+        let pms = cur.members()
+        for mi in 0u64..pms.len() { mems.push(jstr(a.parts[pms[mi]].name)) }
+        let pns = Vec.new<std.json.Value>()
+        let pm2 = pins.members()
+        for mi in 0u64..pm2.len() { pns.push(jstr(a.parts[pm2[mi]].name)) }
+        let co = JObj.new()
+        co.put("members", jlist(move mems))
+        co.put("mask", cur.to_json())
+        co.put("attached", jbool(attached))
+        co.put("pins", jlist(move pns))
+        comps.push(co.build())
+        if attached { static_mask.add(cur) } else { loose.push(move cur) }
+    }
+    // Shortest support paths BFS from all pins
+    let dist = Vec.filled<u64>(n, 0xffff_ffff_ffff_ffffu64)
+    let parent_p = Vec.filled<u64>(n, 0xffff_ffff_ffff_ffffu64)
+    let parent_b = Vec.filled<u32>(n, 0u32)
+    let bfs = Vec.new<u64>()
+    let pin_m = a.pins.members()
+    for i in 0u64..pin_m.len() {
+        let p = pin_m[i]
+        dist[p] = 0u64; parent_p[p] = p; bfs.push(p)
+    }
+    let bh: u64 = 0u64
+    while bh < bfs.len() {
+        let u = bfs[bh]; bh += 1u64
+        for k in 0u64..adj[u].len() {
+            let (v, bkey) = adj[u][k]
+            if dist[v] > dist[u] + 1u64 {
+                dist[v] = dist[u] + 1u64
+                parent_p[v] = u
+                parent_b[v] = bkey
+                bfs.push(v)
+            }
+        }
+    }
+    let paths_o = JObj.new()
+    for i in 0u64..n {
+        let nodes_l = Vec.new<std.json.Value>()
+        let bonds_l = Vec.new<std.json.Value>()
+        let u = i
+        nodes_l.push(jstr(a.parts[u].name))
+        while parent_p[u] != 0xffff_ffff_ffff_ffffu64 && parent_p[u] != u {
+            bonds_l.push(ju32(parent_b[u]))
+            u = parent_p[u]
+            nodes_l.push(jstr(a.parts[u].name))
+        }
+        let po = JObj.new()
+        po.put("attached", jbool(dist[i] != 0xffff_ffff_ffff_ffffu64))
+        po.put("parts", jlist(move nodes_l))
+        po.put("bonds", jlist(move bonds_l))
+        paths_o.put(a.parts[i].name, po.build())
+    }
+    let sum = JObj.new()
+    sum.put("components", jlist(move comps))
+    sum.put("paths", paths_o.build())
+    sum.put("supported", static_mask.to_json())
+    sum.put("detached", ju64(loose.len()))
+    CookLayout { static_mask: move static_mask, loose: move loose, summary: sum.build() }
+}
+
+// ============================================================================
+// Jacobi Principal-Axis Inertia Tensor Proxy (`cook::geometry::proxy`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CookProxy {
+    pub pivot: [f64; 3]
+    pub centre: [f64; 3]
+    pub q: [f64; 4]
+    pub mass: f64
+    pub volume: f64
+    pub inertia: [f64; 3]
+    pub half: [f64; 3]
+    pub offset: [f64; 3]
+    pub excess: f64
+}
+
+@deterministic
+priv fn mat3_to_quat_f64(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let t = m[0u64][0u64] + m[1u64][1u64] + m[2u64][2u64]
+    let q = if t > 0.0f64 {
+        let f = 0.5f64 / std.f64.sqrt(1.0f64 + t)
+        [
+            (m[2u64][1u64] - m[1u64][2u64]) * f,
+            (m[0u64][2u64] - m[2u64][0u64]) * f,
+            (m[1u64][0u64] - m[0u64][1u64]) * f,
+            0.25f64 / f,
+        ]
+    } else {
+        let i: u64 = 0u64
+        if m[1u64][1u64] > m[i][i] { i = 1u64 }
+        if m[2u64][2u64] > m[i][i] { i = 2u64 }
+        let j = (i + 1u64) % 3u64
+        let k = (i + 2u64) % 3u64
+        let f = 0.5f64 / std.f64.sqrt(1.0f64 + m[i][i] - m[j][j] - m[k][k])
+        let out = [0.0f64, 0.0f64, 0.0f64, (m[k][j] - m[j][k]) * f]
+        out[i] = 0.25f64 / f
+        out[j] = (m[j][i] + m[i][j]) * f
+        out[k] = (m[k][i] + m[i][k]) * f
+        out
+    }
+    let len = std.f64.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+    [q[0u64] / len, q[1u64] / len, q[2u64] / len, q[3u64] / len]
+}
+
+@deterministic
+pub fn jacobi_diagonalize(a_in: [[f64; 3]; 3]) -> ([f64; 4], [f64; 3]) {
+    let a = a_in
+    let axes: [[f64; 3]; 3] = [[1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64]]
+    for _ in 0u64..24u64 {
+        let p: u64 = 0u64
+        let q: u64 = 1u64
+        if std.f64.abs(a[0u64][2u64]) > std.f64.abs(a[p][q]) { p = 0u64; q = 2u64 }
+        if std.f64.abs(a[1u64][2u64]) > std.f64.abs(a[p][q]) { p = 1u64; q = 2u64 }
+        let m0 = std.f64.abs(a[0u64][0u64])
+        let m1 = std.f64.abs(a[1u64][1u64])
+        let m2 = std.f64.abs(a[2u64][2u64])
+        let diag_max = if m0 > m1 { if m0 > m2 { m0 } else { m2 } } else { if m1 > m2 { m1 } else { m2 } }
+        let tol = if 1.0e-18f64 > 1.0e-14f64 * diag_max { 1.0e-18f64 } else { 1.0e-14f64 * diag_max }
+        if std.f64.abs(a[p][q]) < tol { break }
+        let angle = 0.5f64 * std.f64.atan2(2.0f64 * a[p][q], a[p][p] - a[q][q])
+        let s = std.f64.sin(angle)
+        let c = std.f64.cos(angle)
+        for r in 0u64..3u64 {
+            let ap = a[r][p]; let aq = a[r][q]
+            a[r][p] = c * ap + s * aq
+            a[r][q] = c * aq - s * ap
+            let ep = axes[r][p]; let eq = axes[r][q]
+            axes[r][p] = c * ep + s * eq
+            axes[r][q] = c * eq - s * ep
+        }
+        for i in 0u64..3u64 {
+            let ap = a[p][i]; let aq = a[q][i]
+            a[p][i] = c * ap + s * aq
+            a[q][i] = c * aq - s * ap
+        }
+    }
+    (mat3_to_quat_f64(axes), [a[0u64][0u64], a[1u64][1u64], a[2u64][2u64]])
+}
+
+@deterministic
+pub fn cook_geometry_proxy(parts: [CookPart], mask: PartSet, dynamic: bool) -> CookProxy fails { DestructionError } {
+    let centre = [0.0f64, 0.0f64, 0.0f64]
+    let mass = 0.0f64
+    let volume = 0.0f64
+    let mems = mask.members()
+    for mi in 0u64..mems.len() {
+        let p = parts[mems[mi]]
+        mass += p.mass
+        volume += p.volume
+        centre = v64_add(centre, v64_scale(p.centre, p.mass))
+    }
+    if mass <= 0.0f64 || (dynamic && mass > 1.0e6f64) {
+        fail destr_err("Aggregate mass outside supported range")
+    }
+    centre = v64_scale(centre, 1.0f64 / mass)
+    let tensor: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for mi in 0u64..mems.len() {
+        let p = parts[mems[mi]]
+        let d = v64_sub(p.centre, centre)
+        let d2 = v64_dot(d, d)
+        for i in 0u64..3u64 {
+            for j in 0u64..3u64 {
+                let diag = if i == j {
+                    let u = p.size[(i + 1u64) % 3u64]
+                    let v = p.size[(i + 2u64) % 3u64]
+                    (u * u + v * v) / 12.0f64 + d2
+                } else { 0.0f64 }
+                tensor[i][j] = tensor[i][j] + p.mass * (diag - d[i] * d[j])
+            }
+        }
+    }
+    let (q, inertia) = if dynamic { jacobi_diagonalize(tensor) } else { ([0.0f64, 0.0f64, 0.0f64, 1.0f64], [0.0f64, 0.0f64, 0.0f64]) }
+    let inv = q64_inv(q)
+    let inf = 1.0f64 / 0.0f64
+    let lo = [inf, inf, inf]
+    let hi = [-inf, -inf, -inf]
+    for mi in 0u64..mems.len() {
+        let p = parts[mems[mi]]
+        let delta = v64_sub(p.centre, centre)
+        for ci in 0u64..8u64 {
+            let corner = [
+                delta[0u64] + p.size[0u64] * (if (ci & 1u64) != 0u64 { 0.5f64 } else { -0.5f64 }),
+                delta[1u64] + p.size[1u64] * (if ((ci >> 1u64) & 1u64) != 0u64 { 0.5f64 } else { -0.5f64 }),
+                delta[2u64] + p.size[2u64] * (if ((ci >> 2u64) & 1u64) != 0u64 { 0.5f64 } else { -0.5f64 }),
+            ]
+            let at = q64_turn(inv, corner)
+            for j in 0u64..3u64 {
+                if at[j] < lo[j] { lo[j] = at[j] }
+                if at[j] > hi[j] { hi[j] = at[j] }
+            }
+        }
+    }
+    let half = v64_scale(v64_sub(hi, lo), 0.5f64)
+    let offset = v64_scale(v64_add(lo, hi), -0.5f64)
+    let pivot = v64_sub(centre, q64_turn(q, offset))
+    let half_c = [
+        if half[0u64] < 0.001f64 { 0.001f64 } else { half[0u64] },
+        if half[1u64] < 0.001f64 { 0.001f64 } else { half[1u64] },
+        if half[2u64] < 0.001f64 { 0.001f64 } else { half[2u64] },
+    ]
+    let ex = 8.0f64 * half[0u64] * half[1u64] * half[2u64] / volume - 1.0f64
+    CookProxy {
+        pivot, centre, q, mass, volume, inertia, half: half_c, offset,
+        excess: if ex > 0.0f64 { ex } else { 0.0f64 }
+    }
+}
+
+/// Compiles a `CookAssembly` into a runtime `CollectionRuntime` ready for `DestructionState`.
+pub fn cook_assembly_to_runtime(a: CookAssembly) -> CollectionRuntime {
+    let n = a.parts.len()
+    let b = a.joins.len()
+    let rt = CollectionRuntime.new(a.name)
+    rt.collection.revision = 1u32
+    rt.collection.count = n.to_u32()
+    rt.collection.bonds = b.to_u32()
+    rt.collection.free = a.free
+    rt.collection.split = a.split
+    rt.collection.active = a.active
+    rt.collection.rate = a.rate
+    rt.collection.impulse_scale = a.impulse.to_f32()
+    rt.collection.impact_radius = a.radius.to_f32()
+    rt.collection.impact_floor = 0.0f32
+    rt.collection.rest = [a.rest[0u64].to_f32(), a.rest[1u64].to_f32(), a.rest[2u64].to_f32()]
+    rt.collection.original = a.pins.duplicate()
+    rt.collection.normalize()
+    for i in 0u64..n {
+        let p = a.parts[i]
+        rt.collection.part[i] = p.key
+        rt.collection.local[i] = [p.centre[0u64].to_f32(), p.centre[1u64].to_f32(), p.centre[2u64].to_f32()]
+        rt.collection.radius[i] = [(p.size[0u64] * 0.5f64).to_f32(), (p.size[1u64] * 0.5f64).to_f32(), (p.size[2u64] * 0.5f64).to_f32()]
+        rt.collection.material[i] = cook_tag_u32(jstr(p.profile))
+        rt.collection.hold[i] = .Some("${a.name}.hold.${p.name}")
+    }
+    let sz = rt.collection.size()
+    rt.links.fit(sz)
+    // Sort bond indices strictly ascending by `bd.key` (required by `Graph.validate`)
+    let bond_order = Vec.with_capacity<u64>(b)
+    for j in 0u64..b { bond_order.push(j) }
+    for ii in 1u64..b {
+        let cur = bond_order[ii]
+        let cur_k = a.joins[cur].key
+        let jj = ii
+        while jj > 0u64 && a.joins[bond_order[jj - 1u64]].key > cur_k {
+            bond_order[jj] = bond_order[jj - 1u64]
+            jj -= 1u64
+        }
+        bond_order[jj] = cur
+    }
+    for j in 0u64..b {
+        let bd = a.joins[bond_order[j]]
+        rt.links.id[j] = bd.key
+        let e = Edge.Pair { ends: [bd.a.to_u32(), bd.b.to_u32()] }
+        e.fit(n)
+        rt.links.edge[j] = e
+        rt.links.centre[j] = [bd.centre[0u64].to_f32(), bd.centre[1u64].to_f32(), bd.centre[2u64].to_f32()]
+        rt.links.material[j] = cook_tag_u32(jstr(bd.material))
+        rt.links.threshold[j] = bd.strength.to_f32()
+        rt.links.original[j] = bd.strength.to_f32()
+        rt.links.retention[j] = bd.retention.to_f32()
+        rt.links.brittle[j] = bd.brittle.to_f32()
+    }
+    rt.dispatch.fit(sz)
+    rt.dispatch.pins = a.pins.duplicate()
+    rt.dispatch.goal_pins = a.pins.duplicate()
+    rt.dispatch.supported = PartSet.first_n(n)
+    rt.dispatch.next_supported = PartSet.first_n(n)
+    for i in 0u64..n {
+        rt.dispatch.now[i] = rt.collection.hold[i].clone()
+        rt.dispatch.next[i] = rt.collection.hold[i].clone()
+    }
+    rt.normalize()
+    rt
+}
+
+// ============================================================================
+// Top-level Cooker Request Handler (`cook_handle`) for all 12 cooker methods
+// ============================================================================
+
+priv fn resolve_cook_source(method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let doc = if jget(args, "source") is .Some(sv) {
+        jcanonicalize(sv)
+    } else {
+        let preset_name = jget_str(args, "preset") ?? "lintel"
+        assembly_preset(preset_name)?
+    }
+    if jget_str(args, "expected") is .Some(exp) {
+        if cook_digest(doc) != exp { fail destr_err("Stale canonical source digest") }
+    }
+    if method == "edit" {
+        let .Some(opsv) = jget(args, "ops") else { fail destr_err("Missing ops") }
+        let .List { items } = opsv else { fail destr_err("ops expects a list") }
+        if items.len() == 0u64 || items.len() > 4096u64 { fail destr_err("ops expects 1 to 4096 entries") }
+        for i in 0u64..items.len() {
+            doc = cook_patch(doc, items[i])?
+        }
+        doc = jcanonicalize(doc)
+    } else if method == "fracture" {
+        let _ = cook_recipe_read(doc)?
+        doc = cook_fracture_slabs(doc, args)?
+    }
+    doc
+}
+
+/// Executes any of the 12 native cooker methods (`describe`, `material`, `create`, `edit`,
+/// `fracture`, `connections`, `inspect`, `validate`, `prepare`, `inspectSolid`, `compileSolid`, `compile`).
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    if method == "inspectSolid" || method == "compileSolid" {
+        return cook_surface_solid(method, args)?
+    }
+    if method == "describe" {
+        let o = JObj.new()
+        o.put("version", ju32(1u32))
+        let presets = Vec.with_capacity<std.json.Value>(4u64)
+        presets.push(jstr("lintel")); presets.push(jstr("wall")); presets.push(jstr("rail")); presets.push(jstr("free"))
+        o.put("presets", jlist(move presets))
+        o.put("exampleSource", assembly_preset("lintel")?)
+        o.put("materials", material_presets_json())
+        let lim = JObj.new()
+        lim.put("parts", ju64(MAX_PARTS))
+        lim.put("joins", ju64(MAX_BONDS))
+        lim.put("bodies", ju64(MAX_POOL))
+        lim.put("documentBytes", ju64(COOK_MAX_SOURCE))
+        o.put("limits", lim.build())
+        return o.build()
+    }
+    if method == "material" {
+        let .Some(name) = jget_str(args, "name") else { fail destr_err("Expected material name") }
+        let props: Option<std.json.Value> = match jget(args, "properties") { .Some(v) => .Some(jclone(v)), .None => .None }
+        let values = material_resolve(name, props)?
+        let o = JObj.new()
+        o.put("preset", jstr(name))
+        o.put("values", move values)
+        return o.build()
+    }
+    let source = resolve_cook_source(method, args)?
+    let hash = cook_digest(source)
+    let asm = cook_recipe_read(source)?
+    let base = cook_graph_layout(asm, [])?
+    let out = JObj.new()
+    out.put("ok", jbool(true))
+    out.put("id", jstr(asm.name))
+    out.put("revision", ju32(1u32))
+    out.put("hash", jstr(hash))
+    out.put("parts", ju64(asm.parts.len()))
+    out.put("joins", ju64(asm.joins.len()))
+    out.put("source", jclone(source))
+    if method == "inspect" {
+        let .Some(pv) = jget(args, "part") else { fail destr_err("Missing part") }
+        let pname = cook_id(pv, "part")?
+        let idx_opt: Option<u64> = .None
+        for i in 0u64..asm.parts.len() { if asm.parts[i].name == pname { idx_opt = .Some(i); break } }
+        let .Some(idx) = idx_opt else { fail destr_err("Unknown part") }
+        let p = asm.parts[idx]
+        let po = JObj.new()
+        po.put("id", jstr(p.name))
+        po.put("key", ju32(p.key))
+        po.put("material", jstr(p.profile))
+        po.put("centre", jvec3_f64(p.centre))
+        po.put("size", jvec3_f64(p.size))
+        po.put("volumeM3", jf64(p.volume))
+        po.put("massKg", jf64(p.mass))
+        out.put("part", po.build())
+    } else if method == "connections" {
+        let failed = Vec.new<str>()
+        if jget(args, "failed") is .Some(fv) {
+            if fv is .List { items } {
+                for i in 0u64..items.len() {
+                    if items[i].as_str() is .Some(s) { failed.push(s.clone()) }
+                }
+            }
+        }
+        let proj = cook_graph_layout(asm, failed.view_of())?
+        out.put("projection", move proj.summary)
+        let jlist_v = Vec.with_capacity<std.json.Value>(asm.joins.len())
+        for ji in 0u64..asm.joins.len() {
+            let j = asm.joins[ji]
+            let jo = JObj.new()
+            jo.put("id", jstr(j.label))
+            jo.put("key", ju32(j.key))
+            jo.put("strength", jf64(j.strength))
+            jo.put("area", jf64(j.area))
+            jo.put("point", jvec3_f64(j.centre))
+            jo.put("material", jstr(j.material))
+            jlist_v.push(jo.build())
+        }
+        out.put("joins", jlist(move jlist_v))
+    } else if method == "prepare" || method == "compile" {
+        let proxy_all = cook_geometry_proxy(asm.parts.view_of(), PartSet.first_n(asm.parts.len()), !asm.free)?
+        let pr = JObj.new()
+        pr.put("mass", jf64(proxy_all.mass))
+        pr.put("volume", jf64(proxy_all.volume))
+        pr.put("centre", jvec3_f64(proxy_all.centre))
+        pr.put("half", jvec3_f64(proxy_all.half))
+        pr.put("inertia", jvec3_f64(proxy_all.inertia))
+        pr.put("excess", jf64(proxy_all.excess))
+        out.put("proxies", pr.build())
+        out.put("layout", move base.summary)
+    } else if method != "validate" && method != "create" && method != "edit" && method != "fracture" {
+        fail destr_err("Unknown assembly tool $method")
+    }
+    out.build()
+}

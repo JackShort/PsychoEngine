@@ -1,0 +1,1337 @@
+/// Comprehensive pure-Blood test suite for `pe-vegetation` (`plugins/vegetation/` port):
+/// 1. Dormancy, schema validation, component ingestion & Venom `@component` metadata
+/// 2. Full 128-plot ecology lifecycle (species profiles, seasons, flowering, airflow,
+///    idempotent permanent removal, disturb, sow, recruitment, pagination)
+/// 3. Cross-cell `carry` dormant freeze, status 25 overflow & unconstrained > 128 dormant
+/// 4. Lifted caps (> 128 plots / 300, > 16 species / 25, > 32 stands / 40, > 64 canopies / 72,
+///    > 16,384 GPU instances, > 16 bend contacts / 24)
+/// 5. Cross-plugin `AtmosphereField` & `WaterField` coupling + `SimRegistry` ordering
+/// 6. Floating-origin `@world_coord` `shift_frame(delta)` & gust-front phase invariance
+/// 7. Swept-disk trampling, bend recovery, physics body bending, underground & Void exclusion
+/// 8. Canonical binary `PEVG` v2 snapshot/restore bit-exact replay & corruption guards
+/// 9. Venom v3 `std.sync.SimPool` bit-exact determinism (1T == 2T == 4T == 8T)
+/// 10. WGSL `@pod` + `@gpu_layout(std140|std430)` + `abi.C` + `abi.Wgsl` lockstep (6 structs)
+/// 11. `RenderPlugin` 3-stage WebGPU pipeline (`.PreCompute`, `.PreShadow`, `.Opaque`) & growth
+/// 12. `AuthorPlugin`: all 11 commands, all 3 `@component` schemas & `Grant` checks
+/// 13. Cooker: all 25 built-in presets round-trip & compile to valid `VegetationConfig`
+/// 14. Cooker: profiles, samples, unsafe edits, scatter limits, masks/holes/exclusions/overrides
+/// 15. Property-based tests (`pkg/verify`)
+/// 16. Wasm session harness smoke test
+namespace pe_vegetation
+
+// ============================================================================
+// Test Helpers & Mock Sibling Services
+// ============================================================================
+
+priv fn f32_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn flat_project_with_cfg(cfg_json: Option<str>) -> VegProject {
+    let p = VegProject.flat()
+    if cfg_json is .Some(s) {
+        let v = parse_json_str(s) catch { VegError { .. } => jobj_empty() }
+        let _ = p.plugin_configs.insert("vegetation", move v)
+    }
+    p
+}
+
+priv fn add_plot_ent(mut p: VegProject, id: str, pos: [f32; 3], plot_json: str) {
+    let e = VegEntity.new(id, pos)
+    let v = parse_json_str(plot_json) catch { VegError { .. } => jobj_empty() }
+    e.with_component(COMP_PLOT, move v)
+    p.entities.push(move e)
+}
+
+priv fn init_veg_state(p: VegProject, seed: u32) -> VegetationState fails { VegError } {
+    let cfg = match VegetationConfig.from_project(p)? {
+        .Some(c) => move c
+        .None => VegetationConfig.default()
+    }
+    VegetationState.from_project(p, move cfg, seed)?
+}
+
+priv fn oak_profile_json(slot: u32, species: u32) -> std.json.Value {
+    parse_json_str("{\"slot\":${slot},\"species\":${species},\"guild\":1,\"matureDays\":11200,\"heightM\":18.0,\"radiusM\":9.0,\"winterCover\":0.0,\"leafOn\":[78,119],\"leafOff\":[253,316],\"flower\":[108,136],\"sizeAtQuarters\":[0.38,0.75,0.94,1.0],\"summerColor\":[1.0,1.0,1.0],\"fallColor\":[2.75,0.39,0.10]}") catch {
+        VegError { .. } => jobj_empty()
+    }
+}
+
+priv fn poppy_profile_json(slot: u32, species: u32) -> std.json.Value {
+    parse_json_str("{\"slot\":${slot},\"species\":${species},\"guild\":3,\"matureDays\":45,\"heightM\":0.89,\"radiusM\":0.73,\"winterCover\":0.12,\"leafOn\":[78,119],\"leafOff\":[253,316],\"flower\":[88,190],\"sizeAtQuarters\":[0.38,0.75,0.94,1.0],\"summerColor\":[1.0,1.0,1.0],\"fallColor\":[2.17,0.47,0.18]}") catch {
+        VegError { .. } => jobj_empty()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct MockAtmosphere {
+    pub sample: pe_plugin.AtmosphereSample
+}
+
+pub impl pe_plugin.AtmosphereField for MockAtmosphere {
+    fn sample(f: MockAtmosphere, _point: pe_math.Vec3, _seconds: f32) -> pe_plugin.AtmosphereSample {
+        f.sample
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct MockOcean {
+    pub level: f32
+}
+
+pub impl pe_plugin.WaterField for MockOcean {
+    fn sample(f: MockOcean, point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        if point.x < 0.0f32 {
+            let s = pe_plugin.WaterSurfaceSample.default()
+            s.height = f.level
+            .Some(s)
+        } else {
+            .None
+        }
+    }
+
+    fn rest_height(f: MockOcean, x: f32, _z: f32) -> Option<f32> {
+        if x < 0.0f32 { .Some(f.level) } else { .None }
+    }
+
+    fn bank(_f: MockOcean, x: f32, _z: f32) -> f32 {
+        if x < 0.0f32 { -0.5f32 } else { x * 0.5f32 }
+    }
+}
+
+// ============================================================================
+// 1. Dormancy, Schema Validation & Component Ingestion
+// ============================================================================
+
+test "dormant_by_default_and_activates_on_config_or_components" {
+    let dormant = flat_project_with_cfg(.None)
+    assert !VegetationConfig.is_project_active(dormant)
+
+    let disabled = flat_project_with_cfg(.Some("false"))
+    assert !VegetationConfig.is_project_active(disabled)
+
+    let enabled = flat_project_with_cfg(.Some("{}"))
+    assert VegetationConfig.is_project_active(enabled)
+    assert VegetationConfig.validate_project_issues(enabled).is_empty()
+
+    let plot_proj = flat_project_with_cfg(.None)
+    add_plot_ent(mut plot_proj, "oak-plot", [2.0f32, 0.0f32, -3.0f32], "{\"stable\":701,\"guild\":1,\"initial\":0.8}")
+    assert VegetationConfig.is_project_active(plot_proj)
+    assert VegetationConfig.validate_project_issues(plot_proj).is_empty()
+    let st = init_veg_state(plot_proj, 73u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert st.roster.contains("oak-plot")
+    if st.roster.get_view("oak-plot") is .Some(r) {
+        assert r.input.stable == 701u32
+    } else {
+        assert false
+    }
+
+    let native = flat_project_with_cfg(.None)
+    add_plot_ent(mut native, "oak-native", [4.0f32, 0.0f32, 1.0f32], "{\"stable\":702,\"guild\":2,\"initial\":0.65,\"patch\":true}")
+    assert VegetationConfig.is_project_active(native)
+    let st2 = init_veg_state(native, 73u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    if st2.roster.get_view("oak-native") is .Some(r) {
+        assert r.input.guild == 2u32
+        assert r.input.patch
+    } else {
+        assert false
+    }
+
+    // Venom v3 `@component` compiler-generated schema metadata
+    assert !std.Component.component_schema_json<PlotComponentMeta>().is_empty()
+    assert !std.Component.component_schema_json<StandComponentMeta>().is_empty()
+    assert !std.Component.component_schema_json<TramplerComponentMeta>().is_empty()
+}
+
+test "validation_catches_bad_configs_duplicate_stables_and_capacity_overflows" {
+    let bad_cal = flat_project_with_cfg(.Some("{\"calendar\":{\"day\":400}}"))
+    assert !VegetationConfig.validate_project_issues(bad_cal).is_empty()
+
+    let bad_clim = flat_project_with_cfg(.Some("{\"climate\":{\"mean\":99.0}}"))
+    assert !VegetationConfig.validate_project_issues(bad_clim).is_empty()
+
+    let dup_stable = flat_project_with_cfg(.Some("{}"))
+    add_plot_ent(mut dup_stable, "a", [0.0f32, 0.0f32, 0.0f32], "{\"stable\":42}")
+    add_plot_ent(mut dup_stable, "b", [5.0f32, 0.0f32, 0.0f32], "{\"stable\":42}")
+    let issues = VegetationConfig.validate_project_issues(dup_stable)
+    let has_dup: bool = for i in 0u64..issues.len() {
+        if issues[i].rule == "vegetation.duplicate_stable" { break true }
+    } else { false }
+    assert has_dup
+
+    // Default budgets are unconstrained: 129 plots validate cleanly
+    let over_def = flat_project_with_cfg(.Some("{}"))
+    for i in 0u32..129u32 {
+        let s = 1000u32 + i
+        add_plot_ent(mut over_def, "p${i}", [i.to_f32() * 2.0f32, 0.0f32, 0.0f32], "{\"stable\":${s}}")
+    }
+    assert VegetationConfig.validate_project_issues(over_def).is_empty()
+
+    // Explicit opt-in budget limit is enforced
+    let over_cap = flat_project_with_cfg(.Some("{\"budgets\":{\"maxPlots\":128}}"))
+    for i in 0u32..129u32 {
+        let s = 1000u32 + i
+        add_plot_ent(mut over_cap, "p${i}", [i.to_f32() * 2.0f32, 0.0f32, 0.0f32], "{\"stable\":${s}}")
+    }
+    let cap_issues = VegetationConfig.validate_project_issues(over_cap)
+    let has_cap: bool = for i in 0u64..cap_issues.len() {
+        if cap_issues[i].rule == "vegetation.capacity" { break true }
+    } else { false }
+    assert has_cap
+
+    // Plot component JSON schema sanity check
+    let schema = parse_json_str(plot_component_schema_json()) catch { VegError { .. } => jobj_empty() }
+    assert jget(schema, "title") == .Some(jstr("vegetation.Plot"))
+    let props = jget(schema, "properties").unwrap_or(jobj_empty())
+    assert jhas(props, "ageDays")
+    assert !jhas(props, "seedBank")
+    assert jhas(props, "tint")
+}
+
+// ============================================================================
+// 2. Full Ecology Lifecycle & 128-Plot Stress Test
+// ============================================================================
+
+test "plots_lifecycle_seasons_flowering_airflow_removal_disturb_and_sow" {
+    let proj = flat_project_with_cfg(.Some("{}"))
+    let spacing = 3.8f32
+    for i in 0u32..128u32 {
+        let x = ((i % 16u32).to_f32() - 8.0f32) * spacing
+        let z = ((i / 16u32).to_f32() - 4.0f32) * spacing
+        let prof = (i % 2u32) + 1u32
+        let stab = 4500u32 + i
+        let is_patch = if (i % 2u32) == 1u32 { "true" } else { "false" }
+        let init_v = if i == 0u32 { "0.88" } else { "0.73" }
+        let pad = if i < 10u32 { "p00${i}" } else if i < 100u32 { "p0${i}" } else { "p${i}" }
+        add_plot_ent(mut proj, pad, [x, 0.0f32, z], "{\"profile\":${prof},\"stable\":${stab},\"patch\":${is_patch},\"initial\":${init_v}}")
+    }
+
+    let stage = proj.to_stage()
+    let phys = VegPhysics.new()
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+    let state = init_veg_state(proj, 73u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+
+    // Tick 1: define oak + poppy profiles & reject duplicate species ID
+    let r1 = state.execute_command("species", oak_profile_json(1u32, 101u32), 1u32) catch { VegError { .. } => jobj_empty() }
+    let r2 = state.execute_command("species", poppy_profile_json(2u32, 103u32), 1u32) catch { VegError { .. } => jobj_empty() }
+    assert jget(r1, "accepted") == .Some(jbool(true))
+    assert jget(r2, "accepted") == .Some(jbool(true))
+
+    let dup = state.execute_command("species", oak_profile_json(3u32, 101u32), 1u32) catch { VegError { .. } => jobj_empty() }
+    assert jget(dup, "accepted") == .Some(jbool(false))
+
+    let cal1 = parse_json_str("{\"day\":145,\"days\":0,\"interval\":4}") catch { VegError { .. } => jobj_empty() }
+    let cr1 = state.execute_command("calendar", cal1, 1u32) catch { VegError { .. } => jobj_empty() }
+    assert jget(cr1, "accepted") == .Some(jbool(true))
+    assert (try state.step_tick_plain(1u32, 73u32, stage, phys, poses)).is_ok()
+
+    // Tick 2: progress, flowering, summer leaves, pagination
+    let prog2 = state.execute_query_plain("progress", jobj_empty(), 2u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(prog2, "profiles").unwrap_or(jnull()).as_u64() == .Some(2u64)
+    assert jget(prog2, "paused") == .Some(jbool(true))
+
+    let p001 = parse_json_str("{\"plot\":\"p001\"}") catch { VegError { .. } => jobj_empty() }
+    let pheno2 = state.execute_query_plain("phenotype", p001, 2u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(pheno2, "found") == .Some(jbool(true))
+    assert jget(pheno2, "species").unwrap_or(jnull()).as_u64() == .Some(103u64)
+    assert jget(pheno2, "flowering").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.0
+
+    let p000 = parse_json_str("{\"plot\":\"p000\"}") catch { VegError { .. } => jobj_empty() }
+    let summer = state.execute_query_plain("plant", jclone(p000), 2u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(summer, "leaves").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.7
+
+    let page0 = state.execute_query_plain("page", parse_json_str("{\"offset\":0}") catch { VegError { .. } => jobj_empty() }, 2u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(page0, "total").unwrap_or(jnull()).as_u64() == .Some(128u64)
+    assert jget(page0, "count").unwrap_or(jnull()).as_u64() == .Some(32u64)
+    assert jget(page0, "next").unwrap_or(jnull()).as_u64() == .Some(32u64)
+
+    // Tick 3: winter day 5 with days=0 drops oak leaves to 0 without changing age/size
+    let cal3 = parse_json_str("{\"day\":5,\"days\":0,\"interval\":4}") catch { VegError { .. } => jobj_empty() }
+    let _ = state.execute_command("calendar", cal3, 3u32) catch { VegError { .. } => jobj_empty() }
+    assert (try state.step_tick_plain(3u32, 73u32, stage, phys, poses)).is_ok()
+    let winter = state.execute_query_plain("plant", jclone(p000), 4u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jequal(jget(winter, "age").unwrap_or(jnull()), jget(summer, "age").unwrap_or(jnull()))
+    assert jequal(jget(winter, "size").unwrap_or(jnull()), jget(summer, "size").unwrap_or(jnull()))
+    assert jget(winter, "leaves").unwrap_or(jnull()).as_f64().unwrap_or(1.0) == 0.0
+
+    // Tick 6..9: unpause + airflow validation & tracking
+    let cal6 = parse_json_str("{\"day\":121,\"days\":7,\"interval\":2}") catch { VegError { .. } => jobj_empty() }
+    let _ = state.execute_command("calendar", cal6, 6u32) catch { VegError { .. } => jobj_empty() }
+    assert (try state.step_tick_plain(6u32, 73u32, stage, phys, poses)).is_ok()
+
+    let bad_air = parse_json_str("{\"enabled\":true,\"mean\":[3,0,1],\"gust\":[2,0,-2],\"sourceTick\":99,\"responseTicks\":0}") catch { VegError { .. } => jobj_empty() }
+    assert jget(state.execute_command("airflow", bad_air, 7u32) catch { VegError { .. } => jobj_empty() }, "accepted") == .Some(jbool(false))
+
+    let ok_air = parse_json_str("{\"enabled\":true,\"mean\":[3,0,1],\"gust\":[2,0,-2],\"sourceTick\":6,\"responseTicks\":0}") catch { VegError { .. } => jobj_empty() }
+    assert jget(state.execute_command("airflow", ok_air, 7u32) catch { VegError { .. } => jobj_empty() }, "accepted") == .Some(jbool(true))
+    assert (try state.step_tick_plain(7u32, 73u32, stage, phys, poses)).is_ok()
+
+    let flow8 = state.execute_query_plain("flow", jobj_empty(), 8u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(flow8, "active") == .Some(jbool(true))
+    assert jequal(jget(flow8, "wind").unwrap_or(jnull()), jvec3([5.0f32, 0.0f32, -1.0f32]))
+
+    assert (try state.step_tick_plain(8u32, 73u32, stage, phys, poses)).is_ok()
+    let prog9 = state.execute_query_plain("progress", jobj_empty(), 9u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(prog9, "elapsedDays").unwrap_or(jnull()).as_u64() == .Some(7u64)
+
+    // Tick 10: idempotent remove + disturb + sow + recruitment
+    let rem_arg = parse_json_str("{\"plot\":\"p000\",\"event\":31}") catch { VegError { .. } => jobj_empty() }
+    let rem10 = state.execute_command("remove", jclone(rem_arg), 10u32) catch { VegError { .. } => jobj_empty() }
+    assert jget(rem10, "accepted") == .Some(jbool(true))
+    assert jget(rem10, "effectiveTick").unwrap_or(jnull()).as_u64() == .Some(10u64)
+    assert jget(rem10, "stable").unwrap_or(jnull()).as_u64() == .Some(4500u64)
+    assert (try state.step_tick_plain(10u32, 73u32, stage, phys, poses)).is_ok()
+
+    let rem11 = state.execute_command("remove", rem_arg, 11u32) catch { VegError { .. } => jobj_empty() }
+    assert jequal(rem10, rem11)
+
+    let dist_arg = parse_json_str("{\"center\":[0,0],\"radius\":8,\"amount\":1.0}") catch { VegError { .. } => jobj_empty() }
+    let dist = state.execute_command("disturb", dist_arg, 11u32) catch { VegError { .. } => jobj_empty() }
+    assert jget(dist, "affected").unwrap_or(jnull()).as_u64().unwrap_or(0u64) > 0u64
+    assert (try state.step_tick_plain(11u32, 73u32, stage, phys, poses)).is_ok()
+
+    let _ = state.execute_command("sow", parse_json_str("{\"center\":[0,0],\"radius\":8,\"amount\":1.0,\"guild\":1}") catch { VegError { .. } => jobj_empty() }, 12u32) catch { VegError { .. } => jobj_empty() }
+    let _ = state.execute_command("sow", parse_json_str("{\"center\":[0,0],\"radius\":8,\"amount\":1.0,\"guild\":3}") catch { VegError { .. } => jobj_empty() }, 12u32) catch { VegError { .. } => jobj_empty() }
+    let _ = state.execute_command("airflow", parse_json_str("{\"enabled\":false,\"mean\":[0,0,0],\"gust\":[0,0,0],\"sourceTick\":11,\"responseTicks\":0}") catch { VegError { .. } => jobj_empty() }, 12u32) catch { VegError { .. } => jobj_empty() }
+
+    for t in 12u32..=40u32 {
+        assert (try state.step_tick_plain(t, 73u32, stage, phys, poses)).is_ok()
+    }
+    let flow_off = state.execute_query_plain("flow", jobj_empty(), 41u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jequal(jget(flow_off, "wind").unwrap_or(jnull()), jvec3([0.0f32, 0.0f32, 0.0f32]))
+    let status = state.execute_query_plain("status", jobj_empty(), 41u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(status, "recruits").unwrap_or(jnull()).as_u64().unwrap_or(0u64) > 0u64
+    let rph = state.execute_query_plain("phenotype", p000, 41u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(rph, "removed") == .Some(jbool(true))
+    assert jget(rph, "event").unwrap_or(jnull()).as_u64() == .Some(31u64)
+}
+
+// ============================================================================
+// 3. Cross-Cell `carry` Dormant Freeze & Dormant Capacity Enforcement
+// ============================================================================
+
+priv fn make_cell_proj(prefix: str, base_stable: u32, count: u32, cfg_json: str) -> VegProject {
+    let p = flat_project_with_cfg(.Some(cfg_json.clone()))
+    for i in 0u32..count {
+        let s = base_stable + i
+        add_plot_ent(mut p, "${prefix}${i}", [(i % 12u32).to_f32() * 4.0f32, 0.0f32, (i / 12u32).to_f32() * 4.0f32], "{\"stable\":${s},\"guild\":1,\"initial\":0.62}")
+    }
+    p
+}
+
+test "cross_cell_carry_freezes_dormant_plots_and_enforces_dormant_capacity" {
+    let hill_proj = make_cell_proj("hill", 1000u32, 3u32, "{}")
+    let lake_proj = make_cell_proj("lake", 1500u32, 3u32, "{}")
+    let hill_stage = hill_proj.to_stage()
+    let lake_stage = lake_proj.to_stage()
+    let phys = VegPhysics.new()
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+
+    let hill = init_veg_state(hill_proj, 73u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    let _ = hill.execute_command("calendar", parse_json_str("{\"day\":151,\"days\":6,\"interval\":1}") catch { VegError { .. } => jobj_empty() }, 1u32) catch { VegError { .. } => jobj_empty() }
+    assert (try hill.step_tick_plain(1u32, 73u32, hill_stage, phys, poses)).is_ok()
+    let _ = hill.execute_command("sow", parse_json_str("{\"center\":[0,0],\"radius\":2,\"amount\":0.94,\"guild\":4}") catch { VegError { .. } => jobj_empty() }, 2u32) catch { VegError { .. } => jobj_empty() }
+    assert (try hill.step_tick_plain(2u32, 73u32, hill_stage, phys, poses)).is_ok()
+    let _ = hill.execute_command("calendar", parse_json_str("{\"day\":163,\"days\":0,\"interval\":1}") catch { VegError { .. } => jobj_empty() }, 3u32) catch { VegError { .. } => jobj_empty() }
+    assert (try hill.step_tick_plain(3u32, 73u32, hill_stage, phys, poses)).is_ok()
+
+    let h0q = parse_json_str("{\"plot\":\"hill0\"}") catch { VegError { .. } => jobj_empty() }
+    let before = hill.execute_query_plain("plant", jclone(h0q), 4u32, hill_stage) catch { VegError { .. } => jobj_empty() }
+
+    // Carry hill -> lake
+    let lake = init_veg_state(lake_proj, 73u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    carry_vegetation_state(hill, mut lake)
+    assert (try lake.step_tick_plain(4u32, 73u32, lake_stage, phys, poses)).is_ok()
+    assert lake.dormant.len() == 3u64
+
+    // Carry lake -> hill: hill0 wakes up with identical frozen state
+    let hill_back = init_veg_state(hill_proj, 73u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    carry_vegetation_state(lake, mut hill_back)
+    assert (try hill_back.step_tick_plain(5u32, 73u32, hill_stage, phys, poses)).is_ok()
+    let after = hill_back.execute_query_plain("plant", h0q, 6u32, hill_stage) catch { VegError { .. } => jobj_empty() }
+    assert jequal(before, after)
+    assert hill_back.dormant.len() == 3u64
+
+    // Explicit dormant budget cap (128): 3rd cell triggers status 25 overflow
+    let capped_cfg = "{\"budgets\":{\"maxDormant\":128}}"
+    let full_a = make_cell_proj("a", 10_000u32, 128u32, capped_cfg)
+    let full_b = make_cell_proj("b", 20_000u32, 128u32, capped_cfg)
+    let full_c = make_cell_proj("c", 30_000u32, 1u32, capped_cfg)
+    let sa = init_veg_state(full_a, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert (try sa.step_tick_plain(1u32, 1u32, full_a.to_stage(), phys, poses)).is_ok()
+    let sb = init_veg_state(full_b, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    carry_vegetation_state(sa, mut sb)
+    assert (try sb.step_tick_plain(2u32, 1u32, full_b.to_stage(), phys, poses)).is_ok()
+    assert sb.dormant.len() == 128u64
+
+    let sc = init_veg_state(full_c, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    carry_vegetation_state(sb, mut sc)
+    let overflow_res = try sc.step_tick_plain(3u32, 1u32, full_c.to_stage(), phys, poses)
+    assert overflow_res.is_err()
+
+    // Unconstrained default budgets carry > 128 dormant plots cleanly (280 dormant!)
+    let unc_a = make_cell_proj("ua", 40_000u32, 140u32, "{}")
+    let unc_b = make_cell_proj("ub", 50_000u32, 140u32, "{}")
+    let unc_c = make_cell_proj("uc", 60_000u32, 5u32, "{}")
+    let usa = init_veg_state(unc_a, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert (try usa.step_tick_plain(1u32, 1u32, unc_a.to_stage(), phys, poses)).is_ok()
+    let usb = init_veg_state(unc_b, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    carry_vegetation_state(usa, mut usb)
+    assert (try usb.step_tick_plain(2u32, 1u32, unc_b.to_stage(), phys, poses)).is_ok()
+    assert usb.dormant.len() == 140u64
+    let usc = init_veg_state(unc_c, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    carry_vegetation_state(usb, mut usc)
+    assert (try usc.step_tick_plain(3u32, 1u32, unc_c.to_stage(), phys, poses)).is_ok()
+    assert usc.dormant.len() == 280u64
+}
+
+// ============================================================================
+// 4. Lifted Caps (> 128 Plots, > 16 Species, > 16,384 GPU Budget, > 16 Bends)
+// ============================================================================
+
+test "lifted_caps_support_over_128_plots_over_16_species_and_over_16384_gpu_budget" {
+    let cfg = VegetationConfig.default()
+    for slot in 1u32..=24u32 {
+        let sp = SpeciesProfileConfig.default()
+        sp.slot = slot
+        sp.species = 1000u32 + slot
+        cfg.species.push(move sp)
+    }
+    for i in 0u32..40u32 {
+        let x = i.to_f32() * 10.0f32
+        let st = StandConfig.default()
+        st.id = "stand_${i}"
+        st.bounds = [x, 0.0f32, x + 8.0f32, 8.0f32]
+        cfg.stands.push(move st)
+    }
+    for i in 0u32..72u32 {
+        let cn = CanopyConfig.default()
+        cn.id = "canopy_${i}"
+        cn.center = [i.to_f32() * 5.0f32, 0.0f32, 20.0f32]
+        cn.radius_m = 4.0f32
+        cn.height_m = 6.0f32
+        cfg.canopies.push(move cn)
+    }
+    cfg.trampling.max_sources = 24u32
+    cfg.groundcover.enabled = true
+    cfg.groundcover.max_distance_m = 260.0f32
+    cfg.groundcover.density = 1.5f32
+    cfg.budgets.max_plots = 512u32
+    cfg.budgets.max_dormant = 512u32
+    cfg.budgets.max_retired = 512u32
+    cfg.budgets.max_gpu_instances = 65536u32
+    cfg.budgets.max_bend_contacts = 32u32
+    cfg.budgets.max_visits = 24u32
+
+    let proj = VegProject.flat()
+    let _ = proj.plugin_configs.insert("vegetation", cfg.to_json())
+    for i in 0u32..300u32 {
+        let x = (i % 20u32).to_f32() * 2.5f32
+        let z = (i / 20u32).to_f32() * 2.5f32
+        let stab = 8000u32 + i
+        let prof = (i % 24u32) + 1u32
+        let pad = if i < 10u32 { "p00${i}" } else if i < 100u32 { "p0${i}" } else { "p${i}" }
+        add_plot_ent(mut proj, pad, [x, 0.0f32, z], "{\"stable\":${stab},\"profile\":${prof},\"initial\":0.7}")
+    }
+    assert VegetationConfig.validate_project_issues(proj).is_empty()
+
+    let stage = proj.to_stage()
+    let phys = VegPhysics.new()
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+    let state = VegetationState.from_project(proj, move cfg, 42u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+
+    // Dynamically register 25th species profile
+    let reg25 = state.execute_command("species", poppy_profile_json(25u32, 2025u32), 1u32) catch { VegError { .. } => jobj_empty() }
+    assert jget(reg25, "accepted") == .Some(jbool(true))
+
+    // 24 distinct trampling contacts (> old 16 ceiling)
+    for c in 0u32..24u32 {
+        let x0 = c.to_f32() * 2.0f32
+        let x1 = x0 + 0.5f32
+        let tr = state.execute_command("trample", parse_json_str("{\"from\":[${x0},0],\"to\":[${x1},0],\"radius\":1.0,\"strength\":0.9}") catch { VegError { .. } => jobj_empty() }, 1u32) catch { VegError { .. } => jobj_empty() }
+        assert jget(tr, "accepted") == .Some(jbool(true))
+    }
+    assert state.contacts.len() == 24u64
+    assert state.gpu_bend_sources.len() == 24u64
+
+    let _ = state.execute_command("calendar", parse_json_str("{\"day\":150,\"days\":4,\"interval\":1}") catch { VegError { .. } => jobj_empty() }, 1u32) catch { VegError { .. } => jobj_empty() }
+    assert (try state.step_tick_plain(1u32, 42u32, stage, phys, poses)).is_ok()
+    assert (try state.step_tick_plain(2u32, 42u32, stage, phys, poses)).is_ok()
+
+    assert state.plants.len() == 300u64
+    assert state.gpu_instances.len() > 16_384u64
+
+    // Pagination past 256
+    let page = state.execute_query_plain("page", parse_json_str("{\"offset\":288}") catch { VegError { .. } => jobj_empty() }, 3u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(page, "total").unwrap_or(jnull()).as_u64() == .Some(300u64)
+    assert jget(page, "count").unwrap_or(jnull()).as_u64() == .Some(12u64)
+
+    // Profile slot 24 resolves cleanly
+    let ph24 = state.execute_query_plain("phenotype", parse_json_str("{\"plot\":\"p023\"}") catch { VegError { .. } => jobj_empty() }, 3u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(ph24, "found") == .Some(jbool(true))
+    assert jget(ph24, "profile").unwrap_or(jnull()).as_u64() == .Some(24u64)
+    assert jget(ph24, "species").unwrap_or(jnull()).as_u64() == .Some(1024u64)
+
+    // PEVG snapshot/restore round-trip bit-exact
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let restored = VegetationState.default()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_ok()
+    assert pe_plugin.PluginState.digest(state) == pe_plugin.PluginState.digest(restored)
+    assert restored.plants.len() == 300u64
+    assert restored.book.len() == 25u64
+    assert restored.contacts.len() == 24u64
+}
+
+// ============================================================================
+// 5. Cross-Plugin `AtmosphereField` & `WaterField` Coupling + Registry Order
+// ============================================================================
+
+test "atmosphere_and_water_field_coupling_and_optional_dependency_ordering" {
+    let sim_reg = pe_plugin.SimRegistry.new()
+    let vp = VegetationSimPlugin.new()
+    assert (try sim_reg.register(
+        pe_plugin.SimPlugin.id(vp).raw,
+        pe_plugin.SimPlugin.dependencies(vp),
+        pe_plugin.SimPlugin.optional_dependencies(vp),
+    )).is_ok()
+    assert (try sim_reg.register("atmosphere", Vec.new<str>(), Vec.new<str>())).is_ok()
+    assert (try sim_reg.register("ocean", Vec.new<str>(), Vec.new<str>())).is_ok()
+
+    let order = sim_reg.order()
+    let veg_idx: u64 = 0u64
+    let atmo_idx: u64 = 0u64
+    let ocean_idx: u64 = 0u64
+    for i in 0u64..order.len() {
+        if order[i] == "vegetation" { veg_idx = i }
+        if order[i] == "atmosphere" { atmo_idx = i }
+        if order[i] == "ocean" { ocean_idx = i }
+    }
+    assert veg_idx > atmo_idx && veg_idx > ocean_idx
+
+    let proj = flat_project_with_cfg(.Some("{}"))
+    let stage = proj.to_stage()
+    let phys = VegPhysics.new()
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+    let state = init_veg_state(proj, 73u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+
+    let atmo_s = pe_plugin.AtmosphereSample.default()
+    atmo_s.wind = pe_math.Vec3.new(11.0f32, 0.0f32, -4.5f32)
+    atmo_s.rain = 0.85f32
+    atmo_s.snow = 0.25f32
+    atmo_s.clouds = 0.6f32
+    atmo_s.wetness = 0.9f32
+    atmo_s.snow_cover = 0.35f32
+    atmo_s.sun = pe_math.Vec3.unit_y()
+    atmo_s.sun_strength = 0.7f32
+    let mock_atmo = MockAtmosphere { sample: atmo_s }
+    let mock_ocean = MockOcean { level: 0.45f32 }
+
+    assert (try state.step_tick_with_fields<MockAtmosphere, MockOcean>(
+        1u32, 73u32, stage, phys, poses, .Some(mock_atmo), .Some(mock_ocean),
+    )).is_ok()
+    assert f32_near(state.resolved_wind[0u64], 11.0f32, 1.0e-4f32)
+    assert f32_near(state.resolved_wind[2u64], -4.5f32, 1.0e-4f32)
+    assert f32_near(state.resolved_wetness, 0.9f32, 1.0e-4f32)
+    assert f32_near(state.resolved_snow, 0.35f32, 1.0e-4f32)
+
+    let wet = state.execute_query_with_fields<MockAtmosphere, MockOcean>("site", parse_json_str("{\"point\":[-2,0]}") catch { VegError { .. } => jobj_empty() }, 1u32, stage, .Some(mock_atmo), .Some(mock_ocean)) catch { VegError { .. } => jobj_empty() }
+    let shore = state.execute_query_with_fields<MockAtmosphere, MockOcean>("site", parse_json_str("{\"point\":[1,0]}") catch { VegError { .. } => jobj_empty() }, 1u32, stage, .Some(mock_atmo), .Some(mock_ocean)) catch { VegError { .. } => jobj_empty() }
+    let dry = state.execute_query_with_fields<MockAtmosphere, MockOcean>("site", parse_json_str("{\"point\":[20,0]}") catch { VegError { .. } => jobj_empty() }, 1u32, stage, .Some(mock_atmo), .Some(mock_ocean)) catch { VegError { .. } => jobj_empty() }
+
+    assert jget(wet, "flood").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.4
+    assert jget(wet, "biome").unwrap_or(jnull()).as_u64() == .Some(4u64)
+    assert jget(shore, "soil").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > jget(dry, "soil").unwrap_or(jnull()).as_f64().unwrap_or(0.0)
+    assert jget(dry, "rain").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 6.0
+
+    // Submerged groundcover excluded
+    assert !state.gpu_instances.is_empty()
+    for i in 0u64..state.gpu_instances.len() {
+        let p = state.gpu_instances[i].pos_xyz()
+        assert p[0u64] >= 0.0f32
+    }
+}
+
+// ============================================================================
+// 6. Floating-Origin `@world_coord` `shift_frame(delta)` Invariance
+// ============================================================================
+
+test "floating_origin_world_coord_shift_frame_invariance" {
+    let state = build_demo_vegetation_state()
+    let stage = VegStage.flat()
+    let phys = VegPhysics.new()
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+    let _ = state.execute_command("trample", parse_json_str("{\"from\":[-3,1],\"to\":[3,1],\"radius\":1.2,\"strength\":1.0}") catch { VegError { .. } => jobj_empty() }, 1u32) catch { VegError { .. } => jobj_empty() }
+    assert (try state.step_tick_plain(1u32, 73u32, stage, phys, poses)).is_ok()
+
+    let p0_before = [state.plants[0u64].x, 0.0f32, state.plants[0u64].z]
+    let w_before = veg_wind_offset_cpu(
+        p0_before, state.resolved_wind, 2.5f32,
+        state.config.wind.stiffness, state.config.wind.flutter, state.config.wind.frequency,
+        state.plants[0u64].variation, state.config.groundcover.wind_bend,
+        [0.0f32, 0.0f32],
+    )
+    let water_before = state.climate.water
+    let inst_count = state.gpu_instances.len()
+    let inst0_before = state.gpu_instances[0u64].pos_xyz()
+
+    let delta = pe_math.Vec3.new(640.0f32, -12.0f32, -384.0f32)
+    let sp = VegetationSimPlugin.new()
+    assert (try pe_plugin.SimPlugin.shift_frame(sp, mut state, delta)).is_ok()
+
+    // Check `@world_coord` anchor & all shifted positions
+    assert f32_near(state.world_anchor.frame.x.to_f32(), 640.0f32, 1.0e-3f32)
+    assert f32_near(state.world_anchor.frame.y.to_f32(), -12.0f32, 1.0e-3f32)
+    assert f32_near(state.world_anchor.frame.z.to_f32(), -384.0f32, 1.0e-3f32)
+    assert f32_near(state.climate.water, water_before - 12.0f32, 1.0e-4f32)
+    assert state.gpu_instances.len() == inst_count
+    let inst0_after = state.gpu_instances[0u64].pos_xyz()
+    assert f32_near(inst0_after[0u64], inst0_before[0u64] + 640.0f32, 1.0e-3f32)
+    assert f32_near(inst0_after[1u64], inst0_before[1u64] - 12.0f32, 1.0e-3f32)
+    assert f32_near(inst0_after[2u64], inst0_before[2u64] - 384.0f32, 1.0e-3f32)
+
+    // Wind sway wave phase stays invariant with origin lag!
+    let p0_after = [state.plants[0u64].x, 0.0f32, state.plants[0u64].z]
+    let lag0 = compute_origin_lag(state.frame[0u64], state.frame[2u64], 0.27, 0.19, 10.0)
+    let w_after = veg_wind_offset_cpu(
+        p0_after, state.resolved_wind, 2.5f32,
+        state.config.wind.stiffness, state.config.wind.flutter, state.config.wind.frequency,
+        state.plants[0u64].variation, state.config.groundcover.wind_bend,
+        [lag0, state.front],
+    )
+    assert f32_near(w_before[0u64], w_after[0u64], 1.0e-3f32)
+    assert f32_near(w_before[1u64], w_after[1u64], 1.0e-3f32)
+
+    // Snapshot includes frame & front suffix and round-trips cleanly
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let restored = build_demo_vegetation_state()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_ok()
+    assert f32_near(restored.frame[0u64], 640.0f32, 1.0e-4f32)
+    assert f32_near(restored.front, state.front, 1.0e-5f32)
+    assert pe_plugin.PluginState.digest(state) == pe_plugin.PluginState.digest(restored)
+
+    // Shifting back by -delta restores original positions
+    let neg_delta = pe_math.Vec3.new(-640.0f32, 12.0f32, 384.0f32)
+    assert (try pe_plugin.SimPlugin.shift_frame(sp, mut state, neg_delta)).is_ok()
+    assert f32_near(state.plants[0u64].x, p0_before[0u64], 1.0e-3f32)
+    assert f32_near(state.plants[0u64].z, p0_before[2u64], 1.0e-3f32)
+    assert f32_near(state.climate.water, water_before, 1.0e-4f32)
+}
+
+// ============================================================================
+// 7. Swept-Disk Trampling, Bend Recovery, Physics Bodies & Void Exclusion
+// ============================================================================
+
+test "trampling_sweep_recovery_and_physics_body_bending" {
+    let moving = BendContact {
+        from: [0.0f32, -1.0f32], to: [0.0f32, 1.0f32],
+        radius: 1.0f32, strength: 1.0f32, heading: [0.0f32, 1.0f32], born_tick: 4u32,
+    }
+    let sources: [BendContact; 9] = [moving; 9]
+    let hit = sweep_bend([0.0f32, 0.0f32], sources, Option<BendMemory>.None, 4u32, 42u32, 8u64)
+    assert hit.clipped
+    assert f32_near(hit.bend[0u64], 0.0f32, 1.0e-5f32)
+    assert f32_near(hit.bend[1u64], 1.0f32, 1.0e-5f32)
+
+    let empty: [BendContact; 0] = []
+    let mid = sweep_bend([0.0f32, 0.0f32], empty, .Some(hit.last), 25u32, 42u32, 8u64)
+    assert f32_near(mid.bend[1u64], 0.5f32, 1.0e-5f32)
+    let rest = sweep_bend([0.0f32, 0.0f32], empty, .Some(hit.last), 46u32, 42u32, 8u64)
+    assert f32_near(rest.bend[1u64], 0.0f32, 1.0e-5f32)
+
+    // Coating parity
+    let wet = apply_coating([1.0f32, 1.0f32, 1.0f32], 1.0f32, 0.0f32)
+    assert f32_near(wet[0u64], 0.55f32, 1.0e-5f32)
+    let frosty = apply_coating([1.0f32, 1.0f32, 1.0f32], 0.0f32, 1.0f32)
+    assert f32_near(frosty[2u64], 2.0f32, 1.0e-5f32)
+
+    // Live moving physics body automatically creates a swept contact
+    let proj = flat_project_with_cfg(.Some("{}"))
+    let stage = proj.to_stage()
+    let phys = VegPhysics.new()
+    phys.insert("runner", VegBodyPose {
+        enabled: true, translation: [1.0f32, 0.5f32, 0.0f32],
+        velocity: [3.0f32, 0.0f32, 0.0f32], half_extents: [0.7f32, 0.7f32, 0.7f32],
+    })
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+    let state = init_veg_state(proj, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert (try state.step_tick_plain(1u32, 1u32, stage, phys, poses)).is_ok()
+    assert !state.contacts.is_empty()
+    let b = state.execute_query_plain("bend", parse_json_str("{\"point\":[1.0,0.0]}") catch { VegError { .. } => jobj_empty() }, 1u32, stage) catch { VegError { .. } => jobj_empty() }
+    assert jget(b, "angle").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.1
+
+    // Underground room runner (y = -3.0) does NOT bend surface grass
+    let proj2 = flat_project_with_cfg(.Some("{\"groundcover\":{\"enabled\":true,\"density\":2.0},\"stands\":[{\"bounds\":[-6,-6,6,6],\"density\":4.0}]}"))
+    let land = proj2.to_stage()
+    let room = VegPhysics.new()
+    room.insert("runner", VegBodyPose {
+        enabled: true, translation: [9.0f32, -3.0f32, 0.0f32],
+        velocity: [3.0f32, 0.0f32, 0.0f32], half_extents: [0.7f32, 0.7f32, 0.7f32],
+    })
+    let lawn = init_veg_state(proj2, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert (try lawn.step_tick_plain(1u32, 1u32, land, room, poses)).is_ok()
+    assert lawn.gpu_instances.len() > 100u64
+    assert lawn.contacts.is_empty()
+
+    // Void terrain does NOT spawn heightfield groundcover
+    proj2.terrain = VegTerrain.void_land()
+    let void_stage = proj2.to_stage()
+    let void_lawn = init_veg_state(proj2, 1u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert (try void_lawn.step_tick_plain(1u32, 1u32, void_stage, room, poses)).is_ok()
+    assert void_lawn.gpu_instances.is_empty()
+
+    // Explicit script trample bends foliage
+    let ack = state.execute_command("trample", parse_json_str("{\"from\":[10,10],\"to\":[11,10],\"radius\":1.2,\"strength\":1.0}") catch { VegError { .. } => jobj_empty() }, 2u32) catch { VegError { .. } => jobj_empty() }
+    assert jget(ack, "accepted") == .Some(jbool(true))
+    let b2 = state.execute_query_plain("bend", parse_json_str("{\"point\":[10.5,10.0]}") catch { VegError { .. } => jobj_empty() }, 2u32, stage) catch { VegError { .. } => jobj_empty() }
+    if jget(b2, "bend") is .Some(.List { items }) {
+        assert items[0u64].as_f64().unwrap_or(0.0) > 0.5
+    } else {
+        assert false
+    }
+}
+
+// ============================================================================
+// 8. Canonical Binary PEVG v2 Snapshot / Restore Bit-Exact Replay
+// ============================================================================
+
+test "pevg_snapshot_restore_is_bit_exact_and_rejects_corrupt_bytes" {
+    let proj = flat_project_with_cfg(.Some("{}"))
+    add_plot_ent(mut proj, "oak0", [0.0f32, 0.0f32, 0.0f32], "{\"stable\":501,\"guild\":1,\"initial\":0.7}")
+    add_plot_ent(mut proj, "poppy0", [2.5f32, 0.0f32, 1.0f32], "{\"stable\":502,\"guild\":3,\"initial\":0.6}")
+    let stage = proj.to_stage()
+    let phys = VegPhysics.new()
+    let poses = pe_codec.SortedMap.new<[f32; 3]>()
+
+    let a = init_veg_state(proj, 99u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    let _ = a.execute_command("species", oak_profile_json(1u32, 101u32), 1u32) catch { VegError { .. } => jobj_empty() }
+    let _ = a.execute_command("calendar", parse_json_str("{\"day\":140,\"days\":5,\"interval\":2}") catch { VegError { .. } => jobj_empty() }, 1u32) catch { VegError { .. } => jobj_empty() }
+    let _ = a.execute_command("trample", parse_json_str("{\"from\":[-0.5,0],\"to\":[0.5,0],\"radius\":1.0,\"strength\":0.8}") catch { VegError { .. } => jobj_empty() }, 1u32) catch { VegError { .. } => jobj_empty() }
+    for t in 1u32..=6u32 {
+        assert (try a.step_tick_plain(t, 99u32, stage, phys, poses)).is_ok()
+    }
+
+    // Inject -0.0 and verify canonical normalization matches +0.0
+    a.resolved_wind[1u64] = -0.0f32
+    let snap = pe_plugin.PluginState.snapshot(a)
+    assert snap.len() >= 16u64
+    assert snap[0u64] == 80u8 && snap[1u64] == 69u8 && snap[2u64] == 86u8 && snap[3u64] == 71u8
+
+    let b = init_veg_state(proj, 99u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert (try pe_plugin.PluginState.restore(mut b, snap.view_of())).is_ok()
+    assert pe_plugin.PluginState.digest(a) == pe_plugin.PluginState.digest(b)
+    let snap_b = pe_plugin.PluginState.snapshot(b)
+    assert snap.len() == snap_b.len()
+    for i in 0u64..snap.len() { assert snap[i] == snap_b[i] }
+
+    // Continue both for 10 more ticks -> bit-exact replay!
+    for t in 7u32..=16u32 {
+        assert (try a.step_tick_plain(t, 99u32, stage, phys, poses)).is_ok()
+        assert (try b.step_tick_plain(t, 99u32, stage, phys, poses)).is_ok()
+    }
+    assert pe_plugin.PluginState.digest(a) == pe_plugin.PluginState.digest(b)
+
+    // Corrupt snapshots rejected cleanly without mutating state
+    let snap_b_end = pe_plugin.PluginState.snapshot(b)
+    let c = init_veg_state(proj, 99u32) catch { VegError { .. } => { assert false; VegetationState.default() } }
+    assert (try pe_plugin.PluginState.restore(mut c, snap_b_end.view_of())).is_ok()
+    let digest_before = pe_plugin.PluginState.digest(c)
+
+    let bad_magic: [u8; 4] = [66u8, 65u8, 68u8, 33u8]
+    assert (try pe_plugin.PluginState.restore(mut c, bad_magic)).is_err()
+    assert (try pe_plugin.PluginState.restore(mut c, snap.view_of()[0u64..12u64])).is_err()
+    let bad_ver = Vec.with_capacity<u8>(snap.len())
+    for i in 0u64..snap.len() { bad_ver.push(snap[i]) }
+    bad_ver[4u64] = 99u8
+    assert (try pe_plugin.PluginState.restore(mut c, bad_ver.view_of())).is_err()
+    let trailing = Vec.with_capacity<u8>(snap.len() + 1u64)
+    for i in 0u64..snap.len() { trailing.push(snap[i]) }
+    trailing.push(0u8)
+    assert (try pe_plugin.PluginState.restore(mut c, trailing.view_of())).is_err()
+    assert pe_plugin.PluginState.digest(c) == digest_before
+}
+
+// ============================================================================
+// 9. Venom v3 `std.sync.SimPool` Bit-Exact Determinism (1T == 2T == 4T == 8T)
+// ============================================================================
+
+priv fn hash_neighbours(ns: [Neighbours], vis: u32, def: u32) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(vis)
+    h.update_u32_le(def)
+    for i in 0u64..ns.len() {
+        h.update_f32_le(ns[i].shade)
+        h.update_f32_le(ns[i].uptake)
+        for k in 0u64..4u64 { h.update_f32_le(ns[i].seeds[k]) }
+    }
+    h.finish_hex()
+}
+
+priv fn hash_bends(evs: [BendEvaluation]) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    for i in 0u64..evs.len() {
+        h.update_f32_le(evs[i].bend[0u64])
+        h.update_f32_le(evs[i].bend[1u64])
+        h.update_f32_le(evs[i].angle)
+        for k in 0u64..4u64 { h.update_f32_le(evs[i].rotation[k]) }
+    }
+    h.finish_hex()
+}
+
+priv fn hash_instances(insts: [GpuFoliageInstance]) -> str {
+    let raw = pack_gpu_instances_pod_bytes(insts)
+    pe_codec.digest(raw.view_of())
+}
+
+test "simpool_determinism_1t_2t_4t_8t_interact_bend_and_cell_scatter" {
+    // 1. Spatial ecology `interact` over 128 plots across 1/2/4/8 threads
+    let plants = Vec.with_capacity<Plant>(128u64)
+    for i in 0u32..128u32 {
+        let p = Plant.empty()
+        p.entity_id = "p${i}"
+        p.stable = 2000u32 + i
+        p.species = (i % 4u32) + 1u32
+        p.age = 200u32 + i * 3u32
+        p.x = ((i % 16u32).to_f32() - 8.0f32) * 3.1f32
+        p.z = ((i / 16u32).to_f32() - 4.0f32) * 3.1f32
+        p.size = 0.65f32
+        p.leaves = 0.85f32
+        p.health = 0.9f32
+        plants.push(move p)
+    }
+    let wind = Wind.off()
+    wind.enabled = true
+    wind.actual = [4.2f32, 0.0f32, -1.7f32]
+    let book = SpeciesBook.new()
+    let pv = plants.view_of()
+
+    let i1 = std.sync.SimPool.with_threads<str>(1u64, || {
+        let out = Vec.filled<Neighbours>(128u64, Neighbours.default())
+        let sl = out.items.slice_mut(0u64, 128u64)
+        let (v, d) = interact(pv, mut sl, wind, book, 7u32, 12u64)
+        hash_neighbours(out.view_of(), v, d)
+    })
+    let i2 = std.sync.SimPool.with_threads<str>(2u64, || {
+        let out = Vec.filled<Neighbours>(128u64, Neighbours.default())
+        let sl = out.items.slice_mut(0u64, 128u64)
+        let (v, d) = interact(pv, mut sl, wind, book, 7u32, 12u64)
+        hash_neighbours(out.view_of(), v, d)
+    })
+    let i4 = std.sync.SimPool.with_threads<str>(4u64, || {
+        let out = Vec.filled<Neighbours>(128u64, Neighbours.default())
+        let sl = out.items.slice_mut(0u64, 128u64)
+        let (v, d) = interact(pv, mut sl, wind, book, 7u32, 12u64)
+        hash_neighbours(out.view_of(), v, d)
+    })
+    let i8 = std.sync.SimPool.with_threads<str>(8u64, || {
+        let out = Vec.filled<Neighbours>(128u64, Neighbours.default())
+        let sl = out.items.slice_mut(0u64, 128u64)
+        let (v, d) = interact(pv, mut sl, wind, book, 7u32, 12u64)
+        hash_neighbours(out.view_of(), v, d)
+    })
+    assert i1 == i2 && i1 == i4 && i1 == i8
+
+    // 2. Swept-disk `batch_sweep_bend` over 128 stems across 1/2/4/8 threads
+    let pts = Vec.with_capacity<[f32; 2]>(128u64)
+    for i in 0u32..128u32 {
+        pts.push([(i % 16u32).to_f32() * 0.4f32 - 3.0f32, (i / 16u32).to_f32() * 0.4f32 - 1.5f32])
+    }
+    let contacts: [BendContact; 3] = [
+        BendContact { from: [-2.0f32, -1.0f32], to: [1.5f32, 0.5f32], radius: 1.5f32, strength: 0.9f32, heading: [1.0f32, 0.0f32], born_tick: 10u32 },
+        BendContact { from: [0.0f32, 1.0f32], to: [2.0f32, -0.8f32], radius: 1.2f32, strength: 0.8f32, heading: [0.0f32, -1.0f32], born_tick: 12u32 },
+        BendContact { from: [-1.0f32, 0.0f32], to: [-1.0f32, 0.0f32], radius: 0.9f32, strength: 1.0f32, heading: [0.0f32, 1.0f32], born_tick: 14u32 },
+    ]
+    let pts_v = pts.view_of()
+    let b1 = std.sync.SimPool.with_threads<str>(1u64, || { hash_bends(batch_sweep_bend(pts_v, contacts, 15u32, 36u32, 8u64).view_of()) })
+    let b2 = std.sync.SimPool.with_threads<str>(2u64, || { hash_bends(batch_sweep_bend(pts_v, contacts, 15u32, 36u32, 8u64).view_of()) })
+    let b4 = std.sync.SimPool.with_threads<str>(4u64, || { hash_bends(batch_sweep_bend(pts_v, contacts, 15u32, 36u32, 8u64).view_of()) })
+    let b8 = std.sync.SimPool.with_threads<str>(8u64, || { hash_bends(batch_sweep_bend(pts_v, contacts, 15u32, 36u32, 8u64).view_of()) })
+    assert b1 == b2 && b1 == b4 && b1 == b8
+
+    // 3. Parallel cell scatter `scatter_cells_parallel` over 16 cells across 1/2/4/8 threads
+    let cells = Vec.with_capacity<CellScatterSpec>(16u64)
+    for cx in 0u32..4u32 {
+        for cz in 0u32..4u32 {
+            let x0 = cx.to_f32() * 12.0f32 - 24.0f32
+            let z0 = cz.to_f32() * 12.0f32 - 24.0f32
+            cells.push(CellScatterSpec {
+                x0, z0, x1: x0 + 12.0f32, z1: z0 + 12.0f32,
+                seed: mix_u32(101u32 + cx * 31u32 + cz * 97u32),
+                count: 32u32, guild: 3u32,
+            })
+        }
+    }
+    let gc = GroundcoverConfig.default()
+    let terr = VegTerrain.flat()
+    let cv = cells.view_of()
+    let s1 = std.sync.SimPool.with_threads<str>(1u64, || { hash_instances(scatter_cells_parallel(cv, gc, 0.65f32, terr, 0.0f32).view_of()) })
+    let s2 = std.sync.SimPool.with_threads<str>(2u64, || { hash_instances(scatter_cells_parallel(cv, gc, 0.65f32, terr, 0.0f32).view_of()) })
+    let s4 = std.sync.SimPool.with_threads<str>(4u64, || { hash_instances(scatter_cells_parallel(cv, gc, 0.65f32, terr, 0.0f32).view_of()) })
+    let s8 = std.sync.SimPool.with_threads<str>(8u64, || { hash_instances(scatter_cells_parallel(cv, gc, 0.65f32, terr, 0.0f32).view_of()) })
+    assert s1 == s2 && s1 == s4 && s1 == s8
+}
+
+// ============================================================================
+// 10. WGSL `@pod` + `@gpu_layout` + `abi.C` + `abi.Wgsl` Lockstep Verification
+// ============================================================================
+
+test "wgsl_gpu_layout_lockstep_all_6_structs" {
+    // 1. VegUniformGpu (`common.wgsl::VegUniform`, std140, 128 B, align 16)
+    assert std.GpuLayout.gpu_size<VegUniformGpu>() == 128u64
+    assert std.GpuLayout.gpu_align<VegUniformGpu>() == 16u64
+    assert std.mem.size_of<VegUniformGpu>() == 128u64
+
+    // 2. GpuFoliageInstance (`common.wgsl::VegSourceInstance`, std430, 64 B, align 16)
+    assert std.GpuLayout.gpu_size<GpuFoliageInstance>() == 64u64
+    assert std.GpuLayout.gpu_align<GpuFoliageInstance>() == 16u64
+    assert std.mem.size_of<GpuFoliageInstance>() == 64u64
+
+    // 3. VegVisibleInstanceGpu (`common.wgsl::VegVisibleInstance`, std430, 64 B, align 16)
+    assert std.GpuLayout.gpu_size<VegVisibleInstanceGpu>() == 64u64
+    assert std.GpuLayout.gpu_align<VegVisibleInstanceGpu>() == 16u64
+    assert std.mem.size_of<VegVisibleInstanceGpu>() == 64u64
+
+    // 4. GpuBendSource (`common.wgsl::VegBendSource`, std430, 32 B, align 16)
+    assert std.GpuLayout.gpu_size<GpuBendSource>() == 32u64
+    assert std.GpuLayout.gpu_align<GpuBendSource>() == 16u64
+    assert std.mem.size_of<GpuBendSource>() == 32u64
+
+    // 5. VegDrawIndirectArgsGpu (`clear_indirect.wgsl` / `cull_compact.wgsl`, std430, 16 B, align 4)
+    assert std.GpuLayout.gpu_size<VegDrawIndirectArgsGpu>() == 16u64
+    assert std.GpuLayout.gpu_align<VegDrawIndirectArgsGpu>() == 4u64
+    assert std.mem.size_of<VegDrawIndirectArgsGpu>() == 16u64
+
+    // 6. VegBladePointGpu (`common.wgsl::VegBladePoint`, std430, 48 B, align 16)
+    assert std.GpuLayout.gpu_size<VegBladePointGpu>() == 48u64
+    assert std.GpuLayout.gpu_align<VegBladePointGpu>() == 16u64
+    assert std.mem.size_of<VegBladePointGpu>() == 48u64
+
+    // Exact `@pod` byte packing strides
+    let insts: [GpuFoliageInstance; 3] = [GpuFoliageInstance.zero(); 3]
+    assert pack_gpu_instances_pod_bytes(insts).len() == 192u64
+    let bends: [GpuBendSource; 4] = [GpuBendSource.zero(); 4]
+    assert pack_gpu_bends_pod_bytes(bends).len() == 128u64
+
+    // CPU mirror kinematics sanity check
+    let tr = veg_trample_bend_cpu([0.0f32, 0.0f32], [0.0f32, -1.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 0.0f32, 1.0f32])
+    assert f32_near(tr[0u64], 0.0f32, 1.0e-5f32)
+    assert f32_near(tr[1u64], 1.0f32, 1.0e-5f32)
+}
+
+// ============================================================================
+// 11. `RenderPlugin` 3-Stage Lifecycle: Dormancy, Passes & Dynamic Growth
+// ============================================================================
+
+test "render_plugin_lifecycle_dormancy_passes_and_growth" {
+    let rp = VegetationRenderPlugin.new()
+    let stages = pe_plugin.RenderPlugin.stages(rp)
+    assert stages.len() == 3u64
+    assert stages[0u64] == .PreCompute
+    assert stages[1u64] == .PreShadow
+    assert stages[2u64] == .Opaque
+
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 72u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev) catch { _ => { assert false; return } }
+    let frame = pe_plugin.FrameView.default()
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 128u32, height: 72u32, origin: pe_math.Vec3.zero(),
+    }
+
+    // 1. Dormant / zero-instance state -> 0 compute dispatches & 0 draws!
+    let dormant = VegetationState.default()
+    assert dormant.gpu_instances.is_empty()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)).is_ok()
+    assert !inst.active
+    let enc0 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc0, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreShadow, mut enc0, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc0, pass_ctx)).is_ok()
+    assert enc0.stream.compute_dispatches == 0u32
+    assert enc0.stream.draw_calls == 0u32
+    assert inst.passes_encoded == 0u64
+
+    // 2. Active scene -> 2 compute dispatches (`clear_indirect` + `cull_compact`) + 2 indirect draws (`shadow_cast` + `foliage_draw`)!
+    let active_sim = build_demo_vegetation_state()
+    assert !active_sim.gpu_instances.is_empty()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active_sim, frame)).is_ok()
+    assert inst.active
+    assert (try pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 256u32, 144u32)).is_ok()
+    assert inst.extent[0u64] == 256u32 && inst.extent[1u64] == 144u32
+
+    let enc1 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc1, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreShadow, mut enc1, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc1, pass_ctx)).is_ok()
+    assert enc1.stream.compute_dispatches == 2u32
+    assert enc1.stream.draw_calls == 2u32
+    assert inst.passes_encoded == 4u64
+    assert pe_gpu_abi.validate_command_words(enc1.stream.cmds.view_of()) is .Some(_)
+
+    // 3. Dynamic growth past 4,096 default instances (20,000) & 16 bends (32)
+    let sample_inst = active_sim.gpu_instances[0u64]
+    while active_sim.gpu_instances.len() < 20_000u64 {
+        active_sim.gpu_instances.push(sample_inst)
+    }
+    active_sim.gpu_instances_generation += 1u64
+    active_sim.gpu_bend_sources.clear()
+    for i in 0u32..32u32 {
+        let fi = i.to_f32()
+        active_sim.gpu_bend_sources.push(GpuBendSource {
+            segment: std.simd.f32x4.from_array([fi, 0.0f32, fi + 0.5f32, 0.0f32])
+            params: std.simd.f32x4.from_array([1.0f32, 0.8f32, 1.0f32, 0.0f32])
+        })
+    }
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, active_sim, frame)).is_ok()
+    assert inst.capacity >= 20_000u32
+    assert inst.bend_capacity >= 32u32
+    assert inst.source_count == 20_000u32
+    assert inst.bend_count == 32u32
+
+    let enc2 = pe_gpu_abi.CommandEncoder.new()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreShadow, mut enc2, pass_ctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc2, pass_ctx)).is_ok()
+    assert inst.passes_encoded == 8u64
+    assert pe_gpu_abi.validate_command_words(enc2.stream.cmds.view_of()) is .Some(_)
+}
+
+// ============================================================================
+// 12. `AuthorPlugin`: All 11 Commands, All 3 Schemas & `Grant` Checks
+// ============================================================================
+
+test "author_plugin_registers_all_commands_schemas_and_grant_checks" {
+    let ap = VegetationAuthorPlugin.new()
+    let cmds = pe_plugin.CommandRegistry.new()
+    let schemas = pe_plugin.SchemaRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)).is_ok()
+    assert (try pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)).is_ok()
+
+    assert cmds.len() == 11u64
+    let expected_cmds: [str; 11] = [
+        "vegetation.describe", "vegetation.create", "vegetation.edit", "vegetation.validate",
+        "vegetation.compile", "vegetation.sample", "vegetation.configure", "vegetation.clear",
+        "vegetation.inspect", "vegetation.site", "vegetation.query",
+    ]
+    for i in 0u64..11u64 {
+        assert cmds.contains(expected_cmds[i])
+    }
+    assert schemas.len() == 3u64
+    assert schemas.contains(COMP_PLOT)
+    assert schemas.contains(COMP_STAND)
+    assert schemas.contains(COMP_TRAMPLER)
+
+    // Grant enforcement: empty grants allow cooker describe, deny configure (Stage) and inspect (Read)
+    let no_grants = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev-0")
+    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.describe", "{}")).is_ok()
+    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.configure", "{\"value\":{}}")).is_err()
+    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.inspect", "{}")).is_err()
+    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.query", "{}")).is_err()
+
+    // Full grants: configure -> inspect -> site -> query -> clear round-trip
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-1")
+    let cfg_res = pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(
+        ap, cmds, mut ctx, "vegetation.configure",
+        "{\"value\":{\"climate\":{\"mean\":15.0,\"rain\":4.2},\"stands\":[{\"id\":\"north\",\"biome\":\"woodland\"}]}}",
+    ) catch { _ => { assert false; "" } }
+    let cfg_j = parse_json_str(cfg_res) catch { VegError { .. } => jobj_empty() }
+    assert jget(jget(cfg_j, "details").unwrap_or(jobj_empty()), "stands").unwrap_or(jnull()).as_u64() == .Some(1u64)
+
+    let ins_res = pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut ctx, "vegetation.inspect", "{}") catch { _ => { assert false; "" } }
+    let ins_j = parse_json_str(ins_res) catch { VegError { .. } => jobj_empty() }
+    assert jget(ins_j, "configured") == .Some(jbool(true))
+    assert jget(ins_j, "active") == .Some(jbool(true))
+
+    let site_res = pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut ctx, "vegetation.site", "{\"day\":160,\"points\":[[0,0],[10,-5]]}") catch { _ => { assert false; "" } }
+    let site_j = parse_json_str(site_res) catch { VegError { .. } => jobj_empty() }
+    if jget(site_j, "samples") is .Some(.List { items }) {
+        assert items.len() == 2u64
+        assert jget(items[0u64], "ground") == .Some(jbool(true))
+    } else {
+        assert false
+    }
+
+    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut ctx, "vegetation.clear", "{}")).is_ok()
+    assert !ctx.plugin_configs.contains("vegetation")
+}
+
+// ============================================================================
+// 13. Cooker: All 25 Presets Round-Trip & Compile to Valid `VegetationConfig`
+// ============================================================================
+
+test "cooker_all_25_presets_round_trip_and_compile" {
+    let index = cook_handle("describe", jobj_empty()) catch { VegError { .. } => { assert false; jobj_empty() } }
+    let preset_ids = Vec.new<str>()
+    if jget(index, "species") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if jget(items[i], "id") is .Some(.Str { value }) { preset_ids.push(value.clone()) }
+        }
+    }
+    if jget(index, "biomes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { preset_ids.push(value.clone()) }
+        }
+    }
+    assert preset_ids.len() == 25u64
+    // 10bbcbc1e: Every preset's `report.readyFor` must name an actually registered command.
+    let ap = VegetationAuthorPlugin.new()
+    let cmds = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)).is_ok()
+    if jget(jget(index, "source").unwrap_or(jobj_empty()), "species") is .Some(.Str { value: desc_sp }) {
+        assert desc_sp.contains("vegetation.compile")
+    } else {
+        assert false
+    }
+
+    for i in 0u64..preset_ids.len() {
+        let pid = preset_ids[i]
+        let c_arg = JObj.new()
+        c_arg.put("preset", jstr(pid))
+        let created = cook_handle("create", c_arg.build()) catch { VegError { .. } => { assert false; jobj_empty() } }
+        let rep = jget(created, "report").unwrap_or(jobj_empty())
+        if jget(rep, "readyFor") is .Some(.Str { value: next_cmd }) {
+            assert cmds.contains(next_cmd)
+        } else {
+            assert false
+        }
+        let src = jget(created, "source").unwrap_or(jnull())
+        let v_arg = JObj.new()
+        v_arg.put("source", jclone(src))
+        let validated = cook_handle("validate", v_arg.build()) catch { VegError { .. } => { assert false; jobj_empty() } }
+        assert jequal(rep, validated)
+
+        let cmp_arg = JObj.new()
+        cmp_arg.put("source", move src)
+        let compiled = cook_handle("compile", cmp_arg.build()) catch { VegError { .. } => { assert false; jobj_empty() } }
+        let pcfg_val = jget(compiled, "pluginConfig").unwrap_or(jnull())
+        assert pcfg_val.is_object()
+        let parsed = VegetationConfig.from_json(pcfg_val) catch { VegError { .. } => { assert false; VegetationConfig.default() } }
+        assert (try parsed.validate()).is_ok()
+    }
+}
+
+// ============================================================================
+// 14. Cooker: Profiles, Samples, Unsafe Edits, Scatter, Masks & Overrides
+// ============================================================================
+
+test "cooker_profiles_samples_unsafe_edits_scatter_and_authored_sites" {
+    let oak_c = cook_handle("create", parse_json_str("{\"preset\":\"valley-oak\"}") catch { VegError { .. } => jobj_empty() }) catch { VegError { .. } => jobj_empty() }
+    let oak = jget(oak_c, "source").unwrap_or(jnull())
+
+    let cmp_o = JObj.new()
+    cmp_o.put("source", jclone(oak))
+    cmp_o.put("slot", ju32(2u32))
+    cmp_o.put("species", ju32(936u32))
+    let compiled = cook_handle("compile", cmp_o.build()) catch { VegError { .. } => jobj_empty() }
+    let prof = jget(compiled, "profile").unwrap_or(jobj_empty())
+    assert jget(prof, "slot").unwrap_or(jnull()).as_u64() == .Some(2u64)
+    assert jget(prof, "species").unwrap_or(jnull()).as_u64() == .Some(936u64)
+    assert jequal(jget(prof, "sizeAtQuarters").unwrap_or(jnull()), parse_json_str("[0.38,0.75,0.94,1]") catch { VegError { .. } => jnull() })
+
+    let smp_o = JObj.new()
+    smp_o.put("source", jclone(oak))
+    smp_o.put("days", parse_json_str("[0,180,364]") catch { VegError { .. } => jnull() })
+    let sampled = cook_handle("sample", smp_o.build()) catch { VegError { .. } => jobj_empty() }
+    if jget(jget(sampled, "samples").unwrap_or(jobj_empty()), "season") is .Some(.List { items }) {
+        assert jget(items[0u64], "leaves").unwrap_or(jnull()).as_f64() == .Some(0.0)
+        assert jget(items[1u64], "leaves").unwrap_or(jnull()).as_f64() == .Some(1.0)
+        assert jget(items[2u64], "leaves").unwrap_or(jnull()).as_f64() == .Some(0.0)
+    } else {
+        assert false
+    }
+
+    // Invalid compile args rejected
+    let bad_cmp_1 = JObj.new(); bad_cmp_1.put("source", jclone(oak)); bad_cmp_1.put("slot", ju32(0u32))
+    assert (try cook_handle("compile", bad_cmp_1.build())).is_err()
+    let bad_cmp_2 = JObj.new(); bad_cmp_2.put("source", jclone(oak)); bad_cmp_2.put("guild", ju32(5u32))
+    assert (try cook_handle("compile", bad_cmp_2.build())).is_err()
+    let bad_cmp_3 = JObj.new(); bad_cmp_3.put("source", jclone(oak)); bad_cmp_3.put("species", ju32(3u32))
+    assert (try cook_handle("compile", bad_cmp_3.build())).is_err()
+
+    // Unsafe species edits rejected
+    let bad_patches: [str; 7] = [
+        "{\"trunk\":{\"count\":0}}",
+        "{\"leaves\":{\"color\":\"#12hg98\"}}",
+        "{\"wind\":{\"degrees\":[2]}}",
+        "{\"growth\":{\"ageSize\":[0.05,0.8,0.1,0.9,1]}}",
+        "{\"grant\":{\"distribute\":true}}",
+        "{\"growth\":{\"leafOn\":[91,210],\"leafOff\":[189,280]}}",
+        "{\"root\":{\"flare\":1}}",
+    ]
+    for i in 0u64..7u64 {
+        let eo = JObj.new()
+        eo.put("source", jclone(oak))
+        eo.put("patch", parse_json_str(bad_patches[i]) catch { VegError { .. } => jobj_empty() })
+        assert (try cook_handle("edit", eo.build())).is_err()
+    }
+
+    // Woodland population candidate count == 763 (exact match to Rust!)
+    let wood = cook_handle("create", parse_json_str("{\"preset\":\"woodland\"}") catch { VegError { .. } => jobj_empty() }) catch { VegError { .. } => jobj_empty() }
+    let wrep = jget(wood, "report").unwrap_or(jobj_empty())
+    assert jget(wrep, "candidates").unwrap_or(jnull()).as_u64() == .Some(763u64)
+    let wsrc = jget(wood, "source").unwrap_or(jnull())
+
+    // Too-fine cell grid or excessive densityHa rejected
+    let bad_cell = JObj.new(); bad_cell.put("source", jclone(wsrc)); bad_cell.put("patch", parse_json_str("{\"cellM\":0.2}") catch { VegError { .. } => jobj_empty() })
+    assert (try cook_handle("edit", bad_cell.build())).is_err()
+    let bad_dens = JObj.new(); bad_dens.put("source", jclone(wsrc)); bad_dens.put("layer", parse_json_str("{\"name\":\"cover\",\"fields\":{\"densityHa\":200000}}") catch { VegError { .. } => jobj_empty() })
+    assert (try cook_handle("edit", bad_dens.build())).is_err()
+
+    // Layer edit changes scatterCentres while preserving candidate count
+    let ok_edit = JObj.new(); ok_edit.put("source", jclone(wsrc)); ok_edit.put("layer", parse_json_str("{\"name\":\"cover\",\"fields\":{\"species\":{\"poppy\":1},\"cluster\":7}}") catch { VegError { .. } => jobj_empty() })
+    let edited = cook_handle("edit", ok_edit.build()) catch { VegError { .. } => jobj_empty() }
+    let erep = jget(edited, "report").unwrap_or(jobj_empty())
+    assert jget(erep, "candidates").unwrap_or(jnull()).as_u64() == .Some(763u64)
+    assert jget(erep, "scatterCentres").unwrap_or(jnull()).as_u64() != jget(wrep, "scatterCentres").unwrap_or(jnull()).as_u64()
+
+    // Authored sites: masks, holes, exclusions, propagation & override removal/restoration
+    let site_args = parse_json_str("{\"preset\":\"woodland\",\"patch\":{\"masks\":[{\"kind\":\"sunlight\",\"bounds\":[-10,-8,6,8],\"grid\":[[0.0,1.0],[1.0,0.5]]}],\"region\":{\"holes\":[[[0,0],[4,6],[15,1]]]},\"exclusions\":[{\"center\":[0,8],\"radiusM\":3.5}],\"propagation\":{\"steps\":2,\"chance\":1,\"radiusM\":4}}}") catch { VegError { .. } => jobj_empty() }
+    let a = cook_handle("create", site_args) catch { VegError { .. } => jobj_empty() }
+    let arep = jget(a, "report").unwrap_or(jobj_empty())
+    let n_prop = jget(arep, "propagated").unwrap_or(jnull()).as_u64().unwrap_or(0u64)
+    assert n_prop > 0u64
+    assert jget(arep, "candidates").unwrap_or(jnull()).as_u64() == .Some(763u64 + n_prop)
+    assert jget(jget(arep, "siteInputs").unwrap_or(jobj_empty()), "maskSamples").unwrap_or(jnull()).as_u64() == .Some(4u64)
+
+    let rem_ov = JObj.new()
+    rem_ov.put("source", jget(a, "source").unwrap_or(jnull()))
+    rem_ov.put("patch", parse_json_str("{\"overrides\":{\"survey/0.0/0/canopy/0\":{\"remove\":true}}}") catch { VegError { .. } => jobj_empty() })
+    let b = cook_handle("edit", rem_ov.build()) catch { VegError { .. } => jobj_empty() }
+    let brep = jget(b, "report").unwrap_or(jobj_empty())
+    assert jget(brep, "unmatchedCount").unwrap_or(jnull()).as_u64() == .Some(0u64)
+    assert jget(brep, "propagated").unwrap_or(jnull()).as_u64() == .Some(n_prop - 2u64)
+
+    let clr_ov = JObj.new()
+    clr_ov.put("source", jget(b, "source").unwrap_or(jnull()))
+    clr_ov.put("patch", parse_json_str("{\"overrides\":{\"survey/0.0/0/canopy/0\":null}}") catch { VegError { .. } => jobj_empty() })
+    let c = cook_handle("edit", clr_ov.build()) catch { VegError { .. } => jobj_empty() }
+    assert jget(jget(c, "report").unwrap_or(jobj_empty()), "candidates").unwrap_or(jnull()).as_u64() == .Some(763u64 + n_prop)
+}
+
+// ============================================================================
+// 15. Property-Based Tests (`pkg/verify`)
+// ============================================================================
+
+test "pbt_sweep_bend_bounds_and_recovery_monotonicity" {
+    verify.property(seed: 20261226u64, trials: 128u64) { mut t =>
+        let px = t.int_span(-200i64, 200i64).to_f32() * 0.1f32
+        let pz = t.int_span(-200i64, 200i64).to_f32() * 0.1f32
+        let fx = t.int_span(-50i64, 50i64).to_f32() * 0.1f32
+        let fz = t.int_span(-50i64, 50i64).to_f32() * 0.1f32
+        let tx = fx + t.int_span(-20i64, 20i64).to_f32() * 0.1f32
+        let tz = fz + t.int_span(-20i64, 20i64).to_f32() * 0.1f32
+        let rad = t.uint_span(5u64, 400u64).to_f32() * 0.01f32
+        let str_v = t.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let recover = t.uint_span(4u64, 120u64).to_u32()
+
+        let c = BendContact {
+            from: [fx, fz], to: [tx, tz], radius: rad, strength: str_v,
+            heading: [0.0f32, 1.0f32], born_tick: 10u32,
+        }
+        let srcs: [BendContact; 1] = [c]
+        let ev0 = sweep_bend([px, pz], srcs, Option<BendMemory>.None, 10u32, recover, 8u64)
+        let mag0 = std.f32.sqrt(ev0.bend[0u64] * ev0.bend[0u64] + ev0.bend[1u64] * ev0.bend[1u64])
+        let q = ev0.rotation
+        let qn = std.f32.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+        let empty: [BendContact; 0] = []
+        let ev_mid = sweep_bend([px, pz], empty, .Some(ev0.last), 10u32 + recover / 2u32, recover, 8u64)
+        let ev_end = sweep_bend([px, pz], empty, .Some(ev0.last), 10u32 + recover, recover, 8u64)
+
+        std.f32.is_finite(mag0)
+            && mag0 >= 0.0f32 && mag0 <= 1.0001f32
+            && ev0.angle >= 0.0f32 && ev0.angle <= 0.5801f32
+            && f32_near(qn, 1.0f32, 1.0e-4f32)
+            && ev_mid.angle <= ev0.angle + 1.0e-6f32
+            && ev_end.angle <= 1.0e-6f32
+    }
+}
+
+test "pbt_habitat_scores_and_coating_bounds" {
+    verify.property(seed: 918273u64, trials: 128u64) { mut t =>
+        let elev = t.int_span(-50i64, 2500i64).to_f32()
+        let ny = t.uint_span(20u64, 100u64).to_f32() * 0.01f32
+        let nx = std.f32.sqrt(1.0f32 - ny * ny)
+        let day = t.uint_span(0u64, 364u64).to_u32()
+        let bank = t.int_span(-10i64, 200i64).to_f32() * 0.1f32
+        let g = SurfaceSample { ground: true, height: elev, normal: [nx, ny, 0.0f32], bank, water_height: .None }
+        let w = WeatherSample.default()
+        let c = Climate.default()
+        let h = habitat(g, w, c, day)
+        let scores_ok: bool = for k in 0u64..4u64 {
+            if !std.f32.is_finite(h.scores[k]) || h.scores[k] < 0.0f32 || h.scores[k] > 1.0001f32 { break false }
+        } else { true }
+
+        let r = t.uint_span(0u64, 150u64).to_f32() * 0.01f32
+        let wet = t.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let snow = t.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let coated = apply_coating([r, r, r], wet, snow)
+        let coat_ok: bool = for k in 0u64..3u64 {
+            if !std.f32.is_finite(coated[k]) || coated[k] < 0.0f32 || coated[k] > 2.0001f32 { break false }
+        } else { true }
+
+        h.biome <= 4u32
+            && h.slope >= 0.0f32 && h.slope <= 1.0f32
+            && h.soil >= 0.0f32 && h.soil <= 1.0f32
+            && h.dryness >= 0.0f32 && h.dryness <= 1.0f32
+            && scores_ok && coat_ok
+    }
+}
+
+test "pbt_world_coord_shift_and_pevg_roundtrip" {
+    verify.property(seed: 551199u64, trials: 24u64) { mut t =>
+        let dx = t.int_span(-500i64, 500i64).to_f32()
+        let dy = t.int_span(-50i64, 50i64).to_f32()
+        let dz = t.int_span(-500i64, 500i64).to_f32()
+        let st = build_demo_vegetation_state()
+        let sp = VegetationSimPlugin.new()
+        if (try pe_plugin.SimPlugin.shift_frame(sp, mut st, pe_math.Vec3.new(dx, dy, dz))).is_err() { return false }
+        let snap = pe_plugin.PluginState.snapshot(st)
+        let st2 = build_demo_vegetation_state()
+        if (try pe_plugin.PluginState.restore(mut st2, snap.view_of())).is_err() { return false }
+        pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(st2)
+    }
+}
+
+test "building_clearing_excludes_grass_under_placed_houses" {
+    // 0a24f097d & b96f5bcfb: Rotated horizontal building clearings keep grass out of house floors.
+    let house = BuildingClearing {
+        at: pe_math.Vec3.new(10.0f32, 0.0f32, 20.0f32)
+        turn: pe_math.Quat.from_rotation_y(VEG_PI * 0.25f32)
+        center: pe_math.Vec2.new(0.0f32, 0.0f32)
+        half: pe_math.Vec2.new(4.0f32, 2.0f32)
+    }
+    assert house.contains(pe_math.Vec3.new(10.0f32, 0.0f32, 20.0f32))
+    assert house.contains(pe_math.Vec3.new(12.0f32, 0.0f32, 18.0f32)) // along rotated long axis
+    assert !house.contains(pe_math.Vec3.new(10.0f32, 0.0f32, 24.5f32)) // outside rotated short axis
+
+    let grass = Vec.new<GpuFoliageInstance>()
+    grass.push(GpuFoliageInstance.from_arrays([10.0f32, 0.0f32, 20.0f32, 0.4f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.2f32, 0.5f32, 0.1f32, 0.05f32], [0.5f32, 1.0f32, 3.0f32, 1.0f32]))
+    grass.push(GpuFoliageInstance.from_arrays([12.0f32, 0.0f32, 18.0f32, 0.4f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.2f32, 0.5f32, 0.1f32, 0.05f32], [0.5f32, 1.0f32, 3.0f32, 1.0f32]))
+    grass.push(GpuFoliageInstance.from_arrays([0.0f32, 0.0f32, 0.0f32, 0.4f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.2f32, 0.5f32, 0.1f32, 0.05f32], [0.5f32, 1.0f32, 3.0f32, 1.0f32]))
+    let clearings: [BuildingClearing; 1] = [house]
+    let mowed = exclude_groundcover_in_clearings(mut grass, clearings)
+    assert mowed == 2u64
+    assert grass.len() == 1u64
+    assert std.simd.f32x4.to_array(grass[0u64].pos_height)[0u64] == 0.0f32
+}
+
+// ============================================================================
+// 16. Wasm Session Harness Native Smoke Test
+// ============================================================================
+
+test "wasm_session_native_smoke_and_frame_header_check" {
+    let h_sim: [u8; 64] = [0u8; 64]
+    assert run_vegetation_sim_digest(20u32, mut h_sim) == 64u32
+    let h_cook: [u8; 64] = [0u8; 64]
+    assert run_vegetation_cook_digest(mut h_cook) == 64u32
+
+    let handle = vegetation_session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert vegetation_session_frame(handle, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    assert hdr[0u64] == pe_gpu_abi.ABI_VERSION
+    assert hdr[5u64] == 2u32 // 2 draw_indirect calls (shadow_cast + foliage_draw)
+    assert hdr[6u64] == 2u32 // 2 compute dispatches (clear_indirect + cull_compact)
+    let sd: [u8; 64] = [0u8; 64]
+    assert vegetation_session_state_digest(handle, mut sd) == 64u32
+    assert vegetation_session_close(handle)
+}

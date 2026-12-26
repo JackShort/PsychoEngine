@@ -1,0 +1,409 @@
+/// Deterministic run container (`world.Run<M>`), input `Tape`, durable `Recording`,
+/// checkpoints, `save_snapshot`/`restore_snapshot`, `seek`, `fork`, and Baku-style
+/// `hot_reload` — 100% pure Venom (`caps: []`, zero FFI).
+namespace world
+
+pub const SNAP_INTERVAL: u32 = 120u32
+pub const SNAP_CAP: u64 = 48u64
+
+pub fn Command.clone_cmd(c: Command) -> Command {
+    Command {
+        action: c.action
+        seat: c.seat
+        input_json: c.input_json.clone()
+        id: c.id.clone()
+        tick: c.tick
+    }
+}
+
+/// Input command tape indexed by tick (`crates/world/src/run/tape.rs`).
+pub struct Tape {
+    pub commands: Vec<Command>
+}
+
+pub fn Tape.new() -> Tape {
+    Tape { commands: Vec.new<Command>() }
+}
+
+pub fn Tape.clone_tape(t: Tape) -> Tape {
+    let out = Vec.with_capacity<Command>(t.commands.len())
+    for i in 0u64..t.commands.len() { out.push(t.commands[i].clone_cmd()) }
+    Tape { commands: move out }
+}
+
+pub fn Tape.push(mut t: Tape, move cmd: Command) {
+    t.commands.push(move cmd)
+}
+
+pub fn Tape.cut(mut t: Tape, tick: u32) {
+    let kept = Vec.with_capacity<Command>(t.commands.len())
+    for i in 0u64..t.commands.len() {
+        if t.commands[i].tick <= tick {
+            kept.push(t.commands[i].clone_cmd())
+        }
+    }
+    t.commands = move kept
+}
+
+pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
+    let out = Vec.new<Command>()
+    for i in 0u64..t.commands.len() {
+        if t.commands[i].tick == tick {
+            out.push(t.commands[i].clone_cmd())
+        }
+    }
+    out
+}
+
+/// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
+pub struct RunSnapshot {
+    pub state: SimState
+    pub event_count: u64
+    pub receipt_count: u64
+    pub digest: str
+}
+
+pub fn RunSnapshot.clone_snap(sn: RunSnapshot) -> RunSnapshot {
+    RunSnapshot {
+        state: sn.state.clone_state()
+        event_count: sn.event_count
+        receipt_count: sn.receipt_count
+        digest: sn.digest.clone()
+    }
+}
+
+/// Durable version-bound recording (`crates/world/src/run.rs::Recording`).
+pub struct Recording {
+    pub version: u32
+    pub simulation: str
+    pub seed: u32
+    pub seat: u8
+    pub inputs: Vec<Command>
+    pub ticks: u32
+    pub digest: str
+    pub integrity: str
+}
+
+pub fn Recording.seal(mut r: Recording) {
+    let jb = JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"version\":")
+    jb.push_u64(r.version.to_u64())
+    jb.push_raw(",\"simulation\":")
+    jb.push_str(r.simulation)
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(r.seed.to_u64())
+    jb.push_raw(",\"seat\":")
+    jb.push_u64(r.seat.to_u64())
+    jb.push_raw(",\"ticks\":")
+    jb.push_u64(r.ticks.to_u64())
+    jb.push_raw(",\"digest\":")
+    jb.push_str(r.digest)
+    jb.push_raw(",\"inputs\":[")
+    for i in 0u64..r.inputs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let c = r.inputs[i]
+        jb.push_raw("{\"id\":")
+        jb.push_str(c.id)
+        jb.push_raw(",\"tick\":")
+        jb.push_u64(c.tick.to_u64())
+        jb.push_raw(",\"seat\":")
+        jb.push_u64(c.seat.to_u64())
+        jb.push_raw(",\"input\":")
+        jb.push_raw(c.input_json)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    let s = jb.into_str()
+    let b: [u8] = s
+    r.integrity = pe_codec.digest(b)
+}
+
+/// Authoritative deterministic simulation run parameterized over a pure-Venom `GameplayModule`.
+pub struct Run<M> {
+    pub simulation: str
+    pub state: SimState
+    pub initial: SimState
+    pub inputs: Tape
+    pub events: Vec<SimEvent>
+    pub receipts: Vec<Receipt>
+    pub cache: Vec<RunSnapshot>
+    pub module: M
+    pub initial_module: M
+    pub template: Option<Project>
+    pub script_code: Vec<u8>
+    pub horizon: u32
+    pub step_budget: u64
+}
+
+pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M>, str> {
+    let tag = module.abi_tag()
+    let sim_hash_jb = JsonBuf.with_capacity(128u64)
+    sim_hash_jb.push_str(simulation_id)
+    sim_hash_jb.push_str(module.module_id())
+    sim_hash_jb.push_u64(tag.state_layout_hash)
+    sim_hash_jb.push_u64(tag.module_hash)
+    let sim_s = sim_hash_jb.into_str()
+    let sim_b: [u8] = sim_s
+    let sim_digest = pe_codec.digest(sim_b)
+
+    let synced_init = initial_state.clone_state()
+    synced_init.play.state_json = module.snapshot_state_json()
+    let init_copy = synced_init.clone_state()
+    let mod_copy = module.clone_module()
+
+    let events = Vec.new<SimEvent>()
+    events.push(SimEvent.new(0u32, "match.started", ""))
+    .Ok(Run {
+        simulation: sim_digest
+        state: move synced_init
+        initial: move init_copy
+        inputs: Tape.new()
+        events: move events
+        receipts: Vec.new<Receipt>()
+        cache: Vec.new<RunSnapshot>()
+        module: move module
+        initial_module: move mod_copy
+        template: .None
+        script_code: Vec.new<u8>()
+        horizon: 0u32
+        step_budget: DEFAULT_GAMEPLAY_MAX_STEPS
+    })
+}
+
+/// Builds a `Run<M>` directly from an authored `Project` and its compiled script/source bytes,
+/// storing the authored `template` for live hand-editing `swap_scene` / `BakeSettled` (`8aa169cd5`)
+/// and script bytes for `mentions` (`342480d83`).
+pub fn Run.from_project<M: GameplayModule>(
+    project: Project,
+    script_source: str,
+    move module: M,
+) -> Result<Run<M>, str> {
+    let arc = Arcade.from_project(project)?
+    let sim = SimState.new(move arc, project.game.seed, project.game.tick_limit, 0u8)
+    let r = Run.new(move sim, move module, project.game.id)?
+    r.template = .Some(project.clone_project())
+    let sb: [u8] = script_source
+    let code = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { code.push(sb[i]) }
+    r.script_code = move code
+    .Ok(move r)
+}
+
+/// Whether the scripts hold a word, such as the name of a field that only a
+/// script can set. Compiled scripts keep the names they use (`crates/world/src/run.rs::mentions`, `342480d83`).
+pub fn Run.mentions<M: GameplayModule>(r: Run<M>, word: str) -> bool {
+    let wb: [u8] = word
+    let wlen = wb.len()
+    if wlen == 0u64 { return true }
+    let clen = r.script_code.len()
+    if clen < wlen { return false }
+    let limit = clen - wlen + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for k in 0u64..wlen {
+            if r.script_code[i + k] != wb[k] { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Returns a cloned copy of the current authored `Project` template if set.
+pub fn Run.template<M: GameplayModule>(r: Run<M>) -> Option<Project> {
+    match r.template {
+        .Some(p) => .Some(p.clone_project())
+        .None => .None
+    }
+}
+
+pub fn Run.input<M: GameplayModule>(mut r: Run<M>, move cmd: Command) -> Result<u32, str> {
+    if !valid_id(cmd.id) { return .Err("invalid_input_id") }
+    if !(r.state.result is .None) { return .Err("match_finished") }
+    let t = if cmd.tick == 0u32 { r.state.tick + 1u32 } else { cmd.tick }
+    if t <= r.state.tick || t > r.state.limit { return .Err("invalid_input_tick") }
+    if r.state.tick < r.horizon {
+        r.inputs.cut(r.state.tick)
+        r.horizon = r.state.tick
+    }
+    cmd.tick = t
+    r.inputs.push(move cmd)
+    .Ok(t)
+}
+
+pub fn Run.step<M: GameplayModule>(mut r: Run<M>) -> Result<(), str> {
+    let next_tick = r.state.tick + 1u32
+    let cmds = r.inputs.at_tick(next_tick)
+    let st = r.state.step(cmds.view_of(), mut r.module, r.step_budget)?
+    for i in 0u64..st.events.len() {
+        r.events.push(SimEvent.new(st.events[i].tick, st.events[i].kind, st.events[i].detail))
+    }
+    for i in 0u64..st.receipts.len() {
+        let rc = st.receipts[i]
+        r.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
+    }
+    if r.state.tick > r.horizon { r.horizon = r.state.tick }
+    if r.state.tick % SNAP_INTERVAL == 0u32 {
+        let sn = r.save_snapshot()
+        if r.cache.len() >= SNAP_CAP {
+            let trimmed = Vec.with_capacity<RunSnapshot>(SNAP_CAP)
+            for i in 1u64..r.cache.len() { trimmed.push(r.cache[i].clone_snap()) }
+            r.cache = move trimmed
+        }
+        r.cache.push(move sn)
+    }
+    .Ok(())
+}
+
+pub fn Run.step_n<M: GameplayModule>(mut r: Run<M>, ticks: u32) -> Result<u32, str> {
+    for _ in 0u32..ticks {
+        if !(r.state.result is .None) { break }
+        r.step()?
+    }
+    .Ok(r.state.tick)
+}
+
+pub fn Run.digest<M: GameplayModule>(r: Run<M>) -> str {
+    r.state.digest()
+}
+
+pub fn Run.save_snapshot<M: GameplayModule>(r: Run<M>) -> RunSnapshot {
+    RunSnapshot {
+        state: r.state.clone_state()
+        event_count: r.events.len()
+        receipt_count: r.receipts.len()
+        digest: r.state.digest()
+    }
+}
+
+pub fn Run.restore_snapshot<M: GameplayModule>(mut r: Run<M>, snap: RunSnapshot) -> Result<str, str> {
+    let restored_mod = r.module.clone_module()
+    if restored_mod.restore_state_json(snap.state.play.state_json) is .Err(e) {
+        return .Err(e.message())
+    }
+    r.module = move restored_mod
+    r.state = snap.state.clone_state()
+    if snap.event_count < r.events.len() {
+        let ev = Vec.with_capacity<SimEvent>(snap.event_count)
+        for i in 0u64..snap.event_count {
+            ev.push(SimEvent.new(r.events[i].tick, r.events[i].kind, r.events[i].detail))
+        }
+        r.events = move ev
+    }
+    if snap.receipt_count < r.receipts.len() {
+        let rc = Vec.with_capacity<Receipt>(snap.receipt_count)
+        for i in 0u64..snap.receipt_count {
+            let x = r.receipts[i]
+            rc.push(Receipt { tick: x.tick, id: x.id.clone(), accepted: x.accepted, reason: x.reason.clone() })
+        }
+        r.receipts = move rc
+    }
+    .Ok(r.state.digest())
+}
+
+/// Baku-style atomic hot-reload of the live gameplay module inside a running simulation.
+pub fn Run.hot_reload<M: GameplayModule>(mut r: Run<M>, move new_module: M) -> Result<(), ScriptError> {
+    let reloaded = hot_reload_module(r.module.clone_module(), move new_module)?
+    r.module = move reloaded
+    r.state.play.state_json = r.module.snapshot_state_json()
+    .Ok(())
+}
+
+/// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay.
+pub fn Run.seek<M: GameplayModule>(mut r: Run<M>, target_tick: u32) -> Result<str, str> {
+    if target_tick > r.horizon { return .Err("seek_past_horizon") }
+    if target_tick == r.state.tick { return .Ok(r.state.digest()) }
+
+    let best_idx: Option<u64> = .None
+    let best_tick: u32 = 0u32
+    for i in 0u64..r.cache.len() {
+        let ct = r.cache[i].state.tick
+        if ct <= target_tick && ct >= best_tick {
+            best_tick = ct
+            best_idx = .Some(i)
+        }
+    }
+    match best_idx {
+        .Some(ci) => {
+            let sn = r.cache[ci].clone_snap()
+            let _ = r.restore_snapshot(sn)?
+        }
+        .None => {
+            r.state = r.initial.clone_state()
+            r.module = r.initial_module.clone_module()
+            r.events.clear()
+            r.events.push(SimEvent.new(0u32, "match.started", ""))
+            r.receipts.clear()
+        }
+    }
+    while r.state.tick < target_tick && (r.state.result is .None) {
+        r.step()?
+    }
+    .Ok(r.state.digest())
+}
+
+/// Forks an independent deterministic `Run<M>` branched at `tick` (dropping future inputs after `tick`).
+pub fn Run.fork<M: GameplayModule>(mut r: Run<M>, tick: u32) -> Result<Run<M>, str> {
+    let saved_tick = r.state.tick
+    let _ = r.seek(tick)?
+    let forked_state = r.state.clone_state()
+    let forked_mod = r.module.clone_module()
+    let forked_tape = r.inputs.clone_tape()
+    forked_tape.cut(tick)
+    let child = Run.new(r.initial.clone_state(), r.initial_module.clone_module(), r.simulation)?
+    child.state = move forked_state
+    child.module = move forked_mod
+    child.inputs = move forked_tape
+    child.template = r.template()
+    let ccode = Vec.with_capacity<u8>(r.script_code.len())
+    for i in 0u64..r.script_code.len() { ccode.push(r.script_code[i]) }
+    child.script_code = move ccode
+    child.horizon = tick
+    child.step_budget = r.step_budget
+    child.events.clear()
+    for i in 0u64..r.events.len() {
+        child.events.push(SimEvent.new(r.events[i].tick, r.events[i].kind, r.events[i].detail))
+    }
+    child.receipts.clear()
+    for i in 0u64..r.receipts.len() {
+        let rc = r.receipts[i]
+        child.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
+    }
+    if saved_tick != tick {
+        let _ = r.seek(saved_tick)?
+    }
+    .Ok(move child)
+}
+
+pub fn Run.recording<M: GameplayModule>(r: Run<M>) -> Recording {
+    let cmds = Vec.new<Command>()
+    for i in 0u64..r.inputs.commands.len() {
+        if r.inputs.commands[i].tick <= r.state.tick {
+            cmds.push(r.inputs.commands[i].clone_cmd())
+        }
+    }
+    let rec = Recording {
+        version: ENGINE_API
+        simulation: r.simulation.clone()
+        seed: r.state.seed
+        seat: r.state.player
+        inputs: move cmds
+        ticks: r.state.tick
+        digest: r.state.digest()
+        integrity: ""
+    }
+    rec.seal()
+    rec
+}
+
+pub fn Run.count_events<M: GameplayModule>(r: Run<M>, kind: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..r.events.len() {
+        if r.events[i].kind == kind { n += 1u64 }
+    }
+    n
+}
+
+/// Budget telemetry JSON including world-edge warnings (`eb89a7473`).
+pub fn Run.budget_telemetry_json<M: GameplayModule>(r: Run<M>, budgets: ResolvedBudgets) -> str {
+    r.state.play.telemetry.to_json(budgets)
+}

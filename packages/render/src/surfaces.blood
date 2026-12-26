@@ -1,0 +1,622 @@
+/// Dedicated forward shader programs (`coat_surface`, `transparent_plain`), opening/possible
+/// surface-kind planning, visual draw batching/sorting, background pipeline widening
+/// (`SurfaceNeeds` / `foresee_surface_lamps`), and live-edit surface reconciliation matching:
+/// - `crates/render/src/surfaces.rs` (`342480d83`)
+/// - `crates/render/src/surfaces_later.rs` (`342480d83` + `585ebc808`)
+/// - `crates/render/src/visual.rs` (`Pending`, `Batch`, `342480d83`)
+/// - `crates/render/src/replacement.rs` (`prepare_surface_reconcile`, `585ebc808`)
+/// - `crates/render/src/gpu.rs` & `crates/render/src/opaque.rs` (`342480d83`)
+///
+/// Built directly on the unified `SurfaceProgram`, `SurfaceKind`, and `SurfaceKindSet`
+/// definitions in `hair.blood` (zero duplication).
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// 1. Entry Point Predicates & Refraction Scene Slots (`gpu.rs`, `opaque.rs`, `342480d83`)
+// ---------------------------------------------------------------------------
+
+/// Matches `crates/render/src/gpu.rs:219` shaded fragment entry predicate (`342480d83`).
+pub fn is_shaded_fragment_entry(fs: str) -> bool {
+    fs == "surface" || fs == "model_surface" || fs == "deep_surface"
+        || fs == "living_surface" || fs == "hair_surface" || fs == "coat_surface"
+}
+
+/// Matches `crates/render/src/gpu.rs:219` transparent fragment entry predicate (`342480d83`).
+pub fn is_transparent_fragment_entry(fs: str) -> bool {
+    fs == "transparent" || fs == "transparent_plain"
+}
+
+/// Refraction scene bind-group slot for `opaque::Scenes = [Option<BindGroup>; 2]`:
+/// `0` for `Kind::Sheer` (`transparent_plain`), `1` for `Kind::Blend` (`transparent`).
+@inline
+@deterministic
+pub fn refract_scene_slot(kind: SurfaceKind) -> u64 {
+    if kind == .Blend { 1u64 } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Opening & Possible Surface Kinds (`surfaces.rs::opening`, `surfaces_later.rs::possible`)
+// ---------------------------------------------------------------------------
+
+/// Model piece material descriptor used by `opening_surface_kinds`.
+@derive(Copy, Eq, Show)
+pub struct VisualPieceDesc {
+    pub family: u32
+    pub blend: bool
+    pub has_relief: bool
+    pub coated: bool
+}
+
+/// Entity visual part override descriptor used by `opening_surface_kinds`.
+@derive(Copy, Eq, Show)
+pub struct VisualPartDesc {
+    pub viewmodel: bool
+    pub shading_family: Option<u32>
+    pub shading_coated: bool
+    pub opacity: f32
+    pub has_material_override: bool
+}
+
+/// Computes the pipelines a world's own models ask for at connection
+/// (`crates/render/src/surfaces.rs::opening`, `342480d83`).
+pub fn opening_surface_kinds(
+    pieces: [VisualPieceDesc],
+    parts: [VisualPartDesc],
+    any_manifest_relief: bool,
+    has_clustered_hierarchy: bool,
+) -> SurfaceKindSet {
+    let kinds = SurfaceKindSet.empty()
+    if pieces.len() == 0u64 && parts.len() == 0u64 && !has_clustered_hierarchy {
+        return kinds
+    }
+    let add_entry = |mut ks: SurfaceKindSet, family: u32, blend0: bool, relief: bool, coat: bool| {
+        let blend = blend0 || family == SHADING_FAMILY_GLASS
+        let prog = SurfaceProgram.of_coated(family, relief, coat)
+        let k = if blend { SurfaceKind.blended(prog, false) } else { SurfaceKind.of_program(prog) }
+        ks.add(k, true)
+    }
+    for i in 0u64..pieces.len() {
+        let p = pieces[i]
+        add_entry(mut kinds, p.family, p.blend, p.has_relief, p.coated)
+    }
+    let held = false
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if part.viewmodel { held = true }
+        if part.shading_family is .Some(fam) {
+            add_entry(mut kinds, fam, false, false, part.shading_coated)
+        }
+        if part.opacity < 1.0f32 {
+            add_entry(mut kinds, SHADING_FAMILY_STANDARD, true, false, false)
+        }
+        if part.has_material_override && any_manifest_relief {
+            add_entry(mut kinds, SHADING_FAMILY_STANDARD, false, true, false)
+        }
+    }
+    kinds.add(.ViewmodelBlend, held && (kinds.has(.Sheer) || kinds.has(.Blend)))
+    kinds.add(.Resolve, has_clustered_hierarchy)
+    kinds
+}
+
+/// What this game could draw with after its first frame (`surfaces_later.rs::possible`, `342480d83`).
+/// A game with levels brings models this world does not have; a script can lay a coat over any
+/// of them if it mentions `"coat"` (`coats = run.mentions("coat")`).
+pub fn possible_surface_kinds_for(
+    opening: SurfaceKindSet,
+    switching: bool,
+    coats: bool,
+    cloudy_ever: bool,
+) -> SurfaceKindSet {
+    let kinds = SurfaceKindSet.empty()
+    kinds.add(.Coat, coats)
+    if switching {
+        let base = SurfaceKindSet.all()
+            .without(SurfaceKindSet.one(.Cloth))
+            .without(SurfaceKindSet.one(.Hair))
+            .without(SurfaceKindSet.one(.Coat))
+        return kinds.union(base)
+    }
+    kinds.add(.Sheer, true)
+    let need_blend = coats
+    for i in 0u64..SURFACE_PROGRAM_COUNT {
+        let (prog, k) = SURFACE_KIND_OPAQUE[i]
+        if opening.has(k) && SurfaceKind.blended(prog, false) == .Blend {
+            need_blend = true
+        }
+    }
+    kinds.add(.Blend, need_blend)
+    kinds.add(.ViewmodelBlend, true)
+    kinds.add(.Clouds, cloudy_ever)
+    kinds.add(.LitGround, true)
+    kinds
+}
+
+/// Computes which kinds still need immediate compilation before drawing (`surfaces_later.rs::admit_kinds`, `342480d83`).
+/// `Kind::Blend` stands in for `Kind::Sheer` until `Kind::Sheer` is compiled (same picture, only slower).
+@deterministic
+pub fn admit_missing_kinds(held0: SurfaceKindSet, has_visuals: bool, drawn: SurfaceKindSet) -> SurfaceKindSet {
+    let held = if !has_visuals { held0.union(SurfaceKindSet.models()) } else { held0 }
+    held.add(.Sheer, held.has(.Blend))
+    drawn.without(held)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Visual Draw Batching & Bit-Packed Sort Key (`visual.rs::{Pending, Batch}`, `342480d83`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PendingVisualDraw {
+    pub start: u32
+    pub count: u32
+    pub object: u32
+    pub distance: f32
+    pub masked: bool
+    pub program: SurfaceProgram
+    pub custom_master: u32
+    pub deferred: bool
+}
+
+/// Bit-exact ordering key matching `crates/render/src/visual.rs::Pending::order` (`342480d83`).
+/// Layout of `kind`:
+/// - bit 29: `custom_master != 0`
+/// - bit 28: `!deferred`
+/// - bits 4..28: `custom_master` (up to `2^24 - 1`)
+/// - bits 1..4: `program` (`0..=4`, 3 bits so `Coat=4` stays completely distinct!)
+/// - bit 0: `masked`
+@derive(Copy, Eq, Show)
+pub struct PendingOrderKey {
+    pub kind: u32
+    pub dist_bits: u32
+    pub start: u32
+    pub at: u32
+}
+
+@deterministic
+priv fn f32_total_order_u32(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0xffff_ffffu32
+    } else {
+        bits ^ 0x8000_0000u32
+    }
+}
+
+@deterministic
+pub fn PendingVisualDraw.order_key(p: PendingVisualDraw, at: u32) -> PendingOrderKey {
+    let is_custom = if p.custom_master != 0u32 { 1u32 << 29u32 } else { 0u32 }
+    let is_fwd = if !p.deferred { 1u32 << 28u32 } else { 0u32 }
+    let kind = is_custom
+        | is_fwd
+        | ((p.custom_master & 0x00ff_ffffu32) << 4u32)
+        | ((p.program.index().to_u32() & 7u32) << 1u32)
+        | (if p.masked { 1u32 } else { 0u32 })
+    PendingOrderKey {
+        kind
+        dist_bits: f32_total_order_u32(p.distance)
+        start: p.start
+        at
+    }
+}
+
+@deterministic
+pub fn pending_order_lt(a: PendingOrderKey, b: PendingOrderKey) -> bool {
+    if a.kind != b.kind { return a.kind < b.kind }
+    if a.dist_bits != b.dist_bits { return a.dist_bits < b.dist_bits }
+    if a.start != b.start { return a.start < b.start }
+    a.at < b.at
+}
+
+@derive(Copy, Eq, Show)
+pub struct VisualDraw {
+    pub first_index: u32
+    pub index_count: u32
+    pub inst_start: u32
+    pub inst_end: u32
+    pub masked: bool
+    pub custom_master: u32
+    pub program: SurfaceProgram
+}
+
+pub struct VisualBatch {
+    pub pending: Vec<PendingVisualDraw>
+    pub draws: Vec<VisualDraw>
+    /// Start index in `draws` of each of the 5 builtin opaque `SurfaceProgram`s (`Plain..Coat`).
+    pub starts: [u64; 5]
+    pub builtin_end: u64
+}
+
+pub fn VisualBatch.new() -> VisualBatch {
+    VisualBatch {
+        pending: Vec.new<PendingVisualDraw>()
+        draws: Vec.new<VisualDraw>()
+        starts: [0u64; 5]
+        builtin_end: 0u64
+    }
+}
+
+/// Compiles pending draws into merged instanced draws (`crates/render/src/visual.rs::Batch::compile`, `342480d83`).
+/// - Transparent draws sort strictly back-to-front and merge adjacent draws ONLY when
+///   `start`, `custom_master`, AND `program` match (so `Sheer` and `Blend` never merge!).
+/// - Opaque draws sort by `PendingVisualDraw.order_key` and populate all 5 `starts` offsets (`Plain..Coat`).
+pub fn VisualBatch.compile(mut batch: VisualBatch, mut instances: Vec<u32>, transparent: bool) {
+    batch.draws.clear()
+    batch.starts = [0u64; 5]
+    batch.builtin_end = 0u64
+    let n = batch.pending.len()
+    if n == 0u64 { return }
+
+    if transparent {
+        // Stable descending distance sort (back-to-front)
+        for i in 1u64..n {
+            let key = batch.pending[i]
+            let kd = f32_total_order_u32(key.distance)
+            let j = i
+            while j > 0u64 && kd > f32_total_order_u32(batch.pending[j - 1u64].distance) {
+                batch.pending[j] = batch.pending[j - 1u64]
+                j -= 1u64
+            }
+            batch.pending[j] = key
+        }
+        for i in 0u64..n {
+            let item = batch.pending[i]
+            let inst_start = instances.len().to_u32()
+            instances.push(item.object)
+            let inst_end = instances.len().to_u32()
+            if !batch.draws.is_empty() {
+                let last_i = batch.draws.len() - 1u64
+                if batch.draws[last_i].first_index == item.start
+                    && batch.draws[last_i].custom_master == item.custom_master
+                    && batch.draws[last_i].program == item.program
+                {
+                    batch.draws[last_i].inst_end = inst_end
+                    continue
+                }
+            }
+            batch.draws.push(VisualDraw {
+                first_index: item.start
+                index_count: item.count
+                inst_start
+                inst_end
+                masked: item.masked
+                custom_master: item.custom_master
+                program: item.program
+            })
+        }
+        batch.builtin_end = batch.draws.len()
+        batch.pending.clear()
+        return
+    }
+
+    // Opaque: sort by bit-packed `PendingOrderKey`
+    let idxs = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idxs.push(i) }
+    for i in 1u64..n {
+        let ki = idxs[i]
+        let kk = batch.pending[ki].order_key(ki.to_u32())
+        let j = i
+        while j > 0u64 {
+            let pi = idxs[j - 1u64]
+            let pk = batch.pending[pi].order_key(pi.to_u32())
+            if pending_order_lt(kk, pk) {
+                idxs[j] = pi
+                j -= 1u64
+            } else { break }
+        }
+        idxs[j] = ki
+    }
+
+    let i = 0u64
+    let seen_prog = 0u64
+    while i < n {
+        let first_item = batch.pending[idxs[i]]
+        let is_builtin = first_item.custom_master == 0u32
+        if is_builtin {
+            let p_idx = first_item.program.index()
+            while seen_prog < p_idx {
+                seen_prog += 1u64
+                batch.starts[seen_prog] = batch.draws.len()
+            }
+        }
+        let inst_start = instances.len().to_u32()
+        let j = i
+        while j < n {
+            let cur = batch.pending[idxs[j]]
+            if cur.start != first_item.start
+                || cur.masked != first_item.masked
+                || cur.program != first_item.program
+                || cur.custom_master != first_item.custom_master
+                || cur.deferred != first_item.deferred
+            {
+                break
+            }
+            instances.push(cur.object)
+            j += 1u64
+        }
+        batch.draws.push(VisualDraw {
+            first_index: first_item.start
+            index_count: first_item.count
+            inst_start
+            inst_end: instances.len().to_u32()
+            masked: first_item.masked
+            custom_master: first_item.custom_master
+            program: first_item.program
+        })
+        if is_builtin { batch.builtin_end = batch.draws.len() }
+        i = j
+    }
+    while seen_prog + 1u64 < SURFACE_PROGRAM_COUNT {
+        seen_prog += 1u64
+        batch.starts[seen_prog] = batch.builtin_end
+    }
+    batch.pending.clear()
+}
+
+pub fn VisualBatch.program_range(batch: VisualBatch, prog: SurfaceProgram) -> (u64, u64) {
+    let idx = prog.index()
+    let s = batch.starts[idx]
+    let e = if idx + 1u64 < SURFACE_PROGRAM_COUNT { batch.starts[idx + 1u64] } else { batch.builtin_end }
+    (s, e)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dynamic Widening (`SurfaceNeeds`, `foresee_surface_lamps`) & Live Reconcile (`585ebc808`)
+// ---------------------------------------------------------------------------
+
+/// Forward opaque pass attachment demand (`opaque.rs::Demand`).
+@derive(Copy, Eq, Show)
+pub struct OpaqueDemand {
+    pub feedback: bool
+    pub indirect: bool
+    pub glossy: bool
+    pub skin: bool
+    pub presentation_sim: bool
+    pub baked: bool
+}
+
+pub fn OpaqueDemand.default() -> OpaqueDemand {
+    OpaqueDemand {
+        feedback: false, indirect: false, glossy: false, skin: false,
+        presentation_sim: false, baked: false,
+    }
+}
+
+/// What worlds bring that the surface shader leaves out until needed
+/// (`crates/render/src/surfaces_later.rs::Needs`, `585ebc808`).
+@derive(Copy, Eq, Show)
+pub struct SurfaceNeeds {
+    pub tiles: bool
+    pub detail: bool
+    pub rtt: bool
+    pub sim: bool
+    pub baked: bool
+    /// Lamps, and those with a shape (sphere, rect, tube). Without these a lamp stays dark
+    /// or lights like a point until the wider surface group finishes compiling.
+    pub lamps: bool
+    pub shapes: bool
+}
+
+pub fn SurfaceNeeds.default() -> SurfaceNeeds {
+    SurfaceNeeds {
+        tiles: false, detail: false, rtt: false, sim: false, baked: false,
+        lamps: false, shapes: false,
+    }
+}
+
+@inline @deterministic
+pub fn SurfaceNeeds.or(a: SurfaceNeeds, b: SurfaceNeeds) -> SurfaceNeeds {
+    SurfaceNeeds {
+        tiles: a.tiles || b.tiles
+        detail: a.detail || b.detail
+        rtt: a.rtt || b.rtt
+        sim: a.sim || b.sim
+        baked: a.baked || b.baked
+        lamps: a.lamps || b.lamps
+        shapes: a.shapes || b.shapes
+    }
+}
+
+@inline @deterministic
+pub fn SurfaceNeeds.without(a: SurfaceNeeds, b: SurfaceNeeds) -> SurfaceNeeds {
+    SurfaceNeeds {
+        tiles: a.tiles && !b.tiles
+        detail: a.detail && !b.detail
+        rtt: a.rtt && !b.rtt
+        sim: a.sim && !b.sim
+        baked: a.baked && !b.baked
+        lamps: a.lamps && !b.lamps
+        shapes: a.shapes && !b.shapes
+    }
+}
+
+@inline @deterministic
+pub fn SurfaceNeeds.any(a: SurfaceNeeds) -> bool {
+    a.tiles || a.detail || a.rtt || a.sim || a.baked || a.lamps || a.shapes
+}
+
+/// Needs that no live picture can wait for; `lamps` and `shapes` compile behind a running game
+/// and block only stills / films (`exact == true`).
+@inline @deterministic
+pub fn SurfaceNeeds.firm(a: SurfaceNeeds) -> SurfaceNeeds {
+    SurfaceNeeds {
+        tiles: false, detail: false, rtt: a.rtt, sim: a.sim, baked: false,
+        lamps: false, shapes: false,
+    }
+}
+
+/// Computes lamp & area-shape needs from a slice of `art.RadianceLight` (`surfaces_later.rs::Needs::of_lamps`, `585ebc808`).
+@deterministic
+pub fn SurfaceNeeds.of_lamps(lamps: [art.RadianceLight]) -> SurfaceNeeds {
+    let any_shape = false
+    for i in 0u64..lamps.len() {
+        if lamps[i].shape_kind() != 0u32 { any_shape = true; break }
+    }
+    SurfaceNeeds {
+        tiles: false, detail: false, rtt: false, sim: false, baked: false,
+        lamps: lamps.len() > 0u64, shapes: any_shape,
+    }
+}
+
+/// Specialization shape of a surface pipeline group (`surfaces_later.rs::Shape`, `585ebc808`).
+@derive(Copy, Eq, Show)
+pub struct SurfaceShape {
+    pub signals: OpaqueDemand
+    pub detail: bool
+    pub rtt: bool
+    pub forward: ForwardFeatures
+}
+
+@deterministic
+pub fn surface_known_needs(shape: SurfaceShape) -> SurfaceNeeds {
+    let (lamps, shapes) = shape.forward.lamps()
+    SurfaceNeeds {
+        tiles: shape.signals.feedback
+        detail: shape.detail
+        rtt: shape.rtt
+        sim: shape.signals.presentation_sim
+        baked: shape.signals.baked
+        lamps
+        shapes
+    }
+}
+
+/// Foresees lamps that a still/film request brings or that a script gave another shape
+/// (`surfaces_later.rs::Renderer::foresee_lamps`, `585ebc808`).
+@deterministic
+pub fn foresee_surface_lamps(
+    live: bool,
+    cur_forward: ForwardFeatures,
+    ahead: SurfaceNeeds,
+    own_lamps: [art.RadianceLight],
+    film_cues: bool,
+    pose_has_shaped_lamp: bool,
+) -> SurfaceNeeds {
+    let (lit, shaped) = cur_forward.lamps()
+    if live || (lit && shaped) { return ahead }
+    let needs = SurfaceNeeds.of_lamps(own_lamps)
+    if film_cues { needs.lamps = true }
+    if pose_has_shaped_lamp { needs.shapes = true }
+    ahead.or(needs)
+}
+
+/// Computes the next widened `SurfaceShape` if `lacking` or `ahead` outgrows `cur` (`surfaces_later.rs::outgrown`).
+@deterministic
+pub fn outgrown_surface_shape(
+    cur: SurfaceShape,
+    lacking: SurfaceNeeds,
+    ahead: SurfaceNeeds,
+) -> Option<SurfaceShape> {
+    let more = lacking.or(ahead.without(surface_known_needs(cur)))
+    if !more.any() { return .None }
+    let next_sig = cur.signals
+    if more.tiles { next_sig.feedback = true }
+    if more.sim { next_sig.presentation_sim = true }
+    if more.baked { next_sig.baked = true }
+    let next = SurfaceShape {
+        signals: next_sig
+        detail: cur.detail || more.detail
+        rtt: cur.rtt || more.rtt
+        forward: cur.forward.with_lamps(more.lamps, more.shapes)
+    }
+    if next != cur { .Some(next) } else { .None }
+}
+
+/// Result of planning live-edit surface pipeline reconciliation (`replacement.rs::prepare_surface_reconcile`, `585ebc808`).
+@derive(Copy, Eq, Show)
+pub struct SurfaceReconcilePlan {
+    pub next_shape: SurfaceShape
+    pub base_pipelines_rebuilt: bool
+}
+
+/// Plans surface pipeline reconciliation on a live edit (`replacement.rs`, `585ebc808`).
+/// Rebuilds base pipelines whenever a live edit brings anything `ForwardFeatures` lacked
+/// for the first time (e.g., first lamp, first area lamp, first sky, or first reflection probe),
+/// or when graph shaders / skin / rtt / visual presence change.
+@deterministic
+pub fn plan_live_surface_reconcile(
+    cur: SurfaceShape,
+    cur_has_visuals: bool,
+    next_desc: ForwardSceneDesc,
+    switching: bool,
+    want_visuals: bool,
+    want_skin: bool,
+    want_rtt: bool,
+    graph_shader_changed: bool,
+) -> SurfaceReconcilePlan {
+    let next_forward = cur.forward.union(ForwardFeatures.classify(next_desc, switching))
+    let forward_changed = next_forward != cur.forward
+    let next_sig = cur.signals
+    if want_skin { next_sig.skin = true }
+    let rebuilt = graph_shader_changed
+        || forward_changed
+        || (want_visuals && !cur_has_visuals)
+        || (want_skin && !cur.signals.skin)
+        || (want_rtt && !cur.rtt)
+    SurfaceReconcilePlan {
+        next_shape: SurfaceShape {
+            signals: next_sig
+            detail: cur.detail
+            rtt: cur.rtt || want_rtt
+            forward: next_forward
+        }
+        base_pipelines_rebuilt: rebuilt
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Real `pe-gpu-abi` Forward Pipelines for `coat_surface` & `transparent_plain`
+// ---------------------------------------------------------------------------
+
+pub struct DedicatedSurfacePipelines {
+    pub coat_pipe: pe_gpu_abi.RenderPipeline
+    pub sheer_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn DedicatedSurfacePipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    pipe_layout_id: u32,
+) -> DedicatedSurfacePipelines fails { pe_gpu_abi.AbiError } {
+    let coat_wgsl = link_shader(COAT_SURFACE_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sheer_wgsl = link_shader(TRANSPARENT_PLAIN_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let coat_mod = device.create_shader_module("pe_coat_surface", coat_wgsl)?
+    let sheer_mod = device.create_shader_module("pe_transparent_plain", sheer_wgsl)?
+    let coat_pipe = device.create_render_pipeline(
+        pipe_layout_id,
+        coat_mod,
+        "vs_coat",
+        "coat_surface",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 24u32
+            cull: .Back
+            depth_write: false
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        },
+        true,
+    )?
+    let sheer_pipe = device.create_render_pipeline(
+        pipe_layout_id,
+        sheer_mod,
+        "vs_sheer",
+        "transparent_plain",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 24u32
+            cull: .None
+            depth_write: false
+            depth_compare: .GreaterEqual
+            alpha_blend: true
+            samples: 1u32
+        },
+        true,
+    )?
+    DedicatedSurfacePipelines { coat_pipe, sheer_pipe }
+}

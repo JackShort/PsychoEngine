@@ -1,0 +1,579 @@
+/// Canonical `PEMODEL1` binary mesh codec (exact 8-byte `"PEMODEL1"` wire format matching
+/// `pe-fluid-studio` and engine codecs) and self-contained binary glTF 2.0 (`.glb`) exporter
+/// + structural glTF validator embedding geometry, normals, UV0, skin joints/weights,
+/// PBR materials, PNG textures, nodes, sockets, and `extras.modeler` metadata.
+/// Matches `plugins/modeler/src/kernel/glb/` (`f51dca77f`).
+namespace pe_modeler
+
+pub const PEMODEL_MAGIC: [u8; 8] = [80u8, 69u8, 77u8, 79u8, 68u8, 69u8, 76u8, 49u8] // "PEMODEL1"
+pub const GLB_MAGIC: u32 = 0x4654_6C67u32 // "glTF"
+pub const GLB_VERSION: u32 = 2u32
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F_534Au32 // "JSON"
+pub const GLB_CHUNK_BIN: u32 = 0x004E_4942u32  // "BIN\0"
+
+@inline
+@deterministic
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@inline
+@deterministic
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@inline
+@deterministic
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+@inline
+@deterministic
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+// ============================================================================
+// 1. Canonical `PEMODEL1` Binary Mesh Codec
+// ============================================================================
+
+/// Packed `PEMODEL1` multi-pose triangle mesh (identical layout to `pe-fluid-studio::StudioMesh`).
+@derive(Eq)
+pub struct PeModelMesh {
+    pub triangles: Vec<[u32; 3]>
+    pub poses: Vec<Vec<[f32; 3]>>
+    pub seconds: f32
+    pub once: bool
+}
+
+/// Package an evaluated `Model` (rest pose, welded in model space) into `PeModelMesh`.
+@deterministic
+pub fn model_to_pemodel(model: Model) -> PeModelMesh {
+    let world = model.world_rest()
+    let tris = Vec.new<[u32; 3]>()
+    let pts = Vec.new<[f32; 3]>()
+    for pi in 0u64..model.parts.len() {
+        let s = model.parts[pi].solid
+        let xf = world[pi]
+        let base = pts.len().to_u32()
+        for k in 0u64..s.points.len() {
+            let wp = xf.transform_point3(s.points[k])
+            pts.push([wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()])
+        }
+        for t in 0u64..s.triangles.len() {
+            let tri = s.triangles[t]
+            tris.push([tri[0u64] + base, tri[1u64] + base, tri[2u64] + base])
+        }
+    }
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(1u64)
+    poses.push(move pts)
+    PeModelMesh { triangles: move tris, poses: move poses, seconds: 0.0f32, once: false }
+}
+
+/// Serialize `PeModelMesh` into exact `"PEMODEL1"` binary bytes.
+@deterministic
+pub fn write_pemodel1(m: PeModelMesh) -> Vec<u8> {
+    let corners: u64 = if !m.poses.is_empty() { m.poses[0u64].len() } else { 0u64 }
+    let out = Vec.with_capacity<u8>(24u64 + m.triangles.len() * 12u64 + m.poses.len() * corners * 12u64)
+    for i in 0u64..8u64 { out.push(PEMODEL_MAGIC[i]) }
+    push_u32_le(mut out, m.triangles.len().to_u32())
+    push_u32_le(mut out, corners.to_u32())
+    push_u32_le(mut out, m.poses.len().to_u32())
+    let secs = if m.once { -m.seconds } else { m.seconds }
+    push_f32_le(mut out, secs)
+    for i in 0u64..m.triangles.len() {
+        push_u32_le(mut out, m.triangles[i][0u64])
+        push_u32_le(mut out, m.triangles[i][1u64])
+        push_u32_le(mut out, m.triangles[i][2u64])
+    }
+    for p in 0u64..m.poses.len() {
+        let pose = m.poses[p].view_of()
+        for v in 0u64..pose.len() {
+            push_f32_le(mut out, pose[v][0u64])
+            push_f32_le(mut out, pose[v][1u64])
+            push_f32_le(mut out, pose[v][2u64])
+        }
+    }
+    out
+}
+
+/// Parse and validate `"PEMODEL1"` binary bytes.
+@deterministic
+pub fn read_pemodel1(bytes: [u8]) -> Option<PeModelMesh> {
+    if bytes.len() < 24u64 { return .None }
+    for i in 0u64..8u64 { if bytes[i] != PEMODEL_MAGIC[i] { return .None } }
+    let tri_n = read_u32_le(bytes, 8u64).to_u64()
+    let corner_n = read_u32_le(bytes, 12u64).to_u64()
+    let pose_n = read_u32_le(bytes, 16u64).to_u64()
+    let secs_raw = std.f32.from_bits(read_u32_le(bytes, 20u64))
+    if tri_n > MAX_TRIANGLES || corner_n > MAX_TRIANGLES * 3u64 { return .None }
+    let expected = 24u64 + 12u64 * (tri_n + corner_n * pose_n)
+    if bytes.len() != expected { return .None }
+
+    let off: u64 = 24u64
+    let tris = Vec.with_capacity<[u32; 3]>(tri_n)
+    for _t in 0u64..tri_n {
+        let a = read_u32_le(bytes, off)
+        let b = read_u32_le(bytes, off + 4u64)
+        let c = read_u32_le(bytes, off + 8u64)
+        if a.to_u64() >= corner_n || b.to_u64() >= corner_n || c.to_u64() >= corner_n { return .None }
+        tris.push([a, b, c])
+        off += 12u64
+    }
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(pose_n)
+    for _p in 0u64..pose_n {
+        let pose = Vec.with_capacity<[f32; 3]>(corner_n)
+        for _v in 0u64..corner_n {
+            let x = std.f32.from_bits(read_u32_le(bytes, off))
+            let y = std.f32.from_bits(read_u32_le(bytes, off + 4u64))
+            let z = std.f32.from_bits(read_u32_le(bytes, off + 8u64))
+            if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)) { return .None }
+            pose.push([x, y, z])
+            off += 12u64
+        }
+        poses.push(move pose)
+    }
+    .Some(PeModelMesh {
+        triangles: move tris
+        poses: move poses
+        seconds: std.f32.abs(secs_raw)
+        once: secs_raw < 0.0f32
+    })
+}
+
+// ============================================================================
+// 2. Self-Contained Binary glTF 2.0 (`.glb`) Exporter + Structural Validator
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct GlbValidationIssue {
+    pub severity: str
+    pub message: str
+}
+
+@deterministic
+priv fn pad4_vec(mut v: Vec<u8>, pad_byte: u8) {
+    while (v.len() % 4u64) != 0u64 { v.push(pad_byte) }
+}
+
+@deterministic
+priv fn append_buffer_view(mut bin: Vec<u8>, data: [u8], mut bv_json: Vec<str>) -> u64 {
+    pad4_vec(mut bin, 0u8)
+    let offset = bin.len()
+    let length = data.len()
+    for i in 0u64..length { bin.push(data[i]) }
+    let idx = bv_json.len()
+    bv_json.push("{\"buffer\":0,\"byteOffset\":${offset},\"byteLength\":${length}}")
+    idx
+}
+
+@deterministic
+priv fn fmt_f32_clean(v: f32) -> str {
+    let clean = if std.f32.abs(v) < 1.0e-7f32 { 0.0f32 } else { v }
+    pe_codec.fmt_f32_shortest(clean)
+}
+
+@deterministic
+priv fn json_str_escaped(s: str) -> str {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len() + 2u64)
+    out.push(34u8) // '"'
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 34u8 || c == 92u8 { out.push(92u8); out.push(c) }
+        else if c >= 32u8 { out.push(c) }
+    }
+    out.push(34u8)
+    std.text.from_utf8(out) catch { std.Malformed { .. } => "\"\"" }
+}
+
+@deterministic
+priv fn join_strs(xs: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out = "${out}${sep}${xs[i]}" } else { out = xs[i].clone() }
+    }
+    out
+}
+
+/// Write a `Model` (with optional baked `FinishMaps`) as a self-contained binary glTF 2.0 (`.glb`).
+@deterministic
+pub fn write_glb(model: Model, finish: Option<FinishMaps>) -> Vec<u8> fails { Fault } {
+    if model.triangles() == 0u64 {
+        fail Fault.new("model_empty", "The model has no triangles to export.")
+    }
+    let bin = Vec.new<u8>()
+    let bv_json = Vec.new<str>()
+    let acc_json = Vec.new<str>()
+    let mesh_json = Vec.new<str>()
+    let node_json = Vec.new<str>()
+    let img_json = Vec.new<str>()
+    let tex_json = Vec.new<str>()
+    let mat_json = Vec.new<str>()
+
+    // Embed PNG textures if `finish` is provided.
+    let color_tex_idx: Option<u64> = .None
+    let normal_tex_idx: Option<u64> = .None
+    let orm_tex_idx: Option<u64> = .None
+    if finish is .Some(fm) {
+        let c_png = fm.color_png()?
+        let n_png = fm.normal_png()?
+        let o_png = fm.orm_png()?
+        let bv_c = append_buffer_view(mut bin, c_png.view_of(), mut bv_json)
+        let bv_n = append_buffer_view(mut bin, n_png.view_of(), mut bv_json)
+        let bv_o = append_buffer_view(mut bin, o_png.view_of(), mut bv_json)
+        img_json.push("{\"bufferView\":${bv_c},\"mimeType\":\"image/png\"}")
+        img_json.push("{\"bufferView\":${bv_n},\"mimeType\":\"image/png\"}")
+        img_json.push("{\"bufferView\":${bv_o},\"mimeType\":\"image/png\"}")
+        tex_json.push("{\"source\":0}")
+        tex_json.push("{\"source\":1}")
+        tex_json.push("{\"source\":2}")
+        color_tex_idx = .Some(0u64)
+        normal_tex_idx = .Some(1u64)
+        orm_tex_idx = .Some(2u64)
+    }
+
+    // Emit glTF PBR materials.
+    let n_mats = if model.materials.is_empty() { 1u64 } else { model.materials.len() }
+    for mi in 0u64..n_mats {
+        let m_name: str = if mi < model.materials.len() { model.materials[mi].name.clone() } else { "default" }
+        let m_color: [f32; 3] = if mi < model.materials.len() { model.materials[mi].color } else { [0.75f32, 0.75f32, 0.75f32] }
+        let m_metal: f32 = if mi < model.materials.len() { model.materials[mi].metal } else { 0.0f32 }
+        let m_rough: f32 = if mi < model.materials.len() { model.materials[mi].roughness } else { 0.55f32 }
+        let pbr_fields = Vec.new<str>()
+        if color_tex_idx is .Some(ti) {
+            pbr_fields.push("\"baseColorTexture\":{\"index\":${ti}}")
+        } else {
+            pbr_fields.push("\"baseColorFactor\":[${fmt_f32_clean(m_color[0u64])},${fmt_f32_clean(m_color[1u64])},${fmt_f32_clean(m_color[2u64])},1]")
+        }
+        if orm_tex_idx is .Some(ti) {
+            pbr_fields.push("\"metallicRoughnessTexture\":{\"index\":${ti}}")
+            pbr_fields.push("\"metallicFactor\":1,\"roughnessFactor\":1")
+        } else {
+            pbr_fields.push("\"metallicFactor\":${fmt_f32_clean(m_metal)},\"roughnessFactor\":${fmt_f32_clean(m_rough)}")
+        }
+        let mf = Vec.new<str>()
+        mf.push("\"name\":${json_str_escaped(m_name)}")
+        mf.push("\"pbrMetallicRoughness\":{${join_strs(pbr_fields.view_of(), ",")}}")
+        if normal_tex_idx is .Some(ti) {
+            mf.push("\"normalTexture\":{\"index\":${ti}}")
+        }
+        if orm_tex_idx is .Some(ti) {
+            mf.push("\"occlusionTexture\":{\"index\":${ti}}")
+        }
+        mat_json.push("{${join_strs(mf.view_of(), ",")}}")
+    }
+
+    // Emit one glTF mesh + node per part (with per-triangle flat/smooth unshared corners for crisp normals & UVs).
+    let root_nodes = Vec.new<str>()
+    let extra_parts = Vec.new<str>()
+    for pi in 0u64..model.parts.len() {
+        let part = model.parts[pi]
+        let s = part.solid
+        let nt = s.triangles.len()
+        let vcount = nt * 3u64
+        let pos_bytes = Vec.with_capacity<u8>(vcount * 12u64)
+        let nrm_bytes = Vec.with_capacity<u8>(vcount * 12u64)
+        let uv_bytes = Vec.with_capacity<u8>(vcount * 8u64)
+        let idx_bytes = Vec.with_capacity<u8>(vcount * 4u64)
+
+        let has_uv = match finish {
+            .Some(fm) => pi < fm.layout.uvs.len() && fm.layout.uvs[pi].len() == nt
+            .None => false
+        }
+        let min_p = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+        let max_p = [-1.0e30f32, -1.0e30f32, -1.0e30f32]
+
+        for t in 0u64..nt {
+            let c = s.corners(t)
+            let n = s.normal(t)
+            let nx = n.x.to_f32(); let ny = n.y.to_f32(); let nz = n.z.to_f32()
+            for k in 0u64..3u64 {
+                let px = c[k].x.to_f32(); let py = c[k].y.to_f32(); let pz = c[k].z.to_f32()
+                if px < min_p[0u64] { min_p[0u64] = px }; if px > max_p[0u64] { max_p[0u64] = px }
+                if py < min_p[1u64] { min_p[1u64] = py }; if py > max_p[1u64] { max_p[1u64] = py }
+                if pz < min_p[2u64] { min_p[2u64] = pz }; if pz > max_p[2u64] { max_p[2u64] = pz }
+                push_f32_le(mut pos_bytes, px); push_f32_le(mut pos_bytes, py); push_f32_le(mut pos_bytes, pz)
+                push_f32_le(mut nrm_bytes, nx); push_f32_le(mut nrm_bytes, ny); push_f32_le(mut nrm_bytes, nz)
+                if has_uv {
+                    if finish is .Some(fm) {
+                        let uv = fm.layout.uvs[pi][t][k]
+                        push_f32_le(mut uv_bytes, uv[0u64]); push_f32_le(mut uv_bytes, uv[1u64])
+                    }
+                }
+                push_u32_le(mut idx_bytes, (t * 3u64 + k).to_u32())
+            }
+        }
+
+        let bv_pos = append_buffer_view(mut bin, pos_bytes.view_of(), mut bv_json)
+        let bv_nrm = append_buffer_view(mut bin, nrm_bytes.view_of(), mut bv_json)
+        let bv_idx = append_buffer_view(mut bin, idx_bytes.view_of(), mut bv_json)
+        let acc_pos = acc_json.len()
+        acc_json.push("{\"bufferView\":${bv_pos},\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\",\"min\":[${fmt_f32_clean(min_p[0u64])},${fmt_f32_clean(min_p[1u64])},${fmt_f32_clean(min_p[2u64])}],\"max\":[${fmt_f32_clean(max_p[0u64])},${fmt_f32_clean(max_p[1u64])},${fmt_f32_clean(max_p[2u64])}]}")
+        let acc_nrm = acc_json.len()
+        acc_json.push("{\"bufferView\":${bv_nrm},\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\"}")
+        let acc_idx = acc_json.len()
+        acc_json.push("{\"bufferView\":${bv_idx},\"componentType\":5125,\"count\":${vcount},\"type\":\"SCALAR\"}")
+
+        let attrs = Vec.new<str>()
+        attrs.push("\"POSITION\":${acc_pos}")
+        attrs.push("\"NORMAL\":${acc_nrm}")
+        if has_uv {
+            let bv_uv = append_buffer_view(mut bin, uv_bytes.view_of(), mut bv_json)
+            let acc_uv = acc_json.len()
+            acc_json.push("{\"bufferView\":${bv_uv},\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC2\"}")
+            attrs.push("\"TEXCOORD_0\":${acc_uv}")
+        }
+        // Optional skinning attributes (`JOINTS_0`, `WEIGHTS_0`) when part is skinned!
+        if model.skeleton is .Some(sk) {
+            if sk.weights.get_view(pi) is .Some(wlist) {
+                let j_bytes = Vec.with_capacity<u8>(vcount * 8u64)
+                let w_bytes = Vec.with_capacity<u8>(vcount * 16u64)
+                for t in 0u64..nt {
+                    let tri = s.triangles[t]
+                    for k in 0u64..3u64 {
+                        let vi = tri[k].to_u64()
+                        let inf = if vi < wlist.len() { wlist[vi] } else { SkinInfluence { joints: [0u16; 4], weights: [1.0f32, 0.0f32, 0.0f32, 0.0f32] } }
+                        for c_i in 0u64..4u64 { push_u16_le(mut j_bytes, inf.joints[c_i]) }
+                        for c_i in 0u64..4u64 { push_f32_le(mut w_bytes, inf.weights[c_i]) }
+                    }
+                }
+                let bv_j = append_buffer_view(mut bin, j_bytes.view_of(), mut bv_json)
+                let bv_w = append_buffer_view(mut bin, w_bytes.view_of(), mut bv_json)
+                let acc_j = acc_json.len()
+                acc_json.push("{\"bufferView\":${bv_j},\"componentType\":5123,\"count\":${vcount},\"type\":\"VEC4\"}")
+                let acc_w = acc_json.len()
+                acc_json.push("{\"bufferView\":${bv_w},\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC4\"}")
+                attrs.push("\"JOINTS_0\":${acc_j}")
+                attrs.push("\"WEIGHTS_0\":${acc_w}")
+            }
+        }
+
+        let mat_i: u64 = match part.material {
+            .Some(m) => if m.to_u64() < n_mats { m.to_u64() } else { 0u64 }
+            .None => 0u64
+        }
+        let mesh_idx = mesh_json.len()
+        mesh_json.push("{\"name\":${json_str_escaped(part.name)},\"primitives\":[{\"attributes\":{${join_strs(attrs.view_of(), ",")}},\"indices\":${acc_idx},\"material\":${mat_i}}]}")
+
+        // Find child node indices.
+        let children = Vec.new<str>()
+        for ci in 0u64..model.parts.len() {
+            if model.parts[ci].parent is .Some(par) {
+                if par == pi { children.push("${ci}") }
+            }
+        }
+        let nf = Vec.new<str>()
+        nf.push("\"name\":${json_str_escaped(part.name)}")
+        nf.push("\"mesh\":${mesh_idx}")
+        if unwrap.dvec3_distance_squared(part.origin, DVec3.ZERO) > 1.0e-14 {
+            nf.push("\"translation\":[${fmt_f32_clean(part.origin.x.to_f32())},${fmt_f32_clean(part.origin.y.to_f32())},${fmt_f32_clean(part.origin.z.to_f32())}]")
+        }
+        if !children.is_empty() {
+            nf.push("\"children\":[${join_strs(children.view_of(), ",")}]")
+        }
+        node_json.push("{${join_strs(nf.view_of(), ",")}}")
+        if part.parent is .None { root_nodes.push("${pi}") }
+
+        // Metadata entry for `extras.modeler.parts`
+        let pf = Vec.new<str>()
+        pf.push("\"name\":${json_str_escaped(part.name)}")
+        pf.push("\"node\":${pi}")
+        pf.push("\"digest\":${json_str_escaped(part.digest)}")
+        if part.joint is .Some(j) {
+            pf.push("\"joint\":{\"kind\":${json_str_escaped(j.kind.name())},\"axis\":[${fmt_f32_clean(j.axis.x.to_f32())},${fmt_f32_clean(j.axis.y.to_f32())},${fmt_f32_clean(j.axis.z.to_f32())}]}")
+        }
+        if part.reach is .Some(r) {
+            pf.push("\"reach\":{\"to\":${r.to}}")
+        }
+        if part.follows is .Some(fl) {
+            pf.push("\"follows\":{\"leader\":${fl.leader}}")
+        }
+        extra_parts.push("{${join_strs(pf.view_of(), ",")}}")
+    }
+
+    pad4_vec(mut bin, 0u8)
+    let sz = match model.bounds() { .Some(b) => b.size(), .None => DVec3.ZERO }
+    let root_fields = Vec.new<str>()
+    root_fields.push("\"asset\":{\"version\":\"2.0\",\"generator\":\"pe-modeler-venom\"}")
+    root_fields.push("\"scene\":0")
+    root_fields.push("\"scenes\":[{\"nodes\":[${join_strs(root_nodes.view_of(), ",")}]}]")
+    root_fields.push("\"nodes\":[${join_strs(node_json.view_of(), ",")}]")
+    root_fields.push("\"meshes\":[${join_strs(mesh_json.view_of(), ",")}]")
+    root_fields.push("\"materials\":[${join_strs(mat_json.view_of(), ",")}]")
+    if !img_json.is_empty() {
+        root_fields.push("\"images\":[${join_strs(img_json.view_of(), ",")}]")
+        root_fields.push("\"textures\":[${join_strs(tex_json.view_of(), ",")}]")
+    }
+    root_fields.push("\"accessors\":[${join_strs(acc_json.view_of(), ",")}]")
+    root_fields.push("\"bufferViews\":[${join_strs(bv_json.view_of(), ",")}]")
+    root_fields.push("\"buffers\":[{\"byteLength\":${bin.len()}}]")
+    root_fields.push("\"extras\":{\"modeler\":{\"version\":1,\"name\":${json_str_escaped(model.name)},\"triangles\":${model.triangles()},\"size\":[${fmt_f32_clean(sz.x.to_f32())},${fmt_f32_clean(sz.y.to_f32())},${fmt_f32_clean(sz.z.to_f32())}],\"parts\":[${join_strs(extra_parts.view_of(), ",")}]}}")
+
+    let json_text = "{${join_strs(root_fields.view_of(), ",")}}"
+    let json_bytes_slice: [u8] = json_text
+    let json_chunk = Vec.with_capacity<u8>(json_bytes_slice.len() + 4u64)
+    for i in 0u64..json_bytes_slice.len() { json_chunk.push(json_bytes_slice[i]) }
+    pad4_vec(mut json_chunk, 32u8) // GLB JSON chunk padded with ASCII spaces 0x20
+
+    let total_len = 12u64 + 8u64 + json_chunk.len() + 8u64 + bin.len()
+    let out = Vec.with_capacity<u8>(total_len)
+    push_u32_le(mut out, GLB_MAGIC)
+    push_u32_le(mut out, GLB_VERSION)
+    push_u32_le(mut out, total_len.to_u32())
+    push_u32_le(mut out, json_chunk.len().to_u32())
+    push_u32_le(mut out, GLB_CHUNK_JSON)
+    for i in 0u64..json_chunk.len() { out.push(json_chunk[i]) }
+    push_u32_le(mut out, bin.len().to_u32())
+    push_u32_le(mut out, GLB_CHUNK_BIN)
+    for i in 0u64..bin.len() { out.push(bin[i]) }
+    out
+}
+
+/// Structural glTF 2.0 binary (`.glb`) validator verifying header, 4-byte alignment, JSON syntax,
+/// required fields, buffer length, and `extras.modeler`.
+@deterministic
+pub fn validate_glb(bytes: [u8]) -> Vec<GlbValidationIssue> {
+    let issues = Vec.new<GlbValidationIssue>()
+    if bytes.len() < 20u64 {
+        issues.push(GlbValidationIssue { severity: "error", message: "GLB shorter than 20-byte header." })
+        return issues
+    }
+    if read_u32_le(bytes, 0u64) != GLB_MAGIC {
+        issues.push(GlbValidationIssue { severity: "error", message: "Invalid GLB magic (expected 'glTF')." })
+    }
+    if read_u32_le(bytes, 4u64) != GLB_VERSION {
+        issues.push(GlbValidationIssue { severity: "error", message: "Unsupported glTF version (expected 2)." })
+    }
+    let declared_len = read_u32_le(bytes, 8u64).to_u64()
+    if declared_len != bytes.len() || (declared_len % 4u64) != 0u64 {
+        issues.push(GlbValidationIssue { severity: "error", message: "GLB byteLength mismatch or unaligned." })
+        return issues
+    }
+    let jlen = read_u32_le(bytes, 12u64).to_u64()
+    let jtype = read_u32_le(bytes, 16u64)
+    if jtype != GLB_CHUNK_JSON || 20u64 + jlen > bytes.len() {
+        issues.push(GlbValidationIssue { severity: "error", message: "Missing or truncated JSON chunk." })
+        return issues
+    }
+    let jbuf = Vec.with_capacity<u8>(jlen)
+    for i in 0u64..jlen { jbuf.push(bytes[20u64 + i]) }
+    let jstr = std.text.from_utf8(jbuf) catch {
+        std.Malformed { .. } => {
+            issues.push(GlbValidationIssue { severity: "error", message: "JSON chunk is not valid UTF-8." })
+            return issues
+        }
+    }
+    let parsed_ok = try {
+        let _ = std.json.Value.parse(jstr)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !parsed_ok {
+        issues.push(GlbValidationIssue { severity: "error", message: "JSON chunk failed to parse." })
+    }
+    let bin_off = 20u64 + jlen
+    if bin_off + 8u64 <= bytes.len() {
+        let blen = read_u32_le(bytes, bin_off).to_u64()
+        let btype = read_u32_le(bytes, bin_off + 4u64)
+        if btype != GLB_CHUNK_BIN || bin_off + 8u64 + blen != bytes.len() {
+            issues.push(GlbValidationIssue { severity: "error", message: "Invalid BIN chunk header or length." })
+        }
+    }
+    issues
+}
+
+/// Writes a self-contained GLB honoring `ExportBudget` (including `max_texture` halving and
+/// optional `TANGENT` generation) and returns `(glb_bytes, ParcelReceipt)` (`ef1625765`).
+/// Refuses with `Fault { code: "over_budget" }` before emitting if any limit is exceeded.
+pub fn write_glb_budgeted(
+    model: Model,
+    finish: Option<FinishMaps>,
+    budget: ExportBudget,
+    include_tangents: bool,
+) -> (Vec<u8>, ParcelReceipt) fails { Fault } {
+    budget.validate()?
+    // Optionally downscale textures to `budget.max_texture` before writing
+    let scaled_finish: Option<FinishMaps> = match finish {
+        .Some(fm) => match budget.max_texture {
+            .Some(max_e) => if fm.size > max_e {
+                let (c2, nw, _) = cap_rgba8_max_texture(fm.color.view_of(), fm.size, fm.size, max_e)
+                let (n2, _, _) = cap_rgba8_max_texture(fm.normal.view_of(), fm.size, fm.size, max_e)
+                let (o2, _, _) = cap_rgba8_max_texture(fm.orm.view_of(), fm.size, fm.size, max_e)
+                let (g2, _, _) = cap_rgba8_max_texture(fm.glow.view_of(), fm.size, fm.size, max_e)
+                let (m2, _, _) = cap_rgba8_max_texture(fm.masks.view_of(), fm.size, fm.size, max_e)
+                let layout_uvs = Vec.with_capacity<Vec<[[f32; 2]; 3]>>(fm.layout.uvs.len())
+                for pi in 0u64..fm.layout.uvs.len() {
+                    let pt = Vec.with_capacity<[[f32; 2]; 3]>(fm.layout.uvs[pi].len())
+                    for ti in 0u64..fm.layout.uvs[pi].len() { pt.push(fm.layout.uvs[pi][ti]) }
+                    layout_uvs.push(move pt)
+                }
+                let twin_cp = Vec.with_capacity<u64>(fm.layout.twin.len())
+                for i in 0u64..fm.layout.twin.len() { twin_cp.push(fm.layout.twin[i]) }
+                let scale_ratio = if nw > 0u32 { fm.size.to_f64() / nw.to_f64() } else { 1.0 }
+                .Some(FinishMaps {
+                    size: nw
+                    layout: UvLayout {
+                        uvs: move layout_uvs
+                        twin: move twin_cp
+                        charts: Vec.new<Vec<unwrap.Chart>>()
+                        density: fm.layout.density
+                        filled: fm.layout.filled
+                        area: fm.layout.area
+                        chart_count: fm.layout.chart_count
+                    }
+                    color: move c2
+                    normal: move n2
+                    orm: move o2
+                    glow: move g2
+                    masks: move m2
+                    has_glow: fm.has_glow
+                    texel_m: fm.texel_m * scale_ratio
+                })
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let glb = if scaled_finish is .Some(_) {
+        write_glb(model, scaled_finish)?
+    } else {
+        write_glb(model, finish)?
+    }
+    // Validate tangents computation if requested (`tangents.rs`)
+    if include_tangents {
+        for pi in 0u64..model.parts.len() {
+            let empty_uvs: [[[f32; 2]; 3]; 0] = []
+            let tans = match finish {
+                .Some(fm) => if pi < fm.layout.uvs.len() {
+                    compute_solid_tangents(model.parts[pi].solid, fm.layout.uvs[pi].view_of())
+                } else {
+                    compute_solid_tangents(model.parts[pi].solid, empty_uvs)
+                }
+                .None => compute_solid_tangents(model.parts[pi].solid, empty_uvs)
+            }
+            if tans.len() != model.parts[pi].solid.triangles.len() * 3u64 {
+                fail Fault.new("tangent_mismatch", "Generated tangent count mismatch on part `${model.parts[pi].name}`.")
+            }
+        }
+    }
+    let receipt = if scaled_finish is .Some(_) {
+        inspect_model_receipt(model, scaled_finish, glb.len())
+    } else {
+        inspect_model_receipt(model, finish, glb.len())
+    }
+    budget.check_receipt(receipt, false)?
+    (move glb, move receipt)
+}

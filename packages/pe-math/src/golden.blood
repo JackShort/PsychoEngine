@@ -1,0 +1,430 @@
+/// Exact Phase 0 Rust golden IEEE-754 micro-math vectors from `baseline.json`.
+/// Verifies bit-for-bit `f64.to_bits()` parity for all 21 kernel vectors (`dot3`, `cross3`,
+/// `quat_mul_vec3`, `mat3_mul_vec3`, `apply_axis_impulse_4`) plus `glam_libm_auxiliary`
+/// (`DQuat.normalize`, `DQuat.from_axis_angle`) and the aggregate 752-byte BLAKE3 digest.
+namespace pe_math
+
+pub const GOLDEN_MICRO_MATH_BLAKE3_HEX: str = "c75b29f38e4090c020c0b0a3a5bb7c102c9574b37fe1634621d75f51ed9f4800"
+
+@derive(Copy, Eq, Show)
+pub struct GoldenMathReport {
+    pub vectors_checked: u32
+    pub vectors_matched: u32
+    pub aux_checked: u32
+    pub aux_matched: u32
+    pub blake3_bytes: [u8; 32]
+    pub blake3_matches: bool
+}
+
+@inline
+priv fn f(bits: u64) -> f64 {
+    std.f64.from_bits(bits)
+}
+
+@inline
+priv fn b(x: f64) -> u64 {
+    std.f64.to_bits(x)
+}
+
+priv fn push_f64_bits(mut buf: std.bytes.Bytes, x: f64) -> u64 {
+    let bits: u64 = b(x)
+    buf.push_u64_le(bits)
+    bits
+}
+
+priv fn check_dot3_case(
+    mut buf: std.bytes.Bytes,
+    a: [u64; 3],
+    bv: [u64; 3],
+    expected: u64,
+    mut checked: u32,
+    mut matched: u32,
+) {
+    let out: f64 = dot3(f(a[0u64]), f(a[1u64]), f(a[2u64]), f(bv[0u64]), f(bv[1u64]), f(bv[2u64]))
+    let got: u64 = push_f64_bits(mut buf, out)
+    checked += 1u32
+    if got == expected { matched += 1u32 }
+}
+
+priv fn check_cross3_case(
+    mut buf: std.bytes.Bytes,
+    a: [u64; 3],
+    bv: [u64; 3],
+    expected: [u64; 3],
+    mut checked: u32,
+    mut matched: u32,
+) {
+    let (ox, oy, oz) = cross3(f(a[0u64]), f(a[1u64]), f(a[2u64]), f(bv[0u64]), f(bv[1u64]), f(bv[2u64]))
+    let g0 = push_f64_bits(mut buf, ox)
+    let g1 = push_f64_bits(mut buf, oy)
+    let g2 = push_f64_bits(mut buf, oz)
+    checked += 1u32
+    if g0 == expected[0u64] && g1 == expected[1u64] && g2 == expected[2u64] { matched += 1u32 }
+}
+
+priv fn check_quat_case(
+    mut buf: std.bytes.Bytes,
+    q: [u64; 4],
+    v: [u64; 3],
+    expected: [u64; 3],
+    mut checked: u32,
+    mut matched: u32,
+) {
+    let (ox, oy, oz) = quat_mul_vec3(
+        f(q[0u64]), f(q[1u64]), f(q[2u64]), f(q[3u64]),
+        f(v[0u64]), f(v[1u64]), f(v[2u64]),
+    )
+    let g0 = push_f64_bits(mut buf, ox)
+    let g1 = push_f64_bits(mut buf, oy)
+    let g2 = push_f64_bits(mut buf, oz)
+    checked += 1u32
+    if g0 == expected[0u64] && g1 == expected[1u64] && g2 == expected[2u64] { matched += 1u32 }
+}
+
+priv fn check_mat3_case(
+    mut buf: std.bytes.Bytes,
+    cx: [u64; 3],
+    cy: [u64; 3],
+    cz: [u64; 3],
+    v: [u64; 3],
+    expected: [u64; 3],
+    mut checked: u32,
+    mut matched: u32,
+) {
+    let m = DMat3.from_cols_bits(cx, cy, cz)
+    let (ox, oy, oz) = mat3_mul_vec3(m, f(v[0u64]), f(v[1u64]), f(v[2u64]))
+    let g0 = push_f64_bits(mut buf, ox)
+    let g1 = push_f64_bits(mut buf, oy)
+    let g2 = push_f64_bits(mut buf, oz)
+    checked += 1u32
+    if g0 == expected[0u64] && g1 == expected[1u64] && g2 == expected[2u64] { matched += 1u32 }
+}
+
+priv fn arr4_from_bits(bits: [u64; 4]) -> [f64; 4] {
+    [f(bits[0u64]), f(bits[1u64]), f(bits[2u64]), f(bits[3u64])]
+}
+
+priv fn check_lane4(mut buf: std.bytes.Bytes, vals: [f64; 4], expected: [u64; 4]) -> bool {
+    let ok: bool = true
+    for k in 0u64..4u64 {
+        let got: u64 = push_f64_bits(mut buf, vals[k])
+        if got != expected[k] { ok = false }
+    }
+    ok
+}
+
+priv fn check_impulse_case(
+    mut buf: std.bytes.Bytes,
+    vx_in: [u64; 4], vy_in: [u64; 4], vz_in: [u64; 4],
+    wx_in: [u64; 4], wy_in: [u64; 4], wz_in: [u64; 4],
+    woken_in: [bool; 4],
+    mass_inv_in: [u64; 4], dynamic_in: [bool; 4],
+    nx_in: [u64; 4], ny_in: [u64; 4], nz_in: [u64; 4],
+    ix_in: [u64; 4], iy_in: [u64; 4], iz_in: [u64; 4],
+    j_in: [u64; 4], sign_in: u64,
+    vx_exp: [u64; 4], vy_exp: [u64; 4], vz_exp: [u64; 4],
+    wx_exp: [u64; 4], wy_exp: [u64; 4], wz_exp: [u64; 4],
+    woken_exp: [bool; 4],
+    mut checked: u32,
+    mut matched: u32,
+) {
+    let vx = arr4_from_bits(vx_in)
+    let vy = arr4_from_bits(vy_in)
+    let vz = arr4_from_bits(vz_in)
+    let wx = arr4_from_bits(wx_in)
+    let wy = arr4_from_bits(wy_in)
+    let wz = arr4_from_bits(wz_in)
+    let woken = woken_in
+    apply_axis_impulse_4(
+        mut vx, mut vy, mut vz,
+        mut wx, mut wy, mut wz,
+        mut woken,
+        arr4_from_bits(mass_inv_in), dynamic_in,
+        arr4_from_bits(nx_in), arr4_from_bits(ny_in), arr4_from_bits(nz_in),
+        arr4_from_bits(ix_in), arr4_from_bits(iy_in), arr4_from_bits(iz_in),
+        arr4_from_bits(j_in), f(sign_in),
+    )
+    let ok: bool = true
+    if !check_lane4(mut buf, vx, vx_exp) { ok = false }
+    if !check_lane4(mut buf, vy, vy_exp) { ok = false }
+    if !check_lane4(mut buf, vz, vz_exp) { ok = false }
+    if !check_lane4(mut buf, wx, wx_exp) { ok = false }
+    if !check_lane4(mut buf, wy, wy_exp) { ok = false }
+    if !check_lane4(mut buf, wz, wz_exp) { ok = false }
+    for k in 0u64..4u64 {
+        buf.push_byte(if woken[k] { 1u8 } else { 0u8 })
+        if woken[k] != woken_exp[k] { ok = false }
+    }
+    checked += 1u32
+    if ok { matched += 1u32 }
+}
+
+/// Executes ALL 21 Phase 0 micro-math vectors + 2 `glam_libm_auxiliary` vectors and checks
+/// every single bit and the canonical 752-byte BLAKE3 aggregate digest.
+pub fn verify_golden_micro_math() -> GoldenMathReport {
+    let buf = std.bytes.Bytes.with_capacity(752u64)
+    let checked: u32 = 0u32
+    let matched: u32 = 0u32
+
+    // --- 1. dot3 (6 vectors) ---
+    // general_decimal
+    check_dot3_case(
+        mut buf,
+        [0x3fd3333333333333u64, 0xbfe6666666666666u64, 0x3ff199999999999au64],
+        [0x4002666666666666u64, 0x3feccccccccccccdu64, 0xbffb333333333333u64],
+        0xbffcf5c28f5c28f6u64, mut checked, mut matched,
+    )
+    // fma_cancellation_trap
+    check_dot3_case(
+        mut buf,
+        [0x3ff0000002000000u64, 0x3ff0000000000000u64, 0x0000000000000000u64],
+        [0x3feffffffc000000u64, 0xbff0000000000000u64, 0x0000000000000000u64],
+        0x0000000000000000u64, mut checked, mut matched,
+    )
+    // left_assoc_order_trap
+    check_dot3_case(
+        mut buf,
+        [0x4341c37937e08000u64, 0x3ff0000000000000u64, 0xc341c37937e08000u64],
+        [0x3ff0000000000000u64, 0x3ff0000000000000u64, 0x3ff0000000000000u64],
+        0x0000000000000000u64, mut checked, mut matched,
+    )
+    // subnormal_and_neg_zero
+    check_dot3_case(
+        mut buf,
+        [0x8000000000000000u64, 0x0000000000000001u64, 0x1ff573d68f903ea2u64],
+        [0x3ff0000000000000u64, 0x3ff0000000000000u64, 0x1ff573d68f903ea2u64],
+        0x000730d67819e8d3u64, mut checked, mut matched,
+    )
+    // fma_triple_products
+    check_dot3_case(
+        mut buf,
+        [0x3ff0000004000000u64, 0xbff5555555555555u64, 0x3fc2492492492492u64],
+        [0x3feffffffc000000u64, 0x3fe8e38e38e38e39u64, 0xc00921fb54442d18u64],
+        0xbfdf17efcb6fc72cu64, mut checked, mut matched,
+    )
+    // orthogonal_unit_near
+    check_dot3_case(
+        mut buf,
+        [0x3fe3333333333333u64, 0x3fe999999999999au64, 0x0000000000000000u64],
+        [0xbfe999999999999au64, 0x3fe3333333333333u64, 0x0000000000000000u64],
+        0x0000000000000000u64, mut checked, mut matched,
+    )
+
+    // --- 2. cross3 (5 vectors) ---
+    // general_decimal
+    check_cross3_case(
+        mut buf,
+        [0x3fd3333333333333u64, 0xbfe6666666666666u64, 0x3ff199999999999au64],
+        [0x4002666666666666u64, 0x3feccccccccccccdu64, 0xbffb333333333333u64],
+        [0x3fc9999999999994u64, 0x400851eb851eb852u64, 0x3ffe147ae147ae14u64],
+        mut checked, mut matched,
+    )
+    // fma_diff_of_products
+    check_cross3_case(
+        mut buf,
+        [0x3ff0000002000000u64, 0x3ff0000002000000u64, 0x3ff0000000000000u64],
+        [0x3ff0000000000000u64, 0x3feffffffc000000u64, 0x3feffffffc000000u64],
+        [0x3e40000000000000u64, 0x0000000000000000u64, 0xbe40000000000000u64],
+        mut checked, mut matched,
+    )
+    // near_parallel
+    check_cross3_case(
+        mut buf,
+        [0x3ff0000000000000u64, 0x3ff0000000001198u64, 0x3fefffffffffdcd1u64],
+        [0x3ff000000000232fu64, 0x3ff00000000034c7u64, 0x3ff0000000001198u64],
+        [0x3cb0000000000000u64, 0xbcb0000000000000u64, 0x0000000000000000u64],
+        mut checked, mut matched,
+    )
+    // signed_zero
+    check_cross3_case(
+        mut buf,
+        [0x8000000000000000u64, 0x0000000000000000u64, 0x8000000000000000u64],
+        [0x0000000000000000u64, 0x8000000000000000u64, 0x0000000000000000u64],
+        [0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64],
+        mut checked, mut matched,
+    )
+    // lever_arm_typical
+    check_cross3_case(
+        mut buf,
+        [0x3fcfffffffffffffu64, 0xbfe06a7ef9db22d1u64, 0x3fc5e353f7ced917u64],
+        [0x0000000000000000u64, 0x3ff0000000000000u64, 0x0000000000000000u64],
+        [0xbfc5e353f7ced917u64, 0x0000000000000000u64, 0x3fcfffffffffffffu64],
+        mut checked, mut matched,
+    )
+
+    // --- 3. quat_mul_vec3 (5 vectors) ---
+    // identity
+    check_quat_case(
+        mut buf,
+        [0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x3ff0000000000000u64],
+        [0x3fd3333333333333u64, 0xbfe6666666666666u64, 0x3ff199999999999au64],
+        [0x3fd3333333333333u64, 0xbfe6666666666666u64, 0x3ff199999999999au64],
+        mut checked, mut matched,
+    )
+    // rot90_x
+    check_quat_case(
+        mut buf,
+        [0x3fe6a09e667f3bccu64, 0x0000000000000000u64, 0x0000000000000000u64, 0x3fe6a09e667f3bcdu64],
+        [0x3fd0000000000000u64, 0xbfe0000000000000u64, 0x3fe8000000000000u64],
+        [0x3fd0000000000000u64, 0xbfe8000000000001u64, 0xbfdffffffffffffdu64],
+        mut checked, mut matched,
+    )
+    // oblique_1p2345rad
+    check_quat_case(
+        mut buf,
+        [0x3fc2da3e3211c3fbu64, 0xbfd5fe9de514b9fau64, 0x3fdc475d4b1aa5f9u64, 0x3fea18321921abffu64],
+        [0x3ff3c0ca4283de1bu64, 0xc023c0ca4588f633u64, 0x3fdb26c9adde7516u64],
+        [0x4020ca7848f08cd8u64, 0xc0143af7af42aedau64, 0x3ffc90d5f93512c4u64],
+        mut checked, mut matched,
+    )
+    // small_angle_1e_7
+    check_quat_case(
+        mut buf,
+        [0xbe3592be7a45b303u64, 0x3e4592be7a45b303u64, 0x3e6a2853c10e1c40u64, 0x3feffffffffffff5u64],
+        [0x4059000000000000u64, 0xbf50624dd2f1a9fcu64, 0x400921fb54442d18u64],
+        [0x405900000043e0dcu64, 0xbf50394cecf95aacu64, 0x400921fa469a380du64],
+        mut checked, mut matched,
+    )
+    // lying_ragdoll_pose
+    check_quat_case(
+        mut buf,
+        [0xbfe6a09e667f3bcdu64, 0x0000000000000000u64, 0x0000000000000000u64, 0x3fe6a09e667f3bcdu64],
+        [0x3fc70a3d70a3d70au64, 0x3ff75c28f5c28f5cu64, 0xbfb70a3d70a3d70au64],
+        [0x3fc70a3d70a3d70au64, 0xbfb70a3d70a3d70au64, 0xbff75c28f5c28f5du64],
+        mut checked, mut matched,
+    )
+
+    // --- 4. mat3_mul_vec3 (3 vectors) ---
+    // rot_oblique
+    check_mat3_case(
+        mut buf,
+        [0x3fd7e4646b3926acu64, 0x3fe3d20f0fa53315u64, 0x3fe619c216be1310u64],
+        [0xbfea4cac21c5523fu64, 0x3fe21dd3fdbb2aedu64, 0xbfb0410decf36eeau64],
+        [0xbfdb8a8291298cd5u64, 0xbfe167b578c1efa4u64, 0x3fe70d889dd3a432u64],
+        [0x3fd3333333333333u64, 0xbfe6666666666666u64, 0x3ff199999999999au64],
+        [0x3fcb62322c55c7a6u64, 0xbfe9e18ab1c06321u64, 0x3ff0b48da961f6d2u64],
+        mut checked, mut matched,
+    )
+    // symmetric_inv_inertia
+    check_mat3_case(
+        mut buf,
+        [0x3ff3c083126e978du64, 0xbfb4c985f06f6944u64, 0x3fd4793dd97f62b7u64],
+        [0xbfb4c985f06f6944u64, 0x4005bf0a8b145769u64, 0xbfdc3afb7e90ff97u64],
+        [0x3fd4793dd97f62b7u64, 0xbfdc3afb7e90ff97u64, 0x3fed5a858793dd98u64],
+        [0x4010cccccccccccdu64, 0xbffb333333333333u64, 0x3fec28f5c28f5c29u64],
+        [0x40166af5771001d6u64, 0xc01566b1a9ead106u64, 0x4007349491f2dc2cu64],
+        mut checked, mut matched,
+    )
+    // fma_and_order_trap
+    check_mat3_case(
+        mut buf,
+        [0x3ff0000002000000u64, 0x3fd3333333333333u64, 0xc341c37937e08000u64],
+        [0x3ff0000000000000u64, 0xbfe6666666666666u64, 0x3ff0000000000000u64],
+        [0x3fb999999999999au64, 0x3ff199999999999au64, 0x4341c37937e08000u64],
+        [0x3feffffffc000000u64, 0xbff0000000000000u64, 0x3ff0000000000000u64],
+        [0x3fb999999999999au64, 0x4000cccccc800000u64, 0x4191c37930000000u64],
+        mut checked, mut matched,
+    )
+
+    // --- 5. apply_axis_impulse_4 (2 vectors) ---
+    // mixed_active_static_threshold_neg_zero
+    check_impulse_case(
+        mut buf,
+        [0x3fd3333333333333u64, 0x8000000000000000u64, 0x8000000000000000u64, 0x3ff8000000000000u64],
+        [0xc000cccccccccccdu64, 0x8000000000000000u64, 0x8000000000000000u64, 0xbfd0000000000000u64],
+        [0x3fe6666666666666u64, 0x8000000000000000u64, 0x8000000000000000u64, 0x3fc0000000000000u64],
+        [0x3fb999999999999au64, 0x8000000000000000u64, 0x8000000000000000u64, 0xbfd999999999999au64],
+        [0xbfc999999999999au64, 0x8000000000000000u64, 0x8000000000000000u64, 0x3fe999999999999au64],
+        [0x3fd3333333333333u64, 0x8000000000000000u64, 0x8000000000000000u64, 0xbff3333333333333u64],
+        [false, false, false, false],
+        [0x3fe0000000000000u64, 0x0000000000000000u64, 0x3ff0000000000000u64, 0x3fd5555555555555u64],
+        [true, false, true, true],
+        [0x0000000000000000u64, 0x0000000000000000u64, 0x3fe3333333333333u64, 0x3fd11acee560242au64],
+        [0x3ff0000000000000u64, 0x3ff0000000000000u64, 0x3fe999999999999au64, 0x3fe11acee560242au64],
+        [0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x3fe9a8365810363fu64],
+        [0x3fc3333333333333u64, 0x3fc999999999999au64, 0xbfd3333333333333u64, 0x3fdc28f5c28f5c29u64],
+        [0xbfd0000000000000u64, 0x3fb999999999999au64, 0x3fd999999999999au64, 0xbfe199999999999au64],
+        [0x3fd6666666666666u64, 0xbfd3333333333333u64, 0xbfe0000000000000u64, 0x3fe51eb851eb851fu64],
+        [0x3ff3c0ca4283de1bu64, 0x4014000000000000u64, 0x3d06849b86a12b9au64, 0x3d06849b86a12b9bu64],
+        0x3ff0000000000000u64,
+        [0x3fd3333333333333u64, 0x8000000000000000u64, 0x8000000000000000u64, 0x3ff8000000000004u64],
+        [0xbff7b9347857aa8cu64, 0x8000000000000000u64, 0x8000000000000000u64, 0xbfcfffffffffffc0u64],
+        [0x3fe6666666666666u64, 0x8000000000000000u64, 0x8000000000000000u64, 0x3fc0000000000060u64],
+        [0x3fd240795b1bebaau64, 0x8000000000000000u64, 0x8000000000000000u64, 0xbfd999999999994bu64],
+        [0xbfe046cb87a85574u64, 0x8000000000000000u64, 0x8000000000000000u64, 0x3fe9999999999968u64],
+        [0x3fe76d5a61c2b512u64, 0x8000000000000000u64, 0x8000000000000000u64, 0xbff3333333333315u64],
+        [true, false, false, true],
+        mut checked, mut matched,
+    )
+    // negative_sign_fma_sensitive
+    check_impulse_case(
+        mut buf,
+        [0xbff0000000000000u64, 0x3fe8e38e38e38e39u64, 0xbfd3333333333333u64, 0x4028b0fcd324d5a2u64],
+        [0x3ff0000000000000u64, 0xbfc2492492492492u64, 0x3feccccccccccccdu64, 0xbf202e7ef70994ddu64],
+        [0xbff0000000000000u64, 0x400921fb54442d18u64, 0xc00599999999999au64, 0x4058b0fcd6eb33c0u64],
+        [0xbff0000000000000u64, 0x3fbc6a7ef9db22d1u64, 0xbfcc6a7ef9db22d1u64, 0x3fd54fdf3b645a1du64],
+        [0x3ff0000000000000u64, 0xbfdc6a7ef9db22d1u64, 0x3fe1c28f5c28f5c3u64, 0xbfe54fdf3b645a1du64],
+        [0xbff0000000000000u64, 0x3fe8dd2f1a9fbe77u64, 0xbfec6a7ef9db22d1u64, 0x3feff7ced916872bu64],
+        [false, true, false, true],
+        [0x3ff0000000000000u64, 0x3fdb6db6db6db6dbu64, 0x3fe8000000000000u64, 0x4002666666666666u64],
+        [true, true, true, true],
+        [0x3ff0000002000000u64, 0xbfd7c4dd663ebb88u64, 0x3fe279a74590331du64, 0xbfe999999999999au64],
+        [0xbff0000002000000u64, 0x3fe1d3a60caf0ca6u64, 0x3fe279a74590331du64, 0x3fe3333333333333u64],
+        [0x3ff0000002000000u64, 0x3fe7c4dd663ebb88u64, 0x3fe279a74590331du64, 0x0000000000000000u64],
+        [0x3ff0000002000000u64, 0xbfbf972474538ef3u64, 0x3fe22b6ae7d566cfu64, 0xbfecd6a161e4f766u64],
+        [0xbff0000002000000u64, 0x3fce04189374bc6au64, 0xbfe5b98c7e28240bu64, 0x3fc15e9e1b089a02u64],
+        [0x3ff0000002000000u64, 0xbfd61e4f765fd8aeu64, 0x3fe9404ea4a8c155u64, 0xbfcf972474538ef3u64],
+        [0xbfeffffffc000000u64, 0x4005bf0a8b145769u64, 0xbee4f8b588e368f1u64, 0xbd06849b86a12b9bu64],
+        0xbff0000000000000u64,
+        [0x0000000000000000u64, 0x3ff35df6099ddd98u64, 0xbfd3332109c2f2bfu64, 0x4028b0fcd324d598u64],
+        [0x0000000000000000u64, 0xbfe956d5ec168c96u64, 0x3fecccd5e184ed07u64, 0xbf202e7ef701d013u64],
+        [0x0000000000000000u64, 0x400235cc6718169du64, 0xc0059997546b918cu64, 0x4058b0fcd6eb33c0u64],
+        [0x0000000000000000u64, 0x3fdc926834ebf0b5u64, 0xbfcc6a4f58719fefu64, 0x3fd54fdf3b64597bu64],
+        [0x0000000000000000u64, 0xbff14d90fa0f6d9au64, 0x3fe1c2811f57e7a7u64, 0xbfe54fdf3b645a11u64],
+        [0x0000000000000000u64, 0x3ffb7687e6e3df08u64, 0xbfec6a6e6d685aaau64, 0x3feff7ced9168715u64],
+        [true, true, true, true],
+        mut checked, mut matched,
+    )
+
+    // --- 6. glam_libm_auxiliary (2 vectors) ---
+    let aux_checked: u32 = 0u32
+    let aux_matched: u32 = 0u32
+
+    // dquat_normalize
+    let qn = DQuat.from_bits([0x3fd3333333333333u64, 0xbfe6666666666666u64, 0x3feccccccccccccdu64, 0x3ff199999999999au64]).normalize()
+    let qn_bits = qn.to_bits()
+    aux_checked += 1u32
+    if qn_bits[0u64] == 0x3fc7d08e2678b562u64
+        && qn_bits[1u64] == 0xbfdbc8a5d78cd39du64
+        && qn_bits[2u64] == 0x3fe1dc6a9cda880au64
+        && qn_bits[3u64] == 0x3fe5d4824deea645u64
+    {
+        aux_matched += 1u32
+    }
+
+    // dquat_from_axis_angle
+    let axis = DVec3.from_bits([0x3fd04904aa890cf4u64, 0xbfe2ffdac6f539c7u64, 0x3fe86d86ffcd936eu64])
+    let qa = DQuat.from_axis_angle(axis, f(0x3ff3c0ca428c59fbu64))
+    let qa_bits = qa.to_bits()
+    aux_checked += 1u32
+    if qa_bits[0u64] == 0x3fc2da3e3211c3fbu64
+        && qa_bits[1u64] == 0xbfd5fe9de514b9fau64
+        && qa_bits[2u64] == 0x3fdc475d4b1aa5f9u64
+        && qa_bits[3u64] == 0x3fea18321921abffu64
+    {
+        aux_matched += 1u32
+    }
+
+    let blake3_bytes: [u8; 32] = std.hash.blake3(buf.view_of())
+    let hex: str = std.enc.hex_32(blake3_bytes)
+    let blake3_matches: bool = hex == GOLDEN_MICRO_MATH_BLAKE3_HEX && buf.len() == 752u64
+
+    GoldenMathReport {
+        vectors_checked: checked
+        vectors_matched: matched
+        aux_checked
+        aux_matched
+        blake3_bytes
+        blake3_matches
+    }
+}

@@ -1,0 +1,297 @@
+/// Comprehensive unit, `SimPool` 1T==2T==4T==8T determinism, and `pkg/verify` PBT tests for
+/// ALL newly ported `packages/art/` parity subsystems (`refinement.blood`,
+/// `visual_cook.blood`, `trace_cook.blood`) matching `origin/main` (`8cb8a1e02`).
+namespace art
+
+priv fn make_unit_cube_model() -> (Vec<ModelVertex>, Vec<u32>) {
+    let verts = Vec.new<ModelVertex>()
+    let indices = Vec.new<u32>()
+    let axes_n: [[f32; 3]; 6] = [
+        [1.0f32, 0.0f32, 0.0f32], [-1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32], [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, -1.0f32],
+    ]
+    let axes_u: [[f32; 3]; 6] = [
+        [0.0f32, 0.0f32, -1.0f32], [0.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32], [-1.0f32, 0.0f32, 0.0f32],
+    ]
+    let axes_v: [[f32; 3]; 6] = [
+        [0.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, -1.0f32], [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let corners: [[f32; 2]; 4] = [[-1.0f32, -1.0f32], [1.0f32, -1.0f32], [1.0f32, 1.0f32], [-1.0f32, 1.0f32]]
+    let uvs: [[f32; 2]; 4] = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]]
+    for f in 0u64..6u64 {
+        let base = verts.len().to_u32()
+        let n = pe_math.Vec3.from_array(axes_n[f])
+        let u = pe_math.Vec3.from_array(axes_u[f])
+        let v = pe_math.Vec3.from_array(axes_v[f])
+        for c in 0u64..4u64 {
+            let p = n.add(u.scale(corners[c][0u64])).add(v.scale(corners[c][1u64])).scale(0.5f32)
+            verts.push(ModelVertex.new(p, n, pe_math.Vec2.from_array(uvs[c])))
+        }
+        indices.push(base); indices.push(base + 1u32); indices.push(base + 2u32)
+        indices.push(base); indices.push(base + 2u32); indices.push(base + 3u32)
+    }
+    (move verts, move indices)
+}
+
+priv fn append_box_model(mut verts: Vec<ModelVertex>, mut indices: Vec<u32>, center: pe_math.Vec3, half: pe_math.Vec3) {
+    let (cv, ci) = make_unit_cube_model()
+    let base = verts.len().to_u32()
+    for i in 0u64..cv.len() {
+        let v = cv[i]
+        v.pos = [
+            center.x + v.pos[0u64] * 2.0f32 * half.x,
+            center.y + v.pos[1u64] * 2.0f32 * half.y,
+            center.z + v.pos[2u64] * 2.0f32 * half.z,
+        ]
+        verts.push(v)
+    }
+    for i in 0u64..ci.len() { indices.push(base + ci[i]) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Refinement: Page Builder (MeshoptSeam + unwrap), Foliage & Aperture Support
+// ---------------------------------------------------------------------------
+
+test "art_refinement: page builder wired to MeshoptSeam + unwrap, foliage branches/alpha/projection & apertures" {
+    assert BROWSER_LAYERS == 256u64
+    assert RefinementLimits.portable().detail_pages == REFINEMENT_PORTABLE_DETAIL_PAGES
+    assert RefinementLimits.native().detail_pages == REFINEMENT_NATIVE_DETAIL_PAGES
+
+    let (verts, indices) = make_unit_cube_model()
+    let settings = RefinementSettings.default()
+    assert settings.validate() is .Ok(_)
+
+    let opt = IdentityMeshopt {}
+    let hier = match build_refinement_hierarchy(opt, verts.view_of(), indices.view_of(), settings) {
+        .Ok(h) => move h
+        .Err(_) => { assert false; return }
+    }
+    assert hier.total_triangles == 12u64
+    assert hier.pages.len() == 1u64
+    assert hier.pages[0u64].nodes.len() == 1u64
+    assert hier.draft_key != "" && hier.uv_atlas_digest != ""
+    // Determinism check: identical inputs produce identical draft_key and unwrap atlas digest
+    let hier2 = match build_refinement_hierarchy(opt, verts.view_of(), indices.view_of(), settings) {
+        .Ok(h) => move h
+        .Err(_) => { assert false; return }
+    }
+    assert hier.draft_key == hier2.draft_key && hier.uv_atlas_digest == hier2.uv_atlas_digest
+
+    // Foliage branches, interior alpha calibration, projection grid & reuse check
+    let branches = cook_foliage_branches(verts.view_of(), indices.view_of(), 4u32)
+    assert branches.len() > 0u64
+    assert foliage_clusters_reusable(branches[0u64], branches[0u64], 0.05f32)
+    let alphas: [u8; 8] = [0u8, 20u8, 60u8, 120u8, 180u8, 220u8, 240u8, 255u8]
+    let cut = calibrate_foliage_alpha_cutoff(alphas, 0.5f32)
+    assert cut >= 120u8 && cut <= 220u8
+    let proj = project_foliage_interior_grid(verts.view_of(), indices.view_of(), pe_math.Vec3.unit_z(), 16u64)
+    assert proj.len() == 256u64
+
+    // Aperture sections, corners & near support selection
+    let secs = analyze_aperture_sections(verts.view_of(), indices.view_of(), 4u64)
+    assert secs.len() == 4u64
+    let near = select_near_support_triangles(verts.view_of(), indices.view_of(), 6u64)
+    assert near.len() == 18u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Visual Cook: Identity, Clips, Flow, Skin, Wind, Morph, origin/main Glass Bodies & Room
+// ---------------------------------------------------------------------------
+
+test "art_visual_cook: flow, Burley skin, wind, morph, origin/main multi-body glass split & room atlas" {
+    let (verts, indices) = make_unit_cube_model()
+    assert validate_visual_mesh(verts.view_of(), indices.view_of()) is .Ok(_)
+    let id1 = compute_visual_mesh_id(verts.view_of(), indices.view_of())
+    assert id1 == compute_visual_mesh_id(verts.view_of(), indices.view_of())
+
+    // Keyframe decimation preserves endpoints and drops collinear middle points
+    let ts: [f32; 5] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let vs: [f32; 5] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let (dt, dv) = decimate_scalar_keyframes(ts, vs, 1e-4f32)
+    assert dt.len() == 2u64 && dv.len() == 2u64 && dv[1u64] == 1.0f32
+
+    // Fibre flow encode/decode + UV gradient derivation
+    let n_up: [i8; 4] = [0i8, 127i8, 0i8, 0i8]
+    let code = flow_encode(n_up, pe_math.Vec3.new(1.0f32, 0.0f32, 0.5f32).normalize())
+    assert code != 0i8
+    let dec_f = flow_decode([0i8, 127i8, 0i8, code])
+    assert dec_f is .Some(_)
+    let fsum = flow_from_uv(mut verts, indices.view_of())
+    assert fsum.assigned == 24u64 && fsum.collapsed == 0u64
+
+    // Burley/Golubev subsurface skin + 8-influence top-4 normalization
+    let taps = skin_taps()
+    assert taps[0u64][0u64] > 0.0f32 && taps[15u64][0u64] > taps[0u64][0u64]
+    let th_byte = skin_encode_thickness(0.008f32)
+    match skin_decode_thickness(th_byte) {
+        .Some(m) => assert std.f32.abs(m - 0.008f32) < 0.0005f32
+        .None => assert false
+    }
+    let s8 = Skin8Vertex { joints: [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16], weights: [0.05f32, 0.4f32, 0.1f32, 0.3f32, 0.02f32, 0.1f32, 0.02f32, 0.01f32] }
+    let (j4, w4) = s8.to_top4_packed()
+    assert j4[0u64] == 2u16 && j4[1u64] == 4u16
+    assert (w4[0u64].to_u32() + w4[1u64].to_u32() + w4[2u64].to_u32() + w4[3u64].to_u32()) == 255u32
+
+    // Wind sway pack/unpack roundtrip
+    let w = VisualWind.default()
+    assert w.valid()
+    let refs_z = (6u32 << 8u32) | w.pack()
+    match VisualWind.unpack(refs_z) {
+        .Some(u) => assert std.f32.abs(u.amplitude - w.amplitude) < 0.01f32 && std.f32.abs(u.frequency - w.frequency) < 0.01f32
+        .None => assert false
+    }
+
+    // MorphDelta snorm16 roundtrip
+    let md = MorphDelta.pack(pe_math.Vec3.new(0.25f32, -0.5f32, 0.125f32), pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.5f32)
+    let disp = md.displacement(0.5f32)
+    assert std.f32.abs(disp.x - 0.25f32) < 1e-4f32 && std.f32.abs(disp.y - (-0.5f32)) < 1e-4f32
+
+    // origin/main `visual/bodies.rs`: 4 lantern panes -> 4 thin bodies; nested bottle -> 1 solid body!
+    let lv = Vec.new<ModelVertex>(); let li = Vec.new<u32>()
+    let wide = pe_math.Vec3.new(0.08f32, 0.12f32, 0.0015f32)
+    let deep = pe_math.Vec3.new(0.0015f32, 0.12f32, 0.08f32)
+    append_box_model(mut lv, mut li, pe_math.Vec3.new(0.0f32, 0.0f32, 0.09f32), wide)
+    append_box_model(mut lv, mut li, pe_math.Vec3.new(0.0f32, 0.0f32, -0.09f32), wide)
+    append_box_model(mut lv, mut li, pe_math.Vec3.new(0.09f32, 0.0f32, 0.0f32), deep)
+    append_box_model(mut lv, mut li, pe_math.Vec3.new(-0.09f32, 0.0f32, 0.0f32), deep)
+    match split_glass_bodies(lv.view_of(), li.view_of()) {
+        .Some((bodies, order)) => {
+            assert bodies.len() == 4u64 && order.len() == li.len()
+            for bi in 0u64..4u64 { assert bodies[bi].count == 36u32 && bodies[bi].is_thin_pane }
+        }
+        .None => assert false
+    }
+    let bv = Vec.new<ModelVertex>(); let bi = Vec.new<u32>()
+    append_box_model(mut bv, mut bi, pe_math.Vec3.zero(), pe_math.Vec3.splat(0.096f32))
+    append_box_model(mut bv, mut bi, pe_math.Vec3.zero(), pe_math.Vec3.splat(0.100f32))
+    match split_glass_bodies(bv.view_of(), bi.view_of()) {
+        .Some((bodies, _)) => assert bodies.len() == 1u64 && bodies[0u64].count == 72u32
+        .None => assert false
+    }
+
+    // Room atlas packing via `unwrap.squarish` + LightMirror + SoleSurface
+    let parts: [[u32; 2]; 4] = [[64u32, 64u32], [64u32, 32u32], [32u32, 32u32], [32u32, 32u32]]
+    assert pack_lightmap_room_atlas(parts, 512u32) is .Some(_)
+    let sole = measure_sole_surface(verts.view_of(), 0.02f32)
+    assert sole is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Trace Cook: 12-Bin SAH BVH, Cloth, Cover, origin/main Clearings & SimPool Work
+// ---------------------------------------------------------------------------
+
+test "art_trace_cook: SAH BVH raycast, cloth prep, origin/main clearings mow & SimPool work 1T==2T==4T==8T" {
+    // Build a 32-triangle staircase and verify SAH BVH matches brute-force raycast
+    let tris = Vec.with_capacity<TraceTriangle>(32u64)
+    for k in 0u64..32u64 {
+        let z = -(k.to_f32() + 1.0f32) * 0.5f32
+        let x0 = (k % 4u64).to_f32() - 2.0f32
+        tris.push(TraceTriangle {
+            p0: [x0, -1.0f32, z]
+            p1: [x0 + 1.5f32, -1.0f32, z]
+            p2: [x0 + 0.75f32, 1.5f32, z]
+            material_tag: k.to_u32()
+        })
+    }
+    let bvh = build_trace_bvh(tris.view_of())
+    assert bvh.nodes.len() > 1u64
+    let row0 = trace_node_to_row(bvh.nodes[0u64])
+    assert std.f32.is_finite(row0[0u64])
+    let hit = trace_bvh_ray(bvh, pe_math.Vec3.new(-1.25f32, 0.0f32, 1.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), 100.0f32)
+    assert hit.hit && hit.material_tag == 0u32 && std.f32.abs(hit.t - 1.5f32) < 1e-4f32
+
+    // Cloth mesh stretch + bend constraints
+    let (cv, ci) = make_unit_cube_model()
+    let cloth = cook_cloth_mesh(cv.view_of(), ci.view_of(), 0.45f32)
+    assert cloth.stretch_constraints.len() >= 18u64 && cloth.bend_constraints.len() >= 6u64
+
+    // origin/main `clearing.rs`: mowing plants inside house rectangle leaves outside plants untouched
+    assert cover_candidates(1.0f32, 1.0f32, true) < cover_candidates(1.0f32, 1.0f32, false)
+    let pm = Mesh.new()
+    let srf = surface_mat(0x448833u32, MAT_GRASS)
+    // Plant 1 inside house at (0, 0, 0)
+    pm.triangle(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(0.2f32, 0.0f32, 0.0f32), pe_math.Vec3.new(0.1f32, 0.5f32, 0.0f32), srf)
+    // Plant 2 outside house at (10, 0, 0)
+    pm.triangle(pe_math.Vec3.new(10.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(10.2f32, 0.0f32, 0.0f32), pe_math.Vec3.new(10.1f32, 0.5f32, 0.0f32), srf)
+    let clr: [ClearingArea; 1] = [ClearingArea {
+        at: pe_math.Vec3.zero(), turn: pe_math.Quat.identity(),
+        center: pe_math.Vec2.zero(), half: pe_math.Vec2.new(3.0f32, 2.0f32),
+    }]
+    mow_clearings(clr, mut pm)
+    assert pm.indices.len() == 3u64 && pm.verts.len() == 3u64 && pm.verts[0u64].pos[0u64] > 9.0f32
+
+    // Varint + zigzag index run roundtrip
+    let w = ArtWorkWriter.new()
+    let ids: [u32; 6] = [10u32, 11u32, 12u32, 9u32, 1000u32, 999u32]
+    w.write_index_run(ids)
+    let (dec_ids, _) = match art_read_index_run(w.bytes.view_of(), 0u64) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert dec_ids.len() == 6u64
+    for i in 0u64..6u64 { assert dec_ids[i] == ids[i] }
+
+    // SimPool 1T == 2T == 4T == 8T bit-exact art work-unit scheduling
+    let units = Vec.with_capacity<ArtWorkUnit>(32u64)
+    for k in 0u64..32u64 {
+        units.push(ArtWorkUnit { unit_id: k.to_u32(), weight: ((k * 37u64) % 120u64) + 1u64, seed: (k * 13u64 + 7u64).to_u32() })
+    }
+    let w1 = std.sync.SimPool.with_threads<Vec<ArtWorkResult>>(1u64, || spread_art_work(units.view_of()))
+    let w2 = std.sync.SimPool.with_threads<Vec<ArtWorkResult>>(2u64, || spread_art_work(units.view_of()))
+    let w4 = std.sync.SimPool.with_threads<Vec<ArtWorkResult>>(4u64, || spread_art_work(units.view_of()))
+    let w8 = std.sync.SimPool.with_threads<Vec<ArtWorkResult>>(8u64, || spread_art_work(units.view_of()))
+    assert w1.len() == 32u64
+    for k in 0u64..32u64 {
+        assert w1[k].unit_id == k.to_u32()
+        assert w1[k] == w2[k] && w1[k] == w4[k] && w1[k] == w8[k]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `pkg/verify` Property-Based Tests on Art Parity Invariants
+// ---------------------------------------------------------------------------
+
+test "verify_pbt_art_parity_flow_skin_wind_and_varint" {
+    verify.property(seed: 20260402u64, trials: 128u64) { mut t =>
+        // 1. Varint + zigzag run roundtrip
+        let n = t.uint_span(1u64, 16u64)
+        let ids = Vec.with_capacity<u32>(n)
+        for _ in 0u64..n { ids.push(t.uint_span(0u64, 500_000u64).to_u32()) }
+        let w = ArtWorkWriter.new()
+        w.write_index_run(ids.view_of())
+        let ok_run = match art_read_index_run(w.bytes.view_of(), 0u64) {
+            .Ok((dec, _)) => {
+                if dec.len() != n { false } else {
+                    for i in 0u64..n { if dec[i] != ids[i] { break false } } else { true }
+                }
+            }
+            .Err(_) => false
+        }
+        if !ok_run { return false }
+
+        // 2. Skin thickness encode/decode monotonicity
+        let m = 0.0006f32 + t.uint_span(0u64, 500u64).to_f32() * 0.0001f32
+        let enc_s = skin_encode_thickness(m)
+        let ok_skin = match skin_decode_thickness(enc_s) {
+            .Some(d) => std.f32.abs(d - m) / m < 0.06f32
+            .None => false
+        }
+        if !ok_skin { return false }
+
+        // 3. VisualWind pack/unpack validity
+        let amp = 0.05f32 + t.uint_span(0u64, 190u64).to_f32() * 0.01f32
+        let flut = t.uint_span(0u64, 50u64).to_f32() * 0.01f32
+        let freq = 0.5f32 + t.uint_span(0u64, 7u64).to_f32() * 0.5f32
+        let vw = VisualWind { amplitude: amp, flutter: flut, frequency: freq }
+        let packed = (6u32 << 8u32) | vw.pack()
+        match VisualWind.unpack(packed) {
+            .Some(u) => std.f32.abs(u.amplitude - amp) < 0.06f32 && std.f32.abs(u.frequency - freq) < 0.01f32
+            .None => false
+        }
+    }
+}

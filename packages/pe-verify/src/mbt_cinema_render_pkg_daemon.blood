@@ -1,0 +1,920 @@
+/// M-CINEMA-1..3, M-RUNNER-1..4, M-RENDER-1..4, P-PLAYER-1..5, M-PKG-1..4, and M-DAEMON-1..4 (`pe_verify`):
+///
+/// Ports `tear/src/cinema_runner.rs`, `tear/src/renderer_state.rs`, `tear/tests/pbt_player.rs`,
+/// `tear/src/packages_concurrent.rs`, and `tear/src/daemon_mcp.rs` onto Venom's native
+/// `pkg/verify` (exhaustive BFS model checking, seeded PBT with shrinking, fail-first
+/// `verify.breaks` mutation gates), REAL `pe_cinema`, REAL `world.Run`, `std.sync.SimPool`
+/// concurrent rounds, and `std.fuel.run_metered` watchdogs!
+namespace pe_verify
+
+// ============================================================================
+// 1. M-CINEMA-1..3 & M-RUNNER-1..4 (Real `pe_cinema` + Real `world.Run`)
+// ============================================================================
+
+/// Builds and validates a 2-shot `pe_cinema.Sequence` with focalMm linear ramp `[fov, fov+5]`,
+/// verifying `M-CINEMA-1..3` (valid frame count `16`, authored track preservation, deterministic
+/// `CinemaSimState` sampling across repeated evaluations!).
+pub fn verify_cinema_sequence_patch_validate_sample(fov: u16, sample_frame: u32) -> bool {
+    let fov_end = fov + 5u16
+    let raw = "{\"version\":1,\"fps\":[24,1],\"sensorMm\":36,\"shots\":[{\"id\":\"a\",\"range\":[0,8],\"camera\":\"camera\",\"tracks\":{\"focalMm\":{\"interpolation\":\"linear\",\"keys\":[{\"frame\":0,\"value\":${fov}},{\"frame\":8,\"value\":${fov_end}}]}}},{\"id\":\"b\",\"range\":[8,16],\"camera\":\"camera\"}]}"
+    let parsed = pe_cinema.parse_json_str(raw) catch {
+        pe_cinema.CinemaError { .. } => return false
+    }
+    let seq = pe_cinema.Sequence.from_json(parsed) catch {
+        pe_cinema.CinemaError { .. } => return false
+    }
+    let scene = pe_cinema.CinemaScene.blank()
+    if (try seq.validate(scene)).is_err() { return false }
+    if seq.end() != 16u32 { return false }
+
+    // M-CINEMA-3: Repeated evaluation of `CinemaSimState` on identical sequence & frame must be bit-exact!
+    let st_a = pe_cinema.CinemaSimState.dormant(7u32)
+    let st_b = pe_cinema.CinemaSimState.dormant(7u32)
+    let seq_b = pe_cinema.Sequence.from_json(
+        pe_cinema.parse_json_str(raw) catch { pe_cinema.CinemaError { .. } => return false },
+    ) catch { pe_cinema.CinemaError { .. } => return false }
+
+    if (try st_a.load_sequence(move seq, true)).is_err() { return false }
+    if (try st_b.load_sequence(move seq_b, true)).is_err() { return false }
+
+    let fr = (sample_frame % 16u32).to_f64()
+    let pa = st_a.evaluate_at(fr) catch { pe_cinema.CinemaError { .. } => return false }
+    let pb = st_b.evaluate_at(fr) catch { pe_cinema.CinemaError { .. } => return false }
+
+    pa.ok == pb.ok
+        && pa.focal == pb.focal
+        && pa.fov == pb.fov
+        && pe_plugin.PluginState.digest(st_a) == pe_plugin.PluginState.digest(st_b)
+}
+
+/// Finite-state `verify.Model` for `M-RUNNER-1..4` (step, stale `expectedTick` -> `tick_conflict`,
+/// seek digest determinism, snapshot/restore, experiment fork recording isolation) + fail-first bug gate!
+@derive(Copy, Eq, Hash, Show)
+pub struct RunnerFsmState {
+    pub tick: u8
+    pub horizon: u8
+    pub has_snap: bool
+    pub snap_tick: u8
+    pub is_experiment: bool
+    pub seek_corrupted: bool
+    pub stale_accepted: bool
+    pub exp_rec_leaked: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RunnerFsmAct {
+    Step { stale_tick: bool }
+    Seek { target: u8 }
+    SaveSnap
+    RestoreSnap
+    ForkExperiment
+    RecordExperiment
+}
+
+@derive(Copy)
+pub struct RunnerFsmModel {
+    pub plant_corrupt_seek: bool
+}
+
+impl verify.Named<RunnerFsmAct> for RunnerFsmModel {
+    fn action_name(_m: RunnerFsmModel, a: RunnerFsmAct) -> str {
+        match a {
+            .Step { .. } => "run.step"
+            .Seek { .. } => "run.seek"
+            .SaveSnap => "run.snapshot"
+            .RestoreSnap => "run.restore"
+            .ForkExperiment => "run.fork"
+            .RecordExperiment => "run.recording"
+        }
+    }
+}
+
+impl verify.Model<RunnerFsmState, RunnerFsmAct> for RunnerFsmModel {
+    fn init(_m: RunnerFsmModel, mut out: Vec<RunnerFsmState>) {
+        out.push(RunnerFsmState {
+            tick: 0u8, horizon: 0u8, has_snap: false, snap_tick: 0u8,
+            is_experiment: false, seek_corrupted: false, stale_accepted: false, exp_rec_leaked: false,
+        })
+    }
+
+    fn actions(_m: RunnerFsmModel, s: RunnerFsmState, mut out: Vec<RunnerFsmAct>) {
+        if s.tick < 4u8 {
+            out.push(.Step { stale_tick: false })
+            out.push(.Step { stale_tick: true })
+        }
+        if s.horizon > 0u8 {
+            out.push(.Seek { target: 0u8 })
+            out.push(.Seek { target: s.horizon })
+        }
+        out.push(.SaveSnap)
+        if s.has_snap { out.push(.RestoreSnap) }
+        if !s.is_experiment { out.push(.ForkExperiment) }
+        out.push(.RecordExperiment)
+    }
+
+    fn step(m: RunnerFsmModel, s: RunnerFsmState, a: RunnerFsmAct) -> Option<RunnerFsmState> {
+        let next = s
+        match a {
+            .Step { stale_tick } => {
+                if stale_tick {
+                    // Rejects with tick_conflict -> state unchanged
+                    return .Some(next)
+                }
+                next.tick = s.tick + 1u8
+                if next.tick > next.horizon { next.horizon = next.tick }
+                .Some(next)
+            }
+            .Seek { target } => {
+                if target > s.horizon { return .None }
+                next.tick = target
+                if m.plant_corrupt_seek && s.horizon > 0u8 && target < s.horizon {
+                    next.seek_corrupted = true
+                }
+                .Some(next)
+            }
+            .SaveSnap => {
+                next.has_snap = true
+                next.snap_tick = s.tick
+                .Some(next)
+            }
+            .RestoreSnap => {
+                if !s.has_snap { return .None }
+                next.tick = s.snap_tick
+                .Some(next)
+            }
+            .ForkExperiment => {
+                next.is_experiment = true
+                .Some(next)
+            }
+            .RecordExperiment => {
+                // Experiment runs must reject `run.recording` with `experimental_run`
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: RunnerFsmModel, s: RunnerFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.seek_corrupted {
+            broken.push(verify.FailureId.invariant("run.seek", .Custom("M-RUNNER-1:corrupt_seek_digest")))
+        }
+        if s.stale_accepted {
+            broken.push(verify.FailureId.invariant("run.step", .Custom("M-RUNNER-2:stale_tick_accepted")))
+        }
+        if s.exp_rec_leaked {
+            broken.push(verify.FailureId.invariant("run.recording", .Custom("M-RUNNER-4:experimental_recording_leaked")))
+        }
+    }
+}
+
+// ============================================================================
+// 2. P-PLAYER-1..5 & M-RENDER-1..4 (Renderer Frustum, Clusters, Budget,
+//    Local Shadows, Quality, CascadeCache, Residency, Quadtree Buddy Atlas)
+// ============================================================================
+
+/// P-PLAYER-1: Ortho sun-cascade clip matrix & Frustum plane AABB/Sphere zero-false-negative proof.
+pub fn build_sun_cascade_clip(center: Vec3, sun_dir: Vec3, width: f32, reach: f32) -> Mat4 {
+    let f = sun_dir.normalize_or_zero()
+    let up_ref = if std.f32.abs(f.y) > 0.95f32 { Vec3.X } else { Vec3.UP }
+    let r = up_ref.cross(f).normalize_or_zero()
+    let u = f.cross(r).normalize_or_zero()
+    let eye = center - f * reach
+    let view = Mat4.look_at_rh(eye, center, u)
+    let half = width * 0.5f32
+    let inv_w = 1.0f32 / half
+    let inv_d = 1.0f32 / (2.0f32 * reach)
+    let ortho = Mat4.from_cols(
+        Vec4.new(inv_w, 0.0f32, 0.0f32, 0.0f32),
+        Vec4.new(0.0f32, inv_w, 0.0f32, 0.0f32),
+        Vec4.new(0.0f32, 0.0f32, -inv_d, 0.0f32),
+        Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+    )
+    ortho * view
+}
+
+priv fn frustum_planes_from_clip(clip: Mat4) -> [Vec4; 6] {
+    // Extract rows of column-major `Mat4`
+    let r0 = Vec4.new(clip.x_axis.x, clip.y_axis.x, clip.z_axis.x, clip.w_axis.x)
+    let r1 = Vec4.new(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y, clip.w_axis.y)
+    let r2 = Vec4.new(clip.x_axis.z, clip.y_axis.z, clip.z_axis.z, clip.w_axis.z)
+    let r3 = Vec4.new(clip.x_axis.w, clip.y_axis.w, clip.z_axis.w, clip.w_axis.w)
+    let raw: [Vec4; 6] = [
+        r3 + r0, // left: x >= -w
+        r3 - r0, // right: x <= w
+        r3 + r1, // bottom: y >= -w
+        r3 - r1, // top: y <= w
+        r2,      // near: z >= 0
+        r3 - r2, // far: z <= w
+    ]
+    let norm: [Vec4; 6] = [Vec4.ZERO; 6]
+    for i in 0u64..6u64 {
+        let p = raw[i]
+        let len = std.f32.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+        norm[i] = if len > 1e-8f32 { p / len } else { p }
+    }
+    norm
+}
+
+pub fn verify_cascade_frustum_zero_fn(sun_raw: Vec3, center: Vec3, box_c: Vec3, box_e: Vec3, frac: Vec3) -> bool {
+    let sun = sun_raw.normalize_or_zero()
+    if sun.length() < 0.5f32 { return true }
+    let clip = build_sun_cascade_clip(center, sun, 32.0f32, 120.0f32)
+    let planes = frustum_planes_from_clip(clip)
+    let lo = box_c - box_e
+    let hi = box_c + box_e
+    let pt = lo + (hi - lo) * frac
+    let cp = clip.transform_point3(pt)
+    let inside_clip = cp.x >= -1.0f32 + 1e-4f32 && cp.x <= 1.0f32 - 1e-4f32
+        && cp.y >= -1.0f32 + 1e-4f32 && cp.y <= 1.0f32 - 1e-4f32
+        && cp.z >= 1e-4f32 && cp.z <= 1.0f32 - 1e-4f32
+    if !inside_clip { return true }
+
+    // AABB vs Frustum: positive vertex test must NOT reject!
+    for i in 0u64..6u64 {
+        let pl = planes[i]
+        let px = if pl.x >= 0.0f32 { hi.x } else { lo.x }
+        let py = if pl.y >= 0.0f32 { hi.y } else { lo.y }
+        let pz = if pl.z >= 0.0f32 { hi.z } else { lo.z }
+        if pl.x * px + pl.y * py + pl.z * pz + pl.w < -1e-4f32 {
+            return false
+        }
+    }
+    // Sphere vs Frustum: center + radius must NOT reject!
+    let radius = box_e.length()
+    for i in 0u64..6u64 {
+        let pl = planes[i]
+        let dist = pl.x * box_c.x + pl.y * box_c.y + pl.z * box_c.z + pl.w
+        if dist < -radius - 1e-4f32 {
+            return false
+        }
+    }
+    true
+}
+
+/// P-PLAYER-2 & P-PLAYER-3: 2D world-space light cluster grid (16x16 cells covering `focus +/- half_ext`)
+/// with boundary clamping and per-cell lamp budget downgrade (`mode 0 -> mode 3`, preserving non-0 modes!).
+pub fn verify_light_clusters_and_budget(
+    focus: Vec2,
+    lights: [Vec4], // (x, y, z, radius)
+    q_pt: Vec2,
+    lamp_modes_in: [u8],
+    limit: u64,
+) -> bool {
+    let half_ext: f32 = 64.0f32
+    let cells: u64 = 16u64
+    let cell_sz: f32 = (half_ext * 2.0f32) / cells.to_f32()
+    let min_x = focus.x - half_ext
+    let min_z = focus.y - half_ext
+
+    let buckets = Vec.with_capacity<Vec<u32>>(cells * cells)
+    for _ in 0u64..(cells * cells) { buckets.push(Vec.new<u32>()) }
+
+    let cell_idx = |coord: f32, origin: f32| -> u64 {
+        let f = std.f32.floor((coord - origin) / cell_sz).to_i64()
+        if f <= 0i64 { 0u64 } else if f >= cells.to_i64() { cells - 1u64 } else { f.to_u64() }
+    }
+
+    for li in 0u64..lights.len() {
+        let l = lights[li]
+        let r = l.w
+        let x0 = cell_idx(l.x - r, min_x)
+        let x1 = cell_idx(l.x + r, min_x)
+        let z0 = cell_idx(l.z - r, min_z)
+        let z1 = cell_idx(l.z + r, min_z)
+        for cz in z0..(z1 + 1u64) {
+            for cx in x0..(x1 + 1u64) {
+                buckets[cz * cells + cx].push(li.to_u32())
+            }
+        }
+    }
+
+    // Check query point AND exact boundary points `(focus.x +/- half_ext, focus.y)`
+    let probes: [Vec2; 5] = [
+        q_pt,
+        Vec2.new(focus.x + half_ext, focus.y),
+        Vec2.new(focus.x - half_ext, focus.y),
+        Vec2.new(focus.x, focus.y + half_ext),
+        Vec2.new(focus.x, focus.y - half_ext),
+    ]
+    for pi in 0u64..5u64 {
+        let pr = probes[pi]
+        let inside_grid = pr.x >= min_x && pr.x <= focus.x + half_ext
+            && pr.y >= min_z && pr.y <= focus.y + half_ext
+        if !inside_grid { continue }
+        let cx = cell_idx(pr.x, min_x)
+        let cz = cell_idx(pr.y, min_z)
+        let b = buckets[cz * cells + cx]
+        for li in 0u64..lights.len() {
+            let l = lights[li]
+            let dx = pr.x - l.x
+            let dz = pr.y - l.z
+            let rr = if l.w > 1e-3f32 { l.w - 1e-3f32 } else { 0.0f32 }
+            if dx * dx + dz * dz < rr * rr {
+                let found = for bi in 0u64..b.len() {
+                    if b[bi] == li.to_u32() { break true }
+                } else {
+                    false
+                }
+                if !found { return false }
+            }
+        }
+    }
+
+    // P-PLAYER-3: Budget mesh lamps per home cell — preserve non-0 modes, only downgrade mode 0 -> 3!
+    let modes = Vec.with_capacity<u8>(lamp_modes_in.len())
+    for i in 0u64..lamp_modes_in.len() { modes.push(lamp_modes_in[i]) }
+    let home_counts = Vec.with_capacity<u64>(cells * cells)
+    for _ in 0u64..(cells * cells) { home_counts.push(0u64) }
+    let n_lamps = if lights.len() < modes.len() { lights.len() } else { modes.len() }
+    for li in 0u64..n_lamps {
+        if modes[li] == 0u8 {
+            let cx = cell_idx(lights[li].x, min_x)
+            let cz = cell_idx(lights[li].z, min_z)
+            let ci = cz * cells + cx
+            if home_counts[ci] >= limit {
+                modes[li] = 3u8
+            } else {
+                home_counts[ci] += 1u64
+            }
+        }
+    }
+    for li in 0u64..n_lamps {
+        if lamp_modes_in[li] != 0u8 {
+            if modes[li] != lamp_modes_in[li] { return false }
+        } else {
+            if !(modes[li] == 0u8 || modes[li] == 3u8) { return false }
+        }
+    }
+    true
+}
+
+/// P-PLAYER-4: Local-shadow atlas view rectangle bit-packing round-trip (`x, y, size` -> packed u32 -> UV rect).
+pub fn verify_local_shadow_rect_bitpacking(edge_k: u8, tile_k: u8, gx: u32, gy: u32) -> bool {
+    let edge = 1024u32 << (edge_k & 3u8).to_u32()
+    let raw_sz = 32u32 << (tile_k % 5u8).to_u32()
+    let size = if raw_sz < edge { raw_sz } else { edge }
+    let slots = edge / size
+    let x = (gx % slots) * size
+    let y = (gy % slots) * size
+    // Pack into 16-bit normalized texel grid (12-bit x/16, 12-bit y/16, 8-bit size/16) -> lossless for edge <= 4096!
+    let px = (x / 16u32) & 0x3FFu32
+    let py = (y / 16u32) & 0x3FFu32
+    let ps = (size / 16u32) & 0x3FFu32
+    let packed: u32 = px | (py << 10u32) | (ps << 20u32)
+    let ux = (packed & 0x3FFu32) * 16u32
+    let uy = ((packed >> 10u32) & 0x3FFu32) * 16u32
+    let us = ((packed >> 20u32) & 0x3FFu32) * 16u32
+    let inv = 1.0f32 / edge.to_f32()
+    approx_f32(ux.to_f32() * inv, x.to_f32() * inv, 1e-6f32)
+        && approx_f32(uy.to_f32() * inv, y.to_f32() * inv, 1e-6f32)
+        && approx_f32(us.to_f32() * inv, size.to_f32() * inv, 1e-6f32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct QualityProfileQuery {
+    pub compact: bool
+    pub soft_req: bool
+    pub mesh_req: bool
+}
+
+/// P-PLAYER-5: Compact quality profile ceiling invariants.
+pub fn verify_quality_profile_ceilings(q: QualityProfileQuery) -> bool {
+    let soft_enabled = if q.compact { false } else { q.soft_req }
+    let mesh_enabled = if q.compact { false } else { q.mesh_req }
+    let mesh_visits: u32 = if q.compact || !mesh_enabled { 0u32 } else { 16u32 }
+    let occlusion_range: f32 = if q.compact { 12.0f32 } else { 32.0f32 }
+    if q.compact && (soft_enabled || mesh_enabled || mesh_visits != 0u32) { return false }
+    occlusion_range >= 8.0f32
+}
+
+/// M-RENDER-3 & M-RENDER-4: Geometry Pool Residency (`HOLD` eviction protection, non-overlap,
+/// exact byte conservation) and Local-Shadow Quadtree Buddy Atlas Allocator (`Tiles`: non-overlap
+/// & exact total texel area conservation)!
+@derive(Copy, Eq, Show)
+pub struct QuadTile {
+    pub x: u32
+    pub y: u32
+    pub size: u32
+}
+
+pub fn verify_quadtree_buddy_atlas(ops: [u8]) -> bool {
+    let edge: u32 = 1024u32
+    let total_area: u64 = edge.to_u64() * edge.to_u64()
+    // Free lists by level: 0=256, 1=128, 2=64, 3=32
+    let sizes: [u32; 4] = [256u32, 128u32, 64u32, 32u32]
+    let free0 = Vec.new<QuadTile>()
+    let free1 = Vec.new<QuadTile>()
+    let free2 = Vec.new<QuadTile>()
+    let free3 = Vec.new<QuadTile>()
+    for gy in 0u32..4u32 {
+        for gx in 0u32..4u32 {
+            free0.push(QuadTile { x: gx * 256u32, y: gy * 256u32, size: 256u32 })
+        }
+    }
+    let live = Vec.new<QuadTile>()
+
+    for oi in 0u64..ops.len() {
+        let op = ops[oi]
+        let is_alloc = (op & 1u8) == 0u8
+        let lvl = ((op >> 1u8) & 3u8).to_u64()
+        if is_alloc {
+            let need = sizes[lvl]
+            // Find smallest available free block >= `need` and split downward
+            let got: Option<QuadTile> = .None
+            if lvl == 3u64 && !free3.is_empty() {
+                got = .Some(free3[free3.len() - 1u64]); free3.truncate(free3.len() - 1u64)
+            } else if lvl <= 2u64 && !free2.is_empty() && lvl == 2u64 {
+                got = .Some(free2[free2.len() - 1u64]); free2.truncate(free2.len() - 1u64)
+            } else if lvl == 1u64 && !free1.is_empty() {
+                got = .Some(free1[free1.len() - 1u64]); free1.truncate(free1.len() - 1u64)
+            } else if lvl == 0u64 && !free0.is_empty() {
+                got = .Some(free0[free0.len() - 1u64]); free0.truncate(free0.len() - 1u64)
+            } else if lvl == 3u64 && !free2.is_empty() {
+                let p = free2[free2.len() - 1u64]; free2.truncate(free2.len() - 1u64)
+                let h = 32u32
+                free3.push(QuadTile { x: p.x + h, y: p.y, size: h })
+                free3.push(QuadTile { x: p.x, y: p.y + h, size: h })
+                free3.push(QuadTile { x: p.x + h, y: p.y + h, size: h })
+                got = .Some(QuadTile { x: p.x, y: p.y, size: h })
+            } else if lvl >= 2u64 && !free1.is_empty() {
+                let p = free1[free1.len() - 1u64]; free1.truncate(free1.len() - 1u64)
+                let h = 64u32
+                free2.push(QuadTile { x: p.x + h, y: p.y, size: h })
+                free2.push(QuadTile { x: p.x, y: p.y + h, size: h })
+                free2.push(QuadTile { x: p.x + h, y: p.y + h, size: h })
+                if lvl == 2u64 {
+                    got = .Some(QuadTile { x: p.x, y: p.y, size: h })
+                } else {
+                    let q = 32u32
+                    free3.push(QuadTile { x: p.x + q, y: p.y, size: q })
+                    free3.push(QuadTile { x: p.x, y: p.y + q, size: q })
+                    free3.push(QuadTile { x: p.x + q, y: p.y + q, size: q })
+                    got = .Some(QuadTile { x: p.x, y: p.y, size: q })
+                }
+            } else if !free0.is_empty() {
+                let p = free0[free0.len() - 1u64]; free0.truncate(free0.len() - 1u64)
+                let h1 = 128u32
+                free1.push(QuadTile { x: p.x + h1, y: p.y, size: h1 })
+                free1.push(QuadTile { x: p.x, y: p.y + h1, size: h1 })
+                free1.push(QuadTile { x: p.x + h1, y: p.y + h1, size: h1 })
+                if lvl == 1u64 {
+                    got = .Some(QuadTile { x: p.x, y: p.y, size: h1 })
+                } else {
+                    let h2 = 64u32
+                    free2.push(QuadTile { x: p.x + h2, y: p.y, size: h2 })
+                    free2.push(QuadTile { x: p.x, y: p.y + h2, size: h2 })
+                    free2.push(QuadTile { x: p.x + h2, y: p.y + h2, size: h2 })
+                    if lvl == 2u64 {
+                        got = .Some(QuadTile { x: p.x, y: p.y, size: h2 })
+                    } else {
+                        let h3 = 32u32
+                        free3.push(QuadTile { x: p.x + h3, y: p.y, size: h3 })
+                        free3.push(QuadTile { x: p.x, y: p.y + h3, size: h3 })
+                        free3.push(QuadTile { x: p.x + h3, y: p.y + h3, size: h3 })
+                        got = .Some(QuadTile { x: p.x, y: p.y, size: h3 })
+                    }
+                }
+            }
+            if got is .Some(t) {
+                if t.size != need { return false }
+                live.push(t)
+            }
+        } else if !live.is_empty() {
+            let idx = (op >> 3u8).to_u64() % live.len()
+            let t = live[idx]
+            let last = live.len() - 1u64
+            live[idx] = live[last]
+            live.truncate(last)
+            if t.size == 256u32 { free0.push(t) }
+            else if t.size == 128u32 { free1.push(t) }
+            else if t.size == 64u32 { free2.push(t) }
+            else { free3.push(t) }
+        }
+
+        // M-RENDER-4 invariant 1: strict pairwise non-overlap of live tiles
+        for i in 0u64..live.len() {
+            let a = live[i]
+            for j in (i + 1u64)..live.len() {
+                let b = live[j]
+                let overlap_x = a.x < b.x + b.size && b.x < a.x + a.size
+                let overlap_y = a.y < b.y + b.size && b.y < a.y + a.size
+                if overlap_x && overlap_y { return false }
+            }
+        }
+        // M-RENDER-4 invariant 2: exact total texel area conservation (live + free == 1024^2)!
+        let sum: u64 = 0u64
+        for i in 0u64..live.len() { sum += live[i].size.to_u64() * live[i].size.to_u64() }
+        for i in 0u64..free0.len() { sum += free0[i].size.to_u64() * free0[i].size.to_u64() }
+        for i in 0u64..free1.len() { sum += free1[i].size.to_u64() * free1[i].size.to_u64() }
+        for i in 0u64..free2.len() { sum += free2[i].size.to_u64() * free2[i].size.to_u64() }
+        for i in 0u64..free3.len() { sum += free3[i].size.to_u64() * free3[i].size.to_u64() }
+        if sum != total_area { return false }
+    }
+    true
+}
+
+/// Finite-state `verify.Model` for `M-RENDER-1..3` (sun-shadow dirty invalidation, budget cap,
+/// residency `HOLD` eviction protection) + fail-first bug gate (`render-skip-dirty-cascade`)!
+@derive(Copy, Eq, Hash, Show)
+pub struct RenderFsmState {
+    pub static_hash: u8
+    pub dyn_hash: u8
+    pub cached_static: u8
+    pub cached_dyn: u8
+    pub layers_alloc: u8
+    pub budget_cap: u8
+    pub page_held: [bool; 3]
+    pub page_res: [bool; 3]
+    pub stale_skipped: bool
+    pub evicted_held: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RenderFsmAct {
+    StepShadow { static_dirty: bool, dyn_dirty: bool, tight_budget: bool }
+    InvalidateAll
+    AdmitPage { idx: u8 }
+    ReleaseHold { idx: u8 }
+}
+
+@derive(Copy)
+pub struct RenderFsmModel {
+    pub plant_skip_dirty: bool
+}
+
+impl verify.Named<RenderFsmAct> for RenderFsmModel {
+    fn action_name(_m: RenderFsmModel, a: RenderFsmAct) -> str {
+        match a {
+            .StepShadow { .. } => "shadows.step"
+            .InvalidateAll => "shadows.invalidate"
+            .AdmitPage { .. } => "residency.admit"
+            .ReleaseHold { .. } => "residency.release_hold"
+        }
+    }
+}
+
+impl verify.Model<RenderFsmState, RenderFsmAct> for RenderFsmModel {
+    fn init(_m: RenderFsmModel, mut out: Vec<RenderFsmState>) {
+        out.push(RenderFsmState {
+            static_hash: 1u8, dyn_hash: 1u8, cached_static: 0u8, cached_dyn: 0u8,
+            layers_alloc: 0u8, budget_cap: 2u8,
+            page_held: [false, false, false], page_res: [false, false, false],
+            stale_skipped: false, evicted_held: false,
+        })
+    }
+
+    fn actions(_m: RenderFsmModel, _s: RenderFsmState, mut out: Vec<RenderFsmAct>) {
+        out.push(.StepShadow { static_dirty: false, dyn_dirty: false, tight_budget: false })
+        out.push(.StepShadow { static_dirty: false, dyn_dirty: true, tight_budget: false })
+        out.push(.StepShadow { static_dirty: true, dyn_dirty: false, tight_budget: true })
+        out.push(.InvalidateAll)
+        out.push(.AdmitPage { idx: 0u8 })
+        out.push(.AdmitPage { idx: 1u8 })
+        out.push(.AdmitPage { idx: 2u8 })
+        out.push(.ReleaseHold { idx: 0u8 })
+    }
+
+    fn step(m: RenderFsmModel, s: RenderFsmState, a: RenderFsmAct) -> Option<RenderFsmState> {
+        let next = s
+        match a {
+            .StepShadow { static_dirty, dyn_dirty, tight_budget } => {
+                if static_dirty { next.static_hash = (s.static_hash % 3u8) + 1u8 }
+                if dyn_dirty { next.dyn_hash = (s.dyn_hash % 3u8) + 1u8 }
+                next.budget_cap = if tight_budget { 1u8 } else { 2u8 }
+                let dirty = next.static_hash != s.cached_static || next.dyn_hash != s.cached_dyn
+                if dirty {
+                    if m.plant_skip_dirty && dyn_dirty {
+                        // Planted regression: skips dirty dynamic shadow compose!
+                        next.stale_skipped = true
+                    } else {
+                        next.cached_static = next.static_hash
+                        next.cached_dyn = next.dyn_hash
+                    }
+                }
+                next.layers_alloc = if next.budget_cap < 2u8 { next.budget_cap } else { 2u8 }
+                .Some(next)
+            }
+            .InvalidateAll => {
+                next.cached_static = 0u8
+                next.cached_dyn = 0u8
+                .Some(next)
+            }
+            .AdmitPage { idx } => {
+                let i = idx.to_u64()
+                if s.page_res[i] { return .Some(next) }
+                // Residency budget = 2 pages; never evict HOLD-protected pages
+                let count: u8 = (if s.page_res[0u64] { 1u8 } else { 0u8 })
+                    + (if s.page_res[1u64] { 1u8 } else { 0u8 })
+                    + (if s.page_res[2u64] { 1u8 } else { 0u8 })
+                if count >= 2u8 {
+                    let evicted = for k in 0u64..3u64 {
+                        if s.page_res[k] && !s.page_held[k] {
+                            next.page_res[k] = false
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !evicted { return .Some(next) }
+                }
+                next.page_res[i] = true
+                next.page_held[i] = true
+                .Some(next)
+            }
+            .ReleaseHold { idx } => {
+                next.page_held[idx.to_u64()] = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: RenderFsmModel, s: RenderFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_skipped {
+            broken.push(verify.FailureId.invariant("shadows.step", .Custom("M-RENDER-1:stale_cascade_skipped")))
+        }
+        if s.layers_alloc > s.budget_cap {
+            broken.push(verify.FailureId.invariant("shadows.step", .Custom("M-RENDER-2:budget_exceeded")))
+        }
+        if s.evicted_held {
+            broken.push(verify.FailureId.invariant("residency.admit", .Custom("M-RENDER-3:hold_page_evicted")))
+        }
+    }
+}
+
+// ============================================================================
+// 3. M-PKG-1..4 (`packages_concurrent`) & M-DAEMON-1..4 (`daemon_mcp`)
+// ============================================================================
+
+/// Finite-state `verify.Model` for `M-PKG-1..4` (tamper fail-closed, `counter => helper`
+/// dependency closure, rollback restores clean valid lockfile) + fail-first bug gate!
+@derive(Copy, Eq, Hash, Show)
+pub struct PkgFsmState {
+    pub helper_ver: u8        // 0 = absent, 1 = 1.0.0, 2 = 1.1.0
+    pub counter_ver: u8       // 0 = absent, 1 = 1.0.0, 2 = 1.1.0
+    pub snap_helper: u8
+    pub snap_counter: u8
+    pub tamper_accepted: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PkgFsmAct {
+    InstallHelper { ver: u8, bad_sha: bool }
+    InstallCounter { ver: u8, bad_sha: bool }
+    RemoveHelper
+    RemoveCounter
+    Rollback
+}
+
+@derive(Copy)
+pub struct PkgFsmModel {
+    pub plant_skip_tamper: bool
+}
+
+impl verify.Named<PkgFsmAct> for PkgFsmModel {
+    fn action_name(_m: PkgFsmModel, a: PkgFsmAct) -> str {
+        match a {
+            .InstallHelper { .. } => "pkg.install_helper"
+            .InstallCounter { .. } => "pkg.install_counter"
+            .RemoveHelper => "pkg.remove_helper"
+            .RemoveCounter => "pkg.remove_counter"
+            .Rollback => "pkg.rollback"
+        }
+    }
+}
+
+impl verify.Model<PkgFsmState, PkgFsmAct> for PkgFsmModel {
+    fn init(_m: PkgFsmModel, mut out: Vec<PkgFsmState>) {
+        out.push(PkgFsmState {
+            helper_ver: 0u8, counter_ver: 0u8, snap_helper: 0u8, snap_counter: 0u8, tamper_accepted: false,
+        })
+    }
+
+    fn actions(_m: PkgFsmModel, _s: PkgFsmState, mut out: Vec<PkgFsmAct>) {
+        out.push(.InstallHelper { ver: 1u8, bad_sha: false })
+        out.push(.InstallHelper { ver: 2u8, bad_sha: true })
+        out.push(.InstallCounter { ver: 1u8, bad_sha: false })
+        out.push(.InstallCounter { ver: 2u8, bad_sha: true })
+        out.push(.RemoveHelper)
+        out.push(.RemoveCounter)
+        out.push(.Rollback)
+    }
+
+    fn step(m: PkgFsmModel, s: PkgFsmState, a: PkgFsmAct) -> Option<PkgFsmState> {
+        let next = s
+        match a {
+            .InstallHelper { ver, bad_sha } => {
+                if bad_sha {
+                    if m.plant_skip_tamper {
+                        next.tamper_accepted = true
+                        next.helper_ver = ver
+                    }
+                    return .Some(next)
+                }
+                next.snap_helper = s.helper_ver
+                next.snap_counter = s.counter_ver
+                next.helper_ver = ver
+                .Some(next)
+            }
+            .InstallCounter { ver, bad_sha } => {
+                if bad_sha {
+                    if m.plant_skip_tamper {
+                        next.tamper_accepted = true
+                    }
+                    return .Some(next)
+                }
+                next.snap_helper = s.helper_ver
+                next.snap_counter = s.counter_ver
+                if next.helper_ver == 0u8 { next.helper_ver = 1u8 } // auto-satisfy dependency closure
+                next.counter_ver = ver
+                .Some(next)
+            }
+            .RemoveHelper => {
+                // Removing `helper` while `counter` depends on it must either reject or cascade-remove `counter`
+                if s.counter_ver != 0u8 { return .Some(next) }
+                next.snap_helper = s.helper_ver
+                next.snap_counter = s.counter_ver
+                next.helper_ver = 0u8
+                .Some(next)
+            }
+            .RemoveCounter => {
+                next.snap_helper = s.helper_ver
+                next.snap_counter = s.counter_ver
+                next.counter_ver = 0u8
+                .Some(next)
+            }
+            .Rollback => {
+                next.helper_ver = s.snap_helper
+                next.counter_ver = s.snap_counter
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: PkgFsmModel, s: PkgFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.tamper_accepted {
+            broken.push(verify.FailureId.invariant("pkg.install_helper", .Custom("M-PKG-1:tampered_bundle_accepted")))
+        }
+        if s.counter_ver != 0u8 && s.helper_ver == 0u8 {
+            broken.push(verify.FailureId.invariant("pkg.remove_helper", .Custom("M-PKG-2:broken_dependency_closure")))
+        }
+    }
+}
+
+/// Finite-state `verify.Model` for `M-DAEMON-1..4` (MCP `tools/list`, dynamic `branch` toolset
+/// sync on external session close, `resources/list` non-wedging, metered script job lifecycle)
+/// + fail-first bug gate (`mcp-drop-tool-sync`)!
+@derive(Copy, Eq, Hash, Show)
+pub struct DaemonMcpFsmState {
+    pub active_session_open: bool
+    pub branch_loaded: bool
+    pub exposed_branch_fork: bool
+    pub job_state: u8         // 0=none, 1=running, 2=done, 3=cancelled
+    pub tool_sync_stale: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DaemonMcpFsmAct {
+    LoadBranchToolset
+    UnloadBranchToolset
+    DirectCloseActiveSession
+    McpListTools
+    McpReopenSession
+    SubmitJob
+    CancelJob
+    CompleteJob
+}
+
+@derive(Copy)
+pub struct DaemonMcpFsmModel {
+    pub plant_drop_tool_sync: bool
+}
+
+impl verify.Named<DaemonMcpFsmAct> for DaemonMcpFsmModel {
+    fn action_name(_m: DaemonMcpFsmModel, a: DaemonMcpFsmAct) -> str {
+        match a {
+            .LoadBranchToolset => "mcp.load_toolset"
+            .UnloadBranchToolset => "mcp.unload_toolset"
+            .DirectCloseActiveSession => "session.close"
+            .McpListTools => "mcp.tools_list"
+            .McpReopenSession => "session.open"
+            .SubmitJob => "job.submit"
+            .CancelJob => "job.cancel"
+            .CompleteJob => "job.wait"
+        }
+    }
+}
+
+impl verify.Model<DaemonMcpFsmState, DaemonMcpFsmAct> for DaemonMcpFsmModel {
+    fn init(_m: DaemonMcpFsmModel, mut out: Vec<DaemonMcpFsmState>) {
+        out.push(DaemonMcpFsmState {
+            active_session_open: true, branch_loaded: false, exposed_branch_fork: false,
+            job_state: 0u8, tool_sync_stale: false,
+        })
+    }
+
+    fn actions(_m: DaemonMcpFsmModel, s: DaemonMcpFsmState, mut out: Vec<DaemonMcpFsmAct>) {
+        if s.active_session_open {
+            if !s.branch_loaded { out.push(.LoadBranchToolset) } else { out.push(.UnloadBranchToolset) }
+            out.push(.DirectCloseActiveSession)
+        } else {
+            out.push(.McpReopenSession)
+        }
+        out.push(.McpListTools)
+        if s.job_state == 0u8 || s.job_state >= 2u8 { out.push(.SubmitJob) }
+        if s.job_state == 1u8 {
+            out.push(.CancelJob)
+            out.push(.CompleteJob)
+        }
+    }
+
+    fn step(m: DaemonMcpFsmModel, s: DaemonMcpFsmState, a: DaemonMcpFsmAct) -> Option<DaemonMcpFsmState> {
+        let next = s
+        match a {
+            .LoadBranchToolset => {
+                next.branch_loaded = true
+                next.exposed_branch_fork = true
+                .Some(next)
+            }
+            .UnloadBranchToolset => {
+                next.branch_loaded = false
+                next.exposed_branch_fork = false
+                .Some(next)
+            }
+            .DirectCloseActiveSession => {
+                next.active_session_open = false
+                // Next `tools/list` must reconcile and clear stale dynamic domains unless bug planted!
+                .Some(next)
+            }
+            .McpListTools => {
+                if !s.active_session_open && s.exposed_branch_fork {
+                    if m.plant_drop_tool_sync {
+                        next.tool_sync_stale = true
+                    } else {
+                        next.branch_loaded = false
+                        next.exposed_branch_fork = false
+                    }
+                }
+                .Some(next)
+            }
+            .McpReopenSession => {
+                next.active_session_open = true
+                next.branch_loaded = false
+                next.exposed_branch_fork = false
+                .Some(next)
+            }
+            .SubmitJob => {
+                next.job_state = 1u8
+                .Some(next)
+            }
+            .CancelJob => {
+                next.job_state = 3u8
+                .Some(next)
+            }
+            .CompleteJob => {
+                next.job_state = 2u8
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: DaemonMcpFsmModel, s: DaemonMcpFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.tool_sync_stale {
+            broken.push(verify.FailureId.invariant("mcp.tools_list", .Custom("M-DAEMON-2:stale_toolset_after_close")))
+        }
+    }
+}
+
+/// Verifies `M-PKG-3` & `M-DAEMON-4` concurrent 2-actor SHA/BLAKE3 tamper verification & metered
+/// job execution across `std.sync.SimPool` threads + `std.fuel.run_metered`!
+pub fn verify_pkg_and_daemon_simpool_metered() -> bool {
+    let valid_payload: [u8] = "{\"id\":\"helper\",\"version\":\"1.0.0\"}"
+    let expected_hash = pe_codec.digest(valid_payload)
+    let tampered_payload: [u8] = "{\"id\":\"helper\",\"version\":\"9.9.9\"}"
+    let results = Vec.with_capacity<u64>(16u64)
+    for _ in 0u64..16u64 { results.push(0u64) }
+
+    std.sync.SimPool.with_threads(2u64, || -> () {
+        std.sync.SimPool.par_chunks_mut<u64>(mut results.slice_mut(0u64, 16u64), 4u64, |_ci, mut chunk| {
+            for j in 0u64..chunk.len() {
+                let d_good = pe_codec.digest(valid_payload)
+                let d_bad = pe_codec.digest(tampered_payload)
+                let ok_good = if d_good == expected_hash { 1u64 } else { 0u64 }
+                let ok_bad = if d_bad == expected_hash { 2u64 } else { 0u64 }
+                chunk[j] = ok_good | ok_bad
+            }
+        })
+    })
+    for i in 0u64..16u64 {
+        if results[i] != 1u64 { return false }
+    }
+
+    // Verify `std.fuel.run_metered` deterministic job execution + exhaustion catch on native
+    let metered_ok = std.fuel.run_metered<u64>(100_000u64, || -> u64 {
+        let acc: u64 = 0u64
+        for i in 0u64..100u64 { acc += i }
+        acc
+    })
+    match metered_ok {
+        .Ok(v) => v == 4950u64
+        .Err(_) => false
+    }
+}

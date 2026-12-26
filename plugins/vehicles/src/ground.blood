@@ -1,0 +1,448 @@
+/// Ground wheel overrides, medium sampling (`AtmosphereField`, `WaterField`, and
+/// `Stage` fallbacks), and per-wheel telemetry formatting.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/ground.rs` (`f51dca77f`).
+namespace pe_vehicles
+
+/// Per-tick scratch report produced during `pre_physics` and written back to
+/// `VehicleEntry` at the end of the vehicle update.
+pub struct StepReport {
+    pub assisted: [f32; 4]
+    pub aids: Vec<[f32; 2]>
+    pub wet: Vec<f32>
+    pub contact_limit: Vec<u32>
+    pub wheels: Vec<[f32; 4]>
+    pub forces: Vec<[f32; 4]>
+    pub slip: Vec<[f32; 4]>
+    pub torques: Vec<[f32; 4]>
+    pub points: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub support: Vec<u32>
+    pub material: Vec<u32>
+    pub road_speed: Vec<[f32; 3]>
+    pub contacts: u32
+    pub rack: f32
+    pub rpm: f32
+    pub kw: f32
+    pub speed: f32
+    pub lateral: f32
+    pub yaw: f32
+    pub drag: [f32; 3]
+    pub downforce: f32
+}
+
+pub fn StepReport.for_count(count: u64) -> StepReport {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    StepReport {
+        assisted: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        aids: Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32])
+        wet: Vec.filled<f32>(n, 0.0f32)
+        contact_limit: Vec.filled<u32>(n, 0u32)
+        wheels: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        forces: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        slip: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        torques: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        points: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        normals: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        support: Vec.filled<u32>(n, 0u32)
+        material: Vec.filled<u32>(n, 0u32)
+        road_speed: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        contacts: 0u32
+        rack: 0.0f32
+        rpm: 0.0f32
+        kw: 0.0f32
+        speed: 0.0f32
+        lateral: 0.0f32
+        yaw: 0.0f32
+        drag: [0.0f32, 0.0f32, 0.0f32]
+        downforce: 0.0f32
+    }
+}
+
+pub fn StepReport.store_into(r: StepReport, mut entry: VehicleEntry) {
+    let n = r.wheels.len()
+    entry.runtime.ready = true
+    let w_out = Vec.with_capacity<[f32; 4]>(n)
+    let f_out = Vec.with_capacity<[f32; 4]>(n)
+    let s_out = Vec.with_capacity<[f32; 4]>(n)
+    let t_out = Vec.with_capacity<[f32; 4]>(n)
+    let p_out = Vec.with_capacity<[f32; 3]>(n)
+    let n_out = Vec.with_capacity<[f32; 3]>(n)
+    let sp_out = Vec.with_capacity<u32>(n)
+    let m_out = Vec.with_capacity<u32>(n)
+    let rs_out = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        w_out.push(norm_q(r.wheels[i]))
+        f_out.push(norm_q(r.forces[i]))
+        s_out.push(norm_q(r.slip[i]))
+        t_out.push(norm_q(r.torques[i]))
+        p_out.push(norm_v(r.points[i]))
+        n_out.push(norm_v(r.normals[i]))
+        sp_out.push(r.support[i])
+        m_out.push(r.material[i])
+        rs_out.push(norm_v(r.road_speed[i]))
+    }
+    entry.runtime.wheels = move w_out
+    entry.runtime.forces = move f_out
+    entry.runtime.slip = move s_out
+    entry.runtime.torques = move t_out
+    entry.runtime.points = move p_out
+    entry.runtime.normals = move n_out
+    entry.runtime.support = move sp_out
+    entry.runtime.material = move m_out
+    entry.runtime.contact_speed = move rs_out
+    entry.runtime.contacts = r.contacts
+    entry.runtime.rack = norm_f32(r.rack)
+    entry.runtime.motor_rpm = norm_f32(r.rpm)
+    entry.runtime.drive_kw = norm_f32(r.kw)
+    entry.runtime.speed = norm_f32(r.speed)
+    entry.runtime.lateral_speed = norm_f32(r.lateral)
+    entry.runtime.yaw_rate = norm_f32(r.yaw)
+    entry.runtime.drag = norm_v(r.drag)
+    entry.runtime.downforce = norm_f32(r.downforce)
+
+    let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)
+    if g_opt is .Some(g) {
+        let a_out = Vec.with_capacity<[f32; 2]>(r.aids.len())
+        for i in 0u64..r.aids.len() {
+            a_out.push([norm_f32(r.aids[i][0u64]), norm_f32(r.aids[i][1u64])])
+        }
+        let c_out = Vec.with_capacity<f32>(r.wet.len())
+        for i in 0u64..r.wet.len() { c_out.push(norm_f32(r.wet[i])) }
+        let cl_out = Vec.with_capacity<u32>(r.contact_limit.len())
+        for i in 0u64..r.contact_limit.len() { cl_out.push(r.contact_limit[i]) }
+        g.runtime.assistance = move a_out
+        g.runtime.condition = move c_out
+        g.runtime.contact_limit = move cl_out
+        entry.ground = .Some(move g)
+    }
+}
+
+/// Sample atmospheric wind velocity and surface wetness at `point` using the
+/// `AtmosphereField` service when active, falling back to `Stage.weather` + `Stage.volumes`.
+@deterministic
+pub fn sample_atmosphere(
+    tick: u32,
+    stage: StageView,
+    atmo: UniformAtmoField,
+    cfg: VehiclesConfig,
+    point: pe_math.Vec3,
+) -> (pe_math.Vec3, f32) {
+    let seconds = tick.to_f32() / WORLD_HZ.to_f32()
+    let scale = cfg.wind_coupling.wind_scale
+    if cfg.wind_coupling.auto_atmosphere && atmo.active {
+        let s = pe_plugin.AtmosphereField.sample(atmo, point, seconds)
+        let wind = if s.wind.is_finite() { s.wind.scale(scale) } else { pe_math.Vec3.zero() }
+        let wetness = if std.f32.is_finite(s.wetness) { f32_clamp(s.wetness, 0.0f32, 1.0f32) } else { 0.0f32 }
+        return (wind, wetness)
+    }
+
+    let sum = 0.0f32
+    let drift = pe_math.Vec3.zero()
+    for i in 0u64..stage.volumes.len() {
+        let vol = stage.volumes[i]
+        let density = vol.sample(point)
+        sum = sum + density
+        drift = drift.add(pe_math.Vec3.from_array(vol.velocity).scale(density))
+    }
+    if sum > 0.0f32 {
+        drift = pe_math.Vec3.new(drift.x / sum, drift.y / sum, drift.z / sum)
+    }
+    let w_wet = match stage.weather.wetness {
+        .Some(v) => v
+        .None => stage.weather.rain
+    }
+    let wetness = f32_clamp(w_wet, 0.0f32, 1.0f32)
+    (drift.scale(scale), wetness)
+}
+
+/// Sample `WaterField` (or legacy `Terrain.water` fallback) at `point`.
+/// Returns `(sample, provider_code)` where `provider_code` is `MEDIUM_OCEAN` (4) for a
+/// registered `WaterField` or `MEDIUM_WATER` (3) for `Terrain.water`.
+@deterministic
+pub fn sample_water(
+    tick: u32,
+    stage: StageView,
+    water: UniformWaterField,
+    point: pe_math.Vec3,
+) -> Option<(pe_plugin.WaterSurfaceSample, u32)> {
+    let seconds = tick.to_f32() / WORLD_HZ.to_f32()
+    if water.active {
+        match pe_plugin.WaterField.sample(water, point, seconds) {
+            .Some(s) => return .Some((s, MEDIUM_OCEAN))
+            .None => return .None
+        }
+    }
+    if stage.terrain.water != .Dry {
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = stage.water_y
+        return .Some((s, MEDIUM_WATER))
+    }
+    .None
+}
+
+/// Resolved per-tick ground wheel settings (distinguishing an explicit `Ground`
+/// component from the default absent-`Ground` geometry/slip curve).
+pub struct GroundView {
+    pub present: bool
+    pub active: Vec<bool>
+    pub ids: Vec<u32>
+    pub width: Vec<f32>
+    pub axes: Vec<[f32; 3]>
+    pub groups: Vec<u32>
+    pub inputs: [f32; 3]
+    pub axle: Vec<u32>
+    pub curve: Vec<[f32; 4]>
+    pub drive: Vec<f32>
+    pub wet: Vec<f32>
+    pub stamp: Vec<u32>
+    pub source: Vec<u32>
+    pub wind: [f32; 3]
+    pub ambient: [f32; 3]
+    pub point: [f32; 3]
+    pub area: [f32; 3]
+    pub air: u32
+}
+
+pub fn GroundView.from_entry(ground: Option<view GroundEntry>, wheel_count: u64, tick: u32) -> GroundView {
+    let n = if wheel_count > DEFAULT_SLOTS { wheel_count } else { DEFAULT_SLOTS }
+    let .Some(g) = ground else {
+        let ids = Vec.with_capacity<u32>(n)
+        let axle = Vec.with_capacity<u32>(n)
+        for j in 0u64..n {
+            ids.push((j + 1u64).to_u32())
+            axle.push((j / 2u64 + 1u64).to_u32())
+        }
+        return GroundView {
+            present: false
+            active: Vec.filled<bool>(n, true)
+            ids: move ids
+            width: Vec.filled<f32>(n, 0.0f32)
+            axes: Vec.filled<[f32; 3]>(n, [0.0f32, -1.0f32, 0.0f32])
+            groups: Vec.filled<u32>(n, 0u32)
+            inputs: [0.0f32, 0.0f32, 0.0f32]
+            axle: move axle
+            curve: Vec.filled<[f32; 4]>(n, [0.1f32, 0.75f32, 1.0f32, 0.1f32])
+            drive: Vec.filled<f32>(n, 1.0f32)
+            wet: Vec.filled<f32>(n, 0.0f32)
+            stamp: Vec.filled<u32>(n, 0u32)
+            source: Vec.filled<u32>(n, 0u32)
+            wind: [0.0f32, 0.0f32, 0.0f32]
+            ambient: [0.0f32, 0.0f32, 0.0f32]
+            point: [0.0f32, 0.0f32, 0.0f32]
+            area: [0.0f32, 0.0f32, 0.0f32]
+            air: 0u32
+        }
+    }
+    let diff = if tick >= g.runtime.wind_stamp { tick - g.runtime.wind_stamp } else { 0u32 }
+    let fresh = diff <= 3u32
+    let active = Vec.with_capacity<bool>(n)
+    let ids = Vec.with_capacity<u32>(n)
+    let width = Vec.with_capacity<f32>(n)
+    let axes = Vec.with_capacity<[f32; 3]>(n)
+    let groups = Vec.with_capacity<u32>(n)
+    let axle = Vec.with_capacity<u32>(n)
+    let curve = Vec.with_capacity<[f32; 4]>(n)
+    let drive = Vec.with_capacity<f32>(n)
+    let wet = Vec.with_capacity<f32>(n)
+    let stamp = Vec.with_capacity<u32>(n)
+    let source = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        active.push(g.config.is_slot_active(i))
+        ids.push(if i < g.config.ids.len() { g.config.ids[i] } else { (i + 1u64).to_u32() })
+        width.push(if i < g.config.widths.len() { g.config.widths[i] } else { 0.22f32 })
+        axes.push(if i < g.config.axes.len() { g.config.axes[i] } else { [0.0f32, -1.0f32, 0.0f32] })
+        groups.push(if i < g.config.groups.len() { g.config.groups[i] } else { 0u32 })
+        axle.push(if i < g.config.axle.len() { g.config.axle[i] } else { (i / 2u64 + 1u64).to_u32() })
+        curve.push(if i < g.config.curve.len() { g.config.curve[i] } else { [0.11f32, 0.75f32, 0.88f32, 0.1f32] })
+        drive.push(if i < g.config.drive_scale.len() { g.config.drive_scale[i] } else { 1.0f32 })
+        wet.push(if i < g.config.surface_wet.len() { g.config.surface_wet[i] } else { 0.0f32 })
+        stamp.push(if i < g.runtime.wet_stamp.len() { g.runtime.wet_stamp[i] } else { 0u32 })
+        source.push(if i < g.runtime.wet_source.len() { g.runtime.wet_source[i] } else { 0u32 })
+    }
+    GroundView {
+        present: true
+        active: move active, ids: move ids, width: move width, axes: move axes,
+        groups: move groups, inputs: g.config.group_inputs, axle: move axle,
+        curve: move curve, drive: move drive, wet: move wet, stamp: move stamp,
+        source: move source, wind: g.config.wind, ambient: g.config.ambient,
+        point: g.config.aero_point, area: g.config.normal_area,
+        air: if fresh { g.runtime.wind_source } else { 0u32 }
+    }
+}
+
+@deterministic
+pub fn GroundView.valid(g: GroundView, count: u64) -> bool {
+    let seen = Vec.new<u32>()
+    for i in 0u64..count {
+        let ax = g.axes[i]
+        let len = sqrt_f32(ax[0u64] * ax[0u64] + ax[1u64] * ax[1u64] + ax[2u64] * ax[2u64])
+        let id = g.ids[i]
+        let dup = false
+        for k in 0u64..seen.len() { if seen[k] == id { dup = true; break } }
+        if id == 0u32 || dup || len < 0.01f32 || ax[1u64] >= -0.1f32
+            || g.curve[i][1u64] <= g.curve[i][0u64] || g.curve[i][2u64] > 1.0f32
+        {
+            return false
+        }
+        seen.push(id)
+    }
+    true
+}
+
+/// Apply `setMedium` when `wheel == true` (returns command status code).
+pub fn apply_wheel_medium(
+    mut entry: VehicleEntry,
+    tick: u32,
+    part_id: u32,
+    provider: u32,
+    stamp: u32,
+    velocity: [f32; 3],
+    wetness: f32,
+) -> u32 {
+    let count = entry.vehicle.count.to_u64()
+    let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)
+    let .Some(g) = g_opt else { return 1u32 }
+    if stamp > tick || provider == MEDIUM_WATER || provider == MEDIUM_OCEAN || provider > MEDIUM_VACUUM {
+        entry.ground = .Some(move g)
+        return 4u32
+    }
+    g.config.ensure_len(count)
+    g.runtime.ensure_len(count)
+    let wet = clone_f32_vec(g.config.surface_wet.view_of())
+    let stamps = clone_u32_vec(g.runtime.wet_stamp.view_of())
+    let source = clone_u32_vec(g.runtime.wet_source.view_of())
+    let changed = false
+    for i in 0u64..count {
+        if part_id == 0u32 || part_id == g.config.ids[i] {
+            if stamp < stamps[i] && source[i] != 0u32 {
+                entry.ground = .Some(move g)
+                return 4u32
+            }
+            source[i] = provider
+            stamps[i] = stamp
+            wet[i] = wetness
+            changed = true
+        }
+    }
+    if !changed && part_id != 0u32 {
+        entry.ground = .Some(move g)
+        return 1u32
+    }
+    g.config.surface_wet = move wet
+    g.runtime.wet_source = move source
+    g.runtime.wet_stamp = move stamps
+    if part_id == 0u32 {
+        g.config.wind = velocity
+        g.runtime.wind_stamp = stamp
+        g.runtime.wind_source = provider
+    }
+    entry.ground = .Some(move g)
+    0u32
+}
+
+/// Build the full 21-field `wheel` / `wheelById` query JSON response.
+pub fn wheel_query_json(entry: VehicleEntry, by_id: bool, index_or_id: u32) -> std.json.Value {
+    let count = entry.vehicle.count.to_u64()
+    let slot = count
+    if by_id {
+        match entry.ground {
+            .Some(g) => {
+                for i in 0u64..count {
+                    let wid = if i < g.config.ids.len() { g.config.ids[i] } else { (i + 1u64).to_u32() }
+                    if wid == index_or_id { slot = i; break }
+                }
+            }
+            .None => {
+                for i in 0u64..count {
+                    if (i + 1u64).to_u32() == index_or_id { slot = i; break }
+                }
+            }
+        }
+    } else {
+        slot = index_or_id.to_u64()
+    }
+
+    let tick = entry.runtime.tick
+    if slot >= count {
+        let o = JObj.new()
+        o.put("found", jbool(false))
+        o.put("id", ju32(if by_id { index_or_id } else { 0u32 }))
+        o.put("tick", ju32(tick))
+        o.put("active", jbool(false))
+        o.put("airborne", jbool(true))
+        o.put("wetness", jf32(0.0f32))
+        o.put("assist", jvec2([0.0f32, 0.0f32]))
+        o.put("contactLimit", ju32(0u32))
+        o.put("support", ju32(0u32))
+        o.put("material", ju32(0u32))
+        o.put("provider", ju32(0u32))
+        o.put("stamp", ju32(0u32))
+        o.put("grip", jf32(0.0f32))
+        o.put("loaded", jbool(false))
+        o.put("state", jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+        o.put("force", jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+        o.put("slip", jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+        o.put("torque", jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+        o.put("point", jvec3([0.0f32, 0.0f32, 0.0f32]))
+        o.put("normal", jvec3([0.0f32, 0.0f32, 0.0f32]))
+        o.put("contactSpeed", jvec3([0.0f32, 0.0f32, 0.0f32]))
+        return o.build()
+    }
+
+    let i = slot
+    let name = match entry.ground {
+        .Some(g) => if i < g.config.ids.len() { g.config.ids[i] } else { (i + 1u64).to_u32() }
+        .None => (i + 1u64).to_u32()
+    }
+    let active = match entry.ground {
+        .Some(g) => g.config.is_slot_active(i)
+        .None => true
+    }
+    let support_val = if i < entry.runtime.support.len() { entry.runtime.support[i] } else { 0u32 }
+    let contact = support_val != 0u32
+    let wet = match entry.ground {
+        .Some(g) => if i < g.runtime.condition.len() { g.runtime.condition[i] } else { 0.0f32 }
+        .None => entry.runtime.previous[3u64]
+    }
+    let provider = 0u32
+    let stamp = tick
+    let assist = [0.0f32, 0.0f32]
+    let contact_limit = 0u32
+    if entry.ground is .Some(g) {
+        let st = if i < g.runtime.wet_stamp.len() { g.runtime.wet_stamp[i] } else { 0u32 }
+        let src = if i < g.runtime.wet_source.len() { g.runtime.wet_source[i] } else { 0u32 }
+        let fresh = src != 0u32 && st <= tick && (tick - st) <= 3u32
+        provider = if fresh { src } else { 0u32 }
+        stamp = if fresh { st } else { tick }
+        if i < g.runtime.assistance.len() { assist = g.runtime.assistance[i] }
+        if i < g.runtime.contact_limit.len() { contact_limit = g.runtime.contact_limit[i] }
+    }
+    let forces_i = if i < entry.runtime.forces.len() { entry.runtime.forces[i] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+    let load = forces_i[2u64]
+    let limit = forces_i[3u64]
+
+    let o = JObj.new()
+    o.put("found", jbool(true))
+    o.put("id", ju32(name))
+    o.put("tick", ju32(tick))
+    o.put("active", jbool(active))
+    o.put("airborne", jbool(!contact))
+    o.put("wetness", jf32(wet))
+    o.put("assist", jvec2(assist))
+    o.put("contactLimit", ju32(contact_limit))
+    o.put("support", ju32(support_val))
+    o.put("material", ju32(if i < entry.runtime.material.len() { entry.runtime.material[i] } else { 0u32 }))
+    o.put("provider", ju32(provider))
+    o.put("stamp", ju32(stamp))
+    o.put("loaded", jbool(load > 0.0f32))
+    o.put("grip", jf32(if load > 0.0f32 { limit / load } else { 0.0f32 }))
+    o.put("state", jvec4(if i < entry.runtime.wheels.len() { entry.runtime.wheels[i] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }))
+    o.put("force", jvec4(forces_i))
+    o.put("slip", jvec4(if i < entry.runtime.slip.len() { entry.runtime.slip[i] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }))
+    o.put("torque", jvec4(if i < entry.runtime.torques.len() { entry.runtime.torques[i] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }))
+    o.put("point", jvec3(if i < entry.runtime.points.len() { entry.runtime.points[i] } else { [0.0f32, 0.0f32, 0.0f32] }))
+    o.put("normal", jvec3(if i < entry.runtime.normals.len() { entry.runtime.normals[i] } else { [0.0f32, 0.0f32, 0.0f32] }))
+    o.put("contactSpeed", jvec3(if i < entry.runtime.contact_speed.len() { entry.runtime.contact_speed[i] } else { [0.0f32, 0.0f32, 0.0f32] }))
+    o.build()
+}

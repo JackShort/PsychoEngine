@@ -1,0 +1,444 @@
+/// Content-addressed modifier-prefix caching and spatial mesh partition indexing.
+/// 1:1 port of `plugins/terrain/src/cache.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`).
+namespace pe_terrain
+
+/// Discrete 2D partition coordinate `[px, pz]` covering one spatial chunk.
+@derive(Copy, Eq, Show)
+pub struct PartitionCoord {
+    pub x: u32
+    pub z: u32
+}
+
+@inline
+pub fn PartitionCoord.key(c: PartitionCoord) -> u64 {
+    (c.z.to_u64() << 32u64) | c.x.to_u64()
+}
+
+pub fn PartitionCoord.to_json(c: PartitionCoord) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(2u64)
+    let vs = Vec.with_capacity<std.json.Value>(2u64)
+    jpush_kv(mut ks, mut vs, "x", ju32(c.x))
+    jpush_kv(mut ks, mut vs, "z", ju32(c.z))
+    jobj(move ks, move vs)
+}
+
+/// Partition layout computed deterministically from `TerrainSpec.bounds` & `partition_size`.
+@derive(Copy, Eq, Show)
+pub struct PartitionGrid {
+    pub origin: [f32; 2]
+    pub partition_size: f32
+    pub cols: u32
+    pub rows: u32
+}
+
+@deterministic
+pub fn PartitionGrid.from_spec(spec: TerrainSpec) -> PartitionGrid {
+    let cols = pe_math.f32_max(std.f32.ceil(spec.bounds.width() / spec.partition_size), 1.0f32).to_u32()
+    let rows = pe_math.f32_max(std.f32.ceil(spec.bounds.depth() / spec.partition_size), 1.0f32).to_u32()
+    PartitionGrid {
+        origin: spec.bounds.min
+        partition_size: spec.partition_size
+        cols
+        rows
+    }
+}
+
+@inline
+pub fn PartitionGrid.total(g: PartitionGrid) -> u32 {
+    g.cols * g.rows
+}
+
+pub fn PartitionGrid.all_coords(g: PartitionGrid) -> Vec<PartitionCoord> {
+    let out = Vec.with_capacity<PartitionCoord>(g.total().to_u64())
+    for z in 0u32..g.rows {
+        for x in 0u32..g.cols {
+            out.push(PartitionCoord { x, z })
+        }
+    }
+    out
+}
+
+/// World XZ bounds `[min, max]` of partition `coord`, clamped to `world_bounds`.
+@deterministic
+pub fn PartitionGrid.partition_bounds(g: PartitionGrid, coord: PartitionCoord, world_bounds: TerrainBounds) -> ([f32; 2], [f32; 2]) {
+    let min_x = g.origin[0u64] + coord.x.to_f32() * g.partition_size
+    let min_z = g.origin[1u64] + coord.z.to_f32() * g.partition_size
+    let max_x = pe_math.f32_min(min_x + g.partition_size, world_bounds.max[0u64])
+    let max_z = pe_math.f32_min(min_z + g.partition_size, world_bounds.max[1u64])
+    ([min_x, min_z], [max_x, max_z])
+}
+
+/// Return all partition coordinates overlapping the XZ AABB `[lo, hi]` padded by `margin`.
+@deterministic
+pub fn PartitionGrid.overlapping_xz(g: PartitionGrid, lo: [f32; 2], hi: [f32; 2], margin: f32) -> Vec<PartitionCoord> {
+    let min_x = std.f32.floor((lo[0u64] - margin - g.origin[0u64]) / g.partition_size).to_i64()
+    let min_z = std.f32.floor((lo[1u64] - margin - g.origin[1u64]) / g.partition_size).to_i64()
+    let max_x = std.f32.floor((hi[0u64] + margin - g.origin[0u64]) / g.partition_size).to_i64()
+    let max_z = std.f32.floor((hi[1u64] + margin - g.origin[1u64]) / g.partition_size).to_i64()
+    if max_x < 0i64 || max_z < 0i64 || min_x >= g.cols.to_i64() || min_z >= g.rows.to_i64() {
+        return Vec.new<PartitionCoord>()
+    }
+    let x0 = clamp_i64(min_x, 0i64, g.cols.to_i64() - 1i64).to_u32()
+    let z0 = clamp_i64(min_z, 0i64, g.rows.to_i64() - 1i64).to_u32()
+    let x1 = clamp_i64(max_x, 0i64, g.cols.to_i64() - 1i64).to_u32()
+    let z1 = clamp_i64(max_z, 0i64, g.rows.to_i64() - 1i64).to_u32()
+    let out = Vec.new<PartitionCoord>()
+    for z in z0..(z1 + 1u32) {
+        for x in x0..(x1 + 1u32) {
+            out.push(PartitionCoord { x, z })
+        }
+    }
+    out
+}
+
+pub fn PartitionGrid.to_json(g: PartitionGrid) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(4u64)
+    let vs = Vec.with_capacity<std.json.Value>(4u64)
+    jpush_kv(mut ks, mut vs, "origin", jvec2(g.origin))
+    jpush_kv(mut ks, mut vs, "partitionSize", jf32(g.partition_size))
+    jpush_kv(mut ks, mut vs, "cols", ju32(g.cols))
+    jpush_kv(mut ks, mut vs, "rows", ju32(g.rows))
+    jobj(move ks, move vs)
+}
+
+/// Deterministic content hashes for the base spec and each cumulative modifier prefix.
+@derive(Eq, Show)
+pub struct PrefixDigests {
+    pub base: str
+    pub stages: Vec<str>
+    pub final_digest: str
+}
+
+pub fn PrefixDigests.clone_digests(d: PrefixDigests) -> PrefixDigests {
+    let st = Vec.with_capacity<str>(d.stages.len())
+    for i in 0u64..d.stages.len() { st.push(d.stages[i].clone()) }
+    PrefixDigests {
+        base: d.base.clone()
+        stages: move st
+        final_digest: d.final_digest.clone()
+    }
+}
+
+pub fn PrefixDigests.compute(spec: TerrainSpec) -> PrefixDigests {
+    let ks = Vec.with_capacity<str>(9u64)
+    let vs = Vec.with_capacity<std.json.Value>(9u64)
+    jpush_kv(mut ks, mut vs, "bounds", spec.bounds.to_json())
+    jpush_kv(mut ks, mut vs, "collision", jbool(spec.collision))
+    jpush_kv(mut ks, mut vs, "id", jstr(spec.id))
+    let mats = Vec.with_capacity<std.json.Value>(spec.materials.len())
+    for i in 0u64..spec.materials.len() { mats.push(spec.materials[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "materials", jlist(move mats))
+    jpush_kv(mut ks, mut vs, "partitionSize", jf32(spec.partition_size))
+    let regs = Vec.with_capacity<std.json.Value>(spec.regions.len())
+    for i in 0u64..spec.regions.len() { regs.push(spec.regions[i].to_json()) }
+    jpush_kv(mut ks, mut vs, "regions", jlist(move regs))
+    jpush_kv(mut ks, mut vs, "resolution", spec.resolution.to_json())
+    jpush_kv(mut ks, mut vs, "schema", ju32(1u32))
+    jpush_kv(mut ks, mut vs, "seed", ju32(spec.seed))
+    let base_str = jencode(jobj(move ks, move vs))
+    let base_bytes: [u8] = base_str
+    let running: [u8; 32] = pe_codec.digest_bytes(base_bytes)
+    let base_hex = std.enc.hex_32(running)
+
+    let stages = Vec.with_capacity<str>(spec.modifiers.len())
+    for i in 0u64..spec.modifiers.len() {
+        let m_str = jencode(spec.modifiers[i].to_json())
+        let m_bytes: [u8] = m_str
+        let h = pe_codec.Blake3Hasher.new()
+        h.update(running)
+        h.update_u64_le(m_bytes.len())
+        h.update(m_bytes)
+        running = h.finish_bytes()
+        stages.push(std.enc.hex_32(running))
+    }
+    let final_digest = std.enc.hex_32(running)
+    PrefixDigests { base: move base_hex, stages: move stages, final_digest: move final_digest }
+}
+
+pub fn PrefixDigests.reusable_prefix_len(d: PrefixDigests, prev: PrefixDigests) -> u64 {
+    if d.base != prev.base { return 0u64 }
+    let n = min_u64(d.stages.len(), prev.stages.len())
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        if d.stages[i] == prev.stages[i] {
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    count
+}
+
+pub fn PrefixDigests.to_json(d: PrefixDigests) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(3u64)
+    let vs = Vec.with_capacity<std.json.Value>(3u64)
+    jpush_kv(mut ks, mut vs, "base", jstr(d.base))
+    let st = Vec.with_capacity<std.json.Value>(d.stages.len())
+    for i in 0u64..d.stages.len() { st.push(jstr(d.stages[i])) }
+    jpush_kv(mut ks, mut vs, "stages", jlist(move st))
+    jpush_kv(mut ks, mut vs, "finalDigest", jstr(d.final_digest))
+    jobj(move ks, move vs)
+}
+
+pub fn PrefixDigests.from_json(v: std.json.Value) -> PrefixDigests fails { TerrainError } {
+    PrefixDigests {
+        base: jreq_str(v, "base", "digests")?
+        stages: jdef_str_list(v, "stages", Vec.new<str>(), "digests")?
+        final_digest: jreq_str(v, "finalDigest", "digests")?
+    }
+}
+
+priv fn region_bounds_opt(spec: TerrainSpec, name: Option<str>) -> Option<([f32; 2], [f32; 2], f32)> {
+    let .Some(rid) = name else { return .None }
+    let .Some(r) = spec.region_view(rid) else { return .None }
+    let (lo, hi) = r.shape.aabb_xz()
+    .Some((lo, hi, r.falloff))
+}
+
+priv fn find_pad_center(spec: TerrainSpec, id: str) -> Option<[f32; 2]> {
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Pad { m } && m.id == id {
+            if m.shape is .Some(sh) { return .Some(sh.center_xz()) }
+            if m.region_id is .Some(rid) {
+                if spec.region_view(rid) is .Some(r) { return .Some(r.shape.center_xz()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn points_aabb_2d(points: [[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+    let lx: f32 = std.f32.INFINITY
+    let lz: f32 = std.f32.INFINITY
+    let hx: f32 = std.f32.NEG_INFINITY
+    let hz: f32 = std.f32.NEG_INFINITY
+    for i in 0u64..points.len() {
+        lx = pe_math.f32_min(lx, points[i][0u64])
+        lz = pe_math.f32_min(lz, points[i][1u64])
+        hx = pe_math.f32_max(hx, points[i][0u64])
+        hz = pe_math.f32_max(hz, points[i][1u64])
+    }
+    if !std.f32.is_finite(lx) { return ([0.0f32, 0.0f32], [0.0f32, 0.0f32]) }
+    ([lx, lz], [hx, hz])
+}
+
+/// Determine which spatial partitions a single modifier touches.
+pub fn modifier_partitions(spec: TerrainSpec, grid: PartitionGrid, modifier: TerrainModifier) -> Vec<PartitionCoord> {
+    match modifier {
+        .Landform { m } => match region_bounds_opt(spec, m.region_id) {
+            .Some((lo, hi, margin)) => grid.overlapping_xz(lo, hi, margin)
+            .None => grid.all_coords()
+        }
+        .Erosion { m } => match region_bounds_opt(spec, m.region_id) {
+            .Some((lo, hi, margin)) => grid.overlapping_xz(lo, hi, margin + 8.0f32)
+            .None => grid.all_coords()
+        }
+        .Pad { m } => {
+            if m.shape is .Some(sh) {
+                let (lo, hi) = sh.aabb_xz()
+                grid.overlapping_xz(lo, hi, m.skirt_width + 2.0f32)
+            } else if region_bounds_opt(spec, m.region_id) is .Some((lo, hi, margin)) {
+                grid.overlapping_xz(lo, hi, pe_math.f32_max(margin, m.skirt_width) + 2.0f32)
+            } else {
+                grid.all_coords()
+            }
+        }
+        .Road { m } => {
+            let pts = Vec.with_capacity<[f32; 2]>(m.waypoints.len() + 2u64)
+            for i in 0u64..m.waypoints.len() { pts.push(m.waypoints[i]) }
+            push_anchor_pt(spec, m.from, mut pts)
+            push_anchor_pt(spec, m.to, mut pts)
+            if pts.len() < 2u64 { return grid.all_coords() }
+            let (lo, hi) = points_aabb_2d(pts.view_of())
+            let sb_pad: f32 = if m.auto_switchback { 64.0f32 } else { 0.0f32 }
+            grid.overlapping_xz(lo, hi, m.width + m.clearance_margin + sb_pad)
+        }
+        .River { m } => match m.source {
+            .AutoFlow { .. } => grid.all_coords()
+            .Spline { points } => {
+                let (lo, hi) = points_aabb_2d(points.view_of())
+                grid.overlapping_xz(lo, hi, m.width + m.depth * 2.0f32 + 4.0f32)
+            }
+        }
+        .Lake { m } => {
+            if m.shape is .Some(sh) {
+                let (lo, hi) = sh.aabb_xz()
+                grid.overlapping_xz(lo, hi, m.depth * 2.0f32 + 4.0f32)
+            } else if region_bounds_opt(spec, m.region_id) is .Some((lo, hi, margin)) {
+                grid.overlapping_xz(lo, hi, margin + m.depth * 2.0f32 + 4.0f32)
+            } else {
+                grid.all_coords()
+            }
+        }
+        .Cave { m } => {
+            let max_r = m.radius
+            for i in 0u64..m.radii.len() { max_r = pe_math.f32_max(max_r, m.radii[i]) }
+            let pts = Vec.with_capacity<[f32; 2]>(m.points.len())
+            for i in 0u64..m.points.len() { pts.push([m.points[i][0u64], m.points[i][2u64]]) }
+            let (lo, hi) = points_aabb_2d(pts.view_of())
+            grid.overlapping_xz(lo, hi, max_r + m.roughness_amplitude + 4.0f32)
+        }
+        .Arch { m } => {
+            let pts: [[f32; 2]; 2] = [[m.start[0u64], m.start[2u64]], [m.end[0u64], m.end[2u64]]]
+            let (lo, hi) = points_aabb_2d(pts)
+            grid.overlapping_xz(lo, hi, m.width + m.thickness + m.roughness_amplitude + 4.0f32)
+        }
+        .Overhang { m } => {
+            let (lo, hi) = points_aabb_2d(m.points.view_of())
+            grid.overlapping_xz(lo, hi, m.depth + m.lip_thickness + m.roughness_amplitude + 4.0f32)
+        }
+        .Boolean { m } => {
+            let reach = pe_math.f32_max(pe_math.f32_max(m.size[0u64], m.size[1u64]), m.size[2u64]) + m.smooth_k + 4.0f32
+            let c = [m.center[0u64], m.center[2u64]]
+            grid.overlapping_xz(c, c, reach)
+        }
+        .Noise3d { m } => match region_bounds_opt(spec, m.region_id) {
+            .Some((lo, hi, margin)) => grid.overlapping_xz(lo, hi, margin + m.amplitude + 2.0f32)
+            .None => grid.all_coords()
+        }
+        .Remesh { m } => match region_bounds_opt(spec, m.region_id) {
+            .Some((lo, hi, margin)) => grid.overlapping_xz(lo, hi, margin)
+            .None => grid.all_coords()
+        }
+        .Weights { .. } => grid.all_coords()
+        .Paint { m } => {
+            let (lo, hi) = points_aabb_2d(m.points.view_of())
+            grid.overlapping_xz(lo, hi, m.radius + 2.0f32)
+        }
+    }
+}
+
+priv fn push_anchor_pt(spec: TerrainSpec, anchor: SpatialAnchor, mut pts: Vec<[f32; 2]>) {
+    match anchor {
+        .Point { pos } => pts.push(pos)
+        .Named { name } => {
+            if spec.region_view(name) is .Some(r) {
+                pts.push(r.shape.center_xz())
+            } else if find_pad_center(spec, name) is .Some(pc) {
+                pts.push(pc)
+            }
+        }
+    }
+}
+
+/// Deterministic set of partition coordinates (sorted unique) requiring 3D volumetric SDF meshing.
+pub fn volumetric_partitions(spec: TerrainSpec, grid: PartitionGrid) -> Vec<PartitionCoord> {
+    let keys = Vec.new<u64>()
+    for i in 0u64..spec.modifiers.len() {
+        let m = spec.modifiers[i]
+        if m.is_volumetric_3d() {
+            let coords = modifier_partitions(spec, grid, m)
+            for j in 0u64..coords.len() {
+                keys.push(coords[j].key())
+            }
+        }
+    }
+    dedup_sorted_coords(mut keys)
+}
+
+pub fn coords_contains(coords: [PartitionCoord], target: PartitionCoord) -> bool {
+    let tk = target.key()
+    for i in 0u64..coords.len() {
+        if coords[i].key() == tk { return true }
+    }
+    false
+}
+
+priv fn dedup_sorted_coords(mut keys: Vec<u64>) -> Vec<PartitionCoord> {
+    sort_u64_asc(mut keys)
+    let out = Vec.new<PartitionCoord>()
+    for i in 0u64..keys.len() {
+        if i == 0u64 || keys[i] != keys[i - 1u64] {
+            let k = keys[i]
+            out.push(PartitionCoord {
+                x: (k & 0xffff_ffffu64).to_u32()
+                z: (k >> 32u64).to_u32()
+            })
+        }
+    }
+    out
+}
+
+/// Summary plan returned by `terrain.plan`.
+pub struct TerrainPlan {
+    pub id: str
+    pub grid: PartitionGrid
+    pub total_partitions: u32
+    pub volumetric_partitions: u64
+    pub projected_partitions: u64
+    pub digests: PrefixDigests
+    pub reusable_prefix: u64
+    pub dirty_partitions: u64
+    pub modifier_counts: pe_codec.SortedMap<u64>
+}
+
+pub fn TerrainPlan.build(spec: TerrainSpec, previous: Option<PrefixDigests>) -> TerrainPlan {
+    let grid = PartitionGrid.from_spec(spec)
+    let digests = PrefixDigests.compute(spec)
+    let reusable_prefix: u64 = match previous {
+        .Some(prev) => digests.reusable_prefix_len(prev)
+        .None => 0u64
+    }
+    let vol = volumetric_partitions(spec, grid)
+    let total = grid.total()
+
+    let dirty_partitions: u64 = match previous {
+        .None => total.to_u64()
+        .Some(prev) => {
+            if digests.base != prev.base {
+                total.to_u64()
+            } else {
+                let dkeys = Vec.new<u64>()
+                for i in reusable_prefix..spec.modifiers.len() {
+                    let coords = modifier_partitions(spec, grid, spec.modifiers[i])
+                    for j in 0u64..coords.len() { dkeys.push(coords[j].key()) }
+                }
+                dedup_sorted_coords(mut dkeys).len()
+            }
+        }
+    }
+
+    let modifier_counts = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..spec.modifiers.len() {
+        let kn = spec.modifiers[i].kind_name()
+        let cur: u64 = modifier_counts.get_cloned(kn) ?? 0u64
+        let _ = modifier_counts.insert(kn.clone(), cur + 1u64)
+    }
+
+    let proj = if total.to_u64() >= vol.len() { total.to_u64() - vol.len() } else { 0u64 }
+    TerrainPlan {
+        id: spec.id.clone()
+        grid
+        total_partitions: total
+        volumetric_partitions: vol.len()
+        projected_partitions: proj
+        digests: move digests
+        reusable_prefix
+        dirty_partitions
+        modifier_counts: move modifier_counts
+    }
+}
+
+pub fn TerrainPlan.to_json(p: TerrainPlan) -> std.json.Value {
+    let ks = Vec.with_capacity<str>(9u64)
+    let vs = Vec.with_capacity<std.json.Value>(9u64)
+    jpush_kv(mut ks, mut vs, "id", jstr(p.id))
+    jpush_kv(mut ks, mut vs, "grid", p.grid.to_json())
+    jpush_kv(mut ks, mut vs, "totalPartitions", ju32(p.total_partitions))
+    jpush_kv(mut ks, mut vs, "volumetricPartitions", ju64(p.volumetric_partitions))
+    jpush_kv(mut ks, mut vs, "projectedPartitions", ju64(p.projected_partitions))
+    jpush_kv(mut ks, mut vs, "digests", p.digests.to_json())
+    jpush_kv(mut ks, mut vs, "reusablePrefix", ju64(p.reusable_prefix))
+    jpush_kv(mut ks, mut vs, "dirtyPartitions", ju64(p.dirty_partitions))
+    let mk = Vec.with_capacity<str>(p.modifier_counts.len())
+    let mv = Vec.with_capacity<std.json.Value>(p.modifier_counts.len())
+    let mkeys = p.modifier_counts.keys_cloned()
+    for i in 0u64..mkeys.len() {
+        let k = mkeys[i]
+        let cnt = p.modifier_counts.get_cloned(k) ?? 0u64
+        jpush_kv(mut mk, mut mv, k, ju64(cnt))
+    }
+    jpush_kv(mut ks, mut vs, "modifierCounts", jobj(move mk, move mv))
+    jobj(move ks, move vs)
+}

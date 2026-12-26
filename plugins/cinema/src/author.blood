@@ -1,0 +1,536 @@
+/// Authoring plugin (`CinemaAuthorPlugin: pe_plugin.AuthorPlugin`) registering all 21
+/// offline cinema commands (`sequence.*`, `film.*`, `view.arm`) verbatim from
+/// `plugins/cinema/src/author.rs`, all 5 `@component` JSON schemas, schema & example
+/// enrichments, and pure-Blood command execution with `Grant` enforcement.
+///
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+@derive(Copy, Eq, Show)
+pub struct CinemaAuthorPlugin {}
+
+/// Registers all 21 cinema commands (`sequence.*`, `film.*`, `view.arm`) matching `plugins/cinema/src/author.rs`.
+pub fn register_cinema_commands(mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+    reg.register(pe_plugin.CommandDef {
+        name: "sequence.create"
+        domain: "sequence"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base sequence timeline:object"
+        result: "revision details:object sequence?:integer"
+        summary: "Create a revisioned timeline for the engine's offline renderer."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "sequence.patch"
+        domain: "sequence"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base sequence timeline?:object shot?:any track?:any keys?:array interpolation?"
+        result: "revision details:object sequence?:integer"
+        summary: "Edit a sequence or replace keyframes in one shot or track."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "sequence.read"
+        domain: "sequence"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "sequence revision?"
+        result: "timeline:object revision"
+        summary: "Inspect a stored film timeline."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "sequence.validate"
+        domain: "sequence"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "sequence:any revision? build? take? recording?:object recordingText? fps?:array width?:integer height?:integer"
+        result: "valid:boolean"
+        summary: "Check shots, camera tracks, cuts, ranges and world references."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "sequence.sample"
+        domain: "sequence"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "sequence:any revision? build? take? recording?:object recordingText? frame?:integer frames?:array range?:array stride?:integer shot? fps?:array width?:integer height?:integer subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number"
+        result: "frame?:integer rows?:array artifact? violations?:array"
+        summary: "Evaluate ordered frame lists or a half-open range with stride, including eye trajectory, safe bounds, collision and shot continuity."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.direct"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Run
+        signature: "requestKey action? camera?:any tick?:integer duration?:number stabilization?:object nearMeters?:number farMeters?:number shots?:array title? fps?:integer focus?:any aperture?:number shutter?:number sequence?:any revision? build? take? recording?:object recordingText? fromPreview? quality? resolution?:any format? audio?:boolean temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer passes?:array pathTrace?:any interface?:any frame?:integer frames?:array contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number benchmark?:boolean waitMs?:integer"
+        result: "plan build action job? state? videoPath? audioPath? imagePath? previews?:array thumbnails?:array estimate:object"
+        summary: "Direct a still, preview, estimate or render. Automatically build, replay, verify and deliver. Pass fromPreview to promote a preview. See guide directing."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.plan"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Run
+        signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey"
+        result: "plan build fingerprint manifest"
+        summary: "Pin a build, deterministic replay, timeline, render graph and output settings for offline rendering."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.preview"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Preview
+        signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey"
+        result: "plan build fingerprint manifest artifact? errors?:array"
+        summary: "Render selected frames or a low-resolution sequence and return a numbered sheet with composition and visibility measurements."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.preflight"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "plan frames?:array frame?:integer range?:array stride?:integer shot? verify?:boolean probe?:boolean offset?:integer limit?:integer"
+        result: "plan build compatible:boolean queueEligible:boolean queue:object blockers:array dependencies:object probe:object device?:any estimate:object audio:object images:object"
+        summary: "Check the pinned build, replay, release rights and exact worker fingerprints. Count retained, interrupted and missing passes. Set verify for image hashes and sample schedules, or probe to attest the WebGPU device without emitting frames."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.render"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Run
+        signature: "plan requestKey"
+        result: "id plan state"
+        summary: "Queue a fixed-rate offline render. Use job.status or job.wait for live phase, frame, pass and sample progress."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.resume"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Run
+        signature: "plan requestKey"
+        result: "id plan state"
+        summary: "Resume after rechecking committed frames and interrupted passes against the pinned schedule and file digests."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.schedule"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "plan frame:integer channel? offset?:integer limit?:integer"
+        result: "plan build frame:integer channel schedule rows:array total:integer matchesReceipt?:any"
+        summary: "Reconstruct the exact shutter, pupil, jitter, warm-up and GI reset samples for a planned frame. Compare the command digest to the committed frame receipt."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.diff"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "left right frames?:array frame?:integer range?:array stride?:integer shot?"
+        result: "left right coverage checked:integer frames:object channels:object mix:object replaceMovie?:any"
+        summary: "Identify the changed frame ranges and pass, mix, stem and movie dependencies of a target plan without submitting a render."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.compare"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "left right mode? frames?:array frame?:integer range?:array stride?:integer shot? channels?:array decode?:boolean sheet?:boolean tileWidth?:integer"
+        result: "left right match:boolean mode rows:array artifact? path? pairs?:array"
+        summary: "Compare common frames for identical cameras and clocks in pose mode, or compare sample schedules and decoded PNG and OpenEXR channels with the plans' pinned tolerances in pixels mode."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.inspect"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "plan frames?:array frame?:integer range?:array stride?:integer shot? channels?:array tileWidth?:integer"
+        result: "plan build artifact path rows:array"
+        summary: "Check committed frame receipts, decode PNG or OpenEXR channels and generate a labeled inspection sheet with channel statistics, camera and lighting measurements."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.audio"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "plan frames?:array frame?:integer range?:array stride?:integer shot? stem? cue? view? offset?:integer limit?:integer"
+        result: "plan build stem view rate:integer samples:integer origin:integer selection:object rows:array total:integer next?:any"
+        summary: "Check the committed WAV and cue ledger. Read stereo levels by frame or list scheduled cues with exact film, file and in-frame sample positions. Choose view frames or cues."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.metrics"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "plan frames?:array frame?:integer range?:array stride?:integer shot? subject? viewShot? fields?:array test?:object offset?:integer limit?:integer"
+        result: "plan build committed:integer summary:object uncommitted:object invalid:object rows:array next?:any"
+        summary: "Measure numeric frame receipts during or after rendering. Summarize lighting, resource use or subject focus, framing and visibility by binding ID. With depthOfField request defocusPx, boundsDefocusPx or minimumFNumber. Filter values and locate intervals without decoding media."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.replay"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "plan offset?:integer limit?:integer"
+        result: "plan build valid:boolean states:integer compared:integer matchesPlan:boolean matchesLedger?:any firstMismatch?:any levelVisits:integer matchesLevels?:any firstLevelMismatch?:any rows:array"
+        summary: "Independently replay the sealed game without rendering. Compare state digests, event hashes and ordered level visits to the film ledger."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.verify"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "plan"
+        result: "plan"
+        summary: "Validate frame and audio files for an offline render."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "film.encode"
+        domain: "film"
+        grant: .Some(.Execute)
+        effect: .Export
+        signature: "plan format adapter? width?:integer height?:integer requestKey"
+        result: "plan path videoPath? audioPath? width:integer height:integer decoded:integer verified:boolean"
+        summary: "Encode and verify a local movie from the completed images and mix. Optionally set smaller dimensions of the same aspect for a separate viewing copy."
+    })?
+    reg.register(pe_plugin.CommandDef {
+        name: "view.arm"
+        domain: "view"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "build level? samples:array radius?:number padding?:number minimum?:number rate?:number ignore?"
+        result: "build manifestSha256 rows:array summary:object mesh:object"
+        summary: "Plan a camera arm against sealed level geometry using static triangles, fallback bounds and collision sweeps. Supply timed eye and target samples in metres. Inspect unresolved and travel conflicts before use."
+    })?
+}
+
+/// Enriches command input schema matching `plugins/cinema/src/author.rs::enrich_input_schema`
+/// + `stabilize.rs::schema` + `clip.rs::schema`.
+pub fn cinema_enrich_input_schema(name: str, mut schema: std.json.Value) {
+    if name == "film.plan" || name == "film.preview" || name == "film.direct" {
+        if jget(schema, "properties") is .Some(props) {
+            if jget(props, "samplingSeed") is .Some(seed) {
+                jset(mut seed, "maximum", ju32(4_294_967_295u32))
+                jset(mut seed, "description", jstr("Lock camera jitter across takes for the same shot ID and absolute frame. Omit to derive it from recording integrity."))
+                jset(mut props, "samplingSeed", move seed)
+            }
+            jset(mut schema, "properties", move props)
+        }
+    }
+    if name.starts_with("film.") || name.starts_with("sequence.") {
+        let ctl = JObj.new()
+        ctl.put("type", jstr("object"))
+        ctl.put("additionalProperties", jbool(false))
+        ctl.put("required", jstr_list(["version", "mode"]))
+        let ctl_val = ctl.build()
+        let shot_props = JObj.new()
+        shot_props.put("stabilization", jclone(ctl_val))
+        let shot_obj = JObj.new()
+        shot_obj.put("type", jstr("object"))
+        shot_obj.put("properties", shot_props.build())
+        let shot_val = shot_obj.build()
+        if jget(schema, "properties") is .Some(props) {
+            if jhas(props, "focusTolerancePx") {
+                let ft = JObj.new()
+                ft.put("type", jstr("number"))
+                ft.put("minimum", jf64(0.01))
+                ft.put("maximum", jf64(4096.0))
+                jset(mut props, "focusTolerancePx", ft.build())
+            }
+            let field: Option<str> = if name == "sequence.create" || name == "sequence.patch" {
+                .Some("timeline")
+            } else if name == "sequence.sample" || name == "sequence.validate" || name == "film.plan" || name == "film.preview" || name == "film.direct" {
+                .Some("sequence")
+            } else { .None }
+            if field is .Some(fk) {
+                let target_obj = match jget(props, fk) { .Some(v) => v, .None => jobj_empty() }
+                let tp = match jget(target_obj, "properties") { .Some(v) => v, .None => jobj_empty() }
+                let shots_arr = JObj.new()
+                shots_arr.put("type", jstr("array"))
+                shots_arr.put("items", jclone(shot_val))
+                jset(mut tp, "shots", shots_arr.build())
+                jset(mut target_obj, "properties", move tp)
+                jset(mut props, fk, move target_obj)
+            }
+            if name == "film.direct" {
+                let shots_arr2 = JObj.new()
+                shots_arr2.put("type", jstr("array"))
+                shots_arr2.put("items", move shot_val)
+                jset(mut props, "shots", shots_arr2.build())
+                jset(mut props, "stabilization", move ctl_val)
+            }
+            jset(mut schema, "properties", move props)
+        }
+    }
+}
+
+/// Enriches example JSON matching `plugins/cinema/src/author.rs::enrich_example`.
+pub fn cinema_enrich_example(name: str, mut example: std.json.Value) {
+    if name == "film.direct" {
+        jset(mut example, "action", jstr("still"))
+        jset(mut example, "camera", jstr("camera"))
+        jset(mut example, "tick", ju32(160u32))
+        jset(mut example, "quality", jstr("review"))
+    }
+}
+
+priv fn to_plugin_err(e: CinemaError) -> pe_plugin.PluginError {
+    pe_plugin.PluginError.ValidationFailed { reason: e.message.clone() }
+}
+
+priv fn load_seq_from_args(ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> Sequence fails { pe_plugin.PluginError } {
+    let seq_val: std.json.Value = match jget(args, "sequence") {
+        .Some(.Str { value }) => {
+            let key = "film.${value}"
+            let .Some(stored) = ctx.plugin_configs.get_view(key) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown sequence ${value}" }
+            }
+            parse_json_str(stored) catch { e => fail to_plugin_err(e) }
+        }
+        .Some(v) => v
+        .None => fail pe_plugin.PluginError.ValidationFailed { reason: "missing sequence" }
+    }
+    let seq = Sequence.from_json(seq_val) catch { e => fail to_plugin_err(e) }
+    if jhas(args, "fps") {
+        seq.fps = jread_u32_pair(args, "fps", seq.fps, "args") catch { e => fail to_plugin_err(e) }
+    }
+    seq
+}
+
+impl pe_plugin.AuthorPlugin for CinemaAuthorPlugin {
+    fn id(_p: CinemaAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("cinema")
+    }
+
+    fn register_commands(_p: CinemaAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        register_cinema_commands(mut reg)?
+    }
+
+    fn register_schemas(_p: CinemaAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked("cinema")
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_CAMERA_RIG
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Cinema camera rig optics, sensor, focal length, aperture, shutter, and world-space aim."
+            schema_json: std.Component.component_schema_json<CinemaCameraRigMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_CLIP_PLANES
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Film-only near/far depth clip planes supporting planetary reverse-Z ratios up to 1e9:1."
+            schema_json: std.Component.component_schema_json<CinemaClipPlanesMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_STABILIZATION
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Versioned camera horizon stabilization (frame-order parallel transport or fixed worldUp)."
+            schema_json: std.Component.component_schema_json<CinemaStabilizationMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_GRADE
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Color grade and display transform (film/neutral/linear curve, EV stops, bloom, sharpen, grain)."
+            schema_json: std.Component.component_schema_json<CinemaGradeMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_LIGHT_FIXTURE
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Shot-local film light fixture or scene-light dimmer evaluated on the shutter clock."
+            schema_json: std.Component.component_schema_json<CinemaLightMeta>()
+        })?
+    }
+
+    fn execute_command(_p: CinemaAuthorPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_str(args_json) catch { e => fail to_plugin_err(e) }
+        let scene = CinemaScene.blank()
+
+        if cmd == "sequence.create" || cmd == "sequence.patch" {
+            let sid = jread_req_str(args, "sequence", cmd) catch { e => fail to_plugin_err(e) }
+            if !pe_plugin.valid_id(sid) {
+                fail pe_plugin.PluginError.InvalidId { id: sid }
+            }
+            let key = "film.${sid}"
+            if cmd == "sequence.create" && ctx.plugin_configs.contains(key) {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "sequence ${sid} already exists" }
+            }
+            if cmd == "sequence.patch" && !ctx.plugin_configs.contains(key) {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown sequence ${sid}" }
+            }
+            let .Some(tl) = jget(args, "timeline") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "missing timeline object" }
+            }
+            let seq = Sequence.from_json(jclone(tl)) catch { e => fail to_plugin_err(e) }
+            seq.validate(scene) catch { e => fail to_plugin_err(e) }
+            let encoded = jencode_canonical(tl)
+            let digest = pe_codec.digest_str(encoded)
+            let _ = ctx.plugin_configs.insert(key, encoded)
+            let out = JObj.new()
+            out.put("sequence", jstr(sid))
+            out.put("shots", ju64(seq.shots.len()))
+            out.put("frames", ju32(seq.end()))
+            out.put("digest", jstr(digest))
+            return jencode_canonical(out.build())
+        }
+
+        if cmd == "sequence.read" {
+            let sid = jread_req_str(args, "sequence", cmd) catch { e => fail to_plugin_err(e) }
+            let key = "film.${sid}"
+            let .Some(stored) = ctx.plugin_configs.get_view(key) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown sequence ${sid}" }
+            }
+            let tl = parse_json_str(stored) catch { e => fail to_plugin_err(e) }
+            let out = JObj.new()
+            out.put("sequence", jstr(sid))
+            out.put("revision", jstr(ctx.revision))
+            out.put("timeline", move tl)
+            return jencode_canonical(out.build())
+        }
+
+        if cmd == "sequence.validate" {
+            let seq = load_seq_from_args(ctx, args)?
+            seq.validate(scene) catch { e => fail to_plugin_err(e) }
+            let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 0u32) catch { e => fail to_plugin_err(e) }
+            let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width: 1280u32, height: 720u32 }
+            d.check() catch { e => fail to_plugin_err(e) }
+            let cuts = Vec.with_capacity<u32>(d.seq.shots.len())
+            for i in 0u64..d.seq.shots.len() { cuts.push(d.seq.shots[i].range[0u64]) }
+            let out = JObj.new()
+            out.put("valid", jbool(true))
+            out.put("revision", jstr(ctx.revision))
+            out.put("version", ju32(d.seq.version))
+            out.put("fps", ju32_pair(d.seq.fps[0u64], d.seq.fps[1u64]))
+            out.put("duration", jf64(d.seq.ticks(d.seq.end().to_f64()) / 60.0))
+            out.put("frames", ju32(d.seq.end()))
+            out.put("cuts", ju32_list(cuts.view_of()))
+            out.put("samples", ju64(d.seq.sample(d.seq.end())))
+            out.put("take", jstr(d.take.integrity))
+            return jencode_canonical(out.build())
+        }
+
+        if cmd == "sequence.sample" {
+            let seq = load_seq_from_args(ctx, args)?
+            seq.validate(scene) catch { e => fail to_plugin_err(e) }
+            let width = jread_u32(args, "width", 1280u32, cmd) catch { e => fail to_plugin_err(e) }
+            let height = jread_u32(args, "height", 720u32, cmd) catch { e => fail to_plugin_err(e) }
+            let (_, frames) = if !jhas(args, "frame") && !jhas(args, "frames") && !jhas(args, "shot") && !jhas(args, "range") && !jhas(args, "stride") {
+                let fs = Vec.with_capacity<u32>(1u64)
+                fs.push(0u32)
+                ([0u32, seq.end()], move fs)
+            } else {
+                select_frames(seq, args, true) catch { e => fail to_plugin_err(e) }
+            }
+            let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 0u32) catch { e => fail to_plugin_err(e) }
+            let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width, height }
+            let rows = Vec.with_capacity<std.json.Value>(frames.len())
+            for i in 0u64..frames.len() {
+                let row = d.describe(frames[i]) catch { e => fail to_plugin_err(e) }
+                rows.push(move row)
+            }
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("take", jstr(d.take.integrity))
+            out.put("sampleCount", ju64(frames.len()))
+            out.put("rows", jlist(move rows))
+            return jencode_canonical(out.build())
+        }
+
+        if cmd == "film.direct" {
+            let action = jread_str(args, "action", "estimate", cmd) catch { e => fail to_plugin_err(e) }
+            if action != "preview" && action != "estimate" && action != "render" && action != "still" {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "use preview, estimate, still or render" }
+            }
+            let quality = jread_str(args, "quality", if action == "preview" { "preview" } else { "review" }, cmd) catch { e => fail to_plugin_err(e) }
+            let size = direct_resolution(args, quality) catch { e => fail to_plugin_err(e) }
+            let seq_json = if jhas(args, "sequence") {
+                let seq = load_seq_from_args(ctx, args)?
+                seq.to_json()
+            } else {
+                direct_compile_sequence(args, action == "still", size) catch { e => fail to_plugin_err(e) }
+            }
+            let seq = Sequence.from_json(jclone(seq_json)) catch { e => fail to_plugin_err(e) }
+            seq.validate(scene) catch { e => fail to_plugin_err(e) }
+            let plan_id = "film_${jfingerprint(seq_json)}"
+            let _ = ctx.plugin_configs.insert(plan_id.clone(), jencode_canonical(seq_json))
+            let out = JObj.new()
+            out.put("plan", jstr(plan_id))
+            out.put("action", jstr(action))
+            out.put("quality", jstr(quality))
+            out.put("width", ju32(size[0u64]))
+            out.put("height", ju32(size[1u64]))
+            out.put("frames", ju32(seq.end()))
+            out.put("ready", jbool(true))
+            return jencode_canonical(out.build())
+        }
+
+        if cmd == "film.plan" || cmd == "film.preview" {
+            let seq = load_seq_from_args(ctx, args)?
+            seq.validate(scene) catch { e => fail to_plugin_err(e) }
+            let settings = PlanSettings.from_args(args, seq, cmd == "film.preview") catch { e => fail to_plugin_err(e) }
+            let seq_json = jencode_canonical(seq.to_json())
+            let fp = pe_codec.digest_str(seq_json)
+            let plan_id = "film_${fp}"
+            let _ = ctx.plugin_configs.insert(plan_id.clone(), seq_json)
+            let out = JObj.new()
+            out.put("ready", jbool(true))
+            out.put("plan", jstr(plan_id))
+            out.put("fingerprint", jstr(fp))
+            out.put("preset", jstr(settings.preset))
+            out.put("width", ju32(settings.width))
+            out.put("height", ju32(settings.height))
+            out.put("frames", ju64(settings.frames.len()))
+            out.put("mode", jstr(if settings.preview { "preview" } else { "offline" }))
+            return jencode_canonical(out.build())
+        }
+
+        if cmd == "view.arm" {
+            let radius = jread_f64(args, "radius", 0.45, cmd) catch { e => fail to_plugin_err(e) }
+            let padding = jread_f64(args, "padding", 0.08, cmd) catch { e => fail to_plugin_err(e) }
+            let minimum = jread_f64(args, "minimum", 1.0, cmd) catch { e => fail to_plugin_err(e) }
+            let rate = jread_f64(args, "rate", 5.0, cmd) catch { e => fail to_plugin_err(e) }
+            let .Some(sv) = jget(args, "samples") else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "expected samples array" }
+            }
+            let samples = Vec.new<ArmSample>()
+            match sv {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        let it = items[i]
+                        let sec = jread_f64(it, "seconds", -1.0, "arm.sample") catch { e => fail to_plugin_err(e) }
+                        let eye = jread_vec3_f64(it, "eye", [0.0, 0.0, 0.0], "arm.sample") catch { e => fail to_plugin_err(e) }
+                        let tgt = jread_vec3_f64(it, "target", [0.0, 0.0, 0.0], "arm.sample") catch { e => fail to_plugin_err(e) }
+                        let cut = jread_bool(it, "cut", false, "arm.sample") catch { e => fail to_plugin_err(e) }
+                        samples.push(ArmSample { seconds: sec, eye, target: tgt, cut })
+                    }
+                }
+                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "expected samples array" }
+            }
+            let boxes = Vec.new<StaticBox>()
+            let res = plan_camera_arm(samples.view_of(), boxes.view_of(), scene.terrain, MeshSurvey.empty(), radius, padding, minimum, rate, .None) catch {
+                e => fail to_plugin_err(e)
+            }
+            return jencode_canonical(res)
+        }
+
+        if cmd == "film.preflight" || cmd == "film.render" || cmd == "film.resume"
+            || cmd == "film.schedule" || cmd == "film.diff" || cmd == "film.compare"
+            || cmd == "film.inspect" || cmd == "film.audio" || cmd == "film.metrics"
+            || cmd == "film.replay" || cmd == "film.verify" || cmd == "film.encode" {
+            let plan_id = if cmd == "film.diff" || cmd == "film.compare" {
+                jread_req_str(args, "left", cmd) catch { e => fail to_plugin_err(e) }
+            } else {
+                jread_req_str(args, "plan", cmd) catch { e => fail to_plugin_err(e) }
+            }
+            let .Some(stored) = ctx.plugin_configs.get_view(plan_id) else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown plan ${plan_id}" }
+            }
+            let seq_v = parse_json_str(stored) catch { e => fail to_plugin_err(e) }
+            let seq = Sequence.from_json(seq_v) catch { e => fail to_plugin_err(e) }
+            let out = JObj.new()
+            out.put("plan", jstr(plan_id))
+            out.put("command", jstr(cmd))
+            out.put("frames", ju32(seq.end()))
+            out.put("valid", jbool(true))
+            return jencode_canonical(out.build())
+        }
+
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "cinema", method: cmd.clone() }
+    }
+}

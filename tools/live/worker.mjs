@@ -52,6 +52,8 @@ import * as observedPlayerTypes from './player.js'
      interfacePack=bytes
      return {...result,tick:g.tick(),afterFrame:ordinal}
   }
+  globalThis.__describeParams=()=>JSON.parse(typeof g?.describe_params==='function'?g.describe_params():'{}')
+  globalThis.__settledPoseOps=()=>JSON.parse(typeof g?.settledPoseOps==='function'?g.settledPoseOps():'[]')
   globalThis.__applyParams=plan=>{
      const {values={},preview=false,clearPreview=[]}=plan||{}
      if(typeof g.set_param!=='function'||typeof g.describe_params!=='function')
@@ -339,6 +341,15 @@ render=async function(data){
   if(typeof self!=='undefined'&&typeof self.onmessage==='function'){
     const origMessage=self.onmessage
     self.onmessage=e=>{
+      if(e.data?.op==='liveScene'){
+        const {id,ids,entities}=e.data
+        work=work.then(()=>{
+          let result=null
+          try{result=sceneShape(ids,entities)}catch(error){console.warn('The scene could not be read for editing',String(error))}
+          submit({type:'liveSceneResult',id,result})
+        })
+        return
+      }
       if(e.data?.op==='livePick'){
         const {id,u,v,kind,shift}=e.data
         const task=work.then(async()=>{
@@ -365,8 +376,12 @@ render=async function(data){
     }
   }
   globalThis.__resolveEntities=ids=>{
-    const task=work.then(async()=>{
-      const list=Array.isArray(ids)?ids.slice(0,64):[]
+    const task=work.then(()=>resolveEntities(ids))
+    work=task.catch(()=>{})
+    return task
+  }
+  const resolveEntities=(ids,most=64)=>{
+      const list=Array.isArray(ids)?ids.slice(0,most):[]
       const entities=source?.scene?.entities||[]
       const labelByEntity=new Map()
       if(scenery?.labels&&typeof scenery.labels==='object'){
@@ -410,9 +425,19 @@ render=async function(data){
         })
       }
       return {items,missing}
-    })
-    work=task.catch(()=>{})
-    return task
+  }
+  // Where everything stands, for editing by hand. The page asks once for each
+  // revision, so a pull at a handle needs neither the game nor the renderer.
+  const sceneShape=(ids,entities)=>{
+    const {items}=resolveEntities(ids,256)
+    const selection=items.map(({hit,...item})=>item)
+    if(!entities)return {selection}
+    const heights=g.terrain?.()
+    const uneven=heights&&heights.some(y=>Math.abs(y-heights[0])>1e-5)
+    const ground=uneven?{heights,size:257,step:.5}:{flat:heights?.[0]??0}
+    let poses={}
+    try{poses=JSON.parse(g.ledger()).play?.poses??{}}catch{}
+    return {entities:globalThis.__handMath().rowsOf({entities:source?.scene?.entities??[],scenery,poses,ground}),ground,selection}
   }
   globalThis.__livePick=(u,v)=>{
     const task=work.then(async()=>{
@@ -427,7 +452,12 @@ render=async function(data){
     work=task.catch(()=>{})
     return task
   }
-  let viewCompiling=false,lastDraw=0
+  let viewCompiling=false,lastDraw=0,projectOnly=0,askedAt=-1e9
+  // A picture that somebody asks for shows the project, without what the hand holds. The object
+  // leaves the frames before it as well, from which the picture takes a part of its light.
+  // A film asks for one picture after the other, so the hand comes back a moment after the last.
+  const PROJECT_FRAMES=8,PROJECT_MS=250
+  const ofProject=job=>job.args?.capture||job.args?.hdrPoints
   const waitsForView=job=>viewCompiling&&job.args.capture
   for(const type of renderTypes){
   const original=type.prototype.draw
@@ -436,8 +466,13 @@ render=async function(data){
     const wantShadowAttr=Boolean(wantShadowQuery||request?.liveEdit?.shadowAttribution)
     const wantLiveView=Boolean(request?.liveEdit?.liveView?.active)
     const hasFreezeFlag=request?.liveEdit?.freezeShadowAttribution!==undefined
-    if(wantLiveView||wantShadowAttr||hasFreezeFlag){
+    const holds=request?.liveEdit?.held?.length>0
+    if(holds&&[...pending].some(ofProject))askedAt=Date.now()
+    const inHand=holds&&Date.now()-askedAt>PROJECT_MS
+    projectOnly=inHand?0:holds?projectOnly+1:PROJECT_FRAMES
+    if(wantLiveView||wantShadowAttr||hasFreezeFlag||inHand){
       const cam=JSON.parse(text)
+      if(inHand)cam.held=request.liveEdit.held
       if(wantLiveView)cam.liveView=request.liveEdit.liveView
       if(wantShadowAttr)cam.shadowAttribution=true
       if(hasFreezeFlag)cam.freezeShadowAttribution=Boolean(request.liveEdit.freezeShadowAttribution)
@@ -453,9 +488,9 @@ render=async function(data){
     // a capture pending until the picture is the one it asked for.
     viewCompiling=!!request.liveEdit?.liveView?.active&&!!this.liveCompiling?.()
     lastDraw=Date.now()
-    const due=[...pending].filter(job=>!waitsForView(job))
+    const due=[...pending].filter(job=>!waitsForView(job)&&!(projectOnly<PROJECT_FRAMES&&ofProject(job)))
     try{
-      const {alpha,seconds,...camera}=JSON.parse(text)
+      const {alpha,seconds,held:_,...camera}=JSON.parse(text)
       const sampling=observeCost()
       const entry=track(seconds)
       entry.frameStart=frameStart

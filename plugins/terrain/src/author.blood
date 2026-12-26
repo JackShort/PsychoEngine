@@ -1,0 +1,717 @@
+/// Unified pure-Blood authoring plugin (`TerrainAuthorPlugin: pe_plugin.AuthorPlugin`)
+/// registering all 5 Mesh Terrain authoring commands (`terrain.plan`, `terrain.build`,
+/// `terrain.inspect`, `terrain.remove`, `terrain.sample3d`), `@component` JSON schemas,
+/// `Grant` enforcement (`Read`, `Stage`), `patch_op`, `audit_check("terrain")`,
+/// `enrich_input_schema`, and `enrich_example`.
+///
+/// Exact 1:1 port of `plugins/terrain/src/author.rs`.
+namespace pe_terrain
+
+pub const MAX_INSPECT_SIGHTLINES: u64 = 1024u64
+pub const MAX_INSPECT_PROFILES: u64 = 256u64
+pub const MAX_SAMPLE3D_POINTS: u64 = 4096u64
+
+pub const TERRAIN_COMMAND_NAMES: [str; 5] = [
+    "terrain.plan",
+    "terrain.build",
+    "terrain.inspect",
+    "terrain.remove",
+    "terrain.sample3d",
+]
+
+pub const TERRAIN_PATCH_COMMANDS: [str; 2] = [
+    "terrain.build",
+    "terrain.remove",
+]
+
+/// Authoring plugin holding in-memory project state, erosion stage cache, and 3D surface bridge.
+pub struct TerrainAuthorPlugin {
+    pub project: TerrainProjectStore
+    pub stage_cache: ErosionStageCache
+    pub surface_bridge: TerrainSurfaceBridge
+    pub last_topo_png: Option<Vec<u8>>
+}
+
+pub fn TerrainAuthorPlugin.new() -> TerrainAuthorPlugin {
+    TerrainAuthorPlugin {
+        project: TerrainProjectStore.new()
+        stage_cache: ErosionStageCache.new(32u64)
+        surface_bridge: TerrainSurfaceBridge.new()
+        last_topo_png: .None
+    }
+}
+
+/// Stateless command/schema descriptor implementing `pe_plugin.AuthorPlugin` directly
+/// over `AuthorCtx.plugin_configs` (while `TerrainAuthorPlugin` provides full stateful execution).
+@derive(Copy, Eq, Show)
+pub struct TerrainAuthorDesc {}
+
+pub fn terrain_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(5u64)
+    out.push(pe_plugin.CommandDef {
+        name: "terrain.plan"
+        domain: "terrain"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? id? spec?:object"
+        result: "revision plan:object hasVolumetric3d:boolean materials:integer regions:integer modifiers:integer"
+        summary: "Validate a Partitioned 3D Mesh Terrain spec and compute its spatial partition grid, volumetric vs projected chunk split, content-addressed modifier prefix digests, and dirty-partition count without mutating the project."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "terrain.build"
+        domain: "terrain"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base spec:object requestKey?"
+        result: "revision details:object"
+        summary: "Author or update a non-destructive Partitioned 3D Mesh Terrain recipe (bounds, named semantic regions, triplanar material palette, and ordered modifiers for landforms, erosion, pads, roads, rivers, caves, arches, overhangs, booleans, remeshing, and weight rules)."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "terrain.inspect"
+        domain: "terrain"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? id? topo?:boolean topoMode? topoSize?:integer contourInterval?:number sightlines?:array profiles?:array minCaveHeadroom?:number"
+        result: "revision id? spec?:object plan?:object constraints?:object audit?:object profiles?:array topoBytes?:integer terrains?:array"
+        summary: "Inspect authored Partitioned 3D Mesh Terrain specs, constraint telemetry, gameplay invariant audits (pad flatness, road grade compliance, river monotonicity, cave headroom, 3D sightlines), cross-section profiles, and annotated topographic PNG maps."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "terrain.remove"
+        domain: "terrain"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id requestKey?"
+        result: "revision details:object"
+        summary: "Remove an authored Partitioned 3D Mesh Terrain document and all of its cooked partition entities and assets."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "terrain.sample3d"
+        domain: "terrain"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? id points:array"
+        result: "revision id samples:array"
+        summary: "Sample exact world [x, y, z] position, surface normal, slope, curvature, physical erosion masks, and blended material weights on an authored Partitioned 3D Mesh Terrain for up to 4096 [x, z] query points."
+    })
+    out
+}
+
+pub fn register_terrain_schemas(mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+    let pid = pe_plugin.PluginId { raw: "terrain" }
+    reg.register(pe_plugin.SchemaDef {
+        name: "terrain.BoundsMeta"
+        plugin: pid.clone()
+        summary: "World XZ footprint, elevation bounds, and partition size metadata for a Partitioned 3D Mesh Terrain."
+        schema_json: std.Component.component_schema_json<TerrainBoundsMeta>()
+    })?
+    reg.register(pe_plugin.SchemaDef {
+        name: "terrain.MaterialMeta"
+        plugin: pid.clone()
+        summary: "Triplanar PBR material shading parameters for a terrain palette slot."
+        schema_json: std.Component.component_schema_json<TerrainMaterialMeta>()
+    })?
+    reg.register(pe_plugin.SchemaDef {
+        name: "terrain.PartitionMeta"
+        plugin: pid.clone()
+        summary: "Cooked spatial partition chunk metadata (grid coord, volumetric flag, vertex/triangle counts)."
+        schema_json: std.Component.component_schema_json<TerrainPartitionMeta>()
+    })?
+    reg.register(pe_plugin.SchemaDef {
+        name: "terrain.PadMeta"
+        plugin: pid.clone()
+        summary: "Flattened build pad elevation and skirt metadata."
+        schema_json: std.Component.component_schema_json<TerrainPadMeta>()
+    })?
+    reg.register(pe_plugin.SchemaDef {
+        name: "terrain.CaveMeta"
+        plugin: pid
+        summary: "Volumetric cave tunnel centerline and headroom metadata."
+        schema_json: std.Component.component_schema_json<TerrainCaveMeta>()
+    })?
+}
+
+priv fn parse_spec_arg(args: std.json.Value) -> TerrainSpec fails { TerrainError } {
+    let raw_opt = match jget(args, "spec") {
+        .Some(v) => Option<std.json.Value>.Some(move v)
+        .None => jget(args, "value")
+    }
+    let .Some(raw) = move raw_opt else {
+        fail terrain_err("provide a terrain spec object in `spec`")
+    }
+    let spec = TerrainSpec.from_json(raw)?
+    spec.validate()?
+    spec
+}
+
+priv fn resolve_inspect_anchor(
+    val: std.json.Value,
+    spec: TerrainSpec,
+    eval: EvaluateReport,
+) -> [f32; 2] fails { TerrainError } {
+    match val {
+        .Str { value } => {
+            for i in 0u64..eval.constraints.pads.len() {
+                if eval.constraints.pads[i].id == value {
+                    return eval.constraints.pads[i].center
+                }
+            }
+            if spec.region_view(value) is .Some(r) {
+                return r.shape.center_xz()
+            }
+            fail terrain_err("unknown terrain anchor ${value}: not found in pads or regions")
+        }
+        .List { .. } => {
+            let pt = jval_to_vec2(val, "anchor")?
+            if !std.f32.is_finite(pt[0u64]) || !std.f32.is_finite(pt[1u64]) {
+                fail terrain_err("anchor coordinates must be finite")
+            }
+            pt
+        }
+        _ => fail terrain_err("anchor must be a [x, z] pair or a named region/pad id")
+    }
+}
+
+priv fn run_audit_from_eval(
+    spec: TerrainSpec,
+    field: TerrainField,
+    eval: EvaluateReport,
+    compiled_vol: Option<CompiledVolumeModifiers>,
+    move sightlines: Vec<SightlineQuery>,
+    min_cave_headroom: f32,
+) -> TerrainAudit {
+    let road_checks = Vec.with_capacity<RoadAuditCheck>(eval.constraints.roads.len())
+    for i in 0u64..eval.constraints.roads.len() {
+        let r = eval.constraints.roads[i]
+        let cl = Vec.with_capacity<[f32; 2]>(r.centerline.len())
+        for j in 0u64..r.centerline.len() {
+            cl.push([r.centerline[j][0u64], r.centerline[j][2u64]])
+        }
+        road_checks.push(RoadAuditCheck {
+            id: r.id.clone()
+            observed_max_grade: r.max_grade_observed
+            max_grade_limit: r.max_grade_allowed
+            centerline: move cl
+        })
+    }
+    let river_monotonic = Vec.with_capacity<RiverAuditCheck>(eval.constraints.rivers.len())
+    for i in 0u64..eval.constraints.rivers.len() {
+        let r = eval.constraints.rivers[i]
+        river_monotonic.push(RiverAuditCheck { id: r.id.clone(), monotonic: r.monotonic_verified })
+    }
+    let input = AuditInput {
+        road_checks: move road_checks
+        river_monotonic: move river_monotonic
+        sightlines: move sightlines
+        min_cave_headroom_m: min_cave_headroom
+    }
+    audit_terrain(spec, field, compiled_vol, input)
+}
+
+/// Execute any of the 5 Mesh Terrain authoring commands with strict `Grant` verification.
+pub fn TerrainAuthorPlugin.execute(
+    mut p: TerrainAuthorPlugin,
+    ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let args = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed JSON args" }
+    }
+
+    if cmd == "terrain.plan" {
+        ctx.require_grant(.Read, cmd)?
+        let spec = try {
+            if jget(args, "spec") is .Some(_) || jget(args, "value") is .Some(_) {
+                parse_spec_arg(args)?
+            } else {
+                let id = jreq_str(args, "id", "terrain.plan")?
+                let .Some(stored) = store_read(p.project, id)? else {
+                    fail terrain_err("unknown mesh terrain ${id}")
+                }
+                move stored.spec
+            }
+        } catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+
+        let prev_digests: Option<PrefixDigests> = try {
+            match store_read(p.project, spec.id)? {
+                .Some(s) => Option<PrefixDigests>.Some(move s.digests)
+                .None => Option<PrefixDigests>.None
+            }
+        } catch { TerrainError { .. } => .None }
+        let plan = TerrainPlan.build(spec, prev_digests)
+        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+        jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
+        jpush_kv(mut ks, mut vs, "plan", plan.to_json())
+        jpush_kv(mut ks, mut vs, "hasVolumetric3d", jbool(spec.has_volumetric_3d()))
+        jpush_kv(mut ks, mut vs, "materials", ju64(spec.materials.len()))
+        jpush_kv(mut ks, mut vs, "regions", ju64(spec.regions.len()))
+        jpush_kv(mut ks, mut vs, "modifiers", ju64(spec.modifiers.len()))
+        return jencode(jobj(move ks, move vs))
+    }
+
+    if cmd == "terrain.build" {
+        ctx.require_grant(.Stage, cmd)?
+        let spec = parse_spec_arg(args) catch {
+            TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let c_opt: Option<ErosionStageCache> = .Some(std.mem.replace(mut p.stage_cache, ErosionStageCache.new(32u64)))
+        let receipt_res = try {
+            cook_terrain(true, mut p.project, spec, mut c_opt)?
+        } catch {
+            TerrainError { message } => {
+                if c_opt is .Some(cb) { p.stage_cache = move cb }
+                fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        if c_opt is .Some(cb) { p.stage_cache = move cb }
+        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+        jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
+        jpush_kv(mut ks, mut vs, "details", receipt_json(receipt_res))
+        return jencode(jobj(move ks, move vs))
+    }
+
+    if cmd == "terrain.remove" {
+        ctx.require_grant(.Stage, cmd)?
+        let id = jreq_str(args, "id", "terrain.remove") catch {
+            TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let removed = store_remove(mut p.project, id)
+        if !removed {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown mesh terrain ${id}" }
+        }
+        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+        jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
+        jpush_kv(mut ks, mut vs, "id", jstr(id))
+        jpush_kv(mut ks, mut vs, "removed", jbool(true))
+        return jencode(jobj(move ks, move vs))
+    }
+
+    if cmd == "terrain.inspect" {
+        ctx.require_grant(.Read, cmd)?
+        if jget(args, "id") is .Some(idv) {
+            if idv is .Str { value } {
+                let id = value
+                let stored = try {
+                    let .Some(st) = store_read(p.project, id)? else {
+                        fail terrain_err("unknown mesh terrain ${id}")
+                    }
+                    move st
+                } catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+
+                let plan = TerrainPlan.build(stored.spec, .Some(stored.digests.clone_digests()))
+                let c_opt: Option<ErosionStageCache> = .Some(std.mem.replace(mut p.stage_cache, ErosionStageCache.new(32u64)))
+                let eval_pair = try {
+                    TerrainField.evaluate_stack(stored.spec, mut c_opt)?
+                } catch {
+                    TerrainError { message } => {
+                        if c_opt is .Some(cb) { p.stage_cache = move cb }
+                        fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                }
+                if c_opt is .Some(cb) { p.stage_cache = move cb }
+                let field = move eval_pair.0
+                let eval = move eval_pair.1
+                let compiled_vol: Option<CompiledVolumeModifiers> = if stored.spec.has_volumetric_3d() {
+                    .Some(CompiledVolumeModifiers.compile(stored.spec))
+                } else {
+                    .None
+                }
+
+                let sightlines = Vec.new<SightlineQuery>()
+                if jget(args, "sightlines") is .Some(sv) {
+                    if sv is .List { items } {
+                        if items.len() > MAX_INSPECT_SIGHTLINES {
+                            fail pe_plugin.PluginError.ValidationFailed { reason: "too many sightlines" }
+                        }
+                        for i in 0u64..items.len() {
+                            let item = items[i]
+                            let q = try {
+                                let name = match jget(item, "name") {
+                                    .Some(.Str { value }) => value.clone()
+                                    _ => "sightline_${i}"
+                                }
+                                let .Some(fv) = jget(item, "from") else { fail terrain_err("sightline requires from") }
+                                let .Some(tv) = jget(item, "to") else { fail terrain_err("sightline requires to") }
+                                let from = resolve_inspect_anchor(fv, stored.spec, eval)?
+                                let to = resolve_inspect_anchor(tv, stored.spec, eval)?
+                                let eh = jdef_f32(item, "eyeHeight", DEFAULT_EYE_HEIGHT_M, "sightline")?
+                                SightlineQuery { name: move name, from, to, eye_height: eh }
+                            } catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+                            sightlines.push(move q)
+                        }
+                    }
+                }
+
+                let profiles = Vec.new<ProfileReport>()
+                if jget(args, "profiles") is .Some(pv) {
+                    if pv is .List { items } {
+                        if items.len() > MAX_INSPECT_PROFILES {
+                            fail pe_plugin.PluginError.ValidationFailed { reason: "too many profiles" }
+                        }
+                        for i in 0u64..items.len() {
+                            let item = items[i]
+                            let rep = try {
+                                let name = match jget(item, "name") {
+                                    .Some(.Str { value }) => value.clone()
+                                    _ => "profile_${i}"
+                                }
+                                let .Some(fv) = jget(item, "from") else { fail terrain_err("profile requires from") }
+                                let .Some(tv) = jget(item, "to") else { fail terrain_err("profile requires to") }
+                                let from = resolve_inspect_anchor(fv, stored.spec, eval)?
+                                let to = resolve_inspect_anchor(tv, stored.spec, eval)?
+                                let eh = jdef_f32(item, "eyeHeight", DEFAULT_EYE_HEIGHT_M, "profile")?
+                                let steps = jdef_u32(item, "steps", 64u32, "profile")?.to_u64()
+                                sample_profile(stored.spec, field, compiled_vol, name, from, to, eh, steps)
+                            } catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+                            profiles.push(move rep)
+                        }
+                    }
+                }
+
+                let min_hr = jdef_f32(args, "minCaveHeadroom", DEFAULT_MIN_CAVE_HEADROOM_M, "terrain.inspect") catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let audit = run_audit_from_eval(stored.spec, field, eval, compiled_vol, move sightlines, min_hr)
+
+                let want_topo = (jdef_bool(args, "topo", false, "terrain.inspect") catch { TerrainError { .. } => false })
+                    || (jget(args, "topoMode") is .Some(_))
+
+                let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+                jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
+                jpush_kv(mut ks, mut vs, "id", jstr(stored.spec.id))
+                jpush_kv(mut ks, mut vs, "spec", stored.spec.to_json())
+                jpush_kv(mut ks, mut vs, "plan", plan.to_json())
+                jpush_kv(mut ks, mut vs, "constraints", eval.constraints.to_json())
+                jpush_kv(mut ks, mut vs, "audit", audit.to_json())
+                let prof_js = Vec.with_capacity<std.json.Value>(profiles.len())
+                for i in 0u64..profiles.len() { prof_js.push(profiles[i].to_json()) }
+                jpush_kv(mut ks, mut vs, "profiles", jlist(move prof_js))
+
+                if want_topo {
+                    let mode_str = match jget(args, "topoMode") {
+                        .Some(.Str { value }) => value.clone()
+                        _ => "composite"
+                    }
+                    let mode = TopoMode.from_str(mode_str) catch {
+                        TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    let size = jdef_u32(args, "topoSize", DEFAULT_TOPO_SIZE, "terrain.inspect") catch { TerrainError { .. } => DEFAULT_TOPO_SIZE }
+                    let ci = jdef_f32(args, "contourInterval", 5.0f32, "terrain.inspect") catch { TerrainError { .. } => 5.0f32 }
+                    let road_paths = Vec.new<Vec<[f32; 2]>>()
+                    for i in 0u64..eval.constraints.roads.len() {
+                        let cl = eval.constraints.roads[i].centerline
+                        let path = Vec.with_capacity<[f32; 2]>(cl.len())
+                        for j in 0u64..cl.len() { path.push([cl[j][0u64], cl[j][2u64]]) }
+                        road_paths.push(move path)
+                    }
+                    let river_paths = Vec.new<Vec<[f32; 2]>>()
+                    for i in 0u64..eval.constraints.rivers.len() {
+                        let rv = eval.constraints.rivers[i]
+                        if !rv.channels.is_empty() {
+                            for ch_i in 0u64..rv.channels.len() {
+                                let ch = rv.channels[ch_i]
+                                let path = Vec.with_capacity<[f32; 2]>(ch.len())
+                                for j in 0u64..ch.len() { path.push([ch[j][0u64], ch[j][2u64]]) }
+                                river_paths.push(move path)
+                            }
+                        } else {
+                            let path = Vec.with_capacity<[f32; 2]>(rv.water_surface.len())
+                            for j in 0u64..rv.water_surface.len() {
+                                path.push([rv.water_surface[j][0u64], rv.water_surface[j][2u64]])
+                            }
+                            river_paths.push(move path)
+                        }
+                    }
+                    let overlay = TopoOverlay {
+                        road_paths: move road_paths
+                        river_paths: move river_paths
+                        violation_points: audit.violation_points()
+                    }
+                    let png = render_topo_png(stored.spec, field, mode, size, ci, overlay) catch {
+                        TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    let png_len = png.len()
+                    let png_digest = pe_codec.digest(png.view_of())
+                    p.last_topo_png = .Some(move png)
+                    jpush_kv(mut ks, mut vs, "topoMode", jstr(mode_str))
+                    jpush_kv(mut ks, mut vs, "topoBytes", ju64(png_len))
+                    jpush_kv(mut ks, mut vs, "topoDigest", jstr(png_digest))
+                }
+                return jencode(jobj(move ks, move vs))
+            }
+        }
+
+        // List all terrains when `id` omitted
+        let ids = store_list(p.project)
+        let items = Vec.with_capacity<std.json.Value>(ids.len())
+        for i in 0u64..ids.len() {
+            let st_opt: Option<StoredTerrain> = try { store_read(p.project, ids[i])? } catch { TerrainError { .. } => .None }
+            if st_opt is .Some(stored) {
+                let plan = TerrainPlan.build(stored.spec, .Some(stored.digests.clone_digests()))
+                let iks = Vec.new<str>(); let ivs = Vec.new<std.json.Value>()
+                jpush_kv(mut iks, mut ivs, "id", jstr(stored.spec.id))
+                jpush_kv(mut iks, mut ivs, "bounds", stored.spec.bounds.to_json())
+                jpush_kv(mut iks, mut ivs, "totalPartitions", ju64(plan.total_partitions.to_u64()))
+                jpush_kv(mut iks, mut ivs, "volumetricPartitions", ju64(plan.volumetric_partitions))
+                jpush_kv(mut iks, mut ivs, "modifiers", ju64(stored.spec.modifiers.len()))
+                jpush_kv(mut iks, mut ivs, "digest", jstr(stored.digests.final_digest))
+                items.push(jobj(move iks, move ivs))
+            }
+        }
+        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+        jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
+        jpush_kv(mut ks, mut vs, "terrains", jlist(move items))
+        return jencode(jobj(move ks, move vs))
+    }
+
+    if cmd == "terrain.sample3d" {
+        ctx.require_grant(.Read, cmd)?
+        let id = jreq_str(args, "id", "terrain.sample3d") catch {
+            TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        let pts = jreq_vec2_list(args, "points", "terrain.sample3d") catch {
+            TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        if pts.is_empty() || pts.len() > MAX_SAMPLE3D_POINTS {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "terrain.sample3d accepts 1..=4096 [x, z] points" }
+        }
+        let stored = try {
+            let .Some(st) = store_read(p.project, id)? else { fail terrain_err("unknown mesh terrain ${id}") }
+            move st
+        } catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+
+        let c_opt: Option<ErosionStageCache> = .Some(std.mem.replace(mut p.stage_cache, ErosionStageCache.new(32u64)))
+        let eval_pair = try {
+            TerrainField.evaluate_stack(stored.spec, mut c_opt)?
+        } catch {
+            TerrainError { message } => {
+                if c_opt is .Some(cb) { p.stage_cache = move cb }
+                fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        if c_opt is .Some(cb) { p.stage_cache = move cb }
+        let field = move eval_pair.0
+        let compiled_vol: Option<CompiledVolumeModifiers> = if stored.spec.has_volumetric_3d() {
+            .Some(CompiledVolumeModifiers.compile(stored.spec))
+        } else {
+            .None
+        }
+
+        let wlen = art.max_u64(field.material_count, 1u64)
+        let w_buf = Vec.filled<f32>(wlen, 0.0f32)
+        let samples = Vec.with_capacity<std.json.Value>(pts.len())
+
+        for pi in 0u64..pts.len() {
+            let x = pts[pi][0u64]; let z = pts[pi][1u64]
+            let y = field.sample_height(x, z)
+            let n = field.sample_normal(x, z)
+            let slope = field.sample_slope_deg(x, z)
+            let curv = field.sample_curvature(x, z)
+            let masks = field.sample_masks(x, z)
+            field.sample_weights(x, z, mut w_buf.items.slice_mut(0u64, wlen))
+
+            let best_m: u64 = 0u64
+            for mi in 1u64..wlen {
+                if f32_total_cmp(w_buf[mi], w_buf[best_m]) is .Greater { best_m = mi }
+            }
+            let dom_name = if best_m < stored.spec.materials.len() { stored.spec.materials[best_m].id.clone() } else { "" }
+
+            let lks = Vec.new<str>(); let lvs = Vec.new<std.json.Value>()
+            for mi in 0u64..stored.spec.materials.len() {
+                let w = if mi < wlen { w_buf[mi] } else { 0.0f32 }
+                if w > 0.001f32 { jpush_kv(mut lks, mut lvs, stored.spec.materials[mi].id, jf32(w)) }
+            }
+            let regs = Vec.new<std.json.Value>()
+            for ri in 0u64..stored.spec.regions.len() {
+                if region_signed_distance(stored.spec.regions[ri].shape, x, z) <= 0.0f32 {
+                    regs.push(jstr(stored.spec.regions[ri].id))
+                }
+            }
+            let mks = Vec.new<str>(); let mvs = Vec.new<std.json.Value>()
+            jpush_kv(mut mks, mut mvs, "flow", jf32(masks.flow))
+            jpush_kv(mut mks, mut mvs, "wear", jf32(masks.wear))
+            jpush_kv(mut mks, mut mvs, "sediment", jf32(masks.sediment))
+            jpush_kv(mut mks, mut mvs, "talus", jf32(masks.talus))
+            jpush_kv(mut mks, mut mvs, "wetness", jf32(masks.wetness))
+            jpush_kv(mut mks, mut mvs, "skyOcclusion", jf32(masks.sky_occlusion))
+
+            let rks = Vec.new<str>(); let rvs = Vec.new<std.json.Value>()
+            jpush_kv(mut rks, mut rvs, "point", jvec3([x, y, z]))
+            jpush_kv(mut rks, mut rvs, "normal", jvec3(n))
+            jpush_kv(mut rks, mut rvs, "slopeDeg", jf32(slope))
+            jpush_kv(mut rks, mut rvs, "curvature", jf32(curv))
+            jpush_kv(mut rks, mut rvs, "dominantMaterial", jstr(dom_name))
+            jpush_kv(mut rks, mut rvs, "layers", jobj(move lks, move lvs))
+            jpush_kv(mut rks, mut rvs, "roadMask", jf32(field.sample_road_mask(x, z)))
+            jpush_kv(mut rks, mut rvs, "regions", jlist(move regs))
+            jpush_kv(mut rks, mut rvs, "masks", jobj(move mks, move mvs))
+
+            if compiled_vol is .Some(cv) {
+                let step = pe_math.f32_clamp(stored.spec.resolution.resolve().voxel_size * 0.5f32, 0.25f32, 1.0f32)
+                let (y_lo, y_hi) = cv.partition_y_range(field, [x - 1.0f32, z - 1.0f32], [x + 1.0f32, z + 1.0f32], 3.0f32)
+                let hits = raycast_column(cv, stored.spec, field, x, z, y_lo, y_hi, step)
+                let h_arr = Vec.with_capacity<std.json.Value>(hits.len())
+                for hi in 0u64..hits.len() {
+                    let h = hits[hi]
+                    let hks = Vec.new<str>(); let hvs = Vec.new<std.json.Value>()
+                    jpush_kv(mut hks, mut hvs, "y", jf32(h.y))
+                    jpush_kv(mut hks, mut hvs, "normal", jvec3([h.normal.x, h.normal.y, h.normal.z]))
+                    jpush_kv(mut hks, mut hvs, "caveInterior", jf32(h.cave_interior))
+                    jpush_kv(mut hks, mut hvs, "overhang", jf32(h.overhang_mask))
+                    h_arr.push(jobj(move hks, move hvs))
+                }
+                jpush_kv(mut rks, mut rvs, "hits", jlist(move h_arr))
+            }
+            samples.push(jobj(move rks, move rvs))
+        }
+
+        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+        jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
+        jpush_kv(mut ks, mut vs, "id", jstr(id))
+        jpush_kv(mut ks, mut vs, "samples", jlist(move samples))
+        return jencode(jobj(move ks, move vs))
+    }
+
+    fail pe_plugin.PluginError.UnknownMethod { plugin: "terrain", method: cmd.clone() }
+}
+
+/// Execute a deferred `scene.patch` operation (`terrain.build` or `terrain.remove`).
+pub fn TerrainAuthorPlugin.patch_op(
+    mut p: TerrainAuthorPlugin,
+    op: str,
+    step: std.json.Value,
+) -> Option<std.json.Value> fails { TerrainError } {
+    if op == "terrain.build" {
+        let spec = parse_spec_arg(step)?
+        let none_c: Option<ErosionStageCache> = .None
+        let receipt = cook_terrain(false, mut p.project, spec, mut none_c)?
+        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+        jpush_kv(mut ks, mut vs, "op", jstr(op))
+        jpush_kv(mut ks, mut vs, "receipt", receipt_json(receipt))
+        return .Some(jobj(move ks, move vs))
+    }
+    if op == "terrain.remove" {
+        let id = jreq_str(step, "id", "terrain.remove")?
+        let removed = store_remove(mut p.project, id)
+        if !removed { fail terrain_err("unknown mesh terrain ${id}") }
+        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+        jpush_kv(mut ks, mut vs, "op", jstr(op))
+        jpush_kv(mut ks, mut vs, "id", jstr(id))
+        jpush_kv(mut ks, mut vs, "removed", jbool(true))
+        return .Some(jobj(move ks, move vs))
+    }
+    .None
+}
+
+/// Run project-wide `audit_check("terrain")` returning aggregate gameplay audit JSON.
+pub fn TerrainAuthorPlugin.audit_check(
+    mut p: TerrainAuthorPlugin,
+    check: str,
+    min_cave_headroom: f32,
+) -> Option<std.json.Value> fails { TerrainError } {
+    if check != "terrain" { return .None }
+    let ids = store_list(p.project)
+    let results = Vec.with_capacity<std.json.Value>(ids.len())
+    let all_ok: bool = true
+    for i in 0u64..ids.len() {
+        let .Some(stored) = store_read(p.project, ids[i])? else { continue }
+        let c_opt: Option<ErosionStageCache> = .Some(std.mem.replace(mut p.stage_cache, ErosionStageCache.new(32u64)))
+        let (field, eval) = TerrainField.evaluate_stack(stored.spec, mut c_opt)?
+        if c_opt is .Some(cb) { p.stage_cache = move cb }
+        let compiled_vol: Option<CompiledVolumeModifiers> = if stored.spec.has_volumetric_3d() {
+            .Some(CompiledVolumeModifiers.compile(stored.spec))
+        } else {
+            .None
+        }
+        let audit = run_audit_from_eval(stored.spec, field, eval, compiled_vol, move Vec.new<SightlineQuery>(), min_cave_headroom)
+        if !audit.ok { all_ok = false }
+        let rks = Vec.new<str>(); let rvs = Vec.new<std.json.Value>()
+        jpush_kv(mut rks, mut rvs, "id", jstr(stored.spec.id))
+        jpush_kv(mut rks, mut rvs, "ok", jbool(audit.ok))
+        jpush_kv(mut rks, mut rvs, "constraints", eval.constraints.to_json())
+        jpush_kv(mut rks, mut rvs, "audit", audit.to_json())
+        results.push(jobj(move rks, move rvs))
+    }
+    let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "ok", jbool(all_ok))
+    jpush_kv(mut ks, mut vs, "count", ju64(results.len()))
+    jpush_kv(mut ks, mut vs, "terrains", jlist(move results))
+    .Some(jobj(move ks, move vs))
+}
+
+impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "terrain" }
+    }
+
+    fn register_commands(_p: Self, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = terrain_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone()
+                domain: d.domain.clone()
+                grant: d.grant
+                effect: d.effect
+                signature: d.signature.clone()
+                result: d.result.clone()
+                summary: d.summary.clone()
+            })?
+        }
+    }
+
+    fn register_schemas(_p: Self, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        register_terrain_schemas(mut reg)?
+    }
+
+    fn execute_command(
+        _p: Self,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let author = TerrainAuthorPlugin.new()
+        // Hydrate any persisted terrain docs stored in `ctx.plugin_configs` under `terrain.mesh.*`.
+        let cfg_keys = ctx.plugin_configs.keys_cloned()
+        let pre_b: [u8] = DOC_PREFIX
+        for i in 0u64..cfg_keys.len() {
+            let k = cfg_keys[i]
+            let kb: [u8] = k
+            if kb.len() > pre_b.len() {
+                let is_doc = for j in 0u64..pre_b.len() {
+                    if kb[j] != pre_b[j] { break false }
+                } else { true }
+                if is_doc {
+                    if ctx.plugin_configs.get_view(k) is .Some(raw) {
+                        if (try std.json.Value.parse(raw)) is .Ok(v) {
+                            let _ = author.project.documents.insert(k.clone(), move v)
+                        }
+                    }
+                }
+            }
+        }
+
+        let res = author.execute(ctx, cmd, args_json)?
+
+        // Persist updated documents back into `ctx.plugin_configs`.
+        let old_keys = ctx.plugin_configs.keys_cloned()
+        for i in 0u64..old_keys.len() {
+            let k = old_keys[i]
+            let kb: [u8] = k
+            if kb.len() > pre_b.len() {
+                let is_doc = for j in 0u64..pre_b.len() {
+                    if kb[j] != pre_b[j] { break false }
+                } else { true }
+                if is_doc { let _ = ctx.plugin_configs.remove(k) }
+            }
+        }
+        let new_keys = author.project.documents.keys_cloned()
+        for i in 0u64..new_keys.len() {
+            let k = new_keys[i]
+            if author.project.documents.get_view(k) is .Some(v) {
+                let _ = ctx.plugin_configs.insert(k.clone(), jencode(v))
+            }
+        }
+        res
+    }
+}

@@ -353,11 +353,23 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
         self.assertEqual(d.resolve_engine_version(dry_old, current_workspace="0.2.2")["version"], "0.1.0")
 
     def test_workspace_version_updater(self):
-        cargo_src = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        bumped = d.update_workspace_version_text(cargo_src, "0.3.0")
+        sample_toml = (
+            '[workspace]\nmembers = ["crates/engine"]\n\n'
+            '[workspace.package]\nversion = "0.2.2"\nedition = "2024"\n\n'
+            '[workspace.dependencies]\nserde = { version = "1", features = ["derive"] }\n'
+        )
+        bumped = d.update_workspace_version_text(sample_toml, "0.3.0")
         self.assertIn('version = "0.3.0"', bumped)
-        # Other crate dependency versions must stay untouched.
+        # Other dependency versions must stay untouched.
         self.assertIn('serde = { version = "1"', bumped)
+
+    def test_venom_workspace_and_release_correlator_module(self):
+        ws = (ROOT / "workspace.blood").read_text(encoding="utf-8")
+        self.assertIn('members: ["pkg/*", "packages/*", "ffi/*", "plugins/*", "targets/*"]', ws)
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import release as release_correlator
+        with self.assertRaisesRegex(ValueError, "No replay evidence"):
+            release_correlator.routes(None, {"routes": []})
 
     def test_clean_and_dirty_repo_checks(self):
         repo = self.home / "repo"

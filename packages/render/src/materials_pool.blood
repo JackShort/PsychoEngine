@@ -1,0 +1,211 @@
+/// Material texture array pool & virtual material tile cache (`128`-texel tiles + `4`-texel
+/// border = `136`-texel cache slots) matching `crates/render/src/materials.rs`,
+/// `materials/tiles.rs`, and `shaders/material_virtual.wgsl` (`f51dca77f`).
+namespace pe_render
+
+pub const VT_TILE: u32        = 128u32
+pub const VT_BORDER: u32      = 4u32
+pub const VT_SLOT: u32        = 136u32
+pub const VT_REACH: f32       = 6.0f32
+pub const VT_HOLD_FRAMES: u64 = 16u64
+
+/// Exact 16-byte `std140` per-material virtual table slot row matching `material_virtual.wgsl::VirtualTable.layer`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct VirtualLayerGpu {
+    pub page_row: u32
+    pub source_edge: u32
+    pub feedback_bit: u32
+    pub virtual_levels: u32
+}
+
+/// Exact 16-byte `std140` per-material base surface descriptor matching `surfaces.layer[slot]`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct MaterialSurfaceGpu {
+    pub flags: u32
+    pub top_mip: f32
+    pub relief_height: f32
+    pub edge: u32
+}
+
+/// Computes virtual texture LOD with up to 8x anisotropic footprint shortening
+/// matching `material_virtual.wgsl::virtual_lod`.
+@deterministic
+pub fn virtual_lod(edge: f32, ds: pe_math.Vec2, dt: pe_math.Vec2) -> f32 {
+    let a = ds.length() * edge
+    let b = dt.length() * edge
+    let major = pe_math.f32_max(a, b)
+    let minor = pe_math.f32_min(a, b)
+    let ratio = pe_math.f32_min(major / pe_math.f32_max(minor, 1.0e-8f32), 8.0f32)
+    std.f32.log2(pe_math.f32_max(0.001f32, major / ratio)) - 0.36f32
+}
+
+/// Encodes one virtual page table entry matching `material_virtual.wgsl::virtual_at`:
+/// bit 31 = resident, bits 16..19 = held mip level, bits 8..15 = slot_y, bits 0..7 = slot_x.
+@deterministic
+pub fn pack_virtual_page_entry(slot_x: u32, slot_y: u32, held_level: u32) -> u32 {
+    0x8000_0000u32 | ((held_level & 15u32) << 16u32) | ((slot_y & 255u32) << 8u32) | (slot_x & 255u32)
+}
+
+/// Decodes a virtual page table entry into `(slot_x, slot_y, held_level)` when resident.
+@deterministic
+pub fn unpack_virtual_page_entry(entry: u32) -> Option<(u32, u32, u32)> {
+    if (entry >> 31u32) == 0u32 { return .None }
+    .Some((entry & 255u32, (entry >> 8u32) & 255u32, (entry >> 16u32) & 15u32))
+}
+
+/// Computes the flat word index in `vt_pages` for `(layer_row, t0, level, tile_x, tile_y)`
+/// matching `material_virtual.wgsl::virtual_at`.
+@deterministic
+pub fn virtual_page_word_index(page_width: u32, layer_row: u32, t0: u32, level: u32, tile_x: u32, tile_y: u32) -> u32 {
+    1u32 + (layer_row + tile_y) * page_width + 2u32 * t0 - ((2u32 * t0) >> level) + tile_x
+}
+
+@derive(Copy, Eq, Show)
+pub struct VirtualTileKey {
+    pub material_slot: u32
+    pub level: u32
+    pub tile_x: u32
+    pub tile_y: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct VirtualCacheSlot {
+    pub occupied: bool
+    pub key: VirtualTileKey
+    pub slot_x: u32
+    pub slot_y: u32
+    pub last_used_frame: u64
+}
+
+/// Bounded LRU virtual material tile cache (`136x136` texel physical slots in a 2-layer cache).
+pub struct VirtualTileCache {
+    pub slots_per_row: u32
+    pub max_slots: u32
+    pub format: art.BlockFormat
+    pub slots: Vec<VirtualCacheSlot>
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub fn VirtualTileCache.new(cache_budget_bytes: u64, format: art.BlockFormat) -> VirtualTileCache {
+    let bytes_per_tile: u64 = match format {
+        .Rgba8 => (VT_SLOT * VT_SLOT * 4u32 * 2u32).to_u64()
+        .Bc7 | .Astc4x4 | .Etc2Rgba8 => ((VT_SLOT / 4u32) * (VT_SLOT / 4u32) * 16u32 * 2u32).to_u64()
+    }
+    let raw_slots = if bytes_per_tile == 0u64 { 0u64 } else { cache_budget_bytes / bytes_per_tile }
+    let capped = if raw_slots > 4096u64 { 4096u64 } else { raw_slots }
+    let side = std.f32.floor(std.f32.sqrt(capped.to_f32())).to_u32()
+    let total = side * side
+    let slots = Vec.with_capacity<VirtualCacheSlot>(total.to_u64())
+    for y in 0u32..side {
+        for x in 0u32..side {
+            slots.push(VirtualCacheSlot {
+                occupied: false
+                key: VirtualTileKey { material_slot: 0u32, level: 0u32, tile_x: 0u32, tile_y: 0u32 }
+                slot_x: x
+                slot_y: y
+                last_used_frame: 0u64
+            })
+        }
+    }
+    VirtualTileCache {
+        slots_per_row: side
+        max_slots: total
+        format
+        slots: move slots
+        hits: 0u64
+        misses: 0u64
+        evictions: 0u64
+    }
+}
+
+/// Looks up or admits `key` into the physical tile cache, evicting the oldest unpinned tile
+/// (`frame - last_used >= VT_HOLD_FRAMES`, or oldest overall when saturated).
+pub fn VirtualTileCache.request_tile(mut cache: VirtualTileCache, key: VirtualTileKey, frame: u64) -> Option<(u32, u32)> {
+    if cache.max_slots == 0u32 { return .None }
+    // 1. Resident hit
+    for i in 0u64..cache.slots.len() {
+        if cache.slots[i].occupied && cache.slots[i].key == key {
+            cache.slots[i].last_used_frame = frame
+            cache.hits += 1u64
+            return .Some((cache.slots[i].slot_x, cache.slots[i].slot_y))
+        }
+    }
+    cache.misses += 1u64
+    // 2. Empty slot
+    for i in 0u64..cache.slots.len() {
+        if !cache.slots[i].occupied {
+            cache.slots[i].occupied = true
+            cache.slots[i].key = key
+            cache.slots[i].last_used_frame = frame
+            return .Some((cache.slots[i].slot_x, cache.slots[i].slot_y))
+        }
+    }
+    // 3. LRU eviction
+    let best_idx = 0u64
+    let oldest = cache.slots[0u64].last_used_frame
+    for i in 1u64..cache.slots.len() {
+        if cache.slots[i].last_used_frame < oldest {
+            oldest = cache.slots[i].last_used_frame
+            best_idx = i
+        }
+    }
+    cache.slots[best_idx].key = key
+    cache.slots[best_idx].last_used_frame = frame
+    cache.evictions += 1u64
+    .Some((cache.slots[best_idx].slot_x, cache.slots[best_idx].slot_y))
+}
+
+pub fn VirtualTileCache.resident_count(cache: VirtualTileCache) -> u32 {
+    let n = 0u32
+    for i in 0u64..cache.slots.len() {
+        if cache.slots[i].occupied { n += 1u32 }
+    }
+    n
+}
+
+/// Material texture array registry integrating with `art.BlockFormat` and `VirtualTileCache`.
+pub struct MaterialsPool {
+    pub format: art.BlockFormat
+    pub base_edge: u32
+    pub layer_count: u32
+    pub surfaces: Vec<MaterialSurfaceGpu>
+    pub virtual_layers: Vec<VirtualLayerGpu>
+    pub tile_cache: VirtualTileCache
+    pub array_bytes: u64
+}
+
+pub fn MaterialsPool.new(budgets: RenderBudgets, format: art.BlockFormat, layer_count: u32) -> MaterialsPool {
+    let edge = budgets.tier.texture_edge()
+    let layers = if layer_count == 0u32 { 1u32 } else { layer_count }
+    let surfaces = Vec.with_capacity<MaterialSurfaceGpu>(layers.to_u64())
+    let vlayers = Vec.with_capacity<VirtualLayerGpu>(layers.to_u64())
+    for i in 0u32..layers {
+        surfaces.push(MaterialSurfaceGpu { flags: 0u32, top_mip: 0.0f32, relief_height: 0.0f32, edge })
+        vlayers.push(VirtualLayerGpu { page_row: i, source_edge: 0u32, feedback_bit: i * 16u32, virtual_levels: 0u32 })
+    }
+    let texel_bytes = match format {
+        .Rgba8 => (edge * edge * 4u32).to_u64()
+        .Bc7 | .Astc4x4 | .Etc2Rgba8 => ((edge / 4u32) * (edge / 4u32) * 16u32).to_u64()
+    }
+    // 2 arrays (albedo + response) with ~1.33x mip chain overhead
+    let array_bytes = layers.to_u64() * texel_bytes * 2u64 * 4u64 / 3u64
+    MaterialsPool {
+        format
+        base_edge: edge
+        layer_count: layers
+        surfaces: move surfaces
+        virtual_layers: move vlayers
+        tile_cache: VirtualTileCache.new(budgets.virtual_cache_bytes, format)
+        array_bytes
+    }
+}

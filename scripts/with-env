@@ -1,8 +1,70 @@
 #!/bin/sh
-# Optional project-local toolchain. No shell profiles or global install changes.
+# Optional project-local Venom + Node toolchain wrapper. No shell profile or global changes.
 set -eu
 home=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)
 export ENGINE_HOME="${ENGINE_HOME:-$home}"
+
+# Resolve the durable Venom compiler binary and sealed K2 std-store.
+if [ -z "${VENOM_BIN:-}" ]; then
+  if [ -x "$HOME/.blood/bin/venom" ]; then
+    VENOM_BIN="$HOME/.blood/bin/venom"
+  elif command -v venom >/dev/null 2>&1; then
+    VENOM_BIN=$(command -v venom)
+  elif [ -x "/tmp/venom-v4" ]; then
+    VENOM_BIN="/tmp/venom-v4"
+  else
+    VENOM_BIN="$HOME/.blood/bin/venom"
+  fi
+fi
+export VENOM_BIN
+
+if [ -z "${BLOOD_STD_STORE:-}" ]; then
+  if [ -d "$HOME/.blood/toolchains/venom-v5/std-store" ]; then
+    BLOOD_STD_STORE="$HOME/.blood/toolchains/venom-v5/std-store"
+  elif [ -d "/tmp/venom-std-store-v5" ]; then
+    BLOOD_STD_STORE="/tmp/venom-std-store-v5"
+  elif [ -d "$HOME/.blood/toolchains/venom-v4/std-store" ]; then
+    BLOOD_STD_STORE="$HOME/.blood/toolchains/venom-v4/std-store"
+  else
+    BLOOD_STD_STORE="$HOME/.blood/toolchains/venom-v5/std-store"
+  fi
+fi
+export BLOOD_STD_STORE
+
+prepend_path() {
+  dir="$1"
+  if [ -n "$dir" ] && [ -d "$dir" ]; then
+    case ":$PATH:" in
+      *":$dir:"*) ;;
+      *) PATH="$dir:$PATH" ;;
+    esac
+  fi
+}
+
+# Put ~/.blood/bin, the resolved VENOM_BIN directory, and Homebrew tools on PATH.
+prepend_path "/opt/homebrew/bin"
+prepend_path "$HOME/.blood/bin"
+if [ -x "$VENOM_BIN" ]; then
+  prepend_path "$(dirname -- "$VENOM_BIN")"
+fi
+
+# Locate wasm-ld (Homebrew LLVM/LLD first, then system LLVM locations).
+if ! command -v wasm-ld >/dev/null 2>&1; then
+  for dir in \
+    "/opt/homebrew/opt/lld@22/bin" \
+    "/opt/homebrew/opt/lld/bin" \
+    "/opt/homebrew/opt/llvm@22/bin" \
+    "/opt/homebrew/opt/llvm/bin" \
+    "/usr/local/opt/lld/bin" \
+    "/usr/local/opt/llvm/bin" \
+    /usr/lib/llvm-*/bin; do
+    if [ -x "$dir/wasm-ld" ]; then
+      prepend_path "$dir"
+      break
+    fi
+  done
+fi
+
 if [ -z "${NODE_LIB:-}" ] && [ ! -d "$home/node_modules/playwright" ]; then
   cached="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules"
   if [ -f "$cached/playwright/index.mjs" ]; then
@@ -17,44 +79,33 @@ fi
 if [ -z "${DEFAULT_GPU:-}" ]; then
   if [ "$(uname -s)" = Linux ]; then export DEFAULT_GPU=0; else export DEFAULT_GPU=1; fi
 fi
+
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
-    if ! python3 -c "" >/dev/null 2>&1; then PATH="$home/scripts/windows:$PATH"; export PATH; fi
-    # Python reads and writes text in the system code page by default there.
+    if ! python3 -c "" >/dev/null 2>&1; then
+      prepend_path "$home/scripts/windows"
+    fi
+    # Python reads and writes text in the system code page by default on Windows.
     export PYTHONUTF8=1
-    # Tests on Direct3D 12 load the player's shader compiler.
-    if [ "${1:-}:${2:-}" = cargo:test ] && [ -f "$home/target/native/dxcompiler.dll" ]; then
-      PATH="$home/target/native:$PATH"; export PATH
+    if [ -f "$home/target/native/dxcompiler.dll" ]; then
+      prepend_path "$home/target/native"
     fi
     windows_cache=$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")/PsychoEngine/browser
     ;;
   *) windows_cache="" ;;
 esac
-if ! command -v node >/dev/null; then
-  for dir in ${windows_cache:+"$windows_cache"/v1/node-*/node-*} "$HOME/Library/Caches/PsychoEngine/browser"/v1/node-*/node-*/bin "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin"; do
-    if [ -x "$dir/node" ]; then PATH="$dir:$PATH"; export PATH; break; fi
+
+if ! command -v node >/dev/null 2>&1; then
+  for dir in ${windows_cache:+"$windows_cache"/v1/node-*/node-*} \
+             "$HOME/Library/Caches/PsychoEngine/browser"/v1/node-*/node-*/bin \
+             "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin"; do
+    if [ -x "$dir/node" ]; then
+      prepend_path "$dir"
+      break
+    fi
   done
 fi
-case "${1:-}:${2:-}" in
-  python3:-B|cargo:*|rustc:*|rustfmt:*|wasm-bindgen:*|*/build.sh:*|*/wasm.sh:*|*/engine:fork|*/engine:fork.*)
-    tools="$home/../work"
-    if [ -d "$tools/cargo/registry" ] && [ -z "${CARGO_HOME:-}" ]; then
-      export CARGO_HOME="$tools/cargo"
-    fi
-    if [ -x "$tools/bin/wasm-bindgen" ] && ! command -v wasm-bindgen >/dev/null; then
-      PATH="$tools/bin:$PATH"
-    fi
-    if [ -x "$HOME/.cargo/bin/wasm-bindgen" ] && ! command -v wasm-bindgen >/dev/null; then
-      PATH="$HOME/.cargo/bin:$PATH"
-    fi
-    if [ -x "$HOME/.cargo/bin/cargo" ] && ! command -v cargo >/dev/null; then
-      PATH="$HOME/.cargo/bin:$PATH"
-    fi
-    if ! command -v cargo >/dev/null && command -v rustup >/dev/null; then
-      sysroot=$(rustup run stable rustc --print sysroot)
-      PATH="$sysroot/bin:$PATH"
-    fi
-    export PATH
-    ;;
-esac
+
+export PATH
+export _PE_WITH_ENV=1
 exec "$@"

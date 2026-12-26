@@ -1,0 +1,145 @@
+/// Material layers budget check for browser exports (`origin/main` `crates/engine/src/browser_layers.rs`).
+///
+/// A desktop build can hold up to `MAX_MATERIAL_LAYERS` (1024), while every WebGPU browser
+/// guarantees `BROWSER_MATERIAL_LAYERS` (256). Any non-native scene exceeding 256 slots produces
+/// an actionable warning naming the largest scenes and models/surfaces holding layers.
+namespace engine
+
+pub const BROWSER_MATERIAL_LAYERS: u64 = 256u64
+pub const MAX_MATERIAL_LAYERS: u64 = 1024u64
+priv const BROWSER_LAYERS_NAMED_LIMIT: u64 = 5u64
+
+pub struct SceneLayerCount {
+    pub scene: str
+    pub layers: u64
+}
+
+pub struct LayerHolder {
+    pub name: str
+    pub layers: u64
+}
+
+/// Maps a build scenery index path (`scenery.json` or `levels/a/scenery.json`) to its scene name.
+pub fn browser_layers_scene_name(file: str) -> Option<str> {
+    if !file.ends_with("scenery.json") { return .None }
+    let fb: [u8] = file
+    let prefix_len = fb.len() - 12u64
+    if prefix_len == 0u64 { return .Some("initial") }
+    if fb[prefix_len - 1u64] != 47u8 { return .None }
+    .Some(std.text.from_utf8_lossy(fb[0u64..(prefix_len - 1u64)]))
+}
+
+/// Computes the number of GPU material array layers needed by `slots` (gaps between slots count).
+pub fn browser_layers_needed(slots: [u32]) -> u64 {
+    if slots.len() == 0u64 { return 0u64 }
+    let max_slot: u64 = 0u64
+    for i in 0u64..slots.len() {
+        let s = slots[i].to_u64() + 1u64
+        if s > max_slot { max_slot = s }
+    }
+    max_slot
+}
+
+/// Formats top layer holders (models + surfaces), descending by count, capped to 5 names.
+pub fn format_top_layer_holders(holders: [LayerHolder]) -> str {
+    if holders.len() == 0u64 { return "" }
+    let sorted = Vec.with_capacity<LayerHolder>(holders.len())
+    for i in 0u64..holders.len() {
+        sorted.push(LayerHolder { name: holders[i].name.clone(), layers: holders[i].layers })
+    }
+    // Insertion sort descending by layers, ascending by name
+    for i in 1u64..sorted.len() {
+        let cur = LayerHolder { name: sorted[i].name.clone(), layers: sorted[i].layers }
+        let j = i
+        while j > 0u64 {
+            let prev = sorted[j - 1u64]
+            let before = cur.layers > prev.layers || (cur.layers == prev.layers && cur.name < prev.name)
+            if !before { break }
+            sorted[j] = LayerHolder { name: prev.name.clone(), layers: prev.layers }
+            j -= 1u64
+        }
+        sorted[j] = move cur
+    }
+    let lim = if sorted.len() < BROWSER_LAYERS_NAMED_LIMIT { sorted.len() } else { BROWSER_LAYERS_NAMED_LIMIT }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..lim {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(sorted[i].name)
+        out.push_str(" (")
+        out.push_u64(sorted[i].layers)
+        out.push_str(")")
+    }
+    out.into_str_lossy()
+}
+
+/// Returns the `build.plan` warning sentence when `needs > 256` on a web target.
+pub fn browser_layers_plan_sentence(needs: u64, holders: [LayerHolder]) -> Option<str> {
+    if needs <= BROWSER_MATERIAL_LAYERS { return .None }
+    let most = format_top_layer_holders(holders)
+    let most_part = if most.len() > 0u64 { " Most of them come from ${most}." } else { "" }
+    .Some("a scene needs ${needs} material layers, but a browser has ${BROWSER_MATERIAL_LAYERS}, so the game does not start there.${most_part} Combine small maps into one atlas, reuse maps between models, or make the game for the desktop.")
+}
+
+/// Emits a structured `browser_material_layers` warning JSON object for scenes exceeding 256 layers.
+/// Returns `.None` for desktop-native targets or when every scene fits in `BROWSER_MATERIAL_LAYERS`.
+pub fn browser_layers_warning_json(
+    is_native_target: bool,
+    scenes: [SceneLayerCount],
+    holders: [LayerHolder],
+) -> Option<str> {
+    if is_native_target { return .None }
+    let over = Vec.new<SceneLayerCount>()
+    for i in 0u64..scenes.len() {
+        if scenes[i].layers > BROWSER_MATERIAL_LAYERS {
+            over.push(SceneLayerCount { scene: scenes[i].scene.clone(), layers: scenes[i].layers })
+        }
+    }
+    if over.is_empty() { return .None }
+
+    // Sort descending by layer count, then ascending by scene name
+    for i in 1u64..over.len() {
+        let cur = SceneLayerCount { scene: over[i].scene.clone(), layers: over[i].layers }
+        let j = i
+        while j > 0u64 {
+            let prev = over[j - 1u64]
+            let before = cur.layers > prev.layers || (cur.layers == prev.layers && cur.scene < prev.scene)
+            if !before { break }
+            over[j] = SceneLayerCount { scene: prev.scene.clone(), layers: prev.layers }
+            j -= 1u64
+        }
+        over[j] = move cur
+    }
+
+    let first = over[0u64]
+    let of_label = if first.scene == "initial" { "The scene" } else { "The scene ${first.scene}" }
+    let more = if over.len() == 1u64 {
+        ""
+    } else if over.len() == 2u64 {
+        " One more scene has too many as well."
+    } else {
+        " ${over.len() - 1u64} more scenes have too many as well."
+    }
+    let most = format_top_layer_holders(holders)
+    let most_part = if most.len() > 0u64 { " Most of them come from ${most}." } else { "" }
+    let msg = "${of_label} needs ${first.layers} material layers, but a browser has ${BROWSER_MATERIAL_LAYERS}. The game does not start in a browser. A desktop game can have ${MAX_MATERIAL_LAYERS}.${more}${most_part}"
+
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"severity\":\"warning\",\"kind\":\"browser_material_layers\",\"target\":\"assets\",\"message\":")
+    jb.push_str(msg)
+    jb.push_raw(",\"hint\":\"Combine small maps into one atlas or reuse maps between models. build.plan with usage:true lists who holds which layers. A game that is only for the desktop sets game.budgets.target to \\\"native\\\".\",\"limit\":")
+    jb.push_u64(BROWSER_MATERIAL_LAYERS)
+    jb.push_raw(",\"count\":")
+    jb.push_u64(over.len())
+    jb.push_raw(",\"scenes\":[")
+    let cap = if over.len() < 32u64 { over.len() } else { 32u64 }
+    for i in 0u64..cap {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"scene\":")
+        jb.push_str(over[i].scene)
+        jb.push_raw(",\"layers\":")
+        jb.push_u64(over[i].layers)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    .Some(jb.into_str())
+}

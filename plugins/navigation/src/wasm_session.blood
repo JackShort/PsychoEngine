@@ -1,0 +1,175 @@
+/// Pure-Blood linear-memory verification harness for freestanding `wasm32-unknown-unknown`
+/// bit-exact parity against Native ARM64 (`--fp-strict`).
+/// Exercises navmesh baking, `snap` nearest-point, A* + funnel pathfinding, dynamic obstacles,
+/// `WalkabilityGrid` / `NavProvider` multi-floor stair queries, floating-origin `shift_frame`,
+/// `PENV` v1 `PluginState` snapshot/restore/BLAKE3 digest, and ORCA crowd avoidance.
+/// Pure Blood: `caps: []`, zero `std.Unsafe`, zero FFI, zero `@export`.
+namespace pe_navigation
+
+priv fn write_hex_to_slice(hex: str, mut out_hex: [u8]) -> u32 {
+    let hb: [u8] = hex
+    if out_hex.len() < hb.len() { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out_hex[0u64..hb.len()], hb)
+    hb.len().to_u32()
+}
+
+/// Runs the canonical pier-obstacle navmesh bake + snap + A*/funnel route + dynamic crate reroute
+/// scenario and writes its 64-byte lowercase hex BLAKE3 digest into `out_hex`, plus raw metrics
+/// into `out_metrics[0..8]` (`accepted, polygons, portals, connections, route_cost_bits,
+/// expansions, funnel_len, reroute_cost_bits`).
+@deterministic
+pub fn run_nav_pier_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 8u64 { return 0u32 }
+    let terrain = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let physics = NavPhysics.new()
+    if (try physics.insert("walker", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [-4.25f32, 0.9f32, 0.25f32], UNIT_QUAT)).is_err() {
+        return 0u32
+    }
+    if (try physics.insert("pier", NavBody.default_static_box([1.0f32, 1.0f32, 1.0f32]), [0.0f32, 1.0f32, 0.0f32], UNIT_QUAT)).is_err() {
+        return 0u32
+    }
+    let mesh = NavMesh.bake(cfg, terrain, -2.0f32, physics) catch { NavError { .. } => return 0u32 }
+    let layer = mesh.layer_view("walk") catch { NavError { .. } => return 0u32 }
+
+    let snap_in = mesh.snap("walk", [0.0f32, 0.0f32, 0.0f32], 4.0f32) catch { NavError { .. } => return 0u32 }
+    let snap_ed = mesh.snap("walk", [7.0f32, 0.0f32, 0.0f32], 4.0f32) catch { NavError { .. } => return 0u32 }
+
+    let req = RouteRequest.from_actor("walk", "walker", [4.25f32, 0.0f32, 0.25f32])
+    req.polygons = true
+    let route = mesh.route(terrain, physics, req, MAX_EXPANSIONS) catch { NavError { .. } => return 0u32 }
+
+    // Add kinematic crate blocking north corridor and reroute
+    let p_dyn = physics.clone_physics()
+    let crate_b = NavBody.default_static_box([0.5f32, 1.0f32, 0.7f32])
+    crate_b.kind = .Kinematic
+    if (try p_dyn.insert("crate", crate_b, [0.0f32, 1.0f32, 1.8f32], UNIT_QUAT)).is_err() { return 0u32 }
+    let reroute = mesh.route(terrain, p_dyn, RouteRequest.from_actor("walk", "walker", [4.25f32, 0.0f32, 0.25f32]), MAX_EXPANSIONS) catch {
+        NavError { .. } => return 0u32
+    }
+
+    let cost_val = match route.cost_m { .Some(c) => c, .None => 0.0f32 }
+    let recost_val = match reroute.cost_m { .Some(c) => c, .None => 0.0f32 }
+    out_metrics[0u64] = layer.stats.accepted.to_u32()
+    out_metrics[1u64] = layer.polygons.len().to_u32()
+    out_metrics[2u64] = layer.portals.len().to_u32()
+    out_metrics[3u64] = layer.stats.connections.to_u32()
+    out_metrics[4u64] = std.f32.to_bits(cost_val)
+    out_metrics[5u64] = route.expansions.to_u32()
+    out_metrics[6u64] = route.funnel.len().to_u32()
+    out_metrics[7u64] = std.f32.to_bits(recost_val)
+
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(mesh.revision)
+    h.update_u64_le(layer.stats.accepted)
+    h.update_u64_le(layer.polygons.len())
+    h.update_u64_le(layer.portals.len())
+    h.update_u64_le(layer.stats.connections)
+    if snap_in is .Some(sp) { for k in 0u64..3u64 { h.update_f32_le(sp[k]) } }
+    if snap_ed is .Some(sp) { for k in 0u64..3u64 { h.update_f32_le(sp[k]) } }
+    h.update_f32_le(cost_val)
+    h.update_u64_le(route.path.len())
+    for i in 0u64..route.path.len() {
+        for k in 0u64..3u64 { h.update_f32_le(route.path[i][k]) }
+    }
+    h.update_u64_le(route.funnel.len())
+    for i in 0u64..route.funnel.len() {
+        for k in 0u64..3u64 { h.update_f32_le(route.funnel[i][k]) }
+    }
+    h.update_u64_le(route.polygons.len())
+    for i in 0u64..route.polygons.len() { h.update_u32_le(route.polygons[i]) }
+    h.update_f32_le(recost_val)
+    write_hex_to_slice(h.finish_hex(), mut out_hex)
+}
+
+/// Runs the multi-level stair + upper deck `NavPluginState` scenario (with `shift_frame`
+/// floating-origin rebase + `PENV` v1 snapshot/restore) and writes the canonical BLAKE3
+/// `PluginState.digest` into `out_hex`, plus `out_metrics[0..4]` (`width, height, walkable_cols, heights_len`).
+@deterministic
+pub fn run_nav_state_parity(mut out_hex: [u8], mut out_metrics: [u32]) -> u32 {
+    if out_metrics.len() < 4u64 { return 0u32 }
+    let terrain = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-8.0f32, -8.0f32, 8.0f32, 8.0f32], 0.25f32)
+    let physics = NavPhysics.new()
+    if (try physics.insert("deck", NavBody.default_static_box([2.0f32, 0.15f32, 3.0f32]), [4.0f32, 2.85f32, 0.0f32], UNIT_QUAT)).is_err() {
+        return 0u32
+    }
+    if (try physics.insert("wall", NavBody.default_static_box([0.15f32, 1.35f32, 3.0f32]), [4.0f32, 1.35f32, 0.0f32], UNIT_QUAT)).is_err() {
+        return 0u32
+    }
+    for i in 0u32..15u32 {
+        let f = i.to_f32()
+        let top = 0.2f32 * (f + 1.0f32)
+        if (try physics.insert("step${i}", NavBody.default_static_box([0.15f32, top * 0.5f32, 1.5f32]), [-2.35f32 + 0.3f32 * f, top * 0.5f32, 0.0f32], UNIT_QUAT)).is_err() {
+            return 0u32
+        }
+    }
+    let state = NavPluginState.from_scene(terrain, -0.6f32, .Some(cfg), physics, NavConfig.default(), 42u32, .None) catch {
+        NavError { .. } => return 0u32
+    }
+    // Shift frame and verify snapshot/restore roundtrip
+    let sim = NavigationSimPlugin {}
+    if (try pe_plugin.SimPlugin.shift_frame(sim, mut state, pe_math.Vec3.new(128.0f32, -4.0f32, -64.0f32))).is_err() {
+        return 0u32
+    }
+    let snap = pe_plugin.PluginState.snapshot(state)
+    let restored = NavPluginState.default()
+    if (try pe_plugin.PluginState.restore(mut restored, snap.view_of())).is_err() { return 0u32 }
+    if restored.grid is .Some(g) {
+        out_metrics[0u64] = g.width
+        out_metrics[1u64] = g.height
+        out_metrics[2u64] = g.walkable_columns().to_u32()
+        out_metrics[3u64] = g.heights_mm.len().to_u32()
+    }
+    write_hex_to_slice(pe_plugin.PluginState.digest(restored), mut out_hex)
+}
+
+/// Runs a 60-tick head-on 2-agent ORCA crowd avoidance simulation and writes the BLAKE3 digest
+/// of both agents' final trajectories into `out_hex`, plus final X/Z bits into `out_bits[0..4]`.
+@deterministic
+pub fn run_nav_crowd_parity(mut out_hex: [u8], mut out_bits: [u32]) -> u32 {
+    if out_bits.len() < 4u64 { return 0u32 }
+    let terrain = NavTerrain.flat_dry()
+    let cfg = WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    let physics = NavPhysics.new()
+    if (try physics.insert("a", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [-3.25f32, 0.9f32, 0.25f32], UNIT_QUAT)).is_err() { return 0u32 }
+    if (try physics.insert("b", NavBody.default_kinematic_capsule(0.3f32, 0.6f32), [3.25f32, 0.9f32, 0.25f32], UNIT_QUAT)).is_err() { return 0u32 }
+    let mesh = NavMesh.bake(cfg, terrain, -2.0f32, physics) catch { NavError { .. } => return 0u32 }
+    let agents = NavAgents.new()
+    let goals = pe_codec.SortedMap.new<Goal>()
+    let _ = goals.insert("a", Goal.to_point([3.25f32, 0.0f32, 0.25f32]))
+    let _ = goals.insert("b", Goal.to_point([-3.25f32, 0.0f32, 0.25f32]))
+    let water = NavWaterSource.from_terrain(terrain, -2.0f32)
+    let h = pe_codec.Blake3Hasher.new()
+    for tick in 1u32..=120u32 {
+        let moves = agents.travel(mesh, terrain, physics, tick, goals, LevelFrame.empty(), water) catch {
+            NavError { .. } => return 0u32
+        }
+        if moves.get_view("a") is .Some(ma) {
+            let mc = CharacterMove { displacement: ma.displacement, step_height: ma.step_height, snap_distance: ma.snap_distance, max_slope_degrees: ma.max_slope_degrees, carry: ma.carry }
+            if (try physics.apply("a", .MoveAndSlide { mv: mc })).is_err() { return 0u32 }
+        }
+        if moves.get_view("b") is .Some(mb) {
+            let mc = CharacterMove { displacement: mb.displacement, step_height: mb.step_height, snap_distance: mb.snap_distance, max_slope_degrees: mb.max_slope_degrees, carry: mb.carry }
+            if (try physics.apply("b", .MoveAndSlide { mv: mc })).is_err() { return 0u32 }
+        }
+        physics.step_at(terrain, -2.0f32, tick)
+        if tick == 30u32 || tick == 60u32 || tick == 120u32 {
+            if physics.body_view("a") is .Some(ea) {
+                for k in 0u64..3u64 { h.update_f32_le(ea.pose.translation[k]) }
+            }
+            if physics.body_view("b") is .Some(eb) {
+                for k in 0u64..3u64 { h.update_f32_le(eb.pose.translation[k]) }
+            }
+        }
+    }
+    if physics.body_view("a") is .Some(ea) {
+        out_bits[0u64] = std.f32.to_bits(ea.pose.translation[0u64])
+        out_bits[1u64] = std.f32.to_bits(ea.pose.translation[2u64])
+    }
+    if physics.body_view("b") is .Some(eb) {
+        out_bits[2u64] = std.f32.to_bits(eb.pose.translation[0u64])
+        out_bits[3u64] = std.f32.to_bits(eb.pose.translation[2u64])
+    }
+    write_hex_to_slice(h.finish_hex(), mut out_hex)
+}

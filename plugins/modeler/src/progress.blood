@@ -1,0 +1,141 @@
+/// What a long `model.build` says while it works, without polluting the answer.
+/// Pure-Blood deterministic port of `plugins/modeler/src/progress.rs` (`2cede5a51`):
+/// tracks concurrently running steps (`now`), completed steps (`done`), and emits
+/// `model.build <id>, <seconds> s: working on <now>. Done: <done>` lines once the
+/// first threshold (`10 s`) elapses and every `15 s` thereafter until finished.
+namespace pe_modeler
+
+/// Most builds are done before the first word (10 seconds).
+pub const PROGRESS_FIRST_MS: u64 = 10_000u64
+/// Repeat interval for subsequent updates (15 seconds).
+pub const PROGRESS_NEXT_MS: u64 = 15_000u64
+
+/// Canonical model build step names matching `plugins/modeler/src/build.rs` (`2cede5a51`).
+pub const BUILD_STEP_SHAPES: str    = "shapes"
+pub const BUILD_STEP_CHECKS: str    = "checks"
+pub const BUILD_STEP_COLLIDERS: str = "colliders"
+pub const BUILD_STEP_TEXTURES: str  = "textures"
+pub const BUILD_STEP_PICTURES: str  = "pictures"
+pub const BUILD_STEP_COOK: str      = "the engine's copy and its levels"
+
+pub struct BuildProgressState {
+    pub now: Vec<str>
+    pub done: Vec<str>
+    pub ended: bool
+}
+
+pub fn BuildProgressState.new() -> BuildProgressState {
+    BuildProgressState {
+        now: Vec.new<str>()
+        done: Vec.new<str>()
+        ended: false
+    }
+}
+
+/// Format one progress line: `model.build <id>, <seconds> s: working on <now>. Done: <done>`.
+@deterministic
+pub fn BuildProgressState.line(s: BuildProgressState, id: str, seconds: u64) -> str {
+    let now_txt = if s.now.is_empty() {
+        "still at work"
+    } else {
+        "working on ${join_strs(s.now.view_of(), ", ")}"
+    }
+    let done_txt = if s.done.is_empty() {
+        ""
+    } else {
+        ". Done: ${join_strs(s.done.view_of(), ", ")}"
+    }
+    "model.build ${id}, ${seconds} s: ${now_txt}${done_txt}"
+}
+
+/// Deterministic progress tracker for long `model.build` operations (`caps: []`, Wasm32-clean).
+pub struct BuildProgress {
+    pub id: str
+    pub first_ms: u64
+    pub next_ms: u64
+    pub elapsed_ms: u64
+    pub next_emit_ms: u64
+    pub state: BuildProgressState
+    pub lines: Vec<str>
+}
+
+pub fn BuildProgress.start(id: str) -> BuildProgress {
+    BuildProgress.with_intervals(id, PROGRESS_FIRST_MS, PROGRESS_NEXT_MS)
+}
+
+pub fn BuildProgress.with_intervals(id: str, first_ms: u64, next_ms: u64) -> BuildProgress {
+    let f = if first_ms == 0u64 { 1u64 } else { first_ms }
+    let n = if next_ms == 0u64 { 1u64 } else { next_ms }
+    BuildProgress {
+        id: id.clone()
+        first_ms: f
+        next_ms: n
+        elapsed_ms: 0u64
+        next_emit_ms: f
+        state: BuildProgressState.new()
+        lines: Vec.new<str>()
+    }
+}
+
+/// Mark a step as actively running. Several steps may run concurrently.
+pub fn BuildProgress.begin_step(mut p: BuildProgress, name: str) {
+    p.state.now.push(name.clone())
+}
+
+/// Mark a running step complete, moving it from `now` to `done`.
+pub fn BuildProgress.end_step(mut p: BuildProgress, name: str) {
+    let kept = Vec.with_capacity<str>(p.state.now.len())
+    for i in 0u64..p.state.now.len() {
+        if p.state.now[i] != name {
+            kept.push(p.state.now[i].clone())
+        }
+    }
+    p.state.now = move kept
+    p.state.done.push(name.clone())
+}
+
+/// Advance the progress clock by `delta_ms`, emitting lines via `tell` whenever a threshold passes.
+pub fn BuildProgress.advance_telling(
+    mut p: BuildProgress,
+    delta_ms: u64,
+    tell: |str| -> () from { tell },
+) {
+    if p.state.ended { return }
+    p.elapsed_ms += delta_ms
+    while p.elapsed_ms >= p.next_emit_ms {
+        let secs = p.elapsed_ms / 1_000u64
+        let msg = p.state.line(p.id, secs)
+        p.lines.push(msg.clone())
+        tell(msg)
+        p.next_emit_ms += p.next_ms
+    }
+}
+
+/// Advance the progress clock by `delta_ms`, recording any emitted lines into `p.lines`.
+pub fn BuildProgress.advance_ms(mut p: BuildProgress, delta_ms: u64) {
+    p.advance_telling(delta_ms, |_line: str| {})
+}
+
+/// Run one named build step, tracking it in `now` while executing and moving it to `done` after.
+pub fn BuildProgress.step<T>(mut p: BuildProgress, name: str, work: || -> T from { work }) -> T {
+    p.begin_step(name)
+    let out = work()
+    p.end_step(name)
+    out
+}
+
+/// Run one named fallible build step, always updating step tracking on success or failure.
+pub fn BuildProgress.step_try<T>(mut p: BuildProgress, name: str, work: || -> Result<T, Fault> from { work }) -> T fails { Fault } {
+    p.begin_step(name)
+    let res = work()
+    p.end_step(name)
+    match move res {
+        .Ok(v) => v
+        .Err(f) => fail f
+    }
+}
+
+/// End the build so no further progress lines are emitted.
+pub fn BuildProgress.finish(mut p: BuildProgress) {
+    p.state.ended = true
+}

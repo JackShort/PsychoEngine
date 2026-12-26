@@ -1,0 +1,297 @@
+/// Baku-style `.venom` script wrapper generator, BLAKE3 artifact cache, and Venom `cdylib`
+/// compiler driver (`compile_script`).
+namespace pe_script
+
+pub struct CompileOptions {
+    pub compiler_bin: str
+    pub std_store: str
+    pub cache_dir: str
+    pub module_id: str
+    pub state_schema: str
+    pub state_type: Option<str>
+    pub fuel_limit: u64
+    pub venom_version: str
+}
+
+pub fn CompileOptions.default(cache_dir: str, module_id: str, state_schema: str) -> CompileOptions {
+    CompileOptions {
+        compiler_bin: ""
+        std_store: ""
+        cache_dir: cache_dir.clone()
+        module_id: module_id.clone()
+        state_schema: state_schema.clone()
+        state_type: .None
+        fuel_limit: world.DEFAULT_GAMEPLAY_MAX_STEPS
+        venom_version: "venom-v5"
+    }
+}
+
+pub struct CompiledArtifact {
+    pub path: str
+    pub cache_key: str
+    pub cache_hit: bool
+    pub entry_kind: ScriptEntryKind
+    pub abi_tag: world.ScriptAbiTag
+    pub compiler_stdout: str
+    pub compiler_stderr: str
+}
+
+pub enum CompileError {
+    Confined { err: ConfinementError }
+    Io { msg: str }
+    CompilerFailed { exit_code: i32, stdout: str, stderr: str }
+}
+
+pub fn host_target_triple() -> str {
+    let os = std.os.target_os()
+    if os == 1u8 {
+        "macos-arm64"
+    } else if os == 2u8 {
+        "win-x64"
+    } else {
+        "linux-x64"
+    }
+}
+
+pub fn host_dylib_ext() -> str {
+    let os = std.os.target_os()
+    if os == 1u8 {
+        ".dylib"
+    } else if os == 2u8 {
+        ".dll"
+    } else {
+        ".so"
+    }
+}
+
+/// Computes the deterministic 64-hex-char BLAKE3 artifact cache key:
+/// `BLAKE3(venom_version || target || module_id || state_layout_hash || state_type || fuel_limit || source)`.
+pub fn compute_cache_key(opts: CompileOptions, script_source: str) -> str {
+    let tag = world.ScriptAbiTag.new(
+        opts.module_id,
+        opts.state_schema,
+        world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+    )
+    let st_name = match opts.state_type { .Some(s) => s.clone(), .None => "" }
+    let payload = "${opts.venom_version}\n${host_target_triple()}\n${opts.module_id}\n${tag.abi_version}:${tag.state_layout_hash}:${tag.module_hash}\n${st_name}\n${opts.fuel_limit}\n---\n${script_source}"
+    let b: [u8] = payload
+    pe_codec.digest(b)
+}
+
+/// Extracts the first `n` ASCII characters of a 64-hex BLAKE3 digest for short dir/prefix names.
+priv fn short_hex(hex: str, n: u64) -> str {
+    let b: [u8] = hex
+    let take = if n < b.len() { n } else { b.len() }
+    let out = std.bytes.Bytes.with_capacity(take)
+    for i in 0u64..take { out.push_byte(b[i]) }
+    out.into_str_lossy()
+}
+
+/// Generates the confined `caps: []` wrapper Blood source exporting `pe_script_abi_tag` and
+/// `pe_script_run` over the user's boilerplate-free `.venom` script.
+pub fn generate_wrapper_source(
+    opts: CompileOptions,
+    script_source: str,
+    entry_kind: ScriptEntryKind,
+    abi_tag: world.ScriptAbiTag,
+) -> str {
+    let call_expr = match entry_kind {
+        .Run => "run(state_str, input_str)"
+        .Step => "step(state_str, input_str)"
+    }
+    let b = std.bytes.Bytes.with_capacity(script_source.len() + 1600u64)
+    b.push_str("// Auto-generated Baku-style confined wrapper (`caps: []`, zero FFI)\n")
+    b.push_str("namespace pe_user_script\n\n")
+    b.push_str("priv const PE_SCRIPT_FUEL_LIMIT: u64 = ${opts.fuel_limit}u64\n")
+    b.push_str("priv const PE_ABI_VERSION: u64 = ${abi_tag.abi_version}u64\n")
+    b.push_str("priv const PE_ABI_FLAGS: u64 = ${abi_tag.flags}u64\n")
+    b.push_str("priv const PE_STATE_LAYOUT_HASH: u64 = ${abi_tag.state_layout_hash}u64\n")
+    b.push_str("priv const PE_MODULE_HASH: u64 = ${abi_tag.module_hash}u64\n\n")
+    b.push_str(script_source)
+    b.push_str("\n\n")
+    b.push_str("@export(\"pe_script_abi_tag\")\n")
+    b.push_str("pub fn pe_script_abi_tag(mut out: [u64]) -> u32 {\n")
+    b.push_str("    if out.len() < 4u64 { return 0u32 }\n")
+    b.push_str("    out[0u64] = PE_ABI_VERSION\n")
+    b.push_str("    out[1u64] = PE_ABI_FLAGS\n")
+    b.push_str("    out[2u64] = PE_STATE_LAYOUT_HASH\n")
+    b.push_str("    out[3u64] = PE_MODULE_HASH\n")
+    b.push_str("    1u32\n")
+    b.push_str("}\n\n")
+    b.push_str("@export(\"pe_script_run\")\n")
+    b.push_str("pub fn pe_script_run(state_in: [u8], input: [u8], mut state_out: [u8], mut meta_out: [u64]) -> i32 {\n")
+    b.push_str("    let state_str = std.text.from_utf8_lossy(state_in)\n")
+    b.push_str("    let input_str = std.text.from_utf8_lossy(input)\n")
+    b.push_str("    match ${call_expr} {\n")
+    b.push_str("        .Ok(next_state) => {\n")
+    b.push_str("            let nb: [u8] = next_state\n")
+    b.push_str("            let n = nb.len()\n")
+    b.push_str("            if meta_out.len() >= 2u64 {\n")
+    b.push_str("                meta_out[0u64] = n\n")
+    b.push_str("                meta_out[1u64] = if n > 0u64 { n } else { 1u64 }\n")
+    b.push_str("            }\n")
+    b.push_str("            if n > state_out.len() { return -2i32 }\n")
+    b.push_str("            if n > 0u64 {\n")
+    b.push_str("                let _ = std.slice.copy_bytes(mut state_out[0u64..n], nb)\n")
+    b.push_str("            }\n")
+    b.push_str("            0i32\n")
+    b.push_str("        }\n")
+    b.push_str("        .Err(err_msg) => {\n")
+    b.push_str("            let eb: [u8] = err_msg\n")
+    b.push_str("            let n = if eb.len() < state_out.len() { eb.len() } else { state_out.len() }\n")
+    b.push_str("            if meta_out.len() >= 2u64 {\n")
+    b.push_str("                meta_out[0u64] = n\n")
+    b.push_str("                meta_out[1u64] = 1u64\n")
+    b.push_str("            }\n")
+    b.push_str("            if n > 0u64 {\n")
+    b.push_str("                let _ = std.slice.copy_bytes(mut state_out[0u64..n], eb[0u64..n])\n")
+    b.push_str("            }\n")
+    b.push_str("            1i32\n")
+    b.push_str("        }\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+    b.into_str_lossy()
+}
+
+/// Resolves compiler path & std store from `opts` with optional `VENOM_BIN` / `BLOOD_STD_STORE` overrides.
+priv fn resolve_toolchain(opts: CompileOptions) -> (str, str) needs { std.sys.Env } {
+    let user_home = match std.sys.Env.var("HOME") { .Some(v) => v, .None => "" }
+    let default_bin = if user_home.len() > 0u64 { "${user_home}/.blood/bin/venom" } else { "venom" }
+    let default_store = if user_home.len() > 0u64 { "${user_home}/.blood/toolchains/venom-v5/std-store" } else { "" }
+    let bin = if opts.compiler_bin.len() > 0u64 {
+        opts.compiler_bin.clone()
+    } else {
+        match std.sys.Env.var("VENOM_BIN") {
+            .Some(v) => v
+            .None => default_bin
+        }
+    }
+    let store = if opts.std_store.len() > 0u64 {
+        opts.std_store.clone()
+    } else {
+        match std.sys.Env.var("BLOOD_STD_STORE") {
+            .Some(v) => v
+            .None => default_store
+        }
+    }
+    (bin, store)
+}
+
+/// Compiles a `.venom` script to a native `cdylib` (`.dylib`/`.so`/`.dll`) using a deterministic
+/// BLAKE3 artifact cache. Re-compiling an identical script hits cache in < 1 ms with zero rebuilds!
+pub fn compile_script(
+    opts: CompileOptions,
+    script_source: str,
+) -> Result<CompiledArtifact, CompileError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // 1. Validate compile-time confinement BEFORE touching disk or invoking the compiler
+    let entry_kind = match validate_confinement(script_source) {
+        .Ok(k) => k
+        .Err(err) => return .Err(.Confined { err })
+    }
+
+    let abi_tag = world.ScriptAbiTag.new(
+        opts.module_id,
+        opts.state_schema,
+        world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+    )
+    let key = compute_cache_key(opts, script_source)
+    let key12 = short_hex(key, 12u64)
+    let art_dir = "${opts.cache_dir}/artifacts"
+    let artifact_path = "${art_dir}/${key}${host_dylib_ext()}"
+
+    // 2. Fast BLAKE3 artifact cache hit (< 1 ms, skips compiler entirely!)
+    let exists = std.sys.Fs.exists(artifact_path) catch {
+        _ => return .Err(.Io { msg: "failed to stat script artifact cache" })
+    }
+    if exists {
+        return .Ok(CompiledArtifact {
+            path: artifact_path
+            cache_key: key
+            cache_hit: true
+            entry_kind
+            abi_tag
+            compiler_stdout: ""
+            compiler_stderr: ""
+        })
+    }
+
+    // 3. Materialize confined temporary workspace + package (`caps: []`, zero FFI/deps)
+    let build_root = "${opts.cache_dir}/build/${key12}"
+    let pkg_src_dir = "${build_root}/script/src"
+    let db_dir = "${opts.cache_dir}/db/${key12}"
+    if (try std.sys.Fs.make_dir_all(art_dir)).is_err()
+        || (try std.sys.Fs.make_dir_all(pkg_src_dir)).is_err()
+        || (try std.sys.Fs.make_dir_all(db_dir)).is_err()
+    {
+        return .Err(.Io { msg: "failed to create pe-script cache/build directories" })
+    }
+
+    let ws_manifest = "Workspace {\n    members: [\"script\"]\n}\n"
+    let pkg_manifest = "Package {\n    name: \"pe-user-script\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"pe_script_abi_tag\", \"pe_script_run\"]\n    }\n}\n"
+    let wrapper_src = generate_wrapper_source(opts, script_source, entry_kind, abi_tag)
+
+    let ws_b = std.bytes.of_str(ws_manifest)
+    let pkg_b = std.bytes.of_str(pkg_manifest)
+    let src_b = std.bytes.of_str(wrapper_src)
+    if (try std.sys.Fs.write("${build_root}/workspace.blood", ws_b)).is_err()
+        || (try std.sys.Fs.write("${build_root}/script/package.blood", pkg_b)).is_err()
+        || (try std.sys.Fs.write("${pkg_src_dir}/entry.blood", src_b)).is_err()
+    {
+        return .Err(.Io { msg: "failed to write confined script wrapper package" })
+    }
+
+    // 4. Invoke Venom compiler (`--emit cdylib --release --fp-strict --rt-prefix pe_scr_<hash>`)
+    let (compiler_bin, std_store) = resolve_toolchain(opts)
+    let rt_prefix = "pe_scr_${key12}"
+    let cmd = if std_store.len() > 0u64 {
+        let c = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut c, "BLOOD_STD_STORE=${std_store}")
+        std.sys.arg(mut c, compiler_bin)
+        c
+    } else {
+        std.sys.command(compiler_bin)
+    }
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "pe-user-script")
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "cdylib")
+    std.sys.arg(mut cmd, "--release")
+    std.sys.arg(mut cmd, "--fp-strict")
+    std.sys.arg(mut cmd, "--rt-prefix")
+    std.sys.arg(mut cmd, rt_prefix)
+    if opts.state_type is .Some(st) {
+        std.sys.arg(mut cmd, "--state-type")
+        std.sys.arg(mut cmd, st)
+    }
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, db_dir)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, artifact_path)
+    std.sys.in_dir(mut cmd, build_root)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err(.Io { msg: "failed to spawn Venom compiler process" })
+    }
+    let exit_code: i32 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i32()
+        std.sys.Exit.Signal { number } => -(number.to_i32())
+        _ => -1i32
+    }
+    if exit_code != 0i32 {
+        return .Err(.CompilerFailed {
+            exit_code
+            stdout: out.stdout
+            stderr: out.stderr
+        })
+    }
+
+    .Ok(CompiledArtifact {
+        path: artifact_path
+        cache_key: key
+        cache_hit: false
+        entry_kind
+        abi_tag
+        compiler_stdout: out.stdout
+        compiler_stderr: out.stderr
+    })
+}

@@ -1,6 +1,6 @@
 """Verify keyframed display controls on the resolved film, with linear beauty preserved.
 
-Authors tests/fixtures/grading.psy first, unless the folder already holds it.
+Authors tests/fixtures/grading.venom first, unless the folder already holds it.
 """
 import argparse,json,subprocess,sys,tempfile,uuid
 from pathlib import Path
@@ -9,7 +9,7 @@ from author import Client,root,record
 
 def test(folder,engine):
     if not (folder/"author.json").is_file():
-        subprocess.run([sys.executable,"-B",root/"scripts/author.py",root/"tests/fixtures/grading.psy",
+        subprocess.run([sys.executable,"-B",root/"scripts/author.py",root/"tests/fixtures/grading.venom",
                         "--out",folder,"--engine",engine],check=True,cwd=root)
     receipt=json.loads((folder/"author.json").read_text())
     c=Client(engine,folder/"state")

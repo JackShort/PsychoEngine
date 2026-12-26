@@ -1,0 +1,544 @@
+/// Native kinematic character-controller intent submission (`MoveAndSlide`),
+/// post-physics movement/contact report collection, and portable deterministic
+/// `CrowdPhysicsWorld` adapter (zero `world` package dependency).
+/// 1:1 port of `plugins/crowds/src/controller.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+@derive(Copy, Eq, Show)
+pub struct ContactReport {
+    pub tick: u32
+    pub flags: u32
+    pub normal: [f32; 3]
+    pub support: u32
+    pub blocker: u32
+    pub accepted: [f32; 3]
+    pub hits: u32
+    pub total: u32
+}
+
+pub fn ContactReport.default() -> ContactReport {
+    ContactReport {
+        tick: 0u32, flags: 0u32, normal: ZERO, support: 0u32
+        blocker: 0u32, accepted: ZERO, hits: 0u32, total: 0u32
+    }
+}
+
+/// Kinematic character move command matching `world::physics::CharacterMove`.
+@derive(Copy, Eq, Show)
+pub struct CharacterMoveCmd {
+    pub displacement: [f32; 3]
+    pub step_height: f32
+    pub snap_distance: f32
+    pub max_slope_degrees: f32
+    pub carry: bool
+    pub max_slides: u8
+}
+
+pub struct MovementHit {
+    pub id: str
+    pub normal: [f32; 3]
+    pub sensor: bool
+}
+
+pub struct MovementReport {
+    pub grounded: bool
+    pub blocked: bool
+    pub stepped: bool
+    pub normal: [f32; 3]
+    pub support: Option<str>
+    pub displacement: [f32; 3]
+    pub hits: Vec<MovementHit>
+}
+
+pub fn MovementReport.duplicate(r: MovementReport) -> MovementReport {
+    let hs = Vec.with_capacity<MovementHit>(r.hits.len())
+    for i in 0u64..r.hits.len() {
+        hs.push(MovementHit { id: r.hits[i].id.clone(), normal: r.hits[i].normal, sensor: r.hits[i].sensor })
+    }
+    MovementReport {
+        grounded: r.grounded, blocked: r.blocked, stepped: r.stepped
+        normal: r.normal
+        support: match r.support { .Some(s) => .Some(s.clone()), .None => .None }
+        displacement: r.displacement
+        hits: move hs
+    }
+}
+
+pub struct CrowdBodyPose {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub velocity: [f32; 3]
+    pub enabled: bool
+    pub movement: Option<MovementReport>
+}
+
+pub fn CrowdBodyPose.duplicate(p: CrowdBodyPose) -> CrowdBodyPose {
+    CrowdBodyPose {
+        translation: p.translation
+        rotation: p.rotation
+        velocity: p.velocity
+        enabled: p.enabled
+        movement: match p.movement { .Some(m) => .Some(m.duplicate()), .None => .None }
+    }
+}
+
+pub struct CrowdBodyEntry {
+    pub desc: CrowdBodyDesc
+    pub pose: CrowdBodyPose
+    pub pending_impulse: [f32; 3]
+    pub pending_move: Option<CharacterMoveCmd>
+}
+
+pub fn CrowdBodyEntry.duplicate(e: CrowdBodyEntry) -> CrowdBodyEntry {
+    CrowdBodyEntry {
+        desc: e.desc
+        pose: e.pose.duplicate()
+        pending_impulse: e.pending_impulse
+        pending_move: e.pending_move
+    }
+}
+
+/// Passive entity presentation pose matching `world::arcade::Presentation`.
+@derive(Copy, Eq, Show)
+pub struct CrowdPresentation {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub fn CrowdPresentation.default() -> CrowdPresentation {
+    CrowdPresentation { translation: ZERO, rotation: QUAT_IDENTITY }
+}
+
+/// Deterministic zero-FFI physics & pose world matching `world::Physics` for `pe-crowds`.
+/// Supports dynamic impulses (zero-gravity frictionless integration matching `plugins/crowds/src/tests.rs`),
+/// kinematic `MoveAndSlide` with terrain grounding/snapping & static AABB collision, and floating-origin shift.
+pub struct CrowdPhysicsWorld {
+    pub bodies: pe_codec.SortedMap<CrowdBodyEntry>
+    pub poses: pe_codec.SortedMap<CrowdPresentation>
+    pub gravity: [f32; 3]
+}
+
+pub fn CrowdPhysicsWorld.new() -> CrowdPhysicsWorld {
+    CrowdPhysicsWorld {
+        bodies: pe_codec.SortedMap.new<CrowdBodyEntry>()
+        poses: pe_codec.SortedMap.new<CrowdPresentation>()
+        gravity: ZERO
+    }
+}
+
+pub fn CrowdPhysicsWorld.duplicate(w: CrowdPhysicsWorld) -> CrowdPhysicsWorld {
+    let out = CrowdPhysicsWorld.new()
+    out.gravity = w.gravity
+    let bkeys = w.bodies.keys_cloned()
+    for i in 0u64..bkeys.len() {
+        if w.bodies.get_view(bkeys[i]) is .Some(ent) {
+            let _ = out.bodies.insert(bkeys[i].clone(), ent.duplicate())
+        }
+    }
+    let pkeys = w.poses.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        if w.poses.get_view(pkeys[i]) is .Some(p) {
+            let _ = out.poses.insert(pkeys[i].clone(), CrowdPresentation {
+                translation: p.translation, rotation: p.rotation
+            })
+        }
+    }
+    out
+}
+
+pub fn CrowdPhysicsWorld.from_project(project: CrowdProjectView) -> CrowdPhysicsWorld {
+    let w = CrowdPhysicsWorld.new()
+    for i in 0u64..project.entities.len() {
+        let e = project.entities[i]
+        let pos = project.position_on_ground(e)
+        let _ = w.poses.insert(e.id.clone(), CrowdPresentation {
+            translation: pos, rotation: e.rotation
+        })
+        if e.body is .Some(desc) {
+            let _ = w.bodies.insert(e.id.clone(), CrowdBodyEntry {
+                desc
+                pose: CrowdBodyPose {
+                    translation: pos
+                    rotation: e.rotation
+                    velocity: ZERO
+                    enabled: desc.enabled
+                    movement: .None
+                }
+                pending_impulse: ZERO
+                pending_move: .None
+            })
+        }
+    }
+    w
+}
+
+pub fn CrowdPhysicsWorld.insert_body(
+    mut w: CrowdPhysicsWorld,
+    id: str,
+    desc: CrowdBodyDesc,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) {
+    let _ = w.bodies.insert(id.clone(), CrowdBodyEntry {
+        desc
+        pose: CrowdBodyPose {
+            translation, rotation, velocity: ZERO, enabled: desc.enabled, movement: .None
+        }
+        pending_impulse: ZERO
+        pending_move: .None
+    })
+    let _ = w.poses.insert(id.clone(), CrowdPresentation { translation, rotation })
+}
+
+pub fn CrowdPhysicsWorld.body(w: CrowdPhysicsWorld, id: str) -> Option<CrowdBodyDesc> {
+    match w.bodies.get_view(id) {
+        .Some(ent) => .Some(ent.desc)
+        .None => .None
+    }
+}
+
+pub fn CrowdPhysicsWorld.pose(w: CrowdPhysicsWorld, id: str) -> Option<CrowdBodyPose> {
+    match w.bodies.get_view(id) {
+        .Some(ent) => .Some(ent.pose.duplicate())
+        .None => .None
+    }
+}
+
+pub fn CrowdPhysicsWorld.presentation(w: CrowdPhysicsWorld, id: str) -> Option<CrowdPresentation> {
+    match w.poses.get_view(id) {
+        .Some(p) => .Some(CrowdPresentation { translation: p.translation, rotation: p.rotation })
+        .None => .None
+    }
+}
+
+/// Fixed-precision physics pose snap matching `crates/world/src/physics/solver.rs` (`snap(v, 1048576.0)`).
+@deterministic
+priv fn physics_snap_f32(v: f64, precision: f64) -> f32 {
+    let x = (std.f64.round(v * precision) / precision).to_f32()
+    if x == 0.0f32 { 0.0f32 } else { x }
+}
+
+@deterministic
+pub fn CrowdPhysicsWorld.apply_impulse(mut w: CrowdPhysicsWorld, id: str, impulse: [f32; 3]) {
+    if w.bodies.get_view(id) is .Some(ent) {
+        let copy = ent.duplicate()
+        if copy.desc.kind is .Dynamic && copy.desc.mass > 1.0e-6f32 {
+            let m = copy.desc.mass.to_f64()
+            copy.pose.velocity = [
+                canon_f32((copy.pose.velocity[0u64].to_f64() + impulse[0u64].to_f64() / m).to_f32()),
+                canon_f32((copy.pose.velocity[1u64].to_f64() + impulse[1u64].to_f64() / m).to_f32()),
+                canon_f32((copy.pose.velocity[2u64].to_f64() + impulse[2u64].to_f64() / m).to_f32()),
+            ]
+        }
+        let _ = w.bodies.insert(id.clone(), move copy)
+    }
+}
+
+@deterministic
+pub fn CrowdPhysicsWorld.apply_move_and_slide(mut w: CrowdPhysicsWorld, id: str, cmd: CharacterMoveCmd) {
+    if w.bodies.get_view(id) is .Some(ent) {
+        let copy = ent.duplicate()
+        copy.pending_move = .Some(cmd)
+        let _ = w.bodies.insert(id.clone(), move copy)
+    }
+}
+
+/// Floating-origin rebase of all physics bodies and presentation poses.
+@deterministic
+pub fn CrowdPhysicsWorld.shift(mut w: CrowdPhysicsWorld, delta: [f32; 3]) {
+    let bkeys = w.bodies.keys_cloned()
+    for i in 0u64..bkeys.len() {
+        if w.bodies.get_view(bkeys[i]) is .Some(ent) {
+            let c = ent.duplicate()
+            c.pose.translation = shift_v3(c.pose.translation, delta)
+            let _ = w.bodies.insert(bkeys[i].clone(), move c)
+        }
+    }
+    let pkeys = w.poses.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        if w.poses.get_view(pkeys[i]) is .Some(p) {
+            let _ = w.poses.insert(pkeys[i].clone(), CrowdPresentation {
+                translation: shift_v3(p.translation, delta)
+                rotation: p.rotation
+            })
+        }
+    }
+}
+
+@deterministic
+priv fn body_vertical_half(shape: CrowdShape) -> f32 {
+    match shape {
+        .Sphere { radius } => radius
+        .Capsule { radius, half_height } => radius + half_height
+        .Box { half_extents } => half_extents[1u64]
+        .Other => 0.5f32
+    }
+}
+
+@deterministic
+priv fn body_horiz_radius(shape: CrowdShape) -> f32 {
+    match shape {
+        .Sphere { radius } => radius
+        .Capsule { radius, .. } => radius
+        .Box { half_extents } => pe_math.f32_max(half_extents[0u64], half_extents[2u64])
+        .Other => 0.25f32
+    }
+}
+
+/// Deterministic 60 Hz physics step matching `world::Physics` dynamic impulse + kinematic MoveAndSlide semantics.
+@deterministic
+pub fn CrowdPhysicsWorld.step_at(mut w: CrowdPhysicsWorld, terrain: CrowdTerrainView, _tick: u32) {
+    // Collect static box/sphere/capsule blockers for kinematic MoveAndSlide contact resolution.
+    let keys = w.bodies.keys_cloned()
+    let static_ids = Vec.new<str>()
+    let static_pos = Vec.new<[f32; 3]>()
+    let static_shapes = Vec.new<CrowdShape>()
+    for i in 0u64..keys.len() {
+        if w.bodies.get_view(keys[i]) is .Some(ent) {
+            if ent.desc.kind is .Static && ent.pose.enabled && !ent.desc.sensor {
+                static_ids.push(keys[i].clone())
+                static_pos.push(ent.pose.translation)
+                static_shapes.push(ent.desc.shape)
+            }
+        }
+    }
+
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(ent_view) = w.bodies.get_view(id) else { continue }
+        let ent = ent_view.duplicate()
+        if !ent.pose.enabled {
+            ent.pending_impulse = ZERO
+            ent.pending_move = .None
+            let _ = w.bodies.insert(id.clone(), move ent)
+            continue
+        }
+        match ent.desc.kind {
+            .Static => {
+                ent.pending_impulse = ZERO
+                ent.pending_move = .None
+            }
+            .Dynamic => {
+                // Exact 4-substep f64 drift + 2^-20 publish snap matching `world::Physics` (`solver.rs`).
+                let h: f64 = (1.0 / 60.0) / 4.0
+                let p0x = ent.pose.translation[0u64].to_f64()
+                let p0y = ent.pose.translation[1u64].to_f64()
+                let p0z = ent.pose.translation[2u64].to_f64()
+                let vx = ent.pose.velocity[0u64].to_f64()
+                let vy = ent.pose.velocity[1u64].to_f64()
+                let vz = ent.pose.velocity[2u64].to_f64()
+                let gx = w.gravity[0u64].to_f64()
+                let gy = w.gravity[1u64].to_f64()
+                let gz = w.gravity[2u64].to_f64()
+                let dpx: f64 = 0.0
+                let dpy: f64 = 0.0
+                let dpz: f64 = 0.0
+                for _sub in 0u32..4u32 {
+                    vx = vx + gx * h
+                    vy = vy + gy * h
+                    vz = vz + gz * h
+                    dpx = dpx + vx * h
+                    dpy = dpy + vy * h
+                    dpz = dpz + vz * h
+                }
+                ent.pose.translation = [
+                    physics_snap_f32(p0x + dpx, 1048576.0),
+                    physics_snap_f32(p0y + dpy, 1048576.0),
+                    physics_snap_f32(p0z + dpz, 1048576.0),
+                ]
+                ent.pose.velocity = [
+                    physics_snap_f32(vx, 1048576.0),
+                    physics_snap_f32(vy, 1048576.0),
+                    physics_snap_f32(vz, 1048576.0),
+                ]
+                ent.pending_impulse = ZERO
+                let _ = w.poses.insert(id.clone(), CrowdPresentation {
+                    translation: ent.pose.translation, rotation: ent.pose.rotation
+                })
+            }
+            .Kinematic => {
+                if ent.pending_move is .Some(cmd) {
+                    let start = ent.pose.translation
+                    let disp = cmd.displacement
+                    let r_h = body_horiz_radius(ent.desc.shape)
+                    let half_y = body_vertical_half(ent.desc.shape)
+                    let cand = v_add(start, disp)
+                    let blocked: bool = false
+                    let hits = Vec.new<MovementHit>()
+                    // Check static box obstacles
+                    for si in 0u64..static_ids.len() {
+                        if static_shapes[si] is .Box { half_extents } {
+                            let c = static_pos[si]
+                            let rel = v_sub(cand, c)
+                            let clamped = [
+                                pe_math.f32_clamp(rel[0u64], -half_extents[0u64], half_extents[0u64]),
+                                pe_math.f32_clamp(rel[1u64], -half_extents[1u64], half_extents[1u64]),
+                                pe_math.f32_clamp(rel[2u64], -half_extents[2u64], half_extents[2u64]),
+                            ]
+                            let diff = v_sub(rel, clamped)
+                            let d2 = diff[0u64] * diff[0u64] + diff[2u64] * diff[2u64]
+                            if std.f32.abs(rel[1u64]) < half_extents[1u64] + half_y && d2 < r_h * r_h {
+                                let n = if d2 > 1.0e-8f32 {
+                                    v_unit([diff[0u64], 0.0f32, diff[2u64]])
+                                } else {
+                                    v_unit(flat(v_sub(start, c)))
+                                }
+                                let pen = r_h - sqrt_f32(d2)
+                                cand = v_add(cand, v_mul(n, pen))
+                                blocked = true
+                                hits.push(MovementHit { id: static_ids[si].clone(), normal: n, sensor: false })
+                            }
+                        }
+                    }
+                    let grounded: bool = false
+                    let normal = [0.0f32, 1.0f32, 0.0f32]
+                    let support: Option<str> = .None
+                    if ent.desc.terrain {
+                        if terrain.ground(cand[0u64], cand[2u64]) is .Some(gy) {
+                            let target_y = gy + half_y
+                            let gap = cand[1u64] - target_y
+                            if gap <= cmd.snap_distance && gap >= -cmd.step_height {
+                                cand[1u64] = target_y
+                                grounded = true
+                                support = .Some("terrain")
+                            }
+                        }
+                    }
+                    let accepted = canon_v3(v_sub(cand, start))
+                    ent.pose.translation = canon_v3(cand)
+                    ent.pose.velocity = canon_v3(v_mul(accepted, 1.0f32 / DT))
+                    ent.pose.movement = .Some(MovementReport {
+                        grounded
+                        blocked
+                        stepped: false
+                        normal
+                        support: move support
+                        displacement: accepted
+                        hits: move hits
+                    })
+                    let _ = w.poses.insert(id.clone(), CrowdPresentation {
+                        translation: ent.pose.translation, rotation: ent.pose.rotation
+                    })
+                }
+                ent.pending_move = .None
+            }
+        }
+        let _ = w.bodies.insert(id.clone(), move ent)
+    }
+}
+
+// ============================================================================
+// Controller Submit / Collect / Inspect (1:1 Port of `controller.rs`)
+// ============================================================================
+
+/// Stage one `MoveAndSlide` per active owned kinematic member before physics.
+@deterministic
+pub fn controller_submit(state: CrowdsState, mut physics: CrowdPhysicsWorld) {
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx].to_u64()
+        let m = state.members[id]
+        if m.enabled == 0u32 || m.group == 0u32 || m.owner != 0u32 || m.body_kind != 2u32 {
+            continue
+        }
+        let .Some(body) = physics.body(m.entity_id) else { continue }
+        if !(body.kind is .Kinematic) || body.sensor { continue }
+        let .Some(pose) = physics.pose(m.entity_id) else { continue }
+        if !pose.enabled { continue }
+        let g = state.groups[m.group.to_u64()]
+        let displacement = v_mul(m.request, DT)
+        if g.volume == 0u32 { displacement[1u64] = -0.002f32 }
+        let step_h = pe_math.f32_clamp(g.motor[0u64], 0.0f32, 2.0f32)
+        let snap = if g.volume == 0u32 { pe_math.f32_clamp(g.motor[1u64], 0.0f32, 2.0f32) } else { 0.0f32 }
+        let slope = pe_math.f32_clamp(g.motor[2u64], 0.0f32, 89.0f32)
+        let slides_u = pe_math.f32_clamp(g.motor[3u64], 1.0f32, 8.0f32).to_u32().to_u8()
+        physics.apply_move_and_slide(m.entity_id, CharacterMoveCmd {
+            displacement
+            step_height: step_h
+            snap_distance: snap
+            max_slope_degrees: slope
+            carry: g.carry != 0u32
+            max_slides: slides_u
+        })
+    }
+}
+
+/// Collect committed kinematic movement/contact reports from `physics.pose().movement`.
+@deterministic
+pub fn controller_collect(mut state: CrowdsState, physics: CrowdPhysicsWorld) {
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx].to_u64()
+        if state.members[id].enabled == 0u32 || state.members[id].body_kind != 2u32 {
+            continue
+        }
+        let .Some(pose) = physics.pose(state.members[id].entity_id) else { continue }
+        let report = ContactReport.default()
+        report.tick = state.tick
+        if pose.enabled {
+            if pose.movement is .Some(mov) {
+                let flags: u32 = MOVEMENT_READY
+                if mov.grounded { flags = flags | MOVEMENT_GROUNDED }
+                if mov.blocked { flags = flags | MOVEMENT_BLOCKED }
+                if mov.stepped { flags = flags | MOVEMENT_STEPPED }
+                let support = match mov.support { .Some(s) => fnv1a_key(s), .None => 0u32 }
+                let blocker: u32 = 0u32
+                for hi in 0u64..mov.hits.len() {
+                    let h = mov.hits[hi]
+                    let hk = fnv1a_key(h.id)
+                    if hk != support && h.normal[1u64] < 0.66f32 && !h.sensor {
+                        blocker = hk
+                        break
+                    }
+                }
+                report = ContactReport {
+                    tick: state.tick
+                    flags
+                    normal: mov.normal
+                    support
+                    blocker
+                    accepted: mov.displacement
+                    hits: mov.hits.len().to_u32()
+                    total: mov.hits.len().to_u32()
+                }
+                if blocker != 0u32 {
+                    state.members[id].hit = blocker
+                }
+            }
+        }
+        state.reports[id] = report
+    }
+}
+
+/// Build the `controller({id})` read-only query response.
+pub fn controller_inspect(state: CrowdsState, id: u64) -> std.json.Value {
+    if id == 0u64 || id >= state.members.len() {
+        let o = JObj.new()
+        o.put("id", ju32(0u32)); o.put("owner", ju32(0u32)); o.put("tick", ju32(0u32))
+        o.put("flags", ju32(0u32)); o.put("normal", jvec3(ZERO)); o.put("support", ju32(0u32))
+        o.put("blocker", ju32(0u32)); o.put("hits", ju32(0u32)); o.put("total", ju32(0u32))
+        o.put("requested", jvec3(ZERO)); o.put("accepted", jvec3(ZERO))
+        return o.build()
+    }
+    let m = state.members[id]
+    let c = state.reports[id]
+    let requested = v_mul(m.request, DT)
+    if m.owner == 0u32 && m.body_kind == 2u32
+        && m.group.to_u64() < state.groups.len()
+        && state.groups[m.group.to_u64()].volume == 0u32
+    {
+        requested[1u64] = -0.002f32
+    }
+    let o = JObj.new()
+    o.put("id", ju32(if m.actor_key == 0u32 { 0u32 } else { id.to_u32() }))
+    o.put("owner", ju32(m.owner))
+    o.put("tick", ju32(c.tick))
+    o.put("flags", ju32(c.flags))
+    o.put("normal", jvec3(c.normal))
+    o.put("support", ju32(c.support))
+    o.put("blocker", ju32(c.blocker))
+    o.put("hits", ju32(c.hits))
+    o.put("total", ju32(c.total))
+    o.put("requested", jvec3(requested))
+    o.put("accepted", jvec3(c.accepted))
+    o.build()
+}

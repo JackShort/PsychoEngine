@@ -1,0 +1,319 @@
+/// Presentation-only collision-aware camera arm with rolled subject framing (`slope`) and
+/// causal look-ahead pull-in forecast matching `crates/render/src/camera_arm.rs` &
+/// `camera_arm/forecast.rs` (`f51dca77f`).
+namespace pe_render
+
+pub const ARM_FORECAST_INTERVAL: f64 = 0.05
+pub const ARM_FORECAST_MAX_LEAD: f32 = 1.25f32
+pub const ARM_FORECAST_MIN_TRAVEL: f32 = 0.05f32
+
+@derive(Copy, Eq, Show)
+pub struct CameraArmConfig {
+    pub radius: f32
+    pub padding: f32
+    pub minimum: f32
+    pub margin: f32
+    pub max_fov_deg: Option<f32>
+    pub look_ahead_s: f32
+    pub pull_in_speed: f32
+    pub return_speed: f32
+}
+
+pub fn CameraArmConfig.default() -> CameraArmConfig {
+    CameraArmConfig {
+        radius: 0.25f32
+        padding: 0.12f32
+        minimum: 0.45f32
+        margin: 0.08f32
+        max_fov_deg: .Some(85.0f32)
+        look_ahead_s: 0.25f32
+        pull_in_speed: 18.0f32
+        return_speed: 6.0f32
+    }
+}
+
+/// Static/dynamic AABB obstacle tested by sphere-sweep along `(target -> eye)`.
+@derive(Eq, Show)
+pub struct ArmObstacle {
+    pub entity: str
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+}
+
+/// Subject bounding sphere `(x, y, z, radius)` to keep framed inside the viewport margin.
+@derive(Copy, Eq, Show)
+pub struct ArmSubject {
+    pub center: pe_math.Vec3
+    pub radius: f32
+}
+
+@derive(Eq, Show)
+pub struct ArmContact {
+    pub entity: str
+    pub distance: f32
+}
+
+@derive(Eq, Show)
+pub struct ArmFraming {
+    pub subjects: u64
+    pub margin: f32
+    pub required_fov_deg: Option<f32>
+    pub fit: bool
+    pub violations: u32
+    pub clipped: u32
+}
+
+@derive(Eq, Show)
+pub struct ArmResolveResult {
+    pub resolved_eye: pe_math.Vec3
+    pub distance: f32
+    pub fov_deg: f32
+    pub obstructed: bool
+    pub forecast_applied: bool
+    pub forecast_reason: str
+    pub contact: Option<ArmContact>
+    pub framing: ArmFraming
+}
+
+/// Exact sphere-vs-frustum-plane slope solver (`camera_arm.rs::slope`):
+/// solves `|x| + r * sqrt(1 + s^2) <= depth * s` for minimum positive slope `s`.
+@deterministic
+pub fn arm_frustum_slope(x: f64, depth: f64, radius: f64) -> f64 {
+    let d = depth * depth - radius * radius
+    if d <= 1.0e-12 { return 1.0e6 }
+    (std.f64.abs(x) * depth + radius * std.f64.sqrt(x * x + d)) / d
+}
+
+/// Slab intersection of a sphere-inflated AABB with ray `origin + t * dir` (`0 <= t <= max_t`).
+@deterministic
+pub fn sweep_sphere_aabb(
+    origin: pe_math.Vec3,
+    dir: pe_math.Vec3,
+    max_t: f32,
+    radius: f32,
+    lo: pe_math.Vec3,
+    hi: pe_math.Vec3,
+) -> Option<f32> {
+    let elo = lo.sub(pe_math.Vec3.splat(radius))
+    let ehi = hi.add(pe_math.Vec3.splat(radius))
+    let tmin = 0.0f32
+    let tmax = max_t
+
+    let check_axis = |o: f32, d: f32, a: f32, b: f32, cur_min: f32, cur_max: f32| -> (bool, f32, f32) {
+        if std.f32.abs(d) < 1.0e-7f32 {
+            if o < a || o > b { return (false, cur_min, cur_max) }
+            return (true, cur_min, cur_max)
+        }
+        let inv = 1.0f32 / d
+        let t0 = (a - o) * inv
+        let t1 = (b - o) * inv
+        let lo_t = if t0 < t1 { t0 } else { t1 }
+        let hi_t = if t0 < t1 { t1 } else { t0 }
+        let nmin = if lo_t > cur_min { lo_t } else { cur_min }
+        let nmax = if hi_t < cur_max { hi_t } else { cur_max }
+        (nmin <= nmax, nmin, nmax)
+    }
+
+    let (okx, tmin1, tmax1) = check_axis(origin.x, dir.x, elo.x, ehi.x, tmin, tmax)
+    if !okx { return .None }
+    let (oky, tmin2, tmax2) = check_axis(origin.y, dir.y, elo.y, ehi.y, tmin1, tmax1)
+    if !oky { return .None }
+    let (okz, tmin3, _tmax3) = check_axis(origin.z, dir.z, elo.z, ehi.z, tmin2, tmax2)
+    if !okz { return .None }
+    .Some(tmin3)
+}
+
+/// Computes minimum vertical FOV needed to keep all `subjects` inside `margin` at `distance`
+/// (`camera_arm.rs::frame_subjects`).
+@deterministic
+pub fn frame_arm_subjects(
+    target: pe_math.Vec3,
+    axis: pe_math.Vec3,
+    base_fov_deg: f32,
+    aspect: f32,
+    near_m: f32,
+    far_m: f32,
+    distance: f32,
+    cfg: CameraArmConfig,
+    subjects: [ArmSubject],
+) -> (f32, ArmFraming) {
+    if subjects.is_empty() {
+        return (base_fov_deg, ArmFraming {
+            subjects: 0u64, margin: cfg.margin, required_fov_deg: .None
+            fit: true, violations: 0u32, clipped: 0u32
+        })
+    }
+    let forward = axis.neg()
+    let up = if std.f32.abs(forward.y) > 0.99f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_y() }
+    let basis = pe_math.Mat4.look_at_rh(pe_math.Vec3.zero(), forward, up)
+    let usable = 1.0 - 2.0 * cfg.margin.to_f64()
+    let need = 0.0f32
+    let clipped = 0u32
+    let reqs = Vec.filled<f32>(subjects.len(), 0.0f32)
+    for i in 0u64..subjects.len() {
+        let s = subjects[i]
+        let local = basis.transform_point3(s.center.sub(target))
+        let depth = (distance - local.z).to_f64()
+        let r = s.radius.to_f64()
+        if depth - r < near_m.to_f64() || depth + r > far_m.to_f64() {
+            clipped += 1u32
+            continue
+        }
+        let horiz = arm_frustum_slope(local.x.to_f64(), depth, r) / pe_math.f64_max(aspect.to_f64(), 1.0e-4)
+        let vert = arm_frustum_slope(local.y.to_f64(), depth, r)
+        let s_max = if horiz > vert { horiz } else { vert }
+        let angle = (2.0 * std.f64.atan(s_max / pe_math.f64_max(usable, 0.05)) * (180.0 / pe_math.PI_F64)).to_f32()
+        reqs[i] = angle
+        if angle > need { need = angle }
+    }
+    let cap = match cfg.max_fov_deg {
+        .Some(m) => if m > base_fov_deg { m } else { base_fov_deg }
+        .None => base_fov_deg
+    }
+    let fov = pe_math.f32_min(pe_math.f32_max(base_fov_deg, need), cap)
+    let violations = clipped
+    for i in 0u64..subjects.len() {
+        if reqs[i] > fov + 0.0001f32 { violations += 1u32 }
+    }
+    (fov, ArmFraming {
+        subjects: subjects.len()
+        margin: cfg.margin
+        required_fov_deg: if clipped == 0u32 { .Some(need) } else { .None }
+        fit: violations == 0u32
+        violations
+        clipped
+    })
+}
+
+/// Stateful causal look-ahead predictor (`camera_arm/forecast.rs::Predictor`).
+pub struct ArmForecastState {
+    pub initialized: bool
+    pub last_time: f64
+    pub last_target: pe_math.Vec3
+    pub last_offset: pe_math.Vec3
+    pub velocity: pe_math.Vec3
+    pub current_distance: f32
+}
+
+pub fn ArmForecastState.new() -> ArmForecastState {
+    ArmForecastState {
+        initialized: false
+        last_time: 0.0
+        last_target: pe_math.Vec3.zero()
+        last_offset: pe_math.Vec3.zero()
+        velocity: pe_math.Vec3.zero()
+        current_distance: 0.0f32
+    }
+}
+
+/// Resolves obstructed camera-arm distance with causal look-ahead pull-in and subject framing.
+pub fn resolve_camera_arm(
+    mut state: ArmForecastState,
+    desired_eye: pe_math.Vec3,
+    target: pe_math.Vec3,
+    base_fov_deg: f32,
+    aspect: f32,
+    near_m: f32,
+    far_m: f32,
+    time_s: f64,
+    reset: bool,
+    cfg: CameraArmConfig,
+    obstacles: [ArmObstacle],
+    subjects: [ArmSubject],
+) -> ArmResolveResult {
+    let offset = desired_eye.sub(target)
+    let full_len = pe_math.f32_max(offset.length(), 1.0e-4f32)
+    let axis = offset.scale(1.0f32 / full_len)
+
+    // 1. Authoritative present sphere-sweep from target toward desired_eye
+    let best_hit: Option<ArmContact> = .None
+    for i in 0u64..obstacles.len() {
+        if sweep_sphere_aabb(target, axis, full_len, cfg.radius, obstacles[i].lo, obstacles[i].hi) is .Some(d) {
+            let better = match best_hit {
+                .None => true
+                .Some(prev) => d < prev.distance
+            }
+            if better {
+                best_hit = .Some(ArmContact { entity: obstacles[i].entity.clone(), distance: d })
+            }
+        }
+    }
+
+    let present_dist = match best_hit {
+        .Some(c) => pe_math.f32_max(c.distance - cfg.padding, cfg.minimum)
+        .None => full_len
+    }
+
+    // 2. Causal look-ahead pull-in forecast for steady camera target motion
+    let forecast_dist = full_len
+    let forecast_applied = false
+    let forecast_reason: str = "stationary"
+    if reset || !state.initialized || time_s <= state.last_time || (time_s - state.last_time) > 0.125 {
+        state.initialized = true
+        state.last_time = time_s
+        state.last_target = target
+        state.last_offset = offset
+        state.velocity = pe_math.Vec3.zero()
+        state.current_distance = present_dist
+        forecast_reason = "reset"
+    } else {
+        let dt = (time_s - state.last_time).to_f32()
+        let movement = target.sub(state.last_target)
+        state.last_time = time_s
+        state.last_target = target
+        state.last_offset = offset
+        if movement.length_squared() >= 1.0e-6f32 && dt >= 0.001f32 {
+            let inst_vel = movement.scale(1.0f32 / dt)
+            let prev_dir = state.velocity.normalize_or_zero()
+            let cur_dir = inst_vel.normalize_or_zero()
+            if state.velocity.length_squared() > 1.0e-6f32 && prev_dir.dot(cur_dir) < 0.8f32 {
+                // Reversal cancels prior heading forecast
+                state.velocity = inst_vel
+                forecast_reason = "heading"
+            } else {
+                let blend = 1.0f32 - std.f32.exp(-dt / 0.07f32)
+                state.velocity = state.velocity.lerp(inst_vel, blend)
+                let lead = pe_math.f32_min(state.velocity.length() * cfg.look_ahead_s, ARM_FORECAST_MAX_LEAD)
+                if lead >= ARM_FORECAST_MIN_TRAVEL && cfg.look_ahead_s > 0.0f32 {
+                    let pred_target = target.add(cur_dir.scale(lead))
+                    let pred_hit = full_len
+                    for i in 0u64..obstacles.len() {
+                        if sweep_sphere_aabb(pred_target, axis, full_len, cfg.radius, obstacles[i].lo, obstacles[i].hi) is .Some(d) {
+                            let adj = pe_math.f32_max(d - cfg.padding, cfg.minimum)
+                            if adj < pred_hit { pred_hit = adj }
+                        }
+                    }
+                    if pred_hit < present_dist {
+                        forecast_dist = pred_hit
+                        forecast_applied = true
+                        forecast_reason = "predicted"
+                    } else {
+                        forecast_reason = "clear"
+                    }
+                }
+            }
+        }
+        // Smooth pull-in / return transition while never exceeding authoritative present_dist
+        let goal = if forecast_dist < present_dist { forecast_dist } else { present_dist }
+        let rate = if goal < state.current_distance { cfg.pull_in_speed } else { cfg.return_speed }
+        let alpha = 1.0f32 - std.f32.exp(-dt * rate)
+        let blended = state.current_distance + (goal - state.current_distance) * alpha
+        state.current_distance = if blended < present_dist { blended } else { present_dist }
+    }
+
+    let final_dist = pe_math.f32_clamp(state.current_distance, cfg.minimum, full_len)
+    let resolved_eye = target.add(axis.scale(final_dist))
+    let (fov, framing) = frame_arm_subjects(
+        target, axis, base_fov_deg, aspect, near_m, far_m, final_dist, cfg, subjects,
+    )
+    ArmResolveResult {
+        resolved_eye
+        distance: final_dist
+        fov_deg: fov
+        obstructed: best_hit is .Some(_)
+        forecast_applied
+        forecast_reason
+        contact: move best_hit
+        framing: move framing
+    }
+}

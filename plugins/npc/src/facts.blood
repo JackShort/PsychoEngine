@@ -1,0 +1,948 @@
+/// Typed NPC fact memory, generation-safe entity references, team/all sharing with
+/// order-independent conflict resolution, and immutable decision trace evidence.
+/// 1:1 port of `plugins/npc/src/runtime/facts.rs` + `plugins/npc/src/runtime/trace.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_npc
+
+// ============================================================================
+// Typed Fact Values & Generation-Safe References (`facts.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum Reference {
+    Id { id: str }
+    Handle { handle: Handle }
+}
+
+pub fn Reference.clone_ref(r: Reference) -> Reference {
+    match r {
+        .Id { id } => Reference.Id { id: id.clone() }
+        .Handle { handle } => Reference.Handle { handle: handle.clone_handle() }
+    }
+}
+
+pub fn Reference.from_json(v: std.json.Value) -> Reference fails { NpcError } {
+    match v {
+        .Str { value } => Reference.Id { id: value.clone() }
+        .Object { .. } => Reference.Handle { handle: parse_json_handle(v)? }
+        _ => fail npc_err("expected an entity ID or handle")
+    }
+}
+
+pub fn Reference.resolve(r: Reference, s: Scope) -> Handle fails { NpcError } {
+    match r {
+        .Id { id } => s.handle(id)?
+        .Handle { handle } => {
+            if s.live(handle) {
+                handle.clone_handle()
+            } else {
+                fail npc_err("stale_reference ${handle.id}#${handle.generation}")
+            }
+        }
+    }
+}
+
+/// Strictly typed value stored inside a `Fact`.
+@derive(Eq, Show)
+pub enum FactValue {
+    Number { value: f64 }
+    Integer { value: i64 }
+    Boolean { value: bool }
+    Str { value: str }
+    Position { value: [f32; 3] }
+    Entity { value: str }
+}
+
+pub fn FactValue.clone_val(v: FactValue) -> FactValue {
+    match v {
+        .Number { value } => FactValue.Number { value }
+        .Integer { value } => FactValue.Integer { value }
+        .Boolean { value } => FactValue.Boolean { value }
+        .Str { value } => FactValue.Str { value: value.clone() }
+        .Position { value } => FactValue.Position { value }
+        .Entity { value } => FactValue.Entity { value: value.clone() }
+    }
+}
+
+pub fn FactValue.as_f64(v: FactValue) -> Option<f64> {
+    match v {
+        .Number { value } => .Some(value)
+        .Integer { value } => .Some(value.to_f64())
+        _ => .None
+    }
+}
+
+pub fn FactValue.as_bool(v: FactValue) -> Option<bool> {
+    match v {
+        .Boolean { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn FactValue.as_str(v: FactValue) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        .Entity { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn push_json_fact_value(mut out: std.bytes.Bytes, v: FactValue) {
+    match v {
+        .Number { value } => push_json_f64(mut out, value)
+        .Integer { value } => out.push_i64(value)
+        .Boolean { value } => out.push_str(if value { "true" } else { "false" })
+        .Str { value } => push_json_str(mut out, value)
+        .Position { value } => push_json_vec3(mut out, value)
+        .Entity { value } => push_json_str(mut out, value)
+    }
+}
+
+pub fn fact_value_to_json(v: FactValue) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_json_fact_value(mut b, v)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Write operation submitted in `NpcChanges.write`.
+@derive(Eq, Show)
+pub struct Write {
+    pub agent: str
+    pub key: str
+    /// Raw JSON representation of the value being written (validated against `FactSpec.kind`).
+    pub value_json: str
+    pub ttl: Option<u32>
+    pub confidence: Option<f32>
+    pub subject: Option<Reference>
+}
+
+pub fn Write.clone_write(w: Write) -> Write {
+    let sub: Option<Reference> = match w.subject { .Some(r) => .Some(r.clone_ref()), .None => .None }
+    Write {
+        agent: w.agent.clone()
+        key: w.key.clone()
+        value_json: w.value_json.clone()
+        ttl: w.ttl
+        confidence: w.confidence
+        subject: move sub
+    }
+}
+
+pub fn Write.new(agent: str, key: str, value_json: str) -> Write {
+    Write { agent: agent.clone(), key: key.clone(), value_json: value_json.clone(), ttl: .None, confidence: .None, subject: .None }
+}
+
+pub fn Write.from_json(v: std.json.Value) -> Write fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc.write item expects object") }
+    let agent_opt: Option<str> = .None
+    let key_opt: Option<str> = .None
+    let val_opt: Option<str> = .None
+    let ttl: Option<u32> = .None
+    let confidence: Option<f32> = .None
+    let subject: Option<Reference> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "agent" { agent_opt = .Some(json_as_str(val, k)?) }
+        else if k == "key" { key_opt = .Some(json_as_str(val, k)?) }
+        else if k == "value" { val_opt = .Some(std.text.show(val)) }
+        else if k == "ttl" {
+            match val { .Null => { ttl = .None }, _ => { ttl = .Some(json_as_u32(val, k)?) } }
+        } else if k == "confidence" {
+            match val { .Null => { confidence = .None }, _ => { confidence = .Some(json_as_f32(val, k)?) } }
+        } else if k == "subject" {
+            match val { .Null => { subject = .None }, _ => { subject = .Some(Reference.from_json(val)?) } }
+        } else { fail npc_err("unknown npc.write field '${k}'") }
+    }
+    let .Some(agent) = agent_opt else { fail npc_err("npc.write missing agent") }
+    let .Some(key) = key_opt else { fail npc_err("npc.write missing key") }
+    let .Some(value_json) = val_opt else { fail npc_err("npc.write missing value") }
+    Write { agent, key, value_json, ttl, confidence, subject: move subject }
+}
+
+@derive(Eq, Show)
+pub struct Forget {
+    pub agent: str
+    pub key: str
+}
+
+pub fn Forget.clone_forget(f: Forget) -> Forget {
+    Forget { agent: f.agent.clone(), key: f.key.clone() }
+}
+
+pub fn Forget.from_json(v: std.json.Value) -> Forget fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc.forget item expects object") }
+    let agent_opt: Option<str> = .None
+    let key_opt: Option<str> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "agent" { agent_opt = .Some(json_as_str(values[i], k)?) }
+        else if k == "key" { key_opt = .Some(json_as_str(values[i], k)?) }
+        else { fail npc_err("unknown npc.forget field '${k}'") }
+    }
+    let .Some(agent) = agent_opt else { fail npc_err("npc.forget missing agent") }
+    let .Some(key) = key_opt else { fail npc_err("npc.forget missing key") }
+    Forget { agent, key }
+}
+
+@derive(Eq, Show)
+pub enum Recipients {
+    One { id: str }
+    Many { ids: Vec<str> }
+}
+
+pub fn Recipients.clone_rec(r: Recipients) -> Recipients {
+    match r {
+        .One { id } => Recipients.One { id: id.clone() }
+        .Many { ids } => Recipients.Many { ids: clone_str_vec(ids.view_of()) }
+    }
+}
+
+pub fn Recipients.list(r: Recipients) -> Vec<str> {
+    match r {
+        .One { id } => {
+            let v = Vec.with_capacity<str>(1u64)
+            v.push(id.clone())
+            v
+        }
+        .Many { ids } => clone_str_vec(ids.view_of())
+    }
+}
+
+pub fn Recipients.from_json(v: std.json.Value) -> Recipients fails { NpcError } {
+    match v {
+        .Str { value } => Recipients.One { id: value.clone() }
+        .List { .. } => Recipients.Many { ids: json_as_str_vec(v, "share.to")? }
+        _ => fail npc_err("npc.share.to expects string or array of strings")
+    }
+}
+
+@derive(Eq, Show)
+pub struct Share {
+    pub agent: str
+    pub key: str
+    pub to: Recipients
+}
+
+pub fn Share.clone_share(s: Share) -> Share {
+    Share { agent: s.agent.clone(), key: s.key.clone(), to: s.to.clone_rec() }
+}
+
+pub fn Share.from_json(v: std.json.Value) -> Share fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc.share item expects object") }
+    let agent_opt: Option<str> = .None
+    let key_opt: Option<str> = .None
+    let to_opt: Option<Recipients> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == "agent" { agent_opt = .Some(json_as_str(values[i], k)?) }
+        else if k == "key" { key_opt = .Some(json_as_str(values[i], k)?) }
+        else if k == "to" { to_opt = .Some(Recipients.from_json(values[i])?) }
+        else { fail npc_err("unknown npc.share field '${k}'") }
+    }
+    let .Some(agent) = agent_opt else { fail npc_err("npc.share missing agent") }
+    let .Some(key) = key_opt else { fail npc_err("npc.share missing key") }
+    let .Some(to) = to_opt else { fail npc_err("npc.share missing to") }
+    Share { agent, key, to: move to }
+}
+
+/// Stored typed memory entry (`plugins/npc/src/runtime/facts.rs::Fact`).
+@derive(Eq, Show)
+pub struct Fact {
+    pub kind: FactKind
+    pub value: FactValue
+    pub tick: u32
+    pub received: u32
+    pub expires: Option<u32>
+    pub confidence: f32
+    pub author: Handle
+    pub shared_by: Option<Handle>
+    pub reference: Option<Handle>
+    pub subject: Option<Handle>
+}
+
+pub fn Fact.clone_fact(f: Fact) -> Fact {
+    let sb: Option<Handle> = match f.shared_by { .Some(h) => .Some(h.clone_handle()), .None => .None }
+    let rf: Option<Handle> = match f.reference { .Some(h) => .Some(h.clone_handle()), .None => .None }
+    let sj: Option<Handle> = match f.subject { .Some(h) => .Some(h.clone_handle()), .None => .None }
+    Fact {
+        kind: f.kind, value: f.value.clone_val(), tick: f.tick, received: f.received,
+        expires: f.expires, confidence: f.confidence, author: f.author.clone_handle(),
+        shared_by: move sb, reference: move rf, subject: move sj,
+    }
+}
+
+pub fn Fact.create(s: Scope, tick: u32, op: Write, spec: FactSpec) -> Fact fails { NpcError } {
+    let confidence = match op.confidence { .Some(c) => c, .None => 1.0f32 }
+    if !f32_in_range(confidence, 0.0f32, 1.0f32) {
+        fail npc_err("confidence must be 0–1")
+    }
+    let ttl: Option<u32> = match op.ttl { .Some(t) => .Some(t), .None => spec.ttl }
+    let max_ttl = match spec.ttl { .Some(mt) => mt, .None => MAX_TICKS }
+    if ttl is .Some(t) {
+        if t < 1u32 || t > max_ttl {
+            fail npc_err("ttl must be positive and within the fact declaration")
+        }
+    }
+    let author = s.handle(op.agent)?
+    let subject: Option<Handle> = match op.subject {
+        .Some(sr) => .Some(sr.resolve(s)?)
+        .None => .None
+    }
+    let parsed_val = parse_json_str(op.value_json)?
+    let reference: Option<Handle> = .None
+    let value = match spec.kind {
+        .Number => {
+            let .Number { value: num } = parsed_val else { fail npc_err("expected a finite number") }
+            let x = json_parse_f64(num.text) catch { NpcError { .. } => fail npc_err("expected a finite number") }
+            if !std.f64.is_finite(x) || std.f64.abs(x) > 9007199254740991.0 {
+                fail npc_err("expected a finite number")
+            }
+            FactValue.Number { value: zero_f64(x) }
+        }
+        .Integer => {
+            let .Number { value: num } = parsed_val else { fail npc_err("expected a safe integer") }
+            let x = json_parse_f64(num.text) catch { NpcError { .. } => fail npc_err("expected a safe integer") }
+            if std.f64.floor(x) != x || std.f64.abs(x) > 9007199254740991.0 {
+                fail npc_err("expected a safe integer")
+            }
+            FactValue.Integer { value: x.to_i64() }
+        }
+        .Boolean => {
+            let .Bool { value: b } = parsed_val else { fail npc_err("expected a boolean") }
+            FactValue.Boolean { value: b }
+        }
+        .String => {
+            let .Str { value: sv } = parsed_val else { fail npc_err("expected a string of at most 65536 bytes") }
+            let sb: [u8] = sv
+            if sb.len() > 65536u64 { fail npc_err("expected a string of at most 65536 bytes") }
+            FactValue.Str { value: sv.clone() }
+        }
+        .Position => {
+            let pt = json_as_vec3(parsed_val, "position") catch {
+                NpcError { .. } => fail npc_err("expected a world position [x,y,z]")
+            }
+            if !coordinate_valid(pt) { fail npc_err("position outside ±100 km") }
+            FactValue.Position { value: zero_vec3(pt) }
+        }
+        .Entity => {
+            let r = Reference.from_json(parsed_val) catch {
+                NpcError { .. } => fail npc_err("expected an entity ID or handle")
+            }
+            let h = r.resolve(s)?
+            let id_str = h.id.clone()
+            reference = .Some(move h)
+            FactValue.Entity { value: id_str }
+        }
+    }
+    let expires: Option<u32> = match ttl { .Some(n) => .Some(tick + n), .None => .None }
+    Fact {
+        kind: spec.kind
+        value: move value
+        tick
+        received: tick
+        expires
+        confidence: zero_f32(confidence)
+        author: move author
+        shared_by: .None
+        reference: move reference
+        subject: move subject
+    }
+}
+
+/// Deterministic tie-breaking for incoming shared facts (`facts.rs::Fact::stronger_than`):
+/// freshness (`tick` desc) -> `confidence` (`total_cmp` desc) -> `author` (asc) -> `shared_by` (asc).
+@deterministic
+pub fn Fact.stronger_than(f: Fact, prev: Fact) -> bool {
+    if f.tick != prev.tick { return f.tick > prev.tick }
+    let cc = total_cmp_f32(f.confidence, prev.confidence)
+    if !(cc is .Equal) { return cc is .Greater }
+    let ca = cmp_handle(prev.author, f.author)
+    if !(ca is .Equal) { return ca is .Greater }
+    cmp_opt_handle(prev.shared_by, f.shared_by) is .Greater
+}
+
+pub fn push_json_fact(mut out: std.bytes.Bytes, f: Fact) {
+    out.push_str("{\"author\":")
+    push_json_handle(mut out, f.author)
+    out.push_str(",\"confidence\":")
+    push_json_f32(mut out, f.confidence)
+    out.push_str(",\"expires\":")
+    match f.expires { .Some(e) => out.push_u64(e.to_u64()), .None => out.push_str("null") }
+    out.push_str(",\"received\":")
+    out.push_u64(f.received.to_u64())
+    if f.reference is .Some(rf) {
+        out.push_str(",\"reference\":")
+        push_json_handle(mut out, rf)
+    }
+    if f.shared_by is .Some(sb) {
+        out.push_str(",\"sharedBy\":")
+        push_json_handle(mut out, sb)
+    }
+    if f.subject is .Some(sj) {
+        out.push_str(",\"subject\":")
+        push_json_handle(mut out, sj)
+    }
+    out.push_str(",\"tick\":")
+    out.push_u64(f.tick.to_u64())
+    out.push_str(",\"type\":")
+    push_json_str(mut out, f.kind.name())
+    out.push_str(",\"value\":")
+    push_json_fact_value(mut out, f.value)
+    out.push_byte(125u8)
+}
+
+// ============================================================================
+// Decision Evidence & Trace History (`plugins/npc/src/runtime/trace.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Condition {
+    pub name: str
+    pub passed: bool
+    pub value_json: Option<str>
+    pub expected_json: Option<str>
+}
+
+pub fn Condition.clone_cond(c: Condition) -> Condition {
+    let vj: Option<str> = match c.value_json { .Some(s) => .Some(s.clone()), .None => .None }
+    let ej: Option<str> = match c.expected_json { .Some(s) => .Some(s.clone()), .None => .None }
+    Condition { name: c.name.clone(), passed: c.passed, value_json: move vj, expected_json: move ej }
+}
+
+pub fn Condition.from_json(v: std.json.Value) -> Condition fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("condition expects object") }
+    let name_opt: Option<str> = .None
+    let passed_opt: Option<bool> = .None
+    let vj: Option<str> = .None
+    let ej: Option<str> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "name" { name_opt = .Some(json_as_str(val, k)?) }
+        else if k == "passed" { passed_opt = .Some(json_as_bool(val, k)?) }
+        else if k == "value" {
+            match val { .Null => { vj = .None }, _ => { vj = .Some(std.text.show(val)) } }
+        } else if k == "expected" {
+            match val { .Null => { ej = .None }, _ => { ej = .Some(std.text.show(val)) } }
+        } else { fail npc_err("unknown condition field '${k}'") }
+    }
+    let .Some(name) = name_opt else { fail npc_err("condition missing name") }
+    let .Some(passed) = passed_opt else { fail npc_err("condition missing passed") }
+    Condition { name, passed, value_json: move vj, expected_json: move ej }
+}
+
+@derive(Eq, Show)
+pub enum Alternative {
+    Id { id: str }
+    Detail { name: str, reason: str }
+}
+
+pub fn Alternative.clone_alt(a: Alternative) -> Alternative {
+    match a {
+        .Id { id } => Alternative.Id { id: id.clone() }
+        .Detail { name, reason } => Alternative.Detail { name: name.clone(), reason: reason.clone() }
+    }
+}
+
+pub fn Alternative.from_json(v: std.json.Value) -> Alternative fails { NpcError } {
+    match v {
+        .Str { value } => Alternative.Id { id: value.clone() }
+        .Object { keys, values } => {
+            let n_opt: Option<str> = .None
+            let r_opt: Option<str> = .None
+            for i in 0u64..keys.len() {
+                if keys[i] == "name" { n_opt = .Some(json_as_str(values[i], "rejected.name")?) }
+                else if keys[i] == "reason" { r_opt = .Some(json_as_str(values[i], "rejected.reason")?) }
+                else { fail npc_err("unknown rejected field '${keys[i]}'") }
+            }
+            let .Some(name) = n_opt else { fail npc_err("rejected detail missing name") }
+            let .Some(reason) = r_opt else { fail npc_err("rejected detail missing reason") }
+            Alternative.Detail { name, reason }
+        }
+        _ => fail npc_err("rejected alternative expects string or {name,reason}")
+    }
+}
+
+pub struct Decision {
+    pub agent: str
+    pub selected: str
+    pub reason: Option<str>
+    pub conditions: Vec<Condition>
+    pub rejected: Vec<Alternative>
+    pub inputs: pe_codec.SortedMap<str>
+}
+
+pub fn Decision.new(agent: str, selected: str) -> Decision {
+    Decision {
+        agent: agent.clone()
+        selected: selected.clone()
+        reason: .None
+        conditions: Vec.new<Condition>()
+        rejected: Vec.new<Alternative>()
+        inputs: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn Decision.clone_decision(d: Decision) -> Decision {
+    let cs = Vec.with_capacity<Condition>(d.conditions.len())
+    for i in 0u64..d.conditions.len() { cs.push(d.conditions[i].clone_cond()) }
+    let rj = Vec.with_capacity<Alternative>(d.rejected.len())
+    for i in 0u64..d.rejected.len() { rj.push(d.rejected[i].clone_alt()) }
+    let inp = pe_codec.SortedMap.with_capacity<str>(d.inputs.len())
+    for i in 0u64..d.inputs.len() {
+        if d.inputs.key_at(i) is .Some(k) && d.inputs.val_at_view(i) is .Some(v) {
+            let _ = inp.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let rs: Option<str> = match d.reason { .Some(s) => .Some(s.clone()), .None => .None }
+    Decision { agent: d.agent.clone(), selected: d.selected.clone(), reason: move rs, conditions: move cs, rejected: move rj, inputs: move inp }
+}
+
+pub fn Decision.from_json(v: std.json.Value) -> Decision fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc.decisions item expects object") }
+    let agent_opt: Option<str> = .None
+    let sel_opt: Option<str> = .None
+    let reason: Option<str> = .None
+    let conditions = Vec.new<Condition>()
+    let rejected = Vec.new<Alternative>()
+    let inputs = pe_codec.SortedMap.new<str>()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "agent" { agent_opt = .Some(json_as_str(val, k)?) }
+        else if k == "selected" { sel_opt = .Some(json_as_str(val, k)?) }
+        else if k == "reason" {
+            match val { .Null => { reason = .None }, _ => { reason = .Some(json_as_str(val, k)?) } }
+        } else if k == "conditions" {
+            let .List { items } = val else { fail npc_err("decision.conditions expects array") }
+            for j in 0u64..items.len() { conditions.push(Condition.from_json(items[j])?) }
+        } else if k == "rejected" {
+            let .List { items } = val else { fail npc_err("decision.rejected expects array") }
+            for j in 0u64..items.len() { rejected.push(Alternative.from_json(items[j])?) }
+        } else if k == "inputs" {
+            let .Object { keys: ik, values: iv } = val else { fail npc_err("decision.inputs expects object") }
+            for j in 0u64..ik.len() {
+                let canon = pe_codec.canonicalize_json(std.text.show(iv[j])) catch {
+                    std.json.Bad { .. } => std.text.show(iv[j])
+                }
+                let _ = inputs.insert(ik[j].clone(), canon)
+            }
+        } else { fail npc_err("unknown npc.decisions field '${k}'") }
+    }
+    let .Some(agent) = agent_opt else { fail npc_err("decision missing agent") }
+    let .Some(selected) = sel_opt else { fail npc_err("decision missing selected") }
+    Decision { agent, selected, reason: move reason, conditions: move conditions, rejected: move rejected, inputs: move inputs }
+}
+
+pub fn decision_encoded_len(d: Decision) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    push_json_decision(mut b, d)
+    b.len()
+}
+
+pub fn push_json_condition(mut out: std.bytes.Bytes, c: Condition) {
+    out.push_str("{\"name\":")
+    push_json_str(mut out, c.name)
+    out.push_str(",\"passed\":")
+    out.push_str(if c.passed { "true" } else { "false" })
+    if c.value_json is .Some(vj) {
+        out.push_str(",\"value\":")
+        out.push_str(vj)
+    }
+    if c.expected_json is .Some(ej) {
+        out.push_str(",\"expected\":")
+        out.push_str(ej)
+    }
+    out.push_byte(125u8)
+}
+
+pub fn push_json_alternative(mut out: std.bytes.Bytes, a: Alternative) {
+    match a {
+        .Id { id } => push_json_str(mut out, id)
+        .Detail { name, reason } => {
+            out.push_str("{\"name\":")
+            push_json_str(mut out, name)
+            out.push_str(",\"reason\":")
+            push_json_str(mut out, reason)
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn push_json_decision(mut out: std.bytes.Bytes, d: Decision) {
+    out.push_str("{\"agent\":")
+    push_json_str(mut out, d.agent)
+    out.push_str(",\"selected\":")
+    push_json_str(mut out, d.selected)
+    out.push_str(",\"reason\":")
+    match d.reason { .Some(r) => push_json_str(mut out, r), .None => out.push_str("null") }
+    out.push_str(",\"conditions\":[")
+    for i in 0u64..d.conditions.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_condition(mut out, d.conditions[i])
+    }
+    out.push_str("],\"rejected\":[")
+    for i in 0u64..d.rejected.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_alternative(mut out, d.rejected[i])
+    }
+    out.push_str("],\"inputs\":{")
+    for i in 0u64..d.inputs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if d.inputs.key_at(i) is .Some(k) && d.inputs.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            out.push_str(v.to_owned())
+        }
+    }
+    out.push_str("}}")
+}
+
+pub fn Decision.validate(d: Decision) fails { NpcError } {
+    let ok = valid_npc_name(d.agent)
+        && valid_label(d.selected)
+        && d.conditions.len() <= 256u64
+        && d.rejected.len() <= 256u64
+        && d.inputs.len() <= 256u64
+    if ok {
+        if d.reason is .Some(r) {
+            let rb: [u8] = r
+            if rb.len() > 4096u64 { ok = false }
+        }
+    }
+    if ok {
+        let seen = pe_codec.SortedMap.new<bool>()
+        for i in 0u64..d.conditions.len() {
+            let cn = d.conditions[i].name
+            if !valid_label(cn) || seen.contains(cn) {
+                ok = false
+                break
+            }
+            let _ = seen.insert(cn.clone(), true)
+        }
+    }
+    if ok {
+        for i in 0u64..d.rejected.len() {
+            match d.rejected[i] {
+                .Id { id } => { if !valid_label(id) { ok = false; break } }
+                .Detail { name, reason } => {
+                    let rb: [u8] = reason
+                    if !valid_label(name) || reason.trim().is_empty() || rb.len() > 4096u64 {
+                        ok = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if ok && decision_encoded_len(d) > 65536u64 {
+        ok = false
+    }
+    if !ok {
+        fail npc_err("npc.decisions.${d.agent}: invalid trace. Use unique named conditions, named alternatives and at most 65536 bytes")
+    }
+}
+
+pub struct Trace {
+    pub tick: u32
+    pub agent: str
+    pub selected: str
+    pub reason: Option<str>
+    pub conditions: Vec<Condition>
+    pub rejected: Vec<Alternative>
+    pub inputs: pe_codec.SortedMap<str>
+    pub observed: Observation
+}
+
+pub fn Trace.clone_trace(t: Trace) -> Trace {
+    let cs = Vec.with_capacity<Condition>(t.conditions.len())
+    for i in 0u64..t.conditions.len() { cs.push(t.conditions[i].clone_cond()) }
+    let rj = Vec.with_capacity<Alternative>(t.rejected.len())
+    for i in 0u64..t.rejected.len() { rj.push(t.rejected[i].clone_alt()) }
+    let inp = pe_codec.SortedMap.with_capacity<str>(t.inputs.len())
+    for i in 0u64..t.inputs.len() {
+        if t.inputs.key_at(i) is .Some(k) && t.inputs.val_at_view(i) is .Some(v) {
+            let _ = inp.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let rs: Option<str> = match t.reason { .Some(s) => .Some(s.clone()), .None => .None }
+    Trace {
+        tick: t.tick, agent: t.agent.clone(), selected: t.selected.clone(), reason: move rs,
+        conditions: move cs, rejected: move rj, inputs: move inp, observed: t.observed.clone_obs(),
+    }
+}
+
+pub fn push_json_trace(mut out: std.bytes.Bytes, t: Trace) {
+    out.push_str("{\"agent\":")
+    push_json_str(mut out, t.agent)
+    out.push_str(",\"conditions\":[")
+    for i in 0u64..t.conditions.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_condition(mut out, t.conditions[i])
+    }
+    out.push_str("],\"inputs\":{")
+    for i in 0u64..t.inputs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if t.inputs.key_at(i) is .Some(k) && t.inputs.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            out.push_str(v.to_owned())
+        }
+    }
+    out.push_str("},\"observed\":")
+    push_json_observation(mut out, t.observed)
+    out.push_str(",\"reason\":")
+    match t.reason { .Some(r) => push_json_str(mut out, r), .None => out.push_str("null") }
+    out.push_str(",\"rejected\":[")
+    for i in 0u64..t.rejected.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_alternative(mut out, t.rejected[i])
+    }
+    out.push_str("],\"selected\":")
+    push_json_str(mut out, t.selected)
+    out.push_str(",\"tick\":")
+    out.push_u64(t.tick.to_u64())
+    out.push_byte(125u8)
+}
+
+// ============================================================================
+// Fact Pruning, Atomic Write/Forget/Share & Trace Recording on `NpcStorage`
+// ============================================================================
+
+@deterministic
+pub fn NpcStorage.prune(mut st: NpcStorage, s: Scope, tick: u32) {
+    let keys = st.agents.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(agent) = st.agents.remove(id) else { continue }
+        let kept_facts = pe_codec.SortedMap.new<Fact>()
+        let fkeys = agent.view.facts.keys_cloned()
+        for fi in 0u64..fkeys.len() {
+            let fk = fkeys[fi]
+            let .Some(f) = agent.view.facts.remove(fk) else { continue }
+            let is_expired = match f.expires { .Some(t) => t <= tick, .None => false }
+            if is_expired {
+                st.stats.expired += 1u64
+                continue
+            }
+            let bad_ref = match f.reference { .Some(h) => !s.live(h), .None => false }
+            let bad_sub = match f.subject { .Some(h) => !s.live(h), .None => false }
+            if bad_ref || bad_sub {
+                st.stats.invalidated += 1u64
+                continue
+            }
+            let _ = kept_facts.insert(fk.clone(), move f)
+        }
+        agent.view.facts = move kept_facts
+
+        let kept_vis = Vec.new<Visible>()
+        for vi in 0u64..agent.view.visible.len() {
+            let v = agent.view.visible[vi]
+            if s.generation(v.id) == .Some(v.generation) {
+                kept_vis.push(v.clone_visible())
+            }
+        }
+        agent.view.visible = move kept_vis
+
+        let kept_prox = Vec.new<Near>()
+        for pi in 0u64..agent.view.proximity.len() {
+            let n = agent.view.proximity[pi]
+            if s.generation(n.id) == .Some(n.generation) {
+                kept_prox.push(n.clone_near())
+            }
+        }
+        agent.view.proximity = move kept_prox
+
+        let _ = st.agents.insert(id.clone(), move agent)
+    }
+}
+
+priv fn slot_key(agent: str, key: str) -> str {
+    "${agent}\u{001f}${key}"
+}
+
+pub fn NpcStorage.write_facts(
+    mut st: NpcStorage,
+    s: Scope,
+    writes: [Write],
+    forgets: [Forget],
+    shares: [Share],
+) fails { NpcError } {
+    let config = s.plan.config
+    let local = pe_codec.SortedMap.new<bool>()
+
+    // Validate & apply local writes
+    for i in 0u64..writes.len() {
+        let op = writes[i]
+        let sk = slot_key(op.agent, op.key)
+        if local.contains(sk) {
+            fail npc_err("conflicting_write npc.${op.agent}.${op.key}")
+        }
+        let _ = local.insert(sk, true)
+        let .Some(spec) = config.facts.get_view(op.key) else {
+            fail npc_err("npc: undeclared fact ${op.key}")
+        }
+        let fact = Fact.create(s, st.tick, op, spec) catch {
+            NpcError { message } => fail npc_err("npc.write.${op.agent}.${op.key}: ${message}")
+        }
+        let .Some(agent) = st.agents.remove(op.agent) else {
+            fail npc_err("npc.write: no active agent ${op.agent}")
+        }
+        let _ = agent.view.facts.insert(op.key.clone(), move fact)
+        let _ = st.agents.insert(op.agent.clone(), move agent)
+    }
+
+    // Validate & apply local forgets
+    for i in 0u64..forgets.len() {
+        let op = forgets[i]
+        let sk = slot_key(op.agent, op.key)
+        if local.contains(sk) {
+            fail npc_err("conflicting_write npc.${op.agent}.${op.key}")
+        }
+        let _ = local.insert(sk, true)
+        if !config.facts.contains(op.key) {
+            fail npc_err("npc: undeclared fact ${op.key}")
+        }
+        let .Some(agent) = st.agents.remove(op.agent) else {
+            fail npc_err("npc.forget: no active agent ${op.agent}")
+        }
+        let _ = agent.view.facts.remove(op.key)
+        let _ = st.agents.insert(op.agent.clone(), move agent)
+    }
+
+    // Freeze senders after local updates so no relay can happen within the same tick.
+    let deliv_agents = pe_codec.SortedMap.new<str>()
+    let deliv_keys = pe_codec.SortedMap.new<str>()
+    let deliv_facts = pe_codec.SortedMap.new<Fact>()
+    let count: u64 = 0u64
+    for i in 0u64..shares.len() {
+        let op = shares[i]
+        let .Some(spec) = config.facts.get_view(op.key) else {
+            fail npc_err("npc: undeclared fact ${op.key}")
+        }
+        if spec.share is .Private {
+            fail npc_err("npc.share: ${op.key} is private")
+        }
+        let .Some(sender) = st.agents.get_view(op.agent) else {
+            fail npc_err("npc.share: no sender ${op.agent}")
+        }
+        let .Some(base_fact) = sender.view.facts.get_view(op.key) else {
+            fail npc_err("npc.share: ${op.agent} has no ${op.key}")
+        }
+        let sent = base_fact.clone_fact()
+        sent.shared_by = .Some(s.handle(op.agent)?)
+        sent.received = st.tick
+        let sender_team: Option<str> = match sender.view.team { .Some(tm) => .Some(tm.clone()), .None => .None }
+        let targets = op.to.list()
+        count += targets.len()
+        if targets.is_empty() || count > MAX_ACTIONS {
+            fail npc_err("npc.share expects 1–${MAX_ACTIONS} total recipients")
+        }
+        for ti in 0u64..targets.len() {
+            let target = targets[ti]
+            let .Some(recipient) = st.agents.get_view(target) else {
+                fail npc_err("npc.share: no active recipient ${target}")
+            }
+            if target == op.agent {
+                fail npc_err("npc.share requires a different recipient")
+            }
+            if spec.share is .Team {
+                let rec_team: Option<str> = match recipient.view.team { .Some(tm) => .Some(tm.clone()), .None => .None }
+                if (sender_team is .None) || sender_team != rec_team {
+                    fail npc_err("npc.share: ${target} is outside the sender's team")
+                }
+            }
+            let sk = slot_key(target, op.key)
+            if local.contains(sk) { continue }
+            if deliv_facts.get_view(sk) is .Some(old) {
+                if !sent.stronger_than(old) { continue }
+            }
+            let _ = deliv_agents.insert(sk.clone(), target.clone())
+            let _ = deliv_keys.insert(sk.clone(), op.key.clone())
+            let _ = deliv_facts.insert(sk, sent.clone_fact())
+        }
+    }
+
+    // Deliver winning shared facts in deterministic sorted slot order
+    let dkeys = deliv_facts.keys_cloned()
+    for i in 0u64..dkeys.len() {
+        let sk = dkeys[i]
+        let .Some(target) = deliv_agents.get_view(sk) else { continue }
+        let .Some(fkey) = deliv_keys.get_view(sk) else { continue }
+        let .Some(fact) = deliv_facts.remove(sk) else { continue }
+        let .Some(agent) = st.agents.remove(target.to_owned()) else { continue }
+        let should_insert = match agent.view.facts.get_view(fkey.to_owned()) {
+            .None => true
+            .Some(old) => fact.stronger_than(old)
+        }
+        if should_insert {
+            let _ = agent.view.facts.insert(fkey.to_owned(), move fact)
+            st.stats.shared += 1u64
+        }
+        let _ = st.agents.insert(target.to_owned(), move agent)
+    }
+}
+
+priv fn push_agent_trace(mut state: AgentState, tick: u32, depth: u64, move d: Decision) {
+    if depth == 0u64 { return }
+    if state.history.len() >= depth {
+        // Shift left by 1 (FIFO ring eviction of oldest trace)
+        let n = state.history.len()
+        for i in 1u64..n {
+            state.history.swap(i - 1u64, i)
+        }
+        state.history.truncate(n - 1u64)
+    }
+    let tr = Trace {
+        tick
+        agent: d.agent.clone()
+        selected: d.selected.clone()
+        reason: match d.reason { .Some(s) => .Some(s.clone()), .None => .None }
+        conditions: d.conditions
+        rejected: d.rejected
+        inputs: d.inputs
+        observed: state.view.clone_obs()
+    }
+    state.history.push(move tr)
+}
+
+pub fn NpcStorage.record(mut st: NpcStorage, plan: NpcPlan, decisions: [Decision]) fails { NpcError } {
+    let seen = pe_codec.SortedMap.new<bool>()
+    let depth = plan.config.trace_depth
+    let tick = st.tick
+    for i in 0u64..decisions.len() {
+        let d = decisions[i]
+        d.validate()?
+        let .Some(state) = st.agents.remove(d.agent) else {
+            fail npc_err("npc.decisions: unknown agent ${d.agent}")
+        }
+        if !state.view.decide {
+            let _ = st.agents.insert(d.agent.clone(), move state)
+            fail npc_err("npc.decisions.${d.agent}: decision is not due at tick ${tick}")
+        }
+        if seen.contains(d.agent) {
+            let _ = st.agents.insert(d.agent.clone(), move state)
+            fail npc_err("conflicting_write npc.decisions.${d.agent}")
+        }
+        let _ = seen.insert(d.agent.clone(), true)
+        st.stats.decisions += 1u64
+        push_agent_trace(mut state, tick, depth, move d.clone_decision())
+        let _ = st.agents.insert(d.agent.clone(), move state)
+    }
+    // Automatically emit trace evidence for declarative policies unless explicit decision supplied
+    let akeys = st.agents.keys_cloned()
+    for i in 0u64..akeys.len() {
+        let id = akeys[i]
+        let .Some(state) = st.agents.remove(id) else { continue }
+        let auto_opt = state.pending_decision
+        state.pending_decision = .None
+        if auto_opt is .Some(auto_dec) {
+            if !seen.contains(id) {
+                st.stats.decisions += 1u64
+                push_agent_trace(mut state, tick, depth, move auto_dec)
+            }
+        }
+        let _ = st.agents.insert(id.clone(), move state)
+    }
+}

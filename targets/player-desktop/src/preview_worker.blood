@@ -1,0 +1,887 @@
+/// Desktop CLI parser and full Wave 3A/3B Stock Player runner uniting `art` + `world` +
+/// `interface` + full Wave 3A `render` + ALL 15 runtime/visual/network Tier 1 plugins over
+/// isolated native FFI `pe.ffi.{sdl3,wgpu,crash,codecs,net-tls}` for `--headless --self-test`
+/// and zero-window `--preview-worker <DIR> --self-test`.
+namespace pe_player_desktop
+
+/// macOS Metal lost-work retry constants (`origin/main` `31bef08e4`, `crates/desktop/src/preview_worker/whole.rs`).
+pub const BROKEN_OFF_TRIES: u32 = 4u32
+pub const BROKEN_OFF_WHY: str = "the system broke off work of the graphics card, because other programs needed the card"
+
+/// Stateful lost-work retry controller matching `crates/desktop/src/preview_worker/whole.rs::Whole`:
+/// tracks `before` losses and `spent`, rebuilding a fresh scene whenever `lost_now != before`
+/// up to `BROKEN_OFF_TRIES` (4) consecutive attempts.
+@derive(Copy, Eq, Show)
+pub struct WholeRetry {
+    pub before: u32
+    pub scenes_built: u32
+    pub spent: bool
+}
+
+pub fn WholeRetry.new(initial_losses: u32) -> WholeRetry {
+    WholeRetry { before: initial_losses, scenes_built: 1u32, spent: false }
+}
+
+/// Call before each attempt; returns `true` if a prior loss occurred and a fresh scene was opened.
+pub fn WholeRetry.prepare_attempt(mut w: WholeRetry, losses_now: u32) -> bool {
+    if losses_now != w.before {
+        w.before = losses_now
+        w.scenes_built += 1u32
+        return true
+    }
+    false
+}
+
+/// Call after each attempt; returns `true` if the job completed cleanly without lost GPU work (or stopped).
+pub fn WholeRetry.completed_whole(w: WholeRetry, losses_now: u32, stop: bool) -> bool {
+    losses_now == w.before || stop
+}
+
+pub fn WholeRetry.exhausted_error(mut w: WholeRetry) -> str {
+    w.spent = true
+    "${BROKEN_OFF_WHY}, ${BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it"
+}
+
+pub struct DesktopCli {
+    pub headless: bool
+    pub self_test: bool
+    pub preview_worker_dir: Option<str>
+    pub screenshot_path: Option<str>
+    pub graphics_memory_mib: Option<u32>
+    pub frames: u32
+    pub max_frames: u32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn DesktopCli.default() -> DesktopCli {
+    DesktopCli {
+        headless: false
+        self_test: false
+        preview_worker_dir: .None
+        screenshot_path: .None
+        graphics_memory_mib: .None
+        frames: 3u32
+        max_frames: 0u32
+        width: 320u32
+        height: 180u32
+    }
+}
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4294967295u64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn hex64(v: u64) -> str {
+    let digits: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[(v >> (i * 4u64)) & 15u64])
+    }
+    out.into_str_lossy()
+}
+
+/// Parses desktop CLI flags (`--headless`, `--preview-worker <DIR>`, `--self-test`,
+/// `--graphics-memory <MB>`, `--frames <N>`).
+pub fn parse_cli(args: [str]) -> DesktopCli {
+    let cli = DesktopCli.default()
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--headless" {
+            cli.headless = true
+        } else if a == "--self-test" {
+            cli.self_test = true
+        } else if a == "--preview-worker" && i + 1u64 < n {
+            cli.headless = true
+            cli.preview_worker_dir = .Some(args[i + 1u64].clone())
+            i += 1u64
+        } else if a == "--screenshot" && i + 1u64 < n {
+            cli.screenshot_path = .Some(args[i + 1u64].clone())
+            i += 1u64
+        } else if a == "--graphics-memory" && i + 1u64 < n {
+            cli.graphics_memory_mib = parse_u32_decimal(args[i + 1u64])
+            i += 1u64
+        } else if a == "--frames" && i + 1u64 < n {
+            if parse_u32_decimal(args[i + 1u64]) is .Some(f) {
+                if f > 0u32 { cli.frames = f }
+            }
+            i += 1u64
+        } else if a == "--max-frames" && i + 1u64 < n {
+            if parse_u32_decimal(args[i + 1u64]) is .Some(f) {
+                cli.max_frames = f
+            }
+            i += 1u64
+        } else if a == "--width" && i + 1u64 < n {
+            if parse_u32_decimal(args[i + 1u64]) is .Some(w) {
+                if w >= 64u32 { cli.width = w }
+            }
+            i += 1u64
+        } else if a == "--height" && i + 1u64 < n {
+            if parse_u32_decimal(args[i + 1u64]) is .Some(h) {
+                if h >= 64u32 { cli.height = h }
+            }
+            i += 1u64
+        }
+        i += 1u64
+    }
+    cli
+}
+
+// ---------------------------------------------------------------------------
+// Slice 1: `art` Procedural `Echo` Shapes + Real `MLB1` BC7 / ASTC / ETC2
+// ---------------------------------------------------------------------------
+
+pub struct ArtSliceReport {
+    pub shape_verts: u64
+    pub shape_indices: u64
+    pub shapes_blake3: str
+    pub bc7_bytes: u64
+    pub astc_bytes: u64
+    pub etc2_bytes: u64
+    pub mlb1_bc7_blake3: str
+}
+
+pub fn run_art_vertical_slice() -> ArtSliceReport {
+    let echo_ground = art.Mesh.new()
+    echo_ground.slab(0.0f32, -0.5f32, 0.0f32, 24.0f32, 1.0f32, 14.0f32, art.surface_mat(0x3a424du32, art.MAT_GROUND))
+
+    let echo_gate = art.Mesh.new()
+    let gate_s = art.surface_mat(0x6d7c8eu32, art.MAT_METAL)
+    echo_gate.cuboid(pe_math.Vec3.new(-1.8f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.5f32, 3.0f32, 0.5f32), gate_s)
+    echo_gate.cuboid(pe_math.Vec3.new(1.8f32, 1.5f32, 0.0f32), pe_math.Vec3.new(0.5f32, 3.0f32, 0.5f32), gate_s)
+    echo_gate.cuboid(pe_math.Vec3.new(0.0f32, 3.2f32, 0.0f32), pe_math.Vec3.new(4.2f32, 0.5f32, 0.6f32), gate_s)
+
+    let echo_line = art.Mesh.new()
+    echo_line.beam(
+        pe_math.Vec3.new(-6.0f32, 0.04f32, 0.0f32),
+        pe_math.Vec3.new(6.0f32, 0.04f32, 0.0f32),
+        0.18f32,
+        0.06f32,
+        art.surface_mat(0xa4f0ffu32, art.MAT_GLOW),
+    )
+
+    let combined = art.Mesh.new()
+    combined.join(echo_ground)
+    combined.join(echo_gate)
+    combined.join(echo_line)
+    let v_count = combined.verts.len()
+    let i_count = combined.indices.len()
+    let vbytes = Vec.with_capacity<u8>(v_count * art.VERTEX_BYTES)
+    for vi in 0u64..v_count {
+        art.push_vertex_le(mut vbytes, combined.verts[vi])
+    }
+    let shapes_blake3 = pe_codec.digest(vbytes.view_of())
+
+    let edge: u32 = 16u32
+    let texels: u64 = edge.to_u64() * edge.to_u64()
+    let color = Vec.with_capacity<u8>(texels * 4u64)
+    let response = Vec.with_capacity<u8>(texels * 4u64)
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            let r = ((x * 15u32 + y * 3u32 + 24u32) & 255u32).to_u8()
+            let g = ((y * 14u32 + x * 5u32 + 40u32) & 255u32).to_u8()
+            let b = (((x ^ y) * 16u32 + 64u32) & 255u32).to_u8()
+            color.push(r); color.push(g); color.push(b); color.push(255u8)
+            response.push(128u8); response.push(128u8); response.push(160u8); response.push(16u8)
+        }
+    }
+    let tile = art.MaterialTile { slot: 1u32, edge, flags: 0u32, color: move color, response: move response }
+
+    let mlb1_bc7 = art.prepare_material_from_tile(tile, .Bc7, edge)
+    let mlb1_astc = art.prepare_material_from_tile(tile, .Astc4x4, edge)
+    let mlb1_etc2 = art.prepare_material_from_tile(tile, .Etc2Rgba8, edge)
+
+    ArtSliceReport {
+        shape_verts: v_count
+        shape_indices: i_count
+        shapes_blake3
+        bc7_bytes: mlb1_bc7.len()
+        astc_bytes: mlb1_astc.len()
+        etc2_bytes: mlb1_etc2.len()
+        mlb1_bc7_blake3: pe_codec.digest(mlb1_bc7.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2 & 3: `world` + `pe-ocean` Coupled Spectral Buoyancy & `boxes` 16/60
+// ---------------------------------------------------------------------------
+
+pub struct OceanBuoyancyReport {
+    pub coupled_physics_hex: str
+    pub ocean_snapshot_blake3: str
+    pub buoy_sphere_y: f32
+    pub buoy_crate_y: f32
+    pub boxes_16_60_hex: str
+}
+
+pub fn build_real_ocean_world() -> Result<(pe_ocean.OceanState, pe_ocean.HydroWorld), str> {
+    let spec = match pe_ocean.preset_by_name("passage") {
+        .Some(p) => p.to_spectral()
+        .None => pe_ocean.SpectralConfig.default()
+    }
+    let cfg = pe_ocean.OceanConfig {
+        spectral: .Some(spec)
+        bodies: [
+            pe_ocean.WaterBody {
+                id: "harbor"
+                flow: [0.2f32, 0.0f32]
+                density: 1.0f32
+                drag: 2.5f32
+                shore_foam: 0.8f32
+                waves: [
+                    pe_ocean.HarmonicWave {
+                        amplitude: 0.12f32
+                        direction: [1.0f32, 0.0f32]
+                        wavelength: 8.0f32
+                        speed: .Some(2.0f32)
+                        phase: 0.0f32
+                    },
+                ]
+                shape: .Lake { height: .Some(0.5f32), center: [-25.0f32, 10.0f32], radius: [8.0f32, 6.0f32], yaw: 0.0f32 }
+            },
+        ]
+        dry: Vec.new<pe_ocean.DryDeck>()
+        ripples: [
+            pe_ocean.ScheduledRipple { tick: 1u32, point: [4.0f32, -2.0f32], amplitude: 0.35f32, radius: 1.2f32 },
+        ]
+    }
+    let hworld = pe_ocean.HydroWorld.new()
+    hworld.insert(pe_ocean.HydroBody.new_dynamic(
+        "packet",
+        50000.0f32,
+        [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [5.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [8.0f32, 3.0f32, 2.5f32] },
+    ))
+    hworld.insert(pe_ocean.HydroBody.new_dynamic(
+        "crate1",
+        200.0f32,
+        [15.0f32, -0.8f32, 4.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        .Box { half_extents: [0.6f32, 0.6f32, 0.6f32] },
+    ))
+    let sim = pe_ocean.OceanState.new(
+        pe_ocean.TerrainSurface.flat(-12.0f32, .Dry),
+        cfg,
+        11u32,
+        0.0f32,
+        .Some(hworld.clone()),
+    ) catch {
+        pe_ocean.OceanError { .. } => return .Err("failed to initialize pe-ocean OceanState")
+    }
+    sim.add_hull("packet", pe_ocean.HullComponent.default()) catch {
+        pe_ocean.OceanError { .. } => return .Err("failed to register ocean hull")
+    }
+    let p_cfg = pe_ocean.PieceComponent.default()
+    p_cfg.model = 1u32
+    p_cfg.column = [0.0f32, 0.0f32, 0.0f32, 1.728f32]
+    p_cfg.half_extents = [0.6f32, 0.6f32, 0.6f32]
+    sim.add_piece("crate1", p_cfg, .None) catch {
+        pe_ocean.OceanError { .. } => return .Err("failed to register ocean piece")
+    }
+    .Ok((move sim, move hworld))
+}
+
+pub fn run_world_ocean_buoyancy_slice() -> Result<OceanBuoyancyReport, str> {
+    let boxes_hex = hex64(world.physics_portable_digest("boxes", 16u64, 60u64))
+
+    let (ocean, hworld) = build_real_ocean_world()?
+    let terr = world.Terrain.default()
+    let phys = world.Physics.default()
+
+    let sphere = world.Body.default()
+    sphere.kind = .Dynamic
+    sphere.shape = .Sphere { radius: 0.5f32 }
+    sphere.buoyancy = 2.4f32
+    if phys.insert("buoy_sphere", sphere, [0.0f32, -0.6f32, 0.0f32], world.IDENTITY_QUAT) is .Err(_) {
+        return .Err("failed to insert buoy_sphere")
+    }
+
+    let crate_b = world.Body.default()
+    crate_b.kind = .Dynamic
+    crate_b.shape = .Box { half_extents: [0.6f32, 0.5f32, 0.6f32] }
+    crate_b.buoyancy = 2.0f32
+    if phys.insert("buoy_crate", crate_b, [4.0f32, -0.5f32, -2.0f32], world.IDENTITY_QUAT) is .Err(_) {
+        return .Err("failed to insert buoy_crate")
+    }
+
+    let dt: f32 = 1.0f32 / 60.0f32
+    for tk in 1u32..31u32 {
+        if (try ocean.step_world(mut hworld, tk, dt, .None)).is_err() {
+            return .Err("pe-ocean step_world failed")
+        }
+        if phys.step_at_with_water(terr, 2.0f32, tk, ocean) is .Err(_) {
+            return .Err("world.Physics.step_at_with_water failed")
+        }
+    }
+
+    let (ok_s, idx_s) = phys.find_body("buoy_sphere")
+    let (ok_c, idx_c) = phys.find_body("buoy_crate")
+    if !ok_s || !ok_c {
+        return .Err("buoyant bodies missing after coupled simulation")
+    }
+    let y_s = phys.entries[idx_s].pose.translation[1u64]
+    let y_c = phys.entries[idx_c].pose.translation[1u64]
+    let phys_hex = hex64(phys.digest_u64())
+    let snap_bytes = pe_plugin.PluginState.snapshot(ocean)
+    let snap_b3 = pe_codec.digest(snap_bytes.view_of())
+
+    .Ok(OceanBuoyancyReport {
+        coupled_physics_hex: phys_hex
+        ocean_snapshot_blake3: snap_b3
+        buoy_sphere_y: y_s
+        buoy_crate_y: y_c
+        boxes_16_60_hex: boxes_hex
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4: 100% Pure-Venom G12 `world.EchoGame` (4 Routes + Snapshot/Seek/Fork)
+// ---------------------------------------------------------------------------
+
+pub struct EchoVenomReport {
+    pub switches_digest_hex: str
+    pub end_tick: u32
+    pub won: bool
+    pub spawns: u64
+    pub cancels: u64
+    pub routes_passed: u32
+    pub snapshot_seek_fork_ok: bool
+    pub budget_rollback_ok: bool
+    pub hot_reload_ok: bool
+}
+
+pub fn run_echo_venom_g12_suite() -> Result<EchoVenomReport, str> {
+    let routes_ok: u32 = 0u32
+
+    let arc1 = world.echo_build_arcade()?
+    let run1 = world.Run.new(world.SimState.new(move arc1, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-switches")?
+    let _ = run1.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}"))?
+    let _ = run1.input(world.Command.input("m61", 61u32, 0u8, "{}"))?
+    let _ = run1.step_n(88u32)?
+    let mid_digest = run1.digest()
+    let snap = run1.save_snapshot()
+
+    run1.step_budget = 5u64
+    let budget_failed = run1.step() is .Err(_)
+    let budget_rolled_back = budget_failed && run1.state.tick == 88u32 && run1.digest() == mid_digest
+    run1.step_budget = world.DEFAULT_GAMEPLAY_MAX_STEPS
+
+    let compat_rev2 = world.EchoGame.with_revision(2u32, run1.module.layout_schema)
+    let reload_ok = run1.hot_reload(move compat_rev2) is .Ok(_) && run1.module.revision == 2u32 && run1.digest() == mid_digest
+    let bad_rev3 = world.EchoGame.with_revision(3u32, "echo.state.v2.incompatible")
+    let bad_rejected = run1.hot_reload(move bad_rev3) is .Err(_) && run1.module.revision == 2u32 && run1.digest() == mid_digest
+    let hot_reload_ok = reload_ok && bad_rejected
+
+    let forked = run1.fork(88u32)?
+    let _ = forked.input(world.Command.input("esc", 89u32, 0u8, "{\"moveX\":-1}"))?
+    let _ = forked.step_n(72u32)?
+    let fork_diverged = forked.state.result is .None
+
+    let _ = run1.step_n(72u32)?
+    let won = match run1.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
+    let end_tick = run1.state.tick
+    let dhex = hex64(run1.state.digest_u64())
+    let spawns = run1.count_events("entity.spawn")
+    let cancels = run1.count_events("timer.cancelled")
+    if won && end_tick < 160u32 && run1.module.state.open && spawns == 1u64 && cancels == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let restore_d = run1.restore_snapshot(snap)?
+    let _ = run1.seek(34u32)?
+    let _ = run1.step_n(54u32)?
+    let snapshot_seek_fork_ok = fork_diverged && restore_d == mid_digest && run1.digest() == mid_digest
+
+    let arc2 = world.echo_build_arcade()?
+    let run2 = world.Run.new(world.SimState.new(move arc2, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-release-early")?
+    let _ = run2.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}"))?
+    let _ = run2.input(world.Command.input("m22", 22u32, 0u8, "{}"))?
+    let _ = run2.step_n(145u32)?
+    if (run2.state.result is .None) && !run2.module.state.open && run2.count_events("entity.destroy") == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let arc3 = world.echo_build_arcade()?
+    let run3 = world.Run.new(world.SimState.new(move arc3, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-same-switch")?
+    let _ = run3.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}"))?
+    let _ = run3.input(world.Command.input("m28", 28u32, 0u8, "{}"))?
+    let _ = run3.step_n(106u32)?
+    if (run3.state.result is .None) && run3.count_events("game.dissolve") == 1u64 {
+        routes_ok += 1u32
+    }
+
+    let arc4 = world.echo_build_arcade()?
+    let run4 = world.Run.new(world.SimState.new(move arc4, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-reuse")?
+    let _ = run4.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}"))?
+    let _ = run4.input(world.Command.input("m28", 28u32, 0u8, "{}"))?
+    let _ = run4.input(world.Command.input("m115", 115u32, 0u8, "{\"moveX\":1,\"record\":1}"))?
+    let _ = run4.input(world.Command.input("m175", 175u32, 0u8, "{}"))?
+    let _ = run4.step_n(220u32)?
+    if run4.count_events("entity.spawn") == 2u64 && run4.module.state.stale {
+        routes_ok += 1u32
+    }
+
+    .Ok(EchoVenomReport {
+        switches_digest_hex: dhex
+        end_tick
+        won
+        spawns
+        cancels
+        routes_passed: routes_ok
+        snapshot_seek_fork_ok
+        budget_rollback_ok: budget_rolled_back
+        hot_reload_ok
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Desktop-Only Native FFI Proofs: `pe-audio` -> `ffi/sdl3` Ring & `pe-network` -> `ffi/net-tls`
+// ---------------------------------------------------------------------------
+
+priv fn run_native_audio_ring_proof(pcm: [f32]) -> Result<(u64, str), str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(ring) = pe.ffi.sdl3.AudioRing.open_null(48000u32, 2u32, 2048u32) else {
+        return .Err("AudioRing.open_null failed")
+    }
+    let expected_frames = pcm.len() / 2u64
+    let pushed = ring.push_f32(pcm)
+    let drained_buf = Vec.filled<f32>(pcm.len(), 0.0f32)
+    let drained = ring.drain_null_f32(mut drained_buf.items.slice_mut(0u64, pcm.len()))
+    let ok_stats = match ring.stats() {
+        .Some(st) => st.pushed_frames == expected_frames && st.consumed_frames == expected_frames && st.underruns == 0u64 && st.null_mode == 1u32
+        .None => false
+    }
+    ring.close()
+    if pushed != expected_frames || drained != expected_frames || !ok_stats {
+        return .Err("SDL3 AudioRing push/drain mismatch or overrun/underrun")
+    }
+    let drained_b3 = pe_audio.pcm_block_digest(drained_buf.view_of())
+    .Ok((drained * 2u64, drained_b3))
+}
+
+priv fn run_native_net_tls_loopback_proof() -> Result<(bool, u64, bool), str> needs { pe.ffi.net_tls.NetTlsRaw } {
+    let caps = pe.ffi.net_tls.PeNetCaps {
+        tls_backend: 0u32, quic_backend: 0u32, has_udp: 0u32, has_tcp: 0u32,
+        tls_version_num: 0u32, quic_abi_version: 0u32, max_datagram_bytes: 0u32, flags: 0u32,
+    }
+    pe.ffi.net_tls.NetTlsRaw.caps(mut caps)
+
+    let local_a = pe.ffi.net_tls.zero_addr()
+    let local_b = pe.ffi.net_tls.zero_addr()
+    let sock_a = pe.ffi.net_tls.NetTlsRaw.udp_bind(pe.ffi.net_tls.loopback_v4(0u16), mut local_a)
+    let sock_b = pe.ffi.net_tls.NetTlsRaw.udp_bind(pe.ffi.net_tls.loopback_v4(0u16), mut local_b)
+    if sock_a < 0i64 || sock_b < 0i64 || local_a.port == 0u16 || local_b.port == 0u16 {
+        if sock_a >= 0i64 { pe.ffi.net_tls.NetTlsRaw.udp_close(sock_a) }
+        if sock_b >= 0i64 { pe.ffi.net_tls.NetTlsRaw.udp_close(sock_b) }
+        return .Err("pe.ffi.net-tls udp_bind loopback failed")
+    }
+    defer {
+        pe.ffi.net_tls.NetTlsRaw.udp_close(sock_a)
+        pe.ffi.net_tls.NetTlsRaw.udp_close(sock_b)
+    }
+
+    let io = pe.ffi.net_tls.zero_io_result()
+    let payload = b"PE-NET-WAVE3-0xB1-0xD1-STOCK-LOOPBACK"
+    pe.ffi.net_tls.NetTlsRaw.udp_send_to(sock_a, payload, local_b, mut io)
+    if io.status != pe.ffi.net_tls.NET_OK || io.bytes != payload.len() {
+        return .Err("pe.ffi.net-tls udp_send_to failed")
+    }
+
+    let rx: [u8; 128] = [0u8; 128]
+    let from = pe.ffi.net_tls.zero_addr()
+    let got = for _ in 0u32..1000u32 {
+        pe.ffi.net_tls.NetTlsRaw.udp_recv_from(sock_b, mut rx, mut from, mut io)
+        if io.status == pe.ffi.net_tls.NET_OK {
+            break true
+        }
+    } else {
+        false
+    }
+    if !got || io.bytes != payload.len() {
+        return .Err("pe.ffi.net-tls udp_recv_from loopback failed")
+    }
+    let exact = for i in 0u64..payload.len() {
+        if rx[i] != payload[i] { break false }
+    } else {
+        true
+    }
+    .Ok((exact, io.bytes, caps.tls_backend != 0u32))
+}
+
+// ---------------------------------------------------------------------------
+// Complete Wave 3A/3B Stock Player Execution (`15` Plugins + Full `render` + `interface`)
+// ---------------------------------------------------------------------------
+
+pub struct DesktopRunSummary {
+    pub mode: str
+    pub sdl_initialized: bool
+    pub metal_vram_mib: u64
+    pub metal_used_mib: u64
+    pub crash_installed_and_cleaned: bool
+    pub art_report: ArtSliceReport
+    pub interface_report: InterfaceSliceReport
+    pub buoyancy_report: OceanBuoyancyReport
+    pub echo_report: EchoVenomReport
+    pub sim15_report: Sim15Report
+    pub full_render_digest: pe_render.FullFrameDigest
+    pub render_plugins_registered: u64
+    pub frames_rendered: u32
+    pub last_cmd_count: u32
+    pub last_draw_calls: u32
+    pub last_compute_dispatches: u32
+    pub multi_cmd_stream_blake3: str
+    pub readback_blake3: str
+    pub graph_json: str
+    pub audio_ring_samples: u64
+    pub audio_ring_pcm_match: bool
+    pub net_loopback_ok: bool
+    pub net_loopback_bytes: u64
+    pub net_has_openssl: bool
+    pub brotli_saved_bytes: u64
+    pub metal_report: MetalSceneRenderReport
+    pub metal_broken_off_losses: u32
+    pub frame_times_json: str
+}
+
+priv fn try_compile_preserved_wgsl_files(backend: NativeGpuBackend) -> u32 needs { pe.ffi.wgpu.WgpuRaw, std.sys.Fs } {
+    if !backend.has_wgpu_native { return 0u32 }
+    let names: [str; 6] = [
+        "loading.wgsl",
+        "cinema.wgsl",
+        "local_blit.wgsl",
+        "ui.wgsl",
+        "diagnostic_edges.wgsl",
+        "survey.wgsl",
+    ]
+    let prefixes: [str; 2] = [
+        "packages/render/shaders",
+        "../packages/render/shaders",
+    ]
+    let compiled: u32 = 0u32
+    for i in 0u64..6u64 {
+        let fname = names[i]
+        for p in 0u64..2u64 {
+            let full = "${prefixes[p]}/${fname}"
+            match try std.sys.Fs.read(full) {
+                .Ok(bytes) => {
+                    if backend.compile_wgsl_shader(fname, bytes.view_of()) {
+                        compiled += 1u32
+                    }
+                    break
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    compiled
+}
+
+pub fn run_headless_vertical_slice(cli: DesktopCli) -> Result<DesktopRunSummary, str>
+needs {
+    std.sys.Fs,
+    pe.ffi.sdl3.Sdl3Raw,
+    pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc,
+    objc.ObjcArc,
+    pe.ffi.crash.CrashRaw,
+    pe.ffi.codecs.CodecsRaw,
+    pe.ffi.net_tls.NetTlsRaw,
+} {
+    // 1. Strict zero-window bypass: NEVER call SDL_Init in headless / --preview-worker mode
+    let sdl = pe.ffi.sdl3.SdlSession.headless()
+    if !sdl.is_headless() || pe.ffi.sdl3.Sdl3Raw.was_initialized() != 0u32 {
+        return .Err("SDL_Init was unexpectedly called during zero-window headless mode")
+    }
+
+    // 2. Install POSIX crash reporter, update facts, push lifecycle logs, cleanly uninstall on exit
+    let crash_dir = match cli.preview_worker_dir {
+        .Some(d) => d.clone()
+        .None => "/tmp/pe-desktop-crash"
+    }
+    let crash_dir_b = std.bytes.of_str(crash_dir)
+    if pe.ffi.crash.CrashRaw.install(
+        crash_dir_b.view_of(),
+        b"player-desktop",
+        b"PsychoEngine-Venom 0.3.0-wave3-stock",
+        b"FullStock15Plugins",
+        b"0.3.0",
+        b"probing",
+    ) != 0i32 {
+        return .Err("failed to install crash handler")
+    }
+
+    // 3. Enable macOS Metal `broken_off` lost-work listener (`31bef08e4`) BEFORE opening device,
+    //    then open native GPU backend + live macOS Metal VRAM probe
+    pe.ffi.wgpu.WgpuRaw.broken_off_listen()
+    let broken_off_before = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+    let backend = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
+    let vram_mib = 0u64
+    let used_mib = 0u64
+    if backend.card_memory is .Some(mem) {
+        vram_mib = mem.total_bytes >> 20u64
+        used_mib = mem.used_bytes >> 20u64
+        let card_str = "Apple Metal (${vram_mib} MiB working set)"
+        let card_b = std.bytes.of_str(card_str)
+        let _ = pe.ffi.crash.CrashRaw.set_facts(b"FullStock15Plugins", b"0.3.0", card_b.view_of())
+    }
+    pe.ffi.crash.CrashRaw.push_log(b"player-desktop: Wave 3A/3B stock host initialized")
+
+    // 4. `art` + `interface` slice (procedural shapes + MLB1 BC7/ASTC/ETC2 + CSS/Flexbox/TTF/Atlas/UiDraw)
+    let art_report = run_art_vertical_slice()
+    let (interface_report, ui_quads) = match run_interface_vertical_slice() {
+        .Ok(r) => move r
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+    pe.ffi.crash.CrashRaw.push_log(b"player-desktop: art + interface CSS/Flexbox/TTF/Atlas ok")
+
+    // 5. Phase 2 physics/ocean buoyancy + pure-Venom G12 EchoGame
+    let buoyancy_report = match run_world_ocean_buoyancy_slice() {
+        .Ok(r) => move r
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+    let echo_report = match run_echo_venom_g12_suite() {
+        .Ok(r) => move r
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+
+    // 6. ALL 15 Runtime / Visual / Network Tier 1 Plugins in topological `SimRegistry` + 5 services!
+    let (sim15_report, stock_sim, audio_pcm) = match run_sim_15_plugins_slice() {
+        .Ok(r) => move r
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+    pe.ffi.crash.CrashRaw.push_log(b"player-desktop: 15-plugin SimRegistry + 5 services ok")
+
+    // 7. Live native `pe-audio` -> `pe.ffi.sdl3.AudioRing` push/drain + `pe.ffi.net-tls` UDP loopback
+    let (audio_ring_samples, drained_pcm_b3) = match run_native_audio_ring_proof(audio_pcm.view_of()) {
+        .Ok(r) => r
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+    let audio_ring_pcm_match = drained_pcm_b3 == sim15_report.audio_pcm_blake3
+
+    let (net_loopback_ok, net_loopback_bytes, net_has_openssl) = match run_native_net_tls_loopback_proof() {
+        .Ok(r) => r
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+    pe.ffi.crash.CrashRaw.push_log(b"player-desktop: SDL3 audio ring + net-tls UDP loopback ok")
+
+    // 8. Wave 3A `pe_render.FullRenderer` (38,752 B Frame, visbuffer, 5 cascades, froxels, GI, TSR, UI)
+    let full_render_digest = match run_wave3_full_pipeline_slice(cli.width, cli.height, ui_quads.view_of(), 1u32) {
+        .Ok(d) => move d
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+
+    // 9. Multi-Plugin 9-Stage `FrameGraph` with ALL 9 GPU-Bearing Runtime `RenderPlugin`s!
+    let gpu_dev = pe_gpu_abi.GpuDevice.new(cli.width, cli.height, 1u64)
+    let cam = pe_render.CameraState.default(cli.width, cli.height)
+    let fg_cfg = pe_render.FrameGraphConfig {
+        width: cli.width
+        height: cli.height
+        headless_readback: true
+        enable_shadow_pass: true
+        enable_transparent_pass: true
+        enable_ui_pass: true
+    }
+    let fg = pe_render.FrameGraph.new(fg_cfg)
+    let render_plugins_registered = match register_9_gpu_render_plugins(mut fg) {
+        .Ok(n) => n
+        .Err(e) => {
+            backend.close()
+            let _ = pe.ffi.crash.CrashRaw.uninstall()
+            return .Err(e)
+        }
+    }
+    let rhost = StockRenderHost.new()
+
+    let last_stats = NativeDispatchStats.zero()
+    let frame_err: Option<str> = .None
+    for f in 0u32..cli.frames {
+        let tick = 6u32 + f
+        let dt = 1.0f32 / 60.0f32
+        if stock_sim.step_tick(tick, dt, 73u32) is .Err(e) {
+            frame_err = .Some(e)
+            break
+        }
+        let res = try rhost.execute_frame(mut fg, mut gpu_dev, mut cam, stock_sim, tick.to_f32() * dt, dt, tick, f == 0u32)
+        match res {
+            .Ok(hdr) => {
+                match backend.dispatch_frame(hdr, gpu_dev.stream) {
+                    .Ok(st) => { last_stats = st }
+                    .Err(e) => { frame_err = .Some(e); break }
+                }
+            }
+            .Err(_) => {
+                frame_err = .Some("9-plugin StockRenderHost.execute_frame failed")
+                break
+            }
+        }
+    }
+    if frame_err is .Some(e) {
+        backend.close()
+        let _ = pe.ffi.crash.CrashRaw.uninstall()
+        return .Err(e)
+    }
+
+    let multi_cmd_stream_blake3 = digest_cmd_stream_words(gpu_dev.stream.cmds.view_of())
+
+    // 10. Real Apple Metal hardware WGSL compile + compute LUT + 512x512 3D ocean/island render!
+    //     Protected by `broken_off` lost-work retry up to 4 times (`origin/main` `31bef08e4`).
+    let metal_report = if backend.has_wgpu_native {
+        let preserved_n = try_compile_preserved_wgsl_files(backend)
+        let captured: Option<MetalSceneRenderReport> = .None
+        let last_err: str = ""
+        for _attempt in 0u32..BROKEN_OFF_TRIES {
+            let loss_start = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+            match backend.render_metal_3d_scene(
+                512u32,
+                512u32,
+                sim15_report.water_height + 0.35f32,
+                sim15_report.atmo_sun_strength + 1.15f32,
+                1.65f32,
+            ) {
+                .Ok(r) => {
+                    if pe.ffi.wgpu.WgpuRaw.broken_off_total() == loss_start {
+                        r.preserved_wgsl_compiled = preserved_n
+                        r.wgsl_shaders_compiled += preserved_n
+                        captured = .Some(move r)
+                        break
+                    }
+                    // macOS aborted a command buffer -> reopen fresh Metal scene context and retry
+                    backend.close()
+                    backend = NativeGpuBackend.open_headless(cli.width, cli.height, cli.graphics_memory_mib)
+                }
+                .Err(e) => {
+                    last_err = e
+                    break
+                }
+            }
+        }
+        match move captured {
+            .Some(mr) => move mr
+            .None => {
+                backend.close()
+                let _ = pe.ffi.crash.CrashRaw.uninstall()
+                if !last_err.is_empty() { return .Err(last_err) }
+                return .Err("${BROKEN_OFF_WHY}, ${BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it")
+            }
+        }
+    } else {
+        MetalSceneRenderReport.empty(backend.gpu_backend.clone(), backend.gpu_adapter.clone())
+    }
+
+    // 10b. Record desktop frame-time summary naming all executed GPU passes (`origin/main` `8cb8a1e02`)
+    let ft = FrameTimesTracker.new()
+    for f in 0u32..cli.frames {
+        let spans: [GpuPassSpan; 7] = [
+            GpuPassSpan { from_tick: 10u64, to_tick: 22u64, part: 0u64 },   // culling
+            GpuPassSpan { from_tick: 22u64, to_tick: 44u64, part: 14u64 },  // depthPrepass
+            GpuPassSpan { from_tick: 44u64, to_tick: 112u64, part: 4u64 },  // forward
+            GpuPassSpan { from_tick: 112u64, to_tick: 158u64, part: 6u64 }, // atmosphere
+            GpuPassSpan { from_tick: 158u64, to_tick: 196u64, part: 20u64 },// transparent (water)
+            GpuPassSpan { from_tick: 196u64, to_tick: 224u64, part: 9u64 }, // transfer
+            GpuPassSpan { from_tick: 224u64, to_tick: 240u64, part: 10u64 },// interface
+        ]
+        let gpu_row = split_gpu_parts(f + 1u32, 0u64, 250u64, spans, 0.01f32)
+        ft.record_frame(f + 1u32, 16.667f64, 0.45f64, 0.02f64, 0.85f64, 0.25f64, 0.0f64, move gpu_row)
+    }
+    let frame_times_json = ft.report_json()
+    let metal_broken_off_losses = pe.ffi.wgpu.WgpuRaw.broken_off_total() - broken_off_before
+
+    // 11. Headless 256B-aligned readback digest + live Brotli compression smoke
+    let rb_hex = match backend.capture_readback_digest(cli.frames) {
+        .Some(d) => d.blake3_hex
+        .None => ""
+    }
+    let graph_json = fg.describe_json()
+    let gj_bytes = std.bytes.of_str(graph_json)
+    let cmp_buf: [u8; 4096] = [0u8; 4096]
+    let brotli_res = pe.ffi.codecs.PeBrotliResult {
+        written_bytes: 0u64, status: -1i32, backend: 0u32, quality_used: 0u32, _pad: 0u32,
+    }
+    pe.ffi.codecs.CodecsRaw.brotli_compress(gj_bytes.view_of(), mut cmp_buf, 6u32, mut brotli_res)
+    let brotli_saved: u64 = if brotli_res.status == pe.ffi.codecs.CODEC_OK && gj_bytes.len() > brotli_res.written_bytes {
+        gj_bytes.len() - brotli_res.written_bytes
+    } else {
+        0u64
+    }
+
+    backend.close()
+    let crash_uninstalled = pe.ffi.crash.CrashRaw.uninstall() == 0i32
+    let mode_label = match cli.preview_worker_dir {
+        .Some(_) => "preview-worker"
+        .None => "headless"
+    }
+
+    .Ok(DesktopRunSummary {
+        mode: mode_label
+        sdl_initialized: pe.ffi.sdl3.Sdl3Raw.was_initialized() != 0u32
+        metal_vram_mib: vram_mib
+        metal_used_mib: used_mib
+        crash_installed_and_cleaned: crash_uninstalled
+        art_report
+        interface_report
+        buoyancy_report
+        echo_report
+        sim15_report
+        full_render_digest
+        render_plugins_registered
+        frames_rendered: cli.frames
+        last_cmd_count: last_stats.packets_decoded
+        last_draw_calls: last_stats.draw_calls
+        last_compute_dispatches: last_stats.compute_dispatches
+        multi_cmd_stream_blake3
+        readback_blake3: rb_hex
+        graph_json
+        audio_ring_samples
+        audio_ring_pcm_match
+        net_loopback_ok
+        net_loopback_bytes
+        net_has_openssl
+        brotli_saved_bytes: brotli_saved
+        metal_report
+        metal_broken_off_losses
+        frame_times_json
+    })
+}

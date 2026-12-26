@@ -1,0 +1,647 @@
+/// Fit charts into a square atlas (`GRID = 1024`). Large charts drop onto a skyline,
+/// each in the quarter turn and column that rest lowest, following the shapes of both
+/// edges (Lévy, Petitjean, Ray and Maillot, "Least Squares Conformal Maps", 2002).
+/// Charts that fit into gaps the skyline closed off go there instead.
+///
+/// Exact 1:1 port of `crates/unwrap/src/pack.rs` (`f51dca77f`), using `std.sync.SimPool`
+/// for parallel 4-scale batch evaluation with bit-exact 1T == 2T == 4T == 8T determinism.
+namespace unwrap
+
+/// Cells along each side of the square.
+pub const GRID: u64 = 1024u64
+
+/// Empty cells kept around every chart.
+priv const PAD: i32 = 2i32
+
+/// Generous margin for models with few charts.
+priv const ROOMY: i32 = 8i32
+
+priv const MARGINS: f64 = 0.08
+
+/// Above this many charts margins are halved.
+priv const CROWD: u64 = 4000u64
+
+/// 64-bit words per column in the occupancy bitset (`1024 / 64 = 16`).
+priv const WORDS: u64 = 16u64
+
+/// Heights of the holes that `PackSky` tracks.
+priv const HOLES: [u64; 5] = [4u64, 8u64, 16u64, 32u64, 63u64]
+
+/// A chart with its lowest corner near zero, ready for atlas packing.
+pub struct Piece {
+    pub outline: Vec<[DVec2; 2]>
+    pub triangles: Vec<[DVec2; 3]>
+    pub size: DVec2
+    pub area: f64
+}
+
+@deterministic
+pub fn Piece.of(chart: Chart) -> Piece {
+    let size = DVec2.ZERO
+    let outline = Vec.with_capacity<[DVec2; 2]>(chart.outline.len())
+    for i in 0u64..chart.outline.len() {
+        let seg = chart.outline[i]
+        size = dvec2_max(size, seg[0u64])
+        size = dvec2_max(size, seg[1u64])
+        outline.push(seg)
+    }
+    let area = 0.0
+    let tris = Vec.with_capacity<[DVec2; 3]>(chart.uv.len())
+    for i in 0u64..chart.uv.len() {
+        let t = chart.uv[i]
+        area += dvec2_perp_dot(t[1u64] - t[0u64], t[2u64] - t[0u64]) * 0.5
+        tris.push(t)
+    }
+    Piece { outline: move outline, triangles: move tris, size, area }
+}
+
+/// Where a chart went: scale, turn by quarters, then move. In cells.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    /// Along the chart's own axes. They differ only for a chart too long for the square.
+    pub scale: DVec2
+    pub quarters: u8
+    pub offset: DVec2
+}
+
+pub fn Place.default() -> Place {
+    Place { scale: DVec2.ZERO, quarters: 0u8, offset: DVec2.ZERO }
+}
+
+@inline
+@deterministic
+priv fn turn_quarters(p: DVec2, quarters: u8) -> DVec2 {
+    match quarters & 3u8 {
+        0u8 => p
+        1u8 => DVec2.new(-p.y, p.x)
+        2u8 => -p
+        _ => DVec2.new(p.y, -p.x)
+    }
+}
+
+@inline
+@deterministic
+pub fn Place.apply(pl: Place, p: DVec2) -> DVec2 {
+    turn_quarters(DVec2.new(p.x * pl.scale.x, p.y * pl.scale.y), pl.quarters) + pl.offset
+}
+
+/// A chart longer than the square is squeezed, instead of shrinking the rest.
+@inline
+@deterministic
+priv fn squeeze_piece(p: Piece, scale: f64, pad: i32) -> DVec2 {
+    let room = (GRID.to_i32() - 2i32 * pad - 2i32).to_f64()
+    DVec2.new(
+        f64_min(scale, room / f64_max(p.size.x, 1.0e-12)),
+        f64_min(scale, room / f64_max(p.size.y, 1.0e-12)),
+    )
+}
+
+/// The cells a turned chart covers, margin included.
+priv struct Mask {
+    pub width: u64
+    pub low: Vec<i32>
+    pub high: Vec<i32>
+    pub shift: DVec2
+    pub quarters: u8
+}
+
+priv struct MaskKey {
+    pub low: Vec<i32>
+    pub high: Vec<i32>
+}
+
+@deterministic
+priv fn cmp_i32_vec(a: [i32], b: [i32]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    u64_cmp(a.len(), b.len())
+}
+
+impl Ord for MaskKey {
+    fn cmp(a: MaskKey, b: MaskKey) -> Ordering {
+        match cmp_i32_vec(a.low.view_of(), b.low.view_of()) {
+            .Equal => cmp_i32_vec(a.high.view_of(), b.high.view_of())
+            ord => ord
+        }
+    }
+    fn unordered(_v: MaskKey) -> bool { false }
+}
+
+@deterministic
+priv fn clone_i32_vec(src: [i32]) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+@deterministic
+priv fn build_mask(p: Piece, scale: DVec2, quarters: u8, pad: i32) -> Mask {
+    let lo = DVec2.new(F64_POS_INF, F64_POS_INF)
+    let hi = DVec2.new(F64_NEG_INF, F64_NEG_INF)
+    for i in 0u64..p.outline.len() {
+        let seg = p.outline[i]
+        for k in 0u64..2u64 {
+            let q = turn_quarters(DVec2.new(seg[k].x * scale.x, seg[k].y * scale.y), quarters)
+            lo = dvec2_min(lo, q)
+            hi = dvec2_max(hi, q)
+        }
+    }
+    let pad_f = pad.to_f64()
+    let shift = -lo + DVec2.splat(pad_f)
+    let raw_w = std.f64.ceil(hi.x - lo.x + 2.0 * pad_f).to_i64()
+    let width: u64 = if raw_w < 1i64 { 1u64 } else { raw_w.to_u64() }
+    let i32_max: i32 = 2147483647i32
+    let i32_min: i32 = -2147483648i32
+    let low = Vec.filled<i32>(width, i32_max)
+    let high = Vec.filled<i32>(width, i32_min)
+
+    for i in 0u64..p.outline.len() {
+        let seg = p.outline[i]
+        let p0 = turn_quarters(DVec2.new(seg[0u64].x * scale.x, seg[0u64].y * scale.y), quarters) + shift
+        let p1 = turn_quarters(DVec2.new(seg[1u64].x * scale.x, seg[1u64].y * scale.y), quarters) + shift
+        let (a, b) = if p0.x <= p1.x { (p0, p1) } else { (p1, p0) }
+        let from_f = f64_max(std.f64.floor(a.x - pad_f), 0.0)
+        let from = from_f.to_u64()
+        let till_raw = std.f64.floor(b.x + pad_f).to_i64()
+        let till = if till_raw < 0i64 {
+            0u64
+        } else {
+            let u = till_raw.to_u64()
+            if u > width - 1u64 { width - 1u64 } else { u }
+        }
+        let dx = b.x - a.x
+        let slope = if dx > 1.0e-9 { (b.y - a.y) / dx } else { 0.0 }
+        let c = from
+        while c <= till {
+            let y0 = 0.0
+            let y1 = 0.0
+            if slope == 0.0 {
+                y0 = a.y
+                y1 = b.y
+            } else {
+                let x0 = f64_clamp(c.to_f64() - pad_f, a.x, b.x)
+                let x1 = f64_clamp(c.to_f64() + 1.0 + pad_f, a.x, b.x)
+                y0 = a.y + (x0 - a.x) * slope
+                y1 = a.y + (x1 - a.x) * slope
+            }
+            let lo_y = std.f64.floor(f64_min(y0, y1) - pad_f).to_i32()
+            let hi_y = std.f64.ceil(f64_max(y0, y1) + pad_f).to_i32()
+            if lo_y < low[c] { low[c] = lo_y }
+            if hi_y > high[c] { high[c] = hi_y }
+            c += 1u64
+        }
+    }
+
+    for c in 0u64..width {
+        if low[c] > high[c] {
+            low[c] = 0i32
+            high[c] = 1i32
+        }
+        if low[c] < 0i32 { low[c] = 0i32 }
+    }
+    Mask { width, low: move low, high: move high, shift, quarters }
+}
+
+/// The lowest row at which an edge clears the skyline under it, or None when above `limit`.
+@deterministic
+priv fn sky_rest(top: [i32], low: [i32], limit: i32) -> Option<i32> {
+    let n = low.len()
+    let y: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let end = if i + 32u64 < n { i + 32u64 } else { n }
+        let k = i
+        while k < end {
+            let d = top[k] - low[k]
+            if d > y { y = d }
+            k += 1u64
+        }
+        if y > limit { return .None }
+        i = end
+    }
+    if y <= limit { .Some(y) } else { .None }
+}
+
+priv struct PackSky {
+    pub top: Vec<i32>
+    pub used: Vec<[u64; 16]>
+    pub holes: Vec<[i32; 5]>
+    pub known: std.BTreeMap<MaskKey, Vec<i32>>
+}
+
+@deterministic
+priv fn PackSky.new() -> PackSky {
+    PackSky {
+        top: Vec.filled<i32>(GRID, 0i32)
+        used: Vec.filled<[u64; 16]>(GRID, [0u64; 16])
+        holes: Vec.filled<[i32; 5]>(GRID, [0i32; 5])
+        known: std.BTreeMap.new<MaskKey, Vec<i32>>()
+    }
+}
+
+/// The lowest place on the skyline, and among equals the one that wastes the least below it.
+@deterministic
+priv fn PackSky.drop_mask(sky: PackSky, masks: [Mask]) -> Option<(u64, u64, i32)> {
+    let found = false
+    let best_top: i32 = 0i32
+    let best_waste: i64 = 0i64
+    let best_mi: u64 = 0u64
+    let best_x: u64 = 0u64
+    let best_y: i32 = 0i32
+
+    for mi in 0u64..masks.len() {
+        let mw = masks[mi].width
+        if mw > GRID { continue }
+        let mhigh = masks[mi].high.view_of()
+        let mlow = masks[mi].low.view_of()
+        let most: i32 = 0i32
+        for c in 0u64..mw {
+            if c == 0u64 || mhigh[c] > most { most = mhigh[c] }
+        }
+        let max_x = GRID - mw
+        let x: u64 = 0u64
+        while x <= max_x {
+            let limit = (if found { best_top } else { GRID.to_i32() }) - most
+            let top_slice = sky.top.view_of()[x..(x + mw)]
+            if sky_rest(top_slice, mlow, limit) is .Some(y) {
+                let waste: i64 = y.to_i64() * mw.to_i64()
+                for c in 0u64..mw {
+                    waste += (mlow[c] - top_slice[c]).to_i64()
+                }
+                let key_top = y + most
+                let better = if !found {
+                    true
+                } else if key_top != best_top {
+                    key_top < best_top
+                } else {
+                    waste < best_waste
+                }
+                if better {
+                    found = true
+                    best_top = key_top
+                    best_waste = waste
+                    best_mi = mi
+                    best_x = x
+                    best_y = y
+                }
+            }
+            x += 1u64
+        }
+    }
+    if found { .Some((best_mi, best_x, best_y)) } else { .None }
+}
+
+/// The first free row after something covered in a span of one column.
+@deterministic
+priv fn PackSky.blocked(sky: PackSky, column: u64, from_y: i32, to_y: i32) -> Option<i32> {
+    let bits = sky.used[column]
+    let from = if from_y < 0i32 { 0u64 } else { from_y.to_u64() }
+    let to_raw = if to_y < 0i32 { 0u64 } else { to_y.to_u64() }
+    let to = if to_raw > GRID { GRID } else { to_raw }
+    let y = to
+    while y > from {
+        let word = (y - 1u64) / 64u64
+        let bit = (y - 1u64) % 64u64
+        let seen = bits[word] << (63u64 - bit)
+        if seen == 0u64 {
+            y = word * 64u64
+            continue
+        }
+        let lz = std.u64.leading_zeros(seen).to_i32()
+        let hit = y.to_i32() - 1i32 - lz
+        if hit >= from.to_i32() {
+            return .Some(hit + 1i32)
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// A hole below the skyline, for small charts. Looks on a coarse lattice.
+@deterministic
+priv fn PackSky.gap(mut sky: PackSky, masks: [Mask]) -> Option<(u64, u64, i32)> {
+    let limit_m = if masks.len() < 2u64 { masks.len() } else { 2u64 }
+    for mi in 0u64..limit_m {
+        let mw = masks[mi].width
+        if mw > GRID { continue }
+        let mlow = masks[mi].low.view_of()
+        let mhigh = masks[mi].high.view_of()
+        let size = Vec.with_capacity<u64>(mw)
+        let most: i32 = 0i32
+        for c in 0u64..mw {
+            if c == 0u64 || mhigh[c] > most { most = mhigh[c] }
+            let h = mhigh[c] - mlow[c]
+            let hs: u64 = 5u64
+            let k: u64 = 5u64
+            while k > 0u64 {
+                k -= 1u64
+                if HOLES[k].to_i32() <= h {
+                    hs = k
+                    break
+                }
+            }
+            size.push(hs)
+        }
+        let key = MaskKey { low: clone_i32_vec(mlow), high: clone_i32_vec(mhigh) }
+        let known = match sky.known.remove(key) {
+            .Some(v) => move v
+            .None => Vec.filled<i32>(GRID / 4u64 + 1u64, 0i32)
+        }
+        let found = false
+        let fx: u64 = 0u64
+        let fy: i32 = 0i32
+        let max_x = GRID - mw
+        let x: u64 = 0u64
+        while x <= max_x {
+            let roof_max: i32 = 0i32
+            for c in 0u64..mw {
+                let tv = sky.top[x + c]
+                if tv > roof_max { roof_max = tv }
+            }
+            let roof = roof_max - most
+            let y = known[x / 4u64]
+            for c in 0u64..mw {
+                let hs = size[c]
+                if hs < 5u64 {
+                    let cand = sky.holes[x + c][hs] - mlow[c]
+                    if cand > y { y = cand }
+                    if y > roof { break }
+                }
+            }
+            while y <= roof {
+                let hit_next = false
+                let next_y: i32 = 0i32
+                for c in 0u64..mw {
+                    if sky.blocked(x + c, y + mlow[c], y + mhigh[c]) is .Some(b) {
+                        hit_next = true
+                        next_y = b - mlow[c]
+                        break
+                    }
+                }
+                if !hit_next {
+                    found = true
+                    fx = x
+                    fy = y
+                    break
+                }
+                y = if y + 1i32 > next_y { y + 1i32 } else { next_y }
+            }
+            known[x / 4u64] = y
+            if found { break }
+            x += 4u64
+        }
+        let rekey = MaskKey { low: clone_i32_vec(mlow), high: clone_i32_vec(mhigh) }
+        sky.known.insert(move rekey, move known)
+        if found {
+            return .Some((mi, fx, fy))
+        }
+    }
+    .None
+}
+
+/// Mark a placed chart. The skyline rises over all of it, and cells inside its holes stay free.
+@deterministic
+priv fn PackSky.put(mut sky: PackSky, m: Mask, x: u64, y: i32, piece: Piece, place: Place, pad: i32) {
+    let grid_i = GRID.to_i32()
+    for c in 0u64..m.width {
+        let yh = y + m.high[c]
+        let clamped = if yh < grid_i { yh } else { grid_i }
+        if clamped > sky.top[x + c] { sky.top[x + c] = clamped }
+    }
+    let pad_f = pad.to_f64()
+    let last = (GRID - 1u64).to_f64()
+    let u64_max: u64 = 0xffff_ffff_ffff_ffffu64
+
+    for ti in 0u64..piece.triangles.len() {
+        let raw_t = piece.triangles[ti]
+        let t0 = place.apply(raw_t[0u64])
+        let t1 = place.apply(raw_t[1u64])
+        let t2 = place.apply(raw_t[2u64])
+        let t: [DVec2; 3] = [t0, t1, t2]
+        let left = f64_min(f64_min(t0.x, t1.x), t2.x)
+        let right = f64_max(f64_max(t0.x, t1.x), t2.x)
+        let c_start = f64_max(std.f64.floor(left - pad_f), 0.0).to_u64()
+        let c_end_f = f64_min(std.f64.floor(right + pad_f), last)
+        if c_end_f < 0.0 { continue }
+        let c_end = c_end_f.to_u64()
+        let c = c_start
+        while c <= c_end {
+            let from = f64_clamp(c.to_f64() - pad_f, left, right)
+            let to = f64_clamp(c.to_f64() + 1.0 + pad_f, left, right)
+            let lo = F64_POS_INF
+            let hi = F64_NEG_INF
+            for k in 0u64..3u64 {
+                let pa = t[k]
+                let pb = t[(k + 1u64) % 3u64]
+                let (a, b) = if pa.x <= pb.x { (pa, pb) } else { (pb, pa) }
+                if b.x < from || a.x > to { continue }
+                let dx = b.x - a.x
+                let v0 = if dx > 1.0e-9 { a.y + (b.y - a.y) * ((f64_max(from, a.x) - a.x) / dx) } else { a.y }
+                let v1 = if dx > 1.0e-9 { a.y + (b.y - a.y) * ((f64_min(to, b.x) - a.x) / dx) } else { a.y }
+                let v2 = if dx > 1.0e-9 { v0 } else { b.y }
+                lo = f64_min(lo, f64_min(f64_min(v0, v1), v2))
+                hi = f64_max(hi, f64_max(f64_max(v0, v1), v2))
+            }
+            if lo <= hi {
+                let lo_u = f64_max(std.f64.floor(lo - pad_f), 0.0).to_u64()
+                let hi_raw = f64_max(std.f64.ceil(hi + pad_f), 0.0).to_u64()
+                let hi_u = if hi_raw > GRID { GRID } else { hi_raw }
+                let hi_for_w = if hi_u > 1u64 { hi_u } else { 1u64 }
+                let w_start = lo_u / 64u64
+                let w_end = (hi_for_w - 1u64) / 64u64
+                let w = w_start
+                while w <= w_end && w < WORDS {
+                    let wb = w * 64u64
+                    let a_bit = (if lo_u > wb { lo_u } else { wb }) - wb
+                    let b_bit = (if hi_u < wb + 64u64 { hi_u } else { wb + 64u64 }) - wb
+                    if b_bit > a_bit {
+                        sky.used[c][w] = sky.used[c][w] | ((u64_max >> (64u64 - (b_bit - a_bit))) << a_bit)
+                    }
+                    w += 1u64
+                }
+            }
+            c += 1u64
+        }
+    }
+
+    for c in x..(x + m.width) {
+        for k in 0u64..5u64 {
+            let tall = HOLES[k].to_i32()
+            let cur = sky.holes[c][k]
+            let prev = if k > 0u64 { sky.holes[c][k - 1u64] } else { 0i32 }
+            let hy = if cur > prev { cur } else { prev }
+            while hy < grid_i {
+                if sky.blocked(c, hy, hy + tall) is .Some(next_y) {
+                    hy = next_y
+                } else {
+                    break
+                }
+            }
+            sky.holes[c][k] = hy
+        }
+    }
+}
+
+@deterministic
+priv fn attempt_pack(pieces: [Piece], order: [u64], scale: f64, pad: i32) -> Option<Vec<Place>> {
+    let out = Vec.filled<Place>(pieces.len(), Place.default())
+    let sky = PackSky.new()
+    for oi in 0u64..order.len() {
+        let i = order[oi]
+        let p = pieces[i]
+        let s = squeeze_piece(p, scale, pad)
+        let masks = Vec.with_capacity<Mask>(4u64)
+        for q in 0u8..4u8 {
+            masks.push(build_mask(p, s, q, pad))
+        }
+        let chosen: Option<(u64, u64, i32)> = if dvec2_max_element(DVec2.new(p.size.x * s.x, p.size.y * s.y)) < 96.0 {
+            sky.gap(masks.view_of())
+        } else {
+            .None
+        }
+        let placed: Option<(u64, u64, i32)> = match chosen {
+            .Some(v) => .Some(v)
+            .None => sky.drop_mask(masks.view_of())
+        }
+        let .Some((mi, x, y)) = placed else { return .None }
+        let pl = Place {
+            scale: s
+            quarters: masks[mi].quarters
+            offset: masks[mi].shift + DVec2.new(x.to_f64(), y.to_f64())
+        }
+        out[i] = pl
+        sky.put(masks[mi], x, y, p, pl, pad)
+    }
+    .Some(move out)
+}
+
+/// Returns cells per metre and a place for every piece. None when so many do
+/// not fit. `atlas` is the size of the texture, when that is settled.
+@deterministic
+pub fn pack(pieces: [Piece], atlas: Option<u64>) -> Option<(f64, Vec<Place>)> {
+    let n = pieces.len()
+    let area = 0.0
+    for i in 0u64..n { area += pieces[i].area }
+    if area <= 0.0 {
+        let trivial = Vec.filled<Place>(n, Place { scale: DVec2.ONE, quarters: 0u8, offset: DVec2.ZERO })
+        return .Some((1.0, move trivial))
+    }
+
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let la = dvec2_max_element(pieces[a].size)
+        let lb = dvec2_max_element(pieces[b].size)
+        match f64_total_cmp(lb, la) {
+            .Equal => match f64_total_cmp(pieces[b].area, pieces[a].area) {
+                .Equal => u64_cmp(a, b)
+                ord => ord
+            }
+            ord => ord
+        }
+    })
+
+    let grid_sq = (GRID * GRID).to_f64()
+    let best = grid_sq / area
+    let best_sqrt = std.f64.sqrt(best)
+    let steps = Vec.with_capacity<f64>(64u64)
+    for k in 0u64..64u64 {
+        steps.push(best_sqrt * 0.94 * std.f64.pow(0.955, k.to_f64()))
+    }
+
+    let pad: i32 = if n > CROWD {
+        PAD / 2i32
+    } else {
+        let least: i32 = match atlas {
+            .None => PAD
+            .Some(a) => {
+                let denom = if a > 64u64 { a } else { 64u64 }
+                let ceil_q = ((GRID + denom - 1u64) / denom).to_i32()
+                if ceil_q > PAD { ceil_q } else { PAD }
+            }
+        }
+        let rims = 0.0
+        for i in 0u64..n {
+            let p = pieces[i]
+            let sq = squeeze_piece(p, steps[0u64], PAD)
+            rims += 2.0 * dvec2_element_sum(DVec2.new(p.size.x * sq.x, p.size.y * sq.y))
+        }
+        let raw_pad = (MARGINS * grid_sq / rims).to_i32()
+        let hi_pad = if ROOMY > least { ROOMY } else { least }
+        if raw_pad < least { least } else if raw_pad > hi_pad { hi_pad } else { raw_pad }
+    }
+
+    let first: u64 = steps.len() - 1u64
+    for si in 0u64..steps.len() {
+        let s = steps[si]
+        let need = 0.0
+        for i in 0u64..n {
+            let p = pieces[i]
+            let k = squeeze_piece(p, s, pad)
+            need += p.area * k.x * k.y + 2.0 * pad.to_f64() * dvec2_element_sum(DVec2.new(p.size.x * k.x, p.size.y * k.y))
+        }
+        if need <= grid_sq {
+            first = si
+            break
+        }
+    }
+
+    let idx = first
+    while idx < steps.len() {
+        let end = if idx + 4u64 < steps.len() { idx + 4u64 } else { steps.len() }
+        let batch_len = end - idx
+        let tries = Vec.with_capacity<Option<Vec<Place>>>(batch_len)
+        for _bi in 0u64..batch_len { tries.push(.None) }
+
+        std.sync.SimPool.par_chunks_mut<Option<Vec<Place>>>(mut tries.slice_mut(0u64, batch_len), 1u64, |bi: u64, mut slot: [Option<Vec<Place>>]| {
+            slot[0u64] = attempt_pack(pieces, order.view_of(), steps[idx + bi], pad)
+        })
+
+        for bi in 0u64..batch_len {
+            if tries[bi] is .Some(pl) {
+                let copy = Vec.with_capacity<Place>(pl.len())
+                for pi in 0u64..pl.len() { copy.push(pl[pi]) }
+                return .Some((steps[idx + bi], move copy))
+            }
+        }
+        idx = end
+    }
+    .None
+}
+
+/// Deterministic BLAKE3 hex digest of chart segmentation, flattening, and atlas packing for `shape`.
+@deterministic
+pub fn digest_charts_and_pack(shape: Shape, atlas: Option<u64>) -> str {
+    let all = charts(shape, |_s: u32| -> bool { true }, F64_POS_INF)
+    let pieces = Vec.with_capacity<Piece>(all.len())
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u64_le(all.len())
+    for i in 0u64..all.len() {
+        all[i].settle(1.0)
+        h.update_u64_le(all[i].triangles.len())
+        for j in 0u64..all[i].triangles.len() {
+            h.update_u32_le(all[i].triangles[j])
+            for k in 0u64..3u64 {
+                h.update_f64_le(all[i].uv[j][k].x)
+                h.update_f64_le(all[i].uv[j][k].y)
+            }
+        }
+        pieces.push(Piece.of(all[i]))
+    }
+    if pack(pieces.view_of(), atlas) is .Some((density, places)) {
+        h.update_f64_le(density)
+        for i in 0u64..places.len() {
+            h.update_f64_le(places[i].scale.x)
+            h.update_f64_le(places[i].scale.y)
+            let qarr: [u8; 1] = [places[i].quarters]
+            h.update(qarr)
+            h.update_f64_le(places[i].offset.x)
+            h.update_f64_le(places[i].offset.y)
+        }
+    }
+    h.finish_hex()
+}

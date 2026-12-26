@@ -1,0 +1,413 @@
+/// Deterministic beat-synchronous adaptive score clock and transition machine.
+/// Exact 128-bit integer milli-BPM arithmetic on the 48 kHz sample clock (800 samples / 60 Hz tick).
+/// 1:1 port of `plugins/audio/src/score.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+priv const SAMPLES_PER_MINUTE_MILLI: u64 = 2_880_000_000u64
+
+/// Exact 48 kHz sample position for `beat` relative to `anchor`, using integer
+/// milli-BPM to avoid cumulative rounding drift across arbitrarily long sessions.
+@deterministic
+pub fn score_sample_at(milli_bpm: u64, beat: u64, anchor: u64) -> u64 fails { AudioError } {
+    if milli_bpm < 30_000u64 || milli_bpm > 300_000u64 {
+        fail audio_err("milliBpm outside 30000..=300000")
+    }
+    let k = beat / milli_bpm
+    let rem = beat - k * milli_bpm
+    // rem < 300_000 => rem * 2_880_000_000 * 2 + milli_bpm <= 1.728e15 < u64::MAX!
+    let frac = (rem * SAMPLES_PER_MINUTE_MILLI * 2u64 + milli_bpm) / (2u64 * milli_bpm)
+    let (prod_hi, prod_lo) = mul_u64_wide(k, SAMPLES_PER_MINUTE_MILLI)
+    if prod_hi != 0u64 { fail audio_err("sample clock overflow") }
+    if anchor > 0xffff_ffff_ffff_ffffu64 - prod_lo { fail audio_err("sample clock overflow") }
+    let s1 = anchor + prod_lo
+    if s1 > 0xffff_ffff_ffff_ffffu64 - frac { fail audio_err("sample clock overflow") }
+    s1 + frac
+}
+
+/// Floor beat index at sample `now` relative to `anchor`.
+@deterministic
+pub fn score_beat_at(milli_bpm: u64, now: u64, anchor: u64) -> u64 {
+    if now <= anchor || milli_bpm == 0u64 { return 0u64 }
+    let delta = now - anchor
+    let i = mul_div_u128(delta, milli_bpm, SAMPLES_PER_MINUTE_MILLI)
+    if i > 0u64 {
+        let s_i = score_sample_at(milli_bpm, i, anchor) catch { AudioError { .. } => 0xffff_ffff_ffff_ffffu64 }
+        if s_i > now { i -= 1u64 }
+    }
+    let s_next = score_sample_at(milli_bpm, i + 1u64, anchor) catch { AudioError { .. } => 0xffff_ffff_ffff_ffffu64 }
+    if s_next <= now { i += 1u64 }
+    i
+}
+
+/// Next quantized beat boundary at or after `now` for `quantum` in `1..=64`.
+@deterministic
+pub fn score_boundary(milli_bpm: u64, now: u64, anchor: u64, quantum: u32) -> (u64, u64) fails { AudioError } {
+    if quantum < 1u32 || quantum > 64u32 {
+        fail audio_err("quantizeBeats outside 1..=64")
+    }
+    let q = quantum.to_u64()
+    let beat = (score_beat_at(milli_bpm, now, anchor) / q) * q
+    let sample = score_sample_at(milli_bpm, beat, anchor)?
+    if sample < now {
+        beat += q
+        sample = score_sample_at(milli_bpm, beat, anchor)?
+    }
+    (beat, sample)
+}
+
+/// Emitted deterministic audio mixer command for a committed simulation tick.
+@derive(Eq)
+pub enum AudioCommand {
+    Sound {
+        cue: str
+        instance: str
+        bus: str
+        priority: u8
+        offset_samples: u32
+        start_id: u64
+        at: Option<[f32; 3]>
+        gain: Option<f32>
+        pitch: Option<f32>
+    }
+    StopSound {
+        instance: str
+        offset_samples: u32
+    }
+    SoundParameter {
+        id: str
+        value: f32
+        offset_samples: u32
+    }
+}
+
+pub fn AudioCommand.clone_cmd(c: AudioCommand) -> AudioCommand {
+    match c {
+        .Sound { cue, instance, bus, priority, offset_samples, start_id, at, gain, pitch } => {
+            AudioCommand.Sound {
+                cue: cue.clone(), instance: instance.clone(), bus: bus.clone(),
+                priority, offset_samples, start_id, at, gain, pitch,
+            }
+        }
+        .StopSound { instance, offset_samples } => {
+            AudioCommand.StopSound { instance: instance.clone(), offset_samples }
+        }
+        .SoundParameter { id, value, offset_samples } => {
+            AudioCommand.SoundParameter { id: id.clone(), value, offset_samples }
+        }
+    }
+}
+
+pub fn AudioCommand.to_json(c: AudioCommand) -> std.json.Value {
+    let o = JObj.new()
+    match c {
+        .Sound { cue, instance, bus, priority, offset_samples, start_id, at, gain, pitch } => {
+            o.put("kind", jstr("sound"))
+            o.put("cue", jstr(cue))
+            o.put("instance", jstr(instance))
+            o.put("bus", jstr(bus))
+            o.put("priority", ju32(priority.to_u32()))
+            o.put("offset_samples", ju32(offset_samples))
+            o.put("start_id", ju64(start_id))
+            if at is .Some(p) { o.put("at", jvec3(p)) }
+            if gain is .Some(g) { o.put("gain", jf32(g)) }
+            if pitch is .Some(p) { o.put("pitch", jf32(p)) }
+        }
+        .StopSound { instance, offset_samples } => {
+            o.put("kind", jstr("stopSound"))
+            o.put("instance", jstr(instance))
+            o.put("offset_samples", ju32(offset_samples))
+        }
+        .SoundParameter { id, value, offset_samples } => {
+            o.put("kind", jstr("soundParameter"))
+            o.put("id", jstr(id))
+            o.put("value", jf32(value))
+            o.put("offset_samples", ju32(offset_samples))
+        }
+    }
+    o.build()
+}
+
+pub fn AudioCommand.parse(v: std.json.Value) -> AudioCommand fails { AudioError } {
+    let kind = jreq_str(v, "kind", "AudioCommand")?
+    if kind == "sound" {
+        let at: Option<[f32; 3]> = match jget(v, "at") {
+            .Some(av) => if av.is_null() { .None } else { .Some(jparse_vec3(av, "AudioCommand.at")?) }
+            .None => .None
+        }
+        let gain: Option<f32> = match jget(v, "gain") {
+            .Some(gv) => if gv.is_null() { .None } else {
+                let .Some(g) = jas_f32(gv) else { fail audio_err("AudioCommand.gain") }
+                .Some(g)
+            }
+            .None => .None
+        }
+        let pitch: Option<f32> = match jget(v, "pitch") {
+            .Some(pv) => if pv.is_null() { .None } else {
+                let .Some(p) = jas_f32(pv) else { fail audio_err("AudioCommand.pitch") }
+                .Some(p)
+            }
+            .None => .None
+        }
+        return AudioCommand.Sound {
+            cue: jreq_str(v, "cue", "AudioCommand")?,
+            instance: jreq_str(v, "instance", "AudioCommand")?,
+            bus: jreq_str(v, "bus", "AudioCommand")?,
+            priority: jreq_u64(v, "priority", "AudioCommand")?.to_u8(),
+            offset_samples: jreq_u64(v, "offset_samples", "AudioCommand")?.to_u32(),
+            start_id: jreq_u64(v, "start_id", "AudioCommand")?,
+            at, gain, pitch,
+        }
+    }
+    if kind == "stopSound" {
+        return AudioCommand.StopSound {
+            instance: jreq_str(v, "instance", "AudioCommand")?,
+            offset_samples: jreq_u64(v, "offset_samples", "AudioCommand")?.to_u32(),
+        }
+    }
+    if kind == "soundParameter" {
+        return AudioCommand.SoundParameter {
+            id: jreq_str(v, "id", "AudioCommand")?,
+            value: jreq_f32(v, "value", "AudioCommand")?,
+            offset_samples: jreq_u64(v, "offset_samples", "AudioCommand")?.to_u32(),
+        }
+    }
+    fail audio_err("unknown AudioCommand kind `${kind}`")
+}
+
+/// Per-tick bounded command queue preserving starts/stops/score transitions over
+/// lower-priority Doppler rate updates.
+pub struct CommandBus {
+    pub budget: u32
+    pub commands: Vec<AudioCommand>
+    pub next_start_id: u64
+}
+
+pub fn CommandBus.new(budget: u32, next_start_id: u64) -> CommandBus {
+    CommandBus { budget, commands: Vec.new<AudioCommand>(), next_start_id }
+}
+
+@inline pub fn CommandBus.remaining(b: CommandBus) -> u32 {
+    sat_sub_u32(b.budget, b.commands.len().to_u32())
+}
+
+@inline pub fn CommandBus.count(b: CommandBus) -> u32 { b.commands.len().to_u32() }
+
+@overflow(wrap)
+pub fn CommandBus.emit_sound(
+    mut b: CommandBus,
+    cue: str,
+    instance: str,
+    bus: str,
+    priority: u8,
+    offset_samples: u32,
+    at: Option<[f32; 3]>,
+    gain: Option<f32>,
+    pitch: Option<f32>,
+) -> u64 {
+    let start_id = b.next_start_id
+    let next = b.next_start_id + 1u64
+    b.next_start_id = if next == 0u64 { 1u64 } else { next }
+    b.commands.push(AudioCommand.Sound {
+        cue: cue.clone(), instance: instance.clone(), bus: bus.clone(),
+        priority, offset_samples, start_id, at, gain, pitch,
+    })
+    start_id
+}
+
+pub fn CommandBus.emit_stop(mut b: CommandBus, instance: str, offset_samples: u32) {
+    b.commands.push(AudioCommand.StopSound { instance: instance.clone(), offset_samples })
+}
+
+pub fn CommandBus.emit_param(mut b: CommandBus, id: str, value: f32, offset_samples: u32) {
+    b.commands.push(AudioCommand.SoundParameter { id: id.clone(), value: canon_f32(value), offset_samples })
+}
+
+@derive(Eq, Show)
+pub struct PendingTransition {
+    pub section: str
+    pub beat: u64
+    pub sample: u64
+}
+
+pub fn PendingTransition.clone_p(p: PendingTransition) -> PendingTransition {
+    PendingTransition { section: p.section.clone(), beat: p.beat, sample: p.sample }
+}
+
+@derive(Eq, Show)
+pub struct CompletedTransition {
+    pub from: str
+    pub to: str
+    pub beat: u64
+    pub sample: u64
+    pub end: u64
+}
+
+pub fn CompletedTransition.clone_c(c: CompletedTransition) -> CompletedTransition {
+    CompletedTransition { from: c.from.clone(), to: c.to.clone(), beat: c.beat, sample: c.sample, end: c.end }
+}
+
+@derive(Eq, Show)
+pub struct ScoreStepRequest {
+    pub music: Option<bool>
+    pub section: Option<str>
+    pub quantize_beats: Option<u32>
+}
+
+pub fn ScoreStepRequest.empty() -> ScoreStepRequest {
+    ScoreStepRequest { music: .None, section: .None, quantize_beats: .None }
+}
+
+@derive(Eq, Show)
+pub struct ScoreRuntime {
+    pub current: str
+    pub wanted: bool
+    pub playing: bool
+    pub anchor: u64
+    pub pending: Option<PendingTransition>
+    pub last: Option<CompletedTransition>
+    pub changes: u32
+    pub starts: u32
+    pub active_voices: u32
+    pub beat: u64
+    pub bar: u64
+    pub beat_in_bar: u32
+}
+
+pub fn ScoreRuntime.from_config(cfg: MusicConfig) -> ScoreRuntime {
+    ScoreRuntime {
+        current: cfg.initial.clone(), wanted: true, playing: false, anchor: 0u64,
+        pending: .None, last: .None, changes: 0u32, starts: 0u32, active_voices: 0u32,
+        beat: 0u64, bar: 0u64, beat_in_bar: 0u32,
+    }
+}
+
+pub fn ScoreRuntime.clone_s(s: ScoreRuntime) -> ScoreRuntime {
+    ScoreRuntime {
+        current: s.current.clone(), wanted: s.wanted, playing: s.playing, anchor: s.anchor,
+        pending: match s.pending { .Some(p) => .Some(p.clone_p()), .None => .None },
+        last: match s.last { .Some(l) => .Some(l.clone_c()), .None => .None },
+        changes: s.changes, starts: s.starts, active_voices: s.active_voices,
+        beat: s.beat, bar: s.bar, beat_in_bar: s.beat_in_bar,
+    }
+}
+
+pub fn ScoreRuntime.to_json(s: ScoreRuntime) -> std.json.Value {
+    let o = JObj.new()
+    o.put("current", jstr(s.current))
+    o.put("wanted", jbool(s.wanted))
+    o.put("playing", jbool(s.playing))
+    o.put("anchor", ju64(s.anchor))
+    o.put("pending", match s.pending {
+        .Some(p) => {
+            let po = JObj.new()
+            po.put("section", jstr(p.section)); po.put("beat", ju64(p.beat)); po.put("sample", ju64(p.sample))
+            po.build()
+        }
+        .None => jnull()
+    })
+    o.put("last", match s.last {
+        .Some(l) => {
+            let lo = JObj.new()
+            lo.put("from", jstr(l.from)); lo.put("to", jstr(l.to)); lo.put("beat", ju64(l.beat))
+            lo.put("sample", ju64(l.sample)); lo.put("end", ju64(l.end))
+            lo.build()
+        }
+        .None => jnull()
+    })
+    o.put("changes", ju32(s.changes))
+    o.put("starts", ju32(s.starts))
+    o.put("activeVoices", ju32(s.active_voices))
+    o.put("beat", ju64(s.beat))
+    o.put("bar", ju64(s.bar))
+    o.put("beatInBar", ju32(s.beat_in_bar))
+    o.build()
+}
+
+@deterministic
+pub fn ScoreRuntime.step(
+    mut s: ScoreRuntime,
+    cfg: MusicConfig,
+    req: ScoreStepRequest,
+    now: u64,
+    mut bus: CommandBus,
+) fails { AudioError } {
+    if req.music is .Some(w) { s.wanted = w }
+    if req.section is .Some(sec) && !cfg.sections.contains(sec) {
+        fail audio_err("unknown score section ${sec}")
+    }
+    if !s.wanted {
+        if s.playing {
+            for i in 0u64..cfg.stems.len() {
+                if cfg.stems.key_at(i) is .Some(stem_id) && cfg.stems.val_at_view(i) is .Some(stem) {
+                    bus.emit_stop(stem.voice_id(stem_id.to_owned()), 0u32)
+                }
+            }
+        }
+        s.playing = false
+        s.pending = .None
+        s.active_voices = 0u32
+        return
+    }
+    if !s.playing {
+        s.anchor = now + cfg.offset_samples.to_u64()
+        s.starts = sat_add_u32(s.starts, 1u32)
+        s.playing = true
+        for i in 0u64..cfg.stems.len() {
+            if cfg.stems.key_at(i) is .Some(stem_id) && cfg.stems.val_at_view(i) is .Some(stem) {
+                let voice = stem.voice_id(stem_id.to_owned())
+                let _ = bus.emit_sound(voice, voice, stem.bus, 5u8, cfg.offset_samples, .None, .None, .None)
+            }
+        }
+        s.active_voices = cfg.stems.len().to_u32()
+    }
+    let milli_bpm = cfg.milli_bpm()
+    if req.section is .Some(target) {
+        if target == s.current {
+            s.pending = .None
+        } else {
+            let need_schedule = match s.pending {
+                .None => true
+                .Some(p) => p.section != target
+            }
+            if need_schedule {
+                let q = match req.quantize_beats { .Some(v) => v, .None => cfg.quantize_beats }
+                let (beat, sample) = score_boundary(milli_bpm, now, s.anchor, q)?
+                s.pending = .Some(PendingTransition { section: target.clone(), beat, sample })
+            }
+        }
+    }
+    if s.pending is .Some(due) && due.sample < now + TICK_SAMPLES {
+        if due.sample < now { fail audio_err("late score transition") }
+        let offset = (due.sample - now).to_u32()
+        for i in 0u64..cfg.stems.len() {
+            if cfg.stems.key_at(i) is .Some(stem_id) && cfg.stems.val_at_view(i) is .Some(stem) {
+                let gain: f32 = match cfg.sections.get_view(due.section) {
+                    .Some(m) => match m.get_view(stem_id) { .Some(v) => v.to_owned(), .None => 0.0f32 }
+                    .None => 0.0f32
+                }
+                let old: f32 = match cfg.sections.get_view(s.current) {
+                    .Some(m) => match m.get_view(stem_id) { .Some(v) => v.to_owned(), .None => 0.0f32 }
+                    .None => 0.0f32
+                }
+                if std.f32.abs(gain - old) > 0.0f32 {
+                    bus.emit_param(stem.level_id(stem_id.to_owned()), gain, offset)
+                }
+            }
+        }
+        s.last = .Some(CompletedTransition {
+            from: s.current.clone(),
+            to: due.section.clone(),
+            beat: due.beat,
+            sample: due.sample,
+            end: due.sample + cfg.fade_frames().to_u64(),
+        })
+        s.changes = sat_add_u32(s.changes, 1u32)
+        s.current = due.section.clone()
+        s.pending = .None
+    }
+    s.beat = score_beat_at(milli_bpm, now + TICK_SAMPLES - 1u64, s.anchor)
+    let meter = (if cfg.beats_per_bar > 1u32 { cfg.beats_per_bar } else { 1u32 }).to_u64()
+    s.bar = s.beat / meter
+    s.beat_in_bar = (s.beat % meter).to_u32()
+}

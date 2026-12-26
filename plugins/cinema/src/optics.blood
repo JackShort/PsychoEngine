@@ -1,0 +1,542 @@
+/// Camera optics, horizon stabilization parallel transport, two-subject parallel-dolly
+/// framing solver, geometric depth-of-field inspection, clip-plane box projection,
+/// Halton radical-inverse sampling seeds, and lead-in simulation history spans.
+///
+/// 1:1 pure-Blood port of `plugins/cinema/src/{stabilize,framing,depth_of_field,sampling,lead,clip}.rs`
+/// and `crates/world/src/sequence/framing.rs` (`HEAD f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+// ============================================================================
+// Camera Basis & Stabilization Axes (`clock.rs::basis` & `stabilize.rs`)
+// ============================================================================
+
+/// Right-handed camera basis `(right, up)` from unit `forward` and `roll` (radians).
+/// Exact port of `plugins/cinema/src/clock.rs::basis`.
+@deterministic
+pub fn camera_basis(forward: pe_math.DVec3, roll: f64) -> (pe_math.DVec3, pe_math.DVec3) {
+    let vertical = if std.f64.abs(forward.y) > 0.99995 {
+        pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    } else {
+        pe_math.DVec3.unit_y()
+    }
+    let side = forward.cross(vertical).normalize()
+    let up = side.cross(forward)
+    let (s, c) = std.f64.sin_cos(roll)
+    (side.scale(c).add(up.scale(s)), up.scale(c).sub(side.scale(s)))
+}
+
+@derive(Copy, Eq, Show)
+pub struct SteadyAxes {
+    pub mode: SteadyMode
+    pub right: pe_math.DVec3
+    pub up: pe_math.DVec3
+}
+
+@deterministic
+pub fn SteadyAxes.bank(mode: SteadyMode, forward: pe_math.DVec3, right: pe_math.DVec3, roll: f64) -> SteadyAxes {
+    let up = right.cross(forward)
+    let (s, c) = std.f64.sin_cos(roll)
+    SteadyAxes {
+        mode
+        right: right.scale(c).add(up.scale(s))
+        up: up.scale(c).sub(right.scale(s))
+    }
+}
+
+@deterministic
+pub fn SteadyAxes.of_game(forward: pe_math.DVec3, up: pe_math.DVec3, roll: f64) -> Option<SteadyAxes> {
+    let .Some(r) = dvec3_try_normalize(forward.cross(up)) else { return .None }
+    .Some(SteadyAxes.bank(.Transport, forward, r, roll))
+}
+
+pub fn SteadyAxes.describe(a: SteadyAxes) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("mode", jstr(a.mode.name()))
+    o.put("right", jvec3_f64(a.right.to_array()))
+    o.put("up", jvec3_f64(a.up.to_array()))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct HorizonMark {
+    pub tick: u32
+    pub forward: pe_math.DVec3
+    pub right: pe_math.DVec3
+}
+
+@deterministic
+pub fn HorizonMark.carry(m: HorizonMark, forward: pe_math.DVec3) -> pe_math.DVec3 fails { CinemaError } {
+    steady_carry(m.forward, m.right, forward)?
+}
+
+// ============================================================================
+// Camera View, Perspective Projection & Clip-Plane Box Bounds (`framing.rs` & `clip.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct CameraView {
+    pub eye: pe_math.DVec3
+    pub planes: ClipPlanes
+    pub right: pe_math.DVec3
+    pub up: pe_math.DVec3
+    pub forward: pe_math.DVec3
+    pub scale: pe_math.DVec2
+    pub center: pe_math.DVec2
+    pub size: pe_math.DVec2
+}
+
+@deterministic
+pub fn CameraView.from_params(
+    eye: pe_math.DVec3,
+    target: pe_math.DVec3,
+    right: pe_math.DVec3,
+    up: pe_math.DVec3,
+    fov_deg: f64,
+    width: u32,
+    height: u32,
+    crop: [f64; 4],
+    planes: ClipPlanes,
+) -> CameraView {
+    let forward = target.sub(eye).normalize()
+    let size = pe_math.DVec2 { x: width.to_f64(), y: height.to_f64() }
+    let focal = size.y * 0.5 / std.f64.tan(f64_to_radians(fov_deg) * 0.5)
+    CameraView {
+        eye, planes, right, up, forward,
+        scale: dvec2_div(pe_math.DVec2.splat(focal), size)
+        center: crop_midpoint(crop)
+        size
+    }
+}
+
+@deterministic
+@inline
+pub fn CameraView.local(v: CameraView, pt: pe_math.DVec3) -> pe_math.DVec3 {
+    let p = pt.sub(v.eye)
+    pe_math.DVec3 { x: v.right.dot(p), y: -v.up.dot(p), z: v.forward.dot(p) }
+}
+
+@deterministic
+@inline
+pub fn CameraView.project(v: CameraView, p: pe_math.DVec3) -> pe_math.DVec2 {
+    let proj = v.scale.mul(dvec3_truncate(p)).scale(1.0 / p.z)
+    v.center.add(proj)
+}
+
+@deterministic
+pub fn CameraView.rotation(v: CameraView) -> pe_math.DQuat {
+    let m = pe_math.DMat3.from_cols(v.right, v.up, v.forward.neg())
+    dquat_from_dmat3(m).normalize()
+}
+
+/// Project the portion of an oriented box (in view-local coords) clipped to `[near, far]`.
+/// Exact port of `plugins/cinema/src/clip.rs::depth_bounds`.
+@deterministic
+pub fn clip_depth_bounds(view: CameraView, corners: [pe_math.DVec3; 8]) -> Option<(pe_math.DVec2, pe_math.DVec2)> {
+    let lo = pe_math.DVec2.splat(f64_inf())
+    let hi = pe_math.DVec2.splat(f64_neg_inf())
+    let near = view.planes.near
+    let far = view.planes.far
+    let bits: [u64; 3] = [1u64, 2u64, 4u64]
+    let planes: [f64; 2] = [near, far]
+    for i in 0u64..8u64 {
+        let a = corners[i]
+        if a.z >= near && a.z <= far {
+            let xy = view.project(a)
+            lo = dvec2_min(lo, xy)
+            hi = dvec2_max(hi, xy)
+        }
+        for bi in 0u64..3u64 {
+            let bit = bits[bi]
+            if (i & bit) != 0u64 { continue }
+            let b = corners[i | bit]
+            let zmin = pe_math.f64_min(a.z, b.z)
+            let zmax = pe_math.f64_max(a.z, b.z)
+            for pi in 0u64..2u64 {
+                let z = planes[pi]
+                if zmin < z && z < zmax {
+                    let pt = a.lerp(b, (z - a.z) / (b.z - a.z))
+                    let xy = view.project(pt)
+                    lo = dvec2_min(lo, xy)
+                    hi = dvec2_max(hi, xy)
+                }
+            }
+        }
+    }
+    if lo.is_finite() { .Some((lo, hi)) } else { .None }
+}
+
+// ============================================================================
+// Two-Subject Parallel-Dolly Framing Solver (`world/src/sequence/framing.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct FramingProblem {
+    pub points: [pe_math.DVec3; 16]
+    pub scale: pe_math.DVec2
+    pub center: pe_math.DVec2
+    pub near: f64
+    pub far: f64
+    pub limit: pe_math.DVec3
+    pub safe: [f64; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub struct FramingSolution {
+    pub delta: pe_math.DVec3
+    pub focal: f64
+    pub feasible: bool
+}
+
+@deterministic
+pub fn FramingProblem.solve(p: FramingProblem, scale_mul: f64, preferred: pe_math.DVec3, focal: f64) -> FramingSolution {
+    let min_z: f64 = 0.0
+    let max_z: f64 = p.limit.z
+    let s = p.scale.scale(scale_mul)
+    let edge0 = dvec2_div(pe_math.DVec2 { x: p.safe[0u64], y: p.safe[1u64] }.sub(p.center), s)
+    let edge1 = dvec2_div(pe_math.DVec2 { x: p.safe[2u64], y: p.safe[3u64] }.sub(p.center), s)
+    let low = pe_math.DVec2.splat(f64_neg_inf())
+    let high = pe_math.DVec2.splat(f64_inf())
+    for i in 0u64..16u64 {
+        let v = p.points[i]
+        min_z = pe_math.f64_max(min_z, p.near - v.z)
+        max_z = pe_math.f64_min(max_z, p.far - v.z)
+        let vt = dvec3_truncate(v)
+        low = dvec2_max(low, vt.sub(edge1.scale(v.z)))
+        high = dvec2_min(high, vt.sub(edge0.scale(v.z)))
+    }
+    // Apply half-space linear constraints a*t >= b for both X and Y axes
+    let e0: [f64; 2] = [edge0.x, edge0.y]
+    let e1: [f64; 2] = [edge1.x, edge1.y]
+    let lo_a: [f64; 2] = [low.x, low.y]
+    let hi_a: [f64; 2] = [high.x, high.y]
+    let lim_a: [f64; 2] = [p.limit.x, p.limit.y]
+    for i in 0u64..2u64 {
+        // Constraint 1: (edge1[i] - edge0[i]) * t >= low[i] - high[i]
+        let a1 = e1[i] - e0[i]
+        let b1 = lo_a[i] - hi_a[i]
+        if a1 > 1e-12 { min_z = pe_math.f64_max(min_z, b1 / a1) }
+        else if a1 < -1e-12 { max_z = pe_math.f64_min(max_z, b1 / a1) }
+        else if b1 > 1e-9 { max_z = -1.0 }
+        // Constraint 2: edge1[i] * t >= low[i] - limit[i]
+        let a2 = e1[i]
+        let b2 = lo_a[i] - lim_a[i]
+        if a2 > 1e-12 { min_z = pe_math.f64_max(min_z, b2 / a2) }
+        else if a2 < -1e-12 { max_z = pe_math.f64_min(max_z, b2 / a2) }
+        else if b2 > 1e-9 { max_z = -1.0 }
+        // Constraint 3: (-edge0[i]) * t >= -limit[i] - high[i]
+        let a3 = -e0[i]
+        let b3 = -lim_a[i] - hi_a[i]
+        if a3 > 1e-12 { min_z = pe_math.f64_max(min_z, b3 / a3) }
+        else if a3 < -1e-12 { max_z = pe_math.f64_min(max_z, b3 / a3) }
+        else if b3 > 1e-9 { max_z = -1.0 }
+    }
+    let feasible = min_z <= max_z + 1e-9
+    let z = pe_math.f64_min(pe_math.f64_min(pe_math.f64_max(preferred.z, min_z), pe_math.f64_max(max_z, 0.0)), p.limit.z)
+    let pref_a: [f64; 2] = [preferred.x, preferred.y]
+    let out_xy: [f64; 2] = [0.0, 0.0]
+    for i in 0u64..2u64 {
+        let a = lo_a[i] - e1[i] * z
+        let b = hi_a[i] - e0[i] * z
+        let v = if a <= b { pe_math.f64_clamp(pref_a[i], a, b) } else { (a + b) * 0.5 }
+        out_xy[i] = pe_math.f64_clamp(v, -lim_a[i], lim_a[i])
+    }
+    FramingSolution {
+        delta: pe_math.DVec3 { x: out_xy[0u64], y: out_xy[1u64], z }
+        focal
+        feasible
+    }
+}
+
+/// Exact port of `world/src/sequence/framing.rs::Problem::adjust`.
+@deterministic
+pub fn FramingProblem.adjust(p: FramingProblem, fit: FramingFit, fx: f64, preferred: pe_math.DVec3) -> FramingSolution {
+    let begin = fx
+    let end = fx
+    if fit.lens_mm is .Some(lr) {
+        if !fit.locked("lens") && !fit.locked("focalMm") {
+            begin = lr[0u64]
+            end = pe_math.f64_clamp(fx, lr[0u64], lr[1u64])
+        }
+    }
+    let proposed = p.solve(end / fx, preferred, end)
+    if proposed.feasible || begin == end {
+        return proposed
+    }
+    let best = p.solve(begin / fx, preferred, begin)
+    if !best.feasible {
+        return best
+    }
+    for _ in 0u32..24u32 {
+        let mid = (begin + end) * 0.5
+        let cand = p.solve(mid / fx, preferred, mid)
+        if cand.feasible {
+            begin = mid
+            best = cand
+        } else {
+            end = mid
+        }
+    }
+    best
+}
+
+// ============================================================================
+// Geometric Depth-of-Field Inspection (`depth_of_field.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct DofLens {
+    pub scale: f64
+    pub aperture: f64
+    pub focus: f64
+    pub limit: f64
+    pub clip: [f64; 2]
+}
+
+@deterministic
+pub fn DofLens.new(focal_mm: f64, aperture: f64, focus: f64, fov_deg: f64, height: u32, planes: ClipPlanes, limit: f64) -> DofLens {
+    let radius = focal_mm * 0.0005 / aperture
+    let pixels = height.to_f64() * 0.5 / std.f64.tan(0.5 * f64_to_radians(fov_deg))
+    DofLens {
+        scale: 2.0 * radius * pixels
+        aperture
+        focus
+        limit
+        clip: [planes.near, planes.far]
+    }
+}
+
+@deterministic
+@inline
+pub fn DofLens.diameter(l: DofLens, z: f64) -> f64 {
+    l.scale * std.f64.abs((1.0 / z) - (1.0 / l.focus))
+}
+
+@deterministic
+pub fn DofLens.range(l: DofLens) -> (f64, Option<f64>) {
+    let tol = l.limit / l.scale
+    let inv = 1.0 / l.focus
+    let close = 1.0 / (inv + tol)
+    let distant: Option<f64> = if inv > tol { .Some(1.0 / (inv - tol)) } else { .None }
+    (close, distant)
+}
+
+@deterministic
+pub fn DofLens.visible(l: DofLens, z: [f64; 2]) -> Option<[f64; 2]> {
+    let a = pe_math.f64_max(z[0u64], l.clip[0u64])
+    let b = pe_math.f64_min(z[1u64], l.clip[1u64])
+    if a <= b { .Some([a, b]) } else { .None }
+}
+
+@deterministic
+@inline
+pub fn DofLens.needed(l: DofLens, px: f64) -> f64 {
+    pe_math.f64_max(l.aperture * px / l.limit, 0.5)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DofAssessment {
+    pub depth_range: [f64; 2]
+    pub diameter_px: f64
+    pub within_limit: bool
+    pub minimum_f_number: f64
+    pub feasible: bool
+    pub focus_meters: f64
+}
+
+@deterministic
+pub fn DofLens.at(l: DofLens, z: [f64; 2]) -> DofAssessment {
+    let worst = pe_math.f64_max(l.diameter(z[0u64]), l.diameter(z[1u64]))
+    let required = l.needed(worst)
+    let within = worst <= l.limit * (1.0 + 1e-12)
+    DofAssessment {
+        depth_range: z
+        diameter_px: worst
+        within_limit: within
+        minimum_f_number: required
+        feasible: required <= 128.0
+        focus_meters: l.focus
+    }
+}
+
+@deterministic
+pub fn DofLens.fit(l: DofLens, z: [f64; 2]) -> DofAssessment {
+    let focus = pe_math.f64_clamp(2.0 / ((1.0 / z[0u64]) + (1.0 / z[1u64])), z[0u64], z[1u64])
+    let nl = DofLens { scale: l.scale, aperture: l.aperture, focus, limit: l.limit, clip: l.clip }
+    nl.at(z)
+}
+
+pub fn DofAssessment.to_json(a: DofAssessment, include_focus: bool) -> std.json.Value {
+    let o = JObj.new()
+    o.put("depthRangeMeters", jvec2_f64(a.depth_range))
+    o.put("diameterPx", jf64(a.diameter_px))
+    o.put("withinLimit", jbool(a.within_limit))
+    o.put("minimumFNumber", jf64(a.minimum_f_number))
+    o.put("feasible", jbool(a.feasible))
+    if include_focus { o.put("focusMeters", jf64(a.focus_meters)) }
+    o.build()
+}
+
+pub fn DofLens.describe(l: DofLens) -> std.json.Value {
+    let (a, b) = l.range()
+    let o = JObj.new()
+    o.put("limitPx", jf64(l.limit))
+    o.put("model", jstr("geometric diameter at shutter center"))
+    let rng = Vec.with_capacity<std.json.Value>(2u64)
+    rng.push(jf64(a))
+    rng.push(match b { .Some(v) => jf64(v), .None => jnull() })
+    o.put("rangeMeters", jlist(move rng))
+    o.put("farUnbounded", jbool(b is .None))
+    let far_val = match b { .Some(v) => v, .None => l.clip[1u64] }
+    o.put("clippedRangeMeters", match l.visible([a, far_val]) {
+        .Some(v) => jvec2_f64(v)
+        .None => jnull()
+    })
+    o.build()
+}
+
+// ============================================================================
+// Halton Radical Inverse & Sampling Seeds (`sampling.rs` & `clock.rs::radical`)
+// ============================================================================
+
+/// Exact port of `plugins/cinema/src/clock.rs::radical`.
+@deterministic
+pub fn radical_inverse(i_in: u32, base: u32, seed: u32) -> f64 {
+    let i = i_in
+    let v = pe_math.mix(seed ^ base).to_f64() / 4_294_967_296.0
+    let scale = 1.0
+    while i > 0u32 {
+        scale = scale * base.to_f64()
+        v = v + (i % base).to_f64() / scale
+        i = i / base
+    }
+    f64_fract(v)
+}
+
+pub fn sampling_parse(args: std.json.Value) -> Option<u32> fails { CinemaError } {
+    let .Some(v) = jget(args, "samplingSeed") else { return .None }
+    match v {
+        .Number { .. } => {
+            if v.as_u64() is .Some(n) {
+                if n <= 4_294_967_295u64 { return .Some(n.to_u32()) }
+            }
+            fail cin_err("samplingSeed must be an integer in 0..=4294967295")
+        }
+        _ => fail cin_err("samplingSeed must be an integer in 0..=4294967295")
+    }
+}
+
+pub fn sampling_source(seed: Option<u32>) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("mode", jstr(if seed is .Some(_) { "explicit" } else { "take" }))
+    o.put("samplingSeed", match seed { .Some(n) => ju32(n), .None => jnull() })
+    o.put("shiftBases", ju32_pair(2u32, 3u32))
+    o.put("pupilBases", ju32_pair(5u32, 7u32))
+    o.build()
+}
+
+/// Exact port of `plugins/cinema/src/sampling.rs::frame_seed`.
+/// Uses compact RFC 8259 JSON array tuple matching `serde_json::to_string(&tuple)` + BLAKE3!
+@deterministic
+pub fn sampling_frame_seed(requested: Option<u32>, take_integrity: str, shot_id: str, frame: u32) -> u32 fails { CinemaError } {
+    let tuple = Vec.with_capacity<std.json.Value>(4u64)
+    if requested is .Some(n) {
+        tuple.push(jstr("film.sampling.v1"))
+        tuple.push(ju32(n))
+        tuple.push(jstr(shot_id))
+        tuple.push(ju32(frame))
+    } else {
+        tuple.push(jstr(take_integrity))
+        tuple.push(jstr(shot_id))
+        tuple.push(ju32(frame))
+    }
+    let json_text = std.json.Value.encode(jlist(move tuple))
+    let digest = pe_codec.digest_str(json_text)
+    parse_hex_u32_prefix(digest)?
+}
+
+// ============================================================================
+// Lead-In History Spans (`lead.rs`)
+// ============================================================================
+
+/// First tick to simulate for `earliest`, in a shot starting at `first` within a level entered at `entered`.
+/// Exact port of `plugins/cinema/src/lead.rs::start`.
+@deterministic
+pub fn lead_start(first: u32, earliest: u32, entered: u32) -> u32 {
+    let diff = if earliest >= first { earliest - first } else { 0u32 }
+    let stretch = (diff / STRETCH_TICKS) * STRETCH_TICKS
+    let base = first + stretch
+    let back = if base >= LEAD_TICKS { base - LEAD_TICKS } else { 0u32 }
+    if back > entered { back } else { entered }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeadSpan {
+    pub shot: u64
+    pub frames: [f64; 2]
+    pub times: [f64; 2]
+}
+
+@deterministic
+pub fn LeadSpan.distance(sp: LeadSpan, t: f64) -> f64 {
+    let a = sp.times[0u64]
+    let b = sp.times[1u64]
+    std.f64.abs(t - pe_math.f64_clamp(t, pe_math.f64_min(a, b), pe_math.f64_max(a, b)))
+}
+
+@deterministic
+pub fn LeadSpan.frame_for_tick(sp: LeadSpan, seq: Sequence, t: f64) -> f64 {
+    let a = sp.times[0u64]
+    let b = sp.times[1u64]
+    let lo = sp.frames[0u64]
+    let hi = sp.frames[1u64]
+    if a == b || (t - a) * (b - a) <= 0.0 { return lo - 0.5 }
+    if (t - b) * (b - a) >= 0.0 { return hi - 0.5 }
+    let shot = seq.shots[sp.shot]
+    for _ in 0u32..54u32 {
+        let mid = (lo + hi) * 0.5
+        if (shot.time(seq, mid) < t) == (a < b) { lo = mid } else { hi = mid }
+    }
+    (lo + hi) * 0.5 - 0.5
+}
+
+@deterministic
+pub fn lead_spans(seq: Sequence) -> Vec<LeadSpan> {
+    let out = Vec.new<LeadSpan>()
+    for si in 0u64..seq.shots.len() {
+        let s = seq.shots[si]
+        let ks = s.history_keys()
+        if ks.len() >= 2u64 {
+            for ki in 0u64..(ks.len() - 1u64) {
+                let f0 = ks[ki]
+                let f1 = ks[ki + 1u64]
+                out.push(LeadSpan {
+                    shot: si
+                    frames: [f0, f1]
+                    times: [s.time(seq, f0), s.time(seq, f1)]
+                })
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn lead_visit(seq: Sequence, shot_idx: u64, t: f64) -> f64 {
+    let spans = lead_spans(seq)
+    let has_best = false
+    let best_dist = f64_inf()
+    let best_span = LeadSpan { shot: shot_idx, frames: [0.0, 0.0], times: [0.0, 0.0] }
+    for i in 0u64..spans.len() {
+        if spans[i].shot != shot_idx { continue }
+        let d = spans[i].distance(t)
+        if !has_best || f64_total_cmp(d, best_dist) is .Less {
+            has_best = true
+            best_dist = d
+            best_span = spans[i]
+        }
+    }
+    if has_best { best_span.frame_for_tick(seq, t) } else { 0.0 }
+}

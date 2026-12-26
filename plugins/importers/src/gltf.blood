@@ -1,0 +1,1645 @@
+/// Complete pure-Blood glTF 2.0 & GLB (`0x46546C67`) scene importer & GLB container codec.
+/// Supports full JSON + BIN chunks, Base64 data URIs, archive resources, bufferViews with
+/// byteStride, all accessor component types & dimensions + normalized dequantization +
+/// sparse accessors, PBR metallic-roughness + KHR extensions (`KHR_materials_transmission`,
+/// `KHR_materials_ior`, `KHR_materials_specular`, `KHR_materials_clearcoat`,
+/// `KHR_materials_sheen`, `KHR_materials_anisotropy`, `KHR_materials_unlit`,
+/// `KHR_materials_emissive_strength`, `KHR_texture_transform`, `KHR_lights_punctual`,
+/// `KHR_texture_basisu`, `KHR_draco_mesh_compression` hook via `ImporterCodecSeam`),
+/// skins, skeletal/morph animations (`LINEAR`, `STEP`, `CUBICSPLINE`), morph targets,
+/// cameras, lights, and embedded GLB surface selection (`embedded.rs`).
+/// Faithful port of `plugins/importers/src/{model/gltf_scene.rs,model/gltf_expand.rs,embedded.rs}`.
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_importers
+
+pub const GLB_MAGIC: u32       = 0x4654_6C67u32 // "glTF"
+pub const GLB_VERSION: u32     = 2u32
+pub const GLB_CHUNK_JSON: u32  = 0x4E4F_534Au32 // "JSON"
+pub const GLB_CHUNK_BIN: u32   = 0x004E_4942u32 // "BIN\0"
+
+pub const GLTF_COMP_I8: u32  = 5120u32
+pub const GLTF_COMP_U8: u32  = 5121u32
+pub const GLTF_COMP_I16: u32 = 5122u32
+pub const GLTF_COMP_U16: u32 = 5123u32
+pub const GLTF_COMP_U32: u32 = 5125u32
+pub const GLTF_COMP_F32: u32 = 5126u32
+
+// ============================================================================
+// GLB Container Split & Build
+// ============================================================================
+
+pub struct GlbSplit {
+    pub json_text: str
+    pub bin_chunk: Option<Vec<u8>>
+}
+
+/// Splits a GLB binary container (`0x46546C67`) into its JSON text and optional BIN chunk,
+/// or returns raw UTF-8 JSON text for standalone `.gltf` files.
+pub fn parse_glb_container(bytes: [u8]) -> GlbSplit fails { ImportError } {
+    if bytes.len() >= 4u64 && bytes_starts_with_str(bytes, "glTF") {
+        if bytes.len() < 20u64 {
+            fail .Truncated { reason: "truncated GLB container" }
+        }
+        let ver = read_u32_le(bytes, 4u64)?
+        if ver != GLB_VERSION {
+            fail .Unsupported { reason: "unsupported GLB version ${ver}" }
+        }
+        let total = read_u32_le(bytes, 8u64)?.to_u64()
+        if total < 20u64 || total > bytes.len() {
+            fail .Truncated { reason: "GLB total length out of bounds" }
+        }
+        let json_len = read_u32_le(bytes, 12u64)?.to_u64()
+        let json_type = read_u32_le(bytes, 16u64)?
+        if json_type != GLB_CHUNK_JSON || 20u64 + json_len > total {
+            fail .InvalidFormat { reason: "invalid GLB JSON chunk" }
+        }
+        let json_text = std.text.from_utf8_lossy(bytes[20u64..20u64 + json_len])
+        let bin_off = 20u64 + json_len
+        let bin_chunk: Option<Vec<u8>> = if bin_off + 8u64 <= total {
+            let bin_len = read_u32_le(bytes, bin_off)?.to_u64()
+            let bin_type = read_u32_le(bytes, bin_off + 4u64)?
+            if bin_type != GLB_CHUNK_BIN || bin_off + 8u64 + bin_len > total {
+                fail .InvalidFormat { reason: "invalid GLB BIN chunk" }
+            }
+            let buf = Vec.with_capacity<u8>(bin_len)
+            push_bytes(mut buf, bytes[bin_off + 8u64..bin_off + 8u64 + bin_len])
+            .Some(move buf)
+        } else {
+            .None
+        }
+        return GlbSplit { json_text, bin_chunk }
+    }
+    GlbSplit {
+        json_text: std.text.from_utf8_lossy(bytes)
+        bin_chunk: .None
+    }
+}
+
+/// Encodes a JSON string + optional BIN payload into a spec-compliant 4-byte aligned GLB v2 container.
+pub fn encode_glb_container(json_text: str, bin_data: [u8]) -> Vec<u8> {
+    let jraw: [u8] = json_text
+    let jpad = (4u64 - (jraw.len() % 4u64)) % 4u64
+    let jtotal = jraw.len() + jpad
+    let has_bin = !bin_data.is_empty()
+    let bpad = if has_bin { (4u64 - (bin_data.len() % 4u64)) % 4u64 } else { 0u64 }
+    let btotal = bin_data.len() + bpad
+    let total = 12u64 + 8u64 + jtotal + (if has_bin { 8u64 + btotal } else { 0u64 })
+
+    let out = Vec.with_capacity<u8>(total)
+    push_u32_le(mut out, GLB_MAGIC)
+    push_u32_le(mut out, GLB_VERSION)
+    push_u32_le(mut out, total.to_u32())
+    push_u32_le(mut out, jtotal.to_u32())
+    push_u32_le(mut out, GLB_CHUNK_JSON)
+    push_bytes(mut out, jraw)
+    for _ in 0u64..jpad { out.push(32u8) } // ASCII space padding for JSON chunk
+    if has_bin {
+        push_u32_le(mut out, btotal.to_u32())
+        push_u32_le(mut out, GLB_CHUNK_BIN)
+        push_bytes(mut out, bin_data)
+        for _ in 0u64..bpad { out.push(0u8) } // zero padding for BIN chunk
+    }
+    out
+}
+
+// ============================================================================
+// JSON Helpers for glTF Parsing
+// ============================================================================
+
+priv fn json_f32(obj: std.json.Value, key: str, default_val: f32) -> f32 {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f.to_f32()
+            .None => default_val
+        }
+        .None => default_val
+    }
+}
+
+priv fn json_u64_opt(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+priv fn json_bool(obj: std.json.Value, key: str, default_val: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? default_val
+        .None => default_val
+    }
+}
+
+priv fn json_str(obj: std.json.Value, key: str, default_val: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone()
+            .None => default_val
+        }
+        .None => default_val
+    }
+}
+
+priv fn json_vec2(obj: std.json.Value, key: str, def: [f32; 2]) -> [f32; 2] {
+    match obj.get_view(key) {
+        .Some(v) => match v {
+            .List { items } => {
+                if items.len() < 2u64 { return def }
+                [
+                    (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32(),
+                    (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32(),
+                ]
+            }
+            _ => def
+        }
+        .None => def
+    }
+}
+
+priv fn json_vec3(obj: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] {
+    match obj.get_view(key) {
+        .Some(v) => match v {
+            .List { items } => {
+                if items.len() < 3u64 { return def }
+                [
+                    (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32(),
+                    (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32(),
+                    (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32(),
+                ]
+            }
+            _ => def
+        }
+        .None => def
+    }
+}
+
+priv fn json_vec4(obj: std.json.Value, key: str, def: [f32; 4]) -> [f32; 4] {
+    match obj.get_view(key) {
+        .Some(v) => match v {
+            .List { items } => {
+                if items.len() < 4u64 { return def }
+                [
+                    (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32(),
+                    (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32(),
+                    (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32(),
+                    (items[3u64].as_f64() ?? def[3u64].to_f64()).to_f32(),
+                ]
+            }
+            _ => def
+        }
+        .None => def
+    }
+}
+
+priv fn decode_data_uri(uri: str) -> Vec<u8> fails { ImportError } {
+    let .Some(comma) = str_find_byte(uri, 44u8) else {
+        fail .InvalidFormat { reason: "invalid data URI (missing comma)" }
+    }
+    let header = str_slice(uri, 0u64, comma)
+    if !header.ends_with(";base64") {
+        fail .Unsupported { reason: "only base64 data URIs are supported" }
+    }
+    let body = str_slice(uri, comma + 1u64, uri.len())
+    if body.len() > 256u64 * 1024u64 * 1024u64 {
+        fail .LimitExceeded { reason: "base64 data URI exceeds limit" }
+    }
+    pe_codec.base64_decode(body) catch {
+        std.Malformed => fail .InvalidData { reason: "invalid base64 payload in data URI" }
+    }
+}
+
+// ============================================================================
+// BufferViews & Accessor Decoder (All Component Types + Normalized + Sparse)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct GltfBufferView {
+    buffer: u64
+    byte_offset: u64
+    byte_length: u64
+    byte_stride: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct GltfSparseInfo {
+    count: u64
+    idx_view: u64
+    idx_offset: u64
+    idx_comp_type: u32
+    val_view: u64
+    val_offset: u64
+}
+
+@derive(Eq, Show)
+priv struct GltfAccessor {
+    buffer_view: Option<u64>
+    byte_offset: u64
+    component_type: u32
+    normalized: bool
+    count: u64
+    num_components: u64
+    sparse: Option<GltfSparseInfo>
+}
+
+priv fn comp_byte_size(comp_type: u32) -> u64 fails { ImportError } {
+    if comp_type == GLTF_COMP_I8 || comp_type == GLTF_COMP_U8 { return 1u64 }
+    if comp_type == GLTF_COMP_I16 || comp_type == GLTF_COMP_U16 { return 2u64 }
+    if comp_type == GLTF_COMP_U32 || comp_type == GLTF_COMP_F32 { return 4u64 }
+    fail .InvalidFormat { reason: "unsupported glTF componentType ${comp_type}" }
+}
+
+priv fn type_num_components(t: str) -> u64 fails { ImportError } {
+    if t == "SCALAR" { return 1u64 }
+    if t == "VEC2" { return 2u64 }
+    if t == "VEC3" { return 3u64 }
+    if t == "VEC4" { return 4u64 }
+    if t == "MAT2" { return 4u64 }
+    if t == "MAT3" { return 9u64 }
+    if t == "MAT4" { return 16u64 }
+    fail .InvalidFormat { reason: "unsupported glTF accessor type ${t}" }
+}
+
+priv fn read_component_f32(buf: [u8], at: u64, comp_type: u32, normalized: bool) -> f32 fails { ImportError } {
+    if comp_type == GLTF_COMP_F32 {
+        return read_f32_le(buf, at)?
+    }
+    if comp_type == GLTF_COMP_I8 {
+        if at >= buf.len() { fail .Truncated { reason: "accessor I8 EOF" } }
+        let v = buf[at].to_i8().to_f32()
+        return if normalized { pe_math.f32_max(v / 127.0f32, -1.0f32) } else { v }
+    }
+    if comp_type == GLTF_COMP_U8 {
+        if at >= buf.len() { fail .Truncated { reason: "accessor U8 EOF" } }
+        let v = buf[at].to_f32()
+        return if normalized { v / 255.0f32 } else { v }
+    }
+    if comp_type == GLTF_COMP_I16 {
+        let v = read_i16_le(buf, at)?.to_f32()
+        return if normalized { pe_math.f32_max(v / 32767.0f32, -1.0f32) } else { v }
+    }
+    if comp_type == GLTF_COMP_U16 {
+        let v = read_u16_le(buf, at)?.to_f32()
+        return if normalized { v / 65535.0f32 } else { v }
+    }
+    if comp_type == GLTF_COMP_U32 {
+        return read_u32_le(buf, at)?.to_f32()
+    }
+    fail .InvalidFormat { reason: "unsupported glTF componentType ${comp_type}" }
+}
+
+priv fn read_component_u32(buf: [u8], at: u64, comp_type: u32) -> u32 fails { ImportError } {
+    if comp_type == GLTF_COMP_U8 {
+        if at >= buf.len() { fail .Truncated { reason: "index U8 EOF" } }
+        return buf[at].to_u32()
+    }
+    if comp_type == GLTF_COMP_U16 {
+        return read_u16_le(buf, at)?.to_u32()
+    }
+    if comp_type == GLTF_COMP_U32 {
+        return read_u32_le(buf, at)?
+    }
+    fail .InvalidFormat { reason: "invalid integer componentType ${comp_type}" }
+}
+
+/// Reads an accessor as flattened `f32` values (`count * num_components`), applying
+/// `byteStride`, `normalized` dequantization, and any `sparse` overrides cleanly.
+priv fn read_accessor_f32(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    buffers: [Vec<u8>],
+) -> Vec<f32> fails { ImportError } {
+    let ncomp = acc.num_components
+    let csize = comp_byte_size(acc.component_type)?
+    let elem_size = csize * ncomp
+    let total_floats = acc.count * ncomp
+    let out = Vec.filled<f32>(total_floats, 0.0f32)
+
+    if acc.buffer_view is .Some(bvi) {
+        let bv = views[bvi]
+        let buf = buffers[bv.buffer].view_of()
+        let stride = match bv.byte_stride { .Some(s) => s, .None => elem_size }
+        if stride < elem_size || stride > 252u64 {
+            fail .ValidationFailed { reason: "invalid accessor byteStride ${stride}" }
+        }
+        let end_off = acc.byte_offset + (acc.count - 1u64) * stride + elem_size
+        if end_off > bv.byte_length || bv.byte_offset + end_off > buf.len() {
+            fail .Truncated { reason: "accessor exceeds bufferView range" }
+        }
+        for i in 0u64..acc.count {
+            if (i & 255u64) == 0u64 { std.fuel.charge(1u64) }
+            let base = bv.byte_offset + acc.byte_offset + i * stride
+            for c in 0u64..ncomp {
+                out[i * ncomp + c] = read_component_f32(buf, base + c * csize, acc.component_type, acc.normalized)?
+            }
+        }
+    }
+
+    if acc.sparse is .Some(sp) {
+        let iv = views[sp.idx_view]
+        let vv = views[sp.val_view]
+        let ibuf = buffers[iv.buffer].view_of()
+        let vbuf = buffers[vv.buffer].view_of()
+        let isize = comp_byte_size(sp.idx_comp_type)?
+        if iv.byte_stride is .Some(_) || vv.byte_stride is .Some(_) {
+            fail .ValidationFailed { reason: "sparse accessor views must not define byteStride" }
+        }
+        if sp.idx_offset + sp.count * isize > iv.byte_length
+            || sp.val_offset + sp.count * elem_size > vv.byte_length
+        {
+            fail .Truncated { reason: "sparse accessor exceeds bufferView bounds" }
+        }
+        let prev_idx: i64 = -1i64
+        for s in 0u64..sp.count {
+            let idx = read_component_u32(ibuf, iv.byte_offset + sp.idx_offset + s * isize, sp.idx_comp_type)?.to_u64()
+            if idx.to_i64() <= prev_idx || idx >= acc.count {
+                fail .ValidationFailed { reason: "unordered or out-of-range sparse accessor index ${idx}" }
+            }
+            prev_idx = idx.to_i64()
+            let vbase = vv.byte_offset + sp.val_offset + s * elem_size
+            for c in 0u64..ncomp {
+                out[idx * ncomp + c] = read_component_f32(vbuf, vbase + c * csize, acc.component_type, acc.normalized)?
+            }
+        }
+    }
+    out
+}
+
+/// Reads a scalar integer accessor (e.g., indices or joints) as `Vec<u32>`.
+priv fn read_accessor_u32(
+    acc: GltfAccessor,
+    views: [GltfBufferView],
+    buffers: [Vec<u8>],
+) -> Vec<u32> fails { ImportError } {
+    let ncomp = acc.num_components
+    let csize = comp_byte_size(acc.component_type)?
+    let elem_size = csize * ncomp
+    let out = Vec.filled<u32>(acc.count * ncomp, 0u32)
+
+    if acc.buffer_view is .Some(bvi) {
+        let bv = views[bvi]
+        let buf = buffers[bv.buffer].view_of()
+        let stride = match bv.byte_stride { .Some(s) => s, .None => elem_size }
+        if stride < elem_size || stride > 252u64 {
+            fail .ValidationFailed { reason: "invalid integer accessor stride" }
+        }
+        let end_off = acc.byte_offset + (acc.count - 1u64) * stride + elem_size
+        if end_off > bv.byte_length || bv.byte_offset + end_off > buf.len() {
+            fail .Truncated { reason: "integer accessor exceeds bufferView range" }
+        }
+        for i in 0u64..acc.count {
+            if (i & 255u64) == 0u64 { std.fuel.charge(1u64) }
+            let base = bv.byte_offset + acc.byte_offset + i * stride
+            for c in 0u64..ncomp {
+                out[i * ncomp + c] = read_component_u32(buf, base + c * csize, acc.component_type)?
+            }
+        }
+    }
+    if acc.sparse is .Some(sp) {
+        let iv = views[sp.idx_view]
+        let vv = views[sp.val_view]
+        let ibuf = buffers[iv.buffer].view_of()
+        let vbuf = buffers[vv.buffer].view_of()
+        let isize = comp_byte_size(sp.idx_comp_type)?
+        let prev_idx: i64 = -1i64
+        for s in 0u64..sp.count {
+            let idx = read_component_u32(ibuf, iv.byte_offset + sp.idx_offset + s * isize, sp.idx_comp_type)?.to_u64()
+            if idx.to_i64() <= prev_idx || idx >= acc.count {
+                fail .ValidationFailed { reason: "unordered or out-of-range sparse index" }
+            }
+            prev_idx = idx.to_i64()
+            let vbase = vv.byte_offset + sp.val_offset + s * elem_size
+            for c in 0u64..ncomp {
+                out[idx * ncomp + c] = read_component_u32(vbuf, vbase + c * csize, acc.component_type)?
+            }
+        }
+    }
+    out
+}
+
+/// Generate smooth area-weighted normals when a primitive has no `NORMAL` attribute.
+@deterministic
+pub fn compute_vertex_normals(positions: [[f32; 3]], indices: [u32]) -> Vec<[f32; 3]> {
+    let n = positions.len()
+    let acc = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    let tris = indices.len() / 3u64
+    for ti in 0u64..tris {
+        let i0 = indices[ti * 3u64].to_u64()
+        let i1 = indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n { continue }
+        let a = pe_math.Vec3.from_array(positions[i0])
+        let b = pe_math.Vec3.from_array(positions[i1])
+        let c = pe_math.Vec3.from_array(positions[i2])
+        let fn_v = b.sub(a).cross(c.sub(a))
+        acc[i0] = acc[i0].add(fn_v)
+        acc[i1] = acc[i1].add(fn_v)
+        acc[i2] = acc[i2].add(fn_v)
+    }
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0u64..n {
+        let v = acc[i]
+        let nrm = if v.length_squared() < 1.0e-14f32 { pe_math.Vec3.unit_y() } else { v.normalize() }
+        out.push(nrm.to_array())
+    }
+    out
+}
+
+/// Generate normal deltas for a morph target on a mesh that had no authored base normals
+/// (exact port of `plugins/importers/src/model/morph.rs::generate_normals`).
+@deterministic
+pub fn generate_morph_normals(
+    positions: [[f32; 3]],
+    base_normals: [[f32; 3]],
+    indices: [u32],
+    mut deltas: Vec<MorphDeltaRaw>,
+) {
+    let n = positions.len()
+    let acc = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    let tris = indices.len() / 3u64
+    for ti in 0u64..tris {
+        let i0 = indices[ti * 3u64].to_u64()
+        let i1 = indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n { continue }
+        let a = pe_math.Vec3.from_array(positions[i0]).add(pe_math.Vec3.from_array(deltas[i0].position))
+        let b = pe_math.Vec3.from_array(positions[i1]).add(pe_math.Vec3.from_array(deltas[i1].position))
+        let c = pe_math.Vec3.from_array(positions[i2]).add(pe_math.Vec3.from_array(deltas[i2].position))
+        let fn_v = b.sub(a).cross(c.sub(a))
+        acc[i0] = acc[i0].add(fn_v)
+        acc[i1] = acc[i1].add(fn_v)
+        acc[i2] = acc[i2].add(fn_v)
+    }
+    for i in 0u64..n {
+        let base = if i < base_normals.len() {
+            art.vec3_normalize_or(pe_math.Vec3.from_array(base_normals[i]), pe_math.Vec3.unit_y())
+        } else {
+            pe_math.Vec3.unit_y()
+        }
+        let deformed = art.vec3_normalize_or(acc[i], base)
+        deltas[i].normal = deformed.sub(base).to_array()
+    }
+}
+
+priv fn parse_texture_ref(
+    obj: std.json.Value,
+    key: str,
+    tex_sources: [u32],
+    scale_key: Option<str>,
+) -> Option<TextureRef> {
+    let .Some(tv) = obj.get_view(key) else { return .None }
+    let .Some(tex_idx) = json_u64_opt(tv, "index") else { return .None }
+    if tex_idx >= tex_sources.len() { return .None }
+    let tc = (json_u64_opt(tv, "texCoord") ?? 0u64).to_u32()
+    let sc = match scale_key {
+        .Some(sk) => json_f32(tv, sk, 1.0f32)
+        .None => 1.0f32
+    }
+    let transform: Option<UvTransform> = match tv.get_view("extensions") {
+        .Some(ext) => match ext.get_view("KHR_texture_transform") {
+            .Some(tt) => .Some(UvTransform {
+                offset: json_vec2(tt, "offset", [0.0f32, 0.0f32])
+                scale: json_vec2(tt, "scale", [1.0f32, 1.0f32])
+                rotation: json_f32(tt, "rotation", 0.0f32)
+                tex_coord: match json_u64_opt(tt, "texCoord") {
+                    .Some(u) => .Some(u.to_u32())
+                    .None => .None
+                }
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+    .Some(TextureRef {
+        image_index: tex_sources[tex_idx]
+        tex_coord: tc
+        scale: sc
+        transform
+    })
+}
+
+// ============================================================================
+// Full Pure-Blood glTF 2.0 / GLB Scene Importer
+// ============================================================================
+
+/// Parses a glTF 2.0 or GLB asset into `ImportedScene` with optional archive lookup
+/// and `ImporterCodecSeam` (invoked only if `KHR_draco_mesh_compression` is encountered).
+pub fn parse_gltf_scene<C: ImporterCodecSeam>(
+    file: str,
+    bytes: [u8],
+    archive: Option<view ArchiveMap>,
+    limits: ImportLimits,
+    seam: C,
+) -> ImportedScene fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes {
+        fail .LimitExceeded { reason: "glTF/GLB exceeds max_file_bytes" }
+    }
+    check_gltf_document(bytes)?
+    let split = parse_glb_container(bytes)?
+    let doc = std.json.Value.parse(split.json_text) catch {
+        std.json.Bad { .. } => fail .InvalidFormat { reason: "malformed glTF JSON" }
+    }
+
+    let fmt = if bytes.len() >= 4u64 && bytes_starts_with_str(bytes, "glTF") { AssetFormat.Glb } else { AssetFormat.Gltf }
+    let scene = ImportedScene.new(fmt, file)
+
+    // 1. Decode buffers
+    let buffers = Vec.new<Vec<u8>>()
+    let bin_opt = move split.bin_chunk
+    let total_buf_bytes: u64 = 0u64
+    if doc.get_view("buffers") is .Some(bv) {
+        if bv is .List { items } {
+            for i in 0u64..items.len() {
+                let b_item = items[i]
+                let declared_len = json_u64_opt(b_item, "byteLength") ?? 0u64
+                let raw = match b_item.get_view("uri") {
+                    .Some(uv) => match uv.as_str() {
+                        .Some(uri) => {
+                            if uri.starts_with("data:") {
+                                decode_data_uri(uri)?
+                            } else {
+                                match archive {
+                                    .Some(arch) => match arch.lookup_view(file, uri) {
+                                        .Some(found) => {
+                                            let cp = Vec.with_capacity<u8>(found.len())
+                                            push_bytes(mut cp, found.view_of())
+                                            move cp
+                                        }
+                                        .None => fail .InvalidData { reason: "missing external glTF buffer ${uri}" }
+                                    }
+                                    .None => fail .InvalidData { reason: "external glTF buffer ${uri} not available without archive" }
+                                }
+                            }
+                        }
+                        .None => fail .InvalidFormat { reason: "glTF buffer uri must be a string" }
+                    }
+                    .None => match bin_opt {
+                        .Some(bin) => {
+                            bin_opt = .None
+                            move bin
+                        }
+                        .None => fail .InvalidData { reason: "missing GLB binary chunk for buffer ${i}" }
+                    }
+                }
+                if raw.len() < declared_len {
+                    fail .Truncated { reason: "glTF buffer ${i} shorter than declared byteLength" }
+                }
+                total_buf_bytes += raw.len()
+                if total_buf_bytes > limits.max_file_bytes * 4u64 {
+                    fail .LimitExceeded { reason: "total glTF buffer size exceeds limit" }
+                }
+                buffers.push(move raw)
+            }
+        }
+    }
+
+    // 2. Parse bufferViews
+    let views = Vec.new<GltfBufferView>()
+    if doc.get_view("bufferViews") is .Some(bvv) {
+        if bvv is .List { items } {
+            if items.len() > MAX_IMPORT_BUFFER_VIEWS {
+                fail .LimitExceeded { reason: "too many bufferViews" }
+            }
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let buf_idx = json_u64_opt(item, "buffer") ?? MAX_IMPORT_BUFFER_VIEWS
+                if buf_idx >= buffers.len() {
+                    fail .ValidationFailed { reason: "bufferView ${i} references missing buffer ${buf_idx}" }
+                }
+                let boff = json_u64_opt(item, "byteOffset") ?? 0u64
+                let blen = json_u64_opt(item, "byteLength") ?? 0u64
+                if boff + blen > buffers[buf_idx].len() {
+                    fail .Truncated { reason: "bufferView ${i} exceeds buffer bounds" }
+                }
+                let bstride = json_u64_opt(item, "byteStride")
+                views.push(GltfBufferView {
+                    buffer: buf_idx
+                    byte_offset: boff
+                    byte_length: blen
+                    byte_stride: bstride
+                })
+            }
+        }
+    }
+
+    // 3. Parse accessors
+    let accessors = Vec.new<GltfAccessor>()
+    if doc.get_view("accessors") is .Some(acv) {
+        if acv is .List { items } {
+            if items.len() > MAX_IMPORT_ACCESSORS {
+                fail .LimitExceeded { reason: "too many accessors" }
+            }
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let bv_opt = json_u64_opt(item, "bufferView")
+                if bv_opt is .Some(bvi) {
+                    if bvi >= views.len() {
+                        fail .ValidationFailed { reason: "accessor ${i} references missing bufferView ${bvi}" }
+                    }
+                }
+                let comp = (json_u64_opt(item, "componentType") ?? 0u64).to_u32()
+                let _ = comp_byte_size(comp)?
+                let tstr = json_str(item, "type", "")
+                let ncomp = type_num_components(tstr)?
+                let cnt = json_u64_opt(item, "count") ?? 0u64
+                if cnt == 0u64 || cnt > 9_000_000u64 {
+                    fail .ValidationFailed { reason: "invalid accessor ${i} count ${cnt}" }
+                }
+                let sp_opt: Option<GltfSparseInfo> = match item.get_view("sparse") {
+                    .Some(sp) => {
+                        let scnt = json_u64_opt(sp, "count") ?? 0u64
+                        if scnt == 0u64 || scnt > cnt {
+                            fail .ValidationFailed { reason: "invalid sparse count on accessor ${i}" }
+                        }
+                        let .Some(sind) = sp.get_view("indices") else { fail .InvalidFormat { reason: "sparse missing indices" } }
+                        let .Some(sval) = sp.get_view("values") else { fail .InvalidFormat { reason: "sparse missing values" } }
+                        let iv = json_u64_opt(sind, "bufferView") ?? MAX_IMPORT_BUFFER_VIEWS
+                        let vv = json_u64_opt(sval, "bufferView") ?? MAX_IMPORT_BUFFER_VIEWS
+                        if iv >= views.len() || vv >= views.len() {
+                            fail .ValidationFailed { reason: "sparse accessor ${i} references missing bufferView" }
+                        }
+                        let icomp = (json_u64_opt(sind, "componentType") ?? 0u64).to_u32()
+                        .Some(GltfSparseInfo {
+                            count: scnt
+                            idx_view: iv
+                            idx_offset: json_u64_opt(sind, "byteOffset") ?? 0u64
+                            idx_comp_type: icomp
+                            val_view: vv
+                            val_offset: json_u64_opt(sval, "byteOffset") ?? 0u64
+                        })
+                    }
+                    .None => .None
+                }
+                if bv_opt is .None && sp_opt is .None {
+                    fail .ValidationFailed { reason: "accessor ${i} has neither bufferView nor sparse data" }
+                }
+                accessors.push(GltfAccessor {
+                    buffer_view: bv_opt
+                    byte_offset: json_u64_opt(item, "byteOffset") ?? 0u64
+                    component_type: comp
+                    normalized: json_bool(item, "normalized", false)
+                    count: cnt
+                    num_components: ncomp
+                    sparse: sp_opt
+                })
+            }
+        }
+    }
+
+    // 4. Parse images & textures (including `KHR_texture_basisu`)
+    if doc.get_view("images") is .Some(imgv) {
+        if imgv is .List { items } {
+            if items.len() > limits.max_images { fail .LimitExceeded { reason: "too many glTF images" } }
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let name = json_str(it, "name", "image-${i}")
+                let mime = json_str(it, "mimeType", "application/octet-stream")
+                let raw = match json_u64_opt(it, "bufferView") {
+                    .Some(bvi) => {
+                        if bvi >= views.len() { fail .ValidationFailed { reason: "image ${i} bad bufferView" } }
+                        let bv = views[bvi]
+                        let cp = Vec.with_capacity<u8>(bv.byte_length)
+                        push_bytes(mut cp, buffers[bv.buffer].view_of()[bv.byte_offset..bv.byte_offset + bv.byte_length])
+                        move cp
+                    }
+                    .None => match it.get_view("uri") {
+                        .Some(uv) => match uv.as_str() {
+                            .Some(uri) => {
+                                if uri.starts_with("data:") {
+                                    decode_data_uri(uri)?
+                                } else {
+                                    match archive {
+                                        .Some(arch) => match arch.lookup_view(file, uri) {
+                                            .Some(found) => {
+                                                let cp = Vec.with_capacity<u8>(found.len())
+                                                push_bytes(mut cp, found.view_of())
+                                                move cp
+                                            }
+                                            .None => Vec.new<u8>()
+                                        }
+                                        .None => Vec.new<u8>()
+                                    }
+                                }
+                            }
+                            .None => Vec.new<u8>()
+                        }
+                        .None => Vec.new<u8>()
+                    }
+                }
+                scene.images.push(EmbeddedImage.from_raw(name, mime, raw.view_of()))
+            }
+        }
+    }
+
+    let tex_sources = Vec.new<u32>()
+    if doc.get_view("textures") is .Some(tv) {
+        if tv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let src = match json_u64_opt(it, "source") {
+                    .Some(s) => s
+                    .None => match it.get_view("extensions") {
+                        .Some(ext) => match ext.get_view("KHR_texture_basisu") {
+                            .Some(bu) => json_u64_opt(bu, "source") ?? 0u64
+                            .None => 0u64
+                        }
+                        .None => 0u64
+                    }
+                }
+                tex_sources.push(src.to_u32())
+            }
+        }
+    }
+
+    // 5. Parse PBR materials + KHR extensions
+    if doc.get_view("materials") is .Some(mv) {
+        if mv is .List { items } {
+            if items.len() > limits.max_materials { fail .LimitExceeded { reason: "too many materials" } }
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let mname = json_str(it, "name", "material-${i}")
+                let mat = PbrMaterial.default_named(mname)
+                if it.get_view("pbrMetallicRoughness") is .Some(pbr) {
+                    mat.base_color = json_vec4(pbr, "baseColorFactor", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+                    mat.metallic = json_f32(pbr, "metallicFactor", 1.0f32)
+                    mat.roughness = json_f32(pbr, "roughnessFactor", 1.0f32)
+                    mat.base_color_tex = parse_texture_ref(pbr, "baseColorTexture", tex_sources.view_of(), .None)
+                    mat.metallic_roughness_tex = parse_texture_ref(pbr, "metallicRoughnessTexture", tex_sources.view_of(), .None)
+                }
+                mat.normal_tex = parse_texture_ref(it, "normalTexture", tex_sources.view_of(), .Some("scale"))
+                if mat.normal_tex is .Some(nt) { mat.normal_scale = nt.scale }
+                mat.occlusion_tex = parse_texture_ref(it, "occlusionTexture", tex_sources.view_of(), .Some("strength"))
+                if mat.occlusion_tex is .Some(ot) { mat.occlusion_strength = ot.scale }
+                mat.emissive_tex = parse_texture_ref(it, "emissiveTexture", tex_sources.view_of(), .None)
+                mat.emissive = json_vec3(it, "emissiveFactor", [0.0f32, 0.0f32, 0.0f32])
+                mat.double_sided = json_bool(it, "doubleSided", false)
+
+                let am = json_str(it, "alphaMode", "OPAQUE")
+                if am == "MASK" {
+                    mat.alpha_mode = .Mask
+                    mat.alpha_cutoff = json_f32(it, "alphaCutoff", 0.5f32)
+                } else if am == "BLEND" {
+                    mat.alpha_mode = .Blend
+                } else {
+                    mat.alpha_mode = .Opaque
+                    mat.base_color[3u64] = 1.0f32
+                }
+
+                // KHR material extensions
+                if it.get_view("extensions") is .Some(ext) {
+                    if ext.get_view("KHR_materials_emissive_strength") is .Some(es) {
+                        let st = json_f32(es, "emissiveStrength", 1.0f32)
+                        mat.emissive_strength = st
+                        mat.emissive = [mat.emissive[0u64] * st, mat.emissive[1u64] * st, mat.emissive[2u64] * st]
+                    }
+                    if ext.get_view("KHR_materials_ior") is .Some(ior_ext) {
+                        let raw_ior = json_f32(ior_ext, "ior", 1.5f32)
+                        if raw_ior > 2.5f32 {
+                            scene.add_warning("${mat.name} index of refraction clamped to 2.5.")
+                        }
+                        mat.ior = pe_math.f32_clamp(raw_ior, 1.0f32, 2.5f32)
+                    }
+                    if ext.get_view("KHR_materials_specular") is .Some(sp_ext) {
+                        let sf = json_f32(sp_ext, "specularFactor", 1.0f32)
+                        if !std.f32.is_finite(sf) || sf < 0.0f32 || sf > 1.0f32 {
+                            fail .ValidationFailed { reason: "${mat.name} specularFactor must be in [0, 1]" }
+                        }
+                        mat.specular_factor = sf
+                    }
+                    if ext.get_view("KHR_materials_unlit") is .Some(_) {
+                        mat.unlit = true
+                        mat.shading_family = .Unlit
+                    }
+                    if ext.get_view("KHR_materials_transmission") is .Some(tr_ext) {
+                        let tf = json_f32(tr_ext, "transmissionFactor", 0.0f32)
+                        if tf > 0.0f32 {
+                            mat.transmission = pe_math.f32_clamp(tf, 0.0f32, 1.0f32)
+                            mat.shading_family = .Glass
+                            if tr_ext.get_view("transmissionTexture") is .Some(_) {
+                                scene.add_warning("${mat.name} uses the scalar transmission factor. Spatial transmission is unavailable.")
+                            }
+                        }
+                    }
+                    if ext.get_view("KHR_materials_clearcoat") is .Some(cc_ext) {
+                        let cf = json_f32(cc_ext, "clearcoatFactor", 0.0f32)
+                        let cr = json_f32(cc_ext, "clearcoatRoughnessFactor", 0.0f32)
+                        mat.clearcoat = pe_math.f32_clamp(cf, 0.0f32, 1.0f32)
+                        mat.clearcoat_roughness = pe_math.f32_clamp(cr, 0.0f32, 1.0f32)
+                        if mat.transmission > 0.0f32 {
+                            scene.add_warning("${mat.name} uses transmission in preference to its second clearcoat lobe.")
+                        } else if cf > 0.0f32 && !mat.unlit {
+                            mat.shading_family = .Clearcoat
+                        }
+                    }
+                    if ext.get_view("KHR_materials_sheen") is .Some(sh_ext) {
+                        mat.sheen_color = json_vec3(sh_ext, "sheenColorFactor", [0.0f32, 0.0f32, 0.0f32])
+                        mat.sheen_roughness = pe_math.f32_clamp(json_f32(sh_ext, "sheenRoughnessFactor", 0.0f32), 0.0f32, 1.0f32)
+                    }
+                    if ext.get_view("KHR_materials_anisotropy") is .Some(an_ext) {
+                        mat.anisotropy_strength = pe_math.f32_clamp(json_f32(an_ext, "anisotropyStrength", 0.0f32), 0.0f32, 1.0f32)
+                        mat.anisotropy_rotation = json_f32(an_ext, "anisotropyRotation", 0.0f32)
+                    }
+                }
+
+                // Carried `extras.psychoengine` metadata (version 1)
+                if it.get_view("extras") is .Some(ex) {
+                    if ex.get_view("psychoengine") is .Some(pe) {
+                        let ver = json_u64_opt(pe, "version") ?? 0u64
+                        if ver != CARRIED_EXTRAS_VERSION {
+                            fail .Unsupported { reason: "material ${mat.name} carries unsupported extras.psychoengine version ${ver}" }
+                        }
+                        mat.carried_version = ver.to_u32()
+                        if pe.get_view("material") is .Some(mrv) {
+                            if mrv.as_str() is .Some(mr) { mat.material_ref = .Some(mr.clone()) }
+                        }
+                    }
+                }
+                scene.materials.push(move mat)
+            }
+        }
+    }
+
+    // 6. Parse cameras
+    if doc.get_view("cameras") is .Some(cv) {
+        if cv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let cname = json_str(it, "name", "camera-${i}")
+                let ctype = json_str(it, "type", "perspective")
+                if ctype == "orthographic" {
+                    let ortho = it.get_view("orthographic")
+                    let xmag = match ortho { .Some(o) => json_f32(o, "xmag", 1.0f32), .None => 1.0f32 }
+                    let ymag = match ortho { .Some(o) => json_f32(o, "ymag", 1.0f32), .None => 1.0f32 }
+                    let znear = match ortho { .Some(o) => json_f32(o, "znear", 0.01f32), .None => 0.01f32 }
+                    let zfar = match ortho { .Some(o) => json_f32(o, "zfar", 1000.0f32), .None => 1000.0f32 }
+                    scene.cameras.push(CameraData {
+                        name: cname, kind: .Orthographic, yfov_rad: 0.0f32, aspect: 1.0f32, xmag, ymag, znear, zfar,
+                    })
+                } else {
+                    let persp = it.get_view("perspective")
+                    let yfov = match persp { .Some(p) => json_f32(p, "yfov", 0.785398f32), .None => 0.785398f32 }
+                    let aspect = match persp { .Some(p) => json_f32(p, "aspectRatio", 1.777778f32), .None => 1.777778f32 }
+                    let znear = match persp { .Some(p) => json_f32(p, "znear", 0.01f32), .None => 0.01f32 }
+                    let zfar = match persp { .Some(p) => json_f32(p, "zfar", 1000.0f32), .None => 1000.0f32 }
+                    scene.cameras.push(CameraData {
+                        name: cname, kind: .Perspective, yfov_rad: yfov, aspect, xmag: 0.0f32, ymag: 0.0f32, znear, zfar,
+                    })
+                }
+            }
+        }
+    }
+
+    // 7. Parse KHR_lights_punctual
+    if doc.get_view("extensions") is .Some(ext) {
+        if ext.get_view("KHR_lights_punctual") is .Some(lp) {
+            if lp.get_view("lights") is .Some(lv) {
+                if lv is .List { items } {
+                    for i in 0u64..items.len() {
+                        let it = items[i]
+                        let lname = json_str(it, "name", "light-${i}")
+                        let ltype = json_str(it, "type", "point")
+                        let kind = if ltype == "directional" { LightKind.Directional }
+                            else if ltype == "spot" { LightKind.Spot }
+                            else { LightKind.Point }
+                        let color = json_vec3(it, "color", [1.0f32, 1.0f32, 1.0f32])
+                        let intensity = json_f32(it, "intensity", 1.0f32)
+                        let range = json_f32(it, "range", 0.0f32)
+                        let inner_c: f32 = 0.0f32
+                        let outer_c: f32 = pe_math.FRAC_PI_4_F32
+                        if it.get_view("spot") is .Some(sp) {
+                            inner_c = json_f32(sp, "innerConeAngle", 0.0f32)
+                            outer_c = json_f32(sp, "outerConeAngle", pe_math.FRAC_PI_4_F32)
+                        }
+                        scene.lights.push(LightData {
+                            name: lname, kind, color, intensity, range, inner_cone_rad: inner_c, outer_cone_rad: outer_c,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Parse scene graph nodes (preserving active scene hierarchy + cycle/depth guards)
+    let raw_node_count: u64 = match doc.get_view("nodes") {
+        .Some(nv) => match nv { .List { items } => items.len(), _ => 0u64 }
+        .None => 0u64
+    }
+    if raw_node_count > limits.max_nodes {
+        fail .LimitExceeded { reason: "glTF node count exceeds limit" }
+    }
+    // Map original glTF node index -> scene.nodes index
+    let node_map = Vec.filled<i64>(raw_node_count, -1i64)
+    let roots = Vec.new<u64>()
+    let active_scene_idx = json_u64_opt(doc, "scene") ?? 0u64
+    if doc.get_view("scenes") is .Some(sv) {
+        if sv is .List { items } {
+            if active_scene_idx < items.len() {
+                if items[active_scene_idx].get_view("nodes") is .Some(rns) {
+                    if rns is .List { items: ritems } {
+                        for ri in 0u64..ritems.len() {
+                            if ritems[ri].as_u64() is .Some(idx) {
+                                roots.push(idx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if roots.is_empty() && raw_node_count > 0u64 {
+        // Fallback when no `scenes` array is specified: pick nodes that are not children of any other node
+        let is_child = Vec.filled<bool>(raw_node_count, false)
+        if doc.get_view("nodes") is .Some(nv) {
+            if nv is .List { items } {
+                for ni in 0u64..items.len() {
+                    if items[ni].get_view("children") is .Some(chv) {
+                        if chv is .List { items: citems } {
+                            for ci in 0u64..citems.len() {
+                                if citems[ci].as_u64() is .Some(cidx) {
+                                    if cidx < raw_node_count { is_child[cidx] = true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ni in 0u64..raw_node_count {
+            if !is_child[ni] { roots.push(ni) }
+        }
+    }
+
+    // Iterative DFS with depth & duplicate/cycle check
+    if doc.get_view("nodes") is .Some(nv) {
+        if nv is .List { items: raw_nodes } {
+            let stack_node = Vec.new<u64>()
+            let stack_parent = Vec.new<i64>()
+            let stack_depth = Vec.new<u64>()
+            let ri = roots.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                stack_node.push(roots[ri])
+                stack_parent.push(-1i64)
+                stack_depth.push(0u64)
+            }
+            while !stack_node.is_empty() {
+                std.fuel.charge(1u64)
+                let .Ok(gn) = try stack_node.pop() else { break }
+                let .Ok(par) = try stack_parent.pop() else { break }
+                let .Ok(dep) = try stack_depth.pop() else { break }
+                if gn >= raw_node_count {
+                    fail .ValidationFailed { reason: "glTF node index ${gn} out of bounds" }
+                }
+                if dep > limits.max_depth || node_map[gn] >= 0i64 {
+                    fail .ValidationFailed { reason: "cycle, repeated, or overly deep glTF node ${gn}" }
+                }
+                let out_idx = scene.nodes.len()
+                node_map[gn] = out_idx.to_i64()
+                let rn = raw_nodes[gn]
+                let sn = SceneNode.new(json_str(rn, "name", ""), if par >= 0i64 { .Some(par.to_u32()) } else { .None })
+                if rn.get_view("matrix") is .Some(mv) {
+                    if mv is .List { items: mi } {
+                        if mi.len() != 16u64 { fail .InvalidFormat { reason: "node matrix must have 16 elements" } }
+                        let arr: [f32; 16] = [0.0f32; 16]
+                        for k in 0u64..16u64 {
+                            let fv = (mi[k].as_f64() ?? 0.0).to_f32()
+                            if !std.f32.is_finite(fv) { fail .ValidationFailed { reason: "non-finite node matrix" } }
+                            arr[k] = fv
+                        }
+                        sn.matrix = .Some(arr)
+                    }
+                } else {
+                    let tr = json_vec3(rn, "translation", [0.0f32, 0.0f32, 0.0f32])
+                    let rot_raw = json_vec4(rn, "rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                    let q = pe_math.Quat.from_array(rot_raw)
+                    if !std.f32.is_finite(q.x) || !std.f32.is_finite(q.y) || !std.f32.is_finite(q.z) || !std.f32.is_finite(q.w)
+                        || q.length() <= 0.0001f32
+                    {
+                        fail .ValidationFailed { reason: "invalid node quaternion on node ${gn}" }
+                    }
+                    let sc = json_vec3(rn, "scale", [1.0f32, 1.0f32, 1.0f32])
+                    sn.local = LocalTransform { translation: tr, rotation: q.normalize().to_array(), scale: sc }
+                }
+                if json_u64_opt(rn, "mesh") is .Some(mi) { sn.mesh = .Some(mi.to_u32()) }
+                if json_u64_opt(rn, "skin") is .Some(si) { sn.skin = .Some(si.to_u32()) }
+                if json_u64_opt(rn, "camera") is .Some(ci) { sn.camera = .Some(ci.to_u32()) }
+                if rn.get_view("extensions") is .Some(ext) {
+                    if ext.get_view("KHR_lights_punctual") is .Some(lp) {
+                        if json_u64_opt(lp, "light") is .Some(li) { sn.light = .Some(li.to_u32()) }
+                    }
+                }
+                if rn.get_view("weights") is .Some(wv) {
+                    if wv is .List { items: wi } {
+                        for k in 0u64..wi.len() {
+                            sn.morph_weights.push((wi[k].as_f64() ?? 0.0).to_f32())
+                        }
+                    }
+                }
+                scene.nodes.push(move sn)
+
+                if rn.get_view("children") is .Some(chv) {
+                    if chv is .List { items: citems } {
+                        let ci = citems.len()
+                        while ci > 0u64 {
+                            ci -= 1u64
+                            if citems[ci].as_u64() is .Some(cidx) {
+                                stack_node.push(cidx)
+                                stack_parent.push(out_idx.to_i64())
+                                stack_depth.push(dep + 1u64)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Parse skins
+    if doc.get_view("skins") is .Some(skv) {
+        if skv is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let sname = json_str(it, "name", "skin-${i}")
+                let joints = Vec.new<u32>()
+                if it.get_view("joints") is .Some(jv) {
+                    if jv is .List { items: jitems } {
+                        for ji in 0u64..jitems.len() {
+                            let gj = jitems[ji].as_u64() ?? raw_node_count
+                            if gj >= raw_node_count || node_map[gj] < 0i64 {
+                                fail .ValidationFailed { reason: "skin ${i} joint ${gj} outside selected scene" }
+                            }
+                            joints.push(node_map[gj].to_u32())
+                        }
+                    }
+                }
+                if joints.is_empty() { fail .ValidationFailed { reason: "skin ${i} has no joints" } }
+                let ibms = Vec.with_capacity<[f32; 16]>(joints.len())
+                match json_u64_opt(it, "inverseBindMatrices") {
+                    .Some(ai) => {
+                        if ai >= accessors.len() { fail .ValidationFailed { reason: "missing inverseBindMatrices accessor" } }
+                        let acc = accessors[ai]
+                        if acc.num_components != 16u64 || acc.count != joints.len() {
+                            fail .ValidationFailed { reason: "invalid inverseBindMatrices layout" }
+                        }
+                        let raw = read_accessor_f32(acc, views.view_of(), buffers.view_of())?
+                        for ji in 0u64..joints.len() {
+                            let m: [f32; 16] = [0.0f32; 16]
+                            for k in 0u64..16u64 { m[k] = raw[ji * 16u64 + k] }
+                            ibms.push(m)
+                        }
+                    }
+                    .None => {
+                        let id_m = pe_math.Mat4.identity().to_cols_array()
+                        for _ in 0u64..joints.len() { ibms.push(id_m) }
+                    }
+                }
+                scene.skins.push(SkinData { name: sname, joints: move joints, inverse_bind_matrices: move ibms })
+            }
+        }
+    }
+
+    // 10. Parse meshes & primitives for every scene node that references a mesh
+    if doc.get_view("meshes") is .Some(msv) {
+        if msv is .List { items: raw_meshes } {
+            for ni in 0u64..scene.nodes.len() {
+                let .Some(mesh_idx_u32) = scene.nodes[ni].mesh else { continue }
+                let mesh_idx = mesh_idx_u32.to_u64()
+                if mesh_idx >= raw_meshes.len() {
+                    fail .ValidationFailed { reason: "node ${ni} references missing mesh ${mesh_idx}" }
+                }
+                let rm = raw_meshes[mesh_idx]
+                let mesh_name = json_str(rm, "name", "mesh-${mesh_idx}")
+                let skin_idx = scene.nodes[ni].skin
+
+                // Collect morph target names & default weights
+                let target_names = Vec.new<str>()
+                if rm.get_view("extras") is .Some(ex) {
+                    if ex.get_view("targetNames") is .Some(tn) {
+                        if tn is .List { items: tni } {
+                            for ti in 0u64..tni.len() {
+                                target_names.push(tni[ti].as_str() ?? "target-${ti}")
+                            }
+                        }
+                    }
+                }
+                let mesh_weights = Vec.new<f32>()
+                if !scene.nodes[ni].morph_weights.is_empty() {
+                    for wi in 0u64..scene.nodes[ni].morph_weights.len() {
+                        mesh_weights.push(scene.nodes[ni].morph_weights[wi])
+                    }
+                } else if rm.get_view("weights") is .Some(mwv) {
+                    if mwv is .List { items: mwi } {
+                        for wi in 0u64..mwi.len() {
+                            mesh_weights.push((mwi[wi].as_f64() ?? 0.0).to_f32())
+                        }
+                    }
+                }
+
+                let .Some(prims_val) = rm.get_view("primitives") else { continue }
+                let .List { items: prims } = prims_val else { continue }
+                for pi in 0u64..prims.len() {
+                    std.fuel.charge(1u64)
+                    let prim = prims[pi]
+                    let mode = (json_u64_opt(prim, "mode") ?? 4u64).to_u32()
+                    if mode != 4u32 && mode != 5u32 && mode != 6u32 {
+                        scene.add_warning("Line and point primitives omitted")
+                        continue
+                    }
+
+                    let im = ImportMesh.new("${mesh_name}#${pi}")
+                    im.node_index = .Some(ni.to_u32())
+                    im.skin_index = skin_idx
+                    if json_u64_opt(prim, "material") is .Some(mati) {
+                        if mati < scene.materials.len() {
+                            im.material_index = .Some(mati.to_u32())
+                            im.material_name = .Some(scene.materials[mati].name.clone())
+                        }
+                    }
+
+                    // Check for KHR_draco_mesh_compression hook
+                    let draco_used: bool = false
+                    if prim.get_view("extensions") is .Some(pext) {
+                        if pext.get_view("KHR_draco_mesh_compression") is .Some(dext) {
+                            let bvi = json_u64_opt(dext, "bufferView") ?? MAX_IMPORT_BUFFER_VIEWS
+                            if bvi >= views.len() { fail .ValidationFailed { reason: "Draco bufferView out of range" } }
+                            let bv = views[bvi]
+                            let dbytes = buffers[bv.buffer].view_of()[bv.byte_offset..bv.byte_offset + bv.byte_length]
+                            let pos_id: u32 = 0u32
+                            let norm_id: Option<u32> = .None
+                            let uv_id: Option<u32> = .None
+                            if dext.get_view("attributes") is .Some(da) {
+                                if json_u64_opt(da, "POSITION") is .Some(pid) { pos_id = pid.to_u32() }
+                                if json_u64_opt(da, "NORMAL") is .Some(nid) { norm_id = .Some(nid.to_u32()) }
+                                if json_u64_opt(da, "TEXCOORD_0") is .Some(uid) { uv_id = .Some(uid.to_u32()) }
+                            }
+                            let dec = ImporterCodecSeam.decode_draco(seam, dbytes, pos_id, norm_id, uv_id)?
+                            im.positions = move dec.positions
+                            im.normals = move dec.normals
+                            im.uv0 = move dec.uv0
+                            im.indices = move dec.indices
+                            draco_used = true
+                        }
+                    }
+
+                    if !draco_used {
+                        let .Some(attrs) = prim.get_view("attributes") else {
+                            fail .ValidationFailed { reason: "primitive missing attributes" }
+                        }
+                        let .Some(pos_ai) = json_u64_opt(attrs, "POSITION") else {
+                            fail .ValidationFailed { reason: "primitive missing POSITION attribute" }
+                        }
+                        let pos_acc = accessors[pos_ai]
+                        if pos_acc.num_components != 3u64 {
+                            fail .ValidationFailed { reason: "POSITION must be VEC3" }
+                        }
+                        let vcount = pos_acc.count
+                        let pos_raw = read_accessor_f32(pos_acc, views.view_of(), buffers.view_of())?
+                        im.positions = Vec.with_capacity<[f32; 3]>(vcount)
+                        for vi in 0u64..vcount {
+                            let px = pos_raw[vi * 3u64]
+                            let py = pos_raw[vi * 3u64 + 1u64]
+                            let pz = pos_raw[vi * 3u64 + 2u64]
+                            if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz) {
+                                fail .ValidationFailed { reason: "non-finite vertex position" }
+                            }
+                            im.positions.push([px, py, pz])
+                        }
+
+                        // Indices (triangles, triangle strip, triangle fan)
+                        let raw_idx = match json_u64_opt(prim, "indices") {
+                            .Some(iai) => {
+                                let iacc = accessors[iai]
+                                if iacc.num_components != 1u64 {
+                                    fail .ValidationFailed { reason: "indices accessor must be SCALAR" }
+                                }
+                                read_accessor_u32(iacc, views.view_of(), buffers.view_of())?
+                            }
+                            .None => {
+                                let seq = Vec.with_capacity<u32>(vcount)
+                                for vi in 0u64..vcount { seq.push(vi.to_u32()) }
+                                move seq
+                            }
+                        }
+                        if mode == 4u32 {
+                            im.indices = move raw_idx
+                        } else if mode == 5u32 {
+                            // TRIANGLE_STRIP
+                            if raw_idx.len() >= 3u64 {
+                                for ti in 0u64..(raw_idx.len() - 2u64) {
+                                    if (ti & 1u64) == 0u64 {
+                                        im.indices.push(raw_idx[ti]); im.indices.push(raw_idx[ti + 1u64]); im.indices.push(raw_idx[ti + 2u64])
+                                    } else {
+                                        im.indices.push(raw_idx[ti + 1u64]); im.indices.push(raw_idx[ti]); im.indices.push(raw_idx[ti + 2u64])
+                                    }
+                                }
+                            }
+                        } else {
+                            // TRIANGLE_FAN
+                            if raw_idx.len() >= 3u64 {
+                                for ti in 1u64..(raw_idx.len() - 1u64) {
+                                    im.indices.push(raw_idx[0u64]); im.indices.push(raw_idx[ti]); im.indices.push(raw_idx[ti + 1u64])
+                                }
+                            }
+                        }
+                        if im.indices.len() % 3u64 != 0u64 {
+                            fail .ValidationFailed { reason: "primitive triangle index count not divisible by 3" }
+                        }
+                        for ii in 0u64..im.indices.len() {
+                            if im.indices[ii].to_u64() >= vcount {
+                                fail .ValidationFailed { reason: "primitive index out of bounds" }
+                            }
+                        }
+
+                        // Normals (authored or area-weighted generated)
+                        let has_authored_normals = json_u64_opt(attrs, "NORMAL") is .Some(_)
+                        if json_u64_opt(attrs, "NORMAL") is .Some(nai) {
+                            let nacc = accessors[nai]
+                            if nacc.num_components != 3u64 || nacc.count != vcount {
+                                fail .ValidationFailed { reason: "NORMAL layout or count mismatch" }
+                            }
+                            let nraw = read_accessor_f32(nacc, views.view_of(), buffers.view_of())?
+                            im.normals = Vec.with_capacity<[f32; 3]>(vcount)
+                            for vi in 0u64..vcount {
+                                im.normals.push([nraw[vi * 3u64], nraw[vi * 3u64 + 1u64], nraw[vi * 3u64 + 2u64]])
+                            }
+                        } else {
+                            im.normals = compute_vertex_normals(im.positions.view_of(), im.indices.view_of())
+                        }
+
+                        // Tangents
+                        if json_u64_opt(attrs, "TANGENT") is .Some(tai) {
+                            let tacc = accessors[tai]
+                            if tacc.num_components == 4u64 && tacc.count == vcount {
+                                let traw = read_accessor_f32(tacc, views.view_of(), buffers.view_of())?
+                                im.tangents = Vec.with_capacity<[f32; 4]>(vcount)
+                                for vi in 0u64..vcount {
+                                    im.tangents.push([traw[vi * 4u64], traw[vi * 4u64 + 1u64], traw[vi * 4u64 + 2u64], traw[vi * 4u64 + 3u64]])
+                                }
+                            }
+                        }
+
+                        // UV0 + KHR_texture_transform
+                        let uv_xform: Option<UvTransform> = match im.material_index {
+                            .Some(mi) => match scene.materials[mi.to_u64()].base_color_tex {
+                                .Some(tr) => tr.transform
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        if json_u64_opt(attrs, "TEXCOORD_0") is .Some(uai) {
+                            let uacc = accessors[uai]
+                            if uacc.num_components != 2u64 || uacc.count != vcount {
+                                fail .ValidationFailed { reason: "TEXCOORD_0 layout or count mismatch" }
+                            }
+                            let uraw = read_accessor_f32(uacc, views.view_of(), buffers.view_of())?
+                            im.uv0 = Vec.with_capacity<[f32; 2]>(vcount)
+                            for vi in 0u64..vcount {
+                                let uv = pe_math.Vec2.new(uraw[vi * 2u64], uraw[vi * 2u64 + 1u64])
+                                let final_uv = match uv_xform {
+                                    .Some(xf) => xf.apply(uv)
+                                    .None => uv
+                                }
+                                im.uv0.push(final_uv.to_array())
+                            }
+                        } else {
+                            im.uv0 = Vec.filled<[f32; 2]>(vcount, [0.0f32, 0.0f32])
+                        }
+
+                        // UV1
+                        if json_u64_opt(attrs, "TEXCOORD_1") is .Some(u1ai) {
+                            let u1acc = accessors[u1ai]
+                            if u1acc.num_components == 2u64 && u1acc.count == vcount {
+                                let u1raw = read_accessor_f32(u1acc, views.view_of(), buffers.view_of())?
+                                im.uv1 = Vec.with_capacity<[f32; 2]>(vcount)
+                                for vi in 0u64..vcount {
+                                    im.uv1.push([u1raw[vi * 2u64], u1raw[vi * 2u64 + 1u64]])
+                                }
+                            }
+                        }
+
+                        // COLOR_0 (gamma-2 RGB + alpha packing matching `gltf_scene.rs`)
+                        if json_u64_opt(attrs, "COLOR_0") is .Some(cai) {
+                            let cacc = accessors[cai]
+                            if (cacc.num_components == 3u64 || cacc.num_components == 4u64) && cacc.count == vcount {
+                                let craw = read_accessor_f32(cacc, views.view_of(), buffers.view_of())?
+                                let stride = cacc.num_components
+                                im.colors = Vec.with_capacity<[u8; 4]>(vcount)
+                                for vi in 0u64..vcount {
+                                    let r = pe_math.f32_clamp(craw[vi * stride], 0.0f32, 1.0f32)
+                                    let g = pe_math.f32_clamp(craw[vi * stride + 1u64], 0.0f32, 1.0f32)
+                                    let b = pe_math.f32_clamp(craw[vi * stride + 2u64], 0.0f32, 1.0f32)
+                                    let a = if stride == 4u64 { pe_math.f32_clamp(craw[vi * stride + 3u64], 0.0f32, 1.0f32) } else { 1.0f32 }
+                                    im.colors.push([
+                                        std.f32.round(std.f32.sqrt(r) * 255.0f32).to_u8(),
+                                        std.f32.round(std.f32.sqrt(g) * 255.0f32).to_u8(),
+                                        std.f32.round(std.f32.sqrt(b) * 255.0f32).to_u8(),
+                                        std.f32.round(a * 255.0f32).to_u8(),
+                                    ])
+                                }
+                            }
+                        }
+
+                        // Custom _WIND_WEIGHT spare byte
+                        if json_u64_opt(attrs, "_WIND_WEIGHT") is .Some(wai) {
+                            let wacc = accessors[wai]
+                            if wacc.num_components == 1u64 && wacc.count == vcount {
+                                let wraw = read_accessor_f32(wacc, views.view_of(), buffers.view_of())?
+                                im.spare_byte = Vec.with_capacity<i8>(vcount)
+                                for vi in 0u64..vcount {
+                                    let w = pe_math.f32_clamp(wraw[vi], 0.0f32, 1.0f32)
+                                    im.spare_byte.push(std.f32.round(w * 127.0f32).to_i8())
+                                }
+                            }
+                        }
+
+                        // Skinning: JOINTS_0..3 & WEIGHTS_0..3
+                        if skin_idx is .Some(si) {
+                            if si.to_u64() >= scene.skins.len() {
+                                fail .ValidationFailed { reason: "node references out-of-range skin ${si}" }
+                            }
+                            let jcount = scene.skins[si.to_u64()].joints.len()
+                            let j_sets = Vec.new<Vec<u32>>()
+                            let w_sets = Vec.new<Vec<f32>>()
+                            let j_keys: [str; 4] = ["JOINTS_0", "JOINTS_1", "JOINTS_2", "JOINTS_3"]
+                            let w_keys: [str; 4] = ["WEIGHTS_0", "WEIGHTS_1", "WEIGHTS_2", "WEIGHTS_3"]
+                            for layer in 0u64..4u64 {
+                                let jo = json_u64_opt(attrs, j_keys[layer])
+                                let wo = json_u64_opt(attrs, w_keys[layer])
+                                if jo is .Some(jai) && wo is .Some(wai) {
+                                    let jacc = accessors[jai]
+                                    let wacc = accessors[wai]
+                                    if jacc.num_components != 4u64 || wacc.num_components != 4u64 || jacc.count != vcount || wacc.count != vcount {
+                                        fail .ValidationFailed { reason: "invalid JOINTS/WEIGHTS layout" }
+                                    }
+                                    j_sets.push(read_accessor_u32(jacc, views.view_of(), buffers.view_of())?)
+                                    w_sets.push(read_accessor_f32(wacc, views.view_of(), buffers.view_of())?)
+                                } else if jo is .None && wo is .None {
+                                    break
+                                } else {
+                                    fail .ValidationFailed { reason: "unpaired JOINTS/WEIGHTS attributes" }
+                                }
+                            }
+                            if j_sets.is_empty() {
+                                fail .ValidationFailed { reason: "skinned mesh missing JOINTS_0/WEIGHTS_0" }
+                            }
+                            im.joints = Vec.with_capacity<[u16; 4]>(vcount)
+                            im.weights = Vec.with_capacity<[u8; 4]>(vcount)
+                            let tmp_j = Vec.with_capacity<u16>(j_sets.len() * 4u64)
+                            let tmp_w = Vec.with_capacity<f32>(w_sets.len() * 4u64)
+                            for vi in 0u64..vcount {
+                                tmp_j.clear()
+                                tmp_w.clear()
+                                for li in 0u64..j_sets.len() {
+                                    for k in 0u64..4u64 {
+                                        tmp_j.push(j_sets[li][vi * 4u64 + k].to_u16())
+                                        tmp_w.push(w_sets[li][vi * 4u64 + k])
+                                    }
+                                }
+                                let (pj, pw) = pack_skin_weights(tmp_j.view_of(), tmp_w.view_of(), jcount)?
+                                im.joints.push(pj)
+                                im.weights.push(pw)
+                            }
+                        }
+
+                        // Morph targets
+                        if prim.get_view("targets") is .Some(tgv) {
+                            if tgv is .List { items: tlist } {
+                                if tlist.len() > limits.max_morph_targets {
+                                    fail .LimitExceeded { reason: "primitive exceeds max morph targets" }
+                                }
+                                for ti in 0u64..tlist.len() {
+                                    let t_obj = tlist[ti]
+                                    let deltas = Vec.filled<MorphDeltaRaw>(vcount, MorphDeltaRaw.zero())
+                                    if json_u64_opt(t_obj, "POSITION") is .Some(pai) {
+                                        let pacc = accessors[pai]
+                                        if pacc.num_components != 3u64 || pacc.count != vcount {
+                                            fail .ValidationFailed { reason: "morph target POSITION layout mismatch" }
+                                        }
+                                        let praw = read_accessor_f32(pacc, views.view_of(), buffers.view_of())?
+                                        for vi in 0u64..vcount {
+                                            deltas[vi].position = [praw[vi * 3u64], praw[vi * 3u64 + 1u64], praw[vi * 3u64 + 2u64]]
+                                        }
+                                    }
+                                    if json_u64_opt(t_obj, "NORMAL") is .Some(nai) {
+                                        let nacc = accessors[nai]
+                                        if nacc.num_components != 3u64 || nacc.count != vcount {
+                                            fail .ValidationFailed { reason: "morph target NORMAL layout mismatch" }
+                                        }
+                                        let nraw = read_accessor_f32(nacc, views.view_of(), buffers.view_of())?
+                                        for vi in 0u64..vcount {
+                                            deltas[vi].normal = [nraw[vi * 3u64], nraw[vi * 3u64 + 1u64], nraw[vi * 3u64 + 2u64]]
+                                        }
+                                    } else if !has_authored_normals {
+                                        generate_morph_normals(im.positions.view_of(), im.normals.view_of(), im.indices.view_of(), mut deltas)
+                                    }
+                                    if json_u64_opt(t_obj, "TANGENT") is .Some(_) {
+                                        scene.add_warning("Morph tangents are derived from deformed geometry and UVs.")
+                                    }
+                                    let tname = if ti < target_names.len() && !target_names[ti].is_empty() {
+                                        target_names[ti].clone()
+                                    } else {
+                                        "target-${ti}"
+                                    }
+                                    let rw = if ti < mesh_weights.len() { mesh_weights[ti] } else { 0.0f32 }
+                                    im.morph_targets.push(MorphTargetData { name: tname, rest_weight: rw, deltas: move deltas })
+                                }
+                            }
+                        }
+                    }
+
+                    im.recompute_bounds()
+                    scene.meshes.push(move im)
+                }
+            }
+        }
+    }
+
+    // 11. Parse skeletal & morph animations
+    if doc.get_view("animations") is .Some(anv) {
+        if anv is .List { items: anims } {
+            if anims.len() > limits.max_clips { fail .LimitExceeded { reason: "too many animation clips" } }
+            for ai in 0u64..anims.len() {
+                let anim = anims[ai]
+                let cname = json_str(anim, "name", "clip-${ai}")
+                let clip = AnimationClip {
+                    name: cname
+                    duration: 0.0f32
+                    channels: Vec.new<AnimChannel>()
+                    keys: Vec.new<AnimKey>()
+                }
+                let .Some(samps_val) = anim.get_view("samplers") else { continue }
+                let .List { items: samplers } = samps_val else { continue }
+                let .Some(chans_val) = anim.get_view("channels") else { continue }
+                let .List { items: channels } = chans_val else { continue }
+
+                for ci in 0u64..channels.len() {
+                    let ch = channels[ci]
+                    let .Some(target) = ch.get_view("target") else { continue }
+                    let .Some(gn) = json_u64_opt(target, "node") else { continue }
+                    if gn >= raw_node_count || node_map[gn] < 0i64 { continue }
+                    let node_out = node_map[gn].to_u32()
+                    let prop = json_str(target, "path", "")
+                    let .Some(si) = json_u64_opt(ch, "sampler") else { continue }
+                    if si >= samplers.len() { fail .ValidationFailed { reason: "animation sampler index out of range" } }
+                    let samp = samplers[si]
+                    let .Some(in_ai) = json_u64_opt(samp, "input") else { fail .ValidationFailed { reason: "sampler missing input" } }
+                    let .Some(out_ai) = json_u64_opt(samp, "output") else { fail .ValidationFailed { reason: "sampler missing output" } }
+                    if in_ai >= accessors.len() || out_ai >= accessors.len() {
+                        fail .ValidationFailed { reason: "sampler accessor index out of bounds" }
+                    }
+                    let interp = json_str(samp, "interpolation", "LINEAR")
+                    let curve = if interp == "STEP" { AnimCurve.Step }
+                        else if interp == "CUBICSPLINE" { AnimCurve.CubicSpline }
+                        else { AnimCurve.Linear }
+                    let stride: u64 = if curve == .CubicSpline { 3u64 } else { 1u64 }
+
+                    let in_acc = accessors[in_ai]
+                    let out_acc = accessors[out_ai]
+                    let times = read_accessor_f32(in_acc, views.view_of(), buffers.view_of())?
+                    let vals = read_accessor_f32(out_acc, views.view_of(), buffers.view_of())?
+
+                    if prop == "weights" {
+                        let expected_base = in_acc.count * stride
+                        if expected_base == 0u64 || out_acc.count % expected_base != 0u64 {
+                            fail .ValidationFailed { reason: "invalid morph weight sampler output count" }
+                        }
+                        let width = out_acc.count / expected_base
+                        let first_t: u64 = 0u64
+                        while first_t < width {
+                            let lanes = if width - first_t < 4u64 { width - first_t } else { 4u64 }
+                            let first_key = clip.keys.len().to_u32()
+                            clip.channels.push(AnimChannel {
+                                node: node_out
+                                path: .Weights { first_target: first_t.to_u16() }
+                                curve
+                                first_key
+                                key_count: in_acc.count.to_u32()
+                            })
+                            for row_i in 0u64..expected_base {
+                                let t = times[row_i / stride]
+                                let v4: [f32; 4] = [0.0f32; 4]
+                                for lane in 0u64..lanes {
+                                    v4[lane] = vals[row_i * width + first_t + lane]
+                                }
+                                clip.keys.push(AnimKey { time: t, value: v4 })
+                                if t > clip.duration { clip.duration = t }
+                            }
+                            first_t += 4u64
+                        }
+                    } else {
+                        let path = if prop == "translation" { AnimPath.Translation }
+                            else if prop == "rotation" { AnimPath.Rotation }
+                            else if prop == "scale" { AnimPath.Scale }
+                            else { continue }
+                        let expected_ncomp: u64 = if path == .Rotation { 4u64 } else { 3u64 }
+                        if out_acc.num_components != expected_ncomp || out_acc.count != in_acc.count * stride {
+                            fail .ValidationFailed { reason: "animation sampler output mismatch for ${prop}" }
+                        }
+                        let first_key = clip.keys.len().to_u32()
+                        clip.channels.push(AnimChannel {
+                            node: node_out
+                            path
+                            curve
+                            first_key
+                            key_count: in_acc.count.to_u32()
+                        })
+                        for row_i in 0u64..(in_acc.count * stride) {
+                            let t = times[row_i / stride]
+                            let v4: [f32; 4] = if path == .Rotation {
+                                let raw_q = [
+                                    vals[row_i * 4u64],
+                                    vals[row_i * 4u64 + 1u64],
+                                    vals[row_i * 4u64 + 2u64],
+                                    vals[row_i * 4u64 + 3u64],
+                                ]
+                                if row_i % stride == stride / 2u64 {
+                                    let q = pe_math.Quat.from_array(raw_q)
+                                    if q.length_squared() <= 1.0e-12f32 || !std.f32.is_finite(q.x) {
+                                        fail .ValidationFailed { reason: "invalid rotation key in clip ${clip.name}" }
+                                    }
+                                    q.normalize().to_array()
+                                } else {
+                                    raw_q
+                                }
+                            } else {
+                                [vals[row_i * 3u64], vals[row_i * 3u64 + 1u64], vals[row_i * 3u64 + 2u64], 0.0f32]
+                            }
+                            clip.keys.push(AnimKey { time: t, value: v4 })
+                            if t > clip.duration { clip.duration = t }
+                        }
+                    }
+                }
+                if !clip.channels.is_empty() {
+                    scene.animations.push(move clip)
+                }
+            }
+        }
+    }
+
+    let _ = normalize_scene_bounds(mut scene, NormalizeSettings.default())?
+    scene
+}
+
+// ============================================================================
+// Embedded GLB Surface Selection (`plugins/importers/src/embedded.rs`)
+// ============================================================================
+
+pub struct EmbeddedSurfaceImages {
+    pub material_index: u32
+    pub material_name: str
+    pub color_bytes: Vec<u8>
+    pub normal_bytes: Option<Vec<u8>>
+    pub orm_bytes: Option<Vec<u8>>
+}
+
+/// Extracts the embedded base color (required), normal, and metallic-roughness raw image bytes
+/// for material slot `material_index` from a self-contained GLB (matching `embedded.rs::select`).
+pub fn select_embedded_surface(glb_bytes: [u8], material_index: u32) -> EmbeddedSurfaceImages fails { ImportError } {
+    if glb_bytes.len() < 12u64 || !bytes_starts_with_str(glb_bytes, "glTF") {
+        fail .InvalidFormat { reason: "settings.material requires a self-contained binary GLB" }
+    }
+    let scene = parse_gltf_scene("embedded.glb", glb_bytes, .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+    if material_index.to_u64() >= scene.materials.len() {
+        fail .ValidationFailed { reason: "GLB material ${material_index} out of range (${scene.materials.len()} materials)" }
+    }
+    let mat = scene.materials[material_index.to_u64()]
+    let .Some(ct) = mat.base_color_tex else {
+        fail .ValidationFailed { reason: "GLB material ${material_index} has no embedded base color texture" }
+    }
+    let ci = ct.image_index.to_u64()
+    if ci >= scene.images.len() || scene.images[ci].encoded_bytes.is_empty() {
+        fail .ValidationFailed { reason: "GLB base color image missing" }
+    }
+    let color_bytes = Vec.with_capacity<u8>(scene.images[ci].encoded_bytes.len())
+    push_bytes(mut color_bytes, scene.images[ci].encoded_bytes.view_of())
+
+    let normal_bytes: Option<Vec<u8>> = match mat.normal_tex {
+        .Some(nt) => {
+            let ni = nt.image_index.to_u64()
+            if ni < scene.images.len() && !scene.images[ni].encoded_bytes.is_empty() {
+                let nb = Vec.with_capacity<u8>(scene.images[ni].encoded_bytes.len())
+                push_bytes(mut nb, scene.images[ni].encoded_bytes.view_of())
+                .Some(move nb)
+            } else { .None }
+        }
+        .None => .None
+    }
+    let orm_bytes: Option<Vec<u8>> = match mat.metallic_roughness_tex {
+        .Some(ot) => {
+            let oi = ot.image_index.to_u64()
+            if oi < scene.images.len() && !scene.images[oi].encoded_bytes.is_empty() {
+                let ob = Vec.with_capacity<u8>(scene.images[oi].encoded_bytes.len())
+                push_bytes(mut ob, scene.images[oi].encoded_bytes.view_of())
+                .Some(move ob)
+            } else { .None }
+        }
+        .None => .None
+    }
+
+    EmbeddedSurfaceImages {
+        material_index
+        material_name: mat.name.clone()
+        color_bytes: move color_bytes
+        normal_bytes
+        orm_bytes
+    }
+}

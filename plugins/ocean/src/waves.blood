@@ -1,0 +1,459 @@
+/// Deep-water spectral JONSWAP wave synthesis in SI units.
+/// 1:1 bit-exact port of `plugins/ocean/src/waves.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, `--fp-strict`).
+namespace pe_ocean
+
+pub const SEA_HEADER_WORDS: u64 = 8u64
+pub const SEA_MIN_WORDS: u64 = 48u64
+pub const MODE_PACKET_WORDS: u64 = 823u64
+
+priv const WAVE_G: f32 = 9.81f32
+priv const WAVE_TAU: f32 = 6.28318530717958647692528676655900577f32
+priv const WAVE_TAU_F64: f64 = 6.28318530717958647692528676655900577
+priv const WAVE_FRAC_PI_2: f32 = 1.57079632679489661923132169163975144f32
+priv const WAVE_DK: f32 = 6.28318530717958647692528676655900577f32 / 192.0f32
+
+@derive(Copy, Eq, Show)
+pub struct WaveSample {
+    pub height: f32
+    pub normal: [f32; 3]
+    pub velocity: [f32; 3]
+}
+
+@deterministic
+pub fn empty_sea() -> Vec<[f32; 4]> {
+    let s = Vec.filled<[f32; 4]>(SEA_MIN_WORDS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let h = SEA_HEADER_WORDS.to_f32()
+    s[6u64] = [h, h, h, h]
+    s
+}
+
+@deterministic
+@inline
+pub fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(x) }
+}
+
+@deterministic
+@inline
+pub fn exp_f32(x: f32) -> f32 {
+    if x < -70.0f32 { 0.0f32 } else { std.f32.exp(x) }
+}
+
+@deterministic
+@inline
+pub fn bearing(x: f32, z: f32) -> [f32; 3] {
+    let len = sqrt_f32(x * x + z * z)
+    if len <= 1.0e-6f32 {
+        [-1.0f32, 0.0f32, 0.0f32]
+    } else {
+        [x / len, z / len, len]
+    }
+}
+
+@deterministic
+@inline
+pub fn swell_row(row: [f32; 4]) -> [f32; 4] {
+    let b = bearing(row[0u64], row[1u64])
+    let amp = if b[2u64] > 0.0f32 { pe_math.f32_clamp(row[2u64], 0.0f32, 24.0f32) } else { 0.0f32 }
+    let wl = pe_math.f32_clamp(row[3u64], 4.0f32, 192.0f32)
+    [b[0u64], b[1u64], amp, wl]
+}
+
+@deterministic
+priv fn const_root(x: f32) -> f32 {
+    if x <= 0.0f32 { return 0.0f32 }
+    let s = std.f32.from_bits((std.f32.to_bits(x) >> 1u32) + 0x1fc00000u32)
+    let n: u32 = 0u32
+    while n < 4u32 {
+        s = 0.5f32 * (s + x / s)
+        n += 1u32
+    }
+    s
+}
+
+@deterministic
+@inline
+priv fn nearest_i32(x: f32) -> i32 {
+    let adj = if x < 0.0f32 { x - 0.5f32 } else { x + 0.5f32 }
+    adj.to_i32()
+}
+
+@deterministic
+priv fn const_cis(turns: f32) -> [f32; 2] {
+    let q = nearest_i32(turns * 4.0f32)
+    let x = (turns * 4.0f32 - q.to_f32()) * WAVE_FRAC_PI_2
+    let u = x * x
+    let c = 1.0f32 + u * (-0.5f32 + u * (1.0f32 / 24.0f32 + u * (-1.0f32 / 720.0f32 + u / 40320.0f32)))
+    let s = x * (1.0f32 + u * (-1.0f32 / 6.0f32 + u * (1.0f32 / 120.0f32 - u / 5040.0f32)))
+    let m = q & 3i32
+    if m == 0i32 { [c, s] }
+    else if m == 1i32 { [-s, c] }
+    else if m == 2i32 { [-c, -s] }
+    else { [s, -c] }
+}
+
+@deterministic
+priv fn build_roots() -> [[f32; 2]; 128] {
+    let out: [[f32; 2]; 128] = [[0.0f32, 0.0f32]; 128]
+    for i in 0u64..128u64 {
+        out[i] = const_cis(i.to_f32() / 128.0f32)
+    }
+    out
+}
+
+@deterministic
+@overflow(wrap)
+priv fn cell_pos(p: f32, period: f32) -> (i32, f32) {
+    let q = p / period * 128.0f32
+    let index = q.to_i32()
+    let f = pe_math.f32_clamp(q - index.to_f32(), -1.0f32, 1.0f32)
+    if f < 0.0f32 {
+        ((index - 1i32) & 127i32, f + 1.0f32)
+    } else {
+        (index & 127i32, f)
+    }
+}
+
+@deterministic
+@overflow(wrap)
+priv fn wave_phase(seed: u32, stream: u32) -> f32 {
+    let h: u32 = seed ^ (stream * 0x9e3779b9u32)
+    h = (h ^ (h >> 16u32)) * 0x7feb352du32
+    h = (h ^ (h >> 15u32)) * 0x846ca68bu32
+    ((h ^ (h >> 16u32)) >> 8u32).to_f32() / 16777216.0f32
+}
+
+/// Radial quadrature on the integer Fourier lattice (22 rings on 192 m, 9 on 48 m).
+priv const WAVE_DIRECTIONS: [[i32; 2]; 31] = [
+    [1i32, 0i32], [1i32, 1i32], [2i32, 0i32], [1i32, 2i32], [2i32, 2i32], [3i32, 0i32],
+    [1i32, 3i32], [3i32, 2i32], [4i32, 0i32], [2i32, 4i32], [4i32, 3i32],
+    [1i32, 5i32], [5i32, 3i32], [4i32, 5i32], [7i32, 0i32], [3i32, 7i32], [7i32, 5i32],
+    [9i32, 2i32], [4i32, 10i32], [10i32, 7i32], [13i32, 1i32], [7i32, 13i32],
+    [3i32, 3i32], [4i32, 2i32], [1i32, 5i32], [4i32, 4i32], [6i32, 2i32], [3i32, 7i32],
+    [7i32, 5i32], [10i32, 0i32], [5i32, 10i32],
+]
+
+@deterministic
+@inline
+priv fn spacing(mid: bool) -> f32 {
+    if mid { WAVE_DK * 4.0f32 } else { WAVE_DK }
+}
+
+@deterministic
+priv fn build_edges() -> [f32; 32] {
+    let out: [f32; 32] = [0.0f32; 32]
+    out[0u64] = WAVE_DK * 0.65f32
+    let last = WAVE_DK
+    for i in 1u64..31u64 {
+        let d = WAVE_DIRECTIONS[i]
+        let mag = const_root((d[0u64] * d[0u64] + d[1u64] * d[1u64]).to_f32())
+        let k = mag * spacing(i >= 22u64)
+        out[i] = const_root(k * last)
+        last = k
+    }
+    out[31u64] = WAVE_TAU / 4.0f32
+    out
+}
+
+@deterministic
+priv fn jonswap_density(k: f32, kp: f32) -> f32 {
+    let ratio = kp / k
+    if ratio > 7.0f32 { return 0.0f32 }
+    let sigma = if k < kp { 0.07f32 } else { 0.09f32 }
+    let x = (sqrt_f32(k / kp) - 1.0f32) / sigma
+    exp_f32(-1.25f32 * ratio * ratio + 1.1939225f32 * exp_f32(-0.5f32 * x * x)) / (k * k * k)
+}
+
+@deterministic
+priv fn jonswap_integrated(lo: f32, hi: f32, kp: f32) -> f32 {
+    let c = (hi + lo) * 0.5f32
+    let h = (hi - lo) * 0.5f32
+    let d = h * 0.7745967f32
+    h / 9.0f32 * (5.0f32 * (jonswap_density(c - d, kp) + jonswap_density(c + d, kp)) + 8.0f32 * jonswap_density(c, kp))
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaveHarmonic {
+    pub bin: [i32; 2]
+    pub mid: u32
+    pub cycles: [f32; 2]
+    pub omega: f32
+    pub orbital: [f32; 2]
+    pub a: [f32; 2]
+}
+
+pub fn WaveHarmonic.zero() -> WaveHarmonic {
+    WaveHarmonic {
+        bin: [0i32, 0i32]
+        mid: 0u32
+        cycles: [0.0f32, 0.0f32]
+        omega: 0.0f32
+        orbital: [0.0f32, 0.0f32]
+        a: [0.0f32, 0.0f32]
+    }
+}
+
+@derive(Copy, Eq)
+pub struct WaveModes {
+    pub waves: [WaveHarmonic; 64]
+    pub roots: [[f32; 2]; 128]
+    pub count: u32
+    pub level: f32
+    pub current: [f32; 2]
+    pub forcing: [f32; 4]
+    pub time: f32
+    pub seed: u32
+    pub frame: [f32; 2]
+}
+
+@deterministic
+pub fn WaveModes.empty() -> WaveModes {
+    WaveModes {
+        waves: [WaveHarmonic.zero(); 64]
+        roots: build_roots()
+        count: 0u32
+        level: 0.0f32
+        current: [0.0f32, 0.0f32]
+        forcing: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        time: 0.0f32
+        seed: 0u32
+        frame: [0.0f32, 0.0f32]
+    }
+}
+
+@deterministic
+priv fn WaveModes.add(mut m: WaveModes, bin: [i32; 2], mid: bool, amplitude: f32, stream: u32) {
+    if amplitude == 0.0f32 || m.count >= 64u32 { return }
+    let len = sqrt_f32((bin[0u64] * bin[0u64] + bin[1u64] * bin[1u64]).to_f32())
+    if len <= 1.0e-6f32 { return }
+    let omega = sqrt_f32(WAVE_G * spacing(mid) * len)
+    let period: f32 = if mid { 48.0f32 } else { 192.0f32 }
+    let x = bin[0u64].to_f32()
+    let z = bin[1u64].to_f32()
+    // Keep waves stationary in world space when floating-origin `frame` shifts.
+    let moved: f64 = x.to_f64() * m.frame[0u64].to_f64() + z.to_f64() * m.frame[1u64].to_f64()
+    let elapsed: f64 = m.time.to_f64() * omega.to_f64() / WAVE_TAU_F64 + moved / period.to_f64()
+    let trunc: i64 = elapsed.to_i64()
+    let turns: f32 = wave_phase(m.seed, stream) - (elapsed - trunc.to_f64()).to_f32()
+    let orbital = omega / len
+    let angle = turns * WAVE_TAU
+    let cs_x = std.f32.cos(angle)
+    let cs_y = std.f32.sin(angle)
+    m.waves[m.count.to_u64()] = WaveHarmonic {
+        bin
+        mid: if mid { 1u32 } else { 0u32 }
+        cycles: [x / period, z / period]
+        omega
+        orbital: [x * orbital, z * orbital]
+        a: [cs_x * amplitude, cs_y * amplitude]
+    }
+    m.count += 1u32
+}
+
+@deterministic
+priv fn WaveModes.add_swell(mut m: WaveModes, sw: [f32; 4], stream: u32) {
+    let x = sw[0u64]
+    let z = sw[1u64]
+    let amplitude = sw[2u64]
+    let wavelength = sw[3u64]
+    let len = sqrt_f32(x * x + z * z)
+    if len < 1.0e-6f32 || wavelength <= 0.0f32 || amplitude == 0.0f32 { return }
+    let mid = wavelength < 12.8f32
+    let radius = if mid {
+        std.f32.min(48.0f32 / wavelength, 11.25f32)
+    } else {
+        std.f32.max(192.0f32 / wavelength, 1.0f32)
+    }
+    let bin = [nearest_i32(x / len * radius), nearest_i32(z / len * radius)]
+    m.add(bin, mid, amplitude, stream)
+}
+
+/// Prepares 62 directional JONSWAP wind modes + 2 independent swells from the `sea` header.
+/// `frame` is how far the origin has moved in XZ since the level opened.
+@deterministic
+pub fn waves_prepare(header: [[f32; 4]], frame: [f32; 2]) -> WaveModes {
+    let h0 = header[0u64]
+    let h1 = header[1u64]
+    let level = h0[0u64]
+    let time = h0[1u64]
+    let speed = h0[2u64]
+    let fetch = h0[3u64]
+    let wx = h1[0u64]
+    let wz = h1[1u64]
+    let cx = h1[2u64]
+    let cz = h1[3u64]
+    let m = WaveModes.empty()
+    m.level = level
+    m.current = [cx, cz]
+    m.forcing = [0.0f32, 0.0f32, wx, wz]
+    m.time = time
+    m.seed = header[4u64][0u64].to_u32()
+    m.frame = frame
+
+    if speed > 0.05f32 && fetch > 0.0f32 {
+        let edges = build_edges()
+        let u = std.f32.min(speed, 100.0f32)
+        let f = pe_math.f32_clamp(fetch, 1.0f32, 10000000.0f32)
+        let alpha = 0.076f32 * exp_f32(0.22f32 * std.f32.ln(u * u / (WAVE_G * f)))
+        let wp = 22.0f32 * exp_f32(std.f32.ln(WAVE_G * WAVE_G / (u * f)) / 3.0f32)
+        let kp = wp * wp / WAVE_G
+        m.forcing[0u64] = alpha
+        m.forcing[1u64] = kp
+        for i in 0u64..31u64 {
+            let d = WAVE_DIRECTIONS[i]
+            let x = d[0u64]
+            let z = d[1u64]
+            let radius = sqrt_f32((x * x + z * z).to_f32())
+            let a = sqrt_f32(alpha * jonswap_integrated(edges[i], edges[i + 1u64], kp)) / radius
+            // Orientation 0: [x, z], Orientation 1: [-z, x]
+            let dirs: [[i32; 2]; 2] = [[x, z], [-z, x]]
+            for j in 0u64..2u64 {
+                let dx = dirs[j][0u64]
+                let dz = dirs[j][1u64]
+                let alignment = wx * dx.to_f32() + wz * dz.to_f32()
+                let bin = if alignment < 0.0f32 { [-dx, -dz] } else { [dx, dz] }
+                let stream = (i * 2u64 + j + 1u64).to_u32()
+                m.add(bin, i >= 22u64, a * std.f32.abs(alignment), stream)
+            }
+        }
+    }
+    m.add_swell(header[2u64], 63u32)
+    m.add_swell(header[3u64], 64u32)
+    m
+}
+
+@deterministic
+@overflow(wrap)
+priv fn waves_eval(m: WaveModes, x: f32, z: f32, height_only: bool) -> WaveSample {
+    let h = m.level
+    let vx = m.current[0u64]
+    let vz = m.current[1u64]
+    let nx = 0.0f32
+    let nz = 0.0f32
+    let vy = 0.0f32
+
+    let (ix0, fx0) = cell_pos(x, 192.0f32)
+    let (iz0, fz0) = cell_pos(z, 192.0f32)
+    let (ix1, fx1) = cell_pos(x, 48.0f32)
+    let (iz1, fz1) = cell_pos(z, 48.0f32)
+
+    let count = m.count.to_u64()
+    for i in 0u64..count {
+        let w = m.waves[i]
+        let ix = if w.mid == 0u32 { ix0 } else { ix1 }
+        let fx = if w.mid == 0u32 { fx0 } else { fx1 }
+        let iz = if w.mid == 0u32 { iz0 } else { iz1 }
+        let fz = if w.mid == 0u32 { fz0 } else { fz1 }
+        let kx = w.bin[0u64]
+        let kz = w.bin[1u64]
+        let cs = m.roots[((ix * kx + iz * kz) & 127i32).to_u64()]
+        let c = cs[0u64]
+        let s = cs[1u64]
+        let a = w.a[0u64]
+        let b = w.a[1u64]
+        let csx = m.roots[(kx & 127i32).to_u64()]
+        let cx = csx[0u64]
+        let sx = csx[1u64]
+        let csz = m.roots[(kz & 127i32).to_u64()]
+        let cz = csz[0u64]
+        let sz = csz[1u64]
+        let rx = 1.0f32 + fx * (cx - 1.0f32)
+        let tx = fx * sx
+        let rz = 1.0f32 + fz * (cz - 1.0f32)
+        let tz = fz * sz
+        let re = rx * rz - tx * tz
+        let im = rx * tz + tx * rz
+        let u = a * c - b * s
+        let v = a * s + b * c
+        let height = u * re - v * im
+        h = h + height
+        if !height_only {
+            let quadrature = u * im + v * re
+            nx = nx + w.cycles[0u64] * quadrature
+            nz = nz + w.cycles[1u64] * quadrature
+            vx = vx + w.orbital[0u64] * height
+            vz = vz + w.orbital[1u64] * height
+            vy = vy + w.omega * quadrature
+        }
+    }
+    nx = nx * WAVE_TAU
+    nz = nz * WAVE_TAU
+    let inv = 1.0f32 / sqrt_f32(nx * nx + 1.0f32 + nz * nz)
+    WaveSample {
+        height: h
+        normal: [nx * inv, inv, nz * inv]
+        velocity: [vx, vy, vz]
+    }
+}
+
+/// World-space elevation, upward normal, and orbital water velocity plus current.
+@deterministic
+pub fn waves_sample(m: WaveModes, x: f32, z: f32) -> WaveSample {
+    waves_eval(m, x, z, false)
+}
+
+/// Fast deep-water elevation only (used in coastal shoaling transition band).
+@deterministic
+pub fn waves_height(m: WaveModes, x: f32, z: f32) -> f32 {
+    waves_eval(m, x, z, true).height
+}
+
+/// Packs unnormalized Fourier series coefficients on the positive z half-plane (`823 x vec4f` = 13,168 B).
+@deterministic
+pub fn waves_pack_modes(m: WaveModes) -> Vec<[f32; 4]> {
+    let packet = Vec.filled<[f32; 4]>(MODE_PACKET_WORDS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    packet[0u64] = m.forcing
+    packet[1u64] = [m.time, (m.seed & 65535u32).to_f32(), (m.seed >> 16u32).to_f32(), 1.0f32]
+    let fx = rem_euclid_f64(m.frame[0u64].to_f64() / 48.0, 1.0).to_f32()
+    let fz = rem_euclid_f64(m.frame[1u64].to_f64() / 48.0, 1.0).to_f32()
+    packet[2u64] = [fx, fz, 0.0f32, 0.0f32]
+    let count = m.count.to_u64()
+    for wi in 0u64..count {
+        let w = m.waves[wi]
+        let x = w.bin[0u64]
+        let z = w.bin[1u64]
+        let sign: i32 = if z < 0i32 || (z == 0i32 && x < 0i32) { -1i32 } else { 1i32 }
+        let idx: i32 = if w.mid != 0u32 {
+            498i32 + 12i32 + sign * (25i32 * z + x)
+        } else {
+            2i32 + 15i32 + sign * (31i32 * z + x)
+        }
+        if idx >= 0i32 && idx < 823i32 {
+            let slot = idx.to_u64()
+            let cur = packet[slot]
+            let a = w.a[0u64]
+            let b = w.a[1u64]
+            let sf = sign.to_f32()
+            packet[slot] = [
+                cur[0u64] + 0.5f32 * a,
+                cur[1u64] + 0.5f32 * b * sf,
+                cur[2u64] + 0.5f32 * b * w.omega,
+                cur[3u64] - 0.5f32 * a * w.omega * sf,
+            ]
+        }
+    }
+    packet
+}
+
+/// Deterministic parallel batch wave evaluator powered by Venom `std.sync.SimPool.par_chunks_mut`.
+/// Produces bit-identical results across 1, 2, 4, 8 threads and `wasm32` (automatic serial fallback).
+@deterministic
+pub fn waves_sample_batch(m: WaveModes, points: [[f32; 2]]) -> Vec<WaveSample> {
+    let n = points.len()
+    let out = Vec.filled<WaveSample>(n, WaveSample {
+        height: m.level
+        normal: [0.0f32, 1.0f32, 0.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+    })
+    if n == 0u64 { return out }
+    let chunk: u64 = 32u64
+    std.sync.SimPool.par_chunks_mut<WaveSample>(mut out.items.slice_mut(0u64, n), chunk, |chunk_idx, mut dst| {
+        let base = chunk_idx * chunk
+        for k in 0u64..dst.len() {
+            let pt = points[base + k]
+            dst[k] = waves_sample(m, pt[0u64], pt[1u64])
+        }
+    })
+    out
+}

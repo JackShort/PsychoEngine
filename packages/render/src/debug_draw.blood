@@ -1,0 +1,306 @@
+/// Immediate-mode presentation-only 3D debug draw primitives (lines, boxes, spheres,
+/// points, labels) locked byte-for-byte against `crates/render/src/shaders/debug_draw.wgsl`
+/// and `crates/render/src/debug_draw.rs` (`f51dca77f`).
+namespace pe_render
+
+pub const DEBUG_DEFAULT_CAPACITY: u64 = 16_384u64
+pub const DEBUG_MAX_MARKS: u64        = 2_097_152u64
+pub const DEBUG_MAX_LABEL: u64        = 512u64
+pub const DEBUG_SPHERE_SEGMENTS: u32  = 24u32
+
+pub const DEBUG_KIND_LINE: u32  = 0u32
+pub const DEBUG_KIND_POINT: u32 = 1u32
+pub const DEBUG_KIND_GLYPH: u32 = 2u32
+pub const DEBUG_FLAG_XRAY: u32  = 256u32
+
+/// Exact 96-byte `std140` uniform buffer matching `debug_draw.wgsl::Scene`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct DebugSceneGpu {
+    pub clip: Mat4Gpu
+    pub viewport_depth_off: simd<f32, 4> // viewport.xy, depthOffset.xy
+    pub srgb_pad: simd<f32, 4>           // srgb, pad0, pad1, pad2
+}
+
+pub fn DebugSceneGpu.new(clip: pe_math.Mat4, width: u32, height: u32, srgb: f32) -> DebugSceneGpu {
+    DebugSceneGpu {
+        clip: Mat4Gpu.from_mat4(clip)
+        viewport_depth_off: f32x4(width.to_f32(), height.to_f32(), 0.0f32, 0.0f32)
+        srgb_pad: f32x4(srgb, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+/// Exact 64-byte `std430` instanced debug primitive matching `debug_draw.wgsl::Mark`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct DebugMarkGpu {
+    pub a: simd<f32, 4>
+    pub b: simd<f32, 4>
+    pub color: simd<f32, 4>
+    pub data: simd<u32, 4>
+}
+
+/// Immediate-mode 3D debug primitive accumulator (`debug_draw.rs::Built`).
+pub struct DebugDrawList {
+    pub marks: Vec<DebugMarkGpu>
+    pub accepted: [u32; 5] // lines, boxes, spheres, points, labels
+    pub skipped: u32
+    pub limit: u64
+}
+
+pub fn DebugDrawList.new(limit: u64) -> DebugDrawList {
+    let lim = if limit > DEBUG_MAX_MARKS { DEBUG_MAX_MARKS } else { limit }
+    DebugDrawList {
+        marks: Vec.with_capacity<DebugMarkGpu>(256u64)
+        accepted: [0u32; 5]
+        skipped: 0u32
+        limit: lim
+    }
+}
+
+pub fn DebugDrawList.clear(mut list: DebugDrawList) {
+    list.marks.clear()
+    list.accepted = [0u32; 5]
+    list.skipped = 0u32
+}
+
+priv fn DebugDrawList.push_stroke(
+    mut list: DebugDrawList,
+    a: pe_math.Vec3,
+    b: pe_math.Vec3,
+    half_px: f32,
+    color: pe_math.Vec4,
+    xray: bool,
+) {
+    let flags = DEBUG_KIND_LINE | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
+    list.marks.push(DebugMarkGpu {
+        a: f32x4(a.x, a.y, a.z, half_px)
+        b: f32x4(b.x, b.y, b.z, 0.0f32)
+        color: f32x4(color.x, color.y, color.z, color.w)
+        data: u32x4(flags, 0u32, 0u32, 0u32)
+    })
+}
+
+pub fn DebugDrawList.add_line(
+    mut list: DebugDrawList,
+    from: pe_math.Vec3,
+    to: pe_math.Vec3,
+    width_px: f32,
+    color: pe_math.Vec4,
+    xray: bool,
+) -> bool {
+    if list.marks.len() + 1u64 > list.limit { list.skipped += 1u32; return false }
+    let half = pe_math.f32_clamp(width_px, 1.0f32, 8.0f32) * 0.5f32
+    list.push_stroke(from, to, half, color, xray)
+    list.accepted[0u64] += 1u32
+    true
+}
+
+pub fn DebugDrawList.add_box(
+    mut list: DebugDrawList,
+    center: pe_math.Vec3,
+    half_extents: pe_math.Vec3,
+    rot: pe_math.Quat,
+    width_px: f32,
+    color: pe_math.Vec4,
+    xray: bool,
+) -> bool {
+    if list.marks.len() + 12u64 > list.limit { list.skipped += 1u32; return false }
+    let half = pe_math.f32_clamp(width_px, 1.0f32, 8.0f32) * 0.5f32
+    let sx: [f32; 8] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32]
+    let sy: [f32; 8] = [-1.0f32, -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let sz: [f32; 8] = [-1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32]
+    let c: [pe_math.Vec3; 8] = [pe_math.Vec3.zero(); 8]
+    for i in 0u64..8u64 {
+        let local = pe_math.Vec3.new(half_extents.x * sx[i], half_extents.y * sy[i], half_extents.z * sz[i])
+        c[i] = center.add(rot.mul_vec3(local))
+    }
+    let e0: [u64; 12] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 0u64, 1u64, 2u64, 3u64]
+    let e1: [u64; 12] = [1u64, 2u64, 3u64, 0u64, 5u64, 6u64, 7u64, 4u64, 4u64, 5u64, 6u64, 7u64]
+    for e in 0u64..12u64 {
+        list.push_stroke(c[e0[e]], c[e1[e]], half, color, xray)
+    }
+    list.accepted[1u64] += 1u32
+    true
+}
+
+pub fn DebugDrawList.add_sphere(
+    mut list: DebugDrawList,
+    center: pe_math.Vec3,
+    radius: f32,
+    width_px: f32,
+    color: pe_math.Vec4,
+    xray: bool,
+) -> bool {
+    let needed = (DEBUG_SPHERE_SEGMENTS * 3u32).to_u64()
+    if list.marks.len() + needed > list.limit || radius <= 0.0f32 { list.skipped += 1u32; return false }
+    let half = pe_math.f32_clamp(width_px, 1.0f32, 8.0f32) * 0.5f32
+    let step = pe_math.TAU_F32 / DEBUG_SPHERE_SEGMENTS.to_f32()
+    for i in 0u32..DEBUG_SPHERE_SEGMENTS {
+        let a0 = i.to_f32() * step
+        let a1 = (i + 1u32).to_f32() * step
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        // XY, XZ, YZ great circles
+        list.push_stroke(
+            center.add(pe_math.Vec3.new(c0 * radius, s0 * radius, 0.0f32)),
+            center.add(pe_math.Vec3.new(c1 * radius, s1 * radius, 0.0f32)),
+            half, color, xray,
+        )
+        list.push_stroke(
+            center.add(pe_math.Vec3.new(c0 * radius, 0.0f32, s0 * radius)),
+            center.add(pe_math.Vec3.new(c1 * radius, 0.0f32, s1 * radius)),
+            half, color, xray,
+        )
+        list.push_stroke(
+            center.add(pe_math.Vec3.new(0.0f32, c0 * radius, s0 * radius)),
+            center.add(pe_math.Vec3.new(0.0f32, c1 * radius, s1 * radius)),
+            half, color, xray,
+        )
+    }
+    list.accepted[2u64] += 1u32
+    true
+}
+
+pub fn DebugDrawList.add_point(
+    mut list: DebugDrawList,
+    pos: pe_math.Vec3,
+    radius_px: f32,
+    color: pe_math.Vec4,
+    xray: bool,
+) -> bool {
+    if list.marks.len() + 1u64 > list.limit { list.skipped += 1u32; return false }
+    let flags = DEBUG_KIND_POINT | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
+    list.marks.push(DebugMarkGpu {
+        a: f32x4(pos.x, pos.y, pos.z, pe_math.f32_clamp(radius_px, 1.0f32, 32.0f32))
+        b: f32x4_zero()
+        color: f32x4(color.x, color.y, color.z, color.w)
+        data: u32x4(flags, 0u32, 0u32, 0u32)
+    })
+    list.accepted[3u64] += 1u32
+    true
+}
+
+pub fn DebugDrawList.add_label(
+    mut list: DebugDrawList,
+    anchor: pe_math.Vec3,
+    text: str,
+    cell_px: f32,
+    color: pe_math.Vec4,
+    xray: bool,
+) -> bool {
+    let bytes: [u8] = text
+    let n = if bytes.len() > DEBUG_MAX_LABEL { DEBUG_MAX_LABEL } else { bytes.len() }
+    if n == 0u64 || list.marks.len() + n > list.limit { list.skipped += 1u32; return false }
+    let flags = DEBUG_KIND_GLYPH | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
+    let px = pe_math.f32_clamp(cell_px, 1.0f32, 8.0f32)
+    for i in 0u64..n {
+        let ch = bytes[i].to_u32()
+        // Deterministic 35-bit glyph placeholder mask keyed by ASCII codepoint
+        let lo = (ch * 0x0101_0101u32) & 0x7fff_ffffu32
+        let hi = (ch >> 4u32) & 0xfu32
+        list.marks.push(DebugMarkGpu {
+            a: f32x4(anchor.x, anchor.y, anchor.z, px)
+            b: f32x4(i.to_f32() * 6.0f32, 0.0f32, 0.0f32, 0.0f32)
+            color: f32x4(color.x, color.y, color.z, color.w)
+            data: u32x4(flags, lo, hi, 0u32)
+        })
+    }
+    list.accepted[4u64] += 1u32
+    true
+}
+
+pub fn DebugDrawList.pack_bytes(list: DebugDrawList) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(list.marks.len() * 64u64)
+    for i in 0u64..list.marks.len() {
+        let mb = std.pod.to_bytes<DebugMarkGpu>(list.marks[i])
+        for k in 0u64..mb.len() { out.push(mb[k]) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Immediate-Mode Debug Draw Render Pipeline (`debug_draw.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const DEBUG_DRAW_BODY_WGSL: str = "struct DebugScene { clip: mat4x4<f32>, vp_off: vec4<f32>, srgb_pad: vec4<f32> }\n@group(0) @binding(0) var<uniform> scene: DebugScene;\n@vertex fn debugVertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.5, 1.0); }\n@fragment fn debugFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.85, 0.2, 1.0); }\n"
+
+pub struct DebugDrawPipelines {
+    pub scene_buf: pe_gpu_abi.Buffer
+    pub marks_buf: pe_gpu_abi.Buffer
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn DebugDrawPipelines.create(mut device: pe_gpu_abi.GpuDevice, max_marks: u32) -> DebugDrawPipelines fails { pe_gpu_abi.AbiError } {
+    let cap = if max_marks > 0u32 { max_marks } else { 1u32 }
+    let m_bytes = cap.to_u64() * 64u64
+    let scene_buf = device.create_buffer("pe_debug_scene", gpu.BufferDesc {
+        size: std.Pod.pod_size<DebugSceneGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let marks_buf = device.create_buffer("pe_debug_marks", gpu.BufferDesc {
+        size: m_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 2] = [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 1u32, visibility: pe_gpu_abi.STAGE_VERTEX, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32 },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: scene_buf.id, offset: 0u32, size: std.Pod.pod_size<DebugSceneGpu>().to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: marks_buf.id, offset: 0u32, size: m_bytes.to_u32() },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let sm = device.create_shader_module("pe_debug_draw", DEBUG_DRAW_BODY_WGSL)?
+    let pipe = device.create_render_pipeline(
+        pipe_layout.id, sm, "debugVertex", "debugFragment",
+        gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .None
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: true
+            samples: 1u32
+        },
+        true,
+    )?
+    DebugDrawPipelines { scene_buf, marks_buf, bgl, pipe_layout, bg, pipe }
+}
+
+pub fn encode_debug_draw(
+    dp: DebugDrawPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    mark_count: u32,
+    target_view_id: u32,
+    width: u32,
+    height: u32,
+) {
+    if mark_count == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("debug_draw", pe_gpu_abi.RenderPassDesc {
+        color_view: target_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: 0u32
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(dp.pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, dp.bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(6u32, mark_count, 0u32, 0u32)
+    enc.end_render_pass()
+}

@@ -1,0 +1,948 @@
+/// Indexed triangle-mesh cloth instance state, validation, dynamic variable-length
+/// GPU packet packing, and multi-sheet stepping.
+/// Exact 1:1 port of `plugins/cloth/src/indexed.rs` (`f51dca77f`).
+namespace pe_cloth
+
+pub const SHEET_SOLVER: u32 = 102u32
+
+/// Dynamic `vec4` section offsets for one indexed cloth sheet inside the GPU `fabric` buffer.
+@derive(Copy, Eq, Show)
+pub struct SheetLayout {
+    pub verts: u64
+    pub off_now: u64
+    pub off_before: u64
+    pub off_normal: u64
+    pub off_sim_faces: u64
+    pub off_uv: u64
+    pub off_map: u64
+    pub off_render_faces: u64
+    pub off_display_faces: u64
+    pub display_face_count: u64
+    pub total_vec4s: u64
+}
+
+pub fn SheetLayout.for_counts(
+    verts: u32,
+    sim_tris: u32,
+    rv: u32,
+    rf: u32,
+    has_display_faces: bool,
+) -> SheetLayout {
+    let v = verts.to_u64()
+    let sim_face_words = (3u64 * sim_tris.to_u64() + 3u64) / 4u64
+    let uv_words = (rv.to_u64() + 1u64) / 2u64
+    let map_words = rv.to_u64()
+    let ren_face_words = (3u64 * rf.to_u64() + 3u64) / 4u64
+    let display_face_count = if has_display_faces { rv.to_u64() } else { 0u64 }
+    let off_now: u64 = 11u64
+    let off_before = off_now + v
+    let off_normal = off_before + v
+    let off_sim_faces = off_normal + v
+    let off_uv = off_sim_faces + sim_face_words
+    let off_map = off_uv + uv_words
+    let off_render_faces = off_map + map_words
+    let off_display_faces = if display_face_count > 0u64 { off_render_faces + ren_face_words } else { 0u64 }
+    let total_vec4s = off_render_faces + ren_face_words + display_face_count
+    SheetLayout {
+        verts: v, off_now, off_before, off_normal, off_sim_faces,
+        off_uv, off_map, off_render_faces, off_display_faces, display_face_count, total_vec4s,
+    }
+}
+
+@inline
+pub fn SheetLayout.byte_len(l: SheetLayout) -> u64 {
+    l.total_vec4s * 16u64
+}
+
+pub fn zero_deformation_packet(layout: SheetLayout) -> Vec<[u32; 4]> {
+    let out = Vec.filled<[u32; 4]>(layout.total_vec4s, [0u32, 0u32, 0u32, 0u32])
+    if layout.total_vec4s >= 11u64 {
+        out[8u64] = [
+            layout.off_now.to_u32(),
+            layout.off_before.to_u32(),
+            layout.off_normal.to_u32(),
+            layout.off_sim_faces.to_u32(),
+        ]
+        out[9u64] = [
+            layout.off_uv.to_u32(),
+            layout.off_map.to_u32(),
+            layout.off_render_faces.to_u32(),
+            0u32,
+        ]
+        out[10u64] = [
+            layout.off_display_faces.to_u32(),
+            layout.display_face_count.to_u32(),
+            0u32,
+            0u32,
+        ]
+    }
+    out
+}
+
+pub struct Attachment {
+    pub id: u32
+    pub attached: bool
+    pub automatic: bool
+    pub body: str
+    pub mode: u32
+    pub space: u32
+    pub relocated: bool
+    pub point: pe_math.Vec3
+    pub strength: f32
+    pub distance: f32
+    pub compliance: f32
+    pub reaction: pe_math.Vec3
+    pub torque: pe_math.Vec3
+    pub application: pe_math.Vec3
+    pub error: f32
+    pub count: u32
+    pub submitted: bool
+    pub queued: bool
+    pub scale: f32
+}
+
+pub fn Attachment.default() -> Attachment {
+    Attachment {
+        id: 0u32, attached: false, automatic: false, body: "",
+        mode: 0u32, space: 0u32, relocated: false, point: pe_math.Vec3.zero(),
+        strength: 0.0f32, distance: 0.0f32, compliance: 0.0f32,
+        reaction: pe_math.Vec3.zero(), torque: pe_math.Vec3.zero(), application: pe_math.Vec3.zero(),
+        error: 0.0f32, count: 0u32, submitted: false, queued: false, scale: 0.0f32,
+    }
+}
+
+pub fn Attachment.clone_att(a: Attachment) -> Attachment {
+    Attachment {
+        id: a.id, attached: a.attached, automatic: a.automatic, body: a.body.clone(),
+        mode: a.mode, space: a.space, relocated: a.relocated, point: a.point,
+        strength: a.strength, distance: a.distance, compliance: a.compliance,
+        reaction: a.reaction, torque: a.torque, application: a.application,
+        error: a.error, count: a.count, submitted: a.submitted, queued: a.queued, scale: a.scale,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stitch {
+    pub id: u32
+    pub segment: u32
+    pub at: u32
+    pub cause: u32
+    pub over: u32
+    pub duration: u32
+    pub tension: f32
+    pub gap: f32
+    pub a: u32
+    pub b: u32
+}
+
+pub fn Stitch.default() -> Stitch {
+    Stitch {
+        id: 0u32, segment: 0u32, at: 0u32, cause: 0u32, over: 0u32, duration: 0u32,
+        tension: 0.0f32, gap: 0.0f32, a: 0u32, b: 0u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Measured {
+    pub contacts: u32
+    pub checks: u32
+    pub self_hits: u32
+    pub sweeps: u32
+    pub residual: f32
+    pub exhausted: u32
+    pub clipped: u32
+    pub mass: f32
+    pub pin_error: f32
+    pub samples: u32
+    pub teleported: u32
+    pub work: u32
+    pub panels: u32
+    pub limiting: u32
+    pub rejections: u32
+    pub first_rejected: u32
+    pub initial_tests: u32
+    pub initial_overlaps: u32
+    pub initial_depth: f32
+    pub coupled_hits: u32
+}
+
+pub fn Measured.default() -> Measured {
+    Measured {
+        contacts: 0u32, checks: 0u32, self_hits: 0u32, sweeps: 0u32,
+        residual: 0.0f32, exhausted: 0u32, clipped: 0u32, mass: 0.0f32,
+        pin_error: 0.0f32, samples: 0u32, teleported: 0u32, work: 0u32,
+        panels: 0u32, limiting: 0u32, rejections: 0u32, first_rejected: 0u32,
+        initial_tests: 0u32, initial_overlaps: 0u32, initial_depth: 0.0f32, coupled_hits: 0u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edit {
+    pub region_id: u32
+    pub property: u32
+    pub value: f32
+}
+
+pub fn clone_vec_edits(src: [Edit]) -> Vec<Edit> {
+    let out = Vec.with_capacity<Edit>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub struct Tracked {
+    pub id: Option<str>
+    pub center: pe_math.Vec3
+    pub rotation: [f32; 4]
+}
+
+pub fn Tracked.default() -> Tracked {
+    Tracked {
+        id: .None
+        center: pe_math.Vec3.zero()
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+pub fn Tracked.clone_tr(t: Tracked) -> Tracked {
+    Tracked {
+        id: match t.id { .Some(s) => .Some(s.clone()), .None => .None }
+        center: t.center
+        rotation: t.rotation
+    }
+}
+
+pub fn Tracked.clone_tracked(t: Tracked) -> Tracked {
+    t.clone_tr()
+}
+
+pub struct Sheet {
+    pub owner: str
+    pub tick: u32
+    pub topology: u32
+    pub binding: u32
+    pub active: bool
+    pub authority: bool
+    pub quality: u32
+    pub substeps: u32
+    pub iterations: u32
+    pub n: u32
+    pub triangles: u32
+    pub constraints: u32
+    pub rv: u32
+    pub rf: u32
+    pub limit: u32
+    pub seams: u32
+    pub mounts: u32
+    pub broken: u32
+    pub events: u32
+    pub restart: bool
+    pub origin: pe_math.Vec3
+    pub rebase: pe_math.Vec3
+    pub x: Vec<pe_math.Vec3>
+    pub v: Vec<pe_math.Vec3>
+    pub target: Vec<pe_math.Vec3>
+    pub pinned: Vec<u32>
+    pub strain: Vec<f32>
+    pub masses: Vec<f32>
+    pub depth: Vec<f32>
+    pub bind: Vec<Attachment>
+    pub weld: Vec<Stitch>
+    pub history: Vec<u32>
+    pub previous0: Tracked
+    pub previous1: Tracked
+    pub previous2: Tracked
+    pub edits: Vec<Edit>
+    pub packet_bytes: u32
+    pub m: Metrics
+    pub flow: Flow
+    pub stats: Measured
+}
+
+pub fn Sheet.new(owner: str) -> Sheet {
+    Sheet {
+        owner: owner.clone(), tick: 0u32, topology: 0u32, binding: 0u32,
+        active: false, authority: false, quality: 0u32, substeps: 0u32, iterations: 0u32,
+        n: 0u32, triangles: 0u32, constraints: 0u32, rv: 0u32, rf: 0u32,
+        limit: 0u32, seams: 0u32, mounts: 0u32, broken: 0u32, events: 0u32, restart: false,
+        origin: pe_math.Vec3.zero(), rebase: pe_math.Vec3.zero(),
+        x: Vec.new<pe_math.Vec3>(), v: Vec.new<pe_math.Vec3>(), target: Vec.new<pe_math.Vec3>(),
+        pinned: Vec.new<u32>(), strain: Vec.new<f32>(), masses: Vec.new<f32>(), depth: Vec.new<f32>(),
+        bind: Vec.new<Attachment>(), weld: Vec.new<Stitch>(), history: Vec.new<u32>(),
+        previous0: Tracked.default(), previous1: Tracked.default(), previous2: Tracked.default(),
+        edits: Vec.new<Edit>(), packet_bytes: 0u32,
+        m: Metrics.default(), flow: Flow.default(), stats: Measured.default(),
+    }
+}
+
+pub fn Sheet.clone_sheet(s: Sheet) -> Sheet {
+    let bind = Vec.with_capacity<Attachment>(s.bind.len())
+    for i in 0u64..s.bind.len() { bind.push(s.bind[i].clone_att()) }
+    let weld = Vec.with_capacity<Stitch>(s.weld.len())
+    for i in 0u64..s.weld.len() { weld.push(s.weld[i]) }
+    Sheet {
+        owner: s.owner.clone(), tick: s.tick, topology: s.topology, binding: s.binding,
+        active: s.active, authority: s.authority, quality: s.quality, substeps: s.substeps, iterations: s.iterations,
+        n: s.n, triangles: s.triangles, constraints: s.constraints, rv: s.rv, rf: s.rf,
+        limit: s.limit, seams: s.seams, mounts: s.mounts, broken: s.broken, events: s.events, restart: s.restart,
+        origin: s.origin, rebase: s.rebase,
+        x: clone_vec_vec3(s.x.view_of()), v: clone_vec_vec3(s.v.view_of()), target: clone_vec_vec3(s.target.view_of()),
+        pinned: clone_vec_u32(s.pinned.view_of()), strain: clone_vec_f32(s.strain.view_of()),
+        masses: clone_vec_f32(s.masses.view_of()), depth: clone_vec_f32(s.depth.view_of()),
+        bind: move bind, weld: move weld, history: clone_vec_u32(s.history.view_of()),
+        previous0: s.previous0.clone_tr(), previous1: s.previous1.clone_tr(), previous2: s.previous2.clone_tr(),
+        edits: clone_vec_edits(s.edits.view_of()), packet_bytes: s.packet_bytes,
+        m: s.m, flow: s.flow, stats: s.stats,
+    }
+}
+
+pub fn Sheet.get_previous(s: Sheet, idx: u64) -> Tracked {
+    if idx == 0u64 { s.previous0.clone_tr() }
+    else if idx == 1u64 { s.previous1.clone_tr() }
+    else { s.previous2.clone_tr() }
+}
+
+pub fn Sheet.set_previous(mut s: Sheet, idx: u64, move tr: Tracked) {
+    if idx == 0u64 { s.previous0 = move tr }
+    else if idx == 1u64 { s.previous1 = move tr }
+    else { s.previous2 = move tr }
+}
+
+pub fn Data.validate(d: Data) fails { ClothError } {
+    let s = d.surface
+    let n = s.vertices.to_u64()
+    let tris = s.triangles.to_u64()
+    let edges = s.edges.to_u64()
+    let bends = s.bends.to_u64()
+    let a = d.anchors
+    let t = d.textile
+    let st = d.stitches
+    let r = d.render
+    if s.version != 1u32 || s.topology == 0u32 || s.binding == 0u32 {
+        fail cloth_err("cloth Surface requires version == 1 and nonzero topology/binding")
+    }
+    if n < 3u64 || n > SAFE_MAX_COUNT || tris == 0u64 || tris > SAFE_MAX_COUNT
+        || edges > SAFE_MAX_COUNT || bends > SAFE_MAX_COUNT
+        || a.count.to_u64() > SAFE_MAX_COUNT || st.count.to_u64() > SAFE_MAX_COUNT
+        || r.vertices.to_u64() > SAFE_MAX_COUNT || r.triangles.to_u64() > SAFE_MAX_COUNT
+    {
+        fail cloth_err("cloth Surface element counts out of valid bounds")
+    }
+    if s.rest.len() < n || s.faces.len() < 3u64 * tris || s.links.len() < 2u64 * edges
+        || s.hinges.len() < 4u64 * bends || t.fabric.len() < n || t.mass.len() < n
+        || t.compliance.len() < edges || t.bend.len() < bends
+        || st.pairs.len() < 2u64 * st.count.to_u64()
+        || r.map.len() < r.vertices.to_u64()
+        || r.face_indices.len() < 3u64 * r.triangles.to_u64()
+    {
+        fail cloth_err("cloth Surface/Textile/Render arrays shorter than declared element counts")
+    }
+    for i in 0u64..(3u64 * tris) { if s.faces[i] >= s.vertices { fail cloth_err("cloth Surface face index out of bounds") } }
+    for i in 0u64..(2u64 * edges) { if s.links[i] >= s.vertices { fail cloth_err("cloth Surface link index out of bounds") } }
+    for i in 0u64..(4u64 * bends) { if s.hinges[i] >= s.vertices { fail cloth_err("cloth Surface hinge index out of bounds") } }
+    for i in 0u64..(2u64 * st.count.to_u64()) { if st.pairs[i] >= s.vertices { fail cloth_err("cloth Stitch pair index out of bounds") } }
+    for i in 0u64..n {
+        let fab = t.fabric[i]
+        let dens = fab[0u64]; let rad = fab[1u64]; let mu = fab[2u64]; let damp = fab[3u64]
+        if dens < 0.01f32 || dens > 20.0f32 || rad < 0.0001f32 || rad > 0.25f32
+            || mu < 0.0f32 || mu > 1.0f32 || damp < 0.0f32 || damp > 50.0f32
+            || t.mass[i] < 1.0e-10f32 || t.mass[i] > 1.0e6f32
+            || pe_math.Vec3.from_array(s.rest[i]).length_squared() > 1.0e8f32
+        {
+            fail cloth_err("cloth Textile vertex ${i} out of valid range")
+        }
+        if a.slots[i] > a.count || a.weight[i] < 0.0f32 || a.weight[i] > 1.0f32
+            || pe_math.Vec3.from_array(a.local[i]).length_squared() > 1.0e12f32
+            || pe_math.Vec3.from_array(a.normal[i]).length_squared() > 1.0e8f32
+        {
+            fail cloth_err("cloth Anchors vertex ${i} out of valid range")
+        }
+    }
+    for k in 0u64..a.count.to_u64() {
+        if a.spaces[k] > 3u32 { fail cloth_err("cloth Anchors space out of 0..=3") }
+        let dup = false
+        for j in 0u64..k { if a.ids[j] == a.ids[k] { dup = true; break } }
+        if a.ids[k] == 0u32 || dup || a.modes[k] > 4u32
+            || a.params[k][0u64] < 0.0f32 || a.params[k][0u64] > 25.0f32
+            || a.params[k][1u64] < 0.0f32 || a.params[k][2u64] < 0.0f32
+        {
+            fail cloth_err("cloth Anchors group parameters invalid")
+        }
+        if !s.authority && a.auto[k] { fail cloth_err("cloth Anchors automatic reaction transfer requires authority") }
+    }
+    for k in 0u64..st.count.to_u64() {
+        if st.seam[k] == 0u32 || st.duration[k] == 0u32 || st.load[k] < 0.0f32
+            || st.compliance[k] < 0.0f32 || st.compliance[k] > 25.0f32
+            || st.pairs[k * 2u64] == st.pairs[k * 2u64 + 1u64]
+        {
+            fail cloth_err("cloth Stitches segment invalid")
+        }
+    }
+    for j in 0u64..r.vertices.to_u64() {
+        let m = r.map[j]
+        let tri = m[0u64]
+        if !valid_triangle(d, tri) || tri.to_u32().to_f32() != tri
+            || std.f32.abs(m[1u64]) > 32.0f32 || std.f32.abs(m[2u64]) > 32.0f32 || std.f32.abs(m[3u64]) > 1000.0f32
+        {
+            fail cloth_err("cloth Render barycentric binding invalid")
+        }
+    }
+    for j in 0u64..(3u64 * r.triangles.to_u64()) {
+        if r.face_indices[j] >= r.vertices { fail cloth_err("cloth Render face index out of bounds") }
+    }
+}
+
+pub fn Sheet.init(
+    mut p: Sheet,
+    d: Data,
+    qr: Option<QualityRangeComponent>,
+) -> Option<Sheet> fails { ClothError } {
+    let s = d.surface
+    let a = d.anchors
+    let z = d.stitches
+    d.validate()?
+    if p.topology == s.topology && p.binding == s.binding && p.topology != 0u32 {
+        if p.n != s.vertices || p.triangles != s.triangles || p.rv != d.render.vertices
+            || p.rf != d.render.triangles || p.seams != z.count || p.mounts != a.count || p.authority != s.authority
+        {
+            fail cloth_err("cloth Surface topology/binding mismatch with cached sheet")
+        }
+        return .None
+    }
+    let transfer = p.topology != 0u32 && d.level != 0u32
+    let saved: Option<Sheet> = if transfer { .Some(p.clone_sheet()) } else { .None }
+    let owner = p.owner.clone()
+    let flow = p.flow
+    p = Sheet.new(owner)
+    p.flow = flow
+    p.n = s.vertices
+    p.triangles = s.triangles
+    p.rv = d.render.vertices
+    p.rf = d.render.triangles
+    p.topology = s.topology
+    p.binding = s.binding
+    p.authority = s.authority
+    p.limit = s.contact_budget
+    p.seams = z.count
+    p.mounts = a.count
+    let n = p.n.to_u64()
+    p.x = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    p.v = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    p.target = Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    p.pinned = Vec.filled<u32>(n, 0u32)
+    p.strain = Vec.filled<f32>(n, 0.0f32)
+    p.masses = Vec.filled<f32>(n, 0.0f32)
+    p.depth = Vec.filled<f32>(n, 0.0f32)
+    let anchored_nodes: u32 = 0u32
+    for i in 0u64..n { if a.slots[i] != 0u32 { anchored_nodes += 1u32 } }
+    p.constraints = s.edges + s.bends + z.count + anchored_nodes
+    let bind = Vec.with_capacity<Attachment>(p.mounts.to_u64())
+    for k in 0u64..p.mounts.to_u64() {
+        let att = Attachment.default()
+        att.id = a.ids[k]
+        att.mode = a.modes[k]
+        att.space = a.spaces[k]
+        att.body = match a.targets[k] { .Some(t) => t.clone(), .None => owner.clone() }
+        att.attached = true
+        att.strength = 1.0f32
+        att.compliance = a.params[k][0u64]
+        att.distance = a.params[k][1u64]
+        att.automatic = a.auto[k]
+        bind.push(move att)
+    }
+    p.bind = move bind
+    let weld = Vec.with_capacity<Stitch>(p.seams.to_u64())
+    for k in 0u64..p.seams.to_u64() {
+        let st = Stitch.default()
+        st.id = z.seam[k]
+        st.segment = z.segment[k]
+        st.duration = z.duration[k]
+        st.a = z.pairs[k * 2u64]
+        st.b = z.pairs[k * 2u64 + 1u64]
+        weld.push(st)
+    }
+    p.weld = move weld
+    let max_v = if p.n > d.display { p.n } else { d.display }
+    p.packet_bytes = SheetLayout.for_counts(max_v, p.triangles, p.rv, p.rf, d.display > 0u32).byte_len().to_u32()
+    if saved is .Some(old) {
+        let .Some(qrv) = qr else { fail cloth_err("cloth QualityRange missing during LOD transfer") }
+        levels_restore(mut p, old, d, qrv)?
+        return .Some(old)
+    }
+    .None
+}
+
+@deterministic
+pub fn Sheet.tear(mut p: Sheet, k: u64, tick: u32, cause: u32) {
+    if p.weld[k].cause != 0u32 { return }
+    p.weld[k].at = tick
+    p.weld[k].cause = cause
+    p.history.push(k.to_u32())
+    p.events += 1u32
+    if k < 32u64 {
+        p.broken = p.broken | (1u32 << k.to_u32())
+    }
+}
+
+@deterministic
+pub fn Sheet.pack_packet(
+    p: Sheet,
+    c: PanelFabric,
+    d: Data,
+    slot: u64,
+    layout: SheetLayout,
+    mut out: Vec<[u32; 4]>,
+    normal: [pe_math.Vec3],
+    prior: pe_math.Vec3,
+) {
+    let s = d.surface
+    let r = d.render
+    let owner_tok = fnv1a_32(p.owner)
+    let ev_f = if d.playback.enabled { d.playback.events.to_f32() } else { p.events.to_f32() }
+    out[0u64] = [
+        std.f32.to_bits(p.tick.to_f32()),
+        std.f32.to_bits(c.kind.to_f32()),
+        std.f32.to_bits(ev_f),
+        std.f32.to_bits(c.motif.to_f32()),
+    ]
+    out[1u64] = pack_vec4_bits(c.tint, c.width)
+    out[2u64] = pack_vec4_bits(c.trim, c.height)
+    out[3u64] = pack_vec4_bits(p.m.wind, p.m.pascals)
+    out[4u64] = [owner_tok, p.topology, p.binding, 1u32]
+    out[5u64] = [p.n, p.triangles, p.rv, p.rf]
+    out[6u64] = pack_vec4_bits(p.origin, s.overlay.to_f32())
+    let torn_this_tick = false
+    for k in 0u64..p.seams.to_u64() {
+        if p.weld[k].at == p.tick { torn_this_tick = true; break }
+    }
+    let discontinuity = p.stats.teleported != 0u32 || torn_this_tick
+    let sample = if discontinuity { -1.0f32 } else { p.quality.to_f32() }
+    out[7u64] = pack_vec4_bits(prior, sample)
+    out[8u64] = [
+        layout.off_now.to_u32(), layout.off_before.to_u32(),
+        layout.off_normal.to_u32(), layout.off_sim_faces.to_u32(),
+    ]
+    out[9u64] = [
+        layout.off_uv.to_u32(), layout.off_map.to_u32(),
+        layout.off_render_faces.to_u32(), slot.to_u32(),
+    ]
+    out[10u64] = [
+        layout.off_display_faces.to_u32(), layout.display_face_count.to_u32(), 0u32, 0u32,
+    ]
+    let n = p.n.to_u64()
+    for i in 0u64..n {
+        out[layout.off_now + i] = pack_vec4_bits(p.x[i], p.pinned[i].to_f32())
+        out[layout.off_before + i][3u64] = std.f32.to_bits(p.depth[i])
+        out[layout.off_normal + i] = pack_vec4_bits(normal[i], p.strain[i])
+    }
+    let sim_len = 3u64 * s.triangles.to_u64()
+    let sim_chunks = (sim_len + 3u64) / 4u64
+    for idx in 0u64..sim_chunks {
+        let w = [0u32, 0u32, 0u32, 0u32]
+        for lane in 0u64..4u64 {
+            let pos = idx * 4u64 + lane
+            if pos < sim_len { w[lane] = s.faces[pos] }
+        }
+        out[layout.off_sim_faces + idx] = w
+    }
+    let rv = r.vertices.to_u64()
+    let uv_chunks = (rv + 1u64) / 2u64
+    for idx in 0u64..uv_chunks {
+        let a = r.uv[2u64 * idx]
+        let b = if 2u64 * idx + 1u64 < rv { r.uv[2u64 * idx + 1u64] } else { [0.0f32, 0.0f32] }
+        out[layout.off_uv + idx] = [
+            std.f32.to_bits(a[0u64]), std.f32.to_bits(a[1u64]),
+            std.f32.to_bits(b[0u64]), std.f32.to_bits(b[1u64]),
+        ]
+    }
+    for idx in 0u64..rv {
+        let m = r.map[idx]
+        out[layout.off_map + idx] = [
+            std.f32.to_bits(m[0u64]), std.f32.to_bits(m[1u64]),
+            std.f32.to_bits(m[2u64]), std.f32.to_bits(m[3u64]),
+        ]
+    }
+    let ren_len = 3u64 * r.triangles.to_u64()
+    let ren_chunks = (ren_len + 3u64) / 4u64
+    for idx in 0u64..ren_chunks {
+        let w = [0u32, 0u32, 0u32, 0u32]
+        for lane in 0u64..4u64 {
+            let pos = idx * 4u64 + lane
+            if pos < ren_len { w[lane] = r.face_indices[pos] }
+        }
+        out[layout.off_render_faces + idx] = w
+    }
+    if layout.off_display_faces != 0u64 && layout.display_face_count >= rv {
+        for idx in 0u64..rv {
+            let tri = match resolve_display_triangle(d, r.map[idx][0u64]) {
+                .Some(t) => t
+                .None => [0xffff_ffffu32, 0xffff_ffffu32, 0xffff_ffffu32]
+            }
+            out[layout.off_display_faces + idx] = [tri[0u64], tri[1u64], tri[2u64], 0u32]
+        }
+    }
+}
+
+pub struct IndexedFrameOutputs {
+    pub gpu_words: Vec<[u32; 4]>
+    pub sheet_bases: Vec<u32>
+    pub draw_ranges: Vec<[u32; 2]>
+    pub scatter_gpu_words: Vec<[u32; 4]>
+    pub scatter_slots: u32
+    pub scatter_slot_stride: u32
+    pub scatter_total_verts: u32
+    pub emblems: Vec<[u32; 36]>
+    pub edge_curves: Curves
+    pub timeline: Vec<Vec<[u32; 4]>>
+    pub quality_trace: LevelTrace
+    pub quality_motion: MotionSamples
+}
+
+pub fn IndexedFrameOutputs.new() -> IndexedFrameOutputs {
+    IndexedFrameOutputs {
+        gpu_words: Vec.new<[u32; 4]>()
+        sheet_bases: Vec.new<u32>()
+        draw_ranges: Vec.new<[u32; 2]>()
+        scatter_gpu_words: Vec.new<[u32; 4]>()
+        scatter_slots: 0u32
+        scatter_slot_stride: 0u32
+        scatter_total_verts: 0u32
+        emblems: Vec.new<[u32; 36]>()
+        edge_curves: Curves.new()
+        timeline: Vec.new<Vec<[u32; 4]>>()
+        quality_trace: LevelTrace.new()
+        quality_motion: MotionSamples.new()
+    }
+}
+
+pub fn IndexedFrameOutputs.default() -> IndexedFrameOutputs {
+    IndexedFrameOutputs.new()
+}
+
+priv struct ScatterEntry {
+    pub sheet_base: u32
+    pub sheet_slot: u32
+    pub owner_tok: u32
+    pub map: Vec<u32>
+}
+
+priv fn pack_scatter_gpu(entries: [Option<ScatterEntry>]) -> (Vec<[u32; 4]>, u32, u32, u32) {
+    let slots = entries.len().to_u32()
+    if slots == 0u32 { return (Vec.new<[u32; 4]>(), 0u32, 0u32, 0u32) }
+    let max_count: u32 = 0u32
+    for i in 0u64..entries.len() {
+        if entries[i] is .Some(e) {
+            let l = e.map.len().to_u32()
+            if l > max_count { max_count = l }
+        }
+    }
+    let m512 = if max_count < 512u32 { 512u32 } else { max_count }
+    let stride = ((m512 + 63u32) / 64u32) * 64u32
+    let total_verts = slots * stride
+    let words = Vec.filled<[u32; 4]>(entries.len() * 2u64, [0u32, 0u32, 0u32, 0u32])
+    for s in 0u64..entries.len() {
+        if entries[s] is .Some(entry) {
+            let data_off = words.len().to_u32()
+            words[s * 2u64] = [entry.map.len().to_u32(), entry.sheet_base, entry.owner_tok, data_off]
+            words[s * 2u64 + 1u64] = [s.to_u32() * stride, entry.sheet_slot, 0u32, 0u32]
+            let chunks = (entry.map.len() + 3u64) / 4u64
+            for ci in 0u64..chunks {
+                let w = [0u32, 0u32, 0u32, 0u32]
+                for lane in 0u64..4u64 {
+                    let pos = ci * 4u64 + lane
+                    if pos < entry.map.len() { w[lane] = entry.map[pos] }
+                }
+                words.push(w)
+            }
+        }
+    }
+    (move words, slots, stride, total_verts)
+}
+
+priv fn build_timeline(p: Sheet, d: Data) -> Vec<[u32; 4]> {
+    let ev_count: u64 = if d.playback.enabled && d.level == 0u32 {
+        0u64
+    } else if p.events.to_u64() < p.history.len() {
+        p.events.to_u64()
+    } else {
+        p.history.len()
+    }
+    let words = Vec.with_capacity<[u32; 4]>(6u64 + ev_count)
+    let sample = if d.playback.enabled { d.playback.sample_tick } else { p.tick }
+    words.push([1u32, fnv1a_32(p.owner), p.tick, p.events])
+    words.push([p.topology, p.binding, p.flow.source_tick, p.flow.received_tick])
+    words.push(pack_vec4_bits(p.m.wind, if p.flow.active { 1.0f32 } else { 0.0f32 }))
+    words.push(pack_vec4_bits(p.flow.mean, p.m.clipped.to_f32()))
+    words.push(pack_vec4_bits(p.flow.gust, p.flow.response.to_f32()))
+    words.push([
+        SHEET_SOLVER,
+        if p.authority { 1u32 } else { 0u32 },
+        sample,
+        if d.playback.enabled { 1u32 } else { 0u32 },
+    ])
+    for k in 0u64..ev_count {
+        let e = p.weld[p.history[k].to_u64()]
+        words.push([e.id, e.segment, e.cause, e.at])
+    }
+    words
+}
+
+priv fn restore_playback(
+    mut p: Sheet,
+    d: Data,
+    tick: u32,
+    dt: f32,
+    layout: SheetLayout,
+    mut out: Vec<[u32; 4]>,
+    mut normals: Vec<pe_math.Vec3>,
+) -> pe_math.Vec3 fails { ClothError } {
+    let b = d.playback
+    let s = d.surface
+    if p.authority || b.solver != SHEET_SOLVER || b.topology != p.topology || b.binding != p.binding {
+        fail cloth_err("cloth Playback sample incompatible with sheet")
+    }
+    p.m = Metrics.default()
+    p.quality = 2u32
+    p.substeps = 0u32
+    p.iterations = 0u32
+    p.origin = pe_math.Vec3.from_array(b.origin)
+    p.stats.teleported = if b.discontinuity { 1u32 } else { 0u32 }
+    p.m.wind = pe_math.Vec3.from_array(b.wind)
+    p.m.pascals = b.pressure
+    let n = p.n.to_u64()
+    for i in 0u64..n { p.strain[i] = 0.0f32; p.depth[i] = 0.0f32 }
+    p.tick = tick
+    p.restart = true
+    let prior = if b.discontinuity { p.origin } else { pe_math.Vec3.from_array(b.previous_origin) }
+    for i in 0u64..n {
+        p.x[i] = pe_math.Vec3.from_array(b.current[i])
+        let old = if b.discontinuity { p.x[i] } else { pe_math.Vec3.from_array(b.previous[i]) }
+        p.v[i] = p.origin.sub(prior).add(p.x[i]).sub(old).scale(1.0f32 / dt)
+        p.pinned[i] = b.pinned[i]
+        out[layout.off_before + i] = pack_vec4_bits(old, 0.0f32)
+    }
+    for i in 0u64..s.triangles.to_u64() {
+        let a = s.faces[3u64 * i].to_u64()
+        let b_idx = s.faces[3u64 * i + 1u64].to_u64()
+        let c = s.faces[3u64 * i + 2u64].to_u64()
+        let nv = p.x[b_idx].sub(p.x[a]).cross(p.x[c].sub(p.x[a]))
+        normals[a] = normals[a].add(nv)
+        normals[b_idx] = normals[b_idx].add(nv)
+        normals[c] = normals[c].add(nv)
+    }
+    for i in 0u64..n {
+        normals[i] = normals[i].scale(1.0f32 / pe_math.f32_max(vec_len(normals[i]), 1.0e-8f32))
+    }
+    prior
+}
+
+pub fn indexed_step_all(
+    mut sheets: pe_codec.SortedMap<Sheet>,
+    mut records: pe_codec.SortedMap<EntityClothRecords>,
+    sheet_ids: [str],
+    panel_count: u64,
+    tick: u32,
+    dt: f32,
+    seconds: f32,
+    gravity: pe_math.Vec3,
+    config: ClothConfig,
+    frame: pe_math.Vec3,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    pose_provider: JointPoseTable,
+    poses: PoseMap,
+    mut bone_history: BoneHistory,
+    mut physics: ClothPhysicsWorld,
+    extra_colliders: [Obstacle],
+) -> IndexedFrameOutputs fails { ClothError } {
+    let out = IndexedFrameOutputs.new()
+    let scatter_entries = Vec.new<Option<ScatterEntry>>()
+    let vertices: u64 = panel_count * 56u64
+    let checks: u64 = 0u64
+    let work: u64 = panel_count * 750_000u64
+    let calc_mv = config.max_sheets * 256u64 + config.max_panels * 56u64
+    let max_vertices = if config.vertex_budget.to_u64() > calc_mv { config.vertex_budget.to_u64() } else { calc_mv }
+    let max_work = config.work_budget.to_u64()
+    let max_casts = config.scene_cast_budget.to_u64()
+
+    // Read-only clone of records for collision/authorization lookups
+    let records_ro = pe_codec.SortedMap.with_capacity<EntityClothRecords>(records.len())
+    for i in 0u64..records.len() {
+        if records.key_at(i) is .Some(k) && records.val_at_view(i) is .Some(v) {
+            let _ = records_ro.insert(k.to_owned(), v.clone_rec())
+        }
+    }
+
+    for si in 0u64..sheet_ids.len() {
+        let id = sheet_ids[si]
+        let p = match sheets.remove(id) {
+            .Some(existing) => move existing
+            .None => Sheet.new(id)
+        }
+        let .Some(rec) = records.remove(id) else {
+            let _ = sheets.insert(id.clone(), move p)
+            fail cloth_err("cloth indexed sheet ${id} missing records")
+        }
+        let d = rec.load_data(true)?
+        d.enter(frame)
+        let prev = if p.tick == 0u32 { 0u32 } else { p.topology }
+        let qr_copy: Option<QualityRangeComponent> = match rec.quality_range { .Some(q) => .Some(q.clone_comp()), .None => .None }
+        let saved = p.init(d, qr_copy)?
+        let saved_for_trace: Option<Sheet> = match saved { .Some(sv) => .Some(sv.clone_sheet()), .None => .None }
+        out.quality_trace.commit(p, saved_for_trace, d, mut rec.quality_range, tick, prev)?
+        if !d.surface.active {
+            p.active = false
+            p.restart = true
+            p.m = Metrics.default()
+            p.stats = Measured.default()
+            let _ = sheets.insert(id.clone(), move p)
+            let _ = records.insert(id.clone(), move rec)
+            continue
+        }
+        p.active = true
+        p.stats = Measured.default()
+        p.stats.panels = (sheet_ids.len() + panel_count).to_u32()
+
+        let fabric_comp = match rec.fabric { .Some(fc) => fc.clone_comp(), .None => FabricComponent.default() }
+        let c = PanelFabric.from_component(fabric_comp)
+        c.apply_global_config(config)
+        p.flow.deliver(mut c, p.m, tick)
+        let .Some(pose) = poses.get(id) else {
+            let _ = sheets.insert(id.clone(), move p)
+            let _ = records.insert(id.clone(), move rec)
+            fail cloth_err("cloth sheet ${id} has no pose")
+        }
+        let guarded = distance_prepare(p, mut d, c, pose, tick, gravity, mut rec)?
+        let s = d.surface
+        p.quality = if !s.authority { s.quality } else { 0u32 }
+        p.substeps = if d.distant || (p.quality > 0u32 && d.level != 2u32) { 1u32 } else if s.substeps < 1u32 { 1u32 } else { s.substeps }
+        p.iterations = if d.distant || (p.quality > 0u32 && d.level != 2u32) { 1u32 } else if s.iterations < 1u32 { 1u32 } else { s.iterations }
+        p.limit = s.contact_budget
+        let passes = p.substeps.to_u64() * p.iterations.to_u64()
+        let obs_cnt: u64 = (if c.collide_owner { 1u64 } else { 0u64 })
+            + (if c.supports0.is_some() { 1u64 } else { 0u64 })
+            + (if c.supports1.is_some() { 1u64 } else { 0u64 })
+        let continuous_u: u64 = if s.continuous { 1u64 } else { 0u64 }
+        let scene_u: u64 = if s.scene_contact { 1u64 } else { 0u64 }
+        let self_u: u64 = if s.self_contact { 1u64 } else { 0u64 }
+        let pn = p.n.to_u64()
+        let tris = s.triangles.to_u64()
+        let extra_contacts: u64 = if p.limit > 128u32 { (p.limit - 128u32).to_u64() } else { 0u64 }
+        let sheet_work = 68_000u64
+            + extra_contacts * 3200u64
+            + pn * 4800u64
+            + tris * 1950u64
+            + passes * (s.edges.to_u64() * 520u64 + s.bends.to_u64() * 770u64 + p.seams.to_u64() * 500u64)
+            + p.substeps.to_u64() * (
+                pn * (1300u64 + obs_cnt * (640u64 + continuous_u * 1400u64) + scene_u * 850u64)
+                + continuous_u * obs_cnt * (pn * 170u64 + tris * 1380u64)
+                + self_u * pn * tris * 780u64
+            )
+        p.stats.work = if sheet_work > 4_294_967_295u64 { 4_294_967_295u32 } else { sheet_work.to_u32() }
+        vertices += pn
+        work += sheet_work
+        checks += scene_u * pn * p.substeps.to_u64()
+        if vertices > max_vertices {
+            let _ = sheets.insert(id.clone(), move p); let _ = records.insert(id.clone(), move rec)
+            fail cloth_err("cloth active vertices ${vertices} exceeds budget ${max_vertices}")
+        }
+        if work > max_work {
+            let _ = sheets.insert(id.clone(), move p); let _ = records.insert(id.clone(), move rec)
+            fail cloth_err("cloth work ${work} exceeds budget ${max_work}")
+        }
+        if checks > max_casts {
+            let _ = sheets.insert(id.clone(), move p); let _ = records.insert(id.clone(), move rec)
+            fail cloth_err("cloth scene casts ${checks} exceeds budget ${max_casts}")
+        }
+
+        let slot = out.sheet_bases.len()
+        let max_v = if p.n > d.display { p.n } else { d.display }
+        let layout = SheetLayout.for_counts(max_v, p.triangles, p.rv, p.rf, d.display > 0u32)
+        p.packet_bytes = layout.byte_len().to_u32()
+        let packet = zero_deformation_packet(layout)
+        let normal = Vec.filled<pe_math.Vec3>(p.n.to_u64(), pe_math.Vec3.zero())
+        let prior = if d.playback.enabled {
+            restore_playback(mut p, d, tick, dt, layout, mut packet, mut normal)?
+        } else {
+            surface_advance(
+                mut p, c, d, tick, dt, seconds, gravity, config.wind_coupling,
+                stage, atmo, pose_provider, records_ro, extra_colliders,
+                pose, poses, mut bone_history, mut physics, layout, mut packet, mut normal,
+            )?
+        }
+        out.quality_motion.finish(mut p, d, guarded)
+        p.pack_packet(c, d, slot, layout, mut packet, normal.view_of(), prior)
+        let qr_pres: Option<QualityRangeComponent> = match rec.quality_range { .Some(q) => .Some(q.clone_comp()), .None => .None }
+        levels_presentation(p, saved, d, qr_pres, prev, mut packet, normal.view_of())?
+        let base = out.gpu_words.len().to_u32()
+        out.sheet_bases.push(base)
+        for wi in 0u64..packet.len() { out.gpu_words.push(packet[wi]) }
+        out.timeline.push(build_timeline(p, d))
+        if d.emblem is .Some(rows) {
+            while out.emblems.len() <= slot { out.emblems.push([0u32; 36]) }
+            out.emblems[slot][0u64] = tick
+            out.emblems[slot][1u64] = fnv1a_32(p.owner)
+            out.emblems[slot][2u64] = p.topology
+            out.emblems[slot][3u64] = 1u32
+            for ri in 0u64..32u64 { out.emblems[slot][4u64 + ri] = rows[ri] }
+        }
+        if d.scatter.count > 0u32 {
+            let sc_slot = d.scatter.slot.to_u64()
+            while scatter_entries.len() <= sc_slot { scatter_entries.push(.None) }
+            if scatter_entries[sc_slot].is_some() {
+                let _ = sheets.insert(id.clone(), move p); let _ = records.insert(id.clone(), move rec)
+                fail cloth_err("duplicate cloth Scatter slot ${sc_slot}")
+            }
+            let count = d.scatter.count.to_u64()
+            let map = Vec.with_capacity<u32>(count)
+            for k in 0u64..count {
+                let idx = d.scatter.map[k]
+                if idx != 0xffff_ffffu32 && idx >= p.rv {
+                    let _ = sheets.insert(id.clone(), move p); let _ = records.insert(id.clone(), move rec)
+                    fail cloth_err("cloth Scatter index exceeds render vertex count")
+                }
+                map.push(idx)
+            }
+            scatter_entries[sc_slot] = .Some(ScatterEntry {
+                sheet_base: base, sheet_slot: slot.to_u32(), owner_tok: fnv1a_32(p.owner), map: move map,
+            })
+        }
+        if d.scatter.count == 0u32 || d.surface.overlay != 0u32 {
+            let faces = if d.surface.overlay == 2u32 || d.surface.overlay == 5u32 { p.triangles } else { p.rf }
+            let groups = (faces + 31u32) / 32u32
+            for g in 0u32..groups {
+                out.draw_ranges.push([base, g * 32u32])
+            }
+        }
+        out.edge_curves.panel(slot, p, d)?
+
+        if rec.fabric is .Some(fab_v) {
+            let fab = fab_v.clone_comp()
+            if p.authority {
+                fab.air = p.m.air.to_array()
+                fab.reaction = p.m.reaction.to_array()
+                fab.strain = p.m.strain
+                fab.contacts = p.m.contacts
+                fab.torn = p.broken
+                fab.opening = p.m.opening
+            } else {
+                fab.air = [0.0f32, 0.0f32, 0.0f32]
+                fab.reaction = [0.0f32, 0.0f32, 0.0f32]
+                fab.strain = [0.0f32, 0.0f32, 0.0f32]
+                fab.contacts = 0u32
+                fab.torn = 0u32
+                fab.opening = 0.0f32
+            }
+            rec.fabric = .Some(move fab)
+        }
+        let _ = sheets.insert(id.clone(), move p)
+        let _ = records.insert(id.clone(), move rec)
+    }
+
+    out.edge_curves.finalize()
+    let (sc_words, sc_slots, sc_stride, sc_verts) = pack_scatter_gpu(scatter_entries.view_of())
+    out.scatter_gpu_words = move sc_words
+    out.scatter_slots = sc_slots
+    out.scatter_slot_stride = sc_stride
+    out.scatter_total_verts = sc_verts
+    out
+}

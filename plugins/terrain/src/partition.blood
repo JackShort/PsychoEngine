@@ -1,0 +1,1924 @@
+/// Watertight spatial mesh partition builder with pure-Blood border-locked
+/// adaptive QEM simplification (`TerrainMeshopt: art.MeshoptSeam`), Forsyth
+/// vertex-cache & vertex-fetch optimization, `VIZ3` visual model streams, and
+/// static `Shape::Mesh` collision generation.
+///
+/// Exact 1:1 port of `plugins/terrain/src/partition.rs` + wire-compatible `VIZ3`.
+namespace pe_terrain
+
+/// Minimum and maximum per-axis grid cell counts for a single spatial partition.
+const MIN_PARTITION_CELLS: u64 = 8u64
+pub const MAX_PARTITION_CELLS: u64 = 256u64
+
+/// Target triangle ceiling for each partition's static `Shape::Mesh` collider.
+pub const MAX_COLLISION_TRIANGLES_PER_PARTITION: u64 = 65_536u64
+
+/// Maximum u16 mesh vertex count matching `world::physics::MAX_MESH_VERTICES`.
+pub const MAX_MESH_VERTICES: u64 = 65_535u64
+
+/// `VIZ3` visual stream magic (`u32::from_le_bytes(*b"VIZ3")`) and exact `ModelVertex` stride (44B).
+pub const VIZ3_MAGIC: u32 = 0x335a4956u32
+pub const VIZ3_VERTEX_BYTES: u64 = 44u64
+
+// ---------------------------------------------------------------------------
+// Visual Model & `VIZ3` Stream Structures (Wire-Compatible with `art::visual`)
+// ---------------------------------------------------------------------------
+
+pub struct TerrainPieceMaterial {
+    pub color: [f32; 4]
+    pub roughness: f32
+    pub metallic: f32
+    pub material_ref: Option<str>
+}
+
+pub fn TerrainPieceMaterial.default() -> TerrainPieceMaterial {
+    TerrainPieceMaterial {
+        color: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        roughness: 0.85f32
+        metallic: 0.0f32
+        material_ref: .None
+    }
+}
+
+pub struct TerrainPiece {
+    pub first_index: u32
+    pub index_count: u32
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub material: TerrainPieceMaterial
+    pub material_name: Option<str>
+}
+
+pub struct TerrainStream {
+    pub vertices: Vec<art.ModelVertex>
+    pub indices: Vec<u32>
+}
+
+pub fn TerrainStream.empty() -> TerrainStream {
+    TerrainStream {
+        vertices: Vec.new<art.ModelVertex>()
+        indices: Vec.new<u32>()
+    }
+}
+
+pub fn TerrainStream.validate(s: TerrainStream) -> () fails { TerrainError } {
+    if s.vertices.is_empty() {
+        fail terrain_err("visual stream has no vertices")
+    }
+    if s.indices.is_empty() || (s.indices.len() % 3u64) != 0u64 {
+        fail terrain_err("visual stream index count must be a positive multiple of 3")
+    }
+    let nv = s.vertices.len().to_u32()
+    for i in 0u64..s.indices.len() {
+        if s.indices[i] >= nv {
+            fail terrain_err("visual stream index out of range")
+        }
+    }
+    for i in 0u64..s.vertices.len() {
+        let p = s.vertices[i].pos
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail terrain_err("visual stream vertex position is non-finite")
+        }
+    }
+    ()
+}
+
+pub fn TerrainStream.byte_len(s: TerrainStream) -> u64 {
+    if s.vertices.is_empty() {
+        return 0u64
+    }
+    16u64 + s.vertices.len() * VIZ3_VERTEX_BYTES + s.indices.len() * 4u64
+}
+
+/// Write canonical `VIZ3` wire bytes matching `crates/art/src/visual.rs::Stream::write`.
+pub fn TerrainStream.write(s: TerrainStream, mut out: Vec<u8>) {
+    if s.vertices.is_empty() { return }
+    art.push_u32_le(mut out, VIZ3_MAGIC)
+    art.push_u32_le(mut out, s.vertices.len().to_u32())
+    art.push_u32_le(mut out, s.indices.len().to_u32())
+    art.push_u32_le(mut out, 0u32) // animation keys count = 0
+    for i in 0u64..s.vertices.len() {
+        art.push_model_vertex_le(mut out, s.vertices[i])
+    }
+    for i in 0u64..s.indices.len() {
+        art.push_u32_le(mut out, s.indices[i])
+    }
+}
+
+/// Read canonical `VIZ3` wire bytes.
+pub fn TerrainStream.read(bytes: [u8]) -> TerrainStream fails { TerrainError } {
+    if bytes.is_empty() {
+        return TerrainStream.empty()
+    }
+    if bytes.len() < 16u64 {
+        fail terrain_err("VIZ3 stream truncated header")
+    }
+    let magic = art.read_u32_le(bytes, 0u64)
+    if magic != VIZ3_MAGIC {
+        fail terrain_err("VIZ3 stream magic mismatch")
+    }
+    let nv = art.read_u32_le(bytes, 4u64).to_u64()
+    let ni = art.read_u32_le(bytes, 8u64).to_u64()
+    let nk = art.read_u32_le(bytes, 12u64).to_u64()
+    if nk != 0u64 {
+        fail terrain_err("terrain VIZ3 stream does not carry animation keys")
+    }
+    let expected = 16u64 + nv * VIZ3_VERTEX_BYTES + ni * 4u64
+    if bytes.len() < expected {
+        fail terrain_err("VIZ3 stream truncated body")
+    }
+    let verts = Vec.with_capacity<art.ModelVertex>(nv)
+    let off: u64 = 16u64
+    for _ in 0u64..nv {
+        let px = art.read_f32_le(bytes, off)
+        let py = art.read_f32_le(bytes, off + 4u64)
+        let pz = art.read_f32_le(bytes, off + 8u64)
+        let normal: [i8; 4] = [
+            bytes[off + 12u64].to_i8(),
+            bytes[off + 13u64].to_i8(),
+            bytes[off + 14u64].to_i8(),
+            bytes[off + 15u64].to_i8(),
+        ]
+        let color: [u8; 4] = [
+            bytes[off + 16u64],
+            bytes[off + 17u64],
+            bytes[off + 18u64],
+            bytes[off + 19u64],
+        ]
+        let j0 = bytes[off + 20u64].to_u16() | (bytes[off + 21u64].to_u16() << 8u16)
+        let j1 = bytes[off + 22u64].to_u16() | (bytes[off + 23u64].to_u16() << 8u16)
+        let j2 = bytes[off + 24u64].to_u16() | (bytes[off + 25u64].to_u16() << 8u16)
+        let j3 = bytes[off + 26u64].to_u16() | (bytes[off + 27u64].to_u16() << 8u16)
+        let u = art.read_f32_le(bytes, off + 28u64)
+        let v = art.read_f32_le(bytes, off + 32u64)
+        let weights: [u8; 4] = [
+            bytes[off + 36u64],
+            bytes[off + 37u64],
+            bytes[off + 38u64],
+            bytes[off + 39u64],
+        ]
+        let tangent: [i8; 4] = [
+            bytes[off + 40u64].to_i8(),
+            bytes[off + 41u64].to_i8(),
+            bytes[off + 42u64].to_i8(),
+            bytes[off + 43u64].to_i8(),
+        ]
+        verts.push(art.ModelVertex {
+            pos: [px, py, pz]
+            normal
+            color
+            joints: [j0, j1, j2, j3]
+            uv: [u, v]
+            weights
+            tangent
+        })
+        off += VIZ3_VERTEX_BYTES
+    }
+    let inds = Vec.with_capacity<u32>(ni)
+    for _ in 0u64..ni {
+        inds.push(art.read_u32_le(bytes, off))
+        off += 4u64
+    }
+    let st = TerrainStream { vertices: move verts, indices: move inds }
+    st.validate()?
+    st
+}
+
+pub fn TerrainPiece.measure(stream: TerrainStream, first_index: u32) -> TerrainPiece fails { TerrainError } {
+    if stream.vertices.is_empty() || stream.indices.is_empty() {
+        fail terrain_err("cannot measure empty visual stream")
+    }
+    let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..stream.vertices.len() {
+        let p = stream.vertices[i].pos
+        for k in 0u64..3u64 {
+            lo[k] = pe_math.f32_min(lo[k], p[k])
+            hi[k] = pe_math.f32_max(hi[k], p[k])
+        }
+    }
+    TerrainPiece {
+        first_index
+        index_count: stream.indices.len().to_u32()
+        min: lo
+        max: hi
+        material: TerrainPieceMaterial.default()
+        material_name: .None
+    }
+}
+
+pub struct TerrainModel {
+    pub source: str
+    pub pieces: Vec<TerrainPiece>
+}
+
+pub fn TerrainModel.validate(m: TerrainModel, s: TerrainStream) -> () fails { TerrainError } {
+    if m.pieces.is_empty() {
+        fail terrain_err("terrain model has no pieces")
+    }
+    let ni = s.indices.len().to_u32()
+    for i in 0u64..m.pieces.len() {
+        let pc = m.pieces[i]
+        if pc.index_count == 0u32 || (pc.index_count % 3u32) != 0u32 {
+            fail terrain_err("terrain piece index count invalid")
+        }
+        if pc.first_index.to_u64() + pc.index_count.to_u64() > ni.to_u64() {
+            fail terrain_err("terrain piece index range out of bounds")
+        }
+    }
+    ()
+}
+
+pub fn TerrainModel.to_json(m: TerrainModel) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "source", jstr(m.source))
+    let pcs = Vec.with_capacity<std.json.Value>(m.pieces.len())
+    for i in 0u64..m.pieces.len() {
+        let pc = m.pieces[i]
+        let pks = Vec.new<str>()
+        let pvs = Vec.new<std.json.Value>()
+        jpush_kv(mut pks, mut pvs, "firstIndex", ju64(pc.first_index.to_u64()))
+        jpush_kv(mut pks, mut pvs, "indexCount", ju64(pc.index_count.to_u64()))
+        jpush_kv(mut pks, mut pvs, "min", jvec3(pc.min))
+        jpush_kv(mut pks, mut pvs, "max", jvec3(pc.max))
+        let mks = Vec.new<str>()
+        let mvs = Vec.new<std.json.Value>()
+        let col = Vec.with_capacity<std.json.Value>(4u64)
+        for k in 0u64..4u64 { col.push(jf32(pc.material.color[k])) }
+        jpush_kv(mut mks, mut mvs, "color", jlist(move col))
+        jpush_kv(mut mks, mut mvs, "roughness", jf32(pc.material.roughness))
+        jpush_kv(mut mks, mut mvs, "metallic", jf32(pc.material.metallic))
+        if pc.material.material_ref is .Some(mr) {
+            jpush_kv(mut mks, mut mvs, "materialRef", jstr(mr))
+        }
+        jpush_kv(mut pks, mut pvs, "material", jobj(move mks, move mvs))
+        if pc.material_name is .Some(mn) {
+            jpush_kv(mut pks, mut pvs, "materialName", jstr(mn))
+        }
+        pcs.push(jobj(move pks, move pvs))
+    }
+    jpush_kv(mut ks, mut vs, "pieces", jlist(move pcs))
+    jobj(move ks, move vs)
+}
+
+pub struct TerrainImported {
+    pub model: TerrainModel
+    pub stream: TerrainStream
+    pub detail: TerrainStream
+}
+
+/// Cooked visual (`VIZ3`) and collision (`Shape::Mesh`) payload for one spatial partition.
+pub struct CookedPartition {
+    pub coord: PartitionCoord
+    pub anchor: [f32; 3]
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+    pub slot_indices: [u64; 4]
+    pub imported: TerrainImported
+    pub collision_vertices: Vec<[f32; 3]>
+    pub collision_triangles: Vec<[u16; 3]>
+    pub collision_surfaces: Vec<str>
+    pub collision_triangle_surfaces: Vec<u16>
+    pub vertex_count: u64
+    pub triangle_count: u64
+    pub raw_triangle_count: u64
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Border-Locked QEM Simplifier & Cache Optimizer (`TerrainMeshopt`)
+// Implements `art.MeshoptSeam` with zero FFI and bit-exact determinism.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct TerrainMeshopt {}
+
+@derive(Eq)
+priv struct Quadric {
+    a00: f64
+    a01: f64
+    a02: f64
+    a03: f64
+    a11: f64
+    a12: f64
+    a13: f64
+    a22: f64
+    a23: f64
+    a33: f64
+    weight: f64
+}
+
+priv fn Quadric.zero() -> Quadric {
+    Quadric {
+        a00: 0.0f64, a01: 0.0f64, a02: 0.0f64, a03: 0.0f64,
+        a11: 0.0f64, a12: 0.0f64, a13: 0.0f64,
+        a22: 0.0f64, a23: 0.0f64, a33: 0.0f64,
+        weight: 0.0f64,
+    }
+}
+
+@deterministic
+@inline
+priv fn Quadric.add_plane(mut q: Quadric, nx: f64, ny: f64, nz: f64, d: f64, w: f64) {
+    q.a00 += nx * nx * w
+    q.a01 += nx * ny * w
+    q.a02 += nx * nz * w
+    q.a03 += nx * d * w
+    q.a11 += ny * ny * w
+    q.a12 += ny * nz * w
+    q.a13 += ny * d * w
+    q.a22 += nz * nz * w
+    q.a23 += nz * d * w
+    q.a33 += d * d * w
+    q.weight += w
+}
+
+@deterministic
+@inline
+priv fn Quadric.add_other(mut q: Quadric, o: Quadric) {
+    q.a00 += o.a00; q.a01 += o.a01; q.a02 += o.a02; q.a03 += o.a03
+    q.a11 += o.a11; q.a12 += o.a12; q.a13 += o.a13
+    q.a22 += o.a22; q.a23 += o.a23; q.a33 += o.a33
+    q.weight += o.weight
+}
+
+@deterministic
+@inline
+priv fn Quadric.eval(q: Quadric, x: f64, y: f64, z: f64) -> f64 {
+    let e = q.a00 * x * x
+        + 2.0f64 * q.a01 * x * y
+        + 2.0f64 * q.a02 * x * z
+        + 2.0f64 * q.a03 * x
+        + q.a11 * y * y
+        + 2.0f64 * q.a12 * y * z
+        + 2.0f64 * q.a13 * y
+        + q.a22 * z * z
+        + 2.0f64 * q.a23 * z
+        + q.a33
+    let raw = if e > 0.0f64 { e } else { 0.0f64 }
+    if q.weight > 1.0e-12f64 { raw / q.weight } else { 0.0f64 }
+}
+
+@derive(Copy, Eq)
+priv struct CollapseCand {
+    err_key: u32
+    err: f32
+    src: u32
+    dst: u32
+    src_ver: u32
+    dst_ver: u32
+}
+
+@inline
+priv fn collapse_cand_lt(a: CollapseCand, b: CollapseCand) -> bool {
+    if a.err_key != b.err_key { return a.err_key < b.err_key }
+    if a.src != b.src { return a.src < b.src }
+    a.dst < b.dst
+}
+
+priv struct CollapseHeap {
+    data: Vec<CollapseCand>
+}
+
+priv fn CollapseHeap.new(cap: u64) -> CollapseHeap {
+    CollapseHeap { data: Vec.with_capacity<CollapseCand>(cap) }
+}
+
+priv fn CollapseHeap.push(mut h: CollapseHeap, item: CollapseCand) {
+    h.data.push(item)
+    let i = h.data.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if collapse_cand_lt(h.data[i], h.data[p]) {
+            let tmp = h.data[i]
+            h.data[i] = h.data[p]
+            h.data[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn CollapseHeap.pop(mut h: CollapseHeap) -> Option<CollapseCand> {
+    if h.data.is_empty() { return .None }
+    let top = h.data[0u64]
+    let last_opt: Option<CollapseCand> = try { .Some(h.data.pop()?) } catch { std.NotFound { .. } => .None }
+    if !h.data.is_empty() {
+        if last_opt is .Some(last) {
+            h.data[0u64] = last
+            let n = h.data.len()
+            let i: u64 = 0u64
+            while true {
+                let l = i * 2u64 + 1u64
+                if l >= n { break }
+                let r = l + 1u64
+                let best = if r < n && collapse_cand_lt(h.data[r], h.data[l]) { r } else { l }
+                if collapse_cand_lt(h.data[best], h.data[i]) {
+                    let tmp = h.data[i]
+                    h.data[i] = h.data[best]
+                    h.data[best] = tmp
+                    i = best
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    .Some(top)
+}
+
+@inline
+pub fn edge_key_u64(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+/// Deterministic sorted edge->triangle adjacency lookup table (O(E log E) build, O(log E) query).
+@derive(Copy, Eq)
+pub struct EdgeTriEntry {
+    pub key: u64
+    pub tri: u64
+}
+
+@inline
+priv fn edge_tri_lt(a: EdgeTriEntry, b: EdgeTriEntry) -> bool {
+    if a.key != b.key { return a.key < b.key }
+    a.tri < b.tri
+}
+
+pub fn sort_edge_tris(mut arr: Vec<EdgeTriEntry>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while true {
+            let child = root * 2u64 + 1u64
+            if child >= n { break }
+            let swap_i = root
+            if edge_tri_lt(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1u64 < n && edge_tri_lt(arr[swap_i], arr[child + 1u64]) { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            let tmp = arr[root]; arr[root] = arr[swap_i]; arr[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = arr[end]; arr[end] = arr[0u64]; arr[0u64] = tmp
+        let root: u64 = 0u64
+        while true {
+            let child = root * 2u64 + 1u64
+            if child >= end { break }
+            let swap_i = root
+            if edge_tri_lt(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1u64 < end && edge_tri_lt(arr[swap_i], arr[child + 1u64]) { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            let t2 = arr[root]; arr[root] = arr[swap_i]; arr[swap_i] = t2
+            root = swap_i
+        }
+    }
+}
+
+pub fn build_edge_tri_table(indices: [u32], tri_count: u64) -> Vec<EdgeTriEntry> {
+    let entries = Vec.with_capacity<EdgeTriEntry>(tri_count * 3u64)
+    for t in 0u64..tri_count {
+        let a = indices[t * 3u64]
+        let b = indices[t * 3u64 + 1u64]
+        let c = indices[t * 3u64 + 2u64]
+        entries.push(EdgeTriEntry { key: edge_key_u64(a, b), tri: t })
+        entries.push(EdgeTriEntry { key: edge_key_u64(b, c), tri: t })
+        entries.push(EdgeTriEntry { key: edge_key_u64(c, a), tri: t })
+    }
+    sort_edge_tris(mut entries)
+    entries
+}
+
+pub fn find_edge_tri_range(table: [EdgeTriEntry], key: u64) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if table[mid].key < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    let start = lo
+    let end = start
+    while end < table.len() && table[end].key == key { end += 1u64 }
+    (start, end)
+}
+
+@deterministic
+priv fn eval_collapse_error(
+    src: u64,
+    dst: u64,
+    pos: [f32],
+    attr: [f32],
+    weights: [f32],
+    attr_count: u64,
+    q_src: Quadric,
+) -> f32 {
+    let px = pos[dst * 3u64].to_f64()
+    let py = pos[dst * 3u64 + 1u64].to_f64()
+    let pz = pos[dst * 3u64 + 2u64].to_f64()
+    let geom_err2 = q_src.eval(px, py, pz)
+    let attr_err2: f64 = 0.0f64
+    if attr_count > 0u64 && weights.len() >= attr_count && attr.len() >= (src + 1u64) * attr_count && attr.len() >= (dst + 1u64) * attr_count {
+        let sx = pos[src * 3u64].to_f64()
+        let sy = pos[src * 3u64 + 1u64].to_f64()
+        let sz = pos[src * 3u64 + 2u64].to_f64()
+        let edge_len2 = (px - sx) * (px - sx) + (py - sy) * (py - sy) + (pz - sz) * (pz - sz)
+        let attr_scale = if edge_len2 > 1.0e-6f64 { edge_len2 } else { 1.0e-6f64 }
+        for k in 0u64..attr_count {
+            let w = weights[k].to_f64()
+            if w > 0.0f64 {
+                let da = (attr[src * attr_count + k] - attr[dst * attr_count + k]).to_f64() * w
+                attr_err2 += da * da * attr_scale
+            }
+        }
+    }
+    let total = geom_err2 + attr_err2
+    if total <= 0.0f64 || !std.f64.is_finite(total) {
+        0.0f32
+    } else {
+        std.f64.sqrt(total).to_f32()
+    }
+}
+
+@deterministic
+priv fn check_collapse_safe(
+    src: u32,
+    dst: u32,
+    pos: [f32],
+    v_tris_src: [u32],
+    v_tris_dst: [u32],
+    tri_alive: [bool],
+    tri_v: [[u32; 3]],
+) -> bool {
+    let p_dst = pe_math.Vec3.new(
+        pos[dst.to_u64() * 3u64],
+        pos[dst.to_u64() * 3u64 + 1u64],
+        pos[dst.to_u64() * 3u64 + 2u64],
+    )
+    for ti in 0u64..v_tris_src.len() {
+        let t = v_tris_src[ti].to_u64()
+        if !tri_alive[t] { continue }
+        let tv = tri_v[t]
+        let a = tv[0u64]
+        let b = tv[1u64]
+        let c = tv[2u64]
+        if a == dst || b == dst || c == dst { continue }
+
+        let pa = pe_math.Vec3.new(pos[a.to_u64() * 3u64], pos[a.to_u64() * 3u64 + 1u64], pos[a.to_u64() * 3u64 + 2u64])
+        let pb = pe_math.Vec3.new(pos[b.to_u64() * 3u64], pos[b.to_u64() * 3u64 + 1u64], pos[b.to_u64() * 3u64 + 2u64])
+        let pc = pe_math.Vec3.new(pos[c.to_u64() * 3u64], pos[c.to_u64() * 3u64 + 1u64], pos[c.to_u64() * 3u64 + 2u64])
+        let old_cross = pb.sub(pa).cross(pc.sub(pa))
+        let old_len2 = old_cross.length_squared()
+
+        let na = if a == src { p_dst } else { pa }
+        let nb = if b == src { p_dst } else { pb }
+        let nc = if c == src { p_dst } else { pc }
+        let new_cross = nb.sub(na).cross(nc.sub(na))
+        let new_len2 = new_cross.length_squared()
+        if new_len2 < 1.0e-12f32 {
+            return false
+        }
+        if old_len2 >= 1.0e-12f32 {
+            let dot = old_cross.dot(new_cross)
+            if dot <= 0.0f32 || dot * dot < 0.04f32 * old_len2 * new_len2 {
+                return false
+            }
+        }
+
+        // Prevent creating a duplicate triangle with existing live triangles on `dst`.
+        let n0 = if a == src { dst } else { a }
+        let n1 = if b == src { dst } else { b }
+        let n2 = if c == src { dst } else { c }
+        for dj in 0u64..v_tris_dst.len() {
+            let dt = v_tris_dst[dj].to_u64()
+            if !tri_alive[dt] || dt == t { continue }
+            let dtv = tri_v[dt]
+            let same0 = dtv[0u64] == n0 || dtv[1u64] == n0 || dtv[2u64] == n0
+            let same1 = dtv[0u64] == n1 || dtv[1u64] == n1 || dtv[2u64] == n1
+            let same2 = dtv[0u64] == n2 || dtv[1u64] == n2 || dtv[2u64] == n2
+            if same0 && same1 && same2 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+impl art.MeshoptSeam for TerrainMeshopt {
+    fn build_meshlets_bound(_o: Self, index_count: u64, max_vertices: u64, max_triangles: u64) -> u64 {
+        let tri_count = index_count / 3u64
+        if tri_count == 0u64 || max_vertices < 3u64 || max_triangles == 0u64 {
+            return 0u64
+        }
+        let max_verts_per_meshlet = max_vertices - 2u64
+        let by_tris = art.div_ceil_u64(tri_count, max_triangles)
+        let by_verts = art.div_ceil_u64(tri_count, max_verts_per_meshlet)
+        art.max_u64(by_tris, by_verts)
+    }
+
+    /// Deterministic Forsyth-style linear-speed vertex cache optimizer (32-entry LRU).
+    fn optimize_vertex_cache(_o: Self, src: [u32], vertex_count: u64) -> Vec<u32> {
+        let tri_count = src.len() / 3u64
+        if tri_count <= 2u64 || vertex_count == 0u64 {
+            let out = Vec.with_capacity<u32>(src.len())
+            for i in 0u64..src.len() { out.push(src[i]) }
+            return out
+        }
+
+        // Build per-vertex triangle adjacency in CSR format.
+        let valence = Vec.filled<u32>(vertex_count, 0u32)
+        for i in 0u64..(tri_count * 3u64) {
+            let v = src[i].to_u64()
+            if v < vertex_count {
+                valence[v] += 1u32
+            }
+        }
+        let offsets = Vec.filled<u32>(vertex_count + 1u64, 0u32)
+        let sum: u32 = 0u32
+        for v in 0u64..vertex_count {
+            offsets[v] = sum
+            sum += valence[v]
+        }
+        offsets[vertex_count] = sum
+        let cursor = Vec.with_capacity<u32>(vertex_count)
+        for v in 0u64..vertex_count { cursor.push(offsets[v]) }
+        let adj = Vec.filled<u32>(sum.to_u64(), 0u32)
+        for t in 0u64..tri_count {
+            for k in 0u64..3u64 {
+                let v = src[t * 3u64 + k].to_u64()
+                if v < vertex_count {
+                    let pos = cursor[v].to_u64()
+                    adj[pos] = t.to_u32()
+                    cursor[v] += 1u32
+                }
+            }
+        }
+
+        let cache_size: u64 = 32u64
+        let cache = Vec.filled<u32>(cache_size, std.u32.MAX)
+        let cache_len: u64 = 0u64
+        let cache_pos = Vec.filled<i32>(vertex_count, -1i32)
+        let emitted = Vec.filled<bool>(tri_count, false)
+        let out = Vec.with_capacity<u32>(tri_count * 3u64)
+
+        let next_scan: u64 = 0u64
+        let emitted_count: u64 = 0u64
+
+        while emitted_count < tri_count {
+            // Find best unemitted triangle adjacent to any cached vertex.
+            let best_tri: u64 = std.u64.MAX
+            let best_score: f32 = -1.0f32
+
+            for ci in 0u64..cache_len {
+                let v = cache[ci].to_u64()
+                let s0 = offsets[v].to_u64()
+                let s1 = offsets[v + 1u64].to_u64()
+                for ai in s0..s1 {
+                    let t = adj[ai].to_u64()
+                    if emitted[t] { continue }
+                    let sc: f32 = 0.0f32
+                    for k in 0u64..3u64 {
+                        let tv = src[t * 3u64 + k].to_u64()
+                        if tv < vertex_count {
+                            let cp = cache_pos[tv]
+                            if cp >= 0i32 {
+                                sc += 1.0f32 - (cp.to_f32() / 32.0f32) * 0.75f32
+                            }
+                            let val = valence[tv]
+                            if val == 1u32 {
+                                sc += 2.0f32
+                            } else if val > 0u32 {
+                                sc += 1.0f32 / val.to_f32()
+                            }
+                        }
+                    }
+                    if sc > best_score || (sc == best_score && t < best_tri) {
+                        best_score = sc
+                        best_tri = t
+                    }
+                }
+            }
+
+            if best_tri == std.u64.MAX {
+                while next_scan < tri_count && emitted[next_scan] {
+                    next_scan += 1u64
+                }
+                if next_scan >= tri_count { break }
+                best_tri = next_scan
+            }
+
+            emitted[best_tri] = true
+            emitted_count += 1u64
+            let a = src[best_tri * 3u64]
+            let b = src[best_tri * 3u64 + 1u64]
+            let c = src[best_tri * 3u64 + 2u64]
+            out.push(a); out.push(b); out.push(c)
+
+            let tri_vs: [u32; 3] = [a, b, c]
+            for k in 0u64..3u64 {
+                let v = tri_vs[k]
+                let vu = v.to_u64()
+                if vu >= vertex_count { continue }
+                if valence[vu] > 0u32 { valence[vu] -= 1u32 }
+                let cp = cache_pos[vu]
+                let limit = if cp >= 0i32 {
+                    cp.to_u64()
+                } else if cache_len < cache_size {
+                    let old_len = cache_len
+                    cache_len += 1u64
+                    old_len
+                } else {
+                    let evicted = cache[cache_size - 1u64]
+                    if evicted != std.u32.MAX && evicted.to_u64() < vertex_count {
+                        cache_pos[evicted.to_u64()] = -1i32
+                    }
+                    cache_size - 1u64
+                }
+                let j = limit
+                while j > 0u64 {
+                    let prev_v = cache[j - 1u64]
+                    cache[j] = prev_v
+                    if prev_v != std.u32.MAX && prev_v.to_u64() < vertex_count {
+                        cache_pos[prev_v.to_u64()] = j.to_i32()
+                    }
+                    j -= 1u64
+                }
+                cache[0u64] = v
+                cache_pos[vu] = 0i32
+            }
+        }
+
+        out
+    }
+
+    fn optimize_vertex_cache_fifo(o: Self, src: [u32], vertex_count: u64, _cache_size: u32) -> Vec<u32> {
+        o.optimize_vertex_cache(src, vertex_count)
+    }
+
+    /// Pure-Blood deterministic border-locked half-edge QEM simplifier with attribute error.
+    fn simplify_with_attributes(
+        _o: Self,
+        idx: [u32],
+        pos: [f32],
+        attr: [f32],
+        weights: [f32],
+        locks: [u8],
+        spec: art.MeshoptSimplifySpec,
+    ) -> (Vec<u32>, art.MeshoptSimplifyResult) {
+        let tri_count = idx.len() / 3u64
+        let vcount = spec.vertex_count.to_u64()
+        let target_idx = spec.target_index_count.to_u64()
+        if tri_count == 0u64 || vcount == 0u64 || idx.len() <= target_idx || pos.len() < vcount * 3u64 {
+            let out = Vec.with_capacity<u32>(idx.len())
+            for i in 0u64..idx.len() { out.push(idx[i]) }
+            return (
+                move out,
+                art.MeshoptSimplifyResult {
+                    out_index_count: idx.len().to_u32()
+                    result_error: 0.0f32
+                    status: 0i32
+                },
+            )
+        }
+
+        let lock_border = (spec.options & art.MESHOPT_OPT_LOCK_BORDER) != 0u32
+        let err_absolute = (spec.options & art.MESHOPT_OPT_ERROR_ABSOLUTE) != 0u32
+        let attr_count = spec.attribute_count.to_u64()
+
+        // Compute mesh bounding extent for relative error scaling.
+        let min_x = pos[0u64]; let max_x = pos[0u64]
+        let min_y = pos[1u64]; let max_y = pos[1u64]
+        let min_z = pos[2u64]; let max_z = pos[2u64]
+        for v in 1u64..vcount {
+            let x = pos[v * 3u64]; let y = pos[v * 3u64 + 1u64]; let z = pos[v * 3u64 + 2u64]
+            min_x = pe_math.f32_min(min_x, x); max_x = pe_math.f32_max(max_x, x)
+            min_y = pe_math.f32_min(min_y, y); max_y = pe_math.f32_max(max_y, y)
+            min_z = pe_math.f32_min(min_z, z); max_z = pe_math.f32_max(max_z, z)
+        }
+        let extent = pe_math.f32_max(
+            pe_math.f32_max(max_x - min_x, max_y - min_y),
+            pe_math.f32_max(max_z - min_z, 1.0e-3f32),
+        )
+        let max_error = if err_absolute { spec.target_error } else { spec.target_error * extent }
+
+        // Vertex locks: explicit locks + open boundary vertices when LockBorder is set.
+        let locked = Vec.filled<bool>(vcount, false)
+        for v in 0u64..vcount {
+            if v < locks.len() && locks[v] != 0u8 {
+                locked[v] = true
+            }
+        }
+
+        let tri_v = Vec.with_capacity<[u32; 3]>(tri_count)
+        let tri_alive = Vec.filled<bool>(tri_count, true)
+        let v_tris = Vec.with_capacity<Vec<u32>>(vcount)
+        for _ in 0u64..vcount { v_tris.push(Vec.new<u32>()) }
+        let quadrics = Vec.with_capacity<Quadric>(vcount)
+        for _ in 0u64..vcount { quadrics.push(Quadric.zero()) }
+
+        // Collect undirected edges to detect open mesh boundaries if LockBorder is set.
+        let edge_keys = if lock_border { Vec.with_capacity<u64>(tri_count * 3u64) } else { Vec.new<u64>() }
+
+        for t in 0u64..tri_count {
+            let a = idx[t * 3u64]
+            let b = idx[t * 3u64 + 1u64]
+            let c = idx[t * 3u64 + 2u64]
+            tri_v.push([a, b, c])
+            if a == b || b == c || a == c || a.to_u64() >= vcount || b.to_u64() >= vcount || c.to_u64() >= vcount {
+                tri_alive[t] = false
+                continue
+            }
+            v_tris[a.to_u64()].push(t.to_u32())
+            v_tris[b.to_u64()].push(t.to_u32())
+            v_tris[c.to_u64()].push(t.to_u32())
+
+            if lock_border {
+                edge_keys.push(edge_key_u64(a, b))
+                edge_keys.push(edge_key_u64(b, c))
+                edge_keys.push(edge_key_u64(c, a))
+            }
+
+            let ax = pos[a.to_u64() * 3u64].to_f64(); let ay = pos[a.to_u64() * 3u64 + 1u64].to_f64(); let az = pos[a.to_u64() * 3u64 + 2u64].to_f64()
+            let bx = pos[b.to_u64() * 3u64].to_f64(); let by = pos[b.to_u64() * 3u64 + 1u64].to_f64(); let bz = pos[b.to_u64() * 3u64 + 2u64].to_f64()
+            let cx = pos[c.to_u64() * 3u64].to_f64(); let cy = pos[c.to_u64() * 3u64 + 1u64].to_f64(); let cz = pos[c.to_u64() * 3u64 + 2u64].to_f64()
+            let e1x = bx - ax; let e1y = by - ay; let e1z = bz - az
+            let e2x = cx - ax; let e2y = cy - ay; let e2z = cz - az
+            let nx = e1y * e2z - e1z * e2y
+            let ny = e1z * e2x - e1x * e2z
+            let nz = e1x * e2y - e1y * e2x
+            let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            if len > 1.0e-12f64 {
+                let unx = nx / len; let uny = ny / len; let unz = nz / len
+                let d = -(unx * ax + uny * ay + unz * az)
+                let w = 0.5f64 * len
+                quadrics[a.to_u64()].add_plane(unx, uny, unz, d, w)
+                quadrics[b.to_u64()].add_plane(unx, uny, unz, d, w)
+                quadrics[c.to_u64()].add_plane(unx, uny, unz, d, w)
+            }
+        }
+
+        if lock_border && !edge_keys.is_empty() {
+            sort_u64_asc(mut edge_keys)
+            let i: u64 = 0u64
+            let n = edge_keys.len()
+            while i < n {
+                let k = edge_keys[i]
+                let j = i + 1u64
+                while j < n && edge_keys[j] == k { j += 1u64 }
+                if j - i == 1u64 {
+                    let u = (k >> 32u64)
+                    let v = (k & 0xffff_ffffu64)
+                    if u < vcount { locked[u] = true }
+                    if v < vcount { locked[v] = true }
+                }
+                i = j
+            }
+        }
+
+        let v_alive = Vec.filled<bool>(vcount, true)
+        let v_ver = Vec.filled<u32>(vcount, 0u32)
+        let heap = CollapseHeap.new(tri_count * 3u64)
+
+        // Seed initial best collapse target for each unlocked vertex.
+        let nbr_buf = Vec.new<u32>()
+        for v in 0u64..vcount {
+            if locked[v] || v_tris[v].is_empty() { continue }
+            nbr_buf.clear()
+            for ti in 0u64..v_tris[v].len() {
+                let t = v_tris[v][ti].to_u64()
+                if !tri_alive[t] { continue }
+                let tv = tri_v[t]
+                for k in 0u64..3u64 {
+                    let nb = tv[k]
+                    if nb.to_u64() != v {
+                        let seen = for ni in 0u64..nbr_buf.len() {
+                            if nbr_buf[ni] == nb { break true }
+                        } else { false }
+                        if !seen { nbr_buf.push(nb) }
+                    }
+                }
+            }
+            for ni in 0u64..nbr_buf.len() {
+                let dst = nbr_buf[ni]
+                let err = eval_collapse_error(v, dst.to_u64(), pos, attr, weights, attr_count, quadrics[v])
+                if err <= max_error {
+                    heap.push(CollapseCand {
+                        err_key: f32_total_key(err)
+                        err
+                        src: v.to_u32()
+                        dst
+                        src_ver: 0u32
+                        dst_ver: 0u32
+                    })
+                }
+            }
+        }
+
+        let live_tris = tri_count
+        let max_applied_err: f32 = 0.0f32
+        let touched = Vec.new<u32>()
+
+        while live_tris * 3u64 > target_idx {
+            let .Some(cand) = heap.pop() else { break }
+            if cand.err > max_error { break }
+            let src = cand.src.to_u64()
+            let dst = cand.dst.to_u64()
+            if src == dst || !v_alive[src] || !v_alive[dst] || locked[src] { continue }
+            if v_ver[src] != cand.src_ver || v_ver[dst] != cand.dst_ver { continue }
+
+            if !check_collapse_safe(
+                cand.src,
+                cand.dst,
+                pos,
+                v_tris[src].view_of(),
+                v_tris[dst].view_of(),
+                tri_alive.view_of(),
+                tri_v.view_of(),
+            ) {
+                continue
+            }
+
+            // Perform half-edge collapse `src -> dst`.
+            v_alive[src] = false
+            v_ver[src] += 1u32
+            v_ver[dst] += 1u32
+            let q_src_copy = Quadric {
+                a00: quadrics[src].a00, a01: quadrics[src].a01, a02: quadrics[src].a02, a03: quadrics[src].a03,
+                a11: quadrics[src].a11, a12: quadrics[src].a12, a13: quadrics[src].a13,
+                a22: quadrics[src].a22, a23: quadrics[src].a23, a33: quadrics[src].a33,
+                weight: quadrics[src].weight,
+            }
+            quadrics[dst].add_other(q_src_copy)
+            if cand.err > max_applied_err { max_applied_err = cand.err }
+
+            touched.clear()
+            touched.push(cand.dst)
+
+            for ti in 0u64..v_tris[src].len() {
+                let t = v_tris[src][ti].to_u64()
+                if !tri_alive[t] { continue }
+                let tv = tri_v[t]
+                if tv[0u64] == cand.dst || tv[1u64] == cand.dst || tv[2u64] == cand.dst {
+                    tri_alive[t] = false
+                    if live_tris > 0u64 { live_tris -= 1u64 }
+                    for k in 0u64..3u64 {
+                        let w = tv[k]
+                        if w != cand.src && w != cand.dst && v_alive[w.to_u64()] {
+                            let seen = for wi in 0u64..touched.len() {
+                                if touched[wi] == w { break true }
+                            } else { false }
+                            if !seen { touched.push(w) }
+                        }
+                    }
+                } else {
+                    let ntv: [u32; 3] = [
+                        if tv[0u64] == cand.src { cand.dst } else { tv[0u64] },
+                        if tv[1u64] == cand.src { cand.dst } else { tv[1u64] },
+                        if tv[2u64] == cand.src { cand.dst } else { tv[2u64] },
+                    ]
+                    tri_v[t] = ntv
+                    v_tris[dst].push(t.to_u32())
+                    for k in 0u64..3u64 {
+                        let w = ntv[k]
+                        if w != cand.dst && v_alive[w.to_u64()] {
+                            let seen = for wi in 0u64..touched.len() {
+                                if touched[wi] == w { break true }
+                            } else { false }
+                            if !seen { touched.push(w) }
+                        }
+                    }
+                }
+            }
+
+            // Compact `v_tris[dst]` when it grows large to keep checks O(1).
+            if v_tris[dst].len() > 24u64 {
+                let write: u64 = 0u64
+                for i in 0u64..v_tris[dst].len() {
+                    let tt = v_tris[dst][i]
+                    if tri_alive[tt.to_u64()] {
+                        v_tris[dst][write] = tt
+                        write += 1u64
+                    }
+                }
+                v_tris[dst].truncate(write)
+            }
+
+            // Re-evaluate candidate collapses for touched vertices.
+            for ti in 0u64..touched.len() {
+                let u = touched[ti].to_u64()
+                if !v_alive[u] || locked[u] { continue }
+                nbr_buf.clear()
+                for k in 0u64..v_tris[u].len() {
+                    let t = v_tris[u][k].to_u64()
+                    if !tri_alive[t] { continue }
+                    let tv = tri_v[t]
+                    for j in 0u64..3u64 {
+                        let nb = tv[j]
+                        if nb.to_u64() != u && v_alive[nb.to_u64()] {
+                            let seen = for ni in 0u64..nbr_buf.len() {
+                                if nbr_buf[ni] == nb { break true }
+                            } else { false }
+                            if !seen { nbr_buf.push(nb) }
+                        }
+                    }
+                }
+                for ni in 0u64..nbr_buf.len() {
+                    let nb = nbr_buf[ni]
+                    let err = eval_collapse_error(u, nb.to_u64(), pos, attr, weights, attr_count, quadrics[u])
+                    if err <= max_error {
+                        heap.push(CollapseCand {
+                            err_key: f32_total_key(err)
+                            err
+                            src: u.to_u32()
+                            dst: nb
+                            src_ver: v_ver[u]
+                            dst_ver: v_ver[nb.to_u64()]
+                        })
+                    }
+                }
+            }
+        }
+
+        let out = Vec.with_capacity<u32>(live_tris * 3u64)
+        for t in 0u64..tri_count {
+            if !tri_alive[t] { continue }
+            let tv = tri_v[t]
+            if tv[0u64] == tv[1u64] || tv[1u64] == tv[2u64] || tv[0u64] == tv[2u64] { continue }
+            out.push(tv[0u64]); out.push(tv[1u64]); out.push(tv[2u64])
+        }
+
+        let out_count = out.len().to_u32()
+        (
+            move out,
+            art.MeshoptSimplifyResult {
+                out_index_count: out_count
+                result_error: max_applied_err
+                status: 0i32
+            },
+        )
+    }
+}
+
+/// Vertex-fetch compaction for `art.ModelVertex`: remaps indices in order of first use.
+pub fn optimize_vertex_fetch_model(mut indices: Vec<u32>, src_verts: [art.ModelVertex]) -> Vec<art.ModelVertex> {
+    let remap = Vec.filled<u32>(src_verts.len(), std.u32.MAX)
+    let out = Vec.new<art.ModelVertex>()
+    for i in 0u64..indices.len() {
+        let old = indices[i].to_u64()
+        let mapped = remap[old]
+        if mapped == std.u32.MAX {
+            let next = out.len().to_u32()
+            remap[old] = next
+            out.push(src_verts[old])
+            indices[i] = next
+        } else {
+            indices[i] = mapped
+        }
+    }
+    out
+}
+
+/// Vertex-fetch compaction for `[f32; 3]` position arrays.
+pub fn optimize_vertex_fetch_pos(mut indices: Vec<u32>, src_pos: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let remap = Vec.filled<u32>(src_pos.len(), std.u32.MAX)
+    let out = Vec.new<[f32; 3]>()
+    for i in 0u64..indices.len() {
+        let old = indices[i].to_u64()
+        let mapped = remap[old]
+        if mapped == std.u32.MAX {
+            let next = out.len().to_u32()
+            remap[old] = next
+            out.push(src_pos[old])
+            indices[i] = next
+        } else {
+            indices[i] = mapped
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct PosNorm {
+    pub pos: [f32; 3]
+    pub normal: pe_math.Vec3
+}
+
+/// Vertex-fetch compaction for `PosNorm` arrays (volumetric collision meshes).
+pub fn optimize_vertex_fetch_pos_norm(mut indices: Vec<u32>, src: [PosNorm]) -> Vec<PosNorm> {
+    let remap = Vec.filled<u32>(src.len(), std.u32.MAX)
+    let out = Vec.new<PosNorm>()
+    for i in 0u64..indices.len() {
+        let old = indices[i].to_u64()
+        let mapped = remap[old]
+        if mapped == std.u32.MAX {
+            let next = out.len().to_u32()
+            remap[old] = next
+            out.push(src[old])
+            indices[i] = next
+        } else {
+            indices[i] = mapped
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2.5D Heightfield Partition Builder
+// ---------------------------------------------------------------------------
+
+/// Build one watertight spatial terrain partition at `coord` using `TerrainMeshopt`.
+pub fn build_partition(
+    spec: TerrainSpec,
+    grid: PartitionGrid,
+    field: TerrainField,
+    coord: PartitionCoord,
+    material_ref: Option<str>,
+    encode_color: fn([f32; 4]) -> [u8; 4],
+) -> CookedPartition fails { TerrainError } {
+    build_partition_with_meshopt(
+        spec,
+        grid,
+        field,
+        coord,
+        material_ref,
+        encode_color,
+        TerrainMeshopt {},
+    )?
+}
+
+/// Build one watertight spatial terrain partition at `coord` with a pluggable `art.MeshoptSeam`.
+pub fn build_partition_with_meshopt<M: art.MeshoptSeam>(
+    spec: TerrainSpec,
+    grid: PartitionGrid,
+    field: TerrainField,
+    coord: PartitionCoord,
+    material_ref: Option<str>,
+    encode_color: fn([f32; 4]) -> [u8; 4],
+    meshopt_seam: M,
+) -> CookedPartition fails { TerrainError } {
+    if coord.x >= grid.cols || coord.z >= grid.rows {
+        fail terrain_err("partition coord out of grid bounds")
+    }
+    if spec.materials.is_empty() {
+        fail terrain_err("terrain spec must declare at least one material")
+    }
+
+    let min_x = grid.origin[0u64] + coord.x.to_f32() * grid.partition_size
+    let min_z = grid.origin[1u64] + coord.z.to_f32() * grid.partition_size
+    let max_x = if coord.x + 1u32 < grid.cols {
+        pe_math.f32_min(grid.origin[0u64] + (coord.x + 1u32).to_f32() * grid.partition_size, spec.bounds.max[0u64])
+    } else {
+        spec.bounds.max[0u64]
+    }
+    let max_z = if coord.z + 1u32 < grid.rows {
+        pe_math.f32_min(grid.origin[1u64] + (coord.z + 1u32).to_f32() * grid.partition_size, spec.bounds.max[1u64])
+    } else {
+        spec.bounds.max[1u64]
+    }
+
+    let span_x = pe_math.f32_max(max_x - min_x, 1.0e-3f32)
+    let span_z = pe_math.f32_max(max_z - min_z, 1.0e-3f32)
+
+    let (min_edge, max_edge, curvature_weight) = resolve_partition_edges(spec, [min_x, min_z], [max_x, max_z])
+
+    let cells_x = axis_cells(span_x, min_edge)
+    let cells_z = axis_cells(span_z, min_edge)
+    let stride_x = cells_x + 1u64
+    let stride_z = cells_z + 1u64
+    let raw_vert_count = stride_x * stride_z
+
+    let mat_count = spec.materials.len()
+    let world_positions = Vec.with_capacity<[f32; 3]>(raw_vert_count)
+    let normals = Vec.with_capacity<[f32; 3]>(raw_vert_count)
+    let all_weights = Vec.filled<f32>(raw_vert_count * mat_count, 0.0f32)
+    let material_totals = Vec.filled<f64>(mat_count, 0.0f64)
+    let is_border = Vec.with_capacity<u8>(raw_vert_count)
+
+    let chunk_min_y: f32 = std.f32.INFINITY
+    let chunk_max_y: f32 = std.f32.NEG_INFINITY
+    let scratch_w = Vec.filled<f32>(mat_count, 0.0f32)
+
+    for iz in 0u64..stride_z {
+        let wz = axis_coord(min_z, max_z, iz, cells_z)
+        let z_border = iz == 0u64 || iz == cells_z
+        for ix in 0u64..stride_x {
+            let wx = axis_coord(min_x, max_x, ix, cells_x)
+            let x_border = ix == 0u64 || ix == cells_x
+
+            let wy = field.sample_height(wx, wz)
+            let normal = field.sample_normal(wx, wz)
+
+            chunk_min_y = pe_math.f32_min(chunk_min_y, wy)
+            chunk_max_y = pe_math.f32_max(chunk_max_y, wy)
+
+            let v_idx = iz * stride_x + ix
+            field.sample_weights(wx, wz, mut scratch_w.items.slice_mut(0u64, mat_count))
+            for m in 0u64..mat_count {
+                let w = scratch_w[m]
+                all_weights[v_idx * mat_count + m] = w
+                material_totals[m] += w.to_f64()
+            }
+
+            world_positions.push([wx, wy, wz])
+            normals.push(normal)
+            is_border.push(if x_border || z_border { 1u8 } else { 0u8 })
+        }
+    }
+
+    let anchor_y = if spec.bounds.min_y >= -900.0f32 && spec.bounds.max_y <= 900.0f32 {
+        0.0f32
+    } else if spec.bounds.height() <= 1900.0f32 {
+        0.5f32 * (spec.bounds.min_y + spec.bounds.max_y)
+    } else {
+        std.f32.round(0.5f32 * (chunk_min_y + chunk_max_y))
+    }
+    let anchor: [f32; 3] = [0.5f32 * (min_x + max_x), anchor_y, 0.5f32 * (min_z + max_z)]
+
+    let slot_indices = select_top_four_slots(material_totals.view_of())
+
+    let raw_vertices = Vec.with_capacity<art.ModelVertex>(raw_vert_count)
+    let raw_local_pos = Vec.with_capacity<[f32; 3]>(raw_vert_count)
+    let raw_pos_flat = Vec.with_capacity<f32>(raw_vert_count * 3u64)
+    let raw_attrs = Vec.with_capacity<f32>(raw_vert_count * 7u64)
+
+    for i in 0u64..raw_vert_count {
+        let wp = world_positions[i]
+        let local: [f32; 3] = [wp[0u64] - anchor[0u64], wp[1u64] - anchor[1u64], wp[2u64] - anchor[2u64]]
+        let n = vec3_normalize_or(pe_math.Vec3.from_array(normals[i]), pe_math.Vec3.unit_y())
+
+        let w4 = extract_slot_weights_at(all_weights.view_of(), i * mat_count, slot_indices, mat_count)
+        let uv = pe_math.Vec2.new(wp[0u64] / 4.0f32, wp[2u64] / 4.0f32)
+        let vertex = art.ModelVertex.new(pe_math.Vec3.from_array(local), n, uv)
+        vertex.color = encode_color(w4)
+        vertex.tangent = encode_terrain_tangent(n)
+
+        raw_local_pos.push(local)
+        raw_pos_flat.push(local[0u64]); raw_pos_flat.push(local[1u64]); raw_pos_flat.push(local[2u64])
+        raw_vertices.push(vertex)
+        raw_attrs.push(n.x); raw_attrs.push(n.y); raw_attrs.push(n.z)
+        raw_attrs.push(w4[0u64]); raw_attrs.push(w4[1u64]); raw_attrs.push(w4[2u64]); raw_attrs.push(w4[3u64])
+    }
+
+    let raw_triangle_count = cells_x * cells_z * 2u64
+    let raw_indices = Vec.with_capacity<u32>(raw_triangle_count * 3u64)
+    for iz in 0u64..cells_z {
+        for ix in 0u64..cells_x {
+            let v00 = (iz * stride_x + ix).to_u32()
+            let v10 = (iz * stride_x + ix + 1u64).to_u32()
+            let v01 = ((iz + 1u64) * stride_x + ix).to_u32()
+            let v11 = ((iz + 1u64) * stride_x + ix + 1u64).to_u32()
+            if ((ix + iz) % 2u64) == 0u64 {
+                raw_indices.push(v00); raw_indices.push(v01); raw_indices.push(v10)
+                raw_indices.push(v10); raw_indices.push(v01); raw_indices.push(v11)
+            } else {
+                raw_indices.push(v00); raw_indices.push(v01); raw_indices.push(v11)
+                raw_indices.push(v00); raw_indices.push(v11); raw_indices.push(v10)
+            }
+        }
+    }
+
+    let visual_indices = simplify_visual_mesh(
+        meshopt_seam,
+        raw_indices.view_of(),
+        raw_pos_flat.view_of(),
+        raw_attrs.view_of(),
+        is_border.view_of(),
+        raw_vert_count,
+        cells_x,
+        cells_z,
+        span_x,
+        span_z,
+        min_edge,
+        max_edge,
+        curvature_weight,
+    )
+    let vis_len = visual_indices.len()
+    fix_collinear_xz_triangles(raw_local_pos.view_of(), mut visual_indices.items.slice_mut(0u64, vis_len))
+
+    let opt_indices = meshopt_seam.optimize_vertex_cache(visual_indices.view_of(), raw_vertices.len())
+    let opt_vertices = optimize_vertex_fetch_model(mut opt_indices, raw_vertices.view_of())
+
+    let stream = TerrainStream {
+        vertices: move opt_vertices
+        indices: move opt_indices
+    }
+    stream.validate()?
+
+    let piece = TerrainPiece.measure(stream, 0u32)?
+    piece.material.color = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    piece.material.roughness = 0.85f32
+    piece.material.metallic = 0.0f32
+    piece.material.material_ref = match material_ref {
+        .Some(s) => Option<str>.Some(s.clone())
+        .None => Option<str>.None
+    }
+    piece.material_name = .Some("terrain_${spec.id}")
+
+    let min = piece.min
+    let max = piece.max
+
+    let pieces = Vec.with_capacity<TerrainPiece>(1u64)
+    pieces.push(move piece)
+    let model = TerrainModel {
+        source: "terrain:${spec.id}:${coord.x}_${coord.z}"
+        pieces: move pieces
+    }
+    model.validate(stream)?
+
+    let vertex_count = stream.vertices.len()
+    let triangle_count = stream.indices.len() / 3u64
+    let imported = TerrainImported {
+        model: move model
+        stream: move stream
+        detail: TerrainStream.empty()
+    }
+
+    let (col_v, col_t, col_s, col_ts) = if spec.collision {
+        build_collision_mesh(
+            meshopt_seam,
+            spec,
+            field,
+            anchor,
+            raw_local_pos.view_of(),
+            raw_pos_flat.view_of(),
+            raw_indices.view_of(),
+            is_border.view_of(),
+        )?
+    } else {
+        (Vec.new<[f32; 3]>(), Vec.new<[u16; 3]>(), Vec.new<str>(), Vec.new<u16>())
+    }
+
+    CookedPartition {
+        coord
+        anchor
+        min
+        max
+        slot_indices
+        imported: move imported
+        collision_vertices: move col_v
+        collision_triangles: move col_t
+        collision_surfaces: move col_s
+        collision_triangle_surfaces: move col_ts
+        vertex_count
+        triangle_count
+        raw_triangle_count
+    }
+}
+
+/// Build every spatial partition in `grid` in deterministic row-major order.
+pub fn build_all_partitions(
+    spec: TerrainSpec,
+    grid: PartitionGrid,
+    field: TerrainField,
+    material_ref: Option<str>,
+    encode_color: fn([f32; 4]) -> [u8; 4],
+) -> Vec<CookedPartition> fails { TerrainError } {
+    let coords = grid.all_coords()
+    let partitions = Vec.with_capacity<CookedPartition>(coords.len())
+    for i in 0u64..coords.len() {
+        let mr: Option<str> = match material_ref {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        partitions.push(build_partition(spec, grid, field, coords[i], mr, encode_color)?)
+    }
+    partitions
+}
+
+// ---------------------------------------------------------------------------
+// Shared Partition Helpers (used by `partition.blood` and `volume_extract.blood`)
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn axis_cells(span: f32, min_edge: f32) -> u64 {
+    pe_math.f32_clamp(
+        std.f32.round(span / pe_math.f32_max(min_edge, 0.1f32)),
+        MIN_PARTITION_CELLS.to_f32(),
+        MAX_PARTITION_CELLS.to_f32(),
+    ).to_u64()
+}
+
+@inline
+pub fn axis_coord(min_v: f32, max_v: f32, idx: u64, cells: u64) -> f32 {
+    if idx == 0u64 {
+        min_v
+    } else if idx >= cells {
+        max_v
+    } else {
+        min_v + (max_v - min_v) * (idx.to_f32() / cells.to_f32())
+    }
+}
+
+priv fn resolve_partition_edges(spec: TerrainSpec, lo: [f32; 2], hi: [f32; 2]) -> (f32, f32, f32) {
+    let res = spec.resolution.resolve()
+    let min_edge = res.min_edge
+    let max_edge = res.max_edge
+    let curvature_weight: f32 = 0.5f32
+
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Remesh { m } {
+            match m.region_id {
+                .None => {
+                    min_edge = m.min_edge
+                    max_edge = m.max_edge
+                    curvature_weight = m.curvature_weight
+                }
+                .Some(reg_id) => {
+                    if spec.region_view(reg_id) is .Some(r) {
+                        let (r_lo, r_hi) = r.shape.aabb_xz()
+                        let overlaps = r_hi[0u64] + r.falloff >= lo[0u64]
+                            && r_lo[0u64] - r.falloff <= hi[0u64]
+                            && r_hi[1u64] + r.falloff >= lo[1u64]
+                            && r_lo[1u64] - r.falloff <= hi[1u64]
+                        if overlaps {
+                            max_edge = pe_math.f32_min(max_edge, m.max_edge)
+                            curvature_weight = pe_math.f32_max(curvature_weight, m.curvature_weight)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (min_edge, pe_math.f32_max(max_edge, min_edge), curvature_weight)
+}
+
+/// Select the top-4 dominant material indices in canonical ascending order.
+pub fn select_top_four_slots(totals: [f64]) -> [u64; 4] {
+    let count = totals.len()
+    if count <= 4u64 {
+        let out: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        for s in 0u64..count { out[s] = s }
+        return out
+    }
+    // Simple deterministic selection of top 4 by descending total, tie-broken by smaller index.
+    let picked = Vec.filled<bool>(count, false)
+    let top: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    for k in 0u64..4u64 {
+        let best_i: u64 = 0u64
+        let has_best: bool = false
+        for m in 0u64..count {
+            if picked[m] { continue }
+            if !has_best {
+                best_i = m
+                has_best = true
+            } else {
+                let cmp = f64_total_cmp(totals[m], totals[best_i])
+                if cmp is .Greater || (cmp is .Equal && m < best_i) {
+                    best_i = m
+                }
+            }
+        }
+        picked[best_i] = true
+        top[k] = best_i
+    }
+    // Sort the 4 indices ascending.
+    for i in 0u64..4u64 {
+        for j in (i + 1u64)..4u64 {
+            if top[j] < top[i] {
+                let tmp = top[i]; top[i] = top[j]; top[j] = tmp
+            }
+        }
+    }
+    top
+}
+
+pub fn extract_slot_weights_at(
+    all_weights: [f32],
+    base: u64,
+    slot_indices: [u64; 4],
+    mat_count: u64,
+) -> [f32; 4] {
+    let active_slots = art.min_u64(mat_count, 4u64)
+    let w: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let sum: f32 = 0.0f32
+    for s in 0u64..active_slots {
+        let m = slot_indices[s]
+        let v = if m < mat_count { pe_math.f32_max(all_weights[base + m], 0.0f32) } else { 0.0f32 }
+        w[s] = v
+        sum += v
+    }
+    if sum > 1.0e-6f32 {
+        let inv = 1.0f32 / sum
+        for s in 0u64..active_slots { w[s] *= inv }
+    } else {
+        w[0u64] = 1.0f32
+    }
+    w
+}
+
+/// Compute a deterministic unit tangent along `+U` (`+X`) orthogonal to `normal`
+/// with glTF/PsychoEngine `+1` (`127`) handedness.
+@deterministic
+@inline
+pub fn encode_terrain_tangent(normal: pe_math.Vec3) -> [i8; 4] {
+    let proj_x = pe_math.Vec3.unit_x().sub(normal.scale(normal.x))
+    let t = if proj_x.length_squared() > 1.0e-6f32 {
+        proj_x.normalize()
+    } else {
+        let proj_z = pe_math.Vec3.unit_z().sub(normal.scale(normal.z))
+        if proj_z.length_squared() > 1.0e-6f32 {
+            proj_z.normalize()
+        } else {
+            pe_math.Vec3.unit_x()
+        }
+    }
+    art.tangent_encode(t, 1.0f32)
+}
+
+pub fn material_surface_name(mat: TerrainMaterial) -> str {
+    if mat.surface is .Some(cand) {
+        if valid_surface(cand) {
+            return cand.clone()
+        }
+    }
+    if valid_surface(mat.id) {
+        return mat.id.clone()
+    }
+    let raw: [u8] = mat.id
+    let cleaned = Vec.new<u8>()
+    for i in 0u64..raw.len() {
+        if cleaned.len() >= 64u64 { break }
+        let b = raw[i]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8 || b == 46u8
+        if ok { cleaned.push(b) }
+    }
+    if !cleaned.is_empty() {
+        let s = std.text.from_utf8_lossy(cleaned.view_of())
+        if valid_surface(s) { return move s }
+    }
+    "ground"
+}
+
+priv fn simplify_visual_mesh<M: art.MeshoptSeam>(
+    meshopt_seam: M,
+    raw_indices: [u32],
+    raw_pos_flat: [f32],
+    attrs: [f32],
+    locks: [u8],
+    vert_count: u64,
+    cells_x: u64,
+    cells_z: u64,
+    span_x: f32,
+    span_z: f32,
+    min_edge: f32,
+    max_edge: f32,
+    curvature_weight: f32,
+) -> Vec<u32> {
+    if max_edge <= min_edge * 1.05f32 {
+        let out = Vec.with_capacity<u32>(raw_indices.len())
+        for i in 0u64..raw_indices.len() { out.push(raw_indices[i]) }
+        return out
+    }
+
+    let ratio = pe_math.f32_clamp(max_edge / min_edge, 1.0f32, 64.0f32)
+    let target_error = pe_math.f32_clamp(0.04f32 * min_edge * std.f32.sqrt(ratio), 0.015f32, 0.75f32)
+
+    let border_sum = 2u64 * (cells_x + cells_z)
+    let min_border_tris = if border_sum >= 2u64 { border_sum - 2u64 } else { 0u64 }
+    let coarse_x = pe_math.f32_max(std.f32.ceil(span_x / max_edge), 1.0f32).to_u64()
+    let coarse_z = pe_math.f32_max(std.f32.ceil(span_z / max_edge), 1.0f32).to_u64()
+    let target_tris = art.max_u64(min_border_tris, coarse_x * coarse_z * 2u64)
+    let target_indices = art.min_u64(target_tris * 3u64, raw_indices.len())
+
+    let normal_w = 0.2f32 + 0.35f32 * pe_math.f32_clamp(curvature_weight, 0.0f32, 1.0f32)
+    let attr_weights: [f32; 7] = [normal_w, normal_w, normal_w, 0.25f32, 0.25f32, 0.25f32, 0.25f32]
+
+    let spec_opt = art.MeshoptSimplifySpec {
+        target_index_count: target_indices.to_u32()
+        target_error
+        options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+        vertex_stride: 12u32
+        vertex_count: vert_count.to_u32()
+        attribute_count: 7u32
+    }
+    let (simplified, _res) = meshopt_seam.simplify_with_attributes(
+        raw_indices,
+        raw_pos_flat,
+        attrs,
+        attr_weights,
+        locks,
+        spec_opt,
+    )
+    if simplified.is_empty() || (simplified.len() % 3u64) != 0u64 {
+        let out = Vec.with_capacity<u32>(raw_indices.len())
+        for i in 0u64..raw_indices.len() { out.push(raw_indices[i]) }
+        out
+    } else {
+        simplified
+    }
+}
+
+@deterministic
+@inline
+priv fn signed_xz_area2(positions: [[f32; 3]], i0: u32, i1: u32, i2: u32) -> f32 {
+    let a = positions[i0.to_u64()]
+    let b = positions[i1.to_u64()]
+    let c = positions[i2.to_u64()]
+    (b[2u64] - a[2u64]) * (c[0u64] - a[0u64]) - (b[0u64] - a[0u64]) * (c[2u64] - a[2u64])
+}
+
+/// Eliminate vertical zero-XZ-area border fins created when interior vertices
+/// collapse onto a locked straight chunk border.
+@deterministic
+pub fn fix_collinear_xz_triangles(positions: [[f32; 3]], mut indices: [u32]) {
+    let tri_count = indices.len() / 3u64
+    if tri_count < 2u64 { return }
+
+    for _pass in 0u32..32u32 {
+        let edge_table = build_edge_tri_table(indices, tri_count)
+
+        let changed: bool = false
+        let used = Vec.filled<bool>(tri_count, false)
+
+        for t in 0u64..tri_count {
+            if used[t] { continue }
+            let tri: [u32; 3] = [indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64]]
+            let area2 = signed_xz_area2(positions, tri[0u64], tri[1u64], tri[2u64])
+            if area2 > 1.0e-6f32 { continue }
+            if area2 < -1.0e-6f32 {
+                indices[t * 3u64 + 1u64] = tri[2u64]
+                indices[t * 3u64 + 2u64] = tri[1u64]
+                used[t] = true
+                changed = true
+                continue
+            }
+
+            let p0 = positions[tri[0u64].to_u64()]
+            let p1 = positions[tri[1u64].to_u64()]
+            let p2 = positions[tri[2u64].to_u64()]
+            let l01 = std.f32.hypot(p1[0u64] - p0[0u64], p1[2u64] - p0[2u64])
+            let l12 = std.f32.hypot(p2[0u64] - p1[0u64], p2[2u64] - p1[2u64])
+            let l20 = std.f32.hypot(p0[0u64] - p2[0u64], p0[2u64] - p2[2u64])
+
+            let (ea, eb, mid_k) = if l01 >= l12 && l01 >= l20 {
+                (0u64, 1u64, 2u64)
+            } else if l12 >= l20 {
+                (1u64, 2u64, 0u64)
+            } else {
+                (2u64, 0u64, 1u64)
+            }
+            let u = tri[ea]
+            let v = tri[eb]
+            let mid = tri[mid_k]
+            let key = edge_key_u64(u, v)
+
+            let (r0, r1) = find_edge_tri_range(edge_table.view_of(), key)
+            let other_t_opt: Option<u64> = .None
+            for ai in r0..r1 {
+                let ot = edge_table[ai].tri
+                if ot != t && !used[ot] {
+                    other_t_opt = .Some(ot)
+                    break
+                }
+            }
+            let .Some(other_t) = other_t_opt else { continue }
+            let otri: [u32; 3] = [
+                indices[other_t * 3u64],
+                indices[other_t * 3u64 + 1u64],
+                indices[other_t * 3u64 + 2u64],
+            ]
+            let opp_opt: Option<u32> = .None
+            for k in 0u64..3u64 {
+                if otri[k] != u && otri[k] != v {
+                    opp_opt = .Some(otri[k])
+                    break
+                }
+            }
+            let .Some(opp) = opp_opt else { continue }
+
+            if std.f32.abs(signed_xz_area2(positions, u, v, opp)) <= 1.0e-6f32 { continue }
+            let a1 = signed_xz_area2(positions, u, mid, opp)
+            let a2 = signed_xz_area2(positions, mid, v, opp)
+            if std.f32.abs(a1) <= 1.0e-6f32 || std.f32.abs(a2) <= 1.0e-6f32 { continue }
+
+            if a1 > 0.0f32 {
+                indices[t * 3u64] = u; indices[t * 3u64 + 1u64] = mid; indices[t * 3u64 + 2u64] = opp
+            } else {
+                indices[t * 3u64] = u; indices[t * 3u64 + 1u64] = opp; indices[t * 3u64 + 2u64] = mid
+            }
+            if a2 > 0.0f32 {
+                indices[other_t * 3u64] = mid; indices[other_t * 3u64 + 1u64] = v; indices[other_t * 3u64 + 2u64] = opp
+            } else {
+                indices[other_t * 3u64] = mid; indices[other_t * 3u64 + 1u64] = opp; indices[other_t * 3u64 + 2u64] = v
+            }
+            used[t] = true
+            used[other_t] = true
+            changed = true
+        }
+        if !changed { break }
+    }
+}
+
+priv fn build_collision_mesh<M: art.MeshoptSeam>(
+    meshopt_seam: M,
+    spec: TerrainSpec,
+    field: TerrainField,
+    anchor: [f32; 3],
+    raw_local_pos: [[f32; 3]],
+    raw_pos_flat: [f32],
+    raw_indices: [u32],
+    locks: [u8],
+) -> (Vec<[f32; 3]>, Vec<[u16; 3]>, Vec<str>, Vec<u16>) fails { TerrainError } {
+    let target_indices = art.min_u64(MAX_COLLISION_TRIANGLES_PER_PARTITION * 3u64, raw_indices.len())
+    let empty_f: [f32; 0] = []
+    let vcount = raw_local_pos.len().to_u32()
+
+    let col_indices = Vec.with_capacity<u32>(raw_indices.len())
+    for i in 0u64..raw_indices.len() { col_indices.push(raw_indices[i]) }
+
+    if raw_indices.len() > target_indices {
+        let errs: [f32; 4] = [0.20f32, 0.50f32, 1.25f32, 3.0f32]
+        for ei in 0u64..4u64 {
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                raw_indices,
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                locks,
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: errs[ei]
+                    options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+                if col_indices.len() <= target_indices { break }
+            }
+        }
+        if col_indices.len() > target_indices {
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                raw_indices,
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                locks,
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: 1.0f32
+                    options: art.MESHOPT_OPT_LOCK_BORDER
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+            }
+        }
+        if col_indices.len() > target_indices {
+            let no_locks = Vec.filled<u8>(raw_local_pos.len(), 0u8)
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                col_indices.view_of(),
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                no_locks.view_of(),
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: 1.0f32
+                    options: 0u32
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+            }
+        }
+    }
+
+    let col_len = col_indices.len()
+    fix_collinear_xz_triangles(raw_local_pos, mut col_indices.items.slice_mut(0u64, col_len))
+
+    col_indices = meshopt_seam.optimize_vertex_cache(col_indices.view_of(), raw_local_pos.len())
+    let compacted_pos = optimize_vertex_fetch_pos(mut col_indices, raw_local_pos)
+    if compacted_pos.len() > MAX_MESH_VERTICES {
+        let safe_target = art.min_u64((MAX_MESH_VERTICES / 2u64) * 3u64, col_indices.len())
+        let no_locks = Vec.filled<u8>(raw_local_pos.len(), 0u8)
+        let (cand, _) = meshopt_seam.simplify_with_attributes(
+            raw_indices,
+            raw_pos_flat,
+            empty_f,
+            empty_f,
+            no_locks.view_of(),
+            art.MeshoptSimplifySpec {
+                target_index_count: safe_target.to_u32()
+                target_error: 1.0f32
+                options: 0u32
+                vertex_stride: 12u32
+                vertex_count: vcount
+                attribute_count: 0u32
+            },
+        )
+        if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+            col_indices = meshopt_seam.optimize_vertex_cache(cand.view_of(), raw_local_pos.len())
+            compacted_pos = optimize_vertex_fetch_pos(mut col_indices, raw_local_pos)
+        }
+    }
+
+    let valid_tris = Vec.with_capacity<[u32; 3]>(col_indices.len() / 3u64)
+    let nt = col_indices.len() / 3u64
+    for t in 0u64..nt {
+        let i0 = col_indices[t * 3u64]
+        let i1 = col_indices[t * 3u64 + 1u64]
+        let i2 = col_indices[t * 3u64 + 2u64]
+        if i0 == i1 || i1 == i2 || i0 == i2 { continue }
+        let a = pe_math.Vec3.from_array(compacted_pos[i0.to_u64()])
+        let b = pe_math.Vec3.from_array(compacted_pos[i1.to_u64()])
+        let c = pe_math.Vec3.from_array(compacted_pos[i2.to_u64()])
+        let cross = b.sub(a).cross(c.sub(a))
+        if cross.length_squared() < 1.0e-12f32 { continue }
+        if cross.y < 0.0f32 {
+            valid_tris.push([i0, i2, i1])
+        } else {
+            valid_tris.push([i0, i1, i2])
+        }
+    }
+
+    let remap = Vec.filled<u32>(compacted_pos.len(), std.u32.MAX)
+    let vertices = Vec.new<[f32; 3]>()
+    let triangles = Vec.with_capacity<[u16; 3]>(valid_tris.len())
+    for ti in 0u64..valid_tris.len() {
+        let tri = valid_tris[ti]
+        let out_tri: [u16; 3] = [0u16, 0u16, 0u16]
+        for k in 0u64..3u64 {
+            let old_idx = tri[k].to_u64()
+            let slot = remap[old_idx]
+            if slot == std.u32.MAX {
+                let next = vertices.len()
+                if next >= MAX_MESH_VERTICES {
+                    fail terrain_err("collision partition vertex count exceeds u16 limit")
+                }
+                remap[old_idx] = next.to_u32()
+                vertices.push(compacted_pos[old_idx])
+                out_tri[k] = next.to_u16()
+            } else {
+                out_tri[k] = slot.to_u16()
+            }
+        }
+        triangles.push(out_tri)
+    }
+
+    if vertices.len() < 3u64 || triangles.is_empty() {
+        fail terrain_err("collision partition produced empty geometry")
+    }
+
+    let surfaces = Vec.new<str>()
+    let triangle_surfaces = Vec.with_capacity<u16>(triangles.len())
+    let scratch_weights = Vec.filled<f32>(spec.materials.len(), 0.0f32)
+
+    for ti in 0u64..triangles.len() {
+        let tri = triangles[ti]
+        let v0 = vertices[tri[0u64].to_u64()]
+        let v1 = vertices[tri[1u64].to_u64()]
+        let v2 = vertices[tri[2u64].to_u64()]
+        let cx = (v0[0u64] + v1[0u64] + v2[0u64]) / 3.0f32 + anchor[0u64]
+        let cz = (v0[2u64] + v1[2u64] + v2[2u64]) / 3.0f32 + anchor[2u64]
+
+        let sw_len = scratch_weights.len()
+        field.sample_weights(cx, cz, mut scratch_weights.items.slice_mut(0u64, sw_len))
+        let dom_idx: u64 = 0u64
+        let dom_w: f32 = -1.0f32
+        for m in 0u64..scratch_weights.len() {
+            if scratch_weights[m] > dom_w {
+                dom_w = scratch_weights[m]
+                dom_idx = m
+            }
+        }
+        let surface_name = material_surface_name(spec.materials[dom_idx])
+        let found: Option<u16> = .None
+        for si in 0u64..surfaces.len() {
+            if surfaces[si] == surface_name {
+                found = .Some(si.to_u16())
+                break
+            }
+        }
+        let palette_idx = match found {
+            .Some(pos) => pos
+            .None => {
+                let pos = surfaces.len().to_u16()
+                surfaces.push(move surface_name)
+                pos
+            }
+        }
+        triangle_surfaces.push(palette_idx)
+    }
+
+    (move vertices, move triangles, move surfaces, move triangle_surfaces)
+}

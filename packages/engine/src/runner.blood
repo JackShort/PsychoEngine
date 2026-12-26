@@ -1,0 +1,586 @@
+/// Deterministic headless simulation runner over `world.Run`, counterfactual sweeps (`run.sweep`),
+/// G12 `world.EchoGame` playtest QA checks (`qa.check`), and performance triage (`profile.triage`)
+/// matching `crates/engine/src/{runner.rs, runner/sweep.rs, runner/qa_check.rs, runner/triage.rs}`.
+namespace engine
+
+pub struct ManagedRun {
+    pub id: str
+    pub session_id: str
+    pub revision: str
+    pub origin: Option<str>
+    pub run: world.Run<world.EchoGame>
+    pub version: u32
+    pub stopped: bool
+}
+
+pub struct RunnerHost {
+    pub runs: pe_codec.SortedMap<ManagedRun>
+    pub next_id: u64
+}
+
+pub fn RunnerHost.new() -> RunnerHost {
+    RunnerHost {
+        runs: pe_codec.SortedMap.new<ManagedRun>()
+        next_id: 1u64
+    }
+}
+
+priv fn mint_run_id(mut host: RunnerHost) -> str {
+    let n = host.next_id
+    host.next_id += 1u64
+    "run_${n}"
+}
+
+/// Starts a fresh deterministic headless `world.Run<world.EchoGame>` pinned to `revision`.
+pub fn RunnerHost.start_echo_run(
+    mut host: RunnerHost,
+    session_id: str,
+    revision: str,
+    seed: u32,
+    seat: u8,
+    limit: u32,
+) -> Result<(str, str), EngineFault> {
+    let arc = match world.echo_build_arcade() {
+        .Ok(a) => move a
+        .Err(e) => return .Err(EngineFault.new("sim_error", e))
+    }
+    let st = world.SimState.new(move arc, seed, limit, seat)
+    let run = match world.Run.new(move st, world.EchoGame.new(), "echo:${revision}") {
+        .Ok(r) => move r
+        .Err(e) => return .Err(EngineFault.new("sim_error", e))
+    }
+    let rid = mint_run_id(mut host)
+    let info = format_run_info(rid, revision, .None, 0u32, run)
+    let _ = host.runs.insert(rid.clone(), ManagedRun {
+        id: rid.clone()
+        session_id: session_id.clone()
+        revision: revision.clone()
+        origin: .None
+        run: move run
+        version: 0u32
+        stopped: false
+    })
+    .Ok((rid, info))
+}
+
+priv fn format_run_info(
+    rid: str,
+    revision: str,
+    origin: Option<str>,
+    version: u32,
+    run: world.Run<world.EchoGame>,
+) -> str {
+    let jb = JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"run\":")
+    jb.push_str(rid)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(revision)
+    jb.push_raw(",\"tick\":")
+    jb.push_u64(run.state.tick.to_u64())
+    jb.push_raw(",\"horizon\":")
+    jb.push_u64(run.horizon.to_u64())
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(run.state.seed.to_u64())
+    jb.push_raw(",\"seat\":")
+    jb.push_u64(run.state.player.to_u64())
+    jb.push_raw(",\"digest\":")
+    jb.push_str(run.digest())
+    jb.push_raw(",\"events\":")
+    jb.push_u64(run.events.len())
+    jb.push_raw(",\"receipts\":")
+    jb.push_u64(run.receipts.len())
+    jb.push_raw(",\"version\":")
+    jb.push_u64(version.to_u64())
+    jb.push_raw(",\"experiment\":")
+    jb.push_bool(origin is .Some(_))
+    jb.push_raw(",\"origin\":")
+    match origin { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
+    jb.push_raw(",\"ended\":")
+    jb.push_bool(run.state.result is .Some(_))
+    jb.push_raw(",\"winner\":")
+    match run.state.result {
+        .Some(me) => match me.winner { .Some(w) => jb.push_u64(w.to_u64()), .None => jb.push_raw("null") }
+        .None => jb.push_raw("null")
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn RunnerHost.inspect_run(host: RunnerHost, session_id: str, run_id: str) -> Result<str, EngineFault> {
+    let .Some(mr) = host.runs.get_view(run_id) else {
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown or stopped"))
+    }
+    if mr.session_id != session_id || mr.stopped {
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is stopped or belongs to another session"))
+    }
+    let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
+    .Ok(format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run))
+}
+
+pub fn RunnerHost.schedule_input(
+    mut host: RunnerHost,
+    session_id: str,
+    run_id: str,
+    cmd_id: str,
+    tick: u32,
+    seat: u8,
+    input_json: str,
+) -> Result<str, EngineFault> {
+    let .Some(mr) = host.runs.remove(run_id) else {
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
+    }
+    if mr.session_id != session_id || mr.stopped {
+        let _ = host.runs.insert(run_id.clone(), move mr)
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed or owned by another session"))
+    }
+    let cmd = world.Command.input(cmd_id, tick, seat, input_json)
+    let res = mr.run.input(move cmd)
+    match res {
+        .Ok(scheduled_tick) => {
+            mr.version += 1u32
+            let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
+            let info = format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run)
+            let _ = host.runs.insert(run_id.clone(), move mr)
+            .Ok("{\"scheduledTick\":${scheduled_tick},\"run\":${info}}")
+        }
+        .Err(e) => {
+            let _ = host.runs.insert(run_id.clone(), move mr)
+            .Err(EngineFault.new("sim_error", e))
+        }
+    }
+}
+
+pub fn RunnerHost.step_run(
+    mut host: RunnerHost,
+    session_id: str,
+    run_id: str,
+    ticks: u32,
+) -> Result<str, EngineFault> {
+    let .Some(mr) = host.runs.remove(run_id) else {
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
+    }
+    if mr.session_id != session_id || mr.stopped {
+        let _ = host.runs.insert(run_id.clone(), move mr)
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed"))
+    }
+    match mr.run.step_n(ticks) {
+        .Ok(_) => {
+            mr.version += 1u32
+            let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
+            let info = format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run)
+            let _ = host.runs.insert(run_id.clone(), move mr)
+            .Ok(info)
+        }
+        .Err(e) => {
+            let _ = host.runs.insert(run_id.clone(), move mr)
+            .Err(EngineFault.new("sim_error", e))
+        }
+    }
+}
+
+pub fn RunnerHost.seek_run(
+    mut host: RunnerHost,
+    session_id: str,
+    run_id: str,
+    target_tick: u32,
+) -> Result<str, EngineFault> {
+    let .Some(mr) = host.runs.remove(run_id) else {
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
+    }
+    if mr.session_id != session_id || mr.stopped {
+        let _ = host.runs.insert(run_id.clone(), move mr)
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed"))
+    }
+    match mr.run.seek(target_tick) {
+        .Ok(_) => {
+            mr.version += 1u32
+            let orig: Option<str> = match mr.origin { .Some(o) => .Some(o.clone()), .None => .None }
+            let info = format_run_info(mr.id.clone(), mr.revision.clone(), orig, mr.version, mr.run)
+            let _ = host.runs.insert(run_id.clone(), move mr)
+            .Ok(info)
+        }
+        .Err(e) => {
+            let _ = host.runs.insert(run_id.clone(), move mr)
+            .Err(EngineFault.new("sim_error", e))
+        }
+    }
+}
+
+pub fn RunnerHost.fork_run(
+    mut host: RunnerHost,
+    session_id: str,
+    run_id: str,
+    fork_tick: u32,
+) -> Result<(str, str), EngineFault> {
+    let .Some(mr) = host.runs.remove(run_id) else {
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is unknown"))
+    }
+    if mr.session_id != session_id || mr.stopped {
+        let _ = host.runs.insert(run_id.clone(), move mr)
+        return .Err(EngineFault.new("unknown_run", "run '${run_id}' is closed"))
+    }
+    let forked_res = mr.run.fork(fork_tick)
+    let rev = mr.revision.clone()
+    let _ = host.runs.insert(run_id.clone(), move mr)
+    let forked = match forked_res {
+        .Ok(r) => move r
+        .Err(e) => return .Err(EngineFault.new("sim_error", e))
+    }
+    let new_id = mint_run_id(mut host)
+    let info = format_run_info(new_id, rev, .Some(run_id.clone()), 0u32, forked)
+    let _ = host.runs.insert(new_id.clone(), ManagedRun {
+        id: new_id.clone()
+        session_id: session_id.clone()
+        revision: rev
+        origin: .Some(run_id.clone())
+        run: move forked
+        version: 0u32
+        stopped: false
+    })
+    .Ok((new_id, info))
+}
+
+// ---------------------------------------------------------------------------
+// Counterfactual Sweep Engine (`runner/sweep.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct SweepVariantSpec {
+    pub name: str
+    pub fork_tick: u32
+    pub advance_ticks: u32
+    pub seed_override: Option<u32>
+    pub extra_inputs: Vec<world.Command>
+}
+
+pub struct SweepVariantOutcome {
+    pub name: str
+    pub fork_tick: u32
+    pub end_tick: u32
+    pub digest: str
+    pub won: bool
+    pub ended: bool
+    pub events: u64
+    pub diverged_from_base: bool
+}
+
+pub struct SweepReport {
+    pub base_run_id: str
+    pub base_digest: str
+    pub variants: Vec<SweepVariantOutcome>
+    pub total_simulated_ticks: u64
+}
+
+pub fn SweepReport.to_json(r: SweepReport) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"baseRun\":")
+    jb.push_str(r.base_run_id)
+    jb.push_raw(",\"baseDigest\":")
+    jb.push_str(r.base_digest)
+    jb.push_raw(",\"totalSimulatedTicks\":")
+    jb.push_u64(r.total_simulated_ticks)
+    jb.push_raw(",\"variants\":[")
+    for i in 0u64..r.variants.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let v = r.variants[i]
+        jb.push_raw("{\"name\":")
+        jb.push_str(v.name)
+        jb.push_raw(",\"forkTick\":")
+        jb.push_u64(v.fork_tick.to_u64())
+        jb.push_raw(",\"endTick\":")
+        jb.push_u64(v.end_tick.to_u64())
+        jb.push_raw(",\"digest\":")
+        jb.push_str(v.digest)
+        jb.push_raw(",\"won\":")
+        jb.push_bool(v.won)
+        jb.push_raw(",\"ended\":")
+        jb.push_bool(v.ended)
+        jb.push_raw(",\"events\":")
+        jb.push_u64(v.events)
+        jb.push_raw(",\"diverged\":")
+        jb.push_bool(v.diverged_from_base)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Runs deterministic counterfactual sweep variants branched off `base_run_id` (`run.sweep`).
+pub fn RunnerHost.run_sweep(
+    mut host: RunnerHost,
+    session_id: str,
+    base_run_id: str,
+    specs: [SweepVariantSpec],
+) -> Result<SweepReport, EngineFault> {
+    if specs.len() == 0u64 {
+        return .Err(EngineFault.new("invalid_request", "sweep requires at least 1 variant"))
+    }
+    let .Some(mr) = host.runs.remove(base_run_id) else {
+        return .Err(EngineFault.new("unknown_run", "unknown base run '${base_run_id}'"))
+    }
+    if mr.session_id != session_id || mr.stopped {
+        let _ = host.runs.insert(base_run_id.clone(), move mr)
+        return .Err(EngineFault.new("unknown_run", "base run '${base_run_id}' is unavailable"))
+    }
+
+    let base_digest = mr.run.digest()
+    let outcomes = Vec.with_capacity<SweepVariantOutcome>(specs.len())
+    let total_ticks: u64 = 0u64
+
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        let variant_run = match sp.seed_override {
+            .Some(new_seed) => {
+                let arc = match world.echo_build_arcade() {
+                    .Ok(a) => move a
+                    .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
+                }
+                let st = world.SimState.new(move arc, new_seed, mr.run.state.limit, mr.run.state.player)
+                match world.Run.new(move st, world.EchoGame.new(), "sweep:${sp.name}") {
+                    .Ok(r) => move r
+                    .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
+                }
+            }
+            .None => match mr.run.fork(sp.fork_tick) {
+                .Ok(r) => move r
+                .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
+            }
+        }
+        for ci in 0u64..sp.extra_inputs.len() {
+            let _ = variant_run.input(sp.extra_inputs[ci].clone_cmd())
+        }
+        let end_tick = match variant_run.step_n(sp.advance_ticks) {
+            .Ok(t) => t
+            .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
+        }
+        let d = variant_run.digest()
+        let won = match variant_run.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
+        let ended = variant_run.state.result is .Some(_)
+        total_ticks += end_tick.to_u64()
+        outcomes.push(SweepVariantOutcome {
+            name: sp.name.clone()
+            fork_tick: sp.fork_tick
+            end_tick
+            digest: d.clone()
+            won
+            ended
+            events: variant_run.events.len()
+            diverged_from_base: d != base_digest
+        })
+    }
+
+    let _ = host.runs.insert(base_run_id.clone(), move mr)
+    .Ok(SweepReport {
+        base_run_id: base_run_id.clone()
+        base_digest
+        variants: move outcomes
+        total_simulated_ticks: total_ticks
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic G12 `world.EchoGame` Playtest QA Checks (`runner/qa_check.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct QaRouteResult {
+    pub route: str
+    pub pass: bool
+    pub end_tick: u32
+    pub won: bool
+    pub digest: str
+    pub spawns: u64
+    pub destroys: u64
+    pub cancels: u64
+    pub dissolves: u64
+}
+
+pub struct QaSuiteReport {
+    pub verdict: str
+    pub passed: u64
+    pub total: u64
+    pub routes: Vec<QaRouteResult>
+}
+
+pub fn QaSuiteReport.to_json(q: QaSuiteReport) -> str {
+    let jb = JsonOut.with_capacity(768u64)
+    jb.push_raw("{\"verdict\":")
+    jb.push_str(q.verdict)
+    jb.push_raw(",\"passed\":")
+    jb.push_u64(q.passed)
+    jb.push_raw(",\"total\":")
+    jb.push_u64(q.total)
+    jb.push_raw(",\"routes\":[")
+    for i in 0u64..q.routes.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let r = q.routes[i]
+        jb.push_raw("{\"route\":")
+        jb.push_str(r.route)
+        jb.push_raw(",\"pass\":")
+        jb.push_bool(r.pass)
+        jb.push_raw(",\"endTick\":")
+        jb.push_u64(r.end_tick.to_u64())
+        jb.push_raw(",\"won\":")
+        jb.push_bool(r.won)
+        jb.push_raw(",\"digest\":")
+        jb.push_str(r.digest)
+        jb.push_raw(",\"spawns\":")
+        jb.push_u64(r.spawns)
+        jb.push_raw(",\"destroys\":")
+        jb.push_u64(r.destroys)
+        jb.push_raw(",\"cancels\":")
+        jb.push_u64(r.cancels)
+        jb.push_raw(",\"dissolves\":")
+        jb.push_u64(r.dissolves)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Runs all 4 deterministic G12 `world.EchoGame` QA routes (`switches`, `release-early`,
+/// `same-switch`, `reuse`) and verifies every assertion (`qa.check`).
+pub fn run_echo_qa_checks(route_filter: Option<str>) -> Result<QaSuiteReport, EngineFault> {
+    let results = Vec.new<QaRouteResult>()
+
+    let want_all = route_filter is .None
+    let want = |name: str| -> bool {
+        if want_all { return true }
+        match route_filter { .Some(f) => f == name, .None => true }
+    }
+
+    if want("switches") {
+        let arc = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(EngineFault.new("sim_error", e)) }
+        let r = match world.Run.new(world.SimState.new(move arc, 1u32, 3600u32, 0u8), world.EchoGame.new(), "qa-switches") {
+            .Ok(x) => move x, .Err(e) => return .Err(EngineFault.new("sim_error", e))
+        }
+        let _ = r.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}"))
+        let _ = r.input(world.Command.input("m61", 61u32, 0u8, "{}"))
+        let _ = r.step_n(160u32)
+        let won = match r.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
+        let spawns = r.count_events("entity.spawn")
+        let cancels = r.count_events("timer.cancelled")
+        let pass = won && r.state.tick < 160u32 && r.module.state.open && spawns == 1u64 && cancels == 1u64
+        results.push(QaRouteResult {
+            route: "switches", pass, end_tick: r.state.tick, won, digest: r.digest(),
+            spawns, destroys: r.count_events("entity.destroy"), cancels, dissolves: r.count_events("game.dissolve")
+        })
+    }
+
+    if want("release-early") {
+        let arc = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(EngineFault.new("sim_error", e)) }
+        let r = match world.Run.new(world.SimState.new(move arc, 1u32, 3600u32, 0u8), world.EchoGame.new(), "qa-release-early") {
+            .Ok(x) => move x, .Err(e) => return .Err(EngineFault.new("sim_error", e))
+        }
+        let _ = r.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}"))
+        let _ = r.input(world.Command.input("m22", 22u32, 0u8, "{}"))
+        let _ = r.step_n(145u32)
+        let destroys = r.count_events("entity.destroy")
+        let pass = (r.state.result is .None) && !r.module.state.open && destroys == 1u64
+        results.push(QaRouteResult {
+            route: "release-early", pass, end_tick: r.state.tick, won: false, digest: r.digest(),
+            spawns: r.count_events("entity.spawn"), destroys, cancels: r.count_events("timer.cancelled"), dissolves: r.count_events("game.dissolve")
+        })
+    }
+
+    if want("same-switch") {
+        let arc = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(EngineFault.new("sim_error", e)) }
+        let r = match world.Run.new(world.SimState.new(move arc, 1u32, 3600u32, 0u8), world.EchoGame.new(), "qa-same-switch") {
+            .Ok(x) => move x, .Err(e) => return .Err(EngineFault.new("sim_error", e))
+        }
+        let _ = r.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}"))
+        let _ = r.input(world.Command.input("m28", 28u32, 0u8, "{}"))
+        let _ = r.step_n(106u32)
+        let dissolves = r.count_events("game.dissolve")
+        let pass = (r.state.result is .None) && dissolves == 1u64
+        results.push(QaRouteResult {
+            route: "same-switch", pass, end_tick: r.state.tick, won: false, digest: r.digest(),
+            spawns: r.count_events("entity.spawn"), destroys: r.count_events("entity.destroy"), cancels: r.count_events("timer.cancelled"), dissolves
+        })
+    }
+
+    if want("reuse") {
+        let arc = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(EngineFault.new("sim_error", e)) }
+        let r = match world.Run.new(world.SimState.new(move arc, 1u32, 3600u32, 0u8), world.EchoGame.new(), "qa-reuse") {
+            .Ok(x) => move x, .Err(e) => return .Err(EngineFault.new("sim_error", e))
+        }
+        let _ = r.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}"))
+        let _ = r.input(world.Command.input("m28", 28u32, 0u8, "{}"))
+        let _ = r.input(world.Command.input("m115", 115u32, 0u8, "{\"moveX\":1,\"record\":1}"))
+        let _ = r.input(world.Command.input("m175", 175u32, 0u8, "{}"))
+        let _ = r.step_n(220u32)
+        let spawns = r.count_events("entity.spawn")
+        let pass = spawns == 2u64 && r.module.state.stale
+        results.push(QaRouteResult {
+            route: "reuse", pass, end_tick: r.state.tick, won: false, digest: r.digest(),
+            spawns, destroys: r.count_events("entity.destroy"), cancels: r.count_events("timer.cancelled"), dissolves: r.count_events("game.dissolve")
+        })
+    }
+
+    let passed: u64 = 0u64
+    for i in 0u64..results.len() { if results[i].pass { passed += 1u64 } }
+    let total = results.len()
+    let verdict = if total > 0u64 && passed == total { "pass" } else { "fail" }
+    .Ok(QaSuiteReport { verdict, passed, total, routes: move results })
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Performance Triage (`runner/triage.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct TriageReport {
+    pub ticks: u32
+    pub final_digest: str
+    pub physics_boxes_digest: u64
+    pub events_emitted: u64
+    pub fuel_steps_charged: u64
+    pub status: str
+}
+
+pub fn TriageReport.to_json(t: TriageReport) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"ticks\":")
+    jb.push_u64(t.ticks.to_u64())
+    jb.push_raw(",\"finalDigest\":")
+    jb.push_str(t.final_digest)
+    jb.push_raw(",\"physicsBoxesDigest\":")
+    jb.push_u64(t.physics_boxes_digest)
+    jb.push_raw(",\"eventsEmitted\":")
+    jb.push_u64(t.events_emitted)
+    jb.push_raw(",\"fuelStepsCharged\":")
+    jb.push_u64(t.fuel_steps_charged)
+    jb.push_raw(",\"status\":")
+    jb.push_str(t.status)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Runs deterministic simulation + physics benchmark triage (`profile.triage`).
+pub fn run_profile_triage(ticks: u32) -> Result<TriageReport, EngineFault> {
+    let capped = if ticks == 0u32 { 60u32 } else if ticks > 600u32 { 600u32 } else { ticks }
+    let arc = match world.echo_build_arcade() { .Ok(a) => move a, .Err(e) => return .Err(EngineFault.new("sim_error", e)) }
+    let r = match world.Run.new(world.SimState.new(move arc, 1u32, 3600u32, 0u8), world.EchoGame.new(), "triage") {
+        .Ok(x) => move x, .Err(e) => return .Err(EngineFault.new("sim_error", e))
+    }
+    let _ = r.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}"))
+    let fuel_res = std.fuel.run_metered<Result<u32, str>>(10_000_000u64, || -> Result<u32, str> {
+        for _ in 0u32..capped {
+            std.fuel.charge(1u64)
+            if !(r.state.result is .None) { break }
+            r.step()?
+        }
+        .Ok(r.state.tick)
+    })
+    let ran_ticks = match fuel_res {
+        .Ok(.Ok(t)) => t
+        .Ok(.Err(e)) => return .Err(EngineFault.new("sim_error", e))
+        .Err(_) => return .Err(EngineFault.new("fuel_exhausted", "triage exceeded fuel budget"))
+    }
+    let boxes_d = world.physics_portable_digest("boxes", 16u64, 60u64)
+    .Ok(TriageReport {
+        ticks: ran_ticks
+        final_digest: r.digest()
+        physics_boxes_digest: boxes_d
+        events_emitted: r.events.len()
+        fuel_steps_charged: std.fuel.consumed()
+        status: "healthy"
+    })
+}

@@ -1,0 +1,412 @@
+/// Headless deterministic CPU software preview rasterizer, multi-angle contact sheets,
+/// silhouette/bounds diagnostics, pure-Blood PNG export (`art.png_encode_rgba`), and
+/// `pe_gpu_abi` WebGPU command-stream encoder (matching `plugins/modeler/src/kernel/preview/`).
+/// Pure Blood (`caps: []`, `@deterministic`, `SimPool` 1T==4T bit-exact, Wasm32-clean).
+namespace pe_modeler
+
+@derive(Copy, Eq, Show)
+pub enum PreviewLens {
+    Hero
+    Front
+    Back
+    Left
+    Right
+    Top
+    Bottom
+    Orbit { azimuth_deg: f64, elevation_deg: f64 }
+    Stand { from: [f64; 3], to: [f64; 3] }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewPass {
+    Beauty
+    Normal
+    Albedo
+    Roughness
+    Metal
+    Silhouette
+}
+
+@derive(Eq, Show)
+pub struct PreviewSectionPlane {
+    pub point: [f64; 3]
+    pub normal: [f64; 3]
+}
+
+@derive(Eq, Show)
+pub struct PreviewShot {
+    pub lens: PreviewLens
+    pub pass: PreviewPass
+    pub wireframe: bool
+    pub section_y: Option<f64>
+    pub section_plane: Option<PreviewSectionPlane> = .None
+    pub close_at: Option<[f64; 3]> = .None
+    pub close_size: Option<f64> = .None
+}
+
+pub fn PreviewShot.hero() -> PreviewShot {
+    PreviewShot { lens: .Hero, pass: .Beauty, wireframe: false, section_y: .None }
+}
+
+/// Rendered RGBA8 picture with silhouette coverage and screen-space bounds diagnostics.
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub covered_pixels: u64
+    pub silhouette_bounds: [u32; 4]
+}
+
+@deterministic
+pub fn Picture.blank(width: u32, height: u32, bg: [u8; 4]) -> Picture {
+    let n = width.to_u64() * height.to_u64()
+    let rgba = Vec.with_capacity<u8>(n * 4u64)
+    for _i in 0u64..n {
+        rgba.push(bg[0u64]); rgba.push(bg[1u64]); rgba.push(bg[2u64]); rgba.push(bg[3u64])
+    }
+    Picture { width, height, rgba: move rgba, covered_pixels: 0u64, silhouette_bounds: [width, height, 0u32, 0u32] }
+}
+
+@deterministic
+pub fn Picture.png(pic: Picture) -> Vec<u8> fails { Fault } {
+    art.png_encode_rgba(pic.rgba.view_of(), pic.width, pic.height) catch {
+        e => fail Fault.new("png", "Preview PNG encoding failed: ${e}")
+    }
+}
+
+@deterministic
+pub fn Picture.digest(pic: Picture) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_u32_le(pic.width)
+    h.update_u32_le(pic.height)
+    h.update(pic.rgba.view_of())
+    h.finish_hex()
+}
+
+@derive(Eq)
+priv struct ScreenTri {
+    pub p0: [f32; 3]
+    pub p1: [f32; 3]
+    pub p2: [f32; 3]
+    pub normal: Vec3
+    pub color: [f32; 3]
+    pub rough: f32
+    pub metal: f32
+    pub min_x: u32
+    pub max_x: u32
+    pub min_y: u32
+    pub max_y: u32
+}
+
+priv struct PreviewRow {
+    pub rgba: Vec<u8>
+    pub covered: u64
+    pub min_x: u32
+    pub max_x: u32
+}
+
+priv fn PreviewRow.empty() -> PreviewRow {
+    PreviewRow { rgba: Vec.new<u8>(), covered: 0u64, min_x: 0xffff_ffffu32, max_x: 0u32 }
+}
+
+@deterministic
+priv fn camera_eye_target(lens: PreviewLens, b: Bounds) -> (DVec3, DVec3) {
+    let ctr = b.center()
+    let sz = b.size()
+    let diag = unwrap.f64_max(DVec3.length(sz), 0.1)
+    let dist = diag * 1.65
+    match lens {
+        .Hero => (ctr + DVec3.normalize(DVec3.new(0.62, 0.48, -0.78)) * dist, ctr)
+        .Front => (ctr + DVec3.new(0.0, 0.0, -dist), ctr)
+        .Back => (ctr + DVec3.new(0.0, 0.0, dist), ctr)
+        .Left => (ctr + DVec3.new(-dist, 0.0, 0.0), ctr)
+        .Right => (ctr + DVec3.new(dist, 0.0, 0.0), ctr)
+        .Top => (ctr + DVec3.new(0.0, dist, -1.0e-4), ctr)
+        .Bottom => (ctr + DVec3.new(0.0, -dist, -1.0e-4), ctr)
+        .Orbit { azimuth_deg, elevation_deg } => {
+            let az = std.math.rad64(azimuth_deg)
+            let el = std.math.rad64(elevation_deg)
+            let (s_el, c_el) = std.f64.sin_cos(el)
+            let (s_az, c_az) = std.f64.sin_cos(az)
+            let dir = DVec3.new(s_az * c_el, s_el, -c_az * c_el)
+            (ctr + dir * dist, ctr)
+        }
+        .Stand { from, to } => (DVec3.new(from[0u64], from[1u64], from[2u64]), DVec3.new(to[0u64], to[1u64], to[2u64]))
+    }
+}
+
+/// Render a single deterministic headless preview shot of `model` at `width x height` using `SimPool`.
+@deterministic
+pub fn render_preview(model: Model, shot: PreviewShot, width: u32, height: u32) -> Picture fails { Fault } {
+    if width < 8u32 || height < 8u32 || width > 2048u32 || height > 2048u32 {
+        fail Fault.new("bad_preview_size", "Preview size ${width}x${height} must be in 8..=2048.")
+    }
+    let b = match model.bounds() {
+        .Some(bb) => bb
+        .None => Bounds { min: DVec3.new(-0.5, -0.5, -0.5), max: DVec3.new(0.5, 0.5, 0.5) }
+    }
+    let frame_b = match shot.close_at {
+        .Some(pt) => {
+            let half = match shot.close_size { .Some(sz) => sz * 0.5, .None => unwrap.f64_max(DVec3.length(b.size()) * 0.5, 0.05) }
+            let c = DVec3.new(pt[0u64], pt[1u64], pt[2u64])
+            let h = DVec3.new(half, half, half)
+            Bounds { min: c - h, max: c + h }
+        }
+        .None => b
+    }
+    let (eye, target) = camera_eye_target(shot.lens, frame_b)
+    let fwd = unwrap.dvec3_normalize_or(target - eye, DVec3.FORWARD)
+    let up_hint = if std.f64.abs(fwd.y) > 0.98 { DVec3.Z } else { DVec3.Y }
+    let right = DVec3.normalize(DVec3.cross(fwd, up_hint))
+    let up = DVec3.cross(right, fwd)
+    let fov_rad = std.math.rad64(42.0)
+    let focal = 1.0 / std.f64.tan(fov_rad * 0.5)
+    let aspect = width.to_f64() / height.to_f64()
+
+    let world = model.world_rest()
+    let default_mat = DocMaterial.named("default", "paint", [0.70f32, 0.72f32, 0.75f32], 0.55f32, 0.0f32)
+    let tris = Vec.new<ScreenTri>()
+    let wf = width.to_f32(); let hf = height.to_f32()
+    let max_x_f = (width - 1u32).to_f32(); let max_y_f = (height - 1u32).to_f32()
+
+    let project_pt = |wp: DVec3| -> Option<[f32; 3]> {
+        let d = wp - eye
+        let z = DVec3.dot(d, fwd)
+        if z <= 1.0e-4 { return .None }
+        let x_ndc = (DVec3.dot(d, right) * focal) / (z * aspect)
+        let y_ndc = (DVec3.dot(d, up) * focal) / z
+        let sx = ((x_ndc * 0.5 + 0.5) * width.to_f64()).to_f32()
+        let sy = ((0.5 - y_ndc * 0.5) * height.to_f64()).to_f32()
+        .Some([sx, sy, z.to_f32()])
+    }
+
+    for pi in 0u64..model.parts.len() {
+        let part = model.parts[pi]
+        let s = part.solid
+        let xf = world[pi]
+        for t in 0u64..s.triangles.len() {
+            let c = s.corners(t)
+            let w0 = xf.transform_point3(c[0u64])
+            let w1 = xf.transform_point3(c[1u64])
+            let w2 = xf.transform_point3(c[2u64])
+            if shot.section_y is .Some(sy_cut) {
+                if (w0.y + w1.y + w2.y) / 3.0 > sy_cut { continue }
+            }
+            if shot.section_plane is .Some(sp) {
+                let cen = (w0 + w1 + w2) / 3.0
+                let rel = cen - DVec3.new(sp.point[0u64], sp.point[1u64], sp.point[2u64])
+                if DVec3.dot(rel, DVec3.new(sp.normal[0u64], sp.normal[1u64], sp.normal[2u64])) > 0.0 { continue }
+            }
+            let .Some(s0) = project_pt(w0) else { continue }
+            let .Some(s1) = project_pt(w1) else { continue }
+            let .Some(s2) = project_pt(w2) else { continue }
+            let lo_x_f = pe_math.f32_min(pe_math.f32_min(s0[0u64], s1[0u64]), s2[0u64])
+            let hi_x_f = pe_math.f32_max(pe_math.f32_max(s0[0u64], s1[0u64]), s2[0u64])
+            let lo_y_f = pe_math.f32_min(pe_math.f32_min(s0[1u64], s1[1u64]), s2[1u64])
+            let hi_y_f = pe_math.f32_max(pe_math.f32_max(s0[1u64], s1[1u64]), s2[1u64])
+            if hi_x_f < 0.0f32 || lo_x_f >= wf || hi_y_f < 0.0f32 || lo_y_f >= hf { continue }
+            let wn = unwrap.dvec3_normalize_or(xf.transform_vector3(s.normal(t)), DVec3.Y)
+            let sf = s.surfaces[s.owner[t].to_u64()]
+            let mid = match sf.material {
+                .Some(m) => m
+                .None => match part.material { .Some(m) => m, .None => 0u32 }
+            }
+            let mat = if mid.to_u64() < model.materials.len() { model.materials[mid.to_u64()] } else { default_mat }
+            tris.push(ScreenTri {
+                p0: s0, p1: s1, p2: s2
+                normal: wn.as_vec3()
+                color: mat.color
+                rough: mat.roughness
+                metal: mat.metal
+                min_x: pe_math.f32_clamp(std.f32.floor(lo_x_f), 0.0f32, max_x_f).to_u32()
+                max_x: pe_math.f32_clamp(std.f32.ceil(hi_x_f), 0.0f32, max_x_f).to_u32()
+                min_y: pe_math.f32_clamp(std.f32.floor(lo_y_f), 0.0f32, max_y_f).to_u32()
+                max_y: pe_math.f32_clamp(std.f32.ceil(hi_y_f), 0.0f32, max_y_f).to_u32()
+            })
+        }
+    }
+
+    let n_rows = height.to_u64()
+    let row_buckets = Vec.with_capacity<Vec<u32>>(n_rows)
+    for _r in 0u64..n_rows { row_buckets.push(Vec.new<u32>()) }
+    for ti in 0u64..tris.len() {
+        let st = tris[ti]
+        let y = st.min_y.to_u64()
+        let ye = st.max_y.to_u64()
+        while y <= ye {
+            row_buckets[y].push(ti.to_u32())
+            y += 1u64
+        }
+    }
+
+    // Studio key + fill + rim light directions
+    let key_l = Vec3.normalize(Vec3.new(0.55f32, 0.78f32, -0.45f32))
+    let fill_l = Vec3.normalize(Vec3.new(-0.70f32, 0.35f32, -0.55f32))
+    let view_v = (-fwd).as_vec3()
+    let half_v = Vec3.normalize(key_l + view_v)
+
+    let rows = Vec.with_capacity<PreviewRow>(n_rows)
+    for _r in 0u64..n_rows { rows.push(PreviewRow.empty()) }
+    let w_u64 = width.to_u64()
+
+    std.sync.SimPool.par_chunks_mut<PreviewRow>(mut rows.slice_mut(0u64, n_rows), 1u64, |row: u64, mut slot: [PreviewRow]| {
+        let buf = Vec.with_capacity<u8>(w_u64 * 4u64)
+        let bg_v = (32.0f32 + 18.0f32 * (1.0f32 - row.to_f32() / hf)).to_u8()
+        for _x in 0u64..w_u64 {
+            buf.push(bg_v); buf.push(bg_v + 2u8); buf.push(bg_v + 6u8); buf.push(255u8)
+        }
+        let zbuf = Vec.filled<f32>(w_u64, 1.0e30f32)
+        let cov: u64 = 0u64
+        let r_min_x: u32 = width
+        let r_max_x: u32 = 0u32
+        let py = row.to_f32() + 0.5f32
+        let bucket = row_buckets[row].view_of()
+
+        for bi in 0u64..bucket.len() {
+            let st = tris[bucket[bi].to_u64()]
+            let v0x = st.p1[0u64] - st.p0[0u64]; let v0y = st.p1[1u64] - st.p0[1u64]
+            let v1x = st.p2[0u64] - st.p0[0u64]; let v1y = st.p2[1u64] - st.p0[1u64]
+            let den = v0x * v1y - v1x * v0y
+            if std.f32.abs(den) < 1.0e-6f32 { continue }
+            let x = st.min_x.to_u64()
+            let xe = st.max_x.to_u64()
+            while x <= xe {
+                let px = x.to_f32() + 0.5f32
+                let v2x = px - st.p0[0u64]; let v2y = py - st.p0[1u64]
+                let b1 = (v2x * v1y - v1x * v2y) / den
+                let b2 = (v0x * v2y - v2x * v0y) / den
+                let b0 = 1.0f32 - b1 - b2
+                if b0 >= 0.0f32 && b1 >= 0.0f32 && b2 >= 0.0f32 {
+                    let z = st.p0[2u64] * b0 + st.p1[2u64] * b1 + st.p2[2u64] * b2
+                    if z < zbuf[x] {
+                        if zbuf[x] > 1.0e29f32 {
+                            cov += 1u64
+                            let xu = x.to_u32()
+                            if xu < r_min_x { r_min_x = xu }
+                            if xu > r_max_x { r_max_x = xu }
+                        }
+                        zbuf[x] = z
+                        let wire_hit = shot.wireframe && (b0 < 0.04f32 || b1 < 0.04f32 || b2 < 0.04f32)
+                        let (cr, cg, cb) = if wire_hit {
+                            (0.95f32, 0.95f32, 0.98f32)
+                        } else {
+                            match shot.pass {
+                                .Beauty => {
+                                    let n = st.normal
+                                    let ndl = pe_math.f32_max(Vec3.dot(n, key_l), 0.0f32)
+                                    let fill = pe_math.f32_max(Vec3.dot(n, fill_l), 0.0f32)
+                                    let hemi = 0.22f32 + 0.14f32 * (n.y * 0.5f32 + 0.5f32)
+                                    let ndh = pe_math.f32_max(Vec3.dot(n, half_v), 0.0f32)
+                                    let shininess = 4.0f32 + (1.0f32 - st.rough) * 60.0f32
+                                    let spec = std.f32.pow(ndh, shininess) * (0.25f32 + 0.65f32 * st.metal)
+                                    let diff = (1.0f32 - st.metal * 0.6f32) * (hemi + 0.78f32 * ndl + 0.28f32 * fill)
+                                    (st.color[0u64] * diff + spec, st.color[1u64] * diff + spec, st.color[2u64] * diff + spec)
+                                }
+                                .Normal => (st.normal.x * 0.5f32 + 0.5f32, st.normal.y * 0.5f32 + 0.5f32, st.normal.z * 0.5f32 + 0.5f32)
+                                .Albedo => (st.color[0u64], st.color[1u64], st.color[2u64])
+                                .Roughness => (st.rough, st.rough, st.rough)
+                                .Metal => (st.metal, st.metal, st.metal)
+                                .Silhouette => (1.0f32, 1.0f32, 1.0f32)
+                            }
+                        }
+                        let off = x * 4u64
+                        buf[off] = linear_to_srgb_u8(cr)
+                        buf[off + 1u64] = linear_to_srgb_u8(cg)
+                        buf[off + 2u64] = linear_to_srgb_u8(cb)
+                        buf[off + 3u64] = 255u8
+                    }
+                }
+                x += 1u64
+            }
+        }
+        slot[0u64] = PreviewRow { rgba: move buf, covered: cov, min_x: r_min_x, max_x: r_max_x }
+    })
+
+    let rgba = Vec.with_capacity<u8>(w_u64 * n_rows * 4u64)
+    let total_cov: u64 = 0u64
+    let bx0: u32 = width; let by0: u32 = height; let bx1: u32 = 0u32; let by1: u32 = 0u32
+    for r in 0u64..n_rows {
+        let rw = rows[r]
+        if rw.covered > 0u64 {
+            total_cov += rw.covered
+            if rw.min_x < bx0 { bx0 = rw.min_x }
+            if rw.max_x > bx1 { bx1 = rw.max_x }
+            let ru = r.to_u32()
+            if ru < by0 { by0 = ru }
+            if ru > by1 { by1 = ru }
+        }
+        for i in 0u64..rw.rgba.len() { rgba.push(rw.rgba[i]) }
+    }
+    Picture { width, height, rgba: move rgba, covered_pixels: total_cov, silhouette_bounds: [bx0, by0, bx1, by1] }
+}
+
+/// Tiles of one size arranged in rows with a 2 px gap between them (`7c0f22199`, `preview/mod.rs::grid`).
+@deterministic
+pub fn preview_grid(tiles: [Picture], columns: u64) -> Picture {
+    if tiles.is_empty() {
+        return Picture.blank(1u32, 1u32, [20u8, 22u8, 26u8, 255u8])
+    }
+    let cols = if columns < 1u64 { 1u64 } else { columns }
+    let tw = tiles[0u64].width
+    let th = tiles[0u64].height
+    let rows_n = (tiles.len() + cols - 1u64) / cols
+    let gap: u32 = 2u32
+    let sheet_w = cols.to_u32() * tw + (cols.to_u32() - 1u32) * gap
+    let sheet_h = rows_n.to_u32() * th + (rows_n.to_u32() - 1u32) * gap
+    let out = Picture.blank(sheet_w, sheet_h, [20u8, 22u8, 26u8, 255u8])
+    let total_cov: u64 = 0u64
+    for si in 0u64..tiles.len() {
+        let tile = tiles[si]
+        total_cov += tile.covered_pixels
+        let ox = (si % cols).to_u32() * (tw + gap)
+        let oy = (si / cols).to_u32() * (th + gap)
+        let copy_w = if tile.width < tw { tile.width } else { tw }
+        let copy_h = if tile.height < th { tile.height } else { th }
+        for y in 0u32..copy_h {
+            for x in 0u32..copy_w {
+                let src = (y.to_u64() * tile.width.to_u64() + x.to_u64()) * 4u64
+                let dst = ((oy + y).to_u64() * sheet_w.to_u64() + (ox + x).to_u64()) * 4u64
+                out.rgba[dst] = tile.rgba[src]
+                out.rgba[dst + 1u64] = tile.rgba[src + 1u64]
+                out.rgba[dst + 2u64] = tile.rgba[src + 2u64]
+                out.rgba[dst + 3u64] = tile.rgba[src + 3u64]
+            }
+        }
+    }
+    out.covered_pixels = total_cov
+    out
+}
+
+/// Render a multi-angle contact sheet (grid of preview tiles separated by a 2 px border).
+@deterministic
+pub fn render_contact_sheet(model: Model, shots: [PreviewShot], tile_w: u32, tile_h: u32) -> Picture fails { Fault } {
+    if shots.is_empty() {
+        return Picture.blank(tile_w, tile_h, [28u8, 30u8, 34u8, 255u8])
+    }
+    let n = shots.len()
+    let cols: u64 = if n <= 3u64 { n } else if n == 4u64 { 2u64 } else { 3u64 }
+    let tiles = Vec.with_capacity<Picture>(n)
+    for si in 0u64..n {
+        tiles.push(render_preview(model, shots[si], tile_w, tile_h)?)
+    }
+    preview_grid(tiles.view_of(), cols)
+}
+
+/// Emit a deterministic `pe_gpu_abi` WebGPU command stream encoding a studio preview render pass
+/// for every part of `model` (zero GPU driver required; works on Native ARM64 & freestanding Wasm32!).
+@deterministic
+pub fn encode_preview_gpu_stream(model: Model, width: u32, height: u32) -> Vec<u32> {
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    enc.begin_render_pass("modeler.preview", pe_gpu_abi.RenderPassDesc {})
+    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    for pi in 0u64..model.parts.len() {
+        let verts = (model.parts[pi].solid.triangles.len() * 3u64).to_u32()
+        if verts > 0u32 {
+            enc.draw(verts, 1u32, 0u32, pi.to_u32())
+        }
+    }
+    enc.end_render_pass()
+    let words = Vec.with_capacity<u32>(enc.stream.cmds.len())
+    for i in 0u64..enc.stream.cmds.len() { words.push(enc.stream.cmds[i]) }
+    words
+}

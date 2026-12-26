@@ -1,0 +1,815 @@
+/// Project-local engine fork lifecycle (`pe fork init|status|verify|qualify|pin|rollback|remap`)
+/// porting `crates/pe/src/fork/{mod.rs, qualify.rs, remap.rs, source.rs, build.rs}` into pure Venom.
+namespace pe
+
+pub const FORK_SCHEMA: u32 = 1u32
+pub const FORK_WINDOWS_MAX_PATH: u64 = 150u64
+
+// ---------------------------------------------------------------------------
+// Deterministic Source Tree Hashing, Snapshots & Diffs (`fork/source.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn sha256_file(path: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot stat '${path}'"))
+    }
+    if !(st.kind is .File) {
+        return .Err(engine.EngineFault.new("invalid_source", "regular file required: '${path}'"))
+    }
+    let data = std.sys.Fs.read(path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "failed to read '${path}'"))
+    }
+    .Ok(pe_codec.sha256(data.view_of()))
+}
+
+priv fn should_skip_fork_source(name: str) -> bool {
+    name.starts_with(".")
+        || name == "__pycache__"
+        || name == "target"
+        || name == "node_modules"
+        || name == "dist"
+        || name.ends_with(".pyc")
+}
+
+priv fn walk_tree(
+    root: str,
+    rel: str,
+    mut out: pe_codec.SortedMap<str>,
+    filter_source: bool,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let full = if rel.len() == 0u64 { root.clone() } else { "${root}/${rel}" }
+    let st = std.sys.Fs.lstat(full) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot stat '${full}'"))
+    }
+    if st.kind is .File {
+        let d = sha256_file(full)?
+        let _ = out.insert(rel.clone(), d)
+        return .Ok(())
+    }
+    if !(st.kind is .Dir) {
+        return .Err(engine.EngineFault.new("invalid_source", "unexpected link or device at '${full}'"))
+    }
+    let entries = std.sys.Fs.list(full) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "failed to list '${full}'"))
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if filter_source && should_skip_fork_source(name) { continue }
+        let child = if rel.len() == 0u64 { name.clone() } else { "${rel}/${name}" }
+        walk_tree(root, child, mut out, filter_source)?
+    }
+    .Ok(())
+}
+
+/// Computes a deterministic `SortedMap<rel_path -> sha256>` over every regular file under `root`.
+pub fn hash_directory_tree(root: str, filter_source: bool) -> Result<pe_codec.SortedMap<str>, engine.EngineFault> needs { std.sys.Fs } {
+    let files = pe_codec.SortedMap.new<str>()
+    walk_tree(root, "", mut files, filter_source)?
+    .Ok(move files)
+}
+
+/// Computes the canonical SHA-256 seal of a `SortedMap<path -> digest>` tree map.
+pub fn seal_file_tree(files: pe_codec.SortedMap<str>) -> str {
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_byte(123u8)
+    for i in 0u64..files.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if files.key_at(i) is .Some(k) && files.val_at_view(i) is .Some(v) {
+            jb.push_str(k.to_owned())
+            jb.push_byte(58u8)
+            jb.push_str(v.to_owned())
+        }
+    }
+    jb.push_byte(125u8)
+    let canon = jb.into_str()
+    let cb: [u8] = canon
+    pe_codec.sha256(cb)
+}
+
+/// Computes a canonical JSON seal (`SHA-256`) of an arbitrary JSON string.
+pub fn seal_canonical_json(raw_json: str) -> Result<str, engine.EngineFault> {
+    let canon = pe_codec.canonicalize_json(raw_json) catch {
+        std.json.Bad { .. } => return .Err(engine.EngineFault.new("invalid_json", "cannot seal invalid JSON"))
+    }
+    let cb: [u8] = canon
+    .Ok(pe_codec.sha256(cb))
+}
+
+/// Copies a verified snapshot of `files` from `src_root` to `dst_root`, re-hashing every file
+/// after copy to detect concurrent mutation.
+pub fn copy_verified_tree(
+    src_root: str,
+    dst_root: str,
+    files: pe_codec.SortedMap<str>,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dst_root)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to create '${dst_root}'"))
+    }
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(k) && files.val_at_view(i) is .Some(expected) {
+            let rel = k.to_owned()
+            let src = "${src_root}/${rel}"
+            let dst = "${dst_root}/${rel}"
+            if engine.rsplit_once_byte(dst, 47u8) is .Some((par, _)) {
+                if (try std.sys.Fs.make_dir_all(par)).is_err() {
+                    return .Err(engine.EngineFault.new("io_error", "failed to create parent dir '${par}'"))
+                }
+            }
+            let data = std.sys.Fs.read(src) catch {
+                _ => return .Err(engine.EngineFault.new("io_error", "failed to read '${src}'"))
+            }
+            if (try std.sys.Fs.write(dst, data)).is_err() {
+                return .Err(engine.EngineFault.new("io_error", "failed to copy '${rel}'"))
+            }
+            let actual = sha256_file(dst)?
+            if actual != expected.to_owned() {
+                return .Err(engine.EngineFault.new("source_mutated", "file changed while taking snapshot: '${rel}'"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub struct TreeDiffEntry {
+    pub file: str
+    pub before: Option<str>
+    pub after: Option<str>
+}
+
+pub fn diff_file_trees(a: pe_codec.SortedMap<str>, b: pe_codec.SortedMap<str>) -> Vec<TreeDiffEntry> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..a.len() {
+        if a.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
+    }
+    for i in 0u64..b.len() {
+        if b.key_at(i) is .Some(k) { let _ = seen.insert(k.to_owned(), true) }
+    }
+    let out = Vec.new<TreeDiffEntry>()
+    let keys = seen.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let av: Option<str> = match a.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+        let bv: Option<str> = match b.get_view(k) { .Some(s) => .Some(s.to_owned()), .None => .None }
+        let same = match (av, bv) {
+            (.Some(x), .Some(y)) => x == y
+            (.None, .None) => true
+            _ => false
+        }
+        if !same {
+            out.push(TreeDiffEntry { file: k.clone(), before: av, after: bv })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path Prefix Remapping & Leak Scanner (`fork/remap.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct RemapRule {
+    pub host_prefix: str
+    pub label: str
+}
+
+/// Computes deterministic path-prefix remap rules (`/user`, `/venom`, `/fork`, `/build`)
+/// sorted by prefix length without ever referencing ephemeral `.stage-*` paths!
+pub fn build_remap_rules(cache_dir: str, home_opt: Option<str>, std_store_opt: Option<str>) -> Result<Vec<RemapRule>, engine.EngineFault> {
+    let rules = Vec.new<RemapRule>()
+    let add_rule = |dir: str, label: str| -> Result<(), engine.EngineFault> {
+        if dir.len() == 0u64 { return .Ok(()) }
+        if dir.contains("=") || dir.contains("\x1f") {
+            return .Err(engine.EngineFault.new("invalid_path", "unsupported delimiter in build path '${dir}'"))
+        }
+        for i in 0u64..rules.len() {
+            if rules[i].host_prefix == dir { return .Ok(()) }
+        }
+        rules.push(RemapRule { host_prefix: dir.clone(), label: label.clone() })
+        .Ok(())
+    }
+    if home_opt is .Some(h) { add_rule(h, "/user")? }
+    if std_store_opt is .Some(s) { add_rule(s, "/venom")? }
+    if engine.rsplit_once_byte(cache_dir, 47u8) is .Some((fork_root, _)) {
+        if fork_root.len() > 0u64 { add_rule(fork_root, "/fork")? }
+    }
+    add_rule(cache_dir, "/build")?
+
+    // Sort shortest prefix first for deterministic flag ordering
+    let n = rules.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if rules[j].host_prefix.len() < rules[i].host_prefix.len() {
+                let tmp_p = rules[i].host_prefix.clone()
+                let tmp_l = rules[i].label.clone()
+                rules[i] = RemapRule { host_prefix: rules[j].host_prefix.clone(), label: rules[j].label.clone() }
+                rules[j] = RemapRule { host_prefix: tmp_p, label: tmp_l }
+            }
+        }
+    }
+    .Ok(move rules)
+}
+
+/// Formats remap flags using `\x1f` unit-separator encoding so paths with spaces are preserved.
+pub fn encode_remap_flags(rules: [RemapRule]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..rules.len() {
+        if i > 0u64 { b.push_byte(0x1fu8) }
+        b.push_str("--remap-path-prefix=")
+        b.push_str(rules[i].host_prefix)
+        b.push_byte(61u8)
+        b.push_str(rules[i].label)
+    }
+    b.into_str_lossy()
+}
+
+/// Scans compiled binary bytes to prove NO unremapped local host path leaked into a distributable.
+pub fn verify_no_leaked_paths(rules: [RemapRule], artifact_bytes: [u8]) -> Result<(), engine.EngineFault> {
+    for i in 0u64..rules.len() {
+        let needle = "${rules[i].host_prefix}/"
+        let nb: [u8] = needle
+        if nb.len() == 0u64 || nb.len() > artifact_bytes.len() { continue }
+        let limit = artifact_bytes.len() - nb.len() + 1u64
+        for pos in 0u64..limit {
+            let matched = for k in 0u64..nb.len() {
+                if artifact_bytes[pos + k] != nb[k] { break false }
+            } else { true }
+            if matched {
+                return .Err(engine.EngineFault.new(
+                    "leaked_host_path",
+                    "compiler embedded a local path (${rules[i].label}) in a distributable",
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Qualification & ABBA Timing Judge (`fork/qualify.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum JudgeTime {
+    Within
+    Over
+    Undecided { reason: str }
+}
+
+pub fn JudgeTime.within_opt(t: JudgeTime) -> Option<bool> {
+    match t {
+        .Within => .Some(true)
+        .Over => .Some(false)
+        .Undecided { .. } => .None
+    }
+}
+
+pub fn parse_max_regression(args: std.json.Value) -> Result<Option<f64>, engine.EngineFault> {
+    match args.get_view("maxRegression") {
+        .None | .Some(.Null) => .Ok(.None)
+        .Some(.Str { value }) => {
+            let parsed = std.num.parse_f64(value) catch {
+                _ => return .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
+            }
+            if !std.f64.is_finite(parsed) || parsed < 0.0 {
+                return .Err(engine.EngineFault.new("invalid_request", "maxRegression must be a nonnegative percentage"))
+            }
+            .Ok(.Some(parsed))
+        }
+        .Some(.Number { value }) => {
+            let parsed = std.num.parse_f64(value.text) catch {
+                _ => return .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
+            }
+            if !std.f64.is_finite(parsed) || parsed < 0.0 {
+                return .Err(engine.EngineFault.new("invalid_request", "maxRegression must be a nonnegative percentage"))
+            }
+            .Ok(.Some(parsed))
+        }
+        _ => .Err(engine.EngineFault.new("invalid_request", "expected a maxRegression percentage"))
+    }
+}
+
+priv fn median_positive_f64(xs: [f64]) -> Option<f64> {
+    let vals = Vec.new<f64>()
+    for i in 0u64..xs.len() {
+        if std.f64.is_finite(xs[i]) && xs[i] > 0.0 {
+            vals.push(xs[i])
+        }
+    }
+    if vals.is_empty() { return .None }
+    // Deterministic insertion sort
+    for i in 1u64..vals.len() {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+    .Some(vals[(vals.len() - 1u64) / 2u64])
+}
+
+priv fn extract_f64_list(v: std.json.Value, key: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Number { value } {
+                if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                    out.push(f)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Judges candidate vs reference GPU median (or frame interval median) under an ABBA 2-trial
+/// repeatability test (`crates/pe/src/fork/qualify.rs::judge`).
+pub fn judge_abba_timing(data: std.json.Value, trials: std.json.Value, limit_opt: Option<f64>) -> JudgeTime {
+    let .Some(limit) = limit_opt else { return .Within }
+    let gpu_delta: Option<f64> = match data.get_view("deltaPct") {
+        .Some(dp) => match dp.get_view("gpuMedian") {
+            .Some(.Number { value }) => match (try std.num.parse_f64(value.text)) { .Ok(x) => .Some(x), .Err(_) => .None }
+            _ => .None
+        }
+        .None => .None
+    }
+    let iv_delta: Option<f64> = match data.get_view("deltaPct") {
+        .Some(dp) => match dp.get_view("intervalMedian") {
+            .Some(.Number { value }) => match (try std.num.parse_f64(value.text)) { .Ok(x) => .Some(x), .Err(_) => .None }
+            _ => .None
+        }
+        .None => .None
+    }
+
+    let (metric_key, metric_name, delta) = match (gpu_delta, iv_delta) {
+        (.Some(d), _) => ("gpu", "GPU time", d)
+        (.None, .Some(d)) => ("times", "frame interval", d)
+        (.None, .None) => return .Undecided { reason: "no time was measured" }
+    }
+
+    let sources: [str; 2] = ["a", "b"]
+    let labels: [str; 2] = ["reference", "candidate"]
+    for si in 0u64..2u64 {
+        let medians = Vec.new<f64>()
+        if trials is .List { items } {
+            for ti in 0u64..items.len() {
+                if engine.j_opt_str(items[ti], "source") == .Some(sources[si].clone()) {
+                    let samples = extract_f64_list(items[ti], metric_key)
+                    if median_positive_f64(samples.view_of()) is .Some(m) {
+                        medians.push(m)
+                    }
+                }
+            }
+        }
+        if medians.len() != 2u64 {
+            return .Undecided {
+                reason: "the ${metric_name} of the ${labels[si]} needs two trials and has ${medians.len()}",
+            }
+        }
+        let first = medians[0u64]
+        let second = medians[1u64]
+        let hi = if first > second { first } else { second }
+        let lo = if first < second { first } else { second }
+        let apart = (hi / lo - 1.0) * 100.0
+        if apart > limit {
+            return .Undecided {
+                reason: "the two trials of the ${labels[si]} were apart by more than the ${limit}% limit",
+            }
+        }
+    }
+    if delta <= limit { .Within } else { .Over }
+}
+
+// ---------------------------------------------------------------------------
+// Fork Workspace Lifecycle (`init`, `status`, `verify`, `pin`, `rollback`)
+// ---------------------------------------------------------------------------
+
+pub struct ForkBaseline {
+    pub schema: u32
+    pub source_hash: str
+    pub project_hash: str
+    pub project_name: str
+    pub engine_version: str
+    pub host_api: u32
+    pub save_schema: u32
+    pub plugin_lock: str
+}
+
+pub fn ForkBaseline.to_json(b: ForkBaseline) -> str {
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"engine\":")
+    jb.push_str(b.engine_version)
+    jb.push_raw(",\"hostApi\":")
+    jb.push_u64(b.host_api.to_u64())
+    jb.push_raw(",\"pluginLock\":")
+    jb.push_str(b.plugin_lock)
+    jb.push_raw(",\"project\":")
+    jb.push_str(b.project_hash)
+    jb.push_raw(",\"projectName\":")
+    jb.push_str(b.project_name)
+    jb.push_raw(",\"saveSchema\":")
+    jb.push_u64(b.save_schema.to_u64())
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(b.schema.to_u64())
+    jb.push_raw(",\"source\":")
+    jb.push_str(b.source_hash)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn ForkBaseline.from_json(raw: str) -> Result<ForkBaseline, engine.EngineFault> {
+    let v = engine.parse_json_obj(raw)?
+    let schema = (engine.j_opt_u64(v, "schema", 0u64)?).to_u32()
+    if schema != FORK_SCHEMA {
+        return .Err(engine.EngineFault.new("unsupported_fork", "unsupported fork workspace schema"))
+    }
+    .Ok(ForkBaseline {
+        schema
+        source_hash: engine.j_req_str(v, "source")?
+        project_hash: engine.j_req_str(v, "project")?
+        project_name: engine.j_req_str(v, "projectName")?
+        engine_version: engine.j_req_str(v, "engine")?
+        host_api: (engine.j_opt_u64(v, "hostApi", 1u64)?).to_u32()
+        save_schema: (engine.j_opt_u64(v, "saveSchema", 1u64)?).to_u32()
+        plugin_lock: engine.j_req_str(v, "pluginLock")?
+    })
+}
+
+pub struct ForkPinState {
+    pub schema: u32
+    pub generation: u64
+    pub active: Option<str>
+    pub previous: Option<str>
+    pub history: Vec<str>
+    pub reason: str
+    pub proof: Option<str>
+}
+
+pub fn ForkPinState.empty() -> ForkPinState {
+    ForkPinState {
+        schema: FORK_SCHEMA
+        generation: 0u64
+        active: .None
+        previous: .None
+        history: Vec.new<str>()
+        reason: ""
+        proof: .None
+    }
+}
+
+pub fn ForkPinState.to_json(p: ForkPinState) -> str {
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"active\":")
+    match p.active { .Some(a) => jb.push_str(a), .None => jb.push_raw("null") }
+    jb.push_raw(",\"generation\":")
+    jb.push_u64(p.generation)
+    jb.push_raw(",\"history\":")
+    jb.push_str_list(p.history.view_of())
+    jb.push_raw(",\"previous\":")
+    match p.previous { .Some(pr) => jb.push_str(pr), .None => jb.push_raw("null") }
+    jb.push_raw(",\"proof\":")
+    match p.proof { .Some(pf) => jb.push_str(pf), .None => jb.push_raw("null") }
+    jb.push_raw(",\"reason\":")
+    jb.push_str(p.reason)
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(p.schema.to_u64())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn ForkPinState.from_json(raw: str) -> Result<ForkPinState, engine.EngineFault> {
+    let v = engine.parse_json_obj(raw)?
+    let schema = (engine.j_opt_u64(v, "schema", 0u64)?).to_u32()
+    if schema != FORK_SCHEMA {
+        return .Err(engine.EngineFault.new("invalid_lock", "invalid engine.lock schema"))
+    }
+    .Ok(ForkPinState {
+        schema
+        generation: engine.j_opt_u64(v, "generation", 0u64)?
+        active: engine.j_opt_str(v, "active")
+        previous: engine.j_opt_str(v, "previous")
+        history: engine.j_opt_str_list(v, "history")
+        reason: match engine.j_opt_str(v, "reason") { .Some(r) => r, .None => "" }
+        proof: engine.j_opt_str(v, "proof")
+    })
+}
+
+pub struct ForkWorkspace {
+    pub dir: str
+    pub base: ForkBaseline
+}
+
+pub struct ForkInitParams {
+    pub fork_dir: str
+    pub upstream_src_dir: str
+    pub project_dir: str
+    pub project_name: str
+}
+
+/// Initializes a sealed project-local engine fork workspace from `upstream_src_dir` + `project_dir`.
+pub fn ForkWorkspace.init(params: ForkInitParams) -> Result<ForkWorkspace, engine.EngineFault> needs { std.sys.Fs } {
+    let fork_dir = params.fork_dir
+    let upstream_src_dir = params.upstream_src_dir
+    let project_dir = params.project_dir
+    let project_name = params.project_name
+    if !fork_dir.starts_with("/") {
+        return .Err(engine.EngineFault.new("invalid_path", "choose a new absolute fork path"))
+    }
+    let exists = std.sys.Fs.exists(fork_dir) catch { std.sys.IoError { .. } => false }
+    if exists {
+        return .Err(engine.EngineFault.new("invalid_path", "fork path already exists: '${fork_dir}'"))
+    }
+
+    let up_files = hash_directory_tree(upstream_src_dir, true)?
+    let proj_files = hash_directory_tree(project_dir, true)?
+    let source_hash = seal_file_tree(up_files)
+    let project_hash = seal_file_tree(proj_files)
+    let plugin_lock = pe_codec.sha256(std.bytes.of_str("{}").view_of())
+
+    if (try std.sys.Fs.make_dir_all(fork_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to create fork directory '${fork_dir}'"))
+    }
+    copy_verified_tree(upstream_src_dir, "${fork_dir}/upstream", up_files)?
+    copy_verified_tree("${fork_dir}/upstream", "${fork_dir}/edit", up_files)?
+    copy_verified_tree(project_dir, "${fork_dir}/project", proj_files)?
+
+    let subdirs: [str; 4] = ["revisions", "comparisons", "sessions", "logs"]
+    for i in 0u64..4u64 {
+        if (try std.sys.Fs.make_dir_all("${fork_dir}/${subdirs[i]}")).is_err() {
+            return .Err(engine.EngineFault.new("io_error", "failed to create fork subdir '${subdirs[i]}'"))
+        }
+    }
+
+    let base = ForkBaseline {
+        schema: FORK_SCHEMA
+        source_hash
+        project_hash
+        project_name: project_name.clone()
+        engine_version: engine.ENGINE_VERSION
+        host_api: engine.ENGINE_API
+        save_schema: 1u32
+        plugin_lock
+    }
+    if (try std.sys.Fs.write("${fork_dir}/baseline.json", std.bytes.of_str(base.to_json()))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to write baseline.json"))
+    }
+    let ws = ForkWorkspace { dir: fork_dir.clone(), base }
+    ws.verify_base()?
+    .Ok(move ws)
+}
+
+pub fn ForkWorkspace.open(fork_dir: str) -> Result<ForkWorkspace, engine.EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${fork_dir}/baseline.json") catch {
+        _ => return .Err(engine.EngineFault.new("not_found", "missing baseline.json in '${fork_dir}'"))
+    }
+    let base = ForkBaseline.from_json(raw)?
+    let reqs: [str; 7] = ["upstream", "edit", "project", "revisions", "logs", "comparisons", "sessions"]
+    for i in 0u64..7u64 {
+        let ok = std.sys.Fs.exists("${fork_dir}/${reqs[i]}") catch { std.sys.IoError { .. } => false }
+        if !ok {
+            return .Err(engine.EngineFault.new("corrupt_fork", "missing fork directory '${reqs[i]}'"))
+        }
+    }
+    .Ok(ForkWorkspace { dir: fork_dir.clone(), base })
+}
+
+pub fn ForkWorkspace.verify_base(ws: ForkWorkspace) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let up = hash_directory_tree("${ws.dir}/upstream", false)?
+    if seal_file_tree(up) != ws.base.source_hash {
+        return .Err(engine.EngineFault.new("tampered_baseline", "pinned upstream snapshot changed"))
+    }
+    let pr = hash_directory_tree("${ws.dir}/project", false)?
+    if seal_file_tree(pr) != ws.base.project_hash {
+        return .Err(engine.EngineFault.new("tampered_baseline", "pinned game, asset or lock changed"))
+    }
+    .Ok(())
+}
+
+pub fn ForkWorkspace.pin_state(ws: ForkWorkspace) -> Result<ForkPinState, engine.EngineFault> needs { std.sys.Fs } {
+    let lock_path = "${ws.dir}/engine.lock"
+    let ex = std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }
+    if !ex { return .Ok(ForkPinState.empty()) }
+    let raw = std.sys.Fs.read_text(lock_path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "failed to read engine.lock"))
+    }
+    ForkPinState.from_json(raw)
+}
+
+/// Records a sealed revision receipt (for build/test workflows) and returns its 64-hex SHA-256 ID.
+pub fn ForkWorkspace.record_revision(
+    ws: ForkWorkspace,
+    source_tree_hash: str,
+    build_id: str,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    ws.verify_base()?
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"build\":")
+    jb.push_str(build_id)
+    jb.push_raw(",\"pluginLock\":")
+    jb.push_str(ws.base.plugin_lock)
+    jb.push_raw(",\"project\":")
+    jb.push_str(ws.base.project_hash)
+    jb.push_raw(",\"saveSchema\":")
+    jb.push_u64(ws.base.save_schema.to_u64())
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(FORK_SCHEMA.to_u64())
+    jb.push_raw(",\"source\":")
+    jb.push_str(source_tree_hash)
+    jb.push_raw(",\"upstream\":")
+    jb.push_str(ws.base.source_hash)
+    jb.push_byte(125u8)
+    let body = jb.into_str()
+    let rev_id = seal_canonical_json(body)?
+    let rev_dir = "${ws.dir}/revisions/${rev_id}"
+    if (try std.sys.Fs.make_dir_all(rev_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to create revision dir"))
+    }
+    if (try std.sys.Fs.write("${rev_dir}/revision.json", std.bytes.of_str(body))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to write revision.json"))
+    }
+    .Ok(rev_id)
+}
+
+/// Verifies a recorded 64-hex revision receipt against its self-seal and fork baseline invariants.
+pub fn ForkWorkspace.verify_revision(ws: ForkWorkspace, rev_id: str) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    if !engine.is_hex_64(rev_id) {
+        return .Err(engine.EngineFault.new("invalid_revision", "use a full 64-hex SHA-256 revision from fork status"))
+    }
+    let raw = std.sys.Fs.read_text("${ws.dir}/revisions/${rev_id}/revision.json") catch {
+        _ => return .Err(engine.EngineFault.new("not_found", "unknown fork revision '${rev_id}'"))
+    }
+    if seal_canonical_json(raw)? != rev_id {
+        return .Err(engine.EngineFault.new("tampered_revision", "revision receipt mismatch"))
+    }
+    let v = engine.parse_json_obj(raw)?
+    let schema = (engine.j_opt_u64(v, "schema", 0u64)?).to_u32()
+    if schema != FORK_SCHEMA
+        || engine.j_opt_str(v, "upstream") != .Some(ws.base.source_hash.clone())
+        || engine.j_opt_str(v, "project") != .Some(ws.base.project_hash.clone())
+        || engine.j_opt_str(v, "pluginLock") != .Some(ws.base.plugin_lock.clone())
+    {
+        return .Err(engine.EngineFault.new("tampered_revision", "revision belongs to another project or upstream"))
+    }
+    .Ok(move v)
+}
+
+/// Records a sealed qualification proof report (`comparisons/<proof>/report.json`) and returns its 64-hex proof ID.
+pub fn ForkWorkspace.record_qualification(
+    ws: ForkWorkspace,
+    reference_id: str,
+    candidate_id: str,
+    eligible: bool,
+    within_budget: Option<bool>,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"candidate\":")
+    jb.push_str(candidate_id)
+    jb.push_raw(",\"eligible\":")
+    jb.push_bool(eligible)
+    jb.push_raw(",\"project\":")
+    jb.push_str(ws.base.project_hash)
+    jb.push_raw(",\"reference\":")
+    jb.push_str(reference_id)
+    jb.push_raw(",\"schema\":")
+    jb.push_u64(FORK_SCHEMA.to_u64())
+    jb.push_raw(",\"withinBudget\":")
+    match within_budget { .Some(b) => jb.push_bool(b), .None => jb.push_raw("null") }
+    jb.push_byte(125u8)
+    let body = jb.into_str()
+    let proof_id = seal_canonical_json(body)?
+    let cdir = "${ws.dir}/comparisons/${proof_id}"
+    if (try std.sys.Fs.make_dir_all(cdir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to create comparison dir"))
+    }
+    if (try std.sys.Fs.write("${cdir}/report.json", std.bytes.of_str(body))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to write comparison report.json"))
+    }
+    .Ok(proof_id)
+}
+
+pub fn ForkWorkspace.verify_qualification(ws: ForkWorkspace, proof_id: str) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    if !engine.is_hex_64(proof_id) {
+        return .Err(engine.EngineFault.new("invalid_proof", "use a full 64-hex SHA-256 comparison proof"))
+    }
+    let raw = std.sys.Fs.read_text("${ws.dir}/comparisons/${proof_id}/report.json") catch {
+        _ => return .Err(engine.EngineFault.new("not_found", "unknown comparison proof '${proof_id}'"))
+    }
+    if seal_canonical_json(raw)? != proof_id {
+        return .Err(engine.EngineFault.new("tampered_proof", "comparison report digest mismatch"))
+    }
+    let v = engine.parse_json_obj(raw)?
+    let schema = (engine.j_opt_u64(v, "schema", 0u64)?).to_u32()
+    if schema != FORK_SCHEMA || engine.j_opt_str(v, "project") != .Some(ws.base.project_hash.clone()) {
+        return .Err(engine.EngineFault.new("tampered_proof", "comparison does not match this project"))
+    }
+    .Ok(move v)
+}
+
+/// Atomically pins a qualified revision or rolls back to the prior active revision, enforcing
+/// CAS generation checks, upstream-first qualification, and reference-matching proofs!
+pub fn ForkWorkspace.select_pin(
+    ws: ForkWorkspace,
+    expected_gen: u64,
+    candidate_id: Option<str>,
+    proof_id: Option<str>,
+    rollback: bool,
+) -> Result<ForkPinState, engine.EngineFault> needs { std.sys.Fs } {
+    ws.verify_base()?
+    let state = ws.pin_state()?
+    if state.generation != expected_gen {
+        return .Err(engine.EngineFault.new("stale_generation", "stale pin generation, inspect fork status"))
+    }
+    let current: Option<str> = match state.active { .Some(s) => .Some(s.clone()), .None => .None }
+    let target = if rollback {
+        if state.history.is_empty() {
+            return .Err(engine.EngineFault.new("no_history", "no earlier selection"))
+        }
+        let popped = state.history.pop() catch {
+            _ => return .Err(engine.EngineFault.new("no_history", "no earlier selection"))
+        }
+        popped
+    } else {
+        let .Some(id) = candidate_id else {
+            return .Err(engine.EngineFault.new("invalid_request", "fork pin requires --id <64-hex>"))
+        }
+        let .Some(pid) = proof_id else {
+            return .Err(engine.EngineFault.new("invalid_request", "fork pin requires --proof <64-hex>"))
+        }
+        let rev = ws.verify_revision(id)?
+        let report = ws.verify_qualification(pid)?
+        let eligible = engine.j_opt_bool(report, "eligible", false)
+        if !eligible || engine.j_opt_str(report, "candidate") != .Some(id.clone()) {
+            return .Err(engine.EngineFault.new("unqualified", "comparison has not qualified this revision"))
+        }
+        match current {
+            .Some(prev) => {
+                if prev == id || engine.j_opt_str(report, "reference") != .Some(prev.clone()) {
+                    return .Err(engine.EngineFault.new("wrong_reference", "compare against active revision"))
+                }
+                state.history.push(prev.clone())
+            }
+            .None => {
+                if engine.j_opt_str(report, "reference") != .Some(id.clone())
+                    || engine.j_opt_str(rev, "source") != .Some(ws.base.source_hash.clone())
+                {
+                    return .Err(engine.EngineFault.new("upstream_first", "qualify and pin the unchanged upstream first"))
+                }
+            }
+        }
+        id.clone()
+    }
+
+    let _ = ws.verify_revision(target)?
+    state.generation += 1u64
+    state.active = .Some(target)
+    state.previous = current
+    state.reason = if rollback { "rollback" } else { "pin" }
+    state.proof = match proof_id { .Some(s) => .Some(s.clone()), .None => .None }
+    if (try std.sys.Fs.write("${ws.dir}/engine.lock", std.bytes.of_str(state.to_json()))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to commit engine.lock"))
+    }
+    .Ok(move state)
+}
+
+pub fn ForkWorkspace.status_json(ws: ForkWorkspace) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    ws.verify_base()?
+    let up = hash_directory_tree("${ws.dir}/upstream", false)?
+    let ed = hash_directory_tree("${ws.dir}/edit", false)?
+    let cand = seal_file_tree(ed)
+    let diffs = diff_file_trees(up, ed)
+    let pin = ws.pin_state()?
+
+    let revs = Vec.new<str>()
+    let entries = std.sys.Fs.list("${ws.dir}/revisions") catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for i in 0u64..entries.len() {
+        if engine.is_hex_64(entries[i].name) { revs.push(entries[i].name.clone()) }
+    }
+    pe_codec.sort_strings(mut revs)
+
+    let jb = engine.JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"path\":")
+    jb.push_str(ws.dir)
+    jb.push_raw(",\"baseline\":")
+    jb.push_raw(ws.base.to_json())
+    jb.push_raw(",\"candidate\":")
+    jb.push_str(cand)
+    jb.push_raw(",\"patchCount\":")
+    jb.push_u64(diffs.len())
+    jb.push_raw(",\"patch\":[")
+    for i in 0u64..diffs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"file\":")
+        jb.push_str(diffs[i].file)
+        jb.push_raw(",\"before\":")
+        match diffs[i].before { .Some(s) => jb.push_str(s), .None => jb.push_raw("null") }
+        jb.push_raw(",\"after\":")
+        match diffs[i].after { .Some(s) => jb.push_str(s), .None => jb.push_raw("null") }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("],\"revisions\":")
+    jb.push_str_list(revs.view_of())
+    jb.push_raw(",\"pin\":")
+    jb.push_raw(pin.to_json())
+    jb.push_raw(",\"isolation\":\"project-copy\",\"native\":\"operator-trusted\"}")
+    .Ok(jb.into_str())
+}

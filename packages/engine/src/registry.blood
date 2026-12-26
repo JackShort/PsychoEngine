@@ -1,0 +1,592 @@
+/// Built-in engine command catalog, JSON Schema generation, `guide` / `search` / `describe`
+/// topics, and per-session `ToolsetState` domain selection matching
+/// `crates/engine/src/{registry.rs, topics.rs, toolset.rs}`.
+namespace engine
+
+pub struct CommandSpec {
+    pub name: str
+    pub domain: str
+    pub grant: Option<pe_plugin.Grant>
+    pub effect: str
+    pub signature: str
+    pub summary: str
+    pub needs_session: bool
+}
+
+pub fn CommandSpec.clone_spec(c: CommandSpec) -> CommandSpec {
+    CommandSpec {
+        name: c.name.clone()
+        domain: c.domain.clone()
+        grant: c.grant
+        effect: c.effect.clone()
+        signature: c.signature.clone()
+        summary: c.summary.clone()
+        needs_session: c.needs_session
+    }
+}
+
+pub fn CommandSpec.mcp_name(c: CommandSpec) -> str {
+    c.name.replace(".", "_")
+}
+
+priv fn cmd(name: str, domain: str, grant: Option<pe_plugin.Grant>, effect: str, sig: str, summary: str, sess: bool) -> CommandSpec {
+    CommandSpec {
+        name: name.clone()
+        domain: domain.clone()
+        grant
+        effect: effect.clone()
+        signature: sig.clone()
+        summary: summary.clone()
+        needs_session: sess
+    }
+}
+
+/// Compact main toolset always exposed directly on MCP `tools/list` (`toolset.rs::MAIN`).
+pub fn is_main_tool(name: str) -> bool {
+    name == "guide"
+        || name == "search"
+        || name == "describe"
+        || name == "session.open"
+        || name == "session.list"
+        || name == "session.attach"
+        || name == "script.run"
+}
+
+/// Complete built-in registry of PsychoEngine authoring commands.
+pub fn builtin_commands() -> Vec<CommandSpec> {
+    let out = Vec.with_capacity<CommandSpec>(64u64)
+    // Catalog & discovery (no session required)
+    out.push(cmd("guide", "catalog", .None, "catalog", "topic?", "Return workflow guide for a topic.", false))
+    out.push(cmd("search", "catalog", .None, "catalog", "query limit?:integer", "Search commands, components, and topics.", false))
+    out.push(cmd("describe", "catalog", .None, "catalog", "name", "Describe a command, patch op, or component schema.", false))
+    out.push(cmd("capabilities", "catalog", .None, "catalog", "", "Report host capabilities, grants, budgets, and pure-Venom scripting engine.", false))
+    out.push(cmd("sdk.types", "catalog", .None, "catalog", "", "Return Venom authoring SDK interface declarations.", false))
+    out.push(cmd("schema.list", "catalog", .None, "catalog", "", "List built-in and plugin component schemas and patch ops.", false))
+    out.push(cmd("schema.describe", "catalog", .None, "catalog", "name", "Return JSON Schema for a component.", false))
+    out.push(cmd("material.presets", "material", .None, "catalog", "", "List built-in PBR material presets.", false))
+
+    // Project & sessions
+    out.push(cmd("project.create", "project", .Some(.Commit), "create", "path id? name? template?", "Create a blank PsychoEngine project.", false))
+    out.push(cmd("session.open", "session", .Some(.Read), "open", "branch? from? capabilities?:array", "Open a session on a branch with requested grants.", false))
+    out.push(cmd("session.list", "session", .None, "read", "closed?:boolean", "List active sessions.", false))
+    out.push(cmd("session.attach", "session", .Some(.Read), "read", "session", "Inspect active session state and head revision.", true))
+    out.push(cmd("session.close", "session", .Some(.Read), "close", "session requestKey", "Close a session and cancel its queued jobs.", true))
+
+    // Toolset preferences
+    out.push(cmd("toolset.list", "toolset", .Some(.Read), "preference", "session", "List available command domains and loaded toolset.", true))
+    out.push(cmd("toolset.load", "toolset", .Some(.Read), "preference", "session domains:array requestKey", "Load command domains into direct MCP tool listing.", true))
+    out.push(cmd("toolset.unload", "toolset", .Some(.Read), "preference", "session domains:array requestKey", "Unload command domains from direct MCP tool listing.", true))
+    out.push(cmd("toolset.refresh", "toolset", .Some(.Read), "preference", "session requestKey", "Refresh loaded toolset domains against current registry.", true))
+
+    // Store, branches, revisions, transactions, events & dependencies
+    out.push(cmd("project.inspect", "project", .Some(.Read), "read", "session revision?", "Inspect project summary, counts, and tree digest.", true))
+    out.push(cmd("project.validate", "project", .Some(.Read), "read", "session revision?", "Validate project records, scripts, assets, and plugins.", true))
+    out.push(cmd("project.files", "dependencies", .Some(.Read), "read", "session revision?", "List canonical source files and digests for a revision.", true))
+    out.push(cmd("branch.list", "branch", .Some(.Read), "read", "session", "List project branches and heads.", true))
+    out.push(cmd("branch.fork", "branch", .Some(.Stage), "edit", "session name revision? shared?:boolean requestKey", "Fork a new branch from a revision.", true))
+    out.push(cmd("branch.merge", "branch", .Some(.Commit), "edit", "session base from message? requestKey", "Three-way semantic merge from another branch.", true))
+    out.push(cmd("revision.list", "revision", .Some(.Read), "read", "session revision? limit?:integer cursor?", "List branch revision history.", true))
+    out.push(cmd("revision.diff", "revision", .Some(.Read), "read", "session base revision?", "Semantic diff and subsystem invalidation between revisions.", true))
+    out.push(cmd("revision.revert", "revision", .Some(.Commit), "edit", "session base revision message? requestKey", "Semantically revert a committed revision.", true))
+    out.push(cmd("tx.stage", "tx", .Some(.Stage), "edit", "session base ops:array requestKey", "Stage a validated scene.patch without advancing branch head.", true))
+    out.push(cmd("tx.commit", "tx", .Some(.Commit), "edit", "session base stageId message? requestKey", "Commit a staged transaction to branch head.", true))
+    out.push(cmd("branch.undo", "branch", .Some(.Commit), "edit", "session requestKey", "Undo the latest commit on the session branch.", true))
+    out.push(cmd("branch.redo", "branch", .Some(.Commit), "edit", "session requestKey", "Redo the most recently undone commit on the session branch.", true))
+    out.push(cmd("events.read", "events", .Some(.Read), "read", "session after?:integer limit?:integer", "Read sequential store audit events.", true))
+    out.push(cmd("dependencies.list", "dependencies", .Some(.Read), "read", "session revision? limit?:integer cursor?", "List revision dependency graph nodes.", true))
+    out.push(cmd("dependencies.walk", "dependencies", .Some(.Read), "read", "session id direction? depth?:integer", "Walk upstream inputs or downstream users in dependency DAG.", true))
+
+    // Scene, scripts, assets, materials, levels, grading, kits
+    out.push(cmd("scene.query", "scene", .Some(.Read), "read", "session revision? tag? component? prefix? limit?:integer cursor?", "Query entities in the scene with filters and cursor pagination.", true))
+    out.push(cmd("scene.plan", "scene", .Some(.Stage), "preview", "session base ops:array", "Dry-run a scene.patch batch and return semantic diff + invalidation.", true))
+    out.push(cmd("scene.patch", "scene", .Some(.Commit), "edit", "session base ops:array message? dryRun?:boolean stage?:boolean requestKey", "Apply a validated batch of authoring ops atomically.", true))
+    out.push(cmd("script.read", "script", .Some(.Read), "read", "session id revision?", "Read source of a pure-Venom script.", true))
+    out.push(cmd("script.run", "script", .Some(.Execute), "program", "session source input? maxSteps?:integer heapMiB?:integer requestKey", "Execute a metered pure-Venom authoring script under --fuel + MemoryBudget.", true))
+    out.push(cmd("asset.list", "asset", .Some(.Read), "read", "session revision?", "List project assets and storage usage.", true))
+    out.push(cmd("material.bake", "material", .Some(.Stage), "preview", "session slot?:integer edge?:integer", "Bake procedural material tile to MLB1 BC7/ASTC/ETC2.", true))
+    out.push(cmd("grade.inspect", "grading", .Some(.Read), "read", "session revision?", "Inspect active color grading configuration.", true))
+    out.push(cmd("level.inspect", "level", .Some(.Read), "read", "session revision?", "Inspect configured project levels.", true))
+    out.push(cmd("kit.list", "kit", .Some(.Read), "read", "session revision?", "List installed kits.", true))
+
+    // Builds, exports, jobs
+    out.push(cmd("build.plan", "build", .Some(.Read), "read", "session revision?", "Plan deterministic bundle build and verify distribution rights.", true))
+    out.push(cmd("build.create", "build", .Some(.Execute), "job", "session revision? requestKey", "Queue a deterministic bundle build job.", true))
+    out.push(cmd("job.list", "job", .Some(.Read), "read", "session", "List background jobs for the session.", true))
+    out.push(cmd("job.status", "job", .Some(.Read), "read", "session id", "Inspect status and progress of a background job.", true))
+    out.push(cmd("job.cancel", "job", .Some(.Execute), "cancel", "session id requestKey", "Cancel a queued or running background job.", true))
+    out.push(cmd("export.web", "export", .Some(.Read), "export", "session revision? compressedOnly?:boolean", "Pack a deterministic static web bundle with BLAKE3 dedup.", true))
+    out.push(cmd("export.native", "export", .Some(.Native), "export", "session target? revision?", "Assemble a desktop distribution bundle for target platform.", true))
+
+    // Headless simulation runner, QA, sweeps, triage, preview, evidence, live
+    out.push(cmd("run.start", "run", .Some(.Execute), "run", "session seed?:integer seat?:integer requestKey", "Start a deterministic headless simulation run.", true))
+    out.push(cmd("run.input", "run", .Some(.Execute), "run", "session run id tick?:integer input:object requestKey", "Schedule a deterministic player input on a run.", true))
+    out.push(cmd("run.step", "run", .Some(.Execute), "run", "session run ticks?:integer requestKey", "Advance a simulation run by N ticks.", true))
+    out.push(cmd("run.seek", "run", .Some(.Execute), "run", "session run tick:integer requestKey", "Seek a deterministic run to an earlier or later tick.", true))
+    out.push(cmd("run.fork", "run", .Some(.Execute), "run", "session run tick?:integer requestKey", "Fork a counterfactual branch of an existing run.", true))
+    out.push(cmd("run.inspect", "run", .Some(.Read), "read", "session run", "Inspect tick, state digest, event counts, and outcome of a run.", true))
+    out.push(cmd("run.sweep", "run", .Some(.Execute), "run", "session run variants:array requestKey", "Run deterministic counterfactual sweep variants.", true))
+    out.push(cmd("qa.check", "qa", .Some(.Execute), "test", "session route?", "Run deterministic G12 EchoGame QA playtest checks.", true))
+    out.push(cmd("profile.triage", "profile", .Some(.Execute), "test", "session ticks?:integer", "Run deterministic simulation performance triage.", true))
+    out.push(cmd("render.capture", "preview", .Some(.Execute), "preview", "session width?:integer height?:integer frames?:integer", "Prepare a headless preview capture request.", true))
+    out.push(cmd("artifact.list", "evidence", .Some(.Read), "read", "session kind? limit?:integer cursor?", "List retained private evidence artifacts.", true))
+    out.push(cmd("artifact.read", "evidence", .Some(.Read), "read", "session id offset?:integer bytes?:integer", "Read a retained evidence artifact as JSON or base64 slice.", true))
+    out.push(cmd("evidence.pin", "evidence", .Some(.Stage), "edit", "session id pinned?:boolean requestKey", "Pin or unpin a retained evidence artifact.", true))
+    out.push(cmd("runtime.draft", "live", .Some(.Execute), "live", "session fromBuild revision", "Make what a running development game needs to show a revision before its build is finished, for runtime.preflight and runtime.apply. Works if only places and the look of Visuals differ from the finished build under fromBuild. Otherwise draft is false with the reason, and the revision needs build.create first. Queue build.create for the same revision afterwards: it must give the same build ID.", true))
+    out.push(cmd("runtime.open", "live", .Some(.Execute), "live", "session revision? editable?:boolean requestKey", "Open a live development session backed by pe-script hot-reload.", true))
+    out.push(cmd("runtime.list", "live", .Some(.Read), "read", "session", "List live development instances.", true))
+    out
+}
+
+pub fn find_builtin_command(name: str) -> Option<CommandSpec> {
+    let all = builtin_commands()
+    for i in 0u64..all.len() {
+        if all[i].name == name { return .Some(all[i].clone_spec()) }
+    }
+    .None
+}
+
+/// Deterministic BLAKE3 schema digest over the built-in command registry.
+pub fn registry_schema_digest() -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(ENGINE_VERSION)
+    let cmds = builtin_commands()
+    for i in 0u64..cmds.len() {
+        h.update_str(cmds[i].name)
+        h.update_str(cmds[i].signature)
+        h.update_str(cmds[i].effect)
+    }
+    h.finish_hex()
+}
+
+/// Generates JSON Schema `inputSchema` from a command's space-delimited signature.
+pub fn command_input_schema_json(c: CommandSpec) -> str {
+    let fields = parse_sig_fields_for_schema(c.signature)
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"type\":\"object\",\"properties\":{")
+    let reqs = Vec.new<str>()
+    for i in 0u64..fields.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let (fname, fkind, freq) = fields[i]
+        jb.push_str(fname)
+        jb.push_raw(":{\"type\":")
+        let jtype = if fkind == "integer" { "integer" }
+            else if fkind == "boolean" { "boolean" }
+            else if fkind == "array" { "array" }
+            else if fkind == "object" { "object" }
+            else { "string" }
+        jb.push_str(jtype)
+        jb.push_byte(125u8)
+        if freq { reqs.push(fname.clone()) }
+    }
+    jb.push_raw("},\"required\":")
+    jb.push_str_list(reqs.view_of())
+    jb.push_raw(",\"additionalProperties\":true}")
+    jb.into_str()
+}
+
+priv fn parse_sig_fields_for_schema(sig: str) -> Vec<(str, str, bool)> {
+    let out = Vec.new<(str, str, bool)>()
+    let b: [u8] = sig
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != 32u8 && b[i] != 9u8 { i += 1u64 }
+        let tok = std.text.from_utf8_lossy(b[start..i])
+        let (raw_name, kind) = match split_once_byte(tok, 58u8) {
+            .Some((k, ty)) => (k, ty)
+            .None => (tok, "string")
+        }
+        let nb: [u8] = raw_name
+        let req = !(nb.len() > 0u64 && nb[nb.len() - 1u64] == 63u8)
+        let cname = if !req {
+            std.text.from_utf8_lossy(nb[0u64..(nb.len() - 1u64)])
+        } else {
+            raw_name.clone()
+        }
+        out.push((cname, kind, req))
+    }
+    out
+}
+
+pub fn command_mcp_tool_json(c: CommandSpec) -> str {
+    let ro = c.effect == "read" || c.effect == "catalog" || c.effect == "preview"
+    let destr = c.effect == "edit" || c.effect == "cancel" || c.effect == "close"
+    let idem = c.effect != "program" && c.effect != "wait"
+    let open_w = c.effect == "acquire" || c.effect == "catalog" || c.effect == "program"
+    let jb = JsonOut.with_capacity(320u64)
+    jb.push_raw("{\"name\":")
+    jb.push_str(c.mcp_name())
+    jb.push_raw(",\"description\":")
+    jb.push_str(c.summary)
+    jb.push_raw(",\"inputSchema\":")
+    jb.push_raw(command_input_schema_json(c))
+    jb.push_raw(",\"annotations\":{\"readOnlyHint\":")
+    jb.push_bool(ro)
+    jb.push_raw(",\"destructiveHint\":")
+    jb.push_bool(destr)
+    jb.push_raw(",\"idempotentHint\":")
+    jb.push_bool(idem)
+    jb.push_raw(",\"openWorldHint\":")
+    jb.push_bool(open_w)
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+/// Guide topics (`topics.rs` + `registry.rs::guide`).
+pub fn guide_topic_json(topic: str) -> Result<str, EngineFault> {
+    let sections = "[\"start\",\"scene\",\"scripts\",\"packaging\",\"simulation\",\"plugins\"]"
+    let text = if topic == "start" {
+        "# PsychoEngine Pure-Venom Authoring Guide\n\nOpen a session with `session.open`, inspect state with `project.inspect`, batch edits with `scene.patch`, run metered `.venom` scripts via `script.run` (`std.fuel` + `pe-script`), validate with `qa.check`, and pack with `export.web`."
+    } else if topic == "scene" {
+        "# Scene Authoring\n\nUse `scene.plan` for dry-run diffs and `scene.patch` for atomic commits with compare-and-swap `base` and `requestKey` idempotency."
+    } else if topic == "scripts" {
+        "# Pure-Venom Scripting (`pe-script` + `--fuel`)\n\nPsychoscript is retired. Write confined `.venom` modules (`pub fn run(...)` / `pub fn step(...)`) under `caps: []` with BLAKE3-cached `cdylib` hot-reloading and deterministic `--fuel` step metering."
+    } else if topic == "packaging" {
+        "# Deterministic Delivery\n\nAll bundles deduplicate assets by BLAKE3, seal manifests with SHA-256, compress with Brotli/Gzip, and archive via pure-Venom ZIP/TAR."
+    } else if topic == "simulation" {
+        "# Deterministic Simulation & QA\n\nRun headless `world.Run` timelines, counterfactual sweeps (`run.sweep`), and G12 `EchoGame` QA checks (`qa.check`)."
+    } else if topic == "plugins" {
+        "# Compiled AuthorPlugins\n\nPlugins implement `pe_plugin.AuthorPlugin`, register typed commands and schemas, and enforce `Grant` capabilities (`read`, `stage`, `commit`, `execute`, `acquire`, `native`)."
+    } else if find_builtin_command(topic) is .Some(_) {
+        // A command's description has no guide text of its own (`registry.rs`).
+        return describe_topic_json(topic)
+    } else {
+        return .Err(EngineFault.new("unknown_topic", "unknown guide topic '${topic}'"))
+    }
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"topic\":")
+    jb.push_str(topic)
+    jb.push_raw(",\"guide\":")
+    jb.push_str(text)
+    jb.push_raw(",\"sections\":")
+    jb.push_raw(sections)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+pub fn describe_topic_json(name: str) -> Result<str, EngineFault> {
+    if name == "scene.patch" {
+        return .Ok("{\"name\":\"scene.patch\",\"domain\":\"scene\",\"grant\":\"commit\",\"effect\":\"edit\",\"operations\":${describe_patch_ops_json()}}")
+    }
+    if find_builtin_command(name) is .Some(c) {
+        let jb = JsonOut.with_capacity(384u64)
+        jb.push_raw("{\"name\":")
+        jb.push_str(c.name)
+        jb.push_raw(",\"domain\":")
+        jb.push_str(c.domain)
+        jb.push_raw(",\"grant\":")
+        match c.grant { .Some(g) => jb.push_str(g.name()), .None => jb.push_str("") }
+        jb.push_raw(",\"effect\":")
+        jb.push_str(c.effect)
+        jb.push_raw(",\"summary\":")
+        jb.push_str(c.summary)
+        jb.push_raw(",\"inputSchema\":")
+        jb.push_raw(command_input_schema_json(c))
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if find_patch_op(name) is .Some(op) {
+        return .Ok("{\"op\":\"${op.name}\",\"example\":${op.example_json}}")
+    }
+    .Err(EngineFault.new("unknown_operation", "unknown command or topic '${name}'"))
+}
+
+pub fn search_registry_json(query: str, limit: u64) -> str {
+    let q = ascii_lower(query)
+    let cmds = builtin_commands()
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"query\":")
+    jb.push_str(query)
+    jb.push_raw(",\"matches\":[")
+    let count: u64 = 0u64
+    let cap = if limit == 0u64 { 25u64 } else { limit }
+    for i in 0u64..cmds.len() {
+        if count >= cap { break }
+        let c = cmds[i]
+        let hay = ascii_lower("${c.name} ${c.domain} ${c.summary}")
+        if q.len() == 0u64 || hay.contains(q) {
+            if count > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("{\"name\":")
+            jb.push_str(c.name)
+            jb.push_raw(",\"domain\":")
+            jb.push_str(c.domain)
+            jb.push_raw(",\"summary\":")
+            jb.push_str(c.summary)
+            jb.push_byte(125u8)
+            count += 1u64
+        }
+    }
+    jb.push_raw("],\"total\":")
+    jb.push_u64(count)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Per-Session Dynamic Toolset Selection (`toolset.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct ToolsetState {
+    /// session_id -> sorted list of loaded domain names.
+    pub loaded_by_session: pe_codec.SortedMap<Vec<str>>
+}
+
+pub fn ToolsetState.new() -> ToolsetState {
+    ToolsetState { loaded_by_session: pe_codec.SortedMap.new<Vec<str>>() }
+}
+
+pub fn ToolsetState.domains_for(ts: ToolsetState, session_id: str) -> Vec<str> {
+    match ts.loaded_by_session.get_view(session_id) {
+        .Some(xs) => {
+            let out = Vec.with_capacity<str>(xs.len())
+            for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+            out
+        }
+        .None => Vec.new<str>()
+    }
+}
+
+pub fn all_known_domains() -> Vec<str> {
+    let seen = pe_codec.SortedMap.new<bool>()
+    let cmds = builtin_commands()
+    for i in 0u64..cmds.len() {
+        let _ = seen.insert(cmds[i].domain.clone(), true)
+    }
+    seen.keys_cloned()
+}
+
+pub fn ToolsetState.load_domains(mut ts: ToolsetState, session_id: str, domains: [str]) -> Result<Vec<str>, EngineFault> {
+    if domains.len() == 0u64 || domains.len() > 128u64 {
+        return .Err(EngineFault.new("invalid_request", "supply 1 to 128 registry domains"))
+    }
+    let known = all_known_domains()
+    let active = ts.domains_for(session_id)
+    let set = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..active.len() { let _ = set.insert(active[i].clone(), true) }
+    for i in 0u64..domains.len() {
+        let d = domains[i]
+        let ok = false
+        for j in 0u64..known.len() { if known[j] == d { ok = true; break } }
+        if !ok {
+            return .Err(EngineFault.with_detail(
+                "unknown_domain",
+                "Inspect toolset.list for available domains",
+                "{\"domain\":\"${d}\"}",
+            ))
+        }
+        let _ = set.insert(d.clone(), true)
+    }
+    let next = set.keys_cloned()
+    let copy = Vec.with_capacity<str>(next.len())
+    for i in 0u64..next.len() { copy.push(next[i].clone()) }
+    let _ = ts.loaded_by_session.insert(session_id.clone(), move next)
+    .Ok(move copy)
+}
+
+pub fn ToolsetState.unload_domains(mut ts: ToolsetState, session_id: str, domains: [str]) -> Vec<str> {
+    let active = ts.domains_for(session_id)
+    let set = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..active.len() { let _ = set.insert(active[i].clone(), true) }
+    for i in 0u64..domains.len() { let _ = set.remove(domains[i]) }
+    let next = set.keys_cloned()
+    let copy = Vec.with_capacity<str>(next.len())
+    for i in 0u64..next.len() { copy.push(next[i].clone()) }
+    let _ = ts.loaded_by_session.insert(session_id.clone(), move next)
+    copy
+}
+
+// ---------------------------------------------------------------------------
+// CLI Argument Parser (`crates/engine/src/registry.rs::parse_cli`, `913ba58a0`)
+// ---------------------------------------------------------------------------
+
+pub struct CliRun {
+    pub op: str
+    pub data_json: str
+    pub domains: Vec<str>
+    pub output: bool
+    /// Print the text of a guide instead of JSON (`--text` on `guide` only).
+    pub text: bool
+    pub pretty: bool
+    pub scope: Option<str>
+    pub actor: Option<str>
+    pub socket: Option<str>
+    pub allowed: Option<Vec<str>>
+}
+
+pub enum CliAction {
+    Help
+    Version
+    Run(CliRun)
+}
+
+priv fn kebab_to_camel(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let upper = false
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch == 45u8 {
+            upper = true
+        } else if upper && ch >= 97u8 && ch <= 122u8 {
+            out.push_byte(ch - 32u8)
+            upper = false
+        } else {
+            out.push_byte(ch)
+            upper = false
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn positional_key_for_op(op: str) -> str {
+    if op == "guide" { return "topic" }
+    if op == "search" { return "query" }
+    if op == "describe" || op == "schema.describe" { return "name" }
+    if op == "verify" || op == "pack" { return "path" }
+    "arg"
+}
+
+priv fn encode_kv_map_json(fields: pe_codec.SortedMap<str>) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_byte(123u8)
+    for i in 0u64..fields.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if fields.key_at(i) is .Some(k) && fields.val_at_view(i) is .Some(v) {
+            jb.push_str(k)
+            jb.push_byte(58u8)
+            jb.push_raw(v)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn quote_json_str(s: str) -> str {
+    let jb = JsonOut.with_capacity(s.len() + 8u64)
+    jb.push_str(s)
+    jb.into_str()
+}
+
+/// Parses CLI arguments matching `crates/engine/src/registry.rs::parse_cli` (`913ba58a0`).
+/// `--text` enables plain-text output ONLY when the command is `guide`; for every other command
+/// it stays a regular `--text <value>` option in `data_json`.
+pub fn parse_cli(raw: [str]) -> Result<CliAction, EngineFault> {
+    let op: str = ""
+    let fields = pe_codec.SortedMap.new<str>()
+    let domains = Vec.new<str>()
+    let output = true
+    let text_only = false
+    let pretty = false
+    let scope: Option<str> = .None
+    let actor: Option<str> = .None
+    let socket: Option<str> = .None
+    let allowed: Option<Vec<str>> = .None
+
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let arg = raw[i]
+        i += 1u64
+        if arg == "-h" || arg == "--help" || arg == "help" {
+            return .Ok(.Help)
+        }
+        if arg == "--version" || arg == "-V" {
+            return .Ok(.Version)
+        }
+        if arg == "--json" { continue }
+        if arg == "--text" && op == "guide" {
+            text_only = true
+            continue
+        }
+        if arg == "--pretty" {
+            pretty = true
+            continue
+        }
+        if arg == "--no-output-schema" {
+            output = false
+            continue
+        }
+        if arg == "--direct" {
+            domains.push("*")
+            continue
+        }
+        if arg.starts_with("--") {
+            let ab: [u8] = arg
+            let flag = std.text.from_utf8_lossy(ab[2u64..ab.len()])
+            let (k, fixed): (str, Option<str>) = match split_once_byte(flag, 61u8) {
+                .Some((a, b)) => (a, Option.Some<str>(b))
+                .None => (flag, Option.None<str>)
+            }
+            let key = kebab_to_camel(k)
+            let eff_key = if (op == "export" || op == "export.web" || op == "verify") && key == "profile" {
+                "deliveryProfile"
+            } else {
+                key
+            }
+            let is_bool = (op == "export" && (eff_key == "compressedOnly" || eff_key == "debugDraw" || eff_key == "app"))
+                || (op == "verify" && eff_key == "hosted")
+                || (op == "play" && (eff_key == "edit" || eff_key == "headless"))
+            let val_text = match fixed {
+                .Some(v) => v
+                .None => if op == "verify" && eff_key == "hosted" && (i >= n || (raw[i] != "true" && raw[i] != "false")) {
+                    "true"
+                } else if is_bool && (i >= n || raw[i].starts_with("--")) {
+                    "true"
+                } else if i < n {
+                    let v = raw[i].clone()
+                    i += 1u64
+                    v
+                } else {
+                    return .Err(EngineFault.new("invalid_request", "missing value for --${k}"))
+                }
+            }
+            if eff_key == "root" {
+                scope = .Some(val_text)
+            } else if eff_key == "actor" {
+                let _ = check_id(val_text)?
+                actor = .Some(val_text)
+            } else if eff_key == "socket" {
+                socket = .Some(val_text)
+            } else if eff_key == "tools" {
+                let parts = val_text.split(",")
+                for pi in 0u64..parts.len() { domains.push(parts[pi].clone()) }
+            } else if eff_key == "grants" {
+                let parts = val_text.split(",")
+                let gs = parse_grant_set(parts.view_of())?
+                if !gs.has(.Read) {
+                    return .Err(EngineFault.new("invalid_request", "unknown grant or missing read grant"))
+                }
+                let list = Vec.with_capacity<str>(parts.len())
+                for pi in 0u64..parts.len() { list.push(parts[pi].clone()) }
+                allowed = .Some(move list)
+            } else if is_bool && (val_text == "true" || val_text == "false") {
+                let _ = fields.insert(eff_key, val_text)
+            } else {
+                let _ = fields.insert(eff_key, quote_json_str(val_text))
+            }
+        } else if op.len() == 0u64 {
+            op = arg.clone()
+        } else if op == "fork" {
+            op = "fork.${arg}"
+        } else {
+            let pkey = positional_key_for_op(op)
+            let _ = fields.insert(pkey, quote_json_str(arg))
+        }
+    }
+
+    .Ok(.Run(CliRun {
+        op
+        data_json: encode_kv_map_json(fields)
+        domains: move domains
+        output
+        text: text_only
+        pretty
+        scope
+        actor
+        socket
+        allowed: move allowed
+    }))
+}

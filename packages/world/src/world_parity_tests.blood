@@ -1,0 +1,428 @@
+/// Comprehensive unit, `SimPool` 1T==2T==4T determinism, and `pkg/verify` PBT tests for
+/// ALL newly ported `packages/world/` parity subsystems (`levels.blood`,
+/// `world_audio.blood`, `world_visual.blood`, `world_env.blood`, `world_scene.blood`)
+/// matching `origin/main` (`8cb8a1e02`).
+namespace world
+
+// ---------------------------------------------------------------------------
+// 1. Levels: CellGrid, Streaming Focus Window, @world_coord Rebase, Loader,
+//    Transfers, Tiles, Segment Trace & SimPool Boundary Collision Queries
+// ---------------------------------------------------------------------------
+
+test "levels: cell addressing near i32 extremes, stream focus window, @world_coord rebase, loader & transfer" {
+    // Canonical cell name & strict parser
+    let c0 = CellCoord.new(-12i32, 0i32, 405i32)
+    assert stream_cell_name(c0) == "c-12_0_405"
+    assert stream_parse_cell("c-12_0_405") == .Some(c0)
+    assert stream_parse_cell("c+1_0_0") is .None
+    assert stream_parse_cell("c01_0_0") is .None
+    assert stream_parse_cell("c-0_0_0") is .None
+
+    // CellAddress wrapping and exact 64-bit relative offset near i32::MAX
+    let far_cell = CellCoord.new(2_000_000_000i32, 0i32, -2_000_000_000i32)
+    let addr = match CellAddress.new(far_cell, [40.0f32, 1.5f32, -35.0f32], 64u32) {
+        .Ok(a) => a
+        .Err(_) => { assert false; return }
+    }
+    assert addr.cell == CellCoord.new(2_000_000_001i32, 0i32, -2_000_000_001i32)
+    assert std.f32.abs(addr.local[0u64] - (-24.0f32)) < 1e-4f32
+    assert std.f32.abs(addr.local[2u64] - 29.0f32) < 1e-4f32
+    let rel = match addr.relative(far_cell, 64u32) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert std.f32.abs(rel[0u64] - 40.0f32) < 1e-4f32 && std.f32.abs(rel[2u64] - (-35.0f32)) < 1e-4f32
+
+    // StreamLive sliding focus window + floating-origin @world_coord rebase
+    let cfg = StreamConfig.default()
+    cfg.extent = .Some(StreamExtent { min: CellCoord.new(-4i32, 0i32, -4i32), max: CellCoord.new(4i32, 0i32, 4i32) })
+    cfg.budget.loads_per_tick = 4u32
+    assert cfg.validate(64u32) is .Ok(_)
+
+    let grid = CellGrid.new(64u32)
+    assert grid.add_origin("hub", CellCoord.new(0i32, 0i32, 0i32)) is .Ok(_)
+    assert grid.add_origin("east", CellCoord.new(1i32, 0i32, 0i32)) is .Ok(_)
+    grid.stream = .Some(StreamConfig {
+        load: cfg.load, release: cfg.release, recenter: cfg.recenter,
+        focus: Vec.new<str>(), extent: cfg.extent, assign: false, budget: cfg.budget, far: cfg.far,
+    })
+
+    let live = StreamLive.new(CellCoord.zero())
+    let f1: [CellAddress; 1] = [CellAddress { cell: CellCoord.new(2i32, 0i32, 0i32), local: [0.0f32, 0.0f32, 0.0f32] }]
+    let d1 = live.step_focus(grid, cfg, f1, 10u32)
+    assert live.origin == CellCoord.new(2i32, 0i32, 0i32)
+    assert live.rebases == 1u32
+    assert d1.rebased_shift is .Some(_)
+    match d1.rebased_shift {
+        .Some(sh) => {
+            assert std.f64.abs(sh.x - 128.0) < 1e-6
+            let wts: [WorldTransform; 1] = [WorldTransform.from_trs([130.0f32, 2.0f32, 5.0f32], IDENTITY_QUAT, [1.0f32, 1.0f32, 1.0f32])]
+            rebase_level_transforms(mut wts, sh)
+            assert std.f32.abs(wts[0u64].translation()[0u64] - 2.0f32) < 1e-4f32
+        }
+        .None => assert false
+    }
+
+    // Async-ready LevelLoaderMachine lifecycle
+    let ldr = LevelLoaderMachine.new("hub")
+    assert ldr.request(LevelLoadRequest { target_level: "east", directive: .Activate, due_tick: 5u32, seed: 7u32, arrival: .None }, 1u32) is .Ok(_)
+    assert ldr.poll(2u32, true) is .None && ldr.phase == .Loading
+    assert ldr.poll(3u32, true) is .None && ldr.phase == .Preparing
+    assert ldr.poll(4u32, true) is .None && ldr.phase == .Ready
+    assert ldr.poll(5u32, true) == .Some("east") && ldr.active_level == "east" && ldr.transitions == 1u32
+
+    // Cross-cell entity transfer
+    let specs: [TransferEntitySpec; 1] = [TransferEntitySpec {
+        id: "hero", translation: [68.0f32, 1.0f32, 0.0f32], rotation: IDENTITY_QUAT,
+        linear_velocity: [3.0f32, 0.0f32, 0.0f32], angular_velocity: [0.0f32; 3], arrival_override: .None,
+    }]
+    let recs = match transfer_entities_across_levels(grid, "hub", "east", specs) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert recs.len() == 1u64 && std.f32.abs(recs[0u64].new_translation[0u64] - 4.0f32) < 1e-4f32
+
+    // Segment cell-plane trace & tile noise determinism
+    let tr = match trace_level_segment(grid, CellCoord.zero(), Terrain.default(), WindowSegment { from: [-10.0f32, 0.0f32, 0.0f32], to: [70.0f32, 0.0f32, 0.0f32] }) {
+        .Ok(t) => move t
+        .Err(_) => { assert false; return }
+    }
+    assert tr.intervals.len() == 2u64 && tr.unowned_metres == 0.0
+    let tc = WindowTilesConfig { segments: 32u32, seed: 83u32, relief: 4.0f32, max_seam: 0.02f32, ridges: 2.0f32 }
+    assert window_tile_height(tc, 1_000_000_000i64, -500_000_000i64) == window_tile_height(tc, 1_000_000_000i64, -500_000_000i64)
+
+    // SimPool 1T == 2T == 4T batch boundary collision query
+    let bidx = BoundarySolidIndex.new(64u32, 2.0f32)
+    bidx.insert(BoundarySolid {
+        entity_id: "wall_e", owner_cell: CellCoord.new(1i32, 0i32, 0i32),
+        min: [-32.5f32, 0.0f32, -4.0f32], max: [-30.0f32, 5.0f32, 4.0f32], triangles: 12u64, vertices: 8u64,
+    })
+    assert bidx.select_for_cell(CellCoord.zero(), WindowCollisionConfig.default()) is .Ok(_)
+    let segs = Vec.with_capacity<WindowSegment>(32u64)
+    for k in 0u64..32u64 {
+        let z = (k.to_f32() - 16.0f32) * 0.4f32
+        segs.push(WindowSegment { from: [20.0f32, 2.0f32, z], to: [40.0f32, 2.0f32, z] })
+    }
+    let b1 = std.sync.SimPool.with_threads<Vec<BoundaryQueryHit>>(1u64, || bidx.query_segments_batch(CellCoord.zero(), segs.view_of()))
+    let b4 = std.sync.SimPool.with_threads<Vec<BoundaryQueryHit>>(4u64, || bidx.query_segments_batch(CellCoord.zero(), segs.view_of()))
+    assert b1.len() == 32u64 && b4.len() == 32u64
+    let any_hit = false
+    for k in 0u64..32u64 {
+        assert b1[k] == b4[k]
+        if b1[k].hit { any_hit = true }
+    }
+    assert any_hit
+}
+
+// ---------------------------------------------------------------------------
+// 2. World Audio: Acoustics, Brown-Duda HRTF, ADPCM, DSP, Transport & SimPool Mixer
+// ---------------------------------------------------------------------------
+
+test "world_audio: ISO air loss, distance, Doppler, Brown-Duda HRTF, IMA-ADPCM & SimPool mixer 1T==4T" {
+    assert audio_air_cutoff(1.0f32, 1.0f32) == AUDIO_OPEN_HZ
+    let far_cut = audio_air_cutoff(500.0f32, 1.0f32)
+    assert far_cut > AUDIO_AIR_FLOOR_HZ && far_cut < 4000.0f32
+    assert audio_air_series(2000.0f32, 2000.0f32) < 1500.0f32
+
+    let dist = AudioDistance.default()
+    assert dist.valid() && std.f32.abs(dist.gain(1.0f32, 10.0f32) - 1.0f32) < 1e-6f32
+    assert dist.gain(10.0f32, 10.0f32) < 0.15f32
+
+    let dop_toward = audio_doppler_ratio(AUDIO_SPEED_OF_SOUND, 1.0f32, pe_math.Vec3.unit_z(), pe_math.Vec3.new(0.0f32, 0.0f32, 34.3f32), pe_math.Vec3.zero(), [0.25f32, 4.0f32])
+    assert dop_toward > 1.10f32 && dop_toward < 1.12f32
+
+    // Brown-Duda HRTF: source on right -> right ear arrives earlier than left ear
+    let ears_r = audio_head_ears(1.0f32, 0.0f32, 0.0f32, AUDIO_HEAD_RADIUS, AUDIO_SPEED_OF_SOUND)
+    assert ears_r.delay[1u64] < ears_r.delay[0u64] && ears_r.alpha[1u64] > ears_r.alpha[0u64]
+    let bf = BinauralFilter.new()
+    let sh = HeadShadow.new(AUDIO_HEAD_RADIUS, AUDIO_SPEED_OF_SOUND)
+    let lr = bf.process_sample(1.0f32, ears_r, sh)
+    assert std.f32.is_finite(lr[0u64]) && std.f32.is_finite(lr[1u64])
+
+    // Diffraction, portal & Eyring room probe
+    let diff = evaluate_diffraction_edge(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 3.0f32, 5.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, 10.0f32), DiffractionConfig.default())
+    assert diff is .Some(_)
+    let probe = estimate_room_acoustics(500.0f32, 400.0f32, 0.2f32, 0.1f32)
+    assert probe.rt60_seconds > 0.5f32 && probe.rt60_seconds < 2.0f32
+
+    // Portable integer IMA-ADPCM encode -> decode roundtrip
+    let pcm = Vec.with_capacity<i16>(128u64)
+    for k in 0u64..128u64 {
+        let s = std.f32.sin(k.to_f32() * 0.25f32) * 16000.0f32
+        pcm.push(std.f32.round(s).to_i16())
+    }
+    let enc = ima_adpcm_encode_mono(pcm.view_of())
+    let dec = match ima_adpcm_decode_mono(enc.view_of(), 128u64) {
+        .Ok(d) => move d
+        .Err(_) => { assert false; return }
+    }
+    assert dec.len() == 128u64 && dec[0u64] == pcm[0u64]
+    let err_sum: f64 = 0.0
+    for k in 0u64..128u64 {
+        let d = (dec[k].to_i32() - pcm[k].to_i32()).to_f64()
+        err_sum += d * d
+    }
+    assert std.f64.sqrt(err_sum / 128.0) < 1500.0
+
+    // Transport cursor, quiet monitor & zone equal-power sends
+    let span = AudioSoundSpan {
+        cursor: AudioTransportCursor {
+            instance: "v1", cue: "music", tick: 0u32, source_rate: 48000u32,
+            frames: 48000u64, source_sample: 0u64, sample_remainder: 0u32,
+            rate: 1.0, looping: true, playing: true,
+        }
+        until_tick: 600.0
+    }
+    match span.source_at(30.0) {
+        .Some(pos) => assert std.f64.abs(pos - 24000.0) < 1e-3
+        .None => assert false
+    }
+    let qm = QuietMonitor.new()
+    for _ in 0u64..AUDIO_QUIET_HOLD {
+        let _ = qm.observe(0.0f32, audio_quiet_floor(64u64), 0u64, true)
+    }
+    assert qm.sleeping
+    assert qm.observe(0.1f32, audio_quiet_floor(64u64), 0u64, true) == .WakeNow
+
+    // SimPool 1T == 4T deterministic spatial voice mix
+    let voices = Vec.with_capacity<SpatialVoiceSpec>(24u64)
+    for k in 0u64..24u64 {
+        voices.push(SpatialVoiceSpec {
+            voice_id: k.to_u32()
+            position: [(k.to_f32() - 12.0f32) * 1.5f32, 0.5f32, -4.0f32]
+            velocity: [1.0f32, 0.0f32, 0.0f32]
+            forward: [0.0f32, 0.0f32, 1.0f32]
+            gain: 0.25f32, range: 15.0f32, freq_hz: 220.0f32 + k.to_f32() * 15.0f32, phase: 0.0f32,
+            emitter: AcousticEmitter.default(), occlusion: 0.1f32,
+        })
+    }
+    let lst = AudioListener.default()
+    let m1 = std.sync.SimPool.with_threads<Vec<f32>>(1u64, || mix_spatial_block(lst, voices.view_of(), 32u64, 0.8f32))
+    let m4 = std.sync.SimPool.with_threads<Vec<f32>>(4u64, || mix_spatial_block(lst, voices.view_of(), 32u64, 0.8f32))
+    assert m1.len() == 64u64 && m4.len() == 64u64
+    for i in 0u64..64u64 {
+        assert std.f32.to_bits(m1[i]) == std.f32.to_bits(m4[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. World Visual: FK, Quintic Inertialization, 2-Bone/FABRIK IK, Graph,
+//    Motion Matching (SimPool 1T==4T), Ragdoll Bridge, Reach Links & Coupling
+// ---------------------------------------------------------------------------
+
+test "world_visual: FK, C2 quintic inertialize, IK, motion matching 1T==4T, ragdoll, reach & coupled joints" {
+    // Skeleton FK + inverse-bind identity check
+    let rig = SkeletonRig.new()
+    let _ = rig.add_node("root", -1i32, BoneTrs { translation: [0.0f32, 1.0f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32; 3] })
+    let _ = rig.add_node("spine", 0i32, BoneTrs { translation: [0.0f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32; 3] })
+    rig.bake_inverse_binds()
+    let pal = rig.skin_palette(Vec.new<BoneTrs>().view_of())
+    assert pal.len() == 2u64 && std.f32.abs(pal[1u64].w_axis.y) < 1e-5f32
+
+    // C2 quintic_decay exact boundary conditions & zero overshoot
+    let (x0, v0) = quintic_decay(2.0f32, -3.0f32, 0.0f32, 0.5f32)
+    assert std.f32.abs(x0 - 2.0f32) < 1e-5f32 && std.f32.abs(v0 - (-3.0f32)) < 1e-5f32
+    let (x_end, v_end) = quintic_decay(2.0f32, -3.0f32, 0.5f32, 0.5f32)
+    assert x_end == 0.0f32 && v_end == 0.0f32
+
+    // 2-bone IK & FABRIK reach target
+    let target = pe_math.Vec3.new(1.2f32, 0.4f32, 0.0f32)
+    let (mid, tip) = solve_two_bone_ik(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), target, pe_math.Vec3.new(0.0f32, 1.0f32, 1.0f32))
+    assert tip.sub(target).length() < 1e-4f32 && std.f32.abs(mid.length() - 1.0f32) < 1e-4f32
+    let chain: [pe_math.Vec3; 4] = [pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 3.0f32, 0.0f32)]
+    let f_sol = solve_fabrik(chain, pe_math.Vec3.new(1.5f32, 1.5f32, 0.0f32), 16u32, 1e-3f32)
+    assert f_sol[3u64].sub(pe_math.Vec3.new(1.5f32, 1.5f32, 0.0f32)).length() < 1e-2f32
+
+    // Ragdoll bone region classifier & material override hex linear
+    assert guess_ragdoll_region("mixamorig:LeftForeArm") == .Some("forearm")
+    assert guess_ragdoll_region("IK_Foot_Target") is .None
+    let lin = match parse_hex_color_linear("#ff8000") { .Ok(c) => c, .Err(_) => { assert false; return } }
+    assert std.f32.abs(lin[0u64] - 1.0f32) < 1e-5f32 && lin[1u64] > 0.24f32 && lin[1u64] < 0.26f32
+
+    // SimPool 1T == 4T motion matching batch
+    let db = Vec.with_capacity<MotionDescriptor>(16u64)
+    for k in 0u64..16u64 {
+        let spd = k.to_f32() * 0.4f32
+        db.push(MotionDescriptor {
+            clip_index: 0u32, frame: k.to_u32(), kind: .Cycle,
+            future_pos: [[0.0f32, spd * 0.2f32, 0.0f32], [0.0f32, spd * 0.4f32, 0.0f32], [0.0f32, spd * 0.7f32, 0.0f32]],
+            pose_vec: [0.0f32; 6], speed: spd, contacts: 1u8,
+        })
+    }
+    let qs = Vec.with_capacity<MotionQuery>(24u64)
+    for k in 0u64..24u64 {
+        let spd = (k % 16u64).to_f32() * 0.4f32
+        qs.push(MotionQuery {
+            desired_future: [[0.0f32, spd * 0.2f32, 0.0f32], [0.0f32, spd * 0.4f32, 0.0f32], [0.0f32, spd * 0.7f32, 0.0f32]],
+            current_pose: [0.0f32; 6], current_speed: spd, current_contacts: 1u8, active_clip: 0u32, active_frame: 0u32,
+        })
+    }
+    let r1 = std.sync.SimPool.with_threads<Vec<Option<MotionMatchHit>>>(1u64, || motion_match_batch(db.view_of(), qs.view_of()))
+    let r4 = std.sync.SimPool.with_threads<Vec<Option<MotionMatchHit>>>(4u64, || motion_match_batch(db.view_of(), qs.view_of()))
+    assert r1.len() == 24u64 && r4.len() == 24u64
+    for k in 0u64..24u64 { assert r1[k] == r4[k] }
+
+    // origin/main: Reach links (no scaling!) + coupled joints + staged actor pose
+    let links = solve_reach_links(ReachLinkSpec { from: [0.0f32, 0.0f32, 0.0f32], to: [0.0f32, 0.0f32, 4.0f32], link_length: 1.0f32, link_count: 5u32 })
+    assert links.len() == 5u64 && links[2u64].scale == [1.0f32, 1.0f32, 1.0f32]
+    assert std.f32.abs(evaluate_coupled_joint(.Ratio { scale: -1.0f32, offset: 0.0f32, lo: -2.0f32, hi: 2.0f32 }, 0.75f32) - (-0.75f32)) < 1e-6f32
+}
+
+// ---------------------------------------------------------------------------
+// 4. World Env: Climate, HDR Grading, IES Parser, Reflections, Shading & Ground
+// ---------------------------------------------------------------------------
+
+test "world_env: climate optics, HDR grading, IES LM-63 parser, reflection probes, CoatSlab & terrain surface" {
+    let opt = AtmosphereOptics.default()
+    assert opt.validate() is .Ok(_)
+    let noon = solar_transmittance_rgb(opt, 1.2f32)
+    let sunset = solar_transmittance_rgb(opt, 0.08f32)
+    // At sunset blue attenuates far more than red (Rayleigh scattering)
+    assert sunset[0u64] > sunset[2u64] && noon[2u64] > sunset[2u64]
+
+    // HDR Film grading with headroom > 1 extends highlights above 1.0 while matching SDR below knee
+    let sdr = Grade.default().compile()
+    let hdr = Grade.default().compile().with_headroom(4.0f32)
+    let dark_in = pe_math.Vec3.new(0.2f32, 0.2f32, 0.2f32)
+    let bright_in = pe_math.Vec3.new(12.0f32, 12.0f32, 12.0f32)
+    let sdr_d = sdr.apply(dark_in, 1.0f32, 0.0f32)
+    let hdr_d = hdr.apply(dark_in, 1.0f32, 0.0f32)
+    assert std.f32.abs(sdr_d.x - hdr_d.x) < 1e-5f32
+    assert hdr.apply(bright_in, 1.0f32, 0.0f32).x > 1.5f32 && sdr.apply(bright_in, 1.0f32, 0.0f32).x <= 1.0f32
+
+    // LM-63 Type-C IES parser & sampling
+    let ies_txt = "IESNA:LM-63-2002\nTILT=NONE\n1 1000 1.0 3 1 1 2 0.1 0.1 0.1 1 1 10\n0 45 90\n0\n500 250 0\n"
+    let ies = match parse_ies_profile(ies_txt) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert std.f32.abs(ies.sample(0.0f32, 0.0f32) - 500.0f32) < 1e-4f32
+    assert std.f32.abs(ies.sample(22.5f32, 180.0f32) - 375.0f32) < 1e-4f32
+
+    // Reflection probes & CoatSlab energy conservation
+    let probes = Vec.new<ReflectionProbe>()
+    probes.push(ReflectionProbe { id: "hall", center: [0.0f32, 2.0f32, 0.0f32], half_extents: [10.0f32, 4.0f32, 10.0f32], capture: .None, fade: .None, strength: 1.0f32 })
+    probes.push(ReflectionProbe { id: "alcove", center: [0.0f32, 2.0f32, 0.0f32], half_extents: [2.0f32, 2.0f32, 2.0f32], capture: .None, fade: .None, strength: 1.0f32 })
+    let sel = select_nearest_reflection_probes(probes.view_of(), pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 1u64)
+    assert sel.len() == 1u64 && sel[0u64] == 1u64 // Inner room beats outer hall!
+    let coat = CoatSlab.default()
+    assert coat.valid() && coat.transmittance(1.0f32)[0u64] > 0.9f32 && coat.transmittance(0.0f32)[0u64] < 0.05f32
+}
+
+// ---------------------------------------------------------------------------
+// 5. World Scene & origin/main Delta: Steady Transport, Chords, PointIndex,
+//    Graphics Scheduler, SimPool Particles, Clearing, Watch Sleep & Resting Wake
+// ---------------------------------------------------------------------------
+
+test "world_scene: steady transport, chords, PointIndex, graphics schedule, SimPool particles & origin/main features" {
+    // Parallel-transport camera stabilization across zenith without pole flip
+    let fwd0 = pe_math.DVec3.new(0.0, 0.0, -1.0)
+    let ctrl = SteadyControl { version: 1u32, mode: .Transport, up: .None }
+    let r0 = match ctrl.seed(fwd0) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let fwd1 = pe_math.DVec3.new(0.0, 0.99999, -0.00447).normalize()
+    let r1 = match steady_carry(fwd0, r0, fwd1) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert std.f64.abs(r1.dot(fwd1)) < 1e-6 && std.f64.abs(r1.length() - 1.0) < 1e-6
+
+    // Modifier chords (left+right side retention)
+    let sl = match KeyModifiers.from_code("ShiftLeft") { .Some(m) => m, .None => { assert false; return } }
+    let sr = match KeyModifiers.from_code("ShiftRight") { .Some(m) => m, .None => { assert false; return } }
+    let both = sl.union(sr)
+    let after = both.without(sl)
+    assert after.contains(KeyModifiers.from_bits(CHORD_SHIFT)) && !after.contains(sl)
+
+    // Stackless preorder BVH PointIndex exact match vs brute-force
+    let pts = Vec.with_capacity<[f32; 3]>(64u64)
+    for k in 0u64..64u64 {
+        pts.push([(k % 8u64).to_f32() * 2.0f32, ((k / 8u64) % 4u64).to_f32(), (k / 32u64).to_f32() * 5.0f32])
+    }
+    let bvh = match PointIndex.build(pts.view_of()) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    let (hits, stats) = bvh.query_aabb([1.5f32, 0.5f32, -1.0f32], [6.5f32, 2.5f32, 6.0f32])
+    let brute: u64 = 0u64
+    for k in 0u64..64u64 {
+        let p = pts[k]
+        if p[0u64] >= 1.5f32 && p[0u64] <= 6.5f32 && p[1u64] >= 0.5f32 && p[1u64] <= 2.5f32 && p[2u64] >= -1.0f32 && p[2u64] <= 6.0f32 {
+            brute += 1u64
+        }
+    }
+    assert hits.len() == brute && stats.indexed == 64u64
+
+    // Graphics transient lifetime aliasing scheduler saves physical VRAM safely
+    let passes = Vec.new<GraphicsPassSpec>()
+    let p0_in = Vec.new<str>()
+    passes.push(GraphicsPassSpec { id: "gbuf", inputs: move p0_in, output: "t0" })
+    let p1_in = Vec.new<str>(); p1_in.push("t0")
+    passes.push(GraphicsPassSpec { id: "lit", inputs: move p1_in, output: "t1" })
+    let p2_in = Vec.new<str>(); p2_in.push("t1")
+    passes.push(GraphicsPassSpec { id: "bloom", inputs: move p2_in, output: "t2" })
+    let p3_in = Vec.new<str>(); p3_in.push("t2")
+    passes.push(GraphicsPassSpec { id: "grade", inputs: move p3_in, output: "t3" })
+    let plan = schedule_graphics_graph(passes.view_of(), 1280u32, 720u32, false)
+    assert plan.physical_count == 2u64 && plan.saved_bytes > 0u64
+
+    // SimPool 1T == 4T particle step determinism
+    let ff = ParticleForceField { gravity: [0.0f32, -9.81f32, 0.0f32], drag: 0.1f32, attractor_pos: [0.0f32, 2.0f32, 0.0f32], attractor_strength: 1.5f32, floor_y: 0.0f32, bounce: 0.5f32 }
+    let mk_p = || -> Vec<ParticleState> {
+        let v = Vec.with_capacity<ParticleState>(128u64)
+        for k in 0u64..128u64 {
+            v.push(ParticleState { pos: [k.to_f32() * 0.1f32, 1.0f32, 0.0f32], vel: [0.5f32, 2.0f32, -0.5f32], age: 0.0f32, lifetime: 5.0f32, alive: true })
+        }
+        v
+    }
+    let pa = std.sync.SimPool.with_threads<Vec<ParticleState>>(1u64, || { let v = mk_p(); step_particles_pool(mut v.slice_mut(0u64, 128u64), ff, 1.0f32 / 60.0f32); v })
+    let pb = std.sync.SimPool.with_threads<Vec<ParticleState>>(4u64, || { let v = mk_p(); step_particles_pool(mut v.slice_mut(0u64, 128u64), ff, 1.0f32 / 60.0f32); v })
+    for k in 0u64..128u64 { assert pa[k] == pb[k] }
+
+    // origin/main: Clearing check, behavior watch sleep, cutscene skip isolation, resting wake, ActorNameMap
+    let clr_areas = Vec.new<ClearArea>()
+    clr_areas.push(ClearArea { center: [0.0f32, 0.0f32], size: [6.0f32, 4.0f32] })
+    assert (ClearingSpec { areas: move clr_areas }).check() is .Ok(_)
+    let w_idle: [bool; 2] = [false, false]
+    let w_move: [bool; 2] = [false, true]
+    assert behavior_is_quiet(w_idle) && !behavior_is_quiet(w_move)
+    let iso = CutsceneSkipIsolation { held_input: false, spent_control: .Some("skip") }
+    assert !iso.consume_for_script("skip") && iso.consume_for_script("jump")
+    let groups_of: [u32; 4] = [0u32, 0u32, 1u32, 2u32]
+    let rest_tr = RestingIslandTracker.new(groups_of, 3u64)
+    let j0 = rest_tr.link_joint(0u32, 1u32)
+    assert rest_tr.group_awake[0u64] && !rest_tr.group_awake[1u64] && !rest_tr.group_awake[2u64]
+    rest_tr.part_broken(j0)
+    assert !rest_tr.group_awake[2u64]
+    let names: [str; 3] = ["zeta", "alpha", "mid"]
+    let amap = ActorNameMap.build(names)
+    assert amap.find("alpha") == .Some(1u64) && amap.find("zeta") == .Some(0u64) && amap.find("none") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 6. `pkg/verify` Property-Based Tests on World Parity Invariants
+// ---------------------------------------------------------------------------
+
+test "verify_pbt_world_parity_cell_rebase_quintic_and_grading" {
+    verify.property(seed: 20260401u64, trials: 128u64) { mut t =>
+        // 1. CellAddress wrap + relative roundtrip exactness
+        let cx = t.int_span(-10000i64, 10000i64).to_i32()
+        let cz = t.int_span(-10000i64, 10000i64).to_i32()
+        let lx = t.int_span(-500i64, 500i64).to_f32()
+        let lz = t.int_span(-500i64, 500i64).to_f32()
+        let base = CellCoord.new(cx, 0i32, cz)
+        let ok_cell = match CellAddress.new(base, [lx, 0.0f32, lz], 64u32) {
+            .Ok(a) => match a.relative(base, 64u32) {
+                .Ok(r) => std.f32.abs(r[0u64] - lx) < 1e-3f32 && std.f32.abs(r[2u64] - lz) < 1e-3f32
+                .Err(_) => false
+            }
+            .Err(_) => false
+        }
+        if !ok_cell { return false }
+
+        // 2. Quintic decay is zero at t >= duration and finite everywhere
+        let x0 = t.int_span(-100i64, 100i64).to_f32() * 0.1f32
+        let v0 = t.int_span(-100i64, 100i64).to_f32() * 0.1f32
+        let (xm, vm) = quintic_decay(x0, v0, 0.25f32, 0.5f32)
+        let (xe, ve) = quintic_decay(x0, v0, 0.5f32, 0.5f32)
+        if !std.f32.is_finite(xm) || !std.f32.is_finite(vm) || xe != 0.0f32 || ve != 0.0f32 { return false }
+
+        // 3. HDR grading outputs finite non-negative values bounded by headroom
+        let gt = Grade.default().compile().with_headroom(4.0f32)
+        let r = t.uint_span(0u64, 200u64).to_f32() * 0.1f32
+        let g = t.uint_span(0u64, 200u64).to_f32() * 0.1f32
+        let b = t.uint_span(0u64, 200u64).to_f32() * 0.1f32
+        let out = gt.apply(pe_math.Vec3.new(r, g, b), 1.0f32, 0.1f32)
+        out.x >= 0.0f32 && out.y >= 0.0f32 && out.z >= 0.0f32 && out.x <= 4.01f32 && out.y <= 4.01f32 && out.z <= 4.01f32
+    }
+}

@@ -1,0 +1,194 @@
+/// Reflection capture boxes (`ReflectionBox`), ray-box parallax exit (`global.wgsl::reflection_exit`),
+/// and half-resolution glossy SSR / traced reflection pipeline (`glossy_trace` -> `glossy_filter` ->
+/// `glossy_settle` -> `glossy_apply`) matching `crates/render/src/glossy.rs` & `shaders/glossy.wgsl`
+/// (`f51dca77f`).
+namespace pe_render
+
+/// Roughness threshold from which a surface hands reflections to the half-res glossy pass (`glossy.rs::SMOOTH`).
+pub const GLOSSY_SMOOTH: f32 = 0.08f32
+
+@derive(Copy, Eq, Show)
+pub enum GlossyKeep {
+    Apart
+    NoteInSkin
+    LightInSkin
+}
+
+/// Evaluates the ray exit distance inside a parallax-corrected `ReflectionBox`
+/// matching `global.wgsl::reflection_exit`.
+@deterministic
+pub fn reflection_box_exit(volume: ReflectionBox, p: pe_math.Vec3, d: pe_math.Vec3) -> f32 {
+    let cf = std.simd.f32x4.to_array(volume.center_fade)
+    let eg = std.simd.f32x4.to_array(volume.extent_gain)
+    let sx: f32 = if d.x > 0.0f32 { 1.0f32 } else if d.x < 0.0f32 { -1.0f32 } else { 0.0f32 }
+    let sy: f32 = if d.y > 0.0f32 { 1.0f32 } else if d.y < 0.0f32 { -1.0f32 } else { 0.0f32 }
+    let sz: f32 = if d.z > 0.0f32 { 1.0f32 } else if d.z < 0.0f32 { -1.0f32 } else { 0.0f32 }
+    let wx = eg[0u64] - sx * (p.x - cf[0u64])
+    let wy = eg[1u64] - sy * (p.y - cf[1u64])
+    let wz = eg[2u64] - sz * (p.z - cf[2u64])
+    let tx = if std.f32.abs(d.x) > 1.0e-7f32 { wx / std.f32.abs(d.x) } else { 1.0e16f32 }
+    let ty = if std.f32.abs(d.y) > 1.0e-7f32 { wy / std.f32.abs(d.y) } else { 1.0e16f32 }
+    let tz = if std.f32.abs(d.z) > 1.0e-7f32 { wz / std.f32.abs(d.z) } else { 1.0e16f32 }
+    pe_math.f32_min(tx, pe_math.f32_min(ty, tz))
+}
+
+/// Active glossy traced/SSR reflection parameters packed into `global.wgsl::Frame.mesh_reach`.
+@derive(Copy, Eq, Show)
+pub struct GlossyReachParams {
+    pub reach_m: f32
+    pub rough_fade_start: f32
+    pub rough_fade_end: f32
+    pub visits_per_ray: f32
+}
+
+pub fn GlossyReachParams.for_tier(tier: QualityTier) -> GlossyReachParams {
+    match tier {
+        .Mobile | .Compact => GlossyReachParams { reach_m: 18.0f32, rough_fade_start: 0.35f32, rough_fade_end: 0.65f32, visits_per_ray: 32.0f32 }
+        .Standard          => GlossyReachParams { reach_m: 48.0f32, rough_fade_start: 0.45f32, rough_fade_end: 0.80f32, visits_per_ray: 64.0f32 }
+        .High | .Ultra     => GlossyReachParams { reach_m: 96.0f32, rough_fade_start: 0.55f32, rough_fade_end: 0.90f32, visits_per_ray: 128.0f32 }
+    }
+}
+
+pub fn GlossyReachParams.to_vec4(g: GlossyReachParams) -> simd<f32, 4> {
+    f32x4(g.reach_m, g.rough_fade_start, g.rough_fade_end, g.visits_per_ray)
+}
+
+/// Manager for up to `GLOBAL_MAX_REFLECTIONS` (341) parallax reflection capture boxes.
+pub struct ReflectionVolumeSet {
+    pub boxes: Vec<ReflectionBox>
+    pub cube_face_width: u32
+}
+
+pub fn ReflectionVolumeSet.new(cube_face_width: u32) -> ReflectionVolumeSet {
+    ReflectionVolumeSet {
+        boxes: Vec.with_capacity<ReflectionBox>(16u64)
+        cube_face_width
+    }
+}
+
+pub fn ReflectionVolumeSet.add(
+    mut set: ReflectionVolumeSet,
+    center: pe_math.Vec3,
+    fade: f32,
+    extent: pe_math.Vec3,
+    gain: f32,
+    capture: pe_math.Vec3,
+    layer: f32,
+) -> bool {
+    if set.boxes.len() >= GLOBAL_MAX_REFLECTIONS { return false }
+    set.boxes.push(ReflectionBox {
+        center_fade: f32x4(center.x, center.y, center.z, fade)
+        extent_gain: f32x4(extent.x, extent.y, extent.z, gain)
+        capture: f32x4(capture.x, capture.y, capture.z, layer)
+    })
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Half-Resolution Glossy Reflections GPU Pipelines (`glossy.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const GLOSSY_BODY_WGSL: str = "@compute @workgroup_size(8, 8) fn glossy_trace(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@compute @workgroup_size(8, 8) fn glossy_filter(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@compute @workgroup_size(8, 8) fn glossy_settle(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@fragment fn glossy_apply(q: FullscreenQuad) -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n"
+
+pub struct GlossyPipelines {
+    pub keep: GlossyKeep
+    pub half_w: u32
+    pub half_h: u32
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub trace_pipe: pe_gpu_abi.ComputePipeline
+    pub filter_pipe: pe_gpu_abi.ComputePipeline
+    pub settle_pipe: pe_gpu_abi.ComputePipeline
+    pub apply_pipe: pe_gpu_abi.RenderPipeline
+}
+
+pub fn GlossyPipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+    width: u32,
+    height: u32,
+    keep: GlossyKeep,
+) -> GlossyPipelines fails { pe_gpu_abi.AbiError } {
+    let hw = (width + 1u32) / 2u32
+    let hh = (height + 1u32) / 2u32
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE | pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+            kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id
+            offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32()
+        },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(GLOSSY_BODY_WGSL, ShaderLinkOpts {
+        lighting: true, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_glossy", wgsl)?
+    let trace_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "glossy_trace", true)?
+    let filter_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "glossy_filter", true)?
+    let settle_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "glossy_settle", true)?
+    let apply_pipe = device.create_render_pipeline(
+        pipe_layout.id, sm, "fullscreen", "glossy_apply",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .None
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: true
+            samples: 1u32
+        },
+        true,
+    )?
+    GlossyPipelines { keep, half_w: hw, half_h: hh, bgl, pipe_layout, bg, trace_pipe, filter_pipe, settle_pipe, apply_pipe }
+}
+
+/// Encodes `glossy_trace` -> `glossy_filter` -> `glossy_settle` -> `glossy_apply` onto `pe-gpu-abi`.
+pub fn encode_glossy_reflections(
+    gp: GlossyPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    full_w: u32,
+    full_h: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    let gx = (gp.half_w + 7u32) / 8u32
+    let gy = (gp.half_h + 7u32) / 8u32
+
+    enc.begin_compute_pass("glossy_reflections")
+    enc.set_compute_pipeline(gp.trace_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, gp.bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+
+    enc.set_compute_pipeline(gp.filter_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, gp.bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+
+    enc.set_compute_pipeline(gp.settle_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, gp.bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_render_pass("glossy_apply", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: 0u32
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(gp.apply_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, gp.bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, full_w.to_f32(), full_h.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}

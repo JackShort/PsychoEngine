@@ -1,0 +1,830 @@
+/// Bounded free surfaces (`Ocean`, `Lake`, `River`, `Waterfall`, `DryDeck`, and cosmetic `Wake`s).
+/// 1:1 port of `plugins/ocean/src/hydrology.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, `--fp-strict`).
+namespace pe_ocean
+
+pub const PATCH_OFFSET: u64 = 4u64
+priv const LEGACY_MAX_TILES: u64 = 24u64
+priv const LEGACY_MAX_WAVES: u64 = 32u64
+priv const LEGACY_MAX_DRY: u64 = 12u64
+priv const LEGACY_MAX_WAKES: u64 = 16u64
+pub const WAVE_OFFSET: u64 = 4u64 + 24u64 * 5u64   // 124
+pub const DRY_OFFSET: u64  = 124u64 + 32u64 * 2u64 // 188
+pub const WAKE_OFFSET: u64 = 188u64 + 12u64 * 3u64 // 224
+priv const HYDRO_TAU: f32  = 6.28318530717958647692528676655900577f32
+
+@derive(Eq, Show)
+pub struct BoundedSurface {
+    pub id: str
+    pub kind: WaterKind
+    pub height: f32
+    pub normal: pe_math.Vec3
+    pub velocity: pe_math.Vec3
+    pub edge: f32
+    pub foam: f32
+    pub wake: f32
+    pub density: f32
+    pub drag: f32
+    pub body: u64
+}
+
+@derive(Eq, Show)
+pub struct HydroSample {
+    pub id: str
+    pub kind: WaterKind
+    pub height: f32
+    pub normal: [f32; 3]
+    pub velocity: [f32; 3]
+    pub edge: f32
+    pub depth: f32
+    pub water_depth: Option<f32>
+    pub submerged: bool
+    pub foam: f32
+    pub wake: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompiledHarmonic {
+    pub k: pe_math.Vec2
+    pub amplitude: f32
+    pub omega: f32
+    pub phase: f32
+}
+
+@deterministic
+pub fn CompiledHarmonic.from_wave(w: HarmonicWave) -> CompiledHarmonic {
+    let k = HYDRO_TAU / w.wavelength
+    let dir = pe_math.Vec2.new(w.direction[0u64], w.direction[1u64]).normalize()
+    let sp = match w.speed {
+        .Some(v) => v
+        .None => std.f32.sqrt(9.81f32 / k)
+    }
+    CompiledHarmonic {
+        k: dir.scale(k)
+        amplitude: w.amplitude
+        omega: -k * sp
+        phase: w.phase
+    }
+}
+
+@derive(Eq, Show)
+pub struct Patch {
+    pub id: str
+    pub body: u64
+    pub kind: WaterKind
+    pub a: pe_math.Vec2
+    pub d: pe_math.Vec2
+    pub aux: pe_math.Vec2
+    pub h: f32
+    pub rise: f32
+    pub ends: u8
+    pub velocity: pe_math.Vec3
+    pub lo: pe_math.Vec2
+    pub hi: pe_math.Vec2
+    pub first: u64
+    pub count: u64
+    pub amplitude: f32
+    pub drag: f32
+    pub density: f32
+    pub shore_foam: f32
+}
+
+@deterministic
+priv fn round_f32_to_u64(x: f32) -> u64 {
+    if x <= 0.0f32 { return 0u64 }
+    (x + 0.5f32).to_u64()
+}
+
+@deterministic
+pub fn Patch.tag(p: Patch) -> f32 {
+    let lacking = round_f32_to_u64((1.0f32 - p.shore_foam) * 255.0f32)
+    let body_lo = p.body & 31u64
+    let body_hi = (p.body >> 5u64) & 0x1ffu64
+    (body_lo | (p.ends.to_u64() << 5u64) | (lacking << 7u64) | (body_hi << 15u64)).to_f32()
+}
+
+@deterministic
+priv fn Patch.set_segment(mut p: Patch, a: pe_math.Vec2, b: pe_math.Vec2, h: f32, rise: f32, width: f32) {
+    p.a = a
+    p.d = b.sub(a)
+    p.h = h
+    p.rise = rise
+    let len_sq = p.d.length_squared()
+    let inv = 1.0f32 / std.f32.max(len_sq, 1.0e-8f32)
+    p.aux = pe_math.Vec2.new(width * 0.5f32, inv)
+    let half = pe_math.Vec2.splat(p.aux.x)
+    p.lo = a.min(b).sub(half)
+    p.hi = a.max(b).add(half)
+}
+
+@deterministic
+priv fn vec2_perp(v: pe_math.Vec2) -> pe_math.Vec2 {
+    pe_math.Vec2.new(-v.y, v.x)
+}
+
+@deterministic
+priv fn vec2_from_angle(angle: f32) -> pe_math.Vec2 {
+    pe_math.Vec2.new(std.f32.cos(angle), std.f32.sin(angle))
+}
+
+@deterministic
+priv fn Patch.near_plane(p: Patch, xz: pe_math.Vec2, margin: f32) -> Option<(f32, pe_math.Vec2, f32)> {
+    if xz.x < p.lo.x - margin || xz.y < p.lo.y - margin || xz.x > p.hi.x + margin || xz.y > p.hi.y + margin {
+        return .None
+    }
+    let v = xz.sub(p.a)
+    match p.kind {
+        .Ocean => .Some((p.h, pe_math.Vec2.zero(), 1.0e6f32))
+        .Lake => {
+            let qx = v.dot(p.aux) / p.d.x
+            let qy = v.dot(vec2_perp(p.aux)) / p.d.y
+            let r = std.f32.sqrt(qx * qx + qy * qy)
+            let edge = if r > 1.0e-6f32 {
+                (1.0f32 - r) * v.length() / r
+            } else {
+                std.f32.min(p.d.x, p.d.y)
+            }
+            if edge >= -margin { .Some((p.h, pe_math.Vec2.zero(), edge)) } else { .None }
+        }
+        .River => {
+            let u = v.dot(p.d) * p.aux.y
+            let t = pe_math.f32_clamp(u, 0.0f32, 1.0f32)
+            let edge = p.aux.x - v.sub(p.d.scale(t)).length()
+            if p.ends != 0u8 {
+                let len = p.d.length()
+                if (p.ends & 1u8) != 0u8 { edge = std.f32.min(edge, u * len) }
+                if (p.ends & 2u8) != 0u8 { edge = std.f32.min(edge, (1.0f32 - u) * len) }
+            }
+            if edge < -margin { return .None }
+            let slope = if u >= 0.0f32 && u <= 1.0f32 {
+                p.d.scale(p.rise * p.aux.y)
+            } else {
+                pe_math.Vec2.zero()
+            }
+            .Some((p.h + p.rise * t, slope, edge))
+        }
+        .Waterfall => .None
+    }
+}
+
+@deterministic
+priv fn Patch.plane(p: Patch, xz: pe_math.Vec2) -> Option<(f32, pe_math.Vec2, f32)> {
+    p.near_plane(xz, 0.0f32)
+}
+
+@deterministic
+priv fn Patch.evaluate(p: Patch, xz: pe_math.Vec2, seconds: f32, waves: [CompiledHarmonic]) -> Option<BoundedSurface> {
+    let .Some((h, slope_in, edge)) = p.plane(xz) else { return .None }
+    let height = h
+    let slope = slope_in
+    let vertical = 0.0f32
+    let end = p.first + p.count
+    let i = p.first
+    while i < end {
+        let w = waves[i]
+        let angle = w.k.dot(xz) + (w.omega * seconds + w.phase)
+        let basis = vec2_from_angle(angle)
+        height = height + w.amplitude * basis.y
+        let term = w.amplitude * basis.x
+        slope = slope.add(w.k.scale(term))
+        vertical = vertical + term * w.omega
+        i += 1u64
+    }
+    let vx = p.velocity.x
+    let vz = p.velocity.z
+    let vy = p.velocity.y + vertical + (vx * slope.x + vz * slope.y)
+    let crest = shelf_smooth(0.55f32, 1.0f32, (height - h) / std.f32.max(p.amplitude, 0.001f32))
+    let foam = std.f32.min((1.0f32 - shelf_smooth(0.0f32, 0.85f32, edge)) * 0.7f32 + crest * 0.3f32, 1.0f32)
+    .Some(BoundedSurface {
+        id: p.id.clone()
+        kind: p.kind
+        height
+        edge
+        foam
+        wake: 0.0f32
+        body: p.body
+        velocity: pe_math.Vec3.new(vx, vy, vz)
+        normal: pe_math.Vec3.new(-slope.x, 1.0f32, -slope.y).normalize()
+        drag: p.drag
+        density: p.density
+    })
+}
+
+@derive(Eq, Show)
+pub struct Exclusion {
+    pub owner: Option<str>
+    pub center: pe_math.Vec3
+    pub half: pe_math.Vec3
+    pub inverse: pe_math.Quat
+}
+
+@deterministic
+pub fn Exclusion.contains(e: Exclusion, p: pe_math.Vec3) -> bool {
+    let local = e.inverse.mul_vec3(p.sub(e.center)).abs()
+    local.x <= e.half.x && local.y <= e.half.y && local.z <= e.half.z
+}
+
+@derive(Copy, Eq, Show)
+pub struct HydroWake {
+    pub center: pe_math.Vec2
+    pub dir: pe_math.Vec2
+    pub body: u64
+    pub radius: f32
+    pub length: f32
+    pub strength: f32
+}
+
+@deterministic
+priv fn HydroWake.envelope(w: HydroWake, xz: pe_math.Vec2) -> f32 {
+    let rel = xz.sub(w.center)
+    let along = -rel.dot(w.dir)
+    let cross_v = std.f32.abs(rel.dot(vec2_perp(w.dir)))
+    if along < -w.radius || along > w.length { return 0.0f32 }
+    let trail = std.f32.max(along, 0.0f32)
+    let edge = std.f32.abs(cross_v - (w.radius * 0.65f32 + trail * 0.32f32))
+    let arm = 1.0f32 - shelf_smooth(0.0f32, 0.14f32 + w.radius * 0.32f32 + trail * 0.055f32, edge)
+    let froth = 1.0f32 - shelf_smooth(0.0f32, w.radius * 1.25f32 + trail * 0.13f32, cross_v)
+    let fade = shelf_smooth(-w.radius, 0.0f32, along) * (1.0f32 - shelf_smooth(0.0f32, w.length, trail))
+    std.f32.min(arm + froth * 0.48f32, 1.0f32) * fade * w.strength
+}
+
+@derive(Eq, Show)
+pub struct CompiledHydrology {
+    pub level: f32
+    pub configured: bool
+    pub patches: Vec<Patch>
+    pub waves: Vec<CompiledHarmonic>
+    pub dry: Vec<Exclusion>
+    pub dry_defs: Vec<DryDeck>
+    pub wakes: Vec<HydroWake>
+}
+
+pub fn CompiledHydrology.empty() -> CompiledHydrology {
+    CompiledHydrology {
+        level: 0.0f32
+        configured: false
+        patches: Vec.new<Patch>()
+        waves: Vec.new<CompiledHarmonic>()
+        dry: Vec.new<Exclusion>()
+        dry_defs: Vec.new<DryDeck>()
+        wakes: Vec.new<HydroWake>()
+    }
+}
+
+pub fn CompiledHydrology.compile(
+    bodies: [WaterBody],
+    dry_defs: [DryDeck],
+    level: f32,
+    world: Option<HydroWorld>,
+) -> CompiledHydrology {
+    let defs_copy = Vec.with_capacity<DryDeck>(dry_defs.len())
+    for i in 0u64..dry_defs.len() { defs_copy.push(dry_defs[i].clone()) }
+    let c = CompiledHydrology {
+        level
+        configured: bodies.len() > 0u64
+        patches: Vec.new<Patch>()
+        waves: Vec.new<CompiledHarmonic>()
+        dry: Vec.new<Exclusion>()
+        dry_defs: move defs_copy
+        wakes: Vec.new<HydroWake>()
+    }
+    for i in 0u64..bodies.len() {
+        c.add_body(i, bodies[i])
+    }
+    c.update_decks(world)
+    c
+}
+
+priv fn CompiledHydrology.add_body(mut c: CompiledHydrology, body_idx: u64, b: WaterBody) {
+    let first = c.waves.len()
+    let amp_sum = 0.0f32
+    for wi in 0u64..b.waves.len() {
+        let w = b.waves[wi]
+        c.waves.push(CompiledHarmonic.from_wave(w))
+        amp_sum = amp_sum + w.amplitude
+    }
+    let patch = Patch {
+        id: b.id.clone()
+        body: body_idx
+        kind: .Ocean
+        first
+        count: b.waves.len()
+        amplitude: amp_sum
+        a: pe_math.Vec2.zero()
+        d: pe_math.Vec2.zero()
+        aux: pe_math.Vec2.zero()
+        h: c.level
+        rise: 0.0f32
+        ends: 0u8
+        velocity: pe_math.Vec3.new(b.flow[0u64], 0.0f32, b.flow[1u64])
+        lo: pe_math.Vec2.splat(-1.0e6f32)
+        hi: pe_math.Vec2.splat(1.0e6f32)
+        density: b.density
+        drag: b.drag
+        shore_foam: b.shore_foam
+    }
+    match b.shape {
+        .Ocean { height } => {
+            patch.h = match height { .Some(hv) => hv, .None => c.level }
+            c.patches.push(move patch)
+        }
+        .Lake { height, center, radius, yaw } => {
+            patch.kind = .Lake
+            patch.h = match height { .Some(hv) => hv, .None => c.level }
+            patch.a = pe_math.Vec2.new(center[0u64], center[1u64])
+            patch.d = pe_math.Vec2.new(radius[0u64], radius[1u64])
+            patch.aux = vec2_from_angle(-yaw)
+            let span = pe_math.Vec2.splat(std.f32.max(patch.d.x, patch.d.y))
+            patch.lo = patch.a.sub(span)
+            patch.hi = patch.a.add(span)
+            c.patches.push(move patch)
+        }
+        .River { points, width, speed } => {
+            patch.kind = .River
+            let n = points.len()
+            if n < 2u64 { return }
+            for i in 0u64..(n - 1u64) {
+                let p0 = points[i]
+                let p1 = points[i + 1u64]
+                let seg = patch.clone()
+                seg.set_segment(
+                    pe_math.Vec2.new(p0[0u64], p0[2u64]),
+                    pe_math.Vec2.new(p1[0u64], p1[2u64]),
+                    p0[1u64],
+                    p1[1u64] - p0[1u64],
+                    width,
+                )
+                let end_start: u8 = if i == 0u64 { 1u8 } else { 0u8 }
+                let end_last: u8 = if i + 2u64 == n { 2u8 } else { 0u8 }
+                seg.ends = end_start | end_last
+                let v = seg.d.normalize_or_zero().scale(speed)
+                seg.velocity = seg.velocity.add(pe_math.Vec3.new(v.x, 0.0f32, v.y))
+                c.patches.push(move seg)
+            }
+        }
+        .Waterfall { edge, top, bottom, thickness, speed } => {
+            patch.kind = .Waterfall
+            patch.set_segment(
+                pe_math.Vec2.new(edge[0u64][0u64], edge[0u64][1u64]),
+                pe_math.Vec2.new(edge[1u64][0u64], edge[1u64][1u64]),
+                top,
+                bottom - top,
+                thickness,
+            )
+            patch.velocity.y = -speed
+            c.patches.push(move patch)
+        }
+    }
+}
+
+/// Applies floating-origin frame shifts to bounded patches, wave phases, and static dry decks.
+@deterministic
+pub fn CompiledHydrology.moved(mut c: CompiledHydrology, bodies: pe_math.Vec3, dry_delta: pe_math.Vec3) {
+    let bxz = pe_math.Vec2.new(bodies.x, bodies.z)
+    if bodies.x != 0.0f32 || bodies.y != 0.0f32 || bodies.z != 0.0f32 {
+        for p in mut c.patches {
+            p.a = p.a.add(bxz)
+            p.lo = p.lo.add(bxz)
+            p.hi = p.hi.add(bxz)
+            p.h = p.h + bodies.y
+        }
+        for w in mut c.waves {
+            w.phase = (w.phase - w.k.dot(bxz)) % HYDRO_TAU
+        }
+    }
+    for d in mut c.dry_defs {
+        if d.follow is .None {
+            d.center[0u64] = d.center[0u64] + dry_delta.x
+            d.center[1u64] = d.center[1u64] + dry_delta.y
+            d.center[2u64] = d.center[2u64] + dry_delta.z
+        }
+    }
+    for ex in mut c.dry {
+        if ex.owner is .None {
+            ex.center = ex.center.add(dry_delta)
+        }
+    }
+}
+
+pub fn CompiledHydrology.update_decks(mut c: CompiledHydrology, world: Option<HydroWorld>) {
+    c.dry.clear()
+    for i in 0u64..c.dry_defs.len() {
+        let deck = c.dry_defs[i]
+        let center = pe_math.Vec3.from_array(deck.center)
+        let orientation = pe_math.Quat.from_rotation_y(deck.yaw)
+        let owner_opt: Option<str> = match deck.follow {
+            .Some(ref_id) => {
+                let .Some(w) = world else { continue }
+                let .Some((dp, dq)) = w.pose(ref_id) else { continue }
+                center = dp.add(dq.mul_vec3(center))
+                orientation = dq.mul_quat(orientation)
+                .Some(ref_id.clone())
+            }
+            .None => .None
+        }
+        c.dry.push(Exclusion {
+            owner: move owner_opt
+            center
+            half: pe_math.Vec3.from_array(deck.size).scale(0.5f32)
+            inverse: orientation.conjugate()
+        })
+    }
+}
+
+priv fn str_opt_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(sa) => match b { .Some(sb) => sa == sb, .None => false }
+        .None => false
+    }
+}
+
+pub fn CompiledHydrology.clipped_with_world(
+    c: CompiledHydrology,
+    p: pe_math.Vec3,
+    owner: Option<str>,
+    world: Option<HydroWorld>,
+) -> bool {
+    if world is .Some(w) {
+        for i in 0u64..c.dry_defs.len() {
+            let deck = c.dry_defs[i]
+            if str_opt_eq(owner, deck.follow) { continue }
+            let center = pe_math.Vec3.from_array(deck.center)
+            let orientation = pe_math.Quat.from_rotation_y(deck.yaw)
+            if deck.follow is .Some(ref_id) {
+                let .Some((dp, dq)) = w.pose(ref_id) else { continue }
+                center = dp.add(dq.mul_vec3(center))
+                orientation = dq.mul_quat(orientation)
+            }
+            let half = pe_math.Vec3.from_array(deck.size).scale(0.5f32)
+            let local = orientation.conjugate().mul_vec3(p.sub(center)).abs()
+            if local.x <= half.x && local.y <= half.y && local.z <= half.z {
+                return true
+            }
+        }
+        return false
+    }
+    for i in 0u64..c.dry.len() {
+        let ex = c.dry[i]
+        if !str_opt_eq(owner, ex.owner) && ex.contains(p) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CompiledHydrology.clipped(c: CompiledHydrology, p: pe_math.Vec3, owner: Option<str>) -> bool {
+    c.clipped_with_world(p, owner, .None)
+}
+
+@deterministic
+pub fn legacy_water_at(terrain: TerrainSurface, x: f32, z: f32) -> bool {
+    match terrain.water {
+        .Dry => false
+        .Sea => true
+        .River => std.f32.abs(x) < 4.67f32 && std.f32.abs(z) < 68.0f32
+    }
+}
+
+pub fn CompiledHydrology.for_body_bounded(
+    c: CompiledHydrology,
+    xz: pe_math.Vec2,
+    seconds: f32,
+    owner: Option<str>,
+    world: Option<HydroWorld>,
+) -> Option<BoundedSurface> {
+    if !c.configured { return .None }
+    let best: Option<BoundedSurface> = .None
+    let high: f32 = -3.40282347e38f32
+    for i in 0u64..c.patches.len() {
+        let tile = c.patches[i]
+        let .Some(surf) = tile.evaluate(xz, seconds, c.waves.view_of()) else { continue }
+        if surf.height > high && !c.clipped_with_world(pe_math.Vec3.new(xz.x, surf.height, xz.y), owner, world) {
+            high = surf.height
+            best = .Some(move surf)
+        }
+    }
+    match move best {
+        .Some(s) => {
+            let wake_v = s.wake
+            for wi in 0u64..c.wakes.len() {
+                let w = c.wakes[wi]
+                if w.body == s.body {
+                    wake_v = std.f32.max(wake_v, w.envelope(xz))
+                }
+            }
+            s.wake = wake_v
+            s.foam = std.f32.max(s.foam, wake_v)
+            .Some(move s)
+        }
+        .None => .None
+    }
+}
+
+pub fn CompiledHydrology.for_body(
+    c: CompiledHydrology,
+    terrain: TerrainSurface,
+    xz: pe_math.Vec2,
+    seconds: f32,
+    owner: Option<str>,
+    world: Option<HydroWorld>,
+) -> Option<BoundedSurface> {
+    if c.configured {
+        return c.for_body_bounded(xz, seconds, owner, world)
+    }
+    if !legacy_water_at(terrain, xz.x, xz.y) { return .None }
+    if c.clipped_with_world(pe_math.Vec3.new(xz.x, c.level, xz.y), owner, world) { return .None }
+    let (id, kind) = if terrain.water is .Sea { ("sea", WaterKind.Ocean) } else { ("river", WaterKind.River) }
+    .Some(BoundedSurface {
+        id: id.clone()
+        kind
+        body: 0u64
+        height: c.level
+        normal: pe_math.Vec3.unit_y()
+        velocity: pe_math.Vec3.zero()
+        density: 1.0f32
+        drag: 2.5f32
+        edge: 1.0e6f32
+        foam: 0.0f32
+        wake: 0.0f32
+    })
+}
+
+pub fn CompiledHydrology.fall(
+    c: CompiledHydrology,
+    p: pe_math.Vec3,
+    owner: Option<str>,
+    world: Option<HydroWorld>,
+) -> Option<BoundedSurface> {
+    let xz = pe_math.Vec2.new(p.x, p.z)
+    for i in 0u64..c.patches.len() {
+        let t = c.patches[i]
+        if !(t.kind is .Waterfall) || p.y > t.h || p.y < t.h + t.rise { continue }
+        let v = xz.sub(t.a)
+        let f = t.d.dot(v) * t.aux.y
+        if f < 0.0f32 || f > 1.0f32 || v.sub(t.d.scale(f)).length() > t.aux.x
+            || c.clipped_with_world(p, owner, world)
+        {
+            continue
+        }
+        let d = t.d.normalize_or_zero()
+        let edge = std.f32.min(f, 1.0f32 - f) * t.d.length()
+        let foam = 0.35f32 + 0.65f32 * (1.0f32 - shelf_smooth(0.0f32, 1.0f32, p.y - t.h - t.rise))
+        return .Some(BoundedSurface {
+            id: t.id.clone()
+            kind: t.kind
+            body: t.body
+            height: t.h
+            normal: pe_math.Vec3.new(-d.y, 0.0f32, d.x)
+            velocity: t.velocity
+            edge
+            foam
+            wake: 0.0f32
+            density: t.density
+            drag: t.drag
+        })
+    }
+    .None
+}
+
+pub fn CompiledHydrology.liquid(
+    c: CompiledHydrology,
+    terrain: TerrainSurface,
+    p: pe_math.Vec3,
+    seconds: f32,
+    owner: Option<str>,
+    world: Option<HydroWorld>,
+) -> Option<BoundedSurface> {
+    let pool = c.for_body(terrain, pe_math.Vec2.new(p.x, p.z), seconds, owner, world)
+    let .Some(sheet) = c.fall(p, owner, world) else { return move pool }
+    if pool is .Some(pooled) {
+        if p.y < pooled.height && pooled.height < sheet.height {
+            return .Some(move pooled)
+        }
+    }
+    .Some(move sheet)
+}
+
+pub fn CompiledHydrology.rest_height(c: CompiledHydrology, terrain: TerrainSurface, x: f32, z: f32) -> Option<f32> {
+    if !c.configured {
+        if legacy_water_at(terrain, x, z) && !c.clipped(pe_math.Vec3.new(x, c.level, z), .None) {
+            return .Some(c.level)
+        }
+        return .None
+    }
+    let q = pe_math.Vec2.new(x, z)
+    let best: Option<f32> = .None
+    for i in 0u64..c.patches.len() {
+        let tile = c.patches[i]
+        if tile.plane(q) is .Some((h, _, _)) {
+            let better = match best { .None => true, .Some(prev) => h > prev }
+            if better && !c.clipped(pe_math.Vec3.new(x, h, z), .None) {
+                best = .Some(h)
+            }
+        }
+    }
+    best
+}
+
+pub fn CompiledHydrology.bank(c: CompiledHydrology, terrain: TerrainSurface, x: f32, z: f32) -> f32 {
+    let g_val = match terrain.ground(x, z) { .Some(v) => v, .None => -10000.0f32 }
+    if !c.configured {
+        return match terrain.water {
+            .Dry => 1000.0f32
+            .River => std.f32.abs(x) - 4.67f32
+            .Sea => (g_val - c.level - 0.06f32) * 2.8f32
+        }
+    }
+    let best = 1000.0f32
+    let q = pe_math.Vec2.new(x, z)
+    for i in 0u64..c.patches.len() {
+        let tile = c.patches[i]
+        if tile.near_plane(q, 1.5f32) is .Some((h, _, edge)) {
+            if !c.clipped(pe_math.Vec3.new(x, h, z), .None) {
+                let d = std.f32.max((g_val - h - 0.06f32) * 2.8f32, -edge)
+                if d < best { best = d }
+            }
+        }
+    }
+    best
+}
+
+pub fn CompiledHydrology.sand_fraction(
+    c: CompiledHydrology,
+    terrain: TerrainSurface,
+    x: f32,
+    z: f32,
+    height: f32,
+    noise: f32,
+) -> f32 {
+    if !c.configured {
+        if terrain.water is .Sea {
+            return 1.0f32 - shelf_smooth(c.level + 0.04f32, c.level + 0.55f32, height + (noise - 0.48f32) * 0.28f32)
+        }
+        return 0.0f32
+    }
+    let best = 0.0f32
+    let q = pe_math.Vec2.new(x, z)
+    for i in 0u64..c.patches.len() {
+        let tile = c.patches[i]
+        if tile.near_plane(q, 1.2f32) is .Some((h, _, edge)) {
+            if !c.clipped(pe_math.Vec3.new(x, h, z), .None) {
+                let tint = 1.0f32 - shelf_smooth(h + 0.04f32, h + 0.55f32, height + (noise - 0.48f32) * 0.28f32)
+                best = std.f32.max(best, tint * shelf_smooth(-1.2f32, 0.0f32, edge))
+            }
+        }
+    }
+    best
+}
+
+pub fn CompiledHydrology.sample(c: CompiledHydrology, terrain: TerrainSurface, point: [f32; 3], seconds: f32) -> Option<HydroSample> {
+    let p = pe_math.Vec3.from_array(point)
+    if !p.is_finite() || !std.f32.is_finite(seconds) || c.clipped(p, .None) {
+        return .None
+    }
+    let floor_opt = terrain.ground(p.x, p.z)
+    if floor_opt is .Some(fh) {
+        if p.y < fh { return .None }
+    }
+    let .Some(s) = c.liquid(terrain, p, seconds, .None, .None) else { return .None }
+    if floor_opt is .Some(fh) {
+        if fh >= s.height { return .None }
+    }
+    let is_fall = s.kind is .Waterfall
+    let water_depth: Option<f32> = if is_fall {
+        .Some(0.0f32)
+    } else {
+        match floor_opt {
+            .Some(v) => .Some(std.f32.max(s.height - v, 0.0f32))
+            .None => .None
+        }
+    }
+    let depth = if is_fall { 0.0f32 } else { std.f32.max(s.height - p.y, 0.0f32) }
+    .Some(HydroSample {
+        id: s.id.clone()
+        kind: s.kind
+        height: s.height
+        normal: s.normal.to_array()
+        velocity: s.velocity.to_array()
+        edge: s.edge
+        depth
+        water_depth
+        submerged: depth > 0.0f32
+        wake: s.wake
+        foam: s.foam
+    })
+}
+
+priv fn body_span_along(body: HydroBody, axis: pe_math.Vec3) -> f32 {
+    let rot = body.rotation_quat().conjugate()
+    let d = rot.mul_vec3(axis)
+    let local = d.abs()
+    match body.shape {
+        .Box { half_extents } => local.x * half_extents[0u64] + local.y * half_extents[1u64] + local.z * half_extents[2u64]
+        .Capsule { radius, half_height } => radius + half_height * local.y
+        .Sphere { radius } => radius
+        .Convex { part } => {
+            let best = 0.0f32
+            for i in 0u64..part.vertices.len() {
+                let v = pe_math.Vec3.from_array(part.vertices[i])
+                best = std.f32.max(best, std.f32.abs(v.dot(d)))
+            }
+            best
+        }
+        .Compound { parts } => {
+            let best = 0.0f32
+            for pi in 0u64..parts.len() {
+                let vs = parts[pi].vertices.view_of()
+                for vi in 0u64..vs.len() {
+                    let v = pe_math.Vec3.from_array(vs[vi])
+                    best = std.f32.max(best, std.f32.abs(v.dot(d)))
+                }
+            }
+            best
+        }
+    }
+}
+
+pub fn CompiledHydrology.update_wakes(mut c: CompiledHydrology, terrain: TerrainSurface, world_opt: Option<HydroWorld>, seconds: f32) {
+    c.wakes.clear()
+    if !c.configured { return }
+    let .Some(w) = world_opt else { return }
+    let ids = w.bodies.keys_cloned()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(body) = w.get_cloned(id) else { continue }
+        if !body.enabled || body.buoyancy <= 0.0f32 || (body.kind is .Static) { continue }
+        let center = pe_math.Vec3.from_array(body.translation)
+        let .Some(s) = c.for_body_bounded(pe_math.Vec2.new(center.x, center.z), seconds, .Some(id.clone()), .None) else { continue }
+        let diff = pe_math.Vec3.from_array(body.linear_velocity).sub(s.velocity)
+        let diff_xz = pe_math.Vec2.new(diff.x, diff.z)
+        let speed = diff_xz.length()
+        if speed < 0.25f32 { continue }
+        let dir = diff_xz.scale(1.0f32 / speed)
+        let half = std.f32.max(body_span_along(body, pe_math.Vec3.unit_y()), 0.001f32)
+        let coverage = 1.0f32 - shelf_smooth(0.72f32, 1.15f32, std.f32.abs(center.y - s.height) / half)
+        if coverage == 0.0f32 { continue }
+        if terrain.ground(center.x, center.z) is .Some(gh) {
+            if gh >= s.height { continue }
+        }
+        let radius = pe_math.f32_clamp(body_span_along(body, pe_math.Vec3.new(-dir.y, 0.0f32, dir.x)), 0.05f32, 32.0f32)
+        c.wakes.push(HydroWake {
+            center: pe_math.Vec2.new(center.x, center.z)
+            dir
+            body: s.body
+            radius
+            length: std.f32.min(radius * 1.5f32 + speed * 1.8f32, 80.0f32)
+            strength: coverage * shelf_smooth(0.2f32, 3.6f32, speed)
+        })
+        if c.wakes.len() >= MAX_SAFE_COUNT { break }
+    }
+}
+
+/// Packs dynamically sized GPU hydrology records (`Vec<[f32; 4]>`), using legacy `[4, 124, 188, 224]`
+/// when counts fit and dynamically growing when counts exceed legacy limits.
+pub fn CompiledHydrology.pack_gpu(c: CompiledHydrology, terrain: TerrainSurface, seconds: f32, eye: [f32; 3]) -> Vec<[f32; 4]> {
+    if !c.configured {
+        return Vec.filled<[f32; 4]>(HYDRO_GPU_WORDS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    let fits_legacy = c.patches.len() <= LEGACY_MAX_TILES
+        && c.waves.len() <= LEGACY_MAX_WAVES
+        && c.dry.len() <= LEGACY_MAX_DRY
+        && c.wakes.len() <= LEGACY_MAX_WAKES
+    let patch_off: u64 = PATCH_OFFSET
+    let wave_off: u64 = if fits_legacy { WAVE_OFFSET } else { patch_off + c.patches.len() * 5u64 }
+    let dry_off: u64 = if fits_legacy { DRY_OFFSET } else { wave_off + c.waves.len() * 2u64 }
+    let wake_off: u64 = if fits_legacy { WAKE_OFFSET } else { dry_off + c.dry.len() * 3u64 }
+    let needed = wake_off + c.wakes.len() * 2u64
+    let total_words = if fits_legacy { HYDRO_GPU_WORDS } else if needed > HYDRO_GPU_WORDS { needed } else { HYDRO_GPU_WORDS }
+
+    let output = Vec.filled<[f32; 4]>(total_words, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let depth = match c.sample(terrain, eye, seconds) { .Some(v) => v.depth, .None => 0.0f32 }
+    output[0u64] = [c.patches.len().to_f32(), c.waves.len().to_f32(), c.dry.len().to_f32(), c.wakes.len().to_f32()]
+    output[1u64] = [1.0f32, depth, 0.0f32, 0.0f32]
+    output[2u64] = [patch_off.to_f32(), wave_off.to_f32(), dry_off.to_f32(), wake_off.to_f32()]
+    for i in 0u64..c.patches.len() {
+        let t = c.patches[i]
+        let k = patch_off + i * 5u64
+        output[k] = [t.kind.code().to_f32(), t.first.to_f32(), t.count.to_f32(), t.tag()]
+        output[k + 1u64] = [t.a.x, t.a.y, t.d.x, t.d.y]
+        output[k + 2u64] = [t.h, t.rise, t.aux.x, t.aux.y]
+        output[k + 3u64] = [t.velocity.x, t.velocity.y, t.velocity.z, t.amplitude]
+        output[k + 4u64] = [t.lo.x, t.lo.y, t.hi.x, t.hi.y]
+    }
+    for i in 0u64..c.waves.len() {
+        let w = c.waves[i]
+        output[wave_off + i * 2u64] = [w.k.x, w.k.y, w.amplitude, w.omega]
+        output[wave_off + i * 2u64 + 1u64] = [w.phase, 0.0f32, 0.0f32, 0.0f32]
+    }
+    for i in 0u64..c.dry.len() {
+        let d = c.dry[i]
+        output[dry_off + i * 3u64] = [d.center.x, d.center.y, d.center.z, 0.0f32]
+        output[dry_off + i * 3u64 + 1u64] = [d.half.x, d.half.y, d.half.z, 0.0f32]
+        output[dry_off + i * 3u64 + 2u64] = d.inverse.to_array()
+    }
+    for i in 0u64..c.wakes.len() {
+        let w = c.wakes[i]
+        output[wake_off + i * 2u64] = [w.center.x, w.center.y, w.dir.x, w.dir.y]
+        output[wake_off + i * 2u64 + 1u64] = [w.radius, w.length, w.strength, w.body.to_f32()]
+    }
+    output
+}

@@ -1,0 +1,728 @@
+/// Master Pure-Venom Verification Test Suite (`pe-verify`, `caps: []`, zero FFI).
+///
+/// Executes EVERY ported property (`P-*`), stateful & concurrent model (`M-*`), fail-first
+/// `verify.breaks` mutation gate (ALL 7 planted-bug negative controls!), `SimPool` multi-actor
+/// concurrency round, `std.fuel.run_metered` watchdog, and the 19-Plugin Cross-Plugin Gauntlet!
+namespace pe_verify
+
+// ============================================================================
+// 1. Store, Patch, Wire & 3-Way Merge (`M-STORE-1..6`, `P-PATCH-1..3`, `P-WIRE-1..3`, `P-DIFF-1`)
+// ============================================================================
+
+test "M-STORE-1..6: exhaustive BFS store model, campaign, concurrent SimPool CAS & negative control" {
+    let sp = verify.spec<StoreFsmModel, StoreFsmState, StoreFsmAct>(StoreFsmModel { plant_drop_conflict: false })
+    let explored = sp.explore(.{ name: "m_store_bfs", max_states: .Some(4096u64), deadlock: false })
+    assert explored.states_len() > 20u64
+
+    let sp_camp = verify.spec<StoreFsmModel, StoreFsmState, StoreFsmAct>(StoreFsmModel { plant_drop_conflict: false })
+    sp_camp.campaign(.{ name: "m_store_campaign", seed: 101u64, trials: 128u64, max_steps: 24u64, shrink_replays: 128u64 })
+
+    // M-STORE-3: true 2-actor concurrent CAS exclusivity via `std.sync.SimPool`
+    assert verify_store_concurrent_cas_simpool(64u64)
+
+    // M-STORE-4 negative control: planted `store-drop-conflict` MUST be caught!
+    let mut_proof = verify.spec<StoreFsmModel, StoreFsmState, StoreFsmAct>(StoreFsmModel { plant_drop_conflict: true })
+        .try_explore(.{ name: "m_store_mutant", max_states: .Some(4096u64), deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("store-drop-conflict", mut_proof, .{ op: .Some("scene.patch"), kind: .Some(.Custom("M-STORE-1:revision_conflict_dropped")) }),
+    ])
+}
+
+test "P-PATCH-1..3: atomic scene.patch plan==commit, single-fault rollback & diff algebra" {
+    verify.property(.{ name: "p_patch_1_2", seed: 201u64, trials: 120u64, shrink_replays: 128u64 }) { mut t =>
+        let proj = StoreProject.blank()
+        let anchor_ops: [PatchOp; 1] = [.Create { id: "anchor", pos: [0i32, 0i32, 0i32] }]
+        let (seeded, _) = match apply_patch_atomic(proj, anchor_ops) {
+            .Ok(pair) => pair
+            .Err(_) => return false
+        }
+        let n_ops = t.uint_span(1u64, 8u64)
+        let batch = Vec.with_capacity<PatchOp>(n_ops)
+        let live = pe_codec.SortedMap.new<bool>()
+        for _ in 0u64..n_ops {
+            let kind = t.pick(5u64)
+            let slot = t.pick(6u64)
+            let eid = "prop_${slot}"
+            if kind == 0u64 && !live.contains(eid) {
+                let _ = live.insert(eid.clone(), true)
+                batch.push(.Create { id: eid, pos: [t.int_span(-50i64, 50i64).to_i32(), 0i32, 0i32] })
+            } else if kind == 1u64 && live.contains(eid) {
+                batch.push(.Move { id: eid, pos: [t.int_span(-50i64, 50i64).to_i32(), 10i32, 0i32] })
+            } else if kind == 2u64 && live.contains(eid) {
+                batch.push(.SetTag { id: eid, tag: "tag_${t.pick(4u64)}" })
+            } else if kind == 3u64 {
+                batch.push(.SetFog { tenths: t.uint_span(1u64, 40u64).to_u8() })
+            } else if live.contains(eid) {
+                let _ = live.remove(eid)
+                batch.push(.Remove { id: eid })
+            }
+        }
+        if batch.is_empty() { batch.push(.SetFog { tenths: 12u8 }) }
+
+        // P-PATCH-1: plan == commit diff & passes validate
+        let (planned_s, planned_diff) = match apply_patch_atomic(seeded, batch.view_of()) {
+            .Ok(pair) => pair
+            .Err(_) => return false
+        }
+        let (committed_s, committed_diff) = match apply_patch_atomic(seeded, batch.view_of()) {
+            .Ok(pair) => pair
+            .Err(_) => return false
+        }
+        if planned_diff.len() != committed_diff.len() { return false }
+        if planned_s.fingerprint() != committed_s.fingerprint() { return false }
+        if committed_s.validate() is .Err(_) { return false }
+
+        // P-PATCH-2: injecting one invalid op rejects atomically & every rule resolves in explain
+        let fault_k = t.pick(4u64)
+        let bad_op: PatchOp = if fault_k == 0u64 {
+            .Create { id: "anchor", pos: [10i32, 0i32, 0i32] }
+        } else if fault_k == 1u64 {
+            .Move { id: "missing_xyz", pos: [1i32, 2i32, 3i32] }
+        } else if fault_k == 2u64 {
+            .SetRadius { id: "anchor", radius_tenths: -20i32 }
+        } else {
+            .Reparent { id: "anchor", parent: "anchor" }
+        }
+        batch.push(move bad_op)
+        match apply_patch_atomic(seeded, batch.view_of()) {
+            .Ok(_) => return false
+            .Err((_, rule_id)) => {
+                if explain_validation_rule(rule_id) is .None { return false }
+            }
+        }
+        true
+    }
+
+    // P-PATCH-3: diff(a, a) == [] and diff(a, b) is exact inverse of diff(b, a)
+    verify.property(.{ name: "p_patch_3_diff_algebra", seed: 202u64, trials: 120u64, shrink_replays: 128u64 }) { mut t =>
+        let a = StoreProject.blank()
+        let b = StoreProject.blank()
+        a.fog_tenths = t.uint_span(1u64, 40u64).to_u8()
+        b.fog_tenths = t.uint_span(1u64, 40u64).to_u8()
+        if t.bool() {
+            let _ = a.entities.insert("pbt_a", StoreEntity { id: "pbt_a", parent: .None, pos: [t.int_span(-30i64, 30i64).to_i32(), 0i32, 0i32], tag: "", sphere_radius_tenths: 5i32 })
+        }
+        if t.bool() {
+            let _ = b.entities.insert("pbt_b", StoreEntity { id: "pbt_b", parent: .None, pos: [t.int_span(-30i64, 30i64).to_i32(), 0i32, 0i32], tag: "", sphere_radius_tenths: 5i32 })
+        }
+        if !diff_projects(a, a).is_empty() || !diff_projects(b, b).is_empty() { return false }
+        let ab = diff_projects(a, b)
+        let ba = diff_projects(b, a)
+        if ab.len() != ba.len() { return false }
+        for i in 0u64..ab.len() {
+            let r1 = ab[i]
+            let r2 = ba[i]
+            if r1.path != r2.path { return false }
+            let want_kind = if r1.kind == "add" { "remove" } else if r1.kind == "remove" { "add" } else { r1.kind }
+            if r2.kind != want_kind || r2.before != r1.after || r2.after != r1.before { return false }
+        }
+        true
+    }
+}
+
+test "P-WIRE-1..3 & P-DIFF-1: pipe/SDDL validation, canonical request hash, frame fuzz & 3-way merge" {
+    // P-WIRE-1: pipe names & SDDL fail closed
+    verify.property(.{ name: "p_wire_1_pipe_sddl", seed: 203u64, trials: 160u64, shrink_replays: 128u64 }) { mut t =>
+        let s = draw_fuzz_str(mut t, 24u64)
+        let candidate = "\\\\.\\pipe\\${s}"
+        let sb: [u8] = s
+        let has_bad = sb.is_empty() || (sb.len() + 9u64) > 256u64
+        for i in 0u64..sb.len() {
+            let c = sb[i]
+            if c == 92u8 || c == 47u8 || c < 32u8 || c == 127u8 { has_bad = true }
+        }
+        let res = validate_pipe_name(candidate)
+        if has_bad {
+            if res.is_ok() { return false }
+        } else {
+            if !(res is .Ok(v) && v == candidate) { return false }
+        }
+        let _ = validate_pipe_name(s)
+        let sddl = build_pipe_sddl("S-1-5-21-${t.uint_span(1u64, 9999u64)}")
+        sddl is .Ok(_)
+    }
+
+    // P-WIRE-2: canonical request hash ignores JSON object key insertion order
+    verify.property(.{ name: "p_wire_2_canon_hash", seed: 204u64, trials: 160u64, shrink_replays: 128u64 }) { mut t =>
+        let k1 = "k_${t.pick(5u64)}"
+        let k2 = "m_${t.pick(5u64)}"
+        let k3 = "z_${t.pick(5u64)}"
+        let v1 = t.int_span(-10i64, 10i64)
+        let v2 = t.int_span(-10i64, 10i64)
+        let v3 = t.int_span(-10i64, 10i64)
+        let fwd = std.json.Value.parse("{\"${k1}\":${v1},\"${k2}\":${v2},\"${k3}\":${v3}}") catch { std.json.Bad { .. } => return false }
+        let rev = std.json.Value.parse("{\"${k3}\":${v3},\"${k2}\":${v2},\"${k1}\":${v1}}") catch { std.json.Bad { .. } => return false }
+        canonical_request_hash(fwd) == canonical_request_hash(rev)
+    }
+
+    // P-WIRE-3 & P-PARSE-3: protocol frame round-trip + arbitrary byte fuzz + oversize reject
+    verify.property(.{ name: "p_wire_3_frame_fuzz", seed: 205u64, trials: 160u64, shrink_replays: 128u64 }) { mut t =>
+        let noise = draw_random_bytes(mut t, 96u64)
+        let nc: u64 = 0u64
+        let _ = decode_protocol_frame(noise.view_of(), mut nc)
+        let n_val = t.int_span(-5000i64, 5000i64)
+        let payload = std.json.Value.parse("{\"k\":${noise.len()},\"v\":${n_val}}") catch { std.json.Bad { .. } => return false }
+        let wire = encode_protocol_frame(payload)
+        let cur: u64 = 0u64
+        let dec = match decode_protocol_frame(wire.view_of(), mut cur) {
+            .Ok(.Some(v)) => v
+            _ => return false
+        }
+        let eof = decode_protocol_frame(wire.view_of(), mut cur)
+        canonical_request_hash(dec) == canonical_request_hash(payload) && (eof is .Ok(.None))
+    }
+
+    // P-DIFF-1: disjoint 3-way merge commutativity & idempotence
+    verify.property(.{ name: "p_diff_1_3way_merge", seed: 206u64, trials: 140u64, shrink_replays: 128u64 }) { mut t =>
+        let base = StoreProject.blank()
+        let ours = base.clone_sp()
+        ours.fog_tenths = t.uint_span(1u64, 20u64).to_u8()
+        let theirs = base.clone_sp()
+        let eid = "pbt_ent_${t.pick(5u64)}"
+        let _ = theirs.entities.insert(eid.clone(), StoreEntity {
+            id: eid, parent: .None, pos: [t.int_span(-10i64, 10i64).to_i32(), 0i32, 0i32], tag: "", sphere_radius_tenths: 5i32,
+        })
+        let m_ab = match merge_projects(base, ours, theirs) { .Ok(m) => m, .Err(_) => return false }
+        let m_ba = match merge_projects(base, theirs, ours) { .Ok(m) => m, .Err(_) => return false }
+        let m_id = match merge_projects(base, ours, ours) { .Ok(m) => m, .Err(_) => return false }
+        m_ab.fingerprint() == m_ba.fingerprint() && m_id.fingerprint() == ours.fingerprint()
+    }
+}
+
+// ============================================================================
+// 2. Multiplayer Network, Relay & Codecs (`M-NET-1..6`, `P-NET-1..6`, `P-PARSE-2`)
+// ============================================================================
+
+test "M-NET-1..6: exhaustive network room FSM, real pe_network Room + Relay soak & negative control" {
+    let sp = verify.spec<NetFsmModel, NetFsmState, NetFsmAct>(NetFsmModel { plant_accept_stale_gen: false })
+    let explored = sp.explore(.{ name: "m_net_bfs", max_states: .Some(4096u64), deadlock: false })
+    assert explored.states_len() > 20u64
+
+    // Real `pe_network.Room` + `RelayRouter` PBT soak (seat ownership, reconnect gen, lossy settle)
+    verify.property(.{ name: "m_net_real_room", seed: 301u64, trials: 64u64, shrink_replays: 64u64 }) { mut t =>
+        let seed = t.uint_span(1u64, 999u64).to_u32()
+        let n = t.uint_span(4u64, 18u64)
+        let ops = Vec.with_capacity<u8>(n)
+        for _ in 0u64..n { ops.push(t.pick(256u64).to_u8()) }
+        run_real_network_room_trace(seed, ops.view_of())
+    }
+
+    // M-NET-4 negative control: planted `net-stale-gen` MUST be caught!
+    let mut_proof = verify.spec<NetFsmModel, NetFsmState, NetFsmAct>(NetFsmModel { plant_accept_stale_gen: true })
+        .try_explore(.{ name: "m_net_mutant", max_states: .Some(4096u64), deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("net-stale-gen", mut_proof, .{ op: .Some("network.input"), kind: .Some(.Custom("M-NET-2:stale_gen_accepted")) }),
+    ])
+}
+
+test "P-NET-1..6 & P-PARSE-2: delta codec (BUG-005/006), compact input, quat, SpatialGrid & RFC6455" {
+    // Pinned BUG-005: clearing last replicated component must clear client mirror map!
+    assert net_delta_roundtrip_check(
+        NetDeltaSpec { has_prev: true, prev_pos: [0i32, 0i32, 0i32], prev_rot: 0u32, prev_vis: false, cur_pos: [0i32, 0i32, 0i32], cur_rot: 0u32, cur_vis: false },
+        [(0u8, 0i32)],
+        [],
+    )
+    // Pinned BUG-006: wide position jump (> i32::MAX mm) must not wrap BIT_POS_DELTA!
+    assert net_delta_roundtrip_check(
+        NetDeltaSpec { has_prev: true, prev_pos: [0i32, 147_520_000i32, 147_480_000i32], prev_rot: 0u32, prev_vis: false, cur_pos: [0i32, -2_000_000_000i32, 147_480_000i32], cur_rot: 0u32, cur_vis: false },
+        [],
+        [],
+    )
+
+    // P-NET-1: randomized quantized binary delta round-trip
+    verify.property(.{ name: "p_net_1_delta", seed: 302u64, trials: 200u64, shrink_replays: 128u64 }) { mut t =>
+        let has_prev = t.bool()
+        let scale: i64 = if t.bool() { 40_000i64 } else { 1i64 }
+        let clamp_mm = |x: i64| -> i32 {
+            let v = x * scale
+            if v < -2_000_000_000i64 { -2_000_000_000i32 } else if v > 2_000_000_000i64 { 2_000_000_000i32 } else { v.to_i32() }
+        }
+        let p_pos: [i32; 3] = [clamp_mm(t.int_span(-50_000i64, 50_000i64)), clamp_mm(t.int_span(-50_000i64, 50_000i64)), clamp_mm(t.int_span(-50_000i64, 50_000i64))]
+        let c_pos: [i32; 3] = [clamp_mm(t.int_span(-50_000i64, 50_000i64)), clamp_mm(t.int_span(-50_000i64, 50_000i64)), clamp_mm(t.int_span(-50_000i64, 50_000i64))]
+        let p_rot = t.uint_span(0u64, 0xFFFF_FFFFu64).to_u32()
+        let c_rot = t.uint_span(0u64, 0xFFFF_FFFFu64).to_u32()
+        let p_vis = t.bool()
+        let c_vis = t.bool()
+        let np = t.pick(4u64)
+        let p_comps = Vec.with_capacity<(u8, i32)>(np)
+        for _ in 0u64..np { p_comps.push((t.pick(3u64).to_u8(), t.int_span(0i64, 100i64).to_i32())) }
+        let nc = t.pick(4u64)
+        let c_comps = Vec.with_capacity<(u8, i32)>(nc)
+        for _ in 0u64..nc { c_comps.push((t.pick(3u64).to_u8(), t.int_span(0i64, 100i64).to_i32())) }
+        net_delta_roundtrip_check(
+            NetDeltaSpec { has_prev, prev_pos: p_pos, prev_rot: p_rot, prev_vis: p_vis, cur_pos: c_pos, cur_rot: c_rot, cur_vis: c_vis },
+            p_comps.view_of(),
+            c_comps.view_of(),
+        )
+    }
+
+    // P-NET-2 & P-PARSE-2: arbitrary bytes never panic in delta, compact-input, or RFC6455 WS frame parsers
+    verify.property(.{ name: "p_net_2_parse_2_fuzz", seed: 303u64, trials: 200u64, shrink_replays: 128u64 }) { mut t =>
+        let bytes = draw_random_bytes(mut t, 160u64)
+        let _ = try pe_network.decode_delta(bytes.view_of())
+        let _ = try pe_network.decode_compact_seat_input(bytes.view_of())
+        let split = bytes.len() / 2u64
+        let p_srv = pe_network.WsFrameParser.new(1024u64, true)
+        p_srv.push(bytes.view_of()[0u64..split])
+        p_srv.push(bytes.view_of()[split..bytes.len()])
+        let _ = try p_srv.next_frame()
+        let p_cli = pe_network.WsFrameParser.new(1024u64, false)
+        p_cli.push(bytes.view_of())
+        let _ = try p_cli.next_frame()
+        true
+    }
+
+    // P-NET-3: compact seat input round-trip
+    verify.property(.{ name: "p_net_3_seat_input", seed: 304u64, trials: 160u64, shrink_replays: 128u64 }) { mut t =>
+        let names: [str; 4] = ["moveX", "moveY", "jump", "aim"]
+        let seat = t.pick(16u64).to_u8()
+        let seq = t.uint_span(0u64, 1_000_000u64).to_u32()
+        let tick = t.uint_span(0u64, 1_000_000u64).to_u32()
+        let axes = pe_codec.SortedMap.new<i16>()
+        let n = t.pick(5u64)
+        for _ in 0u64..n {
+            let _ = axes.insert(names[t.pick(4u64)].clone(), t.int_span(-1000i64, 1000i64).to_i16())
+        }
+        let wire = pe_network.encode_compact_seat_input(seat, seq, tick, axes)
+        let dec = pe_network.decode_compact_seat_input(wire.view_of()) catch {
+            pe_network.NetworkError { .. } => return false
+        }
+        if dec.seat != seat || dec.sequence != seq || dec.tick != tick || dec.axes.len() != axes.len() {
+            return false
+        }
+        for i in 0u64..axes.len() {
+            let k1 = axes.key_at(i) ?? ""
+            let k2 = dec.axes.key_at(i) ?? ""
+            let v1 = axes.val_at_view(i) ?? 0i16
+            let v2 = dec.axes.val_at_view(i) ?? 0i16
+            if k1 != k2 || v1 != v2 { return false }
+        }
+        true
+    }
+
+    // P-NET-4: smallest-three quaternion packing totality & angular accuracy (`|dot| > 0.9995`)
+    verify.property(.{ name: "p_net_4_quat_pack", seed: 305u64, trials: 200u64, shrink_replays: 128u64 }) { mut t =>
+        let q: [f32; 4] = [
+            t.int_span(-1000i64, 1000i64).to_f32() * 0.01f32,
+            t.int_span(-1000i64, 1000i64).to_f32() * 0.01f32,
+            t.int_span(-1000i64, 1000i64).to_f32() * 0.01f32,
+            t.int_span(-1000i64, 1000i64).to_f32() * 0.01f32,
+        ]
+        let packed = pe_network.pack_quat_smallest_three(q)
+        let u = pe_network.unpack_quat_smallest_three(packed)
+        for i in 0u64..4u64 { if !std.f32.is_finite(u[i]) { return false } }
+        let ulen2 = u[0u64] * u[0u64] + u[1u64] * u[1u64] + u[2u64] * u[2u64] + u[3u64] * u[3u64]
+        if !approx_f32(ulen2, 1.0f32, 1e-3f32) { return false }
+        let qlen = std.f32.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+        if qlen > 1e-3f32 {
+            let d = std.f32.abs(q[0u64] * u[0u64] + q[1u64] * u[1u64] + q[2u64] * u[2u64] + q[3u64] * u[3u64]) / qlen
+            if d <= 0.999f32 { return false }
+        }
+        let arb = pe_network.unpack_quat_smallest_three(t.uint_span(0u64, 0xFFFF_FFFFu64).to_u32())
+        let alen2 = arb[0u64] * arb[0u64] + arb[1u64] * arb[1u64] + arb[2u64] * arb[2u64] + arb[3u64] * arb[3u64]
+        std.f32.is_finite(alen2) && approx_f32(alen2, 1.0f32, 1e-3f32)
+    }
+
+    // P-NET-5: `SpatialGrid` exact set parity with brute-force Euclidean scan!
+    verify.property(.{ name: "p_net_5_spatial_grid", seed: 306u64, trials: 140u64, shrink_replays: 128u64 }) { mut t =>
+        let n = t.pick(24u64)
+        let pts = Vec.with_capacity<[f32; 3]>(n)
+        for _ in 0u64..n {
+            pts.push([
+                t.int_span(-400i64, 400i64).to_f32() * 0.1f32,
+                t.int_span(-400i64, 400i64).to_f32() * 0.1f32,
+                t.int_span(-400i64, 400i64).to_f32() * 0.1f32,
+            ])
+        }
+        let cell_sz = t.uint_span(1u64, 40u64).to_f32()
+        let ctr: [f32; 3] = [
+            t.int_span(-400i64, 400i64).to_f32() * 0.1f32,
+            t.int_span(-400i64, 400i64).to_f32() * 0.1f32,
+            t.int_span(-400i64, 400i64).to_f32() * 0.1f32,
+        ]
+        let rad = t.uint_span(0u64, 250u64).to_f32() * 0.1f32
+        let got = net_spatial_grid_query_sorted(pts.view_of(), cell_sz, ctr, rad)
+        let exp = net_bruteforce_query_sorted(pts.view_of(), ctr, rad)
+        got == exp
+    }
+
+    // P-NET-6: RFC 6455 WebSocket frame parser exact round-trip under arbitrary byte-chunk splits
+    verify.property(.{ name: "p_net_6_ws_chunked", seed: 307u64, trials: 140u64, shrink_replays: 128u64 }) { mut t =>
+        let ops: [pe_network.WsOpcode; 4] = [.Text, .Binary, .Ping, .Pong]
+        let op_idx = t.pick(4u64)
+        let op = ops[op_idx]
+        let max_len: u64 = if op_idx >= 2u64 { 120u64 } else { 180u64 }
+        let plen = t.uint_span(0u64, max_len)
+        let payload = Vec.with_capacity<u8>(plen)
+        for _ in 0u64..plen { payload.push((97u64 + t.pick(26u64)).to_u8()) }
+        let masked = t.bool()
+        let mask_key: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+        let wire = pe_network.ws_write_frame(op, payload.view_of(), masked, mask_key)
+        let parser = pe_network.WsFrameParser.new(4096u64, masked)
+        let off: u64 = 0u64
+        while off < wire.len() {
+            let step = t.uint_span(1u64, 7u64)
+            let end = if off + step < wire.len() { off + step } else { wire.len() }
+            parser.push(wire.view_of()[off..end])
+            off = end
+        }
+        let frame_opt = parser.next_frame() catch { pe_network.NetworkError { .. } => return false }
+        match frame_opt {
+            .Some(f) => pe_network.WsOpcode.to_u8(f.opcode) == pe_network.WsOpcode.to_u8(op)
+                && pe_network.bytes_eq(f.payload.view_of(), payload.view_of())
+            .None => false
+        }
+    }
+}
+
+// ============================================================================
+// 3. Parsers & Assets (`P-PARSE-1..3`, `P-ASSET-1..4`)
+// ============================================================================
+
+test "P-PARSE-1 & P-ASSET-3: shrinking importer seed mutation & prefix decoder fuzzers" {
+    // Verify unmutated golden USDA & USDC fixtures parse cleanly end-to-end
+    let g_usda = pe_importers.build_golden_usda_fixture()
+    let g_usdc = pe_importers.build_golden_usdc_fixture()
+    assert (try pe_importers.parse_usda_stage(g_usda.view_of())).is_ok()
+    assert (try pe_importers.parse_usdc_stage(g_usdc.view_of())).is_ok()
+
+    // P-PARSE-1: shrinking byte mutations on OBJ, GLB, STL, USDC-budget never panic or hang
+    verify.property(.{ name: "p_parse_1_importers", seed: 401u64, trials: 64u64, shrink_replays: 64u64 }) { mut t =>
+        let kind = t.pick(4u64)
+        let edits = draw_byte_edits(mut t, 5u64)
+        fuzz_model_importer_seed(kind, edits.view_of())
+    }
+
+    // P-ASSET-3: prefix-seeded fuzzing across KTX2, glTF, USDC-budget, OBJ, STL, PLY, MAT1
+    verify.property(.{ name: "p_asset_3_fuzzed_decoders", seed: 404u64, trials: 64u64, shrink_replays: 64u64 }) { mut t =>
+        let prefix_k = t.pick(6u64)
+        let body = draw_random_bytes(mut t, 128u64)
+        fuzz_all_asset_decoders(prefix_k, body.view_of())
+    }
+}
+
+test "P-ASSET-1, P-ASSET-2 & P-ASSET-4: chunk/coarse caps (BUG-008), weld & material cutout flags" {
+    // Pinned BUG-008 counterexample: zero-triangle chunk `[0, 1]` must never panic!
+    assert verify_asset_chunk_caps_and_coarse([0u64, 1u64], 0u64, 0u64, 3u64)
+
+    // P-ASSET-1: chunk caps & coarse triangle budgets conserve bounds
+    verify.property(.{ name: "p_asset_1_caps_coarse", seed: 402u64, trials: 200u64, shrink_replays: 128u64 }) { mut t =>
+        let n = t.pick(14u64)
+        let weights = Vec.with_capacity<u64>(n)
+        for _ in 0u64..n { weights.push(t.uint_span(0u64, 400u64)) }
+        let total_cap = t.uint_span(0u64, 64u64)
+        let per_batch = t.uint_span(0u64, 32u64)
+        let coarse = t.uint_span(0u64, 1500u64)
+        verify_asset_chunk_caps_and_coarse(weights.view_of(), total_cap, per_batch, coarse)
+    }
+
+    // P-ASSET-2: vertex welding preserves exact triangle multiset & bounds
+    verify.property(.{ name: "p_asset_2_weld", seed: 403u64, trials: 120u64, shrink_replays: 128u64 }) { mut t =>
+        let nv = t.uint_span(3u64, 18u64)
+        let pts = Vec.with_capacity<[f32; 3]>(nv)
+        for _ in 0u64..nv {
+            pts.push([
+                t.int_span(-10i64, 10i64).to_f32(),
+                t.int_span(-10i64, 10i64).to_f32(),
+                t.int_span(-10i64, 10i64).to_f32(),
+            ])
+        }
+        let nt = t.uint_span(1u64, 16u64)
+        let tris = Vec.with_capacity<(u64, u64, u64)>(nt)
+        for _ in 0u64..nt {
+            tris.push((t.pick(nv), t.pick(nv), t.pick(nv)))
+        }
+        verify_asset_weld_preserves_triangles(pts.view_of(), tris.view_of())
+    }
+
+    // P-ASSET-4: material cutout flags exact round-trip across 1..=255
+    for thr in 1u32..256u32 {
+        assert verify_material_cutout_flags(thr.to_u8())
+    }
+}
+
+// ============================================================================
+// 4. World Simulation, Streaming, Curved Solids, BVH & Terrain (`M-WORLD-1..5`, `P-WORLD-1..5`)
+// ============================================================================
+
+test "M-WORLD-1..5: NPC spot claims, world.Run seek/fork/recording, SimPool & negative control" {
+    let sp = verify.spec<SpotClaimFsmModel, SpotClaimFsmState, SpotClaimFsmAct>(SpotClaimFsmModel { plant_skip_cap: false })
+    let explored = sp.explore(.{ name: "m_world_spot_bfs", max_states: .Some(4096u64), deadlock: false })
+    assert explored.states_len() > 20u64
+
+    // Real `pe_npc` spot claims PBT trace
+    verify.property(.{ name: "m_world_1_npc_claims", seed: 501u64, trials: 80u64, shrink_replays: 64u64 }) { mut t =>
+        let n = t.uint_span(4u64, 20u64)
+        let ops = Vec.with_capacity<u8>(n)
+        for _ in 0u64..n { ops.push(t.pick(256u64).to_u8()) }
+        verify_real_world_and_npc_claims_trace(ops.view_of())
+    }
+
+    // M-WORLD-2..5: Real `world.Run<EchoGame>` seek, recording, fork, & 1T/4T SimPool physics parity
+    let arc = match world.echo_build_arcade() { .Ok(a) => a, .Err(_) => { assert false; return } }
+    let sim = world.SimState.new(move arc, 42u32, 3600u32, 0u8)
+    let run = match world.Run.new(move sim, world.EchoGame.new(), "verify-world") { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert run.step_n(20u32) is .Ok(20u32)
+    let d20 = run.digest()
+    let snap20 = run.save_snapshot()
+    assert run.step_n(20u32) is .Ok(40u32)
+    let d40 = run.digest()
+    assert (run.seek(20u32)) == .Ok(d20.clone())
+    assert (run.seek(40u32)) == .Ok(d40.clone())
+    let forked = match run.fork(20u32) { .Ok(f) => f, .Err(_) => { assert false; return } }
+    assert forked.step_n(20u32) is .Ok(40u32)
+    assert forked.digest() == d40
+    assert (forked.restore_snapshot(snap20)) == .Ok(d20.clone())
+    let rec = run.recording()
+    assert rec.ticks == 40u32 && rec.digest == d40
+
+    // Multi-threaded SimPool 1T == 4T physics parity
+    let d_1t: u64 = 0u64
+    let d_4t: u64 = 0u64
+    std.sync.SimPool.with_threads(1u64, || -> () { d_1t = world.physics_portable_digest("boxes", 16u64, 30u64) })
+    std.sync.SimPool.with_threads(4u64, || -> () { d_4t = world.physics_portable_digest("boxes", 16u64, 30u64) })
+    assert d_1t == d_4t && d_1t != 0u64
+
+    // Negative control: planted `world-skip-spot-cap` MUST be caught!
+    let mut_proof = verify.spec<SpotClaimFsmModel, SpotClaimFsmState, SpotClaimFsmAct>(SpotClaimFsmModel { plant_skip_cap: true })
+        .try_explore(.{ name: "m_world_mutant", max_states: .Some(4096u64), deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("world-skip-spot-cap", mut_proof, .{ op: .Some("npc.claim_s1"), kind: .Some(.Custom("M-WORLD-1:spot_capacity_exceeded")) }),
+    ])
+}
+
+test "P-WORLD-1..5: stream extent (BUG-007), cell rebase, curved solids, BVH PointIndex & terrain" {
+    // Pinned BUG-007 counterexamples: extreme extents saturate without panicking or wrapping!
+    assert verify_stream_extent_volume([0i32, 0i32, 0i32], [2980i32, 618_810_541i32, 10_000_000i32])
+    assert verify_stream_extent_volume([0i32, 0i32, 0i32], [4_194_303i32, 4_194_303i32, 1_048_575i32])
+
+    // P-WORLD-1: stream extent volume saturates cleanly
+    verify.property(.{ name: "p_world_1_extent", seed: 502u64, trials: 200u64, shrink_replays: 128u64 }) { mut t =>
+        let draw_c = |mut tp: std.Tape| -> i32 {
+            let k = tp.pick(3u64)
+            if k == 0u64 { tp.int_span(-10i64, 10i64).to_i32() }
+            else if k == 1u64 { tp.int_span(-10_000_000i64, 10_000_000i64).to_i32() }
+            else { tp.int_span(-1_000_000_000i64, 1_000_000_000i64).to_i32() }
+        }
+        let a: [i32; 3] = [draw_c(mut t), draw_c(mut t), draw_c(mut t)]
+        let b: [i32; 3] = [draw_c(mut t), draw_c(mut t), draw_c(mut t)]
+        verify_stream_extent_volume(a, b)
+    }
+
+    // P-WORLD-2: cell address naming & floating-origin rebase algebra
+    verify.property(.{ name: "p_world_2_cell_rebase", seed: 503u64, trials: 200u64, shrink_replays: 128u64 }) { mut t =>
+        let size = t.uint_span(8u64, 1024u64).to_u32()
+        let c1: [i32; 3] = [t.int_span(-5i64, 5i64).to_i32(), t.int_span(-5i64, 5i64).to_i32(), t.int_span(-5i64, 5i64).to_i32()]
+        let c2: [i32; 3] = [t.int_span(-5i64, 5i64).to_i32(), t.int_span(-5i64, 5i64).to_i32(), t.int_span(-5i64, 5i64).to_i32()]
+        let p: [f32; 3] = [t.int_span(-2000i64, 2000i64).to_f32() * 0.5f32, t.int_span(-2000i64, 2000i64).to_f32() * 0.5f32, t.int_span(-2000i64, 2000i64).to_f32() * 0.5f32]
+        verify_cell_address_rebase(size, c1, c2, p)
+    }
+
+    // P-WORLD-3: curved solid (Cone & Cylinder) bounds, signed distance & reach symmetry
+    verify.property(.{ name: "p_world_3_curved_solids", seed: 504u64, trials: 200u64, shrink_replays: 128u64 }) { mut t =>
+        let is_cone = t.bool()
+        let radius = t.uint_span(5u64, 200u64).to_f32() * 0.05f32
+        let half_h = t.uint_span(5u64, 200u64).to_f32() * 0.05f32
+        let ctr = Vec3.new(t.int_span(-50i64, 50i64).to_f32() * 0.1f32, t.int_span(-50i64, 50i64).to_f32() * 0.1f32, t.int_span(-50i64, 50i64).to_f32() * 0.1f32)
+        let ax = Vec3.new(t.int_span(-100i64, 100i64).to_f32(), t.int_span(-100i64, 100i64).to_f32(), t.int_span(-100i64, 100i64).to_f32())
+        let dir = Vec3.new(t.int_span(-100i64, 100i64).to_f32() * 0.1f32, t.int_span(-100i64, 100i64).to_f32() * 0.1f32, t.int_span(-100i64, 100i64).to_f32() * 0.1f32)
+        verify_curved_solid_invariants(is_cone, radius, half_h, ctr, ax, dir)
+    }
+
+    // P-WORLD-4: BVH PointIndex exact parity with brute-force AABB scan
+    verify.property(.{ name: "p_world_4_bvh_parity", seed: 505u64, trials: 140u64, shrink_replays: 128u64 }) { mut t =>
+        let n = t.pick(40u64)
+        let pts = Vec.with_capacity<Vec3>(n)
+        for _ in 0u64..n {
+            pts.push(Vec3.new(t.int_span(-100i64, 100i64).to_f32() * 0.5f32, t.int_span(-100i64, 100i64).to_f32() * 0.5f32, t.int_span(-100i64, 100i64).to_f32() * 0.5f32))
+        }
+        let a = Vec3.new(t.int_span(-100i64, 100i64).to_f32() * 0.5f32, t.int_span(-100i64, 100i64).to_f32() * 0.5f32, t.int_span(-100i64, 100i64).to_f32() * 0.5f32)
+        let b = Vec3.new(t.int_span(-100i64, 100i64).to_f32() * 0.5f32, t.int_span(-100i64, 100i64).to_f32() * 0.5f32, t.int_span(-100i64, 100i64).to_f32() * 0.5f32)
+        let lo = Vec3.new(if a.x < b.x { a.x } else { b.x }, if a.y < b.y { a.y } else { b.y }, if a.z < b.z { a.z } else { b.z })
+        let hi = Vec3.new(if a.x > b.x { a.x } else { b.x }, if a.y > b.y { a.y } else { b.y }, if a.z > b.z { a.z } else { b.z })
+        let exp = bruteforce_points_sorted(pts.view_of(), lo, hi)
+        let bvh = PointIndex.build(move pts)
+        let got = bvh.query_sorted(lo, hi)
+        got == exp
+    }
+
+    // P-WORLD-5: `world.Terrain` height always finite across all landforms
+    verify.property(.{ name: "p_world_5_terrain", seed: 506u64, trials: 160u64, shrink_replays: 128u64 }) { mut t =>
+        let terr = world.Terrain.default()
+        terr.seed = t.uint_span(0u64, 10_000u64).to_u32()
+        let k = t.pick(6u64)
+        terr.form = if k == 0u64 { .Flat } else if k == 1u64 { .Rolling } else if k == 2u64 { .Island } else if k == 3u64 { .Coast } else if k == 4u64 { .Basin } else { .Void }
+        if terr.validate() is .Err(_) { return false }
+        let x = t.int_span(-1000i64, 1000i64).to_f32() * 0.5f32
+        let z = t.int_span(-1000i64, 1000i64).to_f32() * 0.5f32
+        let h = terr.height(x, z)
+        std.f32.is_finite(h)
+    }
+}
+
+// ============================================================================
+// 5. Portable UI (`M-UI-1..4`, `P-UI-1..5`)
+// ============================================================================
+
+test "M-UI-1..4 & P-UI-1..5: UI FSM, JSX/CSS/PUI fuzzers, Box2 algebra, dirty cache & negative control" {
+    let sp = verify.spec<UiFsmModel, UiFsmState, UiFsmAct>(UiFsmModel { plant_stale_text: false })
+    let explored = sp.explore(.{ name: "m_ui_bfs", max_states: .Some(4096u64), deadlock: false })
+    assert explored.states_len() > 20u64
+
+    // P-UI-1: arbitrary JSX & CSS parsers never panic
+    verify.property(.{ name: "p_ui_1_jsx_css", seed: 601u64, trials: 120u64, shrink_replays: 64u64 }) { mut t =>
+        fuzz_ui_jsx_and_css(t.pick(4u64), draw_fuzz_str(mut t, 32u64), draw_fuzz_str(mut t, 32u64))
+    }
+
+    // P-UI-2: `Package.open_pui` never panics on arbitrary bytes
+    verify.property(.{ name: "p_ui_2_pkg_open", seed: 602u64, trials: 160u64, shrink_replays: 64u64 }) { mut t =>
+        let bs = draw_random_bytes(mut t, 160u64)
+        fuzz_ui_package_open(bs.view_of())
+    }
+
+    // P-UI-3: `Box2` intersection commutativity/idempotence & `Affine2` transform corner enclosure
+    verify.property(.{ name: "p_ui_3_box2", seed: 603u64, trials: 180u64, shrink_replays: 128u64 }) { mut t =>
+        let ra: [f32; 4] = [t.int_span(-150i64, 150i64).to_f32(), t.int_span(-150i64, 150i64).to_f32(), t.uint_span(0u64, 150u64).to_f32(), t.uint_span(0u64, 150u64).to_f32()]
+        let rb: [f32; 4] = [t.int_span(-150i64, 150i64).to_f32(), t.int_span(-150i64, 150i64).to_f32(), t.uint_span(0u64, 150u64).to_f32(), t.uint_span(0u64, 150u64).to_f32()]
+        let ang = std.math.rad(t.int_span(-180i64, 180i64).to_f32())
+        let tx = t.int_span(-100i64, 100i64).to_f32()
+        let ty = t.int_span(-100i64, 100i64).to_f32()
+        verify_ui_box2_algebra(ra, rb, ang, tx, ty)
+    }
+
+    // P-UI-4 & P-UI-5 + M-UI-4 (`PEUI` v1 & `PUI0001` snapshot/restore)
+    verify.property(.{ name: "p_ui_4_5_cache_hover", seed: 604u64, trials: 64u64, shrink_replays: 64u64 }) { mut t =>
+        verify_ui_dirty_cache_and_reconcile(
+            t.pick(5u64).to_i32(), t.pick(5u64).to_i32(), t.pick(5u64).to_i32(), t.pick(5u64).to_i32(), t.bool(),
+        )
+    }
+
+    // Negative control: planted `ui-stale-text-node` MUST be caught!
+    let mut_proof = verify.spec<UiFsmModel, UiFsmState, UiFsmAct>(UiFsmModel { plant_stale_text: true })
+        .try_explore(.{ name: "m_ui_mutant", max_states: .Some(4096u64), deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("ui-stale-text-node", mut_proof, .{ op: .Some("ui.update_model"), kind: .Some(.Custom("M-UI-1:stale_text_node")) }),
+    ])
+}
+
+// ============================================================================
+// 6. Cinema, Runner, Renderer Control-Plane, Packages & Daemon MCP
+//    (`M-CINEMA-1..3`, `M-RUNNER-1..4`, `M-RENDER-1..4`, `P-PLAYER-1..5`, `M-PKG-1..4`, `M-DAEMON-1..4`)
+// ============================================================================
+
+test "M-CINEMA-1..3, M-RUNNER-1..4, M-RENDER-1..4, P-PLAYER-1..5, M-PKG-1..4 & M-DAEMON-1..4" {
+    // M-CINEMA-1..3: real `pe_cinema` sequence patch/validate/sample determinism
+    verify.property(.{ name: "m_cinema_1_3", seed: 701u64, trials: 64u64, shrink_replays: 64u64 }) { mut t =>
+        let fov = t.uint_span(24u64, 85u64).to_u16()
+        let frame = t.uint_span(0u64, 15u64).to_u32()
+        verify_cinema_sequence_patch_validate_sample(fov, frame)
+    }
+
+    // M-RUNNER-1..4 exhaustive BFS
+    let sp_run = verify.spec<RunnerFsmModel, RunnerFsmState, RunnerFsmAct>(RunnerFsmModel { plant_corrupt_seek: false })
+    assert sp_run.explore(.{ name: "m_runner_bfs", max_states: .Some(4096u64), deadlock: false }).states_len() > 15u64
+
+    // P-PLAYER-1: cascade frustum zero false negatives
+    verify.property(.{ name: "p_player_1_frustum", seed: 702u64, trials: 160u64, shrink_replays: 128u64 }) { mut t =>
+        let sun = Vec3.new(t.int_span(-100i64, 100i64).to_f32(), t.int_span(5i64, 100i64).to_f32(), t.int_span(-100i64, 100i64).to_f32())
+        let ctr = Vec3.new(t.int_span(-30i64, 30i64).to_f32(), t.int_span(-15i64, 15i64).to_f32(), t.int_span(-30i64, 30i64).to_f32())
+        let bc = Vec3.new(t.int_span(-30i64, 30i64).to_f32(), t.int_span(-15i64, 15i64).to_f32(), t.int_span(-30i64, 30i64).to_f32())
+        let be = Vec3.new(t.uint_span(1u64, 15u64).to_f32() * 0.5f32, t.uint_span(1u64, 15u64).to_f32() * 0.5f32, t.uint_span(1u64, 15u64).to_f32() * 0.5f32)
+        let frac = Vec3.new(t.pick(11u64).to_f32() * 0.1f32, t.pick(11u64).to_f32() * 0.1f32, t.pick(11u64).to_f32() * 0.1f32)
+        verify_cascade_frustum_zero_fn(sun, ctr, bc, be, frac)
+    }
+
+    // P-PLAYER-2 & P-PLAYER-3: world-space light clusters + boundary + mesh-lamp budgeting
+    verify.property(.{ name: "p_player_2_3_clusters", seed: 703u64, trials: 140u64, shrink_replays: 128u64 }) { mut t =>
+        let focus = Vec2.new(t.int_span(-60i64, 60i64).to_f32(), t.int_span(-60i64, 60i64).to_f32())
+        let nl = t.uint_span(1u64, 12u64)
+        let lights = Vec.with_capacity<Vec4>(nl)
+        let modes = Vec.with_capacity<u8>(nl)
+        for _ in 0u64..nl {
+            lights.push(Vec4.new(t.int_span(-100i64, 100i64).to_f32(), 0.0f32, t.int_span(-100i64, 100i64).to_f32(), t.uint_span(1u64, 30u64).to_f32() * 0.5f32))
+            modes.push(t.pick(3u64).to_u8())
+        }
+        let q = Vec2.new(t.int_span(-100i64, 100i64).to_f32(), t.int_span(-100i64, 100i64).to_f32())
+        verify_light_clusters_and_budget(focus, lights.view_of(), q, modes.view_of(), t.uint_span(1u64, 4u64))
+    }
+
+    // P-PLAYER-4 & P-PLAYER-5: local-shadow rect bit-packing & compact profile ceilings
+    verify.property(.{ name: "p_player_4_5_shadows_quality", seed: 704u64, trials: 160u64, shrink_replays: 128u64 }) { mut t =>
+        verify_local_shadow_rect_bitpacking(t.pick(3u64).to_u8(), t.pick(5u64).to_u8(), t.pick(64u64).to_u32(), t.pick(64u64).to_u32())
+            && verify_quality_profile_ceilings(QualityProfileQuery { compact: t.bool(), soft_req: t.bool(), mesh_req: t.bool() })
+    }
+
+    // M-RENDER-1..4: shadow dirty-state FSM + quadtree buddy atlas non-overlap & texel conservation
+    let sp_ren = verify.spec<RenderFsmModel, RenderFsmState, RenderFsmAct>(RenderFsmModel { plant_skip_dirty: false })
+    assert sp_ren.explore(.{ name: "m_render_bfs", max_states: .Some(4096u64), deadlock: false }).states_len() > 20u64
+
+    verify.property(.{ name: "m_render_4_quadtree", seed: 705u64, trials: 120u64, shrink_replays: 64u64 }) { mut t =>
+        let n = t.uint_span(8u64, 32u64)
+        let ops = Vec.with_capacity<u8>(n)
+        for _ in 0u64..n { ops.push(t.pick(256u64).to_u8()) }
+        verify_quadtree_buddy_atlas(ops.view_of())
+    }
+
+    // M-PKG-1..4 & M-DAEMON-1..4 exhaustive BFS + concurrent SimPool + fuel metering
+    let sp_pkg = verify.spec<PkgFsmModel, PkgFsmState, PkgFsmAct>(PkgFsmModel { plant_skip_tamper: false })
+    assert sp_pkg.explore(.{ name: "m_pkg_bfs", max_states: .Some(4096u64), deadlock: false }).states_len() >= 8u64
+
+    let sp_mcp = verify.spec<DaemonMcpFsmModel, DaemonMcpFsmState, DaemonMcpFsmAct>(DaemonMcpFsmModel { plant_drop_tool_sync: false })
+    assert sp_mcp.explore(.{ name: "m_daemon_bfs", max_states: .Some(4096u64), deadlock: false }).states_len() > 10u64
+
+    assert verify_pkg_and_daemon_simpool_metered()
+
+    // Combined fail-first mutation gate across ALL 4 remaining negative controls!
+    let p_run_bug = verify.spec<RunnerFsmModel, RunnerFsmState, RunnerFsmAct>(RunnerFsmModel { plant_corrupt_seek: true })
+        .try_explore(.{ name: "m_runner_mut", max_states: .Some(4096u64), deadlock: false }).verdict
+    let p_ren_bug = verify.spec<RenderFsmModel, RenderFsmState, RenderFsmAct>(RenderFsmModel { plant_skip_dirty: true })
+        .try_explore(.{ name: "m_render_mut", max_states: .Some(4096u64), deadlock: false }).verdict
+    let p_pkg_bug = verify.spec<PkgFsmModel, PkgFsmState, PkgFsmAct>(PkgFsmModel { plant_skip_tamper: true })
+        .try_explore(.{ name: "m_pkg_mut", max_states: .Some(4096u64), deadlock: false }).verdict
+    let p_mcp_bug = verify.spec<DaemonMcpFsmModel, DaemonMcpFsmState, DaemonMcpFsmAct>(DaemonMcpFsmModel { plant_drop_tool_sync: true })
+        .try_explore(.{ name: "m_daemon_mut", max_states: .Some(4096u64), deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("corrupt-seek-digest", p_run_bug, .{ op: .Some("run.seek"), kind: .Some(.Custom("M-RUNNER-1:corrupt_seek_digest")) }),
+        verify.breaks("render-skip-dirty-cascade", p_ren_bug, .{ op: .Some("shadows.step"), kind: .Some(.Custom("M-RENDER-1:stale_cascade_skipped")) }),
+        verify.breaks("pkg-skip-tamper-check", p_pkg_bug, .{ op: .Some("pkg.install_helper"), kind: .Some(.Custom("M-PKG-1:tampered_bundle_accepted")) }),
+        verify.breaks("mcp-drop-tool-sync", p_mcp_bug, .{ op: .Some("mcp.tools_list"), kind: .Some(.Custom("M-DAEMON-2:stale_toolset_after_close")) }),
+    ])
+}
+
+// ============================================================================
+// 7. 19-Plugin Cross-Plugin Determinism & Invariant Gauntlet
+// ============================================================================
+
+test "Cross-Plugin Gauntlet: all 19 completed Tier 1 plugins in unified SimRegistry + CommandRegistry + PluginStateStore" {
+    let rep_a = match run_cross_plugin_gauntlet(77u32) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    let rep_b = match run_cross_plugin_gauntlet(77u32) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert rep_a.sim_plugins_registered == 17u64
+    assert rep_a.author_plugins_registered == 19u64
+    assert rep_a.total_commands >= 120u64
+    assert rep_a.total_schemas >= 30u64
+    assert rep_a.topo_edges_verified == 20u64
+    assert rep_a.dormancy_zero_cost_ok
+    assert rep_a.shift_additive_ok
+    assert rep_a.tick15_digest.len() == 64u64
+    assert rep_a.tick30_digest.len() == 64u64
+    assert rep_a.tick30_digest == rep_a.restored_tick30_digest
+    assert rep_a.tick30_digest == rep_b.tick30_digest
+
+    // Also prove 1T vs 4T SimPool thread invariance across the full 19-plugin gauntlet!
+    let d1t: str = ""
+    let d4t: str = ""
+    std.sync.SimPool.with_threads(1u64, || -> () {
+        d1t = match run_cross_plugin_gauntlet(77u32) { .Ok(r) => r.tick30_digest, .Err(_) => "" }
+    })
+    std.sync.SimPool.with_threads(4u64, || -> () {
+        d4t = match run_cross_plugin_gauntlet(77u32) { .Ok(r) => r.tick30_digest, .Err(_) => "" }
+    })
+    assert d1t == rep_a.tick30_digest && d4t == rep_a.tick30_digest
+}

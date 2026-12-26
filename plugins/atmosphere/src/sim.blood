@@ -1,0 +1,830 @@
+/// Unified simulation runtime (`AtmosphereState` + `AtmosphereSimPlugin: pe_plugin.SimPlugin`
+/// + `pe_plugin.AtmosphereField` + `pe_plugin.LightFeed` + `pe_plugin.PluginState`).
+///
+/// 1:1 deterministic port of `plugins/atmosphere/src/sim.rs` (`f51dca77f`).
+/// Uses Venom `@deterministic`, `@world_coord` floating-origin rebase, canonical `b"PEAT"` v2
+/// binary snapshots (byte-for-byte identical to Rust `AtmosphereState::snapshot()`),
+/// and zero-cost dormancy when disabled.
+namespace pe_atmosphere
+
+pub const SNAPSHOT_MAGIC: [u8; 4] = [80u8, 69u8, 65u8, 84u8] // "PEAT"
+pub const SNAPSHOT_VERSION: u32 = 2u32
+
+/// Complete deterministic runtime state for `pe-atmosphere`.
+pub struct AtmosphereState {
+    // --- Authoritative state (serialized in canonical binary snapshot `b"PEAT"` v2) ---
+    pub p: Vec<[f32; 4]>
+    pub group_cap: [u64; 4]
+    pub transitions: Vec<Tween>
+    pub links0: Vec<Link>
+    pub links1: Vec<Link>
+    pub links2: Vec<Link>
+    pub n: [u32; 4]
+    pub axis: [f32; 3]
+    pub requested: [u32; 3]
+    pub resolution: [u32; 3]
+    pub mask: u32
+    pub initialized: bool
+    pub active: bool
+    pub tick: u32
+    pub revision: u32
+    pub steps: u32
+    pub dirty: bool
+    pub updates: u32
+    pub published: u32
+    pub work: u32
+    pub calls: u32
+    pub clipped: u32
+    pub rebuilds: u32
+    pub travel_len: u32
+    pub travel: Vec<[f32; 4]>
+    pub light_count: u32
+    pub baseline_weather: Weather
+    pub optics: Option<Optics>
+    pub sky_clouds: Option<Clouds>
+    /// Cumulative floating-origin frame displacement in metres (gusts evaluate in authored space).
+    pub frame: [f32; 3]
+
+    // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
+    pub grid: Vec<u32>
+    pub grid_len: u64
+    pub lights: Vec<pe_plugin.PluginLight>
+    pub sky_solver: SkySolver
+    pub world_anchor: AtmosphereWorldAnchor
+}
+
+pub fn AtmosphereState.default() -> AtmosphereState {
+    let p = Vec.filled<[f32; 4]>(STORM_ROWS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    p[6u64] = [BEGIN[0u64].to_f32(), BEGIN[1u64].to_f32(), BEGIN[2u64].to_f32(), BEGIN[3u64].to_f32()]
+    p[7u64] = [12_288.0f32, 14_336.0f32, 16_384.0f32, 17_408.0f32]
+    AtmosphereState {
+        p: move p
+        group_cap: [9u64, 8u64, 8u64, 8u64]
+        transitions: Vec.new<Tween>()
+        links0: Vec.new<Link>()
+        links1: Vec.new<Link>()
+        links2: Vec.new<Link>()
+        n: [0u32, 0u32, 0u32, 0u32]
+        axis: [0.0f32, 0.0f32, 0.0f32]
+        requested: [7u32, 5u32, 7u32]
+        resolution: [7u32, 5u32, 7u32]
+        mask: 251u32
+        initialized: false
+        active: false
+        tick: 0u32
+        revision: 0u32
+        steps: 0u32
+        dirty: false
+        updates: 0u32
+        published: 0u32
+        work: 0u32
+        calls: 0u32
+        clipped: 0u32
+        rebuilds: 0u32
+        travel_len: 0u32
+        travel: Vec.filled<[f32; 4]>(TRAVEL_ROWS, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        light_count: 0u32
+        baseline_weather: Weather.default()
+        optics: .None
+        sky_clouds: .None
+        frame: [0.0f32, 0.0f32, 0.0f32]
+        grid: Vec.new<u32>()
+        grid_len: 0u64
+        lights: Vec.new<pe_plugin.PluginLight>()
+        sky_solver: SkySolver.new(.Standard)
+        world_anchor: AtmosphereWorldAnchor.zero()
+    }
+}
+
+pub fn AtmosphereState.links_for_view(s: AtmosphereState, g: u64) -> [Link] {
+    if g == 0u64 { s.links0.view_of() }
+    else if g == 1u64 { s.links1.view_of() }
+    else { s.links2.view_of() }
+}
+
+pub fn AtmosphereState.set_link_available(mut s: AtmosphereState, g: u64, idx: u64, avail: bool) {
+    if g == 0u64 { s.links0[idx].available = avail }
+    else if g == 1u64 { s.links1[idx].available = avail }
+    else if g == 2u64 { s.links2[idx].available = avail }
+}
+
+/// Grow the packet backing `Vec` when group `g` needs more than `s.group_cap[g]` slots,
+/// repacking all groups contiguously and updating the dynamic offset header in `p[6]`.
+@deterministic
+pub fn AtmosphereState.ensure_group_capacity(mut s: AtmosphereState, g: u64, needed: u64) {
+    if needed <= s.group_cap[g] { return }
+    let cap = if s.group_cap[g] < 8u64 { 8u64 } else { s.group_cap[g] }
+    while cap < needed {
+        cap = cap * 2u64
+    }
+    let new_caps = s.group_cap
+    new_caps[g] = cap
+    let old_off: [u64; 4] = [
+        group_begin(s.p.view_of(), REGION),
+        group_begin(s.p.view_of(), CLOUD),
+        group_begin(s.p.view_of(), SURFACE),
+        group_begin(s.p.view_of(), EVENT),
+    ]
+    let off0 = BEGIN[REGION]
+    let off1 = off0 + new_caps[REGION] * STRIDE[REGION]
+    let off2 = off1 + new_caps[CLOUD] * STRIDE[CLOUD]
+    let off3 = off2 + new_caps[SURFACE] * STRIDE[SURFACE]
+    let new_off: [u64; 4] = [off0, off1, off2, off3]
+    let raw_len = off3 + new_caps[EVENT] * STRIDE[EVENT]
+    let new_len = if raw_len > STORM_ROWS { raw_len } else { STORM_ROWS }
+    let next = Vec.filled<[f32; 4]>(new_len, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    for i in 0u64..BEGIN[REGION] { next[i] = s.p[i] }
+    for grp in 0u64..4u64 {
+        let rows = s.n[grp].to_u64() * STRIDE[grp]
+        let src = old_off[grp]
+        let dst = new_off[grp]
+        for k in 0u64..rows { next[dst + k] = s.p[src + k] }
+    }
+    next[6u64] = [off0.to_f32(), off1.to_f32(), off2.to_f32(), off3.to_f32()]
+    s.p = move next
+    s.group_cap = new_caps
+}
+
+/// Compute the dynamic sprite slot partition `[precip_end, impact_end, tracer_end, total]`.
+@deterministic
+pub fn AtmosphereState.sprite_partition(s: AtmosphereState) -> [u32; 4] {
+    let precip: u32 = 12_288u32
+    let surf_slots = if s.n[SURFACE] > 8u32 { s.n[SURFACE] } else { 8u32 }
+    let impacts = surf_slots * 256u32
+    let local_regions = if s.n[REGION] > 0u32 { s.n[REGION] - 1u32 } else { 0u32 }
+    let tracer_slots = if local_regions > 8u32 { local_regions } else { 8u32 }
+    let tracers = tracer_slots * 256u32
+    let bolt_slots = if s.n[EVENT] > 8u32 { s.n[EVENT] } else { 8u32 }
+    let bolts = bolt_slots * 128u32
+    let impact_end = precip + impacts
+    let tracer_end = impact_end + tracers
+    let total = tracer_end + bolts
+    [precip, impact_end, tracer_end, total]
+}
+
+@deterministic @inline
+pub fn AtmosphereState.seed(s: AtmosphereState) -> u32 {
+    s.p[1u64][3u64].to_u32()
+}
+
+@deterministic @inline
+pub fn AtmosphereState.feature(s: AtmosphereState, feature: u32, seed: u32) -> u32 {
+    field_hash(s.seed() ^ field_hash(feature) ^ seed) & U24
+}
+
+@deterministic
+pub fn AtmosphereState.find(s: AtmosphereState, g: u64, k: u32) -> Option<u64> {
+    let pv = s.p.view_of()
+    for i in 0u64..s.n[g].to_u64() {
+        if packet_id(pv, g, i) == k { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic @inline
+pub fn AtmosphereState.weather_row(s: AtmosphereState) -> [f32; 4] {
+    [
+        s.baseline_weather.wind,
+        s.baseline_weather.rain,
+        s.baseline_weather.snow,
+        s.baseline_weather.clouds,
+    ]
+}
+
+@deterministic @inline
+pub fn AtmosphereState.baseline(s: AtmosphereState) -> [f32; 4] {
+    if s.tick == 0u32 || !s.active { s.weather_row() } else { s.p[4u64] }
+}
+
+/// Build initialized state from an `AtmosphereProjectView` and validated `AtmosphereConfig`.
+pub fn AtmosphereState.from_project(
+    project: AtmosphereProjectView,
+    cfg: AtmosphereConfig,
+) -> AtmosphereState fails { AtmosphereError } {
+    cfg.validate()?
+    let s = AtmosphereState.default()
+    s.baseline_weather = project.baseline_weather
+    s.p[4u64] = s.weather_row()
+    s.apply_config_and_entities(cfg, project)?
+    s.sync_packet_header(0u32)
+    s.update_strikes(0u32)
+    s.update_bolts()
+    if s.active { let _ = s.build_grid_words() }
+    s.sync_world_anchor()
+    s
+}
+
+/// Update header rows (`p[0..8]` and global fallback lanes) for `tick`.
+@deterministic
+pub fn AtmosphereState.sync_packet_header(mut s: AtmosphereState, tick: u32) {
+    let w = s.weather_row()
+    s.p[4u64] = w
+    s.p[0u64][3u64] = tick.to_f32()
+    s.p[3u64][2u64] = tick.to_f32() / 60.0f32
+    s.p[2u64] = [s.n[0u64].to_f32(), s.n[1u64].to_f32(), s.n[2u64].to_f32(), s.n[3u64].to_f32()]
+    if s.n[REGION] > 0u32 {
+        s.p[2u64][0u64] = (s.n[REGION] - 1u32).to_f32()
+    }
+    let sp = s.sprite_partition()
+    s.p[7u64] = [sp[0u64].to_f32(), sp[1u64].to_f32(), sp[2u64].to_f32(), sp[3u64].to_f32()]
+    if s.n[REGION] > 0u32 {
+        let g = group_begin(s.p.view_of(), REGION)
+        let m = s.p[g][2u64].to_u32()
+        if (m & 8u32) == 0u32  { s.p[g + 8u64][3u64] = w[3u64] }
+        if (m & 16u32) == 0u32 { s.p[g + 8u64][0u64] = w[1u64] }
+        if (m & 32u32) == 0u32 { s.p[g + 8u64][1u64] = w[2u64] }
+    }
+}
+
+/// Execute one deterministic fixed-tick simulation step (60 Hz).
+@deterministic
+pub fn AtmosphereState.step_tick(
+    mut s: AtmosphereState,
+    tick: u32,
+    stage_weather: Weather,
+    poses: PoseTable,
+) {
+    s.tick = tick
+    s.work = 0u32
+    s.calls = 2u32
+    let before = s.p[4u64]
+    s.baseline_weather = stage_weather
+    let w = s.weather_row()
+    s.p[4u64] = w
+    if !s.initialized { return }
+    s.advance(tick)
+    s.update_anchors(poses)
+    s.sync_packet_header(tick)
+    s.update_strikes(tick)
+    s.update_bolts()
+    s.update_travel(tick)
+    if !s.active {
+        if s.dirty {
+            s.grid_len = 0u64
+            if !s.grid.is_empty() { s.grid[0u64] = 0u32 }
+            if s.calls <= 4_294_967_293u32 { s.calls += 2u32 }
+            s.dirty = false
+        }
+        return
+    }
+    if s.steps < 4_294_967_295u32 { s.steps += 1u32 }
+    let weather_changed = w[0u64] != before[0u64] || w[1u64] != before[1u64]
+        || w[2u64] != before[2u64] || w[3u64] != before[3u64]
+    if s.dirty || weather_changed || s.dynamic_grid() {
+        s.publish_grid()
+        s.published = tick
+        s.dirty = false
+        if s.calls < 4_294_967_295u32 { s.calls += 1u32 }
+    }
+    if s.calls < 4_294_967_295u32 { s.calls += 1u32 }
+    s.sync_world_anchor()
+}
+
+/// Sync the `@world_coord`-derived `AtmosphereWorldAnchor` from the live GPU packet & lights.
+@deterministic
+pub fn AtmosphereState.sync_world_anchor(mut s: AtmosphereState) {
+    let a = AtmosphereWorldAnchor.zero()
+    a.frame = std.WorldPos.new(s.frame[0u64].to_f64(), s.frame[1u64].to_f64(), s.frame[2u64].to_f64())
+    a.grid_center = std.WorldPos.new(s.p[0u64][0u64].to_f64(), s.p[0u64][1u64].to_f64(), s.p[0u64][2u64].to_f64())
+    let pv = s.p.view_of()
+    for j in 0u64..s.n[REGION].to_u64() {
+        let r = pv[packet_at(pv, REGION, j) + 1u64]
+        a.region_centers.push(std.WorldPos.new(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64()))
+    }
+    for j in 0u64..s.n[CLOUD].to_u64() {
+        let r = pv[packet_at(pv, CLOUD, j) + 1u64]
+        a.cloud_centers.push(std.WorldPos.new(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64()))
+    }
+    for j in 0u64..s.n[SURFACE].to_u64() {
+        let r = pv[packet_at(pv, SURFACE, j)]
+        a.surface_centers.push(std.WorldPos.new(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64()))
+    }
+    for j in 0u64..s.n[EVENT].to_u64() {
+        let r = pv[packet_at(pv, EVENT, j)]
+        a.strike_points.push(std.WorldPos.new(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64()))
+    }
+    let reg_travel = s.travel_len.to_u64() / TRAVEL_STRIDE
+    for ri in 0u64..reg_travel {
+        for c in 0u64..3u64 {
+            let r = s.travel[ri * TRAVEL_STRIDE + 1u64 + c * 5u64 + 3u64]
+            a.travel_origins.push(std.WorldPos.new(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64()))
+        }
+    }
+    for i in 0u64..s.lights.len() {
+        let l = s.lights[i].position
+        a.light_positions.push(std.WorldPos.new(l.x.to_f64(), l.y.to_f64(), l.z.to_f64()))
+    }
+    s.world_anchor = move a
+}
+
+/// Move every world-space coordinate in the simulation state and derived grid/lights by `delta` metres,
+/// verified against Venom's compiler-synthesized `@world_coord` `std.WorldCoord.shift_frame`.
+@deterministic
+pub fn AtmosphereState.shift(mut s: AtmosphereState, delta: [f32; 3]) {
+    s.sync_world_anchor()
+    // Note: `std.WorldPos.shift` subtracts `delta`, whereas engine `shift_place` adds `delta`,
+    // so we pass negated delta into `std.WorldCoord.shift_frame` to keep exact sign parity.
+    let neg_wp = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+    std.WorldCoord.shift_frame(mut s.world_anchor, neg_wp)
+
+    s.frame = v3_add(s.frame, delta)
+    s.p[0u64] = row(v3_add(xyz(s.p[0u64]), delta), s.p[0u64][3u64])
+    let group_centers: [(u64, u64); 4] = [(REGION, 1u64), (CLOUD, 1u64), (SURFACE, 0u64), (EVENT, 0u64)]
+    for gi in 0u64..4u64 {
+        let g = group_centers[gi].0
+        let off = group_centers[gi].1
+        for j in 0u64..s.n[g].to_u64() {
+            let idx = packet_at(s.p.view_of(), g, j) + off
+            s.p[idx] = row(v3_add(xyz(s.p[idx]), delta), s.p[idx][3u64])
+        }
+    }
+    for i in 0u64..s.transitions.len() {
+        let tw = s.transitions[i]
+        if tw.id != 0u32 {
+            let target_field: u32 = if tw.g.to_u64() == REGION { 8192u32 } else { 1u32 }
+            if tw.field == target_field {
+                s.transitions[i].from = v3_add(tw.from, delta)
+                s.transitions[i].to = v3_add(tw.to, delta)
+            }
+        }
+    }
+    let reg_travel = s.travel_len.to_u64() / TRAVEL_STRIDE
+    for ri in 0u64..reg_travel {
+        for c in 0u64..3u64 {
+            let idx = ri * TRAVEL_STRIDE + 1u64 + c * 5u64 + 3u64
+            s.travel[idx] = row(v3_add(xyz(s.travel[idx]), delta), s.travel[idx][3u64])
+        }
+    }
+    let dv = pe_math.Vec3.from_array(delta)
+    for i in 0u64..s.lights.len() {
+        s.lights[i].position = s.lights[i].position.add(dv)
+        s.lights[i].previous_position = s.lights[i].previous_position.add(dv)
+    }
+    s.rebuild_grid()
+}
+
+/// Rebuild the projected climate grid without counting it as an update.
+@deterministic
+pub fn AtmosphereState.rebuild_grid(mut s: AtmosphereState) {
+    let clipped = s.clipped
+    if s.active && s.initialized {
+        let _ = s.build_grid_words()
+        s.clipped = clipped
+    }
+}
+
+pub fn AtmosphereState.climate_grid_words(s: AtmosphereState) -> [u32] from s {
+    if s.active && s.grid_len > 0u64 {
+        s.grid.view_of()[0u64..s.grid_len]
+    } else {
+        s.grid.view_of()[0u64..0u64]
+    }
+}
+
+// ============================================================================
+// Cross-Plugin Services: `pe_plugin.AtmosphereField` & `pe_plugin.LightFeed`
+// ============================================================================
+
+pub impl pe_plugin.AtmosphereField for AtmosphereState {
+    fn sample(f: AtmosphereState, point: pe_math.Vec3, seconds: f32) -> pe_plugin.AtmosphereSample {
+        let reading = f.evaluate_at(point.to_array(), seconds, false)
+        let has_vec_wind = reading.vector != 0u32
+            || reading.flow[0u64] != 0.0f32 || reading.flow[1u64] != 0.0f32 || reading.flow[2u64] != 0.0f32
+            || reading.gust[0u64] != 0.0f32 || reading.gust[1u64] != 0.0f32 || reading.gust[2u64] != 0.0f32
+        let wind = if has_vec_wind {
+            pe_math.Vec3.from_array(reading.wind)
+        } else {
+            pe_math.Vec3.new(f.baseline_weather.wind, 0.0f32, 0.0f32)
+        }
+        let wetness = if reading.surface != 0u32 {
+            reading.wet
+        } else {
+            f.baseline_weather.wetness ?? reading.rain
+        }
+        let snow_cover = if reading.surface != 0u32 {
+            reading.cover
+        } else {
+            f.baseline_weather.snow_cover ?? reading.snow
+        }
+        let fog = pe_math.f32_clamp(f.baseline_weather.fog + reading.extinction * 10.0f32, 0.0f32, 4.0f32)
+        let raw_sun = pe_math.Vec3.from_array(f.baseline_weather.sun)
+        let sun = vec3_normalize_or(raw_sun, pe_math.Vec3.unit_y())
+        pe_plugin.AtmosphereSample {
+            wind
+            rain: reading.rain
+            snow: reading.snow
+            clouds: reading.coverage
+            fog
+            wetness
+            snow_cover
+            sun
+            sun_strength: f.baseline_weather.sun_strength * reading.direct
+            cloud_density: reading.cloud
+            mist_density: reading.extinction
+        }
+    }
+}
+
+pub impl pe_plugin.LightFeed for AtmosphereState {
+    fn collect_lights(f: AtmosphereState, mut out: Vec<pe_plugin.PluginLight>) {
+        f.collect_active_lights(mut out)
+    }
+}
+
+// ============================================================================
+// Deterministic Canonical Binary Snapshot / Restore (`b"PEAT"` v2 — Exact Rust Parity)
+// ============================================================================
+
+@deterministic
+@inline
+priv fn canon_f32_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(std.f32.canonicalize_nan(v)) }
+}
+
+priv fn snap_push_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1u8 } else { 0u8 }) }
+priv fn snap_push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(canon_f32_bits(v)) }
+priv fn snap_push_vec3(mut out: std.bytes.Bytes, v: [f32; 3]) {
+    snap_push_f32(mut out, v[0u64]); snap_push_f32(mut out, v[1u64]); snap_push_f32(mut out, v[2u64])
+}
+priv fn snap_push_row(mut out: std.bytes.Bytes, r: [f32; 4]) {
+    snap_push_f32(mut out, r[0u64]); snap_push_f32(mut out, r[1u64])
+    snap_push_f32(mut out, r[2u64]); snap_push_f32(mut out, r[3u64])
+}
+priv fn snap_push_opt_f32(mut out: std.bytes.Bytes, v: Option<f32>) {
+    match v {
+        .Some(x) => { out.push_byte(1u8); snap_push_f32(mut out, x) }
+        .None => { out.push_byte(0u8) }
+    }
+}
+priv fn snap_push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            let bytes: [u8] = s
+            out.push_byte(1u8)
+            out.push_u32_le(bytes.len().to_u32())
+            for i in 0u64..bytes.len() { out.push_byte(bytes[i]) }
+        }
+        .None => { out.push_byte(0u8) }
+    }
+}
+
+@derive(Copy)
+priv struct SnapReader {
+    pub pos: u64
+}
+
+priv fn SnapReader.take_u8(mut r: SnapReader, bytes: [u8]) -> u8 fails { pe_plugin.PluginError } {
+    if r.pos + 1u64 > bytes.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated atmosphere snapshot" } }
+    let v = bytes[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn SnapReader.take_bool(mut r: SnapReader, bytes: [u8]) -> bool fails { pe_plugin.PluginError } {
+    r.take_u8(bytes)? != 0u8
+}
+
+priv fn SnapReader.take_u32(mut r: SnapReader, bytes: [u8]) -> u32 fails { pe_plugin.PluginError } {
+    if r.pos + 4u64 > bytes.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated atmosphere snapshot" } }
+    let p = r.pos
+    let v = bytes[p].to_u32()
+        | (bytes[p + 1u64].to_u32() << 8u32)
+        | (bytes[p + 2u64].to_u32() << 16u32)
+        | (bytes[p + 3u64].to_u32() << 24u32)
+    r.pos += 4u64
+    v
+}
+
+priv fn SnapReader.take_f32(mut r: SnapReader, bytes: [u8]) -> f32 fails { pe_plugin.PluginError } {
+    std.f32.from_bits(r.take_u32(bytes)?)
+}
+
+priv fn SnapReader.take_vec3(mut r: SnapReader, bytes: [u8]) -> [f32; 3] fails { pe_plugin.PluginError } {
+    let a = r.take_f32(bytes)?
+    let b = r.take_f32(bytes)?
+    let c = r.take_f32(bytes)?
+    [a, b, c]
+}
+
+priv fn SnapReader.take_row(mut r: SnapReader, bytes: [u8]) -> [f32; 4] fails { pe_plugin.PluginError } {
+    let a = r.take_f32(bytes)?
+    let b = r.take_f32(bytes)?
+    let c = r.take_f32(bytes)?
+    let d = r.take_f32(bytes)?
+    [a, b, c, d]
+}
+
+priv fn SnapReader.take_opt_f32(mut r: SnapReader, bytes: [u8]) -> Option<f32> fails { pe_plugin.PluginError } {
+    if r.take_u8(bytes)? != 0u8 { .Some(r.take_f32(bytes)?) } else { .None }
+}
+
+priv fn SnapReader.take_opt_str(mut r: SnapReader, bytes: [u8]) -> Option<str> fails { pe_plugin.PluginError } {
+    if r.take_u8(bytes)? == 0u8 { return .None }
+    let len = r.take_u32(bytes)?.to_u64()
+    if r.pos + len > bytes.len() { fail pe_plugin.PluginError.RestoreFailed { reason: "truncated string in atmosphere snapshot" } }
+    let slice = bytes[r.pos..r.pos + len]
+    r.pos += len
+    .Some(std.text.from_utf8_lossy(slice))
+}
+
+pub impl pe_plugin.PluginState for AtmosphereState {
+    fn snapshot(s: AtmosphereState) -> Vec<u8> {
+        let out = std.bytes.Bytes.with_capacity(8192u64)
+        out.push_byte(SNAPSHOT_MAGIC[0u64])
+        out.push_byte(SNAPSHOT_MAGIC[1u64])
+        out.push_byte(SNAPSHOT_MAGIC[2u64])
+        out.push_byte(SNAPSHOT_MAGIC[3u64])
+        out.push_u32_le(SNAPSHOT_VERSION)
+
+        out.push_u32_le(s.tick)
+        out.push_u32_le(s.revision)
+        out.push_u32_le(s.steps)
+        out.push_u32_le(s.updates)
+        out.push_u32_le(s.published)
+        out.push_u32_le(s.work)
+        out.push_u32_le(s.calls)
+        out.push_u32_le(s.clipped)
+        out.push_u32_le(s.rebuilds)
+        snap_push_bool(mut out, s.initialized)
+        snap_push_bool(mut out, s.active)
+        snap_push_bool(mut out, s.dirty)
+        out.push_u32_le(s.mask)
+        for i in 0u64..4u64 { out.push_u32_le(s.n[i]) }
+        snap_push_vec3(mut out, s.axis)
+        for i in 0u64..3u64 { out.push_u32_le(s.requested[i]) }
+        for i in 0u64..3u64 { out.push_u32_le(s.resolution[i]) }
+        for i in 0u64..4u64 { out.push_u32_le(s.group_cap[i].to_u32()) }
+        out.push_u32_le(s.p.len().to_u32())
+        for i in 0u64..s.p.len() { snap_push_row(mut out, s.p[i]) }
+        out.push_u32_le(s.transitions.len().to_u32())
+        for i in 0u64..s.transitions.len() {
+            let t = s.transitions[i]
+            out.push_u32_le(t.field)
+            out.push_u32_le(t.g)
+            out.push_u32_le(t.id)
+            out.push_u32_le(t.start)
+            out.push_u32_le(t.end)
+            out.push_u32_le(t.switch)
+            out.push_u32_le(t.ease)
+            snap_push_vec3(mut out, t.from)
+            snap_push_vec3(mut out, t.to)
+        }
+        for g in 0u64..3u64 {
+            let group = s.links_for_view(g)
+            out.push_u32_le(group.len().to_u32())
+            for i in 0u64..group.len() {
+                let link = group[i]
+                out.push_u32_le(link.id)
+                let t_opt: Option<str> = match link.target { .Some(ts) => .Some(ts.clone()), .None => .None }
+                snap_push_opt_str(mut out, t_opt)
+                snap_push_vec3(mut out, link.offset)
+                snap_push_bool(mut out, link.orient)
+                snap_push_bool(mut out, link.available)
+            }
+        }
+        out.push_u32_le(s.travel_len)
+        out.push_u32_le(s.travel.len().to_u32())
+        for i in 0u64..s.travel.len() { snap_push_row(mut out, s.travel[i]) }
+        out.push_u32_le(s.light_count)
+
+        let w = s.baseline_weather
+        snap_push_f32(mut out, w.fog)
+        snap_push_f32(mut out, w.rain)
+        snap_push_f32(mut out, w.snow)
+        snap_push_f32(mut out, w.clouds)
+        snap_push_f32(mut out, w.wind)
+        snap_push_f32(mut out, w.lightning)
+        snap_push_vec3(mut out, w.sun)
+        snap_push_f32(mut out, w.sun_strength)
+        snap_push_f32(mut out, w.exposure)
+        snap_push_opt_f32(mut out, w.wetness)
+        snap_push_opt_f32(mut out, w.snow_cover)
+        snap_push_opt_f32(mut out, w.cloud_type)
+        snap_push_opt_f32(mut out, w.cloud_density)
+        snap_push_opt_f32(mut out, w.cirrus)
+
+        let optics_json: Option<str> = match s.optics {
+            .Some(o) => .Some(jencode_canonical(o.to_json()))
+            .None => .None
+        }
+        snap_push_opt_str(mut out, optics_json)
+        let sky_clouds_json: Option<str> = match s.sky_clouds {
+            .Some(c) => .Some(jencode_canonical(c.to_json()))
+            .None => .None
+        }
+        snap_push_opt_str(mut out, sky_clouds_json)
+
+        if s.frame[0u64] != 0.0f32 || s.frame[1u64] != 0.0f32 || s.frame[2u64] != 0.0f32 {
+            snap_push_vec3(mut out, s.frame)
+        }
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    fn restore(mut s: AtmosphereState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() < 8u64 {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "truncated atmosphere snapshot" }
+        }
+        if bytes[0u64] != SNAPSHOT_MAGIC[0u64] || bytes[1u64] != SNAPSHOT_MAGIC[1u64]
+            || bytes[2u64] != SNAPSHOT_MAGIC[2u64] || bytes[3u64] != SNAPSHOT_MAGIC[3u64]
+        {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "invalid atmosphere snapshot magic" }
+        }
+        let r = SnapReader { pos: 4u64 }
+        let version = r.take_u32(bytes)?
+        if version != SNAPSHOT_VERSION {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "unsupported atmosphere snapshot version" }
+        }
+        let next = AtmosphereState.default()
+        next.tick = r.take_u32(bytes)?
+        next.revision = r.take_u32(bytes)?
+        next.steps = r.take_u32(bytes)?
+        next.updates = r.take_u32(bytes)?
+        next.published = r.take_u32(bytes)?
+        next.work = r.take_u32(bytes)?
+        next.calls = r.take_u32(bytes)?
+        next.clipped = r.take_u32(bytes)?
+        next.rebuilds = r.take_u32(bytes)?
+        next.initialized = r.take_bool(bytes)?
+        next.active = r.take_bool(bytes)?
+        next.dirty = r.take_bool(bytes)?
+        next.mask = r.take_u32(bytes)?
+        for i in 0u64..4u64 { next.n[i] = r.take_u32(bytes)? }
+        if next.n[0u64].to_u64() > CAP + 1u64
+            || next.n[1u64].to_u64() > CAP
+            || next.n[2u64].to_u64() > CAP
+            || next.n[3u64].to_u64() > CAP
+        {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "atmosphere snapshot group counts exceed capacity" }
+        }
+        next.axis = r.take_vec3(bytes)?
+        for i in 0u64..3u64 { next.requested[i] = r.take_u32(bytes)? }
+        for i in 0u64..3u64 { next.resolution[i] = r.take_u32(bytes)? }
+        for i in 0u64..4u64 { next.group_cap[i] = r.take_u32(bytes)?.to_u64() }
+        let p_len = r.take_u32(bytes)?.to_u64()
+        if p_len < STORM_ROWS || p_len > CAP {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "atmosphere snapshot packet length out of range" }
+        }
+        let p_vec = Vec.with_capacity<[f32; 4]>(p_len)
+        for _ in 0u64..p_len { p_vec.push(r.take_row(bytes)?) }
+        next.p = move p_vec
+        for grp in 0u64..4u64 {
+            let end = group_begin(next.p.view_of(), grp) + next.n[grp].to_u64() * STRIDE[grp]
+            if end > next.p.len() {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "atmosphere snapshot group layout exceeds packet length" }
+            }
+        }
+        let transitions_len = r.take_u32(bytes)?.to_u64()
+        if transitions_len > CAP {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "atmosphere snapshot transition count exceeds safe limit" }
+        }
+        next.transitions.clear()
+        for _ in 0u64..transitions_len {
+            let field = r.take_u32(bytes)?
+            let g = r.take_u32(bytes)?
+            let id = r.take_u32(bytes)?
+            let start = r.take_u32(bytes)?
+            let end = r.take_u32(bytes)?
+            let sw = r.take_u32(bytes)?
+            let ease = r.take_u32(bytes)?
+            let from = r.take_vec3(bytes)?
+            let to = r.take_vec3(bytes)?
+            next.transitions.push(Tween { field, g, id, start, end, switch: sw, ease, from, to })
+        }
+        for grp in 0u64..3u64 {
+            let links_len = r.take_u32(bytes)?.to_u64()
+            if links_len > CAP {
+                fail pe_plugin.PluginError.RestoreFailed { reason: "atmosphere snapshot link count exceeds safe limit" }
+            }
+            for _ in 0u64..links_len {
+                let lid = r.take_u32(bytes)?
+                let target = r.take_opt_str(bytes)?
+                let offset = r.take_vec3(bytes)?
+                let orient = r.take_bool(bytes)?
+                let available = r.take_bool(bytes)?
+                let lk = Link { id: lid, target, offset, orient, available }
+                if grp == 0u64 { next.links0.push(move lk) }
+                else if grp == 1u64 { next.links1.push(move lk) }
+                else { next.links2.push(move lk) }
+            }
+        }
+        next.travel_len = r.take_u32(bytes)?
+        let travel_cap = r.take_u32(bytes)?.to_u64()
+        if travel_cap < TRAVEL_ROWS || travel_cap > CAP || next.travel_len.to_u64() > travel_cap {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "atmosphere snapshot travel_len exceeds capacity" }
+        }
+        let t_vec = Vec.with_capacity<[f32; 4]>(travel_cap)
+        for _ in 0u64..travel_cap { t_vec.push(r.take_row(bytes)?) }
+        next.travel = move t_vec
+        next.light_count = r.take_u32(bytes)?
+
+        let fog = r.take_f32(bytes)?
+        let rain = r.take_f32(bytes)?
+        let snow = r.take_f32(bytes)?
+        let clouds = r.take_f32(bytes)?
+        let wind = r.take_f32(bytes)?
+        let lightning = r.take_f32(bytes)?
+        let sun = r.take_vec3(bytes)?
+        let sun_strength = r.take_f32(bytes)?
+        let exposure = r.take_f32(bytes)?
+        let wetness = r.take_opt_f32(bytes)?
+        let snow_cover = r.take_opt_f32(bytes)?
+        let cloud_type = r.take_opt_f32(bytes)?
+        let cloud_density = r.take_opt_f32(bytes)?
+        let cirrus = r.take_opt_f32(bytes)?
+        next.baseline_weather = Weather {
+            fog, rain, snow, clouds, wind, lightning, sun, sun_strength, exposure,
+            wetness, snow_cover, cloud_type, cloud_density, cirrus,
+        }
+        if r.take_opt_str(bytes)? is .Some(os) {
+            let ov = parse_json_str(os) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid optics JSON" } }
+            let op = Optics.from_json(ov) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid optics fields" } }
+            next.optics = .Some(op)
+        }
+        if r.take_opt_str(bytes)? is .Some(cs) {
+            let cv = parse_json_str(cs) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid skyClouds JSON" } }
+            let cl = Clouds.from_json(cv) catch { _ => fail pe_plugin.PluginError.RestoreFailed { reason: "invalid skyClouds fields" } }
+            next.sky_clouds = .Some(cl)
+        }
+        if r.pos != bytes.len() {
+            next.frame = r.take_vec3(bytes)?
+        }
+        next.rebuild_grid()
+        next.rebuild_lights_readonly()
+        next.sync_world_anchor()
+        s = move next
+    }
+}
+
+// ============================================================================
+// `pe_plugin.SimPlugin<AtmosphereState>` Implementation
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AtmosphereSimPlugin {}
+
+pub impl pe_plugin.SimPlugin<AtmosphereState> for AtmosphereSimPlugin {
+    fn id(_p: AtmosphereSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn init(_p: AtmosphereSimPlugin, seed: u32, config_json: str) -> AtmosphereState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        if trimmed.is_empty() || trimmed == "null" || trimmed == "false" {
+            // Zero-cost dormant state when omitted, `null`, or `false`
+            return AtmosphereState.default()
+        }
+        let cfg = AtmosphereConfig.from_json_str(trimmed) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+        if trimmed == "true" {
+            cfg.seed = if seed <= U24 { seed } else { 73u32 }
+        }
+        let proj = AtmosphereProjectView.default()
+        AtmosphereState.from_project(proj, cfg) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+        }
+    }
+
+    fn pre_physics(_p: AtmosphereSimPlugin, mut _state: AtmosphereState, _ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        // Baseline weather refreshed by world stage prior to sibling plugins sampling AtmosphereField.
+    }
+
+    fn post_physics(_p: AtmosphereSimPlugin, mut state: AtmosphereState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        let poses = PoseTable.new()
+        let w = state.baseline_weather
+        state.step_tick(ctx.tick, w, poses)
+    }
+
+    fn carry(
+        _p: AtmosphereSimPlugin,
+        prev: AtmosphereState,
+        mut next: AtmosphereState,
+        info: pe_plugin.CarryInfo,
+    ) fails { pe_plugin.PluginError } {
+        let wants = for i in 0u64..info.carried_entities.len() {
+            if info.carried_entities[i] == "weather" || info.carried_entities[i] == "atmosphere" {
+                break true
+            }
+        } else { false }
+        if !wants { return }
+        let snap = pe_plugin.PluginState.snapshot(prev)
+        pe_plugin.PluginState.restore(mut next, snap.view_of())?
+    }
+
+    fn shift_frame(_p: AtmosphereSimPlugin, mut state: AtmosphereState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift(delta.to_array())
+    }
+}
+
+/// Complete list of all 27 Psychoscript methods (14 commands + 13 queries) matching `sim.rs`.
+pub fn script_method_names() -> Vec<str> {
+    [
+        // 14 commands
+        "configure", "attach", "enabled", "effects", "setRegion", "removeRegion",
+        "setFlow", "setPrecip", "setCloud", "removeCloud", "setSurface",
+        "removeSurface", "transition", "strike",
+        // 13 queries
+        "attachment", "branch", "budget", "cloud", "contribution", "events",
+        "field", "inspect", "profile", "sample", "sampleBatch", "status", "surface",
+    ]
+}

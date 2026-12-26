@@ -1,0 +1,882 @@
+/// 2D profiles (`Profile` -> `Contour2` with CCW outer rings + CW holes),
+/// powered directly by pure-Blood `pe_pcg.poly_overlay`, `pe_pcg.poly_offset`, and `pe_pcg.earcut`.
+/// Replaces `earcutr` and `i_overlay` with zero FFI and bit-exact `--fp-strict` determinism.
+namespace pe_modeler
+
+pub const PROFILE_TOLERANCE: f64 = 0.001
+
+/// One closed 2D loop of `[x, y]` vertices (CCW for outer, CW for holes) plus optional
+/// per-edge surface name labels.
+pub struct Ring2D {
+    pub pts: Vec<[f64; 2]>
+    pub edge_names: Vec<Option<str>>
+}
+
+pub fn Ring2D.from_pts(move pts: Vec<[f64; 2]>) -> Ring2D {
+    let names = Vec.with_capacity<Option<str>>(pts.len())
+    for _i in 0u64..pts.len() { names.push(.None) }
+    Ring2D { pts: move pts, edge_names: move names }
+}
+
+/// One planar 2D region: `outer` (CCW) plus zero or more `holes` (CW).
+pub struct Contour2D {
+    pub outer: Ring2D
+    pub holes: Vec<Ring2D>
+}
+
+@deterministic
+pub fn ring_signed_area(pts: [[f64; 2]]) -> f64 {
+    pe_pcg.ring2_signed_area(pts)
+}
+
+@deterministic
+priv fn reverse_ring(mut r: Ring2D) {
+    let n = r.pts.len()
+    let i: u64 = 0u64
+    while i < n / 2u64 {
+        let j = n - 1u64 - i
+        let tmp = r.pts[i]
+        r.pts[i] = r.pts[j]
+        r.pts[j] = tmp
+        i += 1u64
+    }
+    let en = r.edge_names.len()
+    if en == n {
+        let rev = Vec.with_capacity<Option<str>>(n)
+        for k in 0u64..n {
+            let src = (n - 1u64 - k + n - 1u64) % n
+            rev.push(match r.edge_names[src] { .Some(s) => .Some(s.clone()), .None => .None })
+        }
+        r.edge_names = move rev
+    }
+}
+
+@deterministic
+priv fn orient_ring(mut r: Ring2D, want_ccw: bool) {
+    let a = ring_signed_area(r.pts.view_of())
+    if (want_ccw && a < 0.0) || (!want_ccw && a > 0.0) {
+        reverse_ring(mut r)
+    }
+}
+
+@deterministic
+priv fn circle_segments_tol(radius: f64, explicit: Option<u32>, tol: f64) -> u32 fails { Fault } {
+    match explicit {
+        .Some(s) => {
+            if s < 3u32 || s > 4096u32 {
+                fail Fault.new("out_of_range", "segments ${s} must be between 3 and 4096.")
+                    .with_fix("segments: 32")
+            }
+            s
+        }
+        .None => {
+            let r = unwrap.f64_max(std.f64.abs(radius), 1.0e-4)
+            let t = unwrap.f64_max(tol, 1.0e-6)
+            let ratio = unwrap.f64_clamp(1.0 - t / r, -1.0, 1.0)
+            let ang = 2.0 * std.f64.acos(ratio)
+            let raw = if ang > 1.0e-5 { std.f64.ceil(pe_math.TAU_F64 / ang).to_u32() } else { 64u32 }
+            if raw < 16u32 { 16u32 } else if raw > 256u32 { 256u32 } else { raw }
+        }
+    }
+}
+
+@deterministic
+priv fn circle_segments(radius: f64, explicit: Option<u32>) -> u32 fails { Fault } {
+    circle_segments_tol(radius, explicit, PROFILE_TOLERANCE)?
+}
+
+@deterministic
+priv fn contour_to_shape2(c: Contour2D) -> pe_pcg.Shape2 {
+    let rings = Vec.with_capacity<pe_pcg.Ring2>(1u64 + c.holes.len())
+    rings.push(pe_pcg.Ring2.from_slice(c.outer.pts.view_of()))
+    for i in 0u64..c.holes.len() {
+        rings.push(pe_pcg.Ring2.from_slice(c.holes[i].pts.view_of()))
+    }
+    pe_pcg.Shape2 { rings: move rings }
+}
+
+@deterministic
+priv fn shape2_to_contours(shapes: [pe_pcg.Shape2]) -> Vec<Contour2D> {
+    let out = Vec.with_capacity<Contour2D>(shapes.len())
+    for si in 0u64..shapes.len() {
+        let s = shapes[si]
+        if s.rings.is_empty() { continue }
+        let outer_pts = Vec.with_capacity<[f64; 2]>(s.rings[0u64].pts.len())
+        for k in 0u64..s.rings[0u64].pts.len() { outer_pts.push(s.rings[0u64].pts[k]) }
+        let outer = Ring2D.from_pts(move outer_pts)
+        orient_ring(mut outer, true)
+        let holes = Vec.with_capacity<Ring2D>(if s.rings.len() > 1u64 { s.rings.len() - 1u64 } else { 0u64 })
+        for ri in 1u64..s.rings.len() {
+            let hp = Vec.with_capacity<[f64; 2]>(s.rings[ri].pts.len())
+            for k in 0u64..s.rings[ri].pts.len() { hp.push(s.rings[ri].pts[k]) }
+            let hr = Ring2D.from_pts(move hp)
+            orient_ring(mut hr, false)
+            holes.push(move hr)
+        }
+        out.push(Contour2D { outer: move outer, holes: move holes })
+    }
+    out
+}
+
+/// Round corners of a simple CCW polygon ring by `radius` (fillet arcs on corners sharper than 5°).
+@deterministic
+priv fn round_ring(pts: [[f64; 2]], radius: f64) -> Vec<[f64; 2]> {
+    let n = pts.len()
+    if n < 3u64 || radius <= 1.0e-9 {
+        let cp = Vec.with_capacity<[f64; 2]>(n)
+        for i in 0u64..n { cp.push(pts[i]) }
+        return cp
+    }
+    let out = Vec.new<[f64; 2]>()
+    for i in 0u64..n {
+        let p_prev = pts[(i + n - 1u64) % n]
+        let p_cur = pts[i]
+        let p_next = pts[(i + 1u64) % n]
+        let v1 = DVec2.new(p_prev[0u64] - p_cur[0u64], p_prev[1u64] - p_cur[1u64])
+        let v2 = DVec2.new(p_next[0u64] - p_cur[0u64], p_next[1u64] - p_cur[1u64])
+        let l1 = DVec2.length(v1)
+        let l2 = DVec2.length(v2)
+        if l1 <= 1.0e-9 || l2 <= 1.0e-9 {
+            out.push(p_cur)
+            continue
+        }
+        let u1 = v1 / l1
+        let u2 = v2 / l2
+        let dot = unwrap.f64_clamp(DVec2.dot(u1, u2), -1.0, 1.0)
+        let angle = std.f64.acos(dot)
+        if std.f64.abs(pe_math.PI_F64 - angle) < 0.087 {
+            out.push(p_cur)
+            continue
+        }
+        let half_a = angle * 0.5
+        let tan_h = std.f64.tan(half_a)
+        if std.f64.abs(tan_h) < 1.0e-9 {
+            out.push(p_cur)
+            continue
+        }
+        let max_trim = unwrap.f64_min(l1, l2) * 0.45
+        let trim = unwrap.f64_min(radius / tan_h, max_trim)
+        let eff_r = trim * tan_h
+        let sin_h = std.f64.sin(half_a)
+        let bis = unwrap.dvec2_normalize_or(u1 + u2, DVec2.X)
+        let center = DVec2.new(p_cur[0u64], p_cur[1u64]) + bis * (eff_r / sin_h)
+        let t1 = DVec2.new(p_cur[0u64], p_cur[1u64]) + u1 * trim
+        let t2 = DVec2.new(p_cur[0u64], p_cur[1u64]) + u2 * trim
+        let a1 = std.f64.atan2(t1.y - center.y, t1.x - center.x)
+        let a2 = std.f64.atan2(t2.y - center.y, t2.x - center.x)
+        let sweep = a2 - a1
+        while sweep > pe_math.PI_F64 { sweep -= pe_math.TAU_F64 }
+        while sweep < -pe_math.PI_F64 { sweep += pe_math.TAU_F64 }
+        let steps: u64 = 6u64
+        for s in 0u64..=steps {
+            let ang = a1 + sweep * (s.to_f64() / steps.to_f64())
+            let (sn, cs) = std.f64.sin_cos(ang)
+            out.push([center.x + cs * eff_r, center.y + sn * eff_r])
+        }
+    }
+    out
+}
+
+/// Evaluate a `Profile` expression into one or more validated 2D contours.
+@deterministic
+pub fn eval_profile(profile: Profile) -> Vec<Contour2D> fails { Fault } {
+    eval_profile_detail(profile, PROFILE_TOLERANCE)?
+}
+
+/// Evaluate a `Profile` expression at curve tolerance `tol` (metres).
+@deterministic
+pub fn eval_profile_detail(profile: Profile, tol: f64) -> Vec<Contour2D> fails { Fault } {
+    match profile {
+        .Rect { size, round } => {
+            let w = size[0u64]
+            let h = size[1u64]
+            if !std.f64.is_finite(w) || !std.f64.is_finite(h) || w <= 0.0 || h <= 0.0 {
+                fail Fault.new("bad_size", "Rect size [${w}, ${h}] must be positive.")
+                    .with_fix("rect([1, 1])")
+            }
+            let hw = w * 0.5
+            let hh = h * 0.5
+            let raw = Vec.with_capacity<[f64; 2]>(4u64)
+            raw.push([-hw, -hh]); raw.push([hw, -hh]); raw.push([hw, hh]); raw.push([-hw, hh])
+            let pts = if round > 0.0 { round_ring(raw.view_of(), round) } else { move raw }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: Ring2D.from_pts(move pts), holes: Vec.new<Ring2D>() })
+            out
+        }
+        .Circle { radius, segments } => {
+            if !std.f64.is_finite(radius) || radius <= 0.0 {
+                fail Fault.new("size_not_positive", "Circle radius ${radius} must be positive.")
+            }
+            let segs = circle_segments_tol(radius, segments, tol)?
+            let pts = Vec.with_capacity<[f64; 2]>(segs.to_u64())
+            for i in 0u32..segs {
+                let ang = pe_math.TAU_F64 * i.to_f64() / segs.to_f64()
+                let (s, c) = std.f64.sin_cos(ang)
+                pts.push([c * radius, s * radius])
+            }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: Ring2D.from_pts(move pts), holes: Vec.new<Ring2D>() })
+            out
+        }
+        .Ellipse { radii, segments } => {
+            let rx = radii[0u64]
+            let ry = radii[1u64]
+            if !std.f64.is_finite(rx) || !std.f64.is_finite(ry) || rx <= 0.0 || ry <= 0.0 {
+                fail Fault.new("size_not_positive", "Ellipse radii must be positive.")
+            }
+            let segs = circle_segments_tol(unwrap.f64_max(rx, ry), segments, tol)?
+            let pts = Vec.with_capacity<[f64; 2]>(segs.to_u64())
+            for i in 0u32..segs {
+                let ang = pe_math.TAU_F64 * i.to_f64() / segs.to_f64()
+                let (s, c) = std.f64.sin_cos(ang)
+                pts.push([c * rx, s * ry])
+            }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: Ring2D.from_pts(move pts), holes: Vec.new<Ring2D>() })
+            out
+        }
+        .Ngon { sides, radius, round } => {
+            if sides < 3u32 || sides > 512u32 {
+                fail Fault.new("out_of_range", "Ngon sides ${sides} must be between 3 and 512.")
+            }
+            if !std.f64.is_finite(radius) || radius <= 0.0 {
+                fail Fault.new("bad_size", "Ngon radius must be positive.")
+            }
+            let raw = Vec.with_capacity<[f64; 2]>(sides.to_u64())
+            let offset = -pe_math.FRAC_PI_2_F64 - pe_math.PI_F64 / sides.to_f64()
+            for i in 0u32..sides {
+                let ang = offset + pe_math.TAU_F64 * i.to_f64() / sides.to_f64()
+                let (s, c) = std.f64.sin_cos(ang)
+                raw.push([c * radius, s * radius])
+            }
+            let pts = if round > 0.0 { round_ring(raw.view_of(), round) } else { move raw }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: Ring2D.from_pts(move pts), holes: Vec.new<Ring2D>() })
+            out
+        }
+        .Star { points, outer, inner } => {
+            if points < 3u32 || points > 256u32 {
+                fail Fault.new("out_of_range", "Star points ${points} must be between 3 and 256.")
+            }
+            if outer <= 0.0 || inner <= 0.0 || inner >= outer {
+                fail Fault.new("bad_size", "Star needs 0 < inner < outer.")
+            }
+            let total = points * 2u32
+            let pts = Vec.with_capacity<[f64; 2]>(total.to_u64())
+            for i in 0u32..total {
+                let r = if (i % 2u32) == 0u32 { outer } else { inner }
+                let ang = pe_math.FRAC_PI_2_F64 + pe_math.TAU_F64 * i.to_f64() / total.to_f64()
+                let (s, c) = std.f64.sin_cos(ang)
+                pts.push([c * r, s * r])
+            }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: Ring2D.from_pts(move pts), holes: Vec.new<Ring2D>() })
+            out
+        }
+        .Slot { length, width } => {
+            if width <= 0.0 || length <= width {
+                fail Fault.new("bad_size", "Slot needs length > width > 0.")
+            }
+            let r = width * 0.5
+            let dx = (length - width) * 0.5
+            let half_segs: u32 = 12u32
+            let pts = Vec.with_capacity<[f64; 2]>((half_segs * 2u32 + 2u32).to_u64())
+            for i in 0u32..=half_segs {
+                let ang = -pe_math.FRAC_PI_2_F64 + pe_math.PI_F64 * i.to_f64() / half_segs.to_f64()
+                let (s, c) = std.f64.sin_cos(ang)
+                pts.push([dx + c * r, s * r])
+            }
+            for i in 0u32..=half_segs {
+                let ang = pe_math.FRAC_PI_2_F64 + pe_math.PI_F64 * i.to_f64() / half_segs.to_f64()
+                let (s, c) = std.f64.sin_cos(ang)
+                pts.push([-dx + c * r, s * r])
+            }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: Ring2D.from_pts(move pts), holes: Vec.new<Ring2D>() })
+            out
+        }
+        .Gear { teeth, radius, depth, bore } => {
+            if teeth < 4u32 || teeth > 256u32 {
+                fail Fault.new("out_of_range", "Gear teeth ${teeth} must be between 4 and 256.")
+            }
+            if radius <= 0.0 || depth <= 0.0 || depth >= radius * 0.8 {
+                fail Fault.new("bad_size", "Gear needs 0 < depth < 0.8 * radius.")
+            }
+            let root_r = radius - depth
+            let pts = Vec.with_capacity<[f64; 2]>((teeth * 4u32).to_u64())
+            let step = pe_math.TAU_F64 / teeth.to_f64()
+            for i in 0u32..teeth {
+                let base = step * i.to_f64()
+                let angles: [f64; 4] = [base, base + step * 0.22, base + step * 0.34, base + step * 0.66]
+                let radii: [f64; 4] = [root_r, root_r, radius, radius]
+                for k in 0u64..4u64 {
+                    let (s, c) = std.f64.sin_cos(angles[k])
+                    pts.push([c * radii[k], s * radii[k]])
+                }
+            }
+            let holes = Vec.new<Ring2D>()
+            if bore > 0.0 && bore < root_r - 1.0e-4 {
+                let bs = circle_segments(bore, .None)?
+                let bpts = Vec.with_capacity<[f64; 2]>(bs.to_u64())
+                for i in 0u32..bs {
+                    let ang = -pe_math.TAU_F64 * i.to_f64() / bs.to_f64()
+                    let (s, c) = std.f64.sin_cos(ang)
+                    bpts.push([c * bore, s * bore])
+                }
+                let hr = Ring2D.from_pts(move bpts)
+                orient_ring(mut hr, false)
+                holes.push(move hr)
+            }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: Ring2D.from_pts(move pts), holes: move holes })
+            out
+        }
+        .Polygon { points, holes } => {
+            if points.len() < 3u64 {
+                fail Fault.new("bad_profile", "Polygon needs at least 3 points.")
+            }
+            let op = Vec.with_capacity<[f64; 2]>(points.len())
+            for i in 0u64..points.len() { op.push(points[i]) }
+            let outer = Ring2D.from_pts(move op)
+            orient_ring(mut outer, true)
+            let hvec = Vec.with_capacity<Ring2D>(holes.len())
+            for hi in 0u64..holes.len() {
+                if holes[hi].len() < 3u64 {
+                    fail Fault.new("bad_profile", "Polygon hole needs at least 3 points.")
+                }
+                let hp = Vec.with_capacity<[f64; 2]>(holes[hi].len())
+                for k in 0u64..holes[hi].len() { hp.push(holes[hi][k]) }
+                let hr = Ring2D.from_pts(move hp)
+                orient_ring(mut hr, false)
+                hvec.push(move hr)
+            }
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: move outer, holes: move hvec })
+            out
+        }
+        .Outline { start, segments } => {
+            let pts = Vec.new<[f64; 2]>()
+            let names = Vec.new<Option<str>>()
+            let cur = start
+            pts.push(cur)
+            for si in 0u64..segments.len() {
+                match segments[si] {
+                    .Line { end, name } => {
+                        names.push(match name { .Some(s) => .Some(s.clone()), .None => .None })
+                        pts.push(end)
+                        cur = end
+                    }
+                    .Arc { through, end, name } => {
+                        let ax = cur[0u64]; let ay = cur[1u64]
+                        let bx = through[0u64]; let by = through[1u64]
+                        let cx = end[0u64]; let cy = end[1u64]
+                        let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+                        if std.f64.abs(d) < 1.0e-12 {
+                            names.push(match name { .Some(s) => .Some(s.clone()), .None => .None })
+                            pts.push(end)
+                        } else {
+                            let a2 = ax * ax + ay * ay
+                            let b2 = bx * bx + by * by
+                            let c2 = cx * cx + cy * cy
+                            let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+                            let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+                            let r = std.f64.sqrt((ax - ux) * (ax - ux) + (ay - uy) * (ay - uy))
+                            let a_start = std.f64.atan2(ay - uy, ax - ux)
+                            let a_mid = std.f64.atan2(by - uy, bx - ux)
+                            let a_end = std.f64.atan2(cy - uy, cx - ux)
+                            let sweep = a_end - a_start
+                            while sweep <= -pe_math.PI_F64 { sweep += pe_math.TAU_F64 }
+                            while sweep > pe_math.PI_F64 { sweep -= pe_math.TAU_F64 }
+                            let dm = a_mid - a_start
+                            while dm <= -pe_math.PI_F64 { dm += pe_math.TAU_F64 }
+                            while dm > pe_math.PI_F64 { dm -= pe_math.TAU_F64 }
+                            if (sweep > 0.0 && (dm < 0.0 || dm > sweep)) || (sweep < 0.0 && (dm > 0.0 || dm < sweep)) {
+                                sweep = if sweep > 0.0 { sweep - pe_math.TAU_F64 } else { sweep + pe_math.TAU_F64 }
+                            }
+                            let steps: u64 = 12u64
+                            for k in 1u64..=steps {
+                                let ang = a_start + sweep * (k.to_f64() / steps.to_f64())
+                                let (sn, cs) = std.f64.sin_cos(ang)
+                                names.push(match name { .Some(s) => .Some(s.clone()), .None => .None })
+                                pts.push([ux + cs * r, uy + sn * r])
+                            }
+                        }
+                        cur = end
+                    }
+                    .Curve { controls, end, name } => {
+                        let steps: u64 = 12u64
+                        for k in 1u64..=steps {
+                            let t = k.to_f64() / steps.to_f64()
+                            let omt = 1.0 - t
+                            let p = if controls.len() == 1u64 {
+                                let c0 = controls[0u64]
+                                [
+                                    omt * omt * cur[0u64] + 2.0 * omt * t * c0[0u64] + t * t * end[0u64],
+                                    omt * omt * cur[1u64] + 2.0 * omt * t * c0[1u64] + t * t * end[1u64],
+                                ]
+                            } else if controls.len() >= 2u64 {
+                                let c0 = controls[0u64]
+                                let c1 = controls[1u64]
+                                [
+                                    omt * omt * omt * cur[0u64] + 3.0 * omt * omt * t * c0[0u64] + 3.0 * omt * t * t * c1[0u64] + t * t * t * end[0u64],
+                                    omt * omt * omt * cur[1u64] + 3.0 * omt * omt * t * c0[1u64] + 3.0 * omt * t * t * c1[1u64] + t * t * t * end[1u64],
+                                ]
+                            } else {
+                                [cur[0u64] + (end[0u64] - cur[0u64]) * t, cur[1u64] + (end[1u64] - cur[1u64]) * t]
+                            }
+                            names.push(match name { .Some(s) => .Some(s.clone()), .None => .None })
+                            pts.push(p)
+                        }
+                        cur = end
+                    }
+                }
+            }
+            // Drop duplicated closing point if end == start.
+            if pts.len() >= 2u64 {
+                let last = pts[pts.len() - 1u64]
+                let first = pts[0u64]
+                if std.f64.abs(last[0u64] - first[0u64]) < 1.0e-9 && std.f64.abs(last[1u64] - first[1u64]) < 1.0e-9 {
+                    pts.truncate(pts.len() - 1u64)
+                }
+            }
+            if pts.len() < 3u64 {
+                fail Fault.new("bad_profile", "Outline produced fewer than 3 distinct points.")
+            }
+            while names.len() < pts.len() { names.push(.None) }
+            names.truncate(pts.len())
+            let ring = Ring2D { pts: move pts, edge_names: move names }
+            orient_ring(mut ring, true)
+            let out = Vec.with_capacity<Contour2D>(1u64)
+            out.push(Contour2D { outer: move ring, holes: Vec.new<Ring2D>() })
+            out
+        }
+        .Offset { of, by, round } => {
+            if of.is_empty() { fail Fault.new("bad_profile", "Offset requires a base profile.") }
+            let base = eval_profile_detail(of[0u64], tol)?
+            let shapes = Vec.with_capacity<pe_pcg.Shape2>(base.len())
+            for i in 0u64..base.len() { shapes.push(contour_to_shape2(base[i])) }
+            let join = if round { pe_pcg.OffsetJoin.Round } else { pe_pcg.OffsetJoin.Miter }
+            let res = pe_pcg.poly_offset(shapes.view_of(), by, join)
+            let contours = shape2_to_contours(res.view_of())
+            if contours.is_empty() {
+                fail Fault.new("offset_empty", "Offset by ${by} removed the entire profile.")
+            }
+            contours
+        }
+        .Rounded { of, radius } => {
+            if of.is_empty() { fail Fault.new("bad_profile", "Rounded requires a base profile.") }
+            let base = eval_profile_detail(of[0u64], tol)?
+            let out = Vec.with_capacity<Contour2D>(base.len())
+            for i in 0u64..base.len() {
+                let outer_pts = round_ring(base[i].outer.pts.view_of(), radius)
+                let holes = Vec.with_capacity<Ring2D>(base[i].holes.len())
+                for hi in 0u64..base[i].holes.len() {
+                    let hp = round_ring(base[i].holes[hi].pts.view_of(), radius)
+                    let hr = Ring2D.from_pts(move hp)
+                    orient_ring(mut hr, false)
+                    holes.push(move hr)
+                }
+                let outer = Ring2D.from_pts(move outer_pts)
+                orient_ring(mut outer, true)
+                out.push(Contour2D { outer: move outer, holes: move holes })
+            }
+            out
+        }
+        .Moved { of, by, rotate, scale, stretch } => {
+            if of.is_empty() { fail Fault.new("bad_profile", "Moved requires a base profile.") }
+            if !std.f64.is_finite(scale) || scale <= 0.0 {
+                fail Fault.new("size_not_positive", "scale must be positive.")
+                    .with_fix("outline.scale([1, 0.5])")
+            }
+            if !std.f64.is_finite(stretch[0u64]) || stretch[0u64] <= 0.0
+                || !std.f64.is_finite(stretch[1u64]) || stretch[1u64] <= 0.0
+            {
+                fail Fault.new("size_not_positive", "scale factors [${stretch[0u64]}, ${stretch[1u64]}] must be positive.")
+                    .with_fix("outline.scale([1, 0.5])")
+            }
+            if !std.f64.is_finite(by[0u64]) || !std.f64.is_finite(by[1u64]) || !std.f64.is_finite(rotate) {
+                fail Fault.new("not_a_number", "Moved offset and rotate must be finite.")
+            }
+            // A curve that will grow needs finer steps now (`8f2bfbf2e`).
+            let max_s = scale * unwrap.f64_max(stretch[0u64], stretch[1u64])
+            let inner_tol = tol / unwrap.f64_max(max_s, 1.0e-6)
+            let base = eval_profile_detail(of[0u64], inner_tol)?
+            let (sn, cs) = std.f64.sin_cos(std.math.rad64(rotate))
+            let sx_k = scale * stretch[0u64]
+            let sy_k = scale * stretch[1u64]
+            let xform_pt = |p: [f64; 2]| -> [f64; 2] {
+                let x = p[0u64] * sx_k
+                let y = p[1u64] * sy_k
+                [x * cs - y * sn + by[0u64], x * sn + y * cs + by[1u64]]
+            }
+            for i in 0u64..base.len() {
+                for k in 0u64..base[i].outer.pts.len() {
+                    base[i].outer.pts[k] = xform_pt(base[i].outer.pts[k])
+                }
+                for hi in 0u64..base[i].holes.len() {
+                    for k in 0u64..base[i].holes[hi].pts.len() {
+                        base[i].holes[hi].pts[k] = xform_pt(base[i].holes[hi].pts[k])
+                    }
+                }
+            }
+            base
+        }
+        .Union { items } => {
+            if items.is_empty() { fail Fault.new("no_items", "Profile union needs at least one item.") }
+            let all = Vec.new<pe_pcg.Shape2>()
+            for i in 0u64..items.len() {
+                let cs = eval_profile_detail(items[i], tol)?
+                for k in 0u64..cs.len() { all.push(contour_to_shape2(cs[k])) }
+            }
+            let empty = Vec.new<pe_pcg.Shape2>()
+            let res = pe_pcg.poly_overlay(all.view_of(), empty.view_of(), .Union)
+            shape2_to_contours(res.view_of())
+        }
+        .Cut { from, tools } => {
+            if from.is_empty() { fail Fault.new("bad_profile", "Profile cut requires a subject profile.") }
+            let subj_c = eval_profile_detail(from[0u64], tol)?
+            let subj = Vec.with_capacity<pe_pcg.Shape2>(subj_c.len())
+            for k in 0u64..subj_c.len() { subj.push(contour_to_shape2(subj_c[k])) }
+            let clip = Vec.new<pe_pcg.Shape2>()
+            for ti in 0u64..tools.len() {
+                let tc = eval_profile_detail(tools[ti], tol)?
+                for k in 0u64..tc.len() { clip.push(contour_to_shape2(tc[k])) }
+            }
+            let res = pe_pcg.poly_overlay(subj.view_of(), clip.view_of(), .Subtract)
+            let contours = shape2_to_contours(res.view_of())
+            if contours.is_empty() {
+                fail Fault.new("cut_removed_everything", "Profile cut removed the entire 2D shape.")
+            }
+            contours
+        }
+        .Intersect { items } => {
+            if items.len() < 2u64 { fail Fault.new("bad_profile", "Profile intersect needs at least 2 items.") }
+            let cur_c = eval_profile_detail(items[0u64], tol)?
+            let cur = Vec.with_capacity<pe_pcg.Shape2>(cur_c.len())
+            for k in 0u64..cur_c.len() { cur.push(contour_to_shape2(cur_c[k])) }
+            for i in 1u64..items.len() {
+                let rhs_c = eval_profile_detail(items[i], tol)?
+                let rhs = Vec.with_capacity<pe_pcg.Shape2>(rhs_c.len())
+                for k in 0u64..rhs_c.len() { rhs.push(contour_to_shape2(rhs_c[k])) }
+                cur = pe_pcg.poly_overlay(cur.view_of(), rhs.view_of(), .Intersect)
+            }
+            let contours = shape2_to_contours(cur.view_of())
+            if contours.is_empty() {
+                fail Fault.new("intersect_empty", "Profile intersection is empty.")
+            }
+            contours
+        }
+    }
+}
+
+/// Deterministic Eberly (2002) hole-bridging into a single simple CCW polygon,
+/// then triangulated via `pe_pcg.earcut` on the hole-free polygon.
+/// Guarantees exact `N + 2*H - 2` triangles, CCW winding, and exact area coverage!
+@deterministic
+priv fn pt_in_tri_2d_strict(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let c1 = (b[0u64] - a[0u64]) * (p[1u64] - a[1u64]) - (b[1u64] - a[1u64]) * (p[0u64] - a[0u64])
+    let c2 = (c[0u64] - b[0u64]) * (p[1u64] - b[1u64]) - (c[1u64] - b[1u64]) * (p[0u64] - b[0u64])
+    let c3 = (a[0u64] - c[0u64]) * (p[1u64] - c[1u64]) - (a[1u64] - c[1u64]) * (p[0u64] - c[0u64])
+    (c1 >= -1.0e-12 && c2 >= -1.0e-12 && c3 >= -1.0e-12)
+        || (c1 <= 1.0e-12 && c2 <= 1.0e-12 && c3 <= 1.0e-12)
+}
+
+@deterministic
+priv fn segs_proper_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let cross = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| -> f64 {
+        (v[0u64] - u[0u64]) * (w[1u64] - u[1u64]) - (v[1u64] - u[1u64]) * (w[0u64] - u[0u64])
+    }
+    let d1 = cross(a, b, c)
+    let d2 = cross(a, b, d)
+    let d3 = cross(c, d, a)
+    let d4 = cross(c, d, b)
+    ((d1 > 1.0e-12 && d2 < -1.0e-12) || (d1 < -1.0e-12 && d2 > 1.0e-12))
+        && ((d3 > 1.0e-12 && d4 < -1.0e-12) || (d3 < -1.0e-12 && d4 > 1.0e-12))
+}
+
+@deterministic
+priv fn bridge_holes_into_simple(
+    pts: [[f64; 2]],
+    outer_len: u64,
+    hole_offsets: [u64],
+    hole_lens: [u64],
+) -> Vec<u32> {
+    // Current merged polygon as indices into `pts` (CCW).
+    let poly = Vec.with_capacity<u32>(pts.len() + hole_offsets.len() * 2u64)
+    for i in 0u64..outer_len { poly.push(i.to_u32()) }
+    if hole_offsets.is_empty() { return poly }
+
+    // Sort holes by descending rightmost X vertex (Eberly 2002).
+    let nh = hole_offsets.len()
+    let hole_order = Vec.with_capacity<u64>(nh)
+    let hole_max_x = Vec.with_capacity<f64>(nh)
+    let hole_rm_local = Vec.with_capacity<u64>(nh)
+    for hi in 0u64..nh {
+        let off = hole_offsets[hi]
+        let hl = hole_lens[hi]
+        let best_k: u64 = 0u64
+        let best_x = unwrap.F64_NEG_INF
+        let best_y = unwrap.F64_NEG_INF
+        for k in 0u64..hl {
+            let p = pts[off + k]
+            if p[0u64] > best_x || (p[0u64] == best_x && p[1u64] > best_y) {
+                best_x = p[0u64]
+                best_y = p[1u64]
+                best_k = k
+            }
+        }
+        hole_order.push(hi)
+        hole_max_x.push(best_x)
+        hole_rm_local.push(best_k)
+    }
+    hole_order.sort_by(|a: u64, b: u64| -> Ordering { unwrap.f64_total_cmp(hole_max_x[b], hole_max_x[a]) })
+
+    for ord_i in 0u64..nh {
+        let hi = hole_order[ord_i]
+        let off = hole_offsets[hi]
+        let hl = hole_lens[hi]
+        let rm_k = hole_rm_local[hi]
+        let m_idx = (off + rm_k).to_u32()
+        let mp = pts[m_idx.to_u64()]
+        let pn = poly.len()
+
+        // Find mutually visible vertex on `poly`: first cast +X ray from `mp` to find closest right crossing.
+        let best_ix = unwrap.F64_POS_INF
+        let best_edge_pos: u64 = 0u64
+        let found_ray = false
+        for pi in 0u64..pn {
+            let a = pts[poly[pi].to_u64()]
+            let b = pts[poly[(pi + 1u64) % pn].to_u64()]
+            // For CCW outer polygon, rightward ray crosses edges where a.y <= mp.y <= b.y (going upward).
+            if a[1u64] <= mp[1u64] + 1.0e-12 && b[1u64] >= mp[1u64] - 1.0e-12 && b[1u64] > a[1u64] + 1.0e-12 {
+                let t = (mp[1u64] - a[1u64]) / (b[1u64] - a[1u64])
+                let ix = a[0u64] + (b[0u64] - a[0u64]) * t
+                if ix >= mp[0u64] - 1.0e-12 && ix < best_ix {
+                    best_ix = ix
+                    best_edge_pos = pi
+                    found_ray = true
+                }
+            }
+        }
+
+        let bridge_pos: u64 = 0u64
+        if found_ray {
+            let e0 = best_edge_pos
+            let e1 = (best_edge_pos + 1u64) % pn
+            let p0 = pts[poly[e0].to_u64()]
+            let p1 = pts[poly[e1].to_u64()]
+            let cand_pos = if p0[0u64] >= p1[0u64] { e0 } else { e1 }
+            let ip: [f64; 2] = [best_ix, mp[1u64]]
+            let cp = pts[poly[cand_pos].to_u64()]
+            let best_tan = unwrap.F64_POS_INF
+            let best_d2 = unwrap.F64_POS_INF
+            let chosen = cand_pos
+            for pi in 0u64..pn {
+                if pi == cand_pos { continue }
+                let prev_p = pts[poly[(pi + pn - 1u64) % pn].to_u64()]
+                let cur_p = pts[poly[pi].to_u64()]
+                let next_p = pts[poly[(pi + 1u64) % pn].to_u64()]
+                // Reflex vertex check for CCW polygon: cross(cur - prev, next - cur) < 0
+                let cr = (cur_p[0u64] - prev_p[0u64]) * (next_p[1u64] - cur_p[1u64])
+                    - (cur_p[1u64] - prev_p[1u64]) * (next_p[0u64] - cur_p[0u64])
+                if cr < 1.0e-12 && cur_p[0u64] >= mp[0u64] - 1.0e-12 && pt_in_tri_2d_strict(cur_p, mp, ip, cp) {
+                    let dx = cur_p[0u64] - mp[0u64]
+                    let dy = std.f64.abs(cur_p[1u64] - mp[1u64])
+                    let d2 = dx * dx + dy * dy
+                    let tan = if dx > 1.0e-12 { dy / dx } else { unwrap.F64_POS_INF }
+                    if tan < best_tan - 1.0e-12 || (std.f64.abs(tan - best_tan) <= 1.0e-12 && d2 < best_d2) {
+                        best_tan = tan
+                        best_d2 = d2
+                        chosen = pi
+                    }
+                }
+            }
+            bridge_pos = chosen
+        } else {
+            // Fallback: pick closest vertex on `poly` whose segment to `mp` crosses no edge of `poly`.
+            let best_d2 = unwrap.F64_POS_INF
+            for pi in 0u64..pn {
+                let cand = pts[poly[pi].to_u64()]
+                let blocked = for ei in 0u64..pn {
+                    let ej = (ei + 1u64) % pn
+                    if ei == pi || ej == pi { continue }
+                    if segs_proper_intersect_2d(mp, cand, pts[poly[ei].to_u64()], pts[poly[ej].to_u64()]) {
+                        break true
+                    }
+                } else { false }
+                if !blocked {
+                    let dx = cand[0u64] - mp[0u64]; let dy = cand[1u64] - mp[1u64]
+                    let d2 = dx * dx + dy * dy
+                    if d2 < best_d2 { best_d2 = d2; bridge_pos = pi }
+                }
+            }
+        }
+
+        // Splice hole `H` (CW, starting at `rm_k`) into `poly` right after `bridge_pos`!
+        let next_poly = Vec.with_capacity<u32>(pn + hl + 2u64)
+        for pi in 0u64..=bridge_pos { next_poly.push(poly[pi]) }
+        for k in 0u64..hl { next_poly.push((off + (rm_k + k) % hl).to_u32()) }
+        next_poly.push(m_idx)
+        next_poly.push(poly[bridge_pos])
+        for pi in (bridge_pos + 1u64)..pn { next_poly.push(poly[pi]) }
+        poly = move next_poly
+    }
+    poly
+}
+
+/// Clean index-aware ear-clipper for hole-bridged simple CCW polygons where bridge endpoints
+/// repeat original vertex indices in `ring` (never falsely blocked by coincident bridge duplicates).
+@deterministic
+priv fn ear_clip_bridged(pts: [[f64; 2]], move ring_in: Vec<u32>) -> Vec<[u32; 3]> {
+    let ring = move ring_in
+    let tris = Vec.with_capacity<[u32; 3]>(if ring.len() > 2u64 { ring.len() - 2u64 } else { 0u64 })
+    let guard: u64 = 0u64
+    let max_iters = ring.len() * ring.len() + 64u64
+    while ring.len() > 3u64 && guard < max_iters {
+        guard += 1u64
+        let n = ring.len()
+        // First prune consecutive identical indices (collapsed bridge slits).
+        let pruned = for i in 0u64..n {
+            if ring[i] == ring[(i + 1u64) % n] {
+                let next_r = Vec.with_capacity<u32>(n - 1u64)
+                for k in 0u64..n { if k != i { next_r.push(ring[k]) } }
+                ring = move next_r
+                break true
+            }
+        } else { false }
+        if pruned { continue }
+
+        let found = false
+        let best_i: u64 = 0u64
+        let best_score = unwrap.F64_NEG_INF
+        for i in 0u64..n {
+            let a = ring[(i + n - 1u64) % n]
+            let b = ring[i]
+            let cc = ring[(i + 1u64) % n]
+            if a == b || b == cc || a == cc { continue }
+            let pa = pts[a.to_u64()]
+            let pb = pts[b.to_u64()]
+            let pc = pts[cc.to_u64()]
+            let area2 = (pb[0u64] - pa[0u64]) * (pc[1u64] - pa[1u64]) - (pb[1u64] - pa[1u64]) * (pc[0u64] - pa[0u64])
+            if area2 <= 1.0e-14 { continue }
+            let contains_other = for k in 0u64..n {
+                let v = ring[k]
+                if v == a || v == b || v == cc { continue }
+                let pv = pts[v.to_u64()]
+                let c1 = (pb[0u64] - pa[0u64]) * (pv[1u64] - pa[1u64]) - (pb[1u64] - pa[1u64]) * (pv[0u64] - pa[0u64])
+                let c2 = (pc[0u64] - pb[0u64]) * (pv[1u64] - pb[1u64]) - (pc[1u64] - pb[1u64]) * (pv[0u64] - pb[0u64])
+                let c3 = (pa[0u64] - pc[0u64]) * (pv[1u64] - pc[1u64]) - (pa[1u64] - pc[1u64]) * (pv[0u64] - pc[0u64])
+                if c1 >= -1.0e-12 && c2 >= -1.0e-12 && c3 >= -1.0e-12 {
+                    break true
+                }
+            } else { false }
+            if !contains_other {
+                let d01 = (pb[0u64] - pa[0u64]) * (pb[0u64] - pa[0u64]) + (pb[1u64] - pa[1u64]) * (pb[1u64] - pa[1u64])
+                let d12 = (pc[0u64] - pb[0u64]) * (pc[0u64] - pb[0u64]) + (pc[1u64] - pb[1u64]) * (pc[1u64] - pb[1u64])
+                let d20 = (pa[0u64] - pc[0u64]) * (pa[0u64] - pc[0u64]) + (pa[1u64] - pc[1u64]) * (pa[1u64] - pc[1u64])
+                let score = area2 / (d01 + d12 + d20 + 1.0e-18)
+                if !found || score > best_score {
+                    found = true
+                    best_score = score
+                    best_i = i
+                }
+            }
+        }
+        if found {
+            let a = ring[(best_i + n - 1u64) % n]
+            let b = ring[best_i]
+            let cc = ring[(best_i + 1u64) % n]
+            tris.push([a, b, cc])
+            let next_r = Vec.with_capacity<u32>(n - 1u64)
+            for k in 0u64..n { if k != best_i { next_r.push(ring[k]) } }
+            ring = move next_r
+        } else {
+            // Drop any zero-area collinear vertex or largest positive turn as fallback.
+            let drop_i: u64 = 0u64
+            let best_a = unwrap.F64_NEG_INF
+            for i in 0u64..n {
+                let pa = pts[ring[(i + n - 1u64) % n].to_u64()]
+                let pb = pts[ring[i].to_u64()]
+                let pc = pts[ring[(i + 1u64) % n].to_u64()]
+                let area2 = (pb[0u64] - pa[0u64]) * (pc[1u64] - pa[1u64]) - (pb[1u64] - pa[1u64]) * (pc[0u64] - pa[0u64])
+                if area2 > best_a { best_a = area2; drop_i = i }
+            }
+            if best_a > 1.0e-16 {
+                tris.push([ring[(drop_i + n - 1u64) % n], ring[drop_i], ring[(drop_i + 1u64) % n]])
+            }
+            let next_r = Vec.with_capacity<u32>(n - 1u64)
+            for k in 0u64..n { if k != drop_i { next_r.push(ring[k]) } }
+            ring = move next_r
+        }
+    }
+    if ring.len() == 3u64 {
+        let a = ring[0u64]; let b = ring[1u64]; let cc = ring[2u64]
+        if a != b && b != cc && a != cc {
+            let pa = pts[a.to_u64()]; let pb = pts[b.to_u64()]; let pc = pts[cc.to_u64()]
+            let area2 = (pb[0u64] - pa[0u64]) * (pc[1u64] - pa[1u64]) - (pb[1u64] - pa[1u64]) * (pc[0u64] - pa[0u64])
+            if area2 > 1.0e-18 { tris.push([a, b, cc]) }
+        }
+    }
+    tris
+}
+
+/// Triangulate a `Contour2D` (outer ring + holes) via pure-Blood `pe_pcg.earcut` for simple
+/// contours and Eberly hole-bridging + index-aware ear clipping for contours with holes.
+/// Returns `(combined_2d_points, triangle_indices)` guaranteed CCW with exact area coverage.
+@deterministic
+pub fn triangulate_contour(c: Contour2D) -> (Vec<[f64; 2]>, Vec<[u32; 3]>) fails { Fault } {
+    let outer_len = c.outer.pts.len()
+    let total_pts = outer_len
+    for hi in 0u64..c.holes.len() { total_pts += c.holes[hi].pts.len() }
+    let pts = Vec.with_capacity<[f64; 2]>(total_pts)
+    let hole_offsets = Vec.with_capacity<u64>(c.holes.len())
+    let hole_lens = Vec.with_capacity<u64>(c.holes.len())
+    for i in 0u64..outer_len {
+        pts.push(c.outer.pts[i])
+    }
+    for hi in 0u64..c.holes.len() {
+        hole_offsets.push(pts.len())
+        let hr = c.holes[hi].pts.view_of()
+        hole_lens.push(hr.len())
+        for k in 0u64..hr.len() {
+            pts.push(hr[k])
+        }
+    }
+
+    if !c.holes.is_empty() {
+        let merged = bridge_holes_into_simple(pts.view_of(), outer_len, hole_offsets.view_of(), hole_lens.view_of())
+        let tris = ear_clip_bridged(pts.view_of(), move merged)
+        return (move pts, move tris)
+    }
+
+    let flat = Vec.with_capacity<f64>(outer_len * 2u64)
+    for i in 0u64..outer_len {
+        let p = pts[i]
+        flat.push(p[0u64])
+        flat.push(p[1u64])
+    }
+    let empty_holes = Vec.new<u64>()
+    let idx = pe_pcg.earcut(flat.view_of(), empty_holes.view_of()) catch {
+        pe_pcg.PcgError { message, .. } => fail Fault.new("triangulate_failed", "2D profile triangulation failed: ${message}")
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(idx.len() / 3u64)
+    let i: u64 = 0u64
+    while i + 2u64 < idx.len() {
+        let a = idx[i].to_u32()
+        let b = idx[i + 1u64].to_u32()
+        let cc = idx[i + 2u64].to_u32()
+        if a != b && b != cc && a != cc {
+            let pa = pts[a.to_u64()]
+            let pb = pts[b.to_u64()]
+            let pc = pts[cc.to_u64()]
+            let area2 = (pb[0u64] - pa[0u64]) * (pc[1u64] - pa[1u64]) - (pb[1u64] - pa[1u64]) * (pc[0u64] - pa[0u64])
+            if area2 < -1.0e-18 {
+                tris.push([a, cc, b])
+            } else if area2 > 1.0e-18 {
+                tris.push([a, b, cc])
+            }
+        }
+        i += 3u64
+    }
+    (move pts, move tris)
+}

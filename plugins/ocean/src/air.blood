@@ -1,0 +1,109 @@
+/// Script-mediated sampled airflow filter (`plugins/ocean/src/air.rs`).
+/// Only horizontal mean feeds spectral sea-state forcing; gusts & vertical components are
+/// retained for diagnostics without altering wave energy.
+namespace pe_ocean
+
+@derive(Copy, Eq, Show)
+pub struct AirState {
+    pub active: bool
+    pub source_tick: u32
+    pub received_tick: u32
+    pub response_ticks: u32
+    pub mean: [f32; 3]
+    pub gust: [f32; 3]
+    pub applied: [f32; 2]
+    pub clipped: bool
+    pub rain: f32
+}
+
+pub fn AirState.empty() -> AirState {
+    AirState {
+        active: false
+        source_tick: 0u32
+        received_tick: 0u32
+        response_ticks: 0u32
+        mean: [0.0f32, 0.0f32, 0.0f32]
+        gust: [0.0f32, 0.0f32, 0.0f32]
+        applied: [0.0f32, 0.0f32]
+        clipped: false
+        rain: -1.0f32
+    }
+}
+
+@deterministic
+pub fn AirState.bind(
+    mut a: AirState,
+    tick: u32,
+    sea: [[f32; 4]],
+    enabled: bool,
+    source_tick: u32,
+    mean: [f32; 3],
+    gust: [f32; 3],
+    rain: f32,
+    response_ticks: u32,
+) -> bool {
+    let ok = !enabled || (source_tick <= tick && (!a.active || source_tick >= a.source_tick))
+    if ok {
+        if !a.active {
+            a.applied = [sea[0u64][2u64] * sea[1u64][0u64], sea[0u64][2u64] * sea[1u64][1u64]]
+        }
+        a.received_tick = tick
+        a.source_tick = source_tick
+        a.active = enabled
+        a.mean = mean
+        a.gust = gust
+        a.rain = rain
+        a.response_ticks = response_ticks
+    }
+    ok
+}
+
+@deterministic
+pub fn AirState.update(mut a: AirState, mut sea: [[f32; 4]]) {
+    a.clipped = false
+    if !a.active {
+        a.applied = [sea[0u64][2u64] * sea[1u64][0u64], sea[0u64][2u64] * sea[1u64][1u64]]
+        return
+    }
+    if a.rain >= 0.0f32 {
+        sea[5u64][3u64] = pe_math.f32_clamp(a.rain, 0.0f32, 1.0f32)
+    }
+    let b = bearing(a.mean[0u64], a.mean[2u64])
+    let cap: [f32; 2] = if b[2u64] > 50.0f32 {
+        a.clipped = true
+        [b[0u64] * 50.0f32, b[1u64] * 50.0f32]
+    } else {
+        [a.mean[0u64], a.mean[2u64]]
+    }
+    let gain = 1.0f32 / (1.0f32 + a.response_ticks.to_f32())
+    for i in 0u64..2u64 {
+        a.applied[i] = if a.response_ticks == 0u32 {
+            cap[i]
+        } else {
+            a.applied[i] + (cap[i] - a.applied[i]) * gain
+        }
+    }
+    let out = bearing(a.applied[0u64], a.applied[1u64])
+    sea[0u64][2u64] = std.f32.min(out[2u64], 50.0f32)
+    sea[1u64][0u64] = out[0u64]
+    sea[1u64][1u64] = out[1u64]
+}
+
+pub fn AirState.inspect_json(a: AirState, tick: u32, sea: [[f32; 4]]) -> str {
+    let wx = sea[1u64][0u64] * sea[0u64][2u64]
+    let wz = sea[1u64][1u64] * sea[0u64][2u64]
+    let rain_applied = a.active && a.rain >= 0.0f32
+    let active_s = if a.active { "true" } else { "false" }
+    let rain_s = if rain_applied { "true" } else { "false" }
+    let clip_s = if a.clipped { "true" } else { "false" }
+    let m0 = pe_codec.fmt_f32_shortest(a.mean[0u64])
+    let m1 = pe_codec.fmt_f32_shortest(a.mean[1u64])
+    let m2 = pe_codec.fmt_f32_shortest(a.mean[2u64])
+    let g0 = pe_codec.fmt_f32_shortest(a.gust[0u64])
+    let g1 = pe_codec.fmt_f32_shortest(a.gust[1u64])
+    let g2 = pe_codec.fmt_f32_shortest(a.gust[2u64])
+    let wx_s = pe_codec.fmt_f32_shortest(wx)
+    let wz_s = pe_codec.fmt_f32_shortest(wz)
+    let r_s = pe_codec.fmt_f32_shortest(sea[5u64][3u64])
+    "{\"active\":${active_s},\"clipped\":${clip_s},\"gust\":[${g0},${g1},${g2}],\"gustApplied\":false,\"mean\":[${m0},${m1},${m2}],\"rain\":${r_s},\"rainApplied\":${rain_s},\"receivedTick\":${a.received_tick},\"requested\":[${m0},0,${m2}],\"responseTicks\":${a.response_ticks},\"sourceTick\":${a.source_tick},\"tick\":${tick},\"verticalApplied\":false,\"wind\":[${wx_s},0,${wz_s}]}"
+}

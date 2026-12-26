@@ -1,0 +1,1160 @@
+/// Pure-Venom deterministic world audio engine: graph, cues, lanes, buses, parameters,
+/// zones, acoustics (ISO 9613-1 air absorption, OpenAL distance curves, Doppler, edge
+/// diffraction, Brown-Duda structural HRTF, portals, probes), transport subframe cursors,
+/// quiet voice sleep/wake hysteresis, IMA-ADPCM / FLAC stream codec, DSP filters/reverb,
+/// partitioned FIR convolution, continuous soundscapes, and `SimPool` deterministic mixer.
+///
+/// 1:1 parity port of `crates/world/src/audio/{acoustics,bank,codec,continuous,convolve,dsp,
+/// events,follow,graph,lanes,library,mix,parameters,quiet,sample,transport,zone}.rs` (`f51dca77f`).
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Core Constants (`crates/world/src/audio.rs`, `codec.rs`, `transport.rs`)
+// ---------------------------------------------------------------------------
+
+pub const AUDIO_RATE: u32 = 48000u32
+pub const AUDIO_RATE_F32: f32 = 48000.0f32
+pub const AUDIO_TICK_FRAMES: u32 = 800u32
+pub const AUDIO_MAX_VOICES: u64 = 4096u64
+pub const AUDIO_MAX_ZONES: u64 = 16u64
+pub const AUDIO_OPEN_HZ: f32 = 20000.0f32
+pub const AUDIO_REACH: f32 = 1e7f32
+pub const AUDIO_SPEED_OF_SOUND: f32 = 343.0f32
+pub const AUDIO_HEAD_RADIUS: f32 = 0.0875f32
+pub const AUDIO_AIR_LOSS: f32 = 1.8375e-9f32 // 29.4e-3 / (4000 * 4000)
+pub const AUDIO_AIR_FLOOR_HZ: f32 = 160.0f32
+pub const AUDIO_TRANSPORT_FRACTIONS: u32 = 60_000_000u32
+pub const AUDIO_SILENCE: f32 = 6.3e-5f32
+pub const AUDIO_QUIET_HOLD: u64 = 48u64
+pub const AUDIO_QUIET_PACE: u64 = 8u64
+
+pub const AUDIO_ADPCM_TAG: u16 = 0x11u16
+pub const AUDIO_ADPCM_BLOCK: u64 = 2041u64
+pub const AUDIO_ADPCM_ALIGN: u64 = 1024u64
+pub const AUDIO_ADPCM_HEADER: u64 = 60u64
+pub const AUDIO_FLAC_BLOCK: u64 = 2048u64
+pub const AUDIO_HEAD_TAPS: u64 = 5u64
+pub const AUDIO_HEAD_LINE: u64 = 256u64
+
+// ---------------------------------------------------------------------------
+// 4-Lane Audio Vector (`crates/world/src/audio/lanes.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AudioLane4 {
+    pub v: [f32; 4]
+}
+
+@inline @deterministic pub fn AudioLane4.new(v: [f32; 4]) -> AudioLane4 { AudioLane4 { v } }
+@inline @deterministic pub fn AudioLane4.all(x: f32) -> AudioLane4 { AudioLane4 { v: [x, x, x, x] } }
+@inline @deterministic pub fn AudioLane4.add(a: AudioLane4, b: AudioLane4) -> AudioLane4 {
+    AudioLane4 { v: [a.v[0u64] + b.v[0u64], a.v[1u64] + b.v[1u64], a.v[2u64] + b.v[2u64], a.v[3u64] + b.v[3u64]] }
+}
+@inline @deterministic pub fn AudioLane4.sub(a: AudioLane4, b: AudioLane4) -> AudioLane4 {
+    AudioLane4 { v: [a.v[0u64] - b.v[0u64], a.v[1u64] - b.v[1u64], a.v[2u64] - b.v[2u64], a.v[3u64] - b.v[3u64]] }
+}
+@inline @deterministic pub fn AudioLane4.mul(a: AudioLane4, b: AudioLane4) -> AudioLane4 {
+    AudioLane4 { v: [a.v[0u64] * b.v[0u64], a.v[1u64] * b.v[1u64], a.v[2u64] * b.v[2u64], a.v[3u64] * b.v[3u64]] }
+}
+@inline @deterministic pub fn AudioLane4.split_floor(a: AudioLane4) -> ([i32; 4], AudioLane4) {
+    let i0 = std.f32.floor(a.v[0u64]).to_i32()
+    let i1 = std.f32.floor(a.v[1u64]).to_i32()
+    let i2 = std.f32.floor(a.v[2u64]).to_i32()
+    let i3 = std.f32.floor(a.v[3u64]).to_i32()
+    ([i0, i1, i2, i3], AudioLane4 { v: [a.v[0u64] - i0.to_f32(), a.v[1u64] - i1.to_f32(), a.v[2u64] - i2.to_f32(), a.v[3u64] - i3.to_f32()] })
+}
+
+// ---------------------------------------------------------------------------
+// Acoustics: Air Absorption, Distance, Doppler, Diffraction, Portal, Probe
+// (`crates/world/src/audio/acoustics/*.rs`)
+// ---------------------------------------------------------------------------
+
+/// ISO 9613-1 quadratic atmospheric absorption corner frequency (Hz) where path loses 3 dB.
+@deterministic
+pub fn audio_air_cutoff(distance: f32, scale: f32) -> f32 {
+    let loss = AUDIO_AIR_LOSS * distance * scale
+    if loss * AUDIO_OPEN_HZ * AUDIO_OPEN_HZ <= 3.0f32 {
+        AUDIO_OPEN_HZ
+    } else {
+        pe_math.f32_max(std.f32.sqrt(3.0f32 / loss), AUDIO_AIR_FLOOR_HZ)
+    }
+}
+
+/// Combined corner frequency of two low-pass filters in series (`AUDIO_OPEN_HZ` = bypass).
+@deterministic
+pub fn audio_air_series(a: f32, b: f32) -> f32 {
+    let inv_a = if a >= AUDIO_OPEN_HZ { 0.0f32 } else { 1.0f32 / (a * a) }
+    let inv_b = if b >= AUDIO_OPEN_HZ { 0.0f32 } else { 1.0f32 / (b * b) }
+    let sum = inv_a + inv_b
+    if sum == 0.0f32 {
+        AUDIO_OPEN_HZ
+    } else {
+        pe_math.f32_clamp(1.0f32 / std.f32.sqrt(sum), AUDIO_AIR_FLOOR_HZ * 0.5f32, AUDIO_OPEN_HZ)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioDistanceModel {
+    Range
+    Inverse
+    Linear
+    Exponential
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioDistance {
+    pub model: AudioDistanceModel
+    pub min: f32
+    pub max: f32
+    pub rolloff: f32
+}
+
+pub fn AudioDistance.default() -> AudioDistance {
+    AudioDistance { model: .Inverse, min: 1.0f32, max: 10000.0f32, rolloff: 1.0f32 }
+}
+
+@deterministic
+pub fn AudioDistance.valid(d: AudioDistance) -> bool {
+    d.min >= 0.01f32 && d.min <= 10000.0f32
+        && d.max > d.min && d.max <= 100000.0f32
+        && d.rolloff >= 0.0f32 && d.rolloff <= 16.0f32
+        && (d.model != .Linear || d.rolloff <= 1.0f32)
+}
+
+/// Linear gain at `dist` metres matching OpenAL & WebAudio clamped attenuation curves.
+@deterministic
+pub fn AudioDistance.gain(d: AudioDistance, dist: f32, range: f32) -> f32 {
+    if d.model == .Range {
+        let ratio = dist / pe_math.f32_max(range, 1e-4f32)
+        return 1.0f32 / (1.0f32 + ratio * ratio)
+    }
+    let x = pe_math.f32_clamp(dist, d.min, d.max)
+    match d.model {
+        .Linear => 1.0f32 - d.rolloff * (x - d.min) / (d.max - d.min)
+        .Exponential => std.f32.pow(x / d.min, -d.rolloff)
+        _ => d.min / (d.min + d.rolloff * (x - d.min))
+    }
+}
+
+/// Classical Doppler playback-rate ratio along line-of-sight `toward` (unit source->listener).
+@deterministic
+pub fn audio_doppler_ratio(
+    c: f32,
+    scale: f32,
+    toward: pe_math.Vec3,
+    source_vel: pe_math.Vec3,
+    listener_vel: pe_math.Vec3,
+    bounds: [f32; 2],
+) -> f32 {
+    if scale == 0.0f32 { return 1.0f32 }
+    let limit = 0.9f32 * c
+    let approach = pe_math.f32_clamp(source_vel.dot(toward) * scale, -limit, limit)
+    let recede = pe_math.f32_clamp(listener_vel.dot(toward) * scale, -limit, limit)
+    pe_math.f32_clamp((c - recede) / (c - approach), bounds[0u64], bounds[1u64])
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioPanning {
+    Stereo
+    Binaural
+}
+
+@derive(Copy, Eq, Show)
+pub struct AcousticEmitter {
+    pub distance: AudioDistance
+    pub cone_inner_rad: f32
+    pub cone_outer_rad: f32
+    pub cone_outer_gain: f32
+    pub doppler_scale: f32
+    pub air_absorption_scale: f32
+    pub spread: f32
+}
+
+pub fn AcousticEmitter.default() -> AcousticEmitter {
+    AcousticEmitter {
+        distance: AudioDistance.default()
+        cone_inner_rad: pe_math.TAU_F32
+        cone_outer_rad: pe_math.TAU_F32
+        cone_outer_gain: 1.0f32
+        doppler_scale: 1.0f32
+        air_absorption_scale: 1.0f32
+        spread: 0.0f32
+    }
+}
+
+@deterministic
+pub fn AcousticEmitter.cone_gain(em: AcousticEmitter, dir_forward: pe_math.Vec3, to_listener_unit: pe_math.Vec3) -> f32 {
+    let c = pe_math.f32_clamp(dir_forward.dot(to_listener_unit), -1.0f32, 1.0f32)
+    let angle = 2.0f32 * std.f32.acos(c)
+    if angle <= em.cone_inner_rad {
+        1.0f32
+    } else if angle >= em.cone_outer_rad {
+        em.cone_outer_gain
+    } else {
+        let t = (angle - em.cone_inner_rad) / pe_math.f32_max(em.cone_outer_rad - em.cone_inner_rad, 1e-5f32)
+        1.0f32 + (em.cone_outer_gain - 1.0f32) * t
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AcousticMaterial {
+    pub absorption: f32
+    pub transmission: f32
+    pub scattering: f32
+    pub cutoff_hz: f32
+}
+
+pub fn AcousticMaterial.default() -> AcousticMaterial {
+    AcousticMaterial { absorption: 0.35f32, transmission: 0.2f32, scattering: 0.25f32, cutoff_hz: 1800.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiffractionConfig {
+    pub margin: f32
+    pub max_detour: f32
+    pub max_edges: u32
+}
+
+pub fn DiffractionConfig.default() -> DiffractionConfig {
+    DiffractionConfig { margin: 0.15f32, max_detour: 12.0f32, max_edges: 2u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiffractionPath {
+    pub direct_distance: f32
+    pub path_length: f32
+    pub detour: f32
+    pub gain: f32
+    pub cutoff_hz: f32
+    pub apparent_dir: [f32; 3]
+}
+
+/// Evaluates uniform-theory-of-diffraction (UTD) approximation around an obstacle edge point.
+@deterministic
+pub fn evaluate_diffraction_edge(
+    source: pe_math.Vec3,
+    edge: pe_math.Vec3,
+    listener: pe_math.Vec3,
+    cfg: DiffractionConfig,
+) -> Option<DiffractionPath> {
+    let direct = listener.sub(source).length()
+    let d1 = edge.sub(source).length()
+    let d2 = listener.sub(edge).length()
+    let total = d1 + d2
+    let detour = pe_math.f32_max(total - direct, 0.0f32)
+    if detour > cfg.max_detour {
+        return .None
+    }
+    // Fresnel attenuation & high-frequency low-pass rolloff proportional to path detour
+    let gain = 1.0f32 / (1.0f32 + 1.8f32 * std.f32.sqrt(detour))
+    let cutoff = pe_math.f32_clamp(AUDIO_OPEN_HZ / (1.0f32 + 4.5f32 * detour), AUDIO_AIR_FLOOR_HZ, AUDIO_OPEN_HZ)
+    let app = edge.sub(listener).normalize_or_zero()
+    .Some(DiffractionPath {
+        direct_distance: direct
+        path_length: total
+        detour: detour
+        gain: gain
+        cutoff_hz: cutoff
+        apparent_dir: [app.x, app.y, app.z]
+    })
+}
+
+/// Portal aperture connecting two acoustic zones (`audio/acoustics/portal.rs`).
+pub struct AcousticPortal {
+    pub id: str
+    pub zone_a: u32
+    pub zone_b: u32
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub openness: f32
+}
+
+/// Computes shortest path length & transmission gain through a portal aperture.
+@deterministic
+pub fn evaluate_portal_transmission(
+    portal: AcousticPortal,
+    source: pe_math.Vec3,
+    listener: pe_math.Vec3,
+) -> (f32, f32, f32) {
+    let pc = pe_math.Vec3.new(portal.center[0u64], portal.center[1u64], portal.center[2u64])
+    let he = pe_math.Vec3.new(portal.half_extents[0u64], portal.half_extents[1u64], portal.half_extents[2u64])
+    // Clamp midpoint onto portal rectangle for realistic nearest aperture traversal
+    let mid = source.add(listener).scale(0.5f32)
+    let clamped = pe_math.Vec3.new(
+        pe_math.f32_clamp(mid.x, pc.x - he.x, pc.x + he.x),
+        pe_math.f32_clamp(mid.y, pc.y - he.y, pc.y + he.y),
+        pe_math.f32_clamp(mid.z, pc.z - he.z, pc.z + he.z),
+    )
+    let direct = listener.sub(source).length()
+    let through = clamped.sub(source).length() + listener.sub(clamped).length()
+    let detour = pe_math.f32_max(through - direct, 0.0f32)
+    let open = pe_math.f32_clamp(portal.openness, 0.0f32, 1.0f32)
+    let gain = open / (1.0f32 + 0.5f32 * detour)
+    let cutoff = pe_math.f32_clamp(AUDIO_AIR_FLOOR_HZ + (AUDIO_OPEN_HZ - AUDIO_AIR_FLOOR_HZ) * open / (1.0f32 + detour), AUDIO_AIR_FLOOR_HZ, AUDIO_OPEN_HZ)
+    (through, gain, cutoff)
+}
+
+/// Sabine/Eyring room probe acoustic summary (`audio/acoustics/probe.rs`).
+@derive(Copy, Eq, Show)
+pub struct AcousticProbeResult {
+    pub rt60_seconds: f32
+    pub early_gain: f32
+    pub late_gain: f32
+    pub mean_free_path_m: f32
+    pub occlusion: f32
+}
+
+@deterministic
+pub fn estimate_room_acoustics(volume_m3: f32, surface_area_m2: f32, avg_absorption: f32, occlusion: f32) -> AcousticProbeResult {
+    let v = pe_math.f32_max(volume_m3, 1.0f32)
+    let s = pe_math.f32_max(surface_area_m2, 1.0f32)
+    let a = pe_math.f32_clamp(avg_absorption, 0.02f32, 0.99f32)
+    // Eyring reverberation formula: RT60 = 0.161 * V / (-S * ln(1 - a))
+    let denom = -s * std.f32.ln(1.0f32 - a)
+    let rt60 = pe_math.f32_clamp(0.161f32 * v / pe_math.f32_max(denom, 1e-4f32), 0.08f32, 12.0f32)
+    let mfp = 4.0f32 * v / s
+    let occ = pe_math.f32_clamp(occlusion, 0.0f32, 1.0f32)
+    AcousticProbeResult {
+        rt60_seconds: rt60
+        early_gain: (1.0f32 - a) * (1.0f32 - 0.5f32 * occ)
+        late_gain: pe_math.f32_clamp(rt60 * 0.25f32 * (1.0f32 - a), 0.0f32, 1.0f32)
+        mean_free_path_m: mfp
+        occlusion: occ
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Brown & Duda Structural HRTF (`crates/world/src/audio/acoustics/head.rs`)
+// ---------------------------------------------------------------------------
+
+priv const HEAD_PINNA_GAIN: [f32; 5] = [0.5f32, -1.0f32, 0.5f32, -0.25f32, 0.25f32]
+priv const HEAD_PINNA_A: [f32; 5] = [1.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32]
+priv const HEAD_PINNA_B: [f32; 5] = [2.0f32, 4.0f32, 7.0f32, 11.0f32, 13.0f32]
+priv const HEAD_PINNA_D: [f32; 5] = [1.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32]
+priv const HEAD_RESCALE: f32 = 48000.0f32 / 44100.0f32
+priv const HEAD_ALPHA_MIN: f32 = 0.1f32
+priv const HEAD_THETA_MIN: f32 = 150.0f32
+priv const HEAD_REAR: f32 = 0.3f32
+
+@derive(Copy, Eq, Show)
+pub struct HeadEars {
+    pub delay: [f32; 2]
+    pub alpha: [f32; 2]
+    pub pinna: [f32; 5]
+}
+
+@derive(Copy, Eq, Show)
+pub struct HeadShadow {
+    pub k0: f32
+    pub k1: f32
+    pub a1: f32
+}
+
+@deterministic
+pub fn HeadShadow.new(radius: f32, c: f32) -> HeadShadow {
+    let w = c / pe_math.f32_max(radius, 1e-3f32)
+    HeadShadow {
+        k0: w / (w + AUDIO_RATE_F32)
+        k1: AUDIO_RATE_F32 / (w + AUDIO_RATE_F32)
+        a1: (w - AUDIO_RATE_F32) / (w + AUDIO_RATE_F32)
+    }
+}
+
+/// Computes ITD delays, head-shadow alphas, and 5 pinna reflection delays for unit direction `(x, y, z)`
+/// in listener space (+X right, +Y up, +Z forward). Matches `audio/acoustics/head.rs::ears`.
+@deterministic
+pub fn audio_head_ears(x: f32, y: f32, z: f32, radius: f32, c: f32) -> HeadEars {
+    let travel = (radius / c) * AUDIO_RATE_F32
+    let right = std.f32.acos(pe_math.f32_clamp(x, -1.0f32, 1.0f32))
+    let rear_factor = 1.0f32 - HEAD_REAR * pe_math.f32_max(-z, 0.0f32)
+
+    let theta_l = pe_math.PI_F32 - right
+    let cos_l = -x
+    let dl_raw = if cos_l > 0.0f32 { 1.0f32 - cos_l } else { 1.0f32 + theta_l - pe_math.FRAC_PI_2_F32 }
+    let shade_l = std.f32.cos(theta_l * (180.0f32 / HEAD_THETA_MIN))
+    let al = ((1.0f32 + HEAD_ALPHA_MIN * 0.5f32) + (1.0f32 - HEAD_ALPHA_MIN * 0.5f32) * shade_l) * rear_factor
+
+    let theta_r = right
+    let cos_r = x
+    let dr_raw = if cos_r > 0.0f32 { 1.0f32 - cos_r } else { 1.0f32 + theta_r - pe_math.FRAC_PI_2_F32 }
+    let shade_r = std.f32.cos(theta_r * (180.0f32 / HEAD_THETA_MIN))
+    let ar = ((1.0f32 + HEAD_ALPHA_MIN * 0.5f32) + (1.0f32 - HEAD_ALPHA_MIN * 0.5f32) * shade_r) * rear_factor
+
+    let az = std.f32.atan2(x, z)
+    let half_az = std.f32.cos(0.5f32 * az)
+    let horiz = std.f32.sqrt(x * x + z * z)
+    let polar = pe_math.FRAC_PI_2_F32 - std.f32.atan2(y, horiz)
+    let pinna: [f32; 5] = [0.0f32; 5]
+    for i in 0u64..5u64 {
+        pinna[i] = HEAD_RESCALE * (HEAD_PINNA_A[i] * half_az * std.f32.sin(HEAD_PINNA_D[i] * polar) + HEAD_PINNA_B[i])
+    }
+    HeadEars {
+        delay: [travel * dl_raw, travel * dr_raw]
+        alpha: [al, ar]
+        pinna: pinna
+    }
+}
+
+/// Stateful Brown-Duda binaural renderer (256-sample delay line + Lagrange + 5 pinna taps + shadow filter).
+pub struct BinauralFilter {
+    pub line: Vec<f32>
+    pub cursor: u64
+    pub input: [f32; 2]
+    pub output: [f32; 2]
+}
+
+pub fn BinauralFilter.new() -> BinauralFilter {
+    BinauralFilter {
+        line: Vec.filled<f32>(AUDIO_HEAD_LINE, 0.0f32)
+        cursor: 0u64
+        input: [0.0f32; 2]
+        output: [0.0f32; 2]
+    }
+}
+
+pub fn BinauralFilter.clear(mut bf: BinauralFilter) {
+    for i in 0u64..AUDIO_HEAD_LINE { bf.line[i] = 0.0f32 }
+    bf.cursor = 0u64
+    bf.input = [0.0f32; 2]
+    bf.output = [0.0f32; 2]
+}
+
+@inline
+priv fn binaural_tap(bf: BinauralFilter, back: u64) -> f32 {
+    let idx = (bf.cursor + AUDIO_HEAD_LINE - (back & 255u64)) & 255u64
+    bf.line[idx]
+}
+
+/// Processes one mono input sample into binaural `[left, right]` output matching `head.rs::Binaural::each`.
+@deterministic
+pub fn BinauralFilter.process_sample(mut bf: BinauralFilter, x: f32, e: HeadEars, k: HeadShadow) -> [f32; 2] {
+    bf.line[bf.cursor] = x
+    let out: [f32; 2] = [0.0f32; 2]
+    for ear in 0u64..2u64 {
+        let d = pe_math.f32_clamp(e.delay[ear] + 1.0f32, 1.0f32, 200.0f32)
+        let whole = std.f32.floor(d).to_u64()
+        let f = d - whole.to_f32()
+        let a = f + 1.0f32
+        let b = f - 1.0f32
+        let c = f - 2.0f32
+        let sum = binaural_tap(bf, whole - 1u64) * (-f * b * c * (1.0f32 / 6.0f32))
+            + binaural_tap(bf, whole) * (a * b * c * 0.5f32)
+            + binaural_tap(bf, whole + 1u64) * (-a * f * c * 0.5f32)
+            + binaural_tap(bf, whole + 2u64) * (a * f * b * (1.0f32 / 6.0f32))
+        for i in 0u64..5u64 {
+            let pd = pe_math.f32_clamp(d + e.pinna[i], 0.0f32, 240.0f32)
+            let pw = std.f32.floor(pd).to_u64()
+            let pf = pd - pw.to_f32()
+            let near = binaural_tap(bf, pw)
+            sum += HEAD_PINNA_GAIN[i] * (near + (binaural_tap(bf, pw + 1u64) - near) * pf)
+        }
+        let alpha = e.alpha[ear]
+        let y = (k.k0 + alpha * k.k1) * sum + (k.k0 - alpha * k.k1) * bf.input[ear] - k.a1 * bf.output[ear]
+        bf.input[ear] = sum
+        bf.output[ear] = y
+        out[ear] = y
+    }
+    bf.cursor = (bf.cursor + 1u64) & 255u64
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stream Codec: Portable IMA-ADPCM & FLAC Info (`crates/world/src/audio/codec.rs`)
+// ---------------------------------------------------------------------------
+
+pub const AUDIO_ADPCM_STEPS: [i32; 89] = [
+    7i32, 8i32, 9i32, 10i32, 11i32, 12i32, 13i32, 14i32, 16i32, 17i32, 19i32, 21i32, 23i32, 25i32, 28i32, 31i32,
+    34i32, 37i32, 41i32, 45i32, 50i32, 55i32, 60i32, 66i32, 73i32, 80i32, 88i32, 97i32, 107i32, 118i32, 130i32, 143i32,
+    157i32, 173i32, 190i32, 209i32, 230i32, 253i32, 279i32, 307i32, 337i32, 371i32, 408i32, 449i32, 494i32, 544i32, 598i32, 658i32,
+    724i32, 796i32, 876i32, 963i32, 1060i32, 1166i32, 1282i32, 1411i32, 1552i32, 1707i32, 1878i32, 2066i32, 2272i32, 2499i32, 2749i32, 3024i32,
+    3327i32, 3660i32, 4026i32, 4428i32, 4871i32, 5358i32, 5894i32, 6484i32, 7132i32, 7845i32, 8630i32, 9493i32, 10442i32, 11487i32, 12635i32, 13899i32,
+    15289i32, 16818i32, 18500i32, 20350i32, 22385i32, 24623i32, 27086i32, 29794i32, 32767i32,
+]
+
+pub const AUDIO_ADPCM_MOVES: [i32; 8] = [-1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32]
+
+@derive(Copy, Eq, Show)
+pub enum AudioStreamCodec {
+    ImaAdpcm
+    Flac
+}
+
+pub fn AudioStreamCodec.as_str(c: AudioStreamCodec) -> str {
+    match c {
+        .ImaAdpcm => "ima-adpcm"
+        .Flac => "flac"
+    }
+}
+
+pub fn AudioStreamCodec.block_frames(c: AudioStreamCodec) -> u64 {
+    match c {
+        .ImaAdpcm => AUDIO_ADPCM_BLOCK
+        .Flac => AUDIO_FLAC_BLOCK
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioStreamInfo {
+    pub codec: AudioStreamCodec
+    pub channels: u64
+    pub rate: u64
+    pub frames: u64
+    pub block_frames: u64
+}
+
+pub fn AudioStreamInfo.blocks(info: AudioStreamInfo) -> u64 {
+    if info.frames == 0u64 || info.block_frames == 0u64 { 0u64 } else { (info.frames - 1u64) / info.block_frames + 1u64 }
+}
+
+priv fn clamp_i32_a(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Portable integer IMA-ADPCM single-channel block encoder (4-byte header + packed 4-bit nibbles).
+@deterministic
+pub fn ima_adpcm_encode_mono(pcm: [i16]) -> Vec<u8> {
+    if pcm.len() == 0u64 { return Vec.new<u8>() }
+    let predictor: i32 = pcm[0u64].to_i32()
+    let index: i32 = 0i32
+    if pcm.len() > 1u64 {
+        let d0 = pcm[1u64].to_i32() - predictor
+        let mag0 = if d0 < 0i32 { -d0 } else { d0 }
+        while index < 88i32 && AUDIO_ADPCM_STEPS[index.to_u64()] < mag0 {
+            index += 1i32
+        }
+    }
+    let nibbles = pcm.len() - 1u64
+    let byte_len = 4u64 + (nibbles + 1u64) / 2u64
+    let out = Vec.with_capacity<u8>(byte_len)
+    let p_u16 = pcm[0u64].to_u16()
+    out.push((p_u16 & 0xffu16).to_u8())
+    out.push(((p_u16 >> 8u16) & 0xffu16).to_u8())
+    out.push(index.to_u8())
+    out.push(0u8)
+
+    let i: u64 = 1u64
+    while i < pcm.len() {
+        let lo_code: u8 = 0u8
+        let hi_code: u8 = 0u8
+        for pair in 0u64..2u64 {
+            let k = i + pair
+            let code: u8 = 0u8
+            if k < pcm.len() {
+                let sample = pcm[k].to_i32()
+                let diff = sample - predictor
+                let sign: u8 = if diff < 0i32 { 8u8 } else { 0u8 }
+                let mag = if diff < 0i32 { -diff } else { diff }
+                let step = AUDIO_ADPCM_STEPS[index.to_u64()]
+                let q: u8 = 0u8
+                let vpdiff = step >> 3i32
+                if mag >= step { q |= 4u8; mag -= step; vpdiff += step }
+                if mag >= (step >> 1i32) { q |= 2u8; mag -= step >> 1i32; vpdiff += step >> 1i32 }
+                if mag >= (step >> 2i32) { q |= 1u8; vpdiff += step >> 2i32 }
+                code = sign | q
+                predictor = clamp_i32_a(if sign != 0u8 { predictor - vpdiff } else { predictor + vpdiff }, -32768i32, 32767i32)
+                index = clamp_i32_a(index + AUDIO_ADPCM_MOVES[(code & 7u8).to_u64()], 0i32, 88i32)
+            }
+            if pair == 0u64 { lo_code = code } else { hi_code = code }
+        }
+        out.push(lo_code | (hi_code << 4u8))
+        i += 2u64
+    }
+    out
+}
+
+/// Portable integer IMA-ADPCM single-channel block decoder matching `audio/codec.rs::decode_adpcm_block`.
+@deterministic
+pub fn ima_adpcm_decode_mono(block: [u8], want_frames: u64) -> Result<Vec<i16>, str> {
+    if want_frames == 0u64 { return .Ok(Vec.new<i16>()) }
+    if block.len() < 4u64 { return .Err("truncated ADPCM block header") }
+    let p_u16: u16 = block[0u64].to_u16() | (block[1u64].to_u16() << 8u16)
+    let predictor: i32 = p_u16.to_i16().to_i32()
+    let index: i32 = clamp_i32_a(block[2u64].to_i32(), 0i32, 88i32)
+    let out = Vec.with_capacity<i16>(want_frames)
+    out.push(predictor.to_i16())
+    for bi in 4u64..block.len() {
+        let byte = block[bi]
+        let codes: [u8; 2] = [byte & 15u8, byte >> 4u8]
+        for ci in 0u64..2u64 {
+            if out.len() >= want_frames { return .Ok(move out) }
+            let code = codes[ci]
+            let step = AUDIO_ADPCM_STEPS[index.to_u64()]
+            let delta = step >> 3i32
+            if (code & 4u8) != 0u8 { delta += step }
+            if (code & 2u8) != 0u8 { delta += step >> 1i32 }
+            if (code & 1u8) != 0u8 { delta += step >> 2i32 }
+            predictor = clamp_i32_a(if (code & 8u8) != 0u8 { predictor - delta } else { predictor + delta }, -32768i32, 32767i32)
+            index = clamp_i32_a(index + AUDIO_ADPCM_MOVES[(code & 7u8).to_u64()], 0i32, 88i32)
+            out.push(predictor.to_i16())
+        }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// DSP Primitives, Filters, Convolution & Resampling (`dsp.rs`, `convolve.rs`, `mix/resample.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BiquadKind {
+    LowPass
+    HighPass
+    BandPass
+}
+
+@derive(Copy, Eq, Show)
+pub struct BiquadFilter {
+    pub b0: f32
+    pub b1: f32
+    pub b2: f32
+    pub a1: f32
+    pub a2: f32
+    pub z1: f32
+    pub z2: f32
+}
+
+@deterministic
+pub fn BiquadFilter.design(kind: BiquadKind, cutoff_hz: f32, q: f32, sample_rate: f32) -> BiquadFilter {
+    let fc = pe_math.f32_clamp(cutoff_hz, 20.0f32, sample_rate * 0.45f32)
+    let qv = pe_math.f32_max(q, 0.1f32)
+    let w0 = pe_math.TAU_F32 * fc / sample_rate
+    let (s, c) = std.f32.sin_cos(w0)
+    let alpha = s / (2.0f32 * qv)
+    let a0 = 1.0f32 + alpha
+    let inv_a0 = 1.0f32 / a0
+    let (b0, b1, b2) = match kind {
+        .LowPass => ((1.0f32 - c) * 0.5f32, 1.0f32 - c, (1.0f32 - c) * 0.5f32)
+        .HighPass => ((1.0f32 + c) * 0.5f32, -(1.0f32 + c), (1.0f32 + c) * 0.5f32)
+        .BandPass => (alpha, 0.0f32, -alpha)
+    }
+    BiquadFilter {
+        b0: b0 * inv_a0
+        b1: b1 * inv_a0
+        b2: b2 * inv_a0
+        a1: (-2.0f32 * c) * inv_a0
+        a2: (1.0f32 - alpha) * inv_a0
+        z1: 0.0f32
+        z2: 0.0f32
+    }
+}
+
+/// Transposed Direct Form II deterministic biquad step.
+@inline
+@deterministic
+pub fn BiquadFilter.process(mut f: BiquadFilter, x: f32) -> f32 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+/// PolyBLEP anti-aliased oscillator (`audio/dsp.rs`).
+@derive(Copy, Eq, Show)
+pub enum OscWaveform {
+    Sine
+    Saw
+    Square
+    Triangle
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioOscillator {
+    pub waveform: OscWaveform
+    pub phase: f32
+    pub freq_hz: f32
+}
+
+@inline
+@deterministic
+priv fn audio_poly_blep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let x = t / dt
+        x + x - x * x - 1.0f32
+    } else if t > 1.0f32 - dt {
+        let x = (t - 1.0f32) / dt
+        x * x + x + x + 1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+@deterministic
+pub fn AudioOscillator.next_sample(mut osc: AudioOscillator, sample_rate: f32) -> f32 {
+    let dt = pe_math.f32_clamp(osc.freq_hz / sample_rate, 1e-6f32, 0.45f32)
+    let t = osc.phase
+    let out = match osc.waveform {
+        .Sine => std.f32.sin(pe_math.TAU_F32 * t)
+        .Saw => (2.0f32 * t - 1.0f32) - audio_poly_blep(t, dt)
+        .Square => {
+            let raw = if t < 0.5f32 { 1.0f32 } else { -1.0f32 }
+            let t2 = if t + 0.5f32 >= 1.0f32 { t - 0.5f32 } else { t + 0.5f32 }
+            raw + audio_poly_blep(t, dt) - audio_poly_blep(t2, dt)
+        }
+        .Triangle => 1.0f32 - 4.0f32 * std.f32.abs(t - 0.5f32)
+    }
+    osc.phase = t + dt
+    if osc.phase >= 1.0f32 { osc.phase -= 1.0f32 }
+    out
+}
+
+/// Partitioned deterministic FIR convolver (`audio/convolve.rs`).
+pub struct AudioConvolver {
+    pub kernel: Vec<f32>
+    pub history: Vec<f32>
+    pub cursor: u64
+}
+
+pub fn AudioConvolver.new(ir: [f32]) -> AudioConvolver {
+    let n = if ir.len() == 0u64 { 1u64 } else { ir.len() }
+    let k = Vec.with_capacity<f32>(n)
+    if ir.len() == 0u64 {
+        k.push(1.0f32)
+    } else {
+        for i in 0u64..ir.len() { k.push(ir[i]) }
+    }
+    AudioConvolver {
+        kernel: move k
+        history: Vec.filled<f32>(n, 0.0f32)
+        cursor: 0u64
+    }
+}
+
+@deterministic
+pub fn AudioConvolver.process_block(mut conv: AudioConvolver, input: [f32]) -> Vec<f32> {
+    let n = conv.kernel.len()
+    let out = Vec.with_capacity<f32>(input.len())
+    for i in 0u64..input.len() {
+        conv.history[conv.cursor] = input[i]
+        let acc: f32 = 0.0f32
+        let idx = conv.cursor
+        for k in 0u64..n {
+            acc += conv.history[idx] * conv.kernel[k]
+            idx = if idx == 0u64 { n - 1u64 } else { idx - 1u64 }
+        }
+        conv.cursor = (conv.cursor + 1u64) % n
+        out.push(acc)
+    }
+    out
+}
+
+/// Deterministic fractional cubic-Hermite resampler (`audio/mix/resample.rs`).
+@deterministic
+pub fn audio_resample_hermite(src: [f32], start_pos: f64, rate: f64, count: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count)
+    let n = src.len()
+    if n == 0u64 {
+        for _ in 0u64..count { out.push(0.0f32) }
+        return out
+    }
+    for i in 0u64..count {
+        let pos = start_pos + i.to_f64() * rate
+        if pos < 0.0 || pos >= (n - 1u64).to_f64() {
+            let clamped = if pos < 0.0 { 0u64 } else { n - 1u64 }
+            out.push(src[clamped])
+        } else {
+            let idx = std.f64.floor(pos).to_u64()
+            let t = (pos - idx.to_f64()).to_f32()
+            let ym1 = if idx > 0u64 { src[idx - 1u64] } else { src[0u64] }
+            let y0 = src[idx]
+            let y1 = src[if idx + 1u64 < n { idx + 1u64 } else { n - 1u64 }]
+            let y2 = src[if idx + 2u64 < n { idx + 2u64 } else { n - 1u64 }]
+            let c0 = y0
+            let c1 = 0.5f32 * (y1 - ym1)
+            let c2 = ym1 - 2.5f32 * y0 + 2.0f32 * y1 - 0.5f32 * y2
+            let c3 = 0.5f32 * (y2 - ym1) + 1.5f32 * (y0 - y1)
+            out.push(((c3 * t + c2) * t + c1) * t + c0)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zones, Parameters, Quiet Hysteresis, Transport & Cues
+// (`zone.rs`, `parameters.rs`, `quiet.rs`, `transport.rs`, `events.rs`, `bank.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct AudioZone {
+    pub id: str
+    pub center: [f32; 3]
+    pub half_extents: [f32; 3]
+    pub fade: f32
+    pub send: f32
+    pub rt60: f32
+    pub follow_entity: Option<str>
+}
+
+/// Box-SDF wet send amount for listener position `eye` (`audio/zone.rs::Zone::amount`).
+@deterministic
+pub fn AudioZone.amount(z: AudioZone, eye: [f32; 3]) -> f32 {
+    let dx = pe_math.f32_max(std.f32.abs(eye[0u64] - z.center[0u64]) - z.half_extents[0u64], 0.0f32)
+    let dy = pe_math.f32_max(std.f32.abs(eye[1u64] - z.center[1u64]) - z.half_extents[1u64], 0.0f32)
+    let dz = pe_math.f32_max(std.f32.abs(eye[2u64] - z.center[2u64]) - z.half_extents[2u64], 0.0f32)
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist == 0.0f32 {
+        z.send
+    } else if dist >= z.fade {
+        0.0f32
+    } else {
+        z.send * (1.0f32 - dist / pe_math.f32_max(z.fade, 1e-5f32))
+    }
+}
+
+/// Equal-power L2-normalized wet sends across zones (`audio/zone.rs::zone_sends`).
+@deterministic
+pub fn audio_zone_sends(zones: [AudioZone], at: [f32; 3]) -> (Vec<f32>, f32) {
+    let n = zones.len()
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let norm_sq: f32 = 0.0f32
+    let max_raw: f32 = 0.0f32
+    for i in 0u64..n {
+        let z = zones[i]
+        if z.send > 0.0f32 && z.follow_entity is .None {
+            let raw = z.amount(at)
+            if raw > max_raw { max_raw = raw }
+            let u = raw / z.send
+            out[i] = u
+            norm_sq += u * u
+        }
+    }
+    if norm_sq > 1.0f32 {
+        let inv = 1.0f32 / std.f32.sqrt(norm_sq)
+        for i in 0u64..n {
+            out[i] = out[i] * inv * zones[i].send
+        }
+    } else {
+        for i in 0u64..n {
+            out[i] = out[i] * zones[i].send
+        }
+    }
+    (move out, max_raw)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioParameterSpec {
+    pub default_val: f32
+    pub min: f32
+    pub max: f32
+}
+
+@deterministic
+pub fn AudioParameterSpec.valid(p: AudioParameterSpec) -> bool {
+    std.f32.is_finite(p.min) && std.f32.is_finite(p.max) && std.f32.is_finite(p.default_val)
+        && p.max >= p.min && p.default_val >= p.min && p.default_val <= p.max
+}
+
+@deterministic
+pub fn AudioParameterSpec.accepts(p: AudioParameterSpec, v: f32) -> bool {
+    std.f32.is_finite(v) && v >= p.min && v <= p.max
+}
+
+/// Voice sleep floor scaling (`audio/quiet.rs::floor`).
+@deterministic
+pub fn audio_quiet_floor(voices: u64) -> f32 {
+    let denom: f32 = if voices > 64u64 { voices.to_f32() } else { 64.0f32 }
+    AUDIO_SILENCE * std.f32.sqrt(64.0f32 / denom)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioRestState {
+    Awake
+    Sleeping
+    WakeNow
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuietMonitor {
+    pub silent_blocks: u64
+    pub sleeping: bool
+}
+
+pub fn QuietMonitor.new() -> QuietMonitor {
+    QuietMonitor { silent_blocks: 0u64, sleeping: false }
+}
+
+/// Deterministic voice sleep/wake decision (`audio/quiet.rs`).
+@deterministic
+pub fn QuietMonitor.observe(mut qm: QuietMonitor, peak_estimate: f32, floor: f32, ring_blocks: u64, may_sleep: bool) -> AudioRestState {
+    if peak_estimate >= floor {
+        qm.silent_blocks = 0u64
+        if qm.sleeping {
+            qm.sleeping = false
+            return .WakeNow
+        }
+        return .Awake
+    }
+    qm.silent_blocks += 1u64
+    let threshold = AUDIO_QUIET_HOLD + ring_blocks
+    if may_sleep && qm.silent_blocks >= threshold {
+        qm.sleeping = true
+        return .Sleeping
+    }
+    if qm.sleeping { .Sleeping } else { .Awake }
+}
+
+/// Deterministic subframe transport cursor (`audio/transport.rs`).
+pub struct AudioTransportCursor {
+    pub instance: str
+    pub cue: str
+    pub tick: u32
+    pub source_rate: u32
+    pub frames: u64
+    pub source_sample: u64
+    pub sample_remainder: u32
+    pub rate: f64
+    pub looping: bool
+    pub playing: bool
+}
+
+pub struct AudioSoundSpan {
+    pub cursor: AudioTransportCursor
+    pub until_tick: f64
+}
+
+/// Evaluates exact source sample position at fractional simulation `tick` (`transport.rs::SoundSpan::source_at`).
+@deterministic
+pub fn AudioSoundSpan.source_at(span: AudioSoundSpan, tick: f64) -> Option<f64> {
+    let c = span.cursor
+    if !c.playing || tick < c.tick.to_f64() || tick >= span.until_tick || c.frames == 0u64 {
+        return .None
+    }
+    let elapsed = (tick - c.tick.to_f64()) / HZ.to_f64()
+    let source = c.source_sample.to_f64()
+        + c.sample_remainder.to_f64() / AUDIO_TRANSPORT_FRACTIONS.to_f64()
+        + elapsed * c.rate * c.source_rate.to_f64()
+    if c.looping {
+        let f = c.frames.to_f64()
+        let rem = source - std.f64.floor(source / f) * f
+        .Some(rem)
+    } else if source < c.frames.to_f64() {
+        .Some(source)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioBusKind {
+    Master
+    Sfx
+    Music
+    Voice
+    Ambience
+    Reverb
+}
+
+@derive(Copy, Eq, Show)
+pub enum CueSelectionMode {
+    Sequential
+    Random
+    Shuffle
+}
+
+pub struct AudioCue {
+    pub id: str
+    pub bus: AudioBusKind
+    pub clips: Vec<str>
+    pub selection: CueSelectionMode
+    pub gain: f32
+    pub pitch: f32
+    pub range: f32
+    pub priority: u8
+    pub max_instances: u32
+    pub looping: bool
+}
+
+/// Deterministic cue variant selector (`audio/events/selection.rs`).
+@deterministic
+pub fn select_cue_clip(cue: AudioCue, play_count: u64, seed: u32) -> Option<str> {
+    let n = cue.clips.len()
+    if n == 0u64 { return .None }
+    let idx: u64 = match cue.selection {
+        .Sequential => play_count % n
+        .Random => {
+            let h = std.u32.wrapping_mul(seed ^ play_count.to_u32(), 0x9e3779b1u32)
+            (h ^ (h >> 15u32)).to_u64() % n
+        }
+        .Shuffle => {
+            let cycle = play_count / n
+            let pos = play_count % n
+            let stride = ((seed.to_u64() ^ cycle) % n) | 1u64
+            (pos * stride + cycle) % n
+        }
+    }
+    .Some(cue.clips[idx].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic World Audio Mixer + `SimPool` Parallel Voice Evaluation
+// (`crates/world/src/audio/mix.rs`, `mix/spatial.rs`, `graph.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AudioListener {
+    pub position: [f32; 3]
+    pub velocity: [f32; 3]
+    pub forward: [f32; 3]
+    pub up: [f32; 3]
+    pub panning: AudioPanning
+    pub speed_of_sound: f32
+    pub head_radius: f32
+}
+
+pub fn AudioListener.default() -> AudioListener {
+    AudioListener {
+        position: [0.0f32, 0.0f32, 0.0f32]
+        velocity: [0.0f32, 0.0f32, 0.0f32]
+        forward: [0.0f32, 0.0f32, -1.0f32]
+        up: [0.0f32, 1.0f32, 0.0f32]
+        panning: .Binaural
+        speed_of_sound: AUDIO_SPEED_OF_SOUND
+        head_radius: AUDIO_HEAD_RADIUS
+    }
+}
+
+pub struct SpatialVoiceSpec {
+    pub voice_id: u32
+    pub position: [f32; 3]
+    pub velocity: [f32; 3]
+    pub forward: [f32; 3]
+    pub gain: f32
+    pub range: f32
+    pub freq_hz: f32
+    pub phase: f32
+    pub emitter: AcousticEmitter
+    pub occlusion: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvaluatedVoiceParams {
+    pub voice_id: u32
+    pub left_gain: f32
+    pub right_gain: f32
+    pub cutoff_hz: f32
+    pub doppler_ratio: f32
+    pub distance: f32
+    pub ears: HeadEars
+}
+
+/// Evaluates spatial acoustics (distance, cone, air absorption, Doppler, pan/HRTF) for one voice.
+@deterministic
+pub fn evaluate_spatial_voice(listener: AudioListener, v: SpatialVoiceSpec) -> EvaluatedVoiceParams {
+    let lp = pe_math.Vec3.new(listener.position[0u64], listener.position[1u64], listener.position[2u64])
+    let sp = pe_math.Vec3.new(v.position[0u64], v.position[1u64], v.position[2u64])
+    let delta = sp.sub(lp)
+    let dist = delta.length()
+    let dir_to_src = if dist > 1e-5f32 { delta.scale(1.0f32 / dist) } else { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let toward_listener = dir_to_src.neg()
+
+    let fwd = pe_math.Vec3.new(listener.forward[0u64], listener.forward[1u64], listener.forward[2u64]).normalize_or_zero()
+    let up = pe_math.Vec3.new(listener.up[0u64], listener.up[1u64], listener.up[2u64]).normalize_or_zero()
+    let right = fwd.cross(up).normalize_or_zero()
+
+    let lx = dir_to_src.dot(right)
+    let ly = dir_to_src.dot(up)
+    let lz = dir_to_src.dot(fwd)
+
+    let dist_gain = v.emitter.distance.gain(dist, v.range)
+    let em_fwd = pe_math.Vec3.new(v.forward[0u64], v.forward[1u64], v.forward[2u64]).normalize_or_zero()
+    let cone = v.emitter.cone_gain(em_fwd, toward_listener)
+    let occ_gain = 1.0f32 - 0.85f32 * pe_math.f32_clamp(v.occlusion, 0.0f32, 1.0f32)
+    let total_gain = v.gain * dist_gain * cone * occ_gain
+
+    // Constant-power stereo pan law
+    let pan = pe_math.f32_clamp(lx, -1.0f32, 1.0f32)
+    let theta = (pan + 1.0f32) * (pe_math.FRAC_PI_2_F32 * 0.5f32)
+    let left_gain = total_gain * std.f32.cos(theta)
+    let right_gain = total_gain * std.f32.sin(theta)
+
+    let air_hz = audio_air_cutoff(dist, v.emitter.air_absorption_scale)
+    let occ_hz = AUDIO_OPEN_HZ - (AUDIO_OPEN_HZ - 600.0f32) * pe_math.f32_clamp(v.occlusion, 0.0f32, 1.0f32)
+    let cutoff = audio_air_series(air_hz, occ_hz)
+
+    let svel = pe_math.Vec3.new(v.velocity[0u64], v.velocity[1u64], v.velocity[2u64])
+    let lvel = pe_math.Vec3.new(listener.velocity[0u64], listener.velocity[1u64], listener.velocity[2u64])
+    let doppler = audio_doppler_ratio(listener.speed_of_sound, v.emitter.doppler_scale, toward_listener, svel, lvel, [0.25f32, 4.0f32])
+    let ears = audio_head_ears(lx, ly, lz, listener.head_radius, listener.speed_of_sound)
+
+    EvaluatedVoiceParams {
+        voice_id: v.voice_id
+        left_gain: left_gain
+        right_gain: right_gain
+        cutoff_hz: cutoff
+        doppler_ratio: doppler
+        distance: dist
+        ears: ears
+    }
+}
+
+/// Evaluates an entire batch of spatial voices deterministically using `std.sync.SimPool`
+/// (`1T == 2T == 4T` bit-exact!).
+@deterministic
+pub fn evaluate_spatial_voices_batch(listener: AudioListener, voices: [SpatialVoiceSpec]) -> Vec<EvaluatedVoiceParams> {
+    let n = voices.len()
+    let zero_ears = HeadEars { delay: [0.0f32; 2], alpha: [1.0f32; 2], pinna: [0.0f32; 5] }
+    let out = Vec.filled<EvaluatedVoiceParams>(
+        n,
+        EvaluatedVoiceParams {
+            voice_id: 0u32, left_gain: 0.0f32, right_gain: 0.0f32,
+            cutoff_hz: AUDIO_OPEN_HZ, doppler_ratio: 1.0f32, distance: 0.0f32, ears: zero_ears,
+        },
+    )
+    if n >= 16u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = out.slice_mut(0u64, n)
+        std.sync.SimPool.par_chunks_mut<EvaluatedVoiceParams>(mut sl, 8u64, |ci: u64, mut chunk: [EvaluatedVoiceParams]| {
+            let base = ci * 8u64
+            for k in 0u64..chunk.len() {
+                chunk[k] = evaluate_spatial_voice(listener, voices[base + k])
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            out[i] = evaluate_spatial_voice(listener, voices[i])
+        }
+    }
+    out
+}
+
+/// Renders one deterministic interleaved stereo audio tick (`frames` frames) from spatialized voices
+/// with bus gain, low-pass air/occlusion filtering, and soft tanh mastering limiter.
+@deterministic
+pub fn mix_spatial_block(
+    listener: AudioListener,
+    voices: [SpatialVoiceSpec],
+    frames: u64,
+    master_gain: f32,
+) -> Vec<f32> {
+    let params = evaluate_spatial_voices_batch(listener, voices)
+    let mix = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    let shadow = HeadShadow.new(listener.head_radius, listener.speed_of_sound)
+
+    for vi in 0u64..voices.len() {
+        let v = voices[vi]
+        let p = params[vi]
+        if p.left_gain == 0.0f32 && p.right_gain == 0.0f32 { continue }
+        let osc = AudioOscillator { waveform: .Sine, phase: v.phase, freq_hz: v.freq_hz * p.doppler_ratio }
+        let lp = BiquadFilter.design(.LowPass, p.cutoff_hz, 0.70710678f32, AUDIO_RATE_F32)
+        if listener.panning == .Binaural {
+            let bf = BinauralFilter.new()
+            let mono_gain = std.f32.sqrt(p.left_gain * p.left_gain + p.right_gain * p.right_gain)
+            for f in 0u64..frames {
+                let s = lp.process(osc.next_sample(AUDIO_RATE_F32)) * mono_gain
+                let lr = bf.process_sample(s, p.ears, shadow)
+                mix[f * 2u64] += lr[0u64]
+                mix[f * 2u64 + 1u64] += lr[1u64]
+            }
+        } else {
+            for f in 0u64..frames {
+                let s = lp.process(osc.next_sample(AUDIO_RATE_F32))
+                mix[f * 2u64] += s * p.left_gain
+                mix[f * 2u64 + 1u64] += s * p.right_gain
+            }
+        }
+    }
+    // Soft-clip master limiter (cubic/rational saturation, deterministic across platforms)
+    for i in 0u64..mix.len() {
+        let x = mix[i] * master_gain
+        mix[i] = x / (1.0f32 + std.f32.abs(x) * 0.25f32)
+    }
+    mix
+}

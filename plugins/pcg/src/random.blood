@@ -1,0 +1,408 @@
+/// Named counter-based random streams and spatial gradient noise
+/// (1:1 port of `plugins/pcg/src/gen/random.rs` + `SimPool` parallel batch noise).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const SPLITMIX_STEP: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+@derive(Eq)
+pub struct RandomState {
+    pub seed: u32
+    pub stream: str
+    pub cursor: u32
+}
+
+pub fn RandomState.new(seed: u32, stream: str, cursor: u32) -> RandomState {
+    RandomState { seed, stream: stream.clone(), cursor }
+}
+
+pub fn RandomState.clone_state(s: RandomState) -> RandomState {
+    RandomState { seed: s.seed, stream: s.stream.clone(), cursor: s.cursor }
+}
+
+pub fn RandomState.to_json(s: RandomState) -> std.json.Value {
+    let o = JObj.new()
+    o.put("seed", ju32(s.seed))
+    o.put("stream", jstr(s.stream))
+    o.put("cursor", ju32(s.cursor))
+    o.build()
+}
+
+pub fn RandomState.from_json(v: std.json.Value) -> RandomState fails { PcgError } {
+    jcheck_fields(v, ["seed", "stream", "cursor"], "RandomState")?
+    let .Some(seed) = jget_u64(v, "seed") else { fail pcg_err("RandomState requires seed") }
+    let stream = jget_str(v, "stream") ?? "main"
+    let cursor = (jget_u64(v, "cursor") ?? 0u64).to_u32()
+    RandomState { seed: seed.to_u32(), stream, cursor }
+}
+
+@derive(Eq)
+pub enum Distribution {
+    Uniform { min: f64, max: f64 }
+    Integer { min: i32, max: i32 }
+    Normal { mean: f64, deviation: f64 }
+    Weighted { weights: Vec<f64> }
+    Noise {
+        points: Vec<[f64; 2]>
+        wavelength: f64
+        octaves: u8
+        lacunarity: f64
+        persistence: f64
+    }
+}
+
+pub fn Distribution.from_json(v: std.json.Value) -> Distribution fails { PcgError } {
+    let .Some(ty) = jget_str(v, "type") else { fail pcg_err("Distribution requires type") }
+    if ty == "uniform" {
+        jcheck_fields(v, ["type", "min", "max"], "Distribution.uniform")?
+        return .Uniform { min: jget_f64(v, "min") ?? 0.0, max: jget_f64(v, "max") ?? 1.0 }
+    }
+    if ty == "integer" {
+        jcheck_fields(v, ["type", "min", "max"], "Distribution.integer")?
+        let .Some(lo) = jget_i64(v, "min") else { fail pcg_err("Integer distribution requires min") }
+        let .Some(hi) = jget_i64(v, "max") else { fail pcg_err("Integer distribution requires max") }
+        if lo < -2147483648i64 || hi > 2147483647i64 { fail pcg_err("Integer range out of i32 bounds") }
+        return .Integer { min: lo.to_i32(), max: hi.to_i32() }
+    }
+    if ty == "normal" {
+        jcheck_fields(v, ["type", "mean", "deviation"], "Distribution.normal")?
+        return .Normal { mean: jget_f64(v, "mean") ?? 0.0, deviation: jget_f64(v, "deviation") ?? 1.0 }
+    }
+    if ty == "weighted" {
+        jcheck_fields(v, ["type", "weights"], "Distribution.weighted")?
+        let .Some(wv) = jget(v, "weights") else { fail pcg_err("Weighted distribution requires weights") }
+        let .Some(ws) = j_as_f64_vec(wv) else { fail pcg_err("Invalid weights") }
+        return .Weighted { weights: move ws }
+    }
+    if ty == "noise" {
+        jcheck_fields(v, ["type", "points", "wavelength", "octaves", "lacunarity", "persistence"], "Distribution.noise")?
+        let .Some(pv) = jget(v, "points") else { fail pcg_err("Noise distribution requires points") }
+        let pts = Vec.new<[f64; 2]>()
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let .Some(p) = j_as_point2(items[i]) else { fail pcg_err("Invalid noise point") }
+                    pts.push(p)
+                }
+            }
+            _ => fail pcg_err("Noise points must be array")
+        }
+        return .Noise {
+            points: move pts
+            wavelength: jget_f64(v, "wavelength") ?? 1.0
+            octaves: (jget_u64(v, "octaves") ?? 1u64).to_u8()
+            lacunarity: jget_f64(v, "lacunarity") ?? 2.0
+            persistence: jget_f64(v, "persistence") ?? 0.5
+        }
+    }
+    fail pcg_err("Unknown distribution type $ty")
+}
+
+@derive(Eq)
+pub struct RandomRequest {
+    pub state: RandomState
+    pub count: Option<u64>
+    pub distribution: Distribution
+}
+
+pub fn RandomRequest.from_json(v: std.json.Value) -> RandomRequest fails { PcgError } {
+    jcheck_fields(v, ["state", "count", "distribution"], "RandomRequest")?
+    let .Some(sv) = jget(v, "state") else { fail pcg_err("RandomRequest requires state") }
+    let .Some(dv) = jget(v, "distribution") else { fail pcg_err("RandomRequest requires distribution") }
+    RandomRequest {
+        state: RandomState.from_json(sv)?
+        count: jget_u64(v, "count")
+        distribution: Distribution.from_json(dv)?
+    }
+}
+
+@derive(Eq)
+pub struct Draws {
+    pub values: Vec<f64>
+    pub next: RandomState
+    pub words: u32
+}
+
+pub fn Draws.to_json(d: Draws) -> std.json.Value {
+    let o = JObj.new()
+    o.put("values", jf64_list(d.values.view_of()))
+    o.put("next", d.next.to_json())
+    o.put("words", ju32(d.words))
+    o.build()
+}
+
+pub struct RandomStream {
+    pub state: RandomState
+    pub key: u64
+}
+
+/// SplitMix64 invertible output permutation, independent of host endianness.
+@overflow(wrap)
+@deterministic
+@inline
+pub fn scramble(v_in: u64) -> u64 {
+    let v = (v_in ^ (v_in >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    v = (v ^ (v >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    v ^ (v >> 31u64)
+}
+
+@deterministic
+pub fn RandomStream.new(move state: RandomState) -> RandomStream fails { PcgError } {
+    if !pe_plugin.valid_id(state.stream) {
+        fail pcg_err("Expected a stable random stream ID")
+    }
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("world.random.v1")
+    h.update_u32_le(state.seed)
+    h.update_str(state.stream)
+    let digest = h.finish_bytes()
+    let key: u64 = digest[0u64].to_u64()
+        | (digest[1u64].to_u64() << 8u64)
+        | (digest[2u64].to_u64() << 16u64)
+        | (digest[3u64].to_u64() << 24u64)
+        | (digest[4u64].to_u64() << 32u64)
+        | (digest[5u64].to_u64() << 40u64)
+        | (digest[6u64].to_u64() << 48u64)
+        | (digest[7u64].to_u64() << 56u64)
+    RandomStream { state: move state, key }
+}
+
+@overflow(wrap)
+@deterministic
+pub fn RandomStream.word(mut s: RandomStream) -> u64 fails { PcgError } {
+    if s.state.cursor == 0xffff_ffffu32 {
+        fail pcg_err("Random stream exhausted")
+    }
+    let i = s.state.cursor + 1u32
+    s.state.cursor = i
+    scramble(s.key + i.to_u64() * SPLITMIX_STEP)
+}
+
+@deterministic
+pub fn RandomStream.unit(mut s: RandomStream) -> f64 fails { PcgError } {
+    let w = s.word()?
+    (w >> 11u64).to_f64() * (1.0 / 9_007_199_254_740_992.0)
+}
+
+/// Exact Lemire unbiased integer draw matching Rust `RandomStream::integer` bit-for-bit.
+@overflow(wrap)
+@deterministic
+pub fn RandomStream.integer(mut s: RandomStream, min: i32, max: i32) -> i32 fails { PcgError } {
+    if min > max {
+        fail pcg_err("Expected min ≤ max")
+    }
+    let n = (max.to_i64() - min.to_i64() + 1i64).to_u64()
+    let neg_n = 0u64 - n
+    let threshold = neg_n % n
+    while true {
+        let w = s.word()?
+        let (lo, hi) = mul_u64_wide(w, n)
+        if lo >= threshold {
+            return (min.to_i64() + hi.to_i64()).to_i32()
+        }
+    }
+    min
+}
+
+@deterministic
+pub fn RandomStream.fork(s: RandomStream, index: u32) -> RandomStream {
+    let key = scramble(s.key ^ index.to_u64())
+    let hex = fmt_u64_hex16(key)
+    let branch_name = "branch.$hex"
+    RandomStream.new(RandomState {
+        seed: s.state.seed
+        stream: move branch_name
+        cursor: 0u32
+    }) catch {
+        PcgError { .. } => RandomStream { state: RandomState.new(s.state.seed, "branch", 0u32), key }
+    }
+}
+
+@overflow(wrap)
+@deterministic
+priv fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64u64 - r))
+}
+
+@overflow(wrap)
+@deterministic
+pub fn RandomStream.gradient(s: RandomStream, px: f64, py: f64, octave: u8) -> f64 {
+    let bx = std.f64.floor(px)
+    let by = std.f64.floor(py)
+    let dx_f = px - bx
+    let dy_f = py - by
+    let corners: [f64; 4] = [0.0; 4]
+    for i in 0u64..4u64 {
+        let dx = (i & 1u64).to_i64()
+        let dz = (i >> 1u64).to_i64()
+        let a = (bx.to_i64() + dx).to_u64()
+        let b = (by.to_i64() + dz).to_u64()
+        let key = s.key
+            ^ scramble(a)
+            ^ rotl64(scramble(b + SPLITMIX_STEP), 23u64)
+            ^ (octave.to_u64() * SPLITMIX_STEP)
+        let x = dx_f - dx.to_f64()
+        let z = dy_f - dz.to_f64()
+        let h = scramble(key) & 7u64
+        corners[i] = if h == 0u64 { x }
+            else if h == 1u64 { -x }
+            else if h == 2u64 { z }
+            else if h == 3u64 { -z }
+            else if h == 4u64 { (x + z) * FRAC_1_SQRT_2_F64 }
+            else if h == 5u64 { (-x + z) * FRAC_1_SQRT_2_F64 }
+            else if h == 6u64 { (x - z) * FRAC_1_SQRT_2_F64 }
+            else { (-x - z) * FRAC_1_SQRT_2_F64 }
+    }
+    let u = dx_f * dx_f * dx_f * (dx_f * (dx_f * 6.0 - 15.0) + 10.0)
+    let v = dy_f * dy_f * dy_f * (dy_f * (dy_f * 6.0 - 15.0) + 10.0)
+    let lo = corners[0u64] + u * (corners[1u64] - corners[0u64])
+    let hi = corners[2u64] + u * (corners[3u64] - corners[2u64])
+    lo + v * (hi - lo)
+}
+
+@deterministic
+pub fn eval_noise_point(
+    stream: RandomStream,
+    p: [f64; 2],
+    wavelength: f64,
+    octaves: u8,
+    lacunarity: f64,
+    persistence: f64,
+) -> f64 {
+    let px = p[0u64] / wavelength
+    let py = p[1u64] / wavelength
+    let sum = 0.0
+    let weight = 0.0
+    let amplitude = 1.0
+    for oct in 0u8..octaves {
+        sum += amplitude * stream.gradient(px, py, oct)
+        weight += amplitude
+        amplitude *= persistence
+        px *= lacunarity
+        py *= lacunarity
+    }
+    sum / weight
+}
+
+/// Deterministic `SimPool`-parallel spatial noise evaluator (bit-exact across 1/2/4/8 threads).
+@deterministic
+pub fn eval_noise_parallel(
+    state: RandomState,
+    points: [[f64; 2]],
+    wavelength: f64,
+    octaves: u8,
+    lacunarity: f64,
+    persistence: f64,
+) -> Vec<f64> fails { PcgError } {
+    let stream = RandomStream.new(state.clone_state())?
+    let n = points.len()
+    let out = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n { out.push(0.0) }
+    if n == 0u64 { return out }
+    let chunk: u64 = 64u64
+    std.sync.SimPool.par_chunks_mut<f64>(mut out.items.slice_mut(0u64, n), chunk, |chunk_idx, mut dst| {
+        let base = chunk_idx * chunk
+        for k in 0u64..dst.len() {
+            dst[k] = eval_noise_point(stream, points[base + k], wavelength, octaves, lacunarity, persistence)
+        }
+    })
+    out
+}
+
+@deterministic
+pub fn RandomRequest.draw(req: RandomRequest) -> Draws fails { PcgError } {
+    let stream = RandomStream.new(req.state.clone_state())?
+    let default_n = match req.distribution {
+        .Noise { points, .. } => points.len()
+        _ => 1u64
+    }
+    let n = req.count ?? default_n
+    if n < 1u64 || n > 8192u64 {
+        fail pcg_err("Expected 1–8192 draws")
+    }
+    let values = Vec.with_capacity<f64>(n)
+    match req.distribution {
+        .Uniform { min, max } => {
+            if !(min < max && std.f64.is_finite(max - min)) {
+                fail pcg_err("Expected finite min < max")
+            }
+            for _ in 0u64..n {
+                values.push(min + stream.unit()? * (max - min))
+            }
+        }
+        .Integer { min, max } => {
+            for _ in 0u64..n {
+                values.push(stream.integer(min, max)?.to_f64())
+            }
+        }
+        .Normal { mean, deviation } => {
+            if !(std.f64.is_finite(deviation) && deviation > 0.0 && std.f64.is_finite(mean)) {
+                fail pcg_err("Expected finite mean and positive deviation")
+            }
+            for _ in 0u64..n {
+                let u = 1.0 - stream.unit()?
+                let radius = std.f64.sqrt(-2.0 * std.f64.ln(u))
+                let angle = pe_math.TAU_F64 * stream.unit()?
+                values.push(mean + deviation * radius * dvec2_from_angle(angle).x)
+            }
+        }
+        .Weighted { weights } => {
+            if weights.is_empty() || weights.len() > 4096u64 {
+                fail pcg_err("Expected 1–4096 nonnegative weights")
+            }
+            let total = 0.0
+            let prefix = Vec.with_capacity<f64>(weights.len())
+            for i in 0u64..weights.len() {
+                let w = weights[i]
+                if w < 0.0 || !std.f64.is_finite(w) {
+                    fail pcg_err("Expected 1–4096 nonnegative weights")
+                }
+                total += w
+                prefix.push(total)
+            }
+            if !std.f64.is_finite(total) || total <= 0.0 {
+                fail pcg_err("Weights require a positive finite sum")
+            }
+            let hi_cap = f64_next_down(total)
+            for _ in 0u64..n {
+                let val = pe_math.f64_min(stream.unit()? * total, hi_cap)
+                // partition_point(|v| v <= val)
+                let lo: u64 = 0u64
+                let hi: u64 = prefix.len()
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2u64
+                    if prefix[mid] <= val { lo = mid + 1u64 } else { hi = mid }
+                }
+                values.push(lo.to_f64())
+            }
+        }
+        .Noise { points, wavelength, octaves, lacunarity, persistence } => {
+            if points.len() != n
+                || !std.f64.is_finite(wavelength) || wavelength < 0.001 || wavelength > 1.0e6
+                || octaves < 1u8 || octaves > 10u8
+                || !std.f64.is_finite(lacunarity) || lacunarity < 1.0 || lacunarity > 4.0
+                || !std.f64.is_finite(persistence) || persistence < 0.0 || persistence > 1.0
+            {
+                fail pcg_err("Expected XZ noise points within ±100 km, wavelength 0.001–1e6 m, 1–10 octaves, lacunarity 1–4 and persistence 0–1")
+            }
+            for i in 0u64..points.len() {
+                let p = points[i]
+                if !std.f64.is_finite(p[0u64]) || std.f64.abs(p[0u64]) > 100_000.0
+                    || !std.f64.is_finite(p[1u64]) || std.f64.abs(p[1u64]) > 100_000.0
+                {
+                    fail pcg_err("Expected XZ noise points within ±100 km, wavelength 0.001–1e6 m, 1–10 octaves, lacunarity 1–4 and persistence 0–1")
+                }
+            }
+            for i in 0u64..points.len() {
+                values.push(eval_noise_point(stream, points[i], wavelength, octaves, lacunarity, persistence))
+            }
+        }
+    }
+    for i in 0u64..values.len() {
+        if !std.f64.is_finite(values[i]) {
+            fail pcg_err("Distribution produced nonfinite output")
+        }
+    }
+    let words = stream.state.cursor - req.state.cursor
+    Draws { values: move values, next: move stream.state, words }
+}

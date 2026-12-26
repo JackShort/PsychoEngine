@@ -1,0 +1,201 @@
+/// Hydrostatic buoyancy and current drag calling `pe_plugin.WaterField` —
+/// 1:1 port of `crates/world/src/physics/fluid.rs`.
+namespace world
+
+priv struct FluidForces {
+    pub lift: f64
+    pub drag: f64
+    pub flow: pe_math.DVec3
+    pub moment: pe_math.DVec3
+    pub arm: pe_math.DVec3
+    pub resistance: pe_math.DMat3
+}
+
+priv fn FluidForces.zero() -> FluidForces {
+    FluidForces {
+        lift: 0.0
+        drag: 0.0
+        flow: pe_math.DVec3.zero()
+        moment: pe_math.DVec3.zero()
+        arm: pe_math.DVec3.zero()
+        resistance: pe_math.DMat3.zero()
+    }
+}
+
+priv fn FluidForces.add(
+    mut f: FluidForces,
+    s: pe_plugin.WaterSurfaceSample,
+    weight: f64,
+    offset: pe_math.DVec3,
+    gravity: pe_math.DVec3,
+    buoyancy: f64,
+) {
+    if weight <= 0.0 { return }
+    let lift = weight * s.density.to_f64() * buoyancy
+    let drag = weight * s.drag.to_f64()
+    let flow = s.velocity.as_dvec3().scale(drag)
+    f.lift += lift
+    f.drag += drag
+    f.flow = f.flow.add(flow)
+    f.arm = f.arm.add(offset.scale(drag))
+    f.moment = f.moment.add(offset.cross(flow.sub(gravity.scale(lift))))
+    let proj = pe_math.DMat3.from_cols(
+        offset.scale(offset.x),
+        offset.scale(offset.y),
+        offset.scale(offset.z),
+    )
+    let id_s = dmat3_scale(pe_math.DMat3.identity(), offset.length_squared())
+    let diff = pe_math.DMat3 {
+        x_axis: id_s.x_axis.sub(proj.x_axis)
+        y_axis: id_s.y_axis.sub(proj.y_axis)
+        z_axis: id_s.z_axis.sub(proj.z_axis)
+    }
+    f.resistance = dmat3_add(f.resistance, dmat3_scale(diff, drag))
+}
+
+priv fn fluid_waterline<W: pe_plugin.WaterField>(
+    field: W,
+    terrain: Terrain,
+    origin: pe_math.DVec3,
+    offset: pe_math.DVec3,
+    seconds: f32,
+) -> Option<pe_plugin.WaterSurfaceSample> {
+    let p = origin.add(offset).as_vec3()
+    let .Some(s) = pe_plugin.WaterField.sample(field, p, seconds) else { return .None }
+    if s.is_waterfall { return .None }
+    let n = pe_plugin.validate_water_sample(s) catch {
+        pe_plugin.PluginError.InvalidWaterSample => return .None
+        pe_plugin.PluginError.InvalidWaterPoint => return .None
+        pe_plugin.PluginError.InvalidId { .. } => return .None
+        pe_plugin.PluginError.DuplicatePlugin { .. } => return .None
+        pe_plugin.PluginError.CyclicDependency { .. } => return .None
+        pe_plugin.PluginError.MissingDependency { .. } => return .None
+        pe_plugin.PluginError.RestoreFailed { .. } => return .None
+        pe_plugin.PluginError.UnknownMethod { .. } => return .None
+        pe_plugin.PluginError.InvalidCommand { .. } => return .None
+        pe_plugin.PluginError.InvalidSchema { .. } => return .None
+        pe_plugin.PluginError.GrantDenied { .. } => return .None
+        pe_plugin.PluginError.GpuFailed { .. } => return .None
+        pe_plugin.PluginError.ValidationFailed { .. } => return .None
+    }
+    s.normal = n
+    if terrain.ground(p.x, p.z) is .Some(h) {
+        if h >= s.height { return .None }
+    }
+    .Some(s)
+}
+
+priv fn fluid_column<W: pe_plugin.WaterField>(
+    field: W,
+    terrain: Terrain,
+    origin: pe_math.DVec3,
+    com_world: pe_math.DVec3,
+    gravity: pe_math.DVec3,
+    buoyancy: f64,
+    seconds: f32,
+    offset: pe_math.DVec3,
+    extent: pe_math.DVec3,
+    weight: f64,
+    mut forces: FluidForces,
+) {
+    let .Some(s) = fluid_waterline(field, terrain, origin, offset, seconds) else { return }
+    let n = s.normal.as_dvec3()
+    let d = (s.height.to_f64() - origin.y - offset.y) * n.y
+    let proj = extent.dot(n)
+    let frac = pe_math.f64_clamp(0.5 + 0.5 * d / pe_math.f64_max(std.f64.abs(proj), 1.0e-10), 0.0, 1.0)
+    let center = offset.sub(extent.scale(dvec3_signum(proj) * (1.0 - frac)))
+    if weight * frac > 0.0 && !pe_plugin.WaterField.is_clipped(field, origin.add(center).as_vec3()) {
+        forces.add(s, weight * frac, center.sub(com_world), gravity, buoyancy)
+    }
+}
+
+/// Applies one substep of hydrostatic buoyancy & drag from a `pe_plugin.WaterField` to a rigid body.
+pub fn rigid_water_kick<W: pe_plugin.WaterField>(
+    mut r: Rigid,
+    gravity_in: pe_math.DVec3,
+    terrain: Terrain,
+    field: W,
+    seconds: f32,
+    dt: f64,
+) {
+    if !r.enabled || !r.is_dynamic() || r.buoyancy <= 0.0f32 { return }
+    let gravity = gravity_in.scale(r.gravity_scale.to_f64())
+    let origin = r.origin()
+    let com_world = r.q.mul_vec3(r.com)
+    let buoy = r.buoyancy.to_f64()
+    let forces = FluidForces.zero()
+
+    match r.shape {
+        .Sphere { radius } => {
+            let rad = radius.to_f64()
+            if fluid_waterline(field, terrain, origin, pe_math.DVec3.zero(), seconds) is .Some(s) {
+                let n = s.normal.as_dvec3()
+                let d = pe_math.f64_clamp((s.height.to_f64() - origin.y) * n.y, -rad, rad)
+                let f = (d + rad) / (2.0 * rad)
+                let vol = f * f * (3.0 - 2.0 * f)
+                let center = -0.75 * (rad - d) * (rad - d) / (2.0 * rad - d)
+                let off = n.scale(center)
+                if vol > 0.0 && !pe_plugin.WaterField.is_clipped(field, origin.add(off).as_vec3()) {
+                    forces.add(s, vol, off.sub(com_world), gravity, buoy)
+                }
+            }
+        }
+        .Box { half_extents } => {
+            let h = vec3_d(half_extents)
+            let basis = pe_math.DMat3.from_quat(r.q)
+            let row1 = dmat3_row(basis, 1u64).abs()
+            let up: u64 = if row1.x >= row1.y && row1.x >= row1.z {
+                0u64
+            } else if row1.y >= row1.z {
+                1u64
+            } else {
+                2u64
+            }
+            let axes: [pe_math.DVec3; 3] = [
+                basis.x_axis.scale(h.x),
+                basis.y_axis.scale(h.y),
+                basis.z_axis.scale(h.z),
+            ]
+            let u = axes[(up + 1u64) % 3u64]
+            let v = axes[(up + 2u64) % 3u64]
+            let g_pt: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834]
+            let g_wt: [f64; 3] = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0]
+            for ix in 0u64..3u64 {
+                for iy in 0u64..3u64 {
+                    let off = u.scale(g_pt[ix]).add(v.scale(g_pt[iy]))
+                    fluid_column(field, terrain, origin, com_world, gravity, buoy, seconds, off, axes[up], g_wt[ix] * g_wt[iy], mut forces)
+                }
+            }
+        }
+        .Capsule { radius, half_height } => {
+            let rad = radius.to_f64()
+            let hh = half_height.to_f64()
+            let axis = r.q.mul_vec3(pe_math.DVec3.unit_y())
+            let span = rad * std.f64.sqrt(2.0 / 3.0)
+            let extent = hh + rad / std.f64.sqrt(3.0)
+            let weight = (hh + rad) + 3.0 * extent
+            fluid_column(field, terrain, origin, com_world, gravity, buoy, seconds, pe_math.DVec3.zero(), axis.scale(hh + rad), (hh + rad) / weight, mut forces)
+            let lats: [pe_math.DVec3; 4] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_x().neg(), pe_math.DVec3.unit_z(), pe_math.DVec3.unit_z().neg()]
+            for li in 0u64..4u64 {
+                fluid_column(field, terrain, origin, com_world, gravity, buoy, seconds, r.q.mul_vec3(lats[li]).scale(span), axis.scale(extent), 0.75 * extent / weight, mut forces)
+            }
+        }
+        .Mesh { .. } => {}
+    }
+
+    if r.sleeping {
+        if forces.lift <= 1.00001 && forces.flow.length_squared() < 0.0001 && forces.moment.length_squared() < 0.0001 {
+            return
+        }
+        r.wake()
+    }
+    let accel = gravity.scale(1.0 - forces.lift).add(r.force.scale(r.mass_inv)).add(forces.flow).sub(r.w.cross(forces.arm))
+    let inv_ld = 1.0 / (1.0 + dt * (r.linear_damping.to_f64() + forces.drag))
+    r.v = r.v.add(accel.scale(dt)).scale(inv_ld)
+    if !dvec3_is_zero(r.moments) {
+        let torque = r.torque.add(forces.moment.sub(forces.arm.cross(r.v)).scale(1.0 / r.mass_inv))
+        let sc = 1.0 + dt * (r.angular_damping.to_f64() + 0.4 * forces.drag)
+        let res = dmat3_add(dmat3_scale(pe_math.DMat3.identity(), sc), dmat3_scale(r.inverse.mul_mat3(forces.resistance), dt / r.mass_inv))
+        r.w = dmat3_inverse(res).mul_vec3(r.w.add(r.inverse.mul_vec3(torque).scale(dt)))
+    }
+}

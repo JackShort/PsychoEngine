@@ -1,0 +1,1561 @@
+/// Unified simulation runtime (`DestructionState`, `DestructionSimPlugin: pe_plugin.SimPlugin`,
+/// `PluginState` canonical `b"PEDE"` v1/v2/v3 binary snapshot/restore/digest, floating-origin
+/// `@world_coord` `shift_frame`, level carry, dormancy, and all 44 Psychoscript methods).
+///
+/// 1:1 port of `plugins/destruction/src/sim.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+pub const SNAPSHOT_VERSION_V1: u32     = 1u32
+pub const SNAPSHOT_VERSION_WIDE: u32   = 2u32
+pub const SNAPSHOT_VERSION_WRECKS: u32 = 3u32
+pub const MAX_SNAPSHOT_COLLECTIONS: u64 = 4096u64
+pub const MAX_SNAPSHOT_NODES: u64       = 1048576u64
+pub const MAX_SNAPSHOT_CONFIG: u64      = 268435456u64
+
+/// Complete deterministic runtime state for `pe-destruction`.
+pub struct DestructionState {
+    /// Compiler-checked floating-origin anchor (`@world_coord` + `std.WorldPos`).
+    pub world_anchor: DestructionWorldAnchor
+    /// Authoritative simulation tick.
+    pub tick: u32
+    /// Active plugin configuration (`game.pluginConfigs["destruction"]`).
+    pub config: DestructionConfig
+    /// Authoritative destructible assemblies keyed by sorted entity ID.
+    pub collections: pe_codec.SortedMap<CollectionRuntime>
+    /// Authoritative node ownership bindings keyed by sorted entity ID.
+    pub nodes: pe_codec.SortedMap<NodeComponent>
+    /// Breakable models runtime (single-entity + Cluster Unions + cache tracks).
+    pub wrecks: Wrecks
+    /// Derived 128-byte WebGPU debris source packets (rebuilt on `post_physics` and `restore`).
+    pub debris_packets: Vec<DebrisPacket>
+    /// Embedded deterministic physics & terrain world for standalone / Wasm32 simulation.
+    pub physics: PhysicsWorld
+    /// Optional external ocean water height sample (zero coupling to `pe-ocean`).
+    pub water_sample: WaterHeightSample
+    /// Optional external atmosphere wind sample (zero coupling to `pe-atmosphere`).
+    pub atmo_sample: WindSampleOverride
+}
+
+pub fn DestructionState.default() -> DestructionState {
+    DestructionState {
+        world_anchor: DestructionWorldAnchor.zero()
+        tick: 0u32
+        config: DestructionConfig.default()
+        collections: pe_codec.SortedMap.new<CollectionRuntime>()
+        nodes: pe_codec.SortedMap.new<NodeComponent>()
+        wrecks: Wrecks.new()
+        debris_packets: Vec.new<DebrisPacket>()
+        physics: PhysicsWorld.new()
+        water_sample: WaterHeightSample.none()
+        atmo_sample: WindSampleOverride.none()
+    }
+}
+
+pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
+    let cols = pe_codec.SortedMap.new<CollectionRuntime>()
+    let ckeys = s.collections.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        let k = ckeys[i].clone()
+        if s.collections.get_view(k) is .Some(rt) { let _ = cols.insert(k, rt.duplicate()) }
+    }
+    let nds = pe_codec.SortedMap.new<NodeComponent>()
+    let nkeys = s.nodes.keys_cloned()
+    for i in 0u64..nkeys.len() {
+        let k = nkeys[i].clone()
+        if s.nodes.get_view(k) is .Some(n) { let _ = nds.insert(k, n.duplicate()) }
+    }
+    let pkts = Vec.with_capacity<DebrisPacket>(s.debris_packets.len())
+    for i in 0u64..s.debris_packets.len() { pkts.push(s.debris_packets[i]) }
+    let phys = PhysicsWorld.new()
+    phys.gravity = s.physics.gravity
+    phys.max_bodies = s.physics.max_bodies
+    phys.terrain = s.physics.terrain
+    let bkeys = s.physics.bodies.keys_cloned()
+    for i in 0u64..bkeys.len() {
+        let k = bkeys[i].clone()
+        if s.physics.bodies.get_view(k) is .Some(r) { let _ = phys.bodies.insert(k, r.duplicate()) }
+    }
+    let pkeys = s.physics.poses.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i].clone()
+        if s.physics.poses.get_view(k) is .Some(ep) { let _ = phys.poses.insert(k, ep.to_owned()) }
+    }
+    DestructionState {
+        world_anchor: s.world_anchor.clone()
+        tick: s.tick
+        config: s.config.duplicate()
+        collections: move cols
+        nodes: move nds
+        wrecks: s.wrecks.duplicate()
+        debris_packets: move pkts
+        physics: move phys
+        water_sample: s.water_sample
+        atmo_sample: s.atmo_sample
+    }
+}
+
+pub fn DestructionState.is_dormant(s: DestructionState) -> bool {
+    s.collections.len() == 0u64 && s.nodes.len() == 0u64 && s.wrecks.defs.len() == 0u64 && s.debris_packets.len() == 0u64
+}
+
+pub fn DestructionState.from_config(cfg: DestructionConfig) -> DestructionState fails { DestructionError } {
+    cfg.validate()?
+    let state = DestructionState.default()
+    state.config = cfg.duplicate()
+    for i in 0u64..cfg.assemblies.len() {
+        let asm = cfg.assemblies[i]
+        let rt = CollectionRuntime {
+            id: asm.id.clone()
+            collection: asm.collection.duplicate()
+            links: asm.links.duplicate()
+            dispatch: asm.dispatch.duplicate()
+            scheduled: asm.scheduled.duplicate()
+            history: asm.history.duplicate()
+            contact_tail: asm.contact_tail.duplicate()
+            fragment_policy: match asm.fragment_policy { .Some(v) => .Some(v.duplicate()), .None => .None }
+            debris: match asm.debris { .Some(v) => .Some(v.duplicate()), .None => .None }
+            submerged: PartSet.default()
+            cached_graph: .None
+        }
+        rt.normalize()
+        let _ = state.collections.insert(asm.id.clone(), move rt)
+    }
+    state.rebuild_derived()
+    state
+}
+
+pub fn DestructionState.add_collection(mut s: DestructionState, move rt: CollectionRuntime) {
+    let id = rt.id.clone()
+    rt.normalize()
+    let _ = s.collections.insert(move id, move rt)
+    s.rebuild_derived()
+}
+
+pub fn DestructionState.add_node(mut s: DestructionState, id: str, move node: NodeComponent) {
+    if node.owner is .Some(own) {
+        if s.collections.get_view(own) is .Some(rt) {
+            node.members.fit(rt.size().parts)
+        }
+    }
+    let _ = s.nodes.insert(id.clone(), move node)
+}
+
+pub fn DestructionState.rebuild_derived(mut s: DestructionState) {
+    let cap0 = s.config.max_debris_packets.to_u64()
+    let cap = if cap0 < MAX_DEBRIS_PACKETS { cap0 } else { MAX_DEBRIS_PACKETS }
+    let wsrcs = s.wrecks.debris_sources()
+    s.debris_packets = rebuild_debris_packets(
+        s.collections,
+        wsrcs.view_of(),
+        s.tick,
+        cap,
+        s.config.max_debris_fragments,
+        s.config.default_wind,
+    )
+}
+
+pub fn DestructionState.sync_world_anchor(mut s: DestructionState) {
+    let rests = Vec.new<std.WorldPos>()
+    let hpts = Vec.new<std.WorldPos>()
+    let cpts = Vec.new<std.WorldPos>()
+    let floors = Vec.new<std.WorldPos>()
+    let ckeys = s.collections.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        let .Some(rt) = s.collections.get_view(ckeys[i]) else { continue }
+        if rt.collection.support is .None {
+            let r = rt.collection.rest
+            rests.push(std.WorldPos.new(r[0u64].to_f64(), r[1u64].to_f64(), r[2u64].to_f64()))
+        }
+        let n = if rt.history.kind.len() < rt.history.point.len() { rt.history.kind.len() } else { rt.history.point.len() }
+        for k in 0u64..n {
+            if rt.history.kind[k] != 0u32 {
+                let p = rt.history.point[k]
+                hpts.push(std.WorldPos.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
+            }
+        }
+        let cn = rt.contact_tail.x.len()
+        for k in 0u64..cn {
+            cpts.push(std.WorldPos.new(
+                rt.contact_tail.x[k].to_f64(),
+                if k < rt.contact_tail.y.len() { rt.contact_tail.y[k].to_f64() } else { 0.0f64 },
+                if k < rt.contact_tail.z.len() { rt.contact_tail.z[k].to_f64() } else { 0.0f64 },
+            ))
+        }
+        if rt.debris is .Some(d) {
+            floors.push(std.WorldPos.new(0.0f64, d.floor.to_f64(), 0.0f64))
+        }
+    }
+    let pkts = Vec.with_capacity<std.WorldPos>(s.debris_packets.len())
+    for i in 0u64..s.debris_packets.len() {
+        let p = s.debris_packets[i].rows[0u64]
+        pkts.push(std.WorldPos.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
+    }
+    let wpts = Vec.with_capacity<std.WorldPos>(s.wrecks.log.rows.len())
+    for i in 0u64..s.wrecks.log.rows.len() {
+        let p = s.wrecks.log.rows[i].point
+        wpts.push(std.WorldPos.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
+    }
+    let wfpts = Vec.with_capacity<std.WorldPos>(s.wrecks.fields.len())
+    for i in 0u64..s.wrecks.fields.len() {
+        let p = s.wrecks.fields[i].field.point
+        wfpts.push(std.WorldPos.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
+    }
+    s.world_anchor.collection_rests = move rests
+    s.world_anchor.history_points = move hpts
+    s.world_anchor.contact_tail_points = move cpts
+    s.world_anchor.debris_floors = move floors
+    s.world_anchor.packet_origins = move pkts
+    s.world_anchor.wreck_break_points = move wpts
+    s.world_anchor.wreck_field_points = move wfpts
+}
+
+/// Shift every world-space coordinate in assemblies, history, contact tails, debris packets,
+/// breakable logs/fields, embedded physics world, and `@world_coord` anchor by `delta` metres.
+pub fn DestructionState.shift_all(mut s: DestructionState, delta: [f32; 3]) {
+    s.sync_world_anchor()
+    let neg_wp = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+    std.WorldCoord.shift_frame(mut s.world_anchor, neg_wp)
+    let ckeys = s.collections.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        let id = ckeys[i].clone()
+        let .Some(rt) = s.collections.remove(id) else { continue }
+        if rt.collection.support is .None {
+            rt.collection.rest[0u64] = rt.collection.rest[0u64] + delta[0u64]
+            rt.collection.rest[1u64] = rt.collection.rest[1u64] + delta[1u64]
+            rt.collection.rest[2u64] = rt.collection.rest[2u64] + delta[2u64]
+        }
+        let n = if rt.history.kind.len() < rt.history.point.len() { rt.history.kind.len() } else { rt.history.point.len() }
+        for k in 0u64..n {
+            if rt.history.kind[k] != 0u32 {
+                let p = rt.history.point[k]
+                rt.history.point[k] = [p[0u64] + delta[0u64], p[1u64] + delta[1u64], p[2u64] + delta[2u64]]
+            }
+        }
+        for k in 0u64..rt.contact_tail.x.len() { rt.contact_tail.x[k] = rt.contact_tail.x[k] + delta[0u64] }
+        for k in 0u64..rt.contact_tail.y.len() { rt.contact_tail.y[k] = rt.contact_tail.y[k] + delta[1u64] }
+        for k in 0u64..rt.contact_tail.z.len() { rt.contact_tail.z[k] = rt.contact_tail.z[k] + delta[2u64] }
+        if rt.debris is .Some(dv) {
+            let d = dv.duplicate()
+            d.floor = d.floor + delta[1u64]
+            rt.debris = .Some(move d)
+        }
+        let _ = s.collections.insert(id, move rt)
+    }
+    for i in 0u64..s.debris_packets.len() {
+        let pkt = s.debris_packets[i]
+        pkt.rows[0u64][0u64] = pkt.rows[0u64][0u64] + delta[0u64]
+        pkt.rows[0u64][1u64] = pkt.rows[0u64][1u64] + delta[1u64]
+        pkt.rows[0u64][2u64] = pkt.rows[0u64][2u64] + delta[2u64]
+        pkt.rows[5u64][0u64] = pkt.rows[5u64][0u64] + delta[1u64]
+        s.debris_packets[i] = pkt
+    }
+    s.wrecks.shift(delta)
+    s.physics.shift_frame(delta)
+}
+
+priv fn collection_is_small(rt: CollectionRuntime) -> bool {
+    rt.size().small()
+        && !rt.collection.split
+        && rt.dispatch.last_payload.len() == PAYLOAD_WORDS
+        && rt.scheduled.slots() == S
+        && rt.scheduled.active_hi == 0u32
+        && match rt.debris {
+            .Some(d) => d.materials.len() <= DEBRIS_PALETTE
+            .None => true
+        }
+}
+
+// ============================================================================
+// Canonical Binary Snapshot Writer / Reader (`b"PEDE"` v1, v2 wide, v3 wrecks)
+// ============================================================================
+
+priv struct SnapWriter {
+    pub out: Vec<u8>
+    pub wide: bool
+}
+
+priv fn SnapWriter.new(wide: bool) -> SnapWriter {
+    SnapWriter { out: Vec.with_capacity<u8>(4096u64), wide }
+}
+
+priv fn SnapWriter.bytes(mut w: SnapWriter, bs: [u8]) {
+    for i in 0u64..bs.len() { w.out.push(bs[i]) }
+}
+
+priv fn SnapWriter.bool(mut w: SnapWriter, v: bool) {
+    w.out.push(if v { 1u8 } else { 0u8 })
+}
+
+priv fn SnapWriter.u32(mut w: SnapWriter, v: u32) {
+    w.out.push((v & 0xffu32).to_u8())
+    w.out.push(((v >> 8u32) & 0xffu32).to_u8())
+    w.out.push(((v >> 16u32) & 0xffu32).to_u8())
+    w.out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn SnapWriter.f32(mut w: SnapWriter, v: f32) {
+    w.u32(std.f32.to_bits(canon_f32(v)))
+}
+
+priv fn SnapWriter.f32s(mut w: SnapWriter, vs: [f32]) {
+    for i in 0u64..vs.len() { w.f32(vs[i]) }
+}
+
+priv fn SnapWriter.u32s(mut w: SnapWriter, vs: [u32]) {
+    for i in 0u64..vs.len() { w.u32(vs[i]) }
+}
+
+priv fn SnapWriter.vec_u32(mut w: SnapWriter, vs: [u32]) {
+    w.u32(vs.len().to_u32())
+    w.u32s(vs)
+}
+
+priv fn SnapWriter.vec_f32(mut w: SnapWriter, vs: [f32]) {
+    w.u32(vs.len().to_u32())
+    w.f32s(vs)
+}
+
+priv fn SnapWriter.vec_v3(mut w: SnapWriter, vs: [[f32; 3]]) {
+    w.u32(vs.len().to_u32())
+    for i in 0u64..vs.len() { w.f32s(vs[i]) }
+}
+
+priv fn SnapWriter.vec_v4(mut w: SnapWriter, vs: [[f32; 4]]) {
+    w.u32(vs.len().to_u32())
+    for i in 0u64..vs.len() { w.f32s(vs[i]) }
+}
+
+priv fn SnapWriter.str_val(mut w: SnapWriter, s: str) {
+    let bs = std.bytes.of_str(s)
+    w.u32(bs.len().to_u32())
+    w.bytes(bs.view_of())
+}
+
+priv fn SnapWriter.opt_str(mut w: SnapWriter, s: Option<str>) {
+    match s {
+        .Some(v) => { w.bool(true); w.str_val(v) }
+        .None => w.bool(false)
+    }
+}
+
+priv fn SnapWriter.vec_opt_str(mut w: SnapWriter, vs: [Option<str>]) {
+    w.u32(vs.len().to_u32())
+    for i in 0u64..vs.len() { w.opt_str(vs[i]) }
+}
+
+priv fn SnapWriter.set(mut w: SnapWriter, s: PartSet) {
+    if w.wide {
+        w.vec_u32(s.words.view_of())
+    } else {
+        let w0 = if s.words.len() > 0u64 { s.words[0u64] } else { 0u32 }
+        w.u32(w0)
+    }
+}
+
+priv fn SnapWriter.sets(mut w: SnapWriter, ss: [PartSet]) {
+    w.u32(ss.len().to_u32())
+    for i in 0u64..ss.len() { w.set(ss[i]) }
+}
+
+priv fn SnapWriter.flags(mut w: SnapWriter, f: Flags) {
+    if w.wide {
+        w.vec_u32(f.words.view_of())
+    } else {
+        for i in 0u64..3u64 {
+            let wd = if i < f.words.len() { f.words[i] } else { 0u32 }
+            w.u32(wd)
+        }
+    }
+}
+
+priv fn SnapWriter.edges(mut w: SnapWriter, es: [Edge]) {
+    w.u32(es.len().to_u32())
+    for i in 0u64..es.len() {
+        match es[i] {
+            .Mask { mask } => {
+                if w.wide { w.bool(false); w.u32(mask) } else { w.u32(mask) }
+            }
+            .Pair { ends } => {
+                if w.wide { w.bool(true); w.u32(ends[0u64]); w.u32(ends[1u64]) } else { w.u32(0u32) }
+            }
+        }
+    }
+}
+
+priv fn SnapWriter.rows_u32(mut w: SnapWriter, rows: [u32]) {
+    w.u32(rows.len().to_u32())
+    let used = rows.len()
+    if w.wide {
+        used = 0u64
+        let i = rows.len()
+        while i > 0u64 {
+            i -= 1u64
+            if rows[i] != 0u32 { used = i + 1u64; break }
+        }
+        w.u32(used.to_u32())
+    }
+    for i in 0u64..used { w.u32(rows[i]) }
+}
+
+priv fn SnapWriter.rows_f32(mut w: SnapWriter, rows: [f32]) {
+    w.u32(rows.len().to_u32())
+    let used = rows.len()
+    if w.wide {
+        used = 0u64
+        let i = rows.len()
+        while i > 0u64 {
+            i -= 1u64
+            if rows[i] != 0.0f32 { used = i + 1u64; break }
+        }
+        w.u32(used.to_u32())
+    }
+    for i in 0u64..used { w.f32(rows[i]) }
+}
+
+priv fn SnapWriter.rows_v3(mut w: SnapWriter, rows: [[f32; 3]]) {
+    w.u32(rows.len().to_u32())
+    let used = rows.len()
+    if w.wide {
+        used = 0u64
+        let i = rows.len()
+        while i > 0u64 {
+            i -= 1u64
+            let r = rows[i]
+            if r[0u64] != 0.0f32 || r[1u64] != 0.0f32 || r[2u64] != 0.0f32 { used = i + 1u64; break }
+        }
+        w.u32(used.to_u32())
+    }
+    for i in 0u64..used { w.f32s(rows[i]) }
+}
+
+priv struct SnapReader {
+    pub data: Vec<u8>
+    pub pos: u64
+    pub wide: bool
+}
+
+priv fn SnapReader.new(bytes: [u8]) -> SnapReader {
+    let data = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() { data.push(bytes[i]) }
+    SnapReader { data: move data, pos: 0u64, wide: false }
+}
+
+priv fn SnapReader.take_bytes(mut r: SnapReader, n: u64) -> Vec<u8> fails { DestructionError } {
+    if n > r.data.len() - r.pos { fail destr_err("truncated pe-destruction snapshot") }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { out.push(r.data[r.pos + i]) }
+    r.pos += n
+    out
+}
+
+priv fn SnapReader.bool(mut r: SnapReader) -> bool fails { DestructionError } {
+    if r.pos >= r.data.len() { fail destr_err("truncated pe-destruction snapshot") }
+    let b = r.data[r.pos]
+    r.pos += 1u64
+    if b == 0u8 { false } else if b == 1u8 { true } else { fail destr_err("invalid bool byte in pe-destruction snapshot") }
+}
+
+priv fn SnapReader.u32(mut r: SnapReader) -> u32 fails { DestructionError } {
+    if 4u64 > r.data.len() - r.pos { fail destr_err("truncated pe-destruction snapshot") }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1u64].to_u32()
+    let b2 = r.data[r.pos + 2u64].to_u32()
+    let b3 = r.data[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn SnapReader.f32(mut r: SnapReader) -> f32 fails { DestructionError } {
+    let bits = r.u32()?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) { fail destr_err("non-finite f32 in pe-destruction snapshot") }
+    canon_f32(v)
+}
+
+priv fn SnapReader.f32_3(mut r: SnapReader) -> [f32; 3] fails { DestructionError } {
+    [r.f32()?, r.f32()?, r.f32()?]
+}
+
+priv fn SnapReader.f32_4(mut r: SnapReader) -> [f32; 4] fails { DestructionError } {
+    [r.f32()?, r.f32()?, r.f32()?, r.f32()?]
+}
+
+priv fn SnapReader.len_checked(mut r: SnapReader, max_len: u64, bytes_each: u64) -> u64 fails { DestructionError } {
+    let len = r.u32()?.to_u64()
+    if len > max_len { fail destr_err("pe-destruction snapshot array exceeds limit") }
+    if len * bytes_each > r.data.len() - r.pos { fail destr_err("truncated pe-destruction snapshot") }
+    len
+}
+
+priv fn SnapReader.vec_u32(mut r: SnapReader, max_len: u64) -> Vec<u32> fails { DestructionError } {
+    let len = r.len_checked(max_len, 4u64)?
+    let out = Vec.with_capacity<u32>(len)
+    for _ in 0u64..len { out.push(r.u32()?) }
+    out
+}
+
+priv fn SnapReader.vec_f32(mut r: SnapReader, max_len: u64) -> Vec<f32> fails { DestructionError } {
+    let len = r.len_checked(max_len, 4u64)?
+    let out = Vec.with_capacity<f32>(len)
+    for _ in 0u64..len { out.push(r.f32()?) }
+    out
+}
+
+priv fn SnapReader.vec_v3(mut r: SnapReader, max_len: u64) -> Vec<[f32; 3]> fails { DestructionError } {
+    let len = r.len_checked(max_len, 12u64)?
+    let out = Vec.with_capacity<[f32; 3]>(len)
+    for _ in 0u64..len { out.push(r.f32_3()?) }
+    out
+}
+
+priv fn SnapReader.vec_v4(mut r: SnapReader, max_len: u64) -> Vec<[f32; 4]> fails { DestructionError } {
+    let len = r.len_checked(max_len, 16u64)?
+    let out = Vec.with_capacity<[f32; 4]>(len)
+    for _ in 0u64..len { out.push(r.f32_4()?) }
+    out
+}
+
+priv fn SnapReader.str_val(mut r: SnapReader, max_len: u64) -> str fails { DestructionError } {
+    let len = r.u32()?.to_u64()
+    if len > max_len { fail destr_err("pe-destruction snapshot string exceeds limit") }
+    let raw = r.take_bytes(len)?
+    std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail destr_err("invalid UTF-8 in pe-destruction snapshot")
+    }
+}
+
+priv fn SnapReader.opt_str(mut r: SnapReader, max_len: u64) -> Option<str> fails { DestructionError } {
+    if r.bool()? { .Some(r.str_val(max_len)?) } else { .None }
+}
+
+priv fn SnapReader.vec_opt_str(mut r: SnapReader, max_len: u64) -> Vec<Option<str>> fails { DestructionError } {
+    let len = r.len_checked(max_len, 1u64)?
+    let out = Vec.with_capacity<Option<str>>(len)
+    for _ in 0u64..len { out.push(r.opt_str(128u64)?) }
+    out
+}
+
+priv fn SnapReader.set(mut r: SnapReader) -> PartSet fails { DestructionError } {
+    if r.wide {
+        let ws = r.vec_u32((MAX_PARTS + 31u64) / 32u64)?
+        PartSet.from_words(ws.view_of())
+    } else {
+        PartSet.from_u32(r.u32()?)
+    }
+}
+
+priv fn SnapReader.sets(mut r: SnapReader, max_len: u64) -> Vec<PartSet> fails { DestructionError } {
+    let len = r.len_checked(max_len, 4u64)?
+    let out = Vec.with_capacity<PartSet>(len)
+    for _ in 0u64..len { out.push(r.set()?) }
+    out
+}
+
+priv fn SnapReader.flags(mut r: SnapReader) -> Flags fails { DestructionError } {
+    if r.wide {
+        let ws = r.vec_u32((MAX_BONDS + 31u64) / 32u64)?
+        Flags.from_words(ws.view_of())
+    } else {
+        let a = r.u32()?
+        let b = r.u32()?
+        let c = r.u32()?
+        Flags.from_words([a, b, c])
+    }
+}
+
+priv fn SnapReader.edges(mut r: SnapReader, max_len: u64) -> Vec<Edge> fails { DestructionError } {
+    let len = r.len_checked(max_len, 4u64)?
+    let out = Vec.with_capacity<Edge>(len)
+    for _ in 0u64..len {
+        if r.wide && r.bool()? {
+            let a = r.u32()?
+            let b = r.u32()?
+            out.push(Edge.Pair { ends: [a, b] })
+        } else {
+            out.push(Edge.Mask { mask: r.u32()? })
+        }
+    }
+    out
+}
+
+priv fn SnapReader.rows_u32(mut r: SnapReader, max_len: u64) -> Vec<u32> fails { DestructionError } {
+    let len = r.len_checked(max_len, if r.wide { 0u64 } else { 4u64 })?
+    let used = if r.wide { r.len_checked(len, 4u64)? } else { len }
+    let out = Vec.with_capacity<u32>(len)
+    for _ in 0u64..used { out.push(r.u32()?) }
+    while out.len() < len { out.push(0u32) }
+    out
+}
+
+priv fn SnapReader.rows_f32(mut r: SnapReader, max_len: u64) -> Vec<f32> fails { DestructionError } {
+    let len = r.len_checked(max_len, if r.wide { 0u64 } else { 4u64 })?
+    let used = if r.wide { r.len_checked(len, 4u64)? } else { len }
+    let out = Vec.with_capacity<f32>(len)
+    for _ in 0u64..used { out.push(r.f32()?) }
+    while out.len() < len { out.push(0.0f32) }
+    out
+}
+
+priv fn SnapReader.rows_v3(mut r: SnapReader, max_len: u64) -> Vec<[f32; 3]> fails { DestructionError } {
+    let len = r.len_checked(max_len, if r.wide { 0u64 } else { 12u64 })?
+    let used = if r.wide { r.len_checked(len, 12u64)? } else { len }
+    let out = Vec.with_capacity<[f32; 3]>(len)
+    for _ in 0u64..used { out.push(r.f32_3()?) }
+    while out.len() < len { out.push([0.0f32, 0.0f32, 0.0f32]) }
+    out
+}
+
+pub fn DestructionState.snapshot_assemblies(s: DestructionState) -> Vec<u8> {
+    let wide = false
+    let ckeys = s.collections.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        if s.collections.get_view(ckeys[i]) is .Some(rt) && !collection_is_small(rt) {
+            wide = true
+            break
+        }
+    }
+    let nkeys = s.nodes.keys_cloned()
+    if !wide {
+        for i in 0u64..nkeys.len() {
+            if s.nodes.get_view(nkeys[i]) is .Some(node) && node.members.words.len() > 1u64 {
+                wide = true
+                break
+            }
+        }
+    }
+    let w = SnapWriter.new(wide)
+    w.bytes([80u8, 69u8, 68u8, 69u8]) // "PEDE"
+    w.u32(if wide { SNAPSHOT_VERSION_WIDE } else { SNAPSHOT_VERSION_V1 })
+    w.u32(s.tick)
+
+    let cfg_bytes = std.bytes.of_str(std.json.Value.encode(s.config.to_json()))
+    w.u32(cfg_bytes.len().to_u32())
+    w.bytes(cfg_bytes.view_of())
+
+    // Nodes in sorted order
+    w.u32(nkeys.len().to_u32())
+    for i in 0u64..nkeys.len() {
+        let id = nkeys[i]
+        if s.nodes.get_view(id) is .Some(node) {
+            w.str_val(id)
+            w.opt_str(node.owner)
+            w.set(node.members)
+        }
+    }
+
+    // Collections in sorted order
+    w.u32(ckeys.len().to_u32())
+    for i in 0u64..ckeys.len() {
+        let id = ckeys[i]
+        let .Some(rt) = s.collections.get_view(id) else { continue }
+        w.str_val(id)
+        w.set(rt.submerged)
+
+        let c = rt.collection
+        w.u32(c.revision); w.u32(c.count); w.u32(c.bonds); w.bool(c.free)
+        w.vec_u32(c.part.view_of()); w.vec_v3(c.local.view_of()); w.vec_u32(c.material.view_of())
+        w.vec_opt_str(c.hold.view_of()); w.vec_v3(c.radius.view_of())
+        w.f32s(c.rest); w.f32s(c.rotation); w.bool(c.holder_frames)
+        w.vec_v3(c.holder_pivot.view_of()); w.vec_v4(c.holder_rotation.view_of())
+        w.opt_str(c.support); w.set(c.original)
+        w.u32(c.active); w.u32(c.rate)
+        w.f32(c.impulse_scale); w.f32(c.impact_radius); w.f32(c.impact_floor)
+        w.u32(c.layer); w.u32(c.mask)
+        if wide { w.bool(c.split) }
+
+        let l = rt.links
+        w.vec_u32(l.id.view_of()); w.edges(l.edge.view_of()); w.vec_v3(l.centre.view_of())
+        w.vec_u32(l.material.view_of()); w.vec_f32(l.threshold.view_of()); w.vec_f32(l.original.view_of())
+        w.vec_f32(l.retention.view_of()); w.vec_f32(l.brittle.view_of())
+        w.rows_f32(l.retained.view_of()); w.rows_f32(l.input.view_of()); w.rows_f32(l.weight.view_of())
+        w.rows_u32(l.cause.view_of()); w.rows_u32(l.at.view_of())
+        w.flags(l.failed); w.flags(l.goal)
+
+        let d = rt.dispatch
+        w.sets(d.members.view_of()); w.vec_opt_str(d.bodies.view_of())
+        w.vec_v3(d.centre.view_of()); w.vec_v4(d.orientation.view_of())
+        w.u32(d.pool_size); w.vec_opt_str(d.now.view_of()); w.vec_opt_str(d.next.view_of())
+        w.set(d.supported); w.set(d.next_supported); w.set(d.pins); w.set(d.goal_pins)
+        w.u32(d.effective); w.u32(d.commit); w.u32(d.abort)
+        w.flags(d.plan); w.set(d.plan_pins)
+        w.rows_u32(d.pin_cause.view_of()); w.rows_u32(d.plan_pin_cause.view_of())
+        w.u32(d.pending); w.set(d.restoring); w.u32(d.state_tick); w.u32(d.topology)
+        w.set(d.moved); w.u32(d.status); w.u32(d.load); w.set(d.landed); w.set(d.sleep)
+        w.u32(d.contact_count); w.u32(d.truncated); w.u32(d.extra_contacts); w.u32(d.overflow_bodies)
+        w.u32(d.impact_count); w.u32(d.loaded_bonds)
+        w.u32(d.last_request); w.vec_u32(d.last_payload.view_of()); w.u32(d.last_method)
+        w.u32(d.last_code); w.u32(d.last_affected); w.u32(d.last_tick)
+        w.set(d.impulse_part); w.f32s(d.impulse_point); w.f32s(d.impulse)
+
+        let sc = rt.scheduled
+        w.u32(sc.active)
+        if wide { w.u32(sc.active_hi) }
+        w.vec_u32(sc.request.view_of()); w.vec_u32(sc.end.view_of()); w.vec_u32(sc.start.view_of())
+        w.vec_f32(sc.amount.view_of()); w.vec_u32(sc.mode.view_of())
+        w.rows_u32(sc.affected.view_of()); w.rows_f32(sc.weights.view_of())
+        w.vec_u32(sc.cause.view_of()); w.vec_u32(sc.reason.view_of())
+        w.vec_u32(sc.last.view_of()); w.vec_u32(sc.code.view_of())
+
+        let h = rt.history
+        w.u32(h.sequence); w.u32(h.regular); w.u32(h.lost); w.u32(h.extra_from); w.u32(h.extra_to)
+        w.rows_u32(h.tick.view_of()); w.rows_u32(h.kind.view_of()); w.rows_u32(h.part.view_of())
+        w.rows_u32(h.bond.view_of()); w.rows_v3(h.point.view_of()); w.rows_u32(h.cause.view_of())
+        w.rows_u32(h.material.view_of()); w.rows_f32(h.input.view_of()); w.rows_f32(h.applied.view_of())
+
+        let ct = rt.contact_tail
+        w.u32(ct.tick)
+        w.rows_u32(ct.part.view_of()); w.rows_u32(ct.material.view_of()); w.rows_u32(ct.cause.view_of())
+        w.rows_f32(ct.x.view_of()); w.rows_f32(ct.y.view_of()); w.rows_f32(ct.z.view_of())
+        w.rows_f32(ct.input.view_of())
+
+        match rt.fragment_policy {
+            .Some(fp) => {
+                w.bool(true); w.u32(fp.length)
+                w.vec_u32(fp.keys.view_of()); w.vec_u32(fp.styles.view_of()); w.vec_u32(fp.counts.view_of())
+            }
+            .None => w.bool(false)
+        }
+
+        match rt.debris {
+            .Some(deb) => {
+                w.bool(true); w.u32(deb.revision)
+                w.vec_u32(deb.materials.view_of()); w.vec_v4(deb.styles.view_of())
+                w.vec_v4(deb.finish.view_of()); w.vec_u32(deb.counts.view_of())
+                w.f32s(deb.launch); w.f32s(deb.physics); w.f32s(deb.cleanup)
+                w.f32(deb.floor); w.u32(deb.capacity); w.u32(deb.cues); w.f32(deb.wind)
+                w.bool(deb.splash); w.f32s(deb.air); w.u32(deb.air_tick)
+                w.rows_v3(deb.drift.view_of()); w.rows_u32(deb.generation.view_of())
+                w.rows_u32(deb.admitted.view_of()); w.rows_u32(deb.reason.view_of()); w.rows_u32(deb.last_change.view_of())
+                w.u32(deb.sources); w.u32(deb.allocated); w.u32(deb.dropped); w.u32(deb.expired)
+                w.u32(deb.cleaned); w.u32(deb.evicted); w.u32(deb.through); w.u32(deb.regular)
+                w.u32(deb.lost); w.u32(deb.extra_from); w.u32(deb.extra_to)
+                w.u32(deb.last_request); w.vec_u32(deb.last_payload.view_of())
+                w.u32(deb.last_tick); w.u32(deb.last_affected); w.u32(deb.last_method)
+            }
+            .None => w.bool(false)
+        }
+    }
+    w.out
+}
+
+pub fn DestructionState.restore_assemblies(mut s: DestructionState, bytes: [u8]) fails { DestructionError } {
+    let r = SnapReader.new(bytes)
+    let magic = r.take_bytes(4u64)?
+    if magic[0u64] != 80u8 || magic[1u64] != 69u8 || magic[2u64] != 68u8 || magic[3u64] != 69u8 {
+        fail destr_err("invalid pe-destruction snapshot magic")
+    }
+    let ver = r.u32()?
+    r.wide = ver == SNAPSHOT_VERSION_WIDE
+    if !r.wide && ver != SNAPSHOT_VERSION_V1 {
+        fail destr_err("unsupported pe-destruction snapshot version $ver")
+    }
+    let tick = r.u32()?
+    let cfg_len = r.u32()?.to_u64()
+    if cfg_len > MAX_SNAPSHOT_CONFIG { fail destr_err("pe-destruction snapshot config exceeds 256 MiB") }
+    let cfg_raw = r.take_bytes(cfg_len)?
+    let cfg_str = std.text.from_utf8(cfg_raw) catch { std.Malformed { .. } => fail destr_err("invalid config utf-8") }
+    let cfg_val = parse_json_str(cfg_str)?
+    let config = DestructionConfig.from_json(cfg_val)?
+
+    let node_count = r.u32()?.to_u64()
+    if node_count > MAX_SNAPSHOT_NODES { fail destr_err("pe-destruction snapshot node count out of bounds") }
+    let nodes = pe_codec.SortedMap.new<NodeComponent>()
+    for _ in 0u64..node_count {
+        let id = r.str_val(128u64)?
+        let owner = r.opt_str(128u64)?
+        let members = r.set()?
+        let _ = nodes.insert(move id, NodeComponent { owner: move owner, members: move members })
+    }
+
+    let col_count = r.u32()?.to_u64()
+    if col_count > MAX_SNAPSHOT_COLLECTIONS { fail destr_err("pe-destruction snapshot collection count out of bounds") }
+    let collections = pe_codec.SortedMap.new<CollectionRuntime>()
+    for _ in 0u64..col_count {
+        let id = r.str_val(128u64)?
+        let submerged = r.set()?
+        let revision = r.u32()?
+        let count = r.u32()?
+        let bonds = r.u32()?
+        let size = AssemblySize { parts: count.to_u64(), bonds: bonds.to_u64() }
+        if size.parts > MAX_PARTS || size.bonds > MAX_BONDS || !(r.wide || size.small()) {
+            fail destr_err("pe-destruction snapshot assembly size out of bounds")
+        }
+        let parts = size.part_rows()
+        let rows = size.bond_rows()
+        let ring = size.ring_rows()
+        let tail = size.tail_rows()
+
+        let collection = CollectionComponent {
+            revision, count, bonds
+            free: r.bool()?
+            part: r.vec_u32(parts)?
+            local: r.vec_v3(parts)?
+            material: r.vec_u32(parts)?
+            hold: r.vec_opt_str(parts)?
+            radius: r.vec_v3(parts)?
+            rest: r.f32_3()?
+            rotation: r.f32_4()?
+            holder_frames: r.bool()?
+            holder_pivot: r.vec_v3(parts)?
+            holder_rotation: r.vec_v4(parts)?
+            support: r.opt_str(128u64)?
+            original: r.set()?
+            active: r.u32()?
+            rate: r.u32()?
+            impulse_scale: r.f32()?
+            impact_radius: r.f32()?
+            impact_floor: r.f32()?
+            layer: r.u32()?
+            mask: r.u32()?
+            split: r.wide && r.bool()?
+        }
+
+        let links = LinksComponent {
+            id: r.vec_u32(rows)?
+            edge: r.edges(rows)?
+            centre: r.vec_v3(rows)?
+            material: r.vec_u32(rows)?
+            threshold: r.vec_f32(rows)?
+            original: r.vec_f32(rows)?
+            retention: r.vec_f32(rows)?
+            brittle: r.vec_f32(rows)?
+            retained: r.rows_f32(rows)?
+            input: r.rows_f32(rows)?
+            weight: r.rows_f32(rows)?
+            cause: r.rows_u32(rows)?
+            at: r.rows_u32(rows)?
+            failed: r.flags()?
+            goal: r.flags()?
+        }
+
+        let dispatch = DispatchComponent {
+            members: r.sets(MAX_POOL)?
+            bodies: r.vec_opt_str(MAX_POOL)?
+            centre: r.vec_v3(MAX_POOL)?
+            orientation: r.vec_v4(MAX_POOL)?
+            pool_size: r.u32()?
+            now: r.vec_opt_str(parts)?
+            next: r.vec_opt_str(parts)?
+            supported: r.set()?
+            next_supported: r.set()?
+            pins: r.set()?
+            goal_pins: r.set()?
+            effective: r.u32()?
+            commit: r.u32()?
+            abort: r.u32()?
+            plan: r.flags()?
+            plan_pins: r.set()?
+            pin_cause: r.rows_u32(parts)?
+            plan_pin_cause: r.rows_u32(parts)?
+            pending: r.u32()?
+            restoring: r.set()?
+            state_tick: r.u32()?
+            topology: r.u32()?
+            moved: r.set()?
+            status: r.u32()?
+            load: r.u32()?
+            landed: r.set()?
+            sleep: r.set()?
+            contact_count: r.u32()?
+            truncated: r.u32()?
+            extra_contacts: r.u32()?
+            overflow_bodies: r.u32()?
+            impact_count: r.u32()?
+            loaded_bonds: r.u32()?
+            last_request: r.u32()?
+            last_payload: r.vec_u32(PAYLOAD_WORDS + MAX_PARTS / 32u64)?
+            last_method: r.u32()?
+            last_code: r.u32()?
+            last_affected: r.u32()?
+            last_tick: r.u32()?
+            impulse_part: r.set()?
+            impulse_point: r.f32_3()?
+            impulse: r.f32_3()?
+        }
+
+        let max_sched = if r.wide { MAX_SCHEDULED_FIELDS } else { S }
+        let scheduled = ScheduledComponent {
+            active: r.u32()?
+            active_hi: if r.wide { r.u32()? } else { 0u32 }
+            request: r.vec_u32(max_sched)?
+            end: r.vec_u32(max_sched)?
+            start: r.vec_u32(max_sched)?
+            amount: r.vec_f32(max_sched)?
+            mode: r.vec_u32(max_sched)?
+            affected: r.rows_u32(size.flag_words() * max_sched)?
+            weights: r.rows_f32(rows * max_sched)?
+            cause: r.vec_u32(max_sched)?
+            reason: r.vec_u32(max_sched)?
+            last: r.vec_u32(max_sched)?
+            code: r.vec_u32(max_sched)?
+        }
+
+        let history = HistoryComponent {
+            sequence: r.u32()?
+            regular: r.u32()?
+            lost: r.u32()?
+            extra_from: r.u32()?
+            extra_to: r.u32()?
+            tick: r.rows_u32(ring)?
+            kind: r.rows_u32(ring)?
+            part: r.rows_u32(ring)?
+            bond: r.rows_u32(ring)?
+            point: r.rows_v3(ring)?
+            cause: r.rows_u32(ring)?
+            material: r.rows_u32(ring)?
+            input: r.rows_f32(ring)?
+            applied: r.rows_f32(ring)?
+        }
+
+        let contact_tail = ContactTailComponent {
+            tick: r.u32()?
+            part: r.rows_u32(tail)?
+            material: r.rows_u32(tail)?
+            cause: r.rows_u32(tail)?
+            x: r.rows_f32(tail)?
+            y: r.rows_f32(tail)?
+            z: r.rows_f32(tail)?
+            input: r.rows_f32(tail)?
+        }
+
+        let policy_cap = if r.wide { MAX_PARTS + MAX_BONDS } else { N + B }
+        let fragment_policy: Option<FragmentPolicyComponent> = if r.bool()? {
+            .Some(FragmentPolicyComponent {
+                length: r.u32()?
+                keys: r.vec_u32(policy_cap)?
+                styles: r.vec_u32(policy_cap)?
+                counts: r.vec_u32(policy_cap)?
+            })
+        } else { .None }
+
+        let max_pal = if r.wide { MAX_DEBRIS_PALETTE } else { DEBRIS_PALETTE }
+        let debris: Option<DebrisComponent> = if r.bool()? {
+            .Some(DebrisComponent {
+                revision: r.u32()?
+                materials: r.vec_u32(max_pal)?
+                styles: r.vec_v4(max_pal)?
+                finish: r.vec_v4(max_pal)?
+                counts: r.vec_u32(max_pal)?
+                launch: r.f32_4()?
+                physics: r.f32_4()?
+                cleanup: r.f32_4()?
+                floor: r.f32()?
+                capacity: r.u32()?
+                cues: r.u32()?
+                wind: r.f32()?
+                splash: r.bool()?
+                air: r.f32_3()?
+                air_tick: r.u32()?
+                drift: r.rows_v3(ring)?
+                generation: r.rows_u32(ring)?
+                admitted: r.rows_u32(ring)?
+                reason: r.rows_u32(ring)?
+                last_change: r.rows_u32(ring)?
+                sources: r.u32()?
+                allocated: r.u32()?
+                dropped: r.u32()?
+                expired: r.u32()?
+                cleaned: r.u32()?
+                evicted: r.u32()?
+                through: r.u32()?
+                regular: r.u32()?
+                lost: r.u32()?
+                extra_from: r.u32()?
+                extra_to: r.u32()?
+                last_request: r.u32()?
+                last_payload: r.vec_u32(PAYLOAD_WORDS)?
+                last_tick: r.u32()?
+                last_affected: r.u32()?
+                last_method: r.u32()?
+            })
+        } else { .None }
+
+        if dispatch.pool_size.to_u64() > MAX_POOL {
+            fail destr_err("pe-destruction snapshot pool out of bounds")
+        }
+        if fragment_policy is .Some(fp) && fp.length.to_u64() > policy_cap {
+            fail destr_err("pe-destruction snapshot fragment policy out of bounds")
+        }
+        let rt = CollectionRuntime {
+            id: id.clone()
+            collection: move collection
+            links: move links
+            dispatch: move dispatch
+            scheduled: move scheduled
+            history: move history
+            contact_tail: move contact_tail
+            fragment_policy: move fragment_policy
+            debris: move debris
+            submerged: move submerged
+            cached_graph: .None
+        }
+        rt.normalize()
+        let _ = collections.insert(move id, move rt)
+    }
+
+    if r.pos != r.data.len() { fail destr_err("trailing bytes in pe-destruction snapshot") }
+    s.tick = tick
+    s.config = move config
+    s.nodes = move nodes
+    s.collections = move collections
+    s.rebuild_derived()
+}
+
+pub fn DestructionState.snapshot_bytes(s: DestructionState) -> Vec<u8> {
+    let own = s.snapshot_assemblies()
+    if s.wrecks.is_empty() { return own }
+    let w = SnapWriter.new(false)
+    w.bytes([80u8, 69u8, 68u8, 69u8]) // "PEDE"
+    w.u32(SNAPSHOT_VERSION_WRECKS)
+    w.u32(own.len().to_u32())
+    w.bytes(own.view_of())
+    let wb = s.wrecks.save_bytes()
+    w.bytes(wb.view_of())
+    w.out
+}
+
+pub fn DestructionState.restore_bytes(mut s: DestructionState, bytes: [u8]) fails { DestructionError } {
+    if bytes.len() < 8u64 { fail destr_err("truncated pe-destruction snapshot") }
+    if bytes[0u64] != 80u8 || bytes[1u64] != 69u8 || bytes[2u64] != 68u8 || bytes[3u64] != 69u8 {
+        fail destr_err("invalid pe-destruction snapshot magic")
+    }
+    let ver = bytes[4u64].to_u32()
+        | (bytes[5u64].to_u32() << 8u32)
+        | (bytes[6u64].to_u32() << 16u32)
+        | (bytes[7u64].to_u32() << 24u32)
+    if ver != SNAPSHOT_VERSION_WRECKS {
+        s.restore_assemblies(bytes)?
+        s.wrecks.clear()
+        return
+    }
+    if bytes.len() < 12u64 { fail destr_err("truncated pe-destruction v3 snapshot") }
+    let own_len = (bytes[8u64].to_u32()
+        | (bytes[9u64].to_u32() << 8u32)
+        | (bytes[10u64].to_u32() << 16u32)
+        | (bytes[11u64].to_u32() << 24u32)).to_u64()
+    if 12u64 + own_len > bytes.len() { fail destr_err("truncated pe-destruction v3 snapshot") }
+    let own = Vec.with_capacity<u8>(own_len)
+    for i in 0u64..own_len { own.push(bytes[12u64 + i]) }
+    let tail_len = bytes.len() - (12u64 + own_len)
+    let tail = Vec.with_capacity<u8>(tail_len)
+    for i in 0u64..tail_len { tail.push(bytes[12u64 + own_len + i]) }
+    let next_wrecks = s.wrecks.duplicate()
+    next_wrecks.load_bytes(tail.view_of())?
+    s.restore_assemblies(own.view_of())?
+    s.wrecks = move next_wrecks
+    s.rebuild_derived()
+}
+
+pub impl pe_plugin.PluginState for DestructionState {
+    fn snapshot(s: DestructionState) -> Vec<u8> {
+        s.snapshot_bytes()
+    }
+
+    fn restore(mut s: DestructionState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        s.restore_bytes(bytes) catch {
+            DestructionError { message } => fail pe_plugin.PluginError.RestoreFailed { reason: message }
+        }
+    }
+}
+
+// ============================================================================
+// Query & Command Dispatch (25 assembly + 19 wreck = 44 script methods)
+// ============================================================================
+
+priv fn query_owner_motion(s: DestructionState, target: str, source: str) -> std.json.Value {
+    let attached = target.len() > 0u64 && source.len() > 0u64 && match s.collections.get_view(target) {
+        .Some(rt) => rt.has_collection() && (
+            match s.nodes.get_view(source) {
+                .Some(n) => match n.owner { .Some(o) => o == target, .None => false }
+                .None => false
+            }
+            || match rt.collection.support { .Some(sp) => sp == source, .None => false }
+        )
+        .None => false
+    }
+    let o = JObj.new()
+    if attached {
+        if s.physics.bodies.get_view(source) is .Some(rec) {
+            let p = rec.pose
+            let wcom = world_center_of_mass(p.translation, p.rotation, rec.def.center_of_mass)
+            o.put("available", jbool(true))
+            o.put("enabled", jbool(p.enabled))
+            o.put("translation", jvec3(p.translation))
+            o.put("rotation", jvec4(p.rotation))
+            o.put("velocity", jvec3(p.velocity))
+            o.put("angularVelocity", jvec3(p.angular_velocity))
+            o.put("worldCenterOfMass", jvec3(wcom))
+            return o.build()
+        }
+    }
+    o.put("available", jbool(false))
+    o.put("enabled", jbool(false))
+    o.put("translation", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("rotation", jvec4([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    o.put("velocity", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("angularVelocity", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("worldCenterOfMass", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.build()
+}
+
+priv fn query_handoff(rt_opt: Option<view CollectionRuntime>, maps: bool) -> std.json.Value {
+    let o = JObj.new()
+    let .Some(rt) = rt_opt else {
+        o.put("available", jbool(false))
+        o.put("revision", ju32(0u32))
+        o.put("effective", ju32(0u32))
+        o.put("restoring", ju32(0u32))
+        o.put("status", ju32(0u32))
+        o.put("supported", ju32(0u32))
+        o.put("sequence", ju32(0u32))
+        o.put("lastRequest", ju32(0u32))
+        o.put("lastCue", ju32(0u32))
+        if maps {
+            let nulls1 = Vec.with_capacity<std.json.Value>(N)
+            let nulls2 = Vec.with_capacity<std.json.Value>(N)
+            for _ in 0u64..N { nulls1.push(jnull()); nulls2.push(jnull()) }
+            o.put("now", jlist(move nulls1))
+            o.put("next", jlist(move nulls2))
+        }
+        return o.build()
+    }
+    o.put("available", jbool(rt.has_collection()))
+    o.put("revision", ju32(rt.collection.revision))
+    o.put("effective", ju32(rt.dispatch.effective))
+    o.put("restoring", rt.dispatch.restoring.to_json())
+    o.put("status", ju32(rt.dispatch.status))
+    o.put("supported", rt.dispatch.supported.to_json())
+    o.put("sequence", ju32(rt.history.sequence))
+    o.put("lastRequest", ju32(rt.dispatch.last_request))
+    let last_cue = match rt.debris { .Some(d) => d.last_request, .None => 0u32 }
+    o.put("lastCue", ju32(last_cue))
+    if maps {
+        let rows = rt.size().part_rows()
+        let now_l = Vec.with_capacity<std.json.Value>(rows)
+        let next_l = Vec.with_capacity<std.json.Value>(rows)
+        for i in 0u64..rows {
+            if i < rt.dispatch.now.len() { now_l.push(jopt_str(rt.dispatch.now[i])) } else { now_l.push(jnull()) }
+            if i < rt.dispatch.next.len() { next_l.push(jopt_str(rt.dispatch.next[i])) } else { next_l.push(jnull()) }
+        }
+        o.put("now", jlist(move now_l))
+        o.put("next", jlist(move next_l))
+    }
+    o.build()
+}
+
+priv fn query_inspect(rt_opt: Option<view CollectionRuntime>, group: Option<PartSet>) -> std.json.Value {
+    let o = JObj.new()
+    let .Some(rt) = rt_opt else {
+        o.put("available", jbool(false))
+        o.put("revision", ju32(0u32))
+        o.put("attached", jbool(false))
+        o.put("supported", ju32(0u32))
+        o.put("owner", jnull())
+        o.put("pending", ju32(0u32))
+        o.put("topology", ju32(0u32))
+        o.put("sequence", ju32(0u32))
+        o.put("active", ju32(0u32))
+        o.put("landings", ju32(0u32))
+        o.put("sleeping", ju32(0u32))
+        o.put("contacts", ju32(0u32))
+        o.put("dropped", ju32(0u32))
+        o.put("extraContacts", ju32(0u32))
+        o.put("overflowBodies", ju32(0u32))
+        o.put("impacts", ju32(0u32))
+        o.put("loadedBonds", ju32(0u32))
+        o.put("asOf", ju32(0u32))
+        o.put("status", ju32(0u32))
+        return o.build()
+    }
+    let rev = rt.collection.revision
+    let g = rt.build_graph()
+    let owners = g.owners_from_names(rt.dispatch.now.view_of())
+    let valid_grp: Option<PartSet> = match group {
+        .Some(gr) => if gr.within(g.bits) { .Some(gr.duplicate()) } else { .None }
+        .None => .None
+    }
+    let valid = rev != 0u32 && valid_grp is .Some(_)
+    let sel = match valid_grp {
+        .Some(gr) => if !gr.is_empty() { gr } else { g.bits.duplicate() }
+        .None => g.bits.duplicate()
+    }
+    let first_owner: Option<str> = match sel.first() {
+        .Some(fi) => if fi < rt.dispatch.now.len() {
+            match rt.dispatch.now[fi] { .Some(s) => .Some(s.clone()), .None => .None }
+        } else { .None }
+        .None => .None
+    }
+    let uniform = true
+    let sel_pts = sel.members()
+    for i in 0u64..sel_pts.len() {
+        let p = sel_pts[i]
+        let cur: Option<str> = if p < rt.dispatch.now.len() {
+            match rt.dispatch.now[p] { .Some(s) => .Some(s.clone()), .None => .None }
+        } else { .None }
+        let same = match (cur, first_owner) {
+            (.Some(a), .Some(b)) => a == b
+            (.None, .None) => true
+            _ => false
+        }
+        if !same { uniform = false; break }
+    }
+    let landings: u64 = 0u64
+    let land_pts = rt.dispatch.landed.members()
+    for i in 0u64..land_pts.len() {
+        let p = land_pts[i]
+        if p < g.n && owners.first_part(owners.slot[p]) is .Some(f) && f == p { landings += 1u64 }
+    }
+    let sleeping: u64 = 0u64
+    let slp_pts = rt.dispatch.sleep.members()
+    for i in 0u64..slp_pts.len() {
+        let p = slp_pts[i]
+        if p < g.n && owners.first_part(owners.slot[p]) is .Some(f) && f == p { sleeping += 1u64 }
+    }
+    o.put("available", jbool(valid))
+    o.put("revision", ju32(rev))
+    o.put("attached", jbool(valid && sel.within(rt.dispatch.supported)))
+    o.put("supported", rt.dispatch.supported.to_json())
+    if uniform && valid { o.put("owner", jopt_str(first_owner)) } else { o.put("owner", jnull()) }
+    o.put("pending", ju32(rt.dispatch.pending))
+    o.put("topology", ju32(rt.dispatch.topology))
+    o.put("sequence", ju32(rt.history.sequence))
+    o.put("active", ju32(rt.dispatch.load))
+    o.put("landings", ju64(landings))
+    o.put("sleeping", ju64(sleeping))
+    o.put("contacts", ju32(rt.dispatch.contact_count))
+    o.put("dropped", ju32(rt.dispatch.truncated))
+    o.put("extraContacts", ju32(rt.dispatch.extra_contacts))
+    o.put("overflowBodies", ju32(rt.dispatch.overflow_bodies))
+    o.put("impacts", ju32(rt.dispatch.impact_count))
+    o.put("loadedBonds", ju32(rt.dispatch.loaded_bonds))
+    o.put("asOf", ju32(rt.dispatch.state_tick))
+    o.put("status", ju32(rt.dispatch.status))
+    o.build()
+}
+
+priv fn u32_vec_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn dispatch_structural_command(
+    mut rt: CollectionRuntime,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    phys: PhysicsWorld,
+) -> Reply {
+    if !rt.has_collection() { return Reply.fail(ABSENT) }
+    if rt.collection.revision != arg_u32(args, "revision") { return Reply.fail(STALE) }
+    if method == "commit" || method == "abortRestore" {
+        let when = arg_u32(args, "effective")
+        if when != tick || when != rt.dispatch.effective { return Reply.fail(STALE) }
+        if rt.dispatch.commit != 0u32 { return Reply.fail(CONFLICT) }
+        if method == "abortRestore" {
+            let group = rt.dispatch.restoring.duplicate()
+            if group.is_empty() { return Reply.fail(CONFLICT) }
+            let g = rt.build_graph()
+            match clearance(rt, g, group, phys) {
+                .Err(reason) => rt.dispatch.abort = reason
+                .Ok(_) => return Reply.fail(CONFLICT)
+            }
+        }
+        rt.dispatch.commit = when
+        return Reply.ok(1u32, when)
+    }
+    let request = arg_u32(args, "request")
+    let last = rt.dispatch.last_request
+    if request == 0u32 || request < last { return Reply.fail(ID) }
+    if arg_set(args, "group") is .Err(_) { return Reply.fail(RANGE) }
+    let payload = request_signature(method, args)
+    let mid = method_id(method)
+    if request == last {
+        if mid != rt.dispatch.last_method || !u32_vec_eq(rt.dispatch.last_payload.view_of(), payload.view_of()) {
+            return Reply.fail(ID)
+        }
+        return Reply { code: rt.dispatch.last_code, count: rt.dispatch.last_affected, tick: rt.dispatch.last_tick }
+    }
+    let response = damage_command(mut rt, method, args, request, tick, phys)
+    if response.code != 0u32 { return response }
+    rt.dispatch.last_payload = move payload
+    rt.dispatch.status = 0u32
+    rt.dispatch.last_request = request
+    rt.dispatch.last_code = response.code
+    rt.dispatch.last_affected = response.count
+    rt.dispatch.last_tick = response.tick
+    rt.dispatch.last_method = mid
+    response
+}
+
+/// Dispatch any of the 21 read-only Psychoscript destruction queries (`event`, `events`,
+/// `ownerMotion`, `handoff`, `signal`, `inspect`, `connection`, `select`, `field`, `clearance`,
+/// `support`, `emission`, `bursts`, `landings`, plus 7 wreck queries).
+pub fn DestructionState.script_query(s: DestructionState, method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let target = jget_str(args, "target") ?? ""
+    let rt_opt = s.collections.get_view(target)
+    if method == "event" {
+        return match rt_opt {
+            .Some(r) => query_event_json(target, .Some(r.history), .Some(r.contact_tail), arg_u32(args, "sequence"))
+            .None => query_event_json(target, .None, .None, arg_u32(args, "sequence"))
+        }
+    }
+    if method == "events" {
+        return match rt_opt {
+            .Some(r) => query_events_page_json(target, .Some(r.history), .Some(r.contact_tail), arg_u32(args, "after"))
+            .None => query_events_page_json(target, .None, .None, arg_u32(args, "after"))
+        }
+    }
+    if method == "ownerMotion" {
+        let source = jget_str(args, "source") ?? ""
+        return query_owner_motion(s, target, source)
+    }
+    if method == "handoff" { return query_handoff(rt_opt, true) }
+    if method == "signal" { return query_handoff(rt_opt, false) }
+    if method == "inspect" {
+        let grp: Option<PartSet> = match arg_set(args, "group") { .Ok(v) => .Some(move v), .Err(_) => .None }
+        return query_inspect(rt_opt, grp)
+    }
+    if method == "connection" { return query_connection_json(rt_opt, arg_u32(args, "bond")) }
+    if method == "select" { return query_select_json(rt_opt, args, s.physics) }
+    if method == "field" { return query_field_json(rt_opt, arg_u32(args, "field")) }
+    if method == "clearance" {
+        let code: u32 = match rt_opt {
+            .Some(r) => {
+                if r.has_collection() {
+                    let g = r.build_graph()
+                    match arg_set(args, "group") {
+                        .Err(c) => c
+                        .Ok(gr) => {
+                            let use_g = if gr.is_empty() { g.bits.duplicate() } else { move gr }
+                            match shifted_clearance(r, g, use_g, arg_vec3(args, "shift"), s.physics) {
+                                .Ok(_) => 0u32
+                                .Err(c) => c
+                            }
+                        }
+                    }
+                } else { ABSENT }
+            }
+            .None => ABSENT
+        }
+        let o = JObj.new()
+        o.put("clear", jbool(code == 0u32))
+        o.put("code", ju32(code))
+        return o.build()
+    }
+    if method == "support" {
+        return match rt_opt {
+            .Some(r) => query_support_json(r.collection, r.links, r.dispatch, r.has_collection(), arg_u32(args, "part"))
+            .None => query_support_json(CollectionComponent.default(), LinksComponent.default(), DispatchComponent.default(), false, arg_u32(args, "part"))
+        }
+    }
+    if method == "emission" { return query_emission_json(rt_opt, args) }
+    if method == "bursts" { return query_bursts_json(rt_opt) }
+    if method == "landings" { return query_landings_json(rt_opt, args) }
+    match wreck_query(s.wrecks, method, args, s.physics) {
+        .Some(v) => v
+        .None => fail destr_err("unknown destruction query destruction.$method")
+    }
+}
+
+/// Dispatch any of the 23 mutating Psychoscript destruction commands (11 assembly + 12 wreck).
+pub fn DestructionState.script_command(mut s: DestructionState, method: str, args: std.json.Value, tick_in: u32) -> std.json.Value fails { DestructionError } {
+    let target = jget_str(args, "target") ?? ""
+    let tick = if tick_in > s.tick { tick_in } else { s.tick }
+    if method == "cue" || method == "retire" {
+        let reply = match s.collections.remove(target) {
+            .Some(rt) => {
+                let r = debris_command(mut rt, method, args, tick)
+                let _ = s.collections.insert(target, move rt)
+                r
+            }
+            .None => Reply.fail(ABSENT)
+        }
+        return reply.to_json()
+    }
+    if method == "apply" || method == "cancel" || method == "detach" || method == "anchor"
+        || method == "connect" || method == "restore" || method == "impulse"
+        || method == "commit" || method == "abortRestore"
+    {
+        let reply = match s.collections.remove(target) {
+            .Some(rt) => {
+                let r = dispatch_structural_command(mut rt, method, args, tick, s.physics)
+                let _ = s.collections.insert(target, move rt)
+                r
+            }
+            .None => Reply.fail(ABSENT)
+        }
+        return reply.to_json()
+    }
+    match wreck_command(mut s.wrecks, method, args, mut s.physics, tick) {
+        .Some(v) => v
+        .None => fail destr_err("unknown destruction command destruction.$method")
+    }
+}
+
+/// Returns all 44 script method descriptors (`25` assembly + `19` breakable).
+pub fn all_script_methods() -> Vec<ScriptMethodInfo> {
+    let out = wreck_script_methods()
+    let asm = [
+        ("event", true, "Query a single committed destruction event by sequence number."),
+        ("events", true, "Read a page of up to 32 committed destruction events after a sequence watermark."),
+        ("ownerMotion", true, "Read committed translation, rotation, velocity, angularVelocity, and worldCenterOfMass."),
+        ("handoff", true, "Read current and planned owner maps, effective handoff tick, support mask, and request cursors."),
+        ("signal", true, "Compact scalar handoff status signal without serializing owner maps."),
+        ("inspect", true, "Inspect assembly topology, support state, active dynamic bodies, contacts, landings, and impacts."),
+        ("connection", true, "Inspect a single structural bond's failure state, retained damage, threshold, material, and midpoint."),
+        ("select", true, "Dry-run spatial/material/group bond selection and return per-bond falloff weights."),
+        ("field", true, "Inspect a scheduled multi-tick damage field by request ID."),
+        ("clearance", true, "Check whether restoration slots for a group are free of third-party body overlaps."),
+        ("support", true, "Compute the shortest intact structural bond path from a part to an anchored pin."),
+        ("emission", true, "Resolve effective cosmetic debris style, color, finish, and fragment count."),
+        ("bursts", true, "Inspect cosmetic debris budget counters (sources, allocated, dropped, expired, cleaned, evicted)."),
+        ("landings", true, "Forecast attributed cosmetic chip first-floor crossings and 48 kHz audio sample offsets."),
+        ("apply", false, "Apply immediate or scheduled damage/weakening/break/repair load across selected bonds."),
+        ("cancel", false, "Cancel an active scheduled damage field by request ID."),
+        ("detach", false, "Explicitly sever a structural bond or detach a part group from its anchors and incident bonds."),
+        ("anchor", false, "Pin or release structural anchor bits on supported parts."),
+        ("connect", false, "Reconnect a broken bond between two supported parts."),
+        ("restore", false, "Restore detached parts and their incident bonds back to rest pose after clearance validation."),
+        ("impulse", false, "Queue a world-space impulse at a point onto a detached dynamic fragment."),
+        ("cue", false, "Emit a standalone cosmetic debris burst or water-entry splash at a world point."),
+        ("retire", false, "Clean up active cosmetic debris sources within a shape volume or up to a sequence watermark."),
+        ("commit", false, "Acknowledge that the world script has staged the planned body handoff for this tick."),
+        ("abortRestore", false, "Abort a pending restoration handoff when a late obstruction blocks clearance."),
+    ]
+    for i in 0u64..asm.len() {
+        let (name, is_q, summary) = asm[i]
+        out.push(ScriptMethodInfo { name: name.clone(), is_query: is_q, summary: summary.clone() })
+    }
+    out
+}
+
+// ============================================================================
+// `DestructionSimPlugin: pe_plugin.SimPlugin<DestructionState>`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct DestructionSimPlugin {}
+
+pub fn DestructionSimPlugin.new() -> DestructionSimPlugin {
+    DestructionSimPlugin {}
+}
+
+pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
+    fn id(_p: DestructionSimPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "destruction" }
+    }
+
+    fn dependencies(_p: DestructionSimPlugin) -> Vec<str> {
+        Vec.new<str>()
+    }
+
+    fn optional_dependencies(_p: DestructionSimPlugin) -> Vec<str> {
+        let out = Vec.with_capacity<str>(2u64)
+        out.push("atmosphere")
+        out.push("ocean")
+        out
+    }
+
+    fn init(_p: DestructionSimPlugin, _seed: u32, config_json: str) -> DestructionState fails { pe_plugin.PluginError } {
+        let cfg = if config_json.trim().is_empty() || config_json.trim() == "null" {
+            DestructionConfig.default()
+        } else {
+            let val = parse_json_str(config_json) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            DestructionConfig.from_json(val) catch {
+                DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+        }
+        DestructionState.from_config(cfg) catch {
+            DestructionError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+    }
+
+    fn pre_physics(_p: DestructionSimPlugin, mut state: DestructionState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.tick = ctx.tick
+        let ckeys = state.collections.keys_cloned()
+        for i in 0u64..ckeys.len() {
+            let id = ckeys[i].clone()
+            let .Some(rt) = state.collections.remove(id) else { continue }
+            if rt.has_collection() {
+                let res = dispatch_before(mut rt, ctx.tick, mut state.physics, state.nodes)
+                let _ = state.collections.insert(id.clone(), move rt)
+                if res is .Err(code) {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.pre_physics failed on $id (code $code)" }
+                }
+            } else {
+                let _ = state.collections.insert(id, move rt)
+            }
+        }
+        state.wrecks.before(mut state.physics, ctx.tick, state.config.loose_bodies.to_u64())
+    }
+
+    fn post_physics(_p: DestructionSimPlugin, mut state: DestructionState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
+        state.tick = ctx.tick
+        let couple_ocean = state.config.couple_ocean
+        let couple_atmo = state.config.couple_atmosphere
+        let min_floor = state.config.min_impact_floor
+        let contacts = ContactIndex.new(state.physics.events.view_of())
+
+        let ckeys = state.collections.keys_cloned()
+        for i in 0u64..ckeys.len() {
+            let id = ckeys[i].clone()
+            let .Some(rt) = state.collections.remove(id) else { continue }
+            if rt.has_collection() {
+                let res = dispatch_after(
+                    mut rt, ctx.tick, state.physics, contacts,
+                    WaterHeightOverride { active: state.water_sample.active, surface_y: state.water_sample.height },
+                    couple_ocean,
+                    min_floor,
+                )
+                let _ = state.collections.insert(id.clone(), move rt)
+                if res is .Err(code) {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.post_physics failed on $id (code $code)" }
+                }
+            } else {
+                let _ = state.collections.insert(id, move rt)
+            }
+        }
+
+        let water = if couple_ocean { state.water_sample } else { WaterHeightSample.none() }
+        state.wrecks.after_with_config(mut state.physics, ctx.tick, ctx.dt, min_floor, water)
+
+        let cap0 = state.config.max_debris_packets.to_u64()
+        let max_packets = if cap0 < MAX_DEBRIS_PACKETS { cap0 } else { MAX_DEBRIS_PACKETS }
+        let wsrcs = state.wrecks.debris_sources()
+        match publish_debris(
+            mut state.collections,
+            wsrcs.view_of(),
+            ctx.tick,
+            max_packets,
+            state.config.max_debris_fragments,
+            state.config.default_wind,
+            state.atmo_sample,
+            couple_atmo,
+        ) {
+            .Ok(pkts) => state.debris_packets = move pkts
+            .Err(code) => fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.debris.publish failed (code $code)" }
+        }
+    }
+
+    fn shift_frame(_p: DestructionSimPlugin, mut state: DestructionState, delta: pe_math.Vec3) fails { pe_plugin.PluginError } {
+        state.shift_all(delta.to_array())
+    }
+
+    fn carry(_p: DestructionSimPlugin, prev: DestructionState, mut next: DestructionState, info: pe_plugin.CarryInfo) fails { pe_plugin.PluginError } {
+        for i in 0u64..info.carried_entities.len() {
+            let id = info.carried_entities[i].clone()
+            if prev.collections.get_view(id) is .Some(rt) {
+                let _ = next.collections.insert(id.clone(), rt.duplicate())
+            }
+            if prev.nodes.get_view(id) is .Some(nd) {
+                let _ = next.nodes.insert(id.clone(), nd.duplicate())
+            }
+        }
+        next.wrecks.carry_from(prev.wrecks, info.carried_entities.view_of())
+        next.rebuild_derived()
+    }
+}

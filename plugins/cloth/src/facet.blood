@@ -1,0 +1,254 @@
+/// Swept capsule-to-triangle collision recovery for indexed cloth meshes.
+/// Exact 1:1 `@deterministic` port of `plugins/cloth/src/facet.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@derive(Copy)
+priv struct Interval {
+    pub lo: f32
+    pub hi: f32
+}
+
+@deterministic @inline
+priv fn Interval.trim(mut iv: Interval, a: f32, b: f32) -> bool {
+    if a < 0.0f32 {
+        if b < 0.0f32 { return false }
+        iv.lo = pe_math.f32_max(iv.lo, a / (a - b))
+    } else if b < 0.0f32 {
+        iv.hi = pe_math.f32_min(iv.hi, a / (a - b))
+    }
+    iv.lo <= iv.hi
+}
+
+@deterministic
+priv fn facet_separated(tri: [pe_math.Vec3; 3], axis: pe_math.Vec3, delta: pe_math.Vec3, radius2: f32, n: pe_math.Vec3) -> bool {
+    let a = tri[0u64].dot(n)
+    let b = tri[1u64].dot(n)
+    let c = tri[2u64].dot(n)
+    let travel = -delta.dot(n)
+    let half = std.f32.abs(axis.dot(n))
+    let lo_tri = pe_math.f32_min(pe_math.f32_min(a, b), c)
+    let hi_tri = pe_math.f32_max(pe_math.f32_max(a, b), c)
+    let gap = pe_math.f32_max(lo_tri - pe_math.f32_max(travel, 0.0f32), pe_math.f32_min(travel, 0.0f32) - hi_tri) - half
+    gap > 0.0f32 && gap * gap > radius2 * n.length_squared()
+}
+
+@deterministic @inline
+priv fn seg_dist_vec(v: pe_math.Vec3, p: pe_math.Vec3, e: pe_math.Vec3) -> pe_math.Vec3 {
+    let r = v.sub(p)
+    let u = pe_math.f32_clamp(r.dot(e) / pe_math.f32_max(e.length_squared(), 1.0e-12f32), 0.0f32, 1.0f32)
+    r.sub(e.scale(u))
+}
+
+@deterministic
+priv fn rim_overlap(tri: [pe_math.Vec3; 3], axis: pe_math.Vec3, delta: pe_math.Vec3, radius: f32) -> bool {
+    let axial_scale = 1.0f32 / pe_math.f32_max(axis.length_squared(), 1.0e-12f32)
+    let travel_scale = 1.0f32 / pe_math.f32_max(delta.length_squared(), 1.0e-12f32)
+    for k in 0u64..3u64 {
+        let point = tri[k]
+        let u = pe_math.f32_clamp(point.dot(axis) * axial_scale, -1.0f32, 1.0f32)
+        let arm = point.sub(axis.scale(u))
+        let t = pe_math.f32_clamp(-arm.dot(delta) * travel_scale, 0.0f32, 1.0f32)
+        if arm.add(delta.scale(t)).length_squared() < radius * radius {
+            return true
+        }
+    }
+    let radius2 = (radius + 1.0e-6f32) * (radius + 1.0e-6f32)
+    let a = tri[0u64]; let b = tri[1u64]; let c = tri[2u64]
+    if facet_separated(tri, axis, delta, radius2, axis.cross(delta))
+        || facet_separated(tri, axis, delta, radius2, b.sub(a).cross(c.sub(a)))
+    {
+        return false
+    }
+    let bottom = axis.neg()
+    let exit = delta.neg()
+    let pairs_p: [pe_math.Vec3; 3] = [a, b, c]
+    let pairs_q: [pe_math.Vec3; 3] = [b, c, a]
+    let tips: [pe_math.Vec3; 2] = [axis, bottom]
+    let roots: [pe_math.Vec3; 2] = [bottom, bottom.add(exit)]
+    for ei in 0u64..3u64 {
+        let p = pairs_p[ei]
+        let q = pairs_q[ei]
+        let edge = q.sub(p)
+        if facet_separated(tri, axis, delta, radius2, edge.cross(axis))
+            || facet_separated(tri, axis, delta, radius2, edge.cross(delta))
+        {
+            return false
+        }
+        for ti in 0u64..2u64 {
+            let tip = tips[ti]
+            if facet_separated(tri, axis, delta, radius2, seg_dist_vec(p, tip, exit))
+                || facet_separated(tri, axis, delta, radius2, seg_dist_vec(tip, p, edge))
+                || facet_separated(tri, axis, delta, radius2, seg_dist_vec(tip.add(exit), p, edge))
+            {
+                return false
+            }
+        }
+        for ri in 0u64..2u64 {
+            let root = roots[ri]
+            if facet_separated(tri, axis, delta, radius2, seg_dist_vec(p, root, axis.scale(2.0f32))) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@deterministic @inline
+priv fn facet_outside(a: f32, b: f32, c: f32, movement: f32, half: f32, radius: f32) -> bool {
+    let r = std.f32.abs(half) + radius + (1.0f32 + std.f32.abs(movement)) * 2.0e-5f32
+    let hi = r - pe_math.f32_min(movement, 0.0f32)
+    let lo = -r - pe_math.f32_max(movement, 0.0f32)
+    (a > hi && b > hi && c > hi) || (a < lo && b < lo && c < lo)
+}
+
+@deterministic
+priv fn facet_plane(tri: [pe_math.Vec3; 3], delta: pe_math.Vec3, axis: pe_math.Vec3, radius: f32) -> Option<(pe_math.Vec3, f32)> {
+    let a = tri[0u64]; let b = tri[1u64]; let c = tri[2u64]
+    if facet_outside(a.x, b.x, c.x, delta.x, axis.x, radius)
+        || facet_outside(a.z, b.z, c.z, delta.z, axis.z, radius)
+        || facet_outside(a.y, b.y, c.y, delta.y, axis.y, radius)
+    {
+        return .None
+    }
+    let raw = b.sub(a).cross(c.sub(a))
+    if raw.length_squared() < 1.0e-14f32 { return .None }
+    let raw_len = vec_len(raw)
+    let unit = raw.scale(1.0f32 / raw_len)
+    let normal = unit.scale(copysign_f32(1.0f32, unit.dot(a)))
+    let advance = -normal.dot(delta)
+    if advance <= 1.0e-6f32 { return .None }
+    let distance = normal.dot(a)
+    let axial = normal.dot(axis)
+    let extent = radius + std.f32.abs(axial)
+    if distance > advance + extent + 1.0e-6f32 { return .None }
+    let d = distance - pe_math.f32_min(radius, distance)
+    let t0 = (d + axial) / advance
+    let t1 = (d - axial) / advance
+    let domain = Interval { lo: 0.0f32, hi: 1.0f32 }
+    if !domain.trim(t0 + 1.0e-5f32, t1 + 1.0e-5f32) || !domain.trim(1.00001f32 - t0, 1.00001f32 - t1) {
+        return .None
+    }
+    let lo = axis.neg().sub(delta.scale(t0))
+    let hi = axis.sub(delta.scale(t1))
+    let centre = Interval { lo: domain.lo, hi: domain.hi }
+    let direct = true
+    let eps = raw_len * 1.0e-5f32
+    let ex: [pe_math.Vec3; 3] = [a, b, c]
+    let ey: [pe_math.Vec3; 3] = [b, c, a]
+    for k in 0u64..3u64 {
+        let x = ex[k]; let y = ey[k]
+        let side = unit.cross(y.sub(x))
+        direct = direct && centre.trim(lo.sub(x).dot(side) + eps, hi.sub(x).dot(side) + eps)
+        let skin = radius * vec_len(side) + eps
+        let slide = pe_math.f32_max(-delta.dot(side), 0.0f32)
+        if !domain.trim(
+            lo.sub(x).dot(side) + skin + slide * pe_math.f32_max(1.0f32 - t0, 0.0f32),
+            hi.sub(x).dot(side) + skin + slide * pe_math.f32_max(1.0f32 - t1, 0.0f32),
+        ) {
+            return .None
+        }
+    }
+    if !direct && !rim_overlap(tri, axis, delta, radius) {
+        return .None
+    }
+    .Some((normal, extent))
+}
+
+@deterministic
+pub fn facet_capsule(
+    mut w: SurfaceWork,
+    mut p: Sheet,
+    s: Surface,
+    from: Obstacle,
+    to: Obstacle,
+    support_id: Option<str>,
+    h: f32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut physics: ClothPhysicsWorld,
+) {
+    let count = p.n.to_u64()
+    let radius = to.half.x
+    let axis = rotate_xyzw(pe_math.Vec3.new(0.0f32, to.half.y, 0.0f32), to.q)
+    let prior = Vec.filled<pe_math.Vec3>(count, pe_math.Vec3.zero())
+    let motion = Vec.filled<pe_math.Vec3>(count, pe_math.Vec3.zero())
+    let side_raw = axis.cross(to.center.sub(from.center))
+    let side = if side_raw.length_squared() > 1.0e-10f32 {
+        side_raw.scale(1.0f32 / vec_len(side_raw))
+    } else {
+        pe_math.Vec3.zero()
+    }
+    let width = std.f32.abs(axis.dot(side))
+    let cross_track = Vec.filled<f32>(count, 0.0f32)
+    let peak: f32 = 0.0f32
+    let same = arr4_f32_eq(from.q, to.q)
+    for i in 0u64..count {
+        let rel = p.x[i].sub(from.center)
+        prior[i] = if same { rel } else { rotate_xyzw(unrotate_xyzw(rel, from.q), to.q) }
+        cross_track[i] = prior[i].dot(side)
+        motion[i] = w.x[i].sub(to.center).sub(prior[i])
+        peak = pe_math.f32_max(peak, motion[i].length_squared())
+    }
+    if peak < 0.25f32 * radius * radius { return }
+    let feedback = s.return_impulse > 0.0f32 && p.authority && match support_id {
+        .Some(sid) => surface_authorized(p.owner, sid, records, physics)
+        .None => false
+    }
+    let reaction = pe_math.Vec3.zero()
+    let mass: f32 = 0.0f32
+    let touched = Vec.filled<bool>(count, false)
+    for f in 0u64..s.triangles.to_u64() {
+        let a = s.faces[f * 3u64].to_u64()
+        let b = s.faces[f * 3u64 + 1u64].to_u64()
+        let c = s.faces[f * 3u64 + 2u64].to_u64()
+        let delta = motion[a].add(motion[b]).add(motion[c]).scale(1.0f32 / 3.0f32)
+        if delta.length_squared() < 0.25f32 * radius * radius { continue }
+        let pad = pe_math.f32_min(pe_math.f32_min(w.materials[a][1u64], w.materials[b][1u64]), w.materials[c][1u64])
+        p.stats.checks += 1u32
+        if facet_outside(cross_track[a], cross_track[b], cross_track[c], delta.dot(side), width, radius + pad) {
+            continue
+        }
+        let tri: [pe_math.Vec3; 3] = [prior[a], prior[b], prior[c]]
+        let .Some((normal, offset)) = facet_plane(tri, delta, axis, radius + pad) else { continue }
+        let ids: [u64; 3] = [a, b, c]
+        for k in 0u64..3u64 {
+            let i = ids[k]
+            let arm = w.x[i].sub(to.center)
+            let depth = offset - arm.dot(normal)
+            if depth <= 1.0e-6f32 { continue }
+            if w.inverse[i] == 0.0f32 {
+                p.stats.residual = pe_math.f32_max(p.stats.residual, depth)
+                continue
+            }
+            let local = to.linear.add(to.angular.cross(arm))
+            if !collision_record(mut w, mut p, i, Contact { normal, depth, motion: local }) { break }
+            if support_id.is_some() { w.collisions.paired[i] = true }
+            if feedback {
+                let m = p.masses[i]
+                let relative = w.x[i].sub(p.x[i]).scale(1.0f32 / h).sub(local)
+                reaction = reaction.sub(normal.scale(m * pe_math.f32_max(depth / h, -relative.dot(normal))))
+                if !touched[i] {
+                    touched[i] = true
+                    mass += m
+                }
+            }
+            p.stats.sweeps += 1u32
+            w.x[i] = w.x[i].add(normal.scale(depth))
+        }
+        if p.stats.exhausted != 0u32 { break }
+    }
+    if feedback && mass > 0.0f32 {
+        if support_id is .Some(sid) {
+            if physics.body(sid) is .Some(body) {
+                let body_mass = body.mass
+                let impulse = vec_limit(reaction.scale(s.return_impulse * body_mass / (body_mass + mass)), 150.0f32)
+                let _ = physics.apply(sid, .Impulse { v: impulse.to_array() })
+                let correction = impulse.scale(1.0f32 / body_mass)
+                for i in 0u64..count {
+                    if touched[i] {
+                        w.collisions.exchange[i] = w.collisions.exchange[i].add(correction)
+                    }
+                }
+            }
+        }
+    }
+}

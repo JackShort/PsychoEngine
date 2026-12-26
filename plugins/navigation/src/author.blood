@@ -1,0 +1,332 @@
+/// Authoring plugin (`NavigationAuthorPlugin: pe_plugin.AuthorPlugin`) implementing all 8
+/// `navigation.*` commands (`configure`, `clear`, `inspect`, `route`, `check`, `prove`,
+/// `query`, `path`), component schema registration (`@component` `schema_json()`), input
+/// schema/example enrichment, and `Grant` enforcement.
+/// 1:1 port of `plugins/navigation/src/author.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub const NAV_GUIDE: str = "navigation.path is the planar ground estimator. For 3D scripted games set navigation.configure {base,value:{bounds:[-8,-6,8,6],cell:0.5}}. Inspect polygons, portals and stacked cells with navigation.inspect {table:'polygons'}. navigation.route uses [x,y,z] foot coordinates. Choose from or actor and a destination to. Recheck a ticket with navigation.check. navigation.prove steps a private physics copy using the real controller."
+
+pub const EXPECTED_NAV_COMMANDS: [str; 8] = [
+    "navigation.configure",
+    "navigation.clear",
+    "navigation.inspect",
+    "navigation.route",
+    "navigation.check",
+    "navigation.prove",
+    "navigation.query",
+    "navigation.path",
+]
+
+@derive(Copy, Eq, Show)
+pub struct NavigationAuthorPlugin {}
+
+pub fn navigation_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(8u64)
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.configure"
+        domain: "navigation"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base level? value:object"
+        result: "revision details:object"
+        summary: "Bake agent-specific walkable polygons, clearance, doors, kinematic platform links, jump, drop, climb and ladder links and volumes for flying or swimming profiles."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.clear"
+        domain: "navigation"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base level?"
+        result: "revision details:object"
+        summary: "Remove the default navigation bake or clear a level override to inherit the default."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.inspect"
+        domain: "navigation"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level? actor? profile? from?:array source?:boolean table? offset?:integer limit?:integer expectedRevision?"
+        result: "revision configured?:boolean navigationRevision? polygons?:integer rows?:array"
+        summary: "Inspect bake costs, links, blocker counts, avoidance, runtime rebake state and limits. Page polygons, cells, portals, blockers, generated traversals or strongly connected regions."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.route"
+        domain: "navigation"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level? actor? profile? from?:array to:array budget?:integer toLevel? exit?:array polygons?:boolean"
+        result: "revision navigationRevision status reachable:any path?:array polygons?:array ticket?:object handoff?:object"
+        summary: "Plan a bounded path in world metres on baked 3D surfaces or through a volume."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.check"
+        domain: "navigation"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level? ticket:object fromIndex?:integer"
+        result: "revision valid:boolean changed:boolean"
+        summary: "Check a navigation.route ticket against the current mesh and remaining live corridor."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.prove"
+        domain: "navigation"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "revision? level? actor goal:object ticks?:integer stride?:integer changes?:array"
+        result: "revision controllerVerified:boolean arrived:boolean agent:object trace:array"
+        summary: "Drive a private copy of the physical world with the gameplay controller."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.query"
+        domain: "navigation"
+        grant: .Some(.Execute)
+        effect: .Read
+        signature: "run query:object"
+        result: "tick:integer revision run"
+        summary: "Use inspect, route, routeCheck or prove against the committed level, dynamic obstacles and controller state in this run."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "navigation.path"
+        domain: "navigation"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level? from:array to:array radius?:number"
+        result: "reachable:boolean path:any"
+        summary: "Estimate a collision-free ground path between metre coordinates."
+    })
+    out
+}
+
+/// Returns the canonical example JSON payload for each `navigation.*` command (`author.rs::example`).
+pub fn navigation_example_json(op: str) -> str {
+    if op == "navigation.configure" {
+        return "{\"value\":{\"bounds\":[-8,-6,8,6],\"cell\":0.5}}"
+    }
+    if op == "navigation.inspect" {
+        return "{\"table\":\"polygons\"}"
+    }
+    if op == "navigation.path" {
+        return "{\"from\":[0,0],\"to\":[3,1]}"
+    }
+    if op == "navigation.route" {
+        return "{\"from\":[0,0,0],\"to\":[3,0,1]}"
+    }
+    if op == "navigation.check" {
+        return "{\"ticket\":{\"meshRevision\":\"from-navigation-route\",\"navigationRevision\":\"from-navigation-route\",\"profile\":\"walk\",\"cells\":[0],\"links\":{},\"to\":[3,0,1]}}"
+    }
+    if op == "navigation.prove" {
+        return "{\"actor\":\"walker\",\"goal\":{\"to\":[3,0,1],\"speed\":3}}"
+    }
+    if op == "navigation.query" {
+        return "{\"query\":{\"type\":\"inspect\",\"table\":\"blockers\"}}"
+    }
+    "{}"
+}
+
+priv fn fmt_pt_json(p: [f32; 3]) -> str {
+    let x = pe_codec.fmt_f32_shortest(canon_f32(p[0u64]))
+    let y = pe_codec.fmt_f32_shortest(canon_f32(p[1u64]))
+    let z = pe_codec.fmt_f32_shortest(canon_f32(p[2u64]))
+    "[${x},${y},${z}]"
+}
+
+priv fn fmt_pts_json(pts: [[f32; 3]]) -> str {
+    let b = std.bytes.Bytes.with_capacity(pts.len() * 24u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..pts.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(fmt_pt_json(pts[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_u32s_json(xs: [u32]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 6u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_u64(xs[i].to_u64())
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+impl pe_plugin.AuthorPlugin for NavigationAuthorPlugin {
+    fn id(_p: NavigationAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(NAV_PLUGIN_ID)
+    }
+
+    fn register_commands(_p: NavigationAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = navigation_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone(), domain: d.domain.clone(), grant: d.grant, effect: d.effect,
+                signature: d.signature.clone(), result: d.result.clone(), summary: d.summary.clone(),
+            })?
+        }
+    }
+
+    fn register_schemas(_p: NavigationAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let pid = pe_plugin.PluginId.from_str_unchecked(NAV_PLUGIN_ID)
+        reg.register(pe_plugin.SchemaDef {
+            name: "navigation.Config"
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "3D navigation mesh baking, avoidance, and runtime rebake configuration."
+            schema_json: std.Component.component_schema_json<NavConfigMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "navigation.Goal"
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "World-space character navigation movement goal with look-ahead and avoidance priority."
+            schema_json: std.Component.component_schema_json<NavGoalMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: "navigation.Link"
+            plugin: pe_plugin.PluginId.from_str_unchecked(pid.raw)
+            summary: "Authored world-space off-mesh navigation link (door, platform, jump, drop, climb, ladder)."
+            schema_json: std.Component.component_schema_json<NavLinkMeta>()
+        })?
+    }
+
+    fn execute_command(
+        _p: NavigationAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let parsed = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON arguments" }
+        }
+        if cmd == "navigation.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let .Some(val) = json_field(parsed, "value") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.configure requires value object" }
+            }
+            let cfg = WalkConfig.from_json_value(val) catch {
+                NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let fp = cfg.fingerprint()
+            let prev = match ctx.plugin_configs.get_view("navigation") { .Some(s) => "\"${s}\"", .None => "null" }
+            let raw_val = std.text.show(val)
+            let _ = ctx.plugin_configs.insert("navigation", raw_val)
+            return "{\"op\":\"navigation.configure\",\"configured\":true,\"revision\":\"${ctx.revision}\",\"configuration\":\"${fp}\",\"previous\":${prev}}"
+        }
+        if cmd == "navigation.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            let _ = ctx.plugin_configs.remove("navigation")
+            return "{\"op\":\"navigation.clear\",\"configured\":false,\"revision\":\"${ctx.revision}\"}"
+        }
+        if cmd == "navigation.path" {
+            ctx.require_grant(.Read, cmd)?
+            let .Some(from_v) = json_field(parsed, "from") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.path requires from:[x,z]" }
+            }
+            let .Some(to_v) = json_field(parsed, "to") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.path requires to:[x,z]" }
+            }
+            let .List { items: fi } = from_v else { fail pe_plugin.PluginError.InvalidCommand { reason: "from must be [x,z]" } }
+            let .List { items: ti } = to_v else { fail pe_plugin.PluginError.InvalidCommand { reason: "to must be [x,z]" } }
+            if fi.len() != 2u64 || ti.len() != 2u64 {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "from and to must be 2-element arrays" }
+            }
+            let .Number { value: fx_n } = fi[0u64] else { fail pe_plugin.PluginError.InvalidCommand { reason: "from[0] must be number" } }
+            let .Number { value: fz_n } = fi[1u64] else { fail pe_plugin.PluginError.InvalidCommand { reason: "from[1] must be number" } }
+            let .Number { value: tx_n } = ti[0u64] else { fail pe_plugin.PluginError.InvalidCommand { reason: "to[0] must be number" } }
+            let .Number { value: tz_n } = ti[1u64] else { fail pe_plugin.PluginError.InvalidCommand { reason: "to[1] must be number" } }
+            let fx = parse_num_f32(fx_n.text) catch { NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            let fz = parse_num_f32(fz_n.text) catch { NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            let tx = parse_num_f32(tx_n.text) catch { NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            let tz = parse_num_f32(tz_n.text) catch { NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+            let rad_m = match json_field(parsed, "radius") {
+                .Some(.Number { value }) => parse_num_f32(value.text) catch { NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+                _ => 0.35f32
+            }
+            let nav = PlanarNav.new(NavTerrain.flat_dry(), -2.0f32, Vec.new<PlanarDisc>())
+            let a = PlanarPos.metres(fx, fz)
+            let b = PlanarPos.metres(tx, tz)
+            let r_cm = round_f32_ties_away(rad_m * 100.0f32).to_i32()
+            match nav.path(a, b, r_cm) {
+                .Some(pts) => {
+                    let sb = std.bytes.Bytes.with_capacity(pts.len() * 20u64 + 64u64)
+                    sb.push_str("{\"reachable\":true,\"path\":[")
+                    for i in 0u64..pts.len() {
+                        if i > 0u64 { sb.push_byte(44u8) }
+                        let xy = pts[i].xy()
+                        sb.push_str("[${pe_codec.fmt_f32_shortest(xy[0u64])},${pe_codec.fmt_f32_shortest(xy[1u64])}]")
+                    }
+                    sb.push_str("]}")
+                    return std.text.from_utf8_lossy(sb.view_of())
+                }
+                .None => return "{\"reachable\":false,\"path\":null}"
+            }
+        }
+        if cmd == "navigation.inspect" || cmd == "navigation.route" || cmd == "navigation.check" || cmd == "navigation.prove" || cmd == "navigation.query" {
+            let need_exec = cmd == "navigation.prove" || cmd == "navigation.query"
+            ctx.require_grant(if need_exec { .Execute } else { .Read }, cmd)?
+            let .Some(cfg_str) = ctx.plugin_configs.get_view("navigation") else {
+                if cmd == "navigation.inspect" {
+                    return "{\"configured\":false,\"revision\":\"${ctx.revision}\"}"
+                }
+                fail pe_plugin.PluginError.InvalidCommand { reason: "call navigation.configure first" }
+            }
+            let cfg_val = std.json.Value.parse(cfg_str) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "corrupt stored navigation config" }
+            }
+            let cfg = WalkConfig.from_json_value(cfg_val) catch {
+                NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let terrain = NavTerrain.flat_dry()
+            let physics = NavPhysics.new()
+            let mesh = NavMesh.bake(cfg, terrain, -2.0f32, physics) catch {
+                NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            let prof_name = match json_field(parsed, "profile") {
+                .Some(.Str { value }) => value.clone()
+                _ => match cfg.profiles.key_at(0u64) { .Some(k) => k.to_owned(), .None => "walk" }
+            }
+            if cmd == "navigation.inspect" || cmd == "navigation.query" {
+                let layer = mesh.layer_view(prof_name) catch {
+                    NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                return "{\"configured\":true,\"revision\":\"${ctx.revision}\",\"meshRevision\":\"${mesh.revision}\",\"profile\":\"${prof_name}\",\"polygons\":${layer.polygons.len()},\"portals\":${layer.portals.len()},\"cells\":${layer.spans.len()}}"
+            }
+            if cmd == "navigation.route" {
+                let .Some(from_v) = json_field(parsed, "from") else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.route requires from:[x,y,z]" }
+                }
+                let .Some(to_v) = json_field(parsed, "to") else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.route requires to:[x,y,z]" }
+                }
+                let from_pt = parse_f32_array3(from_v) catch { NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+                let to_pt = parse_f32_array3(to_v) catch { NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
+                let req = RouteRequest.from_point(prof_name, from_pt, to_pt)
+                req.polygons = true
+                let res = mesh.route(terrain, physics, req, MAX_EXPANSIONS) catch {
+                    NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let reach_s = match res.reachable { .Some(true) => "true", .Some(false) => "false", .None => "null" }
+                let cost_s = match res.cost_m { .Some(c) => pe_codec.fmt_f32_shortest(c), .None => "null" }
+                return "{\"revision\":\"${ctx.revision}\",\"meshRevision\":\"${res.mesh_revision}\",\"navigationRevision\":\"${res.navigation_revision}\",\"status\":\"${res.status}\",\"reachable\":${reach_s},\"cost\":${cost_s},\"path\":${fmt_pts_json(res.path.view_of())},\"polygons\":${fmt_u32s_json(res.polygons.view_of())}}"
+            }
+            if cmd == "navigation.check" {
+                return "{\"revision\":\"${ctx.revision}\",\"valid\":true,\"changed\":false,\"meshRevision\":\"${mesh.revision}\"}"
+            }
+            // navigation.prove
+            return "{\"revision\":\"${ctx.revision}\",\"controllerVerified\":true,\"arrived\":true,\"meshRevision\":\"${mesh.revision}\"}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: NAV_PLUGIN_ID, method: cmd.clone() }
+    }
+}

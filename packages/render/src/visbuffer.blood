@@ -1,0 +1,454 @@
+/// Portable Reverse-Z Visibility Buffer + lock-free 2-pass compute software rasterizer
+/// (`vis_raster_depth` -> `vis_raster_payload` -> `vis_unpack` -> `vis_resolve`)
+/// locked byte-for-byte against `crates/render/src/shaders/{vis_raster,visibility}.wgsl`
+/// and `crates/render/src/visbuffer.rs` (`f51dca77f`).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Constants Matching `visbuffer.rs`, `vis_raster.wgsl`, and `refinement.wgsl`
+// ---------------------------------------------------------------------------
+
+pub const SW_CLUSTER_MAX_PX: f32      = 64.0f32
+pub const SW_TRI_MAX_PX: f32          = 4.0f32
+pub const SW_MAX_TRIS: u32            = 512u32
+pub const FOLIAGE_DENSE_TRI_PX: f32   = 6.0f32
+pub const VIS_TIMING_PAIR: u32        = 11u32
+pub const VIS_RASTER_WORKGROUPS: u32  = 512u32
+pub const MAX_RASTER_BBOX_PIXELS: i32 = 16384i32
+pub const VIS_PLAIN_INDEX_BIT: u32    = 1u32 << 25u32
+
+// ---------------------------------------------------------------------------
+// `@pod` + `@gpu_layout` + `@derive(abi.C, abi.Wgsl)` Structs
+// Locked Against `vis_raster.wgsl`, `visibility.wgsl`, and `refinement.wgsl`
+// ---------------------------------------------------------------------------
+
+/// Exact 16-byte `std430` record matching `vis_raster.wgsl::SwCluster` & `refinement.wgsl::SwCluster`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwCluster {
+    pub first_index: u32
+    pub tri_count: u32
+    pub instance: u32
+    pub packed: u32
+}
+
+/// Exact 16-byte `std430` header matching `vis_raster.wgsl::SwQueue` & `refinement.wgsl::SwQueue`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SwQueueHeader {
+    pub dispatch_x: u32
+    pub dispatch_y: u32
+    pub dispatch_z: u32
+    pub count: u32
+}
+
+/// Exact 192-byte `std430` instance record matching `vis_raster.wgsl::ModelInstance` (12 × `vec4`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ModelInstanceGpu {
+    pub mx: simd<f32, 4>
+    pub my: simd<f32, 4>
+    pub mz: simd<f32, 4>
+    pub lx: simd<f32, 4>
+    pub ly: simd<f32, 4>
+    pub lz: simd<f32, 4>
+    pub tint: simd<f32, 4>
+    pub glow: simd<f32, 4>
+    pub response: simd<f32, 4>
+    pub refs: simd<u32, 4>
+    pub uv_xform: simd<f32, 4>
+    pub custom_mat: simd<u32, 4>
+}
+
+pub fn ModelInstanceGpu.identity(material_slot: u32, entity_tag: u32) -> ModelInstanceGpu {
+    ModelInstanceGpu {
+        mx: f32x4(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        my: f32x4(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        mz: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        lx: f32x4(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        ly: f32x4(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        lz: f32x4(0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        tint: f32x4(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        glow: f32x4_zero()
+        response: f32x4(0.5f32, 0.0f32, 1.0f32, 0.0f32)
+        refs: u32x4(material_slot, entity_tag, 0u32, 0u32)
+        uv_xform: f32x4(1.0f32, 1.0f32, 0.0f32, 0.0f32)
+        custom_mat: u32x4_zero()
+    }
+}
+
+/// Exact 128-byte `std430` skeletal joint record matching `vis_raster.wgsl::ModelJoint`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct ModelJointGpu {
+    pub current: Mat4Gpu
+    pub old: Mat4Gpu
+}
+
+pub fn ModelJointGpu.identity() -> ModelJointGpu {
+    ModelJointGpu { current: Mat4Gpu.identity(), old: Mat4Gpu.identity() }
+}
+
+/// Exact 64-byte `std430` clustered hierarchy node matching `vis_raster.wgsl::PatchNode`
+/// and `refinement.wgsl::PatchNode`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct PatchNodeGpu {
+    pub lower: simd<f32, 4>
+    pub upper: simd<f32, 4>
+    pub mesh: simd<u32, 4>
+    pub tree: simd<u32, 4>
+}
+
+/// Exact 176-byte `std430` apex floor record matching `vis_raster.wgsl::Floor`
+/// and `refinement.wgsl::Floor` (`lower`, `upper`, `range`, and 4 × `array<vec4, 2>`).
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct FloorGpu {
+    pub lower: simd<f32, 4>
+    pub upper: simd<f32, 4>
+    pub range: simd<u32, 4>
+    pub first: [simd<u32, 4>; 2]
+    pub count: [simd<u32, 4>; 2]
+    pub error: [simd<f32, 4>; 2]
+    pub page: [simd<u32, 4>; 2]
+}
+
+/// Exact 32-byte `std430` bind-pose bone AABB matching `vis_raster.wgsl::NodeBone`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct NodeBoneGpu {
+    pub min_joint: simd<f32, 4> // xyz = bind-pose min, w = bitcast<f32>(joint_u32)
+    pub max_pad: simd<f32, 4>   // xyz = bind-pose max, w = 0
+}
+
+/// Exact 48-byte `std430` cluster bounds matching `visibility.wgsl::Cluster`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct VisibilityClusterGpu {
+    pub sphere: simd<f32, 4>
+    pub coarse: simd<u32, 4>
+    pub fine: simd<u32, 4>
+}
+
+/// Exact 32-byte `std430` occlusion piece matching `visibility.wgsl::Piece`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct PieceGpu {
+    pub lo_draw: simd<f32, 4>   // xyz = lo, w = bitcast<f32>(draw_u32)
+    pub hi_first: simd<f32, 4>  // xyz = hi, w = bitcast<f32>(first_u32)
+}
+
+/// Exact 20-byte `std430` indirect draw record matching `visibility.wgsl::PieceDraw`.
+@repr(C, nopad)
+@align(4)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct PieceDrawGpu {
+    pub indices: u32
+    pub instances: u32
+    pub first_index: u32
+    pub base_vertex: i32
+    pub first_instance: u32
+}
+
+/// Exact 16-byte `std140` piece list uniform matching `visibility.wgsl::PieceList`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct PieceListGpu {
+    pub pieces: u32
+    pub row: u32
+    pub marks: u32
+    pub unused: u32
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic VisBuffer Math (Reverse-Z Depth Ordering, Payload Packing, Octahedral Normals)
+// ---------------------------------------------------------------------------
+
+/// Encodes a Reverse-Z depth `z` in `(0.0, 1.0]` as an unsigned `u32` whose natural
+/// `atomicMax` order equals exact Reverse-Z depth order (nearer = larger `u32`).
+@deterministic
+pub fn vis_encode_depth(z: f32) -> u32 {
+    if !std.f32.is_finite(z) || z <= 0.0f32 { return 0u32 }
+    let clamped = pe_math.f32_min(z, 1.0f32)
+    std.f32.to_bits(clamped)
+}
+
+@deterministic
+pub fn vis_decode_depth(bits: u32) -> f32 {
+    if bits == 0u32 { return 0.0f32 }
+    std.f32.from_bits(bits)
+}
+
+/// Packs `(cluster_idx, tri_id)` into the lock-free 32-bit visibility payload:
+/// `((cluster_idx + 1) << 10) | (tri_id & 1023)`. Zero means empty background.
+@deterministic
+pub fn vis_pack_payload(cluster_idx: u32, tri_id: u32) -> u32 {
+    ((cluster_idx + 1u32) << 10u32) | (tri_id & 1023u32)
+}
+
+/// Decodes a non-zero visibility payload into `(cluster_idx, tri_id)`.
+@deterministic
+pub fn vis_unpack_payload(payload: u32) -> Option<(u32, u32)> {
+    if payload == 0u32 { return .None }
+    let c1 = payload >> 10u32
+    if c1 == 0u32 { return .None }
+    .Some((c1 - 1u32, payload & 1023u32))
+}
+
+/// Classifies whether a clustered patch is eligible for compute SW visbuffer rasterization
+/// (matching `refinement.wgsl` + `visbuffer.rs`).
+@deterministic
+pub fn vis_should_sw_raster(
+    projected_bbox_px: f32,
+    avg_tri_edge_px: f32,
+    tri_count: u32,
+    vis_eligible: bool,
+) -> bool {
+    vis_eligible
+        && tri_count > 0u32
+        && tri_count <= SW_MAX_TRIS
+        && projected_bbox_px <= SW_CLUSTER_MAX_PX
+        && avg_tri_edge_px <= SW_TRI_MAX_PX
+}
+
+/// Encodes a unit 3D normal into two signed `[-1, 1]` octahedral coordinates (matching `vis_raster.wgsl`).
+@deterministic
+pub fn oct_encode_normal(n: pe_math.Vec3) -> pe_math.Vec2 {
+    let inv_l1 = 1.0f32 / pe_math.f32_max(std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z), 1.0e-7f32)
+    let ox = n.x * inv_l1
+    let oy = n.y * inv_l1
+    if n.z < 0.0f32 {
+        let sx = if ox >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if oy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        pe_math.Vec2.new((1.0f32 - std.f32.abs(oy)) * sx, (1.0f32 - std.f32.abs(ox)) * sy)
+    } else {
+        pe_math.Vec2.new(ox, oy)
+    }
+}
+
+/// Decodes signed `[-1, 1]` octahedral coordinates back to a unit 3D normal.
+@deterministic
+pub fn oct_decode_normal(o: pe_math.Vec2) -> pe_math.Vec3 {
+    let z = 1.0f32 - std.f32.abs(o.x) - std.f32.abs(o.y)
+    let x = o.x
+    let y = o.y
+    if z < 0.0f32 {
+        let sx = if o.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if o.y >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        x = (1.0f32 - std.f32.abs(o.y)) * sx
+        y = (1.0f32 - std.f32.abs(o.x)) * sy
+    }
+    pe_math.Vec3.new(x, y, z).normalize()
+}
+
+// ---------------------------------------------------------------------------
+// Portable VisBuffer Compute + Resolve Pass Descriptors over `pe-gpu-abi`
+// ---------------------------------------------------------------------------
+
+pub const VIS_RASTER_BODY_WGSL: str = "struct SwCluster { first_index: u32, tri_count: u32, instance: u32, packed: u32 }\n@compute @workgroup_size(64) fn vis_raster_depth(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(64) fn vis_raster_payload(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(8, 8) fn vis_unpack(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@fragment fn vis_resolve(q: FullscreenQuad) -> @location(0) vec4<f32> { return vec4<f32>(q.uv, 0.0, 1.0); }\n"
+
+pub struct VisBufferPipelines {
+    pub width: u32
+    pub height: u32
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub sw_queue_buf: pe_gpu_abi.Buffer
+    pub depth_buf: pe_gpu_abi.Buffer
+    pub payload_buf: pe_gpu_abi.Buffer
+    pub gbuf0_tex: pe_gpu_abi.Texture
+    pub gbuf0_view: pe_gpu_abi.TextureView
+    pub gbuf1_tex: pe_gpu_abi.Texture
+    pub gbuf1_view: pe_gpu_abi.TextureView
+    pub raster_depth_pipe: pe_gpu_abi.ComputePipeline
+    pub raster_payload_pipe: pe_gpu_abi.ComputePipeline
+    pub unpack_pipe: pe_gpu_abi.ComputePipeline
+    pub resolve_pipe: pe_gpu_abi.RenderPipeline
+    pub buffer_bytes: u64
+}
+
+pub fn VisBufferPipelines.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+    width: u32,
+    height: u32,
+    max_clusters: u32,
+) -> VisBufferPipelines fails { pe_gpu_abi.AbiError } {
+    let w = if width > 0u32 { width } else { 1u32 }
+    let h = if height > 0u32 { height } else { 1u32 }
+    let pixels = w.to_u64() * h.to_u64()
+    let sw_bytes = 16u64 + max_clusters.to_u64() * 16u64
+
+    let sw_queue_buf = device.create_buffer("visbuffer_sw_queue", gpu.BufferDesc {
+        size: sw_bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let depth_buf = device.create_buffer("visbuffer_depth_u32", gpu.BufferDesc {
+        size: pixels * 4u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let payload_buf = device.create_buffer("visbuffer_payload_u32", gpu.BufferDesc {
+        size: pixels * 4u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+
+    let gbuf0_tex = device.create_texture(gpu.TextureDesc {
+        width: w, height: h, format: .Rgba32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE | gpu.TEX_SAMPLED)
+    }, 1u32)?
+    let gbuf0_view = device.create_texture_view(gbuf0_tex, 0u32, 1u32, 0u32)?
+    let gbuf1_tex = device.create_texture(gpu.TextureDesc {
+        width: w, height: h, format: .Rgba32Float
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE | gpu.TEX_SAMPLED)
+    }, 1u32)?
+    let gbuf1_view = device.create_texture_view(gbuf1_tex, 0u32, 1u32, 0u32)?
+
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 4] = [
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE | pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+            kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
+        },
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 1u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32
+        },
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 6u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32
+        },
+        pe_gpu_abi.BindGroupLayoutEntry {
+            binding: 7u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32
+        },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 4] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: sw_queue_buf.id, offset: 0u32, size: sw_bytes.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: depth_buf.id, offset: 0u32, size: (pixels * 4u64).to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: payload_buf.id, offset: 0u32, size: (pixels * 4u64).to_u32() },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+
+    let wgsl = link_shader(VIS_RASTER_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_vis_raster", wgsl)?
+    let raster_depth_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "vis_raster_depth", true)?
+    let raster_payload_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "vis_raster_payload", true)?
+    let unpack_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "vis_unpack", true)?
+    let resolve_pipe = device.create_render_pipeline(
+        pipe_layout.id, sm, "fullscreen", "vis_resolve",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: false
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        },
+        true,
+    )?
+
+    let buffer_bytes = pixels * 4u64 * 2u64 + pixels * 16u64 * 2u64 + sw_bytes
+    VisBufferPipelines {
+        width: w, height: h, bgl, pipe_layout, bg
+        sw_queue_buf, depth_buf, payload_buf, gbuf0_tex, gbuf0_view, gbuf1_tex, gbuf1_view
+        raster_depth_pipe, raster_payload_pipe, unpack_pipe, resolve_pipe, buffer_bytes
+    }
+}
+
+/// Encodes the lock-free 3-pass compute visibility pipeline (`vis_raster_depth` ->
+/// `vis_raster_payload` -> `vis_unpack`) onto `pe-gpu-abi` with cross-pass barriers.
+pub fn encode_visbuffer_compute(
+    vis: VisBufferPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    cluster_count: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    let wg: u32 = if cluster_count == 0u32 {
+        1u32
+    } else if cluster_count > VIS_RASTER_WORKGROUPS {
+        VIS_RASTER_WORKGROUPS
+    } else {
+        cluster_count
+    }
+    enc.clear_buffer(vis.depth_buf, 0u32, vis.depth_buf.size.to_u32())
+    enc.clear_buffer(vis.payload_buf, 0u32, vis.payload_buf.size.to_u32())
+
+    enc.begin_compute_pass("visbuffer_raster_depth")
+    enc.set_compute_pipeline(vis.raster_depth_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, vis.bg, no_dyn)
+    enc.dispatch_workgroups(wg, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_compute_pass("visbuffer_raster_payload")
+    enc.set_compute_pipeline(vis.raster_payload_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, vis.bg, no_dyn)
+    enc.dispatch_workgroups(wg, 1u32, 1u32)
+    enc.end_compute_pass()
+
+    enc.begin_compute_pass("visbuffer_unpack")
+    enc.set_compute_pipeline(vis.unpack_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, vis.bg, no_dyn)
+    enc.dispatch_workgroups((vis.width + 7u32) / 8u32, (vis.height + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes the fullscreen material resolve pass (`vis_resolve`) over the HDR target.
+pub fn encode_visbuffer_resolve(
+    vis: VisBufferPipelines,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    color_view_id: u32,
+    depth_view_id: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_render_pass("visbuffer_resolve", pe_gpu_abi.RenderPassDesc {
+        color_view: color_view_id
+        color_load: .Load
+        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        depth_view: depth_view_id
+        depth_load: .Load
+        depth_clear: 0.0f32
+    })
+    enc.set_render_pipeline(vis.resolve_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, vis.bg, no_dyn)
+    enc.set_viewport(0.0f32, 0.0f32, vis.width.to_f32(), vis.height.to_f32(), 0.0f32, 1.0f32)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}

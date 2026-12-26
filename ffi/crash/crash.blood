@@ -1,0 +1,125 @@
+/// Isolated native fatal-crash reporter FFI bindings (`pe.ffi.crash`).
+///
+/// Wraps `c/crash_posix.c` (macOS + Linux `sigaltstack` + pipe-woken watcher thread) and
+/// `c/crash_win.c` (Win32 SEH + PSS minidump watcher). Every C struct carries `@derive(abi.C)`
+/// and is layout-locked against `c/pe_crash.h`.
+namespace pe.ffi.crash
+
+pub const PLAT_LINUX: u32   = 0u32
+pub const PLAT_MACOS: u32   = 1u32
+pub const PLAT_WINDOWS: u32 = 2u32
+
+pub const TRIAL_NONE: u32     = 0u32
+pub const TRIAL_FAULT: u32    = 1u32
+pub const TRIAL_STACK: u32    = 2u32
+pub const TRIAL_ABORT: u32    = 3u32
+pub const TRIAL_ILLEGAL: u32  = 4u32
+pub const TRIAL_HEAP: u32     = 5u32
+pub const TRIAL_OLD_HEAP: u32 = 6u32
+
+/// Maximum accepted crash-report elapsed seconds on a busy machine (`70f0d4077`):
+/// Windows Error Reporting can hold a self-stopped process longer under CPU contention.
+pub const REPORT_SECONDS_BUSY_MAX: f64 = 60.0
+/// Minimum expected elapsed seconds before a hang/dragged-window watchdog triggers (`70f0d4077`).
+pub const REPORT_HANG_MIN_SECONDS: f64 = 5.3
+
+pub const LOG_CAP: u32      = 40u32
+pub const LOG_LINE_MAX: u32 = 1000u32
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeCrashStatus {
+    pub installed: u32
+    pub altstack_active: u32
+    pub watcher_alive: u32
+    pub closing: u32
+    pub log_lines_stored: u32
+    pub log_lines_total: u32
+    pub platform_id: u32
+    pub signal_count: u32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C)
+pub struct PeCrashLayoutReport {
+    pub status_size: u32
+    pub status_align: u32
+    pub report_size: u32
+    pub report_align: u32
+}
+
+@derive(abi.C)
+pub extern service CrashRaw {
+    fn layout_report(mut out: PeCrashLayoutReport) = "pe_crash_layout_report"
+    fn install(
+        dir: [u8],
+        name: [u8],
+        engine: [u8],
+        game: [u8],
+        version: [u8],
+        card: [u8],
+    ) -> i32 = "pe_crash_install"
+    fn uninstall() -> i32 = "pe_crash_uninstall"
+    fn set_facts(game: [u8], version: [u8], card: [u8]) -> i32 = "pe_crash_set_facts"
+    fn push_log(line: [u8]) = "pe_crash_push_log"
+    fn set_closing(closing: u32) = "pe_crash_set_closing"
+    fn status(mut out: PeCrashStatus) = "pe_crash_status"
+    fn symbol_id(mut out: [u8]) -> u64 = "pe_crash_symbol_id"
+    fn image_symbol_id(image_idx: u32, mut out: [u8]) -> u64 = "pe_crash_image_symbol_id"
+    fn os_version(mut out: [u8]) -> u64 = "pe_crash_os_version"
+    fn format_report_preview(cause: [u8], mut out: [u8]) -> u64 = "pe_crash_format_report_preview"
+    fn write_report_now(cause: [u8], mut out_path: [u8], mut out_written: u64) -> i32 = "pe_crash_write_report_now"
+    fn trigger_trial(kind: u32) = "pe_crash_trigger_trial"
+}
+
+/// Parses `--crash-test=<kind>` values matching `crates/desktop/src/crash.rs:Trial`
+/// plus Windows segment-heap & legacy-heap lock trials (`84505aed0`).
+pub fn parse_trial_flag(flag: str) -> u32 {
+    if flag == "fault" || flag == "segfault" {
+        TRIAL_FAULT
+    } else if flag == "stack" || flag == "overflow" {
+        TRIAL_STACK
+    } else if flag == "abort" {
+        TRIAL_ABORT
+    } else if flag == "illegal" || flag == "trap" {
+        TRIAL_ILLEGAL
+    } else if flag == "heap" {
+        TRIAL_HEAP
+    } else if flag == "old heap" || flag == "old-heap" {
+        TRIAL_OLD_HEAP
+    } else {
+        TRIAL_NONE
+    }
+}
+
+/// Validates reported crash elapsed seconds against busy-host bounds (`70f0d4077`):
+/// hang/dragged-window reports expect `5.3 <= seconds < 60.0`; all other crashes expect `0.0 <= seconds < 60.0`.
+pub fn report_elapsed_in_bounds(how: str, seconds: f64) -> bool {
+    let min_s = if how == "hanging" || how == "dragged" {
+        REPORT_HANG_MIN_SECONDS
+    } else {
+        0.0
+    }
+    seconds >= min_s && seconds < REPORT_SECONDS_BUSY_MAX
+}
+
+/// Pure Blood privacy scrubber matching `crates/desktop/src/crash.rs:Hidden`.
+/// Replaces user home path and OS username with neutral `<home>` / `<user>` tokens.
+pub fn redact_sensitive(text: str, home_dir: str, user_name: str) -> str {
+    let out = text.clone()
+    if home_dir.len() >= 3 {
+        out = out.replace(home_dir, "<home>")
+    }
+    if user_name.len() >= 3 {
+        out = out.replace(user_name, "<user>")
+    }
+    out
+}
+
+/// Generates C11 struct declarations for all `pe.ffi.crash` ABI structs via `@derive(abi.C)`.
+pub fn crash_abi_header() -> str {
+    let s0: Option<PeCrashStatus> = .None
+    let s1: Option<PeCrashLayoutReport> = .None
+    abi.c_header("PE_CRASH_GEN_H", [
+        abi.C.c_decl(s0),
+        abi.C.c_decl(s1),
+    ])
+}

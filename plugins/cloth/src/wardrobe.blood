@@ -1,0 +1,500 @@
+/// Cosmetic GPU-draped wardrobe garments (`Wardrobe`, `Garment`, `GarmentSet`,
+/// plus `ClothConfig.garments`) with dynamic capacity and `PoseProvider` / `AtmosphereField` coupling.
+/// Exact 1:1 port of `plugins/cloth/src/wardrobe.rs` (`f51dca77f`).
+namespace pe_cloth
+
+/// 9 vec4f words (144 bytes) per cosmetic garment matching `wardrobe.wgsl` and `garments.wgsl`.
+@derive(Copy, Eq, Show)
+pub struct GarmentPacketBox {
+    pub rows: [[f32; 4]; 9]
+}
+
+pub fn GarmentPacketBox.zero() -> GarmentPacketBox {
+    GarmentPacketBox { rows: [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 9] }
+}
+
+pub struct GarmentHistoryEntry {
+    pub slot: u64
+    pub tracked: Tracked
+}
+
+/// Deterministic sorted map `slot: u64 -> Tracked` matching Rust `BTreeMap<usize, Tracked>`.
+pub struct GarmentHistory {
+    pub entries: Vec<GarmentHistoryEntry>
+}
+
+pub fn GarmentHistory.new() -> GarmentHistory {
+    GarmentHistory { entries: Vec.new<GarmentHistoryEntry>() }
+}
+
+pub fn GarmentHistory.clear(mut h: GarmentHistory) {
+    h.entries.clear()
+}
+
+pub fn GarmentHistory.clone_history(h: GarmentHistory) -> GarmentHistory {
+    let out = Vec.with_capacity<GarmentHistoryEntry>(h.entries.len())
+    for i in 0u64..h.entries.len() {
+        out.push(GarmentHistoryEntry {
+            slot: h.entries[i].slot
+            tracked: h.entries[i].tracked.clone_tracked()
+        })
+    }
+    GarmentHistory { entries: move out }
+}
+
+priv fn GarmentHistory.find_pos(h: GarmentHistory, slot: u64) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = h.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let s = h.entries[mid].slot
+        if s < slot {
+            lo = mid + 1u64
+        } else if s > slot {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+pub fn GarmentHistory.get_cloned(h: GarmentHistory, slot: u64) -> Option<Tracked> {
+    let (found, pos) = h.find_pos(slot)
+    if found { .Some(h.entries[pos].tracked.clone_tracked()) } else { .None }
+}
+
+pub fn GarmentHistory.insert(mut h: GarmentHistory, slot: u64, move tracked: Tracked) {
+    let (found, pos) = h.find_pos(slot)
+    if found {
+        h.entries[pos].tracked = move tracked
+        return
+    }
+    let next = Vec.with_capacity<GarmentHistoryEntry>(h.entries.len() + 1u64)
+    for i in 0u64..pos {
+        next.push(GarmentHistoryEntry {
+            slot: h.entries[i].slot
+            tracked: h.entries[i].tracked.clone_tracked()
+        })
+    }
+    next.push(GarmentHistoryEntry { slot, tracked: move tracked })
+    for i in pos..h.entries.len() {
+        next.push(GarmentHistoryEntry {
+            slot: h.entries[i].slot
+            tracked: h.entries[i].tracked.clone_tracked()
+        })
+    }
+    h.entries = move next
+}
+
+pub fn GarmentHistory.remove(mut h: GarmentHistory, slot: u64) {
+    let (found, pos) = h.find_pos(slot)
+    if !found { return }
+    let next = Vec.with_capacity<GarmentHistoryEntry>(h.entries.len() - 1u64)
+    for i in 0u64..h.entries.len() {
+        if i != pos {
+            next.push(GarmentHistoryEntry {
+                slot: h.entries[i].slot
+                tracked: h.entries[i].tracked.clone_tracked()
+            })
+        }
+    }
+    h.entries = move next
+}
+
+pub fn GarmentHistory.retain_lt(mut h: GarmentHistory, limit: u64) {
+    let next = Vec.with_capacity<GarmentHistoryEntry>(h.entries.len())
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].slot < limit {
+            next.push(GarmentHistoryEntry {
+                slot: h.entries[i].slot
+                tracked: h.entries[i].tracked.clone_tracked()
+            })
+        }
+    }
+    h.entries = move next
+}
+
+@deterministic
+priv fn emit_garment(
+    mut history: GarmentHistory,
+    mut out: Vec<GarmentPacketBox>,
+    tick: u32,
+    slot: u64,
+    actor_id: str,
+    root: pe_math.Vec3,
+    rotation: [f32; 4],
+    size: [f32; 4],
+    tint: [f32; 3],
+    trim: [f32; 3],
+    wind: [f32; 3],
+    near: f32,
+    far: f32,
+    motif: u32,
+    damage: u32,
+) {
+    let width = size[0u64]
+    let height = size[1u64]
+    let drop = size[2u64]
+    let hem = size[3u64]
+    let id_hash = fnv1a_32(actor_id)
+    let current = Tracked {
+        id: .Some(actor_id.clone())
+        center: root
+        rotation
+    }
+    let prev_opt = history.get_cloned(slot)
+    let continuous = match prev_opt {
+        .Some(prev) => {
+            let same = match prev.id {
+                .Some(pid) => pid == actor_id
+                .None => false
+            }
+            same && root.sub(prev.center).length_squared() < 9.0f32
+        }
+        .None => false
+    }
+    let previous = if continuous {
+        history.get_cloned(slot) ?? current.clone_tracked()
+    } else {
+        current.clone_tracked()
+    }
+    history.insert(slot, current.clone_tracked())
+    let phase_idx = ((id_hash ^ (slot.to_u32() * 53u32)) % 128u32).to_f32() * 0.049087385f32
+    let cont_f = if continuous { 1.0f32 } else { 0.0f32 }
+    out[slot] = GarmentPacketBox {
+        rows: [
+            pack_vec4(root, tick.to_f32()),
+            current.rotation,
+            pack_vec4(previous.center, (id_hash & 0xffffu32).to_f32()),
+            previous.rotation,
+            [tint[0u64], tint[1u64], tint[2u64], width],
+            [trim[0u64], trim[1u64], trim[2u64], height],
+            [wind[0u64], wind[1u64], wind[2u64], drop],
+            [near, far, motif.to_f32(), damage.to_f32()],
+            [hem, phase_idx, (id_hash >> 16u32).to_f32(), cont_f],
+        ]
+    }
+}
+
+@deterministic @inline
+priv fn resolve_garment_wind(
+    authored: [f32; 3],
+    root: pe_math.Vec3,
+    seconds: f32,
+    config: ClothConfig,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+) -> [f32; 3] {
+    let w = pe_math.Vec3.from_array(authored).add(pe_math.Vec3.from_array(config.wind))
+    if config.wind_coupling > 0.0f32 {
+        let air = sample_air(root, seconds, stage, atmo)
+        match air.atmosphere_wind {
+            .Some(aw) => { w = w.add(aw.scale(config.wind_coupling)) }
+            .None => { w = w.add(air.volume_velocity.scale(config.wind_coupling)) }
+        }
+    }
+    vec_limit(w, 48.0f32).to_array()
+}
+
+priv fn anchor_garment_joint(
+    joint: [u32; 3],
+    actor_id: str,
+    tick: u32,
+    pose_provider: JointPoseTable,
+    mut bone_history: BoneHistory,
+) -> Option<pe_math.Vec3> fails { ClothError } {
+    if joint[0u64] == 0u32 && joint[1u64] == 0u32 && joint[2u64] == 0u32 {
+        return .None
+    }
+    let sample = bone_history.sample_joint(pose_provider, actor_id, joint[2u64], tick)?
+    if !sample.visible {
+        return .None
+    }
+    .Some(pe_math.Vec3.new(sample.current[12u64], sample.current[13u64], sample.current[14u64]))
+}
+
+priv fn append_config_garments(
+    mut history: GarmentHistory,
+    mut out: Vec<GarmentPacketBox>,
+    start_slot: u64,
+    out_limit: u64,
+    config: ClothConfig,
+    tick: u32,
+    seconds: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    pose_provider: JointPoseTable,
+    poses: PoseMap,
+    mut bone_history: BoneHistory,
+) fails { ClothError } {
+    for idx in 0u64..config.garments.len() {
+        let slot = start_slot + idx
+        if slot >= out_limit || slot >= out.len() { break }
+        let preset = config.garments[idx]
+        let g = preset.garment
+        let actor_key = match preset.actor {
+            .Some(a) => a.clone()
+            .None => preset.id.clone()
+        }
+        let pose = match preset.actor {
+            .Some(a) => poses.get(a) ?? EntityPose {
+                translation: pe_math.Vec3.from_array(preset.position)
+                rotation: preset.rotation
+            }
+            .None => EntityPose {
+                translation: pe_math.Vec3.from_array(preset.position)
+                rotation: preset.rotation
+            }
+        }
+        let has_joint = g.joint[0u64] != 0u32 || g.joint[1u64] != 0u32 || g.joint[2u64] != 0u32
+        let body = if has_joint {
+            match anchor_garment_joint(g.joint, actor_key, tick, pose_provider, mut bone_history)? {
+                .Some(pt) => pt
+                .None => {
+                    history.remove(slot)
+                    out[slot] = GarmentPacketBox.zero()
+                    continue
+                }
+            }
+        } else {
+            pose.translation
+        }
+        let root = body.add(rotate_xyzw(pe_math.Vec3.from_array(g.offset), pose.rotation))
+        let rot = quat_mul(pose.rotation, g.orientation)
+        let wind = resolve_garment_wind(g.wind, root, seconds, config, stage, atmo)
+        emit_garment(
+            mut history, mut out, tick, slot, actor_key, root, rot,
+            g.dimensions, g.tint, g.trim, wind,
+            g.distance[0u64], g.distance[1u64], g.motif, g.damage,
+        )
+    }
+}
+
+pub fn wardrobe_update(
+    mut history: GarmentHistory,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    config: ClothConfig,
+    tick: u32,
+    seconds: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    pose_provider: JointPoseTable,
+    poses: PoseMap,
+    mut bone_history: BoneHistory,
+) -> Vec<GarmentPacketBox> fails { ClothError } {
+    let max_garments = config.max_garments
+    let wardrobe_keys = Vec.new<str>()
+    let garment_keys = Vec.new<str>()
+    let group_keys = Vec.new<str>()
+    for i in 0u64..records.len() {
+        if records.key_at(i) is .Some(k) && records.val_at_view(i) is .Some(r) {
+            if r.wardrobe is .Some(_) { wardrobe_keys.push(k.to_owned()) }
+            if r.garment is .Some(_) { garment_keys.push(k.to_owned()) }
+            if r.garment_set is .Some(_) { group_keys.push(k.to_owned()) }
+        }
+    }
+
+    let out = Vec.new<GarmentPacketBox>()
+
+    if !wardrobe_keys.is_empty() {
+        if wardrobe_keys.len() > 1u64 || !garment_keys.is_empty() || !group_keys.is_empty() {
+            fail cloth_err("cloth Wardrobe cannot be combined with multiple Wardrobes, Garments, or GarmentSets")
+        }
+        let w_id = wardrobe_keys[0u64]
+        let .Some(rec) = records.get_view(w_id) else { fail cloth_err("missing wardrobe record") }
+        let .Some(w) = rec.wardrobe else { fail cloth_err("missing wardrobe component") }
+        let count = w.count.to_u64()
+        let requested_total = count + config.garments.len()
+        if requested_total > SAFE_MAX_COUNT {
+            fail cloth_err("cloth Wardrobe count (${requested_total}) exceeds overflow guard (${SAFE_MAX_COUNT})")
+        }
+        let effective_max = if max_garments >= DEFAULT_MAX_GARMENTS { requested_total } else { max_garments }
+        if w.far <= w.near {
+            fail cloth_err("cloth Wardrobe requires far > near")
+        }
+        let emit_w = if count < effective_max { count } else { effective_max }
+        let rem_max = if effective_max > emit_w { effective_max - emit_w } else { 0u64 }
+        let emit_cfg = if config.garments.len() < rem_max { config.garments.len() } else { rem_max }
+        let total_emit = emit_w + emit_cfg
+        for _ in 0u64..total_emit { out.push(GarmentPacketBox.zero()) }
+        for i in 0u64..emit_w {
+            if i >= w.actors.len() { fail cloth_err("cloth Wardrobe actor missing") }
+            let .Some(actor) = w.actors[i] else { fail cloth_err("cloth Wardrobe actor missing") }
+            if i >= w.dimensions.len() { fail cloth_err("cloth Wardrobe dimensions missing") }
+            if i >= w.offset.len() { fail cloth_err("cloth Wardrobe offset missing") }
+            if i >= w.tint.len() { fail cloth_err("cloth Wardrobe tint missing") }
+            if i >= w.trim.len() { fail cloth_err("cloth Wardrobe trim missing") }
+            let dims = w.dimensions[i]
+            let off = w.offset[i]
+            let tint = w.tint[i]
+            let trim = w.trim[i]
+            let motif = if i < w.motif.len() { w.motif[i] } else { 0u32 }
+            let damage = if i < w.damage.len() { w.damage[i] } else { 0u32 }
+            let width = dims[0u64]
+            let height = dims[1u64]
+            let drop = dims[2u64]
+            let hem = dims[3u64]
+            if width <= 0.0f32 || height <= 0.0f32 || hem <= 0.0f32
+                || pe_math.f32_max(pe_math.f32_max(width, height), hem) > 10.0f32
+                || std.f32.abs(drop) > 10.0f32
+                || motif > 3u32 || damage > 127u32
+            {
+                fail cloth_err("cloth Wardrobe item ${i} out of range")
+            }
+            let .Some(pose) = poses.get(actor) else {
+                fail cloth_err("cloth Wardrobe actor ${actor} has no pose")
+            }
+            let root = pose.translation.add(rotate_xyzw(pe_math.Vec3.from_array(off), pose.rotation))
+            let wind = resolve_garment_wind(w.wind, root, seconds, config, stage, atmo)
+            emit_garment(
+                mut history, mut out, tick, i, actor, root, pose.rotation,
+                dims, tint, trim, wind, w.near, w.far, motif, damage,
+            )
+        }
+        if emit_cfg > 0u64 {
+            append_config_garments(
+                mut history, mut out, emit_w, total_emit, config, tick, seconds,
+                stage, atmo, pose_provider, poses, mut bone_history,
+            )?
+        }
+        history.retain_lt(out.len())
+        return out
+    }
+
+    // Mix of GarmentSets + individual Garments + ClothConfig.garments
+    let group_total: u64 = 0u64
+    for i in 0u64..group_keys.len() {
+        if records.get_view(group_keys[i]) is .Some(rec) {
+            if rec.garment_set is .Some(gs) {
+                group_total += gs.count.to_u64()
+            }
+        }
+    }
+    let entity_total = group_total + garment_keys.len()
+    let total = entity_total + config.garments.len()
+    if total > SAFE_MAX_COUNT {
+        fail cloth_err("cloth garments total (${total}) exceeds overflow guard (${SAFE_MAX_COUNT})")
+    }
+    let effective_max = if max_garments >= DEFAULT_MAX_GARMENTS { total } else { max_garments }
+    if total == 0u64 || effective_max == 0u64 {
+        history.clear()
+        return out
+    }
+
+    for _ in 0u64..total { out.push(GarmentPacketBox.zero()) }
+    let assigned = Vec.filled<bool>(total, false)
+    let seen_actors = pe_codec.SortedMap.new<bool>()
+
+    for gi in 0u64..group_keys.len() {
+        let .Some(rec) = records.get_view(group_keys[gi]) else { continue }
+        let .Some(gs) = rec.garment_set else { continue }
+        gs.validate()?
+        let n = gs.count.to_u64()
+        for k in 0u64..n {
+            if k >= gs.actors.len() { fail cloth_err("cloth GarmentSet actor missing") }
+            let .Some(actor_v) = gs.actors[k] else { fail cloth_err("cloth GarmentSet actor missing") }
+            let actor = actor_v.clone()
+            if k >= gs.slots.len() { fail cloth_err("cloth GarmentSet slot missing") }
+            let slot = gs.slots[k].to_u64()
+            if slot >= entity_total || assigned[slot] {
+                fail cloth_err("cloth GarmentSet invalid or duplicate slot ${slot}")
+            }
+            if seen_actors.contains(actor) {
+                fail cloth_err("cloth duplicate garment actor ${actor}")
+            }
+            let _ = seen_actors.insert(actor.clone(), true)
+            assigned[slot] = true
+            if k >= gs.tint.len() { fail cloth_err("cloth GarmentSet tint missing") }
+            let tint = gs.tint[k]
+            let motif = if k < gs.motif.len() { gs.motif[k] } else { 0u32 }
+            let damage = if k < gs.damage.len() { gs.damage[k] } else { 0u32 }
+            let bad_tint = tint[0u64] < 0.0f32 || tint[0u64] > 4.0f32
+                || tint[1u64] < 0.0f32 || tint[1u64] > 4.0f32
+                || tint[2u64] < 0.0f32 || tint[2u64] > 4.0f32
+            if motif > 3u32 || damage > 127u32 || bad_tint {
+                fail cloth_err("cloth GarmentSet item out of range")
+            }
+            let .Some(pose) = poses.get(actor) else {
+                fail cloth_err("cloth GarmentSet actor ${actor} has no pose")
+            }
+            let has_joint = gs.joint[0u64] != 0u32 || gs.joint[1u64] != 0u32 || gs.joint[2u64] != 0u32
+            let body = if has_joint {
+                match anchor_garment_joint(gs.joint, actor, tick, pose_provider, mut bone_history)? {
+                    .Some(pt) => pt
+                    .None => {
+                        history.remove(slot)
+                        out[slot] = GarmentPacketBox.zero()
+                        continue
+                    }
+                }
+            } else {
+                pose.translation
+            }
+            let root = body.add(rotate_xyzw(pe_math.Vec3.from_array(gs.offset), pose.rotation))
+            let rot = quat_mul(pose.rotation, gs.orientation)
+            let wind = resolve_garment_wind(gs.wind, root, seconds, config, stage, atmo)
+            emit_garment(
+                mut history, mut out, tick, slot, actor, root, rot,
+                gs.dimensions, tint, gs.trim, wind,
+                gs.distance[0u64], gs.distance[1u64], motif, damage,
+            )
+        }
+    }
+
+    let next_slot: u64 = 0u64
+    for gi in 0u64..garment_keys.len() {
+        let id = garment_keys[gi]
+        let .Some(rec) = records.get_view(id) else { continue }
+        let .Some(g) = rec.garment else { continue }
+        g.validate()?
+        while next_slot < entity_total && assigned[next_slot] {
+            next_slot += 1u64
+        }
+        if next_slot >= entity_total {
+            fail cloth_err("cloth Garment slot allocation overflow")
+        }
+        if seen_actors.contains(id) {
+            fail cloth_err("cloth duplicate garment actor ${id}")
+        }
+        let _ = seen_actors.insert(id.clone(), true)
+        let slot = next_slot
+        assigned[slot] = true
+        next_slot += 1u64
+        let .Some(pose) = poses.get(id) else {
+            fail cloth_err("cloth Garment entity ${id} has no pose")
+        }
+        let has_joint = g.joint[0u64] != 0u32 || g.joint[1u64] != 0u32 || g.joint[2u64] != 0u32
+        let body = if has_joint {
+            match anchor_garment_joint(g.joint, id, tick, pose_provider, mut bone_history)? {
+                .Some(pt) => pt
+                .None => {
+                    history.remove(slot)
+                    out[slot] = GarmentPacketBox.zero()
+                    continue
+                }
+            }
+        } else {
+            pose.translation
+        }
+        let root = body.add(rotate_xyzw(pe_math.Vec3.from_array(g.offset), pose.rotation))
+        let rot = quat_mul(pose.rotation, g.orientation)
+        let wind = resolve_garment_wind(g.wind, root, seconds, config, stage, atmo)
+        emit_garment(
+            mut history, mut out, tick, slot, id, root, rot,
+            g.dimensions, g.tint, g.trim, wind,
+            g.distance[0u64], g.distance[1u64], g.motif, g.damage,
+        )
+    }
+
+    append_config_garments(
+        mut history, mut out, entity_total, total, config, tick, seconds,
+        stage, atmo, pose_provider, poses, mut bone_history,
+    )?
+
+    if out.len() > effective_max {
+        out.truncate(effective_max)
+    }
+    history.retain_lt(out.len())
+    out
+}

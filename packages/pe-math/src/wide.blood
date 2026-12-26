@@ -1,0 +1,97 @@
+/// Bit-exact scalar IEEE-754 kernels ported verbatim from `crates/world/src/physics/wide.rs`.
+/// Preserves exact `glam` (`scalar-math`) evaluation order and `-0.0` sign bits across all targets.
+namespace pe_math
+
+pub const WIDE_LANES: u64 = 4u64
+
+/// Exact `glam::DVec3::dot` left-associative IEEE-754 reduction order.
+@inline
+pub fn dot3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    (ax * bx) + (ay * by) + (az * bz)
+}
+
+/// Exact `glam::DVec3::cross` IEEE-754 component formulas.
+@inline
+pub fn cross3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> (f64, f64, f64) {
+    (
+        ay * bz - by * az,
+        az * bx - bz * ax,
+        ax * by - bx * ay,
+    )
+}
+
+/// Exact `glam::DQuat::mul_vec3` (`scalar-math`) IEEE-754 operation order.
+@inline
+pub fn quat_mul_vec3(
+    qx: f64, qy: f64, qz: f64, qw: f64,
+    vx: f64, vy: f64, vz: f64,
+) -> (f64, f64, f64) {
+    let b2: f64 = dot3(qx, qy, qz, qx, qy, qz)
+    let s0: f64 = qw * qw - b2
+    let s1: f64 = dot3(vx, vy, vz, qx, qy, qz) * 2.0
+    let s2: f64 = qw * 2.0
+    let (cx, cy, cz): (f64, f64, f64) = cross3(qx, qy, qz, vx, vy, vz)
+    (
+        (vx * s0 + qx * s1) + cx * s2,
+        (vy * s0 + qy * s1) + cy * s2,
+        (vz * s0 + qz * s1) + cz * s2,
+    )
+}
+
+/// Exact `glam::DMat3::mul_vec3` (`scalar-math`) IEEE-754 operation order using column scalars.
+@inline
+pub fn mat3_mul_vec3_cols(
+    xx: f64, xy: f64, xz: f64,
+    yx: f64, yy: f64, yz: f64,
+    zx: f64, zy: f64, zz: f64,
+    vx: f64, vy: f64, vz: f64,
+) -> (f64, f64, f64) {
+    (
+        (xx * vx + yx * vy) + zx * vz,
+        (xy * vx + yy * vy) + zy * vz,
+        (xz * vx + yz * vy) + zz * vz,
+    )
+}
+
+/// Exact `glam::DMat3::mul_vec3` on a `DMat3` value.
+@inline
+pub fn mat3_mul_vec3(m: DMat3, vx: f64, vy: f64, vz: f64) -> (f64, f64, f64) {
+    mat3_mul_vec3_cols(
+        m.x_axis.x, m.x_axis.y, m.x_axis.z,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z,
+        vx, vy, vz,
+    )
+}
+
+/// Branchless 4-wide SoA equivalent of `SolverBody::apply_axis_impulse` from `wide.rs`.
+/// Preserves `-0.0` bit-for-bit on inactive lanes and lanes where `!dynamic[k] || j[k].abs() < 1e-14`.
+@inline
+pub fn apply_axis_impulse_4(
+    mut vx: [f64; 4], mut vy: [f64; 4], mut vz: [f64; 4],
+    mut wx: [f64; 4], mut wy: [f64; 4], mut wz: [f64; 4],
+    mut woken: [bool; 4],
+    mass_inv: [f64; 4], dynamic: [bool; 4],
+    nx: [f64; 4], ny: [f64; 4], nz: [f64; 4],
+    ix: [f64; 4], iy: [f64; 4], iz: [f64; 4],
+    j: [f64; 4], sign: f64,
+) {
+    for k in 0u64..4u64 {
+        let active: bool = dynamic[k] && std.f64.abs(j[k]) >= 1e-14
+        let s: f64 = j[k] * sign
+        let sm: f64 = s * mass_inv[k]
+        let nvx: f64 = vx[k] + nx[k] * sm
+        let nvy: f64 = vy[k] + ny[k] * sm
+        let nvz: f64 = vz[k] + nz[k] * sm
+        let nwx: f64 = wx[k] + ix[k] * s
+        let nwy: f64 = wy[k] + iy[k] * s
+        let nwz: f64 = wz[k] + iz[k] * s
+        vx[k] = if active { nvx } else { vx[k] }
+        vy[k] = if active { nvy } else { vy[k] }
+        vz[k] = if active { nvz } else { vz[k] }
+        wx[k] = if active { nwx } else { wx[k] }
+        wy[k] = if active { nwy } else { wy[k] }
+        wz[k] = if active { nwz } else { wz[k] }
+        woken[k] = woken[k] || active
+    }
+}

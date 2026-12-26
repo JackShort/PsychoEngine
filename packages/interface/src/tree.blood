@@ -1,0 +1,1765 @@
+/// Retained layout, paint, hit-testing, spatial 3D/XR projection, accessibility, and inspection tree.
+/// Matches `crates/interface/src/tree.rs` & `accessibility.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_NODES: u64 = 65_536u64
+pub const MAX_TREE_DEPTH: u64 = 128u64
+pub const MAX_ID_LEN: u64 = 2048u64
+pub const MAX_TEXT_BYTES: u64 = EDITING_MAX_BYTES
+
+// ---------------------------------------------------------------------------
+// Interaction State (`Contact`, `RayHit`, `Interaction`)
+// ---------------------------------------------------------------------------
+
+pub struct Contact {
+    pub id: str
+    pub target: str
+    pub drag: bool
+    pub origin: [f32; 2]
+    pub moved: bool
+}
+
+pub fn Contact.clone_c(c: Contact) -> Contact {
+    Contact { id: c.id.clone(), target: c.target.clone(), drag: c.drag, origin: c.origin, moved: c.moved }
+}
+
+pub struct RayHit {
+    pub panel: str
+    pub local: [f32; 2]
+    pub uv: [f32; 2]
+    pub point: [f32; 3]
+    pub distance: f32
+    pub device: str
+    pub hand: str
+}
+
+pub fn RayHit.clone_rh(r: RayHit) -> RayHit {
+    RayHit {
+        panel: r.panel.clone()
+        local: r.local
+        uv: r.uv
+        point: r.point
+        distance: r.distance
+        device: r.device.clone()
+        hand: r.hand.clone()
+    }
+}
+
+pub struct Interaction {
+    pub focus: str
+    pub hover: str
+    pub active: str
+    pub capture: str
+    pub drag: str
+    pub contacts: Vec<Contact>
+    pub text: Fields
+    pub selections: pe_codec.SortedMap<Selection>
+    pub scroll: pe_codec.SortedMap<f32>
+    pub pointer: [f32; 2]
+    pub composing: str
+    pub column: Option<f32>
+    pub pinned: bool
+    pub popup: str
+    pub highlight: u64
+    pub typed: str
+    pub typed_at: f32
+    pub carry: str
+    pub over: str
+    pub ray_hit: Option<RayHit>
+}
+
+pub fn Interaction.default() -> Interaction {
+    Interaction {
+        focus: ""
+        hover: ""
+        active: ""
+        capture: ""
+        drag: ""
+        contacts: Vec.new<Contact>()
+        text: Fields.new()
+        selections: pe_codec.SortedMap.new<Selection>()
+        scroll: pe_codec.SortedMap.new<f32>()
+        pointer: [0.0f32, 0.0f32]
+        composing: ""
+        column: .None
+        pinned: false
+        popup: ""
+        highlight: 0u64
+        typed: ""
+        typed_at: 0.0f32
+        carry: ""
+        over: ""
+        ray_hit: .None
+    }
+}
+
+pub fn Interaction.clone_in(i: Interaction) -> Interaction {
+    let cs = Vec.with_capacity<Contact>(i.contacts.len())
+    for k in 0u64..i.contacts.len() { cs.push(i.contacts[k].clone_c()) }
+    let sels = pe_codec.SortedMap.with_capacity<Selection>(i.selections.len())
+    for k in 0u64..i.selections.len() {
+        if i.selections.key_at(k) is .Some(key) && i.selections.val_at_view(k) is .Some(val) {
+            let _ = sels.insert(move key.to_owned(), val.to_owned())
+        }
+    }
+    let scs = pe_codec.SortedMap.with_capacity<f32>(i.scroll.len())
+    for k in 0u64..i.scroll.len() {
+        if i.scroll.key_at(k) is .Some(key) && i.scroll.val_at_view(k) is .Some(val) {
+            let _ = scs.insert(move key.to_owned(), val.to_owned())
+        }
+    }
+    Interaction {
+        focus: i.focus.clone()
+        hover: i.hover.clone()
+        active: i.active.clone()
+        capture: i.capture.clone()
+        drag: i.drag.clone()
+        contacts: move cs
+        text: i.text.clone_map()
+        selections: move sels
+        scroll: move scs
+        pointer: i.pointer
+        composing: i.composing.clone()
+        column: i.column
+        pinned: i.pinned
+        popup: i.popup.clone()
+        highlight: i.highlight
+        typed: i.typed.clone()
+        typed_at: i.typed_at
+        carry: i.carry.clone()
+        over: i.over.clone()
+        ray_hit: match i.ray_hit { .Some(rh) => .Some(rh.clone_rh()), .None => .None }
+    }
+}
+
+pub fn Interaction.has_contact_target(i: Interaction, id: str) -> bool {
+    for k in 0u64..i.contacts.len() {
+        if i.contacts[k].target == id { return true }
+    }
+    false
+}
+
+pub fn Interaction.has_dragging_target(i: Interaction, id: str) -> bool {
+    for k in 0u64..i.contacts.len() {
+        if i.contacts[k].target == id && i.contacts[k].drag && i.contacts[k].moved { return true }
+    }
+    false
+}
+
+pub fn Interaction.active_drag_id(i: Interaction) -> str {
+    for k in 0u64..i.contacts.len() {
+        if i.contacts[k].drag && i.contacts[k].moved { return i.contacts[k].target.clone() }
+    }
+    i.carry.clone()
+}
+
+pub fn Interaction.hash_into(i: Interaction, mut h: pe_codec.Blake3Hasher) {
+    h.update_str(i.focus)
+    h.update_str(i.hover)
+    h.update_str(i.active)
+    h.update_str(i.capture)
+    h.update_str(i.drag)
+    h.update_u32_le(i.contacts.len().to_u32())
+    for k in 0u64..i.contacts.len() {
+        h.update_str(i.contacts[k].id)
+        h.update_str(i.contacts[k].target)
+        h.update_u32_le((if i.contacts[k].drag { 1u32 } else { 0u32 }) | (if i.contacts[k].moved { 2u32 } else { 0u32 }))
+        h.update_f32_le(i.contacts[k].origin[0u64])
+        h.update_f32_le(i.contacts[k].origin[1u64])
+    }
+    h.update_u32_le(i.text.len().to_u32())
+    for k in 0u64..i.text.len() {
+        if i.text.key_at(k) is .Some(key) && i.text.val_at_view(k) is .Some(val) {
+            h.update_str(key)
+            h.update_str(val)
+        }
+    }
+    h.update_u32_le(i.selections.len().to_u32())
+    for k in 0u64..i.selections.len() {
+        if i.selections.key_at(k) is .Some(key) && i.selections.val_at_view(k) is .Some(sel) {
+            h.update_str(key)
+            h.update_u64_le(sel.anchor)
+            h.update_u64_le(sel.caret)
+            h.update_u32_le(if sel.upstream { 1u32 } else { 0u32 })
+        }
+    }
+    h.update_u32_le(i.scroll.len().to_u32())
+    for k in 0u64..i.scroll.len() {
+        if i.scroll.key_at(k) is .Some(key) && i.scroll.val_at_view(k) is .Some(val) {
+            h.update_str(key)
+            h.update_f32_le(val)
+        }
+    }
+    h.update_f32_le(i.pointer[0u64])
+    h.update_f32_le(i.pointer[1u64])
+    h.update_str(i.composing)
+    h.update_u32_le(if i.pinned { 1u32 } else { 0u32 })
+    h.update_str(i.popup)
+    h.update_u64_le(i.highlight)
+    h.update_str(i.typed)
+    h.update_f32_le(i.typed_at)
+    h.update_str(i.carry)
+    h.update_str(i.over)
+}
+
+// ---------------------------------------------------------------------------
+// Retained Node & ViewProjection
+// ---------------------------------------------------------------------------
+
+pub enum MeasureSpec {
+    None
+    Text(str, TextStyle)
+    Rich(Vec<Run>, TextStyle)
+    Image([u32; 2])
+}
+
+pub struct Node {
+    pub id: str
+    pub tag: str
+    pub role: str
+    pub text: str
+    pub edit_value: Option<str>
+    pub field: Option<Field>
+    pub select: Option<Select>
+    pub tabs: Option<TabList>
+    pub semantic_hidden: bool
+    pub props: std.json.Value
+    pub parent: Option<u64>
+    pub path: str
+    pub style: Fields
+    pub paint: Paint
+    pub focusable: bool
+    pub disabled: bool
+    pub scope: u64
+    pub visible: bool
+    pub alpha: f32
+    pub picking: bool
+    pub layer: i32
+    pub tab: i32
+    pub content: Box2
+    pub bounds: Box2
+    pub clip: Box2
+    pub local: Box2
+    pub matrix: Affine2
+    pub panel_idx: Option<u64>
+    pub panel_id: Option<str>
+    pub panel_diegetic: bool
+    pub panel_clip: Box2
+    pub world_anchor: Option<[f32; 3]>
+    pub world_root: bool
+    pub layout_pos: pe_math.Vec2
+    pub depth: Option<f32>
+    pub scroll: f32
+    pub scroll_limit: f32
+    pub follows: bool
+    pub paragraph: Option<Paragraph>
+    pub rich: Vec<Run>
+    pub layout_handle: u64
+}
+
+pub fn Node.flag(n: Node, k: str) -> bool {
+    j_get_flag(n.props, k)
+}
+
+pub fn Node.attr(n: Node, k: str) -> Option<str> {
+    j_get_str(n.props, k)
+}
+
+pub fn Node.editable(n: Node) -> bool {
+    n.field is .Some(_)
+}
+
+pub fn Node.multiline(n: Node) -> bool {
+    match n.field {
+        .Some(f) => f.multiline
+        .None => false
+    }
+}
+
+pub fn Node.has_action_prop(props: std.json.Value) -> bool {
+    j_has(props, "action") || j_has(props, "onPointerDown") || j_has(props, "onPointerUp")
+        || j_has(props, "onDrag") || j_has(props, "onPress") || j_has(props, "onDrop")
+        || j_has(props, "optionOf") || j_has(props, "listOf")
+}
+
+pub fn Node.action(n: Node) -> bool {
+    n.focusable || n.flag("draggable") || n.flag("dropTarget") || Node.has_action_prop(n.props)
+}
+
+pub fn Node.lifts_on_press(n: Node) -> bool {
+    !j_has(n.props, "onPress") && !j_has(n.props, "action") && !j_has(n.props, "onChange")
+        && !j_has(n.props, "optionOf") && !j_has(n.props, "tabOf")
+        && (n.select is .None) && !n.editable()
+}
+
+pub fn Node.scale_control(n: Node) -> Option<SliderScale> {
+    if n.role == "slider" && j_has(n.props, "onChange") {
+        try { Option<SliderScale>.Some(SliderScale.read(n.props)?) } catch { UiError.Invalid(_) | UiError.LimitExceeded(_) | UiError.Unsupported(_) | UiError.NotFound(_) | UiError.Truncated(_) => .None }
+    } else {
+        .None
+    }
+}
+
+pub fn Node.hit_local(n: Node, local: pe_math.Vec2) -> bool {
+    if !n.visible || !n.picking || !n.panel_clip.contains(local)
+        || std.f32.abs(n.matrix.determinant()) <= 1.0e-8f32
+    {
+        return false
+    }
+    n.local.contains(n.matrix.inverse().transform_point2(local))
+}
+
+pub fn Node.hit(n: Node, panels: [Panel], p: pe_math.Vec2) -> bool {
+    if !n.visible || !n.picking || !n.bounds.contains(p) || !n.clip.contains(p)
+        || std.f32.abs(n.matrix.determinant()) <= 1.0e-8f32
+    {
+        return false
+    }
+    let pt = match n.panel_idx {
+        .Some(pi) => {
+            if pi >= panels.len() { return false }
+            let local = match panels[pi].unproject(p) { .Some(l) => l, .None => return false }
+            if !n.panel_clip.contains(local) { return false }
+            local
+        }
+        .None => p
+    }
+    n.local.contains(n.matrix.inverse().transform_point2(pt))
+}
+
+@derive(Copy, Eq, Show)
+pub struct ViewNode {
+    pub visible: bool
+    pub matrix: Affine2
+    pub clip: Box2
+    pub depth: Option<f32>
+}
+
+pub struct ViewProjection {
+    pub panels: Vec<Panel>
+    pub diegetic_bands: Vec<[f32; 2]>
+    pub nodes: Vec<ViewNode>
+    pub viewport: [f32; 2]
+}
+
+// ---------------------------------------------------------------------------
+// Measurer bridging `LayoutTree` <-> `Fonts`
+// ---------------------------------------------------------------------------
+
+priv struct TreeMeasurer {
+    fonts: Fonts
+    specs: Vec<MeasureSpec>
+}
+
+impl MeasureCallback for TreeMeasurer {
+    fn measure(
+        mut m: Self,
+        id: u64,
+        known_w: Option<f32>,
+        known_h: Option<f32>,
+        avail_w: AvailableSpace,
+        _avail_h: AvailableSpace,
+    ) -> [f32; 2] {
+        let cap = avail_w.max_cap()
+        if id >= m.specs.len() {
+            return [match known_w { .Some(w) => w, .None => 0.0f32 }, match known_h { .Some(h) => h, .None => 0.0f32 }]
+        }
+        let sz: [f32; 2] = match m.specs[id] {
+            .Text(text, style) => {
+                let w = match known_w { .Some(kw) => kw, .None => cap }
+                m.fonts.paragraph(text, style, w).size
+            }
+            .Rich(runs, style) => {
+                let w = match known_w { .Some(kw) => kw, .None => cap }
+                m.fonts.rich(runs.view_of(), style, w).size
+            }
+            .Image(dim) => {
+                let iw = dim[0u64].to_f32()
+                let ih = f32_max(dim[1u64].to_f32(), 1.0f32)
+                let ar = iw / ih
+                let base_w = match known_w {
+                    .Some(kw) => kw
+                    .None => match known_h {
+                        .Some(kh) => kh * ar
+                        .None => iw
+                    }
+                }
+                let w = if cap > 0.0f32 { f32_min(base_w, cap) } else { base_w }
+                [w, w / ar]
+            }
+            .None => [0.0f32, 0.0f32]
+        }
+        [
+            match known_w { .Some(kw) => kw, .None => sz[0u64] },
+            match known_h { .Some(kh) => kh, .None => sz[1u64] },
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retained UI Tree (`Tree`)
+// ---------------------------------------------------------------------------
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub panels: Vec<Panel>
+    pub diegetic: Option<DiegeticSurface>
+    pub lookup: pe_codec.SortedMap<u64>
+    pub stack: Vec<u64>
+    pub modal: Option<u64>
+    pub order: Vec<u64>
+    pub drag: [str; 2]
+    pub motions: pe_codec.SortedMap<Motion>
+    pub updated: u64
+    pub viewport: Viewport
+    pub dirty: bool
+    pub time: f32
+    pub version: u64
+}
+
+pub fn Tree.empty() -> Tree {
+    Tree {
+        nodes: Vec.new<Node>()
+        panels: Vec.new<Panel>()
+        diegetic: .None
+        lookup: pe_codec.SortedMap.new<u64>()
+        stack: Vec.new<u64>()
+        modal: .None
+        order: Vec.new<u64>()
+        drag: ["", ""]
+        motions: pe_codec.SortedMap.new<Motion>()
+        updated: 0u64
+        viewport: Viewport.default()
+        dirty: true
+        time: 0.0f32
+        version: 0u64
+    }
+}
+
+pub fn Tree.find_index(t: Tree, id: str) -> Option<u64> {
+    match t.lookup.get_view(id) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn Tree.ancestors(t: Tree, id: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let cur = t.find_index(id)
+    while cur is .Some(i) {
+        out.push(i)
+        cur = t.nodes[i].parent
+    }
+    out
+}
+
+pub fn Tree.in_scope(t: Tree, idx: u64) -> bool {
+    match t.modal {
+        .Some(k) => t.nodes[idx].scope == k
+        .None => true
+    }
+}
+
+pub fn Tree.has_spatial(t: Tree) -> bool {
+    if t.panels.len() > 0u64 { return true }
+    for i in 0u64..t.nodes.len() {
+        if t.nodes[i].world_anchor is .Some(_) { return true }
+    }
+    false
+}
+
+pub fn Tree.has_active_motion(t: Tree, next_time: f32) -> bool {
+    let reduced = t.viewport.reduced_motion
+    if reduced { return false }
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.style.contains("animation") && !n.style.contains("transition") { continue }
+        match t.motions.get_view(n.id) {
+            .Some(m) => {
+                if m.is_active(n.style, t.time, next_time, reduced) { return true }
+            }
+            .None => return true
+        }
+    }
+    false
+}
+
+priv fn default_role_for_tag(tag: str) -> str {
+    if tag == "button" { "button" }
+    else if tag == "screen" { "region" }
+    else if tag == "text" { "text" }
+    else if tag == "heading" { "heading" }
+    else if tag == "input" || tag == "textarea" { "textbox" }
+    else if tag == "image" { "img" }
+    else if tag == "list" { "list" }
+    else if tag == "item" { "listitem" }
+    else if tag == "dialog" { "dialog" }
+    else if tag == "meter" { "meter" }
+    else if tag == "label" { "label" }
+    else if tag == "status" { "status" }
+    else if tag == "slider" { "slider" }
+    else if tag == "checkbox" { "checkbox" }
+    else if tag == "switch" { "switch" }
+    else if tag == "radio" { "radio" }
+    else if tag == "select" { "combobox" }
+    else if tag == "option" { "option" }
+    else if tag == "listbox" { "listbox" }
+    else if tag == "value" { "text" }
+    else if tag == "tabs" { "tablist" }
+    else if tag == "tab" { "tab" }
+    else if tag == "tabpanel" { "tabpanel" }
+    else { "group" }
+}
+
+priv fn is_focusable_role(role: str) -> bool {
+    role == "button" || role == "textbox" || role == "combobox" || role == "slider"
+        || role == "link" || role == "option" || role == "checkbox" || role == "tab"
+        || role == "radio" || role == "switch" || role == "menuitem"
+}
+
+priv fn derive_tab_props(tree: Tree, tag: str, props: std.json.Value, mut tablists: Vec<[u64; 2]>) -> std.json.Value {
+    if tag != "tab" && tag != "tabpanel" { return props.clone() }
+    let out = if props.is_object() { props.clone() } else { j_empty_obj() }
+    if tag == "tab" {
+        if tablists.len() == 0u64 { return out }
+        let top_i = tablists.len() - 1u64
+        let owner_idx = tablists[top_i][0u64]
+        let idx = tablists[top_i][1u64]
+        tablists[top_i][1u64] = idx + 1u64
+        let owner_id = tree.nodes[owner_idx].id
+        match tree.nodes[owner_idx].tabs {
+            .Some(list) => {
+                if idx >= list.entries.len() { return out }
+                let entry = list.entries[idx]
+                let selected = match list.selected { .Some(si) => si == idx, .None => false }
+                let is_first_default = (list.selected is .None) && idx == 0u64
+                out = j_set(out, "value", entry.value)
+                out = j_set(out, "tabOf", j_str(owner_id))
+                out = j_set(out, "tabPosition", j_u64(idx))
+                out = j_set(out, "tabCount", j_u64(list.entries.len()))
+                out = j_set(out, "selected", j_bool(selected))
+                if !selected && !is_first_default {
+                    out = j_set(out, "tabIndex", j_i64(-1i64))
+                }
+                out
+            }
+            .None => out
+        }
+    } else {
+        let tabs_id = match j_get_str(props, "tabs") { .Some(s) => s, .None => return out }
+        let owner_idx = match tree.find_index(tabs_id) { .Some(i) => i, .None => return out }
+        let owner_id = tree.nodes[owner_idx].id
+        match tree.nodes[owner_idx].tabs {
+            .Some(list) => {
+                let target_v = j_get(props, "value")
+                let found_idx: Option<u64> = .None
+                for i in 0u64..list.entries.len() {
+                    if j_canonical_eq(list.entries[i].value, target_v) { found_idx = .Some(i); break }
+                }
+                match found_idx {
+                    .Some(idx) => {
+                        let is_sel = match list.selected { .Some(si) => si == idx, .None => false }
+                        out = j_set(out, "panelOf", j_str(owner_id))
+                        out = j_set(out, "panelTab", j_u64(idx))
+                        out = j_set(out, "panelLabel", j_str(list.entries[idx].label))
+                        out = j_set(out, "panelHidden", j_bool(!is_sel))
+                        out
+                    }
+                    .None => out
+                }
+            }
+            .None => out
+        }
+    }
+}
+
+priv fn mount_piece_rec(
+    mut tree: Tree,
+    mut layout: LayoutTree,
+    mut specs: Vec<MeasureSpec>,
+    pkg: Package,
+    img_dims: [InlineImageDim],
+    input: Interaction,
+    strings: Fields,
+    time: f32,
+    piece: Piece,
+    parent: Option<u64>,
+    index: u64,
+    mut ancestors: Vec<CascadeEntry>,
+    mut tablists: Vec<[u64; 2]>,
+) -> u64 fails { UiError } {
+    if tree.nodes.len() >= MAX_NODES || ancestors.len() > MAX_TREE_DEPTH {
+        fail UiError.LimitExceeded("interface tree exceeds ${fmt_u64(MAX_NODES)} nodes or ${fmt_u64(MAX_TREE_DEPTH)} levels")
+    }
+    let tag = match piece.tag {
+        .Some(t) => t
+        .None => fail UiError.Invalid("view should return JSX elements")
+    }
+    let props = derive_tab_props(tree, tag, piece.props, mut tablists)
+    let path = match piece.source { .Some(s) => s.clone(), .None => "injected" }
+    let key = match j_get_str(props, "key") {
+        .Some(s) => s
+        .None => match j_get_i64(props, "key") {
+            .Some(n) => fmt_i64(n)
+            .None => "${tag}${fmt_u64(index)}"
+        }
+    }
+    let id = match j_get_str(props, "id") {
+        .Some(s) => s
+        .None => {
+            let pfx = match parent { .Some(pi) => tree.nodes[pi].id.clone(), .None => "root" }
+            "${pfx}/${key}"
+        }
+    }
+    let ix = tree.nodes.len()
+    if id.len() == 0u64 || id.len() > MAX_ID_LEN || str_has_control(id) || tree.lookup.contains(id) {
+        fail UiError.Invalid("${path} invalid or duplicate node id ${id}")
+    }
+    let _ = tree.lookup.insert(move id.clone(), ix)
+
+    let parent_disabled = match parent { .Some(pi) => tree.nodes[pi].disabled, .None => false }
+    let disabled = j_get_flag(props, "disabled") || j_get_flag(props, "aria-disabled")
+        || (match j_get_str(props, "aria-disabled") { .Some(s) => s == "true", .None => false })
+        || parent_disabled
+    let parent_sem_hidden = match parent { .Some(pi) => tree.nodes[pi].semantic_hidden, .None => false }
+    let semantic_hidden = j_get_flag(props, "aria-hidden")
+        || (match j_get_str(props, "aria-hidden") { .Some(s) => s == "true", .None => false })
+        || parent_sem_hidden
+
+    let target = Target {
+        tag: tag.clone()
+        id: id.clone()
+        class_name: match j_get_str(props, "class") { .Some(s) => s, .None => "" }
+        focus: input.focus == id || j_get_flag(props, "active")
+        hover: input.hover == id
+        active: input.active == id || input.has_contact_target(id)
+        disabled
+        selected: j_get_flag(props, "selected")
+        dragging: input.carry == id || input.has_dragging_target(id)
+        dragover: input.over == id
+    }
+
+    let plain_sheet = Sheet.empty()
+    let use_plain = opening_owns(id)
+    let inl = parse_inline_style(props)?
+    let base_style = if use_plain {
+        plain_sheet.resolve(target, ancestors.view_of(), inl, tree.viewport)?
+    } else {
+        pkg.sheet.resolve(target, ancestors.view_of(), inl, tree.viewport)?
+    }
+    apply_tag_defaults(tag, mut base_style)
+
+    let motion = match tree.motions.remove(id) {
+        .Some(m) => m
+        .None => Motion.new(time)
+    }
+    let style = if use_plain {
+        motion.sample(plain_sheet, base_style, time, tree.viewport.reduced_motion)?
+    } else {
+        motion.sample(pkg.sheet, base_style, time, tree.viewport.reduced_motion)?
+    }
+    let _ = tree.motions.insert(move id.clone(), move motion)
+
+    let (box_style, paint) = compute_style(style, tree.viewport, tag)?
+    let hidden_panel = j_get_flag(props, "panelHidden")
+    let has_world = j_has(props, "world")
+    let has_surface = j_has(props, "surface")
+    if hidden_panel {
+        box_style.display = .None
+        paint.visible = false
+    }
+    if has_world || has_surface {
+        if has_surface && (has_world || (pkg.config.plane is .Some(_))) {
+            fail UiError.Invalid("use a surface in a spatial view without a billboard anchor")
+        }
+        box_style.position = .Absolute
+        box_style.align_self = .Start
+        box_style.justify_self = .Start
+    } else if parent is .None {
+        let overlay = tag != "screen" && box_style.position == .Absolute
+        box_style.position = .Absolute
+        if !overlay && !style.contains("width") { box_style.width = .Pct(1.0f32) }
+        if !overlay && !style.contains("height") { box_style.height = .Pct(1.0f32) }
+    }
+
+    let text = piece.text.clone()
+    if j_get_str(props, "stringKey") is .Some(sk) {
+        text = match strings.get_cloned(sk) {
+            .Some(v) => v
+            .None => if text.len() == 0u64 { sk } else { text }
+        }
+    }
+    let transform = style.get_cloned("text-transform")
+    let edit_value: Option<str> = .None
+    let field: Option<Field> = .None
+    if tag == "input" || tag == "textarea" {
+        let multiline = tag == "textarea"
+        let raw_val = match j_get_str(props, "value") {
+            .Some(v) => v
+            .None => match input.text.get_cloned(id) { .Some(v) => v, .None => "" }
+        }
+        let val = clean_edit_text(raw_val, multiline)
+        if val.len() > EDITING_MAX_BYTES {
+            fail UiError.LimitExceeded("${path} ${id} text input exceeds 4 MiB")
+        }
+        let sel_opt: Option<Selection> = match input.selections.get_view(id) {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        let ph = match j_get_str(props, "placeholder") { .Some(s) => s, .None => "" }
+        let (display, editor) = Field.build(val, sel_opt, input.focus == id, input.composing, ph, transform, multiline)
+        text = display
+        edit_value = .Some(val)
+        field = .Some(move editor)
+    } else if transform is .Some(tf) {
+        if tf == "uppercase" { text = std.text.upper(text) }
+        else if tf == "lowercase" { text = std.text.lower(text) }
+    }
+
+    let cascade_entry = CascadeEntry.from_style(target, style)
+    let rich = Vec.new<Run>()
+    if field is .None {
+        match piece.runs {
+            .List { items } => {
+                let list_vec = Vec.with_capacity<std.json.Value>(items.len())
+                for k in 0u64..items.len() { list_vec.push(items.get(k).clone()) }
+                let own_style = RunStyle { text: paint.text.clone_ts(), color: paint.color, icon: .None, tint: false }
+                ancestors.push(cascade_entry.clone_entry())
+                let flattened = flatten_inline_runs(pkg.sheet, img_dims, strings, tree.viewport, list_vec.view_of(), id, style, own_style, ancestors.view_of())?
+                if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+                text = flattened.plain
+                rich = move flattened.runs
+            }
+            _ => {}
+        }
+    }
+    if (field is .None) && text.len() > MAX_TEXT_BYTES {
+        fail UiError.LimitExceeded("${path} ${id} text exceeds ${fmt_u64(MAX_TEXT_BYTES)} bytes")
+    }
+
+    let measure_spec: MeasureSpec = if j_get_str(props, "src") is .Some(src) {
+        match pkg.find_image_size(src) {
+            .Some(sz) => .Image(sz)
+            .None => fail UiError.NotFound("${path} unknown image ${src}")
+        }
+    } else if rich.len() > 0u64 {
+        let rc = Vec.with_capacity<Run>(rich.len())
+        for k in 0u64..rich.len() { rc.push(rich[k].clone_r()) }
+        .Rich(move rc, paint.text.clone_ts())
+    } else if text.len() > 0u64 || (field is .Some(_)) {
+        .Text(text.clone(), paint.text.clone_ts())
+    } else {
+        .None
+    }
+
+    let tab_raw = match j_get_i64(props, "tabIndex") { .Some(v) => v, .None => 0i64 }
+    let tab = i32_clamp(tab_raw.to_i32(), -1i32, 65535i32)
+    let role = match j_get_str(props, "role") { .Some(r) => r, .None => default_role_for_tag(tag) }
+    widget_check(role, props)?
+    let focusable = !semantic_hidden && match j_get_bool(props, "focusable") {
+        .Some(b) => b
+        .None => is_focusable_role(role) || j_has(props, "tabIndex")
+    }
+    let scope = if (parent is .None) || j_get_flag(props, "modal") || tag == "dialog" {
+        tree.stack.push(ix)
+        if j_get_flag(props, "modal") || tag == "dialog" { tree.modal = .Some(ix) }
+        ix
+    } else {
+        match parent { .Some(pi) => tree.nodes[pi].scope, .None => ix }
+    }
+    let parent_layer = match parent { .Some(pi) => tree.nodes[pi].layer, .None => 0i32 }
+    let layer = paint.layer + parent_layer
+
+    let select_opt: Option<Select> = .None
+    let replaced_kids: Option<Vec<Piece>> = .None
+    if tag == "select" {
+        let (ctrl, kids) = Select.read(id, piece, input.popup, input.highlight, strings)?
+        select_opt = .Some(move ctrl)
+        replaced_kids = .Some(move kids)
+    }
+    let tabs_opt: Option<TabList> = .None
+    let pushed_tabs = false
+    if tag == "tabs" {
+        tablists.push([ix, 0u64])
+        pushed_tabs = true
+        tabs_opt = .Some(TabList.read(piece, strings)?)
+    }
+
+    let handle = layout.add_node(move box_style)
+    while specs.len() < handle { specs.push(.None) }
+    specs.push(move measure_spec)
+
+    let init_scroll = match input.scroll.get_view(id) { .Some(s) => s.to_owned(), .None => 0.0f32 }
+    tree.nodes.push(Node {
+        id: id.clone()
+        tag: tag.clone()
+        role
+        text
+        edit_value
+        field
+        select: select_opt
+        tabs: tabs_opt
+        semantic_hidden
+        props
+        parent
+        path
+        style
+        paint
+        focusable
+        disabled
+        scope
+        visible: false
+        alpha: 1.0f32
+        picking: false
+        layer
+        tab
+        content: Box2.zero()
+        bounds: Box2.zero()
+        clip: Box2.zero()
+        local: Box2.zero()
+        matrix: Affine2.identity()
+        panel_idx: .None
+        panel_id: .None
+        panel_diegetic: false
+        panel_clip: Box2.zero()
+        world_anchor: .None
+        world_root: false
+        layout_pos: pe_math.Vec2.zero()
+        depth: .None
+        scroll: init_scroll
+        scroll_limit: 0.0f32
+        follows: false
+        paragraph: .None
+        rich
+        layout_handle: handle
+    })
+    tree.updated += 1u64
+
+    ancestors.push(move cascade_entry)
+    let child_handles = Vec.new<u64>()
+    match replaced_kids {
+        .Some(rkids) => {
+            for ci in 0u64..rkids.len() {
+                if rkids[ci].nothing { continue }
+                let ch = mount_piece_rec(mut tree, mut layout, mut specs, pkg, img_dims, input, strings, time, rkids[ci], .Some(ix), ci, mut ancestors, mut tablists)?
+                child_handles.push(ch)
+            }
+        }
+        .None => {
+            for ci in 0u64..piece.children.len() {
+                if piece.children[ci].nothing { continue }
+                let ch = mount_piece_rec(mut tree, mut layout, mut specs, pkg, img_dims, input, strings, time, piece.children[ci], .Some(ix), ci, mut ancestors, mut tablists)?
+                child_handles.push(ch)
+            }
+        }
+    }
+    if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+    if pushed_tabs && tablists.len() > 0u64 { tablists.truncate(tablists.len() - 1u64) }
+    layout.set_children(handle, move child_handles)
+    handle
+}
+
+priv fn sort_order_by_modal_layer(mut order: Vec<u64>, nodes: [Node], modal: Option<u64>) {
+    let n = order.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = order[j - 1u64]
+            let b = order[j]
+            let ma = match modal { .Some(m) => if nodes[a].scope == m { 1i32 } else { 0i32 }, .None => 0i32 }
+            let mb = match modal { .Some(m) => if nodes[b].scope == m { 1i32 } else { 0i32 }, .None => 0i32 }
+            let gt = ma > mb || (ma == mb && nodes[a].layer > nodes[b].layer)
+            if !gt { break }
+            order.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Resolves CSS cascade, Flexbox/Grid/Block layout, text shaping, world/3D/diegetic projection,
+/// clip rectangles, and z-index draw order for `roots`.
+pub fn Tree.resolve(
+    mut tree: Tree,
+    mut pkg: Package,
+    roots: [Piece],
+    input: Interaction,
+    strings: Fields,
+    view: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+    diegetic_opt: Option<Diegetic>,
+) fails { UiError } {
+    view.validate()?
+    tree.nodes.clear()
+    tree.panels.clear()
+    tree.diegetic = .None
+    tree.lookup.clear()
+    tree.stack.clear()
+    tree.order.clear()
+    tree.modal = .None
+    tree.updated = 0u64
+    tree.time = time
+    tree.drag = [input.active_drag_id(), input.over.clone()]
+    tree.viewport = view.clone_vp()
+
+    let dims = view.logical()
+    let width = dims[0u64]
+    let height = dims[1u64]
+    let safe_t = view.safe_area[0u64] / view.scale
+    let safe_r = view.safe_area[1u64] / view.scale
+    let safe_b = view.safe_area[2u64] / view.scale
+    let safe_l = view.safe_area[3u64] / view.scale
+    let content_w = f32_max(width - safe_r - safe_l, 1.0f32)
+    let content_h = f32_max(height - safe_t - safe_b, 1.0f32)
+
+    let layout = LayoutTree.new()
+    let root_style = BoxStyle.default()
+    root_style.width = .Px(content_w)
+    root_style.height = .Px(content_h)
+    let root_handle = layout.add_node(move root_style)
+    let specs = Vec.new<MeasureSpec>()
+    specs.push(.None)
+
+    let img_dims = pkg.inline_image_dims()
+    let ancestors = Vec.new<CascadeEntry>()
+    let tablists = Vec.new<[u64; 2]>()
+    let screen_handles = Vec.new<u64>()
+    for idx in 0u64..roots.len() {
+        if roots[idx].nothing { continue }
+        let sh = mount_piece_rec(mut tree, mut layout, mut specs, pkg, img_dims.view_of(), input, strings, time, roots[idx], .None, idx, mut ancestors, mut tablists)?
+        screen_handles.push(sh)
+    }
+    layout.set_children(root_handle, move screen_handles)
+
+    // Move `pkg.fonts` temporarily into `TreeMeasurer` to execute layout with zero font copies
+    let moved_fonts = Fonts.empty()
+    let tmp_fonts = pkg.fonts
+    pkg.fonts = move moved_fonts
+    let measurer = TreeMeasurer { fonts: move tmp_fonts, specs: move specs }
+    layout.compute<TreeMeasurer>(root_handle, AvailableSpace.Definite(content_w), AvailableSpace.Definite(content_h), mut measurer)
+    pkg.fonts = move measurer.fonts
+
+    let screen = Box2 { x: 0.0f32, y: 0.0f32, width, height }
+    if diegetic_opt is .Some(spec) {
+        let surf = spec.build_surface(pe_math.Vec2.new(width, height), screen, [width, height], matrix)?
+        for si in 0u64..surf.strips.len() {
+            tree.panels.push(surf.strips[si].clone_panel())
+        }
+        tree.diegetic = .Some(move surf)
+    }
+
+    let root_mat = Affine2.from_translation(pe_math.Vec2.new(safe_l, safe_t))
+    for i in 0u64..tree.nodes.len() {
+        let handle = tree.nodes[i].layout_handle
+        let b = layout.nodes[handle].layout
+        let parent_opt = tree.nodes[i].parent
+        let popup = j_has(tree.nodes[i].props, "listOf")
+        let size = pe_math.Vec2.new(b.width, b.height)
+        let pos = pe_math.Vec2.new(b.x, b.y)
+        tree.nodes[i].layout_pos = pos
+        tree.nodes[i].local = Box2.from_min(pe_math.Vec2.zero(), size)
+
+        let parent_mat = match parent_opt {
+            .Some(pi) => tree.nodes[pi].matrix.mul(Affine2.from_translation(pe_math.Vec2.new(0.0f32, -tree.nodes[pi].scroll)))
+            .None => root_mat
+        }
+        let parent_alpha = match parent_opt { .Some(pi) => tree.nodes[pi].alpha, .None => 1.0f32 }
+        tree.nodes[i].alpha = parent_alpha * tree.nodes[i].paint.alpha
+        let parent_picking = match parent_opt { .Some(pi) => tree.nodes[pi].picking, .None => true }
+        tree.nodes[i].picking = tree.nodes[i].paint.interactive && parent_picking
+
+        tree.nodes[i].clip = match parent_opt {
+            .Some(pi) => {
+                if popup { screen }
+                else if tree.nodes[pi].paint.clip { tree.nodes[pi].clip.intersect(tree.nodes[pi].bounds) }
+                else { tree.nodes[pi].clip }
+            }
+            .None => screen
+        }
+
+        let tr = tree.nodes[i].paint.transform
+        let pivot = pe_math.Vec2.new(tr.pivot[0u64] * size.x, tr.pivot[1u64] * size.y)
+        let translate = pe_math.Vec2.new(
+            pos.x + (if tr.translate_x_pct { tr.translate_x * size.x } else { tr.translate_x }),
+            pos.y + (if tr.translate_y_pct { tr.translate_y * size.y } else { tr.translate_y }),
+        )
+        let projected = true
+        tree.nodes[i].depth = match parent_opt { .Some(pi) => tree.nodes[pi].depth, .None => .None }
+
+        let parent_authored_surface = match parent_opt {
+            .Some(pi) => (tree.nodes[pi].panel_idx is .Some(_)) && !tree.nodes[pi].panel_diegetic
+            .None => false
+        }
+        let has_surface = j_has(tree.nodes[i].props, "surface")
+        let has_world = j_has(tree.nodes[i].props, "world")
+        if (has_surface || has_world) && parent_authored_surface {
+            fail UiError.Invalid("${tree.nodes[i].path} ${tree.nodes[i].id} nested world anchors are unavailable on a surface")
+        }
+
+        if has_surface {
+            let p_idx = tree.panels.len()
+            let panel = Panel.build(tree.nodes[i].id, p_idx, tree.nodes[i].props, tree.nodes[i].local, tree.nodes[i].clip, [width, height], matrix)?
+            projected = panel.hidden is .None
+            tree.nodes[i].depth = panel.depth
+            tree.nodes[i].panel_clip = tree.nodes[i].local
+            tree.nodes[i].panel_idx = .Some(p_idx)
+            tree.nodes[i].panel_id = .Some(panel.id.clone())
+            tree.nodes[i].panel_diegetic = false
+            tree.panels.push(move panel)
+            translate = translate.sub(pos)
+            parent_mat = Affine2.identity()
+        } else if has_world {
+            let anchor_v = match parse_vec3_json(j_get(tree.nodes[i].props, "world")) {
+                .Some(v) => v
+                .None => fail UiError.Invalid("world anchors need three coordinates")
+            }
+            tree.nodes[i].world_anchor = .Some(anchor_v.to_array())
+            tree.nodes[i].world_root = true
+            match matrix {
+                .Some(m_arr) => {
+                    let vp = pe_math.Mat4.from_cols_array(m_arr)
+                    let p4 = vp.mul_vec4(anchor_v.extend(1.0f32))
+                    projected = p4.is_finite() && p4.w > F32_EPS && p4.z >= 0.0f32 && p4.z <= p4.w
+                        && std.f32.abs(p4.x) <= p4.w * 1024.0f32 && std.f32.abs(p4.y) <= p4.w * 1024.0f32
+                    let ndc = if projected { p4.truncate().scale(1.0f32 / p4.w) } else { pe_math.Vec3.zero() }
+                    let always_depth = match tree.nodes[i].attr("depth") { .Some(s) => s == "always", .None => false }
+                    tree.nodes[i].depth = if always_depth { .None } else { .Some(ndc.z) }
+                    let base = pe_math.Vec2.new((0.5f32 + ndc.x * 0.5f32) * width, (0.5f32 - ndc.y * 0.5f32) * height)
+                    let scale = if projected {
+                        match j_get_f64(tree.nodes[i].props, "meters") {
+                            .Some(m) => {
+                                let row0_len = mat4_row(vp, 0u64).truncate().length()
+                                let dx = (row0_len * width * 0.5f32 * m.to_f32() / f32_max(p4.w, 0.01f32)) / f32_max(size.x, 1.0f32)
+                                f32_clamp(dx, 0.01f32, 100.0f32)
+                            }
+                            .None => 1.0f32
+                        }
+                    } else { 1.0f32 }
+                    parent_mat = Affine2.from_scale_angle_translation(pe_math.Vec2.splat(scale), 0.0f32, base)
+                    translate = translate.sub(pos).sub(size.scale(0.5f32))
+                }
+                .None => { projected = false }
+            }
+        } else if parent_opt is .Some(pi) && (tree.nodes[pi].panel_idx is .Some(p_idx)) {
+            tree.nodes[i].panel_idx = .Some(p_idx)
+            tree.nodes[i].panel_id = match tree.nodes[pi].panel_id { .Some(s) => .Some(s.clone()), .None => .None }
+            tree.nodes[i].panel_diegetic = tree.nodes[pi].panel_diegetic
+            tree.nodes[i].panel_clip = if popup && p_idx < tree.panels.len() {
+                tree.panels[p_idx].extent()
+            } else if tree.nodes[pi].paint.clip {
+                tree.nodes[pi].panel_clip.intersect(tree.nodes[pi].local.transformed(tree.nodes[pi].matrix))
+            } else {
+                tree.nodes[pi].panel_clip
+            }
+        } else if (parent_opt is .None) && (tree.diegetic is .Some(_)) {
+            match tree.diegetic {
+                .Some(d) => {
+                    projected = d.any_visible() || (matrix is .None)
+                    tree.nodes[i].depth = if d.strips.len() > 0u64 { d.strips[0u64].depth } else { .None }
+                    tree.nodes[i].panel_clip = screen
+                    tree.nodes[i].panel_idx = .Some(0u64)
+                    tree.nodes[i].panel_id = .Some(DIEGETIC_ID.clone())
+                    tree.nodes[i].panel_diegetic = true
+                }
+                .None => {}
+            }
+        } else if parent_opt is .Some(pi) && tree.nodes[pi].world_root {
+            tree.nodes[i].world_root = true
+        }
+
+        // Flip popup listbox upwards if it would leave the bottom edge
+        if popup {
+            if parent_opt is .Some(pi) {
+                let top_100 = match tree.nodes[i].style.get_cloned("top") { .Some(v) => v == "100%", .None => false }
+                if top_100 && !tree.nodes[i].style.contains("bottom") {
+                    let floor = match tree.nodes[pi].panel_idx {
+                        .Some(p_idx) => if p_idx < tree.panels.len() { tree.panels[p_idx].extent().height } else { height }
+                        .None => height
+                    }
+                    let top_y = tree.nodes[pi].matrix.transform_point2(pe_math.Vec2.zero()).y
+                    let bot_y = tree.nodes[pi].matrix.transform_point2(tree.nodes[pi].local.size()).y
+                    if bot_y + size.y > floor && top_y - size.y >= 0.0f32 {
+                        translate.y -= tree.nodes[pi].local.height + size.y
+                    }
+                }
+            }
+        }
+
+        let m = parent_mat
+            .mul(Affine2.from_scale_angle_translation(pe_math.Vec2.from_array(tr.scale), tr.radians, translate.add(pivot)))
+            .mul(Affine2.from_translation(pivot.neg()))
+        if m.is_identity_linear() {
+            let px_scale = tree.viewport.pixel_ratio * tree.viewport.scale
+            m.translation = pe_math.Vec2.new(
+                std.f32.round(m.translation.x * px_scale) / px_scale,
+                std.f32.round(m.translation.y * px_scale) / px_scale,
+            )
+        }
+        tree.nodes[i].matrix = m
+
+        tree.nodes[i].bounds = match tree.nodes[i].panel_idx {
+            .Some(p_idx) => {
+                if tree.nodes[i].panel_diegetic && (matrix is .None) {
+                    tree.nodes[i].local.transformed(m)
+                } else if tree.nodes[i].panel_diegetic && (tree.diegetic is .Some(_)) {
+                    match tree.diegetic {
+                        .Some(d) => {
+                            if d.strips.len() > 1u64 {
+                                let cx = m.transform_point2(tree.nodes[i].local.center()).x
+                                let use_k: u64 = 0u64
+                                let found_k = false
+                                for k in 0u64..d.bands.len() {
+                                    if cx >= d.bands[k][0u64] && cx <= d.bands[k][1u64] && d.strips[k].hidden is .None {
+                                        use_k = k
+                                        found_k = true
+                                        break
+                                    }
+                                }
+                                if !found_k {
+                                    for k in 0u64..d.strips.len() {
+                                        if d.strips[k].hidden is .None { use_k = k; break }
+                                    }
+                                }
+                                d.strips[use_k].bounds(tree.nodes[i].local, m)
+                            } else {
+                                tree.nodes[i].clip = tree.nodes[i].clip.intersect(tree.panels[p_idx].bounds(tree.nodes[i].panel_clip, Affine2.identity()))
+                                tree.panels[p_idx].bounds(tree.nodes[i].local, m)
+                            }
+                        }
+                        .None => tree.nodes[i].local.transformed(m)
+                    }
+                } else if p_idx < tree.panels.len() {
+                    tree.nodes[i].clip = tree.nodes[i].clip.intersect(tree.panels[p_idx].bounds(tree.nodes[i].panel_clip, Affine2.identity()))
+                    tree.panels[p_idx].bounds(tree.nodes[i].local, m)
+                } else {
+                    tree.nodes[i].local.transformed(m)
+                }
+            }
+            .None => tree.nodes[i].local.transformed(m)
+        }
+
+        let bc = tree.nodes[i].bounds.coords()
+        for ci in 0u64..4u64 {
+            if !std.f32.is_finite(bc[ci]) || std.f32.abs(bc[ci]) > 1.0e10f32 {
+                fail UiError.Invalid("invalid transform for ${tree.nodes[i].id}")
+            }
+        }
+        let parent_vis = match parent_opt { .Some(pi) => tree.nodes[pi].visible, .None => true }
+        tree.nodes[i].visible = projected && tree.nodes[i].paint.visible && tree.nodes[i].alpha > 0.001f32
+            && parent_vis && tree.nodes[i].bounds.intersect(tree.nodes[i].clip).area() > 0.0f32
+
+        let cl = b.padding.left + b.border.left
+        let ct = b.padding.top + b.border.top
+        let cr = b.padding.right + b.border.right
+        let cb = b.padding.bottom + b.border.bottom
+        tree.nodes[i].content = Box2.from_min(pe_math.Vec2.new(cl, ct), pe_math.Vec2.new(size.x - cr, size.y - cb))
+        tree.nodes[i].scroll_limit = f32_max(b.content_height - b.height + b.border.bottom, 0.0f32)
+        tree.nodes[i].scroll = f32_clamp(tree.nodes[i].scroll, 0.0f32, tree.nodes[i].scroll_limit)
+
+        if popup {
+            tree.nodes[i].follows = true
+            if !input.pinned {
+                if j_get_u64(tree.nodes[i].props, "highlight") is .Some(hi_idx) {
+                    let kid_handles = layout.nodes[handle].children
+                    if hi_idx < kid_handles.len() {
+                        let item_b = layout.nodes[kid_handles[hi_idx]].layout
+                        let above = item_b.y - (b.padding.top + b.border.top)
+                        let below = item_b.y + item_b.height - (b.height - b.padding.bottom - b.border.bottom)
+                        if above < tree.nodes[i].scroll { tree.nodes[i].scroll = above }
+                        else if below > tree.nodes[i].scroll { tree.nodes[i].scroll = below }
+                        tree.nodes[i].scroll = f32_clamp(tree.nodes[i].scroll, 0.0f32, tree.nodes[i].scroll_limit)
+                    }
+                }
+            }
+        }
+
+        if tree.nodes[i].rich.len() > 0u64 {
+            let para = pkg.fonts.rich(tree.nodes[i].rich.view_of(), tree.nodes[i].paint.text, tree.nodes[i].content.width)
+            tree.nodes[i].paragraph = .Some(move para)
+        } else if tree.nodes[i].text.len() > 0u64 || (tree.nodes[i].field is .Some(_)) {
+            let para = pkg.fonts.paragraph(tree.nodes[i].text, tree.nodes[i].paint.text, tree.nodes[i].content.width)
+            if tree.nodes[i].field is .Some(_) {
+                let field = match tree.nodes[i].field {
+                    .Some(fv) => fv.clone_field()
+                    .None => fail UiError.Invalid("missing field")
+                }
+                let follow = !input.pinned && input.focus == tree.nodes[i].id
+                let (sc, lim) = field.layout(para, tree.nodes[i].paint.text, tree.nodes[i].content, tree.nodes[i].scroll, follow)
+                if field.multiline {
+                    tree.nodes[i].scroll = sc
+                    tree.nodes[i].scroll_limit = lim
+                    tree.nodes[i].follows = true
+                }
+                tree.nodes[i].field = .Some(move field)
+            }
+            tree.nodes[i].paragraph = .Some(move para)
+        }
+        tree.order.push(i)
+    }
+
+    // Revalidate active modal if hidden
+    if tree.modal is .Some(mi) {
+        if !tree.nodes[mi].visible {
+            tree.modal = .None
+            let si: i64 = tree.stack.len().to_i64() - 1i64
+            while si >= 0i64 {
+                let cand = tree.stack[si.to_u64()]
+                if tree.nodes[cand].visible && (tree.nodes[cand].tag == "dialog" || tree.nodes[cand].flag("modal")) {
+                    tree.modal = .Some(cand)
+                    break
+                }
+                si -= 1i64
+            }
+        }
+    }
+
+    sort_order_by_modal_layer(mut tree.order, tree.nodes.view_of(), tree.modal)
+    tree.dirty = false
+    tree.version += 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Hit Testing (2D Screen, 3D Panel, World Billboard) & Stereo Reprojection
+// ---------------------------------------------------------------------------
+
+pub fn Tree.target_index(t: Tree, point: pe_math.Vec2) -> Option<u64> {
+    let k: i64 = t.order.len().to_i64() - 1i64
+    while k >= 0i64 {
+        let i = t.order[k.to_u64()]
+        if t.in_scope(i) && t.nodes[i].hit(t.panels.view_of(), point) {
+            let anc = t.ancestors(t.nodes[i].id)
+            for ai in 0u64..anc.len() {
+                if t.nodes[anc[ai]].action() { return .Some(anc[ai]) }
+            }
+            let n = t.nodes[i]
+            let grad_vis = match n.paint.gradient { .Some(g) => g.end[3u64] > 0.01f32, .None => false }
+            if n.flag("block") || n.paint.bg[3u64] > 0.01f32 || grad_vis { return .Some(i) }
+        }
+        k -= 1i64
+    }
+    .None
+}
+
+pub fn Tree.target_on_panel_index(t: Tree, panel_id: str, local: pe_math.Vec2) -> Option<u64> {
+    let k: i64 = t.order.len().to_i64() - 1i64
+    while k >= 0i64 {
+        let i = t.order[k.to_u64()]
+        let on_p = match t.nodes[i].panel_id { .Some(pid) => pid == panel_id, .None => false }
+        if t.in_scope(i) && on_p && t.nodes[i].hit_local(local) {
+            let anc = t.ancestors(t.nodes[i].id)
+            for ai in 0u64..anc.len() {
+                if t.nodes[anc[ai]].action() { return .Some(anc[ai]) }
+            }
+            let n = t.nodes[i]
+            let grad_vis = match n.paint.gradient { .Some(g) => g.end[3u64] > 0.01f32, .None => false }
+            if n.flag("block") || n.paint.bg[3u64] > 0.01f32 || grad_vis { return .Some(i) }
+        }
+        k -= 1i64
+    }
+    .None
+}
+
+pub fn Tree.scrollable_on_panel_index(t: Tree, panel_id: str, local: pe_math.Vec2) -> Option<u64> {
+    let k: i64 = t.order.len().to_i64() - 1i64
+    while k >= 0i64 {
+        let i = t.order[k.to_u64()]
+        let on_p = match t.nodes[i].panel_id { .Some(pid) => pid == panel_id, .None => false }
+        if t.nodes[i].paint.scrollable && t.in_scope(i) && on_p && t.nodes[i].hit_local(local) {
+            return .Some(i)
+        }
+        k -= 1i64
+    }
+    .None
+}
+
+pub fn Tree.wheel_on_panel_index(t: Tree, panel_id: str, local: pe_math.Vec2) -> Option<u64> {
+    let k: i64 = t.order.len().to_i64() - 1i64
+    while k >= 0i64 {
+        let i = t.order[k.to_u64()]
+        let on_p = match t.nodes[i].panel_id { .Some(pid) => pid == panel_id, .None => false }
+        if j_has(t.nodes[i].props, "onWheel") && t.in_scope(i) && on_p && t.nodes[i].hit_local(local) {
+            return .Some(i)
+        }
+        k -= 1i64
+    }
+    .None
+}
+
+pub fn Tree.target_in_world_node_index(t: Tree, root_id: str, local: pe_math.Vec2) -> Option<u64> {
+    let root_idx = match t.find_index(root_id) { .Some(i) => i, .None => return .None }
+    let root_inv = t.nodes[root_idx].matrix.inverse()
+    let k: i64 = t.order.len().to_i64() - 1i64
+    while k >= 0i64 {
+        let i = t.order[k.to_u64()]
+        if t.in_scope(i) && t.nodes[i].visible && t.nodes[i].picking {
+            let anc = t.ancestors(t.nodes[i].id)
+            let inside = false
+            for ai in 0u64..anc.len() { if anc[ai] == root_idx { inside = true; break } }
+            if inside {
+                let rel = root_inv.mul(t.nodes[i].matrix)
+                if std.f32.abs(rel.determinant()) > 1.0e-8f32
+                    && t.nodes[i].local.contains(rel.inverse().transform_point2(local))
+                {
+                    for ai in 0u64..anc.len() {
+                        if t.nodes[anc[ai]].action() { return .Some(anc[ai]) }
+                    }
+                    let n = t.nodes[i]
+                    let grad_vis = match n.paint.gradient { .Some(g) => g.end[3u64] > 0.01f32, .None => false }
+                    if n.flag("block") || n.paint.bg[3u64] > 0.01f32 || grad_vis { return .Some(i) }
+                }
+            }
+        }
+        k -= 1i64
+    }
+    .None
+}
+
+/// Reprojects panels and world-anchored nodes for a specific stereo eye / camera view without mutating `tree`.
+pub fn Tree.reproject_for_view(t: Tree, vp: [f32; 16], view_logical: [f32; 2]) -> ViewProjection {
+    let vw = view_logical[0u64]
+    let vh = view_logical[1u64]
+    let outer = Box2 { x: 0.0f32, y: 0.0f32, width: vw, height: vh }
+    let panels = Vec.with_capacity<Panel>(t.panels.len())
+    for i in 0u64..t.panels.len() {
+        panels.push(t.panels[i].reproject(view_logical, outer, .Some(vp)))
+    }
+    let diegetic_bands = Vec.new<[f32; 2]>()
+    if t.diegetic is .Some(d) {
+        for i in 0u64..d.bands.len() { diegetic_bands.push(d.bands[i]) }
+    }
+    let diegetic_vis = false
+    for i in 0u64..diegetic_bands.len() {
+        if i < panels.len() && (panels[i].hidden is .None) { diegetic_vis = true; break }
+    }
+    let mat = pe_math.Mat4.from_cols_array(vp)
+    let vnodes = Vec.with_capacity<ViewNode>(t.nodes.len())
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        let p_vis = match n.parent { .Some(pi) => vnodes[pi].visible, .None => true }
+        if n.panel_idx is .Some(p_idx) {
+            let panel_vis = if n.panel_diegetic { diegetic_vis }
+                else { p_idx < panels.len() && (panels[p_idx].hidden is .None) }
+            let vis = panel_vis && n.paint.visible && n.alpha > 0.001f32 && p_vis
+            let depth: Option<f32> = if p_idx < panels.len() { panels[p_idx].depth } else { .None }
+            vnodes.push(ViewNode { visible: vis, matrix: n.matrix, clip: outer, depth })
+        } else if n.world_anchor is .Some(anchor) {
+            let p4 = mat.mul_vec4(pe_math.Vec3.from_array(anchor).extend(1.0f32))
+            let projected = p4.is_finite() && p4.w > F32_EPS && p4.z >= 0.0f32 && p4.z <= p4.w
+                && std.f32.abs(p4.x) <= p4.w * 1024.0f32 && std.f32.abs(p4.y) <= p4.w * 1024.0f32
+            let ndc = if projected { p4.truncate().scale(1.0f32 / p4.w) } else { pe_math.Vec3.zero() }
+            let always_d = match n.attr("depth") { .Some(s) => s == "always", .None => false }
+            let depth: Option<f32> = if always_d { .None } else { .Some(ndc.z) }
+            let size = n.local.size()
+            let base = pe_math.Vec2.new((0.5f32 + ndc.x * 0.5f32) * vw, (0.5f32 - ndc.y * 0.5f32) * vh)
+            let scale = if projected {
+                match j_get_f64(n.props, "meters") {
+                    .Some(m) => {
+                        let dx = (mat4_row(mat, 0u64).truncate().length() * vw * 0.5f32 * m.to_f32() / f32_max(p4.w, 0.01f32)) / f32_max(size.x, 1.0f32)
+                        f32_clamp(dx, 0.01f32, 100.0f32)
+                    }
+                    .None => 1.0f32
+                }
+            } else { 1.0f32 }
+            let tr = n.paint.transform
+            let pivot = pe_math.Vec2.new(tr.pivot[0u64] * size.x, tr.pivot[1u64] * size.y)
+            let translate = pe_math.Vec2.new(
+                -size.x * 0.5f32 + (if tr.translate_x_pct { tr.translate_x * size.x } else { tr.translate_x }),
+                -size.y * 0.5f32 + (if tr.translate_y_pct { tr.translate_y * size.y } else { tr.translate_y }),
+            )
+            let pm = Affine2.from_scale_angle_translation(pe_math.Vec2.splat(scale), 0.0f32, base)
+            let m = pm
+                .mul(Affine2.from_scale_angle_translation(pe_math.Vec2.from_array(tr.scale), tr.radians, translate.add(pivot)))
+                .mul(Affine2.from_translation(pivot.neg()))
+            let bnds = n.local.transformed(m)
+            let vis = projected && n.paint.visible && n.alpha > 0.001f32 && p_vis && bnds.intersect(outer).area() > 0.0f32
+            vnodes.push(ViewNode { visible: vis, matrix: m, clip: outer, depth })
+        } else if n.world_root {
+            let pi = match n.parent { .Some(idx) => idx, .None => 0u64 }
+            let pv = vnodes[pi]
+            let pm = pv.matrix.mul(Affine2.from_translation(pe_math.Vec2.new(0.0f32, -t.nodes[pi].scroll)))
+            let size = n.local.size()
+            let tr = n.paint.transform
+            let pivot = pe_math.Vec2.new(tr.pivot[0u64] * size.x, tr.pivot[1u64] * size.y)
+            let translate = pe_math.Vec2.new(
+                n.layout_pos.x + (if tr.translate_x_pct { tr.translate_x * size.x } else { tr.translate_x }),
+                n.layout_pos.y + (if tr.translate_y_pct { tr.translate_y * size.y } else { tr.translate_y }),
+            )
+            let m = pm
+                .mul(Affine2.from_scale_angle_translation(pe_math.Vec2.from_array(tr.scale), tr.radians, translate.add(pivot)))
+                .mul(Affine2.from_translation(pivot.neg()))
+            let clip = if t.nodes[pi].paint.clip { pv.clip.intersect(t.nodes[pi].local.transformed(pv.matrix)) } else { pv.clip }
+            let bnds = n.local.transformed(m)
+            let vis = pv.visible && n.paint.visible && n.alpha > 0.001f32 && bnds.intersect(clip).area() > 0.0f32
+            vnodes.push(ViewNode { visible: vis, matrix: m, clip, depth: pv.depth })
+        } else {
+            vnodes.push(ViewNode { visible: n.visible, matrix: n.matrix, clip: n.clip, depth: n.depth })
+        }
+    }
+    ViewProjection { panels: move panels, diegetic_bands: move diegetic_bands, nodes: move vnodes, viewport: view_logical }
+}
+
+// ---------------------------------------------------------------------------
+// Tab Order, Scroll Reveal & Accessibility Snapshot (`Tree.elements`)
+// ---------------------------------------------------------------------------
+
+pub fn Tree.shown(t: Tree, reach: bool) -> Vec<bool> {
+    let n = t.nodes.len()
+    let scrolled = Vec.filled<bool>(n, false)
+    let out = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        let node = t.nodes[i]
+        if reach {
+            if node.parent is .Some(p) {
+                scrolled[i] = out[p] && !node.world_root && (scrolled[p] || t.nodes[p].paint.scrollable)
+            }
+        }
+        out.push(node.visible || (scrolled[i] && node.paint.visible && node.alpha > 0.001f32 && node.bounds.area() > 0.0f32))
+    }
+    out
+}
+
+pub fn Tree.reveal(t: Tree, id: str) -> Option<Vec<(u64, f32)>> {
+    let chain = t.ancestors(id)
+    if chain.len() == 0u64 { return .None }
+    let inner_idx = chain[0u64]
+    let place = t.nodes[inner_idx].local.transformed(t.nodes[inner_idx].matrix)
+    let moves = Vec.new<(u64, f32)>()
+    for ci in 1u64..chain.len() {
+        if t.nodes[inner_idx].world_root || j_has(t.nodes[inner_idx].props, "surface") || j_has(t.nodes[inner_idx].props, "listOf") {
+            break
+        }
+        let i = chain[ci]
+        let n = t.nodes[i]
+        if n.paint.clip {
+            if n.paint.scrollable && std.f32.abs(n.matrix.determinant()) > 1.0e-8f32 {
+                let row = place.transformed(n.matrix.inverse())
+                let above = row.y - n.content.y
+                let below = row.hi().y - n.content.hi().y
+                let by = if above < 0.0f32 || row.height > n.content.height { above } else { f32_max(below, 0.0f32) }
+                let to = f32_clamp(n.scroll + by, 0.0f32, n.scroll_limit)
+                if std.f32.abs(to - n.scroll) > 0.01f32 {
+                    let step = n.matrix.transform_vector2(pe_math.Vec2.new(0.0f32, n.scroll - to))
+                    place.x += step.x
+                    place.y += step.y
+                    moves.push((i, to))
+                }
+            }
+            if place.intersect(n.local.transformed(n.matrix)).area() <= 0.0f32 { return .None }
+        }
+        inner_idx = i
+    }
+    let rest = if t.nodes[inner_idx].panel_idx is .Some(_) { t.nodes[inner_idx].panel_clip } else { t.nodes[inner_idx].clip }
+    if place.intersect(rest).area() > 0.0f32 { .Some(move moves) } else { .None }
+}
+
+priv fn Tree.tab_order_indices(t: Tree, shown: [bool]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if t.in_scope(i) && n.focusable && !n.disabled && shown[i] && n.tab >= 0i32 {
+            out.push(i)
+        }
+    }
+    let m = out.len()
+    let i: u64 = 1u64
+    while i < m {
+        let j = i
+        while j > 0u64 {
+            let ka = if t.nodes[out[j - 1u64]].tab == 0i32 { 2147483647i32 } else { t.nodes[out[j - 1u64]].tab }
+            let kb = if t.nodes[out[j]].tab == 0i32 { 2147483647i32 } else { t.nodes[out[j]].tab }
+            if ka <= kb { break }
+            out.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn Tree.tabs_indices(t: Tree) -> Vec<u64> {
+    let sh = t.shown(false)
+    t.tab_order_indices(sh.view_of())
+}
+
+pub fn Tree.stops_indices(t: Tree) -> Vec<u64> {
+    let sh = t.shown(true)
+    let all = t.tab_order_indices(sh.view_of())
+    let out = Vec.with_capacity<u64>(all.len())
+    for i in 0u64..all.len() {
+        let idx = all[i]
+        if t.nodes[idx].visible || (t.reveal(t.nodes[idx].id) is .Some(_)) {
+            out.push(idx)
+        }
+    }
+    out
+}
+
+pub fn Tree.tab_links(t: Tree, owner: str, pos: u64) -> (Option<u64>, Option<u64>) {
+    let tab_idx: Option<u64> = .None
+    let panel_idx: Option<u64> = .None
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if (tab_idx is .None) && (match n.attr("tabOf") { .Some(o) => o == owner, .None => false }) {
+            if j_get_u64(n.props, "tabPosition") is .Some(p) {
+                if p == pos { tab_idx = .Some(i) }
+            }
+        }
+        if (panel_idx is .None) && n.visible && (match n.attr("panelOf") { .Some(o) => o == owner, .None => false }) {
+            if j_get_u64(n.props, "panelTab") is .Some(p) {
+                if p == pos { panel_idx = .Some(i) }
+            }
+        }
+    }
+    (tab_idx, panel_idx)
+}
+
+priv fn is_text_control_role(role: str) -> bool {
+    role == "button" || role == "link" || role == "tab" || role == "option"
+        || role == "checkbox" || role == "switch" || role == "heading"
+        || role == "radio" || role == "menuitem"
+}
+
+priv fn aria_bool_state(props: std.json.Value, aria_key: str, plain_key: str) -> Option<bool> {
+    let key = if j_has(props, aria_key) { aria_key } else if j_has(props, plain_key) { plain_key } else { return .None }
+    if j_get_bool(props, key) is .Some(b) { return .Some(b) }
+    match j_get_str(props, key) {
+        .Some(s) => if s == "true" { .Some(true) } else if s == "false" { .Some(false) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn node_a11y_name(n: Node) -> str {
+    if j_get_str(n.props, "aria-label") is .Some(s) { return s }
+    if j_get_str(n.props, "label") is .Some(s) { return s }
+    if j_get_str(n.props, "alt") is .Some(s) { return s }
+    if n.editable() {
+        match j_get_str(n.props, "placeholder") { .Some(s) => s, .None => "" }
+    } else {
+        n.text.clone()
+    }
+}
+
+/// Builds the reading-order accessibility snapshot matching `crates/interface/src/accessibility.rs::Tree::elements`.
+pub fn Tree.elements(t: Tree) -> Vec<Element> {
+    let reader = t.viewport.screen_reader
+    let scale = t.viewport.scale
+    let shown = t.shown(reader)
+    let n_count = t.nodes.len()
+    let holders = Vec.with_capacity<Option<u64>>(n_count)
+    let covered = Vec.with_capacity<bool>(n_count)
+    let list = Vec.new<Element>()
+
+    for index in 0u64..n_count {
+        let n = t.nodes[index]
+        let fold = match n.parent { .Some(j) => covered[j], .None => false }
+        covered.push(fold || is_text_control_role(n.role))
+        let holder: Option<u64> = match n.parent { .Some(j) => holders[j], .None => .None }
+        holders.push(holder)
+
+        if !shown[index] || n.semantic_hidden || !t.in_scope(index) { continue }
+        let acts = n.action()
+        let scrolls = reader && n.paint.scrollable && n.scroll_limit > 0.5f32
+        let live_prop = j_get_str(n.props, "aria-live")
+        let silent = !acts && (live_prop is .None)
+        let own_name = node_a11y_name(n)
+        if silent && (fold || (!scrolls && n.role == "group" && own_name.len() == 0u64)) {
+            continue
+        }
+        if reader { holders[index] = .Some(index) }
+
+        let name = own_name
+        if is_text_control_role(n.role) && (j_get_str(n.props, "aria-label") is .None) && (j_get_str(n.props, "label") is .None) {
+            for at in (index + 1u64)..n_count {
+                let child = t.nodes[at]
+                let under = match child.parent { .Some(p) => p >= index, .None => false }
+                if !under { break }
+                if !shown[at] || child.semantic_hidden || child.action() { continue }
+                let part = str_trim(node_a11y_name(child))
+                if part.len() > 0u64 && name.len() + part.len() < 65_536u64 {
+                    if name.len() > 0u64 { name.push(" ") }
+                    name.push(part)
+                }
+            }
+        }
+
+        let sel_state = aria_bool_state(n.props, "aria-selected", "selected")
+        let about = About.default()
+        about.id = n.id.clone()
+        about.role = n.role.clone()
+        about.disabled = n.disabled
+        about.selected = match sel_state { .Some(b) => b, .None => false }
+        about.checked = match aria_bool_state(n.props, "aria-checked", "checked") {
+            .Some(b) => .Some(b)
+            .None => if n.role == "checkbox" || n.role == "switch" || n.role == "radio" { .Some(false) } else { .None }
+        }
+        about.interactive = acts
+        about.live = match live_prop {
+            .Some(v) => .Some(v)
+            .None => if n.role == "status" { .Some("polite") } else if n.role == "alert" { .Some("assertive") } else { .None }
+        }
+        about.rtl = n.paint.text.rtl
+        about.focusable = if reader { .Some(n.focusable) } else { .None }
+        about.parent = match holder { .Some(hi) => .Some(t.nodes[hi].id.clone()), .None => .None }
+        about.modal = j_get_flag(n.props, "modal") || n.tag == "dialog"
+        about.pressed = match aria_bool_state(n.props, "aria-pressed", "pressed") {
+            .Some(b) => .Some(b)
+            .None => if n.role == "button" { sel_state } else { .None }
+        }
+        about.expanded = aria_bool_state(n.props, "aria-expanded", "expanded")
+        about.description = j_get_str(n.props, "aria-description")
+        about.xr = match j_get_str(n.props, "xr") {
+            .Some(x) => .Some(x)
+            .None => {
+                let op = match j_get_str(n.props, "onPress") { .Some(s) => s == "xr", .None => false }
+                let ac = match j_get_str(n.props, "action") { .Some(s) => s == "xr", .None => false }
+                if op || ac { .Some("enter") } else { .None }
+            }
+        }
+        about.selection = match n.field { .Some(f) => .Some(f.chosen()), .None => .None }
+        about.multiline = n.multiline()
+        if n.role == "heading" {
+            let lv = match j_get_u64(n.props, "level") { .Some(v) => v, .None => 2u64 }
+            about.level = .Some(u64_min(u64_max(lv, 1u64), 6u64))
+        }
+        if j_get_flag(n.props, "draggable") {
+            about.grabbed = .Some(t.drag[0u64] == n.id)
+        }
+        about.drop_target = props_is_drop_target(n.props)
+        if n.edit_value is .Some(ev) { about.value = .Some(.Text(ev.clone())) }
+
+        if n.select is .Some(sel) {
+            sel.describe(n.id, mut about)
+        }
+        if j_get_u64(n.props, "optionIndex") is .Some(oi) {
+            about.position = .Some(oi + 1u64)
+            about.set_size = .Some(Datum.from_json(j_get(n.props, "optionCount")))
+        }
+        if about.drop_target && t.drag[0u64].len() > 0u64 && t.drag[0u64] != n.id {
+            if t.find_index(t.drag[0u64]) is .Some(src_idx) {
+                about.drop = .Some([props_accepts(n.props, t.nodes[src_idx].props), t.drag[1u64] == n.id])
+            }
+        }
+        if n.tabs is .Some(_) {
+            about.orientation = .Some(match j_get_str(n.props, "orientation") { .Some(o) => o, .None => "horizontal" })
+            let owned_tabs = Vec.new<str>()
+            for ci in 0u64..n_count {
+                if t.nodes[ci].visible && (match t.nodes[ci].attr("tabOf") { .Some(o) => o == n.id, .None => false }) {
+                    owned_tabs.push(t.nodes[ci].id.clone())
+                }
+            }
+            about.owns = .Some(move owned_tabs)
+        }
+        if j_get_str(n.props, "tabOf") is .Some(owner) {
+            if j_get_u64(n.props, "tabPosition") is .Some(at) {
+                about.position = .Some(at + 1u64)
+                about.set_size = .Some(Datum.from_json(j_get(n.props, "tabCount")))
+                let (_, p_opt) = t.tab_links(owner, at)
+                let ctrl: Option<str> = match p_opt { .Some(pi) => .Some(t.nodes[pi].id.clone()), .None => .None }
+                about.controls = .Some(ctrl)
+            }
+        }
+        if j_get_str(n.props, "panelOf") is .Some(owner) {
+            if j_get_u64(n.props, "panelTab") is .Some(at) {
+                let (t_opt, _) = t.tab_links(owner, at)
+                let lbl_by: Option<str> = match t_opt { .Some(ti) => .Some(t.nodes[ti].id.clone()), .None => .None }
+                about.labelled_by = .Some(lbl_by)
+                if name.len() == 0u64 {
+                    name = match j_get_str(n.props, "panelLabel") { .Some(s) => s, .None => "" }
+                }
+            }
+        }
+        about.name = name
+        if j_has(n.props, "listOf") {
+            let owned_opts = Vec.new<str>()
+            for ci in (index + 1u64)..n_count {
+                if match t.nodes[ci].parent { .Some(pi) => pi == index, .None => false } {
+                    owned_opts.push(t.nodes[ci].id.clone())
+                }
+            }
+            about.owns = .Some(move owned_opts)
+        }
+        if j_get_u64(n.props, "virtualIndex") is .Some(vi) {
+            about.position = .Some(vi + 1u64)
+            about.set_size = .Some(Datum.from_json(j_get(n.props, "virtualCount")))
+        }
+        if n.role == "meter" || n.role == "progressbar" || n.role == "slider" || n.role == "spinbutton" {
+            if j_has(n.props, "min") { about.min = .Some(Datum.from_json(j_get(n.props, "min"))) }
+            if j_has(n.props, "max") { about.max = .Some(Datum.from_json(j_get(n.props, "max"))) }
+            if j_has(n.props, "value") { about.value = .Some(Datum.from_json(j_get(n.props, "value"))) }
+            if j_has(n.props, "aria-valuetext") { about.value_text = .Some(Datum.from_json(j_get(n.props, "aria-valuetext"))) }
+        }
+        if n.scale_control() is .Some(r) {
+            about.min = .Some(Datum.number(r.min))
+            about.max = .Some(Datum.number(r.max))
+            about.step = .Some(Datum.number(r.step))
+            about.value = .Some(Datum.number(r.value))
+            about.orientation = .Some(if r.vertical { "vertical" } else { "horizontal" })
+        }
+
+        let b = if reader && !n.visible { n.bounds } else { n.bounds.intersect(n.clip) }
+        let lines_opt: Option<Vec<Letters>> = if reader {
+            match n.field {
+                .Some(f) => {
+                    let p_opt: Option<Panel> = match n.panel_idx {
+                        .Some(pi) => if pi < t.panels.len() { .Some(t.panels[pi].clone_panel()) } else { .None }
+                        .None => .None
+                    }
+                    .Some(f.lines_for(n.content, n.matrix, p_opt, scale))
+                }
+                .None => .None
+            }
+        } else { .None }
+
+        list.push(Element {
+            about
+            bounds: b.scale(scale).coords()
+            outside: reader && !n.visible
+            scroll: if scrolls { .Some([n.scroll * scale, n.scroll_limit * scale]) } else { .None }
+            lines: move lines_opt
+        })
+    }
+    list
+}
+
+/// Computes WCAG 2.1 sRGB relative luminance for contrast inspection.
+pub fn srgb_luminance(c: [f32; 4]) -> f32 {
+    let w: [f32; 3] = [0.2126f32, 0.7152f32, 0.0722f32]
+    let sum = 0.0f32
+    for i in 0u64..3u64 {
+        let v = c[i]
+        let lin = if v <= 0.04045f32 { v / 12.92f32 } else { std.f32.pow((v + 0.055f32) / 1.055f32, 2.4f32) }
+        sum += w[i] * lin
+    }
+    sum
+}
+
+/// Computes WCAG 2.1 contrast ratio between foreground and opaque ancestor background.
+pub fn Tree.node_contrast_ratio(t: Tree, node_idx: u64) -> Option<f32> {
+    let n = t.nodes[node_idx]
+    if n.paint.color[3u64] < 0.999f32 { return .None }
+    let anc = t.ancestors(n.id)
+    let backdrop: Option<[f32; 4]> = .None
+    for i in 0u64..anc.len() {
+        let a = t.nodes[anc[i]]
+        if (a.attr("src") is .Some(_)) || (a.paint.gradient is .Some(_)) || a.alpha < 0.999f32
+            || (a.paint.bg[3u64] > 0.0f32 && a.paint.bg[3u64] < 0.999f32)
+        {
+            break
+        }
+        if a.paint.bg[3u64] >= 0.999f32 {
+            backdrop = .Some(a.paint.bg)
+            break
+        }
+    }
+    match backdrop {
+        .Some(bg) => {
+            let la = srgb_luminance(n.paint.color)
+            let lb = srgb_luminance(bg)
+            .Some((f32_max(la, lb) + 0.05f32) / (f32_min(la, lb) + 0.05f32))
+        }
+        .None => .None
+    }
+}

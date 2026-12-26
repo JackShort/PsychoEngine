@@ -1,0 +1,607 @@
+/// Pure-Venom Recipe Runtime (`RecipeBuilder`), deterministic `--fuel` step metering
+/// (`std.fuel.run_metered`) + `MemoryBudget` hostile-recipe defense (replacing Psychoscript
+/// under the locked Pure-Venom Scripting Pivot), built-in stock preset recipes, and parts library.
+///
+/// Mirrors `plugins/modeler/src/kernel/recipe/{mod.rs,hostile_tests.rs,examples.rs,library.rs}` (`f51dca77f`).
+namespace pe_modeler
+
+/// Default deterministic fuel budget for recipe execution (`20_000_000` metered steps).
+pub const DEFAULT_RECIPE_FUEL: u64 = 20_000_000u64
+
+/// Default deterministic memory cap for recipe building + evaluation (`64 MiB`).
+pub const DEFAULT_RECIPE_MEM_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum raw JSON/DSL recipe source size (`128 KiB`).
+pub const MAX_RECIPE_SOURCE_BYTES: u64 = 128u64 * 1024u64
+
+/// Canonical usage examples updated in `8f2bfbf2e`.
+pub const RING_EXAMPLE: str = "shape.move([0.3, 0, 0]).ring(6)"
+pub const OUTLINE_SCALE_EXAMPLE: str = "outline.scale([1, 0.5])"
+
+/// Suggest an allowed option name for an unknown key, skipping any option already supplied
+/// in the call (`8f2bfbf2e`, `prelude/core.psy::unknown`).
+@deterministic
+pub fn suggest_option(unknown_key: str, allowed: [str], already_given: [str]) -> Option<str> {
+    let free = Vec.with_capacity<str>(allowed.len())
+    for i in 0u64..allowed.len() {
+        let cand = allowed[i]
+        let taken = for j in 0u64..already_given.len() {
+            if already_given[j] == cand { break true }
+        } else { false }
+        if !taken {
+            free.push(cand.clone())
+        }
+    }
+    nearest(unknown_key, free.view_of())
+}
+
+/// Validate named call options against `allowed`, reporting `unknown_option` with swaps that
+/// never suggest an already-given option and falling back to `example` (`8f2bfbf2e`).
+@deterministic
+pub fn validate_call_options(
+    fn_name: str,
+    allowed: [str],
+    given_keys: [str],
+    example: str,
+) fails { Fault } {
+    let odd = Vec.new<str>()
+    for i in 0u64..given_keys.len() {
+        let k = given_keys[i]
+        let ok = for j in 0u64..allowed.len() {
+            if allowed[j] == k { break true }
+        } else { false }
+        if !ok { odd.push(k.clone()) }
+    }
+    if odd.is_empty() { return }
+    let shown = if odd.len() < 6u64 { odd.len() } else { 6u64 }
+    let more = odd.len() - shown
+    let quoted = Vec.with_capacity<str>(shown)
+    let best_swap: Option<str> = .None
+    for i in 0u64..shown {
+        quoted.push("\"${odd[i]}\"")
+        if best_swap is .None {
+            best_swap = suggest_option(odd[i], allowed, given_keys)
+        }
+    }
+    let tail = if more > 0u64 { " or ${more} more" } else { "" }
+    let fix_txt = match move best_swap {
+        .Some(s) => s
+        .None => example.clone()
+    }
+    fail Fault.new(
+        "unknown_option",
+        "${fn_name}() has no option ${join_strs(quoted.view_of(), " or ")}${tail}. It takes ${join_strs(allowed, ", ")}.",
+    ).with_fix(fix_txt)
+}
+
+/// Scale a 2D `Profile` independently along `[x, y]`, validating positive factors (`8f2bfbf2e`).
+@deterministic
+pub fn profile_scale_xy(move of: Profile, by: [f64; 2]) -> Profile fails { Fault } {
+    for i in 0u64..2u64 {
+        if !std.f64.is_finite(by[i]) || by[i] <= 0.0 {
+            fail Fault.new(
+                "out_of_range",
+                "scale() by[${i}] is ${by[i]}. It needs factors [x, y] above 0.",
+            ).with_fix(OUTLINE_SCALE_EXAMPLE)
+        }
+    }
+    let inner = Vec.with_capacity<Profile>(1u64)
+    inner.push(move of)
+    .Moved { of: move inner, by: [0.0, 0.0], rotate: 0.0, scale: 1.0, stretch: by }
+}
+
+/// Outcome of a metered recipe run: document, logs, and exact deterministic fuel consumed.
+pub struct RecipeRun {
+    pub doc: Doc
+    pub logs: Vec<str>
+    pub fuel_consumed: u64
+    pub memory_used: u64
+}
+
+/// Pure-Venom fluent recipe builder enforcing deterministic `MemoryBudget` & fuel charges
+/// on every operation (zero Psychoscript, zero FFI, Wasm32-clean!).
+pub struct RecipeBuilder {
+    pub doc: Doc
+    pub logs: Vec<str>
+    pub mem: std.fuel.MemoryBudget
+}
+
+pub fn RecipeBuilder.new(name: str, mem_limit_bytes: u64) -> RecipeBuilder {
+    RecipeBuilder {
+        doc: Doc.empty(name)
+        logs: Vec.new<str>()
+        mem: std.fuel.MemoryBudget.new(mem_limit_bytes)
+    }
+}
+
+@deterministic
+priv fn RecipeBuilder.reserve(mut rb: RecipeBuilder, bytes: u64, fuel_cost: u64) fails { Fault } {
+    std.fuel.charge(fuel_cost)
+    if rb.mem.try_reserve(bytes) is .Err(e) {
+        fail Fault.new(
+            "memory_limit_exceeded",
+            "Recipe exceeded memory budget (${e.used} + ${e.requested} > ${e.limit} bytes).",
+        ).with_fix("Reduce node count, array repetitions, or string sizes.")
+    }
+}
+
+@deterministic
+pub fn RecipeBuilder.push_op(mut rb: RecipeBuilder, move op: Op, line: Option<u32>) -> u32 fails { Fault } {
+    rb.reserve(256u64, 5u64)?
+    if rb.doc.nodes.len() >= MAX_DOC_NODES {
+        fail Fault.new("too_many_nodes", "Recipe exceeded ${MAX_DOC_NODES} operations.")
+    }
+    let id = rb.doc.nodes.len().to_u32()
+    rb.doc.nodes.push(Node { op: move op, line })
+    id
+}
+
+pub fn RecipeBuilder.log(mut rb: RecipeBuilder, msg: str) fails { Fault } {
+    let mb: [u8] = msg
+    rb.reserve(mb.len() + 32u64, 2u64)?
+    if rb.logs.len() < 128u64 {
+        rb.logs.push(brief(msg, 200u64))
+    }
+}
+
+pub fn RecipeBuilder.param(mut rb: RecipeBuilder, name: str, value: f64, min: Option<f64>, max: Option<f64>, about: str) -> f64 fails { Fault } {
+    rb.reserve(128u64, 2u64)?
+    if !std.f64.is_finite(value) {
+        fail Fault.new("out_of_range", "Parameter `${brief(name, 48u64)}` must be finite.")
+    }
+    if min is .Some(lo) {
+        if value < lo { fail Fault.new("out_of_range", "Parameter `${brief(name, 48u64)}` (${value}) is below min ${lo}.") }
+    }
+    if max is .Some(hi) {
+        if value > hi { fail Fault.new("out_of_range", "Parameter `${brief(name, 48u64)}` (${value}) is above max ${hi}.") }
+    }
+    rb.doc.params.push(DocParam { name: brief(name, 128u64), value, min, max, about: about.clone() })
+    value
+}
+
+pub fn RecipeBuilder.material(mut rb: RecipeBuilder, move m: DocMaterial) -> u32 fails { Fault } {
+    rb.reserve(256u64, 3u64)?
+    m.check()?
+    let id = rb.doc.materials.len().to_u32()
+    rb.doc.materials.push(move m)
+    id
+}
+
+pub fn RecipeBuilder.add_box(mut rb: RecipeBuilder, size: [f64; 3], round: f64, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Box { size, round, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_wedge(mut rb: RecipeBuilder, size: [f64; 3], lip: f64) -> u32 fails { Fault } {
+    rb.push_op(.Wedge { size, lip }, .None)?
+}
+
+pub fn RecipeBuilder.add_cylinder(mut rb: RecipeBuilder, radius: f64, top: Option<f64>, height: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Cylinder { radius, top, height, axis, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_tube(mut rb: RecipeBuilder, radius: f64, wall: f64, height: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Tube { radius, wall, height, axis, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_sphere(mut rb: RecipeBuilder, radius: f64, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Sphere { radius, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_capsule(mut rb: RecipeBuilder, radius: f64, height: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Capsule { radius, height, axis, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_torus(mut rb: RecipeBuilder, radius: f64, tube: f64, axis: Axis, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Torus { radius, tube, axis, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_extrude(mut rb: RecipeBuilder, move profile: Profile, height: f64, axis: Axis, taper: f64, twist: f64, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Extrude { profile: move profile, height, axis, taper, twist, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_revolve(mut rb: RecipeBuilder, move profile: Profile, axis: Axis, angle: f64, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Revolve { profile: move profile, axis, angle, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_sweep(mut rb: RecipeBuilder, move profile: Profile, move path: Path3, move scale: Vec<f64>, twist: f64, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Sweep { profile: move profile, path: move path, scale: move scale, twist, segments }, .None)?
+}
+
+pub fn RecipeBuilder.add_union(mut rb: RecipeBuilder, items: [u32]) -> u32 fails { Fault } {
+    let v = Vec.with_capacity<u32>(items.len())
+    for i in 0u64..items.len() { v.push(items[i]) }
+    rb.push_op(.Union { items: move v }, .None)?
+}
+
+pub fn RecipeBuilder.add_cut(mut rb: RecipeBuilder, from: u32, tools: [u32], label: Option<str>) -> u32 fails { Fault } {
+    let v = Vec.with_capacity<u32>(tools.len())
+    for i in 0u64..tools.len() { v.push(tools[i]) }
+    rb.push_op(.Cut { from, tools: move v, label: match label { .Some(s) => .Some(s.clone()), .None => .None } }, .None)?
+}
+
+pub fn RecipeBuilder.add_intersect(mut rb: RecipeBuilder, items: [u32]) -> u32 fails { Fault } {
+    let v = Vec.with_capacity<u32>(items.len())
+    for i in 0u64..items.len() { v.push(items[i]) }
+    rb.push_op(.Intersect { items: move v }, .None)?
+}
+
+pub fn RecipeBuilder.add_hull(mut rb: RecipeBuilder, items: [u32]) -> u32 fails { Fault } {
+    let v = Vec.with_capacity<u32>(items.len())
+    for i in 0u64..items.len() { v.push(items[i]) }
+    rb.push_op(.Hull { items: move v }, .None)?
+}
+
+pub fn RecipeBuilder.add_slice(mut rb: RecipeBuilder, of: u32, point: [f64; 3], normal: [f64; 3], label: Option<str>) -> u32 fails { Fault } {
+    rb.push_op(.Slice { of, point, normal, label: match label { .Some(s) => .Some(s.clone()), .None => .None } }, .None)?
+}
+
+pub fn RecipeBuilder.add_bevel(mut rb: RecipeBuilder, of: u32, move edges: EdgeQuery, width: f64, segments: Option<u32>) -> u32 fails { Fault } {
+    rb.push_op(.Bevel { of, edges: move edges, width, segments, shape: .None, fit: .Some(0.5) }, .None)?
+}
+
+pub fn RecipeBuilder.add_shell(mut rb: RecipeBuilder, of: u32, wall: f64, open: [str]) -> u32 fails { Fault } {
+    let v = Vec.with_capacity<str>(open.len())
+    for i in 0u64..open.len() { v.push(open[i].clone()) }
+    rb.push_op(.Shell { of, wall, open: move v }, .None)?
+}
+
+pub fn RecipeBuilder.add_transform(mut rb: RecipeBuilder, of: u32, move_by: [f64; 3], rotate: [f64; 3], scale: [f64; 3]) -> u32 fails { Fault } {
+    rb.push_op(.Transform { of, move_by, rotate, scale, pivot: [0.0, 0.0, 0.0] }, .None)?
+}
+
+pub fn RecipeBuilder.add_mirror(mut rb: RecipeBuilder, of: u32, axis: Axis, at: f64, both: bool) -> u32 fails { Fault } {
+    rb.push_op(.Mirror { of, axis, at, both }, .None)?
+}
+
+pub fn RecipeBuilder.add_paint(mut rb: RecipeBuilder, of: u32, material: u32, surfaces: Option<str>) -> u32 fails { Fault } {
+    rb.push_op(.Paint { of, material, surfaces: match surfaces { .Some(s) => .Some(s.clone()), .None => .None }, bare: false, grain: .None }, .None)?
+}
+
+pub fn RecipeBuilder.add_part(
+    mut rb: RecipeBuilder,
+    name: str,
+    node: u32,
+    parent: Option<str>,
+    material: Option<u32>,
+    move joint: Option<DocJoint>,
+) fails { Fault } {
+    rb.reserve(256u64, 3u64)?
+    if name.is_empty() || name.len > MAX_NAME_LEN {
+        fail Fault.new("bad_name", "Part name `${brief(name, 64u64)}` is invalid.")
+    }
+    rb.doc.parts.push(DocPart {
+        name: name.clone()
+        node
+        parent: match parent { .Some(p) => .Some(p.clone()), .None => .None }
+        material
+        joint: move joint
+        sockets: Vec.new<DocSocket>()
+        decals: Vec.new<DocDecal>()
+        colliders: Vec.new<DocCollider>()
+        touches: Vec.new<str>()
+        mass: .None
+        reach: .None
+    })
+}
+
+/// Adds a reaching part (chain, hose, ram, linkage rod) between parent and target part (`333c7d491`).
+pub fn RecipeBuilder.add_reach_part(
+    mut rb: RecipeBuilder,
+    name: str,
+    node: u32,
+    parent: str,
+    material: Option<u32>,
+    move reach: DocReach,
+) fails { Fault } {
+    rb.reserve(256u64, 3u64)?
+    if name.is_empty() || name.len > MAX_NAME_LEN {
+        fail Fault.new("bad_name", "Part name `${brief(name, 64u64)}` is invalid.")
+    }
+    rb.doc.parts.push(DocPart {
+        name: name.clone()
+        node
+        parent: .Some(parent.clone())
+        material
+        joint: .None
+        sockets: Vec.new<DocSocket>()
+        decals: Vec.new<DocDecal>()
+        colliders: Vec.new<DocCollider>()
+        touches: Vec.new<str>()
+        mass: .None
+        reach: .Some(move reach)
+    })
+}
+
+// ============================================================================
+// Metered Hostile-Safe Recipe Execution (`std.fuel.run_metered` + `MemoryBudget`)
+// ============================================================================
+
+/// Execute a pure-Venom recipe closure under deterministic `--fuel` step metering AND
+/// `MemoryBudget` capping. Catches infinite loops, runaway allocations, and oversized fault
+/// strings cleanly, returning `Fault { code: "too_many_steps" | "memory_limit_exceeded" | ... }`.
+pub fn run_recipe_metered(
+    name: str,
+    fuel_budget: u64,
+    mem_limit_bytes: u64,
+    body: |mut RecipeBuilder| -> Result<(), Fault>,
+) -> RecipeRun fails { Fault } {
+    let outcome = std.fuel.run_metered<Result<RecipeRun, Fault>>(fuel_budget) {
+        let rb = RecipeBuilder.new(name, mem_limit_bytes)
+        let res: Result<(), Fault> = match body(mut rb) {
+            .Ok(_) => try {
+                verify_doc(rb.doc)?
+                .Ok(())
+            } catch {
+                f => .Err(f.short().with_logs(rb.logs.view_of()))
+            }
+            .Err(f) => .Err(f.short().with_logs(rb.logs.view_of()))
+        }
+        match move res {
+            .Ok(_) => .Ok(RecipeRun {
+                doc: move rb.doc
+                logs: move rb.logs
+                fuel_consumed: std.fuel.consumed()
+                memory_used: rb.mem.used()
+            })
+            .Err(f) => .Err(move f)
+        }
+    }
+    match move outcome {
+        .Ok(inner) => match move inner {
+            .Ok(run) => run
+            .Err(f) => fail f
+        }
+        .Err(ex) => fail Fault.new(
+            "too_many_steps",
+            "Recipe exhausted deterministic fuel budget (${ex.consumed} / ${ex.budget} steps).",
+        ).with_fix("Check for infinite loops or lower iteration counts in the recipe.")
+    }
+}
+
+/// Run a pure-Venom recipe AND evaluate it into a closed `Model` under both `--fuel` and `MemoryBudget`.
+pub fn build_recipe_metered(
+    name: str,
+    fuel_budget: u64,
+    mem_limit_bytes: u64,
+    body: |mut RecipeBuilder| -> Result<(), Fault>,
+) -> (Model, RecipeRun) fails { Fault } {
+    let run = run_recipe_metered(name, fuel_budget, mem_limit_bytes, body)?
+    let eval_mem = std.fuel.MemoryBudget.new(mem_limit_bytes)
+    let cache = EvalCache.new()
+    let model = evaluate_doc_with_budget(run.doc, mut cache, mut eval_mem)?
+    (move model, move run)
+}
+
+// ============================================================================
+// Built-in Stock Preset Recipes & Parts Library (Pure-Venom Ports of `recipes/*.psy`)
+// ============================================================================
+
+pub const STOCK_RECIPES: [str; 8] = [
+    "crate", "barrel", "lantern", "sword", "chest", "desk", "turret", "cart",
+]
+
+pub const STOCK_PARTS: [str; 5] = [
+    "bolt", "hinge", "handle", "wheel", "pipe",
+]
+
+/// Build one of the 8 built-in pure-Venom stock preset recipes (`crate`, `barrel`, `lantern`,
+/// `sword`, `chest`, `desk`, `turret`, `cart`) with optional scale multiplier.
+@deterministic
+pub fn build_stock_recipe(mut rb: RecipeBuilder, preset: str, scale: f64) fails { Fault } {
+    let sc = if !std.f64.is_finite(scale) || scale <= 0.0 { 1.0 } else { scale }
+    if preset == "crate" {
+        let wood = rb.material(DocMaterial.named("oak", "wood", [0.46f32, 0.30f32, 0.16f32], 0.72f32, 0.0f32))?
+        let iron = rb.material(DocMaterial.named("iron", "metal", [0.22f32, 0.23f32, 0.25f32], 0.42f32, 0.88f32))?
+        let body = rb.add_box([0.8 * sc, 0.8 * sc, 0.8 * sc], 0.0, .None)?
+        let body_lifted = rb.add_transform(body, [0.0, 0.4 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let recessed = rb.add_bevel(body_lifted, .Word("all"), 0.025 * sc, .Some(1u32))?
+        let band_b = rb.add_box([0.84 * sc, 0.06 * sc, 0.84 * sc], 0.0, .None)?
+        let band_lo = rb.add_transform(band_b, [0.0, 0.12 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let band_hi = rb.add_transform(band_b, [0.0, 0.68 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let bands = rb.add_union([band_lo, band_hi])?
+        rb.add_part("body", recessed, .None, .Some(wood), .None)?
+        rb.add_part("bands", bands, .Some("body"), .Some(iron), .None)?
+        rb.doc.parts[0u64].decals.push(DocDecal {
+            anchor: Anchor.at_face(.Some(recessed), "front")
+            text: .Some("FRAGILE")
+            sign: .Some(.Hazard)
+            size: [0.32 * sc, 0.10 * sc]
+            offset: [0.0, 0.0]
+            angle: 0.0
+            depth: .Some(0.001)
+            color: .Some([0.92f32, 0.72f32, 0.12f32])
+            glow: .None
+            strength: 0.0f32
+        })
+        rb.doc.parts[1u64].touches.push("body")
+        return
+    }
+    if preset == "barrel" {
+        let wood = rb.material(DocMaterial.named("stave", "wood", [0.40f32, 0.24f32, 0.13f32], 0.70f32, 0.0f32))?
+        let steel = rb.material(DocMaterial.named("hoop", "metal", [0.24f32, 0.25f32, 0.27f32], 0.38f32, 0.90f32))?
+        let hull = rb.add_cylinder(0.32 * sc, .Some(0.32 * sc), 0.90 * sc, .Y, .Some(20u32))?
+        let hull_up = rb.add_transform(hull, [0.0, 0.45 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let hoop0 = rb.add_tube(0.335 * sc, 0.015 * sc, 0.05 * sc, .Y, .Some(20u32))?
+        let h_lo = rb.add_transform(hoop0, [0.0, 0.18 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let h_hi = rb.add_transform(hoop0, [0.0, 0.72 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let hoops = rb.add_union([h_lo, h_hi])?
+        rb.add_part("staves", hull_up, .None, .Some(wood), .None)?
+        rb.add_part("hoops", hoops, .Some("staves"), .Some(steel), .None)?
+        rb.doc.parts[1u64].touches.push("staves")
+        return
+    }
+    if preset == "lantern" {
+        let brass = rb.material(DocMaterial.named("brass", "metal", [0.76f32, 0.58f32, 0.24f32], 0.30f32, 0.92f32))?
+        let glass_m = DocMaterial.named("glass", "glass", [0.95f32, 0.88f32, 0.72f32], 0.08f32, 0.0f32)
+        glass_m.shading = .Some(Shading.new(.Glass))
+        let glass = rb.material(move glass_m)?
+        let base = rb.add_cylinder(0.11 * sc, .Some(0.09 * sc), 0.05 * sc, .Y, .Some(16u32))?
+        let base_p = rb.add_transform(base, [0.0, 0.025 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let globe = rb.add_cylinder(0.075 * sc, .Some(0.075 * sc), 0.18 * sc, .Y, .Some(16u32))?
+        let globe_p = rb.add_transform(globe, [0.0, 0.14 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let cap = rb.add_cylinder(0.11 * sc, .Some(0.04 * sc), 0.07 * sc, .Y, .Some(16u32))?
+        let cap_p = rb.add_transform(cap, [0.0, 0.265 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let frame = rb.add_union([base_p, cap_p])?
+        let door = rb.add_box([0.08 * sc, 0.15 * sc, 0.01 * sc], 0.0, .None)?
+        let door_p = rb.add_transform(door, [0.0, 0.14 * sc, -0.085 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        rb.add_part("frame", frame, .None, .Some(brass), .None)?
+        rb.add_part("globe", globe_p, .Some("frame"), .Some(glass), .None)?
+        rb.add_part("door", door_p, .Some("frame"), .Some(brass), .Some(DocJoint {
+            kind: .Hinge
+            axis: [0.0, 1.0, 0.0]
+            pivot: Anchor.at_point([0.04 * sc, 0.14 * sc, -0.085 * sc], [0.0, 1.0, 0.0])
+            limits: .Some([0.0, 110.0])
+            pitch: .None
+        }))?
+        rb.doc.parts[0u64].sockets.push(DocSocket {
+            name: "flame"
+            anchor: Anchor.at_point([0.0, 0.14 * sc, 0.0], [0.0, 1.0, 0.0])
+            accepts: Vec.new<str>()
+        })
+        rb.doc.parts[0u64].sockets[0u64].accepts.push("fire")
+        rb.doc.parts[1u64].touches.push("frame")
+        return
+    }
+    if preset == "sword" {
+        let blade_m = rb.material(DocMaterial.named("steel", "metal", [0.80f32, 0.82f32, 0.86f32], 0.22f32, 0.96f32))?
+        let grip_m = rb.material(DocMaterial.named("leather", "fabric", [0.28f32, 0.16f32, 0.10f32], 0.78f32, 0.0f32))?
+        let blade = rb.add_box([0.05 * sc, 0.82 * sc, 0.012 * sc], 0.0, .None)?
+        let blade_p = rb.add_transform(blade, [0.0, 0.62 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let guard = rb.add_box([0.22 * sc, 0.025 * sc, 0.03 * sc], 0.0, .None)?
+        let guard_p = rb.add_transform(guard, [0.0, 0.21 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let grip = rb.add_cylinder(0.018 * sc, .Some(0.016 * sc), 0.18 * sc, .Y, .Some(12u32))?
+        let grip_p = rb.add_transform(grip, [0.0, 0.11 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let pommel = rb.add_sphere(0.028 * sc, .Some(12u32))?
+        let pommel_p = rb.add_transform(pommel, [0.0, 0.02 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let metal_parts = rb.add_union([blade_p, guard_p, pommel_p])?
+        rb.add_part("blade", metal_parts, .None, .Some(blade_m), .None)?
+        rb.add_part("grip", grip_p, .Some("blade"), .Some(grip_m), .None)?
+        rb.doc.parts[1u64].touches.push("blade")
+        rb.doc.parts[1u64].sockets.push(DocSocket {
+            name: "grip"
+            anchor: Anchor.at_point([0.0, 0.11 * sc, 0.0], [0.0, 1.0, 0.0])
+            accepts: Vec.new<str>()
+        })
+        rb.doc.parts[1u64].sockets[0u64].accepts.push("hand")
+        return
+    }
+    if preset == "chest" {
+        let wood = rb.material(DocMaterial.named("oak", "wood", [0.42f32, 0.26f32, 0.14f32], 0.68f32, 0.0f32))?
+        let box_raw = rb.add_box([0.9 * sc, 0.45 * sc, 0.55 * sc], 0.0, .None)?
+        let box_up = rb.add_transform(box_raw, [0.0, 0.225 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let box_hollow = rb.add_shell(box_up, 0.04 * sc, ["top"])?
+        let lid_raw = rb.add_box([0.92 * sc, 0.12 * sc, 0.57 * sc], 0.0, .None)?
+        let lid_up = rb.add_transform(lid_raw, [0.0, 0.51 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        rb.add_part("box", box_hollow, .None, .Some(wood), .None)?
+        rb.add_part("lid", lid_up, .Some("box"), .Some(wood), .Some(DocJoint {
+            kind: .Hinge
+            axis: [1.0, 0.0, 0.0]
+            pivot: Anchor.at_point([0.0, 0.45 * sc, 0.275 * sc], [1.0, 0.0, 0.0])
+            limits: .Some([0.0, 105.0])
+            pitch: .None
+        }))?
+        return
+    }
+    if preset == "desk" {
+        let wood = rb.material(DocMaterial.named("walnut", "wood", [0.36f32, 0.22f32, 0.12f32], 0.58f32, 0.0f32))?
+        let top = rb.add_box([1.4 * sc, 0.05 * sc, 0.7 * sc], 0.0, .None)?
+        let top_p = rb.add_transform(top, [0.0, 0.75 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let leg = rb.add_box([0.06 * sc, 0.725 * sc, 0.06 * sc], 0.0, .None)?
+        let l0 = rb.add_transform(leg, [-0.62 * sc, 0.3625 * sc, -0.28 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let l1 = rb.add_transform(leg, [0.62 * sc, 0.3625 * sc, -0.28 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let l2 = rb.add_transform(leg, [-0.62 * sc, 0.3625 * sc, 0.28 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let l3 = rb.add_transform(leg, [0.62 * sc, 0.3625 * sc, 0.28 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let whole = rb.add_union([top_p, l0, l1, l2, l3])?
+        rb.add_part("desk", whole, .None, .Some(wood), .None)?
+        return
+    }
+    if preset == "turret" {
+        let paint = rb.material(DocMaterial.named("olive", "paint", [0.28f32, 0.34f32, 0.22f32], 0.52f32, 0.15f32))?
+        let steel = rb.material(DocMaterial.named("gunmetal", "metal", [0.26f32, 0.28f32, 0.30f32], 0.35f32, 0.90f32))?
+        let ped = rb.add_cylinder(0.45 * sc, .Some(0.35 * sc), 0.4 * sc, .Y, .Some(16u32))?
+        let ped_p = rb.add_transform(ped, [0.0, 0.2 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let head = rb.add_box([0.5 * sc, 0.35 * sc, 0.6 * sc], 0.0, .None)?
+        let head_p = rb.add_transform(head, [0.0, 0.575 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let barrel = rb.add_tube(0.055 * sc, 0.015 * sc, 0.75 * sc, .Z, .Some(16u32))?
+        let barrel_p = rb.add_transform(barrel, [0.0, 0.58 * sc, -0.65 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        rb.add_part("base", ped_p, .None, .Some(paint), .None)?
+        rb.add_part("yaw_head", head_p, .Some("base"), .Some(paint), .Some(DocJoint {
+            kind: .Spin
+            axis: [0.0, 1.0, 0.0]
+            pivot: Anchor.at_point([0.0, 0.4 * sc, 0.0], [0.0, 1.0, 0.0])
+            limits: .None
+            pitch: .None
+        }))?
+        rb.add_part("barrel", barrel_p, .Some("yaw_head"), .Some(steel), .Some(DocJoint {
+            kind: .Hinge
+            axis: [1.0, 0.0, 0.0]
+            pivot: Anchor.at_point([0.0, 0.58 * sc, -0.30 * sc], [1.0, 0.0, 0.0])
+            limits: .Some([-15.0, 45.0])
+            pitch: .None
+        }))?
+        return
+    }
+    if preset == "cart" {
+        let wood = rb.material(DocMaterial.named("oak", "wood", [0.45f32, 0.30f32, 0.16f32], 0.70f32, 0.0f32))?
+        let iron = rb.material(DocMaterial.named("iron", "metal", [0.22f32, 0.22f32, 0.24f32], 0.45f32, 0.85f32))?
+        let bed = rb.add_box([1.2 * sc, 0.18 * sc, 0.8 * sc], 0.0, .None)?
+        let bed_p = rb.add_transform(bed, [0.0, 0.38 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let wheel = rb.add_cylinder(0.28 * sc, .Some(0.28 * sc), 0.07 * sc, .Z, .Some(16u32))?
+        let wl = rb.add_transform(wheel, [0.0, 0.28 * sc, -0.45 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let wr = rb.add_transform(wheel, [0.0, 0.28 * sc, 0.45 * sc], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        rb.add_part("bed", bed_p, .None, .Some(wood), .None)?
+        rb.add_part("wheel_left", wl, .Some("bed"), .Some(iron), .Some(DocJoint {
+            kind: .Spin
+            axis: [0.0, 0.0, 1.0]
+            pivot: Anchor.at_point([0.0, 0.28 * sc, -0.45 * sc], [0.0, 0.0, 1.0])
+            limits: .None
+            pitch: .None
+        }))?
+        rb.add_part("wheel_right", wr, .Some("bed"), .Some(iron), .Some(DocJoint {
+            kind: .Spin
+            axis: [0.0, 0.0, 1.0]
+            pivot: Anchor.at_point([0.0, 0.28 * sc, 0.45 * sc], [0.0, 0.0, 1.0])
+            limits: .None
+            pitch: .None
+        }))?
+        return
+    }
+    let hint = match nearest(preset, STOCK_RECIPES) {
+        .Some(w) => "Did you mean `${w}`?"
+        .None => "Available presets: crate, barrel, lantern, sword, chest, desk, turret, cart."
+    }
+    fail Fault.new("unknown_preset", "Unknown stock recipe `${brief(preset, 48u64)}`.").with_fix(hint)
+}
+
+/// Build a reusable hardware part from the stock library (`bolt`, `hinge`, `handle`, `wheel`, `pipe`).
+@deterministic
+pub fn build_stock_part(mut rb: RecipeBuilder, entry: str, scale: f64) -> u32 fails { Fault } {
+    let sc = if !std.f64.is_finite(scale) || scale <= 0.0 { 1.0 } else { scale }
+    if entry == "bolt" {
+        let head = rb.add_extrude(.Ngon { sides: 6u32, radius: 0.015 * sc, round: 0.0 }, 0.01 * sc, .Y, 1.0, 0.0, .None)?
+        let head_p = rb.add_transform(head, [0.0, 0.035 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        let shank = rb.add_cylinder(0.008 * sc, .Some(0.008 * sc), 0.03 * sc, .Y, .Some(12u32))?
+        let shank_p = rb.add_transform(shank, [0.0, 0.015 * sc, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        return rb.add_union([head_p, shank_p])?
+    }
+    if entry == "hinge" {
+        let pin = rb.add_cylinder(0.008 * sc, .Some(0.008 * sc), 0.08 * sc, .Y, .Some(12u32))?
+        let leaf = rb.add_box([0.04 * sc, 0.07 * sc, 0.005 * sc], 0.0, .None)?
+        let leaf_p = rb.add_transform(leaf, [0.022 * sc, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+        return rb.add_union([pin, leaf_p])?
+    }
+    if entry == "handle" {
+        return rb.add_torus(0.06 * sc, 0.012 * sc, .Z, .Some(16u32))?
+    }
+    if entry == "wheel" {
+        return rb.add_tube(0.25 * sc, 0.08 * sc, 0.08 * sc, .Z, .Some(20u32))?
+    }
+    if entry == "pipe" {
+        return rb.add_tube(0.06 * sc, 0.01 * sc, 0.6 * sc, .Y, .Some(16u32))?
+    }
+    let hint = match nearest(entry, STOCK_PARTS) {
+        .Some(w) => "Did you mean `${w}`?"
+        .None => "Available stock parts: bolt, hinge, handle, wheel, pipe."
+    }
+    fail Fault.new("unknown_library", "Unknown stock library entry `${brief(entry, 48u64)}`.").with_fix(hint)
+}

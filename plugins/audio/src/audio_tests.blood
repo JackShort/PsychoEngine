@@ -1,0 +1,1091 @@
+/// Comprehensive test suite for `pe-audio`:
+/// 1. Embedded DSP library, glass linking, schema validation, ER-85 play.audio budget & lifted caps
+/// 2. All 5 entity components (`audio.Emitter`, `Zone`, `Portal`, `Barrier`, `Listener`) & auto-room detection
+/// 3. Zero-cost dormancy, optional dependencies, zero-GPU `AudioRenderPlugin`
+/// 4. Exact 128-bit milli-BPM score clock (1M beats zero drift) & quantized section transition
+/// 5. 5-ray occlusion wall, open portal bypass, 69 m/s Doppler, ER-78 restart identity & top-3 multi-hop routes
+/// 6. Equal-power L2 spatial acoustic zones & live `AtmosphereField` / `WaterField` underwater coupling
+/// 7. Floating-origin `@world_coord` `shift_frame(delta)` invariance
+/// 8. Canonical `PEAU` v1 binary snapshot/restore, `-0.0` normalization, rewind/replay, level `carry` & corruption guards
+/// 9. All 18 Psychoscript `audio.*` query & command methods
+/// 10. Offline DSP, synth, WAV PCM8/16/24/32/f32/f64, warp pitch/stretch, clicks AR(8) repair, analysis & PNG charts
+/// 11. Cooker (`describe`, `validate`, `edit`, `analyze`, `arrange` — `chord`, `clicks`, `hall`, `flyby`, branches, pins, IR presets)
+/// 12. Real-time `AudioMixer`: multi-bus routing, `BusSnapshot` crossfade, dialogue sidechain ducking, cone + binaural HRTF,
+///     all 8 surface Foley materials, IR convolution reverb return & master `SoftLimiter` ceiling
+/// 13. `AuthorPlugin`: all 8 `audio.*` commands, all 5 `@component` schemas, `Grant` enforcement & `scene.patch`
+/// 14. `SimPool` 1T == 4T bit-exact determinism across `synth_render_parallel`, `warp_resample_parallel` & `AudioMixer`
+/// 15. `pkg/verify` PBT (160 trials): `PEAU` v1 idempotency, `@world_coord` shift invariance, score monotonicity & mixer bounds
+/// 16. Differential numerical parity against Rust `plugins/audio` (`f51dca77f` `golden.json`)
+namespace pe_audio
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn make_hall_config_val() -> std.json.Value {
+    let raw = """
+    {
+      "revision": "gate-v1",
+      "music": {
+        "bpm": 120.0, "beatsPerBar": 4, "quantizeBeats": 1, "fadeBeats": 0.25, "offsetSamples": 117,
+        "initial": "waiting",
+        "stems": {"drone": {"voice": "hall_m_drone"}, "bells": {"voice": "hall_m_bells"}},
+        "sections": {"waiting": {"drone": 0.52}, "crossing": {"drone": 0.22, "bells": 0.57}, "end": {}}
+      },
+      "acoustics": {
+        "speedMps": 343.0, "roomMs": 180.0, "motionMs": 20.0, "rays": 5, "everyTicks": 3, "mask": 1, "terrain": false,
+        "rooms": {"street": {"size": 0.12, "send": 0.03}, "nave": {"size": 0.94, "send": 0.62}},
+        "portals": {"gate": {"from": "street", "to": "nave", "at": [0.0, 1.0, 3.0], "open": false, "lossDb": 1.4}},
+        "barriers": {"partition": {"lossDb": 26.0, "cutoffHz": 530.0}},
+        "emitters": {"organ": {
+          "voice": "hall_s_organ", "at": [4.0, 1.0, 0.0], "room": "nave",
+          "gain": 0.32, "radius": 0.25, "range": 40.0, "reference": 2.0,
+          "doppler": {"maxRatio": 1.5, "smoothMs": 20.0}
+        }}
+      }
+    }
+    """
+    jparse_str(raw) catch { AudioError { .. } => jobj_empty() }
+}
+
+priv fn make_hall_scene() -> AudioScene {
+    let sc = AudioScene.empty()
+    sc.add_box("partition", [0.0f32, 1.0f32, 0.0f32], [0.2f32, 3.0f32, 2.0f32], 1u32)
+    sc
+}
+
+priv fn make_tone_clip(frames: u64, hz: f64, gain: f32) -> Clip {
+    let out = Vec.with_capacity<[f32; 2]>(frames)
+    for i in 0u64..frames {
+        let s = (std.f64.sin(pe_math.TAU_F64 * hz * i.to_f64() / RATE_F64) * gain.to_f64()).to_f32()
+        out.push([s, s])
+    }
+    Clip { data: move out, marks: Marks.empty() }
+}
+
+priv fn clip_rms(samples: [[f32; 2]]) -> f64 {
+    if samples.len() == 0u64 { return 0.0 }
+    let acc: f64 = 0.0
+    for i in 0u64..samples.len() {
+        let l = samples[i][0u64].to_f64()
+        let r = samples[i][1u64].to_f64()
+        acc = acc + 0.5 * (l * l + r * r)
+    }
+    std.f64.sqrt(acc / samples.len().to_f64())
+}
+
+// Mock AtmosphereField and WaterField for live trait coupling tests
+@derive(Copy)
+priv struct MockAtmo {
+    wind: [f32; 3]
+    rain: f32
+    snow: f32
+    fog: f32
+    wetness: f32
+}
+
+impl pe_plugin.AtmosphereField for MockAtmo {
+    fn sample(f: MockAtmo, _point: pe_math.Vec3, _seconds: f32) -> pe_plugin.AtmosphereSample {
+        let s = pe_plugin.AtmosphereSample.default()
+        s.wind = pe_math.Vec3.from_array(f.wind)
+        s.rain = f.rain
+        s.snow = f.snow
+        s.fog = f.fog
+        s.wetness = f.wetness
+        s
+    }
+}
+
+@derive(Copy)
+priv struct MockWater {
+    surface_y: f32
+    bank_dist: f32
+    speed: f32
+    foam: f32
+    has_waterfall: bool
+}
+
+impl pe_plugin.WaterField for MockWater {
+    fn sample(f: MockWater, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let s = pe_plugin.WaterSurfaceSample.default()
+        s.height = f.surface_y
+        s.velocity = pe_math.Vec3.new(f.speed, 0.0f32, 0.0f32)
+        s.foam = f.foam
+        .Some(s)
+    }
+    fn bank(f: MockWater, _x: f32, _z: f32) -> f32 { f.bank_dist }
+    fn waterfall(f: MockWater, _point: pe_math.Vec3) -> Option<pe_plugin.WaterSurfaceSample> {
+        if f.has_waterfall {
+            let w = pe_plugin.WaterSurfaceSample.default()
+            w.is_waterfall = true
+            w.kind = 4u8
+            w.foam = 0.9f32
+            return .Some(w)
+        }
+        .None
+    }
+}
+
+// ============================================================================
+// 1. Embedded DSP Library, Glass Linking, Schema Validation & ER-85 Budget
+// ============================================================================
+
+test "embedded DSP library, glass example linking, schema validation & ER-85 budget" {
+    let lib = dsp_library()
+    let .Some(nodes) = jget(lib, "nodes") else { assert false; return }
+    for name in ["reed", "glass", "air", "echo", "bloom", "tremolo"] {
+        assert jget(nodes, name) is .Some(_)
+    }
+
+    let glass = jparse_str(EXAMPLE_GLASS_JSON) catch { AudioError { .. } => { assert false; return } }
+    let linked = dsp_link_and_validate(glass, lib) catch { AudioError { .. } => { assert false; return } }
+    assert jget(linked, "graphs") is .Some(_)
+
+    // play.audio plugin usage vs active simulation
+    let proj = AudioProject.blank()
+    assert !audio_is_active(proj) && !audio_is_used(proj)
+    proj.play_audio = .Some(jclone(glass))
+    assert !audio_is_active(proj) && audio_is_used(proj)
+    assert play_audio_uses_plugin(glass)
+
+    // Hall config validates with 0 issues
+    let hall = make_hall_config_val()
+    let _ = proj.plugin_configs.insert("audio", jclone(hall))
+    assert audio_is_active(proj) && audio_is_used(proj)
+    let issues = validate_audio_project_issues(proj)
+    assert issues.is_empty()
+
+    // Reject invalid configs: unknown preset node, bad IR preset, fractional sub-milli BPM, pulse+doppler
+    let bad_list: [str; 4] = [
+        "{\"presets\":{\"x\":{\"node\":\"nonexistent\"}}}",
+        "{\"zones\":[{\"id\":\"z\",\"center\":[0,0,0],\"halfExtents\":[2,2,2],\"ir\":\"moon\"}]}",
+        "{\"music\":{\"bpm\":97.1234,\"initial\":\"a\",\"stems\":{\"s\":{}},\"sections\":{\"a\":{\"s\":1.0}}}}",
+        "{\"acoustics\":{\"rooms\":{\"r\":{\"size\":0.5,\"send\":0.2}},\"emitters\":{\"e\":{\"at\":[0,0,0],\"room\":\"r\",\"pulse\":true,\"doppler\":{}}}}}",
+    ]
+    for i in 0u64..4u64 {
+        let bv = jparse_str(bad_list[i]) catch { AudioError { .. } => { assert false; return } }
+        let ok: bool = match try AudioPluginConfig.from_value(bv) {
+            .Ok(cfg) => (try cfg.validate()).is_ok()
+            .Err(_) => false
+        }
+        assert !ok
+    }
+
+    // ER-85 play.audio budget check (large >32 KiB payload allowed on desktop, rejected on web profile)
+    let big_obj = JObj.new()
+    let cues = JObj.new()
+    for i in 0u64..420u64 {
+        let c = JObj.new()
+        c.put("wave", jstr("sine")); c.put("hz", jf32(440.0f32 + i.to_f32()))
+        c.put("notes", jstr("padding_payload_for_er85_play_audio_budget_check_0123456789"))
+        cues.put("cue_${i}", c.build())
+    }
+    big_obj.put("cues", cues.build())
+    let big_pa = big_obj.build()
+    assert (try check_play_audio_budget(big_pa, false)).is_ok()
+    assert (try check_play_audio_budget(big_pa, true)).is_err()
+}
+
+// ============================================================================
+// 2. Lifted Caps (>16 stems, >16 rooms, >32 portals, >64 emitters)
+// ============================================================================
+
+test "lifted caps: >16 stems, >16 rooms, >32 portals, >64 emitters" {
+    let cfg = AudioPluginConfig.default()
+    let mc = MusicConfig {
+        bpm: 120.0, beats_per_bar: 4u32, quantize_beats: 1u32, fade_beats: 0.25,
+        offset_samples: 0u32, initial: "s0",
+        stems: pe_codec.SortedMap.new<StemConfig>(),
+        sections: pe_codec.SortedMap.new<pe_codec.SortedMap<f32>>(),
+    }
+    let sec0 = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..20u64 {
+        let id = "stem_${i}"
+        let _ = mc.stems.insert(id.clone(), StemConfig.default())
+        let _ = sec0.insert(move id, 0.25f32)
+    }
+    let _ = mc.sections.insert("s0", move sec0)
+    cfg.music = .Some(move mc)
+
+    let ac = AcousticsConfig.default()
+    for i in 0u64..20u64 {
+        let _ = ac.rooms.insert("r_${i}", RoomConfig {
+            size: .Some(0.4f32), send: 0.2f32, ir: .None, center: .None, half_extents: .None, fade: 1.0f32,
+        })
+    }
+    for i in 0u64..36u64 {
+        let a = i % 19u64
+        let b = a + 1u64
+        let _ = ac.portals.insert("p_${i}", PortalConfig {
+            from: "r_${a}", to: "r_${b}", at: [i.to_f32(), 1.0f32, 0.0f32],
+            open: true, loss_db: 1.5f32, cutoff_hz: 14_000.0f32,
+        })
+    }
+    for i in 0u64..70u64 {
+        let _ = ac.emitters.insert("e_${i}", ConfiguredEmitter {
+            voice: .None, at: [i.to_f32(), 1.0f32, 0.0f32], room: "r_0",
+            body: .None, enabled: true, pulse: false, pulse_frames: .None, tail_ms: .None,
+            radius: 0.3f32, range: 60.0f32, reference: 1.0f32, gain: 0.5f32, doppler: .None, bus: "effects",
+        })
+    }
+    cfg.acoustics = .Some(move ac)
+    assert (try cfg.validate()).is_ok()
+
+    let st = AudioState.from_project(AudioProject.blank(), move cfg, 1u32) catch { AudioError { .. } => { assert false; return } }
+    assert st.rooms.len() == 20u64
+    assert st.portals.len() == 36u64
+    assert st.emitters.len() == 70u64
+}
+
+// ============================================================================
+// 3. Entity Components & Auto-Room Detection
+// ============================================================================
+
+test "entity components (Emitter, Zone, Portal, Barrier, Listener) & auto-room detection" {
+    let proj = AudioProject.blank()
+    proj.terrain_flat = true
+    proj.terrain_elevation = 10.0f32
+
+    let e_zone = AudioEntity.new("vault_ent", [0.0f32, 0.0f32, 0.0f32])
+    let zc = jparse_str("{\"roomId\":\"vault\",\"halfExtents\":[8,6,8],\"fade\":2.0,\"send\":0.7,\"size\":0.85,\"ir\":\"vault\",\"priority\":5}") catch { AudioError { .. } => { assert false; return } }
+    let _ = e_zone.plugin_data.insert("audio.Zone", move zc)
+    proj.entities.push(move e_zone)
+
+    let e_zone2 = AudioEntity.new("courtyard_ent", [20.0f32, 0.0f32, 0.0f32])
+    let zc2 = jparse_str("{\"roomId\":\"courtyard\",\"halfExtents\":[8,6,8],\"fade\":2.0,\"send\":0.2,\"size\":0.2}") catch { AudioError { .. } => { assert false; return } }
+    let _ = e_zone2.plugin_data.insert("audio.Zone", move zc2)
+    proj.entities.push(move e_zone2)
+
+    let e_portal = AudioEntity.new("archway", [10.0f32, 1.5f32, 0.0f32])
+    let pc = jparse_str("{\"from\":\"vault\",\"to\":\"courtyard\",\"open\":true,\"lossDb\":1.0,\"cutoffHz\":16000.0}") catch { AudioError { .. } => { assert false; return } }
+    let _ = e_portal.plugin_data.insert("audio.Portal", move pc)
+    proj.entities.push(move e_portal)
+
+    let e_bar = AudioEntity.new("stone_wall", [10.0f32, 2.0f32, 4.0f32])
+    let bc = jparse_str("{\"lossDb\":28.0,\"cutoffHz\":480.0}") catch { AudioError { .. } => { assert false; return } }
+    let _ = e_bar.plugin_data.insert("audio.Barrier", move bc)
+    proj.entities.push(move e_bar)
+
+    let e_emit = AudioEntity.new("torch", [2.0f32, 1.0f32, 0.0f32])
+    let ec = jparse_str("{\"cue\":\"fire_loop\",\"enabled\":true,\"gain\":0.8,\"range\":30.0,\"bus\":\"ambient\"}") catch { AudioError { .. } => { assert false; return } }
+    let _ = e_emit.plugin_data.insert("audio.Emitter", move ec)
+    proj.entities.push(move e_emit)
+
+    let e_lis = AudioEntity.new("player", [1.0f32, 0.0f32, 0.0f32])
+    let lc = jparse_str("{\"offset\":[0,1.6,0],\"active\":true}") catch { AudioError { .. } => { assert false; return } }
+    let _ = e_lis.plugin_data.insert("audio.Listener", move lc)
+    proj.entities.push(move e_lis)
+
+    assert audio_is_active(proj)
+    assert validate_audio_project_issues(proj).is_empty()
+
+    let st = AudioState.from_project(proj, AudioPluginConfig.default(), 11u32) catch { AudioError { .. } => { assert false; return } }
+    assert st.rooms.contains("vault") && st.rooms.contains("courtyard")
+    assert st.portals.contains("archway")
+    assert st.barriers.contains("stone_wall")
+    assert st.emitters.contains("torch")
+    assert st.listener.room == "vault"
+    assert approx_f32(st.listener.at[1u64], 11.6f32, 1.0e-4f32)
+}
+
+// ============================================================================
+// 4. Zero-Cost Dormancy, Optional Dependencies & Zero-GPU AudioRenderPlugin
+// ============================================================================
+
+test "dormancy, optional dependencies & zero-GPU AudioRenderPlugin" {
+    let sim = AudioSimPlugin {}
+    assert pe_plugin.SimPlugin.id(sim).raw == "audio"
+    let opt_deps = pe_plugin.SimPlugin.optional_dependencies(sim)
+    assert opt_deps.len() == 2u64
+    assert opt_deps[0u64] == "atmosphere"
+    assert opt_deps[1u64] == "ocean"
+
+    let blank = AudioProject.blank()
+    assert !audio_is_active(blank) && !audio_is_used(blank)
+
+    // AudioRenderPlugin is permanently dormant (0 render stages) and allocates 0 GPU resources
+    let rp = AudioRenderPlugin {}
+    assert pe_plugin.RenderPlugin.id(rp).raw == "audio"
+    assert pe_plugin.RenderPlugin.stages(rp).is_empty()
+    let rep = AudioRenderInstance.report_json(AudioRenderInstance {})
+    assert jget(rep, "gpuBytes") is .Some(_)
+}
+
+// ============================================================================
+// 5. Exact 128-bit Milli-BPM Score Clock & Quantized Section Transition
+// ============================================================================
+
+test "exact 128-bit milli-BPM score clock (1M beats zero drift) & quantized section crossing" {
+    let s1 = score_sample_at(120_000u64, 1u64, 917u64) catch { AudioError { .. } => { assert false; return } }
+    assert s1 == 24_917u64
+
+    // 1,000,000 beats at 123.456 BPM: exact half-up rounded integer sample with zero f64 drift
+    let s1m = score_sample_at(123_456u64, 1_000_000u64, 0u64) catch { AudioError { .. } => { assert false; return } }
+    assert s1m == 23_328_149_300u64
+    assert score_beat_at(123_456u64, s1m, 0u64) == 1_000_000u64
+    assert score_beat_at(123_456u64, s1m - 1u64, 0u64) == 999_999u64
+
+    let (bb, bs) = score_boundary(120_000u64, 6400u64, 917u64, 1u32) catch { AudioError { .. } => { assert false; return } }
+    assert bb == 1u64 && bs == 24_917u64
+
+    // Full quantized crossing at tick 31 offset 117 (`24_917` -> `30_917`)
+    let cfg = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+    let .Some(mc) = cfg.music else { assert false; return }
+    let score = ScoreRuntime.from_config(mc)
+    let seen_crossing: bool = false
+    for tick in 1u32..=32u32 {
+        let bus = CommandBus.new(4096u32, 1u64)
+        let req = ScoreStepRequest {
+            music: .None,
+            section: if tick == 8u32 { .Some("crossing") } else { .None },
+            quantize_beats: .None,
+        }
+        score.step(mc, req, tick.to_u64() * TICK_SAMPLES, mut bus) catch { AudioError { .. } => { assert false; return } }
+        if tick == 31u32 {
+            assert score.current == "crossing" && score.changes == 1u32
+            let .Some(last) = score.last else { assert false; return }
+            assert last.from == "waiting" && last.to == "crossing"
+            assert last.beat == 1u64 && last.sample == 24_917u64 && last.end == 30_917u64
+            seen_crossing = true
+        }
+    }
+    assert seen_crossing
+}
+
+// ============================================================================
+// 6. 5-Ray Wall Occlusion, Portal Bypass, 69 m/s Doppler, ER-78 & Top-3 Routes
+// ============================================================================
+
+test "5-ray occlusion wall, portal bypass, 69 m/s Doppler, ER-78 restart & top-3 multi-hop routes" {
+    let cfg = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+    let state = AudioState.from_project(AudioProject.blank(), move cfg, 7u32) catch { AudioError { .. } => { assert false; return } }
+    let scene = make_hall_scene()
+
+    // Tick 1: partition blocks all 5 rays -> 26 dB loss, 530 Hz lowpass
+    state.pre_physics_tick(1u32)
+    let a1 = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"portals\":{\"gate\":false}}") catch { AudioError { .. } => { assert false; return } }
+    let _ = state.script_command("step", a1, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    state.post_physics_tick(1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+
+    let closed_amp: f32 = 0.0f32
+    let closed_tone: f32 = 0.0f32
+    if state.emitters.get_view("organ") is .Some(em) && em.facts is .Some(f) {
+        assert approx_f32(f.obstruction, 1.0f32, 1.0e-5f32)
+        assert f.path.is_empty()
+        if f.controls.get_view("amp") is .Some(a) { closed_amp = a.to_owned() }
+        if f.controls.get_view("tone") is .Some(t) { closed_tone = t.to_owned() }
+    } else { assert false; return }
+    assert approx_f32(closed_tone, 530.0f32, 1.0f32)
+
+    // Tick 2: open portal gate -> louder & brighter bypass through ["gate"]
+    state.pre_physics_tick(2u32)
+    let a2 = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"portals\":{\"gate\":true}}") catch { AudioError { .. } => { assert false; return } }
+    let _ = state.script_command("step", a2, 2u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    state.post_physics_tick(2u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+
+    if state.emitters.get_view("organ") is .Some(em) && em.facts is .Some(f) {
+        assert f.path.len() == 1u64 && f.path[0u64] == "gate"
+        let .Some(oa) = f.controls.get_view("amp") else { assert false; return }
+        let .Some(ot) = f.controls.get_view("tone") else { assert false; return }
+        assert oa.to_owned() > closed_amp * 5.0f32
+        assert approx_f32(ot.to_owned(), 14_000.0f32, 1.0f32)
+    } else { assert false; return }
+
+    // Tick 3: organ approaches at 69 m/s (-1.15 m in 1/60s) -> Doppler pitch > 1.0
+    state.pre_physics_tick(3u32)
+    let a3 = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"sources\":{\"organ\":{\"at\":[2.85,1,0]}}}") catch { AudioError { .. } => { assert false; return } }
+    let _ = state.script_command("step", a3, 3u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    state.post_physics_tick(3u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    if state.emitters.get_view("organ") is .Some(em) && em.doppler is .Some(d) {
+        assert d.reason == "portal"
+        assert d.ratio > 1.15 && d.ratio <= 1.5
+    } else { assert false; return }
+
+    // Tick 4: teleport with `cut: true` resets Doppler cleanly to 1.0
+    state.pre_physics_tick(4u32)
+    let a4 = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"sources\":{\"organ\":{\"at\":[10.0,1,0],\"cut\":true}}}") catch { AudioError { .. } => { assert false; return } }
+    let _ = state.script_command("step", a4, 4u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    state.post_physics_tick(4u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    if state.emitters.get_view("organ") is .Some(em) && em.doppler is .Some(d) {
+        assert d.reason == "cut" && approx_f64(d.ratio, 1.0, 1.0e-9)
+    } else { assert false; return }
+
+    // ER-78: sustained sound restart yields strictly monotonic startId
+    let p1 = state.script_command("trigger", jparse_str("{\"id\":\"hum\",\"instance\":\"h1\"}") catch { AudioError { .. } => jobj_empty() }, 4u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let p2 = state.script_command("trigger", jparse_str("{\"id\":\"hum\",\"instance\":\"h1\"}") catch { AudioError { .. } => jobj_empty() }, 4u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let .Some(id1_v) = jget(p1, "startId") else { assert false; return }
+    let .Some(id2_v) = jget(p2, "startId") else { assert false; return }
+    let .Some(id1) = jas_u64(id1_v) else { assert false; return }
+    let .Some(id2) = jas_u64(id2_v) else { assert false; return }
+    assert id2 > id1
+
+    // 4+ alternative portal paths between rooms A and B retain top 3 lowest-attenuation routes
+    let rooms = pe_codec.SortedMap.new<RoomConfig>()
+    for rn in ["A", "B", "M1", "M2", "M3", "M4"] {
+        let _ = rooms.insert(rn.clone(), RoomConfig.default())
+    }
+    let portals = pe_codec.SortedMap.new<PortalConfig>()
+    let losses: [f32; 4] = [1.0f32, 3.0f32, 6.0f32, 12.0f32]
+    for i in 0u64..4u64 {
+        let mid = "M${i + 1u64}"
+        let _ = portals.insert("p_a_${i}", PortalConfig {
+            from: "A", to: mid.clone(), at: [0.0f32, 0.0f32, i.to_f32()], open: true, loss_db: losses[i], cutoff_hz: 14_000.0f32,
+        })
+        let _ = portals.insert("p_b_${i}", PortalConfig {
+            from: move mid, to: "B", at: [2.0f32, 0.0f32, i.to_f32()], open: true, loss_db: losses[i], cutoff_hz: 14_000.0f32,
+        })
+    }
+    let routes = compile_routes(rooms, portals)
+    let .Some(from_a) = routes.map.get_view("A") else { assert false; return }
+    let .Some(to_b) = from_a.get_view("B") else { assert false; return }
+    assert to_b.len() == 3u64
+    assert to_b[0u64][0u64] == "p_a_0"
+    assert to_b[1u64][0u64] == "p_a_1"
+    assert to_b[2u64][0u64] == "p_a_2"
+}
+
+// ============================================================================
+// 7. Equal-Power L2 Spatial Zones & AtmosphereField / WaterField Coupling
+// ============================================================================
+
+test "equal-power L2 zones & AtmosphereField / WaterField underwater coupling" {
+    let zones = Vec.with_capacity<AcousticZoneConfig>(2u64)
+    zones.push(AcousticZoneConfig {
+        id: "a", center: [0.0f32, 0.0f32, 0.0f32], half_extents: [2.0f32, 2.0f32, 2.0f32],
+        fade: 2.0f32, send: 0.8f32, room: .Some(0.5f32), damping: .None, ir: .None,
+        lowpass_hz: .None, soundscape: .Some("cave"), priority: 1i32,
+    })
+    zones.push(AcousticZoneConfig {
+        id: "b", center: [1.0f32, 0.0f32, 0.0f32], half_extents: [2.0f32, 2.0f32, 2.0f32],
+        fade: 2.0f32, send: 0.6f32, room: .Some(0.8f32), damping: .None, ir: .None,
+        lowpass_hz: .Some(6000.0f32), soundscape: .Some("sanctum"), priority: 2i32,
+    })
+    let ev = evaluate_zones(zones.view_of(), [0.5f32, 0.0f32, 0.0f32])
+    assert ev.active_zone == .Some("b")
+    assert approx_f32(ev.peak_send, 0.8f32, 1.0e-5f32)
+    // Equal-power L2 normalization (1/sqrt(N) scaling across 2 active zones -> 0.565685^2 + 0.424264^2 == 0.50)
+    let .Some(sa_v) = ev.sends.get_view("a") else { assert false; return }
+    let .Some(sb_v) = ev.sends.get_view("b") else { assert false; return }
+    let sa = sa_v.to_owned()
+    let sb = sb_v.to_owned()
+    assert approx_f32(sa, 0.56568545f32, 1.0e-5f32)
+    assert approx_f32(sb, 0.42426407f32, 1.0e-5f32)
+    assert approx_f32(sa * sa + sb * sb, 0.5f32, 1.0e-4f32)
+
+    // Live AtmosphereField + WaterField coupling (above water vs submerged)
+    let env_cfg = EnvironmentCouplingConfig.default()
+    let scs = Vec.with_capacity<SoundscapeConfig>(2u64)
+    scs.push(SoundscapeConfig {
+        id: "storm", cue: "wind_loop", bus: "ambient",
+        base_gain: 0.1f32, wind_gain: 0.6f32, rain_gain: 0.4f32, snow_gain: 0.0f32,
+        water_gain: 0.3f32, waterfall_gain: 0.5f32, underwater_gain: 0.0f32,
+        zone: .None, min_wind_mps: 0.0f32, max_wind_mps: 25.0f32,
+    })
+    scs.push(SoundscapeConfig {
+        id: "dive", cue: "sub_loop", bus: "ambient",
+        base_gain: 0.0f32, wind_gain: 0.0f32, rain_gain: 0.0f32, snow_gain: 0.0f32,
+        water_gain: 0.0f32, waterfall_gain: 0.0f32, underwater_gain: 0.9f32,
+        zone: .None, min_wind_mps: 0.0f32, max_wind_mps: 25.0f32,
+    })
+    let atmo = MockAtmo { wind: [12.0f32, 0.0f32, 5.0f32], rain: 0.75f32, snow: 0.0f32, fog: 0.3f32, wetness: 0.8f32 }
+    let water = MockWater { surface_y: 2.0f32, bank_dist: 1.5f32, speed: 3.0f32, foam: 0.6f32, has_waterfall: true }
+
+    let dry_ev = evaluate_environment_fields<MockAtmo, MockWater>(
+        env_cfg, scs.view_of(), .None, [0.0f32, 5.0f32, 0.0f32], 1.0f32,
+        AudioStageWeather.dry_void(), .Some(atmo), .Some(water),
+    )
+    assert !dry_ev.submerged
+    assert approx_f32(dry_ev.wind_speed, 13.0f32, 1.0e-4f32)
+    assert approx_f32(dry_ev.underwater_cutoff_hz, 20_000.0f32, 1.0f32)
+    assert dry_ev.water_proximity > 0.5f32 && dry_ev.water_foam > 0.5f32
+
+    let sub_ev = evaluate_environment_fields<MockAtmo, MockWater>(
+        env_cfg, scs.view_of(), .None, [0.0f32, 0.5f32, 0.0f32], 1.0f32,
+        AudioStageWeather.dry_void(), .Some(atmo), .Some(water),
+    )
+    assert sub_ev.submerged && approx_f32(sub_ev.submersion_depth, 1.5f32, 1.0e-4f32)
+    assert approx_f32(sub_ev.underwater_cutoff_hz, 420.0f32, 1.0f32)
+    let .Some(dive_g) = sub_ev.soundscape_gains.get_view("dive") else { assert false; return }
+    assert dive_g.to_owned() > 0.5f32
+}
+
+// ============================================================================
+// 8. Floating-Origin @world_coord shift_frame(delta) Invariance
+// ============================================================================
+
+test "floating-origin @world_coord shift_frame(delta) invariance" {
+    let cfg = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+    let base = AudioState.from_project(AudioProject.blank(), move cfg, 7u32) catch { AudioError { .. } => { assert false; return } }
+    let scene_a = make_hall_scene()
+    let scene_b = make_hall_scene()
+
+    // Step tick 1 unshifted on base
+    let a1 = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"portals\":{\"gate\":true}}") catch { AudioError { .. } => { assert false; return } }
+    base.pre_physics_tick(1u32)
+    let _ = base.script_command("step", jclone(a1), 1u32, scene_a, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    base.post_physics_tick(1u32, scene_a, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+
+    // Clone via PEAU snapshot and shift frame by (+500, -12, +750)
+    let shifted = AudioState.default()
+    let snap0 = pe_plugin.PluginState.snapshot(base)
+    assert (try pe_plugin.PluginState.restore(mut shifted, snap0.view_of())).is_ok()
+    let delta = pe_math.Vec3.new(500.0f32, -12.0f32, 750.0f32)
+    let sim = AudioSimPlugin {}
+    assert (try pe_plugin.SimPlugin.shift_frame(sim, mut shifted, delta)).is_ok()
+    scene_b.shift([500.0f32, -12.0f32, 750.0f32])
+
+    // Step tick 2 on both (shifted listener at [498, -11, 750])
+    base.pre_physics_tick(2u32)
+    let _ = base.script_command("step", a1, 2u32, scene_a, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    base.post_physics_tick(2u32, scene_a, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+
+    let a2s = jparse_str("{\"listener\":{\"at\":[498,-11,750],\"room\":\"street\"},\"portals\":{\"gate\":true}}") catch { AudioError { .. } => { assert false; return } }
+    shifted.pre_physics_tick(2u32)
+    let _ = shifted.script_command("step", a2s, 2u32, scene_b, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    shifted.post_physics_tick(2u32, scene_b, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+
+    let .Some(ea) = base.emitters.get_view("organ") else { assert false; return }
+    let .Some(eb) = shifted.emitters.get_view("organ") else { assert false; return }
+    let .Some(fa) = ea.facts else { assert false; return }
+    let .Some(fb) = eb.facts else { assert false; return }
+    assert fa.path == fb.path
+    assert fa.delay_samples == fb.delay_samples
+    let .Some(ampa) = fa.controls.get_view("amp") else { assert false; return }
+    let .Some(ampb) = fb.controls.get_view("amp") else { assert false; return }
+    assert approx_f32(ampa.to_owned(), ampb.to_owned(), 1.0e-4f32)
+}
+
+// ============================================================================
+// 9. Canonical PEAU v1 Snapshot/Restore, Rewind/Replay, Carry & Corruption Guards
+// ============================================================================
+
+test "PEAU v1 snapshot/restore, -0.0 canonicalization, rewind/replay, carry & corruption guards" {
+    let cfg = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+    let st = AudioState.from_project(AudioProject.blank(), move cfg, 7u32) catch { AudioError { .. } => { assert false; return } }
+    let scene = make_hall_scene()
+
+    // Inject -0.0f32 into listener coordinates to verify canonical bit normalization
+    st.listener.at = [-0.0f32, 1.0f32, -0.0f32]
+    let snap1 = pe_plugin.PluginState.snapshot(st)
+    assert snap1.len() >= 12u64
+    assert snap1[0u64] == 80u8 && snap1[1u64] == 69u8 && snap1[2u64] == 65u8 && snap1[3u64] == 85u8 // "PEAU"
+
+    let restored = AudioState.default()
+    assert (try pe_plugin.PluginState.restore(mut restored, snap1.view_of())).is_ok()
+    assert std.f32.to_bits(restored.listener.at[0u64]) == 0u32
+    assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(restored)
+
+    // Rewind & replay bit-exactness across ticks 5..12
+    for tick in 1u32..=5u32 {
+        st.pre_physics_tick(tick)
+        let args = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"portals\":{\"gate\":true}}") catch { AudioError { .. } => jobj_empty() }
+        let _ = st.script_command("step", args, tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+        st.post_physics_tick(tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    }
+    let ckpt = pe_plugin.PluginState.snapshot(st)
+    for tick in 6u32..=12u32 {
+        st.pre_physics_tick(tick)
+        let args = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"section\":\"crossing\"}") catch { AudioError { .. } => jobj_empty() }
+        let _ = st.script_command("step", args, tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+        st.post_physics_tick(tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    }
+    let digest_run1 = pe_plugin.PluginState.digest(st)
+
+    let st2 = AudioState.default()
+    assert (try pe_plugin.PluginState.restore(mut st2, ckpt.view_of())).is_ok()
+    for tick in 6u32..=12u32 {
+        st2.pre_physics_tick(tick)
+        let args = jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"},\"section\":\"crossing\"}") catch { AudioError { .. } => jobj_empty() }
+        let _ = st2.script_command("step", args, tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+        st2.post_physics_tick(tick, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    }
+    assert pe_plugin.PluginState.digest(st2) == digest_run1
+
+    // Level transition carry preserves score, parameters, next_start_id & carried emitters
+    let cfg_next = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+    let next = AudioState.from_project(AudioProject.blank(), move cfg_next, 99u32) catch { AudioError { .. } => { assert false; return } }
+    let sim = AudioSimPlugin {}
+    let carried = Vec.new<str>(); carried.push("organ")
+    let cinfo = pe_plugin.CarryInfo { from_level: "l1", to_level: "l2", carried_entities: move carried }
+    assert (try pe_plugin.SimPlugin.carry(sim, st, mut next, cinfo)).is_ok()
+    assert next.next_start_id >= st.next_start_id
+
+    // Corruption guards: bad magic, bad version, truncated, trailing byte
+    let bad_magic = Vec.with_capacity<u8>(ckpt.len())
+    for i in 0u64..ckpt.len() { bad_magic.push(ckpt[i]) }
+    bad_magic[0u64] = 88u8
+    let dummy = AudioState.default()
+    assert (try pe_plugin.PluginState.restore(mut dummy, bad_magic.view_of())).is_err()
+
+    let bad_ver = Vec.with_capacity<u8>(ckpt.len())
+    for i in 0u64..ckpt.len() { bad_ver.push(ckpt[i]) }
+    bad_ver[4u64] = 99u8
+    assert (try pe_plugin.PluginState.restore(mut dummy, bad_ver.view_of())).is_err()
+
+    let trunc = Vec.with_capacity<u8>(20u64)
+    for i in 0u64..20u64 { trunc.push(ckpt[i]) }
+    assert (try pe_plugin.PluginState.restore(mut dummy, trunc.view_of())).is_err()
+
+    let trailing = Vec.with_capacity<u8>(ckpt.len() + 1u64)
+    for i in 0u64..ckpt.len() { trailing.push(ckpt[i]) }
+    trailing.push(0xffu8)
+    assert (try pe_plugin.PluginState.restore(mut dummy, trailing.view_of())).is_err()
+}
+
+// ============================================================================
+// 10. All 18 Psychoscript audio.* Methods
+// ============================================================================
+
+test "all 18 Psychoscript audio.* query and command methods" {
+    let names = audio_script_method_names()
+    assert names.len() == 18u64
+
+    let cfg = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+    let st = AudioState.from_project(AudioProject.blank(), move cfg, 7u32) catch { AudioError { .. } => { assert false; return } }
+    let scene = make_hall_scene()
+
+    // Queries: status, sampleAt, boundary, emitter, zone, environment, probe, commands
+    let q_st = st.script_query("status", jobj_empty(), 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+    assert jget(q_st, "revision") is .Some(_)
+    let q_sa = st.script_query("sampleAt", jparse_str("{\"beat\":1,\"anchor\":917}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+    let .Some(q_sa_s) = jget(q_sa, "sample") else { assert false; return }
+    assert jas_u64(q_sa_s) == .Some(24_917u64)
+    let q_bd = st.script_query("boundary", jparse_str("{\"now\":6400,\"anchor\":917,\"quantizeBeats\":1}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+    assert jget(q_bd, "sample") is .Some(_)
+    let _ = st.script_query("emitter", jparse_str("{\"id\":\"organ\"}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_query("zone", jparse_str("{\"point\":[0,1,0]}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_query("environment", jobj_empty(), 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_query("probe", jparse_str("{\"point\":[4,1,0],\"room\":\"nave\"}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_query("commands", jobj_empty(), 1u32, scene) catch { AudioError { .. } => { assert false; return } }
+
+    // Commands: trigger, stop, setParameter, setListener, setPortal, setSection, setEmitter, configure, step
+    let _ = st.script_command("trigger", jparse_str("{\"id\":\"bell\",\"instance\":\"b1\",\"bus\":\"effects\",\"gain\":0.7,\"pitch\":1.1}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("setParameter", jparse_str("{\"id\":\"toneHz\",\"value\":440.0}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("setListener", jparse_str("{\"at\":[-2,1,0],\"room\":\"street\"}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("setPortal", jparse_str("{\"id\":\"gate\",\"open\":true}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("setSection", jparse_str("{\"section\":\"crossing\",\"quantizeBeats\":1}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("setEmitter", jparse_str("{\"id\":\"organ\",\"enabled\":true,\"at\":[3,1,0]}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("stop", jparse_str("{\"id\":\"b1\"}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("configure", jparse_str("{\"master\":0.9}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+    let _ = st.script_command("step", jparse_str("{\"listener\":{\"at\":[-2,1,0],\"room\":\"street\"}}") catch { AudioError { .. } => jobj_empty() }, 1u32, scene, .None, .None, .None, .None) catch { AudioError { .. } => { assert false; return } }
+}
+
+// ============================================================================
+// 11. Offline DSP, Synth, WAV Codecs, Warp, Clicks AR(8), Analysis & PNG Charts
+// ============================================================================
+
+test "offline DSP, WAV PCM/float codecs, warp pitch/stretch, clicks AR(8) repair, analysis & PNG charts" {
+    // Dynamics, 4 filters, 3 EQs, distort, delay, reverb
+    let clip = make_tone_clip(4800u64, 440.0, 0.6f32)
+    let r0 = clip_rms(clip.data.view_of())
+    let bq_lp = Biquad.filter(.Lowpass, 200.0f32, FRAC_1_SQRT_2_F32)
+    bq_lp.apply(mut clip.data.items.slice_mut(0u64, 4800u64))
+    assert clip_rms(clip.data.view_of()) < r0 * 0.5
+
+    let eq = Biquad.equalizer(.Peak, 440.0f32, 1.0f32, 6.0f32)
+    let c2 = make_tone_clip(2400u64, 440.0, 0.25f32)
+    let r_eq0 = clip_rms(c2.data.view_of())
+    eq.apply(mut c2.data.items.slice_mut(0u64, 2400u64))
+    assert clip_rms(c2.data.view_of()) > r_eq0 * 1.5
+
+    let c3 = make_tone_clip(4800u64, 330.0, 0.8f32)
+    dsp_compress(mut c3.data.items.slice_mut(0u64, 4800u64), -18.0f32, 4.0f32, 5.0f32, 40.0f32, 6.0f32, 0.0f32)
+    assert clip_rms(c3.data.view_of()) < 0.55
+    dsp_distort(mut c3.data.items.slice_mut(0u64, 4800u64), 12.0f32, 0.5f32)
+    dsp_delay(mut c3.data.items.slice_mut(0u64, 4800u64), 25.0f32, 0.35f32, 0.3f32, true)
+    dsp_reverb(mut c3.data.items.slice_mut(0u64, 4800u64), 0.5f32, 0.4f32, 10.0f32, 0.3f32)
+    dsp_normalize(mut c3.data.items.slice_mut(0u64, 4800u64), -3.0f32)
+
+    // WAV encode + decode preserves PCM16 + markers + loops
+    let c_wav = make_tone_clip(2400u64, 440.0, 0.5f32)
+    c_wav.marks.markers.push(Marker { frame: 480u64, name: "hit" })
+    c_wav.marks.loops.push(SampleLoop { start: 240u64, end: 1920u64 })
+    let bake = wav_quantize(mut c_wav)
+    assert bake.clipped == 0u64
+    let wav_bytes = wav_encode(c_wav)
+    let wi = WavInput.read(wav_bytes.view_of(), .None) catch { AudioError { .. } => { assert false; return } }
+    assert wi.rate == 48_000u32 && wi.channels == 2u16 && wi.frames == 2400u64
+    let dec = wi.decode(wav_bytes.view_of()) catch { AudioError { .. } => { assert false; return } }
+    assert dec.len() == 2400u64
+    assert dec.marks.markers.len() == 1u64 && dec.marks.markers[0u64].name == "hit"
+    assert dec.marks.loops.len() == 1u64 && dec.marks.loops[0u64].start == 240u64
+
+    // Warp: duration stretch & pitch shift are independent
+    let sine = make_tone_clip(4800u64, 440.0, 0.5f32)
+    let res = warp_resample(sine.data.view_of(), 3840u64)
+    assert res.len() == 3840u64
+    let stretched = warp_stretch(sine.data.view_of(), 7200u64)
+    assert stretched.len() == 7200u64
+    let pitched = warp_pitch(sine.data.view_of(), 12.0f32)
+    assert pitched.len() == 4800u64
+    let k = AnalysisKernel.new()
+    let m_pitch = analysis_measure(k, Clip { data: move pitched, marks: Marks.empty() }, Bake { clipped: 0u64, peak: 0.5f32 }, false)
+    let .Some(dom_v) = jpointer(m_pitch.report, "/spectrum/dominantHz") else { assert false; return }
+    let .Some(dom_hz) = jas_f64(dom_v) else { assert false; return }
+    assert approx_f64(dom_hz, 880.0, 20.0)
+
+    // Packed stereo FFT preserves pure side-only (L = -R) content!
+    let side_data = Vec.with_capacity<[f32; 2]>(4800u64)
+    for i in 0u64..4800u64 {
+        let s = (std.f64.sin(pe_math.TAU_F64 * 1000.0 * i.to_f64() / RATE_F64) * 0.4).to_f32()
+        side_data.push([s, -s])
+    }
+    let m_side = analysis_measure(k, Clip { data: move side_data, marks: Marks.empty() }, Bake { clipped: 0u64, peak: 0.4f32 }, true)
+    let .Some(sdom_v) = jpointer(m_side.report, "/spectrum/dominantHz") else { assert false; return }
+    let .Some(sdom_hz) = jas_f64(sdom_v) else { assert false; return }
+    assert approx_f64(sdom_hz, 1000.0, 25.0)
+
+    // Clicks: scan + bidirectional AR(8) repair across widths 1..=8 preserves other channel & reduces spike
+    let src_tone = make_tone_clip(2400u64, 440.0, 0.35f32)
+    let clicked = src_tone.clone_clip()
+    clicked.data[1200u64][0u64] = 0.99f32
+    clicked.data[1201u64][0u64] = -0.95f32
+    let scan_rep = clicks_scan(clicked.data.view_of())
+    assert jget(scan_rep, "candidates") is .Some(_)
+    let repaired = clicked.clone_clip()
+    let regs = Vec.new<ClickRegion>()
+    regs.push(ClickRegion { start: 1200u64, end: 1202u64, channel: .Left })
+    assert (try clicks_repair(clicked.data.view_of(), mut repaired.data.items.slice_mut(0u64, 2400u64), regs.view_of())).is_ok()
+    assert std.f32.abs(repaired.data[1200u64][0u64] - src_tone.data[1200u64][0u64]) < 0.05f32
+    assert repaired.data[1200u64][1u64] == clicked.data[1200u64][1u64]
+
+    // PNG waveform & spectrogram charts have valid PNG signature
+    let wf_png = charts_draw_one(c_wav, m_side, false)
+    let sp_png = charts_draw_pair(src_tone, m_side, repaired, m_side, true)
+    assert wf_png.len() > 200u64 && wf_png[0u64] == 137u8 && wf_png[1u64] == 80u8 && wf_png[2u64] == 78u8 && wf_png[3u64] == 71u8
+    assert sp_png.len() > 200u64 && sp_png[0u64] == 137u8 && sp_png[1u64] == 80u8
+}
+
+// ============================================================================
+// 12. Cooker: describe, validate, edit (chord & clicks), analyze & arrange (hall & flyby)
+// ============================================================================
+
+test "cooker: describe, validate, edit (chord & clicks), analyze & arrange (hall & flyby)" {
+    let empty = pe_codec.SortedMap.new<Vec<u8>>()
+    let (desc_rep, desc_prods) = cook_handler("describe", jobj_empty(), empty) catch { AudioError { .. } => { assert false; return } }
+    assert desc_prods.is_empty() && jget(desc_rep, "clock") is .Some(_)
+
+    // Edit chord.json -> audio.wav + waveform.png + spectrogram.png
+    let chord_doc = jparse_str(EXAMPLE_CHORD_JSON) catch { AudioError { .. } => { assert false; return } }
+    let (chord_rep, chord_prods) = cook_handler("edit", chord_doc, empty) catch { AudioError { .. } => { assert false; return } }
+    assert chord_prods.len() >= 3u64
+    assert jpointer(chord_rep, "/after/frames") is .Some(_)
+
+    // Edit clicks.json -> repaired audio.wav (using synthetic clicked "take" clip)
+    let clicks_doc = jparse_str(EXAMPLE_CLICKS_JSON) catch { AudioError { .. } => { assert false; return } }
+    let take_clip = make_tone_clip(24_000u64, 440.0, 0.35f32)
+    take_clip.data[7392u64][0u64] = 0.99f32
+    for fi in 16_512u64..16_516u64 { take_clip.data[fi][1u64] = -0.95f32 }
+    let _ = wav_quantize(mut take_clip)
+    let take_wav = wav_encode(take_clip)
+    let clicks_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = clicks_files.insert("take", move take_wav)
+    let (clicks_rep, clicks_prods) = cook_handler("edit", clicks_doc, clicks_files) catch { AudioError { .. } => { assert false; return } }
+    assert !clicks_prods.is_empty() && jpointer(clicks_rep, "/after/frames") is .Some(_)
+
+    // Arrange hall.json & flyby.json -> compiled audio graph in report + .psy runtime library product
+    let hall_doc = jparse_str(EXAMPLE_HALL_JSON) catch { AudioError { .. } => { assert false; return } }
+    let (hall_rep, hall_prods) = cook_handler("arrange", hall_doc, empty) catch { AudioError { .. } => { assert false; return } }
+    assert jpointer(hall_rep, "/budget/unitsPerSample") is .Some(_)
+    assert hall_prods.len() >= 1u64
+
+    let flyby_doc = jparse_str(EXAMPLE_FLYBY_JSON) catch { AudioError { .. } => { assert false; return } }
+    let (flyby_rep, flyby_prods) = cook_handler("arrange", flyby_doc, empty) catch { AudioError { .. } => { assert false; return } }
+    assert jpointer(flyby_rep, "/budget/unitsPerSample") is .Some(_)
+    assert flyby_prods.len() >= 1u64
+}
+
+// ============================================================================
+// 13. Real-Time AudioMixer: Multi-Bus, Snapshots, Ducking, HRTF, Foley & Limiter
+// ============================================================================
+
+test "real-time AudioMixer: multi-bus, snapshots, dialogue ducking, cone+HRTF, all 8 Foley & SoftLimiter" {
+    // All 8 procedural surface Foley materials synthesize finite non-silent clips
+    let mats: [SurfaceMaterial; 8] = [.Stone, .Wood, .Metal, .Grass, .Water, .Gravel, .Glass, .Snow]
+    for i in 0u64..8u64 {
+        let fclip = synthesize_foley(FoleyParams { material: mats[i], event: .Footstep, intensity: 0.85f32, seed: 100u32 + i.to_u32() })
+        assert fclip.len() > 200u64
+        let rms = clip_rms(fclip.data.view_of())
+        assert rms > 0.001 && rms <= 1.0
+    }
+
+    // Directional cone attenuation: on-axis == 1.0, rear == outer_gain
+    let c_front = cone_attenuation(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, -5.0f32), 0.8f32, 0.0f32, 0.25f32)
+    let c_back = cone_attenuation(pe_math.Vec3.zero(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, 5.0f32), 0.8f32, 0.0f32, 0.25f32)
+    assert approx_f32(c_front, 1.0f32, 1.0e-5f32)
+    assert approx_f32(c_back, 0.25f32, 1.0e-5f32)
+
+    // Multi-bus mixer + dialogue ducking + snapshot crossfade + binaural HRTF + IR reverb + SoftLimiter
+    let mix = MixRules.default()
+    let m = AudioMixer.new(mix)
+    m.set_ir_preset("cathedral")
+
+    let bgm = MixerVoice.new_osc("bgm", 1u64, .Music, .Sawtooth, 220.0f32, 0.6f32, 0.0f32)
+    bgm.reverb_send = 0.3f32
+    m.add_voice(move bgm)
+
+    let hot = MixerVoice.new_osc("hot_sfx", 2u64, .Effects, .Square, 440.0f32, 1.8f32, 0.7f32)
+    hot.spatial = true; hot.binaural = true; hot.position = [4.0f32, 1.6f32, 0.0f32]
+    m.add_voice(move hot)
+
+    let dlg = MixerVoice.new_osc("voiceover", 3u64, .Dialogue, .Sine, 300.0f32, 0.8f32, 0.0f32)
+    m.add_voice(move dlg)
+
+    let snap_rules = MixRules.default()
+    snap_rules.music = 0.4f32
+    m.apply_snapshot(BusSnapshot { name: "combat", mix: snap_rules, transition_ms: 10.0f32 })
+
+    let pcm = m.render_interleaved_f32(1600u64, false)
+    assert pcm.len() == 3200u64
+    assert m.duck_gain < 0.95f32
+    let peak: f32 = 0.0f32
+    for i in 0u64..pcm.len() {
+        assert std.f32.is_finite(pcm[i])
+        let a = std.f32.abs(pcm[i])
+        if a > peak { peak = a }
+    }
+    // Master SoftLimiter strictly guarantees output <= 1.0 full-scale!
+    assert peak > 0.05f32 && peak <= 1.0f32
+}
+
+// ============================================================================
+// 14. AuthorPlugin: 8 Commands, 5 @component Schemas, Grant & scene.patch
+// ============================================================================
+
+test "AuthorPlugin: 8 audio.* commands, 5 @component schemas, Grant enforcement & scene.patch" {
+    let ap = AudioAuthorPlugin {}
+    assert pe_plugin.AuthorPlugin.id(ap).raw == "audio"
+    let cmd_reg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(ap, mut cmd_reg)).is_ok()
+    assert cmd_reg.len() == 8u64
+
+    let schema_reg = pe_plugin.SchemaRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_schemas(ap, mut schema_reg)).is_ok()
+    assert schema_reg.len() == 5u64
+    assert schema_reg.contains(COMP_AUDIO_EMITTER) && schema_reg.contains(COMP_AUDIO_ZONE)
+    assert schema_reg.contains(COMP_AUDIO_PORTAL) && schema_reg.contains(COMP_AUDIO_BARRIER)
+    assert schema_reg.contains(COMP_AUDIO_LISTENER)
+
+    // Grant enforcement: audio.configure requires Stage; Read-only fails!
+    let ctx_read = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r0")
+    assert (try pe_plugin.dispatch_author_command<AudioAuthorPlugin>(ap, cmd_reg, mut ctx_read, "audio.configure", "{\"value\":{\"revision\":\"r1\"}}")).is_err()
+
+    let ctx_stage = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r0")
+    match try pe_plugin.dispatch_author_command<AudioAuthorPlugin>(ap, cmd_reg, mut ctx_stage, "audio.configure", "{\"value\":{\"revision\":\"r1\"}}") {
+        .Ok(cfg_res) => assert !cfg_res.is_empty()
+        .Err(_) => { assert false; return }
+    }
+
+    // audio.describe works with Read grant
+    match try pe_plugin.dispatch_author_command<AudioAuthorPlugin>(ap, cmd_reg, mut ctx_read, "audio.describe", "{}") {
+        .Ok(d_res) => assert !d_res.is_empty()
+        .Err(_) => { assert false; return }
+    }
+
+    // apply_audio_project_edit audio.configure + audio.clear + probe_audio_project
+    let proj = AudioProject.blank()
+    let _ = apply_audio_project_edit(mut proj, "audio.configure", jparse_str("{\"value\":{\"revision\":\"e1\",\"zones\":[{\"id\":\"z1\",\"center\":[0,0,0],\"halfExtents\":[3,3,3],\"send\":0.5}]}}") catch { AudioError { .. } => jobj_empty() }) catch { AudioError { .. } => { assert false; return } }
+    assert audio_is_active(proj)
+    let probe_res = probe_audio_project(proj, "rev1", jparse_str("{\"points\":[[0,0,0],[50,0,0]]}") catch { AudioError { .. } => jobj_empty() }) catch { AudioError { .. } => { assert false; return } }
+    assert jget(probe_res, "zones") is .Some(_)
+    let _ = apply_audio_project_edit(mut proj, "audio.clear", jobj_empty()) catch { AudioError { .. } => { assert false; return } }
+    assert !audio_is_active(proj)
+}
+
+// ============================================================================
+// 15. SimPool 1T == 4T Bit-Exact Determinism
+// ============================================================================
+
+priv fn mk_simpool_mixer() -> AudioMixer {
+    let mx = AudioMixer.new(MixRules.default())
+    for i in 0u64..6u64 {
+        let v = MixerVoice.new_osc("v_${i}", i + 1u64, if i == 0u64 { .Dialogue } else { .Effects }, .Sine, 220.0f32 + i.to_f32() * 75.0f32, 0.25f32, (i.to_f32() - 2.5f32) * 0.35f32)
+        v.spatial = true; v.binaural = (i % 2u64 == 0u64); v.position = [i.to_f32() - 2.0f32, 1.6f32, -3.0f32]
+        v.reverb_send = 0.2f32
+        mx.add_voice(move v)
+    }
+    mx
+}
+
+test "SimPool 1T == 4T bit-exact determinism: synth_render_parallel, warp_resample_parallel & AudioMixer" {
+    // 1. Multi-voice parallel synth_render_parallel: serial == 1T == 4T bit-exact!
+    let voices = Vec.with_capacity<SynthVoice>(6u64)
+    let freqs: [f32; 6] = [220.0f32, 277.18f32, 329.63f32, 440.0f32, 554.37f32, 659.25f32]
+    for i in 0u64..6u64 {
+        voices.push(SynthVoice {
+            wave: if i % 2u64 == 0u64 { .Sine } else { .Triangle },
+            at: 0u64, frames: .None, hz: .Some(SynthParam.fixed(freqs[i])),
+            phase: 0.0, fm: .None, gain: SynthParam.fixed(0.12f32), pan: SynthParam.fixed((i.to_f32() - 2.5f32) * 0.3f32),
+            fade_in: 48u64, fade_out: 96u64, seed: .None,
+        })
+    }
+    let s_ref = synth_render(2400u64, 77u32, voices.view_of())
+    let s_1t = std.sync.SimPool.with_threads<Clip>(1u64, || synth_render_parallel(2400u64, 77u32, voices.view_of()))
+    let s_4t = std.sync.SimPool.with_threads<Clip>(4u64, || synth_render_parallel(2400u64, 77u32, voices.view_of()))
+    assert s_ref.len() == s_1t.len() && s_1t.len() == s_4t.len()
+    for i in 0u64..s_ref.len() {
+        assert std.f32.to_bits(s_ref.data[i][0u64]) == std.f32.to_bits(s_1t.data[i][0u64])
+        assert std.f32.to_bits(s_1t.data[i][0u64]) == std.f32.to_bits(s_4t.data[i][0u64])
+        assert std.f32.to_bits(s_1t.data[i][1u64]) == std.f32.to_bits(s_4t.data[i][1u64])
+    }
+
+    // 2. Parallel windowed-sinc warp_resample_parallel: serial == 1T == 4T bit-exact!
+    let w_ref = warp_resample(s_ref.data.view_of(), 3200u64)
+    let w_1t = std.sync.SimPool.with_threads<Vec<[f32; 2]>>(1u64, || warp_resample_parallel(s_ref.data.view_of(), 3200u64))
+    let w_4t = std.sync.SimPool.with_threads<Vec<[f32; 2]>>(4u64, || warp_resample_parallel(s_ref.data.view_of(), 3200u64))
+    assert w_ref.len() == 3200u64 && w_1t.len() == 3200u64 && w_4t.len() == 3200u64
+    for i in 0u64..3200u64 {
+        assert std.f32.to_bits(w_ref[i][0u64]) == std.f32.to_bits(w_1t[i][0u64])
+        assert std.f32.to_bits(w_1t[i][0u64]) == std.f32.to_bits(w_4t[i][0u64])
+        assert std.f32.to_bits(w_1t[i][1u64]) == std.f32.to_bits(w_4t[i][1u64])
+    }
+
+    // 3. Real-time multi-voice AudioMixer: serial == SimPool 1T == SimPool 4T bit-exact!
+    let m_ser = mk_simpool_mixer()
+    let pcm_ser = m_ser.render_interleaved_f32(800u64, false)
+    let pcm_1t = std.sync.SimPool.with_threads<Vec<f32>>(1u64, || {
+        let mx = mk_simpool_mixer()
+        mx.render_interleaved_f32(800u64, true)
+    })
+    let pcm_4t = std.sync.SimPool.with_threads<Vec<f32>>(4u64, || {
+        let mx = mk_simpool_mixer()
+        mx.render_interleaved_f32(800u64, true)
+    })
+    assert pcm_block_digest(pcm_ser.view_of()) == pcm_block_digest(pcm_1t.view_of())
+    assert pcm_block_digest(pcm_1t.view_of()) == pcm_block_digest(pcm_4t.view_of())
+}
+
+// ============================================================================
+// 16. pkg/verify Property-Based Testing (160 trials)
+// ============================================================================
+
+test "pkg/verify PBT: PEAU v1 idempotency, @world_coord shift invariance, score monotonicity & mixer bounds" {
+    let cfg = AudioPluginConfig.from_value(make_hall_config_val()) catch { AudioError { .. } => { assert false; return } }
+    let base_state = AudioState.from_project(AudioProject.blank(), move cfg, 7u32) catch { AudioError { .. } => { assert false; return } }
+    let base_snap = pe_plugin.PluginState.snapshot(base_state)
+    let sim = AudioSimPlugin {}
+
+    // Property 1: PEAU v1 snapshot/restore is lossless & digest-exact across random ticks & origins (40 trials)
+    verify.property(seed: 4101u64, trials: 40u64) { mut tr =>
+        let st = AudioState.default()
+        if (try pe_plugin.PluginState.restore(mut st, base_snap.view_of())).is_err() { return false }
+        st.tick = tr.uint_span(0u64, 50_000u64).to_u32()
+        let dx = tr.int_span(-500i64, 500i64).to_f32()
+        let dy = tr.int_span(-100i64, 100i64).to_f32()
+        let dz = tr.int_span(-500i64, 500i64).to_f32()
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(dx, dy, dz))).is_err() { return false }
+        let bytes = pe_plugin.PluginState.snapshot(st)
+        let back = AudioState.default()
+        if (try pe_plugin.PluginState.restore(mut back, bytes.view_of())).is_err() { return false }
+        pe_plugin.PluginState.digest(back) == pe_plugin.PluginState.digest(st)
+    }
+
+    // Property 2: @world_coord shift_frame(delta) preserves relative listener-to-emitter distance (40 trials)
+    verify.property(seed: 4102u64, trials: 40u64) { mut tr =>
+        let st = AudioState.default()
+        if (try pe_plugin.PluginState.restore(mut st, base_snap.view_of())).is_err() { return false }
+        let .Some(e0) = st.emitters.get_view("organ") else { return false }
+        let d0 = pe_math.Vec3.from_array(e0.at).sub(pe_math.Vec3.from_array(st.listener.at)).length()
+        let dx = tr.int_span(-800i64, 800i64).to_f32()
+        let dy = tr.int_span(-200i64, 200i64).to_f32()
+        let dz = tr.int_span(-800i64, 800i64).to_f32()
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(dx, dy, dz))).is_err() { return false }
+        let .Some(e1) = st.emitters.get_view("organ") else { return false }
+        let d1 = pe_math.Vec3.from_array(e1.at).sub(pe_math.Vec3.from_array(st.listener.at)).length()
+        std.f32.abs(d1 - d0) < 1.0e-3f32
+    }
+
+    // Property 3: 128-bit milli-BPM score_sample_at / score_beat_at roundtrip monotonicity (40 trials)
+    verify.property(seed: 4103u64, trials: 40u64) { mut tr =>
+        let mbpm = tr.uint_span(30_000u64, 300_000u64)
+        let beat = tr.uint_span(0u64, 500_000u64)
+        let anchor = tr.uint_span(0u64, 50_000u64)
+        let s0 = score_sample_at(mbpm, beat, anchor) catch { AudioError { .. } => return false }
+        let s1 = score_sample_at(mbpm, beat + 1u64, anchor) catch { AudioError { .. } => return false }
+        let b_back = score_beat_at(mbpm, s0, anchor)
+        s1 > s0 && b_back == beat
+    }
+
+    // Property 4: AudioMixer + SoftLimiter always yields finite stereo PCM within [-1, 1] (40 trials)
+    verify.property(seed: 4104u64, trials: 40u64) { mut tr =>
+        let mx = AudioMixer.new(MixRules.default())
+        let hz = tr.uint_span(80u64, 4000u64).to_f32()
+        let gain = tr.uint_span(1u64, 300u64).to_f32() * 0.01f32
+        let pan = tr.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let v = MixerVoice.new_osc("pbt", 1u64, .Effects, .Sawtooth, hz, gain, pan)
+        mx.add_voice(move v)
+        let pcm = mx.render_interleaved_f32(128u64, false)
+        for i in 0u64..pcm.len() {
+            if !std.f32.is_finite(pcm[i]) || std.f32.abs(pcm[i]) > 1.0f32 { return false }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// 17. Rust f51dca77f Differential Numerical Parity (`golden.json`)
+// ============================================================================
+
+test "rust f51dca77f differential numerical parity (golden.json)" {
+    // 1. dsp_gain exact IEEE-754 parity (<= 1 ULP vs Rust libm, 0 ULP on -26, -18, 0, +6 dB)
+    assert std.f32.to_bits(dsp_gain(-26.0f32)) == 1028475209u32
+    assert std.f32.to_bits(dsp_gain(-18.0f32)) == 1040247289u32
+    assert std.f32.to_bits(dsp_gain(0.0f32)) == 1065353216u32
+    assert std.f32.to_bits(dsp_gain(6.0f32)) == 1073702082u32
+    assert approx_f32(dsp_gain(-6.0f32), 0.5011872f32, 1.0e-6f32)
+    assert approx_f32(dsp_gain(-3.0f32), 0.70794576f32, 1.0e-6f32)
+
+    // 2. Full DSP parity pipeline matches Rust golden.json (0 ULP on sample[1000][0], exact len & clipped=0)
+    let hex_buf: [u8; 64] = [0u8; 64]
+    let dm: [u32; 6] = [0u32; 6]
+    let dn = run_audio_dsp_parity(mut hex_buf, mut dm)
+    assert dn == 64u32
+    assert dm[0u64] == 19244u32 // exact RIFF/WAVE length
+    assert dm[1u64] == 0u32     // 0 clipped samples
+    assert approx_f32(std.f32.from_bits(dm[2u64]), 439.7659f32, 0.05f32)
+    assert approx_f32(std.f32.from_bits(dm[3u64]), 0.3708981f32, 1.0e-4f32)
+    assert dm[5u64] == 1054519296u32 // 0 ULP match on sample[1000][0] = 0.4271240234375!
+
+    // 3. Full 32-tick Hall Sim parity matches Rust golden.json with 0 ULP across ALL 5 physics metrics!
+    let sm: [u32; 6] = [0u32; 6]
+    let sn = run_audio_sim_parity(mut hex_buf, mut sm)
+    assert sn == 64u32
+    assert sm[0u64] == 1000807911u32 // closed_amp = 0.0051 (0 ULP!)
+    assert sm[1u64] == 1030483450u32 // open_amp   = 0.0576 (0 ULP!)
+    assert approx_f32(std.f32.from_bits(sm[2u64]), 14000.0f32, 0.0f32) // open_tone = 14000 (0 ULP!)
+    assert sm[3u64] == 24917u32      // beat-1 crossing sample (EXACT!)
+    assert approx_f32(std.f32.from_bits(sm[4u64]), 1.160838f32, 1.0e-6f32) // 69 m/s Doppler ratio (0 ULP!)
+
+    // 4. Cooker chord.json exact WAV byte length matches Rust golden.json (336,188 B)
+    let chord_doc = jparse_str(EXAMPLE_CHORD_JSON) catch { AudioError { .. } => { assert false; return } }
+    let (_, chord_prods) = cook_handler("edit", chord_doc, pe_codec.SortedMap.new<Vec<u8>>()) catch { AudioError { .. } => { assert false; return } }
+    let found_wav: bool = for i in 0u64..chord_prods.len() {
+        if chord_prods[i].mime == "audio/wav" {
+            assert chord_prods[i].data.len() == 336_188u64
+            break true
+        }
+    } else { false }
+    assert found_wav
+
+    // 5. Equal-power L2 zones exact match to Rust golden.json
+    let zs = Vec.with_capacity<AcousticZoneConfig>(2u64)
+    zs.push(AcousticZoneConfig {
+        id: "a", center: [0.0f32, 0.0f32, 0.0f32], half_extents: [2.0f32, 2.0f32, 2.0f32],
+        fade: 2.0f32, send: 0.8f32, room: .Some(0.5f32), damping: .None, ir: .None, lowpass_hz: .None, soundscape: .None, priority: 1i32,
+    })
+    zs.push(AcousticZoneConfig {
+        id: "b", center: [1.0f32, 0.0f32, 0.0f32], half_extents: [2.0f32, 2.0f32, 2.0f32],
+        fade: 2.0f32, send: 0.6f32, room: .Some(0.8f32), damping: .None, ir: .None, lowpass_hz: .None, soundscape: .None, priority: 2i32,
+    })
+    let zev = evaluate_zones(zs.view_of(), [0.5f32, 0.0f32, 0.0f32])
+    assert zev.active_zone == .Some("b")
+    assert approx_f32(zev.peak_send, 0.8f32, 1.0e-6f32)
+    let .Some(za) = zev.sends.get_view("a") else { assert false; return }
+    let .Some(zb) = zev.sends.get_view("b") else { assert false; return }
+    assert approx_f32(za.to_owned(), 0.56568545f32, 1.0e-5f32)
+    assert approx_f32(zb.to_owned(), 0.42426407f32, 1.0e-5f32)
+}

@@ -1,0 +1,1526 @@
+/// VIR1 custom particle module compiler and WGSL shader lowerer.
+/// 1:1 port of `plugins/vfx/src/modules/{syntax.rs, inputs.rs, compiler.rs, wgsl.rs}` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+pub const VIR_WGSL_TYPES: str = "struct VfxParticle {\n    position:vec3f, previous:vec3f, velocity:vec3f,\n    age:f32, life:f32, size:f32, rotation:f32, tint:vec4f, attrs:vec4f,\n}\n"
+
+priv struct VirFieldSpec {
+    pub ty: u32
+    pub index: u32
+    pub writable: bool
+    pub bounds: Vec<u32>
+}
+
+priv fn VirFieldSpec.duplicate(f: VirFieldSpec) -> VirFieldSpec {
+    let b = Vec.with_capacity<u32>(f.bounds.len())
+    for i in 0u64..f.bounds.len() { b.push(f.bounds[i]) }
+    VirFieldSpec { ty: f.ty, index: f.index, writable: f.writable, bounds: move b }
+}
+
+priv struct VirInputSpec {
+    pub op: u32
+    pub ty: u32
+    pub arg: u32
+    pub data: Vec<u32>
+}
+
+priv fn VirInputSpec.duplicate(inp: VirInputSpec) -> VirInputSpec {
+    let d = Vec.with_capacity<u32>(inp.data.len())
+    for i in 0u64..inp.data.len() { d.push(inp.data[i]) }
+    VirInputSpec { op: inp.op, ty: inp.ty, arg: inp.arg, data: move d }
+}
+
+@derive(Copy, Eq, Show)
+priv struct VirReg {
+    pub id: u8
+    pub ty: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct VirLoc {
+    pub line: u64
+    pub col: u64
+    pub byte: u64
+}
+
+priv fn VirLoc.err(l: VirLoc, msg: str) -> VfxError {
+    vfx_err("source:${l.line}:${l.col}: ${msg}")
+}
+
+priv fn vir_type_name(ty: u32) -> str {
+    if ty == 1u32 { return "number" }
+    if ty == 2u32 { return "vec2" }
+    if ty == 3u32 { return "vec3" }
+    if ty == 4u32 { return "vec4" }
+    if ty == VIR_BOOL { return "boolean" }
+    "invalid"
+}
+
+priv fn vir_resource_name(op: u32) -> str {
+    if op == VIR_OP_CURVE { return "curve" }
+    if op == VIR_OP_GRADIENT { return "gradient" }
+    if op == VIR_OP_TEXTURE { return "texture" }
+    if op == VIR_OP_FIELD { return "field" }
+    "value"
+}
+
+priv fn vir_is_identifier(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 || b.len() > 48u64 { return false }
+    if !(is_ascii_alpha(b[0u64]) || b[0u64] == 95u8) { return false }
+    for i in 1u64..b.len() {
+        let c = b[i]
+        if !(is_ascii_alnum(c) || c == 95u8) { return false }
+    }
+    !word_in_list(
+        name,
+        "constructor prototype __proto__ this export function const return class eval null true false async await arguments new let var import super break if else for while",
+    )
+}
+
+priv fn vir_literal_type(ty: str) -> u32 fails { VfxError } {
+    if ty == "number" || ty == "float" || ty == "f32" || ty == "scalar" { return 1u32 }
+    if ty == "vec2" { return 2u32 }
+    if ty == "vector" || ty == "vec3" { return 3u32 }
+    if ty == "vec4" || ty == "color" { return 4u32 }
+    if ty == "bool" || ty == "boolean" { return VIR_BOOL }
+    fail vfx_err("unknown type '${ty}'")
+}
+
+priv fn vir_number(v: std.json.Value) -> f32 fails { VfxError } {
+    let .Some(d) = v.as_f64() else { fail vfx_err("expected number") }
+    let x = d.to_f32()
+    if !std.f32.is_finite(x) || std.f32.abs(x) > 1.0e12f32 {
+        fail vfx_err("expected finite number with magnitude <= 1e12")
+    }
+    x
+}
+
+priv fn vir_vector(v: std.json.Value, ty: u32) -> Vec<f32> fails { VfxError } {
+    if ty == VIR_BOOL {
+        let .Some(b) = v.as_bool() else { fail vfx_err("expected boolean") }
+        let out = Vec.with_capacity<f32>(1u64)
+        out.push(if b { 1.0f32 } else { 0.0f32 })
+        return out
+    }
+    if ty == 1u32 {
+        let out = Vec.with_capacity<f32>(1u64)
+        out.push(vir_number(v)?)
+        return out
+    }
+    if ty == 4u32 && v.as_str() is .Some(s) {
+        let c = parse_hex_color(s)?
+        let out = Vec.with_capacity<f32>(4u64)
+        for i in 0u64..4u64 { out.push(c[i]) }
+        return out
+    }
+    let n = vir_lanes(ty)
+    match v {
+        .List { items } => {
+            if items.len() != n {
+                fail vfx_err("expected ${vir_type_name(ty)} with ${n} components")
+            }
+            let out = Vec.with_capacity<f32>(n)
+            for i in 0u64..n { out.push(vir_number(items[i])?) }
+            out
+        }
+        _ => fail vfx_err("expected ${vir_type_name(ty)} with ${n} components")
+    }
+}
+
+priv fn vir_bound(v: Option<std.json.Value>, ty: u32, default_val: f32) -> Vec<f32> fails { VfxError } {
+    let n = vir_lanes(ty)
+    match v {
+        .None => Vec.filled<f32>(n, default_val)
+        .Some(x) => {
+            if x.is_number() && ty != VIR_BOOL {
+                Vec.filled<f32>(n, vir_number(x)?)
+            } else {
+                vir_vector(x, ty)?
+            }
+        }
+    }
+}
+
+priv fn vir_parse_input(v: std.json.Value) -> VirInputSpec fails { VfxError } {
+    if !v.is_object() {
+        let ty: u32 = if v.is_bool() {
+            VIR_BOOL
+        } else if v.is_number() {
+            1u32
+        } else if v.is_str() {
+            4u32
+        } else {
+            match v {
+                .List { items } => {
+                    if items.len() >= 2u64 && items.len() <= 4u64 { items.len().to_u32() }
+                    else { fail vfx_err("expected number, boolean, color, vector or typed input") }
+                }
+                _ => fail vfx_err("expected number, boolean, color, vector or typed input")
+            }
+        }
+        let vals = vir_vector(v, ty)?
+        let data = Vec.with_capacity<u32>(vals.len())
+        for i in 0u64..vals.len() { data.push(std.f32.to_bits(vals[i])) }
+        return VirInputSpec { op: VIR_OP_LITERAL, ty, arg: 0u32, data: move data }
+    }
+    let name = check_string(v, "type")?
+    if name == "gradient" || name == "curve" {
+        check_fields(v, "type keys mode interpolation wrap extrapolation")?
+        let ty: u32 = if name == "gradient" { 4u32 } else { 1u32 }
+        let keys = check_arr(v, "keys", 2u64, 16u64)?
+        let data = Vec.new<u32>()
+        let prior: f32 = -3.4028234e38f32
+        let has_prior = false
+        for i in 0u64..keys.len() {
+            match keys[i] {
+                .List { items } => {
+                    if items.len() != 2u64 { fail vfx_err("keys[${i}] expects [time,value]") }
+                    let t = vir_number(items[0u64])?
+                    if has_prior && t <= prior {
+                        fail vfx_err("keys[${i}] requires strictly increasing times after f32 conversion")
+                    }
+                    prior = t
+                    has_prior = true
+                    data.push(std.f32.to_bits(t))
+                    let vec_vals = vir_vector(items[1u64], ty)?
+                    for k in 0u64..vec_vals.len() { data.push(std.f32.to_bits(vec_vals[k])) }
+                }
+                _ => fail vfx_err("keys[${i}] expects [time,value]")
+            }
+        }
+        let interp_raw: Option<std.json.Value> = match jget(v, "interpolation") {
+            .Some(x) => Option<std.json.Value>.Some(move x)
+            .None => jget(v, "mode")
+        }
+        let step_bit: u32 = match interp_raw {
+            .None => 0u32
+            .Some(x) => {
+                if x.as_str() is .Some(s) {
+                    if s == "linear" { 0u32 } else if s == "step" { 1u32 }
+                    else { fail vfx_err("interpolation expects linear or step") }
+                } else { fail vfx_err("interpolation expects linear or step") }
+            }
+        }
+        let wrap_raw: Option<std.json.Value> = match jget(v, "extrapolation") {
+            .Some(x) => Option<std.json.Value>.Some(move x)
+            .None => jget(v, "wrap")
+        }
+        let wrap_bit: u32 = match wrap_raw {
+            .None => 0u32
+            .Some(x) => {
+                if x.as_str() is .Some(s) {
+                    if s == "clamp" { 0u32 } else if s == "repeat" { 2u32 } else if s == "mirror" { 4u32 }
+                    else { fail vfx_err("extrapolation expects clamp, repeat or mirror") }
+                } else { fail vfx_err("extrapolation expects clamp, repeat or mirror") }
+            }
+        }
+        return VirInputSpec {
+            op: if ty == 4u32 { VIR_OP_GRADIENT } else { VIR_OP_CURVE }
+            ty
+            arg: step_bit + wrap_bit
+            data: move data
+        }
+    }
+    if name == "texture" || name == "field" {
+        check_fields(v, "type size values filter")?
+        let rank: u64 = if name == "texture" { 2u64 } else { 3u64 }
+        let ty: u32 = if rank == 2u64 { 4u32 } else { 3u32 }
+        let sizes = check_arr(v, "size", rank, rank)?
+        let dims = [1u64, 1u64, 1u64]
+        for i in 0u64..rank {
+            let .Some(d) = sizes[i].as_f64() else { fail vfx_err("size[${i}] expects 1–64") }
+            let u = d.to_u64()
+            if u < 1u64 || u > 64u64 || u.to_f64() != d { fail vfx_err("size[${i}] expects 1–64") }
+            dims[i] = u
+        }
+        let total = dims[0u64] * dims[1u64] * dims[2u64]
+        if total > 128u64 { fail vfx_err("baked texture or field exceeds 128 cells") }
+        let values = check_arr(v, "values", total, total)?
+        let data = Vec.with_capacity<u32>(3u64 + total * vir_lanes(ty))
+        for i in 0u64..3u64 { data.push(std.f32.to_bits(dims[i].to_f32())) }
+        for i in 0u64..total {
+            let cell = vir_vector(values[i], ty)?
+            for k in 0u64..cell.len() { data.push(std.f32.to_bits(cell[k])) }
+        }
+        let fmode = check_selector(v, "filter", "linear nearest", "linear")?
+        return VirInputSpec {
+            op: if rank == 2u64 { VIR_OP_TEXTURE } else { VIR_OP_FIELD }
+            ty
+            arg: fmode
+            data: move data
+        }
+    }
+    check_fields(v, "type default value slot")?
+    let ty = vir_literal_type(name)?
+    let raw = match jget(v, "value") {
+        .Some(x) => x
+        .None => match jget(v, "default") {
+            .Some(x) => x
+            .None => fail vfx_err("expected value or default")
+        }
+    }
+    let vals = vir_vector(raw, ty)?
+    let data = Vec.with_capacity<u32>(vals.len())
+    for i in 0u64..vals.len() { data.push(std.f32.to_bits(vals[i])) }
+    if jhas(v, "slot") {
+        let slot = check_uint(v, "slot", 0u32, 0u32, 15u32)?
+        return VirInputSpec { op: VIR_OP_PARAM, ty, arg: slot, data: move data }
+    }
+    VirInputSpec { op: VIR_OP_LITERAL, ty, arg: 0u32, data: move data }
+}
+
+priv struct VirBuilder {
+    pub program: VirProgram
+    pub initial: [f32; 4]
+    pub fields: pe_codec.SortedMap<VirFieldSpec>
+    pub inputs: pe_codec.SortedMap<VirInputSpec>
+    pub required: pe_codec.SortedMap<bool>
+    pub writes: pe_codec.SortedMap<str>
+    pub reads: pe_codec.SortedMap<bool>
+    pub used: pe_codec.SortedMap<bool>
+    pub locations: Vec<std.json.Value>
+    pub common: pe_codec.SortedMap<VirReg>
+    pub cost: u64
+}
+
+priv fn make_common_key(header: u32, packed: u32, data: [u32]) -> str {
+    let s = "${header}:${packed}"
+    for i in 0u64..data.len() {
+        s = "${s}:${data[i]}"
+    }
+    s
+}
+
+priv fn VirBuilder.emit(
+    mut b: VirBuilder,
+    l: VirLoc,
+    op: u32,
+    ty: u32,
+    arg: u32,
+    regs: [VirReg],
+    data: [u32],
+) -> VirReg fails { VfxError } {
+    let refs = [0u8; 4]
+    for i in 0u64..regs.len() {
+        if i < 4u64 { refs[i] = regs[i].id }
+    }
+    let header: u32 = op | (ty << 8u32) | (arg << 16u32)
+    let packed: u32 = refs[0u64].to_u32()
+        | (refs[1u64].to_u32() << 8u32)
+        | (refs[2u64].to_u32() << 16u32)
+        | (refs[3u64].to_u32() << 24u32)
+    let ckey = make_common_key(header, packed, data)
+    if op != VIR_OP_PUT {
+        if b.common.get_cloned(ckey) is .Some(r) {
+            return r
+        }
+    }
+    let index = b.program.words[1u64].to_u64()
+    let pc = b.program.words[2u64].to_u64()
+    if index >= VIR_MAX_OPS { fail l.err("module exceeds 96 output registers") }
+    let next = pc + 3u64 + data.len()
+    if next > b.program.words.len() { fail l.err("module exceeds 4096 bytes including literal tables") }
+    b.program.words[pc] = header
+    b.program.words[pc + 1u64] = packed
+    b.program.words[pc + 2u64] = data.len().to_u32()
+    for i in 0u64..data.len() { b.program.words[pc + 3u64 + i] = data[i] }
+    b.program.words[1u64] = (index + 1u64).to_u32()
+    b.program.words[2u64] = next.to_u32()
+    let add_cost: u64 = if op == VIR_OP_TEXTURE { 24u64 }
+        else if op == VIR_OP_FIELD { 48u64 }
+        else if op == VIR_OP_CURVE || op == VIR_OP_GRADIENT { data.len() }
+        else if op == VIR_OP_NORMALIZE || op == VIR_OP_LENGTH || op == VIR_OP_SIN || op == VIR_OP_COS || op == VIR_OP_SQRT { 8u64 * vir_lanes(ty) }
+        else { vir_lanes(ty) }
+    b.cost += add_cost
+    let loc_obj = JObj.new()
+    loc_obj.put("line", ju64(l.line))
+    loc_obj.put("column", ju64(l.col))
+    loc_obj.put("byte", ju64(l.byte))
+    loc_obj.put("instruction", ju64(index))
+    loc_obj.put("offset", ju64(pc * 4u64))
+    loc_obj.put("type", jstr(vir_type_name(ty)))
+    loc_obj.put("op", ju32(op))
+    b.locations.push(loc_obj.build())
+    let reg = VirReg { id: index.to_u8(), ty }
+    let _ = b.common.insert(move ckey, reg)
+    reg
+}
+
+priv fn VirBuilder.read_field(mut b: VirBuilder, l: VirLoc, name: str) -> VirReg fails { VfxError } {
+    let .Some(fv) = b.fields.get_view(name) else {
+        fail l.err("p.${name}: undeclared or uninitialized attribute")
+    }
+    let ty = fv.ty
+    let idx = fv.index
+    let _ = b.reads.insert(name.clone(), true)
+    let no_regs: [VirReg; 0] = []
+    let no_data: [u32; 0] = []
+    b.emit(l, VIR_OP_GET, ty, idx, no_regs, no_data)?
+}
+
+priv fn VirBuilder.read_input(mut b: VirBuilder, l: VirLoc, name: str, sample_op: u32, sample_reg: VirReg) -> VirReg fails { VfxError } {
+    let .Some(iv) = b.inputs.get_view(name) else {
+        fail l.err("inputs.${name}: no declaration")
+    }
+    let spec = iv.duplicate()
+    let _ = b.used.insert(name.clone(), true)
+    if sample_op != 0u32 {
+        if spec.op != sample_op {
+            fail l.err("inputs.${name}: expected ${vir_resource_name(sample_op)} resource")
+        }
+        let expected: u32 = if sample_op == VIR_OP_TEXTURE { 2u32 } else if sample_op == VIR_OP_FIELD { 3u32 } else { 1u32 }
+        if sample_reg.ty != expected {
+            fail l.err("${vir_resource_name(sample_op)} sample expects ${vir_type_name(expected)}, received ${vir_type_name(sample_reg.ty)}")
+        }
+        let regs: [VirReg; 1] = [sample_reg]
+        return b.emit(l, spec.op, spec.ty, spec.arg, regs, spec.data.view_of())?
+    }
+    if spec.op != VIR_OP_LITERAL && spec.op != VIR_OP_PARAM {
+        fail l.err("inputs.${name}: sample the declared ${vir_resource_name(spec.op)} before arithmetic")
+    }
+    let no_regs: [VirReg; 0] = []
+    b.emit(l, spec.op, spec.ty, spec.arg, no_regs, spec.data.view_of())?
+}
+
+priv fn VirBuilder.write_field(mut b: VirBuilder, l: VirLoc, name: str, value: VirReg) fails { VfxError } {
+    let .Some(fv) = b.fields.get_view(name) else {
+        fail l.err("return.${name}: undeclared write")
+    }
+    let out = fv.duplicate()
+    if !b.required.contains(name) || !out.writable {
+        fail l.err("return.${name}: undeclared or read-only write")
+    }
+    if out.ty != value.ty {
+        fail l.err("return.${name}: expected ${vir_type_name(out.ty)}, received ${vir_type_name(value.ty)}")
+    }
+    if b.writes.contains(name) {
+        fail l.err("duplicate write to ${name}")
+    }
+    let _ = b.writes.insert(name.clone(), vir_type_name(value.ty))
+    let regs: [VirReg; 1] = [value]
+    let _ = b.emit(l, VIR_OP_PUT, value.ty, out.index, regs, out.bounds.view_of())?
+    b.program.words[3u64] += 1u32
+}
+
+priv fn VirBuilder.literal(mut b: VirBuilder, l: VirLoc, v: f32, ty: u32) -> VirReg fails { VfxError } {
+    if !std.f32.is_finite(v) || std.f32.abs(v) > 1.0e12f32 {
+        fail l.err("expected finite literal with magnitude <= 1e12")
+    }
+    let no_regs: [VirReg; 0] = []
+    let data: [u32; 1] = [std.f32.to_bits(v)]
+    b.emit(l, VIR_OP_LITERAL, ty, 0u32, no_regs, data)?
+}
+
+priv fn VirBuilder.swizzle(mut b: VirBuilder, l: VirLoc, a: VirReg, letters: str) -> VirReg fails { VfxError } {
+    let lb: [u8] = letters
+    if a.ty < 2u32 || a.ty > 4u32 || lb.len() < 1u64 || lb.len() > 4u64 {
+        fail l.err("invalid ${vir_type_name(a.ty)} swizzle .${letters}")
+    }
+    let all_xyzw = true
+    for i in 0u64..lb.len() {
+        let c = lb[i]
+        if c != 120u8 && c != 121u8 && c != 122u8 && c != 119u8 { all_xyzw = false }
+    }
+    let names: [u8; 4] = if all_xyzw { [120u8, 121u8, 122u8, 119u8] } else { [114u8, 103u8, 98u8, 97u8] }
+    let mask: u32 = 0u32
+    for i in 0u64..lb.len() {
+        let found: i32 = -1i32
+        for j in 0u64..a.ty.to_u64() {
+            if names[j] == lb[i] { found = j.to_i32(); break }
+        }
+        if found < 0i32 { fail l.err("invalid ${vir_type_name(a.ty)} swizzle .${letters}") }
+        mask = mask | (found.to_u32() << (i.to_u32() * 2u32))
+    }
+    let regs: [VirReg; 1] = [a]
+    let no_data: [u32; 0] = []
+    b.emit(l, VIR_OP_SWIZZLE, lb.len().to_u32(), mask, regs, no_data)?
+}
+
+priv fn VirBuilder.apply_op(mut b: VirBuilder, l: VirLoc, op: u32, move args_in: Vec<VirReg>) -> VirReg fails { VfxError } {
+    let args = move args_in
+    let expected: u64 = if op == VIR_OP_NEG || op == VIR_OP_ABS || op == VIR_OP_SATURATE || op == VIR_OP_SQRT
+        || op == VIR_OP_FLOOR || op == VIR_OP_FRACT || op == VIR_OP_CEIL || op == VIR_OP_SIGN
+        || op == VIR_OP_SIN || op == VIR_OP_COS || op == VIR_OP_LENGTH || op == VIR_OP_NORMALIZE || op == VIR_OP_NOT
+    { 1u64 } else if op == VIR_OP_MIX || op == VIR_OP_CLAMP || op == VIR_OP_SELECT || op == VIR_OP_SMOOTH { 3u64 } else { 2u64 }
+    if args.len() != expected {
+        fail l.err("expected ${expected} arguments, received ${args.len()}")
+    }
+    let a = args[0u64].ty
+    let bty: u32 = if args.len() > 1u64 { args[1u64].ty } else { 0u32 }
+    let arg: u32 = 0u32
+    let ty: u32 = 0u32
+    if op == VIR_OP_DOT {
+        if a >= 2u32 && a <= 4u32 && a == bty { arg = a; ty = 1u32 }
+    } else if op == VIR_OP_LENGTH {
+        if a >= 2u32 && a <= 4u32 { arg = a; ty = 1u32 }
+    } else if op == VIR_OP_NORMALIZE {
+        if a >= 2u32 && a <= 4u32 { ty = a }
+    } else if op == VIR_OP_CROSS {
+        if a == 3u32 && bty == 3u32 { ty = 3u32 }
+    } else if op == VIR_OP_NOT {
+        if a == VIR_BOOL { ty = VIR_BOOL }
+    } else if op == VIR_OP_AND || op == VIR_OP_OR {
+        if a == VIR_BOOL && bty == VIR_BOOL { ty = VIR_BOOL }
+    } else if op == VIR_OP_LESS || op == VIR_OP_GREATER || op == VIR_OP_LE || op == VIR_OP_GE {
+        if a == 1u32 && bty == 1u32 { ty = VIR_BOOL }
+    } else if op == VIR_OP_EQ || op == VIR_OP_NE {
+        if a == bty && (a == 1u32 || a == VIR_BOOL) { ty = VIR_BOOL }
+    } else if op == VIR_OP_SELECT {
+        if a == VIR_BOOL && bty == args[2u64].ty { ty = bty }
+    } else {
+        let width: u32 = 0u32
+        for i in 0u64..args.len() { if args[i].ty > width { width = args[i].ty } }
+        let all_ok = width <= 4u32
+        for i in 0u64..args.len() {
+            if args[i].ty != 1u32 && args[i].ty != width { all_ok = false }
+        }
+        if all_ok {
+            ty = width
+            let no_data: [u32; 0] = []
+            for i in 0u64..args.len() {
+                if args[i].ty != width {
+                    let r1: [VirReg; 1] = [args[i]]
+                    args[i] = b.emit(l, VIR_OP_BROADCAST, width, 0u32, r1, no_data)?
+                }
+            }
+        }
+    }
+    if ty == 0u32 { fail l.err("incompatible operand types") }
+    let no_data: [u32; 0] = []
+    b.emit(l, op, ty, arg, args.view_of(), no_data)?
+}
+
+priv fn VirBuilder.pack(mut b: VirBuilder, l: VirLoc, n: u32, args: Vec<VirReg>) -> VirReg fails { VfxError } {
+    let no_data: [u32; 0] = []
+    if args.len() == 1u64 && args[0u64].ty == 1u32 {
+        let r1: [VirReg; 1] = [args[0u64]]
+        return b.emit(l, VIR_OP_BROADCAST, n, 0u32, r1, no_data)?
+    }
+    let flat = Vec.new<VirReg>()
+    let swiz = ["x", "y", "z", "w"]
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg.ty == VIR_BOOL { fail l.err("vector constructors expect numeric arguments") }
+        if arg.ty == 1u32 {
+            flat.push(arg)
+        } else {
+            for k in 0u64..arg.ty.to_u64() {
+                flat.push(b.swizzle(l, arg, swiz[k])?)
+            }
+        }
+    }
+    if flat.len() != n.to_u64() {
+        fail l.err("vec${n} needs ${n} lanes, received ${flat.len()}")
+    }
+    b.emit(l, VIR_OP_PACK, n, 0u32, flat.view_of(), no_data)?
+}
+
+// ============================================================================
+// Lexer & Recursive-Descent Parser (`modules/syntax.rs`)
+// ============================================================================
+
+priv struct VirToken {
+    pub text: str
+    pub loc: VirLoc
+}
+
+priv fn vir_lex(source: str) -> Vec<VirToken> fails { VfxError } {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let out = Vec.new<VirToken>()
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    let start: u64 = 0u64
+    while i < n {
+        let pos = i
+        let loc = VirLoc { line, col: i - start + 1u64, byte: i }
+        let c = bytes[i]
+        i += 1u64
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+            if c == 10u8 { line += 1u64; start = i }
+            continue
+        }
+        if c == 47u8 && i < n && bytes[i] == 47u8 { // //
+            while i < n && bytes[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 47u8 && i < n && bytes[i] == 42u8 { // /*
+            i += 1u64
+            while i + 1u64 < n && !(bytes[i] == 42u8 && bytes[i + 1u64] == 47u8) {
+                if bytes[i] == 10u8 { line += 1u64; start = i + 1u64 }
+                i += 1u64
+            }
+            if i + 1u64 >= n { fail loc.err("unterminated block comment") }
+            i += 2u64
+            continue
+        }
+        if is_ascii_alpha(c) || c == 95u8 {
+            while i < n && (is_ascii_alnum(bytes[i]) || bytes[i] == 95u8) { i += 1u64 }
+        } else if is_ascii_digit(c) || (c == 46u8 && i < n && is_ascii_digit(bytes[i])) {
+            while i < n && is_ascii_digit(bytes[i]) { i += 1u64 }
+            if c != 46u8 && i < n && bytes[i] == 46u8 {
+                i += 1u64
+                while i < n && is_ascii_digit(bytes[i]) { i += 1u64 }
+            }
+            if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+                i += 1u64
+                if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1u64 }
+                while i < n && is_ascii_digit(bytes[i]) { i += 1u64 }
+            }
+        } else if c == 123u8 || c == 125u8 || c == 40u8 || c == 41u8 || c == 46u8 || c == 44u8
+            || c == 59u8 || c == 58u8 || c == 63u8 || c == 43u8 || c == 45u8 || c == 42u8
+            || c == 47u8 || c == 60u8 || c == 62u8 || c == 61u8 || c == 33u8 || c == 38u8 || c == 124u8
+        {
+            if i < n {
+                let nxt = bytes[i]
+                let is_two = ((c == 61u8 || c == 33u8 || c == 60u8 || c == 62u8) && nxt == 61u8)
+                    || (c == 38u8 && nxt == 38u8) || (c == 124u8 && nxt == 124u8)
+                if is_two {
+                    i += 1u64
+                    if (c == 61u8 || c == 33u8) && i < n && bytes[i] == 61u8 { i += 1u64 }
+                }
+            }
+        } else {
+            fail loc.err("unsupported token in particle function")
+        }
+        if out.len() >= 1024u64 { fail loc.err("function exceeds 1024 tokens") }
+        out.push(VirToken { text: std.text.from_utf8_lossy(bytes[pos..i]), loc })
+    }
+    out.push(VirToken { text: "", loc: VirLoc { line, col: i - start + 1u64, byte: i } })
+    out
+}
+
+priv struct VirParser {
+    pub tokens: Vec<VirToken>
+    pub index: u64
+    pub locals: pe_codec.SortedMap<VirReg>
+    pub depth: u32
+}
+
+priv fn VirParser.cur(p: VirParser) -> VirToken {
+    let t = p.tokens[p.index]
+    VirToken { text: t.text.clone(), loc: t.loc }
+}
+
+priv fn VirParser.take(mut p: VirParser) -> VirToken {
+    let t = p.cur()
+    if !t.text.is_empty() { p.index += 1u64 }
+    t
+}
+
+priv fn VirParser.eat(mut p: VirParser, text: str) -> bool {
+    if p.tokens[p.index].text == text {
+        let _ = p.take()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn VirParser.expect(mut p: VirParser, text: str) fails { VfxError } {
+    let t = p.take()
+    if t.text != text {
+        fail t.loc.err("expected '${text}', received '${t.text}'")
+    }
+}
+
+priv fn VirParser.expect_name(mut p: VirParser) -> VirToken fails { VfxError } {
+    let t = p.take()
+    if vir_is_identifier(t.text) { return t }
+    fail t.loc.err("expected identifier, received '${t.text}'")
+}
+
+priv fn VirParser.lookup(p: VirParser, key: VirToken) -> VirReg fails { VfxError } {
+    if p.locals.get_cloned(key.text) is .Some(r) { return r }
+    fail key.loc.err("uninitialized local '${key.text}'. Declare constants before use, cycles are forbidden")
+}
+
+priv fn vir_bin_prec_op(text: str) -> (u8, u32) {
+    if text == "||" { return (1u8, VIR_OP_OR) }
+    if text == "&&" { return (2u8, VIR_OP_AND) }
+    if text == "===" || text == "==" { return (3u8, VIR_OP_EQ) }
+    if text == "!==" || text == "!=" { return (3u8, VIR_OP_NE) }
+    if text == "<" { return (4u8, VIR_OP_LESS) }
+    if text == ">" { return (4u8, VIR_OP_GREATER) }
+    if text == "<=" { return (4u8, VIR_OP_LE) }
+    if text == ">=" { return (4u8, VIR_OP_GE) }
+    if text == "+" { return (5u8, VIR_OP_ADD) }
+    if text == "-" { return (5u8, VIR_OP_SUB) }
+    if text == "*" { return (6u8, VIR_OP_MUL) }
+    if text == "/" { return (6u8, VIR_OP_DIV) }
+    (0u8, 0u32)
+}
+
+priv fn parse_expr(mut p: VirParser, mut b: VirBuilder, limit: u8) -> VirReg fails { VfxError } {
+    p.depth += 1u32
+    if p.depth > 24u32 { fail p.cur().loc.err("expression nesting exceeds 24") }
+    let left = parse_primary(mut p, mut b)?
+    loop {
+        let t = p.cur()
+        let (prec, code) = vir_bin_prec_op(t.text)
+        if prec <= limit { break }
+        let _ = p.take()
+        let right = parse_expr(mut p, mut b, prec)?
+        let args = Vec.with_capacity<VirReg>(2u64)
+        args.push(left)
+        args.push(right)
+        left = b.apply_op(t.loc, code, move args)?
+    }
+    if limit == 0u8 && p.tokens[p.index].text == "?" {
+        let loc = p.take().loc
+        let a = parse_expr(mut p, mut b, 0u8)?
+        p.expect(":")?
+        let c = parse_expr(mut p, mut b, 0u8)?
+        let args = Vec.with_capacity<VirReg>(3u64)
+        args.push(left)
+        args.push(a)
+        args.push(c)
+        left = b.apply_op(loc, VIR_OP_SELECT, move args)?
+    }
+    p.depth -= 1u32
+    left
+}
+
+priv fn parse_primary(mut p: VirParser, mut b: VirBuilder) -> VirReg fails { VfxError } {
+    let tok = p.take()
+    let l = tok.loc
+    let r: VirReg = if tok.text == "(" {
+        let inner = parse_expr(mut p, mut b, 0u8)?
+        p.expect(")")?
+        inner
+    } else if tok.text == "-" || tok.text == "!" {
+        let x = parse_expr(mut p, mut b, 7u8)?
+        let args = Vec.with_capacity<VirReg>(1u64)
+        args.push(x)
+        b.apply_op(l, if tok.text == "-" { VIR_OP_NEG } else { VIR_OP_NOT }, move args)?
+    } else if tok.text == "dt" {
+        let no_regs: [VirReg; 0] = []
+        let no_data: [u32; 0] = []
+        b.emit(l, VIR_OP_GET, 1u32, VIR_FIELD_DT, no_regs, no_data)?
+    } else if tok.text == "true" || tok.text == "false" {
+        b.literal(l, if tok.text == "true" { 1.0f32 } else { 0.0f32 }, VIR_BOOL)?
+    } else if tok.text == "p" || tok.text == "inputs" {
+        p.expect(".")?
+        let key = p.expect_name()?
+        if tok.text == "p" {
+            b.read_field(key.loc, key.text)?
+        } else {
+            b.read_input(key.loc, key.text, 0u32, VirReg { id: 0u8, ty: 0u32 })?
+        }
+    } else if vir_is_identifier(tok.text) && p.eat("(") {
+        parse_call(mut p, mut b, tok)?
+    } else if vir_is_identifier(tok.text) {
+        p.lookup(tok)?
+    } else {
+        let parsed = std.num.parse_f64(tok.text) catch {
+            std.Malformed => fail l.err("expected expression, received '${tok.text}'")
+        }
+        b.literal(l, parsed.to_f32(), 1u32)?
+    }
+    while p.eat(".") {
+        let suffix = p.expect_name()?
+        r = b.swizzle(suffix.loc, r, suffix.text)?
+    }
+    r
+}
+
+priv fn parse_call(mut p: VirParser, mut b: VirBuilder, tok: VirToken) -> VirReg fails { VfxError } {
+    let l = tok.loc
+    let sample_op: u32 = if tok.text == "sampleCurve" { VIR_OP_CURVE }
+        else if tok.text == "sampleGradient" { VIR_OP_GRADIENT }
+        else if tok.text == "sampleTexture" { VIR_OP_TEXTURE }
+        else if tok.text == "sampleField" { VIR_OP_FIELD }
+        else { 0u32 }
+    if sample_op != 0u32 {
+        p.expect("inputs")?
+        p.expect(".")?
+        let key = p.expect_name()?
+        p.expect(",")?
+        let at = parse_expr(mut p, mut b, 0u8)?
+        p.expect(")")?
+        return b.read_input(key.loc, key.text, sample_op, at)?
+    }
+    let args = Vec.new<VirReg>()
+    if !p.eat(")") {
+        loop {
+            if args.len() >= 4u64 { fail l.err("expected at most four arguments") }
+            args.push(parse_expr(mut p, mut b, 0u8)?)
+            if p.eat(")") { break }
+            p.expect(",")?
+            if p.eat(")") { break }
+        }
+    }
+    if tok.text == "vec2" { return b.pack(l, 2u32, args)? }
+    if tok.text == "vec3" { return b.pack(l, 3u32, args)? }
+    if tok.text == "vec4" || tok.text == "color" { return b.pack(l, 4u32, args)? }
+    if tok.text == "distance" {
+        let diff = b.apply_op(l, VIR_OP_SUB, args)?
+        let len_args = Vec.with_capacity<VirReg>(1u64)
+        len_args.push(diff)
+        return b.apply_op(l, VIR_OP_LENGTH, len_args)?
+    }
+    let op: u32 = if tok.text == "max" { VIR_OP_MAX }
+        else if tok.text == "min" { VIR_OP_MIN }
+        else if tok.text == "sqrt" { VIR_OP_SQRT }
+        else if tok.text == "abs" { VIR_OP_ABS }
+        else if tok.text == "saturate" { VIR_OP_SATURATE }
+        else if tok.text == "step" { VIR_OP_STEP }
+        else if tok.text == "smoothstep" { VIR_OP_SMOOTH }
+        else if tok.text == "mix" || tok.text == "lerp" { VIR_OP_MIX }
+        else if tok.text == "clamp" { VIR_OP_CLAMP }
+        else if tok.text == "sign" { VIR_OP_SIGN }
+        else if tok.text == "sin" { VIR_OP_SIN }
+        else if tok.text == "cos" { VIR_OP_COS }
+        else if tok.text == "ceil" { VIR_OP_CEIL }
+        else if tok.text == "floor" { VIR_OP_FLOOR }
+        else if tok.text == "fract" { VIR_OP_FRACT }
+        else if tok.text == "normalize" { VIR_OP_NORMALIZE }
+        else if tok.text == "length" { VIR_OP_LENGTH }
+        else if tok.text == "dot" { VIR_OP_DOT }
+        else if tok.text == "cross" { VIR_OP_CROSS }
+        else if tok.text == "select" { VIR_OP_SELECT }
+        else { fail l.err("unsupported call '${tok.text}'") }
+    b.apply_op(l, op, args)?
+}
+
+priv fn parse_function(source: str, mut b: VirBuilder) -> str fails { VfxError } {
+    let p = VirParser {
+        tokens: vir_lex(source)?
+        index: 0u64
+        locals: pe_codec.SortedMap.new<VirReg>()
+        depth: 0u32
+    }
+    let _ = p.eat("export")
+    p.expect("function")?
+    let name = p.expect_name()?
+    let sig = ["(", "p", ",", "inputs", ",", "dt", ")", "{"]
+    for i in 0u64..8u64 { p.expect(sig[i])? }
+    while p.eat("const") {
+        let local = p.expect_name()?
+        if local.text == "p" || local.text == "inputs" || local.text == "dt"
+            || local.text == name.text || p.locals.contains(local.text)
+        {
+            fail local.loc.err("duplicate or reserved binding ${local.text}")
+        }
+        p.expect("=")?
+        let r = parse_expr(mut p, mut b, 0u8)?
+        if !p.eat(";") && p.tokens[p.index].loc.line == p.tokens[p.index - 1u64].loc.line {
+            fail p.cur().loc.err("expected semicolon or line break")
+        }
+        let _ = p.locals.insert(local.text.clone(), r)
+    }
+    let t = p.take()
+    if t.text != "return" {
+        fail t.loc.err("unsupported statement '${t.text}', expected const or return")
+    }
+    if p.tokens[p.index].loc.line != t.loc.line {
+        fail t.loc.err("expected return object on same line")
+    }
+    p.expect("{")?
+    if !p.eat("}") {
+        loop {
+            let key = p.expect_name()?
+            let value = if p.eat(":") {
+                parse_expr(mut p, mut b, 0u8)?
+            } else {
+                p.lookup(key)?
+            }
+            b.write_field(key.loc, key.text, value)?
+            if p.eat("}") { break }
+            p.expect(",")?
+            if p.eat("}") { break }
+        }
+    }
+    let _ = p.eat(";")
+    p.expect("}")?
+    let _ = p.eat(";")
+    p.expect("")?
+    name.text
+}
+
+// ============================================================================
+// Built-in Field Declarations (`modules/inputs.rs`)
+// ============================================================================
+
+priv fn vir_add_builtin(mut map: pe_codec.SortedMap<VirFieldSpec>, name: str, index: u32, ty: u32, writable: bool, lo: f32, hi: f32) {
+    let n = vir_lanes(ty)
+    let bounds = Vec.with_capacity<u32>(n * 2u64)
+    for _ in 0u64..n { bounds.push(std.f32.to_bits(lo)) }
+    for _ in 0u64..n { bounds.push(std.f32.to_bits(hi)) }
+    if index == VIR_FIELD_TINT { bounds[7u64] = std.f32.to_bits(1.0f32) }
+    let _ = map.insert(name.clone(), VirFieldSpec { ty, index, writable, bounds: move bounds })
+}
+
+priv fn vir_builtin_fields() -> pe_codec.SortedMap<VirFieldSpec> {
+    let map = pe_codec.SortedMap.new<VirFieldSpec>()
+    vir_add_builtin(mut map, "age", VIR_FIELD_AGE, 1u32, false, 0.0f32, 1.0e6f32)
+    vir_add_builtin(mut map, "normalizedAge", VIR_FIELD_NORMALIZED, 1u32, false, 0.0f32, 1.0f32)
+    vir_add_builtin(mut map, "life", VIR_FIELD_LIFE, 1u32, true, 0.0001f32, 1.0e6f32)
+    vir_add_builtin(mut map, "id", VIR_FIELD_ORDINAL, 1u32, false, 0.0f32, 16777215.0f32)
+    vir_add_builtin(mut map, "position", VIR_FIELD_POSITION, 3u32, true, -1.0e7f32, 1.0e7f32)
+    vir_add_builtin(mut map, "velocity", VIR_FIELD_VELOCITY, 3u32, true, -1.0e6f32, 1.0e6f32)
+    vir_add_builtin(mut map, "previous", VIR_FIELD_PREVIOUS, 3u32, false, -1.0e7f32, 1.0e7f32)
+    vir_add_builtin(mut map, "size", VIR_FIELD_SIZE, 1u32, true, 0.0f32, 1.0e6f32)
+    vir_add_builtin(mut map, "rotation", VIR_FIELD_ROTATION, 1u32, true, -1.0e7f32, 1.0e7f32)
+    vir_add_builtin(mut map, "tint", VIR_FIELD_TINT, 4u32, true, 0.0f32, 65504.0f32)
+    map
+}
+
+priv fn vir_declarations(def: std.json.Value) -> VirBuilder fails { VfxError } {
+    let program = VirProgram.default()
+    program.words[0u64] = VIR_FORMAT
+    program.words[2u64] = VIR_HEADER.to_u32()
+    let inputs = pe_codec.SortedMap.new<VirInputSpec>()
+    let used_slots: u32 = 0u32
+    if jget(def, "inputs") is .Some(raw_inputs) {
+        match raw_inputs {
+            .Object { keys, values } => {
+                if keys.len() > 32u64 { fail vfx_err("inputs expects a map of at most 32 entries") }
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    if !vir_is_identifier(k) { fail vfx_err("inputs.${k}: invalid identifier") }
+                    let spec = vir_parse_input(values[i])?
+                    if spec.op == VIR_OP_PARAM {
+                        let bit = 1u32 << spec.arg
+                        if (used_slots & bit) != 0u32 {
+                            fail vfx_err("inputs.${k}: duplicate parameter slot ${spec.arg}")
+                        }
+                        used_slots = used_slots | bit
+                    }
+                    let _ = inputs.insert(k.clone(), move spec)
+                }
+            }
+            _ => fail vfx_err("inputs expects a map of at most 32 entries")
+        }
+    }
+
+    let schema = vir_builtin_fields()
+    let stage = check_text(def, "stage", "particleUpdate")?
+    let attrs_val = jget_or_null(def, "attributes")
+    if stage == "particleSpawn" || stage == "particleEvent" {
+        if jhas(attrs_val, "birthRandom") {
+            fail vfx_err("attributes.birthRandom is reserved for a read-only vec4 at spawn")
+        }
+        let _ = schema.insert("birthRandom", VirFieldSpec {
+            ty: 4u32, index: VIR_FIELD_BIRTH_RANDOM, writable: false, bounds: Vec.new<u32>()
+        })
+    }
+    if stage == "particleEvent" {
+        let ev_names = ["eventPosition", "eventNormal", "eventVelocity", "eventTint",
+            "eventKind", "eventIndex", "eventCount", "eventParent", "eventTick", "eventOrdinal"]
+        let ev_idx = [VIR_FIELD_EVENT_POSITION, VIR_FIELD_EVENT_NORMAL, VIR_FIELD_EVENT_VELOCITY, VIR_FIELD_EVENT_TINT,
+            VIR_FIELD_EVENT_KIND, VIR_FIELD_EVENT_INDEX, VIR_FIELD_EVENT_COUNT, VIR_FIELD_EVENT_PARENT, VIR_FIELD_EVENT_TICK, VIR_FIELD_EVENT_ORDINAL]
+        let ev_ty = [3u32, 3u32, 3u32, 4u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+        for i in 0u64..10u64 {
+            if jhas(attrs_val, ev_names[i]) {
+                fail vfx_err("attributes.${ev_names[i]}: reserved read-only event input")
+            }
+            let _ = schema.insert(ev_names[i].clone(), VirFieldSpec {
+                ty: ev_ty[i], index: ev_idx[i], writable: false, bounds: Vec.new<u32>()
+            })
+        }
+    }
+
+    let initial = [0.0f32; 4]
+    let occupied: u32 = 0u32
+    let required = pe_codec.SortedMap.new<bool>()
+    let has_writes = jhas(def, "writes")
+
+    if jget(def, "attributes") is .Some(raw_attrs) {
+        match raw_attrs {
+            .Object { keys, values } => {
+                if keys.len() > 14u64 { fail vfx_err("attributes expects a map of at most 14 entries") }
+                // Sort alphabetically, with explicit-slot entries before implicit-slot entries
+                let order = Vec.with_capacity<u64>(keys.len())
+                for i in 0u64..keys.len() { order.push(i) }
+                // Insertion sort by (has_slot desc, name asc)
+                let i: u64 = 1u64
+                while i < order.len() {
+                    let j = i
+                    while j > 0u64 {
+                        let ia = order[j - 1u64]
+                        let ib = order[j]
+                        let sa = if jhas(values[ia], "slot") { 0u8 } else { 1u8 }
+                        let sb = if jhas(values[ib], "slot") { 0u8 } else { 1u8 }
+                        let swap_it = if sa != sb { sa > sb } else { cmp_str_bytes(keys[ia], keys[ib]) is .Greater }
+                        if !swap_it { break }
+                        order.swap(j - 1u64, j)
+                        j -= 1u64
+                    }
+                    i += 1u64
+                }
+                for oi in 0u64..order.len() {
+                    let idx = order[oi]
+                    let k = keys[idx]
+                    let v = values[idx]
+                    if !vir_is_identifier(k) { fail vfx_err("attributes.${k}: invalid identifier") }
+                    check_fields(v, "type slot initial min max writable")?
+                    let ty = vir_literal_type(check_string(v, "type")?)?
+                    let n = vir_lanes(ty)
+                    let writable = if jhas(v, "writable") { check_flag(v, "writable")? } else { true }
+                    if schema.get_view(k) is .Some(base_view) {
+                        let base = base_view.duplicate()
+                        if ty != base.ty || (writable && !base.writable)
+                            || jhas(v, "slot") || jhas(v, "initial") || jhas(v, "min") || jhas(v, "max")
+                        {
+                            fail vfx_err("attributes.${k}: built-in ${k} keeps its engine declaration")
+                        }
+                        let _ = schema.insert(k.clone(), VirFieldSpec {
+                            ty: base.ty, index: base.index, writable, bounds: move base.bounds
+                        })
+                    } else {
+                        let .Some(init_v) = jget(v, "initial") else {
+                            fail vfx_err("attributes.${k}: uninitialized attribute, expected initial")
+                        }
+                        let init_vals = vir_vector(init_v, ty)?
+                        let low = vir_bound(jget(v, "min"), ty, if ty == VIR_BOOL { 0.0f32 } else { -1.0e12f32 })?
+                        let high = vir_bound(jget(v, "max"), ty, if ty == VIR_BOOL { 1.0f32 } else { 1.0e12f32 })?
+                        for l in 0u64..n {
+                            if low[l] > init_vals[l] || init_vals[l] > high[l] {
+                                fail vfx_err("attributes.${k}: initial value must be inside the declared min and max")
+                            }
+                        }
+                        let mask = (1u32 << n.to_u32()) - 1u32
+                        let start: u64 = if jhas(v, "slot") {
+                            let s = check_uint(v, "slot", 0u32, 0u32, (4u64 - n).to_u32())?
+                            s.to_u64()
+                        } else {
+                            let found: i64 = -1i64
+                            for s in 0u64..=(4u64 - n) {
+                                if (occupied & (mask << s.to_u32())) == 0u32 { found = s.to_i64(); break }
+                            }
+                            if found < 0i64 { fail vfx_err("attributes.${k}: attribute storage exceeds four scalar lanes") }
+                            found.to_u64()
+                        }
+                        if (occupied & (mask << start.to_u32())) != 0u32 {
+                            fail vfx_err("attributes.${k}: attribute slots overlap")
+                        }
+                        occupied = occupied | (mask << start.to_u32())
+                        for l in 0u64..n { initial[start + l] = init_vals[l] }
+                        let bounds = Vec.with_capacity<u32>(n * 2u64)
+                        for l in 0u64..n { bounds.push(std.f32.to_bits(low[l])) }
+                        for l in 0u64..n { bounds.push(std.f32.to_bits(high[l])) }
+                        let _ = schema.insert(k.clone(), VirFieldSpec {
+                            ty, index: VIR_FIELD_CUSTOM + start.to_u32(), writable, bounds: move bounds
+                        })
+                    }
+                    if !has_writes && jget(v, "writable") is .Some(wv) && wv.as_bool() is .Some(true) {
+                        let _ = required.insert(k.clone(), true)
+                    }
+                }
+            }
+            _ => fail vfx_err("attributes expects a map of at most 14 entries")
+        }
+    }
+
+    if jhas(def, "writes") {
+        let wlist = check_arr(def, "writes", 0u64, 12u64)?
+        for i in 0u64..wlist.len() {
+            let .Some(k) = wlist[i].as_str() else { fail vfx_err("write targets must be attribute names") }
+            let .Some(fv) = schema.get_view(k) else {
+                fail vfx_err("writes.${k}: undeclared, uninitialized or read-only attribute")
+            }
+            if !fv.writable { fail vfx_err("writes.${k}: undeclared, uninitialized or read-only attribute") }
+            if required.contains(k) { fail vfx_err("writes.${k}: duplicate declaration") }
+            let _ = required.insert(k.clone(), true)
+        }
+    }
+
+    VirBuilder {
+        program: move program
+        initial
+        fields: move schema
+        inputs: move inputs
+        required: move required
+        writes: pe_codec.SortedMap.new<str>()
+        reads: pe_codec.SortedMap.new<bool>()
+        used: pe_codec.SortedMap.new<bool>()
+        locations: Vec.new<std.json.Value>()
+        common: pe_codec.SortedMap.new<VirReg>()
+        cost: 0u64
+    }
+}
+
+// ============================================================================
+// WGSL Code Generator (`modules/wgsl.rs`)
+// ============================================================================
+
+priv fn wgsl_kind(ty: u32) -> str {
+    if ty == 1u32 { return "f32" }
+    if ty == 2u32 { return "vec2f" }
+    if ty == 3u32 { return "vec3f" }
+    if ty == 4u32 { return "vec4f" }
+    "bool"
+}
+
+priv fn wgsl_f(v: u32) -> str {
+    let x = std.f32.from_bits(v)
+    let s = pe_codec.fmt_f32_shortest(x)
+    // Ensure float literal has decimal point or exponent for WGSL
+    let b: [u8] = s
+    let has_dot = false
+    for i in 0u64..b.len() {
+        if b[i] == 46u8 || b[i] == 101u8 || b[i] == 69u8 { has_dot = true; break }
+    }
+    if has_dot { "${s}f" } else { "${s}.0f" }
+}
+
+priv fn wgsl_scalar(ty: u32, x: str) -> str {
+    if ty == 1u32 { x.clone() } else { "${wgsl_kind(ty)}(${x})" }
+}
+
+priv fn wgsl_literal(ty: u32, words: [u32], start: u64) -> str {
+    if ty == VIR_BOOL { return if words[start] != 0u32 { "true" } else { "false" } }
+    if ty == 1u32 { return wgsl_f(words[start]) }
+    let n = vir_lanes(ty)
+    let s = "${wgsl_kind(ty)}("
+    for i in 0u64..n {
+        if i > 0u64 { s = "${s}, " }
+        s = "${s}${wgsl_f(words[start + i])}"
+    }
+    "${s})"
+}
+
+priv fn wgsl_swiz_str(offset: u32, ty: u32) -> str {
+    let chars = ["x", "y", "z", "w"]
+    let n = vir_lanes(ty)
+    let out: str = ""
+    for i in 0u64..n {
+        out = "${out}${chars[(offset.to_u64() + i) & 3u64]}"
+    }
+    out
+}
+
+priv fn wgsl_attr(slot: u32, ty: u32, root: str) -> str {
+    if slot == VIR_FIELD_DT { return "dt" }
+    if slot == VIR_FIELD_ORDINAL { return "f32(ordinal & 16777215u)" }
+    if slot == VIR_FIELD_BIRTH_RANDOM { return "birthRandom" }
+    if slot >= VIR_FIELD_EVENT_POSITION && slot <= VIR_FIELD_EVENT_VELOCITY {
+        return "eventData[${slot - VIR_FIELD_EVENT_POSITION}].xyz"
+    }
+    if slot == VIR_FIELD_EVENT_TINT { return "eventData[3]" }
+    if slot >= VIR_FIELD_EVENT_KIND && slot <= VIR_FIELD_EVENT_ORDINAL {
+        let i = slot - VIR_FIELD_EVENT_KIND
+        return "eventData[${4u32 + i / 4u32}].${wgsl_swiz_str(i % 4u32, 1u32)}"
+    }
+    if slot == VIR_FIELD_NORMALIZED {
+        return "select(clamp(p.age / max(abs(p.life), 1e-12f), 0.0f, 1.0f), 0.0f, p.life < 1e-12f)"
+    }
+    if slot == VIR_FIELD_AGE { return "${root}.age" }
+    if slot == VIR_FIELD_LIFE { return "${root}.life" }
+    if slot == VIR_FIELD_TINT { return "${root}.tint" }
+    if slot == VIR_FIELD_POSITION { return "${root}.position" }
+    if slot == VIR_FIELD_PREVIOUS { return "${root}.previous" }
+    if slot == VIR_FIELD_VELOCITY { return "${root}.velocity" }
+    if slot == VIR_FIELD_SIZE { return "${root}.size" }
+    if slot == VIR_FIELD_ROTATION { return "${root}.rotation" }
+    "${root}.attrs.${wgsl_swiz_str(slot - VIR_FIELD_CUSTOM, ty)}"
+}
+
+priv fn wgsl_divide(x: str, y: str, ty: u32) -> str {
+    let small = "abs(${y}) < ${wgsl_scalar(ty, "1e-12f")}"
+    let safe = "select(${y}, ${wgsl_scalar(ty, "1.0f")}, ${small})"
+    "select((${x}) / ${safe}, ${wgsl_scalar(ty, "0.0f")}, ${small})"
+}
+
+priv fn wgsl_lower(name: str, program: VirProgram, mut locations: Vec<std.json.Value>, spawn: bool, response: bool) -> str fails { VfxError } {
+    let words = program.words.view_of()
+    let pc: u64 = VIR_HEADER
+    let extra = if response { ", birthRandom: vec4f, eventData: array<vec4f,6>" }
+        else if spawn { ", birthRandom: vec4f" }
+        else { "" }
+    let lines = Vec.new<str>()
+    lines.push("fn bound_${name}(p: VfxParticle, dt: f32, ordinal: u32, params: array<vec4f,16>${extra}) -> VfxParticle {")
+    lines.push("var result = p;")
+    let defaults = Vec.new<str>()
+    let swiz_chars = ["x", "y", "z", "w"]
+    for i in 0u64..locations.len() {
+        let .Some(ins) = vir_decode(program, mut pc) else { fail vfx_err("invalid word count during shader lowering") }
+        let ty = ins.ty
+        let n = vir_lanes(ty)
+        jset(mut locations[i], "wgslLine", ju64(lines.len() + 1u64))
+        let a = "r${ins.ids[0u64]}"
+        let b = "r${ins.ids[1u64]}"
+        let c = "r${ins.ids[2u64]}"
+        let zero = wgsl_scalar(ty, "0.0f")
+        let one = wgsl_scalar(ty, "1.0f")
+        let body: str = if ins.op == VIR_OP_LITERAL {
+            wgsl_literal(ty, words, ins.payload_start)
+        } else if ins.op == VIR_OP_GET || ins.op == VIR_OP_PARAM {
+            let val = if ins.op == VIR_OP_GET { wgsl_attr(ins.arg, ty, "p") }
+                else { "params[${ins.arg}].${wgsl_swiz_str(0u32, ty)}" }
+            if ty == VIR_BOOL { "(${val} != 0.0f)" } else { val }
+        } else if ins.op == VIR_OP_PUT {
+            if ty == VIR_BOOL { a.clone() }
+            else {
+                "clamp(${a}, ${wgsl_literal(ty, words, ins.payload_start)}, ${wgsl_literal(ty, words, ins.payload_start + n)})"
+            }
+        } else if ins.op == VIR_OP_SWIZZLE {
+            let sw: str = ""
+            for k in 0u64..n { sw = "${sw}${swiz_chars[((ins.arg >> (2u32 * k.to_u32())) & 3u32).to_u64()]}" }
+            "${a}.${sw}"
+        } else if ins.op == VIR_OP_BROADCAST {
+            wgsl_scalar(ty, a)
+        } else if ins.op == VIR_OP_PACK {
+            let s = "${wgsl_kind(ty)}("
+            for k in 0u64..n {
+                if k > 0u64 { s = "${s}, " }
+                s = "${s}r${ins.ids[k]}"
+            }
+            "${s})"
+        } else if ins.op == VIR_OP_ADD { "${a} + ${b}" }
+        else if ins.op == VIR_OP_SUB { "${a} - ${b}" }
+        else if ins.op == VIR_OP_MUL { "${a} * ${b}" }
+        else if ins.op == VIR_OP_DIV { wgsl_divide(a, b, ty) }
+        else if ins.op == VIR_OP_LESS { "${a} < ${b}" }
+        else if ins.op == VIR_OP_GREATER { "${a} > ${b}" }
+        else if ins.op == VIR_OP_EQ { "${a} == ${b}" }
+        else if ins.op == VIR_OP_LE { "${a} <= ${b}" }
+        else if ins.op == VIR_OP_GE { "${a} >= ${b}" }
+        else if ins.op == VIR_OP_NE { "${a} != ${b}" }
+        else if ins.op == VIR_OP_AND { "${a} && ${b}" }
+        else if ins.op == VIR_OP_OR { "${a} || ${b}" }
+        else if ins.op == VIR_OP_MIN { "min(${a}, ${b})" }
+        else if ins.op == VIR_OP_MAX { "max(${a}, ${b})" }
+        else if ins.op == VIR_OP_STEP { "step(${a}, ${b})" }
+        else if ins.op == VIR_OP_DOT { "dot(${a}, ${b})" }
+        else if ins.op == VIR_OP_CROSS { "cross(${a}, ${b})" }
+        else if ins.op == VIR_OP_MIX { "${a} + (${b} - ${a}) * ${c}" }
+        else if ins.op == VIR_OP_CLAMP { "min(max(${a}, ${b}), ${c})" }
+        else if ins.op == VIR_OP_SELECT { "select(${c}, ${b}, ${a})" }
+        else if ins.op == VIR_OP_SMOOTH {
+            let t = wgsl_divide("${c} - ${a}", "(${b} - ${a})", ty)
+            lines.push("let smooth${i} = clamp(${t}, ${zero}, ${one});")
+            "smooth${i} * smooth${i} * (${wgsl_scalar(ty, "3.0f")} - 2.0f * smooth${i})"
+        } else if ins.op == VIR_OP_NEG { "-${a}" }
+        else if ins.op == VIR_OP_NOT { "!${a}" }
+        else if ins.op == VIR_OP_SQRT { "sqrt(max(${a}, ${zero}))" }
+        else if ins.op == VIR_OP_NORMALIZE {
+            let norm = "length(${a})"
+            "select(${a} / max(${norm}, 1e-12f), ${zero}, ${norm} < 1e-12f)"
+        } else if ins.op == VIR_OP_SATURATE { "clamp(${a}, ${zero}, ${one})" }
+        else if ins.op == VIR_OP_ABS { "abs(${a})" }
+        else if ins.op == VIR_OP_FLOOR { "floor(${a})" }
+        else if ins.op == VIR_OP_FRACT { "fract(${a})" }
+        else if ins.op == VIR_OP_CEIL { "ceil(${a})" }
+        else if ins.op == VIR_OP_SIGN { "sign(${a})" }
+        else if ins.op == VIR_OP_SIN { "sin(${a})" }
+        else if ins.op == VIR_OP_COS { "cos(${a})" }
+        else if ins.op == VIR_OP_LENGTH { "length(${a})" }
+        else if ins.op == VIR_OP_CURVE || ins.op == VIR_OP_GRADIENT {
+            let stride = n + 1u64
+            let kcount = (ins.payload_end - ins.payload_start) / stride
+            let lo = wgsl_f(words[ins.payload_start])
+            let hi = wgsl_f(words[ins.payload_start + (kcount - 1u64) * stride])
+            let tv = "t${i}"
+            if ins.arg >= 2u32 {
+                lines.push("let unit${i} = (${a} - ${lo}) / (${hi} - ${lo});")
+                let unit = if ins.arg >= 4u32 {
+                    "1.0f - abs(2.0f * fract(unit${i} * 0.5f) - 1.0f)"
+                } else {
+                    "fract(unit${i})"
+                }
+                lines.push("let ${tv} = ${lo} + (${hi} - ${lo}) * (${unit});")
+            } else {
+                lines.push("let ${tv} = ${a};")
+            }
+            let res_v = "sampled${i}"
+            lines.push("var ${res_v} = ${wgsl_literal(ty, words, ins.payload_start + 1u64)};")
+            for k in 0u64..(kcount - 1u64) {
+                let p0 = ins.payload_start + k * stride
+                let p1 = p0 + stride
+                let left = wgsl_f(words[p0])
+                let right = wgsl_f(words[p1])
+                let low = wgsl_literal(ty, words, p0 + 1u64)
+                let high = wgsl_literal(ty, words, p1 + 1u64)
+                if (ins.arg & 1u32) == 1u32 {
+                    lines.push("if (${tv} >= ${right}) { ${res_v} = ${high}; }")
+                } else {
+                    lines.push("if (${tv} >= ${left}) { ${res_v} = mix(${low}, ${high}, clamp((${tv} - ${left}) / (${right} - ${left}), 0.0f, 1.0f)); }")
+                }
+            }
+            res_v
+        } else {
+            // TEXTURE or FIELD
+            let d0 = std.f32.from_bits(words[ins.payload_start]).to_u32()
+            let d1 = std.f32.from_bits(words[ins.payload_start + 1u64]).to_u32()
+            let d2 = std.f32.from_bits(words[ins.payload_start + 2u64]).to_u32()
+            let total = (d0 * d1 * d2).to_u64()
+            let vals_s: str = ""
+            for k in 0u64..total {
+                if k > 0u64 { vals_s = "${vals_s}, " }
+                vals_s = "${vals_s}${wgsl_literal(ty, words, ins.payload_start + 3u64 + k * n)}"
+            }
+            let uv = if ins.op == VIR_OP_TEXTURE { "vec3f(${a},0.0f)" } else { a.clone() }
+            let grid_v = "map${i}"
+            lines.push("var ${grid_v} = array<${wgsl_kind(ty)},${total}>(${vals_s});")
+            lines.push("let edge${i} = vec3u(${d0 - 1u32}u,${d1 - 1u32}u,${d2 - 1u32}u);")
+            lines.push("let tc${i} = clamp(${uv}, vec3f(0.0f), vec3f(1.0f)) * vec3f(edge${i});")
+            let stride = d0
+            let plane = d0 * d1
+            if ins.arg == 1u32 {
+                lines.push("let ijk${i} = min(vec3u(tc${i} + vec3f(0.5f)), edge${i});")
+                "${grid_v}[ijk${i}.x + ijk${i}.y * ${stride}u + ijk${i}.z * ${plane}u]"
+            } else {
+                lines.push("let lower${i} = vec3u(tc${i});")
+                lines.push("let upper${i} = min(lower${i} + vec3u(1u), edge${i});")
+                lines.push("let wt${i} = fract(tc${i});")
+                let r_ll = "mix(${grid_v}[lower${i}.y * ${stride}u + lower${i}.z * ${plane}u + lower${i}.x],${grid_v}[lower${i}.y * ${stride}u + lower${i}.z * ${plane}u + upper${i}.x],wt${i}.x)"
+                let r_ul = "mix(${grid_v}[upper${i}.y * ${stride}u + lower${i}.z * ${plane}u + lower${i}.x],${grid_v}[upper${i}.y * ${stride}u + lower${i}.z * ${plane}u + upper${i}.x],wt${i}.x)"
+                let lay_l = "mix(${r_ll},${r_ul},wt${i}.y)"
+                if ins.op == VIR_OP_TEXTURE {
+                    lay_l
+                } else {
+                    let r_lu = "mix(${grid_v}[lower${i}.y * ${stride}u + upper${i}.z * ${plane}u + lower${i}.x],${grid_v}[lower${i}.y * ${stride}u + upper${i}.z * ${plane}u + upper${i}.x],wt${i}.x)"
+                    let r_uu = "mix(${grid_v}[upper${i}.y * ${stride}u + upper${i}.z * ${plane}u + lower${i}.x],${grid_v}[upper${i}.y * ${stride}u + upper${i}.z * ${plane}u + upper${i}.x],wt${i}.x)"
+                    let lay_u = "mix(${r_lu},${r_uu},wt${i}.y)"
+                    "mix(${lay_l},${lay_u},wt${i}.z)"
+                }
+            }
+        }
+        lines.push("let r${i}: ${wgsl_kind(ty)} = ${body};")
+        if ins.op == VIR_OP_PARAM {
+            let pbuf = [0u32; 4]
+            for k in 0u64..n { pbuf[k] = words[ins.payload_start + k] }
+            defaults.push("params[${ins.arg}] = ${wgsl_literal(4u32, pbuf, 0u64)};")
+        }
+        if ins.op == VIR_OP_PUT {
+            if ins.arg >= VIR_FIELD_CUSTOM {
+                for j in 0u64..n {
+                    let target = wgsl_swiz_str(ins.arg - VIR_FIELD_CUSTOM + j.to_u32(), 1u32)
+                    let value = if ty == VIR_BOOL { "select(0.0f, 1.0f, r${i})" }
+                        else if n > 1u64 { "r${i}.${wgsl_swiz_str(j.to_u32(), 1u32)}" }
+                        else { "r${i}" }
+                    lines.push("result.attrs.${target} = ${value};")
+                }
+            } else {
+                lines.push("${wgsl_attr(ins.arg, ty, "result")} = r${i};")
+            }
+        }
+        jset(mut locations[i], "wgslThrough", ju64(lines.len()))
+    }
+    lines.push("return result;")
+    lines.push("}")
+    lines.push("fn ${name}(p: VfxParticle, dt: f32) -> VfxParticle {")
+    lines.push("var params: array<vec4f,16>;")
+    for i in 0u64..defaults.len() { lines.push(defaults[i].clone()) }
+    let rand_tail = if response { ",vec4f(0.0f),array<vec4f,6>()" } else if spawn { ",vec4f(0.0f)" } else { "" }
+    lines.push("return bound_${name}(p,dt,0u,params${rand_tail});")
+    lines.push("}")
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..lines.len() {
+        out.push_str(lines[i])
+        out.push_byte(10u8)
+    }
+    let source = std.text.from_utf8_lossy(out.view_of())
+    let sb: [u8] = source
+    if sb.len() > 65536u64 { fail vfx_err("generated WGSL exceeds 64 KiB") }
+    source
+}
+
+// ============================================================================
+// Public Module Compiler & Parameter Binder (`modules/compiler.rs`)
+// ============================================================================
+
+pub struct CompiledModule {
+    pub program: VirProgram
+    pub report: std.json.Value
+}
+
+/// Resolves symbolic parameter names in `def.inputs` to numeric slot bindings.
+pub fn vir_bind_module(def: std.json.Value, params: std.json.Value) -> std.json.Value fails { VfxError } {
+    let result = jclone(def)
+    let .Some(inputs_v) = jget(result, "inputs") else { return result }
+    match inputs_v {
+        .Object { keys, values } => {
+            let bound_inputs = JObj.new()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let spec = values[i]
+                if !jhas(spec, "param") && !jhas(spec, "slot") {
+                    bound_inputs.put(k, jclone(spec))
+                    continue
+                }
+                match params {
+                    .Object { keys: pkeys, values: pvals } => {
+                        let slot: u64 = if jhas(spec, "param") {
+                            check_fields(spec, "param type")?
+                            let pname = check_string(spec, "param")?
+                            let found: i64 = -1i64
+                            for pi in 0u64..pkeys.len() {
+                                if pkeys[pi] == pname { found = pi.to_i64(); break }
+                            }
+                            if found < 0i64 { fail vfx_err("inputs.${k}: unknown parameter ${pname}") }
+                            found.to_u64()
+                        } else {
+                            let s = check_uint(spec, "slot", 0u32, 0u32, 15u32)?
+                            s.to_u64()
+                        }
+                        if slot >= pvals.len() { fail vfx_err("inputs.${k}: parameter slot exceeds effect declaration") }
+                        let row = pvals[slot]
+                        let rtype = check_text(row, "type", "number")?
+                        let bound = JObj.new()
+                        if rtype == "enum" {
+                            let evals = check_arr(row, "values", 1u64, 256u64)?
+                            let rdef = jget_or_null(row, "default")
+                            let found_e: i64 = -1i64
+                            for ei in 0u64..evals.len() {
+                                if jequal(evals[ei], rdef) { found_e = ei.to_i64(); break }
+                            }
+                            if found_e < 0i64 { fail vfx_err("inputs.${k}: missing enum default") }
+                            bound.put("type", jstr("number"))
+                            bound.put("slot", ju64(slot))
+                            bound.put("default", ju64(found_e.to_u64()))
+                        } else {
+                            let (tname, base_v) = if rtype == "boolean" { ("boolean", jbool(false)) }
+                                else if rtype == "color" { ("color", jvec4([1.0f32, 1.0f32, 1.0f32, 1.0f32])) }
+                                else if rtype == "vector" { ("vec4", jvec4([0.0f32; 4])) }
+                                else if rtype == "number" || rtype == "integer" { ("number", jf32(0.0f32)) }
+                                else { fail vfx_err("inputs.${k}: cannot bind effect parameter type ${rtype}") }
+                            if jget(spec, "type") is .Some(gv) {
+                                let gs = gv.as_str().unwrap_or("")
+                                if gs != tname && !(gs == "vector" && tname == "vec4") {
+                                    fail vfx_err("inputs.${k}: expected ${tname} binding, supplied ${gs}")
+                                }
+                            }
+                            bound.put("type", jstr(tname))
+                            bound.put("slot", ju64(slot))
+                            let dval = match jget(row, "default") { .Some(x) => x, .None => base_v }
+                            bound.put("default", move dval)
+                        }
+                        bound_inputs.put(k, bound.build())
+                    }
+                    _ => fail vfx_err("inputs.${k}: module references missing effect parameters")
+                }
+            }
+            jset(mut result, "inputs", bound_inputs.build())
+        }
+        _ => {}
+    }
+    result
+}
+
+priv fn hex_byte_lower(b: u8) -> str {
+    let hex = "0123456789abcdef"
+    let hb: [u8] = hex
+    let buf: [u8; 2] = [hb[(b >> 4u8).to_u64()], hb[(b & 15u8).to_u64()]]
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Compiles a Psychoscript particle module JSON definition into a validated VIR1 `VirProgram` + WGSL + metadata report.
+pub fn vir_compile_module(def: std.json.Value) -> CompiledModule fails { VfxError } {
+    if !def.is_object() { fail vfx_err("expected module definition object") }
+    if jhas(def, "version") {
+        let _ = check_uint(def, "version", 1u32, 1u32, 1u32)?
+    }
+    if jhas(def, "stage") {
+        let st = check_string(def, "stage")?
+        if st != "update" && st != "particleUpdate" && st != "particleSpawn" && st != "particleEvent" {
+            fail vfx_err("stage expects particleSpawn, particleEvent or particleUpdate")
+        }
+    }
+    let source = check_string(def, "source")?
+    let sb: [u8] = source
+    if sb.len() == 0u64 || sb.len() > 8192u64 { fail vfx_err("source: expected 1–8192 UTF-8 bytes") }
+    if jhas(def, "wgsl") || jhas(def, "kernel") {
+        fail vfx_err("WGSL kernels require a separately validated plugin GPU pass")
+    }
+    check_fields(def, "id version stage source attributes inputs writes")?
+    if jhas(def, "id") { let _ = check_string(def, "id")? }
+
+    let b = vir_declarations(def)?
+    let func_name = parse_function(source, mut b)?
+    let name = match jget(def, "id") {
+        .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => func_name.clone() }
+        .None => func_name.clone()
+    }
+    let nb: [u8] = name
+    if nb.len() == 0u64 || nb.len() > 63u64 { fail vfx_err("id: expected a 1–63 character identifier") }
+    for i in 0u64..nb.len() {
+        let c = nb[i]
+        if !(is_ascii_alnum(c) || c == 95u8 || c == 46u8 || c == 45u8) {
+            fail vfx_err("id: expected a 1–63 character identifier")
+        }
+    }
+    let req_keys = b.required.keys_cloned()
+    for i in 0u64..req_keys.len() {
+        if !b.writes.contains(req_keys[i]) {
+            fail vfx_err("return.${req_keys[i]}: missing declared write")
+        }
+    }
+    if b.writes.is_empty() { fail vfx_err("return: expected a declared output") }
+    if !vir_validate(b.program) { fail vfx_err("compiled instruction did not meet VIR1 validation") }
+
+    let suffix = if vir_is_identifier(name) && !name.starts_with("id_") {
+        name.clone()
+    } else {
+        let s: str = "id_"
+        for i in 0u64..nb.len() { s = "${s}${hex_byte_lower(nb[i])}" }
+        s
+    }
+    let shader_name = "vfx_mod_${suffix}"
+    let stage_raw = check_text(def, "stage", "particleUpdate")?
+    let response = stage_raw == "particleEvent"
+    let spawn = response || stage_raw == "particleSpawn"
+    let shader = wgsl_lower(shader_name, b.program, mut b.locations, spawn, response)?
+
+    let reads_v = Vec.new<std.json.Value>()
+    let rkeys = b.reads.keys_cloned()
+    for i in 0u64..rkeys.len() { reads_v.push(jstr(rkeys[i])) }
+    let writes_v = Vec.new<std.json.Value>()
+    let out_types = JObj.new()
+    let wkeys = b.writes.keys_cloned()
+    for i in 0u64..wkeys.len() {
+        writes_v.push(jstr(wkeys[i]))
+        if b.writes.get_cloned(wkeys[i]) is .Some(tv) { out_types.put(wkeys[i], jstr(tv)) }
+    }
+    let used_v = Vec.new<std.json.Value>()
+    let ukeys = b.used.keys_cloned()
+    for i in 0u64..ukeys.len() { used_v.push(jstr(ukeys[i])) }
+    let slots_obj = JObj.new()
+    let fkeys = b.fields.keys_cloned()
+    for i in 0u64..fkeys.len() {
+        if b.fields.get_view(fkeys[i]) is .Some(fv) {
+            if fv.index >= VIR_FIELD_CUSTOM && fv.index < VIR_FIELD_EVENT_POSITION {
+                let so = JObj.new()
+                so.put("slot", ju32(fv.index - VIR_FIELD_CUSTOM))
+                so.put("type", jstr(vir_type_name(fv.ty)))
+                slots_obj.put(fkeys[i], so.build())
+            }
+        }
+    }
+    let stage_norm = if response { "particleEvent" } else if spawn { "particleSpawn" } else { "particleUpdate" }
+    let lim = JObj.new()
+    lim.put("sourceBytes", ju32(8192u32))
+    lim.put("words", ju32(1024u32))
+    lim.put("registers", ju64(VIR_MAX_OPS))
+    lim.put("attributeLanes", ju32(4u32))
+    lim.put("dynamicInputs", ju32(16u32))
+
+    let rep = JObj.new()
+    rep.put("version", ju32(1u32))
+    rep.put("id", jstr(name))
+    rep.put("sourceName", jstr(func_name))
+    rep.put("stage", jstr(stage_norm))
+    rep.put("ir", jstr("VIR1"))
+    rep.put("bytes", ju32(b.program.words[2u64] * 4u32))
+    rep.put("reservedBytes", ju32(4096u32))
+    rep.put("instructions", ju32(b.program.words[1u64]))
+    rep.put("unitsPerParticle", ju64(b.cost))
+    rep.put("reads", jlist(move reads_v))
+    rep.put("writes", jlist(move writes_v))
+    rep.put("outputTypes", out_types.build())
+    rep.put("inputs", jlist(move used_v))
+    rep.put("attributes", slots_obj.build())
+    rep.put("initial", jvec4(b.initial))
+    rep.put("sourceMap", jlist(move b.locations))
+    rep.put("backends", jstrs(["cpu", "wgsl"]))
+    rep.put("gpuOnly", jbool(false))
+    rep.put("function", jstr(shader_name))
+    rep.put("wgslTypes", jstr(VIR_WGSL_TYPES))
+    rep.put("wgsl", jstr(shader))
+    rep.put("limits", lim.build())
+    CompiledModule { program: move b.program, report: rep.build() }
+}

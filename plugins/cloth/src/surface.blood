@@ -1,0 +1,828 @@
+/// XPBD solver on arbitrary indexed triangle meshes (anisotropic warp/weft/shear,
+/// 4-vertex hinge bending, tearable stitches, 5 anchor modes, skeletal bones, and contacts).
+/// Exact 1:1 `@deterministic` port of `plugins/cloth/src/surface.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@derive(Copy)
+priv struct SurfaceLink {
+    pub a: u64
+    pub b: u64
+    pub l: f32
+    pub alpha: f32
+    pub axis: u64
+    pub lambda: f32
+}
+
+priv fn SurfaceLink.zero() -> SurfaceLink {
+    SurfaceLink { a: 0u64, b: 0u64, l: 0.0f32, alpha: 0.0f32, axis: 0u64, lambda: 0.0f32 }
+}
+
+@derive(Copy)
+priv struct SurfaceBend {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+    pub h: f32
+    pub alpha: f32
+    pub lambda: f32
+}
+
+priv fn SurfaceBend.zero() -> SurfaceBend {
+    SurfaceBend { a: 0u64, b: 0u64, c: 0u64, d: 0u64, h: 0.0f32, alpha: 0.0f32, lambda: 0.0f32 }
+}
+
+@derive(Copy)
+priv struct SurfacePin {
+    pub index: u64
+    pub goal: pe_math.Vec3
+    pub normal: pe_math.Vec3
+    pub point: pe_math.Vec3
+    pub multiplier: pe_math.Vec3
+    pub strength: f32
+    pub gain: f32
+}
+
+priv fn SurfacePin.zero() -> SurfacePin {
+    SurfacePin {
+        index: 0u64, goal: pe_math.Vec3.zero(), normal: pe_math.Vec3.zero(),
+        point: pe_math.Vec3.zero(), multiplier: pe_math.Vec3.zero(),
+        strength: 0.0f32, gain: 0.0f32,
+    }
+}
+
+pub struct SurfaceWork {
+    pub x: Vec<pe_math.Vec3>
+    pub inverse: Vec<f32>
+    pub materials: Vec<[f32; 4]>
+    pub loads: Vec<pe_math.Vec3>
+    pub mount: Vec<pe_math.Vec3>
+    pub pin: Vec<SurfacePin>
+    pub drive_nodes: Vec<u64>
+    pub drive_count: u64
+    pub links: Vec<SurfaceLink>
+    pub folds: Vec<SurfaceBend>
+    pub lambda: Vec<pe_math.Vec3>
+    pub center: Vec<pe_math.Vec3>
+    /// Flattened `n * words` adjacency bitset for self-contact exclusion.
+    pub around: Vec<u32>
+    pub around_words: u64
+    pub collisions: CollisionWorld
+}
+
+pub fn SurfaceWork.new(n: u64, edges: u64, bends: u64, mounts: u64, seams: u64, self_contact: bool) -> SurfaceWork {
+    let words = (n + 31u64) / 32u64
+    SurfaceWork {
+        x: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        inverse: Vec.filled<f32>(n, 0.0f32)
+        materials: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        loads: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        mount: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        pin: Vec.filled<SurfacePin>(n, SurfacePin.zero())
+        drive_nodes: Vec.filled<u64>(n, 0u64)
+        drive_count: 0u64
+        links: Vec.filled<SurfaceLink>(edges, SurfaceLink.zero())
+        folds: Vec.filled<SurfaceBend>(bends, SurfaceBend.zero())
+        lambda: Vec.filled<pe_math.Vec3>(seams, pe_math.Vec3.zero())
+        center: Vec.filled<pe_math.Vec3>(mounts, pe_math.Vec3.zero())
+        around: if self_contact { Vec.filled<u32>(n * words, 0u32) } else { Vec.new<u32>() }
+        around_words: words
+        collisions: CollisionWorld.new(n)
+    }
+}
+
+@deterministic
+pub fn surface_authorized(
+    owner: str,
+    id: str,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    physics: ClothPhysicsWorld,
+) -> bool {
+    let permit = owner == id || match records.get_view(id) {
+        .Some(r) => r.reaction_accept
+        .None => false
+    }
+    if !permit { return false }
+    let .Some(b) = physics.body(id) else { return false }
+    let .Some(p) = physics.pose(id) else { return false }
+    b.kind == .Dynamic && b.enabled && !b.sensor && p.enabled
+}
+
+@deterministic
+priv fn surface_deliver(
+    owner: str,
+    id: str,
+    f: pe_math.Vec3,
+    t: pe_math.Vec3,
+    dt: f32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut physics: ClothPhysicsWorld,
+) -> bool {
+    if !surface_authorized(owner, id, records, physics) { return false }
+    let _ = physics.apply(id, .Impulse { v: f.scale(dt).to_array() })
+    let _ = physics.apply(id, .AngularImpulse { v: t.scale(dt).to_array() })
+    true
+}
+
+@deterministic
+priv fn surface_grain(degrees: f32) -> [f32; 2] {
+    let a = if degrees > 270.0f32 {
+        degrees - 360.0f32
+    } else if degrees > 90.0f32 {
+        degrees - 180.0f32
+    } else {
+        degrees
+    }
+    let x = a * 0.01745329252f32
+    let q = x * x
+    [
+        1.0f32 - q * (0.5f32 - q * (1.0f32 / 24.0f32 - q * (1.0f32 / 720.0f32 - q / 40320.0f32))),
+        x * (1.0f32 - q * (1.0f32 / 6.0f32 - q * (1.0f32 / 120.0f32 - q * (1.0f32 / 5040.0f32 - q / 362880.0f32)))),
+    ]
+}
+
+@deterministic @inline
+priv fn hinge_height(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, d: pe_math.Vec3) -> f32 {
+    vec_unit(b.sub(a).cross(c.sub(a))).dot(d.sub(a))
+}
+
+priv fn bend_mask(d: Data, reg_id: u32) -> Vec<u64> {
+    let s = d.surface
+    let t = d.textile
+    let n = s.vertices.to_u64()
+    // Build compact list of edges in edge_group == reg_id
+    let eg_a = Vec.new<u64>()
+    let eg_b = Vec.new<u64>()
+    for k in 0u64..s.edges.to_u64() {
+        if t.edge_group[k] == reg_id {
+            eg_a.push(s.links[2u64 * k].to_u64())
+            eg_b.push(s.links[2u64 * k + 1u64].to_u64())
+        }
+    }
+    let selected = Vec.new<u64>()
+    for k in 0u64..s.bends.to_u64() {
+        let a = s.hinges[4u64 * k].to_u64()
+        let b = s.hinges[4u64 * k + 1u64].to_u64()
+        let match_reg = a < n && b < n && t.region_id[a] == reg_id && t.region_id[b] == reg_id
+        let match_adj = false
+        if !match_reg {
+            for e in 0u64..eg_a.len() {
+                if (eg_a[e] == a && eg_b[e] == b) || (eg_a[e] == b && eg_b[e] == a) {
+                    match_adj = true
+                    break
+                }
+            }
+        }
+        if match_reg || match_adj { selected.push(k) }
+    }
+    selected
+}
+
+@inline
+priv fn link_target(d: Data, reg_id: u32, k: u64, a: u64, b: u64) -> bool {
+    reg_id == 0u32 || d.textile.edge_group[k] == reg_id || (d.textile.region_id[a] == reg_id && d.textile.region_id[b] == reg_id)
+}
+
+pub fn material_target(d: Data, reg_id: u32, property: u32) -> bool {
+    let s = d.surface
+    if property >= 1u32 && property <= 4u32 {
+        if reg_id == 0u32 { return true }
+        for i in 0u64..s.vertices.to_u64() {
+            if d.textile.region_id[i] == reg_id { return true }
+        }
+        return false
+    }
+    if (property >= 5u32 && property <= 7u32) || property == 9u32 {
+        for k in 0u64..s.edges.to_u64() {
+            if link_target(d, reg_id, k, s.links[2u64 * k].to_u64(), s.links[2u64 * k + 1u64].to_u64()) {
+                return true
+            }
+        }
+        return false
+    }
+    if property == 8u32 {
+        if reg_id == 0u32 { return s.bends != 0u32 }
+        return !bend_mask(d, reg_id).is_empty()
+    }
+    false
+}
+
+@deterministic
+priv fn SurfaceWork.prepare_material(mut w: SurfaceWork, mut p: Sheet, d: Data, h2: f32) fails { ClothError } {
+    let s = d.surface
+    let t = d.textile
+    let n = p.n.to_u64()
+    for i in 0u64..n {
+        w.materials[i] = t.fabric[i]
+        p.masses[i] = 0.0f32
+    }
+    let bend = Vec.with_capacity<f32>(s.bends.to_u64())
+    for k in 0u64..s.bends.to_u64() { bend.push(t.bend[k]) }
+    let link_edits = Vec.new<Edit>()
+    for ei in 0u64..p.edits.len() {
+        let m = p.edits[ei]
+        if m.property == 0u32 { continue }
+        if m.property <= 4u32 {
+            let lane = (m.property - 1u32).to_u64()
+            for i in 0u64..n {
+                if m.region_id == 0u32 || m.region_id == t.region_id[i] {
+                    w.materials[i][lane] = m.value
+                }
+            }
+        } else if m.property == 8u32 {
+            if m.region_id == 0u32 {
+                for k in 0u64..bend.len() { bend[k] = m.value }
+            } else {
+                let bm = bend_mask(d, m.region_id)
+                for j in 0u64..bm.len() { bend[bm[j]] = m.value }
+            }
+        } else {
+            link_edits.push(m)
+        }
+    }
+    let words = w.around_words
+    for j in 0u64..s.triangles.to_u64() {
+        let a = s.faces[3u64 * j].to_u64()
+        let b = s.faces[3u64 * j + 1u64].to_u64()
+        let c = s.faces[3u64 * j + 2u64].to_u64()
+        let x = pe_math.Vec3.from_array(s.rest[a])
+        let portion = vec_len(pe_math.Vec3.from_array(s.rest[b]).sub(x).cross(pe_math.Vec3.from_array(s.rest[c]).sub(x))) * (1.0f32 / 6.0f32)
+        if portion < 1.0e-10f32 { fail cloth_err("cloth indexed triangle is degenerate") }
+        p.masses[a] = p.masses[a] + portion * w.materials[a][0u64]
+        p.masses[b] = p.masses[b] + portion * w.materials[b][0u64]
+        p.masses[c] = p.masses[c] + portion * w.materials[c][0u64]
+        if s.self_contact {
+            let tri: [u64; 3] = [a, b, c]
+            for ui in 0u64..3u64 {
+                let u = tri[ui]
+                for vi in 0u64..3u64 {
+                    let v = tri[vi]
+                    w.around[u * words + v / 32u64] = w.around[u * words + v / 32u64] | (1u32 << (v & 31u64).to_u32())
+                }
+            }
+        }
+    }
+    for i in 0u64..n {
+        let m = p.masses[i]
+        if m < 1.0e-10f32 { fail cloth_err("cloth indexed vertex mass below threshold") }
+        p.stats.mass = p.stats.mass + m
+        w.inverse[i] = 1.0f32 / m
+    }
+    for k in 0u64..s.edges.to_u64() {
+        let a = s.links[2u64 * k].to_u64()
+        let b = s.links[2u64 * k + 1u64].to_u64()
+        let u = s.directions[k][0u64]; let v = s.directions[k][1u64]
+        let g = t.grain[k]
+        let comp = t.compliance[k]
+        for ei in 0u64..link_edits.len() {
+            let m = link_edits[ei]
+            if link_target(d, m.region_id, k, a, b) {
+                if m.property == 9u32 { g = surface_grain(m.value) }
+                if m.property >= 5u32 && m.property <= 7u32 { comp[(m.property - 5u32).to_u64()] = m.value }
+            }
+        }
+        if comp[0u64] < 0.0f32 || comp[0u64] > 25.0f32
+            || comp[1u64] < 0.0f32 || comp[1u64] > 25.0f32
+            || comp[2u64] < 0.0f32 || comp[2u64] > 25.0f32
+        {
+            fail cloth_err("cloth indexed compliance out of [0, 25]")
+        }
+        let x = u * g[0u64] + v * g[1u64]
+        let x2 = pe_math.f32_min(x * x, 1.0f32)
+        let y2 = 1.0f32 - x2
+        let l = vec_len(pe_math.Vec3.from_array(s.rest[a]).sub(pe_math.Vec3.from_array(s.rest[b])))
+        if l < 1.0e-7f32 { fail cloth_err("cloth indexed link length below threshold") }
+        let axis: u64 = if x2 > 0.8f32 { 0u64 } else if x2 < 0.2f32 { 1u64 } else { 2u64 }
+        w.links[k] = SurfaceLink {
+            a, b, l, lambda: 0.0f32, axis,
+            alpha: (x2 * x2 * comp[0u64] + y2 * y2 * comp[1u64] + 2.0f32 * x2 * y2 * comp[2u64]) / h2,
+        }
+    }
+    for k in 0u64..s.bends.to_u64() {
+        let a = s.hinges[4u64 * k].to_u64()
+        let b = s.hinges[4u64 * k + 1u64].to_u64()
+        let c = s.hinges[4u64 * k + 2u64].to_u64()
+        let e = s.hinges[4u64 * k + 3u64].to_u64()
+        let alpha = bend[k]
+        if alpha < 0.0f32 || alpha > 25.0f32 { fail cloth_err("cloth indexed bend compliance out of [0, 25]") }
+        w.folds[k] = SurfaceBend {
+            a, b, c, d: e,
+            alpha: alpha / h2,
+            lambda: 0.0f32,
+            h: hinge_height(
+                pe_math.Vec3.from_array(s.rest[a]),
+                pe_math.Vec3.from_array(s.rest[b]),
+                pe_math.Vec3.from_array(s.rest[c]),
+                pe_math.Vec3.from_array(s.rest[e]),
+            ),
+        }
+    }
+}
+
+priv fn SurfaceWork.prepare_pins(
+    mut w: SurfaceWork,
+    mut p: Sheet,
+    d: Data,
+    h2: f32,
+    shift: pe_math.Vec3,
+    reset: bool,
+    tick: u32,
+    dt: f32,
+    poses: PoseMap,
+    pose_provider: JointPoseTable,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut bone_history: BoneHistory,
+    mut physics: ClothPhysicsWorld,
+) fails { ClothError } {
+    let a = d.anchors
+    let origin = p.origin
+    for i in 0u64..p.n.to_u64() { p.pinned[i] = 0u32 }
+    let mounts = p.mounts.to_u64()
+    let rotations = Vec.filled<[f32; 4]>(mounts, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let bones = Vec.filled<BonePose>(mounts, BonePose.default())
+    for k in 0u64..mounts {
+        let body_id = p.bind[k].body.clone()
+        let .Some(pose) = poses.get(body_id) else {
+            fail cloth_err("cloth anchor target entity ${body_id} has no pose")
+        }
+        w.center[k] = pose.translation.sub(origin)
+        rotations[k] = pose.rotation
+        if p.bind[k].space >= 2u32 && p.bind[k].attached {
+            bones[k] = rig_sample(a, k, body_id, p.bind[k].space, tick, pose_provider, mut bone_history)?
+        }
+        if p.bind[k].queued && !reset && p.bind[k].attached {
+            if !surface_deliver(
+                p.owner, body_id, p.bind[k].reaction, p.bind[k].torque,
+                p.bind[k].scale * dt, records, mut physics,
+            ) {
+                fail cloth_err("cloth manual reaction delivery rejected for body ${body_id}")
+            }
+        }
+        p.bind[k].queued = false
+        p.bind[k].count = 0u32
+        p.bind[k].submitted = false
+        p.bind[k].error = 0.0f32
+        p.bind[k].application = pe_math.Vec3.zero()
+        p.bind[k].reaction = pe_math.Vec3.zero()
+        p.bind[k].torque = pe_math.Vec3.zero()
+    }
+    for i in 0u64..p.n.to_u64() {
+        let index = a.slots[i].to_u64()
+        if index == 0u64 { continue }
+        let k = index - 1u64
+        let attached = p.bind[k].attached
+        let strength = p.bind[k].strength * a.weight[i]
+        if !attached || strength < 1.0e-6f32 { continue }
+        let offset = if p.bind[k].relocated { p.bind[k].point } else { pe_math.Vec3.zero() }
+        let local = pe_math.Vec3.from_array(a.local[i]).add(offset)
+        let normal = pe_math.Vec3.from_array(a.normal[i])
+        let sp = p.bind[k].space
+        let (pt, nv) = if sp == 1u32 {
+            (local.sub(origin).sub(p.rebase), normal)
+        } else if sp >= 2u32 {
+            let tr = bones[k].current
+            (rig_point(tr, local).sub(origin), rig_normal(tr, normal))
+        } else {
+            (w.center[k].add(rotate_xyzw(local, rotations[k])), rotate_xyzw(normal, rotations[k]))
+        }
+        w.pin[i].index = index
+        w.pin[i].point = pt
+        w.pin[i].strength = strength
+        w.pin[i].normal = vec_unit(nv)
+        if reset {
+            p.target[i] = pt
+        } else if sp >= 2u32 && !p.bind[k].relocated {
+            p.target[i] = rig_point(bones[k].previous, local).sub(origin)
+        } else {
+            p.target[i] = p.target[i].add(shift)
+        }
+        let gain = p.bind[k].compliance / h2 + w.inverse[i] * (1.0f32 - strength) / strength
+        w.pin[i].gain = gain
+        if p.bind[k].mode == 0u32 && gain < 1.0e-6f32 {
+            w.inverse[i] = 0.0f32
+            p.pinned[i] = 1u32
+            p.m.fixed += 1u32
+            if reset { p.x[i] = pt }
+        } else {
+            w.drive_nodes[w.drive_count] = i
+            w.drive_count += 1u64
+        }
+    }
+}
+
+@deterministic
+priv fn SurfaceWork.integrate_air(
+    mut w: SurfaceWork,
+    mut p: Sheet,
+    d: Data,
+    c: PanelFabric,
+    dt: f32,
+    seconds: f32,
+    gravity: pe_math.Vec3,
+    wind_coupling: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+) {
+    let s = d.surface
+    let n_tris = s.triangles.to_u64()
+    let spatial = !vec3_is_zero(c.climate) || c.advection > 0.0f32
+    let baseline = vec_limit(c.wind, 48.0f32)
+    if spatial { p.stats.samples = s.triangles }
+    for i in 0u64..p.n.to_u64() {
+        w.loads[i] = gravity.scale(p.masses[i])
+    }
+    for j in 0u64..n_tris {
+        let a = s.faces[j * 3u64].to_u64()
+        let b = s.faces[j * 3u64 + 1u64].to_u64()
+        let e = s.faces[j * 3u64 + 2u64].to_u64()
+        let (raw, wind) = if spatial {
+            let pt = p.origin.add(p.x[a].add(p.x[b]).add(p.x[e]).scale(1.0f32 / 3.0f32))
+            let sample = sample_air(pt, seconds, stage, atmo)
+            let rw = combine_wind(c, sample, wind_coupling)
+            (rw, vec_limit(rw, 48.0f32))
+        } else {
+            (c.wind, baseline)
+        }
+        let rel = wind.sub(p.v[a].add(p.v[b]).add(p.v[e]).scale(1.0f32 / 3.0f32))
+        let cross = p.x[b].sub(p.x[a]).cross(p.x[e].sub(p.x[a]))
+        let magnitude = vec_len(cross)
+        let n = cross.scale(1.0f32 / pe_math.f32_max(magnitude, 1.0e-9f32))
+        let area = magnitude * 0.5f32
+        let rho = (w.materials[a][0u64] + w.materials[b][0u64] + w.materials[e][0u64]) / 3.0f32
+        let vn = rel.dot(n)
+        let tang = rel.sub(n.scale(vn))
+        let vt = vec_len(tang)
+        let k = 0.6125f32 * c.pressure * std.f32.abs(vn)
+        let skin = 0.6125f32 * c.skin * vt
+        let normal_f = vn * k / (1.0f32 + dt * k / rho)
+        let slide = skin / (1.0f32 + dt * skin / rho)
+        let force = n.scale(normal_f).add(tang.scale(slide))
+        if s.lift != 0.0f32 {
+            let airfoil = vec_unit(n.scale(rel.length_squared()).sub(rel.scale(vn)))
+            let lift = 0.6125f32 * s.lift * vn * vt
+            force = force.add(airfoil.scale(lift))
+        }
+        force = force.scale(area)
+        let share = force.scale(1.0f32 / 3.0f32)
+        w.loads[a] = w.loads[a].add(share)
+        w.loads[b] = w.loads[b].add(share)
+        w.loads[e] = w.loads[e].add(share)
+        if spatial {
+            p.m.wind = p.m.wind.add(wind.scale(area))
+            p.m.requested = p.m.requested.add(raw.scale(area))
+            if raw.length_squared() > 2304.0f32 { p.m.clipped = p.m.clipped | 1u32 }
+        }
+        p.m.air = p.m.air.add(force)
+        p.m.area = p.m.area + area
+        p.m.pascals = p.m.pascals + std.f32.abs(normal_f) * area
+    }
+    let inv = 1.0f32 / pe_math.f32_max(p.m.area, 1.0e-9f32)
+    if spatial {
+        p.m.wind = p.m.wind.scale(inv)
+        p.m.requested = p.m.requested.scale(inv)
+    } else {
+        p.m.wind = baseline
+        p.m.requested = c.wind
+        p.m.clipped = if c.wind.length_squared() > 2304.0f32 { 1u32 } else { 0u32 }
+    }
+    p.m.pascals = p.m.pascals * inv
+}
+
+@deterministic @inline
+priv fn SurfaceWork.add_corr(mut w: SurfaceWork, i: u64, force: pe_math.Vec3) {
+    if w.inverse[i] == 0.0f32 {
+        w.mount[i] = w.mount[i].add(force)
+    } else {
+        w.x[i] = w.x[i].add(force.scale(w.inverse[i]))
+    }
+}
+
+@deterministic
+priv fn SurfaceWork.solve_lengths(mut w: SurfaceWork, n: u64, reverse: bool) {
+    for j in 0u64..n {
+        let k = if reverse { n - 1u64 - j } else { j }
+        let lk = w.links[k]
+        let sum = w.inverse[lk.a] + w.inverse[lk.b]
+        if sum == 0.0f32 { continue }
+        let d = w.x[lk.b].sub(w.x[lk.a])
+        let dist = pe_math.f32_max(vec_len(d), 1.0e-7f32)
+        let delta = (lk.l - dist - lk.alpha * lk.lambda) / (sum + lk.alpha)
+        w.links[k].lambda = lk.lambda + delta
+        let force = d.scale(delta / dist)
+        w.add_corr(lk.a, force.neg())
+        w.add_corr(lk.b, force)
+    }
+}
+
+@deterministic
+priv fn SurfaceWork.solve_bend(mut w: SurfaceWork, n: u64, reverse: bool) {
+    for j in 0u64..n {
+        let k = if reverse { n - 1u64 - j } else { j }
+        let bd = w.folds[k]
+        let e = w.x[bd.b].sub(w.x[bd.a])
+        let q = w.x[bd.c].sub(w.x[bd.a])
+        let r = w.x[bd.d].sub(w.x[bd.a])
+        let e2 = e.length_squared()
+        if e2 < 1.0e-12f32 { continue }
+        let cross = e.cross(q)
+        let l = vec_len(cross)
+        if l < 1.0e-9f32 { continue }
+        let normal = cross.scale(1.0f32 / l)
+        let wc = pe_math.f32_clamp(e.cross(r).dot(cross) / (l * l), -8.0f32, 8.0f32)
+        let wb = pe_math.f32_clamp((e.dot(r) - wc * e.dot(q)) / e2, -8.0f32, 8.0f32)
+        let wa = 1.0f32 - wc - wb
+        let sum = w.inverse[bd.d]
+            + w.inverse[bd.a] * wa * wa
+            + w.inverse[bd.b] * wb * wb
+            + w.inverse[bd.c] * wc * wc
+        if sum < 1.0e-9f32 { continue }
+        let dl = (bd.h - normal.dot(r) - bd.alpha * bd.lambda) / (sum + bd.alpha)
+        w.folds[k].lambda = bd.lambda + dl
+        let force = normal.scale(dl)
+        w.add_corr(bd.a, force.scale(-wa))
+        w.add_corr(bd.b, force.scale(-wb))
+        w.add_corr(bd.c, force.scale(-wc))
+        w.add_corr(bd.d, force)
+    }
+}
+
+@deterministic
+priv fn SurfaceWork.solve_stitches(mut w: SurfaceWork, mut p: Sheet, d: Data, h2: f32) {
+    for k in 0u64..p.seams.to_u64() {
+        if p.weld[k].cause != 0u32 { continue }
+        let i = p.weld[k].a.to_u64()
+        let j = p.weld[k].b.to_u64()
+        let sum = w.inverse[i] + w.inverse[j]
+        if sum <= 0.0f32 { continue }
+        let alpha = d.stitches.compliance[k] / h2
+        let dl = w.x[i].sub(w.x[j]).sub(w.lambda[k].scale(alpha)).scale(1.0f32 / (sum + alpha))
+        w.lambda[k] = w.lambda[k].add(dl)
+        p.weld[k].tension = pe_math.f32_max(p.weld[k].tension, vec_len(w.lambda[k]) / h2)
+        w.add_corr(i, dl.neg())
+        w.add_corr(j, dl)
+    }
+}
+
+@deterministic
+priv fn SurfaceWork.solve_drives(mut w: SurfaceWork, p: Sheet, d: Data) {
+    for j in 0u64..w.drive_count {
+        let i = w.drive_nodes[j]
+        let pin = w.pin[i]
+        let k = pin.index - 1u64
+        let mode = p.bind[k].mode
+        let dist_lim = p.bind[k].distance
+        let rel = pin.goal.sub(w.x[i])
+        let correction = if mode == 1u32 || mode == 4u32 {
+            let l = vec_len(rel)
+            if l <= dist_lim { continue }
+            rel.scale(1.0f32 - dist_lim / l)
+        } else if mode == 3u32 {
+            let radius = d.anchors.params[k][2u64]
+            let center = pin.goal.sub(pin.normal.scale(d.anchors.params[k][3u64] + radius))
+            let diff = w.x[i].sub(center)
+            let len = vec_len(diff)
+            if len >= radius { continue }
+            if len < 1.0e-7f32 { pin.normal.scale(radius) } else { diff.scale(radius / len - 1.0f32) }
+        } else {
+            rel
+        }
+        let gain = pin.gain
+        let dl = correction.sub(pin.multiplier.scale(gain)).scale(1.0f32 / (w.inverse[i] + gain))
+        w.pin[i].multiplier = pin.multiplier.add(dl)
+        w.x[i] = w.x[i].add(dl.scale(w.inverse[i]))
+        w.mount[i] = w.mount[i].sub(dl)
+    }
+}
+
+@deterministic
+priv fn SurfaceWork.integrate_phase(
+    mut w: SurfaceWork,
+    mut p: Sheet,
+    d: Data,
+    c: PanelFabric,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    terrain: ClothTerrain,
+    mut physics: ClothPhysicsWorld,
+    phase: u32,
+    h: f32,
+    h2: f32,
+) {
+    let n = p.n.to_u64()
+    let f = (phase + 1u32).to_f32() / p.substeps.to_f32()
+    for i in 0u64..n { w.mount[i] = pe_math.Vec3.zero() }
+    if phase > 0u32 {
+        for k in 0u64..w.lambda.len() { w.lambda[k] = pe_math.Vec3.zero() }
+        for k in 0u64..d.surface.edges.to_u64() { w.links[k].lambda = 0.0f32 }
+        for k in 0u64..d.surface.bends.to_u64() { w.folds[k].lambda = 0.0f32 }
+    }
+    for i in 0u64..n {
+        if w.pin[i].index != 0u64 {
+            w.pin[i].goal = p.target[i].add(w.pin[i].point.sub(p.target[i]).scale(f))
+            w.pin[i].multiplier = pe_math.Vec3.zero()
+        }
+        if w.inverse[i] == 0.0f32 {
+            w.x[i] = w.pin[i].goal
+        } else {
+            let decay = 1.0f32 / (1.0f32 + h * w.materials[i][3u64])
+            let delta = p.v[i].scale(h * decay).add(w.loads[i].scale(h2 * w.inverse[i]))
+            if delta.length_squared() > 0.25f32 { p.stats.clipped = 1u32 }
+            w.x[i] = p.x[i].add(vec_limit(delta, 0.5f32))
+        }
+    }
+    for sweep in 0u32..p.iterations {
+        let rev = (sweep & 1u32) != 0u32
+        w.solve_lengths(d.surface.edges.to_u64(), rev)
+        w.solve_bend(d.surface.bends.to_u64(), rev)
+        w.solve_drives(p, d)
+        w.solve_stitches(mut p, d, h2)
+    }
+    collision_resolve(mut w, mut p, c, d.surface, phase, h, records, mut physics, terrain)
+    let ratio = 1.0f32 / p.substeps.to_f32()
+    for i in 0u64..n {
+        let velocity = w.x[i].sub(p.x[i]).scale(1.0f32 / h)
+        let pin = w.pin[i]
+        if pin.index != 0u64 {
+            let bi = pin.index - 1u64
+            let load = w.mount[i].scale(1.0f32 / h2)
+            if w.inverse[i] == 0.0f32 {
+                load = load.add(w.loads[i]).sub(velocity.sub(p.v[i]).scale(p.masses[i] / h))
+            }
+            let averaged = load.scale(ratio)
+            p.bind[bi].reaction = p.bind[bi].reaction.add(averaged)
+            p.bind[bi].torque = p.bind[bi].torque.add(w.x[i].sub(w.center[bi]).cross(averaged))
+            p.bind[bi].application = p.bind[bi].application.add(w.x[i].scale(ratio))
+            if phase == 0u32 { p.bind[bi].count += 1u32 }
+            let error = vec_len(w.x[i].sub(pin.goal))
+            p.bind[bi].error = pe_math.f32_max(p.bind[bi].error, error)
+            if w.inverse[i] == 0.0f32 {
+                p.stats.pin_error = pe_math.f32_max(p.stats.pin_error, error)
+            }
+        }
+        let hit = w.collisions.hit[i]
+        if hit.depth > 0.0f32 {
+            let rel = velocity.sub(hit.motion)
+            let normal_v = rel.dot(hit.normal)
+            let tangent = rel.sub(hit.normal.scale(normal_v))
+            let slip = pe_math.f32_min(
+                w.materials[i][2u64] * hit.depth / (h * pe_math.f32_max(vec_len(tangent), 1.0e-6f32)),
+                1.0f32,
+            )
+            velocity = hit.motion
+                .add(hit.normal.scale(pe_math.f32_max(normal_v, 0.0f32)))
+                .add(tangent.scale(1.0f32 - slip))
+                .add(w.collisions.exchange[i])
+        }
+        if velocity.length_squared() > 2304.0f32 { p.stats.clipped = 1u32 }
+        p.v[i] = vec_limit(velocity, 48.0f32)
+        p.x[i] = w.x[i]
+        if phase + 1u32 == p.substeps { p.target[i] = pin.point }
+    }
+}
+
+priv fn SurfaceWork.finish_step(
+    w: SurfaceWork,
+    mut p: Sheet,
+    d: Data,
+    c: PanelFabric,
+    tick: u32,
+    dt: f32,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    mut physics: ClothPhysicsWorld,
+    mut normal: Vec<pe_math.Vec3>,
+) fails { ClothError } {
+    let s = d.surface
+    for k in 0u64..p.mounts.to_u64() {
+        if p.bind[k].count == 0u32 { continue }
+        p.bind[k].application = p.origin.add(p.bind[k].application.scale(1.0f32 / p.bind[k].count.to_f32()))
+        if p.bind[k].reaction.length_squared() > 2.5e9f32 || p.bind[k].torque.length_squared() > 1.0e10f32 {
+            p.stats.clipped = 1u32
+        }
+        p.bind[k].reaction = vec_limit(p.bind[k].reaction, 50_000.0f32)
+        p.bind[k].torque = vec_limit(p.bind[k].torque, 100_000.0f32)
+        p.m.reaction = p.m.reaction.add(p.bind[k].reaction)
+        p.m.torque = p.m.torque.add(p.bind[k].torque).add(w.center[k].cross(p.bind[k].reaction))
+        if p.bind[k].automatic && c.transfer > 0.0f32 && p.stats.teleported == 0u32 {
+            let body_id = p.bind[k].body.clone()
+            if !surface_deliver(p.owner, body_id, p.bind[k].reaction, p.bind[k].torque, c.transfer * dt, records, mut physics) {
+                fail cloth_err("cloth automatic reaction delivery rejected for body ${body_id}")
+            }
+            p.bind[k].submitted = true
+            p.m.transferred = 1u32
+        }
+    }
+    p.m.reaction = vec_limit(p.m.reaction, 50_000.0f32)
+    p.m.torque = vec_limit(p.m.torque, 100_000.0f32)
+    for k in 0u64..s.edges.to_u64() {
+        let e = w.links[k]
+        let ext = pe_math.f32_max(vec_len(p.x[e.a].sub(p.x[e.b])) / e.l - 1.0f32, 0.0f32)
+        p.strain[e.a] = pe_math.f32_max(p.strain[e.a], ext)
+        p.strain[e.b] = pe_math.f32_max(p.strain[e.b], ext)
+        p.m.strain[e.axis] = pe_math.f32_max(p.m.strain[e.axis], ext)
+    }
+    for j in 0u64..s.triangles.to_u64() {
+        let a = s.faces[j * 3u64].to_u64()
+        let b = s.faces[j * 3u64 + 1u64].to_u64()
+        let e = s.faces[j * 3u64 + 2u64].to_u64()
+        let area = p.x[b].sub(p.x[a]).cross(p.x[e].sub(p.x[a]))
+        normal[a] = normal[a].add(area)
+        normal[b] = normal[b].add(area)
+        normal[e] = normal[e].add(area)
+    }
+    for i in 0u64..p.n.to_u64() {
+        p.m.center = p.m.center.add(p.x[i].scale(p.masses[i]))
+        p.m.kinetic = p.m.kinetic + 0.5f32 * p.masses[i] * p.v[i].length_squared()
+        p.m.speed = pe_math.f32_max(p.m.speed, p.v[i].length_squared())
+        if p.depth[i] > 0.0f32 { p.m.contacts += 1u32 }
+        p.m.depth = pe_math.f32_max(p.m.depth, p.depth[i])
+        normal[i] = vec_unit(normal[i])
+    }
+    p.m.speed = sqrt_f32(p.m.speed)
+    p.m.center = p.origin.add(p.m.center.scale(1.0f32 / pe_math.f32_max(p.stats.mass, 1.0e-10f32)))
+    for k in 0u64..p.seams.to_u64() {
+        let a = p.weld[k].a.to_u64()
+        let b = p.weld[k].b.to_u64()
+        p.weld[k].gap = vec_len(p.x[a].sub(p.x[b]))
+        p.m.opening = pe_math.f32_max(p.m.opening, p.weld[k].gap)
+        p.m.tension = pe_math.f32_max(p.m.tension, p.weld[k].tension)
+        let threshold = d.stitches.load[k]
+        if p.weld[k].cause == 0u32 {
+            p.weld[k].over = if threshold > 0.0f32 && p.weld[k].tension > threshold {
+                p.weld[k].over + 1u32
+            } else {
+                0u32
+            }
+        }
+    }
+    for k in 0u64..p.seams.to_u64() {
+        let weld = p.weld[k]
+        if weld.over >= weld.duration && weld.cause == 0u32 {
+            p.tear(k, tick, 2u32)
+        }
+    }
+}
+
+pub fn surface_advance(
+    mut p: Sheet,
+    c: PanelFabric,
+    d: Data,
+    tick: u32,
+    dt: f32,
+    seconds: f32,
+    gravity: pe_math.Vec3,
+    wind_coupling: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    pose_provider: JointPoseTable,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    extra_colliders: [Obstacle],
+    pose: EntityPose,
+    poses: PoseMap,
+    mut bone_history: BoneHistory,
+    mut physics: ClothPhysicsWorld,
+    layout: SheetLayout,
+    mut out: Vec<[u32; 4]>,
+    mut normal: Vec<pe_math.Vec3>,
+) -> pe_math.Vec3 fails { ClothError } {
+    let s = d.surface
+    let n = p.n.to_u64()
+    let w = SurfaceWork.new(n, s.edges.to_u64(), s.bends.to_u64(), p.mounts.to_u64(), p.seams.to_u64(), s.self_contact)
+    let h = dt / p.substeps.to_f32()
+    let h2 = h * h
+    let origin = pose.translation.add(rotate_xyzw(c.offset, pose.rotation))
+    let rebase = pe_math.Vec3.from_array(s.rebase)
+    let prior = p.origin.add(p.rebase.sub(rebase))
+    let shift = prior.sub(origin)
+    let jump = p.tick != 0u32 && (p.restart || shift.length_squared() > s.teleport * s.teleport)
+    let reset = p.tick == 0u32 || jump
+    p.restart = false
+    p.stats.teleported = if jump { 1u32 } else { 0u32 }
+    p.origin = origin
+    p.rebase = rebase
+    p.m = Metrics.default()
+    for i in 0u64..n { p.depth[i] = 0.0f32; p.strain[i] = 0.0f32 }
+    for k in 0u64..p.seams.to_u64() { p.weld[k].tension = 0.0f32 }
+    for i in 0u64..n {
+        if reset {
+            p.x[i] = rotate_xyzw(rotate_xyzw(pe_math.Vec3.from_array(s.rest[i]), c.rotation), pose.rotation)
+            p.v[i] = pe_math.Vec3.zero()
+        } else {
+            out[layout.off_before + i] = pack_vec4_bits(p.x[i], 0.0f32)
+            p.x[i] = p.x[i].add(shift)
+        }
+    }
+    w.prepare_material(mut p, d, h2)?
+    w.prepare_pins(mut p, d, h2, shift, reset, tick, dt, poses, pose_provider, records, mut bone_history, mut physics)?
+    if reset {
+        for i in 0u64..n {
+            out[layout.off_before + i] = pack_vec4_bits(p.x[i], 0.0f32)
+        }
+    }
+    w.integrate_air(mut p, d, c, dt, seconds, gravity, wind_coupling, stage, atmo)
+    w.collisions.init(mut p, c, s, shift, reset, tick, records, physics, extra_colliders)?
+    for phase in 0u32..p.substeps {
+        w.integrate_phase(mut p, d, c, records, stage.terrain, mut physics, phase, h, h2)
+    }
+    w.finish_step(mut p, d, c, tick, dt, records, mut physics, mut normal)?
+    p.tick = tick
+    if reset { origin } else { prior }
+}

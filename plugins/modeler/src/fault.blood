@@ -1,0 +1,211 @@
+/// Instructive modeler faults (`Fault`) with DoS-bounded truncation (`brief`) and
+/// Levenshtein "did you mean" suggestions (`nearest`).
+/// 1:1 port of `plugins/modeler/src/kernel/fault.rs` (`f51dca77f`).
+namespace pe_modeler
+
+priv const MAX_WORD: u64 = 80u64
+priv const MAX_WORDS: u64 = 5_000u64
+
+/// Error raised by modeler kernel and recipe operations.
+/// States what was received, what is allowed, and one concrete change that would work.
+@derive(Eq, Show)
+pub struct Fault {
+    pub code: str
+    pub message: str
+    pub fix: str
+    pub part: Option<str>
+    pub line: Option<u32>
+    pub logs: Vec<str>
+}
+
+pub fn Fault.new(code: str, message: str) -> Fault {
+    Fault {
+        code: code.clone()
+        message: message.clone()
+        fix: ""
+        part: .None
+        line: .None
+        logs: Vec.new<str>()
+    }
+}
+
+pub fn Fault.with_fix(move f: Fault, fix: str) -> Fault {
+    f.fix = fix.clone()
+    f
+}
+
+pub fn Fault.with_part(move f: Fault, part: str) -> Fault {
+    if f.part is .None {
+        f.part = .Some(part.clone())
+    }
+    f
+}
+
+pub fn Fault.with_line(move f: Fault, line: Option<u32>) -> Fault {
+    if f.line is .None {
+        f.line = line
+    }
+    f
+}
+
+pub fn Fault.with_logs(move f: Fault, printed: [str]) -> Fault {
+    let start = if printed.len() > 20u64 { printed.len() - 20u64 } else { 0u64 }
+    let out = Vec.with_capacity<str>(printed.len() - start)
+    for i in start..printed.len() {
+        out.push(truncate_utf8(printed[i], 200u64))
+    }
+    f.logs = move out
+    f
+}
+
+/// Shorten arbitrarily huge strings (e.g. from hostile recipes) so fault messages remain bounded.
+pub fn Fault.short(move f: Fault) -> Fault {
+    f.message = brief(f.message, 4_000u64)
+    f.fix = brief(f.fix, 1_000u64)
+    if f.part is .Some(p) {
+        f.part = .Some(brief(p, 200u64))
+    }
+    f
+}
+
+pub fn Fault.display(f: Fault) -> str {
+    if f.fix.is_empty() {
+        "${f.code}: ${f.message}"
+    } else {
+        "${f.code}: ${f.message} Try: ${f.fix}"
+    }
+}
+
+pub fn Fault.to_json(f: Fault) -> std.json.Value {
+    let keys = Vec.new<str>()
+    let values = Vec.new<std.json.Value>()
+    keys.push("code"); values.push(std.json.Value.Str { value: f.code.clone() })
+    keys.push("message"); values.push(std.json.Value.Str { value: f.message.clone() })
+    if !f.fix.is_empty() {
+        keys.push("fix"); values.push(std.json.Value.Str { value: f.fix.clone() })
+    }
+    if f.part is .Some(p) {
+        keys.push("part"); values.push(std.json.Value.Str { value: p.clone() })
+    }
+    if f.line is .Some(l) {
+        keys.push("line"); values.push(std.json.Value.Number { value: std.json.Number { text: "${l}" } })
+    }
+    if !f.logs.is_empty() {
+        let arr = Vec.with_capacity<std.json.Value>(f.logs.len())
+        for i in 0u64..f.logs.len() {
+            arr.push(std.json.Value.Str { value: f.logs[i].clone() })
+        }
+        keys.push("logs"); values.push(std.json.Value.List { items: move arr.items })
+    }
+    std.json.Value.Object { keys: move keys.items, values: move values.items }
+}
+
+@deterministic
+priv fn is_utf8_char_boundary(bytes: [u8], i: u64) -> bool {
+    if i == 0u64 || i >= bytes.len() { return true }
+    (bytes[i] & 0xc0u8) != 0x80u8
+}
+
+@deterministic
+priv fn slice_utf8_safe(text: str, from: u64, to: u64) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let a = if from > n { n } else { from }
+    let b = if to > n { n } else { to }
+    if a >= b { return "" }
+    let out = Vec.with_capacity<u8>(b - a)
+    for i in a..b { out.push(bytes[i]) }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => text.clone() }
+}
+
+@deterministic
+pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    let bytes: [u8] = text
+    if bytes.len() <= max_bytes { return text.clone() }
+    let end = max_bytes
+    while end > 0u64 && !is_utf8_char_boundary(bytes, end) {
+        end -= 1u64
+    }
+    slice_utf8_safe(text, 0u64, end)
+}
+
+/// Text of any length, shortened to at most `most` bytes while keeping both ends.
+@deterministic
+pub fn brief(text: str, most: u64) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n <= most { return text.clone() }
+    let half = most / 2u64
+    let head = half
+    while head > 0u64 && !is_utf8_char_boundary(bytes, head) {
+        head -= 1u64
+    }
+    let tail = if n > half { n - half } else { 0u64 }
+    while tail < n && !is_utf8_char_boundary(bytes, tail) {
+        tail += 1u64
+    }
+    let h = slice_utf8_safe(text, 0u64, head)
+    let t = slice_utf8_safe(text, tail, n)
+    "${h} ... ${t}"
+}
+
+@deterministic
+priv fn ascii_lower_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    out
+}
+
+@deterministic
+priv fn levenshtein_bytes(a: [u8], b: [u8]) -> u64 {
+    let bl = b.len()
+    let row = Vec.with_capacity<u64>(bl + 1u64)
+    for j in 0u64..=bl { row.push(j) }
+    for i in 0u64..a.len() {
+        let diag = row[0u64]
+        row[0u64] = i + 1u64
+        for j in 0u64..bl {
+            let above = row[j + 1u64]
+            let cost: u64 = if a[i] == b[j] { 0u64 } else { 1u64 }
+            let del = above + 1u64
+            let ins = row[j] + 1u64
+            let sub = diag + cost
+            let best = if del < ins { del } else { ins }
+            row[j + 1u64] = if sub < best { sub } else { best }
+            diag = above
+        }
+    }
+    row[bl]
+}
+
+/// Closest allowed word for "did you mean" hints; bounded against huge inputs.
+@deterministic
+pub fn nearest(word: str, options: [str]) -> Option<str> {
+    let wb: [u8] = word
+    if wb.len() > MAX_WORD { return .None }
+    let wl = ascii_lower_bytes(word)
+    let limit = if options.len() < MAX_WORDS { options.len() } else { MAX_WORDS }
+    let best_found = false
+    let best_dist: u64 = 0u64
+    let best_word: str = ""
+    for i in 0u64..limit {
+        let opt = options[i]
+        let ob: [u8] = opt
+        if ob.len() > MAX_WORD { continue }
+        let ol = ascii_lower_bytes(opt)
+        let d = levenshtein_bytes(wl.view_of(), ol.view_of())
+        let max_len = if ob.len() > wb.len() { ob.len() } else { wb.len() }
+        if d <= 1u64 + max_len / 3u64 {
+            if !best_found || d < best_dist {
+                best_found = true
+                best_dist = d
+                best_word = opt.clone()
+            }
+        }
+    }
+    if best_found { .Some(move best_word) } else { .None }
+}

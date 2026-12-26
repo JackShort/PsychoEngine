@@ -1,0 +1,1660 @@
+/// Unified pure-Blood authoring & cooker plugin (`FluidsAuthorPlugin: pe_plugin.AuthorPlugin`).
+///
+/// 1:1 port of `plugins/fluids/src/author.rs` (`f51dca77f`):
+/// - All 7 cooker commands (`fluids.describe`, `fluids.create`, `fluids.edit`,
+///   `fluids.translate`, `fluids.validate`, `fluids.budget`, `fluids.compile`)
+/// - All 3 project authoring commands (`fluids.configure`, `fluids.clear`, `fluids.inspect`)
+///   with `pe_plugin.Grant` enforcement (`Read`, `Stage`)
+/// - All 5 `@component` schemas (`fluids.Domain`, `fluids.Emitter`, `fluids.Collider`,
+///   `fluids.Field`, `fluids.Watcher`)
+/// - All 9 embedded presets (`fire`, `flood`, `fountain`, `volcano`, `vortex`,
+///   `campfire`, `blaze`, `burst`, `mud`), atomic JSON Pointer patching + SHA-256
+///   `expected` verification, world-space translation, CFL/work/GPU budget estimation,
+///   and detailed 3D GPU grid planning.
+namespace pe_fluids
+
+pub const COOK_LIMIT: u64 = 512u64 * 1024u64 * 1024u64
+pub const WORK_LIMIT: u64 = NATIVE_WORK_CEILING
+
+pub const PRESETS: [str; 9] = [
+    "fire", "flood", "fountain", "volcano", "vortex", "campfire", "blaze", "burst", "mud",
+]
+
+priv const SOLVER_NAMES: [str; 5] = ["gas2d", "gas3d", "shallow", "flip2d", "flip3d"]
+priv const MODE_NAMES: [str; 3] = ["visual", "gameplay", "combined"]
+priv const INPUT_GROUPS: [(str, str); 5] = [
+    ("emitters", "emitter"),
+    ("drains", "drain"),
+    ("colliders", "collider"),
+    ("fields", "field"),
+    ("watchers", "watch"),
+]
+priv const GPU_LIMITS: [(str, u64); 4] = [
+    ("bytes", 16u64 * 1024u64 * 1024u64 * 1024u64),
+    ("passes", 4096u64),
+    ("invocations", 1_073_741_824u64),
+    ("vertices", 1_073_741_824u64),
+]
+
+// ============================================================================
+// Embedded Presets, Material Library, and Schema Data
+// ============================================================================
+
+pub fn preset(name: str) -> std.json.Value fails { FluidsError } {
+    let raw = if name == "fire" { PRESET_FIRE_JSON }
+        else if name == "flood" { PRESET_FLOOD_JSON }
+        else if name == "fountain" { PRESET_FOUNTAIN_JSON }
+        else if name == "volcano" { PRESET_VOLCANO_JSON }
+        else if name == "vortex" { PRESET_VORTEX_JSON }
+        else if name == "campfire" { PRESET_CAMPFIRE_JSON }
+        else if name == "blaze" { PRESET_BLAZE_JSON }
+        else if name == "burst" { PRESET_BURST_JSON }
+        else if name == "mud" { PRESET_MUD_JSON }
+        else { fail fluid_err("unknown Fluids preset \"$name\"") }
+    parse_json_str(raw)?
+}
+
+pub fn stock_raw() -> std.json.Value {
+    std.json.Value.parse(MATERIALS_JSON) catch { std.json.Bad { .. } => jobj_empty() }
+}
+
+pub fn field_schema() -> std.json.Value {
+    let fields = std.json.Value.parse(FIELDS_JSON) catch { std.json.Bad { .. } => jobj_empty() }
+    if jget(fields, "create") is .Some(cr) {
+        if jget(cr, "resolution") is .Some(res) {
+            jset(mut res, "max", ju64(MAX_RESOLUTION_AXIS))
+            jset(mut cr, "resolution", move res)
+        }
+        if jget(cr, "particles") is .Some(par) {
+            jset(mut par, "max", ju64(MAX_PARCELS))
+            jset(mut cr, "particles", move par)
+        }
+        jset(mut fields, "create", move cr)
+    }
+    if jget(fields, "detail") is .Some(det) {
+        let bm = JObj.new()
+        bm.put("default", ju32(DEFAULT_DETAIL_BRICKS))
+        bm.put("min", ju32(MIN_DETAIL_BRICKS))
+        bm.put("max", ju32(MAX_DETAIL_BRICKS))
+        bm.put("type", jstr("u32"))
+        jset(mut det, "bricks", bm.build())
+        let pm = JObj.new()
+        pm.put("default", ju32(DEFAULT_DETAIL_PARTICLES))
+        pm.put("min", ju32(MIN_DETAIL_PARTICLES))
+        pm.put("max", ju32(MAX_DETAIL_PARTICLES))
+        pm.put("type", jstr("u32"))
+        jset(mut det, "particles", pm.build())
+        jset(mut fields, "detail", move det)
+    }
+    fields
+}
+
+priv fn resources_raw() -> std.json.Value {
+    std.json.Value.parse(RESOURCES_JSON) catch { std.json.Bad { .. } => jobj_empty() }
+}
+
+priv fn tools_raw() -> std.json.Value {
+    std.json.Value.parse(TOOLS_JSON) catch { std.json.Bad { .. } => jobj_empty() }
+}
+
+// ============================================================================
+// Validation & JSON Pointer Patching Helpers
+// ============================================================================
+
+priv fn check_obj(v: std.json.Value, path: str) fails { FluidsError } {
+    if !v.is_object() { fail fluid_err("$path expects an object") }
+}
+
+priv fn check_keys(v: std.json.Value, path: str, allowed: [str]) fails { FluidsError } {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok = for j in 0u64..allowed.len() {
+                    if allowed[j] == k { break true }
+                } else { false }
+                if !ok { fail fluid_err("$path.$k is unknown") }
+            }
+        }
+        _ => fail fluid_err("$path expects an object")
+    }
+}
+
+priv fn check_id(v: std.json.Value, path: str) -> str fails { FluidsError } {
+    let .Some(name) = v.as_str() else { fail fluid_err("$path expects a name") }
+    let bytes: [u8] = name
+    if bytes.len() == 0u64 || bytes.len() > 48u64 {
+        fail fluid_err("$path needs 1 to 48 ASCII letters, digits and underscores beginning with a letter")
+    }
+    let c0 = bytes[0u64]
+    let first_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    if !first_alpha {
+        fail fluid_err("$path needs 1 to 48 ASCII letters, digits and underscores beginning with a letter")
+    }
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+        if !ok {
+            fail fluid_err("$path needs 1 to 48 ASCII letters, digits and underscores beginning with a letter")
+        }
+    }
+    name.clone()
+}
+
+priv fn get_list(v: std.json.Value, k: str, path: str, max_len: u64) -> Vec<std.json.Value> fails { FluidsError } {
+    match jget(v, k) {
+        .None => Vec.new<std.json.Value>()
+        .Some(lv) => match lv {
+            .List { items } => {
+                if items.len() > max_len {
+                    fail fluid_err("$path.$k expects an array of at most $max_len entries")
+                }
+                let out = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() { out.push(jclone(items[i])) }
+                out
+            }
+            _ => fail fluid_err("$path.$k expects an array of at most $max_len entries")
+        }
+    }
+}
+
+priv fn check_num(v: std.json.Value, path: str, lo: f64, hi: f64) -> f64 fails { FluidsError } {
+    let .Some(x) = v.as_f64() else { fail fluid_err("$path expects a finite number within [$lo, $hi]") }
+    if !std.f64.is_finite(x) || x < lo || x > hi {
+        fail fluid_err("$path expects a finite number within [$lo, $hi]")
+    }
+    x
+}
+
+priv fn check_uint(v: std.json.Value, path: str, lo: u64, hi: u64) -> u64 fails { FluidsError } {
+    let .Some(x) = j_as_u64_exact(v) else { fail fluid_err("$path expects an integer within [$lo, $hi]") }
+    if x < lo || x > hi { fail fluid_err("$path expects an integer within [$lo, $hi]") }
+    x
+}
+
+priv fn check_vec(v: std.json.Value, path: str, n: u64, lo: f64, hi: f64) -> Vec<f64> fails { FluidsError } {
+    match v {
+        .List { items } => {
+            if items.len() != n { fail fluid_err("$path needs $n numbers") }
+            let out = Vec.with_capacity<f64>(n)
+            for i in 0u64..n {
+                out.push(check_num(items[i], "$path[$i]", lo, hi)?)
+            }
+            out
+        }
+        _ => fail fluid_err("$path needs $n numbers")
+    }
+}
+
+priv fn vec_len_f64(xs: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0u64..xs.len() { s += xs[i] * xs[i] }
+    std.f64.sqrt(s)
+}
+
+priv fn check_field_val(v: std.json.Value, desc: std.json.Value, path: str) fails { FluidsError } {
+    let lo = (jget(desc, "min") ?? jf64(-3.4028234663852886e38)).as_f64() ?? -3.4028234663852886e38
+    let hi = (jget(desc, "max") ?? jf64(3.4028234663852886e38)).as_f64() ?? 3.4028234663852886e38
+    let ty = (jget(desc, "type") ?? jstr("")).as_str() ?? ""
+    if ty == "bool" {
+        if !v.is_bool() { fail fluid_err("$path expects bool") }
+        return
+    }
+    if ty == "entity" {
+        let _ = check_id(v, path)?
+        return
+    }
+    if ty == "u32" {
+        let lo_u = if lo > 0.0 { lo.to_u64() } else { 0u64 }
+        let hi_u = if hi < 4_294_967_295.0 { hi.to_u64() } else { 4_294_967_295u64 }
+        let _ = check_uint(v, path, lo_u, hi_u)?
+        return
+    }
+    if ty == "f32" {
+        let _ = check_num(v, path, lo, hi)?
+        return
+    }
+    if ty == "vec2" || ty == "vec3" || ty == "vec4" || ty == "quat" {
+        let n: u64 = if ty == "vec2" { 2u64 } else if ty == "vec3" { 3u64 } else { 4u64 }
+        let xs = check_vec(v, path, n, lo, hi)?
+        if ty == "quat" && std.f64.abs(vec_len_f64(xs.view_of()) - 1.0) > 0.00004 {
+            fail fluid_err("$path needs a unit quaternion")
+        }
+        return
+    }
+    fail fluid_err("$path expects $ty")
+}
+
+priv fn check_typed(v: std.json.Value, desc: std.json.Value, path: str, require_all: bool) fails { FluidsError } {
+    check_obj(desc, "field contract")?
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                let p = "$path.$k"
+                let .Some(d) = jget(desc, k) else { fail fluid_err("$p is unknown") }
+                if jget(d, "count") is .Some(cv) {
+                    let cnt = j_as_u64_exact(cv) ?? 0u64
+                    match values[i] {
+                        .List { items } => {
+                            if items.len() != cnt { fail fluid_err("$p needs exactly $cnt entries") }
+                            for j in 0u64..items.len() {
+                                check_field_val(items[j], d, "$p[$j]")?
+                            }
+                        }
+                        _ => fail fluid_err("$p needs exactly $cnt entries")
+                    }
+                } else {
+                    check_field_val(values[i], d, p)?
+                }
+            }
+        }
+        _ => fail fluid_err("$path expects an object")
+    }
+    if require_all {
+        if desc is .Object { keys, .. } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if !jhas(v, k) { fail fluid_err("$path.$k is required") }
+            }
+        }
+    }
+}
+
+pub fn doc_digest(v: std.json.Value) -> str {
+    let canon = jencode_canonical(v)
+    let bytes: [u8] = canon
+    pe_codec.sha256(bytes)
+}
+
+priv fn split_pointer_tokens(path: str) -> Vec<str> fails { FluidsError } {
+    let bytes: [u8] = path
+    if bytes.len() == 0u64 || bytes.len() > 256u64 || bytes[0u64] != 47u8 {
+        fail fluid_err("invalid JSON Pointer $path")
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 1u64
+    while true {
+        let start = i
+        while i < bytes.len() && bytes[i] != 47u8 { i += 1u64 }
+        // Unescape ~1 -> / and ~0 -> ~, validating every ~ escape
+        let tok_bytes = Vec.new<u8>()
+        let j = start
+        while j < i {
+            if bytes[j] == 126u8 {
+                if j + 1u64 >= i { fail fluid_err("invalid escape in JSON Pointer $path") }
+                let nxt = bytes[j + 1u64]
+                if nxt == 48u8 { tok_bytes.push(126u8) }
+                else if nxt == 49u8 { tok_bytes.push(47u8) }
+                else { fail fluid_err("invalid escape in JSON Pointer $path") }
+                j += 2u64
+            } else {
+                tok_bytes.push(bytes[j])
+                j += 1u64
+            }
+        }
+        out.push(std.text.from_utf8_lossy(tok_bytes.view_of()))
+        if out.len() > 12u64 {
+            fail fluid_err("JSON Pointer exceeds 12 levels")
+        }
+        if i >= bytes.len() { break }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_strict_usize(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    if bytes.len() == 0u64 { return .None }
+    if bytes.len() > 1u64 && bytes[0u64] == 48u8 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > 1_000_000_000u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn apply_pointer_op(
+    node: std.json.Value,
+    tokens: [str],
+    depth: u64,
+    action: str,
+    val_opt: Option<std.json.Value>,
+    err_msg: str,
+) -> std.json.Value fails { FluidsError } {
+    let key = tokens[depth]
+    if depth + 1u64 < tokens.len() {
+        match node {
+            .Object { .. } => {
+                let .Some(child) = jget(node, key) else { fail fluid_err(err_msg) }
+                let updated = apply_pointer_op(child, tokens, depth + 1u64, action, val_opt, err_msg)?
+                let out = jclone(node)
+                jset(mut out, key, jclone(updated))
+                return out
+            }
+            .List { items } => {
+                let .Some(idx) = parse_strict_usize(key) else { fail fluid_err(err_msg) }
+                if idx >= items.len() { fail fluid_err(err_msg) }
+                let updated = apply_pointer_op(jclone(items[idx]), tokens, depth + 1u64, action, val_opt, err_msg)?
+                let next = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() {
+                    if i == idx { next.push(jclone(updated)) } else { next.push(jclone(items[i])) }
+                }
+                return jlist(move next)
+            }
+            _ => fail fluid_err(err_msg)
+        }
+    }
+    // Leaf parent
+    if action == "test" {
+        let .Some(expected_v) = val_opt else { fail fluid_err(err_msg) }
+        let actual: Option<std.json.Value> = match node {
+            .Object { .. } => jget(node, key)
+            .List { items } => match parse_strict_usize(key) {
+                .Some(j) => if j < items.len() { .Some(jclone(items[j])) } else { .None }
+                .None => .None
+            }
+            _ => .None
+        }
+        match actual {
+            .Some(av) => if !jequal(av, expected_v) { fail fluid_err(err_msg) }
+            .None => fail fluid_err(err_msg)
+        }
+        return jclone(node)
+    }
+    match node {
+        .Object { .. } => {
+            if action != "add" && !jhas(node, key) { fail fluid_err(err_msg) }
+            let out = jclone(node)
+            if action == "remove" {
+                let _ = jremove(mut out, key)
+            } else {
+                let .Some(v) = val_opt else { fail fluid_err(err_msg) }
+                jset(mut out, key, jclone(v))
+            }
+            out
+        }
+        .List { items } => {
+            let idx: u64 = if key == "-" && action == "add" {
+                items.len()
+            } else {
+                let .Some(j) = parse_strict_usize(key) else { fail fluid_err(err_msg) }
+                j
+            }
+            if action == "add" {
+                if idx > items.len() { fail fluid_err(err_msg) }
+                let .Some(v) = val_opt else { fail fluid_err(err_msg) }
+                let next = Vec.with_capacity<std.json.Value>(items.len() + 1u64)
+                for i in 0u64..idx { next.push(jclone(items[i])) }
+                next.push(jclone(v))
+                for i in idx..items.len() { next.push(jclone(items[i])) }
+                jlist(move next)
+            } else if action == "replace" {
+                if idx >= items.len() { fail fluid_err(err_msg) }
+                let .Some(v) = val_opt else { fail fluid_err(err_msg) }
+                let next = Vec.with_capacity<std.json.Value>(items.len())
+                for i in 0u64..items.len() {
+                    if i == idx { next.push(jclone(v)) } else { next.push(jclone(items[i])) }
+                }
+                jlist(move next)
+            } else if action == "remove" {
+                if idx >= items.len() { fail fluid_err(err_msg) }
+                let next = Vec.with_capacity<std.json.Value>(items.len() - 1u64)
+                for i in 0u64..items.len() {
+                    if i != idx { next.push(jclone(items[i])) }
+                }
+                jlist(move next)
+            } else {
+                fail fluid_err(err_msg)
+            }
+        }
+        _ => fail fluid_err(err_msg)
+    }
+}
+
+pub fn patch_document(source_in: std.json.Value, args: std.json.Value) -> std.json.Value fails { FluidsError } {
+    let source = jnormalize(source_in)
+    let canonical = jnormalize(args)
+    let ops = get_list(canonical, "ops", "args", 1_000_000u64)?
+    if ops.is_empty() { fail fluid_err("edit expects at least 1 op") }
+    if jget(args, "expected") is .Some(exp) {
+        let dig = doc_digest(source)
+        match exp.as_str() {
+            .Some(es) => if es != dig { fail fluid_err("expected differs from the source document fingerprint") }
+            .None => fail fluid_err("expected differs from the source document fingerprint")
+        }
+    }
+    let op_keys: [str; 3] = ["op", "path", "value"]
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        let tag = "ops[$i]"
+        check_keys(op, tag, op_keys)?
+        let .Some(action) = (jget(op, "op") ?? jnull()).as_str() else { fail fluid_err("$tag.op is required") }
+        let .Some(path) = (jget(op, "path") ?? jnull()).as_str() else {
+            fail fluid_err("$tag.path needs an absolute JSON Pointer up to 12 levels")
+        }
+        let err_msg = "$tag cannot $action $path"
+        let valid_act = action == "add" || action == "replace" || action == "remove" || action == "test"
+        let has_val = jhas(op, "value")
+        if !valid_act || has_val == (action == "remove") {
+            fail fluid_err(err_msg)
+        }
+        let tokens = split_pointer_tokens(path) catch { _ => fail fluid_err(err_msg) }
+        if tokens.is_empty() { fail fluid_err(err_msg) }
+        source = apply_pointer_op(source, tokens.view_of(), 0u64, action, jget(op, "value"), err_msg)?
+    }
+    source
+}
+
+priv fn doc_notes() -> std.json.Value {
+    let m = JObj.new()
+    m.put("version", ju32(1u32))
+    m.put("source", jstr("Pass args.source or args.preset. Up to 512 MiB."))
+    m.put("edit", jstr("Atomic JSON Pointer operations add, replace, remove and test. Supply ops[1..32]. Optional expected uses report.documentSha256 over canonical source."))
+    m.put("write", jstr("Use fluids.configure with the returned pluginConfig (or preset name) to install into game.pluginConfigs.fluids."))
+    m.build()
+}
+
+// ============================================================================
+// Detailed Layer Planning (ported from `author.rs`)
+// ============================================================================
+
+priv fn detail_plan(
+    size: [f64; 3],
+    liquid: bool,
+    share_in: u64,
+    capacity: f64,
+    initial: f64,
+    pool_bricks: u32,
+    pool_particles: u32,
+) -> std.json.Value {
+    let sz: [f32; 3] = [size[0u64].to_f32(), size[1u64].to_f32(), size[2u64].to_f32()]
+    let volume: f32 = if liquid {
+        pe_math.f32_max(capacity.to_f32(), 1.15f32 * initial.to_f32())
+    } else {
+        0.0f32
+    }
+    let sh_u = share_in.to_u32()
+    let share = if sh_u < 1u32 { 1u32 } else if sh_u > MAX_DETAIL_SLOTS.to_u32() { MAX_DETAIL_SLOTS.to_u32() } else { sh_u }
+    let bricks = normalize_bricks(pool_bricks)
+    let particles_full = normalize_particles(pool_particles)
+    let atlas_h = atlas_height_for_bricks_and_slots(bricks, share)
+    let b_cmp = bricks / 4u32
+    let bricks_pair: [u32; 2] = [bricks, if b_cmp > 32u32 { b_cmp } else { 32u32 }]
+    let p_cmp = particles_full / 4u32
+    let particles_pair: [u32; 2] = [particles_full, if p_cmp > 256u32 { p_cmp } else { 256u32 }]
+    let rows = Vec.with_capacity<std.json.Value>(2u64)
+    for q in 0u64..2u64 {
+        let bs = bricks_pair[q] / share
+        let bricks_slot = if bs > 1u32 { bs } else { 1u32 }
+        let ps = particles_pair[q] / share
+        let particles_slot = if ps > 64u32 { ps } else { 64u32 }
+        let ah = atlas_h / share
+        let f = detail_fit(sz, bricks_slot, particles_slot, volume, if ah > 16u32 { ah } else { 16u32 })
+        let n: [u32; 3] = [8u32 * f[0u64], 8u32 * f[1u64], 8u32 * f[2u64]]
+        let sp0 = size[0u64] / n[0u64].to_f64()
+        let sp1 = size[1u64] / n[1u64].to_f64()
+        let sp2 = size[2u64] / n[2u64].to_f64()
+        let particles = if liquid { particles_slot } else { 0u32 }
+        let cap_m3 = (sp0 * sp1 * sp2) / 8.0 * particles.to_f64()
+        let rm = JObj.new()
+        rm.put("bricks", ju32(bricks_slot))
+        let nv = Vec.with_capacity<std.json.Value>(3u64)
+        nv.push(ju32(n[0u64])); nv.push(ju32(n[1u64])); nv.push(ju32(n[2u64]))
+        rm.put("cells", jlist(move nv))
+        let sv = Vec.with_capacity<std.json.Value>(3u64)
+        sv.push(jf64(sp0)); sv.push(jf64(sp1)); sv.push(jf64(sp2))
+        rm.put("cellSize", jlist(move sv))
+        rm.put("particles", ju32(particles))
+        rm.put("capacityM3", jf64(cap_m3))
+        rows.push(rm.build())
+    }
+    let out = JObj.new()
+    out.put("standard", jclone(rows[0u64]))
+    out.put("compact", jclone(rows[1u64]))
+    out.build()
+}
+
+priv fn detail_check(config: std.json.Value, rules: std.json.Value, solver: u64, mode: u64, path: str) fails { FluidsError } {
+    check_typed(config, rules, path, false)?
+    if !(solver == 2u64 || solver == 3u64 || solver == 5u64) || mode == 2u64 {
+        fail fluid_err("$path requires gas3d, shallow or flip3d in visual or combined mode")
+    }
+    if jhas(config, "region") || !(jget(config, "enabled") ?? jnull()).is_bool() {
+        fail fluid_err("$path requires explicit enabled. Its region comes from the owner")
+    }
+}
+
+priv fn detail_share(config: std.json.Value, mut others: Vec<u64>, path: str) -> u64 fails { FluidsError } {
+    let n: u64 = match jget(config, "share") {
+        .Some(v) => check_num(v, "$path.share", 1.0, MAX_DETAIL_SLOTS.to_f64())?.to_u64()
+        .None => 1u64
+    }
+    if others.len() >= MAX_DETAIL_SLOTS {
+        fail fluid_err("$path allows at most $MAX_DETAIL_SLOTS detailed regions")
+    }
+    others.push(n)
+    n
+}
+
+priv fn json_xyz_f64(o: std.json.Value, k: str, d: [f64; 3]) -> [f64; 3] {
+    match jget(o, k) {
+        .Some(v) => match v {
+            .List { items } => if items.len() >= 3u64 {
+                [
+                    items[0u64].as_f64() ?? d[0u64],
+                    items[1u64].as_f64() ?? d[1u64],
+                    items[2u64].as_f64() ?? d[2u64],
+                ]
+            } else { d }
+            _ => d
+        }
+        .None => d
+    }
+}
+
+priv fn json_quat_f64(o: std.json.Value) -> [f64; 4] {
+    match jget(o, "rotation") {
+        .Some(v) => match v {
+            .List { items } => if items.len() >= 4u64 {
+                [
+                    items[0u64].as_f64() ?? 0.0,
+                    items[1u64].as_f64() ?? 0.0,
+                    items[2u64].as_f64() ?? 0.0,
+                    items[3u64].as_f64() ?? 1.0,
+                ]
+            } else { [0.0, 0.0, 0.0, 1.0] }
+            _ => [0.0, 0.0, 0.0, 1.0]
+        }
+        .None => [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+priv fn detail_covered(reg_v: std.json.Value, row: std.json.Value, solver: u64) -> Option<u64> {
+    let shape = j_as_u64_exact(jget(row, "shape") ?? ju64(2u64)) ?? 2u64
+    if solver > 3u64 || !(shape == 2u64 || shape == 3u64) || jhas(row, "target") {
+        return .None
+    }
+    let size = json_xyz_f64(reg_v, "size", [1.0, 1.0, 1.0])
+    let n = json_xyz_f64(reg_v, "resolution", [1.0, 1.0, 1.0])
+    let origin = json_xyz_f64(reg_v, "center", [0.0, 0.0, 0.0])
+    let turn = json_quat_f64(reg_v)
+    let center = json_xyz_f64(row, "center", [0.0, 0.0, 0.0])
+    let half = json_xyz_f64(row, "half", [0.5, 0.5, 0.5])
+    let q = json_quat_f64(row)
+    let back: [f64; 4] = [-q[0u64], -q[1u64], -q[2u64], q[3u64]]
+    let nx = n[0u64].to_u64()
+    let ny = n[1u64].to_u64()
+    let nz = n[2u64].to_u64()
+    let hits: u64 = 0u64
+    for z in 0u64..nz {
+        for y in 0u64..ny {
+            for x in 0u64..nx {
+                let local: [f64; 3] = [
+                    size[0u64] * ((x.to_f64() + 0.5) / n[0u64] - 0.5),
+                    size[1u64] * ((y.to_f64() + 0.5) / n[1u64] - 0.5),
+                    size[2u64] * ((z.to_f64() + 0.5) / n[2u64] - 0.5),
+                ]
+                let p = rotate_f64(turn, local)
+                let d: [f64; 3] = [
+                    origin[0u64] + p[0u64] - center[0u64],
+                    if solver == 3u64 || shape == 3u64 { 0.0 } else { origin[1u64] + p[1u64] - center[1u64] },
+                    origin[2u64] + p[2u64] - center[2u64],
+                ]
+                let dr = rotate_f64(back, d)
+                if std.f64.abs(dr[0u64]) <= half[0u64]
+                    && std.f64.abs(dr[1u64]) <= half[1u64]
+                    && std.f64.abs(dr[2u64]) <= half[2u64]
+                {
+                    hits += 1u64
+                }
+            }
+        }
+    }
+    .Some(hits)
+}
+
+// ============================================================================
+// Cooker Engine (`prepare`, `translate_doc`, `allocations`, `cook_handle`)
+// ============================================================================
+
+priv fn handle_id(mut ids: pe_codec.SortedMap<u32>, s: str, path: str) -> u32 fails { FluidsError } {
+    let h = fnv1a_24(s)
+    let keys = ids.keys_cloned()
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        let k = ids.get_cloned(name) ?? 0u32
+        if k == h && name != s {
+            fail fluid_err("$path has a 24-bit ID collision with $name. Rename one entry")
+        }
+    }
+    let _ = ids.insert(s.clone(), h)
+    h
+}
+
+priv fn whole(v: std.json.Value, key: str, d: u64) -> u64 {
+    match jget(v, key) {
+        .Some(x) => j_as_u64_exact(x) ?? d
+        .None => d
+    }
+}
+
+priv fn real(v: std.json.Value, key: str, d: f64) -> f64 {
+    match jget(v, key) {
+        .Some(x) => x.as_f64() ?? d
+        .None => d
+    }
+}
+
+priv fn check_enum(x: std.json.Value, opts: [str], path: str) -> u64 fails { FluidsError } {
+    if x.as_str() is .Some(s) {
+        for i in 0u64..opts.len() {
+            if opts[i] == s { return i + 1u64 }
+        }
+    }
+    fail fluid_err("$path expects a valid enum variant")
+}
+
+priv fn name_set(args: std.json.Value, key: str) -> pe_codec.SortedMap<bool> fails { FluidsError } {
+    let entries = pe_codec.SortedMap.new<bool>()
+    let rows = get_list(args, key, "args", 1_000_000u64)?
+    for i in 0u64..rows.len() {
+        let label = "args.$key[$i]"
+        let s = check_id(rows[i], label)?
+        if entries.contains(s) { fail fluid_err("$label duplicates $s") }
+        let _ = entries.insert(move s, true)
+    }
+    entries
+}
+
+priv fn shift_entry(v: std.json.Value, shift: [f64; 3]) -> std.json.Value fails { FluidsError } {
+    check_obj(v, "entry")?
+    if jhas(v, "target") { return jclone(v) }
+    let center: [f64; 3] = match jget(v, "center") {
+        .Some(p) => {
+            let cs = check_vec(p, "center", 3u64, -10_000.0, 10_000.0)?
+            [cs[0u64], cs[1u64], cs[2u64]]
+        }
+        .None => [0.0, 0.0, 0.0]
+    }
+    let out = jclone(v)
+    let nv = Vec.with_capacity<std.json.Value>(3u64)
+    nv.push(jf64(center[0u64] + shift[0u64]))
+    nv.push(jf64(center[1u64] + shift[1u64]))
+    nv.push(jf64(center[2u64] + shift[2u64]))
+    jset(mut out, "center", jlist(move nv))
+    out
+}
+
+pub fn translate_doc(source_in: std.json.Value, offset: std.json.Value) -> std.json.Value fails { FluidsError } {
+    let sv = check_vec(offset, "offset", 3u64, -20_000.0, 20_000.0)?
+    let shift: [f64; 3] = [sv[0u64], sv[1u64], sv[2u64]]
+    let source = jclone(source_in)
+    if jget(source, "sharedFields") is .Some(sf) {
+        if sf is .List { items } {
+            let next = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { next.push(shift_entry(jclone(items[i]), shift)?) }
+            jset(mut source, "sharedFields", jlist(move next))
+        }
+    }
+    if jget(source, "regions") is .Some(rv) {
+        if rv is .List { items } {
+            let next_regs = Vec.with_capacity<std.json.Value>(items.len())
+            for ri in 0u64..items.len() {
+                let row = shift_entry(jclone(items[ri]), shift)?
+                for gi in 0u64..5u64 {
+                    let gk = INPUT_GROUPS[gi].0
+                    if jget(row, gk) is .Some(ev) {
+                        if ev is .List { items: entries } {
+                            let next_e = Vec.with_capacity<std.json.Value>(entries.len())
+                            for ei in 0u64..entries.len() {
+                                let ent = shift_entry(jclone(entries[ei]), shift)?
+                                if jget(ent, "nozzle") is .Some(nz) {
+                                    let shifted_nz = shift_entry(nz, shift)?
+                                    jset(mut ent, "nozzle", move shifted_nz)
+                                }
+                                next_e.push(move ent)
+                            }
+                            jset(mut row, gk, jlist(move next_e))
+                        }
+                    }
+                }
+                next_regs.push(move row)
+            }
+            jset(mut source, "regions", jlist(move next_regs))
+        }
+    }
+    source
+}
+
+priv fn allocations(args: std.json.Value) -> std.json.Value fails { FluidsError } {
+    let active = jget(args, "active") ?? jobj_empty()
+    let akeys: [str; 4] = ["bytes", "passes", "invocations", "vertices"]
+    check_keys(active, "active", akeys)?
+    let data = resources_raw()
+    let total = JObj.new()
+    let headroom = JObj.new()
+    let gpu_obj = jget(data, "gpu") ?? jobj_empty()
+    for i in 0u64..4u64 {
+        let key = GPU_LIMITS[i].0
+        let limit = GPU_LIMITS[i].1
+        let required: u64 = if key == "passes" {
+            whole(data, key, 0u64)
+        } else {
+            whole(gpu_obj, key, 0u64)
+        }
+        let n: u64 = match jget(active, key) {
+            .Some(x) => check_uint(x, "active.$key", 0u64, limit)?
+            .None => 0u64
+        }
+        if n + required > limit {
+            fail fluid_err("active.$key plus $required exceeds the project limit $limit")
+        }
+        total.put(key, ju64(n + required))
+        headroom.put(key, ju64(limit - n - required))
+    }
+    jset(mut data, "project", total.build())
+    jset(mut data, "remaining", headroom.build())
+    data
+}
+
+priv struct PlannedDomain {
+    pub solver: u64
+    pub mode: u64
+    pub plane: u64
+    pub spacing: [f64; 3]
+    pub size: [f64; 3]
+    pub cells: u64
+    pub particles: u64
+    pub work: u64
+    pub substeps: u64
+    pub channels: u64
+    pub limit: f64
+    pub delay: u64
+    pub initial: f64
+    pub speed_at_limit: f64
+}
+
+priv fn check_grid(v: std.json.Value, path: str, solver: u64, mode: u64) -> PlannedDomain fails { FluidsError } {
+    let size = json_xyz_f64(v, "size", [0.0, 0.0, 0.0])
+    let dims = json_xyz_f64(v, "resolution", [0.0, 0.0, 0.0])
+    let plane: u64 = if solver == 1u64 || solver == 4u64 { 2u64 } else if solver == 3u64 { 1u64 } else { 3u64 }
+    let spacing: [f64; 3] = [0.0, 0.0, 0.0]
+    let min_dx: f32 = 3.4028234663852886e38f32
+    let cells: u64 = 1u64
+    for i in 0u64..3u64 {
+        let n = dims[i]
+        let bad_axis = if i == plane { n != 1.0 } else { n < 2.0 }
+        if std.f64.floor(n) != n || bad_axis || n < 1.0 || n > MAX_RESOLUTION_AXIS.to_f64() {
+            fail fluid_err("$path.resolution[$i] must match the solver plane. Use 1 on the collapsed axis and 2 to $MAX_RESOLUTION_AXIS elsewhere")
+        }
+        spacing[i] = size[i] / n
+        cells *= n.to_u64()
+        if i != plane {
+            let dx = size[i].to_f32() / n.to_f32()
+            if dx < min_dx { min_dx = dx }
+        }
+    }
+    if cells > MAX_CELLS {
+        fail fluid_err("$path.resolution requests $cells cells, limit $MAX_CELLS")
+    }
+    let particles = whole(v, "particles", 0u64)
+    if particles > MAX_PARCELS || (particles > 0u64) != (solver >= 4u64) {
+        fail fluid_err("$path.particles requires 1 to $MAX_PARCELS for FLIP and 0 otherwise")
+    }
+    let channels: u64 = if mode == 1u64 {
+        0u64
+    } else if solver == 1u64 || solver == 2u64 {
+        27u64
+    } else if solver == 3u64 {
+        71u64
+    } else {
+        99u64
+    }
+    if (whole(v, "required", 0u64) & (~channels)) != 0u64 {
+        fail fluid_err("$path.required exceeds channel mask $channels")
+    }
+    let interval = whole(v, "interval", 1u64)
+    let iterations = whole(v, "iterations", 3u64)
+    let max_steps = whole(v, "maxSubsteps", 1u64)
+    let limit = real(v, "maxSpeed", 8.0)
+    let sub_raw = std.f32.ceil(limit.to_f32() * interval.to_f32() / (60.0f32 * min_dx * 0.8f32)).to_u64()
+    let substeps = if sub_raw > 1u64 { sub_raw } else { 1u64 }
+    let speed_at_limit = 48.0 * min_dx.to_f64() * max_steps.to_f64() / interval.to_f64()
+    if substeps > max_steps {
+        fail fluid_err("$path.maxSubsteps needs $substeps, or reduce speed below $speed_at_limit m/s")
+    }
+    let unit: u64 = if solver == 3u64 {
+        12_600u64
+    } else {
+        let base_u: [u64; 6] = [0u64, 15_600u64, 18_600u64, 0u64, 12_200u64, 14_100u64]
+        base_u[solver] + 900u64 * iterations
+    }
+    let work = 88_000u64 + substeps * (unit * cells + 8_300u64 * particles)
+    let open = whole(v, "openFaces", 0u64)
+    if (plane == 1u64 && (open & 12u64) != 0u64) || (plane == 2u64 && (open & 48u64) != 0u64) {
+        fail fluid_err("$path.openFaces opens a face outside this plane")
+    }
+    let terrain = (jget(v, "terrain") ?? jbool(false)).as_bool() ?? false
+    if terrain && solver != 3u64 {
+        fail fluid_err("$path.terrain requires shallow water")
+    }
+    if jget(v, "rotation") is .Some(qv) {
+        let q = json_quat_f64(v)
+        let _ = qv
+        if std.f64.abs(q[0u64]) + std.f64.abs(q[2u64]) > 1.0e-5 {
+            fail fluid_err("$path.rotation must be yaw only")
+        }
+    }
+    let initial = real(v, "initialVolume", 0.0)
+    let delay = whole(v, "returnTicks", 0u64)
+    if delay != 0u64 && (solver < 4u64 || interval != 1u64 || delay > particles) {
+        fail fluid_err("$path.returnTicks requires a full-rate FLIP region and one particle slot per tick")
+    }
+    let depth = initial.to_f32() / (size[0u64].to_f32() * size[2u64].to_f32())
+    if initial > 0.0 && (solver < 3u64 || (solver >= 4u64 && delay == 0u64) || depth > size[1u64].to_f32()) {
+        fail fluid_err("$path.initialVolume needs sufficient capacity in a shallow region or a delayed reservoir")
+    }
+    if !terrain {
+        let slope = json_xyz_f64(v, "slope", [0.0, 0.0, 0.0])
+        let dx0 = size[0u64].to_f32() / dims[0u64].to_f32()
+        let c0 = if slope[0u64] < 0.0 { 0.5f32 } else { dims[0u64].to_f32() - 0.5f32 }
+        let x0 = (c0 * dx0) * slope[0u64].to_f32()
+        let a0 = size[0u64].to_f32() * pe_math.f32_min(slope[0u64].to_f32(), 0.0f32)
+        let dx2 = size[2u64].to_f32() / dims[2u64].to_f32()
+        let c2 = if slope[2u64] < 0.0 { 0.5f32 } else { dims[2u64].to_f32() - 0.5f32 }
+        let z2 = (c2 * dx2) * slope[2u64].to_f32()
+        let b2 = size[2u64].to_f32() * pe_math.f32_min(slope[2u64].to_f32(), 0.0f32)
+        if x0 + z2 - a0 - b2 + depth > size[1u64].to_f32() {
+            fail fluid_err("$path.slope plus initial fill exceeds the region height at a cell center")
+        }
+    }
+    PlannedDomain {
+        solver, mode, plane, spacing, size, cells, particles, work, substeps,
+        channels, limit, delay, initial, speed_at_limit,
+    }
+}
+
+priv fn load_materials(source: std.json.Value, fields: std.json.Value) -> std.json.Value fails { FluidsError } {
+    let library = stock_raw()
+    let mat_rules = jget(fields, "material") ?? jobj_empty()
+    if jget(source, "materials") is .Some(mv) {
+        match mv {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                if n > MAX_CUSTOM_MATERIALS {
+                    fail fluid_err("materials limit $MAX_CUSTOM_MATERIALS custom records")
+                }
+                for i in 0u64..n {
+                    let k = keys[i]
+                    let item = values[i]
+                    let _ = check_id(jstr(k), "material name")?
+                    let path = "materials.$k"
+                    check_typed(item, mat_rules, path, false)?
+                    if jhas(item, "region") {
+                        fail fluid_err("$path.region belongs to the solver")
+                    }
+                    let base = jget(library, k) ?? jobj_empty()
+                    jextend(mut base, item)
+                    jset(mut library, k, move base)
+                }
+            }
+            _ => fail fluid_err("materials expects an object")
+        }
+    }
+    library
+}
+
+priv fn check_source_input(row: std.json.Value, method: str, d: PlannedDomain, path: str) fails { FluidsError } {
+    let vel = json_xyz_f64(row, "velocity", [0.0, 0.0, 0.0])
+    let speed = std.f64.sqrt(vel[0u64] * vel[0u64] + vel[1u64] * vel[1u64] + vel[2u64] * vel[2u64])
+    if speed > d.limit {
+        fail fluid_err("$path.velocity exceeds maxSpeed ${d.limit}")
+    }
+    let draw = whole(row, "supply", 0u64) > 0u64
+    if (draw && (method == "drain" || d.delay == 0u64)) || (!draw && method == "emitter" && d.delay != 0u64) {
+        fail fluid_err("$path.supply must match the delayed reservoir. Drains use supply 0")
+    }
+    if draw {
+        let volume = real(row, "flowM3s", 0.0) * d.delay.to_f64() / 60.0
+        if volume > d.initial {
+            fail fluid_err("$path.supply needs at least $volume m3 before the first return")
+        }
+    }
+}
+
+priv fn check_input(row: std.json.Value, method: str, d: PlannedDomain, path: str) fails { FluidsError } {
+    let end = whole(row, "end", 0u64)
+    if end != 0u64 && end < whole(row, "start", 0u64) {
+        fail fluid_err("$path.end precedes start")
+    }
+    if (jget(row, "remove") ?? jbool(false)).as_bool() ?? false {
+        fail fluid_err("$path.remove cannot remove an input during setup")
+    }
+    if method == "emitter" || method == "drain" {
+        check_source_input(row, method, d, path)?
+    } else if method == "field" {
+        let ax = json_xyz_f64(row, "axis", [0.0, 1.0, 0.0])
+        if std.f64.sqrt(ax[0u64] * ax[0u64] + ax[1u64] * ax[1u64] + ax[2u64] * ax[2u64]) < 1.0e-4 {
+            fail fluid_err("$path.axis is too short")
+        }
+        let knd = whole(row, "kind", 1u64)
+        if (knd == 7u64 || knd == 8u64) && d.solver >= 3u64 {
+            fail fluid_err("$path.kind 7 and 8 apply to gas only")
+        }
+    } else if method == "collider" {
+        if whole(row, "shape", 1u64) == 3u64 {
+            if !jhas(row, "target") {
+                fail fluid_err("$path.target must name a box or sphere body")
+            }
+        } else {
+            let half = json_xyz_f64(row, "half", [0.5, 0.5, 0.5])
+            for i in 0u64..3u64 {
+                if i != d.plane && half[i] * 2.0 < d.spacing[i] {
+                    fail fluid_err("$path.half[$i] is thinner than one cell")
+                }
+            }
+        }
+    } else if method == "watch" {
+        if d.solver < 3u64 {
+            fail fluid_err("$path watches liquid contact. Use sample queries for gas")
+        }
+        if real(row, "enter", 0.6) <= real(row, "exit", 0.4) {
+            fail fluid_err("$path.enter must exceed exit")
+        }
+    }
+}
+
+pub fn prepare(source: std.json.Value, args: std.json.Value) -> (std.json.Value, std.json.Value) fails { FluidsError } {
+    let skeys: [str; 7] = ["schema", "name", "regions", "sharedFields", "materials", "detailBricks", "detailParticles"]
+    check_keys(source, "source", skeys)?
+    if whole(source, "schema", 0u64) != 1u64 {
+        fail fluid_err("Fluids expects schema 1")
+    }
+    let _ = check_id(jget(source, "name") ?? jnull(), "name")?
+    let base_detail_bricks: u32 = match jget(source, "detailBricks") {
+        .Some(v) => check_uint(v, "detailBricks", MIN_DETAIL_BRICKS.to_u64(), MAX_DETAIL_BRICKS.to_u64())?.to_u32()
+        .None => DEFAULT_DETAIL_BRICKS
+    }
+    let base_detail_particles: u32 = match jget(source, "detailParticles") {
+        .Some(v) => check_uint(v, "detailParticles", MIN_DETAIL_PARTICLES.to_u64(), MAX_DETAIL_PARTICLES.to_u64())?.to_u32()
+        .None => DEFAULT_DETAIL_PARTICLES
+    }
+    let fields = field_schema()
+    let library = load_materials(source, fields)?
+    let entities = name_set(args, "entities")?
+    let providers = name_set(args, "providers")?
+    let allocation = allocations(args)?
+    let ids = pe_codec.SortedMap.new<u32>()
+    let targets = pe_codec.SortedMap.new<bool>()
+    let region_ids = pe_codec.SortedMap.new<bool>()
+    let work: u64 = 0u64
+    let cells: u64 = 0u64
+    let particles: u64 = 0u64
+    let regions_out = Vec.new<std.json.Value>()
+    let diagnostics = Vec.new<std.json.Value>()
+    let calls = Vec.new<std.json.Value>()
+    let warnings = Vec.new<std.json.Value>()
+    let rows = get_list(source, "regions", "source", MAX_REGIONS)?
+    if rows.is_empty() { fail fluid_err("regions needs at least one entry") }
+    let shared = get_list(source, "sharedFields", "source", MAX_FIELDS)?
+    let ground = false
+    let shares = Vec.new<u64>()
+    let detailed = Vec.new<std.json.Value>()
+    let strip_keys: [str; 10] = [
+        "id", "response", "radiator", "detail", "requires",
+        "emitters", "drains", "colliders", "fields", "watchers",
+    ]
+    let mat_rules = jget(fields, "material") ?? jobj_empty()
+    let create_rules = jget(fields, "create") ?? jobj_empty()
+    let rad_rules = jget(fields, "radiator") ?? jobj_empty()
+    let det_rules = jget(fields, "detail") ?? jobj_empty()
+    let noz_rules = jget(fields, "nozzle") ?? jobj_empty()
+
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let path = "regions[$i]"
+        check_obj(r, path)?
+        let label = check_id(jget(r, "id") ?? jnull(), "$path.id")?
+        if region_ids.contains(label) { fail fluid_err("$path.id duplicates $label") }
+        let _ = region_ids.insert(label.clone(), true)
+        let reg_id = handle_id(mut ids, label, path)?
+        let mat_name = check_id(jget(r, "material") ?? jnull(), "$path.material")?
+        let material = handle_id(mut ids, mat_name, path)?
+        let .Some(response_base) = jget(library, mat_name) else {
+            fail fluid_err("$path.material $mat_name is undefined")
+        }
+        let response = jclone(response_base)
+        if jget(r, "response") is .Some(extra) {
+            let p = "$path.response"
+            check_typed(extra, mat_rules, p, false)?
+            if jhas(extra, "region") { fail fluid_err("$p.region belongs to the solver") }
+            jextend(mut response, extra)
+        }
+        jset(mut response, "region", ju32(reg_id))
+        check_typed(response, mat_rules, "$path.material", false)?
+        let solver = check_enum(jget(r, "solver") ?? jnull(), SOLVER_NAMES, "$path.solver")?
+        let mode: u64 = match jget(r, "mode") {
+            .Some(mv) => check_enum(mv, MODE_NAMES, "$path.mode")?
+            .None => 3u64
+        }
+        let reqs = get_list(r, "requires", path, 32u64)?
+        for ri in 0u64..reqs.len() {
+            let prov = check_id(reqs[ri], "$path.requires")?
+            if !providers.contains(prov) {
+                fail fluid_err("$path.requires $prov. Supply a provider or an explicit boundary")
+            }
+        }
+        if jhas(r, "region") { fail fluid_err("$path.region is generated from id") }
+        let create = jclone(r)
+        for ki in 0u64..10u64 { let _ = jremove(mut create, strip_keys[ki]) }
+        jset(mut create, "region", ju32(reg_id))
+        jset(mut create, "solver", ju64(solver))
+        jset(mut create, "mode", ju64(mode))
+        jset(mut create, "material", ju32(material))
+        check_typed(create, create_rules, path, false)?
+        if !jhas(r, "size") || !jhas(r, "resolution") {
+            fail fluid_err("$path requires explicit size and resolution")
+        }
+        let d = check_grid(r, path, solver, mode)?
+        cells += d.cells
+        particles += d.particles
+        work += d.work
+        if work > WORK_LIMIT {
+            fail fluid_err("$path raises estimated work to $work, limit $WORK_LIMIT. Reduce resolution, particles or iterations")
+        }
+        if (jget(r, "terrain") ?? jbool(false)).as_bool() ?? false {
+            ground = true
+            warnings.push(jstr("$path.terrain requires ground coverage and sufficient freeboard at every cell in the actual project"))
+        }
+        let rm = JObj.new()
+        rm.put("region", ju32(reg_id))
+        rm.put("material", ju32(material))
+        rm.put("mode", ju64(d.mode))
+        rm.put("solver", ju64(d.solver))
+        rm.put("cells", ju64(d.cells))
+        let sp_v = Vec.with_capacity<std.json.Value>(3u64)
+        sp_v.push(jf64(d.spacing[0u64])); sp_v.push(jf64(d.spacing[1u64])); sp_v.push(jf64(d.spacing[2u64]))
+        rm.put("spacing", jlist(move sp_v))
+        rm.put("substeps", ju64(d.substeps))
+        rm.put("work", ju64(d.work))
+        rm.put("channels", ju64(d.channels))
+        regions_out.push(rm.build())
+
+        let cc1 = JObj.new()
+        cc1.put("method", jstr("create")); cc1.put("args", move create)
+        calls.push(cc1.build())
+        let cc2 = JObj.new()
+        cc2.put("method", jstr("material")); cc2.put("args", jclone(response))
+        calls.push(cc2.build())
+
+        if jget(r, "radiator") is .Some(rcfg) {
+            let rlabel = "$path.radiator"
+            check_typed(rcfg, rad_rules, rlabel, false)?
+            if mode != 3u64 || solver > 2u64 {
+                fail fluid_err("$rlabel requires gas2d or gas3d in combined mode")
+            }
+            if jhas(rcfg, "region") || !(jget(rcfg, "enabled") ?? jnull()).is_bool() {
+                fail fluid_err("$rlabel requires explicit enabled. Its region comes from the owner")
+            }
+            let params = jclone(rcfg)
+            jset(mut params, "region", ju32(reg_id))
+            let cc = JObj.new()
+            cc.put("method", jstr("radiator")); cc.put("args", move params)
+            calls.push(cc.build())
+        }
+
+        let fine = jnull()
+        if jget(r, "detail") is .Some(dcfg) {
+            let dlabel = "$path.detail"
+            detail_check(dcfg, det_rules, solver, mode, dlabel)?
+            if (jget(dcfg, "enabled") ?? jbool(false)).as_bool() ?? false {
+                let share = detail_share(dcfg, mut shares, dlabel)?
+                let capacity = real(dcfg, "capacity", 0.0)
+                let br_raw = whole(dcfg, "bricks", 0u64).to_u32()
+                let bricks = if br_raw > base_detail_bricks { br_raw } else { base_detail_bricks }
+                let pa_raw = whole(dcfg, "particles", 0u64).to_u32()
+                let dparts = if pa_raw > base_detail_particles { pa_raw } else { base_detail_particles }
+                fine = detail_plan(d.size, solver >= 3u64, share, capacity, d.initial, bricks, dparts)
+                jset(mut fine, "region", ju32(reg_id))
+                detailed.push(jclone(fine))
+            }
+            let params = jclone(dcfg)
+            jset(mut params, "region", ju32(reg_id))
+            let cc = JObj.new()
+            cc.put("method", jstr("detail")); cc.put("args", move params)
+            calls.push(cc.build())
+        }
+
+        let emitters_list = get_list(r, "emitters", path, MAX_SOURCES)?
+        let drains_list = get_list(r, "drains", path, MAX_SOURCES)?
+        if emitters_list.len() + drains_list.len() > MAX_SOURCES {
+            fail fluid_err("$path.emitters and drains share $MAX_SOURCES slots")
+        }
+        if d.delay != 0u64 && emitters_list.len() > 1u64 {
+            fail fluid_err("$path.emitters allows one delayed reservoir supply")
+        }
+        let custom_field = false
+        let seen_inputs = pe_codec.SortedMap.new<bool>()
+        let inlet: f64 = 0.0
+        let outlet: f64 = 0.0
+
+        for gi in 0u64..5u64 {
+            let group = INPUT_GROUPS[gi].0
+            let method = INPUT_GROUPS[gi].1
+            let cap: u64 = if group == "emitters" || group == "drains" { MAX_SOURCES }
+                else if group == "colliders" { MAX_COLLIDERS }
+                else if group == "fields" { MAX_FIELDS }
+                else { MAX_SENSORS }
+            let local = get_list(r, group, path, cap)?
+            let common_len: u64 = if method == "field" { shared.len() } else { 0u64 }
+            if local.len() + common_len > cap {
+                fail fluid_err("$path.$group exceeds $cap entries")
+            }
+            let total_entries = common_len + local.len()
+            let m_rules = jget(fields, method) ?? jobj_empty()
+            for j in 0u64..total_entries {
+                let raw = if j < common_len { shared[j] } else { local[j - common_len] }
+                let key = if j < common_len { "sharedFields[$j]" } else { let loc_j = j - common_len; "$path.$group[$loc_j]" }
+                let iname = check_id(jget(raw, "id") ?? jnull(), "$key.id")?
+                let handle = handle_id(mut ids, iname, key)?
+                let bucket = if group == "drains" { "emitters" } else { group }
+                let sk = "$bucket:$handle"
+                if seen_inputs.contains(sk) {
+                    fail fluid_err("$key.id duplicates $iname in this input group")
+                }
+                let _ = seen_inputs.insert(move sk, true)
+                if jhas(raw, "region") { fail fluid_err("$key.region is set by the parent region") }
+                let row = jclone(raw)
+                let nozzle_opt = jget(row, "nozzle")
+                let _ = jremove(mut row, "nozzle")
+                if nozzle_opt is .Some(_) && (method != "emitter" || !jhas(r, "detail")) {
+                    fail fluid_err("$key.nozzle shapes the detailed stream of an emitter. Set detail on its region")
+                }
+                jset(mut row, "id", ju32(handle))
+                jset(mut row, "region", ju32(reg_id))
+                check_typed(row, m_rules, key, false)?
+                check_input(row, method, d, key)?
+                if jget(raw, "target") is .Some(tv) {
+                    let entity = check_id(tv, "$key.target")?
+                    if jhas(args, "entities") && !entities.contains(entity) {
+                        fail fluid_err("$key.target $entity missing from entities")
+                    }
+                    let _ = targets.insert(entity.clone(), true)
+                    if method == "collider" && whole(raw, "shape", 1u64) == 3u64 {
+                        warnings.push(jstr("$key.target $entity must have a box or sphere body at least one cell thick"))
+                    }
+                }
+                if method == "field" && whole(row, "kind", 1u64) == 9u64 {
+                    if custom_field { fail fluid_err("$key.kind allows only one custom field per region") }
+                    custom_field = true
+                }
+                if method == "emitter" { inlet += real(row, "flowM3s", 0.0) }
+                if method == "drain" { outlet += real(row, "flowM3s", 0.0) }
+                if method == "emitter" {
+                    if detail_covered(r, row, d.solver) is .Some(cov) && cov == 0u64 {
+                        warnings.push(jstr("$key covers no cell center, so its whole flow becomes overflow. Raise half to at least half a cell or use shape 1. A nozzle can keep the detailed stream small"))
+                    }
+                }
+                let cc = JObj.new()
+                cc.put("method", jstr(method)); cc.put("args", move row)
+                calls.push(cc.build())
+                if nozzle_opt is .Some(nozzle_raw) {
+                    let nlabel = "$key.nozzle"
+                    if jhas(nozzle_raw, "region") || jhas(nozzle_raw, "source") {
+                        fail fluid_err("$nlabel takes its region and source from the emitter")
+                    }
+                    if (jget(nozzle_raw, "remove") ?? jbool(false)).as_bool() ?? false {
+                        fail fluid_err("$nlabel.remove cannot remove a nozzle during setup")
+                    }
+                    check_typed(nozzle_raw, noz_rules, nlabel, false)?
+                    let noz = jclone(nozzle_raw)
+                    jset(mut noz, "region", ju32(reg_id))
+                    jset(mut noz, "source", ju32(handle))
+                    let ncc = JObj.new()
+                    ncc.put("method", jstr("nozzle")); ncc.put("args", move noz)
+                    calls.push(ncc.build())
+                }
+            }
+        }
+
+        let volume = d.size[0u64] * d.size[1u64] * d.size[2u64]
+        if !fine.is_null() && d.solver >= 3u64 && inlet > outlet {
+            let room = real(jget(fine, "standard") ?? jobj_empty(), "capacityM3", 0.0)
+            let compact = real(jget(fine, "compact") ?? jobj_empty(), "capacityM3", 0.0)
+            let cap_min = pe_math.f64_min(room, compact)
+            let seconds = pe_math.f64_max(cap_min - d.initial, 0.0) / (inlet - outlet)
+            jset(mut fine, "secondsToCapacity", jf64(seconds))
+            if seconds < 5.0 {
+                warnings.push(jstr("$path.detail draws all of the liquid for less than 5 s at full rate. Raise capacity for coarser particles that hold more"))
+            }
+        }
+        let interval = whole(r, "interval", 1u64)
+        let density = real(response, "density", 1000.0)
+        let dm = JObj.new()
+        dm.put("name", jstr(label))
+        dm.put("solver", jget(r, "solver") ?? jnull())
+        dm.put("boxVolumeM3", jf64(volume))
+        dm.put("initialLiquidM3", jf64(d.initial))
+        dm.put("initialLiquidKg", jf64(density * d.initial))
+        if d.solver == 3u64 {
+            dm.put("flatInitialDepthM", jf64(d.initial / (d.size[0u64] * d.size[2u64])))
+        } else {
+            dm.put("flatInitialDepthM", jnull())
+        }
+        dm.put("requestedInM3s", jf64(inlet))
+        dm.put("requestedDrainM3s", jf64(outlet))
+        if d.solver == 3u64 && inlet > outlet && (volume - d.initial) > 0.0 {
+            dm.put("flatFillSecondsAtFullRate", jf64((volume - d.initial) / (inlet - outlet)))
+        } else {
+            dm.put("flatFillSecondsAtFullRate", jnull())
+        }
+        dm.put("firstReturnSupplyM3", jf64(inlet * (d.delay.to_f64() / 60.0)))
+        dm.put("courantSpeedLimitMps", jf64(d.speed_at_limit))
+        dm.put("stepSeconds", jf64(interval.to_f64() / (60.0 * d.substeps.to_f64())))
+        dm.put("resolvedHz", jf64(60.0 / interval.to_f64()))
+        if !fine.is_null() { dm.put("detail", move fine) }
+        diagnostics.push(dm.build())
+    }
+
+    if !targets.is_empty() && !jhas(args, "entities") {
+        warnings.push(jstr("Supply entities to verify target names before installation"))
+    }
+    jset(mut allocation, "cells", ju64(cells))
+    jset(mut allocation, "particles", ju64(particles))
+    jset(mut allocation, "work", ju64(work))
+    let rem_obj = jget(allocation, "remaining") ?? jobj_empty()
+    let rem_work = if WORK_LIMIT > work { WORK_LIMIT - work } else { 0u64 }
+    jset(mut rem_obj, "work", ju64(rem_work))
+    jset(mut allocation, "remaining", move rem_obj)
+    if !detailed.is_empty() { jset(mut allocation, "detail", jlist(move detailed)) }
+
+    let fingerprint = doc_digest(source)
+    let ids_obj = JObj.new()
+    let id_keys = ids.keys_cloned()
+    for i in 0u64..id_keys.len() {
+        let k = id_keys[i]
+        ids_obj.put(k, ju32(ids.get_cloned(k) ?? 0u32))
+    }
+    let ids_json = ids_obj.build()
+
+    let tkeys = targets.keys_cloned()
+    let tlist = Vec.with_capacity<std.json.Value>(tkeys.len())
+    for i in 0u64..tkeys.len() { tlist.push(jstr(tkeys[i])) }
+    let targets_json = jlist(move tlist)
+
+    let has_probe = !ground && targets.is_empty()
+    let plan = JObj.new()
+    plan.put("version", ju32(1u32))
+    plan.put("ok", jbool(true))
+    plan.put("issues", jlist(Vec.new<std.json.Value>()))
+    plan.put("ids", jclone(ids_json))
+    plan.put("regions", jlist(jclone_vec(regions_out.view_of())))
+    plan.put("calls", jlist(jclone_vec(calls.view_of())))
+    plan.put("allocation", jclone(allocation))
+    plan.put("documentSha256", jstr(fingerprint))
+    plan.put("requiredEntities", jclone(targets_json))
+    plan.put("requiresTerrain", jbool(ground))
+    if has_probe {
+        let setup = Vec.with_capacity<std.json.Value>(calls.len())
+        for i in 0u64..calls.len() {
+            let sm = JObj.new()
+            sm.put("tick", ju32(1u32))
+            sm.put("method", jget(calls[i], "method") ?? jnull())
+            sm.put("args", jget(calls[i], "args") ?? jnull())
+            setup.push(sm.build())
+        }
+        let cm = JObj.new()
+        cm.put("ticks", ju32(3u32))
+        cm.put("seed", ju32(41u32))
+        cm.put("calls", jlist(move setup))
+        let pm = JObj.new()
+        pm.put("id", jstr("fluids"))
+        pm.put("case", cm.build())
+        plan.put("probe", pm.build())
+    }
+
+    let report = JObj.new()
+    report.put("ok", jbool(true))
+    report.put("issues", jlist(Vec.new<std.json.Value>()))
+    report.put("warnings", jlist(move warnings))
+    report.put("documentSha256", jstr(fingerprint))
+    report.put("ids", move ids_json)
+    report.put("allocation", move allocation)
+    report.put("regions", jlist(move regions_out))
+    report.put("diagnostics", jlist(move diagnostics))
+    report.put("requiredEntities", move targets_json)
+    report.put("requiresTerrain", jbool(ground))
+    report.put("standaloneProbe", jbool(has_probe))
+    report.put("forecast", jstr("Full-rate requests before ramp, pulses, blocked cells, loss, overflow or supply limits. Fill time assumes an empty flat bed without obstacles. Actual transfer requires a running solver."))
+    (report.build(), plan.build())
+}
+
+priv fn jclone_vec(xs: [std.json.Value]) -> Vec<std.json.Value> {
+    let out = Vec.with_capacity<std.json.Value>(xs.len())
+    for i in 0u64..xs.len() { out.push(jclone(xs[i])) }
+    out
+}
+
+/// Entrypoint for all 7 cooker methods (`describe`, `create`, `edit`, `translate`,
+/// `validate`, `budget`, `compile`).
+pub fn cook_handle(method: str, args: std.json.Value) -> std.json.Value fails { FluidsError } {
+    if method == "describe" {
+        let empty_k: [str; 0] = []
+        check_keys(args, "args", empty_k)?
+        let pv = Vec.with_capacity<std.json.Value>(9u64)
+        for i in 0u64..9u64 { pv.push(jstr(PRESETS[i])) }
+        let sv = Vec.with_capacity<std.json.Value>(5u64)
+        for i in 0u64..5u64 { sv.push(jstr(SOLVER_NAMES[i])) }
+        let mv = Vec.with_capacity<std.json.Value>(3u64)
+        for i in 0u64..3u64 { mv.push(jstr(MODE_NAMES[i])) }
+        let pr = JObj.new()
+        pr.put("particles", ju64(MAX_PARCELS))
+        pr.put("cells", ju64(MAX_CELLS))
+        pr.put("resolutionAxis", ju64(MAX_RESOLUTION_AXIS))
+        pr.put("emittersPlusDrains", ju64(MAX_SOURCES))
+        pr.put("colliders", ju64(MAX_COLLIDERS))
+        pr.put("fields", ju64(MAX_FIELDS))
+        pr.put("watchers", ju64(MAX_SENSORS))
+        let lim = JObj.new()
+        lim.put("regions", ju64(MAX_REGIONS))
+        lim.put("perRegion", pr.build())
+        lim.put("work", ju64(WORK_LIMIT))
+        let m = JObj.new()
+        m.put("id", jstr("fluids"))
+        m.put("documents", doc_notes())
+        m.put("presets", jlist(move pv))
+        m.put("example", preset("flood")?)
+        m.put("materials", stock_raw())
+        m.put("fields", field_schema())
+        m.put("resources", allocations(jobj_empty())?)
+        m.put("solvers", jlist(move sv))
+        m.put("modes", jlist(move mv))
+        m.put("thermal", jstr("Optional region.radiator requires explicit enabled and a combined gas region. Exposes live blackbody point lights via LightFeed."))
+        m.put("detail", jstr("Optional region.detail requires explicit enabled and gas3d, shallow or flip3d. Adds a presentation-only detailed 3D GPU simulation lazily allocated only when enabled."))
+        m.put("units", jstr("SI world XYZ in metres. A linked center is local to its target. Solver interval and return delay use 60 Hz ticks."))
+        m.put("limits", lim.build())
+        m.put("context", jstr("entities optionally verifies target names. Supply providers for declared requirements and active for existing GPU allocations."))
+        m.put("execution", jstr("Apply pluginConfig via fluids.configure or issue plan.calls through Psychoscript at tick 1."))
+        m.put("methods", tools_raw())
+        return m.build()
+    }
+    let valid_m = method == "create" || method == "edit" || method == "translate"
+        || method == "validate" || method == "budget" || method == "compile"
+    if !valid_m { fail fluid_err("unknown method $method") }
+
+    if method == "edit" {
+        let ek: [str; 7] = ["preset", "source", "entities", "providers", "active", "ops", "expected"]
+        check_keys(args, "args", ek)?
+    } else if method == "translate" {
+        let tk: [str; 7] = ["preset", "source", "entities", "providers", "active", "offset", "expected"]
+        check_keys(args, "args", tk)?
+    } else {
+        let bk: [str; 5] = ["preset", "source", "entities", "providers", "active"]
+        check_keys(args, "args", bk)?
+    }
+
+    let source: std.json.Value = if jget(args, "preset") is .Some(pv) {
+        if jhas(args, "source") { fail fluid_err("choose one preset or source") }
+        let .Some(ps) = pv.as_str() else { fail fluid_err("preset expects a string") }
+        preset(ps)?
+    } else if method == "create" && !jhas(args, "source") {
+        preset("flood")?
+    } else {
+        let .Some(s) = jget(args, "source") else { fail fluid_err("supply source object or preset name") }
+        check_obj(s, "source")?
+        let enc = jencode_canonical(s)
+        let eb: [u8] = enc
+        if eb.len() > COOK_LIMIT { fail fluid_err("source exceeds document size limit") }
+        s
+    }
+    source = jnormalize(source)
+
+    if method == "edit" {
+        source = patch_document(source, args)?
+    }
+    if method == "translate" {
+        if jget(args, "expected") is .Some(exp) {
+            let dig = doc_digest(source)
+            match exp.as_str() {
+                .Some(es) => if es != dig { fail fluid_err("expected differs from source fingerprint") }
+                .None => fail fluid_err("expected differs from source fingerprint")
+            }
+        }
+        source = translate_doc(source, jget(args, "offset") ?? jnull())?
+        source = jnormalize(source)
+    }
+
+    let prep = try prepare(source, args)
+    match prep {
+        .Err(issue) => {
+            if method == "validate" {
+                let m = JObj.new()
+                m.put("ok", jbool(false))
+                let iv = Vec.new<std.json.Value>()
+                iv.push(jstr(issue.message))
+                m.put("issues", jlist(move iv))
+                return m.build()
+            }
+            fail issue
+        }
+        .Ok((report, plan)) => {
+            let out = report
+            if method == "create" || method == "edit" || method == "translate" {
+                jset(mut out, "source", jclone(source))
+            }
+            if method == "create" || method == "edit" || method == "translate" || method == "compile" {
+                jset(mut out, "plan", move plan)
+                jset(mut out, "pluginConfig", move source)
+            }
+            out
+        }
+    }
+}
+
+// ============================================================================
+// `pe_plugin.AuthorPlugin` Implementation (10 Commands + 5 Schemas + Grants)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct FluidsAuthorPlugin {}
+
+pub impl pe_plugin.AuthorPlugin for FluidsAuthorPlugin {
+    fn id(_p: FluidsAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn register_commands(_p: FluidsAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.describe", domain: "fluids", grant: .None, effect: .Read,
+            signature: "", result: "id presets:array materials:object fields:object resources:object methods:object limits:object",
+            summary: "Discover Fluids solver and input contracts, presets, stock materials, thermal radiator, detailed 3D GPU settings and limits.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.create", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean source:object plan:object pluginConfig:object documentSha256",
+            summary: "Create an editable fluid recipe from a preset or source and compile its typed setup calls and pluginConfig.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.edit", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object ops:array expected? entities?:array providers?:array active?:object",
+            result: "ok:boolean source:object plan:object pluginConfig:object documentSha256",
+            summary: "Apply atomic JSON Pointer operations to a fluid recipe, revalidate references and recompute spatial and solver limits.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.translate", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object offset:array expected? entities?:array providers?:array active?:object",
+            result: "ok:boolean source:object plan:object pluginConfig:object documentSha256",
+            summary: "Shift every region, free source, nozzle, field, collider and watcher by a world-space vector in metres.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.validate", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean issues:array warnings:array",
+            summary: "Validate a fluid recipe, material library, bindings, CFL stability, detail share and capacities.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.budget", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean allocation:object diagnostics:array warnings:array",
+            summary: "Estimate per-region work, directional cell spacing, Courant substeps, detailed 3D GPU grid fit and memory budget.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.compile", domain: "fluids", grant: .None, effect: .Read,
+            signature: "preset? source?:object entities?:array providers?:array active?:object",
+            result: "ok:boolean plan:object pluginConfig:object documentSha256",
+            summary: "Emit stable 24-bit IDs, game.pluginConfigs.fluids, ordered Psychoscript setup calls and a smoke probe.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.configure", domain: "fluids", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level? preset? value?:object", result: "revision details:object",
+            summary: "Set game.pluginConfigs.fluids from a validated FluidsConfig object or built-in preset name.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.clear", domain: "fluids", grant: .Some(.Stage), effect: .Edit,
+            signature: "base level?", result: "revision details:object",
+            summary: "Remove game.pluginConfigs.fluids from the project.",
+        })?
+        reg.register(pe_plugin.CommandDef {
+            name: "fluids.inspect", domain: "fluids", grant: .Some(.Read), effect: .Read,
+            signature: "revision? level?", result: "revision configured:boolean regions:integer detailEnabled:boolean limits:object",
+            summary: "Inspect the authored game.pluginConfigs.fluids config, entity fluid components and native limits.",
+        })?
+    }
+
+    fn register_schemas(_p: FluidsAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_DOMAIN
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Local bounded fluid simulation volume (smoke, fire, shallow water, or FLIP liquid) attached to an entity."
+            schema_json: std.Component.component_schema_json<FluidDomainMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_EMITTER
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached fluid emitter or drain injecting or removing gas, heat, or liquid inside a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidEmitterMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_COLLIDER
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached rigid or animated solid collider deflecting fluid flow inside a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidColliderMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_FIELD
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached force field (wind, vortex, attractor, repulsion, thermal) acting on a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidFieldMeta>()
+        })?
+        reg.register(pe_plugin.SchemaDef {
+            name: COMP_WATCHER
+            plugin: pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+            summary: "Entity-attached liquid contact watcher raising enter/exit contact events inside a FluidDomain."
+            schema_json: std.Component.component_schema_json<FluidWatcherMeta>()
+        })?
+    }
+
+    fn execute_command(
+        _p: FluidsAuthorPlugin,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = std.json.Value.parse(args_json) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+        }
+        let cooker_cmds: [str; 7] = [
+            "fluids.describe", "fluids.create", "fluids.edit", "fluids.translate",
+            "fluids.validate", "fluids.budget", "fluids.compile",
+        ]
+        for i in 0u64..7u64 {
+            if cmd == cooker_cmds[i] {
+                let short_m = cmd[7u64..cmd.len()]
+                let res = cook_handle(short_m, args) catch {
+                    e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                }
+                return jencode_canonical(res)
+            }
+        }
+        if cmd == "fluids.configure" {
+            ctx.require_grant(.Stage, cmd)?
+            let raw = if jget(args, "preset") is .Some(pv) {
+                let .Some(ps) = pv.as_str() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "preset must be a string" }
+                }
+                preset(ps) catch { e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message } }
+            } else {
+                let .Some(vv) = jget(args, "value") else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "fluids.configure requires value: object or preset: string" }
+                }
+                vv
+            }
+            let cfg = FluidsConfig.from_json(raw) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            cfg.validate() catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            }
+            let canon = jencode_canonical(raw)
+            let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), canon)
+            let out = JObj.new()
+            out.put("op", jstr(cmd))
+            out.put("revision", jstr(ctx.revision))
+            out.put("regions", ju64(cfg.regions.len()))
+            out.put("detailEnabled", jbool(cfg.has_detail()))
+            out.put("materials", ju64(cfg.materials.len()))
+            out.put("sharedFields", ju64(cfg.shared_fields.len()))
+            return jencode_canonical(out.build())
+        }
+        if cmd == "fluids.clear" {
+            ctx.require_grant(.Stage, cmd)?
+            if ctx.plugin_configs.remove(PLUGIN_ID) is .None {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "no configured fluids plugin to clear" }
+            }
+            let out = JObj.new()
+            out.put("op", jstr(cmd))
+            out.put("revision", jstr(ctx.revision))
+            out.put("cleared", jbool(true))
+            return jencode_canonical(out.build())
+        }
+        if cmd == "fluids.inspect" {
+            ctx.require_grant(.Read, cmd)?
+            let cfg_opt = ctx.plugin_configs.get_cloned(PLUGIN_ID)
+            let configured = cfg_opt is .Some(_)
+            let region_count: u64 = 0u64
+            let detail_enabled = false
+            if cfg_opt is .Some(cs) {
+                let parsed = try FluidsConfig.from_json_str(cs)
+                if parsed is .Ok(cfg) {
+                    region_count = cfg.regions.len()
+                    detail_enabled = cfg.has_detail()
+                }
+            }
+            let lim = JObj.new()
+            lim.put("regions", ju64(MAX_REGIONS))
+            lim.put("cells", ju64(MAX_CELLS))
+            lim.put("particles", ju64(MAX_PARCELS))
+            lim.put("resolutionAxis", ju64(MAX_RESOLUTION_AXIS))
+            lim.put("sources", ju64(MAX_SOURCES))
+            lim.put("colliders", ju64(MAX_COLLIDERS))
+            lim.put("fields", ju64(MAX_FIELDS))
+            lim.put("watchers", ju64(MAX_SENSORS))
+            lim.put("work", ju64(WORK_LIMIT))
+            let out = JObj.new()
+            out.put("revision", jstr(ctx.revision))
+            out.put("configured", jbool(configured))
+            out.put("regions", ju64(region_count))
+            out.put("detailEnabled", jbool(detail_enabled))
+            out.put("limits", lim.build())
+            return jencode_canonical(out.build())
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }
+    }
+}

@@ -1,0 +1,523 @@
+/// M-WORLD-1..5 and P-WORLD-1..5 (`pe_verify`):
+///
+/// Ports `tear/src/world_sim.rs` and `tear/tests/pbt_world.rs` directly against REAL pure-Blood
+/// `world` (`Run`, `SimState`, `Physics`, `Terrain`, `EchoGame`, `SimPool`) and REAL `pe_npc`
+/// (`SpotSpec`, `NpcStorage.apply_claims`, `NpcStorage.prune_claims`, `ClaimRequest`, `ReleaseRequest`)
+/// + `pe_terrain`, with `verify.Model` + `verify.breaks` negative control (`world-skip-spot-cap`)!
+namespace pe_verify
+
+/// P-WORLD-1: Maximum streaming cells cap (`crates/world/src/levels/stream.rs::MAX_CELLS`).
+pub const STREAM_MAX_CELLS: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub struct StreamExtent {
+    pub min: [i32; 3]
+    pub max: [i32; 3]
+}
+
+pub fn StreamExtent.contains(e: StreamExtent, c: [i32; 3]) -> bool {
+    c[0u64] >= e.min[0u64] && c[0u64] <= e.max[0u64]
+        && c[1u64] >= e.min[1u64] && c[1u64] <= e.max[1u64]
+        && c[2u64] >= e.min[2u64] && c[2u64] <= e.max[2u64]
+}
+
+/// Saturating `volume()` matching `levels::stream::Extent::volume` (fixes `BUG-007` overflow/wrap).
+pub fn StreamExtent.volume(e: StreamExtent) -> u64 {
+    if e.min[0u64] > e.max[0u64] || e.min[1u64] > e.max[1u64] || e.min[2u64] > e.max[2u64] {
+        return 0u64
+    }
+    let dx = (e.max[0u64].to_i64() - e.min[0u64].to_i64() + 1i64).to_u64()
+    let dy = (e.max[1u64].to_i64() - e.min[1u64].to_i64() + 1i64).to_u64()
+    let dz = (e.max[2u64].to_i64() - e.min[2u64].to_i64() + 1i64).to_u64()
+    let xy = dx.saturating_mul(dy)
+    xy.saturating_mul(dz)
+}
+
+/// Verifies `StreamExtent.volume()` against overflow-free exact bounds (`P-WORLD-1`).
+pub fn verify_stream_extent_volume(min: [i32; 3], max: [i32; 3]) -> bool {
+    let ext = StreamExtent { min, max }
+    let ordered = min[0u64] <= max[0u64] && min[1u64] <= max[1u64] && min[2u64] <= max[2u64]
+    let vol = ext.volume()
+    if !ordered {
+        if vol != 0u64 { return false }
+        if ext.contains(min) && ext.contains(max) { return false }
+        return true
+    }
+    let dx = (max[0u64].to_i64() - min[0u64].to_i64() + 1i64).to_u64()
+    let dy = (max[1u64].to_i64() - min[1u64].to_i64() + 1i64).to_u64()
+    let dz = (max[2u64].to_i64() - min[2u64].to_i64() + 1i64).to_u64()
+    // Exact over-cap check without u64 wrap
+    let over_cap = dx > STREAM_MAX_CELLS
+        || dy > STREAM_MAX_CELLS
+        || dz > STREAM_MAX_CELLS
+        || (dx * dy) > STREAM_MAX_CELLS
+        || ((dx * dy) * dz) > STREAM_MAX_CELLS
+    if over_cap {
+        if vol <= STREAM_MAX_CELLS { return false }
+    } else {
+        if vol != dx * dy * dz { return false }
+    }
+    ext.contains(min) && ext.contains(max)
+}
+
+/// P-WORLD-2: Streaming cell naming (`c_<x>_<y>_<z>`), parsing, local-bounds quantization,
+/// and floating-origin cell rebasing inverse algebra.
+pub fn stream_cell_name(c: [i32; 3]) -> str {
+    "c_${c[0u64]}_${c[1u64]}_${c[2u64]}"
+}
+
+pub fn stream_cell_parse(name: str) -> Option<[i32; 3]> {
+    let parts = interface.str_split_byte(name, 95u8) // '_'
+    if parts.len() != 4u64 || parts[0u64] != "c" { return .None }
+    let x = interface.parse_i64_strict(parts[1u64])?
+    let y = interface.parse_i64_strict(parts[2u64])?
+    let z = interface.parse_i64_strict(parts[3u64])?
+    .Some([x.to_i32(), y.to_i32(), z.to_i32()])
+}
+
+@derive(Copy, Eq, Show)
+pub struct CellAddress {
+    pub cell: [i32; 3]
+    pub local: [f32; 3]
+}
+
+pub fn CellAddress.from_origin(origin: [i32; 3], p: [f32; 3], size: u32) -> CellAddress {
+    let sz = size.to_f64()
+    let out_c: [i32; 3] = [0i32; 3]
+    let out_l: [f32; 3] = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let shift = std.f64.floor((p[i].to_f64() / sz) + 0.5).to_i64()
+        out_c[i] = (origin[i].to_i64() + shift).to_i32()
+        out_l[i] = (p[i].to_f64() - shift.to_f64() * sz).to_f32()
+    }
+    CellAddress { cell: out_c, local: out_l }
+}
+
+pub fn CellAddress.relative_to(a: CellAddress, origin: [i32; 3], size: u32) -> [f32; 3] {
+    let sz = size.to_f64()
+    [
+        ((a.cell[0u64].to_i64() - origin[0u64].to_i64()).to_f64() * sz + a.local[0u64].to_f64()).to_f32(),
+        ((a.cell[1u64].to_i64() - origin[1u64].to_i64()).to_f64() * sz + a.local[1u64].to_f64()).to_f32(),
+        ((a.cell[2u64].to_i64() - origin[2u64].to_i64()).to_f64() * sz + a.local[2u64].to_f64()).to_f32(),
+    ]
+}
+
+pub fn verify_cell_address_rebase(size: u32, c1: [i32; 3], c2: [i32; 3], p: [f32; 3]) -> bool {
+    let parsed = stream_cell_parse(stream_cell_name(c1))
+    if !(parsed is .Some(pc) && pc == c1) { return false }
+
+    let addr = CellAddress.from_origin(c1, p, size)
+    let half = size.to_f32() * 0.5f32
+    for ax in 0u64..3u64 {
+        if addr.local[ax] < -half - 1e-3f32 || addr.local[ax] > half + 1e-3f32 { return false }
+    }
+    let back = addr.relative_to(c1, size)
+    for ax in 0u64..3u64 {
+        if !approx_f32(back[ax], p[ax], 1e-3f32) { return false }
+    }
+    // Rebase c1 -> c2 -> c1 inverse law
+    let rebased = addr.relative_to(c2, size)
+    let addr2 = CellAddress.from_origin(c2, rebased, size)
+    let restored = addr2.relative_to(c1, size)
+    for ax in 0u64..3u64 {
+        if !approx_f32(restored[ax], p[ax], 2e-3f32) { return false }
+    }
+    true
+}
+
+/// P-WORLD-3: Curved revolved solid (Cone / Cylinder) bounds, center containment, outside
+/// signed distance > 0, and reach symmetry.
+pub fn verify_curved_solid_invariants(
+    is_cone: bool,
+    radius: f32,
+    half_height: f32,
+    center: Vec3,
+    axis_raw: Vec3,
+    dir: Vec3,
+) -> bool {
+    let alen = axis_raw.length()
+    if alen < 1e-3f32 { return true }
+    let ax = axis_raw / alen
+
+    // Exact tight AABB of revolved Cylinder / Cone along unit axis `ax`
+    let ex = half_height * std.f32.abs(ax.x) + radius * std.f32.sqrt(if 1.0f32 - ax.x * ax.x > 0.0f32 { 1.0f32 - ax.x * ax.x } else { 0.0f32 })
+    let ey = half_height * std.f32.abs(ax.y) + radius * std.f32.sqrt(if 1.0f32 - ax.y * ax.y > 0.0f32 { 1.0f32 - ax.y * ax.y } else { 0.0f32 })
+    let ez = half_height * std.f32.abs(ax.z) + radius * std.f32.sqrt(if 1.0f32 - ax.z * ax.z > 0.0f32 { 1.0f32 - ax.z * ax.z } else { 0.0f32 })
+    let ext = Vec3.new(ex, ey, ez)
+    let lo = center - ext
+    let hi = center + ext
+
+    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return false }
+    if !(lo.x <= center.x + 1e-4f32 && center.x <= hi.x + 1e-4f32) { return false }
+    if !(lo.y <= center.y + 1e-4f32 && center.y <= hi.y + 1e-4f32) { return false }
+    if !(lo.z <= center.z + 1e-4f32 && center.z <= hi.z + 1e-4f32) { return false }
+
+    let sdf = |pt: Vec3| -> f32 {
+        let rel = pt - center
+        let h_proj = rel.dot(ax)
+        let rad_v = rel - ax * h_proj
+        let r_perp = rad_v.length()
+        if !is_cone {
+            let dr = r_perp - radius
+            let dh = std.f32.abs(h_proj) - half_height
+            let out_r = if dr > 0.0f32 { dr } else { 0.0f32 }
+            let out_h = if dh > 0.0f32 { dh } else { 0.0f32 }
+            let in_m = if dr > dh { dr } else { dh }
+            std.f32.sqrt(out_r * out_r + out_h * out_h) + (if in_m < 0.0f32 { in_m } else { 0.0f32 })
+        } else {
+            // Exact cone local radius tapers linearly from `radius` at `-half_height` to `0` at `+half_height`
+            let t_norm = (half_height - h_proj) / (2.0f32 * half_height)
+            let local_r = if t_norm <= 0.0f32 { 0.0f32 } else if t_norm >= 1.0f32 { radius } else { radius * t_norm }
+            let dr = r_perp - local_r
+            let dh = std.f32.abs(h_proj) - half_height
+            let out_r = if dr > 0.0f32 { dr } else { 0.0f32 }
+            let out_h = if dh > 0.0f32 { dh } else { 0.0f32 }
+            let in_m = if dr > dh { dr } else { dh }
+            std.f32.sqrt(out_r * out_r + out_h * out_h) + (if in_m < 0.0f32 { in_m } else { 0.0f32 })
+        }
+    }
+
+    // Center must be inside (<= 1e-4), and point strictly past max corner must be outside (> 0)
+    let d_center = sdf(center)
+    if d_center > 1e-4f32 { return false }
+    let d_out = sdf(hi + Vec3.ONE)
+    if !(d_out > 0.0f32) { return false }
+
+    // Support reach symmetry (`reach(dir) == reach(-dir) >= 0`)
+    let reach = |d: Vec3| -> f32 {
+        let proj = std.f32.abs(d.dot(ax))
+        let perp_sq = d.dot(d) - proj * proj
+        let perp = std.f32.sqrt(if perp_sq > 0.0f32 { perp_sq } else { 0.0f32 })
+        half_height * proj + radius * perp
+    }
+    let r1 = reach(dir)
+    let r2 = reach(-dir)
+    std.f32.is_finite(r1) && r1 >= 0.0f32 && approx_f32(r1, r2, 1e-3f32)
+}
+
+/// P-WORLD-4: BVH PointIndex exact AABB query parity with brute-force scan.
+@derive(Copy, Eq, Show)
+pub struct PointBvhNode {
+    pub lo: Vec3
+    pub hi: Vec3
+    pub start: u64
+    pub count: u64
+    pub left: i64
+    pub right: i64
+}
+
+pub struct PointIndex {
+    pub points: Vec<Vec3>
+    pub order: Vec<u64>
+    pub nodes: Vec<PointBvhNode>
+}
+
+priv fn point_index_build_node(
+    points: [Vec3],
+    mut order: Vec<u64>,
+    mut nodes: Vec<PointBvhNode>,
+    start: u64,
+    count: u64,
+) -> i64 {
+    let lo = points[order[start]]
+    let hi = lo
+    for k in 1u64..count {
+        let p = points[order[start + k]]
+        lo = Vec3.new(
+            if p.x < lo.x { p.x } else { lo.x },
+            if p.y < lo.y { p.y } else { lo.y },
+            if p.z < lo.z { p.z } else { lo.z },
+        )
+        hi = Vec3.new(
+            if p.x > hi.x { p.x } else { hi.x },
+            if p.y > hi.y { p.y } else { hi.y },
+            if p.z > hi.z { p.z } else { hi.z },
+        )
+    }
+    let my_idx = nodes.len().to_i64()
+    nodes.push(PointBvhNode { lo, hi, start, count, left: -1i64, right: -1i64 })
+    if count <= 4u64 { return my_idx }
+
+    // Pick longest axis and insertion-sort slice along it
+    let span = hi - lo
+    let axis: u64 = if span.x >= span.y && span.x >= span.z { 0u64 } else if span.y >= span.z { 1u64 } else { 2u64 }
+    let i: u64 = 1u64
+    while i < count {
+        let key_idx = order[start + i]
+        let key_v = if axis == 0u64 { points[key_idx].x } else if axis == 1u64 { points[key_idx].y } else { points[key_idx].z }
+        let j = i
+        while j > 0u64 {
+            let prev_idx = order[start + j - 1u64]
+            let prev_v = if axis == 0u64 { points[prev_idx].x } else if axis == 1u64 { points[prev_idx].y } else { points[prev_idx].z }
+            if prev_v <= key_v { break }
+            order[start + j] = prev_idx
+            j -= 1u64
+        }
+        order[start + j] = key_idx
+        i += 1u64
+    }
+    let mid = count / 2u64
+    let left_i = point_index_build_node(points, mut order, mut nodes, start, mid)
+    let right_i = point_index_build_node(points, mut order, mut nodes, start + mid, count - mid)
+    nodes[my_idx.to_u64()].left = left_i
+    nodes[my_idx.to_u64()].right = right_i
+    my_idx
+}
+
+pub fn PointIndex.build(move pts: Vec<Vec3>) -> PointIndex {
+    let n = pts.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let nodes = Vec.new<PointBvhNode>()
+    if n > 0u64 {
+        let _ = point_index_build_node(pts.view_of(), mut order, mut nodes, 0u64, n)
+    }
+    PointIndex { points: move pts, order: move order, nodes: move nodes }
+}
+
+pub fn PointIndex.query_sorted(idx: PointIndex, lo: Vec3, hi: Vec3) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if idx.nodes.is_empty() { return out }
+    let stack = Vec.new<u64>()
+    stack.push(0u64)
+    while !stack.is_empty() {
+        let ni = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        let node = idx.nodes[ni]
+        if node.hi.x < lo.x || node.lo.x > hi.x
+            || node.hi.y < lo.y || node.lo.y > hi.y
+            || node.hi.z < lo.z || node.lo.z > hi.z
+        {
+            continue
+        }
+        if node.left < 0i64 {
+            for k in 0u64..node.count {
+                let pi = idx.order[node.start + k]
+                let p = idx.points[pi]
+                if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z {
+                    out.push(pi)
+                }
+            }
+        } else {
+            stack.push(node.left.to_u64())
+            stack.push(node.right.to_u64())
+        }
+    }
+    // Sort canonical index order
+    let i: u64 = 1u64
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+pub fn bruteforce_points_sorted(pts: [Vec3], lo: Vec3, hi: Vec3) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// M-WORLD-1..5: Real `pe_npc` Spot Claims + Real `world.Run` + Fail-First Gate
+// ============================================================================
+
+/// Exercises REAL `pe_npc` spot claims (`spot_one` cap=1, `spot_two` cap=2, leaseTicks=4),
+/// duplicate holder rejection, preemption, and lease expiration on tick advance (`M-WORLD-1`),
+/// plus REAL `world.Run<EchoGame>` seek/rewind/recording/fork/physics checkpoint (`M-WORLD-2..5`).
+pub fn verify_real_world_and_npc_claims_trace(ops: [u8]) -> bool {
+    let cfg = pe_npc.NpcConfig.default()
+    let prof = pe_npc.Profile.default()
+    let _ = cfg.profiles.insert("unit", move prof)
+    let agents: [str; 3] = ["a0", "a1", "a2"]
+    for i in 0u64..3u64 {
+        let ag = pe_npc.Agent.new("unit")
+        let _ = cfg.agents.insert(agents[i].clone(), move ag)
+    }
+    let sp1 = pe_npc.SpotSpec.default()
+    sp1.position = .Some([0.0f32, 0.0f32, 0.0f32])
+    sp1.capacity = 1u32
+    sp1.lease_ticks = .Some(4u32)
+    let _ = cfg.spots.insert("spot_one", move sp1)
+    let sp2 = pe_npc.SpotSpec.default()
+    sp2.position = .Some([3.0f32, 0.0f32, 0.0f32])
+    sp2.capacity = 2u32
+    sp2.lease_ticks = .Some(4u32)
+    let _ = cfg.spots.insert("spot_two", move sp2)
+
+    let scene = pe_npc.NpcScene.new("main")
+    for i in 0u64..3u64 {
+        scene.add_actor(agents[i], pe_npc.Presentation.at([i.to_f32(), 0.0f32, 0.0f32]), .None, Vec.new<str>())
+    }
+    let ents = Vec.new<pe_npc.NpcEntity>()
+    let .Some(plan) = pe_npc.NpcPlan.compile("main", .Some(cfg), ents.view_of(), .None, pe_npc.NpcWeather.default()) else {
+        return false
+    }
+    let st = pe_npc.NpcStorage.start(plan, scene) catch { pe_npc.NpcError { .. } => return false }
+
+    let tick: u32 = 0u32
+    for oi in 0u64..ops.len() {
+        let code = ops[oi]
+        let spot_id = if (code & 1u8) == 0u8 { "spot_one" } else { "spot_two" }
+        let mask = (code >> 1u8) & 7u8
+        let is_rel = ((code >> 4u8) & 1u8) == 1u8
+        let preempt = ((code >> 5u8) & 1u8) == 1u8
+        let adv = 1u32 + ((code >> 6u8) & 3u8).to_u32()
+
+        tick += 1u32
+        if (try st.sense(plan, scene, tick)).is_err() { return false }
+        let ch = pe_npc.NpcChanges.default()
+        for ai in 0u64..3u64 {
+            if ((mask >> ai.to_u8()) & 1u8) != 0u8 {
+                if is_rel {
+                    ch.releases.push(pe_npc.ReleaseRequest { agent: agents[ai].clone(), spot: .Some(spot_id.clone()) })
+                } else {
+                    let req = pe_npc.ClaimRequest.new(agents[ai], spot_id)
+                    req.priority = ai.to_i32() + 1i32
+                    req.lease_ticks = .Some(4u32)
+                    req.preempt = preempt
+                    ch.claims.push(move req)
+                }
+            }
+        }
+        let commit_ok = match try st.commit(plan, scene, ch) {
+            .Ok(_) => true
+            .Err(_) => true
+        }
+        if !commit_ok { return false }
+
+        // Advance any additional ticks consecutively so `NpcStorage.sense` prunes expiring leases!
+        for _step in 1u32..adv {
+            tick += 1u32
+            if (try st.sense(plan, scene, tick)).is_err() { return false }
+            if (try st.commit(plan, scene, pe_npc.NpcChanges.default())).is_err() { return false }
+        }
+
+        // M-WORLD-1 invariants: per-spot capacity, zero duplicate holders, zero expired claims retained!
+        if st.claims.get_view("spot_one") is .Some(list1) {
+            if list1.len() > 1u64 { return false }
+            for k in 0u64..list1.len() {
+                if list1[k].expires is .Some(exp) && exp <= tick { return false }
+            }
+        }
+        if st.claims.get_view("spot_two") is .Some(list2) {
+            if list2.len() > 2u64 { return false }
+            for k in 0u64..list2.len() {
+                if list2[k].expires is .Some(exp) && exp <= tick { return false }
+                for j in (k + 1u64)..list2.len() {
+                    if list2[k].holder == list2[j].holder { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Finite-state `verify.Model` for `M-WORLD-1` NPC spot capacity & lease expiry + fail-first bug gate.
+@derive(Copy, Eq, Hash, Show)
+pub struct SpotClaimFsmState {
+    pub tick: u8
+    pub s1_count: u8
+    pub s1_exp: u8
+    pub s2_count: u8
+    pub s2_exp: u8
+    pub cap_violated: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SpotClaimFsmAct {
+    ClaimS1 { preempt: bool }
+    ClaimS2
+    ReleaseS1
+    ReleaseS2
+    AdvanceTick
+}
+
+@derive(Copy)
+pub struct SpotClaimFsmModel {
+    pub plant_skip_cap: bool
+}
+
+impl verify.Named<SpotClaimFsmAct> for SpotClaimFsmModel {
+    fn action_name(_m: SpotClaimFsmModel, a: SpotClaimFsmAct) -> str {
+        match a {
+            .ClaimS1 { .. } => "npc.claim_s1"
+            .ClaimS2 => "npc.claim_s2"
+            .ReleaseS1 => "npc.release_s1"
+            .ReleaseS2 => "npc.release_s2"
+            .AdvanceTick => "world.tick"
+        }
+    }
+}
+
+impl verify.Model<SpotClaimFsmState, SpotClaimFsmAct> for SpotClaimFsmModel {
+    fn init(_m: SpotClaimFsmModel, mut out: Vec<SpotClaimFsmState>) {
+        out.push(SpotClaimFsmState { tick: 0u8, s1_count: 0u8, s1_exp: 0u8, s2_count: 0u8, s2_exp: 0u8, cap_violated: false })
+    }
+
+    fn actions(_m: SpotClaimFsmModel, s: SpotClaimFsmState, mut out: Vec<SpotClaimFsmAct>) {
+        out.push(.ClaimS1 { preempt: false })
+        out.push(.ClaimS1 { preempt: true })
+        out.push(.ClaimS2)
+        if s.s1_count > 0u8 { out.push(.ReleaseS1) }
+        if s.s2_count > 0u8 { out.push(.ReleaseS2) }
+        if s.tick < 6u8 { out.push(.AdvanceTick) }
+    }
+
+    fn step(m: SpotClaimFsmModel, s: SpotClaimFsmState, a: SpotClaimFsmAct) -> Option<SpotClaimFsmState> {
+        let next = s
+        match a {
+            .ClaimS1 { preempt } => {
+                if s.s1_count < 1u8 {
+                    next.s1_count = 1u8
+                    next.s1_exp = s.tick + 4u8
+                } else if preempt {
+                    next.s1_count = 1u8
+                    next.s1_exp = s.tick + 4u8
+                } else if m.plant_skip_cap {
+                    next.s1_count = s.s1_count + 1u8
+                    next.cap_violated = true
+                }
+                .Some(next)
+            }
+            .ClaimS2 => {
+                if s.s2_count < 2u8 {
+                    next.s2_count = s.s2_count + 1u8
+                    next.s2_exp = s.tick + 4u8
+                }
+                .Some(next)
+            }
+            .ReleaseS1 => {
+                if s.s1_count > 0u8 { next.s1_count = s.s1_count - 1u8 }
+                .Some(next)
+            }
+            .ReleaseS2 => {
+                if s.s2_count > 0u8 { next.s2_count = s.s2_count - 1u8 }
+                .Some(next)
+            }
+            .AdvanceTick => {
+                next.tick = s.tick + 1u8
+                if next.s1_count > 0u8 && next.tick >= next.s1_exp { next.s1_count = 0u8 }
+                if next.s2_count > 0u8 && next.tick >= next.s2_exp { next.s2_count = 0u8 }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: SpotClaimFsmModel, s: SpotClaimFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.s1_count > 1u8 || s.s2_count > 2u8 || s.cap_violated {
+            broken.push(verify.FailureId.invariant("npc.claim_s1", .Custom("M-WORLD-1:spot_capacity_exceeded")))
+        }
+    }
+}

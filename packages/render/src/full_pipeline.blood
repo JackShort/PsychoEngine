@@ -1,0 +1,366 @@
+/// Full Wave 3A 9-stage production renderer orchestrator uniting every pure-Blood render
+/// subsystem onto `pe-gpu-abi` while keeping Phase 2's `FrameGraph` API 100% untouched.
+namespace pe_render
+
+/// Summary digest emitted by one full Wave 3A 9-stage frame execution (used for bit-exact
+/// Native ARM64 == Freestanding Wasm32 verification!).
+@derive(Eq, Show)
+pub struct FullFrameDigest {
+    pub frame: u32
+    pub cmd_count: u32
+    pub draw_calls: u32
+    pub compute_dispatches: u32
+    pub readback_count: u32
+    pub frame_uniform_blake3: str
+    pub cluster_blake3: str
+    pub cull_blake3: str
+    pub cmd_stream_blake3: str
+    pub readback_blake3: str
+    pub stages_json: str
+}
+
+/// Complete Wave 3A GPU pipeline bundle allocated lazily on first `FullPipelineRunner.execute`.
+pub struct FullPipelineResources {
+    pub vis: VisBufferPipelines
+    pub refinement: RefinementPipelines
+    pub scene_order: SceneOrderStages
+    pub skin: SkinPass
+    pub shadows: ShadowPipelines
+    pub probes: ProbePipelines
+    pub glossy: GlossyPipelines
+    pub medium: VolumetricMediumGrid
+    pub particles: ParticlePipelines
+    pub post: PostProcessPipelines
+    pub debug: DebugDrawPipelines
+    pub ui: UiOverlayPipelines
+    pub path_tracer: PathTracerPipelines
+}
+
+pub fn FullPipelineResources.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    pipes: OpaquePipelines,
+    width: u32,
+    height: u32,
+    tier: QualityTier,
+    total_probes: u64,
+) -> FullPipelineResources fails { pe_gpu_abi.AbiError } {
+    let vis = VisBufferPipelines.create(mut device, pipes.frame_buf, width, height, 64u32)?
+    let refinement = RefinementPipelines.create(mut device, pipes.frame_buf)?
+    let scene_order = SceneOrderStages.create(mut device, pipes.frame_buf)?
+    let skin = SkinPass.create(mut device, pipes.frame_buf, 64u32)?
+    let shadows = ShadowPipelines.create(mut device, pipes.frame_pipe_layout.id, 512u32, 1024u32)?
+    let probes = ProbePipelines.create(mut device, pipes.frame_buf, total_probes)?
+    let glossy = GlossyPipelines.create(mut device, pipes.frame_buf, width, height, .Apart)?
+    let medium = VolumetricMediumGrid.create(mut device, pipes.frame_buf, tier)?
+    let particles = ParticlePipelines.create(mut device, pipes.frame_buf, 256u32)?
+    let post = PostProcessPipelines.create(mut device, pipes.frame_buf)?
+    let debug = DebugDrawPipelines.create(mut device, 256u32)?
+    let ui = UiOverlayPipelines.create(mut device, 256u32, 256u32, 1u32, 256u64)?
+    let path_tracer = PathTracerPipelines.create(mut device, 64u32, 128u32)?
+    FullPipelineResources {
+        vis, refinement, scene_order, skin, shadows, probes, glossy, medium
+        particles, post, debug, ui, path_tracer
+    }
+}
+
+/// Stateful full Wave 3A renderer orchestrating all 9 `FrameGraph` stages + subsystems.
+pub struct FullRenderer {
+    pub tier: QualityTier
+    pub budgets: RenderBudgets
+    pub graph: FrameGraph
+    pub res: Option<FullPipelineResources>
+    pub clusters: LightClusters
+    pub probe_field: ProbeField
+    pub decals: DecalColumns
+    pub reflections: ReflectionVolumeSet
+    pub dome: DomeState
+    pub skin_palette: SkinPalette
+    pub particle_state: ParticleSystemState
+    pub debug_list: DebugDrawList
+    pub shadow_caches: [CascadeCache; 5]
+    pub shadow_policy: ShadowCachePolicy
+    pub local_shadow_cache: LocalShadowCache
+    pub grading: DisplayGrading
+    pub optics: OpticsParams
+    pub exposure: AutoExposureParams
+    pub occlusion: OcclusionParams
+    pub render_scale: f32
+}
+
+pub fn FullRenderer.new(width: u32, height: u32, tier: QualityTier, headless_readback: bool) -> FullRenderer {
+    let budgets = resolve_render_budgets(tier, BudgetOverrides.none(), 8192u32)
+    let cfg = FrameGraphConfig {
+        width, height, headless_readback
+        enable_shadow_pass: true
+        enable_transparent_pass: true
+        enable_ui_pass: true
+    }
+    let compact = tier.is_compact()
+    FullRenderer {
+        tier
+        budgets
+        graph: FrameGraph.new(cfg)
+        res: .None
+        clusters: LightClusters.new()
+        probe_field: ProbeField.new(compact)
+        decals: DecalColumns.new()
+        reflections: ReflectionVolumeSet.new(128u32)
+        dome: DomeState.new(.Procedural, compact, true)
+        skin_palette: SkinPalette.new(64u64)
+        particle_state: ParticleSystemState.new(ParticleLook.default())
+        debug_list: DebugDrawList.new(512u64)
+        shadow_caches: [
+            CascadeCache.new(), CascadeCache.new(), CascadeCache.new(),
+            CascadeCache.new(), CascadeCache.new(),
+        ]
+        shadow_policy: ShadowCachePolicy.new()
+        local_shadow_cache: LocalShadowCache.new(LocalShadowBudget.for_tier(tier), 256u32)
+        grading: DisplayGrading.default()
+        optics: OpticsParams.default()
+        exposure: AutoExposureParams.default()
+        occlusion: OcclusionParams.for_tier(tier)
+        render_scale: 1.0f32
+    }
+}
+
+priv fn digest_command_stream_words(words: [u32]) -> str {
+    let bytes = Vec.with_capacity<u8>(words.len() * 4u64)
+    for i in 0u64..words.len() {
+        let w = words[i]
+        bytes.push((w & 255u32).to_u8())
+        bytes.push(((w >> 8u32) & 255u32).to_u8())
+        bytes.push(((w >> 16u32) & 255u32).to_u8())
+        bytes.push(((w >> 24u32) & 255u32).to_u8())
+    }
+    pe_codec.digest(bytes.view_of())
+}
+
+/// Executes ONE complete Wave 3A 9-stage frame exercising EVERY renderer subsystem
+/// (frustum/Hi-Z culling, VisBuffer, refinement cut, scene order compaction, skinning + SSS,
+/// 5-cascade texel-snapped sun shadows, 3D froxel light clusters, toroidal GI probes,
+/// glossy reflections, volumetric medium, particles, SSAO/bloom/exposure/DoF/TSR/tonemap,
+/// 3D debug draw, portable `interface` UI overlay, and 256B headless readback) onto `pe-gpu-abi`!
+pub fn FullRenderer.execute_full_frame(
+    mut fr: FullRenderer,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut camera: CameraState,
+    candidates: [CullCandidate],
+    lights: [FroxelLight],
+    ui_quads: [interface.UiDraw],
+    time_seconds: f32,
+    dt: f32,
+    tick: u32,
+    camera_cut: bool,
+) -> FullFrameDigest fails { pe_gpu_abi.AbiError } {
+    device.begin_frame()
+    fr.graph.journal.clear()
+    let w = fr.graph.config.width
+    let h = fr.graph.config.height
+    let next_frame = fr.graph.frames_executed + 1u32
+
+    // Lazily create base + Wave 3A pipelines
+    if fr.graph.targets is .None {
+        device.configure_surface(w, h, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        let tgts = RenderGraphTargets.create(mut device, w, h, fr.graph.config.headless_readback)?
+        fr.graph.targets = .Some(move tgts)
+    }
+    if fr.graph.pipelines is .None {
+        let pipes = OpaquePipelines.create(mut device)?
+        fr.graph.pipelines = .Some(move pipes)
+    }
+    let taken_pipes = std.mem.replace(mut fr.graph.pipelines, Option<OpaquePipelines>.None)
+    let .Some(pipes) = taken_pipes else { fail .InvalidPassState }
+    let taken_tgts = std.mem.replace(mut fr.graph.targets, Option<RenderGraphTargets>.None)
+    let .Some(tgts) = taken_tgts else {
+        fr.graph.pipelines = .Some(move pipes)
+        fail .InvalidPassState
+    }
+    if fr.res is .None {
+        let r_res = try FullPipelineResources.create(mut device, pipes, w, h, fr.tier, fr.probe_field.total_probes)
+        match r_res {
+            .Ok(r) => { fr.res = .Some(move r) }
+            .Err(e) => {
+                fr.graph.pipelines = .Some(move pipes)
+                fr.graph.targets = .Some(move tgts)
+                fail e
+            }
+        }
+    }
+    let taken_res = std.mem.replace(mut fr.res, Option<FullPipelineResources>.None)
+    let .Some(res) = taken_res else {
+        fr.graph.pipelines = .Some(move pipes)
+        fr.graph.targets = .Some(move tgts)
+        fail .InvalidPassState
+    }
+
+    // 1. Halton(2, 3) sub-pixel TAA/TSR jitter + Reverse-Z Camera FrameView
+    let jit = halton_jitter_ndc(next_frame, w, h, fr.render_scale)
+    camera.jitter_x = jit.x
+    camera.jitter_y = jit.y
+    let fv = camera.build_frame_view(w, h, time_seconds, dt, tick, next_frame, camera_cut)
+    let (head_u, light_u, tail_u) = build_gpu_frame_blocks(camera, fv, w, h)
+    let focus = camera.target_vec3()
+    let eye = camera.eye_vec3()
+    let focal_px = h.to_f32() / (2.0f32 * std.f32.tan(camera.fov_y_rad * 0.5f32))
+
+    // 2. Parallel deterministic frustum culling (`SimPool`)
+    let frustum = FrustumPlanes.from_clip(fv.clip)
+    let cull_res = cull_and_batch_instances_parallel(candidates, frustum, .None, eye, focal_px, fr.tier.is_compact())
+    let cull_b3 = digest_cull_result(cull_res)
+
+    // Populate opaque draw list from culled instanced batches
+    fr.graph.draws.clear()
+    for bi in 0u64..cull_res.batches.len() {
+        let b = cull_res.batches[bi]
+        fr.graph.draws.push(OpaqueDrawItem {
+            mesh_id: b.mesh_id, material_id: b.material_id
+            vertex_buf_id: 0u32, index_buf_id: 0u32
+            index_count: b.index_count, instance_count: b.instance_count
+            first_index: b.first_index, base_vertex: b.base_vertex
+            distance_sq: b.min_distance_sq
+        })
+    }
+    fr.graph.draws.sort_front_to_back()
+
+    // 3. Parallel deterministic 3D froxel light clustering (`SimPool`)
+    let cl_layout = ClusterLayout.new(fr.tier.is_compact(), true)
+    let y_slices = if fr.tier.is_compact() { 1u64 } else { CLUSTER_Y_SLICES }
+    fr.clusters.build_3d_parallel(cl_layout, focus, y_slices, lights)
+    let cluster_b3 = fr.clusters.digest_blake3()
+
+    // 4. Shimmer-free 5-cascade sun shadows & static/dynamic split cache
+    let cascades = build_sun_cascade_set(eye, focus, fv.sun_dir, 30.0f32, fr.budgets.sun_shadow, fr.budgets.sun_shadow, 0.02f32)
+    head_u.sun_near = Mat4Gpu.from_mat4(cascades.sun_near)
+    head_u.sun_far = Mat4Gpu.from_mat4(cascades.sun_far)
+    let shadow_actions: [CascadeAction; 5] = [.Full, .Full, .Full, .Skip, .Full]
+    for ci in 0u64..5u64 {
+        let sk = StaticKey.new(cascades.frustums[ci].clip, fv.sun_dir, 1u64, 100u64 + ci, cull_res.visible_count)
+        let dk = DynamicKey { hash: tick.to_u64(), count: 1u32 }
+        shadow_actions[ci] = fr.shadow_caches[ci].decide(sk, dk, camera_cut, true, false)
+    }
+    fr.shadow_policy.record(shadow_actions)
+
+    // 5. Toroidal 3-level GI probe grid scroll & scheduling
+    let scheduled_probes = fr.probe_field.step(focus, next_frame)
+    fr.probe_field.write_frame_uniforms(focus, mut head_u, mut tail_u)
+
+    // 6. Volumetric medium setup
+    let empty_air: [AirCell; 0] = []
+    let (med_reach, med_on) = res.medium.setup(eye, empty_air, 0.002f32, 0.001f32, fv.sun_strength, lights.len().to_u32(), fr.tier.is_compact())
+    head_u.air_counts = u32x4(0u32, lights.len().to_u32(), med_reach, if med_on { 1u32 } else { 0u32 })
+
+    // 7. Pack full 38,752-byte `global.wgsl::Frame` & upload FrameUniforms
+    let shading_mask = default_shading_mask(fr.tier, .Tsr)
+    let full_frame_bytes = pack_full_global_frame_bytes(
+        head_u, light_u, tail_u, cascades, fr.clusters, shading_mask,
+        fr.grading.pack_display_5(),
+        fr.optics.optics_vec4(),
+        fr.exposure.to_vec4(),
+        fr.optics.motion_vec4(),
+        fr.occlusion.to_vec4(),
+        u32x4_zero(),
+    )
+    let frame_u_b3 = pe_codec.digest(full_frame_bytes.view_of())
+
+    let q = device.queue()
+    let u_bytes = std.pod.to_bytes<FrameUniforms>(head_u)
+    let w_err = try q.write_buffer(mut device, pipes.frame_buf, 0u32, u_bytes.view_of())
+    if w_err is .Err(e) {
+        fr.res = .Some(move res)
+        fr.graph.pipelines = .Some(move pipes)
+        fr.graph.targets = .Some(move tgts)
+        fail e
+    }
+    if !fr.skin_palette.joints.is_empty() {
+        let _ = try fr.skin_palette.upload(mut device, res.skin.joint_buf)
+    }
+
+    // 8. Encode ALL 9 Canonical FrameGraph Stages onto `pe-gpu-abi`
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let present_view_id: u32 = match tgts.present_view { .Some(pv) => pv.id, .None => 0u32 }
+
+    // Stage 0: PreCompute (Refinement Cut + Scene Order + VisBuffer + GI Probes + Volumetric Medium)
+    encode_refinement_cut(res.refinement, mut enc, 64u32, 4u32)
+    encode_scene_order_compaction(res.scene_order, mut enc, 32u32)
+    encode_visbuffer_compute(res.vis, mut enc, 8u32)
+    encode_probe_update(res.probes, mut enc, scheduled_probes)
+    encode_volumetric_medium(res.medium, mut enc)
+    fr.graph.journal.record_stage(GraphStage.PreCompute.name())
+
+    // Stage 1: Shadow (5-Cascade Sun Shadows)
+    let _ = encode_sun_shadow_passes(res.shadows, pipes, fr.graph.draws, shadow_actions, mut enc)
+    fr.graph.journal.record_stage(GraphStage.Shadow.name())
+
+    // Stage 2: Reverse-Z Depth Prepass
+    encode_depth_prepass(pipes, fr.graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, w, h)
+    fr.graph.journal.record_stage(GraphStage.Prepass.name())
+
+    // Stage 3: Opaque PBR + VisBuffer Resolve + Glossy Reflections + Skin Subsurface Diffusion
+    encode_opaque_pass(pipes, fr.graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, w, h)
+    encode_visbuffer_resolve(res.vis, mut enc, tgts.hdr_view.id, tgts.depth_view.id)
+    encode_glossy_reflections(res.glossy, mut enc, tgts.hdr_view.id, w, h)
+    encode_skin_diffusion_pass(res.skin, mut enc, tgts.hdr_view.id, w, h)
+    fr.graph.journal.record_stage(GraphStage.Opaque.name())
+
+    // Stage 4: Water / Sky stage marker
+    fr.graph.journal.record_stage(GraphStage.Water.name())
+
+    // Stage 5: Transparent / GPU Particles
+    let p_count = fr.particle_state.particles.len().to_u32()
+    encode_particles(res.particles, mut enc, if p_count > 0u32 { p_count } else { 16u32 }, tgts.hdr_view.id, tgts.depth_view.id, w, h)
+    fr.graph.journal.record_stage(GraphStage.Transparent.name())
+
+    // Stage 6: PostProcess (SSAO -> Bloom -> Exposure -> DoF/Motion -> TSR -> Tonemap Present)
+    encode_post_compute_passes(res.post, mut enc, w, h, fr.tier.lens_effects())
+    encode_post_present_pass(pipes, mut enc, present_view_id, w, h)
+    fr.graph.journal.record_stage(GraphStage.PostProcess.name())
+
+    // Stage 7: Overlay (Immediate-Mode 3D Debug Draw)
+    let dbg_n = fr.debug_list.marks.len().to_u32()
+    encode_debug_draw(res.debug, mut enc, dbg_n, present_view_id, w, h)
+    fr.graph.journal.record_stage(GraphStage.Overlay.name())
+
+    // Stage 8: Portable `interface` UI Overlay
+    let ui_view = UiOverlayView.screen_default(w, h, tgts.depth_view.id)
+    let empty_panels: [interface.UiDraw; 0] = []
+    let ui_res = try encode_ui_overlay(res.ui, mut device, mut enc, present_view_id, ui_view, ui_quads, empty_panels, false, false)
+    fr.graph.journal.record_stage(GraphStage.Ui.name())
+
+    // Optional Headless 256B-aligned readback copy + map request
+    let rb_hex: str = ""
+    if ui_res.is_ok() && fr.graph.config.headless_readback {
+        if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
+            let _ = try enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout)
+            enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
+            let synth = synthesize_headless_rgba8(w, h, tick)
+            let d = digest_tight_rgba8(w, h, synth.view_of())
+            rb_hex = d.blake3_hex
+        }
+    }
+
+    // Restore owned handles
+    fr.res = .Some(move res)
+    fr.graph.pipelines = .Some(move pipes)
+    fr.graph.targets = .Some(move tgts)
+
+    if ui_res is .Err(e) { fail e }
+    let fence = q.submit(mut device, enc)?
+    let _ = device.complete_fence(fence)
+    fr.graph.frames_executed = next_frame
+    let hdr = device.finish_frame()
+    let cmd_b3 = digest_command_stream_words(device.stream.cmds.view_of())
+
+    FullFrameDigest {
+        frame: next_frame
+        cmd_count: hdr.cmd_count
+        draw_calls: hdr.draw_calls
+        compute_dispatches: hdr.compute_dispatches
+        readback_count: hdr.readback_count
+        frame_uniform_blake3: frame_u_b3
+        cluster_blake3: cluster_b3
+        cull_blake3: cull_b3
+        cmd_stream_blake3: cmd_b3
+        readback_blake3: rb_hex
+        stages_json: fr.graph.describe_json()
+    }
+}

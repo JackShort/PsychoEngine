@@ -1,0 +1,168 @@
+/// Shared deterministic PBT/MBT utilities, byte-mutation fuzzer primitives, `SimPool` concurrent
+/// round helpers, and `std.fuel.run_metered` watchdogs for `pe-verify` (`caps: []`, zero FFI).
+namespace pe_verify
+
+/// Byte-level mutation operations matching `verify/tests/pbt_parsers.rs::ByteEdit`.
+pub enum ByteEdit {
+    FlipBit { pos: u64, bit: u8 }
+    Replace { pos: u64, val: u8 }
+    Truncate { len: u64 }
+    Insert { pos: u64, bytes: Vec<u8> }
+    Splice { from: u64, to: u64, len: u64 }
+}
+
+/// Draws a deterministic sequence of byte mutations from a `verify` `std.Tape`.
+pub fn draw_byte_edits(mut t: std.Tape, max_edits: u64) -> Vec<ByteEdit> {
+    let n = t.uint_span(1u64, max_edits)
+    let out = Vec.with_capacity<ByteEdit>(n)
+    for _ in 0u64..n {
+        let kind = t.pick(5u64)
+        if kind == 0u64 {
+            let pos = t.uint_span(0u64, 511u64)
+            let bit = t.pick(8u64).to_u8()
+            out.push(.FlipBit { pos, bit })
+        } else if kind == 1u64 {
+            let pos = t.uint_span(0u64, 511u64)
+            let val = t.pick(256u64).to_u8()
+            out.push(.Replace { pos, val })
+        } else if kind == 2u64 {
+            let len = t.uint_span(0u64, 511u64)
+            out.push(.Truncate { len })
+        } else if kind == 3u64 {
+            let pos = t.uint_span(0u64, 511u64)
+            let blen = t.uint_span(1u64, 15u64)
+            let bs = Vec.with_capacity<u8>(blen)
+            for _ in 0u64..blen { bs.push(t.pick(256u64).to_u8()) }
+            out.push(.Insert { pos, bytes: move bs })
+        } else {
+            let from = t.uint_span(0u64, 511u64)
+            let to = t.uint_span(0u64, 511u64)
+            let len = t.uint_span(1u64, 31u64)
+            out.push(.Splice { from, to, len })
+        }
+    }
+    out
+}
+
+/// Applies a sequence of `ByteEdit` mutations to `seed` without panicking.
+pub fn apply_byte_edits(seed: [u8], edits: [ByteEdit]) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(seed.len() + 32u64)
+    for i in 0u64..seed.len() { buf.push(seed[i]) }
+    for ei in 0u64..edits.len() {
+        match edits[ei] {
+            .FlipBit { pos, bit } => {
+                if !buf.is_empty() {
+                    let idx = pos % buf.len()
+                    buf[idx] = buf[idx] ^ (1u8 << (bit & 7u8))
+                }
+            }
+            .Replace { pos, val } => {
+                if !buf.is_empty() {
+                    let idx = pos % buf.len()
+                    buf[idx] = val
+                }
+            }
+            .Truncate { len } => {
+                if len < buf.len() {
+                    buf.truncate(len)
+                }
+            }
+            .Insert { pos, bytes } => {
+                let idx = if buf.is_empty() { 0u64 } else { pos % (buf.len() + 1u64) }
+                let next = Vec.with_capacity<u8>(buf.len() + bytes.len())
+                for i in 0u64..idx { next.push(buf[i]) }
+                for i in 0u64..bytes.len() { next.push(bytes[i]) }
+                for i in idx..buf.len() { next.push(buf[i]) }
+                buf = move next
+            }
+            .Splice { from, to, len } => {
+                if !buf.is_empty() {
+                    let a = from % buf.len()
+                    let b = to % buf.len()
+                    let hi = if a > b { a } else { b }
+                    let avail = buf.len() - hi
+                    let count = if len < avail { len } else { avail }
+                    let piece = Vec.with_capacity<u8>(count)
+                    for i in 0u64..count { piece.push(buf[a + i]) }
+                    for i in 0u64..count { buf[b + i] = piece[i] }
+                }
+            }
+        }
+    }
+    buf
+}
+
+/// Draws a byte vector of length `0..=max_len` directly from `std.Tape`.
+pub fn draw_random_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n = t.uint_span(0u64, max_len)
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+/// Draws a compact printable ASCII string (with optional control/slash bytes) from `std.Tape`.
+pub fn draw_fuzz_str(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(0u64, max_len)
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let pick = t.pick(10u64)
+        let ch: u8 = if pick == 0u64 {
+            92u8 // '\'
+        } else if pick == 1u64 {
+            47u8 // '/'
+        } else if pick == 2u64 {
+            10u8 // '\n'
+        } else if pick == 3u64 {
+            60u8 // '<'
+        } else if pick == 4u64 {
+            62u8 // '>'
+        } else if pick == 5u64 {
+            123u8 // '{'
+        } else {
+            (32u64 + t.pick(94u64)).to_u8()
+        }
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+/// Draws an identifier string `[a-z0-9_]` of length `1..=max_len`.
+pub fn draw_ident(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(1u64, max_len)
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let c = if i == 0u64 {
+            (97u64 + t.pick(26u64)).to_u8()
+        } else {
+            let k = t.pick(37u64)
+            if k < 26u64 { (97u64 + k).to_u8() }
+            else if k < 36u64 { (48u64 + (k - 26u64)).to_u8() }
+            else { 95u8 }
+        }
+        b.push_byte(c)
+    }
+    b.into_str_lossy()
+}
+
+/// Deterministic `f32` tolerance check.
+@inline
+pub fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+/// Deterministic `f64` tolerance check.
+@inline
+pub fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+/// Runs a deterministic metered computation under `std.fuel.run_metered` and asserts it completes
+/// within `budget` without fuel exhaustion.
+pub fn run_within_fuel<R: std.Storable>(budget: u64, body: || -> R) -> Option<R> {
+    match std.fuel.run_metered<R>(budget, body) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}

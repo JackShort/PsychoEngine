@@ -1,0 +1,1011 @@
+/// 2D floorplan blueprint to 1:1 walkable 3D multi-storey interior generator
+/// producing floor slabs with automatic stairwell cutouts, walls with doorway/window
+/// cutouts, connected walkable staircases (ramp or stepped), static colliders, and
+/// nested fixtures packaged as a reusable Scene Graph `PrefabTree`
+/// (1:1 port of `plugins/pcg/src/gen/interior.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+@derive(Eq)
+pub struct SurfaceStyle {
+    pub color: Option<str>
+    pub roughness: Option<f32>
+    pub metallic: Option<f32>
+    pub material: Option<str>
+    pub uv_meters: Option<[f32; 2]>
+    pub shading: Option<ShadingSpec>
+    pub opacity: Option<f32>
+    pub emission: Option<f32>
+}
+
+pub fn SurfaceStyle.from_json(v: std.json.Value) -> SurfaceStyle fails { PcgError } {
+    jcheck_fields(v, ["color", "roughness", "metallic", "material", "uvMeters", "shading", "opacity", "emission"], "SurfaceStyle")?
+    let shading: Option<ShadingSpec> = match jget(v, "shading") {
+        .Some(sv) => if sv is .Null { .None } else { .Some(ShadingSpec.from_json(sv)?) }
+        .None => .None
+    }
+    let uv_meters: Option<[f32; 2]> = match jget(v, "uvMeters") {
+        .Some(uvv) => if uvv is .Null { .None } else { j_as_vec2_f32(uvv) }
+        .None => .None
+    }
+    SurfaceStyle {
+        color: jget_str(v, "color")
+        roughness: jget_f32(v, "roughness")
+        metallic: jget_f32(v, "metallic")
+        material: jget_str(v, "material")
+        uv_meters
+        shading
+        opacity: jget_f32(v, "opacity")
+        emission: jget_f32(v, "emission")
+    }
+}
+
+@derive(Eq)
+pub struct RoomSpec {
+    pub id: str
+    pub bounds: [f32; 4]
+    pub floor_material: Option<str>
+    pub tags: Vec<str>
+}
+
+pub fn RoomSpec.from_json(v: std.json.Value) -> RoomSpec fails { PcgError } {
+    jcheck_fields(v, ["id", "bounds", "floorMaterial", "tags"], "RoomSpec")?
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("RoomSpec requires id") }
+    let .Some(bv) = jget(v, "bounds") else { fail pcg_err("RoomSpec requires bounds") }
+    let .Some(bounds) = j_as_vec4_f32(bv) else { fail pcg_err("Invalid RoomSpec.bounds") }
+    let tags = match jget(v, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+    RoomSpec { id, bounds, floor_material: jget_str(v, "floorMaterial"), tags: move tags }
+}
+
+pub struct OpeningSpec {
+    pub kind: str
+    pub at: f32
+    pub width: Option<f32>
+    pub height: Option<f32>
+    pub sill_height: Option<f32>
+    pub prefab: Option<str>
+    pub prefab_overrides: pe_codec.SortedMap<std.json.Value>
+}
+
+pub fn OpeningSpec.clone_opening(o: OpeningSpec) -> OpeningSpec {
+    let ovs = pe_codec.SortedMap.new<std.json.Value>()
+    let ks = o.prefab_overrides.keys_cloned()
+    for i in 0u64..ks.len() {
+        if o.prefab_overrides.get_view(ks[i]) is .Some(v) { let _ = ovs.insert(ks[i].clone(), jclone(v)) }
+    }
+    OpeningSpec {
+        kind: o.kind.clone(), at: o.at, width: o.width, height: o.height, sill_height: o.sill_height,
+        prefab: match o.prefab { .Some(s) => .Some(s.clone()), .None => .None },
+        prefab_overrides: move ovs,
+    }
+}
+
+pub fn OpeningSpec.from_json(v: std.json.Value) -> OpeningSpec fails { PcgError } {
+    jcheck_fields(v, ["kind", "at", "width", "height", "sillHeight", "prefab", "prefabOverrides"], "OpeningSpec")?
+    let .Some(kind) = jget_str(v, "kind") else { fail pcg_err("OpeningSpec requires kind") }
+    let .Some(at) = jget_f32(v, "at") else { fail pcg_err("OpeningSpec requires at") }
+    let ovs = pe_codec.SortedMap.new<std.json.Value>()
+    if jget(v, "prefabOverrides") is .Some(pv) {
+        match pv {
+            .Object { keys, values } => {
+                let n = min_u64(keys.len(), values.len())
+                for i in 0u64..n { let _ = ovs.insert(keys[i].clone(), jclone(values[i])) }
+            }
+            _ => {}
+        }
+    }
+    OpeningSpec {
+        kind, at, width: jget_f32(v, "width"), height: jget_f32(v, "height"),
+        sill_height: jget_f32(v, "sillHeight"), prefab: jget_str(v, "prefab"),
+        prefab_overrides: move ovs,
+    }
+}
+
+pub struct WallSpec {
+    pub id: str
+    pub from: [f32; 2]
+    pub to: [f32; 2]
+    pub thickness: Option<f32>
+    pub height: Option<f32>
+    pub material: Option<str>
+    pub openings: Vec<OpeningSpec>
+}
+
+pub fn WallSpec.clone_wall(w: WallSpec) -> WallSpec {
+    let ops = Vec.with_capacity<OpeningSpec>(w.openings.len())
+    for i in 0u64..w.openings.len() { ops.push(w.openings[i].clone_opening()) }
+    WallSpec {
+        id: w.id.clone(), from: w.from, to: w.to, thickness: w.thickness, height: w.height,
+        material: match w.material { .Some(s) => .Some(s.clone()), .None => .None },
+        openings: move ops,
+    }
+}
+
+pub fn WallSpec.from_json(v: std.json.Value) -> WallSpec fails { PcgError } {
+    jcheck_fields(v, ["id", "from", "to", "thickness", "height", "material", "openings"], "WallSpec")?
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("WallSpec requires id") }
+    let .Some(fv) = jget(v, "from") else { fail pcg_err("WallSpec requires from") }
+    let .Some(tv) = jget(v, "to") else { fail pcg_err("WallSpec requires to") }
+    let .Some(from) = j_as_vec2_f32(fv) else { fail pcg_err("Invalid WallSpec.from") }
+    let .Some(to) = j_as_vec2_f32(tv) else { fail pcg_err("Invalid WallSpec.to") }
+    let openings = Vec.new<OpeningSpec>()
+    if jget(v, "openings") is .Some(ov) {
+        match ov {
+            .List { items } => { for i in 0u64..items.len() { openings.push(OpeningSpec.from_json(items[i])?) } }
+            _ => fail pcg_err("WallSpec.openings must be an array")
+        }
+    }
+    WallSpec {
+        id, from, to, thickness: jget_f32(v, "thickness"), height: jget_f32(v, "height"),
+        material: jget_str(v, "material"), openings: move openings,
+    }
+}
+
+pub struct FloorPlan {
+    pub level: Option<u64>
+    pub rooms: Vec<RoomSpec>
+    pub walls: Vec<WallSpec>
+    pub auto_walls: Option<bool>
+}
+
+pub fn FloorPlan.from_json(v: std.json.Value) -> FloorPlan fails { PcgError } {
+    jcheck_fields(v, ["level", "rooms", "walls", "autoWalls"], "FloorPlan")?
+    let .Some(rv) = jget(v, "rooms") else { fail pcg_err("FloorPlan requires rooms") }
+    let rooms = Vec.new<RoomSpec>()
+    match rv {
+        .List { items } => { for i in 0u64..items.len() { rooms.push(RoomSpec.from_json(items[i])?) } }
+        _ => fail pcg_err("FloorPlan.rooms must be an array")
+    }
+    let walls = Vec.new<WallSpec>()
+    if jget(v, "walls") is .Some(wv) {
+        match wv {
+            .List { items } => { for i in 0u64..items.len() { walls.push(WallSpec.from_json(items[i])?) } }
+            _ => fail pcg_err("FloorPlan.walls must be an array")
+        }
+    }
+    FloorPlan {
+        level: jget_u64(v, "level"), rooms: move rooms, walls: move walls, auto_walls: jget_bool(v, "autoWalls"),
+    }
+}
+
+@derive(Eq)
+pub struct StairSpec {
+    pub id: str
+    pub from_floor: u64
+    pub to_floor: u64
+    pub from: [f32; 2]
+    pub to: [f32; 2]
+    pub width: f32
+    pub step_height: f32
+    pub collider: str
+    pub railings: bool
+    pub material: Option<str>
+}
+
+pub fn StairSpec.from_json(v: std.json.Value) -> StairSpec fails { PcgError } {
+    jcheck_fields(v, ["id", "fromFloor", "toFloor", "from", "to", "width", "stepHeight", "collider", "railings", "material"], "StairSpec")?
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("StairSpec requires id") }
+    let .Some(ff) = jget_u64(v, "fromFloor") else { fail pcg_err("StairSpec requires fromFloor") }
+    let .Some(tf) = jget_u64(v, "toFloor") else { fail pcg_err("StairSpec requires toFloor") }
+    let .Some(fv) = jget(v, "from") else { fail pcg_err("StairSpec requires from") }
+    let .Some(tv) = jget(v, "to") else { fail pcg_err("StairSpec requires to") }
+    let .Some(from) = j_as_vec2_f32(fv) else { fail pcg_err("Invalid StairSpec.from") }
+    let .Some(to) = j_as_vec2_f32(tv) else { fail pcg_err("Invalid StairSpec.to") }
+    StairSpec {
+        id, from_floor: ff, to_floor: tf, from, to
+        width: jget_f32(v, "width") ?? 1.4f32
+        step_height: jget_f32(v, "stepHeight") ?? 0.2f32
+        collider: jget_str(v, "collider") ?? "ramp"
+        railings: jget_bool(v, "railings") ?? true
+        material: jget_str(v, "material")
+    }
+}
+
+pub struct FixtureSpec {
+    pub id: str
+    pub floor: u64
+    pub at: [f32; 3]
+    pub yaw_degrees: f32
+    pub prefab: Option<str>
+    pub overrides: pe_codec.SortedMap<std.json.Value>
+    pub kind: Option<str>
+    pub color: Option<str>
+    pub lumens: Option<f32>
+    pub radius: Option<f32>
+    pub components: Option<Components>
+    pub tags: Vec<str>
+}
+
+pub fn FixtureSpec.from_json(v: std.json.Value) -> FixtureSpec fails { PcgError } {
+    jcheck_fields(v, ["id", "floor", "at", "yawDegrees", "prefab", "overrides", "kind", "color", "lumens", "radius", "components", "tags"], "FixtureSpec")?
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("FixtureSpec requires id") }
+    let .Some(av) = jget(v, "at") else { fail pcg_err("FixtureSpec requires at") }
+    let .Some(at) = j_as_vec3_f32(av) else { fail pcg_err("Invalid FixtureSpec.at") }
+    let ovs = pe_codec.SortedMap.new<std.json.Value>()
+    if jget(v, "overrides") is .Some(ov) {
+        match ov {
+            .Object { keys, values } => {
+                let n = min_u64(keys.len(), values.len())
+                for i in 0u64..n { let _ = ovs.insert(keys[i].clone(), jclone(values[i])) }
+            }
+            _ => {}
+        }
+    }
+    let comps: Option<Components> = match jget(v, "components") {
+        .Some(cv) => if cv is .Null { .None } else { .Some(Components.from_json(cv)?) }
+        .None => .None
+    }
+    let tags = match jget(v, "tags") { .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>(), .None => Vec.new<str>() }
+    FixtureSpec {
+        id, floor: jget_u64(v, "floor") ?? 0u64, at, yaw_degrees: jget_f32(v, "yawDegrees") ?? 0.0f32,
+        prefab: jget_str(v, "prefab"), overrides: move ovs, kind: jget_str(v, "kind"),
+        color: jget_str(v, "color"), lumens: jget_f32(v, "lumens"), radius: jget_f32(v, "radius"),
+        components: move comps, tags: move tags,
+    }
+}
+
+pub struct InteriorBlueprint {
+    pub storey_height: f32
+    pub wall_thickness: f32
+    pub slab_thickness: f32
+    pub roof: bool
+    pub materials: pe_codec.SortedMap<SurfaceStyle>
+    pub floors: Vec<FloorPlan>
+    pub stairs: Vec<StairSpec>
+    pub fixtures: Vec<FixtureSpec>
+}
+
+pub fn InteriorBlueprint.from_json(v: std.json.Value) -> InteriorBlueprint fails { PcgError } {
+    jcheck_fields(v, ["storeyHeight", "wallThickness", "slabThickness", "roof", "materials", "floors", "stairs", "fixtures"], "InteriorBlueprint")?
+    let mats = pe_codec.SortedMap.new<SurfaceStyle>()
+    if jget(v, "materials") is .Some(mv) {
+        match mv {
+            .Object { keys, values } => {
+                let n = min_u64(keys.len(), values.len())
+                for i in 0u64..n { let _ = mats.insert(keys[i].clone(), SurfaceStyle.from_json(values[i])?) }
+            }
+            _ => {}
+        }
+    }
+    let .Some(fv) = jget(v, "floors") else { fail pcg_err("InteriorBlueprint requires floors") }
+    let floors = Vec.new<FloorPlan>()
+    match fv {
+        .List { items } => { for i in 0u64..items.len() { floors.push(FloorPlan.from_json(items[i])?) } }
+        _ => fail pcg_err("InteriorBlueprint.floors must be an array")
+    }
+    let stairs = Vec.new<StairSpec>()
+    if jget(v, "stairs") is .Some(sv) {
+        match sv {
+            .List { items } => { for i in 0u64..items.len() { stairs.push(StairSpec.from_json(items[i])?) } }
+            _ => fail pcg_err("InteriorBlueprint.stairs must be an array")
+        }
+    }
+    let fixtures = Vec.new<FixtureSpec>()
+    if jget(v, "fixtures") is .Some(fxv) {
+        match fxv {
+            .List { items } => { for i in 0u64..items.len() { fixtures.push(FixtureSpec.from_json(items[i])?) } }
+            _ => fail pcg_err("InteriorBlueprint.fixtures must be an array")
+        }
+    }
+    InteriorBlueprint {
+        storey_height: jget_f32(v, "storeyHeight") ?? 3.0f32
+        wall_thickness: jget_f32(v, "wallThickness") ?? 0.2f32
+        slab_thickness: jget_f32(v, "slabThickness") ?? 0.2f32
+        roof: jget_bool(v, "roof") ?? true
+        materials: move mats
+        floors: move floors
+        stairs: move stairs
+        fixtures: move fixtures
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct InteriorStats {
+    pub storeys: u64
+    pub rooms: u64
+    pub floor_slabs: u64
+    pub wall_segments: u64
+    pub doorways: u64
+    pub windows: u64
+    pub stairs: u64
+    pub fixtures: u64
+    pub nodes: u64
+    pub bounds: [f32; 6]
+}
+
+pub fn InteriorStats.to_json(s: InteriorStats) -> std.json.Value {
+    let o = JObj.new()
+    o.put("storeys", ju64(s.storeys))
+    o.put("rooms", ju64(s.rooms))
+    o.put("floorSlabs", ju64(s.floor_slabs))
+    o.put("wallSegments", ju64(s.wall_segments))
+    o.put("doorways", ju64(s.doorways))
+    o.put("windows", ju64(s.windows))
+    o.put("stairs", ju64(s.stairs))
+    o.put("fixtures", ju64(s.fixtures))
+    o.put("nodes", ju64(s.nodes))
+    o.put("bounds", jbounds6(s.bounds))
+    o.build()
+}
+
+pub struct InteriorOutput {
+    pub tree: PrefabTree
+    pub stats: InteriorStats
+}
+
+priv fn interior_default_style(role: str) -> (str, f32, f32) {
+    if role == "floor" { return ("#b8a890", 0.72f32, 0.0f32) }
+    if role == "wall" { return ("#d8d2c6", 0.80f32, 0.0f32) }
+    if role == "ceiling" || role == "roof" { return ("#6d5a4c", 0.78f32, 0.0f32) }
+    if role == "stairs" { return ("#8f7254", 0.68f32, 0.0f32) }
+    if role == "trim" || role == "railing" { return ("#4d463e", 0.55f32, 0.2f32) }
+    if role == "glass" { return ("#a8d4f0", 0.12f32, 0.0f32) }
+    ("#cccccc", 0.70f32, 0.0f32)
+}
+
+@deterministic
+priv fn interior_styled_box(
+    size: [f32; 3],
+    role: str,
+    materials: pe_codec.SortedMap<SurfaceStyle>,
+    default_opacity: f32,
+) -> Visual fails { PcgError } {
+    let (def_color, def_rough, def_metal) = interior_default_style(role)
+    let color = def_color.clone()
+    let roughness = def_rough
+    let metallic = def_metal
+    let opacity = default_opacity
+    let emission = 0.0f32
+    let shading = Option<ShadingSpec>.None
+    let mat_name = Option<str>.None
+    let uv_m = Option<[f32; 2]>.None
+    if materials.get_view(role) is .Some(s) {
+        if s.color is .Some(c) { color = c.clone() }
+        if s.roughness is .Some(r) { roughness = r }
+        if s.metallic is .Some(m) { metallic = m }
+        if s.opacity is .Some(o) { opacity = o }
+        if s.emission is .Some(e) { emission = e }
+        shading = s.shading
+        if s.material is .Some(mn) { mat_name = .Some(mn.clone()) }
+        uv_m = s.uv_meters
+    }
+    if !valid_color(color) { fail pcg_err("interior material $role: invalid color $color") }
+    if !std.f32.is_finite(roughness) || roughness < 0.0f32 || roughness > 1.0f32
+        || !std.f32.is_finite(metallic) || metallic < 0.0f32 || metallic > 1.0f32
+        || !std.f32.is_finite(opacity) || opacity < 0.0f32 || opacity > 1.0f32
+    {
+        fail pcg_err("interior material $role: roughness/metallic/opacity out of [0,1]")
+    }
+    if !std.f32.is_finite(emission) || emission < 0.0f32 || emission > 128.0f32 {
+        fail pcg_err("interior material $role: emission out of [0,128]")
+    }
+    if shading is .Some(sh) && !sh.valid() {
+        fail pcg_err("interior material $role: invalid shading")
+    }
+    let vis = Visual.default()
+    vis.kind = "box"
+    vis.size = size
+    vis.color = move color
+    vis.roughness = roughness
+    vis.metallic = metallic
+    vis.shading = shading
+    vis.emission = emission
+    vis.opacity = opacity
+    vis.material = move mat_name
+    vis.uv_meters = uv_m
+    vis
+}
+
+@deterministic
+priv fn interior_static_box_body(size: [f32; 3]) -> Body {
+    let b = Body.default()
+    b.kind = .Static
+    b.shape = .Box { half_extents: [size[0u64] * 0.5f32, size[1u64] * 0.5f32, size[2u64] * 0.5f32] }
+    b.terrain = false
+    b
+}
+
+@deterministic
+priv fn subtract_rect(rect: [f32; 4], cut: [f32; 4]) -> Vec<[f32; 4]> {
+    let x0 = rect[0u64]; let z0 = rect[1u64]; let x1 = rect[2u64]; let z1 = rect[3u64]
+    let ix0 = pe_math.f32_max(x0, cut[0u64])
+    let iz0 = pe_math.f32_max(z0, cut[1u64])
+    let ix1 = pe_math.f32_min(x1, cut[2u64])
+    let iz1 = pe_math.f32_min(z1, cut[3u64])
+    let out = Vec.new<[f32; 4]>()
+    if ix0 >= ix1 - 1.0e-4f32 || iz0 >= iz1 - 1.0e-4f32 {
+        out.push(rect)
+        return out
+    }
+    let min_strip = 0.05f32
+    if ix0 - x0 > min_strip { out.push([x0, z0, ix0, z1]) }
+    if x1 - ix1 > min_strip { out.push([ix1, z0, x1, z1]) }
+    if iz0 - z0 > min_strip { out.push([ix0, z0, ix1, iz0]) }
+    if z1 - iz1 > min_strip { out.push([ix0, iz1, ix1, z1]) }
+    out
+}
+
+@deterministic
+priv fn subtract_many_rects(rect: [f32; 4], cuts: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let pieces = Vec.with_capacity<[f32; 4]>(1u64)
+    pieces.push(rect)
+    for ci in 0u64..cuts.len() {
+        let next = Vec.new<[f32; 4]>()
+        for pi in 0u64..pieces.len() {
+            let sub = subtract_rect(pieces[pi], cuts[ci])
+            for k in 0u64..sub.len() { next.push(sub[k]) }
+        }
+        pieces = move next
+    }
+    pieces
+}
+
+@deterministic
+priv fn stair_cutout_rect(stair: StairSpec) -> [f32; 4] {
+    let dx = stair.to[0u64] - stair.from[0u64]
+    let dz = stair.to[1u64] - stair.from[1u64]
+    let len = pe_math.f32_max(f32_hypot(dx, dz), 1.0e-4f32)
+    let ux = dx / len
+    let uz = dz / len
+    let px = -uz * (stair.width * 0.5f32 + 0.02f32)
+    let pz = ux * (stair.width * 0.5f32 + 0.02f32)
+    let cs: [[f32; 2]; 4] = [
+        [stair.from[0u64] + px, stair.from[1u64] + pz],
+        [stair.from[0u64] - px, stair.from[1u64] - pz],
+        [stair.to[0u64] + px, stair.to[1u64] + pz],
+        [stair.to[0u64] - px, stair.to[1u64] - pz],
+    ]
+    let min_x = 1.0e38f32; let min_z = 1.0e38f32; let max_x = -1.0e38f32; let max_z = -1.0e38f32
+    for i in 0u64..4u64 {
+        min_x = pe_math.f32_min(min_x, cs[i][0u64])
+        min_z = pe_math.f32_min(min_z, cs[i][1u64])
+        max_x = pe_math.f32_max(max_x, cs[i][0u64])
+        max_z = pe_math.f32_max(max_z, cs[i][1u64])
+    }
+    [min_x, min_z, max_x, max_z]
+}
+
+@deterministic
+priv fn wall_quaternion(ux: f32, uz: f32) -> [f32; 4] {
+    let x_axis = pe_math.Vec3.new(ux, 0.0f32, uz).normalize()
+    let y_axis = pe_math.Vec3.unit_y()
+    let z_axis = x_axis.cross(y_axis).normalize()
+    let q = quat_from_mat3(pe_math.Mat3.from_cols(x_axis, y_axis, z_axis)).normalize()
+    [canonical_f32(q.x), canonical_f32(q.y), canonical_f32(q.z), canonical_f32(q.w)]
+}
+
+priv fn interior_push_child(mut children: pe_codec.SortedMap<PrefabNode>, key: str, move node: PrefabNode) fails { PcgError } {
+    if !pe_plugin.valid_id(key) { fail pcg_err("invalid generated interior node ID $key") }
+    if children.len() + 1u64 >= MAX_PREFAB_NODES {
+        fail pcg_err("interior blueprint exceeds $MAX_PREFAB_NODES prefab nodes")
+    }
+    if children.contains(key) { fail pcg_err("duplicate interior node ID $key") }
+    let _ = children.insert(key.clone(), move node)
+}
+
+priv fn expand_bounds6(mut b: [f32; 6], cx: f32, cy: f32, cz: f32, sx: f32, sy: f32, sz: f32) {
+    b[0u64] = pe_math.f32_min(b[0u64], cx - sx * 0.5f32)
+    b[1u64] = pe_math.f32_min(b[1u64], cy - sy * 0.5f32)
+    b[2u64] = pe_math.f32_min(b[2u64], cz - sz * 0.5f32)
+    b[3u64] = pe_math.f32_max(b[3u64], cx + sx * 0.5f32)
+    b[4u64] = pe_math.f32_max(b[4u64], cy + sy * 0.5f32)
+    b[5u64] = pe_math.f32_max(b[5u64], cz + sz * 0.5f32)
+}
+
+@deterministic
+pub fn InteriorBlueprint.build(bp: InteriorBlueprint, name: str) -> InteriorOutput fails { PcgError } {
+    if !pe_plugin.valid_id(name) { fail pcg_err("invalid interior prefab name $name") }
+    if !std.f32.is_finite(bp.storey_height) || bp.storey_height < 2.4f32 || bp.storey_height > 8.0f32
+        || !std.f32.is_finite(bp.wall_thickness) || bp.wall_thickness < 0.08f32 || bp.wall_thickness > 1.0f32
+        || !std.f32.is_finite(bp.slab_thickness) || bp.slab_thickness < 0.08f32 || bp.slab_thickness > 0.6f32
+    {
+        fail pcg_err("interior expects storeyHeight 2.4–8 m, wallThickness 0.08–1 m and slabThickness 0.08–0.6 m")
+    }
+    if bp.floors.is_empty() || bp.floors.len() > 8u64 {
+        fail pcg_err("interior blueprint requires 1–8 floors")
+    }
+
+    let has_level: [bool; 8] = [false; 8]
+    let order = Vec.with_capacity<(u64, u64)>(bp.floors.len())
+    for idx in 0u64..bp.floors.len() {
+        let lvl = bp.floors[idx].level ?? idx
+        if lvl >= 8u64 || has_level[lvl] {
+            fail pcg_err("duplicate or out-of-range floor level $lvl")
+        }
+        has_level[lvl] = true
+        if bp.floors[idx].rooms.is_empty() || bp.floors[idx].rooms.len() > 32u64 {
+            fail pcg_err("floor $lvl requires 1–32 rooms")
+        }
+        order.push((lvl, idx))
+    }
+    // Sort floors ascending by level
+    let nf = order.len()
+    let oi: u64 = 1u64
+    while oi < nf {
+        let oj = oi
+        while oj > 0u64 && order[oj - 1u64].0 > order[oj].0 {
+            order.swap(oj - 1u64, oj)
+            oj -= 1u64
+        }
+        oi += 1u64
+    }
+
+    let cuts_by_floor = Vec.with_capacity<Vec<[f32; 4]>>(8u64)
+    for _ in 0u64..8u64 { cuts_by_floor.push(Vec.new<[f32; 4]>()) }
+    let stair_ids = pe_codec.SortedMap.new<bool>()
+    for si in 0u64..bp.stairs.len() {
+        let st = bp.stairs[si]
+        if !pe_plugin.valid_id(st.id) || stair_ids.contains(st.id) {
+            fail pcg_err("invalid or duplicate stair ID ${st.id}")
+        }
+        let _ = stair_ids.insert(st.id.clone(), true)
+        if st.from_floor >= 8u64 || st.to_floor >= 8u64 || !has_level[st.from_floor] || !has_level[st.to_floor] || st.to_floor <= st.from_floor {
+            fail pcg_err("stair ${st.id}: toFloor must be strictly above fromFloor and both floors must exist")
+        }
+        if !std.f32.is_finite(st.width) || st.width < 0.8f32 || st.width > 6.0f32
+            || !std.f32.is_finite(st.step_height) || st.step_height < 0.1f32 || st.step_height > 0.28f32
+        {
+            fail pcg_err("stair ${st.id}: width must be 0.8–6 m and stepHeight 0.1–0.28 m")
+        }
+        if st.collider != "ramp" && st.collider != "steps" {
+            fail pcg_err("stair ${st.id}: collider must be 'ramp' or 'steps'")
+        }
+        let rise = (st.to_floor - st.from_floor).to_f32() * bp.storey_height
+        let run = f32_hypot(st.to[0u64] - st.from[0u64], st.to[1u64] - st.from[1u64])
+        if run < 1.0f32 || f32_to_deg(std.f32.atan2(rise, run)) > 42.0f32 {
+            fail pcg_err("stair ${st.id}: run is too steep for rise; keep slope <= 42 degrees")
+        }
+        let cut = stair_cutout_rect(st)
+        for lvl in (st.from_floor + 1u64)..=st.to_floor {
+            cuts_by_floor[lvl].push(cut)
+        }
+    }
+
+    let children = pe_codec.SortedMap.new<PrefabNode>()
+    let stats = InteriorStats {
+        storeys: order.len(), rooms: 0u64, floor_slabs: 0u64, wall_segments: 0u64,
+        doorways: 0u64, windows: 0u64, stairs: 0u64, fixtures: 0u64, nodes: 1u64,
+        bounds: [1.0e38f32, 1.0e38f32, 1.0e38f32, -1.0e38f32, -1.0e38f32, -1.0e38f32],
+    }
+
+    // 1. Floors and walls per storey
+    for fi in 0u64..order.len() {
+        let (lvl, fidx) = order[fi]
+        let floor = bp.floors[fidx]
+        let y_floor = lvl.to_f32() * bp.storey_height
+        let cuts = cuts_by_floor[lvl].view_of()
+        let room_ids = pe_codec.SortedMap.new<bool>()
+
+        for ri in 0u64..floor.rooms.len() {
+            let room = floor.rooms[ri]
+            if !pe_plugin.valid_id(room.id) || room_ids.contains(room.id) {
+                fail pcg_err("floor $lvl: invalid or duplicate room ID ${room.id}")
+            }
+            let _ = room_ids.insert(room.id.clone(), true)
+            let x0 = room.bounds[0u64]; let z0 = room.bounds[1u64]
+            let x1 = room.bounds[2u64]; let z1 = room.bounds[3u64]
+            if !std.f32.is_finite(x0) || !std.f32.is_finite(z0) || !std.f32.is_finite(x1) || !std.f32.is_finite(z1)
+                || std.f32.abs(x0) > 500.0f32 || std.f32.abs(z0) > 500.0f32 || std.f32.abs(x1) > 500.0f32 || std.f32.abs(z1) > 500.0f32
+                || x1 - x0 < 0.8f32 || z1 - z0 < 0.8f32
+            {
+                fail pcg_err("floor $lvl room ${room.id}: invalid bounds")
+            }
+            stats.rooms += 1u64
+            let mat_role = match room.floor_material { .Some(m) => m.clone(), .None => "floor" }
+            let pieces = subtract_many_rects(room.bounds, cuts)
+            for pi in 0u64..pieces.len() {
+                let pc = pieces[pi]
+                let w = pc[2u64] - pc[0u64]
+                let d = pc[3u64] - pc[1u64]
+                let h = bp.slab_thickness
+                let cx = (pc[0u64] + pc[2u64]) * 0.5f32
+                let cy = y_floor - h * 0.5f32
+                let cz = (pc[1u64] + pc[3u64]) * 0.5f32
+                let size: [f32; 3] = [canonical_f32(w), canonical_f32(h), canonical_f32(d)]
+                let vis = interior_styled_box(size, mat_role, bp.materials, 1.0f32)?
+                let body = interior_static_box_body(size)
+                let tags = Vec.new<str>()
+                tags.push("floor"); tags.push("floor_$lvl")
+                for ti in 0u64..room.tags.len() {
+                    if !str_vec_contains(tags.view_of(), room.tags[ti]) { tags.push(room.tags[ti].clone()) }
+                }
+                let node_key = "f${lvl}_floor_${room.id}_$pi"
+                let comps = Components.default()
+                comps.visual = .Some(move vis)
+                comps.body = .Some(move body)
+                let pnode = PrefabNode.default()
+                pnode.name = .Some(node_key.clone())
+                pnode.at = .Some([canonical_f32(cx), canonical_f32(cy), canonical_f32(cz)])
+                pnode.tags = move tags
+                pnode.components = .Some(move comps)
+                interior_push_child(mut children, node_key, move pnode)?
+                expand_bounds6(mut stats.bounds, cx, cy, cz, w, h, d)
+                stats.floor_slabs += 1u64
+            }
+        }
+
+        // Explicit walls + optional auto perimeter walls
+        let all_walls = Vec.with_capacity<WallSpec>(floor.walls.len() + 4u64)
+        for wi in 0u64..floor.walls.len() { all_walls.push(floor.walls[wi].clone_wall()) }
+        let do_auto = floor.auto_walls ?? floor.walls.is_empty()
+        if do_auto {
+            let min_x = 1.0e38f32; let min_z = 1.0e38f32; let max_x = -1.0e38f32; let max_z = -1.0e38f32
+            for ri in 0u64..floor.rooms.len() {
+                let rb = floor.rooms[ri].bounds
+                min_x = pe_math.f32_min(min_x, rb[0u64]); min_z = pe_math.f32_min(min_z, rb[1u64])
+                max_x = pe_math.f32_max(max_x, rb[2u64]); max_z = pe_math.f32_max(max_z, rb[3u64])
+            }
+            let pnames: [str; 4] = ["auto_north", "auto_south", "auto_west", "auto_east"]
+            let pfrom: [[f32; 2]; 4] = [[min_x, min_z], [min_x, max_z], [min_x, min_z], [max_x, min_z]]
+            let pto: [[f32; 2]; 4] = [[max_x, min_z], [max_x, max_z], [min_x, max_z], [max_x, max_z]]
+            for pi in 0u64..4u64 {
+                all_walls.push(WallSpec {
+                    id: pnames[pi].clone(), from: pfrom[pi], to: pto[pi],
+                    thickness: .None, height: .None, material: .None, openings: Vec.new<OpeningSpec>(),
+                })
+            }
+        }
+
+        let wall_ids = pe_codec.SortedMap.new<bool>()
+        for wi in 0u64..all_walls.len() {
+            let wall = all_walls[wi]
+            if !pe_plugin.valid_id(wall.id) || wall_ids.contains(wall.id) {
+                fail pcg_err("floor $lvl: invalid or duplicate wall ID ${wall.id}")
+            }
+            let _ = wall_ids.insert(wall.id.clone(), true)
+            let dx = wall.to[0u64] - wall.from[0u64]
+            let dz = wall.to[1u64] - wall.from[1u64]
+            let len = f32_hypot(dx, dz)
+            if !std.f32.is_finite(len) || len < 0.2f32 || len > 500.0f32 {
+                fail pcg_err("floor $lvl wall ${wall.id}: length must be 0.2–500 m")
+            }
+            let thickness = wall.thickness ?? bp.wall_thickness
+            let wall_h = pe_math.f32_max(wall.height ?? (bp.storey_height - bp.slab_thickness), 2.2f32)
+            if !std.f32.is_finite(thickness) || thickness < 0.05f32 || thickness > 2.0f32
+                || !std.f32.is_finite(wall_h) || wall_h < 1.0f32 || wall_h > 12.0f32
+            {
+                fail pcg_err("floor $lvl wall ${wall.id}: invalid thickness or height")
+            }
+            let ux = dx / len
+            let uz = dz / len
+            let rot = wall_quaternion(ux, uz)
+            let mat_role = match wall.material { .Some(m) => m.clone(), .None => "wall" }
+
+            // Sort openings by `at`
+            let openings = Vec.with_capacity<OpeningSpec>(wall.openings.len())
+            for k in 0u64..wall.openings.len() { openings.push(wall.openings[k].clone_opening()) }
+            let no = openings.len()
+            let i: u64 = 1u64
+            while i < no {
+                let j = i
+                while j > 0u64 && f32_total_cmp(openings[j - 1u64].at, openings[j].at) is .Greater {
+                    openings.swap(j - 1u64, j); j -= 1u64
+                }
+                i += 1u64
+            }
+
+            let cursor = 0.0f32
+            let seg_idx: u64 = 0u64
+            // Helper inline segment list: `[start_s, end_s, bot_y, top_y, tag_id]` (0=pier, 1=sill, 2=lintel)
+            let segs = Vec.new<(f32, f32, f32, f32, u8)>()
+
+            for oi2 in 0u64..openings.len() {
+                let open = openings[oi2]
+                let is_door = if open.kind == "door" { true } else if open.kind == "window" { false } else {
+                    fail pcg_err("floor $lvl wall ${wall.id}: unknown opening kind ${open.kind}")
+                }
+                let ow = open.width ?? 1.2f32
+                let oh = open.height ?? (if is_door { 2.2f32 } else { 1.1f32 })
+                let sill = open.sill_height ?? (if is_door { 0.0f32 } else { 0.9f32 })
+                let s0 = open.at - ow * 0.5f32
+                let s1 = open.at + ow * 0.5f32
+                if ow < 0.4f32 || oh < 0.4f32 || sill < 0.0f32 || s0 < cursor - 1.0e-4f32 || s1 > len + 1.0e-4f32 || sill + oh > wall_h + 1.0e-4f32 {
+                    fail pcg_err("floor $lvl wall ${wall.id} opening $oi2: cutout out of wall bounds or overlaps previous opening")
+                }
+                if is_door { stats.doorways += 1u64 } else { stats.windows += 1u64 }
+                segs.push((cursor, s0, 0.0f32, wall_h, 0u8))
+                if sill > 0.04f32 { segs.push((s0, s1, 0.0f32, sill, 1u8)) }
+                if wall_h - (sill + oh) > 0.04f32 { segs.push((s0, s1, sill + oh, wall_h, 2u8)) }
+
+                if !is_door {
+                    let mid_s = (s0 + s1) * 0.5f32
+                    let cx = wall.from[0u64] + ux * mid_s
+                    let cz = wall.from[1u64] + uz * mid_s
+                    let cy = y_floor + sill + oh * 0.5f32
+                    let gsize: [f32; 3] = [canonical_f32(ow), canonical_f32(oh), canonical_f32(pe_math.f32_max(thickness * 0.25f32, 0.03f32))]
+                    let gvis = interior_styled_box(gsize, "glass", bp.materials, 0.35f32)?
+                    let gkey = "f${lvl}_win_${wall.id}_$oi2"
+                    let comps = Components.default()
+                    comps.visual = .Some(move gvis)
+                    let gnode = PrefabNode.default()
+                    gnode.name = .Some(gkey.clone())
+                    gnode.at = .Some([canonical_f32(cx), canonical_f32(cy), canonical_f32(cz)])
+                    gnode.rotation = .Some(rot)
+                    gnode.tags.push("window"); gnode.tags.push("floor_$lvl")
+                    gnode.components = .Some(move comps)
+                    interior_push_child(mut children, gkey, move gnode)?
+                }
+                if open.prefab is .Some(pname) {
+                    let mid_s = (s0 + s1) * 0.5f32
+                    let cx = wall.from[0u64] + ux * mid_s
+                    let cz = wall.from[1u64] + uz * mid_s
+                    let cy = y_floor + sill
+                    let pkey = "f${lvl}_open_${wall.id}_$oi2"
+                    let pnode = PrefabNode.default()
+                    pnode.name = .Some(pkey.clone())
+                    pnode.prefab = .Some(pname.clone())
+                    pnode.at = .Some([canonical_f32(cx), canonical_f32(cy), canonical_f32(cz)])
+                    pnode.rotation = .Some(rot)
+                    pnode.tags.push(open.kind.clone()); pnode.tags.push("floor_$lvl")
+                    let ovs = pe_codec.SortedMap.new<std.json.Value>()
+                    let ok = open.prefab_overrides.keys_cloned()
+                    for k in 0u64..ok.len() {
+                        if open.prefab_overrides.get_view(ok[k]) is .Some(val) { let _ = ovs.insert(ok[k].clone(), jclone(val)) }
+                    }
+                    pnode.overrides = move ovs
+                    interior_push_child(mut children, pkey, move pnode)?
+                    stats.fixtures += 1u64
+                }
+                cursor = s1
+            }
+            segs.push((cursor, len, 0.0f32, wall_h, 0u8))
+
+            for si in 0u64..segs.len() {
+                let (s_start, s_end, bot_y, top_y, tag_id) = segs[si]
+                let seg_len = s_end - s_start
+                let seg_h = top_y - bot_y
+                if seg_len < 0.04f32 || seg_h < 0.04f32 { continue }
+                let mid_s = (s_start + s_end) * 0.5f32
+                let cx = wall.from[0u64] + ux * mid_s
+                let cz = wall.from[1u64] + uz * mid_s
+                let cy = y_floor + (bot_y + top_y) * 0.5f32
+                let size: [f32; 3] = [canonical_f32(seg_len), canonical_f32(seg_h), canonical_f32(thickness)]
+                let vis = interior_styled_box(size, mat_role, bp.materials, 1.0f32)?
+                let body = interior_static_box_body(size)
+                let key = "f${lvl}_wall_${wall.id}_$seg_idx"
+                seg_idx += 1u64
+                let tag_str = if tag_id == 1u8 { "sill" } else if tag_id == 2u8 { "lintel" } else { "pier" }
+                let comps = Components.default()
+                comps.visual = .Some(move vis)
+                comps.body = .Some(move body)
+                let wnode = PrefabNode.default()
+                wnode.name = .Some(key.clone())
+                wnode.at = .Some([canonical_f32(cx), canonical_f32(cy), canonical_f32(cz)])
+                wnode.rotation = .Some(rot)
+                wnode.tags.push("wall"); wnode.tags.push("floor_$lvl"); wnode.tags.push(tag_str)
+                wnode.components = .Some(move comps)
+                interior_push_child(mut children, key, move wnode)?
+                let span = pe_math.f32_max(seg_len, thickness)
+                expand_bounds6(mut stats.bounds, cx, cy, cz, span, seg_h, span)
+                stats.wall_segments += 1u64
+            }
+        }
+    }
+
+    // 2. Optional roof slab above top storey
+    if bp.roof && !order.is_empty() {
+        let (top_lvl, top_idx) = order[order.len() - 1u64]
+        let top_floor = bp.floors[top_idx]
+        let y_roof = (top_lvl + 1u64).to_f32() * bp.storey_height
+        for ri in 0u64..top_floor.rooms.len() {
+            let room = top_floor.rooms[ri]
+            let x0 = room.bounds[0u64]; let z0 = room.bounds[1u64]
+            let x1 = room.bounds[2u64]; let z1 = room.bounds[3u64]
+            let w = x1 - x0; let d = z1 - z0; let h = bp.slab_thickness
+            let cx = (x0 + x1) * 0.5f32; let cy = y_roof - h * 0.5f32; let cz = (z0 + z1) * 0.5f32
+            let size: [f32; 3] = [canonical_f32(w), canonical_f32(h), canonical_f32(d)]
+            let vis = interior_styled_box(size, "roof", bp.materials, 1.0f32)?
+            let body = interior_static_box_body(size)
+            let key = "roof_${room.id}_$ri"
+            let comps = Components.default()
+            comps.visual = .Some(move vis)
+            comps.body = .Some(move body)
+            let rnode = PrefabNode.default()
+            rnode.name = .Some(key.clone())
+            rnode.at = .Some([canonical_f32(cx), canonical_f32(cy), canonical_f32(cz)])
+            rnode.tags.push("roof")
+            rnode.components = .Some(move comps)
+            interior_push_child(mut children, key, move rnode)?
+            expand_bounds6(mut stats.bounds, cx, cy, cz, w, h, d)
+        }
+    }
+
+    // 3. Connected walkable staircases
+    for si in 0u64..bp.stairs.len() {
+        let stair = bp.stairs[si]
+        let y0 = stair.from_floor.to_f32() * bp.storey_height
+        let y1 = stair.to_floor.to_f32() * bp.storey_height
+        let rise = y1 - y0
+        let dx = stair.to[0u64] - stair.from[0u64]
+        let dz = stair.to[1u64] - stair.from[1u64]
+        let run = f32_hypot(dx, dz)
+        let ux = dx / run
+        let uz = dz / run
+        let mat_role = match stair.material { .Some(m) => m.clone(), .None => "stairs" }
+        let raw_steps = std.f32.ceil(rise / stair.step_height).to_u64()
+        let n_steps = min_u64(max_u64(raw_steps, 2u64), 48u64)
+        let step_rise = rise / n_steps.to_f32()
+        let step_run = run / n_steps.to_f32()
+
+        let z_axis = pe_math.Vec3.new(ux, 0.0f32, uz).normalize()
+        let x_axis = pe_math.Vec3.unit_y().cross(z_axis).normalize()
+        let stair_q_raw = quat_from_mat3(pe_math.Mat3.from_cols(x_axis, pe_math.Vec3.unit_y(), z_axis)).normalize()
+        let stair_q: [f32; 4] = [canonical_f32(stair_q_raw.x), canonical_f32(stair_q_raw.y), canonical_f32(stair_q_raw.z), canonical_f32(stair_q_raw.w)]
+
+        if stair.collider == "ramp" {
+            let slope_len = f32_hypot(run, rise)
+            let pitch = std.f32.atan2(rise, run)
+            let (sp, cp) = std.f32.sin_cos(pitch)
+            let t_axis = pe_math.Vec3.new(ux * cp, sp, uz * cp).normalize()
+            let n_axis = pe_math.Vec3.new(-ux * sp, cp, -uz * sp).normalize()
+            let r_axis = n_axis.cross(t_axis).normalize()
+            let rq = quat_from_mat3(pe_math.Mat3.from_cols(r_axis, n_axis, t_axis)).normalize()
+            let ramp_q: [f32; 4] = [canonical_f32(rq.x), canonical_f32(rq.y), canonical_f32(rq.z), canonical_f32(rq.w)]
+            let ramp_thick = bp.slab_thickness
+            let mid_top = pe_math.Vec3.new(
+                (stair.from[0u64] + stair.to[0u64]) * 0.5f32,
+                (y0 + y1) * 0.5f32,
+                (stair.from[1u64] + stair.to[1u64]) * 0.5f32,
+            )
+            let center = mid_top.sub(n_axis.scale(ramp_thick * 0.5f32))
+            let ramp_size: [f32; 3] = [canonical_f32(stair.width), canonical_f32(ramp_thick), canonical_f32(slope_len + 0.08f32)]
+            let ramp_key = "stair_${stair.id}_ramp"
+            let rcomps = Components.default()
+            rcomps.body = .Some(interior_static_box_body(ramp_size))
+            let rnode = PrefabNode.default()
+            rnode.name = .Some(ramp_key.clone())
+            rnode.at = .Some([canonical_f32(center.x), canonical_f32(center.y), canonical_f32(center.z)])
+            rnode.rotation = .Some(ramp_q)
+            rnode.tags.push("stairs"); rnode.tags.push("walkable")
+            rnode.components = .Some(move rcomps)
+            interior_push_child(mut children, ramp_key, move rnode)?
+
+            let parts = Vec.with_capacity<Visual>(n_steps + 8u64)
+            let tread_base = interior_styled_box([1.0f32, 1.0f32, 1.0f32], mat_role, bp.materials, 1.0f32)?
+            for i in 0u64..n_steps {
+                let s_mid = (i.to_f32() + 0.5f32) * step_run
+                let top_y = (i + 1u64).to_f32() * step_rise
+                let h = pe_math.f32_max(step_rise, 0.08f32)
+                let tread = tread_base.clone_visual()
+                tread.size = [canonical_f32(stair.width), canonical_f32(h), canonical_f32(step_run + 0.02f32)]
+                tread.translation = [0.0f32, canonical_f32(top_y - h * 0.5f32), canonical_f32(s_mid)]
+                parts.push(move tread)
+            }
+            if stair.railings {
+                let rail_base = interior_styled_box([1.0f32, 1.0f32, 1.0f32], "railing", bp.materials, 1.0f32)?
+                let rail_h = 0.95f32
+                let rpq = pe_math.Quat.from_rotation_x(-pitch).normalize()
+                let rail_pitch_q: [f32; 4] = [canonical_f32(rpq.x), canonical_f32(rpq.y), canonical_f32(rpq.z), canonical_f32(rpq.w)]
+                let sides: [f32; 2] = [-1.0f32, 1.0f32]
+                let fracs: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+                for sdi in 0u64..2u64 {
+                    let x_off = sides[sdi] * (stair.width * 0.5f32 - 0.04f32)
+                    let rail = rail_base.clone_visual()
+                    rail.size = [0.06f32, 0.06f32, canonical_f32(slope_len)]
+                    rail.translation = [canonical_f32(x_off), canonical_f32(rise * 0.5f32 + rail_h), canonical_f32(run * 0.5f32)]
+                    rail.rotation = rail_pitch_q
+                    parts.push(move rail)
+                    for fri in 0u64..3u64 {
+                        let frac = fracs[fri]
+                        let post = rail_base.clone_visual()
+                        post.size = [0.06f32, rail_h, 0.06f32]
+                        post.translation = [canonical_f32(x_off), canonical_f32(rise * frac + rail_h * 0.5f32), canonical_f32(run * frac)]
+                        parts.push(move post)
+                    }
+                }
+            }
+            let vvis = Visual.default()
+            vvis.kind = "group"
+            vvis.parts = move parts
+            let vcomps = Components.default()
+            vcomps.visual = .Some(move vvis)
+            let vis_key = "stair_${stair.id}_visual"
+            let vnode = PrefabNode.default()
+            vnode.name = .Some(vis_key.clone())
+            vnode.at = .Some([canonical_f32(stair.from[0u64]), canonical_f32(y0), canonical_f32(stair.from[1u64])])
+            vnode.rotation = .Some(stair_q)
+            vnode.tags.push("stairs")
+            vnode.components = .Some(move vcomps)
+            interior_push_child(mut children, vis_key, move vnode)?
+        } else {
+            for i in 0u64..n_steps {
+                let s_mid = (i.to_f32() + 0.5f32) * step_run
+                let top_y = y0 + (i + 1u64).to_f32() * step_rise
+                let h = pe_math.f32_max(step_rise, 0.08f32)
+                let cx = stair.from[0u64] + ux * s_mid
+                let cz = stair.from[1u64] + uz * s_mid
+                let cy = top_y - h * 0.5f32
+                let size: [f32; 3] = [canonical_f32(stair.width), canonical_f32(h), canonical_f32(step_run + 0.02f32)]
+                let vis = interior_styled_box(size, mat_role, bp.materials, 1.0f32)?
+                let key = "stair_${stair.id}_s$i"
+                let scomps = Components.default()
+                scomps.visual = .Some(move vis)
+                scomps.body = .Some(interior_static_box_body(size))
+                let snode = PrefabNode.default()
+                snode.name = .Some(key.clone())
+                snode.at = .Some([canonical_f32(cx), canonical_f32(cy), canonical_f32(cz)])
+                snode.rotation = .Some(stair_q)
+                snode.tags.push("stairs"); snode.tags.push("walkable")
+                snode.components = .Some(move scomps)
+                interior_push_child(mut children, key, move snode)?
+            }
+        }
+        let span = pe_math.f32_max(run, stair.width)
+        expand_bounds6(mut stats.bounds, (stair.from[0u64] + stair.to[0u64]) * 0.5f32, (y0 + y1) * 0.5f32, (stair.from[1u64] + stair.to[1u64]) * 0.5f32, span, rise, span)
+        stats.stairs += 1u64
+    }
+
+    // 4. Fixtures & nested prefab slots
+    let fix_ids = pe_codec.SortedMap.new<bool>()
+    for fi in 0u64..bp.fixtures.len() {
+        let fix = bp.fixtures[fi]
+        if !pe_plugin.valid_id(fix.id) || fix_ids.contains(fix.id) {
+            fail pcg_err("invalid or duplicate fixture ID ${fix.id}")
+        }
+        let _ = fix_ids.insert(fix.id.clone(), true)
+        if fix.floor >= 8u64 || !has_level[fix.floor] {
+            fail pcg_err("fixture ${fix.id}: unknown floor ${fix.floor}")
+        }
+        let y_floor = fix.floor.to_f32() * bp.storey_height
+        let pos: [f32; 3] = [canonical_f32(fix.at[0u64]), canonical_f32(y_floor + fix.at[1u64]), canonical_f32(fix.at[2u64])]
+        let yaw = f32_to_rad(fix.yaw_degrees)
+        let (sy, cy) = std.f32.sin_cos(yaw * 0.5f32)
+        let rot: [f32; 4] = [0.0f32, canonical_f32(sy), 0.0f32, canonical_f32(cy)]
+        let tags = Vec.with_capacity<str>(fix.tags.len() + 2u64)
+        for ti in 0u64..fix.tags.len() { tags.push(fix.tags[ti].clone()) }
+        if !str_vec_contains(tags.view_of(), "fixture") { tags.push("fixture") }
+        tags.push("floor_${fix.floor}")
+
+        let fnode = PrefabNode.default()
+        fnode.name = .Some(fix.id.clone())
+        fnode.at = .Some(pos)
+        fnode.rotation = .Some(rot)
+        fnode.tags = move tags
+
+        if fix.prefab is .Some(pname) {
+            fnode.prefab = .Some(pname.clone())
+            let ovs = pe_codec.SortedMap.new<std.json.Value>()
+            let ok = fix.overrides.keys_cloned()
+            for k in 0u64..ok.len() {
+                if fix.overrides.get_view(ok[k]) is .Some(val) { let _ = ovs.insert(ok[k].clone(), jclone(val)) }
+            }
+            fnode.overrides = move ovs
+            if fix.components is .Some(c) { fnode.components = .Some(c.clone_components()) }
+        } else if fix.kind is .Some(kd) && kd == "light" {
+            let color = match fix.color { .Some(c) => c.clone(), .None => "#ffeedd" }
+            let lumens = fix.lumens ?? 200.0f32
+            let radius = fix.radius ?? 8.0f32
+            if !valid_color(color) || !std.f32.is_finite(lumens) || lumens < 0.0f32 || lumens > 200_000.0f32
+                || !std.f32.is_finite(radius) || radius < 0.1f32 || radius > 100.0f32
+            {
+                fail pcg_err("fixture ${fix.id}: invalid light parameters")
+            }
+            let comps = match fix.components { .Some(c) => c.clone_components(), .None => Components.default() }
+            comps.light = .Some(Light { color: color.clone(), lumens, radius })
+            if comps.visual is .None {
+                let lvis = Visual.default()
+                lvis.kind = "sphere"
+                lvis.size = [0.16f32, 0.16f32, 0.16f32]
+                lvis.color = move color
+                lvis.emission = 1.5f32
+                lvis.casts_shadow = false
+                comps.visual = .Some(move lvis)
+            }
+            fnode.components = .Some(move comps)
+        } else if fix.components is .Some(c) {
+            fnode.components = .Some(c.clone_components())
+        } else {
+            fail pcg_err("fixture ${fix.id}: specify prefab, kind:'light', or components")
+        }
+        interior_push_child(mut children, "fixture_${fix.id}", move fnode)?
+        stats.fixtures += 1u64
+    }
+
+    stats.nodes = 1u64 + children.len()
+    let tree = PrefabTree.default()
+    tree.name = .Some(name.clone())
+    tree.tags.push("interior")
+    tree.components = .Some(Components.default())
+    tree.children = move children
+    InteriorOutput { tree: move tree, stats }
+}

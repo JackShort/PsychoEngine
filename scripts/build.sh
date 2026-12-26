@@ -1,16 +1,25 @@
 #!/bin/sh
+# Build the native Venom CLI (`target/release/engine`) and freestanding Wasm32 player (`target/client/`).
 set -eu
-cd "$(dirname "$0")/.."
 
+ROOT=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+
+build_wasm=1
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/build.sh
+Usage: ./scripts/build.sh [--no-wasm]
 
-Build the native release CLI and WebGPU player (including all compiled workspace plugins).
+Build the native release Venom CLI (`targets/pe` -> `target/release/engine`)
+and freestanding 0-import Wasm32 WebGPU player (`targets/player-web` -> `target/client/`),
+then verify `./pe --version` and `./pe doctor`.
 EOF
       exit 0
+      ;;
+    --no-wasm)
+      build_wasm=0
       ;;
     *)
       echo "Unknown option: $1 (try --help)" >&2
@@ -20,7 +29,51 @@ EOF
   shift
 done
 
-scripts/with-env python3 -B scripts/release_env.py cargo build --locked --release -p pe
-scripts/with-env python3 -B scripts/release_env.py host target/release/engine
-scripts/with-env scripts/wasm.sh web
-./engine --version
+if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
+  exec "$ROOT/scripts/with-env" "$0" $( [ "$build_wasm" -eq 0 ] && printf '%s' "--no-wasm" )
+fi
+
+if [ ! -x "$VENOM_BIN" ]; then
+  echo "error: Venom compiler not found at VENOM_BIN=$VENOM_BIN" >&2
+  exit 1
+fi
+if [ ! -d "$BLOOD_STD_STORE" ]; then
+  echo "error: Venom std-store not found at BLOOD_STD_STORE=$BLOOD_STD_STORE" >&2
+  exit 1
+fi
+
+DB_DIR="${VENOM_DB:-$ROOT/target/venom-db}"
+mkdir -p "$ROOT/target/release" "$DB_DIR"
+
+out_bin="$ROOT/target/release/engine"
+tmp_bin="$out_bin.new"
+rm -f "$tmp_bin"
+
+echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine, --release --fp-strict)..."
+(
+  cd "$ROOT"
+  "$VENOM_BIN" build pe.main \
+    --release \
+    --fp-strict \
+    --db "$DB_DIR" \
+    -o "$tmp_bin"
+)
+
+python3 -B "$ROOT/scripts/release_env.py" host "$tmp_bin"
+mv -f "$tmp_bin" "$out_bin"
+chmod 755 "$out_bin"
+
+if [ "$build_wasm" -eq 1 ]; then
+  "$ROOT/scripts/wasm.sh" web
+fi
+
+echo "==> [build] Verifying ./pe --version and ./pe doctor..."
+"$ROOT/pe" --version
+doctor_json=$("$ROOT/pe" doctor)
+printf '%s\n' "$doctor_json"
+python3 -B -c '
+import json, sys
+doc = json.loads(sys.argv[1])
+if not doc.get("ready"):
+    sys.exit("pe doctor reported ready=false: " + json.dumps(doc))
+' "$doctor_json"

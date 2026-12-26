@@ -1,0 +1,127 @@
+/// Comprehensive pure-Venom test suite for all 4 shipped example games (`periastron`,
+/// `after-hours`, `witchlight`, `low-signal`):
+/// - All 8 shipped routes (`first-contact`, `flight`, `swish`, `miss`, `spark`, `ascent`, `encounter`, `flood`)
+/// - Deterministic 300-tick soak runs + save/restore/seek/fork invariants
+/// - `StepBudget` rollback & `ScriptAbiTag` hot-reload compatibility
+/// - Venom v4 `--fuel` (`std.fuel.run_metered`) + `MemoryBudget` verification
+namespace pe_examples
+
+test "periastron shipped routes (first-contact & flight)" {
+    let r1 = match periastron_new_run("first-contact") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r1.step_n(90u32) is .Ok(90u32)
+    assert r1.count_events("game.down") >= 1u64
+    assert r1.module.state.score >= 1i32
+
+    let r2 = match periastron_new_run("flight") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r2.step_n(100u32) is .Ok(100u32)
+    assert r2.state.result is .None
+    assert r2.module.state.score == 0i32
+    assert r2.module.state.pos.z < -5.0f32
+    assert r2.module.state.pos.y > 1.0f32
+}
+
+test "after-hours shipped routes (swish & miss)" {
+    let r_swish = match after_hours_new_run("swish") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_swish.step_n(116u32) is .Ok(116u32)
+    assert r_swish.count_events("game.basket") == 1u64
+    assert r_swish.module.state.made == 1i32
+    assert r_swish.module.state.attempts == 1i32
+
+    let r_miss = match after_hours_new_run("miss") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_miss.step_n(176u32) is .Ok(176u32)
+    assert r_miss.module.state.made == 0i32
+    assert r_miss.module.state.attempts == 1i32
+}
+
+test "witchlight shipped routes (spark & ascent)" {
+    let r_spark = match witchlight_new_run("spark") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_spark.step_n(164u32) is .Ok(164u32)
+    assert r_spark.module.state.stage == 1i32
+    assert r_spark.module.state.level_id == "wood"
+    assert r_spark.count_events("game.kindled") == 1u64
+
+    let r_ascent = match witchlight_new_run("ascent") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_ascent.step_n(560u32) is .Ok(_)
+    assert r_ascent.module.state.stage == 3i32
+    assert r_ascent.module.state.level_id == "summit"
+    assert r_ascent.count_events("game.level.loaded") == 1u64
+    assert r_ascent.count_events("game.kindled") == 2u64
+}
+
+test "low-signal shipped routes (encounter & flood)" {
+    let r_enc = match low_signal_new_run("encounter") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_enc.step_n(225u32) is .Ok(_)
+    assert r_enc.module.state.stage == "pursue"
+    assert r_enc.module.state.repelled == 0i32
+
+    let r_flood = match low_signal_new_run("flood") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_flood.step_n(492u32) is .Ok(_)
+    assert r_flood.module.state.links == 2i32
+    assert r_flood.module.state.repelled >= 1i32
+    assert r_flood.count_events("game.breaker") == 2u64
+    assert r_flood.count_events("game.drivenOff") >= 1u64
+    assert r_flood.count_events("game.escape") == 1u64
+}
+
+test "all 4 example games 300-tick determinism, save/restore/seek/fork, rollback & hot-reload" {
+    for idx in 0u32..4u32 {
+        let rep_a = match run_example_300(idx, 300u32) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let rep_b = match run_example_300(idx, 300u32) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert rep_a.ticks == 300u32
+        assert rep_a.digest_blake3.len() == 64u64
+        assert rep_a.digest_blake3 == rep_b.digest_blake3
+        assert rep_a.digest_u64_hex == rep_b.digest_u64_hex
+        assert rep_a.snap_seek_fork_ok
+        assert rep_a.budget_rollback_ok
+        assert rep_a.hot_reload_ok
+    }
+}
+
+test "pe-examples MemoryBudget and std.fuel.run_metered determinism" {
+    let mb = std.fuel.MemoryBudget.new(4096u64)
+    assert mb.try_reserve(1024u64) is .Ok(())
+    assert mb.remaining() == 3072u64
+    assert mb.try_reserve(4096u64) is .Err(_)
+    mb.release(512u64)
+    assert mb.used() == 512u64
+
+    let json_a = match run_all_examples_300_json() {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    let json_b = match run_all_examples_300_json() {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert json_a == json_b
+}

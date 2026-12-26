@@ -1,0 +1,1214 @@
+/// Comprehensive unit, behavioral, WGSL layout lockstep (all 18 structs across all 8 untouched
+/// `.wgsl` shaders), Venom v2 `SimPool` 1T/2T/4T/8T & `ColorGraphProof` concurrency,
+/// Rust `f51dca77f` differential parity, and `pkg/verify` property-based tests for `pe-cloth`.
+namespace pe_cloth
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn approx_vec3(a: pe_math.Vec3, x: f32, y: f32, z: f32, tol: f32) -> bool {
+    approx(a.x, x, tol) && approx(a.y, y, tol) && approx(a.z, z, tol)
+}
+
+priv fn approx_arr3(a: [f32; 3], x: f32, y: f32, z: f32, tol: f32) -> bool {
+    approx(a[0u64], x, tol) && approx(a[1u64], y, tol) && approx(a[2u64], z, tol)
+}
+
+priv fn approx_arr4(a: [f32; 4], x: f32, y: f32, z: f32, w: f32, tol: f32) -> bool {
+    approx(a[0u64], x, tol) && approx(a[1u64], y, tol) && approx(a[2u64], z, tol) && approx(a[3u64], w, tol)
+}
+
+priv fn step_ticks(mut st: ClothState, start_tick: u32, end_tick: u32, dt: f32) fails { pe_plugin.PluginError } {
+    let sim = ClothSimPlugin {}
+    for t in start_tick..=end_tick {
+        let tctx = pe_plugin.SimTickCtx { tick: t, dt, seed: st.seed, origin: st.frame }
+        pe_plugin.SimPlugin.pre_physics(sim, mut st, tctx)?
+        pe_plugin.SimPlugin.post_physics(sim, mut st, tctx)?
+    }
+}
+
+priv fn build_cooked_sheet_state(columns: u64, rows: u64, wind: [f32; 3], seed: u32) -> ClothState fails { ClothError } {
+    let args = std.json.Value.parse("{\"preset\":\"sheet\",\"shape\":{\"columns\":${columns},\"rows\":${rows}},\"compact\":\"auto\"}") catch {
+        std.json.Bad { .. } => fail cloth_err("bad json")
+    }
+    let cooked = cook_tool("create", args)?
+    let records_obj = jget(cooked, "records") ?? jobj_empty()
+    let ent = ClothEntityView.new("flag", [0.0f32, 3.0f32, 0.0f32])
+    match records_obj {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = jclone(values[i])
+                if k == "Fabric" {
+                    jset(mut v, "wind", jvec3(wind))
+                    jset(mut v, "terrain", jbool(false))
+                }
+                ent.attach_cloth(k, move v)
+            }
+        }
+        _ => fail cloth_err("missing cooked records object")
+    }
+    let proj = ClothProjectView.default()
+    proj.entities.push(move ent)
+    let st = ClothState.from_project(proj, ClothConfig.default(), seed)?
+    st.stage.weather.wind = 0.0f32
+    st
+}
+
+// ============================================================================
+// 1. Differential Numerical & Bit-Exact Digest Parity vs Rust `f51dca77f` Oracle
+// ============================================================================
+
+test "rust_f51dca77f_parity_demo_sail_collider_garment_cut_and_shift" {
+    let st = make_demo_cloth_state(73u32)
+    step_ticks(mut st, 1u32, 10u32, 1.0f32 / 60.0f32)?
+
+    // Exact b"PECL" v2 snapshot bytes & BLAKE3 digest vs Rust `f51dca77f` oracle!
+    let snap10 = pe_plugin.PluginState.snapshot(st)
+    let digest10 = pe_plugin.PluginState.digest(st)
+    assert snap10.len() == 4056u64
+    assert digest10 == "ba8d0260d0c33c04776335bfbc2331ba08a86534338c9f65d8e764bee410c1e6"
+
+    // Panel vertex trajectories, aerodynamics, sphere contact & reaction force vs Rust oracle
+    let .Some(p0) = st.panels.get_view("sail_0") else { assert false; return }
+    assert approx_vec3(p0.x[0u64], -1.2f32, 3.0f32, 0.0f32, 1.0e-5f32)
+    assert approx_vec3(p0.x[27u64], 0.024775952f32, 2.220535f32, 0.08340966f32, 1.0e-5f32)
+    assert approx_vec3(p0.x[55u64], 1.0401314f32, 1.740057f32, 1.0696447f32, 1.0e-5f32)
+    assert approx_vec3(p0.m.wind, 0.0f32, 0.0f32, 11.0f32, 1.0e-5f32)
+    assert approx_vec3(p0.m.air, 0.08502795f32, 27.664528f32, 68.10661f32, 1.0e-4f32)
+    assert approx(p0.m.pascals, 19.02467f32, 1.0e-4f32)
+    assert approx(p0.m.area, 4.401926f32, 1.0e-5f32)
+    assert p0.m.contacts == 7u32
+    assert approx(p0.m.kinetic, 13.940144f32, 1.0e-4f32)
+    assert approx(p0.m.speed, 11.164182f32, 1.0e-4f32)
+    assert approx_vec3(p0.m.reaction, 5.5168715f32, -14.277551f32, 39.963104f32, 1.0e-4f32)
+
+    // Cosmetic garment packet parity vs Rust oracle
+    assert st.garment_packets.len() == 1u64
+    let g0 = st.garment_packets[0u64]
+    assert approx_arr4(g0.rows[0u64], 2.5f32, 2.0f32, 0.0f32, 10.0f32, 1.0e-5f32)
+    assert approx_arr4(g0.rows[6u64], 1.5f32, 0.0f32, 5.5f32, 0.12f32, 1.0e-5f32)
+    assert approx_arr4(g0.rows[8u64], 0.85f32, 1.4235342f32, 10944.0f32, 1.0f32, 1.0e-4f32)
+
+    // Seam cut rows 0..=3 + 5 more ticks -> BIT-EXACT Rust `f51dca77f` digest!
+    let sim = ClothSimPlugin {}
+    let cut_args = std.json.Value.parse("{\"target\":\"sail_0\",\"seam\":0,\"first\":0,\"last\":3}")?
+    let _ = handle_cloth_command(mut st, "cut", cut_args, 10u32)?
+    step_ticks(mut st, 11u32, 15u32, 1.0f32 / 60.0f32)?
+    let snap15 = pe_plugin.PluginState.snapshot(st)
+    let digest15 = pe_plugin.PluginState.digest(st)
+    assert snap15.len() == 4056u64
+    assert digest15 == "9c575ebb9916b7d5415874aaf98e49946adde0f606054b5c8cc4149985230e73"
+    let .Some(p15) = st.panels.get_view("sail_0") else { assert false; return }
+    assert p15.broken == 15u32
+    assert approx(p15.m.opening, 0.22826745f32, 1.0e-5f32)
+    assert approx_vec3(p15.x[27u64], -0.091897935f32, 2.1149576f32, 0.103955865f32, 1.0e-5f32)
+
+    // Floating-origin `@world_coord` shift_frame([1000, -50, 2500]) + 5 ticks -> BIT-EXACT Rust `f51dca77f` digest!
+    pe_plugin.SimPlugin.shift_frame(sim, mut st, pe_math.Vec3.new(1000.0f32, -50.0f32, 2500.0f32))?
+    step_ticks(mut st, 16u32, 20u32, 1.0f32 / 60.0f32)?
+    let snap20 = pe_plugin.PluginState.snapshot(st)
+    let digest20 = pe_plugin.PluginState.digest(st)
+    assert snap20.len() == 4068u64
+    assert digest20 == "93be02396d221cfd1f75a720f2a53749716d5ec19a40ec6e0a6504c9ba55d3a5"
+    let .Some(p20) = st.panels.get_view("sail_0") else { assert false; return }
+    assert approx_vec3(p20.x[27u64], 999.91254f32, -47.875896f32, 2500.1006f32, 1.0e-4f32)
+}
+
+test "rust_f51dca77f_parity_cooker_indexed_sheet_and_art_cloth_topology" {
+    // 1. Cooker `create` (2x2 sheet) exact topology, binding, counts, mass, area vs Rust oracle
+    let c_args = std.json.Value.parse("{\"preset\":\"sheet\",\"shape\":{\"columns\":2,\"rows\":2},\"compact\":\"auto\"}")?
+    let rep = cook_tool("create", c_args)?
+    assert j_as_str(jget(rep, "layout") ?? jnull()) == .Some("mini")
+    assert j_as_u64(jget(rep, "topology") ?? jnull()) == .Some(4_254_700_281u64)
+    assert j_as_u64(jget(rep, "binding") ?? jnull()) == .Some(1_330_872_534u64)
+    assert j_as_str(jget(rep, "assetSha256") ?? jnull()) == .Some("4dafbb9d9c9e84dbd74357518b1ee4ec4c4f32f29b2232571080c22d2ce2c4a1")
+    assert approx_f64(j_as_f64(jget(rep, "massKg") ?? jnull()) ?? 0.0, 0.18, 1.0e-9)
+    assert approx_f64(j_as_f64(jget(rep, "areaM2") ?? jnull()) ?? 0.0, 1.0, 1.0e-9)
+    let cnts = jget(rep, "counts") ?? jnull()
+    assert j_as_u64(jget(cnts, "nodes") ?? jnull()) == .Some(9u64)
+    assert j_as_u64(jget(cnts, "triangles") ?? jnull()) == .Some(8u64)
+    assert j_as_u64(jget(cnts, "links") ?? jnull()) == .Some(16u64)
+    assert j_as_u64(jget(cnts, "hinges") ?? jnull()) == .Some(8u64)
+    assert j_as_u64(jget(cnts, "mounts") ?? jnull()) == .Some(1u64)
+
+    // 2. Cooker `load` (sail under [0, 0, 8] m/s wind) exact steady aerodynamic force/torque/pressure
+    let l_args = std.json.Value.parse("{\"source\":{\"schema\":1,\"preset\":\"sail\"},\"wind\":[0,0,8]}")?
+    let l_rep = cook_tool("load", l_args)?
+    let ld = jget(l_rep, "load") ?? jnull()
+    let force_v = jget(ld, "forceN") ?? jnull()
+    let torque_v = jget(ld, "torqueNm") ?? jnull()
+    match force_v {
+        .List { items } => {
+            assert items.len() == 3u64
+            assert approx_f64(j_as_f64(items[0u64]) ?? 0.0, -0.04157947286, 1.0e-5)
+            assert approx_f64(j_as_f64(items[1u64]) ?? 0.0, 0.24342821536, 1.0e-5)
+            assert approx_f64(j_as_f64(items[2u64]) ?? 0.0, 360.81863565, 1.0e-4)
+        }
+        _ => assert false
+    }
+    match torque_v {
+        .List { items } => {
+            assert items.len() == 3u64
+            assert approx_f64(j_as_f64(items[0u64]) ?? 0.0, -451.01875890, 1.0e-4)
+            assert approx_f64(j_as_f64(items[1u64]) ?? 0.0, 0.35748891113, 1.0e-5)
+            assert approx_f64(j_as_f64(items[2u64]) ?? 0.0, -0.19842872651, 1.0e-5)
+        }
+        _ => assert false
+    }
+    assert approx_f64(j_as_f64(jget(ld, "meanAbsPressurePa") ?? jnull()) ?? 0.0, 45.815502272, 1.0e-5)
+
+    // 3. Cooked 2x2 indexed sheet simulated 10 ticks under wind [0, 0, 4] vs Rust oracle
+    let sh_st = build_cooked_sheet_state(2u64, 2u64, [0.0f32, 0.0f32, 4.0f32], 99u32)?
+    step_ticks(mut sh_st, 1u32, 10u32, 1.0f32 / 60.0f32)?
+    let .Some(sh) = sh_st.sheets.get_view("flag") else { assert false; return }
+    assert approx_vec3(sh.origin.add(sh.x[0u64]), -0.5f32, 3.0f32, 0.0f32, 1.0e-5f32)
+    assert approx_vec3(sh.origin.add(sh.x[4u64]), 0.0008988647f32, 2.5645514f32, 0.24583364f32, 1.0e-5f32)
+    assert approx_vec3(sh.origin.add(sh.x[8u64]), 0.49432108f32, 2.0732417f32, 0.37098008f32, 1.0e-5f32)
+    assert approx(sh.m.pascals, 2.8544257f32, 1.0e-5f32)
+    assert approx(sh.m.area, 1.0010357f32, 1.0e-5f32)
+    assert approx(sh.m.kinetic, 0.46182898f32, 1.0e-5f32)
+    assert approx(sh.m.speed, 4.2322235f32, 1.0e-5f32)
+    assert sh.stats.work == 208_120u32
+    // HEAD f51dca77f SheetLayout has 11 header vec4s (+off_display_faces row 10): 64 vec4s = 1024 B!
+    assert sh.packet_bytes == 1024u32
+    assert sh.constraints == 27u32
+
+    // 4. `art::cloth` `ClothTopology.from_pattern` + `dihedral_angle` + `ClothCollider.push_out` vs Rust oracle
+    let pat = PatternParams {
+        width: 0.7f32, hem: 0.9f32, length: 1.1f32,
+        wrap: 0.02f32, trail: 0.1f32, pleats: 2.0f32, depth: 0.015f32,
+    }
+    let topo = ClothTopology.from_pattern(pat, 6u64, 5u64, ClothParams.default())
+    assert topo.positions.len() == 42u64
+    assert topo.distance_constraints.len() == 95u64
+    assert topo.distance_batches.len() == 8u64
+    assert topo.bend_constraints.len() == 79u64
+    assert topo.bend_batches.len() == 17u64
+    assert approx_vec3(topo.positions[41u64], 0.45f32, -1.0170313f32, -0.096445315f32, 1.0e-5f32)
+    let da = dihedral_angle(
+        pe_math.Vec3.zero(),
+        pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.5f32, 1.0f32, 0.0f32),
+        pe_math.Vec3.new(0.5f32, -std.f32.cos(0.4f32), -std.f32.sin(0.4f32)),
+    )
+    assert approx(da, 0.4f32, 1.0e-5f32)
+    let sp = ClothCollider.Sphere { center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 0.25f32 }
+    let .Some(hit) = sp.push_out(pe_math.Vec3.new(0.1f32, 1.0f32, 0.0f32), 0.01f32) else { assert false; return }
+    assert approx_vec3(hit.pos, 0.26f32, 1.0f32, 0.0f32, 1.0e-5f32)
+    assert approx(hit.depth, 0.16f32, 1.0e-5f32)
+}
+
+// ============================================================================
+// 2. WGSL Layout Lockstep Verification (All 18 GPU Structs / All 8 Shaders!)
+// ============================================================================
+
+test "wgsl_gpu_struct_layout_lockstep_all_18_structs" {
+    // 1. ClothUniformGpu (std140, 80 B) — lighting/wardrobe/garments/woven/indexed/scatter.wgsl
+    assert std.mem.size_of<ClothUniformGpu>() == 80u64
+    assert std.mem.align_of<ClothUniformGpu>() == 16u64
+    // 2-3. ClothVec4fGpu / ClothVec4uGpu (std430, 16 B)
+    assert std.mem.size_of<ClothVec4fGpu>() == 16u64
+    assert std.mem.align_of<ClothVec4fGpu>() == 16u64
+    assert std.mem.size_of<ClothVec4uGpu>() == 16u64
+    assert std.mem.align_of<ClothVec4uGpu>() == 16u64
+    // 4. DrawRangeGpu (std430, 8 B) — indexed.wgsl
+    assert std.mem.size_of<DrawRangeGpu>() == 8u64
+    assert std.mem.align_of<DrawRangeGpu>() == 8u64
+    // 5. GarmentPacketGpu (std430, 144 B) — wardrobe.wgsl & garments.wgsl
+    assert std.mem.size_of<GarmentPacketGpu>() == 144u64
+    assert std.mem.align_of<GarmentPacketGpu>() == 16u64
+    // 6. EmblemPacketGpu (std430, 144 B) — indexed.wgsl
+    assert std.mem.size_of<EmblemPacketGpu>() == 144u64
+    assert std.mem.align_of<EmblemPacketGpu>() == 16u64
+    // 7. XpbdParamsGpu (std140, 80 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<XpbdParamsGpu>() == 80u64
+    assert std.mem.align_of<XpbdParamsGpu>() == 16u64
+    // 8. SmallClothGpu (std430, 592 B = 80 + 32*16) — sim_xpbd.wgsl
+    assert std.mem.size_of<SmallClothGpu>() == 592u64
+    assert std.mem.align_of<SmallClothGpu>() == 16u64
+    // 9. SimNodeGpu (std430, 64 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<SimNodeGpu>() == 64u64
+    assert std.mem.align_of<SimNodeGpu>() == 16u64
+    // 10. DistanceConstraintGpu (std430, 32 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<DistanceConstraintGpu>() == 32u64
+    assert std.mem.align_of<DistanceConstraintGpu>() == 4u64
+    // 11. ColliderGpu (std430, 64 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<ColliderGpu>() == 64u64
+    assert std.mem.align_of<ColliderGpu>() == 16u64
+    // 12. StrandDescGpu (std430, 16 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<StrandDescGpu>() == 16u64
+    assert std.mem.align_of<StrandDescGpu>() == 4u64
+    // 13. BendConstraintGpu (std430, 32 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<BendConstraintGpu>() == 32u64
+    assert std.mem.align_of<BendConstraintGpu>() == 4u64
+    // 14. PoseSyncParamsGpu (std140, 128 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<PoseSyncParamsGpu>() == 128u64
+    assert std.mem.align_of<PoseSyncParamsGpu>() == 16u64
+    // 15. EmitParamsGpu (std140, 16 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<EmitParamsGpu>() == 16u64
+    assert std.mem.align_of<EmitParamsGpu>() == 16u64
+    // 16. HairBindGpu (std430, 64 B) — sim_xpbd.wgsl
+    assert std.mem.size_of<HairBindGpu>() == 64u64
+    assert std.mem.align_of<HairBindGpu>() == 16u64
+    // 17. ClothWrapParamsGpu (std140, 32 B) — cloth_wrap.wgsl
+    assert std.mem.size_of<ClothWrapParamsGpu>() == 32u64
+    assert std.mem.align_of<ClothWrapParamsGpu>() == 16u64
+    // 18. ClothWrapSeatWordsGpu (std430, 20 B) — cloth_wrap.wgsl
+    assert std.mem.size_of<ClothWrapSeatWordsGpu>() == 20u64
+    assert std.mem.align_of<ClothWrapSeatWordsGpu>() == 4u64
+
+    // Verify POD byte serialization length & endianness for uniform header
+    let u = ClothUniformGpu {
+        clock: std.simd.f32x4.from_array([1.5f32, 0.016f32, 42.0f32, 1.0f32])
+        ids: std.simd.u32x4.from_array([3u32, 2u32, 5u32, 1u32])
+        params: std.simd.u32x4.from_array([1u32, 4u32, 2u32, 8u32])
+        eye: std.simd.f32x4.from_array([0.0f32, 2.0f32, 5.0f32, 0.0f32])
+        extra: std.simd.u32x4.from_array([64u32, 0u32, 0u32, 0u32])
+    }
+    let bytes = std.pod.to_bytes<ClothUniformGpu>(u)
+    assert bytes.len() == 80u64
+    // Offset 16 -> ids.x = 3u32 LE
+    assert bytes[16u64] == 3u8 && bytes[17u64] == 0u8
+    // Offset 64 -> extra.x = 64u32 LE
+    assert bytes[64u64] == 64u8 && bytes[65u64] == 0u8
+}
+
+// ============================================================================
+// 3. Dormancy, Capacity Auto-Grow, Validation & Component Metadata
+// ============================================================================
+
+test "dormancy_name_detection_and_auto_grow_capacity" {
+    assert is_cloth_name("hero_cape")
+    assert is_cloth_name("cloth_sim_skirt")
+    assert is_cloth_name("royal_banner")
+    assert !is_cloth_name("iron_sword")
+    assert !is_cloth_name("oak_tree")
+
+    // Empty project with no config -> dormant!
+    let empty_proj = ClothProjectView.default()
+    assert !is_project_active(empty_proj)
+
+    // Dormant state via SimPlugin.init("null") -> zero panels/sheets/garments, zero ticks work
+    let sim = ClothSimPlugin {}
+    let dormant = pe_plugin.SimPlugin.init(sim, 11u32, "null")?
+    assert dormant.panels.is_empty() && dormant.sheets.is_empty() && dormant.garment_packets.is_empty()
+    step_ticks(mut dormant, 1u32, 3u32, 1.0f32 / 60.0f32)?
+    assert dormant.panel_packets.is_empty() && dormant.garment_packets.is_empty()
+
+    // Lifted multi-panel (>2) & multi-garment (>10) capacity works smoothly without legacy caps
+    let cfg = ClothConfig.default()
+    for i in 0u32..5u32 {
+        let fab = FabricComponent.default()
+        fab.terrain = false
+        cfg.panels.push(PanelConfig {
+            id: "panel_${i}"
+            follow: .None
+            position: [i.to_f32() * 3.0f32, 3.0f32, 0.0f32]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            fabric: move fab
+        })
+    }
+    for i in 0u32..14u32 {
+        cfg.garments.push(GarmentPresetConfig {
+            id: "cloak_${i}"
+            actor: .None
+            position: [i.to_f32() * 1.5f32, 2.0f32, 4.0f32]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            garment: GarmentComponent.default()
+        })
+    }
+    let big = ClothState.from_project(ClothProjectView.default(), move cfg, 7u32)?
+    step_ticks(mut big, 1u32, 2u32, 1.0f32 / 60.0f32)?
+    assert big.panels.len() == 5u64
+    assert big.panel_packets.len() == 5u64
+    assert big.garment_packets.len() == 14u64
+
+    // Invalid config parameters rejected cleanly
+    let bad = ClothConfig.default()
+    bad.substeps = 0u32
+    assert (try bad.validate()).is_err()
+    let bad2 = ClothConfig.default()
+    bad2.stiffness = -1.0f32
+    assert (try bad2.validate()).is_err()
+}
+
+// ============================================================================
+// 4. AtmosphereField Wind Coupling & PoseProvider Skeletal Bone Anchoring
+// ============================================================================
+
+test "atmosphere_field_wind_coupling_and_pose_provider_bone_anchoring" {
+    // Same sail panel with calm air vs strong UniformAtmoField gust -> measurable aerodynamic response
+    let calm = make_demo_cloth_state(73u32)
+    calm.atmo = UniformAtmoField.none()
+    step_ticks(mut calm, 1u32, 8u32, 1.0f32 / 60.0f32)?
+
+    let windy = make_demo_cloth_state(73u32)
+    windy.atmo = UniformAtmoField.constant(pe_math.Vec3.new(12.0f32, 0.0f32, 15.0f32))
+    step_ticks(mut windy, 1u32, 8u32, 1.0f32 / 60.0f32)?
+
+    let .Some(pc) = calm.panels.get_view("sail_0") else { assert false; return }
+    let .Some(pw) = windy.panels.get_view("sail_0") else { assert false; return }
+    assert pw.m.wind.x > pc.m.wind.x + 8.0f32
+    assert pw.m.air.x > pc.m.air.x + 10.0f32
+    assert std.f32.abs(pw.x[55u64].x - pc.x[55u64].x) > 0.01f32 || pw.x[55u64].z > pc.x[55u64].z + 0.05f32
+
+    // PoseProvider skeletal joint table transforms garment & bone-space anchor deterministically
+    let pose_table = JointPoseTable.new()
+    let shoulder = pe_math.Mat4.from_translation(pe_math.Vec3.new(1.5f32, 2.25f32, -0.4f32))
+    let _ = pose_table.entries.insert(joint_key("hero", 4u32), shoulder)
+    let .Some(got) = pe_plugin.PoseProvider.joint_world_matrix(pose_table, "hero", 4u32) else { assert false; return }
+    assert approx(got.w_axis.x, 1.5f32, 1.0e-6f32)
+    assert approx(got.w_axis.y, 2.25f32, 1.0e-6f32)
+    assert approx(got.w_axis.z, -0.4f32, 1.0e-6f32)
+
+    // Garment bound to `hero` joint 4 (`joint = [part, asset, node]`) tracks the joint matrix on tick
+    let gcfg = ClothConfig.default()
+    let gc = GarmentComponent.default()
+    gc.joint = [0u32, 0u32, 4u32]
+    gcfg.garments.push(GarmentPresetConfig {
+        id: "hero_cape"
+        actor: .Some("hero")
+        position: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        garment: move gc
+    })
+    let gst = ClothState.from_project(ClothProjectView.default(), move gcfg, 5u32)?
+    gst.pose_provider = move pose_table
+    step_ticks(mut gst, 1u32, 3u32, 1.0f32 / 60.0f32)?
+    assert gst.garment_packets.len() == 1u64
+    assert approx(gst.garment_packets[0u64].rows[0u64][0u64], 1.5f32, 1.0e-4f32)
+    assert approx(gst.garment_packets[0u64].rows[0u64][1u64], 2.25f32, 1.0e-4f32)
+}
+
+// ============================================================================
+// 5. All 22 Psychoscript Methods (11 Queries + 11 Commands) & Script Schema
+// ============================================================================
+
+test "all_22_psychoscript_methods_and_script_schema" {
+    let schema = build_cloth_script_schema()
+    assert schema.components.len() == 16u64
+    assert schema.methods.len() == 22u64
+
+    let st = build_cooked_sheet_state(2u64, 2u64, [0.0f32, 0.0f32, 4.0f32], 99u32)?
+    step_ticks(mut st, 1u32, 6u32, 1.0f32 / 60.0f32)?
+
+    let flag_args = std.json.Value.parse("{\"target\":\"flag\"}")?
+
+    // All 11 queries
+    let q_methods: [str; 11] = [
+        "inspect", "flow", "vertex", "mesh", "nodes",
+        "contacts", "attachment", "stitch", "events", "budget", "representation",
+    ]
+    for i in 0u64..11u64 {
+        let parsed = handle_cloth_query(st, q_methods[i], flag_args)?
+        assert j_is_object(parsed)
+    }
+
+    // All 11 commands: airflow, cut, reset, pluck, activate, attach, release, setConstraint, setMaterial, submit, setDistance
+    let _ = handle_cloth_command(mut st, "airflow", std.json.Value.parse("{\"target\":\"flag\",\"enabled\":true,\"mean\":[1,0,5],\"gust\":[0,0,2],\"sourceTick\":6,\"responseTicks\":4}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "pluck", std.json.Value.parse("{\"target\":\"flag\",\"point\":[0,2.5,0],\"radius\":1.0,\"delta\":[0,0,2]}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "activate", std.json.Value.parse("{\"target\":\"flag\",\"active\":false}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "activate", std.json.Value.parse("{\"target\":\"flag\",\"active\":true}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "setMaterial", std.json.Value.parse("{\"target\":\"flag\",\"region\":0,\"property\":4,\"value\":1.5}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "setConstraint", std.json.Value.parse("{\"target\":\"flag\",\"attachment\":0,\"strength\":100,\"distance\":0.5,\"compliance\":0.001}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "release", std.json.Value.parse("{\"target\":\"flag\",\"attachment\":0}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "attach", std.json.Value.parse("{\"target\":\"flag\",\"attachment\":0,\"entity\":\"flag\",\"mode\":0,\"space\":0,\"point\":[0,0,0]}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "submit", std.json.Value.parse("{\"target\":\"flag\",\"attachment\":0,\"tick\":6,\"scale\":1.0}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "setDistance", std.json.Value.parse("{\"target\":\"flag\",\"distance\":12.0}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "cut", std.json.Value.parse("{\"target\":\"flag\",\"seam\":0,\"first\":0,\"last\":0}")?, 6u32)?
+    let _ = handle_cloth_command(mut st, "reset", flag_args, 6u32)?
+    // Unknown method fails cleanly
+    assert (try handle_cloth_query(st, "no_such_query", flag_args)).is_err()
+    assert (try handle_cloth_command(mut st, "no_such_cmd", flag_args, 6u32)).is_err()
+}
+
+// ============================================================================
+// 6. Snapshot / Restore Roundtrip, Corrupt Snapshot Rejection & Carry
+// ============================================================================
+
+test "snapshot_restore_roundtrip_corrupt_rejection_and_carry" {
+    let st = make_demo_cloth_state(73u32)
+    step_ticks(mut st, 1u32, 8u32, 1.0f32 / 60.0f32)?
+    let snap1 = pe_plugin.PluginState.snapshot(st)
+    let d1 = pe_plugin.PluginState.digest(st)
+
+    // Restore into a fresh ClothState -> identical snapshot bytes & digest, and identical future evolution!
+    let restored = ClothState.default()
+    pe_plugin.PluginState.restore(mut restored, snap1.view_of())?
+    restored.stage.weather.wind = 2.0f32
+    let snap2 = pe_plugin.PluginState.snapshot(restored)
+    let d2 = pe_plugin.PluginState.digest(restored)
+    assert snap1 == snap2 && d1 == d2
+
+    step_ticks(mut st, 9u32, 12u32, 1.0f32 / 60.0f32)?
+    step_ticks(mut restored, 9u32, 12u32, 1.0f32 / 60.0f32)?
+    assert pe_plugin.PluginState.digest(st) == pe_plugin.PluginState.digest(restored)
+
+    // Corrupt magic / truncated snapshot rejected cleanly
+    let bad_magic: [u8; 16] = [0u8; 16]
+    let dst = ClothState.default()
+    assert (try pe_plugin.PluginState.restore(mut dst, bad_magic)).is_err()
+    assert (try pe_plugin.PluginState.restore(mut dst, snap1.view_of()[0u64..12u64])).is_err()
+
+    // Carry preserves live panel dynamics across compatible reload
+    let fresh = make_demo_cloth_state(73u32)
+    let sim = ClothSimPlugin {}
+    let carry_ents = Vec.new<str>()
+    carry_ents.push("*")
+    let carry_info = pe_plugin.CarryInfo {
+        from_level: "l1"
+        to_level: "l2"
+        carried_entities: move carry_ents
+    }
+    pe_plugin.SimPlugin.carry(sim, st, mut fresh, carry_info)?
+    let .Some(p_orig) = st.panels.get_view("sail_0") else { assert false; return }
+    let .Some(p_carr) = fresh.panels.get_view("sail_0") else { assert false; return }
+    assert approx_vec3(p_carr.x[27u64], p_orig.x[27u64].x, p_orig.x[27u64].y, p_orig.x[27u64].z, 1.0e-6f32)
+}
+
+// ============================================================================
+// 7. Venom v2 `SimPool` 1T/2T/4T/8T Determinism (Multi-Panel & XPBD Graph-Colored)
+// ============================================================================
+
+priv fn run_multi_panel_pool(threads: u64, parallel_flag: bool) -> str {
+    std.sync.SimPool.with_threads<str>(threads, || {
+        let cfg = ClothConfig.default()
+        cfg.wind = [1.5f32, 0.0f32, 6.0f32]
+        for i in 0u32..8u32 {
+            let fab = FabricComponent.default()
+            fab.kind = i % 3u32
+            fab.motif = i % 5u32
+            fab.width = 1.6f32 + (i % 3u32).to_f32() * 0.3f32
+            fab.height = 1.4f32 + (i % 2u32).to_f32() * 0.4f32
+            fab.wind = [(i.to_f32() - 3.5f32) * 0.7f32, 0.0f32, 5.0f32 + i.to_f32() * 0.5f32]
+            fab.terrain = false
+            cfg.panels.push(PanelConfig {
+                id: "banner_${i}"
+                follow: .None
+                position: [i.to_f32() * 3.0f32, 3.0f32, 0.0f32]
+                rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                fabric: move fab
+            })
+        }
+        cfg.colliders.push(ClothColliderConfig.Sphere {
+            id: "post"
+            follow: .None
+            center: [3.0f32, 2.2f32, 0.4f32]
+            radius: 0.35f32
+        })
+        let st = ClothState.from_project(ClothProjectView.default(), move cfg, 101u32) catch {
+            ClothError { .. } => ClothState.default()
+        }
+        st.use_parallel_panels = parallel_flag
+        st.stage.weather.wind = 2.5f32
+        let sim = ClothSimPlugin {}
+        for t in 1u32..=12u32 {
+            let tctx = pe_plugin.SimTickCtx { tick: t, dt: 1.0f32 / 60.0f32, seed: 101u32, origin: st.frame }
+            let _ = try pe_plugin.SimPlugin.pre_physics(sim, mut st, tctx)
+            let _ = try pe_plugin.SimPlugin.post_physics(sim, mut st, tctx)
+        }
+        pe_plugin.PluginState.digest(st)
+    })
+}
+
+priv fn run_xpbd_pool(threads: u64, use_par: bool) -> str {
+    std.sync.SimPool.with_threads<str>(threads, || {
+        let pat = PatternParams {
+            width: 0.9f32, hem: 1.1f32, length: 1.3f32,
+            wrap: 0.03f32, trail: 0.12f32, pleats: 2.0f32, depth: 0.02f32,
+        }
+        let params = ClothParams.default()
+        params.wind = pe_math.Vec3.new(3.0f32, 0.2f32, 5.5f32)
+        let topo = ClothTopology.from_pattern(pat, 8u64, 8u64, params)
+        let sim = XpbdClothSim.new(move topo, params)
+        sim.colliders.push(ClothCollider.Capsule {
+            a: pe_math.Vec3.new(0.0f32, -0.3f32, -0.2f32)
+            b: pe_math.Vec3.new(0.0f32, -1.0f32, -0.2f32)
+            radius: 0.18f32
+        })
+        for _ in 0u32..15u32 {
+            if use_par { sim.step_parallel(1.0f32 / 60.0f32) } else { sim.step(1.0f32 / 60.0f32) }
+        }
+        let h = pe_codec.Blake3Hasher.new()
+        for i in 0u64..sim.positions.len() {
+            let p = sim.positions[i]
+            let v = sim.velocities[i]
+            h.update_f32_le(norm_zero(p.x))
+            h.update_f32_le(norm_zero(p.y))
+            h.update_f32_le(norm_zero(p.z))
+            h.update_f32_le(norm_zero(v.x))
+            h.update_f32_le(norm_zero(v.y))
+            h.update_f32_le(norm_zero(v.z))
+        }
+        h.finish_hex()
+    })
+}
+
+test "sim_pool_1t_2t_4t_8t_bit_exact_multi_panel_parallel_determinism" {
+    let d_serial = run_multi_panel_pool(1u64, false)
+    let d_1t = run_multi_panel_pool(1u64, true)
+    let d_2t = run_multi_panel_pool(2u64, true)
+    let d_4t = run_multi_panel_pool(4u64, true)
+    let d_8t = run_multi_panel_pool(8u64, true)
+    assert d_serial.len() == 64u64
+    assert d_serial == d_1t
+    assert d_1t == d_2t
+    assert d_1t == d_4t
+    assert d_1t == d_8t
+}
+
+test "color_graph_proof_and_sim_pool_par_disjoint_scatter_xpbd_determinism" {
+    let d_ser = run_xpbd_pool(1u64, false)
+    let d_1t = run_xpbd_pool(1u64, true)
+    let d_2t = run_xpbd_pool(2u64, true)
+    let d_4t = run_xpbd_pool(4u64, true)
+    let d_8t = run_xpbd_pool(8u64, true)
+    assert d_ser == d_1t
+    assert d_1t == d_2t
+    assert d_1t == d_4t
+    assert d_1t == d_8t
+
+    // Explicit ColorGraphProof verification on distance + bend batches AND rejection of invalid conflicts
+    let pat = PatternParams {
+        width: 0.8f32, hem: 1.0f32, length: 1.2f32,
+        wrap: 0.02f32, trail: 0.1f32, pleats: 2.0f32, depth: 0.015f32,
+    }
+    let topo = ClothTopology.from_pattern(pat, 8u64, 8u64, ClothParams.default())
+    let sim = XpbdClothSim.new(move topo, ClothParams.default())
+    assert sim.build_distance_color_proof().is_ok()
+    assert sim.build_bend_color_proof().is_ok()
+
+    // Duplicate index within one color batch MUST be rejected by ColorGraphProof.verify!
+    let bad_dup = Vec.new<Vec<u32>>()
+    let b0 = Vec.new<u32>()
+    b0.push(1u32); b0.push(2u32); b0.push(2u32); b0.push(3u32)
+    bad_dup.push(move b0)
+    assert std.sync.ColorGraphProof.verify(move bad_dup, 8u64).is_err()
+
+    // Out-of-bounds index MUST be rejected by ColorGraphProof.verify!
+    let bad_oob = Vec.new<Vec<u32>>()
+    let b1 = Vec.new<u32>()
+    b1.push(0u32); b1.push(99u32)
+    bad_oob.push(move b1)
+    assert std.sync.ColorGraphProof.verify(move bad_oob, 8u64).is_err()
+
+    // Valence-80 hub mesh coloring disjointness test (star graph with 80 spokes!)
+    let spokes = Vec.with_capacity<DistanceConstraint>(80u64)
+    for k in 1u32..=80u32 {
+        spokes.push(DistanceConstraint {
+            a: 0u32, b: k, rest_length: 1.0f32,
+            compliance: 1.0e-5f32, is_shear: false, torn: false,
+        })
+    }
+    let (ordered_spokes, batches) = color_distance_batches(spokes.view_of(), 81u64)
+    assert batches.len() == 80u64
+    let proof_batches = Vec.with_capacity<Vec<u32>>(batches.len())
+    for bi in 0u64..batches.len() {
+        let bt = batches[bi]
+        let idxs = Vec.with_capacity<u32>(bt.count * 2u64)
+        for j in 0u64..bt.count {
+            idxs.push(ordered_spokes[bt.start + j].a)
+            idxs.push(ordered_spokes[bt.start + j].b)
+        }
+        proof_batches.push(move idxs)
+    }
+    assert std.sync.ColorGraphProof.verify(move proof_batches, 81u64).is_ok()
+}
+
+// ============================================================================
+// 8. XPBD Tearing, HairStrandGroomSim FTL & ClothWrap Phong Packing
+// ============================================================================
+
+test "xpbd_tearing_hair_strand_ftl_and_cloth_wrap_packing" {
+    // 1. Strain-based XPBD tearing when max_stretch_ratio is exceeded
+    let pat = PatternParams {
+        width: 0.6f32, hem: 0.6f32, length: 0.8f32,
+        wrap: 0.0f32, trail: 0.0f32, pleats: 0.0f32, depth: 0.0f32,
+    }
+    let params = ClothParams.default()
+    params.gravity = pe_math.Vec3.new(0.0f32, -98.1f32, 0.0f32)
+    params.stretch_compliance = 0.02f32
+    params.max_stretch_ratio = .Some(1.03f32)
+    let topo = ClothTopology.from_pattern(pat, 4u64, 4u64, params)
+    let sim = XpbdClothSim.new(move topo, params)
+    for _ in 0u32..25u32 { sim.step(1.0f32 / 60.0f32) }
+    assert sim.torn_edge_count() > 0u64
+    assert !sim.tears.is_empty()
+
+    // 2. HairStrandGroomSim FTL segment length invariance under lateral head motion + wind
+    let guides = Vec.new<GuideStrandInput>()
+    for s in 0u32..3u32 {
+        let pts = Vec.new<pe_math.Vec3>()
+        for k in 0u32..6u32 {
+            pts.push(pe_math.Vec3.new((s.to_f32() - 1.0f32) * 0.05f32, 1.7f32 - k.to_f32() * 0.08f32, -0.05f32))
+        }
+        guides.push(GuideStrandInput { rest_local_points: move pts, stiffness: 0.35f32 })
+    }
+    let hp = HairSimParams.default()
+    hp.wind = pe_math.Vec3.new(4.0f32, 0.0f32, 2.0f32)
+    let hcols = Vec.new<ClothCollider>()
+    hcols.push(ClothCollider.Sphere {
+        center: pe_math.Vec3.new(0.0f32, 1.55f32, 0.0f32)
+        radius: 0.11f32
+    })
+    let hair_free = HairStrandGroomSim.new(guides.view_of(), Vec.new<ClothCollider>(), pe_math.Mat4.identity(), hp)
+    for f in 1u32..=10u32 {
+        let head = pe_math.Mat4.from_translation(pe_math.Vec3.new(f.to_f32() * 0.02f32, 0.0f32, 0.0f32))
+        hair_free.step(head, 1.0f32 / 60.0f32)
+    }
+    assert hair_free.max_segment_error() < 1.0e-3f32
+
+    let hair = HairStrandGroomSim.new(guides.view_of(), move hcols, pe_math.Mat4.identity(), hp)
+    assert hair.strand_count() == 3u64
+    for f in 1u32..=20u32 {
+        let head = pe_math.Mat4.from_translation(pe_math.Vec3.new(f.to_f32() * 0.02f32, 0.0f32, 0.0f32))
+        hair.step(head, 1.0f32 / 60.0f32)
+    }
+    assert hair.max_segment_error() < 0.05f32
+    let disp = hair.sample_guide_displacement(0u64, 1.0f32)
+    assert std.f32.is_finite(disp.x) && std.f32.is_finite(disp.y) && std.f32.is_finite(disp.z)
+
+    // 3. ClothWrapSeat f16 packing roundtrip & cloth_wrap_fans adjacency
+    let seat = ClothWrapSeat {
+        triangle: 7u32
+        foot: [cloth_wrap_pack_f16(0.25f32), cloth_wrap_pack_f16(0.5f32)]
+        lift_normal: [
+            cloth_wrap_pack_f16(0.01f32), cloth_wrap_pack_f16(-0.02f32), cloth_wrap_pack_f16(0.03f32),
+            cloth_wrap_pack_f16(0.0f32), cloth_wrap_pack_f16(1.0f32), cloth_wrap_pack_f16(0.0f32),
+        ]
+    }
+    let words = seat.pack_words()
+    assert words[0u64] == 7u32
+    let hbits = cloth_wrap_pack_f16(0.25f32)
+    assert approx(cloth_wrap_unpack_f16(hbits), 0.25f32, 1.0e-4f32)
+    let tris: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [1u32, 3u32, 2u32]]
+    let fans = cloth_wrap_fans(4u64, tris)
+    // CSR fan layout: 5 offsets (4 + 1) + 6 half-edges * 2 = 17 words
+    assert fans.len() == 17u64
+    let v0_start = fans[0u64].to_u64()
+    assert fans[v0_start] == 1u32 && fans[v0_start + 1u64] == 2u32 // vertex 0 opposite edge (1, 2)
+}
+
+// ============================================================================
+// 9. `ClothAuthorPlugin`: All 9 Commands, Grants, All 16 `@component` Schemas & All 7 Presets
+// ============================================================================
+
+test "author_plugin_commands_grants_schemas_and_all_7_presets" {
+    let ap = ClothAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut creg)?
+    assert creg.len() == 9u64
+    assert creg.contains("cloth.describe") && creg.contains("cloth.configure") && creg.contains("cloth.load")
+
+    let sreg = pe_plugin.SchemaRegistry.new()
+    pe_plugin.AuthorPlugin.register_schemas(ap, mut sreg)?
+    assert sreg.len() == 16u64
+    assert sreg.contains(COMP_FABRIC) && sreg.contains(COMP_SURFACE) && sreg.contains(COMP_GARMENT) && sreg.contains(COMP_EMBLEM)
+
+    // Grant enforcement: `cloth.configure` requires Stage; `cloth.inspect` requires Read
+    let no_grants = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev-1")
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "cloth.configure", "{\"value\":{}}")).is_err()
+    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "cloth.inspect", "{}")).is_err()
+
+    let gs = pe_plugin.GrantSet.empty().with(.Stage).with(.Read)
+    let with_grants = pe_plugin.AuthorCtx.new(gs, "rev-2")
+    let cfg_res = pe_plugin.AuthorPlugin.execute_command(
+        ap, mut with_grants, "cloth.configure",
+        "{\"value\":{\"wind\":[0,0,5],\"substeps\":3}}",
+    )?
+    let cfg_j = std.json.Value.parse(cfg_res)?
+    assert j_as_bool(jget(cfg_j, "configured") ?? jnull()) == .Some(true)
+
+    let insp_res = pe_plugin.AuthorPlugin.execute_command(ap, mut with_grants, "cloth.inspect", "{}")?
+    let insp_j = std.json.Value.parse(insp_res)?
+    assert j_as_bool(jget(insp_j, "active") ?? jnull()) == .Some(true)
+
+    let clr_res = pe_plugin.AuthorPlugin.execute_command(ap, mut with_grants, "cloth.clear", "{}")?
+    let clr_j = std.json.Value.parse(clr_res)?
+    assert j_as_bool(jget(clr_j, "cleared") ?? jnull()) == .Some(true)
+
+    // Describe tool works without grants
+    let desc_res = pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "cloth.describe", "{}")?
+    let desc_j = std.json.Value.parse(desc_res)?
+    assert jhas(desc_j, "presets") && jhas(desc_j, "materials")
+
+    // All 7 presets (`sheet`, `banner`, `curtain`, `cape`, `sail`, `net`, `mesh`) cook cleanly!
+    let grid_presets: [str; 5] = ["sheet", "banner", "curtain", "cape", "sail"]
+    for i in 0u64..5u64 {
+        let p = grid_presets[i]
+        let res = pe_plugin.AuthorPlugin.execute_command(
+            ap, mut no_grants, "cloth.create",
+            "{\"preset\":\"${p}\",\"shape\":{\"columns\":2,\"rows\":2}}",
+        )?
+        let rj = std.json.Value.parse(res)?
+        assert j_as_u64(jget(rj, "topology") ?? jnull()).is_some()
+    }
+    // Fixed-topology `net` preset
+    let net_res = pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "cloth.create", "{\"preset\":\"net\"}")?
+    let net_j = std.json.Value.parse(net_res)?
+    assert j_as_u64(jget(net_j, "topology") ?? jnull()).is_some()
+    // Custom `mesh` preset + `edit` + `validate` + `compile`
+    let mesh_res = pe_plugin.AuthorPlugin.execute_command(
+        ap, mut no_grants, "cloth.create",
+        "{\"preset\":\"mesh\",\"mesh\":{\"positions\":[[0,1,0],[1,1,0],[0,0,0],[1,0,0]],\"triangles\":[[0,2,1],[1,2,3]],\"uv\":[[0,0],[1,0],[0,1],[1,1]],\"groups\":{\"rail\":[0,1]}}}",
+    )?
+    let mesh_j = std.json.Value.parse(mesh_res)?
+    let src_val = jget(jget(mesh_j, "source") ?? jnull(), "preset")
+    assert src_val.is_some()
+    let src_str = jencode_canonical(jget(mesh_j, "source") ?? jnull())
+    let _ = pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "cloth.validate", "{\"source\":${src_str}}")?
+    let _ = pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "cloth.compile", "{\"source\":${src_str}}")?
+    let _ = pe_plugin.AuthorPlugin.execute_command(
+        ap, mut no_grants, "cloth.edit",
+        "{\"source\":${src_str},\"patch\":{\"material\":{\"damping\":1.9}}}",
+    )?
+}
+
+// ============================================================================
+// 10. `ClothRenderPlugin` Over `pe-gpu-abi` (`VertexDeform` + `Opaque` + XPBD Compute)
+// ============================================================================
+
+test "render_plugin_pe_gpu_abi_encode_and_wasm_session_smoke" {
+    // 1. Live session smoke & command-stream validation
+    let handle = cloth_session_open(1280u32, 720u32)
+    assert handle != 0u64
+    let hdr1: [u32; 12] = [0u32; 12]
+    assert cloth_session_frame(handle, 1.0f32 / 60.0f32, mut hdr1) == 1u32
+    assert hdr1[0u64] == pe_gpu_abi.ABI_VERSION
+    assert hdr1[5u64] >= 2u32 // woven panel draw + garment draw
+    assert hdr1[6u64] >= 1u32 // wardrobe compute dispatch
+    let n_cmds = hdr1[1u64].to_u64()
+    let cmds = Vec.filled<u32>(n_cmds, 0u32)
+    assert cloth_session_read_cmds(handle, mut cmds.items.slice_mut(0u64, n_cmds)) == hdr1[1u64]
+    assert pe_gpu_abi.validate_command_words(cmds.view_of()) is .Some(cnt) && cnt == hdr1[3u64]
+
+    // Verify 10-tick digest helper matches exact Rust `f51dca77f` oracle!
+    let sim_hex: [u8; 64] = [0u8; 64]
+    assert run_cloth_sim_digest(10u32, mut sim_hex) == 64u32
+    assert std.text.from_utf8_slice(sim_hex)? == "ba8d0260d0c33c04776335bfbc2331ba08a86534338c9f65d8e764bee410c1e6"
+
+    let xpbd_hex: [u8; 64] = [0u8; 64]
+    assert run_cloth_xpbd_digest(10u32, mut xpbd_hex) == 64u32
+    assert cloth_session_close(handle)
+
+    // 2. Standalone `ClothRenderInst.encode_xpbd_compute` + `report_json()` verification
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    dev.begin_frame()
+    let rp = ClothRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let st = build_cooked_sheet_state(2u64, 2u64, [0.0f32, 0.0f32, 4.0f32], 99u32)?
+    step_ticks(mut st, 1u32, 2u32, 1.0f32 / 60.0f32)?
+    let fv = pe_plugin.FrameView.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, fv)?
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let pctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 1280u32, height: 720u32, origin: pe_math.Vec3.zero() }
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .VertexDeform, mut enc, pctx)?
+    pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pctx)?
+    inst.encode_xpbd_compute(mut enc, 64u32, 128u32)
+    let sub = dev.queue_submit(enc)?
+    let _ = dev.complete_fence(sub)
+    let fh = dev.finish_frame()
+    assert fh.draw_calls >= 1u32
+    assert fh.compute_dispatches >= 2u32
+    assert inst.total_buffer_bytes() > 0u64
+    let rj = inst.report_json()
+    assert j_as_u64(jget(rj, "sheets") ?? jnull()) == .Some(1u64)
+}
+
+// ============================================================================
+// 11. `pkg/verify` Property-Based Tests (PBT)
+// ============================================================================
+
+test "verify_pbt_snapshot_restore_and_negative_zero_invariance" {
+    verify.property(seed: 20261226u64, trials: 32u64) { mut t =>
+        let wx = t.int_span(-12i64, 12i64).to_f32()
+        let wz = t.int_span(-12i64, 12i64).to_f32()
+        let sub = t.uint_span(1u64, 3u64).to_u32()
+        let seed = t.uint_span(1u64, 9999u64).to_u32()
+
+        let cfg = ClothConfig.default()
+        cfg.substeps = sub
+        cfg.wind = [if wx == 0.0f32 { -0.0f32 } else { wx }, -0.0f32, wz]
+        let fab = FabricComponent.default()
+        fab.terrain = false
+        fab.wind = [-0.0f32, 0.0f32, wz * 0.5f32]
+        cfg.panels.push(PanelConfig {
+            id: "p0"
+            follow: .None
+            position: [0.0f32, 3.0f32, 0.0f32]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            fabric: move fab
+        })
+        let .Ok(st) = try ClothState.from_project(ClothProjectView.default(), move cfg, seed) else { return false }
+        let sim = ClothSimPlugin {}
+        for tk in 1u32..=3u32 {
+            let tctx = pe_plugin.SimTickCtx { tick: tk, dt: 1.0f32 / 60.0f32, seed, origin: st.frame }
+            if (try pe_plugin.SimPlugin.pre_physics(sim, mut st, tctx)).is_err() { return false }
+            if (try pe_plugin.SimPlugin.post_physics(sim, mut st, tctx)).is_err() { return false }
+        }
+        let s1 = pe_plugin.PluginState.snapshot(st)
+        let d1 = pe_plugin.PluginState.digest(st)
+        let rt = ClothState.default()
+        if (try pe_plugin.PluginState.restore(mut rt, s1.view_of())).is_err() { return false }
+        let s2 = pe_plugin.PluginState.snapshot(rt)
+        let d2 = pe_plugin.PluginState.digest(rt)
+        s1 == s2 && d1 == d2
+    }
+}
+
+test "verify_pbt_floating_origin_shift_frame_invariance" {
+    let base = make_demo_cloth_state(73u32)
+    step_ticks(mut base, 1u32, 5u32, 1.0f32 / 60.0f32)?
+    let base_snap = pe_plugin.PluginState.snapshot(base)
+
+    verify.property(seed: 88213u64, trials: 24u64) { mut t =>
+        let dx = t.int_span(-2048i64, 2048i64).to_f32()
+        let dy = t.int_span(-256i64, 256i64).to_f32()
+        let dz = t.int_span(-2048i64, 2048i64).to_f32()
+        let delta = pe_math.Vec3.new(dx, dy, dz)
+
+        let a = ClothState.default()
+        let b = ClothState.default()
+        if (try pe_plugin.PluginState.restore(mut a, base_snap.view_of())).is_err() { return false }
+        if (try pe_plugin.PluginState.restore(mut b, base_snap.view_of())).is_err() { return false }
+        a.stage.weather.wind = 2.0f32
+        b.stage.weather.wind = 2.0f32
+
+        let sim = ClothSimPlugin {}
+        if (try pe_plugin.SimPlugin.shift_frame(sim, mut b, delta)).is_err() { return false }
+        for tk in 6u32..=9u32 {
+            let ta = pe_plugin.SimTickCtx { tick: tk, dt: 1.0f32 / 60.0f32, seed: 73u32, origin: a.frame }
+            let tb = pe_plugin.SimTickCtx { tick: tk, dt: 1.0f32 / 60.0f32, seed: 73u32, origin: b.frame }
+            if (try pe_plugin.SimPlugin.pre_physics(sim, mut a, ta)).is_err() { return false }
+            if (try pe_plugin.SimPlugin.post_physics(sim, mut a, ta)).is_err() { return false }
+            if (try pe_plugin.SimPlugin.pre_physics(sim, mut b, tb)).is_err() { return false }
+            if (try pe_plugin.SimPlugin.post_physics(sim, mut b, tb)).is_err() { return false }
+        }
+        let .Some(pa) = a.panels.get_view("sail_0") else { return false }
+        let .Some(pb) = b.panels.get_view("sail_0") else { return false }
+        let exp27 = pa.x[27u64].add(delta)
+        let exp55 = pa.x[55u64].add(delta)
+        approx_vec3(pb.x[27u64], exp27.x, exp27.y, exp27.z, 2.0e-3f32)
+            && approx_vec3(pb.x[55u64], exp55.x, exp55.y, exp55.z, 2.0e-3f32)
+    }
+}
+
+test "verify_pbt_collider_push_out_separates_every_interior_point" {
+    verify.property(seed: 44197u64, trials: 128u64) { mut t =>
+        let cx = t.int_span(-20i64, 20i64).to_f32() * 0.25f32
+        let cy = t.int_span(-20i64, 20i64).to_f32() * 0.25f32
+        let cz = t.int_span(-20i64, 20i64).to_f32() * 0.25f32
+        let r = t.uint_span(5u64, 150u64).to_f32() * 0.01f32
+        let margin = t.uint_span(0u64, 20u64).to_f32() * 0.005f32
+        let px = cx + t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let py = cy + t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let pz = cz + t.int_span(-100i64, 100i64).to_f32() * 0.01f32
+        let p = pe_math.Vec3.new(px, py, pz)
+
+        let col = if t.uint_span(0u64, 1u64) == 0u64 {
+            ClothCollider.Sphere { center: pe_math.Vec3.new(cx, cy, cz), radius: r }
+        } else {
+            ClothCollider.Capsule {
+                a: pe_math.Vec3.new(cx, cy - 0.3f32, cz)
+                b: pe_math.Vec3.new(cx, cy + 0.3f32, cz)
+                radius: r
+            }
+        }
+        match col.push_out(p, margin) {
+            .Some(hit) => {
+                let (spine, cr) = col.closest_spine_point(hit.pos)
+                let dist = vec_len(hit.pos.sub(spine))
+                dist >= cr + margin - 1.0e-4f32 && hit.depth >= 0.0f32
+            }
+            .None => {
+                let (spine, cr) = col.closest_spine_point(p)
+                vec_len(p.sub(spine)) >= cr + margin - 1.0e-4f32
+            }
+        }
+    }
+}
+
+test "verify_pbt_graph_coloring_always_produces_valid_color_graph_proof" {
+    verify.property(seed: 55109u64, trials: 32u64) { mut t =>
+        let cols = t.uint_span(2u64, 9u64)
+        let rows = t.uint_span(2u64, 9u64)
+        let pat = PatternParams {
+            width: 0.7f32, hem: 0.9f32, length: 1.0f32,
+            wrap: 0.01f32, trail: 0.05f32, pleats: 1.0f32, depth: 0.01f32,
+        }
+        let topo = ClothTopology.from_pattern(pat, cols, rows, ClothParams.default())
+        let sim = XpbdClothSim.new(move topo, ClothParams.default())
+        sim.build_distance_color_proof().is_ok() && sim.build_bend_color_proof().is_ok()
+    }
+}
+
+// ============================================================================
+// 13. `origin/main` (`69514b322`, `01b906f6a`) Hair Ties BVH & `liveGroom: false` Tests
+// ============================================================================
+
+priv fn plain_brute_hair_tie(guides: [GuideStrandInput], p: pe_math.Vec3) -> HairRenderBinding {
+    let best_d2 = Vec.with_capacity<f32>(guides.len())
+    let best_g = Vec.with_capacity<u32>(guides.len())
+    let best_t = Vec.with_capacity<f32>(guides.len())
+    for gi in 0u64..guides.len() {
+        let pts = guides[gi].rest_local_points
+        let least: f32 = 1.0e38f32
+        let bt: f32 = 0.0f32
+        let segs = (pts.len() - 1u64).to_f32()
+        for pi in 0u64..(pts.len() - 1u64) {
+            let a = pts[pi]
+            let way = pts[pi + 1u64].sub(a)
+            let l2 = way.length_squared()
+            let along = if l2 > 1.0e-12f32 {
+                pe_math.f32_clamp(((p.x - a.x) * way.x + (p.y - a.y) * way.y + (p.z - a.z) * way.z) / l2, 0.0f32, 1.0f32)
+            } else { 0.0f32 }
+            let rx = p.x - (a.x + way.x * along)
+            let ry = p.y - (a.y + way.y * along)
+            let rz = p.z - (a.z + way.z * along)
+            let d2 = rx * rx + ry * ry + rz * rz
+            if d2 < least {
+                least = d2
+                bt = (pi.to_f32() + along) / segs
+            }
+        }
+        best_d2.push(least)
+        best_g.push(gi.to_u32())
+        best_t.push(bt)
+    }
+    // Sort top 4 by (d2, guide)
+    let n = best_d2.len()
+    let k_top = if n < 4u64 { n } else { 4u64 }
+    for i in 0u64..k_top {
+        let pick = i
+        for j in (i + 1u64)..n {
+            if best_d2[j] < best_d2[pick] || (best_d2[j] == best_d2[pick] && best_g[j] < best_g[pick]) {
+                pick = j
+            }
+        }
+        best_d2.swap(i, pick)
+        best_g.swap(i, pick)
+        best_t.swap(i, pick)
+    }
+    let tie = HairRenderBinding.default()
+    tie.rest_local_offset = p
+    let sum: f32 = 0.0f32
+    for slot in 0u64..k_top {
+        let w = 1.0f32 / (std.f32.sqrt(best_d2[slot]) + 1.0e-3f32)
+        tie.guides[slot] = best_g[slot]
+        tie.t[slot] = best_t[slot]
+        tie.weights[slot] = w
+        sum += w
+    }
+    if sum > 0.0f32 {
+        for slot in 0u64..4u64 { tie.weights[slot] = tie.weights[slot] / sum }
+    }
+    tie
+}
+
+priv fn build_test_strand_head(strand_count: u32) -> (Vec<HairMeshVertex>, Vec<u32>) {
+    let verts = Vec.with_capacity<HairMeshVertex>(strand_count.to_u64() * 10u64)
+    let faces = Vec.with_capacity<u32>(strand_count.to_u64() * 24u64)
+    for s in 0u32..strand_count {
+        let base = verts.len().to_u32()
+        let ang = s.to_f32() * XPBD_TAU / strand_count.to_f32()
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let ring_r = 0.08f32 + (s % 5u32).to_f32() * 0.01f32
+        for j in 0u32..=4u32 {
+            let v_uv = j.to_f32() * 0.25f32
+            for u in 0u32..2u32 {
+                let off = u.to_f32() * 0.004f32
+                let px = ring_r * ca - off * sa
+                let py = 0.15f32 - v_uv * 0.22f32
+                let pz = ring_r * sa + off * ca
+                verts.push(HairMeshVertex {
+                    pos: [px, py, pz]
+                    uv: [u.to_f32(), v_uv]
+                    joints: [3u16, 8u16, 0u16, 0u16]
+                    weights: if ((base + j * 2u32 + u) % 3u32) == 0u32 { [255u8, 0u8, 0u8, 0u8] } else { [55u8, 200u8, 0u8, 0u8] }
+                })
+                if u == 0u32 && j < 4u32 {
+                    let a = base + j * 2u32
+                    faces.push(a); faces.push(a + 2u32); faces.push(a + 1u32)
+                    faces.push(a + 1u32); faces.push(a + 2u32); faces.push(a + 3u32)
+                }
+            }
+        }
+    }
+    (move verts, move faces)
+}
+
+test "origin_main_69514b322_vertices_find_same_guides_as_brute_force_and_tie_break" {
+    let seed: u32 = 7u32
+    let rand_f = || -> f32 {
+        seed = seed.wrapping_mul(1_664_525u32).wrapping_add(1_013_904_223u32)
+        (seed >> 8u32).to_f32() / 16_777_216.0f32
+    }
+    let cases: [(u64, pe_math.Vec3, u64); 5] = [
+        (1u64, pe_math.Vec3.zero(), 1u64),
+        (3u64, pe_math.Vec3.zero(), 1u64),
+        (4u64, pe_math.Vec3.zero(), 1u64),
+        (64u64, pe_math.Vec3.zero(), 3u64),
+        (64u64, pe_math.Vec3.new(40.0f32, -7.0f32, 900.0f32), 3u64),
+    ]
+    for ci in 0u64..5u64 {
+        let (count, at, every) = cases[ci]
+        let guides = Vec.with_capacity<GuideStrandInput>(count)
+        for i in 0u64..count {
+            let root = at.add(pe_math.Vec3.new(rand_f() - 0.5f32, rand_f() * 0.2f32, rand_f() - 0.5f32).scale(0.3f32))
+            let lean = pe_math.Vec3.new(rand_f() - 0.5f32, -1.5f32, rand_f() - 0.5f32).scale(0.05f32)
+            let pieces = 4u64 + (i % 5u64)
+            let pts = Vec.with_capacity<pe_math.Vec3>(pieces + 1u64)
+            for k in 0u64..=pieces {
+                pts.push(root.add(lean.scale(k.to_f32())).add(pe_math.Vec3.new(0.0f32, 0.0f32, rand_f() * 0.004f32)))
+            }
+            guides.push(GuideStrandInput { rest_local_points: move pts, stiffness: 0.16f32 })
+        }
+        if count > 9u64 {
+            // Duplicate guide & degenerate zero-length segment
+            let dup_pts = Vec.with_capacity<pe_math.Vec3>(guides[4u64].rest_local_points.len())
+            for k in 0u64..guides[4u64].rest_local_points.len() { dup_pts.push(guides[4u64].rest_local_points[k]) }
+            guides[9u64].rest_local_points = move dup_pts
+            let end_p = guides[5u64].rest_local_points[2u64]
+            guides[5u64].rest_local_points.push(end_p)
+        }
+        let vertices = Vec.with_capacity<pe_math.Vec3>(600u64)
+        for v in 0u64..600u64 {
+            let g_pts = guides[(v / 14u64 * 5u64) % count].rest_local_points
+            let beside = pe_math.Vec3.new(rand_f(), rand_f(), rand_f()).scale(if (v % 97u64) == 0u64 { 2.0f32 } else { 0.02f32 })
+            let base = g_pts[(v / 2u64) % g_pts.len()]
+            vertices.push(if (v % 11u64) == 0u64 { base } else { base.add(beside) })
+        }
+        let search = HairSearch.new(guides.view_of())
+        let found = Vec.new<HairRenderBinding>()
+        search.bind(vertices.view_of(), mut found)
+        assert found.len() == vertices.len()
+        let vi: u64 = 0u64
+        while vi < vertices.len() {
+            assert found[vi] == plain_brute_hair_tie(guides.view_of(), vertices[vi])
+            vi += every
+        }
+    }
+
+    // Exact tie-breaking when 700 guides occupy the exact same place -> guides [0, 1, 2, 3] always win!
+    let same_guides = Vec.with_capacity<GuideStrandInput>(700u64)
+    for _ in 0u64..700u64 {
+        let pts = Vec.with_capacity<pe_math.Vec3>(3u64)
+        pts.push(pe_math.Vec3.zero())
+        pts.push(pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+        pts.push(pe_math.Vec3.new(0.0f32, -2.0f32, 0.0f32))
+        same_guides.push(GuideStrandInput { rest_local_points: move pts, stiffness: 0.16f32 })
+    }
+    let test_vs = Vec.with_capacity<pe_math.Vec3>(32u64)
+    for i in 0u64..32u64 { test_vs.push(pe_math.Vec3.new((i % 8u64).to_f32() * 0.125f32, -0.5f32, (i / 8u64).to_f32() * 0.125f32)) }
+    let same_search = HairSearch.new(same_guides.view_of())
+    let same_out = Vec.new<HairRenderBinding>()
+    same_search.bind(test_vs.view_of(), mut same_out)
+    for i in 0u64..same_out.len() {
+        assert same_out[i].guides[0u64] == 0u32 && same_out[i].guides[1u64] == 1u32
+            && same_out[i].guides[2u64] == 2u32 && same_out[i].guides[3u64] == 3u32
+    }
+}
+
+test "origin_main_69514b322_incremental_vs_at_once_parallel_and_shared_placements" {
+    let (hair, faces) = build_test_strand_head(260u32)
+    let vertices = Vec.with_capacity<HairMeshVertex>(5u64 + hair.len())
+    for _ in 0u64..5u64 { vertices.push(HairMeshVertex.simple(pe_math.Vec3.splat(9.0f32), [0.0f32, 0.0f32])) }
+    for i in 0u64..hair.len() { vertices.push(hair[i]) }
+    for i in 0u64..faces.len() { faces[i] = faces[i] + 5u32 }
+
+    // 1. At-once parallel finish vs incremental per-frame advance produce bit-exact identical ties!
+    let .Some(at_once) = std.sync.SimPool.with_threads<Option<HairTies>>(4u64, || {
+        match HairTying.copy_slice(vertices.view_of(), faces.view_of(), .None) {
+            .Some(ty) => ty.finish()
+            .None => .None
+        }
+    }) else { assert false; return }
+    assert at_once.base_vertex == 5u32
+    assert at_once.bone == .Some(8u64)
+    assert at_once.slots.len() == hair.len() && at_once.bindings.len() == hair.len() && at_once.vertex_span == hair.len().to_u32()
+
+    // Incremental online tying uses HAIR_TIED_PER_FRAME (1024, c725c1a06)
+    assert HAIR_TIED_PER_FRAME == 1024u64
+    let .Some(ty_parts) = HairTying.copy_slice(vertices.view_of(), faces.view_of(), .None) else { assert false; return }
+    let steps: u64 = 0u64
+    while !ty_parts.advance(HAIR_TIED_PER_FRAME) {
+        assert ty_parts.bindings.len() <= (steps + 1u64) * HAIR_TIED_PER_FRAME
+        steps += 1u64
+    }
+    assert steps > hair.len() / HAIR_TIED_PER_FRAME
+    let .Some(parts) = ty_parts.finish() else { assert false; return }
+    assert parts.bindings.len() == at_once.bindings.len() && parts.travel == at_once.travel
+    for i in 0u64..parts.bindings.len() {
+        assert parts.bindings[i] == at_once.bindings[i] && parts.slots[i] == at_once.slots[i]
+    }
+
+    // 2. Degenerate meshes that are not hair are left alone cleanly
+    let empty_f: [u32; 0] = []
+    let bad_f1: [u32; 3] = [0u32, 0u32, 0u32]
+    let bad_f2: [u32; 7] = [0u32, 1u32, 2u32, 0u32, 1u32, 2u32, 3u32]
+    let bad_f3: [u32; 6] = [0u32, 1u32, 2u32, 1u32, 2u32, vertices.len().to_u32()]
+    assert HairTying.copy_slice(vertices.view_of(), empty_f, .None) is .None
+    assert HairTying.copy_slice(vertices.view_of(), bad_f1, .None) is .None
+    assert HairTying.copy_slice(vertices.view_of(), bad_f2, .None) is .None
+    assert HairTying.copy_slice(vertices.view_of(), bad_f3, .None) is .None
+
+    // 3. Online incremental vs offline single-step + shared ties across 2 heads of model 3 (`a_game_goes_on_while_hair_arrives`)
+    let modes: [bool; 2] = [false, true]
+    for mi in 0u64..2u64 {
+        let offline = modes[mi]
+        let coord = GroomTieCoordinator.new()
+        let k0 = GroomPieceKey { root_index: 0u64, part_index: 0u64, piece_index: 1u64, high_lod: true }
+        let k1 = GroomPieceKey { root_index: 1u64, part_index: 0u64, piece_index: 1u64, high_lod: true }
+        let k2 = GroomPieceKey { root_index: 2u64, part_index: 0u64, piece_index: 1u64, high_lod: true }
+        let bank_b = hair.len().to_u32() * HAIR_STREAM_VERTEX_BYTES
+        coord.pending.push(PendingDetailHair { key: k0, model_slot: 3u64, skin: .None, params: HairSimParams.default(), reserved_vertex_span: hair.len().to_u32(), bank_offset_bytes: 0u32, bank_bytes: bank_b })
+        coord.pending.push(PendingDetailHair { key: k1, model_slot: 3u64, skin: .None, params: HairSimParams.default(), reserved_vertex_span: hair.len().to_u32(), bank_offset_bytes: bank_b, bank_bytes: bank_b })
+        coord.pending.push(PendingDetailHair { key: k2, model_slot: 4u64, skin: .None, params: HairSimParams.default(), reserved_vertex_span: hair.len().to_u32(), bank_offset_bytes: bank_b * 2u32, bank_bytes: bank_b })
+
+        let plain_faces = Vec.with_capacity<u32>(faces.len())
+        for i in 0u64..faces.len() { plain_faces.push(faces[i] - 5u32) }
+        let ranges: [[u32; 2]; 2] = [[0u32, 0u32], [0u32, plain_faces.len().to_u32()]]
+        coord.bind_hair(3u64, ranges, hair.view_of(), plain_faces.view_of(), 1000u32)
+        assert coord.is_tying(3u64) && !coord.is_tying(4u64) && coord.grooms.is_empty() && !coord.has_piece(k0)
+        let frames: u64 = 0u64
+        while coord.is_tying(3u64) {
+            assert !coord.has_piece(k0)
+            coord.fit_fine(offline)
+            frames += 1u64
+            assert frames < 10_000u64
+        }
+        assert !offline || frames == 1u64
+        assert coord.has_piece(k0) && coord.has_piece(k1) && !coord.has_piece(k2)
+        assert coord.grooms.len() == 2u64
+        // Both placements of model 3 share the exact same `ties_id`, and GPU binding rows are counted ONCE!
+        assert coord.grooms[0u64].ties_id == coord.grooms[1u64].ties_id
+        assert coord.grooms[0u64].base_vertex == 1000u32 && coord.grooms[1u64].base_vertex == 1000u32
+        let rows_bytes = hair.len() * 64u64
+        assert coord.shared_ties[0u64].gpu_rows_bytes == rows_bytes
+        assert coord.grooms[0u64].gpu_bytes - rows_bytes == coord.grooms[1u64].gpu_bytes
+        assert coord.pending.len() == 1u64
+    }
+}
+
+test "origin_main_01b906f6a_hair_moves_unless_its_settings_say_no" {
+    let cases: [(str, bool); 7] = [
+        ("{}", true),
+        ("{\"liveGroom\":true}", true),
+        ("{\"liveGroom\":{\"drag\":0.5}}", true),
+        ("{\"liveCloth\":false}", true),
+        ("{\"liveGroom\":false}", false),
+        ("{\"groomSim\":false}", false),
+        ("{\"liveGroom\":false,\"liveCloth\":true}", false),
+    ]
+    for i in 0u64..7u64 {
+        let (raw, expected) = cases[i]
+        let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
+        assert is_hair_piece_sim_eligible(v, true, false, false) == expected
+    }
+}

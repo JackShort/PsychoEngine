@@ -1,0 +1,209 @@
+/// Shared Native ARM64 & Freestanding `0`-Import `wasm32-unknown-unknown` Verification Runner
+/// for ALL 4 Pure-Venom Example Games (`periastron`, `after-hours`, `witchlight`, `low-signal`).
+///
+/// Exports compact C/Wasm ABI entrypoints so Node `v24.24.0` and Native ARM64 execute the EXACT
+/// same 300-tick runs, save/restore/seek/fork invariants, `StepBudget` rollback, `ScriptAbiTag`
+/// hot-reload, and `--fuel` metering with 100% bit-exact BLAKE3 parity.
+namespace pe_examples
+
+/// Result summary for a deterministic 300-tick run + invariant battery on one example game.
+pub struct ExampleRunReport {
+    pub id: str
+    pub ticks: u32
+    pub digest_blake3: str
+    pub digest_u64_hex: str
+    pub snap_seek_fork_ok: bool
+    pub budget_rollback_ok: bool
+    pub hot_reload_ok: bool
+    pub fuel_consumed: u64
+}
+
+priv fn run_invariant_battery<M: world.GameplayModule>(
+    mut run: world.Run<M>,
+    ticks: u32,
+    move compat_v2: M,
+    move incompat_v2: M,
+) -> Result<(u32, str, str, bool, bool, bool), str> {
+    let half = ticks / 2u32
+    let _ = run.step_n(half)?
+    let d_half = run.digest()
+    let snap_half = run.save_snapshot()
+
+    let _ = run.step_n(ticks - half)?
+    let final_tick = run.state.tick
+    let d_final = run.digest()
+    let d_final_u64 = hex_u64(run.state.digest_u64())
+
+    // 1. Seek back to `half` -> bit-exact digest; restore & seek forward to `final_tick` -> bit-exact!
+    let d_seek_half = run.seek(half)?
+    let d_seek_end = run.seek(final_tick)?
+    let forked = run.fork(half)?
+    let _ = forked.step_n(ticks - half)?
+    let d_fork_end = forked.digest()
+
+    let restored = run.fork(half)?
+    let d_restored = restored.restore_snapshot(snap_half)?
+    let _ = restored.step_n(ticks - half)?
+    let d_restored_end = restored.digest()
+
+    let snap_seek_fork_ok = d_seek_half == d_half
+        && d_seek_end == d_final
+        && d_fork_end == d_final
+        && d_restored == d_half
+        && d_restored_end == d_final
+
+    // 2. StepBudget rollback: tiny step budget must fail cleanly leaving state digest 100% unchanged!
+    let budget_probe = run.fork(half)?
+    let before_b = budget_probe.digest()
+    budget_probe.step_budget = 2u64
+    let rollback_errored = budget_probe.step() is .Err(_)
+    let budget_rollback_ok = rollback_errored && budget_probe.digest() == before_b && budget_probe.state.tick == half
+
+    // 3. ScriptAbiTag hot-reload: compatible v2 preserves state & continues identically; incompatible rejects!
+    let hr_probe = run.fork(half)?
+    let incompat_rejected = hr_probe.hot_reload(move incompat_v2) is .Err(.AbiMismatch { .. })
+    let compat_ok = hr_probe.hot_reload(move compat_v2) is .Ok(())
+    let _ = hr_probe.step_n(ticks - half)?
+    let hot_reload_ok = incompat_rejected && compat_ok && hr_probe.digest() == d_final
+
+    .Ok((final_tick, d_final, d_final_u64, snap_seek_fork_ok, budget_rollback_ok, hot_reload_ok))
+}
+
+/// Runs one of the 4 example games (`0=periastron`, `1=after-hours`, `2=witchlight`, `3=low-signal`)
+/// for `ticks` ticks (`300` by default) with full save/restore/seek/fork + rollback + hot-reload + `--fuel`.
+pub fn run_example_300(game_idx: u32, ticks: u32) -> Result<ExampleRunReport, str> {
+    let meter_res = std.fuel.run_metered<Result<ExampleRunReport, str>>(50_000_000u64, || -> Result<ExampleRunReport, str> {
+        if game_idx == 0u32 {
+            let run = periastron_new_run("soak_300")?
+            let (tk, d64, d16, ssf, br, hr) = run_invariant_battery(
+                mut run,
+                ticks,
+                PeriastronGame.with_revision(2u32, PERIASTRON_STATE_SCHEMA),
+                PeriastronGame.with_revision(2u32, "periastron.state.v999:incompatible"),
+            )?
+            .Ok(ExampleRunReport {
+                id: "periastron", ticks: tk, digest_blake3: d64, digest_u64_hex: d16,
+                snap_seek_fork_ok: ssf, budget_rollback_ok: br, hot_reload_ok: hr, fuel_consumed: 0u64,
+            })
+        } else if game_idx == 1u32 {
+            let run = after_hours_new_run("soak_300")?
+            let (tk, d64, d16, ssf, br, hr) = run_invariant_battery(
+                mut run,
+                ticks,
+                AfterHoursGame.with_revision(2u32, AFTER_HOURS_STATE_SCHEMA),
+                AfterHoursGame.with_revision(2u32, "after_hours.state.v999:incompatible"),
+            )?
+            .Ok(ExampleRunReport {
+                id: "after-hours", ticks: tk, digest_blake3: d64, digest_u64_hex: d16,
+                snap_seek_fork_ok: ssf, budget_rollback_ok: br, hot_reload_ok: hr, fuel_consumed: 0u64,
+            })
+        } else if game_idx == 2u32 {
+            let run = witchlight_new_run("soak_300")?
+            let (tk, d64, d16, ssf, br, hr) = run_invariant_battery(
+                mut run,
+                ticks,
+                WitchlightGame.with_revision(2u32, WITCHLIGHT_STATE_SCHEMA),
+                WitchlightGame.with_revision(2u32, "witchlight.state.v999:incompatible"),
+            )?
+            .Ok(ExampleRunReport {
+                id: "witchlight", ticks: tk, digest_blake3: d64, digest_u64_hex: d16,
+                snap_seek_fork_ok: ssf, budget_rollback_ok: br, hot_reload_ok: hr, fuel_consumed: 0u64,
+            })
+        } else {
+            let run = low_signal_new_run("soak_300")?
+            let (tk, d64, d16, ssf, br, hr) = run_invariant_battery(
+                mut run,
+                ticks,
+                LowSignalGame.with_revision(2u32, LOW_SIGNAL_STATE_SCHEMA),
+                LowSignalGame.with_revision(2u32, "low_signal.state.v999:incompatible"),
+            )?
+            .Ok(ExampleRunReport {
+                id: "low-signal", ticks: tk, digest_blake3: d64, digest_u64_hex: d16,
+                snap_seek_fork_ok: ssf, budget_rollback_ok: br, hot_reload_ok: hr, fuel_consumed: 0u64,
+            })
+        }
+    })
+    let fuel_used = std.fuel.consumed()
+    match meter_res {
+        .Ok(.Ok(rep)) => .Ok(ExampleRunReport {
+            id: rep.id.clone()
+            ticks: rep.ticks
+            digest_blake3: rep.digest_blake3.clone()
+            digest_u64_hex: rep.digest_u64_hex.clone()
+            snap_seek_fork_ok: rep.snap_seek_fork_ok
+            budget_rollback_ok: rep.budget_rollback_ok
+            hot_reload_ok: rep.hot_reload_ok
+            fuel_consumed: fuel_used
+        })
+        .Ok(.Err(msg)) => .Err(msg)
+        .Err(_) => .Err("fuel_exhausted")
+    }
+}
+
+/// Runs all 4 example games for 300 ticks and returns a canonical JSON summary object.
+pub fn run_all_examples_300_json() -> Result<str, str> {
+    let jb = world.JsonBuf.with_capacity(2048u64)
+    jb.push_raw("{\"games\":[")
+    for idx in 0u32..4u32 {
+        if idx > 0u32 { jb.push_byte(44u8) }
+        let rep = run_example_300(idx, 300u32)?
+        jb.push_raw("{\"id\":")
+        jb.push_str(rep.id)
+        jb.push_raw(",\"ticks\":")
+        jb.push_u64(rep.ticks.to_u64())
+        jb.push_raw(",\"blake3\":")
+        jb.push_str(rep.digest_blake3)
+        jb.push_raw(",\"digest64\":")
+        jb.push_str(rep.digest_u64_hex)
+        jb.push_raw(",\"snapSeekFork\":")
+        jb.push_bool(rep.snap_seek_fork_ok)
+        jb.push_raw(",\"budgetRollback\":")
+        jb.push_bool(rep.budget_rollback_ok)
+        jb.push_raw(",\"hotReload\":")
+        jb.push_bool(rep.hot_reload_ok)
+        jb.push_raw(",\"fuelConsumed\":")
+        jb.push_u64(rep.fuel_consumed)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    .Ok(jb.into_str())
+}
+
+priv fn write_bytes_out(s: str, mut out: [u8]) -> u32 {
+    let b: [u8] = s
+    let n = b.len()
+    if out.len() >= n && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], b)
+    }
+    n.to_u32()
+}
+
+/// Freestanding Wasm32 / Native parity entrypoint: runs game `game_idx` (`0..=3`) for `ticks` ticks
+/// and writes its canonical 64-hex-char BLAKE3 digest into `out_hex`.
+pub fn pe_examples_run_game(game_idx: u32, ticks: u32, mut out_hex: [u8]) -> u32 {
+    match run_example_300(game_idx, ticks) {
+        .Ok(rep) => write_bytes_out(rep.digest_blake3, mut out_hex)
+        .Err(err) => write_bytes_out(err, mut out_hex)
+    }
+}
+
+/// Freestanding Wasm32 / Native parity entrypoint: runs all 4 games for 300 ticks + full
+/// invariant battery (save/restore/seek/fork, `StepBudget` rollback, `ScriptAbiTag` hot-reload)
+/// and writes the canonical JSON report into `out_json`.
+pub fn pe_examples_run_all_300(mut out_json: [u8]) -> u32 {
+    match run_all_examples_300_json() {
+        .Ok(js) => write_bytes_out(js, mut out_json)
+        .Err(err) => write_bytes_out("{\"error\":\"${err}\"}", mut out_json)
+    }
+}
+
+/// Freestanding Wasm32 steady-step entrypoint for 0-byte linear-memory growth soak checks.
+pub fn pe_examples_steady_step(game_idx: u32, ticks: u32) -> u64 {
+    match run_example_300(game_idx, ticks) {
+        .Ok(rep) => {
+            let b: [u8] = rep.digest_blake3
+            world.digest_prefix_u64(pe_codec.digest(b))
+        }
+        .Err(_) => 0u64
+    }
+}

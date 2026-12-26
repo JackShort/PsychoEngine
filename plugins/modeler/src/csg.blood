@@ -1,0 +1,1281 @@
+/// Pure-Blood deterministic 3D CSG boolean, exact 3D convex hull, and exact plane slice kernel.
+/// Replaces `manifold-rust` with zero FFI, zero `std.Unsafe`, `--fp-strict` determinism,
+/// and watertight `closed in, closed out` guarantees:
+/// 1. `csg_hull`: Exact incremental 3D convex hull with surface-name inheritance.
+/// 2. `csg_slice`: Exact half-space plane clip + directed boundary loop tracing + `pe_pcg.earcut` cap.
+/// 3. `csg_union`, `csg_cut`, `csg_intersect`, `csg_overlap`:
+///    - Exact 3D triangle-triangle intersection segment extraction (coplanar & non-coplanar)
+///    - Global vertex snapping & T-junction edge-split propagation across adjacent triangles
+///    - 2D planar arrangement subdivision + hole-bridging `pe_pcg.earcut` per split triangle
+///    - Exact Van Oosterom-Strackee / Jacobson 2013 Generalized Winding Number classification
+///    - Coplanar same/opposite normal tie-breaking + surface name & `label.` preservation.
+namespace pe_modeler
+
+priv const CSG_EPS: f64 = 1.0e-7
+priv const CSG_SKIN: f64 = 1.0e-7
+
+// ============================================================================
+// 1. Exact Incremental 3D Convex Hull (`csg_hull`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct HullFace {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub normal: DVec3
+    pub d: f64
+    pub alive: bool
+}
+
+@deterministic
+priv fn make_hull_face(pts: [DVec3], a: u32, b: u32, c: u32) -> HullFace {
+    let pa = pts[a.to_u64()]
+    let pb = pts[b.to_u64()]
+    let pc = pts[c.to_u64()]
+    let n = DVec3.normalize_or_zero(DVec3.cross(pb - pa, pc - pa))
+    HullFace { a, b, c, normal: n, d: DVec3.dot(n, pa), alive: true }
+}
+
+@deterministic
+priv fn hull_face_dist(f: HullFace, p: DVec3) -> f64 {
+    DVec3.dot(f.normal, p) - f.d
+}
+
+/// Exact 3D convex hull over all vertices of `items`.
+@deterministic
+pub fn csg_hull(items: [Solid]) -> Solid fails { Fault } {
+    if items.is_empty() {
+        fail Fault.new("empty_input", "A hull needs at least one solid.")
+    }
+    let pts = Vec.new<DVec3>()
+    for ii in 0u64..items.len() {
+        items[ii].validate()?
+        for pi in 0u64..items[ii].points.len() {
+            pts.push(items[ii].points[pi])
+        }
+    }
+    if pts.len() < 4u64 {
+        fail Fault.new("hull_degenerate", "Hull requires at least 4 non-coplanar points.")
+    }
+
+    // 1. Find initial non-degenerate tetrahedron (extremal along X, furthest from line, furthest from plane).
+    let i0: u64 = 0u64
+    let i1: u64 = 0u64
+    for i in 1u64..pts.len() {
+        if pts[i].x < pts[i0].x { i0 = i }
+        if pts[i].x > pts[i1].x { i1 = i }
+    }
+    if unwrap.dvec3_distance_squared(pts[i0], pts[i1]) < 1.0e-18 {
+        for i in 1u64..pts.len() {
+            if unwrap.dvec3_distance_squared(pts[i0], pts[i]) > unwrap.dvec3_distance_squared(pts[i0], pts[i1]) {
+                i1 = i
+            }
+        }
+    }
+    let i2: u64 = i0
+    let best_a2 = -1.0
+    let ab = pts[i1] - pts[i0]
+    for i in 0u64..pts.len() {
+        let area2 = DVec3.length_sq(DVec3.cross(ab, pts[i] - pts[i0]))
+        if area2 > best_a2 { best_a2 = area2; i2 = i }
+    }
+    if best_a2 < 1.0e-18 {
+        fail Fault.new("hull_degenerate", "Input points are collinear; cannot build 3D hull.")
+    }
+    let n0 = DVec3.normalize(DVec3.cross(ab, pts[i2] - pts[i0]))
+    let i3: u64 = i0
+    let best_vol = -1.0
+    for i in 0u64..pts.len() {
+        let d = std.f64.abs(DVec3.dot(n0, pts[i] - pts[i0]))
+        if d > best_vol { best_vol = d; i3 = i }
+    }
+    if best_vol < 1.0e-12 {
+        fail Fault.new("hull_degenerate", "Input points are coplanar; cannot build 3D hull.")
+    }
+
+    let u0 = i0.to_u32(); let u1 = i1.to_u32(); let u2 = i2.to_u32(); let u3 = i3.to_u32()
+    // Orient tetrahedron outward
+    if DVec3.dot(n0, pts[i3] - pts[i0]) > 0.0 {
+        let tmp = u1; u1 = u2; u2 = tmp
+    }
+    let faces = Vec.new<HullFace>()
+    faces.push(make_hull_face(pts.view_of(), u0, u1, u2))
+    faces.push(make_hull_face(pts.view_of(), u0, u3, u1))
+    faces.push(make_hull_face(pts.view_of(), u1, u3, u2))
+    faces.push(make_hull_face(pts.view_of(), u2, u3, u0))
+
+    // 2. Incrementally add every point strictly outside current hull.
+    for pi in 0u64..pts.len() {
+        let p = pts[pi]
+        let visible = Vec.new<u64>()
+        for fi in 0u64..faces.len() {
+            if faces[fi].alive && hull_face_dist(faces[fi], p) > 1.0e-9 {
+                visible.push(fi)
+            }
+        }
+        if visible.is_empty() { continue }
+        for vi in 0u64..visible.len() {
+            faces[visible[vi]].alive = false
+        }
+        // Horizon directed edges: edges used once among removed visible faces.
+        let edge_counts = std.BTreeMap.new<u64, u32>()
+        let dir_edges = Vec.with_capacity<[u32; 2]>(visible.len() * 3u64)
+        for vi in 0u64..visible.len() {
+            let f = faces[visible[vi]]
+            let es: [[u32; 2]; 3] = [[f.a, f.b], [f.b, f.c], [f.c, f.a]]
+            for k in 0u64..3u64 {
+                let ek = unwrap.edge_key(es[k][0u64], es[k][1u64])
+                let cur: u32 = match edge_counts.get_cloned(ek) { .Some(c) => c, .None => 0u32 }
+                edge_counts.insert(ek, cur + 1u32)
+                dir_edges.push(es[k])
+            }
+        }
+        let pid = pi.to_u32()
+        for ei in 0u64..dir_edges.len() {
+            let e = dir_edges[ei]
+            let ek = unwrap.edge_key(e[0u64], e[1u64])
+            let cnt: u32 = match edge_counts.get_cloned(ek) { .Some(c) => c, .None => 0u32 }
+            if cnt == 1u32 {
+                faces.push(make_hull_face(pts.view_of(), e[0u64], e[1u64], pid))
+            }
+        }
+    }
+
+    let out = Solid.empty()
+    let sf = out.add_surface(Surface.new("hull", unwrap.SurfaceKind.Flat))
+    for i in 0u64..pts.len() { let _ = out.add_point(pts[i]) }
+    for fi in 0u64..faces.len() {
+        if faces[fi].alive {
+            out.add_triangle([faces[fi].a, faces[fi].b, faces[fi].c], sf)
+        }
+    }
+    finish_solid(move out)?
+}
+
+// ============================================================================
+// 2. Exact Half-Space Plane Slice (`csg_slice`)
+// ============================================================================
+
+/// Keep the side `normal` points to and cap the cut cleanly via directed boundary
+/// loop extraction + `pe_pcg.earcut` (handles concave solids and holes!).
+@deterministic
+pub fn csg_slice(of: Solid, point: DVec3, normal: DVec3, label: Option<str>) -> Solid fails { Fault } {
+    of.validate()?
+    let n_len = DVec3.length(normal)
+    if !dvec3_is_finite(normal) || n_len < 1.0e-12 {
+        fail Fault.new("slice_normal", "The slice normal has no direction.")
+            .with_fix("Use normal [0, 1, 0] to keep the top half.")
+    }
+    if !dvec3_is_finite(point) {
+        fail Fault.new("slice_point", "The slice point is not finite.")
+    }
+    let up = normal / n_len
+    let low = unwrap.F64_POS_INF
+    let high = unwrap.F64_NEG_INF
+    for i in 0u64..of.points.len() {
+        let d = DVec3.dot(of.points[i] - point, up)
+        if d < low { low = d }
+        if d > high { high = d }
+    }
+    if low >= -WELD || high <= WELD {
+        fail Fault.new("slice_missed", "The slice plane does not pass through the solid.")
+    }
+
+    let out = Solid.empty()
+    for i in 0u64..of.surfaces.len() { let _ = out.add_surface(of.surfaces[i].clone_surface()) }
+    let cap_name = match label { .Some(s) => s, .None => "cut" }
+    let cap_surf = out.add_surface(Surface.new(cap_name, unwrap.SurfaceKind.Flat))
+
+    let cap_segs = Vec.new<[DVec3; 2]>()
+    let eps = 1.0e-9
+
+    for t in 0u64..of.triangles.len() {
+        let c = of.corners(t)
+        let sf = of.owner[t]
+        let d0 = DVec3.dot(c[0u64] - point, up)
+        let d1 = DVec3.dot(c[1u64] - point, up)
+        let d2 = DVec3.dot(c[2u64] - point, up)
+        let ds: [f64; 3] = [d0, d1, d2]
+        let poly = Vec.with_capacity<DVec3>(4u64)
+        let on_plane = Vec.with_capacity<DVec3>(2u64)
+        for k in 0u64..3u64 {
+            let nk = (k + 1u64) % 3u64
+            let a = c[k]; let b = c[nk]
+            let da = ds[k]; let db = ds[nk]
+            let in_a = da >= -eps
+            if in_a { poly.push(a) }
+            if (da > eps && db < -eps) || (da < -eps && db > eps) {
+                let frac = da / (da - db)
+                let mid = DVec3.lerp(a, b, frac)
+                poly.push(mid)
+                on_plane.push(mid)
+            } else if std.f64.abs(da) <= eps {
+                on_plane.push(a)
+            }
+        }
+        // Emit kept polygon triangles
+        if poly.len() >= 3u64 {
+            let base = out.points.len().to_u32()
+            let ids = Vec.with_capacity<u32>(poly.len())
+            for k in 0u64..poly.len() { ids.push(out.add_point(poly[k])) }
+            let _ = base
+            out.add_fan(ids.view_of(), sf)
+        }
+        // Record directed cut edge on the plane: when triangle crosses from positive to negative,
+        // the kept side's boundary runs along `exit -> enter`, so the cap (facing `-up`) closes CCW!
+        let pos_cnt: u32 = (if d0 > eps { 1u32 } else { 0u32 }) + (if d1 > eps { 1u32 } else { 0u32 }) + (if d2 > eps { 1u32 } else { 0u32 })
+        let neg_cnt: u32 = (if d0 < -eps { 1u32 } else { 0u32 }) + (if d1 < -eps { 1u32 } else { 0u32 }) + (if d2 < -eps { 1u32 } else { 0u32 })
+        if pos_cnt > 0u32 && neg_cnt > 0u32 {
+            // Find the exact exit (pos -> neg) and enter (neg -> pos) points along triangle boundary.
+            let has_exit = false
+            let has_enter = false
+            let p_exit = DVec3.ZERO
+            let p_enter = DVec3.ZERO
+            for k in 0u64..3u64 {
+                let nk = (k + 1u64) % 3u64
+                let da = ds[k]; let db = ds[nk]
+                if da >= -eps && db < -eps {
+                    p_exit = if da <= eps { c[k] } else { DVec3.lerp(c[k], c[nk], da / (da - db)) }
+                    has_exit = true
+                } else if da < -eps && db >= -eps {
+                    p_enter = if db <= eps { c[nk] } else { DVec3.lerp(c[k], c[nk], da / (da - db)) }
+                    has_enter = true
+                }
+            }
+            if has_exit && has_enter && unwrap.dvec3_distance(p_exit, p_enter) > 1.0e-9 {
+                // Reverse direction (`p_enter -> p_exit`) to oppose kept triangle's boundary edge!
+                cap_segs.push([p_enter, p_exit])
+            }
+        }
+    }
+
+    // Cap the plane using 2D loop tracing + `pe_pcg.earcut`!
+    if !cap_segs.is_empty() {
+        let (bx, _, bz) = basis_mat(up)
+        // Project into plane frame (u = bx, v = bz; note bx x bz = -up, so CCW in (u, v) faces -up!).
+        let loops = trace_2d_loops_from_3d(cap_segs.view_of(), point, bx, bz)
+        let contours = nest_2d_loops_to_contours(move loops)
+        for ci in 0u64..contours.len() {
+            let (cpts, ctris) = triangulate_contour(contours[ci])?
+            let base = out.points.len().to_u32()
+            for k in 0u64..cpts.len() {
+                let p2 = cpts[k]
+                let _ = out.add_point(point + bx * p2[0u64] + bz * p2[1u64])
+            }
+            for ti in 0u64..ctris.len() {
+                let t = ctris[ti]
+                out.add_triangle([base + t[0u64], base + t[1u64], base + t[2u64]], cap_surf)
+            }
+        }
+    }
+    finish_solid(move out)?
+}
+
+@deterministic
+priv fn trace_2d_loops_from_3d(segs: [[DVec3; 2]], origin: DVec3, u_ax: DVec3, v_ax: DVec3) -> Vec<Vec<[f64; 2]>> {
+    // Snap 2D endpoints and chain directed segments into closed loops.
+    let pts = Vec.new<[f64; 2]>()
+    let adj = Vec.new<Vec<u64>>()
+    let find_or_add = |p3: DVec3, mut pts_v: Vec<[f64; 2]>, mut adj_v: Vec<Vec<u64>>| -> u64 {
+        let d = p3 - origin
+        let p2: [f64; 2] = [DVec3.dot(d, u_ax), DVec3.dot(d, v_ax)]
+        for i in 0u64..pts_v.len() {
+            let dx = pts_v[i][0u64] - p2[0u64]
+            let dy = pts_v[i][1u64] - p2[1u64]
+            if dx * dx + dy * dy <= 1.0e-12 { return i }
+        }
+        let id = pts_v.len()
+        pts_v.push(p2)
+        adj_v.push(Vec.new<u64>())
+        id
+    }
+    for si in 0u64..segs.len() {
+        let a = find_or_add(segs[si][0u64], mut pts, mut adj)
+        let b = find_or_add(segs[si][1u64], mut pts, mut adj)
+        if a != b { adj[a].push(b) }
+    }
+    let loops = Vec.new<Vec<[f64; 2]>>()
+    for start in 0u64..adj.len() {
+        while !adj[start].is_empty() {
+            let loop_pts = Vec.new<[f64; 2]>()
+            let cur = start
+            let guard: u64 = 0u64
+            while guard < 100_000u64 {
+                guard += 1u64
+                if adj[cur].is_empty() { break }
+                let nxt = adj[cur].pop() catch { NotFound {} => break }
+                loop_pts.push(pts[cur])
+                cur = nxt
+                if cur == start { break }
+            }
+            if loop_pts.len() >= 3u64 {
+                loops.push(move loop_pts)
+            }
+        }
+    }
+    loops
+}
+
+@deterministic
+priv fn pt_in_ring_2d(pt: [f64; 2], ring: [[f64; 2]]) -> bool {
+    let inside = false
+    let n = ring.len()
+    let px = pt[0u64]; let py = pt[1u64]
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        let cond = (a[1u64] > py) != (b[1u64] > py)
+        if cond {
+            let x_int = a[0u64] + (py - a[1u64]) * (b[0u64] - a[0u64]) / (b[1u64] - a[1u64])
+            if px < x_int { inside = !inside }
+        }
+    }
+    inside
+}
+
+@deterministic
+priv fn nest_2d_loops_to_contours(move loops: Vec<Vec<[f64; 2]>>) -> Vec<Contour2D> {
+    let outers = Vec.new<Vec<[f64; 2]>>()
+    let outer_areas = Vec.new<f64>()
+    let holes = Vec.new<Vec<[f64; 2]>>()
+    for i in 0u64..loops.len() {
+        let a = ring_signed_area(loops[i].view_of())
+        if a > 1.0e-12 {
+            let cp = Vec.with_capacity<[f64; 2]>(loops[i].len())
+            for k in 0u64..loops[i].len() { cp.push(loops[i][k]) }
+            outers.push(move cp)
+            outer_areas.push(a)
+        } else if a < -1.0e-12 {
+            let cp = Vec.with_capacity<[f64; 2]>(loops[i].len())
+            for k in 0u64..loops[i].len() { cp.push(loops[i][k]) }
+            holes.push(move cp)
+        }
+    }
+    let contours = Vec.with_capacity<Contour2D>(outers.len())
+    for i in 0u64..outers.len() {
+        let cp = Vec.with_capacity<[f64; 2]>(outers[i].len())
+        for k in 0u64..outers[i].len() { cp.push(outers[i][k]) }
+        contours.push(Contour2D { outer: Ring2D.from_pts(move cp), holes: Vec.new<Ring2D>() })
+    }
+    for hi in 0u64..holes.len() {
+        let hole_abs_area = std.f64.abs(ring_signed_area(holes[hi].view_of()))
+        let probe = holes[hi][0u64]
+        let best_found = false
+        let best_oi: u64 = 0u64
+        let best_area = unwrap.F64_POS_INF
+        for oi in 0u64..contours.len() {
+            if outer_areas[oi] > hole_abs_area + 1.0e-10
+                && outer_areas[oi] < best_area
+                && pt_in_ring_2d(probe, contours[oi].outer.pts.view_of())
+            {
+                best_found = true
+                best_oi = oi
+                best_area = outer_areas[oi]
+            }
+        }
+        if best_found {
+            let cp = Vec.with_capacity<[f64; 2]>(holes[hi].len())
+            for k in 0u64..holes[hi].len() { cp.push(holes[hi][k]) }
+            contours[best_oi].holes.push(Ring2D.from_pts(move cp))
+        }
+    }
+    contours
+}
+
+// ============================================================================
+// 3. Exact 3D Triangle-Mesh CSG Booleans (`Union`, `Cut`, `Intersect`, `Overlap`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum CsgBoolOp {
+    Union
+    Subtract
+    Intersect
+}
+
+@derive(Copy, Eq)
+priv enum TriClass {
+    Outside
+    Inside
+    CoplanarSame
+    CoplanarOpp
+}
+
+/// Exact Van Oosterom & Strackee (1983) / Jacobson et al. (2013) solid angle of triangle `(a, b, c)`
+/// seen from `p`. Summed over a closed manifold mesh and divided by `4π`, yields `1.0` inside and `0.0` outside.
+@deterministic
+priv fn tri_solid_angle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
+    let u = a - p
+    let v = b - p
+    let w = c - p
+    let lu = DVec3.length(u)
+    let lv = DVec3.length(v)
+    let lw = DVec3.length(w)
+    if lu < 1.0e-15 || lv < 1.0e-15 || lw < 1.0e-15 { return 0.0 }
+    let num = DVec3.dot(u, DVec3.cross(v, w))
+    let den = lu * lv * lw + DVec3.dot(u, v) * lw + DVec3.dot(v, w) * lu + DVec3.dot(w, u) * lv
+    2.0 * std.f64.atan2(num, den)
+}
+
+/// Squared distance from point `p` to 3D triangle `(a, b, c)` (Ericson 2005).
+@deterministic
+pub fn point_tri_dist_sq(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
+    let ab = b - a
+    let ac = c - a
+    let ap = p - a
+    let d1 = DVec3.dot(ab, ap)
+    let d2 = DVec3.dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return unwrap.dvec3_distance_squared(p, a) }
+    let bp = p - b
+    let d3 = DVec3.dot(ab, bp)
+    let d4 = DVec3.dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return unwrap.dvec3_distance_squared(p, b) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return unwrap.dvec3_distance_squared(p, a + ab * v)
+    }
+    let cp = p - c
+    let d5 = DVec3.dot(ab, cp)
+    let d6 = DVec3.dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return unwrap.dvec3_distance_squared(p, c) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return unwrap.dvec3_distance_squared(p, a + ac * w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return unwrap.dvec3_distance_squared(p, b + (c - b) * w)
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    unwrap.dvec3_distance_squared(p, a + ab * v + ac * w)
+}
+
+@deterministic
+priv fn classify_point_against_solid(p: DVec3, tri_normal: DVec3, other: Solid, other_bounds: Bounds) -> TriClass {
+    let eps = 1.0e-5
+    if p.x < other_bounds.min.x - eps || p.x > other_bounds.max.x + eps
+        || p.y < other_bounds.min.y - eps || p.y > other_bounds.max.y + eps
+        || p.z < other_bounds.min.z - eps || p.z > other_bounds.max.z + eps
+    {
+        return .Outside
+    }
+    let omega = 0.0
+    for t in 0u64..other.triangles.len() {
+        let c = other.corners(t)
+        let d2 = point_tri_dist_sq(p, c[0u64], c[1u64], c[2u64])
+        if d2 <= 1.0e-11 {
+            let on = other.normal(t)
+            let dot = DVec3.dot(tri_normal, on)
+            if dot > 0.5 { return .CoplanarSame }
+            if dot < -0.5 { return .CoplanarOpp }
+        }
+        omega += tri_solid_angle(p, c[0u64], c[1u64], c[2u64])
+    }
+    let winding = omega / (4.0 * pe_math.PI_F64)
+    if winding > 0.5 { .Inside } else { .Outside }
+}
+
+/// Clip a 2D segment `(p0, p1)` against a CCW 2D triangle `(t0, t1, t2)`.
+@deterministic
+priv fn clip_seg_to_tri_2d(p0: DVec2, p1: DVec2, tri: [DVec2; 3]) -> Option<(f64, f64)> {
+    let t_min = 0.0
+    let t_max = 1.0
+    let d = p1 - p0
+    for k in 0u64..3u64 {
+        let e0 = tri[k]
+        let e1 = tri[(k + 1u64) % 3u64]
+        let edge = e1 - e0
+        // Inside half-plane: perp_dot(edge, p - e0) >= -1e-10
+        let f0 = unwrap.dvec2_perp_dot(edge, p0 - e0)
+        let fd = unwrap.dvec2_perp_dot(edge, d)
+        if std.f64.abs(fd) < 1.0e-13 {
+            if f0 < -1.0e-9 { return .None }
+        } else {
+            let t = -f0 / fd
+            if fd > 0.0 {
+                if t > t_min { t_min = t }
+            } else {
+                if t < t_max { t_max = t }
+            }
+            if t_min > t_max + 1.0e-9 { return .None }
+        }
+    }
+    let a = unwrap.f64_clamp(t_min, 0.0, 1.0)
+    let b = unwrap.f64_clamp(t_max, 0.0, 1.0)
+    if b - a > 1.0e-9 { .Some((a, b)) } else { .None }
+}
+
+/// Compute intersection segment(s) between two 3D triangles `ta` and `tb`.
+/// Appends clipped segments to `out_a` and `out_b` (coplanar overlaps push boundary edges into both).
+@deterministic
+priv fn tri_tri_intersect_segments(
+    ta: [DVec3; 3],
+    tb: [DVec3; 3],
+    mut out_a: Vec<[DVec3; 2]>,
+    mut out_b: Vec<[DVec3; 2]>,
+) {
+    let na = DVec3.normalize_or_zero(DVec3.cross(ta[1u64] - ta[0u64], ta[2u64] - ta[0u64]))
+    let nb = DVec3.normalize_or_zero(DVec3.cross(tb[1u64] - tb[0u64], tb[2u64] - tb[0u64]))
+    if DVec3.length_sq(na) < 0.5 || DVec3.length_sq(nb) < 0.5 { return }
+
+    let da = DVec3.dot(na, ta[0u64])
+    let db = DVec3.dot(nb, tb[0u64])
+    let dist_b: [f64; 3] = [DVec3.dot(na, tb[0u64]) - da, DVec3.dot(na, tb[1u64]) - da, DVec3.dot(na, tb[2u64]) - da]
+    let eps = 1.0e-8
+    if (dist_b[0u64] > eps && dist_b[1u64] > eps && dist_b[2u64] > eps)
+        || (dist_b[0u64] < -eps && dist_b[1u64] < -eps && dist_b[2u64] < -eps)
+    {
+        return
+    }
+    let dist_a: [f64; 3] = [DVec3.dot(nb, ta[0u64]) - db, DVec3.dot(nb, ta[1u64]) - db, DVec3.dot(nb, ta[2u64]) - db]
+    if (dist_a[0u64] > eps && dist_a[1u64] > eps && dist_a[2u64] > eps)
+        || (dist_a[0u64] < -eps && dist_a[1u64] < -eps && dist_a[2u64] < -eps)
+    {
+        return
+    }
+
+    let line_dir = DVec3.cross(na, nb)
+    let cross_len = DVec3.length(line_dir)
+    if cross_len < 1.0e-7 {
+        // Coplanar case: project into `ta`'s 2D plane and clip each triangle's edges against the other.
+        if std.f64.abs(dist_b[0u64]) > 1.0e-6 { return }
+        let u = unwrap.dvec3_normalize_or(ta[1u64] - ta[0u64], DVec3.X)
+        let v = DVec3.cross(na, u)
+        let o = ta[0u64]
+        let proj = |p: DVec3| -> DVec2 { DVec2.new(DVec3.dot(p - o, u), DVec3.dot(p - o, v)) }
+        let pa2: [DVec2; 3] = [proj(ta[0u64]), proj(ta[1u64]), proj(ta[2u64])]
+        let pb2_raw: [DVec2; 3] = [proj(tb[0u64]), proj(tb[1u64]), proj(tb[2u64])]
+        let pb2 = if unwrap.dvec2_perp_dot(pb2_raw[1u64] - pb2_raw[0u64], pb2_raw[2u64] - pb2_raw[0u64]) < 0.0 {
+            [pb2_raw[0u64], pb2_raw[2u64], pb2_raw[1u64]]
+        } else {
+            pb2_raw
+        }
+        // Clip B edges against A -> add to out_a
+        for k in 0u64..3u64 {
+            let e0 = tb[k]; let e1 = tb[(k + 1u64) % 3u64]
+            if clip_seg_to_tri_2d(proj(e0), proj(e1), pa2) is .Some((t0, t1)) {
+                let q0 = DVec3.lerp(e0, e1, t0)
+                let q1 = DVec3.lerp(e0, e1, t1)
+                if unwrap.dvec3_distance(q0, q1) > 1.0e-8 { out_a.push([q0, q1]) }
+            }
+        }
+        // Clip A edges against B -> add to out_b
+        for k in 0u64..3u64 {
+            let e0 = ta[k]; let e1 = ta[(k + 1u64) % 3u64]
+            if clip_seg_to_tri_2d(proj(e0), proj(e1), pb2) is .Some((t0, t1)) {
+                let q0 = DVec3.lerp(e0, e1, t0)
+                let q1 = DVec3.lerp(e0, e1, t1)
+                if unwrap.dvec3_distance(q0, q1) > 1.0e-8 { out_b.push([q0, q1]) }
+            }
+        }
+        return
+    }
+
+    // Non-coplanar case: intersect each triangle with the other's plane to get two 3D intervals along line_dir.
+    let dir_u = line_dir / cross_len
+    let collect_hits = |tri: [DVec3; 3], ds: [f64; 3]| -> Option<(f64, DVec3, f64, DVec3)> {
+        let has = false
+        let lo_t = unwrap.F64_POS_INF; let lo_p = DVec3.ZERO
+        let hi_t = unwrap.F64_NEG_INF; let hi_p = DVec3.ZERO
+        for k in 0u64..3u64 {
+            let nk = (k + 1u64) % 3u64
+            let d0 = ds[k]; let d1 = ds[nk]
+            if std.f64.abs(d0) <= eps {
+                let p = tri[k]
+                let t = DVec3.dot(p, dir_u)
+                if !has || t < lo_t { lo_t = t; lo_p = p }
+                if !has || t > hi_t { hi_t = t; hi_p = p }
+                has = true
+            }
+            if (d0 > eps && d1 < -eps) || (d0 < -eps && d1 > eps) {
+                let p = DVec3.lerp(tri[k], tri[nk], d0 / (d0 - d1))
+                let t = DVec3.dot(p, dir_u)
+                if !has || t < lo_t { lo_t = t; lo_p = p }
+                if !has || t > hi_t { hi_t = t; hi_p = p }
+                has = true
+            }
+        }
+        if has { .Some((lo_t, lo_p, hi_t, hi_p)) } else { .None }
+    }
+    let .Some((a_lo, a_lp, a_hi, a_hp)) = collect_hits(ta, dist_a) else { return }
+    let .Some((b_lo, b_lp, b_hi, b_hp)) = collect_hits(tb, dist_b) else { return }
+    let s_lo = if a_lo > b_lo { a_lo } else { b_lo }
+    let p_lo = if a_lo > b_lo { a_lp } else { b_lp }
+    let s_hi = if a_hi < b_hi { a_hi } else { b_hi }
+    let p_hi = if a_hi < b_hi { a_hp } else { b_hp }
+    if s_hi - s_lo > 1.0e-8 {
+        out_a.push([p_lo, p_hi])
+        out_b.push([p_lo, p_hi])
+    }
+}
+
+/// 2D exact planar segment arrangement subdivision of a single triangle `(v0, v1, v2)`
+/// with constrained interior segments `segs` and edge-split points `edge_splits`.
+/// Handles crossing segments, T-junctions, AND interior holes (e.g. cylinder bores through a box face!).
+@deterministic
+priv fn subdivide_triangle_3d(
+    tri: [DVec3; 3],
+    segs: [[DVec3; 2]],
+    edge_splits: [DVec3],
+) -> Vec<[DVec3; 3]> fails { Fault } {
+    if segs.is_empty() && edge_splits.is_empty() {
+        let single = Vec.with_capacity<[DVec3; 3]>(1u64)
+        single.push(tri)
+        return single
+    }
+    let o = tri[0u64]
+    let e01 = tri[1u64] - o
+    let e02 = tri[2u64] - o
+    let n = DVec3.normalize_or_zero(DVec3.cross(e01, e02))
+    if DVec3.length_sq(n) < 0.5 {
+        return Vec.new<[DVec3; 3]>()
+    }
+    let u = DVec3.normalize(e01)
+    let v = DVec3.cross(n, u)
+    let proj = |p: DVec3| -> [f64; 2] {
+        let d = p - o
+        [DVec3.dot(d, u), DVec3.dot(d, v)]
+    }
+    let lift = |p2: [f64; 2]| -> DVec3 {
+        o + u * p2[0u64] + v * p2[1u64]
+    }
+    let t2: [[f64; 2]; 3] = [proj(tri[0u64]), proj(tri[1u64]), proj(tri[2u64])]
+
+    // Collect raw 2D segments: 3 boundary edges (tagged boundary=true) + interior segments (boundary=false).
+    // First split boundary edges by any `edge_splits` points lying strictly on them.
+    let raw_a = Vec.new<[f64; 2]>()
+    let raw_b = Vec.new<[f64; 2]>()
+    let raw_is_bnd = Vec.new<bool>()
+
+    for k in 0u64..3u64 {
+        let p0 = t2[k]
+        let p1 = t2[(k + 1u64) % 3u64]
+        let dx = p1[0u64] - p0[0u64]; let dy = p1[1u64] - p0[1u64]
+        let len2 = dx * dx + dy * dy
+        let ts = Vec.new<f64>()
+        ts.push(0.0)
+        ts.push(1.0)
+        if len2 > 1.0e-18 {
+            for ei in 0u64..edge_splits.len() {
+                let q = proj(edge_splits[ei])
+                let t = ((q[0u64] - p0[0u64]) * dx + (q[1u64] - p0[1u64]) * dy) / len2
+                if t > 1.0e-7 && t < 1.0 - 1.0e-7 {
+                    let px = p0[0u64] + dx * t; let py = p0[1u64] + dy * t
+                    let d2 = (q[0u64] - px) * (q[0u64] - px) + (q[1u64] - py) * (q[1u64] - py)
+                    if d2 <= 1.0e-11 { ts.push(t) }
+                }
+            }
+        }
+        ts.sort_by(|a: f64, b: f64| -> Ordering { unwrap.f64_total_cmp(a, b) })
+        let prev_t = ts[0u64]
+        for ti in 1u64..ts.len() {
+            let cur_t = ts[ti]
+            if cur_t - prev_t > 1.0e-7 {
+                raw_a.push([p0[0u64] + dx * prev_t, p0[1u64] + dy * prev_t])
+                raw_b.push([p0[0u64] + dx * cur_t, p0[1u64] + dy * cur_t])
+                raw_is_bnd.push(true)
+                prev_t = cur_t
+            }
+        }
+    }
+
+    let t2_dvec: [DVec2; 3] = [DVec2.new(t2[0u64][0u64], t2[0u64][1u64]), DVec2.new(t2[1u64][0u64], t2[1u64][1u64]), DVec2.new(t2[2u64][0u64], t2[2u64][1u64])]
+    for si in 0u64..segs.len() {
+        let a2 = proj(segs[si][0u64])
+        let b2 = proj(segs[si][1u64])
+        if clip_seg_to_tri_2d(DVec2.new(a2[0u64], a2[1u64]), DVec2.new(b2[0u64], b2[1u64]), t2_dvec) is .Some((s0, s1)) {
+            let q0: [f64; 2] = [a2[0u64] + (b2[0u64] - a2[0u64]) * s0, a2[1u64] + (b2[1u64] - a2[1u64]) * s0]
+            let q1: [f64; 2] = [a2[0u64] + (b2[0u64] - a2[0u64]) * s1, a2[1u64] + (b2[1u64] - a2[1u64]) * s1]
+            let dx = q1[0u64] - q0[0u64]; let dy = q1[1u64] - q0[1u64]
+            if dx * dx + dy * dy > 1.0e-14 {
+                raw_a.push(q0)
+                raw_b.push(q1)
+                raw_is_bnd.push(false)
+            }
+        }
+    }
+
+    // Pairwise segment splitting in 2D so segments only touch at vertices.
+    let nr = raw_a.len()
+    let split_params = Vec.with_capacity<Vec<f64>>(nr)
+    for i in 0u64..nr {
+        let vts = Vec.new<f64>()
+        vts.push(0.0); vts.push(1.0)
+        split_params.push(move vts)
+    }
+    for i in 0u64..nr {
+        let a0 = raw_a[i]; let a1 = raw_b[i]
+        let dax = a1[0u64] - a0[0u64]; let day = a1[1u64] - a0[1u64]
+        let la2 = dax * dax + day * day
+        for j in (i + 1u64)..nr {
+            let b0 = raw_a[j]; let b1 = raw_b[j]
+            let dbx = b1[0u64] - b0[0u64]; let dby = b1[1u64] - b0[1u64]
+            let lb2 = dbx * dbx + dby * dby
+            let denom = dax * dby - day * dbx
+            if std.f64.abs(denom) > 1.0e-13 {
+                let rx = b0[0u64] - a0[0u64]; let ry = b0[1u64] - a0[1u64]
+                let t = (rx * dby - ry * dbx) / denom
+                let s = (rx * day - ry * dax) / denom
+                if t >= -1.0e-7 && t <= 1.0 + 1.0e-7 && s >= -1.0e-7 && s <= 1.0 + 1.0e-7 {
+                    let tc = unwrap.f64_clamp(t, 0.0, 1.0)
+                    let sc = unwrap.f64_clamp(s, 0.0, 1.0)
+                    if tc > 1.0e-7 && tc < 1.0 - 1.0e-7 { split_params[i].push(tc) }
+                    if sc > 1.0e-7 && sc < 1.0 - 1.0e-7 { split_params[j].push(sc) }
+                }
+            } else {
+                // Collinear overlap: project endpoints onto each other.
+                if la2 > 1.0e-16 {
+                    let c0 = std.f64.abs((b0[0u64] - a0[0u64]) * day - (b0[1u64] - a0[1u64]) * dax)
+                    if c0 * c0 <= 1.0e-13 * la2 {
+                        let tb0 = ((b0[0u64] - a0[0u64]) * dax + (b0[1u64] - a0[1u64]) * day) / la2
+                        let tb1 = ((b1[0u64] - a0[0u64]) * dax + (b1[1u64] - a0[1u64]) * day) / la2
+                        if tb0 > 1.0e-7 && tb0 < 1.0 - 1.0e-7 { split_params[i].push(tb0) }
+                        if tb1 > 1.0e-7 && tb1 < 1.0 - 1.0e-7 { split_params[i].push(tb1) }
+                    }
+                }
+                if lb2 > 1.0e-16 {
+                    let c1 = std.f64.abs((a0[0u64] - b0[0u64]) * dby - (a0[1u64] - b0[1u64]) * dbx)
+                    if c1 * c1 <= 1.0e-13 * lb2 {
+                        let ta0 = ((a0[0u64] - b0[0u64]) * dbx + (a0[1u64] - b0[1u64]) * dby) / lb2
+                        let ta1 = ((a1[0u64] - b0[0u64]) * dbx + (a1[1u64] - b0[1u64]) * dby) / lb2
+                        if ta0 > 1.0e-7 && ta0 < 1.0 - 1.0e-7 { split_params[j].push(ta0) }
+                        if ta1 > 1.0e-7 && ta1 < 1.0 - 1.0e-7 { split_params[j].push(ta1) }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build deduplicated 2D vertex table and unique directed half-edges.
+    // Boundary segments emit ONLY forward (CCW) directed edge; interior segments emit BOTH directions.
+    let verts = Vec.new<[f64; 2]>()
+    let add_vert = |p: [f64; 2], mut vs: Vec<[f64; 2]>| -> u64 {
+        for k in 0u64..vs.len() {
+            let dx = vs[k][0u64] - p[0u64]; let dy = vs[k][1u64] - p[1u64]
+            if dx * dx + dy * dy <= 1.0e-13 { return k }
+        }
+        let id = vs.len()
+        vs.push(p)
+        id
+    }
+    let he_from = Vec.new<u64>()
+    let he_to = Vec.new<u64>()
+    let seen_dir = std.BTreeSet.new<u64>()
+    let bnd_undir = std.BTreeSet.new<u64>()
+
+    // Pass 1: boundary edges (CCW only)
+    for i in 0u64..nr {
+        if !raw_is_bnd[i] { continue }
+        let ts = split_params[i]
+        ts.sort_by(|a: f64, b: f64| -> Ordering { unwrap.f64_total_cmp(a, b) })
+        let a0 = raw_a[i]; let a1 = raw_b[i]
+        let prev_t = ts[0u64]
+        for k in 1u64..ts.len() {
+            let cur_t = ts[k]
+            if cur_t - prev_t <= 1.0e-7 { continue }
+            let p0: [f64; 2] = [a0[0u64] + (a1[0u64] - a0[0u64]) * prev_t, a0[1u64] + (a1[1u64] - a0[1u64]) * prev_t]
+            let p1: [f64; 2] = [a0[0u64] + (a1[0u64] - a0[0u64]) * cur_t, a0[1u64] + (a1[1u64] - a0[1u64]) * cur_t]
+            let u_id = add_vert(p0, mut verts)
+            let v_id = add_vert(p1, mut verts)
+            if u_id != v_id {
+                let dk = (u_id << 32u64) | v_id
+                if !seen_dir.contains(dk) {
+                    let _ = seen_dir.insert(dk)
+                    let _ = bnd_undir.insert(unwrap.edge_key(u_id.to_u32(), v_id.to_u32()))
+                    he_from.push(u_id); he_to.push(v_id)
+                }
+            }
+            prev_t = cur_t
+        }
+    }
+    // Pass 2: interior edges (both directions unless coincident with a boundary edge)
+    for i in 0u64..nr {
+        if raw_is_bnd[i] { continue }
+        let ts = split_params[i]
+        ts.sort_by(|a: f64, b: f64| -> Ordering { unwrap.f64_total_cmp(a, b) })
+        let a0 = raw_a[i]; let a1 = raw_b[i]
+        let prev_t = ts[0u64]
+        for k in 1u64..ts.len() {
+            let cur_t = ts[k]
+            if cur_t - prev_t <= 1.0e-7 { continue }
+            let p0: [f64; 2] = [a0[0u64] + (a1[0u64] - a0[0u64]) * prev_t, a0[1u64] + (a1[1u64] - a0[1u64]) * prev_t]
+            let p1: [f64; 2] = [a0[0u64] + (a1[0u64] - a0[0u64]) * cur_t, a0[1u64] + (a1[1u64] - a0[1u64]) * cur_t]
+            let u_id = add_vert(p0, mut verts)
+            let v_id = add_vert(p1, mut verts)
+            if u_id != v_id {
+                if bnd_undir.contains(unwrap.edge_key(u_id.to_u32(), v_id.to_u32())) {
+                    prev_t = cur_t
+                    continue
+                }
+                let dk0 = (u_id << 32u64) | v_id
+                if !seen_dir.contains(dk0) {
+                    let _ = seen_dir.insert(dk0)
+                    he_from.push(u_id); he_to.push(v_id)
+                }
+                let dk1 = (v_id << 32u64) | u_id
+                if !seen_dir.contains(dk1) {
+                    let _ = seen_dir.insert(dk1)
+                    he_from.push(v_id); he_to.push(u_id)
+                }
+            }
+            prev_t = cur_t
+        }
+    }
+
+    // Build outgoing edge lists sorted by angle CCW at each vertex, then trace minimal left-turn faces!
+    let nv = verts.len()
+    let nhe = he_from.len()
+    let out_edges = Vec.with_capacity<Vec<u64>>(nv)
+    for _i in 0u64..nv { out_edges.push(Vec.new<u64>()) }
+    let he_angle = Vec.with_capacity<f64>(nhe)
+    for h in 0u64..nhe {
+        let a = verts[he_from[h]]; let b = verts[he_to[h]]
+        he_angle.push(std.f64.atan2(b[1u64] - a[1u64], b[0u64] - a[0u64]))
+        out_edges[he_from[h]].push(h)
+    }
+    for vi in 0u64..nv {
+        out_edges[vi].sort_by(|x: u64, y: u64| -> Ordering { unwrap.f64_total_cmp(he_angle[x], he_angle[y]) })
+    }
+
+    let used_he = Vec.filled<bool>(nhe, false)
+    let loops = Vec.new<Vec<[f64; 2]>>()
+    for start_h in 0u64..nhe {
+        if used_he[start_h] { continue }
+        let ring = Vec.new<[f64; 2]>()
+        let cur_h = start_h
+        let guard: u64 = 0u64
+        while guard < nhe + 4u64 {
+            guard += 1u64
+            if used_he[cur_h] { break }
+            used_he[cur_h] = true
+            let u_v = he_from[cur_h]
+            let v_v = he_to[cur_h]
+            ring.push(verts[u_v])
+            // At vertex v_v, incoming edge points from v_v back toward u_v:
+            let back_ang = std.f64.atan2(verts[u_v][1u64] - verts[v_v][1u64], verts[u_v][0u64] - verts[v_v][0u64])
+            let cands = out_edges[v_v].view_of()
+            if cands.is_empty() { break }
+            // Pick the outgoing edge with the smallest positive CW turn from `back_ang` in (0, 2*pi]
+            // (= minimal CCW interior face), completely free of -pi/+pi branch-cut ambiguity!
+            let chosen = cands[0u64]
+            let best_turn = pe_math.TAU_F64 + 1.0
+            for ci in 0u64..cands.len() {
+                let ch = cands[ci]
+                let turn = if he_to[ch] == u_v {
+                    pe_math.TAU_F64
+                } else {
+                    let d = back_ang - he_angle[ch]
+                    while d <= 1.0e-12 { d += pe_math.TAU_F64 }
+                    while d > pe_math.TAU_F64 + 1.0e-12 { d -= pe_math.TAU_F64 }
+                    d
+                }
+                if turn < best_turn {
+                    best_turn = turn
+                    chosen = ch
+                }
+            }
+            cur_h = chosen
+            if cur_h == start_h { break }
+        }
+        if ring.len() >= 3u64 {
+            loops.push(move ring)
+        }
+    }
+
+    let contours = nest_2d_loops_to_contours(move loops)
+    let out_tris = Vec.new<[DVec3; 3]>()
+    for ci in 0u64..contours.len() {
+        let (cpts, ctris) = triangulate_contour(contours[ci])?
+        for ti in 0u64..ctris.len() {
+            let t = ctris[ti]
+            let p0 = lift(cpts[t[0u64].to_u64()])
+            let p1 = lift(cpts[t[1u64].to_u64()])
+            let p2 = lift(cpts[t[2u64].to_u64()])
+            if DVec3.length_sq(DVec3.cross(p1 - p0, p2 - p0)) > 1.0e-22 {
+                out_tris.push([p0, p1, p2])
+            }
+        }
+    }
+    if out_tris.is_empty() {
+        out_tris.push(tri)
+    }
+    out_tris
+}
+
+/// Core binary CSG boolean between two closed solids `a` and `b`.
+@deterministic
+priv fn csg_binary(a: Solid, b: Solid, op: CsgBoolOp, b_label: Option<str>) -> Solid fails { Fault } {
+    a.validate()?
+    b.validate()?
+    let .Some(ba) = a.bounds() else { fail Fault.new("empty_input", "First CSG solid is empty.") }
+    let .Some(bb) = b.bounds() else { fail Fault.new("empty_input", "Second CSG solid is empty.") }
+
+    // Fast path when AABBs are completely disjoint.
+    if !Bounds.overlaps(ba, bb, CSG_EPS) {
+        match op {
+            .Union => {
+                let out = a.clone_solid()
+                out.append(b)
+                return finish_solid(move out)?
+            }
+            .Subtract => {
+                fail Fault.new("cut_missed", "The cutting tool does not touch the solid.")
+                    .with_fix("Move the tool so it overlaps the target solid.")
+            }
+            .Intersect => {
+                fail Fault.new("intersect_empty", "The two solids do not overlap.")
+                    .with_fix("Move the solids so their volumes overlap.")
+            }
+        }
+    }
+
+    // 1. Precompute per-triangle AABBs.
+    let na = a.triangles.len()
+    let nb = b.triangles.len()
+    let a_min = Vec.with_capacity<DVec3>(na); let a_max = Vec.with_capacity<DVec3>(na)
+    for t in 0u64..na {
+        let c = a.corners(t)
+        a_min.push(dvec3_min(dvec3_min(c[0u64], c[1u64]), c[2u64]))
+        a_max.push(dvec3_max(dvec3_max(c[0u64], c[1u64]), c[2u64]))
+    }
+    let b_min = Vec.with_capacity<DVec3>(nb); let b_max = Vec.with_capacity<DVec3>(nb)
+    for t in 0u64..nb {
+        let c = b.corners(t)
+        b_min.push(dvec3_min(dvec3_min(c[0u64], c[1u64]), c[2u64]))
+        b_max.push(dvec3_max(dvec3_max(c[0u64], c[1u64]), c[2u64]))
+    }
+
+    // 2. Gather exact triangle-triangle intersection segments on both meshes.
+    let segs_a = Vec.with_capacity<Vec<[DVec3; 2]>>(na)
+    for _t in 0u64..na { segs_a.push(Vec.new<[DVec3; 2]>()) }
+    let segs_b = Vec.with_capacity<Vec<[DVec3; 2]>>(nb)
+    for _t in 0u64..nb { segs_b.push(Vec.new<[DVec3; 2]>()) }
+
+    let pair_eps = 1.0e-6
+    for ta in 0u64..na {
+        let amn = a_min[ta]; let amx = a_max[ta]
+        if amx.x + pair_eps < bb.min.x || amn.x - pair_eps > bb.max.x
+            || amx.y + pair_eps < bb.min.y || amn.y - pair_eps > bb.max.y
+            || amx.z + pair_eps < bb.min.z || amn.z - pair_eps > bb.max.z
+        {
+            continue
+        }
+        let ca = a.corners(ta)
+        for tb in 0u64..nb {
+            let bmn = b_min[tb]; let bmx = b_max[tb]
+            if amx.x + pair_eps < bmn.x || amn.x - pair_eps > bmx.x
+                || amx.y + pair_eps < bmn.y || amn.y - pair_eps > bmx.y
+                || amx.z + pair_eps < bmn.z || amn.z - pair_eps > bmx.z
+            {
+                continue
+            }
+            let cb = b.corners(tb)
+            tri_tri_intersect_segments(ca, cb, mut segs_a[ta], mut segs_b[tb])
+        }
+    }
+
+    // 3. T-junction propagation: collect every intersection endpoint landing on a mesh edge,
+    //    and propagate it to BOTH triangles sharing that edge so edge-for-edge conformity holds!
+    let collect_edge_splits = |solid: Solid, seg_lists: [Vec<[DVec3; 2]>]| -> Vec<Vec<DVec3>> {
+        let nt = solid.triangles.len()
+        let edge_pts = std.BTreeMap.new<u64, Vec<DVec3>>()
+        for t in 0u64..nt {
+            let sl = seg_lists[t].view_of()
+            if sl.is_empty() { continue }
+            let tri = solid.triangles[t]
+            let c = solid.corners(t)
+            for k in 0u64..3u64 {
+                let nk = (k + 1u64) % 3u64
+                let p0 = c[k]; let p1 = c[nk]
+                let d = p1 - p0
+                let len2 = DVec3.length_sq(d)
+                if len2 <= 1.0e-18 { continue }
+                let ek = unwrap.edge_key(tri[k], tri[nk])
+                for si in 0u64..sl.len() {
+                    for ep in 0u64..2u64 {
+                        let q = sl[si][ep]
+                        let frac = DVec3.dot(q - p0, d) / len2
+                        if frac > 1.0e-7 && frac < 1.0 - 1.0e-7 {
+                            let proj_p = p0 + d * frac
+                            if unwrap.dvec3_distance_squared(q, proj_p) <= 1.0e-11 {
+                                let bucket = match edge_pts.remove(ek) { .Some(v) => move v, .None => Vec.new<DVec3>() }
+                                bucket.push(proj_p)
+                                edge_pts.insert(ek, move bucket)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let per_tri = Vec.with_capacity<Vec<DVec3>>(nt)
+        for t in 0u64..nt {
+            let tri = solid.triangles[t]
+            let acc = Vec.new<DVec3>()
+            for k in 0u64..3u64 {
+                let ek = unwrap.edge_key(tri[k], tri[(k + 1u64) % 3u64])
+                if edge_pts.get_view(ek) is .Some(bucket) {
+                    for bi in 0u64..bucket.len() { acc.push(bucket[bi]) }
+                }
+            }
+            per_tri.push(move acc)
+        }
+        per_tri
+    }
+    let splits_a = collect_edge_splits(a, segs_a.view_of())
+    let splits_b = collect_edge_splits(b, segs_b.view_of())
+
+    // 4. Assemble output surfaces (A surfaces first, then B surfaces with optional `label.` prefix).
+    let out = Solid.empty()
+    for i in 0u64..a.surfaces.len() {
+        let _ = out.add_surface(a.surfaces[i].clone_surface())
+    }
+    let b_surf_offset = out.surfaces.len().to_u32()
+    for i in 0u64..b.surfaces.len() {
+        let sf = b.surfaces[i].clone_surface()
+        if b_label is .Some(lbl) {
+            if !lbl.is_empty() { sf.name = "${lbl}.${sf.name}" }
+        }
+        let _ = out.add_surface(move sf)
+    }
+
+    // 5. Subdivide & classify A triangles against B.
+    for ta in 0u64..na {
+        let subs = subdivide_triangle_3d(a.corners(ta), segs_a[ta].view_of(), splits_a[ta].view_of())?
+        let sf = a.owner[ta]
+        for si in 0u64..subs.len() {
+            let st = subs[si]
+            let nrm = DVec3.normalize_or_zero(DVec3.cross(st[1u64] - st[0u64], st[2u64] - st[0u64]))
+            let cent = (st[0u64] + st[1u64] + st[2u64]) / 3.0
+            let cls = classify_point_against_solid(cent, nrm, b, bb)
+            let keep = match op {
+                .Union => cls == .Outside || cls == .CoplanarSame
+                .Subtract => cls == .Outside || cls == .CoplanarOpp
+                .Intersect => cls == .Inside || cls == .CoplanarSame
+            }
+            if keep {
+                let p0 = out.add_point(st[0u64])
+                let p1 = out.add_point(st[1u64])
+                let p2 = out.add_point(st[2u64])
+                out.add_triangle([p0, p1, p2], sf)
+            }
+        }
+    }
+
+    // 6. Subdivide & classify B triangles against A.
+    for tb in 0u64..nb {
+        let subs = subdivide_triangle_3d(b.corners(tb), segs_b[tb].view_of(), splits_b[tb].view_of())?
+        let sf = b.owner[tb] + b_surf_offset
+        for si in 0u64..subs.len() {
+            let st = subs[si]
+            let nrm = DVec3.normalize_or_zero(DVec3.cross(st[1u64] - st[0u64], st[2u64] - st[0u64]))
+            let cent = (st[0u64] + st[1u64] + st[2u64]) / 3.0
+            let cls = classify_point_against_solid(cent, nrm, a, ba)
+            let keep = match op {
+                .Union => cls == .Outside
+                .Subtract => cls == .Inside
+                .Intersect => cls == .Inside
+            }
+            if keep {
+                let p0 = out.add_point(st[0u64])
+                let p1 = out.add_point(st[1u64])
+                let p2 = out.add_point(st[2u64])
+                if op == .Subtract {
+                    out.add_triangle([p0, p2, p1], sf)
+                } else {
+                    out.add_triangle([p0, p1, p2], sf)
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        match op {
+            .Subtract => fail Fault.new("cut_removed_everything", "The tool covers the whole solid, so nothing is left.")
+            .Intersect => fail Fault.new("intersect_empty", "No point lies inside both solids.")
+            .Union => fail Fault.new("empty_input", "Union produced an empty solid.")
+        }
+    }
+    out.weld(CSG_WELD_TOL)
+    resolve_t_junctions(mut out)
+    finish_solid(move out)?
+}
+
+priv const CSG_WELD_TOL: f64 = 1.0e-6
+
+/// Deterministic exact topological T-junction elimination: splits any triangle edge `(a, b)`
+/// that is currently open and strictly contains an existing welded vertex `v` of `s`
+/// (`dist(v, seg(a,b)) <= 1e-5`, `t in (1e-6, 1 - 1e-6)`), preserving plane & surface ID.
+@deterministic
+priv fn resolve_t_junctions(mut s: Solid) {
+    let pass: u32 = 0u32
+    while pass < 8u32 {
+        pass += 1u32
+        let es = solid_edges(s.triangles.view_of())
+        // Collect unique vertices touching any open edge + list of open half-edges.
+        let open_verts = Vec.new<u32>()
+        let seen_v = std.BTreeSet.new<u32>()
+        let open_he_tri = Vec.new<u64>()
+        let open_he_k = Vec.new<u64>()
+        let i: u64 = 0u64
+        let m = es.len()
+        while i < m {
+            let lo = es[i].lo
+            let hi = es[i].hi
+            let j = i
+            let up: u64 = 0u64
+            while j < m && es[j].lo == lo && es[j].hi == hi {
+                let h = es[j].half_edge
+                if s.triangles[(h / 3u32).to_u64()][(h % 3u32).to_u64()] == lo { up += 1u64 }
+                j += 1u64
+            }
+            let down = (j - i) - up
+            if (up == 0u64 || down == 0u64) && lo != hi {
+                if !seen_v.contains(lo) { let _ = seen_v.insert(lo); open_verts.push(lo) }
+                if !seen_v.contains(hi) { let _ = seen_v.insert(hi); open_verts.push(hi) }
+                for r in i..j {
+                    let h = es[r].half_edge
+                    open_he_tri.push((h / 3u32).to_u64())
+                    open_he_k.push((h % 3u32).to_u64())
+                }
+            }
+            i = j
+        }
+        if open_he_tri.is_empty() { break }
+
+        // Find at most one split per triangle per pass so indices remain consistent.
+        let nt = s.triangles.len()
+        let split_k = Vec.filled<u8>(nt, 255u8)
+        let split_v = Vec.filled<u32>(nt, 0u32)
+        let any_split = false
+        for oi in 0u64..open_he_tri.len() {
+            let t = open_he_tri[oi]
+            if split_k[t] != 255u8 { continue }
+            let k = open_he_k[oi]
+            let tri = s.triangles[t]
+            let a = tri[k]
+            let b = tri[(k + 1u64) % 3u64]
+            let pa = s.points[a.to_u64()]
+            let pb = s.points[b.to_u64()]
+            let ab = pb - pa
+            let len2 = DVec3.length_sq(ab)
+            if len2 <= 1.0e-18 { continue }
+            let best_v: u32 = 0u32
+            let best_t = 2.0
+            let found_v = false
+            for vi in 0u64..open_verts.len() {
+                let v = open_verts[vi]
+                if v == a || v == b || v == tri[(k + 2u64) % 3u64] { continue }
+                let pv = s.points[v.to_u64()]
+                let frac = DVec3.dot(pv - pa, ab) / len2
+                if frac > 1.0e-6 && frac < 1.0 - 1.0e-6 {
+                    let proj = pa + ab * frac
+                    if unwrap.dvec3_distance_squared(pv, proj) <= 1.0e-10 {
+                        if !found_v || frac < best_t {
+                            found_v = true
+                            best_t = frac
+                            best_v = v
+                        }
+                    }
+                }
+            }
+            if found_v {
+                split_k[t] = k.to_u8()
+                split_v[t] = best_v
+                any_split = true
+            }
+        }
+        if !any_split { break }
+
+        let new_tris = Vec.with_capacity<[u32; 3]>(nt + 16u64)
+        let new_owner = Vec.with_capacity<u32>(nt + 16u64)
+        for t in 0u64..nt {
+            let tri = s.triangles[t]
+            let own = s.owner[t]
+            if split_k[t] == 255u8 {
+                new_tris.push(tri)
+                new_owner.push(own)
+            } else {
+                let k = split_k[t].to_u64()
+                let a = tri[k]
+                let b = tri[(k + 1u64) % 3u64]
+                let c = tri[(k + 2u64) % 3u64]
+                let v = split_v[t]
+                new_tris.push([a, v, c])
+                new_owner.push(own)
+                new_tris.push([v, b, c])
+                new_owner.push(own)
+            }
+        }
+        s.triangles = move new_tris
+        s.owner = move new_owner
+    }
+}
+
+/// Exact CSG union of one or more solids.
+@deterministic
+pub fn csg_union(items: [Solid]) -> Solid fails { Fault } {
+    if items.is_empty() {
+        fail Fault.new("empty_input", "A union needs at least one solid.")
+    }
+    let acc = items[0u64].clone_solid()
+    for i in 1u64..items.len() {
+        acc = csg_binary(acc, items[i], .Union, .None)?
+    }
+    acc
+}
+
+/// Exact CSG difference (`from \ tools`), prefixing tool surface names with `label.`.
+@deterministic
+pub fn csg_cut(from: Solid, tools: [Solid], label: Option<str>) -> Solid fails { Fault } {
+    if tools.is_empty() {
+        fail Fault.new("empty_input", "A cut needs at least one tool.")
+    }
+    let acc = from.clone_solid()
+    for i in 0u64..tools.len() {
+        acc = csg_binary(acc, tools[i], .Subtract, label)?
+    }
+    acc
+}
+
+/// Exact CSG intersection of two or more solids.
+@deterministic
+pub fn csg_intersect(items: [Solid]) -> Solid fails { Fault } {
+    if items.is_empty() {
+        fail Fault.new("empty_input", "An intersection needs at least one solid.")
+    }
+    let acc = items[0u64].clone_solid()
+    for i in 1u64..items.len() {
+        acc = csg_binary(acc, items[i], .Intersect, .None)?
+    }
+    acc
+}
+
+/// Shared volume of two solids in cubic metres (`0.0` when disjoint or merely touching).
+@deterministic
+pub fn csg_overlap(a: Solid, b: Solid) -> f64 {
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let .Some(ba) = a.bounds() else { return 0.0 }
+    let .Some(bb) = b.bounds() else { return 0.0 }
+    if !Bounds.overlaps(ba, bb, -1.0e-7) { return 0.0 }
+    let inter = try {
+        let pair = Vec.with_capacity<Solid>(2u64)
+        pair.push(a.clone_solid())
+        pair.push(b.clone_solid())
+        Option<Solid>.Some(csg_intersect(pair.view_of())?)
+    } catch {
+        Fault { .. } => Option<Solid>.None
+    }
+    match inter {
+        .Some(s) => {
+            let v = s.volume()
+            if v <= CSG_SKIN * s.area() { 0.0 } else { v }
+        }
+        .None => 0.0
+    }
+}

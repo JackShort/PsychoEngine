@@ -1,0 +1,61 @@
+/// Drag-and-drop predicates, drop-target acceptance, local fraction projection,
+/// and input-means classification.
+/// Matches `crates/interface/src/drag.rs` (`f51dca77f`).
+namespace interface
+
+pub fn props_is_drop_target(props: std.json.Value) -> bool {
+    j_get_flag(props, "dropTarget") || j_has(props, "onDrop")
+}
+
+pub fn props_accepts(target_props: std.json.Value, source_props: std.json.Value) -> bool {
+    let kind = j_get_str(source_props, "dragKind")
+    let acc = j_get(target_props, "accepts")
+    match acc {
+        .Str { value } => match kind { .Some(k) => k == value, .None => false }
+        .List { items } => {
+            match kind {
+                .None => false
+                .Some(k) => {
+                    for i in 0u64..items.len() {
+                        if items.get(i).as_str() is .Some(want) {
+                            if want == k { return true }
+                        }
+                    }
+                    false
+                }
+            }
+        }
+        _ => true
+    }
+}
+
+pub fn node_fraction_at(matrix: Affine2, local_box: Box2, panel_opt: Option<Panel>, p: pe_math.Vec2, is_local: bool) -> Option<[f32; 2]> {
+    if std.f32.abs(matrix.determinant()) <= 1.0e-8f32 { return .None }
+    let pt = if is_local {
+        p
+    } else {
+        match panel_opt {
+            .Some(panel) => match panel.unproject(p) { .Some(l) => l, .None => return .None }
+            .None => p
+        }
+    }
+    let local = matrix.inverse().transform_point2(pt).sub(local_box.lo())
+    let fx = local.x / local_box.width
+    let fy = local.y / local_box.height
+    if std.f32.is_finite(fx) && std.f32.is_finite(fy) {
+        .Some([f32_clamp(fx, 0.0f32, 1.0f32), f32_clamp(fy, 0.0f32, 1.0f32)])
+    } else {
+        .None
+    }
+}
+
+pub fn drag_input_means(e: std.json.Value) -> str {
+    if j_get_str(e, "device") is .Some(dev) {
+        if str_starts_with(dev, "xr-") { return "xr" }
+    }
+    let ty = match j_get_str(e, "type") { .Some(s) => s, .None => "" }
+    if ty == "gamepad" { "gamepad" }
+    else if ty == "key" || ty == "keydown" { "keyboard" }
+    else if str_starts_with(ty, "touch") { "touch" }
+    else { "pointer" }
+}

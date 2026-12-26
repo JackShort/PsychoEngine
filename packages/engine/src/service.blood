@@ -1,0 +1,694 @@
+/// Unified process-independent authoring `EngineService` dispatcher enforcing actor scope,
+/// `pe_plugin.GrantSet` ceilings, idempotency receipts, compare-and-swap revisions, plugin
+/// commands, and pure-Venom metered execution matching `crates/engine/src/service.rs`.
+namespace engine
+
+pub struct EngineService {
+    pub actor: str
+    pub allowed_grants: pe_plugin.GrantSet
+    pub store: ProjectStore
+    pub plugins: EnginePluginHost
+    pub toolsets: ToolsetState
+    pub jobs: JobQueue
+    pub evidence: EvidenceStore
+    pub runner: RunnerHost
+    pub live: LiveSessionHost
+    pub library: AssetLibrary
+    pub fab_consent: Option<FabConsentRecord>
+}
+
+pub fn EngineService.local(root_label: str, initial: Project) -> EngineService {
+    EngineService {
+        actor: "local"
+        allowed_grants: pe_plugin.GrantSet.all()
+        store: ProjectStore.open_in_memory(root_label, initial, "local")
+        plugins: EnginePluginHost.new()
+        toolsets: ToolsetState.new()
+        jobs: JobQueue.new()
+        evidence: EvidenceStore.new()
+        runner: RunnerHost.new()
+        live: LiveSessionHost.new()
+        library: AssetLibrary.new()
+        fab_consent: .None
+    }
+}
+
+pub fn EngineService.with_actor_and_grants(
+    actor: str,
+    allowed_grants: pe_plugin.GrantSet,
+    root_label: str,
+    initial: Project,
+) -> EngineService {
+    EngineService {
+        actor: actor.clone()
+        allowed_grants
+        store: ProjectStore.open_in_memory(root_label, initial, actor)
+        plugins: EnginePluginHost.new()
+        toolsets: ToolsetState.new()
+        jobs: JobQueue.new()
+        evidence: EvidenceStore.new()
+        runner: RunnerHost.new()
+        live: LiveSessionHost.new()
+        library: AssetLibrary.new()
+        fab_consent: .None
+    }
+}
+
+/// Dispatches a registered `pe_plugin.AuthorPlugin` command through the service's session & `Grant` gate!
+pub fn EngineService.call_plugin<P: pe_plugin.AuthorPlugin>(
+    mut svc: EngineService,
+    plugin: P,
+    op: str,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let args = parse_json_obj(args_json)?
+    let sid = j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    if !sess.active {
+        return .Err(EngineFault.new("session_closed", "Session is already closed"))
+    }
+    let effective = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    let head_rev = svc.store.branch_head(sess.branch)?
+    svc.plugins.dispatch<P>(plugin, effective, head_rev, op, args_json)
+}
+
+/// Dispatches any built-in registry operation with full `Grant` checking and idempotency receipts.
+pub fn EngineService.call(
+    mut svc: EngineService,
+    op: str,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let _ = check_id(svc.actor)?
+    let args = parse_json_obj(args_json)?
+    let .Some(spec) = find_builtin_command(op) else {
+        if missing_plugin_for_operation(op) is .Some(plugin_id) {
+            return .Err(EngineFault.with_detail(
+                "missing_plugin",
+                "operation '${op}' requires the '${plugin_id}' plugin",
+                "{\"operation\":\"${op}\",\"plugin\":\"${plugin_id}\"}",
+            ))
+        }
+        return .Err(EngineFault.new("unknown_operation", "unknown operation '${op}'"))
+    }
+
+    // 1. Session-free catalog & discovery operations
+    if op == "guide" {
+        let topic = match j_opt_str(args, "topic") { .Some(t) => t, .None => "start" }
+        return guide_topic_json(topic)
+    }
+    if op == "describe" {
+        return describe_topic_json(j_req_str(args, "name")?)
+    }
+    if op == "search" {
+        let q = match j_opt_str(args, "query") { .Some(s) => s, .None => "" }
+        let lim = j_opt_u64(args, "limit", 25u64)?
+        return .Ok(search_registry_json(q, lim))
+    }
+    if op == "material.presets" {
+        return .Ok(material_presets_json())
+    }
+    if op == "capabilities" {
+        let gnames = grant_set_names(svc.allowed_grants)
+        let jb = JsonOut.with_capacity(512u64)
+        jb.push_raw("{\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"grants\":")
+        jb.push_str_list(gnames.view_of())
+        jb.push_raw(",\"schema\":")
+        jb.push_str(registry_schema_digest())
+        jb.push_raw(",\"version\":")
+        jb.push_str(ENGINE_VERSION)
+        jb.push_raw(",\"protocol\":")
+        jb.push_u64(ENGINE_API.to_u64())
+        jb.push_raw(",\"commands\":")
+        jb.push_u64(builtin_commands().len() + svc.plugins.commands.len())
+        jb.push_raw(",\"language\":\"Venom (pe-script + --fuel)\",\"targets\":[\"webgpu\",\"headless\"],\"authoring\":")
+        jb.push_raw(author_budget_profiles_json())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if op == "sdk.types" {
+        let decl = "// PsychoEngine Pure-Venom Authoring SDK\n// pub fn run(state: str, input: str) -> Result<str, str>\n// pub fn step(state: str, input: str) -> Result<str, str>\n"
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"schema\":")
+        jb.push_str(registry_schema_digest())
+        jb.push_raw(",\"declarations\":")
+        jb.push_str(decl)
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if op == "schema.list" {
+        return .Ok("{\"components\":[\"Transform\",\"Camera\",\"Visual\",\"Light\",\"Body\",\"Audio\",\"Animation\"],\"ops\":${describe_patch_ops_json()},\"schema\":${ENGINE_API}}")
+    }
+    if op == "schema.describe" {
+        let name = j_req_str(args, "name")?
+        return .Ok("{\"name\":\"${name}\",\"version\":1,\"class\":\"builtin\",\"schema\":{\"type\":\"object\"}}")
+    }
+    if op == "session.open" {
+        let req_grants = match args.get_view("capabilities") {
+            .Some(.List { .. }) => parse_grant_set(j_opt_str_list(args, "capabilities").view_of())?
+            _ => {
+                // Default excludes Acquire & Native unless explicitly requested (matches store.rs!)
+                let base = pe_plugin.GrantSet.empty().with(.Read).with(.Stage).with(.Commit).with(.Execute)
+                pe_plugin.GrantSet { bits: base.bits & svc.allowed_grants.bits }
+            }
+        }
+        let branch_opt = j_opt_str(args, "branch")
+        let from_branch = match j_opt_str(args, "from") { .Some(f) => f, .None => "main" }
+        let (_sess, info) = svc.store.open_session(svc.actor, branch_opt, from_branch, req_grants, svc.allowed_grants)?
+        return .Ok(info)
+    }
+    if op == "session.list" {
+        let include_closed = j_opt_bool(args, "closed", false)
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"sessions\":[")
+        let count: u64 = 0u64
+        for i in 0u64..svc.store.sessions.len() {
+            if svc.store.sessions.val_at_view(i) is .Some(s) {
+                if s.actor == svc.actor && (s.active || include_closed) {
+                    let h = match svc.store.branch_head(s.branch) { .Ok(r) => r, .Err(_) => "" }
+                    if count > 0u64 { jb.push_byte(44u8) }
+                    jb.push_raw(s.info_json(h))
+                    count += 1u64
+                }
+            }
+        }
+        jb.push_raw("],\"actor\":")
+        jb.push_str(svc.actor)
+        jb.push_raw(",\"schemaDigest\":")
+        jb.push_str(registry_schema_digest())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+
+    // 2. Session-scoped operations: authenticate session + enforce Grant matrix!
+    let sid = j_req_str(args, "session")?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    // Narrow session grants by service ceiling
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+
+    if op == "session.close" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        svc.jobs.cancel_session_jobs(sid)
+        let out = svc.store.close_session(svc.actor, sid)?
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+
+    if spec.grant is .Some(req_g) {
+        sess.require_grant(req_g)?
+    }
+
+    let head_rev = svc.store.branch_head(sess.branch)?
+    let selected_rev = match j_opt_str(args, "revision") { .Some(r) => r, .None => head_rev.clone() }
+
+    if op == "session.attach" {
+        return .Ok(sess.info_json(head_rev))
+    }
+
+    // Toolset operations
+    if op == "toolset.list" {
+        let loaded = svc.toolsets.domains_for(sid)
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"session\":")
+        jb.push_str(sid)
+        jb.push_raw(",\"loaded\":")
+        jb.push_str_list(loaded.view_of())
+        jb.push_raw(",\"domains\":")
+        let all_d = all_known_domains()
+        jb.push_str_list(all_d.view_of())
+        jb.push_raw(",\"schema\":")
+        jb.push_str(registry_schema_digest())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if op == "toolset.load" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let doms = j_opt_str_list(args, "domains")
+        let loaded = svc.toolsets.load_domains(sid, doms.view_of())?
+        let jb = JsonOut.with_capacity(192u64)
+        jb.push_raw("{\"session\":"); jb.push_str(sid); jb.push_raw(",\"loaded\":"); jb.push_str_list(loaded.view_of()); jb.push_byte(125u8)
+        let out = jb.into_str()
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "toolset.unload" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let doms = j_opt_str_list(args, "domains")
+        let loaded = svc.toolsets.unload_domains(sid, doms.view_of())
+        let jb = JsonOut.with_capacity(192u64)
+        jb.push_raw("{\"session\":"); jb.push_str(sid); jb.push_raw(",\"loaded\":"); jb.push_str_list(loaded.view_of()); jb.push_byte(125u8)
+        let out = jb.into_str()
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+
+    // Store read operations
+    if op == "branch.list" {
+        return .Ok(svc.store.branches_json())
+    }
+    if op == "revision.list" {
+        let rows = svc.store.history_rows(selected_rev)?
+        let lim = j_opt_u64(args, "limit", 25u64)?
+        let page = paginate_rows(rows.view_of(), selected_rev, j_opt_str(args, "cursor"), lim)?
+        return .Ok(page.to_json())
+    }
+    if op == "events.read" {
+        let after = j_opt_u64(args, "after", 0u64)?
+        let lim = j_opt_u64(args, "limit", 32u64)?
+        return .Ok(svc.store.read_events_json(after, lim))
+    }
+    if op == "project.inspect" {
+        let p = svc.store.read_revision(selected_rev)?
+        let s_keys = p.scripts.keys_cloned()
+        let a_keys = p.assets.keys_cloned()
+        let m_keys = p.materials.keys_cloned()
+        let jb = JsonOut.with_capacity(512u64)
+        jb.push_raw("{\"id\":")
+        jb.push_str(p.game.id)
+        jb.push_raw(",\"name\":")
+        jb.push_str(p.game.name)
+        jb.push_raw(",\"scene\":")
+        jb.push_str(p.scene.scene)
+        jb.push_raw(",\"revision\":")
+        jb.push_str(selected_rev)
+        jb.push_raw(",\"entities\":")
+        jb.push_u64(p.scene.entities.len())
+        jb.push_raw(",\"tree\":")
+        jb.push_str(p.fingerprint())
+        jb.push_raw(",\"scripts\":")
+        jb.push_str_list(s_keys.view_of())
+        jb.push_raw(",\"assets\":")
+        jb.push_str_list(a_keys.view_of())
+        jb.push_raw(",\"materials\":")
+        jb.push_str_list(m_keys.view_of())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if op == "project.validate" {
+        let p = svc.store.read_revision(selected_rev)?
+        let issues = p.validate_issues()
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"verdict\":")
+        jb.push_str(if issues.is_empty() { "pass" } else { "fail" })
+        jb.push_raw(",\"issues\":")
+        jb.push_str_list(issues.view_of())
+        jb.push_raw(",\"revision\":")
+        jb.push_str(selected_rev)
+        jb.push_raw(",\"entities\":")
+        jb.push_u64(p.scene.entities.len())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if op == "project.files" || op == "dependencies.list" {
+        let p = svc.store.read_revision(selected_rev)?
+        let g = DependencyGraph.from_project(p)
+        let rows = Vec.new<str>()
+        for i in 0u64..g.nodes.len() {
+            if g.nodes.val_at_view(i) is .Some(n) {
+                if op == "project.files" && n.kind != "file" { continue }
+                rows.push(n.to_json())
+            }
+        }
+        let lim = j_opt_u64(args, "limit", 50u64)?
+        let page = paginate_rows(rows.view_of(), selected_rev, j_opt_str(args, "cursor"), lim)?
+        return .Ok(page.to_json())
+    }
+    if op == "dependencies.walk" {
+        let p = svc.store.read_revision(selected_rev)?
+        let g = DependencyGraph.from_project(p)
+        let target = j_req_str(args, "id")?
+        let dir = match j_opt_str(args, "direction") { .Some(d) => d, .None => "users" }
+        let users = dir == "users"
+        let depth = j_opt_u64(args, "depth", 64u64)?
+        let walked = g.walk(target, users, depth)?
+        let jb = JsonOut.with_capacity(512u64)
+        jb.push_raw("{\"root\":")
+        jb.push_str(target)
+        jb.push_raw(",\"direction\":")
+        jb.push_str(dir)
+        jb.push_raw(",\"rows\":[")
+        for i in 0u64..walked.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw(walked[i].to_json())
+        }
+        jb.push_raw("]}")
+        return .Ok(jb.into_str())
+    }
+    if op == "revision.diff" {
+        let base_rev = j_req_str(args, "base")?
+        let p_before = svc.store.read_revision(base_rev)?
+        let p_after = svc.store.read_revision(selected_rev)?
+        let rows = diff_projects(p_before, p_after)?
+        let inv = invalidated_subsystems(p_before, p_after, rows.view_of())
+        let row_strs = Vec.with_capacity<str>(rows.len())
+        for i in 0u64..rows.len() { row_strs.push(rows[i].to_json()) }
+        let jb = JsonOut.with_capacity(512u64)
+        jb.push_raw("{\"base\":")
+        jb.push_str(base_rev)
+        jb.push_raw(",\"revision\":")
+        jb.push_str(selected_rev)
+        jb.push_raw(",\"changes\":")
+        jb.push_u64(rows.len())
+        jb.push_raw(",\"invalidated\":")
+        jb.push_str_list(inv.view_of())
+        jb.push_raw(",\"diff\":[")
+        for i in 0u64..row_strs.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw(row_strs[i])
+        }
+        jb.push_raw("]}")
+        return .Ok(jb.into_str())
+    }
+    if op == "scene.query" {
+        let p = svc.store.read_revision(selected_rev)?
+        return query_scene_entities(p, selected_rev, args)
+    }
+    if op == "script.read" {
+        let p = svc.store.read_revision(selected_rev)?
+        let script_id = j_req_str(args, "id")?
+        let .Some(src) = p.scripts.get_view(script_id) else {
+            return .Err(EngineFault.new("not_found", "unknown script '${script_id}'"))
+        }
+        let jb = JsonOut.with_capacity(src.len() + 64u64)
+        jb.push_raw("{\"revision\":")
+        jb.push_str(selected_rev)
+        jb.push_raw(",\"id\":")
+        jb.push_str(script_id)
+        jb.push_raw(",\"source\":")
+        jb.push_str(src.to_owned())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if op == "asset.list" {
+        let p = svc.store.read_revision(selected_rev)?
+        return .Ok(source_usage_json(p))
+    }
+    if op == "material.bake" {
+        let slot = (j_opt_u64(args, "slot", 1u64)?).to_u32()
+        let edge = (j_opt_u64(args, "edge", 16u64)?).to_u32()
+        let baked = bake_material_tile(slot, edge, 140u8, 120u8, 100u8, 160u8, 32u8)?
+        return .Ok("{\"slot\":${baked.slot},\"edge\":${baked.edge},\"bc7Bytes\":${baked.bc7_bytes},\"astcBytes\":${baked.astc_bytes},\"etc2Bytes\":${baked.etc2_bytes},\"bc7Digest\":\"${baked.bc7_digest}\"}")
+    }
+    if op == "grade.inspect" {
+        let p = svc.store.read_revision(selected_rev)?
+        return .Ok(inspect_grading(p, selected_rev))
+    }
+    if op == "level.inspect" {
+        let p = svc.store.read_revision(selected_rev)?
+        return .Ok(inspect_levels(p, selected_rev))
+    }
+    if op == "kit.list" {
+        let p = svc.store.read_revision(selected_rev)?
+        let keys = p.kits.keys_cloned()
+        let jb = JsonOut.with_capacity(128u64)
+        jb.push_raw("{\"revision\":"); jb.push_str(selected_rev); jb.push_raw(",\"kits\":"); jb.push_str_list(keys.view_of()); jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+
+    // Mutating branch/revision/scene operations
+    if op == "branch.fork" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = svc.store.fork_branch(sess, j_req_str(args, "name")?, j_opt_str(args, "revision"), j_opt_bool(args, "shared", false))?
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "branch.merge" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let msg = match j_opt_str(args, "message") { .Some(m) => m, .None => "branch.merge" }
+        let (rev, common) = svc.store.merge_branch(sess, j_req_str(args, "from")?, msg)?
+        let out = "{\"revision\":\"${rev.id}\",\"common\":\"${common}\",\"tree\":\"${rev.tree}\"}"
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "revision.revert" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let target = j_req_str(args, "revision")?
+        let msg = match j_opt_str(args, "message") { .Some(m) => m, .None => "revision.revert" }
+        let rev = svc.store.revert_revision(sess, target, msg)?
+        let out = "{\"revision\":\"${rev.id}\",\"reverted\":\"${target}\",\"tree\":\"${rev.tree}\"}"
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "branch.undo" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let new_head = svc.store.undo(sess)?
+        let out = "{\"branch\":\"${sess.branch}\",\"revision\":\"${new_head}\"}"
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "branch.redo" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let new_head = svc.store.redo(sess)?
+        let out = "{\"branch\":\"${sess.branch}\",\"revision\":\"${new_head}\"}"
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "scene.plan" || op == "scene.patch" || op == "tx.stage" {
+        let dry_run = op == "scene.plan" || j_opt_bool(args, "dryRun", false)
+        let staged = op == "tx.stage" || j_opt_bool(args, "stage", false)
+        if !dry_run {
+            let key = extract_request_key(args)?
+            let rhash = request_hash(args_json)
+            if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+            let base = j_req_str(args, "base")?
+            let orig = svc.store.read_revision(base)?
+            let cand = orig.clone_project()
+            let details = apply_patch_batch(mut cand, args)?
+            let rows = diff_projects(orig, cand)?
+            let inv = invalidated_subsystems(orig, cand, rows.view_of())
+            if staged {
+                let rec = svc.store.stage_tree(sess, base, cand)?
+                let jb = JsonOut.with_capacity(256u64)
+                jb.push_raw("{\"stageId\":"); jb.push_str(rec.id)
+                jb.push_raw(",\"base\":"); jb.push_str(base)
+                jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
+                jb.push_raw(",\"invalidated\":"); jb.push_str_list(inv.view_of())
+                jb.push_raw(",\"details\":"); jb.push_raw(details); jb.push_byte(125u8)
+                let out = jb.into_str()
+                svc.store.save_receipt(svc.actor, op, key, rhash, out)
+                return .Ok(out)
+            }
+            let msg = match j_opt_str(args, "message") { .Some(m) => m, .None => op.clone() }
+            let rev = svc.store.commit_tree(sess, base, .None, cand, msg)?
+            let jb = JsonOut.with_capacity(256u64)
+            jb.push_raw("{\"revision\":"); jb.push_str(rev.id)
+            jb.push_raw(",\"base\":"); jb.push_str(base)
+            jb.push_raw(",\"tree\":"); jb.push_str(rev.tree)
+            jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
+            jb.push_raw(",\"invalidated\":"); jb.push_str_list(inv.view_of())
+            jb.push_raw(",\"details\":"); jb.push_raw(details); jb.push_byte(125u8)
+            let out = jb.into_str()
+            svc.store.save_receipt(svc.actor, op, key, rhash, out)
+            return .Ok(out)
+        }
+        let base = j_req_str(args, "base")?
+        let orig = svc.store.read_revision(base)?
+        let cand = orig.clone_project()
+        let details = apply_patch_batch(mut cand, args)?
+        let rows = diff_projects(orig, cand)?
+        let inv = invalidated_subsystems(orig, cand, rows.view_of())
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"dryRun\":true,\"base\":"); jb.push_str(base)
+        jb.push_raw(",\"changes\":"); jb.push_u64(rows.len())
+        jb.push_raw(",\"invalidated\":"); jb.push_str_list(inv.view_of())
+        jb.push_raw(",\"tree\":"); jb.push_str(cand.fingerprint())
+        jb.push_raw(",\"details\":"); jb.push_raw(details); jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if op == "tx.commit" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let st_id = j_req_str(args, "stageId")?
+        let msg = match j_opt_str(args, "message") { .Some(m) => m, .None => "tx.commit" }
+        let rev = svc.store.commit_stage(sess, st_id, msg)?
+        let out = "{\"revision\":\"${rev.id}\",\"stageId\":\"${st_id}\",\"tree\":\"${rev.tree}\"}"
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+
+    // Build / jobs
+    if op == "build.plan" {
+        let p = svc.store.read_revision(selected_rev)?
+        let rights_ok = check_distribution_rights(p) is .Ok(_)
+        return .Ok("{\"revision\":\"${selected_rev}\",\"deliverable\":${if rights_ok { "true" } else { "false" }},\"entities\":${p.scene.entities.len()},\"wire\":\"${WIRE_FORMAT}\"}")
+    }
+    if op == "build.create" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let job = svc.jobs.enqueue(svc.actor, sid, selected_rev, op, args_json)?
+        let out = job.to_json()
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "job.list" {
+        return .Ok(svc.jobs.list_for_session_json(sid))
+    }
+    if op == "job.status" {
+        let jid = j_req_str(args, "id")?
+        let .Some(j) = svc.jobs.jobs.get_view(jid) else {
+            return .Err(EngineFault.new("unknown_job", "unknown job '${jid}'"))
+        }
+        return .Ok(j.to_json())
+    }
+    if op == "job.cancel" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let j = svc.jobs.cancel_job(sid, j_req_str(args, "id")?)?
+        let out = j.to_json()
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+
+    // Headless simulation runner, QA, triage, preview, evidence, live
+    if op == "run.start" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let seed = (j_opt_u64(args, "seed", 1u64)?).to_u32()
+        let seat = (j_opt_u64(args, "seat", 0u64)?).to_u8()
+        let (_rid, info) = svc.runner.start_echo_run(sid, selected_rev, seed, seat, 3600u32)?
+        svc.store.save_receipt(svc.actor, op, key, rhash, info)
+        return .Ok(info)
+    }
+    if op == "run.input" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let rid = j_req_str(args, "run")?
+        let cid = j_req_str(args, "id")?
+        let tk = (j_opt_u64(args, "tick", 0u64)?).to_u32()
+        let seat = (j_opt_u64(args, "seat", 0u64)?).to_u8()
+        let inp = match j_field_json(args, "input") { .Some(s) => s, .None => "{}" }
+        let out = svc.runner.schedule_input(sid, rid, cid, tk, seat, inp)?
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "run.step" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let rid = j_req_str(args, "run")?
+        let ticks = (j_opt_u64(args, "ticks", 1u64)?).to_u32()
+        let out = svc.runner.step_run(sid, rid, ticks)?
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "run.seek" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let rid = j_req_str(args, "run")?
+        let target = (j_opt_u64(args, "tick", 0u64)?).to_u32()
+        let out = svc.runner.seek_run(sid, rid, target)?
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "run.fork" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let rid = j_req_str(args, "run")?
+        let tk = (j_opt_u64(args, "tick", 0u64)?).to_u32()
+        let (_new_id, info) = svc.runner.fork_run(sid, rid, tk)?
+        svc.store.save_receipt(svc.actor, op, key, rhash, info)
+        return .Ok(info)
+    }
+    if op == "run.inspect" {
+        return svc.runner.inspect_run(sid, j_req_str(args, "run")?)
+    }
+    if op == "qa.check" {
+        let rep = run_echo_qa_checks(j_opt_str(args, "route"))?
+        return .Ok(rep.to_json())
+    }
+    if op == "profile.triage" {
+        let ticks = (j_opt_u64(args, "ticks", 60u64)?).to_u32()
+        let rep = run_profile_triage(ticks)?
+        return .Ok(rep.to_json())
+    }
+    if op == "render.capture" {
+        let p = svc.store.read_revision(selected_rev)?
+        let w = (j_opt_u64(args, "width", 320u64)?).to_u32()
+        let h = (j_opt_u64(args, "height", 180u64)?).to_u32()
+        let frames = (j_opt_u64(args, "frames", 3u64)?).to_u32()
+        let skey = compute_preview_cook_key(p, w, h)
+        let req = PreviewRequest {
+            id: svc.store.mint_token("cap")
+            session_id: sid.clone()
+            revision: selected_rev
+            stage_key: skey
+            worker_dir: "/tmp/pe-preview-${sid}"
+            width: w
+            height: h
+            frames
+            graphics_memory_mib: .None
+            self_test: false
+            camera_eye: [0.0f32, 8.0f32, 16.0f32]
+            camera_target: [0.0f32, 1.0f32, 0.0f32]
+        }
+        return .Ok(req.to_json())
+    }
+    if op == "artifact.list" {
+        let lim = j_opt_u64(args, "limit", 25u64)?
+        return svc.evidence.list_json(j_opt_str(args, "kind"), lim, j_opt_str(args, "cursor"))
+    }
+    if op == "artifact.read" {
+        let off: Option<u64> = match args.get_view("offset") {
+            .Some(_) => .Some(j_opt_u64(args, "offset", 0u64)?)
+            .None => .None
+        }
+        let bcnt: Option<u64> = match args.get_view("bytes") {
+            .Some(_) => .Some(j_opt_u64(args, "bytes", 65536u64)?)
+            .None => .None
+        }
+        return svc.evidence.read_artifact_json(j_req_str(args, "id")?, off, bcnt)
+    }
+    if op == "evidence.pin" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = svc.evidence.pin(j_req_str(args, "id")?, j_opt_bool(args, "pinned", true))?
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "runtime.draft" {
+        let from_build = j_req_str(args, "fromBuild")?
+        let rev = j_req_str(args, "revision")?
+        let outcome = svc.live.drafts.create_draft(svc.store, svc.jobs, from_build, rev, .None)?
+        return .Ok(outcome.to_json())
+    }
+    if op == "runtime.open" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let editable = j_opt_bool(args, "editable", false)
+        let inst = svc.live.open_instance(sid, selected_rev, editable, true, "{}")
+        let out = inst.info_json()
+        svc.store.save_receipt(svc.actor, op, key, rhash, out)
+        return .Ok(out)
+    }
+    if op == "runtime.list" {
+        return .Ok(svc.live.list_json(sid))
+    }
+
+    .Err(EngineFault.new("unknown_operation", "operation '${op}' has no handler"))
+}

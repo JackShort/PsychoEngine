@@ -1,0 +1,725 @@
+/// Modular propulsion, aerofoils, submerged control surfaces, and hover cushions.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/parts.rs` (`f51dca77f`).
+/// Supports all 6 part kinds (`THRUSTER`, `WING`, `AIR_PROP`, `SCREW`, `RUDDER`,
+/// `HOVER`) with propwash linking, `AtmosphereField` wind sampling, `WaterField`
+/// automatic marine coupling (with explicit `setMedium` precedence), and physics
+/// hover probes + dynamic reaction forces.
+namespace pe_vehicles
+
+@deterministic
+@inline
+priv fn is_water_part(kind: u32) -> bool {
+    kind == PART_SCREW || kind == PART_RUDDER
+}
+
+@deterministic
+pub fn parts_slot_index(parts: PartsEntry, part_id: u32) -> Option<u64> {
+    let cnt = parts.config.count.to_u64()
+    let n = if cnt < parts.config.ids.len() { cnt } else { parts.config.ids.len() }
+    for i in 0u64..n {
+        if parts.config.ids[i] == part_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn parts_reset(mut entry: VehicleEntry) {
+    let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+    if p_opt is .Some(p) {
+        if p.config.count > 0u32 {
+            for i in 0u64..p.config.controls.len() { p.config.controls[i] = [0.0f32, 0.0f32] }
+            for i in 0u64..p.runtime.applied.len() { p.runtime.applied[i] = [0.0f32, 0.0f32] }
+            for i in 0u64..p.runtime.motion.len() { p.runtime.motion[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+            for i in 0u64..p.runtime.provider.len() { p.runtime.provider[i] = 0u32 }
+            for i in 0u64..p.runtime.input_tick.len() { p.runtime.input_tick[i] = 0u32 }
+        }
+        entry.parts = .Some(move p)
+    }
+}
+
+pub fn cmd_set_channels(
+    mut entry: VehicleEntry,
+    tick: u32,
+    owner: u32,
+    mask: u32,
+    values: [[f32; 2]],
+) -> u32 {
+    let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+    let .Some(p) = p_opt else { return 1u32 }
+    let count = p.config.count.to_u64()
+    if owner != p.config.owner { entry.parts = .Some(move p); return 2u32 }
+    if mask == 0u32 || (count < 32u64 && (mask >> count.to_u32()) != 0u32) {
+        entry.parts = .Some(move p)
+        return 3u32
+    }
+    let active_bits = if count < 32u64 { count } else { 32u64 }
+    for i in 0u64..active_bits {
+        if (mask & (1u32 << i.to_u32())) != 0u32 {
+            if !p.config.is_slot_active(i) { entry.parts = .Some(move p); return 3u32 }
+            if i >= values.len() { entry.parts = .Some(move p); return 6u32 }
+            if !arr2_in_range(values[i], -1.0f32, 1.0f32) { entry.parts = .Some(move p); return 6u32 }
+        }
+    }
+    p.config.ensure_len()
+    p.runtime.ensure_len(count)
+    for i in 0u64..active_bits {
+        if (mask & (1u32 << i.to_u32())) != 0u32 {
+            let pair = values[i]
+            p.config.controls[i] = [norm_f32(pair[0u64]), norm_f32(pair[1u64])]
+            p.runtime.input_tick[i] = tick
+        }
+    }
+    entry.parts = .Some(move p)
+    0u32
+}
+
+pub fn cmd_set_inputs(
+    mut entry: VehicleEntry,
+    tick: u32,
+    part_id: u32,
+    owner: u32,
+    value: [f32; 2],
+) -> u32 {
+    if !arr2_in_range(value, -1.0f32, 1.0f32) { return 6u32 }
+    let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+    let .Some(p) = p_opt else { return 1u32 }
+    let .Some(j) = parts_slot_index(p, part_id) else { entry.parts = .Some(move p); return 1u32 }
+    if owner != p.config.owner { entry.parts = .Some(move p); return 2u32 }
+    if !p.config.is_slot_active(j) { entry.parts = .Some(move p); return 3u32 }
+    let count = p.config.count.to_u64()
+    p.config.ensure_len()
+    p.runtime.ensure_len(count)
+    p.config.controls[j] = [norm_f32(value[0u64]), norm_f32(value[1u64])]
+    p.runtime.input_tick[j] = tick
+    entry.parts = .Some(move p)
+    0u32
+}
+
+pub fn cmd_set_medium(
+    mut entry: VehicleEntry,
+    tick: u32,
+    part_id: u32,
+    provider: u32,
+    stamp: u32,
+    height: f32,
+    velocity: [f32; 3],
+    wetness: f32,
+    water_sample: bool,
+) -> u32 {
+    if !in_range_f32(height, -100_000.0f32, 100_000.0f32)
+        || !arr3_in_range(velocity, -1000.0f32, 1000.0f32)
+        || !in_range_f32(wetness, 0.0f32, 1.0f32)
+        || provider > MEDIUM_VACUUM
+    {
+        return 6u32
+    }
+    if stamp > tick
+        || (water_sample && (provider == MEDIUM_ATMOSPHERE || provider == MEDIUM_VACUUM))
+        || (!water_sample && (provider == MEDIUM_WATER || provider == MEDIUM_OCEAN))
+    {
+        return 4u32
+    }
+    let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+    let .Some(p) = p_opt else { return 1u32 }
+    let count = p.config.count.to_u64()
+    p.config.ensure_len()
+    p.runtime.ensure_len(count)
+    let kinds_out = clone_u32_vec(p.runtime.provider.view_of())
+    let stamps = clone_u32_vec(p.runtime.stamp.view_of())
+    let heights = clone_f32_vec(p.runtime.height.view_of())
+    let flows = clone_v3_vec(p.runtime.flow.view_of())
+    let wet = clone_f32_vec(p.runtime.wetness.view_of())
+    let changed = false
+    for j in 0u64..count {
+        if (part_id == 0u32 || p.config.ids[j] == part_id) && is_water_part(p.config.kind[j]) == water_sample {
+            if stamp < stamps[j] && kinds_out[j] != 0u32 {
+                entry.parts = .Some(move p)
+                return 4u32
+            }
+            changed = true
+            kinds_out[j] = provider
+            stamps[j] = stamp
+            heights[j] = norm_f32(height)
+            flows[j] = norm_v(velocity)
+            wet[j] = norm_f32(wetness)
+        }
+    }
+    if !changed {
+        entry.parts = .Some(move p)
+        return 1u32
+    }
+    p.runtime.provider = move kinds_out
+    p.runtime.stamp = move stamps
+    p.runtime.height = move heights
+    p.runtime.flow = move flows
+    p.runtime.wetness = move wet
+    entry.parts = .Some(move p)
+    0u32
+}
+
+priv fn missing_part_json(part_id: u32, tick: u32) -> std.json.Value {
+    let o = JObj.new()
+    o.put("found", jbool(false))
+    o.put("id", ju32(part_id))
+    o.put("kind", ju32(0u32))
+    o.put("active", jbool(false))
+    o.put("available", jbool(false))
+    o.put("provider", ju32(0u32))
+    o.put("stamp", ju32(0u32))
+    o.put("tick", ju32(tick))
+    o.put("force", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("point", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("moment", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("velocity", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("relative", jvec3([0.0f32, 0.0f32, 0.0f32]))
+    o.put("control", jvec2([0.0f32, 0.0f32]))
+    o.put("requested", jvec2([0.0f32, 0.0f32]))
+    o.put("angle", jf32(0.0f32))
+    o.put("speed", jf32(0.0f32))
+    o.put("immersion", jf32(0.0f32))
+    o.put("attack", jf32(0.0f32))
+    o.put("stall", jbool(false))
+    o.put("thrust", jf32(0.0f32))
+    o.put("spin", jf32(0.0f32))
+    o.put("limit", ju32(0u32))
+    o.put("support", ju32(0u32))
+    o.put("clearance", jf32(0.0f32))
+    o.build()
+}
+
+/// Build the full 25-field `part` query JSON response.
+pub fn part_query_json(entry: VehicleEntry, part_id: u32) -> std.json.Value {
+    let .Some(p) = entry.parts else { return missing_part_json(part_id, 0u32) }
+    let .Some(i) = parts_slot_index(p, part_id) else { return missing_part_json(part_id, p.runtime.tick) }
+    let active = p.config.is_slot_active(i)
+    let mot = p.runtime.motion[i]
+    let st = p.runtime.state[i]
+    let o = JObj.new()
+    o.put("found", jbool(true))
+    o.put("id", ju32(part_id))
+    o.put("kind", ju32(p.config.kind[i]))
+    o.put("active", jbool(active))
+    o.put("available", jbool(p.runtime.available[i] != 0u32))
+    o.put("provider", ju32(p.runtime.source[i]))
+    o.put("stamp", ju32(p.runtime.source_tick[i]))
+    o.put("tick", ju32(p.runtime.tick))
+    o.put("force", jvec3(p.runtime.force[i]))
+    o.put("point", jvec3(p.runtime.point[i]))
+    o.put("moment", jvec3(p.runtime.moment[i]))
+    o.put("velocity", jvec3(p.runtime.velocity[i]))
+    o.put("relative", jvec3(p.runtime.relative[i]))
+    o.put("control", jvec2(p.runtime.applied[i]))
+    o.put("requested", jvec2(p.config.controls[i]))
+    o.put("angle", jf32(mot[0u64]))
+    o.put("speed", jf32(mot[1u64]))
+    o.put("immersion", jf32(mot[2u64]))
+    o.put("attack", jf32(st[0u64]))
+    o.put("stall", jbool(st[1u64] != 0.0f32))
+    o.put("thrust", jf32(st[2u64]))
+    o.put("spin", jf32(mot[3u64]))
+    o.put("limit", ju32(p.runtime.limit[i]))
+    o.put("support", ju32(p.runtime.body[i]))
+    o.put("clearance", jf32(st[3u64]))
+    o.build()
+}
+
+priv struct PartsFrameData {
+    pub applied: Vec<[f32; 2]>
+    pub motion: Vec<[f32; 4]>
+    pub state: Vec<[f32; 4]>
+    pub force: Vec<pe_math.Vec3>
+    pub point: Vec<pe_math.Vec3>
+    pub moment: Vec<pe_math.Vec3>
+    pub velocity: Vec<pe_math.Vec3>
+    pub relative: Vec<pe_math.Vec3>
+    pub limit: Vec<u32>
+    pub body: Vec<u32>
+    pub source: Vec<u32>
+    pub stamp: Vec<u32>
+    pub available: Vec<u32>
+    pub axis: Vec<pe_math.Vec3>
+    pub normal: Vec<pe_math.Vec3>
+}
+
+priv fn PartsFrameData.for_count(count: u64) -> PartsFrameData {
+    let n = if count > DEFAULT_SLOTS { count } else { DEFAULT_SLOTS }
+    PartsFrameData {
+        applied: Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32])
+        motion: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        state: Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        force: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        point: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        moment: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        velocity: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        relative: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        limit: Vec.filled<u32>(n, 0u32)
+        body: Vec.filled<u32>(n, 0u32)
+        source: Vec.filled<u32>(n, 0u32)
+        stamp: Vec.filled<u32>(n, 0u32)
+        available: Vec.filled<u32>(n, 0u32)
+        axis: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        normal: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+    }
+}
+
+priv fn PartsFrameData.store_into(d: PartsFrameData, mut p: PartsEntry, tick: u32) {
+    let n = d.applied.len()
+    p.runtime.tick = tick
+    let ap = Vec.with_capacity<[f32; 2]>(n)
+    let fo = Vec.with_capacity<[f32; 3]>(n)
+    let po = Vec.with_capacity<[f32; 3]>(n)
+    let mo = Vec.with_capacity<[f32; 3]>(n)
+    let ve = Vec.with_capacity<[f32; 3]>(n)
+    let re = Vec.with_capacity<[f32; 3]>(n)
+    let mt = Vec.with_capacity<[f32; 4]>(n)
+    let st = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        ap.push([norm_f32(d.applied[i][0u64]), norm_f32(d.applied[i][1u64])])
+        fo.push(norm_v(d.force[i].to_array()))
+        po.push(norm_v(d.point[i].to_array()))
+        mo.push(norm_v(d.moment[i].to_array()))
+        ve.push(norm_v(d.velocity[i].to_array()))
+        re.push(norm_v(d.relative[i].to_array()))
+        mt.push(norm_q(d.motion[i]))
+        st.push(norm_q(d.state[i]))
+    }
+    p.runtime.applied = move ap
+    p.runtime.force = move fo
+    p.runtime.point = move po
+    p.runtime.moment = move mo
+    p.runtime.velocity = move ve
+    p.runtime.relative = move re
+    p.runtime.motion = move mt
+    p.runtime.state = move st
+    p.runtime.limit = clone_u32_vec(d.limit.view_of())
+    p.runtime.body = clone_u32_vec(d.body.view_of())
+    p.runtime.source = clone_u32_vec(d.source.view_of())
+    p.runtime.source_tick = clone_u32_vec(d.stamp.view_of())
+    p.runtime.available = clone_u32_vec(d.available.view_of())
+}
+
+@deterministic
+priv fn part_immersion(depth: f32, radius: f32) -> f32 {
+    let x = f32_clamp(depth / f32_max(radius, 0.001f32), -1.0f32, 1.0f32)
+    if std.f32.abs(x) >= 1.0f32 {
+        return if x < 0.0f32 { 0.0f32 } else { 1.0f32 }
+    }
+    let h = sqrt_f32(1.0f32 - x * x)
+    0.5f32 + (angle_f32(x, h) + x * h) / pe_math.PI_F32
+}
+
+@deterministic
+priv fn foil_curve(q: [f32; 4], alpha: f32, stall: f32) -> f32 {
+    let a = f32_min(std.f32.abs(alpha), pe_math.FRAC_PI_2_F32)
+    let (idx, u) = if a < stall {
+        (0u64, a / stall)
+    } else if a < 2.0f32 * stall {
+        (1u64, a / stall - 1.0f32)
+    } else {
+        (2u64, (a - 2.0f32 * stall) / (pe_math.FRAC_PI_2_F32 - 2.0f32 * stall))
+    }
+    q[idx] + u * (q[idx + 1u64] - q[idx])
+}
+
+@deterministic
+priv fn limit_speed(old: f32, requested: f32, rate: f32, dt: f32) -> f32 {
+    if rate <= 0.0f32 { requested } else { approach(old, requested, rate * dt) }
+}
+
+@deterministic
+priv fn hover_probe(
+    i: u64,
+    physics: VehiclePhysicsWorld,
+    stage: StageView,
+    cfg: VehiclesConfig,
+    road_components: pe_codec.SortedMap<RoadComponent>,
+    b: BodySnapshot,
+    car: Motion,
+    f: StepFrame,
+    mut out: PartsFrameData,
+    k: [f32; 4],
+    ex: [f32; 4],
+    count: f32,
+    mask: u32,
+    mut reactions: Vec<(str, pe_math.Vec3, pe_math.Vec3)>,
+) {
+    let point = out.point[i]
+    let axis = out.axis[i]
+    let target = k[0u64]
+    let stiffness = k[1u64]
+    let damping = k[2u64]
+    let cap = k[3u64]
+    let range = ex[0u64]
+    let radius = ex[1u64]
+    out.source[i] = 0u32
+    out.stamp[i] = f.tick
+    out.available[i] = 0u32
+
+    let query_mask = mask & b.mask
+    if query_mask == 0u32 {
+        out.limit[i] = out.limit[i] | PART_LIMIT_NO_SUPPORT
+        return
+    }
+    let filter = QueryFilter {
+        layer: b.layer, mask: query_mask, ignore: .Some(b.id.clone()),
+        sensors: false, terrain: true, limit: 8u64,
+    }
+    let query = if radius > 0.0f32 {
+        PhysicsQuery.SweepSphere {
+            radius
+            translation: point.to_array()
+            displacement: axis.neg().scale(range).to_array()
+            filter: move filter
+        }
+    } else {
+        PhysicsQuery.Ray {
+            origin: point.to_array()
+            direction: unit_safe(axis.neg()).to_array()
+            distance: range
+            filter: move filter
+        }
+    }
+    let hits = physics.query(stage, query)
+    for hi in 0u64..hits.len() {
+        let h = hits[hi]
+        let normal = pe_math.Vec3.from_array(h.normal)
+        let incidence = normal.dot(axis)
+        if incidence < 0.35f32 || h.sensor { continue }
+        let gap = h.distance + (radius - h.penetration) / incidence
+        if gap > range { continue }
+        let hit_copy = PhysicsHit {
+            id: h.id.clone(), sensor: h.sensor, point: h.point, normal: h.normal,
+            distance: h.distance, fraction: h.fraction, penetration: h.penetration,
+            surface: match h.surface { .Some(s) => .Some(s.clone()), .None => .None },
+        }
+        let road = Road.from_hit(hit_copy, physics, road_components, cfg, [1.0f32, 0.015f32])
+        let hit_pt = pe_math.Vec3.from_array(h.point)
+        let speed = road.motion.at(hit_pt)
+        let relative = car.at(hit_pt).sub(speed)
+        let weight = f32_max(-b.mass * b.gravity_scale * f.gravity.dot(axis) / count, 0.0f32)
+        let mass = f32_min(
+            b.mass / count,
+            1.0f32 / f32_max(car.inverse(point, axis, axis) + road.motion.inverse(hit_pt, axis, axis), 1.0e-8f32),
+        )
+        let stiff = f32_min(stiffness, 0.35f32 * mass / (f.dt * f.dt))
+        let damp = f32_min(damping, 0.75f32 * mass / f.dt)
+        let closing = -relative.dot(normal) / incidence
+        let push = (weight + stiff * (target - gap) + damp * closing) * f32_max(out.applied[i][0u64], 0.0f32)
+        let load = f32_clamp(push, 0.0f32, cap)
+        if push > cap { out.limit[i] = out.limit[i] | PART_LIMIT_CAPPED }
+        out.body[i] = road.key
+        out.velocity[i] = speed
+        out.relative[i] = relative
+        out.state[i] = [0.0f32, 0.0f32, load, gap]
+        out.motion[i] = [0.0f32, -closing, 0.0f32, 0.0f32]
+        out.available[i] = 1u32
+        out.force[i] = axis.scale(load)
+        if road.motion.inv_mass > 0.0f32 {
+            if road.entity_id is .Some(target_id) {
+                reactions.push((target_id.clone(), axis.neg().scale(load), hit_pt))
+            }
+        } else if road.dynamic_without_reaction {
+            out.limit[i] = out.limit[i] | PART_LIMIT_NO_REACTION
+        }
+        return
+    }
+    out.limit[i] = out.limit[i] | PART_LIMIT_NO_SUPPORT
+}
+
+/// Evaluate all modular parts on `entry` and return `(self_forces, reactions)`.
+@deterministic
+pub fn parts_compute(
+    physics: VehiclePhysicsWorld,
+    stage: StageView,
+    atmo: UniformAtmoField,
+    water: UniformWaterField,
+    cfg: VehiclesConfig,
+    road_components: pe_codec.SortedMap<RoadComponent>,
+    b: BodySnapshot,
+    car: Motion,
+    mut entry: VehicleEntry,
+    frame: StepFrame,
+) -> (Vec<(pe_math.Vec3, pe_math.Vec3)>, Vec<(str, pe_math.Vec3, pe_math.Vec3)>) fails { VehiclesError } {
+    let self_forces = Vec.new<(pe_math.Vec3, pe_math.Vec3)>()
+    let reactions = Vec.new<(str, pe_math.Vec3, pe_math.Vec3)>()
+    let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+    let .Some(p) = p_opt else { return (move self_forces, move reactions) }
+
+    let n = p.config.count.to_u64()
+    if n == 0u64 {
+        entry.parts = .Some(move p)
+        return (move self_forces, move reactions)
+    }
+    p.config.ensure_len()
+    p.runtime.ensure_len(n)
+    let hover_count = p.config.hover_count()
+    let max_hold = p.config.hold
+    let mask = p.config.mask
+    let wind = pe_math.Vec3.from_array(p.config.wind)
+    let enabled = Vec.with_capacity<bool>(n)
+    for i in 0u64..n { enabled.push(p.config.is_slot_active(i)) }
+
+    let out = PartsFrameData.for_count(n)
+    let seen_ids = Vec.new<u32>()
+
+    for i in 0u64..n {
+        let ax_local = pe_math.Vec3.from_array(p.config.axes[i])
+        let pid = p.config.ids[i]
+        let pk = p.config.kind[i]
+        let dup = u32_vec_contains(seen_ids.view_of(), pid)
+        if pid == 0u32 || dup || pk < PART_THRUSTER || pk > PART_HOVER
+            || sqrt_f32(ax_local.length_squared()) < 1.0e-5f32
+        {
+            entry.parts = .Some(move p)
+            fail veh_err("vehicles.parts(21): invalid part header at slot ${i}")
+        }
+        seen_ids.push(pid)
+        out.point[i] = b.translation.add(car.axes.world(pe_math.Vec3.from_array(p.config.mounts[i])))
+        out.axis[i] = unit_safe(car.axes.world(ax_local))
+        out.normal[i] = unit_safe(reject(car.axes.world(pe_math.Vec3.from_array(p.config.up[i])), out.axis[i]))
+    }
+
+    // Pass 1: Propulsion and hover actuators before foils so propwash is order-independent.
+    for i in 0u64..n {
+        if !enabled[i] {
+            out.limit[i] = if p.runtime.detached[i] > 0u32 { PART_LIMIT_DETACHED } else { PART_LIMIT_INACTIVE }
+            continue
+        }
+        let kind = p.config.kind[i]
+        let k = p.config.tuning[i]
+        let ex = p.config.extra[i]
+        let elapsed = if frame.tick >= p.runtime.input_tick[i] { frame.tick - p.runtime.input_tick[i] } else { 0u32 }
+        let target = if max_hold > 0u32 && elapsed > max_hold {
+            out.limit[i] = out.limit[i] | PART_LIMIT_EXPIRED
+            [0.0f32, 0.0f32]
+        } else {
+            p.config.controls[i]
+        }
+        let foil = kind == PART_WING || kind == PART_RUDDER
+        let rate = if foil { ex[3u64] } else if kind == PART_HOVER { 0.0f32 } else { k[1u64] }
+        out.applied[i][0u64] = limit_speed(p.runtime.applied[i][0u64], target[0u64], rate, frame.dt)
+        out.applied[i][1u64] = limit_speed(p.runtime.applied[i][1u64], target[1u64], rate, frame.dt)
+
+        if kind == PART_HOVER {
+            if k[0u64] <= 0.0f32 || k[1u64] < 0.0f32 || k[2u64] < 0.0f32 || k[3u64] <= 0.0f32
+                || ex[0u64] <= k[0u64] || ex[1u64] < 0.0f32
+            {
+                entry.parts = .Some(move p)
+                fail veh_err("vehicles.parts(23): invalid hover parameters at slot ${i}")
+            }
+            hover_probe(
+                i, physics, stage, cfg, road_components, b, car, frame,
+                mut out, k, ex, hover_count.to_f32(), mask, mut reactions,
+            )
+            continue
+        }
+        if foil && sqrt_f32(out.normal[i].length_squared()) < 0.99f32 {
+            entry.parts = .Some(move p)
+            fail veh_err("vehicles.parts(22): foil up vector parallel to axis at slot ${i}")
+        }
+
+        let prov_i = p.runtime.provider[i]
+        let stmp_i = p.runtime.stamp[i]
+        let fresh = prov_i != 0u32 && stmp_i <= frame.tick && (frame.tick - stmp_i) <= 3u32
+        let resolved_medium = pe_math.Vec3.zero()
+        let resolved_source = 0u32
+        let resolved_stamp = frame.tick
+
+        if is_water_part(kind) {
+            let radius = if foil { ex[0u64] } else { ex[2u64] }
+            if radius <= 0.0f32 {
+                entry.parts = .Some(move p)
+                fail veh_err("vehicles.parts(24): water part requires positive radius at slot ${i}")
+            }
+            if fresh {
+                let cover = part_immersion(p.runtime.height[i] - out.point[i].y, radius)
+                out.motion[i][2u64] = cover
+                if cover == 0.0f32 { out.limit[i] = out.limit[i] | PART_LIMIT_DRY }
+                resolved_source = prov_i
+                resolved_stamp = stmp_i
+                resolved_medium = pe_math.Vec3.from_array(p.runtime.flow[i])
+            } else if cfg.water_coupling.auto_water_parts {
+                if sample_water(frame.tick, stage, water, out.point[i]) is .Some((ws, wf_provider)) {
+                    let cover = part_immersion(ws.height - out.point[i].y, radius)
+                    out.motion[i][2u64] = cover
+                    if cover == 0.0f32 { out.limit[i] = out.limit[i] | PART_LIMIT_DRY }
+                    resolved_source = wf_provider
+                    resolved_stamp = frame.tick
+                    resolved_medium = ws.velocity
+                } else {
+                    out.limit[i] = out.limit[i] | PART_LIMIT_MISSING_MEDIUM
+                    if prov_i != 0u32 { out.limit[i] = out.limit[i] | PART_LIMIT_EXPIRED }
+                    continue
+                }
+            } else {
+                out.limit[i] = out.limit[i] | PART_LIMIT_MISSING_MEDIUM
+                if prov_i != 0u32 { out.limit[i] = out.limit[i] | PART_LIMIT_EXPIRED }
+                continue
+            }
+        } else if kind == PART_THRUSTER {
+            out.motion[i][2u64] = 1.0f32
+            resolved_source = MEDIUM_VACUUM
+        } else if fresh && prov_i == MEDIUM_VACUUM {
+            out.limit[i] = out.limit[i] | PART_LIMIT_MISSING_MEDIUM
+            continue
+        } else {
+            out.motion[i][2u64] = 1.0f32
+            if fresh {
+                resolved_source = prov_i
+                resolved_stamp = stmp_i
+                resolved_medium = pe_math.Vec3.from_array(p.runtime.flow[i])
+            } else {
+                let (atmo_wind, _awet) = sample_atmosphere(frame.tick, stage, atmo, cfg, out.point[i])
+                resolved_source = if cfg.wind_coupling.auto_atmosphere && atmo.active {
+                    MEDIUM_ATMOSPHERE
+                } else {
+                    MEDIUM_PROJECT
+                }
+                resolved_medium = wind.add(atmo_wind)
+            }
+        }
+
+        out.available[i] = 1u32
+        out.source[i] = resolved_source
+        out.stamp[i] = resolved_stamp
+        out.velocity[i] = resolved_medium
+        out.relative[i] = car.at(out.point[i]).sub(resolved_medium)
+
+        if foil { continue }
+        if k[0u64] <= 0.0f32 || k[1u64] < 0.0f32 || !in_range_f32(k[2u64], 0.0f32, 1.0f32)
+            || !in_range_f32(k[3u64], 0.0f32, 1.4f32)
+            || (k[3u64] > 0.0f32 && sqrt_f32(out.normal[i].length_squared()) < 0.99f32)
+        {
+            entry.parts = .Some(move p)
+            fail veh_err("vehicles.parts(25): invalid propulsion tuning at slot ${i}")
+        }
+
+        let demand = out.applied[i][0u64]
+        let fraction = if demand < 0.0f32 { demand * k[2u64] } else { demand }
+        let steer = k[3u64] * out.applied[i][1u64]
+        let (s, c) = sin_cos_f32(steer)
+        let dir = out.axis[i].scale(c).add(out.axis[i].cross(out.normal[i]).scale(s))
+        out.axis[i] = dir
+        let speed = out.relative[i].dot(dir)
+        let advance = if ex[0u64] > 0.0f32 {
+            f32_clamp(1.0f32 - speed * signum_f32(fraction) / ex[0u64], 0.0f32, 1.0f32)
+        } else {
+            1.0f32
+        }
+        let thrust = k[0u64] * fraction * advance * out.motion[i][2u64]
+        let spin = rem_tau_f32(p.runtime.motion[i][3u64] + fraction * ex[1u64] * pe_math.TAU_F32 * frame.dt / 60.0f32)
+        out.force[i] = dir.scale(thrust)
+        out.state[i][2u64] = thrust
+        out.motion[i] = [steer, speed, out.motion[i][2u64], spin]
+    }
+
+    // Pass 2: Evaluate aerofoils/rudders (with propwash) and collect wrenches.
+    for i in 0u64..n {
+        if out.available[i] == 0u32 { continue }
+        let kind = p.config.kind[i]
+        if kind == PART_WING || kind == PART_RUDDER {
+            let tn = p.config.tuning[i]
+            let area = tn[0u64]
+            let stall = tn[1u64]
+            let range = tn[2u64]
+            let offset = tn[3u64]
+            let ex = p.config.extra[i]
+            let wash = ex[1u64]
+            let induced = ex[2u64]
+            if area <= 0.0f32 || !in_range_f32(stall, 0.01f32, 0.78f32) || range < 0.0f32 || induced < 0.0f32 {
+                entry.parts = .Some(move p)
+                fail veh_err("vehicles.parts(26): invalid foil parameters at slot ${i}")
+            }
+            if wash != 0.0f32 {
+                let wj: i64 = -1i64
+                for j in 0u64..n {
+                    if p.config.ids[j].to_f32() == wash { wj = j.to_i64(); break }
+                }
+                if wj < 0i64 {
+                    entry.parts = .Some(move p)
+                    fail veh_err("vehicles.parts(27): unknown wash source at slot ${i}")
+                }
+                let ju = wj.to_u64()
+                if (kind == PART_WING && p.config.kind[ju] != PART_AIR_PROP)
+                    || (kind == PART_RUDDER && p.config.kind[ju] != PART_SCREW)
+                {
+                    entry.parts = .Some(move p)
+                    fail veh_err("vehicles.parts(27): mismatched wash medium at slot ${i}")
+                }
+                let power_f = out.state[ju][2u64] / f32_max(p.config.tuning[ju][0u64], 1.0e-6f32)
+                let jet = out.axis[ju].scale(p.config.extra[ju][3u64] * signum_f32(power_f) * sqrt_f32(std.f32.abs(power_f)))
+                out.velocity[i] = out.velocity[i].sub(jet)
+                out.relative[i] = out.relative[i].add(jet)
+            }
+            let deflect = range * out.applied[i][0u64]
+            let tangent = out.axis[i]
+            let normal = out.normal[i]
+            let axial = out.relative[i].dot(tangent)
+            let vertical = out.relative[i].dot(normal)
+            let speed = sqrt_f32(axial * axial + vertical * vertical)
+            let alpha = if axial < 0.0f32 { pe_math.FRAC_PI_2_F32 } else { angle_f32(-vertical, axial) + offset + deflect }
+            let cl_raw = foil_curve(p.config.lift[i], alpha, stall)
+            let cl = if alpha < 0.0f32 { 2.0f32 * p.config.lift[i][0u64] - cl_raw } else { cl_raw }
+            let cd = foil_curve(p.config.drag[i], alpha, stall) + induced * cl * cl
+            let density = if kind == PART_RUDDER { 1000.0f32 } else { 1.225f32 }
+            let q_dyn = 0.5f32 * density * area * speed * speed * out.motion[i][2u64]
+            let stream = unit_safe(tangent.scale(axial).add(normal.scale(vertical)))
+            let lift_dir = unit_safe(normal.scale(axial).sub(tangent.scale(vertical)))
+            let raw = lift_dir.scale(q_dyn * cl).sub(stream.scale(q_dyn * cd))
+            let u = unit_safe(raw)
+            let inv_k = f32_max(car.inverse(out.point[i], u, u), 1.0e-8f32)
+            let cap = 0.5f32 * speed / (frame.dt * inv_k)
+            let raw_len = sqrt_f32(raw.length_squared())
+            out.force[i] = if raw_len > cap {
+                out.limit[i] = out.limit[i] | PART_LIMIT_CAPPED
+                u.scale(cap)
+            } else {
+                raw
+            }
+            if std.f32.abs(alpha) >= stall && speed > 0.01f32 {
+                out.limit[i] = out.limit[i] | PART_LIMIT_STALL
+            }
+            out.motion[i][0u64] = deflect
+            out.motion[i][1u64] = speed
+            out.state[i][0u64] = alpha
+            out.state[i][1u64] = if (out.limit[i] & PART_LIMIT_STALL) != 0u32 { 1.0f32 } else { 0.0f32 }
+        }
+
+        let force = out.force[i]
+        if sqrt_f32(force.length_squared()) > 0.0f32 {
+            out.moment[i] = out.point[i].sub(car.x).cross(force)
+            self_forces.push((force, out.point[i]))
+        }
+    }
+
+    out.store_into(mut p, frame.tick)
+    entry.parts = .Some(move p)
+    (move self_forces, move reactions)
+}
+
+/// Evaluate modular parts and apply resulting forces/reactions directly to `physics`.
+@deterministic
+pub fn parts_update(
+    mut physics: VehiclePhysicsWorld,
+    stage: StageView,
+    atmo: UniformAtmoField,
+    water: UniformWaterField,
+    cfg: VehiclesConfig,
+    road_components: pe_codec.SortedMap<RoadComponent>,
+    b: BodySnapshot,
+    car: Motion,
+    mut entry: VehicleEntry,
+    frame: StepFrame,
+) fails { VehiclesError } {
+    let (self_forces, reactions) = parts_compute(
+        physics, stage, atmo, water, cfg, road_components, b, car, mut entry, frame,
+    )?
+    for i in 0u64..self_forces.len() {
+        let (force, point) = self_forces[i]
+        physics.apply(b.id, BodyAction.ForceAt { force: force.to_array(), point: point.to_array() })?
+    }
+    for i in 0u64..reactions.len() {
+        let (target_id, force, point) = reactions[i]
+        physics.apply(target_id, BodyAction.ForceAt { force: force.to_array(), point: point.to_array() })?
+    }
+}

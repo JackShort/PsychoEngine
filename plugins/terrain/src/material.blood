@@ -1,0 +1,361 @@
+/// Programmable 4-layer world-space triplanar PBR terrain material (`terrain_triplanar`)
+/// and deduplicated per-partition `MaterialInstance` management.
+///
+/// Exact 1:1 port of `plugins/terrain/src/material.rs`.
+namespace pe_terrain
+
+/// Master `MaterialAsset` ID installed in project materials for 3D mesh terrains.
+pub const TERRAIN_MASTER_ID: str = "terrain_triplanar"
+
+const INSTANCE_PREFIX: str = "terrain_mat_"
+/// Maximum `terrain_id` length before shortening so `terrain_mat_{id}_{s0}_{s1}_{s2}_{s3}`
+/// always stays within `valid_id`'s 96-character limit.
+const MAX_VERBATIM_TERRAIN_ID_LEN: u64 = 72u64
+
+pub const MAX_PARAMS_PER_MATERIAL: u64 = 16u64
+
+/// Full world-space 4-layer height-blended triplanar PBR terrain master WGSL shader snippet.
+pub const TERRAIN_TRIPLANAR_SURFACE_WGSL: str = "var o = oe_surface(p);\n\nlet gn_len2 = dot(p.geo_normal, p.geo_normal);\nlet gn = select(vec3f(0.0, 1.0, 0.0), normalize(p.geo_normal), gn_len2 > 1e-12);\nlet abs_n = abs(gn);\nlet tri_pow = pow(max(abs_n, vec3f(1e-4)), vec3f(4.0));\nlet tri_w = tri_pow / max(tri_pow.x + tri_pow.y + tri_pow.z, 1e-6);\n\nlet raw_rgb = max(p.vertex_color.rgb, vec3f(0.0));\nlet raw_w3 = max(0.0, 1.0 - (raw_rgb.x + raw_rgb.y + raw_rgb.z));\nlet raw_vc = vec4f(raw_rgb, raw_w3);\nlet raw_sum = raw_vc.x + raw_vc.y + raw_vc.z + raw_vc.w;\nlet raw_w = select(vec4f(1.0, 0.0, 0.0, 0.0), raw_vc / raw_sum, raw_sum > 1e-5);\n\nlet masked_w = vec4f(\n    select(0.0, raw_w.x, raw_w.x > 0.003),\n    select(0.0, raw_w.y, raw_w.y > 0.003),\n    select(0.0, raw_w.z, raw_w.z > 0.003),\n    select(0.0, raw_w.w, raw_w.w > 0.003),\n);\nlet masked_sum = masked_w.x + masked_w.y + masked_w.z + masked_w.w;\nlet w_lin = select(vec4f(1.0, 0.0, 0.0, 0.0), masked_w / masked_sum, masked_sum > 1e-5);\n\nlet macro_h = oe_fbm3(p.position * 0.18, 3u);\nlet base_col = params.color0 * w_lin.x + params.color1 * w_lin.y + params.color2 * w_lin.z + params.color3 * w_lin.w;\no.base = clamp(base_col * (0.85 + 0.30 * macro_h), vec3f(0.0), vec3f(1.0));\no.roughness = clamp(dot(params.roughness, w_lin), 0.04, 1.0);\no.metallic = clamp(dot(params.metallic, w_lin), 0.0, 1.0);\no.ao = clamp(0.82 + 0.18 * macro_h, 0.2, 1.0);\no.opacity = 1.0;\no.normal_world = vec3f(0.0);\nreturn o;"
+
+// ---------------------------------------------------------------------------
+// Splat Vertex Color Encoding (Gamma-2 Compensated RGB + Opaque Alpha 255)
+// ---------------------------------------------------------------------------
+
+/// Encodes 4 non-negative splat weights into opaque RGBA8 vertex color `[r, g, b, 255]`.
+///
+/// Positive finite weights are normalized to sum to `1.0` (falling back to `[1, 0, 0, 0]`
+/// when the sum is `<= 1e-6`). Channels `0..=2` store `sqrt(w)` while alpha is always `255`
+/// so shaders recover `w3 = max(0.0, 1.0 - (w0 + w1 + w2))` linearly.
+@deterministic
+pub fn encode_splat_vertex_color(weights: [f32; 4]) -> [u8; 4] {
+    let w: [f32; 4] = [0.0f32; 4]
+    let sum: f32 = 0.0f32
+    for i in 0u64..4u64 {
+        let v = weights[i]
+        if std.f32.is_finite(v) && v > 0.0f32 {
+            w[i] = v
+            sum += v
+        }
+    }
+    if sum <= 1.0e-6f32 {
+        w = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    } else {
+        let inv = 1.0f32 / sum
+        for i in 0u64..4u64 { w[i] *= inv }
+    }
+    let c0 = pe_math.f32_clamp(std.f32.round(pe_math.f32_clamp(std.f32.sqrt(w[0u64]), 0.0f32, 1.0f32) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+    let c1 = pe_math.f32_clamp(std.f32.round(pe_math.f32_clamp(std.f32.sqrt(w[1u64]), 0.0f32, 1.0f32) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+    let c2 = pe_math.f32_clamp(std.f32.round(pe_math.f32_clamp(std.f32.sqrt(w[2u64]), 0.0f32, 1.0f32) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+    [c0, c1, c2, 255u8]
+}
+
+/// Decode shader splat vertex color matching PsychoEngine's gamma-2 RGB decode.
+@deterministic
+pub fn decode_splat_vertex_color(rgba: [u8; 4]) -> [f32; 4] {
+    let r = rgba[0u64].to_f32() / 255.0f32
+    let g = rgba[1u64].to_f32() / 255.0f32
+    let b = rgba[2u64].to_f32() / 255.0f32
+    let w0 = r * r
+    let w1 = g * g
+    let w2 = b * b
+    let w3 = pe_math.f32_max(1.0f32 - (w0 + w1 + w2), 0.0f32)
+    [w0, w1, w2, w3]
+}
+
+// ---------------------------------------------------------------------------
+// Material Parameter & Instance Types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum TerrainParamKind {
+    Surface
+    Color
+    Vec4
+}
+
+@derive(Eq)
+pub enum TerrainParamValue {
+    Text { value: str }
+    Vec3 { value: [f32; 3] }
+    Vec4 { value: [f32; 4] }
+}
+
+pub fn TerrainParamValue.clone_val(v: TerrainParamValue) -> TerrainParamValue {
+    match v {
+        .Text { value } => .Text { value: value.clone() }
+        .Vec3 { value } => .Vec3 { value }
+        .Vec4 { value } => .Vec4 { value }
+    }
+}
+
+pub fn TerrainParamValue.to_json(v: TerrainParamValue) -> std.json.Value {
+    match v {
+        .Text { value } => jstr(value)
+        .Vec3 { value } => jvec3(value)
+        .Vec4 { value } => {
+            let items = Vec.with_capacity<std.json.Value>(4u64)
+            for k in 0u64..4u64 { items.push(jf32(value[k])) }
+            jlist(move items)
+        }
+    }
+}
+
+pub struct TerrainParamSpec {
+    pub kind: TerrainParamKind
+    pub default: TerrainParamValue
+    pub min: Option<f32>
+    pub max: Option<f32>
+    pub description: Option<str>
+}
+
+pub fn TerrainParamSpec.clone_spec(p: TerrainParamSpec) -> TerrainParamSpec {
+    TerrainParamSpec {
+        kind: p.kind
+        default: p.default.clone_val()
+        min: p.min
+        max: p.max
+        description: match p.description {
+            .Some(s) => Option<str>.Some(s.clone())
+            .None => Option<str>.None
+        }
+    }
+}
+
+pub struct TerrainMaterialAsset {
+    pub id: str
+    pub blend_opaque: bool
+    pub roughness: f32
+    pub metallic: f32
+    pub params: pe_codec.SortedMap<TerrainParamSpec>
+    pub surface_wgsl: str
+    pub description: str
+}
+
+pub struct TerrainMaterialInstance {
+    pub id: str
+    pub parent: str
+    pub params: pe_codec.SortedMap<TerrainParamValue>
+    pub description: str
+}
+
+pub fn TerrainMaterialInstance.clone_inst(inst: TerrainMaterialInstance) -> TerrainMaterialInstance {
+    let ks = inst.params.keys_cloned()
+    let params = pe_codec.SortedMap.with_capacity<TerrainParamValue>(ks.len())
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if inst.params.get_view(k) is .Some(v) {
+            let _ = params.insert(k.clone(), v.clone_val())
+        }
+    }
+    TerrainMaterialInstance {
+        id: inst.id.clone()
+        parent: inst.parent.clone()
+        params: move params
+        description: inst.description.clone()
+    }
+}
+
+pub fn TerrainMaterialInstance.to_json(inst: TerrainMaterialInstance) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "id", jstr(inst.id))
+    jpush_kv(mut ks, mut vs, "parent", jstr(inst.parent))
+    let pks = Vec.new<str>()
+    let pvs = Vec.new<std.json.Value>()
+    let keys = inst.params.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if inst.params.get_view(k) is .Some(v) {
+            jpush_kv(mut pks, mut pvs, k, v.to_json())
+        }
+    }
+    jpush_kv(mut ks, mut vs, "params", jobj(move pks, move pvs))
+    jpush_kv(mut ks, mut vs, "description", jstr(inst.description))
+    jobj(move ks, move vs)
+}
+
+priv fn surface_param(desc: str) -> TerrainParamSpec {
+    TerrainParamSpec {
+        kind: .Surface
+        default: .Text { value: "" }
+        min: .None
+        max: .None
+        description: .Some(desc.clone())
+    }
+}
+
+priv fn color_param(hex: str, desc: str) -> TerrainParamSpec {
+    TerrainParamSpec {
+        kind: .Color
+        default: .Text { value: hex.clone() }
+        min: .None
+        max: .None
+        description: .Some(desc.clone())
+    }
+}
+
+priv fn vec4_param(default: [f32; 4], lo: f32, hi: f32, desc: str) -> TerrainParamSpec {
+    TerrainParamSpec {
+        kind: .Vec4
+        default: .Vec4 { value: default }
+        min: .Some(lo)
+        max: .Some(hi)
+        description: .Some(desc.clone())
+    }
+}
+
+/// Builds the programmable 4-layer world-space triplanar terrain master `TerrainMaterialAsset`.
+/// Declares 13 parameters (within `MAX_PARAMS_PER_MATERIAL = 16`, packing into 10 `vec4f` rows).
+pub fn master_material_asset() -> TerrainMaterialAsset {
+    let params = pe_codec.SortedMap.new<TerrainParamSpec>()
+    let _ = params.insert("slot0", surface_param("Optional PBR surface asset bound to splat layer 0."))
+    let _ = params.insert("slot1", surface_param("Optional PBR surface asset bound to splat layer 1."))
+    let _ = params.insert("slot2", surface_param("Optional PBR surface asset bound to splat layer 2."))
+    let _ = params.insert("slot3", surface_param("Optional PBR surface asset bound to splat layer 3."))
+    let _ = params.insert("color0", color_param("#5d7446", "Layer 0 linear albedo tint or procedural base color."))
+    let _ = params.insert("color1", color_param("#6b6862", "Layer 1 linear albedo tint or procedural base color."))
+    let _ = params.insert("color2", color_param("#80796d", "Layer 2 linear albedo tint or procedural base color."))
+    let _ = params.insert("color3", color_param("#6d5841", "Layer 3 linear albedo tint or procedural base color."))
+    let _ = params.insert("scales", vec4_param([1.0f32 / 4.0f32, 1.0f32 / 6.0f32, 1.0f32 / 3.5f32, 1.0f32 / 4.0f32], 0.001f32, 16.0f32, "Inverse triplanar tile repeat size for layers 0..3."))
+    let _ = params.insert("roughness", vec4_param([0.88f32, 0.85f32, 0.92f32, 0.90f32], 0.0f32, 1.0f32, "Base PBR roughness for layers 0..3."))
+    let _ = params.insert("metallic", vec4_param([0.0f32, 0.0f32, 0.0f32, 0.0f32], 0.0f32, 1.0f32, "Base PBR metallic for layers 0..3."))
+    let _ = params.insert("contrast", vec4_param([0.55f32, 0.70f32, 0.60f32, 0.50f32], 0.0f32, 1.0f32, "Height-contrast transition sharpness for layers 0..3."))
+    let _ = params.insert("has_tex", vec4_param([0.0f32, 0.0f32, 0.0f32, 0.0f32], 0.0f32, 1.0f32, "Per-layer texture enable flags."))
+
+    TerrainMaterialAsset {
+        id: TERRAIN_MASTER_ID
+        blend_opaque: true
+        roughness: 0.88f32
+        metallic: 0.0f32
+        params: move params
+        surface_wgsl: TERRAIN_TRIPLANAR_SURFACE_WGSL
+        description: "World-space 4-layer height-blended triplanar PBR terrain master material with Whiteout normal mapping."
+    }
+}
+
+pub fn terrain_material_prefix(terrain_id: str) -> str {
+    let raw: [u8] = terrain_id
+    if raw.len() <= MAX_VERBATIM_TERRAIN_ID_LEN {
+        "${INSTANCE_PREFIX}${terrain_id}_"
+    } else {
+        let digest = pe_codec.digest(raw)
+        let d_raw: [u8] = digest
+        let head = std.text.from_utf8_lossy(raw[0u64..48u64])
+        let h16 = std.text.from_utf8_lossy(d_raw[0u64..16u64])
+        "${INSTANCE_PREFIX}${head}_${h16}_"
+    }
+}
+
+pub fn partition_instance_id(terrain_id: str, slot_indices: [u64; 4]) -> str {
+    let prefix = terrain_material_prefix(terrain_id)
+    "${prefix}${slot_indices[0u64]}_${slot_indices[1u64]}_${slot_indices[2u64]}_${slot_indices[3u64]}"
+}
+
+pub fn is_terrain_material_instance(id: str, inst: TerrainMaterialInstance, terrain_id: str) -> bool {
+    if inst.parent != TERRAIN_MASTER_ID { return false }
+    let prefix = terrain_material_prefix(terrain_id)
+    let id_b: [u8] = id
+    let pre_b: [u8] = prefix
+    if id_b.len() <= pre_b.len() { return false }
+    for i in 0u64..pre_b.len() {
+        if id_b[i] != pre_b[i] { return false }
+    }
+    let parts: u64 = 0u64
+    let cur_len: u64 = 0u64
+    for i in pre_b.len()..id_b.len() {
+        let b = id_b[i]
+        if b == 95u8 { // '_'
+            if cur_len == 0u64 { return false }
+            parts += 1u64
+            cur_len = 0u64
+        } else if b >= 48u8 && b <= 57u8 {
+            cur_len += 1u64
+        } else {
+            return false
+        }
+    }
+    if cur_len == 0u64 { return false }
+    parts == 3u64
+}
+
+/// Build and validate a deduplicated `TerrainMaterialInstance` for `slot_indices`.
+pub fn build_partition_material_instance(
+    terrain_id: str,
+    spec: TerrainSpec,
+    slot_indices: [u64; 4],
+    available_surfaces: [str],
+) -> TerrainMaterialInstance fails { TerrainError } {
+    if !valid_id(terrain_id) {
+        fail terrain_err("invalid terrain id for terrain material instance")
+    }
+    if spec.materials.is_empty() {
+        fail terrain_err("spec.materials must not be empty")
+    }
+    for s in 0u64..4u64 {
+        if slot_indices[s] >= spec.materials.len() {
+            fail terrain_err("material slot index out of bounds")
+        }
+    }
+
+    let inst_id = partition_instance_id(terrain_id, slot_indices)
+    if !valid_id(inst_id) {
+        fail terrain_err("generated terrain material instance id is invalid")
+    }
+
+    let scales: [f32; 4] = [0.25f32; 4]
+    let roughness: [f32; 4] = [0.85f32; 4]
+    let metallic: [f32; 4] = [0.0f32; 4]
+    let contrast: [f32; 4] = [0.5f32; 4]
+    let has_tex: [f32; 4] = [0.0f32; 4]
+    let params = pe_codec.SortedMap.new<TerrainParamValue>()
+
+    let layer_names = Vec.with_capacity<str>(4u64)
+
+    for i in 0u64..4u64 {
+        let mat = spec.materials[slot_indices[i]]
+        if !std.f32.is_finite(mat.triplanar_meters) || mat.triplanar_meters <= 0.0f32 {
+            fail terrain_err("material triplanarMeters must be finite and positive")
+        }
+        if !std.f32.is_finite(mat.roughness) || !std.f32.is_finite(mat.metallic) || !std.f32.is_finite(mat.height_contrast) {
+            fail terrain_err("material shading parameters must be finite")
+        }
+        let rgb = parse_hex_color(mat.color)?
+        let _ = params.insert("color${i}", .Vec3 { value: rgb })
+
+        let surf_id = ""
+        let tex_flag: f32 = 0.0f32
+        if mat.surface is .Some(sid) {
+            let sid_b: [u8] = sid
+            if !sid_b.is_empty() {
+                let found = for ai in 0u64..available_surfaces.len() {
+                    if available_surfaces[ai] == sid { break true }
+                } else { false }
+                if found {
+                    surf_id = sid.clone()
+                    tex_flag = 1.0f32
+                }
+            }
+        }
+        let _ = params.insert("slot${i}", .Text { value: move surf_id })
+
+        scales[i] = pe_math.f32_clamp(1.0f32 / pe_math.f32_clamp(mat.triplanar_meters, 0.1f32, 1000.0f32), 0.001f32, 16.0f32)
+        roughness[i] = pe_math.f32_clamp(mat.roughness, 0.0f32, 1.0f32)
+        metallic[i] = pe_math.f32_clamp(mat.metallic, 0.0f32, 1.0f32)
+        contrast[i] = pe_math.f32_clamp(mat.height_contrast, 0.0f32, 1.0f32)
+        has_tex[i] = tex_flag
+        layer_names.push(mat.id.clone())
+    }
+
+    let _ = params.insert("scales", .Vec4 { value: scales })
+    let _ = params.insert("roughness", .Vec4 { value: roughness })
+    let _ = params.insert("metallic", .Vec4 { value: metallic })
+    let _ = params.insert("contrast", .Vec4 { value: contrast })
+    let _ = params.insert("has_tex", .Vec4 { value: has_tex })
+
+    TerrainMaterialInstance {
+        id: move inst_id
+        parent: TERRAIN_MASTER_ID
+        params: move params
+        description: "Terrain ${terrain_id} triplanar splat layers [${layer_names[0u64]}, ${layer_names[1u64]}, ${layer_names[2u64]}, ${layer_names[3u64]}]."
+    }
+}

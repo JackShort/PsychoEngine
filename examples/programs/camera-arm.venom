@@ -1,0 +1,43 @@
+// Pure-Venom read-only camera path proposal (`examples/programs/camera-arm.venom`, `caps: []`).
+// Validates fps in (0, 240], converts nonnegative integer shot frames to seconds, and emits a
+// `view.arm` planning request for visual review before applying tracks to a separate timeline.
+
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let cur = std.json.Cursor.new(input)
+    let build = cur.str_or("build", "") catch { _ => "" }
+    let fps = cur.f64_or("fps", 24.0f64) catch { _ => 24.0f64 }
+    if !(fps > 0.0f64 && fps <= 240.0f64) {
+        return .Err("Expected fps in (0, 240] and at least one frame")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"op\":\"view.arm\",\"build\":\"${build}\",\"fps\":${fps},\"samples\":[")
+    let count = 0u64
+    let frames_opt = cur.opt_field("frames") catch { _ => .None }
+    if frames_opt is .Some(fc) {
+        let iter = fc
+        while true {
+            let elem = iter.next_elem() catch { _ => .None }
+            if elem is .Some(ec) {
+                let cut = ec.bool_or("cut", false) catch { _ => false }
+                let frame = ec.i64_or("frame", -1i64) catch { _ => -1i64 }
+                if cut || frame < 0i64 {
+                    return .Err("Use nonnegative integer frames from one shot. Split on cuts.")
+                }
+                let seconds = frame.to_f64() / fps
+                if count > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"frame\":${frame},\"seconds\":${seconds}}")
+                count += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if count == 0u64 {
+        return .Err("Expected fps and at least one frame")
+    }
+    out.push_str("],\"review\":\"Check the result from the corrected viewpoints, including intermediate frames.\"}")
+    .Ok(out.into_str_lossy())
+}

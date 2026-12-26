@@ -1,0 +1,177 @@
+/// Local light sources, emissive-first lamp directory (`0..255` emissive slots),
+/// `OESceneLamp`/`OESceneNode` GPU layouts, shadow-slot bit packing, and incremental lamp
+/// change detection for GI probe waking (`crates/render/src/lamps.rs` & `lighting.rs`).
+namespace pe_render
+
+pub const MAX_SCENE_LAMPS: u64    = 1024u64
+pub const EMISSIVE_LAMP_CAP: u64  = 256u64
+pub const FILM_RESERVED_LAMPS: u64 = 8u64
+
+pub const LAMP_SHADOW_PROXY: u32    = 0u32
+pub const LAMP_SHADOW_MAP: u32      = 1u32
+pub const LAMP_SHADOW_NONE: u32     = 2u32
+pub const LAMP_SHADOW_BOX_ONLY: u32 = 3u32
+pub const LAMP_ENCLOSED_FLAG: u32   = 0x0800_0000u32
+
+/// Exact 64-byte `std430` light record matching `sources.wgsl::OESceneLamp` & `art.RadianceLight`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SceneLampGpu {
+    pub pos_radius: simd<f32, 4>
+    pub color_watts: simd<f32, 4>
+    pub direction: simd<f32, 4>
+    pub cone: simd<f32, 4>
+}
+
+pub fn SceneLampGpu.from_radiance(r: art.RadianceLight) -> SceneLampGpu {
+    SceneLampGpu {
+        pos_radius: f32x4(r.pos_radius[0u64], r.pos_radius[1u64], r.pos_radius[2u64], r.pos_radius[3u64])
+        color_watts: f32x4(r.color_watts[0u64], r.color_watts[1u64], r.color_watts[2u64], r.color_watts[3u64])
+        direction: f32x4(r.direction[0u64], r.direction[1u64], r.direction[2u64], r.direction[3u64])
+        cone: f32x4(r.cone[0u64], r.cone[1u64], r.cone[2u64], r.cone[3u64])
+    }
+}
+
+/// Exact 48-byte `std430` bounce/shadow proxy BVH node matching `sources.wgsl::OESceneNode`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std430)
+@derive(abi.C, abi.Wgsl)
+pub struct SceneNodeGpu {
+    pub lo: simd<f32, 4>
+    pub hi: simd<f32, 4>
+    pub reflectance: simd<f32, 4>
+}
+
+pub fn SceneNodeGpu.from_box_proxy(bp: art.BoxProxy) -> SceneNodeGpu {
+    SceneNodeGpu {
+        lo: f32x4(bp.min[0u64], bp.min[1u64], bp.min[2u64], bp.min[3u64])
+        hi: f32x4(bp.max[0u64], bp.max[1u64], bp.max[2u64], bp.max[3u64])
+        reflectance: f32x4(bp.albedo[0u64], bp.albedo[1u64], bp.albedo[2u64], bp.albedo[3u64])
+    }
+}
+
+/// Perceptual luminous power of a scene lamp (`clusters.rs::light_power`).
+@deterministic
+pub fn lamp_luminous_power(l: SceneLampGpu) -> f32 {
+    let cw = std.simd.f32x4.to_array(l.color_watts)
+    let lum = (0.2126f32 * cw[0u64] + 0.7152f32 * cw[1u64]) + 0.0722f32 * cw[2u64]
+    let p = lum * cw[3u64]
+    if std.f32.is_finite(p) && p > 0.0f32 { p } else { 0.0f32 }
+}
+
+/// Packs shadow mode + 6 face 4-bit slot indices into one `global.wgsl::Frame.shadow_slots` word.
+@deterministic
+pub fn pack_lamp_shadow_slot(mode: u32, enclosed: bool, faces: [u32; 6]) -> u32 {
+    let fbits = (faces[0u64] & 15u32)
+        | ((faces[1u64] & 15u32) << 4u32)
+        | ((faces[2u64] & 15u32) << 8u32)
+        | ((faces[3u64] & 15u32) << 12u32)
+        | ((faces[4u64] & 15u32) << 16u32)
+        | ((faces[5u64] & 15u32) << 20u32)
+    let m = (mode & 7u32) << 24u32
+    let enc = if enclosed { LAMP_ENCLOSED_FLAG } else { 0u32 }
+    m | enc | fbits
+}
+
+@deterministic
+pub fn unpack_lamp_shadow_mode(entry: u32) -> u32 {
+    (entry >> 24u32) & 7u32
+}
+
+@deterministic
+pub fn lamp_is_enclosed(entry: u32) -> bool {
+    (entry & LAMP_ENCLOSED_FLAG) != 0u32
+}
+
+/// Returns whether two lamps illuminate the scene identically within relative tolerance `part`
+/// (matching `lighting.rs::same_light`, `part = 0.03` for GI probe stability).
+@deterministic
+pub fn lamps_alike(a: SceneLampGpu, b: SceneLampGpu, part: f32) -> bool {
+    let pa = std.simd.f32x4.to_array(a.pos_radius)
+    let pb = std.simd.f32x4.to_array(b.pos_radius)
+    let dsq = ((pa[0u64] - pb[0u64]) * (pa[0u64] - pb[0u64])
+        + (pa[1u64] - pb[1u64]) * (pa[1u64] - pb[1u64]))
+        + (pa[2u64] - pb[2u64]) * (pa[2u64] - pb[2u64])
+        + (pa[3u64] - pb[3u64]) * (pa[3u64] - pb[3u64])
+    if dsq >= 0.0025f32 { return false }
+    let ca = std.simd.f32x4.to_array(a.color_watts)
+    let cb = std.simd.f32x4.to_array(b.color_watts)
+    let la = pe_math.Vec3.new(ca[0u64] * ca[3u64], ca[1u64] * ca[3u64], ca[2u64] * ca[3u64])
+    let lb = pe_math.Vec3.new(cb[0u64] * cb[3u64], cb[1u64] * cb[3u64], cb[2u64] * cb[3u64])
+    let diff = la.sub(lb).abs().max_element()
+    let peak = pe_math.f32_max(la.max_element(), lb.max_element())
+    diff <= part * peak
+}
+
+/// Hierarchical lamp mount anchoring an entity light to its driving root body (`lamps.rs::Mount`).
+@derive(Eq, Show)
+pub struct LampMount {
+    pub entity_id: str
+    pub root_id: str
+    pub direct: bool
+    pub local_matrix: pe_math.Mat4
+    pub emissive_linked: bool
+    pub shadow_mode: u32
+}
+
+/// Active lamp directory partitioning emissive-linked lights into rows `0..255` first
+/// (matching `lamps.rs::Lamps::new`).
+pub struct LampDirectory {
+    pub mounts: Vec<LampMount>
+    pub lamps: Vec<SceneLampGpu>
+    pub shadow_slots: Vec<u32>
+}
+
+pub fn LampDirectory.new() -> LampDirectory {
+    LampDirectory {
+        mounts: Vec.with_capacity<LampMount>(32u64)
+        lamps: Vec.with_capacity<SceneLampGpu>(32u64)
+        shadow_slots: Vec.with_capacity<u32>(32u64)
+    }
+}
+
+pub fn LampDirectory.add_lamp(
+    mut dir: LampDirectory,
+    move mount: LampMount,
+    lamp: SceneLampGpu,
+) -> bool {
+    if dir.lamps.len() >= MAX_SCENE_LAMPS { return false }
+    let slot = pack_lamp_shadow_slot(mount.shadow_mode, false, [0u32; 6])
+    dir.mounts.push(move mount)
+    dir.lamps.push(lamp)
+    dir.shadow_slots.push(slot)
+    true
+}
+
+/// Stable partition moving emissive-linked lamps before non-emissive lamps while preserving order.
+pub fn LampDirectory.partition_emissive_first(mut dir: LampDirectory) {
+    let n = dir.mounts.len()
+    let write = 0u64
+    for i in 0u64..n {
+        if dir.mounts[i].emissive_linked {
+            let j = i
+            while j > write {
+                dir.mounts.swap(j, j - 1u64)
+                dir.lamps.swap(j, j - 1u64)
+                dir.shadow_slots.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            write += 1u64
+        }
+    }
+}
+
+/// Packs all active `SceneLampGpu` rows into contiguous `std430` GPU bytes (zero `std.Unsafe`).
+pub fn LampDirectory.pack_lamp_bytes(dir: LampDirectory) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(dir.lamps.len() * 64u64)
+    for i in 0u64..dir.lamps.len() {
+        let bs = std.pod.to_bytes<SceneLampGpu>(dir.lamps[i])
+        for k in 0u64..bs.len() { out.push(bs[k]) }
+    }
+    out
+}

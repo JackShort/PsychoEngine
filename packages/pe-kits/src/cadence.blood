@@ -1,0 +1,624 @@
+/// Tier 2 Kit: `cadence` (`1.0.0` / `2.0.0`) + `rhythm` (`1.0.0`) — Periodic observable
+/// typed clocks with v1->v2 migration (`ticks` -> `elapsed`), reusable marker prefab &
+/// `line` procedural generator (first-class Venom v4 `Vec3` & `Color` operators/swizzles),
+/// `cadence.smoke` route, plus full `--fp-strict` BPM `BeatGrid` with tempo/time-signature
+/// ramps, phase sync, symmetric timing windows (`Perfect`/`Good`/`Miss`), and streak multipliers
+/// (`kits/cadence/{1.0.0,2.0.0,rhythm}.json`).
+namespace pe_kits
+
+pub const CADENCE_DEFAULT_PERIOD: u32 = 12u32
+pub const CADENCE_MIN_PERIOD: u32 = 2u32
+pub const CADENCE_EMISSION_FIRE: f32 = 4.0f32
+pub const CADENCE_EMISSION_IDLE: f32 = 0.16f32
+
+/// `cadence@1.0.0` typed clock component (`cadence.Clock { ticks }`).
+@component
+@derive(Copy, Eq, Show)
+pub struct CadenceClockV1 {
+    pub ticks: u32
+}
+
+/// `cadence@2.0.0` typed clock component (`cadence.Clock { elapsed }`).
+@component
+@derive(Copy, Eq, Show)
+pub struct CadenceClockV2 {
+    pub elapsed: u32
+}
+
+/// `cadence.pulse` behavior state (`{ beats }`).
+@state
+@derive(Copy, Eq, Show)
+pub struct CadencePulseState {
+    pub beats: u32
+}
+
+/// `cadence.pulse` behavior params (`{ period >= 2 }`).
+@derive(Copy, Eq, Show)
+pub struct CadencePulseParams {
+    pub period: u32
+}
+
+pub fn CadencePulseParams.default() -> CadencePulseParams {
+    CadencePulseParams { period: CADENCE_DEFAULT_PERIOD }
+}
+
+/// Visual marker output using Venom v4 first-class `Color` and `Vec3` swizzles.
+@derive(Copy, Eq, Show)
+pub struct CadenceMarkerVisual {
+    pub base_color: Color
+    pub emission: f32
+    pub lit_rgb: Vec3
+}
+
+/// Deterministic `cadence.marker` prefab instantiation op produced by `generators.line`.
+@derive(Eq, Show)
+pub struct CadencePrefabOp {
+    pub op: str
+    pub prefab: str
+    pub id: str
+    pub at: Vec3
+    pub size: Vec3
+    pub color: Color
+    pub tags: Vec<str>
+}
+
+pub struct CadenceSignalTick {
+    pub fired: bool
+    pub beats: u32
+    pub visual: CadenceMarkerVisual
+    pub events: Vec<KitEvent>
+}
+
+/// Migrates `CadenceClockV1` (`1.0.0`) to `CadenceClockV2` (`2.0.0`: `ticks` -> `elapsed`).
+@inline @deterministic
+pub fn cadence_migrate_clock_v1_to_v2(c: CadenceClockV1) -> CadenceClockV2 {
+    CadenceClockV2 { elapsed: c.ticks }
+}
+
+/// Migrates a JSON `cadence.Clock` component payload from `1.0.0` (`ticks`) to `2.0.0` (`elapsed`).
+@deterministic
+pub fn cadence_migrate_clock_json_v1_to_v2(json: str) -> Result<str, KitError> {
+    let sec = SaveSection.new(1u32, json)
+    let mig = SectionMigration.new(1u32, 2u32)
+    let _ = mig.rename.insert("ticks", "elapsed")
+    let contract = SectionContract.exact(2u32)
+    contract.migrations.push(move mig)
+    let up = saves_upgrade_section(sec, contract)?
+    .Ok(move up.data_json)
+}
+
+@deterministic
+priv fn cadence_make_beat_events(entity_id: str, count: u32) -> Vec<KitEvent> {
+    let jb = world.JsonBuf.with_capacity(64u64)
+    jb.push_raw("{\"count\":")
+    jb.push_u32(count)
+    jb.push_raw(",\"id\":")
+    jb.push_str(entity_id)
+    jb.push_byte(125u8)
+    let detail = jb.into_str()
+    let events = Vec.with_capacity<KitEvent>(2u64)
+    events.push(KitEvent.new("rhythm.beat", detail))
+    events.push(KitEvent.new("beat", detail))
+    events
+}
+
+/// Faithful port of `cadence@1.0.0` `cadence.signal::onTick`.
+@deterministic
+pub fn cadence_signal_tick_v1(
+    mut clock: CadenceClockV1,
+    mut state: CadencePulseState,
+    params: CadencePulseParams,
+    entity_id: str,
+) -> CadenceSignalTick {
+    let period = if params.period < CADENCE_MIN_PERIOD { CADENCE_MIN_PERIOD } else { params.period }
+    let age = clock.ticks + 1u32
+    let fire = age == period
+    clock.ticks = if fire { 0u32 } else { age }
+    let emission = if fire { CADENCE_EMISSION_FIRE } else { CADENCE_EMISSION_IDLE }
+    let base = Color.hex(0x749FE6u32)
+    // Venom v4 first-class Color scalar multiplication + `.rgb` swizzle!
+    let lit_rgb: Vec3 = (base * emission).rgb
+    let events = if fire {
+        state.beats += 1u32
+        cadence_make_beat_events(entity_id, state.beats)
+    } else {
+        Vec.new<KitEvent>()
+    }
+    CadenceSignalTick {
+        fired: fire
+        beats: state.beats
+        visual: CadenceMarkerVisual { base_color: base, emission, lit_rgb }
+        events: move events
+    }
+}
+
+/// Faithful port of `cadence@2.0.0` `cadence.signal::onTick`.
+@deterministic
+pub fn cadence_signal_tick_v2(
+    mut clock: CadenceClockV2,
+    mut state: CadencePulseState,
+    params: CadencePulseParams,
+    entity_id: str,
+) -> CadenceSignalTick {
+    let period = if params.period < CADENCE_MIN_PERIOD { CADENCE_MIN_PERIOD } else { params.period }
+    let age = clock.elapsed + 1u32
+    let fire = age == period
+    clock.elapsed = if fire { 0u32 } else { age }
+    let emission = if fire { CADENCE_EMISSION_FIRE } else { CADENCE_EMISSION_IDLE }
+    let base = Color.hex(0x1FDAABu32)
+    let lit_rgb: Vec3 = (base * emission).rgb
+    let events = if fire {
+        state.beats += 1u32
+        cadence_make_beat_events(entity_id, state.beats)
+    } else {
+        Vec.new<KitEvent>()
+    }
+    CadenceSignalTick {
+        fired: fire
+        beats: state.beats
+        visual: CadenceMarkerVisual { base_color: base, emission, lit_rgb }
+        events: move events
+    }
+}
+
+/// Faithful port of `cadence` `generators.line`: places a centered row of `cadence.marker`
+/// prefabs along `+X` using Venom v4 `Vec3` arithmetic.
+@deterministic
+pub fn cadence_generate_line(
+    origin_opt: Option<Vec3>,
+    count: u32,
+    space: f32,
+    major_version: u32,
+) -> Result<Vec<CadencePrefabOp>, KitError> {
+    if count < 1u32 || count > 4096u32 { return .Err(KitError.of("count")) }
+    if !std.f32.is_finite(space) || space < 0.75f32 || space > 10000.0f32 {
+        return .Err(KitError.of("space"))
+    }
+    let center: Vec3 = match origin_opt {
+        .Some(c) => c
+        .None => Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    }
+    let marker_size = if major_version >= 2u32 {
+        Vec3.splat(0.7f32)
+    } else {
+        Vec3.splat(0.5f32)
+    }
+    let marker_color = if major_version >= 2u32 {
+        Color.hex(0x1FDAABu32)
+    } else {
+        Color.hex(0x749FE6u32)
+    }
+    let ops = Vec.with_capacity<CadencePrefabOp>(count.to_u64())
+    let half = (count - 1u32).to_f32() * 0.5f32
+    for i in 0u32..count {
+        let offset = (i.to_f32() - half) * space
+        let at: Vec3 = center + Vec3.X * offset
+        let tags = Vec.new<str>(); tags.push("cadence")
+        ops.push(CadencePrefabOp {
+            op: "prefab.instantiate"
+            prefab: "cadence.marker"
+            id: "signal-${i}"
+            at
+            size: marker_size
+            color: marker_color
+            tags: move tags
+        })
+    }
+    .Ok(move ops)
+}
+
+// ---------------------------------------------------------------------------
+// BPM Beat Grid, Tempo/Time-Signature Ramps, Phase Sync, Timing Windows, Streaks
+// ---------------------------------------------------------------------------
+
+/// Timing judgement grade for a player input relative to the nearest beat.
+@derive(Copy, Eq, Show)
+pub enum TimingGrade {
+    Perfect
+    Good
+    Miss
+}
+
+/// Linear tempo & time-signature ramp over a deterministic tick window.
+@derive(Copy, Eq, Show)
+pub struct TempoRamp {
+    pub active: bool
+    pub start_tick: u32
+    pub duration_ticks: u32
+    pub start_bpm: f64
+    pub end_bpm: f64
+    pub target_beats_per_bar: u32
+    pub target_beat_unit: u32
+}
+
+pub fn TempoRamp.none() -> TempoRamp {
+    TempoRamp {
+        active: false, start_tick: 0u32, duration_ticks: 0u32,
+        start_bpm: 120.0, end_bpm: 120.0, target_beats_per_bar: 4u32, target_beat_unit: 4u32,
+    }
+}
+
+/// Fixed-point sub-beat denominator (`3.6e9`): exact for 60 Hz (`1e6` units per BPM/tick),
+/// eliminating IEEE-754 cumulative phase drift on rational tempos (e.g. 120 BPM @ 60 Hz = 30 ticks exact).
+pub const BEAT_PHASE_SCALE: u64 = 3_600_000_000u64
+
+/// Canonical `@state` struct for the deterministic 60 Hz BPM rhythm beat grid.
+@state
+@derive(Eq, Show)
+pub struct BeatGrid {
+    pub bpm: f64
+    pub beats_per_bar: u32
+    pub beat_unit: u32
+    pub tick: u32
+    pub phase_units: u64
+    pub beat_phase: f64
+    pub beat_index: u64
+    pub bar_index: u64
+    pub streak: u32
+    pub max_streak: u32
+    pub score: u64
+    pub perfect_window_ms: f64
+    pub good_window_ms: f64
+}
+
+pub fn BeatGrid.clone_grid(g: BeatGrid) -> BeatGrid {
+    BeatGrid {
+        bpm: g.bpm, beats_per_bar: g.beats_per_bar, beat_unit: g.beat_unit, tick: g.tick,
+        phase_units: g.phase_units, beat_phase: g.beat_phase, beat_index: g.beat_index, bar_index: g.bar_index,
+        streak: g.streak, max_streak: g.max_streak, score: g.score,
+        perfect_window_ms: g.perfect_window_ms, good_window_ms: g.good_window_ms,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BeatStepResult {
+    pub crossed_beat: bool
+    pub crossed_bar: bool
+    pub beat_index: u64
+    pub bar_index: u64
+    pub phase: f64
+    pub bpm: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BeatHitResult {
+    pub grade: TimingGrade
+    pub offset_ms: f64
+    pub streak: u32
+    pub multiplier: u32
+    pub points_awarded: u64
+    pub total_score: u64
+}
+
+/// Constructs a validated deterministic `BeatGrid` (defaults: 120 BPM, 4/4, 35 ms Perfect, 90 ms Good).
+@deterministic
+pub fn beat_grid_new(
+    bpm: f64,
+    beats_per_bar: u32,
+    beat_unit: u32,
+    perfect_window_ms: f64,
+    good_window_ms: f64,
+) -> Result<BeatGrid, KitError> {
+    if !std.f64.is_finite(bpm) || bpm < 20.0 || bpm > 480.0 {
+        return .Err(KitError.of("bpm"))
+    }
+    if beats_per_bar == 0u32 || beats_per_bar > 32u32 || beat_unit == 0u32 || beat_unit > 32u32 {
+        return .Err(KitError.of("time_signature"))
+    }
+    if !std.f64.is_finite(perfect_window_ms) || !std.f64.is_finite(good_window_ms)
+        || perfect_window_ms < 0.0 || good_window_ms < perfect_window_ms
+    {
+        return .Err(KitError.of("window"))
+    }
+    .Ok(BeatGrid {
+        bpm
+        beats_per_bar
+        beat_unit
+        tick: 0u32
+        phase_units: 0u64
+        beat_phase: 0.0
+        beat_index: 0u64
+        bar_index: 0u64
+        streak: 0u32
+        max_streak: 0u32
+        score: 0u64
+        perfect_window_ms
+        good_window_ms
+    })
+}
+
+/// Schedules a smooth linear tempo/time-signature ramp starting at `grid.tick`.
+@deterministic
+pub fn beat_grid_make_ramp(
+    grid: BeatGrid,
+    target_bpm: f64,
+    duration_ticks: u32,
+    beats_per_bar: u32,
+    beat_unit: u32,
+) -> Result<TempoRamp, KitError> {
+    if !std.f64.is_finite(target_bpm) || target_bpm < 20.0 || target_bpm > 480.0 {
+        return .Err(KitError.of("bpm"))
+    }
+    if beats_per_bar == 0u32 || beat_unit == 0u32 {
+        return .Err(KitError.of("time_signature"))
+    }
+    .Ok(TempoRamp {
+        active: true
+        start_tick: grid.tick
+        duration_ticks
+        start_bpm: grid.bpm
+        end_bpm: target_bpm
+        target_beats_per_bar: beats_per_bar
+        target_beat_unit: beat_unit
+    })
+}
+
+/// Advances the `BeatGrid` by one fixed tick at `hz` (60 Hz), applying any active `TempoRamp`.
+@deterministic
+pub fn beat_grid_step(mut grid: BeatGrid, mut ramp: TempoRamp, hz: f64) -> BeatStepResult {
+    kit_charge_fuel(2u64)
+    grid.tick += 1u32
+    if ramp.active {
+        if ramp.duration_ticks == 0u32 {
+            grid.bpm = ramp.end_bpm
+            grid.beats_per_bar = ramp.target_beats_per_bar
+            grid.beat_unit = ramp.target_beat_unit
+            ramp.active = false
+        } else {
+            let elapsed = if grid.tick > ramp.start_tick { grid.tick - ramp.start_tick } else { 0u32 }
+            if elapsed >= ramp.duration_ticks {
+                grid.bpm = ramp.end_bpm
+                grid.beats_per_bar = ramp.target_beats_per_bar
+                grid.beat_unit = ramp.target_beat_unit
+                ramp.active = false
+            } else {
+                let t = elapsed.to_f64() / ramp.duration_ticks.to_f64()
+                grid.bpm = ramp.start_bpm + (ramp.end_bpm - ramp.start_bpm) * t
+            }
+        }
+    }
+    let scale_per_tick = (BEAT_PHASE_SCALE.to_f64() / (60.0 * hz)) * grid.bpm
+    let delta_units = std.f64.round(scale_per_tick).to_u64()
+    let next_units = grid.phase_units + delta_units
+    let crossed_beat = false
+    let crossed_bar = false
+    while next_units >= BEAT_PHASE_SCALE {
+        next_units -= BEAT_PHASE_SCALE
+        grid.beat_index += 1u64
+        crossed_beat = true
+        if (grid.beat_index % grid.beats_per_bar.to_u64()) == 0u64 {
+            grid.bar_index += 1u64
+            crossed_bar = true
+        }
+    }
+    grid.phase_units = next_units
+    grid.beat_phase = next_units.to_f64() / BEAT_PHASE_SCALE.to_f64()
+    BeatStepResult {
+        crossed_beat
+        crossed_bar
+        beat_index: grid.beat_index
+        bar_index: grid.bar_index
+        phase: grid.beat_phase
+        bpm: grid.bpm
+    }
+}
+
+/// Synchronizes beat phase deterministically into `[0.0, 1.0)`.
+@deterministic
+pub fn beat_grid_sync_phase(mut grid: BeatGrid, target_phase: f64) {
+    if !std.f64.is_finite(target_phase) { return }
+    let p = target_phase - std.f64.floor(target_phase)
+    let clamped = if p < 0.0 { p + 1.0 } else if p >= 1.0 { 0.0 } else { p }
+    let units = std.f64.round(clamped * BEAT_PHASE_SCALE.to_f64()).to_u64()
+    grid.phase_units = if units >= BEAT_PHASE_SCALE { 0u64 } else { units }
+    grid.beat_phase = grid.phase_units.to_f64() / BEAT_PHASE_SCALE.to_f64()
+}
+
+/// Signed milliseconds distance to the nearest beat (`-ms` early, `+ms` late).
+@deterministic
+pub fn beat_grid_signed_offset_ms(grid: BeatGrid) -> f64 {
+    let ms_per_beat = 60000.0 / grid.bpm
+    if grid.beat_phase <= 0.5 {
+        grid.beat_phase * ms_per_beat
+    } else {
+        (grid.beat_phase - 1.0) * ms_per_beat
+    }
+}
+
+/// Strictly symmetric sub-beat timing window judgement (`judge(-d) == judge(+d)`).
+@deterministic
+pub fn beat_grid_judge(grid: BeatGrid, offset_ms: f64) -> TimingGrade {
+    if !std.f64.is_finite(offset_ms) { return .Miss }
+    let ad = std.f64.abs(offset_ms)
+    if ad <= grid.perfect_window_ms { .Perfect }
+    else if ad <= grid.good_window_ms { .Good }
+    else { .Miss }
+}
+
+/// Deterministic streak multiplier schedule (`1x`, `2x`, `3x`, `4x`, `8x`).
+@inline @deterministic
+pub fn beat_grid_streak_multiplier(streak: u32) -> u32 {
+    if streak >= 32u32 { 8u32 }
+    else if streak >= 16u32 { 4u32 }
+    else if streak >= 8u32 { 3u32 }
+    else if streak >= 4u32 { 2u32 }
+    else { 1u32 }
+}
+
+/// Evaluates an input at `offset_ms`, updating streak, max_streak, multiplier, and score.
+@deterministic
+pub fn beat_grid_submit_hit(mut grid: BeatGrid, offset_ms: f64) -> BeatHitResult {
+    let grade = beat_grid_judge(grid, offset_ms)
+    // Venom v4 non-escaping local closure computing grade base score
+    let base_points = |g: TimingGrade| -> u64 {
+        match g {
+            .Perfect => 300u64
+            .Good => 100u64
+            .Miss => 0u64
+        }
+    }
+    match grade {
+        .Perfect | .Good => {
+            grid.streak += 1u32
+            if grid.streak > grid.max_streak { grid.max_streak = grid.streak }
+        }
+        .Miss => {
+            grid.streak = 0u32
+        }
+    }
+    let mult = beat_grid_streak_multiplier(grid.streak)
+    let pts = base_points(grade) * mult.to_u64()
+    grid.score += pts
+    BeatHitResult {
+        grade
+        offset_ms
+        streak: grid.streak
+        multiplier: mult
+        points_awarded: pts
+        total_score: grid.score
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Port of `cadence.smoke` Route (`world.GameplayModule`)
+// ---------------------------------------------------------------------------
+
+/// Runs 3 generated `cadence.marker` signals (period 12) inside `world.Run`:
+/// in 26 ticks each marker fires at ticks 12 and 24 => 6 `game.beat` events!
+pub struct CadenceSmokeModule {
+    pub major_version: u32
+    pub clocks_v1: Vec<CadenceClockV1>
+    pub clocks_v2: Vec<CadenceClockV2>
+    pub states: Vec<CadencePulseState>
+    pub ids: Vec<str>
+    pub params: CadencePulseParams
+    pub grid: BeatGrid
+    pub ramp: TempoRamp
+}
+
+pub fn CadenceSmokeModule.new(major_version: u32, count: u32, period: u32) -> CadenceSmokeModule {
+    let c1 = Vec.with_capacity<CadenceClockV1>(count.to_u64())
+    let c2 = Vec.with_capacity<CadenceClockV2>(count.to_u64())
+    let st = Vec.with_capacity<CadencePulseState>(count.to_u64())
+    let ids = Vec.with_capacity<str>(count.to_u64())
+    for i in 0u32..count {
+        c1.push(CadenceClockV1 { ticks: 0u32 })
+        c2.push(CadenceClockV2 { elapsed: 0u32 })
+        st.push(CadencePulseState { beats: 0u32 })
+        ids.push("signal-${i}")
+    }
+    let g = match beat_grid_new(120.0, 4u32, 4u32, 35.0, 90.0) {
+        .Ok(bg) => move bg
+        .Err(_) => BeatGrid {
+            bpm: 120.0, beats_per_bar: 4u32, beat_unit: 4u32, tick: 0u32,
+            phase_units: 0u64, beat_phase: 0.0, beat_index: 0u64, bar_index: 0u64,
+            streak: 0u32, max_streak: 0u32, score: 0u64,
+            perfect_window_ms: 35.0, good_window_ms: 90.0,
+        }
+    }
+    CadenceSmokeModule {
+        major_version
+        clocks_v1: move c1
+        clocks_v2: move c2
+        states: move st
+        ids: move ids
+        params: CadencePulseParams { period }
+        grid: move g
+        ramp: TempoRamp.none()
+    }
+}
+
+impl world.GameplayModule for CadenceSmokeModule {
+    fn abi_tag(m: CadenceSmokeModule) -> world.ScriptAbiTag {
+        let schema = if m.major_version >= 2u32 { "cadence.v2:elapsed,beats,grid" } else { "cadence.v1:ticks,beats,grid" }
+        world.ScriptAbiTag.new("pe_kits.cadence.smoke", schema, world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE)
+    }
+    fn module_id(_m: CadenceSmokeModule) -> str { "pe_kits.cadence.smoke" }
+    fn clone_module(m: CadenceSmokeModule) -> CadenceSmokeModule {
+        let c1 = Vec.with_capacity<CadenceClockV1>(m.clocks_v1.len())
+        for i in 0u64..m.clocks_v1.len() { c1.push(m.clocks_v1[i]) }
+        let c2 = Vec.with_capacity<CadenceClockV2>(m.clocks_v2.len())
+        for i in 0u64..m.clocks_v2.len() { c2.push(m.clocks_v2[i]) }
+        let st = Vec.with_capacity<CadencePulseState>(m.states.len())
+        for i in 0u64..m.states.len() { st.push(m.states[i]) }
+        CadenceSmokeModule {
+            major_version: m.major_version
+            clocks_v1: move c1
+            clocks_v2: move c2
+            states: move st
+            ids: vec_str_clone(m.ids.view_of())
+            params: m.params
+            grid: m.grid.clone_grid()
+            ramp: m.ramp
+        }
+    }
+    fn snapshot_state_json(m: CadenceSmokeModule) -> str {
+        let jb = world.JsonBuf.with_capacity(256u64)
+        jb.push_raw("{\"version\":")
+        jb.push_u32(m.major_version)
+        jb.push_raw(",\"beats\":[")
+        for i in 0u64..m.states.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_u32(m.states[i].beats)
+        }
+        jb.push_raw("],\"beatIndex\":")
+        jb.push_u64(m.grid.beat_index)
+        jb.push_raw(",\"score\":")
+        jb.push_u64(m.grid.score)
+        jb.push_byte(125u8)
+        jb.into_str()
+    }
+    fn restore_state_json(mut m: CadenceSmokeModule, json: str) -> Result<(), world.ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid CadenceSmokeModule JSON" })
+        }
+        if v.get_view("beats") is .Some(.List { items }) {
+            let n = if items.len() < m.states.len() { items.len() } else { m.states.len() }
+            for i in 0u64..n {
+                if json_as_exact_i64(items[i]) is .Some(b) {
+                    if b >= 0i64 { m.states[i].beats = b.to_u32() }
+                }
+            }
+        }
+        .Ok(())
+    }
+    fn step(mut m: CadenceSmokeModule, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(4u64)?
+        let _ = beat_grid_step(mut m.grid, mut m.ramp, world.HZ.to_f64())
+        for i in 0u64..m.ids.len() {
+            let tick_res = if m.major_version >= 2u32 {
+                let c = m.clocks_v2[i]
+                let s = m.states[i]
+                let r = cadence_signal_tick_v2(mut c, mut s, m.params, m.ids[i])
+                m.clocks_v2[i] = c
+                m.states[i] = s
+                move r
+            } else {
+                let c = m.clocks_v1[i]
+                let s = m.states[i]
+                let r = cadence_signal_tick_v1(mut c, mut s, m.params, m.ids[i])
+                m.clocks_v1[i] = c
+                m.states[i] = s
+                move r
+            }
+            if tick_res.fired {
+                // Emit `beat` -> recorded by `world.Arcade` as `game.beat`!
+                for ei in 0u64..tick_res.events.len() {
+                    if tick_res.events[ei].kind == "beat" {
+                        ctx.event("beat", tick_res.events[ei].detail_json)
+                    }
+                }
+            }
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: CadenceSmokeModule, mut _ctx: world.HookCtx, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: CadenceSmokeModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: CadenceSmokeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: CadenceSmokeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: CadenceSmokeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: CadenceSmokeModule, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: CadenceSmokeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: CadenceSmokeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: CadenceSmokeModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}

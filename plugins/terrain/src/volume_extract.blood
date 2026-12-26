@@ -1,0 +1,1809 @@
+/// Sharp-feature 3D Surface Nets / Dual Contouring isosurface extraction,
+/// watertight partition border stitching, curvature-adaptive `TerrainMeshopt`
+/// simplification, and `CookedPartition` (`VIZ3` + static mesh collider) generation
+/// for volumetric 3D mesh terrain partitions.
+///
+/// Exact 1:1 port of `plugins/terrain/src/volume/{extract.rs, mod.rs}`.
+namespace pe_terrain
+
+const MIN_VOL_XZ_CELLS: u64 = 16u64
+pub const MAX_VOL_XZ_CELLS: u64 = 256u64
+
+const MIN_VOL_Y_CELLS: u64 = 12u64
+pub const MAX_VOL_Y_CELLS: u64 = 256u64
+
+const QEF_LAMBDA: f64 = 0.05f64
+const SDF_ZERO_EPS: f32 = 1.0e-5f32
+const BORDER_LOCK_EPS: f32 = 1.0e-3f32
+const INTERIOR_BORDER_INSET_FRAC: f32 = 0.02f32
+const QEF_CELL_PADDING_FRAC: f32 = 0.08f32
+
+/// Single 3D volumetric sample evaluated at a world-space point.
+@derive(Copy, Eq)
+pub struct IsoSample {
+    pub sdf: f32
+    pub cave_interior: f32
+    pub overhang_mask: f32
+    pub material_override: Option<(u64, f32)>
+}
+
+pub fn IsoSample.default() -> IsoSample {
+    IsoSample {
+        sdf: 0.0f32
+        cave_interior: 0.0f32
+        overhang_mask: 0.0f32
+        material_override: .None
+    }
+}
+
+/// Decoupled 3D volumetric field interface consumed by the isosurface extractor.
+pub trait VolumeSampler {
+    fn sample(s: Self, p: pe_math.Vec3) -> IsoSample
+    fn normal(s: Self, p: pe_math.Vec3, eps: f32) -> pe_math.Vec3
+    fn is_3d_active(s: Self, p: pe_math.Vec3, margin: f32) -> bool
+}
+
+/// Adapter implementing `VolumeSampler` over `CompiledVolumeModifiers` + `TerrainField`.
+pub struct TerrainVolumeSampler {
+    pub spec: TerrainSpec
+    pub field: TerrainField
+    pub compiled: CompiledVolumeModifiers
+}
+
+impl VolumeSampler for TerrainVolumeSampler {
+    fn sample(s: Self, p: pe_math.Vec3) -> IsoSample {
+        let v = s.compiled.evaluate(s.spec, s.field, p)
+        IsoSample {
+            sdf: v.sdf
+            cave_interior: v.cave_interior
+            overhang_mask: v.overhang_mask
+            material_override: v.material_override
+        }
+    }
+
+    fn normal(s: Self, p: pe_math.Vec3, eps: f32) -> pe_math.Vec3 {
+        s.compiled.normal(s.spec, s.field, p, eps)
+    }
+
+    fn is_3d_active(s: Self, p: pe_math.Vec3, margin: f32) -> bool {
+        s.compiled.is_3d_active_at(p, margin)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct EdgeCrossing {
+    pos: pe_math.Vec3
+    normal: pe_math.Vec3
+}
+
+@derive(Copy, Eq)
+priv struct ActiveCell {
+    dcx: u16
+    dcy: u16
+    dcz: u16
+    count: u8
+    crossings: [u32; 12]
+}
+
+priv fn ActiveCell.new(dcx: u64, dcy: u64, dcz: u64) -> ActiveCell {
+    ActiveCell {
+        dcx: dcx.to_u16()
+        dcy: dcy.to_u16()
+        dcz: dcz.to_u16()
+        count: 0u8
+        crossings: [0u32; 12]
+    }
+}
+
+@inline
+priv fn ActiveCell.push_crossing(mut c: ActiveCell, edge_id: u32) {
+    let idx = c.count.to_u64()
+    if idx < 12u64 {
+        c.crossings[idx] = edge_id
+        c.count += 1u8
+    }
+}
+
+@derive(Copy, Eq)
+priv struct QuadRecord {
+    verts: [u32; 4]
+    edge_id: u32
+}
+
+@inline
+priv fn get_or_create_cell(
+    dcx: u64,
+    dcy: u64,
+    dcz: u64,
+    dnx: u64,
+    dny: u64,
+    mut cell_map: Vec<u32>,
+    mut active_cells: Vec<ActiveCell>,
+) -> u32 {
+    let flat = (dcz * dny + dcy) * dnx + dcx
+    let slot = cell_map[flat]
+    if slot != std.u32.MAX {
+        slot
+    } else {
+        let next = active_cells.len().to_u32()
+        cell_map[flat] = next
+        active_cells.push(ActiveCell.new(dcx, dcy, dcz))
+        next
+    }
+}
+
+/// Build a single volumetric 3D mesh partition via narrow-band SDF + sharp-feature
+/// boundary-conforming Dual Contouring.
+pub fn build_volumetric_partition(
+    spec: TerrainSpec,
+    grid: PartitionGrid,
+    field: TerrainField,
+    compiled: CompiledVolumeModifiers,
+    coord: PartitionCoord,
+    material_ref: Option<str>,
+    encode_color: fn([f32; 4]) -> [u8; 4],
+) -> CookedPartition fails { TerrainError } {
+    let (min_xz, max_xz) = grid.partition_bounds(coord, spec.bounds)
+    let voxel_size = spec.resolution.resolve().voxel_size
+    let y_range = compiled.partition_y_range(field, min_xz, max_xz, pe_math.f32_max(voxel_size * 3.0f32, 3.0f32))
+    let sampler = TerrainVolumeSampler {
+        spec: spec.clone_spec()
+        field: field.clone_field()
+        compiled: compiled.clone_compiled()
+    }
+    extract_volumetric_partition(
+        spec,
+        grid,
+        field,
+        coord,
+        y_range,
+        sampler,
+        material_ref,
+        encode_color,
+    )?
+}
+
+/// Extract a watertight, sharp-feature 3D volumetric terrain partition at `coord`
+/// covering world elevations `y_range`, producing a validated `VIZ3` visual model
+/// and static mesh collider.
+pub fn extract_volumetric_partition<S: VolumeSampler>(
+    spec: TerrainSpec,
+    grid: PartitionGrid,
+    field: TerrainField,
+    coord: PartitionCoord,
+    y_range: (f32, f32),
+    sampler: S,
+    material_ref: Option<str>,
+    encode_color: fn([f32; 4]) -> [u8; 4],
+) -> CookedPartition fails { TerrainError } {
+    if coord.x >= grid.cols || coord.z >= grid.rows {
+        fail terrain_err("volumetric partition coord out of grid bounds")
+    }
+    if spec.materials.is_empty() {
+        fail terrain_err("terrain spec must declare at least one material")
+    }
+    if !std.f32.is_finite(y_range.0) || !std.f32.is_finite(y_range.1) || y_range.1 <= y_range.0 {
+        fail terrain_err("invalid volumetric y_range")
+    }
+
+    let min_x = grid.origin[0u64] + coord.x.to_f32() * grid.partition_size
+    let min_z = grid.origin[1u64] + coord.z.to_f32() * grid.partition_size
+    let max_x = if coord.x + 1u32 < grid.cols {
+        pe_math.f32_min(grid.origin[0u64] + (coord.x + 1u32).to_f32() * grid.partition_size, spec.bounds.max[0u64])
+    } else {
+        spec.bounds.max[0u64]
+    }
+    let max_z = if coord.z + 1u32 < grid.rows {
+        pe_math.f32_min(grid.origin[1u64] + (coord.z + 1u32).to_f32() * grid.partition_size, spec.bounds.max[1u64])
+    } else {
+        spec.bounds.max[1u64]
+    }
+
+    let span_x = pe_math.f32_max(max_x - min_x, 1.0e-3f32)
+    let span_z = pe_math.f32_max(max_z - min_z, 1.0e-3f32)
+
+    let (min_edge, max_edge, curvature_weight, voxel_size) =
+        resolve_volumetric_edges(spec, [min_x, min_z], [max_x, max_z])
+
+    let cells_x = vol_axis_cells(span_x, min_edge)
+    let cells_z = vol_axis_cells(span_z, min_edge)
+    let (ys, cell_dy) = build_canonical_y_axis(y_range.0, y_range.1, voxel_size)
+    let cells_y = ys.len() - 1u64
+
+    let xs = Vec.with_capacity<f32>(cells_x + 1u64)
+    for i in 0u64..(cells_x + 1u64) { xs.push(axis_coord(min_x, max_x, i, cells_x)) }
+    let zs = Vec.with_capacity<f32>(cells_z + 1u64)
+    for i in 0u64..(cells_z + 1u64) { zs.push(axis_coord(min_z, max_z, i, cells_z)) }
+
+    let cell_dx = span_x / cells_x.to_f32()
+    let cell_dz = span_z / cells_z.to_f32()
+    let eff_voxel = pe_math.f32_min(pe_math.f32_min(cell_dx, cell_dy), cell_dz)
+    let normal_eps = pe_math.f32_clamp(eff_voxel * 0.25f32, 0.02f32, 0.25f32)
+    let active_margin = pe_math.f32_max(pe_math.f32_max(cell_dx, cell_dy), cell_dz) * 1.5f32
+
+    // 1. Sample sanitized 3D SDF on canonical (cells_x+1) x (cells_y+1) x (cells_z+1) grid.
+    //    Parallelized deterministically by Z-slab via `std.sync.SimPool.par_chunks_mut`.
+    let nx = cells_x + 1u64
+    let ny = cells_y + 1u64
+    let nz = cells_z + 1u64
+    let slab_len = ny * nx
+    let total_sdf = nz * slab_len
+    let sdf_grid = Vec.filled<f32>(total_sdf, 0.0f32)
+    std.sync.SimPool.par_chunks_mut<f32>(mut sdf_grid.items.slice_mut(0u64, total_sdf), slab_len, |iz, mut slab| {
+        let wz = zs[iz]
+        for iy in 0u64..ny {
+            let wy = ys[iy]
+            let y_off = iy * nx
+            for ix in 0u64..nx {
+                let s = sampler.sample(pe_math.Vec3.new(xs[ix], wy, wz)).sdf
+                slab[y_off + ix] = sanitize_sdf(s)
+            }
+        }
+    })
+
+    // 2. Dual cell lattice with boundary-conforming layers on X and Z sides.
+    let dnx = cells_x + 2u64
+    let dny = cells_y
+    let dnz = cells_z + 2u64
+    let cell_map = Vec.filled<u32>(dnx * dny * dnz, std.u32.MAX)
+    let active_cells = Vec.new<ActiveCell>()
+    let edge_crossings = Vec.new<EdgeCrossing>()
+    let quad_records = Vec.new<QuadRecord>()
+
+    // Pass Y: vertical grid edges `(ix, iy, iz) -> (ix, iy + 1, iz)`.
+    for iz in 0u64..nz {
+        let wz = zs[iz]
+        for iy in 0u64..cells_y {
+            let y0 = ys[iy]
+            let y1 = ys[iy + 1u64]
+            for ix in 0u64..nx {
+                let s0 = sdf_grid[(iz * ny + iy) * nx + ix]
+                let s1 = sdf_grid[(iz * ny + iy + 1u64) * nx + ix]
+                if (s0 < 0.0f32) == (s1 < 0.0f32) { continue }
+                let wx = xs[ix]
+                let pos = refine_crossing(
+                    sampler,
+                    pe_math.Vec3.new(wx, y0, wz),
+                    s0,
+                    pe_math.Vec3.new(wx, y1, wz),
+                    s1,
+                )
+                let fallback_n = if s0 < 0.0f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_y().neg() }
+                let normal = vec3_normalize_or(sampler.normal(pos, normal_eps), fallback_n)
+                let edge_id = edge_crossings.len().to_u32()
+                edge_crossings.push(EdgeCrossing { pos, normal })
+
+                let a = get_or_create_cell(ix, iy, iz, dnx, dny, mut cell_map, mut active_cells)
+                let b = get_or_create_cell(ix + 1u64, iy, iz, dnx, dny, mut cell_map, mut active_cells)
+                let c = get_or_create_cell(ix + 1u64, iy, iz + 1u64, dnx, dny, mut cell_map, mut active_cells)
+                let d = get_or_create_cell(ix, iy, iz + 1u64, dnx, dny, mut cell_map, mut active_cells)
+
+                let ca = active_cells[a.to_u64()]; ca.push_crossing(edge_id); active_cells[a.to_u64()] = ca
+                let cb = active_cells[b.to_u64()]; cb.push_crossing(edge_id); active_cells[b.to_u64()] = cb
+                let cc = active_cells[c.to_u64()]; cc.push_crossing(edge_id); active_cells[c.to_u64()] = cc
+                let cd = active_cells[d.to_u64()]; cd.push_crossing(edge_id); active_cells[d.to_u64()] = cd
+
+                let verts: [u32; 4] = if s0 < 0.0f32 { [a, d, c, b] } else { [a, b, c, d] }
+                quad_records.push(QuadRecord { verts, edge_id })
+            }
+        }
+    }
+
+    // Pass X: horizontal X edges `(ix, iy, iz) -> (ix + 1, iy, iz)`.
+    for iz in 0u64..nz {
+        let wz = zs[iz]
+        for iy in 0u64..ny {
+            let wy = ys[iy]
+            for ix in 0u64..cells_x {
+                let s0 = sdf_grid[(iz * ny + iy) * nx + ix]
+                let s1 = sdf_grid[(iz * ny + iy) * nx + ix + 1u64]
+                if (s0 < 0.0f32) == (s1 < 0.0f32) { continue }
+                let pos = refine_crossing(
+                    sampler,
+                    pe_math.Vec3.new(xs[ix], wy, wz),
+                    s0,
+                    pe_math.Vec3.new(xs[ix + 1u64], wy, wz),
+                    s1,
+                )
+                let fallback_n = if s0 < 0.0f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_x().neg() }
+                let normal = vec3_normalize_or(sampler.normal(pos, normal_eps), fallback_n)
+                let edge_id = edge_crossings.len().to_u32()
+                edge_crossings.push(EdgeCrossing { pos, normal })
+
+                let dcx = ix + 1u64
+                if iy > 0u64 && iy < cells_y {
+                    let a = get_or_create_cell(dcx, iy - 1u64, iz, dnx, dny, mut cell_map, mut active_cells)
+                    let b = get_or_create_cell(dcx, iy, iz, dnx, dny, mut cell_map, mut active_cells)
+                    let c = get_or_create_cell(dcx, iy, iz + 1u64, dnx, dny, mut cell_map, mut active_cells)
+                    let d = get_or_create_cell(dcx, iy - 1u64, iz + 1u64, dnx, dny, mut cell_map, mut active_cells)
+
+                    let ca = active_cells[a.to_u64()]; ca.push_crossing(edge_id); active_cells[a.to_u64()] = ca
+                    let cb = active_cells[b.to_u64()]; cb.push_crossing(edge_id); active_cells[b.to_u64()] = cb
+                    let cc = active_cells[c.to_u64()]; cc.push_crossing(edge_id); active_cells[c.to_u64()] = cc
+                    let cd = active_cells[d.to_u64()]; cd.push_crossing(edge_id); active_cells[d.to_u64()] = cd
+
+                    let verts: [u32; 4] = if s0 < 0.0f32 { [a, b, c, d] } else { [a, d, c, b] }
+                    quad_records.push(QuadRecord { verts, edge_id })
+                } else {
+                    let dcy = if iy == 0u64 { 0u64 } else { cells_y - 1u64 }
+                    let c0 = get_or_create_cell(dcx, dcy, iz, dnx, dny, mut cell_map, mut active_cells)
+                    let c1 = get_or_create_cell(dcx, dcy, iz + 1u64, dnx, dny, mut cell_map, mut active_cells)
+                    let cc0 = active_cells[c0.to_u64()]; cc0.push_crossing(edge_id); active_cells[c0.to_u64()] = cc0
+                    let cc1 = active_cells[c1.to_u64()]; cc1.push_crossing(edge_id); active_cells[c1.to_u64()] = cc1
+                }
+            }
+        }
+    }
+
+    // Pass Z: horizontal Z edges `(ix, iy, iz) -> (ix, iy, iz + 1)`.
+    for iz in 0u64..cells_z {
+        let z0 = zs[iz]
+        let z1 = zs[iz + 1u64]
+        for iy in 0u64..ny {
+            let wy = ys[iy]
+            for ix in 0u64..nx {
+                let s0 = sdf_grid[(iz * ny + iy) * nx + ix]
+                let s1 = sdf_grid[((iz + 1u64) * ny + iy) * nx + ix]
+                if (s0 < 0.0f32) == (s1 < 0.0f32) { continue }
+                let wx = xs[ix]
+                let pos = refine_crossing(
+                    sampler,
+                    pe_math.Vec3.new(wx, wy, z0),
+                    s0,
+                    pe_math.Vec3.new(wx, wy, z1),
+                    s1,
+                )
+                let fallback_n = if s0 < 0.0f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_z().neg() }
+                let normal = vec3_normalize_or(sampler.normal(pos, normal_eps), fallback_n)
+                let edge_id = edge_crossings.len().to_u32()
+                edge_crossings.push(EdgeCrossing { pos, normal })
+
+                let dcz = iz + 1u64
+                if iy > 0u64 && iy < cells_y {
+                    let a = get_or_create_cell(ix, iy - 1u64, dcz, dnx, dny, mut cell_map, mut active_cells)
+                    let b = get_or_create_cell(ix + 1u64, iy - 1u64, dcz, dnx, dny, mut cell_map, mut active_cells)
+                    let c = get_or_create_cell(ix + 1u64, iy, dcz, dnx, dny, mut cell_map, mut active_cells)
+                    let d = get_or_create_cell(ix, iy, dcz, dnx, dny, mut cell_map, mut active_cells)
+
+                    let ca = active_cells[a.to_u64()]; ca.push_crossing(edge_id); active_cells[a.to_u64()] = ca
+                    let cb = active_cells[b.to_u64()]; cb.push_crossing(edge_id); active_cells[b.to_u64()] = cb
+                    let cc = active_cells[c.to_u64()]; cc.push_crossing(edge_id); active_cells[c.to_u64()] = cc
+                    let cd = active_cells[d.to_u64()]; cd.push_crossing(edge_id); active_cells[d.to_u64()] = cd
+
+                    let verts: [u32; 4] = if s0 < 0.0f32 { [a, b, c, d] } else { [a, d, c, b] }
+                    quad_records.push(QuadRecord { verts, edge_id })
+                } else {
+                    let dcy = if iy == 0u64 { 0u64 } else { cells_y - 1u64 }
+                    let c0 = get_or_create_cell(ix, dcy, dcz, dnx, dny, mut cell_map, mut active_cells)
+                    let c1 = get_or_create_cell(ix + 1u64, dcy, dcz, dnx, dny, mut cell_map, mut active_cells)
+                    let cc0 = active_cells[c0.to_u64()]; cc0.push_crossing(edge_id); active_cells[c0.to_u64()] = cc0
+                    let cc1 = active_cells[c1.to_u64()]; cc1.push_crossing(edge_id); active_cells[c1.to_u64()] = cc1
+                }
+            }
+        }
+    }
+
+    if active_cells.is_empty() || quad_records.is_empty() {
+        fail terrain_err("volumetric partition produced no isosurface in y_range")
+    }
+
+    // 3. Place dual vertices via sharp-feature regularized QEF and evaluate 3D material weights.
+    let vert_count = active_cells.len()
+    let mat_count = spec.materials.len()
+    let world_positions = Vec.with_capacity<pe_math.Vec3>(vert_count)
+    let vertex_normals = Vec.with_capacity<pe_math.Vec3>(vert_count)
+    let is_border = Vec.with_capacity<u8>(vert_count)
+    let all_weights = Vec.filled<f32>(vert_count * mat_count, 0.0f32)
+    let material_totals = Vec.filled<f64>(mat_count, 0.0f64)
+    let scratch_w = Vec.filled<f32>(mat_count, 0.0f32)
+
+    let chunk_min_y: f32 = std.f32.INFINITY
+    let chunk_max_y: f32 = std.f32.NEG_INFINITY
+    let locked_border_count: u64 = 0u64
+
+    for v_idx in 0u64..vert_count {
+        let cell = active_cells[v_idx]
+        let dcx = cell.dcx.to_u64()
+        let dcy = cell.dcy.to_u64()
+        let dcz = cell.dcz.to_u64()
+        let count = cell.count.to_u64()
+        let y_lo = ys[dcy]
+        let y_hi = ys[dcy + 1u64]
+
+        let x_lo_border = dcx == 0u64
+        let x_hi_border = dcx == cells_x + 1u64
+        let z_lo_border = dcz == 0u64
+        let z_hi_border = dcz == cells_z + 1u64
+        let on_x_plane = x_lo_border || x_hi_border
+        let on_z_plane = z_lo_border || z_hi_border
+
+        let p = if on_x_plane && on_z_plane {
+            let px = if x_lo_border { min_x } else { max_x }
+            let pz = if z_lo_border { min_z } else { max_z }
+            let py = if count > 0u64 {
+                pe_math.f32_clamp(edge_crossings[cell.crossings[0u64].to_u64()].pos.y, y_lo, y_hi)
+            } else {
+                0.5f32 * (y_lo + y_hi)
+            }
+            pe_math.Vec3.new(px, py, pz)
+        } else if on_x_plane {
+            let px = if x_lo_border { min_x } else { max_x }
+            let z_lo = zs[dcz - 1u64]
+            let z_hi = zs[dcz]
+            let (z_c_lo, z_c_hi) = inset_axis_bounds(z_lo, z_hi, dcz == 1u64, dcz == cells_z)
+            let (py, pz) = solve_qef_2d(
+                cell.crossings,
+                count,
+                edge_crossings.view_of(),
+                1u64,
+                2u64,
+                [y_lo, z_c_lo],
+                [y_hi, z_c_hi],
+            )
+            pe_math.Vec3.new(px, py, pz)
+        } else if on_z_plane {
+            let pz = if z_lo_border { min_z } else { max_z }
+            let x_lo = xs[dcx - 1u64]
+            let x_hi = xs[dcx]
+            let (x_c_lo, x_c_hi) = inset_axis_bounds(x_lo, x_hi, dcx == 1u64, dcx == cells_x)
+            let (px, py) = solve_qef_2d(
+                cell.crossings,
+                count,
+                edge_crossings.view_of(),
+                0u64,
+                1u64,
+                [x_c_lo, y_lo],
+                [x_c_hi, y_hi],
+            )
+            pe_math.Vec3.new(px, py, pz)
+        } else {
+            let x_lo = xs[dcx - 1u64]
+            let x_hi = xs[dcx]
+            let z_lo = zs[dcz - 1u64]
+            let z_hi = zs[dcz]
+            let (x_c_lo, x_c_hi) = inset_axis_bounds(x_lo, x_hi, dcx == 1u64, dcx == cells_x)
+            let (z_c_lo, z_c_hi) = inset_axis_bounds(z_lo, z_hi, dcz == 1u64, dcz == cells_z)
+            solve_qef_3d(
+                cell.crossings,
+                count,
+                edge_crossings.view_of(),
+                pe_math.Vec3.new(x_c_lo, y_lo, z_c_lo),
+                pe_math.Vec3.new(x_c_hi, y_hi, z_c_hi),
+            )
+        }
+
+        let on_boundary = on_x_plane
+            || on_z_plane
+            || std.f32.abs(p.x - min_x) <= BORDER_LOCK_EPS
+            || std.f32.abs(p.x - max_x) <= BORDER_LOCK_EPS
+            || std.f32.abs(p.z - min_z) <= BORDER_LOCK_EPS
+            || std.f32.abs(p.z - max_z) <= BORDER_LOCK_EPS
+
+        let active_3d = sampler.is_3d_active(p, active_margin)
+
+        let snapped_to_heightfield: bool = false
+        if on_boundary && !active_3d {
+            let hf_y = field.sample_height(p.x, p.z)
+            if std.f32.abs(hf_y - p.y) <= cell_dy * 1.5f32 {
+                p.y = hf_y
+                snapped_to_heightfield = true
+            }
+        }
+
+        let fallback_n = average_crossing_normal(cell.crossings, count, edge_crossings.view_of())
+        let normal = if snapped_to_heightfield {
+            vec3_normalize_or(pe_math.Vec3.from_array(field.sample_normal(p.x, p.z)), fallback_n)
+        } else {
+            vec3_normalize_or(sampler.normal(p, normal_eps), fallback_n)
+        }
+
+        let iso = sampler.sample(p)
+        evaluate_vertex_weights_3d(spec, field, p, normal, iso, active_3d, mut scratch_w.items.slice_mut(0u64, mat_count))
+        for m in 0u64..mat_count {
+            let w = scratch_w[m]
+            all_weights[v_idx * mat_count + m] = w
+            material_totals[m] += w.to_f64()
+        }
+
+        chunk_min_y = pe_math.f32_min(chunk_min_y, p.y)
+        chunk_max_y = pe_math.f32_max(chunk_max_y, p.y)
+        world_positions.push(p)
+        vertex_normals.push(normal)
+        if on_boundary {
+            is_border.push(1u8)
+            locked_border_count += 1u64
+        } else {
+            is_border.push(0u8)
+        }
+    }
+
+    // 4. Deterministic partition anchor matching `partition.blood`.
+    let anchor_y = if spec.bounds.min_y >= -900.0f32 && spec.bounds.max_y <= 900.0f32 {
+        0.0f32
+    } else if spec.bounds.height() <= 1900.0f32 {
+        0.5f32 * (spec.bounds.min_y + spec.bounds.max_y)
+    } else {
+        std.f32.round(0.5f32 * (chunk_min_y + chunk_max_y))
+    }
+    if chunk_min_y - anchor_y < -950.0f32 || chunk_max_y - anchor_y > 950.0f32 {
+        anchor_y = std.f32.round(0.5f32 * (chunk_min_y + chunk_max_y))
+    }
+    let anchor: [f32; 3] = [0.5f32 * (min_x + max_x), anchor_y, 0.5f32 * (min_z + max_z)]
+    let anchor_vec = pe_math.Vec3.from_array(anchor)
+
+    let slot_indices = select_top_four_slots(material_totals.view_of())
+
+    // 5. Build raw visual vertices and 7-float simplification attribute stream.
+    let raw_vertices = Vec.with_capacity<art.ModelVertex>(vert_count)
+    let raw_local_pos = Vec.with_capacity<[f32; 3]>(vert_count)
+    let raw_pos_flat = Vec.with_capacity<f32>(vert_count * 3u64)
+    let raw_attrs = Vec.with_capacity<f32>(vert_count * 7u64)
+
+    for i in 0u64..vert_count {
+        let wp = world_positions[i]
+        let local_v = wp.sub(anchor_vec)
+        let local: [f32; 3] = [local_v.x, local_v.y, local_v.z]
+        let n = vertex_normals[i]
+        let w4 = extract_slot_weights_at(all_weights.view_of(), i * mat_count, slot_indices, mat_count)
+        let uv = pe_math.Vec2.new(wp.x / 4.0f32, wp.z / 4.0f32)
+        let vertex = art.ModelVertex.new(local_v, n, uv)
+        vertex.color = encode_color(w4)
+        vertex.tangent = encode_terrain_tangent(n)
+
+        raw_local_pos.push(local)
+        raw_pos_flat.push(local[0u64]); raw_pos_flat.push(local[1u64]); raw_pos_flat.push(local[2u64])
+        raw_vertices.push(vertex)
+        raw_attrs.push(n.x); raw_attrs.push(n.y); raw_attrs.push(n.z)
+        raw_attrs.push(w4[0u64]); raw_attrs.push(w4[1u64]); raw_attrs.push(w4[2u64]); raw_attrs.push(w4[3u64])
+    }
+
+    // 6. Emit outward-oriented triangles for every sign-changing quad.
+    let raw_indices = Vec.with_capacity<u32>(quad_records.len() * 6u64)
+    for qi in 0u64..quad_records.len() {
+        let q = quad_records[qi]
+        let edge_n = edge_crossings[q.edge_id.to_u64()].normal
+        emit_quad_triangles(raw_local_pos.view_of(), q.verts, edge_n, mut raw_indices)
+    }
+    let raw_triangle_count = raw_indices.len() / 3u64
+    if raw_triangle_count == 0u64 {
+        fail terrain_err("volumetric partition emitted zero non-degenerate triangles")
+    }
+
+    let meshopt_seam = TerrainMeshopt {}
+
+    // 7. Curvature-adaptive border-locked QEM simplification + cache/fetch optimization.
+    let visual_indices = simplify_volumetric_visual(
+        meshopt_seam,
+        raw_indices.view_of(),
+        raw_pos_flat.view_of(),
+        raw_attrs.view_of(),
+        is_border.view_of(),
+        vert_count,
+        locked_border_count,
+        span_x,
+        span_z,
+        min_edge,
+        max_edge,
+        eff_voxel,
+        curvature_weight,
+    )
+    let vis_len = visual_indices.len()
+    fix_collinear_triangles_3d(raw_local_pos.view_of(), mut visual_indices.items.slice_mut(0u64, vis_len))
+    prune_degenerate_triangles(raw_local_pos.view_of(), mut visual_indices)
+    if visual_indices.is_empty() {
+        for i in 0u64..raw_indices.len() { visual_indices.push(raw_indices[i]) }
+    }
+
+    let opt_indices = meshopt_seam.optimize_vertex_cache(visual_indices.view_of(), raw_vertices.len())
+    let opt_vertices = optimize_vertex_fetch_model(mut opt_indices, raw_vertices.view_of())
+
+    let stream = TerrainStream {
+        vertices: move opt_vertices
+        indices: move opt_indices
+    }
+    stream.validate()?
+
+    let piece = TerrainPiece.measure(stream, 0u32)?
+    piece.material.color = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    piece.material.roughness = 0.85f32
+    piece.material.metallic = 0.0f32
+    piece.material.material_ref = match material_ref {
+        .Some(s) => Option<str>.Some(s.clone())
+        .None => Option<str>.None
+    }
+    piece.material_name = .Some("terrain_${spec.id}")
+
+    let min = piece.min
+    let max = piece.max
+
+    let pieces = Vec.with_capacity<TerrainPiece>(1u64)
+    pieces.push(move piece)
+    let model = TerrainModel {
+        source: "terrain:${spec.id}:${coord.x}_${coord.z}"
+        pieces: move pieces
+    }
+    model.validate(stream)?
+
+    let vertex_count = stream.vertices.len()
+    let triangle_count = stream.indices.len() / 3u64
+    let imported = TerrainImported {
+        model: move model
+        stream: move stream
+        detail: TerrainStream.empty()
+    }
+
+    // 8. Build outward-oriented static mesh collider.
+    let (col_v, col_t, col_s, col_ts) = if spec.collision {
+        build_volumetric_collision_mesh(
+            meshopt_seam,
+            spec,
+            field,
+            sampler,
+            anchor,
+            normal_eps,
+            active_margin,
+            raw_local_pos.view_of(),
+            raw_pos_flat.view_of(),
+            vertex_normals.view_of(),
+            raw_indices.view_of(),
+            visual_indices.view_of(),
+            is_border.view_of(),
+        )?
+    } else {
+        (Vec.new<[f32; 3]>(), Vec.new<[u16; 3]>(), Vec.new<str>(), Vec.new<u16>())
+    }
+
+    CookedPartition {
+        coord
+        anchor
+        min
+        max
+        slot_indices
+        imported: move imported
+        collision_vertices: move col_v
+        collision_triangles: move col_t
+        collision_surfaces: move col_s
+        collision_triangle_surfaces: move col_ts
+        vertex_count
+        triangle_count
+        raw_triangle_count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grid Sizing & Canonical Coordinates
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn sanitize_sdf(s: f32) -> f32 {
+    if !std.f32.is_finite(s) {
+        1.0f32
+    } else if std.f32.abs(s) < SDF_ZERO_EPS {
+        SDF_ZERO_EPS
+    } else {
+        s
+    }
+}
+
+@inline
+priv fn vol_axis_cells(span: f32, min_edge: f32) -> u64 {
+    pe_math.f32_clamp(
+        std.f32.round(span / pe_math.f32_max(min_edge, 0.1f32)),
+        MIN_VOL_XZ_CELLS.to_f32(),
+        MAX_VOL_XZ_CELLS.to_f32(),
+    ).to_u64()
+}
+
+priv fn build_canonical_y_axis(y_min: f32, y_max: f32, voxel_size: f32) -> (Vec<f32>, f32) {
+    let step = pe_math.f32_max(voxel_size, 0.1f32)
+    let k_lo = std.f32.floor(y_min / step).to_i64()
+    let k_hi = std.f32.ceil(y_max / step).to_i64()
+    let cells = if k_hi > k_lo { (k_hi - k_lo).to_u64() } else { 1u64 }
+
+    while cells < MIN_VOL_Y_CELLS && step > 0.05f32 {
+        step *= 0.5f32
+        k_lo = std.f32.floor(y_min / step).to_i64()
+        k_hi = std.f32.ceil(y_max / step).to_i64()
+        cells = if k_hi > k_lo { (k_hi - k_lo).to_u64() } else { 1u64 }
+    }
+
+    if cells > MAX_VOL_Y_CELLS {
+        let base_step = step
+        let mult = std.f32.ceil(cells.to_f32() / (MAX_VOL_Y_CELLS - 2u64).to_f32()).to_i64()
+        if mult < 2i64 { mult = 2i64 }
+        while true {
+            step = base_step * mult.to_f32()
+            k_lo = std.f32.floor(y_min / step).to_i64()
+            k_hi = std.f32.ceil(y_max / step).to_i64()
+            cells = if k_hi > k_lo { (k_hi - k_lo).to_u64() } else { 1u64 }
+            if cells <= MAX_VOL_Y_CELLS { break }
+            mult += 1i64
+        }
+    }
+
+    if cells < MIN_VOL_Y_CELLS {
+        let span = pe_math.f32_max(y_max - y_min, 1.0e-3f32)
+        let dy = span / MIN_VOL_Y_CELLS.to_f32()
+        let ys = Vec.with_capacity<f32>(MIN_VOL_Y_CELLS + 1u64)
+        for i in 0u64..(MIN_VOL_Y_CELLS + 1u64) {
+            ys.push(axis_coord(y_min, y_max, i, MIN_VOL_Y_CELLS))
+        }
+        return (move ys, dy)
+    }
+
+    let ys = Vec.with_capacity<f32>(cells + 1u64)
+    for i in 0u64..(cells + 1u64) {
+        ys.push((k_lo + i.to_i64()).to_f32() * step)
+    }
+    (move ys, step)
+}
+
+@inline
+priv fn inset_axis_bounds(lo: f32, hi: f32, touch_min: bool, touch_max: bool) -> (f32, f32) {
+    let inset = (hi - lo) * INTERIOR_BORDER_INSET_FRAC
+    let c_lo = if touch_min { lo + inset } else { lo }
+    let c_hi = if touch_max { hi - inset } else { hi }
+    if c_lo < c_hi {
+        (c_lo, c_hi)
+    } else {
+        let mid = 0.5f32 * (lo + hi)
+        (mid, mid)
+    }
+}
+
+priv fn resolve_volumetric_edges(
+    spec: TerrainSpec,
+    lo: [f32; 2],
+    hi: [f32; 2],
+) -> (f32, f32, f32, f32) {
+    let res = spec.resolution.resolve()
+    let min_edge = res.min_edge
+    let max_edge = res.max_edge
+    let curvature_weight: f32 = 0.5f32
+    let voxel_size = res.voxel_size
+
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Remesh { m } {
+            match m.region_id {
+                .None => {
+                    min_edge = m.min_edge
+                    max_edge = m.max_edge
+                    curvature_weight = m.curvature_weight
+                }
+                .Some(reg_id) => {
+                    if spec.region_view(reg_id) is .Some(r) {
+                        let (r_lo, r_hi) = r.shape.aabb_xz()
+                        let overlaps = r_hi[0u64] + r.falloff >= lo[0u64]
+                            && r_lo[0u64] - r.falloff <= hi[0u64]
+                            && r_hi[1u64] + r.falloff >= lo[1u64]
+                            && r_lo[1u64] - r.falloff <= hi[1u64]
+                        if overlaps {
+                            max_edge = pe_math.f32_min(max_edge, m.max_edge)
+                            curvature_weight = pe_math.f32_max(curvature_weight, m.curvature_weight)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (min_edge, pe_math.f32_max(max_edge, min_edge), curvature_weight, voxel_size)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Crossing Refinement & Regularized Sharp-Feature QEF Solvers
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn refine_crossing<S: VolumeSampler>(
+    sampler: S,
+    p0: pe_math.Vec3,
+    s0: f32,
+    p1: pe_math.Vec3,
+    s1: f32,
+) -> pe_math.Vec3 {
+    let a = p0
+    let sa = s0
+    let b = p1
+    let sb = s1
+
+    for _ in 0u32..3u32 {
+        let mid = a.add(b).scale(0.5f32)
+        let sm = sampler.sample(mid).sdf
+        if !std.f32.is_finite(sm) { break }
+        if (sa < 0.0f32) == (sm < 0.0f32) {
+            a = mid
+            sa = sm
+        } else {
+            b = mid
+            sb = sm
+        }
+    }
+
+    let denom = sb - sa
+    let t = if std.f32.abs(denom) > 1.0e-8f32 {
+        pe_math.f32_clamp(-sa / denom, 0.0f32, 1.0f32)
+    } else {
+        0.5f32
+    }
+    a.add(b.sub(a).scale(t))
+}
+
+@deterministic
+@inline
+priv fn ray_clamp_3d(
+    mass: pe_math.Vec3,
+    delta: pe_math.Vec3,
+    box_min: pe_math.Vec3,
+    box_max: pe_math.Vec3,
+) -> pe_math.Vec3 {
+    let span = box_max.sub(box_min)
+    let pad = span.scale(QEF_CELL_PADDING_FRAC)
+    let safe_lo = box_min.add(pad).min(mass).max(box_min)
+    let safe_hi = box_max.sub(pad).max(mass).min(box_max)
+
+    let t: f32 = 1.0f32
+    let m: [f32; 3] = [mass.x, mass.y, mass.z]
+    let d: [f32; 3] = [delta.x, delta.y, delta.z]
+    let lo: [f32; 3] = [safe_lo.x, safe_lo.y, safe_lo.z]
+    let hi: [f32; 3] = [safe_hi.x, safe_hi.y, safe_hi.z]
+    for axis in 0u64..3u64 {
+        if d[axis] > 1.0e-7f32 {
+            let max_t = pe_math.f32_clamp((hi[axis] - m[axis]) / d[axis], 0.0f32, 1.0f32)
+            t = pe_math.f32_min(t, max_t)
+        } else if d[axis] < -1.0e-7f32 {
+            let max_t = pe_math.f32_clamp((lo[axis] - m[axis]) / d[axis], 0.0f32, 1.0f32)
+            t = pe_math.f32_min(t, max_t)
+        }
+    }
+    let res = mass.add(delta.scale(t))
+    pe_math.Vec3.new(
+        pe_math.f32_clamp(res.x, box_min.x, box_max.x),
+        pe_math.f32_clamp(res.y, box_min.y, box_max.y),
+        pe_math.f32_clamp(res.z, box_min.z, box_max.z),
+    )
+}
+
+@deterministic
+@inline
+priv fn ray_clamp_2d(mass: [f32; 2], delta: [f32; 2], box_min: [f32; 2], box_max: [f32; 2]) -> (f32, f32) {
+    let t: f32 = 1.0f32
+    for axis in 0u64..2u64 {
+        let pad = (box_max[axis] - box_min[axis]) * QEF_CELL_PADDING_FRAC
+        let lo = pe_math.f32_max(pe_math.f32_min(box_min[axis] + pad, mass[axis]), box_min[axis])
+        let hi = pe_math.f32_min(pe_math.f32_max(box_max[axis] - pad, mass[axis]), box_max[axis])
+        if delta[axis] > 1.0e-7f32 {
+            let max_t = pe_math.f32_clamp((hi - mass[axis]) / delta[axis], 0.0f32, 1.0f32)
+            t = pe_math.f32_min(t, max_t)
+        } else if delta[axis] < -1.0e-7f32 {
+            let max_t = pe_math.f32_clamp((lo - mass[axis]) / delta[axis], 0.0f32, 1.0f32)
+            t = pe_math.f32_min(t, max_t)
+        }
+    }
+    (
+        pe_math.f32_clamp(mass[0u64] + delta[0u64] * t, box_min[0u64], box_max[0u64]),
+        pe_math.f32_clamp(mass[1u64] + delta[1u64] * t, box_min[1u64], box_max[1u64]),
+    )
+}
+
+@deterministic
+priv fn solve_qef_3d(
+    edge_ids: [u32; 12],
+    count: u64,
+    edge_crossings: [EdgeCrossing],
+    clamp_min: pe_math.Vec3,
+    clamp_max: pe_math.Vec3,
+) -> pe_math.Vec3 {
+    if count == 0u64 {
+        return clamp_min.add(clamp_max).scale(0.5f32)
+    }
+
+    let inv_k = 1.0f64 / count.to_f64()
+    let mass = pe_math.Vec3.zero()
+    for i in 0u64..count {
+        mass = mass.add(edge_crossings[edge_ids[i].to_u64()].pos)
+    }
+    mass = mass.scale(1.0f32 / count.to_f32())
+    mass = pe_math.Vec3.new(
+        pe_math.f32_clamp(mass.x, clamp_min.x, clamp_max.x),
+        pe_math.f32_clamp(mass.y, clamp_min.y, clamp_max.y),
+        pe_math.f32_clamp(mass.z, clamp_min.z, clamp_max.z),
+    )
+
+    let ata: [f64; 9] = [
+        QEF_LAMBDA, 0.0f64, 0.0f64,
+        0.0f64, QEF_LAMBDA, 0.0f64,
+        0.0f64, 0.0f64, QEF_LAMBDA,
+    ]
+    let atb: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+
+    for i in 0u64..count {
+        let c = edge_crossings[edge_ids[i].to_u64()]
+        let nx = c.normal.x.to_f64()
+        let ny = c.normal.y.to_f64()
+        let nz = c.normal.z.to_f64()
+        let rx = (c.pos.x - mass.x).to_f64()
+        let ry = (c.pos.y - mass.y).to_f64()
+        let rz = (c.pos.z - mass.z).to_f64()
+        let rhs = nx * rx + ny * ry + nz * rz
+        let nv: [f64; 3] = [nx, ny, nz]
+        for r in 0u64..3u64 {
+            atb[r] += nv[r] * rhs * inv_k
+            for col in 0u64..3u64 {
+                ata[r * 3u64 + col] += nv[r] * nv[col] * inv_k
+            }
+        }
+    }
+
+    if solve_spd_3x3(ata, atb) is .Some(sol) {
+        ray_clamp_3d(
+            mass,
+            pe_math.Vec3.new(sol[0u64].to_f32(), sol[1u64].to_f32(), sol[2u64].to_f32()),
+            clamp_min,
+            clamp_max,
+        )
+    } else {
+        mass
+    }
+}
+
+@deterministic
+priv fn solve_qef_2d(
+    edge_ids: [u32; 12],
+    count: u64,
+    edge_crossings: [EdgeCrossing],
+    axis_u: u64,
+    axis_v: u64,
+    clamp_min: [f32; 2],
+    clamp_max: [f32; 2],
+) -> (f32, f32) {
+    if count == 0u64 {
+        return (
+            0.5f32 * (clamp_min[0u64] + clamp_max[0u64]),
+            0.5f32 * (clamp_min[1u64] + clamp_max[1u64]),
+        )
+    }
+
+    let mu: f64 = 0.0f64
+    let mv: f64 = 0.0f64
+    for i in 0u64..count {
+        let p = edge_crossings[edge_ids[i].to_u64()].pos
+        let pa: [f32; 3] = [p.x, p.y, p.z]
+        mu += pa[axis_u].to_f64()
+        mv += pa[axis_v].to_f64()
+    }
+    let inv_k = 1.0f64 / count.to_f64()
+    mu *= inv_k
+    mv *= inv_k
+    let mu_f = pe_math.f32_clamp(mu.to_f32(), clamp_min[0u64], clamp_max[0u64])
+    let mv_f = pe_math.f32_clamp(mv.to_f32(), clamp_min[1u64], clamp_max[1u64])
+    mu = mu_f.to_f64()
+    mv = mv_f.to_f64()
+
+    let a00 = QEF_LAMBDA
+    let a01: f64 = 0.0f64
+    let a11 = QEF_LAMBDA
+    let b0: f64 = 0.0f64
+    let b1: f64 = 0.0f64
+
+    for i in 0u64..count {
+        let c = edge_crossings[edge_ids[i].to_u64()]
+        let pa: [f32; 3] = [c.pos.x, c.pos.y, c.pos.z]
+        let na: [f32; 3] = [c.normal.x, c.normal.y, c.normal.z]
+        let nu = na[axis_u].to_f64()
+        let nv = na[axis_v].to_f64()
+        let du = pa[axis_u].to_f64() - mu
+        let dv = pa[axis_v].to_f64() - mv
+        let rhs = nu * du + nv * dv
+
+        a00 += nu * nu * inv_k
+        a01 += nu * nv * inv_k
+        a11 += nv * nv * inv_k
+        b0 += nu * rhs * inv_k
+        b1 += nv * rhs * inv_k
+    }
+
+    let det = a00 * a11 - a01 * a01
+    if std.f64.is_finite(det) && det > 1.0e-12f64 {
+        let inv_det = 1.0f64 / det
+        let du = (a11 * b0 - a01 * b1) * inv_det
+        let dv = (a00 * b1 - a01 * b0) * inv_det
+        if std.f64.is_finite(du) && std.f64.is_finite(dv) {
+            return ray_clamp_2d([mu_f, mv_f], [du.to_f32(), dv.to_f32()], clamp_min, clamp_max)
+        }
+    }
+    (mu_f, mv_f)
+}
+
+@deterministic
+priv fn solve_spd_3x3(a: [f64; 9], b: [f64; 3]) -> Option<[f64; 3]> {
+    let l00 = std.f64.sqrt(a[0u64])
+    if !std.f64.is_finite(l00) || l00 < 1.0e-12f64 { return .None }
+    let l10 = a[3u64] / l00
+    let l20 = a[6u64] / l00
+
+    let d1 = a[4u64] - l10 * l10
+    if !std.f64.is_finite(d1) || d1 < 1.0e-12f64 { return .None }
+    let l11 = std.f64.sqrt(d1)
+    let l21 = (a[7u64] - l20 * l10) / l11
+
+    let d2 = a[8u64] - l20 * l20 - l21 * l21
+    if !std.f64.is_finite(d2) || d2 < 1.0e-12f64 { return .None }
+    let l22 = std.f64.sqrt(d2)
+
+    let y0 = b[0u64] / l00
+    let y1 = (b[1u64] - l10 * y0) / l11
+    let y2 = (b[2u64] - l20 * y0 - l21 * y1) / l22
+
+    let x2 = y2 / l22
+    let x1 = (y1 - l21 * x2) / l11
+    let x0 = (y0 - l10 * x1 - l20 * x2) / l00
+    if std.f64.is_finite(x0) && std.f64.is_finite(x1) && std.f64.is_finite(x2) {
+        .Some([x0, x1, x2])
+    } else {
+        .None
+    }
+}
+
+@deterministic
+priv fn average_crossing_normal(edge_ids: [u32; 12], count: u64, edge_crossings: [EdgeCrossing]) -> pe_math.Vec3 {
+    let sum = pe_math.Vec3.zero()
+    for i in 0u64..count {
+        sum = sum.add(edge_crossings[edge_ids[i].to_u64()].normal)
+    }
+    vec3_normalize_or(sum, pe_math.Vec3.unit_y())
+}
+
+// ---------------------------------------------------------------------------
+// Outward Quad Emission & 3D Degenerate / Sliver Cleanup
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn score_tri_pair(c1: pe_math.Vec3, c2: pe_math.Vec3, expected_normal: pe_math.Vec3) -> (bool, f32) {
+    let min_dot: f32 = 1.0f32
+    let any_valid: bool = false
+    let cs: [pe_math.Vec3; 2] = [c1, c2]
+    for i in 0u64..2u64 {
+        let len_sq = cs[i].length_squared()
+        if len_sq >= 1.0e-12f32 {
+            any_valid = true
+            let d = cs[i].scale(1.0f32 / std.f32.sqrt(len_sq)).dot(expected_normal)
+            min_dot = pe_math.f32_min(min_dot, d)
+        }
+    }
+    (any_valid && min_dot > 0.0f32, min_dot)
+}
+
+@deterministic
+priv fn emit_quad_triangles(
+    positions: [[f32; 3]],
+    quad: [u32; 4],
+    expected_normal: pe_math.Vec3,
+    mut out_indices: Vec<u32>,
+) {
+    let q0 = quad[0u64]; let q1 = quad[1u64]; let q2 = quad[2u64]; let q3 = quad[3u64]
+    let p0 = pe_math.Vec3.from_array(positions[q0.to_u64()])
+    let p1 = pe_math.Vec3.from_array(positions[q1.to_u64()])
+    let p2 = pe_math.Vec3.from_array(positions[q2.to_u64()])
+    let p3 = pe_math.Vec3.from_array(positions[q3.to_u64()])
+
+    let a1 = p1.sub(p0).cross(p2.sub(p0))
+    let a2 = p2.sub(p0).cross(p3.sub(p0))
+    let b1 = p1.sub(p0).cross(p3.sub(p0))
+    let b2 = p2.sub(p1).cross(p3.sub(p1))
+
+    let (ok_a, dot_a) = score_tri_pair(a1, a2, expected_normal)
+    let (ok_b, dot_b) = score_tri_pair(b1, b2, expected_normal)
+
+    let use_diag_a = if ok_a && !ok_b {
+        true
+    } else if !ok_a && ok_b {
+        false
+    } else if std.f32.abs(dot_a - dot_b) > 0.15f32 && pe_math.f32_min(dot_a, dot_b) < 0.7f32 {
+        dot_a >= dot_b
+    } else {
+        p0.sub(p2).length_squared() <= p1.sub(p3).length_squared()
+    }
+
+    if use_diag_a {
+        if q0 != q1 && q1 != q2 && q0 != q2 && a1.length_squared() >= 1.0e-12f32 {
+            out_indices.push(q0); out_indices.push(q1); out_indices.push(q2)
+        }
+        if q0 != q2 && q2 != q3 && q0 != q3 && a2.length_squared() >= 1.0e-12f32 {
+            out_indices.push(q0); out_indices.push(q2); out_indices.push(q3)
+        }
+    } else {
+        if q0 != q1 && q1 != q3 && q0 != q3 && b1.length_squared() >= 1.0e-12f32 {
+            out_indices.push(q0); out_indices.push(q1); out_indices.push(q3)
+        }
+        if q1 != q2 && q2 != q3 && q1 != q3 && b2.length_squared() >= 1.0e-12f32 {
+            out_indices.push(q1); out_indices.push(q2); out_indices.push(q3)
+        }
+    }
+}
+
+@deterministic
+priv fn fix_collinear_triangles_3d(positions: [[f32; 3]], mut indices: [u32]) {
+    let tri_count = indices.len() / 3u64
+    if tri_count < 2u64 { return }
+
+    for _pass in 0u32..16u32 {
+        let edge_table = build_edge_tri_table(indices, tri_count)
+
+        let changed: bool = false
+        let used = Vec.filled<bool>(tri_count, false)
+
+        for t in 0u64..tri_count {
+            if used[t] { continue }
+            let tri: [u32; 3] = [indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64]]
+            let p0 = pe_math.Vec3.from_array(positions[tri[0u64].to_u64()])
+            let p1 = pe_math.Vec3.from_array(positions[tri[1u64].to_u64()])
+            let p2 = pe_math.Vec3.from_array(positions[tri[2u64].to_u64()])
+            let l01 = p1.sub(p0).length()
+            let l12 = p2.sub(p1).length()
+            let l20 = p0.sub(p2).length()
+
+            let (ea, eb, mid_k, max_len) = if l01 >= l12 && l01 >= l20 {
+                (0u64, 1u64, 2u64, l01)
+            } else if l12 >= l20 {
+                (1u64, 2u64, 0u64, l12)
+            } else {
+                (2u64, 0u64, 1u64, l20)
+            }
+            if max_len < 1.0e-6f32 { continue }
+            let area2 = p1.sub(p0).cross(p2.sub(p0)).length()
+            let altitude = area2 / max_len
+            if altitude >= 1.0e-4f32 * max_len { continue }
+
+            let ps: [pe_math.Vec3; 3] = [p0, p1, p2]
+            let u = tri[ea]; let v = tri[eb]; let mid = tri[mid_k]
+            let pu = ps[ea]; let pv = ps[eb]; let pm = ps[mid_k]
+
+            let seg = pv.sub(pu)
+            let seg_len_sq = seg.length_squared()
+            if seg_len_sq < 1.0e-12f32 { continue }
+            let proj = pm.sub(pu).dot(seg) / seg_len_sq
+            if proj < 0.001f32 || proj > 0.999f32 { continue }
+
+            let key = edge_key_u64(u, v)
+            let (r0, r1) = find_edge_tri_range(edge_table.view_of(), key)
+            let other_t_opt: Option<u64> = .None
+            if r1 - r0 == 2u64 {
+                for ai in r0..r1 {
+                    let ot = edge_table[ai].tri
+                    if ot != t && !used[ot] {
+                        other_t_opt = .Some(ot)
+                        break
+                    }
+                }
+            }
+            let .Some(other_t) = other_t_opt else { continue }
+            let otri: [u32; 3] = [
+                indices[other_t * 3u64],
+                indices[other_t * 3u64 + 1u64],
+                indices[other_t * 3u64 + 2u64],
+            ]
+            let opp_opt: Option<u32> = .None
+            for k in 0u64..3u64 {
+                if otri[k] != u && otri[k] != v {
+                    opp_opt = .Some(otri[k])
+                    break
+                }
+            }
+            let .Some(opp) = opp_opt else { continue }
+
+            let po = pe_math.Vec3.from_array(positions[opp.to_u64()])
+            let oa = pe_math.Vec3.from_array(positions[otri[0u64].to_u64()])
+            let ob = pe_math.Vec3.from_array(positions[otri[1u64].to_u64()])
+            let oc = pe_math.Vec3.from_array(positions[otri[2u64].to_u64()])
+            let other_cross = ob.sub(oa).cross(oc.sub(oa))
+            let other_len = other_cross.length()
+            if other_len < 1.0e-8f32 { continue }
+            let ref_n = other_cross.scale(1.0f32 / other_len)
+
+            let d1 = pm.sub(pu).cross(po.sub(pu)).dot(ref_n)
+            let d2 = pv.sub(pm).cross(po.sub(pm)).dot(ref_n)
+            if std.f32.abs(d1) < 1.0e-8f32 || std.f32.abs(d2) < 1.0e-8f32 { continue }
+
+            if d1 > 0.0f32 {
+                indices[t * 3u64] = u; indices[t * 3u64 + 1u64] = mid; indices[t * 3u64 + 2u64] = opp
+            } else {
+                indices[t * 3u64] = u; indices[t * 3u64 + 1u64] = opp; indices[t * 3u64 + 2u64] = mid
+            }
+            if d2 > 0.0f32 {
+                indices[other_t * 3u64] = mid; indices[other_t * 3u64 + 1u64] = v; indices[other_t * 3u64 + 2u64] = opp
+            } else {
+                indices[other_t * 3u64] = mid; indices[other_t * 3u64 + 1u64] = opp; indices[other_t * 3u64 + 2u64] = v
+            }
+            used[t] = true
+            used[other_t] = true
+            changed = true
+        }
+        if !changed { break }
+    }
+}
+
+@deterministic
+priv fn prune_degenerate_triangles(positions: [[f32; 3]], mut indices: Vec<u32>) {
+    let tri_count = indices.len() / 3u64
+    let write: u64 = 0u64
+    for t in 0u64..tri_count {
+        let i0 = indices[t * 3u64]
+        let i1 = indices[t * 3u64 + 1u64]
+        let i2 = indices[t * 3u64 + 2u64]
+        if i0 == i1 || i1 == i2 || i0 == i2 { continue }
+        let a = pe_math.Vec3.from_array(positions[i0.to_u64()])
+        let b = pe_math.Vec3.from_array(positions[i1.to_u64()])
+        let c = pe_math.Vec3.from_array(positions[i2.to_u64()])
+        if b.sub(a).cross(c.sub(a)).length_squared() < 1.0e-12f32 { continue }
+        indices[write] = i0
+        indices[write + 1u64] = i1
+        indices[write + 2u64] = i2
+        write += 3u64
+    }
+    indices.truncate(write)
+}
+
+// ---------------------------------------------------------------------------
+// 3D Material Weight Evaluation (Caves, Ceilings, Overhangs, Elevation, Slope)
+// ---------------------------------------------------------------------------
+
+priv fn spec_has_ceiling_weight_rule(spec: TerrainSpec) -> bool {
+    for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Weights { m } {
+            for ri in 0u64..m.rules.len() {
+                if m.rules[ri].ceiling { return true }
+            }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn evaluate_vertex_weights_3d(
+    spec: TerrainSpec,
+    field: TerrainField,
+    p: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    iso: IsoSample,
+    is_3d_vertex: bool,
+    mut out: [f32],
+) {
+    let mat_count = art.min_u64(spec.materials.len(), out.len())
+    if mat_count == 0u64 { return }
+
+    let has_volumetric_signal = is_3d_vertex
+        || iso.cave_interior > 1.0e-4f32
+        || iso.overhang_mask > 1.0e-4f32
+        || normal.y < -0.1f32
+        || (iso.material_override is .Some(_))
+
+    if !has_volumetric_signal && !spec_has_ceiling_weight_rule(spec) {
+        field.sample_weights(p.x, p.z, mut out)
+        return
+    }
+
+    let slope_deg = std.f32.acos(pe_math.f32_clamp(normal.y, -1.0f32, 1.0f32)) * (180.0f32 / pe_math.PI_F32)
+    let has_weights_modifier = for i in 0u64..spec.modifiers.len() {
+        if spec.modifiers[i] is .Weights { .. } { break true }
+    } else { false }
+
+    for m in 0u64..mat_count { out[m] = 0.0f32 }
+    if !has_weights_modifier {
+        let applied_rock: bool = false
+        if spec.material_index("rock") is .Some(rock_idx) {
+            if rock_idx != 0u64 && rock_idx < mat_count {
+                let rock_w = smoothstep_signed_f32(34.0f32, 42.0f32, slope_deg)
+                out[0u64] = 1.0f32 - rock_w
+                out[rock_idx] = rock_w
+                applied_rock = true
+            }
+        }
+        if !applied_rock { out[0u64] = 1.0f32 }
+    } else {
+        out[0u64] = 1.0f32
+    }
+
+    let masks = field.sample_masks(p.x, p.z)
+    let curv = field.sample_curvature(p.x, p.z)
+    let elev_span = pe_math.f32_clamp(field.bounds.height() * 0.06f32, 1.0f32, 12.0f32)
+
+    for mi in 0u64..spec.modifiers.len() {
+        match spec.modifiers[mi] {
+            .Weights { m } => {
+                for ri in 0u64..m.rules.len() {
+                    let rule = m.rules[ri]
+                    let .Some(mat_idx) = spec.material_index(rule.material) else { continue }
+                    if mat_idx >= mat_count { continue }
+                    let region_idx: Option<u64> = match rule.region_id {
+                        .Some(rid) => spec.region_index(rid)
+                        .None => .None
+                    }
+                    let soft = pe_math.f32_max(1.0f32 - pe_math.f32_clamp(rule.sharpness, 0.0f32, 1.0f32), 0.02f32)
+                    let factor = eval_weight_rule_3d(
+                        spec,
+                        rule,
+                        region_idx,
+                        p,
+                        normal,
+                        slope_deg,
+                        iso,
+                        masks,
+                        curv,
+                        soft,
+                        elev_span,
+                    )
+                    let alpha = pe_math.f32_clamp(factor * rule.strength, 0.0f32, 1.0f32)
+                    if alpha <= 0.0f32 { continue }
+                    let keep = 1.0f32 - alpha
+                    for k in 0u64..mat_count { out[k] *= keep }
+                    out[mat_idx] += alpha
+                }
+            }
+            .Paint { m } => {
+                apply_paint_3d(spec, m, p.x, p.z, mat_count, mut out)
+            }
+            _ => {}
+        }
+    }
+
+    if iso.material_override is .Some((mat_idx, strength)) {
+        let alpha = pe_math.f32_clamp(strength, 0.0f32, 1.0f32)
+        if mat_idx < mat_count && alpha > 0.0f32 {
+            let keep = 1.0f32 - alpha
+            for k in 0u64..mat_count { out[k] *= keep }
+            out[mat_idx] += alpha
+        }
+    }
+
+    let sum: f32 = 0.0f32
+    for k in 0u64..mat_count {
+        if !std.f32.is_finite(out[k]) || out[k] < 0.0f32 { out[k] = 0.0f32 }
+        sum += out[k]
+    }
+    if sum > 1.0e-6f32 {
+        let inv = 1.0f32 / sum
+        for k in 0u64..mat_count { out[k] *= inv }
+    } else {
+        for k in 0u64..mat_count { out[k] = 0.0f32 }
+        out[0u64] = 1.0f32
+    }
+}
+
+@deterministic
+priv fn apply_paint_3d(spec: TerrainSpec, pt: PaintModifier, wx: f32, wz: f32, mat_count: u64, mut out: [f32]) {
+    let .Some(mat_idx) = spec.material_index(pt.material) else { return }
+    if mat_idx >= mat_count || pt.points.is_empty() || pt.radius <= 0.0f32 || pt.weight <= 0.0f32 {
+        return
+    }
+    let dist = distance_to_polyline_xz([wx, wz], pt.points.view_of())
+    if dist >= pt.radius { return }
+    let inner = pt.radius * pe_math.f32_clamp(pt.core, 0.0f32, 1.0f32)
+    let brush = if dist <= inner {
+        1.0f32
+    } else {
+        1.0f32 - smoothstep_signed_f32(inner, pt.radius, dist)
+    }
+    let alpha = pe_math.f32_clamp(brush * pt.weight, 0.0f32, 1.0f32)
+    if alpha <= 0.0f32 { return }
+    match pt.mode {
+        .Set => {
+            let keep = 1.0f32 - alpha
+            for k in 0u64..mat_count { out[k] *= keep }
+            out[mat_idx] += alpha
+        }
+        .Add => {
+            out[mat_idx] += alpha
+        }
+        .Erase => {
+            out[mat_idx] *= 1.0f32 - alpha
+        }
+    }
+}
+
+@deterministic
+priv fn distance_to_polyline_xz(p: [f32; 2], points: [[f32; 2]]) -> f32 {
+    if points.is_empty() { return std.f32.INFINITY }
+    if points.len() == 1u64 {
+        return std.f32.hypot(p[0u64] - points[0u64][0u64], p[1u64] - points[0u64][1u64])
+    }
+    let min_sq: f32 = std.f32.INFINITY
+    for i in 0u64..(points.len() - 1u64) {
+        let a = points[i]
+        let b = points[i + 1u64]
+        let ex = b[0u64] - a[0u64]
+        let ez = b[1u64] - a[1u64]
+        let wx = p[0u64] - a[0u64]
+        let wz = p[1u64] - a[1u64]
+        let len_sq = ex * ex + ez * ez
+        let t = if len_sq > 1.0e-12f32 {
+            pe_math.f32_clamp((wx * ex + wz * ez) / len_sq, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let dx = wx - ex * t
+        let dz = wz - ez * t
+        min_sq = pe_math.f32_min(min_sq, dx * dx + dz * dz)
+    }
+    std.f32.sqrt(min_sq)
+}
+
+@deterministic
+@inline
+priv fn mask_gate_3d(val: f32, thresh: f32, soft: f32) -> f32 {
+    if thresh <= 0.0f32 { return 1.0f32 }
+    let w = pe_math.f32_max(pe_math.f32_min(0.2f32 * soft, thresh), 1.0e-4f32)
+    smoothstep_signed_f32(thresh - w, thresh + w, val)
+}
+
+@deterministic
+priv fn eval_weight_rule_3d(
+    spec: TerrainSpec,
+    rule: WeightRule,
+    region_idx: Option<u64>,
+    p: pe_math.Vec3,
+    normal: pe_math.Vec3,
+    slope_deg: f32,
+    iso: IsoSample,
+    masks: SurfaceMasks,
+    curv: f32,
+    soft: f32,
+    elev_span: f32,
+) -> f32 {
+    let factor: f32 = 1.0f32
+
+    if region_idx is .Some(r_i) {
+        factor *= region_mask(spec.regions[r_i], p.x, p.z)
+        if factor <= 0.0f32 { return 0.0f32 }
+    }
+
+    if rule.min_elevation is .Some(min_e) {
+        let w = pe_math.f32_max(elev_span * soft, 1.0e-4f32)
+        factor *= smoothstep_signed_f32(min_e - w, min_e + w, p.y)
+    }
+    if rule.max_elevation is .Some(max_e) {
+        let w = pe_math.f32_max(elev_span * soft, 1.0e-4f32)
+        factor *= 1.0f32 - smoothstep_signed_f32(max_e - w, max_e + w, p.y)
+    }
+
+    if rule.min_slope_deg is .Some(min_s) {
+        let w = pe_math.f32_max(12.0f32 * soft, 1.0e-3f32)
+        factor *= smoothstep_signed_f32(pe_math.f32_max(min_s - w, 0.0f32), pe_math.f32_min(min_s + w, 180.0f32), slope_deg)
+    }
+    if rule.max_slope_deg is .Some(max_s) {
+        let w = pe_math.f32_max(12.0f32 * soft, 1.0e-3f32)
+        factor *= 1.0f32 - smoothstep_signed_f32(pe_math.f32_max(max_s - w, 0.0f32), pe_math.f32_min(max_s + w, 180.0f32), slope_deg)
+    }
+
+    if rule.min_curvature is .Some(min_c) {
+        let w = pe_math.f32_max(0.25f32 * soft, 1.0e-4f32)
+        factor *= smoothstep_signed_f32(min_c - w, min_c + w, curv)
+    }
+    if rule.max_curvature is .Some(max_c) {
+        let w = pe_math.f32_max(0.25f32 * soft, 1.0e-4f32)
+        factor *= 1.0f32 - smoothstep_signed_f32(max_c - w, max_c + w, curv)
+    }
+
+    if rule.min_flow is .Some(min_flow) { factor *= mask_gate_3d(masks.flow, min_flow, soft) }
+    if rule.min_wear is .Some(min_wear) { factor *= mask_gate_3d(masks.wear, min_wear, soft) }
+    if rule.min_sediment is .Some(min_sed) { factor *= mask_gate_3d(masks.sediment, min_sed, soft) }
+    if rule.min_talus is .Some(min_talus) { factor *= mask_gate_3d(masks.talus, min_talus, soft) }
+    if rule.min_wetness is .Some(min_wet) { factor *= mask_gate_3d(masks.wetness, min_wet, soft) }
+
+    if rule.cave_interior {
+        let cave_val = pe_math.f32_clamp(iso.cave_interior, 0.0f32, 1.0f32)
+        let occ_val = smoothstep_signed_f32(0.5f32, 0.85f32, 1.0f32 - masks.sky_occlusion)
+        let combined = pe_math.f32_max(smoothstep_signed_f32(0.15f32, 0.65f32, cave_val), occ_val)
+        factor *= combined
+    }
+
+    if rule.ceiling {
+        let ceiling_w = pe_math.f32_max(
+            smoothstep_signed_f32(-0.1f32, -0.35f32, normal.y),
+            pe_math.f32_clamp(iso.overhang_mask, 0.0f32, 1.0f32) * smoothstep_signed_f32(0.0f32, -0.25f32, normal.y),
+        )
+        factor *= ceiling_w
+    }
+
+    pe_math.f32_clamp(factor, 0.0f32, 1.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Visual Simplification & 3D Collision Mesh Construction
+// ---------------------------------------------------------------------------
+
+priv fn simplify_volumetric_visual<M: art.MeshoptSeam>(
+    meshopt_seam: M,
+    raw_indices: [u32],
+    raw_pos_flat: [f32],
+    attrs: [f32],
+    locks: [u8],
+    vert_count: u64,
+    locked_border_count: u64,
+    span_x: f32,
+    span_z: f32,
+    min_edge: f32,
+    max_edge: f32,
+    eff_voxel: f32,
+    curvature_weight: f32,
+) -> Vec<u32> {
+    if max_edge <= min_edge * 1.05f32 {
+        let out = Vec.with_capacity<u32>(raw_indices.len())
+        for i in 0u64..raw_indices.len() { out.push(raw_indices[i]) }
+        return out
+    }
+
+    let cw = pe_math.f32_clamp(curvature_weight, 0.0f32, 1.0f32)
+    let ratio = pe_math.f32_clamp(max_edge / min_edge, 1.0f32, 64.0f32)
+    let error_scale = 1.25f32 - 0.65f32 * cw
+    let target_error = pe_math.f32_clamp(0.04f32 * eff_voxel * std.f32.sqrt(ratio) * error_scale, 0.015f32, 0.45f32)
+
+    let coarse_x = pe_math.f32_max(std.f32.ceil(span_x / max_edge), 1.0f32).to_u64()
+    let coarse_z = pe_math.f32_max(std.f32.ceil(span_z / max_edge), 1.0f32).to_u64()
+    let min_tris = art.max_u64(art.max_u64(locked_border_count, coarse_x * coarse_z * 2u64), 16u64)
+    let target_indices = art.min_u64(min_tris * 3u64, raw_indices.len())
+
+    let normal_w = 0.25f32 + 0.40f32 * cw
+    let attr_weights: [f32; 7] = [normal_w, normal_w, normal_w, 0.25f32, 0.25f32, 0.25f32, 0.25f32]
+
+    let (simplified, _) = meshopt_seam.simplify_with_attributes(
+        raw_indices,
+        raw_pos_flat,
+        attrs,
+        attr_weights,
+        locks,
+        art.MeshoptSimplifySpec {
+            target_index_count: target_indices.to_u32()
+            target_error
+            options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+            vertex_stride: 12u32
+            vertex_count: vert_count.to_u32()
+            attribute_count: 7u32
+        },
+    )
+
+    if simplified.is_empty() || (simplified.len() % 3u64) != 0u64 {
+        let out = Vec.with_capacity<u32>(raw_indices.len())
+        for i in 0u64..raw_indices.len() { out.push(raw_indices[i]) }
+        out
+    } else {
+        simplified
+    }
+}
+
+priv fn build_volumetric_collision_mesh<M: art.MeshoptSeam, S: VolumeSampler>(
+    meshopt_seam: M,
+    spec: TerrainSpec,
+    field: TerrainField,
+    sampler: S,
+    anchor: [f32; 3],
+    normal_eps: f32,
+    active_margin: f32,
+    raw_local_pos: [[f32; 3]],
+    raw_pos_flat: [f32],
+    vertex_normals: [pe_math.Vec3],
+    raw_indices: [u32],
+    visual_indices: [u32],
+    locks: [u8],
+) -> (Vec<[f32; 3]>, Vec<[u16; 3]>, Vec<str>, Vec<u16>) fails { TerrainError } {
+    let target_indices = art.min_u64(MAX_COLLISION_TRIANGLES_PER_PARTITION * 3u64, raw_indices.len())
+    let empty_f: [f32; 0] = []
+    let vcount = raw_local_pos.len().to_u32()
+
+    let col_indices = Vec.new<u32>()
+    if visual_indices.len() <= target_indices && !visual_indices.is_empty() {
+        for i in 0u64..visual_indices.len() { col_indices.push(visual_indices[i]) }
+    } else if raw_indices.len() <= target_indices {
+        for i in 0u64..raw_indices.len() { col_indices.push(raw_indices[i]) }
+    } else {
+        if !visual_indices.is_empty() && visual_indices.len() < raw_indices.len() {
+            for i in 0u64..visual_indices.len() { col_indices.push(visual_indices[i]) }
+        } else {
+            for i in 0u64..raw_indices.len() { col_indices.push(raw_indices[i]) }
+        }
+        let errs: [f32; 5] = [0.15f32, 0.35f32, 0.75f32, 1.5f32, 3.0f32]
+        for ei in 0u64..5u64 {
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                raw_indices,
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                locks,
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: errs[ei]
+                    options: art.MESHOPT_OPT_LOCK_BORDER | art.MESHOPT_OPT_ERROR_ABSOLUTE
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+                if col_indices.len() <= target_indices { break }
+            }
+        }
+        if col_indices.len() > target_indices {
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                raw_indices,
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                locks,
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: 1.0f32
+                    options: art.MESHOPT_OPT_LOCK_BORDER
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+            }
+        }
+        if col_indices.len() > target_indices {
+            let no_locks = Vec.filled<u8>(raw_local_pos.len(), 0u8)
+            let (cand, _) = meshopt_seam.simplify_with_attributes(
+                col_indices.view_of(),
+                raw_pos_flat,
+                empty_f,
+                empty_f,
+                no_locks.view_of(),
+                art.MeshoptSimplifySpec {
+                    target_index_count: target_indices.to_u32()
+                    target_error: 1.0f32
+                    options: 0u32
+                    vertex_stride: 12u32
+                    vertex_count: vcount
+                    attribute_count: 0u32
+                },
+            )
+            if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+                col_indices = move cand
+            }
+        }
+    }
+
+    let col_len = col_indices.len()
+    fix_collinear_triangles_3d(raw_local_pos, mut col_indices.items.slice_mut(0u64, col_len))
+    col_indices = meshopt_seam.optimize_vertex_cache(col_indices.view_of(), raw_local_pos.len())
+
+    let raw_pn = Vec.with_capacity<PosNorm>(raw_local_pos.len())
+    for i in 0u64..raw_local_pos.len() {
+        raw_pn.push(PosNorm { pos: raw_local_pos[i], normal: vertex_normals[i] })
+    }
+    let compacted_pn = optimize_vertex_fetch_pos_norm(mut col_indices, raw_pn.view_of())
+    if compacted_pn.len() > MAX_MESH_VERTICES {
+        let safe_target = art.min_u64((MAX_MESH_VERTICES / 2u64) * 3u64, col_indices.len())
+        let no_locks = Vec.filled<u8>(raw_local_pos.len(), 0u8)
+        let (cand, _) = meshopt_seam.simplify_with_attributes(
+            raw_indices,
+            raw_pos_flat,
+            empty_f,
+            empty_f,
+            no_locks.view_of(),
+            art.MeshoptSimplifySpec {
+                target_index_count: safe_target.to_u32()
+                target_error: 1.0f32
+                options: 0u32
+                vertex_stride: 12u32
+                vertex_count: vcount
+                attribute_count: 0u32
+            },
+        )
+        if !cand.is_empty() && (cand.len() % 3u64) == 0u64 {
+            col_indices = meshopt_seam.optimize_vertex_cache(cand.view_of(), raw_local_pos.len())
+            compacted_pn = optimize_vertex_fetch_pos_norm(mut col_indices, raw_pn.view_of())
+        }
+    }
+
+    let nt = col_indices.len() / 3u64
+    let valid_tris = Vec.with_capacity<[u32; 3]>(nt)
+    for t in 0u64..nt {
+        let i0 = col_indices[t * 3u64]
+        let i1 = col_indices[t * 3u64 + 1u64]
+        let i2 = col_indices[t * 3u64 + 2u64]
+        if i0 == i1 || i1 == i2 || i0 == i2 { continue }
+        let a = pe_math.Vec3.from_array(compacted_pn[i0.to_u64()].pos)
+        let b = pe_math.Vec3.from_array(compacted_pn[i1.to_u64()].pos)
+        let c = pe_math.Vec3.from_array(compacted_pn[i2.to_u64()].pos)
+        let cross = b.sub(a).cross(c.sub(a))
+        if cross.length_squared() < 1.0e-12f32 { continue }
+        let avg_n = compacted_pn[i0.to_u64()].normal
+            .add(compacted_pn[i1.to_u64()].normal)
+            .add(compacted_pn[i2.to_u64()].normal)
+        if avg_n.length_squared() > 1.0e-6f32 && cross.dot(avg_n) < 0.0f32 {
+            valid_tris.push([i0, i2, i1])
+        } else {
+            valid_tris.push([i0, i1, i2])
+        }
+    }
+
+    let remap = Vec.filled<u32>(compacted_pn.len(), std.u32.MAX)
+    let vertices = Vec.new<[f32; 3]>()
+    let triangles = Vec.with_capacity<[u16; 3]>(valid_tris.len())
+    for ti in 0u64..valid_tris.len() {
+        let tri = valid_tris[ti]
+        let out_tri: [u16; 3] = [0u16, 0u16, 0u16]
+        for k in 0u64..3u64 {
+            let old_idx = tri[k].to_u64()
+            let slot = remap[old_idx]
+            if slot == std.u32.MAX {
+                let next = vertices.len()
+                if next >= MAX_MESH_VERTICES {
+                    fail terrain_err("volumetric collision partition vertex count exceeds u16 limit")
+                }
+                remap[old_idx] = next.to_u32()
+                vertices.push(compacted_pn[old_idx].pos)
+                out_tri[k] = next.to_u16()
+            } else {
+                out_tri[k] = slot.to_u16()
+            }
+        }
+        triangles.push(out_tri)
+    }
+
+    if vertices.len() < 3u64 || triangles.is_empty() {
+        fail terrain_err("volumetric collision partition produced empty geometry")
+    }
+    if triangles.len() > MAX_COLLISION_TRIANGLES_PER_PARTITION {
+        fail terrain_err("volumetric collision partition exceeded triangle ceiling")
+    }
+
+    let surfaces = Vec.new<str>()
+    let triangle_surfaces = Vec.with_capacity<u16>(triangles.len())
+    let scratch_weights = Vec.filled<f32>(spec.materials.len(), 0.0f32)
+    let anchor_vec = pe_math.Vec3.from_array(anchor)
+
+    for ti in 0u64..triangles.len() {
+        let tri = triangles[ti]
+        let v0 = pe_math.Vec3.from_array(vertices[tri[0u64].to_u64()])
+        let v1 = pe_math.Vec3.from_array(vertices[tri[1u64].to_u64()])
+        let v2 = pe_math.Vec3.from_array(vertices[tri[2u64].to_u64()])
+        let centroid = v0.add(v1).add(v2).scale(1.0f32 / 3.0f32).add(anchor_vec)
+        let face_n = vec3_normalize_or(v1.sub(v0).cross(v2.sub(v0)), pe_math.Vec3.unit_y())
+        let sample_n = vec3_normalize_or(sampler.normal(centroid, normal_eps), face_n)
+        let iso = sampler.sample(centroid)
+        let is_3d = sampler.is_3d_active(centroid, active_margin)
+
+        let sw_len = scratch_weights.len()
+        evaluate_vertex_weights_3d(
+            spec,
+            field,
+            centroid,
+            sample_n,
+            iso,
+            is_3d,
+            mut scratch_weights.items.slice_mut(0u64, sw_len),
+        )
+
+        let dom_idx: u64 = 0u64
+        let dom_w: f32 = -1.0f32
+        for m in 0u64..scratch_weights.len() {
+            if scratch_weights[m] > dom_w {
+                dom_w = scratch_weights[m]
+                dom_idx = m
+            }
+        }
+        let surface_name = material_surface_name(spec.materials[dom_idx])
+        let found: Option<u16> = .None
+        for si in 0u64..surfaces.len() {
+            if surfaces[si] == surface_name {
+                found = .Some(si.to_u16())
+                break
+            }
+        }
+        let palette_idx = match found {
+            .Some(pos) => pos
+            .None => {
+                let pos = surfaces.len().to_u16()
+                surfaces.push(move surface_name)
+                pos
+            }
+        }
+        triangle_surfaces.push(palette_idx)
+    }
+
+    (move vertices, move triangles, move surfaces, move triangle_surfaces)
+}

@@ -349,7 +349,7 @@ def placed(game):
 def read(game):
     """A screen reader finds the menu in the window, starts the game with it, and reads on during play."""
     if not MAC:
-        return "only on a Mac. Windows has its test in crates/desktop/src/screen_reader/tests/client.rs"
+        return "only on a Mac. Windows desktop screen-reader coverage lives in targets/player-desktop/src/desktop_tests.blood"
     # The longer list comes with the frame after the first question.
     plan = [("at.json", "early.json", "-"), ("next.json", "menu.json", "begin"), ("play.json", "played.json", "-")]
     frames = {"wait": {"frames": 5}}

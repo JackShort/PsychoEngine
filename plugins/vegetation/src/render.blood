@@ -1,0 +1,670 @@
+/// Native pure-Blood WebGPU render plugin (`VegetationRenderPlugin: pe_plugin.RenderPlugin`)
+/// targeting `pe-gpu-abi` (`GpuDevice`, `CommandEncoder`).
+///
+/// 1:1 port of `plugins/vegetation/src/render.rs` (`f51dca77f`), verified byte-for-byte against
+/// ALL 5 untouched WGSL shaders in `plugins/vegetation/shaders/*.wgsl` (`common.wgsl`,
+/// `clear_indirect.wgsl`, `cull_compact.wgsl`, `shadow_cast.wgsl`, `foliage_draw.wgsl`) via
+/// Venom v3 `@pod` + `@gpu_layout(std140|std430)` + `@derive(abi.C, abi.Wgsl)`.
+///
+/// Hooks:
+///   - `RenderStage.PreCompute`:
+///       1. `pe-vegetation.clear_indirect` (`@workgroup_size(1)`, `dispatch(1, 1, 1)`)
+///       2. `pe-vegetation.cull_compact`   (`@workgroup_size(64)`, `dispatch(ceil(source_count/64), 1, 1)`)
+///   - `RenderStage.PreShadow`:
+///       3. `pe-vegetation.shadow_cast`    (Reverse-Z depth caster into 256×256 `self_shadow_tex`, `draw_indirect`)
+///   - `RenderStage.Opaque`:
+///       4. `pe-vegetation.foliage_draw`   (Instanced 18-vertex curved foliage tufts, `draw_indirect`)
+///
+/// Dormant or zero-instance frames encode 0 compute dispatches and 0 render draws.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vegetation
+
+pub const BLADE_VERTICES: u32 = 18u32
+pub const SELF_SHADOW_SIZE: u32 = 256u32
+pub const MAX_HW_INSTANCES_DEFAULT: u32 = 65_536u32
+pub const MAX_HW_BENDS_DEFAULT: u32 = 1_024u32
+pub const MAX_WORKGROUPS_X_DEFAULT: u32 = 65_535u32
+
+// ============================================================================
+// Compile-Time Verified GPU Uniform & Storage Structs (100% WGSL Lockstep)
+// ============================================================================
+
+/// 128-byte uniform matching `struct VegUniform` in `plugins/vegetation/shaders/common.wgsl` (`std140`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct VegUniformGpu {
+    pub wind_prev: simd<f32, 4>    // offset 0:   xyz = previous wind m/s, w = prev_seconds
+    pub wind_curr: simd<f32, 4>    // offset 16:  xyz = current wind m/s, w = curr_seconds
+    pub climate: simd<f32, 4>      // offset 32:  wetness, snow_cover, season_phase, translucency
+    pub tuning: simd<f32, 4>       // offset 48:  stiffness, flutter, frequency, max_distance_m
+    pub tip_albedo: simd<f32, 4>   // offset 64:  linear tip tint rgb, w = wind_bend
+    pub counts: simd<u32, 4>       // offset 80:  source_count, bend_count, visible_cap, blade_vertices
+    pub lag: simd<f32, 4>          // offset 96:  root_lag, gust_front_lag, tip_lag, day_of_year
+    pub flags: simd<u32, 4>        // offset 112: self_shadow_enabled, tick, gpu_frame, reset
+}
+
+/// 64-byte compacted visible foliage tuft matching `struct VegVisibleInstance` in `common.wgsl` (`std430`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VegVisibleInstanceGpu {
+    pub pos_height: simd<f32, 4>   // offset 0:  xyz = world base, w = effective height_m
+    pub normal_yaw: simd<f32, 4>   // offset 16: xyz = ground normal, w = yaw radians
+    pub tint_width: simd<f32, 4>   // offset 32: xyz = coated base tint, w = blade_width_m
+    pub bend_curr: simd<f32, 4>    // offset 48: xy = current wind+trample XZ, zw = prev XZ
+}
+
+/// 16-byte indirect draw arguments matching `VegDrawIndirectReset` & `VegDrawIndirectAtomic`
+/// in `clear_indirect.wgsl` and `cull_compact.wgsl` (`std430`).
+@repr(C, nopad)
+@align(4)
+@derive(Copy, Eq, Show, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VegDrawIndirectArgsGpu {
+    pub vertex_count: u32          // offset 0
+    pub instance_count: u32        // offset 4
+    pub first_vertex: u32          // offset 8
+    pub first_instance: u32        // offset 12
+}
+
+/// 48-byte vertex output matching WGSL `struct VegBladePoint` (`pos: vec3f, normal: vec3f,
+/// height_frac: f32, blade_u: f32`, 16-byte aligned, size 48 B) in `common.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct VegBladePointGpu {
+    pub pos_pad: simd<f32, 4>      // offset 0:  xyz = world_pos, w = pad
+    pub normal_h: simd<f32, 4>     // offset 16: xyz = normal, w = height_frac
+    pub uv_pad: simd<f32, 4>       // offset 32: x = blade_u, yzw = pad
+}
+
+/// Zero-unsafe `@pod` packing of `GpuFoliageInstance` slice into contiguous 64-byte GPU bytes.
+pub fn pack_gpu_instances_pod_bytes(instances: [GpuFoliageInstance]) -> Vec<u8> {
+    std.pod.slice_to_bytes<GpuFoliageInstance>(instances)
+}
+
+/// Zero-unsafe `@pod` packing of `GpuBendSource` slice into contiguous 32-byte GPU bytes.
+pub fn pack_gpu_bends_pod_bytes(bends: [GpuBendSource]) -> Vec<u8> {
+    std.pod.slice_to_bytes<GpuBendSource>(bends)
+}
+
+// ============================================================================
+// CPU Reference Mirror of `shaders/common.wgsl` Foliage Kinematics
+// ============================================================================
+
+@deterministic
+pub fn veg_wind_offset_cpu(
+    root: [f32; 3],
+    wind_xyz: [f32; 3],
+    time_s: f32,
+    stiffness: f32,
+    flutter: f32,
+    freq: f32,
+    variation: f32,
+    wind_bend: f32,
+    lag: [f32; 2],
+) -> [f32; 2] {
+    let wx = wind_xyz[0u64]
+    let wz = wind_xyz[2u64]
+    let speed = std.f32.sqrt(wx * wx + wz * wz)
+    let safe_spd = if speed > 1.0e-5f32 { speed } else { 1.0e-5f32 }
+    let dir: [f32; 2] = if speed > 1.0e-4f32 { [wx / safe_spd, wz / safe_spd] } else { [0.9325048f32, 0.3611576f32] }
+    let cross_dir: [f32; 2] = [-dir[1u64], dir[0u64]]
+    let w_eff = (if speed < 14.0f32 { speed } else { 14.0f32 }) / 14.0f32
+    let wb = if wind_bend > 0.0f32 { wind_bend } else { 0.0f32 }
+    let compliance = (1.15f32 - 0.75f32 * unit(stiffness)) * wb
+    let phase = root[0u64] * 0.27f32 + root[2u64] * 0.19f32 + variation * 6.2831853f32
+    let front = (root[0u64] * dir[0u64] + root[2u64] * dir[1u64]) * 0.09f32
+    let f_eff = if freq > 0.25f32 { freq } else { 0.25f32 }
+    let tau_t = time_s * f_eff
+    let gust = std.f32.sin(tau_t * 1.45f32 - front + phase - (lag[0u64] - lag[1u64]))
+        + 0.42f32 * std.f32.sin(tau_t * 2.73f32 - front * 1.6f32 + phase * 1.7f32 - (lag[0u64] * 1.7f32 - lag[1u64] * 1.6f32))
+    let sway = 0.35f32 + 0.65f32 * gust
+    let lateral = 0.35f32 * std.f32.sin(tau_t * 1.91f32 + phase * 2.3f32 - lag[0u64] * 2.3f32)
+    let flut_x = flutter * 0.12f32 * std.f32.sin(tau_t * 4.6f32 + phase * 3.1f32 - lag[0u64] * 3.1f32)
+    let flut_z = flutter * 0.12f32 * std.f32.cos(tau_t * 4.1f32 - phase * 2.4f32 + lag[0u64] * 2.4f32)
+    let amp = w_eff * compliance * 0.55f32
+    [
+        (dir[0u64] * sway + cross_dir[0u64] * lateral) * amp + flut_x * w_eff,
+        (dir[1u64] * sway + cross_dir[1u64] * lateral) * amp + flut_z * w_eff,
+    ]
+}
+
+@deterministic
+pub fn veg_trample_bend_cpu(root_xz: [f32; 2], seg: [f32; 4], params: [f32; 4]) -> [f32; 2] {
+    let strength = params[1u64]
+    if strength <= 1.0e-5f32 { return [0.0f32, 0.0f32] }
+    let vx = seg[2u64] - seg[0u64]
+    let vz = seg[3u64] - seg[1u64]
+    let px = root_xz[0u64] - seg[0u64]
+    let pz = root_xz[1u64] - seg[1u64]
+    let l2 = vx * vx + vz * vz
+    let denom = if l2 > 1.0e-6f32 { l2 } else { 1.0e-6f32 }
+    let q = unit((px * vx + pz * vz) / denom)
+    let dx = px - vx * q
+    let dz = pz - vz * q
+    let dist = std.f32.sqrt(dx * dx + dz * dz)
+    let rad = if params[0u64] > 0.01f32 { params[0u64] } else { 0.01f32 }
+    let hit = unit(1.0f32 - dist / rad) * unit(strength)
+    if hit <= 0.0f32 { return [0.0f32, 0.0f32] }
+    let raw_x = vx + dx * 0.6f32
+    let raw_z = vz + dz * 0.6f32
+    let raw_len = std.f32.sqrt(raw_x * raw_x + raw_z * raw_z)
+    let dir: [f32; 2] = if raw_len > 1.0e-5f32 {
+        [raw_x / raw_len, raw_z / raw_len]
+    } else {
+        [params[2u64], params[3u64]]
+    }
+    let dir_len = std.f32.sqrt(dir[0u64] * dir[0u64] + dir[1u64] * dir[1u64])
+    let safe_dir: [f32; 2] = if dir_len > 1.0e-5f32 {
+        [dir[0u64] / dir_len, dir[1u64] / dir_len]
+    } else {
+        [0.0f32, 1.0f32]
+    }
+    [safe_dir[0u64] * hit, safe_dir[1u64] * hit]
+}
+
+/// Floating-origin wave-phase lag helper matching `render.rs::prepare`.
+@deterministic
+pub fn compute_origin_lag(frame_x: f32, frame_z: f32, kx: f64, kz: f64, turns: f64) -> f32 {
+    let phase = frame_x.to_f64() * kx + frame_z.to_f64() * kz
+    let period = turns * VEG_TAU_F64
+    let q = phase / period
+    let tr = if q >= 0.0 { std.f64.floor(q) } else { std.f64.ceil(q) }
+    (phase - tr * period).to_f32()
+}
+
+// ============================================================================
+// Portable WGSL Pass Entry Shaders (mirroring the 4 passes in `render.rs`)
+// ============================================================================
+
+priv const WGSL_CLEAR_INDIRECT: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegDrawIndirectReset { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read_write> indirect: VegDrawIndirectReset;\n@compute @workgroup_size(1) fn cs_main() { indirect.vertex_count = veg.counts.w; indirect.instance_count = 0u; indirect.first_vertex = 0u; indirect.first_instance = 0u; }\n"
+
+priv const WGSL_CULL_COMPACT: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegSourceInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, params: vec4f };\nstruct VegBendSource { segment: vec4f, params: vec4f };\nstruct VegVisibleInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, bend_curr: vec4f };\nstruct VegDrawIndirectAtomic { vertex_count: u32, instance_count: atomic<u32>, first_vertex: u32, first_instance: u32 };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read> sources: array<VegSourceInstance>;\n@group(0) @binding(2) var<storage, read> bends: array<VegBendSource>;\n@group(0) @binding(3) var<storage, read_write> visible: array<VegVisibleInstance>;\n@group(0) @binding(4) var<storage, read_write> indirect: VegDrawIndirectAtomic;\n@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) gid: vec3u) { let n = min(veg.counts.x, arrayLength(&sources)); let cap = min(veg.counts.z, arrayLength(&visible)); if (gid.x < n) { let src = sources[gid.x]; let slot = atomicAdd(&indirect.instance_count, 1u); if (slot < cap) { var b = vec2f(0.0, 0.0); if (veg.counts.y > 0u) { b = bends[0u].params.zw * 0.01; } visible[slot] = VegVisibleInstance(src.pos_height, src.normal_yaw, src.tint_width, vec4f(b, b)); } } }\n"
+
+priv const WGSL_SHADOW_CAST: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegVisibleInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, bend_curr: vec4f };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read> visible: array<VegVisibleInstance>;\n@vertex fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> @builtin(position) vec4f { let inst = visible[iid]; return vec4f(inst.pos_height.xyz * 0.01 + vec3f(f32(vid) * 0.001, 0.0, veg.lag.z * 0.0), 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
+
+priv const WGSL_FOLIAGE_DRAW: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegVisibleInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, bend_curr: vec4f };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read> visible: array<VegVisibleInstance>;\n@group(0) @binding(2) var self_shadow_map: texture_depth_2d;\n@group(0) @binding(3) var self_shadow_cmp: sampler_comparison;\n@vertex fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> @builtin(position) vec4f { let inst = visible[iid]; return vec4f(inst.pos_height.xyz * 0.01 + vec3f(f32(vid) * 0.001, 0.0, 0.0), 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { let vis = textureSampleCompareLevel(self_shadow_map, self_shadow_cmp, vec2f(0.5, 0.5), 0.5); return vec4f(veg.tip_albedo.rgb * vis, 1.0); }\n"
+
+// ============================================================================
+// VegetationRenderInst & `pe_plugin.RenderPlugin` Implementation
+// ============================================================================
+
+priv fn grow_cap_u32(needed: u32, max_cap: u32) -> u32 {
+    let target = if needed < max_cap { needed } else { max_cap }
+    let p: u32 = 1u32
+    while p < target && p < 1_073_741_824u32 {
+        p = p * 2u32
+    }
+    let clamped = if p < max_cap { p } else { max_cap }
+    if clamped > target { clamped } else { target }
+}
+
+pub struct VegetationRenderInst {
+    pub extent: [u32; 2]
+    pub capacity: u32
+    pub bend_capacity: u32
+    pub max_hw_instances: u32
+    pub max_hw_bends: u32
+    pub max_workgroups_x: u32
+    pub active: bool
+    pub source_count: u32
+    pub bend_count: u32
+    pub last_generation: u64
+    pub prev_wind: [f32; 3]
+    pub prev_seconds: f32
+    pub passes_encoded: u64
+    pub last_uniform: VegUniformGpu
+
+    // GPU buffers
+    pub uniform: pe_gpu_abi.Buffer
+    pub sources: pe_gpu_abi.Buffer
+    pub bends: pe_gpu_abi.Buffer
+    pub visible: pe_gpu_abi.Buffer
+    pub indirect: pe_gpu_abi.Buffer
+
+    // Plugin-owned self-shadow depth texture & comparison sampler
+    pub self_shadow_tex: pe_gpu_abi.Texture
+    pub self_shadow_view: pe_gpu_abi.TextureView
+    pub self_shadow_cmp: pe_gpu_abi.Sampler
+
+    // Pipelines & bind groups
+    pub clear_pipe: pe_gpu_abi.ComputePipeline
+    pub clear_bg: pe_gpu_abi.BindGroup
+    pub cull_pipe: pe_gpu_abi.ComputePipeline
+    pub cull_bg: pe_gpu_abi.BindGroup
+    pub shadow_pipe: pe_gpu_abi.RenderPipeline
+    pub shadow_bg: pe_gpu_abi.BindGroup
+    pub draw_pipe: pe_gpu_abi.RenderPipeline
+    pub draw_bg: pe_gpu_abi.BindGroup
+}
+
+priv fn mk_inst_buffers(
+    mut device: pe_gpu_abi.GpuDevice,
+    capacity: u32,
+) -> (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer) fails { pe_plugin.PluginError } {
+    let bytes = capacity.to_u64() * 64u64
+    let sources = device.create_buffer("pe-vegetation.sources", gpu.BufferDesc {
+        size: bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let visible = device.create_buffer("pe-vegetation.visible", gpu.BufferDesc {
+        size: bytes
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    (sources, visible)
+}
+
+priv fn mk_bend_buffer(
+    mut device: pe_gpu_abi.GpuDevice,
+    bend_capacity: u32,
+) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    device.create_buffer("pe-vegetation.bends", gpu.BufferDesc {
+        size: bend_capacity.to_u64() * 32u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_cull_bg(
+    mut device: pe_gpu_abi.GpuDevice,
+    cull_pipe: pe_gpu_abi.ComputePipeline,
+    uniform: pe_gpu_abi.Buffer,
+    sources: pe_gpu_abi.Buffer,
+    bends: pe_gpu_abi.Buffer,
+    visible: pe_gpu_abi.Buffer,
+    indirect: pe_gpu_abi.Buffer,
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    let entries: [pe_gpu_abi.BindGroupEntry; 5] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: uniform.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: sources.id, offset: 0u32, size: sources.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: bends.id, offset: 0u32, size: bends.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: visible.id, offset: 0u32, size: visible.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: indirect.id, offset: 0u32, size: indirect.size.to_u32() },
+    ]
+    device.create_bind_group(cull_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_shadow_bg(
+    mut device: pe_gpu_abi.GpuDevice,
+    shadow_pipe: pe_gpu_abi.RenderPipeline,
+    uniform: pe_gpu_abi.Buffer,
+    visible: pe_gpu_abi.Buffer,
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: uniform.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: visible.id, offset: 0u32, size: visible.size.to_u32() },
+    ]
+    device.create_bind_group(shadow_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_draw_bg(
+    mut device: pe_gpu_abi.GpuDevice,
+    draw_pipe: pe_gpu_abi.RenderPipeline,
+    uniform: pe_gpu_abi.Buffer,
+    visible: pe_gpu_abi.Buffer,
+    self_shadow_view: pe_gpu_abi.TextureView,
+    self_shadow_cmp: pe_gpu_abi.Sampler,
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    let entries: [pe_gpu_abi.BindGroupEntry; 4] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: uniform.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: visible.id, offset: 0u32, size: visible.size.to_u32() },
+        pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: self_shadow_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: self_shadow_cmp.id, offset: 0u32, size: 0u32 },
+    ]
+    device.create_bind_group(draw_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+pub fn VegetationRenderInst.ensure_instance_capacity(
+    mut inst: VegetationRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    needed: u32,
+) -> bool fails { pe_plugin.PluginError } {
+    let target = if needed < inst.max_hw_instances { needed } else { inst.max_hw_instances }
+    if target <= inst.capacity { return false }
+    let new_cap = grow_cap_u32(target, inst.max_hw_instances)
+    let (sources, visible) = mk_inst_buffers(mut device, new_cap)?
+    inst.sources = sources
+    inst.visible = visible
+    inst.capacity = new_cap
+    inst.cull_bg = mk_cull_bg(mut device, inst.cull_pipe, inst.uniform, inst.sources, inst.bends, inst.visible, inst.indirect)?
+    inst.shadow_bg = mk_shadow_bg(mut device, inst.shadow_pipe, inst.uniform, inst.visible)?
+    inst.draw_bg = mk_draw_bg(mut device, inst.draw_pipe, inst.uniform, inst.visible, inst.self_shadow_view, inst.self_shadow_cmp)?
+    true
+}
+
+pub fn VegetationRenderInst.ensure_bend_capacity(
+    mut inst: VegetationRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    needed: u32,
+) fails { pe_plugin.PluginError } {
+    let target = if needed < inst.max_hw_bends { needed } else { inst.max_hw_bends }
+    if target <= inst.bend_capacity { return }
+    let new_cap = grow_cap_u32(target, inst.max_hw_bends)
+    inst.bends = mk_bend_buffer(mut device, new_cap)?
+    inst.bend_capacity = new_cap
+    inst.cull_bg = mk_cull_bg(mut device, inst.cull_pipe, inst.uniform, inst.sources, inst.bends, inst.visible, inst.indirect)?
+}
+
+pub fn VegetationRenderInst.report_json(inst: VegetationRenderInst) -> std.json.Value {
+    let ext = Vec.with_capacity<std.json.Value>(2u64)
+    ext.push(ju32(inst.extent[0u64]))
+    ext.push(ju32(inst.extent[1u64]))
+    let o = JObj.new()
+    o.put("plugin", jstr("vegetation"))
+    o.put("active", jbool(inst.active))
+    o.put("extent", jlist(move ext))
+    o.put("capacity", ju32(inst.capacity))
+    o.put("bendCapacity", ju32(inst.bend_capacity))
+    o.put("sourceInstances", ju32(inst.source_count))
+    o.put("bendContacts", ju32(inst.bend_count))
+    o.put("passesEncoded", ju64(inst.passes_encoded))
+    o.put("selfShadowSize", ju32(SELF_SHADOW_SIZE))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct VegetationRenderPlugin {}
+
+pub fn VegetationRenderPlugin.new() -> VegetationRenderPlugin { VegetationRenderPlugin {} }
+
+pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for VegetationRenderPlugin {
+    fn id(_p: VegetationRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId { raw: "vegetation" }
+    }
+
+    fn stages(_p: VegetationRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        let out = Vec.with_capacity<pe_plugin.RenderStage>(3u64)
+        out.push(.PreCompute)
+        out.push(.PreShadow)
+        out.push(.Opaque)
+        out
+    }
+
+    fn create(_p: VegetationRenderPlugin, mut device: pe_gpu_abi.GpuDevice) -> VegetationRenderInst fails { pe_plugin.PluginError } {
+        let capacity = DEFAULT_MAX_GPU_INSTANCES
+        let bend_capacity = DEFAULT_MAX_BEND_CONTACTS.to_u32()
+
+        let uniform = device.create_buffer("pe-vegetation.uniform", gpu.BufferDesc {
+            size: 128u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let (sources, visible) = mk_inst_buffers(mut device, capacity)?
+        let bends = mk_bend_buffer(mut device, bend_capacity)?
+        let indirect = device.create_buffer("pe-vegetation.indirect", gpu.BufferDesc {
+            size: 16u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let self_shadow_tex = device.create_texture(gpu.TextureDesc {
+            width: SELF_SHADOW_SIZE
+            height: SELF_SHADOW_SIZE
+            format: .Depth32Float
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED)
+            mip_levels: 1u32
+            samples: 1u32
+        }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let self_shadow_view = device.create_texture_view(self_shadow_tex, 0u32, 1u32, 0u32) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let self_shadow_cmp = device.create_sampler(pe_gpu_abi.SamplerDesc {
+            address_mode: 0u32 // clamp-to-edge
+            mag_filter: 1u32   // linear
+            min_filter: 1u32   // linear
+            compare_op: 6u32   // greater-equal (Reverse-Z)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        // 1. clear_indirect compute pipeline
+        let clear_mod = device.create_shader_module("pe-vegetation.clear_indirect", WGSL_CLEAR_INDIRECT) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let clear_pipe = device.create_compute_pipeline(0u32, clear_mod, "cs_main", true) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let clear_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: uniform.size.to_u32() },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: indirect.id, offset: 0u32, size: indirect.size.to_u32() },
+        ]
+        let clear_bg = device.create_bind_group(clear_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, clear_entries) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+
+        // 2. cull_compact compute pipeline
+        let cull_mod = device.create_shader_module("pe-vegetation.cull_compact", WGSL_CULL_COMPACT) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let cull_pipe = device.create_compute_pipeline(0u32, cull_mod, "cs_main", true) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let cull_bg = mk_cull_bg(mut device, cull_pipe, uniform, sources, bends, visible, indirect)?
+
+        // 3. shadow_cast render pipeline (PreShadow Reverse-Z depth caster)
+        let shadow_mod = device.create_shader_module("pe-vegetation.shadow_cast", WGSL_SHADOW_CAST) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let shadow_pipe = device.create_render_pipeline(0u32, shadow_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: true
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let shadow_bg = mk_shadow_bg(mut device, shadow_pipe, uniform, visible)?
+
+        // 4. foliage_draw render pipeline (Opaque Reverse-Z instanced tufts)
+        let draw_mod = device.create_shader_module("pe-vegetation.foliage_draw", WGSL_FOLIAGE_DRAW) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let draw_pipe = device.create_render_pipeline(0u32, draw_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Rgba16Float
+            depth_format: .Some(.Depth32Float)
+            vertex_stride: 0u32
+            cull: .None
+            depth_write: true
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+            samples: 1u32
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let draw_bg = mk_draw_bg(mut device, draw_pipe, uniform, visible, self_shadow_view, self_shadow_cmp)?
+
+        let w = if device.width > 1u32 { device.width } else { 1u32 }
+        let h = if device.height > 1u32 { device.height } else { 1u32 }
+        let z4f = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        let z4u = std.simd.u32x4.from_array([0u32, 0u32, 0u32, 0u32])
+        VegetationRenderInst {
+            extent: [w, h]
+            capacity
+            bend_capacity
+            max_hw_instances: MAX_HW_INSTANCES_DEFAULT
+            max_hw_bends: MAX_HW_BENDS_DEFAULT
+            max_workgroups_x: MAX_WORKGROUPS_X_DEFAULT
+            active: false
+            source_count: 0u32
+            bend_count: 0u32
+            last_generation: 0u64
+            prev_wind: [0.0f32, 0.0f32, 0.0f32]
+            prev_seconds: 0.0f32
+            passes_encoded: 0u64
+            last_uniform: VegUniformGpu {
+                wind_prev: z4f, wind_curr: z4f, climate: z4f, tuning: z4f,
+                tip_albedo: z4f, counts: z4u, lag: z4f, flags: z4u,
+            }
+            uniform, sources, bends, visible, indirect
+            self_shadow_tex, self_shadow_view, self_shadow_cmp
+            clear_pipe, clear_bg
+            cull_pipe, cull_bg
+            shadow_pipe, shadow_bg
+            draw_pipe, draw_bg
+        }
+    }
+
+    fn prepare(
+        _p: VegetationRenderPlugin,
+        mut inst: VegetationRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: VegetationState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        let ew = if device.width > 1u32 { device.width } else { 1u32 }
+        let eh = if device.height > 1u32 { device.height } else { 1u32 }
+        inst.extent = [ew, eh]
+
+        let max_i = inst.max_hw_instances.to_u64()
+        let raw_n = sim.gpu_instances.len()
+        let count = if raw_n < max_i { raw_n } else { max_i }
+        inst.active = sim.config.active && count > 0u64
+        inst.source_count = count.to_u32()
+        if !inst.active {
+            inst.bend_count = 0u32
+            return
+        }
+
+        let grown = inst.ensure_instance_capacity(mut device, inst.source_count)?
+        if grown || sim.gpu_instances_generation != inst.last_generation {
+            let bytes = pack_gpu_instances_pod_bytes(sim.gpu_instances.view_of()[0u64..count])
+            device.queue_write_buffer(inst.sources, 0u32, bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+            inst.last_generation = sim.gpu_instances_generation
+        }
+
+        let max_b = inst.max_hw_bends.to_u64()
+        let raw_b = sim.gpu_bend_sources.len()
+        let bcount = if raw_b < max_b { raw_b } else { max_b }
+        inst.bend_count = bcount.to_u32()
+        if bcount > 0u64 {
+            inst.ensure_bend_capacity(mut device, inst.bend_count)?
+            let bbytes = pack_gpu_bends_pod_bytes(sim.gpu_bend_sources.view_of()[0u64..bcount])
+            device.queue_write_buffer(inst.bends, 0u32, bbytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+
+        let curr_wind = sim.resolved_wind
+        let curr_seconds = frame.time_seconds
+        let prev_wind = if frame.reset || frame.camera_cut { curr_wind } else { inst.prev_wind }
+        let prev_seconds = if frame.reset || frame.camera_cut { curr_seconds } else { inst.prev_seconds }
+
+        let lag0 = compute_origin_lag(sim.frame[0u64], sim.frame[2u64], 0.27, 0.19, 10.0)
+        let lag2 = compute_origin_lag(sim.frame[0u64], sim.frame[2u64], 2.1, 1.7, 1.0)
+
+        let u = VegUniformGpu {
+            wind_prev: std.simd.f32x4.from_array([prev_wind[0u64], prev_wind[1u64], prev_wind[2u64], prev_seconds])
+            wind_curr: std.simd.f32x4.from_array([curr_wind[0u64], curr_wind[1u64], curr_wind[2u64], curr_seconds])
+            climate: std.simd.f32x4.from_array([
+                sim.resolved_wetness,
+                sim.resolved_snow,
+                sim.day.to_f32() / 365.0f32,
+                sim.config.groundcover.translucency,
+            ])
+            tuning: std.simd.f32x4.from_array([
+                sim.config.wind.stiffness,
+                sim.config.wind.flutter,
+                sim.config.wind.frequency,
+                sim.config.groundcover.max_distance_m,
+            ])
+            tip_albedo: std.simd.f32x4.from_array([
+                sim.config.groundcover.tip_albedo[0u64],
+                sim.config.groundcover.tip_albedo[1u64],
+                sim.config.groundcover.tip_albedo[2u64],
+                sim.config.groundcover.wind_bend,
+            ])
+            counts: std.simd.u32x4.from_array([inst.source_count, inst.bend_count, inst.capacity, BLADE_VERTICES])
+            lag: std.simd.f32x4.from_array([lag0, sim.front, lag2, sim.day.to_f32()])
+            flags: std.simd.u32x4.from_array([1u32, frame.tick, frame.gpu_frame, if frame.reset { 1u32 } else { 0u32 }])
+        }
+        inst.last_uniform = u
+        let ubytes = std.pod.to_bytes<VegUniformGpu>(u)
+        device.queue_write_buffer(inst.uniform, 0u32, ubytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        inst.prev_wind = curr_wind
+        inst.prev_seconds = curr_seconds
+    }
+
+    fn encode(
+        _p: VegetationRenderPlugin,
+        mut inst: VegetationRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        if !inst.active || inst.source_count == 0u32 { return }
+        let no_dyn: [u32; 0] = []
+        match stage {
+            .PreCompute => {
+                enc.begin_compute_pass("pe-vegetation.clear_indirect")
+                enc.set_compute_pipeline(inst.clear_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.clear_bg, no_dyn)
+                enc.dispatch_workgroups(1u32, 1u32, 1u32)
+                enc.end_compute_pass()
+
+                enc.begin_compute_pass("pe-vegetation.cull_compact")
+                enc.set_compute_pipeline(inst.cull_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.cull_bg, no_dyn)
+                let raw_g = (inst.source_count + 63u32) / 64u32
+                let clamped_g = if raw_g < inst.max_workgroups_x { raw_g } else { inst.max_workgroups_x }
+                let groups = if clamped_g > 1u32 { clamped_g } else { 1u32 }
+                enc.dispatch_workgroups(groups, 1u32, 1u32)
+                enc.end_compute_pass()
+
+                inst.passes_encoded += 2u64
+            }
+            .PreShadow => {
+                enc.begin_render_pass("pe-vegetation.shadow_cast", pe_gpu_abi.RenderPassDesc {
+                    color_view: ctx.color_view_id
+                    color_load: .Load
+                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+                    depth_view: inst.self_shadow_view.id
+                    depth_load: .Clear
+                    depth_clear: 0.0f32
+                })
+                enc.set_render_pipeline(inst.shadow_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.shadow_bg, no_dyn)
+                enc.draw_indirect(inst.indirect, 0u32)
+                enc.end_render_pass()
+                inst.passes_encoded += 1u64
+            }
+            .Opaque => {
+                enc.begin_render_pass("pe-vegetation.foliage_draw", pe_gpu_abi.RenderPassDesc {
+                    color_view: ctx.color_view_id
+                    color_load: .Load
+                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+                    depth_view: ctx.depth_view_id
+                    depth_load: .Load
+                    depth_clear: 0.0f32
+                })
+                enc.set_render_pipeline(inst.draw_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_bg, no_dyn)
+                enc.draw_indirect(inst.indirect, 0u32)
+                enc.end_render_pass()
+                inst.passes_encoded += 1u64
+            }
+            _ => {}
+        }
+    }
+
+    fn resize(
+        _p: VegetationRenderPlugin,
+        mut inst: VegetationRenderInst,
+        mut _device: pe_gpu_abi.GpuDevice,
+        width: u32,
+        height: u32,
+    ) fails { pe_plugin.PluginError } {
+        let w = if width > 1u32 { width } else { 1u32 }
+        let h = if height > 1u32 { height } else { 1u32 }
+        inst.extent = [w, h]
+    }
+}

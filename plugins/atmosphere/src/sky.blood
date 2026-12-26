@@ -1,0 +1,1081 @@
+/// Physical sky radiance, solar/lunar ephemeris, Rayleigh/Mie/ozone transmittance LUT (`Air`),
+/// multi-scattering sky-dome LUT (`Lookup`), 9-band spherical harmonics (`sky_diffuse`),
+/// aerial perspective, planet-scale cloud resolution (`ResolvedClouds`), and volumetric visibility.
+///
+/// 1:1 deterministic port of `crates/world/src/climate/light.rs`, `crates/world/src/climate/clouds.rs`,
+/// `crates/world/src/climate.rs` (Volume), `crates/art/src/radiance.rs` (SH basis), and
+/// `crates/render/src/dome/solver.rs` (`f51dca77f`).
+/// Uses `@deterministic` and `std.sync.SimPool` for bit-exact parallel LUT baking across 1..8 threads & Wasm32.
+namespace pe_atmosphere
+
+pub const WAVELENGTHS_NM: [f32; 3] = [650.0f32, 550.0f32, 450.0f32]
+pub const LUX_PER_UNIT: f32 = 25000.0f32
+priv const SKY_PI: f32 = 3.14159265358979323846f32
+priv const SKY_TAU: f32 = 6.28318530717958647692f32
+priv const INV_PI: f32 = 0.31830988618379067154f32
+priv const GOLDEN_ANGLE: f32 = 2.3999632f32
+
+pub const AIR_HEIGHTS: u64 = 40u64
+pub const AIR_ANGLES: u64 = 96u64
+
+@derive(Copy, Eq, Show)
+pub enum SkyQuality {
+    Compact
+    Standard
+    Offline
+}
+
+@deterministic
+pub fn SkyQuality.size(q: SkyQuality) -> [u32; 2] {
+    match q {
+        .Compact => [64u32, 24u32]
+        .Standard => [96u32, 36u32]
+        .Offline => [96u32, 36u32]
+    }
+}
+
+@deterministic
+priv fn SkyQuality.steps(q: SkyQuality) -> (u32, u32, u32) {
+    match q {
+        .Compact => (13u32, 8u32, 3u32)
+        .Standard => (20u32, 12u32, 4u32)
+        .Offline => (32u32, 20u32, 6u32)
+    }
+}
+
+@deterministic
+@inline
+priv fn sky_smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let f = pe_math.f32_clamp((x - lo) / (hi - lo), 0.0f32, 1.0f32)
+    f * f * (3.0f32 - 2.0f32 * f)
+}
+
+@deterministic
+@inline
+pub fn luma(v: pe_math.Vec3) -> f32 {
+    v.dot(pe_math.Vec3.new(0.2126f32, 0.7152f32, 0.0722f32))
+}
+
+@deterministic
+@inline
+pub fn attenuation(depth: f32) -> f32 {
+    std.f32.exp(-depth)
+}
+
+@deterministic
+@inline
+priv fn vec3_exp(v: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(std.f32.exp(v.x), std.f32.exp(v.y), std.f32.exp(v.z))
+}
+
+@deterministic
+@inline
+priv fn vec3_ln(v: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(std.f32.ln(v.x), std.f32.ln(v.y), std.f32.ln(v.z))
+}
+
+@deterministic
+@inline
+priv fn vec3_normalize_or(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let rcp = 1.0f32 / v.length()
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 { v.scale(rcp) } else { fallback }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Spectrum {
+    pub molecular: pe_math.Vec3
+    pub aerosol: pe_math.Vec3
+    pub ozone: pe_math.Vec3
+}
+
+@deterministic
+priv fn Spectrum.new(o: Optics) -> Spectrum {
+    let q = pe_math.Vec3.splat(550.0f32).div(pe_math.Vec3.from_array(WAVELENGTHS_NM))
+    let q2 = q.mul(q)
+    let q4 = q2.mul(q2)
+    Spectrum {
+        molecular: q4.scale(0.0000132f32)
+        aerosol: q.scale(o.aerosol_depth / o.aerosol_height_m)
+        ozone: pe_math.Vec3.new(0.007f32, 0.019f32, 0.001f32).scale(o.ozone / 15000.0f32)
+    }
+}
+
+@deterministic
+@inline
+priv fn Spectrum.tau(c: Spectrum, d: pe_math.Vec3) -> pe_math.Vec3 {
+    c.molecular.scale(d.x).add(c.aerosol.scale(d.y)).add(c.ozone.scale(d.z))
+}
+
+@deterministic
+@inline
+priv fn sky_density(o: Optics, h: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        attenuation(h / o.molecular_height_m),
+        attenuation(h / o.aerosol_height_m),
+        pe_math.f32_max(1.0f32 - std.f32.abs(h - 25000.0f32) / 15000.0f32, 0.0f32),
+    )
+}
+
+@deterministic
+@inline
+priv fn sky_rise(radius: f32, mu: f32, s: f32) -> f32 {
+    let dz = s * (2.0f32 * radius * mu + s)
+    dz / (std.f32.sqrt(pe_math.f32_max(radius * radius + dz, 0.0f32)) + radius)
+}
+
+@deterministic
+@inline
+priv fn sky_path(o: Optics, h: f32, mu: f32) -> f32 {
+    let r = o.planet_radius_m + h
+    let a = (o.top_m - h) * (2.0f32 * r + o.top_m - h)
+    let b = r * mu
+    let root = std.f32.sqrt(b * b + a)
+    if b < 0.0f32 {
+        root - b
+    } else {
+        a / pe_math.f32_max(root + b, 1.0e-5f32)
+    }
+}
+
+@deterministic
+@inline
+priv fn sky_dip(o: Optics, h: f32) -> f32 {
+    std.f32.sqrt(h * (2.0f32 * o.planet_radius_m + h)) / (o.planet_radius_m + h)
+}
+
+@deterministic
+@inline
+pub fn sky_visible(o: Optics, h: f32, y: f32) -> f32 {
+    sky_smooth(-0.00465f32, 0.00465f32, y + sky_dip(o, h))
+}
+
+@deterministic
+priv fn sky_lengths(o: Optics, h: f32, y: f32, steps: u32) -> pe_math.Vec3 {
+    let distance = sky_path(o, h, y)
+    let r = o.planet_radius_m + h
+    let closest = pe_math.f32_clamp(-r * y, 0.0f32, distance)
+    let inv = 1.0f32 / (steps * steps).to_f32()
+    let integral = pe_math.Vec3.zero()
+    let travels: [f32; 2] = [-closest, distance - closest]
+    for ti in 0u64..2u64 {
+        let travel = travels[ti]
+        if std.f32.abs(travel) < 0.001f32 { continue }
+        let sc = travel * inv
+        for i in 0u32..steps {
+            let dt = (2u32 * i + 1u32).to_f32() * sc
+            let t = closest + (i * i).to_f32() * sc + 0.5f32 * dt
+            let alt = pe_math.f32_max(h + sky_rise(r, y, t), 0.0f32)
+            integral = integral.add(sky_density(o, alt).scale(std.f32.abs(dt)))
+        }
+    }
+    integral
+}
+
+@deterministic
+priv fn sky_transmission(o: Optics, c: Spectrum, h: f32, y: f32, steps: u32) -> pe_math.Vec3 {
+    let vis = sky_visible(o, h, y)
+    if vis == 0.0f32 { return pe_math.Vec3.zero() }
+    let t = c.tau(sky_lengths(o, h, y, steps))
+    vec3_exp(t.neg()).scale(vis)
+}
+
+// ============================================================================
+// Transmittance LUT (`Air`) — Parallelized via `std.sync.SimPool`
+// ============================================================================
+
+pub struct Air {
+    pub optics: Optics
+    pub depth: Vec<pe_math.Vec3>
+}
+
+@deterministic
+@inline
+priv fn air_horizon(o: Optics, h: f32) -> f32 {
+    std.f32.sqrt(h * (2.0f32 * o.planet_radius_m + h))
+}
+
+@deterministic
+@inline
+priv fn air_lowest(o: Optics, h: f32) -> f32 {
+    -sky_dip(o, h) - 0.00465f32
+}
+
+/// Builds the 40x96 Rayleigh/Mie/ozone log optical-depth LUT in parallel via `SimPool`.
+/// Produces bit-exact identical bytes across 1, 2, 4, 8 threads and Wasm32 serial fallback.
+@deterministic
+pub fn Air.new(o: Optics) -> Air {
+    let c = Spectrum.new(o)
+    let depth = Vec.filled<pe_math.Vec3>(AIR_HEIGHTS * AIR_ANGLES, pe_math.Vec3.zero())
+    let n_total = depth.len()
+    let top_horizon = air_horizon(o, o.top_m)
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(
+        mut depth.items.slice_mut(0u64, n_total),
+        AIR_ANGLES,
+        |row_idx, mut row| {
+            let far = (row_idx.to_f32() / (AIR_HEIGHTS - 1u64).to_f32()) * top_horizon
+            let r = o.planet_radius_m
+            let h = pe_math.f32_min(
+                far * far / (std.f32.sqrt(r * r + far * far) + r),
+                o.top_m - 0.5f32,
+            )
+            let low = air_lowest(o, h)
+            for i in 0u64..AIR_ANGLES {
+                let u = i.to_f32() / (AIR_ANGLES - 1u64).to_f32()
+                let mu = pe_math.f32_min(low + (1.0f32 - low) * u * u, 1.0f32)
+                let tau = c.tau(sky_lengths(o, h, mu, 24u32)).max(pe_math.Vec3.splat(1.0e-9f32))
+                row[i] = vec3_ln(tau)
+            }
+        },
+    )
+    Air { optics: o, depth: move depth }
+}
+
+@inline
+pub fn Air.fits(a: Air, o: Optics) -> bool {
+    a.optics == o
+}
+
+@deterministic
+pub fn Air.transmission(a: Air, o: Optics, h: f32, y: f32) -> pe_math.Vec3 {
+    let vis = sky_visible(o, h, y)
+    if vis == 0.0f32 { return pe_math.Vec3.zero() }
+    let low = air_lowest(o, h)
+    let row_f = pe_math.f32_min(air_horizon(o, h) / air_horizon(o, o.top_m), 1.0f32) * (AIR_HEIGHTS - 1u64).to_f32()
+    let col_f = std.f32.sqrt(pe_math.f32_clamp((y - low) / (1.0f32 - low), 0.0f32, 1.0f32)) * (AIR_ANGLES - 1u64).to_f32()
+    let j0 = row_f.to_u64()
+    let j = if j0 > AIR_HEIGHTS - 2u64 { AIR_HEIGHTS - 2u64 } else { j0 }
+    let i0 = col_f.to_u64()
+    let i = if i0 > AIR_ANGLES - 2u64 { AIR_ANGLES - 2u64 } else { i0 }
+    let ft = col_f - i.to_f32()
+    let k0 = j * AIR_ANGLES + i
+    let k1 = (j + 1u64) * AIR_ANGLES + i
+    let v0 = a.depth[k0].lerp(a.depth[k0 + 1u64], ft)
+    let v1 = a.depth[k1].lerp(a.depth[k1 + 1u64], ft)
+    let interp = v0.lerp(v1, row_f - j.to_f32())
+    vec3_exp(vec3_exp(interp).neg()).scale(vis)
+}
+
+@deterministic
+@inline
+priv fn sky_phase(g: f32, mu: f32) -> (f32, f32) {
+    let ray = 3.0f32 * (1.0f32 + mu * mu) * (INV_PI / 16.0f32)
+    let denom = pe_math.f32_max(1.0f32 + g * g - 2.0f32 * g * mu, 1.0e-5f32)
+    let particulate = ray * (2.0f32 * (1.0f32 - g * g)) / ((2.0f32 + g * g) * denom * std.f32.sqrt(denom))
+    (ray, particulate)
+}
+
+// ============================================================================
+// Solar & Lunar Ephemeris (`Source`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SkySource {
+    pub sun: pe_math.Vec3
+    pub solar_visibility: f32
+    pub solar_energy: pe_math.Vec3
+    pub moon: pe_math.Vec3
+    pub lunar_visibility: f32
+    pub phase: f32
+    pub lunar_energy: pe_math.Vec3
+    pub primary: pe_math.Vec3
+    pub is_moon: bool
+    pub direct: pe_math.Vec3
+    pub altitude: f32
+    pub solar_tau: pe_math.Vec3
+}
+
+@deterministic
+@inline
+priv fn rem_euclid_1(x: f32) -> f32 {
+    let r = x - std.f32.floor(x)
+    if r < 0.0f32 { r + 1.0f32 } else { r }
+}
+
+@deterministic
+pub fn SkySource.lookup_height(s: SkySource, q: SkyQuality) -> f32 {
+    if q is .Offline { s.altitude } else { std.f32.floor(s.altitude * 0.5f32) * 2.0f32 }
+}
+
+@deterministic
+pub fn SkySource.evaluate(o: Optics, w: Weather, eye_y: f32, seconds: f32, day_cycle: f32) -> SkySource {
+    let altitude = o.observer(eye_y)
+    let orbit = pe_math.Quat.from_rotation_y(day_cycle * seconds * 0.001f32)
+    if o.orbit_period_s > 0.0f32 {
+        let angle = SKY_TAU * rem_euclid_1(seconds / o.orbit_period_s)
+        let axis = pe_math.Vec3.from_array(o.orbit_axis).normalize()
+        orbit = pe_math.Quat.from_axis_angle(axis, angle).mul_quat(orbit)
+    }
+    let sun = orbit.mul_vec3(vec3_normalize_or(pe_math.Vec3.from_array(w.sun), pe_math.Vec3.unit_y()))
+    let moon = match o.moon_direction {
+        .Some(m) => orbit.mul_vec3(pe_math.Vec3.from_array(m).normalize())
+        .None => sun.neg()
+    }
+    let phase = pe_math.f32_clamp(0.5f32 - 0.5f32 * sun.dot(moon), 0.0f32, 1.0f32)
+    let solar_visibility = sky_visible(o, altitude, sun.y)
+    let lunar_visibility = sky_visible(o, altitude, moon.y)
+    let daylight = sky_smooth(-0.24f32, -0.045f32, sun.y)
+    let night_gain = 1.0f32 + (o.night_gain - 1.0f32) * (1.0f32 - daylight)
+    let solar_energy = pe_math.Vec3.from_array(o.solar_rgb).scale(w.sun_strength * 1.28f32)
+    let lunar_energy = pe_math.Vec3.from_array(o.moon_rgb).scale(o.moon_lux * phase * night_gain / LUX_PER_UNIT)
+    let spectrum = Spectrum.new(o)
+    let solar_tau = if solar_visibility > 0.0f32 {
+        spectrum.tau(sky_lengths(o, altitude, sun.y, 36u32))
+    } else {
+        pe_math.Vec3.splat(100.0f32)
+    }
+    let sunlight = solar_energy.scale(solar_visibility).mul(vec3_exp(solar_tau.neg()))
+    let moonlight = lunar_energy.mul(sky_transmission(o, spectrum, altitude, moon.y, 24u32))
+    let is_moon = luma(moonlight) > luma(sunlight)
+        || (sun.y < 0.0f32 && moon.y > 0.0f32 && solar_visibility == 0.0f32)
+    let primary = if is_moon { moon } else { sun }
+    let direct = if is_moon { moonlight } else { sunlight }
+    SkySource {
+        sun, solar_visibility, solar_energy, moon, lunar_visibility,
+        phase, lunar_energy, primary, is_moon, direct, altitude, solar_tau,
+    }
+}
+
+@deterministic
+pub fn SkySource.for_lookup(s: SkySource, o: Optics, w: Weather, seconds: f32, day_cycle: f32, q: SkyQuality) -> SkySource {
+    let altitude = s.lookup_height(q)
+    if altitude == s.altitude { return s }
+    let canonical = SkySource.evaluate(o, w, altitude + o.sea_level_m, seconds, day_cycle)
+    if canonical.is_moon == s.is_moon {
+        canonical
+    } else {
+        SkySource {
+            sun: s.sun, solar_visibility: s.solar_visibility, solar_energy: s.solar_energy,
+            moon: s.moon, lunar_visibility: s.lunar_visibility, phase: s.phase,
+            lunar_energy: s.lunar_energy, primary: s.primary, is_moon: s.is_moon,
+            direct: pe_math.Vec3.zero(), altitude, solar_tau: s.solar_tau,
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Scattering Sky Lookup (`SkyLookup`) — Parallelized via `std.sync.SimPool`
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct SkyBeam {
+    pub ray: pe_math.Vec3
+    pub particles: pe_math.Vec3
+}
+
+@inline priv fn SkyBeam.zero() -> SkyBeam { SkyBeam { ray: pe_math.Vec3.zero(), particles: pe_math.Vec3.zero() } }
+
+@deterministic
+@inline
+priv fn SkyBeam.add_weighted(mut b: SkyBeam, seg: SkyBeam, t: pe_math.Vec3) {
+    b.ray = b.ray.add(seg.ray.mul(t))
+    b.particles = b.particles.add(seg.particles.mul(t))
+}
+
+@deterministic
+@inline
+priv fn SkyBeam.lerp(a: SkyBeam, b: SkyBeam, t: f32) -> SkyBeam {
+    SkyBeam { ray: a.ray.lerp(b.ray, t), particles: a.particles.lerp(b.particles, t) }
+}
+
+@deterministic
+@inline
+priv fn SkyBeam.weighted(b: SkyBeam, g: f32, mu: f32) -> pe_math.Vec3 {
+    let (ray, mie) = sky_phase(g, pe_math.f32_clamp(mu, -1.0f32, 1.0f32))
+    b.ray.scale(ray).add(b.particles.scale(mie))
+}
+
+@derive(Copy, Eq)
+priv struct SkyRow {
+    pub sun: [SkyBeam; 3]
+    pub moon: [SkyBeam; 3]
+    pub incoming: pe_math.Vec3
+    pub transmittance: pe_math.Vec3
+    pub y: f32
+}
+
+priv fn SkyRow.empty() -> SkyRow {
+    let z = SkyBeam.zero()
+    SkyRow {
+        sun: [z, z, z], moon: [z, z, z],
+        incoming: pe_math.Vec3.zero(), transmittance: pe_math.Vec3.one(), y: 0.0f32,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SkyArc {
+    pub mid: f32
+    pub swing: f32
+}
+
+@deterministic
+@inline
+priv fn SkyArc.new(y: f32, axis: pe_math.Vec3, source: pe_math.Vec3) -> SkyArc {
+    let az = vec3_normalize_or(pe_math.Vec3.new(axis.x, 0.0f32, axis.z), pe_math.Vec3.unit_x())
+    SkyArc {
+        mid: y * source.y
+        swing: std.f32.sqrt(pe_math.f32_max(1.0f32 - y * y, 0.0f32)) * az.dot(source)
+    }
+}
+
+@deterministic @inline
+priv fn SkyArc.mu(a: SkyArc, q: f32) -> f32 { pe_math.f32_clamp(a.mid + a.swing * q, -1.0f32, 1.0f32) }
+
+@deterministic @inline
+priv fn SkyArc.coord(a: SkyArc, mu: f32) -> f32 { pe_math.f32_clamp((mu - a.mid) / pe_math.f32_max(a.swing, 1.0e-6f32), -1.0f32, 1.0f32) }
+
+@deterministic
+@inline
+priv fn sky_fraction(t: pe_math.Vec3, trans: pe_math.Vec3) -> pe_math.Vec3 {
+    let fx = if t.x < 0.001f32 { 1.0f32 - t.x * 0.5f32 } else { (1.0f32 - trans.x) / pe_math.f32_max(t.x, 0.00001f32) }
+    let fy = if t.y < 0.001f32 { 1.0f32 - t.y * 0.5f32 } else { (1.0f32 - trans.y) / pe_math.f32_max(t.y, 0.00001f32) }
+    let fz = if t.z < 0.001f32 { 1.0f32 - t.z * 0.5f32 } else { (1.0f32 - trans.z) / pe_math.f32_max(t.z, 0.00001f32) }
+    pe_math.Vec3.new(fx, fy, fz)
+}
+
+@deterministic
+priv fn integrate_sky_row_exact(o: Optics, c: Spectrum, s: SkySource, y: f32, q: SkyQuality) -> SkyRow {
+    let out = SkyRow.empty()
+    out.y = y
+    let (n, light_steps, _) = q.steps()
+    let r = o.planet_radius_m + s.altitude
+    let step = sky_path(o, s.altitude, y) / (n * n).to_f32()
+    let solar = SkyArc.new(y, s.primary, s.sun)
+    let lunar = SkyArc.new(y, s.primary, s.moon)
+    let qs: [f32; 3] = [-1.0f32, 0.0f32, 1.0f32]
+    for i in 0u32..n {
+        let ds = (2u32 * i + 1u32).to_f32() * step
+        let t = (i * i).to_f32() * step + 0.5f32 * ds
+        let h = s.altitude + sky_rise(r, y, t)
+        let column = sky_density(o, h).scale(ds)
+        let tau = c.tau(column)
+        let tr = vec3_exp(tau.neg())
+        let weight = out.transmittance.mul(sky_fraction(tau, tr))
+        let seg = SkyBeam {
+            ray: weight.scale(column.x).mul(c.molecular)
+            particles: weight.scale(column.y).mul(c.aerosol).scale(o.aerosol_albedo)
+        }
+        out.transmittance = out.transmittance.mul(tr)
+        out.incoming = out.incoming.add(seg.ray.add(seg.particles))
+        let inv_r = 1.0f32 / (o.planet_radius_m + h)
+        for k in 0u64..3u64 {
+            let qv = qs[k]
+            if s.sun.y > -0.66f32 {
+                let mu = solar.mu(qv)
+                let local = pe_math.f32_clamp((s.sun.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let e = s.solar_energy.mul(sky_transmission(o, c, h, local, light_steps))
+                out.sun[k].add_weighted(seg, e)
+            }
+            if s.moon.y > -0.66f32 && s.lunar_energy.max_element() > 1.0e-6f32 {
+                let mu = lunar.mu(qv)
+                let local = pe_math.f32_clamp((s.moon.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let e = s.lunar_energy.mul(sky_transmission(o, c, h, local, light_steps))
+                out.moon[k].add_weighted(seg, e)
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn integrate_sky_row_with_air(o: Optics, c: Spectrum, s: SkySource, y: f32, q: SkyQuality, air: Air) -> SkyRow {
+    let out = SkyRow.empty()
+    out.y = y
+    let (n, _, _) = q.steps()
+    let r = o.planet_radius_m + s.altitude
+    let step = sky_path(o, s.altitude, y) / (n * n).to_f32()
+    let solar = SkyArc.new(y, s.primary, s.sun)
+    let lunar = SkyArc.new(y, s.primary, s.moon)
+    let qs: [f32; 3] = [-1.0f32, 0.0f32, 1.0f32]
+    for i in 0u32..n {
+        let ds = (2u32 * i + 1u32).to_f32() * step
+        let t = (i * i).to_f32() * step + 0.5f32 * ds
+        let h = s.altitude + sky_rise(r, y, t)
+        let column = sky_density(o, h).scale(ds)
+        let tau = c.tau(column)
+        let tr = vec3_exp(tau.neg())
+        let weight = out.transmittance.mul(sky_fraction(tau, tr))
+        let seg = SkyBeam {
+            ray: weight.scale(column.x).mul(c.molecular)
+            particles: weight.scale(column.y).mul(c.aerosol).scale(o.aerosol_albedo)
+        }
+        out.transmittance = out.transmittance.mul(tr)
+        out.incoming = out.incoming.add(seg.ray.add(seg.particles))
+        let inv_r = 1.0f32 / (o.planet_radius_m + h)
+        for k in 0u64..3u64 {
+            let qv = qs[k]
+            if s.sun.y > -0.66f32 {
+                let mu = solar.mu(qv)
+                let local = pe_math.f32_clamp((s.sun.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let e = s.solar_energy.mul(air.transmission(o, h, local))
+                out.sun[k].add_weighted(seg, e)
+            }
+            if s.moon.y > -0.66f32 && s.lunar_energy.max_element() > 1.0e-6f32 {
+                let mu = lunar.mu(qv)
+                let local = pe_math.f32_clamp((s.moon.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let e = s.lunar_energy.mul(air.transmission(o, h, local))
+                out.moon[k].add_weighted(seg, e)
+            }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn SkyRow.light(row: SkyRow, o: Optics, s: SkySource, y: f32, mu: f32) -> pe_math.Vec3 {
+    let q = SkyArc.new(y, s.primary, s.primary).coord(mu)
+    let qa = std.f32.abs(q)
+    let end_idx: u64 = if q < 0.0f32 { 0u64 } else { 2u64 }
+    let sun_b = row.sun[1u64].lerp(row.sun[end_idx], qa)
+    let moon_b = row.moon[1u64].lerp(row.moon[end_idx], qa)
+    let sun_arc = SkyArc.new(y, s.primary, s.sun)
+    let moon_arc = SkyArc.new(y, s.primary, s.moon)
+    sun_b.weighted(o.aerosol_g, sun_arc.mu(q)).add(moon_b.weighted(o.aerosol_g, moon_arc.mu(q)))
+}
+
+pub struct SkyLookup {
+    pub size: [u32; 2]
+    pub pixels: Vec<pe_math.Vec4>
+    pub ambient: pe_math.Vec3
+    pub indirect: pe_math.Vec3
+    pub optical_depth: pe_math.Vec3
+    pub orders: u32
+}
+
+@deterministic
+pub fn SkyLookup.integrate(o: Optics, s: SkySource, q: SkyQuality, air: Option<Air>) -> SkyLookup {
+    let sz = q.size()
+    let width = sz[0u64]
+    let height = sz[1u64]
+    let c = Spectrum.new(o)
+    let n_f = (height - 1u32).to_f32()
+    let rows = Vec.filled<SkyRow>(height.to_u64(), SkyRow.empty())
+    let h64 = height.to_u64()
+    match air {
+        .Some(a) => {
+            for k in 0u64..h64 {
+                let u = k.to_f32() / n_f
+                rows[k] = integrate_sky_row_with_air(o, c, s, u * u, q, a)
+            }
+        }
+        .None => {
+            // Exact offline/reference sky raymarch parallelized cleanly via `SimPool`.
+            std.sync.SimPool.par_chunks_mut<SkyRow>(
+                mut rows.items.slice_mut(0u64, h64),
+                4u64,
+                |chunk_idx, mut slice| {
+                    let base = chunk_idx * 4u64
+                    for off in 0u64..slice.len() {
+                        let k = base + off
+                        let u = k.to_f32() / n_f
+                        slice[off] = integrate_sky_row_exact(o, c, s, u * u, q)
+                    }
+                },
+            )
+        }
+    }
+
+    let az_nodes: [f32; 8] = [
+        -0.98078525f32, -0.8314696f32, -0.55557024f32, -0.19509032f32,
+        0.19509032f32, 0.55557024f32, 0.8314696f32, 0.98078525f32,
+    ]
+    let average = pe_math.Vec3.zero()
+    let feedback = pe_math.Vec3.zero()
+    for k in 0u64..h64 {
+        let row = rows[k]
+        let y = row.y
+        let u = k.to_f32() / n_f
+        let a = pe_math.f32_max(u - 0.5f32 / n_f, 0.0f32)
+        let b = pe_math.f32_min(u + 0.5f32 / n_f, 1.0f32)
+        let weight = b * b - a * a
+        let arc = SkyArc.new(y, s.primary, s.primary)
+        let integral = pe_math.Vec3.zero()
+        for ai in 0u64..8u64 {
+            integral = integral.add(row.light(o, s, y, arc.mu(az_nodes[ai])))
+        }
+        average = average.add(integral.scale(weight / 8.0f32))
+        feedback = feedback.add(row.incoming.scale(weight))
+    }
+
+    let albedo = pe_math.Vec3.from_array(o.ground_albedo)
+    let ground = s.direct.scale(pe_math.f32_max(s.primary.y, 0.0f32) * INV_PI)
+    let mean = average.add(ground.add(average).mul(albedo)).scale(0.5f32)
+    let source_ms = pe_math.Vec3.zero()
+    let (_, _, orders) = q.steps()
+    for _ in 1u32..orders {
+        source_ms = source_ms.add(mean)
+        mean = mean.mul(feedback).mul(pe_math.Vec3.one().add(albedo)).scale(0.5f32)
+    }
+    let indirect = source_ms.mul(feedback)
+    let airglow = pe_math.Vec3.new(0.003f32, 0.005f32, 0.010f32)
+        .scale((1.0f32 - sky_smooth(-0.25f32, 0.0f32, s.sun.y)) * pe_math.f32_min(o.night_gain / 18000.0f32, 2.0f32))
+
+    let w64 = width.to_u64()
+    let pixels = Vec.with_capacity<pe_math.Vec4>(w64 * h64)
+    let zero_v = pe_math.Vec3.zero()
+    let max_v = pe_math.Vec3.splat(65000.0f32)
+    for k in 0u64..h64 {
+        let row = rows[k]
+        let y = row.y
+        for i in 0u64..w64 {
+            let u = i.to_f32() / (width - 1u32).to_f32()
+            let mu = 1.0f32 - 2.0f32 * u * u
+            let first = row.light(o, s, y, mu)
+            let sum = first.add(row.incoming.mul(source_ms)).add(airglow)
+            let clamped = sum.max(zero_v).min(max_v)
+            pixels.push(clamped.extend(luma(row.transmittance)))
+        }
+    }
+    SkyLookup {
+        size: sz
+        pixels: move pixels
+        ambient: average.add(indirect).add(airglow)
+        indirect
+        optical_depth: c.tau(sky_lengths(o, s.altitude, 1.0f32, 40u32))
+        orders
+    }
+}
+
+@deterministic
+pub fn SkyLookup.sample(lk: SkyLookup, d: pe_math.Vec3, primary: pe_math.Vec3) -> pe_math.Vec4 {
+    let v = vec3_normalize_or(d, pe_math.Vec3.unit_y())
+    let w = lk.size[0u64]
+    let h = lk.size[1u64]
+    let x = std.f32.sqrt(pe_math.f32_clamp((1.0f32 - v.dot(primary)) * 0.5f32, 0.0f32, 1.0f32)) * (w - 1u32).to_f32()
+    let y = std.f32.sqrt(pe_math.f32_clamp(v.y, 0.0f32, 1.0f32)) * (h - 1u32).to_f32()
+    let i = x.to_u32()
+    let j = y.to_u32()
+    let i1 = if i + 1u32 < w { i + 1u32 } else { w - 1u32 }
+    let j1 = if j + 1u32 < h { j + 1u32 } else { h - 1u32 }
+    let fx = x - i.to_f32()
+    let fy = y - j.to_f32()
+    let r0 = lk.pixels[(j * w + i).to_u64()].lerp(lk.pixels[(j * w + i1).to_u64()], fx)
+    let r1 = lk.pixels[(j1 * w + i).to_u64()].lerp(lk.pixels[(j1 * w + i1).to_u64()], fx)
+    r0.lerp(r1, fy)
+}
+
+/// Packs `SkyLookup.pixels` into IEEE-754 `rgba16float` bytes (8 bytes/pixel) matching `dome/solver.rs`.
+@deterministic
+pub fn SkyLookup.encode_rgba16f_bytes(lk: SkyLookup) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(lk.pixels.len() * 8u64)
+    for i in 0u64..lk.pixels.len() {
+        let p = lk.pixels[i]
+        out.push_u16_le(pe_math.f16_from_f32(p.x))
+        out.push_u16_le(pe_math.f16_from_f32(p.y))
+        out.push_u16_le(pe_math.f16_from_f32(p.z))
+        out.push_u16_le(pe_math.f16_from_f32(p.w))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Aerial Perspective, Dark Exposure, Direct & Ambient Gains
+// ============================================================================
+
+@deterministic
+pub fn aerial(o: Optics, w: Weather) -> pe_math.Vec4 {
+    let wet = 1.0f32 + 0.65f32 * w.rain
+    pe_math.Vec4.new(
+        0.0015f32 * w.fog * wet,
+        o.fog_height_m,
+        o.sea_level_m,
+        0.0011f32 * w.fog * wet + 0.008f32 * w.snow,
+    )
+}
+
+@deterministic
+pub fn optical_depth(origin: pe_math.Vec3, p: pe_math.Vec3, a: pe_math.Vec4) -> f32 {
+    let start = pe_math.f32_max(origin.y - a.z, 0.0f32) / a.y
+    let end = pe_math.f32_max(p.y - a.z, 0.0f32) / a.y
+    let span = std.f32.abs(start - end)
+    let mean = attenuation(pe_math.f32_min(start, end))
+        * (if span < 0.001f32 {
+            1.0f32 - span * 0.5f32
+        } else {
+            (1.0f32 - attenuation(span)) / span
+        })
+    origin.distance(p) * (a.x * mean + a.w)
+}
+
+@deterministic
+pub fn dark_exposure(o: Optics, s: SkySource) -> f32 {
+    let twilight = 1.0f32 - sky_smooth(-0.046f32, 0.035f32, s.sun.y)
+    std.f32.exp2(o.dark_exposure_stops * twilight)
+}
+
+@deterministic
+pub fn direct_light(s: SkySource, w: Weather) -> pe_math.Vec3 {
+    s.direct.scale(1.0f32 - 0.21f32 * w.rain - 0.14f32 * w.snow)
+}
+
+@deterministic
+pub fn ambient_gain(w: Weather) -> f32 {
+    1.0f32 - 0.18f32 * w.rain - 0.11f32 * w.snow
+}
+
+// ============================================================================
+// Planet-Scale Resolved Clouds (`crates/world/src/climate/clouds.rs`)
+// ============================================================================
+
+@deterministic
+pub fn clouds_permitted(env: SkyEnvironment) -> bool {
+    if env.clouds is .Some(c) {
+        if c.enabled is .Some(en) { return en }
+    }
+    !env.has_authored_sky
+}
+
+@deterministic
+pub fn ResolvedClouds.resolve(env: SkyEnvironment, w: Weather) -> ResolvedClouds {
+    let optics = env.optics ?? Optics.default()
+    let cfg = env.clouds ?? Clouds.default()
+    let coverage = pe_math.f32_clamp(w.clouds, 0.0f32, 1.0f32)
+    let cloud_type = pe_math.f32_clamp(w.cloud_type ?? cfg.cloud_type, 0.0f32, 1.0f32)
+    let density = pe_math.f32_clamp(w.cloud_density ?? cfg.density, 0.0f32, 4.0f32)
+    let cirrus = pe_math.f32_clamp(w.cirrus ?? cfg.cirrus, 0.0f32, 1.0f32)
+    let planet_radius = cfg.planet_radius ?? optics.planet_radius_m
+    let perm = clouds_permitted(env)
+    let has_cumulus = coverage > 0.0001f32 && density > 0.0001f32
+    let cirrus_active = perm && cirrus > 0.0001f32
+    let active = perm && (has_cumulus || cirrus_active)
+    let shadow_active = active && has_cumulus && cfg.shadows.strength > 0.0001f32
+    let sky_coupled = active && !env.has_authored_sky
+    ResolvedClouds {
+        active, shadow_active, cirrus_active, sky_coupled,
+        sea_level: optics.sea_level_m, planet_radius,
+        base_altitude: cfg.base_altitude, thickness: cfg.thickness,
+        coverage, cloud_type, density, detail: cfg.detail,
+        erosion: cfg.erosion, curl: cfg.curl, anvil: cfg.anvil,
+        cirrus, cirrus_altitude: cfg.cirrus_altitude,
+        multi_scatter: cfg.multi_scatter, silver_lining: cfg.silver_lining,
+        wind: cfg.wind, evolution: cfg.evolution, seed: cfg.seed,
+        shadows: cfg.shadows,
+    }
+}
+
+@deterministic
+pub fn ResolvedClouds.overcast_factor(rc: ResolvedClouds) -> f32 {
+    if !rc.active { return 0.0f32 }
+    let cumulus = pe_math.f32_clamp(
+        rc.coverage * (0.55f32 + 0.45f32 * pe_math.f32_clamp(rc.density * 0.5f32, 0.0f32, 1.0f32)),
+        0.0f32, 1.0f32,
+    )
+    let cirrus = rc.cirrus * 0.22f32
+    pe_math.f32_clamp(cumulus + cirrus * (1.0f32 - cumulus), 0.0f32, 1.0f32)
+}
+
+@deterministic
+pub fn ResolvedClouds.drawn_cover(rc: ResolvedClouds) -> f32 {
+    if !rc.active { return 0.0f32 }
+    let place = pe_math.f32_clamp(
+        0.575f32 - (1.0f32 - rc.coverage) * 1.05f32 + sky_smooth(0.82f32, 1.0f32, rc.coverage) * 0.45f32,
+        0.0f32, 1.0f32,
+    )
+    let threshold = (1.0f32 - place) * (0.82f32 - 0.27f32 * rc.erosion)
+    let opaque = 1.0f32 - std.f32.exp(-rc.density * (1.35f32 + 1.65f32 * rc.cloud_type) * 1.5f32)
+    sky_smooth(0.56f32, 0.0f32, threshold) * opaque
+}
+
+@deterministic
+pub fn ResolvedClouds.mean_transmittance(rc: ResolvedClouds, sin_elev: f32) -> f32 {
+    if !rc.active || sin_elev <= 0.0f32 { return 1.0f32 }
+    let path_factor = 1.0f32 / pe_math.f32_clamp(sin_elev, 0.12f32, 1.0f32)
+    let tau = rc.coverage * rc.density * (0.42f32 + 0.55f32 * rc.cloud_type) * path_factor
+        + rc.cirrus * 0.14f32 * path_factor
+    let direct_t = std.f32.exp(-tau)
+    let multi = 0.28f32 * pe_math.f32_clamp(rc.multi_scatter, 0.0f32, 2.0f32) * std.f32.exp(-tau * 0.24f32)
+    pe_math.f32_clamp(direct_t + multi, 0.08f32, 1.0f32)
+}
+
+// ============================================================================
+// 9-Band Spherical Harmonics (`sky_diffuse`) — Exact `dome/solver.rs` Parity
+// ============================================================================
+
+/// Exact 9 real spherical harmonic basis terms matching `crates/art/src/radiance.rs::basis`
+/// and `crates/render/src/shaders/global.wgsl`.
+@deterministic
+@inline
+pub fn sh_basis(n: pe_math.Vec3) -> [f32; 9] {
+    let x = n.x
+    let y = n.y
+    let z = n.z
+    [
+        1.0f32,
+        x,
+        y,
+        z,
+        x * y,
+        y * z,
+        z * x,
+        3.0f32 * y * y - 1.0f32,
+        x * x - z * z,
+    ]
+}
+
+/// Evaluates cosine-weighted diffuse irradiance from 9 SH bands along normal `n`.
+@deterministic
+pub fn sh_eval_diffuse(bands: [pe_math.Vec4; 9], n: pe_math.Vec3) -> pe_math.Vec3 {
+    let terms = sh_basis(n)
+    let rgb = pe_math.Vec3.zero()
+    for i in 0u64..9u64 {
+        rgb = rgb.add(bands[i].truncate().scale(terms[i]))
+    }
+    rgb.max(pe_math.Vec3.zero())
+}
+
+/// Projects clear sky + cloud deck + ground bounce into 9 SH bands (matching `dome/solver.rs::cloud_diffuse`).
+@deterministic
+pub fn project_cloud_diffuse(
+    lk: SkyLookup,
+    o: Optics,
+    s: SkySource,
+    clouds: ResolvedClouds,
+) -> [pe_math.Vec4; 9] {
+    let ground_albedo = pe_math.Vec3.from_array(o.ground_albedo)
+    let mean_sun_t = clouds.mean_transmittance(s.primary.y)
+    let overcast = clouds.overcast_factor()
+    let ground_rad = ground_albedo.mul(
+        s.direct.scale(mean_sun_t * pe_math.f32_max(s.primary.y, 0.0f32) * INV_PI)
+            .add(lk.ambient.scale(1.0f32 - 0.22f32 * overcast)),
+    )
+    let sums: [pe_math.DVec3; 9] = [
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+    ]
+    let n: u64 = 64u64
+    for i in 0u64..n {
+        let y = 1.0f32 - 2.0f32 * (i.to_f32() + 0.5f32) / n.to_f32()
+        let r = std.f32.sqrt(pe_math.f32_max(1.0f32 - y * y, 0.0f32))
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * GOLDEN_ANGLE)
+        let dir = pe_math.Vec3.new(cs * r, y, sn * r)
+        let rad_v = if dir.y < 0.0f32 {
+            ground_rad
+        } else {
+            let clear = lk.sample(dir, s.primary).truncate()
+            let slant = 1.0f32 / pe_math.f32_clamp(dir.y, 0.12f32, 1.0f32)
+            let cum_alpha = clouds.coverage
+                * (1.0f32 - std.f32.exp(-clouds.density * (1.35f32 + 1.65f32 * clouds.cloud_type) * slant))
+            let cir_alpha = clouds.cirrus * (1.0f32 - std.f32.exp(-0.32f32 * slant))
+            let alpha = pe_math.f32_clamp(cum_alpha + cir_alpha * (1.0f32 - cum_alpha), 0.0f32, 1.0f32)
+            let mu = pe_math.f32_clamp(dir.dot(s.primary), -1.0f32, 1.0f32)
+            let p2 = (0.5f32 + 0.5f32 * mu) * (0.5f32 + 0.5f32 * mu)
+            let p4 = p2 * p2
+            let ph = 0.22f32
+                + 0.36f32 * pe_math.f32_clamp(clouds.multi_scatter, 0.0f32, 2.0f32)
+                + 0.38f32 * pe_math.f32_clamp(clouds.silver_lining, 0.0f32, 2.0f32) * p4
+            let cloud_sun = s.direct.scale(mean_sun_t * ph * (0.45f32 + 0.55f32 * dir.y))
+            let cloud_amb = lk.ambient.scale(0.52f32 + 0.42f32 * dir.y).add(ground_rad.scale(0.24f32))
+            let cloud_lit = cloud_sun.add(cloud_amb).scale(1.0f32 - 0.22f32 * overcast * (1.0f32 - dir.y))
+            clear.scale(1.0f32 - alpha).add(cloud_lit.scale(alpha))
+        }
+        let rad = rad_v.as_dvec3()
+        let b = sh_basis(dir)
+        for k in 0u64..9u64 {
+            sums[k] = sums[k].add(rad.scale(b[k].to_f64()))
+        }
+    }
+    let norms: [f64; 9] = [1.0, 2.0, 2.0, 2.0, 3.75, 3.75, 3.75, 0.3125, 0.9375]
+    let z = pe_math.Vec4.zero()
+    let out: [pe_math.Vec4; 9] = [z, z, z, z, z, z, z, z, z]
+    for k in 0u64..9u64 {
+        out[k] = sums[k].scale(norms[k] / n.to_f64()).as_vec3().extend(0.0f32)
+    }
+    out
+}
+
+/// Projects drawn cloud cover into 9 SH bands + upper hemisphere mean (matching `dome/solver.rs::drawn_diffuse`).
+@deterministic
+pub fn project_drawn_diffuse(
+    lk: SkyLookup,
+    o: Optics,
+    s: SkySource,
+    clouds: ResolvedClouds,
+) -> ([pe_math.Vec4; 9], pe_math.Vec3) {
+    let cover = clouds.drawn_cover()
+    let through = clouds.mean_transmittance(s.primary.y)
+    let ground_albedo = pe_math.Vec3.from_array(o.ground_albedo)
+    let sun = s.direct.scale(pe_math.f32_max(s.primary.y, 0.0f32) * INV_PI)
+    let ground_rad = ground_albedo.mul(
+        sun.scale(1.0f32 - cover * (1.0f32 - through))
+            .add(lk.ambient.scale(1.0f32 - 0.22f32 * cover)),
+    )
+    let sums: [pe_math.DVec3; 9] = [
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+        pe_math.DVec3.zero(), pe_math.DVec3.zero(), pe_math.DVec3.zero(),
+    ]
+    let upper = pe_math.Vec3.zero()
+    let n: u64 = 256u64
+    for i in 0u64..n {
+        let y = 1.0f32 - 2.0f32 * (i.to_f32() + 0.5f32) / n.to_f32()
+        let r = std.f32.sqrt(pe_math.f32_max(1.0f32 - y * y, 0.0f32))
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * GOLDEN_ANGLE)
+        let dir = pe_math.Vec3.new(cs * r, y, sn * r)
+        let rad_v = if dir.y < 0.0f32 {
+            ground_rad
+        } else {
+            let clear = lk.sample(dir, s.primary).truncate()
+            let cloud = sun.scale(through * 0.24f32 * (0.45f32 + 0.55f32 * dir.y))
+                .add(lk.ambient.scale(0.52f32 + 0.42f32 * dir.y))
+                .add(ground_rad.scale(0.24f32))
+            let rad = clear.lerp(cloud, cover)
+            upper = upper.add(rad.scale(2.0f32 / n.to_f32()))
+            rad
+        }
+        let rad = rad_v.as_dvec3()
+        let b = sh_basis(dir)
+        for k in 0u64..9u64 {
+            sums[k] = sums[k].add(rad.scale(b[k].to_f64()))
+        }
+    }
+    let norms: [f64; 9] = [1.0, 2.0, 2.0, 2.0, 3.75, 3.75, 3.75, 0.3125, 0.9375]
+    let z = pe_math.Vec4.zero()
+    let out: [pe_math.Vec4; 9] = [z, z, z, z, z, z, z, z, z]
+    for k in 0u64..9u64 {
+        out[k] = sums[k].scale(norms[k] / n.to_f64()).as_vec3().extend(0.0f32)
+    }
+    (out, upper)
+}
+
+/// Complete physical sky illumination packet matching `crates/render/src/dome/solver.rs::Illumination`.
+@derive(Copy, Eq, Show)
+pub struct SkyIllumination {
+    pub sun: pe_math.Vec4
+    pub direct: pe_math.Vec4
+    pub solar: pe_math.Vec4
+    pub lunar: pe_math.Vec4
+    pub aerial: pe_math.Vec4
+    pub zenith: pe_math.Vec4
+    pub horizon: pe_math.Vec4
+    pub exposure_gain: f32
+    pub ambient_gain: f32
+    pub ambient_color: pe_math.Vec3
+    pub sky_diffuse: [pe_math.Vec4; 9]
+    pub source: SkySource
+}
+
+/// Cached procedural sky solver uniting `Air`, `SkyLookup`, SH `sky_diffuse`, zenith/horizon feeds.
+pub struct SkySolver {
+    pub quality: SkyQuality
+    pub air: Option<Air>
+    pub lookup: Option<SkyLookup>
+    pub cached_optics: Option<Optics>
+    pub cached_source: Option<SkySource>
+    pub updates: u32
+}
+
+pub fn SkySolver.new(quality: SkyQuality) -> SkySolver {
+    SkySolver {
+        quality
+        air: .None
+        lookup: .None
+        cached_optics: .None
+        cached_source: .None
+        updates: 0u32
+    }
+}
+
+@deterministic
+pub fn SkySolver.illuminate(
+    mut solver: SkySolver,
+    env: SkyEnvironment,
+    w: Weather,
+    eye: pe_math.Vec3,
+    seconds: f32,
+    offline: bool,
+) -> SkyIllumination {
+    let optics = env.optics ?? Optics.default()
+    let source = SkySource.evaluate(optics, w, eye.y, seconds, env.day_cycle)
+    let profile = if offline && (solver.quality is .Standard) { SkyQuality.Offline } else { solver.quality }
+
+    let canonical_alt = source.lookup_height(profile)
+    let needs_rebuild = match (solver.cached_optics, solver.cached_source) {
+        (.Some(co), .Some(cs)) => {
+            co != optics
+                || cs.altitude != canonical_alt
+                || cs.sun.y != source.sun.y
+                || cs.moon.y != source.moon.y
+                || cs.is_moon != source.is_moon
+                || cs.solar_energy != source.solar_energy
+                || cs.lunar_energy != source.lunar_energy
+        }
+        _ => true
+    }
+
+    if needs_rebuild || solver.lookup is .None {
+        let lookup_src = source.for_lookup(optics, w, seconds, env.day_cycle, profile)
+        let use_air = !(profile is .Offline)
+        if use_air {
+            let need_air = match solver.air {
+                .Some(a) => !a.fits(optics)
+                .None => true
+            }
+            if need_air {
+                solver.air = .Some(Air.new(optics))
+            }
+        }
+        let air_opt: Option<Air> = if use_air {
+            match solver.air {
+                .Some(a) => {
+                    let copy = Vec.with_capacity<pe_math.Vec3>(a.depth.len())
+                    for i in 0u64..a.depth.len() { copy.push(a.depth[i]) }
+                    .Some(Air { optics: a.optics, depth: move copy })
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let lk = SkyLookup.integrate(optics, lookup_src, profile, air_opt)
+        solver.lookup = .Some(move lk)
+        solver.cached_optics = .Some(optics)
+        solver.cached_source = .Some(lookup_src)
+        solver.updates += 1u32
+    }
+
+    let zero4 = pe_math.Vec4.zero()
+    let sky_diffuse: [pe_math.Vec4; 9] = [zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4, zero4]
+    let ambient_color = pe_math.Vec3.zero()
+    let zenith = pe_math.Vec4.zero()
+    let horizon = pe_math.Vec4.zero()
+    let resolved_clouds = ResolvedClouds.resolve(env, w)
+    if solver.lookup is .Some(lk) {
+        let clear_ambient = lk.ambient
+        zenith = lk.sample(pe_math.Vec3.unit_y(), source.primary)
+        let horiz_dir = vec3_normalize_or(pe_math.Vec3.new(source.primary.x, 0.0f32, source.primary.z), pe_math.Vec3.unit_x())
+        horizon = lk.sample(horiz_dir, source.primary)
+        if resolved_clouds.sky_coupled {
+            if env.drawn_light {
+                let (sh, upper) = project_drawn_diffuse(lk, optics, source, resolved_clouds)
+                sky_diffuse = sh
+                ambient_color = upper
+            } else {
+                let sh = project_cloud_diffuse(lk, optics, source, resolved_clouds)
+                sky_diffuse = sh
+                let cloud_mean = sh[0u64].truncate().max(pe_math.Vec3.zero())
+                ambient_color = clear_ambient.lerp(cloud_mean, 0.72f32)
+            }
+        } else {
+            ambient_color = clear_ambient
+        }
+    }
+
+    let dir_rgb = direct_light(source, w)
+    let amb_gain = ambient_gain(w)
+    let unattenuated = pe_math.f32_clamp(luma(ambient_color) * 4.0f32, 0.0f32, 1.25f32)
+    let sky_power = unattenuated * amb_gain
+    SkyIllumination {
+        sun: source.primary.extend(luma(dir_rgb))
+        direct: dir_rgb.extend(sky_power)
+        solar: source.sun.extend(source.solar_visibility)
+        lunar: source.moon.extend(source.phase)
+        aerial: aerial(optics, w)
+        zenith
+        horizon
+        exposure_gain: if !env.has_authored_sky { dark_exposure(optics, source) } else { 1.0f32 }
+        ambient_gain: amb_gain
+        ambient_color
+        sky_diffuse
+        source
+    }
+}

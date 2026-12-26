@@ -1,0 +1,79 @@
+/// Principal moments of a symmetric body-space inertia tensor.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/principal.rs` (`f51dca77f`).
+/// Both the native authoring planner and the runtime mass-separation solver use
+/// the same deterministic double-precision Jacobi basis backed by IEEE-754 `std.f64.sqrt`.
+namespace pe_vehicles
+
+/// Diagonalize a symmetric body-space inertia tensor `(Ixx, Iyy, Izz)` with
+/// off-diagonal cross terms `(Iyz, Izx, Ixy)` using Jacobi rotations.
+///
+/// The returned unit XYZW quaternion maps principal axes to the original body
+/// frame. Aligned tensors keep their identity basis without permuting axes.
+@deterministic
+pub fn principal_axes(d_in: [f64; 3], cross_in: [f64; 3]) -> Option<([f64; 3], [f64; 4])> {
+    let d: [f64; 3] = d_in
+    let cross: [f64; 3] = cross_in
+    let q: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    for i in 0u64..3u64 {
+        if !std.f64.is_finite(d[i]) || d[i] <= 0.0 { return .None }
+        if !std.f64.is_finite(cross[i]) { return .None }
+    }
+    let scale = f64_max(f64_max(d[0u64], d[1u64]), d[2u64])
+    for _iter in 0u64..8u64 {
+        let moved = false
+        for i in 0u64..3u64 {
+            let j = (i + 1u64) % 3u64
+            let k = (i + 2u64) % 3u64
+            let a = cross[k]
+            if std.f64.abs(a) <= 2.0e-15 * scale {
+                continue
+            }
+            moved = true
+            let r = (d[j] - d[i]) / (2.0 * a)
+            let sgn = if r < 0.0 { -1.0 } else { 1.0 }
+            let t = sgn / (std.f64.abs(r) + std.f64.sqrt(1.0 + r * r))
+            let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+            let s = t * c
+            d[i] = d[i] - a * t
+            d[j] = d[j] + a * t
+            let u = cross[j]
+            let v = cross[i]
+            cross[k] = 0.0
+            cross[j] = c * u - s * v
+            cross[i] = s * u + c * v
+            // Columns are multiplied by a rotation about +k by -atan(t).
+            let w = std.f64.sqrt(0.5 * (1.0 + c))
+            let z = -0.5 * s / w
+            let old = q
+            q[i] = w * old[i] + z * old[j]
+            q[j] = w * old[j] - z * old[i]
+            q[k] = w * old[k] + z * old[3u64]
+            q[3u64] = w * old[3u64] - z * old[k]
+        }
+        if !moved {
+            break
+        }
+    }
+    let total = d[0u64] + d[1u64] + d[2u64]
+    for i in 0u64..3u64 {
+        if !std.f64.is_finite(d[i]) || d[i] <= 0.0 || 2.0 * d[i] > total + 2.0e-6 * scale {
+            return .None
+        }
+        if std.f64.abs(cross[i]) > 5.0e-13 * scale {
+            return .None
+        }
+    }
+    let l2 = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+    if l2 < 0.99 || l2 >= 1.01 {
+        return .None
+    }
+    let norm = (if q[3u64] < 0.0 { -1.0 } else { 1.0 }) / std.f64.sqrt(l2)
+    let q_out: [f64; 4] = [
+        norm_f64(q[0u64] * norm),
+        norm_f64(q[1u64] * norm),
+        norm_f64(q[2u64] * norm),
+        norm_f64(q[3u64] * norm),
+    ]
+    .Some((d, q_out))
+}

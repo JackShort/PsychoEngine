@@ -1,0 +1,106 @@
+/// Dynamic lightning point light feed (`pe_plugin.LightFeed`).
+///
+/// 1:1 deterministic port of `plugins/atmosphere/src/lightning.rs` (`f51dca77f`).
+/// Emits active strike point lights directly into PsychoEngine's core clustered lighting system.
+namespace pe_atmosphere
+
+pub const LIGHTNING_LIGHT_PRIORITY: u32 = 20u32
+pub const LIGHTNING_LIGHT_SCATTERING: f32 = 0.45f32
+
+@inline
+pub fn lightning_light_color() -> pe_math.Vec3 {
+    pe_math.Vec3.new(0.64f32, 0.78f32, 1.0f32)
+}
+
+@deterministic
+pub fn AtmosphereState.update_strikes(mut s: AtmosphereState, tick: u32) {
+    let active_f: f32 = if s.active { 1.0f32 } else { 0.0f32 }
+    let flash_gain = s.p[3u64][1u64]
+    for j in 0u64..s.n[EVENT].to_u64() {
+        let b = packet_at(s.p.view_of(), EVENT, j)
+        let elapsed = tick.to_f32() - s.p[b + 1u64][0u64]
+        let r2 = s.p[b + 2u64]
+        let v = r2[0u64]
+        let a = r2[1u64]
+        let d = r2[2u64]
+        let env = if elapsed < 0.0f32 {
+            0.0f32
+        } else if elapsed < a {
+            if a <= 0.0f32 { 1.0f32 } else { smooth(elapsed / a) }
+        } else {
+            1.0f32 - smooth((elapsed - a) / pe_math.f32_max(d, 1.0f32))
+        }
+        s.p[b + 1u64][3u64] = env * v * flash_gain * active_f
+    }
+}
+
+@deterministic
+pub fn AtmosphereState.update_bolts(mut s: AtmosphereState) {
+    let visible = s.active && (s.p[3u64][0u64].to_u32() & EFFECT_LIGHTNING) != 0u32
+    s.lights.clear()
+    let col = lightning_light_color()
+    for i in 0u64..s.n[EVENT].to_u64() {
+        let b = packet_at(s.p.view_of(), EVENT, i)
+        let r4 = s.p[b + 4u64]
+        let peak = r4[1u64]
+        if peak <= 0.0f32 {
+            s.p[b + 4u64][3u64] = 0.0f32
+            continue
+        }
+        let lumens = if visible { peak * s.p[b + 1u64][3u64] } else { 0.0f32 }
+        let previous_lumens = r4[3u64]
+        s.p[b + 4u64][3u64] = lumens
+        if lumens > 0.0f32 {
+            let pos = pe_math.Vec3.from_array(xyz(s.p[b]))
+            s.lights.push(pe_plugin.PluginLight {
+                id: s.p[b][3u64].to_u32()
+                priority: LIGHTNING_LIGHT_PRIORITY
+                position: pos
+                previous_position: pos
+                radius: r4[2u64]
+                color: col
+                lumens
+                previous_lumens
+                scattering: LIGHTNING_LIGHT_SCATTERING
+            })
+        }
+    }
+    s.light_count = s.lights.len().to_u32()
+}
+
+/// Rebuild `s.lights` from current packet rows without mutating `p[b + 4][3]`
+/// (used after binary `restore()` so `previous_lumens` remains exact).
+@deterministic
+pub fn AtmosphereState.rebuild_lights_readonly(mut s: AtmosphereState) {
+    let visible = s.active && (s.p[3u64][0u64].to_u32() & EFFECT_LIGHTNING) != 0u32
+    s.lights.clear()
+    let col = lightning_light_color()
+    for i in 0u64..s.n[EVENT].to_u64() {
+        let b = packet_at(s.p.view_of(), EVENT, i)
+        let r4 = s.p[b + 4u64]
+        let peak = r4[1u64]
+        let lumens = r4[3u64]
+        if visible && peak > 0.0f32 && lumens > 0.0f32 {
+            let pos = pe_math.Vec3.from_array(xyz(s.p[b]))
+            s.lights.push(pe_plugin.PluginLight {
+                id: s.p[b][3u64].to_u32()
+                priority: LIGHTNING_LIGHT_PRIORITY
+                position: pos
+                previous_position: pos
+                radius: r4[2u64]
+                color: col
+                lumens
+                previous_lumens: lumens
+                scattering: LIGHTNING_LIGHT_SCATTERING
+            })
+        }
+    }
+    s.light_count = s.lights.len().to_u32()
+}
+
+@deterministic
+pub fn AtmosphereState.collect_active_lights(s: AtmosphereState, mut out: Vec<pe_plugin.PluginLight>) {
+    for i in 0u64..s.lights.len() {
+        out.push(s.lights[i])
+    }
+}

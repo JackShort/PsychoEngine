@@ -1,0 +1,251 @@
+/// Species trait profiles shared across all live plots (`Traits`, `SpeciesBook`).
+/// Public slot numbers are one-based (`>= 1`). Guild is the dispersal niche (`1..=4`).
+///
+/// 1:1 port of `plugins/vegetation/src/traits.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_vegetation
+
+pub const TRAITS_CAP: u64 = MAX_SPECIES
+
+@derive(Eq, Show)
+pub struct Traits {
+    pub species: u32
+    pub guild: u32
+    pub days: u32
+    pub height: f32
+    pub radius: f32
+    pub winter: f32
+    pub open: [f32; 2]
+    pub shed: [f32; 2]
+    pub flower: [f32; 2]
+    pub stages: [f32; 4]
+    pub summer: [f32; 3]
+    pub autumn: [f32; 3]
+}
+
+pub fn Traits.clone_val(t: Traits) -> Traits {
+    Traits {
+        species: t.species, guild: t.guild, days: t.days, height: t.height, radius: t.radius,
+        winter: t.winter, open: t.open, shed: t.shed, flower: t.flower,
+        stages: t.stages, summer: t.summer, autumn: t.autumn,
+    }
+}
+
+@deterministic @inline
+priv fn traits_ease(t: f32) -> f32 {
+    let v = unit(t)
+    v * v * (3.0f32 - 2.0f32 * v)
+}
+
+pub fn Traits.empty() -> Traits {
+    Traits {
+        species: 0u32
+        guild: 0u32
+        days: 1u32
+        height: 0.0f32
+        radius: 0.0f32
+        winter: 0.0f32
+        open: [0.0f32, 0.0f32]
+        shed: [0.0f32, 0.0f32]
+        flower: [0.0f32, 0.0f32]
+        stages: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        summer: [0.0f32, 0.0f32, 0.0f32]
+        autumn: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn Traits.from_profile(cfg: SpeciesProfileConfig) -> Option<Traits> {
+    if (try cfg.validate("species")).is_err() {
+        return .None
+    }
+    .Some(Traits {
+        species: cfg.species
+        guild: cfg.guild
+        days: cfg.mature_days
+        height: cfg.height_m
+        radius: cfg.radius_m
+        winter: cfg.winter_cover
+        open: cfg.leaf_on
+        shed: cfg.leaf_off
+        flower: cfg.flower
+        stages: cfg.size_at_quarters
+        summer: cfg.summer_color
+        autumn: cfg.fall_color
+    })
+}
+
+@deterministic
+pub fn Traits.is_valid(t: Traits) -> bool {
+    t.species >= 5u32
+        && t.guild >= 1u32 && t.guild <= 4u32
+        && t.days >= 1u32 && t.days <= 365_000u32
+        && valid_range(t.height, 0.02f32, 120.0f32)
+        && valid_range(t.radius, 0.01f32, 30.0f32)
+        && valid_range(t.winter, 0.0f32, 1.0f32)
+        && valid_vec2(t.open, 0.0f32, 364.0f32)
+        && valid_vec2(t.shed, 0.0f32, 364.0f32)
+        && valid_vec2(t.flower, 0.0f32, 364.0f32)
+        && t.open[1u64] > t.open[0u64]
+        && t.shed[1u64] > t.shed[0u64]
+        && t.shed[0u64] >= t.open[1u64]
+        && t.flower[1u64] >= t.flower[0u64]
+        && valid_vec4(t.stages, 0.05f32, 1.0f32)
+        && t.stages[1u64] >= t.stages[0u64]
+        && t.stages[2u64] >= t.stages[1u64]
+        && t.stages[3u64] >= t.stages[2u64]
+        && valid_vec3(t.summer, 0.0f32, 4.0f32)
+        && valid_vec3(t.autumn, 0.0f32, 4.0f32)
+}
+
+@deterministic
+pub fn Traits.size(t: Traits, age: u32) -> f32 {
+    let years = 4.0f32 * unit(age.to_f32() / t.days.to_f32())
+    let raw_i = years.to_u64()
+    let i: u64 = if raw_i > 3u64 { 3u64 } else { raw_i }
+    let a = if i == 0u64 { 0.05f32 } else { t.stages[i - 1u64] }
+    a + (t.stages[i] - a) * (years - i.to_f32())
+}
+
+@deterministic
+pub fn Traits.seasonal(t: Traits, mut p: Plant, day: u32) {
+    let d = day.to_f32()
+    let on = traits_ease((d - t.open[0u64]) / (t.open[1u64] - t.open[0u64]))
+    let off = traits_ease((d - t.shed[0u64]) / (t.shed[1u64] - t.shed[0u64]))
+    p.leaves = unit(
+        (t.winter + (1.0f32 - t.winter) * on * (1.0f32 - off)) * (0.44f32 + 0.56f32 * p.health)
+    )
+    let span = (t.flower[1u64] - t.flower[0u64]) * 0.16f32
+    let bloom = if span > 1.0f32 { span } else { 1.0f32 }
+    p.flowering = p.leaves
+        * traits_ease((d - t.flower[0u64]) / bloom)
+        * traits_ease((t.flower[1u64] - d) / bloom)
+        * unit(p.age.to_f32() * 3.0f32 / t.days.to_f32())
+}
+
+@deterministic
+pub fn Traits.tint(t: Traits, p: Plant, day: u32) -> [f32; 3] {
+    let phase = traits_ease(
+        (day.to_f32() - t.shed[0u64] + 21.0f32) / ((t.shed[1u64] - t.shed[0u64]) * 0.68f32 + 21.0f32)
+    )
+    let intensity = (0.78f32 + 0.22f32 * p.health) * (0.93f32 + 0.14f32 * p.variation)
+    [
+        (t.summer[0u64] + phase * (t.autumn[0u64] - t.summer[0u64])) * intensity,
+        (t.summer[1u64] + phase * (t.autumn[1u64] - t.summer[1u64])) * intensity,
+        (t.summer[2u64] + phase * (t.autumn[2u64] - t.summer[2u64])) * intensity,
+    ]
+}
+
+@deterministic
+pub fn Traits.next_day(t: Traits, day: u32) -> u32 {
+    let knots: [f32; 6] = [
+        t.open[0u64], t.open[1u64],
+        t.shed[0u64], t.shed[1u64],
+        t.flower[0u64], t.flower[1u64],
+    ]
+    let next: u32 = 730u32
+    for i in 0u64..6u64 {
+        let d = knots[i].to_u32()
+        let cand = if d <= day { d + 365u32 } else { d }
+        if cand < next { next = cand }
+    }
+    next % 365u32
+}
+
+/// Deterministic sorted map (`slot: u32 -> Traits`) matching Rust `BTreeMap<u32, Traits>`.
+@derive(Eq, Show)
+pub struct SpeciesBookEntry {
+    pub slot: u32
+    pub traits: Traits
+}
+
+pub fn SpeciesBookEntry.clone_val(e: SpeciesBookEntry) -> SpeciesBookEntry {
+    SpeciesBookEntry { slot: e.slot, traits: e.traits.clone_val() }
+}
+
+pub struct SpeciesBook {
+    pub entries: Vec<SpeciesBookEntry>
+}
+
+pub fn SpeciesBook.new() -> SpeciesBook {
+    SpeciesBook { entries: Vec.new<SpeciesBookEntry>() }
+}
+
+pub fn SpeciesBook.clone_val(b: SpeciesBook) -> SpeciesBook {
+    let out = Vec.with_capacity<SpeciesBookEntry>(b.entries.len())
+    for i in 0u64..b.entries.len() { out.push(b.entries[i].clone_val()) }
+    SpeciesBook { entries: move out }
+}
+
+@inline
+pub fn SpeciesBook.len(b: SpeciesBook) -> u64 {
+    b.entries.len()
+}
+
+pub fn SpeciesBook.get(b: SpeciesBook, slot: u32) -> Option<Traits> {
+    let lo: u64 = 0u64
+    let hi: u64 = b.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = b.entries[mid].slot
+        if k == slot { return .Some(b.entries[mid].traits.clone_val()) }
+        if k < slot { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn SpeciesBook.insert(mut b: SpeciesBook, slot: u32, move traits: Traits) {
+    let lo: u64 = 0u64
+    let hi: u64 = b.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = b.entries[mid].slot
+        if k == slot {
+            b.entries[mid].traits = move traits
+            return
+        }
+        if k < slot { lo = mid + 1u64 } else { hi = mid }
+    }
+    b.entries.push(SpeciesBookEntry { slot, traits: move traits })
+    let idx = b.entries.len() - 1u64
+    while idx > lo {
+        b.entries.swap(idx - 1u64, idx)
+        idx -= 1u64
+    }
+}
+
+pub fn SpeciesBook.active_count(b: SpeciesBook) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..b.entries.len() {
+        if b.entries[i].traits.species != 0u32 { n += 1u32 }
+    }
+    n
+}
+
+pub fn SpeciesBook.has_species_in_other_slot(b: SpeciesBook, slot: u32, species_id: u32) -> bool {
+    for i in 0u64..b.entries.len() {
+        let e = b.entries[i]
+        if e.slot != slot && e.traits.species == species_id { return true }
+    }
+    false
+}
+
+pub fn Plant.traits(p: Plant, book: SpeciesBook) -> Option<Traits> {
+    if p.profile == 0u32 || p.profile.to_u64() > TRAITS_CAP {
+        return .None
+    }
+    match book.get(p.profile) {
+        .Some(t) => if t.species != 0u32 { .Some(t) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn Plant.public_species(p: Plant, book: SpeciesBook) -> u32 {
+    if p.species == 0u32 {
+        0u32
+    } else {
+        match p.traits(book) {
+            .Some(t) => t.species
+            .None => p.species
+        }
+    }
+}

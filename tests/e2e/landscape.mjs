@@ -1,4 +1,4 @@
-// The ground of a landscape in a browser (highland.psy, docs/terrain.md).
+// The ground of a landscape in a browser (highland.venom, docs/terrain.md).
 // Seen straight down, a hole must show the floor of the room below it, and
 // painted ground its material. Along two even camera moves no part of the
 // picture may change in one step far more than in the steps beside it: that

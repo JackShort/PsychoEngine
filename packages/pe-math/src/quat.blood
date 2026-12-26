@@ -1,0 +1,230 @@
+/// Scalar IEEE-754 quaternions (`Quat`, `DQuat`) matching `glam` (`scalar-math` + `libm`).
+namespace pe_math
+
+// ---------------------------------------------------------------------------
+// Quat (f32)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+@inline pub fn Quat.identity() -> Quat { Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 } }
+@inline pub fn Quat.from_xyzw(x: f32, y: f32, z: f32, w: f32) -> Quat { Quat { x, y, z, w } }
+@inline pub fn Quat.from_array(a: [f32; 4]) -> Quat { Quat { x: a[0u64], y: a[1u64], z: a[2u64], w: a[3u64] } }
+@inline pub fn Quat.to_array(q: Quat) -> [f32; 4] { [q.x, q.y, q.z, q.w] }
+
+@inline
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: c }
+}
+
+@inline
+pub fn Quat.from_rotation_x(angle: f32) -> Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: s, y: 0.0f32, z: 0.0f32, w: c }
+}
+
+@inline
+pub fn Quat.from_rotation_y(angle: f32) -> Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: 0.0f32, y: s, z: 0.0f32, w: c }
+}
+
+@inline
+pub fn Quat.from_rotation_z(angle: f32) -> Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: 0.0f32, y: 0.0f32, z: s, w: c }
+}
+
+/// Intrinsic YXZ Euler rotation matching `glam::Quat::from_euler(EulerRot::YXZ, y, x, z)`.
+@inline
+pub fn Quat.from_euler_yxz(y: f32, x: f32, z: f32) -> Quat {
+    let (sy, cy) = std.f32.sin_cos(y * 0.5f32)
+    let (sx, cx) = std.f32.sin_cos(x * 0.5f32)
+    let (sz, cz) = std.f32.sin_cos(z * 0.5f32)
+    Quat {
+        x: cy * sx * cz + sy * cx * sz
+        y: sy * cx * cz - cy * sx * sz
+        z: cy * cx * sz - sy * sx * cz
+        w: cy * cx * cz + sy * sx * sz
+    }
+}
+
+@inline
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 {
+    (((a.x * b.x) + (a.y * b.y)) + (a.z * b.z)) + (a.w * b.w)
+}
+
+@inline pub fn Quat.length_squared(q: Quat) -> f32 { q.dot(q) }
+@inline pub fn Quat.length(q: Quat) -> f32 { std.f32.sqrt(q.dot(q)) }
+@inline pub fn Quat.conjugate(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+@inline
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let inv = 1.0f32 / q.length()
+    Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+@inline
+pub fn Quat.normalize_or_identity(q: Quat) -> Quat {
+    let inv = 1.0f32 / q.length()
+    if std.f32.is_finite(inv) && inv > 0.0f32 {
+        Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        Quat.identity()
+    }
+}
+
+@inline
+pub fn Quat.mul_quat(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+/// Exact `glam::Quat::mul_vec3` (`scalar-math`) IEEE-754 operation order.
+@inline
+pub fn Quat.mul_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let w = q.w
+    let b = Vec3 { x: q.x, y: q.y, z: q.z }
+    let b2 = b.dot(b)
+    let s0 = w * w - b2
+    let s1 = v.dot(b) * 2.0f32
+    let s2 = w * 2.0f32
+    let c = b.cross(v)
+    Vec3 {
+        x: (v.x * s0 + b.x * s1) + c.x * s2
+        y: (v.y * s0 + b.y * s1) + c.y * s2
+        z: (v.z * s0 + b.z * s1) + c.z * s2
+    }
+}
+
+pub fn Quat.slerp(a: Quat, b_in: Quat, s: f32) -> Quat {
+    let d = a.dot(b_in)
+    let b = if d < 0.0f32 {
+        Quat { x: -b_in.x, y: -b_in.y, z: -b_in.z, w: -b_in.w }
+    } else {
+        b_in
+    }
+    let dot = std.f32.abs(d)
+    if dot > 0.9995f32 {
+        let q = Quat {
+            x: a.x + (b.x - a.x) * s
+            y: a.y + (b.y - a.y) * s
+            z: a.z + (b.z - a.z) * s
+            w: a.w + (b.w - a.w) * s
+        }
+        return q.normalize()
+    }
+    let theta = std.f32.acos(f32_clamp(dot, -1.0f32, 1.0f32))
+    let sin_theta = std.f32.sin(theta)
+    let w1 = std.f32.sin((1.0f32 - s) * theta) / sin_theta
+    let w2 = std.f32.sin(s * theta) / sin_theta
+    Quat {
+        x: a.x * w1 + b.x * w2
+        y: a.y * w1 + b.y * w2
+        z: a.z * w1 + b.z * w2
+        w: a.w * w1 + b.w * w2
+    }
+}
+
+@inline
+pub fn Quat.is_finite(q: Quat) -> bool {
+    std.f32.is_finite(q.x) && std.f32.is_finite(q.y) && std.f32.is_finite(q.z) && std.f32.is_finite(q.w)
+}
+
+@inline
+pub fn Quat.as_dquat(q: Quat) -> DQuat {
+    DQuat { x: q.x.to_f64(), y: q.y.to_f64(), z: q.z.to_f64(), w: q.w.to_f64() }
+}
+
+// ---------------------------------------------------------------------------
+// DQuat (f64)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct DQuat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+@inline pub fn DQuat.identity() -> DQuat { DQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+@inline pub fn DQuat.from_xyzw(x: f64, y: f64, z: f64, w: f64) -> DQuat { DQuat { x, y, z, w } }
+@inline pub fn DQuat.from_array(a: [f64; 4]) -> DQuat { DQuat { x: a[0u64], y: a[1u64], z: a[2u64], w: a[3u64] } }
+@inline pub fn DQuat.to_array(q: DQuat) -> [f64; 4] { [q.x, q.y, q.z, q.w] }
+
+@inline
+pub fn DQuat.from_bits(b: [u64; 4]) -> DQuat {
+    DQuat {
+        x: std.f64.from_bits(b[0u64])
+        y: std.f64.from_bits(b[1u64])
+        z: std.f64.from_bits(b[2u64])
+        w: std.f64.from_bits(b[3u64])
+    }
+}
+
+@inline
+pub fn DQuat.to_bits(q: DQuat) -> [u64; 4] {
+    [
+        std.f64.to_bits(q.x),
+        std.f64.to_bits(q.y),
+        std.f64.to_bits(q.z),
+        std.f64.to_bits(q.w),
+    ]
+}
+
+/// Exact `glam::DQuat::from_axis_angle` (`scalar-math` + `libm`).
+@inline
+pub fn DQuat.from_axis_angle(axis: DVec3, angle: f64) -> DQuat {
+    let (s, c) = std.f64.sin_cos(angle * 0.5)
+    DQuat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: c }
+}
+
+@inline
+pub fn DQuat.dot(a: DQuat, b: DQuat) -> f64 {
+    (((a.x * b.x) + (a.y * b.y)) + (a.z * b.z)) + (a.w * b.w)
+}
+
+@inline pub fn DQuat.length_squared(q: DQuat) -> f64 { q.dot(q) }
+@inline pub fn DQuat.length(q: DQuat) -> f64 { std.f64.sqrt(q.dot(q)) }
+@inline pub fn DQuat.conjugate(q: DQuat) -> DQuat { DQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+/// Exact `glam::DQuat::normalize` (`scalar-math`): multiplies by `1.0 / length`.
+@inline
+pub fn DQuat.normalize(q: DQuat) -> DQuat {
+    let inv = 1.0 / q.length()
+    DQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+@inline
+pub fn DQuat.mul_quat(a: DQuat, b: DQuat) -> DQuat {
+    DQuat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+/// Exact `glam::DQuat::mul_vec3` (`scalar-math`) IEEE-754 operation order.
+@inline
+pub fn DQuat.mul_vec3(q: DQuat, v: DVec3) -> DVec3 {
+    let (ox, oy, oz) = quat_mul_vec3(q.x, q.y, q.z, q.w, v.x, v.y, v.z)
+    DVec3 { x: ox, y: oy, z: oz }
+}
+
+@inline
+pub fn DQuat.as_quat(q: DQuat) -> Quat {
+    Quat { x: q.x.to_f32(), y: q.y.to_f32(), z: q.z.to_f32(), w: q.w.to_f32() }
+}

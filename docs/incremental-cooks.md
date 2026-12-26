@@ -83,6 +83,17 @@ The same city on 25 December 2026, with pages that are named by their contents a
 | Full build after one office changed | 35 to 60 s | 17 to 34 s |
 | Pages that are new in such a build | 490 to 19,700, depending on the office | 490 |
 
+Since then each large model has [a file of its own](clustered-geometry.md#what-stays-in-memory) for what stays loaded of it. After office 20 changed, a build of this city has new:
+
+| | One foundation | A file for each office |
+| --- | --- | --- |
+| What stays loaded of all models | 94.7 MiB | 2.4 MiB |
+| Pages | 13.3 MiB | 13.9 MiB |
+| `scenery.json`, the list of all pages and models | 21.7 MiB | 21.8 MiB |
+| Everything | 139.7 MiB | 48.1 MiB |
+
+A first visit asks for 40 files more, for 0.3 MiB more. A scene without a model of that size asks for none.
+
 A build for browsers, with compressed copies of the pages, takes 69 to 82 s from nothing and 27 to 54 s when only the camera moved.
 
 What is left of preparing a changed scene is about 11 s here: 3.5 s for the levels of the changed model and reading those of the others, 2 s for putting the models together one after the other, 1 s for the triangles that rays see and 1 s for writing. Loading the pages and drawing takes another 7 to 11 s.

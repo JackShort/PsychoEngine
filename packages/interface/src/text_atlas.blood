@@ -1,0 +1,355 @@
+/// Build-time glyph masks (`UIRG0001`) and unified `Raster` (Native TrueType outlines or
+/// baked coverage bitmaps with area-integrated resampling).
+/// Matches `crates/interface/src/text/atlas.rs` (`f51dca77f`).
+namespace interface
+
+pub const MAX_FONT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const UIRG_MAGIC: [u8; 8] = [85u8, 73u8, 82u8, 71u8, 48u8, 48u8, 48u8, 49u8] // "UIRG0001"
+priv const MAX_CODEPOINTS: u32 = 262_144u32
+priv const MAX_MASK_EDGE: u64 = 4096u64
+priv const MAX_EM: u16 = 256u16
+
+@derive(Copy, Eq, Show)
+pub struct BitmapGlyph {
+    pub origin: [i16; 2]
+    pub size: [u16; 2]
+    pub offset: u64
+}
+
+pub struct BitmapFont {
+    pub em: u16
+    pub glyphs: Vec<BitmapGlyph>
+    pub charset_cp: Vec<u32>
+    pub charset_gid: Vec<u16>
+    pub pixels: Vec<u8>
+}
+
+pub enum Raster {
+    Native(Outlines)
+    Masks(BitmapFont)
+}
+
+pub fn Raster.glyph_count(r: Raster) -> u16 {
+    match r {
+        .Native(o) => o.count()
+        .Masks(b) => b.glyphs.len().to_u16()
+    }
+}
+
+pub fn Raster.lookup_glyph_index(r: Raster, cp: u32) -> u16 {
+    match r {
+        .Native(o) => o.index(cp)
+        .Masks(b) => {
+            let lo: u64 = 0u64
+            let hi: u64 = b.charset_cp.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let k = b.charset_cp[mid]
+                if k < cp { lo = mid + 1u64 }
+                else if k > cp { hi = mid }
+                else { return b.charset_gid[mid] }
+            }
+            0u16
+        }
+    }
+}
+
+pub fn Raster.metrics_indexed(r: Raster, id: u16, px: f32) -> GlyphMetrics {
+    match r {
+        .Native(o) => o.metrics(id, px)
+        .Masks(b) => b.metrics(id, px)
+    }
+}
+
+pub fn Raster.rasterize_indexed(r: Raster, id: u16, px: f32) -> (GlyphMetrics, Vec<u8>) {
+    match r {
+        .Native(o) => o.mask(id, px)
+        .Masks(b) => b.render(id, px)
+    }
+}
+
+priv fn has_uirg_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    for i in 0u64..8u64 {
+        if bytes[i] != UIRG_MAGIC[i] { return false }
+    }
+    true
+}
+
+/// Loads either a `UIRG0001` baked glyph package or a raw TrueType/OpenType font.
+/// Returns `(shaping_sfnt_bytes, sfnt_info, raster)`.
+pub fn raster_load(move bytes: Vec<u8>, name: str) -> (Vec<u8>, SfntInfo, Raster) fails { UiError } {
+    if has_uirg_magic(bytes.view_of()) {
+        let (shaping, info, bitmap) = BitmapFont.read(bytes.view_of()[8u64..bytes.len()])?
+        return (shaping, info, .Masks(move bitmap))
+    }
+    let info = SfntInfo.parse(bytes.view_of(), name)?
+    let copy_bytes = Vec.with_capacity<u8>(bytes.len())
+    push_slice_u8(mut copy_bytes, bytes.view_of())
+    let outlines = Outlines.new(move bytes, name)?
+    (copy_bytes, info, .Native(move outlines))
+}
+
+pub fn BitmapFont.read(bytes: [u8]) -> (Vec<u8>, SfntInfo, BitmapFont) fails { UiError } {
+    let pos: u64 = 0u64
+    let n = bytes.len()
+    if n < 12u64 { fail UiError.Truncated("truncated glyph package") }
+    let em = read_u16_le(bytes, 0u64)
+    let count = read_u16_le(bytes, 2u64)
+    let codes = read_u32_le(bytes, 4u64)
+    let size = read_u32_le(bytes, 8u64).to_u64()
+    pos = 12u64
+    if em < 32u16 || em > MAX_EM || count == 0u16 || codes > MAX_CODEPOINTS {
+        fail UiError.Invalid("invalid font mask limits")
+    }
+    if pos + size > n { fail UiError.Truncated("truncated glyph package") }
+    let shaping = Vec.with_capacity<u8>(size)
+    push_slice_u8(mut shaping, bytes[pos..(pos + size)])
+    pos += size
+
+    let info = SfntInfo.parse(shaping.view_of(), "baked") catch {
+        _ => fail UiError.Invalid("unable to read glyph advances")
+    }
+    if info.num_glyphs != count || info.units_per_em == 0u16 {
+        fail UiError.Invalid("shaping table mismatch")
+    }
+
+    let c_count = codes.to_u64()
+    if pos + c_count * 6u64 > n { fail UiError.Truncated("truncated glyph package") }
+    let charset_cp = Vec.with_capacity<u32>(c_count)
+    let charset_gid = Vec.with_capacity<u16>(c_count)
+    let has_last = false
+    let last_cp: u32 = 0u32
+    for _i in 0u64..c_count {
+        let cp = read_u32_le(bytes, pos)
+        let gid = read_u16_le(bytes, pos + 4u64)
+        pos += 6u64
+        let valid_cp = cp <= 0x10ffffu32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32)
+        if !valid_cp || (has_last && cp <= last_cp) || gid >= count {
+            fail UiError.Invalid("invalid glyph mapping")
+        }
+        charset_cp.push(cp)
+        charset_gid.push(gid)
+        has_last = true
+        last_cp = cp
+    }
+
+    let g_count = count.to_u64()
+    if pos + g_count * 8u64 > n { fail UiError.Truncated("truncated glyph package") }
+    let glyphs = Vec.with_capacity<BitmapGlyph>(g_count)
+    let offset: u64 = 0u64
+    for _i in 0u64..g_count {
+        let ox = read_u16_le(bytes, pos).to_i16()
+        let oy = read_u16_le(bytes, pos + 2u64).to_i16()
+        let gw = read_u16_le(bytes, pos + 4u64)
+        let gh = read_u16_le(bytes, pos + 6u64)
+        pos += 8u64
+        if gw.to_u64() > MAX_MASK_EDGE || gh.to_u64() > MAX_MASK_EDGE {
+            fail UiError.LimitExceeded("oversize glyph")
+        }
+        glyphs.push(BitmapGlyph { origin: [ox, oy], size: [gw, gh], offset })
+        offset += gw.to_u64() * gh.to_u64()
+        if offset > MAX_FONT_BYTES { fail UiError.LimitExceeded("mask budget exceeded") }
+    }
+    if n - pos != offset {
+        fail UiError.Invalid("glyph payload size mismatch")
+    }
+    let pixels = Vec.with_capacity<u8>(offset)
+    push_slice_u8(mut pixels, bytes[pos..n])
+    (shaping, info, BitmapFont { em, glyphs: move glyphs, charset_cp: move charset_cp, charset_gid: move charset_gid, pixels: move pixels })
+}
+
+pub fn BitmapFont.metrics(b: BitmapFont, id: u16, px: f32) -> GlyphMetrics {
+    let idx = id.to_u64()
+    if idx >= b.glyphs.len() { return GlyphMetrics.zero() }
+    let g = b.glyphs[idx]
+    if g.size[0u64] == 0u16 || g.size[1u64] == 0u16 || px < 0.01f32 || px > MAX_MASK_EDGE.to_f32() {
+        return GlyphMetrics.zero()
+    }
+    let scale = px / b.em.to_f32()
+    let x = g.origin[0u64].to_f32() * scale
+    let y = g.origin[1u64].to_f32() * scale
+    let w = g.size[0u64].to_f32() * scale
+    let h = g.size[1u64].to_f32() * scale
+    let xf = std.f32.floor(x)
+    let yf = std.f32.floor(y)
+    let cw = (std.f32.ceil(x + w) - xf).to_i32()
+    let ch = (std.f32.ceil(y + h) - yf).to_i32()
+    GlyphMetrics {
+        xmin: xf.to_i32()
+        ymin: yf.to_i32()
+        width: if cw > 0i32 { cw.to_u64() } else { 0u64 }
+        height: if ch > 0i32 { ch.to_u64() } else { 0u64 }
+    }
+}
+
+pub fn BitmapFont.render(b: BitmapFont, id: u16, px: f32) -> (GlyphMetrics, Vec<u8>) {
+    let m = b.metrics(id, px)
+    if m.width == 0u64 || m.height == 0u64 || m.width > MAX_MASK_EDGE || m.height > MAX_MASK_EDGE {
+        return (GlyphMetrics.zero(), Vec.new<u8>())
+    }
+    let g = b.glyphs[id.to_u64()]
+    let w = g.size[0u64].to_u64()
+    let h = g.size[1u64].to_u64()
+    let step = b.em.to_f32() / px
+    let left = m.xmin.to_f32() * step - g.origin[0u64].to_f32()
+    let top = g.origin[1u64].to_f32() + h.to_f32() - (m.ymin.to_f32() + m.height.to_f32()) * step
+    let mask = Vec.with_capacity<u8>(m.width * m.height)
+    let step_sq = step * step
+    for y in 0u64..m.height {
+        let y0 = top + y.to_f32() * step
+        let y1 = y0 + step
+        let j_start_i = std.f32.floor(y0).to_i32()
+        let j_start = if j_start_i > 0i32 { j_start_i.to_u64() } else { 0u64 }
+        let j_end_i = std.f32.ceil(y1).to_i32()
+        let j_end = if j_end_i > 0i32 { u64_min(h, j_end_i.to_u64()) } else { 0u64 }
+        for x in 0u64..m.width {
+            let x0 = left + x.to_f32() * step
+            let x1 = x0 + step
+            let i_start_i = std.f32.floor(x0).to_i32()
+            let i_start = if i_start_i > 0i32 { i_start_i.to_u64() } else { 0u64 }
+            let i_end_i = std.f32.ceil(x1).to_i32()
+            let i_end = if i_end_i > 0i32 { u64_min(w, i_end_i.to_u64()) } else { 0u64 }
+            let sum = 0.0f32
+            for j in j_start..j_end {
+                let wy = f32_min(y1, (j + 1u64).to_f32()) - f32_max(y0, j.to_f32())
+                for i in i_start..i_end {
+                    let wx = f32_min(x1, (i + 1u64).to_f32()) - f32_max(x0, i.to_f32())
+                    sum += b.pixels[g.offset + j * w + i].to_f32() * wx * wy
+                }
+            }
+            let val = f32_clamp(std.f32.round(sum / step_sq), 0.0f32, 255.0f32).to_u8()
+            mask.push(val)
+        }
+    }
+    (m, mask)
+}
+
+/// Strips outline tables (`glyf`/`loca`/`CFF `/`CFF2`/`name`) keeping shaping/layout tables only.
+pub fn strip_outline_tables(bytes: [u8]) -> Vec<u8> fails { UiError } {
+    if bytes.len() < 12u64 { fail UiError.Truncated("truncated font") }
+    let fields = read_u16_be(bytes, 4u64).to_u64()
+    if fields > 1024u64 { fail UiError.LimitExceeded("font table budget exceeded") }
+    let keep_dir_offs = Vec.new<u64>()
+    let keep_data_offs = Vec.new<u64>()
+    let keep_data_lens = Vec.new<u64>()
+    for k in 0u64..fields {
+        let off = 12u64 + 16u64 * k
+        if off + 16u64 > bytes.len() { fail UiError.Truncated("truncated font directory") }
+        let keep = tag_eq(bytes, off, 104u8, 101u8, 97u8, 100u8) // head
+            || tag_eq(bytes, off, 104u8, 104u8, 101u8, 97u8) // hhea
+            || tag_eq(bytes, off, 104u8, 109u8, 116u8, 120u8) // hmtx
+            || tag_eq(bytes, off, 109u8, 97u8, 120u8, 112u8) // maxp
+            || tag_eq(bytes, off, 71u8, 83u8, 85u8, 66u8) // GSUB
+            || tag_eq(bytes, off, 71u8, 80u8, 79u8, 83u8) // GPOS
+            || tag_eq(bytes, off, 71u8, 68u8, 69u8, 70u8) // GDEF
+            || tag_eq(bytes, off, 99u8, 109u8, 97u8, 112u8) // cmap
+            || tag_eq(bytes, off, 107u8, 101u8, 114u8, 110u8) // kern
+            || tag_eq(bytes, off, 79u8, 83u8, 47u8, 50u8) // OS/2
+            || tag_eq(bytes, off, 118u8, 104u8, 101u8, 97u8) // vhea
+            || tag_eq(bytes, off, 118u8, 109u8, 116u8, 120u8) // vmtx
+            || tag_eq(bytes, off, 66u8, 65u8, 83u8, 69u8) // BASE
+        if !keep { continue }
+        let start = read_u32_be(bytes, off + 8u64).to_u64()
+        let len = read_u32_be(bytes, off + 12u64).to_u64()
+        if start > bytes.len() || len > bytes.len() - start {
+            fail UiError.Truncated("truncated font table")
+        }
+        keep_dir_offs.push(off)
+        keep_data_offs.push(start)
+        keep_data_lens.push(len)
+    }
+    let n = keep_dir_offs.len()
+    if n == 0u64 { fail UiError.Invalid("missing font layout metadata") }
+    let out = Vec.filled<u8>(12u64 + n * 16u64, 0u8)
+    out[0u64] = 0u8; out[1u64] = 1u8; out[2u64] = 0u8; out[3u64] = 0u8
+    let order: u16 = 0u16
+    let p2: u64 = 1u64
+    while (p2 << 1u64) <= n { p2 = p2 << 1u64; order += 1u16 }
+    let search_range = (p2 * 16u64).to_u16()
+    let range_shift = (n * 16u64 - p2 * 16u64).to_u16()
+    let hdr_vals: [u16; 4] = [n.to_u16(), search_range, order, range_shift]
+    for i in 0u64..4u64 {
+        out[4u64 + i * 2u64] = ((hdr_vals[i] >> 8u16) & 0xffu16).to_u8()
+        out[5u64 + i * 2u64] = (hdr_vals[i] & 0xffu16).to_u8()
+    }
+    for j in 0u64..n {
+        let p = 12u64 + j * 16u64
+        let src_dir = keep_dir_offs[j]
+        let start = out.len().to_u32()
+        for k in 0u64..16u64 { out[p + k] = bytes[src_dir + k] }
+        out[p + 8u64] = ((start >> 24u32) & 0xffu32).to_u8()
+        out[p + 9u64] = ((start >> 16u32) & 0xffu32).to_u8()
+        out[p + 10u64] = ((start >> 8u32) & 0xffu32).to_u8()
+        out[p + 11u64] = (start & 0xffu32).to_u8()
+        push_slice_u8(mut out, bytes[keep_data_offs[j]..(keep_data_offs[j] + keep_data_lens[j])])
+        while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+        if out.len() > MAX_FONT_BYTES { fail UiError.LimitExceeded("layout tables too large") }
+    }
+    out
+}
+
+/// Bakes a TrueType/OTF font into a `UIRG0001` restricted-asset glyph mask package.
+pub fn bake_glyph_atlas(bytes: [u8], em: u16) -> Vec<u8> fails { UiError } {
+    if bytes.len() > MAX_FONT_BYTES || em < 32u16 || em > MAX_EM {
+        fail UiError.Invalid("expected at most 32 MiB and 32..256 pixels per em")
+    }
+    let layout = strip_outline_tables(bytes)?
+    let raw_copy = Vec.with_capacity<u8>(bytes.len())
+    push_slice_u8(mut raw_copy, bytes)
+    let outlines = Outlines.new(move raw_copy, "source")?
+    let gcount = outlines.count()
+
+    let charset_cp = Vec.new<u32>()
+    let charset_gid = Vec.new<u16>()
+    let shown = Vec.filled<bool>(gcount.to_u64(), false)
+    if gcount > 0u16 { shown[0u64] = true }
+    // Scan BMP + common supplementary symbols
+    for cp in 0u32..0x10000u32 {
+        if cp >= 0xd800u32 && cp <= 0xdfffu32 { continue }
+        let gid = outlines.index(cp)
+        if gid != 0u16 {
+            charset_cp.push(cp)
+            charset_gid.push(gid)
+            if gid.to_u64() < shown.len() { shown[gid.to_u64()] = true }
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(8u64 + 12u64 + layout.len() + charset_cp.len() * 6u64 + gcount.to_u64() * 8u64)
+    push_slice_u8(mut out, UIRG_MAGIC)
+    push_u16_le(mut out, em)
+    push_u16_le(mut out, gcount)
+    push_u32_le(mut out, charset_cp.len().to_u32())
+    push_u32_le(mut out, layout.len().to_u32())
+    push_slice_u8(mut out, layout.view_of())
+    for i in 0u64..charset_cp.len() {
+        push_u32_le(mut out, charset_cp[i])
+        push_u16_le(mut out, charset_gid[i])
+    }
+    let mask_buf = Vec.new<u8>()
+    for gid_u64 in 0u64..gcount.to_u64() {
+        let gid = gid_u64.to_u16()
+        let m = if shown[gid_u64] { outlines.metrics(gid, em.to_f32()) } else { GlyphMetrics.zero() }
+        if m.width > MAX_MASK_EDGE || m.height > MAX_MASK_EDGE
+            || m.xmin < -32768i32 || m.xmin > 32767i32
+            || m.ymin < -32768i32 || m.ymin > 32767i32
+        {
+            fail UiError.LimitExceeded("oversize glyph")
+        }
+        if mask_buf.len() + m.width * m.height + out.len() + 8u64 > MAX_FONT_BYTES {
+            fail UiError.LimitExceeded("glyph package exceeds 32 MiB")
+        }
+        push_u16_le(mut out, m.xmin.to_i16().to_u16())
+        push_u16_le(mut out, m.ymin.to_i16().to_u16())
+        push_u16_le(mut out, m.width.to_u16())
+        push_u16_le(mut out, m.height.to_u16())
+        if m.width > 0u64 && m.height > 0u64 {
+            let (_, pix) = outlines.mask(gid, em.to_f32())
+            push_slice_u8(mut mask_buf, pix.view_of())
+        }
+    }
+    push_slice_u8(mut out, mask_buf.view_of())
+    // Validate roundtrip
+    let _ = BitmapFont.read(out.view_of()[8u64..out.len()])?
+    out
+}

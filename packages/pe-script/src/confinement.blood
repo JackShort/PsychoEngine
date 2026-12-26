@@ -1,0 +1,139 @@
+/// Compile-time static confinement validator for `.venom` user/agent scripts.
+///
+/// Enforces Baku-style capability confinement BEFORE invoking the Venom compiler:
+/// - Generated script packages declare strictly `caps: []` with zero FFI and zero extra deps.
+/// - Source scanner strips line/block comments and string literals, then rejects any attempt to
+///   touch `extern service`, `allow_ffi`, `@c_symbol`, `@c_fn`, `@export`, `provide`, `std.Unsafe`,
+///   `std.ffi`, `std.os`, `std.rt`, `std.hot`, or `std.sys.{Fs,Net,Process,Env,Unix,Signals,Host}`.
+/// - Requires a clean `pub fn run(...)` or `pub fn step(...)` entrypoint.
+namespace pe_script
+
+@derive(Copy, Eq, Show)
+pub enum ScriptEntryKind {
+    Run
+    Step
+}
+
+pub struct ConfinementError {
+    pub reason: str
+    pub forbidden_token: str
+}
+
+/// Strips `//` line comments, `/* ... */` block comments, and double-quoted string literals so
+/// confinement scanning checks executable code tokens without false positives on prose/JSON.
+priv fn strip_comments_and_strings(src: str) -> str {
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_str = false
+    let in_line_comment = false
+    let in_block_comment = false
+    while i < n {
+        let b = bytes[i]
+        let next: u8 = if i + 1u64 < n { bytes[i + 1u64] } else { 0u8 }
+        if in_line_comment {
+            if b == 10u8 {
+                in_line_comment = false
+                out.push_byte(10u8)
+            }
+            i += 1u64
+            continue
+        }
+        if in_block_comment {
+            if b == 42u8 && next == 47u8 {
+                in_block_comment = false
+                i += 2u64
+                out.push_byte(32u8)
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if in_str {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == 34u8 {
+                in_str = false
+                out.push_byte(32u8)
+            }
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && next == 47u8 {
+            in_line_comment = true
+            i += 2u64
+            continue
+        }
+        if b == 47u8 && next == 42u8 {
+            in_block_comment = true
+            i += 2u64
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            out.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Validates that `src` obeys pure-Venom confinement (`caps: []`, zero FFI, zero unsafe, zero OS I/O)
+/// and declares either `pub fn run(` or `pub fn step(`.
+pub fn validate_confinement(src: str) -> Result<ScriptEntryKind, ConfinementError> {
+    if src.trim().len() == 0u64 {
+        return .Err(ConfinementError { reason: "script source is empty", forbidden_token: "" })
+    }
+    let clean = strip_comments_and_strings(src)
+
+    let forbidden: [str; 22] = [
+        "extern service",
+        "allow_ffi",
+        "@c_symbol",
+        "@c_fn",
+        "@export",
+        "@intrinsic",
+        "std.Unsafe",
+        "std.ffi",
+        "std.os",
+        "std.rt",
+        "std.hot",
+        "std.sys.Fs",
+        "std.sys.Net",
+        "std.sys.Process",
+        "std.sys.Env",
+        "std.sys.Unix",
+        "std.sys.Signals",
+        "std.sys.Host",
+        "std.sys.SystemFs",
+        "std.sys.SystemProcess",
+        "std.sys.SystemEnv",
+        "provide {",
+    ]
+    for i in 0u64..22u64 {
+        let tok = forbidden[i]
+        if clean.contains(tok) {
+            return .Err(ConfinementError {
+                reason: "confinement violation: scripts run under caps: [] with zero FFI/unsafe/OS access"
+                forbidden_token: tok.clone()
+            })
+        }
+    }
+
+    if clean.contains("pub fn run(") {
+        return .Ok(.Run)
+    }
+    if clean.contains("pub fn step(") {
+        return .Ok(.Step)
+    }
+    .Err(ConfinementError {
+        reason: "script must export `pub fn run(state: str, input: str) -> Result<str, str>` or `pub fn step(state: str, input: str) -> Result<str, str>`"
+        forbidden_token: ""
+    })
+}

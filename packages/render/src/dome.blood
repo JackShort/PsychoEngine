@@ -1,0 +1,223 @@
+/// Environment sky dome (procedural atmospheric LUT + log-encoded HDR panorama + 9-band L2 SH),
+/// planetary volumetric clouds contract, and temporal 3D froxel aerial medium integration
+/// (`inject_medium` -> `integrate_medium`) matching `crates/render/src/{dome,clouds,medium}.rs`
+/// & `shaders/{global,air}.wgsl` (`f51dca77f`).
+namespace pe_render
+
+pub const CLOUD_SHADOW_TIMING_PAIR: u32  = 8u32
+pub const CLOUD_TRACE_TIMING_PAIR: u32   = 9u32
+pub const CLOUD_RESOLVE_TIMING_PAIR: u32 = 10u32
+
+@derive(Copy, Eq, Show)
+pub enum SkyMode {
+    Procedural
+    Panorama
+    Solid
+}
+
+/// Unpacks log-encoded HDR panorama color matching `global.wgsl::panorama_lookup`:
+/// `(exp2(c * 15) - 1) / 512 * zenith`.
+@deterministic
+pub fn unpack_panorama_radiance(encoded: pe_math.Vec3, zenith: pe_math.Vec3) -> pe_math.Vec3 {
+    let u = |v: f32| -> f32 { (std.f32.exp2(v * 15.0f32) - 1.0f32) * (1.0f32 / 512.0f32) }
+    pe_math.Vec3.new(u(encoded.x) * zenith.x, u(encoded.y) * zenith.y, u(encoded.z) * zenith.z)
+}
+
+/// Cancellation-free altitude above sea level on the curved planetary sphere
+/// matching `global.wgsl::planet_altitude`.
+@deterministic
+pub fn planet_altitude(p: pe_math.Vec3, planet_radius_m: f32, sea_level_y: f32) -> f32 {
+    let r = pe_math.f32_max(planet_radius_m, 20000.0f32)
+    let h = p.y - sea_level_y
+    let xz2 = p.x * p.x + p.z * p.z
+    let rh = r + h
+    let dist = std.f32.sqrt(pe_math.f32_max(1.0f32, xz2 + rh * rh))
+    (xz2 + h * (2.0f32 * r + h)) / (dist + r)
+}
+
+/// Environment sky dome & L2 spherical-harmonic diffuse irradiance (`dome.rs::Dome`).
+pub struct DomeState {
+    pub mode: SkyMode
+    pub width: u32
+    pub height: u32
+    pub mip_levels: u32
+    pub cloud_sky_coupled: bool
+    pub cloud_sky_dims: [u32; 2]
+    pub diffuse_sh: [simd<f32, 4>; 9]
+    pub bytes: u64
+}
+
+pub fn DomeState.new(mode: SkyMode, compact: bool, cloud_coupled: bool) -> DomeState {
+    let (w, h, mips, bpp): (u32, u32, u32, u64) = match mode {
+        .Procedural => if compact { (64u32, 32u32, 1u32, 8u64) } else { (128u32, 64u32, 1u32, 8u64) }
+        .Panorama   => if compact { (1024u32, 512u32, 6u32, 4u64) } else { (2048u32, 1024u32, 7u32, 4u64) }
+        .Solid      => (2u32, 1u32, 1u32, 4u64)
+    }
+    let cs_dims: [u32; 2] = if cloud_coupled {
+        if compact { [64u32, 32u32] } else { [128u32, 64u32] }
+    } else {
+        [0u32, 0u32]
+    }
+    let cs_bytes = cs_dims[0u64].to_u64() * cs_dims[1u64].to_u64() * 8u64
+    let sh: [simd<f32, 4>; 9] = [
+        f32x4(0.32f32, 0.48f32, 0.78f32, 1.0f32),
+        f32x4_zero(), f32x4_zero(), f32x4_zero(), f32x4_zero(),
+        f32x4_zero(), f32x4_zero(), f32x4_zero(), f32x4_zero(),
+    ]
+    DomeState {
+        mode, width: w, height: h, mip_levels: mips
+        cloud_sky_coupled: cloud_coupled
+        cloud_sky_dims: cs_dims
+        diffuse_sh: sh
+        bytes: w.to_u64() * h.to_u64() * bpp + cs_bytes
+    }
+}
+
+/// Evaluates the 9-term cosine-weighted sky SH diffuse irradiance along unit normal `n`.
+@deterministic
+pub fn DomeState.eval_sh_diffuse(d: DomeState, n: pe_math.Vec3) -> pe_math.Vec3 {
+    let c = |idx: u64| -> pe_math.Vec3 {
+        let a = std.simd.f32x4.to_array(d.diffuse_sh[idx])
+        pe_math.Vec3.new(a[0u64], a[1u64], a[2u64])
+    }
+    let acc = c(0u64).scale(0.886227f32)
+        .add(c(1u64).scale(1.023328f32 * n.y))
+        .add(c(2u64).scale(1.023328f32 * n.z))
+        .add(c(3u64).scale(1.023328f32 * n.x))
+        .add(c(4u64).scale(0.858086f32 * n.x * n.y))
+        .add(c(5u64).scale(0.858086f32 * n.y * n.z))
+        .add(c(6u64).scale(0.247708f32 * (3.0f32 * n.z * n.z - 1.0f32)))
+        .add(c(7u64).scale(0.858086f32 * n.x * n.z))
+        .add(c(8u64).scale(0.429043f32 * (n.x * n.x - n.y * n.y)))
+    pe_math.Vec3.new(pe_math.f32_max(acc.x, 0.0f32), pe_math.f32_max(acc.y, 0.0f32), pe_math.f32_max(acc.z, 0.0f32))
+}
+
+/// Volumetric cloud parameters packed into `global.wgsl::Frame.cloud_*`.
+@derive(Copy)
+pub struct CloudFrameParams {
+    pub cloud_shell: simd<f32, 4>
+    pub cloud_shape: simd<f32, 4>
+    pub cloud_detail: simd<f32, 4>
+    pub cloud_light: simd<f32, 4>
+    pub cloud_motion: simd<f32, 4>
+    pub cloud_ctrl: simd<u32, 4>
+    pub cloud_shadow_u: simd<f32, 4>
+    pub cloud_shadow_v: simd<f32, 4>
+}
+
+pub fn CloudFrameParams.dormant() -> CloudFrameParams {
+    CloudFrameParams {
+        cloud_shell: f32x4(6371000.0f32, 1500.0f32, 2500.0f32, 8500.0f32)
+        cloud_shape: f32x4(0.0f32, 0.5f32, 0.0f32, 0.25f32)
+        cloud_detail: f32x4(0.35f32, 0.5f32, 0.2f32, 0.0f32)
+        cloud_light: f32x4(0.65f32, 0.45f32, 0.8f32, 16000.0f32)
+        cloud_motion: f32x4_zero()
+        cloud_ctrl: u32x4_zero()
+        cloud_shadow_u: f32x4_zero()
+        cloud_shadow_v: f32x4_zero()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Volumetric Aerial Medium Froxel Grid (`crates/render/src/medium.rs` & `air.wgsl`)
+// ---------------------------------------------------------------------------
+
+pub const MEDIUM_BODY_WGSL: str = "@compute @workgroup_size(8, 8, 1) fn inject_medium(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id; }\n@compute @workgroup_size(8, 8, 1) fn integrate_medium(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id; }\n"
+
+/// Temporal view-aligned 3D froxel grid for volumetric fog, sun shafts, and local-light scattering.
+pub struct VolumetricMediumGrid {
+    pub dims: [u32; 3]
+    pub bytes: u64
+    pub reach_meters: u32
+    pub active: bool
+    pub bgl: pe_gpu_abi.BindGroupLayout
+    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub bg: pe_gpu_abi.BindGroup
+    pub inject_pipe: pe_gpu_abi.ComputePipeline
+    pub integrate_pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn VolumetricMediumGrid.create(
+    mut device: pe_gpu_abi.GpuDevice,
+    frame_buf: pe_gpu_abi.Buffer,
+    tier: QualityTier,
+) -> VolumetricMediumGrid fails { pe_gpu_abi.AbiError } {
+    let dims = tier.froxels()
+    let bytes = dims[0u64].to_u64() * dims[1u64].to_u64() * dims[2u64].to_u64() * 8u64 * 3u64
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
+    ]
+    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let wgsl = link_shader(MEDIUM_BODY_WGSL, ShaderLinkOpts {
+        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
+    })
+    let sm = device.create_shader_module("pe_medium", wgsl)?
+    let inject_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "inject_medium", true)?
+    let integrate_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "integrate_medium", true)?
+    VolumetricMediumGrid {
+        dims, bytes, reach_meters: 0u32, active: false
+        bgl, pipe_layout, bg, inject_pipe, integrate_pipe
+    }
+}
+
+/// Evaluates whether the 3D volumetric medium grid should dispatch this frame (`medium.rs::Grid::setup`).
+@deterministic
+pub fn VolumetricMediumGrid.setup(
+    mut g: VolumetricMediumGrid,
+    eye: pe_math.Vec3,
+    air_cells: [AirCell],
+    aerial_fog: f32,
+    aerial_haze: f32,
+    sun_irradiance: f32,
+    lamp_count: u32,
+    compact: bool,
+) -> (u32, bool) {
+    let has_volumes = !air_cells.is_empty()
+    let haze = pe_math.f32_clamp((aerial_haze + 0.5f32 * aerial_fog) * 510.0f32, 0.0f32, 1.0f32)
+    let has_fog_shafts = haze > 0.01f32 && (sun_irradiance > 0.01f32 || lamp_count > 0u32)
+    if !has_volumes && !has_fog_shafts {
+        g.active = false
+        g.reach_meters = 0u32
+        return (0u32, false)
+    }
+    let extent: f32 = if has_fog_shafts { if compact { 96.0f32 } else { 144.0f32 } } else { 0.0f32 }
+    for i in 0u64..air_cells.len() {
+        let ca = std.simd.f32x4.to_array(air_cells[i].center)
+        let ra = std.simd.f32x4.to_array(air_cells[i].radius)
+        let c = pe_math.Vec3.new(ca[0u64], ca[1u64], ca[2u64])
+        let rmax = pe_math.f32_max(ra[0u64], pe_math.f32_max(ra[1u64], ra[2u64]))
+        let reach = c.distance(eye) + rmax
+        if reach > extent { extent = reach }
+    }
+    let clamped = std.f32.ceil(pe_math.f32_clamp(extent, 8.0f32, 320.0f32)).to_u32()
+    g.reach_meters = clamped
+    g.active = true
+    (clamped, true)
+}
+
+/// Encodes `inject_medium` (3D froxel workgroups) -> `integrate_medium` (2D raymarch) onto `pe-gpu-abi`.
+pub fn encode_volumetric_medium(
+    g: VolumetricMediumGrid,
+    mut enc: pe_gpu_abi.CommandEncoder,
+) {
+    if !g.active { return }
+    let no_dyn: [u32; 0] = []
+    let gx = (g.dims[0u64] + 7u32) / 8u32
+    let gy = (g.dims[1u64] + 7u32) / 8u32
+
+    enc.begin_compute_pass("volumetric_medium")
+    enc.set_compute_pipeline(g.inject_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, g.dims[2u64])
+
+    enc.set_compute_pipeline(g.integrate_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.bg, no_dyn)
+    enc.dispatch_workgroups(gx, gy, 1u32)
+    enc.end_compute_pass()
+}

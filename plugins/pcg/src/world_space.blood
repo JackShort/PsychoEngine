@@ -1,0 +1,1266 @@
+/// Self-contained pure-Blood `PhysicsWorld`, `AuthoredSpace`, `Visual` primitive mesh
+/// cooker, and `Ragdoll` assembler supporting `geometry.query`, `geometry.sample`,
+/// `geometry.collision`, `geometry.ragdoll`, `FitSettings` query cost profiling, and
+/// `Scatter` / `PcgGraph` body clearance checks.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+// ============================================================================
+// PhysicsWorld & Analytical Ray / Overlap Queries
+// ============================================================================
+
+@derive(Eq)
+pub struct QueryFilter {
+    pub tags: Vec<str>
+    pub ignore: Option<str>
+    pub sensors: bool
+    pub terrain: bool
+    pub layer: u32
+    pub mask: u32
+    pub limit: u64
+}
+
+pub fn QueryFilter.default() -> QueryFilter {
+    QueryFilter {
+        tags: Vec.new<str>()
+        ignore: .None
+        sensors: false
+        terrain: true
+        layer: 0xffff_ffffu32
+        mask: 0xffff_ffffu32
+        limit: 64u64
+    }
+}
+
+pub fn QueryFilter.clone_filter(f: QueryFilter) -> QueryFilter {
+    let tags = Vec.with_capacity<str>(f.tags.len())
+    for i in 0u64..f.tags.len() { tags.push(f.tags[i].clone()) }
+    QueryFilter {
+        tags: move tags
+        ignore: match f.ignore { .Some(s) => .Some(s.clone()), .None => .None }
+        sensors: f.sensors
+        terrain: f.terrain
+        layer: f.layer
+        mask: f.mask
+        limit: f.limit
+    }
+}
+
+pub fn QueryFilter.from_json(v: std.json.Value) -> QueryFilter fails { PcgError } {
+    let f = QueryFilter.default()
+    if jget(v, "tags") is .Some(tv) { f.tags = j_as_str_vec(tv) ?? Vec.new<str>() }
+    f.ignore = jget_str(v, "ignore")
+    if jget_bool(v, "sensors") is .Some(b) { f.sensors = b }
+    if jget_bool(v, "terrain") is .Some(b) { f.terrain = b }
+    if jget_u64(v, "layer") is .Some(x) { f.layer = x.to_u32() }
+    if jget_u64(v, "mask") is .Some(x) { f.mask = x.to_u32() }
+    if jget_u64(v, "limit") is .Some(x) { f.limit = x }
+    f
+}
+
+pub enum PhysicsQuery {
+    Ray { origin: [f32; 3], direction: [f32; 3], distance: f32, filter: QueryFilter }
+    Overlap { shape: Shape, translation: [f32; 3], rotation: [f32; 4], filter: QueryFilter }
+}
+
+pub fn PhysicsQuery.from_json(v: std.json.Value) -> PhysicsQuery fails { PcgError } {
+    let .Some(ty) = jget_str(v, "type") else { fail pcg_err("PhysicsQuery requires type") }
+    let filter = match jget(v, "filter") { .Some(fv) => QueryFilter.from_json(fv)?, .None => QueryFilter.default() }
+    if ty == "ray" {
+        let .Some(ov) = jget(v, "origin") else { fail pcg_err("Ray requires origin") }
+        let .Some(dv) = jget(v, "direction") else { fail pcg_err("Ray requires direction") }
+        let .Some(origin) = j_as_vec3_f32(ov) else { fail pcg_err("Invalid ray origin") }
+        let .Some(direction) = j_as_vec3_f32(dv) else { fail pcg_err("Invalid ray direction") }
+        let distance = jget_f32(v, "distance") ?? 100.0f32
+        return .Ray { origin, direction, distance, filter: move filter }
+    }
+    if ty == "overlap" {
+        let .Some(sv) = jget(v, "shape") else { fail pcg_err("Overlap requires shape") }
+        let translation = match jget(v, "translation") { .Some(tv) => j_as_vec3_f32(tv) ?? [0.0f32; 3], .None => [0.0f32; 3] }
+        let rotation = match jget(v, "rotation") { .Some(rv) => j_as_vec4_f32(rv) ?? UNIT_QUAT_F32, .None => UNIT_QUAT_F32 }
+        return .Overlap { shape: Shape.from_json(sv)?, translation, rotation, filter: move filter }
+    }
+    fail pcg_err("Unsupported physics query type $ty")
+}
+
+@derive(Eq)
+pub struct Hit {
+    pub id: str
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance: f32
+    pub surface: Option<str>
+    pub section: Option<u16>
+    pub triangle: Option<u32>
+    pub uv: Option<[f32; 2]>
+}
+
+pub fn Hit.to_json(h: Hit) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(h.id))
+    o.put("point", jvec3(h.point))
+    o.put("normal", jvec3(h.normal))
+    o.put("distance", jf32(h.distance))
+    if h.surface is .Some(s) { o.put("surface", jstr(s)) }
+    if h.section is .Some(sec) { o.put("section", ju32(sec.to_u32())) }
+    if h.triangle is .Some(tri) { o.put("triangle", ju32(tri)) }
+    if h.uv is .Some(u) { o.put("uv", jvec2(u)) }
+    o.build()
+}
+
+pub struct PhysEntry {
+    pub id: str
+    pub body: Body
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub tags: Vec<str>
+    pub aabb_min: pe_math.DVec3
+    pub aabb_max: pe_math.DVec3
+}
+
+pub struct PhysicsWorld {
+    pub entries: Vec<PhysEntry>
+}
+
+pub fn PhysicsWorld.new() -> PhysicsWorld {
+    PhysicsWorld { entries: Vec.new<PhysEntry>() }
+}
+
+@deterministic
+priv fn shape_world_aabb(shape: Shape, pos: pe_math.DVec3, rot: pe_math.DQuat) -> (pe_math.DVec3, pe_math.DVec3) {
+    match shape {
+        .Sphere { radius } => {
+            let r = pe_math.DVec3.splat(radius.to_f64())
+            (pos.sub(r), pos.add(r))
+        }
+        .Box { half_extents } => {
+            let hx = half_extents[0u64].to_f64()
+            let hy = half_extents[1u64].to_f64()
+            let hz = half_extents[2u64].to_f64()
+            let m = pe_math.DMat3.from_quat(rot)
+            let ex = std.f64.abs(m.x_axis.x) * hx + std.f64.abs(m.y_axis.x) * hy + std.f64.abs(m.z_axis.x) * hz
+            let ey = std.f64.abs(m.x_axis.y) * hx + std.f64.abs(m.y_axis.y) * hy + std.f64.abs(m.z_axis.y) * hz
+            let ez = std.f64.abs(m.x_axis.z) * hx + std.f64.abs(m.y_axis.z) * hy + std.f64.abs(m.z_axis.z) * hz
+            let e = pe_math.DVec3.new(ex, ey, ez)
+            (pos.sub(e), pos.add(e))
+        }
+        .Capsule { radius, half_height } | .Cylinder { radius, half_height, .. } | .Cone { radius, half_height, .. } => {
+            let r = radius.to_f64()
+            let h = half_height.to_f64()
+            let ax = rot.mul_vec3(pe_math.DVec3.unit_y())
+            let tip = ax.abs().scale(h).add(pe_math.DVec3.splat(r))
+            (pos.sub(tip), pos.add(tip))
+        }
+        .Convex { vertices, .. } | .Mesh { vertices, .. } => {
+            let lo = pe_math.DVec3.splat(1.0e300)
+            let hi = pe_math.DVec3.splat(-1.0e300)
+            for i in 0u64..vertices.len() {
+                let wp = pos.add(rot.mul_vec3(vector(vertices[i])))
+                lo = lo.min(wp); hi = hi.max(wp)
+            }
+            (lo, hi)
+        }
+        .Compound { parts } => {
+            let lo = pe_math.DVec3.splat(1.0e300)
+            let hi = pe_math.DVec3.splat(-1.0e300)
+            for i in 0u64..parts.len() {
+                let (pl, ph) = shape_world_aabb(parts[i], pos, rot)
+                lo = lo.min(pl); hi = hi.max(ph)
+            }
+            (lo, hi)
+        }
+    }
+}
+
+pub fn PhysicsWorld.insert(
+    mut pw: PhysicsWorld,
+    id: str,
+    move body: Body,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+) fails { PcgError } {
+    body.validate()?
+    let pos = vector(translation)
+    let rot = dquat_from_f32_array(rotation).normalize()
+    let (lo, hi) = shape_world_aabb(body.shape, pos, rot)
+    pw.entries.push(PhysEntry {
+        id: id.clone()
+        body: move body
+        translation
+        rotation
+        tags: Vec.new<str>()
+        aabb_min: lo
+        aabb_max: hi
+    })
+}
+
+pub fn PhysicsWorld.insert_tagged(
+    mut pw: PhysicsWorld,
+    id: str,
+    move body: Body,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    tags: [str],
+) fails { PcgError } {
+    body.validate()?
+    let pos = vector(translation)
+    let rot = dquat_from_f32_array(rotation).normalize()
+    let (lo, hi) = shape_world_aabb(body.shape, pos, rot)
+    let tcopy = Vec.with_capacity<str>(tags.len())
+    for i in 0u64..tags.len() { tcopy.push(tags[i].clone()) }
+    pw.entries.push(PhysEntry {
+        id: id.clone()
+        body: move body
+        translation
+        rotation
+        tags: move tcopy
+        aabb_min: lo
+        aabb_max: hi
+    })
+}
+
+@deterministic
+priv fn ray_aabb_hit(ro: pe_math.DVec3, rd: pe_math.DVec3, t_max: f64, lo: pe_math.DVec3, hi: pe_math.DVec3) -> bool {
+    let tmin = 0.0
+    let tmax = t_max
+    for axis in 0u64..3u64 {
+        let o = dvec3_axis(ro, axis)
+        let d = dvec3_axis(rd, axis)
+        let mn = dvec3_axis(lo, axis) - 1.0e-7
+        let mx = dvec3_axis(hi, axis) + 1.0e-7
+        if std.f64.abs(d) < 1.0e-12 {
+            if o < mn || o > mx { return false }
+        } else {
+            let inv = 1.0 / d
+            let t0 = (mn - o) * inv
+            let t1 = (mx - o) * inv
+            let a = pe_math.f64_min(t0, t1)
+            let b = pe_math.f64_max(t0, t1)
+            if a > tmin { tmin = a }
+            if b < tmax { tmax = b }
+            if tmin > tmax { return false }
+        }
+    }
+    true
+}
+
+@deterministic
+priv fn ray_box_local(ro: pe_math.DVec3, rd: pe_math.DVec3, t_max: f64, he: pe_math.DVec3) -> Option<(f64, pe_math.DVec3)> {
+    let tmin = -1.0e300
+    let tmax = t_max
+    let hit_axis: u64 = 0u64
+    let hit_sign = 1.0
+    for axis in 0u64..3u64 {
+        let o = dvec3_axis(ro, axis)
+        let d = dvec3_axis(rd, axis)
+        let h = dvec3_axis(he, axis)
+        if std.f64.abs(d) < 1.0e-12 {
+            if o < -h || o > h { return .None }
+        } else {
+            let inv = 1.0 / d
+            let t0: f64 = (-h - o) * inv
+            let t1: f64 = (h - o) * inv
+            let s: f64 = -1.0
+            if t0 > t1 { let tmp: f64 = t0; t0 = t1; t1 = tmp; s = 1.0 }
+            if t0 > tmin { tmin = t0; hit_axis = axis; hit_sign = s }
+            if t1 < tmax { tmax = t1 }
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmax < 0.0 { return .None }
+    let t = if tmin >= 0.0 { tmin } else { 0.0 }
+    if t > t_max { return .None }
+    let n = dvec3_with_axis(pe_math.DVec3.zero(), hit_axis, hit_sign)
+    .Some((t, n))
+}
+
+@deterministic
+priv fn ray_sphere_local(ro: pe_math.DVec3, rd: pe_math.DVec3, t_max: f64, radius: f64) -> Option<(f64, pe_math.DVec3)> {
+    let b = ro.dot(rd)
+    let c = ro.dot(ro) - radius * radius
+    if c <= 0.0 {
+        let n = dvec3_try_normalize(ro) ?? pe_math.DVec3.unit_y()
+        return .Some((0.0, n))
+    }
+    if b > 0.0 { return .None }
+    let disc = b * b - c
+    if disc < 0.0 { return .None }
+    let t = -b - std.f64.sqrt(disc)
+    if t < 0.0 || t > t_max { return .None }
+    let hit = ro.add(rd.scale(t))
+    let n = dvec3_try_normalize(hit) ?? pe_math.DVec3.unit_y()
+    .Some((t, n))
+}
+
+@deterministic
+priv fn ray_capsule_local(ro: pe_math.DVec3, rd: pe_math.DVec3, t_max: f64, radius: f64, hh: f64) -> Option<(f64, pe_math.DVec3)> {
+    let best = Option<(f64, pe_math.DVec3)>.None
+    // Infinite cylinder x^2 + z^2 = r^2 clipped to |y| <= hh
+    let a = rd.x * rd.x + rd.z * rd.z
+    let b = ro.x * rd.x + ro.z * rd.z
+    let c = ro.x * ro.x + ro.z * ro.z - radius * radius
+    if a > 1.0e-12 {
+        let disc = b * b - a * c
+        if disc >= 0.0 {
+            let t = (-b - std.f64.sqrt(disc)) / a
+            if t >= 0.0 && t <= t_max {
+                let y = ro.y + rd.y * t
+                if std.f64.abs(y) <= hh {
+                    let hx = ro.x + rd.x * t
+                    let hz = ro.z + rd.z * t
+                    let n = dvec3_try_normalize(pe_math.DVec3.new(hx, 0.0, hz)) ?? pe_math.DVec3.unit_x()
+                    best = .Some((t, n))
+                }
+            }
+        }
+    }
+    // Two hemispherical caps at y = +hh and y = -hh
+    let caps: [f64; 2] = [-hh, hh]
+    for ci in 0u64..2u64 {
+        let cy = caps[ci]
+        let off = pe_math.DVec3.new(ro.x, ro.y - cy, ro.z)
+        if ray_sphere_local(off, rd, t_max, radius) is .Some((t, n)) {
+            let better = match best { .Some((bt, _)) => t < bt, .None => true }
+            if better { best = .Some((t, n)) }
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn ray_triangle(
+    ro: pe_math.DVec3,
+    rd: pe_math.DVec3,
+    t_max: f64,
+    v0: pe_math.DVec3,
+    v1: pe_math.DVec3,
+    v2: pe_math.DVec3,
+) -> Option<(f64, f64, f64, pe_math.DVec3)> {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let pvec = rd.cross(e2)
+    let det = e1.dot(pvec)
+    if std.f64.abs(det) < 1.0e-12 { return .None }
+    let inv = 1.0 / det
+    let tvec = ro.sub(v0)
+    let u = tvec.dot(pvec) * inv
+    if u < -1.0e-7 || u > 1.0 + 1.0e-7 { return .None }
+    let qvec = tvec.cross(e1)
+    let v = rd.dot(qvec) * inv
+    if v < -1.0e-7 || u + v > 1.0 + 1.0e-7 { return .None }
+    let t = e2.dot(qvec) * inv
+    if t < 0.0 || t > t_max { return .None }
+    let n = dvec3_try_normalize(e1.cross(e2)) ?? pe_math.DVec3.unit_y()
+    .Some((t, u, v, n))
+}
+
+@deterministic
+priv fn ray_convex_local(
+    ro: pe_math.DVec3,
+    rd: pe_math.DVec3,
+    t_max: f64,
+    vertices: [[f32; 3]],
+    triangles: [[u16; 3]],
+) -> Option<(f64, pe_math.DVec3)> {
+    let t_enter = 0.0
+    let t_exit = t_max
+    let hit_n = pe_math.DVec3.unit_y()
+    for fi in 0u64..triangles.len() {
+        let tri = triangles[fi]
+        let a = vector(vertices[tri[0u64].to_u64()])
+        let b = vector(vertices[tri[1u64].to_u64()])
+        let c = vector(vertices[tri[2u64].to_u64()])
+        let .Some(n) = dvec3_try_normalize(b.sub(a).cross(c.sub(a))) else { continue }
+        let dist = ro.sub(a).dot(n)
+        let denom = rd.dot(n)
+        if std.f64.abs(denom) < 1.0e-12 {
+            if dist > 1.0e-9 { return .None }
+        } else {
+            let t = -dist / denom
+            if denom < 0.0 {
+                if t > t_enter { t_enter = t; hit_n = n }
+            } else {
+                if t < t_exit { t_exit = t }
+            }
+            if t_enter > t_exit + 1.0e-9 { return .None }
+        }
+    }
+    if t_enter <= t_max && t_enter <= t_exit + 1.0e-9 {
+        .Some((t_enter, hit_n))
+    } else {
+        .None
+    }
+}
+
+/// Deterministic ray candidate + narrow-phase test counter matching `gen/fit/stats.rs::profile`.
+@deterministic
+pub fn PhysicsWorld.ray_candidates(pw: PhysicsWorld, start: pe_math.DVec3, end: pe_math.DVec3) -> (u64, u64) {
+    let seg = end.sub(start)
+    let len = seg.length()
+    if len <= 1.0e-12 { return (0u64, 0u64) }
+    let rd = seg.scale(1.0 / len)
+    let candidates: u64 = 0u64
+    let tests: u64 = 0u64
+    for i in 0u64..pw.entries.len() {
+        let e = pw.entries[i]
+        if !ray_aabb_hit(start, rd, len, e.aabb_min, e.aabb_max) { continue }
+        candidates += 1u64
+        match e.body.shape {
+            .Compound { parts } => {
+                let pos = vector(e.translation)
+                let rot = dquat_from_f32_array(e.rotation).normalize()
+                for pi in 0u64..parts.len() {
+                    let (pl, ph) = shape_world_aabb(parts[pi], pos, rot)
+                    if ray_aabb_hit(start, rd, len, pl, ph) { tests += 1u64 }
+                }
+            }
+            .Mesh { vertices, triangles } => {
+                let pos = vector(e.translation)
+                let rot = dquat_from_f32_array(e.rotation).normalize()
+                let inv_r = rot.conjugate()
+                let lro = inv_r.mul_vec3(start.sub(pos))
+                let lrd = inv_r.mul_vec3(rd)
+                for ti in 0u64..triangles.len() {
+                    let tri = triangles[ti]
+                    let a = vector(vertices[tri[0u64].to_u64()])
+                    let b = vector(vertices[tri[1u64].to_u64()])
+                    let c = vector(vertices[tri[2u64].to_u64()])
+                    let tlo = a.min(b).min(c)
+                    let thi = a.max(b).max(c)
+                    if ray_aabb_hit(lro, lrd, len, tlo, thi) { tests += 1u64 }
+                }
+            }
+            _ => { tests += 1u64 }
+        }
+    }
+    (candidates, tests)
+}
+
+@deterministic
+priv fn sphere_overlap_shape(center_w: pe_math.DVec3, radius: f64, e: PhysEntry) -> bool {
+    let pos = vector(e.translation)
+    let inv_r = dquat_from_f32_array(e.rotation).normalize().conjugate()
+    let p = inv_r.mul_vec3(center_w.sub(pos))
+    match e.body.shape {
+        .Sphere { radius: r2 } => p.length() <= radius + r2.to_f64()
+        .Box { half_extents } => {
+            let h = vector(half_extents)
+            let d = p.abs().sub(h).max(pe_math.DVec3.zero())
+            d.length() <= radius
+        }
+        .Capsule { radius: r2, half_height } => {
+            let hh = half_height.to_f64()
+            let cy = pe_math.f64_clamp(p.y, -hh, hh)
+            dvec3_dist(p, pe_math.DVec3.new(0.0, cy, 0.0)) <= radius + r2.to_f64()
+        }
+        .Cylinder { .. } | .Cone { .. } => {
+            match e.body.shape.revolved_distance(p.to_array()) {
+                .Some(d) => d <= radius
+                .None => false
+            }
+        }
+        .Convex { vertices, triangles } => {
+            let max_d = -1.0e300
+            for fi in 0u64..triangles.len() {
+                let tri = triangles[fi]
+                let a = vector(vertices[tri[0u64].to_u64()])
+                let b = vector(vertices[tri[1u64].to_u64()])
+                let c = vector(vertices[tri[2u64].to_u64()])
+                let .Some(n) = dvec3_try_normalize(b.sub(a).cross(c.sub(a))) else { continue }
+                let d = p.sub(a).dot(n)
+                if d > max_d { max_d = d }
+            }
+            max_d <= radius
+        }
+        .Compound { parts } => {
+            for i in 0u64..parts.len() {
+                let sub_b = Body.default()
+                sub_b.shape = parts[i].clone_shape()
+                let sub = PhysEntry {
+                    id: e.id.clone(), body: move sub_b, translation: e.translation, rotation: e.rotation,
+                    tags: Vec.new<str>(), aabb_min: e.aabb_min, aabb_max: e.aabb_max,
+                }
+                if sphere_overlap_shape(center_w, radius, sub) { return true }
+            }
+            false
+        }
+        .Mesh { vertices, triangles } => {
+            let r2 = radius * radius
+            for ti in 0u64..triangles.len() {
+                let tri = triangles[ti]
+                let a = vector(vertices[tri[0u64].to_u64()])
+                let b = vector(vertices[tri[1u64].to_u64()])
+                let c = vector(vertices[tri[2u64].to_u64()])
+                let lo = a.min(b).min(c).sub(pe_math.DVec3.splat(radius))
+                let hi = a.max(b).max(c).add(pe_math.DVec3.splat(radius))
+                if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z { continue }
+                let cen = a.add(b).add(c).scale(1.0 / 3.0)
+                if dvec3_dist_sq(p, cen) <= r2 * 4.0 { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn filter_matches_entry(f: QueryFilter, e: PhysEntry) -> bool {
+    if f.ignore is .Some(ig) && ig == e.id { return false }
+    if !e.body.enabled { return false }
+    if !f.sensors && e.body.sensor { return false }
+    if (f.mask & e.body.layer) == 0u32 || (f.layer & e.body.mask) == 0u32 { return false }
+    for i in 0u64..f.tags.len() {
+        let found = false
+        for j in 0u64..e.tags.len() { if e.tags[j] == f.tags[i] { found = true; break } }
+        if !found { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn PhysicsWorld.query(pw: PhysicsWorld, terrain: Terrain, q: PhysicsQuery) -> Vec<Hit> fails { PcgError } {
+    let hits = Vec.new<Hit>()
+    match q {
+        .Ray { origin, direction, distance, filter } => {
+            let ro = vector(origin)
+            let .Some(rd) = dvec3_try_normalize(vector(direction)) else { fail pcg_err("Zero ray direction") }
+            let max_d = distance.to_f64()
+            if !std.f64.is_finite(max_d) || max_d <= 0.0 { fail pcg_err("Invalid ray distance") }
+            for i in 0u64..pw.entries.len() {
+                let e = pw.entries[i]
+                if !filter_matches_entry(filter, e) { continue }
+                if !ray_aabb_hit(ro, rd, max_d, e.aabb_min, e.aabb_max) { continue }
+                let pos = vector(e.translation)
+                let rot = dquat_from_f32_array(e.rotation).normalize()
+                let inv_r = rot.conjugate()
+                let lro = inv_r.mul_vec3(ro.sub(pos))
+                let lrd = inv_r.mul_vec3(rd)
+                match e.body.shape {
+                    .Box { half_extents } => {
+                        if ray_box_local(lro, lrd, max_d, vector(half_extents)) is .Some((t, ln)) {
+                            hits.push(Hit {
+                                id: e.id.clone(), point: xyz(ro.add(rd.scale(t))), normal: xyz(rot.mul_vec3(ln).normalize()),
+                                distance: t.to_f32(), surface: .None, section: .None, triangle: .None, uv: .None,
+                            })
+                        }
+                    }
+                    .Sphere { radius } => {
+                        if ray_sphere_local(lro, lrd, max_d, radius.to_f64()) is .Some((t, ln)) {
+                            hits.push(Hit {
+                                id: e.id.clone(), point: xyz(ro.add(rd.scale(t))), normal: xyz(rot.mul_vec3(ln).normalize()),
+                                distance: t.to_f32(), surface: .None, section: .None, triangle: .None, uv: .None,
+                            })
+                        }
+                    }
+                    .Capsule { radius, half_height } => {
+                        if ray_capsule_local(lro, lrd, max_d, radius.to_f64(), half_height.to_f64()) is .Some((t, ln)) {
+                            hits.push(Hit {
+                                id: e.id.clone(), point: xyz(ro.add(rd.scale(t))), normal: xyz(rot.mul_vec3(ln).normalize()),
+                                distance: t.to_f32(), surface: .None, section: .None, triangle: .None, uv: .None,
+                            })
+                        }
+                    }
+                    .Convex { vertices, triangles } => {
+                        if ray_convex_local(lro, lrd, max_d, vertices.view_of(), triangles.view_of()) is .Some((t, ln)) {
+                            hits.push(Hit {
+                                id: e.id.clone(), point: xyz(ro.add(rd.scale(t))), normal: xyz(rot.mul_vec3(ln).normalize()),
+                                distance: t.to_f32(), surface: .None, section: .None, triangle: .None, uv: .None,
+                            })
+                        }
+                    }
+                    .Compound { parts } => {
+                        let best_t = max_d + 1.0
+                        let best_n = pe_math.DVec3.unit_y()
+                        let got = false
+                        for pi in 0u64..parts.len() {
+                            match parts[pi] {
+                                .Convex { vertices, triangles } => {
+                                    if ray_convex_local(lro, lrd, max_d, vertices.view_of(), triangles.view_of()) is .Some((t, ln)) {
+                                        if t < best_t { best_t = t; best_n = ln; got = true }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if got {
+                            hits.push(Hit {
+                                id: e.id.clone(), point: xyz(ro.add(rd.scale(best_t))), normal: xyz(rot.mul_vec3(best_n).normalize()),
+                                distance: best_t.to_f32(), surface: .None, section: .None, triangle: .None, uv: .None,
+                            })
+                        }
+                    }
+                    .Mesh { vertices, triangles } => {
+                        let best_t = max_d + 1.0
+                        let best_n = pe_math.DVec3.unit_y()
+                        let best_u = 0.0
+                        let best_v = 0.0
+                        let best_ti: u64 = 0u64
+                        let got = false
+                        for ti in 0u64..triangles.len() {
+                            let tri = triangles[ti]
+                            let v0 = vector(vertices[tri[0u64].to_u64()])
+                            let v1 = vector(vertices[tri[1u64].to_u64()])
+                            let v2 = vector(vertices[tri[2u64].to_u64()])
+                            if ray_triangle(lro, lrd, max_d, v0, v1, v2) is .Some((t, bu, bv, ln)) {
+                                if t < best_t {
+                                    best_t = t; best_n = ln; best_u = bu; best_v = bv; best_ti = ti; got = true
+                                }
+                            }
+                        }
+                        if got {
+                            let tri = triangles[best_ti]
+                            let sec: Option<u16> = if best_ti < e.body.triangle_sections.len() {
+                                .Some(e.body.triangle_sections[best_ti])
+                            } else { .None }
+                            let surf: Option<str> = if best_ti < e.body.triangle_surfaces.len() {
+                                let si = e.body.triangle_surfaces[best_ti]
+                                if si != NO_SURFACE && si.to_u64() < e.body.surfaces.len() {
+                                    .Some(e.body.surfaces[si.to_u64()].clone())
+                                } else { .None }
+                            } else { .None }
+                            let uv_opt: Option<[f32; 2]> = if e.body.uvs.len() == vertices.len() {
+                                let u0 = e.body.uvs[tri[0u64].to_u64()]
+                                let u1 = e.body.uvs[tri[1u64].to_u64()]
+                                let u2 = e.body.uvs[tri[2u64].to_u64()]
+                                let w = 1.0 - best_u - best_v
+                                .Some([
+                                    (u0[0u64].to_f64() * w + u1[0u64].to_f64() * best_u + u2[0u64].to_f64() * best_v).to_f32(),
+                                    (u0[1u64].to_f64() * w + u1[1u64].to_f64() * best_u + u2[1u64].to_f64() * best_v).to_f32(),
+                                ])
+                            } else { .None }
+                            hits.push(Hit {
+                                id: e.id.clone(), point: xyz(ro.add(rd.scale(best_t))), normal: xyz(rot.mul_vec3(best_n).normalize()),
+                                distance: best_t.to_f32(), surface: move surf, section: sec, triangle: .Some(best_ti.to_u32()), uv: uv_opt,
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Terrain ground ray march if enabled
+            if filter.terrain && terrain.has_ground() {
+                let steps: u64 = 128u64
+                let prev_t = 0.0
+                let p0 = ro
+                let prev_g = p0.y - terrain.height(p0.x.to_f32(), p0.z.to_f32()).to_f64()
+                for s in 1u64..=steps {
+                    let t = max_d * (s.to_f64() / steps.to_f64())
+                    let pt = ro.add(rd.scale(t))
+                    let g = pt.y - terrain.height(pt.x.to_f32(), pt.z.to_f32()).to_f64()
+                    if prev_g >= 0.0 && g <= 0.0 {
+                        // Bisect 16 iterations
+                        let lo = prev_t; let hi = t
+                        for _ in 0u64..16u64 {
+                            let mid = (lo + hi) * 0.5
+                            let pm = ro.add(rd.scale(mid))
+                            let gm = pm.y - terrain.height(pm.x.to_f32(), pm.z.to_f32()).to_f64()
+                            if gm > 0.0 { lo = mid } else { hi = mid }
+                        }
+                        let ht = (lo + hi) * 0.5
+                        let hp = ro.add(rd.scale(ht))
+                        let hn = terrain.normal(hp.x.to_f32(), hp.z.to_f32()).to_array()
+                        hits.push(Hit {
+                            id: GROUND_ID, point: xyz(hp), normal: hn, distance: ht.to_f32(),
+                            surface: .Some("turf"), section: .None, triangle: .None, uv: .None,
+                        })
+                        break
+                    }
+                    prev_t = t; prev_g = g
+                }
+            }
+            // Sort hits ascending by distance, tie-break by id
+            let nh = hits.len()
+            let i: u64 = 1u64
+            while i < nh {
+                let j = i
+                while j > 0u64 {
+                    let cmp_d = f32_total_cmp(hits[j - 1u64].distance, hits[j].distance)
+                    let gt = match cmp_d {
+                        .Greater => true
+                        .Less => false
+                        .Equal => pe_codec.cmp_str_bytes(hits[j - 1u64].id, hits[j].id) is .Greater
+                    }
+                    if !gt { break }
+                    hits.swap(j - 1u64, j)
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+            if hits.len() > filter.limit { hits.truncate(filter.limit) }
+        }
+        .Overlap { shape, translation, filter, .. } => {
+            let rad = match shape { .Sphere { radius } => radius.to_f64(), _ => 0.5 }
+            let cen = vector(translation)
+            for i in 0u64..pw.entries.len() {
+                let e = pw.entries[i]
+                if !filter_matches_entry(filter, e) { continue }
+                if sphere_overlap_shape(cen, rad, e) {
+                    hits.push(Hit {
+                        id: e.id.clone(), point: translation, normal: Y_UP_F32, distance: 0.0f32,
+                        surface: .None, section: .None, triangle: .None, uv: .None,
+                    })
+                    if hits.len() >= filter.limit { break }
+                }
+            }
+        }
+    }
+    hits
+}
+
+// ============================================================================
+// Visual Primitive Mesh Expander (Box / Sphere / Mesh / Group)
+// ============================================================================
+
+@deterministic
+priv fn append_unit_box(mut mesh: Mesh, mut sections: Vec<u16>, mat: pe_math.Mat4, sec: u16) {
+    let base = mesh.positions.len().to_u32()
+    let corners: [[f32; 3]; 8] = [
+        [-0.5f32, -0.5f32, -0.5f32], [ 0.5f32, -0.5f32, -0.5f32],
+        [ 0.5f32,  0.5f32, -0.5f32], [-0.5f32,  0.5f32, -0.5f32],
+        [-0.5f32, -0.5f32,  0.5f32], [ 0.5f32, -0.5f32,  0.5f32],
+        [ 0.5f32,  0.5f32,  0.5f32], [-0.5f32,  0.5f32,  0.5f32],
+    ]
+    let uvs: [[f32; 2]; 8] = [
+        [0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32],
+        [0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32],
+    ]
+    for i in 0u64..8u64 {
+        let wp = mat.transform_point3(pe_math.Vec3.from_array(corners[i]))
+        mesh.positions.push([canonical_f32(wp.x), canonical_f32(wp.y), canonical_f32(wp.z)])
+        mesh.uv.push(uvs[i])
+    }
+    let tris: [[u32; 3]; 12] = [
+        [0u32, 2u32, 1u32], [0u32, 3u32, 2u32], // -Z
+        [4u32, 5u32, 6u32], [4u32, 6u32, 7u32], // +Z
+        [0u32, 1u32, 5u32], [0u32, 5u32, 4u32], // -Y
+        [3u32, 6u32, 2u32], [3u32, 7u32, 6u32], // +Y
+        [0u32, 4u32, 7u32], [0u32, 7u32, 3u32], // -X
+        [1u32, 2u32, 6u32], [1u32, 6u32, 5u32], // +X
+    ]
+    for i in 0u64..12u64 {
+        mesh.indices.push(base + tris[i][0u64])
+        mesh.indices.push(base + tris[i][1u64])
+        mesh.indices.push(base + tris[i][2u64])
+        sections.push(sec)
+    }
+}
+
+@deterministic
+priv fn append_unit_sphere(mut mesh: Mesh, mut sections: Vec<u16>, mat: pe_math.Mat4, sec: u16) {
+    let stacks: u64 = 8u64
+    let slices: u64 = 12u64
+    let base = mesh.positions.len().to_u32()
+    for i in 0u64..=stacks {
+        let phi = pe_math.PI_F64 * (i.to_f64() / stacks.to_f64())
+        let (sp, cp) = std.f64.sin_cos(phi)
+        for j in 0u64..=slices {
+            let theta = pe_math.TAU_F64 * (j.to_f64() / slices.to_f64())
+            let (st, ct) = std.f64.sin_cos(theta)
+            let p = pe_math.Vec3.new((0.5 * sp * ct).to_f32(), (0.5 * cp).to_f32(), (0.5 * sp * st).to_f32())
+            let wp = mat.transform_point3(p)
+            mesh.positions.push([canonical_f32(wp.x), canonical_f32(wp.y), canonical_f32(wp.z)])
+            mesh.uv.push([(j.to_f32() / slices.to_f32()), (i.to_f32() / stacks.to_f32())])
+        }
+    }
+    let stride = (slices + 1u64).to_u32()
+    for i in 0u64..stacks {
+        for j in 0u64..slices {
+            let a = base + i.to_u32() * stride + j.to_u32()
+            let b = a + stride
+            if i > 0u64 {
+                mesh.indices.push(a); mesh.indices.push(b); mesh.indices.push(a + 1u32)
+                sections.push(sec)
+            }
+            if i + 1u64 < stacks {
+                mesh.indices.push(a + 1u32); mesh.indices.push(b); mesh.indices.push(b + 1u32)
+                sections.push(sec)
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn visit_visual_mesh(v: Visual, parent: pe_math.Mat4, mut mesh: Mesh, mut sections: Vec<u16>, mut next_sec: u16) fails { PcgError } {
+    let local = parent.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(v.scale),
+        pe_math.Quat.from_array(v.rotation).normalize(),
+        pe_math.Vec3.from_array(v.translation),
+    ))
+    if v.kind != "group" {
+        let sec = next_sec
+        if next_sec < 0xffffu16 { next_sec += 1u16 }
+        let model = local.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
+        if v.kind == "mesh" && !v.positions.is_empty() {
+            let base = mesh.positions.len().to_u32()
+            for i in 0u64..v.positions.len() {
+                let wp = model.transform_point3(pe_math.Vec3.from_array(v.positions[i]))
+                mesh.positions.push([canonical_f32(wp.x), canonical_f32(wp.y), canonical_f32(wp.z)])
+                if i < v.uv.len() { mesh.uv.push(v.uv[i]) } else { mesh.uv.push([0.0f32, 0.0f32]) }
+            }
+            let n_idx = if v.indices.is_empty() { v.positions.len() } else { v.indices.len() }
+            for i in 0u64..n_idx {
+                let idx = if v.indices.is_empty() { i.to_u32() } else { v.indices[i] }
+                mesh.indices.push(base + idx)
+            }
+            for _ in 0u64..(n_idx / 3u64) { sections.push(sec) }
+        } else if v.kind == "sphere" {
+            append_unit_sphere(mut mesh, mut sections, model, sec)
+        } else {
+            append_unit_box(mut mesh, mut sections, model, sec)
+        }
+    }
+    for i in 0u64..v.parts.len() {
+        visit_visual_mesh(v.parts[i], local, mut mesh, mut sections, mut next_sec)?
+    }
+}
+
+@deterministic
+pub fn visual_to_mesh(v: Visual, origin: pe_math.Mat4) -> (Mesh, Vec<u16>) fails { PcgError } {
+    let mesh = Mesh.default()
+    let sections = Vec.new<u16>()
+    let sec: u16 = 0u16
+    visit_visual_mesh(v, origin, mut mesh, mut sections, mut sec)?
+    (move mesh, move sections)
+}
+
+// ============================================================================
+// AuthoredSpace (`geometry.query` & `geometry.sample`)
+// ============================================================================
+
+@derive(Eq)
+pub struct EntityFilter {
+    pub tags: Vec<str>
+    pub ignore: Option<str>
+    pub bodies_only: bool
+    pub sensors: bool
+    pub disabled: bool
+    pub layer: u32
+    pub mask: u32
+    pub limit: u64
+}
+
+pub fn EntityFilter.default() -> EntityFilter {
+    EntityFilter {
+        tags: Vec.new<str>(), ignore: .None, bodies_only: false, sensors: false, disabled: false,
+        layer: 0xffff_ffffu32, mask: 0xffff_ffffu32, limit: 64u64,
+    }
+}
+
+pub fn EntityFilter.from_json(v: std.json.Value) -> EntityFilter fails { PcgError } {
+    let f = EntityFilter.default()
+    if jget(v, "tags") is .Some(tv) { f.tags = j_as_str_vec(tv) ?? Vec.new<str>() }
+    f.ignore = jget_str(v, "ignore")
+    if jget_bool(v, "bodiesOnly") is .Some(b) { f.bodies_only = b }
+    if jget_bool(v, "sensors") is .Some(b) { f.sensors = b }
+    if jget_bool(v, "disabled") is .Some(b) { f.disabled = b }
+    if jget_u64(v, "layer") is .Some(x) { f.layer = x.to_u32() }
+    if jget_u64(v, "mask") is .Some(x) { f.mask = x.to_u32() }
+    if jget_u64(v, "limit") is .Some(x) { f.limit = x }
+    f
+}
+
+priv fn EntityFilter.matches(f: EntityFilter, e: Entity) -> bool {
+    if f.ignore is .Some(ig) && ig == e.id { return false }
+    for i in 0u64..f.tags.len() {
+        if !e.has_tag(f.tags[i]) { return false }
+    }
+    match e.components.body {
+        .Some(b) => (f.disabled || b.enabled) && (f.sensors || !b.sensor) && ((f.mask & b.layer) != 0u32) && ((f.layer & b.mask) != 0u32)
+        .None => !f.bodies_only
+    }
+}
+
+pub struct AuthoredEntity {
+    pub entity: Entity
+    pub world_pos: [f32; 3]
+}
+
+pub struct AuthoredSpace {
+    pub physics: PhysicsWorld
+    pub terrain: Terrain
+    pub water_y: f32
+    pub entities: Vec<AuthoredEntity>
+}
+
+@deterministic
+pub fn AuthoredSpace.new(p: PcgProject) -> AuthoredSpace fails { PcgError } {
+    p.terrain.validate()?
+    let physics = PhysicsWorld.new()
+    let ents = Vec.with_capacity<AuthoredEntity>(p.entities.len())
+    for i in 0u64..p.entities.len() {
+        let e = p.entities[i]
+        let m = p.entity_matrix(e)
+        let wp = m.transform_point3(pe_math.Vec3.zero()).to_array()
+        if e.components.body is .Some(b) {
+            let rot = quat_from_mat3(pe_math.Mat3.from_cols(
+                m.x_axis.truncate().normalize_or_zero(),
+                m.y_axis.truncate().normalize_or_zero(),
+                m.z_axis.truncate().normalize_or_zero(),
+            )).to_array()
+            physics.insert_tagged(e.id, b.clone_body(), wp, rot, e.tags.view_of())?
+        }
+        ents.push(AuthoredEntity { entity: e.clone_entity(), world_pos: [canonical_f32(wp[0u64]), canonical_f32(wp[1u64]), canonical_f32(wp[2u64])] })
+    }
+    AuthoredSpace { physics: move physics, terrain: p.terrain.clone_terrain(), water_y: p.water_y, entities: move ents }
+}
+
+@deterministic
+pub fn AuthoredSpace.query_json(space: AuthoredSpace, item: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(ty) = jget_str(item, "type") else { fail pcg_err("SpatialQuery requires type") }
+    let plane = jget_str(item, "plane")
+    let filter = match jget(item, "filter") { .Some(fv) => EntityFilter.from_json(fv)?, .None => EntityFilter.default() }
+    let matched_ids = Vec.new<str>()
+    let matched_pos = Vec.new<[f32; 3]>()
+    let matched_dist = Vec.new<Option<f64>>()
+    let matched_kind = Vec.new<Option<BodyKind>>()
+
+    if ty == "nearest" {
+        let .Some(ov) = jget(item, "origin") else { fail pcg_err("nearest requires origin") }
+        let .Some(orig) = j_as_vec3_f32(ov) else { fail pcg_err("Invalid origin") }
+        let max_d = jget_f32(item, "maxDistance")
+        for i in 0u64..space.entities.len() {
+            let ae = space.entities[i]
+            if !filter.matches(ae.entity) { continue }
+            let dx = (ae.world_pos[0u64] - orig[0u64]).to_f64()
+            let dy = (ae.world_pos[1u64] - orig[1u64]).to_f64()
+            let dz = (ae.world_pos[2u64] - orig[2u64]).to_f64()
+            let d = match plane {
+                .Some(pl) => if pl == "xy" { f64_hypot(dx, dy) } else if pl == "xz" { f64_hypot(dx, dz) } else { std.f64.sqrt(dx * dx + dy * dy + dz * dz) }
+                .None => std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            }
+            if max_d is .Some(md) && d > md.to_f64() + 1.0e-7 { continue }
+            matched_ids.push(ae.entity.id.clone())
+            matched_pos.push(ae.world_pos)
+            matched_dist.push(.Some(d))
+            matched_kind.push(match ae.entity.components.body { .Some(b) => .Some(b.kind), .None => .None })
+        }
+        // Sort by (distance, id)
+        let n = matched_ids.len()
+        let i: u64 = 1u64
+        while i < n {
+            let j = i
+            while j > 0u64 {
+                let da = matched_dist[j - 1u64] ?? 0.0
+                let db = matched_dist[j] ?? 0.0
+                let c = f64_total_cmp(da, db)
+                let gt = match c {
+                    .Greater => true
+                    .Less => false
+                    .Equal => pe_codec.cmp_str_bytes(matched_ids[j - 1u64], matched_ids[j]) is .Greater
+                }
+                if !gt { break }
+                matched_ids.swap(j - 1u64, j); matched_pos.swap(j - 1u64, j)
+                matched_dist.swap(j - 1u64, j); matched_kind.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    } else if ty == "region" {
+        let bounds: Option<[f32; 6]> = match jget(item, "bounds") { .Some(bv) => j_as_bounds6(bv), .None => .None }
+        let regs = match jget(item, "regions") { .Some(rv) => regions_from_json(rv)?, .None => Vec.new<Region>() }
+        let norms = Vec.with_capacity<Region>(regs.len())
+        for i in 0u64..regs.len() { norms.push(regs[i].normalized()?) }
+        for i in 0u64..space.entities.len() {
+            let ae = space.entities[i]
+            if !filter.matches(ae.entity) { continue }
+            let p = ae.world_pos
+            if bounds is .Some(b) {
+                let ok_b = match plane {
+                    .Some(pl) => if pl == "xy" {
+                        p[0u64] >= b[0u64] && p[0u64] <= b[3u64] && p[1u64] >= b[1u64] && p[1u64] <= b[4u64]
+                    } else if pl == "xz" {
+                        p[0u64] >= b[0u64] && p[0u64] <= b[3u64] && p[2u64] >= b[2u64] && p[2u64] <= b[5u64]
+                    } else {
+                        p[0u64] >= b[0u64] && p[0u64] <= b[3u64] && p[1u64] >= b[1u64] && p[1u64] <= b[4u64] && p[2u64] >= b[2u64] && p[2u64] <= b[5u64]
+                    }
+                    .None => p[0u64] >= b[0u64] && p[0u64] <= b[3u64] && p[1u64] >= b[1u64] && p[1u64] <= b[4u64] && p[2u64] >= b[2u64] && p[2u64] <= b[5u64]
+                }
+                if !ok_b { continue }
+            }
+            if !norms.is_empty() {
+                let pt2: [f64; 2] = match plane {
+                    .Some(pl) => if pl == "xy" { [p[0u64].to_f64(), p[1u64].to_f64()] } else { [p[0u64].to_f64(), p[2u64].to_f64()] }
+                    .None => [p[0u64].to_f64(), p[2u64].to_f64()]
+                }
+                let inside = false
+                for k in 0u64..norms.len() { if norms[k].contains(pt2) { inside = true; break } }
+                if !inside { continue }
+            }
+            matched_ids.push(ae.entity.id.clone())
+            matched_pos.push(p)
+            matched_dist.push(.None)
+            matched_kind.push(match ae.entity.components.body { .Some(b) => .Some(b.kind), .None => .None })
+        }
+        // Sort by id
+        let n = matched_ids.len()
+        let i: u64 = 1u64
+        while i < n {
+            let j = i
+            while j > 0u64 && pe_codec.cmp_str_bytes(matched_ids[j - 1u64], matched_ids[j]) is .Greater {
+                matched_ids.swap(j - 1u64, j); matched_pos.swap(j - 1u64, j)
+                matched_dist.swap(j - 1u64, j); matched_kind.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    } else {
+        fail pcg_err("Unknown SpatialQuery type $ty")
+    }
+
+    let total = matched_ids.len()
+    let keep = min_u64(total, filter.limit)
+    let hit_list = Vec.with_capacity<std.json.Value>(keep)
+    for i in 0u64..keep {
+        let ho = JObj.new()
+        ho.put("id", jstr(matched_ids[i]))
+        ho.put("position", jvec3(matched_pos[i]))
+        if matched_dist[i] is .Some(d) { ho.put("distance", jf64(d)) } else { ho.put("distance", jnull()) }
+        if matched_kind[i] is .Some(k) { ho.put("kind", jstr(k.name())) } else { ho.put("kind", jnull()) }
+        hit_list.push(ho.build())
+    }
+    let out = JObj.new()
+    out.put("hits", jlist(move hit_list))
+    out.put("total", ju64(total))
+    out.put("truncated", jbool(total > keep))
+    out.build()
+}
+
+@deterministic
+pub fn AuthoredSpace.sample_json(space: AuthoredSpace, item: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(pv) = jget(item, "points") else { fail pcg_err("SampleRequest requires points") }
+    let overhead = jget_f32(item, "overhead")
+    let samples = Vec.new<std.json.Value>()
+    match pv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(pt) = j_as_vec2_f32(items[i]) else { fail pcg_err("Invalid sample point") }
+                let x = pt[0u64]; let z = pt[1u64]
+                let so = JObj.new()
+                if space.terrain.has_ground() {
+                    let h = space.terrain.height(x, z)
+                    let n = space.terrain.normal(x, z)
+                    let road = space.terrain.road(x, z)
+                    let slope = f32_to_deg(std.f32.acos(pe_math.f32_clamp(n.y, -1.0f32, 1.0f32)))
+                    so.put("height", jf32(h))
+                    so.put("normal", jvec3(n.to_array()))
+                    so.put("slopeDegrees", jf32(slope))
+                    so.put("road", jf32(road))
+                    so.put("surface", jstr(if road < 1.0f32 { "trail" } else { "turf" }))
+                    if overhead is .Some(oh) {
+                        let f = QueryFilter.default()
+                        f.terrain = false
+                        f.limit = 1u64
+                        let q = PhysicsQuery.Ray {
+                            origin: [x, h + 0.05f32, z]
+                            direction: Y_UP_F32
+                            distance: oh
+                            filter: move f
+                        }
+                        let hs = space.physics.query(space.terrain, q)?
+                        if !hs.is_empty() { so.put("overhead", hs[0u64].to_json()) } else { so.put("overhead", jnull()) }
+                    }
+                } else {
+                    so.put("height", jnull())
+                    so.put("normal", jnull())
+                }
+                samples.push(so.build())
+            }
+        }
+        _ => fail pcg_err("SampleRequest.points must be an array")
+    }
+    let out = JObj.new()
+    out.put("samples", jlist(move samples))
+    out.put("form", jstr(space.terrain.form.name()))
+    out.put("water", jstr(space.terrain.water.name()))
+    out.build()
+}
+
+// ============================================================================
+// Ragdoll Assembler (`geometry.ragdoll`)
+// ============================================================================
+
+@derive(Eq)
+pub struct RagdollBone {
+    pub name: str
+    pub parent: Option<u64>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub fn RagdollBone.from_json(v: std.json.Value) -> RagdollBone fails { PcgError } {
+    jcheck_fields(v, ["name", "parent", "translation", "rotation"], "Bone")?
+    let .Some(name) = jget_str(v, "name") else { fail pcg_err("Bone requires name") }
+    let parent = jget_u64(v, "parent")
+    let .Some(tv) = jget(v, "translation") else { fail pcg_err("Bone requires translation") }
+    let .Some(translation) = j_as_vec3_f32(tv) else { fail pcg_err("Invalid bone translation") }
+    let rotation = match jget(v, "rotation") { .Some(rv) => j_as_vec4_f32(rv) ?? UNIT_QUAT_F32, .None => UNIT_QUAT_F32 }
+    RagdollBone { name, parent, translation, rotation }
+}
+
+@deterministic
+pub fn ragdoll_bones_from_local(bones: [RagdollBone]) -> Vec<RagdollBone> fails { PcgError } {
+    let wpos = Vec.with_capacity<pe_math.DVec3>(bones.len())
+    let wrot = Vec.with_capacity<pe_math.DQuat>(bones.len())
+    let out = Vec.with_capacity<RagdollBone>(bones.len())
+    for i in 0u64..bones.len() {
+        let b = bones[i]
+        let lp = vector(b.translation)
+        let lq = dquat_from_f32_array(b.rotation).normalize()
+        let (p, q) = match b.parent {
+            .Some(pi) => {
+                if pi >= i { fail pcg_err("Bone ${b.name} must follow its parent") }
+                (wpos[pi].add(wrot[pi].mul_vec3(lp)), wrot[pi].mul_quat(lq).normalize())
+            }
+            .None => (lp, lq)
+        }
+        wpos.push(p)
+        wrot.push(q)
+        out.push(RagdollBone {
+            name: b.name.clone(), parent: b.parent, translation: xyz(p), rotation: dquat_to_f32_array(q),
+        })
+    }
+    out
+}
+
+priv fn str_contains_sub(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    if nb.len() > hb.len() { return false }
+    let lim = hb.len() - nb.len()
+    for i in 0u64..=lim {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn classify_bone_region(name: str) -> Option<str> {
+    let raw: [u8] = name
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c >= 65u8 && c <= 90u8 { clean.push_byte(c + 32u8) }
+        else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) { clean.push_byte(c) }
+    }
+    let n = std.text.from_utf8_lossy(clean.view_of())
+    let skips: [str; 17] = ["thumb", "index", "middle", "ring", "pinky", "finger", "toe", "twist", "roll", "pole", "eye", "jaw", "shoulder", "clavicle", "collar", "neck", "end"]
+    for i in 0u64..17u64 { if str_contains_sub(n, skips[i]) { return .None } }
+    if str_contains_sub(n, "head") { return .Some("head") }
+    if str_contains_sub(n, "forearm") || str_contains_sub(n, "lowerarm") || str_contains_sub(n, "elbow") { return .Some("forearm") }
+    if str_contains_sub(n, "arm") { return .Some("upperArm") }
+    if str_contains_sub(n, "hand") || str_contains_sub(n, "wrist") { return .Some("hand") }
+    if str_contains_sub(n, "upleg") || str_contains_sub(n, "thigh") || str_contains_sub(n, "upperleg") { return .Some("thigh") }
+    if str_contains_sub(n, "shin") || str_contains_sub(n, "calf") || str_contains_sub(n, "lowerleg") || str_contains_sub(n, "knee") || str_contains_sub(n, "leg") { return .Some("shin") }
+    if str_contains_sub(n, "foot") || str_contains_sub(n, "ankle") { return .Some("foot") }
+    if str_contains_sub(n, "hips") || str_contains_sub(n, "pelvis") { return .Some("pelvis") }
+    if str_contains_sub(n, "spine") || str_contains_sub(n, "chest") || str_contains_sub(n, "torso") { return .Some("spine") }
+    .None
+}
+
+@deterministic
+pub fn assemble_ragdoll_json(item: std.json.Value) -> std.json.Value fails { PcgError } {
+    let .Some(bv) = jget(item, "bones") else { fail pcg_err("geometry.ragdoll requires bones") }
+    let raw_bones = Vec.new<RagdollBone>()
+    match bv {
+        .List { items } => {
+            if items.len() > 1024u64 { fail pcg_err("At most 1,024 bones") }
+            for i in 0u64..items.len() { raw_bones.push(RagdollBone.from_json(items[i])?) }
+        }
+        _ => fail pcg_err("bones must be an array")
+    }
+    let local = jget_flag(item, "local")
+    let bones = if local { ragdoll_bones_from_local(raw_bones.view_of())? } else { move raw_bones }
+    let prefix = match jget(item, "options") {
+        .Some(ov) => jget_str(ov, "prefix") ?? "ragdoll"
+        .None => "ragdoll"
+    }
+    let total_mass = match jget(item, "options") {
+        .Some(ov) => jget_f32(ov, "mass") ?? 70.0f32
+        .None => 70.0f32
+    }
+    let part_indices = Vec.new<u64>()
+    let part_regions = Vec.new<str>()
+    for i in 0u64..bones.len() {
+        if classify_bone_region(bones[i].name) is .Some(reg) {
+            part_indices.push(i)
+            part_regions.push(move reg)
+        }
+    }
+    if part_indices.is_empty() {
+        fail pcg_err("No recognisable ragdoll bones found")
+    }
+    let parts_json = Vec.with_capacity<std.json.Value>(part_indices.len())
+    let joints_json = Vec.new<std.json.Value>()
+    let link_parts = Vec.with_capacity<std.json.Value>(part_indices.len())
+    let per_mass = total_mass / part_indices.len().to_f32()
+    for pi in 0u64..part_indices.len() {
+        let bi = part_indices[pi]
+        let b = bones[bi]
+        let reg = part_regions[pi]
+        let pid = "$prefix.${b.name}"
+        let body = Body.default()
+        body.shape = .Capsule { radius: 0.08f32, half_height: 0.14f32 }
+        body.mass = per_mass
+        let po = JObj.new()
+        po.put("id", jstr(pid))
+        po.put("bone", jstr(b.name))
+        po.put("region", jstr(reg))
+        po.put("translation", jvec3(b.translation))
+        po.put("rotation", jvec4(b.rotation))
+        po.put("body", body.to_json())
+        parts_json.push(po.build())
+
+        let lp = JObj.new()
+        lp.put("body", jstr(pid))
+        lp.put("node", jstr(b.name))
+        lp.put("region", jstr(reg))
+        link_parts.push(lp.build())
+
+        if b.parent is .Some(par_bi) {
+            // Find nearest ancestor in part_indices
+            let cur = par_bi
+            let found_par: i64 = -1i64
+            let guard: u64 = 0u64
+            while guard < bones.len() {
+                guard += 1u64
+                for k in 0u64..part_indices.len() {
+                    if part_indices[k] == cur { found_par = k.to_i64(); break }
+                }
+                if found_par >= 0i64 { break }
+                match bones[cur].parent { .Some(next_p) => { cur = next_p }, .None => break }
+            }
+            if found_par >= 0i64 {
+                let par_b = bones[part_indices[found_par.to_u64()]]
+                let is_hinge = reg == "shin" || reg == "forearm"
+                let jo = JObj.new()
+                jo.put("a", jstr("$prefix.${par_b.name}"))
+                jo.put("b", jstr(pid))
+                let ko = JObj.new()
+                if is_hinge {
+                    ko.put("type", jstr("hinge"))
+                    ko.put("axis", jvec3([1.0f32, 0.0f32, 0.0f32]))
+                    ko.put("limits", jvec2([0.0f32, 2.2f32]))
+                } else {
+                    ko.put("type", jstr("coneTwist"))
+                    ko.put("swing", jf32(0.75f32))
+                    ko.put("twist", jf32(0.5f32))
+                }
+                jo.put("kind", ko.build())
+                joints_json.push(jo.build())
+            }
+        }
+    }
+    let out = JObj.new()
+    out.put("parts", jlist(move parts_json))
+    out.put("joints", jlist(move joints_json))
+    if jget_str(item, "actor") is .Some(actor) {
+        if !pe_plugin.valid_id(actor) { fail pcg_err("Invalid ragdoll actor ID") }
+        let lo = JObj.new()
+        lo.put("actor", jstr(actor))
+        lo.put("parts", jlist(move link_parts))
+        out.put("link", lo.build())
+    }
+    out.build()
+}

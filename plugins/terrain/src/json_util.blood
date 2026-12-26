@@ -1,0 +1,775 @@
+/// Pure-Blood JSON builders, typed readers, validation helpers, hex color parsing,
+/// deterministic math/sort utilities, and binary serialization helpers for `pe-terrain`.
+namespace pe_terrain
+
+pub const DEG_TO_RAD_F32: f32 = 0.01745329251994329577f32
+pub const RAD_TO_DEG_F32: f32 = 57.2957795130823208768f32
+pub const DEG_TO_RAD_F64: f64 = 0.01745329251994329577
+pub const RAD_TO_DEG_F64: f64 = 57.2957795130823208768
+
+/// Unified error type returned by `pe-terrain` validation, evaluation, cooking, and authoring.
+@derive(Eq, Show)
+pub struct TerrainError {
+    pub message: str
+}
+
+pub fn terrain_err(message: str) -> TerrainError {
+    TerrainError { message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, float total ordering, and vector helpers
+// ---------------------------------------------------------------------------
+
+@deterministic
+@inline
+pub fn to_radians_f32(deg: f32) -> f32 {
+    deg * DEG_TO_RAD_F32
+}
+
+@deterministic
+@inline
+pub fn to_degrees_f32(rad: f32) -> f32 {
+    rad * RAD_TO_DEG_F32
+}
+
+/// Deterministic IEEE-754 total order key matching Rust `f32::total_cmp`.
+@deterministic
+@inline
+pub fn f32_total_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    let mask = if (bits & 0x8000_0000u32) != 0u32 { 0xffff_ffffu32 } else { 0x8000_0000u32 }
+    bits ^ mask
+}
+
+@deterministic
+@inline
+pub fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let ka = f32_total_key(a)
+    let kb = f32_total_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+/// Deterministic IEEE-754 total order key matching Rust `f64::total_cmp`.
+@deterministic
+@inline
+pub fn f64_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    let mask = if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        0x8000_0000_0000_0000u64
+    }
+    bits ^ mask
+}
+
+@deterministic
+@inline
+pub fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ka = f64_total_key(a)
+    let kb = f64_total_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+@deterministic
+@inline
+pub fn canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@deterministic
+@inline
+pub fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0f32 } else { 0.0f32 }
+    }
+    let t = pe_math.f32_clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Smoothstep variant matching `extract.rs::smoothstep` (`|edge1 - edge0| < 1e-6`, works for decreasing edges).
+@deterministic
+@inline
+pub fn smoothstep_signed_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if std.f32.abs(edge1 - edge0) < 1.0e-6f32 {
+        return if x >= edge1 { 1.0f32 } else { 0.0f32 }
+    }
+    let t = pe_math.f32_clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@deterministic
+@inline
+pub fn vec3_normalize_or(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let rcp = 1.0f32 / v.length()
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        v.scale(rcp)
+    } else {
+        fallback
+    }
+}
+
+@deterministic
+@inline
+pub fn vec2_normalize_or(v: pe_math.Vec2, fallback: pe_math.Vec2) -> pe_math.Vec2 {
+    let rcp = 1.0f32 / v.length()
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        v.scale(rcp)
+    } else {
+        fallback
+    }
+}
+
+/// Intrinsic XYZ Euler rotation matching `glam::Quat::from_euler(EulerRot::XYZ, x, y, z)`.
+@deterministic
+@inline
+pub fn quat_from_euler_xyz(x: f32, y: f32, z: f32) -> pe_math.Quat {
+    let (sx, cx) = std.f32.sin_cos(x * 0.5f32)
+    let (sy, cy) = std.f32.sin_cos(y * 0.5f32)
+    let (sz, cz) = std.f32.sin_cos(z * 0.5f32)
+    pe_math.Quat {
+        x: sx * cy * cz + cx * sy * sz
+        y: cx * sy * cz - sx * cy * sz
+        z: cx * cy * sz + sx * sy * cz
+        w: cx * cy * cz - sx * sy * sz
+    }
+}
+
+@inline
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@inline
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+pub fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+pub fn abs_i32(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
+
+@inline
+pub fn rem_euclid_i32(a: i32, b: i32) -> i32 {
+    let r = a % b
+    if r < 0i32 { r + b } else { r }
+}
+
+/// Deterministic heapsort for `Vec<f32>` in ascending `f32_total_cmp` order.
+pub fn sort_f32_total(mut xs: Vec<f32>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i: u64 = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_f32(mut xs, i, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[0u64]
+        xs[0u64] = xs[end]
+        xs[end] = tmp
+        sift_down_f32(mut xs, 0u64, end)
+    }
+}
+
+priv fn sift_down_f32(mut xs: Vec<f32>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let child = root * 2u64 + 1u64
+        if child >= end { break }
+        let swap = root
+        if f32_total_key(xs[swap]) < f32_total_key(xs[child]) {
+            swap = child
+        }
+        if child + 1u64 < end && f32_total_key(xs[swap]) < f32_total_key(xs[child + 1u64]) {
+            swap = child + 1u64
+        }
+        if swap == root { break }
+        let tmp = xs[root]
+        xs[root] = xs[swap]
+        xs[swap] = tmp
+        root = swap
+    }
+}
+
+/// Deterministic heapsort for `Vec<u64>` indices using an arbitrary comparator key `f32` descending,
+/// tie-breaking by `u64` descending (for MFD watershed routing).
+pub fn sort_indices_by_height_desc(mut order: Vec<u64>, heights: [f32]) {
+    let n = order.len()
+    if n <= 1u64 { return }
+    let i: u64 = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_h_desc(mut order, heights, i, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = order[0u64]
+        order[0u64] = order[end]
+        order[end] = tmp
+        sift_down_h_desc(mut order, heights, 0u64, end)
+    }
+}
+
+// Max-heap order for sorting DESCENDING means the smallest (lowest height, lowest idx) bubbles to top
+// so after extraction into `end`, descending order remains at [0..n).
+priv fn h_desc_comes_after(a: u64, b: u64, heights: [f32]) -> bool {
+    let ka = f32_total_key(heights[a])
+    let kb = f32_total_key(heights[b])
+    if ka != kb { ka < kb } else { a < b }
+}
+
+priv fn sift_down_h_desc(mut order: Vec<u64>, heights: [f32], start: u64, end: u64) {
+    let root = start
+    while true {
+        let child = root * 2u64 + 1u64
+        if child >= end { break }
+        let swap = root
+        if h_desc_comes_after(order[child], order[swap], heights) {
+            swap = child
+        }
+        if child + 1u64 < end && h_desc_comes_after(order[child + 1u64], order[swap], heights) {
+            swap = child + 1u64
+        }
+        if swap == root { break }
+        let tmp = order[root]
+        order[root] = order[swap]
+        order[swap] = tmp
+        root = swap
+    }
+}
+
+/// Deterministic heapsort for `Vec<u64>` ascending.
+pub fn sort_u64_asc(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i: u64 = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_u64(mut xs, i, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[0u64]
+        xs[0u64] = xs[end]
+        xs[end] = tmp
+        sift_down_u64(mut xs, 0u64, end)
+    }
+}
+
+priv fn sift_down_u64(mut xs: Vec<u64>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let child = root * 2u64 + 1u64
+        if child >= end { break }
+        let swap = root
+        if xs[swap] < xs[child] { swap = child }
+        if child + 1u64 < end && xs[swap] < xs[child + 1u64] { swap = child + 1u64 }
+        if swap == root { break }
+        let tmp = xs[root]
+        xs[root] = xs[swap]
+        xs[swap] = tmp
+        root = swap
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identifier, Color, and Surface Validation (Matching `world::valid_*`)
+// ---------------------------------------------------------------------------
+
+/// Matches `world::valid_id`: non-empty, <= 96 bytes, ASCII letters/digits/`_`/`-`/`.`
+/// (starting with ASCII alphanumeric or `_`).
+pub fn valid_id(id: str) -> bool {
+    let bytes: [u8] = id
+    let n = bytes.len()
+    if n == 0u64 || n > 96u64 { return false }
+    for i in 0u64..n {
+        let c = bytes[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8 // '_'
+            || c == 45u8 // '-'
+            || c == 46u8 // '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Matches `world::physics::valid_surface`: non-empty, <= 64 bytes, ASCII alnum/`-`/`_`/`.`.
+pub fn valid_surface(name: str) -> bool {
+    let bytes: [u8] = name
+    let n = bytes.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0u64..n {
+        let c = bytes[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8
+            || c == 45u8
+            || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn hex_nibble(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u32()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u32()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u32()) }
+    .None
+}
+
+/// Matches `world::valid_color`: `#RRGGBB` or `#RGB` hex color.
+pub fn valid_color(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() != 7u64 && bytes.len() != 4u64 { return false }
+    if bytes[0u64] != 35u8 { return false } // '#'
+    for i in 1u64..bytes.len() {
+        if hex_nibble(bytes[i]) is .None { return false }
+    }
+    true
+}
+
+/// Matches `world::visual::parse_hex_color`: parses `#RRGGBB` / `#RGB` into linear `[r, g, b]`
+/// using gamma-2 (`(c/255)^2`) matching PsychoEngine's color pipeline.
+@deterministic
+pub fn parse_hex_color(s: str) -> [f32; 3] fails { TerrainError } {
+    let bytes: [u8] = s
+    if bytes.len() == 7u64 && bytes[0u64] == 35u8 {
+        let .Some(r0) = hex_nibble(bytes[1u64]) else { fail terrain_err("invalid hex color") }
+        let .Some(r1) = hex_nibble(bytes[2u64]) else { fail terrain_err("invalid hex color") }
+        let .Some(g0) = hex_nibble(bytes[3u64]) else { fail terrain_err("invalid hex color") }
+        let .Some(g1) = hex_nibble(bytes[4u64]) else { fail terrain_err("invalid hex color") }
+        let .Some(b0) = hex_nibble(bytes[5u64]) else { fail terrain_err("invalid hex color") }
+        let .Some(b1) = hex_nibble(bytes[6u64]) else { fail terrain_err("invalid hex color") }
+        let r = ((r0 << 4u32) | r1).to_f32() / 255.0f32
+        let g = ((g0 << 4u32) | g1).to_f32() / 255.0f32
+        let b = ((b0 << 4u32) | b1).to_f32() / 255.0f32
+        return [r * r, g * g, b * b]
+    }
+    if bytes.len() == 4u64 && bytes[0u64] == 35u8 {
+        let .Some(r0) = hex_nibble(bytes[1u64]) else { fail terrain_err("invalid hex color") }
+        let .Some(g0) = hex_nibble(bytes[2u64]) else { fail terrain_err("invalid hex color") }
+        let .Some(b0) = hex_nibble(bytes[3u64]) else { fail terrain_err("invalid hex color") }
+        let r = ((r0 << 4u32) | r0).to_f32() / 255.0f32
+        let g = ((g0 << 4u32) | g0).to_f32() / 255.0f32
+        let b = ((b0 << 4u32) | b0).to_f32() / 255.0f32
+        return [r * r, g * g, b * b]
+    }
+    fail terrain_err("invalid hex color: $s")
+}
+
+// ---------------------------------------------------------------------------
+// JSON Value Builders & Typed Readers (`std.json.Value`)
+// ---------------------------------------------------------------------------
+
+pub fn jnull() -> std.json.Value { std.json.Value.Null }
+pub fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn ju32(v: u32) -> std.json.Value { std.json.Value.from_u64(v.to_u64()) }
+pub fn ju64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+pub fn ji64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn jf32(v: f32) -> std.json.Value {
+    if !std.f32.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f32_shortest(if v == 0.0f32 { 0.0f32 } else { v })
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jf64(v: f64) -> std.json.Value {
+    if !std.f64.is_finite(v) { return std.json.Value.Null }
+    let t = pe_codec.fmt_f64_shortest(if v == 0.0 { 0.0 } else { v })
+    std.json.Value.Number { value: std.json.Number { text: t } }
+}
+
+pub fn jvec2(v: [f32; 2]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jvec3(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(jf32(v[0u64]))
+    items.push(jf32(v[1u64]))
+    items.push(jf32(v[2u64]))
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: move items.items }
+}
+
+pub fn jobj(move ks: Vec<str>, move vs: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+pub fn jobj_empty() -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+pub fn jpush_kv(mut ks: Vec<str>, mut vs: Vec<std.json.Value>, k: str, move v: std.json.Value) {
+    ks.push(k.clone())
+    vs.push(move v)
+}
+
+pub fn jclone(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null
+        .Bool { value } => std.json.Value.Bool { value }
+        .Number { value } => std.json.Value.Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => std.json.Value.Str { value: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(jclone(items[i])) }
+            std.json.Value.List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let ks = Vec.with_capacity<str>(n)
+            let vs = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                vs.push(jclone(values[i]))
+            }
+            std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+pub fn jget(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            let found_idx: i64 = -1i64
+            for i in 0u64..n {
+                if keys[i] == key { found_idx = i.to_i64() }
+            }
+            if found_idx >= 0i64 { .Some(jclone(values[found_idx.to_u64()])) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn jhas(obj: std.json.Value, key: str) -> bool {
+    match obj {
+        .Object { keys, values } => {
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn jcheck_allowed_keys(obj: std.json.Value, allowed: [str], ctx: str) fails { TerrainError } {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok: bool = for j in 0u64..allowed.len() {
+                    if allowed[j] == k { break true }
+                } else { false }
+                if !ok {
+                    fail terrain_err("$ctx: unknown field \"$k\"")
+                }
+            }
+        }
+        _ => fail terrain_err("$ctx: expected JSON object")
+    }
+}
+
+pub fn jreq_str(obj: std.json.Value, key: str, ctx: str) -> str fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    match v {
+        .Str { value } => value.clone()
+        _ => fail terrain_err("$ctx.$key: expected string")
+    }
+}
+
+pub fn jopt_str(obj: std.json.Value, key: str, ctx: str) -> Option<str> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .Null => .None
+        .Str { value } => .Some(value.clone())
+        _ => fail terrain_err("$ctx.$key: expected string")
+    }
+}
+
+pub fn jdef_str(obj: std.json.Value, key: str, def_val: str, ctx: str) -> str fails { TerrainError } {
+    match jopt_str(obj, key, ctx)? {
+        .Some(s) => s
+        .None => def_val.clone()
+    }
+}
+
+pub fn jreq_f32(obj: std.json.Value, key: str, ctx: str) -> f32 fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    let .Some(x) = v.as_f64() else { fail terrain_err("$ctx.$key: expected number") }
+    x.to_f32()
+}
+
+pub fn jopt_f32(obj: std.json.Value, key: str, ctx: str) -> Option<f32> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .Null => .None
+        _ => {
+            let .Some(x) = v.as_f64() else { fail terrain_err("$ctx.$key: expected number") }
+            .Some(x.to_f32())
+        }
+    }
+}
+
+pub fn jdef_f32(obj: std.json.Value, key: str, def_val: f32, ctx: str) -> f32 fails { TerrainError } {
+    match jopt_f32(obj, key, ctx)? {
+        .Some(x) => x
+        .None => def_val
+    }
+}
+
+pub fn jdef_bool(obj: std.json.Value, key: str, def_val: bool, ctx: str) -> bool fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return def_val }
+    match v {
+        .Null => def_val
+        .Bool { value } => value
+        _ => fail terrain_err("$ctx.$key: expected boolean")
+    }
+}
+
+pub fn jdef_u32(obj: std.json.Value, key: str, def_val: u32, ctx: str) -> u32 fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return def_val }
+    match v {
+        .Null => def_val
+        _ => {
+            let .Some(x) = v.as_f64() else { fail terrain_err("$ctx.$key: expected unsigned integer") }
+            if !std.f64.is_finite(x) || x < 0.0 || x > 4294967295.0 || std.f64.floor(x) != x {
+                fail terrain_err("$ctx.$key: expected u32 integer")
+            }
+            x.to_u32()
+        }
+    }
+}
+
+pub fn jreq_u32(obj: std.json.Value, key: str, ctx: str) -> u32 fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    let .Some(x) = v.as_f64() else { fail terrain_err("$ctx.$key: expected unsigned integer") }
+    if !std.f64.is_finite(x) || x < 0.0 || x > 4294967295.0 || std.f64.floor(x) != x {
+        fail terrain_err("$ctx.$key: expected u32 integer")
+    }
+    x.to_u32()
+}
+
+pub fn jdef_u8(obj: std.json.Value, key: str, def_val: u8, ctx: str) -> u8 fails { TerrainError } {
+    let u = jdef_u32(obj, key, def_val.to_u32(), ctx)?
+    if u > 255u32 { fail terrain_err("$ctx.$key: value exceeds u8 range") }
+    u.to_u8()
+}
+
+pub fn jval_to_vec2(v: std.json.Value, ctx: str) -> [f32; 2] fails { TerrainError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail terrain_err("$ctx: expected [x, z] pair") }
+            let .Some(a) = items[0u64].as_f64() else { fail terrain_err("$ctx[0]: expected number") }
+            let .Some(b) = items[1u64].as_f64() else { fail terrain_err("$ctx[1]: expected number") }
+            [a.to_f32(), b.to_f32()]
+        }
+        _ => fail terrain_err("$ctx: expected [x, z] array")
+    }
+}
+
+pub fn jval_to_vec3(v: std.json.Value, ctx: str) -> [f32; 3] fails { TerrainError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail terrain_err("$ctx: expected [x, y, z] triple") }
+            let .Some(a) = items[0u64].as_f64() else { fail terrain_err("$ctx[0]: expected number") }
+            let .Some(b) = items[1u64].as_f64() else { fail terrain_err("$ctx[1]: expected number") }
+            let .Some(c) = items[2u64].as_f64() else { fail terrain_err("$ctx[2]: expected number") }
+            [a.to_f32(), b.to_f32(), c.to_f32()]
+        }
+        _ => fail terrain_err("$ctx: expected [x, y, z] array")
+    }
+}
+
+pub fn jreq_vec2(obj: std.json.Value, key: str, ctx: str) -> [f32; 2] fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    jval_to_vec2(v, "$ctx.$key")?
+}
+
+pub fn jreq_vec3(obj: std.json.Value, key: str, ctx: str) -> [f32; 3] fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    jval_to_vec3(v, "$ctx.$key")?
+}
+
+pub fn jdef_vec3(obj: std.json.Value, key: str, def_val: [f32; 3], ctx: str) -> [f32; 3] fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return def_val }
+    match v {
+        .Null => def_val
+        _ => jval_to_vec3(v, "$ctx.$key")?
+    }
+}
+
+pub fn jreq_vec2_list(obj: std.json.Value, key: str, ctx: str) -> Vec<[f32; 2]> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<[f32; 2]>(items.len())
+            for i in 0u64..items.len() {
+                out.push(jval_to_vec2(items[i], "$ctx.$key")?)
+            }
+            out
+        }
+        _ => fail terrain_err("$ctx.$key: expected array of [x, z]")
+    }
+}
+
+pub fn jdef_vec2_list(obj: std.json.Value, key: str, ctx: str) -> Vec<[f32; 2]> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return Vec.new<[f32; 2]>() }
+    match v {
+        .Null => Vec.new<[f32; 2]>()
+        .List { items } => {
+            let out = Vec.with_capacity<[f32; 2]>(items.len())
+            for i in 0u64..items.len() {
+                out.push(jval_to_vec2(items[i], "$ctx.$key")?)
+            }
+            out
+        }
+        _ => fail terrain_err("$ctx.$key: expected array of [x, z]")
+    }
+}
+
+pub fn jreq_vec3_list(obj: std.json.Value, key: str, ctx: str) -> Vec<[f32; 3]> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<[f32; 3]>(items.len())
+            for i in 0u64..items.len() {
+                out.push(jval_to_vec3(items[i], "$ctx.$key")?)
+            }
+            out
+        }
+        _ => fail terrain_err("$ctx.$key: expected array of [x, y, z]")
+    }
+}
+
+pub fn jdef_f32_list(obj: std.json.Value, key: str, ctx: str) -> Vec<f32> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return Vec.new<f32>() }
+    match v {
+        .Null => Vec.new<f32>()
+        .List { items } => {
+            let out = Vec.with_capacity<f32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(x) = items[i].as_f64() else { fail terrain_err("$ctx.$key: expected number") }
+                out.push(x.to_f32())
+            }
+            out
+        }
+        _ => fail terrain_err("$ctx.$key: expected number array")
+    }
+}
+
+pub fn jreq_f32_list(obj: std.json.Value, key: str, ctx: str) -> Vec<f32> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { fail terrain_err("$ctx: missing required field \"$key\"") }
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<f32>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(x) = items[i].as_f64() else { fail terrain_err("$ctx.$key: expected number") }
+                out.push(x.to_f32())
+            }
+            out
+        }
+        _ => fail terrain_err("$ctx.$key: expected number array")
+    }
+}
+
+pub fn jdef_str_list(obj: std.json.Value, key: str, move def_val: Vec<str>, ctx: str) -> Vec<str> fails { TerrainError } {
+    let .Some(v) = jget(obj, key) else { return move def_val }
+    match v {
+        .Null => move def_val
+        .List { items } => {
+            let out = Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone())
+                    _ => fail terrain_err("$ctx.$key: expected string item")
+                }
+            }
+            out
+        }
+        _ => fail terrain_err("$ctx.$key: expected string array")
+    }
+}
+
+/// Encode `std.json.Value` to compact JSON preserving key insertion order.
+pub fn jencode(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_jval(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_jval(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => {
+            let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            std.json.push_str_with(mut out, value, opt)
+        }
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_jval(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object { keys, values } => {
+            out.push_byte(123u8)
+            let n = min_u64(keys.len(), values.len())
+            let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+            for i in 0u64..n {
+                if i > 0u64 { out.push_byte(44u8) }
+                std.json.push_str_with(mut out, keys[i], opt)
+                out.push_byte(58u8)
+                push_jval(mut out, values[i])
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+/// Parse a JSON string into `std.json.Value`, mapping parse errors into `TerrainError`.
+pub fn jparse(text: str) -> std.json.Value fails { TerrainError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail terrain_err("invalid JSON payload")
+    }
+}
+
+/// Format an f32 cleanly to fixed decimal places for human-readable diagnostic messages.
+pub fn fmt_f32_2(v: f32) -> str {
+    let scaled = std.f32.round(v * 100.0f32).to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 100i64
+    let frac = abs_s % 100i64
+    let pfx = if neg { "-" } else { "" }
+    let pad = if frac < 10i64 { "0" } else { "" }
+    "$pfx$whole.$pad$frac"
+}

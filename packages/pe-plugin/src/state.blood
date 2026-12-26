@@ -1,0 +1,125 @@
+/// Deterministic `PluginState` trait and sorted canonical snapshot store (`PluginStateStore`)
+/// matching `crates/world/src/plugin.rs::PluginState` and `crates/world/src/plugin/states.rs`.
+namespace pe_plugin
+
+/// Deterministic, typed per-plugin runtime state living inside simulation state.
+/// Must produce identical canonical bytes across native and `wasm32` for checkpoints,
+/// save/restore, and BLAKE3 replay verification.
+pub trait PluginState {
+    /// Canonical deterministic bytes for checkpoints, save/restore, and BLAKE3 state digests.
+    fn snapshot(s: Self) -> Vec<u8>
+
+    /// Restores typed state from canonical bytes produced by `snapshot()`.
+    fn restore(mut s: Self, bytes: [u8]) fails { PluginError }
+
+    /// Canonical 64-char hex BLAKE3 digest of `snapshot()` (matches `world::PluginState::digest`).
+    fn digest(s: Self) -> str {
+        let bytes = Self.snapshot(s)
+        pe_codec.digest(bytes.view_of())
+    }
+}
+
+/// Helper computing the canonical BLAKE3 digest for any `PluginState`.
+@inline
+pub fn plugin_state_digest<S: PluginState>(s: S) -> str {
+    PluginState.digest(s)
+}
+
+/// Deterministic lexicographically-sorted map of active plugin snapshots (`id -> raw snapshot bytes`),
+/// supporting atomic restore, Base64 JSON encoding (matching `crates/world/src/plugin/states.rs`),
+/// and aggregate BLAKE3 replay verification.
+pub struct PluginStateStore {
+    priv entries: pe_codec.SortedMap<Vec<u8>>
+}
+
+pub fn PluginStateStore.new() -> PluginStateStore {
+    PluginStateStore { entries: pe_codec.SortedMap.new<Vec<u8>>() }
+}
+
+@inline pub fn PluginStateStore.len(s: PluginStateStore) -> u64 { s.entries.len() }
+@inline pub fn PluginStateStore.is_empty(s: PluginStateStore) -> bool { s.entries.is_empty() }
+@inline pub fn PluginStateStore.contains(s: PluginStateStore, id: str) -> bool { s.entries.contains(id) }
+
+pub fn PluginStateStore.put_bytes(mut s: PluginStateStore, move id: str, move bytes: Vec<u8>) {
+    let _ = s.entries.insert(move id, move bytes)
+}
+
+pub fn PluginStateStore.put_state<S: PluginState>(mut s: PluginStateStore, move id: str, state: S) {
+    let snap = PluginState.snapshot(state)
+    let _ = s.entries.insert(move id, move snap)
+}
+
+pub fn PluginStateStore.get_bytes(s: PluginStateStore, id: str) -> Option<Vec<u8>> {
+    let .Some(v) = s.entries.get_view(id) else { return .None }
+    let copy = Vec.with_capacity<u8>(v.len())
+    for i in 0u64..v.len() { copy.push(v[i]) }
+    .Some(move copy)
+}
+
+pub fn PluginStateStore.remove(mut s: PluginStateStore, id: str) -> Option<Vec<u8>> {
+    s.entries.remove(id)
+}
+
+/// Atomically restores snapshot bytes into an existing registered plugin entry; fails cleanly
+/// without mutating existing entries if any key in `incoming` is unknown.
+pub fn PluginStateStore.restore_atomic(mut s: PluginStateStore, incoming: PluginStateStore) fails { PluginError } {
+    // Phase 1: validate all incoming keys exist in the active store
+    for i in 0u64..incoming.entries.len() {
+        if incoming.entries.key_at(i) is .Some(k) {
+            if !s.entries.contains(k) {
+                fail PluginError.RestoreFailed { reason: "unknown or inactive plugin state" }
+            }
+        }
+    }
+    // Phase 2: commit atomically
+    for i in 0u64..incoming.entries.len() {
+        if incoming.entries.key_at(i) is .Some(k) && incoming.entries.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<u8>(v.len())
+            for j in 0u64..v.len() { copy.push(v[j]) }
+            let _ = s.entries.insert(k.to_owned(), move copy)
+        }
+    }
+}
+
+/// Encodes all active plugin snapshots as a canonical Base64 JSON object (`{"id":"<b64>",...}`),
+/// matching `crates/world/src/plugin/states.rs`'s `Serialize` format.
+pub fn PluginStateStore.to_base64_json(s: PluginStateStore) -> str {
+    let obj = pe_codec.SortedMap.with_capacity<pe_codec.TypedJson>(s.entries.len())
+    for i in 0u64..s.entries.len() {
+        if s.entries.key_at(i) is .Some(k) && s.entries.val_at_view(i) is .Some(v) {
+            let b64 = pe_codec.base64_encode(v.view_of())
+            let _ = obj.insert(k.to_owned(), pe_codec.TypedJson.Str { value: b64 })
+        }
+    }
+    pe_codec.encode_canonical(pe_codec.TypedJson.Object { entries: move obj })
+}
+
+/// Decodes a canonical Base64 JSON object back into a `PluginStateStore`.
+pub fn PluginStateStore.from_base64_json(text: str) -> PluginStateStore fails { PluginError } {
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail PluginError.RestoreFailed { reason: "malformed plugin state JSON" }
+    }
+    let out = PluginStateStore.new()
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                match values[i] {
+                    .Str { value } => {
+                        let bytes = pe_codec.base64_decode(value) catch {
+                            std.Malformed => fail PluginError.RestoreFailed { reason: "invalid base64 snapshot" }
+                        }
+                        out.put_bytes(keys[i].clone(), move bytes)
+                    }
+                    _ => fail PluginError.RestoreFailed { reason: "expected base64 string snapshot" }
+                }
+            }
+        }
+        _ => fail PluginError.RestoreFailed { reason: "expected JSON object for plugin states" }
+    }
+    out
+}
+
+/// Aggregate canonical BLAKE3 digest across all active plugin states in deterministic sorted key order.
+pub fn PluginStateStore.digest(s: PluginStateStore) -> str {
+    pe_codec.digest_str(s.to_base64_json())
+}

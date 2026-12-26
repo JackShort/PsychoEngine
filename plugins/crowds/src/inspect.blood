@@ -1,0 +1,272 @@
+/// Read-only world observation queries stamped with committed simulation state.
+/// Implements exact Psychoscript parity for `trace`, `inspect`, `page`, `density`,
+/// and `events`.
+/// 1:1 port of `plugins/crowds/src/inspect.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+@deterministic
+@inline
+priv fn is_waiting(s: u32) -> bool {
+    s == STATUS_PLANNING
+        || s == STATUS_INVALIDATED
+        || s == STATUS_QUEUED
+        || s == STATUS_YIELDING
+        || s == STATUS_CLOSED
+        || s == STATUS_UNAVAILABLE
+}
+
+pub fn inspect_trace(state: CrowdsState, id: u64) -> std.json.Value {
+    let m = if id < state.members.len() { state.members[id].duplicate() } else { Member.default() }
+    let b = m.booking
+    let o = JObj.new()
+    o.put("id", ju32(if m.actor_key != 0u32 { id.to_u32() } else { 0u32 }))
+    o.put("generation", ju32(m.generation))
+    o.put("group", ju32(m.group))
+    o.put("slot", ju32(m.slot))
+    o.put("status", ju32(m.status))
+    o.put("since", ju32(m.since))
+    o.put("position", jvec3(m.pos))
+    o.put("velocity", jvec3(m.velocity))
+    o.put("wish", jvec3(m.wish))
+    o.put("requested", jvec3(m.request))
+    o.put("accepted", jvec3(m.accepted))
+    o.put("facing", jvec3(m.facing))
+    o.put("phase", jf32(m.phase))
+    o.put("target", jvec3(m.target))
+    o.put("correction", jvec3(m.correction))
+    o.put("error", jf32(m.error))
+    o.put("remaining", jf32(m.remaining))
+    o.put("neighbours", ju32_slice(m.near))
+    o.put("truncated", ju32(m.lost))
+    o.put("conflicts", ju32(m.conflicts))
+    o.put("blockedBy", ju32(m.hit))
+    o.put("progress", jf32(m.progress))
+    o.put("reversals", ju32(m.reversals))
+    o.put("stalled", ju32(m.stall))
+    o.put("crossed", ju32(m.crossed))
+    o.put("lane", ju32(m.lane))
+    o.put("columns", ju32(m.columns))
+    o.put("tier", ju32(m.tier))
+    o.put("age", ju32(m.age))
+    o.put("field", ju32(m.field))
+    o.put("cell", ju32(m.cell))
+    o.put("next", ju32(m.next))
+    o.put("order", ju32(m.order))
+    o.put("point", ju32(b.point))
+    o.put("rank", ju32(b.rank))
+    o.put("seat", ju32(b.seat))
+    o.put("token", ju32(b.token))
+    o.put("expiry", ju32(b.expiry))
+    o.put("occupied", jbool(b.occupied != 0u32))
+    o.put("tick", ju32(state.tick))
+    o.build()
+}
+
+pub fn inspect_page(state: CrowdsState, first: u64) -> std.json.Value {
+    let ids = Vec.with_capacity<std.json.Value>(32u64)
+    let points = Vec.with_capacity<std.json.Value>(32u64)
+    let motions = Vec.with_capacity<std.json.Value>(32u64)
+    let poses = Vec.with_capacity<std.json.Value>(32u64)
+    let detail = Vec.with_capacity<std.json.Value>(32u64)
+    let services = Vec.with_capacity<std.json.Value>(32u64)
+    for j in 0u64..32u64 {
+        let idx = first + j
+        if idx == 0u64 || idx >= state.members.len() || state.members[idx].actor_key == 0u32 {
+            ids.push(ju32(0u32))
+            points.push(jvec3(ZERO))
+            motions.push(jvec4([0.0f32; 4]))
+            poses.push(jvec4([0.0f32; 4]))
+            detail.push(jvec4([0.0f32; 4]))
+            services.push(jvec4([0.0f32; 4]))
+            continue
+        }
+        let m = state.members[idx]
+        let b = m.booking
+        ids.push(ju32(idx.to_u32()))
+        points.push(jvec3(m.pos))
+        motions.push(jvec4(row(m.velocity, m.status.to_f32())))
+        poses.push(jvec4(row(m.facing, m.phase)))
+        detail.push(jvec4([m.slot.to_f32(), m.columns.to_f32(), m.crossed.to_f32(), m.error]))
+        services.push(jvec4([b.point.to_f32(), b.rank.to_f32(), b.seat.to_f32(), b.occupied.to_f32()]))
+    }
+    let o = JObj.new()
+    o.put("ids", jlist(move ids))
+    o.put("positions", jlist(move points))
+    o.put("motions", jlist(move motions))
+    o.put("poses", jlist(move poses))
+    o.put("detail", jlist(move detail))
+    o.put("services", jlist(move services))
+    o.put("tick", ju32(state.tick))
+    o.build()
+}
+
+pub fn inspect_density(
+    state: CrowdsState,
+    center: [f32; 3],
+    radii: [f32; 3],
+    volume: bool,
+    group: u32,
+) -> std.json.Value {
+    let count: u32 = 0u32
+    let wait: u32 = 0u32
+    let age: u32 = 0u32
+    let velocity = ZERO
+    let speed: f32 = 0.0f32
+    for idx in 0u64..state.ids.len() {
+        let m = state.members[state.ids[idx].to_u64()]
+        if m.enabled == 0u32 || (group != 0u32 && m.group != group) { continue }
+        let d = v_sub(m.pos, center)
+        if std.f32.abs(d[0u64]) > radii[0u64]
+            || std.f32.abs(d[1u64]) > radii[1u64]
+            || std.f32.abs(d[2u64]) > radii[2u64]
+        {
+            continue
+        }
+        count += 1u32
+        velocity = v_add(velocity, m.velocity)
+        speed = speed + v_length(m.velocity)
+        if is_waiting(m.status) {
+            wait += 1u32
+            age = u32_max(age, u32_sat_sub(state.tick, m.since))
+        }
+    }
+    let scale = 1.0f32 / u32_max(count, 1u32).to_f32()
+    let area = pe_math.f32_max(
+        4.0f32 * radii[0u64] * radii[2u64] * (if volume { 2.0f32 * radii[1u64] } else { 1.0f32 }),
+        1.0e-6f32,
+    )
+    let o = JObj.new()
+    o.put("count", ju32(count))
+    o.put("density", jf32(count.to_f32() / area))
+    o.put("velocity", jvec3(v_mul(velocity, scale)))
+    o.put("speed", jf32(speed * scale))
+    o.put("waiting", ju32(wait))
+    o.put("age", ju32(age))
+    o.build()
+}
+
+pub fn inspect_group(state: CrowdsState, gi: u64) -> std.json.Value {
+    let g = if gi < state.groups.len() { state.groups[gi] } else { Group.init() }
+    let total: u32 = 0u32
+    let states: [u32; 20] = [0u32; 20]
+    let center = ZERO
+    let heading = ZERO
+    let spread: f32 = 0.0f32
+    let error: f32 = 0.0f32
+    let earliest: f32 = F32_MAX
+    let latest: f32 = 0.0f32
+    let age: u32 = 0u32
+    let wait: u32 = 0u32
+    let blocker: u32 = 0u32
+    let columns: u32 = g.columns
+    let restored: u32 = 0u32
+    let neighbours: u32 = 0u32
+    let conflicts: u32 = 0u32
+    let lost: u32 = 0u32
+
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx]
+        let m = state.members[id.to_u64()]
+        if m.group.to_u64() != gi || m.enabled == 0u32 { continue }
+        total += 1u32
+        if m.status.to_u64() < 20u64 {
+            states[m.status.to_u64()] = states[m.status.to_u64()] + 1u32
+        }
+        center = v_add(center, m.pos)
+        heading = v_add(heading, m.facing)
+        let eta = m.remaining / pe_math.f32_max(g.limits[0u64], 0.001f32)
+        earliest = pe_math.f32_min(earliest, eta)
+        latest = pe_math.f32_max(latest, eta)
+        error = error + m.error
+        if is_waiting(m.status) { wait += 1u32 }
+        if blocker == 0u32 && m.status != STATUS_ARRIVED && m.status != STATUS_OCCUPIED {
+            blocker = id
+        }
+        if m.columns != 0u32 { columns = u32_min(columns, m.columns) }
+        if m.crossed != 0u32 && m.columns == g.columns { restored += 1u32 }
+        age = u32_max(age, m.age)
+        for ni in 0u64..8u64 {
+            if m.near[ni] != 0u32 { neighbours += 1u32 }
+        }
+        conflicts += m.conflicts
+        lost += m.lost
+    }
+
+    let inv = 1.0f32 / u32_max(total, 1u32).to_f32()
+    center = v_mul(center, inv)
+    for idx in 0u64..state.ids.len() {
+        let m = state.members[state.ids[idx].to_u64()]
+        if m.group.to_u64() == gi && m.enabled != 0u32 {
+            spread = pe_math.f32_max(spread, v_length(v_sub(m.pos, center)))
+        }
+    }
+    let arrived = states[STATUS_ARRIVED.to_u64()] + states[STATUS_OCCUPIED.to_u64()]
+    let denied = states[STATUS_UNREACHABLE.to_u64()] + states[STATUS_OVERSIZE.to_u64()]
+    let eligible = if g.policy == 1u32 { u32_sat_sub(total, denied) } else { total }
+    let met = if g.policy == 2u32 {
+        g.leader != 0u32
+            && g.leader.to_u64() < state.members.len()
+            && state.members[g.leader.to_u64()].status == STATUS_ARRIVED
+    } else {
+        arrived.to_f32() >= g.quorum * eligible.to_f32()
+    }
+
+    let o = JObj.new()
+    o.put("tick", ju32(state.tick))
+    o.put("members", ju32(total))
+    o.put("arrived", ju32(arrived))
+    o.put("waiting", ju32(wait))
+    o.put("unreachable", ju32(denied))
+    o.put("states", ju32_slice(states))
+    o.put("crossings", ju32(g.crossings))
+    o.put("columns", ju32(columns))
+    o.put("restored", ju32(restored))
+    o.put("blocking", ju32(blocker))
+    o.put("center", jvec3(center))
+    o.put("heading", jvec3(v_unit(heading)))
+    o.put("spread", jf32(spread))
+    o.put("meanError", jf32(error * inv))
+    o.put("cohesion", jf32(v_length(heading) * inv))
+    o.put("eta", jvec2([pe_math.f32_min(earliest, latest), latest]))
+    o.put("done", jbool(met && eligible > 0u32))
+    o.put("reassigned", ju32(g.reassigned))
+    o.put("vacant", ju32(g.vacant))
+    o.put("leader", ju32(g.leader))
+    o.put("order", ju32(g.order))
+    o.put("field", ju32(g.field))
+    o.put("neighbours", ju32(neighbours))
+    o.put("checks", ju32(g.checks))
+    o.put("truncated", ju32(lost))
+    o.put("conflicts", ju32(conflicts))
+    o.put("updates", ju32(g.updates))
+    o.put("oldest", ju32(age))
+    o.put("overlap", jf32(g.overlap))
+    o.put("overlapTicks", ju32(g.overlap_ticks))
+    o.put("spacing", jf32(g.soft))
+    o.put("events", ju32(state.sequence))
+    o.build()
+}
+
+pub fn inspect_events(state: CrowdsState, after: u32) -> std.json.Value {
+    let ring_len = u64_max(state.events.len(), 1u64)
+    let next = u32_sat_add(after, 1u32)
+    let earliest = u32_max(u32_sat_sub(state.sequence, ring_len.to_u32() - 1u32), 1u32)
+    let item = if next > state.sequence || state.sequence == 0u32 {
+        CrowdEvent.default()
+    } else {
+        let idx = ((u32_max(next, earliest) - 1u32).to_u64()) % ring_len
+        state.events[idx]
+    }
+    let o = JObj.new()
+    o.put("sequence", ju32(item.sequence))
+    o.put("tick", ju32(item.tick))
+    o.put("id", ju32(item.id))
+    o.put("generation", ju32(item.generation))
+    o.put("kind", ju32(item.kind))
+    o.put("source", ju32(item.source))
+    o.put("value", ju32(item.value))
+    o.put("latest", ju32(state.sequence))
+    o.put("lost", ju32(u32_sat_sub(earliest, next)))
+    o.build()
+}

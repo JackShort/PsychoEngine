@@ -1,0 +1,194 @@
+/// Runtime choice of the GPU block format for material arrays and virtual tiles.
+/// Exact port of `crates/art/src/material/block.rs`.
+/// BC7, ASTC 4x4, and ETC2 RGBA8 all store 16 bytes per 4x4 block (1 byte/texel).
+namespace art
+
+@derive(Copy, Eq, Show)
+pub enum BlockFormat {
+    /// Uncompressed fallback, four bytes per texel.
+    Rgba8
+    /// `texture-compression-bc`, desktop GPUs.
+    Bc7
+    /// `texture-compression-astc`, Apple GPUs and most mobile devices.
+    Astc4x4
+    /// `texture-compression-etc2`, mobile devices without ASTC.
+    Etc2Rgba8
+}
+
+/// Encoded image payload paired with its dimensions and block format.
+pub struct BlockImage {
+    pub width: u32
+    pub height: u32
+    pub format: BlockFormat
+    pub data: Vec<u8>
+}
+
+/// Desktop prefers BC7 whenever present; ASTC outranks ETC2 because its endpoints
+/// move every channel independently.
+@deterministic
+pub fn BlockFormat.select(bc: bool, astc: bool, etc2: bool) -> BlockFormat {
+    if bc {
+        .Bc7
+    } else if astc {
+        .Astc4x4
+    } else if etc2 {
+        .Etc2Rgba8
+    } else {
+        .Rgba8
+    }
+}
+
+@inline
+pub fn BlockFormat.compressed(f: BlockFormat) -> bool {
+    f != .Rgba8
+}
+
+pub fn BlockFormat.name(f: BlockFormat) -> str {
+    match f {
+        .Rgba8 => "rgba8-unorm"
+        .Bc7 => "bc7-rgba-unorm"
+        .Astc4x4 => "astc-4x4-unorm"
+        .Etc2Rgba8 => "etc2-rgba8unorm"
+    }
+}
+
+@inline
+pub fn BlockFormat.code(f: BlockFormat) -> u32 {
+    match f {
+        .Rgba8 => 0u32
+        .Bc7 => 1u32
+        .Astc4x4 => 2u32
+        .Etc2Rgba8 => 3u32
+    }
+}
+
+pub fn BlockFormat.from_code(code: u32) -> BlockFormat fails { ArtError } {
+    match code {
+        0u32 => .Rgba8
+        1u32 => .Bc7
+        2u32 => .Astc4x4
+        3u32 => .Etc2Rgba8
+        _ => fail .InvalidFormat("unknown tile format")
+    }
+}
+
+/// Stored bytes of one mip level, including sub-4x4 levels (which occupy 16 bytes).
+@deterministic
+@inline
+pub fn BlockFormat.bytes(f: BlockFormat, width: u32, height: u32) -> u64 {
+    if f.compressed() {
+        bc7_encoded_bytes(width, height)
+    } else {
+        4u64 * width.to_u64() * height.to_u64()
+    }
+}
+
+/// Encode RGBA8 texels (or a 4-row-aligned strip) into GPU blocks.
+/// Returns `.None` for `Rgba8` (caller uploads source bytes unchanged).
+@deterministic
+pub fn BlockFormat.encode(f: BlockFormat, rgba: [u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    match f {
+        .Rgba8 => .None
+        .Bc7 => .Some(bc7_encode_rgba(rgba, width, height))
+        .Astc4x4 => .Some(astc_encode_rgba(rgba, width, height))
+        .Etc2Rgba8 => .Some(etc2_encode_rgba(rgba, width, height))
+    }
+}
+
+/// Encode an RGBA8 image into a `BlockImage` (copying raw RGBA8 when uncompressed).
+pub fn BlockFormat.encode_image(f: BlockFormat, rgba: [u8], width: u32, height: u32) -> BlockImage fails { ArtError } {
+    let expected = 4u64 * width.to_u64() * height.to_u64()
+    if width == 0u32 || height == 0u32 || rgba.len() != expected {
+        fail .InvalidDimensions("expected width*height RGBA8 texels")
+    }
+    let data = match f.encode(rgba, width, height) {
+        .Some(blocks) => move blocks
+        .None => {
+            let copy = Vec.with_capacity<u8>(rgba.len())
+            push_slice(mut copy, rgba)
+            move copy
+        }
+    }
+    BlockImage { width, height, format: f, data: move data }
+}
+
+/// Walk an image in 4x4 blocks, clamping edge texels for sub-4x4 mips.
+@deterministic
+pub fn extract_block_4x4(rgba: [u8], w: u64, h: u64, tx: u64, ty: u64) -> [[u8; 4]; 16] {
+    let block: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    let y0 = ty * 4u64
+    let x0 = tx * 4u64
+    for py in 0u64..4u64 {
+        let sy = min_u64(y0 + py, h - 1u64)
+        let row = sy * w
+        for px in 0u64..4u64 {
+            let sx = min_u64(x0 + px, w - 1u64)
+            let off = (row + sx) * 4u64
+            block[py * 4u64 + px] = [
+                rgba[off],
+                rgba[off + 1u64],
+                rgba[off + 2u64],
+                rgba[off + 3u64],
+            ]
+        }
+    }
+    block
+}
+
+/// Decode an encoded block stream back to RGBA8 using a 16-byte block decoder.
+pub fn decode_blocks_rgba(
+    encoded: [u8],
+    width: u32,
+    height: u32,
+    format: BlockFormat,
+) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out = Vec.filled<u8>(w * h * 4u64, 0u8)
+    if !format.compressed() {
+        let copy_len = min_u64(out.len(), encoded.len())
+        let _ = std.slice.copy_bytes(mut out.items.slice_mut(0u64, copy_len), encoded[0u64..copy_len])
+        return out
+    }
+    let bx = div_ceil_u64(w, 4u64)
+    let blocks_count = encoded.len() / 16u64
+    for n in 0u64..blocks_count {
+        let tx = n % bx
+        let ty = n / bx
+        let slice = encoded[n * 16u64..n * 16u64 + 16u64]
+        let texels = match format {
+            .Bc7 => bc7_decode_block(slice)
+            .Astc4x4 => astc_decode_block(slice)
+            .Etc2Rgba8 => etc2_decode_block(slice)
+            .Rgba8 => [[0u8; 4]; 16]
+        }
+        for k in 0u64..16u64 {
+            let x = tx * 4u64 + (k % 4u64)
+            let y = ty * 4u64 + (k / 4u64)
+            if x < w && y < h {
+                let at = (y * w + x) * 4u64
+                out[at] = texels[k][0u64]
+                out[at + 1u64] = texels[k][1u64]
+                out[at + 2u64] = texels[k][2u64]
+                out[at + 3u64] = texels[k][3u64]
+            }
+        }
+    }
+    out
+}
+
+/// Peak signal-to-noise ratio in dB between two equal-length byte buffers.
+pub fn psnr(a: [u8], b: [u8]) -> f64 {
+    if a.is_empty() || a.len() != b.len() { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0u64..a.len() {
+        let d = a[i].to_f64() - b[i].to_f64()
+        sum += d * d
+    }
+    let mse = sum / a.len().to_f64()
+    if mse <= 1e-12 {
+        99.0
+    } else {
+        10.0 * std.f64.log10(255.0 * 255.0 / mse)
+    }
+}

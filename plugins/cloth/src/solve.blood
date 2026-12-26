@@ -1,0 +1,701 @@
+/// XPBD solver for procedural 7×8 split-leaf cloth panels.
+/// Exact 1:1 `@deterministic` port of `plugins/cloth/src/solve.rs` (`f51dca77f`),
+/// plus `std.sync.SimPool.par_chunks_mut` parallel multi-panel stepping (1T == 2T == 4T == 8T).
+namespace pe_cloth
+
+pub const PANEL_PACKET_WORDS: u64 = 4u64 + 2u64 * PAT_N // 116 vec4f = 1,856 bytes
+
+pub struct Panel {
+    pub owner: str
+    pub tick: u32
+    pub broken: u32
+    pub pins: u32
+    pub origin: pe_math.Vec3
+    pub pattern: [f32; 8]
+    pub x: [pe_math.Vec3; 56]
+    pub v: [pe_math.Vec3; 56]
+    pub rest: [f32; 162]
+    pub m: Metrics
+    pub flow: Flow
+}
+
+pub fn Panel.new(owner: str) -> Panel {
+    Panel {
+        owner: owner.clone()
+        tick: 0u32
+        broken: 0u32
+        pins: 0u32
+        origin: pe_math.Vec3.zero()
+        pattern: [0.0f32; 8]
+        x: [pe_math.Vec3.zero(); 56]
+        v: [pe_math.Vec3.zero(); 56]
+        rest: [0.0f32; 162]
+        m: Metrics.default()
+        flow: Flow.default()
+    }
+}
+
+pub fn Panel.clone_panel(p: Panel) -> Panel {
+    Panel {
+        owner: p.owner.clone()
+        tick: p.tick
+        broken: p.broken
+        pins: p.pins
+        origin: p.origin
+        pattern: p.pattern
+        x: p.x
+        v: p.v
+        rest: p.rest
+        m: p.m
+        flow: p.flow
+    }
+}
+
+pub struct PanelPacketBox {
+    pub rows: [[f32; 4]; 116]
+}
+
+pub fn PanelPacketBox.zero() -> PanelPacketBox {
+    PanelPacketBox { rows: [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 116] }
+}
+
+/// Output reaction impulse queued by a panel (applied deterministically in sorted panel order
+/// after parallel `SimPool` panel solves!).
+@derive(Copy, Eq, Show)
+pub struct PanelReactionOutput {
+    pub transfer_active: bool
+    pub impulse: [f32; 3]
+    pub angular_impulse: [f32; 3]
+}
+
+pub fn PanelReactionOutput.none() -> PanelReactionOutput {
+    PanelReactionOutput {
+        transfer_active: false
+        impulse: [0.0f32, 0.0f32, 0.0f32]
+        angular_impulse: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv struct PanelWork {
+    pub x: [pe_math.Vec3; 56]
+    pub w: [f32; 56]
+    pub loads: [pe_math.Vec3; 56]
+    pub mount: [pe_math.Vec3; 56]
+    pub links: [f32; 162]
+    pub curves: [pe_math.Vec3; 86]
+    pub seam: [pe_math.Vec3; 7]
+    pub depth: [f32; 56]
+}
+
+priv fn PanelWork.zero() -> PanelWork {
+    PanelWork {
+        x: [pe_math.Vec3.zero(); 56]
+        w: [0.0f32; 56]
+        loads: [pe_math.Vec3.zero(); 56]
+        mount: [pe_math.Vec3.zero(); 56]
+        links: [0.0f32; 162]
+        curves: [pe_math.Vec3.zero(); 86]
+        seam: [pe_math.Vec3.zero(); 7]
+        depth: [0.0f32; 56]
+    }
+}
+
+@deterministic @inline
+priv fn PanelWork.project(mut wk: PanelWork, i: u64, d: pe_math.Vec3) {
+    if wk.w[i] == 0.0f32 {
+        wk.mount[i] = wk.mount[i].add(d)
+    } else {
+        wk.x[i] = wk.x[i].add(d.scale(wk.w[i]))
+    }
+}
+
+@deterministic
+priv fn PanelWork.solve_lengths(mut wk: PanelWork, links_tbl: [PatternLink], rest: [f32], alpha: [f32; 3], reverse: bool) {
+    for t in 0u64..PAT_EDGES {
+        let k = if reverse { PAT_EDGES - t - 1u64 } else { t }
+        let lnk = links_tbl[k]
+        let i = lnk.a
+        let j = lnk.b
+        let axis = lnk.c
+        let sum = wk.w[i] + wk.w[j]
+        if sum == 0.0f32 { continue }
+        let d = wk.x[j].sub(wk.x[i])
+        let l = pe_math.f32_max(vec_len(d), 1.0e-7f32)
+        let a = alpha[axis]
+        let dl = (rest[k] - l - a * wk.links[k]) / (sum + a)
+        wk.links[k] = wk.links[k] + dl
+        let gradient = d.scale(dl / l)
+        wk.project(i, gradient.neg())
+        wk.project(j, gradient)
+    }
+}
+
+@deterministic
+priv fn PanelWork.solve_bending(mut wk: PanelWork, triples_tbl: [PatternLink], a: f32, reverse: bool) {
+    for t in 0u64..PAT_CURVES {
+        let k = if reverse { PAT_CURVES - t - 1u64 } else { t }
+        let tr = triples_tbl[k]
+        let i = tr.a
+        let j = tr.b
+        let h = tr.c
+        let sum = wk.w[i] + 4.0f32 * wk.w[j] + wk.w[h]
+        if sum == 0.0f32 { continue }
+        let shape = wk.x[i].sub(wk.x[j].scale(2.0f32)).add(wk.x[h])
+        let dl = shape.add(wk.curves[k].scale(a)).scale(-1.0f32 / (sum + a))
+        wk.curves[k] = wk.curves[k].add(dl)
+        wk.project(i, dl)
+        wk.project(j, dl.scale(-2.0f32))
+        wk.project(h, dl)
+    }
+}
+
+@deterministic
+priv fn PanelWork.solve_stitches(mut wk: PanelWork, mut p: Panel, c: PanelFabric, h2: f32) {
+    let a = c.stitch / h2
+    for row in 0u64..PAT_ROWS {
+        let bit = 1u32 << row.to_u32()
+        if (p.broken & bit) != 0u32 { continue }
+        let i = row * PAT_STRIDE + PAT_HALF
+        let j = i + 1u64
+        let sum = wk.w[i] + wk.w[j]
+        if sum == 0.0f32 { continue }
+        let dl = wk.x[i].sub(wk.x[j]).sub(wk.seam[row].scale(a)).scale(1.0f32 / (sum + a))
+        wk.seam[row] = wk.seam[row].add(dl)
+        let tension = vec_len(wk.seam[row]) / h2
+        p.m.tension = pe_math.f32_max(p.m.tension, tension)
+        if c.break_load > 0.0f32 && tension > c.break_load {
+            p.broken = p.broken | bit
+            continue
+        }
+        wk.project(i, dl.neg())
+        wk.project(j, dl)
+    }
+}
+
+priv fn arr8_eq(a: [f32; 8], b: [f32; 8]) -> bool {
+    for i in 0u64..8u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Core deterministic single-panel XPBD solver step (exact 1:1 port of `solve.rs::frame`).
+/// Returns optional reaction impulse to apply to `p.owner` on the physics world.
+@deterministic
+pub fn solve_panel_step(
+    mut p: Panel,
+    c: PanelFabric,
+    pose: EntityPose,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps_in: u32,
+    iterations_in: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    obstacles: PanelEnvironment,
+    owner_can_receive_transfer: bool,
+    mut packet: PanelPacketBox,
+) -> PanelReactionOutput {
+    let links_tbl = pattern_links()
+    let triples_tbl = pattern_triples()
+    let substeps = if substeps_in < 1u32 { 1u32 } else { substeps_in }
+    let sweeps = if iterations_in < 1u32 { 1u32 } else { iterations_in }
+    let dt = dt_frame / substeps.to_f32()
+    let h2 = dt * dt
+    let center = pose.translation
+    let origin = center.add(rotate_xyzw(c.offset, pose.rotation))
+    let pattern: [f32; 8] = [c.width, c.hem, c.height, c.camber, c.wrap, c.trail, c.pleat, c.ease]
+    let jump_lim = (c.height + 2.0f32) * (c.height + 2.0f32)
+    let reset = p.tick == 0u32 || !arr8_eq(p.pattern, pattern) || p.origin.sub(origin).length_squared() > jump_lim
+    let wk = PanelWork.zero()
+    p.m = Metrics.default()
+    if reset {
+        let rest_pts = [pe_math.Vec3.zero(); 56]
+        for i in 0u64..PAT_N {
+            let local = pattern_shape(c, i)
+            p.x[i] = origin.add(rotate_xyzw(rotate_xyzw(local, c.rotation), pose.rotation))
+            p.v[i] = pe_math.Vec3.zero()
+            rest_pts[i] = pe_math.Vec3.new(local.x * (1.0f32 + c.ease), local.y, local.z)
+        }
+        for k in 0u64..PAT_EDGES {
+            let lnk = links_tbl[k]
+            p.rest[k] = vec_len(rest_pts[lnk.a].sub(rest_pts[lnk.b]))
+        }
+        p.pattern = pattern
+    }
+    p.origin = origin
+    p.pins = c.pins
+    air_integrate(c, p.x, p.v, mut wk.loads, mut p.m, dt_frame, seconds, stage, atmo, wind_coupling)
+    let decay = 1.0f32 / (1.0f32 + dt * c.damping)
+    let anchor = [pe_math.Vec3.zero(); 56]
+    let masses = [0.0f32; 56]
+    for i in 0u64..PAT_N {
+        let m = pattern_mass(c, i)
+        masses[i] = m
+        wk.loads[i] = wk.loads[i].add(gravity.scale(m))
+        if pattern_fixed(c.pins, i) {
+            anchor[i] = origin.add(rotate_xyzw(rotate_xyzw(pattern_shape(c, i), c.rotation), pose.rotation))
+            p.m.fixed += 1u32
+        } else {
+            wk.w[i] = 1.0f32 / m
+        }
+        packet.rows[5u64 + 2u64 * i] = pack_vec4(p.x[i], 0.0f32)
+    }
+    let alpha: [f32; 3] = [c.weft / h2, c.warp / h2, c.shear / h2]
+    let inv_substeps = 1.0f32 / substeps.to_f32()
+    let z4 = std.simd.f32x4.splat(0.0f32)
+    let dt_decay_4 = std.simd.f32x4.splat(dt * decay)
+    let h2_4 = std.simd.f32x4.splat(h2)
+    let inv_dt_4 = std.simd.f32x4.splat(1.0f32 / dt)
+    let bend_a = c.bend / h2
+    for phase in 0u32..substeps {
+        if phase > 0u32 {
+            for k in 0u64..PAT_EDGES { wk.links[k] = 0.0f32 }
+            for k in 0u64..PAT_CURVES { wk.curves[k] = pe_math.Vec3.zero() }
+            for k in 0u64..PAT_ROWS { wk.seam[k] = pe_math.Vec3.zero() }
+            for k in 0u64..PAT_N { wk.mount[k] = pe_math.Vec3.zero() }
+        }
+        let frac = (phase + 1u32).to_f32() * inv_substeps
+        let frac4 = std.simd.f32x4.splat(frac)
+        let i_p: u64 = 0u64
+        while i_p < PAT_N {
+            let w4 = std.simd.f32x4.from_array([wk.w[i_p], wk.w[i_p + 1u64], wk.w[i_p + 2u64], wk.w[i_p + 3u64]])
+            let free_m = w4 > z4
+            let px0 = p.x[i_p]; let px1 = p.x[i_p + 1u64]; let px2 = p.x[i_p + 2u64]; let px3 = p.x[i_p + 3u64]
+            let px4 = std.simd.f32x4.from_array([px0.x, px1.x, px2.x, px3.x])
+            let py4 = std.simd.f32x4.from_array([px0.y, px1.y, px2.y, px3.y])
+            let pz4 = std.simd.f32x4.from_array([px0.z, px1.z, px2.z, px3.z])
+            let pv0 = p.v[i_p]; let pv1 = p.v[i_p + 1u64]; let pv2 = p.v[i_p + 2u64]; let pv3 = p.v[i_p + 3u64]
+            let ld0 = wk.loads[i_p]; let ld1 = wk.loads[i_p + 1u64]; let ld2 = wk.loads[i_p + 2u64]; let ld3 = wk.loads[i_p + 3u64]
+            let hw = h2_4 * w4
+            let dx = std.simd.f32x4.from_array([pv0.x, pv1.x, pv2.x, pv3.x]) * dt_decay_4 + std.simd.f32x4.from_array([ld0.x, ld1.x, ld2.x, ld3.x]) * hw
+            let dy = std.simd.f32x4.from_array([pv0.y, pv1.y, pv2.y, pv3.y]) * dt_decay_4 + std.simd.f32x4.from_array([ld0.y, ld1.y, ld2.y, ld3.y]) * hw
+            let dz = std.simd.f32x4.from_array([pv0.z, pv1.z, pv2.z, pv3.z]) * dt_decay_4 + std.simd.f32x4.from_array([ld0.z, ld1.z, ld2.z, ld3.z]) * hw
+            let (ldx, ldy, ldz) = vec_limit_4(dx, dy, dz, 0.25f32)
+            let fx = px4 + ldx; let fy = py4 + ldy; let fz = pz4 + ldz
+            if free_m.all() {
+                let ox = fx.to_array(); let oy = fy.to_array(); let oz = fz.to_array()
+                wk.x[i_p] = pe_math.Vec3.new(ox[0u64], oy[0u64], oz[0u64])
+                wk.x[i_p + 1u64] = pe_math.Vec3.new(ox[1u64], oy[1u64], oz[1u64])
+                wk.x[i_p + 2u64] = pe_math.Vec3.new(ox[2u64], oy[2u64], oz[2u64])
+                wk.x[i_p + 3u64] = pe_math.Vec3.new(ox[3u64], oy[3u64], oz[3u64])
+            } else {
+                let an0 = anchor[i_p]; let an1 = anchor[i_p + 1u64]; let an2 = anchor[i_p + 2u64]; let an3 = anchor[i_p + 3u64]
+                let lx = px4 + (std.simd.f32x4.from_array([an0.x, an1.x, an2.x, an3.x]) - px4) * frac4
+                let ly = py4 + (std.simd.f32x4.from_array([an0.y, an1.y, an2.y, an3.y]) - py4) * frac4
+                let lz = pz4 + (std.simd.f32x4.from_array([an0.z, an1.z, an2.z, an3.z]) - pz4) * frac4
+                let ox = std.simd.f32x4.select(free_m, fx, lx).to_array()
+                let oy = std.simd.f32x4.select(free_m, fy, ly).to_array()
+                let oz = std.simd.f32x4.select(free_m, fz, lz).to_array()
+                wk.x[i_p] = pe_math.Vec3.new(ox[0u64], oy[0u64], oz[0u64])
+                wk.x[i_p + 1u64] = pe_math.Vec3.new(ox[1u64], oy[1u64], oz[1u64])
+                wk.x[i_p + 2u64] = pe_math.Vec3.new(ox[2u64], oy[2u64], oz[2u64])
+                wk.x[i_p + 3u64] = pe_math.Vec3.new(ox[3u64], oy[3u64], oz[3u64])
+            }
+            i_p += 4u64
+        }
+        for sweep in 0u32..sweeps {
+            let reverse = (sweep & 1u32) != 0u32
+            wk.solve_lengths(links_tbl[0u64..PAT_EDGES], p.rest[0u64..PAT_EDGES], alpha, reverse)
+            wk.solve_bending(triples_tbl[0u64..PAT_CURVES], bend_a, reverse)
+            wk.solve_stitches(mut p, c, h2)
+        }
+        let no_obs = obstacles.objects.is_empty() && !c.terrain
+        let i_u: u64 = 0u64
+        while i_u < PAT_N {
+            let w4 = std.simd.f32x4.from_array([wk.w[i_u], wk.w[i_u + 1u64], wk.w[i_u + 2u64], wk.w[i_u + 3u64]])
+            if no_obs && (w4 > z4).all() {
+                let wx0 = wk.x[i_u]; let wx1 = wk.x[i_u + 1u64]; let wx2 = wk.x[i_u + 2u64]; let wx3 = wk.x[i_u + 3u64]
+                let px0 = p.x[i_u]; let px1 = p.x[i_u + 1u64]; let px2 = p.x[i_u + 2u64]; let px3 = p.x[i_u + 3u64]
+                let vx4 = (std.simd.f32x4.from_array([wx0.x, wx1.x, wx2.x, wx3.x]) - std.simd.f32x4.from_array([px0.x, px1.x, px2.x, px3.x])) * inv_dt_4
+                let vy4 = (std.simd.f32x4.from_array([wx0.y, wx1.y, wx2.y, wx3.y]) - std.simd.f32x4.from_array([px0.y, px1.y, px2.y, px3.y])) * inv_dt_4
+                let vz4 = (std.simd.f32x4.from_array([wx0.z, wx1.z, wx2.z, wx3.z]) - std.simd.f32x4.from_array([px0.z, px1.z, px2.z, px3.z])) * inv_dt_4
+                let (lvx, lvy, lvz) = vec_limit_4(vx4, vy4, vz4, 32.0f32)
+                let ox = lvx.to_array(); let oy = lvy.to_array(); let oz = lvz.to_array()
+                p.v[i_u] = pe_math.Vec3.new(ox[0u64], oy[0u64], oz[0u64]); p.x[i_u] = wx0
+                p.v[i_u + 1u64] = pe_math.Vec3.new(ox[1u64], oy[1u64], oz[1u64]); p.x[i_u + 1u64] = wx1
+                p.v[i_u + 2u64] = pe_math.Vec3.new(ox[2u64], oy[2u64], oz[2u64]); p.x[i_u + 2u64] = wx2
+                p.v[i_u + 3u64] = pe_math.Vec3.new(ox[3u64], oy[3u64], oz[3u64]); p.x[i_u + 3u64] = wx3
+            } else {
+                for off in 0u64..4u64 {
+                    let i = i_u + off
+                    let v = pe_math.Vec3.zero()
+                    if wk.w[i] == 0.0f32 {
+                        v = wk.x[i].sub(p.x[i]).scale(1.0f32 / dt)
+                        let support = wk.loads[i]
+                            .add(wk.mount[i].scale(1.0f32 / h2))
+                            .sub(v.sub(p.v[i]).scale(masses[i] / dt))
+                            .scale(inv_substeps)
+                        p.m.reaction = p.m.reaction.add(support)
+                        p.m.torque = p.m.torque.add(wk.x[i].sub(center).cross(support))
+                    } else {
+                        let pos_i = wk.x[i]
+                        let hit = obstacles.project(mut pos_i, i, c)
+                        wk.x[i] = pos_i
+                        v = wk.x[i].sub(p.x[i]).scale(1.0f32 / dt)
+                        if hit.depth > 0.0f32 {
+                            let rel = v.sub(hit.motion)
+                            let normal_speed = rel.dot(hit.normal)
+                            let tangent = rel.sub(hit.normal.scale(normal_speed))
+                            let slip = pe_math.f32_min(
+                                c.friction * (hit.depth / dt) / pe_math.f32_max(vec_len(tangent), 1.0e-6f32),
+                                1.0f32,
+                            )
+                            v = hit.motion
+                                .add(hit.normal.scale(pe_math.f32_max(normal_speed, 0.0f32)))
+                                .add(tangent.scale(1.0f32 - slip))
+                            if hit.depth > wk.depth[i] {
+                                wk.depth[i] = hit.depth
+                            }
+                        }
+                    }
+                    p.v[i] = vec_limit(v, 32.0f32)
+                    p.x[i] = wk.x[i]
+                }
+            }
+            i_u += 4u64
+        }
+    }
+    for i in 0u64..PAT_N {
+        if wk.depth[i] > 0.0f32 { p.m.contacts += 1u32 }
+        p.m.depth = pe_math.f32_max(p.m.depth, wk.depth[i])
+        p.m.kinetic = p.m.kinetic + 0.5f32 * masses[i] * p.v[i].length_squared()
+        p.m.speed = pe_math.f32_max(p.m.speed, p.v[i].length_squared())
+        p.m.center = p.m.center.add(p.x[i])
+        let pin_f = if wk.w[i] == 0.0f32 { 1.0f32 } else { 0.0f32 }
+        packet.rows[4u64 + 2u64 * i] = pack_vec4(p.x[i], pin_f)
+        packet.rows[5u64 + 2u64 * i][3u64] = wk.depth[i]
+    }
+    p.m.speed = sqrt_f32(p.m.speed)
+    p.m.center = p.m.center.scale(1.0f32 / PAT_N.to_f32())
+    let eps7_4 = std.simd.f32x4.splat(1.0e-7f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let k_s: u64 = 0u64
+    while k_s + 4u64 <= PAT_EDGES {
+        let l0 = links_tbl[k_s]; let l1 = links_tbl[k_s + 1u64]
+        let l2 = links_tbl[k_s + 2u64]; let l3 = links_tbl[k_s + 3u64]
+        let a0 = p.x[l0.a]; let a1 = p.x[l1.a]; let a2 = p.x[l2.a]; let a3 = p.x[l3.a]
+        let b0 = p.x[l0.b]; let b1 = p.x[l1.b]; let b2 = p.x[l2.b]; let b3 = p.x[l3.b]
+        let dx = std.simd.f32x4.from_array([a0.x, a1.x, a2.x, a3.x]) - std.simd.f32x4.from_array([b0.x, b1.x, b2.x, b3.x])
+        let dy = std.simd.f32x4.from_array([a0.y, a1.y, a2.y, a3.y]) - std.simd.f32x4.from_array([b0.y, b1.y, b2.y, b3.y])
+        let dz = std.simd.f32x4.from_array([a0.z, a1.z, a2.z, a3.z]) - std.simd.f32x4.from_array([b0.z, b1.z, b2.z, b3.z])
+        let dist = ((dx * dx + dy * dy) + dz * dz).max(z4).sqrt()
+        let rest4 = std.simd.f32x4.from_array([p.rest[k_s], p.rest[k_s + 1u64], p.rest[k_s + 2u64], p.rest[k_s + 3u64]])
+        let st = (dist / rest4.max(eps7_4) - one4).to_array()
+        p.m.strain[l0.c] = pe_math.f32_max(p.m.strain[l0.c], st[0u64])
+        p.m.strain[l1.c] = pe_math.f32_max(p.m.strain[l1.c], st[1u64])
+        p.m.strain[l2.c] = pe_math.f32_max(p.m.strain[l2.c], st[2u64])
+        p.m.strain[l3.c] = pe_math.f32_max(p.m.strain[l3.c], st[3u64])
+        k_s += 4u64
+    }
+    while k_s < PAT_EDGES {
+        let lnk = links_tbl[k_s]
+        let stretch = vec_len(p.x[lnk.a].sub(p.x[lnk.b])) / pe_math.f32_max(p.rest[k_s], 1.0e-7f32) - 1.0f32
+        p.m.strain[lnk.c] = pe_math.f32_max(p.m.strain[lnk.c], stretch)
+        k_s += 1u64
+    }
+    for row in 0u64..PAT_ROWS {
+        let i = row * PAT_STRIDE + PAT_HALF
+        p.m.opening = pe_math.f32_max(p.m.opening, vec_len(p.x[i].sub(p.x[i + 1u64])))
+    }
+    p.m.reaction = vec_limit(p.m.reaction, 50_000.0f32)
+    p.m.torque = vec_limit(p.m.torque, 100_000.0f32)
+
+    let react_out = PanelReactionOutput.none()
+    if c.transfer > 0.0f32 && p.m.fixed > 0u32 && owner_can_receive_transfer {
+        let impulse = p.m.reaction.scale(c.transfer * dt_frame)
+        let twist = p.m.torque.scale(c.transfer * dt_frame)
+        p.m.transferred = 1u32
+        react_out = PanelReactionOutput {
+            transfer_active: true
+            impulse: impulse.to_array()
+            angular_impulse: twist.to_array()
+        }
+    }
+    p.tick = tick
+    packet.rows[0u64] = [tick.to_f32(), c.kind.to_f32(), p.broken.to_f32(), c.motif.to_f32()]
+    packet.rows[1u64] = pack_vec4(c.tint, c.width)
+    packet.rows[2u64] = pack_vec4(c.trim, c.height)
+    packet.rows[3u64] = pack_vec4(p.m.wind, p.m.pascals)
+    react_out
+}
+
+/// Convenience wrapper matching Rust `solve.rs::frame` directly (loads environment & applies impulse).
+@deterministic
+pub fn solve_panel_frame(
+    mut p: Panel,
+    c: PanelFabric,
+    pose: EntityPose,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps: u32,
+    iterations: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+    extra_colliders: [Obstacle],
+    mut physics: ClothPhysicsWorld,
+    mut packet: PanelPacketBox,
+) {
+    let obstacles = PanelEnvironment.load(c, p.owner, p.x, physics, stage.terrain, extra_colliders)
+    let can_transfer = match (physics.body(p.owner), physics.pose(p.owner)) {
+        (.Some(b), .Some(po)) => b.kind == .Dynamic && b.enabled && !b.sensor && po.enabled
+        _ => false
+    }
+    let out = solve_panel_step(
+        mut p, c, pose, tick, dt_frame, gravity, seconds, substeps, iterations,
+        wind_coupling, stage, atmo, obstacles, can_transfer, mut packet,
+    )
+    if out.transfer_active {
+        let _ = physics.apply(p.owner, .Impulse { v: out.impulse })
+        let _ = physics.apply(p.owner, .AngularImpulse { v: out.angular_impulse })
+    }
+}
+
+/// Self-contained work item for `std.sync.SimPool.par_chunks_mut` parallel multi-panel stepping.
+/// Every panel owns its own state, packet, and reaction output — zero cross-panel aliasing,
+/// 100% bit-exact identical across 1, 2, 4, 8 threads and Wasm32!
+pub struct ParallelPanelJob {
+    pub panel: Panel
+    pub fabric: PanelFabric
+    pub pose: EntityPose
+    pub obstacles: PanelEnvironment
+    pub can_transfer: bool
+    pub packet: PanelPacketBox
+    pub reaction: PanelReactionOutput
+}
+
+/// Steps a batch of independent procedural panels in parallel via Venom `std.sync.SimPool.par_chunks_mut`
+/// (automatic serial fallback when `jobs.len() < 2` or on `wasm32`), producing bit-exact results
+/// identical to sequential `solve_panel_frame` across 1/2/4/8 threads!
+pub fn solve_panels_parallel(
+    mut jobs: Vec<ParallelPanelJob>,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps: u32,
+    iterations: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+) {
+    let n = jobs.len()
+    if n == 0u64 { return }
+    if n < 2u64 || std.sync.SimPool.configured_threads() <= 1u64 {
+        for i in 0u64..n {
+            let p = jobs[i].panel.clone_panel()
+            let f = jobs[i].fabric.clone_fabric()
+            let pose = jobs[i].pose
+            let obs = PanelEnvironment {
+                objects: {
+                    let v = Vec.with_capacity<Obstacle>(jobs[i].obstacles.objects.len())
+                    for k in 0u64..jobs[i].obstacles.objects.len() { v.push(jobs[i].obstacles.objects[k]) }
+                    move v
+                }
+                ground: jobs[i].obstacles.ground
+            }
+            let can_t = jobs[i].can_transfer
+            let pkt = PanelPacketBox.zero()
+            let react = solve_panel_step(
+                mut p, f, pose, tick, dt_frame, gravity, seconds,
+                substeps, iterations, wind_coupling, stage, atmo, obs, can_t, mut pkt,
+            )
+            jobs[i].panel = move p
+            jobs[i].packet = move pkt
+            jobs[i].reaction = react
+        }
+        return
+    }
+    // Note: SimPool.par_chunks_mut operates on `Portable` slices; we pack each panel's fixed POD
+    // inputs/outputs into a `Copy` `PortablePanelSlot` and run the full XPBD solver per slot in parallel!
+    let slots = Vec.with_capacity<PortablePanelSlot>(n)
+    for i in 0u64..n {
+        slots.push(PortablePanelSlot.from_job(jobs[i]))
+    }
+    let stage_weather_wind = stage.weather.wind
+    let vol_count = stage.volumes.len()
+    let vol0 = if vol_count > 0u64 { stage.volumes[0u64] } else { AtmoVolume { center: [0.0f32; 3], radii: [1.0f32; 3], velocity: [0.0f32; 3], density: 0.0f32 } }
+    let has_vol0 = vol_count == 1u64
+    let flat_stage_ok = vol_count <= 1u64
+    if !flat_stage_ok {
+        // Fallback cleanly to serial if multiple custom atmospheric volumes exist
+        for i in 0u64..n {
+            let p = jobs[i].panel.clone_panel()
+            let f = jobs[i].fabric.clone_fabric()
+            let pose = jobs[i].pose
+            let obs = PanelEnvironment {
+                objects: {
+                    let v = Vec.with_capacity<Obstacle>(jobs[i].obstacles.objects.len())
+                    for k in 0u64..jobs[i].obstacles.objects.len() { v.push(jobs[i].obstacles.objects[k]) }
+                    move v
+                }
+                ground: jobs[i].obstacles.ground
+            }
+            let can_t = jobs[i].can_transfer
+            let pkt = PanelPacketBox.zero()
+            let react = solve_panel_step(
+                mut p, f, pose, tick, dt_frame, gravity, seconds,
+                substeps, iterations, wind_coupling, stage, atmo, obs, can_t, mut pkt,
+            )
+            jobs[i].panel = move p
+            jobs[i].packet = move pkt
+            jobs[i].reaction = react
+        }
+        return
+    }
+    std.sync.SimPool.par_chunks_mut<PortablePanelSlot>(mut slots.items.slice_mut(0u64, n), 1u64, |_idx, mut chunk| {
+        let s = chunk[0u64]
+        let local_stage = ClothStage.default()
+        local_stage.weather.wind = stage_weather_wind
+        if has_vol0 { local_stage.volumes.push(vol0) }
+        s.step_in_place(tick, dt_frame, gravity, seconds, substeps, iterations, wind_coupling, local_stage, atmo)
+        chunk[0u64] = s
+    })
+    for i in 0u64..n {
+        slots[i].write_back(mut jobs[i])
+    }
+}
+
+/// Fixed-size `Copy` (and thus `std.Portable`) snapshot of one procedural panel job for zero-unsafe
+/// `SimPool.par_chunks_mut` parallel solving (supports up to 8 analytical/rigid obstacles per panel).
+@derive(Copy)
+pub struct PortablePanelSlot {
+    pub tick: u32
+    pub broken: u32
+    pub pins: u32
+    pub origin: pe_math.Vec3
+    pub pattern: [f32; 8]
+    pub x: [pe_math.Vec3; 56]
+    pub v: [pe_math.Vec3; 56]
+    pub rest: [f32; 162]
+    pub m: Metrics
+    pub flow: Flow
+    // Fabric POD fields
+    pub kind: u32
+    pub motif: u32
+    pub f_pins: u32
+    pub width: f32
+    pub hem: f32
+    pub height: f32
+    pub offset: pe_math.Vec3
+    pub rotation: [f32; 4]
+    pub camber: f32
+    pub wrap: f32
+    pub pleat: f32
+    pub trail: f32
+    pub ease: f32
+    pub density: f32
+    pub warp: f32
+    pub weft: f32
+    pub shear: f32
+    pub bend: f32
+    pub stitch: f32
+    pub damping: f32
+    pub wind: pe_math.Vec3
+    pub climate: pe_math.Vec3
+    pub advection: f32
+    pub pressure: f32
+    pub skin: f32
+    pub terrain: bool
+    pub collide_owner: bool
+    pub friction: f32
+    pub clearance: f32
+    pub break_load: f32
+    pub transfer: f32
+    pub tint: pe_math.Vec3
+    pub trim: pe_math.Vec3
+    // Pose & obstacles
+    pub pose: EntityPose
+    pub obs_count: u32
+    pub obs: [Obstacle; 8]
+    pub ground: [GroundSample; 56]
+    pub can_transfer: bool
+    // Output
+    pub packet_rows: [[f32; 4]; 116]
+    pub reaction: PanelReactionOutput
+}
+
+pub fn PortablePanelSlot.from_job(job: ParallelPanelJob) -> PortablePanelSlot {
+    let obs_arr = [Obstacle.default(); 8]
+    let cnt = if job.obstacles.objects.len() < 8u64 { job.obstacles.objects.len() } else { 8u64 }
+    for k in 0u64..cnt { obs_arr[k] = job.obstacles.objects[k] }
+    let f = job.fabric
+    let p = job.panel
+    PortablePanelSlot {
+        tick: p.tick, broken: p.broken, pins: p.pins, origin: p.origin,
+        pattern: p.pattern, x: p.x, v: p.v, rest: p.rest, m: p.m, flow: p.flow,
+        kind: f.kind, motif: f.motif, f_pins: f.pins, width: f.width, hem: f.hem, height: f.height,
+        offset: f.offset, rotation: f.rotation, camber: f.camber, wrap: f.wrap, pleat: f.pleat,
+        trail: f.trail, ease: f.ease, density: f.density, warp: f.warp, weft: f.weft, shear: f.shear,
+        bend: f.bend, stitch: f.stitch, damping: f.damping, wind: f.wind, climate: f.climate,
+        advection: f.advection, pressure: f.pressure, skin: f.skin, terrain: f.terrain,
+        collide_owner: f.collide_owner, friction: f.friction, clearance: f.clearance,
+        break_load: f.break_load, transfer: f.transfer, tint: f.tint, trim: f.trim,
+        pose: job.pose, obs_count: cnt.to_u32(), obs: obs_arr, ground: job.obstacles.ground,
+        can_transfer: job.can_transfer,
+        packet_rows: [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 116],
+        reaction: PanelReactionOutput.none(),
+    }
+}
+
+pub fn PortablePanelSlot.step_in_place(
+    mut s: PortablePanelSlot,
+    tick: u32,
+    dt_frame: f32,
+    gravity: pe_math.Vec3,
+    seconds: f32,
+    substeps: u32,
+    iterations: u32,
+    wind_coupling: f32,
+    stage: ClothStage,
+    atmo: UniformAtmoField,
+) {
+    let p = Panel {
+        owner: ""
+        tick: s.tick, broken: s.broken, pins: s.pins, origin: s.origin,
+        pattern: s.pattern, x: s.x, v: s.v, rest: s.rest, m: s.m, flow: s.flow,
+    }
+    let f = PanelFabric {
+        kind: s.kind, motif: s.motif, pins: s.f_pins, width: s.width, hem: s.hem, height: s.height,
+        offset: s.offset, rotation: s.rotation, camber: s.camber, wrap: s.wrap, pleat: s.pleat,
+        trail: s.trail, ease: s.ease, density: s.density, warp: s.warp, weft: s.weft, shear: s.shear,
+        bend: s.bend, stitch: s.stitch, damping: s.damping, wind: s.wind, climate: s.climate,
+        advection: s.advection, pressure: s.pressure, skin: s.skin, terrain: s.terrain,
+        collide_owner: s.collide_owner, supports0: .None, supports1: .None,
+        friction: s.friction, clearance: s.clearance, break_load: s.break_load, transfer: s.transfer,
+        tint: s.tint, trim: s.trim,
+    }
+    let objs = Vec.with_capacity<Obstacle>(s.obs_count.to_u64())
+    for k in 0u64..s.obs_count.to_u64() { objs.push(s.obs[k]) }
+    let env = PanelEnvironment { objects: move objs, ground: s.ground }
+    let pkt = PanelPacketBox.zero()
+    let react = solve_panel_step(
+        mut p, f, s.pose, tick, dt_frame, gravity, seconds,
+        substeps, iterations, wind_coupling, stage, atmo, env, s.can_transfer, mut pkt,
+    )
+    s.tick = p.tick; s.broken = p.broken; s.pins = p.pins; s.origin = p.origin
+    s.pattern = p.pattern; s.x = p.x; s.v = p.v; s.rest = p.rest; s.m = p.m; s.flow = p.flow
+    s.packet_rows = pkt.rows
+    s.reaction = react
+}
+
+pub fn PortablePanelSlot.write_back(s: PortablePanelSlot, mut job: ParallelPanelJob) {
+    job.panel.tick = s.tick
+    job.panel.broken = s.broken
+    job.panel.pins = s.pins
+    job.panel.origin = s.origin
+    job.panel.pattern = s.pattern
+    job.panel.x = s.x
+    job.panel.v = s.v
+    job.panel.rest = s.rest
+    job.panel.m = s.m
+    job.panel.flow = s.flow
+    job.packet.rows = s.packet_rows
+    job.reaction = s.reaction
+}

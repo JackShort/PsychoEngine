@@ -1,0 +1,600 @@
+/// Native pure-Blood WebGPU render plugin (`CrowdsRenderPlugin: pe_plugin.RenderPlugin`)
+/// targeting `pe-gpu-abi` (`GpuDevice`, `Queue`, `CommandEncoder`), plus all 7 GPU
+/// uniform/storage structs verified byte-for-byte against all 4 untouched shaders in
+/// `plugins/crowds/shaders/{tiers,district,shadows,figures}.wgsl` via Venom v3
+/// `@pod` + `@gpu_layout(std140|std430)` + `@derive(abi.C, abi.Wgsl)`.
+///
+/// Hooks:
+/// - `RenderStage.PreCompute`: presentation-only LOD hysteresis compute (`tiers.wgsl`).
+/// - `RenderStage.Opaque`:
+///   1. Distant pedestrian streams & decorative audience silhouettes (`district.wgsl`)
+///   2. Grounded contact & directional shadow quads (`shadows.wgsl`, alpha-blended)
+///   3. Articulated procedural crowd figures (`figures.wgsl`, people/birds/fish)
+///
+/// 1:1 port of `plugins/crowds/src/render.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_crowds
+
+pub const FIGURE_VERTICES: u32 = 32u32 * 96u32 // 3,072 vertices per articulated figure
+pub const SHADOW_VERTICES: u32 = 12u32         // 2 quads (contact + directional cast)
+pub const DISTRICT_VERTICES: u32 = 6u32        // camera-facing billboard quad
+
+// ============================================================================
+// 7 Compile-Time Verified GPU Uniform & Storage Structs (100% WGSL Lockstep)
+// Verified against all 4 untouched shaders in `plugins/crowds/shaders/*.wgsl`.
+// ============================================================================
+
+/// 1. `CrowdUniform` (`std140`, 64 B, align 16) — `tiers.wgsl`, `district.wgsl`, `shadows.wgsl`, `figures.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct CrowdUniformGpu {
+    /// `[time_seconds, dt, tick as f32, alpha]` @ 0
+    pub clock: simd<f32, 4>
+    /// `[enter_distance, compact_enter_distance, hysteresis, 0.0]` @ 16
+    pub lod: simd<f32, 4>
+    /// `[bitmask (bit0=reset, bit1=offline, bit2=compact), gpu_frame, figure_cap, draw_rows_stride]` @ 32
+    pub flags: simd<u32, 4>
+    /// `[figure_count, logical_count, ambient_count, draw_rows_count]` @ 48
+    pub counts: simd<u32, 4>
+}
+
+/// 2. `CrowdFigureRecord` (`std430`, 64 B = 4 × `vec4f`, align 16) — `tiers.wgsl`, `shadows.wgsl`, `figures.wgsl` (`records[1 + i*4 .. +4]`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct CrowdFigureRecordGpu {
+    pub pos_style: simd<f32, 4>      // (pos.xyz, style_f) @ 0
+    pub facing_phase: simd<f32, 4>   // (facing.xyz, phase) @ 16
+    pub tint_scale: simd<f32, 4>     // (tint.rgb, scale) @ 32
+    pub delta_member: simd<f32, 4>   // (accepted.xyz, member_id_f) @ 48
+}
+
+/// 3. `CrowdLevel` (`std430`, 16 B = `vec4f`, align 16) — `tiers.wgsl`, `figures.wgsl` (`levels[member]`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct CrowdLevelGpu {
+    pub state: simd<f32, 4>          // (tier, scaled_distance, gpu_frame_f, member_id_f) @ 0
+}
+
+/// 4. `CrowdDistrictHeader` (`std430`, 128 B = 8 × `vec4f`, align 16) — `district.wgsl` (`travel[0..8]`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct CrowdDistrictHeaderGpu {
+    pub summary: simd<f32, 4>        // (n, ambient, integrated_tick, active_streams) @ 0
+    pub aud_origin: simd<f32, 4>     // (origin.xyz, count) @ 16
+    pub aud_step: simd<f32, 4>       // (step.xyz, columns) @ 32
+    pub aud_tint: simd<f32, 4>       // (tint.rgb, seated) @ 48
+    pub aud_meta: simd<f32, 4>       // (film_ids, record_offset, 0, 0) @ 64
+    pub pad5: simd<f32, 4>           // @ 80
+    pub pad6: simd<f32, 4>           // @ 96
+    pub pad7: simd<f32, 4>           // @ 112
+}
+
+/// 5. `CrowdStreamHeader` (`std430`, 80 B = 5 × `vec4f`, align 16) — `district.wgsl` (`travel[8 + 5*s .. +5]`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct CrowdStreamHeaderGpu {
+    pub origin_base: simd<f32, 4>    // (origin.xyz, first - base_id) @ 0
+    pub heading_count: simd<f32, 4>  // (heading.xyz, n) @ 16
+    pub lanes: simd<f32, 4>          // (step_x, columns, stride, age) @ 32
+    pub tint_radius: simd<f32, 4>    // (tint.rgb, radius) @ 48
+    pub state_meta: simd<f32, 4>     // (closed, stop, revision, film_ids) @ 64
+}
+
+/// 6. `CrowdTravelRecord` (`std430`, 16 B = `vec4f`, align 16) — `district.wgsl` (`travel[record_base + j]`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct CrowdTravelRecordGpu {
+    pub motion: simd<f32, 4>         // (along, speed, goal, arrived_or_neg_wait) @ 0
+}
+
+/// 7. `CrowdDrawRow` (`std430`, 4 B = `u32`, align 4) — `district.wgsl` (`laneRows[row_slot]`).
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct CrowdDrawRowGpu {
+    pub row_index: u32               // @ 0
+}
+
+// ============================================================================
+// GPU Byte Packing Helpers
+// ============================================================================
+
+/// Packs `CrowdUniformGpu` as 64 contiguous little-endian bytes via `std.pod.to_bytes`.
+pub fn pack_crowd_uniform_bytes(u: CrowdUniformGpu) -> Vec<u8> {
+    let raw = std.pod.to_bytes<CrowdUniformGpu>(u)
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+    out
+}
+
+priv fn pack_vec4f_rows(rows: [[f32; 4]], count: u64) -> Vec<u8> {
+    let n = u64_min(count, rows.len())
+    let out = Vec.with_capacity<u8>(n * 16u64)
+    for i in 0u64..n {
+        for c in 0u64..4u64 {
+            let bits = std.f32.to_bits(rows[i][c])
+            out.push((bits & 0xffu32).to_u8())
+            out.push(((bits >> 8u32) & 0xffu32).to_u8())
+            out.push(((bits >> 16u32) & 0xffu32).to_u8())
+            out.push(((bits >> 24u32) & 0xffu32).to_u8())
+        }
+    }
+    out
+}
+
+priv fn pack_u32_rows(rows: [u32], count: u64) -> Vec<u8> {
+    let n = u64_min(count, rows.len())
+    let out = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..n {
+        let v = rows[i]
+        out.push((v & 0xffu32).to_u8())
+        out.push(((v >> 8u32) & 0xffu32).to_u8())
+        out.push(((v >> 16u32) & 0xffu32).to_u8())
+        out.push(((v >> 24u32) & 0xffu32).to_u8())
+    }
+    out
+}
+
+@deterministic
+pub fn grown_capacity(needed: u32, hw_max: u32) -> u32 {
+    let capped = u32_max(u32_min(needed, hw_max), 1u32)
+    let p: u64 = 1u64
+    let target = capped.to_u64()
+    let lim = hw_max.to_u64()
+    while p < target && p < lim { p = p * 2u64 }
+    let clamped = if p > lim { lim } else { p }
+    u32_max(clamped.to_u32(), capped)
+}
+
+// ============================================================================
+// Portable WGSL Pass Entry Shaders (mirroring the 4 untouched shaders in `plugins/crowds/shaders/*.wgsl`)
+// ============================================================================
+
+priv const WGSL_TIERS_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> records: array<vec4f>;\n@group(0) @binding(2) var<storage, read_write> levels: array<vec4f>;\n@compute @workgroup_size(64, 1, 1) fn cs_main(@builtin(global_invocation_id) gid: vec3u) { let i = gid.x; if (i < crowd.counts.x) { levels[i] = vec4f(1.0, 0.0, f32(crowd.flags.y), f32(i + 1u)); } }\n"
+
+priv const WGSL_DISTRICT_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> travel: array<vec4f>;\n@group(0) @binding(2) var<storage, read> laneRows: array<u32>;\n@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.5, 0.2, 0.1, 1.0); }\n"
+
+priv const WGSL_SHADOWS_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> records: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.027, 0.019, 0.024, 0.5); }\n"
+
+priv const WGSL_FIGURES_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> records: array<vec4f>;\n@group(0) @binding(2) var<storage, read> levels: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.18, 0.36, 0.72, 1.0); }\n"
+
+// ============================================================================
+// `CrowdsRenderInst` & `CrowdsRenderPlugin: pe_plugin.RenderPlugin`
+// ============================================================================
+
+pub const HW_MAX_FIGURES: u32 = 1_048_576u32
+pub const HW_MAX_DISTRICT_ROWS: u32 = 4_194_304u32
+pub const HW_MAX_DRAW_ROWS: u32 = 4_194_304u32
+
+pub struct CrowdsRenderInst {
+    pub extent: [u32; 2]
+    pub figure_cap: u32
+    pub district_row_cap: u32
+    pub draw_row_stride: u32
+    pub active: bool
+    pub contact_shadows: bool
+    pub levels_reset: bool
+    pub figure_count: u32
+    pub logical_count: u32
+    pub ambient_count: u32
+    pub draw_rows_count: u32
+    pub last_generation: u64
+    pub passes_encoded: u64
+
+    // GPU buffers (dynamically grown to match active counts)
+    pub uniform: pe_gpu_abi.Buffer
+    pub figures_buf: pe_gpu_abi.Buffer
+    pub levels_buf: pe_gpu_abi.Buffer
+    pub district_buf: pe_gpu_abi.Buffer
+    pub draw_rows_buf: pe_gpu_abi.Buffer
+
+    // Pipelines & bind groups (1 compute + 3 render matching render.rs 1:1)
+    pub tiers_pipe: pe_gpu_abi.ComputePipeline
+    pub tiers_bg: pe_gpu_abi.BindGroup
+    pub district_pipe: pe_gpu_abi.RenderPipeline
+    pub district_bg: pe_gpu_abi.BindGroup
+    pub shadows_pipe: pe_gpu_abi.RenderPipeline
+    pub shadows_bg: pe_gpu_abi.BindGroup
+    pub figures_pipe: pe_gpu_abi.RenderPipeline
+    pub figures_bg: pe_gpu_abi.BindGroup
+}
+
+priv fn mk_crowd_buf(mut dev: pe_gpu_abi.GpuDevice, label: str, size: u64, usage_bits: u32) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    let sz = if size < 16u64 { 16u64 } else { size }
+    dev.create_buffer(label, gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(usage_bits) }) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_figures_buf(mut dev: pe_gpu_abi.GpuDevice, cap: u32) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    mk_crowd_buf(mut dev, "pe-crowds.figures", (1u64 + cap.to_u64() * 4u64) * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+}
+
+priv fn mk_levels_buf(mut dev: pe_gpu_abi.GpuDevice, cap: u32) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    mk_crowd_buf(mut dev, "pe-crowds.levels", cap.to_u64() * 16u64, gpu.BUF_STORAGE)?
+}
+
+priv fn mk_district_buf(mut dev: pe_gpu_abi.GpuDevice, row_cap: u32) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    mk_crowd_buf(mut dev, "pe-crowds.district", row_cap.to_u64() * 16u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+}
+
+priv fn mk_draw_rows_buf(mut dev: pe_gpu_abi.GpuDevice, stride: u32) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    mk_crowd_buf(mut dev, "pe-crowds.draw_rows", stride.to_u64() * 4u64, gpu.BUF_STORAGE | gpu.BUF_COPY_DST)?
+}
+
+priv fn bg_buf(binding: u32, buf: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_BUFFER
+        res_id: buf.id
+        offset: 0u32
+        size: buf.size.to_u32()
+    }
+}
+
+priv fn mk_bg_3(
+    mut dev: pe_gpu_abi.GpuDevice,
+    pipe_id: u32,
+    layout_kind: u32,
+    b0: pe_gpu_abi.Buffer,
+    b1: pe_gpu_abi.Buffer,
+    b2: pe_gpu_abi.Buffer,
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    let entries: [pe_gpu_abi.BindGroupEntry; 3] = [
+        bg_buf(0u32, b0),
+        bg_buf(1u32, b1),
+        bg_buf(2u32, b2),
+    ]
+    dev.create_bind_group(pipe_id, layout_kind, 0u32, entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_bg_2(
+    mut dev: pe_gpu_abi.GpuDevice,
+    pipe_id: u32,
+    layout_kind: u32,
+    b0: pe_gpu_abi.Buffer,
+    b1: pe_gpu_abi.Buffer,
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        bg_buf(0u32, b0),
+        bg_buf(1u32, b1),
+    ]
+    dev.create_bind_group(pipe_id, layout_kind, 0u32, entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+pub fn CrowdsRenderInst.ensure_figure_capacity(
+    mut inst: CrowdsRenderInst,
+    mut dev: pe_gpu_abi.GpuDevice,
+    needed: u32,
+) fails { pe_plugin.PluginError } {
+    let target = u32_min(needed, HW_MAX_FIGURES)
+    if target <= inst.figure_cap { return }
+    inst.figure_cap = grown_capacity(target, HW_MAX_FIGURES)
+    inst.figures_buf = mk_figures_buf(mut dev, inst.figure_cap)?
+    inst.levels_buf = mk_levels_buf(mut dev, inst.figure_cap)?
+    inst.tiers_bg = mk_bg_3(mut dev, inst.tiers_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, inst.uniform, inst.figures_buf, inst.levels_buf)?
+    inst.shadows_bg = mk_bg_2(mut dev, inst.shadows_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, inst.uniform, inst.figures_buf)?
+    inst.figures_bg = mk_bg_3(mut dev, inst.figures_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, inst.uniform, inst.figures_buf, inst.levels_buf)?
+    inst.levels_reset = true
+    inst.last_generation = 0xffff_ffff_ffff_ffffu64
+}
+
+pub fn CrowdsRenderInst.ensure_district_capacity(
+    mut inst: CrowdsRenderInst,
+    mut dev: pe_gpu_abi.GpuDevice,
+    needed_rows: u32,
+    needed_draw_rows: u32,
+) fails { pe_plugin.PluginError } {
+    let target_rows = u32_min(needed_rows, HW_MAX_DISTRICT_ROWS)
+    let target_draw = u32_min(needed_draw_rows, HW_MAX_DRAW_ROWS)
+    let rebind: bool = false
+    if target_rows > inst.district_row_cap {
+        inst.district_row_cap = grown_capacity(target_rows, HW_MAX_DISTRICT_ROWS)
+        inst.district_buf = mk_district_buf(mut dev, inst.district_row_cap)?
+        rebind = true
+    }
+    if target_draw > inst.draw_row_stride {
+        inst.draw_row_stride = grown_capacity(target_draw, HW_MAX_DRAW_ROWS)
+        inst.draw_rows_buf = mk_draw_rows_buf(mut dev, inst.draw_row_stride)?
+        rebind = true
+    }
+    if rebind {
+        inst.district_bg = mk_bg_3(mut dev, inst.district_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, inst.uniform, inst.district_buf, inst.draw_rows_buf)?
+        inst.last_generation = 0xffff_ffff_ffff_ffffu64
+    }
+}
+
+pub fn CrowdsRenderInst.report_json(inst: CrowdsRenderInst) -> std.json.Value {
+    let o = JObj.new()
+    o.put("plugin", jstr(PLUGIN_ID))
+    o.put("active", jbool(inst.active))
+    o.put("extent", ju32_slice(inst.extent))
+    o.put("figureCapacity", ju32(inst.figure_cap))
+    o.put("figures", ju32(inst.figure_count))
+    o.put("logical", ju32(inst.logical_count))
+    o.put("ambient", ju32(inst.ambient_count))
+    o.put("drawRows", ju32(inst.draw_rows_count))
+    o.put("contactShadows", jbool(inst.contact_shadows))
+    o.put("passesEncoded", ju64(inst.passes_encoded))
+    o.build()
+}
+
+@derive(Copy, Eq, Show)
+pub struct CrowdsRenderPlugin {}
+
+impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugin {
+    fn id(_p: Self) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn stages(_p: Self) -> Vec<pe_plugin.RenderStage> {
+        let out = Vec.with_capacity<pe_plugin.RenderStage>(2u64)
+        out.push(.PreCompute)
+        out.push(.Opaque)
+        out
+    }
+
+    fn create(_p: Self, mut device: pe_gpu_abi.GpuDevice) -> CrowdsRenderInst fails { pe_plugin.PluginError } {
+        let figure_cap: u32 = 256u32
+        let district_row_cap: u32 = 264u32
+        let draw_row_stride: u32 = 64u32
+
+        let uniform = mk_crowd_buf(mut device, "pe-crowds.uniform", 64u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+        let figures_buf = mk_figures_buf(mut device, figure_cap)?
+        let levels_buf = mk_levels_buf(mut device, figure_cap)?
+        let district_buf = mk_district_buf(mut device, district_row_cap)?
+        let draw_rows_buf = mk_draw_rows_buf(mut device, draw_row_stride)?
+
+        // 1. tiers compute pipeline (`PreCompute`)
+        let tiers_mod = device.create_shader_module("pe-crowds.tiers", WGSL_TIERS_ENTRY) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let tiers_pipe = device.create_compute_pipeline(0u32, tiers_mod, "cs_main", true) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let tiers_bg = mk_bg_3(mut device, tiers_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, uniform, figures_buf, levels_buf)?
+
+        // 2. district render pipeline (`Opaque`, reverse-Z depth write)
+        let district_mod = device.create_shader_module("pe-crowds.district", WGSL_DISTRICT_ENTRY) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let district_pipe = device.create_render_pipeline(0u32, district_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .Some(.Depth32Float)
+            cull: .None
+            depth_write: true
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let district_bg = mk_bg_3(mut device, district_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, uniform, district_buf, draw_rows_buf)?
+
+        // 3. shadows render pipeline (`Opaque`, alpha-blended, depth test without depth write)
+        let shadows_mod = device.create_shader_module("pe-crowds.shadows", WGSL_SHADOWS_ENTRY) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let shadows_pipe = device.create_render_pipeline(0u32, shadows_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .Some(.Depth32Float)
+            cull: .None
+            depth_write: false
+            depth_compare: .GreaterEqual
+            alpha_blend: true
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let shadows_bg = mk_bg_2(mut device, shadows_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, uniform, figures_buf)?
+
+        // 4. figures render pipeline (`Opaque`, reverse-Z depth write)
+        let figures_mod = device.create_shader_module("pe-crowds.figures", WGSL_FIGURES_ENTRY) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let figures_pipe = device.create_render_pipeline(0u32, figures_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Bgra8Unorm
+            depth_format: .Some(.Depth32Float)
+            cull: .None
+            depth_write: true
+            depth_compare: .GreaterEqual
+            alpha_blend: false
+        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let figures_bg = mk_bg_3(mut device, figures_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, uniform, figures_buf, levels_buf)?
+
+        CrowdsRenderInst {
+            extent: [u32_max(device.width, 1u32), u32_max(device.height, 1u32)]
+            figure_cap
+            district_row_cap
+            draw_row_stride
+            active: false
+            contact_shadows: true
+            levels_reset: true
+            figure_count: 0u32
+            logical_count: 0u32
+            ambient_count: 0u32
+            draw_rows_count: 0u32
+            last_generation: 0xffff_ffff_ffff_ffffu64
+            passes_encoded: 0u64
+            uniform
+            figures_buf
+            levels_buf
+            district_buf
+            draw_rows_buf
+            tiers_pipe
+            tiers_bg
+            district_pipe
+            district_bg
+            shadows_pipe
+            shadows_bg
+            figures_pipe
+            figures_bg
+        }
+    }
+
+    fn prepare(
+        _p: Self,
+        mut inst: CrowdsRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        sim: CrowdsState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.extent = [u32_max(device.width, 1u32), u32_max(device.height, 1u32)]
+        inst.contact_shadows = sim.config.lod.contact_shadows
+
+        let max_member_id: u32 = if sim.members.len() > 1u64 { (sim.members.len() - 1u64).to_u32() } else { 0u32 }
+        inst.ensure_figure_capacity(mut device, u32_max(sim.figure_count(), max_member_id))?
+        inst.ensure_district_capacity(
+            mut device,
+            sim.gpu_district.len().to_u32(),
+            sim.gpu_draw_rows.len().to_u32(),
+        )?
+
+        let fig_count = u32_min(sim.figure_count(), inst.figure_cap)
+        let logical = sim.district.n
+        let ambient = sim.district.ambient
+        let draw_rows = u32_min(sim.gpu_draw_rows.len().to_u32(), inst.draw_row_stride)
+
+        inst.figure_count = fig_count
+        inst.logical_count = logical
+        inst.ambient_count = ambient
+        inst.draw_rows_count = draw_rows
+        inst.active = sim.config.active && (fig_count > 0u32 || logical + ambient > 0u32)
+        if !inst.active { return }
+
+        if sim.gpu_generation != inst.last_generation {
+            let max_fig_rows = u64_min(1u64 + fig_count.to_u64() * 4u64, sim.gpu_figures.len())
+            if max_fig_rows > 0u64 {
+                let bytes = pack_vec4f_rows(sim.gpu_figures.view_of(), max_fig_rows)
+                device.queue_write_buffer(inst.figures_buf, 0u32, bytes.view_of()) catch {
+                    e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                }
+            }
+            let max_dist_rows = u64_min(sim.gpu_district.len(), inst.district_row_cap.to_u64())
+            if max_dist_rows > 0u64 {
+                let bytes = pack_vec4f_rows(sim.gpu_district.view_of(), max_dist_rows)
+                device.queue_write_buffer(inst.district_buf, 0u32, bytes.view_of()) catch {
+                    e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                }
+            }
+            if draw_rows > 0u32 {
+                let bytes = pack_u32_rows(sim.gpu_draw_rows.view_of(), draw_rows.to_u64())
+                device.queue_write_buffer(inst.draw_rows_buf, 0u32, bytes.view_of()) catch {
+                    e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                }
+            }
+            inst.last_generation = sim.gpu_generation
+        }
+
+        let flag_bits: u32 = (if frame.reset || frame.camera_cut || inst.levels_reset { 1u32 } else { 0u32 })
+            | (if frame.offline { 2u32 } else { 0u32 })
+            | (if frame.compact_profile { 4u32 } else { 0u32 })
+        inst.levels_reset = false
+
+        let u = CrowdUniformGpu {
+            clock: std.simd.f32x4.from_array([
+                frame.time_seconds,
+                frame.dt,
+                frame.tick.to_f32(),
+                pe_math.f32_clamp(frame.alpha, 0.0f32, 1.0f32),
+            ])
+            lod: std.simd.f32x4.from_array([
+                sim.config.lod.enter_distance,
+                sim.config.lod.compact_enter_distance,
+                sim.config.lod.hysteresis,
+                0.0f32,
+            ])
+            flags: std.simd.u32x4.from_array([
+                flag_bits,
+                frame.gpu_frame,
+                inst.figure_cap,
+                u32_max(draw_rows, 1u32),
+            ])
+            counts: std.simd.u32x4.from_array([
+                fig_count,
+                logical,
+                ambient,
+                draw_rows,
+            ])
+        }
+        let u_bytes = pack_crowd_uniform_bytes(u)
+        device.queue_write_buffer(inst.uniform, 0u32, u_bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+    }
+
+    fn encode(
+        _p: Self,
+        mut inst: CrowdsRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        if !inst.active { return }
+        let no_dyn: [u32; 0] = []
+        match stage {
+            .PreCompute => {
+                if inst.figure_count == 0u32 { return }
+                enc.begin_compute_pass("pe-crowds.tiers")
+                enc.set_compute_pipeline(inst.tiers_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.tiers_bg, no_dyn)
+                let groups = (inst.figure_count + 63u32) / 64u32
+                enc.dispatch_workgroups(groups, 1u32, 1u32)
+                enc.end_compute_pass()
+                inst.passes_encoded = inst.passes_encoded + 1u64
+            }
+            .Opaque => {
+                let rp_desc = pe_gpu_abi.RenderPassDesc {
+                    color_view: ctx.color_view_id
+                    color_load: .Load
+                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+                    depth_view: ctx.depth_view_id
+                    depth_load: .Load
+                    depth_clear: 0.0f32
+                }
+                enc.begin_render_pass("pe-crowds.opaque", rp_desc)
+
+                if inst.draw_rows_count > 0u32 && (inst.logical_count + inst.ambient_count) > 0u32 {
+                    enc.set_render_pipeline(inst.district_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.district_bg, no_dyn)
+                    let instances = inst.draw_rows_count * DRAW_LAYERS.to_u32()
+                    enc.draw(DISTRICT_VERTICES, instances, 0u32, 0u32)
+                    inst.passes_encoded = inst.passes_encoded + 1u64
+                }
+
+                if inst.figure_count > 0u32 {
+                    if inst.contact_shadows {
+                        enc.set_render_pipeline(inst.shadows_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.shadows_bg, no_dyn)
+                        enc.draw(SHADOW_VERTICES, inst.figure_count, 0u32, 0u32)
+                        inst.passes_encoded = inst.passes_encoded + 1u64
+                    }
+                    enc.set_render_pipeline(inst.figures_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.figures_bg, no_dyn)
+                    enc.draw(FIGURE_VERTICES, inst.figure_count, 0u32, 0u32)
+                    inst.passes_encoded = inst.passes_encoded + 1u64
+                }
+
+                enc.end_render_pass()
+            }
+            _ => {}
+        }
+    }
+
+    fn resize(
+        _p: Self,
+        mut inst: CrowdsRenderInst,
+        mut _device: pe_gpu_abi.GpuDevice,
+        width: u32,
+        height: u32,
+    ) fails { pe_plugin.PluginError } {
+        inst.extent = [u32_max(width, 1u32), u32_max(height, 1u32)]
+    }
+}

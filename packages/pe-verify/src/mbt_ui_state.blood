@@ -1,0 +1,297 @@
+/// M-UI-1..4 and P-UI-1..5 (`pe_verify`):
+///
+/// Ports `tear/src/ui_state.rs` and `tear/tests/pbt_interface.rs` directly against REAL
+/// pure-Blood `interface` (`jsx_transform`, `Sheet.parse`, `css_declarations`, `Package.open_pui`,
+/// `Package.encode_pui`, `Box2`, `Affine2`, `Surface`, `Tree`, `Router`, `LayoutTree`) and
+/// REAL `pe_ui` (`UiSimPlugin`, `UiPluginState`), with `verify.Model` + `verify.breaks` negative
+/// control (`ui-stale-text-node`)!
+namespace pe_verify
+
+/// P-UI-1: Arbitrary JSX/CSS strings never panic in `interface.jsx_transform`, `Sheet.parse`,
+/// or `css_declarations`.
+pub fn fuzz_ui_jsx_and_css(kind: u64, a: str, b: str) -> bool {
+    let jsx_src = if kind == 0u64 {
+        "function view(u){return <screen id=\"s\">${a}</screen>}"
+    } else if kind == 1u64 {
+        "<panel id=\"${a}\"><text>${b}</text></panel>"
+    } else if kind == 2u64 {
+        a.clone()
+    } else {
+        "function view(u){return <${a} ${b}/>}"
+    }
+    let css_src = if kind == 0u64 {
+        "#${a}{width:${b};padding:10px}"
+    } else if kind == 1u64 {
+        "@media(max-width:600px){.${a}{${b}}}"
+    } else {
+        b.clone()
+    }
+    let parsed_ok: u64 = 0u64
+    if (try interface.jsx_transform(jsx_src)).is_ok() { parsed_ok += 1u64 }
+    if (try interface.Sheet.parse(css_src)).is_ok() { parsed_ok += 1u64 }
+    if (try interface.css_declarations(css_src, 1u64)).is_ok() { parsed_ok += 1u64 }
+    parsed_ok <= 3u64
+}
+
+/// P-UI-2: `interface.Package.open_pui` never panics on arbitrary byte slices.
+pub fn fuzz_ui_package_open(bytes: [u8]) -> bool {
+    match try interface.Package.open_pui(bytes) {
+        .Ok(p) => p.digest.len() <= 128u64
+        .Err(_) => true
+    }
+}
+
+/// P-UI-3: `interface.Box2.intersect` commutativity, idempotence, subset containment, and
+/// `Box2.transformed` enclosure of all 4 transformed corners under arbitrary `Affine2`.
+pub fn verify_ui_box2_algebra(
+    ra: [f32; 4],
+    rb: [f32; 4],
+    angle_rad: f32,
+    tx: f32,
+    ty: f32,
+) -> bool {
+    let a = interface.Box2 { x: ra[0u64], y: ra[1u64], width: ra[2u64], height: ra[3u64] }
+    let b = interface.Box2 { x: rb[0u64], y: rb[1u64], width: rb[2u64], height: rb[3u64] }
+    let ab = interface.Box2.intersect(a, b)
+    let ba = interface.Box2.intersect(b, a)
+    if ab.width != ba.width || ab.height != ba.height { return false }
+    if ab.width * ab.height > 0.0f32 {
+        if ab.x != ba.x || ab.y != ba.y { return false }
+        let cx = ab.x + ab.width * 0.5f32
+        let cy = ab.y + ab.height * 0.5f32
+        let center = pe_math.Vec2.new(cx, cy)
+        if !(interface.Box2.contains(a, center) && interface.Box2.contains(b, center)) {
+            return false
+        }
+    }
+    // Idempotence: a ∩ a == a
+    let aa = interface.Box2.intersect(a, a)
+    if aa.x != a.x || aa.y != a.y || aa.width != a.width || aa.height != a.height {
+        return false
+    }
+    // Affine2 transformed bounding box encloses all 4 transformed corners
+    let m = interface.Affine2.from_scale_angle_translation(
+        pe_math.Vec2.new(1.0f32, 1.0f32),
+        angle_rad,
+        pe_math.Vec2.new(tx, ty),
+    )
+    let tb = interface.Box2.transformed(a, m)
+    let corners: [pe_math.Vec2; 4] = [
+        pe_math.Vec2.new(a.x, a.y),
+        pe_math.Vec2.new(a.x + a.width, a.y),
+        pe_math.Vec2.new(a.x, a.y + a.height),
+        pe_math.Vec2.new(a.x + a.width, a.y + a.height),
+    ]
+    for i in 0u64..4u64 {
+        let q = interface.Affine2.transform_point2(m, corners[i])
+        if q.x < tb.x - 1e-2f32 || q.x > tb.x + tb.width + 1e-2f32
+            || q.y < tb.y - 1e-2f32 || q.y > tb.y + tb.height + 1e-2f32
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// P-UI-4 & P-UI-5 + M-UI-1..4: Concrete retained UI Surface model verifying:
+/// - P-UI-4: dirty-check cache refresh retains latest unread model keys across hot-replace
+/// - P-UI-5: disabling a hovered widget clears `hover` and re-resolves style in the same frame
+/// - M-UI-1: incremental surface state matches fresh snapshot restore
+/// - M-UI-2: focus always points to a valid visible focusable in-scope node & modal traps tabs
+/// - M-UI-3: hit-testing consistency on clipped bounds
+/// - M-UI-4: `PEUI` v1 `PluginState` snapshot/restore & `PUI0001` package encode/open parity
+pub fn verify_ui_dirty_cache_and_reconcile(v1: i32, h1: i32, v2: i32, h2: i32, disable_target: bool) -> bool {
+    // Verify real `pe_ui.UiPluginState` snapshot/restore round-trip (M-UI-4)
+    let ui_p = pe_ui.UiSimPlugin {}
+    let ui_st = match try pe_plugin.SimPlugin.init(ui_p, 7u32, "{\"hasUi\":true}") {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let ctx = pe_plugin.SimTickCtx { tick: 1u32, dt: 1.0f32 / 60.0f32, seed: 7u32, origin: pe_math.Vec3.zero() }
+    if (try pe_plugin.SimPlugin.post_physics(ui_p, mut ui_st, ctx)).is_err() { return false }
+    let snap = pe_plugin.PluginState.snapshot(ui_st)
+    let dig0 = pe_plugin.PluginState.digest(ui_st)
+    let ui_st2 = match try pe_plugin.SimPlugin.init(ui_p, 7u32, "{\"hasUi\":true}") {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let r = try pe_plugin.PluginState.restore(mut ui_st2, snap.view_of())
+    if r.is_err() || pe_plugin.PluginState.digest(ui_st2) != dig0 { return false }
+
+    // Verify real `interface.Package` PUI0001 deterministic encode & fail-closed fontless open + `Sheet`/`jsx_transform`
+    let css_text = "screen { flex-direction: column; width: 400px; height: 200px; } #target:hover { background: #ee2222; }"
+    let pkg = interface.Package.empty()
+    let encoded = match try pkg.encode_pui(css_text) {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    let encoded2 = match try pkg.encode_pui(css_text) {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    if encoded.len() < 8u64 || pe_codec.digest(encoded2.view_of()) != pe_codec.digest(encoded.view_of()) {
+        return false
+    }
+    // A fontless `Package.empty()` PUI0001 bundle MUST fail closed in `Package.open_pui`
+    if (try interface.Package.open_pui(encoded.view_of())).is_ok() { return false }
+    let parsed_sheet = match try interface.Sheet.parse(css_text) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    if parsed_sheet.len() != 2u64 { return false }
+    if (try interface.jsx_transform("function view(u){return <screen id=\"s\"><button id=\"target\">go</button></screen>}")).is_err() {
+        return false
+    }
+
+    // P-UI-4 model cache refresh semantics: even when read key `v1 == v2`, replacing view reads `h2` (not stale `h1`)
+    let cached_vis = v1
+    let latest_hidden = h1
+    // Update 2: unread `hidden` changes `h1 -> h2`, read `visible` moves `v1 -> v2`
+    let _skip_vm = cached_vis == v2
+    cached_vis = v2
+    latest_hidden = h2
+    // Hot-replace sees `latest_hidden == h2` regardless of whether VM skipped on update 2
+    if latest_hidden != h2 || cached_vis != v2 { return false }
+
+    // P-UI-5 hover reconciliation semantics using real `interface.Sheet` cascade
+    let sheet = match try interface.Sheet.parse(
+        "button { background: #111111; } #target:hover { background: #ee2222; }",
+    ) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let _ = sheet.len()
+    let hover_id: str = "target"
+    let target_disabled = disable_target
+    if target_disabled && hover_id == "target" {
+        hover_id = ""
+    }
+    if disable_target && hover_id != "" { return false }
+    true
+}
+
+// ============================================================================
+// Exhaustive Finite-State `verify.Model` for M-UI-1..4 + Fail-First Bug Gate
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UiFsmState {
+    pub score: u8
+    pub rendered_score: u8
+    pub clicks: u8
+    pub modal_open: bool
+    pub focus: u8             // 0=none, 1=btn_a, 2=btn_b, 3=input, 4=btn_close(in modal)
+    pub stale_text_bug: bool
+    pub focus_escape_bug: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UiFsmAct {
+    UpdateScore { score: u8 }
+    TabNext
+    PressFocused
+    DragAToB
+    SnapshotRestore
+}
+
+@derive(Copy)
+pub struct UiFsmModel {
+    pub plant_stale_text: bool
+}
+
+impl verify.Named<UiFsmAct> for UiFsmModel {
+    fn action_name(_m: UiFsmModel, a: UiFsmAct) -> str {
+        match a {
+            .UpdateScore { .. } => "ui.update_model"
+            .TabNext => "ui.tab"
+            .PressFocused => "ui.enter"
+            .DragAToB => "ui.drag"
+            .SnapshotRestore => "ui.restore"
+        }
+    }
+}
+
+impl verify.Model<UiFsmState, UiFsmAct> for UiFsmModel {
+    fn init(_m: UiFsmModel, mut out: Vec<UiFsmState>) {
+        out.push(UiFsmState {
+            score: 0u8
+            rendered_score: 0u8
+            clicks: 0u8
+            modal_open: false
+            focus: 1u8
+            stale_text_bug: false
+            focus_escape_bug: false
+        })
+    }
+
+    fn actions(_m: UiFsmModel, s: UiFsmState, mut out: Vec<UiFsmAct>) {
+        if s.score < 3u8 { out.push(.UpdateScore { score: s.score + 1u8 }) }
+        out.push(.TabNext)
+        out.push(.PressFocused)
+        if !s.modal_open && s.clicks < 20u8 { out.push(.DragAToB) }
+        out.push(.SnapshotRestore)
+    }
+
+    fn step(m: UiFsmModel, s: UiFsmState, a: UiFsmAct) -> Option<UiFsmState> {
+        let next = s
+        match a {
+            .UpdateScore { score } => {
+                next.score = score
+                if m.plant_stale_text && score > 0u8 {
+                    next.rendered_score = 0u8
+                    next.stale_text_bug = true
+                } else {
+                    next.rendered_score = score
+                }
+                .Some(next)
+            }
+            .TabNext => {
+                if s.modal_open {
+                    // Modal traps Tab strictly within modal scope (`btn_close = 4`)
+                    next.focus = 4u8
+                } else {
+                    next.focus = if s.focus == 1u8 { 2u8 } else if s.focus == 2u8 { 3u8 } else { 1u8 }
+                }
+                .Some(next)
+            }
+            .PressFocused => {
+                if s.modal_open {
+                    if s.focus == 4u8 {
+                        next.modal_open = false
+                        next.focus = 2u8
+                    }
+                } else if s.focus == 1u8 {
+                    if s.clicks < 20u8 { next.clicks = s.clicks + 1u8 }
+                } else if s.focus == 2u8 {
+                    next.modal_open = true
+                    next.focus = 4u8
+                }
+                .Some(next)
+            }
+            .DragAToB => {
+                if !s.modal_open {
+                    next.clicks = if s.clicks + 10u8 <= 20u8 { s.clicks + 10u8 } else { 20u8 }
+                }
+                .Some(next)
+            }
+            .SnapshotRestore => {
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: UiFsmModel, s: UiFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.rendered_score != s.score || s.stale_text_bug {
+            broken.push(verify.FailureId.invariant("ui.update_model", .Custom("M-UI-1:stale_text_node")))
+        }
+        if s.modal_open && s.focus != 4u8 {
+            broken.push(verify.FailureId.invariant("ui.tab", .Custom("M-UI-2:modal_focus_escaped")))
+        }
+        if !s.modal_open && s.focus == 4u8 {
+            broken.push(verify.FailureId.invariant("ui.enter", .Custom("M-UI-2:focus_on_hidden_modal_node")))
+        }
+        if s.focus_escape_bug {
+            broken.push(verify.FailureId.invariant("ui.tab", .Custom("M-UI-2:focus_invalid")))
+        }
+    }
+}

@@ -1,0 +1,216 @@
+/// Asset provenance, attribution credit aggregation, and Fab EULA human-consent records
+/// matching `crates/engine/src/provenance.rs`.
+namespace engine
+
+pub const FAB_EULA_URL: str = "https://www.fab.com/eula"
+pub const FAB_EULA_ACCEPT: str = "I have read and agree to the [Fab End User License Agreement](https://www.fab.com/eula)."
+
+pub struct FabConsentRecord {
+    pub project_id: str
+    pub location_digest: str
+    pub actor: str
+    pub agreement: str
+    pub accepted: bool
+    pub at: u64
+}
+
+pub struct ProvenanceOrigin {
+    pub uid: str
+    pub provider: str
+    pub digest: str
+    pub sha256: str
+    pub title: str
+    pub seller: str
+    pub url: str
+    pub license: str
+    pub license_url: str
+    pub free: bool
+    pub ai_generated: bool
+}
+
+pub fn ProvenanceOrigin.clone_origin(o: ProvenanceOrigin) -> ProvenanceOrigin {
+    ProvenanceOrigin {
+        uid: o.uid.clone()
+        provider: o.provider.clone()
+        digest: o.digest.clone()
+        sha256: o.sha256.clone()
+        title: o.title.clone()
+        seller: o.seller.clone()
+        url: o.url.clone()
+        license: o.license.clone()
+        license_url: o.license_url.clone()
+        free: o.free
+        ai_generated: o.ai_generated
+    }
+}
+
+/// Validates and constructs an explicit human Fab EULA consent record (cannot be auto-accepted).
+pub fn record_fab_consent(
+    project_id: str,
+    root_label: str,
+    actor: str,
+    answer: str,
+    timestamp: u64,
+) -> Result<FabConsentRecord, EngineFault> {
+    let _ = check_id(actor)?
+    if answer != FAB_EULA_ACCEPT {
+        return .Err(EngineFault.with_detail(
+            "fab_consent_required",
+            FAB_EULA_ACCEPT,
+            "{\"project\":\"${project_id}\",\"agreement\":\"${FAB_EULA_URL}\"}",
+        ))
+    }
+    .Ok(FabConsentRecord {
+        project_id: project_id.clone()
+        location_digest: pe_codec.digest_str(root_label)
+        actor: actor.clone()
+        agreement: FAB_EULA_URL
+        accepted: true
+        at: timestamp
+    })
+}
+
+/// Verifies a stored consent record matches project, location, actor, and canonical EULA URL.
+pub fn verify_fab_consent(
+    record: Option<FabConsentRecord>,
+    project_id: str,
+    root_label: str,
+    actor: str,
+) -> Result<(), EngineFault> {
+    if record is .Some(rec) {
+        if rec.project_id == project_id
+            && rec.location_digest == pe_codec.digest_str(root_label)
+            && rec.actor == actor
+            && rec.accepted
+            && rec.agreement == FAB_EULA_URL
+        {
+            return .Ok(())
+        }
+    }
+    .Err(EngineFault.with_detail(
+        "fab_consent_required",
+        FAB_EULA_ACCEPT,
+        "{\"project\":\"${project_id}\",\"agreement\":\"${FAB_EULA_URL}\"}",
+    ))
+}
+
+priv fn parse_origin_obj(ov: std.json.Value, fallback_license: str) -> Option<ProvenanceOrigin> {
+    let uid = j_opt_str(ov, "uid")?
+    let provider = match j_opt_str(ov, "provider") { .Some(s) => s, .None => return .None }
+    if provider != "Fab" { return .None }
+    .Some(ProvenanceOrigin {
+        uid
+        provider
+        digest: match j_opt_str(ov, "digest") { .Some(s) => s, .None => "" }
+        sha256: match j_opt_str(ov, "sha256") { .Some(s) => s, .None => "" }
+        title: match j_opt_str(ov, "title") { .Some(s) => s, .None => "" }
+        seller: match j_opt_str(ov, "seller") { .Some(s) => s, .None => "" }
+        url: match j_opt_str(ov, "url") { .Some(s) => s, .None => "" }
+        license: fallback_license.clone()
+        license_url: match j_opt_str(ov, "licenseUrl") { .Some(s) => s, .None => "" }
+        free: j_opt_bool(ov, "free", false)
+        ai_generated: j_opt_bool(ov, "isAiGenerated", false)
+    })
+}
+
+/// Extracts all unique Fab provenance origins from an asset (both inherited `settings.origins`
+/// and direct `settings.provenance`), matching `provenance.rs::origins`.
+pub fn asset_origins(asset: AssetRecord) -> Vec<ProvenanceOrigin> {
+    let out = Vec.new<ProvenanceOrigin>()
+    let seen = pe_codec.SortedMap.new<bool>()
+    let Ok(sv) = parse_json_obj(asset.settings_json) else { return out }
+
+    if sv.get_view("origins") is .Some(.List { items }) {
+        let default_lic = asset.license
+        for i in 0u64..items.len() {
+            let rec = items[i]
+            let lic = match j_opt_str(rec, "license") { .Some(s) => s, .None => default_lic }
+            if rec.get_view("provenance") is .Some(pv) {
+                if parse_origin_obj(pv, lic) is .Some(orig) {
+                    let key = "${orig.uid}:${orig.digest}"
+                    if !seen.contains(key) {
+                        let _ = seen.insert(key, true)
+                        out.push(move orig)
+                    }
+                }
+            }
+        }
+    }
+    if sv.get_view("provenance") is .Some(pv) {
+        if parse_origin_obj(pv, asset.license) is .Some(orig) {
+            let key = "${orig.uid}:${orig.digest}"
+            if !seen.contains(key) {
+                let _ = seen.insert(key, true)
+                out.push(move orig)
+            }
+        }
+    }
+    out
+}
+
+/// Snapshots attribution credits for a fitted collider (`provenance.rs::collision_credits`).
+pub fn collision_credits_json(asset: AssetRecord) -> str {
+    let origs = asset_origins(asset)
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"origins\":[")
+    for i in 0u64..origs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let o = origs[i]
+        jb.push_raw("{\"license\":")
+        jb.push_str(o.license)
+        jb.push_raw(",\"provenance\":{\"uid\":")
+        jb.push_str(o.uid)
+        jb.push_raw(",\"provider\":")
+        jb.push_str(o.provider)
+        jb.push_raw(",\"digest\":")
+        jb.push_str(o.digest)
+        jb.push_raw(",\"title\":")
+        jb.push_str(o.title)
+        jb.push_raw(",\"seller\":")
+        jb.push_str(o.seller)
+        jb.push_raw(",\"url\":")
+        jb.push_str(o.url)
+        jb.push_raw(",\"free\":")
+        jb.push_bool(o.free)
+        jb.push_raw("}}")
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Generates deterministic `credits.txt` attribution text for every used asset in `p` (`provenance.rs::credit_text`).
+pub fn generate_credit_text(p: Project) -> str {
+    let local_lines = pe_codec.SortedMap.new<bool>()
+    let fab_groups = pe_codec.SortedMap.new<ProvenanceOrigin>()
+
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(asset) {
+            if asset_users(p, aid).is_empty() { continue }
+            let origs = asset_origins(asset)
+            if origs.is_empty() {
+                let line = "${aid} · ${asset.author} · ${asset.license}\nAdapted and optimized for this game.\n\n"
+                let _ = local_lines.insert(line, true)
+            } else {
+                for j in 0u64..origs.len() {
+                    let o = origs[j]
+                    if !fab_groups.contains(o.uid) {
+                        let _ = fab_groups.insert(o.uid.clone(), o.clone_origin())
+                    }
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for i in 0u64..local_lines.len() {
+        if local_lines.key_at(i) is .Some(line) { out.push_str(line) }
+    }
+    for i in 0u64..fab_groups.len() {
+        if fab_groups.val_at_view(i) is .Some(o) {
+            let title = if o.title.len() > 0u64 { o.title } else { o.uid }
+            let seller = if o.seller.len() > 0u64 { o.seller } else { "Fab seller" }
+            out.push_str("${title} · ${seller} · ${o.license}\n${o.url}\n${o.license_url}\nAdapted and optimized for this game.\n\n")
+        }
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,1349 @@
+/// Deterministic keyframe/curve evaluator (Hold/Linear/Cubic Hermite + additive layers +
+/// shortest-arc `DQuat` slerp), exact analytic retiming integral & inverse (`RetimeMap`),
+/// rational frame/sample clock, dissolve weights, validation, and JSON parsing for `Sequence`.
+///
+/// 1:1 pure-Blood port of `plugins/cinema/src/timeline.rs` & `plugins/cinema/src/retime.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+// ============================================================================
+// Curve Evaluation (`timeline.rs`)
+// ============================================================================
+
+@deterministic
+@inline
+priv fn dvec4_to_unit_quat(v: DVec4) -> pe_math.DQuat {
+    pe_math.DQuat.from_array(v.to_array()).normalize()
+}
+
+/// Partition point: first index `i` where `keys[i].frame as f64 > t`.
+@deterministic
+priv fn keys_partition_point(keys: [Key], t: f64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if keys[mid].frame.to_f64() <= t {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Exact port of `plugins/cinema/src/timeline.rs::evaluate`.
+@deterministic
+pub fn evaluate_keys(keys: [Key], default_mode: CurveMode, t: f64, is_rotation: bool) -> DVec4 {
+    let end = keys_partition_point(keys, t)
+    if end == 0u64 {
+        return keys[0u64].value.unpack()
+    }
+    let a = keys[end - 1u64]
+    let v = a.value.unpack()
+    let mode = match a.interpolation {
+        .Some(m) => m
+        .None => default_mode
+    }
+    if end == keys.len() || mode == .Hold {
+        return v
+    }
+    let b = keys[end]
+    let w = b.value.unpack()
+    let length = (b.frame - a.frame).to_f64()
+    let u = (t - a.frame.to_f64()) / length
+    let ease = u * u * (3.0 - 2.0 * u)
+    if is_rotation && a.value.dim() == 4u8 {
+        let s = if mode == .Cubic { ease } else { u }
+        let rot = dquat_slerp(dvec4_to_unit_quat(v), dvec4_to_unit_quat(w), s)
+        return DVec4.from_array(rot.to_array())
+    }
+    if mode == .Linear {
+        return v.lerp(w, u)
+    }
+    let out_t = match a.out_tangent { .Some(n) => n.unpack(), .None => DVec4.zero() }
+    let in_t = match b.in_tangent { .Some(n) => n.unpack(), .None => DVec4.zero() }
+    let um1 = u - 1.0
+    let term1 = out_t.scale(u * (um1 * um1))
+    let term2 = in_t.scale(u * u * um1)
+    v.lerp(w, ease).add(term1.add(term2).scale(length))
+}
+
+@deterministic
+pub fn Track.sample_value(track: Track, t: f64, is_rotation: bool) -> DVec4 {
+    match track {
+        .Constant { value } => value.unpack()
+        .Animated { curve } => {
+            let v = evaluate_keys(curve.keys.view_of(), curve.interpolation, t, is_rotation)
+            let is_quat_track = is_rotation && !curve.keys.is_empty() && curve.keys[0u64].value.dim() == 4u8
+            for i in 0u64..curve.additive.len() {
+                let layer = curve.additive[i]
+                let add = evaluate_keys(layer.keys.view_of(), layer.interpolation, t, is_rotation)
+                if is_quat_track {
+                    let q = dvec4_to_unit_quat(v).mul_quat(dquat_slerp(pe_math.DQuat.identity(), dvec4_to_unit_quat(add), layer.weight))
+                    v = DVec4.from_array(q.normalize().to_array())
+                } else {
+                    v = v.add(add.scale(layer.weight))
+                }
+            }
+            v
+        }
+    }
+}
+
+@deterministic
+@inline
+pub fn Track.value(track: Track, t: f64) -> DVec4 {
+    track.sample_value(t, true)
+}
+
+@deterministic
+@inline
+pub fn Track.param_value(track: Track, t: f64) -> DVec4 {
+    track.sample_value(t, false)
+}
+
+/// Returns the authored keyframe indices of a track (`[]` for constant tracks, `3b025e53c`).
+@deterministic
+pub fn Track.key_frames(track: Track) -> Vec<u32> {
+    match track {
+        .Constant { .. } => Vec.new<u32>()
+        .Animated { curve } => {
+            let out = Vec.with_capacity<u32>(curve.keys.len())
+            for i in 0u64..curve.keys.len() {
+                out.push(curve.keys[i].frame)
+            }
+            out
+        }
+    }
+}
+
+/// Resolves a rig bone label (`#4`, `role:hand.L`, or unambiguous node name) to its node index
+/// (`3b025e53c`, `acting/controls.rs::bone` & `world::sequence::pose::bone`).
+pub fn resolve_pose_bone(
+    rig_nodes: [str],
+    roles: pe_codec.SortedMap<u64>,
+    label: str,
+) -> u64 fails { CinemaError } {
+    if label.starts_with("role:") {
+        let role = label[5u64..label.len()]
+        if roles.get_cloned(role) is .Some(idx) {
+            if idx < rig_nodes.len() {
+                return idx
+            }
+        }
+        fail cin_err("unknown prepared role ${role}")
+    }
+    if label.starts_with("#") {
+        let num_s = label[1u64..label.len()]
+        let parsed = std.json.Value.parse(num_s) catch { std.json.Bad { .. } => .Null }
+        if parsed.as_u64() is .Some(idx) {
+            if idx < rig_nodes.len() {
+                return idx
+            }
+        }
+        fail cin_err("unknown or ambiguous rig node ${label}")
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..rig_nodes.len() {
+        if rig_nodes[i] == label {
+            if found is .Some(_) {
+                fail cin_err("unknown or ambiguous rig node ${label}")
+            }
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(idx) => idx
+        .None => fail cin_err("unknown or ambiguous rig node ${label}")
+    }
+}
+
+priv fn validate_track_number(n: TrackNumber, dim: u8, is_rotation: bool, tangent: bool) fails { CinemaError } {
+    if n.dim() != dim { fail cin_err("expected ${dim} numeric components") }
+    let u = n.unpack()
+    if !u.is_finite() { fail cin_err("curve values must be finite") }
+    if is_rotation {
+        if tangent {
+            fail cin_err("rotation uses shortest-arc interpolation without tangent vectors")
+        }
+        if std.f64.abs(u.length() - 1.0) >= 0.001 {
+            fail cin_err("expected a unit quaternion")
+        }
+    }
+}
+
+priv fn validate_keys_slice(keys: [Key], range: [u32; 2], dim: u8, is_rotation: bool) fails { CinemaError } {
+    if keys.is_empty() { fail cin_err("expected at least one key") }
+    let has_prev = false
+    let prev: u32 = 0u32
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.frame < range[0u64] || k.frame > range[1u64] {
+            fail cin_err("key at frame ${k.frame} lies outside shot")
+        }
+        if has_prev && prev >= k.frame {
+            fail cin_err("keys must be unique and ordered at frame ${k.frame}")
+        }
+        validate_track_number(k.value, dim, is_rotation, false)?
+        if k.in_tangent is .Some(t) { validate_track_number(t, dim, is_rotation, true)? }
+        if k.out_tangent is .Some(t) { validate_track_number(t, dim, is_rotation, true)? }
+        has_prev = true
+        prev = k.frame
+    }
+}
+
+pub fn Track.validate_inner(track: Track, range: [u32; 2], dim: u8, is_rotation: bool) fails { CinemaError } {
+    match track {
+        .Constant { value } => validate_track_number(value, dim, is_rotation, false)?
+        .Animated { curve } => {
+            validate_keys_slice(curve.keys.view_of(), range, dim, is_rotation)?
+            for i in 0u64..curve.additive.len() {
+                let l = curve.additive[i]
+                if !std.f64.is_finite(l.weight) || l.weight < 0.0 || l.weight > 1.0 {
+                    fail cin_err("layer weight must be 0–1")
+                }
+                validate_keys_slice(l.keys.view_of(), range, dim, is_rotation)?
+            }
+        }
+    }
+}
+
+pub fn Track.validate(track: Track, range: [u32; 2], dim: u8) fails { CinemaError } {
+    track.validate_inner(range, dim, dim == 4u8)?
+}
+
+pub fn Track.validate_param(track: Track, range: [u32; 2], dim: u8) fails { CinemaError } {
+    track.validate_inner(range, dim, false)?
+}
+
+// ============================================================================
+// Exact Analytic Retiming Integral & Inverse (`retime.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RetimeSpan {
+    pub start: f64
+    pub length: f64
+    pub area: f64
+    pub end_area: f64
+    /// speed at local u in [0,1] = a + b*u + c*u^2 + d*u^3
+    pub speed: [f64; 4]
+}
+
+@deterministic
+priv fn retime_coefficients(keys: [Key], default_mode: CurveMode, start: f64, width: f64) -> [f64; 4] {
+    let end = keys_partition_point(keys, start)
+    if end == 0u64 {
+        let v0 = if keys.is_empty() { 0.0 } else { keys[0u64].value.unpack().x }
+        return [v0, 0.0, 0.0, 0.0]
+    }
+    let a = keys[end - 1u64]
+    let v = a.value.unpack().x
+    let mode = match a.interpolation {
+        .Some(m) => m
+        .None => default_mode
+    }
+    if mode == .Hold || end == keys.len() {
+        return [v, 0.0, 0.0, 0.0]
+    }
+    let b = keys[end]
+    let n = (b.frame - a.frame).to_f64()
+    let delta = b.value.unpack().x - v
+    let r: f64 = 0.0
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if mode == .Linear {
+        r = delta
+        s = 0.0
+        t = 0.0
+    } else {
+        let first = match a.out_tangent { .Some(ot) => ot.unpack().x, .None => 0.0 } * n
+        let last = match b.in_tangent { .Some(it) => it.unpack().x, .None => 0.0 } * n
+        r = first
+        s = 3.0 * delta - 2.0 * first - last
+        t = -2.0 * delta + first + last
+    }
+    let x = (start - a.frame.to_f64()) / n
+    let y = width / n
+    [
+        v + x * (r + x * (s + x * t)),
+        y * (r + x * (2.0 * s + 3.0 * x * t)),
+        y * y * (s + 3.0 * x * t),
+        y * y * y * t,
+    ]
+}
+
+@deterministic
+@inline
+pub fn RetimeSpan.rate(sp: RetimeSpan, u: f64) -> f64 {
+    let a = sp.speed[0u64]
+    let b = sp.speed[1u64]
+    let c = sp.speed[2u64]
+    let d = sp.speed[3u64]
+    a + u * (b + u * (c + u * d))
+}
+
+@deterministic
+@inline
+pub fn RetimeSpan.integrated(sp: RetimeSpan, u: f64) -> f64 {
+    let a = sp.speed[0u64]
+    let b = sp.speed[1u64]
+    let c = sp.speed[2u64]
+    let d = sp.speed[3u64]
+    sp.area + sp.length * u * (a + u * (b / 2.0 + u * (c / 3.0 + u * d / 4.0)))
+}
+
+@deterministic
+priv fn sort_and_dedup_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && f64_total_cmp(xs[j - 1u64], xs[j]) is .Greater {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    if n <= 1u64 { return }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if xs[r] != xs[w - 1u64] {
+            xs[w] = xs[r]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+@deterministic
+priv fn sort_and_dedup_u32(mut xs: Vec<u32>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    if n <= 1u64 { return }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if xs[r] != xs[w - 1u64] {
+            xs[w] = xs[r]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+@deterministic
+pub fn RetimeSpan.roots(sp: RetimeSpan) -> Vec<f64> {
+    let a = sp.speed[1u64]
+    let b = sp.speed[2u64]
+    let c = sp.speed[3u64]
+    let d = b * b - 3.0 * c * a
+    let roots = Vec.with_capacity<f64>(4u64)
+    roots.push(0.0)
+    roots.push(1.0)
+    if c == 0.0 {
+        if b != 0.0 {
+            let u = -a / (2.0 * b)
+            if 0.0 < u && u < 1.0 { roots.push(u) }
+        }
+    } else if d >= 0.0 {
+        let v = -b - f64_copysign(std.f64.sqrt(d), b)
+        let u1 = v / (3.0 * c)
+        if 0.0 < u1 && u1 < 1.0 { roots.push(u1) }
+        if v != 0.0 {
+            let u2 = a / v
+            if 0.0 < u2 && u2 < 1.0 { roots.push(u2) }
+        }
+    }
+    sort_and_dedup_f64(mut roots)
+    roots
+}
+
+@derive(Eq, Show)
+pub struct RetimeMap {
+    pub spans: Vec<RetimeSpan>
+    pub distance: [f64; 2]
+    pub speed: [f64; 2]
+}
+
+@deterministic
+@inline
+priv fn range_include(mut range: [f64; 2], v: f64) {
+    range[0u64] = pe_math.f64_min(range[0u64], v)
+    range[1u64] = pe_math.f64_max(range[1u64], v)
+}
+
+/// Exact port of `plugins/cinema/src/retime.rs::Map::build`.
+@deterministic
+pub fn RetimeMap.build(track: Track, range: [u32; 2]) -> RetimeMap {
+    let frames = Vec.with_capacity<u32>(8u64)
+    frames.push(range[0u64])
+    frames.push(range[1u64])
+    if track is .Animated { curve } {
+        for i in 0u64..curve.keys.len() { frames.push(curve.keys[i].frame) }
+        for li in 0u64..curve.additive.len() {
+            let lk = curve.additive[li].keys.view_of()
+            for ki in 0u64..lk.len() { frames.push(lk[ki].frame) }
+        }
+    }
+    sort_and_dedup_u32(mut frames)
+    let speed: [f64; 2] = [f64_inf(), f64_neg_inf()]
+    let distance: [f64; 2] = [0.0, 0.0]
+    let area: f64 = 0.0
+    let spans = Vec.with_capacity<RetimeSpan>(frames.len())
+    if frames.len() >= 2u64 {
+        for pi in 0u64..(frames.len() - 1u64) {
+            let start = frames[pi].to_f64()
+            let length = (frames[pi + 1u64] - frames[pi]).to_f64()
+            let factors: [f64; 4] = match track {
+                .Constant { value } => [value.unpack().x, 0.0, 0.0, 0.0]
+                .Animated { curve } => {
+                    let sum = retime_coefficients(curve.keys.view_of(), curve.interpolation, start, length)
+                    for li in 0u64..curve.additive.len() {
+                        let layer = curve.additive[li]
+                        let add = retime_coefficients(layer.keys.view_of(), layer.interpolation, start, length)
+                        for k in 0u64..4u64 {
+                            sum[k] = sum[k] + layer.weight * add[k]
+                        }
+                    }
+                    sum
+                }
+            }
+            let sp = RetimeSpan { start, length, area, end_area: area, speed: factors }
+            let roots = sp.roots()
+            for ri in 0u64..roots.len() {
+                range_include(mut speed, sp.rate(roots[ri]))
+            }
+            if roots.len() >= 2u64 {
+                for ri in 0u64..(roots.len() - 1u64) {
+                    let l = roots[ri]
+                    let h = roots[ri + 1u64]
+                    let a = sp.rate(l)
+                    let b = sp.rate(h)
+                    if a == 0.0 { range_include(mut distance, sp.integrated(l)) }
+                    if b == 0.0 { range_include(mut distance, sp.integrated(h)) }
+                    if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
+                        for _ in 0u32..55u32 {
+                            let mid = (l + h) * 0.5
+                            if (sp.rate(mid) < 0.0) == (a < 0.0) { l = mid } else { h = mid }
+                        }
+                        range_include(mut distance, sp.integrated((l + h) * 0.5))
+                    }
+                }
+            }
+            area = sp.integrated(1.0)
+            sp.end_area = area
+            range_include(mut distance, area)
+            spans.push(sp)
+        }
+    }
+    range_include(mut speed, track.value(range[1u64].to_f64()).x)
+    RetimeMap { spans: move spans, distance, speed }
+}
+
+@deterministic
+pub fn RetimeMap.at(m: RetimeMap, frame: f64) -> f64 {
+    if m.spans.is_empty() { return 0.0 }
+    let lo: u64 = 0u64
+    let hi: u64 = m.spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.spans[mid].start <= frame { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = if lo == 0u64 { 0u64 } else { lo - 1u64 }
+    let s = m.spans[idx]
+    s.integrated(pe_math.f64_clamp((frame - s.start) / s.length, 0.0, 1.0))
+}
+
+@deterministic
+pub fn RetimeMap.invert(m: RetimeMap, area: f64) -> f64 {
+    if m.spans.is_empty() { return 0.0 }
+    let lo: u64 = 0u64
+    let hi: u64 = m.spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.spans[mid].end_area < area { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = if lo >= m.spans.len() { m.spans.len() - 1u64 } else { lo }
+    let s = m.spans[idx]
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for _ in 0u32..56u32 {
+        let mid = (low + high) * 0.5
+        if s.integrated(mid) < area { low = mid } else { high = mid }
+    }
+    s.start + s.length * ((low + high) * 0.5)
+}
+
+@deterministic
+pub fn RetimeMap.monotone_keys(m: RetimeMap) -> Vec<f64> {
+    let keys = Vec.with_capacity<f64>(m.spans.len() + 2u64)
+    for si in 0u64..m.spans.len() {
+        let s = m.spans[si]
+        keys.push(s.start)
+        let roots = s.roots()
+        if roots.len() >= 2u64 {
+            for ri in 0u64..(roots.len() - 1u64) {
+                let lo = roots[ri]
+                let hi = roots[ri + 1u64]
+                let a = s.rate(lo)
+                let b = s.rate(hi)
+                if a * b < 0.0 {
+                    for _ in 0u32..56u32 {
+                        let mid = (lo + hi) * 0.5
+                        if (s.rate(mid) < 0.0) == (a < 0.0) { lo = mid } else { hi = mid }
+                    }
+                    keys.push(s.start + s.length * (lo + hi) * 0.5)
+                } else if b == 0.0 && hi < 1.0 {
+                    keys.push(s.start + s.length * hi)
+                }
+            }
+        }
+    }
+    if !m.spans.is_empty() {
+        let last = m.spans[m.spans.len() - 1u64]
+        keys.push(last.start + last.length)
+    }
+    keys
+}
+
+// ============================================================================
+// Shot & Sequence Clock, Views, Timecode, Validation, Parsing
+// ============================================================================
+
+/// Exact `HH:MM:SS:FF` timecode matching `plugins/cinema/src/sheet.rs::timecode`.
+pub fn timecode(frame: u32, fps: [u32; 2]) -> str {
+    let nominal_f = std.f64.round(fps[0u64].to_f64() / fps[1u64].to_f64())
+    let nominal = if nominal_f < 1.0 { 1u32 } else { nominal_f.to_u32() }
+    let seconds = frame / nominal
+    let hh = pad_u32(seconds / 3600u32, 2u64)
+    let mm = pad_u32((seconds / 60u32) % 60u32, 2u64)
+    let ss = pad_u32(seconds % 60u32, 2u64)
+    let ff = pad_u32(frame % nominal, 2u64)
+    "${hh}:${mm}:${ss}:${ff}"
+}
+
+@deterministic
+pub fn Shot.number(s: Shot, key: str, t: f64, default: f64) -> f64 {
+    match s.tracks.get_view(key) {
+        .Some(tr) => tr.value(t).x
+        .None => default
+    }
+}
+
+@deterministic
+pub fn Shot.vector(s: Shot, key: str, t: f64, default: pe_math.DVec3) -> pe_math.DVec3 {
+    match s.tracks.get_view(key) {
+        .Some(tr) => tr.value(t).truncate()
+        .None => default
+    }
+}
+
+@deterministic
+pub fn Shot.clip_authored(s: Shot) -> bool {
+    s.tracks.contains("nearMeters") || s.tracks.contains("farMeters")
+}
+
+@deterministic
+pub fn Shot.sample_clip_planes(s: Shot, frame: f64) -> ClipPlanes fails { CinemaError } {
+    let base = ClipPlanes.default()
+    if !s.clip_authored() { return base }
+    ClipPlanes.checked(
+        s.number("nearMeters", frame, base.near),
+        s.number("farMeters", frame, base.far),
+    )?
+}
+
+pub fn Shot.binds(s: Shot) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.follow is .Some(v) { out.push(v.clone()) }
+    if s.look_at is .Some(v) { out.push(v.clone()) }
+    if s.focus_on is .Some(v) { out.push(v.clone()) }
+    if s.focus_from is .Some(v) { out.push(v.clone()) }
+    if s.framing is .Some(f) {
+        out.push(f.subjects[0u64].clone())
+        out.push(f.subjects[1u64].clone())
+    }
+    for i in 0u64..s.lights.len() {
+        if s.lights.val_at_view(i) is .Some(lamp) {
+            if lamp.follow is .Some(v) { out.push(v.clone()) }
+            if lamp.look_at is .Some(v) { out.push(v.clone()) }
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn Shot.retime_map(s: Shot) -> Option<RetimeMap> {
+    match s.tracks.get_view("speed") {
+        .Some(tr) => .Some(RetimeMap.build(tr, s.range))
+        .None => .None
+    }
+}
+
+@deterministic
+pub fn Sequence.ticks(seq: Sequence, frames: f64) -> f64 {
+    frames * seq.fps[1u64].to_f64() * CINEMA_HZ.to_f64() / seq.fps[0u64].to_f64()
+}
+
+@deterministic
+pub fn Sequence.sample(seq: Sequence, i: u32) -> u64 {
+    i.to_u64() * AUDIO_RATE * seq.fps[1u64].to_u64() / seq.fps[0u64].to_u64()
+}
+
+@deterministic
+pub fn Sequence.end(seq: Sequence) -> u32 {
+    if seq.shots.is_empty() { 0u32 } else { seq.shots[seq.shots.len() - 1u64].range[1u64] }
+}
+
+@deterministic
+pub fn Shot.origin(s: Shot, seq: Sequence) -> f64 {
+    match s.start_tick {
+        .Some(st) => st
+        .None => seq.start_tick + seq.ticks(s.range[0u64].to_f64())
+    }
+}
+
+@deterministic
+pub fn Shot.time(s: Shot, seq: Sequence, frame: f64) -> f64 {
+    let dist = match s.retime_map() {
+        .Some(rm) => seq.ticks(rm.at(frame))
+        .None => seq.ticks(frame - s.range[0u64].to_f64()) * s.speed
+    }
+    s.origin(seq) + dist
+}
+
+@deterministic
+pub fn Shot.take_bounds(s: Shot, seq: Sequence) -> [f64; 2] {
+    if s.retime_map() is .Some(rm) {
+        let orig = s.origin(seq)
+        return [orig + seq.ticks(rm.distance[0u64]), orig + seq.ticks(rm.distance[1u64])]
+    }
+    [s.time(seq, s.range[0u64].to_f64()), s.time(seq, s.range[1u64].to_f64())]
+}
+
+@deterministic
+pub fn Shot.history_keys(s: Shot) -> Vec<f64> {
+    match s.retime_map() {
+        .Some(rm) => rm.monotone_keys()
+        .None => {
+            let out = Vec.with_capacity<f64>(2u64)
+            out.push(s.range[0u64].to_f64())
+            out.push(s.range[1u64].to_f64())
+            out
+        }
+    }
+}
+
+@deterministic
+pub fn Shot.event_time(s: Shot, seq: Sequence, tick: f64) -> f64 {
+    let at = s.origin(seq)
+    if s.retime_map() is .Some(rm) {
+        return seq.ticks(rm.invert((tick - at) / seq.ticks(1.0)))
+    }
+    seq.ticks(s.range[0u64].to_f64()) + (tick - at) / s.speed
+}
+
+@deterministic
+pub fn Sequence.take_end(seq: Sequence) -> u32 {
+    let mx: u32 = 0u32
+    for i in 0u64..seq.shots.len() {
+        let b = seq.shots[i].take_bounds(seq)
+        for k in 0u64..2u64 {
+            let t = std.f64.ceil(b[k])
+            if t > 0.0 {
+                let u = t.to_u32()
+                if u > mx { mx = u }
+            }
+        }
+    }
+    mx
+}
+
+/// Active shot index and dissolve weight `(shot_index, weight)` at `frame`.
+@derive(Copy, Eq, Show)
+pub struct ViewSlice {
+    pub shot_index: u64
+    pub weight: f64
+}
+
+@deterministic
+pub fn Sequence.views(seq: Sequence, frame: u32) -> Vec<ViewSlice> {
+    let v = Vec.with_capacity<ViewSlice>(2u64)
+    for i in 0u64..seq.shots.len() {
+        let r = seq.shots[i].range
+        if frame >= r[0u64] && frame < r[1u64] {
+            v.push(ViewSlice { shot_index: i, weight: 1.0 })
+        }
+    }
+    if v.len() == 2u64 {
+        let b = seq.shots[v[1u64].shot_index]
+        let w = ((frame - b.range[0u64]).to_f64() + 0.5) / b.dissolve.to_f64()
+        v[0u64].weight = 1.0 - w
+        v[1u64].weight = w
+    }
+    v
+}
+
+/// Dominant view index for a frame (breaking ties by later view like Rust `Iterator::max_by`).
+@deterministic
+pub fn Sequence.dominant_view(seq: Sequence, frame: u32) -> Option<ViewSlice> {
+    let vs = seq.views(frame)
+    if vs.is_empty() { return .None }
+    let best = vs[0u64]
+    for i in 1u64..vs.len() {
+        if f64_total_cmp(vs[i].weight, best.weight) is .Greater || f64_total_cmp(vs[i].weight, best.weight) is .Equal {
+            best = vs[i]
+        }
+    }
+    .Some(best)
+}
+
+/// Validate a light fixture against shot range and scene.
+pub fn validate_light_fixture(lamp: LightFixture, range: [u32; 2], scene: CinemaScene) fails { CinemaError } {
+    if lamp.source is .Some(src) {
+        let .Some(idx) = scene.find_entity_index(src) else {
+            fail cin_err("unknown Light source ${src}")
+        }
+        if !scene.entities[idx].has_light { fail cin_err("unknown Light source ${src}") }
+        if lamp.tracks.len() != 1u64 || !lamp.tracks.contains("dimmer")
+            || lamp.color is .Some(_) || lamp.follow is .Some(_) || lamp.look_at is .Some(_)
+            || lamp.camera_relative || lamp.local {
+            fail cin_err("an existing Light source accepts only a dimmer track")
+        }
+        if lamp.tracks.get_view("dimmer") is .Some(dt) {
+            dt.validate(range, 1u8)?
+        }
+        return
+    }
+    if lamp.camera_relative && lamp.follow is .Some(_) {
+        fail cin_err("cameraRelative and follow both control the fixture position")
+    }
+    if lamp.local && lamp.follow is .None {
+        fail cin_err("local offsets need a follow binding")
+    }
+    if !lamp.tracks.contains("lumens") { fail cin_err("missing lumens") }
+    if lamp.follow is .None && !lamp.tracks.contains("position") {
+        fail cin_err("supply a position or follow binding")
+    }
+    if lamp.color is .Some(col) {
+        if !valid_hex_color(col) { fail cin_err("expected a #rrggbb fixture color") }
+        if lamp.tracks.contains("linearRgb") { fail cin_err("color conflicts with linearRgb") }
+    }
+    let is_sp = lamp.is_spot()
+    for i in 0u64..lamp.tracks.len() {
+        if lamp.tracks.key_at(i) is .Some(k) && lamp.tracks.val_at_view(i) is .Some(tr) {
+            let dim: u8 = if k == "position" || k == "target" || k == "linearRgb" {
+                3u8
+            } else if k == "radius" || k == "lumens" || k == "scattering" {
+                1u8
+            } else if k == "inner" || k == "outer" {
+                if !is_sp { fail cin_err("spot angles require target or lookAt") }
+                1u8
+            } else {
+                fail cin_err("unknown fixture track ${k}")
+            }
+            tr.validate(range, dim)?
+        }
+    }
+}
+
+priv fn validate_pose_track(pt: PoseTrack, range: [u32; 2]) fails { CinemaError } {
+    if !pt.has_animation() && pt.joints.is_empty() { fail cin_err("empty pose track") }
+    if pt.part.len() > 320u64 || pt.layers.len() > 8u64 || pt.look.len() > 8u64
+        || pt.ik.len() > 8u64 || pt.joints.len() > 128u64 || pt.morphs.len() > 64u64 {
+        fail cin_err("oversized pose track")
+    }
+    for i in 0u64..pt.layers.len() {
+        let l = pt.layers[i]
+        if l.clip.is_empty() || l.clip.len() > 256u64 { fail cin_err("empty or oversized rig label") }
+        if l.mask is .Some(m) {
+            if m.is_empty() || m.len() > 256u64 { fail cin_err("empty or oversized rig label") }
+        }
+        if l.seconds is .Some(t) { t.validate(range, 1u8)? }
+        if l.weight is .Some(t) { t.validate(range, 1u8)? }
+    }
+    for i in 0u64..pt.joints.len() {
+        let j = pt.joints[i]
+        if j.node.is_empty() || j.node.len() > 256u64 { fail cin_err("empty or oversized rig label") }
+        if j.translation is .None && j.rotation is .None && j.scale is .None {
+            fail cin_err("joint ${j.node} has no transform")
+        }
+        if j.translation is .Some(t) { t.validate(range, 3u8)? }
+        if j.rotation is .Some(t) { t.validate(range, 4u8)? }
+        if j.scale is .Some(t) { t.validate(range, 3u8)? }
+        if j.weight is .Some(t) { t.validate(range, 1u8)? }
+    }
+    for i in 0u64..pt.look.len() {
+        let lk = pt.look[i]
+        if lk.node.is_empty() || lk.node.len() > 256u64 { fail cin_err("empty or oversized rig label") }
+        lk.target.validate(range, 3u8)?
+        if lk.weight is .Some(t) { t.validate(range, 1u8)? }
+    }
+    for i in 0u64..pt.ik.len() {
+        let k = pt.ik[i]
+        if k.root.is_empty() || k.root.len() > 256u64 || k.joint.is_empty() || k.joint.len() > 256u64 || k.end.is_empty() || k.end.len() > 256u64 {
+            fail cin_err("empty or oversized rig label")
+        }
+        k.target.validate(range, 3u8)?
+        if k.pole is .Some(t) { t.validate(range, 3u8)? }
+        if k.weight is .Some(t) { t.validate(range, 1u8)? }
+    }
+    for i in 0u64..pt.morphs.len() {
+        let m = pt.morphs[i]
+        if m.node.is_empty() || m.node.len() > 256u64 || m.target.is_empty() || m.target.len() > 256u64 {
+            fail cin_err("empty or oversized rig label")
+        }
+        m.weight.validate(range, 1u8)?
+        if m.mix is .Some(t) { t.validate(range, 1u8)? }
+    }
+}
+
+priv fn shot_track_dim(k: str) -> Option<u8> {
+    if k == "eye" || k == "target" || k == "sun" || k == "focusOffset"
+        || k == "grade.gain" || k == "grade.lift" || k == "grade.whiteBalance" {
+        return .Some(3u8)
+    }
+    if k == "rotation" { return .Some(4u8) }
+    if k == "grade.stops" || k == "grade.saturation" || k == "grade.contrast" || k == "grade.gamma"
+        || k == "grade.bloom" || k == "grade.bloomThreshold" || k == "grade.vignette" || k == "grade.grain" || k == "grade.sharpen"
+        || k == "focalMm" || k == "roll" || k == "aperture" || k == "focusMeters" || k == "focusMix" || k == "exposure"
+        || k == "nearMeters" || k == "farMeters"
+        || k == "fog" || k == "wind" || k == "strength" || k == "rain" || k == "clearance" || k == "shutter" || k == "speed" {
+        return .Some(1u8)
+    }
+    if k.starts_with("gain.") {
+        let bus = k[5u64..k.len()]
+        if known_bus(bus) { return .Some(1u8) }
+    }
+    .None
+}
+
+pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene) fails { CinemaError } {
+    if !pe_plugin.valid_id(s.id) { fail cin_err("invalid shot ID") }
+    if s.grade is .Some(g) { g.validate()? }
+    if s.range[0u64] >= s.range[1u64] { fail cin_err("empty frame range") }
+    if s.camera is .Some(cid) {
+        if cid == "game" {
+            if !scene.has_play { fail cin_err("game camera only applies to scripted worlds") }
+        } else {
+            let .Some(idx) = scene.find_entity_index(cid) else { fail cin_err("unknown camera ${cid}") }
+            if scene.entities[idx].camera is .None { fail cin_err("unknown camera ${cid}") }
+        }
+    }
+    if s.framing is .Some(fit) { fit.check()? }
+    let bs = s.binds()
+    for i in 0u64..bs.len() {
+        if !pe_plugin.valid_id(bs[i]) { fail cin_err("invalid binding ${bs[i]}") }
+    }
+    if s.camera is .None && !s.tracks.contains("eye") {
+        fail cin_err("provide an eye track or camera")
+    }
+    if s.camera is .None && s.look_at is .None && !s.tracks.contains("target") && !s.tracks.contains("rotation") {
+        fail cin_err("provide a target, lookAt binding, rotation or camera")
+    }
+    if s.tracks.contains("rotation") && (s.tracks.contains("target") || s.look_at is .Some(_)) {
+        fail cin_err("rotation and look-at would both control orientation")
+    }
+    if s.focus_on is .Some(_) && s.tracks.contains("focusMeters") {
+        fail cin_err("focusOn and focusMeters would both control focus")
+    }
+    let has_ff = s.focus_from is .Some(_)
+    let has_fm = s.tracks.contains("focusMix")
+    if has_ff != has_fm { fail cin_err("a focus rack needs focusFrom and a focusMix curve") }
+    if s.focus_on is .None && (has_ff || s.tracks.contains("focusOffset")) {
+        fail cin_err("focus tracks require focusOn")
+    }
+    if s.damping_frames > MAX_DAMPING_FRAMES {
+        fail cin_err("dampingFrames may average 0–24 frames on either side of a tracking sample")
+    }
+    for i in 0u64..s.tracks.len() {
+        if s.tracks.key_at(i) is .Some(k) && s.tracks.val_at_view(i) is .Some(tr) {
+            let .Some(dim) = shot_track_dim(k) else { fail cin_err("unknown track ${k}") }
+            tr.validate(s.range, dim)?
+        }
+    }
+    let lo_sp: f64 = s.speed
+    let hi_sp: f64 = s.speed
+    if s.retime_map() is .Some(rm) {
+        if s.speed != 1.0 { fail cin_err("choose a constant speed or tracks.speed") }
+        lo_sp = rm.speed[0u64]
+        hi_sp = rm.speed[1u64]
+    }
+    if !std.f64.is_finite(lo_sp) || !std.f64.is_finite(hi_sp) || lo_sp < -8.000000001 || hi_sp > 8.000000001 {
+        fail cin_err("playback speed must remain between -8 and 8 including cubic overshoot")
+    }
+    if lo_sp <= 0.0 && !s.mute_events {
+        fail cin_err("specify muteEvents=true for holds or reverse")
+    }
+    let tb = s.take_bounds(seq)
+    for k in 0u64..2u64 {
+        if !std.f64.is_finite(tb[k]) || tb[k] < 0.0 || tb[k] > MAX_PLAY_TICKS.to_f64() {
+            fail cin_err("invalid take time ${tb[k]}")
+        }
+    }
+    if s.stabilization is .Some(ctl) {
+        ctl.check(s.tracks.contains("rotation"))?
+    }
+    // Check lights
+    let dim_sources = pe_codec.SortedMap.new<u8>()
+    for i in 0u64..s.lights.len() {
+        if s.lights.key_at(i) is .Some(lname) && s.lights.val_at_view(i) is .Some(lamp) {
+            if !pe_plugin.valid_id(lname) { fail cin_err("invalid film light ID ${lname}") }
+            if lamp.source is .Some(src) {
+                if dim_sources.contains(src) { fail cin_err("two dimmers control source ${src}") }
+                let _ = dim_sources.insert(src.clone(), 1u8)
+            }
+            validate_light_fixture(lamp, s.range, scene)?
+        }
+    }
+    // Check params
+    if s.params.len() > MAX_PARAMS { fail cin_err("too many parameter tracks") }
+    if !s.params.is_empty() {
+        if !scene.has_play { fail cin_err("parameter tracks require a scripted host") }
+        for i in 0u64..s.params.len() {
+            if s.params.key_at(i) is .Some(pname) && s.params.val_at_view(i) is .Some(ptr) {
+                let .Some(spec) = scene.params.get_view(pname) else {
+                    fail cin_err("unknown runtime parameter ${pname}")
+                }
+                if !spec.allows_sequence { fail cin_err("sequence writer not allowed for parameter ${pname}") }
+                ptr.validate_param(s.range, spec.dim)?
+            }
+        }
+    }
+    // Check actors
+    for i in 0u64..s.actors.len() {
+        if s.actors.key_at(i) is .Some(aid) && s.actors.val_at_view(i) is .Some(actor) {
+            let .Some(eidx) = scene.find_entity_index(aid) else { fail cin_err("unknown actor ${aid}") }
+            let ent = scene.entities[eidx]
+            if !scene.has_play || (!ent.has_driver && !ent.has_body) {
+                fail cin_err("presentation overrides need a Driver or Body on ${aid}")
+            }
+            if actor.pose is .Some(pt) { validate_pose_track(pt, s.range)? }
+            if actor.clip is .Some(cl) {
+                if cl.is_empty() || cl.len() > 160u64 { fail cin_err("invalid clip on ${aid}") }
+            }
+            for ti in 0u64..actor.tracks.len() {
+                if actor.tracks.key_at(ti) is .Some(ak) && actor.tracks.val_at_view(ti) is .Some(atr) {
+                    let adim: u8 = if ak == "translation" || ak == "scale" || ak == "tint" {
+                        3u8
+                    } else if ak == "rotation" {
+                        4u8
+                    } else if ak == "seconds" || ak == "emission" || ak == "opacity" {
+                        1u8
+                    } else {
+                        fail cin_err("unknown actor track ${aid}.${ak}")
+                    }
+                    atr.validate(s.range, adim)?
+                }
+            }
+        }
+    }
+}
+
+pub fn Sequence.validate(seq: Sequence, scene: CinemaScene) fails { CinemaError } {
+    if seq.version != 1u32 { fail cin_err("expected sequence version 1") }
+    let n = seq.fps[0u64]
+    let d = seq.fps[1u64]
+    if d == 0u32 || d > 100_000u32 || n < d || n > 120u32 * d {
+        fail cin_err("fps is a rational pair from 1 to 120 fps")
+    }
+    if seq.shots.is_empty() { fail cin_err("expected at least one shot") }
+    if !valid_rect(seq.crop) { fail cin_err("crop must be normalized [left,top,right,bottom]") }
+    if seq.aspect is .Some(a) {
+        if a[0u64] < 1u32 || a[0u64] > 65536u32 || a[1u64] < 1u32 || a[1u64] > 65536u32 {
+            fail cin_err("invalid aspect ratio")
+        }
+    }
+    if !std.f64.is_finite(seq.sensor_mm) || seq.sensor_mm < 4.0 || seq.sensor_mm > 120.0 {
+        fail cin_err("sensorMm outside 4–120 mm")
+    }
+    if !std.f64.is_finite(seq.shutter) || seq.shutter < 0.0 || seq.shutter > 360.0 {
+        fail cin_err("shutter outside 0–360 degrees")
+    }
+    if !std.f64.is_finite(seq.aperture) || seq.aperture < 0.5 || seq.aperture > 128.0 {
+        fail cin_err("aperture outside f/0.5 to f/128")
+    }
+    for i in 0u64..seq.bindings.len() {
+        if seq.bindings.key_at(i) is .Some(bid) && seq.bindings.val_at_view(i) is .Some(b) {
+            b.check(bid)?
+        }
+    }
+    let seen_ids = pe_codec.SortedMap.new<u8>()
+    let end: u32 = 0u32
+    for i in 0u64..seq.shots.len() {
+        let shot = seq.shots[i]
+        if seen_ids.contains(shot.id) { fail cin_err("repeated shot ${shot.id}") }
+        let _ = seen_ids.insert(shot.id.clone(), 1u8)
+        let start = shot.range[0u64]
+        let next = shot.range[1u64]
+        let sum_ok = start.to_u64() + shot.dissolve.to_u64() == end.to_u64()
+        let prev_ok = i == 0u64 || start > seq.shots[i - 1u64].range[0u64]
+        let prev2_ok = i < 2u64 || start >= seq.shots[i - 2u64].range[1u64]
+        if !sum_ok || next <= end || !prev_ok || !prev2_ok {
+            fail cin_err("shot ${shot.id} must cover frame ${end} without gaps or undeclared overlap")
+        }
+        shot.validate(seq, scene)?
+        end = next
+    }
+    if seq.take_end() > scene.tick_limit {
+        fail cin_err("take exceeds this project's tick limit")
+    }
+    for i in 0u64..seq.cues.len() {
+        let c = seq.cues[i]
+        if c.frame >= end || !pe_plugin.valid_id(c.cue)
+            || !std.f64.is_finite(c.gain) || c.gain < 0.0 || c.gain > 3.0
+            || !std.f64.is_finite(c.pitch) || c.pitch < 0.22 || c.pitch > 4.0 {
+            fail cin_err("invalid cue ${c.cue} at ${c.frame}")
+        }
+        let off = match c.offset_samples { .Some(o) => o.to_u64(), .None => 0u64 }
+        if off >= seq.sample(c.frame + 1u32) - seq.sample(c.frame) {
+            fail cin_err("offsetSamples must be inside cue frame ${c.frame}")
+        }
+        if c.bus is .Some(b) {
+            if !known_sub_bus(b) { fail cin_err("unknown bus ${b}") }
+        }
+    }
+    for i in 0u64..seq.markers.len() {
+        let m = seq.markers[i]
+        if m.frame >= end || m.label.len() > 500u64 {
+            fail cin_err("invalid marker at ${m.frame}")
+        }
+    }
+}
+
+// ============================================================================
+// Sequence JSON Deserialization (`Sequence.from_json`)
+// ============================================================================
+
+priv fn parse_track_map(v: std.json.Value, path: str) -> pe_codec.SortedMap<Track> fails { CinemaError } {
+    let out = pe_codec.SortedMap.new<Track>()
+    match v {
+        .Null => return out
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let _ = out.insert(keys[i].clone(), Track.from_json(values[i])?)
+            }
+            out
+        }
+        _ => fail cin_err("${path}: expected tracks object")
+    }
+}
+
+priv fn parse_actor_override(v: std.json.Value) -> ActorOverride fails { CinemaError } {
+    check_unknown_fields(v, ["pose", "clip", "tracks"], "actor")?
+    let tracks = match jget(v, "tracks") {
+        .Some(tv) => parse_track_map(tv, "actor.tracks")?
+        .None => pe_codec.SortedMap.new<Track>()
+    }
+    ActorOverride {
+        pose: .None
+        clip: jread_opt_str(v, "clip", "actor")?
+        tracks: move tracks
+    }
+}
+
+pub fn Shot.from_json(v: std.json.Value) -> Shot fails { CinemaError } {
+    check_unknown_fields(v, [
+        "id", "range", "camera", "grade", "follow", "lookAt", "focusOn", "focusFrom",
+        "dampingFrames", "stabilization", "local", "startTick", "speed", "muteEvents",
+        "dissolve", "tracks", "actors", "lights", "params", "framing",
+    ], "shot")?
+    let id = jread_req_str(v, "id", "shot")?
+    if !jhas(v, "range") { fail cin_err("shot missing range") }
+    let range = jread_u32_pair(v, "range", [0u32, 0u32], "shot")?
+    let grade: Option<Grade> = match jget(v, "grade") {
+        .None | .Some(.Null) => .None
+        .Some(gv) => .Some(Grade.from_json(gv)?)
+    }
+    let stabilization: Option<StabilizationControl> = match jget(v, "stabilization") {
+        .None | .Some(.Null) => .None
+        .Some(sv) => .Some(StabilizationControl.from_json(sv)?)
+    }
+    let framing: Option<FramingFit> = match jget(v, "framing") {
+        .None | .Some(.Null) => .None
+        .Some(fv) => .Some(FramingFit.from_json(fv)?)
+    }
+    let tracks = match jget(v, "tracks") {
+        .Some(tv) => parse_track_map(tv, "shot.tracks")?
+        .None => pe_codec.SortedMap.new<Track>()
+    }
+    let params = match jget(v, "params") {
+        .Some(pv) => parse_track_map(pv, "shot.params")?
+        .None => pe_codec.SortedMap.new<Track>()
+    }
+    let actors = pe_codec.SortedMap.new<ActorOverride>()
+    if jget(v, "actors") is .Some(av) {
+        match av {
+            .Null => {}
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = actors.insert(keys[i].clone(), parse_actor_override(values[i])?)
+                }
+            }
+            _ => fail cin_err("shot.actors must be an object")
+        }
+    }
+    let lights = pe_codec.SortedMap.new<LightFixture>()
+    if jget(v, "lights") is .Some(lv) {
+        match lv {
+            .Null => {}
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = lights.insert(keys[i].clone(), LightFixture.from_json(values[i])?)
+                }
+            }
+            _ => fail cin_err("shot.lights must be an object")
+        }
+    }
+    Shot {
+        id, range,
+        camera: jread_opt_str(v, "camera", "shot")?
+        grade,
+        follow: jread_opt_str(v, "follow", "shot")?
+        look_at: jread_opt_str(v, "lookAt", "shot")?
+        focus_on: jread_opt_str(v, "focusOn", "shot")?
+        focus_from: jread_opt_str(v, "focusFrom", "shot")?
+        damping_frames: jread_u32(v, "dampingFrames", 0u32, "shot")?
+        stabilization,
+        local: jread_bool(v, "local", false, "shot")?
+        start_tick: jread_opt_f64(v, "startTick", "shot")?
+        speed: jread_f64(v, "speed", 1.0, "shot")?
+        mute_events: jread_bool(v, "muteEvents", false, "shot")?
+        dissolve: jread_u32(v, "dissolve", 0u32, "shot")?
+        tracks: move tracks, actors: move actors, lights: move lights, params: move params, framing
+    }
+}
+
+pub fn Sequence.from_json(v: std.json.Value) -> Sequence fails { CinemaError } {
+    check_unknown_fields(v, [
+        "version", "title", "fps", "sensorMm", "sensorWidthMm", "crop", "aspect",
+        "shutter", "shutterAngle", "aperture", "startTick", "shots", "bindings",
+        "cues", "audio", "markers",
+    ], "sequence")?
+    let version = jread_u32(v, "version", 0u32, "sequence")?
+    let title = jread_str(v, "title", "", "sequence")?
+    let fps = jread_u32_pair(v, "fps", [24u32, 1u32], "sequence")?
+    let sensor_mm = if jhas(v, "sensorMm") {
+        jread_f64(v, "sensorMm", 36.0, "sequence")?
+    } else {
+        jread_f64(v, "sensorWidthMm", 36.0, "sequence")?
+    }
+    let crop = jread_vec4_f64(v, "crop", default_crop(), "sequence")?
+    let aspect: Option<[u32; 2]> = if jhas(v, "aspect") {
+        match jget(v, "aspect") {
+            .None | .Some(.Null) => .None
+            _ => .Some(jread_u32_pair(v, "aspect", [16u32, 9u32], "sequence")?)
+        }
+    } else { .None }
+    let shutter = if jhas(v, "shutter") {
+        jread_f64(v, "shutter", 180.0, "sequence")?
+    } else {
+        jread_f64(v, "shutterAngle", 180.0, "sequence")?
+    }
+    let aperture = jread_f64(v, "aperture", 4.0, "sequence")?
+    let start_tick = jread_f64(v, "startTick", 0.0, "sequence")?
+    let shots = Vec.new<Shot>()
+    let .Some(sv) = jget(v, "shots") else { fail cin_err("sequence missing shots") }
+    match sv {
+        .List { items } => {
+            for i in 0u64..items.len() { shots.push(Shot.from_json(items[i])?) }
+        }
+        _ => fail cin_err("sequence.shots must be an array")
+    }
+    let bindings = pe_codec.SortedMap.new<Binding>()
+    if jget(v, "bindings") is .Some(bv) {
+        match bv {
+            .Null => {}
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let _ = bindings.insert(keys[i].clone(), Binding.from_json(values[i])?)
+                }
+            }
+            _ => fail cin_err("sequence.bindings must be an object")
+        }
+    }
+    let cues = Vec.new<AudioCue>()
+    if jget(v, "cues") is .Some(cv) {
+        match cv {
+            .Null => {}
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    check_unknown_fields(item, ["frame", "offsetSamples", "cue", "gain", "pitch", "bus", "at", "caption"], "cue")?
+                    let at: Option<[f32; 3]> = if jhas(item, "at") {
+                        match jget(item, "at") {
+                            .None | .Some(.Null) => .None
+                            _ => .Some(jread_vec3_f32(item, "at", [0.0f32, 0.0f32, 0.0f32], "cue")?)
+                        }
+                    } else { .None }
+                    cues.push(AudioCue {
+                        frame: jread_u32(item, "frame", 0u32, "cue")?
+                        offset_samples: jread_opt_u32(item, "offsetSamples", "cue")?
+                        cue: jread_req_str(item, "cue", "cue")?
+                        gain: jread_f64(item, "gain", 1.0, "cue")?
+                        pitch: jread_f64(item, "pitch", 1.0, "cue")?
+                        bus: jread_opt_str(item, "bus", "cue")?
+                        at,
+                        caption: jread_opt_str(item, "caption", "cue")?
+                    })
+                }
+            }
+            _ => fail cin_err("sequence.cues must be an array")
+        }
+    }
+    let markers = Vec.new<Marker>()
+    if jget(v, "markers") is .Some(mv) {
+        match mv {
+            .Null => {}
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    check_unknown_fields(item, ["frame", "label"], "marker")?
+                    markers.push(Marker {
+                        frame: jread_u32(item, "frame", 0u32, "marker")?
+                        label: jread_req_str(item, "label", "marker")?
+                    })
+                }
+            }
+            _ => fail cin_err("sequence.markers must be an array")
+        }
+    }
+    let audio_json = match jget(v, "audio") {
+        .Some(av) => {
+            if !av.is_null() && !av.is_object() { fail cin_err("audio must be an object") }
+            jencode_canonical(av)
+        }
+        .None => "null"
+    }
+    Sequence {
+        version, title, fps, sensor_mm, crop, aspect, shutter, aperture, start_tick,
+        shots: move shots, bindings: move bindings, cues: move cues, audio_json, markers: move markers
+    }
+}
+
+pub fn Sequence.to_json(seq: Sequence) -> std.json.Value {
+    let o = JObj.new()
+    o.put("version", ju32(seq.version))
+    o.put("title", jstr(seq.title))
+    o.put("fps", ju32_pair(seq.fps[0u64], seq.fps[1u64]))
+    o.put("sensorMm", jf64(seq.sensor_mm))
+    o.put("crop", jvec4_f64(seq.crop))
+    if seq.aspect is .Some(a) { o.put("aspect", ju32_pair(a[0u64], a[1u64])) }
+    o.put("shutter", jf64(seq.shutter))
+    o.put("aperture", jf64(seq.aperture))
+    o.put("startTick", jf64(seq.start_tick))
+    let sh = Vec.with_capacity<std.json.Value>(seq.shots.len())
+    for i in 0u64..seq.shots.len() {
+        let s = seq.shots[i]
+        let so = JObj.new()
+        so.put("id", jstr(s.id))
+        so.put("range", ju32_pair(s.range[0u64], s.range[1u64]))
+        if s.camera is .Some(c) { so.put("camera", jstr(c)) }
+        if s.grade is .Some(g) { so.put("grade", g.to_json()) }
+        if s.follow is .Some(f) { so.put("follow", jstr(f)) }
+        if s.look_at is .Some(l) { so.put("lookAt", jstr(l)) }
+        if s.focus_on is .Some(f) { so.put("focusOn", jstr(f)) }
+        if s.focus_from is .Some(f) { so.put("focusFrom", jstr(f)) }
+        so.put("dampingFrames", ju32(s.damping_frames))
+        if s.stabilization is .Some(st) { so.put("stabilization", st.to_json()) }
+        so.put("local", jbool(s.local))
+        if s.start_tick is .Some(st) { so.put("startTick", jf64(st)) }
+        so.put("speed", jf64(s.speed))
+        so.put("muteEvents", jbool(s.mute_events))
+        so.put("dissolve", ju32(s.dissolve))
+        let to = JObj.new()
+        for ti in 0u64..s.tracks.len() {
+            if s.tracks.key_at(ti) is .Some(tk) && s.tracks.val_at_view(ti) is .Some(tv) {
+                to.put(tk.to_owned(), tv.to_json())
+            }
+        }
+        so.put("tracks", to.build())
+        if !s.params.is_empty() {
+            let po = JObj.new()
+            for pi in 0u64..s.params.len() {
+                if s.params.key_at(pi) is .Some(pk) && s.params.val_at_view(pi) is .Some(pv) {
+                    po.put(pk.to_owned(), pv.to_json())
+                }
+            }
+            so.put("params", po.build())
+        }
+        if !s.lights.is_empty() {
+            let lo = JObj.new()
+            for li in 0u64..s.lights.len() {
+                if s.lights.key_at(li) is .Some(lk) && s.lights.val_at_view(li) is .Some(lv) {
+                    lo.put(lk.to_owned(), lv.to_json())
+                }
+            }
+            so.put("lights", lo.build())
+        }
+        if !s.actors.is_empty() {
+            let ao = JObj.new()
+            for ai in 0u64..s.actors.len() {
+                if s.actors.key_at(ai) is .Some(ak) && s.actors.val_at_view(ai) is .Some(av) {
+                    let aobj = JObj.new()
+                    if av.clip is .Some(cl) { aobj.put("clip", std.json.Value.Str { value: cl.clone() }) }
+                    let ato = JObj.new()
+                    for ati in 0u64..av.tracks.len() {
+                        if av.tracks.key_at(ati) is .Some(tk) && av.tracks.val_at_view(ati) is .Some(tv) {
+                            ato.put(tk.to_owned(), tv.to_json())
+                        }
+                    }
+                    aobj.put("tracks", ato.build())
+                    ao.put(ak.to_owned(), aobj.build())
+                }
+            }
+            so.put("actors", ao.build())
+        }
+        if s.framing is .Some(fr) { so.put("framing", fr.to_json()) }
+        sh.push(so.build())
+    }
+    o.put("shots", jlist(move sh))
+    if !seq.bindings.is_empty() {
+        let bo = JObj.new()
+        for bi in 0u64..seq.bindings.len() {
+            if seq.bindings.key_at(bi) is .Some(bk) && seq.bindings.val_at_view(bi) is .Some(bv) {
+                bo.put(bk.to_owned(), bv.to_json())
+            }
+        }
+        o.put("bindings", bo.build())
+    }
+    if !seq.cues.is_empty() {
+        let cs = Vec.with_capacity<std.json.Value>(seq.cues.len())
+        for ci in 0u64..seq.cues.len() {
+            let c = seq.cues[ci]
+            let co = JObj.new()
+            co.put("frame", ju32(c.frame))
+            if c.offset_samples is .Some(os) { co.put("offsetSamples", ju32(os)) }
+            co.put("cue", jstr(c.cue))
+            co.put("gain", jf64(c.gain))
+            co.put("pitch", jf64(c.pitch))
+            if c.bus is .Some(b) { co.put("bus", jstr(b)) }
+            if c.at is .Some(a) { co.put("at", jvec3_f32(a)) }
+            if c.caption is .Some(cap) { co.put("caption", jstr(cap)) }
+            cs.push(co.build())
+        }
+        o.put("cues", jlist(move cs))
+    }
+    let mk = Vec.with_capacity<std.json.Value>(seq.markers.len())
+    for i in 0u64..seq.markers.len() {
+        let mo = JObj.new()
+        mo.put("frame", ju32(seq.markers[i].frame))
+        mo.put("label", jstr(seq.markers[i].label))
+        mk.push(mo.build())
+    }
+    o.put("markers", jlist(move mk))
+    o.build()
+}

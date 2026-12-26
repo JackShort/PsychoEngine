@@ -1,0 +1,2681 @@
+/// Pure-Blood world data model for `pe-pcg`: `Transform`, `Region`, `Terrain` (with exact
+/// Rust `world::Terrain` height/normal/road/validate), `TerrainSurfaceSample` (3D mesh terrain
+/// layers & erosion masks), `Shape` (with exact `convex_properties` & `compound_properties`),
+/// `Body`, `Visual`, `Light`, `Components`, `Entity`, `PrefabTree`, and `PcgProject`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_pcg
+
+pub const MAX_MESH_VERTICES: u64 = 65_536u64
+pub const MAX_MESH_TRIANGLES: u64 = 131_072u64
+pub const MAX_PREFAB_NODES: u64 = 4096u64
+pub const NO_SURFACE: u16 = 0xffffu16
+pub const GROUND_ID: str = "ground"
+
+// ============================================================================
+// Transform
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn Transform.default() -> Transform {
+    Transform {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub fn Transform.at(x: f32, y: f32, z: f32) -> Transform {
+    Transform {
+        translation: [canonical_f32(x), canonical_f32(y), canonical_f32(z)]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub fn Transform.to_json(t: Transform) -> std.json.Value {
+    let o = JObj.new()
+    o.put("translation", jvec3(t.translation))
+    o.put("rotation", jvec4(t.rotation))
+    o.put("scale", jvec3(t.scale))
+    o.build()
+}
+
+pub fn Transform.from_json(v: std.json.Value) -> Transform fails { PcgError } {
+    jcheck_fields(v, ["translation", "rotation", "scale"], "Transform")?
+    let t = Transform.default()
+    if jget(v, "translation") is .Some(tv) {
+        let .Some(a) = j_as_vec3_f32(tv) else { fail pcg_err("Invalid Transform.translation") }
+        t.translation = a
+    }
+    if jget(v, "rotation") is .Some(rv) {
+        let .Some(a) = j_as_vec4_f32(rv) else { fail pcg_err("Invalid Transform.rotation") }
+        t.rotation = a
+    }
+    if jget(v, "scale") is .Some(sv) {
+        let .Some(a) = j_as_vec3_f32(sv) else { fail pcg_err("Invalid Transform.scale") }
+        t.scale = a
+    }
+    t
+}
+
+@deterministic
+pub fn Transform.to_mat4(t: Transform) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(t.scale),
+        pe_math.Quat.from_array(t.rotation).normalize(),
+        pe_math.Vec3.from_array(t.translation),
+    )
+}
+
+// ============================================================================
+// 2D Planar Search Region (1:1 `crates/world/src/geometry.rs::Region`)
+// ============================================================================
+
+pub const REGION_EPS: f64 = 1.0e-10
+
+@derive(Eq)
+pub struct Region {
+    pub outer: Ring2
+    pub holes: Vec<Ring2>
+}
+
+pub fn Region.new(move outer: Ring2, move holes: Vec<Ring2>) -> Region {
+    Region { outer: move outer, holes: move holes }
+}
+
+pub fn Region.from_outer(move outer: Ring2) -> Region {
+    Region { outer: move outer, holes: Vec.new<Ring2>() }
+}
+
+pub fn Region.clone_region(r: Region) -> Region {
+    let hs = Vec.with_capacity<Ring2>(r.holes.len())
+    for i in 0u64..r.holes.len() {
+        hs.push(r.holes[i].clone_ring())
+    }
+    Region { outer: r.outer.clone_ring(), holes: move hs }
+}
+
+@deterministic
+priv fn region_crosses(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    for i in 0u64..2u64 {
+        if pe_math.f64_max(a[i], b[i]) < pe_math.f64_min(c[i], d[i]) - REGION_EPS
+            || pe_math.f64_max(c[i], d[i]) < pe_math.f64_min(a[i], b[i]) - REGION_EPS
+        {
+            return false
+        }
+    }
+    let t1 = pt2_turn(a, b, c)
+    let t2 = pt2_turn(a, b, d)
+    let t3 = pt2_turn(c, d, a)
+    let t4 = pt2_turn(c, d, b)
+    let s1 = pe_math.f64_max(t1, t2) >= -REGION_EPS && pe_math.f64_min(t1, t2) <= REGION_EPS
+    let s2 = pe_math.f64_max(t3, t4) >= -REGION_EPS && pe_math.f64_min(t3, t4) <= REGION_EPS
+    s1 && s2
+}
+
+@deterministic
+priv fn rings_meet(a: [[f64; 2]], b: [[f64; 2]]) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    for i in 0u64..na {
+        let p = a[i]
+        let q = a[(i + 1u64) % na]
+        for j in 0u64..nb {
+            let r = b[j]
+            let s = b[(j + 1u64) % nb]
+            if region_crosses(p, q, r, s) { return true }
+        }
+    }
+    false
+}
+
+@deterministic
+pub fn validate_path_2d(r: [[f64; 2]]) fails { PcgError } {
+    if r.len() < 2u64 || r.len() > 4096u64 {
+        fail pcg_err("Expected 2–4096 finite XZ points within ±4096 m without duplicate neighbours")
+    }
+    for i in 0u64..r.len() {
+        let p = r[i]
+        if !std.f64.is_finite(p[0u64]) || std.f64.abs(p[0u64]) > 4096.0
+            || !std.f64.is_finite(p[1u64]) || std.f64.abs(p[1u64]) > 4096.0
+        {
+            fail pcg_err("Expected 2–4096 finite XZ points within ±4096 m without duplicate neighbours")
+        }
+        if i + 1u64 < r.len() {
+            let q = r[i + 1u64]
+            let dx = p[0u64] - q[0u64]
+            let dy = p[1u64] - q[1u64]
+            if dx * dx + dy * dy < 1.0e-12 {
+                fail pcg_err("Expected 2–4096 finite XZ points within ±4096 m without duplicate neighbours")
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn validate_ring(mut r: Vec<[f64; 2]>, hole: bool) fails { PcgError } {
+    if r.len() >= 2u64 {
+        let first = r[0u64]
+        let last = r[r.len() - 1u64]
+        if first[0u64] == last[0u64] && first[1u64] == last[1u64] {
+            r.truncate(r.len() - 1u64)
+        }
+    }
+    validate_path_2d(r.view_of())?
+    let n = r.len()
+    if n < 3u64 || std.f64.abs(ring2_signed_area(r.view_of())) < 1.0e-9 {
+        fail pcg_err("Collapsed polygon contour")
+    }
+    for i in 0u64..n {
+        let a = r[i]
+        let b = r[(i + 1u64) % n]
+        let c = r[(i + 2u64) % n]
+        let bax = a[0u64] - b[0u64]
+        let bay = a[1u64] - b[1u64]
+        let bcx = c[0u64] - b[0u64]
+        let bcy = c[1u64] - b[1u64]
+        if std.f64.abs(pt2_turn(a, b, c)) < REGION_EPS && (bax * bcx + bay * bcy) > 0.0 {
+            fail pcg_err("Backtracking polygon edge at $i")
+        }
+        let j = i + 2u64
+        while j < n {
+            if ((j + 1u64) % n) != i && region_crosses(a, b, r[j], r[(j + 1u64) % n]) {
+                fail pcg_err("Self-intersection between edges $i and $j")
+            }
+            j += 1u64
+        }
+    }
+    ring2_orient_pts(mut r, hole)
+}
+
+@deterministic
+pub fn Region.area(r: Region) -> f64 {
+    let a = std.f64.abs(ring2_signed_area(r.outer.pts.view_of()))
+    for i in 0u64..r.holes.len() {
+        a -= std.f64.abs(ring2_signed_area(r.holes[i].pts.view_of()))
+    }
+    a
+}
+
+@deterministic
+pub fn Region.contains(r: Region, p: [f64; 2]) -> bool {
+    if !ring2_contains(r.outer.pts.view_of(), p) { return false }
+    for i in 0u64..r.holes.len() {
+        if ring2_contains(r.holes[i].pts.view_of(), p) { return false }
+    }
+    true
+}
+
+pub fn Region.vertices(r: Region) -> u64 {
+    let total = r.outer.pts.len()
+    for i in 0u64..r.holes.len() {
+        total += r.holes[i].pts.len()
+    }
+    total
+}
+
+@deterministic
+pub fn Region.normalized(r: Region) -> Region fails { PcgError } {
+    if r.vertices() > 4096u64 || r.holes.len() > 256u64 {
+        fail pcg_err("Region exceeds 4096 points or 256 holes")
+    }
+    let out = r.clone_region()
+    validate_ring(mut out.outer.pts, false)?
+    for i in 0u64..out.holes.len() {
+        validate_ring(mut out.holes[i].pts, true)?
+    }
+    for i in 0u64..out.holes.len() {
+        let h = out.holes[i].pts.view_of()
+        if !ring2_contains(out.outer.pts.view_of(), h[0u64]) || rings_meet(out.outer.pts.view_of(), h) {
+            fail pcg_err("Hole $i touches or escapes its outer ring")
+        }
+        for j in 0u64..i {
+            let other = out.holes[j].pts.view_of()
+            if ring2_contains(other, h[0u64]) || ring2_contains(h, other[0u64]) || rings_meet(h, other) {
+                fail pcg_err("Hole $i overlaps another hole")
+            }
+        }
+    }
+    // Sort holes deterministically by first point
+    let nh = out.holes.len()
+    let i: u64 = 1u64
+    while i < nh {
+        let j = i
+        while j > 0u64 && pt2_cmp(out.holes[j - 1u64].pts[0u64], out.holes[j].pts[0u64]) is .Greater {
+            out.holes.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn ring2_to_json(r: Ring2) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(r.pts.len())
+    for i in 0u64..r.pts.len() { items.push(jpoint2(r.pts[i])) }
+    jlist(move items)
+}
+
+pub fn ring2_from_json(v: std.json.Value) -> Ring2 fails { PcgError } {
+    match v {
+        .List { items } => {
+            let pts = Vec.with_capacity<[f64; 2]>(items.len())
+            for i in 0u64..items.len() {
+                let .Some(p) = j_as_point2(items[i]) else { fail pcg_err("Expected [x, z] point") }
+                pts.push(p)
+            }
+            Ring2 { pts: move pts }
+        }
+        _ => fail pcg_err("Expected ring array of [x, z] points")
+    }
+}
+
+pub fn Region.to_json(r: Region) -> std.json.Value {
+    let o = JObj.new()
+    o.put("outer", ring2_to_json(r.outer))
+    let hs = Vec.with_capacity<std.json.Value>(r.holes.len())
+    for i in 0u64..r.holes.len() { hs.push(ring2_to_json(r.holes[i])) }
+    o.put("holes", jlist(move hs))
+    o.build()
+}
+
+pub fn Region.from_json(v: std.json.Value) -> Region fails { PcgError } {
+    jcheck_fields(v, ["outer", "holes"], "Region")?
+    let .Some(ov) = jget(v, "outer") else { fail pcg_err("Region requires outer ring") }
+    let outer = ring2_from_json(ov)?
+    let holes = Vec.new<Ring2>()
+    if jget(v, "holes") is .Some(hv) {
+        match hv {
+            .List { items } => {
+                for i in 0u64..items.len() { holes.push(ring2_from_json(items[i])?) }
+            }
+            _ => fail pcg_err("Region.holes must be an array")
+        }
+    }
+    Region { outer: move outer, holes: move holes }
+}
+
+pub fn regions_from_json(v: std.json.Value) -> Vec<Region> fails { PcgError } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<Region>(items.len())
+            for i in 0u64..items.len() { out.push(Region.from_json(items[i])?) }
+            out
+        }
+        _ => fail pcg_err("Expected array of Region objects")
+    }
+}
+
+// ============================================================================
+// Terrain & 3D Mesh Terrain Surface (1:1 `crates/world/src/terrain.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Landform {
+    Flat
+    Hills
+    Island
+    Valley
+    Void
+}
+
+pub fn Landform.name(f: Landform) -> str {
+    match f {
+        .Flat => "flat"
+        .Hills => "hills"
+        .Island => "island"
+        .Valley => "valley"
+        .Void => "void"
+    }
+}
+
+pub fn Landform.from_name(s: str) -> Landform fails { PcgError } {
+    if s == "flat" { return .Flat }
+    if s == "hills" { return .Hills }
+    if s == "island" { return .Island }
+    if s == "valley" { return .Valley }
+    if s == "void" { return .Void }
+    fail pcg_err("Unknown landform $s")
+}
+
+@derive(Copy, Eq, Show)
+pub enum WaterKind {
+    Dry
+    Sea
+    River
+}
+
+pub fn WaterKind.name(w: WaterKind) -> str {
+    match w {
+        .Dry => "dry"
+        .Sea => "sea"
+        .River => "river"
+    }
+}
+
+pub fn WaterKind.from_name(s: str) -> WaterKind fails { PcgError } {
+    if s == "dry" { return .Dry }
+    if s == "sea" { return .Sea }
+    if s == "river" { return .River }
+    fail pcg_err("Unknown water kind $s")
+}
+
+@derive(Copy, Eq, Show)
+pub struct Brush {
+    pub center: [f32; 2]
+    pub radius: f32
+    pub core: f32
+    pub add: f32
+    pub level: Option<f32>
+}
+
+pub fn Brush.to_json(b: Brush) -> std.json.Value {
+    let o = JObj.new()
+    o.put("center", jvec2(b.center))
+    o.put("radius", jf32(b.radius))
+    o.put("core", jf32(b.core))
+    o.put("add", jf32(b.add))
+    if b.level is .Some(lv) { o.put("level", jf32(lv)) }
+    o.build()
+}
+
+pub fn Brush.from_json(v: std.json.Value) -> Brush fails { PcgError } {
+    jcheck_fields(v, ["center", "radius", "core", "add", "level"], "Brush")?
+    let .Some(cv) = jget(v, "center") else { fail pcg_err("Brush requires center") }
+    let .Some(center) = j_as_vec2_f32(cv) else { fail pcg_err("Invalid Brush.center") }
+    let .Some(radius) = jget_f32(v, "radius") else { fail pcg_err("Brush requires radius") }
+    let core = jget_f32(v, "core") ?? 0.0f32
+    let add = jget_f32(v, "add") ?? 0.0f32
+    let level = jget_f32(v, "level")
+    Brush { center, radius, core, add, level }
+}
+
+@derive(Eq)
+pub struct Trail {
+    pub points: Vec<[f32; 2]>
+    pub width: f32
+}
+
+pub fn Trail.clone_trail(t: Trail) -> Trail {
+    let pts = Vec.with_capacity<[f32; 2]>(t.points.len())
+    for i in 0u64..t.points.len() { pts.push(t.points[i]) }
+    Trail { points: move pts, width: t.width }
+}
+
+pub fn Trail.to_json(t: Trail) -> std.json.Value {
+    let o = JObj.new()
+    let items = Vec.with_capacity<std.json.Value>(t.points.len())
+    for i in 0u64..t.points.len() { items.push(jvec2(t.points[i])) }
+    o.put("points", jlist(move items))
+    o.put("width", jf32(t.width))
+    o.build()
+}
+
+pub fn Trail.from_json(v: std.json.Value) -> Trail fails { PcgError } {
+    jcheck_fields(v, ["points", "width"], "Trail")?
+    let .Some(pv) = jget(v, "points") else { fail pcg_err("Trail requires points") }
+    let pts = Vec.new<[f32; 2]>()
+    match pv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(pt) = j_as_vec2_f32(items[i]) else { fail pcg_err("Invalid Trail point") }
+                pts.push(pt)
+            }
+        }
+        _ => fail pcg_err("Trail.points must be an array")
+    }
+    let .Some(width) = jget_f32(v, "width") else { fail pcg_err("Trail requires width") }
+    Trail { points: move pts, width }
+}
+
+@derive(Eq)
+pub struct HeightField {
+    pub origin: [f32; 2]
+    pub spacing: f32
+    pub columns: u64
+    pub rows: u64
+    pub cm: Vec<i16>
+}
+
+pub fn HeightField.clone_field(f: HeightField) -> HeightField {
+    let cm = Vec.with_capacity<i16>(f.cm.len())
+    for i in 0u64..f.cm.len() { cm.push(f.cm[i]) }
+    HeightField { origin: f.origin, spacing: f.spacing, columns: f.columns, rows: f.rows, cm: move cm }
+}
+
+pub fn HeightField.to_json(f: HeightField) -> std.json.Value {
+    let o = JObj.new()
+    o.put("origin", jvec2(f.origin))
+    o.put("spacing", jf32(f.spacing))
+    o.put("columns", ju64(f.columns))
+    o.put("rows", ju64(f.rows))
+    let items = Vec.with_capacity<std.json.Value>(f.cm.len())
+    for i in 0u64..f.cm.len() { items.push(ji64(f.cm[i].to_i64())) }
+    o.put("cm", jlist(move items))
+    o.build()
+}
+
+pub fn HeightField.from_json(v: std.json.Value) -> HeightField fails { PcgError } {
+    jcheck_fields(v, ["origin", "spacing", "columns", "rows", "cm"], "HeightField")?
+    let .Some(ov) = jget(v, "origin") else { fail pcg_err("HeightField requires origin") }
+    let .Some(origin) = j_as_vec2_f32(ov) else { fail pcg_err("Invalid HeightField.origin") }
+    let .Some(spacing) = jget_f32(v, "spacing") else { fail pcg_err("HeightField requires spacing") }
+    let .Some(columns) = jget_u64(v, "columns") else { fail pcg_err("HeightField requires columns") }
+    let .Some(rows) = jget_u64(v, "rows") else { fail pcg_err("HeightField requires rows") }
+    let .Some(cv) = jget(v, "cm") else { fail pcg_err("HeightField requires cm") }
+    let cm = Vec.new<i16>()
+    match cv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(x) = j_as_i64(items[i]) else { fail pcg_err("Invalid HeightField cm") }
+                if x < -32767i64 || x > 32767i64 { fail pcg_err("HeightField cm out of range") }
+                cm.push(x.to_i16())
+            }
+        }
+        _ => fail pcg_err("HeightField.cm must be an array")
+    }
+    HeightField { origin, spacing, columns, rows, cm: move cm }
+}
+
+@derive(Eq)
+pub struct Terrain {
+    pub form: Landform
+    pub water: WaterKind
+    pub seed: u32
+    pub elevation: f32
+    pub relief: f32
+    pub wavelength: f32
+    pub center: [f32; 2]
+    pub radius: [f32; 2]
+    pub shore: f32
+    pub max_grade: f32
+    pub wade_depth: f32
+    pub turf: str
+    pub beach: str
+    pub trail: str
+    pub water_color: str
+    pub paths: Vec<Trail>
+    pub brushes: Vec<Brush>
+    pub field: Option<HeightField>
+}
+
+pub fn Terrain.default() -> Terrain {
+    Terrain {
+        form: .Flat
+        water: .Dry
+        seed: 83u32
+        elevation: 0.0f32
+        relief: 1.65f32
+        wavelength: 19.0f32
+        center: [0.0f32, 0.0f32]
+        radius: [32.0f32, 32.0f32]
+        shore: 8.0f32
+        max_grade: 0.73f32
+        wade_depth: 0.12f32
+        turf: "#789741"
+        beach: "#d8be81"
+        trail: "#b68d5c"
+        water_color: "#197084"
+        paths: Vec.new<Trail>()
+        brushes: Vec.new<Brush>()
+        field: .None
+    }
+}
+
+pub fn Terrain.valley() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Valley
+    t.water = .River
+    t
+}
+
+pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
+    let paths = Vec.with_capacity<Trail>(t.paths.len())
+    for i in 0u64..t.paths.len() { paths.push(t.paths[i].clone_trail()) }
+    let brushes = Vec.with_capacity<Brush>(t.brushes.len())
+    for i in 0u64..t.brushes.len() { brushes.push(t.brushes[i]) }
+    let field: Option<HeightField> = match t.field {
+        .Some(f) => .Some(f.clone_field())
+        .None => .None
+    }
+    Terrain {
+        form: t.form
+        water: t.water
+        seed: t.seed
+        elevation: t.elevation
+        relief: t.relief
+        wavelength: t.wavelength
+        center: t.center
+        radius: t.radius
+        shore: t.shore
+        max_grade: t.max_grade
+        wade_depth: t.wade_depth
+        turf: t.turf.clone()
+        beach: t.beach.clone()
+        trail: t.trail.clone()
+        water_color: t.water_color.clone()
+        paths: move paths
+        brushes: move brushes
+        field: move field
+    }
+}
+
+@deterministic
+pub fn terrain_smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - lo) / (hi - lo), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn terrain_rand(x: i32, y: i32) -> f32 {
+    let h = pe_math.mix((x.to_u32() * 381201u32) ^ (y.to_u32() * 47993u32))
+    (h >> 8u32).to_f32() / 16777216.0f32
+}
+
+@deterministic
+pub fn terrain_noise(x: f32, z: f32) -> f32 {
+    let i = std.f32.floor(x).to_i32()
+    let j = std.f32.floor(z).to_i32()
+    let a = terrain_smooth(0.0f32, 1.0f32, x - i.to_f32())
+    let b = terrain_smooth(0.0f32, 1.0f32, z - j.to_f32())
+    let lower = terrain_rand(i, j) * (1.0f32 - a) + terrain_rand(i + 1i32, j) * a
+    let upper = terrain_rand(i, j + 1i32) * (1.0f32 - a) + terrain_rand(i + 1i32, j + 1i32) * a
+    lower * (1.0f32 - b) + upper * b
+}
+
+@deterministic
+priv fn terrain_radial(x: f32, z: f32) -> f32 {
+    let dx = x.to_f64()
+    let dz = z.to_f64()
+    std.f64.sqrt(dx * dx + dz * dz).to_f32()
+}
+
+@deterministic
+pub fn terrain_stream(z: f32) -> f32 {
+    47.7f32 + 2.71f32 * std.f32.sin(z * 0.093f32) + 1.18f32 * std.f32.cos(z * 0.15f32)
+}
+
+@deterministic
+pub fn terrain_channel(x: f32, z: f32) -> f32 {
+    let bridge = 1.0f32 - terrain_smooth(2.3f32, 6.0f32, std.f32.abs(z + 4.0f32))
+    pe_math.f32_max(std.f32.abs(x - terrain_stream(z)) - 1.75f32 - 0.8f32 * std.f32.cos(z * 0.22f32) + bridge * 0.54f32, -1.0f32)
+}
+
+@deterministic
+pub fn terrain_valley_height(x: f32, z: f32) -> f32 {
+    let radius = terrain_radial(x, z)
+    let mild = 0.22f32 * std.f32.sin(x * 0.19f32 + z * 0.075f32)
+        + 0.17f32 * std.f32.cos(z * 0.27f32 - 0.4f32)
+        + 0.31f32 * std.f32.cos(z * 0.103f32 + x * 0.06f32)
+        + 0.16f32 * std.f32.cos(x * 0.36f32 + z * 0.09f32)
+        + 0.15f32 * terrain_noise(x * 0.4f32, z * 0.4f32)
+    let ridge = if radius <= 13.0f32 {
+        0.0f32
+    } else {
+        1.17f32 * (0.5f32 + 0.5f32 * std.f32.sin(x * 0.175f32 + z * 0.03f32 + 1.0f32)) * terrain_smooth(13.0f32, 37.0f32, radius)
+    }
+    let hills = if radius <= 52.0f32 {
+        0.0f32
+    } else {
+        terrain_smooth(52.0f32, 109.0f32, radius)
+            * (1.0f32 + 13.8f32 * terrain_noise(x * 0.022f32 + 4.0f32, z * 0.024f32 + 5.0f32)
+                + 2.74f32 * terrain_noise(x * 0.058f32 - 7.0f32, z * 0.061f32)
+                + 1.31f32 * terrain_noise(x * 0.14f32, z * 0.13f32))
+    }
+    let base = pe_math.f32_max(mild + ridge, -0.278f32) + hills
+    if std.f32.abs(x - 47.7f32) >= 9.0f32 || std.f32.abs(z) >= 77.0f32 { return base }
+    let banks = 1.0f32 - terrain_smooth(-0.8f32, 2.4f32, terrain_channel(x, z))
+    base + (-1.77f32 - base) * banks * (1.0f32 - terrain_smooth(56.0f32, 77.0f32, std.f32.abs(z)))
+}
+
+@deterministic
+pub fn terrain_valley_normal(x: f32, z: f32) -> pe_math.Vec3 {
+    let h = 0.14f32
+    pe_math.Vec3.new(
+        terrain_valley_height(x - h, z) - terrain_valley_height(x + h, z),
+        h * 2.0f32,
+        terrain_valley_height(x, z - h) - terrain_valley_height(x, z + h),
+    ).normalize()
+}
+
+@deterministic
+pub fn terrain_valley_road(x: f32, z: f32) -> f32 {
+    let a = std.f32.abs(x * 0.81f32 - z * 0.69f32 + 1.65f32 * std.f32.sin(z * 0.09f32) - 1.0f32)
+    let b = std.f32.abs(x * 0.65f32 + z * 0.75f32 + 2.15f32 * std.f32.sin(x * 0.074f32) + 0.8f32)
+    let c = std.f32.abs(z + 4.0f32 + 1.6f32 * std.f32.sin(x * 0.155f32)) + pe_math.f32_max(17.0f32 - x, 0.0f32)
+    let d = std.f32.abs(terrain_radial(x, z) - 4.2f32) + 0.2f32
+    pe_math.f32_min(pe_math.f32_min(a, b), pe_math.f32_min(c, d))
+}
+
+@inline pub fn Terrain.legacy(t: Terrain) -> bool { t.form == .Valley }
+@inline pub fn Terrain.has_ground(t: Terrain) -> bool { t.form != .Void }
+@inline pub fn Terrain.hole(_t: Terrain, _x: f32, _z: f32) -> bool { false }
+
+priv fn terrain_pt_ok(p: [f32; 2]) -> bool {
+    std.f32.is_finite(p[0u64]) && std.f32.abs(p[0u64]) <= 100_000.0f32
+        && std.f32.is_finite(p[1u64]) && std.f32.abs(p[1u64]) <= 100_000.0f32
+}
+
+pub fn Terrain.validate(t: Terrain) fails { PcgError } {
+    if !std.f32.is_finite(t.elevation) || std.f32.abs(t.elevation) > 10_000.0f32
+        || !std.f32.is_finite(t.relief) || t.relief < 0.0f32 || t.relief > 10_000.0f32
+        || !std.f32.is_finite(t.wavelength) || t.wavelength < 1.0f32 || t.wavelength > 10_000.0f32
+        || !terrain_pt_ok(t.center)
+        || !std.f32.is_finite(t.radius[0u64]) || t.radius[0u64] < 1.0f32 || t.radius[0u64] > 100_000.0f32
+        || !std.f32.is_finite(t.radius[1u64]) || t.radius[1u64] < 1.0f32 || t.radius[1u64] > 100_000.0f32
+        || !std.f32.is_finite(t.shore) || t.shore < 1.0f32 || t.shore > 10_000.0f32
+        || !std.f32.is_finite(t.max_grade) || t.max_grade < 0.0f32 || t.max_grade > 5.0f32
+        || !std.f32.is_finite(t.wade_depth) || t.wade_depth < 0.0f32 || t.wade_depth > 10_000.0f32
+    {
+        fail pcg_err("Invalid terrain dimensions, grade or wading limit")
+    }
+    if !valid_color(t.turf) || !valid_color(t.beach) || !valid_color(t.trail) || !valid_color(t.water_color) {
+        fail pcg_err("Terrain colors use #RRGGBB")
+    }
+    if t.water == .River && !t.legacy() {
+        fail pcg_err("The river belongs to the valley preset. Use sea for water across a height field")
+    }
+    if t.legacy() && (!t.paths.is_empty() || !t.brushes.is_empty() || t.field is .Some(_) || t.elevation != 0.0f32 || t.water != .River) {
+        fail pcg_err("Use flat, hills or island to edit elevation, paths and water")
+    }
+    let total_path_pts: u64 = 0u64
+    for i in 0u64..t.paths.len() {
+        let p = t.paths[i]
+        total_path_pts += p.points.len()
+        if p.points.len() < 2u64 || !std.f32.is_finite(p.width) || p.width < 0.48f32 || p.width > 64.0f32 {
+            fail pcg_err("Paths require at least two points, width 0.48–64 m and at most 65536 total points")
+        }
+        for j in 0u64..p.points.len() {
+            if !terrain_pt_ok(p.points[j]) {
+                fail pcg_err("Paths require at least two points, width 0.48–64 m and at most 65536 total points")
+            }
+        }
+    }
+    if total_path_pts > 65_536u64 {
+        fail pcg_err("Paths require at least two points, width 0.48–64 m and at most 65536 total points")
+    }
+    if t.brushes.len() > 4096u64 {
+        fail pcg_err("At most 4096 terrain brushes, radius 0.5–100000 m, core fraction 0–0.99 and height ±10000 m")
+    }
+    for i in 0u64..t.brushes.len() {
+        let b = t.brushes[i]
+        let lvl_ok = match b.level {
+            .Some(y) => std.f32.is_finite(y) && std.f32.abs(y) <= 10_000.0f32
+            .None => true
+        }
+        if !terrain_pt_ok(b.center)
+            || !std.f32.is_finite(b.radius) || b.radius < 0.5f32 || b.radius > 100_000.0f32
+            || !std.f32.is_finite(b.core) || b.core < 0.0f32 || b.core > 0.99f32
+            || !std.f32.is_finite(b.add) || std.f32.abs(b.add) > 10_000.0f32
+            || !lvl_ok
+        {
+            fail pcg_err("At most 4096 terrain brushes, radius 0.5–100000 m, core fraction 0–0.99 and height ±10000 m")
+        }
+    }
+    if t.field is .Some(f) {
+        if !terrain_pt_ok(f.origin)
+            || !std.f32.is_finite(f.spacing) || f.spacing < 0.25f32 || f.spacing > 128.0f32
+            || f.rows < 2u64 || f.rows > 4097u64
+            || f.columns < 2u64 || f.columns > 4097u64
+            || f.rows * f.columns != f.cm.len()
+        {
+            fail pcg_err("Expected 2–4097 rows and columns of signed centimetres (±32767), spacing 0.25–128 m")
+        }
+        for i in 0u64..f.cm.len() {
+            if f.cm[i] < -32767i16 || f.cm[i] > 32767i16 {
+                fail pcg_err("Expected 2–4097 rows and columns of signed centimetres (±32767), spacing 0.25–128 m")
+            }
+        }
+    }
+}
+
+@deterministic
+pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
+    if t.legacy() { return terrain_valley_height(x, z) }
+    let y = t.elevation
+    if t.form == .Hills || t.form == .Island {
+        let u = x / t.wavelength + (pe_math.mix(t.seed) & 4095u32).to_f32() / 16.0f32
+        let v = z / t.wavelength + (pe_math.mix(t.seed ^ 997u32) & 4095u32).to_f32() / 16.0f32
+        let hills = (terrain_noise(u, v) - 0.5f32) * 1.22f32
+            + (terrain_noise(u * 2.22f32, v * 2.22f32) - 0.5f32) * 0.58f32
+            + (terrain_noise(u * 4.171f32, v * 4.171f32) - 0.5f32) * 0.2f32
+        y += hills * t.relief
+        if t.form == .Island {
+            let a = (x - t.center[0u64]) / t.radius[0u64]
+            let b = (z - t.center[1u64]) / t.radius[1u64]
+            let edge = (std.f32.sqrt(a * a + b * b) - 1.0f32) * pe_math.f32_min(t.radius[0u64], t.radius[1u64])
+            let sea = terrain_smooth(-t.shore * 0.52f32, t.shore * 0.48f32, edge + hills * t.shore * 0.31f32)
+            y += sea * (t.elevation - 4.0f32 - y)
+        }
+    }
+    if t.field is .Some(field) {
+        let u = pe_math.f32_clamp((x - field.origin[0u64]) / field.spacing, 0.0f32, (field.columns - 1u64).to_f32())
+        let v = pe_math.f32_clamp((z - field.origin[1u64]) / field.spacing, 0.0f32, (field.rows - 1u64).to_f32())
+        let i = min_u64(u.to_u64(), field.columns - 2u64)
+        let j = min_u64(v.to_u64(), field.rows - 2u64)
+        let a = u - i.to_f32()
+        let b = v - j.to_f32()
+        let f0 = field.columns * j + i
+        let f1 = field.columns * (j + 1u64) + i
+        let r0 = field.cm[f0].to_f32() * (1.0f32 - a) + field.cm[f0 + 1u64].to_f32() * a
+        let r1 = field.cm[f1].to_f32() * (1.0f32 - a) + field.cm[f1 + 1u64].to_f32() * a
+        y += (r0 * (1.0f32 - b) + r1 * b) * 0.01f32
+    }
+    for i in 0u64..t.brushes.len() {
+        let b = t.brushes[i]
+        let dx = x - b.center[0u64]
+        let dz = z - b.center[1u64]
+        let d2 = dx * dx + dz * dz
+        if d2 >= b.radius * b.radius { continue }
+        let k = 1.0f32 - terrain_smooth(b.core * b.radius, b.radius, std.f32.sqrt(d2))
+        let base_lvl = match b.level { .Some(lv) => lv, .None => y }
+        y += (base_lvl + b.add - y) * k
+    }
+    pe_math.f32_clamp(y, -10_000.0f32, 10_000.0f32)
+}
+
+@deterministic
+pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> pe_math.Vec3 {
+    if t.legacy() { return terrain_valley_normal(x, z) }
+    let h = 0.25f32
+    pe_math.Vec3.new(
+        t.height(x - h, z) - t.height(x + h, z),
+        h * 2.0f32,
+        t.height(x, z - h) - t.height(x, z + h),
+    ).normalize()
+}
+
+@deterministic
+pub fn Terrain.road(t: Terrain, x: f32, z: f32) -> f32 {
+    if t.legacy() { return terrain_valley_road(x, z) }
+    let q = pe_math.Vec2.new(x, z)
+    let d2 = 1.0e6f32
+    for pi in 0u64..t.paths.len() {
+        let path = t.paths[pi]
+        let n = path.points.len()
+        if n < 2u64 { continue }
+        for k in 0u64..(n - 1u64) {
+            let a = pe_math.Vec2.from_array(path.points[k])
+            let b = pe_math.Vec2.from_array(path.points[k + 1u64])
+            let d = b.sub(a)
+            let denom = pe_math.f32_max(d.length_squared(), 0.0001f32)
+            let s = pe_math.f32_clamp(q.sub(a).dot(d) / denom, 0.0f32, 1.0f32)
+            let proj = a.add(d.scale(s))
+            let dist2 = q.sub(proj).length_squared() * 4.0f32 / (path.width * path.width)
+            if dist2 < d2 { d2 = dist2 }
+        }
+    }
+    std.f32.sqrt(d2)
+}
+
+@deterministic
+pub fn Terrain.water_at(t: Terrain, x: f32, z: f32) -> bool {
+    match t.water {
+        .Dry => false
+        .Sea => true
+        .River => std.f32.abs(x - terrain_stream(z)) < 4.67f32 && std.f32.abs(z) < 68.0f32
+    }
+}
+
+@deterministic
+pub fn Terrain.rest_water_height(t: Terrain, water_y: f32, x: f32, z: f32) -> Option<f32> {
+    if t.water_at(x, z) { .Some(water_y) } else { .None }
+}
+
+pub fn Terrain.to_json(t: Terrain) -> std.json.Value {
+    let o = JObj.new()
+    o.put("form", jstr(t.form.name()))
+    o.put("water", jstr(t.water.name()))
+    o.put("seed", ju32(t.seed))
+    o.put("elevation", jf32(t.elevation))
+    o.put("relief", jf32(t.relief))
+    o.put("wavelength", jf32(t.wavelength))
+    o.put("center", jvec2(t.center))
+    o.put("radius", jvec2(t.radius))
+    o.put("shore", jf32(t.shore))
+    o.put("maxGrade", jf32(t.max_grade))
+    o.put("wadeDepth", jf32(t.wade_depth))
+    o.put("turf", jstr(t.turf))
+    o.put("beach", jstr(t.beach))
+    o.put("trail", jstr(t.trail))
+    o.put("waterColor", jstr(t.water_color))
+    let ps = Vec.with_capacity<std.json.Value>(t.paths.len())
+    for i in 0u64..t.paths.len() { ps.push(t.paths[i].to_json()) }
+    o.put("paths", jlist(move ps))
+    let bs = Vec.with_capacity<std.json.Value>(t.brushes.len())
+    for i in 0u64..t.brushes.len() { bs.push(t.brushes[i].to_json()) }
+    o.put("brushes", jlist(move bs))
+    if t.field is .Some(f) { o.put("field", f.to_json()) } else { o.put("field", jnull()) }
+    o.build()
+}
+
+pub fn Terrain.from_json(v: std.json.Value) -> Terrain fails { PcgError } {
+    let t = Terrain.default()
+    if jget_str(v, "form") is .Some(s) { t.form = Landform.from_name(s)? }
+    if jget_str(v, "water") is .Some(s) { t.water = WaterKind.from_name(s)? }
+    if jget_u64(v, "seed") is .Some(x) { t.seed = x.to_u32() }
+    if jget_f32(v, "elevation") is .Some(x) { t.elevation = x }
+    if jget_f32(v, "relief") is .Some(x) { t.relief = x }
+    if jget_f32(v, "wavelength") is .Some(x) { t.wavelength = x }
+    if jget(v, "center") is .Some(cv) {
+        if j_as_vec2_f32(cv) is .Some(a) { t.center = a }
+    }
+    if jget(v, "radius") is .Some(rv) {
+        if j_as_vec2_f32(rv) is .Some(a) { t.radius = a }
+    }
+    if jget_f32(v, "shore") is .Some(x) { t.shore = x }
+    if jget_f32(v, "maxGrade") is .Some(x) { t.max_grade = x }
+    if jget_f32(v, "wadeDepth") is .Some(x) { t.wade_depth = x }
+    if jget_str(v, "turf") is .Some(s) { t.turf = s }
+    if jget_str(v, "beach") is .Some(s) { t.beach = s }
+    if jget_str(v, "trail") is .Some(s) { t.trail = s }
+    if jget_str(v, "waterColor") is .Some(s) { t.water_color = s }
+    if jget(v, "paths") is .Some(pv) {
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() { t.paths.push(Trail.from_json(items[i])?) }
+            }
+            _ => {}
+        }
+    }
+    if jget(v, "brushes") is .Some(bv) {
+        match bv {
+            .List { items } => {
+                for i in 0u64..items.len() { t.brushes.push(Brush.from_json(items[i])?) }
+            }
+            _ => {}
+        }
+    }
+    if jget(v, "field") is .Some(fv) {
+        if !(fv is .Null) { t.field = .Some(HeightField.from_json(fv)?) }
+    }
+    t
+}
+
+/// 3D mesh terrain vertical surface hit (1:1 `world::terrain_surface::TerrainSurfaceSample`).
+@derive(Eq)
+pub struct TerrainSurfaceSample {
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub slope_deg: f32
+    pub curvature: f32
+    pub dominant_material: str
+    pub walkable: bool
+    pub flow: f32
+    pub wear: f32
+    pub sediment: f32
+    pub talus: f32
+    pub wetness: f32
+    pub sky_occlusion: f32
+    pub cave_interior: f32
+    pub overhang: f32
+    pub road_mask: f32
+    pub regions: Vec<str>
+}
+
+pub fn TerrainSurfaceSample.clone_sample(s: TerrainSurfaceSample) -> TerrainSurfaceSample {
+    let regs = Vec.with_capacity<str>(s.regions.len())
+    for i in 0u64..s.regions.len() { regs.push(s.regions[i].clone()) }
+    TerrainSurfaceSample {
+        point: s.point
+        normal: s.normal
+        slope_deg: s.slope_deg
+        curvature: s.curvature
+        dominant_material: s.dominant_material.clone()
+        walkable: s.walkable
+        flow: s.flow
+        wear: s.wear
+        sediment: s.sediment
+        talus: s.talus
+        wetness: s.wetness
+        sky_occlusion: s.sky_occlusion
+        cave_interior: s.cave_interior
+        overhang: s.overhang
+        road_mask: s.road_mask
+        regions: move regs
+    }
+}
+
+/// Pure-Blood pluggable 3D mesh terrain surface provider (for caves, ceilings, arches, masks).
+@derive(Copy, Eq, Show)
+pub enum MeshTerrainMode {
+    None
+    /// Built-in synthetic 3-layer cave + tilted ceiling + meadow/ridge/road fixture matching `scatter::mesh_terrain_tests`.
+    SyntheticCave
+}
+
+@deterministic
+pub fn sample_mesh_terrain_column(mode: MeshTerrainMode, x: f32, z: f32) -> Vec<TerrainSurfaceSample> {
+    match mode {
+        .None => Vec.new<TerrainSurfaceSample>()
+        .SyntheticCave => {
+            if x > 16.0f32 || x < -20.0f32 || std.f32.abs(z) > 20.0f32 {
+                return Vec.new<TerrainSurfaceSample>()
+            }
+            if x < -12.0f32 {
+                let regs = Vec.new<str>(); regs.push("outer_plain")
+                let col = Vec.with_capacity<TerrainSurfaceSample>(1u64)
+                col.push(TerrainSurfaceSample {
+                    point: [x, 10.0f32, z], normal: [0.0f32, 1.0f32, 0.0f32],
+                    slope_deg: 0.0f32, curvature: 0.0f32, dominant_material: "grass",
+                    walkable: true, flow: 0.2f32, wear: 0.1f32, sediment: 0.2f32,
+                    talus: 0.0f32, wetness: 0.3f32, sky_occlusion: 0.0f32,
+                    cave_interior: 0.0f32, overhang: 0.0f32, road_mask: 0.0f32,
+                    regions: move regs,
+                })
+                return col
+            }
+            let on_road = std.f32.abs(z) <= 2.0f32
+            let col = Vec.with_capacity<TerrainSurfaceSample>(3u64)
+            let cr1 = Vec.new<str>(); cr1.push("smuggler_cave")
+            col.push(TerrainSurfaceSample {
+                point: [x, 2.0f32, z], normal: [0.0f32, 1.0f32, 0.0f32],
+                slope_deg: 0.0f32, curvature: -0.25f32, dominant_material: "moss",
+                walkable: true, flow: 0.7f32, wear: 0.2f32, sediment: 0.8f32,
+                talus: 0.1f32, wetness: 0.85f32, sky_occlusion: 0.95f32,
+                cave_interior: 0.95f32, overhang: 0.0f32, road_mask: 0.0f32,
+                regions: move cr1,
+            })
+            let cnorm = if x > 6.0f32 { [0.6f32, -0.8f32, 0.0f32] } else { [0.0f32, -1.0f32, 0.0f32] }
+            let cr2 = Vec.new<str>(); cr2.push("smuggler_cave")
+            col.push(TerrainSurfaceSample {
+                point: [x, 8.0f32, z], normal: cnorm,
+                slope_deg: 180.0f32, curvature: 0.3f32, dominant_material: "rock",
+                walkable: false, flow: 0.0f32, wear: 0.6f32, sediment: 0.0f32,
+                talus: 0.0f32, wetness: 0.5f32, sky_occlusion: 1.0f32,
+                cave_interior: 0.95f32, overhang: 1.0f32, road_mask: 0.0f32,
+                regions: move cr2,
+            })
+            if x < 0.0f32 {
+                let mr = Vec.new<str>(); mr.push("meadow")
+                col.push(TerrainSurfaceSample {
+                    point: [x, 18.0f32, z], normal: [0.0f32, 1.0f32, 0.0f32],
+                    slope_deg: 5.0f32, curvature: 0.05f32,
+                    dominant_material: if on_road { "gravel" } else { "grass" },
+                    walkable: true, flow: 0.75f32, wear: 0.15f32, sediment: 0.65f32,
+                    talus: 0.1f32, wetness: 0.7f32, sky_occlusion: 0.0f32,
+                    cave_interior: 0.0f32, overhang: 0.0f32,
+                    road_mask: if on_road { 0.9f32 } else { 0.0f32 },
+                    regions: move mr,
+                })
+            } else {
+                let s = FRAC_1_SQRT_2_F32
+                let rr = Vec.new<str>(); rr.push("high_ridge")
+                col.push(TerrainSurfaceSample {
+                    point: [x, 18.0f32, z], normal: [s, s, 0.0f32],
+                    slope_deg: 45.0f32, curvature: 0.4f32,
+                    dominant_material: if on_road { "gravel" } else { "scree" },
+                    walkable: false, flow: 0.1f32, wear: 0.85f32, sediment: 0.1f32,
+                    talus: 0.8f32, wetness: 0.1f32, sky_occlusion: 0.1f32,
+                    cave_interior: 0.0f32, overhang: 0.0f32,
+                    road_mask: if on_road { 0.9f32 } else { 0.0f32 },
+                    regions: move rr,
+                })
+            }
+            col
+        }
+    }
+}
+
+// ============================================================================
+// Physics Shapes, Convex & Compound Solid Properties
+// ============================================================================
+
+@derive(Eq)
+pub enum Shape {
+    Box { half_extents: [f32; 3] }
+    Sphere { radius: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    Cylinder { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Cone { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    Convex { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+    Compound { parts: Vec<Shape> }
+    Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
+}
+
+pub fn clone_vec3_list(xs: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+pub fn clone_tri16_list(xs: [[u16; 3]]) -> Vec<[u16; 3]> {
+    let out = Vec.with_capacity<[u16; 3]>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+pub fn Shape.clone_shape(s: Shape) -> Shape {
+    match s {
+        .Box { half_extents } => .Box { half_extents }
+        .Sphere { radius } => .Sphere { radius }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center, axis }
+        .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center, axis }
+        .Convex { vertices, triangles } => .Convex {
+            vertices: clone_vec3_list(vertices.view_of())
+            triangles: clone_tri16_list(triangles.view_of())
+        }
+        .Compound { parts } => {
+            let out = Vec.with_capacity<Shape>(parts.len())
+            for i in 0u64..parts.len() { out.push(parts[i].clone_shape()) }
+            .Compound { parts: move out }
+        }
+        .Mesh { vertices, triangles } => .Mesh {
+            vertices: clone_vec3_list(vertices.view_of())
+            triangles: clone_tri16_list(triangles.view_of())
+        }
+    }
+}
+
+pub struct IndexedPart {
+    pub vertices: Vec<[f32; 3]>
+    pub triangles: Vec<[u16; 3]>
+}
+
+pub fn Shape.indexed_parts(s: Shape) -> Vec<IndexedPart> {
+    let out = Vec.new<IndexedPart>()
+    match s {
+        .Convex { vertices, triangles } | .Mesh { vertices, triangles } => {
+            out.push(IndexedPart {
+                vertices: clone_vec3_list(vertices.view_of())
+                triangles: clone_tri16_list(triangles.view_of())
+            })
+        }
+        .Compound { parts } => {
+            for i in 0u64..parts.len() {
+                let sub = parts[i].indexed_parts()
+                for j in 0u64..sub.len() {
+                    out.push(IndexedPart {
+                        vertices: clone_vec3_list(sub[j].vertices.view_of())
+                        triangles: clone_tri16_list(sub[j].triangles.view_of())
+                    })
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn Shape.indexed_counts(s: Shape) -> (u64, u64) {
+    let parts = s.indexed_parts()
+    let nv: u64 = 0u64
+    let nt: u64 = 0u64
+    for i in 0u64..parts.len() {
+        nv += parts[i].vertices.len()
+        nt += parts[i].triangles.len()
+    }
+    (nv, nt)
+}
+
+@deterministic
+pub fn Shape.revolved_distance(s: Shape, p: [f64; 3]) -> Option<f64> {
+    match s {
+        .Cylinder { radius, half_height, center, axis } => {
+            let ax = dvec3_try_normalize(vector(axis)) ?? pe_math.DVec3.unit_y()
+            let rel = pe_math.DVec3.from_array(p).sub(vector(center))
+            let h = rel.dot(ax)
+            let rho = rel.sub(ax.scale(h)).length()
+            let dx = rho - radius.to_f64()
+            let dy = std.f64.abs(h) - half_height.to_f64()
+            let out_d = f64_hypot(pe_math.f64_max(dx, 0.0), pe_math.f64_max(dy, 0.0))
+            let in_d = pe_math.f64_min(pe_math.f64_max(dx, dy), 0.0)
+            .Some(out_d + in_d)
+        }
+        .Cone { radius, half_height, center, axis } => {
+            let ax = dvec3_try_normalize(vector(axis)) ?? pe_math.DVec3.unit_y()
+            let rel = pe_math.DVec3.from_array(p).sub(vector(center))
+            let h = rel.dot(ax)
+            let rho = rel.sub(ax.scale(h)).length()
+            let hh = half_height.to_f64()
+            let r = radius.to_f64()
+            let frac = (hh - h) / (2.0 * hh)
+            let slant_r = r * pe_math.f64_clamp(frac, 0.0, 1.0)
+            let dy = std.f64.abs(h) - hh
+            let dx = rho - slant_r
+            if dy <= 0.0 && dx <= 0.0 {
+                .Some(pe_math.f64_max(dy, dx * (2.0 * hh / f64_hypot(2.0 * hh, r))))
+            } else {
+                .Some(f64_hypot(pe_math.f64_max(dx, 0.0), pe_math.f64_max(dy, 0.0)))
+            }
+        }
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MassFrame {
+    pub pivot: [f64; 3]
+    pub inertia_diag: [f64; 3]
+    pub inertia_off: [f64; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConvexProperties {
+    pub volume: f64
+    pub mass: f64
+    pub centroid: [f64; 3]
+    pub at_pivot: MassFrame
+    pub at_centroid: MassFrame
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartProperties {
+    pub index: u64
+    pub volume: f64
+    pub mass_share: f64
+    pub centroid: [f64; 3]
+}
+
+@derive(Eq)
+pub struct CompoundProperties {
+    pub aggregate: ConvexProperties
+    pub parts: Vec<PartProperties>
+    pub vertices: u64
+    pub triangles: u64
+}
+
+/// Computes exact closed polyhedral volume, centroid, and inertia tensor via exact
+/// tetrahedral canonical integrals (matching `crates/world/src/physics/convex/inertia.rs`).
+@deterministic
+priv fn convex_tet_integrals(
+    vertices: [[f32; 3]],
+    triangles: [[u16; 3]],
+    mass: f64,
+    pivot: [f64; 3],
+) -> ConvexProperties fails { PcgError } {
+    let nv = vertices.len()
+    if nv < 4u64 || nv > 256u64 || triangles.len() < 4u64 || triangles.len() > 508u64 {
+        fail pcg_err("Convex requires 4–256 finite local vertices (±10000 m) and 4–508 triangles")
+    }
+    let pts = Vec.with_capacity<pe_math.DVec3>(nv)
+    let mean = pe_math.DVec3.zero()
+    for i in 0u64..nv {
+        let p = vertices[i]
+        if !std.f32.is_finite(p[0u64]) || std.f32.abs(p[0u64]) > 10_000.0f32
+            || !std.f32.is_finite(p[1u64]) || std.f32.abs(p[1u64]) > 10_000.0f32
+            || !std.f32.is_finite(p[2u64]) || std.f32.abs(p[2u64]) > 10_000.0f32
+        {
+            fail pcg_err("Convex vertex out of bounds")
+        }
+        let v = vector([canonical_f32(p[0u64]), canonical_f32(p[1u64]), canonical_f32(p[2u64])])
+        for j in 0u64..pts.len() {
+            if dvec3_dist_sq(pts[j], v) <= 1.0e-18 {
+                fail pcg_err("Convex vertex $i is duplicated")
+            }
+        }
+        mean = mean.add(v)
+        pts.push(v)
+    }
+    mean = mean.scale(1.0 / nv.to_f64())
+    let radius = 0.0
+    for i in 0u64..nv {
+        let d = dvec3_dist(pts[i], mean)
+        if d > radius { radius = d }
+    }
+    let tol = pe_math.f64_max(radius * 7.0e-7, 1.0e-10)
+    if triangles.len() != 2u64 * nv - 4u64 {
+        fail pcg_err("Convex must be a closed triangulated surface with two faces per edge")
+    }
+
+    // Verify outward winding, convexity, and accumulate exact volume / first / second moments
+    let vol6 = 0.0
+    let c_sum = pe_math.DVec3.zero()
+    let xx = 0.0; let yy = 0.0; let zz = 0.0
+    let xy = 0.0; let xz = 0.0; let yz = 0.0
+
+    for fi in 0u64..triangles.len() {
+        let tri = triangles[fi]
+        let i0 = tri[0u64].to_u64()
+        let i1 = tri[1u64].to_u64()
+        let i2 = tri[2u64].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { fail pcg_err("Convex triangle index outside vertices") }
+        let a = pts[i0]; let b = pts[i1]; let c = pts[i2]
+        let area = b.sub(a).cross(c.sub(a))
+        if area.length_squared() < 1.0e-24 { fail pcg_err("Convex triangle $fi is degenerate") }
+        let n = area.normalize()
+        if a.sub(mean).dot(n) <= tol * 0.05 {
+            fail pcg_err("Convex triangle $fi must wind outward around a solid interior")
+        }
+        for vi in 0u64..nv {
+            if pts[vi].sub(a).dot(n) > tol {
+                fail pcg_err("Convex triangle $fi has vertices outside its supporting plane")
+            }
+        }
+        let ra = a.sub(mean); let rb = b.sub(mean); let rc = c.sub(mean)
+        let det = ra.dot(rb.cross(rc))
+        vol6 += det
+        c_sum = c_sum.add(ra.add(rb).add(rc).scale(det * 0.25))
+        xx += det * (ra.x * ra.x + rb.x * rb.x + rc.x * rc.x + ra.x * rb.x + ra.x * rc.x + rb.x * rc.x) / 60.0
+        yy += det * (ra.y * ra.y + rb.y * rb.y + rc.y * rc.y + ra.y * rb.y + ra.y * rc.y + rb.y * rc.y) / 60.0
+        zz += det * (ra.z * ra.z + rb.z * rb.z + rc.z * rc.z + ra.z * rb.z + ra.z * rc.z + rb.z * rc.z) / 60.0
+        xy += det * (2.0 * (ra.x * ra.y + rb.x * rb.y + rc.x * rc.y) + ra.x * rb.y + rb.x * ra.y + ra.x * rc.y + rc.x * ra.y + rb.x * rc.y + rc.x * rb.y) / 120.0
+        xz += det * (2.0 * (ra.x * ra.z + rb.x * rb.z + rc.x * rc.z) + ra.x * rb.z + rb.x * ra.z + ra.x * rc.z + rc.x * ra.z + rb.x * rc.z + rc.x * rb.z) / 120.0
+        yz += det * (2.0 * (ra.y * ra.z + rb.y * rb.z + rc.y * rc.z) + ra.y * rb.z + rb.y * ra.z + ra.y * rc.z + rc.y * ra.z + rb.y * rc.z + rc.y * rb.z) / 120.0
+    }
+    let volume = vol6 / 6.0
+    if volume <= 0.0 || !std.f64.is_finite(volume) {
+        fail pcg_err("Convex volume must be strictly positive")
+    }
+    let rel_c = c_sum.scale(1.0 / vol6)
+    let centroid = mean.add(rel_c)
+    let rho = mass / volume
+    // Second moments around centroid via parallel axis shift from `mean`
+    let cxx = rho * (xx - volume * rel_c.x * rel_c.x)
+    let cyy = rho * (yy - volume * rel_c.y * rel_c.y)
+    let czz = rho * (zz - volume * rel_c.z * rel_c.z)
+    let cxy = rho * (xy - volume * rel_c.x * rel_c.y)
+    let cxz = rho * (xz - volume * rel_c.x * rel_c.z)
+    let cyz = rho * (yz - volume * rel_c.y * rel_c.z)
+    let ic = MassFrame {
+        pivot: centroid.to_array()
+        inertia_diag: [cyy + czz, cxx + czz, cxx + cyy]
+        inertia_off: [-cxy, -cxz, -cyz]
+    }
+    let dp = centroid.sub(pe_math.DVec3.from_array(pivot))
+    let dp2 = dp.dot(dp)
+    let ip = MassFrame {
+        pivot
+        inertia_diag: [
+            ic.inertia_diag[0u64] + mass * (dp2 - dp.x * dp.x),
+            ic.inertia_diag[1u64] + mass * (dp2 - dp.y * dp.y),
+            ic.inertia_diag[2u64] + mass * (dp2 - dp.z * dp.z),
+        ]
+        inertia_off: [
+            ic.inertia_off[0u64] - mass * dp.x * dp.y,
+            ic.inertia_off[1u64] - mass * dp.x * dp.z,
+            ic.inertia_off[2u64] - mass * dp.y * dp.z,
+        ]
+    }
+    ConvexProperties { volume, mass, centroid: centroid.to_array(), at_pivot: ip, at_centroid: ic }
+}
+
+@deterministic
+pub fn Shape.convex_properties(s: Shape, mass: f32, pivot: [f32; 3]) -> ConvexProperties fails { PcgError } {
+    let m = mass.to_f64()
+    if !std.f64.is_finite(m) || m <= 0.0 || m > 1.0e9 { fail pcg_err("Expected finite positive mass") }
+    let piv = [pivot[0u64].to_f64(), pivot[1u64].to_f64(), pivot[2u64].to_f64()]
+    match s {
+        .Convex { vertices, triangles } => convex_tet_integrals(vertices.view_of(), triangles.view_of(), m, piv)?
+        .Cylinder { radius, half_height, center, .. } => {
+            let r = radius.to_f64(); let h = 2.0 * half_height.to_f64()
+            if r <= 0.0 || h <= 0.0 { fail pcg_err("Invalid cylinder dimensions") }
+            let volume = pe_math.PI_F64 * r * r * h
+            let i_ax = 0.5 * m * r * r
+            let i_tr = m * (3.0 * r * r + h * h) / 12.0
+            let c = vector(center)
+            let ic = MassFrame { pivot: c.to_array(), inertia_diag: [i_tr, i_ax, i_tr], inertia_off: [0.0, 0.0, 0.0] }
+            let dp = c.sub(pe_math.DVec3.from_array(piv))
+            let dp2 = dp.dot(dp)
+            let ip = MassFrame {
+                pivot: piv
+                inertia_diag: [i_tr + m * (dp2 - dp.x * dp.x), i_ax + m * (dp2 - dp.y * dp.y), i_tr + m * (dp2 - dp.z * dp.z)]
+                inertia_off: [-m * dp.x * dp.y, -m * dp.x * dp.z, -m * dp.y * dp.z]
+            }
+            ConvexProperties { volume, mass: m, centroid: c.to_array(), at_pivot: ip, at_centroid: ic }
+        }
+        .Cone { radius, half_height, center, .. } => {
+            let r = radius.to_f64(); let h = 2.0 * half_height.to_f64()
+            if r <= 0.0 || h <= 0.0 { fail pcg_err("Invalid cone dimensions") }
+            let volume = pe_math.PI_F64 * r * r * h / 3.0
+            let i_ax = 0.3 * m * r * r
+            let i_tr = m * (0.15 * r * r + 0.0375 * h * h)
+            let c = vector(center)
+            let ic = MassFrame { pivot: c.to_array(), inertia_diag: [i_tr, i_ax, i_tr], inertia_off: [0.0, 0.0, 0.0] }
+            let dp = c.sub(pe_math.DVec3.from_array(piv))
+            let dp2 = dp.dot(dp)
+            let ip = MassFrame {
+                pivot: piv
+                inertia_diag: [i_tr + m * (dp2 - dp.x * dp.x), i_ax + m * (dp2 - dp.y * dp.y), i_tr + m * (dp2 - dp.z * dp.z)]
+                inertia_off: [-m * dp.x * dp.y, -m * dp.x * dp.z, -m * dp.y * dp.z]
+            }
+            ConvexProperties { volume, mass: m, centroid: c.to_array(), at_pivot: ip, at_centroid: ic }
+        }
+        _ => fail pcg_err("Expected convex, cylinder, or cone shape")
+    }
+}
+
+@deterministic
+pub fn Shape.compound_properties(s: Shape, mass: f32, pivot: [f32; 3]) -> CompoundProperties fails { PcgError } {
+    let m = mass.to_f64()
+    if !std.f64.is_finite(m) || m <= 0.0 || m > 1.0e9 { fail pcg_err("Expected finite positive mass") }
+    let piv = [pivot[0u64].to_f64(), pivot[1u64].to_f64(), pivot[2u64].to_f64()]
+    match s {
+        .Compound { parts } => {
+            if parts.is_empty() || parts.len() > 256u64 {
+                fail pcg_err("Compound requires 1–256 convex, cylinder or cone parts")
+            }
+            let props = Vec.with_capacity<ConvexProperties>(parts.len())
+            let total_vol = 0.0
+            let nv: u64 = 0u64
+            let nt: u64 = 0u64
+            for i in 0u64..parts.len() {
+                let p = parts[i].convex_properties(1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+                total_vol += p.volume
+                let (cv, ct) = parts[i].indexed_counts()
+                nv += cv
+                nt += ct
+                props.push(p)
+            }
+            let agg_c = pe_math.DVec3.zero()
+            let part_rows = Vec.with_capacity<PartProperties>(parts.len())
+            for i in 0u64..parts.len() {
+                let share = props[i].volume / total_vol
+                let c = pe_math.DVec3.from_array(props[i].centroid)
+                agg_c = agg_c.add(c.scale(share))
+                part_rows.push(PartProperties { index: i, volume: props[i].volume, mass_share: share, centroid: props[i].centroid })
+            }
+            // Combine inertia tensors via parallel-axis theorem at `agg_c` and `pivot`
+            let id_c: [f64; 3] = [0.0; 3]
+            let io_c: [f64; 3] = [0.0; 3]
+            for i in 0u64..parts.len() {
+                let pm = m * (props[i].volume / total_vol)
+                let pp = parts[i].convex_properties(pm.to_f32(), xyz(agg_c))?
+                for k in 0u64..3u64 {
+                    id_c[k] += pp.at_pivot.inertia_diag[k]
+                    io_c[k] += pp.at_pivot.inertia_off[k]
+                }
+            }
+            let dp = agg_c.sub(pe_math.DVec3.from_array(piv))
+            let dp2 = dp.dot(dp)
+            let ic = MassFrame { pivot: agg_c.to_array(), inertia_diag: id_c, inertia_off: io_c }
+            let ip = MassFrame {
+                pivot: piv
+                inertia_diag: [
+                    id_c[0u64] + m * (dp2 - dp.x * dp.x),
+                    id_c[1u64] + m * (dp2 - dp.y * dp.y),
+                    id_c[2u64] + m * (dp2 - dp.z * dp.z),
+                ]
+                inertia_off: [
+                    io_c[0u64] - m * dp.x * dp.y,
+                    io_c[1u64] - m * dp.x * dp.z,
+                    io_c[2u64] - m * dp.y * dp.z,
+                ]
+            }
+            CompoundProperties {
+                aggregate: ConvexProperties { volume: total_vol, mass: m, centroid: agg_c.to_array(), at_pivot: ip, at_centroid: ic }
+                parts: move part_rows
+                vertices: nv
+                triangles: nt
+            }
+        }
+        _ => fail pcg_err("Expected compound shape")
+    }
+}
+
+pub fn Shape.validate(s: Shape) fails { PcgError } {
+    match s {
+        .Box { half_extents } => {
+            for k in 0u64..3u64 {
+                if !std.f32.is_finite(half_extents[k]) || half_extents[k] < 0.001f32 || half_extents[k] > 10_000.0f32 {
+                    fail pcg_err("Box halfExtents must be in [0.001, 10000] m")
+                }
+            }
+        }
+        .Sphere { radius } => {
+            if !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 10_000.0f32 {
+                fail pcg_err("Sphere radius must be in [0.001, 10000] m")
+            }
+        }
+        .Capsule { radius, half_height } => {
+            if !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 10_000.0f32
+                || !std.f32.is_finite(half_height) || half_height < 0.0f32 || half_height > 10_000.0f32
+            {
+                fail pcg_err("Invalid capsule dimensions")
+            }
+        }
+        .Cylinder { radius, half_height, .. } | .Cone { radius, half_height, .. } => {
+            if !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 10_000.0f32
+                || !std.f32.is_finite(half_height) || half_height < 0.001f32 || half_height > 10_000.0f32
+            {
+                fail pcg_err("Invalid cylinder/cone dimensions")
+            }
+        }
+        .Convex { .. } => {
+            let _ = s.convex_properties(1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+        }
+        .Compound { .. } => {
+            let _ = s.compound_properties(1.0f32, [0.0f32, 0.0f32, 0.0f32])?
+        }
+        .Mesh { vertices, triangles } => {
+            if vertices.len() < 3u64 || vertices.len() > MAX_MESH_VERTICES
+                || triangles.is_empty() || triangles.len() > MAX_MESH_TRIANGLES
+            {
+                fail pcg_err("Mesh collider exceeds vertex/triangle limits")
+            }
+            for i in 0u64..triangles.len() {
+                let tri = triangles[i]
+                if tri[0u64].to_u64() >= vertices.len()
+                    || tri[1u64].to_u64() >= vertices.len()
+                    || tri[2u64].to_u64() >= vertices.len()
+                {
+                    fail pcg_err("Mesh collider triangle index out of bounds")
+                }
+            }
+        }
+    }
+}
+
+pub fn Shape.to_json(s: Shape) -> std.json.Value {
+    let o = JObj.new()
+    match s {
+        .Box { half_extents } => {
+            o.put("type", jstr("box"))
+            o.put("halfExtents", jvec3(half_extents))
+        }
+        .Sphere { radius } => {
+            o.put("type", jstr("sphere"))
+            o.put("radius", jf32(radius))
+        }
+        .Capsule { radius, half_height } => {
+            o.put("type", jstr("capsule"))
+            o.put("radius", jf32(radius))
+            o.put("halfHeight", jf32(half_height))
+        }
+        .Cylinder { radius, half_height, center, axis } => {
+            o.put("type", jstr("cylinder"))
+            o.put("radius", jf32(radius))
+            o.put("halfHeight", jf32(half_height))
+            o.put("center", jvec3(center))
+            o.put("axis", jvec3(axis))
+        }
+        .Cone { radius, half_height, center, axis } => {
+            o.put("type", jstr("cone"))
+            o.put("radius", jf32(radius))
+            o.put("halfHeight", jf32(half_height))
+            o.put("center", jvec3(center))
+            o.put("axis", jvec3(axis))
+        }
+        .Convex { vertices, triangles } => {
+            o.put("type", jstr("convex"))
+            let vs = Vec.with_capacity<std.json.Value>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(jvec3(vertices[i])) }
+            let ts = Vec.with_capacity<std.json.Value>(triangles.len())
+            for i in 0u64..triangles.len() {
+                let t = Vec.with_capacity<std.json.Value>(3u64)
+                t.push(ju32(triangles[i][0u64].to_u32()))
+                t.push(ju32(triangles[i][1u64].to_u32()))
+                t.push(ju32(triangles[i][2u64].to_u32()))
+                ts.push(jlist(move t))
+            }
+            o.put("vertices", jlist(move vs))
+            o.put("triangles", jlist(move ts))
+        }
+        .Compound { parts } => {
+            o.put("type", jstr("compound"))
+            let ps = Vec.with_capacity<std.json.Value>(parts.len())
+            for i in 0u64..parts.len() { ps.push(parts[i].to_json()) }
+            o.put("parts", jlist(move ps))
+        }
+        .Mesh { vertices, triangles } => {
+            o.put("type", jstr("mesh"))
+            let vs = Vec.with_capacity<std.json.Value>(vertices.len())
+            for i in 0u64..vertices.len() { vs.push(jvec3(vertices[i])) }
+            let ts = Vec.with_capacity<std.json.Value>(triangles.len())
+            for i in 0u64..triangles.len() {
+                let t = Vec.with_capacity<std.json.Value>(3u64)
+                t.push(ju32(triangles[i][0u64].to_u32()))
+                t.push(ju32(triangles[i][1u64].to_u32()))
+                t.push(ju32(triangles[i][2u64].to_u32()))
+                ts.push(jlist(move t))
+            }
+            o.put("vertices", jlist(move vs))
+            o.put("triangles", jlist(move ts))
+        }
+    }
+    o.build()
+}
+
+priv fn parse_indexed_verts_tris(v: std.json.Value) -> (Vec<[f32; 3]>, Vec<[u16; 3]>) fails { PcgError } {
+    let .Some(vv) = jget(v, "vertices") else { fail pcg_err("Expected vertices array") }
+    let .Some(tv) = jget(v, "triangles") else { fail pcg_err("Expected triangles array") }
+    let verts = Vec.new<[f32; 3]>()
+    match vv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(p) = j_as_vec3_f32(items[i]) else { fail pcg_err("Invalid vertex") }
+                verts.push(p)
+            }
+        }
+        _ => fail pcg_err("vertices must be array")
+    }
+    let tris = Vec.new<[u16; 3]>()
+    match tv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: ti } => {
+                        if ti.len() != 3u64 { fail pcg_err("Triangle must have 3 indices") }
+                        let .Some(a) = j_as_u64(ti[0u64]) else { fail pcg_err("Invalid triangle index") }
+                        let .Some(b) = j_as_u64(ti[1u64]) else { fail pcg_err("Invalid triangle index") }
+                        let .Some(c) = j_as_u64(ti[2u64]) else { fail pcg_err("Invalid triangle index") }
+                        tris.push([a.to_u16(), b.to_u16(), c.to_u16()])
+                    }
+                    _ => fail pcg_err("Triangle must be [i, j, k]")
+                }
+            }
+        }
+        _ => fail pcg_err("triangles must be array")
+    }
+    (move verts, move tris)
+}
+
+pub fn Shape.from_json(v: std.json.Value) -> Shape fails { PcgError } {
+    let .Some(ty) = jget_str(v, "type") else { fail pcg_err("Shape requires type") }
+    if ty == "box" {
+        let .Some(hv) = jget(v, "halfExtents") else { fail pcg_err("Box requires halfExtents") }
+        let .Some(h) = j_as_vec3_f32(hv) else { fail pcg_err("Invalid halfExtents") }
+        return .Box { half_extents: h }
+    }
+    if ty == "sphere" {
+        let .Some(r) = jget_f32(v, "radius") else { fail pcg_err("Sphere requires radius") }
+        return .Sphere { radius: r }
+    }
+    if ty == "capsule" {
+        let .Some(r) = jget_f32(v, "radius") else { fail pcg_err("Capsule requires radius") }
+        let hh = jget_f32(v, "halfHeight") ?? 0.5f32
+        return .Capsule { radius: r, half_height: hh }
+    }
+    if ty == "cylinder" || ty == "cone" {
+        let .Some(r) = jget_f32(v, "radius") else { fail pcg_err("$ty requires radius") }
+        let .Some(hh) = jget_f32(v, "halfHeight") else { fail pcg_err("$ty requires halfHeight") }
+        let center = match jget(v, "center") { .Some(cv) => j_as_vec3_f32(cv) ?? [0.0f32, 0.0f32, 0.0f32], .None => [0.0f32, 0.0f32, 0.0f32] }
+        let axis = match jget(v, "axis") { .Some(av) => j_as_vec3_f32(av) ?? Y_UP_F32, .None => Y_UP_F32 }
+        if ty == "cylinder" { return .Cylinder { radius: r, half_height: hh, center, axis } }
+        return .Cone { radius: r, half_height: hh, center, axis }
+    }
+    if ty == "convex" {
+        let (verts, tris) = parse_indexed_verts_tris(v)?
+        return .Convex { vertices: move verts, triangles: move tris }
+    }
+    if ty == "mesh" {
+        let (verts, tris) = parse_indexed_verts_tris(v)?
+        return .Mesh { vertices: move verts, triangles: move tris }
+    }
+    if ty == "compound" {
+        let .Some(pv) = jget(v, "parts") else { fail pcg_err("Compound requires parts") }
+        let parts = Vec.new<Shape>()
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() { parts.push(Shape.from_json(items[i])?) }
+            }
+            _ => fail pcg_err("Compound.parts must be an array")
+        }
+        return .Compound { parts: move parts }
+    }
+    fail pcg_err("Unknown shape type $ty")
+}
+
+pub fn ConvexProperties.to_json(cp: ConvexProperties) -> std.json.Value {
+    let o = JObj.new()
+    o.put("volume", jf64(cp.volume))
+    o.put("mass", jf64(cp.mass))
+    let c = Vec.with_capacity<std.json.Value>(3u64)
+    for k in 0u64..3u64 { c.push(jf64(cp.centroid[k])) }
+    o.put("centroid", jlist(move c))
+    let ap = JObj.new()
+    let ad = Vec.with_capacity<std.json.Value>(3u64)
+    let ao = Vec.with_capacity<std.json.Value>(3u64)
+    for k in 0u64..3u64 { ad.push(jf64(cp.at_pivot.inertia_diag[k])); ao.push(jf64(cp.at_pivot.inertia_off[k])) }
+    ap.put("diagonal", jlist(move ad)); ap.put("offDiagonal", jlist(move ao))
+    o.put("atPivot", ap.build())
+    let ac = JObj.new()
+    let cd = Vec.with_capacity<std.json.Value>(3u64)
+    let co = Vec.with_capacity<std.json.Value>(3u64)
+    for k in 0u64..3u64 { cd.push(jf64(cp.at_centroid.inertia_diag[k])); co.push(jf64(cp.at_centroid.inertia_off[k])) }
+    ac.put("diagonal", jlist(move cd)); ac.put("offDiagonal", jlist(move co))
+    o.put("atCentroid", ac.build())
+    o.build()
+}
+
+pub fn CompoundProperties.to_json(cp: CompoundProperties) -> std.json.Value {
+    let o = JObj.new()
+    o.put("aggregate", cp.aggregate.to_json())
+    let ps = Vec.with_capacity<std.json.Value>(cp.parts.len())
+    for i in 0u64..cp.parts.len() {
+        let p = cp.parts[i]
+        let po = JObj.new()
+        po.put("index", ju64(p.index))
+        po.put("volume", jf64(p.volume))
+        po.put("massShare", jf64(p.mass_share))
+        let pc = Vec.with_capacity<std.json.Value>(3u64)
+        for k in 0u64..3u64 { pc.push(jf64(p.centroid[k])) }
+        po.put("centroid", jlist(move pc))
+        ps.push(po.build())
+    }
+    o.put("parts", jlist(move ps))
+    o.put("vertices", ju64(cp.vertices))
+    o.put("triangles", ju64(cp.triangles))
+    o.build()
+}
+
+// ============================================================================
+// Body, Visual, Light, Prop, Components, Entity, PrefabTree, PcgProject
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum BodyKind {
+    Static
+    Dynamic
+    Kinematic
+}
+
+pub fn BodyKind.name(k: BodyKind) -> str {
+    match k { .Static => "static", .Dynamic => "dynamic", .Kinematic => "kinematic" }
+}
+
+pub fn BodyKind.from_name(s: str) -> BodyKind fails { PcgError } {
+    if s == "static" { return .Static }
+    if s == "dynamic" { return .Dynamic }
+    if s == "kinematic" { return .Kinematic }
+    fail pcg_err("Unknown body kind $s")
+}
+
+@derive(Eq)
+pub struct Body {
+    pub kind: BodyKind
+    pub shape: Shape
+    pub mass: f32
+    pub friction: f32
+    pub restitution: f32
+    pub layer: u32
+    pub mask: u32
+    pub sensor: bool
+    pub enabled: bool
+    pub terrain: bool
+    pub surfaces: Vec<str>
+    pub triangle_surfaces: Vec<u16>
+    pub triangle_sections: Vec<u16>
+    pub uvs: Vec<[f32; 2]>
+}
+
+pub fn Body.default() -> Body {
+    Body {
+        kind: .Dynamic
+        shape: .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+        mass: 1.0f32
+        friction: 0.6f32
+        restitution: 0.0f32
+        layer: 1u32
+        mask: 0xffff_ffffu32
+        sensor: false
+        enabled: true
+        terrain: true
+        surfaces: Vec.new<str>()
+        triangle_surfaces: Vec.new<u16>()
+        triangle_sections: Vec.new<u16>()
+        uvs: Vec.new<[f32; 2]>()
+    }
+}
+
+pub fn Body.clone_body(b: Body) -> Body {
+    let surfs = Vec.with_capacity<str>(b.surfaces.len())
+    for i in 0u64..b.surfaces.len() { surfs.push(b.surfaces[i].clone()) }
+    let ts = Vec.with_capacity<u16>(b.triangle_surfaces.len())
+    for i in 0u64..b.triangle_surfaces.len() { ts.push(b.triangle_surfaces[i]) }
+    let tsec = Vec.with_capacity<u16>(b.triangle_sections.len())
+    for i in 0u64..b.triangle_sections.len() { tsec.push(b.triangle_sections[i]) }
+    let uvs = Vec.with_capacity<[f32; 2]>(b.uvs.len())
+    for i in 0u64..b.uvs.len() { uvs.push(b.uvs[i]) }
+    Body {
+        kind: b.kind
+        shape: b.shape.clone_shape()
+        mass: b.mass
+        friction: b.friction
+        restitution: b.restitution
+        layer: b.layer
+        mask: b.mask
+        sensor: b.sensor
+        enabled: b.enabled
+        terrain: b.terrain
+        surfaces: move surfs
+        triangle_surfaces: move ts
+        triangle_sections: move tsec
+        uvs: move uvs
+    }
+}
+
+pub fn Body.validate(b: Body) fails { PcgError } {
+    b.shape.validate()?
+    if !std.f32.is_finite(b.mass) || b.mass < 0.0f32 || b.mass > 1.0e9f32 {
+        fail pcg_err("Invalid Body.mass")
+    }
+}
+
+pub fn Body.to_json(b: Body) -> std.json.Value {
+    let o = JObj.new()
+    o.put("kind", jstr(b.kind.name()))
+    o.put("shape", b.shape.to_json())
+    o.put("mass", jf32(b.mass))
+    o.put("friction", jf32(b.friction))
+    o.put("restitution", jf32(b.restitution))
+    o.put("layer", ju32(b.layer))
+    o.put("mask", ju32(b.mask))
+    o.put("sensor", jbool(b.sensor))
+    o.put("enabled", jbool(b.enabled))
+    o.put("terrain", jbool(b.terrain))
+    if !b.surfaces.is_empty() { o.put("surfaces", jstr_list(b.surfaces.view_of())) }
+    if !b.triangle_surfaces.is_empty() { o.put("triangleSurfaces", ju16_list(b.triangle_surfaces.view_of())) }
+    if !b.triangle_sections.is_empty() { o.put("triangleSections", ju16_list(b.triangle_sections.view_of())) }
+    if !b.uvs.is_empty() {
+        let us = Vec.with_capacity<std.json.Value>(b.uvs.len())
+        for i in 0u64..b.uvs.len() { us.push(jvec2(b.uvs[i])) }
+        o.put("uvs", jlist(move us))
+    }
+    o.build()
+}
+
+pub fn Body.from_json(v: std.json.Value) -> Body fails { PcgError } {
+    let b = Body.default()
+    if jget_str(v, "kind") is .Some(s) { b.kind = BodyKind.from_name(s)? }
+    if jget(v, "shape") is .Some(sv) { b.shape = Shape.from_json(sv)? }
+    if jget_f32(v, "mass") is .Some(x) { b.mass = x }
+    if jget_f32(v, "friction") is .Some(x) { b.friction = x }
+    if jget_f32(v, "restitution") is .Some(x) { b.restitution = x }
+    if jget_u64(v, "layer") is .Some(x) { b.layer = x.to_u32() }
+    if jget_u64(v, "mask") is .Some(x) { b.mask = x.to_u32() }
+    if jget_bool(v, "sensor") is .Some(x) { b.sensor = x }
+    if jget_bool(v, "enabled") is .Some(x) { b.enabled = x }
+    if jget_bool(v, "terrain") is .Some(x) { b.terrain = x }
+    if jget(v, "surfaces") is .Some(sv) {
+        if j_as_str_vec(sv) is .Some(xs) { b.surfaces = move xs }
+    }
+    if jget(v, "triangleSurfaces") is .Some(tv) {
+        if j_as_u32_vec(tv) is .Some(xs) {
+            for i in 0u64..xs.len() { b.triangle_surfaces.push(xs[i].to_u16()) }
+        }
+    }
+    if jget(v, "triangleSections") is .Some(tv) {
+        if j_as_u32_vec(tv) is .Some(xs) {
+            for i in 0u64..xs.len() { b.triangle_sections.push(xs[i].to_u16()) }
+        }
+    }
+    if jget(v, "uvs") is .Some(uvv) {
+        match uvv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if j_as_vec2_f32(items[i]) is .Some(u) { b.uvs.push(u) }
+                }
+            }
+            _ => {}
+        }
+    }
+    b
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShadingSpec {
+    pub family: u8   // 0=standard, 1=clearcoat, 2=sheen, 3=subsurface, 4=anisotropic, 5=iridescent, 6=transmission
+    pub weight: f32
+    pub roughness: f32
+}
+
+pub fn ShadingSpec.valid(s: ShadingSpec) -> bool {
+    s.family <= 6u8
+        && std.f32.is_finite(s.weight) && s.weight >= 0.0f32 && s.weight <= 1.0f32
+        && std.f32.is_finite(s.roughness) && s.roughness >= 0.0f32 && s.roughness <= 1.0f32
+}
+
+pub fn ShadingSpec.family_name(f: u8) -> str {
+    if f == 1u8 { return "clearcoat" }
+    if f == 2u8 { return "sheen" }
+    if f == 3u8 { return "subsurface" }
+    if f == 4u8 { return "anisotropic" }
+    if f == 5u8 { return "iridescent" }
+    if f == 6u8 { return "transmission" }
+    "standard"
+}
+
+pub fn ShadingSpec.from_json(v: std.json.Value) -> ShadingSpec fails { PcgError } {
+    let fname = jget_str(v, "family") ?? "standard"
+    let family: u8 = if fname == "standard" { 0u8 }
+        else if fname == "clearcoat" { 1u8 }
+        else if fname == "sheen" { 2u8 }
+        else if fname == "subsurface" { 3u8 }
+        else if fname == "anisotropic" { 4u8 }
+        else if fname == "iridescent" { 5u8 }
+        else if fname == "transmission" { 6u8 }
+        else { fail pcg_err("Invalid shading family $fname") }
+    let weight = jget_f32(v, "weight") ?? 0.0f32
+    let roughness = jget_f32(v, "roughness") ?? 0.5f32
+    let s = ShadingSpec { family, weight, roughness }
+    if !s.valid() { fail pcg_err("Invalid shading parameters") }
+    s
+}
+
+pub fn ShadingSpec.to_json(s: ShadingSpec) -> std.json.Value {
+    let o = JObj.new()
+    o.put("family", jstr(ShadingSpec.family_name(s.family)))
+    o.put("weight", jf32(s.weight))
+    o.put("roughness", jf32(s.roughness))
+    o.build()
+}
+
+@derive(Eq)
+pub struct Visual {
+    pub kind: str
+    pub size: [f32; 3]
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub color: str
+    pub roughness: f32
+    pub metallic: f32
+    pub opacity: f32
+    pub emission: f32
+    pub casts_shadow: bool
+    pub shading: Option<ShadingSpec>
+    pub material: Option<str>
+    pub uv_meters: Option<[f32; 2]>
+    pub asset: Option<str>
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uv: Vec<[f32; 2]>
+    pub indices: Vec<u32>
+    pub parts: Vec<Visual>
+}
+
+pub fn Visual.default() -> Visual {
+    Visual {
+        kind: "group"
+        size: [1.0f32, 1.0f32, 1.0f32]
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        color: "#cccccc"
+        roughness: 0.7f32
+        metallic: 0.0f32
+        opacity: 1.0f32
+        emission: 0.0f32
+        casts_shadow: true
+        shading: .None
+        material: .None
+        uv_meters: .None
+        asset: .None
+        positions: Vec.new<[f32; 3]>()
+        normals: Vec.new<[f32; 3]>()
+        uv: Vec.new<[f32; 2]>()
+        indices: Vec.new<u32>()
+        parts: Vec.new<Visual>()
+    }
+}
+
+pub fn Visual.clone_visual(v: Visual) -> Visual {
+    let uvs = Vec.with_capacity<[f32; 2]>(v.uv.len())
+    for i in 0u64..v.uv.len() { uvs.push(v.uv[i]) }
+    let idxs = Vec.with_capacity<u32>(v.indices.len())
+    for i in 0u64..v.indices.len() { idxs.push(v.indices[i]) }
+    let parts = Vec.with_capacity<Visual>(v.parts.len())
+    for i in 0u64..v.parts.len() { parts.push(v.parts[i].clone_visual()) }
+    Visual {
+        kind: v.kind.clone()
+        size: v.size
+        translation: v.translation
+        rotation: v.rotation
+        scale: v.scale
+        color: v.color.clone()
+        roughness: v.roughness
+        metallic: v.metallic
+        opacity: v.opacity
+        emission: v.emission
+        casts_shadow: v.casts_shadow
+        shading: v.shading
+        material: match v.material { .Some(m) => .Some(m.clone()), .None => .None }
+        uv_meters: v.uv_meters
+        asset: match v.asset { .Some(a) => .Some(a.clone()), .None => .None }
+        positions: clone_vec3_list(v.positions.view_of())
+        normals: clone_vec3_list(v.normals.view_of())
+        uv: move uvs
+        indices: move idxs
+        parts: move parts
+    }
+}
+
+pub fn Visual.uses(v: Visual, asset_id: str) -> bool {
+    if v.asset is .Some(a) && a == asset_id { return true }
+    for i in 0u64..v.parts.len() {
+        if v.parts[i].uses(asset_id) { return true }
+    }
+    false
+}
+
+pub fn Visual.validate(v: Visual) fails { PcgError } {
+    if !valid_color(v.color) { fail pcg_err("Invalid Visual color ${v.color}") }
+    if !std.f32.is_finite(v.roughness) || v.roughness < 0.0f32 || v.roughness > 1.0f32 {
+        fail pcg_err("Invalid Visual roughness")
+    }
+    if !std.f32.is_finite(v.metallic) || v.metallic < 0.0f32 || v.metallic > 1.0f32 {
+        fail pcg_err("Invalid Visual metallic")
+    }
+    if !std.f32.is_finite(v.opacity) || v.opacity < 0.0f32 || v.opacity > 1.0f32 {
+        fail pcg_err("Invalid Visual opacity")
+    }
+    for i in 0u64..v.parts.len() { v.parts[i].validate()? }
+}
+
+pub fn Visual.to_json(v: Visual) -> std.json.Value {
+    let o = JObj.new()
+    o.put("kind", jstr(v.kind))
+    o.put("size", jvec3(v.size))
+    o.put("translation", jvec3(v.translation))
+    o.put("rotation", jvec4(v.rotation))
+    o.put("scale", jvec3(v.scale))
+    o.put("color", jstr(v.color))
+    o.put("roughness", jf32(v.roughness))
+    o.put("metallic", jf32(v.metallic))
+    o.put("opacity", jf32(v.opacity))
+    o.put("emission", jf32(v.emission))
+    o.put("castsShadow", jbool(v.casts_shadow))
+    if v.shading is .Some(sh) { o.put("shading", sh.to_json()) }
+    if v.material is .Some(m) { o.put("material", jstr(m)) }
+    if v.uv_meters is .Some(u) { o.put("uvMeters", jvec2(u)) }
+    if v.asset is .Some(a) { o.put("asset", jstr(a)) }
+    if !v.positions.is_empty() {
+        let ps = Vec.with_capacity<std.json.Value>(v.positions.len())
+        for i in 0u64..v.positions.len() { ps.push(jvec3(v.positions[i])) }
+        o.put("positions", jlist(move ps))
+    }
+    if !v.normals.is_empty() {
+        let ns = Vec.with_capacity<std.json.Value>(v.normals.len())
+        for i in 0u64..v.normals.len() { ns.push(jvec3(v.normals[i])) }
+        o.put("normals", jlist(move ns))
+    }
+    if !v.uv.is_empty() {
+        let us = Vec.with_capacity<std.json.Value>(v.uv.len())
+        for i in 0u64..v.uv.len() { us.push(jvec2(v.uv[i])) }
+        o.put("uv", jlist(move us))
+    }
+    if !v.indices.is_empty() { o.put("indices", ju32_list(v.indices.view_of())) }
+    if !v.parts.is_empty() {
+        let ps = Vec.with_capacity<std.json.Value>(v.parts.len())
+        for i in 0u64..v.parts.len() { ps.push(v.parts[i].to_json()) }
+        o.put("parts", jlist(move ps))
+    }
+    o.build()
+}
+
+pub fn Visual.from_json(v: std.json.Value) -> Visual fails { PcgError } {
+    let out = Visual.default()
+    if jget_str(v, "kind") is .Some(s) { out.kind = s }
+    if jget(v, "size") is .Some(sv) { if j_as_vec3_f32(sv) is .Some(a) { out.size = a } }
+    if jget(v, "translation") is .Some(tv) { if j_as_vec3_f32(tv) is .Some(a) { out.translation = a } }
+    if jget(v, "rotation") is .Some(rv) { if j_as_vec4_f32(rv) is .Some(a) { out.rotation = a } }
+    if jget(v, "scale") is .Some(sv) { if j_as_vec3_f32(sv) is .Some(a) { out.scale = a } }
+    if jget_str(v, "color") is .Some(s) { out.color = s }
+    if jget_f32(v, "roughness") is .Some(x) { out.roughness = x }
+    if jget_f32(v, "metallic") is .Some(x) { out.metallic = x }
+    if jget_f32(v, "opacity") is .Some(x) { out.opacity = x }
+    if jget_f32(v, "emission") is .Some(x) { out.emission = x }
+    if jget_bool(v, "castsShadow") is .Some(x) { out.casts_shadow = x }
+    if jget(v, "shading") is .Some(shv) {
+        if !(shv is .Null) { out.shading = .Some(ShadingSpec.from_json(shv)?) }
+    }
+    out.material = jget_str(v, "material")
+    if jget(v, "uvMeters") is .Some(uvv) { out.uv_meters = j_as_vec2_f32(uvv) }
+    out.asset = jget_str(v, "asset")
+    if jget(v, "positions") is .Some(pv) {
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if j_as_vec3_f32(items[i]) is .Some(p) { out.positions.push(p) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if jget(v, "normals") is .Some(nv) {
+        match nv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if j_as_vec3_f32(items[i]) is .Some(p) { out.normals.push(p) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if jget(v, "uv") is .Some(uvv) {
+        match uvv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if j_as_vec2_f32(items[i]) is .Some(p) { out.uv.push(p) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if jget(v, "indices") is .Some(iv) {
+        if j_as_u32_vec(iv) is .Some(xs) { out.indices = move xs }
+    }
+    if jget(v, "parts") is .Some(pv) {
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() { out.parts.push(Visual.from_json(items[i])?) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+@derive(Eq)
+pub struct Light {
+    pub color: str
+    pub lumens: f32
+    pub radius: f32
+}
+
+pub fn Light.clone_light(l: Light) -> Light {
+    Light { color: l.color.clone(), lumens: l.lumens, radius: l.radius }
+}
+
+pub fn Light.to_json(l: Light) -> std.json.Value {
+    let o = JObj.new()
+    o.put("color", jstr(l.color))
+    o.put("lumens", jf32(l.lumens))
+    o.put("radius", jf32(l.radius))
+    o.build()
+}
+
+pub fn Light.from_json(v: std.json.Value) -> Light fails { PcgError } {
+    let color = jget_str(v, "color") ?? "#ffffff"
+    let lumens = jget_f32(v, "lumens") ?? 100.0f32
+    let radius = jget_f32(v, "radius") ?? 8.0f32
+    if !valid_color(color) || !std.f32.is_finite(lumens) || lumens < 0.0f32 || !std.f32.is_finite(radius) || radius < 0.05f32 {
+        fail pcg_err("Invalid Light parameters")
+    }
+    Light { color, lumens, radius }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Prop {
+    pub variant: u32
+}
+
+@derive(Eq)
+pub struct Components {
+    pub transform: Transform
+    pub visual: Option<Visual>
+    pub body: Option<Body>
+    pub light: Option<Light>
+    pub prop: Option<Prop>
+    pub has_camera: bool
+}
+
+pub fn Components.default() -> Components {
+    Components {
+        transform: Transform.default()
+        visual: .None
+        body: .None
+        light: .None
+        prop: .None
+        has_camera: false
+    }
+}
+
+pub fn Components.clone_components(c: Components) -> Components {
+    Components {
+        transform: c.transform
+        visual: match c.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
+        body: match c.body { .Some(b) => .Some(b.clone_body()), .None => .None }
+        light: match c.light { .Some(l) => .Some(l.clone_light()), .None => .None }
+        prop: c.prop
+        has_camera: c.has_camera
+    }
+}
+
+pub fn Components.to_json(c: Components) -> std.json.Value {
+    let o = JObj.new()
+    o.put("Transform", c.transform.to_json())
+    if c.visual is .Some(v) { o.put("Visual", v.to_json()) }
+    if c.body is .Some(b) { o.put("Body", b.to_json()) }
+    if c.light is .Some(l) { o.put("Light", l.to_json()) }
+    if c.prop is .Some(p) {
+        let po = JObj.new()
+        po.put("variant", ju32(p.variant))
+        o.put("Prop", po.build())
+    }
+    if c.has_camera { o.put("Camera", jobj_empty()) }
+    o.build()
+}
+
+pub fn Components.from_json(v: std.json.Value) -> Components fails { PcgError } {
+    let c = Components.default()
+    if jget(v, "Transform") is .Some(tv) { c.transform = Transform.from_json(tv)? }
+    if jget(v, "Visual") is .Some(vv) {
+        if !(vv is .Null) { c.visual = .Some(Visual.from_json(vv)?) }
+    }
+    if jget(v, "Body") is .Some(bv) {
+        if !(bv is .Null) { c.body = .Some(Body.from_json(bv)?) }
+    }
+    if jget(v, "Light") is .Some(lv) {
+        if !(lv is .Null) { c.light = .Some(Light.from_json(lv)?) }
+    }
+    if jget(v, "Prop") is .Some(pv) {
+        if !(pv is .Null) {
+            c.prop = .Some(Prop { variant: (jget_u64(pv, "variant") ?? 0u64).to_u32() })
+        }
+    }
+    if jget(v, "Camera") is .Some(cv) {
+        if !(cv is .Null) { c.has_camera = true }
+    }
+    c
+}
+
+/// Applies a component override patch (e.g. `{"Light": {"color": "#ffaa00"}}`) to `c`.
+pub fn apply_component_override(mut c: Components, patch: std.json.Value) fails { PcgError } {
+    if jget(patch, "Transform") is .Some(tv) {
+        let cur = c.transform.to_json()
+        let merged = merge_shallow_json(cur, tv)
+        c.transform = Transform.from_json(merged)?
+    }
+    if jget(patch, "Visual") is .Some(vv) {
+        let base = match c.visual { .Some(v) => v.to_json(), .None => Visual.default().to_json() }
+        c.visual = .Some(Visual.from_json(merge_shallow_json(base, vv))?)
+    }
+    if jget(patch, "Body") is .Some(bv) {
+        let base = match c.body { .Some(b) => b.to_json(), .None => Body.default().to_json() }
+        c.body = .Some(Body.from_json(merge_shallow_json(base, bv))?)
+    }
+    if jget(patch, "Light") is .Some(lv) {
+        let base = match c.light { .Some(l) => l.to_json(), .None => Light { color: "#ffffff", lumens: 100.0f32, radius: 8.0f32 }.to_json() }
+        c.light = .Some(Light.from_json(merge_shallow_json(base, lv))?)
+    }
+}
+
+priv fn merge_shallow_json(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    match patch {
+        .Object { keys, values } => {
+            let out = jclone(base)
+            let n = min_u64(keys.len(), values.len())
+            for i in 0u64..n {
+                out = jset(out, keys[i], jclone(values[i]))
+            }
+            out
+        }
+        _ => jclone(patch)
+    }
+}
+
+@derive(Eq)
+pub struct Entity {
+    pub id: str
+    pub name: str
+    pub parent: Option<str>
+    pub tags: Vec<str>
+    pub components: Components
+}
+
+pub fn Entity.clone_entity(e: Entity) -> Entity {
+    let tags = Vec.with_capacity<str>(e.tags.len())
+    for i in 0u64..e.tags.len() { tags.push(e.tags[i].clone()) }
+    Entity {
+        id: e.id.clone()
+        name: e.name.clone()
+        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        tags: move tags
+        components: e.components.clone_components()
+    }
+}
+
+pub fn Entity.has_tag(e: Entity, tag: str) -> bool {
+    for i in 0u64..e.tags.len() {
+        if e.tags[i] == tag { return true }
+    }
+    false
+}
+
+pub fn Entity.to_json(e: Entity) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(e.id))
+    o.put("name", jstr(e.name))
+    if e.parent is .Some(p) { o.put("parent", jstr(p)) }
+    o.put("tags", jstr_list(e.tags.view_of()))
+    o.put("components", e.components.to_json())
+    o.build()
+}
+
+pub fn Entity.from_json(v: std.json.Value) -> Entity fails { PcgError } {
+    let .Some(id) = jget_str(v, "id") else { fail pcg_err("Entity requires id") }
+    let name = jget_str(v, "name") ?? id.clone()
+    let parent = jget_str(v, "parent")
+    let tags = match jget(v, "tags") {
+        .Some(tv) => j_as_str_vec(tv) ?? Vec.new<str>()
+        .None => Vec.new<str>()
+    }
+    let comps = match jget(v, "components") {
+        .Some(cv) => Components.from_json(cv)?
+        .None => Components.default()
+    }
+    Entity { id, name, parent, tags: move tags, components: move comps }
+}
+
+// ============================================================================
+// PrefabTree, Instance, AssetMeta, WorldBudgets, PcgProject
+// ============================================================================
+
+pub struct PrefabNode {
+    pub name: Option<str>
+    pub prefab: Option<str>
+    pub at: Option<[f32; 3]>
+    pub rotation: Option<[f32; 4]>
+    pub scale: Option<[f32; 3]>
+    pub tags: Vec<str>
+    pub overrides: pe_codec.SortedMap<std.json.Value>
+    pub components: Option<Components>
+    pub children: pe_codec.SortedMap<PrefabNode>
+}
+
+pub fn PrefabNode.default() -> PrefabNode {
+    PrefabNode {
+        name: .None
+        prefab: .None
+        at: .None
+        rotation: .None
+        scale: .None
+        tags: Vec.new<str>()
+        overrides: pe_codec.SortedMap.new<std.json.Value>()
+        components: .None
+        children: pe_codec.SortedMap.new<PrefabNode>()
+    }
+}
+
+pub fn PrefabNode.clone_node(n: PrefabNode) -> PrefabNode {
+    let tags = Vec.with_capacity<str>(n.tags.len())
+    for i in 0u64..n.tags.len() { tags.push(n.tags[i].clone()) }
+    let ovs = pe_codec.SortedMap.new<std.json.Value>()
+    let okeys = n.overrides.keys_cloned()
+    for i in 0u64..okeys.len() {
+        if n.overrides.get_view(okeys[i]) is .Some(v) {
+            let _ = ovs.insert(okeys[i].clone(), jclone(v))
+        }
+    }
+    let kids = pe_codec.SortedMap.new<PrefabNode>()
+    let ckeys = n.children.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        if n.children.get_view(ckeys[i]) is .Some(ch) {
+            let _ = kids.insert(ckeys[i].clone(), ch.clone_node())
+        }
+    }
+    PrefabNode {
+        name: match n.name { .Some(s) => .Some(s.clone()), .None => .None }
+        prefab: match n.prefab { .Some(s) => .Some(s.clone()), .None => .None }
+        at: n.at
+        rotation: n.rotation
+        scale: n.scale
+        tags: move tags
+        overrides: move ovs
+        components: match n.components { .Some(c) => .Some(c.clone_components()), .None => .None }
+        children: move kids
+    }
+}
+
+pub fn PrefabNode.from_json(v: std.json.Value) -> PrefabNode fails { PcgError } {
+    let n = PrefabNode.default()
+    n.name = jget_str(v, "name")
+    n.prefab = jget_str(v, "prefab")
+    if jget(v, "at") is .Some(av) { n.at = j_as_vec3_f32(av) }
+    if jget(v, "rotation") is .Some(rv) { n.rotation = j_as_vec4_f32(rv) }
+    if jget(v, "scale") is .Some(sv) { n.scale = j_as_vec3_f32(sv) }
+    if jget(v, "tags") is .Some(tv) { n.tags = j_as_str_vec(tv) ?? Vec.new<str>() }
+    if jget(v, "overrides") is .Some(ov) {
+        match ov {
+            .Object { keys, values } => {
+                let m = min_u64(keys.len(), values.len())
+                for i in 0u64..m {
+                    let _ = n.overrides.insert(keys[i].clone(), jclone(values[i]))
+                }
+            }
+            _ => {}
+        }
+    }
+    if jget(v, "components") is .Some(cv) {
+        if !(cv is .Null) { n.components = .Some(Components.from_json(cv)?) }
+    }
+    if jget(v, "children") is .Some(chv) {
+        match chv {
+            .Object { keys, values } => {
+                let m = min_u64(keys.len(), values.len())
+                for i in 0u64..m {
+                    let _ = n.children.insert(keys[i].clone(), PrefabNode.from_json(values[i])?)
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+pub struct PrefabTree {
+    pub name: Option<str>
+    pub tags: Vec<str>
+    pub components: Option<Components>
+    pub children: pe_codec.SortedMap<PrefabNode>
+}
+
+pub fn PrefabTree.default() -> PrefabTree {
+    PrefabTree {
+        name: .None
+        tags: Vec.new<str>()
+        components: .None
+        children: pe_codec.SortedMap.new<PrefabNode>()
+    }
+}
+
+pub fn PrefabTree.clone_tree(t: PrefabTree) -> PrefabTree {
+    let tags = Vec.with_capacity<str>(t.tags.len())
+    for i in 0u64..t.tags.len() { tags.push(t.tags[i].clone()) }
+    let kids = pe_codec.SortedMap.new<PrefabNode>()
+    let ckeys = t.children.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        if t.children.get_view(ckeys[i]) is .Some(ch) {
+            let _ = kids.insert(ckeys[i].clone(), ch.clone_node())
+        }
+    }
+    PrefabTree {
+        name: match t.name { .Some(s) => .Some(s.clone()), .None => .None }
+        tags: move tags
+        components: match t.components { .Some(c) => .Some(c.clone_components()), .None => .None }
+        children: move kids
+    }
+}
+
+pub struct ExpandedPrefabNode {
+    pub path: str
+    pub parent: Option<str>
+    pub name: str
+    pub tags: Vec<str>
+    pub components: Components
+}
+
+pub struct InstanceRecord {
+    pub prefab: str
+    pub node_ids: pe_codec.SortedMap<str>
+}
+
+@derive(Eq)
+pub struct AssetMeta {
+    pub digest: str
+    pub format: str
+    pub author: str
+    pub license: str
+    pub distribute: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorldBudgets {
+    pub entities: u64
+    pub bodies: u64
+}
+
+pub fn WorldBudgets.default() -> WorldBudgets {
+    WorldBudgets { entities: 1_000_000u64, bodies: 1_000_000u64 }
+}
+
+pub fn WorldBudgets.web() -> WorldBudgets {
+    WorldBudgets { entities: 16_384u64, bodies: 16_384u64 }
+}
+
+pub struct PcgProject {
+    pub terrain: Terrain
+    pub water_y: f32
+    pub entities: Vec<Entity>
+    pub prefabs: pe_codec.SortedMap<Components>
+    pub prefab_trees: pe_codec.SortedMap<PrefabTree>
+    pub instances: pe_codec.SortedMap<InstanceRecord>
+    pub recipes: pe_codec.SortedMap<std.json.Value>
+    pub assets: pe_codec.SortedMap<AssetMeta>
+    pub budgets: WorldBudgets
+    pub mesh_terrain: MeshTerrainMode
+    pub plugin_configs: pe_codec.SortedMap<std.json.Value>
+}
+
+pub fn PcgProject.blank() -> PcgProject {
+    PcgProject {
+        terrain: Terrain.default()
+        water_y: -0.6f32
+        entities: Vec.new<Entity>()
+        prefabs: pe_codec.SortedMap.new<Components>()
+        prefab_trees: pe_codec.SortedMap.new<PrefabTree>()
+        instances: pe_codec.SortedMap.new<InstanceRecord>()
+        recipes: pe_codec.SortedMap.new<std.json.Value>()
+        assets: pe_codec.SortedMap.new<AssetMeta>()
+        budgets: WorldBudgets.default()
+        mesh_terrain: .None
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+    }
+}
+
+pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
+    let ents = Vec.with_capacity<Entity>(p.entities.len())
+    for i in 0u64..p.entities.len() { ents.push(p.entities[i].clone_entity()) }
+    let prefabs = pe_codec.SortedMap.new<Components>()
+    let pkeys = p.prefabs.keys_cloned()
+    for i in 0u64..pkeys.len() {
+        if p.prefabs.get_view(pkeys[i]) is .Some(c) {
+            let _ = prefabs.insert(pkeys[i].clone(), c.clone_components())
+        }
+    }
+    let trees = pe_codec.SortedMap.new<PrefabTree>()
+    let tkeys = p.prefab_trees.keys_cloned()
+    for i in 0u64..tkeys.len() {
+        if p.prefab_trees.get_view(tkeys[i]) is .Some(tr) {
+            let _ = trees.insert(tkeys[i].clone(), tr.clone_tree())
+        }
+    }
+    let insts = pe_codec.SortedMap.new<InstanceRecord>()
+    let ikeys = p.instances.keys_cloned()
+    for i in 0u64..ikeys.len() {
+        if p.instances.get_view(ikeys[i]) is .Some(ir) {
+            let nids = pe_codec.SortedMap.new<str>()
+            let nk = ir.node_ids.keys_cloned()
+            for j in 0u64..nk.len() {
+                if ir.node_ids.get_cloned(nk[j]) is .Some(eid) { let _ = nids.insert(nk[j].clone(), move eid) }
+            }
+            let _ = insts.insert(ikeys[i].clone(), InstanceRecord { prefab: ir.prefab.clone(), node_ids: move nids })
+        }
+    }
+    let recs = pe_codec.SortedMap.new<std.json.Value>()
+    let rkeys = p.recipes.keys_cloned()
+    for i in 0u64..rkeys.len() {
+        if p.recipes.get_view(rkeys[i]) is .Some(rv) { let _ = recs.insert(rkeys[i].clone(), jclone(rv)) }
+    }
+    let assets = pe_codec.SortedMap.new<AssetMeta>()
+    let akeys = p.assets.keys_cloned()
+    for i in 0u64..akeys.len() {
+        if p.assets.get_view(akeys[i]) is .Some(am) {
+            let _ = assets.insert(akeys[i].clone(), AssetMeta {
+                digest: am.digest.clone(), format: am.format.clone(),
+                author: am.author.clone(), license: am.license.clone(), distribute: am.distribute,
+            })
+        }
+    }
+    let pcfgs = pe_codec.SortedMap.new<std.json.Value>()
+    let ckeys = p.plugin_configs.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        if p.plugin_configs.get_view(ckeys[i]) is .Some(cv) { let _ = pcfgs.insert(ckeys[i].clone(), jclone(cv)) }
+    }
+    PcgProject {
+        terrain: p.terrain.clone_terrain()
+        water_y: p.water_y
+        entities: move ents
+        prefabs: move prefabs
+        prefab_trees: move trees
+        instances: move insts
+        recipes: move recs
+        assets: move assets
+        budgets: p.budgets
+        mesh_terrain: p.mesh_terrain
+        plugin_configs: move pcfgs
+    }
+}
+
+pub fn PcgProject.by_id_idx(p: PcgProject, id: str) -> Option<u64> {
+    for i in 0u64..p.entities.len() {
+        if p.entities[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn PcgProject.by_id_view(p: PcgProject, id: str) -> Option<view Entity> {
+    match p.by_id_idx(id) {
+        .Some(i) => p.entities.get_view(i)
+        .None => .None
+    }
+}
+
+/// Computes world-space `Mat4` for entity `e` including parent hierarchy and ground anchor.
+@deterministic
+pub fn PcgProject.entity_matrix(p: PcgProject, e: Entity) -> pe_math.Mat4 {
+    let chain = Vec.new<u64>()
+    let cur_parent: Option<str> = match e.parent { .Some(s) => .Some(s.clone()), .None => .None }
+    let guard: u64 = 0u64
+    while cur_parent is .Some(pid) && guard < p.entities.len() {
+        guard += 1u64
+        let .Some(idx) = p.by_id_idx(pid) else { break }
+        chain.push(idx)
+        cur_parent = match p.entities[idx].parent { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+    let m = pe_math.Mat4.identity()
+    let ci = chain.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let anc = p.entities[chain[ci]]
+        let tr = anc.components.transform
+        if ci == chain.len() - 1u64 {
+            let gy = if p.terrain.has_ground() { p.terrain.height(tr.translation[0u64], tr.translation[2u64]) } else { 0.0f32 }
+            tr.translation[1u64] = tr.translation[1u64] + gy
+        }
+        m = m.mul_mat4(tr.to_mat4())
+    }
+    let self_tr = e.components.transform
+    if chain.is_empty() {
+        let gy = if p.terrain.has_ground() { p.terrain.height(self_tr.translation[0u64], self_tr.translation[2u64]) } else { 0.0f32 }
+        self_tr.translation[1u64] = self_tr.translation[1u64] + gy
+    }
+    m.mul_mat4(self_tr.to_mat4())
+}
+
+@deterministic
+pub fn PcgProject.entity_world_pos(p: PcgProject, e: Entity) -> [f32; 3] {
+    let m = p.entity_matrix(e)
+    m.transform_point3(pe_math.Vec3.zero()).to_array()
+}
+
+priv fn expand_node_rec(
+    p: PcgProject,
+    node: PrefabNode,
+    path: str,
+    move parent: Option<str>,
+    depth: u64,
+    mut out: Vec<ExpandedPrefabNode>,
+) fails { PcgError } {
+    if depth > 16u64 { fail pcg_err("Prefab nesting depth exceeded") }
+    let comps = match node.components {
+        .Some(c) => c.clone_components()
+        .None => Components.default()
+    }
+    if node.at is .Some(a) { comps.transform.translation = a }
+    if node.rotation is .Some(r) { comps.transform.rotation = r }
+    if node.scale is .Some(s) { comps.transform.scale = s }
+    let tags = Vec.with_capacity<str>(node.tags.len())
+    for i in 0u64..node.tags.len() { tags.push(node.tags[i].clone()) }
+    let nm = match node.name { .Some(s) => s.clone(), .None => path.clone() }
+    out.push(ExpandedPrefabNode {
+        path: path.clone()
+        parent: move parent
+        name: move nm
+        tags: move tags
+        components: move comps
+    })
+    let ckeys = node.children.keys_cloned()
+    for i in 0u64..ckeys.len() {
+        let ck = ckeys[i].clone()
+        let ch_opt: Option<PrefabNode> = match node.children.get_view(ck) {
+            .Some(ch) => .Some(ch.clone_node())
+            .None => .None
+        }
+        let .Some(ch_owned) = ch_opt else { continue }
+        let child_path = if path.is_empty() { ck.clone() } else { "$path/$ck" }
+        let par_opt: Option<str> = .Some(path.clone())
+        expand_node_rec(p, ch_owned, child_path, move par_opt, depth + 1u64, mut out)?
+    }
+}
+
+pub fn PcgProject.expand_prefab(p: PcgProject, name: str) -> Vec<ExpandedPrefabNode> fails { PcgError } {
+    if p.prefab_trees.get_view(name) is .Some(tree) {
+        let out = Vec.new<ExpandedPrefabNode>()
+        let root_comps = match tree.components {
+            .Some(c) => c.clone_components()
+            .None => Components.default()
+        }
+        let tags = Vec.with_capacity<str>(tree.tags.len())
+        for i in 0u64..tree.tags.len() { tags.push(tree.tags[i].clone()) }
+        let nm = match tree.name { .Some(s) => s.clone(), .None => name.clone() }
+        out.push(ExpandedPrefabNode {
+            path: ""
+            parent: .None
+            name: move nm
+            tags: move tags
+            components: move root_comps
+        })
+        let ckeys = tree.children.keys_cloned()
+        for i in 0u64..ckeys.len() {
+            let ck = ckeys[i].clone()
+            let ch_opt: Option<PrefabNode> = match tree.children.get_view(ck) {
+                .Some(ch) => .Some(ch.clone_node())
+                .None => .None
+            }
+            let .Some(ch_owned) = ch_opt else { continue }
+            let par_opt: Option<str> = .Some("")
+            expand_node_rec(p, ch_owned, ck.clone(), move par_opt, 1u64, mut out)?
+        }
+        return out
+    }
+    if p.prefabs.get_view(name) is .Some(comps) {
+        let out = Vec.with_capacity<ExpandedPrefabNode>(1u64)
+        out.push(ExpandedPrefabNode {
+            path: ""
+            parent: .None
+            name: name.clone()
+            tags: Vec.new<str>()
+            components: comps.clone_components()
+        })
+        return out
+    }
+    fail pcg_err("Unknown prefab $name")
+}
+
+pub fn PcgProject.define_prefab_tree(mut p: PcgProject, name: str, move tree: PrefabTree) -> std.json.Value fails { PcgError } {
+    if !pe_plugin.valid_id(name) { fail pcg_err("Invalid prefab name $name") }
+    let root_c = match tree.components {
+        .Some(c) => c.clone_components()
+        .None => Components.default()
+    }
+    let _ = p.prefabs.insert(name.clone(), move root_c)
+    let _ = p.prefab_trees.insert(name.clone(), move tree)
+    let o = JObj.new()
+    o.put("prefab", jstr(name))
+    o.put("refreshed", ju32(0u32))
+    o.build()
+}
+
+pub fn PcgProject.validate(p: PcgProject) fails { PcgError } {
+    p.terrain.validate()?
+    for i in 0u64..p.entities.len() {
+        let e = p.entities[i]
+        if !pe_plugin.valid_id(e.id) { fail pcg_err("Invalid entity ID ${e.id}") }
+        if e.parent is .Some(pid) {
+            if p.by_id_idx(pid) is .None { fail pcg_err("Entity ${e.id} references missing parent $pid") }
+        }
+        if e.components.visual is .Some(v) { v.validate()? }
+        if e.components.body is .Some(b) { b.validate()? }
+    }
+}

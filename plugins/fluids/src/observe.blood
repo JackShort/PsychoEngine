@@ -1,0 +1,736 @@
+/// Bounded read-only queries over the committed coarse fluid state.
+/// 1:1 deterministic port of `plugins/fluids/src/observe.rs` (`f51dca77f`).
+/// Implements all 14 `METHODS.md` queries: `validate`, `detailInfo`, `radiation`,
+/// `transfer`, `sample`, `sampleBatch`, `volume`, `inspect`, `profile`, `contact`,
+/// `visibility`, `flux`, `slice`, and `fieldAt`.
+namespace pe_fluids
+
+/// Platform-invariant byte sizes matching Rust 64-bit `observe.rs` so native & Wasm32 agree bit-for-bit.
+pub const STATE_BYTES: u64 = 320u64
+pub const SLOT_BYTES: u64 = 24u64
+pub const SOURCE_BYTES: u64 = 176u64
+pub const SOLID_BYTES: u64 = 104u64
+pub const SENSOR_BYTES: u64 = 136u64
+pub const CELL_BYTES: u64 = 32u64
+pub const PARCEL_BYTES: u64 = 32u64
+pub const FIELD_BYTES: u64 = 80u64
+
+@derive(Copy, Eq, Show)
+pub struct SamplePoint {
+    pub inside: bool
+    pub mask: u32
+    pub wet: bool
+    pub y: f32
+    pub depth: f32
+    pub v: [f32; 3]
+    pub rho: f32
+    pub d: f32
+    pub heat: f32
+    pub occupancy: f32
+    pub pressure: f32
+    pub bed: f32
+    pub solid: bool
+    pub clipped: bool
+}
+
+pub fn SamplePoint.default() -> SamplePoint {
+    SamplePoint {
+        inside: false, mask: 0u32, wet: false, y: 0.0f32, depth: 0.0f32,
+        v: ZERO, rho: 0.0f32, d: 0.0f32, heat: 0.0f32, occupancy: 0.0f32,
+        pressure: 0.0f32, bed: 0.0f32, solid: false, clipped: false
+    }
+}
+
+@deterministic
+pub fn sample_region_ref(r: FluidRegion, point: [f32; 3]) -> SamplePoint {
+    let s = SamplePoint.default()
+    let a = r.domain
+    if a.id == 0u32 { return s }
+    let x = a.local(point)
+    if !a.inside(x) { return s }
+    s.inside = true
+    if a.mode == MODE_VISUAL { return s }
+    let c = r.cells[a.index(x)]
+    s.solid = c.solid != 0.0f32
+    s.clipped = r.stats.clipped != 0u32
+    s.mask = solver_channels(a.solver)
+    if a.solver >= SOLVER_SHALLOW { s.rho = r.mat.density }
+    if c.solid != 0.0f32 {
+        s.mask = CH_POINT
+        return s
+    }
+    s.pressure = c.p
+    if a.solver == SOLVER_SHALLOW {
+        s.depth = c.d
+        s.bed = c.bed + a.base()
+        s.y = s.bed + s.depth
+        s.v = v_add(a.frame, rot(a.q, c.v))
+        let b = r.boundary
+        if b.provider >= 3u32 {
+            let axis: u64 = if b.face < 2u32 { 0u64 } else { 2u64 }
+            let distance = if (b.face % 2u32) == 0u32 { x[axis] } else { a.size[axis] - x[axis] }
+            let weight = sat(1.0f32 - distance / a.dx[axis])
+            s.y = s.y + (b.height - s.y) * weight
+            s.depth = max_f32(s.y - s.bed, 0.0f32)
+            s.v = v_add(s.v, v_mul(v_sub(b.velocity, s.v), weight))
+        }
+        s.wet = s.depth > 1.0e-6f32 && point[1u64] >= s.bed && point[1u64] <= s.y
+    } else {
+        let st = a.stencil(x)
+        for j in 0u64..st.n {
+            let cell = r.cells[st.i[j]]
+            let w = st.w[j]
+            if cell.solid == 0.0f32 {
+                s.v = v_add(s.v, v_mul(cell.v, w))
+                s.d = s.d + cell.d * w
+                s.heat = s.heat + cell.h * w
+            }
+        }
+        s.v = v_add(a.frame, rot(a.q, s.v))
+        if a.solver >= SOLVER_FLIP2D {
+            s.occupancy = s.d
+            s.d = 0.0f32
+            s.heat = 0.0f32
+            if a.delay > 0u32 {
+                s.mask = s.mask | CH_DEPTH
+                s.bed = a.base()
+                s.depth = r.ledger.reservoir.to_f32() / (a.size[0u64] * a.size[2u64])
+                s.y = s.bed + s.depth
+                if s.depth > 0.0f32 && x[1u64] <= s.depth {
+                    s.occupancy = 1.0f32
+                    s.mask = s.mask & (~CH_FLOW)
+                    s.v = ZERO
+                }
+            }
+            s.wet = s.occupancy > 1.0e-4f32
+        }
+    }
+    s
+}
+
+priv fn put_head_fields(mut o: JObj, a: Domain, state_tick: u32) {
+    o.put("found", jbool(a.id != 0u32))
+    o.put("region", ju32(a.id))
+    o.put("material", ju32(a.material))
+    o.put("solver", ju32(a.solver))
+    o.put("mode", ju32(a.mode))
+    o.put("tick", ju32(a.time))
+    o.put("age", ju32(sat_sub_u32(state_tick, a.time)))
+    o.put("resolution", jvec3([a.shape[0u64].to_f32(), a.shape[1u64].to_f32(), a.shape[2u64].to_f32()]))
+    o.put("spacing", jvec3(a.dx))
+}
+
+pub fn FluidsState.coarse_flow_bytes(s: FluidsState) -> u32 {
+    (max_u64(s.gpu_flow.len(), GPU_SLOTS) * s.gpu_flow_stride().to_u64() * 16u64).to_u32()
+}
+
+pub fn FluidsState.detail_channel_bytes(s: FluidsState) -> u32 {
+    if s.gpu_detail is .Some(packets) {
+        (packets.spec.len() * (DETAIL_ROWS * 16u64 + DETAIL_GRID * DETAIL_GRID * 4u64)).to_u32()
+    } else if s.has_detail() {
+        DETAIL_BYTES
+    } else {
+        0u32
+    }
+}
+
+pub fn FluidsState.published_bytes(s: FluidsState) -> u32 {
+    s.coarse_flow_bytes() + GPU_LIGHT_BYTES + s.detail_channel_bytes()
+}
+
+pub fn FluidsState.estimated_state_bytes(s: FluidsState) -> u32 {
+    let total = STATE_BYTES
+    for i in 0u64..s.gpu_flow.len() {
+        total = total + SLOT_BYTES + s.gpu_flow[i].rows.len() * 16u64
+    }
+    total = total + s.gpu_slot_region_ids.len() * 4u64
+    if s.gpu_detail is .Some(p) {
+        total = total + s.detail_channel_bytes().to_u64() + p.region_ids.len() * 4u64
+    }
+    for i in 0u64..s.regions.len() {
+        let r = s.regions[i]
+        total = total + r.cells.len() * CELL_BYTES
+        total = total + r.parcels.len() * PARCEL_BYTES
+        total = total + r.sources.len() * SOURCE_BYTES
+        total = total + r.colliders.len() * SOLID_BYTES
+        total = total + r.fields.len() * FIELD_BYTES
+        total = total + r.sensors.len() * SENSOR_BYTES
+    }
+    total.to_u32()
+}
+
+/// Execute any of the 14 read-only Psychoscript fluid queries.
+pub fn FluidsState.execute_query(s: FluidsState, method: str, args: std.json.Value) -> std.json.Value fails { FluidsError } {
+    if method == "validate" { return s.query_validate(args) }
+    if method == "detailInfo" { return s.query_detail_info(args) }
+    if method == "radiation" { return s.query_radiation(args) }
+    if method == "transfer" { return s.query_transfer(args) }
+    if method == "fieldAt" { return s.query_field_at(args) }
+    if method == "visibility" { return s.query_visibility(args) }
+    if method == "flux" { return s.query_flux(args) }
+    if method == "contact" { return s.query_contact(args) }
+    if method == "sample" { return s.query_sample(args, false) }
+    if method == "sampleBatch" { return s.query_sample(args, true) }
+    if method == "slice" { return s.query_slice(args) }
+    if method == "volume" { return s.query_volume(args) }
+    if method == "inspect" { return s.query_inspect(args) }
+    if method == "profile" { return s.query_profile(args) }
+    fail fluid_err("unknown fluids query fluids.$method")
+}
+
+priv fn FluidsState.region_idx_for(s: FluidsState, args: std.json.Value) -> Option<u64> {
+    let id = (try arg_id(args, "region", 1u32)).unwrap_or(0u32)
+    s.slot(id)
+}
+
+priv fn FluidsState.query_validate(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let res = try s.validate_domain(args)
+    let a = match res { .Ok(d) => d, .Err(_) => Domain.default() }
+    let e = match res { .Ok(_) => EditError { code: 0u32, field: 0u32, limit: 0u32 }, .Err(err) => err }
+    let solver = (try arg_u32(args, "solver", SOLVER_SHALLOW, 1u32, 5u32)).unwrap_or(SOLVER_SHALLOW)
+    let o = JObj.new()
+    o.put("accepted", jbool(e.code == 0u32))
+    o.put("code", ju32(e.code))
+    o.put("field", ju32(e.field))
+    o.put("limit", ju32(e.limit))
+    o.put("work", ju32(a.work))
+    o.put("cells", ju32(a.cells.to_u32()))
+    o.put("capacity", ju32(a.count.to_u32()))
+    o.put("substeps", ju32(a.substeps))
+    o.put("available", ju32(solver_channels(solver)))
+    o.put("stateBytes", ju32(s.estimated_state_bytes()))
+    o.put("channelBytes", ju32(s.published_bytes()))
+    o.put("fieldBytes", ju32(s.coarse_flow_bytes()))
+    o.put("lightBytes", ju32(GPU_LIGHT_BYTES))
+    o.build()
+}
+
+priv fn FluidsState.query_detail_info(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let .Some(idx) = s.region_idx_for(args) else {
+        let o = JObj.new()
+        o.put("found", jbool(false))
+        o.put("enabled", jbool(false))
+        o.put("liquid", jbool(false))
+        o.put("generation", ju32(0u32))
+        o.put("share", ju32(0u32))
+        o.put("cells", jvec3(ZERO))
+        o.put("cellSize", jvec3(ZERO))
+        o.put("particles", ju32(0u32))
+        o.put("capacityM3", jf32(0.0f32))
+        o.put("compactCells", jvec3(ZERO))
+        o.put("compactCellSize", jvec3(ZERO))
+        o.put("compactParticles", ju32(0u32))
+        o.put("compactCapacityM3", jf32(0.0f32))
+        o.put("channelBytes", ju32(s.detail_channel_bytes()))
+        return o.build()
+    }
+    let r = s.regions[idx]
+    let d = r.detail
+    let a = r.domain
+    let liquid = a.solver >= SOLVER_SHALLOW
+    let c0 = ZERO; let cs0 = ZERO; let p0 = 0u32; let cap0 = 0.0f32
+    let c1 = ZERO; let cs1 = ZERO; let p1 = 0u32; let cap1 = 0.0f32
+    if d.on() {
+        let sh = max_u32(d.share, 1u32)
+        c0 = [(8u32 * d.dims[0u64][0u64]).to_f32(), (8u32 * d.dims[0u64][1u64]).to_f32(), (8u32 * d.dims[0u64][2u64]).to_f32()]
+        cs0 = [a.size[0u64] / max_f32(c0[0u64], 1.0f32), a.size[1u64] / max_f32(c0[1u64], 1.0f32), a.size[2u64] / max_f32(c0[2u64], 1.0f32)]
+        p0 = if liquid { d.particles_for(0u64) / sh } else { 0u32 }
+        cap0 = (cs0[0u64] * cs0[1u64] * cs0[2u64]) * p0.to_f32() / 8.0f32
+
+        c1 = [(8u32 * d.dims[1u64][0u64]).to_f32(), (8u32 * d.dims[1u64][1u64]).to_f32(), (8u32 * d.dims[1u64][2u64]).to_f32()]
+        cs1 = [a.size[0u64] / max_f32(c1[0u64], 1.0f32), a.size[1u64] / max_f32(c1[1u64], 1.0f32), a.size[2u64] / max_f32(c1[2u64], 1.0f32)]
+        p1 = if liquid { d.particles_for(1u64) / sh } else { 0u32 }
+        cap1 = (cs1[0u64] * cs1[1u64] * cs1[2u64]) * p1.to_f32() / 8.0f32
+    }
+    let o = JObj.new()
+    o.put("found", jbool(true))
+    o.put("enabled", jbool(d.on()))
+    o.put("liquid", jbool(liquid))
+    o.put("generation", ju32(d.generation))
+    o.put("share", ju32(if d.on() { d.share } else { 0u32 }))
+    o.put("bricks", ju32(if d.on() { d.bricks_for(0u64) / max_u32(d.share, 1u32) } else { 0u32 }))
+    o.put("cells", jvec3(c0))
+    o.put("cellSize", jvec3(cs0))
+    o.put("particles", ju32(p0))
+    o.put("capacityM3", jf32(cap0))
+    o.put("compactCells", jvec3(c1))
+    o.put("compactCellSize", jvec3(cs1))
+    o.put("compactParticles", ju32(p1))
+    o.put("compactCapacityM3", jf32(cap1))
+    o.put("channelBytes", ju32(s.detail_channel_bytes()))
+    o.build()
+}
+
+priv fn FluidsState.query_radiation(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let found = idx_opt is .Some(_)
+    let th = match idx_opt { .Some(i) => s.regions[i].thermal, .None => Thermal.default() }
+    let e = match idx_opt { .Some(i) => s.regions[i].emission, .None => Emission.default() }
+    let published = e.light is .Some(_)
+    let l = match e.light { .Some(lv) => lv, .None => pe_plugin.PluginLight.default() }
+    let o = JObj.new()
+    o.put("found", jbool(found))
+    o.put("enabled", jbool(th.enabled))
+    o.put("published", jbool(published))
+    o.put("limited", jbool(published && e.flux > l.lumens))
+    o.put("outOfBounds", jbool(e.rejected))
+    o.put("lightId", ju32(if published { l.id } else { 0u32 }))
+    o.put("priority", ju32(if published { l.priority } else { th.priority }))
+    o.put("cells", ju32(e.contributing))
+    o.put("tick", ju32(e.tick))
+    o.put("lumens", jf32(if published { l.lumens } else { 0.0f32 }))
+    o.put("rawLumens", jf32(e.flux))
+    o.put("previousLumens", jf32(if published { l.previous_lumens } else { 0.0f32 }))
+    o.put("powerW", jf32(e.watts))
+    o.put("effectiveAreaM2", jf32(e.area))
+    o.put("peakK", jf32(e.kelvin))
+    o.put("radius", jf32(if published { l.radius } else { 0.0f32 }))
+    o.put("scattering", jf32(if published { l.scattering } else { th.scattering }))
+    o.put("color", jvec3(if published { l.color.to_array() } else { ZERO }))
+    o.put("position", jvec3(if published { l.position.to_array() } else { ZERO }))
+    o.put("previous", jvec3(if published { l.previous_position.to_array() } else { ZERO }))
+    o.build()
+}
+
+priv fn FluidsState.query_transfer(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let id = (try arg_u32(args, "event", 0u32, 0u32, 16_777_215u32)).unwrap_or(0u32)
+    let r = Transfer.default()
+    let terms = ReleaseTerms.default()
+    if id != 0u32 {
+        for i in 0u64..s.transfers.len() {
+            if s.transfers[i].transfer.event == id {
+                r = s.transfers[i].transfer
+                terms = s.transfers[i].terms
+                break
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("found", jbool(r.event != 0u32))
+    o.put("event", ju32(r.event))
+    o.put("source", ju32(r.source))
+    o.put("destination", ju32(r.destination))
+    o.put("stamp", ju32(r.stamp))
+    o.put("tick", ju32(r.tick))
+    o.put("debited", jf32(r.debited))
+    o.put("credited", jf32(r.credited))
+    o.put("spill", jf32(r.spill))
+    o.put("duplicates", ju32(r.duplicates))
+    o.put("gate", ju32(terms.gate))
+    o.put("requested", jf32(terms.requested))
+    o.put("spillAllowed", jbool(terms.spill_allowed))
+    o.build()
+}
+
+priv fn FluidsState.query_field_at(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let id = (try arg_optional_id(args, "id")).unwrap_or(0u32)
+    let point = (try arg_vec3(args, "point", ZERO, -10_000.0f32, 10_000.0f32)).unwrap_or(ZERO)
+    let valid = false
+    let acc = ZERO
+    let h = 0.0f32
+    let b = 0.0f32
+    let time = 0u32
+    if idx_opt is .Some(i) {
+        let r = s.regions[i]
+        time = r.domain.time
+        if r.domain.id != 0u32 && r.domain.mode != MODE_VISUAL {
+            let has_id = id == 0u32
+            if !has_id {
+                for fi in 0u64..r.fields.len() {
+                    if r.fields[fi].id == id { has_id = true; break }
+                }
+            }
+            if has_id {
+                valid = true
+                let (a_loc, hv, dv) = r.isolated(r.domain.local(point), ZERO, r.domain.time, id)
+                acc = rot(r.domain.q, a_loc)
+                h = hv
+                b = dv
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("found", jbool(valid))
+    o.put("tick", ju32(time))
+    o.put("acceleration", jvec3(acc))
+    o.put("heat", jf32(h))
+    o.put("density", jf32(b))
+    o.build()
+}
+
+priv fn FluidsState.query_visibility(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let start = (try arg_vec3(args, "start", ZERO, -10_000.0f32, 10_000.0f32)).unwrap_or(ZERO)
+    let end = (try arg_vec3(args, "end", ZERO, -10_000.0f32, 10_000.0f32)).unwrap_or(ZERO)
+    let steps = (try arg_u32(args, "steps", 8u32, 1u32, 32u32)).unwrap_or(8u32)
+    let delta = v_sub(end, start)
+    let ds = v_len(delta) / steps.to_f32()
+    let tau = 0.0f32
+    let found = idx_opt is .Some(_)
+    let ok = false
+    let time = 0u32
+    if idx_opt is .Some(idx) {
+        let r = s.regions[idx]
+        time = r.domain.time
+        if r.domain.id != 0u32 && r.domain.mode != MODE_VISUAL && r.domain.solver < SOLVER_SHALLOW {
+            ok = true
+            for i in 0u32..steps {
+                let pt = v_add(start, v_mul(delta, (i.to_f32() + 0.5f32) / steps.to_f32()))
+                tau = tau + sample_region_ref(r, pt).d * r.mat.extinction * ds
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("found", jbool(found))
+    o.put("available", jbool(ok))
+    o.put("transmittance", jf32(transmission(tau)))
+    o.put("opticalDepth", jf32(tau))
+    o.put("samples", ju32(if ok { steps } else { 0u32 }))
+    o.put("tick", ju32(time))
+    o.build()
+}
+
+priv fn FluidsState.query_flux(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let axis_raw = (try arg_vec3(args, "axis", [1.0f32, 0.0f32, 0.0f32], -1.0f32, 1.0f32)).unwrap_or([1.0f32, 0.0f32, 0.0f32])
+    let axis = v_unit(axis_raw)
+    let extent = (try arg_vec3(args, "extent", [1.0f32, 1.0f32, 0.0f32], 0.0f32, 10_000.0f32)).unwrap_or([1.0f32, 1.0f32, 0.0f32])
+    let center = (try arg_vec3(args, "center", ZERO, -10_000.0f32, 10_000.0f32)).unwrap_or(ZERO)
+    let up = if std.f32.abs(axis[1u64]) < 0.9f32 { [0.0f32, 1.0f32, 0.0f32] } else { [1.0f32, 0.0f32, 0.0f32] }
+    let tangent = v_unit(v_cross(axis, up))
+    let other = v_cross(tangent, axis)
+    let area = extent[0u64] * extent[1u64]
+    let found = idx_opt is .Some(_)
+    let ok = false
+    let rate = 0.0f32
+    let time = 0u32
+    if idx_opt is .Some(idx) {
+        let r = s.regions[idx]
+        time = r.domain.time
+        if r.domain.id != 0u32 && r.domain.mode != MODE_VISUAL && v_len(axis) > 0.9f32 {
+            ok = true
+            for j in 0u32..16u32 {
+                let p = v_add(
+                    center,
+                    v_add(
+                        v_mul(tangent, extent[0u64] * (((j % 4u32).to_f32() + 0.5f32) * 0.25f32 - 0.5f32)),
+                        v_mul(other, extent[1u64] * (((j / 4u32).to_f32() + 0.5f32) * 0.25f32 - 0.5f32)),
+                    ),
+                )
+                let sp = sample_region_ref(r, p)
+                let weight = if r.domain.solver < SOLVER_SHALLOW {
+                    sp.d
+                } else if r.domain.solver == SOLVER_SHALLOW {
+                    if sp.wet { 1.0f32 } else { 0.0f32 }
+                } else {
+                    sp.occupancy
+                }
+                rate = rate + v_dot(axis, sp.v) * area / 16.0f32 * weight
+            }
+        }
+    }
+    let o = JObj.new()
+    o.put("found", jbool(found))
+    o.put("available", jbool(ok))
+    o.put("rate", jf32(rate))
+    o.put("area", jf32(area))
+    o.put("samples", ju32(if ok { 16u32 } else { 0u32 }))
+    o.put("tick", ju32(time))
+    o.build()
+}
+
+priv fn FluidsState.query_contact(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let id = (try arg_id(args, "id", 1u32)).unwrap_or(0u32)
+    let sns = Sensor.default()
+    let time = 0u32
+    if idx_opt is .Some(idx) {
+        let r = s.regions[idx]
+        time = r.domain.time
+        if r.domain.id != 0u32 && r.domain.mode != MODE_VISUAL {
+            for si in 0u64..r.sensors.len() {
+                if r.sensors[si].id == id && !r.sensors[si].geo.missing {
+                    sns = r.sensors[si].clone_val()
+                    break
+                }
+            }
+        }
+    }
+    let x = sns.geo.half[0u64]
+    let y = sns.geo.half[1u64]
+    let z = sns.geo.half[2u64]
+    let o = JObj.new()
+    o.put("found", jbool(sns.id != 0u32))
+    o.put("id", ju32(sns.id))
+    o.put("tick", ju32(time))
+    o.put("fraction", jf32(sns.fraction))
+    o.put("displaced", jf32(8.0f32 * x * y * z * sns.fraction))
+    o.put("area", jf32(8.0f32 * (x * y + x * z + y * z) * sns.fraction))
+    o.put("active", jbool(sns.active))
+    o.put("event", ju32(sns.event))
+    o.put("eventTick", ju32(sns.stamp))
+    o.put("enters", ju32(sns.enters))
+    o.put("exits", ju32(sns.exits))
+    o.put("samples", ju32(if sns.id != 0u32 { 27u32 } else { 0u32 }))
+    o.build()
+}
+
+priv fn FluidsState.query_sample(s: FluidsState, args: std.json.Value, batch: bool) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let a = match idx_opt { .Some(i) => s.regions[i].domain, .None => Domain.default() }
+    let o = JObj.new()
+    put_head_fields(mut o, a, s.tick)
+    if batch {
+        let pts: [[f32; 3]; 4] = [ZERO, ZERO, ZERO, ZERO]
+        if jget(args, "points") is .Some(pv) {
+            if pv is .List { items } {
+                let n = min_u64(items.len(), 4u64)
+                for i in 0u64..n {
+                    if items[i] is .List { items: v3 } {
+                        if v3.len() == 3u64 {
+                            pts[i] = [
+                                (v3[0u64].as_f64() ?? 0.0).to_f32(),
+                                (v3[1u64].as_f64() ?? 0.0).to_f32(),
+                                (v3[2u64].as_f64() ?? 0.0).to_f32(),
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        let sp: [SamplePoint; 4] = [SamplePoint.default(), SamplePoint.default(), SamplePoint.default(), SamplePoint.default()]
+        if idx_opt is .Some(idx) {
+            for i in 0u64..4u64 { sp[i] = sample_region_ref(s.regions[idx], pts[i]) }
+        }
+        let l_in = Vec.with_capacity<std.json.Value>(4u64)
+        let l_av = Vec.with_capacity<std.json.Value>(4u64)
+        let l_wt = Vec.with_capacity<std.json.Value>(4u64)
+        let l_sy = Vec.with_capacity<std.json.Value>(4u64)
+        let l_dm = Vec.with_capacity<std.json.Value>(4u64)
+        let l_fl = Vec.with_capacity<std.json.Value>(4u64)
+        let l_dn = Vec.with_capacity<std.json.Value>(4u64)
+        let l_cn = Vec.with_capacity<std.json.Value>(4u64)
+        let l_ht = Vec.with_capacity<std.json.Value>(4u64)
+        let l_oc = Vec.with_capacity<std.json.Value>(4u64)
+        let l_pr = Vec.with_capacity<std.json.Value>(4u64)
+        let l_bd = Vec.with_capacity<std.json.Value>(4u64)
+        let l_sd = Vec.with_capacity<std.json.Value>(4u64)
+        let l_cl = Vec.with_capacity<std.json.Value>(4u64)
+        for i in 0u64..4u64 {
+            l_in.push(jbool(sp[i].inside))
+            l_av.push(ju32(sp[i].mask))
+            l_wt.push(jbool(sp[i].wet))
+            l_sy.push(jf32(sp[i].y))
+            l_dm.push(jf32(sp[i].depth))
+            l_fl.push(jvec3(sp[i].v))
+            l_dn.push(jf32(sp[i].rho))
+            l_cn.push(jf32(sp[i].d))
+            l_ht.push(jf32(sp[i].heat))
+            l_oc.push(jf32(sp[i].occupancy))
+            l_pr.push(jf32(sp[i].pressure))
+            l_bd.push(jf32(sp[i].bed))
+            l_sd.push(jbool(sp[i].solid))
+            l_cl.push(jbool(sp[i].clipped))
+        }
+        o.put("inside", jlist(move l_in))
+        o.put("available", jlist(move l_av))
+        o.put("wet", jlist(move l_wt))
+        o.put("surfaceY", jlist(move l_sy))
+        o.put("depthM", jlist(move l_dm))
+        o.put("flow", jlist(move l_fl))
+        o.put("density", jlist(move l_dn))
+        o.put("concentration", jlist(move l_cn))
+        o.put("heat", jlist(move l_ht))
+        o.put("occupancy", jlist(move l_oc))
+        o.put("pressure", jlist(move l_pr))
+        o.put("bedY", jlist(move l_bd))
+        o.put("solid", jlist(move l_sd))
+        o.put("clipped", jlist(move l_cl))
+    } else {
+        let pt = (try arg_vec3(args, "point", ZERO, -10_000.0f32, 10_000.0f32)).unwrap_or(ZERO)
+        let sp = match idx_opt { .Some(idx) => sample_region_ref(s.regions[idx], pt), .None => SamplePoint.default() }
+        o.put("inside", jbool(sp.inside))
+        o.put("available", ju32(sp.mask))
+        o.put("wet", jbool(sp.wet))
+        o.put("surfaceY", jf32(sp.y))
+        o.put("depthM", jf32(sp.depth))
+        o.put("flow", jvec3(sp.v))
+        o.put("density", jf32(sp.rho))
+        o.put("concentration", jf32(sp.d))
+        o.put("heat", jf32(sp.heat))
+        o.put("occupancy", jf32(sp.occupancy))
+        o.put("pressure", jf32(sp.pressure))
+        o.put("bedY", jf32(sp.bed))
+        o.put("solid", jbool(sp.solid))
+        o.put("clipped", jbool(sp.clipped))
+    }
+    o.build()
+}
+
+priv fn FluidsState.query_slice(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let a = match idx_opt { .Some(i) => s.regions[i].domain, .None => Domain.default() }
+    let start = (try arg_u32(args, "start", 0u32, 0u32, 4_294_967_295u32)).unwrap_or(0u32).to_u64()
+    let parcels = (try arg_bool(args, "particles", false)).unwrap_or(false)
+    let total = if parcels { a.count } else { a.cells }
+    let end = min_u64(start + 16u64, total)
+    let values = Vec.with_capacity<std.json.Value>(16u64)
+    let detail_rows = Vec.with_capacity<std.json.Value>(16u64)
+    for j in 0u64..16u64 {
+        let i = start + j
+        if idx_opt is .Some(idx) {
+            if i < end {
+                if parcels {
+                    let p = s.regions[idx].parcels[i]
+                    values.push(jvec4(pack(p.x, p.m)))
+                    detail_rows.push(jvec4(pack(p.v, p.age)))
+                } else {
+                    let c = s.regions[idx].cells[i]
+                    values.push(jvec4(pack(c.v, c.d)))
+                    detail_rows.push(jvec4([c.h, c.p, c.bed, c.solid]))
+                }
+                continue
+            }
+        }
+        values.push(jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+        detail_rows.push(jvec4([0.0f32, 0.0f32, 0.0f32, 0.0f32]))
+    }
+    let o = JObj.new()
+    put_head_fields(mut o, a, s.tick)
+    o.put("count", ju32(sat_sub_u64(end, start).to_u32()))
+    o.put("next", ju32(end.to_u32()))
+    o.put("more", jbool(end < total))
+    o.put("values", jlist(move values))
+    o.put("detail", jlist(move detail_rows))
+    o.build()
+}
+
+priv fn FluidsState.query_volume(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let a = match idx_opt { .Some(i) => s.regions[i].domain, .None => Domain.default() }
+    let stats = match idx_opt { .Some(i) => s.regions[i].stats, .None => Diagnostics.default() }
+    let valid = a.id != 0u32 && a.mode != MODE_VISUAL
+    let ok = valid && a.solver >= SOLVER_SHALLOW
+    let b = match idx_opt {
+        .Some(i) => if ok { s.regions[i].ledger } else { Ledger.default() }
+        .None => Ledger.default()
+    }
+    let o = JObj.new()
+    put_head_fields(mut o, a, s.tick)
+    o.put("liquid", jbool(ok))
+    o.put("initial", jf32(b.initial.to_f32()))
+    o.put("contained", jf32(b.contained.to_f32()))
+    o.put("reservoir", jf32(b.reservoir.to_f32()))
+    o.put("transit", jf32(if a.solver >= SOLVER_FLIP2D { (b.contained - b.reservoir).to_f32() } else { 0.0f32 }))
+    o.put("emitted", jf32(b.emitted.to_f32()))
+    o.put("returned", jf32(b.returned.to_f32()))
+    o.put("requested", jf32(b.requested.to_f32()))
+    o.put("admitted", jf32(b.admitted.to_f32()))
+    o.put("removed", jf32(b.removed.to_f32()))
+    o.put("overflow", jf32(b.overflow.to_f32()))
+    o.put("escaped", jf32(b.escaped.to_f32()))
+    o.put("displaced", jf32(b.displaced.to_f32()))
+    o.put("transferIn", jf32(b.transfer_in.to_f32()))
+    o.put("transferOut", jf32(b.transfer_out.to_f32()))
+    o.put("numericalLoss", jf32(b.loss.to_f32()))
+    o.put("meanDepth", jf32(if a.solver == SOLVER_SHALLOW && a.size[0u64] * a.size[2u64] > 0.0f32 {
+        b.contained.to_f32() / (a.size[0u64] * a.size[2u64])
+    } else { 0.0f32 }))
+    o.put("particles", ju32(stats.particles))
+    o.put("wetCells", ju32(stats.active))
+    o.build()
+}
+
+priv fn FluidsState.query_inspect(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let has_reg = idx_opt is .Some(_)
+    let a = match idx_opt { .Some(i) => s.regions[i].domain, .None => Domain.default() }
+    let valid = a.id != 0u32 && a.mode != MODE_VISUAL
+    let source_id = (try arg_optional_id(args, "source")).unwrap_or(0u32)
+    let src = Source.default()
+    if idx_opt is .Some(idx) {
+        if source_id != 0u32 {
+            for si in 0u64..s.regions[idx].sources.len() {
+                if s.regions[idx].sources[si].id == source_id {
+                    src = s.regions[idx].sources[si].clone_val()
+                    break
+                }
+            }
+        }
+    }
+    let mat = match idx_opt {
+        .Some(i) => s.regions[i].mat
+        .None => {
+            let m = MaterialProps.default()
+            m.density = 0.0f32; m.viscosity = 0.0f32; m.extinction = 0.0f32
+            m
+        }
+    }
+    let b = match idx_opt { .Some(i) => s.regions[i].boundary, .None => Boundary.default() }
+    let o = JObj.new()
+    put_head_fields(mut o, a, s.tick)
+    o.put("center", jvec3(a.center))
+    o.put("size", jvec3(a.size))
+    o.put("rotation", jvec4(if has_reg { a.q } else { IDENTITY_Q }))
+    o.put("active", jbool(has_reg))
+    o.put("particleCapacity", ju32(a.count.to_u32()))
+    o.put("iterations", ju32(a.iterations))
+    o.put("maxSubsteps", ju32(a.max_steps))
+    o.put("interval", ju32(a.interval))
+    o.put("maxSpeed", jf32(a.limit))
+    o.put("work", ju32(a.work))
+    o.put("channels", ju32(if valid { solver_channels(a.solver) } else { 0u32 }))
+    o.put("sourceFound", jbool(src.id != 0u32))
+    o.put("flowM3s", jf32(src.rate))
+    o.put("sourcePosition", jvec3(src.geo.center))
+    o.put("sourceVelocity", jvec3(src.geo.velocity))
+    o.put("sourceActive", jbool(src.active))
+    o.put("drain", jbool(src.drain))
+    o.put("sourceRequested", jf32(src.requested.to_f32()))
+    o.put("sourceAdmitted", jf32(src.admitted.to_f32()))
+    o.put("sourceRemoved", jf32(src.removed.to_f32()))
+    o.put("sourceOverflow", jf32(src.overflow.to_f32()))
+    o.put("density", jf32(mat.density))
+    o.put("viscosity", jf32(mat.viscosity))
+    o.put("extinction", jf32(mat.extinction))
+    o.put("provider", ju32(b.provider))
+    o.put("stamp", ju32(b.stamp))
+    o.put("wind", jvec3(b.wind))
+    o.put("openFaces", ju32(a.open))
+    o.put("frameVelocity", jvec3(a.frame))
+    o.put("cached", jbool(a.cache_tick != 0u32))
+    o.put("cacheTick", ju32(a.cache_tick))
+    o.put("surfaceOwner", ju32(if b.provider >= 3u32 { b.provider } else if a.solver >= SOLVER_SHALLOW { 1u32 } else { 0u32 }))
+    o.put("buoyancyOwner", ju32(if b.provider >= 3u32 { b.provider } else { 0u32 }))
+    o.build()
+}
+
+priv fn FluidsState.query_profile(s: FluidsState, args: std.json.Value) -> std.json.Value {
+    let idx_opt = s.region_idx_for(args)
+    let a = match idx_opt { .Some(i) => s.regions[i].domain, .None => Domain.default() }
+    let valid = a.id != 0u32 && a.mode != MODE_VISUAL
+    let stats = match idx_opt { .Some(i) => s.regions[i].stats, .None => Diagnostics.default() }
+    let o = JObj.new()
+    put_head_fields(mut o, a, s.tick)
+    o.put("activeCells", ju32(stats.active))
+    o.put("solidCells", ju32(stats.solids))
+    o.put("particleCount", ju32(stats.particles))
+    o.put("reseeded", ju32(stats.reseeded))
+    o.put("rejected", ju32(stats.rejected))
+    o.put("substeps", ju32(a.substeps))
+    o.put("clipped", ju32(stats.clipped))
+    o.put("saturated", ju32(stats.saturated))
+    o.put("residual", jf32(stats.residual))
+    o.put("divergence", jf32(stats.divergence))
+    o.put("maxVelocity", jf32(stats.peak))
+    o.put("work", ju32(a.work))
+    o.put("steps", ju32(stats.steps))
+    o.put("stateBytes", ju32(s.estimated_state_bytes()))
+    o.put("channelBytes", ju32(s.published_bytes()))
+    o.put("fieldBytes", ju32(s.coarse_flow_bytes()))
+    o.put("lightBytes", ju32(GPU_LIGHT_BYTES))
+    o.put("missingBody", ju32(stats.missing))
+    o.put("unavailable", ju32(if valid { 127u32 & (~solver_channels(a.solver)) } else { 127u32 }))
+    o.build()
+}

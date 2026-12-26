@@ -67,6 +67,45 @@ for(const lazy of [false,true])for(const planar of [false,true]){
     assert.equal(observed.sequence,3)
   })
 }
+test('what a hand holds is in the frames, and in no picture that somebody asks for',async()=>{
+  const holds=url(`
+    export const drawn=[]
+    export class Game{advance_profiled(){}tick(){return 1}ledger(){return '{}'}events(){return '[]'}}
+    export class Renderer{
+      draw(g,text){drawn.push(JSON.parse(text).held?.[0].id??null);return true}
+      report(){return JSON.stringify({frame:drawn.length})}
+      frame_number(){return drawn.length}
+      async resolvedSamples(){return JSON.stringify({gpuFrame:drawn.length,samples:[]})}
+    }
+    export class PlanarRenderer{draw(){return true}}`)
+  const module=[
+    `import {parentPort} from 'node:worker_threads'
+     globalThis.postMessage=()=>{}
+     import {drawn,Game,Renderer,PlanarRenderer} from './player.js'
+     let g,renderer,width=640,height=360,scale=1,fixedProducts=true,source={scene:{entities:[]}},suspended=false
+     async function start(){g=new Game()}
+     async function render(){renderer.draw(g,'{"alpha":0.5,"seconds":0.11}');postMessage({type:'frame',tick:1})}`,
+    observer,
+    `await start();renderer=new Renderer()
+     const frame=()=>render({liveEdit:{held:[{id:'desk'}]}})
+     await frame()
+     let done=false
+     const asked=globalThis.__observeFrame({parts:[],hdrPoints:[[.5,.5]]}).then(v=>{done=true;return v})
+     let frames=0
+     while(!done&&frames<50){await frame();frames++;await new Promise(r=>setTimeout(r,1))}
+     const value=await asked
+     await new Promise(r=>setTimeout(r,300))
+     await frame()
+     parentPort.postMessage({drawn,frames,hdr:value.hdr})`,
+  ].join('\n').replaceAll("'./player.js'",JSON.stringify(holds))
+  const worker=new Worker(new URL(url(module)))
+  const [{drawn,frames,hdr}]=await once(worker,'message')
+  assert.ok(frames>=8&&frames<50,'it waits for some frames without the hand: '+frames)
+  assert.deepEqual([drawn[0],drawn.at(-1)],['desk','desk'])
+  assert.ok(drawn.slice(1,-1).every(id=>id===null));assert.deepEqual(hdr.samples,[])
+  await worker.terminate()
+})
+
 test('development swaps serialize with frames, preserve the prior build on rejection and follow seeks',async()=>{
   const module=[
     `import {parentPort} from 'node:worker_threads'

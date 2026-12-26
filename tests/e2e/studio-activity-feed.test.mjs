@@ -29,14 +29,16 @@ const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)))
 
 function resolveEngineBin() {
   const candidates = [
+    process.env.PE_BIN,
     process.env.ENGINE_BIN,
-    ...(process.platform === 'win32' ? ['target/debug/engine.exe', 'target/release/engine.exe'] :
-      ['target/debug/engine', 'target/release/engine', 'engine']).map(file => path.join(ROOT, file)),
+    ...(process.platform === 'win32'
+      ? ['pe.exe', 'target/release/engine.exe', 'target/debug/engine.exe']
+      : ['pe', 'target/release/engine', 'target/debug/engine', 'engine']).map(file => path.join(ROOT, file)),
   ].filter(Boolean)
   for (const c of candidates) {
     if (fsSync.existsSync(c)) return c
   }
-  throw new Error('Could not find compiled engine binary; run cargo build -p pe')
+  throw new Error('Could not find compiled pe binary; run ./scripts/build.sh')
 }
 
 async function runRealPe(engineBin, stateDir, args, session = null) {

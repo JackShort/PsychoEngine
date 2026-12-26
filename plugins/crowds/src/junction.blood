@@ -1,0 +1,154 @@
+/// Planar two-way pedestrian crossing arbitration for paired one-way strips.
+/// Protected entry/exit limits derive from the swept disks of both full column arrays.
+/// Pairs arbitrate on the committed tick before either strip advances, ensuring safe
+/// draining and alternating contested turns.
+/// 1:1 port of `plugins/crowds/src/junction.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+@derive(Copy, Eq, Show)
+pub struct Arm {
+    pub zone: u32
+    pub other: u32
+    pub closed: u32
+    pub grant: u32
+    pub trigger: f32
+    pub lo: f32
+    pub hi: f32
+    pub entered: u32
+    pub exited: u32
+    pub grants: u32
+    pub demand: u32
+    pub waiting: u32
+    pub oldest: u32
+    pub peak: u32
+    pub checks: u32
+}
+
+pub fn Arm.default() -> Arm {
+    Arm {
+        zone: 0u32, other: 0u32, closed: 0u32, grant: 0u32
+        trigger: 0.0f32, lo: 0.0f32, hi: 0.0f32
+        entered: 0u32, exited: 0u32, grants: 0u32
+        demand: 0u32, waiting: 0u32, oldest: 0u32, peak: 0u32, checks: 0u32
+    }
+}
+
+@deterministic
+@inline
+pub fn Arm.ready(a: Arm) -> bool {
+    a.demand > 0u32 && a.closed == 0u32
+}
+
+@deterministic
+pub fn Arm.reset(mut a: Arm) {
+    a.demand = 0u32
+    a.waiting = 0u32
+    a.oldest = 0u32
+    a.checks = 0u32
+}
+
+@deterministic
+pub fn Arm.observe(mut a: Arm, before: f32, record_in: [f32; 4], clear: bool) -> [f32; 4] {
+    let record = record_in
+    a.checks = a.checks + 1u32
+    let after = record[0u64]
+    if before <= a.lo && after > a.lo {
+        a.entered = a.entered + 1u32
+        record[3u64] = 0.0f32
+    }
+    if before < a.hi && after >= a.hi {
+        a.exited = a.exited + 1u32
+    }
+    if after >= a.trigger && after <= a.lo && clear {
+        a.demand = a.demand + 1u32
+        if a.grant == 0u32 && record[1u64] < 0.018f32 {
+            // While held, count waiting ticks negatively in the unused arrival slot.
+            let next_wait = record[3u64] - 1.0f32
+            record[3u64] = if next_wait > -16_777_216.0f32 { next_wait } else { -16_777_216.0f32 }
+            let w_ticks = (-record[3u64]).to_u32()
+            a.oldest = u32_max(a.oldest, w_ticks)
+            a.peak = u32_max(a.peak, a.oldest)
+            a.waiting = a.waiting + 1u32
+            return record
+        }
+    }
+    record[3u64] = 0.0f32
+    record
+}
+
+@derive(Copy, Eq, Show)
+pub struct Zone {
+    pub pair: [u32; 2]
+    pub center: [f32; 3]
+    pub clearance: f32
+    pub quantum: u32
+    pub owner: u32
+    pub token: u32
+    pub elapsed: u32
+    pub draining: u32
+    pub baseline: u32
+    pub previous: u32
+}
+
+pub fn Zone.default() -> Zone {
+    Zone {
+        pair: [0u32, 0u32]
+        center: ZERO
+        clearance: 0.0f32
+        quantum: 0u32
+        owner: 0u32
+        token: 0u32
+        elapsed: 0u32
+        draining: 0u32
+        baseline: 0u32
+        previous: 0u32
+    }
+}
+
+@deterministic
+pub fn Zone.decide(mut z: Zone, mut arms: [Arm]) {
+    let a = z.pair[0u64]
+    let b = z.pair[1u64]
+    if a == 0u32 || b == 0u32 { return }
+    let ia = (a - 1u32).to_u64()
+    let ib = (b - 1u32).to_u64()
+    let ready_a = arms[ia].ready()
+    let ready_b = arms[ib].ready()
+    if z.owner != 0u32 {
+        let own = arms[(z.owner - 1u32).to_u64()]
+        let contested = if z.owner == a { ready_b } else { ready_a }
+        // Never interrupt a traveller already inside; under contention admit at least one.
+        if !own.ready() || (contested && z.elapsed >= z.quantum && own.entered > z.baseline) {
+            z.draining = 1u32
+        }
+        if z.draining != 0u32 && own.entered == own.exited {
+            z.previous = z.owner
+            z.owner = 0u32
+            z.draining = 0u32
+            z.elapsed = 0u32
+        }
+    }
+    if z.owner == 0u32 {
+        z.owner = if ready_a && ready_b {
+            if z.previous == a { b } else { a }
+        } else if ready_a {
+            a
+        } else if ready_b {
+            b
+        } else {
+            0u32
+        }
+        if z.owner != 0u32 {
+            z.token = z.token + 1u32
+            let oi = (z.owner - 1u32).to_u64()
+            z.baseline = arms[oi].entered
+            arms[oi].grants = arms[oi].grants + 1u32
+        }
+    }
+    if z.owner != 0u32 {
+        z.elapsed = u32_sat_add(z.elapsed, 1u32)
+    }
+    arms[ia].grant = if z.owner == a && z.draining == 0u32 { 1u32 } else { 0u32 }
+    arms[ib].grant = if z.owner == b && z.draining == 0u32 { 1u32 } else { 0u32 }
+}

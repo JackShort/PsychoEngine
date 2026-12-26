@@ -2,7 +2,7 @@
 
 # Psycho Engine
 
-An agent-first engine for **games, real-time simulation, and film**. Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Psycho Engine builds, simulates, and renders the rest.
+An agent-first **Venom and WebGPU** engine for **games, real-time simulation, and film**. Agents author scenes and gameplay in confined pure-Venom scripts (`pe run *.venom`). Psycho Engine compiles, simulates, and renders the rest.
 
 [Try the interactive bunker demo at psychoengine.ai](https://psychoengine.ai/) or [explore the source and run it locally](landing/bunker/).
 
@@ -10,21 +10,37 @@ An agent-first engine for **games, real-time simulation, and film**. Agents writ
 
 [![Psycho Engine Trailer](https://img.youtube.com/vi/1MDqYNEf3Xg/maxresdefault.jpg)](https://youtu.be/1MDqYNEf3Xg)
 
-No visual editor, no cloud service, no arbitrary host code: agents get a confined language, transactional revisions, warm WebGPU previews, and one deterministic 60 Hz 3D world with three outputs:
+No visual editor, no cloud service, no arbitrary host code: agents get compile-time confined Venom scripts (`caps: []` + `@deterministic` + `--fuel`), transactional revisions, warm WebGPU previews, and one bit-exact deterministic 60 Hz 3D world with three outputs:
 
-- **Play it** — real-time WebGPU games exported as standalone static browser builds (interpolated up to 120 FPS; no backend or LLM required).
-- **Simulate it** — faster-than-real-time headless physics, counterfactual forks (`run.fork`, `run.intervene`), and telemetry sweeps (`run.measure`).
+- **Play it** — real-time WebGPU games exported as standalone static browser builds (100% pure-Venom `wasm32` with `0` host imports, interpolated up to 120 FPS; no backend or LLM required) or native `SDL3` + `wgpu-native` desktop apps.
+- **Simulate it** — faster-than-real-time headless physics (`SimPool` spin-then-park solver), counterfactual forks (`run.fork`, `run.intervene`), and telemetry sweeps (`run.measure`).
 - **Film it** — 24 FPS multi-shot virtual production with lens/DoF/shutter control, shot lighting, actor direction, and linear OpenEXR + stereo WAV masters.
 
-Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
+**Shipping platform matrix:** `macos-arm64` (Apple Silicon), Linux `x86_64` / `arm64` (glibc), `windows-x64`, and browser `wasm32` WebGPU. *(macOS Intel and static Linux `musl` are not targeted.)*
 
 [Live runtime inspection](docs/live.md): discover running development worlds, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin guide](PLUGINS.md).
 
 Psycho Engine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
 
+## Venom Architecture & Verified Footprint
+
+Psycho Engine runs on the **Venom v4** compiler toolchain (`~/.blood/bin/venom`, source fork of `anomalyco/blood` at `/Users/aster/Documents/venom`) across a **51-package workspace** at repo root ([`workspace.blood`](workspace.blood)) (`386,722` LOC Pure Venom retiring ~711k LOC of legacy Rust), preserving all **234 `.wgsl` shaders** (`58` core render shaders in `packages/render/shaders/`, `1` material stdlib in `packages/world/shaders/stdlib.wgsl`, and `175` plugin shaders under `plugins/*/`), `web/` host modules, and bit-exact 60 Hz determinism across native and browser `wasm32`:
+
+- **Core & Plugins (`packages/*`, `plugins/*`):** 100% pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI) with `--fp-strict` IEEE-754 determinism, `@deterministic` effect enforcement, `--fuel` step metering, `@pod`/`@gpu_layout` + `@derive(abi.Wgsl)` lockstep, `@component`/`@state`/`@world_coord` floating-origin rebasing, `@derive(std.SoA4)` + `SimPool` parallel physics, and all **22/22 compiled Tier 1 plugins**, **6/6 pure-Venom Tier 2 kits (`pe-kits`)**, **4/4 shipped example games (`pe-examples`)**, and **`pe-verify`** (finite-state model checking + shrinking PBT).
+- **Pure-Venom Scripting (`packages/pe-script/`):** Retires Psychoscript completely in favor of Baku-style `pe run *.venom` scripting — boilerplate-free `.venom` modules compiled into BLAKE3-cached `cdylib`s (`.dylib`/`.so`/`.dll`) with `world.ScriptAbiTag` / `--state-type` layout guards, `dlopen`ed in-place under atomic `checkpoint()` + rollback, confined via `caps: []` + `@deterministic`, and bounded by deterministic `--fuel` loop-backedge step metering.
+- **Isolated Native FFI (`ffi/*`):** Thin `allow_ffi: true` C shims strictly for native `wgpu-native`, `SDL3`, author-only codecs, audited TLS/QUIC, and OS crash/SEH handlers — **zero FFI and zero Rust staticlibs on `wasm32`**.
+
+| Metric | Legacy Rust Baseline | Venom v4 (`blood/`) | Improvement |
+| --- | ---: | ---: | ---: |
+| `pe` CLI + MCP host (22/22 plugins, `macos-arm64`) | `103.47 MiB` | **`10.27 MiB`** | **`10.08×` smaller (`-90.1%`)** |
+| `player-web.wasm.br` (15 runtime plugins + full `render` + `interface`) | `4.42 MiB` (`392` host imports) | **`1.28 MiB`** (**`0` host imports**) | **`3.47×` smaller (`-71.2%`)** |
+| `player-desktop` (`SDL3` + `wgpu-native`, 15 runtime plugins) | — | **`6.86 MiB`** (`20.93 s` build) | Native Metal/Vulkan/D3D12 |
+| Cold `--release` build (`pe`) | `416 s` | **`56 s`** (warm `5.98 s`) | **`7.43×` faster (`-86.5%`)** |
+| Warm workspace typecheck (`venom check`) | `41.0 s` (`cargo check`) | **`1.81 s`** (cold `22.4 s`) | **`22.6×` faster warm** |
+
 ## Install
 
-Linux / macOS:
+Linux (`x86_64` / `arm64` glibc) / macOS (`arm64`):
 
 ```sh
 curl -fsSL https://github.com/JackShort/PsychoEngine/releases/latest/download/install.sh -o install.sh
@@ -47,18 +63,19 @@ See [install and version management](docs/install.md) for version pinning (`pe p
 Paste this to your agent:
 
 ```text
-Set up Psycho Engine, an agent-first Rust and WebGPU engine for games, simulation, and film
+Set up Psycho Engine, an agent-first Venom and WebGPU engine for games, simulation, and film
 (https://github.com/JackShort/PsychoEngine):
 1. Install it:
-   Linux/macOS:
+   Linux (x64/arm64 glibc) / macOS (arm64):
      curl -fsSL https://github.com/JackShort/PsychoEngine/releases/latest/download/install.sh -o install.sh && sh install.sh
-   Windows (PowerShell):
+   Windows (x64 PowerShell):
      Invoke-WebRequest -UseBasicParsing https://github.com/JackShort/PsychoEngine/releases/latest/download/install.ps1 -OutFile install.ps1; powershell -ExecutionPolicy Bypass -File .\install.ps1
    From a source checkout, run `./scripts/build.sh` and use `./pe` instead of `pe`.
 2. Add the skill: run `pe skill` and copy the returned `path` directory into
    your skills folder as `psychoengine`. Check that "psychoengine" is listed.
    If it's missing, refresh the skill list or ask the user to do so.
-3. Connect it: use the `pe` CLI, or add the stdio MCP server "psychoengine":
+3. Connect it: use the `pe` CLI (including `pe run <script.venom>`), or add the
+   stdio MCP server "psychoengine":
    {"mcpServers":{"psychoengine":{"command":"pe","args":["mcp"]}}}
    Point `command` to the full path to `pe` if the host does not inherit PATH.
    For OpenCode, use this global mcp.servers.psychoengine entry to share one
@@ -88,89 +105,84 @@ Set up Psycho Engine, an agent-first Rust and WebGPU engine for games, simulatio
    `render.sweep`, and `view.diagnose` run natively on the warm headless GPU
    worker with zero browser download; run `pe browser status` / `pe browser install`
    only when you need explicit browser parity, live browser sessions, or film).
-5. Learn it from the tool: `pe guide psychoengine`, `pe guide terrain`, `pe guide`,
+5. Learn it from the tool: `pe guide start`, `pe guide scripts`, `pe guide plugins`,
    `pe --help`, `pe search "<query>"`, `pe describe <command>`. Over MCP, call
-   `guide` with a topic (e.g. `{"topic":"preview"}`, `{"topic":"terrain"}`,
-   `{"topic":"gameplay"}`, `{"topic":"directing"}`), `search`, or `describe`.
+   `guide` with a topic, `search`, or `describe`.
 ```
 
-## Authoring and rendering
+## Authoring, scripting, and rendering
 
-A Rust host validates project edits, tracks transactional revisions on private session branches, compiles rules, and cooks assets. A WebAssembly player runs deterministic 60 Hz simulation (interpolated up to 120 FPS on screen), portable JSX UI, animation, audio, and WebGPU rendering. The same core runs faster-than-real-time headless routes and experiments (`run.step`, `run.fork`, `run.intervene`, `run.measure`), warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to run an exported game or simulation.
+The compiled **Venom** host (`targets/pe` + `packages/engine`) validates project edits, tracks transactional revisions on private session branches, compiles confined `.venom` scripts via `pe-script`, and cooks assets. A freestanding **pure-Venom WebAssembly player** (`targets/player-web`, `0` host imports) and **native `SDL3` + `wgpu-native` desktop player** (`targets/player-desktop`) run identical bit-exact 60 Hz simulation (interpolated up to 120 FPS on screen), portable UI (`interface`), animation, spatial audio, and WebGPU rendering through `pe-gpu-abi`. The same core runs faster-than-real-time headless routes and experiments (`run.step`, `run.fork`, `run.intervene`, `run.measure`), warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to run an exported game or simulation.
 
 Every mutation checks its base revision and requires a fresh `requestKey` (reuse a key only for an identical retry). Private branches isolate concurrent writers; `branch.merge` promotes changes to `main` and `workspace.sync` writes checked files to disk.
 
-### Review an edit in one script
+### Run a pure-Venom script (`pe run *.venom`)
 
-Put scene edits, camera captures, visual diffs, and rollbacks in a single `.psy` Psychoscript body and run it with `pe --session "$SID" script.run light.psy --key light-1`:
+Psychoscript is retired. Write boilerplate-free, compile-time confined `.venom` scripts (`caps: []`, `@deterministic`) exposing `pub fn run(state: str, input: str) -> Result<str, str>` (or `pub fn step(...)` for gameplay modules) and execute them directly with `./pe run`:
 
-```js
-const {scene, render} = studio()
-const shot = {camera: "camera", tick: 160, resolution: [960, 540]}
-const before = await render.capture(shot)
-await scene.update([{op: "game.set", field: "environment.sunStrength", value: 4.7}])
-const after = await render.capture(shot)
-const diff = await render.compare(before, after)
-await scene.undo()
-return {diff, revision: scene.snapshot()}
+```blood
+/// Confined pure-Venom script (`caps: []`, `@deterministic`, `--fuel` metered).
+@deterministic
+pub fn run(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    .Ok("{\"applied\":${input},\"sunStrength\":4.7}")
+}
 ```
 
-By default (`backend: "auto"`), captures run natively on a warm headless `psychoengine-player` GPU worker (Metal/Vulkan/D3D12) using lightweight revision staging (skipping full Wasm/Brotli sealing) and tiered in-place GPU hot-reloads across scripts, lighting, materials, models, and scenes—with zero Chromium download required. Pass `backend: "browser"` (or pin a `build` ID) when checking browser parity. Idle preview workers expire after three minutes, or release early with `render.close`. CLI results list PNG paths in `previews`; MCP attaches up to four inline JPEG thumbnails (plus inline PNGs for `terrain.inspect` topographic maps).
+```sh
+./pe run light.venom --state '{}' --input '{"sunStrength":4.7}'
+```
 
-Interactive `script.run` defaults to 10M steps and 64 MiB heap (up to 20M / 128 MiB). Use `script.submit` with `await checkpoint(pct, cursor)` for long generators (up to 500M steps / 512 MiB), then track or stop work with `job.status`, `job.wait`, and `job.cancel`. See [preview and authoring jobs](.agents/skills/psychoengine/references/preview.md).
+`pe-script` compiles `.venom` scripts into a **BLAKE3-cached native `cdylib`** (`.dylib` / `.so` / `.dll`), verifies layout compatibility via `world.ScriptAbiTag` / `--state-type`, hot-loads in-place with `dlopen` (sub-20 ms on warm cache hit), enforces deterministic **`--fuel` step budgets** (default 10M steps / 64 MiB heap interactive, up to 500M steps / 512 MiB for background `script.submit` jobs), and executes against an atomic `ProjectStore.checkpoint()` with automatic rollback on failure.
+
+For visual review inside a session, combine `scene.patch`, `render.capture`, `render.compare`, and `revision.revert` (or `script.run` / `script.submit`):
+
+```sh
+./pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key before-1
+./pe --session "$SID" scene.patch --base "$REV" --ops '[{"op":"game.set","field":"environment.sunStrength","value":4.7}]' --key light-1
+./pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key after-1
+```
+
+By default (`backend: "auto"`), captures run natively on the warm headless `psychoengine-player` GPU worker (Metal/Vulkan/D3D12) using lightweight revision staging (skipping full Wasm/Brotli sealing) and tiered in-place GPU hot-reloads across scripts, lighting, materials, models, and scenes—with zero Chromium download required. Pass `backend: "browser"` (or pin a `build` ID) when checking browser parity. Idle preview workers expire after three minutes, or release early with `render.close`. CLI results list PNG paths in `previews`; MCP attaches up to four inline JPEG thumbnails (plus inline PNGs for `terrain.inspect` topographic maps). See [preview and authoring jobs](.agents/skills/psychoengine/references/preview.md).
 
 ### Make and export a game
 
-Run [Echo](tests/fixtures/echo.psy) in a fresh directory to exercise the full pipeline — creating a blank project, adding a reverse-time copy mechanic with two pressure plates, assembling portable UI, playing native and browser test routes, and exporting a verified web player (hold Space, walk right with D, stop on the far switch, release Space):
+Verify the pure-Venom G12 `EchoGame` conformance suite (all 4 deterministic routes) directly from the CLI, or run the full project authoring-to-export pipeline:
 
 ```sh
-./scripts/with-env python3 scripts/author.py tests/fixtures/echo.psy --out target/my-echo --browser
-./pe verify target/my-echo/echo/dist/web
-./pe serve target/my-echo/echo/dist/web --port 4181
+./pe verify --echo
 ```
-
-`target/my-echo/author.json` records the session, revision, build, export path, input hashes, and checks with their results. Pass `ENGINE_STATE="$PWD/target/my-echo/state"` to continue that session, omit `--browser` for native routes alone, or pass `--preview` to keep builds in the project store.
-
-To defer browser testing, omit `--browser`, then run `./scripts/with-env python3 scripts/replay-routes.py --engine target/release/engine target/my-echo` with the original session and build. The script verifies both copies of the build, compares recorded commands, checks and final digests, and updates `author.json` only after every route agrees. Repeat the command to check the recorded results again without replaying completed routes.
 
 For direct CLI authoring:
 
 ```sh
-pe guide
-pe search "trigger a door"
-pe describe scene.patch
-pe project.create --path "$PWD/passage" --id passage --template blank --key create-passage
-pe session.open --project "$PWD/passage" --key open-passage
+./pe guide start
+./pe search "trigger a door"
+./pe describe scene.patch
+./pe project.create --path "$PWD/passage" --id passage --template blank --key create-passage
+./pe session.open --project "$PWD/passage" --key open-passage
 # Set SID from the returned session field.
-pe --session "$SID" session.attach
-pe --session "$SID" script.run build.psy --key first-pass
-pe --session "$SID" build.create --key build-passage
+./pe --session "$SID" session.attach
+./pe run build.venom --state '{}' --input '{"project":"passage"}'
+./pe --session "$SID" build.create --key build-passage
 # Set JOB from the returned id field.
-pe --session "$SID" job.wait "$JOB"
-pe --session "$SID" export.web dist/web --key export-passage
-pe verify "$PWD/passage/dist/web"
-pe serve "$PWD/passage/dist/web" --port 4180
+./pe --session "$SID" job.wait "$JOB"
+./pe --session "$SID" export.web dist/web --key export-passage
+./pe verify "$PWD/passage/dist/web"
+./pe serve "$PWD/passage/dist/web" --port 4180
 ```
 
-Inside any `script.run` body, `ctx.revision`, `ctx.input`, and `ctx.task` are available alongside `await call(name, args)` for public operations:
-
-```js
-const r = await call("scene.query", {component: "Light", limit: 4})
-return {revision: ctx.revision, lights: r}
-```
-
-For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe cook PROJECT --output dist/core`, or `pe export PROJECT --output dist/web`. An exported player runs on any static host with WebAssembly and JavaScript MIME types in a secure context; preserve paths and precompressed encodings, cache only build-specific files long-term, and keep projects, source assets, receipts, and dev services private. To ship a desktop program instead of a page, build the player once with `scripts/native.sh` and run `pe export PROJECT --target native --output dist/native`, or call `export.native` in a session. A Mac can also export for Windows: build with `scripts/native.sh --target windows-x64` and export with `--target windows-x64`. See the [native player](docs/native-player.md).
+For on-disk projects you can also run `pe dev.route PROJECT --route NAME`, `pe cook PROJECT --output dist/core`, `pe pack`, or `pe export PROJECT --output dist/web`. An exported player runs on any static host with WebAssembly and JavaScript MIME types in a secure context; preserve paths and precompressed encodings, cache only build-specific files long-term, and keep projects, source assets, receipts, and dev services private. To ship a desktop program instead of a page, build the native player once with `./scripts/native.sh` and run `pe export PROJECT --target native --output dist/native`, or call `export.native` in a session. A Mac can also export for Windows: build with `./scripts/native.sh --target windows-x64` and export with `--target windows-x64`. See the [native player](docs/native-player.md).
 
 ### Direct offline film
 
-Use `studio().film` in Psychoscript (or `film.direct` and `sequence.*` over CLI/MCP) to direct deterministic stills, multi-shot cuts, and encoded movies directly from any scene or recorded gameplay take:
+Use `film.direct` and `sequence.*` over CLI/MCP (or `pe-cinema` APIs in Venom scripts) to direct deterministic stills, multi-shot cuts, and encoded movies directly from any scene or recorded gameplay take:
 
-```js
-const {film} = studio()
-const shot = film.shot({camera: "camera", tick: 160, duration: 3, aperture: 2.8, focus: 8})
-const proof = await shot.preview()
-const still = await shot.still({quality: "master", resolution: "1080p"})
-return {plan: proof.plan, still}
+```sh
+./pe --session "$SID" film.direct --action still --camera camera --tick 160 --quality review --key still-1
+./pe --session "$SID" film.direct --action preview --camera camera --duration 2 --quality review --key proof-1
+./pe --session "$SID" film.direct --action render --from-preview "$PLAN" --format webm --wait-ms 0 --key deliver-1
+./pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
 ```
 
 Sequences support 36 mm lens and crop settings, keyframed camera rails, speed ramps, dissolves, 180° shutter multi-sample motion blur, multi-subject [focus solving](docs/cinema-focus.md), overhead [horizon stabilization](docs/cinema-motion.md), per-shot [key/rim/fill lighting](docs/cinema-lighting.md), and layered [actor poses, IK, and camera clearance](docs/cinema-actors.md) — without changing the recorded physics or continuity.
@@ -187,7 +199,7 @@ The OS user account is the local service boundary. Narrow access with `--root DI
 
 ### Plugins and asset provenance
 
-First-party plugins live in `plugins/` as Rust crates that are compiled into the engine and the players: VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, cinema, importers, navigation, network, NPCs, procedural content, 3D mesh terrain (`pe-terrain`), and interface. A project that doesn't use a plugin doesn't pay for it, and `pe build --custom` builds stripped players linking only the plugins a game uses. Kits in `kits/` hold portable gameplay libraries, prefabs and scenes. See the [plugin guide](PLUGINS.md).
+All **22 first-party Tier 1 plugins** live under `plugins/*` as pure-Venom packages (`caps: []`, zero `std.Unsafe`, zero FFI; preserved `.wgsl` shaders remain intact under `plugins/*/`): VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, navigation, NPCs, portable UI, networking, cinema, procedural content (`pe-pcg`), 3D mesh terrain (`pe-terrain`), importers, procedural modeler (`pe-modeler`), fluid studio (`pe-fluid-studio`), and light baker (`pe-light-baker`). A project that doesn't use a plugin doesn't pay for it, and `pe build --custom --plugins=...` emits pruned Venom targets linking only the plugins a game uses. Pure-Venom Tier 2 kits live in `packages/pe-kits/` (with manifests/assets in `kits/`). See the [plugin guide](PLUGINS.md).
 
 A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
 
@@ -195,14 +207,14 @@ Use [the Fab export audit](docs/fab.md#static-export-checks) to check the licens
 
 ## Example games
 
-The four example programs in `examples/programs/` include their Psychoscript, scenes, UI, and asset metadata.
+The four shipped example games are compiled in pure Venom (`caps: []`, `@deterministic`, bit-exact Native == Wasm32) in [`packages/pe-examples/`](packages/pe-examples/package.blood), alongside their scenes, UI, and asset metadata in `examples/`:
 
-| Game | Controls | Program |
+| Game | Controls | Pure-Venom Module |
 |---|---|---|
-| Periastron | Fly with WASD, track with F, fire with Space, boost with Shift. | [periastron.psy](examples/programs/periastron.psy) |
-| After Hours | Move with WASD. Hold Space or mouse button and release in the green zone. | [after-hours.psy](examples/programs/after-hours.psy) |
-| Witchlight | Walk with WASD, drag to look, run with Shift, hold Space at shrines. | [witchlight.psy](examples/programs/witchlight.psy) |
-| Low Signal | Move with WASD, drag to look, E at switches, Space for a brighter beam, Shift for quieter steps. | [low-signal.psy](examples/programs/low-signal.psy) |
+| Periastron | Fly with WASD, track with F, fire with Space, boost with Shift. | [periastron.blood](packages/pe-examples/src/periastron.blood) |
+| After Hours | Move with WASD. Hold Space or mouse button and release in the green zone. | [after_hours.blood](packages/pe-examples/src/after_hours.blood) |
+| Witchlight | Walk with WASD, drag to look, run with Shift, hold Space at shrines. | [witchlight.blood](packages/pe-examples/src/witchlight.blood) |
+| Low Signal | Move with WASD, drag to look, E at switches, Space for a brighter beam, Shift for quieter steps. | [low_signal.blood](packages/pe-examples/src/low_signal.blood) |
 
 Verify and serve any exported player or packaged collection locally with:
 
@@ -215,37 +227,44 @@ For the separately built reference collection, use `../outputs/play213` as the d
 
 ## Build from source
 
-Requires Cargo and Rust (`wasm32-unknown-unknown` target), matching `wasm-bindgen-cli`, and a C/C++ compiler. The checkout is pinned to Rust 1.99.1, `wasm-bindgen-cli` 0.2.130, and [our fork](https://github.com/JackShort/psychoscript/tree/engine) of Psychoscript 0.10.3, by commit in `Cargo.toml`. Local browser checks use Node 24.24, Playwright 1.62.1, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
+Requires the **Venom v4 toolchain** (`~/.blood/bin/venom`, built from `/Users/aster/Documents/venom`; override with `VENOM_BIN` / `BLOOD_STD_STORE`), `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / `wgpu-native` / OpenSSL libraries for native targets. **Zero Rust, Cargo, or `wasm-bindgen-cli` dependencies are required.** Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo install --locked wasm-bindgen-cli --version 0.2.130
-./scripts/build.sh
+./scripts/build.sh              # Build release Venom `pe` CLI + 0-import `player-web` Wasm player
+./scripts/wasm.sh               # Build freestanding `player-web` wasm32-unknown-unknown (.wasm / .wasm.br)
+./scripts/native.sh             # Build native `player-desktop` (SDL3 + wgpu-native) & headless preview worker
 ./pe doctor
 ./pe --version
 ```
 
-On Windows, install the Visual Studio C++ build tools and Python 3, and run these scripts in Git Bash. In PowerShell, use `target\release\engine.exe` in place of `./pe`.
+You can also invoke the Venom v4 compiler directly inside `blood/`:
+
+```sh
+venom load --stage-only .
+venom check --all-errors packages/ plugins/ ffi/ targets/
+venom lint packages/ plugins/ ffi/ targets/
+venom test --release packages/ plugins/ ffi/ targets/
+```
+
+On Windows (`windows-x64`), install the Visual Studio C++ build tools, Venom v4, and Python 3, and run the build scripts in Git Bash. In PowerShell, invoke the compiled `pe` executable in place of `./pe`.
 
 `./pe` wraps `scripts/with-env` to adapt paths to the checkout and existing toolchain caches without global installs. Point `NODE_LIB` at an existing `node_modules` containing Playwright (or install `package.json` devDependencies) and set `CHROMIUM` if overriding the browser binary. Hardware WebGPU requires a compatible browser, OS, and GPU adapter; CPU checks alone cannot verify image output or frame times. See [local distribution](docs/distribution.md) and [cross-builds](docs/cross-build.md) for release packaging.
 
 ### Run checks
 
 ```sh
-./scripts/check.sh              # Tier 1: Clippy correctness + strict contract lints, Rust tests, CPU Node/Python suites, manifest & privacy checks
-./scripts/check.sh --verify     # Isolated verify/ workspace: property-based (PBT) and stateful model-based (MBT) suites with shrinking
-./scripts/check.sh --headless   # Tier 1 + verify/ + release engine/Wasm build + headless CLI/MCP/daemon/SDK checks
+./scripts/check.sh              # Tier 1: Venom typecheck + lint (`blood/`), unit tests, CPU Node/Python suites, manifest & privacy checks
+./scripts/check.sh --verify     # Pure-Venom `pe-verify` suite: 8 exhaustive BFS models (5,378 states), 32 shrinking PBT properties (4,560 trials), 8 fail-first mutation gates
+./scripts/check.sh --headless   # Tier 1 + `pe-verify` + release `pe` & `player-web` build + headless CLI/MCP/daemon/SDK checks
 ./scripts/check.sh --gpu        # Tier 3: hardware WebGPU / Playwright browser acceptance suites
 python3 -B scripts/run-tests.py --list --tier unit-node --tier unit-py --tier e2e
 ```
 
-Tests are organized under [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Cargo tests default `ENGINE_STATE` into `target/test-state` via [.cargo/config.toml](.cargo/config.toml) so local runs stay isolated from live sessions. `run-tests.py` passes a test the arguments in its `run` field of the manifest, names the tests that it can't run without arguments of yours, and prints below a passed test what that test left out. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
+Tests are organized at the workspace root (`*_tests.blood`, `packages/pe-verify/`) and [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Local checks default `ENGINE_STATE` into `target/test-state` so test runs stay isolated from live sessions. `run-tests.py` passes a test the arguments in its `run` field of the manifest, names the tests that it can't run without arguments of yours, and prints below a passed test what that test left out. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
 
-The Rust tests of `render` and the plugins that open a graphics card of their own say so and are left out on a machine without one. With `PSYCHOENGINE_TESTS_NEED_GPU=1` they fail there instead. They always fail when there is a card that does not open. `WGPU_BACKEND=vulkan` or `dx12` picks the graphics interface.
+Tests that open a graphics card take turns via `card-turn` so a driver does not stall under concurrent devices across threads. One test process holds the card at a time, and at most four of its tests open devices together. A new test that opens an adapter calls `card_turn.take()` first, and one that starts a player calls `card_turn.take_all()`. See [card-turn](packages/card-turn/src/lib.blood). `venom test -p card-turn` needs no card. Games and the scripts in `tests/e2e` take no turn, so run those one at a time.
 
-Tests on the graphics card take turns, since a driver can fail under a device for each processor thread and take the computer down with it. One test program of the whole computer has the card at a time, and at most four of its tests open devices together. A new test that opens an adapter calls `card_turn::take()` first, and one that starts a player calls `card_turn::take_all()`. See [card-turn](crates/card-turn/src/lib.rs). `cargo test -p card-turn` needs no card. Games and the scripts in `tests/e2e` take no turn, so run those one at a time.
-
-Use fresh output directories for independent runs. The default Rust suite excludes a slow optional faction distribution sweep. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
+Use fresh output directories for independent runs. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
 
 ## Guides and reference
 

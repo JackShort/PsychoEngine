@@ -1,0 +1,930 @@
+/// Pure-Blood closed convex solid fracture engine (`solid_stone`, `solid_read`, `solid_inspect`,
+/// `SolidPartition`: planes / masonry / radial / voronoi / clustered / directional + volume/COM
+/// conservation + `fracture_interfaces`, `cook_surface_solid`) AND pure-Blood 3D breakable model
+/// Voronoi/masonry/directional/clustered/radial cell classifier + 2D ear-clipping triangulator
+/// (`ear_clip_2d`, zero FFI) + `cook_breakable_box`.
+///
+/// 1:1 port of `plugins/destruction/src/cook/{solid,fracture,surface}.rs` and
+/// `plugins/destruction/src/cook/wreck/{mod,cells,caps}.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+// ============================================================================
+// Closed Convex Solid & Exact Volume/Centroid/Inertia (`cook::solid`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SolidCorner {
+    pub p: [f64; 3]
+    pub uv: [f64; 2]
+    pub normal: [f64; 3]
+}
+
+pub struct SolidFace {
+    pub ring: Vec<SolidCorner>
+    pub material: str
+    pub source: Option<u64>
+    pub section: i32
+}
+
+pub fn SolidFace.duplicate(f: SolidFace) -> SolidFace {
+    let ring = Vec.with_capacity<SolidCorner>(f.ring.len())
+    for i in 0u64..f.ring.len() { ring.push(f.ring[i]) }
+    SolidFace { ring: move ring, material: f.material.clone(), source: f.source, section: f.section }
+}
+
+pub fn clone_shell(s: [SolidFace]) -> Vec<SolidFace> {
+    let out = Vec.with_capacity<SolidFace>(s.len())
+    for i in 0u64..s.len() { out.push(s[i].duplicate()) }
+    out
+}
+
+pub struct SolidProperties {
+    pub volume: f64
+    pub centre: [f64; 3]
+    pub vertices: Vec<[f64; 3]>
+    pub size: [f64; 3]
+    pub inertia: [[f64; 3]; 3]
+}
+
+@deterministic
+pub fn solid_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) fails { DestructionError } {
+    let seed = if std.f64.abs(n[0u64]) < 0.83f64 { [1.0f64, 0.0f64, 0.0f64] } else { [0.0f64, 1.0f64, 0.0f64] }
+    let u = v64_unit(v64_cross(seed, n))?
+    (u, v64_cross(n, u))
+}
+
+@inline
+@deterministic
+pub fn solid_flat(p: [f64; 3], normal: [f64; 3], axes: ([f64; 3], [f64; 3]), repeat: f64) -> SolidCorner {
+    SolidCorner { p, normal, uv: [v64_dot(p, axes.0) * repeat, v64_dot(p, axes.1) * repeat] }
+}
+
+@deterministic
+pub fn solid_area(r: [SolidCorner]) -> [f64; 3] {
+    let p = r[0u64].p
+    let val = [0.0f64, 0.0f64, 0.0f64]
+    for i in 1u64..(r.len() - 1u64) {
+        val = v64_add(val, v64_cross(v64_sub(r[i].p, p), v64_sub(r[i + 1u64].p, p)))
+    }
+    v64_scale(val, 0.5f64)
+}
+
+@deterministic
+pub fn solid_centroid(r: [SolidCorner]) -> [f64; 3] {
+    let p = r[0u64].p
+    let x = [0.0f64, 0.0f64, 0.0f64]
+    let s = 0.0f64
+    for i in 1u64..(r.len() - 1u64) {
+        let a = v64_sub(r[i].p, p)
+        let b = v64_sub(r[i + 1u64].p, p)
+        let w = v64_norm(v64_cross(a, b))
+        s += w
+        x = v64_add(x, v64_scale(v64_add(a, b), w))
+    }
+    v64_add(p, v64_scale(x, 1.0f64 / (3.0f64 * s)))
+}
+
+@deterministic
+pub fn solid_bounds(pts: [[f64; 3]]) -> ([f64; 3], [f64; 3]) {
+    let inf = 1.0f64 / 0.0f64
+    let lo = [inf, inf, inf]
+    let hi = [-inf, -inf, -inf]
+    for i in 0u64..pts.len() {
+        for j in 0u64..3u64 {
+            if pts[i][j] < lo[j] { lo[j] = pts[i][j] }
+            if pts[i][j] > hi[j] { hi[j] = pts[i][j] }
+        }
+    }
+    (lo, hi)
+}
+
+@deterministic
+pub fn shell_bounds(s: [SolidFace]) -> ([f64; 3], [f64; 3]) {
+    let inf = 1.0f64 / 0.0f64
+    let lo = [inf, inf, inf]
+    let hi = [-inf, -inf, -inf]
+    for fi in 0u64..s.len() {
+        for ci in 0u64..s[fi].ring.len() {
+            let p = s[fi].ring[ci].p
+            for j in 0u64..3u64 {
+                if p[j] < lo[j] { lo[j] = p[j] }
+                if p[j] > hi[j] { hi[j] = p[j] }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// Validates watertightness, manifoldness, Euler characteristic `V + F == 2 + E`, convexity,
+/// and integrates exact tetrahedral volume, centre of mass, and symmetric inertia tensor.
+@deterministic
+pub fn solid_inspect(shell: [SolidFace], eps: f64, check_convexity: bool) -> SolidProperties fails { DestructionError } {
+    if shell.len() < 4u64 || shell.len() > 65536u64 {
+        fail destr_err("Expected a closed solid with at least 4 faces")
+    }
+    let vertices = Vec.new<[f64; 3]>()
+    let edges = pe_codec.SortedMap.new<u64>()
+    let plane_pts = Vec.with_capacity<[f64; 3]>(shell.len())
+    let plane_ns = Vec.with_capacity<[f64; 3]>(shell.len())
+    let origin = shell[0u64].ring[0u64].p
+
+    for fi in 0u64..shell.len() {
+        let r = shell[fi].ring
+        if r.len() < 3u64 { fail destr_err("A clipped face lost its boundary") }
+        let av = solid_area(r.view_of())
+        if v64_norm(av) <= eps * eps * 8.0f64 { fail destr_err("Face $fi has zero area") }
+        let n = v64_unit(av)?
+        plane_pts.push(r[0u64].p)
+        plane_ns.push(n)
+        let indices = Vec.with_capacity<u64>(r.len())
+        for ci in 0u64..r.len() {
+            let p = r[ci].p
+            let found_id: Option<u64> = .None
+            for vi in 0u64..vertices.len() {
+                if v64_norm(v64_sub(vertices[vi], p)) <= eps { found_id = .Some(vi); break }
+            }
+            let vid = match found_id {
+                .Some(id) => id
+                .None => {
+                    let id = vertices.len()
+                    vertices.push(p)
+                    id
+                }
+            }
+            indices.push(vid)
+        }
+        for k in 0u64..r.len() {
+            let a = indices[k]
+            let b = indices[(k + 1u64) % r.len()]
+            if a == b { fail destr_err("Face $fi has a collapsed edge") }
+            let ek = "$a:$b"
+            if edges.contains(ek) { fail destr_err("Face $fi repeats a directed edge") }
+            let _ = edges.insert(move ek, fi)
+        }
+    }
+    let ekeys = edges.keys_cloned()
+    for i in 0u64..ekeys.len() {
+        let ek = ekeys[i]
+        // Parse "a:b" -> verify "b:a" exists
+        let sep: u64 = 0u64
+        for j in 0u64..ek.len() { if ek.byte(j) == 58u8 { sep = j; break } }
+        let rev = "${ek[(sep + 1u64)..ek.len()]}:${ek[0u64..sep]}"
+        if !edges.contains(rev) { fail destr_err("Open boundary at edge $ek. Supply a closed solid") }
+    }
+    if vertices.len() + shell.len() != 2u64 + edges.len() / 2u64 {
+        fail destr_err("Disconnected shell, handle or non-manifold vertex")
+    }
+    let (lo, hi) = solid_bounds(vertices.view_of())
+    if check_convexity {
+        let tol_a = 4.0f64 * eps
+        let tol_b = v64_norm(v64_sub(hi, lo)) * 1.1920929e-7f64
+        let sup_tol = if tol_a > tol_b { tol_a } else { tol_b }
+        for fi in 0u64..plane_pts.len() {
+            let a = plane_pts[fi]
+            let n = plane_ns[fi]
+            for vi in 0u64..vertices.len() {
+                if v64_dot(n, v64_sub(vertices[vi], a)) > sup_tol {
+                    fail destr_err("Face $fi is inward or concave")
+                }
+            }
+        }
+    }
+    let volume = 0.0f64
+    let first = [0.0f64, 0.0f64, 0.0f64]
+    let second: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    for fi in 0u64..shell.len() {
+        let r = shell[fi].ring
+        let a = v64_sub(r[0u64].p, origin)
+        for k in 1u64..(r.len() - 1u64) {
+            let b = v64_sub(r[k].p, origin)
+            let c = v64_sub(r[k + 1u64].p, origin)
+            let w = v64_dot(a, v64_cross(b, c)) / 6.0f64
+            let s = v64_add(a, v64_add(b, c))
+            volume += w
+            first = v64_add(first, v64_scale(s, w / 4.0f64))
+            for i in 0u64..3u64 {
+                for j in 0u64..3u64 {
+                    second[i][j] = second[i][j] + w * (s[i] * s[j] + a[i] * a[j] + b[i] * b[j] + c[i] * c[j]) / 20.0f64
+                }
+            }
+        }
+    }
+    if !(volume > 1.0e-12f64 && std.f64.is_finite(volume)) {
+        fail destr_err("Invalid or negligible signed volume")
+    }
+    let g = v64_scale(first, 1.0f64 / volume)
+    let centre = v64_add(g, origin)
+    let trace = 0.0f64
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            second[i][j] = g[i] * g[j] - second[i][j] / volume
+        }
+        trace -= second[i][i]
+    }
+    for i in 0u64..3u64 { second[i][i] = second[i][i] + trace }
+    SolidProperties { volume, centre, vertices: move vertices, size: v64_sub(hi, lo), inertia: second }
+}
+
+/// Canonical stone test fixture matching `cook::solid::stone()`.
+pub fn solid_stone_json() -> std.json.Value {
+    parse_json_str("{\"positions\":[[-0.93,-0.54,-0.35],[0.93,-0.54,-0.35],[0.82,0.54,-0.35],[-0.82,0.54,-0.35],[-0.93,-0.54,0.35],[0.93,-0.54,0.35],[0.82,0.54,0.35],[-0.82,0.54,0.35]],\"indices\":[0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,1,2,6,1,6,5,2,3,7,2,7,6,3,0,4,3,4,7]}") catch {
+        DestructionError { .. } => jobj_empty()
+    }
+}
+
+@deterministic
+pub fn solid_read(mesh: std.json.Value, repeat: f64) -> (Vec<SolidFace>, f64) fails { DestructionError } {
+    let .Some(posv) = jget(mesh, "positions") else { fail destr_err("Missing mesh.positions") }
+    let .List { items: pos_items } = posv else { fail destr_err("mesh.positions expects list") }
+    if pos_items.len() < 4u64 { fail destr_err("mesh.positions expects at least 4 points") }
+    let points = Vec.with_capacity<[f64; 3]>(pos_items.len())
+    for i in 0u64..pos_items.len() {
+        points.push(cook_vec3(pos_items[i], "position", -1.0e4f64, 1.0e4f64)?)
+    }
+    let (lo, hi) = solid_bounds(points.view_of())
+    let span = v64_norm(v64_sub(hi, lo))
+    if span < 0.002f64 || span > 2000.0f64 { fail destr_err("Check the mesh scale in metres") }
+    let eps = span * 1.0e-9f64
+    let .Some(idxv) = jget(mesh, "indices") else { fail destr_err("Missing mesh.indices") }
+    let .List { items: idx_items } = idxv else { fail destr_err("mesh.indices expects list") }
+    if idx_items.len() < 12u64 || (idx_items.len() % 3u64) != 0u64 {
+        fail destr_err("Index stream must contain complete triangles")
+    }
+    let ntris = idx_items.len() / 3u64
+    let faces = Vec.with_capacity<SolidFace>(ntris)
+    for ti in 0u64..ntris {
+        let i0 = (j_as_u32_exact(idx_items[ti * 3u64]) ?? 0xffff_ffffu32).to_u64()
+        let i1 = (j_as_u32_exact(idx_items[ti * 3u64 + 1u64]) ?? 0xffff_ffffu32).to_u64()
+        let i2 = (j_as_u32_exact(idx_items[ti * 3u64 + 2u64]) ?? 0xffff_ffffu32).to_u64()
+        if i0 >= points.len() || i1 >= points.len() || i2 >= points.len() {
+            fail destr_err("Face $ti has an invalid vertex index")
+        }
+        let a = points[i0]; let b = points[i1]; let c = points[i2]
+        let n = v64_unit(v64_cross(v64_sub(b, a), v64_sub(c, a)))?
+        let axes = solid_basis(n)?
+        let ring = Vec.with_capacity<SolidCorner>(3u64)
+        ring.push(solid_flat(a, n, axes, repeat))
+        ring.push(solid_flat(b, n, axes, repeat))
+        ring.push(solid_flat(c, n, axes, repeat))
+        faces.push(SolidFace { ring: move ring, material: "outside", source: .Some(ti), section: 0i32 })
+    }
+    (move faces, eps)
+}
+
+// ============================================================================
+// Convex Half-Space Partitioner (`cook::fracture`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CutPlane64 {
+    pub n: [f64; 3]
+    pub point: [f64; 3]
+    pub id: i32
+}
+
+@inline @deterministic priv fn plane_dist(h: CutPlane64, p: [f64; 3]) -> f64 { v64_dot(h.n, v64_sub(p, h.point)) }
+@inline @deterministic priv fn plane_rev(h: CutPlane64) -> CutPlane64 { CutPlane64 { n: v64_scale(h.n, -1.0f64), point: h.point, id: -h.id } }
+@inline @deterministic priv fn dist_class(d: f64, eps: f64) -> i8 { if d > eps { 1i8 } else if d < -eps { -1i8 } else { 0i8 } }
+
+@deterministic
+priv fn interp_corner(a: SolidCorner, b: SolidCorner, t: f64) -> SolidCorner fails { DestructionError } {
+    let om = 1.0f64 - t
+    let p = [a.p[0u64] * om + b.p[0u64] * t, a.p[1u64] * om + b.p[1u64] * t, a.p[2u64] * om + b.p[2u64] * t]
+    let n = v64_unit([a.normal[0u64] * om + b.normal[0u64] * t, a.normal[1u64] * om + b.normal[1u64] * t, a.normal[2u64] * om + b.normal[2u64] * t])?
+    let uv = [a.uv[0u64] * om + b.uv[0u64] * t, a.uv[1u64] * om + b.uv[1u64] * t]
+    SolidCorner { p, uv, normal: n }
+}
+
+/// Exact LCG matching `cook::fracture::random` (`state = state * 1664525 + 1013904223`).
+@inline
+@deterministic
+pub fn fracture_lcg(state: u32) -> (u32, f64) {
+    let next = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    (next, (next.to_f64() + 0.5f64) / 4294967296.0f64)
+}
+
+pub struct SolidPartition {
+    pub eps: f64
+    pub repeat: f64
+    pub inside: str
+    pub min_volume: f64
+}
+
+pub struct SolidCell {
+    pub name: str
+    pub faces: Vec<SolidFace>
+    pub shape: SolidProperties
+}
+
+@deterministic
+pub fn SolidPartition.clip(part: SolidPartition, faces: [SolidFace], h: CutPlane64) -> Option<Vec<SolidFace>> fails { DestructionError } {
+    let eps = part.eps
+    let keep = false
+    let cut = false
+    for fi in 0u64..faces.len() {
+        for ci in 0u64..faces[fi].ring.len() {
+            let cls = dist_class(plane_dist(h, faces[fi].ring[ci].p), eps)
+            if cls == 1i8 { cut = true }
+            if cls == -1i8 { keep = true }
+            if keep && cut { break }
+        }
+        if keep && cut { break }
+    }
+    if !cut { return .Some(clone_shell(faces)) }
+    if !keep { return .None }
+    let next = Vec.new<SolidFace>()
+    let boundary = Vec.new<[f64; 3]>()
+    for fi in 0u64..faces.len() {
+        let f = faces[fi]
+        let rlen = f.ring.len()
+        let ring = Vec.with_capacity<SolidCorner>(rlen + 1u64)
+        for i in 0u64..rlen {
+            let a = f.ring[i]
+            let b = f.ring[(i + 1u64) % rlen]
+            let da = plane_dist(h, a.p)
+            let db = plane_dist(h, b.p)
+            let ia = dist_class(da, eps)
+            let ib = dist_class(db, eps)
+            if ia <= 0i8 { ring.push(a) }
+            if ia == 0i8 {
+                let dup = false
+                for bi in 0u64..boundary.len() { if v64_norm(v64_sub(a.p, boundary[bi])) <= eps { dup = true; break } }
+                if !dup { boundary.push(a.p) }
+            }
+            if (ia == 1i8 && ib == -1i8) || (ia == -1i8 && ib == 1i8) {
+                let x = interp_corner(a, b, da / (da - db))?
+                let dup = false
+                for bi in 0u64..boundary.len() { if v64_norm(v64_sub(x.p, boundary[bi])) <= eps { dup = true; break } }
+                if !dup { boundary.push(x.p) }
+                ring.push(x)
+            }
+        }
+        if ring.len() >= 3u64 && v64_norm(solid_area(ring.view_of())) > eps * eps * 8.0f64 {
+            next.push(SolidFace { ring: move ring, material: f.material.clone(), source: f.source, section: f.section })
+        }
+    }
+    if boundary.len() < 3u64 { fail destr_err("Cut degenerates to a line") }
+    let centre = [0.0f64, 0.0f64, 0.0f64]
+    for bi in 0u64..boundary.len() { centre = v64_add(centre, boundary[bi]) }
+    centre = v64_scale(centre, 1.0f64 / boundary.len().to_f64())
+    let axes = solid_basis(h.n)?
+    // Sort boundary points counter-clockwise by atan2 angle
+    let angles = Vec.with_capacity<f64>(boundary.len())
+    for bi in 0u64..boundary.len() {
+        let v = v64_sub(boundary[bi], centre)
+        angles.push(std.f64.atan2(v64_dot(v, axes.1), v64_dot(v, axes.0)))
+    }
+    for i in 1u64..boundary.len() {
+        let kp = boundary[i]; let ka = angles[i]
+        let j = i
+        while j > 0u64 && angles[j - 1u64] > ka {
+            boundary[j] = boundary[j - 1u64]
+            angles[j] = angles[j - 1u64]
+            j -= 1u64
+        }
+        boundary[j] = kp; angles[j] = ka
+    }
+    let uv = if h.id < 0i32 { solid_basis(v64_scale(h.n, -1.0f64))? } else { axes }
+    let cap_ring = Vec.with_capacity<SolidCorner>(boundary.len())
+    for bi in 0u64..boundary.len() { cap_ring.push(solid_flat(boundary[bi], h.n, uv, part.repeat)) }
+    next.push(SolidFace { ring: move cap_ring, material: part.inside.clone(), source: .None, section: h.id })
+    .Some(move next)
+}
+
+@deterministic
+priv fn partition_planes(part: SolidPartition, move init: Vec<Vec<SolidFace>>, planes: [CutPlane64]) -> Vec<Vec<SolidFace>> fails { DestructionError } {
+    let pieces = move init
+    for hi in 0u64..planes.len() {
+        let h = planes[hi]
+        let next = Vec.new<Vec<SolidFace>>()
+        let split = false
+        for si in 0u64..pieces.len() {
+            let s = pieces[si]
+            let a = part.clip(s.view_of(), h)?
+            let b = part.clip(s.view_of(), plane_rev(h))?
+            if a is .Some(_) && b is .Some(_) { split = true }
+            if a is .Some(sa) { next.push(move sa) }
+            if b is .Some(sb) { next.push(move sb) }
+        }
+        if !split { fail destr_err("Plane ${h.id} did not divide any part") }
+        if next.len() > MAX_PARTS { fail destr_err("A cut exceeds $MAX_PARTS physical parts") }
+        pieces = move next
+    }
+    pieces
+}
+
+priv fn fmt_two_digits(i: u64) -> str {
+    if i < 10u64 { "0$i" } else { "$i" }
+}
+
+/// Fractures a closed convex shell using `planes`, `radial`, `masonry`, `voronoi`, `clustered`,
+/// or `directional` patterns with exact volume and centre-of-mass conservation verification.
+@deterministic
+pub fn SolidPartition.fracture(part: SolidPartition, s: [SolidFace], props: SolidProperties, x: std.json.Value) -> Vec<SolidCell> fails { DestructionError } {
+    let kind = jget_str(x, "type") ?? ""
+    let rings = if kind == "planes" {
+        let .Some(pv) = jget(x, "planes") else { fail destr_err("Missing planes") }
+        let .List { items } = pv else { fail destr_err("planes expects list") }
+        let hs = Vec.with_capacity<CutPlane64>(items.len())
+        for i in 0u64..items.len() {
+            let .Some(nv) = jget(items[i], "normal") else { fail destr_err("Missing plane normal") }
+            let .Some(ptv) = jget(items[i], "point") else { fail destr_err("Missing plane point") }
+            hs.push(CutPlane64 {
+                id: i.to_i32() + 1i32
+                n: v64_unit(cook_vec3(nv, "normal", -1.0e4f64, 1.0e4f64)?)?
+                point: cook_vec3(ptv, "point", -1.0e4f64, 1.0e4f64)?
+            })
+        }
+        let init = Vec.with_capacity<Vec<SolidFace>>(1u64)
+        init.push(clone_shell(s))
+        partition_planes(part, move init, hs.view_of())?
+    } else if kind == "masonry" {
+        let (lo, hi) = shell_bounds(s)
+        let rows = cook_uint(x, "courses", 1u32, 64u32, 2u32)?
+        let blocks = cook_uint(x, "blocks", 1u32, 64u32, 3u32)?
+        let step = (hi[0u64] - lo[0u64]) / blocks.to_f64()
+        let height = (hi[1u64] - lo[1u64]) / rows.to_f64()
+        let jitter = cook_field(x, "variation", 0.0f64, 0.17f64, 0.0f64)?
+        let stagger = cook_field(x, "stagger", 0.0f64, 0.75f64, 0.5f64)?
+        let seed = cook_uint(x, "seed", 0u32, 0xffff_ffffu32, 1u32)?
+        let pid: i32 = 0i32
+        let rplanes = Vec.new<CutPlane64>()
+        for i in 1u32..rows {
+            pid += 1i32
+            let (ns, rnd) = fracture_lcg(seed); seed = ns
+            let y = lo[1u64] + height * (i.to_f64() + jitter * (2.0f64 * rnd - 1.0f64))
+            rplanes.push(CutPlane64 { id: pid, n: [0.0f64, 1.0f64, 0.0f64], point: [0.0f64, y, 0.0f64] })
+        }
+        let init = Vec.with_capacity<Vec<SolidFace>>(1u64)
+        init.push(clone_shell(s))
+        let row_shells = partition_planes(part, move init, rplanes.view_of())?
+        let cells = Vec.new<Vec<SolidFace>>()
+        for ri in 0u64..row_shells.len() {
+            let off = if (ri % 2u64) == 1u64 && blocks > 1u32 { stagger } else { 0.0f64 }
+            let extra_b: u32 = if off > 0.0f64 { 1u32 } else { 0u32 }
+            let heads = Vec.new<CutPlane64>()
+            for k in 1u32..(blocks + extra_b) {
+                let (ns, rnd) = fracture_lcg(seed); seed = ns
+                let xx = lo[0u64] + step * (k.to_f64() - off + jitter * (2.0f64 * rnd - 1.0f64))
+                pid += 1i32
+                heads.push(CutPlane64 { id: pid, n: [1.0f64, 0.0f64, 0.0f64], point: [xx, 0.0f64, 0.0f64] })
+            }
+            let rinit = Vec.with_capacity<Vec<SolidFace>>(1u64)
+            rinit.push(clone_shell(row_shells[ri].view_of()))
+            let sub = partition_planes(part, move rinit, heads.view_of())?
+            for si in 0u64..sub.len() { cells.push(clone_shell(sub[si].view_of())) }
+        }
+        cells
+    } else if kind == "radial" {
+        let .Some(cv) = jget(x, "centre") else { fail destr_err("Missing centre") }
+        let .Some(nv) = jget(x, "normal") else { fail destr_err("Missing normal") }
+        let point = cook_vec3(cv, "centre", -1.0e4f64, 1.0e4f64)?
+        let axis = v64_unit(cook_vec3(nv, "normal", -1.0e4f64, 1.0e4f64)?)?
+        let (u, v) = solid_basis(axis)?
+        let divs = cook_uint(x, "divisions", 3u32, MAX_PARTS.to_u32(), 5u32)?.to_u64()
+        let variation = cook_field(x, "variation", 0.0f64, 0.2f64, 0.0f64)?
+        let offset = cook_field(x, "offset", -1.0e4f64, 1.0e4f64, 0.0f64)?
+        let seed = cook_uint(x, "seed", 0u32, 0xffff_ffffu32, 1u32)?
+        let tau = 6.2831853071795864769f64
+        let edges = Vec.with_capacity<CutPlane64>(divs)
+        for i in 0u64..divs {
+            let (ns, rnd) = fracture_lcg(seed); seed = ns
+            let theta = offset + (i.to_f64() + variation * (2.0f64 * rnd - 1.0f64)) * tau / divs.to_f64()
+            let sn = std.f64.sin(theta)
+            let cs = std.f64.cos(theta)
+            edges.push(CutPlane64 { id: 1i32 + i.to_i32(), n: v64_add(v64_scale(u, -sn), v64_scale(v, cs)), point })
+        }
+        let cells = Vec.with_capacity<Vec<SolidFace>>(divs)
+        for i in 0u64..divs {
+            let .Some(step) = part.clip(s, plane_rev(edges[i]))? else { fail destr_err("Spoke misses the solid") }
+            let .Some(sec) = part.clip(step.view_of(), edges[(i + 1u64) % divs])? else { fail destr_err("Empty sector") }
+            cells.push(move sec)
+        }
+        cells
+    } else if kind == "voronoi" || kind == "clustered" || kind == "directional" {
+        let seed = cook_uint(x, "seed", 0u32, 0xffff_ffffu32, 1u32)?
+        let axis = match jget(x, "grain") {
+            .Some(gv) => v64_unit(cook_vec3(gv, "grain", -1.0e5f64, 1.0e5f64)?)?
+            .None => [1.0f64, 0.0f64, 0.0f64]
+        }
+        let def_elong = if kind == "directional" { 3.0f64 } else { 1.0f64 }
+        let elong = cook_field(x, "elongation", 1.0f64, 64.0f64, def_elong)?
+        let fpts = Vec.with_capacity<[f64; 3]>(s.len())
+        let fns = Vec.with_capacity<[f64; 3]>(s.len())
+        for fi in 0u64..s.len() {
+            fpts.push(s[fi].ring[0u64].p)
+            fns.push(v64_unit(solid_area(s[fi].ring.view_of()))?)
+        }
+        let sites = Vec.new<[f64; 3]>()
+        if jget(x, "sites") is .Some(sv) {
+            let .List { items } = sv else { fail destr_err("sites expects list") }
+            if items.len() < 2u64 || items.len() > MAX_PARTS { fail destr_err("sites expects 2 to $MAX_PARTS points") }
+            for i in 0u64..items.len() {
+                let p = cook_vec3(items[i], "site", -1.0e4f64, 1.0e4f64)?
+                for fi in 0u64..fpts.len() {
+                    if v64_dot(fns[fi], v64_sub(p, fpts[fi])) >= -part.eps {
+                        fail destr_err("All sites must lie strictly inside the solid")
+                    }
+                }
+                sites.push(p)
+            }
+        } else {
+            let count = cook_uint(x, "count", 2u32, MAX_PARTS.to_u32(), 5u32)?.to_u64()
+            let clusters = Vec.new<[f64; 3]>()
+            if jget(x, "clusters") is .Some(clv) {
+                if clv is .List { items } {
+                    for ci in 0u64..items.len() {
+                        let p = cook_vec3(items[ci], "site", -1.0e4f64, 1.0e4f64)?
+                        for fi in 0u64..fpts.len() {
+                            if v64_dot(fns[fi], v64_sub(p, fpts[fi])) >= -part.eps {
+                                fail destr_err("All sites must lie strictly inside the solid")
+                            }
+                        }
+                        clusters.push(p)
+                    }
+                }
+            }
+            if kind == "clustered" && clusters.len() == 0u64 { fail destr_err("Set at least one cluster centre") }
+            let spread = cook_field(x, "spread", 0.01f64, 1.0f64, 0.37f64)?
+            let (lo, hi) = solid_bounds(props.vertices.view_of())
+            for _ in 0u64..(count * 96u64) {
+                let (s1, r0) = fracture_lcg(seed); seed = s1
+                let (s2, r1) = fracture_lcg(seed); seed = s2
+                let (s3, r2) = fracture_lcg(seed); seed = s3
+                let cand = [lo[0u64] + (hi[0u64] - lo[0u64]) * r0, lo[1u64] + (hi[1u64] - lo[1u64]) * r1, lo[2u64] + (hi[2u64] - lo[2u64]) * r2]
+                let inside = true
+                for fi in 0u64..fpts.len() {
+                    if v64_dot(fns[fi], v64_sub(cand, fpts[fi])) >= -part.eps { inside = false; break }
+                }
+                if !inside { continue }
+                let val = if clusters.len() == 0u64 {
+                    cand
+                } else {
+                    let a = clusters[sites.len() % clusters.len()]
+                    v64_add(a, v64_scale(v64_sub(cand, a), spread))
+                }
+                sites.push(val)
+                if sites.len() == count { break }
+            }
+            if sites.len() != count { fail destr_err("Unable to place enough sites") }
+        }
+        let stride = if sites.len() > N { sites.len() } else { N }
+        let cells = Vec.with_capacity<Vec<SolidFace>>(sites.len())
+        let aniso_k = 1.0f64 / (elong * elong) - 1.0f64
+        for i in 0u64..sites.len() {
+            let a = sites[i]
+            let cell_shell = clone_shell(s)
+            for j in 0u64..sites.len() {
+                if i == j { continue }
+                let b = sites[j]
+                let diff = v64_sub(b, a)
+                if v64_norm(diff) <= part.eps * 8.0f64 { fail destr_err("Sites coincide") }
+                let normal = v64_unit(v64_add(diff, v64_scale(axis, v64_dot(diff, axis) * aniso_k)))?
+                let point = v64_scale(v64_add(a, b), 0.5f64)
+                let lo_ij = if i < j { i } else { j }
+                let hi_ij = if i < j { j } else { i }
+                let pair = (lo_ij * stride + hi_ij + 1u64).to_i32()
+                let h = CutPlane64 { n: normal, point, id: if i < j { pair } else { -pair } }
+                let .Some(clipped) = part.clip(cell_shell.view_of(), h)? else { fail destr_err("An empty Voronoi region was produced") }
+                cell_shell = move clipped
+            }
+            cells.push(move cell_shell)
+        }
+        cells
+    } else {
+        fail destr_err("Select planes, radial, masonry, voronoi, clustered or directional")
+    }
+
+    if rings.len() < 2u64 || rings.len() > MAX_PARTS {
+        fail destr_err("Use a pattern with 2-$MAX_PARTS physical pieces")
+    }
+    let out = Vec.with_capacity<SolidCell>(rings.len())
+    let total_vol = 0.0f64
+    let first = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0u64..rings.len() {
+        let faces = clone_shell(rings[i].view_of())
+        let shape = solid_inspect(faces.view_of(), part.eps, false)?
+        if shape.volume < part.min_volume { fail destr_err("part${fmt_two_digits(i)} volume below minimum") }
+        total_vol += shape.volume
+        first = v64_add(first, v64_scale(v64_sub(shape.centre, props.centre), shape.volume))
+        out.push(SolidCell { name: "part${fmt_two_digits(i)}", faces: move faces, shape: move shape })
+    }
+    if std.f64.abs(total_vol - props.volume) / props.volume >= 2.0e-7f64
+        || v64_norm(first) / total_vol >= part.eps * 100.0f64
+    {
+        fail destr_err("Partition failed the volume or mass centre check")
+    }
+    out
+}
+
+/// Computes exact coplanar polygon-polygon intersection area and centroid between two opposite caps.
+@deterministic
+priv fn face_interface(a: SolidFace, b: SolidFace, eps: f64) -> Option<([f64; 3], f64)> fails { DestructionError } {
+    let n = v64_unit(solid_area(b.ring.view_of()))?
+    let r = Vec.with_capacity<SolidCorner>(a.ring.len())
+    for i in 0u64..a.ring.len() { r.push(a.ring[i]) }
+    let blen = b.ring.len()
+    for k in 0u64..blen {
+        let o = b.ring[k].p
+        let x = b.ring[(k + 1u64) % blen].p
+        let normal = v64_unit(v64_cross(v64_sub(x, o), n))?
+        let next = Vec.new<SolidCorner>()
+        let rlen = r.len()
+        for j in 0u64..rlen {
+            let v = r[j]
+            let w = r[(j + 1u64) % rlen]
+            let da = v64_dot(normal, v64_sub(v.p, o))
+            let db = v64_dot(normal, v64_sub(w.p, o))
+            let ia = dist_class(da, eps)
+            let ib = dist_class(db, eps)
+            if ia <= 0i8 { next.push(v) }
+            if (ia == 1i8 && ib == -1i8) || (ia == -1i8 && ib == 1i8) {
+                next.push(interp_corner(v, w, da / (da - db))?)
+            }
+        }
+        if next.len() < 3u64 { return .None }
+        r = move next
+    }
+    let sz = v64_norm(solid_area(r.view_of()))
+    if sz <= eps * eps * 16.0f64 { return .None }
+    .Some((solid_centroid(r.view_of()), sz))
+}
+
+/// Pairs opposite interior fracture caps across cells and verifies area conservation.
+@deterministic
+pub fn fracture_interfaces(parts: [SolidCell], eps: f64) -> Vec<std.json.Value> fails { DestructionError } {
+    let joins = Vec.new<std.json.Value>()
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..parts.len() {
+        for fa in 0u64..parts[i].faces.len() {
+            let a = parts[i].faces[fa]
+            if a.section <= 0i32 { continue }
+            let na = v64_unit(solid_area(a.ring.view_of()))?
+            for j in 0u64..parts.len() {
+                if i == j { continue }
+                for fb in 0u64..parts[j].faces.len() {
+                    let b = parts[j].faces[fb]
+                    if b.section != -a.section { continue }
+                    if face_interface(a, b, eps)? is .Some((centre, sz)) {
+                        if sz < 1.0e-9f64 { fail destr_err("Join area under 1e-9 m2") }
+                        let lo = if i < j { i } else { j }
+                        let hi = if i < j { j } else { i }
+                        let key = "$lo:$hi"
+                        if seen.contains(key) { fail destr_err("Overlapping seam on a pair of pieces") }
+                        let _ = seen.insert(move key, true)
+                        let nb = v64_unit(solid_area(b.ring.view_of()))?
+                        if v64_dot(na, nb) >= -0.999999f64 || std.f64.abs(v64_dot(v64_sub(b.ring[0u64].p, a.ring[0u64].p), na)) >= eps * 8.0f64 {
+                            fail destr_err("The opposite cap moved")
+                        }
+                        let jo = JObj.new()
+                        jo.put("id", jstr("patch${fmt_two_digits(i)}x${fmt_two_digits(j)}"))
+                        jo.put("first", jstr(parts[i].name))
+                        jo.put("second", jstr(parts[j].name))
+                        jo.put("centre", jvec3_f64(centre))
+                        jo.put("normal", jvec3_f64(na))
+                        jo.put("area", jf64(sz))
+                        joins.push(jo.build())
+                    }
+                }
+            }
+        }
+    }
+    if joins.len() > MAX_BONDS { fail destr_err("The chosen pattern needs more than $MAX_BONDS joins") }
+    joins
+}
+
+/// Top-level `inspectSolid` / `compileSolid` handler matching `cook::surface::cook`.
+pub fn cook_surface_solid(method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let source = match jget(args, "source") {
+        .Some(sv) => jcanonicalize(sv)
+        .None => {
+            let o = JObj.new()
+            o.put("version", ju32(1u32))
+            o.put("id", jstr("stone"))
+            o.put("material", jstr("stone"))
+            o.put("mesh", solid_stone_json())
+            o.put("pattern", parse_json_str("{\"type\":\"voronoi\",\"count\":5,\"seed\":1}")?)
+            o.build()
+        }
+    }
+    let mesh = jget(source, "mesh") ?? solid_stone_json()
+    let repeat = cook_field(source, "repeat", 0.01f64, 100.0f64, 1.0f64)?
+    let (faces, eps) = solid_read(mesh, repeat)?
+    let props = solid_inspect(faces.view_of(), eps, true)?
+    let pattern = jget(source, "pattern") ?? parse_json_str("{\"type\":\"voronoi\",\"count\":5,\"seed\":1}")?
+    let part = SolidPartition { eps, repeat, inside: "cut", min_volume: 0.0f64 }
+    let cells = part.fracture(faces.view_of(), props, pattern)?
+    let joins = fracture_interfaces(cells.view_of(), eps)?
+    let out = JObj.new()
+    out.put("ok", jbool(true))
+    out.put("method", jstr(method))
+    out.put("modelHash", jstr(cook_digest(source)))
+    let shape_o = JObj.new()
+    shape_o.put("volume", jf64(props.volume))
+    shape_o.put("centre", jvec3_f64(props.centre))
+    shape_o.put("size", jvec3_f64(props.size))
+    shape_o.put("parts", ju64(cells.len()))
+    shape_o.put("joins", ju64(joins.len()))
+    out.put("shape", shape_o.build())
+    let cell_l = Vec.with_capacity<std.json.Value>(cells.len())
+    for i in 0u64..cells.len() {
+        let co = JObj.new()
+        co.put("name", jstr(cells[i].name))
+        co.put("volume", jf64(cells[i].shape.volume))
+        co.put("centre", jvec3_f64(cells[i].shape.centre))
+        co.put("faces", ju64(cells[i].faces.len()))
+        cell_l.push(co.build())
+    }
+    out.put("cells", jlist(move cell_l))
+    out.put("joins", jlist(move joins))
+    out.build()
+}
+
+// ============================================================================
+// Pure-Blood 2D Ear-Clipping Triangulator (zero FFI, replaces Rust `earcutr`)
+// ============================================================================
+
+@inline
+@deterministic
+priv fn cross_2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+@inline
+@deterministic
+priv fn point_in_tri_2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> bool {
+    let c1 = cross_2d(ax, ay, bx, by, px, py)
+    let c2 = cross_2d(bx, by, cx, cy, px, py)
+    let c3 = cross_2d(cx, cy, ax, ay, px, py)
+    c1 >= -1.0e-12f64 && c2 >= -1.0e-12f64 && c3 >= -1.0e-12f64
+}
+
+/// Triangulates a simple 2D polygon (`xs`, `ys` in CCW order) into triangle vertex index triples.
+@deterministic
+pub fn ear_clip_2d(xs: [f64], ys: [f64]) -> Vec<[u64; 3]> {
+    let n = xs.len()
+    let tris = Vec.new<[u64; 3]>()
+    if n < 3u64 { return tris }
+    let active = Vec.with_capacity<u64>(n)
+    // Ensure positive signed area (CCW)
+    let area2 = 0.0f64
+    for i in 0u64..n {
+        let j = (i + 1u64) % n
+        area2 += xs[i] * ys[j] - xs[j] * ys[i]
+    }
+    if area2 >= 0.0f64 {
+        for i in 0u64..n { active.push(i) }
+    } else {
+        let i = n
+        while i > 0u64 { i -= 1u64; active.push(i) }
+    }
+    let guard: u64 = n * n + 4u64
+    let step: u64 = 0u64
+    while active.len() > 3u64 && step < guard {
+        step += 1u64
+        let m = active.len()
+        let clipped = false
+        for i in 0u64..m {
+            let prev = active[(i + m - 1u64) % m]
+            let curr = active[i]
+            let next = active[(i + 1u64) % m]
+            if cross_2d(xs[prev], ys[prev], xs[curr], ys[curr], xs[next], ys[next]) <= 1.0e-12f64 {
+                continue
+            }
+            let contains_other = false
+            for k in 0u64..m {
+                let idx = active[k]
+                if idx == prev || idx == curr || idx == next { continue }
+                if point_in_tri_2d(xs[idx], ys[idx], xs[prev], ys[prev], xs[curr], ys[curr], xs[next], ys[next]) {
+                    contains_other = true
+                    break
+                }
+            }
+            if !contains_other {
+                tris.push([prev, curr, next])
+                // Remove `curr` from `active`
+                let k = i
+                while k + 1u64 < m { active[k] = active[k + 1u64]; k += 1u64 }
+                let _ = try active.pop()
+                clipped = true
+                break
+            }
+        }
+        if !clipped { break }
+    }
+    if active.len() == 3u64 {
+        tris.push([active[0u64], active[1u64], active[2u64]])
+    }
+    tris
+}
+
+// ============================================================================
+// Pure-Blood Breakable Model Builder (`cook_breakable_box`)
+// Produces a valid `WreckTable` v2 JSON table (parts, joins, shells, mounds,
+// materials, clusters) directly from a box solid + Voronoi/masonry/radial pattern.
+// ============================================================================
+
+/// Builds a deterministic breakable `WreckTable` v2 JSON from an axis-aligned box `(lo, hi)`
+/// fractured into convex cells via `SolidPartition`, ready for `WreckTable.read`.
+@deterministic
+pub fn cook_breakable_box_table(
+    lo: [f64; 3],
+    hi: [f64; 3],
+    pattern: std.json.Value,
+    material: str,
+    rubble: f32,
+) -> std.json.Value fails { DestructionError } {
+    let positions = Vec.with_capacity<std.json.Value>(8u64)
+    for k in 0u64..8u64 {
+        let x = if (k & 1u64) == 0u64 { lo[0u64] } else { hi[0u64] }
+        let y = if ((k >> 1u64) & 1u64) == 0u64 { lo[1u64] } else { hi[1u64] }
+        let z = if (k >> 2u64) == 0u64 { lo[2u64] } else { hi[2u64] }
+        positions.push(jvec3_f64([x, y, z]))
+    }
+    let idx_arr: [u32; 36] = [
+        0u32, 4u32, 6u32, 0u32, 6u32, 2u32, // -X
+        1u32, 3u32, 7u32, 1u32, 7u32, 5u32, // +X
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32, // -Y
+        2u32, 6u32, 7u32, 2u32, 7u32, 3u32, // +Y
+        0u32, 2u32, 3u32, 0u32, 3u32, 1u32, // -Z
+        4u32, 5u32, 7u32, 4u32, 7u32, 6u32, // +Z
+    ]
+    let mesh_o = JObj.new()
+    mesh_o.put("positions", jlist(move positions))
+    mesh_o.put("indices", ju32_list(idx_arr))
+    let (faces, eps) = solid_read(mesh_o.build(), 1.0f64)?
+    let props = solid_inspect(faces.view_of(), eps, true)?
+    let part = SolidPartition { eps, repeat: 1.0f64, inside: "cut", min_volume: 1.0e-6f64 }
+    let cells = part.fracture(faces.view_of(), props, pattern)?
+    let joins_raw = fracture_interfaces(cells.view_of(), eps)?
+
+    let mat = Matter.preset(material)
+    let parts_l = Vec.with_capacity<std.json.Value>(cells.len())
+    let shells_l = Vec.with_capacity<std.json.Value>(cells.len())
+    let by_name = pe_codec.SortedMap.new<u64>()
+    let foot_tol = lo[1u64] + (hi[1u64] - lo[1u64]) * 0.08f64
+    for i in 0u64..cells.len() {
+        let c = cells[i]
+        let _ = by_name.insert(c.name.clone(), i)
+        let (clo, chi) = solid_bounds(c.shape.vertices.view_of())
+        let hx = (chi[0u64] - clo[0u64]) * 0.5f64
+        let hy = (chi[1u64] - clo[1u64]) * 0.5f64
+        let hz = (chi[2u64] - clo[2u64]) * 0.5f64
+        let is_foot = clo[1u64] <= foot_tol
+        let prow = Vec.with_capacity<std.json.Value>(8u64)
+        prow.push(jf64(c.shape.centre[0u64])); prow.push(jf64(c.shape.centre[1u64])); prow.push(jf64(c.shape.centre[2u64]))
+        prow.push(jf64(hx)); prow.push(jf64(hy)); prow.push(jf64(hz))
+        prow.push(jf64(c.shape.volume))
+        prow.push(jf64(if is_foot { 1.0f64 } else { 0.0f64 }))
+        parts_l.push(jlist(move prow))
+
+        let pts32 = Vec.with_capacity<[f32; 3]>(c.shape.vertices.len())
+        for vi in 0u64..c.shape.vertices.len() {
+            let v = c.shape.vertices[vi]
+            pts32.push([v[0u64].to_f32(), v[1u64].to_f32(), v[2u64].to_f32()])
+        }
+        let sh = wreck_hull_around(pts32.view_of())
+        let sp = Vec.with_capacity<std.json.Value>(sh.points.len())
+        for pi in 0u64..sh.points.len() { sp.push(ji32(sh.points[pi])) }
+        let st = Vec.with_capacity<std.json.Value>(sh.triangles.len())
+        for ti in 0u64..sh.triangles.len() { st.push(ju32(sh.triangles[ti].to_u32())) }
+        let srow = Vec.with_capacity<std.json.Value>(2u64)
+        srow.push(jlist(move sp)); srow.push(jlist(move st))
+        shells_l.push(jlist(move srow))
+    }
+
+    let joins_l = Vec.with_capacity<std.json.Value>(joins_raw.len())
+    for ji in 0u64..joins_raw.len() {
+        let jr = joins_raw[ji]
+        let f = jget_str(jr, "first") ?? ""
+        let s = jget_str(jr, "second") ?? ""
+        let area = jget_f32(jr, "area") ?? 0.01f32
+        if by_name.get_view(f) is .Some(ia) && by_name.get_view(s) is .Some(ib) {
+            let jrow = Vec.with_capacity<std.json.Value>(3u64)
+            jrow.push(ju64(ia.to_owned())); jrow.push(ju64(ib.to_owned())); jrow.push(jf32(area))
+            joins_l.push(jlist(move jrow))
+        }
+    }
+
+    let mounds_l = Vec.with_capacity<std.json.Value>(1u64)
+    let mrow = Vec.with_capacity<std.json.Value>(5u64)
+    mrow.push(jf64((lo[0u64] + hi[0u64]) * 0.5f64))
+    mrow.push(jf64(lo[1u64]))
+    mrow.push(jf64((lo[2u64] + hi[2u64]) * 0.5f64))
+    let rad = std.f64.sqrt((hi[0u64] - lo[0u64]) * (hi[0u64] - lo[0u64]) + (hi[2u64] - lo[2u64]) * (hi[2u64] - lo[2u64])) * 0.6f64
+    mrow.push(jf64(rad))
+    mrow.push(jf64(props.volume * 0.8f64))
+    mounds_l.push(jlist(move mrow))
+
+    let o = JObj.new()
+    o.put("version", ju32(2u32))
+    o.put("material", jstr(mat.name))
+    o.put("matter", jvec4([mat.density, mat.friction, mat.restitution, mat.brittleness]))
+    o.put("rubble", jf32(rubble))
+    o.put("parts", jlist(move parts_l))
+    o.put("shells", jlist(move shells_l))
+    o.put("joins", jlist(move joins_l))
+    o.put("mounds", jlist(move mounds_l))
+    o.build()
+}

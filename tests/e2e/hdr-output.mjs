@@ -1,5 +1,5 @@
 // HDR output against SDR on the same frames of the grading fixture.
-//   python3 scripts/author.py tests/fixtures/grading.psy --out target/grade-study --browser
+//   python3 scripts/author.py tests/fixtures/grading.venom --out target/grade-study --browser
 //   node tests/e2e/hdr-output.mjs target/grade-study
 //   python3 tests/e2e/hdr_output.py target/grade-study
 // Three connections draw the same frames: no output option (SDR, as every

@@ -1,0 +1,831 @@
+/// Comprehensive unit, scenario, multi-kit composition, Venom v4 showcase, `std.fuel`
+/// metering, and `pkg/verify` property-based test suite for `pe-kits`.
+namespace pe_kits
+
+// ---------------------------------------------------------------------------
+// 1. Saves Kit Tests (`kits/saves/{slots,example}.psy`)
+// ---------------------------------------------------------------------------
+
+test "saves: write, list, view, load, delete, limits, and rejection invariance" {
+    let store = match saves_initial(2u32, 512u64) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    assert store.format == 1u32 && store.serial == 0u32 && store.slot_limit == 2u32 && store.byte_limit == 512u64
+
+    let mk_purse = |coins: u32| -> pe_codec.SortedMap<SaveSection> {
+        let secs = pe_codec.SortedMap.new<SaveSection>()
+        let _ = secs.insert("purse", SaveSection.new(1u32, "{\"coins\":${coins}}"))
+        secs
+    }
+
+    let w1 = match saves_write(mut store, "river", mk_purse(3u32), 3u32, .Some("By the river")) {
+        .Ok(r) => move r, .Err(_) => { assert false; return }
+    }
+    assert w1.created && w1.serial == 1u32 && w1.events.len() == 1u64 && w1.events[0u64].kind == "saves.written"
+    assert w1.checksum.len() == 64u64
+
+    assert saves_write(mut store, "camp", mk_purse(5u32), 5u32, .None) is .Ok(_)
+    let w3 = match saves_write(mut store, "river", mk_purse(8u32), 8u32, .None) {
+        .Ok(r) => move r, .Err(_) => { assert false; return }
+    }
+    assert !w3.created && w3.serial == 3u32
+
+    // All rejected operations leave store snapshot bit-identical!
+    let snap_before = saves_store_snapshot_json(store)
+    match saves_write(mut store, "third", mk_purse(1u32), 1u32, .None) { .Err(e) => assert e.reason == "full", .Ok(_) => assert false }
+    match saves_write(mut store, "bad name", mk_purse(1u32), 1u32, .None) { .Err(e) => assert e.reason == "name", .Ok(_) => assert false }
+    let empty_secs = pe_codec.SortedMap.new<SaveSection>()
+    match saves_write(mut store, "camp", empty_secs, 1u32, .None) { .Err(e) => assert e.reason == "sections", .Ok(_) => assert false }
+    let bad_ver = pe_codec.SortedMap.new<SaveSection>()
+    let _ = bad_ver.insert("purse", SaveSection.new(0u32, "{}"))
+    match saves_write(mut store, "camp", bad_ver, 1u32, .None) { .Err(e) => assert e.reason == "section", .Ok(_) => assert false }
+    let big_str = std.bytes.Bytes.with_capacity(620u64)
+    big_str.push_str("{\"note\":\"")
+    for _ in 0u64..600u64 { big_str.push_byte(120u8) }
+    big_str.push_str("\"}")
+    let huge_secs = pe_codec.SortedMap.new<SaveSection>()
+    let _ = huge_secs.insert("purse", SaveSection.new(1u32, big_str.into_str_lossy()))
+    match saves_write(mut store, "camp", huge_secs, 1u32, .None) { .Err(e) => assert e.reason == "size", .Ok(_) => assert false }
+    match saves_load(store, "lost", .None) { .Err(e) => assert e.reason == "missing", .Ok(_) => assert false }
+    match saves_remove(mut store, "lost") { .Err(e) => assert e.reason == "missing", .Ok(_) => assert false }
+    assert saves_store_snapshot_json(store) == snap_before
+
+    // Sorted list & view
+    let rows = saves_list(store)
+    assert rows.len() == 2u64 && rows[0u64].name == "camp" && rows[1u64].name == "river" && rows[1u64].label == "By the river"
+    let vw = saves_view(store)
+    assert vw.latest == "river" && vw.free == 0u64 && vw.count == 2u64
+
+    let c1 = pe_codec.SortedMap.new<SectionContract>()
+    let _ = c1.insert("purse", SectionContract.exact(1u32))
+    let loaded = match saves_load(store, "river", .Some(move c1)) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert loaded.migrated.len() == 0u64 && loaded.events[0u64].kind == "saves.loaded"
+    assert loaded.sections.get_view("purse") is .Some(ps) && ps.data_json == "{\"coins\":8}"
+
+    let rem = match saves_remove(mut store, "camp") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert rem.events[0u64].kind == "saves.deleted" && saves_list(store).len() == 1u64
+}
+
+test "saves: schema migrations, closure hooks, export/import tamper rejection, progress, and autosave rollback" {
+    let old = SaveSection.new(1u32, "{\"gold\":4,\"scratch\":true}")
+    let m1 = SectionMigration.new(1u32, 2u32)
+    let _ = m1.rename.insert("gold", "coins")
+    m1.remove.push("scratch")
+    let m2 = SectionMigration.new(2u32, 3u32)
+    let _ = m2.defaults.insert("gems", "0")
+    let _ = m2.defaults.insert("coins", "99")
+    let contract = SectionContract.exact(3u32)
+    contract.migrations.push(m1.clone_mig())
+    contract.migrations.push(m2.clone_mig())
+
+    let up = match saves_upgrade_section(old.clone_sec(), contract.clone_contract()) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert up.version == 3u32 && up.from == 1u32 && up.data_json == "{\"coins\":4,\"gems\":0}"
+
+    // Custom Venom closure migration hook
+    let up_hook = match saves_upgrade_with_hook(
+        SaveSection.new(1u32, "{\"gold\":10}"),
+        SectionContract { has_version: true, version: 2u32, optional: false, migrations: [SectionMigration.new(1u32, 2u32)] },
+        |_from: u32, _json: str| -> Result<str, str> { .Ok("{\"coins\":20}") },
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert up_hook.data_json == "{\"coins\":20}"
+
+    // Missing migration step / rename collision / newer rejection
+    let missing_step = SectionContract.exact(3u32)
+    missing_step.migrations.push(m1.clone_mig())
+    match saves_upgrade_section(old.clone_sec(), missing_step) { .Err(e) => assert e.reason == "migration", .Ok(_) => assert false }
+    let collide = SectionMigration.new(1u32, 2u32)
+    let _ = collide.rename.insert("gold", "scratch")
+    let collide_c = SectionContract.exact(2u32); collide_c.migrations.push(move collide)
+    match saves_upgrade_section(old.clone_sec(), collide_c) { .Err(e) => assert e.reason == "migration", .Ok(_) => assert false }
+    match saves_upgrade_section(SaveSection.new(4u32, "{}"), SectionContract.exact(3u32)) { .Err(e) => assert e.reason == "newer", .Ok(_) => assert false }
+
+    // Write old slot -> migrating read leaves stored slot untouched -> export/import -> tamper rejected!
+    let store = saves_initial_default()
+    let secs = pe_codec.SortedMap.new<SaveSection>()
+    let _ = secs.insert("purse", old.clone_sec())
+    let _ = secs.insert("notes", SaveSection.new(1u32, "{}"))
+    assert saves_write(mut store, "old", secs, 9u32, .Some("v1")) is .Ok(_)
+
+    let read_c = pe_codec.SortedMap.new<SectionContract>()
+    let _ = read_c.insert("purse", contract.clone_contract())
+    let _ = read_c.insert("map", SectionContract.optional_v(1u32))
+    let loaded = match saves_load(store, "old", .Some(move read_c)) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert loaded.migrated.len() == 1u64 && loaded.migrated[0u64].from == 1u32 && loaded.migrated[0u64].to == 3u32
+    assert loaded.sections.get_view("purse") is .Some(ps) && ps.data_json == "{\"coins\":4,\"gems\":0}"
+    // Unmigrated raw load still sees version 1
+    let raw_loaded = match saves_load(store, "old", .None) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert raw_loaded.sections.get_view("purse") is .Some(ps) && ps.version == 1u32
+
+    let doc = match saves_export_slot(store, "old") { .Ok(d) => move d, .Err(_) => { assert false; return } }
+    let fresh = saves_initial_default()
+    assert saves_import_slot(mut fresh, doc.clone_doc(), .Some("copy"), false) is .Ok(_)
+    match saves_import_slot(mut fresh, doc.clone_doc(), .Some("copy"), false) { .Err(e) => assert e.reason == "exists", .Ok(_) => assert false }
+    assert saves_import_slot(mut fresh, doc.clone_doc(), .Some("copy"), true) is .Ok(_)
+
+    // Tampered document payload (even same length!) rejected via BLAKE3 checksum!
+    let tampered = doc.clone_doc()
+    let _ = tampered.sections.insert("purse", SaveSection.new(1u32, "{\"gold\":5,\"scratch\":true}"))
+    match saves_import_slot(mut fresh, tampered, .Some("bad"), false) { .Err(e) => assert e.reason == "damaged", .Ok(_) => assert false }
+
+    // Cross-run `saves_progress`: valid migrates, newer goes into `refused`!
+    let prog_secs = pe_codec.SortedMap.new<SaveSection>()
+    let _ = prog_secs.insert("purse", SaveSection.new(1u32, "{\"gold\":40}"))
+    let _ = prog_secs.insert("best", SaveSection.new(3u32, "{}"))
+    let (pb, _pr, pc) = saves_measure_sections(prog_secs)
+    let pdoc = SaveDocument { format: 1u32, name: "prog", label: "", tick: 1u32, bytes: pb, checksum: pc, sections: move prog_secs }
+    let pcontract = pe_codec.SortedMap.new<SectionContract>()
+    let pm = SectionMigration.new(1u32, 2u32); let _ = pm.rename.insert("gold", "coins")
+    let pc_purse = SectionContract.exact(2u32); pc_purse.migrations.push(move pm)
+    let _ = pcontract.insert("purse", move pc_purse)
+    let _ = pcontract.insert("best", SectionContract.exact(1u32))
+    let pr = saves_progress(pdoc, pcontract)
+    assert !pr.ok
+    assert pr.sections.get_view("purse") is .Some(pp) && pp.data_json == "{\"coins\":40}"
+    assert pr.refused.get_view("best") is .Some(rf) && rf == "newer"
+
+    // Autosave ring + automatic rollback past corrupt slot!
+    let ring_store = saves_initial_default()
+    ring_store.autosave_ring_size = 3u32
+    let a1 = pe_codec.SortedMap.new<SaveSection>(); let _ = a1.insert("purse", SaveSection.new(1u32, "{\"coins\":10}"))
+    let a2 = pe_codec.SortedMap.new<SaveSection>(); let _ = a2.insert("purse", SaveSection.new(1u32, "{\"coins\":20}"))
+    assert saves_autosave(mut ring_store, a1, 10u32, "a1") is .Ok(_)
+    assert saves_autosave(mut ring_store, a2, 20u32, "a2") is .Ok(_)
+    // Corrupt autosave_1 in-place!
+    for i in 0u64..ring_store.slots.len() {
+        if ring_store.slots[i].name == "autosave_1" {
+            let _ = ring_store.slots[i].sections.insert("purse", SaveSection.new(1u32, "{\"coins\":99}"))
+        }
+    }
+    match saves_load(ring_store, "autosave_1", .None) { .Err(e) => assert e.reason == "corrupt", .Ok(_) => assert false }
+    let rolled_back = match saves_load_latest_valid(ring_store, .None) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert rolled_back.slot == "autosave_0"
+    assert rolled_back.sections.get_view("purse") is .Some(rb) && rb.data_json == "{\"coins\":10}"
+}
+
+test "saves: PurseGame (kits/saves/example.psy) runs inside world.Run with cross-run export/import" {
+    let g1 = PurseGame.new(2u32)
+    let arc1 = match kits_build_arcade(g1.snapshot_state_json()) { .Ok(a) => move a, .Err(_) => { assert false; return } }
+    let run1 = match world.Run.new(world.SimState.new(move arc1, 1u32, 300u32, 0u8), move g1, "saves.purse") {
+        .Ok(r) => move r, .Err(_) => { assert false; return }
+    }
+    assert run1.step_n(4u32) is .Ok(_)
+    run1.module.enqueue(.Write { slot: "camp", label: "Camp" })
+    assert run1.step() is .Ok(_)
+    assert run1.module.coins == 15u64 // 1+2+3+4+5
+    assert run1.step_n(5u32) is .Ok(_)
+    assert run1.module.coins == 55u64
+    run1.module.enqueue(.Load { slot: "camp" })
+    assert run1.step() is .Ok(_)
+    assert run1.module.coins == 15u64 && run1.module.last == "ok"
+    run1.module.enqueue(.Load { slot: "nowhere" })
+    assert run1.step() is .Ok(_)
+    assert run1.module.last == "missing"
+    run1.module.enqueue(.ExportSlot { slot: "camp" })
+    assert run1.step() is .Ok(_)
+    let doc = match run1.module.last_document { .Some(d) => d.clone_doc(), .None => { assert false; return } }
+    assert run1.count_events("game.saves.written") == 1u64
+    assert run1.count_events("game.saves.loaded") == 1u64
+
+    // Import exported document into a brand-new world.Run!
+    let g2 = PurseGame.new(2u32)
+    let arc2 = match kits_build_arcade(g2.snapshot_state_json()) { .Ok(a) => move a, .Err(_) => { assert false; return } }
+    let run2 = match world.Run.new(world.SimState.new(move arc2, 1u32, 300u32, 0u8), move g2, "saves.purse.2") {
+        .Ok(r) => move r, .Err(_) => { assert false; return }
+    }
+    assert run2.step_n(2u32) is .Ok(_)
+    run2.module.enqueue(.ImportSlot { doc: move doc, as_name: .None, overwrite: false })
+    assert run2.step() is .Ok(_)
+    run2.module.enqueue(.Load { slot: "camp" })
+    assert run2.step() is .Ok(_)
+    assert run2.module.coins == 15u64 && run2.module.last == "ok"
+    run2.module.enqueue(.Remove { slot: "camp" })
+    assert run2.step() is .Ok(_)
+    assert run2.module.saves.slots.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Inventory Kit Tests (`kits/inventory/{rules,example}.psy`, `example.json`)
+// ---------------------------------------------------------------------------
+
+test "inventory: stacks, weight, equipment swap, tight-pack guard, crafting, reach, and save/restore" {
+    let book = inv_example_catalog()
+    let rep = inv_inspect(book)
+    assert rep.ok && rep.issues.len() == 0u64
+
+    let st = match inv_initial(book) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let moved = match inv_transfer(book, mut st, "chest", "hero", "sword", 1i64) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert moved.events.len() == 2u64
+    let worn = match inv_equip(book, mut st, "hero", "hand", "sword") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert worn.events.len() == 2u64
+    match inv_equip(book, mut st, "hero", "belt", "sword") { .Err(e) => assert e.reason == "unfit", .Ok(_) => assert false }
+    assert inv_equip(book, mut st, "hero", "belt", "lantern") is .Ok(_)
+    match inv_equip(book, mut st, "hero", "hand", "lantern") { .Err(e) => assert e.reason == "insufficient", .Ok(_) => assert false }
+    match inv_equip(book, mut st, "hero", "hand", "sword") { .Err(e) => assert e.reason == "equipped", .Ok(_) => assert false }
+    match inv_equip(book, mut st, "hero", "head", "sword") { .Err(e) => assert e.reason == "slot", .Ok(_) => assert false }
+
+    // Worn items count toward weight (8 + 2 = 10), so 40-weight anvil fails
+    assert inv_weight(book, st, "hero") == 10i64
+    match inv_transfer(book, mut st, "chest", "hero", "anvil", 1i64) { .Err(e) => assert e.reason == "weight", .Ok(_) => assert false }
+    assert inv_transfer(book, mut st, "chest", "hero", "herb", 14i64) is .Ok(_)
+    assert inv_room(book, st, "hero", "herb") == 6i64
+    match inv_add(book, mut st, "hero", "herb", 7i64, false) { .Err(e) => assert e.reason == "weight", .Ok(_) => assert false }
+    let part = match inv_add(book, mut st, "hero", "herb", 7i64, true) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert part.added == 6i64 && part.left == 1i64 && part.count == 20i64
+    match inv_add(book, mut st, "hero", "coin", 300i64, false) { .Err(e) => assert e.reason == "capacity", .Ok(_) => assert false }
+
+    assert inv_remove(book, mut st, "hero", "herb", 15i64) is .Ok(_)
+    assert inv_count(book, st, "hero", "herb") == 5i64
+    assert inv_unequip(book, mut st, "hero", "hand") is .Ok(_)
+    assert inv_unequip(book, mut st, "hero", "belt") is .Ok(_)
+    assert inv_transfer(book, mut st, "hero", "merchant", "lantern", 1i64) is .Ok(_)
+    let swap = match inv_equip(book, mut st, "merchant", "hand", "lantern") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert swap.previous == "sword" && swap.events.len() == 3u64
+
+    // Swap stacks & atomic crafting (craft 2 coins + 2 herbs -> 1 letter; also fail-rollback when overweight)
+    assert inv_swap_stacks(book, mut st, "hero", 0u64, 1u64) is .Ok(_)
+    let craft_ok = CraftingRecipe {
+        id: "brew_letter"
+        inputs: [CraftingLine { item: "coin", count: 2i64 }, CraftingLine { item: "herb", count: 2i64 }]
+        outputs: [CraftingLine { item: "letter", count: 1i64 }]
+    }
+    assert inv_craft(book, mut st, "hero", craft_ok) is .Ok(_)
+    assert inv_count(book, st, "hero", "letter") == 1i64 && inv_count(book, st, "hero", "coin") == 10i64
+    let pre_fail_json = inv_state_to_json(st)
+    let craft_heavy = CraftingRecipe {
+        id: "anvil_forge"
+        inputs: [CraftingLine { item: "coin", count: 1i64 }]
+        outputs: [CraftingLine { item: "anvil", count: 1i64 }]
+    }
+    match inv_craft(book, mut st, "hero", craft_heavy) { .Err(e) => assert e.reason == "weight", .Ok(_) => assert false }
+    assert inv_state_to_json(st) == pre_fail_json // zero partial coin loss!
+
+    // Player request reach & command guard
+    let reach: [str; 1] = ["hero"]
+    match inv_request(book, mut st, .Transfer { from: "chest", to: "hero", item: "anvil", count: 1i64 }, reach) {
+        .Err(e) => assert e.reason == "reach" && e.id == "chest", .Ok(_) => assert false
+    }
+    match inv_request(book, mut st, .Add { holder: "hero", item: "coin", count: 5i64, partial: false }, reach) {
+        .Err(e) => assert e.reason == "command", .Ok(_) => assert false
+    }
+
+    // Save/restore + catalog inspection fault checks
+    let sec = inv_save(st)
+    let back = match inv_restore(book, sec) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert inv_state_to_json(back.state) == inv_state_to_json(st)
+    assert back.events[0u64].kind == "inventory.restored"
+
+    let bad_book = inv_example_catalog()
+    bad_book.version = 2u32
+    assert !inv_inspect(bad_book).ok
+}
+
+// ---------------------------------------------------------------------------
+// 3. Quest Kit Tests (`kits/quest/{rules,example}.psy`, `example.json`)
+// ---------------------------------------------------------------------------
+
+test "quest: stages, prereq DAG cycle detection, fail objective, repeatable, timeout, and branching rewards" {
+    let book = quest_example_catalog()
+    assert quest_inspect(book).ok
+
+    // Cycle detection catches lamp <-> gate cycle!
+    let cyc = quest_example_catalog()
+    if cyc.quests.get_view("lamp") is .Some(ld) {
+        let copy_l = ld.clone_quest()
+        copy_l.prereqs.push("gate")
+        let _ = cyc.quests.insert("lamp", move copy_l)
+    }
+    let cyc_rep = quest_inspect(cyc)
+    assert !cyc_rep.ok && cyc_rep.has_issue("cycle", "gate")
+
+    let st = quest_initial(book)
+    assert quest_status(book, st, "lamp") is .Available
+    assert quest_status(book, st, "gate") is .Locked
+    assert quest_status(book, st, "ghost") is .Unknown
+    match quest_start(book, mut st, "gate", 5u32) { .Err(e) => assert e.reason == "locked" && e.id == "lamp", .Ok(_) => assert false }
+
+    let s_lamp = match quest_start(book, mut st, "lamp", 5u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert s_lamp.stage == "gather" && s_lamp.events[0u64].kind == "quest.started"
+    let n1 = match quest_notify(book, mut st, "herb.picked", 2i64, 6u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert n1.matched == 1u64 && quest_stage(book, st, "lamp") == "gather"
+    let n2 = match quest_notify(book, mut st, "herb.picked", 5i64, 7u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert n2.events.len() == 2u64 && n2.events[1u64].kind == "quest.stage" && quest_stage(book, st, "lamp") == "deliver"
+    let done = match quest_progress(book, mut st, "lamp", "keeper", 1i64, 9u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert done.completed.len() == 1u64 && done.rewards.len() == 1u64
+    assert map_get_i64(done.rewards[0u64].items, "coin", 0i64) == 20i64
+    assert quest_status(book, st, "gate") is .Available
+
+    // Gate fail objective
+    assert quest_start(book, mut st, "gate", 10u32) is .Ok(_)
+    assert quest_notify(book, mut st, "guard.alerted", 1i64, 11u32) is .Ok(_)
+    let lost = match quest_notify(book, mut st, "guard.alerted", 1i64, 12u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert lost.failed.len() == 1u64 && quest_status(book, st, "gate") is .Failed
+
+    // Repeatable rounds + abandon + tick timeout
+    assert quest_start(book, mut st, "rounds", 200u32) is .Ok(_)
+    assert quest_notify(book, mut st, "post.checked", 2i64, 205u32) is .Ok(_)
+    assert quest_start(book, mut st, "rounds", 210u32) is .Ok(_)
+    assert quest_abandon(book, mut st, "rounds") is .Ok(_)
+    assert quest_start(book, mut st, "rounds", 220u32) is .Ok(_)
+    assert quest_describe(book, st, "rounds", .Some(230u32)) is .Some(desc) && desc.remaining == 40i64
+    assert quest_expire(book, mut st, 269u32) is .Ok(e1) && e1.failed.len() == 0u64
+    assert quest_expire(book, mut st, 270u32) is .Ok(e2) && e2.failed.len() == 1u64 && e2.failed[0u64] == "rounds"
+
+    // Save/restore roundtrip
+    let qsec = quest_save(st)
+    let qback = match quest_restore(book, qsec) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert quest_state_to_json(qback.state) == quest_state_to_json(st)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dialogue Kit Tests (`kits/dialogue/{rules,example}.psy`, `example.json`)
+// ---------------------------------------------------------------------------
+
+test "dialogue: Lamp Keeper graph, cross-kit atomic rollback, hidden choices, locales, and inspection" {
+    let ib = inv_example_catalog()
+    let qb = quest_example_catalog()
+    let db = dlg_example_catalog()
+    assert dlg_inspect(db, .Some(ib.clone_cat()), .Some(qb.clone_cat())).ok
+
+    let st = dlg_initial(db)
+    let w = DialogueWorld {
+        tick: 7u32
+        inventory: .Some(DialogueInvBinding { book: ib.clone_cat(), state: match inv_initial(ib) { .Ok(s) => move s, .Err(_) => { assert false; return } } })
+        quests: .Some(DialogueQuestBinding { book: qb.clone_cat(), state: quest_initial(qb) })
+    }
+
+    let op = match dlg_open(db, mut st, "keeper", mut w) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert op.node == "greet" && op.turn == 1u32
+    let v_es = match dlg_view(db, st, "es", w) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert v_es.name == "Farolera" && v_es.choices[2u64].label == "Adiós."
+
+    // Stale turn guard
+    match dlg_choose(db, mut st, "ask", 0u32, mut w) { .Err(e) => assert e.reason == "stale", .Ok(_) => assert false }
+    assert dlg_choose(db, mut st, "ask", st.turn, mut w) is .Ok(_)
+    assert dlg_choose(db, mut st, "accept", st.turn, mut w) is .Ok(_)
+    assert st.node == "briefed" && map_get_bool(st.flags, "met", false)
+    assert dlg_choose(db, mut st, "continue", st.turn, mut w) is .Ok(c_end) && c_end.closed
+
+    // Re-open enters `waiting`, then `shop` -> prove atomic rollback when merchant has 0 herbs!
+    assert dlg_open(db, mut st, "keeper", mut w) is .Ok(op2) && op2.node == "waiting"
+    assert dlg_choose(db, mut st, "trade", st.turn, mut w) is .Ok(_)
+    let saved_inv = match w.inventory { .Some(b) => b.state.clone_state(), .None => { assert false; return } }
+    if std.mem.replace(mut w.inventory, Option<DialogueInvBinding>.None) is .Some(b) {
+        assert inv_remove(b.book, mut b.state, "merchant", "herb", 20i64) is .Ok(_)
+        w.inventory = .Some(move b)
+    }
+    match dlg_choose(db, mut st, "buy", st.turn, mut w) { .Err(e) => assert e.reason == "insufficient" && e.id == "herb", .Ok(_) => assert false }
+    // Hero still has all 12 coins because effect transaction rolled back!
+    if w.inventory is .Some(b) { assert inv_count(b.book, b.state, "hero", "coin") == 12i64 }
+
+    // Restore merchant stock, buy 3 herbs, deliver, collect hidden gift + start gate quest!
+    if std.mem.replace(mut w.inventory, Option<DialogueInvBinding>.None) is .Some(b) {
+        b.state = move saved_inv
+        w.inventory = .Some(move b)
+    }
+    assert dlg_choose(db, mut st, "buy", st.turn, mut w) is .Ok(_)
+    assert dlg_choose(db, mut st, "buy", st.turn, mut w) is .Ok(_)
+    assert dlg_choose(db, mut st, "buy", st.turn, mut w) is .Ok(_)
+    assert map_get_i64(st.counters, "bought", 0i64) == 3i64
+    assert dlg_choose(db, mut st, "back", st.turn, mut w) is .Ok(_)
+    assert dlg_open(db, mut st, "keeper", mut w) is .Ok(_)
+    let deliv = match dlg_choose(db, mut st, "deliver", st.turn, mut w) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert deliv.rewards.len() == 1u64
+    // Both hidden choices (`gate` and `gift`) now appear!
+    let v_thanks = match dlg_view(db, st, "en", w) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert v_thanks.choices.len() == 3u64
+    assert dlg_choose(db, mut st, "gift", st.turn, mut w) is .Ok(_)
+    assert dlg_choose(db, mut st, "gate", st.turn, mut w) is .Ok(_)
+    assert dlg_close(mut st) is .Ok(_)
+    assert st.history.len() == 11u64
+
+    // Static unreachable / no_exit detection
+    let bad_db = dlg_example_catalog()
+    if bad_db.dialogues.get_view("keeper") is .Some(kd) {
+        let kc = kd.clone_def()
+        if kc.nodes.get_view("shop") is .Some(sn) {
+            let snc = sn.clone_node()
+            snc.choices[1u64].next = "shop" // removes exit from shop loop!
+            let _ = kc.nodes.insert("shop", move snc)
+        }
+        let _ = bad_db.dialogues.insert("keeper", move kc)
+    }
+    let bad_rep = dlg_inspect(bad_db, .None, .None)
+    assert !bad_rep.ok && bad_rep.has_issue("no_exit", "keeper.shop")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Actions Kit Tests (`kits/actions/{rules.psy,example.json}` + Combos/Buffers/Tags)
+// ---------------------------------------------------------------------------
+
+test "actions: Vec3 spatial access, local-closure ranking, holds/TTL, combos, input buffer, and state tags" {
+    let book = act_example_book()
+    assert act_inspect(book).ok
+    let st = act_initial(book)
+
+    // Spatial ranking using Venom v4 Vec3 arithmetic & local closure
+    let ctx = ActionCtx.at(10u32)
+    ctx.permissions.push("print")
+    ctx.origin = .Some(Vec3.ZERO)
+    ctx.forward = .Some(Vec3.X)
+    let targets = Vec.new<ActionTarget>()
+    targets.push(ActionTarget { id: "far_desk", action: "order", priority: 1i64, position: Vec3.new(3.0f32, 0.0f32, 0.0f32), has_observed: true, observed_tick: 10u32, visible: true })
+    targets.push(ActionTarget { id: "near_desk", action: "order", priority: 1i64, position: Vec3.new(1.5f32, 0.0f32, 0.0f32), has_observed: true, observed_tick: 10u32, visible: true })
+    targets.push(ActionTarget { id: "behind_desk", action: "order", priority: 9i64, position: Vec3.new(-1.0f32, 0.0f32, 0.0f32), has_observed: true, observed_tick: 10u32, visible: true })
+    let ranked = act_rank(book, st, ctx, targets.view_of())
+    assert ranked.selected is .Some(sel) && sel == "near_desk"
+    assert !ranked.rows[2u64].ok && ranked.rows[2u64].reason == "facing"
+
+    // Reserve holds stock so a second concurrent order is rejected with `insufficient`!
+    ctx.target = .Some(targets[1u64].clone_target())
+    let h1 = match act_reserve(book, mut st, "order", ctx) { .Ok(h) => move h, .Err(_) => { assert false; return } }
+    match act_reserve(book, mut st, "order", ctx) { .Err(e) => assert e.reason == "insufficient" && e.id == "tokens", .Ok(_) => assert false }
+    // Cancel frees stock again!
+    assert act_settle(book, mut st, h1.token, ctx, true) is .Ok(_)
+    let h2 = match act_reserve(book, mut st, "order", ctx) { .Ok(h) => move h, .Err(_) => { assert false; return } }
+    // Commit applies cost/give
+    assert act_settle(book, mut st, h2.token, ctx, false) is .Ok(_)
+    assert map_get_i64(st.stock, "tokens", 0i64) == 1i64 && map_get_i64(st.stock, "paper", 0i64) == 1i64
+
+    // Extended combo chain + startup/recovery cancel windows + input buffer + state tags!
+    let cbook = ActionBook.new()
+    let slash1 = ActionDef.new()
+    slash1.stamina_cost = 15i64
+    slash1.startup_ticks = 3u32
+    slash1.active_ticks = 2u32
+    slash1.recovery_ticks = 4u32
+    slash1.cancel_in_active = false
+    slash1.cancel_in_recovery = true
+    slash1.combo_next.push("slash2")
+    slash1.combo_window_ticks = 8u32
+    slash1.when.require_tags.push("grounded")
+    slash1.when.forbid_tags.push("stunned")
+    let slash2 = ActionDef.new()
+    slash2.stamina_cost = 20i64
+    slash2.startup_ticks = 2u32
+    slash2.active_ticks = 2u32
+    slash2.recovery_ticks = 3u32
+    let _ = cbook.actions.insert("slash1", move slash1)
+    let _ = cbook.actions.insert("slash2", move slash2)
+
+    let cst = act_initial(cbook)
+    // Missing required tag "grounded" fails
+    match act_execute(cbook, mut cst, "slash1", ActionCtx.at(1u32)) { .Err(e) => assert e.reason == "tag_required", .Ok(_) => assert false }
+    let _ = cst.tags.insert("grounded", true)
+    assert act_execute(cbook, mut cst, "slash1", ActionCtx.at(1u32)) is .Ok(_)
+    assert cst.combo_step == 1u32 && cst.stamina == 85i64
+    // During startup (tick 2), cannot cancel -> buffer `slash2`!
+    assert act_current_phase(cbook, cst, 2u32) is .Startup
+    match act_execute(cbook, mut cst, "slash2", ActionCtx.at(2u32)) { .Err(e) => assert e.reason == "busy", .Ok(_) => assert false }
+    act_buffer_input(mut cst, "slash2", "", 2u32, 10u32)
+    // Advance through startup -> at active/combo tick 4, buffered `slash2` fires and chains combo_step == 2!
+    let fired_tick: u32 = 0u32
+    for tk in 2u32..8u32 {
+        if act_tick(cbook, mut cst, ActionCtx.at(tk)) is .Some(name) {
+            assert name == "slash2"
+            fired_tick = tk
+            break
+        }
+    }
+    assert fired_tick == 4u32 && cst.combo_step == 2u32
+}
+
+// ---------------------------------------------------------------------------
+// 6. Cadence Kit Tests (`kits/cadence/{1.0.0,2.0.0,rhythm}.json` + BeatGrid)
+// ---------------------------------------------------------------------------
+
+test "cadence: v1->v2 clock migration, line generator Vec3/Color, cadence.smoke 6 beats, and BeatGrid ramps" {
+    let c1 = CadenceClockV1 { ticks: 7u32 }
+    let c2 = cadence_migrate_clock_v1_to_v2(c1)
+    assert c2.elapsed == 7u32
+    let mig_json = match cadence_migrate_clock_json_v1_to_v2("{\"ticks\":7}") { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    assert mig_json == "{\"elapsed\":7}"
+
+    // Line generator with Venom v4 Vec3 arithmetic & Color
+    let ops = match cadence_generate_line(.None, 3u32, 1.5f32, 2u32) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+    assert ops.len() == 3u64
+    assert ops[0u64].at == Vec3.new(-1.5f32, 2.0f32, 0.0f32)
+    assert ops[1u64].at == Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    assert ops[2u64].at == Vec3.new(1.5f32, 2.0f32, 0.0f32)
+    assert ops[0u64].size == Vec3.splat(0.7f32)
+
+    // `cadence.smoke` route: 3 markers, period 12, 26 ticks => exactly 6 `game.beat` events!
+    let sm = CadenceSmokeModule.new(2u32, 3u32, 12u32)
+    let arc = match kits_build_arcade(sm.snapshot_state_json()) { .Ok(a) => move a, .Err(_) => { assert false; return } }
+    let run = match world.Run.new(world.SimState.new(move arc, 1u32, 100u32, 0u8), move sm, "cadence.smoke") {
+        .Ok(r) => move r, .Err(_) => { assert false; return }
+    }
+    assert run.step_n(26u32) is .Ok(_)
+    assert run.count_events("game.beat") == 6u64
+
+    // BPM BeatGrid: 120 BPM @ 60 Hz => 1 beat every 30 ticks, 1 bar every 120 ticks!
+    let g = match beat_grid_new(120.0, 4u32, 4u32, 35.0, 90.0) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    let ramp = TempoRamp.none()
+    let beats: u64 = 0u64
+    let bars: u64 = 0u64
+    for _ in 0u32..120u32 {
+        let step = beat_grid_step(mut g, mut ramp, 60.0)
+        if step.crossed_beat { beats += 1u64 }
+        if step.crossed_bar { bars += 1u64 }
+    }
+    assert beats == 4u64 && bars == 1u64
+
+    // Tempo & time-signature ramp (120 -> 180 BPM over 30 ticks, 4/4 -> 3/4) + phase sync + streak multipliers
+    let r2 = match beat_grid_make_ramp(g, 180.0, 30u32, 3u32, 4u32) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    for _ in 0u32..30u32 { let _ = beat_grid_step(mut g, mut r2, 60.0) }
+    assert g.bpm == 180.0 && g.beats_per_bar == 3u32 && !r2.active
+    beat_grid_sync_phase(mut g, 2.25)
+    assert std.f64.abs(g.beat_phase - 0.25) < 1e-12
+
+    for _ in 0u32..8u32 { let _ = beat_grid_submit_hit(mut g, -10.0) }
+    assert g.streak == 8u32 && beat_grid_streak_multiplier(g.streak) == 3u32
+    let miss = beat_grid_submit_hit(mut g, 120.0)
+    assert (miss.grade is .Miss) && g.streak == 0u32 && g.max_streak == 8u32
+}
+
+// ---------------------------------------------------------------------------
+// 7. Recipes, KitRegistry, Venom v4 @component/@state/@world_coord, Fuel, & Multi-Kit Run
+// ---------------------------------------------------------------------------
+
+test "recipes & registry: door/check-door, StudioSession, semver resolution, and .venom templates" {
+    let rep = match check_door_recipe() { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert rep.pass && rep.max_height == 3.0f32 && rep.tick == rep.first_match_tick && rep.tick > 0u32 && rep.tick <= 30u32
+
+    // StudioSession (`preview.psy`) revision history & undo
+    let st = StudioSession.new("t1", "rev0")
+    let cp = StudioSession.checkpoint(50u32, "{\"stage\":\"cook\"}")
+    assert cp.method == "script.checkpoint"
+    let u1 = st.scene_update("[{\"op\":\"create\"}]", "rev1")
+    assert u1.method == "scene.patch" && st.revision == "rev1" && st.history.len() == 1u64
+    let f1 = st.film_direct("preview", .None, .None)
+    assert f1.params_json.contains("\"revision\":\"rev1\"")
+    let f2 = st.film_direct("render", .Some("plan-abc"), .None)
+    assert f2.params_json.contains("\"fromPreview\":\"plan-abc\"")
+    let undo = match st.scene_undo(.None, "rev0") { .Ok(c) => move c, .Err(_) => { assert false; return } }
+    assert undo.method == "revision.revert" && st.revision == "rev0"
+
+    // KitRegistry: all 8 entries, topological dependency order, schemas, and clean `.venom` templates
+    let reg = KitRegistry.builtin()
+    assert reg.entries.len() == 8u64
+    let req_dlg: [str; 1] = ["dialogue"]
+    let ord = match reg.resolve_order(req_dlg) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+    assert ord.len() == 4u64 && ord[0u64] == "saves" && ord[3u64] == "dialogue"
+    let req_cad: [str; 1] = ["cadence"]
+    let ord_c = match reg.resolve_order(req_cad) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+    assert ord_c.len() == 2u64 && ord_c[0u64] == "rhythm" && ord_c[1u64] == "cadence"
+
+    // Verify all templates contain `pub fn run(` or `pub fn step(` and zero forbidden tokens!
+    let keys = reg.entries.keys_cloned()
+    for i in 0u64..keys.len() {
+        let tmpl = match reg.venom_template(keys[i]) { .Some(t) => move t, .None => { assert false; return } }
+        assert tmpl.contains("pub fn step(") || tmpl.contains("pub fn run(")
+        assert !tmpl.contains("std.Unsafe") && !tmpl.contains("allow_ffi") && !tmpl.contains("extern service")
+    }
+}
+
+test "venom v4: @component/@state schemas, @world_coord shift_frame, binary snapshot/BLAKE3, std.fuel, and multi-kit Run" {
+    // 1. @component + @world_coord floating-origin shift_frame on ActionAnchor
+    let anchor = ActionAnchor {
+        position: std.WorldPos.new(100.0, 2.0, -50.0)
+        radius: 3.5f32
+        min_dot: 0.6f32
+        require_sight: true
+    }
+    std.WorldCoord.shift_frame(mut anchor, std.WorldPos.new(64.0, 0.0, -32.0))
+    assert anchor.position == std.WorldPos.new(36.0, 2.0, -18.0)
+    assert std.Component.component_schema_json<ActionAnchor>().contains("ActionAnchor")
+
+    // 2. @state binary snapshot/restore + BLAKE3 state_hash roundtrip
+    let grid = match beat_grid_new(128.0, 4u32, 4u32, 30.0, 80.0) { .Ok(g) => move g, .Err(_) => { assert false; return } }
+    let raw_bytes = state_snapshot_bytes(grid)
+    let restored = match state_restore_bytes<BeatGrid>(raw_bytes.view_of()) { .Ok(g) => g, .Err(_) => { assert false; return } }
+    assert restored == grid && state_digest_hex(restored) == state_digest_hex(grid)
+
+    // 3. std.fuel deterministic step metering + MemoryBudget
+    std.fuel.disable()
+    let metered_ok = std.fuel.run_metered<u64>(10000u64, || -> u64 {
+        let b = inv_example_catalog()
+        let _ = inv_inspect(b)
+        42u64
+    })
+    assert metered_ok is .Ok(42u64)
+    assert std.fuel.consumed() > 0u64
+    let mem = std.fuel.MemoryBudget.new(4096u64)
+    assert mem.try_reserve(1024u64) is .Ok(())
+    assert mem.try_reserve(4000u64) is .Err(_)
+    std.fuel.disable()
+
+    // 4. CompositeKitModule running ALL 6 kits on ONE world.Run + snapshot/restore/seek/hot_reload
+    let comp = CompositeKitModule.new()
+    let arc = match kits_build_arcade(comp.snapshot_state_json()) { .Ok(a) => move a, .Err(_) => { assert false; return } }
+    let run = match world.Run.new(world.SimState.new(move arc, 77u32, 300u32, 0u8), move comp, "composite.test") {
+        .Ok(r) => move r, .Err(_) => { assert false; return }
+    }
+    run.module.enqueue(.DialogueOpen { dialogue: "keeper" })
+    assert run.step() is .Ok(_)
+    run.module.enqueue(.DialogueChoose { choice: "ask" })
+    assert run.step() is .Ok(_)
+    run.module.enqueue(.DialogueChoose { choice: "accept" })
+    assert run.step() is .Ok(_)
+    run.module.enqueue(.DialogueChoose { choice: "continue" })
+    assert run.step() is .Ok(_)
+    run.module.enqueue(.DialogueOpen { dialogue: "keeper" })
+    assert run.step() is .Ok(_)
+    run.module.enqueue(.DialogueChoose { choice: "trade" })
+    assert run.step() is .Ok(_)
+    run.module.enqueue(.DialogueChoose { choice: "buy" })
+    run.module.enqueue(.DialogueChoose { choice: "buy" })
+    run.module.enqueue(.SaveWrite { slot: "stall", label: "At the stall" })
+    assert run.step() is .Ok(_)
+    let snap = run.save_snapshot()
+    let d_mid = run.digest()
+
+    // Baku-style hot_reload with compatible ScriptAbiTag preserves state digest!
+    let rev2 = CompositeKitModule.new()
+    rev2.revision = 2u32
+    assert run.hot_reload(move rev2) is .Ok(_)
+    assert run.module.revision == 2u32 && run.digest() == d_mid
+
+    // Advance further, complete quest, then load multi-section save slot "stall" -> all 3 kits rewind!
+    run.module.enqueue(.DialogueChoose { choice: "buy" })
+    run.module.enqueue(.DialogueChoose { choice: "back" })
+    assert run.step() is .Ok(_)
+    run.module.enqueue(.DialogueOpen { dialogue: "keeper" })
+    run.module.enqueue(.DialogueChoose { choice: "deliver" })
+    assert run.step() is .Ok(_)
+    assert inv_count(run.module.inv_book, run.module.inv, "hero", "coin") == 26i64
+    run.module.enqueue(.SaveLoad { slot: "stall" })
+    assert run.step() is .Ok(_)
+    assert inv_count(run.module.inv_book, run.module.inv, "hero", "coin") == 8i64
+    assert run.module.talk.node == "shop"
+
+    // Restore world.Run snapshot brings exact digest back
+    match run.restore_snapshot(snap) { .Ok(d) => assert d == d_mid, .Err(_) => assert false }
+
+    // Determinism check: two runs of `run_all_kits_parity()` produce identical digests!
+    let p1 = match run_all_kits_parity() { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    let p2 = match run_all_kits_parity() { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    assert p1.aggregate_digest == p2.aggregate_digest && p1.aggregate_u64 == p2.aggregate_u64
+}
+
+// ---------------------------------------------------------------------------
+// 8. `pkg/verify` Seeded Property-Based Tests (5 Core Invariants!)
+// ---------------------------------------------------------------------------
+
+test "verify_pbt: inventory item conservation and capacity/weight validity" {
+    let book = inv_example_catalog()
+    let holders: [str; 3] = ["hero", "chest", "merchant"]
+    let items: [str; 6] = ["coin", "herb", "sword", "lantern", "letter", "anvil"]
+    let slots: [str; 2] = ["hand", "belt"]
+    verify.property(seed: 20260101u64, trials: 128u64) { mut t =>
+        let st = match inv_initial(book) { .Ok(s) => move s, .Err(_) => return false }
+        let start_total = inv_total_item_count(st)
+        for _ in 0u64..16u64 {
+            let op = t.uint_span(0u64, 3u64)
+            if op == 0u64 {
+                let from = holders[t.uint_span(0u64, 2u64)]
+                let to = holders[t.uint_span(0u64, 2u64)]
+                let item = items[t.uint_span(0u64, 5u64)]
+                let qty = t.uint_span(1u64, 5u64).to_i64()
+                let _ = inv_transfer(book, mut st, from, to, item, qty)
+            } else if op == 1u64 {
+                let h = holders[t.uint_span(0u64, 2u64)]
+                let sl = slots[t.uint_span(0u64, 1u64)]
+                let item = items[t.uint_span(0u64, 5u64)]
+                let _ = inv_equip(book, mut st, h, sl, item)
+            } else if op == 2u64 {
+                let h = holders[t.uint_span(0u64, 2u64)]
+                let sl = slots[t.uint_span(0u64, 1u64)]
+                let _ = inv_unequip(book, mut st, h, sl)
+            } else {
+                let h = holders[t.uint_span(0u64, 2u64)]
+                let _ = inv_swap_stacks(book, mut st, h, 0u64, 1u64)
+            }
+            if inv_total_item_count(st) != start_total { return false }
+            if inv_check(book, st) is .Err(_) { return false }
+        }
+        true
+    }
+}
+
+test "verify_pbt: quest DAG monotonicity, prerequisite gating, and objective bounds" {
+    let book = quest_example_catalog()
+    let qnames: [str; 3] = ["lamp", "gate", "rounds"]
+    let sigs: [str; 6] = ["herb.picked", "oil.found", "keeper.met", "gate.lit", "guard.alerted", "post.checked"]
+    verify.property(seed: 20260202u64, trials: 128u64) { mut t =>
+        let st = quest_initial(book)
+        let tick: u32 = 1u32
+        let lamp_was_done = false
+        for _ in 0u64..20u64 {
+            tick += t.uint_span(1u64, 8u64).to_u32()
+            let prev_lamp_stage = match st.quests.get_view("lamp") { .Some(e) => e.stage, .None => 0u64 }
+            let act = t.uint_span(0u64, 2u64)
+            if act == 0u64 {
+                let q = qnames[t.uint_span(0u64, 2u64)]
+                let was_locked = quest_status(book, st, q) is .Locked
+                let res = quest_start(book, mut st, q, tick)
+                if was_locked && (res is .Ok(_)) { return false }
+            } else if act == 1u64 {
+                let sig = sigs[t.uint_span(0u64, 5u64)]
+                let amt = t.uint_span(1u64, 3u64).to_i64()
+                let _ = quest_notify(book, mut st, sig, amt, tick)
+            } else {
+                let _ = quest_expire(book, mut st, tick)
+            }
+            if quest_check(book, st) is .Err(_) { return false }
+            // Non-repeatable `lamp` stage is monotonic and once completed stays completed!
+            let cur_lamp_stage = match st.quests.get_view("lamp") { .Some(e) => e.stage, .None => 0u64 }
+            if cur_lamp_stage < prev_lamp_stage { return false }
+            if lamp_was_done && !(quest_status(book, st, "lamp") is .Completed) { return false }
+            if quest_status(book, st, "lamp") is .Completed { lamp_was_done = true }
+        }
+        true
+    }
+}
+
+test "verify_pbt: save BLAKE3 checksum tamper rejection and zero-mutation guarantee" {
+    verify.property(seed: 20260303u64, trials: 128u64) { mut t =>
+        let store = saves_initial_default()
+        let v1 = t.uint_span(0u64, 999999u64)
+        let v2 = t.uint_span(0u64, 999999u64)
+        let secs = pe_codec.SortedMap.new<SaveSection>()
+        let _ = secs.insert("purse", SaveSection.new(1u32, "{\"a\":${v1},\"b\":${v2}}"))
+        if saves_write(mut store, "slot_a", secs, 10u32, .Some("lbl")) is .Err(_) { return false }
+        let doc = match saves_export_slot(store, "slot_a") { .Ok(d) => move d, .Err(_) => return false }
+
+        // Mutate value without updating checksum -> MUST reject with "damaged"!
+        let tampered = doc.clone_doc()
+        let bad_v1 = v1 + 1u64
+        let _ = tampered.sections.insert("purse", SaveSection.new(1u32, "{\"a\":${bad_v1},\"b\":${v2}}"))
+        let snap_before = saves_store_snapshot_json(store)
+        match saves_import_slot(mut store, tampered, .Some("slot_b"), false) {
+            .Err(e) => {
+                if e.reason != "damaged" { return false }
+                saves_store_snapshot_json(store) == snap_before
+            }
+            .Ok(_) => false
+        }
+    }
+}
+
+test "verify_pbt: cadence timing window symmetry, tier monotonicity, and streak multiplier bounds" {
+    verify.property(seed: 20260404u64, trials: 200u64) { mut t =>
+        let perf = t.uint_span(5u64, 60u64).to_f64()
+        let good = perf + t.uint_span(0u64, 80u64).to_f64()
+        let g = match beat_grid_new(120.0, 4u32, 4u32, perf, good) { .Ok(x) => move x, .Err(_) => return false }
+        let offset = t.int_span(-250i64, 250i64).to_f64() * 0.5
+        let g_pos = beat_grid_judge(g, offset)
+        let g_neg = beat_grid_judge(g, -offset)
+        if g_pos != g_neg { return false }
+        let ad = std.f64.abs(offset)
+        if ad <= perf && !(g_pos is .Perfect) { return false }
+        if ad > perf && ad <= good && !(g_pos is .Good) { return false }
+        if ad > good && !(g_pos is .Miss) { return false }
+        let s1 = t.uint_span(0u64, 64u64).to_u32()
+        let s2 = s1 + t.uint_span(0u64, 32u64).to_u32()
+        let m1 = beat_grid_streak_multiplier(s1)
+        let m2 = beat_grid_streak_multiplier(s2)
+        m1 >= 1u32 && m2 <= 8u32 && m1 <= m2
+    }
+}
+
+test "verify_pbt: actions holds never overspend stock or breach item limits" {
+    let book = act_example_book()
+    verify.property(seed: 20260505u64, trials: 128u64) { mut t =>
+        let st = act_initial(book)
+        let tick: u32 = 1u32
+        let tokens = Vec.new<u32>()
+        for _ in 0u64..16u64 {
+            tick += t.uint_span(1u64, 5u64).to_u32()
+            let ctx = ActionCtx.at(tick)
+            ctx.permissions.push("print")
+            ctx.origin = .Some(Vec3.ZERO)
+            ctx.forward = .Some(Vec3.X)
+            ctx.target = .Some(ActionTarget {
+                id: "desk", action: "order", priority: 1i64,
+                position: Vec3.new(2.0f32, 0.0f32, 0.0f32),
+                has_observed: true, observed_tick: tick, visible: true,
+            })
+            let op = t.uint_span(0u64, 3u64)
+            if op == 0u64 {
+                if act_reserve(book, mut st, "order", ctx) is .Ok(h) { tokens.push(h.token) }
+            } else if op == 1u64 && tokens.len() > 0u64 {
+                let idx = t.uint_span(0u64, tokens.len() - 1u64)
+                let _ = act_settle(book, mut st, tokens[idx], ctx, false)
+            } else if op == 2u64 && tokens.len() > 0u64 {
+                let idx = t.uint_span(0u64, tokens.len() - 1u64)
+                let _ = act_settle(book, mut st, tokens[idx], ctx, true)
+            } else {
+                let _ = act_execute(book, mut st, "refund", ActionCtx.at(tick))
+            }
+            // Verify every item stays strictly within [0, limit]!
+            for ii in 0u64..book.items.len() {
+                let k = match book.items.key_at(ii) { .Some(kv) => kv.to_owned(), .None => "" }
+                let lim = match book.items.val_at_view(ii) { .Some(it) => it.limit, .None => 0i64 }
+                let cur = map_get_i64(st.stock, k, -1i64)
+                if cur < 0i64 || cur > lim { return false }
+            }
+        }
+        true
+    }
+}

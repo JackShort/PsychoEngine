@@ -1,0 +1,235 @@
+/// Terrain heightfield, landforms, brushes, and normal sampling matching `crates/world/src/terrain.rs`.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub enum Landform {
+    Flat
+    Rolling
+    Island
+    Coast
+    Basin
+    Void
+}
+
+@derive(Copy, Eq, Show)
+pub struct Brush {
+    pub center: [f32; 2]
+    pub radius: f32
+    pub core: f32
+    pub add: f32
+    pub level: Option<f32>
+}
+
+pub struct HeightField {
+    pub columns: u64
+    pub rows: u64
+    pub spacing: f32
+    pub origin: [f32; 2]
+    pub cm: Vec<i16>
+}
+
+pub struct Terrain {
+    pub form: Landform
+    pub seed: u32
+    pub wavelength: f32
+    pub relief: f32
+    pub elevation: f32
+    pub shore: f32
+    pub center: [f32; 2]
+    pub radius: [f32; 2]
+    pub brushes: Vec<Brush>
+    pub field: Option<HeightField>
+}
+
+pub fn Terrain.default() -> Terrain {
+    Terrain {
+        form: .Flat
+        seed: 83u32
+        wavelength: 64.0f32
+        relief: 0.0f32
+        elevation: 0.0f32
+        shore: 16.0f32
+        center: [0.0f32, 0.0f32]
+        radius: [120.0f32, 120.0f32]
+        brushes: Vec.new<Brush>()
+        field: .None
+    }
+}
+
+pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
+    let br = Vec.with_capacity<Brush>(t.brushes.len())
+    for i in 0u64..t.brushes.len() { br.push(t.brushes[i]) }
+    let fld: Option<HeightField> = match t.field {
+        .Some(hf) => {
+            let cs = Vec.with_capacity<i16>(hf.cm.len())
+            for i in 0u64..hf.cm.len() { cs.push(hf.cm[i]) }
+            .Some(HeightField {
+                columns: hf.columns
+                rows: hf.rows
+                spacing: hf.spacing
+                origin: hf.origin
+                cm: move cs
+            })
+        }
+        .None => .None
+    }
+    Terrain {
+        form: t.form
+        seed: t.seed
+        wavelength: t.wavelength
+        relief: t.relief
+        elevation: t.elevation
+        shore: t.shore
+        center: t.center
+        radius: t.radius
+        brushes: move br
+        field: move fld
+    }
+}
+
+@deterministic
+pub fn Terrain.is_flat_plane(t: Terrain) -> bool {
+    t.form is .Flat && t.field is .None && t.brushes.is_empty()
+}
+
+@deterministic
+pub fn Terrain.has_holes(_t: Terrain) -> bool {
+    false
+}
+
+@deterministic
+pub fn Terrain.hole(_t: Terrain, _x: f32, _z: f32) -> bool {
+    false
+}
+
+@deterministic
+pub fn Terrain.water_at(_t: Terrain, _x: f32, _z: f32) -> bool {
+    true
+}
+
+@deterministic
+pub fn Terrain.max_height_bound(t: Terrain) -> f64 {
+    if t.is_flat_plane() {
+        return t.elevation.to_f64()
+    }
+    let hi: f64 = t.elevation.to_f64() + t.relief.to_f64()
+    for i in 0u64..t.brushes.len() {
+        let b = t.brushes[i]
+        if b.add > 0.0f32 { hi += b.add.to_f64() }
+        if b.level is .Some(lv) {
+            if lv.to_f64() > hi { hi = lv.to_f64() }
+        }
+    }
+    hi + 1.0
+}
+
+@deterministic
+priv fn hash2(ix: i32, iz: i32, seed: u32) -> f32 {
+    let h = mix(ix.to_u32().wrapping_mul(374761393u32) ^ iz.to_u32().wrapping_mul(668265263u32) ^ seed)
+    (h & 0x00ffffffu32).to_f32() / 16777216.0f32
+}
+
+@deterministic
+priv fn smooth_noise(x: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let tx = x - fx
+    let tz = z - fz
+    let sx = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let sz = tz * tz * (3.0f32 - 2.0f32 * tz)
+    let v00 = hash2(ix, iz, seed)
+    let v10 = hash2(ix + 1i32, iz, seed)
+    let v01 = hash2(ix, iz + 1i32, seed)
+    let v11 = hash2(ix + 1i32, iz + 1i32, seed)
+    let a = v00 + (v10 - v00) * sx
+    let b = v01 + (v11 - v01) * sx
+    a + (b - a) * sz
+}
+
+@deterministic
+pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
+    if t.is_flat_plane() {
+        return t.elevation
+    }
+    let h: f32 = t.elevation
+    if t.form is .Rolling && t.relief > 0.0f32 {
+        let nx = x / t.wavelength
+        let nz = z / t.wavelength
+        let n = smooth_noise(nx, nz, t.seed) * 0.65f32
+            + smooth_noise(nx * 2.0f32, nz * 2.0f32, t.seed ^ 0x517cc1b7u32) * 0.35f32
+        h = h + (n * 2.0f32 - 1.0f32) * t.relief
+    }
+    if t.field is .Some(f) {
+        let gx = (x - f.origin[0u64]) / f.spacing
+        let gz = (z - f.origin[1u64]) / f.spacing
+        if gx >= 0.0f32 && gz >= 0.0f32 {
+            let cx = std.f32.floor(gx).to_u64()
+            let cz = std.f32.floor(gz).to_u64()
+            if cx + 1u64 < f.columns && cz + 1u64 < f.rows {
+                let fx = gx - cx.to_f32()
+                let fz = gz - cz.to_f32()
+                let i00 = cz * f.columns + cx
+                let h00 = f.cm[i00].to_f32() * 0.01f32
+                let h10 = f.cm[i00 + 1u64].to_f32() * 0.01f32
+                let h01 = f.cm[i00 + f.columns].to_f32() * 0.01f32
+                let h11 = f.cm[i00 + f.columns + 1u64].to_f32() * 0.01f32
+                let a = h00 + (h10 - h00) * fx
+                let b = h01 + (h11 - h01) * fx
+                h = a + (b - a) * fz
+            }
+        }
+    }
+    for i in 0u64..t.brushes.len() {
+        let br = t.brushes[i]
+        let dx = x - br.center[0u64]
+        let dz = z - br.center[1u64]
+        let d = std.f32.sqrt(dx * dx + dz * dz)
+        if d < br.radius {
+            let inner = br.radius * br.core
+            let w: f32 = if d <= inner {
+                1.0f32
+            } else {
+                let u = (d - inner) / (br.radius - inner)
+                1.0f32 - u * u * (3.0f32 - 2.0f32 * u)
+            }
+            if br.level is .Some(lv) {
+                h = h + (lv - h) * w
+            }
+            h = h + br.add * w
+        }
+    }
+    h
+}
+
+@deterministic
+pub fn Terrain.ground(t: Terrain, x: f32, z: f32) -> Option<f32> {
+    if t.form is .Void { return .None }
+    .Some(t.height(x, z))
+}
+
+@deterministic
+pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> pe_math.Vec3 {
+    if t.is_flat_plane() {
+        return pe_math.Vec3.unit_y()
+    }
+    let e: f32 = 0.25f32
+    let hx0 = t.height(x - e, z)
+    let hx1 = t.height(x + e, z)
+    let hz0 = t.height(x, z - e)
+    let hz1 = t.height(x, z + e)
+    pe_math.Vec3.new(hx0 - hx1, 2.0f32 * e, hz0 - hz1).normalize()
+}
+
+@deterministic
+pub fn Terrain.validate(t: Terrain) -> Result<(), str> {
+    if !(t.wavelength >= 1.0f32 && t.wavelength <= 10000.0f32)
+        || !(t.relief >= 0.0f32 && t.relief <= 10000.0f32)
+        || !(t.elevation >= -10000.0f32 && t.elevation <= 10000.0f32)
+        || !(t.shore >= 1.0f32 && t.shore <= 10000.0f32)
+    {
+        return .Err("Invalid terrain sampling dimensions")
+    }
+    .Ok(())
+}

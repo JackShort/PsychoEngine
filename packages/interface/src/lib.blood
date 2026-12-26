@@ -1,0 +1,1111 @@
+/// Core foundation types, 2D/3D math extensions (`Affine2`, `Box2`, `Mat4` inverse/orthographic/
+/// perspective), `Viewport`, `Caption`, `Piece`, JSON helpers, and `UiError` for `packages/interface`.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Error & Common Constants
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum UiError {
+    Invalid(str)
+    LimitExceeded(str)
+    Unsupported(str)
+    NotFound(str)
+    Truncated(str)
+}
+
+pub fn UiError.message(e: UiError) -> str {
+    match e {
+        .Invalid(m) => m.clone()
+        .LimitExceeded(m) => m.clone()
+        .Unsupported(m) => m.clone()
+        .NotFound(m) => m.clone()
+        .Truncated(m) => m.clone()
+    }
+}
+
+/// Deterministic lexicographically sorted string-to-string map (`BTreeMap<String, String>`).
+pub struct Fields {
+    pub map: pe_codec.SortedMap<str>
+}
+
+pub fn Fields.new() -> Fields { Fields { map: pe_codec.SortedMap.new<str>() } }
+pub fn Fields.len(f: Fields) -> u64 { f.map.len() }
+pub fn Fields.is_empty(f: Fields) -> bool { f.map.is_empty() }
+pub fn Fields.contains(f: Fields, key: str) -> bool { f.map.contains(key) }
+pub fn Fields.get_cloned(f: Fields, key: str) -> Option<str> { f.map.get_cloned(key) }
+pub fn Fields.key_at(f: Fields, i: u64) -> Option<view str> { f.map.key_at(i) }
+pub fn Fields.val_at_view(f: Fields, i: u64) -> Option<view str> { f.map.val_at_view(i) }
+pub fn Fields.insert(mut f: Fields, move key: str, move val: str) -> Option<str> { f.map.insert(move key, move val) }
+pub fn Fields.remove(mut f: Fields, key: str) -> Option<str> { f.map.remove(key) }
+pub fn Fields.clear(mut f: Fields) { f.map.clear() }
+pub fn Fields.keys_cloned(f: Fields) -> Vec<str> { f.map.keys_cloned() }
+pub fn Fields.clone_map(f: Fields) -> Fields { Fields { map: f.map.clone_map() } }
+
+pub const MAX_EDIT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const UI_VM_STEP_LIMIT: u32 = 64_000_000u32
+pub const MAX_SELECTIONS: u64 = 4096u64
+pub const MAX_COMMANDS: u64 = 16_384u64
+pub const MAX_OVERLAYS: u64 = 1024u64
+pub const MAX_VIEWPORT_VARS: u64 = 1024u64
+pub const F32_INF: f32 = 1.0e38f32
+pub const F32_EPS: f32 = 1.1920929e-7f32
+
+// ---------------------------------------------------------------------------
+// Deterministic Float & Integer Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    f32_min(f32_max(x, lo), hi)
+}
+
+@inline
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline
+pub fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    f64_min(f64_max(x, lo), hi)
+}
+
+@inline
+pub fn f32_rem_euclid(a: f32, b: f32) -> f32 {
+    let r = a - std.f32.floor(a / b) * b
+    if r < 0.0f32 { r + std.f32.abs(b) } else if r >= std.f32.abs(b) { 0.0f32 } else { r }
+}
+
+@inline
+pub fn f32_copysign(mag: f32, sign: f32) -> f32 {
+    let mb = std.f32.to_bits(mag) & 0x7fff_ffffu32
+    let sb = std.f32.to_bits(sign) & 0x8000_0000u32
+    std.f32.from_bits(mb | sb)
+}
+
+@inline
+pub fn f32_is_sign_negative(x: f32) -> bool {
+    (std.f32.to_bits(x) & 0x8000_0000u32) != 0u32
+}
+
+@inline
+pub fn u32_min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+@inline
+pub fn u32_max(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+@inline
+pub fn u64_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+pub fn u64_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@inline
+pub fn i32_min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline
+pub fn i32_max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline
+pub fn i32_clamp(x: i32, lo: i32, hi: i32) -> i32 { i32_min(i32_max(x, lo), hi) }
+
+@inline
+pub fn next_power_of_two_u32(v: u32) -> u32 {
+    if v <= 1u32 { return 1u32 }
+    let p: u32 = 1u32
+    while p < v && p < 0x8000_0000u32 {
+        p = p << 1u32
+    }
+    p
+}
+
+@inline
+pub fn next_multiple_of_u32(v: u32, m: u32) -> u32 {
+    if m <= 1u32 { return v }
+    let r = v % m
+    if r == 0u32 { v } else { v + (m - r) }
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+pub fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+pub fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+pub fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_u16_be(bytes: [u8], off: u64) -> u16 {
+    (bytes[off].to_u16() << 8u16) | bytes[off + 1u64].to_u16()
+}
+
+pub fn read_i16_be(bytes: [u8], off: u64) -> i16 {
+    read_u16_be(bytes, off).to_i16()
+}
+
+pub fn read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+pub fn push_slice_u8(mut dst: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    for i in 0u64..n {
+        dst.push(src[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String & Identifier Utilities
+// ---------------------------------------------------------------------------
+
+pub fn str_trim(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let lo: u64 = 0u64
+    while lo < n && std.text.is_ascii_space(b[lo]) { lo += 1u64 }
+    let hi: u64 = n
+    while hi > lo && std.text.is_ascii_space(b[hi - 1u64]) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn str_trim_end(s: str) -> str {
+    let b: [u8] = s
+    let hi = b.len()
+    while hi > 0u64 && std.text.is_ascii_space(b[hi - 1u64]) { hi -= 1u64 }
+    s[0u64..hi].clone()
+}
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len() > sb.len() { return false }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+pub fn str_ends_with(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = suffix
+    if pb.len() > sb.len() { return false }
+    let off = sb.len() - pb.len()
+    for i in 0u64..pb.len() {
+        if sb[off + i] != pb[i] { return false }
+    }
+    true
+}
+
+pub fn str_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if str_starts_with(s, prefix) {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn str_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if str_ends_with(s, suffix) {
+        .Some(s[0u64..(s.len() - suffix.len())].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn str_contains(s: str, needle: str) -> bool {
+    std.text.find_sub_in(s, 0u64, s.len(), needle) is .Some(_)
+}
+
+pub fn str_find_from(s: str, from: u64, needle: str) -> Option<u64> {
+    if from > s.len() { return .None }
+    std.text.find_sub_in(s, from, s.len(), needle)
+}
+
+pub fn str_find_byte_from(s: str, from: u64, byte: u8) -> Option<u64> {
+    if from > s.len() { return .None }
+    let pos = std.text.find_byte_in(s, from, s.len(), byte)
+    if pos < s.len() { .Some(pos) } else { .None }
+}
+
+pub fn str_rfind_byte(s: str, byte: u8) -> Option<u64> {
+    let b: [u8] = s
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == byte { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_split_once_byte(s: str, byte: u8) -> Option<(str, str)> {
+    match str_find_byte_from(s, 0u64, byte) {
+        .Some(pos) => .Some((s[0u64..pos].clone(), s[(pos + 1u64)..s.len()].clone()))
+        .None => .None
+    }
+}
+
+pub fn str_split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    match str_find_from(s, 0u64, sep) {
+        .Some(pos) => .Some((s[0u64..pos].clone(), s[(pos + sep.len())..s.len()].clone()))
+        .None => .None
+    }
+}
+
+pub fn str_split_byte(s: str, byte: u8) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = s
+    let n = b.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == byte {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+pub fn str_split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && std.text.is_ascii_space(b[i]) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !std.text.is_ascii_space(b[i]) { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn str_trim_quotes(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 34u8 || b[lo] == 39u8) { lo += 1u64 }
+    while hi > lo && (b[hi - 1u64] == 34u8 || b[hi - 1u64] == 39u8) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn str_replace(s: str, from: str, to: str) -> str {
+    if from.len() == 0u64 { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cur: u64 = 0u64
+    while cur < s.len() {
+        match str_find_from(s, cur, from) {
+            .Some(hit) => {
+                let sb: [u8] = s
+                out.push_bytes(sb[cur..hit])
+                out.push_str(to)
+                cur = hit + from.len()
+            }
+            .None => {
+                let sb: [u8] = s
+                out.push_bytes(sb[cur..s.len()])
+                break
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn str_has_control(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 32u8 || c == 127u8 { return true }
+        // C1 control U+0080..U+009F is 0xC2 0x80..0x9F in UTF-8
+        if c == 0xc2u8 && i + 1u64 < b.len() && b[i + 1u64] >= 0x80u8 && b[i + 1u64] <= 0x9fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a PsychoEngine gameplay/UI identifier (matching `world::valid_id`).
+pub fn valid_id(id: str) -> bool {
+    let b: [u8] = id
+    let n = b.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i in 0u64..n {
+        let c = b[i]
+        let ok = std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8 || c == 47u8 || c == 58u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn fmt_u64(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+pub fn fmt_i64(v: i64) -> str {
+    let s: str = ""
+    s.push_i64(v)
+    s
+}
+
+pub fn fmt_u8_hex2(v: u8) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let buf: [u8; 2] = [hex[(v >> 4u8).to_u64()], hex[(v & 0x0fu8).to_u64()]]
+    std.text.from_utf8_lossy(buf)
+}
+
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        if !std.text.is_ascii_digit(b[i]) { return .None }
+        let d = (b[i] - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    let neg = b[0u64] == 45u8
+    let start: u64 = if neg || b[0u64] == 43u8 { 1u64 } else { 0u64 }
+    if start >= b.len() { return .None }
+    match parse_u64_strict(s[start..b.len()].clone()) {
+        .Some(mag) => {
+            if neg {
+                if mag > 9223372036854775808u64 { .None }
+                else if mag == 9223372036854775808u64 { .Some(-9223372036854775807i64 - 1i64) }
+                else { .Some(-(mag.to_i64())) }
+            } else {
+                if mag > 9223372036854775807u64 { .None } else { .Some(mag.to_i64()) }
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn fields_eq(a: Fields, b: Fields) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ka = a.key_at(i)
+        let kb = b.key_at(i)
+        let va = a.val_at_view(i)
+        let vb = b.val_at_view(i)
+        match (ka, kb, va, vb) {
+            (.Some(k1), .Some(k2), .Some(v1), .Some(v2)) => {
+                if k1 != k2 || v1 != v2 { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+pub fn fields_get_or(m: Fields, key: str, fallback: str) -> str {
+    match m.get_cloned(key) {
+        .Some(v) => v
+        .None => fallback.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2D Affine Transform (`Affine2`) & Axis-Aligned Rect (`Box2`)
+// ---------------------------------------------------------------------------
+
+/// 2D affine transformation matching `glam::Affine2` (`matrix2` columns `x_axis`, `y_axis` + `translation`).
+@derive(Copy, Eq, Show)
+pub struct Affine2 {
+    pub x_axis: pe_math.Vec2
+    pub y_axis: pe_math.Vec2
+    pub translation: pe_math.Vec2
+}
+
+@inline
+pub fn Affine2.identity() -> Affine2 {
+    Affine2 {
+        x_axis: pe_math.Vec2.unit_x()
+        y_axis: pe_math.Vec2.unit_y()
+        translation: pe_math.Vec2.zero()
+    }
+}
+
+@inline
+pub fn Affine2.from_translation(t: pe_math.Vec2) -> Affine2 {
+    Affine2 {
+        x_axis: pe_math.Vec2.unit_x()
+        y_axis: pe_math.Vec2.unit_y()
+        translation: t
+    }
+}
+
+@inline
+pub fn Affine2.from_scale_angle_translation(scale: pe_math.Vec2, angle: f32, translation: pe_math.Vec2) -> Affine2 {
+    let (s, c) = std.f32.sin_cos(angle)
+    Affine2 {
+        x_axis: pe_math.Vec2.new(c * scale.x, s * scale.x)
+        y_axis: pe_math.Vec2.new(-s * scale.y, c * scale.y)
+        translation
+    }
+}
+
+@inline
+pub fn Affine2.determinant(m: Affine2) -> f32 {
+    m.x_axis.x * m.y_axis.y - m.x_axis.y * m.y_axis.x
+}
+
+@inline
+pub fn Affine2.is_identity_linear(m: Affine2) -> bool {
+    m.x_axis.x == 1.0f32 && m.x_axis.y == 0.0f32 && m.y_axis.x == 0.0f32 && m.y_axis.y == 1.0f32
+}
+
+@inline
+pub fn Affine2.transform_point2(m: Affine2, p: pe_math.Vec2) -> pe_math.Vec2 {
+    pe_math.Vec2 {
+        x: (m.x_axis.x * p.x + m.y_axis.x * p.y) + m.translation.x
+        y: (m.x_axis.y * p.x + m.y_axis.y * p.y) + m.translation.y
+    }
+}
+
+@inline
+pub fn Affine2.transform_vector2(m: Affine2, v: pe_math.Vec2) -> pe_math.Vec2 {
+    pe_math.Vec2 {
+        x: m.x_axis.x * v.x + m.y_axis.x * v.y
+        y: m.x_axis.y * v.x + m.y_axis.y * v.y
+    }
+}
+
+@inline
+pub fn Affine2.mul(a: Affine2, b: Affine2) -> Affine2 {
+    Affine2 {
+        x_axis: a.transform_vector2(b.x_axis)
+        y_axis: a.transform_vector2(b.y_axis)
+        translation: a.transform_point2(b.translation)
+    }
+}
+
+pub fn Affine2.inverse(m: Affine2) -> Affine2 {
+    let det = m.determinant()
+    let inv_det = 1.0f32 / det
+    let ix = pe_math.Vec2.new(m.y_axis.y * inv_det, -m.x_axis.y * inv_det)
+    let iy = pe_math.Vec2.new(-m.y_axis.x * inv_det, m.x_axis.x * inv_det)
+    let tx = -(ix.x * m.translation.x + iy.x * m.translation.y)
+    let ty = -(ix.y * m.translation.x + iy.y * m.translation.y)
+    Affine2 {
+        x_axis: ix
+        y_axis: iy
+        translation: pe_math.Vec2.new(tx, ty)
+    }
+}
+
+/// 2D axis-aligned bounding box matching `crates/interface/src/tree.rs::Box2`.
+@derive(Copy, Eq, Show)
+pub struct Box2 {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+@inline
+pub fn Box2.zero() -> Box2 {
+    Box2 { x: 0.0f32, y: 0.0f32, width: 0.0f32, height: 0.0f32 }
+}
+
+@inline
+pub fn Box2.from_min(a: pe_math.Vec2, b: pe_math.Vec2) -> Box2 {
+    Box2 {
+        x: a.x
+        y: a.y
+        width: f32_max(b.x - a.x, 0.0f32)
+        height: f32_max(b.y - a.y, 0.0f32)
+    }
+}
+
+@inline pub fn Box2.lo(b: Box2) -> pe_math.Vec2 { pe_math.Vec2.new(b.x, b.y) }
+@inline pub fn Box2.size(b: Box2) -> pe_math.Vec2 { pe_math.Vec2.new(b.width, b.height) }
+@inline pub fn Box2.hi(b: Box2) -> pe_math.Vec2 { pe_math.Vec2.new(b.x + b.width, b.y + b.height) }
+@inline pub fn Box2.center(b: Box2) -> pe_math.Vec2 { pe_math.Vec2.new(b.x + b.width * 0.5f32, b.y + b.height * 0.5f32) }
+@inline pub fn Box2.area(b: Box2) -> f32 { b.width * b.height }
+@inline pub fn Box2.coords(b: Box2) -> [f32; 4] { [b.x, b.y, b.width, b.height] }
+
+@inline
+pub fn Box2.scale(b: Box2, s: f32) -> Box2 {
+    Box2 { x: b.x * s, y: b.y * s, width: b.width * s, height: b.height * s }
+}
+
+@inline
+pub fn Box2.contains(b: Box2, p: pe_math.Vec2) -> bool {
+    b.x <= p.x && b.y <= p.y && p.x < (b.x + b.width) && p.y < (b.y + b.height)
+}
+
+@inline
+pub fn Box2.intersect(a: Box2, b: Box2) -> Box2 {
+    let lo = a.lo().max(b.lo())
+    let hi = a.hi().min(b.hi())
+    Box2.from_min(lo, hi)
+}
+
+pub fn Box2.transformed(b: Box2, m: Affine2) -> Box2 {
+    let lo0 = b.lo()
+    let hi0 = b.hi()
+    let p0 = m.transform_point2(lo0)
+    let p1 = m.transform_point2(hi0)
+    let p2 = m.transform_point2(pe_math.Vec2.new(b.x, hi0.y))
+    let p3 = m.transform_point2(pe_math.Vec2.new(hi0.x, b.y))
+    let lo = p0.min(p1).min(p2).min(p3)
+    let hi = p0.max(p1).max(p2).max(p3)
+    Box2.from_min(lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// Mat4 Helpers (Row extraction, Orthographic, Perspective, Inverse, Project)
+// ---------------------------------------------------------------------------
+
+pub fn mat4_row(m: pe_math.Mat4, row: u64) -> pe_math.Vec4 {
+    if row == 0u64 {
+        pe_math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x)
+    } else if row == 1u64 {
+        pe_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y)
+    } else if row == 2u64 {
+        pe_math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z)
+    } else {
+        pe_math.Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+    }
+}
+
+pub fn mat4_perspective_rh(fov_y_radians: f32, aspect_ratio: f32, z_near: f32, z_far: f32) -> pe_math.Mat4 {
+    let f = 1.0f32 / std.f32.tan(0.5f32 * fov_y_radians)
+    let r = z_far / (z_near - z_far)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(f / aspect_ratio, 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, f, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, r, -1.0f32)
+        w_axis: pe_math.Vec4.new(0.0f32, 0.0f32, r * z_near, 0.0f32)
+    }
+}
+
+pub fn mat4_orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> pe_math.Mat4 {
+    let rcp_w = 1.0f32 / (right - left)
+    let rcp_h = 1.0f32 / (top - bottom)
+    let r = 1.0f32 / (near - far)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(rcp_w + rcp_w, 0.0f32, 0.0f32, 0.0f32)
+        y_axis: pe_math.Vec4.new(0.0f32, rcp_h + rcp_h, 0.0f32, 0.0f32)
+        z_axis: pe_math.Vec4.new(0.0f32, 0.0f32, r, 0.0f32)
+        w_axis: pe_math.Vec4.new(-(left + right) * rcp_w, -(top + bottom) * rcp_h, r * near, 1.0f32)
+    }
+}
+
+pub fn mat4_look_to_rh(eye: pe_math.Vec3, dir: pe_math.Vec3, up: pe_math.Vec3) -> pe_math.Mat4 {
+    let f = dir.normalize()
+    let s = f.cross(up).normalize()
+    let u = s.cross(f)
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(s.x, u.x, -f.x, 0.0f32)
+        y_axis: pe_math.Vec4.new(s.y, u.y, -f.y, 0.0f32)
+        z_axis: pe_math.Vec4.new(s.z, u.z, -f.z, 0.0f32)
+        w_axis: pe_math.Vec4.new(-eye.dot(s), -eye.dot(u), eye.dot(f), 1.0f32)
+    }
+}
+
+/// Exact cofactor 4x4 matrix inverse (matching `glam::Mat4::inverse` scalar formula).
+pub fn mat4_inverse(m: pe_math.Mat4) -> Option<pe_math.Mat4> {
+    let a = m.to_cols_array()
+    let m00 = a[0u64]; let m01 = a[1u64]; let m02 = a[2u64]; let m03 = a[3u64]
+    let m10 = a[4u64]; let m11 = a[5u64]; let m12 = a[6u64]; let m13 = a[7u64]
+    let m20 = a[8u64]; let m21 = a[9u64]; let m22 = a[10u64]; let m23 = a[11u64]
+    let m30 = a[12u64]; let m31 = a[13u64]; let m32 = a[14u64]; let m33 = a[15u64]
+
+    let c00 = m22 * m33 - m32 * m23
+    let c02 = m12 * m33 - m32 * m13
+    let c03 = m12 * m23 - m22 * m13
+
+    let c04 = m21 * m33 - m31 * m23
+    let c06 = m11 * m33 - m31 * m13
+    let c07 = m11 * m23 - m21 * m13
+
+    let c08 = m21 * m32 - m31 * m22
+    let c10 = m11 * m32 - m31 * m12
+    let c11 = m11 * m22 - m21 * m12
+
+    let c12 = m20 * m33 - m30 * m23
+    let c14 = m10 * m33 - m30 * m13
+    let c15 = m10 * m23 - m20 * m13
+
+    let c16 = m20 * m32 - m30 * m22
+    let c18 = m10 * m32 - m30 * m12
+    let c19 = m10 * m22 - m20 * m12
+
+    let c20 = m20 * m31 - m30 * m21
+    let c22 = m10 * m31 - m30 * m11
+    let c23 = m10 * m21 - m20 * m11
+
+    let f0 = pe_math.Vec4.new(c00, c00, c02, c03)
+    let f1 = pe_math.Vec4.new(c04, c04, c06, c07)
+    let f2 = pe_math.Vec4.new(c08, c08, c10, c11)
+    let f3 = pe_math.Vec4.new(c12, c12, c14, c15)
+    let f4 = pe_math.Vec4.new(c16, c16, c18, c19)
+    let f5 = pe_math.Vec4.new(c20, c20, c22, c23)
+
+    let v0 = pe_math.Vec4.new(m10, m00, m00, m00)
+    let v1 = pe_math.Vec4.new(m11, m01, m01, m01)
+    let v2 = pe_math.Vec4.new(m12, m02, m02, m02)
+    let v3 = pe_math.Vec4.new(m13, m03, m03, m03)
+
+    let i0 = v1.mul(f0).sub(v2.mul(f1)).add(v3.mul(f2))
+    let i1 = v0.mul(f0).sub(v2.mul(f3)).add(v3.mul(f4))
+    let i2 = v0.mul(f1).sub(v1.mul(f3)).add(v3.mul(f5))
+    let i3 = v0.mul(f2).sub(v1.mul(f4)).add(v2.mul(f5))
+
+    let sign_a = pe_math.Vec4.new(1.0f32, -1.0f32, 1.0f32, -1.0f32)
+    let sign_b = pe_math.Vec4.new(-1.0f32, 1.0f32, -1.0f32, 1.0f32)
+
+    let inv_x = i0.mul(sign_a)
+    let inv_y = i1.mul(sign_b)
+    let inv_z = i2.mul(sign_a)
+    let inv_w = i3.mul(sign_b)
+
+    let row0 = pe_math.Vec4.new(inv_x.x, inv_y.x, inv_z.x, inv_w.x)
+    let det = m.x_axis.dot(row0)
+    if !std.f32.is_finite(det) || std.f32.abs(det) <= 1.0e-12f32 {
+        return .None
+    }
+    let rcp = 1.0f32 / det
+    .Some(pe_math.Mat4 {
+        x_axis: inv_x.scale(rcp)
+        y_axis: inv_y.scale(rcp)
+        z_axis: inv_z.scale(rcp)
+        w_axis: inv_w.scale(rcp)
+    })
+}
+
+pub fn mat4_project_point3(m: pe_math.Mat4, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let q = m.mul_vec4(p.extend(1.0f32))
+    let inv_w = 1.0f32 / q.w
+    pe_math.Vec3.new(q.x * inv_w, q.y * inv_w, q.z * inv_w)
+}
+
+// ---------------------------------------------------------------------------
+// JSON Helpers over `std.json.Value`
+// ---------------------------------------------------------------------------
+
+@inline pub fn j_null() -> std.json.Value { .Null }
+@inline pub fn j_bool(v: bool) -> std.json.Value { .Bool { value: v } }
+@inline pub fn j_str(v: str) -> std.json.Value { .Str { value: v.clone() } }
+@inline pub fn j_i64(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+@inline pub fn j_u64(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+@inline pub fn j_f64(v: f64) -> std.json.Value { std.json.Value.from_f64(v) }
+@inline pub fn j_f32(v: f32) -> std.json.Value { std.json.Value.from_f64(v.to_f64()) }
+
+pub fn j_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0u64..items.len() {
+        b.push(items[i].clone())
+    }
+    .List { items: b }
+}
+
+pub fn j_empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn j_f32_arr2(a: [f32; 2]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(j_f32(a[0u64]))
+    b.push(j_f32(a[1u64]))
+    .List { items: b }
+}
+
+pub fn j_f32_arr3(a: [f32; 3]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(j_f32(a[0u64]))
+    b.push(j_f32(a[1u64]))
+    b.push(j_f32(a[2u64]))
+    .List { items: b }
+}
+
+pub fn j_f32_arr4(a: [f32; 4]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(j_f32(a[0u64]))
+    b.push(j_f32(a[1u64]))
+    b.push(j_f32(a[2u64]))
+    b.push(j_f32(a[3u64]))
+    .List { items: b }
+}
+
+pub fn j_u32_arr2(a: [u32; 2]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(j_u64(a[0u64].to_u64()))
+    b.push(j_u64(a[1u64].to_u64()))
+    .List { items: b }
+}
+
+pub fn j_box2(b: Box2) -> std.json.Value {
+    let o = std.json.object()
+    o.push("x", j_f32(b.x))
+    o.push("y", j_f32(b.y))
+    o.push("width", j_f32(b.width))
+    o.push("height", j_f32(b.height))
+    o.finish()
+}
+
+pub fn j_get(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(inner) => inner.to_owned()
+        .None => std.json.Value.Null
+    }
+}
+
+pub fn j_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+pub fn j_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_str()
+        .None => .None
+    }
+}
+
+pub fn j_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_bool()
+        .None => .None
+    }
+}
+
+pub fn j_get_flag(v: std.json.Value, key: str) -> bool {
+    match j_get_bool(v, key) {
+        .Some(b) => b
+        .None => false
+    }
+}
+
+pub fn j_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_f64()
+        .None => .None
+    }
+}
+
+pub fn j_get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_i64()
+        .None => .None
+    }
+}
+
+pub fn j_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_u64()
+        .None => .None
+    }
+}
+
+/// Returns a copy of `obj` with `key` set/replaced to `val`.
+pub fn j_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let replaced = false
+    match obj {
+        .Object { keys, values } => {
+            let n = u64_min(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                if k == key {
+                    if !replaced {
+                        out.push(key, val)
+                        replaced = true
+                    }
+                } else {
+                    out.push(k, values.get(i))
+                }
+            }
+        }
+        _ => {}
+    }
+    if !replaced {
+        out.push(key, val)
+    }
+    out.finish()
+}
+
+/// Returns a copy of `obj` without `key`.
+pub fn j_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    match obj {
+        .Object { keys, values } => {
+            let n = u64_min(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                if k != key {
+                    out.push(k, values.get(i))
+                }
+            }
+        }
+        _ => {}
+    }
+    out.finish()
+}
+
+pub fn j_canonical_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    let ea = try { pe_codec.canonicalize_json(a.encode())? } catch { std.json.Bad { .. } => a.encode() }
+    let eb = try { pe_codec.canonicalize_json(b.encode())? } catch { std.json.Bad { .. } => b.encode() }
+    ea == eb
+}
+
+// ---------------------------------------------------------------------------
+// Localized Caption (`crates/world/src/caption.rs`)
+// ---------------------------------------------------------------------------
+
+pub enum Caption {
+    One(str)
+    Many(Fields)
+}
+
+pub fn Caption.read(c: Caption, locale: str) -> str {
+    match c {
+        .One(text) => text.clone()
+        .Many(all) => {
+            if all.get_cloned(locale) is .Some(v) { return v }
+            let base = match str_split_once_byte(locale, 45u8) {
+                .Some((a, _)) => a
+                .None => locale.clone()
+            }
+            if all.get_cloned(base) is .Some(v) { return v }
+            if all.get_cloned("en") is .Some(v) { return v }
+            if all.len() > 0u64 {
+                if all.val_at_view(0u64) is .Some(v) { return v.to_owned() }
+            }
+            ""
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Viewport (`crates/interface/src/lib.rs::Viewport`)
+// ---------------------------------------------------------------------------
+
+pub struct Viewport {
+    pub size: [f32; 2]
+    pub safe_area: [f32; 4]
+    pub scale: f32
+    pub text_scale: f32
+    pub pixel_ratio: f32
+    pub locale: str
+    pub theme: str
+    pub reduced_motion: bool
+    pub contrast: bool
+    pub screen_reader: bool
+    pub variables: Fields
+}
+
+pub fn Viewport.default() -> Viewport {
+    Viewport {
+        size: [1280.0f32, 720.0f32]
+        safe_area: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        scale: 1.0f32
+        text_scale: 1.0f32
+        pixel_ratio: 1.0f32
+        locale: ""
+        theme: ""
+        reduced_motion: false
+        contrast: false
+        screen_reader: false
+        variables: Fields.new()
+    }
+}
+
+pub fn Viewport.clone_vp(v: Viewport) -> Viewport {
+    Viewport {
+        size: v.size
+        safe_area: v.safe_area
+        scale: v.scale
+        text_scale: v.text_scale
+        pixel_ratio: v.pixel_ratio
+        locale: v.locale.clone()
+        theme: v.theme.clone()
+        reduced_motion: v.reduced_motion
+        contrast: v.contrast
+        screen_reader: v.screen_reader
+        variables: v.variables.clone_map()
+    }
+}
+
+pub fn Viewport.eq_vp(a: Viewport, b: Viewport) -> bool {
+    std.f32.to_bits(a.size[0u64]) == std.f32.to_bits(b.size[0u64])
+        && std.f32.to_bits(a.size[1u64]) == std.f32.to_bits(b.size[1u64])
+        && std.f32.to_bits(a.safe_area[0u64]) == std.f32.to_bits(b.safe_area[0u64])
+        && std.f32.to_bits(a.safe_area[1u64]) == std.f32.to_bits(b.safe_area[1u64])
+        && std.f32.to_bits(a.safe_area[2u64]) == std.f32.to_bits(b.safe_area[2u64])
+        && std.f32.to_bits(a.safe_area[3u64]) == std.f32.to_bits(b.safe_area[3u64])
+        && std.f32.to_bits(a.scale) == std.f32.to_bits(b.scale)
+        && std.f32.to_bits(a.text_scale) == std.f32.to_bits(b.text_scale)
+        && std.f32.to_bits(a.pixel_ratio) == std.f32.to_bits(b.pixel_ratio)
+        && a.locale == b.locale
+        && a.theme == b.theme
+        && a.reduced_motion == b.reduced_motion
+        && a.contrast == b.contrast
+        && a.screen_reader == b.screen_reader
+        && fields_eq(a.variables, b.variables)
+}
+
+pub fn Viewport.validate(v: Viewport) fails { UiError } {
+    let ok_size = v.size[0u64] >= 16.0f32 && v.size[0u64] <= 16384.0f32
+        && v.size[1u64] >= 16.0f32 && v.size[1u64] <= 16384.0f32
+    let ok_scale = v.scale >= 0.25f32 && v.scale <= 8.0f32
+        && v.pixel_ratio >= 0.25f32 && v.pixel_ratio <= 8.0f32
+        && v.text_scale >= 0.25f32 && v.text_scale <= 8.0f32
+    let ok_safe = v.safe_area[0u64] >= 0.0f32 && v.safe_area[0u64] <= 4096.0f32
+        && v.safe_area[1u64] >= 0.0f32 && v.safe_area[1u64] <= 4096.0f32
+        && v.safe_area[2u64] >= 0.0f32 && v.safe_area[2u64] <= 4096.0f32
+        && v.safe_area[3u64] >= 0.0f32 && v.safe_area[3u64] <= 4096.0f32
+    if !ok_size || !ok_scale || !ok_safe {
+        fail UiError.Invalid("viewport size, safe area or scale outside limits")
+    }
+}
+
+pub fn Viewport.logical(v: Viewport) -> [f32; 2] {
+    [v.size[0u64] / v.scale, v.size[1u64] / v.scale]
+}
+
+pub fn Viewport.rtl(v: Viewport) -> bool {
+    let base = match str_split_once_byte(v.locale, 45u8) {
+        .Some((a, _)) => a
+        .None => v.locale.clone()
+    }
+    base == "he" || base == "ar" || base == "fa" || base == "ur" || base == "yi"
+}
+
+// ---------------------------------------------------------------------------
+// JSX Element Descriptor (`Piece`, matching `crates/world/src/rules/pieces.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct Piece {
+    pub tag: Option<str>
+    pub nothing: bool
+    pub props: std.json.Value
+    pub text: str
+    pub runs: std.json.Value
+    pub source: Option<str>
+    pub children: Vec<Piece>
+}
+
+pub fn Piece.empty() -> Piece {
+    Piece {
+        tag: .None
+        nothing: true
+        props: j_empty_obj()
+        text: ""
+        runs: .Null
+        source: .None
+        children: Vec.new<Piece>()
+    }
+}
+
+pub fn Piece.element(tag: str, props: std.json.Value, text: str, move children: Vec<Piece>) -> Piece {
+    Piece {
+        tag: .Some(tag.clone())
+        nothing: false
+        props: props.clone()
+        text: text.clone()
+        runs: .Null
+        source: .None
+        children
+    }
+}
+
+pub fn Piece.clone_piece(p: Piece) -> Piece {
+    let kids = Vec.with_capacity<Piece>(p.children.len())
+    for i in 0u64..p.children.len() {
+        kids.push(p.children[i].clone_piece())
+    }
+    Piece {
+        tag: match p.tag { .Some(s) => .Some(s.clone()), .None => .None }
+        nothing: p.nothing
+        props: p.props.clone()
+        text: p.text.clone()
+        runs: p.runs.clone()
+        source: match p.source { .Some(s) => .Some(s.clone()), .None => .None }
+        children: move kids
+    }
+}
+
+pub fn Piece.from_json(value: std.json.Value) -> Piece {
+    let nothing = value.is_null() || (match value.as_bool() { .Some(b) => !b, .None => false })
+    let tag = j_get_str(value, "tag")
+    let props = if j_has(value, "props") { j_get(value, "props") } else { j_empty_obj() }
+    let text = match j_get_str(value, "text") { .Some(s) => s, .None => "" }
+    let runs = j_get(value, "runs")
+    let source = j_get_str(value, "source")
+    let kids = Vec.new<Piece>()
+    match value.get_view("children") {
+        .Some(cv) => {
+            match cv {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        kids.push(Piece.from_json(items.get(i)))
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    Piece { tag, nothing, props, text, runs, source, children: move kids }
+}

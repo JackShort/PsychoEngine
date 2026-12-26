@@ -1,0 +1,1321 @@
+/// Deterministic 3D floor-span & volume-lattice baking, spatial `snap` nearest-point lookup,
+/// surface `raycast`, and `SimPool` parallel column baking.
+/// 1:1 port of `plugins/navigation/src/walk/bake.rs` & `volume.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub const AIR_SUPPORT: str = "@air"
+pub const WATER_SUPPORT: str = "@water"
+pub const MAX_COLUMN_COLLIDERS: u64 = 4096u64
+pub const MAX_COLUMN_SURFACES: u64 = 16384u64
+pub const RAY_CHUNK: f32 = 99000.0f32
+pub const DEAD_COLUMN: u64 = 18446744073709551615u64
+pub const NO_POLY: u32 = 0xffffffffu32
+
+// ============================================================================
+// Grid, Stats, Edge, Polygon, Portal, Span, Layer, Mesh
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct NavGrid {
+    pub width: u64
+    pub height: u64
+    pub bounds: [f32; 4]
+    pub spacing: [f32; 2]
+}
+
+@deterministic
+pub fn NavGrid.sized(c: WalkConfig, cell: f32) -> NavGrid {
+    let x = c.bounds[0u64]
+    let z = c.bounds[1u64]
+    let r = c.bounds[2u64]
+    let b = c.bounds[3u64]
+    let wf = std.f32.ceil((r - x) / cell)
+    let hf = std.f32.ceil((b - z) / cell)
+    let width = if wf < 1.0f32 { 1u64 } else { wf.to_u64() }
+    let height = if hf < 1.0f32 { 1u64 } else { hf.to_u64() }
+    NavGrid {
+        width
+        height
+        bounds: c.bounds
+        spacing: [(r - x) / width.to_f32(), (b - z) / height.to_f32()]
+    }
+}
+
+@deterministic
+pub fn NavGrid.new(c: WalkConfig) -> NavGrid {
+    NavGrid.sized(c, c.cell)
+}
+
+@deterministic
+pub fn NavGrid.of(c: WalkConfig, p: Profile) -> NavGrid {
+    NavGrid.sized(c, if p.medium.is_walk() { c.cell } else { p.volume.cell })
+}
+
+@deterministic @inline pub fn NavGrid.count(g: NavGrid) -> u64 { g.width * g.height }
+
+@deterministic
+pub fn NavGrid.column(g: NavGrid, p: [f32; 3]) -> Option<u64> {
+    let x = g.bounds[0u64]
+    let z = g.bounds[1u64]
+    let r = g.bounds[2u64]
+    let b = g.bounds[3u64]
+    if p[0u64] < x || p[0u64] > r || p[2u64] < z || p[2u64] > b {
+        return .None
+    }
+    let col_raw = ((p[0u64] - x) / g.spacing[0u64]).to_u64()
+    let row_raw = ((p[2u64] - z) / g.spacing[1u64]).to_u64()
+    let col = if col_raw >= g.width { g.width - 1u64 } else { col_raw }
+    let row = if row_raw >= g.height { g.height - 1u64 } else { row_raw }
+    .Some(row * g.width + col)
+}
+
+@deterministic
+pub fn NavGrid.offset(g: NavGrid, i: u64, dx: i32, dz: i32) -> Option<u64> {
+    let col = (i % g.width).to_i64() + dx.to_i64()
+    let row = (i / g.width).to_i64() + dz.to_i64()
+    if col < 0i64 || row < 0i64 || col >= g.width.to_i64() || row >= g.height.to_i64() {
+        return .None
+    }
+    .Some(row.to_u64() * g.width + col.to_u64())
+}
+
+@deterministic
+pub fn NavGrid.centre(g: NavGrid, i: u64) -> [f32; 2] {
+    [
+        g.bounds[0u64] + ((i % g.width).to_f32() + 0.5f32) * g.spacing[0u64],
+        g.bounds[1u64] + ((i / g.width).to_f32() + 0.5f32) * g.spacing[1u64],
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct BakeStats {
+    pub samples: u64
+    pub slope: u64
+    pub submerged: u64
+    pub boundary: u64
+    pub ledge: u64
+    pub blocked: u64
+    pub headroom: u64
+    pub void_cols: u64
+    pub accepted: u64
+    pub connections: u64
+    pub portals: u64
+    pub traversals: u64
+    pub rejected: u64
+    pub truncated: bool
+}
+
+pub fn BakeStats.zero() -> BakeStats {
+    BakeStats {
+        samples: 0u64, slope: 0u64, submerged: 0u64, boundary: 0u64, ledge: 0u64,
+        blocked: 0u64, headroom: 0u64, void_cols: 0u64, accepted: 0u64,
+        connections: 0u64, portals: 0u64, traversals: 0u64, rejected: 0u64, truncated: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct NavEdge {
+    pub to: u32
+    pub cost: u32
+    pub link: Option<u16>
+    pub sides: Option<[u32; 2]>
+}
+
+@derive(Eq)
+pub struct NavPolygon {
+    pub id: u32
+    pub support: str
+    pub normal: [f32; 3]
+    pub corners: [[f32; 3]; 4]
+    pub cells: u64
+    pub neighbors: Vec<u32>
+}
+
+pub fn NavPolygon.clone_poly(p: NavPolygon) -> NavPolygon {
+    let nb = Vec.with_capacity<u32>(p.neighbors.len())
+    for i in 0u64..p.neighbors.len() { nb.push(p.neighbors[i]) }
+    NavPolygon {
+        id: p.id
+        support: p.support.clone()
+        normal: p.normal
+        corners: p.corners
+        cells: p.cells
+        neighbors: move nb
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NavPortal {
+    pub polygons: [u32; 2]
+    pub spans: [u32; 2]
+    pub points: [[f32; 3]; 2]
+}
+
+@derive(Eq)
+pub struct NavSpan {
+    pub column: u64
+    pub at: [f32; 3]
+    pub normal: [f32; 3]
+    pub support: str
+    pub poly: u32
+    pub edges: Vec<NavEdge>
+}
+
+pub fn NavSpan.blank() -> NavSpan {
+    NavSpan {
+        column: DEAD_COLUMN
+        at: [0.0f32, 0.0f32, 0.0f32]
+        normal: [0.0f32, 0.0f32, 0.0f32]
+        support: ""
+        poly: NO_POLY
+        edges: Vec.new<NavEdge>()
+    }
+}
+
+@deterministic @inline pub fn NavSpan.dead(s: NavSpan) -> bool { s.column == DEAD_COLUMN }
+
+pub fn NavSpan.clone_span(s: NavSpan) -> NavSpan {
+    let es = Vec.with_capacity<NavEdge>(s.edges.len())
+    for i in 0u64..s.edges.len() { es.push(s.edges[i]) }
+    NavSpan {
+        column: s.column
+        at: s.at
+        normal: s.normal
+        support: s.support.clone()
+        poly: s.poly
+        edges: move es
+    }
+}
+
+@derive(Eq)
+pub struct SpanPlace {
+    pub column: u64
+    pub at: [f32; 3]
+    pub normal: [f32; 3]
+    pub support: str
+}
+
+@deterministic @inline pub fn SpanPlace.dead(p: SpanPlace) -> bool { p.column == DEAD_COLUMN }
+
+@derive(Eq)
+pub enum LinkResolution {
+    Resolved { pair: [u32; 2] }
+    Failed { reason: str }
+}
+
+pub fn LinkResolution.clone_res(r: LinkResolution) -> LinkResolution {
+    match r {
+        .Resolved { pair } => .Resolved { pair }
+        .Failed { reason } => .Failed { reason: reason.clone() }
+    }
+}
+
+pub struct NavLayer {
+    pub grid: NavGrid
+    pub profile: Profile
+    pub spans: Vec<NavSpan>
+    pub columns: Vec<Vec<u32>>
+    pub polygons: Vec<NavPolygon>
+    pub portals: Vec<NavPortal>
+    pub links: Vec<LinkResolution>
+    pub hops: Vec<NavLink>
+    pub stats: BakeStats
+    pub free_ids: Vec<u32>
+    pub spare_hops: Vec<u16>
+}
+
+pub fn NavLayer.empty(grid: NavGrid, profile: Profile) -> NavLayer {
+    let cols = Vec.with_capacity<Vec<u32>>(grid.count())
+    for _ in 0u64..grid.count() { cols.push(Vec.new<u32>()) }
+    NavLayer {
+        grid
+        profile
+        spans: Vec.new<NavSpan>()
+        columns: move cols
+        polygons: Vec.new<NavPolygon>()
+        portals: Vec.new<NavPortal>()
+        links: Vec.new<LinkResolution>()
+        hops: Vec.new<NavLink>()
+        stats: BakeStats.zero()
+        free_ids: Vec.new<u32>()
+        spare_hops: Vec.new<u16>()
+    }
+}
+
+pub fn NavLayer.clone_layer(l: NavLayer) -> NavLayer {
+    let spans = Vec.with_capacity<NavSpan>(l.spans.len())
+    for i in 0u64..l.spans.len() { spans.push(l.spans[i].clone_span()) }
+    let cols = Vec.with_capacity<Vec<u32>>(l.columns.len())
+    for i in 0u64..l.columns.len() {
+        let c = Vec.with_capacity<u32>(l.columns[i].len())
+        for j in 0u64..l.columns[i].len() { c.push(l.columns[i][j]) }
+        cols.push(move c)
+    }
+    let polys = Vec.with_capacity<NavPolygon>(l.polygons.len())
+    for i in 0u64..l.polygons.len() { polys.push(l.polygons[i].clone_poly()) }
+    let portals = Vec.with_capacity<NavPortal>(l.portals.len())
+    for i in 0u64..l.portals.len() { portals.push(l.portals[i]) }
+    let links = Vec.with_capacity<LinkResolution>(l.links.len())
+    for i in 0u64..l.links.len() { links.push(l.links[i].clone_res()) }
+    let hops = Vec.with_capacity<NavLink>(l.hops.len())
+    for i in 0u64..l.hops.len() { hops.push(l.hops[i].clone_link()) }
+    let free_ids = Vec.with_capacity<u32>(l.free_ids.len())
+    for i in 0u64..l.free_ids.len() { free_ids.push(l.free_ids[i]) }
+    let spare_hops = Vec.with_capacity<u16>(l.spare_hops.len())
+    for i in 0u64..l.spare_hops.len() { spare_hops.push(l.spare_hops[i]) }
+    NavLayer {
+        grid: l.grid
+        profile: l.profile
+        spans: move spans
+        columns: move cols
+        polygons: move polys
+        portals: move portals
+        links: move links
+        hops: move hops
+        stats: l.stats
+        free_ids: move free_ids
+        spare_hops: move spare_hops
+    }
+}
+
+@deterministic @inline pub fn NavLayer.len(l: NavLayer) -> u64 { l.spans.len() }
+@deterministic @inline pub fn NavLayer.at(l: NavLayer, id: u32) -> [f32; 3] { l.spans[id.to_u64()].at }
+@deterministic @inline pub fn NavLayer.column_of(l: NavLayer, id: u32) -> u64 { l.spans[id.to_u64()].column }
+
+@deterministic
+pub fn NavLayer.span_place(l: NavLayer, id: u32) -> SpanPlace {
+    let s = l.spans[id.to_u64()]
+    SpanPlace { column: s.column, at: s.at, normal: s.normal, support: s.support.clone() }
+}
+
+@deterministic
+pub fn NavLayer.height_tolerance(l: NavLayer) -> f32 {
+    if !l.profile.medium.is_walk() {
+        return l.profile.reach()
+    }
+    let normal = l.profile.floor_normal()
+    let grade = std.f32.sqrt(pe_math.f32_max(1.0f32 - normal * normal, 0.0f32)) / normal
+    let slen = pe_math.Vec2.from_array(l.grid.spacing).length()
+    pe_math.f32_max(0.5f32 * slen * grade + 0.06f32, l.profile.step_height + 0.06f32)
+}
+
+@deterministic
+pub fn NavLayer.pick(l: NavLayer, point: [f32; 3]) -> Option<u32> {
+    let .Some(col) = l.grid.column(point) else { return .None }
+    let tol = l.height_tolerance()
+    let best_id: u32 = 0u32
+    let best_dy: f32 = 0.0f32
+    let found = false
+    let cvec = l.columns[col]
+    for i in 0u64..cvec.len() {
+        let n = cvec[i]
+        let dy = std.f32.abs(point[1u64] - l.spans[n.to_u64()].at[1u64])
+        if dy <= tol {
+            let better = if !found {
+                true
+            } else {
+                match total_cmp_f32(dy, best_dy) {
+                    .Less => true
+                    .Equal => n < best_id
+                    .Greater => false
+                }
+            }
+            if better {
+                found = true
+                best_id = n
+                best_dy = dy
+            }
+        }
+    }
+    if found { .Some(best_id) } else { .None }
+}
+
+@deterministic
+pub fn NavLayer.links_in_scope(l: NavLayer, link: NavLink) -> LinkResolution {
+    if !l.profile.medium.is_walk() { return .Failed { reason: "walkOnly" } }
+    if link.width < 2.0f32 * (l.profile.radius + l.profile.padding) {
+        return .Failed { reason: "insufficientWidth" }
+    }
+    let .Some(a) = l.pick(link.from) else { return .Failed { reason: "missingFromLanding" } }
+    let .Some(b) = l.pick(link.to) else { return .Failed { reason: "missingToLanding" } }
+    if a == b { return .Failed { reason: "sameLanding" } }
+    .Resolved { pair: [a, b] }
+}
+
+/// Inserts an integer ID into a sorted unique Vec<u32>.
+@deterministic
+pub fn sorted_u32_insert(mut xs: Vec<u32>, v: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < v { lo = mid + 1u64 }
+        else if xs[mid] > v { hi = mid }
+        else { return false }
+    }
+    xs.push(v)
+    let j = xs.len() - 1u64
+    while j > lo {
+        xs.swap(j, j - 1u64)
+        j -= 1u64
+    }
+    true
+}
+
+@deterministic
+pub fn sorted_u32_contains(xs: [u32], v: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < v { lo = mid + 1u64 }
+        else if xs[mid] > v { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn sorted_u32_pop_first(mut xs: Vec<u32>) -> Option<u32> {
+    if xs.is_empty() { return .None }
+    let first = xs[0u64]
+    let n = xs.len()
+    for i in 1u64..n { xs[i - 1u64] = xs[i] }
+    xs.truncate(n - 1u64)
+    .Some(first)
+}
+
+@deterministic
+pub fn sorted_u16_insert(mut xs: Vec<u16>, v: u16) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < v { lo = mid + 1u64 }
+        else if xs[mid] > v { hi = mid }
+        else { return false }
+    }
+    xs.push(v)
+    let j = xs.len() - 1u64
+    while j > lo {
+        xs.swap(j, j - 1u64)
+        j -= 1u64
+    }
+    true
+}
+
+@deterministic
+pub fn sorted_u16_contains(xs: [u16], v: u16) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < v { lo = mid + 1u64 }
+        else if xs[mid] > v { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn sorted_u16_pop_first(mut xs: Vec<u16>) -> Option<u16> {
+    if xs.is_empty() { return .None }
+    let first = xs[0u64]
+    let n = xs.len()
+    for i in 1u64..n { xs[i - 1u64] = xs[i] }
+    xs.truncate(n - 1u64)
+    .Some(first)
+}
+
+/// Complete baked 3D navigation mesh (`plugins/navigation/src/walk/bake.rs::Mesh`).
+pub struct NavMesh {
+    pub config: WalkConfig
+    pub revision: str
+    pub water_y: f32
+    pub layers: pe_codec.SortedMap<NavLayer>
+    pub fixed: pe_codec.SortedMap<([f32; 3], [f32; 4])>
+    pub fixed_bounds: pe_codec.SortedMap<[f32; 4]>
+    pub is_tiled: bool
+    pub tiled_info: Option<TiledInfo>
+}
+
+pub fn NavMesh.clone_mesh(m: NavMesh) -> NavMesh {
+    let layers = pe_codec.SortedMap.with_capacity<NavLayer>(m.layers.len())
+    for i in 0u64..m.layers.len() {
+        if m.layers.key_at(i) is .Some(k) && m.layers.val_at_view(i) is .Some(v) {
+            let _ = layers.insert(k.to_owned(), v.clone_layer())
+        }
+    }
+    let fixed = pe_codec.SortedMap.with_capacity<([f32; 3], [f32; 4])>(m.fixed.len())
+    for i in 0u64..m.fixed.len() {
+        if m.fixed.key_at(i) is .Some(k) && m.fixed.val_at_view(i) is .Some(v) {
+            let p0: [f32; 3] = [v.0[0u64], v.0[1u64], v.0[2u64]]
+            let p1: [f32; 4] = [v.1[0u64], v.1[1u64], v.1[2u64], v.1[3u64]]
+            let _ = fixed.insert(k.to_owned(), (p0, p1))
+        }
+    }
+    let fixed_bounds = pe_codec.SortedMap.with_capacity<[f32; 4]>(m.fixed_bounds.len())
+    for i in 0u64..m.fixed_bounds.len() {
+        if m.fixed_bounds.key_at(i) is .Some(k) && m.fixed_bounds.val_at_view(i) is .Some(v) {
+            let fb: [f32; 4] = [v[0u64], v[1u64], v[2u64], v[3u64]]
+            let _ = fixed_bounds.insert(k.to_owned(), fb)
+        }
+    }
+    let ti: Option<TiledInfo> = match m.tiled_info {
+        .Some(t) => .Some(t.clone_tiled())
+        .None => .None
+    }
+    NavMesh {
+        config: m.config.clone_config()
+        revision: m.revision.clone()
+        water_y: m.water_y
+        layers: move layers
+        fixed: move fixed
+        fixed_bounds: move fixed_bounds
+        is_tiled: m.is_tiled
+        tiled_info: move ti
+    }
+}
+
+pub fn NavMesh.layer_view(m: NavMesh, name: str) -> view NavLayer fails { NavError } {
+    let .Some(l) = m.layers.get_view(name) else {
+        fail nav_err("unknown navigation profile ${name}")
+    }
+    l
+}
+
+// ============================================================================
+// Baking Context, Downward Column Sampling & Volume Lattice Sampling
+// ============================================================================
+
+pub struct BakeContext {
+    pub terrain: NavTerrain
+    pub index: NavQueryIndex
+    pub simple: Option<NavQueryIndex>
+    pub water: NavWaterSource
+    pub empty: bool
+    pub ground: bool
+    pub vertical: [f32; 2]
+}
+
+@deterministic
+pub fn shape_footprint_xz(shape: NavShape, translation: [f32; 3], rotation: [f32; 4], mut out: [f32; 4]) {
+    let (lo, hi) = shape_world_aabb(shape, translation, rotation)
+    out[0u64] = pe_math.f32_min(out[0u64], lo[0u64])
+    out[1u64] = pe_math.f32_min(out[1u64], lo[2u64])
+    out[2u64] = pe_math.f32_max(out[2u64], hi[0u64])
+    out[3u64] = pe_math.f32_max(out[3u64], hi[2u64])
+}
+
+@deterministic
+pub fn vertical_bounds_from_physics(physics: NavPhysics, fixed: pe_codec.SortedMap<([f32; 3], [f32; 4])>) -> [f32; 2] {
+    let lo = 1.0e30f32
+    let hi = -1.0e30f32
+    let any = false
+    for i in 0u64..fixed.len() {
+        if fixed.key_at(i) is .Some(id) {
+            if physics.bounds(id) is .Some((blo, bhi)) {
+                lo = pe_math.f32_min(lo, blo[1u64])
+                hi = pe_math.f32_max(hi, bhi[1u64])
+                any = true
+            }
+        }
+    }
+    if !any { return [-1000.0f32, 1000.0f32] }
+    [pe_math.f32_clamp(lo - 1.0f32, -100000.0f32, 100000.0f32), pe_math.f32_clamp(hi + 1.0f32, -100000.0f32, 100000.0f32)]
+}
+
+@deterministic
+pub fn bake_support(
+    index: NavQueryIndex,
+    terrain: NavTerrain,
+    p: Profile,
+    at: [f32; 3],
+    depth: f32,
+    ignore: Option<str>,
+) -> Option<NavHit> {
+    let filter = p.filter(ignore)
+    filter.limit = 8u64
+    let hits = index.ray(terrain, [at[0u64], at[1u64] + depth, at[2u64]], [0.0f32, -1.0f32, 0.0f32], 2.0f32 * depth, filter)
+    let floor_n = p.floor_normal()
+    for i in 0u64..hits.len() {
+        if hits[i].normal[1u64] + 0.0001f32 >= floor_n {
+            return .Some(hits[i].clone_hit())
+        }
+    }
+    .None
+}
+
+@deterministic
+pub fn bake_swept(
+    index: NavQueryIndex,
+    cap_rad: f32,
+    cap_hh: f32,
+    lift: f32,
+    filter: NavQueryFilter,
+    from: [f32; 3],
+    to: [f32; 3],
+) -> Option<NavHit> {
+    let trans: [f32; 3] = [from[0u64], from[1u64] + lift, from[2u64]]
+    if from[0u64] == to[0u64] && from[1u64] == to[1u64] && from[2u64] == to[2u64] {
+        index.overlap_capsule(trans, cap_rad, cap_hh, filter)
+    } else {
+        let disp: [f32; 3] = [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]
+        index.sweep_capsule(trans, cap_rad, cap_hh, disp, filter)
+    }
+}
+
+@deterministic
+pub fn bake_blocked(
+    index: NavQueryIndex,
+    p: Profile,
+    from: [f32; 3],
+    to: [f32; 3],
+    ignore: Option<str>,
+) -> Option<NavHit> {
+    let (r, hh, lift) = p.shape_capsule()
+    bake_swept(index, r, hh, lift, p.filter(ignore), from, to)
+}
+
+@deterministic
+pub fn bake_free(
+    index: NavQueryIndex,
+    cap_rad: f32,
+    cap_hh: f32,
+    lift: f32,
+    filter: NavQueryFilter,
+    from: [f32; 3],
+    to: [f32; 3],
+) -> bool {
+    let disp: [f32; 3] = [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]
+    !index.touches_capsule([from[0u64], from[1u64] + lift, from[2u64]], cap_rad, cap_hh, disp, filter)
+}
+
+@deterministic
+pub fn BakeContext.flooded(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bool {
+    let limit = match p.wade_depth {
+        .Some(w) => w
+        .None => ctx.terrain.wade_depth
+    }
+    match ctx.water.rest_height(at[0u64], at[2u64]) {
+        .Some(h) => h - at[1u64] > limit + 0.0001f32
+        .None => false
+    }
+}
+
+@deterministic
+pub fn BakeContext.grade(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bool {
+    if !ctx.ground || !p.terrain || ctx.terrain.form is .Void { return false }
+    let x = at[0u64]
+    let y = at[1u64]
+    let z = at[2u64]
+    if ctx.terrain.hole(x, z) || !ctx.terrain.walkable(x, z) { return false }
+    let height = ctx.terrain.height(x, z)
+    let depth = pe_math.f32_max(p.step_height, 0.08f32) + 0.08f32
+    std.f32.abs(y - height) <= depth
+        && ctx.terrain.normal(x, z).y + 0.0001f32 >= p.floor_normal()
+        && !ctx.flooded(p, [x, height, z])
+}
+
+@deterministic
+priv fn BakeContext.footprint(ctx: BakeContext, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
+    let r = match p.support_radius {
+        .Some(sr) => sr
+        .None => p.radius * 0.5f32
+    }
+    if r <= 0.0f32 { return true }
+    let d = r * 0.7071067811865476f32
+    let dirs: [[f32; 2]; 8] = [
+        [r, 0.0f32], [-r, 0.0f32], [0.0f32, r], [0.0f32, -r],
+        [d, d], [d, -d], [-d, d], [-d, -d],
+    ]
+    let depth = pe_math.f32_max(p.step_height, 0.025f32) + 0.04f32
+    for i in 0u64..8u64 {
+        let u = dirs[i][0u64]
+        let v = dirs[i][1u64]
+        let y = at[1u64] - (u * normal[0u64] + v * normal[2u64]) / normal[1u64]
+        let pt: [f32; 3] = [at[0u64] + u, y, at[2u64] + v]
+        if ctx.grade(p, pt) { continue }
+        let .Some(hit) = bake_support(ctx.index, ctx.terrain, p, pt, depth, .None) else {
+            return false
+        }
+        if ctx.flooded(p, hit.point) { return false }
+    }
+    true
+}
+
+/// Whether a fly/swim medium admits a body with feet at `at` (`volume.rs::Context::open`).
+@deterministic
+pub fn BakeContext.volume_open(ctx: BakeContext, p: Profile, at: [f32; 3]) -> bool {
+    let x = at[0u64]
+    let y = at[1u64]
+    let z = at[2u64]
+    let ground = ctx.ground && p.terrain && !(ctx.terrain.form is .Void)
+    let r = p.radius + p.padding
+    let probes: [[f32; 2]; 5] = [[x, z], [x - r, z], [x + r, z], [x, z - r], [x, z + r]]
+    for i in 0u64..5u64 {
+        let u = probes[i][0u64]
+        let v = probes[i][1u64]
+        let fl = if ground { ctx.terrain.floor(u, v) } else { -1.0e30f32 }
+        let below = ctx.terrain.has_holes() && fl > y + p.height + p.volume.clearance
+        if fl + p.volume.clearance > y && !below {
+            return false
+        }
+    }
+    let surface = ctx.water.rest_height(x, z)
+    match p.medium {
+        .Swim => match surface {
+            .Some(h) => y + p.height * 0.5f32 <= h + 0.0001f32
+            .None => false
+        }
+        _ => match surface {
+            .Some(h) => y >= h
+            .None => true
+        }
+    }
+}
+
+/// Samples open 3D lattice cells for one column (highest first, `volume.rs::Context::stack`).
+@deterministic
+priv fn BakeContext.volume_stack(
+    ctx: BakeContext,
+    p: Profile,
+    grid: NavGrid,
+    column: u64,
+    mut stats: BakeStats,
+    mut out: Vec<([f32; 3], [f32; 3], str)>,
+) {
+    let ctr = grid.centre(column)
+    let x = ctr[0u64]
+    let z = ctr[1u64]
+    let r = p.radius + p.padding
+    if x - grid.bounds[0u64] < r || grid.bounds[2u64] - x < r || z - grid.bounds[1u64] < r || grid.bounds[3u64] - z < r {
+        stats.boundary += 1u64
+        return
+    }
+    let medium_id = if p.medium is .Swim { WATER_SUPPORT } else { AIR_SUPPORT }
+    let lvls = p.volume.levels()
+    let rev = lvls
+    while rev > 0u64 {
+        rev -= 1u64
+        let at: [f32; 3] = [x, p.rung(rev), z]
+        stats.samples += 1u64
+        if !ctx.volume_open(p, at) {
+            stats.void_cols += 1u64
+        } else if !ctx.empty && bake_blocked(ctx.index, p, at, at, .None) is .Some(_) {
+            stats.blocked += 1u64
+        } else {
+            out.push((at, [0.0f32, 1.0f32, 0.0f32], medium_id.clone()))
+            stats.accepted += 1u64
+        }
+    }
+}
+
+/// Samples straight 3D volume passage between neighboring lattice cells (`volume.rs::Context::passage`).
+@deterministic
+pub fn BakeContext.volume_passage(ctx: BakeContext, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
+    let dist3 = pe_math.Vec3.from_array(b).sub(pe_math.Vec3.from_array(a)).length()
+    let pieces_f = pe_math.f32_max(std.f32.ceil(dist3 / (p.volume.pitch() * 0.5f32)), 2.0f32)
+    let pieces = pieces_f.to_u32()
+    for i in 1u32..pieces {
+        let q = point_lerp(a, b, i.to_f32() / pieces.to_f32())
+        if !ctx.volume_open(p, q) { return false }
+    }
+    ctx.empty || bake_blocked(ctx.index, p, a, b, .None) is .None
+}
+
+/// Comparator for column floor candidates: highest Y first, then lexicographical body ID, then highest normal.y.
+@deterministic
+priv fn cand_less(a: ([f32; 3], [f32; 3], str), b: ([f32; 3], [f32; 3], str)) -> bool {
+    match total_cmp_f32(b.0[1u64], a.0[1u64]) {
+        .Less => return true
+        .Greater => return false
+        .Equal => {}
+    }
+    match pe_codec.cmp_str_bytes(a.2, b.2) {
+        .Less => return true
+        .Greater => return false
+        .Equal => {}
+    }
+    total_cmp_f32(b.1[1u64], a.1[1u64]) is .Less
+}
+
+@deterministic
+priv fn face_under_ceiling(faces: [f32], y: f32, raised: f32, low: f32, high: f32) -> bool {
+    let lo = y + raised + low
+    let hi = y + high
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        if f > lo && f < hi { return true }
+    }
+    false
+}
+
+/// Walkable floor sampling for a single grid column, highest first (`bake.rs::Context::column`).
+@deterministic
+pub fn BakeContext.sample_column(
+    ctx: BakeContext,
+    p: Profile,
+    grid: NavGrid,
+    column: u64,
+    mut stats: BakeStats,
+    mut floors: Vec<([f32; 3], [f32; 3], str)>,
+) fails { NavError } {
+    if !p.medium.is_walk() {
+        ctx.volume_stack(p, grid, column, mut stats, mut floors)
+        return
+    }
+    let t = ctx.terrain
+    let r = p.radius + p.padding
+    let floor_y = p.floor_normal()
+    let ctr = grid.centre(column)
+    let x = ctr[0u64]
+    let z = ctr[1u64]
+    if x - grid.bounds[0u64] < r || grid.bounds[2u64] - x < r || z - grid.bounds[1u64] < r || grid.bounds[3u64] - z < r {
+        stats.boundary += 1u64
+        return
+    }
+    let candidates = Vec.new<([f32; 3], [f32; 3], str)>()
+    if ctx.ground && p.terrain && !(t.form is .Void) && !t.hole(x, z) && t.walkable(x, z) {
+        let n = t.normal(x, z).to_array()
+        candidates.push(([x, t.height(x, z), z], n, GROUND_ID))
+    }
+    if !ctx.empty {
+        let filter = p.filter(.None)
+        if ctx.simple is .Some(_) {
+            ctx.index.vertical_faces(x, z, filter, mut candidates)
+            if candidates.len() > MAX_COLUMN_SURFACES {
+                fail nav_err("more than ${MAX_COLUMN_SURFACES} surfaces overlap a navigation column")
+            }
+        }
+        let ray_idx = match ctx.simple {
+            .Some(si) => si
+            .None => ctx.index
+        }
+        let lim = MAX_COLUMN_COLLIDERS + 1u64
+        let mh = ray_idx.most_hits()
+        filter.limit = if lim < mh { lim } else { mh }
+        let y_lo = ctx.vertical[0u64]
+        let top = ctx.vertical[1u64]
+        let total_hits: u64 = 0u64
+        while true {
+            let span = pe_math.f32_max(top - y_lo, 1.0f32)
+            let distance = pe_math.f32_min(span, RAY_CHUNK)
+            let last = span <= RAY_CHUNK
+            let hits = ray_idx.ray(t, [x, top, z], [0.0f32, -1.0f32, 0.0f32], distance, filter)
+            total_hits += hits.len()
+            if total_hits > MAX_COLUMN_COLLIDERS {
+                fail nav_err("more than ${MAX_COLUMN_COLLIDERS} static colliders overlap a navigation column")
+            }
+            for i in 0u64..hits.len() {
+                candidates.push((hits[i].point, hits[i].normal, hits[i].id.clone()))
+            }
+            if last { break }
+            top = pe_math.f32_max(top - distance + 1.0f32, y_lo)
+        }
+    }
+    if candidates.is_empty() {
+        stats.void_cols += 1u64
+        return
+    }
+    // Sort candidates deterministically
+    let nc = candidates.len()
+    for i in 1u64..nc {
+        let j = i
+        while j > 0u64 && cand_less(candidates[j], candidates[j - 1u64]) {
+            candidates.swap(j, j - 1u64)
+            j -= 1u64
+        }
+    }
+    // Dedup same body within 0.0001 m
+    let dedup = Vec.with_capacity<([f32; 3], [f32; 3], str)>(nc)
+    for i in 0u64..nc {
+        let c = candidates[i]
+        let dup = if dedup.is_empty() {
+            false
+        } else {
+            let prev = dedup[dedup.len() - 1u64]
+            prev.2 == c.2 && std.f32.abs(prev.0[1u64] - c.0[1u64]) < 0.0001f32
+        }
+        if !dup { dedup.push((c.0, c.1, c.2.clone())) }
+    }
+    let (cap_r, cap_hh, hold) = p.shape_capsule()
+    let low = hold - cap_r - cap_hh + 0.01f32
+    let high = hold + cap_r + cap_hh - 0.01f32
+    let faces = Vec.new<f32>()
+    for i in 0u64..dedup.len() {
+        if dedup[i].2 != GROUND_ID { faces.push(dedup[i].0[1u64]) }
+    }
+    let base_filter = p.filter(.None)
+    for i in 0u64..dedup.len() {
+        let at = dedup[i].0
+        let normal = dedup[i].1
+        let id = dedup[i].2
+        stats.samples += 1u64
+        if normal[1u64] + 0.0001f32 < floor_y {
+            stats.slope += 1u64
+            continue
+        }
+        if ctx.flooded(p, at) {
+            stats.submerged += 1u64
+            continue
+        }
+        if id == GROUND_ID {
+            let bad = false
+            if !t.is_simple_flat_dry() || ctx.water.has_custom {
+                let offsets: [[f32; 2]; 4] = [[x - r, z], [x + r, z], [x, z - r], [x, z + r]]
+                for oi in 0u64..4u64 {
+                    let u = offsets[oi][0u64]
+                    let v = offsets[oi][1u64]
+                    if t.normal(u, v).y + 0.0001f32 < floor_y
+                        || ctx.flooded(p, [u, t.height(u, v), v])
+                        || t.hole(u, v)
+                        || !t.walkable(u, v)
+                    {
+                        bad = true
+                        break
+                    }
+                }
+            }
+            if bad {
+                stats.boundary += 1u64
+                continue
+            }
+        } else if ctx.ground
+            && p.terrain
+            && !(t.form is .Void)
+            && t.floor(x, z) > at[1u64] + 0.005f32
+            && !(t.has_holes() && t.height(x, z) > at[1u64] + p.height)
+        {
+            continue
+        }
+        if normal[1u64] + 0.0001f32 >= floor_y
+            && face_under_ceiling(faces.view_of(), at[1u64], p.step_height + p.radius * (1.0f32 / normal[1u64] - 1.0f32), low, high)
+        {
+            stats.headroom += 1u64
+            continue
+        }
+        if id != GROUND_ID && !ctx.footprint(p, at, normal) {
+            stats.ledge += 1u64
+            continue
+        }
+        at[1u64] = at[1u64] + p.radius * (1.0f32 / normal[1u64] - 1.0f32)
+        // Rounded foot tread lift check
+        let lift = pe_math.f32_min(p.step_height, p.height - 2.0f32 * p.radius)
+        if !ctx.empty && normal[1u64] >= 0.99999f32 && lift > 0.004f32 {
+            let sweep_start: [f32; 3] = [x, at[1u64] + p.radius + lift, z]
+            let sweep_disp: [f32; 3] = [0.0f32, 0.003f32 - lift, 0.0f32]
+            if ctx.index.sweep_capsule(sweep_start, p.radius, 0.0f32, sweep_disp, base_filter) is .Some(h) {
+                if h.normal[1u64] + 0.0001f32 >= floor_y && h.distance > 0.0f32 && lift - h.distance > 0.004f32 {
+                    at[1u64] = at[1u64] + (lift - h.distance)
+                }
+            }
+        }
+        if !ctx.empty && !bake_free(ctx.index, cap_r, cap_hh, hold, base_filter, at, at) {
+            if face_under_ceiling(faces.view_of(), at[1u64], 0.0f32, low, high) {
+                stats.headroom += 1u64
+            } else {
+                stats.blocked += 1u64
+            }
+            continue
+        }
+        if !floors.is_empty() {
+            let prev = floors[floors.len() - 1u64]
+            if std.f32.abs(prev.0[1u64] - at[1u64]) <= p.step_height + 0.005f32 {
+                continue
+            }
+        }
+        floors.push((at, normal, id.clone()))
+        stats.accepted += 1u64
+    }
+}
+
+/// Per-column output bucket used for deterministic `SimPool` parallel floor sampling.
+pub struct ColSampleBucket {
+    pub stats: BakeStats
+    pub floors: Vec<([f32; 3], [f32; 3], str)>
+    pub failed: Option<str>
+}
+
+pub fn ColSampleBucket.empty() -> ColSampleBucket {
+    ColSampleBucket {
+        stats: BakeStats.zero()
+        floors: Vec.new<([f32; 3], [f32; 3], str)>()
+        failed: .None
+    }
+}
+
+/// Samples all columns of `layer` (using `SimPool` when multiple columns & threads are configured),
+/// merging column buckets in strict column-index order for bit-exact 1T == NT determinism!
+@deterministic
+pub fn BakeContext.bake_floors(ctx: BakeContext, mut layer: NavLayer, limit: u64) fails { NavError } {
+    let p = layer.profile
+    let grid = layer.grid
+    let ncols = grid.count()
+    let buckets = Vec.with_capacity<ColSampleBucket>(ncols)
+    for _ in 0u64..ncols { buckets.push(ColSampleBucket.empty()) }
+    let chunk_size: u64 = if ncols >= 64u64 { 32u64 } else { ncols }
+    if chunk_size > 0u64 {
+        std.sync.SimPool.par_chunks_mut<ColSampleBucket>(
+            mut buckets.items.slice_mut(0u64, ncols),
+            chunk_size,
+            |chunk_idx, mut chunk| {
+                let base_col = chunk_idx * chunk_size
+                for local_i in 0u64..chunk.len() {
+                    let col = base_col + local_i
+                    let st = BakeStats.zero()
+                    let fl = Vec.new<([f32; 3], [f32; 3], str)>()
+                    let res = try ctx.sample_column(p, grid, col, mut st, mut fl)
+                    match res {
+                        .Ok(_) => {
+                            chunk[local_i] = ColSampleBucket { stats: st, floors: move fl, failed: .None }
+                        }
+                        .Err(e) => {
+                            chunk[local_i] = ColSampleBucket { stats: st, floors: move fl, failed: .Some(e.message) }
+                        }
+                    }
+                }
+            },
+        )
+    }
+    // Fold buckets strictly in column index order 0..ncols
+    for col in 0u64..ncols {
+        let b = buckets[col]
+        if b.failed is .Some(msg) { fail nav_err(msg) }
+        layer.stats.samples += b.stats.samples
+        layer.stats.slope += b.stats.slope
+        layer.stats.submerged += b.stats.submerged
+        layer.stats.boundary += b.stats.boundary
+        layer.stats.ledge += b.stats.ledge
+        layer.stats.blocked += b.stats.blocked
+        layer.stats.headroom += b.stats.headroom
+        layer.stats.void_cols += b.stats.void_cols
+        layer.stats.accepted += b.stats.accepted
+        for fi in 0u64..b.floors.len() {
+            if layer.spans.len() >= limit {
+                fail nav_err("navigation exceeds ${limit} walkable floor spans")
+            }
+            let slot = layer.spans.len().to_u32()
+            let item = b.floors[fi]
+            layer.spans.push(NavSpan {
+                column: col
+                at: item.0
+                normal: item.1
+                support: item.2.clone()
+                poly: NO_POLY
+                edges: Vec.new<NavEdge>()
+            })
+            layer.columns[col].push(slot)
+        }
+    }
+}
+
+/// Joins one 3D volume lattice cell to its neighbors across faces and edges (`volume.rs::Layer::lattice`).
+@deterministic
+pub fn NavLayer.connect_lattice_cell(mut layer: NavLayer, ctx: BakeContext, m: u32, mut touched: Vec<u32>) {
+    let p = layer.profile
+    let col = layer.spans[m.to_u64()].column
+    let at = layer.spans[m.to_u64()].at
+    let level = p.level_of(at[1u64])
+    let dirs: [[i32; 2]; 9] = [
+        [0i32, 0i32], [1i32, 0i32], [-1i32, 0i32], [0i32, 1i32], [0i32, -1i32],
+        [1i32, 1i32], [-1i32, 1i32], [1i32, -1i32], [-1i32, -1i32],
+    ]
+    for di in 0u64..9u64 {
+        let dx = dirs[di][0u64]
+        let dz = dirs[di][1u64]
+        let .Some(next) = layer.grid.offset(col, dx, dz) else { continue }
+        let ncol = layer.columns[next].len()
+        for slot in 0u64..ncol {
+            let n = layer.columns[next][slot]
+            if n == m { continue }
+            let other = layer.spans[n.to_u64()].at
+            let dy = p.level_of(other[1u64]) - level
+            if dy < -1i32 || dy > 1i32 || (dx != 0i32 && dz != 0i32 && dy != 0i32) { continue }
+            let already = for ei in 0u64..layer.spans[m.to_u64()].edges.len() {
+                if layer.spans[m.to_u64()].edges[ei].to == n { break true }
+            } else { false }
+            if already { continue }
+            let forward = col < next || (col == next && level < level + dy)
+            let a = if forward { m } else { n }
+            let b = if forward { n } else { m }
+            if ctx.volume_passage(p, layer.spans[a.to_u64()].at, layer.spans[b.to_u64()].at) {
+                let _ = add_span_edges(a, b, mut layer, .None, [true, true])
+                let _ = sorted_u32_insert(mut touched, n)
+                let _ = sorted_u32_insert(mut touched, m)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Mesh Baking Entrypoints, Nearest-Point (`snap`), and Surface `raycast`
+// ============================================================================
+
+@deterministic
+pub fn NavMesh.bake(config: WalkConfig, terrain: NavTerrain, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
+    NavMesh.bake_inner(config, terrain, water_y, physics, NavWaterSource.from_terrain(terrain, water_y), true)?
+}
+
+@deterministic
+pub fn NavMesh.bake_with_water(
+    config: WalkConfig,
+    terrain: NavTerrain,
+    water_y: f32,
+    physics: NavPhysics,
+    water: NavWaterSource,
+) -> NavMesh fails { NavError } {
+    NavMesh.bake_inner(config, terrain, water_y, physics, water, true)?
+}
+
+@deterministic
+pub fn NavMesh.bake_for_tile(config: WalkConfig, terrain: NavTerrain, water_y: f32, physics: NavPhysics) -> NavMesh fails { NavError } {
+    NavMesh.bake_inner(config, terrain, water_y, physics, NavWaterSource.from_terrain(terrain, water_y), false)?
+}
+
+@deterministic
+priv fn NavMesh.bake_inner(
+    config: WalkConfig,
+    terrain: NavTerrain,
+    water_y: f32,
+    physics: NavPhysics,
+    water: NavWaterSource,
+    finalize: bool,
+) -> NavMesh fails { NavError } {
+    config.validate()?
+    if physics.is_2d {
+        fail nav_err("play.navigation requires a 3D physics world")
+    }
+    terrain.validate()?
+    if !std.f32.is_finite(water_y) {
+        fail nav_err("invalid navigation water level")
+    }
+    let live_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..config.blockers.len() {
+        let bid = config.blockers[i]
+        let .Some(e) = physics.body_view(bid) else { fail nav_err("unknown navigation blocker ${bid}") }
+        if e.body.sensor { fail nav_err("navigation ignores sensors, including ${bid}") }
+        let _ = live_ids.insert(bid.clone(), true)
+    }
+    for i in 0u64..config.links.len() {
+        let l = config.links[i]
+        if l.body is .Some(bid) {
+            let .Some(e) = physics.body_view(bid) else { fail nav_err("${l.id} references missing body ${bid}") }
+            if e.body.sensor || ((l.kind is .Platform) && !(e.body.kind is .Kinematic)) {
+                fail nav_err("${l.id} needs a solid gate or kinematic platform")
+            }
+            let _ = live_ids.insert(bid.clone(), true)
+        }
+    }
+    let fixed = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+    let fixed_bounds = pe_codec.SortedMap.new<[f32; 4]>()
+    let fixed_ids = Vec.new<str>()
+    let simple_ids = Vec.new<str>()
+    let any_soup = false
+    for i in 0u64..physics.entries.len() {
+        if physics.entries.val_at_view(i) is .Some(e) {
+            if (e.body.kind is .Static) && !e.body.sensor && e.pose.enabled && !live_ids.contains(e.id) {
+                let rect: [f32; 4] = [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
+                shape_footprint_xz(e.body.shape, e.pose.translation, e.pose.rotation, mut rect)
+                let _ = fixed.insert(e.id.clone(), (e.pose.translation, e.pose.rotation))
+                let _ = fixed_bounds.insert(e.id.clone(), rect)
+                fixed_ids.push(e.id.clone())
+                if e.body.shape.is_soup() { any_soup = true } else { simple_ids.push(e.id.clone()) }
+            }
+        }
+    }
+    let revision: str = if finalize {
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_str("walk-3:")
+        h.update_str(config.fingerprint())
+        h.update_str(terrain.to_json_str())
+        h.update_f32_le(canon_f32(water_y))
+        h.update_u32_le(physics.terrain_layer)
+        h.update_u64_le(fixed.len())
+        for i in 0u64..fixed.len() {
+            if fixed.key_at(i) is .Some(k) && fixed.val_at_view(i) is .Some(v) {
+                h.update_str(k)
+                for j in 0u64..3u64 { h.update_f32_le(canon_f32(v.0[j])) }
+                for j in 0u64..4u64 { h.update_f32_le(canon_f32(v.1[j])) }
+            }
+        }
+        h.finish_hex()
+    } else {
+        ""
+    }
+    let index = physics.query_index_ids(fixed_ids.view_of())
+    let simple: Option<NavQueryIndex> = if any_soup { .Some(physics.query_index_ids(simple_ids.view_of())) } else { .None }
+    let vertical = vertical_bounds_from_physics(physics, fixed)
+    let layers = pe_codec.SortedMap.new<NavLayer>()
+    let count: u64 = 0u64
+    let prof_keys = config.profiles.keys_cloned()
+    for pi in 0u64..prof_keys.len() {
+        let name = prof_keys[pi]
+        let .Some(profile) = config.profiles.get_view(name) else { continue }
+        let grid = NavGrid.of(config, profile)
+        let layer = NavLayer.empty(grid, profile)
+        let ctx = BakeContext {
+            terrain: terrain.clone_terrain()
+            index: NavQueryIndex { bodies: clone_entries_vec(index.bodies.view_of()), terrain_layer: index.terrain_layer }
+            simple: match simple {
+                .Some(si) => .Some(NavQueryIndex { bodies: clone_entries_vec(si.bodies.view_of()), terrain_layer: si.terrain_layer })
+                .None => .None
+            }
+            water
+            empty: fixed.is_empty()
+            ground: (profile.mask & physics.terrain_layer) != 0u32
+            vertical
+        }
+        ctx.bake_floors(mut layer, MAX_CELLS - count)?
+        count += layer.spans.len()
+        if profile.medium.is_walk() {
+            layer.connect_all(ctx, config)
+            if finalize { layer.merge() }
+        } else {
+            let touched = Vec.new<u32>()
+            for ci in 0u64..layer.spans.len() {
+                layer.connect_lattice_cell(ctx, ci.to_u32(), mut touched)
+            }
+            for _ in 0u64..config.links.len() {
+                layer.links.push(.Failed { reason: "walkOnly" })
+            }
+            layer.sort_edges()
+        }
+        let _ = layers.insert(name.clone(), move layer)
+    }
+    NavMesh {
+        config: config.clone_config()
+        revision
+        water_y
+        layers: move layers
+        fixed: move fixed
+        fixed_bounds: move fixed_bounds
+        is_tiled: false
+        tiled_info: .None
+    }
+}
+
+pub fn clone_entries_vec(xs: [NavBodyEntry]) -> Vec<NavBodyEntry> {
+    let out = Vec.with_capacity<NavBodyEntry>(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i].clone_entry()) }
+    out
+}
+
+/// Nearest walkable cell centre on `profile` within `max_radius` horizontal metres (`bake.rs::Mesh::snap`).
+/// Ties break by smallest 3D `f64` squared distance, then smallest cell ID.
+@deterministic
+pub fn NavMesh.snap(m: NavMesh, profile: str, point: [f32; 3], max_radius: f32) -> Option<[f32; 3]> fails { NavError } {
+    let layer = m.layer_view(profile)?
+    if layer.pick(point) is .Some(cell) {
+        return .Some(layer.at(cell))
+    }
+    let radius = pe_math.f32_clamp(max_radius, 0.0f32, 256.0f32)
+    if radius <= 0.0f32 { return .None }
+    let grid = layer.grid
+    let x0 = grid.bounds[0u64]
+    let z0 = grid.bounds[1u64]
+    let x1 = grid.bounds[2u64]
+    let z1 = grid.bounds[3u64]
+    let px = point[0u64].to_f64()
+    let py = point[1u64].to_f64()
+    let pz = point[2u64].to_f64()
+    let r = radius.to_f64()
+    if px + r < x0.to_f64() || px - r > x1.to_f64() || pz + r < z0.to_f64() || pz - r > z1.to_f64() {
+        return .None
+    }
+    let w_i = grid.width.to_i64()
+    let h_i = grid.height.to_i64()
+    let cx_raw = std.f32.floor((point[0u64] - x0) / grid.spacing[0u64]).to_i64()
+    let cz_raw = std.f32.floor((point[2u64] - z0) / grid.spacing[1u64]).to_i64()
+    let cx = if cx_raw < 0i64 { 0i64 } else if cx_raw >= w_i { w_i - 1i64 } else { cx_raw }
+    let cz = if cz_raw < 0i64 { 0i64 } else if cz_raw >= h_i { h_i - 1i64 } else { cz_raw }
+    let rx_raw = std.f32.ceil(radius / grid.spacing[0u64]).to_i64() + 1i64
+    let rz_raw = std.f32.ceil(radius / grid.spacing[1u64]).to_i64() + 1i64
+    let rx = if rx_raw > w_i { w_i } else { rx_raw }
+    let rz = if rz_raw > h_i { h_i } else { rz_raw }
+    let min_x = (if cx - rx < 0i64 { 0i64 } else { cx - rx }).to_u64()
+    let max_x = (if cx + rx >= w_i { w_i - 1i64 } else { cx + rx }).to_u64()
+    let min_z = (if cz - rz < 0i64 { 0i64 } else { cz - rz }).to_u64()
+    let max_z = (if cz + rz >= h_i { h_i - 1i64 } else { cz + rz }).to_u64()
+    let r2 = r * r
+    let max_dy = pe_math.f32_max(layer.height_tolerance() + radius, 2.0f32).to_f64()
+    let best_d2 = 0.0
+    let best_cell: u32 = 0u32
+    let best_pt: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let found = false
+    for row in min_z..=max_z {
+        for col in min_x..=max_x {
+            let idx = row * grid.width + col
+            let col_cells = layer.columns[idx]
+            for ci in 0u64..col_cells.len() {
+                let cell = col_cells[ci]
+                let at = layer.at(cell)
+                let dx = at[0u64].to_f64() - px
+                let dy = at[1u64].to_f64() - py
+                let dz = at[2u64].to_f64() - pz
+                let h2 = dx * dx + dz * dz
+                if h2 > r2 || std.f64.abs(dy) > max_dy { continue }
+                let d2 = h2 + dy * dy
+                if !found || d2 < best_d2 || (d2 == best_d2 && cell < best_cell) {
+                    found = true
+                    best_d2 = d2
+                    best_cell = cell
+                    best_pt = at
+                }
+            }
+        }
+    }
+    if found { .Some(best_pt) } else { .None }
+}
+
+/// Result of a navmesh surface raycast from `from` to `to`.
+@derive(Copy, Eq, Show)
+pub struct NavRaycastHit {
+    pub clear: bool
+    pub fraction: f32
+    pub hit_point: [f32; 3]
+    pub last_cell: u32
+}
+
+/// Deterministic navmesh surface raycast stepping along joined floor cells from `from` toward `to`.
+@deterministic
+pub fn NavMesh.raycast(m: NavMesh, profile: str, from: [f32; 3], to: [f32; 3]) -> NavRaycastHit fails { NavError } {
+    let layer = m.layer_view(profile)?
+    let .Some(here) = layer.pick(from) else {
+        return NavRaycastHit { clear: false, fraction: 0.0f32, hit_point: from, last_cell: NO_POLY }
+    }
+    let sx = layer.grid.spacing[0u64]
+    let sz = layer.grid.spacing[1u64]
+    let step_pitch = 0.45f32 * pe_math.f32_min(sx, sz)
+    let total = horiz_dist(from, to)
+    let n = pe_math.f32_max(std.f32.ceil(total / step_pitch), 1.0f32).to_u64()
+    let prev_pt = from
+    for i in 1u64..=n {
+        let u = i.to_f32() / n.to_f32()
+        let q = point_lerp(from, to, u)
+        let probe: [f32; 3] = [q[0u64], layer.at(here)[1u64], q[2u64]]
+        let .Some(next) = layer.pick(probe) else {
+            return NavRaycastHit { clear: false, fraction: (i - 1u64).to_f32() / n.to_f32(), hit_point: prev_pt, last_cell: here }
+        }
+        if next != here {
+            let joined = false
+            let edges = layer.spans[here.to_u64()].edges
+            for ei in 0u64..edges.len() {
+                if edges[ei].to == next && edges[ei].link is .None { joined = true; break }
+            }
+            if !joined {
+                return NavRaycastHit { clear: false, fraction: (i - 1u64).to_f32() / n.to_f32(), hit_point: prev_pt, last_cell: here }
+            }
+            here = next
+        }
+        prev_pt = [q[0u64], layer.at(here)[1u64], q[2u64]]
+    }
+    let clear = match layer.pick(to) { .Some(end_c) => end_c == here, .None => false }
+    NavRaycastHit {
+        clear
+        fraction: if clear { 1.0f32 } else { (n - 1u64).to_f32() / n.to_f32() }
+        hit_point: if clear { to } else { prev_pt }
+        last_cell: here
+    }
+}

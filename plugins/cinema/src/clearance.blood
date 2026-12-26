@@ -1,0 +1,1099 @@
+/// Continuous double-precision camera clearance, finite near-plane SAT tests,
+/// sight-line occlusion rays, object-space triangle BVH with manifold solid winding,
+/// `view.arm` smooth-envelope camera boom planning, and `SimPool` parallel batch sweeps.
+///
+/// 1:1 pure-Blood port of `plugins/cinema/src/clearance.rs`, `clearance/arm.rs`,
+/// `clearance/mesh.rs`, `clearance/mesh/face.rs`, and `clearance/mesh/tree.rs` (`f51dca77f`).
+/// Reuses `art.Sweep` and `art.sweep_triangle` directly from `packages/art`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+priv const TRI_EPS: f64 = 1e-10
+
+// ============================================================================
+// Ray-AABB, Moving-Box Sphere Sweep, Terrain Sweep, Near-Plane SAT (`clearance.rs`)
+// ============================================================================
+
+/// Ray-vs-AABB intersection returning entry parameter `t in [0, 1]`.
+@deterministic
+pub fn ray_box(a: pe_math.DVec3, b: pe_math.DVec3, bounds: Box3) -> Option<f64> {
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let delta = b.sub(a)
+    for i in 0u64..3u64 {
+        let di = dvec3_get(delta, i)
+        let ai = dvec3_get(a, i)
+        let blo = dvec3_get(bounds.lo, i)
+        let bhi = dvec3_get(bounds.hi, i)
+        if std.f64.abs(di) <= 1e-12 {
+            if ai < blo || ai > bhi { return .None }
+            continue
+        }
+        let p = (blo - ai) / di
+        let q = (bhi - ai) / di
+        lo = pe_math.f64_max(lo, pe_math.f64_min(p, q))
+        hi = pe_math.f64_min(hi, pe_math.f64_max(p, q))
+        if lo > hi { return .None }
+    }
+    .Some(lo)
+}
+
+/// Exact piecewise-quadratic sphere-vs-linearly-moving-AABB sweep.
+/// Exact port of `plugins/cinema/src/clearance.rs::sweep`.
+@deterministic
+pub fn sweep_box(start: pe_math.DVec3, end: pe_math.DVec3, a: Box3, b: Box3, radius: f64) -> art.Sweep {
+    let low = a.lo.sub(start)
+    let high = start.sub(a.hi)
+    let dlow = b.lo.sub(end).sub(low)
+    let dhigh = end.sub(b.hi).sub(high)
+    let bounds: [f64; 8] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let count: u64 = 2u64
+    for side in 0u64..2u64 {
+        let v = if side == 0u64 { low } else { high }
+        let dv = if side == 0u64 { dlow } else { dhigh }
+        for i in 0u64..3u64 {
+            let dvi = dvec3_get(dv, i)
+            if std.f64.abs(dvi) < 1e-14 { continue }
+            let t = -dvec3_get(v, i) / dvi
+            if t > 0.0 && t < 1.0 {
+                bounds[count] = t
+                count += 1u64
+            }
+        }
+    }
+    // Insertion sort bounds[0..count]
+    let si: u64 = 1u64
+    while si < count {
+        let j = si
+        while j > 0u64 && f64_total_cmp(bounds[j - 1u64], bounds[j]) is .Greater {
+            let tmp = bounds[j - 1u64]
+            bounds[j - 1u64] = bounds[j]
+            bounds[j] = tmp
+            j -= 1u64
+        }
+        si += 1u64
+    }
+    let result = art.Sweep.empty()
+    for seg in 0u64..(count - 1u64) {
+        let l = bounds[seg]
+        let r = bounds[seg + 1u64]
+        let mid = (l + r) * 0.5
+        let origin = pe_math.DVec3.zero()
+        let velocity = pe_math.DVec3.zero()
+        for i in 0u64..3u64 {
+            let li = dvec3_get(low, i)
+            let dli = dvec3_get(dlow, i)
+            let hi_v = dvec3_get(high, i)
+            let dhi = dvec3_get(dhigh, i)
+            if li + dli * mid > 0.0 {
+                origin = dvec3_set(origin, i, li)
+                velocity = dvec3_set(velocity, i, dli)
+            } else if hi_v + dhi * mid > 0.0 {
+                origin = dvec3_set(origin, i, hi_v)
+                velocity = dvec3_set(velocity, i, dhi)
+            }
+        }
+        let speed = velocity.length_squared()
+        let t = if speed > 1e-20 { -origin.dot(velocity) / speed } else { l }
+        let at = pe_math.f64_clamp(t, l, r)
+        let minimum = origin.add(velocity.scale(at)).length() - radius
+        result.enter(at, minimum)
+        if minimum <= 1e-9 {
+            let offset = if speed > 1e-20 {
+                let perp = origin.add(velocity.scale(t)).length_squared()
+                std.f64.sqrt(pe_math.f64_max(radius * radius - perp, 0.0) / speed)
+            } else {
+                0.0
+            }
+            result.contact = pe_math.f64_min(result.contact, pe_math.f64_clamp(t - offset, l, r))
+        }
+    }
+    result
+}
+
+/// Sweep a sphere along `a..b` against heightfield terrain (`clearance.rs::terrain`).
+@deterministic
+pub fn terrain_sweep(a: pe_math.DVec3, b: pe_math.DVec3, radius: f64, below: bool, terrain: CinemaTerrain) -> art.Sweep {
+    let dist = dvec3_distance(a, b)
+    let steps = pe_math.f64_clamp(std.f64.ceil(dist * 8.0), 1.0, 4096.0).to_u32()
+    let result = art.Sweep.empty()
+    let has_side = true
+    let side_val: f64 = if below { -1.0 } else { 1.0 }
+    for i in 0u32..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let p = a.lerp(b, t)
+        let px = p.x.to_f32()
+        let pz = p.z.to_f32()
+        let is_hole = terrain.hole(px, pz)
+        let gap: Option<f64> = if is_hole { .None } else { .Some(p.y - terrain.height(px, pz).to_f64()) }
+        if gap is .Some(y) {
+            if !has_side {
+                side_val = if y < 0.0 { -1.0 } else { 1.0 }
+                has_side = true
+            }
+        } else {
+            has_side = false
+        }
+        let s_mul = if has_side { side_val } else { 1.0 }
+        let d = match gap {
+            .Some(y) => y * s_mul - radius
+            .None => f64_inf()
+        }
+        if d < 0.0 && result.contact > 1.0 && i > 0u32 {
+            let left = (i - 1u32).to_f64() / steps.to_f64()
+            let right = t
+            for _ in 0u32..16u32 {
+                let mid = (left + right) * 0.5
+                let mp = a.lerp(b, mid)
+                let md = if terrain.hole(mp.x.to_f32(), mp.z.to_f32()) {
+                    f64_inf()
+                } else {
+                    (mp.y - terrain.height(mp.x.to_f32(), mp.z.to_f32()).to_f64()) * s_mul - radius
+                }
+                if md <= 0.0 { right = mid } else { left = mid }
+            }
+            result.contact = right
+        }
+        result.enter(t, d)
+    }
+    result
+}
+
+/// Finite oriented rectangle representing the camera's near clip plane.
+@derive(Eq, Show)
+pub struct NearPlane {
+    pub center: pe_math.DVec3
+    pub right: pe_math.DVec3
+    pub up: pe_math.DVec3
+}
+
+@deterministic
+pub fn NearPlane.from_view(v: CameraView) -> NearPlane {
+    let near = v.planes.near
+    let center = v.eye
+        .add(v.forward.scale(near))
+        .add(v.right.scale(near * (0.5 - v.center.x) / v.scale.x))
+        .sub(v.up.scale(near * (0.5 - v.center.y) / v.scale.y))
+    NearPlane {
+        center
+        right: v.right.scale(0.5 * near / v.scale.x)
+        up: v.up.scale(0.5 * near / v.scale.y)
+    }
+}
+
+@deterministic
+priv fn plane_box_separated(p: NearPlane, delta: pe_math.DVec3, half: pe_math.DVec3, axis: pe_math.DVec3) -> bool {
+    std.f64.abs(delta.dot(axis))
+        > half.dot(axis.abs())
+            + std.f64.abs(p.right.dot(axis))
+            + std.f64.abs(p.up.dot(axis))
+            + 1e-11
+}
+
+@deterministic
+pub fn NearPlane.intersects_box(p: NearPlane, b: Box3) -> bool {
+    let half = b.size().scale(0.5)
+    let delta = p.center.sub(b.center())
+    if plane_box_separated(p, delta, half, p.right.cross(p.up)) { return false }
+    let axes: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
+    for i in 0u64..3u64 {
+        let ax = axes[i]
+        if plane_box_separated(p, delta, half, ax)
+            || plane_box_separated(p, delta, half, ax.cross(p.right))
+            || plane_box_separated(p, delta, half, ax.cross(p.up)) {
+            return false
+        }
+    }
+    true
+}
+
+@deterministic
+pub fn NearPlane.crosses_terrain(p: NearPlane, below: bool, terrain: CinemaTerrain) -> bool {
+    let coords: [f64; 3] = [-1.0, 0.0, 1.0]
+    for xi in 0u64..3u64 {
+        for yi in 0u64..3u64 {
+            let pt = p.center.add(p.right.scale(coords[xi])).add(p.up.scale(coords[yi]))
+            let u = pt.x.to_f32()
+            let v = pt.z.to_f32()
+            let h = terrain.height(u, v).to_f64()
+            let hit = if below { pt.y >= h } else { pt.y <= h }
+            if hit && !terrain.hole(u, v) { return true }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Triangle Face Tests (`clearance/mesh/face.rs`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TriFace {
+    pub pts: [pe_math.DVec3; 3]
+}
+
+@deterministic
+@inline
+pub fn TriFace.sweep(tri: TriFace, origin: pe_math.DVec3, end: pe_math.DVec3, radius: f64) -> art.Sweep {
+    art.sweep_triangle(tri.pts, origin, end, radius)
+}
+
+/// Ray-triangle hit test returning `(t, is_edge_hit)`.
+/// Exact port of `plugins/cinema/src/clearance/mesh/face.rs::Triangle::hit`.
+@deterministic
+pub fn TriFace.hit(tri: TriFace, a: pe_math.DVec3, b: pe_math.DVec3, coplanar: bool) -> Option<(f64, bool)> {
+    let p = tri.pts[0u64]
+    let q = tri.pts[1u64]
+    let r = tri.pts[2u64]
+    let ray = b.sub(a)
+    let e = q.sub(p)
+    let f = r.sub(p)
+    let n = e.cross(f)
+    let d = n.dot(ray)
+    let scale = n.length()
+    if std.f64.abs(d) <= 1e-13 * scale * ray.length() {
+        if !coplanar || std.f64.abs(n.dot(a.sub(p))) > TRI_EPS * scale {
+            return .None
+        }
+        let t = tri.sweep(a, b, 0.0).contact
+        return if t <= 1.0 { .Some((t, true)) } else { .None }
+    }
+    let t = n.dot(p.sub(a)) / d
+    if t < 0.0 || t > 1.0 { return .None }
+    let side = a.sub(p).cross(ray)
+    let u = f.dot(side) / (-d)
+    let v = e.dot(side) / d
+    let margin = pe_math.f64_min(pe_math.f64_min(u, v), 1.0 - u - v)
+    if margin >= -TRI_EPS { .Some((t, margin <= 1e-8)) } else { .None }
+}
+
+@deterministic
+priv fn tri_plane_outside(a: pe_math.DVec3, b: pe_math.DVec3, c: pe_math.DVec3, p: NearPlane, axis: pe_math.DVec3) -> bool {
+    let limit = std.f64.abs(p.right.dot(axis)) + std.f64.abs(p.up.dot(axis)) + TRI_EPS * axis.length()
+    let x = a.dot(axis)
+    let y = b.dot(axis)
+    let z = c.dot(axis)
+    let mn = pe_math.f64_min(pe_math.f64_min(x, y), z)
+    let mx = pe_math.f64_max(pe_math.f64_max(x, y), z)
+    mn > limit || mx < -limit
+}
+
+/// Separating-axis intersection between a finite near rectangle and a triangle.
+@deterministic
+pub fn TriFace.intersects_plane(tri: TriFace, p: NearPlane) -> bool {
+    let a = tri.pts[0u64].sub(p.center)
+    let b = tri.pts[1u64].sub(p.center)
+    let c = tri.pts[2u64].sub(p.center)
+    let n = p.right.cross(p.up)
+    if tri_plane_outside(a, b, c, p, n)
+        || tri_plane_outside(a, b, c, p, b.sub(a).cross(c.sub(a)))
+        || tri_plane_outside(a, b, c, p, p.right)
+        || tri_plane_outside(a, b, c, p, p.up) {
+        return false
+    }
+    let edges: [pe_math.DVec3; 3] = [b.sub(a), c.sub(b), a.sub(c)]
+    for i in 0u64..3u64 {
+        let e = edges[i]
+        if tri_plane_outside(a, b, c, p, e.cross(p.right))
+            || tri_plane_outside(a, b, c, p, e.cross(p.up))
+            || tri_plane_outside(a, b, c, p, e.cross(n)) {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Object-Space Preorder Escape-Index BVH (`clearance/mesh/tree.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct BvhNode {
+    pub bounds: Box3
+    pub escape: u32
+    pub first: u32
+    pub len: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct EdgeLink {
+    a: [u32; 3]
+    b: [u32; 3]
+    orientation: bool
+}
+
+@deterministic
+priv fn u32_triple_cmp(a: [u32; 3], b: [u32; 3]) -> Ordering {
+    for i in 0u64..3u64 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+@deterministic
+priv fn edge_link_cmp(x: EdgeLink, y: EdgeLink) -> Ordering {
+    let c1 = u32_triple_cmp(x.a, y.a)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = u32_triple_cmp(x.b, y.b)
+    if !(c2 is .Equal) { return c2 }
+    if !x.orientation && y.orientation { .Less }
+    else if x.orientation && !y.orientation { .Greater }
+    else { .Equal }
+}
+
+@deterministic
+priv fn vec3_edge_key(v: pe_math.Vec3) -> [u32; 3] {
+    [
+        if v.x == 0.0f32 { 0u32 } else { std.f32.to_bits(v.x) },
+        if v.y == 0.0f32 { 0u32 } else { std.f32.to_bits(v.y) },
+        if v.z == 0.0f32 { 0u32 } else { std.f32.to_bits(v.z) },
+    ]
+}
+
+@deterministic
+priv fn sort_edge_links(mut xs: Vec<EdgeLink>) {
+    // Deterministic heapsort (O(n log n), zero stack recursion)
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    let i = start
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_edge(mut xs, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        xs.swap(0u64, end)
+        sift_down_edge(mut xs, 0u64, end)
+    }
+}
+
+@deterministic
+priv fn sift_down_edge(mut xs: Vec<EdgeLink>, root_in: u64, end: u64) {
+    let root = root_in
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if edge_link_cmp(xs[swap_idx], xs[child]) is .Less { swap_idx = child }
+        if child + 1u64 < end && edge_link_cmp(xs[swap_idx], xs[child + 1u64]) is .Less {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root { return }
+        xs.swap(root, swap_idx)
+        root = swap_idx
+    }
+}
+
+/// Conservative closed-manifold topology test matching `clearance/mesh/tree.rs::closed`.
+@deterministic
+pub fn mesh_is_closed(faces: [[pe_math.Vec3; 3]]) -> bool {
+    if faces.len() < 4u64 || faces.len() > 250_000u64 { return false }
+    let links = Vec.with_capacity<EdgeLink>(faces.len() * 3u64)
+    for fi in 0u64..faces.len() {
+        let f = faces[fi]
+        let pairs_a: [pe_math.Vec3; 3] = [f[0u64], f[1u64], f[2u64]]
+        let pairs_b: [pe_math.Vec3; 3] = [f[1u64], f[2u64], f[0u64]]
+        for ei in 0u64..3u64 {
+            let va = pairs_a[ei]
+            let vb = pairs_b[ei]
+            if va != vb {
+                let ka = vec3_edge_key(va)
+                let kb = vec3_edge_key(vb)
+                let lt = u32_triple_cmp(ka, kb) is .Less
+                let mn = if lt { ka } else { kb }
+                let mx = if lt { kb } else { ka }
+                links.push(EdgeLink { a: mn, b: mx, orientation: lt })
+            }
+        }
+    }
+    if (links.len() % 2u64) != 0u64 { return false }
+    sort_edge_links(mut links)
+    let has_prior = false
+    let prior_a: [u32; 3] = [0u32, 0u32, 0u32]
+    let prior_b: [u32; 3] = [0u32, 0u32, 0u32]
+    let k: u64 = 0u64
+    while k + 1u64 < links.len() {
+        let e0 = links[k]
+        let e1 = links[k + 1u64]
+        if has_prior && e0.a == prior_a && e0.b == prior_b { return false }
+        if e1.a != e0.a || e1.b != e0.b || e1.orientation == e0.orientation { return false }
+        has_prior = true
+        prior_a = e0.a
+        prior_b = e0.b
+        k += 2u64
+    }
+    true
+}
+
+@deterministic
+pub fn transform_bounds_dmat4(m: DMat4, local: Box3) -> Box3 {
+    let p = m.transform_point3(local.center())
+    let half = local.size().scale(0.5)
+    let radius = m.x_axis.truncate().abs().scale(half.x)
+        .add(m.y_axis.truncate().abs().scale(half.y))
+        .add(m.z_axis.truncate().abs().scale(half.z))
+    Box3 { lo: p.sub(radius), hi: p.add(radius) }
+}
+
+@deterministic
+priv fn face_axis_sum(f: [pe_math.Vec3; 3], axis: u64) -> f32 {
+    if axis == 0u64 { f[0u64].x + f[1u64].x + f[2u64].x }
+    else if axis == 1u64 { f[0u64].y + f[1u64].y + f[2u64].y }
+    else { f[0u64].z + f[1u64].z + f[2u64].z }
+}
+
+@deterministic
+priv fn sort_faces_range(mut faces: Vec<[pe_math.Vec3; 3]>, start: u64, count: u64, axis: u64) {
+    if count <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < count {
+        let j = i
+        while j > 0u64 && f32_total_cmp(face_axis_sum(faces[start + j - 1u64], axis), face_axis_sum(faces[start + j], axis)) is .Greater {
+            faces.swap(start + j - 1u64, start + j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub struct MeshBvhTree {
+    pub faces: Vec<[pe_math.Vec3; 3]>
+    pub nodes: Vec<BvhNode>
+    pub closed: bool
+}
+
+@deterministic
+priv fn bvh_append(mut nodes: Vec<BvhNode>, mut faces: Vec<[pe_math.Vec3; 3]>, first: u64, count: u64) {
+    let edges = Box3.empty()
+    let centers = Box3.empty()
+    for i in first..(first + count) {
+        let f = faces[i]
+        edges.add(f[0u64].as_dvec3())
+        edges.add(f[1u64].as_dvec3())
+        edges.add(f[2u64].as_dvec3())
+        centers.add(f[0u64].add(f[1u64]).add(f[2u64]).as_dvec3())
+    }
+    let id = nodes.len()
+    nodes.push(BvhNode { bounds: edges, escape: 0u32, first: first.to_u32(), len: 0u32 })
+    if count <= 8u64 {
+        nodes[id].len = count.to_u32()
+    } else {
+        let axis = dvec3_max_position(centers.size())
+        sort_faces_range(mut faces, first, count, axis)
+        let mid = count / 2u64
+        bvh_append(mut nodes, mut faces, first, mid)
+        bvh_append(mut nodes, mut faces, first + mid, count - mid)
+    }
+    nodes[id].escape = nodes.len().to_u32()
+}
+
+@deterministic
+pub fn MeshBvhTree.build(move faces_in: Vec<[pe_math.Vec3; 3]>) -> MeshBvhTree {
+    let closed = mesh_is_closed(faces_in.view_of())
+    let faces = move faces_in
+    let nodes = Vec.new<BvhNode>()
+    if !faces.is_empty() {
+        let n = faces.len()
+        bvh_append(mut nodes, mut faces, 0u64, n)
+    }
+    MeshBvhTree { faces: move faces, nodes: move nodes, closed }
+}
+
+@deterministic
+pub fn MeshBvhTree.len(t: MeshBvhTree) -> u64 { t.faces.len() }
+
+@deterministic
+pub fn MeshBvhTree.solid(t: MeshBvhTree) -> bool { t.closed }
+
+@deterministic
+priv fn face_to_tri(f: [pe_math.Vec3; 3]) -> TriFace {
+    TriFace { pts: [f[0u64].as_dvec3(), f[1u64].as_dvec3(), f[2u64].as_dvec3()] }
+}
+
+@deterministic
+priv fn face_to_world_tri(f: [pe_math.Vec3; 3], world: DMat4) -> TriFace {
+    TriFace {
+        pts: [
+            world.transform_point3(f[0u64].as_dvec3()),
+            world.transform_point3(f[1u64].as_dvec3()),
+            world.transform_point3(f[2u64].as_dvec3()),
+        ]
+    }
+}
+
+/// 3-ray winding interior test matching `clearance/mesh/tree.rs::Tree::interior`.
+@deterministic
+pub fn MeshBvhTree.interior(tree: MeshBvhTree, point: pe_math.DVec3) -> bool {
+    if !tree.closed || tree.nodes.is_empty() { return false }
+    let bb = tree.nodes[0u64].bounds
+    if point.x < bb.lo.x || point.y < bb.lo.y || point.z < bb.lo.z
+        || point.x > bb.hi.x || point.y > bb.hi.y || point.z > bb.hi.z {
+        return false
+    }
+    let span = pe_math.f64_max(bb.size().length(), 1.0) * 2.0
+    let dirs: [pe_math.DVec3; 3] = [
+        pe_math.DVec3 { x: 1.0, y: 0.417269, z: 0.633229 },
+        pe_math.DVec3 { x: -0.563001, y: 1.0, z: 0.113917 },
+        pe_math.DVec3 { x: 0.066707, y: -0.326925, z: 1.0 },
+    ]
+    for di in 0u64..3u64 {
+        let axis = dirs[di]
+        let end = point.add(axis.scale(span))
+        let winding: i32 = 0i32
+        let retry = false
+        let i: u64 = 0u64
+        while i < tree.nodes.len() {
+            let node = tree.nodes[i]
+            if ray_box(point, end, node.bounds) is .None {
+                i = node.escape.to_u64()
+                continue
+            }
+            i += 1u64
+            let f0 = node.first.to_u64()
+            let f1 = f0 + node.len.to_u64()
+            for fi in f0..f1 {
+                let tri = face_to_tri(tree.faces[fi])
+                if tri.hit(point, end, false) is .Some((_, edge)) {
+                    if edge {
+                        retry = true
+                        break
+                    }
+                    let ta = tri.pts[0u64]
+                    let tb = tri.pts[1u64]
+                    let tc = tri.pts[2u64]
+                    if tb.sub(ta).cross(tc.sub(ta)).dot(axis) > 0.0 {
+                        winding += 1i32
+                    } else {
+                        winding -= 1i32
+                    }
+                }
+            }
+            if retry { break }
+        }
+        if !retry { return winding != 0i32 }
+    }
+    false
+}
+
+/// First-contact sphere sweep against an instanced BVH tree with node budget.
+@deterministic
+pub fn MeshBvhTree.contact(
+    tree: MeshBvhTree,
+    world: DMat4,
+    a: pe_math.DVec3,
+    b: pe_math.DVec3,
+    r: f64,
+    best_in: f64,
+    mut budget: u64,
+) -> f64 fails { CinemaError } {
+    let best = best_in
+    let i: u64 = 0u64
+    let inv_world = world.inverse()
+    let pad = pe_math.DVec3.splat(r + 1e-8)
+    while i < tree.nodes.len() && best > 0.0 {
+        let node = tree.nodes[i]
+        let cost = 1u64 + node.len.to_u64()
+        if budget < cost {
+            fail cin_err("Camera arm geometry budget exceeded, supply fewer samples")
+        }
+        budget -= cost
+        let bb0 = transform_bounds_dmat4(world, node.bounds)
+        let bb = Box3 { lo: bb0.lo.sub(pad), hi: bb0.hi.add(pad) }
+        let skip = match ray_box(a, b, bb) {
+            .Some(entry) => entry > best
+            .None => true
+        }
+        if skip {
+            i = node.escape.to_u64()
+            continue
+        }
+        if i == 0u64 && tree.closed && tree.interior(inv_world.transform_point3(a)) {
+            return 0.0
+        }
+        i += 1u64
+        let f0 = node.first.to_u64()
+        let f1 = f0 + node.len.to_u64()
+        for fi in f0..f1 {
+            let tri = face_to_world_tri(tree.faces[fi], world)
+            best = pe_math.f64_min(best, tri.sweep(a, b, r).contact)
+        }
+    }
+    best
+}
+
+/// Exact raycast against an instanced BVH tree (`clearance/mesh/tree.rs::Tree::cast`).
+@deterministic
+pub fn MeshBvhTree.cast(tree: MeshBvhTree, world: DMat4, a_w: pe_math.DVec3, b_w: pe_math.DVec3, stop: f64) -> Option<f64> {
+    if tree.nodes.is_empty() { return .None }
+    let inv = world.inverse()
+    let a = inv.transform_point3(a_w)
+    let b = inv.transform_point3(b_w)
+    if ray_box(a, b, tree.nodes[0u64].bounds) is .None { return .None }
+    if tree.interior(a) { return .Some(0.0) }
+    let hit = stop
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        let node = tree.nodes[i]
+        let skip = match ray_box(a, b, node.bounds) {
+            .Some(t) => t > hit
+            .None => true
+        }
+        if skip {
+            i = node.escape.to_u64()
+            continue
+        }
+        i += 1u64
+        let f0 = node.first.to_u64()
+        let f1 = f0 + node.len.to_u64()
+        for fi in f0..f1 {
+            if face_to_tri(tree.faces[fi]).hit(a, b, true) is .Some((t, _)) {
+                hit = pe_math.f64_min(hit, t)
+            }
+        }
+    }
+    if hit < stop { .Some(hit) } else { .None }
+}
+
+/// Exact sphere clearance + near-plane penetration measurement (`clearance/mesh/tree.rs::Tree::measure`).
+@deterministic
+pub fn MeshBvhTree.measure(
+    tree: MeshBvhTree,
+    world: DMat4,
+    start: pe_math.DVec3,
+    end: pe_math.DVec3,
+    near: NearPlane,
+    r: f64,
+) -> (art.Sweep, bool) {
+    let best = art.Sweep.empty()
+    let penetrates = false
+    if tree.closed {
+        let inv = world.inverse()
+        if tree.interior(inv.transform_point3(start)) {
+            best.enter(0.0, -r)
+        }
+        penetrates = tree.interior(inv.transform_point3(near.center))
+    }
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        let node = tree.nodes[i]
+        let bound = transform_bounds_dmat4(world, node.bounds)
+        let possibly_through = !penetrates && near.intersects_box(bound)
+        let lower = sweep_box(start, end, bound, bound, r)
+        let possibly_nearer = lower.clearance < best.clearance || lower.contact < best.contact
+        if !possibly_through && !possibly_nearer {
+            i = node.escape.to_u64()
+            continue
+        }
+        i += 1u64
+        let f0 = node.first.to_u64()
+        let f1 = f0 + node.len.to_u64()
+        for fi in f0..f1 {
+            let tri = face_to_world_tri(tree.faces[fi], world)
+            if possibly_through && tri.intersects_plane(near) {
+                penetrates = true
+            }
+            if possibly_nearer {
+                let s = tri.sweep(start, end, r)
+                if s.clearance < best.clearance || (s.clearance == best.clearance && s.t < best.t) {
+                    best.clearance = s.clearance
+                    best.t = s.t
+                }
+                best.contact = pe_math.f64_min(best.contact, s.contact)
+            }
+        }
+    }
+    (best, penetrates)
+}
+
+// ============================================================================
+// Instanced Mesh Survey & Camera Arm Planning (`clearance/mesh.rs` & `clearance/arm.rs`)
+// ============================================================================
+
+pub struct MeshPlacement {
+    pub id: str
+    pub world: DMat4
+    pub tree: u64
+}
+
+pub struct MeshSurvey {
+    pub trees: Vec<MeshBvhTree>
+    pub placements: Vec<MeshPlacement>
+}
+
+pub fn MeshSurvey.empty() -> MeshSurvey {
+    MeshSurvey { trees: Vec.new<MeshBvhTree>(), placements: Vec.new<MeshPlacement>() }
+}
+
+pub fn MeshSurvey.covers(s: MeshSurvey, id: str) -> bool {
+    for i in 0u64..s.placements.len() {
+        if s.placements[i].id == id { return true }
+    }
+    false
+}
+
+@deterministic
+pub fn MeshSurvey.contact(
+    s: MeshSurvey,
+    a: pe_math.DVec3,
+    b: pe_math.DVec3,
+    radius: f64,
+    ignore: Option<str>,
+    mut budget: u64,
+) -> Option<(str, f64)> fails { CinemaError } {
+    let best = f64_inf()
+    let found = false
+    let found_id: str = ""
+    for i in 0u64..s.placements.len() {
+        let p = s.placements[i]
+        if ignore is .Some(ig) {
+            if p.id == ig { continue }
+        }
+        let hit = s.trees[p.tree].contact(p.world, a, b, radius, best, mut budget)?
+        if hit < best {
+            best = hit
+            found = true
+            found_id = p.id.clone()
+        }
+    }
+    if found { .Some((found_id, best)) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArmSample {
+    pub seconds: f64
+    pub eye: [f64; 3]
+    pub target: [f64; 3]
+    pub cut: bool
+}
+
+@deterministic
+pub fn ArmSample.length(s: ArmSample) -> f64 {
+    dvec3_distance(pe_math.DVec3.from_array(s.target), pe_math.DVec3.from_array(s.eye))
+}
+
+@deterministic
+pub fn ArmSample.adjusted_eye(s: ArmSample, pull: f64) -> pe_math.DVec3 {
+    let eye = pe_math.DVec3.from_array(s.eye)
+    if pull == 0.0 { return eye }
+    let target = pe_math.DVec3.from_array(s.target)
+    eye.lerp(target, pull / s.length())
+}
+
+/// Smooth anticipation/recovery retraction envelope preserving max cubic slope 1.5.
+/// Exact port of `plugins/cinema/src/clearance/arm.rs::envelope`.
+@deterministic
+pub fn arm_envelope(samples: [ArmSample], required: [f64], rate: f64) -> Vec<f64> {
+    let n = samples.len()
+    let pull = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { pull.push(required[i]) }
+    let begin: u64 = 0u64
+    while begin < n {
+        let end = begin + 1u64
+        while end < n && !samples[end].cut { end += 1u64 }
+        for i in begin..end {
+            let peak = required[i]
+            if peak == 0.0 { continue }
+            let span = 1.5 * peak / rate
+            for j in begin..end {
+                let x = pe_math.f64_min(std.f64.abs(samples[i].seconds - samples[j].seconds) / span, 1.0)
+                let val = peak * (1.0 - x * x * (3.0 - 2.0 * x))
+                pull[j] = pe_math.f64_max(pull[j], val)
+            }
+        }
+        begin = end
+    }
+    pull
+}
+
+@derive(Eq, Show)
+pub struct ArmHit {
+    pub entity: str
+    pub source: str
+    pub distance: f64
+}
+
+pub fn ArmHit.to_json(h: ArmHit) -> std.json.Value {
+    let o = JObj.new()
+    o.put("entity", jstr(h.entity))
+    o.put("source", jstr(h.source))
+    o.put("distance", jf64(h.distance))
+    o.build()
+}
+
+pub struct StaticBox {
+    pub id: str
+    pub bounds: Box3
+}
+
+/// Cast a camera-arm probe sphere from `a` to `b` against static boxes, terrain, and mesh survey.
+@deterministic
+pub fn arm_probe_cast(
+    boxes: [StaticBox],
+    terrain: CinemaTerrain,
+    survey: MeshSurvey,
+    a: pe_math.DVec3,
+    b: pe_math.DVec3,
+    radius: f64,
+    ignore: Option<str>,
+    mut budget: u64,
+) -> Option<ArmHit> fails { CinemaError } {
+    let best_d = f64_inf()
+    let found = false
+    let best_ent: str = ""
+    let best_src: str = ""
+    let length = dvec3_distance(a, b)
+    if terrain.has_ground() {
+        let ts = terrain_sweep(a, b, radius, false, terrain)
+        if std.f64.is_finite(ts.contact) {
+            let d = ts.contact * length
+            if d < best_d {
+                best_d = d
+                found = true
+                best_ent = "@terrain"
+                best_src = "terrain"
+            }
+        }
+    }
+    for i in 0u64..boxes.len() {
+        let sb = boxes[i]
+        if ignore is .Some(ig) {
+            if sb.id == ig { continue }
+        }
+        let frac = sweep_box(a, b, sb.bounds, sb.bounds, radius).contact
+        if std.f64.is_finite(frac) {
+            let d = frac * length
+            if d < best_d {
+                best_d = d
+                found = true
+                best_ent = sb.id.clone()
+                best_src = "bounds"
+            }
+        }
+    }
+    if survey.contact(a, b, radius, ignore, mut budget)? is .Some((mid, t)) {
+        let d = t * length
+        if d < best_d {
+            best_d = d
+            found = true
+            best_ent = mid
+            best_src = "triangles"
+        }
+    }
+    if found {
+        .Some(ArmHit { entity: best_ent, source: best_src, distance: best_d })
+    } else {
+        .None
+    }
+}
+
+/// Plan a full camera arm trajectory (matching `plugins/cinema/src/clearance/arm.rs::camera_arm`).
+pub fn plan_camera_arm(
+    samples: [ArmSample],
+    boxes: [StaticBox],
+    terrain: CinemaTerrain,
+    survey: MeshSurvey,
+    radius: f64,
+    padding: f64,
+    minimum: f64,
+    rate: f64,
+    ignore: Option<str>,
+) -> std.json.Value fails { CinemaError } {
+    if samples.is_empty() || samples.len() > 256u64 { fail cin_err("expected 1–256 samples") }
+    if radius < 0.02 || radius > 2.0 { fail cin_err("radius must be between 0.02 and 2") }
+    if padding < 0.001 || padding > 2.0 { fail cin_err("padding must be between 0.001 and 2") }
+    if minimum < 0.05 || minimum > 100.0 { fail cin_err("minimum must be between 0.05 and 100") }
+    if rate < 0.05 || rate > 100.0 { fail cin_err("rate must be between 0.05 and 100") }
+    let last_sec: f64 = -1.0
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if !std.f64.is_finite(s.seconds) || s.seconds < 0.0 || s.seconds > 86400.0 || s.seconds <= last_sec {
+            fail cin_err("samples[${i}].seconds must increase within 0–86400")
+        }
+        let eye = pe_math.DVec3.from_array(s.eye)
+        let tgt = pe_math.DVec3.from_array(s.target)
+        let len = s.length()
+        if !eye.is_finite() || !tgt.is_finite()
+            || dvec3_max_element(eye.abs()) > 10000.0
+            || dvec3_max_element(tgt.abs()) > 10000.0
+            || len < minimum || len > 1000.0 {
+            fail cin_err("samples[${i}] needs coordinates within ±10000 and length ${minimum}–1000 m")
+        }
+        last_sec = s.seconds
+    }
+    let budget: u64 = 1_000_000_000u64
+    let hits = Vec.with_capacity<Option<ArmHit>>(samples.len())
+    let required = Vec.with_capacity<f64>(samples.len())
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        let h = arm_probe_cast(boxes, terrain, survey, pe_math.DVec3.from_array(s.target), pe_math.DVec3.from_array(s.eye), radius, ignore, mut budget)?
+        let req = match h {
+            .Some(hv) => pe_math.f64_max(s.length() + padding - hv.distance, 0.0)
+            .None => 0.0
+        }
+        hits.push(move h)
+        required.push(req)
+    }
+    let pull = arm_envelope(samples, required.view_of(), rate)
+    let rows = Vec.with_capacity<std.json.Value>(samples.len())
+    let has_prev = false
+    let prev_eye = pe_math.DVec3.zero()
+    let blocked: u64 = 0u64
+    let adjusted: u64 = 0u64
+    let unresolved: u64 = 0u64
+    let crossings: u64 = 0u64
+    let limited: u64 = 0u64
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        let cap = s.length() - minimum
+        let applied = pe_math.f64_min(pull[i], cap)
+        let eye = s.adjusted_eye(applied)
+        let after: Option<ArmHit> = if applied == 0.0 {
+            match hits[i] {
+                .Some(hv) => .Some(ArmHit { entity: hv.entity.clone(), source: hv.source.clone(), distance: hv.distance })
+                .None => .None
+            }
+        } else {
+            arm_probe_cast(boxes, terrain, survey, pe_math.DVec3.from_array(s.target), eye, radius, ignore, mut budget)?
+        }
+        let travel: Option<ArmHit> = if has_prev && !s.cut {
+            arm_probe_cast(boxes, terrain, survey, prev_eye, eye, radius, ignore, mut budget)?
+        } else {
+            .None
+        }
+        has_prev = true
+        prev_eye = eye
+        let failed = required[i] > cap || (after is .Some(_))
+        if hits[i] is .Some(_) { blocked += 1u64 }
+        if applied > 0.0 { adjusted += 1u64 }
+        if pull[i] > cap { limited += 1u64 }
+        if failed { unresolved += 1u64 }
+        if travel is .Some(_) { crossings += 1u64 }
+        let ro = JObj.new()
+        ro.put("seconds", jf64(s.seconds))
+        ro.put("cut", jbool(s.cut))
+        ro.put("target", jvec3_f64(s.target))
+        ro.put("requestedEye", jvec3_f64(s.eye))
+        ro.put("eye", jvec3_f64(eye.to_array()))
+        ro.put("length", jf64(s.length() - applied))
+        ro.put("retraction", jf64(applied))
+        ro.put("requestedHit", match hits[i] { .Some(hv) => hv.to_json(), .None => jnull() })
+        ro.put("remainingHit", match after { .Some(hv) => hv.to_json(), .None => jnull() })
+        ro.put("unresolved", jbool(failed))
+        ro.put("travelHit", match travel { .Some(hv) => hv.to_json(), .None => jnull() })
+        ro.put("minimumLimited", jbool(pull[i] > cap))
+        rows.push(ro.build())
+    }
+    let summary = JObj.new()
+    summary.put("blocked", ju64(blocked))
+    summary.put("adjusted", ju64(adjusted))
+    summary.put("unresolved", ju64(unresolved))
+    summary.put("travelConflicts", ju64(crossings))
+    summary.put("minimumLimited", ju64(limited))
+    summary.put("samples", ju64(samples.len()))
+    summary.put("geometry", jstr("authored poses, no simulation or alpha sampling"))
+    let out = JObj.new()
+    out.put("radius", jf64(radius))
+    out.put("padding", jf64(padding))
+    out.put("rate", jf64(rate))
+    out.put("minimum", jf64(minimum))
+    out.put("rows", jlist(move rows))
+    out.put("summary", summary.build())
+    out.build()
+}
+
+/// Deterministic `SimPool`-parallel batch box-sweep probe (bit-exact across 1/2/4/8 threads).
+@deterministic
+pub fn batch_sweep_boxes(
+    segments: [(pe_math.DVec3, pe_math.DVec3)],
+    box_a: Box3,
+    box_b: Box3,
+    radius: f64,
+) -> Vec<art.Sweep> {
+    let n = segments.len()
+    let out = Vec.with_capacity<art.Sweep>(n)
+    for _ in 0u64..n { out.push(art.Sweep.empty()) }
+    if n == 0u64 { return out }
+    let chunk: u64 = if n >= 32u64 { 8u64 } else { n }
+    std.sync.SimPool.par_chunks_mut<art.Sweep>(mut out.items.slice_mut(0u64, n), chunk, |chunk_idx, mut dst| {
+        let base = chunk_idx * chunk
+        for k in 0u64..dst.len() {
+            let (s, e) = segments[base + k]
+            dst[k] = sweep_box(s, e, box_a, box_b, radius)
+        }
+    })
+    out
+}
+
+// ============================================================================
+// Multi-File Scene Foundation & Sealed Page Catalog Loading
+// (`plugins/cinema/src/acting.rs` & `clearance/mesh/catalog.rs`, `0bb59db6d`)
+// ============================================================================
+
+pub const MAX_SEALED_PAGES_BYTES: u64 = 0x7fff_ffff_ffff_ffffu64
+
+/// Loads and decodes page 0 (the scene foundation, including all per-model part files) for
+/// cinema acting/mesh inspection (`plugins/cinema/src/acting.rs::foundation`, `0bb59db6d`).
+pub fn load_acting_foundation(
+    scene: art.SceneManifest,
+    read_page: str -> Result<Vec<u8>, str>,
+) -> art.Geometry fails { CinemaError } {
+    for i in 0u64..scene.pages.len() {
+        let page = scene.pages[i]
+        if page.id == 0u32 {
+            let bytes = match page.read(read_page) {
+                .Ok(b) => move b
+                .Err(e) => fail cin_err(e)
+            }
+            let data = art.Geometry.decode_for(page, bytes.view_of(), true) catch {
+                art.ArtError.InvalidData(m) => fail cin_err(m)
+                art.ArtError.InvalidFormat(m) => fail cin_err(m)
+                art.ArtError.InvalidDimensions(m) => fail cin_err(m)
+                art.ArtError.Truncated(m) => fail cin_err(m)
+                art.ArtError.Unsupported(m) => fail cin_err(m)
+                art.ArtError.LimitExceeded(m) => fail cin_err(m)
+            }
+            return data
+        }
+    }
+    fail cin_err("missing foundation geometry")
+}
+
+/// Loads all non-light sealed geometry pages (assembling multi-file foundations via `ScenePage.read`)
+/// and computes the true `sealedBytes` total across all page files and foundation parts via `ScenePage.size()`
+/// (`plugins/cinema/src/clearance/mesh/catalog.rs`, `0bb59db6d`).
+pub fn load_survey_pages(
+    scene: art.SceneManifest,
+    light_page: Option<u32>,
+    read_page: str -> Result<Vec<u8>, str>,
+) -> (Vec<(u32, art.Geometry)>, u64) fails { CinemaError } {
+    let total: u64 = 0u64
+    for i in 0u64..scene.pages.len() {
+        total = std.u64.saturating_add(total, scene.pages[i].size())
+    }
+    if total > MAX_SEALED_PAGES_BYTES {
+        fail cin_err("meshClearance exceeds the page budget, use clearance for bounds only")
+    }
+    let out = Vec.new<(u32, art.Geometry)>()
+    for i in 0u64..scene.pages.len() {
+        let page = scene.pages[i]
+        if light_page is .Some(lp) {
+            if page.id == lp { continue }
+        }
+        let bytes = match page.read(read_page) {
+            .Ok(b) => move b
+            .Err(e) => fail cin_err(e)
+        }
+        let data = art.Geometry.decode_for(page, bytes.view_of(), true) catch {
+            art.ArtError.InvalidData(m) => fail cin_err(m)
+            art.ArtError.InvalidFormat(m) => fail cin_err(m)
+            art.ArtError.InvalidDimensions(m) => fail cin_err(m)
+            art.ArtError.Truncated(m) => fail cin_err(m)
+            art.ArtError.Unsupported(m) => fail cin_err(m)
+            art.ArtError.LimitExceeded(m) => fail cin_err(m)
+        }
+        out.push((page.id, move data))
+    }
+    (move out, total)
+}

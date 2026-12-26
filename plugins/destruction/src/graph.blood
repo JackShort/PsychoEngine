@@ -1,0 +1,1249 @@
+/// Structural connectivity graph, pool-body ownership solver, shortest anchor support paths,
+/// rollback union-find multi-tick preflight (`partition`), and world-space part pose views.
+///
+/// 1:1 port of `plugins/destruction/src/graph.rs` and `plugins/destruction/src/partition.rs` (`f51dca77f`).
+/// Uses Venom `@deterministic` and `std.sync.SimPool` (`par_chunks_mut`) for bit-exact 1T == 4T batch poses.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+/// Sentinel for no body, part, or row.
+pub const NONE: u32 = 0xffff_ffffu32
+
+@inline
+@deterministic
+pub fn quat_from_arr_safe(q: [f32; 4]) -> pe_math.Quat {
+    let qt = pe_math.Quat.from_array(q)
+    if qt.length_squared() > 1.0e-12f32 { qt } else { pe_math.Quat.identity() }
+}
+
+/// Splitmix64 per-part weight matching `graph.rs::weight` bit-for-bit.
+@inline
+@deterministic
+@overflow(wrap)
+pub fn part_weight(part: u64) -> u64 {
+    let x = (part + 1u64) * 0x9e3779b97f4a7c15u64
+    x = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    x = (x ^ (x >> 27u64)) * 0x94d049bb133111ebu64
+    x ^ (x >> 31u64)
+}
+
+/// Size of a set and wrapping sum of its per-part splitmix64 weights.
+@derive(Copy, Eq, Show)
+pub struct SetPrint {
+    pub count: u32
+    pub sum: u64
+}
+
+pub fn SetPrint.zero() -> SetPrint { SetPrint { count: 0u32, sum: 0u64 } }
+
+@inline
+@deterministic
+@overflow(wrap)
+pub fn SetPrint.add_part(mut p: SetPrint, part: u64) {
+    p.count = p.count + 1u32
+    p.sum = p.sum + part_weight(part)
+}
+
+@inline
+@deterministic
+@overflow(wrap)
+pub fn SetPrint.joined(a: SetPrint, b: SetPrint) -> SetPrint {
+    SetPrint { count: a.count + b.count, sum: a.sum + b.sum }
+}
+
+@inline
+@deterministic
+pub fn SetPrint.cmp_print(a: SetPrint, b: SetPrint) -> Ordering {
+    if a.count < b.count { return .Less }
+    if a.count > b.count { return .Greater }
+    if a.sum < b.sum { return .Less }
+    if a.sum > b.sum { return .Greater }
+    .Equal
+}
+
+/// Sorted lookup entry mapping `SetPrint -> first pool row`.
+@derive(Copy, Eq, Show)
+pub struct PrintRow {
+    pub print: SetPrint
+    pub row: u32
+}
+
+/// Body ownership table per part (`0..n` = holder of part `i`, `n..n+pool` = pool rows).
+pub struct Owners {
+    pub slot: Vec<u32>
+    pub first: Vec<u32>
+    pub next: Vec<u32>
+}
+
+pub fn Owners.new(move slot: Vec<u32>, total_slots: u64) -> Owners {
+    let first = Vec.filled<u32>(total_slots, NONE)
+    let next = Vec.filled<u32>(slot.len(), NONE)
+    let i = slot.len()
+    while i > 0u64 {
+        i -= 1u64
+        let body = slot[i]
+        if body != NONE && body.to_u64() < total_slots {
+            next[i] = first[body.to_u64()]
+            first[body.to_u64()] = i.to_u32()
+        }
+    }
+    Owners { slot: move slot, first: move first, next: move next }
+}
+
+pub fn Owners.eq_owners(a: Owners, b: Owners) -> bool {
+    if a.slot.len() != b.slot.len() { return false }
+    for i in 0u64..a.slot.len() {
+        if a.slot[i] != b.slot[i] { return false }
+    }
+    true
+}
+
+@inline
+pub fn Owners.first_part(o: Owners, slot: u32) -> Option<u64> {
+    let s = slot.to_u64()
+    if s >= o.first.len() { return .None }
+    let v = o.first[s]
+    if v == NONE { .None } else { .Some(v.to_u64()) }
+}
+
+/// Returns all parts carried by `slot` in strictly ascending order.
+pub fn Owners.parts_of(o: Owners, slot: u32) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let cur = o.first_part(slot)
+    while cur is .Some(i) {
+        out.push(i)
+        let nx = o.next[i]
+        cur = if nx == NONE { .None } else { .Some(nx.to_u64()) }
+    }
+    out
+}
+
+/// Result of solving a set of broken bonds and anchor pins on a `Graph`.
+pub struct GraphLayout {
+    pub owners: Owners
+    pub supported: PartSet
+    pub count: u32
+    pub cuts: Vec<u32>
+    pub group: Vec<u32>
+}
+
+pub struct GraphSpec {
+    pub revision: u32
+    pub part_ids: Vec<u32>
+    pub bonds: Vec<u32>
+    pub edge: Vec<Edge>
+    pub hold: Vec<Option<str>>
+    pub free: bool
+    pub split: bool
+    pub rate: u32
+    pub limit: u32
+    pub masks: Vec<PartSet>
+    pub pool: Vec<Option<str>>
+}
+
+/// Fixed topological lookup graph for an assembly (`graph.rs::Graph`).
+pub struct Graph {
+    pub revision: u32
+    pub n: u64
+    pub b: u64
+    pub bits: PartSet
+    pub part_ids: Vec<u32>
+    pub bonds: Vec<u32>
+    pub edge: Vec<Option<[u32; 2]>>
+    pub hold: Vec<Option<str>>
+    pub free: bool
+    pub split: bool
+    pub rate: u32
+    pub limit: u32
+    pub masks: Vec<PartSet>
+    pub pool: Vec<Option<str>>
+    pub start: Vec<u32>
+    pub links: Vec<[u32; 2]>
+    pub prints: Vec<SetPrint>
+    pub print_rows: Vec<PrintRow>
+    pub slots: pe_codec.SortedMap<u32>
+    pub by_size: Vec<u32>
+    pub always: bool
+}
+
+priv fn sort_print_rows(mut rows: Vec<PrintRow>) {
+    let n = rows.len()
+    if n <= 1u64 { return }
+    // Deterministic bottom-up merge sort (O(N log N) for wide pools up to 8192)
+    let aux = Vec.filled<PrintRow>(n, PrintRow { print: SetPrint.zero(), row: 0u32 })
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + 2u64 * width < n { left + 2u64 * width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let ord = SetPrint.cmp_print(rows[i].print, rows[j].print)
+                let take_left = match ord {
+                    .Less => true
+                    .Greater => false
+                    .Equal => rows[i].row <= rows[j].row
+                }
+                if take_left {
+                    aux[k] = rows[i]; i += 1u64
+                } else {
+                    aux[k] = rows[j]; j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { aux[k] = rows[i]; i += 1u64; k += 1u64 }
+            while j < right { aux[k] = rows[j]; j += 1u64; k += 1u64 }
+            for m in left..right { rows[m] = aux[m] }
+            left += 2u64 * width
+        }
+        width = width * 2u64
+    }
+}
+
+priv fn sort_by_size_desc(mut by_size: Vec<u32>, prints: [SetPrint]) {
+    let n = by_size.len()
+    if n <= 1u64 { return }
+    let aux = Vec.filled<u32>(n, 0u32)
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + 2u64 * width < n { left + 2u64 * width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let ca = prints[by_size[i].to_u64()].count
+                let cb = prints[by_size[j].to_u64()].count
+                // Stable descending count (equal counts keep lower row index)
+                let take_left = ca > cb || (ca == cb && by_size[i] <= by_size[j])
+                if take_left {
+                    aux[k] = by_size[i]; i += 1u64
+                } else {
+                    aux[k] = by_size[j]; j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { aux[k] = by_size[i]; i += 1u64; k += 1u64 }
+            while j < right { aux[k] = by_size[j]; j += 1u64; k += 1u64 }
+            for m in left..right { by_size[m] = aux[m] }
+            left += 2u64 * width
+        }
+        width = width * 2u64
+    }
+}
+
+pub fn Graph.new(move spec: GraphSpec) -> Graph {
+    let n = spec.part_ids.len()
+    let b = spec.bonds.len()
+    let edge = Vec.with_capacity<Option<[u32; 2]>>(b)
+    let all_edges_valid = true
+    for k in 0u64..b {
+        if k < spec.edge.len() {
+            match spec.edge[k].ends() {
+                .Some(ends) => {
+                    if ends[1u64].to_u64() < n {
+                        edge.push(.Some(ends))
+                    } else {
+                        edge.push(.None)
+                        all_edges_valid = false
+                    }
+                }
+                .None => {
+                    edge.push(.None)
+                    all_edges_valid = false
+                }
+            }
+        } else {
+            edge.push(.None)
+            all_edges_valid = false
+        }
+    }
+    let start = Vec.filled<u32>(n + 1u64, 0u32)
+    for k in 0u64..b {
+        if edge[k] is .Some(ends) {
+            start[ends[0u64].to_u64() + 1u64] += 1u32
+            start[ends[1u64].to_u64() + 1u64] += 1u32
+        }
+    }
+    for i in 0u64..n {
+        start[i + 1u64] += start[i]
+    }
+    let fill = Vec.with_capacity<u32>(n + 1u64)
+    for i in 0u64..(n + 1u64) { fill.push(start[i]) }
+    let total_links = start[n].to_u64()
+    let links = Vec.filled<[u32; 2]>(total_links, [0u32, 0u32])
+    for k in 0u64..b {
+        if edge[k] is .Some(ends) {
+            let p0 = ends[0u64]
+            let p1 = ends[1u64]
+            let a0 = fill[p0.to_u64()].to_u64()
+            links[a0] = [k.to_u32(), p1]
+            fill[p0.to_u64()] += 1u32
+            let a1 = fill[p1.to_u64()].to_u64()
+            links[a1] = [k.to_u32(), p0]
+            fill[p1.to_u64()] += 1u32
+        }
+    }
+
+    let pool_len = spec.masks.len()
+    let prints = Vec.with_capacity<SetPrint>(pool_len)
+    let raw_rows = Vec.with_capacity<PrintRow>(pool_len)
+    let alone = PartSet.sized(n)
+    for row in 0u64..pool_len {
+        let pr = SetPrint.zero()
+        let mems = spec.masks[row].members()
+        for mi in 0u64..mems.len() {
+            pr.add_part(mems[mi])
+        }
+        if pr.count == 1u32 {
+            alone.add(spec.masks[row])
+        }
+        prints.push(pr)
+        raw_rows.push(PrintRow { print: pr, row: row.to_u32() })
+    }
+    sort_print_rows(mut raw_rows)
+    // Deduplicate print_rows keeping the first (lowest row index) entry per SetPrint
+    let print_rows = Vec.with_capacity<PrintRow>(raw_rows.len())
+    for i in 0u64..raw_rows.len() {
+        if i == 0u64 || raw_rows[i].print != raw_rows[i - 1u64].print {
+            print_rows.push(raw_rows[i])
+        }
+    }
+
+    let slots = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..n {
+        if i < spec.hold.len() {
+            if spec.hold[i] is .Some(id) {
+                if !slots.contains(id) {
+                    let _ = slots.insert(id.clone(), i.to_u32())
+                }
+            }
+        }
+    }
+    for row in 0u64..spec.pool.len() {
+        if spec.pool[row] is .Some(id) {
+            if !slots.contains(id) {
+                let _ = slots.insert(id.clone(), (n + row).to_u32())
+            }
+        }
+    }
+
+    let by_size = Vec.with_capacity<u32>(pool_len)
+    for row in 0u64..pool_len { by_size.push(row.to_u32()) }
+    sort_by_size_desc(mut by_size, prints.view_of())
+
+    let bits = PartSet.first_n(n)
+    let all_held = spec.hold.len() >= n
+    if all_held {
+        for i in 0u64..n {
+            if spec.hold[i] is .None { all_held = false; break }
+        }
+    }
+    let always = spec.split
+        && PartSet.eq_set(alone, bits)
+        && spec.limit.to_u64() >= n
+        && all_edges_valid
+        && (spec.free || all_held)
+
+    Graph {
+        revision: spec.revision
+        n
+        b
+        bits: move bits
+        part_ids: move spec.part_ids
+        bonds: move spec.bonds
+        edge: move edge
+        hold: move spec.hold
+        free: spec.free
+        split: spec.split
+        rate: spec.rate
+        limit: spec.limit
+        masks: move spec.masks
+        pool: move spec.pool
+        start: move start
+        links: move links
+        prints: move prints
+        print_rows: move print_rows
+        slots: move slots
+        by_size: move by_size
+        always
+    }
+}
+
+pub fn Graph.from_components(
+    c: CollectionComponent,
+    l: LinksComponent,
+    d: DispatchComponent,
+) -> Graph {
+    let sz = c.size()
+    let len = d.pool_size.to_u64()
+    if d.members.len() < len { len = d.members.len() }
+    if d.bodies.len() < len { len = d.bodies.len() }
+
+    let part_ids = Vec.with_capacity<u32>(sz.parts)
+    for i in 0u64..sz.parts {
+        part_ids.push(if i < c.part.len() { c.part[i] } else { 0u32 })
+    }
+    let bonds = Vec.with_capacity<u32>(sz.bonds)
+    for i in 0u64..sz.bonds {
+        bonds.push(if i < l.id.len() { l.id[i] } else { 0u32 })
+    }
+    let edge = Vec.with_capacity<Edge>(sz.bonds)
+    for i in 0u64..sz.bonds {
+        edge.push(if i < l.edge.len() { l.edge[i] } else { Edge.default() })
+    }
+    let hold = Vec.with_capacity<Option<str>>(sz.parts)
+    for i in 0u64..sz.parts {
+        if i < c.hold.len() {
+            match c.hold[i] {
+                .Some(s) => hold.push(.Some(s.clone()))
+                .None => hold.push(.None)
+            }
+        } else {
+            hold.push(.None)
+        }
+    }
+    let masks = Vec.with_capacity<PartSet>(len)
+    let pool = Vec.with_capacity<Option<str>>(len)
+    for i in 0u64..len {
+        masks.push(d.members[i].duplicate())
+        match d.bodies[i] {
+            .Some(s) => pool.push(.Some(s.clone()))
+            .None => pool.push(.None)
+        }
+    }
+    Graph.new(GraphSpec {
+        revision: c.revision
+        part_ids: move part_ids
+        bonds: move bonds
+        edge: move edge
+        hold: move hold
+        free: c.free
+        split: c.split
+        rate: c.rate
+        limit: c.active
+        masks: move masks
+        pool: move pool
+    })
+}
+
+pub fn Graph.fits(g: Graph, c: CollectionComponent, d: DispatchComponent) -> bool {
+    let sz = c.size()
+    let pool_len = if d.pool_size.to_u64() < d.members.len() { d.pool_size.to_u64() } else { d.members.len() }
+    g.revision == c.revision
+        && g.n == sz.parts
+        && g.b == sz.bonds
+        && g.free == c.free
+        && g.split == c.split
+        && g.rate == c.rate
+        && g.limit == c.active
+        && g.masks.len() == pool_len
+}
+
+/// Binary search bond index by key, falling back to linear scan if unsorted.
+pub fn Graph.bond_index(g: Graph, k: u32) -> Option<u64> {
+    if k == 0u32 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = g.bonds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = g.bonds[mid]
+        if v == k { return .Some(mid) }
+        if v < k { lo = mid + 1u64 } else { hi = mid }
+    }
+    for i in 0u64..g.bonds.len() {
+        if g.bonds[i] == k { return .Some(i) }
+    }
+    .None
+}
+
+@inline
+pub fn Graph.links_start(g: Graph, part: u64) -> u64 { g.start[part].to_u64() }
+@inline
+pub fn Graph.links_end(g: Graph, part: u64) -> u64 { g.start[part + 1u64].to_u64() }
+
+pub fn Graph.touches(g: Graph, bond: u64, set: PartSet) -> bool {
+    if bond >= g.edge.len() { return false }
+    match g.edge[bond] {
+        .Some(ends) => set.has(ends[0u64].to_u64()) || set.has(ends[1u64].to_u64())
+        .None => false
+    }
+}
+
+pub fn Graph.slot_of(g: Graph, id: str) -> Option<u32> {
+    match g.slots.get_view(id) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn Graph.body_of(g: Graph, slot: u32) -> Option<str> {
+    let s = slot.to_u64()
+    if s < g.n {
+        if s < g.hold.len() {
+            match g.hold[s] {
+                .Some(id) => .Some(id.clone())
+                .None => .None
+            }
+        } else { .None }
+    } else {
+        let r = s - g.n
+        if r < g.pool.len() {
+            match g.pool[r] {
+                .Some(id) => .Some(id.clone())
+                .None => .None
+            }
+        } else { .None }
+    }
+}
+
+pub fn Graph.pool_row(g: Graph, slot: u32) -> Option<u64> {
+    let s = slot.to_u64()
+    if s >= g.n && (s - g.n) < g.pool.len() {
+        .Some(s - g.n)
+    } else {
+        .None
+    }
+}
+
+pub fn Graph.owners_from_names(g: Graph, names: [Option<str>]) -> Owners {
+    let slot = Vec.with_capacity<u32>(g.n)
+    for i in 0u64..g.n {
+        if i < names.len() {
+            match names[i] {
+                .Some(id) => {
+                    let is_own_hold = if i < g.hold.len() {
+                        match g.hold[i] {
+                            .Some(h) => h == id
+                            .None => false
+                        }
+                    } else { false }
+                    if is_own_hold {
+                        slot.push(i.to_u32())
+                    } else {
+                        slot.push(g.slot_of(id) ?? NONE)
+                    }
+                }
+                .None => slot.push(NONE)
+            }
+        } else {
+            slot.push(NONE)
+        }
+    }
+    Owners.new(move slot, g.n + g.pool.len())
+}
+
+pub fn Graph.write_owner_names(g: Graph, owners: Owners, mut names: Vec<Option<str>>) {
+    for i in 0u64..names.len() {
+        let next_opt: Option<str> = if i < owners.slot.len() {
+            g.body_of(owners.slot[i])
+        } else {
+            .None
+        }
+        names[i] = move next_opt
+    }
+}
+
+pub fn Graph.valid_set(g: Graph, set: PartSet) -> bool {
+    !set.is_empty() && set.within(g.bits)
+}
+
+/// Binary search the first pool row with exact `SetPrint`.
+pub fn Graph.lookup_print(g: Graph, pr: SetPrint) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = g.print_rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match SetPrint.cmp_print(g.print_rows[mid].print, pr) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => { return .Some(g.print_rows[mid].row) }
+        }
+    }
+    .None
+}
+
+pub fn Graph.exact_by_root(g: Graph, pr: SetPrint, root_of: [u32], root: u32) -> Option<u32> {
+    let .Some(row) = g.lookup_print(pr) else { return .None }
+    let mems = g.masks[row.to_u64()].members()
+    for i in 0u64..mems.len() {
+        let p = mems[i]
+        if p >= root_of.len() || root_of[p] != root { return .None }
+    }
+    .Some(row)
+}
+
+pub fn Graph.exact_by_mask(g: Graph, pr: SetPrint, mask: PartSet) -> Option<u32> {
+    let .Some(row) = g.lookup_print(pr) else { return .None }
+    if PartSet.eq_set(g.masks[row.to_u64()], mask) { .Some(row) } else { .None }
+}
+
+pub fn Graph.validate(g: Graph, thresholds: [f32]) -> Result<(), u32> {
+    if g.revision == 0u32 || g.n == 0u64 || g.n > MAX_PARTS || g.b > MAX_BONDS {
+        return .Err(MALFORMED)
+    }
+    let pool_set = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..g.pool.len() {
+        if g.pool[i] is .Some(id) { let _ = pool_set.insert(id.clone(), true) }
+    }
+    let part_keys = Vec.with_capacity<u32>(g.n)
+    let holders = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..g.n {
+        let pk = g.part_ids[i]
+        if pk == 0u32 { return .Err(MALFORMED) }
+        for j in 0u64..part_keys.len() {
+            if part_keys[j] == pk { return .Err(MALFORMED) }
+        }
+        part_keys.push(pk)
+        if g.hold[i] is .Some(h) {
+            if holders.contains(h) || pool_set.contains(h) {
+                return .Err(CONFLICT)
+            }
+            let _ = holders.insert(h.clone(), true)
+        }
+    }
+    let names = pe_codec.SortedMap.new<bool>()
+    for row in 0u64..g.pool.len() {
+        let own = g.exact_by_mask(g.prints[row], g.masks[row]) == .Some(row.to_u32())
+        if !g.valid_set(g.masks[row]) || !own { return .Err(MALFORMED) }
+        match g.pool[row] {
+            .Some(id) => {
+                if id.is_empty() || names.contains(id) { return .Err(MALFORMED) }
+                let _ = names.insert(id.clone(), true)
+            }
+            .None => return .Err(MALFORMED)
+        }
+    }
+    for k in 0u64..g.b {
+        if g.edge[k] is .None
+            || g.bonds[k] == 0u32
+            || (k > 0u64 && g.bonds[k] <= g.bonds[k - 1u64])
+            || k >= thresholds.len()
+            || thresholds[k] <= 0.0f32
+        {
+            return .Err(MALFORMED)
+        }
+    }
+    .Ok(())
+}
+
+priv fn Graph.connected_row(
+    g: Graph,
+    row: u64,
+    failed: Flags,
+    mut seen: Vec<u32>,
+    mut queue: Vec<u64>,
+) -> bool {
+    let mask = g.masks[row]
+    let mark = row.to_u32()
+    queue.clear()
+    if mask.first() is .Some(f) {
+        queue.push(f)
+        seen[f] = mark
+    }
+    let cursor: u64 = 0u64
+    while cursor < queue.len() {
+        let i = queue[cursor]
+        cursor += 1u64
+        let ls = g.links_start(i)
+        let le = g.links_end(i)
+        for li in ls..le {
+            let link = g.links[li]
+            let bond = link[0u64].to_u64()
+            let other = link[1u64].to_u64()
+            if seen[other] != mark && !failed.has(bond) && mask.has(other) {
+                seen[other] = mark
+                queue.push(other)
+            }
+        }
+    }
+    queue.len() == g.prints[row].count.to_u64()
+}
+
+pub fn Graph.check_pins(g: Graph, pins: PartSet) -> Result<(), u32> {
+    if !pins.within(g.bits) || (g.free && !pins.is_empty()) {
+        .Err(CONFLICT)
+    } else {
+        .Ok(())
+    }
+}
+
+/// Solves connected components, ground support, exact pool body matching, and optional
+/// greedy largest-connected-subset splitting (`split: true`) matching `graph.rs::Graph::solve`.
+@deterministic
+pub fn Graph.solve(g: Graph, failed: Flags, pins: PartSet) -> Result<GraphLayout, u32> {
+    if g.check_pins(pins) is .Err(code) { return .Err(code) }
+    for k in 0u64..g.b {
+        if g.edge[k] is .None && !failed.has(k) { return .Err(MALFORMED) }
+    }
+    let slot = Vec.filled<u32>(g.n, NONE)
+    let root_of = Vec.filled<u32>(g.n, NONE)
+    let supported = PartSet.sized(g.n)
+    let count: u32 = 0u32
+    let group = Vec.new<u32>()
+    let left: u64 = 0u64
+    let queue = Vec.with_capacity<u64>(g.n)
+
+    for root in 0u64..g.n {
+        if root_of[root] != NONE { continue }
+        root_of[root] = root.to_u32()
+        queue.clear()
+        queue.push(root)
+        let pr = SetPrint.zero()
+        let held = false
+        let cursor: u64 = 0u64
+        while cursor < queue.len() {
+            let i = queue[cursor]
+            cursor += 1u64
+            if pins.has(i) { held = true }
+            pr.add_part(i)
+            let ls = g.links_start(i)
+            let le = g.links_end(i)
+            for li in ls..le {
+                let link = g.links[li]
+                let bond = link[0u64].to_u64()
+                let other = link[1u64].to_u64()
+                if root_of[other] == NONE && !failed.has(bond) {
+                    root_of[other] = root.to_u32()
+                    queue.push(other)
+                }
+            }
+        }
+        if held {
+            for qi in 0u64..queue.len() {
+                let i = queue[qi]
+                if g.hold[i] is .None { return .Err(MISSING) }
+                slot[i] = i.to_u32()
+                supported.mark(i, true)
+            }
+            continue
+        }
+        if g.exact_by_root(pr, root_of.view_of(), root.to_u32()) is .Some(row) {
+            count += 1u32
+            for qi in 0u64..queue.len() {
+                slot[queue[qi]] = (g.n + row.to_u64()).to_u32()
+            }
+        } else if g.split {
+            if group.is_empty() {
+                for _ in 0u64..g.n { group.push(NONE) }
+            }
+            for qi in 0u64..queue.len() { group[queue[qi]] = root.to_u32() }
+            left += queue.len()
+        } else {
+            return .Err(if count + 1u32 > g.limit { LIMIT } else { POOL })
+        }
+        if count > g.limit { return .Err(LIMIT) }
+    }
+
+    let cuts = Vec.new<u32>()
+    if left > 0u64 {
+        let touched = Vec.filled<u32>(g.n, NONE)
+        for bi in 0u64..g.by_size.len() {
+            if left == 0u64 { break }
+            let row = g.by_size[bi].to_u64()
+            let mems = g.masks[row].members()
+            let all_open = true
+            for mi in 0u64..mems.len() {
+                let p = mems[mi]
+                if p >= g.n || group[p] == NONE || slot[p] != NONE {
+                    all_open = false
+                    break
+                }
+            }
+            if all_open && g.connected_row(row, failed, mut touched, mut queue) {
+                count += 1u32
+                left -= queue.len()
+                for qi in 0u64..queue.len() {
+                    slot[queue[qi]] = (g.n + row).to_u32()
+                }
+            }
+        }
+        if count > g.limit { return .Err(LIMIT) }
+        if left > 0u64 { return .Err(POOL) }
+        for k in 0u64..g.b {
+            if g.edge[k] is .Some(ends) {
+                let i = ends[0u64].to_u64()
+                let j = ends[1u64].to_u64()
+                if group[i] != NONE && slot[i] != slot[j] && !failed.has(k) {
+                    cuts.push(k.to_u32())
+                }
+            }
+        }
+    }
+
+    .Ok(GraphLayout {
+        owners: Owners.new(move slot, g.n + g.pool.len())
+        supported: move supported
+        count
+        cuts: move cuts
+        group: move group
+    })
+}
+
+pub fn Graph.pending_changes(g: Graph, current: Flags, goal: Flags) -> bool {
+    let ch = current.changed(goal)
+    match ch.first() {
+        .Some(k) => k < g.b
+        .None => false
+    }
+}
+
+/// First `rate` bond changes on the way from `current` to `goal` in bond index order.
+@deterministic
+pub fn Graph.next_step(g: Graph, current: Flags, goal: Flags) -> Flags {
+    let step = current.duplicate()
+    let ch = current.changed(goal)
+    let mems = ch.members()
+    let max_changes = if g.rate > 1u32 { g.rate.to_u64() } else { 1u64 }
+    let taken: u64 = 0u64
+    for i in 0u64..mems.len() {
+        let k = mems[i]
+        if k >= g.b || taken >= max_changes { break }
+        step.mark(k, goal.has(k))
+        taken += 1u64
+    }
+    step
+}
+
+// ============================================================================
+// Rollback Union-Find Multi-Tick Preflight (`partition.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct UfGroup {
+    pub leader: u32
+    pub print: SetPrint
+    pub held: bool
+    pub bare: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct UfJoin {
+    pub lead: u32
+    pub under: u32
+    pub before: UfGroup
+}
+
+priv struct UfGroups {
+    pub of: Vec<UfGroup>
+    pub joins: Vec<UfJoin>
+    pub loose: u32
+    pub unmade: u32
+    pub unheld: u32
+}
+
+priv fn UfGroups.lead(u: UfGroups, part: u32) -> u32 {
+    let at = part
+    while u.of[at.to_u64()].leader != NONE {
+        at = u.of[at.to_u64()].leader
+    }
+    at
+}
+
+@overflow(wrap)
+priv fn UfGroups.tally(mut u: UfGroups, g: Graph, lead: u32, by: i32) {
+    let grp = u.of[lead.to_u64()]
+    let made = if grp.held {
+        true
+    } else {
+        match g.lookup_print(grp.print) {
+            .Some(row) => {
+                let mems = g.masks[row.to_u64()].members()
+                let ok = true
+                for i in 0u64..mems.len() {
+                    let p = mems[i]
+                    if p >= g.n || u.lead(p.to_u32()) != lead {
+                        ok = false
+                        break
+                    }
+                }
+                ok
+            }
+            .None => false
+        }
+    }
+    let delta: u32 = if by >= 0i32 { by.to_u32() } else { 0u32 - (-by).to_u32() }
+    if !grp.held { u.loose = u.loose + delta }
+    if !made { u.unmade = u.unmade + delta }
+    if grp.held && grp.bare { u.unheld = u.unheld + delta }
+}
+
+priv fn UfGroups.new(g: Graph, pins: PartSet) -> UfGroups {
+    let of = Vec.with_capacity<UfGroup>(g.n)
+    for i in 0u64..g.n {
+        let pr = SetPrint.zero()
+        pr.add_part(i)
+        of.push(UfGroup {
+            leader: NONE
+            print: pr
+            held: pins.has(i)
+            bare: g.hold[i] is .None
+        })
+    }
+    let u = UfGroups {
+        of: move of
+        joins: Vec.with_capacity<UfJoin>(g.n)
+        loose: 0u32
+        unmade: 0u32
+        unheld: 0u32
+    }
+    for i in 0u64..g.n { u.tally(g, i.to_u32(), 1i32) }
+    u
+}
+
+priv fn UfGroups.join(mut u: UfGroups, g: Graph, bond: u64) {
+    let .Some(ends) = g.edge[bond] else { return }
+    let a = u.lead(ends[0u64])
+    let b = u.lead(ends[1u64])
+    if a == b { return }
+    let sa = u.of[a.to_u64()].print.count
+    let sb = u.of[b.to_u64()].print.count
+    let (lead, under) = if sa >= sb { (a, b) } else { (b, a) }
+    u.tally(g, lead, -1i32)
+    u.tally(g, under, -1i32)
+    let before = u.of[lead.to_u64()]
+    let less = u.of[under.to_u64()]
+    u.joins.push(UfJoin { lead, under, before })
+    u.of[under.to_u64()].leader = lead
+    u.of[lead.to_u64()] = UfGroup {
+        leader: NONE
+        print: SetPrint.joined(before.print, less.print)
+        held: before.held || less.held
+        bare: before.bare || less.bare
+    }
+    u.tally(g, lead, 1i32)
+}
+
+priv fn UfGroups.undo(mut u: UfGroups, g: Graph, to: u64) {
+    while u.joins.len() > to {
+        let j = u.joins.pop() catch { NotFound => break }
+        u.tally(g, j.lead, -1i32)
+        u.of[j.lead.to_u64()] = j.before
+        u.of[j.under.to_u64()].leader = NONE
+        u.tally(g, j.lead, 1i32)
+        u.tally(g, j.under, 1i32)
+    }
+}
+
+priv fn UfGroups.check(u: UfGroups, g: Graph) -> Result<(), u32> {
+    if u.unheld > 0u32 { return .Err(MISSING) }
+    if u.loose > g.limit { return .Err(LIMIT) }
+    if u.unmade > 0u32 { return .Err(POOL) }
+    .Ok(())
+}
+
+priv fn UfGroups.visit(mut u: UfGroups, g: Graph, goal: Flags, changes: [u64]) -> Result<(), u32> {
+    let rate = g.rate.to_u64()
+    let start = u.joins.len()
+    if changes.len() <= rate {
+        for i in 0u64..changes.len() {
+            let k = changes[i]
+            if !goal.has(k) { u.join(g, k) }
+        }
+        let fits = u.check(g)
+        u.undo(g, start)
+        return fits
+    }
+    let split_at = (div_ceil_u64(changes.len(), rate) / 2u64) * rate
+    let early = changes[0u64..split_at]
+    let late = changes[split_at..changes.len()]
+    for i in 0u64..late.len() {
+        let k = late[i]
+        if goal.has(k) { u.join(g, k) }
+    }
+    let first = u.visit(g, goal, early)
+    u.undo(g, start)
+    if first is .Err(code) { return .Err(code) }
+    for i in 0u64..early.len() {
+        let k = early[i]
+        if !goal.has(k) { u.join(g, k) }
+    }
+    let second = u.visit(g, goal, late)
+    u.undo(g, start)
+    second
+}
+
+@deterministic
+pub fn partition_preflight(g: Graph, start: Flags, goal: Flags, pins: PartSet) -> Result<(), u32> {
+    if g.check_pins(pins) is .Err(code) { return .Err(code) }
+    if g.rate == 0u32 { return .Err(MALFORMED) }
+    for k in 0u64..g.b {
+        if g.edge[k] is .None { return .Err(MALFORMED) }
+    }
+    let groups = UfGroups.new(g, pins)
+    let changes = Vec.new<u64>()
+    let all_cuts = true
+    for k in 0u64..g.b {
+        if start.has(k) != goal.has(k) {
+            changes.push(k)
+            if !goal.has(k) { all_cuts = false }
+        } else if !goal.has(k) {
+            groups.join(g, k)
+        }
+    }
+    if all_cuts {
+        let rate = g.rate.to_u64()
+        let n_ch = changes.len()
+        let num_batches = div_ceil_u64(n_ch, rate)
+        let bi = num_batches
+        while bi > 0u64 {
+            bi -= 1u64
+            if groups.check(g) is .Err(code) { return .Err(code) }
+            let lo = bi * rate
+            let hi = if lo + rate < n_ch { lo + rate } else { n_ch }
+            for i in lo..hi { groups.join(g, changes[i]) }
+        }
+        return .Ok(())
+    }
+    groups.visit(g, goal, changes.view_of())
+}
+
+@deterministic
+pub fn partition_divided(g: Graph, move now: Flags, move goal: Flags, pins: PartSet) -> Result<(), u32> {
+    let cur = move now
+    let target = move goal
+    loop {
+        cur = g.next_step(cur, target)
+        let solved = g.solve(cur, pins)
+        match solved {
+            .Ok(lay) => {
+                for i in 0u64..lay.cuts.len() {
+                    let k = lay.cuts[i].to_u64()
+                    cur.mark(k, true)
+                    target.mark(k, true)
+                }
+            }
+            .Err(code) => return .Err(code)
+        }
+        if !g.pending_changes(cur, target) { return .Ok(()) }
+    }
+}
+
+pub fn Graph.preflight_transition(
+    g: Graph,
+    now_flags: Flags,
+    goal: Flags,
+    pins: PartSet,
+    restore: bool,
+) -> Result<(), u32> {
+    if restore {
+        match g.solve(goal, pins) {
+            .Ok(_) => .Ok(())
+            .Err(c) => .Err(c)
+        }
+    } else if g.split {
+        if g.check_pins(pins) is .Err(c) { return .Err(c) }
+        if !g.always {
+            partition_divided(g, now_flags.duplicate(), goal.duplicate(), pins)
+        } else {
+            .Ok(())
+        }
+    } else if now_flags.difference_count(goal) <= g.rate {
+        match g.solve(goal, pins) {
+            .Ok(_) => .Ok(())
+            .Err(c) => .Err(c)
+        }
+    } else {
+        partition_preflight(g, now_flags, goal, pins)
+    }
+}
+
+// ============================================================================
+// World Transforms, Part Poses, SimPool Batch World Transform & BFS Support
+// ============================================================================
+
+@deterministic
+pub fn collection_transform(c: CollectionComponent, physics: PhysicsWorld) -> (pe_math.Vec3, pe_math.Quat) {
+    let p = pe_math.Vec3.from_array(c.rest)
+    let q = quat_from_arr_safe(c.rotation)
+    if c.support is .Some(parent) {
+        if physics.pose(parent) is .Some(pose) {
+            let bp = pe_math.Vec3.from_array(pose.translation)
+            let bq = quat_from_arr_safe(pose.rotation)
+            return (bp.add(bq.mul_vec3(p)), bq.mul_quat(q))
+        }
+    }
+    (p, q)
+}
+
+pub struct PartPoses {
+    pub origin: Vec<pe_math.Vec3>
+    pub rotation: Vec<pe_math.Quat>
+}
+
+@deterministic
+pub fn PartPoses.read(
+    c: CollectionComponent,
+    d: DispatchComponent,
+    g: Graph,
+    owners: Owners,
+    physics: PhysicsWorld,
+) -> PartPoses {
+    let (t, q) = collection_transform(c, physics)
+    let origin = Vec.filled<pe_math.Vec3>(g.n, t)
+    let rotation = Vec.filled<pe_math.Quat>(g.n, q)
+    for i in 0u64..g.n {
+        let slot = owners.slot[i]
+        if owners.first_part(slot) != .Some(i) { continue }
+        let .Some(body_id) = g.body_of(slot) else { continue }
+        let .Some(pose) = physics.pose(body_id) else { continue }
+        let bq = quat_from_arr_safe(pose.rotation)
+        let rot = bq
+        let centre = [0.0f32, 0.0f32, 0.0f32]
+        if g.pool_row(slot) is .Some(row) {
+            let turn = if row < d.orientation.len() { d.orientation[row] } else { DEFAULT_QUAT }
+            centre = if row < d.centre.len() { d.centre[row] } else { [0.0f32, 0.0f32, 0.0f32] }
+            rot = bq.mul_quat(quat_from_arr_safe(turn).conjugate())
+        } else if c.holder_frames {
+            let turn = if i < c.holder_rotation.len() { c.holder_rotation[i] } else { DEFAULT_QUAT }
+            centre = if i < c.holder_pivot.len() { c.holder_pivot[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+            rot = bq.mul_quat(quat_from_arr_safe(turn).conjugate())
+        } else {
+            centre = if i < c.local.len() { c.local[i] } else { [0.0f32, 0.0f32, 0.0f32] }
+        }
+        let orig = pe_math.Vec3.from_array(pose.translation).sub(rot.mul_vec3(pe_math.Vec3.from_array(centre)))
+        let parts = owners.parts_of(slot)
+        for pi in 0u64..parts.len() {
+            let part = parts[pi]
+            origin[part] = orig
+            rotation[part] = rot
+        }
+    }
+    PartPoses { origin: move origin, rotation: move rotation }
+}
+
+@inline
+@deterministic
+pub fn PartPoses.world_point(poses: PartPoses, part: u64, local_p: [f32; 3]) -> [f32; 3] {
+    poses.origin[part].add(poses.rotation[part].mul_vec3(pe_math.Vec3.from_array(local_p))).to_array()
+}
+
+/// Parallel deterministic batch transform of bond world midpoints via Venom `SimPool.par_chunks_mut`
+/// (guarantees bit-exact `1T == 2T == 4T == 8T` results on wide assemblies).
+@deterministic
+pub fn batch_bond_world_centres(
+    poses: PartPoses,
+    g: Graph,
+    centres: [[f32; 3]],
+) -> Vec<[f32; 3]> {
+    let nb = g.b
+    let out = Vec.filled<[f32; 3]>(nb, [0.0f32, 0.0f32, 0.0f32])
+    if nb == 0u64 { return out }
+    let chunk: u64 = 64u64
+    if nb >= 128u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let sl = out.items.slice_mut(0u64, nb)
+        std.sync.SimPool.par_chunks_mut<[f32; 3]>(mut sl, chunk, |chunk_idx, mut dst| {
+            let base = chunk_idx * chunk
+            for j in 0u64..dst.len() {
+                let k = base + j
+                let loc = if k < centres.len() { centres[k] } else { [0.0f32, 0.0f32, 0.0f32] }
+                dst[j] = match g.edge[k] {
+                    .Some(ends) => poses.world_point(ends[0u64].to_u64(), loc)
+                    .None => loc
+                }
+            }
+        })
+    } else {
+        for k in 0u64..nb {
+            let loc = if k < centres.len() { centres[k] } else { [0.0f32, 0.0f32, 0.0f32] }
+            out[k] = match g.edge[k] {
+                .Some(ends) => poses.world_point(ends[0u64].to_u64(), loc)
+                .None => loc
+            }
+        }
+    }
+    out
+}
+
+/// BFS over committed topology returning shortest support path from `seek` to an anchored pin
+/// (`graph.rs::support`).
+pub fn query_support_json(
+    c: CollectionComponent,
+    l: LinksComponent,
+    d: DispatchComponent,
+    has_col: bool,
+    seek: u32,
+) -> std.json.Value {
+    let rows = if has_col { c.size().part_rows() } else { SIZE_SMALL.part_rows() }
+    let path = Vec.new<u32>()
+    let bonds_out = Vec.new<u32>()
+    let visited = PartSet.sized(rows)
+    let group = PartSet.sized(rows)
+    let pins = PartSet.sized(rows)
+    let anchor: u32 = 0u32
+    let topology: u32 = 0u32
+
+    if has_col {
+        let g = Graph.from_components(c, l, d)
+        topology = d.topology
+        let root_opt: Option<u64> = .None
+        if seek != 0u32 {
+            for i in 0u64..g.part_ids.len() {
+                if g.part_ids[i] == seek { root_opt = .Some(i); break }
+            }
+        }
+        if root_opt is .Some(root) {
+            let queue = Vec.with_capacity<u64>(g.n)
+            queue.push(root)
+            let from = Vec.filled<[u32; 2]>(g.n, [0u32, 0u32])
+            group.mark(root, true)
+            visited.mark(root, true)
+            let cursor: u64 = 0u64
+            while cursor < queue.len() {
+                let i = queue[cursor]
+                cursor += 1u64
+                if d.pins.has(i) && anchor == 0u32 {
+                    anchor = g.part_ids[i]
+                    let j = i
+                    path.push(g.part_ids[j])
+                    while j != root {
+                        let fr = from[j]
+                        bonds_out.push(fr[0u64])
+                        j = fr[1u64].to_u64()
+                        path.push(g.part_ids[j])
+                    }
+                    // Reverse path and bonds_out
+                    let pn = path.len()
+                    for pi in 0u64..(pn / 2u64) { path.swap(pi, pn - 1u64 - pi) }
+                    let bn = bonds_out.len()
+                    for bi in 0u64..(bn / 2u64) { bonds_out.swap(bi, bn - 1u64 - bi) }
+                }
+                let ls = g.links_start(i)
+                let le = g.links_end(i)
+                for li in ls..le {
+                    let lk = g.links[li]
+                    let k = lk[0u64].to_u64()
+                    let j = lk[1u64].to_u64()
+                    if l.failed.has(k) || visited.has(j) { continue }
+                    from[j] = [g.bonds[k], i.to_u32()]
+                    visited.mark(j, true)
+                    queue.push(j)
+                }
+            }
+        }
+        pins = d.pins.duplicate()
+        pins.keep(visited)
+    }
+
+    let count = path.len().to_u32()
+    resize_u32(mut path, rows, 0u32)
+    resize_u32(mut bonds_out, rows, 0u32)
+    let o = JObj.new()
+    o.put("available", jbool(!group.is_empty()))
+    o.put("supported", jbool(anchor != 0u32))
+    o.put("part", ju32(seek))
+    o.put("group", group.to_json())
+    o.put("anchor", ju32(anchor))
+    o.put("count", ju32(count))
+    o.put("parts", ju32_list(path.view_of()))
+    o.put("bonds", ju32_list(bonds_out.view_of()))
+    o.put("reachable", visited.to_json())
+    o.put("pins", pins.to_json())
+    o.put("topology", ju32(topology))
+    o.build()
+}

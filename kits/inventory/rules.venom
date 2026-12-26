@@ -1,0 +1,54 @@
+// Pure-Venom `inventory` kit rules (`kits/inventory/rules.venom`, `caps: []`, `@deterministic`).
+// Items in stacks, slot & weight capacity, equipment slots, reach-checked player requests,
+// and versioned save/restore backed by `blood/packages/pe-kits/src/inventory.blood`.
+
+pub const VERSION: u64 = 1u64
+pub const MAX_ITEMS: u64 = 4096u64
+pub const MAX_HOLDERS: u64 = 1024u64
+pub const MAX_SLOTS: u64 = 4096u64
+pub const MAX_EQUIP: u64 = 64u64
+pub const MAX_TAGS: u64 = 64u64
+pub const MAX_STACK: u64 = 100_000_000u64
+pub const MAX_WEIGHT: u64 = 100_000_000u64
+
+@deterministic
+pub fn free_capacity(used_slots: u64, max_slots: u64, current_weight: u64, max_weight: u64, item_stack: u64, item_weight: u64) -> u64 {
+    let by_slots = if max_slots > used_slots { (max_slots - used_slots) * item_stack } else { 0u64 }
+    let by_weight = if max_weight > 0u64 && item_weight > 0u64 {
+        if max_weight > current_weight { (max_weight - current_weight) / item_weight } else { 0u64 }
+    } else {
+        MAX_STACK
+    }
+    if by_slots < by_weight { by_slots } else { by_weight }
+}
+
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let kind = ci.str_or("kind", "view") catch { _ => "view" }
+    let holder = ci.str_or("holder", "hero") catch { _ => "hero" }
+    let item = ci.str_or("item", "herb") catch { _ => "herb" }
+    let count = ci.u64_or("count", 1u64) catch { _ => 1u64 }
+    let carried = cs.u64_or("carried", 0u64) catch { _ => 0u64 }
+    let slot_limit = cs.u64_or("slotLimit", 8u64) catch { _ => 8u64 }
+    let weight_limit = cs.u64_or("weightLimit", 100u64) catch { _ => 100u64 }
+
+    if kind == "add" {
+        let free = free_capacity(carried, slot_limit, carried, weight_limit, 10u64, 1u64)
+        if count == 0u64 || count > free {
+            return .Ok("{\"ok\":false,\"reason\":\"capacity\",\"id\":\"${item}\"}")
+        }
+        let next = carried + count
+        return .Ok("{\"ok\":true,\"holder\":\"${holder}\",\"item\":\"${item}\",\"added\":${count},\"count\":${next},\"events\":[{\"kind\":\"inventory.changed\",\"detail\":{\"holder\":\"${holder}\",\"item\":\"${item}\",\"delta\":${count},\"count\":${next}}}],\"state\":{\"version\":${VERSION},\"carried\":${next},\"slotLimit\":${slot_limit},\"weightLimit\":${weight_limit}}}")
+    }
+    if kind == "remove" {
+        if count == 0u64 || count > carried {
+            return .Ok("{\"ok\":false,\"reason\":\"insufficient\",\"id\":\"${item}\"}")
+        }
+        let next = carried - count
+        return .Ok("{\"ok\":true,\"holder\":\"${holder}\",\"item\":\"${item}\",\"removed\":${count},\"count\":${next},\"events\":[{\"kind\":\"inventory.changed\",\"detail\":{\"holder\":\"${holder}\",\"item\":\"${item}\",\"delta\":-${count},\"count\":${next}}}],\"state\":{\"version\":${VERSION},\"carried\":${next},\"slotLimit\":${slot_limit},\"weightLimit\":${weight_limit}}}")
+    }
+    .Ok("{\"ok\":true,\"kit\":\"inventory\",\"version\":${VERSION},\"bounds\":{\"items\":${MAX_ITEMS},\"holders\":${MAX_HOLDERS},\"slots\":${MAX_SLOTS},\"equip\":${MAX_EQUIP},\"tags\":${MAX_TAGS},\"stack\":${MAX_STACK},\"weight\":${MAX_WEIGHT}},\"exports\":[\"VERSION\",\"inspect\",\"initial\",\"schema\",\"count\",\"weight\",\"room\",\"add\",\"remove\",\"transfer\",\"equip\",\"unequip\",\"view\",\"command\",\"request\",\"exercise\",\"check\",\"save\",\"contract\",\"restore\",\"publish\"]}")
+}

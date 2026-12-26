@@ -1,0 +1,473 @@
+/// Vehicle ownership, event ring buffer, post-physics kinematics, telemetry,
+/// runtime tuning/detach/activate edits, fleet batching, and budget queries.
+///
+/// Exact 1:1 port of `plugins/vehicles/src/signals.rs` (`f51dca77f`).
+namespace pe_vehicles
+
+/// Append one event into the vehicle's dynamic ring buffer (retaining up to `MAX_EVENTS`).
+@deterministic
+@overflow(wrap)
+pub fn push_event(mut entry: VehicleEntry, kind: u32, part: u32, tick: u32) {
+    let seq = entry.runtime.sequence + 1u32
+    let row: [f32; 4] = [seq.to_f32(), kind.to_f32(), part.to_f32(), tick.to_f32()]
+    if entry.runtime.events.len() >= MAX_EVENTS {
+        let last = entry.runtime.events.len() - 1u64
+        for i in 0u64..last {
+            entry.runtime.events[i] = entry.runtime.events[i + 1u64]
+        }
+        entry.runtime.events[last] = row
+    } else {
+        entry.runtime.events.push(row)
+    }
+    entry.runtime.sequence = seq
+}
+
+/// Page one event after `after` cursor from the vehicle's event ring buffer.
+pub fn events_query_json(entry: VehicleEntry, after: u32) -> std.json.Value {
+    let top = entry.runtime.sequence
+    let retained = entry.runtime.events.len().to_u32()
+    let floor = if top >= retained { top - retained } else { 0u32 }
+    let next = if after > floor { after } else { floor }
+    let found = next < top
+    let row = if found {
+        let idx = (next - floor).to_u64()
+        if idx < entry.runtime.events.len() { entry.runtime.events[idx] } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let o = JObj.new()
+    o.put("found", jbool(found))
+    o.put("sequence", ju32(row[0u64].to_u32()))
+    o.put("id", ju32(row[2u64].to_u32()))
+    o.put("kind", ju32(row[1u64].to_u32()))
+    o.put("tick", ju32(row[3u64].to_u32()))
+    o.put("more", jbool(found && (next + 1u32) < top))
+    o.put("truncated", jbool(after < floor))
+    o.build()
+}
+
+/// Compute aggregate demand and configured budget bounds across all active vehicles.
+pub fn budget_query_json(
+    vehicles: pe_codec.SortedMap<VehicleEntry>,
+    cfg: VehiclesConfig,
+    tick: u32,
+) -> std.json.Value {
+    let n = vehicles.len()
+    let wheels = 0u64
+    let parts_n = 0u64
+    let probes = 0u64
+    for i in 0u64..n {
+        if vehicles.val_at_view(i) is .Some(entry) {
+            let count = entry.vehicle.count.to_u64()
+            let (mounted, hover) = match entry.parts {
+                .Some(p) => (p.config.count.to_u64(), p.config.hover_count())
+                .None => (0u64, 0u64)
+            }
+            wheels += count
+            parts_n += mounted
+            probes += count + hover
+        }
+    }
+    let fuel = n * 22_500u64 + wheels * 12_500u64 + parts_n * 4_200u64
+    let b = cfg.budgets
+    let within = n <= b.max_vehicles && probes <= b.max_probes && fuel <= b.max_fuel
+    let o = JObj.new()
+    o.put("tick", ju32(tick))
+    o.put("vehicles", ju32(n.to_u32()))
+    o.put("parts", ju32(parts_n.to_u32()))
+    o.put("wheels", ju32(wheels.to_u32()))
+    o.put("probes", ju32(probes.to_u32()))
+    o.put("maxVehicles", ju32(b.max_vehicles.to_u32()))
+    o.put("maxParts", ju32(b.max_parts.to_u32()))
+    o.put("maxWheels", ju32(b.max_wheels.to_u32()))
+    o.put("maxProbes", ju32(b.max_probes.to_u32()))
+    o.put("estimatedFuel", ju32(fuel.to_u32()))
+    o.put("withinBounds", jbool(within))
+    o.build()
+}
+
+/// Record pre-physics airtime/touchdown/contact-loss events and baseline velocity.
+@deterministic
+pub fn signals_pre(
+    mut entry: VehicleEntry,
+    b: BodySnapshot,
+    frame: StepFrame,
+    out: StepReport,
+    ids: [u32],
+) {
+    let ready = entry.runtime.ready
+    let old_contacts = entry.runtime.contacts
+    let air = if !ready { [0.0f32, 0.0f32, 0.0f32, 0.0f32] } else { entry.runtime.landing }
+    air[1u64] = 0.0f32
+    if out.contacts == 0u32 {
+        air[0u64] = air[0u64] + frame.dt
+    } else {
+        if ready && old_contacts == 0u32 {
+            let load_sum = 0.0f32
+            for i in 0u64..out.forces.len() { load_sum = load_sum + out.forces[i][2u64] }
+            air[1u64] = load_sum * frame.dt
+            air[2u64] = air[0u64]
+            air[3u64] = air[1u64]
+            push_event(mut entry, EVENT_TOUCHDOWN, 0u32, frame.tick)
+        }
+        air[0u64] = 0.0f32
+    }
+    if ready && old_contacts != 0u32 {
+        let c1 = entry.vehicle.count.to_u64()
+        let c2 = entry.runtime.support.len()
+        let c3 = out.support.len()
+        let c4 = ids.len()
+        let count = if c1 < c2 { c1 } else { c2 }
+        if c3 < count { count = c3 }
+        if c4 < count { count = c4 }
+        let last_support = Vec.with_capacity<u32>(count)
+        for i in 0u64..count { last_support.push(entry.runtime.support[i]) }
+        for i in 0u64..count {
+            if last_support[i] != 0u32 && out.support[i] == 0u32 && (out.contact_limit[i] & 1u32) == 0u32 {
+                push_event(mut entry, EVENT_CONTACT_LOST, ids[i], frame.tick)
+            }
+        }
+    }
+    let wet0 = if out.wet.len() > 0u64 { out.wet[0u64] } else { 0.0f32 }
+    entry.runtime.previous = norm_q([b.velocity.x, b.velocity.y, b.velocity.z, wet0])
+    entry.runtime.tick = frame.tick
+    entry.runtime.assisted = norm_q(out.assisted)
+    entry.runtime.landing = norm_q(air)
+}
+
+/// Derive post-integration local accelerations, proper-G, angular rates, and turn radius.
+@deterministic
+pub fn signals_post(mut entry: VehicleEntry, b: BodySnapshot, frame: StepFrame) {
+    let axes = Axes.of(b.rotation)
+    let prev = entry.runtime.previous
+    let prev_v = pe_math.Vec3.new(prev[0u64], prev[1u64], prev[2u64])
+    let dv = b.velocity.sub(prev_v)
+    let a = pe_math.Vec3.new(dv.x / frame.dt, dv.y / frame.dt, dv.z / frame.dt)
+    let ag = a.sub(frame.gravity.scale(b.gravity_scale))
+    let proper = pe_math.Vec3.new(ag.x / 9.81f32, ag.y / 9.81f32, ag.z / 9.81f32)
+    let rates = axes.local(b.angular_velocity)
+    let v = axes.local(b.velocity)
+    let radius = if std.f32.abs(rates.y) > 0.0001f32 { v.z / rates.y } else { 0.0f32 }
+    entry.runtime.result_tick = frame.tick
+    entry.runtime.acceleration = norm_v(axes.local(a).to_array())
+    entry.runtime.proper_g = norm_v(axes.local(proper).to_array())
+    entry.runtime.rates = norm_v(rates.to_array())
+    entry.runtime.kinematics = norm_q([-v.z, sqrt_f32(v.length_squared()), radius, v.x])
+}
+
+/// Build the full 35-field `telemetry` query JSON response.
+pub fn telemetry_query_json(entry: VehicleEntry) -> std.json.Value {
+    let rt = entry.runtime
+    let motion = rt.kinematics
+    let landing = rt.landing
+    let rates = rt.rates
+    let vc = entry.vehicle.count.to_u64()
+    let count = if vc < entry.vehicle.roles.len() { vc } else { entry.vehicle.roles.len() }
+    let has_motor = false
+    for i in 0u64..count {
+        if entry.vehicle.roles[i][1u64] > 0.0f32 { has_motor = true; break }
+    }
+
+    let model = 0u32
+    let automatic = false
+    let gear = 0i32
+    let pending_gear = 0i32
+    let shift_phase = 0.0f32
+    let clutch_slip = 0.0f32
+    let shaft = 0.0f32
+    let engagement = 0.0f32
+    let engine_torque = 0.0f32
+    let axle_torque = 0.0f32
+    if entry.drive is .Some(d) {
+        model = d.config.model
+        automatic = d.config.automatic
+        gear = d.config.gear
+        pending_gear = d.config.pending_gear
+        shift_phase = d.runtime.phase
+        clutch_slip = d.runtime.slip
+        shaft = d.runtime.shaft
+        engagement = d.runtime.engagement
+        engine_torque = d.runtime.engine_torque
+        axle_torque = d.runtime.axle_torque
+    }
+
+    let o = JObj.new()
+    o.put("speed", jf32(rt.speed))
+    o.put("lateralSpeed", jf32(rt.lateral_speed))
+    o.put("yawRate", jf32(rt.yaw_rate))
+    o.put("rack", jf32(rt.rack))
+    o.put("contacts", ju32(rt.contacts))
+    o.put("motorRPM", jf32(rt.motor_rpm))
+    o.put("driveKW", jf32(rt.drive_kw))
+    o.put("downforce", jf32(rt.downforce))
+    o.put("drag", jvec3(rt.drag))
+    o.put("tick", ju32(rt.tick))
+    o.put("resultTick", ju32(rt.result_tick))
+    o.put("magnitude", jf32(motion[1u64]))
+    o.put("signedSpeed", jf32(motion[0u64]))
+    o.put("acceleration", jvec3(rt.acceleration))
+    o.put("properG", jvec3(rt.proper_g))
+    o.put("rates", jvec3(rates))
+    o.put("radius", jf32(motion[2u64]))
+    o.put("turning", jbool(std.f32.abs(rates[1u64]) > 0.0001f32))
+    o.put("airtime", jf32(landing[0u64]))
+    o.put("landingImpulse", jf32(landing[1u64]))
+    o.put("owner", ju32(entry.vehicle.owner))
+    o.put("requested", jvec4(entry.vehicle.controls))
+    o.put("assisted", jvec4(rt.assisted))
+    o.put("rpmAvailable", jbool(has_motor && model != 3u32))
+    o.put("gear", ji32(gear))
+    o.put("pendingGear", ji32(pending_gear))
+    o.put("shiftPhase", jf32(shift_phase))
+    o.put("clutchSlip", jf32(clutch_slip))
+    o.put("shaft", jf32(shaft))
+    o.put("engagement", jf32(engagement))
+    o.put("engineTorque", jf32(engine_torque))
+    o.put("axleTorque", jf32(axle_torque))
+    o.put("model", ju32(model))
+    o.put("automatic", jbool(automatic))
+    o.put("sequence", ju32(rt.sequence))
+    o.build()
+}
+
+/// Expire stale controls when `hold > 0` and commit any scheduled ownership transfer.
+@deterministic
+pub fn advance_owner(mut entry: VehicleEntry, tick: u32) {
+    let transfer = entry.runtime.handover_tick
+    let hold = entry.vehicle.hold
+    let elapsed = if tick >= entry.runtime.input_tick { tick - entry.runtime.input_tick } else { 0u32 }
+    let stale = hold > 0u32 && elapsed > hold
+    let change = transfer != 0u32 && tick >= transfer
+    if stale || change {
+        entry.vehicle.controls = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)
+        if g_opt is .Some(g) {
+            g.config.group_inputs = [0.0f32, 0.0f32, 0.0f32]
+            entry.ground = .Some(move g)
+        }
+    }
+    if change {
+        let new_owner = entry.runtime.pending_owner
+        entry.vehicle.owner = new_owner
+        entry.runtime.pending_owner = 0u32
+        entry.runtime.handover_tick = 0u32
+        let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+        if p_opt is .Some(p) {
+            p.config.owner = new_owner
+            for i in 0u64..p.config.controls.len() { p.config.controls[i] = [0.0f32, 0.0f32] }
+            for i in 0u64..p.runtime.applied.len() { p.runtime.applied[i] = [0.0f32, 0.0f32] }
+            entry.parts = .Some(move p)
+        }
+        push_event(mut entry, EVENT_OWNER_CHANGED, new_owner, tick)
+    }
+}
+
+/// Schedule an ownership transfer (`handover` command).
+pub fn cmd_handover(mut entry: VehicleEntry, tick: u32, to: u32, at: u32) -> u32 {
+    if to < 1u32 || to > 16_777_215u32 { return 6u32 }
+    if at < tick || entry.runtime.handover_tick != 0u32 { return 5u32 }
+    entry.runtime.pending_owner = to
+    entry.runtime.handover_tick = at
+    advance_owner(mut entry, tick)
+    0u32
+}
+
+/// Update optional driver assist strengths (`setAssists` command).
+pub fn cmd_set_assists(mut entry: VehicleEntry, abs: f32, traction: f32, stability: f32) -> u32 {
+    if !std.f32.is_finite(abs) || !std.f32.is_finite(traction) || !std.f32.is_finite(stability) { return 6u32 }
+    if abs > 1.0f32 || traction > 1.0f32 || stability > 1.0f32 { return 6u32 }
+    if abs >= 0.0f32 { entry.vehicle.abs = norm_f32(abs) }
+    if traction >= 0.0f32 { entry.vehicle.traction = norm_f32(traction) }
+    if stability >= 0.0f32 { entry.vehicle.stability = norm_f32(stability) }
+    0u32
+}
+
+/// Set a secondary steering group's input (`setGroup` command).
+pub fn cmd_set_group(mut entry: VehicleEntry, tick: u32, group: u32, steer: f32) -> u32 {
+    if group < 1u32 || group > 3u32 || !in_range_f32(steer, -1.0f32, 1.0f32) { return 6u32 }
+    let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)
+    let .Some(g) = g_opt else { return 1u32 }
+    g.config.group_inputs[group.to_u64() - 1u64] = norm_f32(steer)
+    entry.ground = .Some(move g)
+    entry.runtime.input_tick = tick
+    0u32
+}
+
+/// Toggle wheel or module activation (`detach` / `activate` commands).
+pub fn cmd_toggle_part(mut entry: VehicleEntry, tick: u32, part_id: u32, wheel: bool, detach: bool) -> u32 {
+    if part_id == 0u32 { return 1u32 }
+    if wheel {
+        let count = entry.vehicle.count.to_u64()
+        let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)
+        let .Some(g) = g_opt else { return 1u32 }
+        g.config.ensure_len(count)
+        g.runtime.ensure_len(count)
+        let idx: i64 = -1i64
+        for i in 0u64..count {
+            if g.config.ids[i] == part_id && g.config.ids[i] != 0u32 { idx = i.to_i64(); break }
+        }
+        if idx < 0i64 {
+            entry.ground = .Some(move g)
+            return 1u32
+        }
+        let ui = idx.to_u64()
+        let currently_active = g.config.is_slot_active(ui)
+        if detach != currently_active {
+            entry.ground = .Some(move g)
+            return 3u32
+        }
+        g.config.set_slot_active(ui, !detach, count)
+        g.runtime.detached[ui] = if detach { tick } else { 0u32 }
+        entry.ground = .Some(move g)
+        entry.runtime.ensure_len(count)
+        entry.runtime.wheels[ui] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        push_event(mut entry, if detach { EVENT_DETACHED } else { EVENT_ACTIVATED }, part_id, tick)
+        0u32
+    } else {
+        let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+        let .Some(p) = p_opt else { return 1u32 }
+        let count = p.config.count.to_u64()
+        p.config.ensure_len()
+        p.runtime.ensure_len(count)
+        let idx: i64 = -1i64
+        for i in 0u64..count {
+            if p.config.ids[i] == part_id && p.config.ids[i] != 0u32 { idx = i.to_i64(); break }
+        }
+        if idx < 0i64 {
+            entry.parts = .Some(move p)
+            return 1u32
+        }
+        let ui = idx.to_u64()
+        let currently_active = p.config.is_slot_active(ui)
+        if detach != currently_active {
+            entry.parts = .Some(move p)
+            return 3u32
+        }
+        p.config.set_slot_active(ui, !detach, count)
+        p.runtime.detached[ui] = if detach { tick } else { 0u32 }
+        p.config.controls[ui] = [0.0f32, 0.0f32]
+        p.runtime.applied[ui] = [0.0f32, 0.0f32]
+        entry.parts = .Some(move p)
+        push_event(mut entry, if detach { EVENT_DETACHED } else { EVENT_ACTIVATED }, part_id, tick)
+        0u32
+    }
+}
+
+/// Live-retune one mutable 4-vector on an active wheel or module (`tune` command).
+pub fn cmd_tune(mut entry: VehicleEntry, part_id: u32, wheel: bool, field: u32, v: [f32; 4]) -> u32 {
+    if part_id == 0u32 { return 1u32 }
+    for k in 0u64..4u64 { if !std.f32.is_finite(v[k]) { return 6u32 } }
+    if wheel {
+        let count = entry.vehicle.count.to_u64()
+        entry.vehicle.ensure_len()
+        let g_opt = std.mem.replace(mut entry.ground, Option<GroundEntry>.None)
+        let .Some(g) = g_opt else { return 1u32 }
+        g.config.ensure_len(count)
+        let idx: i64 = -1i64
+        for i in 0u64..count {
+            if g.config.ids[i] == part_id && g.config.ids[i] != 0u32 { idx = i.to_i64(); break }
+        }
+        if idx < 0i64 { entry.ground = .Some(move g); return 1u32 }
+        let ui = idx.to_u64()
+        if !g.config.is_slot_active(ui) { entry.ground = .Some(move g); return 3u32 }
+        entry.ground = .Some(move g)
+
+        let valid = if field == 1u32 {
+            v[0u64] >= 0.02f32 && v[0u64] <= 4.0f32 && v[1u64] >= 0.0f32 && v[1u64] <= v[0u64]
+                && v[2u64] > 0.0f32 && v[3u64] >= 0.0f32
+                && v[0u64] <= 500_000.0f32 && v[1u64] <= 500_000.0f32
+                && v[2u64] <= 500_000.0f32 && v[3u64] <= 500_000.0f32
+        } else if field == 2u32 {
+            v[0u64] >= 0.01f32 && arr4_in_range(v, 0.0f32, 300.0f32)
+        } else if field == 3u32 {
+            arr4_in_range(v, -4.0f32, 4.0f32)
+        } else { false }
+        if !valid { return 6u32 }
+        let nv = norm_q(v)
+        if field == 1u32 { entry.vehicle.struts[ui] = nv }
+        else if field == 2u32 { entry.vehicle.rubber[ui] = nv }
+        else if field == 3u32 { entry.vehicle.roles[ui] = nv }
+        else { return 6u32 }
+        0u32
+    } else {
+        let p_opt = std.mem.replace(mut entry.parts, Option<PartsEntry>.None)
+        let .Some(p) = p_opt else { return 1u32 }
+        let count = p.config.count.to_u64()
+        p.config.ensure_len()
+        let idx: i64 = -1i64
+        for i in 0u64..count {
+            if p.config.ids[i] == part_id && p.config.ids[i] != 0u32 { idx = i.to_i64(); break }
+        }
+        if idx < 0i64 { entry.parts = .Some(move p); return 1u32 }
+        let ui = idx.to_u64()
+        if !p.config.is_slot_active(ui) { entry.parts = .Some(move p); return 3u32 }
+        let kind = p.config.kind[ui]
+        let valid = if field == 1u32 {
+            if kind == PART_WING || kind == PART_RUDDER {
+                v[0u64] > 0.0f32 && v[0u64] <= 1.0e5f32
+                    && in_range_f32(v[1u64], 0.01f32, 0.78f32)
+                    && in_range_f32(v[2u64], 0.0f32, 1.4f32)
+                    && std.f32.abs(v[3u64]) <= 1.4f32
+            } else if kind == PART_HOVER {
+                v[0u64] > 0.0f32 && v[0u64] < p.config.extra[ui][0u64] && v[3u64] > 0.0f32
+                    && arr4_in_range(v, 0.0f32, 1.0e7f32)
+            } else {
+                v[0u64] > 0.0f32 && v[0u64] <= 1.0e7f32
+                    && in_range_f32(v[1u64], 0.0f32, 1.0e7f32)
+                    && in_range_f32(v[2u64], 0.0f32, 1.0f32)
+                    && in_range_f32(v[3u64], 0.0f32, 1.4f32)
+            }
+        } else if field == 2u32 {
+            arr4_in_range(v, -8.0f32, 8.0f32)
+        } else if field == 3u32 {
+            arr4_in_range(v, 0.0f32, 10.0f32)
+        } else { false }
+        if !valid { entry.parts = .Some(move p); return 6u32 }
+        let nv = norm_q(v)
+        if field == 1u32 { p.config.tuning[ui] = nv }
+        else if field == 2u32 { p.config.lift[ui] = nv }
+        else if field == 3u32 { p.config.drag[ui] = nv }
+        else { entry.parts = .Some(move p); return 6u32 }
+        entry.parts = .Some(move p)
+        0u32
+    }
+}
+
+/// Atomic preflighted fleet driving command (up to `MAX_FLEET_BATCH` unique targets).
+pub fn cmd_fleet(
+    mut vehicles: pe_codec.SortedMap<VehicleEntry>,
+    tick: u32,
+    count: u64,
+    targets: [Option<str>],
+    inputs: [[f32; 4]],
+    owner: u32,
+) -> u32 {
+    if count == 0u64 || count > MAX_FLEET_BATCH || count > targets.len() || count > inputs.len() {
+        return 6u32
+    }
+    let seen = Vec.new<str>()
+    for i in 0u64..count {
+        let .Some(id) = targets[i] else { return 1u32 }
+        if id.is_empty() || str_vec_contains(seen.view_of(), id) { return 1u32 }
+        seen.push(id.clone())
+        let .Some(entry) = vehicles.get_view(id) else { return 1u32 }
+        let at = entry.runtime.handover_tick
+        let effective_owner = if at != 0u32 && tick >= at { entry.runtime.pending_owner } else { entry.vehicle.owner }
+        if effective_owner != owner { return 2u32 }
+        let inp = inputs[i]
+        if !arr4_in_range(inp, -1.0f32, 1.0f32) { return 6u32 }
+        if inp[0u64] < 0.0f32 && entry.drive.is_some() { return 7u32 }
+        if inp[2u64] < 0.0f32 || inp[3u64] < 0.0f32 { return 6u32 }
+    }
+    for i in 0u64..count {
+        if targets[i] is .Some(id) {
+            if vehicles.remove(id) is .Some(entry) {
+                advance_owner(mut entry, tick)
+                entry.runtime.input_tick = tick
+                entry.vehicle.controls = norm_q(inputs[i])
+                let _ = vehicles.insert(id.clone(), move entry)
+            }
+        }
+    }
+    0u32
+}

@@ -1,0 +1,622 @@
+/// Core world schema, deterministic hashing/RNG helpers, and Venom `@component`/`@state`/`@world_coord`
+/// data structures matching `crates/world/src/schema.rs` and `crates/world/src/lib.rs`.
+namespace world
+
+pub const ENGINE_API: u32 = 1u32
+pub const HZ: u32 = 60u32
+pub const PLAYER_NONE: u8 = 255u8
+pub const MAX_PREFAB_DEPTH: u64 = 64u64
+pub const MAX_PREFAB_NODES: u64 = 65536u64
+
+/// Deterministic 32-bit bijective hash mixer matching `crates/world/src/sim.rs::mix`.
+@deterministic
+@inline
+pub fn mix(x_in: u32) -> u32 {
+    let x: u32 = x_in ^ (x_in >> 16u32)
+    x = x.wrapping_mul(0x7feb352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846ca68bu32)
+    x ^ (x >> 16u32)
+}
+
+/// Validates a stable engine identifier (`[A-Za-z0-9_.-]`, 1..=64 bytes, not starting with `.` or `@`).
+@deterministic
+pub fn valid_id(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let first: u8 = b[0u64]
+    let ok_first = (first >= 48u8 && first <= 57u8)
+        || (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+        || first == 95u8
+    if !ok_first { return false }
+    for i in 1u64..n {
+        let c: u8 = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates an sRGB hex color (`#RRGGBB`).
+@deterministic
+pub fn valid_color(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 7u64 || b[0u64] != 35u8 { return false }
+    for i in 1u64..7u64 {
+        let c: u8 = b[i]
+        let hex = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 70u8)
+            || (c >= 97u8 && c <= 102u8)
+        if !hex { return false }
+    }
+    true
+}
+
+/// Validates a physical surface identifier (`[A-Za-z0-9][A-Za-z0-9_.-]*`, 1..=64 bytes).
+@deterministic
+pub fn valid_surface(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let c0: u8 = b[0u64]
+    let alnum0 = (c0 >= 48u8 && c0 <= 57u8)
+        || (c0 >= 65u8 && c0 <= 90u8)
+        || (c0 >= 97u8 && c0 <= 122u8)
+    if !alnum0 { return false }
+    for i in 1u64..n {
+        let c: u8 = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Canonical BLAKE3 64-char hex digest of bytes (matches `world::digest`).
+@inline
+pub fn digest_bytes(bytes: [u8]) -> str {
+    pe_codec.digest(bytes)
+}
+
+/// Canonical BLAKE3 64-char hex digest of UTF-8 text.
+@inline
+pub fn digest_str(s: str) -> str {
+    pe_codec.digest_str(s)
+}
+
+/// Parses the leading 16 hex chars of a 64-char BLAKE3 digest into `u64`
+/// (matching `crates/world/examples/physics_portable.rs::digest`).
+@deterministic
+pub fn digest_prefix_u64(hex: str) -> u64 {
+    let b: [u8] = hex
+    let lim: u64 = if b.len() < 16u64 { b.len() } else { 16u64 }
+    let acc: u64 = 0u64
+    for i in 0u64..lim {
+        let c: u8 = b[i]
+        let nib: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            0u64
+        }
+        acc = (acc << 4u64) | nib
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Venom @component, @world_coord, @state Schema Types
+// ---------------------------------------------------------------------------
+
+/// World-space entity transform using Venom's compiler-checked `@component` + `@world_coord`.
+/// Every origin rebase (`level.rebased`) automatically shifts `position: std.WorldPos`.
+@component
+@world_coord
+@derive(Copy, Eq, Show)
+pub struct WorldTransform {
+    pub position: std.WorldPos
+    pub rx: f32
+    pub ry: f32
+    pub rz: f32
+    pub rw: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+}
+
+pub fn WorldTransform.identity() -> WorldTransform {
+    WorldTransform {
+        position: std.WorldPos { x: 0.0, y: 0.0, z: 0.0 }
+        rx: 0.0f32, ry: 0.0f32, rz: 0.0f32, rw: 1.0f32
+        sx: 1.0f32, sy: 1.0f32, sz: 1.0f32
+    }
+}
+
+pub fn WorldTransform.from_trs(t: [f32; 3], r: [f32; 4], s: [f32; 3]) -> WorldTransform {
+    WorldTransform {
+        position: std.WorldPos { x: t[0u64].to_f64(), y: t[1u64].to_f64(), z: t[2u64].to_f64() }
+        rx: r[0u64], ry: r[1u64], rz: r[2u64], rw: r[3u64]
+        sx: s[0u64], sy: s[1u64], sz: s[2u64]
+    }
+}
+
+pub fn WorldTransform.translation(tr: WorldTransform) -> [f32; 3] {
+    [tr.position.x.to_f32(), tr.position.y.to_f32(), tr.position.z.to_f32()]
+}
+
+pub fn WorldTransform.rotation(tr: WorldTransform) -> [f32; 4] {
+    [tr.rx, tr.ry, tr.rz, tr.rw]
+}
+
+pub fn WorldTransform.scale(tr: WorldTransform) -> [f32; 3] {
+    [tr.sx, tr.sy, tr.sz]
+}
+
+/// Canonical `@state` metadata header for deterministic world snapshots.
+@state
+@derive(Copy, Eq, Show)
+pub struct SimHeader {
+    pub schema: u32
+    pub tick: u32
+    pub limit: u32
+    pub seed: u32
+    pub player: u8
+    pub orders: u32
+}
+
+/// Plain entity transform matching `crates/world/src/schema.rs::Transform`.
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+}
+
+pub fn Transform.default() -> Transform {
+    Transform {
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+    }
+}
+
+pub fn Transform.to_world(t: Transform) -> WorldTransform {
+    WorldTransform.from_trs(t.translation, t.rotation, t.scale)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkyFilter {
+    Ggx
+    Box
+}
+
+pub struct Sky {
+    pub asset: Option<str>
+    pub tint: str
+    pub brightness: f32
+    pub yaw: f32
+    pub ambient: f32
+    pub filter: Option<SkyFilter>
+}
+
+pub fn Sky.default() -> Sky {
+    Sky {
+        asset: .None
+        tint: "#FFFFFF"
+        brightness: 1.0f32
+        yaw: 0.0f32
+        ambient: 1.0f32
+        filter: .None
+    }
+}
+
+pub fn Sky.clone_sky(s: Sky) -> Sky {
+    Sky {
+        asset: match s.asset { .Some(a) => .Some(a.clone()), .None => .None }
+        tint: s.tint.clone()
+        brightness: s.brightness
+        yaw: s.yaw
+        ambient: s.ambient
+        filter: s.filter
+    }
+}
+
+pub struct Environment {
+    pub sun: [f32; 3]
+    pub sun_strength: f32
+    pub fog: f32
+    pub exposure: f32
+    pub wind: f32
+    pub clouds: f32
+    pub rain: f32
+    pub water_y: f32
+    pub vegetation: f32
+    pub day_cycle: f32
+    pub terrain_seed: u32
+    pub sky: Option<Sky>
+}
+
+pub fn Environment.default() -> Environment {
+    Environment {
+        sun: [-0.64f32, 0.59f32, -0.49f32]
+        sun_strength: 3.6f32
+        fog: 0.7f32
+        exposure: 1.05f32
+        wind: 1.0f32
+        clouds: 0.45f32
+        rain: 0.0f32
+        water_y: -0.6f32
+        vegetation: 1.0f32
+        day_cycle: 0.0f32
+        terrain_seed: 83u32
+        sky: .None
+    }
+}
+
+pub fn Environment.clone_env(e: Environment) -> Environment {
+    Environment {
+        sun: e.sun
+        sun_strength: e.sun_strength
+        fog: e.fog
+        exposure: e.exposure
+        wind: e.wind
+        clouds: e.clouds
+        rain: e.rain
+        water_y: e.water_y
+        vegetation: e.vegetation
+        day_cycle: e.day_cycle
+        terrain_seed: e.terrain_seed
+        sky: match e.sky { .Some(sk) => .Some(sk.clone_sky()), .None => .None }
+    }
+}
+
+priv fn clone_str_map(m: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    for i in 0u64..m.len() {
+        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let v = match m.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => "" }
+        let _ = out.insert(move k, move v)
+    }
+    out
+}
+
+/// Visual look specification on an entity (`crates/world/src/schema.rs::Visual`, `599cf247c`).
+pub struct VisualSpec {
+    pub kind: str
+    pub asset: Option<str>
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub scale: [f32; 3]
+    pub size: [f32; 3]
+    pub color: str
+    pub roughness: f32
+    pub metallic: f32
+    pub opacity: f32
+    pub gi: bool
+    pub parts: Vec<VisualSpec>
+}
+
+pub fn VisualSpec.default() -> VisualSpec {
+    VisualSpec {
+        kind: "box"
+        asset: .None
+        translation: [0.0f32, 0.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        size: [1.0f32, 1.0f32, 1.0f32]
+        color: "#ffffff"
+        roughness: 0.5f32
+        metallic: 0.0f32
+        opacity: 1.0f32
+        gi: true
+        parts: Vec.new<VisualSpec>()
+    }
+}
+
+pub fn VisualSpec.clone_visual(v: VisualSpec) -> VisualSpec {
+    let parts = Vec.with_capacity<VisualSpec>(v.parts.len())
+    for i in 0u64..v.parts.len() {
+        parts.push(v.parts[i].clone_visual())
+    }
+    VisualSpec {
+        kind: v.kind.clone()
+        asset: match v.asset { .Some(a) => .Some(a.clone()), .None => .None }
+        translation: v.translation
+        rotation: v.rotation
+        scale: v.scale
+        size: v.size
+        color: v.color.clone()
+        roughness: v.roughness
+        metallic: v.metallic
+        opacity: v.opacity
+        gi: v.gi
+        parts: move parts
+    }
+}
+
+/// Entity light component specification (`crates/world/src/illumination.rs::Light`, `599cf247c`).
+pub struct LightSpec {
+    pub color: str
+    pub lumens: f32
+    pub radius: f32
+    pub source: Option<LightSourceShape>
+    pub shadow: Option<LightShadowMode>
+}
+
+pub fn LightSpec.default() -> LightSpec {
+    LightSpec {
+        color: "#ffffff"
+        lumens: 100.0f32
+        radius: 6.0f32
+        source: .None
+        shadow: .None
+    }
+}
+
+pub fn LightSpec.clone_light(l: LightSpec) -> LightSpec {
+    LightSpec {
+        color: l.color.clone()
+        lumens: l.lumens
+        radius: l.radius
+        source: l.source
+        shadow: l.shadow
+    }
+}
+
+pub struct Entity {
+    pub id: str
+    pub name: str
+    pub parent: Option<str>
+    pub tags: Vec<str>
+    pub transform: Transform
+    pub body: Option<Body>
+    pub visual: Option<VisualSpec>
+    pub light: Option<LightSpec>
+    pub has_prop: bool
+    pub has_clearing: bool
+    pub has_render_target: bool
+    pub has_emitter: bool
+    pub has_decal: bool
+    pub has_bend_volume: bool
+    pub plugin_data: pe_codec.SortedMap<str>
+    pub custom_json: pe_codec.SortedMap<str>
+}
+
+pub fn Entity.new(id: str, name: str) -> Entity {
+    Entity {
+        id: id.clone()
+        name: name.clone()
+        parent: .None
+        tags: Vec.new<str>()
+        transform: Transform.default()
+        body: .None
+        visual: .None
+        light: .None
+        has_prop: false
+        has_clearing: false
+        has_render_target: false
+        has_emitter: false
+        has_decal: false
+        has_bend_volume: false
+        plugin_data: pe_codec.SortedMap.new<str>()
+        custom_json: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn Entity.clone_entity(e: Entity) -> Entity {
+    let tags = Vec.with_capacity<str>(e.tags.len())
+    for i in 0u64..e.tags.len() { tags.push(e.tags[i].clone()) }
+    Entity {
+        id: e.id.clone()
+        name: e.name.clone()
+        parent: match e.parent { .Some(p) => .Some(p.clone()), .None => .None }
+        tags: move tags
+        transform: e.transform
+        body: match e.body { .Some(b) => .Some(b.clone_body()), .None => .None }
+        visual: match e.visual { .Some(v) => .Some(v.clone_visual()), .None => .None }
+        light: match e.light { .Some(l) => .Some(l.clone_light()), .None => .None }
+        has_prop: e.has_prop
+        has_clearing: e.has_clearing
+        has_render_target: e.has_render_target
+        has_emitter: e.has_emitter
+        has_decal: e.has_decal
+        has_bend_volume: e.has_bend_volume
+        plugin_data: clone_str_map(e.plugin_data)
+        custom_json: clone_str_map(e.custom_json)
+    }
+}
+
+pub struct SceneData {
+    pub schema: u32
+    pub scene: str
+    pub entities: Vec<Entity>
+    pub prefabs: pe_codec.SortedMap<Entity>
+}
+
+pub fn SceneData.new(name: str) -> SceneData {
+    SceneData {
+        schema: ENGINE_API
+        scene: name.clone()
+        entities: Vec.new<Entity>()
+        prefabs: pe_codec.SortedMap.new<Entity>()
+    }
+}
+
+pub fn SceneData.clone_scene(s: SceneData) -> SceneData {
+    let ents = Vec.with_capacity<Entity>(s.entities.len())
+    for i in 0u64..s.entities.len() { ents.push(s.entities[i].clone_entity()) }
+    let pref = pe_codec.SortedMap.new<Entity>()
+    for i in 0u64..s.prefabs.len() {
+        let k = match s.prefabs.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        if s.prefabs.val_at_view(i) is .Some(ev) {
+            let _ = pref.insert(move k, ev.clone_entity())
+        }
+    }
+    SceneData {
+        schema: s.schema
+        scene: s.scene.clone()
+        entities: move ents
+        prefabs: move pref
+    }
+}
+
+pub struct Game {
+    pub schema: u32
+    pub id: str
+    pub name: str
+    pub scene: str
+    pub seed: u32
+    pub tick_limit: u32
+    pub rules: str
+    pub environment: Environment
+    pub budgets: Option<Budgets>
+    pub terrain: Option<Terrain>
+    pub plugin_configs: pe_codec.SortedMap<str>
+    pub description: str
+}
+
+pub fn Game.default(id: str, name: str) -> Game {
+    Game {
+        schema: ENGINE_API
+        id: id.clone()
+        name: name.clone()
+        scene: "main"
+        seed: 1u32
+        tick_limit: 3600u32
+        rules: ""
+        environment: Environment.default()
+        budgets: .None
+        terrain: .None
+        plugin_configs: pe_codec.SortedMap.new<str>()
+        description: ""
+    }
+}
+
+pub fn Game.clone_game(g: Game) -> Game {
+    let bcopy: Option<Budgets> = match g.budgets {
+        .Some(b) => .Some(Budgets {
+            target: b.target
+            profile: match b.profile { .Some(p) => .Some(p.clone()), .None => .None }
+            sdk_slots: b.sdk_slots
+            entities: b.entities
+            bodies: b.bodies
+            pairs: b.pairs
+            render_tier: b.render_tier
+        })
+        .None => .None
+    }
+    Game {
+        schema: g.schema
+        id: g.id.clone()
+        name: g.name.clone()
+        scene: g.scene.clone()
+        seed: g.seed
+        tick_limit: g.tick_limit
+        rules: g.rules.clone()
+        environment: g.environment.clone_env()
+        budgets: move bcopy
+        terrain: match g.terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
+        plugin_configs: clone_str_map(g.plugin_configs)
+        description: g.description.clone()
+    }
+}
+
+pub fn Game.terrain_or_default(g: Game) -> Terrain {
+    match g.terrain {
+        .Some(t) => t.clone_terrain()
+        .None => Terrain.default()
+    }
+}
+
+pub struct Project {
+    pub game: Game
+    pub scene: SceneData
+    pub scripts: pe_codec.SortedMap<str>
+}
+
+pub fn Project.new(move game: Game, move scene: SceneData) -> Project {
+    Project {
+        game: move game
+        scene: move scene
+        scripts: pe_codec.SortedMap.new<str>()
+    }
+}
+
+pub fn Project.clone_project(p: Project) -> Project {
+    Project {
+        game: p.game.clone_game()
+        scene: p.scene.clone_scene()
+        scripts: clone_str_map(p.scripts)
+    }
+}
+
+pub fn Project.find_entity(p: Project, id: str) -> Option<u64> {
+    for i in 0u64..p.scene.entities.len() {
+        if p.scene.entities[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Simulation command matching `crates/world/src/sim.rs::Command`.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Input
+}
+
+pub fn Action.name(a: Action) -> str {
+    match a {
+        .Input => "input"
+    }
+}
+
+pub struct Command {
+    pub action: Action
+    pub seat: u8
+    pub input_json: str
+    pub id: str
+    pub tick: u32
+}
+
+pub fn Command.input(id: str, tick: u32, seat: u8, input_json: str) -> Command {
+    Command {
+        action: .Input
+        seat: seat
+        input_json: input_json.clone()
+        id: id.clone()
+        tick: tick
+    }
+}
+
+pub struct MatchEnd {
+    pub winner: Option<u8>
+    pub reason: str
+    pub tick: u32
+    pub active: Vec<u64>
+}
+
+pub struct SimEvent {
+    pub tick: u32
+    pub kind: str
+    pub detail: str
+}
+
+pub fn SimEvent.new(tick: u32, kind: str, detail: str) -> SimEvent {
+    SimEvent { tick, kind: kind.clone(), detail: detail.clone() }
+}
+
+pub struct Receipt {
+    pub tick: u32
+    pub id: str
+    pub accepted: bool
+    pub reason: str
+}

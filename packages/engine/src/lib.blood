@@ -1,0 +1,463 @@
+/// Core constants, structured `EngineFault` error envelopes, canonical request hashing,
+/// JSON extraction/building helpers, and cursor-based pagination matching `crates/engine/src/error.rs`.
+namespace engine
+
+pub const ENGINE_VERSION: str = "0.2.0-venom"
+pub const ENGINE_API: u32 = 1u32
+pub const MAX_PAGE_BYTES: u64 = 65536u64
+pub const MAX_REQUEST_KEY_LEN: u64 = 192u64
+
+/// Structured machine-readable error crossing CLI, daemon, and MCP boundaries.
+@derive(Eq, Show)
+pub struct EngineFault {
+    pub code: str
+    pub message: str
+    pub detail_json: str
+}
+
+pub fn EngineFault.new(code: str, message: str) -> EngineFault {
+    EngineFault {
+        code: code.clone()
+        message: message.clone()
+        detail_json: "{}"
+    }
+}
+
+pub fn EngineFault.with_detail(code: str, message: str, detail_json: str) -> EngineFault {
+    EngineFault {
+        code: code.clone()
+        message: message.clone()
+        detail_json: detail_json.clone()
+    }
+}
+
+pub fn EngineFault.clone_fault(f: EngineFault) -> EngineFault {
+    EngineFault {
+        code: f.code.clone()
+        message: f.message.clone()
+        detail_json: f.detail_json.clone()
+    }
+}
+
+/// Encodes `f` as a standard engine error envelope (`{"ok":false,"operation":...,"code":...,"message":...,"detail":...}`).
+pub fn EngineFault.to_envelope_json(f: EngineFault, op: str) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"ok\":false,\"operation\":")
+    jb.push_str(op)
+    jb.push_raw(",\"code\":")
+    jb.push_str(f.code)
+    jb.push_raw(",\"message\":")
+    jb.push_str(f.message)
+    jb.push_raw(",\"detail\":")
+    jb.push_raw(if f.detail_json.len() > 0u64 { f.detail_json } else { "{}" })
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Compact JSON String Builder (`JsonOut`)
+// ---------------------------------------------------------------------------
+
+pub struct JsonOut {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn JsonOut.new() -> JsonOut {
+    JsonOut { buf: std.bytes.Bytes.with_capacity(128u64) }
+}
+
+pub fn JsonOut.with_capacity(cap: u64) -> JsonOut {
+    JsonOut { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+@inline pub fn JsonOut.push_raw(mut j: JsonOut, s: str) { j.buf.push_str(s) }
+@inline pub fn JsonOut.push_byte(mut j: JsonOut, b: u8) { j.buf.push_byte(b) }
+@inline pub fn JsonOut.push_u64(mut j: JsonOut, v: u64) { j.buf.push_u64(v) }
+@inline pub fn JsonOut.push_i64(mut j: JsonOut, v: i64) { j.buf.push_i64(v) }
+@inline pub fn JsonOut.push_bool(mut j: JsonOut, v: bool) { j.buf.push_str(if v { "true" } else { "false" }) }
+
+pub fn JsonOut.push_f32(mut j: JsonOut, v: f32) {
+    if !std.f32.is_finite(v) {
+        j.buf.push_str("null")
+    } else {
+        j.buf.push_str(pe_codec.fmt_f32_shortest(v))
+    }
+}
+
+pub fn JsonOut.push_f64(mut j: JsonOut, v: f64) {
+    if !std.f64.is_finite(v) {
+        j.buf.push_str("null")
+    } else {
+        j.buf.push_str(pe_codec.fmt_f64_shortest(v))
+    }
+}
+
+pub fn JsonOut.push_str(mut j: JsonOut, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut j.buf, s, opt)
+}
+
+pub fn JsonOut.push_str_list(mut j: JsonOut, items: [str]) {
+    j.buf.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i > 0u64 { j.buf.push_byte(44u8) }
+        j.push_str(items[i])
+    }
+    j.buf.push_byte(93u8)
+}
+
+pub fn JsonOut.push_f32_3(mut j: JsonOut, v: [f32; 3]) {
+    j.buf.push_byte(91u8)
+    j.push_f32(v[0u64])
+    j.buf.push_byte(44u8)
+    j.push_f32(v[1u64])
+    j.buf.push_byte(44u8)
+    j.push_f32(v[2u64])
+    j.buf.push_byte(93u8)
+}
+
+pub fn JsonOut.push_f32_4(mut j: JsonOut, v: [f32; 4]) {
+    j.buf.push_byte(91u8)
+    j.push_f32(v[0u64])
+    j.buf.push_byte(44u8)
+    j.push_f32(v[1u64])
+    j.buf.push_byte(44u8)
+    j.push_f32(v[2u64])
+    j.buf.push_byte(44u8)
+    j.push_f32(v[3u64])
+    j.buf.push_byte(93u8)
+}
+
+pub fn JsonOut.into_str(j: JsonOut) -> str {
+    std.text.from_utf8_lossy(j.buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// JSON Parsing & Extraction Helpers
+// ---------------------------------------------------------------------------
+
+pub fn parse_json_obj(raw: str) -> Result<std.json.Value, EngineFault> {
+    let trimmed = raw.trim()
+    let text = if trimmed.len() == 0u64 { "{}" } else { trimmed }
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("invalid_request", "malformed JSON payload"))
+    }
+    if !v.is_object() {
+        return .Err(EngineFault.new("invalid_request", "expected a JSON object"))
+    }
+    .Ok(move v)
+}
+
+pub fn parse_json_any(raw: str) -> Result<std.json.Value, EngineFault> {
+    let v = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err(EngineFault.new("invalid_request", "malformed JSON value"))
+    }
+    .Ok(move v)
+}
+
+pub fn j_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn j_req_str(v: std.json.Value, key: str) -> Result<str, EngineFault> {
+    match j_opt_str(v, key) {
+        .Some(s) => {
+            if s.len() == 0u64 {
+                return .Err(EngineFault.new("invalid_request", "expected a nonempty string for ${key}"))
+            }
+            .Ok(s)
+        }
+        .None => .Err(EngineFault.new("invalid_request", "expected a nonempty string for ${key}"))
+    }
+}
+
+pub fn j_opt_bool(v: std.json.Value, key: str, default_val: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => default_val
+    }
+}
+
+pub fn j_opt_u64(v: std.json.Value, key: str, default_val: u64) -> Result<u64, EngineFault> {
+    match v.get_view(key) {
+        .None | .Some(.Null) => .Ok(default_val)
+        .Some(.Number { value }) => {
+            let parsed = std.num.parse_u64(value.text) catch {
+                _ => {
+                    let f = std.num.parse_f64(value.text) catch {
+                        _ => return .Err(EngineFault.new("invalid_request", "expected non-negative integer for ${key}"))
+                    }
+                    if f < 0.0 || !std.f64.is_finite(f) {
+                        return .Err(EngineFault.new("invalid_request", "expected non-negative integer for ${key}"))
+                    }
+                    f.to_u64()
+                }
+            }
+            .Ok(parsed)
+        }
+        _ => .Err(EngineFault.new("invalid_request", "expected non-negative integer for ${key}"))
+    }
+}
+
+pub fn j_opt_i64(v: std.json.Value, key: str, default_val: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(.Number { value }) => std.num.parse_i64(value.text) catch { std.Malformed => default_val, std.Overflow => default_val }
+        _ => default_val
+    }
+}
+
+pub fn j_opt_f64(v: std.json.Value, key: str, default_val: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(.Number { value }) => std.num.parse_f64(value.text) catch { std.Malformed => default_val }
+        _ => default_val
+    }
+}
+
+pub fn j_opt_f32_3(v: std.json.Value, key: str, default_val: [f32; 3]) -> [f32; 3] {
+    match v.get_view(key) {
+        .Some(.List { items }) => {
+            if items.len() < 3u64 { return default_val }
+            let x = match items[0u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => default_val[0u64].to_f64() }, _ => default_val[0u64].to_f64() }
+            let y = match items[1u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => default_val[1u64].to_f64() }, _ => default_val[1u64].to_f64() }
+            let z = match items[2u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => default_val[2u64].to_f64() }, _ => default_val[2u64].to_f64() }
+            [x.to_f32(), y.to_f32(), z.to_f32()]
+        }
+        _ => default_val
+    }
+}
+
+pub fn j_opt_f32_4(v: std.json.Value, key: str, default_val: [f32; 4]) -> [f32; 4] {
+    match v.get_view(key) {
+        .Some(.List { items }) => {
+            if items.len() < 4u64 { return default_val }
+            let x = match items[0u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => default_val[0u64].to_f64() }, _ => default_val[0u64].to_f64() }
+            let y = match items[1u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => default_val[1u64].to_f64() }, _ => default_val[1u64].to_f64() }
+            let z = match items[2u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => default_val[2u64].to_f64() }, _ => default_val[2u64].to_f64() }
+            let w = match items[3u64] { .Number { value } => std.num.parse_f64(value.text) catch { std.Malformed => default_val[3u64].to_f64() }, _ => default_val[3u64].to_f64() }
+            [x.to_f32(), y.to_f32(), z.to_f32(), w.to_f32()]
+        }
+        _ => default_val
+    }
+}
+
+pub fn j_opt_str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match v.get_view(key) {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value } {
+                    out.push(value.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn j_field_json(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(inner) => .Some(std.json.encode<std.json.Value>(inner))
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identifier, Request Key, Canonicalization & Cursor Pagination
+// ---------------------------------------------------------------------------
+
+pub fn check_id(name: str) -> Result<str, EngineFault> {
+    if !world.valid_id(name) {
+        return .Err(EngineFault.new("invalid_request", "invalid ID '${name}'"))
+    }
+    .Ok(name.clone())
+}
+
+pub fn has_control_char(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+pub fn is_hex_64(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn extract_request_key(args: std.json.Value) -> Result<str, EngineFault> {
+    let found: Option<str> = match j_opt_str(args, "requestKey") {
+        .Some(k) => .Some(k)
+        .None => match j_opt_str(args, "key") {
+            .Some(k) => .Some(k)
+            .None => j_opt_str(args, "request_key")
+        }
+    }
+    let .Some(key) = found else {
+        return .Err(EngineFault.new(
+            "request_key_required",
+            "Provide a unique requestKey. Reuse it for the identical retry",
+        ))
+    }
+    if key.trim().len() == 0u64 || key.len() > MAX_REQUEST_KEY_LEN || has_control_char(key) {
+        return .Err(EngineFault.new("invalid_request", "invalid requestKey"))
+    }
+    .Ok(key)
+}
+
+/// Canonicalizes a JSON payload with lexicographically sorted keys and hashes it via BLAKE3.
+pub fn request_hash(raw_json: str) -> str {
+    let canon = pe_codec.canonicalize_json(raw_json) catch { std.json.Bad { .. } => raw_json.clone() }
+    pe_codec.digest_str(canon)
+}
+
+/// Abbreviates values over 1 KiB for diff rows (`crates/engine/src/error.rs::small`).
+pub fn abbreviate_json(raw_json: str) -> str {
+    if raw_json.len() <= 1024u64 { return raw_json.clone() }
+    let d = pe_codec.digest_str(raw_json)
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"digest\":")
+    jb.push_str(d)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(raw_json.len())
+    jb.push_raw(",\"abbreviated\":true}")
+    jb.into_str()
+}
+
+pub fn short_digest(hex: str, n: u64) -> str {
+    let b: [u8] = hex
+    let lim = if n < b.len() { n } else { b.len() }
+    let out = std.bytes.Bytes.with_capacity(lim)
+    for i in 0u64..lim { out.push_byte(b[i]) }
+    out.into_str_lossy()
+}
+
+pub fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let b: [u8] = s
+    let i: i64 = b.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let idx = i.to_u64()
+        if b[idx] == sep {
+            let left = std.text.from_utf8_lossy(b[0u64..idx])
+            let right = std.text.from_utf8_lossy(b[(idx + 1u64)..b.len()])
+            return .Some((left, right))
+        }
+        i -= 1i64
+    }
+    .None
+}
+
+pub fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] == sep {
+            let left = std.text.from_utf8_lossy(b[0u64..i])
+            let right = std.text.from_utf8_lossy(b[(i + 1u64)..b.len()])
+            return .Some((left, right))
+        }
+    }
+    .None
+}
+
+pub struct PageResult {
+    pub rows: Vec<str>
+    pub total: u64
+    pub source: str
+    pub truncated: bool
+    pub cursor: Option<str>
+}
+
+pub fn PageResult.to_json(p: PageResult) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"rows\":[")
+    for i in 0u64..p.rows.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(p.rows[i])
+    }
+    jb.push_raw("],\"total\":")
+    jb.push_u64(p.total)
+    jb.push_raw(",\"source\":")
+    jb.push_str(p.source)
+    jb.push_raw(",\"truncated\":")
+    jb.push_bool(p.truncated)
+    jb.push_raw(",\"cursor\":")
+    match p.cursor {
+        .Some(c) => jb.push_str(c)
+        .None => jb.push_raw("null")
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Cursor-based pagination with revision/source binding and 64 KiB byte cap (`error.rs::page`).
+pub fn paginate_rows(
+    items: [str],
+    bind: str,
+    cursor_opt: Option<str>,
+    limit_raw: u64,
+) -> Result<PageResult, EngineFault> {
+    let total = items.len()
+    let start: u64 = 0u64
+    if cursor_opt is .Some(token) {
+        let .Some((owner, idx_str)) = rsplit_once_byte(token, 58u8) else {
+            return .Err(EngineFault.new("invalid_request", "invalid cursor"))
+        }
+        if owner != bind {
+            return .Err(EngineFault.with_detail(
+                "cursor_expired",
+                "Read the current revision or tick again",
+                "{\"current\":\"${bind}\"}",
+            ))
+        }
+        let parsed = std.num.parse_u64(idx_str) catch {
+            _ => return .Err(EngineFault.new("invalid_request", "invalid cursor position"))
+        }
+        if parsed > total {
+            return .Err(EngineFault.new("invalid_request", "invalid cursor position"))
+        }
+        start = parsed
+    }
+    let limit = if limit_raw < 1u64 { 1u64 } else if limit_raw > 250u64 { 250u64 } else { limit_raw }
+    let size: u64 = 0u64
+    let taken: u64 = 0u64
+    let rows = Vec.with_capacity<str>(limit)
+    while start + taken < total && taken < limit {
+        let row = items[start + taken]
+        let row_len = row.len()
+        if taken > 0u64 && size + row_len > MAX_PAGE_BYTES { break }
+        size += row_len
+        rows.push(row.clone())
+        taken += 1u64
+    }
+    let end = start + taken
+    let truncated = end < total
+    let next_cursor: Option<str> = if truncated { .Some("${bind}:${end}") } else { .None }
+    .Ok(PageResult {
+        rows: move rows
+        total
+        source: bind.clone()
+        truncated
+        cursor: move next_cursor
+    })
+}

@@ -1,0 +1,1225 @@
+/// Tier 2 Kit: `actions` (`1.0.0`) — Bounded item reservations (`holds`/TTL), ability costs,
+/// cooldowns, stamina/resource pools, combo chains, buffered inputs, interrupt/cancel windows,
+/// state tags, spatial interaction ranking (first-class Venom v4 `Vec3`/`Vec2` operators &
+/// swizzles + block-scoped non-escaping local closures), quest advancement, and localized
+/// dialogue (`kits/actions/{rules.psy, 1.0.0.json, example.json}`).
+namespace pe_kits
+
+pub const ACT_VERSION: u32 = 1u32
+pub const ACT_MAX_ENTRIES: u64 = 4096u64
+pub const ACT_MAX_STEPS: u64 = 1024u64
+pub const ACT_MAX_HOLDS: u64 = 1024u64
+pub const ACT_MAX_HISTORY: u64 = 1024u64
+
+/// Venom `@component` + `@world_coord` spatial anchor for an interactable action target.
+/// Automatically rebases `position: std.WorldPos` on floating-origin `shift_frame(delta)`.
+@component
+@world_coord
+@derive(Copy, Eq, Show)
+pub struct ActionAnchor {
+    pub position: std.WorldPos
+    pub radius: f32
+    pub min_dot: f32
+    pub require_sight: bool
+}
+
+/// Venom `@state` canonical header summarizing an `ActionState` (binary snapshot + BLAKE3 hash).
+@state
+@derive(Copy, Eq, Show)
+pub struct ActionStateHeader {
+    pub version: u32
+    pub serial: u32
+    pub turn: u32
+    pub active_holds: u32
+    pub stamina: i64
+    pub max_stamina: i64
+    pub combo_step: u32
+}
+
+/// Active combat/action timing phase for interrupt & cancel windows.
+@derive(Copy, Eq, Show)
+pub enum ActionPhase {
+    Idle
+    Startup
+    Active
+    Recovery
+}
+
+/// Predicate condition matching `actions/rules.psy` (`all`, `none`, `items`).
+pub struct ActionCondition {
+    pub all_flags: Vec<str>
+    pub none_flags: Vec<str>
+    pub items: pe_codec.SortedMap<i64>
+    /// Optional required/forbidden gameplay state tags (e.g. require `"grounded"`, forbid `"stunned"`).
+    pub require_tags: Vec<str>
+    pub forbid_tags: Vec<str>
+}
+
+pub fn ActionCondition.empty() -> ActionCondition {
+    ActionCondition {
+        all_flags: Vec.new<str>()
+        none_flags: Vec.new<str>()
+        items: pe_codec.SortedMap.new<i64>()
+        require_tags: Vec.new<str>()
+        forbid_tags: Vec.new<str>()
+    }
+}
+
+pub fn ActionCondition.clone_cond(c: ActionCondition) -> ActionCondition {
+    ActionCondition {
+        all_flags: vec_str_clone(c.all_flags.view_of())
+        none_flags: vec_str_clone(c.none_flags.view_of())
+        items: map_clone_i64(c.items)
+        require_tags: vec_str_clone(c.require_tags.view_of())
+        forbid_tags: vec_str_clone(c.forbid_tags.view_of())
+    }
+}
+
+/// Spatial interaction rule (`radius`, optional `minDot` cone, `sight` check).
+@derive(Copy, Eq, Show)
+pub struct InteractionRule {
+    pub radius: f32
+    pub has_min_dot: bool
+    pub min_dot: f32
+    pub sight: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionItemDef {
+    pub limit: i64
+    pub start: i64
+}
+
+/// Action definition combining `actions/rules.psy` fields with stamina, frame timings, and combos.
+pub struct ActionDef {
+    pub when: ActionCondition
+    pub cost: pe_codec.SortedMap<i64>
+    pub give: pe_codec.SortedMap<i64>
+    pub set_flags: pe_codec.SortedMap<bool>
+    pub interaction: Option<InteractionRule>
+    pub permission: str
+    pub once: bool
+    pub cooldown: u32
+    pub ttl: u32
+    // Extended gameplay combat/action mechanics (zero by default so rules.psy catalogs stay untouched)
+    pub stamina_cost: i64
+    pub startup_ticks: u32
+    pub active_ticks: u32
+    pub recovery_ticks: u32
+    pub cancel_in_active: bool
+    pub cancel_in_recovery: bool
+    pub combo_next: Vec<str>
+    pub combo_window_ticks: u32
+    pub add_tags: Vec<str>
+    pub remove_tags: Vec<str>
+}
+
+pub fn ActionDef.new() -> ActionDef {
+    ActionDef {
+        when: ActionCondition.empty()
+        cost: pe_codec.SortedMap.new<i64>()
+        give: pe_codec.SortedMap.new<i64>()
+        set_flags: pe_codec.SortedMap.new<bool>()
+        interaction: .None
+        permission: ""
+        once: false
+        cooldown: 0u32
+        ttl: 90u32
+        stamina_cost: 0i64
+        startup_ticks: 0u32
+        active_ticks: 0u32
+        recovery_ticks: 0u32
+        cancel_in_active: false
+        cancel_in_recovery: true
+        combo_next: Vec.new<str>()
+        combo_window_ticks: 0u32
+        add_tags: Vec.new<str>()
+        remove_tags: Vec.new<str>()
+    }
+}
+
+pub struct ActionQuestDef {
+    pub steps: Vec<ActionCondition>
+    pub reward: str
+}
+
+pub struct ActionDlgChoice {
+    pub id: str
+    pub label: str
+    pub when: ActionCondition
+    pub action: str
+    pub next: str
+}
+
+pub struct ActionDlgLine {
+    pub text: str
+    pub choices: Vec<ActionDlgChoice>
+}
+
+pub struct ActionDlgDef {
+    pub entry: str
+    pub lines: pe_codec.SortedMap<ActionDlgLine>
+}
+
+pub struct ActionBook {
+    pub version: u32
+    pub items: pe_codec.SortedMap<ActionItemDef>
+    pub flags: pe_codec.SortedMap<bool>
+    pub actions: pe_codec.SortedMap<ActionDef>
+    pub quests: pe_codec.SortedMap<ActionQuestDef>
+    pub dialogues: pe_codec.SortedMap<ActionDlgDef>
+    pub locales: pe_codec.SortedMap<pe_codec.SortedMap<str>>
+}
+
+pub fn ActionBook.new() -> ActionBook {
+    ActionBook {
+        version: ACT_VERSION
+        items: pe_codec.SortedMap.new<ActionItemDef>()
+        flags: pe_codec.SortedMap.new<bool>()
+        actions: pe_codec.SortedMap.new<ActionDef>()
+        quests: pe_codec.SortedMap.new<ActionQuestDef>()
+        dialogues: pe_codec.SortedMap.new<ActionDlgDef>()
+        locales: pe_codec.SortedMap.new<pe_codec.SortedMap<str>>()
+    }
+}
+
+/// Active item/cooldown reservation hold (`token`, `id`, `target`, `until`).
+@derive(Eq, Show)
+pub struct ActionHold {
+    pub token: u32
+    pub id: str
+    pub target: str
+    pub until: u32
+}
+
+pub fn ActionHold.clone_hold(h: ActionHold) -> ActionHold {
+    ActionHold { token: h.token, id: h.id.clone(), target: h.target.clone(), until: h.until }
+}
+
+@derive(Eq, Show)
+pub struct ActionHistoryRow {
+    pub tick: u32
+    pub talk: str
+    pub line: str
+    pub choice: str
+    pub next: str
+}
+
+pub fn ActionHistoryRow.clone_row(r: ActionHistoryRow) -> ActionHistoryRow {
+    ActionHistoryRow { tick: r.tick, talk: r.talk.clone(), line: r.line.clone(), choice: r.choice.clone(), next: r.next.clone() }
+}
+
+/// Buffered action input queued during startup/active/recovery for deterministic consumption.
+@derive(Eq, Show)
+pub struct BufferedInput {
+    pub action: str
+    pub target: str
+    pub queued_tick: u32
+    pub expires_tick: u32
+}
+
+pub fn BufferedInput.clone_buf(b: BufferedInput) -> BufferedInput {
+    BufferedInput { action: b.action.clone(), target: b.target.clone(), queued_tick: b.queued_tick, expires_tick: b.expires_tick }
+}
+
+/// Caller-owned runtime state for the `actions` kit.
+pub struct ActionState {
+    pub version: u32
+    pub stock: pe_codec.SortedMap<i64>
+    pub flags: pe_codec.SortedMap<bool>
+    pub ready: pe_codec.SortedMap<u32>
+    pub uses: pe_codec.SortedMap<u32>
+    pub quests: pe_codec.SortedMap<u32>
+    pub holds: Vec<ActionHold>
+    pub serial: u32
+    pub talk: str
+    pub line: str
+    pub turn: u32
+    pub history: Vec<ActionHistoryRow>
+    // Extended combat/gameplay state
+    pub stamina: i64
+    pub max_stamina: i64
+    pub stamina_regen: i64
+    pub active_action: str
+    pub action_start_tick: u32
+    pub combo_last_action: str
+    pub combo_expires_tick: u32
+    pub combo_step: u32
+    pub buffer: Vec<BufferedInput>
+    pub tags: pe_codec.SortedMap<bool>
+}
+
+pub fn ActionState.clone_state(s: ActionState) -> ActionState {
+    let holds = Vec.with_capacity<ActionHold>(s.holds.len())
+    for i in 0u64..s.holds.len() { holds.push(s.holds[i].clone_hold()) }
+    let hist = Vec.with_capacity<ActionHistoryRow>(s.history.len())
+    for i in 0u64..s.history.len() { hist.push(s.history[i].clone_row()) }
+    let buf = Vec.with_capacity<BufferedInput>(s.buffer.len())
+    for i in 0u64..s.buffer.len() { buf.push(s.buffer[i].clone_buf()) }
+    ActionState {
+        version: s.version
+        stock: map_clone_i64(s.stock)
+        flags: map_clone_bool(s.flags)
+        ready: map_clone_u32(s.ready)
+        uses: map_clone_u32(s.uses)
+        quests: map_clone_u32(s.quests)
+        holds: move holds
+        serial: s.serial
+        talk: s.talk.clone()
+        line: s.line.clone()
+        turn: s.turn
+        history: move hist
+        stamina: s.stamina
+        max_stamina: s.max_stamina
+        stamina_regen: s.stamina_regen
+        active_action: s.active_action.clone()
+        action_start_tick: s.action_start_tick
+        combo_last_action: s.combo_last_action.clone()
+        combo_expires_tick: s.combo_expires_tick
+        combo_step: s.combo_step
+        buffer: move buf
+        tags: map_clone_bool(s.tags)
+    }
+}
+
+/// Spatial interaction candidate using first-class Venom v4 `Vec3`.
+pub struct ActionTarget {
+    pub id: str
+    pub action: str
+    pub priority: i64
+    pub position: Vec3
+    pub has_observed: bool
+    pub observed_tick: u32
+    pub visible: bool
+}
+
+pub fn ActionTarget.clone_target(t: ActionTarget) -> ActionTarget {
+    ActionTarget {
+        id: t.id.clone(), action: t.action.clone(), priority: t.priority,
+        position: t.position, has_observed: t.has_observed, observed_tick: t.observed_tick, visible: t.visible,
+    }
+}
+
+/// Evaluation context carrying tick, permissions, origin/forward `Vec3`, and optional target.
+pub struct ActionCtx {
+    pub tick: u32
+    pub permissions: Vec<str>
+    pub origin: Option<Vec3>
+    pub forward: Option<Vec3>
+    pub target: Option<ActionTarget>
+}
+
+pub fn ActionCtx.at(tick: u32) -> ActionCtx {
+    ActionCtx { tick, permissions: Vec.new<str>(), origin: .None, forward: .None, target: .None }
+}
+
+pub struct ActionRankRow {
+    pub ok: bool
+    pub reason: str
+    pub detail: str
+    pub id: str
+    pub priority: i64
+    pub action: str
+    pub distance: f32
+    pub planar_distance: f32
+}
+
+pub fn ActionRankRow.clone_row(r: ActionRankRow) -> ActionRankRow {
+    ActionRankRow {
+        ok: r.ok, reason: r.reason.clone(), detail: r.detail.clone(),
+        id: r.id.clone(), priority: r.priority, action: r.action.clone(),
+        distance: r.distance, planar_distance: r.planar_distance,
+    }
+}
+
+pub struct ActionRankResult {
+    pub selected: Option<str>
+    pub rows: Vec<ActionRankRow>
+}
+
+pub struct ActionSettleReply {
+    pub token: u32
+    pub action: str
+    pub cancelled: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionAdvanceReply {
+    pub index: u32
+    pub completed: bool
+}
+
+pub struct ActionDlgChoiceView {
+    pub id: str
+    pub label: str
+    pub enabled: bool
+    pub reason: str
+}
+
+pub struct ActionDlgView {
+    pub turn: u32
+    pub id: str
+    pub text: str
+    pub choices: Vec<ActionDlgChoiceView>
+}
+
+// ---------------------------------------------------------------------------
+// Inspection (`act_inspect`)
+// ---------------------------------------------------------------------------
+
+@deterministic
+priv fn act_check_names(xs: [str], mut issues: Vec<KitIssue>) {
+    for i in 0u64..xs.len() {
+        if !is_valid_actions_id(xs[i]) { issues.push(KitIssue.new("identifier", xs[i])) }
+    }
+    if xs.len() > ACT_MAX_ENTRIES {
+        issues.push(KitIssue.new("count", xs[ACT_MAX_ENTRIES]))
+    }
+}
+
+@deterministic
+priv fn act_check_quantities(book: ActionBook, table: pe_codec.SortedMap<i64>, path: str, mut issues: Vec<KitIssue>) {
+    for i in 0u64..table.len() {
+        let id = match table.key_at(i) { .Some(k) => k.to_owned(), .None => "" }
+        let qty = match table.val_at_view(i) { .Some(v) => v.to_owned(), .None => 0i64 }
+        match book.items.get_view(id) {
+            .None => issues.push(KitIssue.new("item", "${path}.${id}"))
+            .Some(it) => {
+                if !is_whole(qty) || qty <= 0i64 || qty > it.limit {
+                    issues.push(KitIssue.new("quantity", "${path}.${id}"))
+                }
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn act_check_condition(book: ActionBook, q: ActionCondition, path: str, mut issues: Vec<KitIssue>) {
+    for i in 0u64..q.all_flags.len() {
+        let name = q.all_flags[i]
+        if !book.flags.contains(name) { issues.push(KitIssue.new("flag", "${path}.${name}")) }
+        if vec_str_contains(q.none_flags.view_of(), name) {
+            issues.push(KitIssue.new("contradiction", "${path}.${name}"))
+        }
+    }
+    for i in 0u64..q.none_flags.len() {
+        let name = q.none_flags[i]
+        if !book.flags.contains(name) { issues.push(KitIssue.new("flag", "${path}.${name}")) }
+    }
+    act_check_quantities(book, q.items, "${path}.items", mut issues)
+}
+
+@deterministic
+priv fn act_check_locale(book: ActionBook, key: str, path: str, mut issues: Vec<KitIssue>) {
+    for li in 0u64..book.locales.len() {
+        let loc_id = match book.locales.key_at(li) { .Some(k) => k.to_owned(), .None => "" }
+        let ok = match book.locales.val_at_view(li) {
+            .Some(tbl) => match tbl.get_view(key) { .Some(t) => is_non_blank(t), .None => false }
+            .None => false
+        }
+        if !ok { issues.push(KitIssue.new("locale", "${path}.${loc_id}")) }
+    }
+}
+
+@deterministic
+pub fn act_inspect(book: ActionBook) -> InspectReport {
+    kit_charge_fuel(5u64)
+    let issues = Vec.new<KitIssue>()
+    if book.version != ACT_VERSION {
+        issues.push(KitIssue.new("version", "version"))
+        return InspectReport.from_issues(move issues)
+    }
+    act_check_names(book.locales.keys_cloned().view_of(), mut issues)
+    act_check_names(book.items.keys_cloned().view_of(), mut issues)
+    act_check_names(book.actions.keys_cloned().view_of(), mut issues)
+    act_check_names(book.flags.keys_cloned().view_of(), mut issues)
+    act_check_names(book.quests.keys_cloned().view_of(), mut issues)
+    act_check_names(book.dialogues.keys_cloned().view_of(), mut issues)
+    if book.locales.len() == 0u64 && book.dialogues.len() > 0u64 {
+        issues.push(KitIssue.new("locale", "locales"))
+    }
+    for ii in 0u64..book.items.len() {
+        let id = match book.items.key_at(ii) { .Some(k) => k.to_owned(), .None => "" }
+        if book.items.val_at_view(ii) is .Some(it) {
+            if !is_whole(it.limit) || it.limit <= 0i64 || !is_whole(it.start) || it.start > it.limit {
+                issues.push(KitIssue.new("item_bounds", id))
+            }
+        }
+    }
+    for ai in 0u64..book.actions.len() {
+        let id = match book.actions.key_at(ai) { .Some(k) => k.to_owned(), .None => "" }
+        let .Some(a) = book.actions.val_at_view(ai) else { continue }
+        act_check_condition(book, a.when, id, mut issues)
+        act_check_quantities(book, a.cost, "${id}.cost", mut issues)
+        act_check_quantities(book, a.give, "${id}.give", mut issues)
+        for fi in 0u64..a.set_flags.len() {
+            let fl = match a.set_flags.key_at(fi) { .Some(k) => k.to_owned(), .None => "" }
+            if !book.flags.contains(fl) { issues.push(KitIssue.new("flag", "${id}.${fl}")) }
+        }
+        if a.interaction is .Some(rule) {
+            let bad_r = !std.f32.is_finite(rule.radius) || rule.radius <= 0.0f32
+            let bad_d = rule.has_min_dot && !(rule.min_dot >= -1.0f32 && rule.min_dot <= 1.0f32)
+            if bad_r || bad_d { issues.push(KitIssue.new("range", id)) }
+        }
+        if !is_whole(a.cooldown.to_i64()) || !is_whole(a.ttl.to_i64()) || a.ttl == 0u32 {
+            issues.push(KitIssue.new("timing", id))
+        }
+    }
+    for qi in 0u64..book.quests.len() {
+        let id = match book.quests.key_at(qi) { .Some(k) => k.to_owned(), .None => "" }
+        let .Some(q) = book.quests.val_at_view(qi) else { continue }
+        if q.steps.len() == 0u64 || q.steps.len() > ACT_MAX_STEPS {
+            issues.push(KitIssue.new("quest", id))
+        }
+        for si in 0u64..q.steps.len() {
+            act_check_condition(book, q.steps[si], id, mut issues)
+        }
+        if q.reward.len() > 0u64 && !book.actions.contains(q.reward) {
+            issues.push(KitIssue.new("reward", id))
+        }
+    }
+    for di in 0u64..book.dialogues.len() {
+        let id = match book.dialogues.key_at(di) { .Some(k) => k.to_owned(), .None => "" }
+        let .Some(talk) = book.dialogues.val_at_view(di) else { continue }
+        let all = talk.lines.keys_cloned()
+        act_check_names(all.view_of(), mut issues)
+        if !talk.lines.contains(talk.entry) { issues.push(KitIssue.new("entry", id)) }
+        let next_edges = pe_codec.SortedMap.new<Vec<str>>()
+        let prev_edges = pe_codec.SortedMap.new<Vec<str>>()
+        let ends = Vec.new<str>()
+        for li in 0u64..all.len() {
+            let _ = next_edges.insert(all[li].clone(), Vec.new<str>())
+            let _ = prev_edges.insert(all[li].clone(), Vec.new<str>())
+        }
+        for li in 0u64..all.len() {
+            let l_id = all[li]
+            let path = "${id}.${l_id}"
+            let .Some(entry) = talk.lines.get_view(l_id) else { continue }
+            act_check_locale(book, entry.text, path, mut issues)
+            let seen = Vec.new<str>()
+            for ci in 0u64..entry.choices.len() {
+                let ch = entry.choices[ci]
+                if vec_str_contains(seen.view_of(), ch.id) {
+                    issues.push(KitIssue.new("duplicate_choice", "${path}.${ch.id}"))
+                }
+                seen.push(ch.id.clone())
+                act_check_locale(book, ch.label, "${path}.${ch.id}", mut issues)
+                act_check_condition(book, ch.when, "${path}.${ch.id}", mut issues)
+                if ch.action.len() > 0u64 && !book.actions.contains(ch.action) {
+                    issues.push(KitIssue.new("action", "${path}.${ch.id}"))
+                }
+                if ch.next.len() == 0u64 {
+                    ends.push(l_id.clone())
+                } else if !talk.lines.contains(ch.next) {
+                    issues.push(KitIssue.new("target", "${path}.${ch.id}"))
+                } else {
+                    let nv = match next_edges.get_view(l_id) { .Some(v) => vec_str_clone(v.view_of()), .None => Vec.new<str>() }
+                    nv.push(ch.next.clone())
+                    let _ = next_edges.insert(l_id.clone(), move nv)
+                    let pv = match prev_edges.get_view(ch.next) { .Some(v) => vec_str_clone(v.view_of()), .None => Vec.new<str>() }
+                    pv.push(l_id.clone())
+                    let _ = prev_edges.insert(ch.next.clone(), move pv)
+                }
+            }
+            if seen.len() == 0u64 { issues.push(KitIssue.new("empty", path)) }
+            act_check_names(seen.view_of(), mut issues)
+        }
+        let seeds_open = Vec.new<str>(); seeds_open.push(talk.entry.clone())
+        let can_open = bfs_reach(all.view_of(), seeds_open.view_of(), next_edges)
+        let can_leave = bfs_reach(all.view_of(), ends.view_of(), prev_edges)
+        for li in 0u64..all.len() {
+            let l_id = all[li]
+            if !vec_str_contains(can_open.view_of(), l_id) { issues.push(KitIssue.new("unreachable", "${id}.${l_id}")) }
+            if !vec_str_contains(can_leave.view_of(), l_id) { issues.push(KitIssue.new("no_exit", "${id}.${l_id}")) }
+        }
+    }
+    InspectReport.from_issues(move issues)
+}
+
+// ---------------------------------------------------------------------------
+// Core `actions.rules` Operations (Venom v4 `Vec3` Operators/Swizzles + Local Closures)
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn act_initial(book: ActionBook) -> ActionState {
+    let stock = pe_codec.SortedMap.new<i64>()
+    for i in 0u64..book.items.len() {
+        let k = match book.items.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let start = match book.items.val_at_view(i) { .Some(it) => it.start, .None => 0i64 }
+        let _ = stock.insert(move k, start)
+    }
+    let ready = pe_codec.SortedMap.new<u32>()
+    let uses = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..book.actions.len() {
+        let k = match book.actions.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let _ = ready.insert(k.clone(), 0u32)
+        let _ = uses.insert(move k, 0u32)
+    }
+    let quests = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..book.quests.len() {
+        let k = match book.quests.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let _ = quests.insert(move k, 0u32)
+    }
+    ActionState {
+        version: ACT_VERSION
+        stock: move stock
+        flags: map_clone_bool(book.flags)
+        ready: move ready
+        uses: move uses
+        quests: move quests
+        holds: Vec.new<ActionHold>()
+        serial: 0u32
+        talk: ""
+        line: ""
+        turn: 0u32
+        history: Vec.new<ActionHistoryRow>()
+        stamina: 100i64
+        max_stamina: 100i64
+        stamina_regen: 1i64
+        active_action: ""
+        action_start_tick: 0u32
+        combo_last_action: ""
+        combo_expires_tick: 0u32
+        combo_step: 0u32
+        buffer: Vec.new<BufferedInput>()
+        tags: pe_codec.SortedMap.new<bool>()
+    }
+}
+
+@deterministic
+pub fn act_state_header(s: ActionState) -> ActionStateHeader {
+    ActionStateHeader {
+        version: s.version
+        serial: s.serial
+        turn: s.turn
+        active_holds: s.holds.len().to_u32()
+        stamina: s.stamina
+        max_stamina: s.max_stamina
+        combo_step: s.combo_step
+    }
+}
+
+@deterministic
+pub fn act_schema_json(book: ActionBook) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"type\":\"object\",\"properties\":{\"flags\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..book.flags.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(match book.flags.key_at(i) { .Some(k) => k.to_owned(), .None => "" })
+        jb.push_raw("{\"type\":\"boolean\"}")
+    }
+    jb.push_raw("}},\"history\":{\"type\":\"array\",\"maxItems\":1024},\"holds\":{\"type\":\"array\",\"maxItems\":1024},\"line\":{\"type\":\"string\",\"maxLength\":96},\"quests\":{\"type\":\"object\"},\"ready\":{\"type\":\"object\"},\"serial\":{\"type\":\"integer\",\"minimum\":0},\"stock\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..book.items.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(match book.items.key_at(i) { .Some(k) => k.to_owned(), .None => "" })
+        let lim = match book.items.val_at_view(i) { .Some(it) => it.limit, .None => 0i64 }
+        jb.push_raw("{\"type\":\"integer\",\"minimum\":0,\"maximum\":")
+        jb.push_i64(lim)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("}},\"talk\":{\"type\":\"string\",\"maxLength\":96},\"turn\":{\"type\":\"integer\",\"minimum\":0},\"uses\":{\"type\":\"object\"},\"version\":{\"type\":\"integer\",\"enum\":[1]}},\"required\":[\"flags\",\"history\",\"holds\",\"line\",\"quests\",\"ready\",\"serial\",\"stock\",\"talk\",\"turn\",\"uses\",\"version\"]}")
+    jb.into_str()
+}
+
+/// Evaluates `actions.rules` predicate (`all`, `none`, `items`, plus optional state tags).
+@deterministic
+pub fn act_condition(s: ActionState, q: ActionCondition) -> Result<(), KitError> {
+    for i in 0u64..q.all_flags.len() {
+        if !map_get_bool(s.flags, q.all_flags[i], false) {
+            return .Err(KitError.new("requires", q.all_flags[i]))
+        }
+    }
+    for i in 0u64..q.none_flags.len() {
+        if map_get_bool(s.flags, q.none_flags[i], false) {
+            return .Err(KitError.new("excludes", q.none_flags[i]))
+        }
+    }
+    for i in 0u64..q.items.len() {
+        let k = match q.items.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
+        let need = match q.items.val_at_view(i) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+        if map_get_i64(s.stock, k, 0i64) < need {
+            return .Err(KitError.new("missing", k))
+        }
+    }
+    for i in 0u64..q.require_tags.len() {
+        if !map_get_bool(s.tags, q.require_tags[i], false) {
+            return .Err(KitError.new("tag_required", q.require_tags[i]))
+        }
+    }
+    for i in 0u64..q.forbid_tags.len() {
+        if map_get_bool(s.tags, q.forbid_tags[i], false) {
+            return .Err(KitError.new("tag_forbidden", q.forbid_tags[i]))
+        }
+    }
+    .Ok(())
+}
+
+/// Evaluates spatial access using Venom v4 first-class `Vec3` arithmetic and `.xz` swizzle!
+/// Returns `(distance_3d, planar_distance_xz)` on success.
+@deterministic
+pub fn act_access(a: ActionDef, ctx: ActionCtx) -> Result<(f32, f32), KitError> {
+    if a.permission.len() > 0u64 && !vec_str_contains(ctx.permissions.view_of(), a.permission) {
+        return .Err(KitError.new("permission", a.permission))
+    }
+    let .Some(req) = a.interaction else {
+        return .Ok((0.0f32, 0.0f32))
+    }
+    let .Some(t) = ctx.target else { return .Err(KitError.of("target")) }
+    let .Some(origin) = ctx.origin else { return .Err(KitError.of("target")) }
+    if t.id.len() == 0u64 { return .Err(KitError.of("target")) }
+
+    // First-class Venom v4 Vec3 subtraction & `.xz` swizzle!
+    let delta: Vec3 = t.position - origin
+    let dist_sq: f32 = delta.dot(delta)
+    let dist: f32 = std.f32.sqrt(dist_sq)
+    let planar_v: Vec2 = delta.xz
+    let planar: f32 = planar_v.length()
+
+    if !std.f32.is_finite(dist) || dist > req.radius {
+        return .Err(KitError.new("range", t.id))
+    }
+    if req.has_min_dot && dist > 0.0001f32 {
+        let .Some(fwd) = ctx.forward else { return .Err(KitError.new("facing", t.id)) }
+        let fwd_sq = fwd.dot(fwd)
+        let lhs = delta.dot(fwd)
+        let rhs = req.min_dot * dist * std.f32.sqrt(fwd_sq)
+        if fwd_sq < 0.000001f32 || !(lhs >= rhs) {
+            return .Err(KitError.new("facing", t.id))
+        }
+    }
+    if req.sight && (!t.has_observed || t.observed_tick != ctx.tick) {
+        return .Err(KitError.new("unobserved", t.id))
+    }
+    if req.sight && !t.visible {
+        return .Err(KitError.new("blocked", t.id))
+    }
+    .Ok((dist, planar))
+}
+
+/// Computes the active action's current timing phase (`Idle`/`Startup`/`Active`/`Recovery`) at `tick`.
+@deterministic
+pub fn act_current_phase(book: ActionBook, s: ActionState, tick: u32) -> ActionPhase {
+    if s.active_action.len() == 0u64 { return .Idle }
+    let .Some(a) = book.actions.get_view(s.active_action) else { return .Idle }
+    let total = a.startup_ticks + a.active_ticks + a.recovery_ticks
+    if total == 0u32 || tick < s.action_start_tick { return .Idle }
+    let elapsed = tick - s.action_start_tick
+    if elapsed < a.startup_ticks { return .Startup }
+    if elapsed < a.startup_ticks + a.active_ticks { return .Active }
+    if elapsed < total { return .Recovery }
+    .Idle
+}
+
+/// Checks whether an incoming action `next_id` may interrupt/cancel the currently playing action.
+@deterministic
+pub fn act_can_cancel_into(book: ActionBook, s: ActionState, next_id: str, tick: u32) -> bool {
+    let phase = act_current_phase(book, s, tick)
+    if phase is .Idle { return true }
+    let .Some(cur) = book.actions.get_view(s.active_action) else { return true }
+    let is_combo = vec_str_contains(cur.combo_next.view_of(), next_id)
+    match phase {
+        .Idle => true
+        .Startup => false
+        .Active => cur.cancel_in_active || is_combo
+        .Recovery => cur.cancel_in_recovery || is_combo
+    }
+}
+
+/// Evaluates whether action `id` is available at `ctx.tick`, honoring active holds,
+/// cooldowns, once-only flags, stamina cost, cancel windows, and capacity limits.
+@deterministic
+pub fn act_available(
+    book: ActionBook,
+    s: ActionState,
+    id: str,
+    ctx: ActionCtx,
+    ignore_token: u32,
+) -> Result<(f32, f32), KitError> {
+    kit_charge_fuel(4u64)
+    let .Some(a) = book.actions.get_view(id) else { return .Err(KitError.new("action", id)) }
+    let dists = act_access(a, ctx)?
+    act_condition(s, a.when)?
+    if a.once && map_get_u32(s.uses, id, 0u32) > 0u32 {
+        return .Err(KitError.new("already_used", id))
+    }
+    if ctx.tick < map_get_u32(s.ready, id, 0u32) {
+        return .Err(KitError.new("cooldown", id))
+    }
+    if a.stamina_cost > 0i64 && s.stamina < a.stamina_cost {
+        return .Err(KitError.new("stamina", id))
+    }
+    if !act_can_cancel_into(book, s, id, ctx.tick) {
+        return .Err(KitError.new("busy", s.active_action))
+    }
+    let free = map_clone_i64(s.stock)
+    let promised = map_clone_i64(s.stock)
+    for hi in 0u64..s.holds.len() {
+        let h = s.holds[hi]
+        if h.token == ignore_token || h.until <= ctx.tick { continue }
+        if h.id == id && (a.once || a.cooldown > 0u32) {
+            return .Err(KitError.new("reserved", id))
+        }
+        if book.actions.get_view(h.id) is .Some(pending) {
+            for ci in 0u64..pending.cost.len() {
+                let k = match pending.cost.key_at(ci) { .Some(kv) => kv.to_owned(), .None => "" }
+                let c = match pending.cost.val_at_view(ci) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+                let _ = free.insert(k.clone(), map_get_i64(free, k, 0i64) - c)
+            }
+            for gi in 0u64..pending.give.len() {
+                let k = match pending.give.key_at(gi) { .Some(kv) => kv.to_owned(), .None => "" }
+                let g = match pending.give.val_at_view(gi) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+                let pc = map_get_i64(pending.cost, k, 0i64)
+                let net = if g > pc { g - pc } else { 0i64 }
+                let _ = promised.insert(k.clone(), map_get_i64(promised, k, 0i64) + net)
+            }
+        }
+    }
+    for ci in 0u64..a.cost.len() {
+        let k = match a.cost.key_at(ci) { .Some(kv) => kv.to_owned(), .None => "" }
+        let c = match a.cost.val_at_view(ci) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+        if map_get_i64(free, k, 0i64) < c {
+            return .Err(KitError.new("insufficient", k))
+        }
+    }
+    for gi in 0u64..a.give.len() {
+        let k = match a.give.key_at(gi) { .Some(kv) => kv.to_owned(), .None => "" }
+        let g = match a.give.val_at_view(gi) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+        let c = map_get_i64(a.cost, k, 0i64)
+        let lim = match book.items.get_view(k) { .Some(it) => it.limit, .None => 0i64 }
+        if map_get_i64(promised, k, 0i64) + g - c > lim {
+            return .Err(KitError.new("capacity", k))
+        }
+    }
+    .Ok(dists)
+}
+
+/// Ranks interactable targets deterministically using a Venom v4 block-scoped local closure
+/// (`ok` first, then `priority` desc, `distance` asc, `id` lexicographically asc).
+@deterministic
+pub fn act_rank(book: ActionBook, s: ActionState, base_ctx: ActionCtx, targets: [ActionTarget]) -> ActionRankResult {
+    let rows = Vec.with_capacity<ActionRankRow>(targets.len())
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        let ctx = ActionCtx {
+            tick: base_ctx.tick
+            permissions: vec_str_clone(base_ctx.permissions.view_of())
+            origin: base_ctx.origin
+            forward: base_ctx.forward
+            target: .Some(t.clone_target())
+        }
+        match act_available(book, s, t.action, ctx, 0u32) {
+            .Ok((dist, planar)) => rows.push(ActionRankRow {
+                ok: true, reason: "", detail: "", id: t.id.clone(),
+                priority: t.priority, action: t.action.clone(), distance: dist, planar_distance: planar,
+            })
+            .Err(e) => rows.push(ActionRankRow {
+                ok: false, reason: e.reason, detail: e.id, id: t.id.clone(),
+                priority: t.priority, action: t.action.clone(), distance: 0.0f32, planar_distance: 0.0f32,
+            })
+        }
+    }
+    // Venom v4 block-scoped non-escaping local closure for deterministic row ordering!
+    let comes_before = |a: ActionRankRow, b: ActionRankRow| -> bool {
+        if a.ok != b.ok { return a.ok }
+        if a.priority != b.priority { return a.priority > b.priority }
+        if a.distance != b.distance { return a.distance < b.distance }
+        pe_codec.cmp_str_bytes(a.id, b.id) is .Less
+    }
+    let n = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && comes_before(rows[j], rows[j - 1u64]) {
+            rows.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let selected: Option<str> = if rows.len() > 0u64 && rows[0u64].ok { .Some(rows[0u64].id.clone()) } else { .None }
+    ActionRankResult { selected: move selected, rows: move rows }
+}
+
+@deterministic
+priv fn act_apply(book: ActionBook, mut s: ActionState, id: str, tick: u32) {
+    let .Some(a) = book.actions.get_view(id) else { return }
+    for ci in 0u64..a.cost.len() {
+        let k = match a.cost.key_at(ci) { .Some(kv) => kv.to_owned(), .None => "" }
+        let c = match a.cost.val_at_view(ci) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+        let _ = s.stock.insert(k.clone(), map_get_i64(s.stock, k, 0i64) - c)
+    }
+    for gi in 0u64..a.give.len() {
+        let k = match a.give.key_at(gi) { .Some(kv) => kv.to_owned(), .None => "" }
+        let g = match a.give.val_at_view(gi) { .Some(vv) => vv.to_owned(), .None => 0i64 }
+        let _ = s.stock.insert(k.clone(), map_get_i64(s.stock, k, 0i64) + g)
+    }
+    for fi in 0u64..a.set_flags.len() {
+        let fl = match a.set_flags.key_at(fi) { .Some(kv) => kv.to_owned(), .None => "" }
+        let fv = match a.set_flags.val_at_view(fi) { .Some(vv) => vv.to_owned(), .None => false }
+        let _ = s.flags.insert(move fl, fv)
+    }
+    if a.stamina_cost > 0i64 {
+        s.stamina = if s.stamina > a.stamina_cost { s.stamina - a.stamina_cost } else { 0i64 }
+    }
+    for ti in 0u64..a.add_tags.len() { let _ = s.tags.insert(a.add_tags[ti].clone(), true) }
+    for ti in 0u64..a.remove_tags.len() { let _ = s.tags.remove(a.remove_tags[ti]) }
+
+    // Update combo chain progression if this action links from `combo_last_action` within window
+    let chained = false
+    if s.combo_last_action.len() > 0u64 && tick <= s.combo_expires_tick {
+        if book.actions.get_view(s.combo_last_action) is .Some(prev) {
+            if vec_str_contains(prev.combo_next.view_of(), id) {
+                chained = true
+            }
+        }
+    }
+    s.combo_step = if chained { s.combo_step + 1u32 } else { 1u32 }
+    s.combo_last_action = id.clone()
+    let total_frames = a.startup_ticks + a.active_ticks + a.recovery_ticks
+    if total_frames > 0u32 {
+        s.active_action = id.clone()
+        s.action_start_tick = tick
+    }
+    s.combo_expires_tick = tick + total_frames + a.combo_window_ticks
+
+    let _ = s.uses.insert(id.clone(), map_get_u32(s.uses, id, 0u32) + 1u32)
+    let _ = s.ready.insert(id.clone(), tick + a.cooldown)
+}
+
+/// Reserves capacity and cooldown for an action, returning a bounded TTL hold token.
+@deterministic
+pub fn act_reserve(book: ActionBook, mut s: ActionState, id: str, ctx: ActionCtx) -> Result<ActionHold, KitError> {
+    let _ = act_available(book, s, id, ctx, 0u32)?
+    let kept = Vec.with_capacity<ActionHold>(s.holds.len())
+    for i in 0u64..s.holds.len() {
+        if s.holds[i].until > ctx.tick { kept.push(s.holds[i].clone_hold()) }
+    }
+    s.holds = move kept
+    if s.holds.len() >= ACT_MAX_HOLDS { return .Err(KitError.new("busy", id)) }
+    let ttl = match book.actions.get_view(id) { .Some(a) => a.ttl, .None => 90u32 }
+    let target_id = match ctx.target { .Some(t) => t.id.clone(), .None => "" }
+    s.serial += 1u32
+    let h = ActionHold { token: s.serial, id: id.clone(), target: move target_id, until: ctx.tick + ttl }
+    s.holds.push(h.clone_hold())
+    .Ok(move h)
+}
+
+/// Commits (`cancel == false`) or cancels (`cancel == true`) a previously reserved action hold.
+@deterministic
+pub fn act_settle(
+    book: ActionBook,
+    mut s: ActionState,
+    token: u32,
+    ctx: ActionCtx,
+    cancel: bool,
+) -> Result<ActionSettleReply, KitError> {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..s.holds.len() {
+        if s.holds[i].token == token { found_idx = .Some(i); break }
+    }
+    let .Some(idx) = found_idx else { return .Err(KitError.of("stale")) }
+    let h = s.holds[idx].clone_hold()
+    if !cancel {
+        if h.until <= ctx.tick { return .Err(KitError.new("expired", h.id)) }
+        let cur_target = match ctx.target { .Some(t) => t.id.clone(), .None => "" }
+        if h.target != cur_target { return .Err(KitError.new("target_changed", h.id)) }
+        let _ = act_available(book, s, h.id, ctx, token)?
+        act_apply(book, mut s, h.id, ctx.tick)
+    }
+    let kept = Vec.with_capacity<ActionHold>(s.holds.len() - 1u64)
+    for i in 0u64..s.holds.len() {
+        if s.holds[i].token != token { kept.push(s.holds[i].clone_hold()) }
+    }
+    s.holds = move kept
+    .Ok(ActionSettleReply { token, action: h.id, cancelled: cancel })
+}
+
+/// Immediately executes an action (shorthand for direct gameplay triggers & combo chains).
+@deterministic
+pub fn act_execute(book: ActionBook, mut s: ActionState, id: str, ctx: ActionCtx) -> Result<(), KitError> {
+    let _ = act_available(book, s, id, ctx, 0u32)?
+    act_apply(book, mut s, id, ctx.tick)
+    .Ok(())
+}
+
+/// Queues a buffered action input that will execute as soon as a cancel/ready window opens.
+@deterministic
+pub fn act_buffer_input(mut s: ActionState, action: str, target: str, tick: u32, window_ticks: u32) {
+    s.buffer.push(BufferedInput {
+        action: action.clone()
+        target: target.clone()
+        queued_tick: tick
+        expires_tick: tick + window_ticks
+    })
+}
+
+/// Advances one fixed gameplay tick: regenerates stamina, expires stale holds/buffers,
+/// clears completed active actions, and fires the oldest valid buffered input!
+@deterministic
+pub fn act_tick(book: ActionBook, mut s: ActionState, ctx: ActionCtx) -> Option<str> {
+    kit_charge_fuel(3u64)
+    if s.stamina < s.max_stamina {
+        let next_st = s.stamina + s.stamina_regen
+        s.stamina = if next_st > s.max_stamina { s.max_stamina } else { next_st }
+    }
+    // Expire active action once recovery finishes
+    if s.active_action.len() > 0u64 && (act_current_phase(book, s, ctx.tick) is .Idle) {
+        s.active_action = ""
+    }
+    // Prune expired buffered inputs and fire the first executable one
+    let fired: Option<str> = .None
+    let kept = Vec.new<BufferedInput>()
+    for i in 0u64..s.buffer.len() {
+        let b = s.buffer[i]
+        if b.expires_tick < ctx.tick { continue }
+        if fired is .None {
+            if act_available(book, s, b.action, ctx, 0u32) is .Ok(_) {
+                act_apply(book, mut s, b.action, ctx.tick)
+                fired = .Some(b.action.clone())
+                continue
+            }
+        }
+        kept.push(b.clone_buf())
+    }
+    s.buffer = move kept
+    fired
+}
+
+/// Advances an `actions.rules` quest step and applies its reward action on completion.
+@deterministic
+pub fn act_advance(book: ActionBook, mut s: ActionState, id: str, ctx: ActionCtx) -> Result<ActionAdvanceReply, KitError> {
+    let .Some(q) = book.quests.get_view(id) else { return .Err(KitError.new("quest", id)) }
+    let n = map_get_u32(s.quests, id, 0u32)
+    if n.to_u64() >= q.steps.len() { return .Err(KitError.new("completed", id)) }
+    act_condition(s, q.steps[n.to_u64()])?
+    let is_final = (n.to_u64() + 1u64) == q.steps.len()
+    if is_final && q.reward.len() > 0u64 {
+        let _ = act_available(book, s, q.reward, ctx, 0u32)?
+        act_apply(book, mut s, q.reward, ctx.tick)
+    }
+    let _ = s.quests.insert(id.clone(), n + 1u32)
+    .Ok(ActionAdvanceReply { index: n + 1u32, completed: is_final })
+}
+
+@deterministic
+pub fn act_open_dialogue(book: ActionBook, mut s: ActionState, id: str) -> Result<(u32, str), KitError> {
+    let .Some(t) = book.dialogues.get_view(id) else { return .Err(KitError.new("dialogue", id)) }
+    s.talk = id.clone()
+    s.line = t.entry.clone()
+    s.turn += 1u32
+    .Ok((s.turn, s.line.clone()))
+}
+
+@deterministic
+priv fn act_choice_state(book: ActionBook, s: ActionState, ch: ActionDlgChoice, ctx: ActionCtx) -> Result<(), KitError> {
+    act_condition(s, ch.when)?
+    if ch.action.len() == 0u64 { return .Ok(()) }
+    let _ = act_available(book, s, ch.action, ctx, 0u32)?
+    .Ok(())
+}
+
+@deterministic
+pub fn act_dialogue_view(book: ActionBook, s: ActionState, locale: str, ctx: ActionCtx) -> Result<ActionDlgView, KitError> {
+    if s.talk.len() == 0u64 { return .Err(KitError.of("closed")) }
+    let .Some(loc) = book.locales.get_view(locale) else { return .Err(KitError.new("locale", locale)) }
+    let .Some(talk) = book.dialogues.get_view(s.talk) else { return .Err(KitError.new("dialogue", s.talk)) }
+    let .Some(line) = talk.lines.get_view(s.line) else { return .Err(KitError.new("line", s.line)) }
+    let choices = Vec.with_capacity<ActionDlgChoiceView>(line.choices.len())
+    for ci in 0u64..line.choices.len() {
+        let ch = line.choices[ci]
+        let (ok, reason) = match act_choice_state(book, s, ch, ctx) {
+            .Ok(()) => (true, "")
+            .Err(e) => (false, e.reason)
+        }
+        choices.push(ActionDlgChoiceView {
+            id: ch.id.clone(), label: map_get_str(loc, ch.label, ""), enabled: ok, reason: move reason,
+        })
+    }
+    .Ok(ActionDlgView {
+        turn: s.turn, id: s.line.clone(), text: map_get_str(loc, line.text, ""), choices: move choices,
+    })
+}
+
+@deterministic
+pub fn act_choose(
+    book: ActionBook,
+    mut s: ActionState,
+    choice_id: str,
+    turn: u32,
+    ctx: ActionCtx,
+) -> Result<(u32, ActionHistoryRow), KitError> {
+    if s.talk.len() == 0u64 || s.turn != turn { return .Err(KitError.of("stale")) }
+    let .Some(talk) = book.dialogues.get_view(s.talk) else { return .Err(KitError.of("stale")) }
+    let .Some(line) = talk.lines.get_view(s.line) else { return .Err(KitError.of("stale")) }
+    let found_idx: Option<u64> = .None
+    for ci in 0u64..line.choices.len() {
+        if line.choices[ci].id == choice_id { found_idx = .Some(ci); break }
+    }
+    let .Some(ci) = found_idx else { return .Err(KitError.new("choice", choice_id)) }
+    let ch = line.choices[ci]
+    act_choice_state(book, s, ch, ctx)?
+    if ch.action.len() > 0u64 { act_apply(book, mut s, ch.action, ctx.tick) }
+    let tr = ActionHistoryRow {
+        tick: ctx.tick, talk: s.talk.clone(), line: s.line.clone(),
+        choice: choice_id.clone(), next: ch.next.clone(),
+    }
+    s.history.push(tr.clone_row())
+    if s.history.len() > ACT_MAX_HISTORY {
+        let kept = Vec.with_capacity<ActionHistoryRow>(ACT_MAX_HISTORY)
+        for hi in 1u64..s.history.len() { kept.push(s.history[hi].clone_row()) }
+        s.history = move kept
+    }
+    s.line = tr.next.clone()
+    if s.line.len() == 0u64 { s.talk = "" }
+    s.turn += 1u32
+    .Ok((s.turn, move tr))
+}
+
+@deterministic
+pub fn act_state_to_json(s: ActionState) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"comboStep\":")
+    jb.push_u32(s.combo_step)
+    jb.push_raw(",\"flags\":{")
+    for i in 0u64..s.flags.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(match s.flags.key_at(i) { .Some(k) => k.to_owned(), .None => "" })
+        jb.push_bool(match s.flags.val_at_view(i) { .Some(v) => v.to_owned(), .None => false })
+    }
+    jb.push_raw("},\"holds\":[")
+    for i in 0u64..s.holds.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"id\":")
+        jb.push_str(s.holds[i].id)
+        jb.push_raw(",\"target\":")
+        jb.push_str(s.holds[i].target)
+        jb.push_raw(",\"token\":")
+        jb.push_u32(s.holds[i].token)
+        jb.push_raw(",\"until\":")
+        jb.push_u32(s.holds[i].until)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("],\"line\":")
+    jb.push_str(s.line)
+    jb.push_raw(",\"quests\":{")
+    for i in 0u64..s.quests.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(match s.quests.key_at(i) { .Some(k) => k.to_owned(), .None => "" })
+        jb.push_u32(match s.quests.val_at_view(i) { .Some(v) => v.to_owned(), .None => 0u32 })
+    }
+    jb.push_raw("},\"ready\":{")
+    for i in 0u64..s.ready.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(match s.ready.key_at(i) { .Some(k) => k.to_owned(), .None => "" })
+        jb.push_u32(match s.ready.val_at_view(i) { .Some(v) => v.to_owned(), .None => 0u32 })
+    }
+    jb.push_raw("},\"serial\":")
+    jb.push_u32(s.serial)
+    jb.push_raw(",\"stamina\":")
+    jb.push_i64(s.stamina)
+    jb.push_raw(",\"stock\":{")
+    for i in 0u64..s.stock.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(match s.stock.key_at(i) { .Some(k) => k.to_owned(), .None => "" })
+        jb.push_i64(match s.stock.val_at_view(i) { .Some(v) => v.to_owned(), .None => 0i64 })
+    }
+    jb.push_raw("},\"talk\":")
+    jb.push_str(s.talk)
+    jb.push_raw(",\"turn\":")
+    jb.push_u32(s.turn)
+    jb.push_raw(",\"uses\":{")
+    for i in 0u64..s.uses.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(match s.uses.key_at(i) { .Some(k) => k.to_owned(), .None => "" })
+        jb.push_u32(match s.uses.val_at_view(i) { .Some(v) => v.to_owned(), .None => 0u32 })
+    }
+    jb.push_raw("},\"version\":")
+    jb.push_u32(s.version)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Port of `kits/actions/example.json`
+// ---------------------------------------------------------------------------
+
+@deterministic
+pub fn act_example_book() -> ActionBook {
+    let b = ActionBook.new()
+    let _ = b.items.insert("tokens", ActionItemDef { limit: 20i64, start: 4i64 })
+    let _ = b.items.insert("paper", ActionItemDef { limit: 2i64, start: 0i64 })
+    let _ = b.items.insert("ticket", ActionItemDef { limit: 1i64, start: 0i64 })
+    let _ = b.items.insert("stamp", ActionItemDef { limit: 3i64, start: 0i64 })
+    let _ = b.flags.insert("sealed", false)
+    let _ = b.flags.insert("signed", false)
+
+    // order
+    let order = ActionDef.new()
+    order.interaction = .Some(InteractionRule { radius: 3.5f32, has_min_dot: true, min_dot: 0.6f32, sight: true })
+    order.permission = "print"
+    order.ttl = 12u32
+    let _ = order.cost.insert("tokens", 3i64)
+    let _ = order.give.insert("paper", 1i64)
+    let _ = b.actions.insert("order", move order)
+
+    // seal
+    let seal = ActionDef.new()
+    let _ = seal.when.items.insert("paper", 1i64)
+    let _ = seal.give.insert("stamp", 1i64)
+    seal.cooldown = 10u32
+    let _ = seal.set_flags.insert("sealed", true)
+    let _ = b.actions.insert("seal", move seal)
+
+    // sign
+    let sign = ActionDef.new()
+    sign.once = true
+    sign.when.all_flags.push("sealed")
+    let _ = sign.cost.insert("paper", 1i64)
+    let _ = sign.give.insert("ticket", 1i64)
+    let _ = sign.set_flags.insert("signed", true)
+    let _ = b.actions.insert("sign", move sign)
+
+    // refund
+    let refund = ActionDef.new()
+    let _ = refund.give.insert("tokens", 4i64)
+    let _ = b.actions.insert("refund", move refund)
+
+    // permit quest
+    let step1 = ActionCondition.empty(); step1.all_flags.push("sealed")
+    let step2 = ActionCondition.empty(); step2.all_flags.push("signed")
+    let steps = Vec.new<ActionCondition>(); steps.push(move step1); steps.push(move step2)
+    let _ = b.quests.insert("permit", ActionQuestDef { steps: move steps, reward: "refund" })
+
+    // office dialogue
+    let lines = pe_codec.SortedMap.new<ActionDlgLine>()
+    let wc = Vec.new<ActionDlgChoice>()
+    let offer_w = ActionCondition.empty(); offer_w.all_flags.push("sealed")
+    wc.push(ActionDlgChoice { id: "offer", label: "handOver", when: move offer_w, action: "", next: "review" })
+    wc.push(ActionDlgChoice { id: "leave", label: "goodbye", when: ActionCondition.empty(), action: "", next: "" })
+    let _ = lines.insert("welcome", ActionDlgLine { text: "clerk", choices: move wc })
+
+    let rc = Vec.new<ActionDlgChoice>()
+    rc.push(ActionDlgChoice { id: "accept", label: "take", when: ActionCondition.empty(), action: "sign", next: "" })
+    rc.push(ActionDlgChoice { id: "back", label: "return", when: ActionCondition.empty(), action: "", next: "welcome" })
+    let _ = lines.insert("review", ActionDlgLine { text: "ready", choices: move rc })
+    let _ = b.dialogues.insert("office", ActionDlgDef { entry: "welcome", lines: move lines })
+
+    let en = pe_codec.SortedMap.new<str>()
+    let _ = en.insert("clerk", "Have you stamped the form?")
+    let _ = en.insert("handOver", "Pass the form")
+    let _ = en.insert("goodbye", "Leave")
+    let _ = en.insert("ready", "It’s signed.")
+    let _ = en.insert("take", "Take your ticket")
+    let _ = en.insert("return", "Go back")
+    let _ = b.locales.insert("en", move en)
+
+    let es = pe_codec.SortedMap.new<str>()
+    let _ = es.insert("clerk", "¿Has sellado el formulario?")
+    let _ = es.insert("handOver", "Entregar el formulario")
+    let _ = es.insert("goodbye", "Salir")
+    let _ = es.insert("ready", "Ya está firmado.")
+    let _ = es.insert("take", "Recoger el billete")
+    let _ = es.insert("return", "Volver")
+    let _ = b.locales.insert("es", move es)
+
+    b
+}

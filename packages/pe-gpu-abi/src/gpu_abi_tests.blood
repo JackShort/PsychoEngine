@@ -1,0 +1,114 @@
+/// Unit tests for `pe-gpu-abi`: verifies all 36 WebGPU opcodes, `@derive(abi.C, abi.Wgsl)`
+/// layout parity, `pkg/gpu` `RowLayout`/`LeaseTracker`/`FrameRing` integration, and worker codecs.
+namespace pe_gpu_abi
+
+test "frame_header_and_uniforms_abi_c_and_wgsl_layouts" {
+    assert std.mem.size_of<FrameHeader>() == 48u64
+    assert std.mem.align_of<FrameHeader>() == 4u64
+    let fh_none: Option<FrameHeader> = .None
+    let fh_wgsl = abi.Wgsl.wgsl_decl(fh_none)
+    let fh_c = abi.C.c_decl(fh_none)
+    assert fh_wgsl.contains("// abi: size=48 align=4")
+    assert fh_wgsl.contains("abi_version: u32")
+    assert fh_wgsl.contains("checksum: u32")
+    assert fh_c.contains("_Static_assert(sizeof(FrameHeader) == 48")
+
+    assert std.mem.size_of<FrameUniforms>() == 80u64
+    let fu_none: Option<FrameUniforms> = .None
+    let fu_wgsl = abi.Wgsl.wgsl_decl(fu_none)
+    assert fu_wgsl.contains("// abi: size=80 align=4")
+    assert fu_wgsl.contains("mvp: array<f32, 16>")
+}
+
+test "all_36_opcodes_encode_validate_and_cover_1_through_36" {
+    let dev = GpuDevice.new(1280u32, 720u32, 1u64)
+    let hdr = encode_all_36_opcodes_demo(mut dev)?
+    assert hdr.abi_version == ABI_VERSION
+    assert hdr.frame_num == 1u32
+    assert hdr.draw_calls == 4u32
+    assert hdr.compute_dispatches == 1u32
+    assert hdr.readback_count == 1u32
+    assert hdr.error_scope_count == 1u32
+
+    let cmds = dev.stream.cmds.view_of()
+    let validated = validate_command_words(cmds)
+    assert validated is .Some(cnt) && cnt == hdr.cmd_count
+
+    // Verify EVERY SINGLE opcode 1..=36 appeared in the encoded command stream!
+    let seen: [bool; 37] = [false; 37]
+    let ip: u64 = 0u64
+    while ip < cmds.len() {
+        let word0 = cmds[ip]
+        let op = word0 & 0xffffu32
+        let words = (word0 >> 16u32).to_u64()
+        assert op >= 1u32 && op <= OPCODE_COUNT
+        seen[op.to_u64()] = true
+        ip += words
+    }
+    for op in 1u64..37u64 {
+        assert seen[op]
+    }
+}
+
+test "deferred_lease_destruction_via_pkg_gpu_lease_tracker_and_frame_ring" {
+    let dev = GpuDevice.new(640u32, 480u32, 7u64)
+    dev.begin_frame()
+    let buf = dev.create_buffer("leased", gpu.BufferDesc {
+        size: 256u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_COPY_DST),
+    })?
+    let enc = CommandEncoder.new()
+    enc.clear_buffer(buf, 0u32, 256u32)
+    let fence = dev.queue_submit(enc)?
+
+    // Retire while in flight: lease must NOT emit OP_DESTROY_RESOURCE yet!
+    let count_before = dev.stream.cmd_count
+    assert dev.retire_resource(buf.lease)
+    assert dev.stream.cmd_count == count_before
+
+    // Completing the fence releases the lease and emits OP_DESTROY_RESOURCE!
+    assert dev.complete_fence(fence)
+    assert dev.stream.cmd_count == count_before + 1u32
+    assert dev.leases.live_count() == 0u64
+}
+
+test "worker_prepare_tile_virtual_page_and_background_two_phase_abi" {
+    // 1. prepare_tile (16x16 RGBA8 -> 16B MLB1 + 8x8 RGBA8 = 272 B)
+    let rgba = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    for i in 0u64..256u64 {
+        rgba[i * 4u64] = 40u8
+        rgba[i * 4u64 + 1u64] = 120u8
+        rgba[i * 4u64 + 2u64] = 200u8
+        rgba[i * 4u64 + 3u64] = 255u8
+    }
+    let empty: [u8; 0] = []
+    let need_tile = prepare_tile_into(rgba.view_of(), 2u32, 16u32, mut empty)
+    assert need_tile == 272i64
+    let out_tile = Vec.filled<u8>(272u64, 0u8)
+    let wrote_tile = prepare_tile_into(rgba.view_of(), 2u32, 16u32, mut out_tile.items.slice_mut(0u64, 272u64))
+    assert wrote_tile == 272i64
+    assert out_tile[0u64] == 77u8 && out_tile[1u64] == 76u8 && out_tile[2u64] == 66u8 && out_tile[3u64] == 49u8
+    assert out_tile[16u64] == 40u8 && out_tile[17u64] == 120u8 && out_tile[18u64] == 200u8 && out_tile[19u64] == 255u8
+
+    // 2. prepare_virtual_page (16 slots * 32B = 512B, mask 0b101 = 2 tiles -> 16 + 64 = 80B)
+    let page = Vec.filled<u8>(512u64, 0u8)
+    for s in 0u64..16u64 {
+        for j in 0u64..32u64 { page[s * 32u64 + j] = (s + 1u64).to_u8() }
+    }
+    let need_vp = prepare_virtual_page_into(page.view_of(), 0x5u32, 3u32, mut empty)
+    assert need_vp == 80i64
+    let out_vp = Vec.filled<u8>(80u64, 0u8)
+    let wrote_vp = prepare_virtual_page_into(page.view_of(), 0x5u32, 3u32, mut out_vp.items.slice_mut(0u64, 80u64))
+    assert wrote_vp == 80i64
+    assert out_vp[0u64] == 77u8 && out_vp[1u64] == 86u8 && out_vp[2u64] == 80u8 && out_vp[3u64] == 49u8
+    assert out_vp[16u64] == 1u8 && out_vp[48u64] == 3u8
+
+    // 3. prepare_background
+    let bg_in: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let need_bg = prepare_background_into(bg_in, mut empty)
+    assert need_bg == 24i64
+    let out_bg = Vec.filled<u8>(24u64, 0u8)
+    let wrote_bg = prepare_background_into(bg_in, mut out_bg.items.slice_mut(0u64, 24u64))
+    assert wrote_bg == 24i64
+    assert out_bg[0u64] == 77u8 && out_bg[1u64] == 66u8 && out_bg[2u64] == 71u8 && out_bg[3u64] == 49u8
+    assert out_bg[16u64] == 1u8 && out_bg[23u64] == 8u8
+}

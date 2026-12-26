@@ -1,0 +1,129 @@
+/// Detached floating `ocean.Piece` bodies (`plugins/ocean/src/piece.rs`).
+/// Receives incident waves and wakes without consuming a vessel wake slot.
+namespace pe_ocean
+
+pub const PIECE_COLUMN: u32 = 8u32
+pub const PIECE_UNSUPPORTED: u32 = 9u32
+pub const PIECE_INVALID: u32 = 10u32
+
+@deterministic
+pub fn read_piece(cfg: PieceComponent) -> SolvedHull {
+    SolvedHull {
+        custom: false
+        columns: [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 12]
+        heights: [0.0f32; 12]
+        area: 0.0f32
+        density: cfg.density
+        drag: cfg.drag
+        lift: [0.0f32, 0.0f32]
+        damping: cfg.damping
+        friction: cfg.friction
+        spin: cfg.spin
+        ballast: 0.0f32
+        wake: 0.0f32
+    }
+}
+
+@deterministic
+pub fn piece_prepare(col: [f32; 4], half: [f32; 3], mut bounds: [[f32; 3]; 3]) -> Option<u32> {
+    let x = col[0u64]
+    let y = col[1u64]
+    let z = col[2u64]
+    let volume = col[3u64]
+    let a = half[0u64]
+    let d = half[1u64]
+    let c = half[2u64]
+    if std.f32.abs(x) > 1000.0f32
+        || std.f32.abs(y) > 1000.0f32
+        || std.f32.abs(z) > 1000.0f32
+        || a < 1.0e-5f32 || d < 1.0e-5f32 || c < 1.0e-5f32
+        || volume < 1.0e-8f32
+        || volume > 8.001f32 * a * d * c
+        || volume < (2.0f32 * HYDRO_MIN_AREA) * d
+    {
+        return .Some(PIECE_INVALID)
+    }
+    let k = sqrt_f32(volume / (8.0f32 * a * d * c))
+    bounds[0u64] = [x, y, z]
+    bounds[1u64] = [a * k, d, c * k]
+    .Some(PIECE_COLUMN)
+}
+
+@deterministic
+pub fn piece_shape_mode(b: HydroBodyView, cfg: PieceComponent, mut bounds: [[f32; 3]; 3]) -> Option<u32> {
+    if !(b.kind is .Dynamic) {
+        return .Some(PIECE_UNSUPPORTED)
+    }
+    if cfg.model == 0u32 {
+        return if b.shape is .Convex { .. } { .None } else { .Some(PIECE_UNSUPPORTED) }
+    }
+    piece_prepare(cfg.column, cfg.half_extents, mut bounds)
+}
+
+priv fn clear_piece_diag(status: u32) -> PieceDiagnostics {
+    let d = PieceDiagnostics.zero()
+    d.geometry = status
+    d
+}
+
+pub fn solve_pieces(
+    frame: StepFrame,
+    world: HydroWorld,
+    hulls: pe_codec.SortedMap<HullEntry>,
+    mut pieces: pe_codec.SortedMap<PieceEntry>,
+    piece_parts: pe_codec.SortedMap<PiecePartsComponent>,
+    mut wrenches: Vec<NamedWrench>,
+    receiving: |u64, [f32; 3], [f32; 2]| -> DipoleSet,
+    sample: |DipoleSet, [f32; 3]| -> WaveSample,
+) fails { OceanError } {
+    if pieces.len() > MAX_SAFE_COUNT {
+        fail ocean_err("ocean piece count exceeds safe limit")
+    }
+    let ids = pieces.keys_cloned()
+    for pi in 0u64..ids.len() {
+        let id = ids[pi]
+        if hulls.contains(id) {
+            fail ocean_err("entity cannot have both ocean.Hull and ocean.Piece")
+        }
+        let .Some(entry) = pieces.get_cloned(id) else { continue }
+        let .Some(body) = world.get_cloned(id) else {
+            entry.diag = clear_piece_diag(PIECE_UNSUPPORTED)
+            let _ = pieces.insert(id.clone(), entry)
+            continue
+        }
+        let b = HydroBodyView.from_body(id, body)
+        if !b.enabled {
+            entry.diag = clear_piece_diag(0u32)
+            let _ = pieces.insert(id.clone(), entry)
+            continue
+        }
+        if b.shape is .Compound { .. } {
+            if !(b.kind is .Dynamic) {
+                entry.diag = clear_piece_diag(PIECE_UNSUPPORTED)
+                let _ = pieces.insert(id.clone(), entry)
+            } else {
+                let parts_opt = piece_parts.get_cloned(id)
+                let (status, wrench_opt, diag) = compound_solve(mut b, entry.config, parts_opt, frame, receiving, sample)
+                if status != 0u32 {
+                    entry.diag = clear_piece_diag(status)
+                } else {
+                    entry.diag = diag
+                    if wrench_opt is .Some(w) {
+                        wrenches.push(NamedWrench { id: id.clone(), wrench: w })
+                    }
+                }
+                let _ = pieces.insert(id.clone(), entry)
+            }
+            continue
+        }
+        let bounds: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32]; 3]
+        let mode = piece_shape_mode(b, entry.config, mut bounds)
+        let h = read_piece(entry.config)
+        let out = hydro_solve_body(mut b, false, mut h, mode, mut bounds, frame, receiving, sample)
+        entry.diag = out.piece_diag
+        let _ = pieces.insert(id.clone(), entry)
+        if out.wrench is .Some(w) {
+            wrenches.push(NamedWrench { id: id.clone(), wrench: w })
+        }
+    }
+}

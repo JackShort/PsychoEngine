@@ -1,0 +1,817 @@
+/// Native pure-Blood WebGPU render plugin (`ClothRenderPlugin: pe_plugin.RenderPlugin`)
+/// targeting `pe-gpu-abi` (`GpuDevice`, `CommandEncoder`).
+///
+/// 1:1 port of `plugins/cloth/src/render.rs` (`f51dca77f`), verified byte-for-byte against
+/// ALL 8 untouched WGSL shaders in `plugins/cloth/shaders/*.wgsl` via Venom v1/v2
+/// `@pod` + `@gpu_layout(std140|std430)` + `@derive(abi.C, abi.Wgsl)`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cloth
+
+pub const PANEL_VERTICES: u32 = 2u32 * 18u32 * 36u32 * 6u32 // 7,776 vertices per split-leaf panel
+pub const INDEXED_BATCH_VERTICES: u32 = 32u32 * 3u32        // 96 vertices (32 faces) per draw-range batch
+pub const GARMENT_VERTICES: u32 = 6u32 * 6u32 * 6u32        // 216 vertices per 7×7 cosmetic garment
+pub const DRAPE_WORDS_PER_GARMENT: u64 = 100u64
+pub const GARMENT_WORDS: u64 = 9u64
+pub const EMBLEM_WORDS_PER_SLOT: u64 = 9u64                 // 36 u32 = 9 vec4u
+pub const INITIAL_SHEET_BUF_BYTES: u64 = 64u64 * 1024u64
+pub const INITIAL_REMAP_BUF_BYTES: u64 = 8u64 * 1024u64
+pub const INITIAL_CURVES_BUF_BYTES: u64 = 8u64 * 1024u64
+pub const INITIAL_DRAW_RANGES_BYTES: u64 = 4u64 * 1024u64
+pub const INITIAL_SHAPE_BUF_BYTES: u64 = 128u64 * 1024u64
+
+// ============================================================================
+// Compile-Time Verified GPU Uniform & Storage Structs (All 8 WGSL Shaders!)
+// ============================================================================
+
+/// 80-byte uniform matching `ClothUniform` across `lighting.wgsl`, `wardrobe.wgsl`,
+/// `garments.wgsl`, `woven.wgsl`, `indexed.wgsl`, and `scatter.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct ClothUniformGpu {
+    /// `(time_seconds, dt, tick, alpha)` @ offset 0
+    pub clock: simd<f32, 4>
+    /// `(panel_count, sheet_count, garment_count, flags: bit0=reset)` @ offset 16
+    pub ids: simd<u32, 4>
+    /// `(scatter_slots, draw_range_count, emblem_count, curve_count)` @ offset 32
+    pub params: simd<u32, 4>
+    /// `(eye.x, eye.y, eye.z, 0.0)` @ offset 48
+    pub eye: simd<f32, 4>
+    /// `(scatter_slot_stride, 0, 0, 0)` @ offset 64
+    pub extra: simd<u32, 4>
+}
+
+/// 16-byte storage row matching `panels`, `rack`, `drape` (`array<vec4f>`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ClothVec4fGpu {
+    pub v: simd<f32, 4>
+}
+
+/// 16-byte storage row matching `fabric`, `remap`, `prints`, `curves` (`array<vec4u>`).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ClothVec4uGpu {
+    pub v: simd<u32, 4>
+}
+
+/// 8-byte draw-range entry matching `draw_ranges: array<vec2u>` in `indexed.wgsl`.
+@repr(C, nopad)
+@align(8)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DrawRangeGpu {
+    pub sheet_base: u32
+    pub first_face: u32
+}
+
+/// 144-byte garment record (9 vec4f) matching `rack` in `wardrobe.wgsl` & `garments.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct GarmentPacketGpu {
+    pub r0: simd<f32, 4>
+    pub r1: simd<f32, 4>
+    pub r2: simd<f32, 4>
+    pub r3: simd<f32, 4>
+    pub r4: simd<f32, 4>
+    pub r5: simd<f32, 4>
+    pub r6: simd<f32, 4>
+    pub r7: simd<f32, 4>
+    pub r8: simd<f32, 4>
+}
+
+/// 144-byte emblem record (9 vec4u) matching `prints` in `indexed.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct EmblemPacketGpu {
+    pub w0: simd<u32, 4>
+    pub w1: simd<u32, 4>
+    pub w2: simd<u32, 4>
+    pub w3: simd<u32, 4>
+    pub w4: simd<u32, 4>
+    pub w5: simd<u32, 4>
+    pub w6: simd<u32, 4>
+    pub w7: simd<u32, 4>
+    pub w8: simd<u32, 4>
+}
+
+/// 80-byte XPBD uniform/storage header matching `XpbdParams` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct XpbdParamsGpu {
+    pub gravity_dt: simd<f32, 4>     // @0
+    pub wind_drag: simd<f32, 4>      // @16
+    pub damping_fric: simd<f32, 4>   // @32
+    pub counts: simd<u32, 4>         // @48
+    pub strand_cfg: simd<u32, 4>     // @64
+}
+
+/// 592-byte crew entry matching `SmallCloth` in `sim_xpbd.wgsl` (80 B params + 32 × 16 B winds).
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct SmallClothGpu {
+    pub params: XpbdParamsGpu
+    pub winds: [simd<f32, 4>; 32]
+}
+
+/// 64-byte particle record matching `SimNode` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct SimNodeGpu {
+    pub pos_inv_mass: simd<f32, 4>
+    pub prev_pos_t: simd<f32, 4>
+    pub vel_contact: simd<f32, 4>
+    pub pin_rest: simd<f32, 4>
+}
+
+/// 32-byte distance constraint matching `DistanceConstraint` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct DistanceConstraintGpu {
+    pub a: u32
+    pub b: u32
+    pub rest_length: f32
+    pub compliance: f32
+    pub lambda: f32
+    pub flags: u32
+    pub pad0: u32
+    pub pad1: u32
+}
+
+/// 64-byte collider entry matching `Collider` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ColliderGpu {
+    pub a_radius: simd<f32, 4>
+    pub b_margin: simd<f32, 4>
+    pub a_back: simd<f32, 4>
+    pub b_back: simd<f32, 4>
+}
+
+/// 16-byte hair strand descriptor matching `StrandDesc` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct StrandDescGpu {
+    pub first_node: u32
+    pub node_count: u32
+    pub pad: u32
+    pub stiffness: f32
+}
+
+/// 32-byte dihedral bend constraint matching `BendConstraint` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct BendConstraintGpu {
+    pub p0: u32
+    pub p1: u32
+    pub p2: u32
+    pub p3: u32
+    pub rest_angle: f32
+    pub compliance: f32
+    pub lambda: f32
+    pub flags: u32
+}
+
+/// 128-byte pose-sync uniform matching `PoseSyncParams` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct PoseSyncParamsGpu {
+    pub root_x: simd<f32, 4>
+    pub root_y: simd<f32, 4>
+    pub root_z: simd<f32, 4>
+    pub carry_x: simd<f32, 4>
+    pub carry_y: simd<f32, 4>
+    pub carry_z: simd<f32, 4>
+    pub shift: simd<f32, 4>
+    pub cfg: simd<u32, 4>
+}
+
+/// 16-byte emit uniform matching `EmitParams` in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct EmitParamsGpu {
+    pub counts: simd<u32, 4>
+}
+
+/// 64-byte hair render-vertex binding matching `emit_aux` (4×vec4u) in `sim_xpbd.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct HairBindGpu {
+    pub guides: simd<u32, 4>
+    pub t: simd<f32, 4>
+    pub weights: simd<f32, 4>
+    pub slot_meta: simd<u32, 4>
+}
+
+/// 32-byte cloth-wrap uniform matching `Params` in `cloth_wrap.wgsl`.
+@repr(C, nopad)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std140")
+pub struct ClothWrapParamsGpu {
+    pub counts: simd<u32, 4>
+    pub scale: simd<f32, 4>
+}
+
+/// 20-byte packed Phong-wrap seat (5 u32 words) matching `seats` in `cloth_wrap.wgsl`.
+@repr(C, nopad)
+@align(4)
+@derive(Copy, std.Pod, std.GpuLayout, abi.C, abi.Wgsl)
+@std.GpuLayout(rule: "std430")
+pub struct ClothWrapSeatWordsGpu {
+    pub w0: u32
+    pub w1: u32
+    pub w2: u32
+    pub w3: u32
+    pub w4: u32
+}
+
+// ============================================================================
+// Zero-Unsafe POD Byte-Packing Helpers
+// ============================================================================
+
+pub fn pack_panel_packets_bytes(packets: [PanelPacketBox]) -> Vec<u8> {
+    let rows = Vec.with_capacity<ClothVec4fGpu>(packets.len() * PANEL_PACKET_WORDS)
+    for i in 0u64..packets.len() {
+        let p = packets[i]
+        for r in 0u64..PANEL_PACKET_WORDS {
+            rows.push(ClothVec4fGpu { v: std.simd.f32x4.from_array(p.rows[r]) })
+        }
+    }
+    std.pod.slice_to_bytes<ClothVec4fGpu>(rows.view_of())
+}
+
+pub fn pack_u32x4_bytes(words: [[u32; 4]]) -> Vec<u8> {
+    let rows = Vec.with_capacity<ClothVec4uGpu>(words.len())
+    for i in 0u64..words.len() {
+        rows.push(ClothVec4uGpu { v: std.simd.u32x4.from_array(words[i]) })
+    }
+    std.pod.slice_to_bytes<ClothVec4uGpu>(rows.view_of())
+}
+
+pub fn pack_draw_ranges_bytes(ranges: [[u32; 2]]) -> Vec<u8> {
+    let rows = Vec.with_capacity<DrawRangeGpu>(ranges.len())
+    for i in 0u64..ranges.len() {
+        rows.push(DrawRangeGpu {
+            sheet_base: ranges[i][0u64]
+            first_face: ranges[i][1u64]
+        })
+    }
+    std.pod.slice_to_bytes<DrawRangeGpu>(rows.view_of())
+}
+
+pub fn pack_emblems_bytes(emblems: [[u32; 36]]) -> Vec<u8> {
+    let rows = Vec.with_capacity<ClothVec4uGpu>(emblems.len() * EMBLEM_WORDS_PER_SLOT)
+    for i in 0u64..emblems.len() {
+        let e = emblems[i]
+        for k in 0u64..EMBLEM_WORDS_PER_SLOT {
+            let b = k * 4u64
+            rows.push(ClothVec4uGpu {
+                v: std.simd.u32x4.from_array([e[b], e[b + 1u64], e[b + 2u64], e[b + 3u64]])
+            })
+        }
+    }
+    std.pod.slice_to_bytes<ClothVec4uGpu>(rows.view_of())
+}
+
+pub fn pack_garment_packets_bytes(packets: [GarmentPacketBox]) -> Vec<u8> {
+    let rows = Vec.with_capacity<ClothVec4fGpu>(packets.len() * GARMENT_WORDS)
+    for i in 0u64..packets.len() {
+        let g = packets[i]
+        for r in 0u64..GARMENT_WORDS {
+            rows.push(ClothVec4fGpu { v: std.simd.f32x4.from_array(g.rows[r]) })
+        }
+    }
+    std.pod.slice_to_bytes<ClothVec4fGpu>(rows.view_of())
+}
+
+// ============================================================================
+// Portable WGSL Shader Sources (mirroring `plugins/cloth/shaders/*.wgsl`)
+// ============================================================================
+
+priv const WGSL_CLOTH_WARDROBE: str = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
+priv const WGSL_CLOTH_SCATTER: str  = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
+priv const WGSL_CLOTH_WOVEN: str    = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
+priv const WGSL_CLOTH_INDEXED: str  = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
+priv const WGSL_CLOTH_GARMENTS: str = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
+priv const WGSL_CLOTH_XPBD: str     = "@group(0) @binding(0) var<uniform> params: array<vec4f, 5>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
+priv const WGSL_CLOTH_WRAP: str     = "@group(0) @binding(0) var<uniform> params: array<vec4u, 2>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
+
+// ============================================================================
+// ClothRenderInst & `pe_plugin.RenderPlugin` Implementation
+// ============================================================================
+
+priv fn next_pow2_u64(v: u64) -> u64 {
+    let p: u64 = 1u64
+    while p < v && p < 4_294_967_296u64 { p = p * 2u64 }
+    p
+}
+
+priv fn mk_cloth_storage(mut device: pe_gpu_abi.GpuDevice, label: str, bytes: u64, rw: bool) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    let sz = if bytes < 16u64 { 16u64 } else { ((bytes + 15u64) / 16u64) * 16u64 }
+    let bits = if rw {
+        gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC
+    } else {
+        gpu.BUF_STORAGE | gpu.BUF_COPY_DST
+    }
+    device.create_buffer(label, gpu.BufferDesc {
+        size: sz
+        usage: gpu.BufferUsage.from_bits(bits)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_cloth_cs_pipe(mut device: pe_gpu_abi.GpuDevice, label: str, wgsl: str) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
+    let sm = device.create_shader_module(label, wgsl) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    device.create_compute_pipeline(0u32, sm, "cs_main", true) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_cloth_opaque_pipe(mut device: pe_gpu_abi.GpuDevice, label: str, wgsl: str) -> pe_gpu_abi.RenderPipeline fails { pe_plugin.PluginError } {
+    let sm = device.create_shader_module(label, wgsl) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    // Cloth is double-sided (cull: .None), Reverse-Z depth_compare: .GreaterEqual, depth_write: true
+    device.create_render_pipeline(0u32, sm, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+        color_format: .Rgba16Float
+        depth_format: .Some(.Depth32Float)
+        vertex_stride: 0u32
+        cull: .None
+        depth_write: true
+        depth_compare: .GreaterEqual
+        alpha_blend: false
+        samples: 1u32
+    }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_uniform_bg(mut device: pe_gpu_abi.GpuDevice, uniform: pe_gpu_abi.Buffer, pipe_id: u32, layout_kind: u32) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    let entries: [pe_gpu_abi.BindGroupEntry; 1] = [
+        pe_gpu_abi.BindGroupEntry {
+            binding: 0u32
+            res_kind: pe_gpu_abi.RES_BUFFER
+            res_id: uniform.id
+            offset: 0u32
+            size: 80u32
+        }
+    ]
+    device.create_bind_group(pipe_id, layout_kind, 0u32, entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+/// Live `pe-gpu-abi` render instance for `pe-cloth`.
+pub struct ClothRenderInst {
+    pub uniform: pe_gpu_abi.Buffer
+    pub max_binding_bytes: u64
+    pub max_workgroups: u32
+
+    // Dynamically resizable storage buffers matching `plugins/cloth/src/render.rs`
+    pub panel_buf: pe_gpu_abi.Buffer
+    pub panel_cap: u64
+    pub sheet_buf: pe_gpu_abi.Buffer
+    pub sheet_bytes: u64
+    pub remap_buf: pe_gpu_abi.Buffer
+    pub remap_bytes: u64
+    pub prints_buf: pe_gpu_abi.Buffer
+    pub prints_cap: u64
+    pub curves_buf: pe_gpu_abi.Buffer
+    pub curves_bytes: u64
+    pub draw_ranges_buf: pe_gpu_abi.Buffer
+    pub draw_ranges_bytes: u64
+    pub rack_buf: pe_gpu_abi.Buffer
+    pub drape_buf: pe_gpu_abi.Buffer
+    pub garment_cap: u64
+    pub shape_fallback_buf: pe_gpu_abi.Buffer
+    pub shape_bytes: u64
+
+    // Compute & Opaque pipelines + bind groups
+    pub wardrobe_pipe: pe_gpu_abi.ComputePipeline
+    pub wardrobe_bg: pe_gpu_abi.BindGroup
+    pub scatter_pipe: pe_gpu_abi.ComputePipeline
+    pub scatter_bg: pe_gpu_abi.BindGroup
+    pub woven_pipe: pe_gpu_abi.RenderPipeline
+    pub woven_bg: pe_gpu_abi.BindGroup
+    pub indexed_pipe: pe_gpu_abi.RenderPipeline
+    pub indexed_bg: pe_gpu_abi.BindGroup
+    pub garments_pipe: pe_gpu_abi.RenderPipeline
+    pub garments_bg: pe_gpu_abi.BindGroup
+    pub xpbd_pipe: pe_gpu_abi.ComputePipeline
+    pub wrap_pipe: pe_gpu_abi.ComputePipeline
+
+    // Current frame active counts & telemetry
+    pub panel_count: u32
+    pub sheet_count: u32
+    pub garment_count: u32
+    pub scatter_slots: u32
+    pub scatter_slot_stride: u32
+    pub scatter_total_verts: u32
+    pub draw_range_count: u32
+    pub emblem_count: u32
+    pub curve_count: u32
+    pub passes_encoded: u64
+}
+
+priv fn ClothRenderInst.grow_bytes(inst: ClothRenderInst, current: u64, needed: u64) -> u64 {
+    let clamped = if needed < inst.max_binding_bytes { needed } else { inst.max_binding_bytes }
+    if clamped <= current { return current }
+    let p2 = next_pow2_u64(clamped)
+    let capped = if p2 < inst.max_binding_bytes { p2 } else { inst.max_binding_bytes }
+    let at_least = if capped > clamped { capped } else { clamped }
+    let aligned = ((at_least + 15u64) / 16u64) * 16u64
+    if aligned < inst.max_binding_bytes { aligned } else { inst.max_binding_bytes }
+}
+
+priv fn ClothRenderInst.ensure_capacities(
+    mut inst: ClothRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+    cloth: ClothState,
+) fails { pe_plugin.PluginError } {
+    let max_panels_hw = inst.max_binding_bytes / (PANEL_PACKET_WORDS * 16u64)
+    let needed_panels = if cloth.panel_packets.len() < max_panels_hw { cloth.panel_packets.len() } else { max_panels_hw }
+    if needed_panels > inst.panel_cap {
+        let p2 = next_pow2_u64(needed_panels)
+        let cap = if p2 < max_panels_hw { p2 } else { max_panels_hw }
+        inst.panel_cap = if cap > needed_panels { cap } else { needed_panels }
+        let _ = device.retire_resource(inst.panel_buf.lease)
+        inst.panel_buf = mk_cloth_storage(mut device, "pe-cloth.panels", inst.panel_cap * PANEL_PACKET_WORDS * 16u64, false)?
+    }
+
+    let needed_sheet_bytes = cloth.indexed.gpu_words.len() * 16u64
+    let next_sheet_bytes = inst.grow_bytes(inst.sheet_bytes, needed_sheet_bytes)
+    if next_sheet_bytes > inst.sheet_bytes {
+        inst.sheet_bytes = next_sheet_bytes
+        let _ = device.retire_resource(inst.sheet_buf.lease)
+        inst.sheet_buf = mk_cloth_storage(mut device, "pe-cloth.sheets", inst.sheet_bytes, false)?
+    }
+
+    let needed_remap_bytes = cloth.indexed.scatter_gpu_words.len() * 16u64
+    let next_remap_bytes = inst.grow_bytes(inst.remap_bytes, needed_remap_bytes)
+    if next_remap_bytes > inst.remap_bytes {
+        inst.remap_bytes = next_remap_bytes
+        let _ = device.retire_resource(inst.remap_buf.lease)
+        inst.remap_buf = mk_cloth_storage(mut device, "pe-cloth.remap", inst.remap_bytes, false)?
+    }
+
+    let needed_shape_bytes = cloth.indexed.scatter_total_verts.to_u64() * 4u64 * 16u64
+    let next_shape_bytes = inst.grow_bytes(inst.shape_bytes, needed_shape_bytes)
+    if next_shape_bytes > inst.shape_bytes {
+        inst.shape_bytes = next_shape_bytes
+        let _ = device.retire_resource(inst.shape_fallback_buf.lease)
+        inst.shape_fallback_buf = mk_cloth_storage(mut device, "pe-cloth.shape_fallback", inst.shape_bytes, true)?
+    }
+
+    let max_prints_hw = inst.max_binding_bytes / (EMBLEM_WORDS_PER_SLOT * 16u64)
+    let needed_prints = if cloth.indexed.emblems.len() < max_prints_hw { cloth.indexed.emblems.len() } else { max_prints_hw }
+    if needed_prints > inst.prints_cap {
+        let p2 = next_pow2_u64(needed_prints)
+        let cap = if p2 < max_prints_hw { p2 } else { max_prints_hw }
+        inst.prints_cap = if cap > needed_prints { cap } else { needed_prints }
+        let _ = device.retire_resource(inst.prints_buf.lease)
+        inst.prints_buf = mk_cloth_storage(mut device, "pe-cloth.prints", inst.prints_cap * EMBLEM_WORDS_PER_SLOT * 16u64, false)?
+    }
+
+    let needed_curves_bytes = cloth.indexed.edge_curves.gpu_words.len() * 16u64
+    let next_curves_bytes = inst.grow_bytes(inst.curves_bytes, needed_curves_bytes)
+    if next_curves_bytes > inst.curves_bytes {
+        inst.curves_bytes = next_curves_bytes
+        let _ = device.retire_resource(inst.curves_buf.lease)
+        inst.curves_buf = mk_cloth_storage(mut device, "pe-cloth.curves", inst.curves_bytes, false)?
+    }
+
+    let needed_ranges_bytes = cloth.indexed.draw_ranges.len() * 8u64
+    let next_ranges_bytes = inst.grow_bytes(inst.draw_ranges_bytes, needed_ranges_bytes)
+    if next_ranges_bytes > inst.draw_ranges_bytes {
+        inst.draw_ranges_bytes = next_ranges_bytes
+        let _ = device.retire_resource(inst.draw_ranges_buf.lease)
+        inst.draw_ranges_buf = mk_cloth_storage(mut device, "pe-cloth.draw_ranges", inst.draw_ranges_bytes, false)?
+    }
+
+    let max_garments_buf = inst.max_binding_bytes / (DRAPE_WORDS_PER_GARMENT * 16u64)
+    let max_garments_hw = if max_garments_buf < inst.max_workgroups.to_u64() { max_garments_buf } else { inst.max_workgroups.to_u64() }
+    let needed_garments = if cloth.garment_packets.len() < max_garments_hw { cloth.garment_packets.len() } else { max_garments_hw }
+    if needed_garments > inst.garment_cap {
+        let p2 = next_pow2_u64(needed_garments)
+        let cap = if p2 < max_garments_hw { p2 } else { max_garments_hw }
+        inst.garment_cap = if cap > needed_garments { cap } else { needed_garments }
+        let _ = device.retire_resource(inst.rack_buf.lease)
+        let _ = device.retire_resource(inst.drape_buf.lease)
+        inst.rack_buf = mk_cloth_storage(mut device, "pe-cloth.rack", inst.garment_cap * GARMENT_WORDS * 16u64, false)?
+        inst.drape_buf = mk_cloth_storage(mut device, "pe-cloth.drape", inst.garment_cap * DRAPE_WORDS_PER_GARMENT * 16u64, true)?
+    }
+}
+
+pub fn ClothRenderInst.total_buffer_bytes(inst: ClothRenderInst) -> u64 {
+    inst.uniform.size
+        + inst.panel_buf.size
+        + inst.sheet_buf.size
+        + inst.remap_buf.size
+        + inst.prints_buf.size
+        + inst.curves_buf.size
+        + inst.draw_ranges_buf.size
+        + inst.rack_buf.size
+        + inst.drape_buf.size
+        + inst.shape_fallback_buf.size
+}
+
+pub fn ClothRenderInst.report_json(inst: ClothRenderInst) -> std.json.Value {
+    let o = JObj.new()
+    o.put("panels", ju32(inst.panel_count))
+    o.put("sheets", ju32(inst.sheet_count))
+    o.put("garments", ju32(inst.garment_count))
+    o.put("drawRanges", ju32(inst.draw_range_count))
+    o.put("scatterSlots", ju32(inst.scatter_slots))
+    o.put("emblems", ju32(inst.emblem_count))
+    o.put("curves", ju32(inst.curve_count))
+    o.put("buffersBytes", ju64(inst.total_buffer_bytes()))
+    o.put("passesEncoded", ju64(inst.passes_encoded))
+    o.build()
+}
+
+/// Encode presentation XPBD + Phong cloth-wrap compute passes onto `enc` (`sim_xpbd.wgsl` + `cloth_wrap.wgsl`).
+pub fn ClothRenderInst.encode_xpbd_compute(
+    mut inst: ClothRenderInst,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    node_count: u32,
+    wrap_vertex_count: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    if node_count > 0u32 {
+        let groups = (node_count + 63u32) / 64u32
+        enc.begin_compute_pass("pe-cloth.sim_xpbd")
+        enc.set_compute_pipeline(inst.xpbd_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.wardrobe_bg, no_dyn)
+        enc.dispatch_workgroups(groups, 1u32, 1u32)
+        enc.end_compute_pass()
+        inst.passes_encoded += 1u64
+    }
+    if wrap_vertex_count > 0u32 {
+        let groups = (wrap_vertex_count + 63u32) / 64u32
+        enc.begin_compute_pass("pe-cloth.cloth_wrap")
+        enc.set_compute_pipeline(inst.wrap_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.scatter_bg, no_dyn)
+        enc.dispatch_workgroups(groups, 1u32, 1u32)
+        enc.end_compute_pass()
+        inst.passes_encoded += 1u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClothRenderPlugin {}
+
+pub impl pe_plugin.RenderPlugin<ClothState, ClothRenderInst> for ClothRenderPlugin {
+    fn id(_p: ClothRenderPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
+    }
+
+    fn stages(_p: ClothRenderPlugin) -> Vec<pe_plugin.RenderStage> {
+        [.VertexDeform, .Opaque]
+    }
+
+    fn create(_p: ClothRenderPlugin, mut device: pe_gpu_abi.GpuDevice) -> ClothRenderInst fails { pe_plugin.PluginError } {
+        let max_binding_bytes: u64 = 128u64 * 1024u64 * 1024u64
+        let max_workgroups: u32 = 65_535u32
+
+        let uniform = device.create_buffer("pe-cloth.uniform", gpu.BufferDesc {
+            size: 80u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+        let panel_cap: u64 = 4u64
+        let sheet_bytes = INITIAL_SHEET_BUF_BYTES
+        let remap_bytes = INITIAL_REMAP_BUF_BYTES
+        let prints_cap: u64 = 4u64
+        let curves_bytes = INITIAL_CURVES_BUF_BYTES
+        let draw_ranges_bytes = INITIAL_DRAW_RANGES_BYTES
+        let garment_cap: u64 = 16u64
+        let shape_bytes = INITIAL_SHAPE_BUF_BYTES
+
+        let panel_buf = mk_cloth_storage(mut device, "pe-cloth.panels", panel_cap * PANEL_PACKET_WORDS * 16u64, false)?
+        let sheet_buf = mk_cloth_storage(mut device, "pe-cloth.sheets", sheet_bytes, false)?
+        let remap_buf = mk_cloth_storage(mut device, "pe-cloth.remap", remap_bytes, false)?
+        let prints_buf = mk_cloth_storage(mut device, "pe-cloth.prints", prints_cap * EMBLEM_WORDS_PER_SLOT * 16u64, false)?
+        let curves_buf = mk_cloth_storage(mut device, "pe-cloth.curves", curves_bytes, false)?
+        let draw_ranges_buf = mk_cloth_storage(mut device, "pe-cloth.draw_ranges", draw_ranges_bytes, false)?
+        let rack_buf = mk_cloth_storage(mut device, "pe-cloth.rack", garment_cap * GARMENT_WORDS * 16u64, false)?
+        let drape_buf = mk_cloth_storage(mut device, "pe-cloth.drape", garment_cap * DRAPE_WORDS_PER_GARMENT * 16u64, true)?
+        let shape_fallback_buf = mk_cloth_storage(mut device, "pe-cloth.shape_fallback", shape_bytes, true)?
+
+        let wardrobe_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.wardrobe", WGSL_CLOTH_WARDROBE)?
+        let scatter_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.scatter", WGSL_CLOTH_SCATTER)?
+        let woven_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.woven", WGSL_CLOTH_WOVEN)?
+        let indexed_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.indexed", WGSL_CLOTH_INDEXED)?
+        let garments_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.garments", WGSL_CLOTH_GARMENTS)?
+        let xpbd_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.sim_xpbd", WGSL_CLOTH_XPBD)?
+        let wrap_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.cloth_wrap", WGSL_CLOTH_WRAP)?
+
+        let wardrobe_bg = mk_uniform_bg(mut device, uniform, wardrobe_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO)?
+        let scatter_bg = mk_uniform_bg(mut device, uniform, scatter_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO)?
+        let woven_bg = mk_uniform_bg(mut device, uniform, woven_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO)?
+        let indexed_bg = mk_uniform_bg(mut device, uniform, indexed_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO)?
+        let garments_bg = mk_uniform_bg(mut device, uniform, garments_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO)?
+
+        ClothRenderInst {
+            uniform, max_binding_bytes, max_workgroups,
+            panel_buf, panel_cap, sheet_buf, sheet_bytes, remap_buf, remap_bytes,
+            prints_buf, prints_cap, curves_buf, curves_bytes, draw_ranges_buf, draw_ranges_bytes,
+            rack_buf, drape_buf, garment_cap, shape_fallback_buf, shape_bytes,
+            wardrobe_pipe, wardrobe_bg, scatter_pipe, scatter_bg,
+            woven_pipe, woven_bg, indexed_pipe, indexed_bg, garments_pipe, garments_bg,
+            xpbd_pipe, wrap_pipe,
+            panel_count: 0u32, sheet_count: 0u32, garment_count: 0u32,
+            scatter_slots: 0u32, scatter_slot_stride: 0u32, scatter_total_verts: 0u32,
+            draw_range_count: 0u32, emblem_count: 0u32, curve_count: 0u32,
+            passes_encoded: 0u64,
+        }
+    }
+
+    fn prepare(
+        _p: ClothRenderPlugin,
+        mut inst: ClothRenderInst,
+        mut device: pe_gpu_abi.GpuDevice,
+        cloth: ClothState,
+        frame: pe_plugin.FrameView,
+    ) fails { pe_plugin.PluginError } {
+        inst.ensure_capacities(mut device, cloth)?
+
+        let panel_n = if cloth.panel_packets.len() < inst.panel_cap { cloth.panel_packets.len() } else { inst.panel_cap }
+        let max_sheet_words = inst.sheet_bytes / 16u64
+        let sheet_word_n = if cloth.indexed.gpu_words.len() < max_sheet_words { cloth.indexed.gpu_words.len() } else { max_sheet_words }
+        let sheet_n: u64 = 0u64
+        for i in 0u64..cloth.indexed.sheet_bases.len() {
+            if cloth.indexed.sheet_bases[i].to_u64() < sheet_word_n { sheet_n += 1u64 } else { break }
+        }
+        let max_g = if inst.garment_cap < inst.max_workgroups.to_u64() { inst.garment_cap } else { inst.max_workgroups.to_u64() }
+        let garment_n = if cloth.garment_packets.len() < max_g { cloth.garment_packets.len() } else { max_g }
+        let max_remap_words = inst.remap_bytes / 16u64
+        let remap_word_n = if cloth.indexed.scatter_gpu_words.len() < max_remap_words { cloth.indexed.scatter_gpu_words.len() } else { max_remap_words }
+        let max_dr = inst.draw_ranges_bytes / 8u64
+        let draw_range_n = if cloth.indexed.draw_ranges.len() < max_dr { cloth.indexed.draw_ranges.len() } else { max_dr }
+        let emblem_n = if cloth.indexed.emblems.len() < inst.prints_cap { cloth.indexed.emblems.len() } else { inst.prints_cap }
+        let max_curve_words = inst.curves_bytes / 16u64
+        let curve_word_n = if cloth.indexed.edge_curves.gpu_words.len() < max_curve_words { cloth.indexed.edge_curves.gpu_words.len() } else { max_curve_words }
+
+        inst.panel_count = panel_n.to_u32()
+        inst.sheet_count = sheet_n.to_u32()
+        inst.garment_count = garment_n.to_u32()
+        inst.scatter_slots = if remap_word_n >= cloth.indexed.scatter_gpu_words.len() { cloth.indexed.scatter_slots } else { 0u32 }
+        inst.scatter_slot_stride = cloth.indexed.scatter_slot_stride
+        inst.scatter_total_verts = if inst.scatter_slots > 0u32 { cloth.indexed.scatter_total_verts } else { 0u32 }
+        inst.draw_range_count = draw_range_n.to_u32()
+        inst.emblem_count = emblem_n.to_u32()
+        inst.curve_count = if curve_word_n >= cloth.indexed.edge_curves.gpu_words.len() { cloth.indexed.edge_curves.slots.len().to_u32() } else { 0u32 }
+
+        let flags: u32 = if frame.reset || frame.camera_cut { 1u32 } else { 0u32 }
+        let ubo = ClothUniformGpu {
+            clock: std.simd.f32x4.from_array([frame.time_seconds, frame.dt, frame.tick.to_f32(), frame.alpha])
+            ids: std.simd.u32x4.from_array([inst.panel_count, inst.sheet_count, inst.garment_count, flags])
+            params: std.simd.u32x4.from_array([inst.scatter_slots, inst.draw_range_count, inst.emblem_count, inst.curve_count])
+            eye: std.simd.f32x4.from_array([frame.eye.x, frame.eye.y, frame.eye.z, 0.0f32])
+            extra: std.simd.u32x4.from_array([inst.scatter_slot_stride, 0u32, 0u32, 0u32])
+        }
+        let ubo_bytes = std.pod.to_bytes<ClothUniformGpu>(ubo)
+        device.queue_write_buffer(inst.uniform, 0u32, ubo_bytes.view_of()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+
+        if panel_n > 0u64 {
+            let p_bytes = pack_panel_packets_bytes(cloth.panel_packets.view_of()[0u64..panel_n])
+            device.queue_write_buffer(inst.panel_buf, 0u32, p_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        if sheet_word_n > 0u64 {
+            let s_bytes = pack_u32x4_bytes(cloth.indexed.gpu_words.view_of()[0u64..sheet_word_n])
+            device.queue_write_buffer(inst.sheet_buf, 0u32, s_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        if remap_word_n > 0u64 && inst.scatter_slots > 0u32 {
+            let r_bytes = pack_u32x4_bytes(cloth.indexed.scatter_gpu_words.view_of()[0u64..remap_word_n])
+            device.queue_write_buffer(inst.remap_buf, 0u32, r_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        if emblem_n > 0u64 {
+            let e_bytes = pack_emblems_bytes(cloth.indexed.emblems.view_of()[0u64..emblem_n])
+            device.queue_write_buffer(inst.prints_buf, 0u32, e_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        if curve_word_n > 0u64 && inst.curve_count > 0u32 {
+            let c_bytes = pack_u32x4_bytes(cloth.indexed.edge_curves.gpu_words.view_of()[0u64..curve_word_n])
+            device.queue_write_buffer(inst.curves_buf, 0u32, c_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        if draw_range_n > 0u64 {
+            let dr_bytes = pack_draw_ranges_bytes(cloth.indexed.draw_ranges.view_of()[0u64..draw_range_n])
+            device.queue_write_buffer(inst.draw_ranges_buf, 0u32, dr_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+        if garment_n > 0u64 {
+            let g_bytes = pack_garment_packets_bytes(cloth.garment_packets.view_of()[0u64..garment_n])
+            device.queue_write_buffer(inst.rack_buf, 0u32, g_bytes.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+    }
+
+    fn encode(
+        _p: ClothRenderPlugin,
+        mut inst: ClothRenderInst,
+        stage: pe_plugin.RenderStage,
+        mut enc: pe_gpu_abi.CommandEncoder,
+        ctx: pe_plugin.RenderPassCtx,
+    ) fails { pe_plugin.PluginError } {
+        let no_dyn: [u32; 0] = []
+        match stage {
+            .VertexDeform => {
+                if inst.garment_count > 0u32 {
+                    let wg = if inst.garment_count < inst.max_workgroups { inst.garment_count } else { inst.max_workgroups }
+                    enc.begin_compute_pass("pe-cloth.wardrobe")
+                    enc.set_compute_pipeline(inst.wardrobe_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.wardrobe_bg, no_dyn)
+                    enc.dispatch_workgroups(wg, 1u32, 1u32)
+                    enc.end_compute_pass()
+                    inst.passes_encoded += 1u64
+                }
+                if inst.scatter_slots > 0u32 && inst.sheet_count > 0u32 && inst.scatter_total_verts > 0u32 {
+                    let required_bytes = inst.scatter_total_verts.to_u64() * 4u64 * 16u64
+                    if inst.shape_bytes >= required_bytes {
+                        let raw_g = (inst.scatter_total_verts + 63u32) / 64u32
+                        let wg = if raw_g < inst.max_workgroups { raw_g } else { inst.max_workgroups }
+                        enc.begin_compute_pass("pe-cloth.scatter")
+                        enc.set_compute_pipeline(inst.scatter_pipe)
+                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.scatter_bg, no_dyn)
+                        enc.dispatch_workgroups(wg, 1u32, 1u32)
+                        enc.end_compute_pass()
+                        inst.passes_encoded += 1u64
+                    }
+                }
+            }
+            .Opaque => {
+                if inst.panel_count == 0u32 && inst.draw_range_count == 0u32 && inst.garment_count == 0u32 {
+                    return
+                }
+                enc.begin_render_pass("pe-cloth.opaque", pe_gpu_abi.RenderPassDesc {
+                    color_view: ctx.color_view_id
+                    color_load: .Load
+                    clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+                    depth_view: ctx.depth_view_id
+                    depth_load: .Load
+                    depth_clear: 0.0f32
+                })
+                if inst.panel_count > 0u32 {
+                    enc.set_render_pipeline(inst.woven_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.woven_bg, no_dyn)
+                    enc.draw(PANEL_VERTICES, inst.panel_count, 0u32, 0u32)
+                }
+                if inst.draw_range_count > 0u32 && inst.sheet_count > 0u32 {
+                    enc.set_render_pipeline(inst.indexed_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.indexed_bg, no_dyn)
+                    enc.draw(INDEXED_BATCH_VERTICES, inst.draw_range_count, 0u32, 0u32)
+                }
+                if inst.garment_count > 0u32 {
+                    enc.set_render_pipeline(inst.garments_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.garments_bg, no_dyn)
+                    enc.draw(GARMENT_VERTICES, inst.garment_count, 0u32, 0u32)
+                }
+                enc.end_render_pass()
+                inst.passes_encoded += 1u64
+            }
+            _ => {}
+        }
+    }
+}

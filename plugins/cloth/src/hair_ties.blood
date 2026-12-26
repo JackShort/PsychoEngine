@@ -1,0 +1,1385 @@
+/// Incremental 8-wide BVH hair-to-guide tying & non-blocking presentation hair manager
+/// (`origin/main` commits `69514b322` & `01b906f6a`, 1:1 port of `plugins/cloth/src/xpbd/hair_ties.rs`
+/// and `plugins/cloth/src/xpbd/mod.rs` hair discovery/tying).
+///
+/// Only guide strands are simulated (`<= MAX_LIVE_GUIDES`). Every render vertex of dense
+/// grown hair follows the 4 nearest guide segments at rest. An 8-wide bounding-box hierarchy
+/// (`HairSearch`) prunes almost all segments while producing bit-exact identical bindings to
+/// an exhaustive O(V * S) search. Work runs incrementally (`HairTying.advance`) or across
+/// `std.sync.SimPool` (`HairTying.finish`), and multiple placements of a model share one
+/// `HairTies` instance and one GPU `HairBindGpu` table!
+///
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cloth
+
+/// How many guide strands carry each render hair vertex (`hair_ties.rs::GUIDES`).
+pub const HAIR_GUIDES: u64 = 4u64
+/// Vertices that traverse the BVH together (`hair_ties.rs::GROUP`).
+pub const HAIR_GROUP: u64 = 4u64
+/// Vertices Morton-sorted together before grouping (`hair_ties.rs::RUN`).
+pub const HAIR_RUN: u64 = 4096u64
+/// Vertices to tie per frame without a thread of their own, about 3 ms in a browser
+/// (`hair_ties.rs::TIED_PER_FRAME`, `c725c1a06`). In Rust this constant is gated to
+/// `#[cfg(any(test, target_arch = "wasm32"))]` because native builds spawn a background
+/// thread; in pure-Venom `pe-cloth` (`caps: []`, zero FFI) `HairTieJob.advance()` uses
+/// it on every target while `HairTieJob.finish()` parallelizes across `std.sync.SimPool`.
+pub const HAIR_TIED_PER_FRAME: u64 = 1024u64
+/// Branching factor & leaf capacity (`hair_ties.rs::WIDE`).
+pub const HAIR_WIDE: u64 = 8u64
+/// Sentinel guide indices for heads with fewer than 4 guides (`hair_ties.rs::NOBODY`).
+pub const HAIR_NOBODY: u32 = 0xffff_fffbu32
+/// Maximum live guide strands extracted per hair piece (`xpbd/mod.rs::MAX_LIVE_GUIDES`).
+pub const MAX_LIVE_GUIDES: u64 = 4096u64
+/// Maximum vertex span of one hair piece (`xpbd/mod.rs::MAX_PIECE_VERTEX_SPAN`).
+pub const MAX_PIECE_VERTEX_SPAN: u32 = 1_048_576u32
+/// Per-vertex stream stride in bytes (`STREAM_VERTEX_BYTES`).
+pub const HAIR_STREAM_VERTEX_BYTES: u32 = 32u32
+
+/// Minimal vertex view required for strand extraction and hair tying (mirrors `art.ModelVertex`).
+@derive(Copy, Eq, Show)
+pub struct HairMeshVertex {
+    pub pos: [f32; 3]
+    pub uv: [f32; 2]
+    pub joints: [u16; 4]
+    pub weights: [u8; 4]
+}
+
+pub fn HairMeshVertex.simple(pos: pe_math.Vec3, uv: [f32; 2]) -> HairMeshVertex {
+    HairMeshVertex {
+        pos: [pos.x, pos.y, pos.z]
+        uv
+        joints: [0u16; 4]
+        weights: [0u8; 4]
+    }
+}
+
+// ============================================================================
+// 1. Hair Settings Eligibility (`01b906f6a`: `liveGroom: false` / `groomSim: false`)
+// ============================================================================
+
+/// Returns `true` when asset settings explicitly disable live hair strand motion
+/// (`01b906f6a`, `xpbd/mod.rs::asset_groom_disabled`).
+pub fn asset_groom_disabled(settings: std.json.Value) -> bool {
+    if settings.get_view("liveGroom") is .Some(v) {
+        return v is .Bool { value: false }
+    }
+    if settings.get_view("groomSim") is .Some(v) {
+        return v is .Bool { value: false }
+    }
+    false
+}
+
+/// Returns `true` when a hair-strand piece is eligible to simulate under `settings` (`01b906f6a`).
+/// Hair explicitly disabled via `liveGroom: false` / `groomSim: false` stays still and NEVER
+/// falls back to cloth simulation even when `liveCloth: true` is set.
+pub fn is_hair_piece_sim_eligible(
+    settings: std.json.Value,
+    is_strand_tress: bool,
+    is_clustered: bool,
+    viewmodel: bool,
+) -> bool {
+    is_strand_tress && !is_clustered && !viewmodel && !asset_groom_disabled(settings)
+}
+
+// ============================================================================
+// 2. 8-Wide BVH Nearest-Guide Search (`69514b322`, `hair_ties.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct HairNear {
+    d2: f32
+    guide: u32
+    piece: u32
+    along: f32
+}
+
+/// Exact tie-breaking comparison `(d2, id)`: smaller `d2`, then smaller `id`.
+@deterministic @inline
+priv fn near_less(d2_a: f32, id_a: u32, d2_b: f32, id_b: u32) -> bool {
+    if d2_a < d2_b { true }
+    else if d2_a > d2_b { false }
+    else { id_a < id_b }
+}
+
+/// Insert `cand` into the 4-slot sorted nearest-guide list (`hair_ties.rs::keep`).
+/// Of two guides at the exact same distance, the lower guide index wins; of two pieces
+/// on the same guide at the same distance, the lower piece index wins.
+@deterministic @inline
+priv fn keep_near(mut best: [HairNear; 4], cand: HairNear) {
+    let at: u64 = 3u64
+    let found_same = for s in 0u64..4u64 {
+        if best[s].guide == cand.guide {
+            if !near_less(cand.d2, cand.piece, best[s].d2, best[s].piece) {
+                return
+            }
+            at = s
+            break true
+        }
+    } else { false }
+    if !found_same {
+        if !near_less(cand.d2, cand.guide, best[3u64].d2, best[3u64].guide) {
+            return
+        }
+    }
+    while at > 0u64 && near_less(cand.d2, cand.guide, best[at - 1u64].d2, best[at - 1u64].guide) {
+        best[at] = best[at - 1u64]
+        at -= 1u64
+    }
+    best[at] = cand
+}
+
+/// 8-wide leaf holding up to 8 guide segments (`hair_ties.rs::Leaf`).
+priv struct HairLeaf {
+    from_x: [f32; 8]
+    from_y: [f32; 8]
+    from_z: [f32; 8]
+    way_x: [f32; 8]
+    way_y: [f32; 8]
+    way_z: [f32; 8]
+    length2: [f32; 8]
+    guide: [u32; 8]
+    piece: [u32; 8]
+    count: u64
+}
+
+@deterministic @inline
+priv fn HairLeaf.measure(leaf: HairLeaf, p: pe_math.Vec3) -> ([f32; 8], [f32; 8]) {
+    let d2: [f32; 8] = [1.0e38f32; 8]
+    let along: [f32; 8] = [0.0f32; 8]
+    for i in 0u64..leaf.count {
+        let ax = leaf.from_x[i]
+        let ay = leaf.from_y[i]
+        let az = leaf.from_z[i]
+        let wx = leaf.way_x[i]
+        let wy = leaf.way_y[i]
+        let wz = leaf.way_z[i]
+        let l2 = leaf.length2[i]
+        let t: f32 = if l2 > 1.0e-12f32 {
+            let raw = ((p.x - ax) * wx + (p.y - ay) * wy + (p.z - az) * wz) / l2
+            pe_math.f32_clamp(raw, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let rx = p.x - (ax + wx * t)
+        let ry = p.y - (ay + wy * t)
+        let rz = p.z - (az + wz * t)
+        d2[i] = rx * rx + ry * ry + rz * rz
+        along[i] = t
+    }
+    (d2, along)
+}
+
+/// 8-wide internal AABB node (`hair_ties.rs::Boxes`).
+priv struct HairBoxes {
+    lo_x: [f32; 8]
+    lo_y: [f32; 8]
+    lo_z: [f32; 8]
+    hi_x: [f32; 8]
+    hi_y: [f32; 8]
+    hi_z: [f32; 8]
+    count: u64
+}
+
+@deterministic @inline
+priv fn HairBoxes.far(node: HairBoxes, lo: pe_math.Vec3, hi: pe_math.Vec3) -> [f32; 8] {
+    let out: [f32; 8] = [1.0e38f32; 8]
+    for i in 0u64..node.count {
+        let dx = pe_math.f32_max(pe_math.f32_max(node.lo_x[i] - hi.x, lo.x - node.hi_x[i]), 0.0f32)
+        let dy = pe_math.f32_max(pe_math.f32_max(node.lo_y[i] - hi.y, lo.y - node.hi_y[i]), 0.0f32)
+        let dz = pe_math.f32_max(pe_math.f32_max(node.lo_z[i] - hi.z, lo.z - node.hi_z[i]), 0.0f32)
+        out[i] = dx * dx + dy * dy + dz * dz
+    }
+    out
+}
+
+@deterministic
+priv fn bounds_around_points(pts: [pe_math.Vec3]) -> (pe_math.Vec3, pe_math.Vec3) {
+    if pts.len() == 0u64 {
+        return (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    }
+    let lo = pts[0u64]
+    let hi = pts[0u64]
+    for i in 1u64..pts.len() {
+        lo = lo.min(pts[i])
+        hi = hi.max(pts[i])
+    }
+    (lo, hi)
+}
+
+@deterministic @inline
+priv fn morton_thin(v_in: u32) -> u32 {
+    let v = (v_in | (v_in << 16u32)) & 0x0300_00ffu32
+    v = (v | (v << 8u32)) & 0x0300_f00fu32
+    v = (v | (v << 4u32)) & 0x030c_30c3u32
+    (v | (v << 2u32)) & 0x0924_9249u32
+}
+
+@deterministic @inline
+priv fn morton_key(p: pe_math.Vec3, lo: pe_math.Vec3, scale: pe_math.Vec3) -> u32 {
+    let sx = pe_math.f32_clamp((p.x - lo.x) * scale.x, 0.0f32, 1023.0f32).to_u32()
+    let sy = pe_math.f32_clamp((p.y - lo.y) * scale.y, 0.0f32, 1023.0f32).to_u32()
+    let sz = pe_math.f32_clamp((p.z - lo.z) * scale.z, 0.0f32, 1023.0f32).to_u32()
+    morton_thin(sx) | (morton_thin(sy) << 1u32) | (morton_thin(sz) << 2u32)
+}
+
+@derive(Copy)
+priv struct PieceEntry {
+    mid: pe_math.Vec3
+    point_idx: u32
+    guide: u32
+}
+
+@deterministic @inline
+priv fn piece_axis(p: PieceEntry, axis: u32) -> f32 {
+    if axis == 0u32 { p.mid.x } else if axis == 1u32 { p.mid.y } else { p.mid.z }
+}
+
+/// Deterministic in-place quickselect putting the `at`-th element on `axis` in position `start + at`.
+@deterministic
+priv fn select_nth_pieces(mut pieces: Vec<PieceEntry>, start: u64, end: u64, target: u64, axis: u32) {
+    let lo = start
+    let hi = end
+    while hi - lo > 1u64 {
+        // Median-of-three pivot
+        let mid = lo + (hi - lo) / 2u64
+        let a = piece_axis(pieces[lo], axis)
+        let b = piece_axis(pieces[mid], axis)
+        let c = piece_axis(pieces[hi - 1u64], axis)
+        let piv_idx: u64 = if (a <= b && b <= c) || (c <= b && b <= a) { mid }
+            else if (b <= a && a <= c) || (c <= a && a <= b) { lo }
+            else { hi - 1u64 }
+        pieces.swap(piv_idx, hi - 1u64)
+        let piv = piece_axis(pieces[hi - 1u64], axis)
+        let store = lo
+        let eq_end = lo
+        let k = lo
+        // 3-way Dutch national flag partition so all-equal coordinates run in O(N), never O(N^2)!
+        while k < hi - 1u64 {
+            let v = piece_axis(pieces[k], axis)
+            if v < piv {
+                pieces.swap(k, eq_end)
+                pieces.swap(eq_end, store)
+                store += 1u64
+                eq_end += 1u64
+            } else if v == piv {
+                pieces.swap(k, eq_end)
+                eq_end += 1u64
+            }
+            k += 1u64
+        }
+        pieces.swap(eq_end, hi - 1u64)
+        eq_end += 1u64
+        if target < store {
+            hi = store
+        } else if target < eq_end {
+            return
+        } else {
+            lo = eq_end
+        }
+    }
+}
+
+@deterministic
+priv fn cut_piece_run(mut pieces: Vec<PieceEntry>, start: u64, end: u64) -> Option<u64> {
+    let len = end - start
+    if len <= HAIR_WIDE {
+        return .None
+    }
+    let full: u64 = HAIR_WIDE
+    while full * HAIR_WIDE < len {
+        full *= HAIR_WIDE
+    }
+    let at = ((len + full - 1u64) / full) / 2u64 * full
+    let lo = pieces[start].mid
+    let hi = pieces[start].mid
+    for i in (start + 1u64)..end {
+        lo = lo.min(pieces[i].mid)
+        hi = hi.max(pieces[i].mid)
+    }
+    let ext = hi.sub(lo)
+    let axis: u32 = if ext.x >= ext.y && ext.x >= ext.z { 0u32 }
+        else if ext.y >= ext.z { 1u32 }
+        else { 2u32 }
+    select_nth_pieces(mut pieces, start, end, start + at, axis)
+    .Some(at)
+}
+
+@derive(Copy)
+priv struct PieceSpan {
+    start: u64
+    end: u64
+}
+
+/// Incremental BVH builder (`hair_ties.rs::Planting`).
+pub struct HairPlanting {
+    priv points: Vec<pe_math.Vec3>
+    priv starts: Vec<u32>
+    priv pieces: Vec<PieceEntry>
+    priv uncut: Vec<PieceSpan>
+}
+
+pub fn HairPlanting.new(guides: [GuideStrandInput]) -> HairPlanting {
+    let points = Vec.new<pe_math.Vec3>()
+    let starts = Vec.with_capacity<u32>(guides.len() + 1u64)
+    starts.push(0u32)
+    for gi in 0u64..guides.len() {
+        let pts = guides[gi].rest_local_points
+        if pts.len() < 2u64 { continue }
+        for k in 0u64..pts.len() { points.push(pts[k]) }
+        starts.push(points.len().to_u32())
+    }
+    let pieces = Vec.with_capacity<PieceEntry>(points.len())
+    for g in 0u64..(starts.len() - 1u64) {
+        let s0 = starts[g]
+        let s1 = starts[g + 1u64]
+        if s1 >= s0 + 2u32 {
+            for i in s0..(s1 - 1u32) {
+                let mid = points[i.to_u64()].add(points[i.to_u64() + 1u64]).scale(0.5f32)
+                pieces.push(PieceEntry { mid, point_idx: i, guide: g.to_u32() })
+            }
+        }
+    }
+    let uncut = Vec.new<PieceSpan>()
+    if !pieces.is_empty() {
+        uncut.push(PieceSpan { start: 0u64, end: pieces.len() })
+    }
+    HairPlanting { points: move points, starts: move starts, pieces: move pieces, uncut: move uncut }
+}
+
+/// Cuts runs totaling about `budget_pieces` segments; returns `true` when no uncut runs remain.
+@deterministic
+pub fn HairPlanting.advance(mut pl: HairPlanting, budget_pieces: u64) -> bool {
+    let rem = budget_pieces
+    while !pl.uncut.is_empty() {
+        let .Ok(run) = try pl.uncut.pop() else { break }
+        if cut_piece_run(mut pl.pieces, run.start, run.end) is .Some(at) {
+            pl.uncut.push(PieceSpan { start: run.start + at, end: run.end })
+            pl.uncut.push(PieceSpan { start: run.start, end: run.start + at })
+        }
+        let rlen = run.end - run.start
+        if rem <= rlen {
+            rem = 0u64
+            break
+        }
+        rem -= rlen
+    }
+    pl.uncut.is_empty()
+}
+
+/// Finalizes the 8-wide BVH into an immutable `HairSearch` (`hair_ties.rs::Planting::finish`).
+@deterministic
+pub fn HairPlanting.finish(move pl: HairPlanting) -> HairSearch {
+    let HairPlanting { points, starts, pieces, uncut: _ } = move pl
+    let leaf_cap = (pieces.len() + HAIR_WIDE - 1u64) / HAIR_WIDE
+    let boxes = Vec.with_capacity<(pe_math.Vec3, pe_math.Vec3)>(leaf_cap)
+    let leaves = Vec.with_capacity<HairLeaf>(leaf_cap)
+    let p_idx: u64 = 0u64
+    while p_idx < pieces.len() {
+        let end = if p_idx + HAIR_WIDE < pieces.len() { p_idx + HAIR_WIDE } else { pieces.len() }
+        let cnt = end - p_idx
+        let leaf = HairLeaf {
+            from_x: [0.0f32; 8], from_y: [0.0f32; 8], from_z: [0.0f32; 8],
+            way_x: [0.0f32; 8], way_y: [0.0f32; 8], way_z: [0.0f32; 8],
+            length2: [0.0f32; 8], guide: [0u32; 8], piece: [0u32; 8], count: cnt,
+        }
+        let blo = pe_math.Vec3.splat(1.0e38f32)
+        let bhi = pe_math.Vec3.splat(-1.0e38f32)
+        for k in 0u64..cnt {
+            let pe = pieces[p_idx + k]
+            let a = points[pe.point_idx.to_u64()]
+            let b = points[pe.point_idx.to_u64() + 1u64]
+            let w = b.sub(a)
+            leaf.from_x[k] = a.x; leaf.from_y[k] = a.y; leaf.from_z[k] = a.z
+            leaf.way_x[k] = w.x; leaf.way_y[k] = w.y; leaf.way_z[k] = w.z
+            leaf.length2[k] = w.length_squared()
+            leaf.guide[k] = pe.guide
+            leaf.piece[k] = pe.point_idx - starts[pe.guide.to_u64()]
+            blo = blo.min(a).min(b)
+            bhi = bhi.max(a).max(b)
+        }
+        leaves.push(leaf)
+        boxes.push((blo, bhi))
+        p_idx = end
+    }
+
+    let levels = Vec.new<Vec<HairBoxes>>()
+    while levels.is_empty() || boxes.len() > 1u64 {
+        let node_cnt = (boxes.len() + HAIR_WIDE - 1u64) / HAIR_WIDE
+        let lvl = Vec.with_capacity<HairBoxes>(node_cnt)
+        let next_boxes = Vec.with_capacity<(pe_math.Vec3, pe_math.Vec3)>(node_cnt)
+        let bi: u64 = 0u64
+        while bi < boxes.len() {
+            let bend = if bi + HAIR_WIDE < boxes.len() { bi + HAIR_WIDE } else { boxes.len() }
+            let cnt = bend - bi
+            let node = HairBoxes {
+                lo_x: [1.0e38f32; 8], lo_y: [1.0e38f32; 8], lo_z: [1.0e38f32; 8],
+                hi_x: [-1.0e38f32; 8], hi_y: [-1.0e38f32; 8], hi_z: [-1.0e38f32; 8],
+                count: cnt,
+            }
+            let nlo = pe_math.Vec3.splat(1.0e38f32)
+            let nhi = pe_math.Vec3.splat(-1.0e38f32)
+            for k in 0u64..cnt {
+                let (lo, hi) = boxes[bi + k]
+                node.lo_x[k] = lo.x; node.lo_y[k] = lo.y; node.lo_z[k] = lo.z
+                node.hi_x[k] = hi.x; node.hi_y[k] = hi.y; node.hi_z[k] = hi.z
+                nlo = nlo.min(lo)
+                nhi = nhi.max(hi)
+            }
+            lvl.push(node)
+            next_boxes.push((nlo, nhi))
+            bi = bend
+        }
+        levels.push(move lvl)
+        boxes = move next_boxes
+        if boxes.is_empty() { break }
+    }
+    let (all_lo, all_hi) = bounds_around_points(points.view_of())
+    let mx = pe_math.f32_max(
+        pe_math.f32_max(std.f32.abs(all_lo.x), std.f32.abs(all_hi.x)),
+        pe_math.f32_max(
+            pe_math.f32_max(std.f32.abs(all_lo.y), std.f32.abs(all_hi.y)),
+            pe_math.f32_max(std.f32.abs(all_lo.z), std.f32.abs(all_hi.z)),
+        ),
+    )
+    HairSearch {
+        points: move points
+        starts: move starts
+        leaves: move leaves
+        levels: move levels
+        slack: 1.0e-5f32 * mx
+    }
+}
+
+/// 8-wide BVH spatial accelerator finding the 4 nearest guide segments to any vertex (`hair_ties.rs::Search`).
+pub struct HairSearch {
+    priv points: Vec<pe_math.Vec3>
+    priv starts: Vec<u32>
+    priv leaves: Vec<HairLeaf>
+    priv levels: Vec<Vec<HairBoxes>>
+    priv slack: f32
+}
+
+@deterministic
+pub fn HairSearch.new(guides: [GuideStrandInput]) -> HairSearch {
+    let pl = HairPlanting.new(guides)
+    let _ = pl.advance(0xffff_ffff_ffff_ffffu64)
+    pl.finish()
+}
+
+pub fn HairSearch.guide_count(s: HairSearch) -> u64 {
+    if s.starts.len() > 0u64 { s.starts.len() - 1u64 } else { 0u64 }
+}
+
+@deterministic
+priv fn HairSearch.beside(s: HairSearch, p: pe_math.Vec3, guide: u32, piece: u32) -> HairNear {
+    let g_start = s.starts[guide.to_u64()]
+    let g_end = s.starts[guide.to_u64() + 1u64]
+    let seg_count = g_end - g_start - 1u32
+    let i0 = if piece > 0u32 { piece - 1u32 } else { 0u32 }
+    let i1 = if piece + 2u32 < seg_count { piece + 2u32 } else { seg_count }
+    let best = HairNear { d2: 1.0e38f32, guide, piece, along: 0.0f32 }
+    for i in i0..i1 {
+        let a = s.points[(g_start + i).to_u64()]
+        let b = s.points[(g_start + i + 1u32).to_u64()]
+        let way = b.sub(a)
+        let l2 = way.length_squared()
+        let along = if l2 > 1.0e-12f32 {
+            pe_math.f32_clamp(((p.x - a.x) * way.x + (p.y - a.y) * way.y + (p.z - a.z) * way.z) / l2, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        let rx = p.x - (a.x + way.x * along)
+        let ry = p.y - (a.y + way.y * along)
+        let rz = p.z - (a.z + way.z * along)
+        let d2 = rx * rx + ry * ry + rz * rz
+        if d2 < best.d2 {
+            best = HairNear { d2, guide, piece: i, along }
+        }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct OpenNode {
+    level: u64
+    node: u64
+    far: f32
+}
+
+@deterministic
+priv fn sort_nearest_4(mut arr: [HairNear; 4]) {
+    for i in 1u64..4u64 {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && near_less(key.d2, key.guide, arr[j - 1u64].d2, arr[j - 1u64].guide) {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+    }
+}
+
+@deterministic
+priv fn HairSearch.nearest_group(
+    s: HairSearch,
+    group: [pe_math.Vec3],
+    last: [HairNear; 4],
+) -> [[HairNear; 4]; 4] {
+    let found: [[HairNear; 4]; 4] = [last; 4]
+    let glen = group.len()
+    for gi in 0u64..glen {
+        let p = group[gi]
+        let cur = last
+        for slot in 0u64..4u64 {
+            if cur[slot].guide < HAIR_NOBODY {
+                cur[slot] = s.beside(p, cur[slot].guide, cur[slot].piece)
+            }
+        }
+        sort_nearest_4(mut cur)
+        found[gi] = cur
+    }
+    let (lo, hi) = bounds_around_points(group)
+    let box_mx = pe_math.f32_max(
+        pe_math.f32_max(std.f32.abs(lo.x), std.f32.abs(hi.x)),
+        pe_math.f32_max(
+            pe_math.f32_max(std.f32.abs(lo.y), std.f32.abs(hi.y)),
+            pe_math.f32_max(std.f32.abs(lo.z), std.f32.abs(hi.z)),
+        ),
+    )
+    let slack = s.slack + 1.0e-5f32 * box_mx
+    let gcnt = s.guide_count()
+    let count = if gcnt < HAIR_GUIDES { gcnt } else { HAIR_GUIDES }
+    if count == 0u64 || s.leaves.is_empty() {
+        return found
+    }
+
+    let calc_reach = |f_arr: [[HairNear; 4]; 4]| -> f32 {
+        let d2: f32 = 0.0f32
+        for gi in 0u64..glen {
+            let v = f_arr[gi][count - 1u64].d2
+            if v > d2 { d2 = v }
+        }
+        let r = std.f32.sqrt(d2) * (1.0f32 + 1.0e-5f32) + slack
+        r * r
+    }
+    let most = calc_reach(found)
+
+    let open: [OpenNode; 96] = [OpenNode { level: 0u64, node: 0u64, far: 0.0f32 }; 96]
+    open[0u64] = OpenNode { level: s.levels.len(), node: 0u64, far: 0.0f32 }
+    let waiting: u64 = 1u64
+    while waiting > 0u64 {
+        waiting -= 1u64
+        let cur = open[waiting]
+        if cur.far > most { continue }
+        if cur.level > 0u64 {
+            let far = s.levels[cur.level - 1u64][cur.node].far(lo, hi)
+            let cnt = s.levels[cur.level - 1u64][cur.node].count
+            let first = waiting
+            for i in 0u64..cnt {
+                if far[i] <= most && waiting < 96u64 {
+                    let cand = OpenNode { level: cur.level - 1u64, node: cur.node * HAIR_WIDE + i, far: far[i] }
+                    let at = waiting
+                    while at > first && open[at - 1u64].far < cand.far {
+                        open[at] = open[at - 1u64]
+                        at -= 1u64
+                    }
+                    open[at] = cand
+                    waiting += 1u64
+                }
+            }
+            continue
+        }
+        let leaf = s.leaves[cur.node]
+        let nearer = false
+        for gi in 0u64..glen {
+            let (d2s, alongs) = leaf.measure(group[gi])
+            let lim = found[gi][count - 1u64].d2
+            let cur_f = found[gi]
+            for i in 0u64..leaf.count {
+                if d2s[i] <= lim {
+                    keep_near(mut cur_f, HairNear { d2: d2s[i], guide: leaf.guide[i], piece: leaf.piece[i], along: alongs[i] })
+                    lim = cur_f[count - 1u64].d2
+                    nearer = true
+                }
+            }
+            found[gi] = cur_f
+        }
+        if nearer {
+            most = calc_reach(found)
+        }
+    }
+    found
+}
+
+@deterministic
+priv fn HairSearch.make_tie(s: HairSearch, p: pe_math.Vec3, nearest: [HairNear; 4]) -> HairRenderBinding {
+    let tie = HairRenderBinding.default()
+    tie.rest_local_offset = p
+    let gcnt = s.guide_count()
+    let take_n = if gcnt < HAIR_GUIDES { gcnt } else { HAIR_GUIDES }
+    let sum: f32 = 0.0f32
+    for slot in 0u64..take_n {
+        let n = nearest[slot]
+        let pieces = s.starts[n.guide.to_u64() + 1u64] - s.starts[n.guide.to_u64()] - 1u32
+        let w = 1.0f32 / (std.f32.sqrt(n.d2) + 1.0e-3f32)
+        tie.guides[slot] = n.guide
+        tie.t[slot] = (n.piece.to_f32() + n.along) / pieces.to_f32()
+        tie.weights[slot] = w
+        sum += w
+    }
+    if sum > 0.0f32 {
+        for slot in 0u64..4u64 {
+            tie.weights[slot] = tie.weights[slot] / sum
+        }
+    }
+    tie
+}
+
+@derive(Copy)
+priv struct MortonOrder {
+    key: u32
+    idx: u64
+}
+
+@deterministic
+priv fn sort_morton_order(mut arr: Vec<MortonOrder>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = arr[i]
+            let j = i
+            while j >= gap && (arr[j - gap].key > tmp.key || (arr[j - gap].key == tmp.key && arr[j - gap].idx > tmp.idx)) {
+                arr[j] = arr[j - gap]
+                j -= gap
+            }
+            arr[j] = tmp
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+/// Tie `vertices` to their 4 nearest guide strands, appending to `out` (`hair_ties.rs::Search::bind`).
+@deterministic
+pub fn HairSearch.bind(s: HairSearch, vertices: [pe_math.Vec3], mut out: Vec<HairRenderBinding>) {
+    let gcnt = s.guide_count()
+    if gcnt == 0u64 {
+        for i in 0u64..vertices.len() {
+            let b = HairRenderBinding.default()
+            b.rest_local_offset = vertices[i]
+            out.push(b)
+        }
+        return
+    }
+    let last: [HairNear; 4] = [HairNear { d2: 1.0e38f32, guide: 0u32, piece: 0u32, along: 0.0f32 }; 4]
+    for i in 0u64..4u64 {
+        let g = if i < gcnt { i.to_u32() } else { HAIR_NOBODY + i.to_u32() }
+        last[i] = HairNear { d2: 1.0e38f32, guide: g, piece: 0u32, along: 0.0f32 }
+    }
+    let pos: u64 = 0u64
+    while pos < vertices.len() {
+        let end = if pos + HAIR_RUN < vertices.len() { pos + HAIR_RUN } else { vertices.len() }
+        let run = vertices[pos..end]
+        let (rlo, rhi) = bounds_around_points(run)
+        let ext = rhi.sub(rlo).max(pe_math.Vec3.splat(1.0e-9f32))
+        let scale = pe_math.Vec3.new(1023.0f32 / ext.x, 1023.0f32 / ext.y, 1023.0f32 / ext.z)
+        let order = Vec.with_capacity<MortonOrder>(run.len())
+        for i in 0u64..run.len() {
+            order.push(MortonOrder { key: morton_key(run[i], rlo, scale), idx: i })
+        }
+        sort_morton_order(mut order)
+        let from = out.len()
+        for _ in 0u64..run.len() { out.push(HairRenderBinding.default()) }
+        let gi: u64 = 0u64
+        while gi < order.len() {
+            let gend = if gi + HAIR_GROUP < order.len() { gi + HAIR_GROUP } else { order.len() }
+            let gcnt_here = gend - gi
+            let at: [pe_math.Vec3; 4] = [pe_math.Vec3.zero(); 4]
+            for k in 0u64..gcnt_here { at[k] = run[order[gi + k].idx] }
+            let found = s.nearest_group(at[0u64..gcnt_here], last)
+            for k in 0u64..gcnt_here {
+                let vi = order[gi + k].idx
+                out[from + vi] = s.make_tie(run[vi], found[k])
+                last = found[k]
+            }
+            gi = gend
+        }
+        pos = end
+    }
+}
+
+/// Parallel `std.sync.SimPool` binding (100% bit-exact identical to `HairSearch.bind` across 1/2/4/8T!).
+@deterministic
+pub fn HairSearch.bind_parallel(s: HairSearch, vertices: [pe_math.Vec3]) -> Vec<HairRenderBinding> {
+    let n = vertices.len()
+    let out = Vec.filled<HairRenderBinding>(n, HairRenderBinding.default())
+    if n == 0u64 { return out }
+    let chunk: u64 = 1024u64
+    std.sync.SimPool.par_chunks_mut<HairRenderBinding>(mut out.items.slice_mut(0u64, n), chunk, |chunk_idx, mut dst| {
+        let start = chunk_idx * chunk
+        let end = start + dst.len()
+        let local = Vec.with_capacity<HairRenderBinding>(dst.len())
+        s.bind(vertices[start..end], mut local)
+        for i in 0u64..dst.len() {
+            dst[i] = local[i]
+        }
+    })
+    out
+}
+
+// ============================================================================
+// 3. Strand Guide Extraction, Shared `HairTies`, Incremental `HairTying` & `HairTieJob`
+// ============================================================================
+
+@derive(Copy)
+priv struct UvSample {
+    key: f32
+    pos: pe_math.Vec3
+}
+
+@deterministic
+priv fn sort_uv_samples(mut arr: Vec<UvSample>) {
+    let n = arr.len()
+    for i in 1u64..n {
+        let k = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64].key > k.key {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = k
+    }
+}
+
+/// Extracts a centerline guide strand through one connected ribbon/card (`hair_ties.rs::guide`).
+@deterministic
+priv fn extract_strand_guide(vertices: [HairMeshVertex], strand: [u32]) -> Option<GuideStrandInput> {
+    if strand.len() < 2u64 { return .None }
+    let v_min: f32 = 1.0e38f32
+    let v_max: f32 = -1.0e38f32
+    for i in 0u64..strand.len() {
+        let v = vertices[strand[i].to_u64()].uv[1u64]
+        if v < v_min { v_min = v }
+        if v > v_max { v_max = v }
+    }
+    let use_uv = (v_max - v_min) > 1.0e-3f32
+    let samples = Vec.with_capacity<UvSample>(strand.len())
+    for i in 0u64..strand.len() {
+        let vert = vertices[strand[i].to_u64()]
+        let p = pe_math.Vec3.from_array(vert.pos)
+        let key = if use_uv { (vert.uv[1u64] - v_min) / (v_max - v_min) } else { -p.y }
+        samples.push(UvSample { key, pos: p })
+    }
+    sort_uv_samples(mut samples)
+    if !use_uv {
+        let lo_k = samples[0u64].key
+        let hi_k = samples[samples.len() - 1u64].key
+        let span = pe_math.f32_max(hi_k - lo_k, 1.0e-4f32)
+        for i in 0u64..samples.len() {
+            samples[i].key = (samples[i].key - lo_k) / span
+        }
+    }
+    let half_n = strand.len() / 2u64
+    let segs: u64 = if half_n < 2u64 { 2u64 } else if half_n > 64u64 { 64u64 } else { half_n }
+    let sums = Vec.filled<pe_math.Vec3>(segs + 1u64, pe_math.Vec3.zero())
+    let counts = Vec.filled<u32>(segs + 1u64, 0u32)
+    for i in 0u64..samples.len() {
+        let bin_raw = std.f32.round(pe_math.f32_clamp(samples[i].key, 0.0f32, 1.0f32) * segs.to_f32()).to_u64()
+        let bin = if bin_raw <= segs { bin_raw } else { segs }
+        sums[bin] = sums[bin].add(samples[i].pos)
+        counts[bin] = counts[bin] + 1u32
+    }
+    let pts = Vec.with_capacity<pe_math.Vec3>(segs + 1u64)
+    for bi in 0u64..=segs {
+        if counts[bi] > 0u32 {
+            let p = sums[bi].scale(1.0f32 / counts[bi].to_f32())
+            let keep = if pts.is_empty() { true } else { pts[pts.len() - 1u64].sub(p).length_squared() > 1.0e-8f32 }
+            if keep { pts.push(p) }
+        }
+    }
+    if pts.len() < 2u64 {
+        let a = samples[0u64].pos
+        let b = samples[samples.len() - 1u64].pos
+        if vec_len(b.sub(a)) <= 1.0e-4f32 { return .None }
+        pts.clear()
+        for k in 0u32..=4u32 { pts.push(a.lerp(b, k.to_f32() * 0.25f32)) }
+    }
+    .Some(GuideStrandInput { rest_local_points: move pts, stiffness: 0.16f32 })
+}
+
+@deterministic
+priv fn dsu_root(mut parent: Vec<u32>, x_in: u32) -> u32 {
+    let x = x_in
+    while parent[x.to_u64()] != x {
+        let p = parent[x.to_u64()]
+        parent[x.to_u64()] = parent[p.to_u64()]
+        x = parent[x.to_u64()]
+    }
+    x
+}
+
+/// Completed placement-independent hair ties (`hair_ties.rs::HairTies`).
+/// Multiple placements of the same model share one `HairTies` and upload `gpu_rows` once.
+pub struct HairTies {
+    pub guides: Vec<GuideStrandInput>
+    pub bindings: Vec<HairRenderBinding>
+    pub slots: Vec<u32>
+    pub base_vertex: u32
+    pub vertex_span: u32
+    pub travel: f32
+    pub bone: Option<u64>
+    pub gpu_rows_uploaded: bool
+    pub gpu_rows_bytes: u64
+}
+
+pub fn HairTies.build_gpu_rows(mut t: HairTies) -> (Vec<HairBindGpu>, u64) {
+    let rows = Vec.with_capacity<HairBindGpu>(t.bindings.len())
+    for i in 0u64..t.bindings.len() {
+        let b = t.bindings[i]
+        rows.push(HairBindGpu {
+            guides: std.simd.u32x4.from_array(b.guides)
+            t: std.simd.f32x4.from_array(b.t)
+            weights: std.simd.f32x4.from_array(b.weights)
+            slot_meta: std.simd.u32x4.from_array([t.slots[i], 0u32, 0u32, 0u32])
+        })
+    }
+    let bytes = rows.len() * std.mem.size_of<HairBindGpu>()
+    let newly_added = if t.gpu_rows_uploaded { 0u64 } else {
+        t.gpu_rows_uploaded = true
+        t.gpu_rows_bytes = bytes
+        bytes
+    }
+    (move rows, newly_added)
+}
+
+priv enum TyingStep {
+    Join { from: u64 }
+    Sort
+    Lay { from: u64 }
+    Plant { planting: HairPlanting }
+    Bind
+}
+
+/// Incremental state machine tying dense hair mesh vertices to guide strands (`hair_ties.rs::Tying`).
+pub struct HairTying {
+    priv vertices: Vec<HairMeshVertex>
+    priv first: u64
+    priv indices: Vec<u32>
+    priv base_vertex: u32
+    priv step: TyingStep
+    priv parent: Vec<u32>
+    priv used: Vec<bool>
+    priv strand_members: Vec<u32>
+    priv strand_ends: Vec<u32>
+    priv guides: Vec<GuideStrandInput>
+    priv search: Option<HairSearch>
+    priv slots: Vec<u32>
+    priv places: Vec<pe_math.Vec3>
+    priv bone: Option<u64>
+    pub bindings: Vec<HairRenderBinding>
+}
+
+pub fn HairTying.new(
+    move vertices: Vec<HairMeshVertex>,
+    move indices: Vec<u32>,
+    move guides_opt: Option<Vec<GuideStrandInput>>,
+) -> Option<HairTying> {
+    if indices.len() < 6u64 || (indices.len() % 3u64) != 0u64 {
+        return .None
+    }
+    let lo = indices[0u64]
+    let hi = indices[0u64]
+    for i in 1u64..indices.len() {
+        if indices[i] < lo { lo = indices[i] }
+        if indices[i] > hi { hi = indices[i] }
+    }
+    if hi.to_u64() >= vertices.len() || hi - lo >= MAX_PIECE_VERTEX_SPAN {
+        return .None
+    }
+    for i in 0u64..indices.len() { indices[i] = indices[i] - lo }
+    let span = (hi - lo + 1u32).to_u64()
+    let parent = Vec.with_capacity<u32>(span)
+    for i in 0u64..span { parent.push(i.to_u32()) }
+    let guides = match move guides_opt {
+        .Some(gs) => move gs
+        .None => Vec.new<GuideStrandInput>()
+    }
+    .Some(HairTying {
+        vertices: move vertices
+        first: lo.to_u64()
+        indices: move indices
+        base_vertex: lo
+        step: .Join { from: 0u64 }
+        parent: move parent
+        used: Vec.filled<bool>(span, false)
+        strand_members: Vec.new<u32>()
+        strand_ends: Vec.new<u32>()
+        guides: move guides
+        search: .None
+        slots: Vec.new<u32>()
+        places: Vec.new<pe_math.Vec3>()
+        bone: .None
+        bindings: Vec.new<HairRenderBinding>()
+    })
+}
+
+pub fn HairTying.copy_slice(
+    vertices: [HairMeshVertex],
+    indices: [u32],
+    move guides_opt: Option<Vec<GuideStrandInput>>,
+) -> Option<HairTying> {
+    if indices.len() < 6u64 || (indices.len() % 3u64) != 0u64 {
+        return .None
+    }
+    let lo = indices[0u64]
+    let hi = indices[0u64]
+    for i in 1u64..indices.len() {
+        if indices[i] < lo { lo = indices[i] }
+        if indices[i] > hi { hi = indices[i] }
+    }
+    if hi.to_u64() >= vertices.len() || hi - lo >= MAX_PIECE_VERTEX_SPAN {
+        return .None
+    }
+    let own = Vec.with_capacity<HairMeshVertex>((hi - lo + 1u32).to_u64())
+    for i in lo.to_u64()..=hi.to_u64() { own.push(vertices[i]) }
+    let rel_idx = Vec.with_capacity<u32>(indices.len())
+    for i in 0u64..indices.len() { rel_idx.push(indices[i] - lo) }
+    let .Some(tying) = HairTying.new(move own, move rel_idx, move guides_opt) else { return .None }
+    tying.base_vertex = lo
+    .Some(move tying)
+}
+
+@deterministic
+priv fn HairTying.sort_strands(mut ty: HairTying) {
+    let n_par = ty.parent.len()
+    let starts = Vec.filled<u32>(n_par + 1u64, 0u32)
+    let roots = Vec.new<u32>()
+    let bone_weights = Vec.new<u64>()
+    for i in 0u64..ty.used.len() {
+        if !ty.used[i] { continue }
+        let r = dsu_root(mut ty.parent, i.to_u32())
+        starts[r.to_u64() + 1u64] = starts[r.to_u64() + 1u64] + 1u32
+        roots.push(r)
+        ty.slots.push(i.to_u32())
+        let v = ty.vertices[ty.first + i]
+        ty.places.push(pe_math.Vec3.from_array(v.pos))
+        for k in 0u64..4u64 {
+            let w = v.weights[k]
+            if w > 0u8 {
+                let j = v.joints[k].to_u64()
+                let need = j + 1u64
+                if bone_weights.len() < need {
+                    bone_weights.reserve(need - bone_weights.len())
+                    while bone_weights.len() < need { bone_weights.push(0u64) }
+                }
+                bone_weights[j] = bone_weights[j] + w.to_u64()
+            }
+        }
+    }
+    let best_bone: Option<u64> = .None
+    let best_w: u64 = 0u64
+    for j in 0u64..bone_weights.len() {
+        if bone_weights[j] > best_w {
+            best_w = bone_weights[j]
+            best_bone = .Some(j)
+        }
+    }
+    ty.bone = best_bone
+    for i in 1u64..starts.len() { starts[i] = starts[i] + starts[i - 1u64] }
+    let members = Vec.filled<u32>(roots.len(), 0u32)
+    let next = Vec.with_capacity<u32>(starts.len())
+    for i in 0u64..starts.len() { next.push(starts[i]) }
+    for idx in 0u64..roots.len() {
+        let r = roots[idx].to_u64()
+        let at = next[r].to_u64()
+        members[at] = ty.slots[idx]
+        next[r] = next[r] + 1u32
+    }
+    let ends = Vec.new<u32>()
+    for i in 0u64..(starts.len() - 1u64) {
+        if starts[i + 1u64] - starts[i] >= 4u32 {
+            ends.push(starts[i])
+            ends.push(starts[i + 1u64])
+        }
+    }
+    ty.strand_members = move members
+    ty.strand_ends = move ends
+    ty.parent.clear()
+    ty.used.clear()
+}
+
+@deterministic
+priv fn HairTying.start_plant(mut ty: HairTying) -> TyingStep {
+    let valid = Vec.with_capacity<GuideStrandInput>(ty.guides.len())
+    for i in 0u64..ty.guides.len() {
+        if ty.guides[i].rest_local_points.len() > 1u64 {
+            let pts = Vec.with_capacity<pe_math.Vec3>(ty.guides[i].rest_local_points.len())
+            for k in 0u64..ty.guides[i].rest_local_points.len() {
+                pts.push(ty.guides[i].rest_local_points[k])
+            }
+            valid.push(GuideStrandInput { rest_local_points: move pts, stiffness: ty.guides[i].stiffness })
+        }
+    }
+    ty.guides = move valid
+    .Plant { planting: HairPlanting.new(ty.guides.view_of()) }
+}
+
+/// Perform one incremental chunk of tying work worth about `vertices` ties (`hair_ties.rs::Tying::advance`).
+/// Returns `true` once all tying work is complete.
+@deterministic
+pub fn HairTying.advance(mut ty: HairTying, vertices: u64) -> bool {
+    let cur = move ty.step
+    ty.step = .Bind
+    match move cur {
+        .Join { from } => {
+            let step_n = if vertices > 10_000_000u64 { ty.indices.len() } else { vertices * 96u64 }
+            let to = if from + step_n < ty.indices.len() { from + step_n } else { ty.indices.len() }
+            let k = from
+            while k + 3u64 <= to {
+                let i0 = ty.indices[k]
+                let i1 = ty.indices[k + 1u64]
+                let i2 = ty.indices[k + 2u64]
+                ty.used[i0.to_u64()] = true
+                ty.used[i1.to_u64()] = true
+                ty.used[i2.to_u64()] = true
+                let r0 = dsu_root(mut ty.parent, i0)
+                let r1 = dsu_root(mut ty.parent, i1)
+                ty.parent[r1.to_u64()] = r0
+                let r1b = dsu_root(mut ty.parent, i1)
+                let r2 = dsu_root(mut ty.parent, i2)
+                ty.parent[r2.to_u64()] = r1b
+                k += 3u64
+            }
+            ty.step = if to < ty.indices.len() { .Join { from: to } } else { .Sort }
+            false
+        }
+        .Sort => {
+            ty.sort_strands()
+            ty.step = if ty.guides.is_empty() { .Lay { from: 0u64 } } else { ty.start_plant() }
+            false
+        }
+        .Lay { from } => {
+            let all = ty.strand_ends.len() / 2u64
+            let count = if vertices / 4u64 < 1u64 { 1u64 } else { vertices / 4u64 }
+            let to = if from + count < all { from + count } else { all }
+            let own = ty.vertices.view_of()[ty.first..ty.vertices.len()]
+            for i in from..to {
+                let picked = ty.guides.len()
+                if picked < MAX_LIVE_GUIDES && (i * MAX_LIVE_GUIDES >= picked * all) {
+                    let s0 = ty.strand_ends[i * 2u64].to_u64()
+                    let s1 = ty.strand_ends[i * 2u64 + 1u64].to_u64()
+                    if extract_strand_guide(own, ty.strand_members.view_of()[s0..s1]) is .Some(g) {
+                        ty.guides.push(move g)
+                    }
+                }
+            }
+            if to < all {
+                ty.step = .Lay { from: to }
+            } else {
+                // Fallback guide if no >=4-vertex strands existed (matches card fallback in hair_ties.rs)
+                if ty.guides.is_empty() && ty.places.len() >= 4u64 {
+                    let (lo, hi) = bounds_around_points(ty.places.view_of())
+                    if vec_len(hi.sub(lo)) > 1.0e-4f32 {
+                        let pts = Vec.with_capacity<pe_math.Vec3>(5u64)
+                        let top = pe_math.Vec3.new((lo.x + hi.x) * 0.5f32, hi.y, (lo.z + hi.z) * 0.5f32)
+                        let bot = pe_math.Vec3.new((lo.x + hi.x) * 0.5f32, lo.y, (lo.z + hi.z) * 0.5f32)
+                        for k in 0u32..=4u32 { pts.push(top.lerp(bot, k.to_f32() * 0.25f32)) }
+                        ty.guides.push(GuideStrandInput { rest_local_points: move pts, stiffness: 0.16f32 })
+                    }
+                }
+                ty.step = ty.start_plant()
+            }
+            false
+        }
+        .Plant { planting } => {
+            if planting.uncut.is_empty() {
+                ty.search = .Some(planting.finish())
+                ty.step = .Bind
+            } else {
+                let budget = if vertices > 10_000_000u64 { 0xffff_ffff_ffff_ffffu64 } else { vertices * 64u64 }
+                let _ = planting.advance(budget)
+                ty.step = .Plant { planting: move planting }
+            }
+            false
+        }
+        .Bind => {
+            ty.step = .Bind
+            if ty.search is .Some(srch) {
+                if srch.guide_count() > 0u64 {
+                    let from = ty.bindings.len()
+                    let to = if vertices > ty.places.len() - from { ty.places.len() } else { from + vertices }
+                    srch.bind(ty.places.view_of()[from..to], mut ty.bindings)
+                    if to < ty.places.len() {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Complete all remaining tying work using `std.sync.SimPool` parallel binding (`hair_ties.rs::Tying::finish`).
+@deterministic
+pub fn HairTying.finish(move ty: HairTying) -> Option<HairTies> {
+    while !(ty.step is .Bind) {
+        let _ = ty.advance(0xffff_ffff_ffff_ffffu64)
+    }
+    if ty.search is .Some(srch) {
+        if srch.guide_count() > 0u64 && ty.bindings.len() < ty.places.len() {
+            let from = ty.bindings.len()
+            let rest = srch.bind_parallel(ty.places.view_of()[from..ty.places.len()])
+            for i in 0u64..rest.len() { ty.bindings.push(rest[i]) }
+        }
+    }
+    if ty.places.len() < 4u64 || ty.guides.is_empty() || ty.slots.is_empty() {
+        return .None
+    }
+    let (lo, hi) = bounds_around_points(ty.places.view_of())
+    let travel = pe_math.f32_clamp(vec_len(hi.sub(lo)) * 0.5f32 * 3.5f32, 1.5f32, 16.0f32)
+    let span = ty.slots[ty.slots.len() - 1u64] + 1u32
+    .Some(HairTies {
+        guides: move ty.guides
+        bindings: move ty.bindings
+        slots: move ty.slots
+        base_vertex: ty.base_vertex
+        vertex_span: span
+        travel
+        bone: ty.bone
+        gpu_rows_uploaded: false
+        gpu_rows_bytes: 0u64
+    })
+}
+
+/// Non-blocking arrived-hair tying job (`hair_ties.rs::Hair`).
+pub struct HairTieJob {
+    pub model: u64
+    pub piece: u64
+    pub detail_base: u32
+    priv tying: Option<HairTying>
+}
+
+pub fn HairTieJob.new(model: u64, piece: u64, detail_base: u32, move tying: HairTying) -> HairTieJob {
+    HairTieJob { model, piece, detail_base, tying: .Some(move tying) }
+}
+
+/// Advances one per-frame slice (`HAIR_TIED_PER_FRAME`); returns `true` when ready for `finish()`.
+@deterministic
+pub fn HairTieJob.advance(mut job: HairTieJob) -> bool {
+    let taken = move job.tying
+    job.tying = .None
+    match move taken {
+        .Some(ty) => {
+            let done = ty.advance(HAIR_TIED_PER_FRAME)
+            job.tying = .Some(move ty)
+            done
+        }
+        .None => true
+    }
+}
+
+/// Finishes all remaining work immediately (used when `advance()` returns `true` or for offline films).
+@deterministic
+pub fn HairTieJob.finish(move job: HairTieJob) -> Option<HairTies> {
+    match move job.tying {
+        .Some(ty) => ty.finish()
+        .None => .None
+    }
+}
+
+// ============================================================================
+// 4. Shared Multi-Placement Groom Coordinator (`xpbd/mod.rs` `bind_hair`/`tie_hair`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct GroomPieceKey {
+    pub root_index: u64
+    pub part_index: u64
+    pub piece_index: u64
+    pub high_lod: bool
+}
+
+pub struct PendingDetailHair {
+    pub key: GroomPieceKey
+    pub model_slot: u64
+    pub skin: Option<u64>
+    pub params: HairSimParams
+    pub reserved_vertex_span: u32
+    pub bank_offset_bytes: u32
+    pub bank_bytes: u32
+}
+
+pub struct ActiveGroomPlacement {
+    pub key: GroomPieceKey
+    pub ties_id: u64
+    pub base_vertex: u32
+    pub bank_offset_bytes: u32
+    pub bank_bytes: u32
+    pub dominant_bone: Option<(u64, u64)>
+    pub sim: HairStrandGroomSim
+    pub gpu_bytes: u64
+}
+
+/// Coordinates non-blocking detail-hair tying and shared `HairTies` across multiple placements
+/// of the same model (`69514b322`, `hair_ties_tests.rs::a_game_goes_on_while_hair_arrives`).
+pub struct GroomTieCoordinator {
+    pub pending: Vec<PendingDetailHair>
+    pub jobs: Vec<HairTieJob>
+    pub shared_ties: Vec<HairTies>
+    pub grooms: Vec<ActiveGroomPlacement>
+    pub gpu_buffer_bytes: u64
+}
+
+pub fn GroomTieCoordinator.new() -> GroomTieCoordinator {
+    GroomTieCoordinator {
+        pending: Vec.new<PendingDetailHair>()
+        jobs: Vec.new<HairTieJob>()
+        shared_ties: Vec.new<HairTies>()
+        grooms: Vec.new<ActiveGroomPlacement>()
+        gpu_buffer_bytes: 0u64
+    }
+}
+
+pub fn GroomTieCoordinator.is_tying(c: GroomTieCoordinator, model: u64) -> bool {
+    for i in 0u64..c.jobs.len() {
+        if c.jobs[i].model == model { return true }
+    }
+    false
+}
+
+pub fn GroomTieCoordinator.has_piece(c: GroomTieCoordinator, key: GroomPieceKey) -> bool {
+    for i in 0u64..c.grooms.len() {
+        if c.grooms[i].key == key { return true }
+    }
+    false
+}
+
+/// Starts non-blocking hair tying for arrived detail pieces of `model` (`xpbd/mod.rs::bind_hair`).
+pub fn GroomTieCoordinator.bind_hair(
+    mut c: GroomTieCoordinator,
+    model: u64,
+    ranges: [[u32; 2]],
+    vertices: [HairMeshVertex],
+    indices: [u32],
+    detail_base: u32,
+) {
+    // Collect unique piece indices pending for `model`
+    let pieces = Vec.new<u64>()
+    for i in 0u64..c.pending.len() {
+        if c.pending[i].model_slot == model {
+            let p = c.pending[i].key.piece_index
+            let dup = for k in 0u64..pieces.len() {
+                if pieces[k] == p { break true }
+            } else { false }
+            if !dup { pieces.push(p) }
+        }
+    }
+    for pi in 0u64..pieces.len() {
+        let piece = pieces[pi]
+        let started = false
+        if piece < ranges.len() {
+            let first = ranges[piece][0u64].to_u64()
+            let count = ranges[piece][1u64].to_u64()
+            if first + count <= indices.len() {
+                if HairTying.copy_slice(vertices, indices[first..(first + count)], .None) is .Some(ty) {
+                    c.jobs.push(HairTieJob.new(model, piece, detail_base, move ty))
+                    started = true
+                }
+            }
+        }
+        if !started {
+            let kept = Vec.new<PendingDetailHair>()
+            for j in 0u64..c.pending.len() {
+                let item = c.pending[j]
+                if !(item.model_slot == model && item.key.piece_index == piece) {
+                    kept.push(item)
+                }
+            }
+            c.pending = move kept
+        }
+    }
+}
+
+/// Advances online tying by one frame or completes all jobs immediately for offline films (`xpbd/mod.rs::tie_hair`).
+@deterministic
+pub fn GroomTieCoordinator.fit_fine(mut c: GroomTieCoordinator, offline: bool) {
+    let taken_jobs = move c.jobs
+    c.jobs = Vec.new<HairTieJob>()
+    let kept_jobs = Vec.with_capacity<HairTieJob>(taken_jobs.len())
+    let stopped = false
+    for job in move taken_jobs {
+        if stopped {
+            kept_jobs.push(move job)
+            continue
+        }
+        let ready = if offline { true } else { job.advance() }
+        if !ready {
+            kept_jobs.push(move job)
+            stopped = true
+            continue
+        }
+        let model = job.model
+        let piece = job.piece
+        let detail_base = job.detail_base
+        let ties_opt = job.finish()
+
+        let here = Vec.new<PendingDetailHair>()
+        let rest = Vec.new<PendingDetailHair>()
+        for i in 0u64..c.pending.len() {
+            let item = c.pending[i]
+            if item.model_slot == model && item.key.piece_index == piece {
+                here.push(item)
+            } else {
+                rest.push(item)
+            }
+        }
+        c.pending = move rest
+
+        match move ties_opt {
+            .Some(ties) => {
+                let ties_id = c.shared_ties.len()
+                let span = ties.vertex_span
+                let base_v = ties.base_vertex
+                let bone_opt = ties.bone
+                c.shared_ties.push(move ties)
+
+                for i in 0u64..here.len() {
+                    let g = here[i]
+                    if span > g.reserved_vertex_span { continue }
+                    let (_rows, shared_added) = c.shared_ties[ties_id].build_gpu_rows()
+                    let per_inst_bytes: u64 = 1024u64
+                    let total_added = per_inst_bytes + shared_added
+                    c.gpu_buffer_bytes += total_added
+                    let dom_bone: Option<(u64, u64)> = match (g.skin, bone_opt) {
+                        (.Some(sk), .Some(bn)) => .Some((sk, bn))
+                        _ => .None
+                    }
+                    let sim = HairStrandGroomSim.new(
+                        c.shared_ties[ties_id].guides.view_of(),
+                        Vec.new<ClothCollider>(),
+                        pe_math.Mat4.identity(),
+                        g.params,
+                    )
+                    c.grooms.push(ActiveGroomPlacement {
+                        key: g.key
+                        ties_id
+                        base_vertex: base_v + detail_base
+                        bank_offset_bytes: g.bank_offset_bytes
+                        bank_bytes: g.bank_bytes
+                        dominant_bone: dom_bone
+                        sim: move sim
+                        gpu_bytes: total_added
+                    })
+                }
+            }
+            .None => {}
+        }
+        if !offline {
+            stopped = true
+        }
+    }
+    c.jobs = move kept_jobs
+}

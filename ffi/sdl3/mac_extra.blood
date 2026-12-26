@@ -1,0 +1,135 @@
+/// macOS App Nap inhibition (`crates/desktop/src/awake.rs`) and Dock icon helper
+/// (`crates/desktop/src/icon.rs`) built directly on `pkg/objc` sealed ARC handles.
+///
+/// On non-macOS targets (`std.os.target_os() != 1u8`), every operation is a safe no-op.
+namespace pe.ffi.sdl3
+
+/// `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`
+/// = `0x00FFFFFF | 0xFF00000000` (exact Apple options from `crates/desktop/src/awake.rs:41`).
+pub const NS_ACTIVITY_USER_INTERACTIVE_NO_SLEEP_BLOCK: u64 = 0xFF00FFFFFFu64
+
+pub extern service MacAwakeObjc {
+    @objc_class("NSProcessInfo") fn process_info_cls() -> objc.ObjcClass
+    @objc("processInfo") fn process_info(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc_class("NSString") fn nsstring_cls() -> objc.ObjcClass
+    @objc("stringWithUTF8String:") fn nsstring_utf8(cls: objc.ObjcClass, s: std.ffi.CStr) -> objc.Id<objc.AnyObj>
+    @objc("beginActivityWithOptions:reason:") fn begin_activity(
+        info: objc.Id<objc.AnyObj>,
+        options: u64,
+        reason: objc.Id<objc.AnyObj>,
+    ) -> objc.Id<objc.AnyObj>
+    @objc("endActivity:") fn end_activity(info: objc.Id<objc.AnyObj>, token: objc.Id<objc.AnyObj>)
+
+    @objc_class("NSApplication") fn nsapp_cls() -> objc.ObjcClass
+    @objc("sharedApplication") fn shared_app(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc_class("NSData") fn nsdata_cls() -> objc.ObjcClass
+    @objc("dataWithBytes:length:") fn nsdata_bytes(
+        cls: objc.ObjcClass,
+        @ptr bytes: [u8],
+        len: std.ffi.CSize,
+    ) -> objc.Id<objc.AnyObj>
+    @objc_class("NSImage") fn nsimage_cls() -> objc.ObjcClass
+    @objc("alloc") fn nsimage_alloc(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>
+    @objc("initWithData:") fn nsimage_init_data(
+        move img: objc.Retained<objc.AnyObj>,
+        data: objc.Id<objc.AnyObj>,
+    ) -> Option<objc.Retained<objc.AnyObj>>
+    @objc("setApplicationIconImage:") fn set_app_icon(app: objc.Id<objc.AnyObj>, img: objc.Id<objc.AnyObj>)
+}
+
+/// Holds an active macOS App Nap inhibition token (linear ownership prevents leaks).
+pub struct AwakeGuard {
+    priv token: Option<objc.Retained<objc.AnyObj>>
+}
+
+/// Creates an inactive `AwakeGuard`.
+pub fn AwakeGuard.inactive() -> AwakeGuard {
+    AwakeGuard { token: .None }
+}
+
+/// Whether this guard currently holds a live App Nap activity token.
+pub fn AwakeGuard.is_held(g: AwakeGuard) -> bool {
+    match g.token {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Matches `crates/desktop/src/awake.rs:needed`: only a settled hidden non-scripted game may nap.
+pub fn awake_needed(scripted: bool, hidden: bool, loading: bool) -> bool {
+    scripted || !hidden || loading
+}
+
+/// Acquires or releases the macOS `NSProcessInfo` App Nap activity token.
+pub fn AwakeGuard.set(mut g: AwakeGuard, awake: bool) needs { MacAwakeObjc, objc.AutoreleasePool, objc.ObjcArc } {
+    // 1u8 == macOS in std.os.target_os() (0=Linux, 1=macOS, 2=Windows).
+    if std.os.target_os() != 1u8 { return }
+    let held = g.is_held()
+    if awake == held { return }
+    objc.with_autorelease_pool(|| {
+        let info = MacAwakeObjc.process_info(MacAwakeObjc.process_info_cls())
+        if awake {
+            let reason = MacAwakeObjc.nsstring_utf8(MacAwakeObjc.nsstring_cls(), c"Running the game")
+            let tok_id = MacAwakeObjc.begin_activity(info, NS_ACTIVITY_USER_INTERACTIVE_NO_SLEEP_BLOCK, reason)
+            let retained = objc.retain<objc.AnyObj>(tok_id)
+            objc.end_autoreleased<objc.AnyObj>(move tok_id)
+            objc.end_autoreleased<objc.AnyObj>(move reason)
+            let prev = std.mem.replace<Option<objc.Retained<objc.AnyObj>>>(mut g.token, .Some(move retained))
+            match prev {
+                .Some(old) => objc.release<objc.AnyObj>(move old)
+                .None => {}
+            }
+        } else {
+            let old = std.mem.replace<Option<objc.Retained<objc.AnyObj>>>(mut g.token, .None)
+            match old {
+                .Some(tok) => {
+                    objc.with_id<objc.AnyObj, ()>(tok, |id| {
+                        MacAwakeObjc.end_activity(info, id)
+                    })
+                    objc.release<objc.AnyObj>(move tok)
+                }
+                .None => {}
+            }
+        }
+        objc.end_autoreleased<objc.AnyObj>(move info)
+    })
+}
+
+/// Explicitly ends and releases any held activity token before dropping `AwakeGuard`.
+pub fn AwakeGuard.release(move g: AwakeGuard) needs { MacAwakeObjc, objc.AutoreleasePool, objc.ObjcArc } {
+    let cur = move g
+    cur.set(false)
+    let AwakeGuard { token } = cur
+    match token {
+        .Some(tok) => objc.release<objc.AnyObj>(move tok)
+        .None => {}
+    }
+}
+
+/// Sets the macOS Dock / application switcher icon from encoded PNG bytes (`icon.rs:dock_png`).
+/// Safe no-op on non-macOS targets or when `png_bytes` is empty.
+pub fn set_macos_dock_icon_png(png_bytes: [u8]) -> bool needs { MacAwakeObjc, objc.AutoreleasePool, objc.ObjcArc } {
+    if std.os.target_os() != 1u8 || png_bytes.len() == 0u64 { return false }
+    objc.with_autorelease_pool(|| -> bool {
+        let data = MacAwakeObjc.nsdata_bytes(
+            MacAwakeObjc.nsdata_cls(),
+            png_bytes,
+            std.ffi.CSize.from_u64(png_bytes.len()),
+        )
+        let alloc_img = MacAwakeObjc.nsimage_alloc(MacAwakeObjc.nsimage_cls())
+        let maybe_img = MacAwakeObjc.nsimage_init_data(move alloc_img, data)
+        objc.end_autoreleased<objc.AnyObj>(move data)
+        match maybe_img {
+            .Some(img) => {
+                let app = MacAwakeObjc.shared_app(MacAwakeObjc.nsapp_cls())
+                objc.with_id<objc.AnyObj, ()>(img, |img_id| {
+                    MacAwakeObjc.set_app_icon(app, img_id)
+                })
+                objc.end_autoreleased<objc.AnyObj>(move app)
+                objc.release<objc.AnyObj>(move img)
+                true
+            }
+            .None => false
+        }
+    })
+}

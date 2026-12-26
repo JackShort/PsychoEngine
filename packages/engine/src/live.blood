@@ -1,0 +1,645 @@
+/// Live development session orchestration wired directly to Baku-style `pe-script`
+/// (BLAKE3-cached `cdylib` hot-reloading, `world.ScriptAbiTag` layout guard, and atomic
+/// `checkpoint()` / `rollback()`) matching `crates/engine/src/live.rs` and `live/update.rs`.
+namespace engine
+
+pub struct LiveInstance {
+    pub id: str
+    pub owner_session: str
+    pub revision: str
+    pub editable: bool
+    pub controls: bool
+    pub state: str
+    pub channel_token: str
+    pub script_generation: u32
+    pub last_script_digest: str
+    pub canonical_state_json: str
+    pub hot_reloads: u64
+    pub rollbacks: u64
+}
+
+pub fn LiveInstance.clone_inst(inst: LiveInstance) -> LiveInstance {
+    LiveInstance {
+        id: inst.id.clone()
+        owner_session: inst.owner_session.clone()
+        revision: inst.revision.clone()
+        editable: inst.editable
+        controls: inst.controls
+        state: inst.state.clone()
+        channel_token: inst.channel_token.clone()
+        script_generation: inst.script_generation
+        last_script_digest: inst.last_script_digest.clone()
+        canonical_state_json: inst.canonical_state_json.clone()
+        hot_reloads: inst.hot_reloads
+        rollbacks: inst.rollbacks
+    }
+}
+
+pub fn LiveInstance.info_json(inst: LiveInstance) -> str {
+    let jb = JsonOut.with_capacity(320u64)
+    jb.push_raw("{\"instance\":")
+    jb.push_str(inst.id)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(inst.revision)
+    jb.push_raw(",\"editable\":")
+    jb.push_bool(inst.editable)
+    jb.push_raw(",\"controls\":")
+    jb.push_bool(inst.controls)
+    jb.push_raw(",\"state\":")
+    jb.push_str(inst.state)
+    jb.push_raw(",\"scriptGeneration\":")
+    jb.push_u64(inst.script_generation.to_u64())
+    jb.push_raw(",\"hotReloads\":")
+    jb.push_u64(inst.hot_reloads)
+    jb.push_raw(",\"rollbacks\":")
+    jb.push_u64(inst.rollbacks)
+    jb.push_raw(",\"development\":true}")
+    jb.into_str()
+}
+
+/// Redacts private channel bearer tokens from development logs (`live.rs::launch`).
+pub fn redact_channel_token(log_text: str, token: str) -> str {
+    if token.len() == 0u64 { return log_text.clone() }
+    log_text.replace(token, "[private]")
+}
+
+/// Returns allowed Studio broker ops for editable live sessions (`live.rs::studio_launch_config`).
+pub fn studio_broker_ops(editable: bool, controls: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    if editable && controls {
+        out.push("revisionList")
+        out.push("revisionFeed")
+        out.push("revisionDiff")
+        out.push("revertRevision")
+        out.push("captureSnapshot")
+        out.push("patch")
+        out.push("bakePose")
+        out.push("undo")
+        out.push("redo")
+    }
+    out
+}
+
+pub struct LiveSessionHost {
+    pub instances: pe_codec.SortedMap<LiveInstance>
+    pub drafts: DraftStore
+    pub next_id: u64
+}
+
+pub fn LiveSessionHost.new() -> LiveSessionHost {
+    LiveSessionHost {
+        instances: pe_codec.SortedMap.new<LiveInstance>()
+        drafts: DraftStore.new()
+        next_id: 1u64
+    }
+}
+
+pub fn LiveSessionHost.open_instance(
+    mut host: LiveSessionHost,
+    session_id: str,
+    revision: str,
+    editable: bool,
+    controls: bool,
+    initial_state_json: str,
+) -> LiveInstance {
+    let n = host.next_id
+    host.next_id += 1u64
+    let iid = "live_${n}"
+    let tok = "tok_${short_digest(pe_codec.digest_str("${iid}:${session_id}:${revision}"), 24u64)}"
+    let inst = LiveInstance {
+        id: iid.clone()
+        owner_session: session_id.clone()
+        revision: revision.clone()
+        editable
+        controls
+        state: "running"
+        channel_token: tok
+        script_generation: 0u32
+        last_script_digest: ""
+        canonical_state_json: initial_state_json.clone()
+        hot_reloads: 0u64
+        rollbacks: 0u64
+    }
+    let _ = host.instances.insert(iid, inst.clone_inst())
+    inst
+}
+
+pub fn LiveSessionHost.list_json(host: LiveSessionHost, session_id: str) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"instances\":[")
+    let count: u64 = 0u64
+    for i in 0u64..host.instances.len() {
+        if host.instances.val_at_view(i) is .Some(inst) {
+            if inst.owner_session == session_id {
+                if count > 0u64 { jb.push_byte(44u8) }
+                jb.push_raw(inst.info_json())
+                count += 1u64
+            }
+        }
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+pub struct LiveHotReloadReport {
+    pub instance_id: str
+    pub v1_state: str
+    pub v2_state: str
+    pub v1_cache_hit: bool
+    pub v2_cache_hit: bool
+    pub generation: u32
+    pub abi_mismatch_rejected: bool
+    pub fault_rolled_back: bool
+    pub final_state: str
+}
+
+/// Live end-to-end orchestration over `pe-script` against a live `LiveInstance`:
+/// 1. Compiles `script_v1` into a BLAKE3-cached `cdylib` (`caps: []`), loads + verifies `ScriptAbiTag`
+/// 2. Invokes `v1` with `input_v1`
+/// 3. Compiles & hot-reloads `script_v2` preserving live canonical state, invokes with `input_v2`
+/// 4. Optionally verifies an incompatible schema is rejected without disturbing live state
+/// 5. Optionally hot-reloads `fault_script` and verifies error triggers atomic rollback!
+pub fn LiveSessionHost.run_live_script_hot_reload(
+    mut host: LiveSessionHost,
+    instance_id: str,
+    script_host: VenomScriptHost,
+    module_id: str,
+    state_schema: str,
+    script_v1: str,
+    input_v1: str,
+    script_v2: str,
+    input_v2: str,
+    fault_script: Option<str>,
+    fault_input: str,
+) -> Result<LiveHotReloadReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let .Some(inst) = host.instances.remove(instance_id) else {
+        return .Err(EngineFault.new("runtime_unknown", "unknown live instance '${instance_id}'"))
+    }
+    let opts = script_host.compile_options(module_id, state_schema, INTERACTIVE_DEFAULT_STEPS)
+
+    let art1 = match pe_script.compile_script(opts, script_v1) {
+        .Ok(a) => move a
+        .Err(_) => {
+            let _ = host.instances.insert(instance_id.clone(), move inst)
+            return .Err(EngineFault.new("script_compile_error", "failed to compile live script v1"))
+        }
+    }
+    let expected_abi = world.ScriptAbiTag.new(
+        module_id,
+        state_schema,
+        world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE,
+    )
+    let sess = match pe_script.ScriptSession.load(expected_abi, art1.path, inst.canonical_state_json) {
+        .Ok(s) => move s
+        .Err(_) => {
+            let _ = host.instances.insert(instance_id.clone(), move inst)
+            return .Err(EngineFault.new("script_load_error", "failed to dlopen live script v1"))
+        }
+    }
+    defer sess.close()
+
+    let out1 = match sess.invoke(input_v1) {
+        .Ok(o) => move o
+        .Err(_) => {
+            let _ = host.instances.insert(instance_id.clone(), move inst)
+            return .Err(EngineFault.new("script_error", "live script v1 invocation failed"))
+        }
+    }
+
+    // Compile & hot-reload v2 preserving canonical state
+    let art2 = match pe_script.compile_script(opts, script_v2) {
+        .Ok(a) => move a
+        .Err(_) => {
+            let _ = host.instances.insert(instance_id.clone(), move inst)
+            return .Err(EngineFault.new("script_compile_error", "failed to compile live script v2"))
+        }
+    }
+    if sess.hot_reload(art2.path) is .Err(_) {
+        let _ = host.instances.insert(instance_id.clone(), move inst)
+        return .Err(EngineFault.new("hot_reload_error", "hot_reload v1 -> v2 failed"))
+    }
+    let out2 = match sess.invoke(input_v2) {
+        .Ok(o) => move o
+        .Err(_) => {
+            let _ = host.instances.insert(instance_id.clone(), move inst)
+            return .Err(EngineFault.new("script_error", "live script v2 invocation failed"))
+        }
+    }
+
+    // Verify incompatible schema rejection without disturbing live state
+    let bad_opts = script_host.compile_options(module_id, "${state_schema}.INCOMPATIBLE", INTERACTIVE_DEFAULT_STEPS)
+    let abi_rejected = match pe_script.compile_script(bad_opts, script_v1) {
+        .Ok(bad_art) => sess.hot_reload(bad_art.path) is .Err(.AbiMismatch { .. })
+        .Err(_) => false
+    }
+
+    // Optional fault script to verify atomic rollback
+    let fault_rolled_back = false
+    if fault_script is .Some(fsrc) {
+        if pe_script.compile_script(opts, fsrc) is .Ok(fart) {
+            if sess.hot_reload(fart.path) is .Ok(_) {
+                let before_fault = sess.canonical_state.clone()
+                if sess.invoke(fault_input) is .Err(.ScriptError { .. }) {
+                    fault_rolled_back = sess.canonical_state == before_fault && sess.total_rollbacks >= 1u64
+                }
+            }
+        }
+    }
+
+    inst.script_generation = sess.generation
+    inst.last_script_digest = art2.cache_key.clone()
+    inst.canonical_state_json = sess.canonical_state.clone()
+    inst.hot_reloads += 1u64
+    inst.rollbacks += sess.total_rollbacks
+    let final_state = inst.canonical_state_json.clone()
+    let gen = inst.script_generation
+    let _ = host.instances.insert(instance_id.clone(), move inst)
+
+    .Ok(LiveHotReloadReport {
+        instance_id: instance_id.clone()
+        v1_state: out1.next_state
+        v2_state: out2.next_state
+        v1_cache_hit: art1.cache_hit
+        v2_cache_hit: art2.cache_hit
+        generation: gen
+        abi_mismatch_rejected: abi_rejected
+        fault_rolled_back
+        final_state
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `origin/main` Live Editor Hand Tools Parity
+// (`4e701882d`, `6cff9681d`, `72b1efa90`, `1681a03e0`, `e96e573b5`,
+//  `cb6cbb8eb`, `103d6708b`, `16cabe6cf`, `868a899df`)
+// ---------------------------------------------------------------------------
+
+pub const MAX_HAND_SELECTION: u64 = 256u64
+pub const HAND_MOVE_STEP: f32 = 0.1f32
+pub const HAND_ROTATE_DEG_STEP: f32 = 15.0f32
+pub const HAND_SCALE_STEP: f32 = 0.1f32
+
+@derive(Copy, Eq, Show)
+pub enum HandToolMode {
+    Move
+    Rotate
+    Scale
+    Place
+}
+
+@derive(Copy)
+pub struct HandSnapConfig {
+    pub grid_step: f32
+    pub edge_snap_dist: f32
+    pub ground_y: Option<f32>
+    pub align_surface: bool
+}
+
+pub fn HandSnapConfig.default() -> HandSnapConfig {
+    HandSnapConfig {
+        grid_step: 0.0f32
+        edge_snap_dist: 0.0f32
+        ground_y: .None
+        align_surface: false
+    }
+}
+
+priv fn snap_scalar(v: f32, step: f32) -> f32 {
+    if step <= 0.0f32 { return v }
+    let q = (v / step).to_f64()
+    let rounded = if q >= 0.0 { (q + 0.5).to_i64() } else { (q - 0.5).to_i64() }
+    rounded.to_f32() * step
+}
+
+/// Applies grid, edge-alignment, and ground-plane snapping (`e96e573b5`).
+pub fn snap_position(pos: [f32; 3], cfg: HandSnapConfig, neighbor_edges_x: [f32], neighbor_edges_z: [f32]) -> [f32; 3] {
+    let x = snap_scalar(pos[0u64], cfg.grid_step)
+    let y = match cfg.ground_y { .Some(gy) => gy, .None => snap_scalar(pos[1u64], cfg.grid_step) }
+    let z = snap_scalar(pos[2u64], cfg.grid_step)
+    if cfg.edge_snap_dist > 0.0f32 {
+        for i in 0u64..neighbor_edges_x.len() {
+            let d = x - neighbor_edges_x[i]
+            let ad = if d < 0.0f32 { -d } else { d }
+            if ad <= cfg.edge_snap_dist { x = neighbor_edges_x[i]; break }
+        }
+        for i in 0u64..neighbor_edges_z.len() {
+            let d = z - neighbor_edges_z[i]
+            let ad = if d < 0.0f32 { -d } else { d }
+            if ad <= cfg.edge_snap_dist { z = neighbor_edges_z[i]; break }
+        }
+    }
+    [x, y, z]
+}
+
+priv fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let ax = a[0u64]; let ay = a[1u64]; let az = a[2u64]; let aw = a[3u64]
+    let bx = b[0u64]; let by = b[1u64]; let bz = b[2u64]; let bw = b[3u64]
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+priv fn quat_from_yaw_deg(deg: f32) -> [f32; 4] {
+    let rad = deg.to_f64() * 3.141592653589793 / 180.0
+    let half = rad * 0.5
+    [0.0f32, std.f64.sin(half).to_f32(), 0.0f32, std.f64.cos(half).to_f32()]
+}
+
+priv fn rotate_vec_y_deg(v: [f32; 3], deg: f32) -> [f32; 3] {
+    let rad = deg.to_f64() * 3.141592653589793 / 180.0
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    let vx = v[0u64].to_f64()
+    let vz = v[2u64].to_f64()
+    [(vx * c + vz * s).to_f32(), v[1u64], (-vx * s + vz * c).to_f32()]
+}
+
+/// Multi-select hand state (up to 256 entities, `6cff9681d`) with centroid computation,
+/// batch move/rotate/scale, copy/delete, placement, and concurrent agent merge (`103d6708b`).
+pub struct HandEditorState {
+    pub mode: HandToolMode
+    pub selected: Vec<str>
+    pub snap: HandSnapConfig
+    pub undo_revisions: Vec<str>
+    pub redo_revisions: Vec<str>
+    pub checked_builds: pe_codec.SortedMap<bool>
+    pub last_parameter_line: str
+    pub pending_edits: u64
+}
+
+pub fn HandEditorState.new() -> HandEditorState {
+    HandEditorState {
+        mode: .Move
+        selected: Vec.new<str>()
+        snap: HandSnapConfig.default()
+        undo_revisions: Vec.new<str>()
+        redo_revisions: Vec.new<str>()
+        checked_builds: pe_codec.SortedMap.new<bool>()
+        last_parameter_line: ""
+        pending_edits: 0u64
+    }
+}
+
+pub fn HandEditorState.select(mut h: HandEditorState, ids: [str], additive: bool) -> Result<u64, EngineFault> {
+    if !additive { h.selected.clear() }
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let already = false
+        for j in 0u64..h.selected.len() {
+            if h.selected[j] == id { already = true; break }
+        }
+        if !already {
+            if h.selected.len() >= MAX_HAND_SELECTION {
+                return .Err(EngineFault.new("selection_limit", "hand selection capped at 256 objects"))
+            }
+            h.selected.push(id.clone())
+        }
+    }
+    .Ok(h.selected.len())
+}
+
+/// Computes the common center of all currently selected entities in `proj`.
+pub fn HandEditorState.selection_centroid(h: HandEditorState, proj: Project) -> Option<[f32; 3]> {
+    let sx = 0.0
+    let sy = 0.0
+    let sz = 0.0
+    let n: u64 = 0u64
+    for i in 0u64..proj.scene.entities.len() {
+        let e = proj.scene.entities[i]
+        let in_sel = false
+        for j in 0u64..h.selected.len() {
+            if h.selected[j] == e.id { in_sel = true; break }
+        }
+        if in_sel {
+            sx += e.transform.translation[0u64].to_f64()
+            sy += e.transform.translation[1u64].to_f64()
+            sz += e.transform.translation[2u64].to_f64()
+            n += 1u64
+        }
+    }
+    if n == 0u64 { return .None }
+    let inv = 1.0 / n.to_f64()
+    .Some([(sx * inv).to_f32(), (sy * inv).to_f32(), (sz * inv).to_f32()])
+}
+
+/// Batch move, yaw-rotate (around common centroid), or uniform/per-axis scale of all selected entities
+/// in one revision (`4e701882d`, `6cff9681d`, `e96e573b5`).
+pub fn HandEditorState.apply_transform_batch(
+    h: HandEditorState,
+    mut proj: Project,
+    delta_move: [f32; 3],
+    delta_yaw_deg: f32,
+    scale_factor: [f32; 3],
+) -> Result<u64, EngineFault> {
+    let .Some(pivot) = h.selection_centroid(proj) else {
+        return .Err(EngineFault.new("empty_selection", "no selected objects to transform"))
+    }
+    let no_edges: [f32; 0] = []
+    let touched: u64 = 0u64
+    for i in 0u64..proj.scene.entities.len() {
+        let eid = proj.scene.entities[i].id.clone()
+        let in_sel = false
+        for j in 0u64..h.selected.len() {
+            if h.selected[j] == eid { in_sel = true; break }
+        }
+        if !in_sel { continue }
+
+        let tr = proj.scene.entities[i].transform
+        let rel = [
+            tr.translation[0u64] - pivot[0u64],
+            tr.translation[1u64] - pivot[1u64],
+            tr.translation[2u64] - pivot[2u64],
+        ]
+        let rotated_rel = if delta_yaw_deg != 0.0f32 { rotate_vec_y_deg(rel, delta_yaw_deg) } else { rel }
+        let scaled_rel = [
+            rotated_rel[0u64] * scale_factor[0u64],
+            rotated_rel[1u64] * scale_factor[1u64],
+            rotated_rel[2u64] * scale_factor[2u64],
+        ]
+        let raw_pos = [
+            pivot[0u64] + scaled_rel[0u64] + delta_move[0u64],
+            pivot[1u64] + scaled_rel[1u64] + delta_move[1u64],
+            pivot[2u64] + scaled_rel[2u64] + delta_move[2u64],
+        ]
+        tr.translation = snap_position(raw_pos, h.snap, no_edges, no_edges)
+        if delta_yaw_deg != 0.0f32 {
+            tr.rotation = quat_mul(quat_from_yaw_deg(delta_yaw_deg), tr.rotation)
+        }
+        tr.scale = [
+            tr.scale[0u64] * scale_factor[0u64],
+            tr.scale[1u64] * scale_factor[1u64],
+            tr.scale[2u64] * scale_factor[2u64],
+        ]
+        proj.scene.entities[i].transform = tr
+        touched += 1u64
+    }
+    .Ok(touched)
+}
+
+/// Duplicates selected entities with deterministic `<id>_copy` IDs (`72b1efa90`).
+pub fn HandEditorState.duplicate_selected(h: HandEditorState, mut proj: Project, offset: [f32; 3]) -> Vec<str> {
+    let created = Vec.new<str>()
+    let copies = Vec.new<EntityDoc>()
+    for i in 0u64..proj.scene.entities.len() {
+        let e = proj.scene.entities[i]
+        let in_sel = false
+        for j in 0u64..h.selected.len() {
+            if h.selected[j] == e.id { in_sel = true; break }
+        }
+        if !in_sel { continue }
+        let dup = e.clone_doc()
+        dup.id = "${e.id}_copy_${proj.scene.entities.len() + copies.len() + 1u64}"
+        dup.name = "${e.name} Copy"
+        dup.transform.translation = [
+            dup.transform.translation[0u64] + offset[0u64],
+            dup.transform.translation[1u64] + offset[1u64],
+            dup.transform.translation[2u64] + offset[2u64],
+        ]
+        created.push(dup.id.clone())
+        copies.push(move dup)
+    }
+    for i in 0u64..copies.len() {
+        proj.scene.entities.push(copies[i].clone_doc())
+    }
+    created
+}
+
+/// Deletes all currently selected entities (`72b1efa90`).
+pub fn HandEditorState.delete_selected(h: HandEditorState, mut proj: Project) -> u64 {
+    let kept = Vec.with_capacity<EntityDoc>(proj.scene.entities.len())
+    let removed: u64 = 0u64
+    for i in 0u64..proj.scene.entities.len() {
+        let e = proj.scene.entities[i]
+        let in_sel = false
+        for j in 0u64..h.selected.len() {
+            if h.selected[j] == e.id { in_sel = true; break }
+        }
+        if in_sel {
+            removed += 1u64
+        } else {
+            kept.push(e.clone_doc())
+        }
+    }
+    proj.scene.entities = move kept
+    removed
+}
+
+/// Places a model or prefab entity at `pos` with snap config applied (`1681a03e0`).
+pub fn HandEditorState.place_entity(
+    h: HandEditorState,
+    mut proj: Project,
+    id: str,
+    name: str,
+    model_asset: str,
+    raw_pos: [f32; 3],
+) -> Result<str, EngineFault> {
+    let _ = check_id(id)?
+    let no_edges: [f32; 0] = []
+    let doc = EntityDoc.new(id, name)
+    doc.transform.translation = snap_position(raw_pos, h.snap, no_edges, no_edges)
+    let _ = doc.components.insert("Visual", "{\"asset\":\"${model_asset}\"}")
+    proj.scene.entities.push(move doc)
+    .Ok(id.clone())
+}
+
+pub struct HandMergeOutcome {
+    pub applied: bool
+    pub agent_edits_preserved: u64
+    pub hand_overrode_transform: bool
+    pub skipped_deleted: Vec<str>
+}
+
+/// Concurrent agent-vs-hand entity merge (`origin/main` commit `103d6708b`):
+/// Compares `seen_base` (what the hand saw) against `latest` (current project head).
+/// - Agent edits to non-transform fields (components, tags, name) are 100% preserved!
+/// - If an agent also moved the same object, the hand's transform wins (flagged in `hand_overrode_transform`).
+/// - If the object was deleted by an agent, nothing is written for it and its ID is returned in `skipped_deleted`.
+pub fn merge_hand_transform_onto_latest(
+    seen_base: Project,
+    latest: Project,
+    hand_entity_id: str,
+    hand_transform: world.Transform,
+) -> (Project, HandMergeOutcome) {
+    let merged = latest.clone_project()
+    let seen_tr: Option<world.Transform> = .None
+    for i in 0u64..seen_base.scene.entities.len() {
+        if seen_base.scene.entities[i].id == hand_entity_id {
+            seen_tr = .Some(seen_base.scene.entities[i].transform)
+            break
+        }
+    }
+
+    let found_idx: Option<u64> = .None
+    for i in 0u64..merged.scene.entities.len() {
+        if merged.scene.entities[i].id == hand_entity_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+
+    let skipped = Vec.new<str>()
+    let .Some(idx) = found_idx else {
+        skipped.push(hand_entity_id.clone())
+        return (move merged, HandMergeOutcome {
+            applied: false
+            agent_edits_preserved: 0u64
+            hand_overrode_transform: false
+            skipped_deleted: move skipped
+        })
+    }
+
+    // Count agent component edits preserved on this entity
+    let preserved: u64 = 0u64
+    for i in 0u64..seen_base.scene.entities.len() {
+        if seen_base.scene.entities[i].id == hand_entity_id {
+            let base_e = seen_base.scene.entities[i]
+            let lat_e = merged.scene.entities[idx]
+            if lat_e.name != base_e.name { preserved += 1u64 }
+            for ci in 0u64..lat_e.components.len() {
+                if lat_e.components.key_at(ci) is .Some(ck) && lat_e.components.val_at_view(ci) is .Some(cv) {
+                    let changed = match base_e.components.get_view(ck) {
+                        .Some(bv) => bv.to_owned() != cv.to_owned()
+                        .None => true
+                    }
+                    if changed { preserved += 1u64 }
+                }
+            }
+            break
+        }
+    }
+
+    let latest_tr = merged.scene.entities[idx].transform
+    let agent_also_moved = match seen_tr {
+        .Some(st) => {
+            st.translation[0u64] != latest_tr.translation[0u64]
+                || st.translation[1u64] != latest_tr.translation[1u64]
+                || st.translation[2u64] != latest_tr.translation[2u64]
+        }
+        .None => false
+    }
+    merged.scene.entities[idx].transform = hand_transform
+    (move merged, HandMergeOutcome {
+        applied: true
+        agent_edits_preserved: preserved
+        hand_overrode_transform: agent_also_moved
+        skipped_deleted: move skipped
+    })
+}
+
+/// Records a verified live build (`origin/main` commit `868a899df` `development_checks`) so
+/// subsequent live swaps only hash files that differ from `from_build`.
+pub fn HandEditorState.mark_build_checked(mut h: HandEditorState, build_id: str) {
+    let _ = h.checked_builds.insert(build_id.clone(), true)
+}
+
+pub fn HandEditorState.is_build_checked(h: HandEditorState, build_id: str) -> bool {
+    h.checked_builds.contains(build_id)
+}
+
+/// Records the last reloaded game parameter line for agent inspection (`16cabe6cf`).
+pub fn HandEditorState.record_parameter_reload(mut h: HandEditorState, line: str) {
+    h.last_parameter_line = line.clone()
+}

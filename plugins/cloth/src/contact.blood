@@ -1,0 +1,286 @@
+/// Rigid body, analytical config collider, and terrain contact projection for cloth.
+/// Exact 1:1 port of `plugins/cloth/src/contact.rs` (`f51dca77f`).
+namespace pe_cloth
+
+@derive(Copy, Eq, Show)
+pub enum ObstacleShape {
+    None
+    Sphere
+    Box
+    Capsule
+}
+
+@derive(Copy, Eq, Show)
+pub struct Contact {
+    pub normal: pe_math.Vec3
+    pub motion: pe_math.Vec3
+    pub depth: f32
+}
+
+pub fn Contact.default() -> Contact {
+    Contact {
+        normal: pe_math.Vec3.zero()
+        motion: pe_math.Vec3.zero()
+        depth: 0.0f32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Obstacle {
+    pub center: pe_math.Vec3
+    pub q: [f32; 4]
+    pub half: pe_math.Vec3
+    pub linear: pe_math.Vec3
+    pub angular: pe_math.Vec3
+    pub shape: ObstacleShape
+}
+
+pub fn Obstacle.default() -> Obstacle {
+    Obstacle {
+        center: pe_math.Vec3.zero()
+        q: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        half: pe_math.Vec3.zero()
+        linear: pe_math.Vec3.zero()
+        angular: pe_math.Vec3.zero()
+        shape: .None
+    }
+}
+
+@deterministic
+pub fn obstacle_from_body_pose(body: RigidBody, pose: RigidPose) -> Obstacle {
+    let (shape, half) = match body.shape {
+        .Sphere { radius } => (ObstacleShape.Sphere, pe_math.Vec3.new(radius, 0.0f32, 0.0f32))
+        .Capsule { radius, half_height } => (ObstacleShape.Capsule, pe_math.Vec3.new(radius, half_height, 0.0f32))
+        .Box { half_extents } => (ObstacleShape.Box, pe_math.Vec3.from_array(half_extents))
+        .None => return Obstacle.default()
+    }
+    Obstacle {
+        center: pe_math.Vec3.from_array(pose.translation)
+        q: pose.rotation
+        half
+        linear: pe_math.Vec3.from_array(pose.velocity)
+        angular: pe_math.Vec3.from_array(pose.angular_velocity)
+        shape
+    }
+}
+
+@deterministic
+pub fn Obstacle.read(physics: ClothPhysicsWorld, id: Option<str>) -> Obstacle {
+    Obstacle.filtered(physics, id, 0u32, 0u32)
+}
+
+@deterministic
+pub fn Obstacle.filtered(physics: ClothPhysicsWorld, id_opt: Option<str>, layer: u32, mask: u32) -> Obstacle {
+    let .Some(id) = id_opt else { return Obstacle.default() }
+    let .Some(body) = physics.body(id) else { return Obstacle.default() }
+    let .Some(pose) = physics.pose(id) else { return Obstacle.default() }
+    if !pose.enabled || !body.enabled || body.sensor { return Obstacle.default() }
+    if layer != 0u32 && ((layer & body.mask) == 0u32 || (mask & body.layer) == 0u32) {
+        return Obstacle.default()
+    }
+    obstacle_from_body_pose(body, pose)
+}
+
+@deterministic
+pub fn Obstacle.from_config(col: ClothColliderConfig, poses: PoseMap) -> Obstacle {
+    match col {
+        .Sphere { follow, center, radius, .. } => {
+            let c = pe_math.Vec3.from_array(center)
+            let q = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            if follow is .Some(fid) {
+                if poses.get(fid) is .Some(p) {
+                    c = p.translation.add(rotate_xyzw(c, p.rotation))
+                    q = p.rotation
+                }
+            }
+            Obstacle {
+                center: c
+                q
+                half: pe_math.Vec3.new(radius, 0.0f32, 0.0f32)
+                linear: pe_math.Vec3.zero()
+                angular: pe_math.Vec3.zero()
+                shape: .Sphere
+            }
+        }
+        .Capsule { follow, a, b, radius, .. } => {
+            let pa = pe_math.Vec3.from_array(a)
+            let pb = pe_math.Vec3.from_array(b)
+            if follow is .Some(fid) {
+                if poses.get(fid) is .Some(p) {
+                    pa = p.translation.add(rotate_xyzw(pa, p.rotation))
+                    pb = p.translation.add(rotate_xyzw(pb, p.rotation))
+                }
+            }
+            let mid = pa.add(pb).scale(0.5f32)
+            let axis = pb.sub(pa)
+            let half_h = vec_len(axis) * 0.5f32
+            let q = if half_h > 1.0e-6f32 {
+                let dir = axis.scale(1.0f32 / (2.0f32 * half_h))
+                quat_from_rotation_arc(pe_math.Vec3.unit_y(), dir)
+            } else {
+                [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            }
+            Obstacle {
+                center: mid
+                q
+                half: pe_math.Vec3.new(radius, half_h, 0.0f32)
+                linear: pe_math.Vec3.zero()
+                angular: pe_math.Vec3.zero()
+                shape: .Capsule
+            }
+        }
+    }
+}
+
+@deterministic @inline
+pub fn Obstacle.project(o: Obstacle, x: pe_math.Vec3, margin: f32) -> Contact {
+    let r = x.sub(o.center)
+    o.project_local(r, unrotate_xyzw(r, o.q), margin)
+}
+
+@deterministic @inline
+pub fn Obstacle.project_local(o: Obstacle, r: pe_math.Vec3, p: pe_math.Vec3, margin: f32) -> Contact {
+    let h = o.half
+    let normal = pe_math.Vec3.zero()
+    let depth: f32 = 0.0f32
+    match o.shape {
+        .None => return Contact.default()
+        .Box => {
+            let clamped = pe_math.Vec3.new(
+                pe_math.f32_clamp(p.x, -h.x, h.x),
+                pe_math.f32_clamp(p.y, -h.y, h.y),
+                pe_math.f32_clamp(p.z, -h.z, h.z),
+            )
+            let d = p.sub(clamped)
+            let d2 = d.length_squared()
+            if d2 >= margin * margin { return Contact.default() }
+            if d2 > 1.0e-12f32 {
+                let l = vec_len(d)
+                normal = d.scale(1.0f32 / l)
+                depth = margin - l
+            } else {
+                let a = h.x - std.f32.abs(p.x)
+                let b = h.y - std.f32.abs(p.y)
+                let c = h.z - std.f32.abs(p.z)
+                if a <= b && a <= c {
+                    normal = pe_math.Vec3.new(copysign_f32(1.0f32, p.x), 0.0f32, 0.0f32)
+                    depth = a + margin
+                } else if b < c {
+                    normal = pe_math.Vec3.new(0.0f32, copysign_f32(1.0f32, p.y), 0.0f32)
+                    depth = b + margin
+                } else {
+                    normal = pe_math.Vec3.new(0.0f32, 0.0f32, copysign_f32(1.0f32, p.z))
+                    depth = c + margin
+                }
+            }
+        }
+        .Sphere | .Capsule => {
+            let half_h = if o.shape == .Capsule { h.y } else { 0.0f32 }
+            let d = p.sub(pe_math.Vec3.new(0.0f32, pe_math.f32_clamp(p.y, -half_h, half_h), 0.0f32))
+            let radius = h.x + margin
+            if d.length_squared() >= radius * radius { return Contact.default() }
+            let l = vec_len(d)
+            normal = if l > 1.0e-6f32 { d.scale(1.0f32 / l) } else { pe_math.Vec3.unit_z() }
+            depth = radius - l
+        }
+    }
+    Contact {
+        normal: rotate_xyzw(normal, o.q)
+        motion: o.linear.add(o.angular.cross(r))
+        depth
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GroundSample {
+    pub has_ground: bool
+    pub below: bool
+    pub height: f32
+    pub normal: pe_math.Vec3
+}
+
+pub fn GroundSample.default() -> GroundSample {
+    GroundSample {
+        has_ground: false
+        below: false
+        height: 0.0f32
+        normal: pe_math.Vec3.zero()
+    }
+}
+
+@deterministic @inline
+pub fn GroundSample.sample(terrain: ClothTerrain, from: pe_math.Vec3, to: pe_math.Vec3) -> GroundSample {
+    let .Some((height, below)) = terrain.sheet(from, to) else { return GroundSample.default() }
+    let n = terrain.normal(to.x, to.z)
+    GroundSample {
+        has_ground: true
+        below
+        height
+        normal: if below { n.neg() } else { n }
+    }
+}
+
+pub struct PanelEnvironment {
+    pub objects: Vec<Obstacle>
+    pub ground: [GroundSample; 56]
+}
+
+@deterministic
+pub fn PanelEnvironment.load(
+    c: PanelFabric,
+    owner: str,
+    x: [pe_math.Vec3; 56],
+    physics: ClothPhysicsWorld,
+    terrain: ClothTerrain,
+    extra_colliders: [Obstacle],
+) -> PanelEnvironment {
+    let ground = [GroundSample.default(); 56]
+    if c.terrain && terrain.has_ground() {
+        for i in 0u64..PAT_N {
+            ground[i] = GroundSample.sample(terrain, x[i], x[i])
+        }
+    }
+    let objects = Vec.with_capacity<Obstacle>(3u64 + extra_colliders.len())
+    let id0: Option<str> = if c.collide_owner { .Some(owner.clone()) } else { .None }
+    let obs0 = Obstacle.read(physics, id0)
+    if obs0.shape != .None { objects.push(obs0) }
+    let obs1 = Obstacle.read(physics, c.support_at(0u64))
+    if obs1.shape != .None { objects.push(obs1) }
+    let obs2 = Obstacle.read(physics, c.support_at(1u64))
+    if obs2.shape != .None { objects.push(obs2) }
+    for i in 0u64..extra_colliders.len() {
+        if extra_colliders[i].shape != .None {
+            objects.push(extra_colliders[i])
+        }
+    }
+    PanelEnvironment { objects: move objects, ground }
+}
+
+@deterministic
+pub fn PanelEnvironment.project(env: PanelEnvironment, mut q: pe_math.Vec3, i: u64, c: PanelFabric) -> Contact {
+    let hit = Contact.default()
+    let floor = env.ground[i]
+    if floor.has_ground {
+        let (rest, depth) = if floor.below {
+            let r = floor.height - c.clearance
+            (r, q.y - r)
+        } else {
+            let r = floor.height + c.clearance
+            (r, r - q.y)
+        }
+        if depth > 0.0f32 {
+            hit = Contact { normal: floor.normal, motion: pe_math.Vec3.zero(), depth }
+            q.y = rest
+        }
+    }
+    for k in 0u64..env.objects.len() {
+        let next = env.objects[k].project(q, c.clearance)
+        if next.depth > 0.0f32 {
+            q = q.add(next.normal.scale(next.depth))
+            if next.depth > hit.depth {
+                hit = next
+            }
+        }
+    }
+    hit
+}

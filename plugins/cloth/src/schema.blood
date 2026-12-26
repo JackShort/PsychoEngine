@@ -1,0 +1,2570 @@
+/// Unified schema, deterministic math helpers, project config, `@world_coord`/`@state`/`@component`
+/// Venom derives, and all 16 entity components for `pe-cloth`.
+///
+/// Exact 1:1 port of `plugins/cloth/src/schema.rs` (`f51dca77f`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_cloth
+
+pub const PLUGIN_ID: str = "cloth"
+pub const SAFE_MAX_COUNT: u64 = 1_000_000u64
+pub const SAFE_MAX_U32: u32 = 1_000_000_000u32
+pub const DEFAULT_MAX_PANELS: u64 = 512u64
+pub const DEFAULT_MAX_SHEETS: u64 = 256u64
+pub const DEFAULT_MAX_GARMENTS: u64 = 4096u64
+pub const DEFAULT_WORK_BUDGET: u32 = 32_000_000u32
+pub const DEFAULT_SCENE_CAST_BUDGET: u32 = 16_384u32
+pub const DEFAULT_VERTEX_BUDGET: u32 = 131_072u32
+
+// Canonical names of all 16 cloth PluginComponents
+pub const COMP_FABRIC: str        = "cloth.Fabric"
+pub const COMP_REACTION_BODY: str = "cloth.ReactionBody"
+pub const COMP_SURFACE: str       = "cloth.Surface"
+pub const COMP_TEXTILE: str       = "cloth.Textile"
+pub const COMP_ANCHORS: str       = "cloth.Anchors"
+pub const COMP_STITCHES: str      = "cloth.Stitches"
+pub const COMP_RENDER: str        = "cloth.Render"
+pub const COMP_SCATTER: str       = "cloth.Scatter"
+pub const COMP_PLAYBACK: str      = "cloth.Playback"
+pub const COMP_GARMENT: str       = "cloth.Garment"
+pub const COMP_WARDROBE: str      = "cloth.Wardrobe"
+pub const COMP_GARMENT_SET: str   = "cloth.GarmentSet"
+pub const COMP_SUPPORT_START: str = "cloth.SupportStart"
+pub const COMP_QUALITY_RANGE: str = "cloth.QualityRange"
+pub const COMP_EDGE_CURVES: str   = "cloth.EdgeCurves"
+pub const COMP_EMBLEM: str        = "cloth.Emblem"
+
+@derive(Eq, Show)
+pub struct ClothError {
+    pub message: str
+}
+
+pub fn cloth_err(message: str) -> ClothError {
+    ClothError { message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub rule: str
+    pub path: str
+    pub message: str
+}
+
+// ============================================================================
+// Venom v1/v2 `@world_coord`, `@state`, and `@component` Derives
+// ============================================================================
+
+/// Compiler-checked floating-origin coordinate anchor for streamed cloth frames.
+/// `@world_coord` synthesizes `std.WorldCoord.shift_frame(mut anchor, delta)` shifting
+/// every `std.WorldPos` field and rejecting unshifted nested world coordinates at compile time.
+/// `@state` synthesizes canonical binary `snapshot`/`restore`/`state_hash` (BLAKE3).
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct ClothWorldAnchor {
+    pub frame: std.WorldPos
+    pub panel_origins: Vec<std.WorldPos>
+    pub panel_centers: Vec<std.WorldPos>
+    pub sheet_origins: Vec<std.WorldPos>
+    pub sheet_centers: Vec<std.WorldPos>
+    pub garment_centers: Vec<std.WorldPos>
+}
+
+pub fn ClothWorldAnchor.zero() -> ClothWorldAnchor {
+    ClothWorldAnchor {
+        frame: std.WorldPos.zero()
+        panel_origins: Vec.new<std.WorldPos>()
+        panel_centers: Vec.new<std.WorldPos>()
+        sheet_origins: Vec.new<std.WorldPos>()
+        sheet_centers: Vec.new<std.WorldPos>()
+        garment_centers: Vec.new<std.WorldPos>()
+    }
+}
+
+// All 16 `@component` metadata descriptors synthesized by Venom compiler!
+@derive(Copy, Eq, Show, std.Component)
+pub struct FabricMeta {
+    pub kind: u32
+    pub motif: u32
+    pub pins: u32
+    pub width: f32
+    pub hem: f32
+    pub height: f32
+    pub density: f32
+    pub warp: f32
+    pub weft: f32
+    pub shear: f32
+    pub bend: f32
+    pub stitch: f32
+    pub damping: f32
+    pub advection: f32
+    pub pressure: f32
+    pub skin: f32
+    pub terrain: bool
+    pub collide_owner: bool
+    pub friction: f32
+    pub clearance: f32
+    pub break_load: f32
+    pub transfer: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ReactionBodyMeta {
+    pub accept: bool
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct SurfaceMeta {
+    pub version: u32
+    pub topology: u32
+    pub binding: u32
+    pub vertices: u32
+    pub triangles: u32
+    pub edges: u32
+    pub bends: u32
+    pub active: bool
+    pub authority: bool
+    pub substeps: u32
+    pub iterations: u32
+    pub self_contact: bool
+    pub continuous: bool
+    pub scene_contact: bool
+    pub contact_budget: u32
+    pub collision_group: u32
+    pub collision_mask: u32
+    pub quality: u32
+    pub teleport: f32
+    pub lift: f32
+    pub overlay: u32
+    pub return_impulse: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct TextileMeta {
+    pub vertices: u32
+    pub edges: u32
+    pub bends: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct AnchorsMeta {
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct StitchesMeta {
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct RenderMeta {
+    pub vertices: u32
+    pub triangles: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ScatterMeta {
+    pub slot: u32
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct PlaybackMeta {
+    pub enabled: bool
+    pub solver: u32
+    pub topology: u32
+    pub binding: u32
+    pub sample_tick: u32
+    pub pressure: f32
+    pub events: u32
+    pub discontinuity: bool
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct GarmentMeta {
+    pub width: f32
+    pub height: f32
+    pub drop_z: f32
+    pub hem: f32
+    pub near: f32
+    pub far: f32
+    pub motif: u32
+    pub damage: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct WardrobeMeta {
+    pub count: u32
+    pub near: f32
+    pub far: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct GarmentSetMeta {
+    pub count: u32
+    pub near: f32
+    pub far: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct SupportStartMeta {
+    pub tick: u32
+    pub tx: f32
+    pub ty: f32
+    pub tz: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct QualityRangeMeta {
+    pub distance: f32
+    pub near: f32
+    pub far: f32
+    pub selected: bool
+    pub at_distance: bool
+    pub capture: bool
+    pub representation: u32
+    pub refusal: u32
+    pub reconstruct: u32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct EdgeCurvesMeta {
+    pub topology: u32
+    pub vertices: u32
+    pub amount: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct EmblemMeta {
+    pub rows_count: u32
+}
+
+// ============================================================================
+// Deterministic Cross-Platform Math Helpers (`glam` + `libm` bit-exact)
+// ============================================================================
+
+@deterministic @inline
+pub fn sqrt_f32(x: f32) -> f32 {
+    std.f32.sqrt(pe_math.f32_max(x, 0.0f32))
+}
+
+@deterministic @inline
+pub fn copysign_f32(mag: f32, sgn: f32) -> f32 {
+    let mb = std.f32.to_bits(mag) & 0x7fff_ffffu32
+    let sb = std.f32.to_bits(sgn) & 0x8000_0000u32
+    std.f32.from_bits(mb | sb)
+}
+
+@deterministic @inline
+pub fn vec_len(v: pe_math.Vec3) -> f32 {
+    sqrt_f32(v.length_squared())
+}
+
+@deterministic @inline
+pub fn vec_limit(v: pe_math.Vec3, max_v: f32) -> pe_math.Vec3 {
+    let sq = v.length_squared()
+    if sq > max_v * max_v {
+        v.scale(max_v / sqrt_f32(sq))
+    } else {
+        v
+    }
+}
+
+@deterministic @inline
+pub fn vec_unit(v: pe_math.Vec3) -> pe_math.Vec3 {
+    v.scale(1.0f32 / pe_math.f32_max(vec_len(v), 1.0e-8f32))
+}
+
+@deterministic @inline
+pub fn rotate_xyzw(v: pe_math.Vec3, q: [f32; 4]) -> pe_math.Vec3 {
+    let qv = pe_math.Vec3.new(q[0u64], q[1u64], q[2u64])
+    let t = qv.cross(v).scale(2.0f32)
+    v.add(t.scale(q[3u64])).add(qv.cross(t))
+}
+
+@deterministic @inline
+pub fn unrotate_xyzw(v: pe_math.Vec3, q: [f32; 4]) -> pe_math.Vec3 {
+    let qv = pe_math.Vec3.new(-q[0u64], -q[1u64], -q[2u64])
+    let t = qv.cross(v).scale(2.0f32)
+    v.add(t.scale(q[3u64])).add(qv.cross(t))
+}
+
+@deterministic @inline
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x = a[0u64]; let y = a[1u64]; let z = a[2u64]; let w = a[3u64]
+    let ax = b[0u64]; let ay = b[1u64]; let az = b[2u64]; let aw = b[3u64]
+    [
+        w * ax + x * aw + y * az - z * ay,
+        w * ay + y * aw + z * ax - x * az,
+        w * az + z * aw + x * ay - y * ax,
+        w * aw - x * ax - y * ay - z * az,
+    ]
+}
+
+@deterministic @inline
+pub fn quat_nlerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let dot = a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+    let sign = copysign_f32(t, dot)
+    let one_m = 1.0f32 - t
+    let q0 = a[0u64] * one_m + b[0u64] * sign
+    let q1 = a[1u64] * one_m + b[1u64] * sign
+    let q2 = a[2u64] * one_m + b[2u64] * sign
+    let q3 = a[3u64] * one_m + b[3u64] * sign
+    let n = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3
+    let inv = 1.0f32 / pe_math.f32_max(sqrt_f32(n), 1.0e-8f32)
+    [q0 * inv, q1 * inv, q2 * inv, q3 * inv]
+}
+
+/// Exact match to `glam::Quat::from_rotation_arc(from, to)` for unit vectors.
+@deterministic
+pub fn quat_from_rotation_arc(from: pe_math.Vec3, to: pe_math.Vec3) -> [f32; 4] {
+    let one_minus_eps: f32 = 1.0f32 - 2.0e-7f32
+    let dot = from.dot(to)
+    if dot > one_minus_eps {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    if dot < -one_minus_eps {
+        let axis = any_orthonormal_vector(from)
+        return [axis.x, axis.y, axis.z, 0.0f32]
+    }
+    let c = from.cross(to)
+    let q = pe_math.Quat.from_xyzw(c.x, c.y, c.z, 1.0f32 + dot).normalize()
+    q.to_array()
+}
+
+@deterministic
+pub fn any_orthonormal_vector(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let sign = copysign_f32(1.0f32, v.z)
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    pe_math.Vec3.new(b, sign + v.y * v.y * a, -v.y)
+}
+
+@deterministic @inline
+pub fn pack_vec4(v: pe_math.Vec3, w: f32) -> [f32; 4] {
+    [v.x, v.y, v.z, w]
+}
+
+@deterministic @inline
+pub fn pack_vec4_bits(v: pe_math.Vec3, w: f32) -> [u32; 4] {
+    [
+        std.f32.to_bits(v.x),
+        std.f32.to_bits(v.y),
+        std.f32.to_bits(v.z),
+        std.f32.to_bits(w),
+    ]
+}
+
+@deterministic @overflow(wrap)
+pub fn fnv1a_32(label: str) -> u32 {
+    let bytes: [u8] = label
+    let hash: u32 = 2_166_136_261u32
+    for i in 0u64..bytes.len() {
+        hash = (hash ^ bytes[i].to_u32()) * 16_777_619u32
+    }
+    hash
+}
+
+@deterministic @inline
+pub fn norm_zero(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@deterministic @inline
+pub fn vec3_is_zero(v: pe_math.Vec3) -> bool {
+    v.x == 0.0f32 && v.y == 0.0f32 && v.z == 0.0f32
+}
+
+@deterministic @inline
+pub fn vec3_eq(a: pe_math.Vec3, b: pe_math.Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+@deterministic @inline
+pub fn arr4_f32_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+// ============================================================================
+// Runtime Metrics, EntityPose & Effective PanelFabric
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub air: pe_math.Vec3
+    pub reaction: pe_math.Vec3
+    pub torque: pe_math.Vec3
+    pub center: pe_math.Vec3
+    pub wind: pe_math.Vec3
+    pub strain: [f32; 3]
+    pub tension: f32
+    pub opening: f32
+    pub area: f32
+    pub pascals: f32
+    pub depth: f32
+    pub kinetic: f32
+    pub speed: f32
+    pub fixed: u32
+    pub contacts: u32
+    pub transferred: u32
+    pub requested: pe_math.Vec3
+    pub clipped: u32
+}
+
+pub fn Metrics.default() -> Metrics {
+    Metrics {
+        air: pe_math.Vec3.zero()
+        reaction: pe_math.Vec3.zero()
+        torque: pe_math.Vec3.zero()
+        center: pe_math.Vec3.zero()
+        wind: pe_math.Vec3.zero()
+        strain: [0.0f32, 0.0f32, 0.0f32]
+        tension: 0.0f32
+        opening: 0.0f32
+        area: 0.0f32
+        pascals: 0.0f32
+        depth: 0.0f32
+        kinetic: 0.0f32
+        speed: 0.0f32
+        fixed: 0u32
+        contacts: 0u32
+        transferred: 0u32
+        requested: pe_math.Vec3.zero()
+        clipped: 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EntityPose {
+    pub translation: pe_math.Vec3
+    pub rotation: [f32; 4]
+}
+
+pub fn EntityPose.default() -> EntityPose {
+    EntityPose {
+        translation: pe_math.Vec3.zero()
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+pub struct PanelFabric {
+    pub kind: u32
+    pub motif: u32
+    pub pins: u32
+    pub width: f32
+    pub hem: f32
+    pub height: f32
+    pub offset: pe_math.Vec3
+    pub rotation: [f32; 4]
+    pub camber: f32
+    pub wrap: f32
+    pub pleat: f32
+    pub trail: f32
+    pub ease: f32
+    pub density: f32
+    pub warp: f32
+    pub weft: f32
+    pub shear: f32
+    pub bend: f32
+    pub stitch: f32
+    pub damping: f32
+    pub wind: pe_math.Vec3
+    pub climate: pe_math.Vec3
+    pub advection: f32
+    pub pressure: f32
+    pub skin: f32
+    pub terrain: bool
+    pub collide_owner: bool
+    pub supports0: Option<str>
+    pub supports1: Option<str>
+    pub friction: f32
+    pub clearance: f32
+    pub break_load: f32
+    pub transfer: f32
+    pub tint: pe_math.Vec3
+    pub trim: pe_math.Vec3
+}
+
+pub fn PanelFabric.from_component(f: FabricComponent) -> PanelFabric {
+    let width = f.width
+    let hem = if f.hem > 0.0f32 { pe_math.f32_max(f.hem, 0.08f32) } else { width }
+    PanelFabric {
+        kind: f.kind
+        motif: f.motif
+        pins: f.pins
+        width
+        hem
+        height: f.height
+        offset: pe_math.Vec3.from_array(f.offset)
+        rotation: f.orientation
+        camber: f.camber
+        wrap: f.wrap
+        pleat: f.pleat
+        trail: f.trail
+        ease: f.ease
+        density: f.density
+        warp: f.warp
+        weft: f.weft
+        shear: f.shear
+        bend: f.bend
+        stitch: f.stitch
+        damping: f.damping
+        wind: pe_math.Vec3.from_array(f.wind)
+        climate: pe_math.Vec3.from_array(f.climate)
+        advection: f.advection
+        pressure: f.pressure
+        skin: f.skin
+        terrain: f.terrain
+        collide_owner: f.collide_owner
+        supports0: match f.supports0 { .Some(s) => .Some(s.clone()), .None => .None }
+        supports1: match f.supports1 { .Some(s) => .Some(s.clone()), .None => .None }
+        friction: f.friction
+        clearance: f.clearance
+        break_load: f.break_load
+        transfer: f.transfer
+        tint: pe_math.Vec3.from_array(f.tint)
+        trim: pe_math.Vec3.from_array(f.trim)
+    }
+}
+
+pub fn PanelFabric.clone_fabric(c: PanelFabric) -> PanelFabric {
+    PanelFabric {
+        kind: c.kind, motif: c.motif, pins: c.pins,
+        width: c.width, hem: c.hem, height: c.height,
+        offset: c.offset, rotation: c.rotation,
+        camber: c.camber, wrap: c.wrap, pleat: c.pleat, trail: c.trail, ease: c.ease,
+        density: c.density, warp: c.warp, weft: c.weft, shear: c.shear, bend: c.bend,
+        stitch: c.stitch, damping: c.damping,
+        wind: c.wind, climate: c.climate, advection: c.advection,
+        pressure: c.pressure, skin: c.skin, terrain: c.terrain, collide_owner: c.collide_owner,
+        supports0: match c.supports0 { .Some(s) => .Some(s.clone()), .None => .None }
+        supports1: match c.supports1 { .Some(s) => .Some(s.clone()), .None => .None }
+        friction: c.friction, clearance: c.clearance, break_load: c.break_load, transfer: c.transfer,
+        tint: c.tint, trim: c.trim,
+    }
+}
+
+pub fn PanelFabric.support_at(c: PanelFabric, idx: u64) -> Option<str> {
+    if idx == 0u64 {
+        match c.supports0 { .Some(s) => .Some(s.clone()), .None => .None }
+    } else if idx == 1u64 {
+        match c.supports1 { .Some(s) => .Some(s.clone()), .None => .None }
+    } else {
+        .None
+    }
+}
+
+@deterministic
+pub fn PanelFabric.apply_global_config(mut c: PanelFabric, cfg: ClothConfig) {
+    if cfg.stiffness != 1.0f32 && cfg.stiffness > 0.0f32 {
+        let inv = 1.0f32 / cfg.stiffness
+        c.warp = c.warp * inv
+        c.weft = c.weft * inv
+        c.shear = c.shear * inv
+        c.bend = c.bend * inv
+    }
+    if cfg.damping != 1.0f32 {
+        c.damping = pe_math.f32_clamp(c.damping * cfg.damping, 0.0f32, 50.0f32)
+    }
+    let extra_wind = pe_math.Vec3.from_array(cfg.wind)
+    if !vec3_is_zero(extra_wind) {
+        c.wind = c.wind.add(extra_wind)
+    }
+}
+
+// ============================================================================
+// Validation Helpers
+// ============================================================================
+
+pub fn valid_vec3(v: [f32; 3], lo: f32, hi: f32) -> bool {
+    for i in 0u64..3u64 {
+        let c = v[i]
+        if !std.f32.is_finite(c) || c < lo || c > hi { return false }
+    }
+    true
+}
+
+pub fn valid_quat(q: [f32; 4]) -> bool {
+    let n2: f32 = 0.0f32
+    for i in 0u64..4u64 {
+        let v = q[i]
+        if !std.f32.is_finite(v) { return false }
+        n2 += v * v
+    }
+    n2 == 0.0f32 || (n2 >= 0.99f32 && n2 <= 1.01f32)
+}
+
+// ============================================================================
+// Project-Level Configuration (`game.pluginConfigs["cloth"]`)
+// ============================================================================
+
+pub enum ClothColliderConfig {
+    Sphere {
+        id: str
+        follow: Option<str>
+        center: [f32; 3]
+        radius: f32
+    }
+    Capsule {
+        id: str
+        follow: Option<str>
+        a: [f32; 3]
+        b: [f32; 3]
+        radius: f32
+    }
+}
+
+pub fn ClothColliderConfig.clone_cfg(c: ClothColliderConfig) -> ClothColliderConfig {
+    match c {
+        .Sphere { id, follow, center, radius } => .Sphere {
+            id: id.clone()
+            follow: match follow { .Some(s) => .Some(s.clone()), .None => .None }
+            center
+            radius
+        }
+        .Capsule { id, follow, a, b, radius } => .Capsule {
+            id: id.clone()
+            follow: match follow { .Some(s) => .Some(s.clone()), .None => .None }
+            a
+            b
+            radius
+        }
+    }
+}
+
+pub struct PanelConfig {
+    pub id: str
+    pub follow: Option<str>
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub fabric: FabricComponent
+}
+
+pub fn PanelConfig.default() -> PanelConfig {
+    PanelConfig {
+        id: ""
+        follow: .None
+        position: [0.0f32, 2.0f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        fabric: FabricComponent.default()
+    }
+}
+
+pub fn PanelConfig.clone_cfg(p: PanelConfig) -> PanelConfig {
+    PanelConfig {
+        id: p.id.clone()
+        follow: match p.follow { .Some(s) => .Some(s.clone()), .None => .None }
+        position: p.position
+        rotation: p.rotation
+        fabric: p.fabric.clone_comp()
+    }
+}
+
+pub struct GarmentPresetConfig {
+    pub id: str
+    pub actor: Option<str>
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub garment: GarmentComponent
+}
+
+pub fn GarmentPresetConfig.default() -> GarmentPresetConfig {
+    GarmentPresetConfig {
+        id: ""
+        actor: .None
+        position: [0.0f32, 1.5f32, 0.0f32]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        garment: GarmentComponent.default()
+    }
+}
+
+pub fn GarmentPresetConfig.clone_cfg(g: GarmentPresetConfig) -> GarmentPresetConfig {
+    GarmentPresetConfig {
+        id: g.id.clone()
+        actor: match g.actor { .Some(s) => .Some(s.clone()), .None => .None }
+        position: g.position
+        rotation: g.rotation
+        garment: g.garment
+    }
+}
+
+pub struct ClothConfig {
+    pub substeps: u32
+    pub iterations: u32
+    pub stiffness: f32
+    pub damping: f32
+    pub wind: [f32; 3]
+    pub wind_coupling: f32
+    pub max_panels: u64
+    pub max_sheets: u64
+    pub max_garments: u64
+    pub work_budget: u32
+    pub vertex_budget: u32
+    pub scene_cast_budget: u32
+    pub colliders: Vec<ClothColliderConfig>
+    pub panels: Vec<PanelConfig>
+    pub garments: Vec<GarmentPresetConfig>
+}
+
+pub fn ClothConfig.default() -> ClothConfig {
+    ClothConfig {
+        substeps: 2u32
+        iterations: 2u32
+        stiffness: 1.0f32
+        damping: 1.0f32
+        wind: [0.0f32, 0.0f32, 0.0f32]
+        wind_coupling: 1.0f32
+        max_panels: DEFAULT_MAX_PANELS
+        max_sheets: DEFAULT_MAX_SHEETS
+        max_garments: DEFAULT_MAX_GARMENTS
+        work_budget: DEFAULT_WORK_BUDGET
+        vertex_budget: DEFAULT_VERTEX_BUDGET
+        scene_cast_budget: DEFAULT_SCENE_CAST_BUDGET
+        colliders: Vec.new<ClothColliderConfig>()
+        panels: Vec.new<PanelConfig>()
+        garments: Vec.new<GarmentPresetConfig>()
+    }
+}
+
+pub fn ClothConfig.clone_cfg(c: ClothConfig) -> ClothConfig {
+    let cols = Vec.with_capacity<ClothColliderConfig>(c.colliders.len())
+    for i in 0u64..c.colliders.len() { cols.push(c.colliders[i].clone_cfg()) }
+    let pans = Vec.with_capacity<PanelConfig>(c.panels.len())
+    for i in 0u64..c.panels.len() { pans.push(c.panels[i].clone_cfg()) }
+    let gars = Vec.with_capacity<GarmentPresetConfig>(c.garments.len())
+    for i in 0u64..c.garments.len() { gars.push(c.garments[i].clone_cfg()) }
+    ClothConfig {
+        substeps: c.substeps, iterations: c.iterations, stiffness: c.stiffness, damping: c.damping,
+        wind: c.wind, wind_coupling: c.wind_coupling,
+        max_panels: c.max_panels, max_sheets: c.max_sheets, max_garments: c.max_garments,
+        work_budget: c.work_budget, vertex_budget: c.vertex_budget, scene_cast_budget: c.scene_cast_budget,
+        colliders: move cols, panels: move pans, garments: move gars,
+    }
+}
+
+@deterministic
+pub fn ClothConfig.placed(c: ClothConfig, frame: pe_math.Vec3) -> ClothConfig {
+    let out = c.clone_cfg()
+    if vec3_is_zero(frame) { return out }
+    let by = frame.to_array()
+    for i in 0u64..out.panels.len() {
+        pe_plugin.shift_place(mut out.panels[i].position, by)
+    }
+    for i in 0u64..out.garments.len() {
+        pe_plugin.shift_place(mut out.garments[i].position, by)
+    }
+    for i in 0u64..out.colliders.len() {
+        let cur = out.colliders[i].clone_cfg()
+        match move cur {
+            .Sphere { id, follow, center, radius } => {
+                if follow is .None {
+                    let c2 = center
+                    pe_plugin.shift_place(mut c2, by)
+                    out.colliders[i] = .Sphere { id: move id, follow: .None, center: c2, radius }
+                }
+            }
+            .Capsule { id, follow, a, b, radius } => {
+                if follow is .None {
+                    let a2 = a; let b2 = b
+                    pe_plugin.shift_place(mut a2, by)
+                    pe_plugin.shift_place(mut b2, by)
+                    out.colliders[i] = .Capsule { id: move id, follow: .None, a: a2, b: b2, radius }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn ClothConfig.validate(c: ClothConfig) fails { ClothError } {
+    if c.substeps < 1u32 || c.substeps > 64u32 { fail cloth_err("cloth.substeps must be within [1, 64]") }
+    if c.iterations < 1u32 || c.iterations > 64u32 { fail cloth_err("cloth.iterations must be within [1, 64]") }
+    if !std.f32.is_finite(c.stiffness) || c.stiffness < 0.01f32 || c.stiffness > 100.0f32 {
+        fail cloth_err("cloth.stiffness must be within [0.01, 100]")
+    }
+    if !std.f32.is_finite(c.damping) || c.damping < 0.0f32 || c.damping > 50.0f32 {
+        fail cloth_err("cloth.damping must be within [0, 50]")
+    }
+    if !valid_vec3(c.wind, -48.0f32, 48.0f32) { fail cloth_err("cloth.wind components must be within [-48, 48] m/s") }
+    if !std.f32.is_finite(c.wind_coupling) || c.wind_coupling < 0.0f32 || c.wind_coupling > 4.0f32 {
+        fail cloth_err("cloth.windCoupling must be within [0, 4]")
+    }
+    if c.max_panels < 1u64 || c.max_panels > SAFE_MAX_COUNT { fail cloth_err("cloth.maxPanels out of range") }
+    if c.max_sheets < 1u64 || c.max_sheets > SAFE_MAX_COUNT { fail cloth_err("cloth.maxSheets out of range") }
+    if c.max_garments < 1u64 || c.max_garments > SAFE_MAX_COUNT { fail cloth_err("cloth.maxGarments out of range") }
+    if c.work_budget < 1u32 || c.work_budget > SAFE_MAX_U32 { fail cloth_err("cloth.workBudget out of range") }
+    if c.vertex_budget < 1u32 || c.vertex_budget > SAFE_MAX_U32 { fail cloth_err("cloth.vertexBudget out of range") }
+    if c.scene_cast_budget < 1u32 || c.scene_cast_budget > SAFE_MAX_U32 { fail cloth_err("cloth.sceneCastBudget out of range") }
+
+    let col_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.colliders.len() {
+        match c.colliders[i] {
+            .Sphere { id, follow, center, radius } => {
+                if !pe_plugin.valid_id(id) || col_ids.contains(id) {
+                    fail cloth_err("cloth.colliders[${i}]: invalid or duplicate id")
+                }
+                let _ = col_ids.insert(id.clone(), true)
+                if follow is .Some(f) && !pe_plugin.valid_id(f) { fail cloth_err("cloth.colliders[${i}]: invalid follow id") }
+                if !valid_vec3(center, -10_000.0f32, 10_000.0f32) || !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 500.0f32 {
+                    fail cloth_err("cloth.colliders[${i}]: invalid sphere geometry")
+                }
+            }
+            .Capsule { id, follow, a, b, radius } => {
+                if !pe_plugin.valid_id(id) || col_ids.contains(id) {
+                    fail cloth_err("cloth.colliders[${i}]: invalid or duplicate id")
+                }
+                let _ = col_ids.insert(id.clone(), true)
+                if follow is .Some(f) && !pe_plugin.valid_id(f) { fail cloth_err("cloth.colliders[${i}]: invalid follow id") }
+                if !valid_vec3(a, -10_000.0f32, 10_000.0f32) || !valid_vec3(b, -10_000.0f32, 10_000.0f32)
+                    || !std.f32.is_finite(radius) || radius < 0.001f32 || radius > 500.0f32
+                {
+                    fail cloth_err("cloth.colliders[${i}]: invalid capsule geometry")
+                }
+            }
+        }
+    }
+
+    let pan_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.panels.len() {
+        let p = c.panels[i]
+        if !pe_plugin.valid_id(p.id) || pan_ids.contains(p.id) { fail cloth_err("cloth.panels[${i}]: invalid or duplicate id") }
+        let _ = pan_ids.insert(p.id.clone(), true)
+        if p.follow is .Some(f) && !pe_plugin.valid_id(f) { fail cloth_err("cloth.panels[${i}]: invalid follow id") }
+        if !valid_vec3(p.position, -10_000.0f32, 10_000.0f32) || !valid_quat(p.rotation) {
+            fail cloth_err("cloth.panels[${i}]: invalid position or rotation")
+        }
+        p.fabric.validate()?
+    }
+    if c.panels.len() > c.max_panels { fail cloth_err("cloth.panels exceeds cloth.maxPanels") }
+
+    let gar_ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.garments.len() {
+        let g = c.garments[i]
+        if !pe_plugin.valid_id(g.id) || gar_ids.contains(g.id) { fail cloth_err("cloth.garments[${i}]: invalid or duplicate id") }
+        let _ = gar_ids.insert(g.id.clone(), true)
+        if g.actor is .Some(a) && !pe_plugin.valid_id(a) { fail cloth_err("cloth.garments[${i}]: invalid actor id") }
+        if !valid_vec3(g.position, -10_000.0f32, 10_000.0f32) || !valid_quat(g.rotation) {
+            fail cloth_err("cloth.garments[${i}]: invalid position or rotation")
+        }
+        g.garment.validate()?
+    }
+    if c.garments.len() > c.max_garments { fail cloth_err("cloth.garments exceeds cloth.maxGarments") }
+}
+
+// ============================================================================
+// All 16 Entity Component Structs
+// ============================================================================
+
+pub struct FabricComponent {
+    pub kind: u32
+    pub motif: u32
+    pub pins: u32
+    pub width: f32
+    pub hem: f32
+    pub height: f32
+    pub offset: [f32; 3]
+    pub orientation: [f32; 4]
+    pub camber: f32
+    pub wrap: f32
+    pub pleat: f32
+    pub trail: f32
+    pub ease: f32
+    pub density: f32
+    pub warp: f32
+    pub weft: f32
+    pub shear: f32
+    pub bend: f32
+    pub stitch: f32
+    pub damping: f32
+    pub wind: [f32; 3]
+    pub climate: [f32; 3]
+    pub advection: f32
+    pub pressure: f32
+    pub skin: f32
+    pub terrain: bool
+    pub collide_owner: bool
+    pub supports0: Option<str>
+    pub supports1: Option<str>
+    pub friction: f32
+    pub clearance: f32
+    pub break_load: f32
+    pub transfer: f32
+    pub tint: [f32; 3]
+    pub trim: [f32; 3]
+    pub air: [f32; 3]
+    pub reaction: [f32; 3]
+    pub strain: [f32; 3]
+    pub contacts: u32
+    pub torn: u32
+    pub opening: f32
+}
+
+pub fn FabricComponent.default() -> FabricComponent {
+    FabricComponent {
+        kind: 0u32, motif: 0u32, pins: 1u32,
+        width: 1.4f32, hem: 0.0f32, height: 1.8f32,
+        offset: [0.0f32, 0.0f32, 0.0f32],
+        orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        camber: 0.0f32, wrap: 0.0f32, pleat: 0.0f32, trail: 0.0f32, ease: 0.0f32,
+        density: 0.32f32, warp: 1.0e-5f32, weft: 1.5e-5f32, shear: 0.0005f32,
+        bend: 2.5f32, stitch: 0.0f32, damping: 1.6f32,
+        wind: [0.0f32, 0.0f32, 0.0f32],
+        climate: [0.0f32, 0.0f32, 3.0f32],
+        advection: 1.0f32, pressure: 1.18f32, skin: 0.03f32,
+        terrain: true, collide_owner: false,
+        supports0: .None, supports1: .None,
+        friction: 0.35f32, clearance: 0.018f32, break_load: 0.0f32, transfer: 0.0f32,
+        tint: [0.14f32, 0.31f32, 0.44f32],
+        trim: [0.84f32, 0.55f32, 0.22f32],
+        air: [0.0f32, 0.0f32, 0.0f32],
+        reaction: [0.0f32, 0.0f32, 0.0f32],
+        strain: [0.0f32, 0.0f32, 0.0f32],
+        contacts: 0u32, torn: 0u32, opening: 0.0f32,
+    }
+}
+
+pub fn FabricComponent.clone_comp(f: FabricComponent) -> FabricComponent {
+    FabricComponent {
+        kind: f.kind, motif: f.motif, pins: f.pins,
+        width: f.width, hem: f.hem, height: f.height,
+        offset: f.offset, orientation: f.orientation,
+        camber: f.camber, wrap: f.wrap, pleat: f.pleat, trail: f.trail, ease: f.ease,
+        density: f.density, warp: f.warp, weft: f.weft, shear: f.shear, bend: f.bend,
+        stitch: f.stitch, damping: f.damping,
+        wind: f.wind, climate: f.climate, advection: f.advection,
+        pressure: f.pressure, skin: f.skin, terrain: f.terrain, collide_owner: f.collide_owner,
+        supports0: match f.supports0 { .Some(s) => .Some(s.clone()), .None => .None },
+        supports1: match f.supports1 { .Some(s) => .Some(s.clone()), .None => .None },
+        friction: f.friction, clearance: f.clearance, break_load: f.break_load, transfer: f.transfer,
+        tint: f.tint, trim: f.trim,
+        air: f.air, reaction: f.reaction, strain: f.strain,
+        contacts: f.contacts, torn: f.torn, opening: f.opening,
+    }
+}
+
+pub fn FabricComponent.validate(f: FabricComponent) fails { ClothError } {
+    if f.kind > 2u32 || f.motif > 6u32 || f.pins > 255u32 {
+        fail cloth_err("cloth.Fabric kind/motif/pins out of range")
+    }
+    if !std.f32.is_finite(f.width) || f.width < 0.08f32 || f.width > 10.0f32
+        || !std.f32.is_finite(f.hem) || f.hem < 0.0f32 || f.hem > 10.0f32
+        || !std.f32.is_finite(f.height) || f.height < 0.08f32 || f.height > 10.0f32
+        || !valid_vec3(f.offset, -20.0f32, 20.0f32)
+        || !valid_quat(f.orientation)
+        || !std.f32.is_finite(f.density) || f.density < 0.01f32 || f.density > 20.0f32
+        || !valid_vec3(f.wind, -48.0f32, 48.0f32)
+        || !valid_vec3(f.climate, -15.0f32, 15.0f32)
+        || !std.f32.is_finite(f.advection) || f.advection < 0.0f32 || f.advection > 3.0f32
+        || !std.f32.is_finite(f.pressure) || f.pressure < 0.0f32 || f.pressure > 3.0f32
+        || !std.f32.is_finite(f.skin) || f.skin < 0.0f32 || f.skin > 0.45f32
+        || !std.f32.is_finite(f.friction) || f.friction < 0.0f32 || f.friction > 1.0f32
+        || !std.f32.is_finite(f.clearance) || f.clearance < 0.0001f32 || f.clearance > 0.25f32
+        || !std.f32.is_finite(f.break_load) || f.break_load < 0.0f32 || f.break_load > 50_000.0f32
+        || !std.f32.is_finite(f.transfer) || f.transfer < 0.0f32 || f.transfer > 1.0f32
+        || !valid_vec3(f.tint, 0.0f32, 4.0f32)
+        || !valid_vec3(f.trim, 0.0f32, 4.0f32)
+    {
+        fail cloth_err("cloth.Fabric parameter out of valid range")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReactionBodyComponent {
+    pub accept: bool
+}
+
+pub struct SurfaceComponent {
+    pub version: u32
+    pub topology: u32
+    pub binding: u32
+    pub vertices: u32
+    pub triangles: u32
+    pub edges: u32
+    pub bends: u32
+    pub rest: Vec<[f32; 3]>
+    pub uv: Vec<[f32; 2]>
+    pub faces: Vec<u32>
+    pub links: Vec<u32>
+    pub hinges: Vec<u32>
+    pub directions: Vec<[f32; 2]>
+    pub active: bool
+    pub authority: bool
+    pub substeps: u32
+    pub iterations: u32
+    pub self_contact: bool
+    pub continuous: bool
+    pub scene_contact: bool
+    pub contact_budget: u32
+    pub collision_group: u32
+    pub collision_mask: u32
+    pub quality: u32
+    pub teleport: f32
+    pub lift: f32
+    pub overlay: u32
+    pub rebase: [f32; 3]
+    pub return_impulse: f32
+}
+
+pub fn SurfaceComponent.default() -> SurfaceComponent {
+    SurfaceComponent {
+        version: 1u32, topology: 0u32, binding: 0u32,
+        vertices: 0u32, triangles: 0u32, edges: 0u32, bends: 0u32,
+        rest: Vec.new<[f32; 3]>(), uv: Vec.new<[f32; 2]>(),
+        faces: Vec.new<u32>(), links: Vec.new<u32>(), hinges: Vec.new<u32>(),
+        directions: Vec.new<[f32; 2]>(),
+        active: true, authority: true, substeps: 2u32, iterations: 2u32,
+        self_contact: false, continuous: false, scene_contact: false,
+        contact_budget: 64u32, collision_group: 1u32, collision_mask: 0xffff_ffffu32,
+        quality: 0u32, teleport: 3.0f32, lift: 0.0f32, overlay: 0u32,
+        rebase: [0.0f32, 0.0f32, 0.0f32], return_impulse: 0.0f32,
+    }
+}
+
+pub struct TextileComponent {
+    pub fabric: Vec<[f32; 4]>
+    pub mass: Vec<f32>
+    pub compliance: Vec<[f32; 4]>
+    pub bend: Vec<f32>
+    pub grain: Vec<[f32; 2]>
+    pub region_id: Vec<u32>
+    pub edge_group: Vec<u32>
+}
+
+pub fn TextileComponent.default() -> TextileComponent {
+    TextileComponent {
+        fabric: Vec.new<[f32; 4]>(), mass: Vec.new<f32>(),
+        compliance: Vec.new<[f32; 4]>(), bend: Vec.new<f32>(),
+        grain: Vec.new<[f32; 2]>(), region_id: Vec.new<u32>(), edge_group: Vec.new<u32>(),
+    }
+}
+
+pub struct AnchorsComponent {
+    pub count: u32
+    pub ids: Vec<u32>
+    pub targets: Vec<Option<str>>
+    pub spaces: Vec<u32>
+    pub nodes: Vec<u32>
+    pub parts: Vec<u32>
+    pub assets: Vec<u32>
+    pub mesh_words: Vec<u32>
+    pub modes: Vec<u32>
+    pub auto: Vec<bool>
+    pub params: Vec<[f32; 4]>
+    pub slots: Vec<u32>
+    pub local: Vec<[f32; 3]>
+    pub normal: Vec<[f32; 3]>
+    pub weight: Vec<f32>
+}
+
+pub fn AnchorsComponent.default() -> AnchorsComponent {
+    AnchorsComponent {
+        count: 0u32, ids: Vec.new<u32>(), targets: Vec.new<Option<str>>(),
+        spaces: Vec.new<u32>(), nodes: Vec.new<u32>(), parts: Vec.new<u32>(),
+        assets: Vec.new<u32>(), mesh_words: Vec.new<u32>(), modes: Vec.new<u32>(),
+        auto: Vec.new<bool>(), params: Vec.new<[f32; 4]>(), slots: Vec.new<u32>(),
+        local: Vec.new<[f32; 3]>(), normal: Vec.new<[f32; 3]>(), weight: Vec.new<f32>(),
+    }
+}
+
+pub struct StitchesComponent {
+    pub count: u32
+    pub seam: Vec<u32>
+    pub segment: Vec<u32>
+    pub pairs: Vec<u32>
+    pub compliance: Vec<f32>
+    pub load: Vec<f32>
+    pub duration: Vec<u32>
+}
+
+pub fn StitchesComponent.default() -> StitchesComponent {
+    StitchesComponent {
+        count: 0u32, seam: Vec.new<u32>(), segment: Vec.new<u32>(),
+        pairs: Vec.new<u32>(), compliance: Vec.new<f32>(),
+        load: Vec.new<f32>(), duration: Vec.new<u32>(),
+    }
+}
+
+pub struct RenderComponent {
+    pub vertices: u32
+    pub triangles: u32
+    pub uv: Vec<[f32; 2]>
+    pub map_a: Vec<[f32; 4]>
+    pub map_b: Vec<[f32; 4]>
+    pub faces: Vec<u32>
+    pub indices: Vec<u32>
+    pub display_faces: Vec<[u32; 3]>
+}
+
+pub fn RenderComponent.default() -> RenderComponent {
+    RenderComponent {
+        vertices: 0u32, triangles: 0u32, uv: Vec.new<[f32; 2]>(),
+        map_a: Vec.new<[f32; 4]>(), map_b: Vec.new<[f32; 4]>(),
+        faces: Vec.new<u32>(), indices: Vec.new<u32>(), display_faces: Vec.new<[u32; 3]>(),
+    }
+}
+
+pub struct ScatterComponent {
+    pub slot: u32
+    pub count: u32
+    pub map: Vec<u32>
+}
+
+pub fn ScatterComponent.default() -> ScatterComponent {
+    ScatterComponent { slot: 0u32, count: 0u32, map: Vec.new<u32>() }
+}
+
+pub struct PlaybackComponent {
+    pub enabled: bool
+    pub solver: u32
+    pub topology: u32
+    pub binding: u32
+    pub sample_tick: u32
+    pub origin: [f32; 3]
+    pub previous_origin: [f32; 3]
+    pub current: Vec<[f32; 3]>
+    pub previous: Vec<[f32; 3]>
+    pub wind: [f32; 3]
+    pub pressure: f32
+    pub pinned: Vec<bool>
+    pub events: u32
+    pub discontinuity: bool
+    pub opened: Vec<u32>
+}
+
+pub fn PlaybackComponent.default() -> PlaybackComponent {
+    PlaybackComponent {
+        enabled: false, solver: 0u32, topology: 0u32, binding: 0u32, sample_tick: 0u32,
+        origin: [0.0f32, 0.0f32, 0.0f32], previous_origin: [0.0f32, 0.0f32, 0.0f32],
+        current: Vec.new<[f32; 3]>(), previous: Vec.new<[f32; 3]>(),
+        wind: [0.0f32, 0.0f32, 0.0f32], pressure: 0.0f32,
+        pinned: Vec.new<bool>(), events: 0u32, discontinuity: false, opened: Vec.new<u32>(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GarmentComponent {
+    pub offset: [f32; 3]
+    pub orientation: [f32; 4]
+    pub dimensions: [f32; 4]
+    pub tint: [f32; 3]
+    pub trim: [f32; 3]
+    pub wind: [f32; 3]
+    pub distance: [f32; 2]
+    pub motif: u32
+    pub damage: u32
+    pub joint: [u32; 3]
+    pub mesh: [u32; 8]
+}
+
+pub fn GarmentComponent.default() -> GarmentComponent {
+    GarmentComponent {
+        offset: [0.0f32, 0.0f32, 0.0f32],
+        orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        dimensions: [0.6f32, 1.2f32, 0.12f32, 0.85f32],
+        tint: [0.14f32, 0.31f32, 0.44f32],
+        trim: [0.84f32, 0.55f32, 0.22f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+        distance: [12.0f32, 40.0f32],
+        motif: 0u32, damage: 0u32,
+        joint: [0u32, 0u32, 0u32],
+        mesh: [0u32; 8],
+    }
+}
+
+pub fn GarmentComponent.validate(g: GarmentComponent) fails { ClothError } {
+    let w = g.dimensions[0u64]; let h = g.dimensions[1u64]
+    let drop = g.dimensions[2u64]; let hem = g.dimensions[3u64]
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || !std.f32.is_finite(drop) || !std.f32.is_finite(hem)
+        || w <= 0.0f32 || h <= 0.0f32 || hem <= 0.0f32
+        || pe_math.f32_max(pe_math.f32_max(w, h), hem) > 10.0f32
+        || std.f32.abs(drop) > 10.0f32
+    {
+        fail cloth_err("cloth.Garment dimensions out of valid range")
+    }
+    if !std.f32.is_finite(g.distance[0u64]) || !std.f32.is_finite(g.distance[1u64])
+        || g.distance[0u64] <= 0.0f32 || g.distance[1u64] <= g.distance[0u64]
+    {
+        fail cloth_err("cloth.Garment distance requires 0 < near < far")
+    }
+    if g.motif > 3u32 || g.damage > 127u32 {
+        fail cloth_err("cloth.Garment motif (0..=3) or damage (0..=127) out of range")
+    }
+    if !valid_vec3(g.offset, -20.0f32, 20.0f32)
+        || !valid_quat(g.orientation)
+        || !valid_vec3(g.tint, 0.0f32, 4.0f32)
+        || !valid_vec3(g.trim, 0.0f32, 4.0f32)
+        || !valid_vec3(g.wind, -48.0f32, 48.0f32)
+    {
+        fail cloth_err("cloth.Garment vector/orientation parameter out of range")
+    }
+}
+
+pub struct WardrobeComponent {
+    pub count: u32
+    pub actors: Vec<Option<str>>
+    pub offset: Vec<[f32; 3]>
+    pub dimensions: Vec<[f32; 4]>
+    pub tint: Vec<[f32; 3]>
+    pub trim: Vec<[f32; 3]>
+    pub motif: Vec<u32>
+    pub damage: Vec<u32>
+    pub wind: [f32; 3]
+    pub near: f32
+    pub far: f32
+}
+
+pub fn WardrobeComponent.default() -> WardrobeComponent {
+    WardrobeComponent {
+        count: 0u32, actors: Vec.new<Option<str>>(),
+        offset: Vec.new<[f32; 3]>(), dimensions: Vec.new<[f32; 4]>(),
+        tint: Vec.new<[f32; 3]>(), trim: Vec.new<[f32; 3]>(),
+        motif: Vec.new<u32>(), damage: Vec.new<u32>(),
+        wind: [0.0f32, 0.0f32, 0.0f32], near: 0.0f32, far: 0.0f32,
+    }
+}
+
+pub fn WardrobeComponent.clone_comp(w: WardrobeComponent) -> WardrobeComponent {
+    let actors = Vec.with_capacity<Option<str>>(w.actors.len())
+    for i in 0u64..w.actors.len() {
+        actors.push(match w.actors[i] { .Some(s) => .Some(s.clone()), .None => .None })
+    }
+    WardrobeComponent {
+        count: w.count, actors: move actors,
+        offset: clone_vec_arr3_f32(w.offset.view_of()),
+        dimensions: clone_vec_arr4_f32(w.dimensions.view_of()),
+        tint: clone_vec_arr3_f32(w.tint.view_of()),
+        trim: clone_vec_arr3_f32(w.trim.view_of()),
+        motif: clone_vec_u32(w.motif.view_of()),
+        damage: clone_vec_u32(w.damage.view_of()),
+        wind: w.wind, near: w.near, far: w.far,
+    }
+}
+
+pub fn WardrobeComponent.validate(w: WardrobeComponent) fails { ClothError } {
+    if !std.f32.is_finite(w.near) || !std.f32.is_finite(w.far) || w.far <= w.near {
+        fail cloth_err("cloth.Wardrobe requires far > near")
+    }
+    if !valid_vec3(w.wind, -48.0f32, 48.0f32) {
+        fail cloth_err("cloth.Wardrobe wind out of [-48, 48] m/s")
+    }
+}
+
+pub struct GarmentSetComponent {
+    pub count: u32
+    pub actors: Vec<Option<str>>
+    pub slots: Vec<u32>
+    pub tint: Vec<[f32; 3]>
+    pub motif: Vec<u32>
+    pub damage: Vec<u32>
+    pub offset: [f32; 3]
+    pub orientation: [f32; 4]
+    pub dimensions: [f32; 4]
+    pub trim: [f32; 3]
+    pub wind: [f32; 3]
+    pub distance: [f32; 2]
+    pub joint: [u32; 3]
+    pub mesh: [u32; 8]
+}
+
+pub fn GarmentSetComponent.default() -> GarmentSetComponent {
+    GarmentSetComponent {
+        count: 0u32, actors: Vec.new<Option<str>>(), slots: Vec.new<u32>(),
+        tint: Vec.new<[f32; 3]>(), motif: Vec.new<u32>(), damage: Vec.new<u32>(),
+        offset: [0.0f32, 0.0f32, 0.0f32],
+        orientation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        dimensions: [0.6f32, 1.2f32, 0.12f32, 0.85f32],
+        trim: [0.84f32, 0.55f32, 0.22f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+        distance: [12.0f32, 40.0f32],
+        joint: [0u32, 0u32, 0u32],
+        mesh: [0u32; 8],
+    }
+}
+
+pub fn GarmentSetComponent.clone_comp(g: GarmentSetComponent) -> GarmentSetComponent {
+    let actors = Vec.with_capacity<Option<str>>(g.actors.len())
+    for i in 0u64..g.actors.len() {
+        actors.push(match g.actors[i] { .Some(s) => .Some(s.clone()), .None => .None })
+    }
+    GarmentSetComponent {
+        count: g.count, actors: move actors,
+        slots: clone_vec_u32(g.slots.view_of()),
+        tint: clone_vec_arr3_f32(g.tint.view_of()),
+        motif: clone_vec_u32(g.motif.view_of()),
+        damage: clone_vec_u32(g.damage.view_of()),
+        offset: g.offset, orientation: g.orientation, dimensions: g.dimensions,
+        trim: g.trim, wind: g.wind, distance: g.distance, joint: g.joint, mesh: g.mesh,
+    }
+}
+
+pub fn GarmentSetComponent.validate(g: GarmentSetComponent) fails { ClothError } {
+    let w = g.dimensions[0u64]; let h = g.dimensions[1u64]
+    let drop = g.dimensions[2u64]; let hem = g.dimensions[3u64]
+    if w <= 0.0f32 || h <= 0.0f32 || hem <= 0.0f32
+        || pe_math.f32_max(pe_math.f32_max(w, h), hem) > 10.0f32
+        || std.f32.abs(drop) > 10.0f32
+    {
+        fail cloth_err("cloth.GarmentSet dimensions out of range")
+    }
+    if g.distance[0u64] <= 0.0f32 || g.distance[1u64] <= g.distance[0u64] {
+        fail cloth_err("cloth.GarmentSet distance requires 0 < near < far")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SupportStartComponent {
+    pub tick: u32
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub fn SupportStartComponent.default() -> SupportStartComponent {
+    SupportStartComponent {
+        tick: 0u32,
+        translation: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+}
+
+pub struct QualityRangeComponent {
+    pub distance: f32
+    pub near: f32
+    pub far: f32
+    pub distant: [f32; 2]
+    pub selected: bool
+    pub at_distance: bool
+    pub capture: bool
+    pub representation: u32
+    pub refusal: u32
+    pub reconstruct: u32
+    pub identity: [u32; 4]
+    pub marker: [u32; 2]
+    pub inward: Vec<u32>
+    pub outward: Vec<u32>
+    pub inward_triples: Vec<[u32; 3]>
+    pub outward_triples: Vec<[u32; 3]>
+    pub to_lower: Vec<[f32; 3]>
+    pub to_upper: Vec<[f32; 3]>
+}
+
+pub fn QualityRangeComponent.default() -> QualityRangeComponent {
+    QualityRangeComponent {
+        distance: 0.0f32, near: 0.0f32, far: 0.0f32, distant: [0.0f32, 0.0f32],
+        selected: false, at_distance: false, capture: false,
+        representation: 0u32, refusal: 0u32, reconstruct: 0u32,
+        identity: [0u32; 4], marker: [0u32; 2],
+        inward: Vec.new<u32>(), outward: Vec.new<u32>(),
+        inward_triples: Vec.new<[u32; 3]>(), outward_triples: Vec.new<[u32; 3]>(),
+        to_lower: Vec.new<[f32; 3]>(), to_upper: Vec.new<[f32; 3]>(),
+    }
+}
+
+pub fn QualityRangeComponent.clone_comp(q: QualityRangeComponent) -> QualityRangeComponent {
+    QualityRangeComponent {
+        distance: q.distance, near: q.near, far: q.far, distant: q.distant,
+        selected: q.selected, at_distance: q.at_distance, capture: q.capture,
+        representation: q.representation, refusal: q.refusal, reconstruct: q.reconstruct,
+        identity: q.identity, marker: q.marker,
+        inward: clone_vec_u32(q.inward.view_of()),
+        outward: clone_vec_u32(q.outward.view_of()),
+        inward_triples: clone_vec_arr3_u32(q.inward_triples.view_of()),
+        outward_triples: clone_vec_arr3_u32(q.outward_triples.view_of()),
+        to_lower: clone_vec_arr3_f32(q.to_lower.view_of()),
+        to_upper: clone_vec_arr3_f32(q.to_upper.view_of()),
+    }
+}
+
+pub fn QualityRangeComponent.inward_len(q: QualityRangeComponent) -> u64 {
+    if !q.inward_triples.is_empty() { q.inward_triples.len() } else { q.inward.len() }
+}
+
+pub fn QualityRangeComponent.outward_len(q: QualityRangeComponent) -> u64 {
+    if !q.outward_triples.is_empty() { q.outward_triples.len() } else { q.outward.len() }
+}
+
+pub fn QualityRangeComponent.inward_triple(q: QualityRangeComponent, idx: u64) -> [u32; 3] fails { ClothError } {
+    if !q.inward_triples.is_empty() {
+        if idx >= q.inward_triples.len() { fail cloth_err("cloth QualityRange inward_triples too short") }
+        return q.inward_triples[idx]
+    }
+    if idx >= q.inward.len() { fail cloth_err("cloth QualityRange inward map too short") }
+    let ids = q.inward[idx]
+    if (ids >> 24u32) != 0u32 { fail cloth_err("cloth QualityRange projection packed indices overflow") }
+    [ids & 255u32, (ids >> 8u32) & 255u32, (ids >> 16u32) & 255u32]
+}
+
+pub fn QualityRangeComponent.outward_triple(q: QualityRangeComponent, idx: u64) -> [u32; 3] fails { ClothError } {
+    if !q.outward_triples.is_empty() {
+        if idx >= q.outward_triples.len() { fail cloth_err("cloth QualityRange outward_triples too short") }
+        return q.outward_triples[idx]
+    }
+    if idx >= q.outward.len() { fail cloth_err("cloth QualityRange outward map too short") }
+    let ids = q.outward[idx]
+    if (ids >> 24u32) != 0u32 { fail cloth_err("cloth QualityRange projection packed indices overflow") }
+    [ids & 255u32, (ids >> 8u32) & 255u32, (ids >> 16u32) & 255u32]
+}
+
+pub struct EdgeCurvesComponent {
+    pub topology: u32
+    pub vertices: u32
+    pub amount: f32
+    pub map: Vec<u32>
+}
+
+pub struct EmblemComponent {
+    pub rows: Vec<u32>
+}
+
+// ============================================================================
+// Portable Vec Clone Helpers
+// ============================================================================
+
+pub fn clone_vec_u32(src: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_f32(src: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_bool(src: [bool]) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_vec3(src: [pe_math.Vec3]) -> Vec<pe_math.Vec3> {
+    let out = Vec.with_capacity<pe_math.Vec3>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr2_f32(src: [[f32; 2]]) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr3_f32(src: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr4_f32(src: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr3_u32(src: [[u32; 3]]) -> Vec<[u32; 3]> {
+    let out = Vec.with_capacity<[u32; 3]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_arr4_u32(src: [[u32; 4]]) -> Vec<[u32; 4]> {
+    let out = Vec.with_capacity<[u32; 4]>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_vec_opt_str(src: [Option<str>]) -> Vec<Option<str>> {
+    let out = Vec.with_capacity<Option<str>>(src.len())
+    for i in 0u64..src.len() {
+        out.push(match src[i] { .Some(s) => .Some(s.clone()), .None => .None })
+    }
+    out
+}
+
+// ============================================================================
+// JSON Parsers & Canonical Serializers for Config & All 16 Components
+// ============================================================================
+
+priv fn read_f32_field(obj: std.json.Value, key: str, default_val: f32) -> f32 fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(f) = j_as_f32(v) else { fail cloth_err("${key}: expected number") }
+    f
+}
+
+priv fn read_u32_field(obj: std.json.Value, key: str, default_val: u32) -> u32 fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(u) = j_as_u64(v) else { fail cloth_err("${key}: expected unsigned integer") }
+    if u > 4_294_967_295u64 { fail cloth_err("${key}: integer exceeds u32") }
+    u.to_u32()
+}
+
+priv fn read_u64_field(obj: std.json.Value, key: str, default_val: u64) -> u64 fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(u) = j_as_u64(v) else { fail cloth_err("${key}: expected unsigned integer") }
+    u
+}
+
+priv fn read_bool_field(obj: std.json.Value, key: str, default_val: bool) -> bool fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return default_val }
+    if j_is_null(v) { return default_val }
+    let .Some(b) = j_as_bool(v) else { fail cloth_err("${key}: expected boolean") }
+    b
+}
+
+priv fn read_opt_str_field(obj: std.json.Value, key: str) -> Option<str> fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return .None }
+    if j_is_null(v) { return .None }
+    let .Some(s) = j_as_str(v) else { fail cloth_err("${key}: expected string or null") }
+    .Some(move s)
+}
+
+priv fn read_arr2_f32(v: std.json.Value, path: str) -> [f32; 2] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { fail cloth_err("${path}: expected 2 numbers") }
+            let .Some(x) = j_as_f32(items[0u64]) else { fail cloth_err("${path}[0]: expected number") }
+            let .Some(y) = j_as_f32(items[1u64]) else { fail cloth_err("${path}[1]: expected number") }
+            [x, y]
+        }
+        _ => fail cloth_err("${path}: expected array")
+    }
+}
+
+priv fn read_arr3_f32(v: std.json.Value, path: str) -> [f32; 3] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail cloth_err("${path}: expected 3 numbers") }
+            let .Some(x) = j_as_f32(items[0u64]) else { fail cloth_err("${path}[0]: expected number") }
+            let .Some(y) = j_as_f32(items[1u64]) else { fail cloth_err("${path}[1]: expected number") }
+            let .Some(z) = j_as_f32(items[2u64]) else { fail cloth_err("${path}[2]: expected number") }
+            [x, y, z]
+        }
+        _ => fail cloth_err("${path}: expected array")
+    }
+}
+
+priv fn read_arr4_f32(v: std.json.Value, path: str) -> [f32; 4] fails { ClothError } {
+    match v {
+        .List { items } => {
+            if items.len() != 4u64 { fail cloth_err("${path}: expected 4 numbers") }
+            let .Some(x) = j_as_f32(items[0u64]) else { fail cloth_err("${path}[0]: expected number") }
+            let .Some(y) = j_as_f32(items[1u64]) else { fail cloth_err("${path}[1]: expected number") }
+            let .Some(z) = j_as_f32(items[2u64]) else { fail cloth_err("${path}[2]: expected number") }
+            let .Some(w) = j_as_f32(items[3u64]) else { fail cloth_err("${path}[3]: expected number") }
+            [x, y, z, w]
+        }
+        _ => fail cloth_err("${path}: expected array")
+    }
+}
+
+priv fn read_arr2_f32_field(obj: std.json.Value, key: str, def: [f32; 2]) -> [f32; 2] fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if j_is_null(v) { return def }
+    read_arr2_f32(v, key)?
+}
+
+priv fn read_arr3_f32_field(obj: std.json.Value, key: str, def: [f32; 3]) -> [f32; 3] fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if j_is_null(v) { return def }
+    read_arr3_f32(v, key)?
+}
+
+priv fn read_arr4_f32_field(obj: std.json.Value, key: str, def: [f32; 4]) -> [f32; 4] fails { ClothError } {
+    let .Some(v) = jget(obj, key) else { return def }
+    if j_is_null(v) { return def }
+    read_arr4_f32(v, key)?
+}
+
+priv fn read_vec_u32_field(obj: std.json.Value, key: str) -> Vec<u32> fails { ClothError } {
+    let out = Vec.new<u32>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(u) = j_as_u64(items[i]) else { fail cloth_err("${key}[${i}]: expected u32") }
+                out.push(u.to_u32())
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_f32_field(obj: std.json.Value, key: str) -> Vec<f32> fails { ClothError } {
+    let out = Vec.new<f32>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(f) = j_as_f32(items[i]) else { fail cloth_err("${key}[${i}]: expected f32") }
+                out.push(f)
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_bool_field(obj: std.json.Value, key: str) -> Vec<bool> fails { ClothError } {
+    let out = Vec.new<bool>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let .Some(b) = j_as_bool(items[i]) else { fail cloth_err("${key}[${i}]: expected bool") }
+                out.push(b)
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_opt_str_field(obj: std.json.Value, key: str) -> Vec<Option<str>> fails { ClothError } {
+    let out = Vec.new<Option<str>>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if j_is_null(items[i]) {
+                    out.push(.None)
+                } else if j_as_str(items[i]) is .Some(s) {
+                    out.push(.Some(move s))
+                } else {
+                    fail cloth_err("${key}[${i}]: expected string or null")
+                }
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr2_f32_field(obj: std.json.Value, key: str) -> Vec<[f32; 2]> fails { ClothError } {
+    let out = Vec.new<[f32; 2]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() { out.push(read_arr2_f32(items[i], key)?) }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr3_f32_field(obj: std.json.Value, key: str) -> Vec<[f32; 3]> fails { ClothError } {
+    let out = Vec.new<[f32; 3]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() { out.push(read_arr3_f32(items[i], key)?) }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr4_f32_field(obj: std.json.Value, key: str) -> Vec<[f32; 4]> fails { ClothError } {
+    let out = Vec.new<[f32; 4]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() { out.push(read_arr4_f32(items[i], key)?) }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+priv fn read_vec_arr3_u32_field(obj: std.json.Value, key: str) -> Vec<[u32; 3]> fails { ClothError } {
+    let out = Vec.new<[u32; 3]>()
+    let .Some(v) = jget(obj, key) else { return out }
+    if j_is_null(v) { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: sub } => {
+                        if sub.len() != 3u64 { fail cloth_err("${key}[${i}]: expected 3 u32") }
+                        let .Some(a) = j_as_u64(sub[0u64]) else { fail cloth_err("${key}: bad u32") }
+                        let .Some(b) = j_as_u64(sub[1u64]) else { fail cloth_err("${key}: bad u32") }
+                        let .Some(c) = j_as_u64(sub[2u64]) else { fail cloth_err("${key}: bad u32") }
+                        out.push([a.to_u32(), b.to_u32(), c.to_u32()])
+                    }
+                    _ => fail cloth_err("${key}[${i}]: expected array")
+                }
+            }
+        }
+        _ => fail cloth_err("${key}: expected array")
+    }
+    out
+}
+
+pub fn FabricComponent.from_json(v: std.json.Value) -> FabricComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Fabric: expected JSON object") }
+    let d = FabricComponent.default()
+    d.kind = read_u32_field(v, "kind", d.kind)?
+    d.motif = read_u32_field(v, "motif", d.motif)?
+    d.pins = read_u32_field(v, "pins", d.pins)?
+    d.width = read_f32_field(v, "width", d.width)?
+    d.hem = read_f32_field(v, "hem", d.hem)?
+    d.height = read_f32_field(v, "height", d.height)?
+    d.offset = read_arr3_f32_field(v, "offset", d.offset)?
+    d.orientation = read_arr4_f32_field(v, "orientation", d.orientation)?
+    d.camber = read_f32_field(v, "camber", d.camber)?
+    d.wrap = read_f32_field(v, "wrap", d.wrap)?
+    d.pleat = read_f32_field(v, "pleat", d.pleat)?
+    d.trail = read_f32_field(v, "trail", d.trail)?
+    d.ease = read_f32_field(v, "ease", d.ease)?
+    d.density = read_f32_field(v, "density", d.density)?
+    d.warp = read_f32_field(v, "warp", d.warp)?
+    d.weft = read_f32_field(v, "weft", d.weft)?
+    d.shear = read_f32_field(v, "shear", d.shear)?
+    d.bend = read_f32_field(v, "bend", d.bend)?
+    d.stitch = read_f32_field(v, "stitch", d.stitch)?
+    d.damping = read_f32_field(v, "damping", d.damping)?
+    d.wind = read_arr3_f32_field(v, "wind", d.wind)?
+    d.climate = read_arr3_f32_field(v, "climate", d.climate)?
+    d.advection = read_f32_field(v, "advection", d.advection)?
+    d.pressure = read_f32_field(v, "pressure", d.pressure)?
+    d.skin = read_f32_field(v, "skin", d.skin)?
+    d.terrain = read_bool_field(v, "terrain", d.terrain)?
+    d.collide_owner = read_bool_field(v, "collideOwner", d.collide_owner)?
+    if jget(v, "supports") is .Some(sv) && !j_is_null(sv) {
+        match sv {
+            .List { items } => {
+                if items.len() >= 1u64 && !j_is_null(items[0u64]) { d.supports0 = j_as_str(items[0u64]) }
+                if items.len() >= 2u64 && !j_is_null(items[1u64]) { d.supports1 = j_as_str(items[1u64]) }
+            }
+            _ => fail cloth_err("cloth.Fabric.supports: expected array")
+        }
+    }
+    d.friction = read_f32_field(v, "friction", d.friction)?
+    d.clearance = read_f32_field(v, "clearance", d.clearance)?
+    d.break_load = read_f32_field(v, "breakLoad", d.break_load)?
+    d.transfer = read_f32_field(v, "transfer", d.transfer)?
+    d.tint = read_arr3_f32_field(v, "tint", d.tint)?
+    d.trim = read_arr3_f32_field(v, "trim", d.trim)?
+    d.air = read_arr3_f32_field(v, "air", d.air)?
+    d.reaction = read_arr3_f32_field(v, "reaction", d.reaction)?
+    d.strain = read_arr3_f32_field(v, "strain", d.strain)?
+    d.contacts = read_u32_field(v, "contacts", d.contacts)?
+    d.torn = read_u32_field(v, "torn", d.torn)?
+    d.opening = read_f32_field(v, "opening", d.opening)?
+    d
+}
+
+pub fn FabricComponent.to_json_norm0(f: FabricComponent) -> std.json.Value {
+    let o = jobj_empty()
+    jset(mut o, "kind", ju32(f.kind))
+    jset(mut o, "motif", ju32(f.motif))
+    jset(mut o, "pins", ju32(f.pins))
+    jset(mut o, "width", jf32_norm0(f.width))
+    jset(mut o, "hem", jf32_norm0(f.hem))
+    jset(mut o, "height", jf32_norm0(f.height))
+    jset(mut o, "offset", jvec3_norm0(f.offset))
+    jset(mut o, "orientation", jvec4_norm0(f.orientation))
+    jset(mut o, "camber", jf32_norm0(f.camber))
+    jset(mut o, "wrap", jf32_norm0(f.wrap))
+    jset(mut o, "pleat", jf32_norm0(f.pleat))
+    jset(mut o, "trail", jf32_norm0(f.trail))
+    jset(mut o, "ease", jf32_norm0(f.ease))
+    jset(mut o, "density", jf32_norm0(f.density))
+    jset(mut o, "warp", jf32_norm0(f.warp))
+    jset(mut o, "weft", jf32_norm0(f.weft))
+    jset(mut o, "shear", jf32_norm0(f.shear))
+    jset(mut o, "bend", jf32_norm0(f.bend))
+    jset(mut o, "stitch", jf32_norm0(f.stitch))
+    jset(mut o, "damping", jf32_norm0(f.damping))
+    jset(mut o, "wind", jvec3_norm0(f.wind))
+    jset(mut o, "climate", jvec3_norm0(f.climate))
+    jset(mut o, "advection", jf32_norm0(f.advection))
+    jset(mut o, "pressure", jf32_norm0(f.pressure))
+    jset(mut o, "skin", jf32_norm0(f.skin))
+    jset(mut o, "terrain", jbool(f.terrain))
+    jset(mut o, "collideOwner", jbool(f.collide_owner))
+    let sups = Vec.with_capacity<std.json.Value>(2u64)
+    sups.push(match f.supports0 { .Some(s) => jstr(s), .None => jnull() })
+    sups.push(match f.supports1 { .Some(s) => jstr(s), .None => jnull() })
+    jset(mut o, "supports", jlist(move sups))
+    jset(mut o, "friction", jf32_norm0(f.friction))
+    jset(mut o, "clearance", jf32_norm0(f.clearance))
+    jset(mut o, "breakLoad", jf32_norm0(f.break_load))
+    jset(mut o, "transfer", jf32_norm0(f.transfer))
+    jset(mut o, "tint", jvec3_norm0(f.tint))
+    jset(mut o, "trim", jvec3_norm0(f.trim))
+    jset(mut o, "air", jvec3_norm0(f.air))
+    jset(mut o, "reaction", jvec3_norm0(f.reaction))
+    jset(mut o, "strain", jvec3_norm0(f.strain))
+    jset(mut o, "contacts", ju32(f.contacts))
+    jset(mut o, "torn", ju32(f.torn))
+    jset(mut o, "opening", jf32_norm0(f.opening))
+    o
+}
+
+pub fn SurfaceComponent.from_json(v: std.json.Value) -> SurfaceComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Surface: expected JSON object") }
+    let d = SurfaceComponent.default()
+    d.version = read_u32_field(v, "version", d.version)?
+    d.topology = read_u32_field(v, "topology", d.topology)?
+    d.binding = read_u32_field(v, "binding", d.binding)?
+    d.vertices = read_u32_field(v, "vertices", d.vertices)?
+    d.triangles = read_u32_field(v, "triangles", d.triangles)?
+    d.edges = read_u32_field(v, "edges", d.edges)?
+    d.bends = read_u32_field(v, "bends", d.bends)?
+    d.rest = read_vec_arr3_f32_field(v, "rest")?
+    d.uv = read_vec_arr2_f32_field(v, "uv")?
+    d.faces = read_vec_u32_field(v, "faces")?
+    d.links = read_vec_u32_field(v, "links")?
+    d.hinges = read_vec_u32_field(v, "hinges")?
+    d.directions = read_vec_arr2_f32_field(v, "directions")?
+    d.active = read_bool_field(v, "active", d.active)?
+    d.authority = read_bool_field(v, "authority", d.authority)?
+    d.substeps = read_u32_field(v, "substeps", d.substeps)?
+    d.iterations = read_u32_field(v, "iterations", d.iterations)?
+    d.self_contact = read_bool_field(v, "selfContact", d.self_contact)?
+    d.continuous = read_bool_field(v, "continuous", d.continuous)?
+    d.scene_contact = read_bool_field(v, "sceneContact", d.scene_contact)?
+    d.contact_budget = read_u32_field(v, "contactBudget", d.contact_budget)?
+    d.collision_group = read_u32_field(v, "collisionGroup", d.collision_group)?
+    d.collision_mask = read_u32_field(v, "collisionMask", d.collision_mask)?
+    d.quality = read_u32_field(v, "quality", d.quality)?
+    d.teleport = read_f32_field(v, "teleport", d.teleport)?
+    d.lift = read_f32_field(v, "lift", d.lift)?
+    d.overlay = read_u32_field(v, "overlay", d.overlay)?
+    d.rebase = read_arr3_f32_field(v, "rebase", d.rebase)?
+    d.return_impulse = read_f32_field(v, "returnImpulse", d.return_impulse)?
+    d
+}
+
+pub fn TextileComponent.from_json(v: std.json.Value) -> TextileComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Textile: expected JSON object") }
+    TextileComponent {
+        fabric: read_vec_arr4_f32_field(v, "fabric")?
+        mass: read_vec_f32_field(v, "mass")?
+        compliance: read_vec_arr4_f32_field(v, "compliance")?
+        bend: read_vec_f32_field(v, "bend")?
+        grain: read_vec_arr2_f32_field(v, "grain")?
+        region_id: read_vec_u32_field(v, "region")?
+        edge_group: read_vec_u32_field(v, "edgeGroup")?
+    }
+}
+
+pub fn AnchorsComponent.from_json(v: std.json.Value) -> AnchorsComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Anchors: expected JSON object") }
+    AnchorsComponent {
+        count: read_u32_field(v, "count", 0u32)?
+        ids: read_vec_u32_field(v, "ids")?
+        targets: read_vec_opt_str_field(v, "targets")?
+        spaces: read_vec_u32_field(v, "spaces")?
+        nodes: read_vec_u32_field(v, "nodes")?
+        parts: read_vec_u32_field(v, "parts")?
+        assets: read_vec_u32_field(v, "assets")?
+        mesh_words: read_vec_u32_field(v, "meshWords")?
+        modes: read_vec_u32_field(v, "modes")?
+        auto: read_vec_bool_field(v, "auto")?
+        params: read_vec_arr4_f32_field(v, "params")?
+        slots: read_vec_u32_field(v, "slots")?
+        local: read_vec_arr3_f32_field(v, "local")?
+        normal: read_vec_arr3_f32_field(v, "normal")?
+        weight: read_vec_f32_field(v, "weight")?
+    }
+}
+
+pub fn StitchesComponent.from_json(v: std.json.Value) -> StitchesComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Stitches: expected JSON object") }
+    StitchesComponent {
+        count: read_u32_field(v, "count", 0u32)?
+        seam: read_vec_u32_field(v, "seam")?
+        segment: read_vec_u32_field(v, "segment")?
+        pairs: read_vec_u32_field(v, "pairs")?
+        compliance: read_vec_f32_field(v, "compliance")?
+        load: read_vec_f32_field(v, "load")?
+        duration: read_vec_u32_field(v, "duration")?
+    }
+}
+
+pub fn RenderComponent.from_json(v: std.json.Value) -> RenderComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Render: expected JSON object") }
+    RenderComponent {
+        vertices: read_u32_field(v, "vertices", 0u32)?
+        triangles: read_u32_field(v, "triangles", 0u32)?
+        uv: read_vec_arr2_f32_field(v, "uv")?
+        map_a: read_vec_arr4_f32_field(v, "mapA")?
+        map_b: read_vec_arr4_f32_field(v, "mapB")?
+        faces: read_vec_u32_field(v, "faces")?
+        indices: read_vec_u32_field(v, "indices")?
+        display_faces: read_vec_arr3_u32_field(v, "displayFaces")?
+    }
+}
+
+pub fn ScatterComponent.from_json(v: std.json.Value) -> ScatterComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Scatter: expected JSON object") }
+    ScatterComponent {
+        slot: read_u32_field(v, "slot", 0u32)?
+        count: read_u32_field(v, "count", 0u32)?
+        map: read_vec_u32_field(v, "map")?
+    }
+}
+
+pub fn PlaybackComponent.from_json(v: std.json.Value) -> PlaybackComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Playback: expected JSON object") }
+    PlaybackComponent {
+        enabled: read_bool_field(v, "enabled", false)?
+        solver: read_u32_field(v, "solver", 0u32)?
+        topology: read_u32_field(v, "topology", 0u32)?
+        binding: read_u32_field(v, "binding", 0u32)?
+        sample_tick: read_u32_field(v, "sampleTick", 0u32)?
+        origin: read_arr3_f32_field(v, "origin", [0.0f32, 0.0f32, 0.0f32])?
+        previous_origin: read_arr3_f32_field(v, "previousOrigin", [0.0f32, 0.0f32, 0.0f32])?
+        current: read_vec_arr3_f32_field(v, "current")?
+        previous: read_vec_arr3_f32_field(v, "previous")?
+        wind: read_arr3_f32_field(v, "wind", [0.0f32, 0.0f32, 0.0f32])?
+        pressure: read_f32_field(v, "pressure", 0.0f32)?
+        pinned: read_vec_bool_field(v, "pinned")?
+        events: read_u32_field(v, "events", 0u32)?
+        discontinuity: read_bool_field(v, "discontinuity", false)?
+        opened: read_vec_u32_field(v, "opened")?
+    }
+}
+
+pub fn GarmentComponent.from_json(v: std.json.Value) -> GarmentComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Garment: expected JSON object") }
+    let d = GarmentComponent.default()
+    d.offset = read_arr3_f32_field(v, "offset", d.offset)?
+    d.orientation = read_arr4_f32_field(v, "orientation", d.orientation)?
+    d.dimensions = read_arr4_f32_field(v, "dimensions", d.dimensions)?
+    d.tint = read_arr3_f32_field(v, "tint", d.tint)?
+    d.trim = read_arr3_f32_field(v, "trim", d.trim)?
+    d.wind = read_arr3_f32_field(v, "wind", d.wind)?
+    d.distance = read_arr2_f32_field(v, "distance", d.distance)?
+    d.motif = read_u32_field(v, "motif", d.motif)?
+    d.damage = read_u32_field(v, "damage", d.damage)?
+    let jv = read_vec_u32_field(v, "joint")?
+    if jv.len() >= 3u64 { d.joint = [jv[0u64], jv[1u64], jv[2u64]] }
+    let mv = read_vec_u32_field(v, "mesh")?
+    for i in 0u64..8u64 { if i < mv.len() { d.mesh[i] = mv[i] } }
+    d
+}
+
+pub fn GarmentComponent.to_json_norm0(g: GarmentComponent) -> std.json.Value {
+    let o = jobj_empty()
+    jset(mut o, "offset", jvec3_norm0(g.offset))
+    jset(mut o, "orientation", jvec4_norm0(g.orientation))
+    jset(mut o, "dimensions", jvec4_norm0(g.dimensions))
+    jset(mut o, "tint", jvec3_norm0(g.tint))
+    jset(mut o, "trim", jvec3_norm0(g.trim))
+    jset(mut o, "wind", jvec3_norm0(g.wind))
+    let dv = Vec.with_capacity<std.json.Value>(2u64)
+    dv.push(jf32_norm0(g.distance[0u64])); dv.push(jf32_norm0(g.distance[1u64]))
+    jset(mut o, "distance", jlist(move dv))
+    jset(mut o, "motif", ju32(g.motif))
+    jset(mut o, "damage", ju32(g.damage))
+    jset(mut o, "joint", ju32_slice(g.joint))
+    jset(mut o, "mesh", ju32_slice(g.mesh))
+    o
+}
+
+pub fn WardrobeComponent.from_json(v: std.json.Value) -> WardrobeComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Wardrobe: expected JSON object") }
+    WardrobeComponent {
+        count: read_u32_field(v, "count", 0u32)?
+        actors: read_vec_opt_str_field(v, "actors")?
+        offset: read_vec_arr3_f32_field(v, "offset")?
+        dimensions: read_vec_arr4_f32_field(v, "dimensions")?
+        tint: read_vec_arr3_f32_field(v, "tint")?
+        trim: read_vec_arr3_f32_field(v, "trim")?
+        motif: read_vec_u32_field(v, "motif")?
+        damage: read_vec_u32_field(v, "damage")?
+        wind: read_arr3_f32_field(v, "wind", [0.0f32, 0.0f32, 0.0f32])?
+        near: read_f32_field(v, "near", 0.0f32)?
+        far: read_f32_field(v, "far", 0.0f32)?
+    }
+}
+
+pub fn GarmentSetComponent.from_json(v: std.json.Value) -> GarmentSetComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.GarmentSet: expected JSON object") }
+    let d = GarmentSetComponent.default()
+    d.count = read_u32_field(v, "count", d.count)?
+    d.actors = read_vec_opt_str_field(v, "actors")?
+    d.slots = read_vec_u32_field(v, "slots")?
+    d.tint = read_vec_arr3_f32_field(v, "tint")?
+    d.motif = read_vec_u32_field(v, "motif")?
+    d.damage = read_vec_u32_field(v, "damage")?
+    d.offset = read_arr3_f32_field(v, "offset", d.offset)?
+    d.orientation = read_arr4_f32_field(v, "orientation", d.orientation)?
+    d.dimensions = read_arr4_f32_field(v, "dimensions", d.dimensions)?
+    d.trim = read_arr3_f32_field(v, "trim", d.trim)?
+    d.wind = read_arr3_f32_field(v, "wind", d.wind)?
+    d.distance = read_arr2_f32_field(v, "distance", d.distance)?
+    let jv = read_vec_u32_field(v, "joint")?
+    if jv.len() >= 3u64 { d.joint = [jv[0u64], jv[1u64], jv[2u64]] }
+    let mv = read_vec_u32_field(v, "mesh")?
+    for i in 0u64..8u64 { if i < mv.len() { d.mesh[i] = mv[i] } }
+    d
+}
+
+pub fn SupportStartComponent.from_json(v: std.json.Value) -> SupportStartComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.SupportStart: expected JSON object") }
+    let d = SupportStartComponent.default()
+    d.tick = read_u32_field(v, "tick", d.tick)?
+    d.translation = read_arr3_f32_field(v, "translation", d.translation)?
+    d.rotation = read_arr4_f32_field(v, "rotation", d.rotation)?
+    d
+}
+
+pub fn QualityRangeComponent.from_json(v: std.json.Value) -> QualityRangeComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.QualityRange: expected JSON object") }
+    let d = QualityRangeComponent.default()
+    d.distance = read_f32_field(v, "distance", d.distance)?
+    d.near = read_f32_field(v, "near", d.near)?
+    d.far = read_f32_field(v, "far", d.far)?
+    d.distant = read_arr2_f32_field(v, "distant", d.distant)?
+    d.selected = read_bool_field(v, "selected", d.selected)?
+    d.at_distance = read_bool_field(v, "atDistance", d.at_distance)?
+    d.capture = read_bool_field(v, "capture", d.capture)?
+    d.representation = read_u32_field(v, "representation", d.representation)?
+    d.refusal = read_u32_field(v, "refusal", d.refusal)?
+    d.reconstruct = read_u32_field(v, "reconstruct", d.reconstruct)?
+    let iv = read_vec_u32_field(v, "identity")?
+    for i in 0u64..4u64 { if i < iv.len() { d.identity[i] = iv[i] } }
+    let mk = read_vec_u32_field(v, "marker")?
+    for i in 0u64..2u64 { if i < mk.len() { d.marker[i] = mk[i] } }
+    d.inward = read_vec_u32_field(v, "inward")?
+    d.outward = read_vec_u32_field(v, "outward")?
+    d.inward_triples = read_vec_arr3_u32_field(v, "inwardTriples")?
+    d.outward_triples = read_vec_arr3_u32_field(v, "outwardTriples")?
+    d.to_lower = read_vec_arr3_f32_field(v, "toLower")?
+    d.to_upper = read_vec_arr3_f32_field(v, "toUpper")?
+    d
+}
+
+pub fn EdgeCurvesComponent.from_json(v: std.json.Value) -> EdgeCurvesComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.EdgeCurves: expected JSON object") }
+    EdgeCurvesComponent {
+        topology: read_u32_field(v, "topology", 0u32)?
+        vertices: read_u32_field(v, "vertices", 0u32)?
+        amount: read_f32_field(v, "amount", 0.0f32)?
+        map: read_vec_u32_field(v, "map")?
+    }
+}
+
+pub fn EmblemComponent.from_json(v: std.json.Value) -> EmblemComponent fails { ClothError } {
+    if !j_is_object(v) { fail cloth_err("cloth.Emblem: expected JSON object") }
+    EmblemComponent { rows: read_vec_u32_field(v, "rows")? }
+}
+
+pub fn ClothConfig.from_json(v: std.json.Value) -> ClothConfig fails { ClothError } {
+    match v {
+        .Null => return ClothConfig.default()
+        .Bool { value } => {
+            if value { return ClothConfig.default() }
+            fail cloth_err("cloth plugin is explicitly disabled")
+        }
+        .Object { keys, .. } => {
+            let allowed: [str; 15] = [
+                "substeps", "iterations", "stiffness", "damping", "wind", "windCoupling",
+                "maxPanels", "maxSheets", "maxGarments", "workBudget", "vertexBudget",
+                "sceneCastBudget", "colliders", "panels", "garments",
+            ]
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let ok = false
+                for a in 0u64..15u64 { if allowed[a] == k { ok = true; break } }
+                if !ok { fail cloth_err("invalid cloth plugin config: unknown field ${k}") }
+            }
+            let c = ClothConfig.default()
+            c.substeps = read_u32_field(v, "substeps", c.substeps)?
+            c.iterations = read_u32_field(v, "iterations", c.iterations)?
+            c.stiffness = read_f32_field(v, "stiffness", c.stiffness)?
+            c.damping = read_f32_field(v, "damping", c.damping)?
+            c.wind = read_arr3_f32_field(v, "wind", c.wind)?
+            c.wind_coupling = read_f32_field(v, "windCoupling", c.wind_coupling)?
+            c.max_panels = read_u64_field(v, "maxPanels", c.max_panels)?
+            c.max_sheets = read_u64_field(v, "maxSheets", c.max_sheets)?
+            c.max_garments = read_u64_field(v, "maxGarments", c.max_garments)?
+            c.work_budget = read_u32_field(v, "workBudget", c.work_budget)?
+            c.vertex_budget = read_u32_field(v, "vertexBudget", c.vertex_budget)?
+            c.scene_cast_budget = read_u32_field(v, "sceneCastBudget", c.scene_cast_budget)?
+            if jget(v, "colliders") is .Some(cv) && !j_is_null(cv) {
+                match cv {
+                    .List { items } => {
+                        for i in 0u64..items.len() {
+                            let item = items[i]
+                            let kind = j_as_str(jget(item, "kind") ?? jnull()) ?? ""
+                            let id = j_as_str(jget(item, "id") ?? jnull()) ?? ""
+                            let follow = read_opt_str_field(item, "follow")?
+                            if kind == "sphere" {
+                                let center = read_arr3_f32_field(item, "center", [0.0f32, 0.0f32, 0.0f32])?
+                                let radius = read_f32_field(item, "radius", 0.0f32)?
+                                c.colliders.push(.Sphere { id: move id, follow: move follow, center, radius })
+                            } else if kind == "capsule" {
+                                let a = read_arr3_f32_field(item, "a", [0.0f32, 0.0f32, 0.0f32])?
+                                let b = read_arr3_f32_field(item, "b", [0.0f32, 0.0f32, 0.0f32])?
+                                let radius = read_f32_field(item, "radius", 0.0f32)?
+                                c.colliders.push(.Capsule { id: move id, follow: move follow, a, b, radius })
+                            } else {
+                                fail cloth_err("invalid cloth collider kind: ${kind}")
+                            }
+                        }
+                    }
+                    _ => fail cloth_err("cloth.colliders: expected array")
+                }
+            }
+            if jget(v, "panels") is .Some(pv) && !j_is_null(pv) {
+                match pv {
+                    .List { items } => {
+                        for i in 0u64..items.len() {
+                            let item = items[i]
+                            let p = PanelConfig.default()
+                            p.id = j_as_str(jget(item, "id") ?? jnull()) ?? ""
+                            p.follow = read_opt_str_field(item, "follow")?
+                            p.position = read_arr3_f32_field(item, "position", p.position)?
+                            p.rotation = read_arr4_f32_field(item, "rotation", p.rotation)?
+                            if jget(item, "fabric") is .Some(fv) && !j_is_null(fv) {
+                                p.fabric = FabricComponent.from_json(fv)?
+                            }
+                            c.panels.push(move p)
+                        }
+                    }
+                    _ => fail cloth_err("cloth.panels: expected array")
+                }
+            }
+            if jget(v, "garments") is .Some(gv) && !j_is_null(gv) {
+                match gv {
+                    .List { items } => {
+                        for i in 0u64..items.len() {
+                            let item = items[i]
+                            let g = GarmentPresetConfig.default()
+                            g.id = j_as_str(jget(item, "id") ?? jnull()) ?? ""
+                            g.actor = read_opt_str_field(item, "actor")?
+                            g.position = read_arr3_f32_field(item, "position", g.position)?
+                            g.rotation = read_arr4_f32_field(item, "rotation", g.rotation)?
+                            if jget(item, "garment") is .Some(gg) && !j_is_null(gg) {
+                                g.garment = GarmentComponent.from_json(gg)?
+                            }
+                            c.garments.push(move g)
+                        }
+                    }
+                    _ => fail cloth_err("cloth.garments: expected array")
+                }
+            }
+            c
+        }
+        _ => fail cloth_err("invalid cloth plugin config: expected object, null, or bool")
+    }
+}
+
+/// Canonical JSON serialization of `ClothConfig` matching Rust `serde_json::to_value` +
+/// `normalize_json_floats` + `serde_json::to_vec` (BTreeMap-sorted keys, exact zero normalization!)
+/// so `b"PECL"` v2 snapshots match Rust `plugins/cloth` byte-for-byte!
+pub fn ClothConfig.to_json_norm0(c: ClothConfig) -> std.json.Value {
+    let o = jobj_empty()
+    jset(mut o, "substeps", ju32(c.substeps))
+    jset(mut o, "iterations", ju32(c.iterations))
+    jset(mut o, "stiffness", jf32_norm0(c.stiffness))
+    jset(mut o, "damping", jf32_norm0(c.damping))
+    jset(mut o, "wind", jvec3_norm0(c.wind))
+    jset(mut o, "windCoupling", jf32_norm0(c.wind_coupling))
+    jset(mut o, "maxPanels", ju64(c.max_panels))
+    jset(mut o, "maxSheets", ju64(c.max_sheets))
+    jset(mut o, "maxGarments", ju64(c.max_garments))
+    jset(mut o, "workBudget", ju32(c.work_budget))
+    jset(mut o, "vertexBudget", ju32(c.vertex_budget))
+    jset(mut o, "sceneCastBudget", ju32(c.scene_cast_budget))
+    if !c.colliders.is_empty() {
+        let arr = Vec.with_capacity<std.json.Value>(c.colliders.len())
+        for i in 0u64..c.colliders.len() {
+            let co = jobj_empty()
+            match c.colliders[i] {
+                .Sphere { id, follow, center, radius } => {
+                    jset(mut co, "kind", jstr("sphere"))
+                    jset(mut co, "id", jstr(id))
+                    jset(mut co, "follow", match follow { .Some(s) => jstr(s), .None => jnull() })
+                    jset(mut co, "center", jvec3_norm0(center))
+                    jset(mut co, "radius", jf32_norm0(radius))
+                }
+                .Capsule { id, follow, a, b, radius } => {
+                    jset(mut co, "kind", jstr("capsule"))
+                    jset(mut co, "id", jstr(id))
+                    jset(mut co, "follow", match follow { .Some(s) => jstr(s), .None => jnull() })
+                    jset(mut co, "a", jvec3_norm0(a))
+                    jset(mut co, "b", jvec3_norm0(b))
+                    jset(mut co, "radius", jf32_norm0(radius))
+                }
+            }
+            arr.push(move co)
+        }
+        jset(mut o, "colliders", jlist(move arr))
+    }
+    if !c.panels.is_empty() {
+        let arr = Vec.with_capacity<std.json.Value>(c.panels.len())
+        for i in 0u64..c.panels.len() {
+            let p = c.panels[i]
+            let po = jobj_empty()
+            jset(mut po, "id", jstr(p.id))
+            jset(mut po, "follow", match p.follow { .Some(s) => jstr(s), .None => jnull() })
+            jset(mut po, "position", jvec3_norm0(p.position))
+            jset(mut po, "rotation", jvec4_norm0(p.rotation))
+            jset(mut po, "fabric", p.fabric.to_json_norm0())
+            arr.push(move po)
+        }
+        jset(mut o, "panels", jlist(move arr))
+    }
+    if !c.garments.is_empty() {
+        let arr = Vec.with_capacity<std.json.Value>(c.garments.len())
+        for i in 0u64..c.garments.len() {
+            let g = c.garments[i]
+            let go = jobj_empty()
+            jset(mut go, "id", jstr(g.id))
+            jset(mut go, "actor", match g.actor { .Some(s) => jstr(s), .None => jnull() })
+            jset(mut go, "position", jvec3_norm0(g.position))
+            jset(mut go, "rotation", jvec4_norm0(g.rotation))
+            jset(mut go, "garment", g.garment.to_json_norm0())
+            arr.push(move go)
+        }
+        jset(mut o, "garments", jlist(move arr))
+    }
+    o
+}
+
+// ============================================================================
+// Project View, Dormancy, Auto-Grow & Live-Model Detection
+// ============================================================================
+
+pub struct ClothEntityView {
+    pub id: str
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub plugin_data: pe_codec.SortedMap<std.json.Value>
+}
+
+pub fn ClothEntityView.new(id: str, translation: [f32; 3]) -> ClothEntityView {
+    ClothEntityView {
+        id: id.clone()
+        translation
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        plugin_data: pe_codec.SortedMap.new<std.json.Value>()
+    }
+}
+
+pub fn ClothEntityView.attach_cloth(mut e: ClothEntityView, short_name: str, move val: std.json.Value) {
+    let _ = e.plugin_data.insert("cloth.${short_name}", move val)
+}
+
+pub fn ClothEntityView.read_cloth(e: ClothEntityView, short_name: str) -> Option<std.json.Value> {
+    match e.plugin_data.get_view("cloth.${short_name}") {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
+}
+
+pub fn ClothEntityView.has_cloth(e: ClothEntityView) -> bool {
+    for i in 0u64..e.plugin_data.len() {
+        if e.plugin_data.key_at(i) is .Some(k) {
+            if k.starts_with("cloth.") { return true }
+        }
+    }
+    false
+}
+
+pub struct ClothProjectView {
+    pub plugin_config_raw: Option<std.json.Value>
+    pub terrain: ClothTerrain
+    pub entities: Vec<ClothEntityView>
+    pub asset_settings: Vec<std.json.Value>
+}
+
+pub fn ClothProjectView.default() -> ClothProjectView {
+    ClothProjectView {
+        plugin_config_raw: .None
+        terrain: ClothTerrain.void_land()
+        entities: Vec.new<ClothEntityView>()
+        asset_settings: Vec.new<std.json.Value>()
+    }
+}
+
+pub fn ClothProjectView.position_on_ground(proj: ClothProjectView, e: ClothEntityView) -> [f32; 3] {
+    let base_y = match proj.terrain.ground(e.translation[0u64], e.translation[2u64]) {
+        .Some(g) => g
+        .None => 0.0f32
+    }
+    [e.translation[0u64], base_y + e.translation[1u64], e.translation[2u64]]
+}
+
+pub fn is_project_active(proj: ClothProjectView) -> bool {
+    if proj.plugin_config_raw is .Some(raw) {
+        match raw {
+            .Bool { value } => return value
+            _ => return true
+        }
+    }
+    for i in 0u64..proj.entities.len() {
+        if proj.entities[i].has_cloth() { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Exact port of `schema.rs::is_cloth_name`.
+pub fn is_cloth_name(name: str) -> bool {
+    let lower = ascii_lower_str(name)
+    if lower.contains("cloth_sim") || lower.contains("live_cloth") || lower.contains("xpbd_cloth") {
+        return true
+    }
+    let bytes: [u8] = lower
+    let n = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || !is_ascii_alnum_byte(bytes[i]) {
+            if i > start {
+                let t = std.text.from_utf8_lossy(bytes[start..i])
+                if t == "cape" || t == "cloak" || t == "mantle" || t == "drape"
+                    || t == "banner" || t == "flag" || t == "curtain"
+                    || t == "clothsim" || t == "livecloth"
+                {
+                    return true
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn json_asks_live_model(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys[i]
+                let val = values[i]
+                if k == "liveCloth" || k == "cloth" || k == "liveGroom" || k == "groomSim" || k == "groom" {
+                    match val {
+                        .Bool { value } => { if value { return true } }
+                        .Object { .. } => { return true }
+                        _ => {}
+                    }
+                } else if is_cloth_name(k) || json_asks_live_model(val) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if json_asks_live_model(items[i]) { return true }
+            }
+            false
+        }
+        .Str { value } => is_cloth_name(value)
+        _ => false
+    }
+}
+
+pub fn uses_live_models(proj: ClothProjectView) -> bool {
+    for i in 0u64..proj.asset_settings.len() {
+        if json_asks_live_model(proj.asset_settings[i]) { return true }
+    }
+    false
+}
+
+pub fn is_project_used(proj: ClothProjectView) -> bool {
+    is_project_active(proj) || uses_live_models(proj)
+}
+
+pub fn ClothConfig.auto_grow_for_project(mut c: ClothConfig, proj: ClothProjectView) {
+    let panel_count = c.panels.len()
+    let sheet_count: u64 = 0u64
+    let garment_count = c.garments.len()
+    for i in 0u64..proj.entities.len() {
+        let e = proj.entities[i]
+        let has_surface = e.read_cloth("Surface").is_some() || e.read_cloth("MiniSurface").is_some()
+        if e.read_cloth("Fabric").is_some() {
+            if has_surface { sheet_count += 1u64 } else { panel_count += 1u64 }
+        }
+        if e.read_cloth("Garment").is_some() { garment_count += 1u64 }
+        if e.read_cloth("Wardrobe") is .Some(raw) {
+            if (try WardrobeComponent.from_json(raw)) is .Ok(comp) {
+                garment_count += comp.count.to_u64()
+            }
+        }
+        if e.read_cloth("GarmentSet") is .Some(raw) {
+            if (try GarmentSetComponent.from_json(raw)) is .Ok(comp) {
+                garment_count += comp.count.to_u64()
+            }
+        }
+    }
+    if c.max_panels >= DEFAULT_MAX_PANELS && panel_count <= SAFE_MAX_COUNT && panel_count > c.max_panels {
+        c.max_panels = panel_count
+    }
+    if c.max_sheets >= DEFAULT_MAX_SHEETS && sheet_count <= SAFE_MAX_COUNT && sheet_count > c.max_sheets {
+        c.max_sheets = sheet_count
+    }
+    if c.max_garments >= DEFAULT_MAX_GARMENTS && garment_count <= SAFE_MAX_COUNT && garment_count > c.max_garments {
+        c.max_garments = garment_count
+    }
+}
+
+pub fn validate_project_issues(proj: ClothProjectView) -> Vec<ValidationIssue> {
+    let issues = Vec.new<ValidationIssue>()
+    let cfg = ClothConfig.default()
+    if proj.plugin_config_raw is .Some(raw) {
+        let is_false = match raw { .Bool { value } => !value, _ => false }
+        if !is_false {
+            match try ClothConfig.from_json(raw) {
+                .Ok(parsed) => {
+                    parsed.auto_grow_for_project(proj)
+                    if (try parsed.validate()) is .Err(e) {
+                        issues.push(ValidationIssue { rule: "cloth.config", path: "game.pluginConfigs.cloth", message: e.message })
+                    }
+                    cfg = move parsed
+                }
+                .Err(e) => {
+                    issues.push(ValidationIssue { rule: "cloth.config", path: "game.pluginConfigs.cloth", message: e.message })
+                }
+            }
+        }
+    }
+    let panel_count = cfg.panels.len()
+    let sheet_count: u64 = 0u64
+    let garment_count = cfg.garments.len()
+    for i in 0u64..proj.entities.len() {
+        let e = proj.entities[i]
+        let has_surface = e.read_cloth("Surface").is_some() || e.read_cloth("MiniSurface").is_some()
+        if e.read_cloth("Fabric") is .Some(raw) {
+            match try FabricComponent.from_json(raw) {
+                .Ok(comp) => {
+                    if (try comp.validate()) is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "cloth.fabric",
+                            path: "scene.entities.${e.id}.components.PluginData.cloth.Fabric",
+                            message: err.message,
+                        })
+                    }
+                }
+                .Err(err) => {
+                    issues.push(ValidationIssue {
+                        rule: "cloth.fabric",
+                        path: "scene.entities.${e.id}.components.PluginData.cloth.Fabric",
+                        message: err.message,
+                    })
+                }
+            }
+            if has_surface { sheet_count += 1u64 } else { panel_count += 1u64 }
+        } else if has_surface {
+            issues.push(ValidationIssue {
+                rule: "cloth.surface",
+                path: "scene.entities.${e.id}.components",
+                message: "entity ${e.id} has cloth.Surface/MiniSurface without cloth.Fabric",
+            })
+        }
+        if e.read_cloth("Garment") is .Some(raw) {
+            garment_count += 1u64
+            match try GarmentComponent.from_json(raw) {
+                .Ok(comp) => {
+                    if (try comp.validate()) is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "cloth.garment",
+                            path: "scene.entities.${e.id}.components.PluginData.cloth.Garment",
+                            message: err.message,
+                        })
+                    }
+                }
+                .Err(err) => {
+                    issues.push(ValidationIssue {
+                        rule: "cloth.garment",
+                        path: "scene.entities.${e.id}.components.PluginData.cloth.Garment",
+                        message: err.message,
+                    })
+                }
+            }
+        }
+        if e.read_cloth("Wardrobe") is .Some(raw) {
+            match try WardrobeComponent.from_json(raw) {
+                .Ok(comp) => {
+                    garment_count += comp.count.to_u64()
+                    if (try comp.validate()) is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "cloth.wardrobe",
+                            path: "scene.entities.${e.id}.components.PluginData.cloth.Wardrobe",
+                            message: err.message,
+                        })
+                    }
+                }
+                .Err(err) => {
+                    issues.push(ValidationIssue {
+                        rule: "cloth.wardrobe",
+                        path: "scene.entities.${e.id}.components.PluginData.cloth.Wardrobe",
+                        message: err.message,
+                    })
+                }
+            }
+        }
+        if e.read_cloth("GarmentSet") is .Some(raw) {
+            match try GarmentSetComponent.from_json(raw) {
+                .Ok(comp) => {
+                    garment_count += comp.count.to_u64()
+                    if (try comp.validate()) is .Err(err) {
+                        issues.push(ValidationIssue {
+                            rule: "cloth.garment_set",
+                            path: "scene.entities.${e.id}.components.PluginData.cloth.GarmentSet",
+                            message: err.message,
+                        })
+                    }
+                }
+                .Err(err) => {
+                    issues.push(ValidationIssue {
+                        rule: "cloth.garment_set",
+                        path: "scene.entities.${e.id}.components.PluginData.cloth.GarmentSet",
+                        message: err.message,
+                    })
+                }
+            }
+        }
+    }
+    if proj.plugin_config_raw is .None {
+        cfg.auto_grow_for_project(proj)
+    }
+    if panel_count > cfg.max_panels {
+        issues.push(ValidationIssue {
+            rule: "cloth.capacity", path: "scene.entities",
+            message: "cloth supports at most ${cfg.max_panels} procedural panels (found ${panel_count})",
+        })
+    }
+    if sheet_count > cfg.max_sheets {
+        issues.push(ValidationIssue {
+            rule: "cloth.capacity", path: "scene.entities",
+            message: "cloth supports at most ${cfg.max_sheets} indexed cloth sheets (found ${sheet_count})",
+        })
+    }
+    if garment_count > cfg.max_garments {
+        issues.push(ValidationIssue {
+            rule: "cloth.capacity", path: "scene.entities",
+            message: "cloth supports at most ${cfg.max_garments} cosmetic garments (found ${garment_count})",
+        })
+    }
+    issues
+}

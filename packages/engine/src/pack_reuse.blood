@@ -1,0 +1,91 @@
+/// Content-addressed BLAKE3 deduplication and incremental build reuse matching
+/// `crates/engine/src/pack_reuse.rs`.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum ReuseMode {
+    DevImmutable
+    ReleaseStrict
+}
+
+/// Content-addressed payload store deduplicating identical byte blobs by 64-hex BLAKE3 digest.
+pub struct ContentDedupStore {
+    /// BLAKE3 hex digest -> unique raw bytes.
+    pub blobs: pe_codec.SortedMap<Vec<u8>>
+    /// Logical path -> BLAKE3 hex digest.
+    pub logical_to_blob: pe_codec.SortedMap<str>
+    pub total_logical_bytes: u64
+    pub unique_blob_bytes: u64
+}
+
+pub fn ContentDedupStore.new() -> ContentDedupStore {
+    ContentDedupStore {
+        blobs: pe_codec.SortedMap.new<Vec<u8>>()
+        logical_to_blob: pe_codec.SortedMap.new<str>()
+        total_logical_bytes: 0u64
+        unique_blob_bytes: 0u64
+    }
+}
+
+/// Adds `logical_path` -> `data` into the dedup store, storing each unique BLAKE3 payload once.
+pub fn ContentDedupStore.put(mut store: ContentDedupStore, logical_path: str, data: [u8]) -> str {
+    let b3 = pe_codec.digest(data)
+    store.total_logical_bytes += data.len()
+    if !store.blobs.contains(b3) {
+        let copy = Vec.with_capacity<u8>(data.len())
+        copy.push_bytes(data)
+        let _ = store.blobs.insert(b3.clone(), move copy)
+        store.unique_blob_bytes += data.len()
+    }
+    let _ = store.logical_to_blob.insert(logical_path.clone(), b3.clone())
+    b3
+}
+
+pub fn ContentDedupStore.unique_count(store: ContentDedupStore) -> u64 { store.blobs.len() }
+pub fn ContentDedupStore.logical_count(store: ContentDedupStore) -> u64 { store.logical_to_blob.len() }
+pub fn ContentDedupStore.saved_bytes(store: ContentDedupStore) -> u64 {
+    if store.total_logical_bytes >= store.unique_blob_bytes {
+        store.total_logical_bytes - store.unique_blob_bytes
+    } else {
+        0u64
+    }
+}
+
+pub struct ReusePlanReport {
+    pub mode: ReuseMode
+    pub reused_files: u64
+    pub fresh_files: u64
+    pub reused_bytes: u64
+    pub fresh_bytes: u64
+}
+
+/// Computes which files in `next_files` (`path -> (sha256, bytes)`) can be reused verbatim
+/// from `previous_files` without re-compressing (`pack_reuse.rs`).
+pub fn plan_incremental_reuse(
+    mode: ReuseMode,
+    previous_files: pe_codec.SortedMap<(str, u64)>,
+    next_files: pe_codec.SortedMap<(str, u64)>,
+) -> ReusePlanReport {
+    let reused_files = 0u64
+    let fresh_files = 0u64
+    let reused_bytes = 0u64
+    let fresh_bytes = 0u64
+    for i in 0u64..next_files.len() {
+        if next_files.key_at(i) is .Some(path) && next_files.val_at_view(i) is .Some(cur) {
+            let cur_sha = cur.0.clone()
+            let cur_sz = cur.1
+            let hit = match previous_files.get_view(path) {
+                .Some(prev) => prev.0 == cur_sha && prev.1 == cur_sz
+                .None => false
+            }
+            if hit {
+                reused_files += 1u64
+                reused_bytes += cur_sz
+            } else {
+                fresh_files += 1u64
+                fresh_bytes += cur_sz
+            }
+        }
+    }
+    ReusePlanReport { mode, reused_files, fresh_files, reused_bytes, fresh_bytes }
+}

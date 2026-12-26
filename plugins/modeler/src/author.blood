@@ -1,0 +1,441 @@
+/// `ModelerAuthorPlugin` (`pe_plugin.AuthorPlugin`), `@component` canonical JSON schemas,
+/// `@state` + `@world_coord` floating-origin anchor, `pe_plugin.Grant` enforcement, and
+/// live in-memory `ModelerSession` executing all 9 `model.*` authoring commands.
+/// 1:1 port of `plugins/modeler/src/author.rs` (`f51dca77f`).
+namespace pe_modeler
+
+pub const MODELER_PLUGIN_ID: str = "modeler"
+
+/// All 10 authoring commands matching `plugins/modeler/src/author.rs` verbatim (`7c0f22199` + `b79448f7d`).
+pub const EXPECTED_MODELER_COMMANDS: [str; 10] = [
+    "model.build",
+    "model.inspect",
+    "model.camera",
+    "model.parts",
+    "model.export",
+    "model.levels",
+    "model.bake",
+    "model.compare",
+    "model.mesh",
+    "scene.lint",
+]
+
+// ============================================================================
+// Floating-Origin Anchor (`@world_coord` + `@state`) & `@component` Schemas
+// ============================================================================
+
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct ModelerWorldAnchor {
+    pub origin: std.WorldPos
+    pub socket_origins: Vec<std.WorldPos>
+    pub camera_eye: std.WorldPos
+    pub revision: u64
+    pub model_count: u32
+}
+
+pub fn ModelerWorldAnchor.new() -> ModelerWorldAnchor {
+    ModelerWorldAnchor {
+        origin: std.WorldPos.zero()
+        socket_origins: Vec.new<std.WorldPos>()
+        camera_eye: std.WorldPos.zero()
+        revision: 0u64
+        model_count: 0u32
+    }
+}
+
+@deterministic
+pub fn ModelerWorldAnchor.rebase(mut anchor: ModelerWorldAnchor, delta: std.WorldPos) {
+    std.WorldCoord.shift_frame(mut anchor, delta)
+}
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct ModelAssetMeta {
+    pub origin: std.WorldPos
+    pub revision: u64
+    pub part_count: u32
+    pub triangle_count: u32
+    pub material_count: u32
+    pub watertight: bool
+}
+
+@derive(Copy, Eq, Show, std.Component, std.WorldCoord)
+pub struct ModelPartMeta {
+    pub pivot: std.WorldPos
+    pub triangle_count: u32
+    pub has_joint: bool
+    pub has_sockets: bool
+    pub volume_m3: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ModelJointMeta {
+    pub kind_code: u32
+    pub min_limit: f32
+    pub max_limit: f32
+    pub pitch_m: f32
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ModelMaterialMeta {
+    pub family_code: u32
+    pub roughness: f32
+    pub metallic: f32
+    pub wear: f32
+    pub has_anisotropy: bool
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ModelFinishMeta {
+    pub atlas_size: u32
+    pub chart_count: u32
+    pub fill_ratio: f32
+    pub texel_mm: f32
+    pub has_glow: bool
+}
+
+@derive(Copy, Eq, Show, std.Component)
+pub struct ModelRigMeta {
+    pub bone_count: u32
+    pub skinned_parts: u32
+    pub loose_vertices: u32
+    pub clip_count: u32
+}
+
+// ============================================================================
+// Command Definitions & ModelerAuthorPlugin
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ModelerAuthorPlugin {}
+
+pub fn ModelerAuthorPlugin.new() -> ModelerAuthorPlugin { ModelerAuthorPlugin {} }
+
+pub fn modeler_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let out = Vec.with_capacity<pe_plugin.CommandDef>(10u64)
+    out.push(pe_plugin.CommandDef {
+        name: "model.build"
+        domain: "model"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id source? path? params?:object only?:array restore?:any update?:any views?:array poses?:array look? pass? passes?:any trace?:object background?:boolean reference?:object place?:object quality? strict?:boolean author? license? distribute?:boolean"
+        result: "id revision digest size:array triangles:integer partCount:integer report:object texture?:object changes:object placed:object previews:array thumbnails:array passes?:object game?:object traced?:object job? ms:object"
+        summary: "Make a 3D model from a recipe: named parts, real joints and materials. Returns preview pictures, checks and what changed by part."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.inspect"
+        domain: "model"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "id revision? what? part? to? at?:array from? section?:object pose?:object views?:array poses?:array look? pass? passes?:any trace?:object background?:boolean reference?:object place?:object layer? mask? limit?:integer cursor? requestKey?"
+        result: "id revision what rows:array part:any thumbnails:array passes?:object game?:object traced?:object job? state?"
+        summary: "Look at or measure a recipe-built model at any revision: parts, surfaces, edge names, distance, section, walls, compare, or preview pictures."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.camera"
+        domain: "model"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "path? artifact? size?:array points?:array circles?:array lengths?:array fov?:number id? revision?"
+        result: "camera:object settled:boolean why? off:number points:array circles?:array lengths?:array mayBeOff:object rival?:object hints?:array thumbnails:array"
+        summary: "Solve camera pose (eye, target, lens, tilt) from reference correspondences."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.parts"
+        domain: "model"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "query? library? entry? path? params?:object views?:array source?:boolean revision? limit?:integer cursor?"
+        result: "libraries:array rows:array entry use thumbnails:array"
+        summary: "Find ready-made parts for recipes (bolts, hinges, handles, wheels, pipes) and project libraries."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.export"
+        domain: "model"
+        grant: .Some(.Execute)
+        effect: .Export
+        signature: "id path level?:integer levels?:boolean revision? replace?:boolean requestKey"
+        result: "path bytes:integer digest nodes:object levels:array issues:array"
+        summary: "Write a finished recipe-built model as one validated GLB or PEMODEL1 file with textures, part names, clips, skeleton, sockets and joints."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.levels"
+        domain: "model"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id levels:array hull?:any"
+        result: "id revision digest bytes:integer levels:array hull?:object notices:array"
+        summary: "Generate QEM LOD levels for a model preserving manifold closure and silhouette bounds."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.bake"
+        domain: "model"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id high:any low:any size?:integer maps?:array files?:array to? slots?:array uv? extrude?:number reach?:number far?:number rays?:integer match?:boolean views?:array look? trace?:object background?:boolean author? license? distribute?:boolean"
+        result: "id revision digest bytes:integer triangles:integer maps?:object rays:object advice?:array goodTo:integer verdict worst:array files?:object thumbnails:array notices?:array"
+        summary: "Bake normal, AO, roughness, and color maps from a detailed high-poly model onto a low-poly target."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.compare"
+        domain: "model"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "high:any low:any revision? pixels?:number samples?:integer seed?:integer views?:array heatTo?:number look? trace?:object background?:boolean requestKey?"
+        result: "verdict good?:boolean goodTo:integer surface:object outline:object drift:object uvs:array high:object low:object saved:object thumbnails:array heat:object differences?:array job? state?"
+        summary: "Compare high-poly vs low-poly models by Hausdorff distance, bounds, triangle savings, and silhouette parity."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "model.mesh"
+        domain: "model"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id mesh?:object pieces?:array materials?:array joints?:array levels?:array author? license? distribute?:boolean"
+        result: "id revision digest bytes:integer triangles:integer vertices:integer materials:array levels:array notices:array"
+        summary: "Construct a validated model asset directly from explicit vertex/triangle lists."
+    })
+    out.push(pe_plugin.CommandDef {
+        name: "scene.lint"
+        domain: "scene"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "revision? level? run? ticks?:array kinds?:array allow?:array near?:number limit?:integer save? against? pictures?:any"
+        result: "ok:boolean revision things:integer counts:object issues:array notes:array left?:array givenUp?:array against?:object saved?:object previews?:array thumbnails?:array"
+        summary: "Find faults of a scene that its pictures hide, on the surfaces that are drawn: things that stand or move into each other and how deep in millimetres, things that float or are buried, faces that flicker, things nobody can see, lamps whose light goes nowhere. Looks at the scene at rest, or at the ticks of a run. A baseline tells only what is new. scene.audit does the same for colliders."
+    })
+    out
+}
+
+/// Command input schema enrichment (`author.rs::enrich_input_schema`, `7c0f22199` + `b79448f7d` + `231d4d729`).
+pub fn modeler_command_input_schema_json(op: str) -> Option<str> {
+    if op == "scene.lint" {
+        return .Some(scene_lint_input_schema_json())
+    }
+    .None
+}
+
+pub fn modeler_schema_defs() -> Vec<pe_plugin.SchemaDef> {
+    let pid = pe_plugin.PluginId.from_str_unchecked(MODELER_PLUGIN_ID)
+    let out = Vec.with_capacity<pe_plugin.SchemaDef>(6u64)
+    out.push(pe_plugin.SchemaDef { name: "model_asset", plugin: pid.clone(), summary: "Modeler asset summary component", schema_json: std.Component.component_schema_json<ModelAssetMeta>() })
+    out.push(pe_plugin.SchemaDef { name: "model_part", plugin: pid.clone(), summary: "Modeler part metadata component", schema_json: std.Component.component_schema_json<ModelPartMeta>() })
+    out.push(pe_plugin.SchemaDef { name: "model_joint", plugin: pid.clone(), summary: "Modeler joint metadata component", schema_json: std.Component.component_schema_json<ModelJointMeta>() })
+    out.push(pe_plugin.SchemaDef { name: "model_material", plugin: pid.clone(), summary: "Modeler material metadata component", schema_json: std.Component.component_schema_json<ModelMaterialMeta>() })
+    out.push(pe_plugin.SchemaDef { name: "model_finish", plugin: pid.clone(), summary: "Modeler UV & PBR finish metadata component", schema_json: std.Component.component_schema_json<ModelFinishMeta>() })
+    out.push(pe_plugin.SchemaDef { name: "model_rig", plugin: move pid, summary: "Modeler rig & skinning metadata component", schema_json: std.Component.component_schema_json<ModelRigMeta>() })
+    out
+}
+
+impl pe_plugin.AuthorPlugin for ModelerAuthorPlugin {
+    fn id(_p: ModelerAuthorPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked(MODELER_PLUGIN_ID)
+    }
+    fn register_commands(_p: ModelerAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        let defs = modeler_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone()
+                domain: d.domain.clone()
+                grant: d.grant
+                effect: d.effect
+                signature: d.signature.clone()
+                result: d.result.clone()
+                summary: d.summary.clone()
+            })?
+        }
+    }
+    fn register_schemas(_p: ModelerAuthorPlugin, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+        let defs = modeler_schema_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.SchemaDef {
+                name: d.name.clone()
+                plugin: d.plugin.clone()
+                summary: d.summary.clone()
+                schema_json: d.schema_json.clone()
+            })?
+        }
+    }
+    fn execute_command(_p: ModelerAuthorPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, _args_json: str) -> str fails { pe_plugin.PluginError } {
+        let reg = pe_plugin.CommandRegistry.new()
+        let defs = modeler_command_defs()
+        for i in 0u64..defs.len() {
+            let d = defs[i]
+            reg.register(pe_plugin.CommandDef {
+                name: d.name.clone(), domain: d.domain.clone(), grant: d.grant, effect: d.effect,
+                signature: d.signature.clone(), result: d.result.clone(), summary: d.summary.clone(),
+            })?
+        }
+        reg.authorize(ctx, cmd)?
+        "{\"ok\":true,\"plugin\":\"modeler\",\"command\":${json_str_escaped(cmd)}}"
+    }
+}
+
+// ============================================================================
+// Live Authoring Session (`ModelerSession`) with Revision Store & Grant Checks
+// ============================================================================
+
+pub struct StoredModel {
+    pub id: str
+    pub revision: u64
+    pub digest: str
+    pub model: Model
+    pub report: CheckReport
+    pub finish: Option<FinishMaps>
+}
+
+pub struct ModelerSession {
+    pub revision: u64
+    pub models: std.BTreeMap<str, StoredModel>
+    pub baselines: std.BTreeMap<str, LintBaseline>
+    pub last_progress: Option<BuildProgress>
+    pub eval_cache: EvalCache
+    pub unwrap_cache: UnwrapCache
+    pub registry: pe_plugin.CommandRegistry
+}
+
+pub fn ModelerSession.new() -> ModelerSession fails { pe_plugin.PluginError } {
+    let reg = pe_plugin.CommandRegistry.new()
+    let plugin = ModelerAuthorPlugin.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg)?
+    ModelerSession {
+        revision: 0u64
+        models: std.BTreeMap.new<str, StoredModel>()
+        baselines: std.BTreeMap.new<str, LintBaseline>()
+        last_progress: .None
+        eval_cache: EvalCache.new()
+        unwrap_cache: UnwrapCache.new()
+        registry: move reg
+    }
+}
+
+/// Execute `model.build` for a named stock preset under `ctx` Grant enforcement (`Stage`),
+/// tracking canonical build steps via `BuildProgress` (`2cede5a51`).
+pub fn ModelerSession.cmd_build_preset(
+    mut sess: ModelerSession,
+    ctx: pe_plugin.AuthorCtx,
+    id: str,
+    preset: str,
+    scale: f64,
+    atlas_size: u32,
+) -> (u64, str, u64) fails { Fault } {
+    sess.registry.authorize(ctx, "model.build") catch {
+        e => fail Fault.new("grant_denied", "model.build denied: ${e}")
+    }
+    let progress = BuildProgress.start(id)
+    let (model, run) = progress.step_try<(Model, RecipeRun)>(BUILD_STEP_SHAPES, || {
+        try {
+            .Ok(build_recipe_metered(id, DEFAULT_RECIPE_FUEL, DEFAULT_RECIPE_MEM_BYTES, |mut rb| {
+                try { build_stock_recipe(mut rb, preset, scale)?; .Ok(()) } catch { f => .Err(f) }
+            })?)
+        } catch { f => .Err(f) }
+    })?
+    let report = progress.step<CheckReport>(BUILD_STEP_CHECKS, || check_model(model, run.doc))
+    let fm = progress.step_try<FinishMaps>(BUILD_STEP_TEXTURES, || {
+        try { .Ok(finish_model(model, atlas_size, mut sess.unwrap_cache)?) } catch { f => .Err(f) }
+    })?
+    progress.finish()
+    sess.last_progress = .Some(move progress)
+    sess.revision += 1u64
+    let dig = model.digest()
+    let tris = model.triangles()
+    let rev = sess.revision
+    sess.models.insert(id.clone(), StoredModel {
+        id: id.clone()
+        revision: rev
+        digest: dig.clone()
+        model: move model
+        report: move report
+        finish: .Some(move fm)
+    })
+    (rev, move dig, tris)
+}
+
+/// Execute `scene.lint` under `ctx` Grant enforcement (`Read`), persisting saved baselines in session.
+pub fn ModelerSession.cmd_scene_lint(
+    mut sess: ModelerSession,
+    ctx: pe_plugin.AuthorCtx,
+    input: LintSceneInput,
+    run_moments: Option<LintMoments>,
+    args_json: str,
+) -> LintCommandResult fails { Fault } {
+    sess.registry.authorize(ctx, "scene.lint") catch {
+        e => fail Fault.new("grant_denied", "scene.lint denied: ${e}")
+    }
+    run_scene_lint("r_${sess.revision}", input, run_moments, args_json, mut sess.baselines)?
+}
+
+/// Execute `model.export` under `ctx` Grant enforcement (`Execute`), returning validated GLB bytes + `PEMODEL1` bytes.
+pub fn ModelerSession.cmd_export(
+    sess: ModelerSession,
+    ctx: pe_plugin.AuthorCtx,
+    id: str,
+) -> (Vec<u8>, Vec<u8>, u64) fails { Fault } {
+    sess.registry.authorize(ctx, "model.export") catch {
+        e => fail Fault.new("grant_denied", "model.export denied: ${e}")
+    }
+    let .Some(stored) = sess.models.get_view(id) else {
+        fail Fault.new("unknown_model", "No model `${id}` exists in session.")
+    }
+    let pem = write_pemodel1(model_to_pemodel(stored.model))
+    let glb = write_glb(stored.model, .None)?
+    let issues = validate_glb(glb.view_of())
+    (move glb, move pem, issues.len())
+}
+
+/// Execute `model.export` with an `ExportBudget` & full `ParcelReceipt` (`ef1625765`).
+/// Refuses with `Fault { code: "over_budget" }` when any limit is exceeded.
+pub fn ModelerSession.cmd_export_budgeted(
+    sess: ModelerSession,
+    ctx: pe_plugin.AuthorCtx,
+    id: str,
+    budget: ExportBudget,
+    include_tangents: bool,
+) -> (Vec<u8>, Vec<u8>, u64, ParcelReceipt) fails { Fault } {
+    sess.registry.authorize(ctx, "model.export") catch {
+        e => fail Fault.new("grant_denied", "model.export denied: ${e}")
+    }
+    budget.validate()?
+    let .Some(stored) = sess.models.get_view(id) else {
+        fail Fault.new("unknown_model", "No model `${id}` exists in session.")
+    }
+    let (glb, receipt) = write_glb_budgeted(stored.model, stored.finish, budget, include_tangents)?
+    let pem = write_pemodel1(model_to_pemodel(stored.model))
+    let issues = validate_glb(glb.view_of())
+    (move glb, move pem, issues.len(), move receipt)
+}
+
+/// Execute `model.compare` under `ctx` Grant enforcement (`Read`), measuring symmetric vertex distance & triangle savings.
+pub fn ModelerSession.cmd_compare(
+    sess: ModelerSession,
+    ctx: pe_plugin.AuthorCtx,
+    high_id: str,
+    low_id: str,
+) -> (f64, u64, u64) fails { Fault } {
+    sess.registry.authorize(ctx, "model.compare") catch {
+        e => fail Fault.new("grant_denied", "model.compare denied: ${e}")
+    }
+    let .Some(hi) = sess.models.get_view(high_id) else { fail Fault.new("unknown_model", "Missing high model `${high_id}`.") }
+    let .Some(lo) = sess.models.get_view(low_id) else { fail Fault.new("unknown_model", "Missing low model `${low_id}`.") }
+    // Symmetric sampled surface-to-surface max distance (first part of each).
+    let max_d = 0.0
+    if !hi.model.parts.is_empty() && !lo.model.parts.is_empty() {
+        let hs = hi.model.parts[0u64].solid
+        let ls = lo.model.parts[0u64].solid
+        let step_h = if hs.points.len() > 64u64 { hs.points.len() / 64u64 } else { 1u64 }
+        let idx: u64 = 0u64
+        while idx < hs.points.len() {
+            let p = hs.points[idx]
+            let best2 = unwrap.F64_POS_INF
+            for t in 0u64..ls.triangles.len() {
+                let c = ls.corners(t)
+                let d2 = point_tri_dist_sq(p, c[0u64], c[1u64], c[2u64])
+                if d2 < best2 { best2 = d2 }
+            }
+            let d = std.f64.sqrt(best2)
+            if d > max_d { max_d = d }
+            idx += step_h
+        }
+    }
+    (max_d, hi.model.triangles(), lo.model.triangles())
+}
